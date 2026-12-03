@@ -55,7 +55,7 @@ bool ktest_run_all(void)
         kprintf("  [%2zu/%zu] %-45s ", i + 1, total, test->name);
         uint64_t start = timer_ticks();
         test->function(&ctx);
-        uint64_t elapsed_ms = (timer_ticks() - start) * 1000 / TIMER_HZ;
+        uint64_t elapsed_ms = timer_ticks_to_ms(timer_ticks() - start);
 
         if (ctx.failed) {
             screen_set_color(COLOR_RED);

@@ -23,7 +23,8 @@
  *   our own stack    -> then jump to phase 2
  *
  * PHASE 2 - kmain_phase2(), entirely on our own memory:
- *   reclaim the bootloader's memory, kernel heap, PIC, timer, keyboard,
+ *   reclaim the bootloader's memory, kernel heap, scheduler (from here on
+ *   we are thread "main"), PIC, timer, real-time clock, keyboard,
  *   interrupts on, then the shell (or, in test mode, the kernel tests)
  */
 #include <stdint.h>
@@ -46,10 +47,15 @@
 #include "mm/vmm.h"
 #include "mm/kheap.h"
 #include "shell/shell.h"
+#include "sched/thread.h"
+#include "drivers/rtc.h"
 #include "test/ktest.h"
 
 /* Size of the kernel's main stack (allocated in phase 1). */
 #define BOOT_STACK_PAGES 16             /* 64 KiB */
+
+/* That stack, handed to the scheduler in phase 2. */
+static uint8_t *boot_stack;
 
 /*
  * Something essential is missing before the screen works: report it on the
@@ -146,6 +152,11 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     kheap_init();
     kprintf("[ ok ] Kernel heap ready\n");
 
+    /* From here on, this code is thread 1 ("main"); later it becomes the
+     * shell. Nothing switches threads until the timer starts ticking. */
+    sched_init(boot_stack, BOOT_STACK_PAGES);
+    kprintf("[ ok ] Scheduler ready (%d ms time slices)\n", SCHED_SLICE_MS);
+
     /* Interrupt controller, then the devices that use interrupts. */
     pic_init();
     kprintf("[ ok ] PIC remapped (IRQs -> interrupts 32-47)\n");
@@ -153,12 +164,15 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     timer_init();
     kprintf("[ ok ] Timer running at %d Hz\n", TIMER_HZ);
 
+    rtc_init();
+
     keyboard_init();
     kprintf("[ ok ] Keyboard ready\n");
 
-    /* Everything is ready: let interrupts in! */
+    /* Everything is ready: let interrupts in! From now on the timer
+     * ticks, and the scheduler can switch threads. */
     interrupts_enable();
-    kprintf("[ ok ] Interrupts enabled\n\n");
+    kprintf("[ ok ] Interrupts enabled, multitasking on\n\n");
 
     /* Test mode: run every kernel test, then stop. */
     if (boot_cmdline_has("selftest")) {
@@ -236,10 +250,10 @@ void kmain(void)
      *    We CALL phase 2 and it never returns, so nothing ever touches the
      *    old stack again.
      */
-    uint8_t *stack = vmm_alloc(BOOT_STACK_PAGES, VMM_WRITE);
-    if (stack == NULL)
+    boot_stack = vmm_alloc(BOOT_STACK_PAGES, VMM_WRITE);
+    if (boot_stack == NULL)
         panic("could not allocate the kernel stack");
-    uint64_t stack_top = (uint64_t)(stack + BOOT_STACK_PAGES * PAGE_SIZE);
+    uint64_t stack_top = (uint64_t)(boot_stack + BOOT_STACK_PAGES * PAGE_SIZE);
 
     __asm__ volatile ("mov %0, %%rsp\n"
                       "xor %%ebp, %%ebp\n"

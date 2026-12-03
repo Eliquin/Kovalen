@@ -1,0 +1,169 @@
+/*
+ * thread.h - kernel threads and the scheduler.
+ *
+ * WHAT IS A THREAD?
+ * A thread is one "line of execution": its own position in the code
+ * (instruction pointer), its own registers and its own stack. The CPU can
+ * only run one at a time, but by switching between them many times per
+ * second, they all seem to run at once. Each thread believes it has the
+ * CPU to itself; the switching is invisible to it.
+ *
+ * Until now LearnOS had exactly one line of execution: boot, then the
+ * shell. Now the shell is just one thread among several, and anything that
+ * waits (for a key, for a timer, for a lock) lets the others run.
+ *
+ * THE LIFE OF A THREAD
+ *
+ *    thread_create()                        (finished: thread_exit
+ *          |                                 or returned from entry)
+ *          v                                          ^
+ *        READY  --- scheduler picks it ---> RUNNING --+
+ *          ^    <-- time slice used up ---    |
+ *          |                                  | waits for something
+ *          +------- woken up / timeout ---- BLOCKED
+ *
+ * Exactly one thread is RUNNING. READY threads wait in the "run queue" and
+ * get the CPU in turn ("round robin"), each for a time slice of 10 ms.
+ * When nothing at all is ready, the special "idle" thread runs: it halts
+ * the CPU until the next interrupt, saving power.
+ *
+ * WHO FREES A THREAD?
+ * thread_create() returns a handle. The creator must give it back exactly
+ * once, with either:
+ *   thread_join(t, &code)  - wait for the thread to finish, get its exit
+ *                            code, release the handle; or
+ *   thread_detach(t)       - "I don't care when it finishes".
+ * The thread's stack is freed as soon as it exits; its small descriptor
+ * when both the thread has exited AND the handle was given back.
+ */
+#ifndef SCHED_THREAD_H
+#define SCHED_THREAD_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "lib/list.h"
+#include "sched/wait.h"
+
+#define THREAD_NAME_MAX     32
+#define THREAD_STACK_PAGES  4       /* 16 KiB, plus a guard page below   */
+#define SCHED_SLICE_MS      10      /* how long a thread may run in turn */
+
+enum thread_state {
+    THREAD_READY,       /* waiting for its turn on the CPU     */
+    THREAD_RUNNING,     /* on the CPU right now                */
+    THREAD_BLOCKED,     /* waiting for an event or a timeout   */
+    THREAD_DEAD,        /* finished                            */
+};
+
+/* A thread runs this function. Its return value is the exit code. */
+typedef int (*thread_entry_t)(void *argument);
+
+struct thread {
+    /* Where the thread's stack pointer was when it was switched out.
+     * context_switch.asm saves and loads it. */
+    uint64_t           saved_rsp;
+    uint64_t           magic;           /* THREAD_MAGIC: catches corruption  */
+
+    uint64_t           id;
+    char               name[THREAD_NAME_MAX];
+    enum thread_state  state;
+    int                exit_code;
+
+    uint8_t           *stack;           /* lowest address of the stack       */
+    size_t             stack_pages;
+
+    thread_entry_t     entry;
+    void              *argument;
+
+    /* References: one while the thread is alive, one for the creator's
+     * handle. The descriptor is freed when both are gone. */
+    uint32_t           references;
+    bool               handle_released;
+
+    /* Scheduling. A thread is in at most ONE of: the run queue, or one
+     * wait queue - so they share run_node. */
+    struct list_node   run_node;
+    struct list_node   sleep_node;      /* in the timeout list, if any       */
+    struct list_node   all_node;        /* in the list of all threads        */
+    struct wait_queue *waiting_on;      /* the wait queue it's on, or NULL   */
+    uint64_t           wake_tick;       /* deadline, if in the timeout list  */
+    int                wait_result;     /* 0 = woken, -ETIMEDOUT             */
+    uint32_t           slice_left;      /* timer ticks left in its turn      */
+    uint64_t           cpu_ticks;       /* total CPU time used, in ticks     */
+
+    struct wait_queue  exit_waiters;    /* threads in thread_join()          */
+};
+
+/*
+ * Start a new kernel thread running entry(argument). It is runnable
+ * immediately. `name` is copied (and shortened if needed).
+ * Returns NULL if there isn't enough memory.
+ */
+struct thread *thread_create(const char *name, thread_entry_t entry, void *argument);
+
+/* Wait until `t` has finished; return its exit code; release the handle. */
+int  thread_join(struct thread *t);
+
+/* Release the handle without waiting. */
+void thread_detach(struct thread *t);
+
+/* Finish the calling thread. (Returning from the entry function does the
+ * same, with its return value as the code.) */
+__attribute__((noreturn)) void thread_exit(int exit_code);
+
+/* Let other ready threads run first; come back later. */
+void thread_yield(void);
+
+/* Sleep for at least `milliseconds`. Other threads run meanwhile. */
+void thread_sleep_ms(uint64_t milliseconds);
+
+struct thread *thread_current(void);
+
+/* Name of the running thread, safe to call at any time (even in a crash,
+ * or before the scheduler started). */
+const char *thread_current_name(void);
+
+const char *thread_state_name(enum thread_state state);
+
+/*
+ * May the caller block (sleep)? Panics with an explanation if not:
+ * before the scheduler started, inside an interrupt handler, with
+ * interrupts off, or while holding a spinlock.
+ */
+void sched_assert_may_block(void);
+
+/* Turn the code that is running now (kmain, on its boot stack) into the
+ * first thread, and create the idle thread. Interrupts must be off. */
+void sched_init(uint8_t *boot_stack, size_t boot_stack_pages);
+bool sched_started(void);
+
+/* Called by the timer interrupt on every tick. */
+void sched_tick(uint64_t now);
+
+/* Called at the end of every hardware interrupt: switch threads if one is
+ * due (the time slice ran out, or a woken thread should run). */
+void sched_irq_exit(void);
+
+/* Information for the `ps` command. */
+struct thread_info {
+    uint64_t          id;
+    char              name[THREAD_NAME_MAX];
+    enum thread_state state;
+    uint64_t          cpu_ms;
+    size_t            stack_size;
+    size_t            stack_used;       /* deepest the stack has ever been */
+};
+
+/* Copy information about up to `max` threads; returns how many. */
+size_t thread_snapshot(struct thread_info *out, size_t max);
+
+struct sched_stats {
+    uint64_t threads;
+    uint64_t context_switches;
+    uint64_t idle_ms;           /* time with nothing to do  */
+    uint64_t total_ms;          /* time since the scheduler started */
+};
+void sched_get_stats(struct sched_stats *out);
+
+#endif

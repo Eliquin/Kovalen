@@ -23,6 +23,12 @@
  * also block interrupts while holding the lock: spin_lock_irqsave().
  * USE spin_lock_irqsave() FOR ANY DATA AN INTERRUPT HANDLER TOUCHES.
  *
+ * PREEMPTION
+ * Holding a spinlock also blocks thread switches (see sched/preempt.h): a
+ * thread must never be put aside while others may be spinning on its lock.
+ * The flip side: NEVER sleep (block) while holding a spinlock. The
+ * scheduler checks this and panics if you do.
+ *
  * DEADLOCK DETECTION
  * A lock that never becomes free is a kernel bug. Instead of freezing
  * silently, we panic with the lock's name after spinning for a very long
@@ -34,6 +40,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "arch/x86_64/cpu.h"
+#include "sched/preempt.h"
 
 struct spinlock {
     volatile uint32_t locked;   /* 0 = free, 1 = taken                      */
@@ -51,6 +58,7 @@ __attribute__((noreturn)) void spinlock_deadlock(struct spinlock *lock);
 static inline void spin_lock(struct spinlock *lock)
 {
     uint64_t spins = 0;
+    preempt_disable();
     /*
      * __atomic_exchange_n writes 1 and returns the OLD value in one atomic
      * step. Old value 0 = it was free and now it's ours. Old value 1 = it
@@ -69,11 +77,22 @@ static inline void spin_lock(struct spinlock *lock)
     }
 }
 
+/* Take the lock only if it is free right now; never waits. */
+static inline bool spin_trylock(struct spinlock *lock)
+{
+    preempt_disable();
+    if (__atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE) == 0)
+        return true;
+    preempt_enable();
+    return false;
+}
+
 static inline void spin_unlock(struct spinlock *lock)
 {
     /* __ATOMIC_RELEASE: everything done inside the lock is visible to
      * others before they can see the lock as free. */
     __atomic_store_n(&lock->locked, 0, __ATOMIC_RELEASE);
+    preempt_enable();
 }
 
 /* Lock + block interrupts. Returns the old interrupt state for unlock. */
@@ -86,8 +105,11 @@ static inline uint64_t spin_lock_irqsave(struct spinlock *lock)
 
 static inline void spin_unlock_irqrestore(struct spinlock *lock, uint64_t flags)
 {
-    spin_unlock(lock);
+    __atomic_store_n(&lock->locked, 0, __ATOMIC_RELEASE);
+    preempt_enable_no_resched();
     irq_restore(flags);
+    /* Only now, with interrupts back on, may a postponed switch happen. */
+    preempt_check_resched();
 }
 
 static inline bool spin_is_locked(const struct spinlock *lock)

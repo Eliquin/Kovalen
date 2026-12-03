@@ -4,8 +4,8 @@
 
 void keyboard_init(void);
 
-/* Wait until a key is pressed and return its character. Interrupts must
- * be enabled. The CPU sleeps while waiting. */
+/* Wait until a key is pressed and return its character. The calling
+ * thread sleeps meanwhile; other threads keep running. */
 char keyboard_getc(void);
 
 #endif

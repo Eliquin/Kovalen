@@ -24,8 +24,12 @@ understand all of it.
   memory and detection of invalid or double frees
 - Crash reports: every CPU exception or failed check prints the registers
   and a **stack trace** instead of silently resetting
-- Drivers: PIT timer (100 Hz) and PS/2 keyboard
-- A little shell: `help`, `clear`, `echo`, `info`, `mem`, `uptime`, `sleep`, `crash`, `reboot`
+- Multitasking: kernel threads with guard-paged stacks, a preemptive
+  round-robin scheduler (10 ms slices), sleeping, wait queues, mutexes
+  and semaphores; the CPU halts when there is nothing to do
+- Drivers: PIT timer (1000 Hz), real-time clock (the date), PS/2 keyboard
+- A little shell: `help`, `clear`, `echo`, `info`, `mem`, `uptime`, `date`,
+  `ps`, `sleep`, `crash`, `reboot`
 - An automated in-kernel test suite (`make test`)
 
 See [ROADMAP.md](ROADMAP.md) for where it's going: the goal is a simple
@@ -66,15 +70,18 @@ Read the files in the order the computer runs them:
 | 9 | `src/arch/x86_64/idt.c`, `interrupts.asm` | **The hardest part:** how interrupts work |
 | 10 | `src/lib/panic.c`, `src/arch/x86_64/stacktrace.c` | Stopping safely after a bug; finding the cause |
 | 11 | `src/arch/x86_64/probe.asm`, `extable.c` | Memory accesses that are *allowed* to fail |
-| 12 | `src/sync/spinlock.h` | Why shared data needs locks, and how they work |
+| 12 | `src/sync/spinlock.h`, `src/sched/preempt.h` | Why shared data needs locks, and how they work |
 | 13 | `src/mm/memory.h`, `src/mm/pmm.c` | Physical vs virtual memory; handing out RAM pages |
 | 14 | `src/arch/x86_64/paging.h`, `src/mm/vmm.c` | Page tables, permissions (W^X, no-execute), guard pages |
 | 15 | `src/mm/kheap.c` | `kmalloc`/`kfree`: a slab allocator with corruption checks |
 | 16 | `src/arch/x86_64/pic.c` | How devices signal the CPU |
-| 17 | `src/drivers/timer.c` | Counting time |
-| 18 | `src/drivers/keyboard.c` | A real driver: scancodes, Shift, a ring buffer |
-| 19 | `src/shell/shell.c` | Putting it together. **Add your own commands here!** |
-| 20 | `src/test/ktest.h`, any `*_test.c` | How the kernel tests itself |
+| 17 | `src/drivers/timer.c`, `src/drivers/rtc.c`, `src/lib/time.c` | Counting time; reading the date; calendar maths |
+| 18 | `src/lib/list.h` | The linked list used everywhere in the kernel |
+| 19 | `src/sched/thread.h`, `context_switch.asm`, `sched.c` | **Multitasking:** threads, switching, the scheduler |
+| 20 | `src/sched/wait.h`, `src/sync/mutex.c`, `semaphore.c` | Sleeping until something happens; locks that sleep |
+| 21 | `src/drivers/keyboard.c` | A real driver: scancodes, Shift, a ring buffer, waking a waiting thread |
+| 22 | `src/shell/shell.c` | Putting it together. **Add your own commands here!** |
+| 23 | `src/test/ktest.h`, any `*_test.c` | How the kernel tests itself |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -165,7 +172,7 @@ line number, run this in WSL:
 addr2line -f -e build/kernel.elf 0xffffffff80003220
 ```
 
-Try `crash divide`, `crash pagefault`, `crash stack`, `crash overflow` or `crash assert` in
+Try `crash divide`, `crash pagefault`, `crash stack`, `crash overflow`, `crash mutex` or `crash assert` in
 the shell to see each kind of report. Use the same `build/kernel.elf` the ISO
 was built from, or the addresses won't match.
 
@@ -178,6 +185,8 @@ try on your own in the meantime:
 2. **Write a test** for something, and see it run with `make test`.
 3. **Add a `heap` command** that `kmalloc`s a few blocks and shows the
    `mem` statistics changing, then frees them again.
+4. **Add a `clock` command** that starts a thread printing the time every
+   second (`thread_create` + `thread_sleep_ms`), then watch it in `ps`.
 
 The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
 

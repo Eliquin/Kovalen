@@ -1,0 +1,256 @@
+/*
+ * sched_test.c - tests for threads, the scheduler and wait queues.
+ *
+ * A RULE FOR THESE TESTS: a failed KCHECK returns from the test at once.
+ * If threads were still running at that point, they would keep using the
+ * test's data after it is gone. So every test first joins all its threads,
+ * and only THEN checks the results. Shared data is `static`.
+ */
+#include <stdint.h>
+#include "sched/thread.h"
+#include "sched/wait.h"
+#include "drivers/timer.h"
+#include "mm/pmm.h"
+#include "mm/kheap.h"
+#include "mm/memory.h"
+#include "lib/errno.h"
+#include "lib/string.h"
+#include "test/ktest.h"
+
+static int return_double(void *argument)
+{
+    return (int)(uintptr_t)argument * 2;
+}
+
+static int exit_early(void *argument)
+{
+    thread_exit((int)(uintptr_t)argument);
+}
+
+KTEST(thread_runs_and_join_returns_its_exit_code)
+{
+    struct thread *a = thread_create("double", return_double, (void *)21);
+    struct thread *b = thread_create("exit early", exit_early, (void *)7);
+    KCHECK(a != NULL && b != NULL);
+    int code_a = thread_join(a);
+    int code_b = thread_join(b);
+    KCHECK_EQ(code_a, 42);
+    KCHECK_EQ(code_b, 7);
+}
+
+KTEST(thread_join_after_the_thread_already_finished)
+{
+    struct thread *t = thread_create("quick", return_double, (void *)5);
+    KCHECK(t != NULL);
+    thread_sleep_ms(20);              /* it has long finished by now */
+    KCHECK_EQ(thread_join(t), 10);
+}
+
+static uint64_t free_pages(void)
+{
+    struct pmm_stats s;
+    pmm_get_stats(&s);
+    return s.free_pages;
+}
+
+static uint64_t live_allocations(void)
+{
+    struct kheap_stats s;
+    kheap_get_stats(&s);
+    return s.live_allocations;
+}
+
+KTEST(threads_give_back_all_their_memory)
+{
+    /* Warm up once, so caches inside the heap are already filled and
+     * don't count as a "leak". */
+    thread_join(thread_create("warmup", return_double, NULL));
+    uint64_t pages_before = free_pages();
+    uint64_t allocations_before = live_allocations();
+    struct sched_stats stats_before;
+    sched_get_stats(&stats_before);
+
+    enum { BATCH = 20, ROUNDS = 5 };
+    static struct thread *batch[BATCH];
+    int sum = 0;
+    for (int round = 0; round < ROUNDS; round++) {
+        for (int i = 0; i < BATCH; i++)
+            batch[i] = thread_create("batch", return_double, (void *)(uintptr_t)i);
+        for (int i = 0; i < BATCH; i++)
+            if (batch[i] != NULL)
+                sum += thread_join(batch[i]);
+    }
+    /* Detached threads must clean up after themselves too. */
+    for (int i = 0; i < BATCH; i++) {
+        struct thread *t = thread_create("detached", return_double, NULL);
+        if (t != NULL)
+            thread_detach(t);
+    }
+    thread_sleep_ms(50);              /* let them run and exit */
+
+    struct sched_stats stats_after;
+    sched_get_stats(&stats_after);
+    KCHECK_EQ(sum, ROUNDS * (BATCH * (BATCH - 1)));   /* 2 * (0+1+...+19) per round */
+    KCHECK_EQ(stats_after.threads, stats_before.threads);
+    KCHECK(stats_after.context_switches > stats_before.context_switches);
+    KCHECK_EQ(live_allocations(), allocations_before);
+    KCHECK_EQ(free_pages(), pages_before);
+}
+
+/* --- preemption: a thread that never gives up the CPU voluntarily --- */
+
+static volatile bool spin_stop;
+static volatile uint64_t spin_counts[3];
+
+static int spin_forever(void *argument)
+{
+    volatile uint64_t *counter = argument;
+    while (!spin_stop)
+        (*counter)++;                 /* no sleeping, no yielding */
+    return 0;
+}
+
+KTEST(preemption_shares_the_cpu_between_busy_threads)
+{
+    spin_stop = false;
+    struct thread *spinners[3];
+    for (int i = 0; i < 3; i++) {
+        spin_counts[i] = 0;
+        spinners[i] = thread_create("spinner", spin_forever, (void *)&spin_counts[i]);
+    }
+
+    /* If preemption didn't work, the first spinner would keep the CPU
+     * forever and this sleep would never end. */
+    uint64_t start = timer_uptime_ms();
+    thread_sleep_ms(200);
+    uint64_t slept = timer_uptime_ms() - start;
+    spin_stop = true;
+    for (int i = 0; i < 3; i++)
+        if (spinners[i] != NULL)
+            thread_join(spinners[i]);
+
+    for (int i = 0; i < 3; i++) {
+        KCHECK(spinners[i] != NULL);
+        KCHECK(spin_counts[i] > 0);   /* every spinner got CPU time */
+    }
+    KCHECK(slept >= 200 && slept < 400);
+}
+
+KTEST(sleep_lasts_at_least_as_long_as_asked)
+{
+    static const uint64_t durations[] = { 1, 10, 55 };
+    for (size_t i = 0; i < 3; i++) {
+        uint64_t start = timer_ticks();
+        thread_sleep_ms(durations[i]);
+        uint64_t elapsed = timer_ticks_to_ms(timer_ticks() - start);
+        KCHECK(elapsed >= durations[i]);
+        KCHECK(elapsed <= durations[i] + 20);
+    }
+}
+
+KTEST(timer_conversions_round_correctly)
+{
+    KCHECK_EQ(timer_ms_to_ticks(0), 0);
+    KCHECK(timer_ticks_to_ms(timer_ms_to_ticks(1)) >= 1);
+    KCHECK(timer_ticks_to_ms(timer_ms_to_ticks(1000)) >= 1000);
+    KCHECK(timer_ms_to_ticks(1000) <= 1001);
+    /* An hour of ticks is an hour (within the crystal's rounding). */
+    uint64_t hour = timer_ticks_to_ms(timer_ms_to_ticks(3600000));
+    KCHECK(hour >= 3600000 && hour <= 3600001);
+    /* Absurd values don't overflow into tiny ones. */
+    KCHECK(timer_ms_to_ticks(UINT64_MAX) > timer_ms_to_ticks(1000000000));
+}
+
+/* --- wait queues --- */
+
+static struct wait_queue test_queue = WAIT_QUEUE_INIT(test_queue, "test");
+static volatile bool test_event;
+static volatile int woken_count;
+
+static int wait_for_event(void *argument)
+{
+    (void)argument;
+    uint64_t flags = irq_save();
+    while (!test_event)
+        wait_queue_wait(&test_queue, NULL, WAIT_FOREVER);
+    woken_count++;
+    irq_restore(flags);
+    return 0;
+}
+
+KTEST(wait_queue_wakes_every_waiter)
+{
+    test_event = false;
+    woken_count = 0;
+    enum { N = 5 };
+    struct thread *waiters[N];
+    for (int i = 0; i < N; i++)
+        waiters[i] = thread_create("waiter", wait_for_event, NULL);
+    thread_sleep_ms(20);              /* all of them are asleep by now */
+
+    int asleep = woken_count;
+    uint64_t flags = irq_save();
+    test_event = true;
+    size_t woken = wait_queue_wake_all(&test_queue);
+    irq_restore(flags);
+    for (int i = 0; i < N; i++)
+        if (waiters[i] != NULL)
+            thread_join(waiters[i]);
+
+    KCHECK_EQ(asleep, 0);
+    KCHECK_EQ(woken, N);
+    KCHECK_EQ(woken_count, N);
+    KCHECK(wait_queue_empty(&test_queue));
+}
+
+KTEST(wait_queue_timeout_and_early_wakeup)
+{
+    struct wait_queue queue;
+    wait_queue_init(&queue, "local");
+
+    /* Nobody wakes us: times out after the deadline. */
+    uint64_t start = timer_uptime_ms();
+    uint64_t flags = irq_save();
+    int result = wait_queue_wait(&queue, NULL, timer_deadline_ms(30));
+    irq_restore(flags);
+    uint64_t waited = timer_uptime_ms() - start;
+    KCHECK_EQ(result, -ETIMEDOUT);
+    KCHECK(waited >= 30);
+    KCHECK(wait_queue_empty(&queue));     /* we were taken off the queue */
+
+    /* A deadline in the past doesn't sleep at all. */
+    flags = irq_save();
+    result = wait_queue_wait(&queue, NULL, timer_ticks());
+    irq_restore(flags);
+    KCHECK_EQ(result, -ETIMEDOUT);
+}
+
+KTEST(thread_create_fails_cleanly_without_memory)
+{
+    uint64_t allocations_before = live_allocations();
+    uint64_t pages_before = free_pages();
+
+    /* Take every free page, then try to create a thread. */
+    phys_addr_t list = PHYS_NULL;
+    for (;;) {
+        phys_addr_t page = pmm_alloc_page();
+        if (page == PHYS_NULL)
+            break;
+        *(phys_addr_t *)phys_to_virt(page) = list;
+        list = page;
+    }
+    struct thread *t = thread_create("doomed", return_double, NULL);
+    while (list != PHYS_NULL) {
+        phys_addr_t next = *(phys_addr_t *)phys_to_virt(list);
+        pmm_free_page(list);
+        list = next;
+    }
+    if (t != NULL)
+        thread_join(t);
+
+    KCHECK(t == NULL);
+    KCHECK_EQ(live_allocations(), allocations_before);
+    /* Page tables created on the way may stay (kernel-half tables are
+     * kept), and the heap may keep one cached slab page. */
+    KCHECK(pages_before - free_pages() <= 3);
+}

@@ -24,6 +24,9 @@
 #include "arch/x86_64/idt.h"
 #include "arch/x86_64/pic.h"
 #include "drivers/keyboard.h"
+#include "sync/spinlock.h"
+#include "sched/wait.h"
+#include "sched/thread.h"
 
 #define KEYBOARD_DATA_PORT 0x60
 
@@ -62,10 +65,16 @@ static int caps_lock;
  * writes at `head`, the shell reads at `tail`. When an index reaches the end
  * it wraps back to 0 - like a ring. If the user types faster than the shell
  * reads, keys wait here.
+ *
+ * Threads waiting for a key sleep on `key_waiters`; the interrupt handler
+ * wakes them. `buffer_lock` protects the buffer AND makes "check if empty,
+ * then sleep" one step (see wait.h - the lost wake-up trap).
  */
 #define BUFFER_SIZE 64
-static volatile char buffer[BUFFER_SIZE];
-static volatile unsigned head, tail;
+static char buffer[BUFFER_SIZE];
+static unsigned head, tail;
+static struct spinlock buffer_lock = SPINLOCK_INIT("keyboard buffer");
+static struct wait_queue key_waiters = WAIT_QUEUE_INIT(key_waiters, "keyboard");
 
 /* Called only from the interrupt handler (interrupts are off there). */
 static void buffer_put(char c)
@@ -123,8 +132,12 @@ static void keyboard_irq(struct interrupt_frame *frame)
             c = c - 'A' + 'a';
     }
 
-    if (c != 0)
+    if (c != 0) {
+        spin_lock(&buffer_lock);        /* interrupts are already off here */
         buffer_put(c);
+        wait_queue_wake_one(&key_waiters);
+        spin_unlock(&buffer_lock);
+    }
 }
 
 void keyboard_init(void)
@@ -140,23 +153,17 @@ void keyboard_init(void)
 
 char keyboard_getc(void)
 {
-    /* We wait for the keyboard interrupt; with interrupts off it would
-     * never come. */
-    KASSERT(interrupts_enabled());
+    /* Waiting for a key means sleeping: only allowed in a normal thread,
+     * not in an interrupt handler or while holding a spinlock. */
+    sched_assert_may_block();
 
-    for (;;) {
-        /*
-         * Check the buffer with interrupts OFF, so the keyboard interrupt
-         * can't change head/tail while we look at them.
-         */
-        interrupts_disable();
-        if (head != tail) {
-            char c = buffer[tail];
-            tail = (tail + 1) % BUFFER_SIZE;
-            interrupts_enable();
-            return c;
-        }
-        /* Empty: sleep until the next interrupt (atomically, see cpu.h). */
-        cpu_enable_interrupts_and_halt();
-    }
+    uint64_t flags = spin_lock_irqsave(&buffer_lock);
+    /* Nothing there yet: sleep until the interrupt handler wakes us. The
+     * CPU runs other threads (or idles) meanwhile. */
+    while (head == tail)
+        wait_queue_wait(&key_waiters, &buffer_lock, WAIT_FOREVER);
+    char c = buffer[tail];
+    tail = (tail + 1) % BUFFER_SIZE;
+    spin_unlock_irqrestore(&buffer_lock, flags);
+    return c;
 }

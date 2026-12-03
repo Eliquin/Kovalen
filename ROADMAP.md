@@ -71,19 +71,22 @@ Things every later stage depends on.
 
 ## Stage 3 - Time and multitasking
 
-- [ ] Real-time clock (CMOS): the current date and time, for file
+- [x] Real-time clock (CMOS): the current date and time, for file
       timestamps and the desktop clock
-- [ ] Kernel threads: each with its own stack (with guard page)
-- [ ] Preemptive scheduler driven by the timer interrupt
-- [ ] Sleeping, wait queues, mutexes, semaphores
-- [ ] Input drivers wake waiting threads instead of busy-waiting
+- [x] Kernel threads: each with its own stack (with guard page)
+- [x] Preemptive scheduler driven by the timer interrupt
+- [x] Sleeping, wait queues, mutexes, semaphores
+- [x] Input drivers wake waiting threads instead of busy-waiting
 
 ## Stage 4 - Programs and protection
 
 This is what makes the OS crash-resilient: a buggy app is killed, the
 kernel and other apps keep running.
 
-- [ ] User mode (ring 3) with its own address space per process
+- [ ] User mode (ring 3) with its own address space per process; each
+      thread gets a kernel stack for system calls (TSS RSP0 on every switch)
+      and its floating-point/SSE registers saved on every switch (the
+      kernel itself uses none, so Stage 3 doesn't need to)
 - [ ] System calls (the API programs use to ask the kernel for things)
 - [ ] Load programs from ELF files
 - [ ] Processes: create, exit, wait, kill; a crashing program is cleaned up

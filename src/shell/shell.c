@@ -16,6 +16,11 @@
 #include "drivers/timer.h"
 #include "arch/x86_64/io.h"
 #include "arch/x86_64/cpu.h"
+#include "drivers/rtc.h"
+#include "lib/time.h"
+#include "mm/kheap.h"
+#include "sched/thread.h"
+#include "sync/mutex.h"
 
 #define LINE_MAX 128
 
@@ -37,9 +42,58 @@ static void cmd_echo(const char *args)
 static void cmd_uptime(const char *args)
 {
     (void)args;
-    uint64_t ticks = timer_ticks();
-    uint64_t seconds = ticks / TIMER_HZ;
-    kprintf("Up for %lu seconds (%lu timer ticks)\n", seconds, ticks);
+    uint64_t ms = timer_uptime_ms();
+    uint64_t seconds = ms / 1000;
+    kprintf("Up for %luh %02lum %02lus (%lu timer ticks)\n",
+            seconds / 3600, seconds / 60 % 60, seconds % 60, timer_ticks());
+}
+
+static void cmd_date(const char *args)
+{
+    (void)args;
+    int64_t now;
+    if (!time_now(&now)) {
+        kprintf("The date is unknown (the real-time clock could not be read).\n");
+        return;
+    }
+    struct date_time dt;
+    time_from_unix(now, &dt);
+    char text[TIME_STRING_SIZE];
+    time_format(&dt, text);
+    kprintf("%s\n", text);
+}
+
+/* List every thread: what it's doing, how much CPU time it used, and how
+ * much of its stack it has needed so far. */
+static void cmd_ps(const char *args)
+{
+    (void)args;
+    enum { MAX_SHOWN = 64 };
+    struct thread_info *list = kmalloc(MAX_SHOWN * sizeof *list);
+    if (list == NULL) {
+        kprintf("ps: out of memory\n");
+        return;
+    }
+    size_t count = thread_snapshot(list, MAX_SHOWN);
+
+    struct sched_stats stats;
+    sched_get_stats(&stats);
+
+    kprintf("  ID  %-20s %-8s %10s  %s\n", "NAME", "STATE", "CPU (ms)", "STACK USED");
+    for (size_t i = 0; i < count; i++) {
+        const struct thread_info *t = &list[i];
+        kprintf("%4lu  %-20s %-8s %10lu  %lu of %lu KiB\n", t->id, t->name,
+                thread_state_name(t->state), t->cpu_ms,
+                (t->stack_used + 1023) / 1024, t->stack_size / 1024);
+    }
+    if (stats.threads > count)
+        kprintf("  ... and %lu more\n", stats.threads - count);
+
+    uint64_t busy = stats.total_ms > stats.idle_ms ? stats.total_ms - stats.idle_ms : 0;
+    uint64_t percent = stats.total_ms ? busy * 100 / stats.total_ms : 0;
+    kprintf("%lu threads, %lu context switches, CPU busy %lu%% of the time\n",
+            stats.threads, stats.context_switches, percent);
+    kfree(list);
 }
 
 static void cmd_mem(const char *args)
@@ -56,12 +110,22 @@ static void cmd_info(const char *args)
     kprintf("Kernel code is at %p\n", (void *)&cmd_info);
 }
 
-/* Wait 3 seconds, so you can see the timer working. */
+/* Sleep for some seconds (default 3). The shell thread sleeps; the CPU
+ * is free for other threads (or idles) meanwhile. */
 static void cmd_sleep(const char *args)
 {
-    (void)args;
-    kprintf("Sleeping for 3 seconds...\n");
-    timer_sleep_ms(3000);
+    uint64_t seconds = 0;
+    for (const char *p = args; *p; p++) {
+        if (*p < '0' || *p > '9' || seconds > 86400) {
+            kprintf("Usage: sleep [seconds]  (a whole number, at most 86400)\n");
+            return;
+        }
+        seconds = seconds * 10 + (uint64_t)(*p - '0');
+    }
+    if (*args == '\0')
+        seconds = 3;
+    kprintf("Sleeping for %lu second(s)...\n", seconds);
+    thread_sleep_ms(seconds * 1000);
     kprintf("Awake!\n");
 }
 
@@ -75,6 +139,8 @@ static void cmd_sleep(const char *args)
  *               stack from the TSS (gdt.c) this would reset the computer.
  *   overflow  - endless recursion: the stack grows down into its GUARD
  *               PAGE (see vmm_alloc), and the report names the cause.
+ *   mutex     - locking a mutex twice: a deadlock, detected and reported
+ *               instead of freezing the system forever
  *   assert    - a failed KASSERT: a kernel bug detected by our own checks
  */
 /*
@@ -120,13 +186,18 @@ static void cmd_crash(const char *args)
     } else if (strcmp(args, "overflow") == 0) {
         kprintf("Recursing forever on purpose, until the stack overflows...\n");
         recurse_forever(0);
+    } else if (strcmp(args, "mutex") == 0) {
+        kprintf("Locking the same mutex twice on purpose...\n");
+        static struct mutex demo = MUTEX_INIT(demo, "crash demo");
+        mutex_lock(&demo);
+        mutex_lock(&demo);
     } else if (strcmp(args, "assert") == 0) {
         kprintf("Failing an assertion on purpose...\n");
         int two = 2;
         __asm__ volatile ("" : "+r"(two));   /* hide the value from the optimiser */
         KASSERT(two + two == 5);
     } else {
-        kprintf("Usage: crash divide | pagefault | stack | overflow | assert\n"
+        kprintf("Usage: crash divide | pagefault | stack | overflow | mutex | assert\n"
                 "Each stops the kernel with an error report.\n");
     }
 }
@@ -167,8 +238,10 @@ static const struct command commands[] = {
     { "info",   cmd_info,   "show system information" },
     { "mem",    cmd_mem,    "show the memory map and free RAM" },
     { "uptime", cmd_uptime, "time since boot" },
-    { "sleep",  cmd_sleep,  "wait 3 seconds using the timer" },
-    { "crash",  cmd_crash,  "crash on purpose: divide|pagefault|stack|overflow|assert" },
+    { "date",   cmd_date,   "show the current date and time" },
+    { "ps",     cmd_ps,     "list the running threads" },
+    { "sleep",  cmd_sleep,  "sleep for some seconds, e.g. 'sleep 5'" },
+    { "crash",  cmd_crash,  "crash on purpose: divide|pagefault|stack|overflow|mutex|assert" },
     { "reboot", cmd_reboot, "restart the computer" },
 };
 
@@ -192,20 +265,20 @@ static void read_line(char *line)
         char c = keyboard_getc();
 
         if (c == '\n') {
-            kputc('\n');
+            kprintf("\n");
             line[length] = '\0';
             return;
         }
         if (c == '\b') {
             if (length > 0) {        /* don't delete past the prompt */
                 length--;
-                kputc('\b');
+                kprintf("\b");
             }
             continue;
         }
         if (c >= ' ' && length < LINE_MAX - 1) {   /* printable characters only */
             line[length++] = c;
-            kputc(c);
+            kprintf("%c", c);
         }
     }
 }

@@ -14,6 +14,7 @@
 #include "arch/x86_64/stacktrace.h"
 #include "arch/x86_64/probe.h"
 #include "mm/vmm.h"
+#include "sched/thread.h"
 #include "lib/kprintf.h"
 #include "lib/panic.h"
 
@@ -49,6 +50,15 @@ extern uint64_t isr_stub_table[48];
 
 /* For each hardware IRQ (0-15): which C function to call, if any. */
 static irq_handler_t irq_handlers[16];
+
+/* How many hardware interrupt handlers are running (0 or 1: handlers run
+ * with interrupts off, so they never nest). */
+static volatile uint32_t irq_nesting;
+
+bool in_interrupt(void)
+{
+    return irq_nesting != 0;
+}
 
 /* Names for the CPU exceptions, for nice error messages. */
 static const char *const exception_names[32] = {
@@ -142,6 +152,8 @@ __attribute__((noreturn)) static void handle_exception(struct interrupt_frame *f
 
     uint64_t n = f->vector;
     kprintf_unlocked("\n*** CPU EXCEPTION %lu: %s ***\n", n, exception_names[n]);
+    kprintf_unlocked("  in thread '%s'%s\n", thread_current_name(),
+                     in_interrupt() ? ", inside an interrupt handler" : "");
 
     if (n == EXCEPTION_PAGE_FAULT)
         explain_page_fault(f->error_code);
@@ -208,11 +220,26 @@ void interrupt_handler(struct interrupt_frame *frame)
         if (pic_is_spurious(irq))
             return;
 
+        irq_nesting++;
         if (irq_handlers[irq])
             irq_handlers[irq](frame);
 
-        /* Tell the interrupt controller we are done (see pic.c). */
+        /* Tell the interrupt controller we are done (see pic.c). This
+         * must happen BEFORE a possible thread switch below: the other
+         * thread may run for a long time, and until the EOI the PIC
+         * delivers no more interrupts of this kind - not even the timer. */
         pic_send_eoi(irq);
+        irq_nesting--;
+
+        /*
+         * PREEMPTION. If the handler decided another thread should run
+         * (the timer ended the time slice, or the keyboard woke a waiting
+         * thread), switch now. This thread's registers stay saved on its
+         * stack in `frame`; when the scheduler switches back to it, we
+         * return from here and "iretq" continues it exactly where it was
+         * interrupted - it never notices it was paused.
+         */
+        sched_irq_exit();
         return;
     }
 

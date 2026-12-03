@@ -22,6 +22,7 @@
 #include "drivers/screen.h"
 #include "drivers/serial.h"
 #include "sync/spinlock.h"
+#include "arch/x86_64/idt.h"
 
 /* ========================================================== the engine === */
 
@@ -280,10 +281,21 @@ size_t ksnprintf(char *buffer, size_t size, const char *format, ...)
 /* ================================== output to the screen + serial port === */
 
 /*
- * The console lock. Without it, if a timer interrupt printed something while
- * the shell was in the middle of printing a line, the two texts would be
- * mixed together character by character. Holding the lock with interrupts
- * blocked makes each kprintf call appear as one whole piece.
+ * The console lock. Without it, two threads printing at the same time would
+ * have their texts mixed together character by character. Holding the lock
+ * makes each kprintf call appear as one whole piece.
+ *
+ * The lock does NOT block interrupts. Printing is slow (the serial port
+ * sends ~11 characters per millisecond; scrolling the screen copies
+ * megabytes), and with interrupts blocked that long the timer would lose
+ * ticks and the clock would fall behind. Holding a spinlock already blocks
+ * thread switches, which is all we need between threads.
+ *
+ * The one tricky case is printing from an INTERRUPT handler: the thread it
+ * interrupted might be holding the lock, and would never get to release
+ * it while the handler waits. So in an interrupt handler we only TRY to
+ * take the lock; if it's busy, we print without it (text may get mixed,
+ * but nothing hangs).
  */
 static struct spinlock console_lock = SPINLOCK_INIT("console");
 
@@ -305,9 +317,16 @@ static void emit_to_console(char c, void *context)
 
 void kvprintf(const char *format, va_list args)
 {
-    uint64_t flags = spin_lock_irqsave(&console_lock);
+    if (in_interrupt()) {
+        bool locked = spin_trylock(&console_lock);
+        kvformat(emit_to_console, NULL, format, args);
+        if (locked)
+            spin_unlock(&console_lock);
+        return;
+    }
+    spin_lock(&console_lock);
     kvformat(emit_to_console, NULL, format, args);
-    spin_unlock_irqrestore(&console_lock, flags);
+    spin_unlock(&console_lock);
 }
 
 void kprintf(const char *format, ...)

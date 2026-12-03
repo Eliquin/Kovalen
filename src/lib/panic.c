@@ -9,6 +9,8 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/stacktrace.h"
 #include "test/ktest.h"
+#include "sched/thread.h"
+#include "arch/x86_64/idt.h"
 
 /* Becomes true the first time panic starts. */
 static volatile bool panicking;
@@ -62,7 +64,9 @@ void panic(const char *format, ...)
     char message[256];
     kvsnprintf(message, sizeof message, format, args);
     va_end(args);
-    kprintf_unlocked("%s\n\n", message);
+    kprintf_unlocked("%s\n", message);
+    kprintf_unlocked("(in thread '%s'%s)\n\n", thread_current_name(),
+                     in_interrupt() ? ", inside an interrupt handler" : "");
 
     /* Who called panic? __builtin_frame_address(0) is the current rbp. */
     stacktrace_print((uint64_t)__builtin_frame_address(0));

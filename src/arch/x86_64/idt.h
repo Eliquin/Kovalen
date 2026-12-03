@@ -3,6 +3,7 @@
 #define ARCH_X86_64_IDT_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 /*
  * Everything on the stack when interrupt_handler() is called, in memory
@@ -36,5 +37,12 @@ void idt_init(void);
  * disabled and must be quick.
  */
 void irq_register(int irq, irq_handler_t handler);
+
+/*
+ * Is the CPU running a hardware interrupt handler right now? Code that
+ * might sleep (wait for a lock, a key, ...) must never run there: an
+ * interrupt handler isn't a thread, so there is nothing to put to sleep.
+ */
+bool in_interrupt(void);
 
 #endif
