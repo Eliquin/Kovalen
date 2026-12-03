@@ -157,9 +157,12 @@ struct handle_wait {
 /* Filled in by SYS_SYSTEM_INFO. All sizes in bytes. */
 struct system_info {
     uint64_t uptime_ms;
-    uint64_t ram_total;         /* RAM the kernel manages                 */
-    uint64_t ram_free;
-    uint64_t ram_peak_used;     /* the most in use at once since boot     */
+    /* RAM, kept apart by meaning (see src/mm/mem_stats.h): */
+    uint64_t ram_reported;      /* described as RAM by the firmware's map  */
+    uint64_t ram_managed;       /* handed out by the kernel's page allocator */
+    uint64_t ram_available;     /* managed and free right now              */
+    uint64_t ram_peak_used;     /* the most managed RAM in use at once     */
+    uint64_t ram_reserved;      /* RAM never managed: kernel, firmware, broken */
     uint64_t kernel_heap;       /* the kernel's own allocations           */
     uint64_t kernel_heap_peak;
     uint64_t own_memory;        /* the calling program's private memory   */

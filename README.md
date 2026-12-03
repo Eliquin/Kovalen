@@ -40,7 +40,10 @@ understand all of it.
   process, the memory statistics and the last kernel messages. It always
   reaches the screen (taken back from the desktop by force) and the
   serial port, between fixed markers so tools can cut it out
-- Memory statistics (`mem`): RAM in use and its peak, the kernel heap by
+- Memory statistics (`mem`): RAM kept apart by meaning - **reported** by
+  the firmware's memory map (not the same as installed RAM), **managed**
+  by the page allocator, **available** now, **reserved** and
+  **reclaimable** (see `src/mm/mem_stats.h`) - then RAM in use and its peak, the kernel heap by
   size class with its peak and failed allocations, kernel address space,
   and each program's memory (also in `ps`, and in the desktop's About box)
 - Multitasking: kernel threads with guard-paged stacks, a preemptive
@@ -173,7 +176,7 @@ Read the files in the order the computer runs them:
 | # | File | What you learn |
 |---|------|----------------|
 | 1 | `limine.conf`, `linker.ld` | How the bootloader finds the kernel, and where each section goes in memory |
-| 2 | `src/kernel.c` | **Start here.** The boot sequence, in two phases |
+| 2 | `src/kernel.c` | **Start here.** The boot sequence, in two phases (and `arch/x86_64/stack_switch.asm`, the jump between them) |
 | 3 | `src/boot/boot_info.c` | Asking the bootloader for things, and copying the answers |
 | 4 | `src/arch/x86_64/io.h`, `cpu.h` | Talking to hardware ports; controlling interrupts |
 | 5 | `src/drivers/serial.c` | The simplest possible driver |
@@ -234,7 +237,7 @@ Read the files in the order the computer runs them:
 | 60 | `user/programs/imgview.c`, `gfxdemo.c`, `wmtest.c` | Programs in windows; testing a server by breaking its rules |
 | 61 | `src/session/session.h`, `session.c` | **The session:** desktop or console, and who owns the screen and the keyboard |
 | 62 | `src/lib/elf_symbols.c`, `src/lib/crash_report.c`, `src/arch/x86_64/idt.c` | Crash reports that explain themselves: function names, addresses in words |
-| 63 | `src/mm/mem_stats.c`, `src/lib/klog.c` | Memory statistics and peaks; a log with time stamps that survives a crash |
+| 63 | `src/mm/mem_stats.h`, `mem_stats.c`, `src/lib/klog.c` | What "how much RAM" means (five different answers); peaks; a log that survives a crash |
 | 64 | `tests/hw-matrix.sh` | Testing the whole boot on many machines, and the missing-device paths |
 
 ## Run it in VMware Workstation (Windows)
@@ -436,7 +439,7 @@ Stack trace (most recent call first):
 --- context ---
 LearnOS 0.1-dev (stage 8), built ...; up 10.307 s
 Thread 'main' (a kernel thread)
-Physical RAM:  505 MiB managed, 500 MiB free; in use 4.1 MiB, peak 16 MiB
+Page allocator: 505 MiB managed, 500 MiB available; in use 4.1 MiB, peak 16 MiB
 Kernel heap:   ...
 Last kernel messages:
   [   5.917] [ INFO ] Session: console (after the desktop closed by the user)

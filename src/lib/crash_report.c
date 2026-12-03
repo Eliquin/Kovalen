@@ -73,7 +73,7 @@ void crash_report_context(void)
     else
         kprintf_unlocked("Thread '%s' (a kernel thread)\n", thread_current_name());
 
-    mem_stats_print(kprintf_unlocked, "");
+    mem_stats_print(kprintf_unlocked, "", false);
 
     kprintf_unlocked("Last kernel messages:\n");
     klog_print_recent(RECENT_MESSAGES);

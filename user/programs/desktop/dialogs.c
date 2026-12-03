@@ -190,8 +190,10 @@ static void about_draw(struct window *w)
     struct system_info sys;
     bool have_sys = system_info(&sys) == 0;
     if (have_sys) {
-        snprintf(memory, sizeof memory, "%u MB free of %u MB (peak use %u MB)",
-                 (unsigned)(sys.ram_free >> 20), (unsigned)(sys.ram_total >> 20),
+        /* Available of MANAGED (what programs can actually get), not of
+         * the firmware's figure: see src/mm/mem_stats.h. */
+        snprintf(memory, sizeof memory, "%u MB available of %u MB (peak use %u MB)",
+                 (unsigned)(sys.ram_available >> 20), (unsigned)(sys.ram_managed >> 20),
                  (unsigned)(sys.ram_peak_used >> 20));
         if (sys.log_warnings + sys.log_failures == 0)
             strlcpy(health, "no problems reported", sizeof health);

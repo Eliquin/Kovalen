@@ -19,10 +19,14 @@ uint64_t extable_find_fixup(uint64_t rip)
 {
     /* The table is tiny (a handful of entries), so a simple scan is the
      * fastest option. A big kernel like Linux sorts it and uses binary
-     * search. */
-    for (const struct extable_entry *e = __extable_start; e < __extable_end; e++) {
-        if (e->instruction == rip)
-            return e->fixup;
+     * search. The entry count comes from the two linker addresses as
+     * INTEGERS: to C they are separate objects, which pointers may not be
+     * compared or subtracted across. */
+    size_t count = (size_t)((uintptr_t)__extable_end - (uintptr_t)__extable_start) /
+                   sizeof(struct extable_entry);
+    for (size_t i = 0; i < count; i++) {
+        if (__extable_start[i].instruction == rip)
+            return __extable_start[i].fixup;
     }
     return 0;
 }

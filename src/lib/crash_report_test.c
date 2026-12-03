@@ -135,7 +135,17 @@ KTEST(memory_statistics_track_peaks_and_classes)
 
     struct mem_summary m;
     mem_stats_summary(&m);
-    KCHECK(m.ram_total > 0 && m.ram_free <= m.ram_total);
-    KCHECK(m.ram_peak_used >= m.ram_total - m.ram_free);
+    KCHECK(m.ram_managed > 0 && m.ram_available <= m.ram_managed);
+    KCHECK(m.ram_peak_used >= m.ram_managed - m.ram_available);
+    /* The page allocator manages only RAM the map reports; the kernel image
+     * is reserved RAM; nothing is counted twice. */
+    KCHECK(m.ram_managed + m.ram_reserved <= m.ram_reported);
+
+    struct mem_map_summary map;
+    mem_map_summarize(&map);
+    KCHECK_EQ(map.reported_ram, m.ram_reported);
+    KCHECK(map.kernel_and_modules > 0);
+    KCHECK_EQ(map.reported_ram, map.usable + map.bootloader + map.kernel_and_modules +
+                                map.acpi_tables + map.acpi_nvs + map.bad);
     KCHECK(m.heap_peak >= m.heap_live);
 }

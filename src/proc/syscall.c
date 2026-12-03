@@ -140,9 +140,11 @@ static int64_t sys_system_info(uint64_t out, uint64_t a2, uint64_t a3, uint64_t 
     klog_get_counts(&counts);
     struct system_info info = {
         .uptime_ms = timer_uptime_ms(),
-        .ram_total = m.ram_total,
-        .ram_free = m.ram_free,
+        .ram_reported = m.ram_reported,
+        .ram_managed = m.ram_managed,
+        .ram_available = m.ram_available,
         .ram_peak_used = m.ram_peak_used,
+        .ram_reserved = m.ram_reserved,
         .kernel_heap = m.heap_live,
         .kernel_heap_peak = m.heap_peak,
         .own_memory = process_current()->private_pages * PAGE_SIZE,

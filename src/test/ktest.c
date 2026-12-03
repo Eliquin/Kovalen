@@ -43,7 +43,10 @@ void ktest_fail(struct ktest_context *ctx, const char *file, int line,
 
 bool ktest_run_all(void)
 {
-    size_t total = (size_t)(__kernel_tests_end - __kernel_tests_start);
+    /* The linker symbols are separate objects to C: compute the count from
+     * their addresses as integers, not by subtracting the pointers. */
+    size_t total = (size_t)((uintptr_t)__kernel_tests_end - (uintptr_t)__kernel_tests_start) /
+                   sizeof(__kernel_tests_start[0]);
     size_t passed = 0;
 
     tests_running = true;

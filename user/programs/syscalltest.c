@@ -328,9 +328,11 @@ static void test_system_info(void)
 {
     struct system_info info;
     EXPECT(system_info(&info), 0);
-    EXPECT(info.ram_total > 0, 1);
-    EXPECT(info.ram_free <= info.ram_total, 1);
-    EXPECT(info.ram_peak_used >= info.ram_total - info.ram_free, 1);
+    EXPECT(info.ram_managed > 0, 1);
+    EXPECT(info.ram_available <= info.ram_managed, 1);
+    EXPECT(info.ram_managed <= info.ram_reported, 1);
+    EXPECT(info.ram_reserved > 0, 1);           /* the kernel image, at least */
+    EXPECT(info.ram_peak_used >= info.ram_managed - info.ram_available, 1);
     EXPECT(info.kernel_heap_peak >= info.kernel_heap, 1);
     EXPECT(info.own_memory > 0, 1);             /* at least our stack */
     EXPECT(info.processes >= 1, 1);             /* at least us */

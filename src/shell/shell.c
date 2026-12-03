@@ -135,7 +135,7 @@ static void cmd_mem(const char *args)
         kprintf("Usage: mem [map]\n");
         return;
     }
-    mem_stats_print(kprintf, "");
+    mem_stats_print(kprintf, "", true);
 
     enum { PROCESSES_SHOWN = 64 };
     struct process_info *procs = kmalloc(PROCESSES_SHOWN * sizeof *procs);

@@ -1,18 +1,23 @@
 /*
- * mem_stats.c - the memory summary. See mem_stats.h.
+ * mem_stats.c - the memory summary. See mem_stats.h for what each figure
+ * means; the definitions there are the point of this file.
  */
 #include "mm/mem_stats.h"
 #include "mm/memory.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
 #include "mm/kheap.h"
+#include "boot/boot_info.h"
 #include "lib/kprintf.h"
+#include "lib/string.h"
 
 /* "512 MiB", "1.2 MiB", "640 KiB", "12 bytes" - into out[size]. */
 static void format_size(uint64_t bytes, char *out, size_t size)
 {
-    const uint64_t KiB = 1024, MiB = 1024 * 1024;
-    if (bytes >= 10 * MiB)
+    const uint64_t KiB = 1024, MiB = 1024 * 1024, GiB = MiB * 1024;
+    if (bytes >= 10 * GiB)
+        ksnprintf(out, size, "%lu GiB", bytes / GiB);
+    else if (bytes >= 10 * MiB)
         ksnprintf(out, size, "%lu MiB", bytes / MiB);
     else if (bytes >= MiB)
         ksnprintf(out, size, "%lu.%lu MiB", bytes / MiB, (bytes % MiB) * 10 / MiB);
@@ -22,21 +27,86 @@ static void format_size(uint64_t bytes, char *out, size_t size)
         ksnprintf(out, size, "%lu bytes", bytes);
 }
 
+void mem_map_summarize(struct mem_map_summary *out)
+{
+    memset(out, 0, sizeof *out);
+    const struct boot_info *boot = boot_info();
+    for (size_t i = 0; i < boot->memory_count; i++) {
+        const struct boot_memory_region *r = &boot->memory[i];
+        switch (r->type) {
+        case BOOT_MEMORY_USABLE:                 out->usable += r->length;             break;
+        case BOOT_MEMORY_BOOTLOADER_RECLAIMABLE: out->bootloader += r->length;         break;
+        case BOOT_MEMORY_KERNEL:                 out->kernel_and_modules += r->length; break;
+        case BOOT_MEMORY_ACPI_RECLAIMABLE:       out->acpi_tables += r->length;        break;
+        case BOOT_MEMORY_ACPI_NVS:               out->acpi_nvs += r->length;           break;
+        case BOOT_MEMORY_BAD:                    out->bad += r->length;                break;
+        case BOOT_MEMORY_FRAMEBUFFER:            out->framebuffer += r->length;        break;
+        case BOOT_MEMORY_RESERVED:
+            out->other_reserved += r->length;
+            out->other_reserved_areas++;
+            break;
+        default:                                 out->unknown += r->length;            break;
+        }
+    }
+    /* RAM by the map's own word for it; "reserved", the screen and unknown
+     * types are left out on purpose (mostly device ranges, not RAM). */
+    out->reported_ram = out->usable + out->bootloader + out->kernel_and_modules +
+                        out->acpi_tables + out->acpi_nvs + out->bad;
+}
+
 void mem_stats_summary(struct mem_summary *out)
 {
+    struct mem_map_summary map;
     struct pmm_stats p;
     struct kheap_stats h;
+    mem_map_summarize(&map);
     pmm_get_stats(&p);
     kheap_get_stats(&h);
-    out->ram_total = p.total_pages * PAGE_SIZE;
-    out->ram_free = p.free_pages * PAGE_SIZE;
+    out->ram_reported = map.reported_ram;
+    out->ram_managed = p.total_pages * PAGE_SIZE;
+    out->ram_available = p.free_pages * PAGE_SIZE;
     out->ram_peak_used = p.peak_used_pages * PAGE_SIZE;
+    out->ram_reserved = map.kernel_and_modules + map.acpi_nvs + map.bad;
+    out->ram_reclaimable = p.waiting_pages * PAGE_SIZE + map.acpi_tables;
     out->heap_live = h.live_bytes;
     out->heap_peak = h.peak_bytes;
     out->failed_allocations = p.failed_requests + h.failed_allocations;
 }
 
-void mem_stats_print(mem_stats_printer print, const char *indent)
+/* The memory-map part of the summary. */
+static void print_map(mem_stats_printer print, const char *indent, const struct pmm_stats *p)
+{
+    struct mem_map_summary m;
+    mem_map_summarize(&m);
+    char a[24], b[24], c[24];
+
+    format_size(m.reported_ram, a, sizeof a);
+    print("%sMemory map:    %s reported as RAM by the firmware (installed RAM may be "
+          "a little more)\n", indent, a);
+    format_size(p->total_pages * PAGE_SIZE, a, sizeof a);
+    format_size(p->free_pages * PAGE_SIZE, b, sizeof b);
+    print("%s  managed:     %s by the page allocator; %s available\n", indent, a, b);
+    format_size(p->waiting_pages * PAGE_SIZE, a, sizeof a);
+    format_size(m.acpi_tables, b, sizeof b);
+    print("%s  reclaimable: %s of bootloader data waiting; %s ACPI tables (kept: "
+          "power-off needs them)\n", indent, a, b);
+    format_size(m.kernel_and_modules, a, sizeof a);
+    format_size(m.acpi_nvs, b, sizeof b);
+    format_size(m.bad, c, sizeof c);
+    print("%s  reserved:    %s kernel and modules, %s firmware storage, %s broken\n",
+          indent, a, b, c);
+    format_size(m.other_reserved, a, sizeof a);
+    format_size(m.framebuffer, b, sizeof b);
+    print("%s  not RAM:     %lu other reserved area(s), %s (device and firmware ranges, "
+          "mostly not RAM); screen memory %s", indent, m.other_reserved_areas, a, b);
+    if (m.unknown > 0) {
+        format_size(m.unknown, c, sizeof c);
+        print("; %s of unknown type", c);
+    }
+    print("\n");
+}
+
+void mem_stats_print(mem_stats_printer print, const char *indent, bool with_map)
 {
     struct pmm_stats p;
     struct kheap_stats h;
@@ -45,13 +115,16 @@ void mem_stats_print(mem_stats_printer print, const char *indent)
     kheap_get_stats(&h);
     vmm_get_stats(&v);
 
+    if (with_map)
+        print_map(print, indent, &p);
+
     char total[24], free_[24], used[24], peak[24];
     format_size(p.total_pages * PAGE_SIZE, total, sizeof total);
     format_size(p.free_pages * PAGE_SIZE, free_, sizeof free_);
     format_size((p.total_pages - p.free_pages) * PAGE_SIZE, used, sizeof used);
     format_size(p.peak_used_pages * PAGE_SIZE, peak, sizeof peak);
-    print("%sPhysical RAM:  %s managed, %s free; in use %s, peak %s", indent, total, free_,
-          used, peak);
+    print("%sPage allocator: %s managed, %s available; in use %s, peak %s", indent, total,
+          free_, used, peak);
     if (p.failed_requests > 0)
         print(", %lu request(s) refused", p.failed_requests);
     print("\n");

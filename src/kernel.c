@@ -70,6 +70,8 @@
 #include "mm/kheap.h"
 #include "session/session.h"
 #include "lib/elf_symbols.h"
+#include "mm/mem_stats.h"
+#include "arch/x86_64/stack_switch.h"
 #include "sched/thread.h"
 #include "drivers/rtc.h"
 #include "arch/x86_64/user_mode.h"
@@ -164,6 +166,18 @@ extern char __kernel_text_start[], __kernel_text_end[];
 extern char __kernel_rodata_start[], __kernel_rodata_end[];
 extern char __kernel_data_start[], __kernel_data_end[];
 
+/*
+ * The size of the part of the kernel image between two linker symbols.
+ * Each symbol is its own object as far as C is concerned, so subtracting
+ * the pointers (`end - start`) is formally undefined - C only allows that
+ * within one array. Converting both to integers first is the correct way
+ * to do address arithmetic on separate linker-defined addresses.
+ */
+static inline uint64_t span_bytes(const char *start, const char *end)
+{
+    return (uint64_t)((uintptr_t)end - (uintptr_t)start);
+}
+
 static void log_bootloader(void)
 {
     const struct boot_info *boot = boot_info();
@@ -219,38 +233,38 @@ static void log_cpu_tables(void)
 }
 
 /* What the memory map says, added up by kind. */
+/*
+ * The boot log's memory lines. The categories (reported, managed,
+ * available, reserved, reclaimable) are defined in mm/mem_stats.h: the
+ * firmware's map is NOT a measurement of installed RAM, so it is never
+ * called that.
+ */
 static void log_physical_memory(void)
 {
-    const struct boot_info *boot = boot_info();
-    uint64_t ram = 0, bootloader = 0, kernel = 0, acpi = 0, bad = 0;
-    uint64_t reserved_regions = 0;
-    for (size_t i = 0; i < boot->memory_count; i++) {
-        const struct boot_memory_region *r = &boot->memory[i];
-        switch (r->type) {
-        case BOOT_MEMORY_USABLE:                 ram += r->length; break;
-        case BOOT_MEMORY_BOOTLOADER_RECLAIMABLE: ram += r->length; bootloader += r->length; break;
-        case BOOT_MEMORY_KERNEL:                 ram += r->length; kernel += r->length; break;
-        case BOOT_MEMORY_ACPI_RECLAIMABLE:
-        case BOOT_MEMORY_ACPI_NVS:               ram += r->length; acpi += r->length; break;
-        case BOOT_MEMORY_BAD:                    bad += r->length; break;
-        case BOOT_MEMORY_RESERVED:               reserved_regions++; break;
-        default:                                 break;
-        }
-    }
+    struct mem_map_summary m;
     struct pmm_stats p;
+    mem_map_summarize(&m);
     pmm_get_stats(&p);
-    klog_ok("Physical memory: %lu MiB of RAM, %lu MiB free", MIB(ram), free_mib());
-    klog_detail("%lu usable region(s); page bitmap uses %lu KiB",
-                p.region_count, KIB(p.bitmap_pages * PAGE_SIZE));
-    klog_detail("Kernel and programs: %lu KiB; ACPI tables: %lu KiB",
-                KIB(kernel), KIB(acpi));
-    klog_detail("Bootloader data: %lu KiB (given back once we no longer need it)",
-                KIB(bootloader));
-    /* Reserved areas are mostly device address ranges, not RAM: count
-     * them rather than add up their (often huge) sizes. */
-    klog_detail("%lu area(s) reserved for the firmware and devices", reserved_regions);
-    if (bad > 0)
-        klog_warn("%lu KiB of RAM is marked as broken and will not be used", KIB(bad));
+    klog_ok("Physical memory: %lu MiB reported as RAM by the firmware; %lu MiB available",
+            MIB(m.reported_ram), free_mib());
+    klog_detail("Managed by the page allocator: %lu MiB in %lu region(s); its bitmap "
+                "uses %lu KiB", MIB(p.total_pages * PAGE_SIZE), p.region_count,
+                KIB(p.bitmap_pages * PAGE_SIZE));
+    klog_detail("Reclaimable: %lu KiB of bootloader data (given back after the boot), "
+                "%lu KiB of ACPI tables (kept for power-off)",
+                KIB(m.bootloader), KIB(m.acpi_tables));
+    klog_detail("Reserved RAM: %lu KiB kernel and modules, %lu KiB firmware storage",
+                KIB(m.kernel_and_modules), KIB(m.acpi_nvs));
+    /* Plain "reserved" areas are mostly device address ranges, not RAM:
+     * shown apart, never added to the RAM figures. */
+    klog_detail("Not RAM: %lu reserved area(s) for firmware and devices, %lu MiB; "
+                "screen memory %lu KiB", m.other_reserved_areas, MIB(m.other_reserved),
+                KIB(m.framebuffer));
+    if (m.bad > 0)
+        klog_warn("%lu KiB of RAM is marked as broken and will not be used", KIB(m.bad));
+    if (m.unknown > 0)
+        klog_warn("%lu KiB of the memory map has a type we don't know; left alone",
+                  KIB(m.unknown));
     if (p.lost_pages > 0)
         klog_warn("%lu usable pages ignored (too many memory regions)", p.lost_pages);
 }
@@ -261,10 +275,10 @@ static void log_virtual_memory(void)
     vmm_get_stats(&v);
     klog_ok("Virtual memory: the kernel's own page tables are active");
     klog_detail("Kernel image: %lu KiB at %p (code %lu KiB, constants %lu KiB, data %lu KiB)",
-                KIB((uint64_t)(__kernel_end - __kernel_start)), (void *)__kernel_start,
-                KIB((uint64_t)(__kernel_text_end - __kernel_text_start)),
-                KIB((uint64_t)(__kernel_rodata_end - __kernel_rodata_start)),
-                KIB((uint64_t)(__kernel_data_end - __kernel_data_start)));
+                KIB(span_bytes(__kernel_start, __kernel_end)), (void *)__kernel_start,
+                KIB(span_bytes(__kernel_text_start, __kernel_text_end)),
+                KIB(span_bytes(__kernel_rodata_start, __kernel_rodata_end)),
+                KIB(span_bytes(__kernel_data_start, __kernel_data_end)));
     klog_detail("All RAM is also mapped at %p (the direct map)", (void *)hhdm_offset);
     klog_detail("Code is never writable, data never executable (W^X)");
     if (v.nx_supported)
@@ -618,7 +632,8 @@ void kmain(void)
      *    is caught) and move onto it. A stack grows DOWN, so we start at
      *    its top. rbp = 0 marks the end of the stack trace chain.
      *    We CALL phase 2 and it never returns, so nothing ever touches the
-     *    old stack again.
+     *    old stack again. The top is page-aligned, so also 16-byte aligned
+     *    as the calling convention requires (checked by the switch).
      */
     STEP(20, "Switching to the kernel's own stack");
     boot_stack = vmm_alloc(BOOT_STACK_PAGES, VMM_WRITE);
@@ -626,12 +641,8 @@ void kmain(void)
         panic("could not allocate the kernel stack");
     uint64_t stack_top = (uint64_t)(boot_stack + BOOT_STACK_PAGES * PAGE_SIZE);
 
-    __asm__ volatile ("mov %0, %%rsp\n"
-                      "xor %%ebp, %%ebp\n"
-                      "call *%1\n"
-                      "ud2\n"                   /* never reached */
-                      :
-                      : "r"(stack_top), "r"(kmain_phase2)
-                      : "memory");
-    __builtin_unreachable();
+    /* The switch itself is a small assembly routine (stack_switch.asm):
+     * changing rsp inside a C function would break the compiler's own
+     * assumptions about its stack frame. */
+    stack_switch_and_call(stack_top, kmain_phase2);
 }
