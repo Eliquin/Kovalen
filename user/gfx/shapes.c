@@ -378,15 +378,34 @@ void gfx_draw_shadow(struct gfx_surface *s, struct gfx_rect r, int32_t radius, i
      * everything: skip that part. */
     struct gfx_rect hidden = gfx_rect_inset(r, -radius);
 
+    /*
+     * round_rect_distance(), unrolled: the vertical part of the distance
+     * depends only on the row, so it is computed once per row; and the
+     * square root is needed only where the pixel lies diagonally off a
+     * rounded corner (both offsets positive). Along the straight edges -
+     * nearly all of a window's shadow - the distance is a subtraction.
+     * Shadows are drawn under every window on every repaint, so this
+     * inner loop is among the hottest in the desktop.
+     */
+    float fr = (float)radius, fblur = (float)blur;
     for (int32_t y = outer.y; y < outer.y + outer.h; y++) {
+        float py = (float)y + 0.5f;
+        float qy = (py < cy ? cy - py : py - cy) - (hh - fr);
+        float oy = qy > 0.0f ? qy : 0.0f;
         for (int32_t x = outer.x; x < outer.x + outer.w; x++) {
             if (gfx_rect_contains(hidden, x, y)) {
                 x = hidden.x + hidden.w - 1;    /* jump over the hidden part */
                 continue;
             }
-            float d = round_rect_distance((float)x + 0.5f, (float)y + 0.5f, cx, cy, hw, hh,
-                                          (float)radius);
-            if (d >= (float)blur)
+            float px = (float)x + 0.5f;
+            float qx = (px < cx ? cx - px : px - cx) - (hw - fr);
+            float ox = qx > 0.0f ? qx : 0.0f;
+            float outside = ox == 0.0f ? oy : oy == 0.0f ? ox : px_sqrtf(ox * ox + oy * oy);
+            float inside = qx > qy ? qx : qy;
+            if (inside > 0.0f)
+                inside = 0.0f;
+            float d = outside + inside - fr;
+            if (d >= fblur)
                 continue;
             /* Fades from full at the edge to nothing at `blur`, faster at
              * first (squared) - which looks like a real soft shadow. */

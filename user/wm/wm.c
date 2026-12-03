@@ -684,14 +684,47 @@ int wm_window_set_title(struct wm_window *w, const char *title)
     return err == -EAGAIN ? 0 : err;    /* a lost title is not worth failing for */
 }
 
+/* A pure pointer MOVE: no button changed, no wheel. */
+static bool is_plain_move(const struct wm_event *e)
+{
+    return e->type == WM_EVENT_POINTER && e->input.changed == 0 &&
+           e->input.wheel == 0 && e->input.hwheel == 0;
+}
+
+/*
+ * Take the next event from the queue. Consecutive plain pointer moves for
+ * the same window (same buttons held) are merged into the LAST one, with
+ * their distances added up: a program busy for a moment (drawing a big
+ * frame) would otherwise answer every queued intermediate position in
+ * turn, and lag ever further behind the real pointer. Clicks, wheel steps
+ * and keys are never merged or reordered.
+ */
+static void take_event(struct wm_event *out)
+{
+    *out = wm.queue[wm.head];
+    wm.head = (wm.head + 1) % EVENT_QUEUE;
+    wm.count--;
+    while (wm.count > 0 && is_plain_move(out)) {
+        const struct wm_event *next = &wm.queue[wm.head];
+        if (!is_plain_move(next) || next->window != out->window ||
+            next->input.buttons != out->input.buttons)
+            break;
+        int32_t dx = out->input.dx + next->input.dx;
+        int32_t dy = out->input.dy + next->input.dy;
+        *out = *next;
+        out->input.dx = dx;
+        out->input.dy = dy;
+        wm.head = (wm.head + 1) % EVENT_QUEUE;
+        wm.count--;
+    }
+}
+
 int wm_wait_event(struct wm_event *out, uint64_t timeout_ms)
 {
     uint64_t start = uptime_ms();
     for (;;) {
         if (wm.count > 0) {
-            *out = wm.queue[wm.head];
-            wm.head = (wm.head + 1) % EVENT_QUEUE;
-            wm.count--;
+            take_event(out);
             return 1;
         }
         if (wm.mode == NOT_CONNECTED || wm.gone)

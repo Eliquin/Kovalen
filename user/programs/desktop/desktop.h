@@ -58,12 +58,15 @@
 #define FRAME_RADIUS        6       /* rounded top corners                 */
 #define SHADOW_BLUR         14      /* how far a window's shadow reaches   */
 #define SHADOW_OFFSET       3       /* ... shifted down this much          */
+#define RESIZE_GIVE_UP_MS   2000    /* an unused resize buffer is dropped  */
 #define SNAP_EDGE           2       /* pointer this close to an edge: snap */
 
 #define MAX_CLIENTS         24      /* programs connected at once          */
 #define MAX_WINDOWS         48
 #define MAX_CHILDREN        32      /* programs started from the desktop   */
 #define BACKLOG             32      /* messages waiting for a busy program */
+#define CLIENT_HUNG_MS      15000   /* reads nothing this long: cut off    */
+#define COMPOSE_MIN_MS      8       /* frame pacing: at most ~120 per second */
 #define CLOSE_GRACE_MS      4000    /* then a second click on X ends it    */
 
 /* Shown in About LearnOS (the kernel says the same at boot). */
@@ -139,6 +142,8 @@ struct client {
     struct outgoing backlog[BACKLOG];
     unsigned backlog_head, backlog_count;
     uint64_t dropped;                   /* messages it lost (too slow)     */
+    uint64_t stalled_since;             /* when its backlog last went from
+                                           empty to non-empty, or 0       */
 };
 
 /* Send a message to a program. Pointer movements are dropped if it is
@@ -181,12 +186,14 @@ struct window {
     struct gfx_surface  next;
     void               *next_memory;
     uint32_t            next_serial;
+    uint64_t            next_sent_at;   /* when `next` went to the program  */
     uint32_t            serials;        /* the last serial handed out      */
     bool                drawn;          /* the program presented at least once */
 
     bool                ack_due;        /* send WM_EV_PRESENTED after compose */
     uint32_t            ack_serial;
     uint64_t            close_asked_at; /* 0, or when we sent WM_EV_CLOSE  */
+    bool                hung_drawn;     /* "(Not Responding)" is on screen  */
 };
 
 /* All windows, bottom to top (minimized ones too). */

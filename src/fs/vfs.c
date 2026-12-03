@@ -9,6 +9,7 @@
  * freed under its feet.
  */
 #include "fs/vfs.h"
+#include "sched/thread.h"
 #include "proc/programs.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -138,12 +139,16 @@ static void release(struct filesystem *fs)
     mutex_unlock(&mount_lock);
 }
 
-static bool is_mount_point(const char *path)
+/* Is `path` a mount point, or a directory with one somewhere inside it?
+ * Renaming such a directory would leave the mount behind at a path that
+ * no longer exists in the parent filesystem (or move it under a name the
+ * mount table doesn't know). */
+static bool holds_mount_point(const char *path)
 {
     mutex_lock(&mount_lock);
     bool found = false;
     for (size_t i = 0; i < mount_count && !found; i++)
-        found = strcmp(mounts[i].path, path) == 0;
+        found = below(mounts[i].path, path) != NULL;
     mutex_unlock(&mount_lock);
     return found;
 }
@@ -176,6 +181,7 @@ void vfs_filesystem_init(struct filesystem *fs, const struct fs_ops *ops,
     fs->read_only = false;
     fs->open_files = 0;
     fs->users = 0;
+    fs->sync_users = 0;
     mutex_init(&fs->lock, "filesystem");
 }
 
@@ -233,8 +239,26 @@ int vfs_unmount(const char *path)
     if (strcmp(normal, "/") == 0)
         return -EBUSY;
 
-    mutex_lock(&mount_lock);
+    /*
+     * A filesystem in use can't be unmounted (-EBUSY) - but a reference
+     * held only by the background flusher's vfs_sync_all is not "in use":
+     * it ends within moments, so wait for it instead of failing an
+     * `umount` that merely collided with the 5-second sync. Bounded, so a
+     * sync stuck on a dead disk still yields -EBUSY eventually.
+     */
     struct filesystem *fs = NULL;
+    for (unsigned waits = 0;; waits++) {
+        mutex_lock(&mount_lock);
+        bool syncing = false;
+        for (size_t i = 0; i < mount_count; i++)
+            if (strcmp(mounts[i].path, normal) == 0)
+                syncing = mounts[i].fs->users > 0 &&
+                          mounts[i].fs->users == mounts[i].fs->sync_users;
+        if (!syncing || waits >= 3000)
+            break;                      /* mount_lock stays held */
+        mutex_unlock(&mount_lock);
+        thread_sleep_ms(1);
+    }
     err = -EINVAL;                      /* nothing mounted there */
     for (size_t i = 0; i < mount_count; i++) {
         if (strcmp(mounts[i].path, normal) != 0)
@@ -578,7 +602,7 @@ int vfs_rename(const char *from, const char *to)
     /* A directory can't move into itself. */
     if (below(b, a) != NULL)
         return -EINVAL;
-    if (is_mount_point(a) || is_mount_point(b))
+    if (holds_mount_point(a) || holds_mount_point(b))
         return -EBUSY;
 
     const char *rel_a, *rel_b;
@@ -617,11 +641,15 @@ int vfs_sync_all(void)
         }
         struct filesystem *fs = mounts[i].fs;
         fs->users++;
+        fs->sync_users++;           /* unmount waits for these (see there) */
         mutex_unlock(&mount_lock);
         mutex_lock(&fs->lock);
         if (fs->ops->sync != NULL && fs->ops->sync(fs) < 0)
             result = -EIO;
         mutex_unlock(&fs->lock);
+        mutex_lock(&mount_lock);
+        fs->sync_users--;
+        mutex_unlock(&mount_lock);
         release(fs);
     }
     return result;

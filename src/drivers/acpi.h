@@ -27,4 +27,9 @@ bool acpi_can_power_off(void);
  * your data to disk first (storage_shutdown). */
 void acpi_power_off(void);
 
+/* Restart through the FADT's reset register (ACPI 2.0+), if the firmware
+ * offers one in I/O space. Returns only if there is none or it did not
+ * work; interrupts must be off. */
+void acpi_reset(void);
+
 #endif

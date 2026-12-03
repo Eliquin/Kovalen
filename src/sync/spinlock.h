@@ -32,7 +32,7 @@
  * DEADLOCK DETECTION
  * A lock that never becomes free is a kernel bug. Instead of freezing
  * silently, we panic with the lock's name after spinning for a very long
- * time (several seconds), so the bug can be found.
+ * time, so the bug can be found (see SPINLOCK_SPIN_LIMIT).
  */
 #ifndef SYNC_SPINLOCK_H
 #define SYNC_SPINLOCK_H
@@ -52,8 +52,25 @@ struct spinlock {
 /* Called when a lock looks stuck. Defined in spinlock.c. */
 __attribute__((noreturn)) void spinlock_deadlock(struct spinlock *lock);
 
-/* Roughly a few seconds of spinning, depending on CPU speed. */
-#define SPINLOCK_SPIN_LIMIT 2000000000ull
+/*
+ * How long to spin before calling it a deadlock.
+ *
+ * The kernel runs on ONE CPU. A holder cannot be switched out (holding a
+ * lock disables preemption) and cannot sleep, so the only way to find a
+ * lock taken is that the code holding it was INTERRUPTED and the interrupt
+ * handler (or exception path) now wants the same lock. The holder can
+ * never run again until we give up: on one CPU, any contended spin is a
+ * certain deadlock, and waiting longer only delays the report. 2^24 pause
+ * iterations is between tens of milliseconds and about a second (PAUSE
+ * takes 10 to 140 cycles depending on the CPU generation) - long enough
+ * never to trigger on a merely slow emulator, short enough that the panic
+ * message appears at once instead of after a minute of frozen screen.
+ *
+ * SMP: with several CPUs a holder on another core makes real progress, and
+ * this limit must grow back to seconds (and be measured in time, not
+ * iterations).
+ */
+#define SPINLOCK_SPIN_LIMIT (1ull << 24)
 
 static inline void spin_lock(struct spinlock *lock)
 {

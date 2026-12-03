@@ -42,7 +42,7 @@ struct found_partition {
 struct scan {
     struct block_device   *disk;
     struct found_partition parts[MAX_PARTITIONS];
-    int                    count;
+    size_t                 count;
     uint8_t                sector[SECTOR_SIZE];
 };
 
@@ -60,6 +60,17 @@ static void add(struct scan *s, uint64_t start, uint64_t sectors, const char *ty
     }
     if (s->count == MAX_PARTITIONS)
         return;
+    /* Two partitions sharing sectors would be two filesystems writing the
+     * same blocks - each silently destroying the other. Only a damaged
+     * (or deliberately crafted) table has that; keep the first one. */
+    for (size_t i = 0; i < s->count; i++) {
+        const struct found_partition *q = &s->parts[i];
+        if (start < q->start + q->sectors && q->start < start + sectors) {
+            klog_warn("%s: ignoring a partition that overlaps another "
+                    "(start %lu, %lu sectors)", s->disk->name, start, sectors);
+            return;
+        }
+    }
     struct found_partition *p = &s->parts[s->count++];
     p->start = start;
     p->sectors = sectors;
@@ -231,18 +242,18 @@ int block_scan_partitions(struct block_device *disk)
     }
 
     int registered = 0;
-    for (int i = 0; err == 0 && i < s->count; i++) {
+    for (size_t i = 0; err == 0 && i < s->count; i++) {
         struct block_device *p = kzalloc(sizeof *p);
         if (p == NULL) {
             err = -ENOMEM;
             break;
         }
-        ksnprintf(p->name, sizeof p->name, "%sp%d", disk->name, i + 1);
-        ksnprintf(p->model, sizeof p->model, "partition %d of %s", i + 1, disk->name);
+        ksnprintf(p->name, sizeof p->name, "%sp%d", disk->name, (int)i + 1);
+        ksnprintf(p->model, sizeof p->model, "partition %d of %s", (int)i + 1, disk->name);
         p->parent = disk;
         p->start = s->parts[i].start;
         p->sectors = s->parts[i].sectors;
-        p->partition_number = i + 1;
+        p->partition_number = (int)i + 1;
         p->read_only = disk->read_only;
         strlcpy(p->partition_type, s->parts[i].type, sizeof p->partition_type);
         if (block_register(p) < 0) {

@@ -11,6 +11,7 @@
  * without any checks.
  */
 #include "gfx/gfx.h"
+#include "lib/string.h"
 #include "gfx/pixel.h"
 
 static inline uint32_t *row_at(const struct gfx_surface *s, int32_t x, int32_t y)
@@ -53,13 +54,10 @@ static void move_pixels(uint32_t *to, const uint32_t *from, int32_t count)
 {
     if (to == from || count <= 0)
         return;
-    if (to < from || to >= from + count) {
-        for (int32_t i = 0; i < count; i++)
-            to[i] = from[i];
-    } else {
-        for (int32_t i = count - 1; i >= 0; i--)
-            to[i] = from[i];
-    }
+    /* memmove: "rep movsb" streams whole cache lines (ERMS), several times
+     * faster than a pixel loop for the long rows blits copy; it also
+     * handles an overlapping (scrolling) copy in the right direction. */
+    memmove(to, from, (size_t)count * sizeof *to);
 }
 
 void gfx_blit(struct gfx_surface *dst, int32_t x, int32_t y,

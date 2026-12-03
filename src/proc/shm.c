@@ -8,9 +8,20 @@
 #include "lib/errno.h"
 #include "lib/panic.h"
 
+/*
+ * Pages held by all shared memory objects together. Objects outlive the
+ * process that made them (any holder of a handle keeps one alive), so
+ * they are not charged to a process; instead their total is capped, so
+ * that programs creating shared memory in a loop cannot take all of RAM
+ * from everyone else. Half of RAM leaves room for every window of a busy
+ * desktop (a full-HD window is 8 MiB).
+ */
+static size_t total_shm_pages;
+
 static void shm_destroy(struct kobject *object)
 {
     struct shm *shm = shm_from_object(object);
+    __atomic_fetch_sub(&total_shm_pages, shm->pages, __ATOMIC_RELAXED);
     for (size_t i = 0; i < shm->pages; i++)
         pmm_free_page(shm->frames[i]);
     kfree(shm->frames);
@@ -38,12 +49,21 @@ struct shm *shm_create(size_t bytes, int *error)
         *error = -ENOMEM;
         return NULL;
     }
+    /* Reserve our share of the global cap up front (atomically: two
+     * creators must not both squeeze under it); given back on failure. */
+    size_t before = __atomic_fetch_add(&total_shm_pages, pages, __ATOMIC_RELAXED);
+    if (before + pages > stats.total_pages / 2) {
+        __atomic_fetch_sub(&total_shm_pages, pages, __ATOMIC_RELAXED);
+        *error = -ENOMEM;
+        return NULL;
+    }
 
     struct shm *shm = kzalloc(sizeof *shm);
     phys_addr_t *frames = kcalloc(pages, sizeof *frames);
     if (shm == NULL || frames == NULL) {
         kfree(shm);
         kfree(frames);
+        __atomic_fetch_sub(&total_shm_pages, pages, __ATOMIC_RELAXED);
         *error = -ENOMEM;
         return NULL;
     }
@@ -55,6 +75,7 @@ struct shm *shm_create(size_t bytes, int *error)
                 pmm_free_page(frames[i]);
             kfree(frames);
             kfree(shm);
+            __atomic_fetch_sub(&total_shm_pages, pages, __ATOMIC_RELAXED);
             *error = -ENOMEM;
             return NULL;
         }

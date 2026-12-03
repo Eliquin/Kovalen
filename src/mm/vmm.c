@@ -568,8 +568,13 @@ void vmm_space_destroy(struct address_space *space)
         return;                     /* like kfree(NULL): nothing to do */
     KASSERT(space != &kernel_space);
     KASSERT(space->pml4 != PHYS_NULL);
+    /* Still loaded in CR3? Kernel threads run on whatever address space
+     * was active before them (the scheduler's "lazy" switching, see
+     * switch_hardware), so a space no thread uses any more can still be
+     * loaded. Switch to the kernel's before freeing its tables: the CPU
+     * must never walk page tables that are being freed. */
     if (space == active_space)
-        panic("vmm: destroying the active address space");
+        vmm_activate(NULL);
 
     /* Walk the lower half (entries 0-255) and free everything. User
      * mappings never use huge pages, so every entry below is a table. The

@@ -38,6 +38,12 @@ section .text
 
 global context_switch
 context_switch:
+    ; RFLAGS belongs to the thread too. Without this, flags set in one
+    ; thread leak into the next: AC (set inside a user-copy window that a
+    ; timer interrupt preempted) would switch SMAP off for whichever thread
+    ; runs next. IF is 0 here in every thread (schedule() requires it), so
+    ; restoring the flags can't enable interrupts early.
+    pushfq
     push rbp
     push rbx
     push r12
@@ -54,6 +60,7 @@ context_switch:
     pop r12
     pop rbx
     pop rbp
+    popfq
     ret                     ; continue the new thread
 
 section .note.GNU-stack noalloc noexec nowrite progbits

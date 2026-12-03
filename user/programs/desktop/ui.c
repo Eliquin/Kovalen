@@ -95,6 +95,11 @@ void draw_button(struct gfx_surface *s, struct gfx_rect r, const char *label, bo
 void draw_text_glow(struct gfx_surface *s, const struct gfx_font *font, struct gfx_rect r,
                     const char *text, enum gfx_align align, uint32_t color)
 {
+    /* Thirteen text passes are not cheap: skip all of them when this
+     * repaint doesn't touch the text (or its 2-pixel halo) at all - most
+     * repaints of a window are its contents, not its title. */
+    if (gfx_rect_empty(gfx_rect_intersect(gfx_rect_inset(r, 2), s->clip)))   /* grows by 2 */
+        return;
     /* The halo: the text in faint white, nudged around its position. */
     static const int8_t around[][2] = {
         { -1, -1 }, { 0, -1 }, { 1, -1 }, { -1, 0 }, { 1, 0 }, { -1, 1 }, { 0, 1 }, { 1, 1 },
@@ -238,11 +243,20 @@ bool text_contains(const char *text, const char *word)
 
 struct popup popup;
 
+/* A pop-up's rectangle plus its shadow: what drawing or removing it
+ * changes on screen. One place, so opening, closing and resizing always
+ * agree (opening used to damage only the rectangle, leaving the shadow
+ * undrawn until something else happened to repaint that area). */
+static struct gfx_rect popup_extent(struct gfx_rect r)
+{
+    return gfx_rect_make(r.x - 14, r.y - 14, r.w + 28, r.h + 28);
+}
+
 void popup_open(const struct popup *p)
 {
     popup_close();
     popup = *p;
-    damage(popup.rect);
+    damage(popup_extent(popup.rect));
 }
 
 void popup_close(void)
@@ -251,19 +265,16 @@ void popup_close(void)
         return;
     struct popup old = popup;
     memset(&popup, 0, sizeof popup);
-    /* Damage a little more than the rectangle: pop-ups have shadows. */
-    struct gfx_rect r = old.rect;
-    damage(gfx_rect_make(r.x - 14, r.y - 14, r.w + 28, r.h + 28));
+    damage(popup_extent(old.rect));
     if (old.closed != NULL)
         old.closed();
 }
 
 void popup_resize(struct gfx_rect rect)
 {
-    struct gfx_rect r = popup.rect;
-    damage(gfx_rect_make(r.x - 14, r.y - 14, r.w + 28, r.h + 28));
+    damage(popup_extent(popup.rect));
     popup.rect = rect;
-    damage(gfx_rect_make(rect.x - 14, rect.y - 14, rect.w + 28, rect.h + 28));
+    damage(popup_extent(rect));
 }
 
 /* --------------------------------------------------------- pop-up menus -- */

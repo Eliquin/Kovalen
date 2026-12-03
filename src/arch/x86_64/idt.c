@@ -207,9 +207,8 @@ static void dispatch_shared(int irq)
  *   bit 5: protection keys          (we don't use them)
  * CR2 holds the address it tried to use; we also say what lives there.
  */
-static void explain_page_fault(uint64_t error_code)
+static void explain_page_fault(uint64_t error_code, uint64_t address)
 {
-    uint64_t address = read_cr2();
     char region[128];
     crash_describe_address(address, region, sizeof region);
     kprintf_unlocked("  cause: %s %s of %p (%s)\n",
@@ -275,7 +274,8 @@ static void print_code_bytes(uint64_t rip)
 }
 
 /* A CPU exception in the kernel: print a full report and stop. */
-__attribute__((noreturn)) static void handle_exception(struct interrupt_frame *f)
+__attribute__((noreturn)) static void handle_exception(struct interrupt_frame *f,
+                                                       uint64_t cr2)
 {
     if (!panic_begin())
         cpu_halt_forever();
@@ -290,7 +290,7 @@ __attribute__((noreturn)) static void handle_exception(struct interrupt_frame *f
 
     switch (n) {
     case EXCEPTION_PAGE_FAULT:
-        explain_page_fault(f->error_code);
+        explain_page_fault(f->error_code, cr2);
         break;
     case EXCEPTION_GENERAL_PROTECTION:
     case 10:    /* invalid TSS          */
@@ -305,9 +305,9 @@ __attribute__((noreturn)) static void handle_exception(struct interrupt_frame *f
         break;
     }
     if ((n == EXCEPTION_PAGE_FAULT || n == EXCEPTION_DOUBLE_FAULT) &&
-        vmm_is_guard_page(read_cr2()))
+        vmm_is_guard_page(cr2))
         kprintf_unlocked("  >>> %p is a GUARD PAGE: a kernel stack overflowed, or code\n"
-                         "  >>> ran past the end of a memory block.\n", (void *)read_cr2());
+                         "  >>> ran past the end of a memory block.\n", (void *)cr2);
     if (n == 6)     /* invalid opcode: show what the CPU refused */
         print_code_bytes(f->rip);
 
@@ -318,7 +318,7 @@ __attribute__((noreturn)) static void handle_exception(struct interrupt_frame *f
     kprintf_unlocked("  R10=%016lx  R11=%016lx  R12=%016lx\n", f->r10, f->r11, f->r12);
     kprintf_unlocked("  R13=%016lx  R14=%016lx  R15=%016lx\n", f->r13, f->r14, f->r15);
     kprintf_unlocked("  CR2=%016lx  CR3=%016lx  CS=%lx SS=%lx error code=%lx\n\n",
-                     read_cr2(), read_cr3(), f->cs, f->ss, f->error_code);
+                     cr2, read_cr3(), f->cs, f->ss, f->error_code);
 
     /* The functions that led to the faulting instruction. */
     stacktrace_print(f->rbp);
@@ -336,6 +336,12 @@ void interrupt_handler(struct interrupt_frame *frame)
     uint64_t n = frame->vector;
 
     if (n < 32) {
+        /* The faulting address, read NOW: CR2 is overwritten by the next
+         * page fault anywhere - after interrupts come back on, a fault in
+         * another thread (or a fixed-up one in the kernel) would replace
+         * it, and the report would name the wrong address. */
+        uint64_t cr2 = n == EXCEPTION_PAGE_FAULT ? read_cr2() : 0;
+
         /*
          * Was it a fault in one of the "risky" instructions that are
          * allowed to fault (see probe.asm)? Then don't crash: continue at
@@ -360,7 +366,7 @@ void interrupt_handler(struct interrupt_frame *frame)
          */
         if ((frame->cs & 3) == 3 && n != EXCEPTION_NMI && n != EXCEPTION_MACHINE_CHECK) {
             interrupts_enable();
-            process_crash(frame);
+            process_crash(frame, cr2);
         }
 
         /*
@@ -369,7 +375,7 @@ void interrupt_handler(struct interrupt_frame *frame)
          * disk"). In LearnOS every exception in the kernel is a bug, so
          * we report it and stop.
          */
-        handle_exception(frame);
+        handle_exception(frame, n == EXCEPTION_DOUBLE_FAULT ? read_cr2() : cr2);
     }
 
     if (n >= 32 && n < 48) {

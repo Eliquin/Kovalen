@@ -34,6 +34,7 @@
 
 static struct spinlock process_lock = SPINLOCK_INIT("processes");
 static struct list_node all_processes = LIST_INIT(all_processes);
+static size_t           total_processes;     /* entries in all_processes */
 static int64_t next_pid = 1;
 
 /* The program that owns the keyboard (see process_set_foreground). */
@@ -80,7 +81,10 @@ static bool put_locked(struct process *p)
     KASSERT(p->references > 0);
     if (--p->references > 0)
         return false;
-    list_remove(&p->all_node);
+    if (list_node_linked(&p->all_node)) {
+        list_remove(&p->all_node);
+        total_processes--;
+    }
     return true;
 }
 
@@ -257,6 +261,8 @@ int process_spawn_flags(const char *program, const char *const *argv, size_t arg
     }
 
     strlcpy(p->cwd, cwd, sizeof p->cwd);
+    /* `path` is normalised, so "/bin/../disk/x" can't pass for /bin. */
+    p->system_program = strncmp(path, "/bin/", 5) == 0;
     err = elf_load(p, image, image_size, &p->start_entry);
     kfree(image);                       /* elf_load copied what it needs */
     if (err == 0)
@@ -278,11 +284,20 @@ int process_spawn_flags(const char *program, const char *const *argv, size_t arg
         process_discard(p);
         return -ESRCH;
     }
+    if (total_processes >= PROCESS_MAX_TOTAL ||
+        (parent != NULL && parent->child_count >= PROCESS_MAX_CHILDREN)) {
+        spin_unlock_irqrestore(&process_lock, flags);
+        process_discard(p);
+        return -EAGAIN;
+    }
     p->pid = next_pid++;
     p->parent = parent;
-    if (parent != NULL)
+    if (parent != NULL) {
         list_push_back(&parent->children, &p->sibling_node);
+        parent->child_count++;
+    }
     list_push_back(&all_processes, &p->all_node);
+    total_processes++;
     /* SPAWN_FOREGROUND: it is the foreground BEFORE its first instruction.
      * Setting it after the spawn would be a race: a program that opens
      * the screen at once (the desktop) could ask before it was allowed,
@@ -300,7 +315,10 @@ int process_spawn_flags(const char *program, const char *const *argv, size_t arg
         if (flags_in & SPAWN_FOREGROUND)
             foreground_pid = old_foreground;
         list_remove(&p->sibling_node);
+        if (parent != NULL)
+            parent->child_count--;
         list_remove(&p->all_node);
+        total_processes--;
         spin_unlock_irqrestore(&process_lock, flags);
         process_discard(p);
         return -ENOMEM;
@@ -344,7 +362,11 @@ void process_release(struct process *p)
     if (p->handle_released)
         panic("process %ld: creator's handle released twice", p->pid);
     p->handle_released = true;
-    list_remove(&p->sibling_node);      /* no longer the parent's child */
+    if (list_node_linked(&p->sibling_node)) {
+        list_remove(&p->sibling_node);  /* no longer the parent's child */
+        if (p->parent != NULL)
+            p->parent->child_count--;
+    }
     p->parent = NULL;
     bool last = put_locked(p);
     spin_unlock_irqrestore(&process_lock, flags);
@@ -475,7 +497,7 @@ static void user_symbol(const struct process *p, uint64_t address, char *out, si
  * port with a time stamp), so a crash is never just a message that
  * scrolled away.
  */
-void process_crash(const struct interrupt_frame *frame)
+void process_crash(const struct interrupt_frame *frame, uint64_t fault_address)
 {
     struct process *p = process_current();
     KASSERT(p != NULL);
@@ -486,7 +508,7 @@ void process_crash(const struct interrupt_frame *frame)
 
     char cause[192] = "";
     if (frame->vector == 14) {
-        uint64_t address = read_cr2();
+        uint64_t address = fault_address;
         uint64_t e = frame->error_code;
         char region[128];
         if (address < PAGE_SIZE)

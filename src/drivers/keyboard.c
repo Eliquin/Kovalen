@@ -58,7 +58,13 @@ static uint8_t  led_wanted;         /* what the LEDs should show          */
 static uint8_t  led_sending;        /* the value in flight                */
 static uint8_t  led_last_byte;      /* for a RESEND request               */
 static uint8_t  led_retries;
+static uint8_t  led_timeouts;       /* rounds in a row that got no answer */
 static uint64_t led_started_ms;
+
+/* After this many silent rounds in a row, stop retrying until the lock
+ * keys change again (a keyboard without LEDs, or a KVM switch that
+ * swallows the command, must not cost a retry on every key byte). */
+#define LED_MAX_TIMEOUTS 3
 
 /* Begin (or restart) the conversation. led_lock held. */
 static void led_begin(void)
@@ -69,6 +75,21 @@ static void led_begin(void)
     led_started_ms = timer_uptime_ms();
     if (!ps2_send_async(PS2_KEYBOARD, CMD_SET_LEDS))
         led_step = LED_IDLE;            /* controller stuck: try next time */
+}
+
+/*
+ * Has the running conversation gone unanswered too long? Then it is over:
+ * retry from the start (a lost ACK must not leave the LEDs wrong, or the
+ * state machine stuck "busy" so that no later change is ever sent).
+ * led_lock held.
+ */
+static void led_check_timeout(void)
+{
+    if (led_step == LED_IDLE || timer_uptime_ms() - led_started_ms <= LED_TIMEOUT_MS)
+        return;
+    led_step = LED_IDLE;
+    if (++led_timeouts < LED_MAX_TIMEOUTS)
+        led_begin();
 }
 
 /* Called by the input hub when a lock key changes. */
@@ -84,6 +105,8 @@ static void keyboard_set_leds(uint32_t modifiers)
 
     uint64_t flags = spin_lock_irqsave(&led_lock);
     led_wanted = leds;
+    led_timeouts = 0;                   /* a new wish: retries again allowed */
+    led_check_timeout();
     if (led_step == LED_IDLE)
         led_begin();
     /* Otherwise the running conversation notices the new wish at its
@@ -96,9 +119,7 @@ static bool led_answer(uint8_t byte)
 {
     bool consumed = false;
     spin_lock(&led_lock);               /* interrupts are already off */
-    if (led_step != LED_IDLE &&
-        timer_uptime_ms() - led_started_ms > LED_TIMEOUT_MS)
-        led_step = LED_IDLE;            /* the keyboard forgot us; give up */
+    led_check_timeout();                /* the keyboard forgot us: retry */
 
     if (led_step != LED_IDLE && byte == PS2_ACK) {
         consumed = true;
@@ -110,6 +131,7 @@ static bool led_answer(uint8_t byte)
                 led_step = LED_IDLE;
         } else {
             led_step = LED_IDLE;
+            led_timeouts = 0;           /* it answers: healthy again */
             if (led_wanted != led_sending)
                 led_begin();            /* changed again meanwhile */
         }

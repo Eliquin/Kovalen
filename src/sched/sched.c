@@ -31,6 +31,7 @@
 #include "sched/preempt.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/idt.h"
+#include "arch/x86_64/probe.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
 #include "mm/vmm.h"
@@ -116,9 +117,29 @@ struct thread *thread_current(void)
     return current;
 }
 
+/*
+ * Is `t` readable and does it look like a thread? Crash reports call this
+ * with whatever `current` holds, which after memory damage may point at an
+ * unmapped page; a plain `t->magic` read would then fault inside the panic
+ * path and lose the original report. probe_read_u64 turns that fault into
+ * an error return instead.
+ */
+static bool thread_pointer_plausible(const struct thread *t)
+{
+    uint64_t magic = 0;
+    if (t == NULL || ((uintptr_t)t & 7) != 0)
+        return false;
+    if (probe_read_u64(&t->magic, &magic) != 0 || magic != THREAD_MAGIC)
+        return false;
+    /* The name is read as text by the caller: make sure it is mapped too
+     * (it lies within the same small structure, but check its last word). */
+    uint64_t ignored;
+    return probe_read_u64((const uint8_t *)t->name + sizeof t->name - 8, &ignored) == 0;
+}
+
 struct thread *thread_current_checked(void)
 {
-    if (!running || current == NULL || current->magic != THREAD_MAGIC)
+    if (!running || !thread_pointer_plausible(current))
         return NULL;
     return current;
 }
@@ -126,7 +147,7 @@ struct thread *thread_current_checked(void)
 const char *thread_current_name(void)
 {
     /* Used by crash reports: must work even if `current` is damaged. */
-    if (!running || current == NULL || current->magic != THREAD_MAGIC)
+    if (!running || !thread_pointer_plausible(current))
         return "(none)";
     return current->name;
 }
@@ -237,10 +258,18 @@ static void finish_switch(void)
  */
 static void switch_hardware(struct thread *next)
 {
-    if (next->process == NULL) {
-        vmm_activate(NULL);
+    /*
+     * A kernel thread keeps whatever address space is loaded ("lazy TLB",
+     * as in Linux): it only ever touches the kernel half, which is the
+     * same in every address space. Loading the kernel's CR3 would throw
+     * away the TLB entries of the program that ran before - and when that
+     * program is next (the usual case: a program, a short kernel task such
+     * as the disk flusher, the program again), they would all have to be
+     * refilled. vmm_space_destroy() copes with a space still loaded this
+     * way after its process has gone.
+     */
+    if (next->process == NULL)
         return;
-    }
     user_mode_set_kernel_stack((uint64_t)(next->stack + next->stack_pages * PAGE_SIZE));
     vmm_activate(process_address_space(next->process));
     if (fpu_owner != next) {
@@ -503,15 +532,18 @@ static struct thread *thread_allocate(const char *name, thread_entry_t entry, vo
      *                                never returns; also keeps the stack
      *                                aligned the way C functions expect
      *   top - 16   thread_start      popped by context_switch's "ret"
-     *   top - 64   six zeroed registers r15, r14, r13, r12, rbx, rbp
+     *   top - 24   0x2               RFLAGS (popfq): only the always-one
+     *                                bit; interrupts off, AC/DF clear
+     *   top - 72   six zeroed registers r15, r14, r13, r12, rbx, rbp
      *                                (rbp = 0 also ends stack traces)
      */
     uint64_t *top = (uint64_t *)(stack + THREAD_STACK_PAGES * PAGE_SIZE);
     top[-1] = 0;
     top[-2] = (uint64_t)thread_start;
-    for (int i = 3; i <= 8; i++)
+    top[-3] = 0x2;
+    for (int i = 4; i <= 9; i++)
         top[-i] = 0;
-    t->saved_rsp = (uint64_t)&top[-8];
+    t->saved_rsp = (uint64_t)&top[-9];
     return t;
 }
 
@@ -686,6 +718,10 @@ void sched_init(uint8_t *boot_stack, size_t boot_stack_pages)
     main_thread->stack = boot_stack;
     main_thread->stack_pages = boot_stack_pages;
     main_thread->state = THREAD_RUNNING;
+    /* A full time slice, like every thread gets when it is switched in.
+     * Left at 0 (kzalloc), the first timer tick would see "slice used up"
+     * and preempt main immediately - harmless, but not what was meant. */
+    main_thread->slice_left = slice_ticks;
     main_thread->references = 1;        /* alive; nobody holds a handle */
     main_thread->handle_released = true;
     list_node_init(&main_thread->run_node);

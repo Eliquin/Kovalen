@@ -265,9 +265,20 @@ static void request_buffer(struct window *w)
     if (handle < 0)
         return;                 /* out of memory: keep the old size; try on the next change */
     w->next_serial = ++w->serials;
+    w->next_sent_at = desktop.now;
     struct wm_ev_resize m = { { WM_EV_RESIZE, w->id }, w->next_serial, c.w, c.h,
                               (uint32_t)c.w };
     client_send(w->client, &m, sizeof m, handle);
+}
+
+/* A program's new pixels need repainting only if the window is on screen:
+ * a minimized window that keeps animating (a clock, a game) must not keep
+ * the desktop recomposing what nobody can see. Its frame is still
+ * acknowledged, so the program carries on normally. */
+static void damage_if_shown(const struct window *w, struct gfx_rect r)
+{
+    if (!w->minimized)
+        damage(r);
 }
 
 void window_presented(struct window *w, uint32_t serial, const struct wm_rect *rects,
@@ -282,12 +293,26 @@ void window_presented(struct window *w, uint32_t serial, const struct wm_rect *r
         w->shown_serial = w->next_serial;
         w->next_memory = NULL;
         w->drawn = true;
-        damage(c);
+        damage_if_shown(w, c);
         request_buffer(w);      /* the size may have changed again since */
     } else if (serial == w->shown_serial) {
+        /*
+         * Still presenting the OLD buffer long after it was sent a new
+         * one: the program could not take it (out of memory mapping it) -
+         * it keeps the old size, and says so by carrying on as before.
+         * Drop the unused buffer, or no later resize would ever be sent
+         * (one is pending forever). A present that merely crossed the
+         * resize message on its way arrives within milliseconds.
+         */
+        if (w->next_memory != NULL && desktop.now - w->next_sent_at > RESIZE_GIVE_UP_MS) {
+            memory_unmap(w->next_memory);
+            w->next_memory = NULL;
+            struct gfx_surface none = { 0 };
+            w->next = none;
+        }
         w->drawn = true;
         if (count == 0) {
-            damage(c);
+            damage_if_shown(w, c);
         } else {
             for (uint32_t i = 0; i < count && i < WM_PRESENT_RECTS; i++) {
                 struct gfx_rect r = gfx_rect_make(rects[i].x, rects[i].y, rects[i].w,
@@ -295,7 +320,7 @@ void window_presented(struct window *w, uint32_t serial, const struct wm_rect *r
                 r = gfx_rect_intersect(r, gfx_surface_rect(&w->shown));
                 r.x += c.x;
                 r.y += c.y;
-                damage(gfx_rect_intersect(r, c));
+                damage_if_shown(w, gfx_rect_intersect(r, c));
             }
         }
     }
@@ -461,6 +486,11 @@ static void set_focus(struct window *w)
 
 void window_activate(struct window *w)
 {
+    /* Already the visible, topmost, focused window (the usual case for a
+     * click inside the window one is working in): nothing changes, so
+     * nothing - the taskbar especially - needs repainting. */
+    if (!w->minimized && focused == w && stack_count > 0 && stack[stack_count - 1] == w)
+        return;
     if (w->minimized) {
         w->minimized = false;
         send_state(w, WM_EV_VISIBLE, true);
@@ -601,7 +631,13 @@ uint64_t windows_tick(void)
             continue;
         uint64_t age = desktop.now - w->close_asked_at;
         if (age >= CLOSE_GRACE_MS) {
-            window_damage(w);
+            /* Redraw once, to show "(Not Responding)" - not on every pass
+             * of the main loop (each mouse move would repaint the whole
+             * window, forever). */
+            if (!w->hung_drawn) {
+                w->hung_drawn = true;
+                window_damage(w);
+            }
         } else if (CLOSE_GRACE_MS - age < next) {
             next = CLOSE_GRACE_MS - age;
         }

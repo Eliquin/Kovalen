@@ -334,7 +334,27 @@ DISPLAY_SYSCALL(sys_display_present)
         struct display_rect all = { 0, 0, (int32_t)width, (int32_t)height };
         result = copy_rect(&frame, all);
     } else {
-        for (size_t done = 0; done < count && result == 0; ) {
+        /*
+         * Bounded work under the lock: 256 rectangles could each cover the
+         * whole screen - 256 full-screen copies with display_lock held
+         * (every other display call, and the console, waiting behind it).
+         * So the copied area is counted; once it would pass one screen's
+         * worth, the rest is done as ONE full-screen copy instead, which
+         * shows exactly the same picture. At most ~2 screens per call.
+         * Between chunks, stop early if the handle was revoked or the
+         * caller is being killed.
+         */
+        uint64_t screen_area = (uint64_t)width * height, area = 0;
+        bool whole_screen = false;
+        for (size_t done = 0; done < count && result == 0 && !whole_screen; ) {
+            if (handle->revoked || owner != handle) {
+                result = -EPIPE;
+                break;
+            }
+            if (thread_current()->stop_requested) {
+                result = -EINTR;
+                break;
+            }
             size_t n = count - done < RECT_CHUNK ? count - done : RECT_CHUNK;
             if (copy_from_user(rects, user_rects + done, n * sizeof rects[0]) < 0) {
                 result = -EFAULT;
@@ -342,10 +362,20 @@ DISPLAY_SYSCALL(sys_display_present)
             }
             for (size_t i = 0; i < n && result == 0; i++) {
                 struct display_rect r = clip_rect(rects[i], width, height);
-                if (r.w > 0)
-                    result = copy_rect(&frame, r);
+                if (r.w <= 0)
+                    continue;
+                area += (uint64_t)r.w * (uint64_t)r.h;
+                if (area > screen_area) {
+                    whole_screen = true;
+                    break;
+                }
+                result = copy_rect(&frame, r);
             }
             done += n;
+        }
+        if (result == 0 && whole_screen) {
+            struct display_rect all = { 0, 0, (int32_t)width, (int32_t)height };
+            result = copy_rect(&frame, all);
         }
     }
     mutex_unlock(&display_lock);

@@ -244,6 +244,40 @@ static void clear_cells(uint64_t row, uint64_t from, uint64_t to)
 }
 
 /*
+ * Pixel rows [stale_top, stale_bottom) of the framebuffer are out of date:
+ * the back buffer (always complete and current) has newer contents there.
+ * Scrolling only moves lines in the back buffer and widens this range;
+ * the framebuffer is brought up to date ONCE, when the update ends.
+ *
+ * Why: the framebuffer is uncached/write-combined video memory, the
+ * slowest memory in the machine. Copying the whole text window to it for
+ * every scrolled line made printing 50 lines cost 50 full-screen copies
+ * (a visible stall in `ls` of a big directory, or a boot log); now it
+ * costs one.
+ */
+static uint64_t stale_top = UINT64_MAX, stale_bottom;
+
+static void mark_stale(uint64_t top, uint64_t bottom)
+{
+    if (top < stale_top)
+        stale_top = top;
+    if (bottom > stale_bottom)
+        stale_bottom = bottom;
+}
+
+/* Copy the stale rows from the back buffer to the framebuffer. */
+static void flush_stale(void)
+{
+    if (stale_top >= stale_bottom)
+        return;
+    if (back != NULL && !detached)
+        for (uint64_t y = stale_top; y < stale_bottom; y++)
+            memcpy(pixel_at(0, y), back_at(0, y), fb_width * 4);
+    stale_top = UINT64_MAX;
+    stale_bottom = 0;
+}
+
+/*
  * The cursor reached the bottom of the window: move the window's lines up
  * by one. We copy the pixel rows of lines 2..n up by CHAR_H rows (whole
  * pixel rows, which is one fast memmove; outside the window's columns
@@ -258,9 +292,13 @@ static void scroll(void)
         /* Move the lines in RAM, then write the result to the screen:
          * no slow framebuffer reads at all. */
         memmove(back_at(0, first), back_at(0, first + CHAR_H), count * fb_width * 4);
-        if (!detached)
-            for (uint64_t y = first; y < first + count; y++)
-                memcpy(pixel_at(0, y), back_at(0, y), fb_width * 4);
+        if (!detached) {
+            mark_stale(first, first + count);
+            /* Outside an update (nobody will call screen_update_end):
+             * copy now, as before. */
+            if (hide_depth == 0)
+                flush_stale();
+        }
     } else {
         memmove(pixel_at(0, first), pixel_at(0, first + CHAR_H), count * fb_pitch);
     }
@@ -271,7 +309,12 @@ static void scroll(void)
 /* Draw a thin bar under the cell where the next character will go. */
 static void draw_cursor(uint32_t color)
 {
-    fill_rect(cursor_col * CHAR_W, cursor_row * CHAR_H + CHAR_H - 3, CHAR_W, 2, color);
+    /* In the 2-pixel line spacing under the glyph (rows 8*SCALE ..
+     * CHAR_H-1), which no glyph pixel uses: erasing the bar can then never
+     * wipe part of a character (it used to cover the glyph's last pixel
+     * row, cutting the bottom off "g", "j", "_" next to the cursor). */
+    fill_rect(cursor_col * CHAR_W, cursor_row * CHAR_H + 8 * SCALE, CHAR_W,
+              CHAR_H - 8 * SCALE, color);
 }
 
 /* ----------------------------------------------------------- pointer -- */
@@ -298,6 +341,7 @@ static void pointer_draw(void)
 {
     if (pointer_drawn || !pointer_enabled || hide_depth > 0 || detached)
         return;
+    flush_stale();              /* the arrow goes on top of current pixels */
     for (int y = 0; y < POINTER_H; y++) {
         int64_t sy = pointer_y + y;
         if (sy < 0 || (uint64_t)sy >= fb_height)
@@ -335,8 +379,10 @@ void screen_update_begin(void)
 
 void screen_update_end(void)
 {
-    if (fb != NULL && hide_depth > 0 && --hide_depth == 0)
+    if (fb != NULL && hide_depth > 0 && --hide_depth == 0) {
+        flush_stale();
         pointer_draw();
+    }
 }
 
 /* -------------------------------------------------------------- setup -- */
@@ -498,6 +544,8 @@ void screen_console_attach(void)
      * buffer: show it, replacing the program's last picture. */
     for (uint64_t y = 0; y < fb_height; y++)
         memcpy(pixel_at(0, y), back_at(0, y), fb_width * 4);
+    stale_top = UINT64_MAX;         /* all of it is current now */
+    stale_bottom = 0;
     pointer_drawn = false;
     pointer_draw();
 }

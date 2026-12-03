@@ -56,17 +56,23 @@ WAIT_SYSCALL(sys_handle_wait)
     if (count == 0 || count > HANDLE_WAIT_MAX)
         return -EINVAL;
 
+    /* The usual case - an event loop waiting on a few handles - uses the
+     * stack; only long lists (up to 2 KiB: too much for the stack) are
+     * allocated. This call runs in every iteration of every event loop. */
     size_t bytes = count * sizeof(struct handle_wait);
-    struct handle_wait *items = kmalloc(bytes);     /* up to 2 KB: not the stack */
+    struct handle_wait few[16];
+    struct handle_wait *items = count <= 16 ? few : kmalloc(bytes);
     if (items == NULL)
         return -ENOMEM;
     if (copy_from_user(items, (const void *)a1, bytes) < 0) {
-        kfree(items);
+        if (items != few)
+            kfree(items);
         return -EFAULT;
     }
     for (size_t i = 0; i < count; i++) {
         if (items[i].reserved != 0 || (items[i].wanted & ~HANDLE_READABLE) != 0) {
-            kfree(items);
+            if (items != few)
+                kfree(items);
             return -EINVAL;
         }
     }
@@ -96,7 +102,8 @@ WAIT_SYSCALL(sys_handle_wait)
 
     if (result >= 0 && copy_to_user((void *)a1, items, bytes) < 0)
         result = -EFAULT;
-    kfree(items);
+    if (items != few)
+        kfree(items);
     return result;
 }
 

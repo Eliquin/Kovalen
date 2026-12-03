@@ -82,6 +82,8 @@ struct filesystem {
     uint32_t             open_files;    /* protected by lock                */
     uint32_t             users;         /* operations in flight + open files;
                                            protected by the VFS mount lock  */
+    uint32_t             sync_users;    /* of `users`, those held only by
+                                         * vfs_sync_all (mount_lock)      */
 };
 
 struct vfs_file {

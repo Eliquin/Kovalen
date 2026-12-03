@@ -56,6 +56,32 @@ KTEST(memmove_handles_overlap_both_directions)
     KCHECK_STR_EQ(buf, "abcdefgh");
 }
 
+/* Overlapping moves to higher addresses, with gaps below and above the
+ * block-copy threshold and lengths that aren't multiples of the gap. */
+KTEST(memmove_large_overlaps_match_a_reference)
+{
+    static uint8_t buf[4096], ref[4096];
+    static const size_t gaps[] = { 1, 7, 63, 64, 65, 200, 1000 };
+    static const size_t lengths[] = { 1, 64, 100, 999, 2500 };
+    for (size_t g = 0; g < sizeof gaps / sizeof gaps[0]; g++) {
+        for (size_t l = 0; l < sizeof lengths / sizeof lengths[0]; l++) {
+            size_t gap = gaps[g], n = lengths[l];
+            if (gap + n > sizeof buf)
+                continue;
+            for (size_t i = 0; i < sizeof buf; i++)
+                buf[i] = ref[i] = (uint8_t)(i * 131 + 7);
+            for (size_t i = n; i-- > 0; )           /* the obvious way */
+                ref[gap + i] = ref[i];
+            memmove(buf + gap, buf, n);
+            if (memcmp(buf, ref, sizeof buf) != 0) {
+                ktest_fail(ktest_ctx, __FILE__, __LINE__,
+                           "memmove gap %lu length %lu differs", gap, n);
+                return;
+            }
+        }
+    }
+}
+
 KTEST(memcmp_orders_bytes_as_unsigned)
 {
     KCHECK(memcmp("abc", "abc", 3) == 0);

@@ -15,7 +15,18 @@
  * <stdarg.h> comes with the compiler (it needs no C library): va_start
  * begins reading the extra arguments, va_arg takes the next one, va_end
  * finishes. va_arg MUST be given exactly the type that was passed in -
- * that's why we parse the size letters (l, ll, z) carefully.
+ * that's why we parse the size letters carefully.
+ *
+ * WHAT IS SUPPORTED (the C99 integer subset; no floating point)
+ *   flags      - 0 + space #
+ *   width      digits or *        (capped at FORMAT_MAX_FIELD)
+ *   precision  .digits or .*      (minimum digits for integers, maximum
+ *                                  bytes for %s)
+ *   size       hh h l ll z j t    (all consumed with the right va_arg type)
+ *   conversion d i u x X o c s p %
+ * Every argument a conversion names is consumed, even for a conversion we
+ * then print verbatim (an unknown letter), so one bad conversion can never
+ * shift the meaning of all the arguments after it.
  */
 #include <stdarg.h>
 #include <stdint.h>
@@ -26,9 +37,16 @@
 /* ========================================================== the engine === */
 
 /* One conversion's settings, parsed from e.g. "%-08.3lx". */
+/* No field is wider or more precise than this: a corrupt or hostile
+ * "%*d" (width INT_MIN, say) can't make us emit billions of characters. */
+#define FORMAT_MAX_FIELD 4096
+
 struct format_spec {
     bool     left_align;    /* '-' flag                                    */
     bool     zero_pad;      /* '0' flag                                    */
+    bool     plus;          /* '+' flag: "+5" for positive numbers         */
+    bool     space;         /* ' ' flag: " 5" for positive numbers         */
+    bool     alternate;     /* '#' flag: "0x" for %x, "0" for %o           */
     size_t   width;         /* minimum field width                         */
     bool     has_precision; /* was ".N" given?                             */
     size_t   precision;
@@ -76,34 +94,36 @@ static void out_number(struct emitter *e, const struct format_spec *spec,
                        const char *prefix)
 {
     const char *digits = uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
-    char buffer[24];        /* 2^64 has 20 decimal digits: plenty of room */
+    char buffer[24];        /* 2^64 has 22 octal digits: enough room */
     size_t len = 0;
 
-    do {
-        buffer[len++] = digits[value % base];
-        value /= base;
-    } while (value != 0);
-
-    size_t prefix_len = strlen(prefix);
-    size_t total = prefix_len + len;
-    size_t padding = spec->width > total ? spec->width - total : 0;
-
-    if (spec->left_align) {
-        /* "-12   " : prefix, digits, then spaces */
-        for (size_t i = 0; i < prefix_len; i++) out(e, prefix[i]);
-        while (len > 0) out(e, buffer[--len]);
-        out_repeat(e, ' ', padding);
-    } else if (spec->zero_pad) {
-        /* "-0012" : the zeros go BETWEEN the prefix and the digits */
-        for (size_t i = 0; i < prefix_len; i++) out(e, prefix[i]);
-        out_repeat(e, '0', padding);
-        while (len > 0) out(e, buffer[--len]);
-    } else {
-        /* "  -12" : spaces first */
-        out_repeat(e, ' ', padding);
-        for (size_t i = 0; i < prefix_len; i++) out(e, prefix[i]);
-        while (len > 0) out(e, buffer[--len]);
+    /* C rule: precision 0 and value 0 print no digits at all. */
+    if (!(spec->has_precision && spec->precision == 0 && value == 0)) {
+        do {
+            buffer[len++] = digits[value % base];
+            value /= base;
+        } while (value != 0);
     }
+
+    /* Precision = minimum number of digits (leading zeros). */
+    size_t zeros = spec->has_precision && spec->precision > len ? spec->precision - len : 0;
+    size_t prefix_len = strlen(prefix);
+    size_t total = prefix_len + zeros + len;
+    size_t padding = spec->width > total ? spec->width - total : 0;
+    /* With a precision, the '0' flag is ignored (C rule). */
+    bool zero_pad = spec->zero_pad && !spec->has_precision && !spec->left_align;
+
+    if (!spec->left_align && !zero_pad)
+        out_repeat(e, ' ', padding);            /* "  -12"               */
+    for (size_t i = 0; i < prefix_len; i++)
+        out(e, prefix[i]);
+    if (zero_pad)
+        out_repeat(e, '0', padding);            /* "-0012": after the sign */
+    out_repeat(e, '0', zeros);
+    while (len > 0)
+        out(e, buffer[--len]);
+    if (spec->left_align)
+        out_repeat(e, ' ', padding);            /* "-12   "              */
 }
 
 size_t kvformat(format_emit_fn emit, void *context, const char *format, va_list args)
@@ -132,22 +152,29 @@ size_t kvformat(format_emit_fn emit, void *context, const char *format, va_list 
         for (;;) {
             if (*p == '-')      { spec.left_align = true; p++; }
             else if (*p == '0') { spec.zero_pad = true;   p++; }
+            else if (*p == '+') { spec.plus = true;       p++; }
+            else if (*p == ' ') { spec.space = true;      p++; }
+            else if (*p == '#') { spec.alternate = true;  p++; }
             else break;
         }
 
         /* 2. width: digits, or '*' meaning "the next int argument" */
         if (*p == '*') {
             int w = va_arg(ap, int);
-            if (w < 0) {            /* C rule: negative width = left-align */
+            if (w < 0)              /* C rule: negative width = left-align */
                 spec.left_align = true;
-                w = -w;
-            }
-            spec.width = (size_t)w;
+            /* |w| computed in unsigned math: -INT_MIN overflows an int. */
+            spec.width = w < 0 ? 0u - (unsigned)w : (unsigned)w;
             p++;
         } else {
-            while (*p >= '0' && *p <= '9')
-                spec.width = spec.width * 10 + (size_t)(*p++ - '0');
+            while (*p >= '0' && *p <= '9') {
+                if (spec.width <= FORMAT_MAX_FIELD)
+                    spec.width = spec.width * 10 + (size_t)(*p - '0');
+                p++;
+            }
         }
+        if (spec.width > FORMAT_MAX_FIELD)
+            spec.width = FORMAT_MAX_FIELD;
 
         /* 3. precision */
         if (*p == '.') {
@@ -155,24 +182,47 @@ size_t kvformat(format_emit_fn emit, void *context, const char *format, va_list 
             spec.has_precision = true;
             if (*p == '*') {
                 int prec = va_arg(ap, int);
-                spec.precision = prec < 0 ? 0 : (size_t)prec;
+                if (prec < 0)               /* C rule: as if not given */
+                    spec.has_precision = false;
+                else
+                    spec.precision = (size_t)prec;
                 p++;
             } else {
-                while (*p >= '0' && *p <= '9')
-                    spec.precision = spec.precision * 10 + (size_t)(*p++ - '0');
+                while (*p >= '0' && *p <= '9') {
+                    if (spec.precision <= FORMAT_MAX_FIELD)
+                        spec.precision = spec.precision * 10 + (size_t)(*p - '0');
+                    p++;
+                }
             }
+            if (spec.precision > FORMAT_MAX_FIELD)
+                spec.precision = FORMAT_MAX_FIELD;
         }
 
-        /* 4. size: how big is the argument? */
-        enum { SIZE_INT, SIZE_LONG, SIZE_SIZE_T } size = SIZE_INT;
-        if (*p == 'l') {
-            size = SIZE_LONG;
+        /* 4. size: how big is the argument? On x86-64, char and short are
+         *    passed as int (then narrowed), long, long long, size_t,
+         *    intmax_t and ptrdiff_t are all 64 bits. */
+        enum { SIZE_INT, SIZE_CHAR, SIZE_SHORT, SIZE_64 } size = SIZE_INT;
+        switch (*p) {
+        case 'h':
             p++;
-            if (*p == 'l')          /* "ll" is also 64-bit here */
+            size = SIZE_SHORT;
+            if (*p == 'h') {
+                size = SIZE_CHAR;
                 p++;
-        } else if (*p == 'z') {
-            size = SIZE_SIZE_T;
+            }
+            break;
+        case 'l':
             p++;
+            size = SIZE_64;
+            if (*p == 'l')
+                p++;
+            break;
+        case 'z': case 'j': case 't':
+            p++;
+            size = SIZE_64;
+            break;
+        default:
+            break;
         }
 
         /* 5. the conversion letter */
@@ -202,24 +252,31 @@ size_t kvformat(format_emit_fn emit, void *context, const char *format, va_list 
         case 'd':
         case 'i': {
             int64_t v;
-            if (size == SIZE_INT)       v = va_arg(ap, int);
-            else if (size == SIZE_LONG) v = va_arg(ap, int64_t);
-            else                        v = (int64_t)va_arg(ap, size_t);
+            if (size == SIZE_64)         v = va_arg(ap, int64_t);
+            else if (size == SIZE_SHORT) v = (short)va_arg(ap, int);
+            else if (size == SIZE_CHAR)  v = (signed char)va_arg(ap, int);
+            else                         v = va_arg(ap, int);
             /* Negating the most negative number overflows in signed math,
              * so negate in unsigned math instead. */
             uint64_t magnitude = v < 0 ? -(uint64_t)v : (uint64_t)v;
-            out_number(&e, &spec, magnitude, 10, false, v < 0 ? "-" : "");
+            const char *sign = v < 0 ? "-" : spec.plus ? "+" : spec.space ? " " : "";
+            out_number(&e, &spec, magnitude, 10, false, sign);
             break;
         }
         case 'u':
         case 'x':
-        case 'X': {
+        case 'X':
+        case 'o': {
             uint64_t v;
-            if (size == SIZE_INT)       v = va_arg(ap, unsigned int);
-            else if (size == SIZE_LONG) v = va_arg(ap, uint64_t);
-            else                        v = va_arg(ap, size_t);
-            unsigned base = letter == 'u' ? 10 : 16;
-            out_number(&e, &spec, v, base, letter == 'X', "");
+            if (size == SIZE_64)         v = va_arg(ap, uint64_t);
+            else if (size == SIZE_SHORT) v = (unsigned short)va_arg(ap, unsigned int);
+            else if (size == SIZE_CHAR)  v = (unsigned char)va_arg(ap, unsigned int);
+            else                         v = va_arg(ap, unsigned int);
+            unsigned base = letter == 'u' ? 10 : letter == 'o' ? 8 : 16;
+            const char *prefix = "";
+            if (spec.alternate && v != 0)
+                prefix = letter == 'x' ? "0x" : letter == 'X' ? "0X" : letter == 'o' ? "0" : "";
+            out_number(&e, &spec, v, base, letter == 'X', prefix);
             break;
         }
         case 'p': {

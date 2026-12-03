@@ -116,3 +116,38 @@ KTEST(format_bad_specifiers_are_printed_not_crashing)
     ksnprintf(buf, sizeof buf, "end%5");
     KCHECK_STR_EQ(buf, "end%5");
 }
+
+KTEST(format_c99_flags_sizes_and_precision)
+{
+    char buf[64];
+    /* Flags: every one consumes its argument correctly - the %s after
+     * them still finds its string (it used to read the wrong argument). */
+    ksnprintf(buf, sizeof buf, "%+d % d %+d|%s", 5, 5, -5, "ok");
+    KCHECK_STR_EQ(buf, "+5  5 -5|ok");
+    ksnprintf(buf, sizeof buf, "%#x %#X %#o %#x|%s", 255, 255, 8, 0, "ok");
+    KCHECK_STR_EQ(buf, "0xff 0XFF 010 0|ok");
+    /* Sizes: hh and h narrow, j/t/z are 64-bit. */
+    ksnprintf(buf, sizeof buf, "%hhd %hhu %hd %hu|%s", 300, 300, 70000, 70000, "ok");
+    KCHECK_STR_EQ(buf, "44 44 4464 4464|ok");
+    ksnprintf(buf, sizeof buf, "%jd %td %zu|%s", (int64_t)-1, (int64_t)7, (size_t)9, "ok");
+    KCHECK_STR_EQ(buf, "-1 7 9|ok");
+    /* Integer precision = minimum digits; it overrides the 0 flag. */
+    ksnprintf(buf, sizeof buf, "[%.3d][%5.3d][%-6.2x][%05.3d][%.0d]", 5, -5, 10, 7, 0);
+    KCHECK_STR_EQ(buf, "[005][ -005][0a    ][  007][]");
+    ksnprintf(buf, sizeof buf, "[%.*d][%.*d]", 4, 3, -1, 3);
+    KCHECK_STR_EQ(buf, "[0003][3]");
+}
+
+KTEST(format_widths_are_capped)
+{
+    /* %*d with INT_MIN: -INT_MIN overflows an int. It must not wrap into
+     * an endless padding loop: the width is capped at 4096. */
+    char buf[32];
+    size_t n = ksnprintf(buf, sizeof buf, "%*d", (int)0x80000000, 1);
+    KCHECK_EQ(n, 4096);
+    KCHECK_EQ(buf[0], '1');                     /* left-aligned (negative) */
+    n = ksnprintf(buf, sizeof buf, "%99999999999d", 1);
+    KCHECK_EQ(n, 4096);
+    n = ksnprintf(buf, sizeof buf, "%.99999999999d", 1);
+    KCHECK_EQ(n, 4096);
+}

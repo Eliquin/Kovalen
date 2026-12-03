@@ -36,8 +36,9 @@
  *   ("coalescing"), using prev_size and size to find them in O(1). So
  *   there are never two free blocks next to each other, and memory freed
  *   in any order becomes one big block again. A completely free arena is
- *   returned to the kernel (except the last one: it's likely to be needed
- *   again soon).
+ *   returned to the kernel - except one, kept as a spare: a program that
+ *   allocates and frees around an arena boundary would otherwise map and
+ *   unmap a whole arena on every call.
  *
  * THREADS
  *   A LearnOS process has exactly one thread, so no locking is needed.
@@ -91,6 +92,11 @@ static uint64_t      bin_map;           /* bit i set: bins[i] is not empty */
 static struct arena *arenas;            /* list of 1 MiB arenas            */
 static struct arena *large_blocks;      /* list of big blocks' mappings    */
 static size_t        arena_count, large_count, bytes_in_use, blocks_in_use;
+/* One completely free arena is kept instead of being returned, so a
+ * program that hovers at an arena boundary (malloc, free, malloc, ...)
+ * doesn't map and unmap 1 MiB - a system call plus 256 zeroed pages - on
+ * every call. At most one such spare exists at any time. */
+static struct arena *spare_arena;
 
 /* ------------------------------------------------------------- headers -- */
 
@@ -149,13 +155,13 @@ static inline struct block *prev_block(struct block *b)
 static void write_canary(struct block *b)
 {
     uint64_t value = CANARY ^ (uintptr_t)b;
-    memcpy((uint8_t *)payload(b) + b->requested, &value, CANARY_SIZE);
+    __builtin_memcpy((uint8_t *)payload(b) + b->requested, &value, CANARY_SIZE);
 }
 
 static bool canary_intact(struct block *b)
 {
     uint64_t value;
-    memcpy(&value, (uint8_t *)payload(b) + b->requested, CANARY_SIZE);
+    __builtin_memcpy(&value, (uint8_t *)payload(b) + b->requested, CANARY_SIZE);
     return value == (CANARY ^ (uintptr_t)b);
 }
 
@@ -286,11 +292,19 @@ static void *large_alloc(size_t n, size_t size)
     return payload(b);
 }
 
+/* Is free block `b` the whole of its arena? Then that arena is empty. */
+static inline bool spans_arena(struct block *b)
+{
+    return b->prev_size == 0 && is_end(next_block(b));
+}
+
 /* Use the first `size` bytes of free block `b` for `n` requested bytes;
  * the rest (if big enough) becomes a new free block. */
 static void *carve(struct block *b, size_t size, size_t n)
 {
     size_t total = block_size(b);
+    if (spare_arena != NULL && spans_arena(b) && (struct arena *)b - 1 == spare_arena)
+        spare_arena = NULL;                 /* the spare is in use again */
     if (total - size >= MIN_BLOCK) {
         struct block *rest = (struct block *)((uint8_t *)b + size);
         set_header(rest, size, total - size, 0, 0);
@@ -400,6 +414,10 @@ void free(void *pointer)
         if (!in_use(prev)) {
             bin_remove(prev);
             size += block_size(prev);
+            /* b's own header is swallowed by prev: mark it free, so a
+             * second free(pointer) is caught as a double free instead of
+             * merging the same bytes in twice. */
+            set_header(b, b->prev_size, block_size(b), 0, 0);
             b = prev;
         }
     }
@@ -407,10 +425,15 @@ void free(void *pointer)
     struct block *after = next_block(b);
     set_prev_size(after, size);
 
-    /* The whole arena free? Give it back, unless it's the only one. */
-    if (b->prev_size == 0 && is_end(after) && arena_count > 1) {
-        arena_release((struct arena *)b - 1);
-        return;
+    /* The whole arena free? Keep it as the spare if there is none yet (or
+     * it is the only arena); otherwise give it back to the kernel. */
+    if (b->prev_size == 0 && is_end(after)) {
+        struct arena *a = (struct arena *)b - 1;
+        if (arena_count > 1 && spare_arena != NULL && spare_arena != a) {
+            arena_release(a);
+            return;
+        }
+        spare_arena = a;
     }
     bin_insert(b);
 }
@@ -433,8 +456,25 @@ void *realloc(void *pointer, size_t n)
     if (!(b->size_flags & FLAG_LARGE)) {
         /* Fits already (shrinking, or growing into the padding)? */
         if (size <= block_size(b)) {
+            size_t total = block_size(b);
             bytes_in_use += n - b->requested;
-            set_header(b, b->prev_size, block_size(b), FLAG_IN_USE, n);
+            if (total - size >= MIN_BLOCK) {
+                /* Shrinking: give the tail back as a free block (merged
+                 * with a free block after it), not kept until free(). */
+                struct block *rest = (struct block *)((uint8_t *)b + size);
+                size_t rest_size = total - size;
+                struct block *next = next_block(b);
+                verify_header(next);
+                if (!in_use(next)) {
+                    bin_remove(next);
+                    rest_size += block_size(next);
+                }
+                set_header(rest, size, rest_size, 0, 0);
+                set_prev_size(next_block(rest), rest_size);
+                bin_insert(rest);
+                total = size;
+            }
+            set_header(b, b->prev_size, total, FLAG_IN_USE, n);
             write_canary(b);
             return pointer;
         }

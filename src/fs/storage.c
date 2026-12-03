@@ -61,6 +61,12 @@ int storage_mount(struct block_device *dev, const char *path, char *path_out)
     if (err < 0)
         return err;
 
+    /* The disk itself, or one of its partitions, already mounted (or being
+     * formatted): mounting this too would give two filesystems the same
+     * sectors. */
+    if (block_in_use(dev))
+        return -EBUSY;
+
     struct filesystem *fs;
     err = fat_mount(dev, &fs);
     if (err < 0)

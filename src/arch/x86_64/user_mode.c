@@ -47,6 +47,7 @@ extern uint64_t syscall_kernel_stack;
 #define RFLAGS_TF (1ul << 8)
 #define RFLAGS_DF (1ul << 10)
 #define RFLAGS_AC (1ul << 18)
+#define RFLAGS_NT (1ul << 14)    /* "nested task": legacy, never valid in 64-bit mode */
 
 bool smap_enabled;
 static bool smep_enabled;
@@ -77,7 +78,9 @@ static void fpu_setup(void)
     /* EM off (use the real unit), MP on, TS off (no trap on first use). */
     uint64_t cr0 = read_cr0();
     cr0 &= ~(CR0_EM | CR0_TS);
-    cr0 |= CR0_MP;
+    /* NE: x87 errors raise #MF (a clean crash report for the program), not
+     * the legacy FERR#/IRQ 13 route, which we don't handle. */
+    cr0 |= CR0_MP | CR0_NE;
     write_cr0(cr0);
     /* Tell the CPU we save SSE state properly and handle SSE errors. */
     write_cr4(read_cr4() | CR4_OSFXSR | CR4_OSXMMEXCPT);
@@ -115,7 +118,11 @@ static void syscall_setup(void)
     wrmsr(MSR_STAR, ((uint64_t)(USER_DATA_SELECTOR & ~3) - 8) << 48 |
                     (uint64_t)KERNEL_CODE_SELECTOR << 32);
     wrmsr(MSR_LSTAR, (uint64_t)syscall_entry);
-    wrmsr(MSR_FMASK, RFLAGS_IF | RFLAGS_TF | RFLAGS_DF | RFLAGS_AC);
+    /* NT must be cleared too: ring 3 can set it with popf, `syscall` (unlike
+     * an interrupt gate) does not clear it, and an iretq with NT=1 in
+     * 64-bit mode is a #GP - in the KERNEL, i.e. a panic any program could
+     * trigger. (Linux fixed the same hole in 2014.) */
+    wrmsr(MSR_FMASK, RFLAGS_IF | RFLAGS_TF | RFLAGS_DF | RFLAGS_AC | RFLAGS_NT);
 }
 
 void user_mode_init(void)

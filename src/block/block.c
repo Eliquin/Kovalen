@@ -37,6 +37,8 @@
 #define HASH_BUCKETS        1024
 #define FLUSH_INTERVAL_MS   5000
 #define MAX_WRITE_FAILURES  3
+/* Multi-block disk commands (see "CLUSTERED I/O" below): up to 64 KiB. */
+#define CLUSTER_BLOCKS      16
 
 struct cache_block {
     struct list_node     hash_node;
@@ -58,6 +60,26 @@ static struct list_node lru = LIST_INIT(lru);        /* head = most recent */
 static struct list_node dirty_blocks = LIST_INIT(dirty_blocks);
 static uint64_t block_count, max_blocks, dirty_count;
 static uint64_t hits, misses, writebacks;
+
+/*
+ * CLUSTERED I/O
+ * The cache works in 4 KiB blocks, but one disk command per 4 KiB is slow:
+ * every command is a round trip through the controller (and, under VMware
+ * or on a real SATA disk, a fixed cost far larger than moving 4 KiB). So
+ *  - READS of several missing consecutive blocks - a large request, or a
+ *    file being read front to back - become ONE command (read-ahead);
+ *  - WRITES of consecutive dirty blocks (the sync writes in disk order,
+ *    so they are adjacent in the list) become one command too.
+ * Both go through one staging buffer. It is only ever TRIED (trylock): a
+ * thread that finds it busy just does the ordinary block-at-a-time I/O,
+ * so clustering can never make anyone wait or deadlock.
+ */
+static struct mutex staging_lock = MUTEX_INIT(staging_lock, "block staging");
+static uint8_t     *staging;        /* CLUSTER_BLOCKS * BLOCK_BYTES, or NULL */
+static uint64_t     clustered_reads, clustered_writes;
+
+/* Called by the flusher before its own block_sync (see block.h). */
+static int (*volatile sync_hook)(void);
 
 /* The device list. Disks in registration order, each followed by its
  * partitions. */
@@ -110,6 +132,7 @@ static int write_to_disk(struct cache_block *b)
     mutex_lock(&cache_lock);
     if (err == 0) {
         b->disk->sectors_written += count;
+        b->disk->unflushed = true;
         writebacks++;
     } else {
         b->disk->io_errors++;
@@ -174,9 +197,11 @@ static void free_block(struct cache_block *b)
  * disk first. Returns NULL with *error set on failure.
  */
 static struct cache_block *get_block(struct block_device *disk, uint64_t index,
-                                     bool will_overwrite, int *error)
+                                     bool will_overwrite, int *error, bool *filled)
 {
     struct cache_block *b;
+    if (filled != NULL)
+        *filled = false;
     for (;;) {
         mutex_lock(&cache_lock);
         b = lookup(disk, index);
@@ -258,6 +283,8 @@ static struct cache_block *get_block(struct block_device *disk, uint64_t index,
         if (will_overwrite)
             memset(b->data, 0, BLOCK_BYTES);
         b->valid = true;
+        if (filled != NULL)
+            *filled = true;
     }
     return b;
 }
@@ -289,6 +316,55 @@ static int check_range(struct block_device *dev, uint64_t lba, size_t count)
     return 0;
 }
 
+/*
+ * Read-ahead: if block `index` of `disk` is not cached, read it and up to
+ * `want - 1` following blocks that are not cached either, with one disk
+ * command, and put them in the cache. Best effort: on any obstacle
+ * (staging buffer busy, out of memory, a read error) it does nothing, and
+ * the caller's ordinary path reads - and reports errors for - the block.
+ */
+static void read_cluster(struct block_device *disk, uint64_t index, uint64_t want)
+{
+    uint64_t disk_blocks = (disk->sectors + SECTORS_PER_BLOCK - 1) / SECTORS_PER_BLOCK;
+    if (want > CLUSTER_BLOCKS)
+        want = CLUSTER_BLOCKS;
+    if (want > disk_blocks - index)
+        want = disk_blocks - index;
+    if (want < 2 || staging == NULL)
+        return;
+
+    /* How many of them are missing, in a row? */
+    uint64_t run = 0;
+    mutex_lock(&cache_lock);
+    while (run < want && lookup(disk, index + run) == NULL)
+        run++;
+    mutex_unlock(&cache_lock);
+    if (run < 2 || !mutex_trylock(&staging_lock))
+        return;
+
+    uint64_t sectors = (run - 1) * SECTORS_PER_BLOCK + sectors_in_block(disk, index + run - 1);
+    int err = disk->ops->read(disk, index * SECTORS_PER_BLOCK, (size_t)sectors, staging);
+    if (err == 0) {
+        disk->sectors_read += sectors;
+        clustered_reads++;
+        for (uint64_t i = 0; i < run; i++) {
+            bool filled;
+            int ignored;
+            /* will_overwrite: a block that appears new is not read from
+             * disk - we have its data. One that was cached meanwhile (by
+             * another thread, possibly with newer, dirty data) is left
+             * exactly as it is. */
+            struct cache_block *b = get_block(disk, index + i, true, &ignored, &filled);
+            if (b == NULL)
+                break;
+            if (filled)
+                memcpy(b->data, staging + i * BLOCK_BYTES, BLOCK_BYTES);
+            put_block(b, false);
+        }
+    }
+    mutex_unlock(&staging_lock);
+}
+
 /* The one loop behind block_read and block_write: walk the range block by
  * block (the first and last may be partial). */
 static int transfer(struct block_device *dev, uint64_t lba, size_t count,
@@ -304,8 +380,26 @@ static int transfer(struct block_device *dev, uint64_t lba, size_t count,
     struct block_device *disk = disk_of(dev);
     uint64_t sector = lba + (dev->parent ? dev->start : 0);
     size_t done = 0;
+
+    /* Reading where the previous read of this disk ended: a file being
+     * read front to back. Fetch ahead, so the next requests find their
+     * blocks already cached. (`read_ahead_next` is only a hint: a race on
+     * it costs at most one unneeded or missed read-ahead.) */
+    uint64_t first_index = sector / SECTORS_PER_BLOCK;
+    uint64_t last_index = (sector + count - 1) / SECTORS_PER_BLOCK;
+    bool sequential = read_buffer != NULL && first_index == disk->read_ahead_next;
+    if (read_buffer != NULL)
+        disk->read_ahead_next = last_index + 1;
+
     while (done < count) {
         uint64_t index = sector / SECTORS_PER_BLOCK;
+        if (read_buffer != NULL) {
+            uint64_t want = last_index - index + 1;
+            if (sequential && want < CLUSTER_BLOCKS)
+                want = CLUSTER_BLOCKS;
+            if (want > 1)
+                read_cluster(disk, index, want);
+        }
         size_t offset = (size_t)(sector % SECTORS_PER_BLOCK);
         size_t chunk = SECTORS_PER_BLOCK - offset;
         if (chunk > count - done)
@@ -313,7 +407,7 @@ static int transfer(struct block_device *dev, uint64_t lba, size_t count,
         bool whole = write_buffer != NULL && offset == 0 &&
                      chunk == sectors_in_block(disk, index);
 
-        struct cache_block *b = get_block(disk, index, whole, &err);
+        struct cache_block *b = get_block(disk, index, whole, &err, NULL);
         if (b == NULL)
             return err;
         if (write_buffer != NULL)
@@ -342,11 +436,174 @@ int block_write(struct block_device *dev, uint64_t lba, size_t count, const void
 
 /* ------------------------------------------------------------- syncing -- */
 
+/*
+ * Write dirty block `first` (locked, dirty, a user counted) together with
+ * the dirty blocks directly after it on the disk, in ONE command. True if
+ * that was done (all of them are clean now). False - nothing changed - if
+ * there is no dirty neighbour, a neighbour is busy, the staging buffer is
+ * busy, or the write failed; the caller then writes `first` alone, which
+ * also takes care of retries and error reports.
+ *
+ * Neighbours are locked with trylock only, in ascending order: whoever
+ * holds one may be waiting for something we hold, and we must never wait.
+ */
+static bool write_cluster(struct cache_block *first)
+{
+    struct block_device *disk = first->disk;
+    struct cache_block *run[CLUSTER_BLOCKS];
+    size_t count = 1;
+    run[0] = first;
+    if (staging == NULL || !mutex_trylock(&staging_lock))
+        return false;
+
+    /* Collect: each must be cached, dirty, and lockable right now. */
+    while (count < CLUSTER_BLOCKS) {
+        mutex_lock(&cache_lock);
+        struct cache_block *next = lookup(disk, first->index + count);
+        if (next != NULL && next->dirty)
+            next->users++;
+        else
+            next = NULL;
+        mutex_unlock(&cache_lock);
+        if (next == NULL)
+            break;
+        bool locked = mutex_trylock(&next->lock);
+        if (!locked || !next->dirty) {
+            if (locked)
+                mutex_unlock(&next->lock);
+            mutex_lock(&cache_lock);
+            next->users--;
+            mutex_unlock(&cache_lock);
+            break;
+        }
+        run[count++] = next;
+    }
+
+    bool written = false;
+    if (count > 1) {
+        for (size_t i = 0; i < count; i++)
+            memcpy(staging + i * BLOCK_BYTES, run[i]->data, BLOCK_BYTES);
+        uint64_t sectors = (count - 1) * SECTORS_PER_BLOCK +
+                           sectors_in_block(disk, first->index + count - 1);
+        written = disk->ops->write(disk, first->index * SECTORS_PER_BLOCK,
+                                   (size_t)sectors, staging) == 0;
+        mutex_lock(&cache_lock);
+        if (written) {
+            disk->sectors_written += sectors;
+            disk->unflushed = true;
+            clustered_writes++;
+            for (size_t i = 0; i < count; i++) {
+                run[i]->dirty = false;
+                run[i]->write_failures = 0;
+                list_remove(&run[i]->dirty_node);
+                dirty_count--;
+                writebacks++;
+            }
+        }
+        mutex_unlock(&cache_lock);
+        /* On failure the blocks stay dirty; the caller retries one at a
+         * time, which pins the error to the block that has it. */
+    }
+
+    /* Release the neighbours (not `first`: the caller holds it). */
+    for (size_t i = 1; i < count; i++) {
+        mutex_unlock(&run[i]->lock);
+        mutex_lock(&cache_lock);
+        run[i]->users--;
+        mutex_unlock(&cache_lock);
+    }
+    mutex_unlock(&staging_lock);
+    return written;
+}
+
+/* Disk order: by disk, then by block number. */
+static bool dirty_before(const struct cache_block *a, const struct cache_block *b)
+{
+    if (a->disk != b->disk)
+        return (uintptr_t)a->disk < (uintptr_t)b->disk;
+    return a->index < b->index;
+}
+
+/*
+ * Sort the dirty list into disk order (cache_lock held). A bottom-up merge
+ * sort on the `next` links - O(n log n), no extra memory, stable - after
+ * which the `prev` links are rebuilt.
+ *
+ * WHY THE ORDER MATTERS
+ *  - Speed: sequential writes are what disks (and SSD controllers, and
+ *    VMware's virtual disks) are fastest at; random order costs a seek or
+ *    a read-modify-write per block.
+ *  - Safety: a FAT volume keeps its allocation table BEFORE the data area.
+ *    Writing in ascending order puts the FAT sectors that make a new
+ *    cluster chain valid on disk before the directory entry that points at
+ *    them, so a power cut in the middle leaves at worst a lost cluster
+ *    (harmless, reclaimed by a check) instead of an entry pointing into
+ *    free space (data corruption).
+ */
+static void sort_dirty_list(void)
+{
+    if (dirty_count < 2)
+        return;
+    /* Unlink into a NULL-terminated singly linked chain. */
+    struct list_node *chain = dirty_blocks.next;
+    dirty_blocks.prev->next = NULL;
+
+    for (size_t run = 1;; run *= 2) {
+        struct list_node *result = NULL, **tail = &result;
+        struct list_node *p = chain;
+        size_t merges = 0;
+        while (p != NULL) {
+            merges++;
+            struct list_node *q = p;
+            size_t p_size = 0;
+            for (size_t i = 0; i < run && q != NULL; i++, p_size++)
+                q = q->next;
+            size_t q_size = run;
+            while (p_size > 0 || (q_size > 0 && q != NULL)) {
+                struct list_node *take;
+                if (p_size == 0) {
+                    take = q; q = q->next; q_size--;
+                } else if (q_size == 0 || q == NULL ||
+                           !dirty_before(list_entry(q, struct cache_block, dirty_node),
+                                         list_entry(p, struct cache_block, dirty_node))) {
+                    take = p; p = p->next; p_size--;
+                } else {
+                    take = q; q = q->next; q_size--;
+                }
+                *tail = take;
+                tail = &take->next;
+            }
+            p = q;
+        }
+        *tail = NULL;
+        chain = result;
+        if (merges <= 1)
+            break;
+    }
+
+    /* Rebuild the circular doubly linked list. */
+    struct list_node *prev = &dirty_blocks;
+    for (struct list_node *n = chain; n != NULL; n = n->next) {
+        n->prev = prev;
+        prev->next = n;
+        prev = n;
+    }
+    prev->next = &dirty_blocks;
+    dirty_blocks.prev = prev;
+}
+
 int block_sync(struct block_device *dev)
 {
     sched_assert_may_block();
     struct block_device *disk = dev ? disk_of(dev) : NULL;
     int result = 0;
+
+    /* In disk order (see sort_dirty_list). Blocks dirtied while we work
+     * join at the back, and failed ones are moved there: the bulk of the
+     * work still goes out sorted. */
+    mutex_lock(&cache_lock);
+    sort_dirty_list();
+    mutex_unlock(&cache_lock);
 
     /* Write dirty blocks one at a time. Each pass takes the first matching
      * dirty block; a block that fails is moved to the back, and we stop
@@ -371,7 +628,9 @@ int block_sync(struct block_device *dev)
         mutex_unlock(&cache_lock);
 
         mutex_lock(&b->lock);
-        if (b->dirty && write_to_disk(b) < 0) {
+        if (b->dirty && write_cluster(b)) {
+            /* Written together with the dirty blocks that follow it. */
+        } else if (b->dirty && write_to_disk(b) < 0) {
             result = -EIO;
             mutex_lock(&cache_lock);
             if (b->dirty) {                 /* retry later: to the back */
@@ -386,16 +645,33 @@ int block_sync(struct block_device *dev)
         mutex_unlock(&cache_lock);
     }
 
-    /* Then make the disks' own caches permanent. */
+    /* Then make the disks' own caches permanent - only where something
+     * was written since the last flush: a cache flush is a full round trip
+     * to the drive (and on real disks can take tens of milliseconds), and
+     * the flusher runs every few seconds even on an idle system. */
     mutex_lock(&devices_lock);
     list_for_each(node, &devices) {
         struct block_device *d = list_entry(node, struct block_device, node);
-        if (d->parent == NULL && (disk == NULL || d == disk) && d->ops->flush &&
-            d->ops->flush(d) < 0)
+        if (d->parent != NULL || (disk != NULL && d != disk) || d->ops->flush == NULL)
+            continue;
+        mutex_lock(&cache_lock);
+        bool needed = d->unflushed;
+        d->unflushed = false;           /* writes from now on need another */
+        mutex_unlock(&cache_lock);
+        if (needed && d->ops->flush(d) < 0) {
             result = -EIO;
+            mutex_lock(&cache_lock);
+            d->unflushed = true;        /* try again next time */
+            mutex_unlock(&cache_lock);
+        }
     }
     mutex_unlock(&devices_lock);
     return result;
+}
+
+void block_set_sync_hook(int (*hook)(void))
+{
+    sync_hook = hook;
 }
 
 /* The flusher: writes dirty data every few seconds, so a crash or power
@@ -405,6 +681,13 @@ static int flusher_main(void *argument)
     (void)argument;
     for (;;) {
         thread_sleep_ms(FLUSH_INTERVAL_MS);
+        /* Filesystems first: they move their in-memory state (the FAT
+         * window, free counters) into the cache and sync their own disks.
+         * Cheap when nothing changed. Then whatever else is dirty (raw
+         * writes, partition tables). */
+        int (*hook)(void) = sync_hook;
+        if (hook != NULL)
+            hook();
         if (dirty_count > 0)
             block_sync(NULL);
     }
@@ -420,6 +703,8 @@ void block_cache_stats(struct block_cache_stats *out)
     out->hits = hits;
     out->misses = misses;
     out->writebacks = writebacks;
+    out->clustered_reads = clustered_reads;
+    out->clustered_writes = clustered_writes;
     mutex_unlock(&cache_lock);
 }
 
@@ -473,6 +758,11 @@ void block_init(void)
         max_blocks = 256;
     if (max_blocks > 16384)
         max_blocks = 16384;
+    /* The staging buffer for clustered I/O. Without it (no memory) the
+     * cache simply works block by block. */
+    staging = kmalloc(CLUSTER_BLOCKS * BLOCK_BYTES);
+    if (staging == NULL)
+        klog_warn("block cache: no memory for clustered I/O; using single blocks");
     struct thread *t = thread_create("disk flusher", flusher_main, NULL);
     if (t == NULL)
         panic("block_init: can't start the flusher thread");

@@ -10,6 +10,7 @@
  * whole cache lines at a time. For most sizes they are as fast as a
  * hand-written SIMD loop, and they are tiny and easy to read.
  */
+#define LIB_STRING_IMPL     /* define the real functions, not the builtin aliases */
 #include "lib/string.h"
 #include <stdint.h>
 
@@ -56,9 +57,31 @@ void *memmove(void *dest, const void *src, size_t n)
 
     /*
      * dest is inside [src, src+n): copying forwards would overwrite bytes
-     * we haven't read yet. Copy backwards instead: set the "direction flag"
-     * (std) so rep movsb walks DOWN through memory, starting at the last
-     * byte. Always clear it again (cld): the C compiler assumes it is 0.
+     * we haven't read yet. The work must go from the END backwards.
+     *
+     * Fast way: copy the area in blocks of `gap` = dest - src bytes, last
+     * block first. A block of at most `gap` bytes never overlaps its own
+     * destination, so each one is an ordinary (fast, forward) memcpy; and
+     * going from the end, no block overwrites source bytes still to be
+     * read. Worth it once blocks are big enough for rep movsb to stream
+     * (the CPU's fast-string microcode works FORWARDS only).
+     */
+    size_t gap = (size_t)(d - s);
+    if (gap >= 64) {
+        size_t left = n;
+        while (left > 0) {
+            size_t block = left < gap ? left : gap;
+            left -= block;
+            memcpy(d + left, s + left, block);
+        }
+        return dest;
+    }
+
+    /*
+     * Small gap (e.g. inserting one character in a line): set the
+     * "direction flag" (std) so rep movsb walks DOWN through memory,
+     * starting at the last byte. Always clear it again (cld): the C
+     * compiler assumes it is 0.
      */
     const uint8_t *s_last = s + n - 1;
     uint8_t *d_last = d + n - 1;

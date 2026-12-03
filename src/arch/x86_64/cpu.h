@@ -103,6 +103,7 @@ __attribute__((noreturn)) static inline void cpu_halt_forever(void)
 #define CR0_MP  (1ul << 1)     /* "monitor coprocessor" (FPU present)        */
 #define CR0_EM  (1ul << 2)     /* "emulate FPU": must be 0 to use the FPU    */
 #define CR0_TS  (1ul << 3)     /* "task switched": FPU use would trap        */
+#define CR0_NE  (1ul << 5)     /* x87 errors raise #MF (not IRQ 13)          */
 #define CR0_WP  (1ul << 16)    /* read-only pages are read-only for ring 0   */
 #define CR0_NW  (1ul << 29)    /* "not write-through" (only with CD)         */
 #define CR0_CD  (1ul << 30)    /* "cache disable": no new cache line fills   */

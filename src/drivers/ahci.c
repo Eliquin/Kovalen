@@ -137,6 +137,17 @@ struct ahci_port {
     uint8_t                *dma;
     char                    serial[24];
     uint64_t                timeouts, errors;
+    /* Interrupt status bits latched by the interrupt handler (irq_lock).
+     * The handler must acknowledge PxIS to stop the interrupt, which wipes
+     * the error bits the waiter needs to see - so it ORs them in here
+     * first. Without this, a disk error would be acknowledged away and
+     * show up only as a 10-second timeout. */
+    uint32_t                latched_is;
+    /* Set when recovery could not stop the port's command engine. A port
+     * in that state must not be given commands (the controller may still
+     * be working on the old command table), so every request fails fast
+     * instead of hanging. */
+    bool                    disabled;
 };
 
 struct ahci_controller {
@@ -216,10 +227,28 @@ static bool port_comreset(struct ahci_port *p)
     return true;
 }
 
-/* After an error or timeout: get the port back into a working state. */
+/*
+ * After an error or timeout: get the port back into a working state.
+ *
+ * The command engine must be stopped (PxCMD.CR = 0) before anything is
+ * reset or restarted. If it refuses, the AHCI specification's next step is
+ * a COMRESET (the drive is probably hung mid-command), then stopping again.
+ * If even that fails, the port is disabled: better one disk returning
+ * errors than the controller DMA-ing into memory we reuse.
+ */
 static void port_recover(struct ahci_port *p)
 {
-    port_stop(p);
+    bool stopped = port_stop(p);
+    if (!stopped) {
+        port_comreset(p);
+        stopped = port_stop(p);
+    }
+    if (!stopped) {
+        p->disabled = true;
+        klog_fail("%s: the controller won't stop this port; disabling the disk",
+                   p->device.name);
+        return;
+    }
     port_write(p, PORT_SERR, 0xFFFFFFFF);
     port_write(p, PORT_IS, 0xFFFFFFFF);
     if (port_read(p, PORT_TFD) & (TFD_BSY | TFD_DRQ)) {
@@ -251,10 +280,12 @@ static bool ahci_irq(void *context)
             continue;
         struct ahci_port *p = h->ports[i];
         if (p != NULL) {
-            /* Acknowledge, and wake whoever waits. The waiter looks at
-             * PxCI/PxTFD itself, so we don't need to remember anything. */
-            port_write(p, PORT_IS, port_read(p, PORT_IS));
+            /* Acknowledge, remember what happened (see latched_is), and
+             * wake whoever waits. */
+            uint32_t is = port_read(p, PORT_IS);
+            port_write(p, PORT_IS, is);
             spin_lock(&p->irq_lock);
+            p->latched_is |= is;
             wait_queue_wake_all(&p->waiters);
             spin_unlock(&p->irq_lock);
         } else {
@@ -278,10 +309,12 @@ static int run_command(struct ahci_port *p, uint8_t command, uint64_t lba,
     uint8_t *table = p->memory + 2048;              /* 128-byte aligned     */
     phys_addr_t table_phys = p->memory_phys + 2048;
 
+    if (p->disabled)
+        return -EIO;
     /* The disk must be idle before a new command. */
     if (port_read(p, PORT_TFD) & (TFD_BSY | TFD_DRQ)) {
         port_recover(p);
-        if (port_read(p, PORT_TFD) & (TFD_BSY | TFD_DRQ))
+        if (p->disabled || (port_read(p, PORT_TFD) & (TFD_BSY | TFD_DRQ)))
             return -EIO;
     }
 
@@ -320,6 +353,9 @@ static int run_command(struct ahci_port *p, uint8_t command, uint64_t lba,
     }
 
     port_write(p, PORT_IS, 0xFFFFFFFF);
+    uint64_t flags = spin_lock_irqsave(&p->irq_lock);
+    p->latched_is = 0;                              /* this command's only  */
+    spin_unlock_irqrestore(&p->irq_lock, flags);
     /* Everything above must be in memory before the controller looks. */
     __asm__ volatile ("mfence" ::: "memory");
     port_write(p, PORT_CI, 1);
@@ -327,15 +363,26 @@ static int run_command(struct ahci_port *p, uint8_t command, uint64_t lba,
     /* Wait for the slot to clear, an error, or the timeout. */
     uint64_t give_up = timer_deadline_ms(COMMAND_TIMEOUT_MS);
     int result = 0;
-    uint64_t flags = spin_lock_irqsave(&p->irq_lock);
+    flags = spin_lock_irqsave(&p->irq_lock);
     for (;;) {
-        uint32_t is = port_read(p, PORT_IS);
+        /* Error bits: live, or already acknowledged by the handler. */
+        uint32_t is = port_read(p, PORT_IS) | p->latched_is;
         if (is & IS_ERRORS) {
             result = -EIO;
             break;
         }
         if (!(port_read(p, PORT_CI) & 1))
             break;
+        /* The drive answered this command (a D2H register FIS: DHRS) with
+         * an error status, but the slot did not clear (some controllers
+         * do this when error interrupts are masked): an error, not
+         * something to wait 10 s for. Only after DHRS - before it, TFD
+         * still shows the PREVIOUS command's status. */
+        uint32_t tfd = port_read(p, PORT_TFD);
+        if ((is & IS_DHRS) && (tfd & TFD_ERR) && !(tfd & TFD_BSY)) {
+            result = -EIO;
+            break;
+        }
         if (timer_ticks() >= give_up) {
             result = -ETIMEDOUT;
             break;

@@ -149,8 +149,14 @@ static void replace_line(struct line_editor *e, const char *text)
     size_t old_cells = cells(e, 0, e->length);
     go_home(e);
     size_t length = strlen(text);
-    if (length + 1 > e->capacity)
-        length = 0;                     /* can't happen with equal sizes */
+    if (length + 1 > e->capacity) {
+        /* A history line longer than this editor's buffer (a program
+         * reading into a small buffer): keep as much as fits, cut at a
+         * character boundary - never in the middle of a UTF-8 sequence. */
+        length = e->capacity - 1;
+        while (length > 0 && ((unsigned char)text[length] & 0xC0) == 0x80)
+            length--;
+    }
     memcpy(e->buffer, text, length);
     e->buffer[length] = '\0';
     e->length = length;

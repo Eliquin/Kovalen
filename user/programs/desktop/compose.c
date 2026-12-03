@@ -145,13 +145,41 @@ static void draw_snap_preview(struct gfx_surface *s)
     gfx_draw_round_rect(s, gfx_rect_inset(r, 1), 7, 1, gfx_rgba(0, 0x20, 0x50, 0x80));
 }
 
-/* Everything, bottom to top, within s's clip rectangle. */
+/* Does `outer` contain all of `inner`? */
+static bool rect_covers(struct gfx_rect outer, struct gfx_rect inner)
+{
+    return inner.x >= outer.x && inner.y >= outer.y &&
+           inner.x + inner.w <= outer.x + outer.w &&
+           inner.y + inner.h <= outer.y + outer.h;
+}
+
+/*
+ * Everything, bottom to top, within s's clip rectangle.
+ *
+ * Painter's algorithm, minus the hidden part: a window's contents are
+ * fully opaque (window_draw copies the program's pixels and fills any
+ * remainder), so if the topmost window covering the clip rectangle
+ * covers it COMPLETELY with its contents, nothing below it can show
+ * through. Start there - no wallpaper, desktop icons or lower windows.
+ * The common case it saves: a program animating in a window on top of
+ * others repaints only its own pixels, not every layer beneath them.
+ */
 static void draw_scene(struct gfx_surface *s)
 {
     struct gfx_rect clip = s->clip;
-    gfx_blit(s, clip.x, clip.y, &desktop.wallpaper, clip);
-    desktop_icons_draw(s);
-    for (int i = 0; i < stack_count; i++)
+    int first = 0;
+    bool covered = false;
+    for (int i = stack_count - 1; i >= 0 && !covered; i--) {
+        if (!stack[i]->minimized && rect_covers(window_content(stack[i]), clip)) {
+            first = i;
+            covered = true;
+        }
+    }
+    if (!covered) {
+        gfx_blit(s, clip.x, clip.y, &desktop.wallpaper, clip);
+        desktop_icons_draw(s);
+    }
+    for (int i = first; i < stack_count; i++)
         window_draw(s, stack[i]);
     draw_snap_preview(s);
     taskbar_draw(s);

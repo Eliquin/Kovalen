@@ -532,6 +532,9 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     /* Files: /, /bin and /tmp, then the FAT32 volumes on the disks. */
     STEP(88, "Setting up the file system");
     vfs_init();
+    /* From now on the disk flusher also syncs the filesystems (FAT keeps
+     * state of its own in memory; see block_set_sync_hook). */
+    block_set_sync_hook(vfs_sync_all);
     klog_ok("File system: / and /tmp in RAM, programs in /bin");
     STEP(94, "Mounting the disks");
     size_t mounts_before = count_mounts();

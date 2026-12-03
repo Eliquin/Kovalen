@@ -14,6 +14,7 @@
  */
 #include <stdint.h>
 #include "arch/x86_64/io.h"
+#include <stdbool.h>
 #include "drivers/serial.h"
 
 #define COM1 0x3F8
@@ -25,9 +26,38 @@
 #define REG_LINE_CTRL   3   /* data format (bits per character, etc.)          */
 #define REG_MODEM_CTRL  4   /* control signals                                 */
 #define REG_LINE_STATUS 5   /* bit 5 = "ready to accept another byte"          */
+#define REG_SCRATCH     7   /* a spare byte: used to see if a UART is there    */
+
+#define LSR_THR_EMPTY   0x20 /* the transmit FIFO is completely empty          */
+#define FIFO_DEPTH      16   /* 16550A transmit FIFO                            */
+
+/*
+ * How long to wait for the UART to take a byte, counted in status reads
+ * (each an I/O access of about a microsecond): ~20 ms, far longer than a
+ * 16-byte FIFO takes to drain at 115200 baud (1.4 ms). A UART that never
+ * gets ready - VMware's serial port connected to a pipe nobody reads, or a
+ * broken emulated chip - must cost the kernel a short delay, not a hang
+ * (this runs with interrupts off, inside every kprintf and panic).
+ */
+#define READY_SPIN_LIMIT 20000
+
+static bool     present;     /* a UART answered at COM1                      */
+static bool     stuck;       /* it stopped draining: don't wait on it again  */
+static unsigned fifo_room;   /* bytes we may still write without checking   */
+static unsigned fifo_depth = 1;
 
 void serial_init(void)
 {
+    /* Is there a UART at all? Its scratch register keeps what is written
+     * to it; an empty port reads back all ones. Without one, every byte
+     * would otherwise wait for a "ready" bit that never comes. */
+    outb(COM1 + REG_SCRATCH, 0xA5);
+    if (inb(COM1 + REG_SCRATCH) != 0xA5)
+        return;
+    outb(COM1 + REG_SCRATCH, 0x5A);
+    if (inb(COM1 + REG_SCRATCH) != 0x5A)
+        return;
+
     outb(COM1 + REG_INT_ENABLE, 0x00); /* no interrupts, we only send        */
 
     /*
@@ -45,19 +75,47 @@ void serial_init(void)
 
     outb(COM1 + REG_FIFO_CTRL, 0xC7);  /* enable + clear FIFOs, 14-byte level*/
     outb(COM1 + REG_MODEM_CTRL, 0x03); /* "data terminal ready" + "request to send" */
+
+    /* Bits 6-7 of the interrupt identification register (same port as
+     * FIFO control) read 11 when a working 16-byte FIFO is on (16550A and
+     * every emulated UART). Then, each time the transmitter reports
+     * "empty", 16 bytes can be written without asking again - one status
+     * read per 16 bytes instead of per byte. Older chips: one at a time. */
+    fifo_depth = (inb(COM1 + REG_FIFO_CTRL) & 0xC0) == 0xC0 ? FIFO_DEPTH : 1;
+    fifo_room = 0;
+    present = true;
 }
 
+/*
+ * Not locked: callers serialise output (kprintf's lock). A panic printing
+ * without that lock can at worst miscount fifo_room and drop a byte - it
+ * can never block.
+ */
 void serial_putc(char c)
 {
+    if (!present)
+        return;
     /* Many terminals expect "\r\n" (carriage return + line feed). */
     if (c == '\n')
         serial_putc('\r');
 
-    /* Wait until the UART can take another byte (bit 5 of line status). */
-    while ((inb(COM1 + REG_LINE_STATUS) & 0x20) == 0)
-        ;
-
+    if (fifo_room == 0) {
+        /* Wait (bounded) until the FIFO has drained completely. */
+        unsigned spins = 0;
+        while ((inb(COM1 + REG_LINE_STATUS) & LSR_THR_EMPTY) == 0) {
+            /* Once stuck, check just once per byte: output resumes if the
+             * other end starts reading again, at almost no cost if not. */
+            if (stuck || ++spins > READY_SPIN_LIMIT) {
+                stuck = true;
+                return;                     /* drop the byte */
+            }
+            __asm__ volatile ("pause");
+        }
+        stuck = false;
+        fifo_room = fifo_depth;
+    }
     outb(COM1 + REG_DATA, (uint8_t)c);
+    fifo_room--;
 }
 
 void serial_write(const char *text)

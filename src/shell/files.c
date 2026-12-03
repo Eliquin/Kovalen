@@ -367,23 +367,48 @@ void cmd_touch(const char *args)
 
 /* ------------------------------------------------------------- cp, mv -- */
 
-/* Copy one file. On failure the partial copy is removed. */
+/*
+ * Copy one file. On failure a copy we CREATED is removed again (an
+ * existing destination is left as far as it got - it was already being
+ * replaced).
+ *
+ * The destination is opened WITHOUT truncation first, and compared with
+ * the source: different paths can name the same file - on FAT "a.txt" and
+ * "A.TXT", or a long name and its 8.3 alias ("LONGFI~1.TXT"). Truncating
+ * first would empty the very file we are about to read, and then "copy"
+ * nothing over it. Only once we know they differ is it truncated.
+ */
 static int copy_file(const char *from, const char *to, uint64_t *copied)
 {
     struct vfs_file *in, *out;
+    *copied = 0;
     int err = vfs_open(from, FILE_READ, &in);
     if (err < 0)
         return err;
-    err = vfs_open(to, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &out);
+    struct file_info existing;
+    bool created = vfs_stat(to, &existing) == -ENOENT;
+    err = vfs_open(to, FILE_WRITE | FILE_CREATE, &out);
     if (err < 0) {
         vfs_close(in);
+        return err;
+    }
+    if (out->fs == in->fs && out->node == in->node) {
+        vfs_close(in);
+        vfs_close(out);
+        return -EINVAL;                 /* the same file under another name */
+    }
+    err = vfs_truncate(out, 0);
+    if (err < 0) {
+        vfs_close(in);
+        vfs_close(out);
+        if (created)
+            vfs_unlink(to);
         return err;
     }
     uint8_t *buffer = kmalloc(COPY_BUFFER);
     if (buffer == NULL)
         err = -ENOMEM;
     uint64_t mark = shell_break_mark();
-    *copied = 0;
     while (err == 0) {
         long n = vfs_read(in, buffer, COPY_BUFFER);
         if (n <= 0) {
@@ -403,7 +428,7 @@ static int copy_file(const char *from, const char *to, uint64_t *copied)
     kfree(buffer);
     vfs_close(in);
     vfs_close(out);
-    if (err < 0)
+    if (err < 0 && created)
         vfs_unlink(to);
     return err;
 }
@@ -463,7 +488,9 @@ void cmd_cp(const char *args)
     }
     uint64_t copied;
     int err = copy_file(from, to, &copied);
-    if (err < 0)
+    if (err == -EINVAL)
+        kprintf("cp: '%s' and '%s' are the same file\n", from, to);
+    else if (err < 0)
         complain("cp", to, err);
 }
 
@@ -675,9 +702,10 @@ void cmd_disks(const char *args)
     }
     struct block_cache_stats s;
     block_cache_stats(&s);
-    kprintf("  Cache: %lu of %lu blocks used, %lu dirty, %lu%% hits\n", s.blocks,
-            s.max_blocks, s.dirty,
-            s.hits + s.misses ? s.hits * 100 / (s.hits + s.misses) : 0);
+    kprintf("  Cache: %lu of %lu blocks used, %lu dirty, %lu%% hits, "
+            "%lu read-ahead / %lu merged writes\n", s.blocks, s.max_blocks, s.dirty,
+            s.hits + s.misses ? s.hits * 100 / (s.hits + s.misses) : 0,
+            s.clustered_reads, s.clustered_writes);
 }
 
 void cmd_lspci(const char *args)

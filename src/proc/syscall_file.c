@@ -19,11 +19,51 @@
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "sync/spinlock.h"
 
 #define BOUNCE_SIZE  (16u * 1024)          /* bytes moved per step             */
 #define IO_MAX       (64u << 20)           /* largest single read/write        */
 
 #define UNUSED3(a, b, c) ((void)(a), (void)(b), (void)(c))
+
+/*
+ * BOUNCE BUFFERS, FAST
+ * A 16 KiB buffer is a "large" kernel heap block: every kmalloc/kfree of
+ * one maps and unmaps pages (and flushes TLB entries). Paying that on
+ * every read() and write() made file I/O syscall-bound. So:
+ *  - small transfers (a getchar, a short line) use a buffer on the
+ *    kernel stack - no allocation at all;
+ *  - large ones reuse buffers from a small pool, which fills itself the
+ *    first time several are in use at once and then stays (64 KiB at
+ *    most). Only beyond that does a transfer fall back to kmalloc.
+ */
+#define SMALL_IO      256
+#define POOL_BUFFERS  4
+
+static struct spinlock pool_lock = SPINLOCK_INIT("bounce pool");
+static void           *pool[POOL_BUFFERS];
+static unsigned        pool_count;
+
+static uint8_t *bounce_get(void)
+{
+    uint64_t flags = spin_lock_irqsave(&pool_lock);
+    void *buffer = pool_count > 0 ? pool[--pool_count] : NULL;
+    spin_unlock_irqrestore(&pool_lock, flags);
+    return buffer != NULL ? buffer : kmalloc(BOUNCE_SIZE);
+}
+
+static void bounce_put(uint8_t *buffer)
+{
+    if (buffer == NULL)
+        return;
+    uint64_t flags = spin_lock_irqsave(&pool_lock);
+    bool kept = pool_count < POOL_BUFFERS;
+    if (kept)
+        pool[pool_count++] = buffer;
+    spin_unlock_irqrestore(&pool_lock, flags);
+    if (!kept)
+        kfree(buffer);
+}
 
 static struct process *self(void)
 {
@@ -86,7 +126,8 @@ FILE_SYSCALL(sys_file_read)
     int err = get_file(a1, RIGHT_READ, &file);
     if (err < 0)
         return err;
-    uint8_t *bounce = size ? kmalloc(size < BOUNCE_SIZE ? size : BOUNCE_SIZE) : NULL;
+    uint8_t small[SMALL_IO];
+    uint8_t *bounce = size == 0 ? NULL : size <= SMALL_IO ? small : bounce_get();
     int64_t done = 0;
     if (size > 0 && bounce == NULL)
         done = -ENOMEM;
@@ -108,7 +149,8 @@ FILE_SYSCALL(sys_file_read)
         if ((size_t)n < chunk)
             break;                          /* end of file */
     }
-    kfree(bounce);
+    if (bounce != small)
+        bounce_put(bounce);
     vfs_close(file);
     return done;
 }
@@ -123,7 +165,8 @@ FILE_SYSCALL(sys_file_write)
     int err = get_file(a1, RIGHT_WRITE, &file);
     if (err < 0)
         return err;
-    uint8_t *bounce = size ? kmalloc(size < BOUNCE_SIZE ? size : BOUNCE_SIZE) : NULL;
+    uint8_t small[SMALL_IO];
+    uint8_t *bounce = size == 0 ? NULL : size <= SMALL_IO ? small : bounce_get();
     int64_t done = 0;
     if (size > 0 && bounce == NULL)
         done = -ENOMEM;
@@ -144,7 +187,8 @@ FILE_SYSCALL(sys_file_write)
         if ((size_t)n < chunk)
             break;                          /* the disk is full */
     }
-    kfree(bounce);
+    if (bounce != small)
+        bounce_put(bounce);
     vfs_close(file);
     return done;
 }
@@ -197,7 +241,10 @@ FILE_SYSCALL(sys_dir_read)
     int err = get_file(a1, RIGHT_READ, &file);
     if (err < 0)
         return err;
-    struct file_entry *entry = kmalloc(sizeof *entry);
+    /* Zeroed: the whole structure is copied out, and padding or the unused
+     * tail of the name would otherwise carry old kernel heap contents
+     * (pointers included) to the program. */
+    struct file_entry *entry = kzalloc(sizeof *entry);
     int result = entry ? vfs_readdir(file, entry) : -ENOMEM;
     vfs_close(file);
     if (result > 0 && copy_to_user((void *)a2, entry, sizeof *entry) < 0)

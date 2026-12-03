@@ -117,11 +117,15 @@ static void read_bars(struct pci_device *d)
         uint32_t original_high = is_64 && i < 5 ? pci_read32(d, offset + 4) : 0;
         pci_write32(d, offset, 0xFFFFFFFF);
         uint64_t mask = pci_read32(d, offset) & 0xFFFFFFF0;
+        /* An unimplemented BAR reads back all zeros. For a 32-bit BAR the
+         * fixed upper half added below would turn that into a "4 GiB"
+         * region; remember it is empty before that happens. */
+        bool low_empty = mask == 0;
         if (is_64 && i < 5) {
             pci_write32(d, offset + 4, 0xFFFFFFFF);
             mask |= (uint64_t)pci_read32(d, offset + 4) << 32;
             pci_write32(d, offset + 4, original_high);
-        } else {
+        } else if (!low_empty) {
             mask |= 0xFFFFFFFF00000000ull;          /* 32-bit: upper bits fixed */
         }
         pci_write32(d, offset, original);

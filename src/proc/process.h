@@ -66,6 +66,24 @@ struct shm;
 /* ...and programs can never take the last 2 MiB of RAM: the kernel needs
  * some to keep running (and to clean up the greedy program). */
 #define USER_MEMORY_RESERVE_PAGES  512
+/*
+ * Limits on MAPPINGS, whatever they map. Private memory is limited above;
+ * but mapping the same shared object again and again costs no new frames,
+ * only kernel memory - a vm_region and page tables per mapping - so a
+ * loop of SYS_SHM_MAP could otherwise eat the kernel's RAM. These caps
+ * bound what any one process can make the kernel spend on its behalf.
+ */
+#define PROCESS_MAPPED_LIMIT_PAGES (4 * PROCESS_MEMORY_LIMIT_PAGES)  /* 1 GiB */
+#define PROCESS_MAX_REGIONS        1024
+/*
+ * Process-count limits. Every process - running, or a zombie whose exit
+ * code nobody collected yet - holds kernel memory (descriptor, kernel
+ * stack, page tables). Without a cap, a program spawning in a loop (a
+ * "fork bomb", or just a bug) would exhaust it. Spawning beyond a limit
+ * fails with -EAGAIN ("try again later": once children are collected).
+ */
+#define PROCESS_MAX_CHILDREN       64      /* per parent, zombies included */
+#define PROCESS_MAX_TOTAL          256     /* the whole system             */
 
 enum process_state {
     PROCESS_ALIVE,
@@ -103,12 +121,16 @@ struct process {
     struct mutex       memory_lock; /* protects regions, private_pages      */
     struct list_node   regions;
     size_t             private_pages;
+    size_t             mapped_pages;    /* all regions, shared included     */
+    size_t             region_count;
 
     struct handle_table handles;
 
     /* Protected by the global process lock (process.c). */
     struct process    *parent;      /* NULL: started by the kernel          */
     struct list_node   children;
+    uint32_t           child_count;     /* entries in `children`            */
+    bool               system_program;  /* loaded from /bin (boot image)    */
     struct list_node   sibling_node;
     struct list_node   all_node;
     enum process_state state;
@@ -173,7 +195,9 @@ struct process *process_current(void);
 __attribute__((noreturn)) void process_exit(int exit_code);
 
 /* A CPU exception in user mode: report it and end the process. */
-__attribute__((noreturn)) void process_crash(const struct interrupt_frame *frame);
+/* fault_address: CR2 as read on entry (page faults), else 0. */
+__attribute__((noreturn)) void process_crash(const struct interrupt_frame *frame,
+                                             uint64_t fault_address);
 
 /* Called on every return to user mode: acts on a pending kill. */
 void process_return_to_user_check(void);

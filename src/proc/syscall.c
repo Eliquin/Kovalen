@@ -51,7 +51,10 @@ static struct process *self(void)
 static int64_t sys_exit(uint64_t code, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
-    process_exit((int)code);
+    /* Exit codes are 0-255 (as on Unix). Codes above that are reserved for
+     * the kernel's own reasons ("killed", "crashed"): a program must not
+     * be able to fake those, so only the low 8 bits are passed on. */
+    process_exit((int)(code & 0xff));
 }
 
 static int64_t sys_console_write(uint64_t text, uint64_t length, uint64_t a3,
@@ -348,6 +351,8 @@ static int64_t sys_port_publish(uint64_t handle, uint64_t user_name, uint64_t a3
     long length = copy_string_from_user(name, (const char *)user_name, sizeof name);
     if (length < 0)
         return length == -ENAMETOOLONG ? -EINVAL : length;
+    if (port_name_reserved(name) && !self()->system_program)
+        return -EPERM;
     struct kobject *object;
     int err = handle_get(&self()->handles, (int)handle, KOBJECT_PORT, RIGHT_RECEIVE,
                          &object, NULL);

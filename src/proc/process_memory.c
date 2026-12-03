@@ -89,6 +89,9 @@ static int map_region(struct process *p, uintptr_t start, size_t pages, unsigned
         return -EEXIST;
     if (!shared && !memory_available(p, pages))
         return -ENOMEM;
+    if (p->region_count >= PROCESS_MAX_REGIONS ||
+        p->mapped_pages + pages > PROCESS_MAPPED_LIMIT_PAGES)
+        return -ENOMEM;
 
     struct vm_region *region = kmalloc(sizeof *region);
     if (region == NULL)
@@ -118,6 +121,8 @@ static int map_region(struct process *p, uintptr_t start, size_t pages, unsigned
         kobject_get(&shm->object);
     else
         p->private_pages += pages;
+    p->mapped_pages += pages;
+    p->region_count++;
     insert_region(p, region);
     return 0;
 }
@@ -131,6 +136,8 @@ static void remove_region(struct process *p, struct vm_region *region)
         kobject_put(&region->shm->object);
     else
         p->private_pages -= region->pages;
+    p->mapped_pages -= region->pages;
+    p->region_count--;
     kfree(region);
 }
 
@@ -257,5 +264,7 @@ void process_free_all_memory(struct process *p)
         kfree(r);
     }
     p->private_pages = 0;
+    p->mapped_pages = 0;
+    p->region_count = 0;
     mutex_unlock(&p->memory_lock);
 }

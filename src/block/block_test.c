@@ -136,6 +136,63 @@ KTEST(block_cache_survives_eviction)
     drop_disk(dev);
 }
 
+/* Large reads of uncached data and syncs of adjacent dirty blocks use
+ * multi-block disk commands; the data must be exactly the same as with
+ * single blocks - including a block whose cached copy is newer than the
+ * disk, which read-ahead must not overwrite. */
+KTEST(clustered_reads_and_writes_keep_data_exact)
+{
+    enum { BLOCKS = 40 };
+    struct block_device *dev = make_disk("ktram3", BLOCKS * 8);
+    KCHECK(dev != NULL);
+    uint8_t *buffer = kmalloc(BLOCKS * 8 * SECTOR_SIZE);
+    KCHECK(buffer != NULL);
+
+    /* Straight onto the "disk", past the cache. */
+    for (uint64_t s = 0; s < BLOCKS * 8; s++)
+        for (size_t i = 0; i < SECTOR_SIZE; i++)
+            buffer[s * SECTOR_SIZE + i] = sector_byte(s, i);
+    KCHECK_EQ(dev->ops->write(dev, 0, BLOCKS * 8, buffer), 0);
+
+    /* Block 5 cached with NEWER (dirty) contents first. */
+    static uint8_t newer[8 * SECTOR_SIZE];
+    memset(newer, 0xA5, sizeof newer);
+    KCHECK_EQ(block_write(dev, 5 * 8, 8, newer), 0);
+
+    struct block_cache_stats before, after;
+    block_cache_stats(&before);
+    memset(buffer, 0, BLOCKS * 8 * SECTOR_SIZE);
+    KCHECK_EQ(block_read(dev, 0, BLOCKS * 8, buffer), 0);
+    block_cache_stats(&after);
+    KCHECK(after.clustered_reads > before.clustered_reads);
+    bool exact = true;
+    for (uint64_t s = 0; s < BLOCKS * 8; s++)
+        for (size_t i = 0; i < SECTOR_SIZE; i++)
+            exact = exact && buffer[s * SECTOR_SIZE + i] ==
+                             (s / 8 == 5 ? 0xA5 : sector_byte(s, i));
+    KCHECK(exact);
+
+    /* Now dirty a run of adjacent blocks and sync: merged writes. */
+    for (uint64_t s = 0; s < BLOCKS * 8; s++)
+        for (size_t i = 0; i < SECTOR_SIZE; i++)
+            buffer[s * SECTOR_SIZE + i] = (uint8_t)~sector_byte(s, i);
+    KCHECK_EQ(block_write(dev, 0, BLOCKS * 8, buffer), 0);
+    block_cache_stats(&before);
+    KCHECK_EQ(block_sync(dev), 0);
+    block_cache_stats(&after);
+    KCHECK(after.clustered_writes > before.clustered_writes);
+    memset(buffer, 0, BLOCKS * 8 * SECTOR_SIZE);
+    KCHECK_EQ(dev->ops->read(dev, 0, BLOCKS * 8, buffer), 0);     /* the disk */
+    exact = true;
+    for (uint64_t s = 0; s < BLOCKS * 8; s++)
+        for (size_t i = 0; i < SECTOR_SIZE; i++)
+            exact = exact && buffer[s * SECTOR_SIZE + i] == (uint8_t)~sector_byte(s, i);
+    KCHECK(exact);
+
+    kfree(buffer);
+    drop_disk(dev);
+}
+
 /* ------------------------------------------------------------ partitions -- */
 
 static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }

@@ -27,6 +27,8 @@
 
 bits 64
 
+extern smap_enabled            ; user_mode.c: true once SMAP is on
+
 extern interrupt_handler        ; the C function in idt.c
 
 ; -----------------------------------------------------------------------------
@@ -127,6 +129,14 @@ interrupt_common:
 
     ; Clear the "direction flag": the C compiler assumes it is 0.
     cld
+    ; And AC: an interrupt gate does NOT clear it, so a program that set it
+    ; (popf works in ring 3), or a user-copy window that was interrupted,
+    ; would leave SMAP switched off in the handler. clac exists only on
+    ; CPUs with SMAP (it is #UD otherwise), hence the flag test.
+    cmp byte [rel smap_enabled], 0
+    je .ac_clear
+    clac
+.ac_clear:
 
     ; Call interrupt_handler(frame). In 64-bit C calling rules, the first
     ; argument goes in register rdi. Our frame starts at the current stack

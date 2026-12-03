@@ -20,6 +20,9 @@
 # Where the Limine bootloader files live. They are downloaded automatically
 # the first time you run `make` (see the rule for $(LIMINE_DIR) below).
 LIMINE_DIR := limine
+# A fixed release (not the moving v9.x-binary branch): every clone builds
+# the same ISO. Change it deliberately, then test.
+LIMINE_VERSION := v9.6.7-binary
 
 # -----------------------------------------------------------------------------
 # Compiler flags. A kernel is NOT a normal program, so we must switch off
@@ -41,6 +44,11 @@ LIMINE_DIR := limine
 #                         scratch area below the stack pointer), so the
 #                         compiler must not use it
 #   -mcmodel=kernel       code is placed in the top 2 GiB of address space
+#   -fcf-protection=none -fno-stack-clash-protection
+#                         switch off two hardening features some distributions'
+#                         gcc enables by default (endbr64 markers, stack probes):
+#                         same code on every build machine, and nothing the
+#                         kernel uses (no CET, no stack clash: guard pages)
 #   -fno-tree-loop-distribute-patterns
 #                         stop gcc from "optimising" our memset loop into a
 #                         call to memset itself (endless recursion!)
@@ -54,6 +62,7 @@ CFLAGS := -std=gnu11 -O2 -g -Wall -Wextra -Werror \
           -mno-80387 -mno-mmx -mno-sse -mno-sse2 \
           -mno-red-zone -mcmodel=kernel \
           -fno-tree-loop-distribute-patterns \
+          -fcf-protection=none -fno-stack-clash-protection \
           -Isrc -MMD -MP
 
 # Linker flags: no standard library, and use OUR memory layout (linker.ld).
@@ -80,6 +89,7 @@ USER_CFLAGS := -std=gnu11 -O2 -g -Wall -Wextra -Werror \
                -ffreestanding -fno-stack-protector -fno-stack-check \
                -fno-PIC -fno-PIE -fno-omit-frame-pointer -m64 -march=x86-64 \
                -fno-tree-loop-distribute-patterns \
+               -fcf-protection=none -fno-stack-clash-protection \
                -Isrc -Iuser/include -Iuser -MMD -MP
 USER_LDFLAGS := -nostdlib -static -z max-page-size=0x1000 -T user/user.ld
 
@@ -124,7 +134,9 @@ build/obj/%.o: src/%.c GNUmakefile
 # file is compiled with the date, and again whenever any other part of the
 # kernel was recompiled - so the date is that of the last real change, and
 # running `make` on an unchanged tree still does nothing.
-BUILD_DATE = $(shell date -u '+%Y-%m-%d %H:%M UTC')
+# SOURCE_DATE_EPOCH (if set) makes the date reproducible, as for any other
+# reproducible build; otherwise it is the time of building.
+BUILD_DATE = $(shell date -u $(if $(SOURCE_DATE_EPOCH),-d @$(SOURCE_DATE_EPOCH)) '+%Y-%m-%d %H:%M UTC')
 build/obj/boot/build_info.o: src/boot/build_info.c \
                              $(filter-out build/obj/boot/build_info.o,$(OBJECTS)) GNUmakefile
 	@mkdir -p $(dir $@)
@@ -221,37 +233,41 @@ build/limine-test.conf: tests/limine-test.conf GNUmakefile $(PROGRAM_ELFS) $(RES
 	$(call make_conf,tests/limine-test.conf,$@)
 
 # --- download Limine (the bootloader) once ----------------------------------
-# We use the prebuilt "binary" branch, so nothing has to be compiled except
+# We use a prebuilt "binary" release (LIMINE_VERSION), so nothing has to be compiled except
 # the small `limine` helper tool that makes the ISO bootable from a hard disk.
 $(LIMINE_DIR):
 	git clone https://github.com/limine-bootloader/limine.git \
-	    --branch=v9.x-binary --depth=1 $(LIMINE_DIR)
+	    --branch=$(LIMINE_VERSION) --depth=1 $(LIMINE_DIR)
 	$(MAKE) -C $(LIMINE_DIR)
 
 # --- step 5: build a bootable ISO -------------------------------------------
 # make_iso(config file, output iso): the normal ISO and the test ISO contain
-# the SAME kernel; only limine.conf differs (the test one passes "selftest"
+# the SAME kernel; only limine.conf differs. Each ISO is staged in its OWN
+# folder (build/iso_root-<name>), so `make -j` can build several at once
+# without one rule deleting the files another is packing (the test one passes "selftest"
 # on the kernel command line).
 # The ISO works on both old-style BIOS and modern UEFI firmware, so it does
 # not matter which firmware type you pick for your VMware virtual machine.
+iso_root_of = build/iso_root-$(basename $(notdir $(1)))
+
 define make_iso
 	@echo "  ISO  $(2)"
-	@rm -rf build/iso_root
-	@mkdir -p build/iso_root/boot/limine build/iso_root/boot/bin build/iso_root/boot/res \
-	          build/iso_root/EFI/BOOT
-	@cp build/kernel.elf build/iso_root/boot/kernel.elf
-	@cp $(PROGRAM_ELFS) build/iso_root/boot/bin/
-	$(if $(RESOURCES),@cp $(RESOURCES) build/iso_root/boot/res/)
-	@cp $(1) build/iso_root/boot/limine/limine.conf
+	@rm -rf $(call iso_root_of,$(2))
+	@mkdir -p $(call iso_root_of,$(2))/boot/limine $(call iso_root_of,$(2))/boot/bin $(call iso_root_of,$(2))/boot/res \
+	          $(call iso_root_of,$(2))/EFI/BOOT
+	@cp build/kernel.elf $(call iso_root_of,$(2))/boot/kernel.elf
+	@cp $(PROGRAM_ELFS) $(call iso_root_of,$(2))/boot/bin/
+	$(if $(RESOURCES),@cp $(RESOURCES) $(call iso_root_of,$(2))/boot/res/)
+	@cp $(1) $(call iso_root_of,$(2))/boot/limine/limine.conf
 	@cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
-	   $(LIMINE_DIR)/limine-uefi-cd.bin build/iso_root/boot/limine/
-	@cp $(LIMINE_DIR)/BOOTX64.EFI build/iso_root/EFI/BOOT/
+	   $(LIMINE_DIR)/limine-uefi-cd.bin $(call iso_root_of,$(2))/boot/limine/
+	@cp $(LIMINE_DIR)/BOOTX64.EFI $(call iso_root_of,$(2))/EFI/BOOT/
 	@xorriso -as mkisofs -R -r -J \
 	    -b boot/limine/limine-bios-cd.bin \
 	    -no-emul-boot -boot-load-size 4 -boot-info-table -hfsplus \
 	    -apm-block-size 2048 --efi-boot boot/limine/limine-uefi-cd.bin \
 	    -efi-boot-part --efi-boot-image --protective-msdos-label \
-	    build/iso_root -o $(2) 2>/dev/null
+	    $(call iso_root_of,$(2)) -o $(2) 2>/dev/null
 	@./$(LIMINE_DIR)/limine bios-install $(2) >/dev/null 2>&1
 endef
 
@@ -282,8 +298,7 @@ build/limine-matrix-console.conf: build/limine-matrix.conf
 build/limine-matrix-nodesktop.conf: build/limine-matrix.conf
 	@grep -v 'boot/bin/desktop$$' $< > $@
 
-# One rule for all three, one after the other: make_iso works in the
-# shared build/iso_root folder, so two must never run at the same time.
+# One rule for all three ISOs (they always change together).
 build/learnos-matrix.stamp: build/limine-matrix.conf build/limine-matrix-console.conf \
                             build/limine-matrix-nodesktop.conf build/kernel.elf \
                             $(PROGRAM_ELFS) $(RESOURCES) | $(LIMINE_DIR)

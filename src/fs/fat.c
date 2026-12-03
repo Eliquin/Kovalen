@@ -234,12 +234,38 @@ static uint64_t cluster_sector(const struct fat_volume *v, uint32_t cluster)
     return v->data_start + (uint64_t)(cluster - 2) * v->sectors_per_cluster;
 }
 
-/* A directory entry's cluster as a directory: ".." entries say 0 for the
- * root. */
+/*
+ * A directory entry's first cluster, used as a directory. 0 if the entry
+ * can't be a directory's start: on a damaged or hostile disk the value is
+ * anything at all, and following it would read random sectors as
+ * directory entries (or, for 0, silently treat the entry as an alias of
+ * the root - a loop that `rm -r` would happily descend into forever).
+ * Callers turn 0 into -EIO.
+ */
 static uint32_t dir_cluster(const struct fat_volume *v, const struct fat_dirent *d)
 {
     uint32_t c = entry_cluster(d);
-    return c == 0 ? v->root_cluster : c;
+    return valid_cluster(v, c) ? c : 0;
+}
+
+/* The same for a ".." entry, where 0 is the defined way to say "the root".
+ * Only ".." may say that. */
+static uint32_t dotdot_cluster(const struct fat_volume *v, const struct fat_dirent *d)
+{
+    uint32_t c = entry_cluster(d);
+    return c == 0 ? v->root_cluster : valid_cluster(v, c) ? c : 0;
+}
+
+/* A sub-directory entry found while walking a path: it must name a real
+ * cluster, and never the root (that would make the tree a loop). */
+static int subdir_cluster(const struct fat_volume *v, const struct fat_dirent *d,
+                          uint32_t *out)
+{
+    uint32_t c = dir_cluster(v, d);
+    if (c == 0 || c == v->root_cluster)
+        return -EIO;
+    *out = c;
+    return 0;
 }
 
 static uint32_t clusters_for(const struct fat_volume *v, uint64_t bytes)
@@ -723,6 +749,23 @@ static bool is_dot_entry(const struct fat_dirent *d)
             (d->name[1] == '.' && memcmp(d->name + 2, "         ", 9) == 0));
 }
 
+/*
+ * One byte of a short name as text. The bytes come straight from the disk,
+ * and a hostile (or merely broken) disk can contain anything: a '/' would
+ * make the name look like a path, a '.' could build "." or ".." (so that
+ * `rm -r` walks UP the tree), control bytes would garble the console.
+ * Every such byte becomes '_'; bytes >= 0x80 are in an unknown OEM code
+ * page and become '?'.
+ */
+static char short_name_char(uint8_t c)
+{
+    if (c >= 0x80)
+        return '?';
+    if (c < 0x20 || c == 0x7F || c == '/' || c == '\\' || c == '.')
+        return '_';
+    return (char)c;
+}
+
 /* "README  TXT" -> "README.TXT" (or "readme.txt" with the NT case bits). */
 static void short_name_text(const struct fat_dirent *d, char out[13])
 {
@@ -732,21 +775,34 @@ static void short_name_text(const struct fat_dirent *d, char out[13])
         base_end--;
     while (ext_end > 8 && d->name[ext_end - 1] == ' ')
         ext_end--;
+    if (base_end == 0)
+        out[n++] = '_';                     /* invalid empty base: not "" */
     for (int i = 0; i < base_end; i++) {
         uint8_t c = d->name[i];
         if (i == 0 && c == 0x05)
             c = 0xE5;                       /* 0x05 stands for a real 0xE5 */
-        char ch = c < 0x80 ? (char)c : '?'; /* OEM code page: not decoded */
+        char ch = short_name_char(c);
         out[n++] = (d->nt_case & CASE_LOWER_BASE) ? ascii_lower(ch) : ch;
     }
     if (ext_end > 8) {
         out[n++] = '.';
         for (int i = 8; i < ext_end; i++) {
-            char ch = d->name[i] < 0x80 ? (char)d->name[i] : '?';
+            char ch = short_name_char(d->name[i]);
             out[n++] = (d->nt_case & CASE_LOWER_EXT) ? ascii_lower(ch) : ch;
         }
     }
     out[n] = '\0';
+}
+
+/* Is a long name read from disk usable as one path component? */
+static bool long_name_is_safe(const char *name)
+{
+    if (name[0] == '\0' || strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        return false;
+    for (const char *p = name; *p != '\0'; p++)
+        if ((uint8_t)*p < 0x20 || *p == 0x7F || *p == '/' || *p == '\\')
+            return false;
+    return true;
 }
 
 /* UTF-16 (from disk) to UTF-8. False if it doesn't fit (or is empty). */
@@ -887,8 +943,12 @@ static int scan_entry(struct dir_scan *s, struct fat_entry *e, char *name)
         e->slot = slot;
         e->first_slot = has_long ? lfn_first : slot;
         e->de = *d;
+        /* A long name that is not a safe single path component ("." or
+         * "..", a '/', control characters - only a hostile disk has those)
+         * is ignored in favour of the always-safe short name. */
         if (name != NULL &&
-            !(has_long && utf16_to_utf8(v->name16, lfn_count * LFN_CHARS, name, FILE_NAME_MAX)))
+            !(has_long && utf16_to_utf8(v->name16, lfn_count * LFN_CHARS, name, FILE_NAME_MAX) &&
+              long_name_is_safe(name)))
             short_name_text(d, name);
         return 1;
     }
@@ -936,7 +996,9 @@ static int walk(struct fat_volume *v, const char *path, size_t length,
         if (end < length) {
             if (!(e->de.attr & ATTR_DIRECTORY))
                 return -ENOTDIR;
-            dir = dir_cluster(v, &e->de);
+            err = subdir_cluster(v, &e->de, &dir);
+            if (err < 0)
+                return err;
         }
         i = end + 1;
     }
@@ -961,7 +1023,9 @@ static int walk_parent(struct fat_volume *v, const char *path, uint32_t *dir,
         return err;
     if (!(e.de.attr & ATTR_DIRECTORY))
         return -ENOTDIR;
-    *dir = dir_cluster(v, &e.de);
+    err = subdir_cluster(v, &e.de, dir);
+    if (err < 0)
+        return err;
     *name = slash + 1;
     return 0;
 }
@@ -1166,6 +1230,7 @@ static int find_free_slots(struct fat_volume *v, uint32_t dir, uint32_t count, u
     struct dir_scan s;
     scan_start(&s, v, dir, 0);
     uint32_t run = 0, start = 0;
+    bool past_end = false;
     for (;;) {
         struct fat_dirent *d;
         uint32_t slot;
@@ -1174,7 +1239,24 @@ static int find_free_slots(struct fat_volume *v, uint32_t dir, uint32_t count, u
             return r;
         if (r == 0)
             break;
-        if (d->name[0] == SLOT_END || d->name[0] == SLOT_FREE) {
+        /*
+         * Everything after the first end marker (0x00) is free by
+         * definition - readers stop there - but it is not guaranteed to be
+         * ZERO: other systems may leave stale entries behind it. A new
+         * entry placed over the marker would make those visible as
+         * garbage files, so each one found is wiped as we pass. (Only
+         * damaged or foreign directories have any; ours are zeroed.)
+         */
+        if (past_end && d->name[0] != SLOT_END) {
+            static const struct fat_dirent zero_entry;
+            int err = slot_write(v, dir, slot, &zero_entry);
+            if (err < 0)
+                return err;
+            scan_start(&s, v, dir, slot + 1);   /* the buffer is stale now */
+        }
+        if (d->name[0] == SLOT_END)
+            past_end = true;
+        if (past_end || d->name[0] == SLOT_FREE) {
             if (run++ == 0)
                 start = slot;
             if (run == count) {
@@ -1631,7 +1713,10 @@ static int fat_readdir(struct vfs_file *file, uint64_t *cookie, struct file_entr
         return 0;
     struct dir_scan s;
     struct fat_entry e;
-    scan_start(&s, v, dir_cluster(v, &n->de), (uint32_t)*cookie);
+    uint32_t dir = dir_cluster(v, &n->de);
+    if (dir == 0)
+        return -EIO;
+    scan_start(&s, v, dir, (uint32_t)*cookie);
     int r = scan_entry(&s, &e, out->name);
     if (r <= 0)
         return r;
@@ -1768,7 +1853,9 @@ static int dir_is_inside(struct fat_volume *v, uint32_t dir, uint32_t cluster, b
             return err;
         if (memcmp(dotdot.name, "..         ", 11) != 0)
             return -EIO;                    /* a directory without ".." */
-        dir = dir_cluster(v, &dotdot);
+        dir = dotdot_cluster(v, &dotdot);
+        if (dir == 0)
+            return -EIO;
     }
     return -EIO;                            /* deeper than possible: a loop */
 }
@@ -1799,7 +1886,10 @@ static int fat_rename(struct filesystem *fs, const char *from, const char *to)
         return err;
     if (source.de.attr & ATTR_DIRECTORY) {
         bool inside;
-        err = dir_is_inside(v, parent, dir_cluster(v, &source.de), &inside);
+        uint32_t source_dir;
+        err = subdir_cluster(v, &source.de, &source_dir);
+        if (err == 0)
+            err = dir_is_inside(v, parent, source_dir, &inside);
         if (err < 0)
             return err;
         if (inside)
@@ -1879,7 +1969,15 @@ static void fat_unmount(struct filesystem *fs)
     struct fat_volume *v = volume_of(fs);
     KASSERT(list_empty(&v->nodes));
     if (!v->read_only) {
-        int err = set_clean(v, true);
+        /* Order matters: first make EVERYTHING durable, then mark the
+         * volume clean, then write that one bit. Setting "clean" first
+         * would let it reach the disk before the data it vouches for -
+         * FAT sector 0, which holds the bit, is the very first sector the
+         * sorted cache sync writes - and a power cut in between would
+         * leave a damaged volume that claims to be fine. */
+        int err = fat_sync(fs);
+        if (err == 0)
+            err = set_clean(v, true);
         if (err == 0)
             err = fat_sync(fs);
         if (err < 0)

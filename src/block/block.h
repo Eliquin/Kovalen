@@ -74,6 +74,10 @@ struct block_device {
     uint32_t users;                     /* mounted filesystems etc.         */
     uint64_t sectors_read, sectors_written;   /* at the driver level      */
     uint64_t io_errors;
+    uint64_t read_ahead_next;           /* whole disks: block after the
+                                         * last read (sequential hint)     */
+    bool     unflushed;                 /* whole disks: written since the
+                                         * last cache flush (cache_lock)   */
 };
 
 /* Set up the cache and start the flusher thread. Needs the scheduler. */
@@ -107,6 +111,17 @@ int  block_write(struct block_device *dev, uint64_t lba, size_t count, const voi
  * the disks' own caches. 0 or -EIO if anything could not be written. */
 int  block_sync(struct block_device *dev);
 
+/*
+ * The periodic flusher normally writes only the block cache. Filesystems
+ * keep some state of their own in memory (FAT keeps its current FAT sector
+ * and the free-cluster counters), which a plain cache flush would never
+ * reach: after a power cut the directory entries would be on disk but the
+ * FAT sectors that make them valid would not. So the layer above (the VFS)
+ * registers its "sync everything" here, and the flusher calls it first;
+ * the block layer itself stays unaware of filesystems.
+ */
+void block_set_sync_hook(int (*hook)(void));
+
 /* Mark a device as in use (e.g. mounted) / no longer in use. A device in
  * use can't be unregistered, repartitioned or formatted. */
 void block_get_user(struct block_device *dev);
@@ -130,6 +145,7 @@ int  block_create_single_partition(struct block_device *disk);
 struct block_cache_stats {
     uint64_t blocks, max_blocks, dirty;
     uint64_t hits, misses, writebacks;
+    uint64_t clustered_reads, clustered_writes;   /* multi-block commands */
 };
 void block_cache_stats(struct block_cache_stats *out);
 

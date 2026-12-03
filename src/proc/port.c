@@ -188,6 +188,17 @@ void port_message_return(struct port *port, struct port_message *message)
         port_message_free(message);
 }
 
+bool port_name_reserved(const char *name)
+{
+    static const char *const reserved[] = {
+        "desktop",                      /* the window manager (WM_PORT_NAME) */
+    };
+    for (size_t i = 0; i < sizeof reserved / sizeof reserved[0]; i++)
+        if (strcmp(name, reserved[i]) == 0)
+            return true;
+    return false;
+}
+
 int port_publish(struct port *port, const char *name)
 {
     size_t length = strnlen(name, PORT_NAME_MAX);

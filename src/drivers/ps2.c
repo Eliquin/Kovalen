@@ -75,9 +75,14 @@
 /* How long the controller gets for one byte. Generous: emulators can be
  * slow while the host is busy. */
 #define CONTROLLER_TIMEOUT_MS 50
-/* For interrupt handlers we can't watch the clock; count status reads
- * instead (each takes about a microsecond on real hardware). */
-#define ASYNC_SPIN_LIMIT      100000
+/* With interrupts off (interrupt handlers, early boot) the clock doesn't
+ * move, so waits also count status reads. Each is an I/O port access of
+ * about a microsecond on real hardware (slower, if anything, under a
+ * hypervisor), so this caps a wait at roughly CONTROLLER_TIMEOUT_MS. */
+#define SPIN_LIMIT            50000
+/* The longest a whole command - send, retries, stray bytes - may take. */
+#define COMMAND_DEADLINE_MS   1000
+#define CONFIG_RESERVED    0x88     /* bits 3 and 7: always 0 */
 
 static bool controller_ok;
 static bool port_present[3];
@@ -98,7 +103,7 @@ static bool wait_input_empty(void)
             return true;
         /* Before the timer runs, or with interrupts off, the clock
          * doesn't move; the spin count still ends the wait. */
-        if (timer_uptime_ms() > deadline || spins > ASYNC_SPIN_LIMIT * 10)
+        if (timer_uptime_ms() > deadline || spins > SPIN_LIMIT)
             return false;
         cpu_relax();
     }
@@ -107,10 +112,13 @@ static bool wait_input_empty(void)
 static bool wait_output_full(uint32_t timeout_ms)
 {
     uint64_t deadline = timer_uptime_ms() + timeout_ms;
-    for (;;) {
+    /* The spin cap matters with interrupts off, where the clock stands
+     * still and the deadline alone would never pass. */
+    uint64_t spin_limit = (uint64_t)SPIN_LIMIT * (timeout_ms / CONTROLLER_TIMEOUT_MS + 1);
+    for (uint64_t spins = 0;; spins++) {
         if (inb(STATUS_PORT) & STATUS_OUTPUT_FULL)
             return true;
-        if (timer_uptime_ms() > deadline)
+        if (timer_uptime_ms() > deadline || spins > spin_limit)
             return false;
         cpu_relax();
     }
@@ -276,13 +284,19 @@ int ps2_receive(int port, uint32_t timeout_ms)
 
 int ps2_command(int port, uint8_t byte)
 {
+    /* One deadline for the whole exchange: a device that keeps sending
+     * other bytes (a mouse still streaming movement) would otherwise keep
+     * the "skip stray bytes" loop below going forever. */
+    uint64_t deadline = timer_uptime_ms() + COMMAND_DEADLINE_MS;
     for (int attempt = 0; attempt < 3; attempt++) {
         int err = ps2_send(port, byte);
         if (err < 0)
             return err;
         /* Some devices take a while (a mouse reset answers only after
          * its self test); the caller then waits for the rest. */
-        for (;;) {
+        for (unsigned strays = 0;; strays++) {
+            if (timer_uptime_ms() > deadline || strays > 256)
+                return -ETIMEDOUT;
             int reply = ps2_receive(port, 250);
             if (reply < 0)
                 return reply;
@@ -311,18 +325,34 @@ static void dispatch(int port, uint8_t byte)
         handlers[port](byte);
 }
 
+/*
+ * Both interrupts read the same data port, and the byte waiting there is
+ * not necessarily from the device whose interrupt fired: with keyboard
+ * and mouse active at once, IRQ 1 can find a mouse byte (the two raced,
+ * or the IRQ 12 was still masked). The status register says whose byte
+ * it is (AUX = mouse); route by that, never by the interrupt number -
+ * a mouse byte fed to the keyboard decoder becomes a phantom keypress,
+ * and a lost one desynchronises the mouse's 3-byte packets.
+ */
+static void irq_read(void)
+{
+    uint8_t status = inb(STATUS_PORT);
+    if (status & STATUS_OUTPUT_FULL) {
+        uint8_t byte = inb(DATA_PORT);
+        dispatch((status & STATUS_AUX_DATA) ? PS2_MOUSE : PS2_KEYBOARD, byte);
+    }
+}
+
 static void irq1(struct interrupt_frame *frame)
 {
     (void)frame;
-    if (inb(STATUS_PORT) & STATUS_OUTPUT_FULL)
-        dispatch(PS2_KEYBOARD, inb(DATA_PORT));
+    irq_read();
 }
 
 static void irq12(struct interrupt_frame *frame)
 {
     (void)frame;
-    if (inb(STATUS_PORT) & STATUS_OUTPUT_FULL)
-        dispatch(PS2_MOUSE, inb(DATA_PORT));
+    irq_read();
 }
 
 void ps2_set_handler(int port, void (*handler)(uint8_t byte))
@@ -349,7 +379,21 @@ void ps2_start(void)
      * that no device byte can be mistaken for the controller's answer. */
     controller_command(CMD_DISABLE_PORT1);
     controller_command(CMD_DISABLE_PORT2);
+    /* A key pressed (or the mouse moved) just before the ports went off
+     * may still sit in the output buffer; reading the configuration now
+     * would return THAT byte, and writing it back would program the
+     * controller with garbage. Empty the buffer first, and accept only a
+     * value whose always-zero bits are zero. */
+    drain_output();
     int config = read_config();
+    if (config >= 0 && (config & CONFIG_RESERVED)) {
+        drain_output();
+        config = read_config();
+    }
+    if (config >= 0 && (config & CONFIG_RESERVED)) {
+        klog_warn("PS/2: implausible configuration byte 0x%x; not changing it", config);
+        config = -1;
+    }
     if (config >= 0) {
         if (keyboard)
             config = (config | CONFIG_IRQ1) & ~CONFIG_CLOCK1_OFF;

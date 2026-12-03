@@ -275,8 +275,15 @@ static void make_orbs(void)
 {
     if (orb_ready)
         return;
-    if (gfx_surface_alloc(&orb_normal, 46, 46) < 0 || gfx_surface_alloc(&orb_hot, 46, 46) < 0)
+    /* Both or neither: if only the first allocation worked, give it back
+     * (it used to stay allocated, and the next call - every taskbar
+     * redraw - allocated it again: a leak per frame while memory is low). */
+    if (gfx_surface_alloc(&orb_normal, 46, 46) < 0)
         return;
+    if (gfx_surface_alloc(&orb_hot, 46, 46) < 0) {
+        gfx_surface_free(&orb_normal);
+        return;
+    }
     render_orb(&orb_normal, false);
     render_orb(&orb_hot, true);
     orb_ready = true;
@@ -1015,7 +1022,15 @@ uint64_t taskbar_tick(void)
     }
     uint64_t next = (uint64_t)(60 - dt.second) * 1000;
     if (popup.kind == POPUP_CALENDAR) {
-        damage(popup.rect);             /* the seconds */
+        /* The calendar shows seconds: redraw it when the second changes -
+         * not on every pass of the main loop (this runs after every event,
+         * so moving the mouse over it used to repaint it continuously). */
+        static uint64_t last_second = UINT64_MAX;
+        uint64_t second = desktop.now / 1000;
+        if (second != last_second) {
+            last_second = second;
+            damage(popup.rect);
+        }
         next = 1000 - desktop.now % 1000;
     }
 

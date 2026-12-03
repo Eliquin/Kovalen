@@ -87,6 +87,14 @@ void port_message_free(struct port_message *message);
 void port_shut_down(struct port *port);
 
 /*
+ * Names that belong to system services: only a program from the boot
+ * image (/bin, read-only) may publish them. Otherwise any program could
+ * start before the desktop, claim "desktop", and receive every window's
+ * input and pixels - or simply keep the real desktop from starting.
+ */
+bool port_name_reserved(const char *name);
+
+/*
  * The name registry. port_publish: 0, -EINVAL (empty name), -EEXIST (the
  * name is taken by a live port), -EBUSY (this port already has a name),
  * -EPIPE (port dead). port_lookup returns a new reference, or NULL.

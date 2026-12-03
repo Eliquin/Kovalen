@@ -46,14 +46,18 @@ static struct client *client_of(int64_t pid)
     return NULL;
 }
 
-/* A pointer movement with no buttons changing and no wheel: if a busy
- * program misses one, the next one says where the pointer is anyway. */
-static bool is_motion(const void *message, size_t size)
+/* Messages a busy program can miss without harm: a pointer movement with
+ * no buttons changing and no wheel (the next one says where the pointer
+ * is anyway), and a key's auto-repeat (the key is still down; the user
+ * just gets a few fewer repeats). */
+static bool is_droppable(const void *message, size_t size)
 {
     const struct wm_ev_input *m = message;
-    return size == sizeof *m && m->header.type == WM_EV_INPUT &&
-           m->event.type == INPUT_EVENT_POINTER && m->event.changed == 0 &&
-           m->event.wheel == 0 && m->event.hwheel == 0;
+    if (size != sizeof *m || m->header.type != WM_EV_INPUT)
+        return false;
+    if (m->event.type == INPUT_EVENT_POINTER)
+        return m->event.changed == 0 && m->event.wheel == 0 && m->event.hwheel == 0;
+    return m->event.type == INPUT_EVENT_KEY && m->event.action == KEY_ACTION_REPEAT;
 }
 
 /* Programs that broke the rules or can't keep up: dropped at the end of
@@ -81,6 +85,8 @@ static void flush_backlog(struct client *c)
         o->handle = -1;
         c->backlog_head = (c->backlog_head + 1) % BACKLOG;
         c->backlog_count--;
+        /* It is reading again: the stall clock restarts. */
+        c->stalled_since = c->backlog_count > 0 ? desktop.now : 0;
         if (err < 0) {
             doom(c);                    /* -EPIPE: it's gone */
             return;
@@ -109,18 +115,28 @@ void client_send(struct client *c, const void *message, size_t size, int handle)
             return;
         }
     }
-    if (is_motion(message, size) && handle < 0) {
+    if (is_droppable(message, size) && handle < 0) {
         c->dropped++;                   /* busy: it'll get the next one */
         return;
     }
     if (c->backlog_count == BACKLOG) {
-        /* It hasn't read anything for BACKLOG messages: it's hung or
-         * hostile. Cut it off; its windows go away. */
+        /*
+         * Backlog full. A program that has read nothing for a long time
+         * is hung (or hostile): cut it off, its windows go away. One that
+         * is merely busy - loading a big file, a long computation - must
+         * NOT lose its windows (and the user's work) for that; it loses
+         * this message instead, as a full input queue does on any system.
+         */
         if (handle >= 0)
             handle_close(handle);
-        doom(c);
+        if (desktop.now - c->stalled_since >= CLIENT_HUNG_MS)
+            doom(c);
+        else
+            c->dropped++;
         return;
     }
+    if (c->backlog_count == 0)
+        c->stalled_since = desktop.now;
     struct outgoing *o = &c->backlog[(c->backlog_head + c->backlog_count) % BACKLOG];
     memcpy(o->data, message, size);
     o->size = (uint32_t)size;
@@ -611,13 +627,31 @@ int main(int argc, char **argv)
             }
         remove_doomed();
 
-        compose();
+        /*
+         * Pace the composing: at most one frame per COMPOSE_MIN_MS (about
+         * 120 per second, beyond what the eye or a VM's display updates
+         * show). A program presenting as fast as it can - or a stream of
+         * pointer events - would otherwise have the desktop recompose and
+         * copy to the screen for each one, eating the CPU those programs
+         * need. Damage collected meanwhile is drawn in one go.
+         */
+        static uint64_t last_compose;
+        if (!gfx_damage_empty(&desktop.display.damage) &&
+            desktop.now - last_compose < COMPOSE_MIN_MS) {
+            uint64_t wait = COMPOSE_MIN_MS - (desktop.now - last_compose);
+            if (wait < timeout)
+                timeout = wait;
+        } else {
+            compose();
+            last_compose = desktop.now;
+        }
         if (desktop.quit)
             break;
 
         /* Sleep until something happens. */
         struct handle_wait items[3 + MAX_CLIENTS];
         int owner[3 + MAX_CLIENTS];
+        int64_t owner_pid[3 + MAX_CLIENTS];
         size_t count = 0;
         items[count++] = (struct handle_wait){ .handle = desktop.input, .wanted = HANDLE_READABLE };
         items[count++] = (struct handle_wait){ .handle = desktop.display.handle, .wanted = 0 };
@@ -625,6 +659,7 @@ int main(int argc, char **argv)
         for (int i = 0; i < MAX_CLIENTS; i++)
             if (clients[i].used) {
                 owner[count] = i;
+                owner_pid[count] = clients[i].pid;
                 items[count++] = (struct handle_wait){ .handle = clients[i].port, .wanted = 0 };
             }
         long ready = handle_wait(items, count, timeout);
@@ -641,9 +676,15 @@ int main(int argc, char **argv)
             break;
         if (items[2].ready & HANDLE_READABLE)
             read_messages();
-        for (size_t i = 3; i < count; i++)
-            if (items[i].ready & (HANDLE_HUNG_UP | HANDLE_INVALID))
-                doom(&clients[owner[i]]);
+        /* read_messages() above may have ended a client and given its
+         * slot (and even the same handle number) to a NEW one: only the
+         * client we waited on may be doomed for that port's hang-up. */
+        for (size_t i = 3; i < count; i++) {
+            struct client *c = &clients[owner[i]];
+            if ((items[i].ready & (HANDLE_HUNG_UP | HANDLE_INVALID)) && c->used &&
+                c->port == items[i].handle && c->pid == owner_pid[i])
+                doom(c);
+        }
         remove_doomed();
     }
     shut_down();

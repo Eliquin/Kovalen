@@ -16,6 +16,21 @@ void  *memset(void *dest, int value, size_t n);
 void  *memmove(void *dest, const void *src, size_t n);
 int    memcmp(const void *a, const void *b, size_t n);
 
+/*
+ * Let the compiler expand small, constant-size copies inline. Freestanding
+ * builds (-ffreestanding implies -fno-builtin) otherwise CALL memcpy even
+ * for `memcpy(&value, p, 8)` - a function call plus a rep movsb start-up
+ * of ~30 cycles for what is one mov instruction. Through the builtins GCC
+ * inlines what it can (general registers only in the kernel: -mno-sse)
+ * and still calls our functions for everything else. string.c itself
+ * defines LIB_STRING_IMPL so it can define the real functions.
+ */
+#ifndef LIB_STRING_IMPL
+#define memcpy(d, s, n)  __builtin_memcpy((d), (s), (n))
+#define memset(d, v, n)  __builtin_memset((d), (v), (n))
+#define memmove(d, s, n) __builtin_memmove((d), (s), (n))
+#endif
+
 size_t strlen(const char *s);
 size_t strnlen(const char *s, size_t max);
 int    strcmp(const char *a, const char *b);

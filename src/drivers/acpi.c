@@ -52,7 +52,19 @@ static struct {
     uint16_t sleep_type_a, sleep_type_b;
     uint32_t smi_command;               /* to switch the chipset into ACPI mode */
     uint8_t  acpi_enable;
+    uint16_t reset_port;                /* FADT reset register (I/O), 0 = none */
+    uint8_t  reset_value;
 } power;
+
+/* FADT layout we rely on (offsets in bytes). ACPI 1.0's FADT is 116 bytes
+ * long; every field read without a further length check lies below that.
+ * A shorter table is damaged (or not a FADT): reading it would mean reading
+ * whatever memory follows it as power-control ports. */
+#define FADT_MIN_LENGTH      116
+#define FADT_FLAGS           112
+#define FADT_RESET_REG       116        /* a 12-byte "generic address"     */
+#define FADT_RESET_VALUE     128
+#define FADT_FLAG_RESET_REG  (1u << 10) /* the reset register is valid     */
 
 static bool checksum_ok(const void *data, size_t length)
 {
@@ -243,8 +255,14 @@ void acpi_init(void)
         klog_warn("ACPI: no FADT; power-off won't work");
         return;
     }
+    if (fadt->length < FADT_MIN_LENGTH) {
+        klog_warn("ACPI: the FADT is too short (%u bytes); power-off won't work",
+                  fadt->length);
+        unmap_table(fadt);
+        return;
+    }
     const uint8_t *f = (const uint8_t *)fadt;
-    uint32_t dsdt32, pm1a, pm1b, smi;
+    uint32_t dsdt32, pm1a, pm1b, smi, flags;
     uint64_t dsdt64 = 0;
     memcpy(&dsdt32, f + 40, 4);
     memcpy(&smi, f + 48, 4);
@@ -260,6 +278,19 @@ void acpi_init(void)
         memcpy(&pm1b, f + 188, 4);
     power.smi_command = smi;
     power.acpi_enable = f[52];
+    /* The reset register: ACPI 2.0+ (long enough to hold it), flagged as
+     * supported, and in I/O space (address space id 1) - the only kind we
+     * drive (it is what every PC chipset and VMware report: port 0xCF9). */
+    memcpy(&flags, f + FADT_FLAGS, 4);
+    if (fadt->length >= FADT_RESET_VALUE + 1 && (flags & FADT_FLAG_RESET_REG) &&
+        f[FADT_RESET_REG] == 1) {
+        uint64_t port;
+        memcpy(&port, f + FADT_RESET_REG + 4, 8);
+        if (port != 0 && port <= 0xFFFF) {
+            power.reset_port = (uint16_t)port;
+            power.reset_value = f[FADT_RESET_VALUE];
+        }
+    }
     unmap_table(fadt);
 
     struct acpi_header *dsdt = map_table(dsdt64 ? dsdt64 : dsdt32);
@@ -277,6 +308,16 @@ void acpi_init(void)
     power.ready = true;
     klog_detail("Power-off ready: PM1a control port 0x%x, sleep type %u",
                 power.pm1a_control, power.sleep_type_a);
+}
+
+void acpi_reset(void)
+{
+    if (power.reset_port == 0)
+        return;
+    outb(power.reset_port, power.reset_value);
+    /* The reset takes effect within microseconds; give it a moment. */
+    for (volatile uint32_t i = 0; i < 10000000u; i++)
+        ;
 }
 
 bool acpi_can_power_off(void)

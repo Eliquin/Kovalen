@@ -57,6 +57,13 @@ long copy_string_from_user(char *kernel_destination, const char *user_source,
         result = user_copy_raw(kernel_destination, user_source, (size_t)length + 1);
     user_access_end();
 
+    /* The string lives in USER memory: another thread of the same process
+     * can change it between the length scan and the copy, so the copied
+     * byte at [length] may no longer be '\0'. Terminate it ourselves - the
+     * kernel must never trust a terminator it did not write. */
+    if (result >= 0 && length >= 0 && (size_t)length < max)
+        kernel_destination[length] = '\0';
+
     if (length < 0)
         return -EFAULT;
     if ((size_t)length == max)

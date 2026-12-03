@@ -96,8 +96,8 @@ int getchar(void)
 {
     if (input_start == input_end) {
         long n = console_read(input, sizeof input);
-        if (n < 0)
-            return (int)n;
+        if (n <= 0)                 /* 0 would leave start > end: stop here */
+            return n < 0 ? (int)n : -EIO;
         input_start = 0;
         input_end = (size_t)n;
     }
