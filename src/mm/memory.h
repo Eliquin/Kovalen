@@ -50,4 +50,13 @@ static inline void *phys_to_virt(phys_addr_t phys)
     return (void *)(phys + hhdm_offset);
 }
 
+/* The reverse, for an address IN THE DIRECT MAP only (phys_to_virt's
+ * results, or pages from the page allocator seen through it). Any other
+ * kernel address (the kernel image, vmm_alloc memory) has no such simple
+ * relation: use vmm_query() for those. */
+static inline phys_addr_t virt_to_phys(const void *virt)
+{
+    return (phys_addr_t)((uintptr_t)virt - hhdm_offset);
+}
+
 #endif

@@ -51,6 +51,8 @@ struct address_space {
 
 /* Build the kernel's page tables and switch to them. Needs pmm_init(). */
 void vmm_init(void);
+/* Has vmm_init() finished (our tables active, vmm_alloc usable)? */
+bool vmm_is_ready(void);
 
 struct address_space *vmm_kernel_space(void);
 

@@ -129,11 +129,12 @@ void mem_stats_print(mem_stats_printer print, const char *indent, bool with_map)
         print(", %lu request(s) refused", p.failed_requests);
     print("\n");
 
-    char live[24], hpeak[24];
+    char live[24], asked[24], hpeak[24];
     format_size(h.live_bytes, live, sizeof live);
+    format_size(h.live_requested, asked, sizeof asked);
     format_size(h.peak_bytes, hpeak, sizeof hpeak);
-    print("%sKernel heap:   %s in %lu objects (peak %s), %lu failure(s)\n", indent, live,
-          h.live_allocations, hpeak, h.failed_allocations);
+    print("%sKernel heap:   %s in %lu objects (%s requested; peak %s), %lu failure(s)\n",
+          indent, live, h.live_allocations, asked, hpeak, h.failed_allocations);
     print("%s  by size:    ", indent);
     for (int i = 0; i < KHEAP_CLASS_COUNT; i++)
         print(" %u:%lu", h.class_size[i], h.class_live[i]);

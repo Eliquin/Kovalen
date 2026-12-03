@@ -5,6 +5,8 @@
 #include <stdbool.h>
 #include "test/ktest.h"
 #include "fs/storage.h"
+#include "mm/pmm.h"
+#include "mm/kheap.h"
 #include "lib/kprintf.h"
 #include "drivers/screen.h"
 #include "drivers/timer.h"
@@ -82,6 +84,22 @@ bool ktest_run_all(void)
         screen_set_color(COLOR_RED);
         kprintf("\n%d volume(s) could not be unmounted: a test left files open\n", busy);
         total++;
+    }
+
+    /* After everything ran (programs, files, crashes, out-of-memory
+     * tests), the allocators' own data must still be consistent: a damaged
+     * bitmap or free list that no single test noticed fails the run. */
+    char problem[192];
+    if (!pmm_check_consistency(problem, sizeof problem)) {
+        screen_set_color(COLOR_RED);
+        kprintf("\nPage allocator inconsistent after the tests: %s\n", problem);
+        total++;
+    } else if (!kheap_check_consistency(problem, sizeof problem)) {
+        screen_set_color(COLOR_RED);
+        kprintf("\nKernel heap inconsistent after the tests: %s\n", problem);
+        total++;
+    } else {
+        kprintf("\nPage allocator and kernel heap: consistent after all tests\n");
     }
 
     bool all_passed = passed == total;

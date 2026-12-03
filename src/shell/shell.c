@@ -22,6 +22,7 @@
 #include "drivers/rtc.h"
 #include "lib/time.h"
 #include "mm/kheap.h"
+#include "mm/pmm.h"
 #include "sched/thread.h"
 #include "sync/mutex.h"
 #include "shell/jobs.h"
@@ -131,8 +132,20 @@ static void cmd_mem(const char *args)
         print_memory_map();
         return;
     }
+    if (strcmp(args, "check") == 0) {
+        /* Walk the allocators' own data: every bitmap, free list, poison
+         * byte and counter. Read-only; finds damage before it spreads. */
+        char problem[192];
+        bool pages_ok = pmm_check_consistency(problem, sizeof problem);
+        kprintf("Page allocator: %s%s\n", pages_ok ? "consistent" : "PROBLEM: ",
+                pages_ok ? "" : problem);
+        bool heap_ok = kheap_check_consistency(problem, sizeof problem);
+        kprintf("Kernel heap:    %s%s\n", heap_ok ? "consistent" : "PROBLEM: ",
+                heap_ok ? "" : problem);
+        return;
+    }
     if (*args != '\0') {
-        kprintf("Usage: mem [map]\n");
+        kprintf("Usage: mem [map | check]\n");
         return;
     }
     mem_stats_print(kprintf, "", true);
@@ -148,7 +161,8 @@ static void cmd_mem(const char *args)
     kprintf("Programs:      %lu running, %lu KiB of their own memory", count, total_pages * 4);
     for (size_t i = 0; i < count; i++)
         kprintf("%s %s %lu KiB", i == 0 ? ":" : ",", procs[i].name, procs[i].memory_pages * 4);
-    kprintf("\n('mem map' shows the physical memory map; 'ps' the programs in detail.)\n");
+    kprintf("\n('mem map' shows the physical memory map, 'mem check' checks the allocators; "
+            "'ps' the programs in detail.)\n");
     kfree(procs);
 }
 
@@ -296,7 +310,7 @@ static const struct command commands[] = {
     { "echo",     cmd_echo,     "print text: 'echo hi', or into a file: 'echo hi > a.txt' (>> adds)" },
     { "info",     cmd_info,     "show system information" },
     { "log",      cmd_log,      "the kernel's messages since boot; 'log problems': only warnings" },
-    { "mem",      cmd_mem,      "memory use ('mem map': the memory map)" },
+    { "mem",      cmd_mem,      "memory use ('mem map': the memory map, 'mem check': check the allocators)" },
     { "uptime",   cmd_uptime,   "time since boot" },
     { "date",     cmd_date,     "show the current date and time" },
     { "ps",       cmd_ps,       "list the running threads and programs" },

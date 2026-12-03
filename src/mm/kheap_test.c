@@ -3,10 +3,15 @@
  */
 #include <stdint.h>
 #include "mm/kheap.h"
+#include "mm/kheap_internal.h"
+#include "mm/pmm.h"
+#include "mm/vmm.h"
+#include "arch/x86_64/cpu.h"
 #include "mm/memory.h"
 #include "arch/x86_64/probe.h"
 #include "lib/errno.h"
 #include "lib/string.h"
+#include "lib/kprintf.h"
 #include "test/ktest.h"
 
 static uint64_t live_allocations(void)
@@ -28,7 +33,7 @@ KTEST(kheap_every_size_is_usable_and_aligned)
         KCHECK(p != NULL);
         KCHECK(IS_ALIGNED((uintptr_t)p, 16));
         KCHECK(ksize(p) >= sizes[i]);
-        KCHECK_EQ(kheap_validate(p), 0);
+        KCHECK_EQ(kheap_check(p), KHEAP_OK);
         memset(p, 0xA5, sizes[i]);               /* every byte writable */
         KCHECK_EQ(p[sizes[i] - 1], 0xA5);
         kfree(p);
@@ -132,19 +137,19 @@ KTEST(kheap_detects_invalid_and_freed_pointers)
 {
     uint8_t *p = kmalloc(64);
     KCHECK(p != NULL);
-    KCHECK_EQ(kheap_validate(p), 0);
-    KCHECK_EQ(kheap_validate(p + 8), -EINVAL);      /* middle of a block  */
+    KCHECK_EQ(kheap_check(p), KHEAP_OK);
+    KCHECK_EQ(kheap_check(p + 8), KHEAP_NOT_START);      /* middle of a block  */
 
     static uint64_t not_heap;
-    KCHECK_EQ(kheap_validate(&not_heap), -EINVAL);  /* a global variable  */
-    KCHECK_EQ(kheap_validate((void *)0x1000), -EINVAL); /* unmapped        */
+    KCHECK_EQ(kheap_check(&not_heap), KHEAP_NOT_HEAP);  /* a global variable  */
+    KCHECK_EQ(kheap_check((void *)0x1000), KHEAP_NOT_HEAP); /* unmapped        */
 
     /* Keep a second block alive in the same slab so the slab isn't
      * released, then free p: it's now a free slot (use-after-free). */
     uint8_t *keep = kmalloc(64);
     KCHECK(keep != NULL);
     kfree(p);
-    KCHECK_EQ(kheap_validate(p), -ENOENT);
+    KCHECK_EQ(kheap_check(p), KHEAP_FREED);
     kfree(keep);
 }
 
@@ -192,4 +197,267 @@ KTEST(kheap_stress_mixed_alloc_free)
         slot_ptr[i] = NULL;
     }
     KCHECK_EQ(live_allocations(), before);
+}
+
+/* ---------------------------------------------------------------------
+ * The independent review: class mapping, authoritative metadata, damage
+ * detection, exhaustion, statistics. The damage tests overwrite REAL heap
+ * structures, check that the damage is seen, and repair them - all with
+ * interrupts off, so no interrupt handler can use the heap meanwhile.
+ * --------------------------------------------------------------------- */
+
+static struct kheap_stats heap_stats(void)
+{
+    struct kheap_stats s;
+    kheap_get_stats(&s);
+    return s;
+}
+
+static uint64_t free_pages_now(void)
+{
+    struct pmm_stats s;
+    pmm_get_stats(&s);
+    return s.free_pages;
+}
+
+/* Take pages until only `keep` are free; a list threaded through them. */
+static phys_addr_t drain_until(uint64_t keep)
+{
+    phys_addr_t list = PHYS_NULL;
+    while (free_pages_now() > keep) {
+        phys_addr_t page = pmm_alloc_page();
+        if (page == PHYS_NULL)
+            break;
+        *(phys_addr_t *)phys_to_virt(page) = list;
+        list = page;
+    }
+    return list;
+}
+
+static void give_back(phys_addr_t list)
+{
+    while (list != PHYS_NULL) {
+        phys_addr_t next = *(phys_addr_t *)phys_to_virt(list);
+        pmm_free_page(list);
+        list = next;
+    }
+}
+
+static bool heap_consistent(void)
+{
+    char problem[160];
+    bool ok = kheap_check_consistency(problem, sizeof problem);
+    if (!ok)
+        kprintf("    heap problem: %s\n", problem);
+    return ok;
+}
+
+KTEST(kheap_sizes_map_to_the_right_class)
+{
+    void *a = kmalloc(16), *b = kmalloc(100), *c = kmalloc(1024), *d = kmalloc(1025);
+    KCHECK(a && b && c && d);
+    KCHECK_EQ(ksize(a), 16);
+    KCHECK_EQ(ksize(b), 128);
+    KCHECK_EQ(ksize(c), 1024);
+    /* 1025 is the first large size: whole pages in the kernel area. */
+    KCHECK(vmm_in_kernel_area((uintptr_t)d));
+    KCHECK_EQ(ksize(d), PAGE_SIZE - LARGE_HEADER_SIZE);
+    KCHECK(!vmm_in_kernel_area((uintptr_t)c));
+    kfree(a); kfree(b); kfree(c); kfree(d);
+
+    /* A freed slot is the next one handed out (last in, first out). */
+    uint64_t irq = irq_save();
+    void *first = kmalloc(200);
+    kfree(first);
+    void *again = kmalloc(200);
+    irq_restore(irq);
+    KCHECK(first == again);
+    kfree(again);
+    KCHECK(heap_consistent());
+}
+
+KTEST(kheap_statistics_separate_requested_from_usable)
+{
+    struct kheap_stats before = heap_stats();
+    void *small = kmalloc(100);                 /* 128-byte slot         */
+    void *large = kmalloc(5000);                /* two pages             */
+    KCHECK(small && large);
+    struct kheap_stats during = heap_stats();
+    KCHECK_EQ(during.live_requested - before.live_requested, 100 + 5000);
+    KCHECK_EQ(during.live_bytes - before.live_bytes, 128 + 2 * PAGE_SIZE - LARGE_HEADER_SIZE);
+
+    /* Shrinking in place only changes what was requested. */
+    KCHECK(krealloc(small, 40) == small);
+    KCHECK_EQ(heap_stats().live_requested - before.live_requested, 40 + 5000);
+    kfree(small);
+    kfree(large);
+    struct kheap_stats after = heap_stats();
+    KCHECK_EQ(after.live_requested, before.live_requested);
+    KCHECK_EQ(after.live_bytes, before.live_bytes);
+
+    /* Every NULL for a real request counts as a failure - also the
+     * impossible sizes refused before any memory is touched. */
+    KCHECK(kmalloc((size_t)1 << 40) == NULL);
+    KCHECK(kcalloc(SIZE_MAX / 2, 4) == NULL);
+    KCHECK(kmalloc(0) == NULL);                 /* nothing asked: not one */
+    KCHECK_EQ(heap_stats().failed_allocations, after.failed_allocations + 2);
+}
+
+KTEST(kheap_rejects_damaged_slab_headers)
+{
+    uint8_t *p = kmalloc(64);
+    KCHECK(p != NULL);
+    struct slab *s = (struct slab *)ALIGN_DOWN((uintptr_t)p, PAGE_SIZE);
+    struct slab saved;
+    enum kheap_status magic, cls, zero_size, capacity, free_count, seal, intact;
+
+    uint64_t irq = irq_save();
+    memcpy(&saved, s, sizeof saved);
+    s->magic = 0;                  magic = kheap_check(p);      *s = saved;
+    s->class_index = 15;           cls = kheap_check(p);        *s = saved;
+    s->slot_size = 0;              zero_size = kheap_check(p);  *s = saved;  /* no / 0 */
+    s->capacity = 9999;            capacity = kheap_check(p);   *s = saved;
+    s->free_count = 9999;          free_count = kheap_check(p); *s = saved;
+    s->seal ^= 1;                  seal = kheap_check(p);       *s = saved;
+    intact = kheap_check(p);
+    irq_restore(irq);
+
+    KCHECK_EQ(magic, KHEAP_NOT_HEAP);           /* no magic: not a slab   */
+    KCHECK_EQ(cls, KHEAP_CORRUPT);
+    KCHECK_EQ(zero_size, KHEAP_CORRUPT);
+    KCHECK_EQ(capacity, KHEAP_CORRUPT);
+    KCHECK_EQ(free_count, KHEAP_CORRUPT);
+    KCHECK_EQ(seal, KHEAP_CORRUPT);
+    KCHECK_EQ(intact, KHEAP_OK);
+    kfree(p);
+    KCHECK(heap_consistent());
+}
+
+KTEST(kheap_detects_damaged_free_lists_and_poison)
+{
+    /* Two blocks in one slab: free `victim`, keep `keep` so the slab stays. */
+    uint64_t irq = irq_save();
+    uint8_t *keep = kmalloc(256);
+    uint8_t *victim = kmalloc(256);
+    KCHECK(keep && victim);
+    KCHECK_EQ(ALIGN_DOWN((uintptr_t)keep, PAGE_SIZE), ALIGN_DOWN((uintptr_t)victim, PAGE_SIZE));
+    kfree(victim);
+
+    /* 1. A use-after-free write into the poison. */
+    victim[100] = 0;
+    bool poison_seen = !kheap_check_consistency(NULL, 0);
+    victim[100] = POISON_BYTE;
+
+    /* 2. A use-after-free write into the 8 bytes the poison can't cover:
+     *    the free-list link. Pointing it into the middle of a slot, or at
+     *    an allocated slot, must both be seen. */
+    void *link = *(void **)victim;
+    *(void **)victim = keep + 8;
+    bool middle_seen = !kheap_check_consistency(NULL, 0);
+    *(void **)victim = keep;
+    bool allocated_seen = !kheap_check_consistency(NULL, 0);
+    *(void **)victim = link;
+    bool repaired = kheap_check_consistency(NULL, 0);
+    irq_restore(irq);
+
+    KCHECK(poison_seen);
+    KCHECK(middle_seen);
+    KCHECK(allocated_seen);
+    KCHECK(repaired);
+    KCHECK_EQ(kheap_check(victim), KHEAP_FREED);    /* ksize/kfree: panic */
+    kfree(keep);
+    KCHECK(heap_consistent());
+}
+
+KTEST(kheap_large_blocks_follow_the_registry_not_the_header)
+{
+    uint8_t *big = kmalloc(3 * PAGE_SIZE);
+    KCHECK(big != NULL);
+    struct large_header *h = (struct large_header *)(big - LARGE_HEADER_SIZE);
+    KCHECK_EQ(kheap_check(big), KHEAP_OK);
+    KCHECK_EQ(kheap_check(big + 16), KHEAP_NOT_START);
+
+    /* An underflow that rewrites the page count (2 -> 200, as in the
+     * review), or the magic: detected, never used. */
+    uint64_t irq = irq_save();
+    uint64_t pages = h->pages;
+    h->pages = 200;
+    enum kheap_status grown = kheap_check(big);
+    bool grown_seen = !kheap_check_consistency(NULL, 0);
+    h->pages = pages;
+    h->magic ^= 1;
+    enum kheap_status no_magic = kheap_check(big);
+    h->magic ^= 1;
+    irq_restore(irq);
+    KCHECK_EQ(grown, KHEAP_CORRUPT);
+    KCHECK(grown_seen);
+    KCHECK_EQ(no_magic, KHEAP_CORRUPT);
+    KCHECK_EQ(kheap_check(big), KHEAP_OK);
+
+    /* Freed: no longer in the registry, so a second kfree is caught. */
+    kfree(big);
+    KCHECK_EQ(kheap_check(big), KHEAP_FREED);
+    KCHECK(heap_consistent());
+}
+
+KTEST(kheap_out_of_memory_returns_null_and_leaks_nothing)
+{
+    struct kheap_stats before = heap_stats();
+    uint64_t free_before = free_pages_now();
+
+    /* No free pages at all: small requests use up the slabs' free slots,
+     * then fail; large ones fail at once. */
+    phys_addr_t taken = drain_until(0);
+    void *chain = NULL;
+    int got = 0;
+    for (; got < 100000; got++) {
+        void **p = kmalloc(1024);
+        if (p == NULL)
+            break;
+        *p = chain;
+        chain = p;
+    }
+    void *large = kmalloc(64 * 1024);
+    while (chain != NULL) {
+        void *next = *(void **)chain;
+        kfree(chain);
+        chain = next;
+    }
+    give_back(taken);
+
+    KCHECK(got < 100000);
+    KCHECK(large == NULL);
+    struct kheap_stats after = heap_stats();
+    KCHECK(after.failed_allocations >= before.failed_allocations + 2);
+    KCHECK_EQ(after.live_allocations, before.live_allocations);
+    KCHECK_EQ(after.live_requested, before.live_requested);
+    /* Every page is back - except at most an empty slab kept for reuse. */
+    KCHECK_EQ(free_pages_now() + (after.slab_pages - before.slab_pages), free_before);
+    KCHECK(heap_consistent());
+}
+
+KTEST(kheap_failed_realloc_keeps_the_original)
+{
+    uint8_t *p = kmalloc(100);
+    KCHECK(p != NULL);
+    for (int i = 0; i < 100; i++)
+        p[i] = (uint8_t)i;
+
+    phys_addr_t taken = drain_until(0);
+    uint8_t *q = krealloc(p, 256 * 1024);       /* can't: no memory      */
+    give_back(taken);
+
+    KCHECK(q == NULL);
+    KCHECK_EQ(kheap_check(p), KHEAP_OK);        /* still allocated...    */
+    for (int i = 0; i < 100; i++)
+        KCHECK_EQ(p[i], (uint8_t)i);            /* ...and unchanged      */
+
+    /* Growth that works copies exactly what was asked for. */
+    q = krealloc(p, 3000);
+    KCHECK(q != NULL && q != p);
+    for (int i = 0; i < 100; i++)
+        KCHECK_EQ(q[i], (uint8_t)i);
+    KCHECK_EQ(kheap_check(p), KHEAP_FREED);
+    kfree(q);
+    KCHECK(heap_consistent());
 }

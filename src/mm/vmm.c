@@ -1106,6 +1106,11 @@ bool vmm_is_guard_page(uintptr_t va)
     return bit_get(kva_start, (va - KVA_BASE) / PAGE_SIZE);
 }
 
+bool vmm_is_ready(void)
+{
+    return vmm_ready;
+}
+
 bool vmm_in_kernel_area(uintptr_t va)
 {
     return in_kva(va);

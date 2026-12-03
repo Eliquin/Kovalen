@@ -7,14 +7,20 @@
  *    Use kzalloc() if you need zeros.
  *  - kmalloc returns NULL when memory runs out. ALWAYS check.
  *  - kfree(NULL) does nothing. Freeing anything else that didn't come from
- *    kmalloc, or freeing twice, is a kernel bug: it panics.
- *  - All functions may be used from interrupt handlers.
+ *    kmalloc, freeing twice, or freeing a block whose heap data was
+ *    damaged is a kernel bug: it panics, saying which.
+ *  - kmalloc(0) returns NULL (not counted as a failure).
+ *  - All functions may be used from interrupt handlers (the heap lock
+ *    keeps interrupts off while it is held).
+ *  - Boot order: kheap_init() only after vmm_init(); kmalloc only after
+ *    kheap_init(). Both are checked (panic: "boot order bug").
  */
 #ifndef MM_KHEAP_H
 #define MM_KHEAP_H
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
 
 void  kheap_init(void);
 
@@ -25,27 +31,56 @@ void *kcalloc(size_t count, size_t size);       /* zero-filled array,
 void *krealloc(void *ptr, size_t new_size);     /* resize, keeping data   */
 void  kfree(void *ptr);
 
-/* How many bytes can really be used at ptr (>= the size asked for). */
+/* How many bytes can really be used at ptr (>= the size asked for: the
+ * slot or page-rounded size). Panics if ptr is not a LIVE kmalloc block. */
 size_t ksize(const void *ptr);
 
 /*
- * Check a pointer without freeing it: 0 if it is a live kmalloc block,
- * -EINVAL if it's not a heap pointer at all, -ENOENT if it is a heap slot
- * that's currently free (using it would be a "use after free").
+ * Check a pointer without using it. Never panics, changes nothing.
+ *   KHEAP_OK         a live block from kmalloc, starting at ptr
+ *   KHEAP_NOT_HEAP   not heap memory at all
+ *   KHEAP_NOT_START  heap memory, but not where a block starts
+ *   KHEAP_FREED      a block that is free now (double free / use after
+ *                    free), or a large block that no longer exists
+ *   KHEAP_CORRUPT    the heap's own data around ptr is damaged
+ * kfree, ksize and krealloc run the same check and panic on anything but
+ * KHEAP_OK, with kheap_status_name() in the message.
  */
-int kheap_validate(const void *ptr);
+enum kheap_status {
+    KHEAP_OK = 0,
+    KHEAP_NOT_HEAP,
+    KHEAP_NOT_START,
+    KHEAP_FREED,
+    KHEAP_CORRUPT,
+};
+enum kheap_status kheap_check(const void *ptr);
+const char *kheap_status_name(enum kheap_status status);
+
+/*
+ * Walk the whole heap: every slab header, bitmap, free list and poison
+ * byte, every large block against the registry, every counter. True if
+ * all is consistent; otherwise false with the first problem in
+ * problem[size]. Takes the heap lock for the whole walk (milliseconds):
+ * for tests, the shell and diagnostics, not hot paths.
+ */
+bool kheap_check_consistency(char *problem, size_t size);
 
 /* The small-object size classes (16 ... 1024 bytes); see kheap.c. */
 #define KHEAP_CLASS_COUNT 7
 
 struct kheap_stats {
     uint64_t live_allocations;  /* kmalloc'd and not yet freed             */
-    uint64_t live_bytes;        /* their usable size (slot/block sizes)    */
+    uint64_t live_bytes;        /* their USABLE size: slot sizes, whole
+                                   pages for large blocks (what they cost)  */
+    uint64_t live_requested;    /* the sizes callers ASKED for; the gap to
+                                   live_bytes is internal fragmentation     */
     uint64_t slab_pages;        /* pages used for small objects            */
     uint64_t large_pages;       /* pages used for large blocks             */
+    uint64_t registry_pages;    /* pages of the large-block registry       */
     uint64_t large_live;        /* large blocks in use                     */
     uint64_t peak_bytes;        /* the most live_bytes ever, since boot    */
-    uint64_t failed_allocations;/* requests that got NULL (out of memory)  */
+    uint64_t failed_allocations;/* requests (size > 0) that got NULL: out of
+                                   memory, or an impossible size           */
     uint32_t class_size[KHEAP_CLASS_COUNT];   /* slot size of each class    */
     uint64_t class_live[KHEAP_CLASS_COUNT];   /* objects in use, per class  */
 };
