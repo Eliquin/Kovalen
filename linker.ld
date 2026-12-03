@@ -47,10 +47,25 @@ SECTIONS
 
     /* Each new permission type starts on a fresh 4 KiB page. */
     . = ALIGN(CONSTANT(MAXPAGESIZE));
-    .text : { *(.text .text.*) } :text
+    .text : {
+        __kernel_text_start = .;    /* used by the stack trace code */
+        *(.text .text.*)
+        __kernel_text_end = .;
+    } :text
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
     .rodata : { *(.rodata .rodata.*) } :rodata
+
+    /*
+     * The list of kernel tests. Every KTEST(...) in the source code puts a
+     * pointer to its test here, so the test runner finds all tests without
+     * anyone keeping a list by hand (see src/test/ktest.h).
+     */
+    .kernel_tests : {
+        __kernel_tests_start = .;
+        KEEP(*(.kernel_tests))
+        __kernel_tests_end = .;
+    } :rodata
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
     .data : { *(.data .data.*) } :data

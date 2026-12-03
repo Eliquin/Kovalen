@@ -1,0 +1,71 @@
+/*
+ * panic.c - stop the kernel safely after a fatal error, with a report.
+ */
+#include <stdarg.h>
+#include <stdbool.h>
+#include "lib/panic.h"
+#include "lib/kprintf.h"
+#include "drivers/screen.h"
+#include "arch/x86_64/cpu.h"
+#include "arch/x86_64/stacktrace.h"
+#include "test/ktest.h"
+
+/* Becomes true the first time panic starts. */
+static volatile bool panicking;
+
+bool panic_in_progress(void)
+{
+    return panicking;
+}
+
+bool panic_begin(void)
+{
+    interrupts_disable();
+    /* Atomically set the flag and see if it was already set. */
+    if (__atomic_exchange_n(&panicking, true, __ATOMIC_SEQ_CST)) {
+        /*
+         * We crashed WHILE handling a crash (e.g. the stack trace code
+         * touched bad memory). Printing more could crash again in a loop,
+         * so just stop. The first report is already on the serial port.
+         */
+        return false;
+    }
+    screen_set_color(COLOR_RED);
+    return true;
+}
+
+void panic_finish(void)
+{
+    kprintf_unlocked("\nSystem halted. Tip: on Linux/WSL, `addr2line -e build/kernel.elf ADDRESS`\n"
+                     "shows the source line for an address in the stack trace.\n");
+
+    /* When running the automated tests, a panic means the tests failed:
+     * tell QEMU to exit right away instead of waiting for the timeout. */
+    ktest_report_panic();
+
+    cpu_halt_forever();
+}
+
+void panic(const char *format, ...)
+{
+    if (!panic_begin())
+        cpu_halt_forever();
+
+    /*
+     * We use the UNLOCKED print: if the crash happened while someone held
+     * the console lock, the normal kprintf would wait for that lock forever.
+     */
+    kprintf_unlocked("\n*** KERNEL PANIC ***\n");
+
+    va_list args;
+    va_start(args, format);
+    char message[256];
+    kvsnprintf(message, sizeof message, format, args);
+    va_end(args);
+    kprintf_unlocked("%s\n\n", message);
+
+    /* Who called panic? __builtin_frame_address(0) is the current rbp. */
+    stacktrace_print((uint64_t)__builtin_frame_address(0));
+
+    panic_finish();
+}

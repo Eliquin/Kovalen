@@ -1,0 +1,105 @@
+/*
+ * ktest.h - a small unit-test framework that runs INSIDE the kernel.
+ *
+ * WHY TEST INSIDE THE KERNEL?
+ * Kernel code talks to real (virtual) hardware: page tables, interrupts,
+ * memory maps. You can't test that properly as a normal Windows/Linux
+ * program. So the test ISO boots the real kernel in QEMU with "selftest" on
+ * the command line, and kmain() runs every test instead of the shell.
+ *
+ * WRITING A TEST (put it in a file next to the code it tests, *_test.c):
+ *
+ *     #include "test/ktest.h"
+ *
+ *     KTEST(strlen_counts_characters)
+ *     {
+ *         KCHECK_EQ(strlen("abc"), 3);
+ *         KCHECK(strlen("") == 0);
+ *     }
+ *
+ * That's all: the test registers itself (see KTEST below). If a check
+ * fails, the test prints the file, line and values, and STOPS (returns);
+ * the runner then continues with the next test.
+ */
+#ifndef TEST_KTEST_H
+#define TEST_KTEST_H
+
+#include <stdint.h>
+#include <stdbool.h>
+
+struct ktest_context {
+    bool failed;
+};
+
+struct ktest {
+    const char *name;
+    const char *file;
+    void      (*function)(struct ktest_context *ctx);
+};
+
+/*
+ * KTEST(name) declares a test function and, in the special linker section
+ * ".kernel_tests", a pointer to a description of it. The linker places all
+ * those pointers next to each other (see linker.ld), so the runner can walk
+ * from __kernel_tests_start to __kernel_tests_end and find every test.
+ */
+#define KTEST(test_name)                                                     \
+    static void test_name(struct ktest_context *ktest_ctx);                  \
+    static const struct ktest test_name##_descriptor = {                     \
+        .name = #test_name, .file = __FILE__, .function = test_name,         \
+    };                                                                       \
+    __attribute__((used, section(".kernel_tests")))                          \
+    static const struct ktest *const test_name##_pointer =                   \
+        &test_name##_descriptor;                                             \
+    static void test_name(__attribute__((unused)) struct ktest_context *ktest_ctx)
+
+/* Report a failure (used by the KCHECK macros). */
+void ktest_fail(struct ktest_context *ctx, const char *file, int line,
+                const char *format, ...) __attribute__((format(printf, 4, 5)));
+
+/* Check that a condition is true. */
+#define KCHECK(condition)                                                    \
+    do {                                                                     \
+        if (!(condition)) {                                                  \
+            ktest_fail(ktest_ctx, __FILE__, __LINE__, "%s", #condition);     \
+            return;                                                          \
+        }                                                                    \
+    } while (0)
+
+/* Check that two integers are equal, printing both values if not. */
+#define KCHECK_EQ(actual, expected)                                          \
+    do {                                                                     \
+        uint64_t ktest_a = (uint64_t)(actual);                               \
+        uint64_t ktest_e = (uint64_t)(expected);                             \
+        if (ktest_a != ktest_e) {                                            \
+            ktest_fail(ktest_ctx, __FILE__, __LINE__,                        \
+                       "%s == %s\n      got 0x%lx (%ld), expected 0x%lx (%ld)", \
+                       #actual, #expected, ktest_a, (int64_t)ktest_a,        \
+                       ktest_e, (int64_t)ktest_e);                           \
+            return;                                                          \
+        }                                                                    \
+    } while (0)
+
+/* Check that two strings are equal. */
+#define KCHECK_STR_EQ(actual, expected)                                      \
+    do {                                                                     \
+        const char *ktest_a = (actual);                                      \
+        const char *ktest_e = (expected);                                    \
+        if (strcmp(ktest_a, ktest_e) != 0) {                                 \
+            ktest_fail(ktest_ctx, __FILE__, __LINE__,                        \
+                       "%s == %s\n      got \"%s\", expected \"%s\"",        \
+                       #actual, #expected, ktest_a, ktest_e);                \
+            return;                                                          \
+        }                                                                    \
+    } while (0)
+
+/*
+ * Run every registered test, print a summary, then (in QEMU) exit with the
+ * result. Returns true if all passed (when not running under QEMU).
+ */
+bool ktest_run_all(void);
+
+/* Called by panic(): if tests are running, report failure to QEMU. */
+void ktest_report_panic(void);
+
+#endif

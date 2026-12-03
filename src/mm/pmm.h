@@ -1,0 +1,77 @@
+/*
+ * pmm.h - the Physical Memory Manager: hands out pages of RAM.
+ *
+ * Every other part of the kernel that needs memory (page tables, the heap,
+ * thread stacks, disk buffers, the screen back buffer) ultimately gets it
+ * from here, one or more 4 KiB pages at a time.
+ *
+ * All functions are safe to call from interrupt handlers and (later) from
+ * multiple threads: they use an interrupt-safe spinlock.
+ */
+#ifndef MM_PMM_H
+#define MM_PMM_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include "mm/memory.h"
+
+/* One area of usable RAM, as reported by the bootloader. */
+struct pmm_region {
+    phys_addr_t base;
+    uint64_t    length;     /* in bytes */
+};
+
+struct pmm_stats {
+    uint64_t total_pages;   /* pages the PMM manages (excluding its bitmap) */
+    uint64_t free_pages;    /* pages available right now                    */
+    uint64_t bitmap_pages;  /* pages used by the PMM's own bookkeeping      */
+    uint64_t region_count;  /* number of separate usable RAM areas           */
+    uint64_t lost_pages;    /* usable RAM we had to ignore (should be 0)     */
+};
+
+/*
+ * Set up the PMM from the list of usable RAM regions. Must be called once,
+ * before any other pmm_ function. Panics if there's no usable memory.
+ */
+void pmm_init(const struct pmm_region *regions, size_t region_count);
+
+/*
+ * Allocate one page. Returns its physical address (always 4 KiB aligned),
+ * or PHYS_NULL if memory is full. The content is NOT cleared.
+ */
+phys_addr_t pmm_alloc_page(void);
+
+/* Like pmm_alloc_page(), but the page is filled with zeros. */
+phys_addr_t pmm_alloc_page_zeroed(void);
+
+/*
+ * Allocate `count` pages that are next to each other in physical memory.
+ * Needed for hardware that reads memory directly (DMA), e.g. disk
+ * controllers, which don't understand virtual memory.
+ * Returns PHYS_NULL if count is 0 or no free run is long enough.
+ */
+phys_addr_t pmm_alloc_pages(size_t count);
+
+/*
+ * Give pages back. Freeing a page that isn't allocated (a "double free"),
+ * isn't page aligned, or was never managed by the PMM is a kernel bug and
+ * causes a panic - better than silently corrupting memory.
+ */
+void pmm_free_page(phys_addr_t page);
+void pmm_free_pages(phys_addr_t first_page, size_t count);
+
+/* Why a free would be rejected. pmm_check_free() lets tests check the
+ * validation logic without triggering a panic. */
+enum pmm_free_status {
+    PMM_FREE_OK = 0,
+    PMM_FREE_INVALID_COUNT,     /* count is 0, or the range overflows       */
+    PMM_FREE_MISALIGNED,        /* address is not a multiple of 4096        */
+    PMM_FREE_NOT_MANAGED,       /* not inside usable RAM we hand out        */
+    PMM_FREE_NOT_ALLOCATED,     /* at least one page is already free        */
+};
+enum pmm_free_status pmm_check_free(phys_addr_t first_page, size_t count);
+const char *pmm_free_status_name(enum pmm_free_status status);
+
+void pmm_get_stats(struct pmm_stats *stats);
+
+#endif

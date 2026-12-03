@@ -1,0 +1,58 @@
+/*
+ * panic.h - what the kernel does when it finds a bug in itself.
+ *
+ * A kernel can't "just crash" like a normal program - there's nobody above
+ * it to clean up. If it continues after detecting broken internal state, it
+ * may corrupt your files. So the safe answer is: STOP IMMEDIATELY, and print
+ * as much information as possible to help find the bug.
+ *
+ *   panic("disk %d gave impossible size %lu", n, size);
+ *       Print the message + a stack trace, then halt.
+ *
+ *   KASSERT(pointer != NULL);
+ *       "This must be true. If it isn't, there's a bug." Panics with the
+ *       condition's text, file and line number when it's false.
+ *
+ * Use KASSERT for things that can only go wrong because of a KERNEL BUG.
+ * Never use it for things that can legitimately happen (a missing file, a
+ * full disk, bad input from a user): those must return an error instead.
+ */
+#ifndef LIB_PANIC_H
+#define LIB_PANIC_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include "lib/kprintf.h"
+
+__attribute__((noreturn)) void panic(const char *format, ...) KPRINTF_FORMAT(1, 2);
+
+/*
+ * Lower-level pieces, for the CPU exception handler which prints its own
+ * report (registers etc.) first:
+ *   panic_begin()  - claim the "panicking" state, stop interrupts; returns
+ *                    false if we were ALREADY panicking (a crash inside the
+ *                    crash handler) - then the caller should just halt.
+ *   panic_finish() - final message, notify the test runner, halt forever.
+ */
+bool panic_begin(void);
+__attribute__((noreturn)) void panic_finish(void);
+
+/* True once a panic has started (e.g. so the screen code can skip locks). */
+bool panic_in_progress(void);
+
+/*
+ * __builtin_expect tells the compiler the condition is almost always true,
+ * so it places the panic code out of the way of the fast path.
+ */
+#define KASSERT(condition)                                                   \
+    do {                                                                     \
+        if (__builtin_expect(!(condition), 0))                               \
+            panic("assertion failed: %s\n  at %s:%d in %s()",                \
+                  #condition, __FILE__, __LINE__, __func__);                 \
+    } while (0)
+
+/* Checks done when the code is COMPILED, e.g. that a struct has the exact
+ * size the hardware expects. Costs nothing at runtime. */
+#define STATIC_ASSERT(condition, message) _Static_assert(condition, message)
+
+#endif

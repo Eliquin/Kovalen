@@ -1,0 +1,88 @@
+/*
+ * ktest.c - the test runner.
+ */
+#include <stdarg.h>
+#include <stdbool.h>
+#include "test/ktest.h"
+#include "lib/kprintf.h"
+#include "drivers/screen.h"
+#include "drivers/timer.h"
+#include "arch/x86_64/io.h"
+
+/* The list of test pointers, collected by the linker (see linker.ld). */
+extern const struct ktest *const __kernel_tests_start[];
+extern const struct ktest *const __kernel_tests_end[];
+
+/*
+ * QEMU's "isa-debug-exit" device (enabled by tests/run-tests.sh) listens on
+ * this port. Writing value V makes QEMU exit with status (V << 1) | 1.
+ * On VMware or real hardware nothing is there and the write is ignored.
+ */
+#define QEMU_EXIT_PORT    0xF4
+#define QEMU_EXIT_SUCCESS 0x10      /* QEMU exit status 33 */
+#define QEMU_EXIT_FAILURE 0x11      /* QEMU exit status 35 */
+
+static volatile bool tests_running;
+
+void ktest_fail(struct ktest_context *ctx, const char *file, int line,
+                const char *format, ...)
+{
+    ctx->failed = true;
+
+    char message[256];
+    va_list args;
+    va_start(args, format);
+    kvsnprintf(message, sizeof message, format, args);
+    va_end(args);
+
+    screen_set_color(COLOR_RED);
+    kprintf("\n    CHECK FAILED at %s:%d\n      %s\n", file, line, message);
+    screen_set_color(COLOR_GRAY);
+}
+
+bool ktest_run_all(void)
+{
+    size_t total = (size_t)(__kernel_tests_end - __kernel_tests_start);
+    size_t passed = 0;
+
+    tests_running = true;
+    kprintf("Running %zu kernel tests...\n", total);
+
+    for (size_t i = 0; i < total; i++) {
+        const struct ktest *test = __kernel_tests_start[i];
+        struct ktest_context ctx = { .failed = false };
+
+        kprintf("  [%2zu/%zu] %-45s ", i + 1, total, test->name);
+        uint64_t start = timer_ticks();
+        test->function(&ctx);
+        uint64_t elapsed_ms = (timer_ticks() - start) * 1000 / TIMER_HZ;
+
+        if (ctx.failed) {
+            screen_set_color(COLOR_RED);
+            kprintf("    FAIL (%s)\n", test->file);
+        } else {
+            screen_set_color(COLOR_GREEN);
+            kprintf("ok");
+            screen_set_color(COLOR_GRAY);
+            kprintf(" (%lu ms)\n", elapsed_ms);
+            passed++;
+        }
+        screen_set_color(COLOR_GRAY);
+    }
+
+    bool all_passed = passed == total;
+    screen_set_color(all_passed ? COLOR_GREEN : COLOR_RED);
+    kprintf("\n%zu of %zu tests passed. %s\n", passed, total,
+            all_passed ? "ALL TESTS PASSED" : "SOME TESTS FAILED");
+    screen_set_color(COLOR_GRAY);
+
+    tests_running = false;
+    outb(QEMU_EXIT_PORT, all_passed ? QEMU_EXIT_SUCCESS : QEMU_EXIT_FAILURE);
+    return all_passed;
+}
+
+void ktest_report_panic(void)
+{
+    if (tests_running)
+        outb(QEMU_EXIT_PORT, QEMU_EXIT_FAILURE);
+}

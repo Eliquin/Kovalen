@@ -1,0 +1,136 @@
+# LearnOS Roadmap
+
+**Goal of the alpha (v0.1):** boot in VMware, log in to a simple graphical
+desktop, move windows with the mouse, and use a file manager to create, open,
+save, rename and delete files on a real virtual hard disk that survive a
+reboot.
+
+Everything is built in **stages**. Each stage is finished, tested and
+committed before the next one starts. A stage is never left half-done.
+
+---
+
+## Quality rules (apply to every stage)
+
+These are what "production quality" means for this project:
+
+1. **No stubs, no fake code.** If a feature is in, it works fully, including
+   error cases. If something is left out on purpose, the code says so and
+   rejects it cleanly (e.g. "unsupported filesystem feature").
+2. **Every error is handled.** Functions that can fail return an error code;
+   callers check it. Bad input from a disk, a device or a user program never
+   crashes the kernel.
+3. **Kernel bugs are caught early and loudly.** Assertions check internal
+   assumptions. When one fails, the kernel stops with a clear message,
+   registers and a stack trace, instead of silently corrupting data.
+4. **Automated tests.** Every subsystem has tests that run inside the real
+   kernel in QEMU (`make test`). A stage is done only when all tests pass.
+5. **Warnings are errors.** The code compiles with `-Wall -Wextra -Werror`.
+6. **Explained.** Every file starts with what it does and why; tricky lines
+   get comments. It is a learning OS first.
+
+Honest limits: this is a single-machine learning OS (VMware/QEMU, one CPU
+core, x86_64). "Robust" here means correct and defensive within that scope,
+not "certified to run a bank".
+
+---
+
+## Stage 0 - Boot and basics ✅ (v0.0)
+
+- [x] Boot via Limine on BIOS and UEFI
+- [x] Framebuffer text console with our own font renderer
+- [x] Serial port (COM1) debug log
+- [x] GDT, IDT, CPU exception handler
+- [x] 8259 PIC, PIT timer, PS/2 keyboard
+- [x] Minimal shell
+
+## Stage 1 - Solid foundation ✅
+
+Things every later stage depends on.
+
+- [x] Source tree organised by subsystem (`arch/`, `mm/`, `drivers/`, ...)
+- [x] In-kernel test framework + `make test` (runs headless in QEMU)
+- [x] Assertions, `panic()` with formatted message and **stack trace**
+- [x] `ksnprintf` (format text into a buffer - needed by the GUI later)
+- [x] TSS with separate emergency stacks (IST), so even a kernel stack
+      overflow produces a readable error instead of an instant reset
+- [x] Spinlocks that also block interrupts (safe shared data)
+- [x] **RAM, part 1: physical memory manager** - tracks every 4 KiB page
+      of RAM, hands out free pages, detects double-free and invalid frees
+- [x] Race-free waiting in the keyboard and timer drivers; spurious IRQ
+      handling in the PIC
+
+## Stage 2 - Memory
+
+- [ ] **RAM, part 2: virtual memory manager** - our own page tables;
+      map/unmap pages, per-section permissions (code read-only,
+      data non-executable), guard pages that catch stack overflows
+- [ ] Reclaim the memory the bootloader used
+- [ ] **Kernel heap** - `kmalloc()` / `kfree()` (size-class slab allocator,
+      with corruption checks)
+
+## Stage 3 - Time and multitasking
+
+- [ ] Real-time clock (CMOS): the current date and time, for file
+      timestamps and the desktop clock
+- [ ] Kernel threads: each with its own stack (with guard page)
+- [ ] Preemptive scheduler driven by the timer interrupt
+- [ ] Sleeping, wait queues, mutexes, semaphores
+- [ ] Input drivers wake waiting threads instead of busy-waiting
+
+## Stage 4 - Programs and protection
+
+This is what makes the OS crash-resilient: a buggy app is killed, the
+kernel and other apps keep running.
+
+- [ ] User mode (ring 3) with its own address space per process
+- [ ] System calls (the API programs use to ask the kernel for things)
+- [ ] Load programs from ELF files
+- [ ] Processes: create, exit, wait, kill; a crashing program is cleaned up
+- [ ] A small user-space C library for our own programs
+
+## Stage 5 - Storage (the hard disk)
+
+- [ ] PCI bus scan (find the devices VMware provides)
+- [ ] **AHCI (SATA) disk driver** with DMA and interrupts
+- [ ] Block cache (keeps recently used disk sectors in RAM)
+- [ ] Partition tables (GPT and MBR)
+- [ ] Virtual File System (VFS): one API for all filesystems; file
+      descriptors; paths like `/disk/notes.txt`
+- [ ] **FAT32 filesystem, read and write** (bonus: the virtual disk can also
+      be opened from Windows)
+- [ ] In-memory filesystem for `/tmp`
+- [ ] Shell commands: `ls`, `cat`, `cp`, `mv`, `rm`, `mkdir`, ...
+- [ ] Clean shutdown (ACPI power-off), flushing all data to disk first
+
+## Stage 6 - Input
+
+- [ ] Keyboard: arrow keys, Ctrl/Alt, key-release events, layouts
+- [ ] **PS/2 mouse** driver
+- [ ] VMware absolute mouse (no mouse capture needed in the VM window)
+- [ ] Input event system shared by keyboard and mouse
+
+## Stage 7 - Graphics
+
+- [ ] Double-buffered drawing (no flicker), dirty-rectangle updates
+- [ ] Drawing library: rectangles, lines, images, transparency, clipping
+- [ ] Better fonts (larger, proportional, anti-aliased)
+- [ ] Image loading (BMP) for icons and wallpaper
+
+## Stage 8 - Desktop and file manager → **Alpha v0.1**
+
+- [ ] Window manager: windows, title bars, drag, focus, z-order, close
+- [ ] Widget toolkit: buttons, labels, text boxes, lists, scrollbars, menus
+- [ ] Desktop: wallpaper, taskbar, clock, app launcher
+- [ ] **File manager**: browse folders, create/rename/delete files and folders
+- [ ] Text editor (so files can be created and edited)
+- [ ] Terminal window (the shell, inside the desktop)
+
+---
+
+## After the alpha (optional, small additions only)
+
+- Networking (Intel e1000 network card, IPv4, a tiny HTTP client)
+- Sound (Intel HD Audio or Sound Blaster 16)
+- Multiple CPU cores (SMP)
+- A small game or two

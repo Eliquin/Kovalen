@@ -15,10 +15,34 @@ understand all of it.
 - Boots on both BIOS and UEFI (using the [Limine](https://github.com/limine-bootloader/limine) bootloader)
 - Draws text on the screen pixel by pixel (its own font renderer)
 - Logs everything to the serial port (great for debugging)
-- Sets up the CPU's GDT and IDT tables
-- Handles CPU exceptions (e.g. divide by zero) with a register dump
+- Sets up the CPU's GDT, TSS (with emergency stacks) and IDT
+- Physical memory manager: tracks every 4 KiB page of RAM, catches double frees
+- Crash reports: every CPU exception or failed check prints the registers
+  and a **stack trace** instead of silently resetting
 - Drivers: PIT timer (100 Hz) and PS/2 keyboard
 - A little shell: `help`, `clear`, `echo`, `info`, `mem`, `uptime`, `sleep`, `crash`, `reboot`
+- An automated in-kernel test suite (`make test`)
+
+See [ROADMAP.md](ROADMAP.md) for where it's going: the goal is a simple
+desktop with a file manager.
+
+## Project layout
+
+```
+src/
+  kernel.c            the entry point - START READING HERE
+  arch/x86_64/        everything specific to the x86-64 CPU
+  drivers/            hardware: screen, serial port, timer, keyboard
+  mm/                 memory management
+  sync/               locks
+  lib/                support code: strings, printf, panic, font
+  shell/              the command line
+  test/               the test framework
+  limine.h            the bootloader's official header
+tests/                scripts and config for `make test`
+```
+
+Tests live next to the code they test, in files ending in `_test.c`.
 
 ## Reading order
 
@@ -28,18 +52,20 @@ Read the files in the order the computer runs them:
 |---|------|----------------|
 | 1 | `limine.conf`, `linker.ld` | How the bootloader finds the kernel, and where it goes in memory |
 | 2 | `src/kernel.c` | **Start here.** Asking the bootloader for things; the boot sequence |
-| 3 | `src/io.h`, `src/serial.c` | Talking to hardware through I/O ports |
-| 4 | `src/screen.c`, `src/font.c` | What a framebuffer is; drawing letters from pixels |
-| 5 | `src/kprintf.c` | Writing printf without a C library |
-| 6 | `src/gdt.c` | CPU segments (and a real bug story in the comments!) |
-| 7 | `src/idt.c`, `src/interrupts.asm` | **The hardest part:** how interrupts work |
-| 8 | `src/pic.c` | How devices signal the CPU |
-| 9 | `src/timer.c` | Your first driver: counting time |
-| 10 | `src/keyboard.c` | A real driver: scancodes, Shift, a ring buffer |
-| 11 | `src/shell.c` | Putting it together. **Add your own commands here!** |
-
-`src/string.c` (memcpy, strlen, ...) and `src/limine.h` (the official
-bootloader header) are support files.
+| 3 | `src/arch/x86_64/io.h`, `cpu.h` | Talking to hardware ports; controlling interrupts |
+| 4 | `src/drivers/serial.c` | The simplest possible driver |
+| 5 | `src/drivers/screen.c`, `src/lib/font.c` | What a framebuffer is; drawing letters from pixels |
+| 6 | `src/lib/kprintf.c` | Writing printf without a C library |
+| 7 | `src/arch/x86_64/gdt.c` | CPU segments, the TSS and emergency stacks (and a real bug story!) |
+| 8 | `src/arch/x86_64/idt.c`, `interrupts.asm` | **The hardest part:** how interrupts work |
+| 9 | `src/lib/panic.c`, `src/arch/x86_64/stacktrace.c` | Stopping safely after a bug; finding the cause |
+| 10 | `src/sync/spinlock.h` | Why shared data needs locks, and how they work |
+| 11 | `src/mm/memory.h`, `src/mm/pmm.c` | Physical vs virtual memory; handing out RAM pages |
+| 12 | `src/arch/x86_64/pic.c` | How devices signal the CPU |
+| 13 | `src/drivers/timer.c` | Counting time |
+| 14 | `src/drivers/keyboard.c` | A real driver: scancodes, Shift, a ring buffer |
+| 15 | `src/shell/shell.c` | Putting it together. **Add your own commands here!** |
+| 16 | `src/test/ktest.h`, any `*_test.c` | How the kernel tests itself |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -65,6 +91,10 @@ choose UEFI, keep **Secure Boot off**: the bootloader isn't signed by Microsoft.
 When you change the code, rebuild the ISO and just restart the VM. VMware
 reads the ISO again on every boot.
 
+**VMware hardware needed later:** keep the defaults for now. From Stage 5
+on, the virtual hard disk must be a **SATA** disk (the roadmap explains why);
+you'll get instructions when we get there.
+
 ## Build it yourself (on Windows, using WSL)
 
 The build uses Linux tools. On Windows 10 the easiest way is **WSL**
@@ -75,7 +105,7 @@ The build uses Linux tools. On Windows 10 the easiest way is **WSL**
 2. In the Ubuntu window, install the tools:
 
    ```bash
-   sudo apt update && sudo apt install -y build-essential nasm xorriso git
+   sudo apt update && sudo apt install -y build-essential nasm xorriso git qemu-system-x86
    ```
 
 3. Go into the project folder and build:
@@ -92,23 +122,57 @@ The build uses Linux tools. On Windows 10 the easiest way is **WSL**
 Other commands: `make clean` deletes build output, and `make run` starts it
 in QEMU (`sudo apt install qemu-system-x86`) - handy for quick tests.
 
-## Ideas for what to do next
+## Testing
+
+```bash
+make test
+```
+
+This builds a special test ISO, boots it in QEMU without a window, runs
+every kernel test and prints `ALL KERNEL TESTS PASSED` (or what failed, with
+file and line). It needs QEMU installed. Add `TEST_UEFI=1` to test with UEFI
+firmware (needs the `ovmf` package).
+
+To add a test, create or open a `*_test.c` file next to the code and write:
+
+```c
+#include "test/ktest.h"
+
+KTEST(my_new_test)
+{
+    KCHECK_EQ(1 + 1, 2);
+}
+```
+
+It is found and run automatically.
+
+## When it crashes
+
+A kernel bug stops the system with a report: the error, the CPU registers
+and a stack trace (a list of addresses). To turn an address into a file and
+line number, run this in WSL:
+
+```bash
+addr2line -f -e build/kernel.elf 0xffffffff80003220
+```
+
+Try `crash divide`, `crash pagefault`, `crash stack` or `crash assert` in
+the shell to see each kind of report. Use the same `build/kernel.elf` the ISO
+was built from, or the addresses won't match.
+
+## What's next
 
 Roughly from easiest to hardest:
 
-1. **Add a shell command** - e.g. `color`, `calc 2+3`, or a `time` command
-   that reads the real-time clock chip (CMOS, ports 0x70/0x71).
-2. **Arrow keys and command history** - handle the 0xE0 scancodes that
-   `keyboard.c` currently ignores.
-3. **A physical memory manager** - keep track of which 4 KiB pages of the
-   "usable" RAM (see `mem`) are free, and write `alloc_page()` / `free_page()`.
-4. **A heap** - `kmalloc()` / `kfree()` built on top of that.
-5. **Multitasking** - use the timer interrupt to switch between two tasks,
-   each with its own stack. This is the big "aha!" moment of OS development.
-6. **User mode** - run code in ring 3, so a bug in a program can't crash the
-   kernel (needs a TSS, user segments and system calls).
+The full plan is in [ROADMAP.md](ROADMAP.md). Small experiments you can
+try on your own in the meantime:
 
-The [OSDev Wiki](https://wiki.osdev.org) explains all of these in depth.
+1. **Add a shell command**, e.g. `color` or `calc 2+3`.
+2. **Write a test** for something, and see it run with `make test`.
+3. **Add a `pages` command** that allocates and frees a few pages with
+   `pmm_alloc_page()` and shows the free count changing.
+
+The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
 
 ## Credits
 

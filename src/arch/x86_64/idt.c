@@ -1,0 +1,200 @@
+/*
+ * idt.c - set up the Interrupt Descriptor Table (IDT) and handle interrupts.
+ *
+ * The IDT is a table with up to 256 entries. Entry N tells the CPU: "when
+ * interrupt number N happens, jump to THIS address". We fill in entries 0-47
+ * with the stubs from interrupts.asm. All of them end up calling
+ * interrupt_handler() below, which decides what to do based on the number.
+ */
+#include <stdint.h>
+#include "arch/x86_64/idt.h"
+#include "arch/x86_64/gdt.h"
+#include "arch/x86_64/pic.h"
+#include "arch/x86_64/cpu.h"
+#include "arch/x86_64/stacktrace.h"
+#include "lib/kprintf.h"
+#include "lib/panic.h"
+
+/*
+ * One IDT entry is 16 bytes. The handler address is split into three parts
+ * (low 16 bits, middle 16 bits, high 32 bits) - again for backwards
+ * compatibility with older CPUs.
+ */
+struct __attribute__((packed)) idt_entry {
+    uint16_t offset_low;    /* handler address bits 0-15                      */
+    uint16_t selector;      /* code segment to use: our kernel code (0x08)    */
+    uint8_t  ist;           /* emergency stack number, 0 = don't switch       */
+    uint8_t  type_attr;     /* entry type + who may trigger it (see below)    */
+    uint16_t offset_mid;    /* handler address bits 16-31                     */
+    uint32_t offset_high;   /* handler address bits 32-63                     */
+    uint32_t zero;          /* reserved, must be 0                            */
+};
+STATIC_ASSERT(sizeof(struct idt_entry) == 16, "the CPU requires 16-byte IDT entries");
+
+/* The structure for the LIDT instruction, just like for the GDT. */
+struct __attribute__((packed)) idt_pointer {
+    uint16_t limit;
+    uint64_t base;
+};
+
+/* The table itself: 256 entries, but we only fill in 48. The rest stay
+ * "not present"; if one is ever triggered, the CPU raises a general
+ * protection fault, which we DO handle and report. */
+static struct idt_entry idt[256];
+
+/* The stub addresses, defined at the end of interrupts.asm. */
+extern uint64_t isr_stub_table[48];
+
+/* For each hardware IRQ (0-15): which C function to call, if any. */
+static irq_handler_t irq_handlers[16];
+
+/* Names for the CPU exceptions, for nice error messages. */
+static const char *const exception_names[32] = {
+    "Divide by zero", "Debug", "Non-maskable interrupt", "Breakpoint",
+    "Overflow", "Bound range exceeded", "Invalid opcode", "Device not available",
+    "Double fault", "Coprocessor segment overrun", "Invalid TSS",
+    "Segment not present", "Stack-segment fault", "General protection fault",
+    "Page fault", "Reserved", "x87 floating point", "Alignment check",
+    "Machine check", "SIMD floating point", "Virtualization", "Control protection",
+    "Reserved", "Reserved", "Reserved", "Reserved", "Reserved", "Reserved",
+    "Hypervisor injection", "VMM communication", "Security", "Reserved",
+};
+
+#define EXCEPTION_NMI           2
+#define EXCEPTION_DOUBLE_FAULT  8
+#define EXCEPTION_PAGE_FAULT    14
+#define EXCEPTION_MACHINE_CHECK 18
+
+static void set_entry(int number, uint64_t handler_address, uint8_t ist)
+{
+    struct idt_entry *e = &idt[number];
+    e->offset_low  = handler_address & 0xFFFF;
+    e->offset_mid  = (handler_address >> 16) & 0xFFFF;
+    e->offset_high = (handler_address >> 32) & 0xFFFFFFFF;
+    e->selector    = KERNEL_CODE_SELECTOR;
+    e->ist         = ist;
+    /*
+     * 0x8E = 1000 1110:
+     *   bit 7    = 1    present (this entry is valid)
+     *   bits 5-6 = 00   ring 0: only the kernel may trigger it with "int"
+     *   bits 0-3 = 1110 "interrupt gate": the CPU automatically disables
+     *                   further interrupts while our handler runs
+     */
+    e->type_attr   = 0x8E;
+    e->zero        = 0;
+}
+
+void idt_init(void)
+{
+    for (int i = 0; i < 48; i++)
+        set_entry(i, isr_stub_table[i], 0);
+
+    /* These three always run on their own emergency stack (see gdt.c). */
+    set_entry(EXCEPTION_DOUBLE_FAULT,  isr_stub_table[EXCEPTION_DOUBLE_FAULT],  IST_DOUBLE_FAULT);
+    set_entry(EXCEPTION_NMI,           isr_stub_table[EXCEPTION_NMI],           IST_NMI);
+    set_entry(EXCEPTION_MACHINE_CHECK, isr_stub_table[EXCEPTION_MACHINE_CHECK], IST_MACHINE_CHECK);
+
+    struct idt_pointer ptr = {
+        .limit = sizeof(idt) - 1,
+        .base  = (uint64_t)&idt,
+    };
+    __asm__ volatile ("lidt %0" : : "m"(ptr));
+}
+
+void irq_register(int irq, irq_handler_t handler)
+{
+    KASSERT(irq >= 0 && irq < 16);
+    KASSERT(handler != NULL);
+    /* Two drivers fighting over one IRQ line is a configuration bug. */
+    KASSERT(irq_handlers[irq] == NULL);
+
+    uint64_t flags = irq_save();     /* don't let the IRQ fire mid-update */
+    irq_handlers[irq] = handler;
+    irq_restore(flags);
+}
+
+/*
+ * Explain a page fault's error code. Each bit answers a question:
+ *   bit 0: was the page present?    (0 = page not mapped at all)
+ *   bit 1: was it a write?          (0 = read)
+ *   bit 2: from user mode?          (0 = kernel)
+ *   bit 4: an instruction fetch?    (= tried to EXECUTE non-executable memory)
+ */
+static void explain_page_fault(uint64_t error_code)
+{
+    kprintf_unlocked("  cause: %s %s %s of address %p\n",
+                     (error_code & 0x4) ? "user-mode" : "kernel",
+                     (error_code & 0x10) ? "instruction fetch"
+                         : (error_code & 0x2) ? "write" : "read",
+                     (error_code & 0x1) ? "(page protection violation)"
+                                        : "(page not mapped)",
+                     (void *)read_cr2());
+}
+
+/* A CPU exception: print a full report and stop. */
+__attribute__((noreturn)) static void handle_exception(struct interrupt_frame *f)
+{
+    if (!panic_begin())
+        cpu_halt_forever();
+
+    uint64_t n = f->vector;
+    kprintf_unlocked("\n*** CPU EXCEPTION %lu: %s ***\n", n, exception_names[n]);
+
+    if (n == EXCEPTION_PAGE_FAULT)
+        explain_page_fault(f->error_code);
+    if (n == EXCEPTION_DOUBLE_FAULT)
+        kprintf_unlocked("  (often caused by a stack overflow or a corrupted stack pointer)\n");
+
+    kprintf_unlocked("  RIP=%016lx  RSP=%016lx  RFLAGS=%016lx\n", f->rip, f->rsp, f->rflags);
+    kprintf_unlocked("  RAX=%016lx  RBX=%016lx  RCX=%016lx\n", f->rax, f->rbx, f->rcx);
+    kprintf_unlocked("  RDX=%016lx  RSI=%016lx  RDI=%016lx\n", f->rdx, f->rsi, f->rdi);
+    kprintf_unlocked("  RBP=%016lx  R8 =%016lx  R9 =%016lx\n", f->rbp, f->r8, f->r9);
+    kprintf_unlocked("  R10=%016lx  R11=%016lx  R12=%016lx\n", f->r10, f->r11, f->r12);
+    kprintf_unlocked("  R13=%016lx  R14=%016lx  R15=%016lx\n", f->r13, f->r14, f->r15);
+    kprintf_unlocked("  CS=%lx  SS=%lx  error code=%lx\n\n", f->cs, f->ss, f->error_code);
+
+    /* The faulting instruction itself, then the functions that called it. */
+    kprintf_unlocked("Faulting instruction: %p\n", (void *)f->rip);
+    stacktrace_print(f->rbp);
+
+    panic_finish();
+}
+
+/*
+ * Called from interrupts.asm for EVERY interrupt.
+ * Interrupts are switched off while we are in here (interrupt gate, see
+ * above), so we do not have to worry about being interrupted again.
+ */
+void interrupt_handler(struct interrupt_frame *frame)
+{
+    uint64_t n = frame->vector;
+
+    if (n < 32) {
+        /*
+         * A CPU exception. In a real OS, some of these are normal (a page
+         * fault might just mean "load this page from disk"). For now, every
+         * exception in the kernel is a bug, so we report it and stop.
+         */
+        handle_exception(frame);
+    }
+
+    if (n >= 32 && n < 48) {
+        int irq = (int)(n - 32);
+
+        /* An electrical glitch can make the PIC signal an IRQ that isn't
+         * real. pic.c recognises those; they must be ignored. */
+        if (pic_is_spurious(irq))
+            return;
+
+        if (irq_handlers[irq])
+            irq_handlers[irq](frame);
+
+        /* Tell the interrupt controller we are done (see pic.c). */
+        pic_send_eoi(irq);
+        return;
+    }
+
+    /* Only 0-47 have entries, so this can't happen unless the IDT or the
+     * assembly stubs are broken. */
+    panic("interrupt with impossible vector %lu", n);
+}
