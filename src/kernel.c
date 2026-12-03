@@ -73,6 +73,7 @@
 #include "drivers/rtc.h"
 #include "arch/x86_64/user_mode.h"
 #include "proc/programs.h"
+#include "proc/syscall_display.h"
 #include "drivers/pci.h"
 #include "drivers/ahci.h"
 #include "drivers/acpi.h"
@@ -310,6 +311,13 @@ static void log_programs(void)
         length += (size_t)n;
     }
     klog_detail("%s", names);
+    /* The pictures (icons, wallpaper) for graphical programs. Not having
+     * them is not a problem for the system, only for those programs. */
+    size_t pictures = boot_file_count(BOOT_FOLDER_RESOURCES);
+    if (pictures > 0)
+        klog_ok("%lu picture(s) for graphical programs, in /res", (uint64_t)pictures);
+    else
+        klog_info("No pictures in /res: graphical programs will look plainer");
     if (boot_info()->modules_dropped > 0)
         klog_warn("%lu boot module(s) ignored (more than %d)",
                   boot_info()->modules_dropped, BOOT_MAX_MODULES);
@@ -484,6 +492,10 @@ __attribute__((noreturn)) static void kmain_phase2(void)
      * (with time limits), so it needs the timer ticking. */
     STEP(55, "Detecting the keyboard and mouse");
     input_devices_init();
+
+    /* The screen for graphical programs (needs the scheduler and input). */
+    STEP(60, "Preparing the display for graphical programs");
+    display_init();
 
     /* The firmware's power-management tables (for shutting down). */
     STEP(65, "Reading the ACPI tables");

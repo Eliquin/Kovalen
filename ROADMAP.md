@@ -158,13 +158,29 @@ kernel and other apps keep running.
       the kernel message history (`log`, `log problems`); CPU identification
       (CPUID); a back buffer in RAM so scrolling never reads video memory
 
-## Stage 7 - Graphics
+## Stage 7 - Graphics ✅
 
-- [ ] Double-buffered drawing (no flicker), dirty-rectangle updates (the
-      console already keeps a back buffer in RAM; see drivers/screen.c)
-- [ ] Drawing library: rectangles, lines, images, transparency, clipping
-- [ ] Better fonts (larger, proportional, anti-aliased)
-- [ ] Image loading (BMP) for icons and wallpaper
+- [x] The kernel lends the screen to one program at a time
+      (`SYS_DISPLAY_OPEN/INFO/PRESENT`): the foreground program only;
+      the console keeps drawing into its back buffer, out of sight, and
+      comes back when the program closes the display, exits, crashes - or
+      the user presses Ctrl+Alt+Backspace
+- [x] Double buffering and dirty rectangles: programs draw a whole frame
+      in their own memory and present only the changed rectangles (a
+      damage list that merges and never overlaps)
+- [x] Drawing library in user mode (`user/gfx/`): premultiplied alpha,
+      clipping everywhere, rectangles, crisp and smooth lines, circles,
+      rings, rounded rectangles, soft shadows, gradients, coverage masks,
+      copying, blending and scaling (nearest or bilinear)
+- [x] Fonts: proportional and anti-aliased (Inter regular and semibold,
+      11-28 px; JetBrains Mono 14 and 16 px with box drawing), UTF-8,
+      measuring, word wrapping, ellipsis
+- [x] BMP reading (1/4/8/16/24/32 bits, RLE, bit fields, alpha, every
+      header version; fuzz-tested) and writing (24-bit, or 32-bit with
+      alpha); icons and a wallpaper in `/res`
+- [x] Programs: `gfxdemo` (a small desktop: drag, raise and close windows,
+      F12 screenshot), `imgview` (zoom and pan), `gfxtest` (tests, also
+      run by `make test`)
 
 ## Stage 8 - Desktop and file manager → **Alpha v0.1**
 
@@ -175,8 +191,8 @@ their window contents through shared memory. If the window manager crashes,
 the kernel survives and can restart it. (The rest of the kernel stays
 monolithic - see the kernel-types discussion in the project history.)
 
-- [ ] Kernel side: let one privileged process map the framebuffer and
-      receive all keyboard/mouse events
+- [x] Kernel side: one process can own the screen and receive all
+      keyboard/mouse events (Stages 6 and 7)
 - [ ] Window manager process: windows, title bars, drag, focus, z-order, close
 - [ ] Window manager protocol: create window, draw, input events, close
 - [ ] The kernel restarts the window manager if it crashes

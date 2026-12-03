@@ -70,7 +70,8 @@ OBJECTS     := $(patsubst src/%.c,build/obj/%.o,$(C_SOURCES)) \
 #   - no -mcmodel=kernel: they live at 0x400000, in the lower half
 #   - floating point and SSE are allowed: the kernel saves those registers
 #     for each program
-#   - -Iuser/include for learnos.h, the user library
+#   - -Iuser/include for learnos.h, the user library; -Iuser for the
+#     graphics library's headers ("gfx/gfx.h", ...)
 # They share a few files with the kernel: the ABI headers (src/abi/), the
 # string functions and the printf formatter (src/lib/), compiled again with
 # these flags.
@@ -79,14 +80,24 @@ USER_CFLAGS := -std=gnu11 -O2 -g -Wall -Wextra -Werror \
                -ffreestanding -fno-stack-protector -fno-stack-check \
                -fno-PIC -fno-PIE -fno-omit-frame-pointer -m64 -march=x86-64 \
                -fno-tree-loop-distribute-patterns \
-               -Isrc -Iuser/include -MMD -MP
+               -Isrc -Iuser/include -Iuser -MMD -MP
 USER_LDFLAGS := -nostdlib -static -z max-page-size=0x1000 -T user/user.ld
 
-USER_LIB_OBJECTS := build/user/lib/crt0.asm.o \
-                    $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/lib/*.c)) \
+# The user library is an ARCHIVE (liblearnos.a): a bundle of object files
+# from which the linker takes only those a program needs. A program that
+# never draws doesn't carry the graphics code and its ~250 KB of fonts.
+# crt0 (the program's entry point) is linked separately: every program
+# needs it, and nothing in a program calls it by name.
+USER_CRT0        := build/user/lib/crt0.asm.o
+USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/lib/*.c)) \
                     build/user/lib/string.o build/user/lib/format.o \
-                    build/user/lib/line_edit.o build/user/lib/key_names.o
+                    build/user/lib/line_edit.o build/user/lib/key_names.o \
+                    $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c))
+USER_LIB         := build/user/liblearnos.a
 PROGRAMS     := $(sort $(basename $(notdir $(wildcard user/programs/*.c))))
+# Pictures for the graphical programs (icons, wallpaper), shown as /res.
+# Made by tools/make_resources.py; the BMP files are committed.
+RESOURCES    := $(sort $(wildcard res/*.bmp))
 PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
 
 .PHONY: all test run clean distclean
@@ -134,6 +145,16 @@ build/user/lib/%.o: src/lib/%.c GNUmakefile
 	@echo "  CC   $< (user)"
 	@gcc $(USER_CFLAGS) -c $< -o $@
 
+build/user/gfx/%.o: user/gfx/%.c GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $< (user)"
+	@gcc $(USER_CFLAGS) -c $< -o $@
+
+$(USER_LIB): $(USER_LIB_OBJECTS)
+	@echo "  AR   $@"
+	@rm -f $@
+	@ar rcs $@ $(USER_LIB_OBJECTS)
+
 build/user/lib/crt0.asm.o: user/lib/crt0.asm GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  ASM  $<"
@@ -144,25 +165,28 @@ build/user/programs/%.o: user/programs/%.c GNUmakefile
 	@echo "  CC   $<"
 	@gcc $(USER_CFLAGS) -c $< -o $@
 
-build/user/bin/%: build/user/programs/%.o $(USER_LIB_OBJECTS) user/user.ld
+build/user/bin/%: build/user/programs/%.o $(USER_CRT0) $(USER_LIB) user/user.ld
 	@mkdir -p $(dir $@)
 	@echo "  LD   $@"
-	@ld $(USER_LDFLAGS) $< $(USER_LIB_OBJECTS) -o $@
+	@ld $(USER_LDFLAGS) $(USER_CRT0) $< $(USER_LIB) -o $@
 
-# The Limine configuration with one "module_path" line per program, so the
-# bootloader loads them all (see src/proc/programs.c).
+# The Limine configuration with one "module_path" line per program and per
+# resource, so the bootloader loads them all (see src/proc/programs.h).
 define make_conf
 	@mkdir -p build
 	@cp $(1) $(2)
 	@for program in $(PROGRAMS); do \
 	    echo "    module_path: boot():/boot/bin/$$program" >> $(2); \
 	done
+	@for resource in $(notdir $(RESOURCES)); do \
+	    echo "    module_path: boot():/boot/res/$$resource" >> $(2); \
+	done
 endef
 
-build/limine.conf: limine.conf GNUmakefile $(PROGRAM_ELFS)
+build/limine.conf: limine.conf GNUmakefile $(PROGRAM_ELFS) $(RESOURCES)
 	$(call make_conf,limine.conf,$@)
 
-build/limine-test.conf: tests/limine-test.conf GNUmakefile $(PROGRAM_ELFS)
+build/limine-test.conf: tests/limine-test.conf GNUmakefile $(PROGRAM_ELFS) $(RESOURCES)
 	$(call make_conf,tests/limine-test.conf,$@)
 
 # --- download Limine (the bootloader) once ----------------------------------
@@ -182,9 +206,11 @@ $(LIMINE_DIR):
 define make_iso
 	@echo "  ISO  $(2)"
 	@rm -rf build/iso_root
-	@mkdir -p build/iso_root/boot/limine build/iso_root/boot/bin build/iso_root/EFI/BOOT
+	@mkdir -p build/iso_root/boot/limine build/iso_root/boot/bin build/iso_root/boot/res \
+	          build/iso_root/EFI/BOOT
 	@cp build/kernel.elf build/iso_root/boot/kernel.elf
 	@cp $(PROGRAM_ELFS) build/iso_root/boot/bin/
+	$(if $(RESOURCES),@cp $(RESOURCES) build/iso_root/boot/res/)
 	@cp $(1) build/iso_root/boot/limine/limine.conf
 	@cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
 	   $(LIMINE_DIR)/limine-uefi-cd.bin build/iso_root/boot/limine/
@@ -198,10 +224,10 @@ define make_iso
 	@./$(LIMINE_DIR)/limine bios-install $(2) >/dev/null 2>&1
 endef
 
-learnos.iso: build/kernel.elf build/limine.conf $(PROGRAM_ELFS) | $(LIMINE_DIR)
+learnos.iso: build/kernel.elf build/limine.conf $(PROGRAM_ELFS) $(RESOURCES) | $(LIMINE_DIR)
 	$(call make_iso,build/limine.conf,$@)
 
-build/learnos-test.iso: build/kernel.elf build/limine-test.conf $(PROGRAM_ELFS) | $(LIMINE_DIR)
+build/learnos-test.iso: build/kernel.elf build/limine-test.conf $(PROGRAM_ELFS) $(RESOURCES) | $(LIMINE_DIR)
 	$(call make_iso,build/limine-test.conf,$@)
 
 # --- automated tests ---------------------------------------------------------

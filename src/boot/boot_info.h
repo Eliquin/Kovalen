@@ -47,7 +47,7 @@ struct boot_memory_region {
 
 #define BOOT_MAX_MEMORY_REGIONS 128
 #define BOOT_CMDLINE_MAX        256
-#define BOOT_MAX_MODULES        32
+#define BOOT_MAX_MODULES        64
 #define BOOT_MODULE_NAME_MAX    64
 
 /*
@@ -55,8 +55,12 @@ struct boot_memory_region {
  * `module_path:` in limine.conf. Until we have a disk driver (Stage 5),
  * this is how user programs get into the computer.
  */
+#define BOOT_MODULE_FOLDER_MAX  16
+
 struct boot_module {
     char     name[BOOT_MODULE_NAME_MAX];  /* the file name, without folders */
+    char     folder[BOOT_MODULE_FOLDER_MAX]; /* the folder it was in: "bin"
+                                           * (programs) or "res" (pictures) */
     uint64_t physical;                    /* where it is in RAM             */
     uint64_t size;                        /* bytes                          */
 };

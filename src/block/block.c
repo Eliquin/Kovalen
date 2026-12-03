@@ -423,25 +423,40 @@ void block_cache_stats(struct block_cache_stats *out)
     mutex_unlock(&cache_lock);
 }
 
-/* Throw away every cached block of `disk` (unregistering it). Nobody may
- * be using the disk any more. */
+/*
+ * Throw away every cached block of `disk` (unregistering it). Nobody uses
+ * the disk any more (block_unregister checked) - except, possibly, the
+ * flusher or a block_sync(NULL) in another thread, which may be writing
+ * one of its dirty blocks right now (that block has users). Such a write
+ * finishes on its own, so wait for it and look again; a block without
+ * users is no longer reachable by anyone once it is off the lists.
+ */
 static void discard_disk_blocks(struct block_device *disk)
 {
-    mutex_lock(&cache_lock);
-    list_for_each_safe(node, &lru) {
-        struct cache_block *b = list_entry(node, struct cache_block, lru_node);
-        if (b->disk != disk)
-            continue;
-        KASSERT(b->users == 0);
-        list_remove(&b->lru_node);
-        list_remove(&b->hash_node);
-        if (b->dirty) {
-            list_remove(&b->dirty_node);
-            dirty_count--;
+    for (;;) {
+        bool busy = false;
+        mutex_lock(&cache_lock);
+        list_for_each_safe(node, &lru) {
+            struct cache_block *b = list_entry(node, struct cache_block, lru_node);
+            if (b->disk != disk)
+                continue;
+            if (b->users > 0) {
+                busy = true;            /* being written back: later */
+                continue;
+            }
+            list_remove(&b->lru_node);
+            list_remove(&b->hash_node);
+            if (b->dirty) {
+                list_remove(&b->dirty_node);
+                dirty_count--;
+            }
+            free_block(b);
         }
-        free_block(b);
+        mutex_unlock(&cache_lock);
+        if (!busy)
+            return;
+        thread_sleep_ms(1);
     }
-    mutex_unlock(&cache_lock);
 }
 
 /* ------------------------------------------------------- device list -- */

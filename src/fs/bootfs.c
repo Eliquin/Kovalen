@@ -1,10 +1,12 @@
 /*
- * bootfs.c - the programs the bootloader loaded, as a read-only directory.
+ * bootfs.c - files the bootloader loaded, as a read-only directory.
  *
- * Mounted at /bin. Each boot module (see proc/programs.c) appears as a
- * file; reading it reads the module's memory directly. Nothing can be
- * changed. This is how `run hello` finds /bin/hello, even on a computer
- * without a disk.
+ * Mounted twice: at /bin for the programs, at /res for the resources
+ * (pictures) - one folder of boot modules each (see proc/programs.h); the
+ * folder name is the filesystem's `data`. Each module appears as a file;
+ * reading it reads the module's memory directly. Nothing can be changed.
+ * This is how `run hello` finds /bin/hello, even on a computer without a
+ * disk.
  */
 #include "fs/vfs.h"
 #include "proc/programs.h"
@@ -15,10 +17,16 @@
 /* file->node: (index + 1) of the program; 0 means the directory itself. */
 #define NODE_DIR ((void *)0)
 
-static int find(const char *path, size_t *index_out)
+/* The boot folder a bootfs shows ("bin", "res"). */
+static const char *folder_of(const struct filesystem *fs)
 {
-    for (size_t i = 0; i < program_count(); i++) {
-        if (strcmp(program_name(i), path) == 0) {
+    return fs->data;
+}
+
+static int find(const char *folder, const char *path, size_t *index_out)
+{
+    for (size_t i = 0; i < boot_file_count(folder); i++) {
+        if (strcmp(boot_file_name(folder, i), path) == 0) {
             *index_out = i;
             return 0;
         }
@@ -29,7 +37,6 @@ static int find(const char *path, size_t *index_out)
 static int bootfs_open(struct filesystem *fs, const char *path, unsigned flags,
                        struct vfs_file *file)
 {
-    (void)fs;
     if (flags & (FILE_WRITE | FILE_CREATE | FILE_TRUNCATE))
         return -EROFS;
     if (*path == '\0') {
@@ -38,7 +45,7 @@ static int bootfs_open(struct filesystem *fs, const char *path, unsigned flags,
         return 0;
     }
     size_t index;
-    int err = find(path, &index);
+    int err = find(folder_of(fs), path, &index);
     if (err < 0)
         return err;
     file->node = (void *)(index + 1);
@@ -53,9 +60,13 @@ static void bootfs_close(struct vfs_file *file)
 
 static void module_data(struct vfs_file *file, const uint8_t **data, size_t *size)
 {
+    const char *folder = folder_of(file->fs);
     size_t index = (size_t)file->node - 1;
-    const void *image;
-    program_find(program_name(index), &image, size);
+    const void *image = NULL;
+    *size = 0;
+    const char *name = boot_file_name(folder, index);
+    if (name != NULL)
+        boot_file_find(folder, name, &image, size);
     *data = image;
 }
 
@@ -85,11 +96,13 @@ static int bootfs_truncate(struct vfs_file *file, uint64_t size)
     return -EROFS;
 }
 
-static void program_info(size_t index, struct file_info *out)
+static void module_info(const char *folder, size_t index, struct file_info *out)
 {
     const void *image;
-    size_t size;
-    program_find(program_name(index), &image, &size);
+    size_t size = 0;
+    const char *name = boot_file_name(folder, index);
+    if (name != NULL)
+        boot_file_find(folder, name, &image, &size);
     out->type = FILE_TYPE_FILE;
     out->attributes = FILE_ATTR_READ_ONLY;
     out->size = size;
@@ -98,13 +111,13 @@ static void program_info(size_t index, struct file_info *out)
 
 static int bootfs_readdir(struct vfs_file *file, uint64_t *cookie, struct file_entry *out)
 {
-    (void)file;
-    if (*cookie >= program_count())
+    const char *folder = folder_of(file->fs);
+    if (*cookie >= boot_file_count(folder))
         return 0;
     size_t index = (size_t)*cookie;
     struct file_info info;
-    program_info(index, &info);
-    strlcpy(out->name, program_name(index), sizeof out->name);
+    module_info(folder, index, &info);
+    strlcpy(out->name, boot_file_name(folder, index), sizeof out->name);
     out->type = info.type;
     out->attributes = info.attributes;
     out->size = info.size;
@@ -119,21 +132,20 @@ static int bootfs_fstat(struct vfs_file *file, struct file_info *out)
         *out = (struct file_info){ .type = FILE_TYPE_DIR, .attributes = FILE_ATTR_READ_ONLY };
         return 0;
     }
-    program_info((size_t)file->node - 1, out);
+    module_info(folder_of(file->fs), (size_t)file->node - 1, out);
     return 0;
 }
 
 static int bootfs_stat(struct filesystem *fs, const char *path, struct file_info *out)
 {
-    (void)fs;
     if (*path == '\0') {
         *out = (struct file_info){ .type = FILE_TYPE_DIR, .attributes = FILE_ATTR_READ_ONLY };
         return 0;
     }
     size_t index;
-    int err = find(path, &index);
+    int err = find(folder_of(fs), path, &index);
     if (err == 0)
-        program_info(index, out);
+        module_info(folder_of(fs), index, out);
     return err;
 }
 
@@ -157,12 +169,11 @@ static int bootfs_sync(struct filesystem *fs)
 
 static int bootfs_statfs(struct filesystem *fs, struct fs_info *out)
 {
-    (void)fs;
     memset(out, 0, sizeof *out);
     strlcpy(out->type, "bootfs", sizeof out->type);
-    for (size_t i = 0; i < program_count(); i++) {
+    for (size_t i = 0; i < boot_file_count(folder_of(fs)); i++) {
         struct file_info info;
-        program_info(i, &info);
+        module_info(folder_of(fs), i, &info);
         out->total_bytes += info.size;
     }
     out->block_size = 1;
@@ -183,12 +194,14 @@ static const struct fs_ops bootfs_ops = {
     .sync = bootfs_sync, .statfs = bootfs_statfs, .unmount = bootfs_unmount,
 };
 
-struct filesystem *bootfs_create(void)
+struct filesystem *bootfs_create(const char *folder)
 {
     struct filesystem *fs = kzalloc(sizeof *fs);
     if (fs == NULL)
         return NULL;
-    vfs_filesystem_init(fs, &bootfs_ops, "bootfs", NULL);
+    /* `folder` is one of the constant names in proc/programs.h: it lives
+     * forever, so the filesystem can keep the pointer. */
+    vfs_filesystem_init(fs, &bootfs_ops, "bootfs", (void *)folder);
     fs->read_only = true;
     return fs;
 }

@@ -8,6 +8,7 @@
  *
  *     /             ramfs  (a small tree in RAM: just the mount points)
  *     /bin          bootfs (the programs, read-only)
+ *     /res          bootfs (icons and pictures, read-only)
  *     /tmp          ramfs  (temporary files, gone at reboot)
  *     /disk         fat32  (the first FAT32 partition found)
  *
@@ -93,7 +94,7 @@ struct vfs_file {
     uint64_t           position;        /* files: byte offset; dirs: cookie  */
 };
 
-/* Set up the root, /bin, /tmp. Needs the heap and boot modules. */
+/* Set up the root, /bin, /res, /tmp. Needs the heap and boot modules. */
 void vfs_init(void);
 
 /* Make an absolute path canonical. Returns 0, -EINVAL (not absolute) or
@@ -155,6 +156,8 @@ struct vfs_file *vfs_file_from_object(struct kobject *object);
 
 /* The RAM filesystem (ramfs.c) and the boot programs (bootfs.c). */
 struct filesystem *ramfs_create(void);
-struct filesystem *bootfs_create(void);
+/* A bootfs showing the boot modules of one folder (BOOT_FOLDER_PROGRAMS or
+ * BOOT_FOLDER_RESOURCES, proc/programs.h). */
+struct filesystem *bootfs_create(const char *folder);
 
 #endif

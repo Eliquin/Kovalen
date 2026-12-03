@@ -32,8 +32,10 @@ bool panic_begin(void)
          */
         return false;
     }
-    /* If the boot screen narrowed the text to its middle part, use the
-     * whole screen again: a crash report needs every line it can get. */
+    /* If a program owns the screen, take it back by force: the report
+     * must be seen. If the boot screen narrowed the text to its middle
+     * part, use the whole screen again: it needs every line it can get. */
+    screen_console_attach();
     screen_use_whole_screen();
     screen_set_color(COLOR_RED);
     return true;

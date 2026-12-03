@@ -76,6 +76,16 @@
  * pixels under it, and put them back when it moves. Text output must not
  * draw "through" the arrow (or scroll it up the screen), so kprintf hides
  * it while it prints: screen_update_begin() / screen_update_end().
+ *
+ * LENDING THE SCREEN TO A PROGRAM
+ * A graphical program (Stage 7's demo, Stage 8's window manager) can own
+ * the screen (proc/syscall_display.c). The console must then stop drawing
+ * on it - but kernel messages and program output must not be lost. So
+ * the console is DETACHED: it keeps drawing exactly as before, but into
+ * the back buffer only. All drawing goes through `front`, which normally
+ * points at the framebuffer; detached, it points at the back buffer too.
+ * When the program lets go, the console is ATTACHED again: the back
+ * buffer, with everything printed meanwhile, is copied to the screen.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -93,6 +103,9 @@ static uint64_t  fb_width;    /* in pixels                                  */
 static uint64_t  fb_height;   /* in pixels                                  */
 static uint64_t  fb_pitch;    /* bytes per row                              */
 static uint32_t *back;        /* the back buffer (width x height), or NULL  */
+static uint8_t  *front;       /* where drawing goes: fb, or `back` while a  */
+static uint64_t  front_pitch; /* program owns the screen (see the top)      */
+static bool      detached;    /* a program owns the screen                  */
 
 static uint64_t  columns, rows;       /* size of the text grid              */
 static uint64_t  cursor_col, cursor_row;
@@ -155,7 +168,7 @@ static const uint32_t ansi_colors[16] = {
 
 static inline uint32_t *pixel_at(uint64_t x, uint64_t y)
 {
-    return (uint32_t *)(fb + y * fb_pitch + x * 4);
+    return (uint32_t *)(front + y * front_pitch + x * 4);
 }
 
 /* The same pixel in the back buffer (only if there is one). */
@@ -245,8 +258,9 @@ static void scroll(void)
         /* Move the lines in RAM, then write the result to the screen:
          * no slow framebuffer reads at all. */
         memmove(back_at(0, first), back_at(0, first + CHAR_H), count * fb_width * 4);
-        for (uint64_t y = first; y < first + count; y++)
-            memcpy(pixel_at(0, y), back_at(0, y), fb_width * 4);
+        if (!detached)
+            for (uint64_t y = first; y < first + count; y++)
+                memcpy(pixel_at(0, y), back_at(0, y), fb_width * 4);
     } else {
         memmove(pixel_at(0, first), pixel_at(0, first + CHAR_H), count * fb_pitch);
     }
@@ -264,7 +278,7 @@ static void draw_cursor(uint32_t color)
 
 static void pointer_restore(void)
 {
-    if (!pointer_drawn)
+    if (!pointer_drawn || detached)
         return;
     for (int y = 0; y < POINTER_H; y++) {
         int64_t sy = pointer_y + y;
@@ -282,7 +296,7 @@ static void pointer_restore(void)
 
 static void pointer_draw(void)
 {
-    if (pointer_drawn || !pointer_enabled || hide_depth > 0)
+    if (pointer_drawn || !pointer_enabled || hide_depth > 0 || detached)
         return;
     for (int y = 0; y < POINTER_H; y++) {
         int64_t sy = pointer_y + y;
@@ -341,12 +355,14 @@ bool screen_init(void *address, uint64_t width, uint64_t height, uint64_t pitch)
     fb_width = width;
     fb_height = height;
     fb_pitch = pitch;
+    front_pitch = pitch;
     columns = width / CHAR_W;
     rows = height / CHAR_H;
     win_top = 0;
     win_bottom = rows;
     win_left = 0;
     win_right = columns;
+    front = address;
     fb = address;               /* set last: from now on, drawing is on */
     screen_clear();
     return true;
@@ -456,6 +472,46 @@ bool screen_attach_back_buffer(void *memory, size_t size)
     if (had_pointer)
         pointer_draw();
     return true;
+}
+
+bool screen_console_detach(void)
+{
+    if (fb == NULL || back == NULL)
+        return false;
+    if (detached)
+        return true;
+    pointer_restore();          /* the program draws its own pointer */
+    detached = true;
+    front = (uint8_t *)back;
+    front_pitch = fb_width * 4;
+    return true;
+}
+
+void screen_console_attach(void)
+{
+    if (fb == NULL || !detached)
+        return;
+    detached = false;
+    front = fb;
+    front_pitch = fb_pitch;
+    /* Everything printed while the program had the screen is in the back
+     * buffer: show it, replacing the program's last picture. */
+    for (uint64_t y = 0; y < fb_height; y++)
+        memcpy(pixel_at(0, y), back_at(0, y), fb_width * 4);
+    pointer_drawn = false;
+    pointer_draw();
+}
+
+bool screen_console_detached(void)
+{
+    return detached;
+}
+
+uint32_t *screen_framebuffer_row(uint64_t y)
+{
+    if (fb == NULL || y >= fb_height)
+        return NULL;
+    return (uint32_t *)(fb + y * fb_pitch);
 }
 
 uint64_t screen_window_columns(void) { return fb == NULL ? 0 : win_right - win_left; }

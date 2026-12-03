@@ -23,6 +23,7 @@
 #include "proc/port.h"
 #include "proc/syscall_file.h"
 #include "proc/syscall_input.h"
+#include "proc/syscall_display.h"
 #include "abi/file.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
@@ -476,6 +477,9 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_INPUT_OPEN]    = sys_input_open,
     [SYS_INPUT_READ]    = sys_input_read,
     [SYS_INPUT_STATE]   = sys_input_state,
+    [SYS_DISPLAY_OPEN]    = sys_display_open,
+    [SYS_DISPLAY_INFO]    = sys_display_info,
+    [SYS_DISPLAY_PRESENT] = sys_display_present,
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

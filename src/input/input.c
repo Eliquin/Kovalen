@@ -79,6 +79,7 @@ static uint64_t pointer_event_count;
 static uint64_t dropped_event_count;
 
 static void (*led_handler)(uint32_t modifiers);
+static void (*emergency_handler)(void);
 
 /* ----------------------------------------------------------- helpers -- */
 
@@ -255,21 +256,27 @@ void input_report_key(uint16_t key, bool pressed)
                          &event.accent);
     event.modifiers = (uint16_t)modifiers;
 
-    /* The emergency exit: Ctrl+Alt+Backspace takes the input back. */
+    /* The emergency exit: Ctrl+Alt+Backspace takes the input back - and,
+     * through the emergency handler, the screen (proc/syscall_display.c).
+     * The key press itself goes nowhere. */
     struct input_client *revoked = NULL;
-    if (pressed && !repeat && key == KEY_BACKSPACE &&
-        (modifiers & MOD_CTRL) && (modifiers & MOD_ALT))
+    bool emergency = pressed && !repeat && key == KEY_BACKSPACE &&
+                     (modifiers & MOD_CTRL) && (modifiers & MOD_ALT);
+    if (emergency)
         revoked = revoke_locked();
 
     key_event_count++;
-    if (revoked == NULL && !hide)
+    if (!emergency && !hide)
         deliver(&event);
     uint32_t led_state = modifiers;
     void (*leds)(uint32_t) = led_handler;
+    void (*on_emergency)(void) = emergency_handler;
     spin_unlock_irqrestore(&input_lock, flags);
 
     if (leds_changed && leds != NULL)
         leds(led_state);
+    if (emergency && on_emergency != NULL)
+        on_emergency();
     if (revoked != NULL)
         kprintf("\n[input] Ctrl+Alt+Backspace: keyboard and mouse taken back from \"%s\"\n",
                 revoked->name);
@@ -364,6 +371,13 @@ void input_set_led_handler(void (*handler)(uint32_t modifiers))
      * which matches our state, and its interrupts aren't on yet. */
     uint64_t flags = spin_lock_irqsave(&input_lock);
     led_handler = handler;
+    spin_unlock_irqrestore(&input_lock, flags);
+}
+
+void input_set_emergency_handler(void (*handler)(void))
+{
+    uint64_t flags = spin_lock_irqsave(&input_lock);
+    emergency_handler = handler;
     spin_unlock_irqrestore(&input_lock, flags);
 }
 

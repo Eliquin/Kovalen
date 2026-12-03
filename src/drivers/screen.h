@@ -89,6 +89,20 @@ void screen_update_end(void);
 size_t screen_back_buffer_size(void);
 bool   screen_attach_back_buffer(void *memory, size_t size);
 
+/*
+ * Lending the screen to a program (proc/syscall_display.c; see screen.c).
+ * Detaching makes the console draw into the back buffer only - it needs
+ * one, so it fails without. Attaching copies the back buffer to the
+ * screen. Both with the console lock held (console_draw), except during a
+ * panic, which takes the screen back by force.
+ */
+bool screen_console_detach(void);
+void screen_console_attach(void);
+bool screen_console_detached(void);
+/* The real framebuffer's row y (NULL if out of range): for the program
+ * that owns the screen. Pixels are 0x00RRGGBB, 4 bytes each. */
+uint32_t *screen_framebuffer_row(uint64_t y);
+
 uint64_t screen_width(void);
 uint64_t screen_height(void);
 

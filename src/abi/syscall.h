@@ -79,6 +79,13 @@ enum syscall_number {
     SYS_INPUT_OPEN    = 37, /* (unsigned flags = 0)                        -> handle (READ); -EBUSY if taken */
     SYS_INPUT_READ    = 38, /* (int handle, struct input_event *out, size_t max, uint64_t timeout_ms) -> count (0 = timeout) */
     SYS_INPUT_STATE   = 39, /* (struct input_state *out)                   -> 0 */
+    /* The screen, for graphical programs (abi/display.h). Only the
+     * foreground program may open it, one at a time; the console steps
+     * aside until the handle is closed - or the user presses
+     * Ctrl+Alt+Backspace, after which presents fail with -EPIPE. */
+    SYS_DISPLAY_OPEN    = 40, /* (unsigned flags = 0, struct display_info *out) -> handle (WRITE); -EBUSY if taken */
+    SYS_DISPLAY_INFO    = 41, /* (struct display_info *out)                -> 0; -ENODEV without a screen */
+    SYS_DISPLAY_PRESENT = 42, /* (int handle, const struct display_frame *frame, const struct display_rect *rects, size_t count) -> 0 (count 0 = all) */
     SYS_COUNT
 };
 

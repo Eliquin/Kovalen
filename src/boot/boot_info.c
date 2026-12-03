@@ -177,14 +177,25 @@ const char *boot_info_collect(void)
                 info.modules_dropped++;
                 continue;
             }
-            /* Keep only the part after the last '/': "/boot/bin/hello"
-             * becomes "hello". */
-            const char *name = file->path;
-            for (const char *c = file->path; *c; c++)
-                if (*c == '/')
+            /* Split "/boot/bin/hello" into the name "hello" and the
+             * folder it's in, "bin" (the part between the last two '/'). */
+            const char *name = file->path, *folder = NULL;
+            for (const char *c = file->path; *c; c++) {
+                if (*c == '/') {
+                    folder = name;
                     name = c + 1;
+                }
+            }
             struct boot_module *m = &info.modules[info.module_count++];
             strlcpy(m->name, name, sizeof m->name);
+            m->folder[0] = '\0';
+            if (folder != NULL) {
+                size_t length = (size_t)(name - 1 - folder);
+                if (length >= sizeof m->folder)
+                    length = sizeof m->folder - 1;
+                memcpy(m->folder, folder, length);
+                m->folder[length] = '\0';
+            }
             m->physical = (uint64_t)file->address - info.hhdm_offset;
             m->size = file->size;
         }

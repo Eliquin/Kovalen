@@ -1,0 +1,146 @@
+/*
+ * font.h - smooth proportional text.
+ *
+ * The fonts are pictures made ahead of time (tools/make_font.py draws
+ * them with FreeType when you add a size) and compiled in. Each character
+ * ("glyph") is a small COVERAGE MASK - how much of each pixel the letter
+ * covers, 16 levels - drawn in any colour, so letters have soft,
+ * anti-aliased edges. Each glyph has its own width ("advance"), so an
+ * 'i' takes less room than an 'm': a PROPORTIONAL font. The Mono font is
+ * the exception, every character as wide as the next, for terminals.
+ *
+ * Fonts available (gfx_font_get picks the nearest size):
+ *   GFX_FONT_SANS       Inter Regular,      11 13 16 20 28 pixels
+ *   GFX_FONT_SANS_BOLD  Inter SemiBold,        13 16 20 28 pixels
+ *   GFX_FONT_MONO       JetBrains Mono,     14 16 pixels (with box drawing)
+ * Both are free fonts: Inter under the SIL Open Font License 1.1, JetBrains
+ * Mono under the Apache License 2.0 (see fonts/LICENSE-*.txt).
+ *
+ * TEXT is UTF-8, the encoding everything in LearnOS uses: ASCII characters
+ * are one byte, others 2-4 bytes. Broken UTF-8 never breaks drawing: a bad
+ * byte is shown as a replacement character. Characters a font doesn't
+ * have are drawn as '?'.
+ *
+ * POSITIONS: text is placed by the TOP-LEFT of its line box. A line is
+ * font->line_height pixels tall; the letters' baseline is font->ascent
+ * pixels down from the top. So text drawn at y and the next line at
+ * y + line_height never touch.
+ *
+ * All the fonts together are about 250 KB. Only programs that draw text
+ * carry them: the user library is an archive, and the linker takes from
+ * it only the parts a program actually calls.
+ */
+#ifndef GFX_FONT_H
+#define GFX_FONT_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "gfx/gfx.h"
+
+/* Marks "no glyph" in a font's latin1 table (used by the generated files). */
+#define NONE 0xFFFF
+
+struct gfx_glyph {
+    uint32_t codepoint;     /* the Unicode character                          */
+    uint16_t advance;       /* pen movement after it, in 1/16 pixels          */
+    int8_t   left;          /* bitmap's left edge, pixels right of the pen    */
+    int8_t   top;           /* bitmap's top edge, pixels below the line's top */
+    uint8_t  width, height; /* bitmap size in pixels (0 for a space)          */
+    uint32_t offset;        /* where its bitmap starts in font->bitmaps       */
+};
+
+struct gfx_font {
+    const char *family;     /* "Sans", "Sans Bold", "Mono"                    */
+    int16_t size;           /* nominal size in pixels                         */
+    int16_t ascent;         /* top of line to baseline                        */
+    int16_t descent;        /* baseline to bottom of line                     */
+    int16_t line_height;    /* ascent + descent                               */
+    bool monospace;
+    uint16_t glyph_count;
+    const struct gfx_glyph *glyphs;     /* sorted by code point               */
+    const uint16_t *latin1;             /* U+0000-00FF -> glyph index, NONE   */
+    const uint8_t *bitmaps;             /* 4 bits a pixel, high nibble first  */
+    size_t bitmaps_size;
+    uint16_t fallback;                  /* glyph index of '?'                 */
+};
+
+enum gfx_font_style {
+    GFX_FONT_SANS,
+    GFX_FONT_SANS_BOLD,
+    GFX_FONT_MONO,
+};
+
+/* The font of that style closest to `size` pixels (never NULL). */
+const struct gfx_font *gfx_font_get(enum gfx_font_style style, int32_t size);
+
+/* The glyph for a character, or the font's '?' if it has none. */
+const struct gfx_glyph *gfx_font_glyph(const struct gfx_font *font, uint32_t codepoint);
+
+/* True if the font has its own glyph for the character. */
+bool gfx_font_has(const struct gfx_font *font, uint32_t codepoint);
+
+/*
+ * Read one character from UTF-8 text at *p (not past `end`) and move *p
+ * past it. Invalid or cut-off sequences give U+FFFD and skip one byte, so
+ * the loop `while (p < end) c = gfx_utf8_next(&p, end);` always ends.
+ */
+uint32_t gfx_utf8_next(const char **p, const char *end);
+
+/* Write a character as UTF-8 into out[4]; returns its length (0 = invalid). */
+size_t gfx_utf8_encode(uint32_t codepoint, char out[4]);
+
+/* ---------------------------------------------------------- measuring -- */
+
+/* Width in pixels of text on one line ('\n' and other controls take no
+ * room; a tab is 4 spaces). The _n forms take a length instead of a NUL. */
+int32_t gfx_text_width(const struct gfx_font *font, const char *text);
+int32_t gfx_text_width_n(const struct gfx_font *font, const char *text, size_t length);
+
+/* How many bytes of text fit in max_width pixels (whole characters only). */
+size_t gfx_text_fit(const struct gfx_font *font, const char *text, size_t length,
+                    int32_t max_width);
+
+/*
+ * Word wrapping: how many bytes of text go on the first line when lines
+ * are at most max_width pixels. Breaks after spaces and hyphens and at
+ * '\n'; a word longer than a line is split. *next is set to where the next
+ * line starts (spaces at the break are skipped). Always >= 1 character of
+ * progress, so a wrapping loop ends.
+ */
+size_t gfx_text_line(const struct gfx_font *font, const char *text, size_t length,
+                     int32_t max_width, size_t *next);
+
+/* ------------------------------------------------------------ drawing -- */
+
+/* Draw one line of text with its line box's top-left at (x, y); returns
+ * the x where the next character would go. Clipped like everything else. */
+int32_t gfx_draw_text(struct gfx_surface *s, const struct gfx_font *font, int32_t x,
+                      int32_t y, const char *text, uint32_t color);
+int32_t gfx_draw_text_n(struct gfx_surface *s, const struct gfx_font *font, int32_t x,
+                        int32_t y, const char *text, size_t length, uint32_t color);
+
+/* Like gfx_draw_text, but if it's wider than max_width it is cut and ends
+ * with "…" - for file names in a narrow column. */
+void gfx_draw_text_fit(struct gfx_surface *s, const struct gfx_font *font, int32_t x,
+                       int32_t y, const char *text, int32_t max_width, uint32_t color);
+
+/* Text placement inside a box. */
+enum gfx_align { GFX_ALIGN_LEFT, GFX_ALIGN_CENTER, GFX_ALIGN_RIGHT };
+
+/* One line in box r: aligned horizontally, centred vertically, cut with
+ * "…" if too wide. For buttons, labels, title bars. */
+void gfx_draw_text_in(struct gfx_surface *s, const struct gfx_font *font, struct gfx_rect r,
+                      const char *text, enum gfx_align align, uint32_t color);
+
+/* A paragraph wrapped to box r's width, from its top; lines below the box
+ * are not drawn. Returns the height the whole text needs (also the part
+ * that didn't fit), so a caller can size the box. */
+int32_t gfx_draw_text_wrapped(struct gfx_surface *s, const struct gfx_font *font,
+                              struct gfx_rect r, const char *text, enum gfx_align align,
+                              uint32_t color);
+
+/* The height gfx_draw_text_wrapped would need, without drawing. */
+int32_t gfx_text_wrapped_height(const struct gfx_font *font, const char *text, int32_t width);
+
+#endif

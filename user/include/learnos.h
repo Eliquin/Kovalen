@@ -12,6 +12,7 @@
  *   abi/file.h       file open flags, file_info, file_entry, fs_info
  *   abi/errno.h      error numbers, and error_name() to describe one
  *   abi/exceptions.h CPU exception names (why a child crashed)
+ *   abi/display.h    the screen, for graphical programs
  *   lib/string.h     memcpy, strlen, ... (the kernel's own implementation,
  *                    compiled a second time for user mode)
  *
@@ -30,6 +31,7 @@
 #include "abi/syscall.h"
 #include "abi/file.h"
 #include "abi/input.h"
+#include "abi/display.h"
 #include "abi/errno.h"
 #include "abi/exceptions.h"
 #include "lib/errno.h"         /* error_name() */
@@ -187,6 +189,25 @@ static inline long input_read(int handle, struct input_event *out, size_t max,
 /* The pointer position, buttons, modifiers, keys held down, devices. */
 static inline int input_state(struct input_state *out)
 { return (int)syscall1(SYS_INPUT_STATE, out); }
+
+/* ---------------------------------------------------------------------------
+ * The screen, for graphical programs (abi/display.h). Draw with the gfx
+ * library (user/gfx/gfx.h); gfx/system.h has the helpers that tie the two
+ * together (gfx_display_open, gfx_surface_alloc, gfx_image_load).
+ * ------------------------------------------------------------------------- */
+/* Own the screen (only the foreground program may; one at a time). Fills
+ * in `info` (may be NULL). Returns a handle, or -EPERM / -EBUSY / -ENODEV.
+ * Close it to give the screen back to the console. */
+static inline int display_open(struct display_info *info)
+{ return (int)syscall2(SYS_DISPLAY_OPEN, 0, info); }
+/* The screen's size and pixel format (anyone may ask). */
+static inline int display_info(struct display_info *info)
+{ return (int)syscall1(SYS_DISPLAY_INFO, info); }
+/* Copy `count` rectangles of `frame` to the screen (0 = all of it).
+ * -EPIPE if the user took the screen back (Ctrl+Alt+Backspace). */
+static inline int display_present(int handle, const struct display_frame *frame,
+                                  const struct display_rect *rects, size_t count)
+{ return (int)syscall4(SYS_DISPLAY_PRESENT, handle, frame, rects, count); }
 
 /* ---------------------------------------------------------------------------
  * Output and input (stdio.c)

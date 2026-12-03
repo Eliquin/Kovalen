@@ -9,6 +9,7 @@
  * freed under its feet.
  */
 #include "fs/vfs.h"
+#include "proc/programs.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -694,10 +695,12 @@ void vfs_init(void)
 {
     struct filesystem *root = ramfs_create();
     struct filesystem *tmp = ramfs_create();
-    struct filesystem *bin = bootfs_create();
-    if (root == NULL || tmp == NULL || bin == NULL)
+    struct filesystem *bin = bootfs_create(BOOT_FOLDER_PROGRAMS);
+    struct filesystem *res = bootfs_create(BOOT_FOLDER_RESOURCES);
+    if (root == NULL || tmp == NULL || bin == NULL || res == NULL)
         panic("vfs_init: out of memory");
-    if (vfs_mount("/", root) < 0 || vfs_mkdir("/bin") < 0 || vfs_mkdir("/tmp") < 0 ||
-        vfs_mount("/bin", bin) < 0 || vfs_mount("/tmp", tmp) < 0)
+    if (vfs_mount("/", root) < 0 || vfs_mkdir("/bin") < 0 || vfs_mkdir("/res") < 0 ||
+        vfs_mkdir("/tmp") < 0 || vfs_mount("/bin", bin) < 0 || vfs_mount("/res", res) < 0 ||
+        vfs_mount("/tmp", tmp) < 0)
         panic("vfs_init: can't set up the root directory");
 }

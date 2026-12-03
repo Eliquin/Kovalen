@@ -19,6 +19,8 @@
 #include "lib/errno.h"
 #include "lib/string.h"
 #include "abi/exceptions.h"
+#include "drivers/screen.h"
+#include "input/input.h"
 #include "test/ktest.h"
 
 /* Start a program (from the kernel) and wait for its exit code. Returns
@@ -241,6 +243,65 @@ KTEST(system_calls_reject_every_bad_argument)
 KTEST(user_memory_and_malloc_work)
 {
     KCHECK_EQ(RUN("memtest"), 0);
+}
+
+/* Start a program as the foreground one (it may then own the screen and
+ * the keyboard). */
+static struct process *spawn_foreground(const char *const *argv, size_t argc)
+{
+    struct process *p;
+    if (process_spawn(argv[0], argv, argc, NULL, &p) < 0)
+        return NULL;
+    process_set_foreground(process_pid(p));
+    return p;
+}
+
+KTEST(graphics_library_and_display_calls_work)
+{
+    static const char *const argv[] = { "gfxtest" };
+    struct process *p = spawn_foreground(argv, 1);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    int code = -1;
+    KCHECK_EQ(process_wait(p, &code, false, timer_deadline_ms(30000)), 0);
+    process_set_foreground(0);
+    process_release(p);
+    KCHECK_EQ(code, 0);
+    /* It closed (or lost, by exiting) the display: the console is back. */
+    KCHECK(!screen_console_detached());
+}
+
+KTEST(ctrl_alt_backspace_takes_the_screen_back)
+{
+    if (screen_width() == 0)
+        return;                         /* no screen on this machine */
+    static const char *const argv[] = { "gfxtest", "hold" };
+    struct process *p = spawn_foreground(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    /* Wait until it owns the screen... */
+    for (int i = 0; i < 300 && !screen_console_detached(); i++)
+        thread_sleep_ms(10);
+    KCHECK(screen_console_detached());
+    /* ...then press the emergency keys, as the keyboard driver would. */
+    input_reset_state();
+    input_report_key(KEY_LEFT_CTRL, true);
+    input_report_key(KEY_LEFT_ALT, true);
+    input_report_key(KEY_BACKSPACE, true);
+    input_report_key(KEY_BACKSPACE, false);
+    input_report_key(KEY_LEFT_ALT, false);
+    input_report_key(KEY_LEFT_CTRL, false);
+    int code = -1;
+    KCHECK_EQ(process_wait(p, &code, false, timer_deadline_ms(5000)), 0);
+    process_set_foreground(0);
+    if (code == -1)
+        process_kill(p);
+    process_release(p);
+    input_reset_state();
+    KCHECK_EQ(code, 0);                 /* it was told: -EPIPE */
+    KCHECK(!screen_console_detached());
 }
 
 KTEST(two_processes_talk_through_ports_and_shared_memory)

@@ -92,6 +92,11 @@ long input_read(struct input_client *client, struct input_event *out, size_t max
  * a grab. */
 bool input_revoke_grab(void);
 
+/* Also call `handler` when the user presses Ctrl+Alt+Backspace (in
+ * interrupt context, no locks held: it must only wake someone up). The
+ * display uses it to take the screen back from a stuck program. */
+void input_set_emergency_handler(void (*handler)(void));
+
 /* A snapshot of the current state. */
 void input_get_state(struct input_state *out);
 
