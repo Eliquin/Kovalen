@@ -224,6 +224,11 @@ struct cpu_sched_info {
     uint64_t timer_ticks;               /* its own timer's interrupts    */
     uint64_t ipis;                      /* messages from other CPUs      */
     uint64_t shootdowns;                /* TLB requests it served        */
+    /* Cumulative counters, for SYS_CPU_STATS (a task manager computes
+     * "busy now" from the difference between two samples): */
+    uint64_t total_ticks;               /* scheduler ticks since it started */
+    uint64_t idle_ticks;                /* ...of which its idle thread's    */
+    uint64_t online_ms;                 /* uptime when it started           */
 };
 /* Copy information about up to `max` scheduling CPUs; returns how many. */
 size_t sched_cpu_snapshot(struct cpu_sched_info *out, size_t max);

@@ -41,7 +41,7 @@ enum syscall_number {
     SYS_GETPID        = 6,  /* ()                                          -> process id */
     SYS_SPAWN         = 7,  /* (const char *program, const char *const *argv, size_t argc) -> child pid */
     SYS_WAIT          = 8,  /* (int64_t pid, int *exit_code, unsigned flags) -> pid (waits for the child to exit; WAIT_NO_HANG: -EAGAIN if it hasn't) */
-    SYS_KILL          = 9,  /* (int64_t pid)                               -> 0 (own children only) */
+    SYS_KILL          = 9,  /* (int64_t pid)                               -> 0 (own children only; SYS_PROCESS_END ends others) */
     SYS_YIELD         = 10, /* ()                                          -> 0 */
     SYS_MEMORY_MAP    = 11, /* (size_t bytes)                              -> address of new zeroed read/write memory */
     SYS_MEMORY_UNMAP  = 12, /* (void *address)                             -> 0 (a whole mapping, anonymous or shared) */
@@ -97,6 +97,13 @@ enum syscall_number {
     /* How the machine is doing: memory, uptime, programs, log problems
      * (struct system_info below) - for the desktop's About box. */
     SYS_SYSTEM_INFO     = 45, /* (struct system_info *out)                 -> 0 */
+    /* For a task manager (struct process_entry, struct cpu_stats below).
+     * Anyone may look; ending a program that is not your own child needs
+     * the foreground (the rules are at SYS_PROCESS_END's handler in
+     * proc/syscall.c and at process_end() in proc/process.h). */
+    SYS_PROCESS_LIST    = 46, /* (struct process_entry *out, size_t max)   -> entries written (<= PROCESS_LIST_MAX) */
+    SYS_CPU_STATS       = 47, /* (struct cpu_stats *out, size_t max)       -> CPUs written */
+    SYS_PROCESS_END     = 48, /* (int64_t pid)                             -> 0 (any program but yourself; see process_end) */
     SYS_COUNT
 };
 
@@ -172,6 +179,59 @@ struct system_info {
     uint32_t reserved;          /* 0                                      */
 };
 
+/*
+ * Filled in by SYS_PROCESS_LIST: one entry per program, running or
+ * finished-but-not-yet-collected ("zombie"), in increasing pid order.
+ * Every field has a fixed size, so the layout is the same for every
+ * compiler (checked below): the kernel and programs must agree on it
+ * byte for byte.
+ */
+struct process_entry {
+    int64_t  pid;
+    int64_t  parent_pid;            /* 0 = started by the kernel, or its parent ended */
+    char     name[64];              /* PROGRAM_NAME_MAX, '\0'-terminated  */
+    uint32_t state;                 /* PROCESS_ENTRY_RUNNING / _FINISHED   */
+    int32_t  exit_code;             /* FINISHED only (EXIT_KILLED, ...)    */
+    uint64_t memory_bytes;          /* private memory: image, stack, heap  */
+    uint32_t handles;               /* open handles                        */
+    uint32_t threads;               /* 1 while running (one thread per program), 0 when finished */
+    uint64_t cpu_time_ms;           /* CPU time used, all its life         */
+    uint64_t start_ms;              /* uptime (SYS_UPTIME) when it started */
+    uint32_t flags;                 /* PROCESS_ENTRY_* below               */
+    uint32_t reserved;              /* 0                                   */
+};
+#define PROCESS_ENTRY_RUNNING    0u
+#define PROCESS_ENTRY_FINISHED   1u
+#define PROCESS_ENTRY_SYSTEM     (1u << 0)  /* flags: loaded from /bin (the boot image) */
+#define PROCESS_ENTRY_FOREGROUND (1u << 1)  /* flags: owns the keyboard (or its ancestor does) */
+/* There are never more programs than this (finished ones included), so a
+ * buffer of PROCESS_LIST_MAX entries always receives the whole list. */
+#define PROCESS_LIST_MAX         256
+_Static_assert(sizeof(struct process_entry) == 128, "struct process_entry is ABI");
+
+/*
+ * Filled in by SYS_CPU_STATS: one entry per processor that schedules
+ * threads. The counters only ever grow; utilisation over an interval is
+ *
+ *     busy % = 100 * (1 - (idle2 - idle1) / (total2 - total1))
+ *
+ * from two samples - which is how a task manager shows "now" rather than
+ * an average since boot. Both counters count the SAME timer interrupts of
+ * that processor (each one is charged to whatever ran when it came), so
+ * idle_ticks <= total_ticks always holds in one sample.
+ */
+struct cpu_stats {
+    uint32_t index;                 /* 0 = the boot processor, then 1, 2, ... */
+    uint32_t apic_id;               /* its interrupt controller's id          */
+    uint64_t total_ticks;           /* timer ticks since it began scheduling  */
+    uint64_t idle_ticks;            /* of those, ticks with nothing to run    */
+    uint64_t online_ms;             /* uptime when it began scheduling        */
+    uint32_t ticks_per_second;      /* nominal rate of those ticks            */
+    uint32_t reserved;              /* 0                                      */
+};
+#define CPU_STATS_MAX            64     /* = the kernel's MAX_CPUS            */
+_Static_assert(sizeof(struct cpu_stats) == 40, "struct cpu_stats is ABI");
+
 /* SYS_WAIT flags. */
 #define WAIT_NO_HANG        (1u << 0)   /* don't wait: -EAGAIN if still running */
 
@@ -179,6 +239,8 @@ struct system_info {
 #define SPAWN_MAX_ARGS        32
 #define SPAWN_MAX_ARG_BYTES   4096  /* all argument strings together          */
 #define PROGRAM_NAME_MAX      64
+_Static_assert(sizeof(((struct process_entry *)0)->name) == PROGRAM_NAME_MAX,
+               "process_entry.name holds a whole program name");
 
 /*
  * Exit codes chosen by the KERNEL, for processes that didn't exit by

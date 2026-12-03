@@ -1,0 +1,562 @@
+/*
+ * fileops.c - the operations that change files: copy, move and delete
+ * whole trees, and the checks that refuse what can't work.
+ *
+ * THE RULES THESE FOLLOW
+ *   - Never overwrite. A copy goes to a name that doesn't exist yet
+ *     (free_destination picks "x - Copy", "x (2)"...), and files are
+ *     created with FILE_EXCLUSIVE, so even a file that appeared in the
+ *     meantime is never replaced.
+ *   - Never lose data. A move between volumes is a copy followed by a
+ *     delete, and the delete only happens when EVERY file was copied.
+ *     A file whose copy failed half-way is removed, so an incomplete
+ *     file is never left looking like a good one.
+ *   - Never stop silently. One failure doesn't stop the rest (copying 40
+ *     files when one is unreadable still copies 39), and each failure is
+ *     written into the op_report as a sentence for the user.
+ *   - Never act on a volume. "/" and the folders right under it are mount
+ *     points: deleting /tmp recursively would empty it before the kernel
+ *     refused to remove the mount point itself. They are refused up front.
+ *
+ * HOW TREES ARE WALKED
+ * A folder is read completely (listing_load) and CLOSED before anything
+ * in it is touched: the kernel refuses to delete an open folder (-EBUSY),
+ * changing a folder while reading it could skip or repeat entries, and
+ * an open handle per level of a deep tree could run out of handles.
+ * The recursion depth is bounded: every level adds at least two
+ * characters to a path of at most FILE_PATH_MAX bytes, and MAX_DEPTH is
+ * checked anyway. Each level uses well under 1 KiB of stack.
+ */
+#include "files.h"
+
+#define COPY_CHUNK  (64 * 1024)
+#define MAX_DEPTH   100
+
+/* One copy buffer for the whole program: copies never run in parallel. */
+static uint8_t copy_buffer[COPY_CHUNK];
+
+/* ----------------------------------------------------------- reports -- */
+
+void report_init(struct op_report *r)
+{
+    memset(r, 0, sizeof *r);
+}
+
+/* A line that isn't a failure of its own (an explanation). */
+static void report_note(struct op_report *r, const char *text)
+{
+    for (int i = 0; i < REPORT_LINES; i++)
+        if (r->lines[i][0] == '\0') {
+            strlcpy(r->lines[i], text, REPORT_LINE_MAX);
+            return;
+        }
+}
+
+void report_failure(struct op_report *r, const char *verb, const char *path, int error)
+{
+    r->failures++;
+    char line[REPORT_LINE_MAX];
+    snprintf(line, sizeof line, "Couldn't %s %s: %s.", verb, path, error_name(error));
+    report_note(r, line);
+}
+
+/* Call the progress function if it's time (or `force`). False: cancel. */
+static bool progress(struct op_context *ctx, struct op_report *r, const char *verb,
+                     const char *current, bool force)
+{
+    if (r->cancelled)
+        return false;
+    if (ctx == NULL || ctx->progress == NULL)
+        return true;
+    uint64_t now = uptime_ms();
+    if (!force && now - ctx->last_call < PROGRESS_INTERVAL_MS)
+        return true;
+    ctx->last_call = now;
+    if (!ctx->progress(ctx->context, r, verb, current)) {
+        r->cancelled = true;
+        return false;
+    }
+    return true;
+}
+
+/* Paths given to the public functions may be messy ("/tmp//a/"): make
+ * them canonical once, so comparisons like path_is_within are exact. */
+static int canonical(const char *path, char *out, struct op_report *r, const char *verb)
+{
+    int err = path_resolve("/", path, out);
+    if (err < 0 && r != NULL)
+        report_failure(r, verb, path, err);
+    return err;
+}
+
+/* ---------------------------------------------------------- counting -- */
+
+static int count_level(const char *path, struct tree_count *out, struct op_context *ctx,
+                       int depth)
+{
+    if (depth > MAX_DEPTH)
+        return -ENAMETOOLONG;
+    struct listing l;
+    int err = listing_load(&l, path);
+    if (err < 0)
+        return err;
+    int result = 0;
+    for (size_t i = 0; i < l.count && result == 0; i++) {
+        const struct item *it = &l.items[i];
+        if (it->kind != KIND_FOLDER) {
+            out->files++;
+            out->bytes += it->size;
+            continue;
+        }
+        out->folders++;
+        char child[FILE_PATH_MAX];
+        result = path_join(path, item_name(&l, it), child);
+        if (result == 0)
+            result = count_level(child, out, ctx, depth + 1);
+    }
+    listing_free(&l);
+    if (result == 0 && ctx != NULL && ctx->progress != NULL) {
+        /* Counting a huge tree takes a while too: let the UI breathe
+         * (a report is needed for the call; an empty one will do). */
+        struct op_report dummy;
+        report_init(&dummy);
+        if (!progress(ctx, &dummy, "Counting", path, false))
+            result = -EINTR;
+    }
+    return result;
+}
+
+int tree_count(const char *path, struct tree_count *out, struct op_context *ctx)
+{
+    memset(out, 0, sizeof *out);
+    char p[FILE_PATH_MAX];
+    int err = canonical(path, p, NULL, "count");
+    if (err < 0)
+        return err;
+    struct file_info info;
+    err = file_stat(p, &info);
+    if (err < 0)
+        return err;
+    if (info.type != FILE_TYPE_DIR) {
+        out->files = 1;
+        out->bytes = info.size;
+        return 0;
+    }
+    out->folders = 1;
+    return count_level(p, out, ctx, 0);
+}
+
+/* ----------------------------------------------------------- copying -- */
+
+/* Write all of data[0..size), however the kernel splits it. */
+static int write_all(int handle, const uint8_t *data, size_t size)
+{
+    while (size > 0) {
+        long n = file_write(handle, data, size);
+        if (n < 0)
+            return (int)n;
+        if (n == 0)
+            return -EIO;                /* no progress: don't spin forever */
+        data += n;
+        size -= (size_t)n;
+    }
+    return 0;
+}
+
+static int copy_file(const char *from, const char *to, struct op_report *r,
+                     struct op_context *ctx)
+{
+    int in = file_open(from, FILE_READ);
+    if (in < 0) {
+        report_failure(r, "read", from, in);
+        return in;
+    }
+    /* EXCLUSIVE: if `to` exists after all, fail rather than replace it. */
+    int out = file_open(to, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE);
+    if (out < 0) {
+        handle_close(in);
+        report_failure(r, "create", to, out);
+        return out;
+    }
+    int err = 0;
+    const char *failed_verb = "read";
+    const char *failed_path = from;
+    progress(ctx, r, "Copying", from, true);
+    for (;;) {
+        long n = file_read(in, copy_buffer, sizeof copy_buffer);
+        if (n < 0) {
+            err = (int)n;
+            break;
+        }
+        if (n == 0)
+            break;
+        err = write_all(out, copy_buffer, (size_t)n);
+        if (err < 0) {
+            failed_verb = "write";
+            failed_path = to;
+            break;
+        }
+        r->bytes += (uint64_t)n;
+        if (!progress(ctx, r, "Copying", from, false)) {
+            err = -EINTR;
+            break;
+        }
+    }
+    handle_close(in);
+    /* Closing writes what the filesystem still caches: its error counts. */
+    int close_err = handle_close(out);
+    if (err == 0 && close_err < 0) {
+        err = close_err;
+        failed_verb = "write";
+        failed_path = to;
+    }
+    if (err < 0) {
+        /* Don't leave a truncated copy behind. */
+        file_delete(to);
+        if (err != -EINTR)
+            report_failure(r, failed_verb, failed_path, err);
+        return err;
+    }
+    r->files++;
+    return 0;
+}
+
+static int copy_level(const char *from, const char *to, struct op_report *r,
+                      struct op_context *ctx, int depth)
+{
+    if (!progress(ctx, r, "Copying", from, false))
+        return -EINTR;
+    if (depth > MAX_DEPTH) {
+        report_failure(r, "copy", from, -ENAMETOOLONG);
+        return -ENAMETOOLONG;
+    }
+    struct file_info info;
+    int err = file_stat(from, &info);
+    if (err < 0) {
+        report_failure(r, "find", from, err);
+        return err;
+    }
+    if (info.type != FILE_TYPE_DIR)
+        return copy_file(from, to, r, ctx);
+
+    err = dir_create(to);
+    if (err < 0) {
+        report_failure(r, "create the folder", to, err);
+        return err;
+    }
+    r->folders++;
+    struct listing l;
+    err = listing_load(&l, from);
+    if (err < 0) {
+        report_failure(r, "read the folder", from, err);
+        return err;
+    }
+    int result = 0;
+    for (size_t i = 0; i < l.count && !r->cancelled; i++) {
+        const char *name = item_name(&l, &l.items[i]);
+        char child_from[FILE_PATH_MAX], child_to[FILE_PATH_MAX];
+        err = path_join(from, name, child_from);
+        if (err == 0) {
+            err = path_join(to, name, child_to);
+            if (err < 0)
+                report_failure(r, "copy", child_from, err);     /* path too long there */
+        } else {
+            report_failure(r, "copy", name, err);
+        }
+        if (err == 0)
+            err = copy_level(child_from, child_to, r, ctx, depth + 1);
+        if (err < 0 && result == 0)
+            result = err;
+    }
+    listing_free(&l);
+    return r->cancelled ? -EINTR : result;
+}
+
+int copy_tree(const char *from, const char *to, struct op_report *r, struct op_context *ctx)
+{
+    char a[FILE_PATH_MAX], b[FILE_PATH_MAX];
+    if (canonical(from, a, r, "copy") < 0 || canonical(to, b, r, "copy to") < 0)
+        return -EINVAL;
+    /* A folder copied into itself would copy its own copy, forever. */
+    if (path_is_within(b, a)) {
+        char line[REPORT_LINE_MAX];
+        snprintf(line, sizeof line, "Couldn't copy %s into itself.", a);
+        r->failures++;
+        report_note(r, line);
+        return -EINVAL;
+    }
+    int err = copy_level(a, b, r, ctx, 0);
+    if (err == 0)
+        r->items++;
+    return err;
+}
+
+/* ---------------------------------------------------------- deleting -- */
+
+static int delete_level(const char *path, struct op_report *r, struct op_context *ctx,
+                        int depth)
+{
+    if (!progress(ctx, r, "Deleting", path, false))
+        return -EINTR;
+    if (depth > MAX_DEPTH) {
+        report_failure(r, "delete", path, -ENAMETOOLONG);
+        return -ENAMETOOLONG;
+    }
+    struct file_info info;
+    int err = file_stat(path, &info);
+    if (err < 0) {
+        report_failure(r, "find", path, err);
+        return err;
+    }
+    if (info.type != FILE_TYPE_DIR) {
+        err = file_delete(path);
+        if (err < 0)
+            report_failure(r, "delete", path, err);
+        else
+            r->files++;
+        return err;
+    }
+
+    struct listing l;
+    err = listing_load(&l, path);
+    if (err < 0) {
+        report_failure(r, "read the folder", path, err);
+        return err;
+    }
+    int result = 0;
+    for (size_t i = 0; i < l.count && !r->cancelled; i++) {
+        char child[FILE_PATH_MAX];
+        err = path_join(path, item_name(&l, &l.items[i]), child);
+        if (err < 0)
+            report_failure(r, "delete", item_name(&l, &l.items[i]), err);
+        else
+            err = delete_level(child, r, ctx, depth + 1);
+        if (err < 0 && result == 0)
+            result = err;
+    }
+    listing_free(&l);
+    if (r->cancelled)
+        return -EINTR;
+    /* If something inside couldn't be deleted, the folder isn't empty:
+     * the failure is already reported, don't report the folder too. */
+    if (result < 0)
+        return result;
+    err = dir_delete(path);
+    if (err < 0) {
+        report_failure(r, "delete the folder", path, err);
+        return err;
+    }
+    r->folders++;
+    return 0;
+}
+
+int delete_tree(const char *path, struct op_report *r, struct op_context *ctx)
+{
+    char p[FILE_PATH_MAX];
+    if (canonical(path, p, r, "delete") < 0)
+        return -EINVAL;
+    if (path_is_root(p) || path_is_top_level(p)) {
+        char line[REPORT_LINE_MAX];
+        snprintf(line, sizeof line, "%s is a volume: it can't be deleted.", p);
+        r->failures++;
+        report_note(r, line);
+        return -EBUSY;
+    }
+    int err = delete_level(p, r, ctx, 0);
+    if (err == 0)
+        r->items++;
+    return err;
+}
+
+/* ------------------------------------------------------------ moving -- */
+
+int move_tree(const char *from, const char *to, struct op_report *r, struct op_context *ctx)
+{
+    char a[FILE_PATH_MAX], b[FILE_PATH_MAX];
+    if (canonical(from, a, r, "move") < 0 || canonical(to, b, r, "move to") < 0)
+        return -EINVAL;
+    if (path_is_root(a) || path_is_top_level(a)) {
+        char line[REPORT_LINE_MAX];
+        snprintf(line, sizeof line, "%s is a volume: it can't be moved.", a);
+        r->failures++;
+        report_note(r, line);
+        return -EBUSY;
+    }
+    if (path_is_within(b, a)) {
+        char line[REPORT_LINE_MAX];
+        snprintf(line, sizeof line, "Couldn't move %s into itself.", a);
+        r->failures++;
+        report_note(r, line);
+        return -EINVAL;
+    }
+    progress(ctx, r, "Moving", a, true);
+    struct file_info info;
+    int err = file_stat(a, &info);
+    if (err < 0) {
+        report_failure(r, "find", a, err);
+        return err;
+    }
+    /* The same volume: one rename moves the whole tree, instantly. */
+    err = file_rename(a, b);
+    if (err == 0) {
+        if (info.type == FILE_TYPE_DIR)
+            r->folders++;
+        else {
+            r->files++;
+            r->bytes += info.size;
+        }
+        r->items++;
+        return 0;
+    }
+    if (err != -EXDEV) {
+        report_failure(r, "move", a, err);
+        return err;
+    }
+
+    /* Another volume: copy everything, then delete the original - but
+     * only if the copy is complete. */
+    unsigned failures_before = r->failures;
+    err = copy_level(a, b, r, ctx, 0);
+    if (err < 0 || r->failures != failures_before || r->cancelled) {
+        char line[REPORT_LINE_MAX];
+        snprintf(line, sizeof line, "%s was kept: it wasn't completely copied.", a);
+        report_note(r, line);
+        return err < 0 ? err : -EIO;
+    }
+    /* The delete's counts are not the user's "done" (the copy's are);
+     * only its failures matter. */
+    struct op_report removal;
+    report_init(&removal);
+    err = delete_level(a, &removal, ctx, 0);
+    if (err < 0) {
+        r->failures += removal.failures;
+        for (int i = 0; i < REPORT_LINES; i++)
+            if (removal.lines[i][0] != '\0')
+                report_note(r, removal.lines[i]);
+        char line[REPORT_LINE_MAX];
+        snprintf(line, sizeof line, "Everything was copied to %s, but the original "
+                 "couldn't be removed completely.", b);
+        report_note(r, line);
+        if (removal.cancelled)
+            r->cancelled = true;
+        return err;
+    }
+    r->items++;
+    return 0;
+}
+
+/* ------------------------------------------------------------ checks -- */
+
+/* Fill `out` with the volume part of a canonical path ("/disk/a" ->
+ * "/disk"). */
+static void volume_of(const char *path, char *out, size_t size)
+{
+    size_t n = 1;
+    while (path[n] != '\0' && path[n] != '/')
+        n++;
+    if (n >= size)
+        n = size - 1;
+    memcpy(out, path, n);
+    out[n] = '\0';
+}
+
+const char *folder_write_problem(const char *dir)
+{
+    static char text[FILE_PATH_MAX + 96];
+    if (path_is_root(dir))
+        return "The top level (/) holds only the volumes. Open one of them, like /tmp "
+               "or /disk, to put files there.";
+    struct fs_info fs;
+    int err = fs_info(dir, &fs);
+    if (err < 0) {
+        snprintf(text, sizeof text, "%s can't be reached: %s.", dir, error_name(err));
+        return text;
+    }
+    if (fs.read_only) {
+        char volume[FILE_PATH_MAX];
+        volume_of(dir, volume, sizeof volume);
+        snprintf(text, sizeof text, "%s is read-only: nothing in it can be created, "
+                 "changed or deleted.", volume);
+        return text;
+    }
+    return NULL;
+}
+
+const char *paste_problem(const char *source, const char *dir, bool cut, char *buffer,
+                          size_t size)
+{
+    struct file_info info;
+    int err = file_stat(source, &info);
+    if (err < 0) {
+        snprintf(buffer, size, "%s can't be pasted: %s.", source, error_name(err));
+        return buffer;
+    }
+    const char *problem = folder_write_problem(dir);
+    if (problem != NULL) {
+        strlcpy(buffer, problem, size);
+        return buffer;
+    }
+    if (info.type == FILE_TYPE_DIR && path_is_within(dir, source)) {
+        snprintf(buffer, size, "The folder %s can't be pasted into itself.", source);
+        return buffer;
+    }
+    if (cut) {
+        if (path_is_root(source) || path_is_top_level(source)) {
+            snprintf(buffer, size, "%s is a volume: it can't be moved.", source);
+            return buffer;
+        }
+        char parent[FILE_PATH_MAX];
+        path_parent(source, parent);
+        if (strcmp(parent, dir) == 0) {
+            snprintf(buffer, size, "%s is already in this folder.", path_name(source));
+            return buffer;
+        }
+        struct fs_info fs;
+        if (fs_info(parent, &fs) == 0 && fs.read_only) {
+            snprintf(buffer, size, "%s is on a read-only volume: it can be copied, but "
+                     "not moved.", source);
+            return buffer;
+        }
+    }
+    return NULL;
+}
+
+int free_destination(const char *dir, const char *name, bool is_folder, bool same_folder,
+                     char *out)
+{
+    /* "report.txt" -> base "report", extension ".txt"; folders keep
+     * their whole name as the base ("my.photos" stays one word). */
+    size_t n = strlen(name);
+    size_t base_length = n;
+    if (!is_folder) {
+        const char *ext = name_extension(name);
+        if (ext[0] != '\0')
+            base_length = (size_t)(ext - name) - 1;
+    }
+    char candidate[FILE_NAME_MAX];
+    for (int attempt = 0; attempt < 1000; attempt++) {
+        int number = attempt + 1;          /* 1 = no number */
+        const char *copy = same_folder ? " - Copy" : "";
+        size_t length;
+        if (attempt == 0 && !same_folder)
+            length = snprintf(candidate, sizeof candidate, "%s", name);
+        else if (number == 1)
+            length = snprintf(candidate, sizeof candidate, "%.*s%s%s", (int)base_length, name,
+                              copy, name + base_length);
+        else
+            length = snprintf(candidate, sizeof candidate, "%.*s%s (%d)%s", (int)base_length,
+                              name, copy, number, name + base_length);
+        if (length >= sizeof candidate)
+            return -ENAMETOOLONG;
+        int err = path_join(dir, candidate, out);
+        if (err < 0)
+            return err;
+        struct file_info info;
+        err = file_stat(out, &info);
+        if (err == -ENOENT)
+            return 0;
+        if (err < 0)
+            return err;
+    }
+    return -EEXIST;
+}

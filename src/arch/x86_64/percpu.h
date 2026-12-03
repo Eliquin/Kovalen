@@ -93,6 +93,13 @@ struct cpu {
     volatile uint64_t  timer_ticks;     /* local timer interrupts              */
     volatile uint64_t  ipis_received;   /* inter-processor interrupts          */
     volatile uint64_t  shootdowns;      /* TLB invalidation requests served    */
+    /* Scheduler ticks charged on this CPU since it began scheduling: one
+     * per sched_local_tick(), whatever ran (its idle thread included).
+     * The denominator of "how busy was it" (SYS_CPU_STATS): counting the
+     * SAME interrupts as the idle thread's cpu_ticks makes the ratio exact,
+     * even if this CPU's timer runs a little fast or slow, or a virtual
+     * CPU loses ticks while its host thread is descheduled. */
+    volatile uint64_t  ticks_charged;
 
     /* Its own segment tables (gdt.c): the TSS holds this CPU's kernel stack
      * for interrupts from user mode and its emergency stacks, and every

@@ -1,0 +1,231 @@
+/*
+ * path.c - paths and names as text, for the file explorer.
+ *
+ * Nothing here calls the kernel: these are pure string functions, so the
+ * self-test can check them exhaustively and the rest of the program can
+ * trust them. They matter more than they look: the explorer deletes
+ * folders recursively, and a path that is cut off or wrongly joined
+ * names a DIFFERENT folder. So every function either produces the exact
+ * path or fails; none truncates.
+ *
+ * Paths are canonical once they have been through path_resolve:
+ * absolute, single '/' between parts, no "." or "..", no '/' at the end
+ * (except "/" itself). The kernel normalises paths the same way
+ * (vfs_normalize in src/fs/vfs.c), so a canonical path here names the
+ * same file the kernel will use.
+ */
+#include "files.h"
+
+/* -------------------------------------------------------- resolving -- */
+
+int path_resolve(const char *base, const char *input, char *out)
+{
+    if (input == NULL || input[0] == '\0')
+        return -EINVAL;
+    /* Build into a local buffer: `out` may be `input` or `base`. */
+    char result[FILE_PATH_MAX];
+    size_t length = 0;
+    result[0] = '\0';
+
+    /* Start from the base for a relative path. Its parts are added the
+     * same way as the input's, so a messy base is cleaned up too. */
+    const char *sources[2] = { NULL, input };
+    if (input[0] != '/') {
+        if (base == NULL || base[0] != '/')
+            return -EINVAL;
+        sources[0] = base;
+    }
+
+    for (int s = 0; s < 2; s++) {
+        const char *p = sources[s];
+        if (p == NULL)
+            continue;
+        while (*p != '\0') {
+            while (*p == '/')
+                p++;
+            const char *start = p;
+            while (*p != '\0' && *p != '/')
+                p++;
+            size_t n = (size_t)(p - start);
+            if (n == 0 || (n == 1 && start[0] == '.'))
+                continue;                       /* "//" or "/./" */
+            if (n == 2 && start[0] == '.' && start[1] == '.') {
+                /* Back up to the previous '/'. At the root, ".." is the
+                 * root (like everywhere else). */
+                while (length > 0 && result[length - 1] != '/')
+                    length--;
+                if (length > 0)
+                    length--;                   /* the '/' itself */
+                result[length] = '\0';
+                continue;
+            }
+            /* '/' + the part + the final '\0' must fit. */
+            if (length + 1 + n + 1 > FILE_PATH_MAX)
+                return -ENAMETOOLONG;
+            result[length++] = '/';
+            memcpy(result + length, start, n);
+            length += n;
+            result[length] = '\0';
+        }
+    }
+    if (length == 0) {
+        result[0] = '/';
+        result[1] = '\0';
+    }
+    memcpy(out, result, strlen(result) + 1);
+    return 0;
+}
+
+int path_join(const char *dir, const char *name, char *out)
+{
+    if (name[0] == '\0' || strchr(name, '/') != NULL)
+        return -EINVAL;
+    size_t d = strlen(dir), n = strlen(name);
+    bool root = d == 1 && dir[0] == '/';
+    size_t total = (root ? 1 : d + 1) + n;
+    if (total + 1 > FILE_PATH_MAX)
+        return -ENAMETOOLONG;
+    char result[FILE_PATH_MAX];
+    if (root) {
+        result[0] = '/';
+        memcpy(result + 1, name, n + 1);
+    } else {
+        memcpy(result, dir, d);
+        result[d] = '/';
+        memcpy(result + d + 1, name, n + 1);
+    }
+    memcpy(out, result, total + 1);
+    return 0;
+}
+
+void path_parent(const char *path, char *out)
+{
+    char result[FILE_PATH_MAX];
+    strlcpy(result, path, sizeof result);
+    char *slash = strrchr(result, '/');
+    if (slash == NULL || slash == result)
+        strlcpy(result, "/", sizeof result);    /* "/a" or "/" (or garbage) */
+    else
+        *slash = '\0';
+    strlcpy(out, result, FILE_PATH_MAX);
+}
+
+const char *path_name(const char *path)
+{
+    if (path[0] == '/' && path[1] == '\0')
+        return path;
+    const char *slash = strrchr(path, '/');
+    return slash != NULL ? slash + 1 : path;
+}
+
+bool path_is_within(const char *path, const char *ancestor)
+{
+    if (strcmp(ancestor, "/") == 0)
+        return path[0] == '/';
+    size_t n = strlen(ancestor);
+    /* "/a" contains "/a" and "/a/x", but not "/ab". */
+    return strncmp(path, ancestor, n) == 0 && (path[n] == '\0' || path[n] == '/');
+}
+
+bool path_is_root(const char *path)
+{
+    return path[0] == '/' && path[1] == '\0';
+}
+
+bool path_is_top_level(const char *path)
+{
+    return path[0] == '/' && path[1] != '\0' && strchr(path + 1, '/') == NULL;
+}
+
+/* ------------------------------------------------------------ names -- */
+
+const char *name_extension(const char *name)
+{
+    const char *dot = strrchr(name, '.');
+    if (dot == NULL || dot == name || dot[1] == '\0')
+        return "";
+    return dot + 1;
+}
+
+const char *name_problem(const char *name)
+{
+    size_t n = strlen(name);
+    if (n == 0)
+        return "Please type a name.";
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        return "\".\" and \"..\" are reserved names.";
+    if (n >= FILE_NAME_MAX)
+        return "That name is too long (255 bytes at most).";
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c == '/')
+            return "A name can't contain /: it separates the folders of a path.";
+        if (c < 0x20 || c == 0x7F)
+            return "A name can't contain control characters.";
+        if (strchr("\\:*?\"<>|", c) != NULL)
+            return "A name can't contain any of these characters: \\ : * ? \" < > |";
+    }
+    if (name[n - 1] == ' ' || name[n - 1] == '.')
+        return "A name can't end with a space or a dot.";
+    if (name[0] == ' ')
+        return "A name can't start with a space.";
+    return NULL;
+}
+
+static char lower(char c)
+{
+    return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
+}
+
+static bool is_digit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+int name_compare(const char *a, const char *b)
+{
+    const char *p = a, *q = b;
+    while (*p != '\0' && *q != '\0') {
+        if (is_digit(*p) && is_digit(*q)) {
+            /* Two numbers: skip leading zeros, then the longer number is
+             * the bigger one; equal lengths compare digit by digit.
+             * Works for numbers of any length (no overflow). */
+            while (*p == '0' && is_digit(p[1]))
+                p++;
+            while (*q == '0' && is_digit(q[1]))
+                q++;
+            const char *p_end = p, *q_end = q;
+            while (is_digit(*p_end))
+                p_end++;
+            while (is_digit(*q_end))
+                q_end++;
+            size_t pn = (size_t)(p_end - p), qn = (size_t)(q_end - q);
+            if (pn != qn)
+                return pn < qn ? -1 : 1;
+            int c = strncmp(p, q, pn);
+            if (c != 0)
+                return c;
+            p = p_end;
+            q = q_end;
+            continue;
+        }
+        char x = lower(*p), y = lower(*q);
+        if (x != y)
+            return (unsigned char)x < (unsigned char)y ? -1 : 1;
+        p++;
+        q++;
+    }
+    if (*p != *q)
+        return *p == '\0' ? -1 : 1;
+    /* Equal ignoring case and leading zeros: still a fixed order. */
+    return strcmp(a, b);
+}
+
+bool name_starts_with(const char *name, const char *prefix, size_t prefix_length)
+{
+    for (size_t i = 0; i < prefix_length; i++) {
+        if (name[i] == '\0' || lower(name[i]) != lower(prefix[i]))
+            return false;
+    }
+    return true;
+}

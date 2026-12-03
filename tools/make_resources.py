@@ -252,6 +252,76 @@ def pictures(path):
     finish(img, path)
 
 
+def notepad(path):
+    """Notepad: a ruled page with a pencil lying across it."""
+    img = canvas()
+    shape = Image.new("L", img.size, 0)
+    ImageDraw.Draw(shape).rounded_rectangle([s(8), s(5), s(36), s(43)], radius=s(2), fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (255, 255, 255, 255),
+                                                 (234, 238, 244, 255)), shape))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([s(8), s(5), s(36), s(43)], radius=s(2), outline=(150, 160, 175, 255),
+                        width=SS)
+    d.rectangle([s(9), s(6), s(35), s(11)], fill=(90, 150, 230, 255))      # the blue top
+    for i in range(6):
+        y = s(16 + i * 4.5)
+        d.line([s(12), y, s(32), y], fill=(175, 195, 220, 255), width=SS)
+    # The pencil: drawn level on its own canvas, then turned 40 degrees.
+    pencil = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    p = ImageDraw.Draw(pencil)
+    p.rectangle([s(14), s(21), s(36), s(27)], fill=(250, 190, 40, 255))      # the body
+    p.rectangle([s(14), s(24), s(36), s(27)], fill=(225, 160, 25, 255))      # its shade
+    p.rectangle([s(36), s(21), s(40), s(27)], fill=(240, 130, 150, 255))     # the eraser
+    p.polygon([(s(14), s(21)), (s(14), s(27)), (s(7), s(24))], fill=(245, 215, 170, 255))
+    p.polygon([(s(9.3), s(22.8)), (s(9.3), s(25.2)), (s(7), s(24))], fill=(50, 50, 60, 255))
+    pencil = pencil.rotate(40, resample=Image.BICUBIC, center=(s(24), s(24)))
+    img.alpha_composite(pencil, (s(3), s(6)))
+    finish(img, path)
+
+
+def task_manager(path):
+    """Task Manager: a dark monitor showing a busy-processor graph."""
+    img = canvas()
+    shape = Image.new("L", img.size, 0)
+    ImageDraw.Draw(shape).rounded_rectangle([s(4), s(7), s(44), s(35)], radius=s(3), fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (60, 70, 92, 255),
+                                                 (30, 36, 50, 255)), shape))
+    d = ImageDraw.Draw(img)
+    d.rectangle([s(8), s(11), s(40), s(31)], fill=(232, 242, 255, 255))     # the screen
+    for x in (16, 24, 32):
+        d.line([s(x), s(11), s(x), s(31)], fill=(200, 218, 240, 255), width=SS // 2)
+    d.line([s(8), s(21), s(40), s(21)], fill=(200, 218, 240, 255), width=SS // 2)
+    graph = [(8, 27), (12, 25), (16, 26), (20, 18), (24, 22), (28, 15), (32, 19), (36, 14),
+             (40, 16)]
+    d.polygon([(s(x), s(y)) for x, y in graph] + [(s(40), s(31)), (s(8), s(31))],
+              fill=(150, 200, 250, 255))
+    d.line([(s(x), s(y)) for x, y in graph], fill=(20, 110, 220, 255), width=SS * 2,
+           joint="curve")
+    d.polygon([(s(19), s(35)), (s(29), s(35)), (s(31), s(41)), (s(17), s(41))],
+              fill=(90, 98, 115, 255))                                     # the stand
+    d.rounded_rectangle([s(13), s(40), s(35), s(43)], radius=s(1), fill=(70, 78, 95, 255))
+    finish(img, path)
+
+
+def calculator(path):
+    """Calculator: a dark body, a display and a grid of keys."""
+    img = canvas()
+    shape = Image.new("L", img.size, 0)
+    ImageDraw.Draw(shape).rounded_rectangle([s(9), s(4), s(39), s(44)], radius=s(4), fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (78, 86, 104, 255),
+                                                 (40, 45, 58, 255)), shape))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([s(12), s(7), s(36), s(15)], radius=s(1.5), fill=(215, 240, 225, 255))
+    d.line([s(26), s(11), s(33), s(11)], fill=(40, 60, 50, 255), width=SS * 2)
+    for row in range(4):
+        for col in range(3):
+            x, y = 12 + col * 8.5, 18 + row * 6.5
+            last = col == 2 and row == 3
+            fill = (60, 130, 240, 255) if last else (205, 210, 222, 255)
+            d.rounded_rectangle([s(x), s(y), s(x + 6.5), s(y + 4.8)], radius=s(1), fill=fill)
+    finish(img, path)
+
+
 def wallpaper(path, w=960, h=540):
     """Soft glowing shapes on a deep blue-violet gradient."""
     img = Image.new("RGB", (w, h))
@@ -298,6 +368,9 @@ def main():
     info(f"{out}/info.bmp")
     user(f"{out}/user.bmp")
     pictures(f"{out}/pictures.bmp")
+    notepad(f"{out}/notepad.bmp")
+    task_manager(f"{out}/taskmgr.bmp")
+    calculator(f"{out}/calc.bmp")
     wallpaper(f"{out}/wallpaper.bmp")
     print("wrote", out)
 

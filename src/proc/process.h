@@ -138,6 +138,12 @@ struct process {
     struct wait_queue  exit_waiters;
     uint32_t           references;
     bool               handle_released;
+    uint64_t           start_ms;        /* uptime when it was spawned      */
+    /* Who ended it with process_end() (a task manager): that program's
+     * pid, or 0 (it was not ended that way; -1: by the kernel itself).
+     * Lets the session tell "the user ended the desktop from a task
+     * manager" (start it again) from "the user left it" (session.c). */
+    int64_t            ended_by;
 
     /* How to start: filled in by process_spawn for the first jump. */
     uint64_t           start_entry;
@@ -183,6 +189,38 @@ void process_release(struct process *p);
 /* Ask `p` to stop: it exits with EXIT_KILLED as soon as it would return to
  * user mode, even if it's waiting for something. 0 or -ESRCH (finished). */
 int  process_kill(struct process *p);
+
+/*
+ * End ANY program, on behalf of `caller` (a task manager; NULL = the
+ * kernel itself). Unlike process_kill - which the kernel and SYS_KILL use
+ * on a process they already hold, i.e. a child - this looks the program
+ * up by pid, so it is the one place that decides who may end whom:
+ *
+ *   - nobody ends itself this way: a program has exit()       -EINVAL
+ *   - the pid must name a program that is still running
+ *     (unknown, or already finished)                           -ESRCH
+ *   - it is still being started (no thread yet): try again    -EAGAIN
+ *   - the caller's own children: always allowed (as SYS_KILL)
+ *   - any other program: only if the caller is in the
+ *     FOREGROUND, i.e. it is what the person at the keyboard
+ *     is using (the desktop and the programs it started, or
+ *     the program the console runs). A program running unseen
+ *     in the background can't end other people's work.          -EPERM
+ *
+ * LearnOS has one user and every program is that user's, so these rules
+ * are about mistakes, not about security between users. Every process is
+ * a user program (kernel threads are not processes), so the kernel itself
+ * can't be ended this way. Ending the desktop is allowed: the session
+ * starts it again (session/session.c), the same as after a crash.
+ *
+ * The program ends exactly as with process_kill (same path, same
+ * cleanup), with exit code EXIT_KILLED; `ended_by` records the caller.
+ * Returns 0 when the program was told to stop (it finishes a moment
+ * later - wait for it if that matters).
+ */
+int  process_end(struct process *caller, int64_t pid);
+/* `ended_by` of `p` (see struct process): 0 unless process_end ended it. */
+int64_t process_ended_by(struct process *p);
 
 /* Find a live or zombie process by id (new reference: process_put it). */
 struct process *process_find(int64_t pid);
@@ -257,6 +295,13 @@ struct process_info {
 bool process_describe_current(char *out, size_t size);
 
 size_t process_snapshot(struct process_info *out, size_t max);
+/*
+ * For SYS_PROCESS_LIST: up to `max` programs whose pid is greater than
+ * `after_pid`, in increasing pid order. Callers fetch the whole list in
+ * pieces (after_pid = the last pid of the previous piece), so no large
+ * kernel buffer is needed and the lock is held only briefly per piece.
+ */
+size_t process_list(struct process_entry *out, size_t max, int64_t after_pid);
 /* How many programs are running (alive, not yet collected). */
 size_t process_count(void);
 int64_t process_pid(const struct process *p);

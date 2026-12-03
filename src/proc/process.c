@@ -290,7 +290,11 @@ int process_spawn_flags(const char *program, const char *const *argv, size_t arg
         process_discard(p);
         return -EAGAIN;
     }
+    /* Pids are handed out and the process appended to all_processes in
+     * the same critical section, so that list is always sorted by pid -
+     * process_list() relies on it. */
     p->pid = next_pid++;
+    p->start_ms = timer_uptime_ms();
     p->parent = parent;
     if (parent != NULL) {
         list_push_back(&parent->children, &p->sibling_node);
@@ -401,6 +405,50 @@ int process_kill(struct process *p)
     }
     spin_unlock_irqrestore(&process_lock, flags);
     return result;
+}
+
+/* Is `p`, or one of its ancestors, the foreground process? (Below.) */
+static bool in_foreground_locked(const struct process *p);
+
+int process_end(struct process *caller, int64_t pid)
+{
+    /* The order of the checks is part of the contract (process.h):
+     * "yourself" first (it is a mistake whatever the state), then "does it
+     * exist", then "may you". */
+    if (caller != NULL && pid == caller->pid)
+        return -EINVAL;
+    struct process *target = process_find(pid);     /* our own reference */
+    if (target == NULL)
+        return -ESRCH;
+    check_process(target);
+
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    int result = 0;
+    if (target->state != PROCESS_ALIVE)
+        result = -ESRCH;                /* finished, exit code not collected */
+    else if (__atomic_load_n(&target->thread, __ATOMIC_ACQUIRE) == NULL)
+        result = -EAGAIN;               /* process_spawn hasn't set it yet */
+    else if (caller != NULL && target->parent != caller && !in_foreground_locked(caller))
+        result = -EPERM;
+    else if (target->ended_by == 0)
+        target->ended_by = caller != NULL ? caller->pid : -1;   /* the first one counts */
+    spin_unlock_irqrestore(&process_lock, flags);
+
+    /* The same path as every other kill. It can still find the program
+     * finished (it exited in the meantime): then -ESRCH, as above. */
+    if (result == 0)
+        result = process_kill(target);
+    process_put(target);
+    return result;
+}
+
+int64_t process_ended_by(struct process *p)
+{
+    check_process(p);
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    int64_t who = p->ended_by;
+    spin_unlock_irqrestore(&process_lock, flags);
+    return who;
 }
 
 /* ------------------------------------------------------------- ending -- */
@@ -594,6 +642,50 @@ size_t process_snapshot(struct process_info *out, size_t max)
         info->exit_code = p->exit_code;
         info->memory_pages = p->private_pages;
         info->handles = handle_count((struct handle_table *)&p->handles);
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return count;
+}
+
+size_t process_list(struct process_entry *out, size_t max, int64_t after_pid)
+{
+    size_t count = 0;
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    list_for_each(node, &all_processes) {
+        if (count == max)
+            break;
+        const struct process *p = list_entry(node, struct process, all_node);
+        if (p->pid <= after_pid || !visible(p))
+            continue;
+        struct process_entry *e = &out[count++];
+        memset(e, 0, sizeof *e);        /* no stale kernel bytes reach a program */
+        e->pid = p->pid;
+        e->parent_pid = p->parent ? p->parent->pid : 0;
+        strlcpy(e->name, p->name, sizeof e->name);
+        bool alive = p->state == PROCESS_ALIVE;
+        e->state = alive ? PROCESS_ENTRY_RUNNING : PROCESS_ENTRY_FINISHED;
+        e->exit_code = alive ? 0 : p->exit_code;
+        /* Read without the memory mutex (we can't sleep under a spinlock):
+         * a word-sized value, at worst a moment old - fine for statistics. */
+        e->memory_bytes = (uint64_t)__atomic_load_n(&p->private_pages, __ATOMIC_RELAXED)
+                          * PAGE_SIZE;
+        e->handles = (uint32_t)handle_count((struct handle_table *)&p->handles);
+        /*
+         * CPU time: the ticks charged to its thread. The thread descriptor
+         * stays valid while the process is in all_processes - the process
+         * holds the thread's handle until free_process(), which runs only
+         * after the process has left the list (under this lock). So even a
+         * finished program still reports the CPU time it used. The pointer
+         * itself is NULL for a moment during process_spawn.
+         * LearnOS runs exactly one thread per program.
+         */
+        const struct thread *t = __atomic_load_n(&p->thread, __ATOMIC_ACQUIRE);
+        e->threads = alive && t != NULL ? 1 : 0;
+        e->cpu_time_ms = t != NULL
+            ? timer_ticks_to_ms(__atomic_load_n(&t->cpu_ticks, __ATOMIC_RELAXED)) : 0;
+        e->start_ms = p->start_ms;
+        e->flags = (p->system_program ? PROCESS_ENTRY_SYSTEM : 0) |
+                   (in_foreground_locked(p) ? PROCESS_ENTRY_FOREGROUND : 0);
     }
     spin_unlock_irqrestore(&process_lock, flags);
     return count;

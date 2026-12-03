@@ -20,6 +20,14 @@
 #include "abi/exceptions.h"
 
 const struct app apps[] = {
+    { "files", "Files", "Browse, copy, move, rename and delete files and folders",
+      "folder", NULL, true, NULL },
+    { "notepad", "Notepad", "Write and edit plain text files",
+      "notepad", NULL, true, NULL },
+    { "calc", "Calculator", "Add, subtract, multiply and divide, with memory and history",
+      "calc", NULL, false, NULL },
+    { "taskmgr", "Task Manager", "See what is running and how busy each processor is; end a program",
+      "taskmgr", NULL, false, NULL },
     { "imgview", "Image Viewer", "Look at pictures: zoom, move around, see the next one",
       "image", NULL, true, NULL },
     { "gfxdemo", "Graphics Demo", "Shapes, text and animation drawn by the gfx library",

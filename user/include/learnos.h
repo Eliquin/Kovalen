@@ -228,6 +228,21 @@ static inline int power(unsigned action)
 /* Memory, uptime, programs and log problems (struct system_info). */
 static inline int system_info(struct system_info *out)
 { return (int)syscall1(SYS_SYSTEM_INFO, out); }
+/* Every program, running or finished-but-uncollected, in pid order: up
+ * to `max` entries (a PROCESS_LIST_MAX array always gets them all).
+ * Returns how many were written. */
+static inline long process_list(struct process_entry *out, size_t max)
+{ return syscall2(SYS_PROCESS_LIST, out, max); }
+/* Each processor's cumulative tick counters (struct cpu_stats); returns
+ * how many processors were written. Busy % comes from two samples. */
+static inline long cpu_stats(struct cpu_stats *out, size_t max)
+{ return syscall2(SYS_CPU_STATS, out, max); }
+/* End any program but yourself (a task manager's "End task"): your own
+ * children always; others only while you are in the foreground. 0, or
+ * -ESRCH (no such program, or it already ended), -EINVAL (yourself),
+ * -EPERM, -EAGAIN (still starting). It finishes a moment later. */
+static inline int process_end(int64_t pid)
+{ return (int)syscall1(SYS_PROCESS_END, pid); }
 
 /* ---------------------------------------------------------------------------
  * Output and input (stdio.c)

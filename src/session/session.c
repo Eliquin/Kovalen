@@ -88,9 +88,35 @@ enum session_end session_run(const char *const *argv, size_t argc, const char *c
             return SESSION_CANT_START;
         }
         klog_info("Session: %s started (process %ld%s)", argv[0], process_pid(p),
-                  attempt > 1 ? ", restarted after a crash" : "");
+                  attempt > 1 ? ", restarted" : "");
 
+        /* jobs_wait_foreground gives our reference back, so keep one of
+         * our own to ask afterwards HOW it was ended. */
+        struct process *watched = process_find(process_pid(p));
         int code = jobs_wait_foreground(p);
+        int64_t ended_by = watched != NULL ? process_ended_by(watched) : 0;
+        if (watched != NULL)
+            process_put(watched);
+
+        /*
+         * Ended from a task manager (SYS_PROCESS_END): the person wanted
+         * THIS desktop gone - typically because it stopped responding -
+         * not to leave the graphical session. So it is started again,
+         * like after a crash, and counted like one: something that ends
+         * the desktop over and over is not left to loop forever.
+         * (Ctrl+C, the other way to get EXIT_KILLED, still means "leave".)
+         */
+        if (code == EXIT_KILLED && ended_by != 0) {
+            klog_info("Session: %s was ended by process %ld; starting it again",
+                      argv[0], ended_by);
+            if (too_many_crashes(crash_times, &crash_count, timer_uptime_ms())) {
+                klog_fail("Session: %s ended %d times within %d seconds; not restarting it",
+                          argv[0], crash_count, SESSION_CRASH_WINDOW_MS / 1000);
+                return SESSION_GAVE_UP;
+            }
+            thread_sleep_ms(RESTART_DELAY_MS);
+            continue;
+        }
         if (code == 0 || code == EXIT_KILLED) {
             klog_info("Session: %s closed (%s)", argv[0],
                       code == 0 ? "by the user" : "stopped with Ctrl+C");

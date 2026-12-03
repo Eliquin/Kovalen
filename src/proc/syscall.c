@@ -38,6 +38,7 @@
 #include "lib/errno.h"
 #include "mm/kheap.h"
 #include "mm/pmm.h"
+#include "arch/x86_64/percpu.h"
 #include "lib/panic.h"
 
 typedef int64_t (*syscall_function)(uint64_t a1, uint64_t a2, uint64_t a3,
@@ -272,6 +273,102 @@ static int64_t sys_kill(uint64_t pid, uint64_t a2, uint64_t a3, uint64_t a4, uin
     int result = process_kill(child);
     process_put(child);
     return result;
+}
+
+/* ------------------------------------------------------- task manager -- */
+
+/*
+ * SYS_PROCESS_LIST: every program, in pid order, into the caller's array.
+ * Fetched in small pieces through a buffer on the kernel stack (process
+ * _list), each piece copied out before the next is taken: the process
+ * lock is never held while touching user memory (a copy may fault), and
+ * no large allocation can fail. Programs that start or end between two
+ * pieces are seen or missed like in any snapshot; none is listed twice,
+ * because each piece starts after the last pid of the one before.
+ */
+#define PROCESS_LIST_PIECE 8            /* 8 x 128 bytes on the stack */
+
+static int64_t sys_process_list(uint64_t out, uint64_t max, uint64_t a3, uint64_t a4,
+                                uint64_t a5)
+{
+    (void)a3; (void)a4; (void)a5;
+    STATIC_ASSERT(PROCESS_LIST_MAX >= PROCESS_MAX_TOTAL,
+                  "a PROCESS_LIST_MAX buffer must hold every process");
+    if (max == 0)
+        return -EINVAL;
+    if (max > PROCESS_LIST_MAX)
+        max = PROCESS_LIST_MAX;         /* never more exist: no overflow below */
+    if (!user_range_ok(out, max * sizeof(struct process_entry)))
+        return -EFAULT;
+
+    struct process_entry piece[PROCESS_LIST_PIECE];
+    size_t written = 0;
+    int64_t after_pid = 0;
+    while (written < max) {
+        size_t want = max - written < PROCESS_LIST_PIECE ? max - written : PROCESS_LIST_PIECE;
+        size_t got = process_list(piece, want, after_pid);
+        if (got == 0)
+            break;
+        if (copy_to_user((struct process_entry *)out + written, piece,
+                         got * sizeof piece[0]) < 0)
+            return -EFAULT;
+        written += got;
+        after_pid = piece[got - 1].pid;
+        if (got < want)
+            break;                      /* that was the end of the list */
+    }
+    return (int64_t)written;
+}
+
+/* SYS_CPU_STATS: the cumulative tick counters of every processor. */
+static int64_t sys_cpu_stats(uint64_t out, uint64_t max, uint64_t a3, uint64_t a4,
+                             uint64_t a5)
+{
+    (void)a3; (void)a4; (void)a5;
+    STATIC_ASSERT(CPU_STATS_MAX == MAX_CPUS, "CPU_STATS_MAX must match MAX_CPUS");
+    if (max == 0)
+        return -EINVAL;
+    if (max > CPU_STATS_MAX)
+        max = CPU_STATS_MAX;
+    if (!user_range_ok(out, max * sizeof(struct cpu_stats)))
+        return -EFAULT;
+    /* Up to 64 descriptions do not belong on a 16 KiB kernel stack. */
+    struct cpu_sched_info *info = kmalloc(max * sizeof *info);
+    if (info == NULL)
+        return -ENOMEM;
+    size_t count = sched_cpu_snapshot(info, max);
+    int64_t result = (int64_t)count;
+    for (size_t i = 0; i < count; i++) {
+        struct cpu_stats s = {
+            .index = info[i].index,
+            .apic_id = info[i].apic_id,
+            .total_ticks = info[i].total_ticks,
+            .idle_ticks = info[i].idle_ticks,
+            .online_ms = info[i].online_ms,
+            .ticks_per_second = TIMER_HZ,
+        };
+        if (copy_to_user((struct cpu_stats *)out + i, &s, sizeof s) < 0) {
+            result = -EFAULT;
+            break;
+        }
+    }
+    kfree(info);
+    return result;
+}
+
+/*
+ * SYS_PROCESS_END: end any program (a task manager's "End task"). The
+ * rules - not yourself, it must still run, others' programs only from the
+ * foreground - live in process_end() (process.h), so the kernel tests
+ * check exactly what programs get. A process id is a plain number: there
+ * is no pointer to validate, and every value (negative, 0, huge) is just a
+ * pid that doesn't exist.
+ */
+static int64_t sys_process_end(uint64_t pid, uint64_t a2, uint64_t a3, uint64_t a4,
+                               uint64_t a5)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    return process_end(self(), (int64_t)pid);
 }
 
 /* --------------------------------------------------------------- memory -- */
@@ -533,6 +630,9 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_HANDLE_WAIT]     = sys_handle_wait,
     [SYS_POWER]           = sys_power,
     [SYS_SYSTEM_INFO]     = sys_system_info,
+    [SYS_PROCESS_LIST]    = sys_process_list,
+    [SYS_CPU_STATS]       = sys_cpu_stats,
+    [SYS_PROCESS_END]     = sys_process_end,
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

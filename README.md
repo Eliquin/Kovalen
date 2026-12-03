@@ -62,6 +62,14 @@ understand all of it.
   `hello`, `greet`, `crashme` (17 ways to crash), `spin`, `inputtest` (shows
   every keyboard and mouse event), `gfxdemo` and `imgview` (graphical, in
   windows), the `desktop` itself, and test programs
+- **Desktop apps**, each with a built-in self-test (`<app> --selftest`):
+  **Files** (a Windows-style explorer: places, details view, sort, cut /
+  copy / paste / rename / delete with progress and Esc to cancel),
+  **Notepad** (undo, selection, Unix and Windows line endings kept as they
+  were, a save that can't lose the old file), **Calculator** (Windows 11
+  style: memory, history, exact decimal display), **Task Manager**
+  (Windows 11 style: processes with CPU and memory, end task, a live
+  graph per processor)
 - **Files on a real disk**: a PCI bus scan, a SATA (AHCI) driver using DMA
   and interrupts, a write-back block cache, MBR/GPT partitions, and a
   **FAT32** filesystem with long names - the disk can be read by Windows
@@ -241,11 +249,15 @@ Read the files in the order the computer runs them:
 | 59 | `user/programs/desktop/taskbar.c`, `startmenu.c`, `ui.c` | A shell's look: glass, the Start menu, thumbnails, a calendar |
 | 60 | `src/arch/x86_64/percpu.h`, `lapic.c`, `smp.h`, `smp.c`, `ap_entry.asm` | **Several processors:** each CPU's own data, starting the others, messages between CPUs, TLB shootdowns |
 | 61 | `src/sched/sched.c` (top), `src/sync/spinlock.c` | One run queue for all CPUs: the lock handed across the switch; spinlocks that wait safely |
-| 60 | `user/programs/imgview.c`, `gfxdemo.c`, `wmtest.c` | Programs in windows; testing a server by breaking its rules |
-| 61 | `src/session/session.h`, `session.c` | **The session:** desktop or console, and who owns the screen and the keyboard |
-| 62 | `src/lib/elf_symbols.c`, `src/lib/crash_report.c`, `src/arch/x86_64/idt.c` | Crash reports that explain themselves: function names, addresses in words |
-| 63 | `src/mm/mem_stats.h`, `mem_stats.c`, `src/lib/klog.c` | What "how much RAM" means (five different answers); peaks; a log that survives a crash |
-| 64 | `tests/hw-matrix.sh` | Testing the whole boot on many machines, and the missing-device paths |
+| 62 | `user/programs/imgview.c`, `gfxdemo.c`, `wmtest.c` | Programs in windows; testing a server by breaking its rules |
+| 63 | `src/session/session.h`, `session.c` | **The session:** desktop or console, and who owns the screen and the keyboard |
+| 64 | `src/lib/elf_symbols.c`, `src/lib/crash_report.c`, `src/arch/x86_64/idt.c` | Crash reports that explain themselves: function names, addresses in words |
+| 65 | `src/mm/mem_stats.h`, `mem_stats.c`, `src/lib/klog.c` | What "how much RAM" means (five different answers); peaks; a log that survives a crash |
+| 66 | `tests/hw-matrix.sh` | Testing the whole boot on many machines, and the missing-device paths |
+| 67 | `user/programs/notepad/notepad.h`, `buffer.c`, `fileio.c` | **Notepad:** a gap buffer, undo that groups typing, saving without ever losing the old file |
+| 68 | `user/programs/files/files.h`, `fileops.c`, `view.c` | **Files:** an explorer; copying folders safely, with progress and cancel |
+| 69 | `src/proc/process.c` (`process_list`, `process_end`), `user/programs/taskmgr/model.c` | **Task Manager:** what the kernel tells about its processes and CPUs; turning counters into percentages |
+| 70 | `user/programs/calc/engine.c`, `number.c` | **Calculator:** why 0.1 + 0.2 shows 0.3; printing and reading floating-point numbers exactly |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -291,8 +303,13 @@ program running in the foreground. If a program that took over the keyboard
 ever hangs, **Ctrl+Alt+Backspace** takes the keyboard back (then Ctrl+C).
 
 **The desktop** starts by itself after the boot. Double-click an icon or use the Start
-button (or the Windows key) to start the Image Viewer or the Graphics
-Demo; in the Start menu just type to search. Windows move by their title
+button (or the Windows key) to start Files, Notepad, the Calculator, the
+Task Manager, the Image Viewer or the Graphics Demo; in the Start menu
+just type to search. In Files, double-click a text file to open it in
+Notepad, a picture to open it in the Image Viewer. Files can be changed in
+`/tmp` (kept in memory until shutdown) and on `/disk` (the FAT32 disk, if
+the VM has one); `/bin` and `/res` are read-only. In the Task Manager, any
+program can be ended - the desktop too: it starts again by itself. Windows move by their title
 bar and resize from any edge; drag one to the top of the screen to
 maximize it, to the left or right edge to fill that half. Alt+Tab
 switches, Win+D shows the desktop, Win+R opens Run (try `imgview /res`).

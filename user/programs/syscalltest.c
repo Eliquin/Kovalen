@@ -342,9 +342,113 @@ static void test_system_info(void)
     EXPECT(system_info((struct system_info *)0x400000), -EFAULT);   /* read-only code */
 }
 
+/*
+ * The task manager's calls: SYS_PROCESS_LIST, SYS_CPU_STATS and
+ * SYS_PROCESS_END. Plausible contents, then every bad argument. Ending a
+ * program that is NOT our child needs the foreground, which this test
+ * doesn't have: the kernel test (src/proc/taskman_test.c) covers that,
+ * through `syscalltest end PID` below.
+ */
+static void test_task_manager(void)
+{
+    static struct process_entry list[PROCESS_LIST_MAX];
+    long count = process_list(list, PROCESS_LIST_MAX);
+    EXPECT(count >= 1, 1);
+    bool found_self = false;
+    for (long i = 0; i < count; i++) {
+        if (i > 0)
+            EXPECT(list[i].pid > list[i - 1].pid, 1);     /* pid order, no repeats */
+        EXPECT(list[i].reserved, 0);
+        EXPECT(strnlen(list[i].name, sizeof list[i].name) < sizeof list[i].name, 1);
+        if (list[i].pid != getpid())
+            continue;
+        found_self = true;
+        EXPECT(strcmp(list[i].name, "syscalltest"), 0);
+        EXPECT(list[i].state, PROCESS_ENTRY_RUNNING);
+        EXPECT(list[i].threads, 1);
+        EXPECT(list[i].memory_bytes > 0, 1);            /* at least our stack */
+        EXPECT(list[i].start_ms <= uptime_ms(), 1);
+        EXPECT((list[i].flags & PROCESS_ENTRY_SYSTEM) != 0, 1);    /* from /bin */
+    }
+    EXPECT(found_self, 1);
+    /* A smaller buffer gets exactly that many; a huge `max` is capped. */
+    EXPECT(process_list(list, 1), 1);
+    EXPECT(process_list(list, (size_t)-1) >= 1, 1);
+    EXPECT(process_list(list, 0), -EINVAL);
+    EXPECT(process_list(NULL, 4), -EFAULT);
+    EXPECT(process_list((struct process_entry *)KERNEL_ADDRESS, 4), -EFAULT);
+    EXPECT(process_list((struct process_entry *)UNMAPPED, 4), -EFAULT);
+    EXPECT(process_list((struct process_entry *)NONCANONICAL, 4), -EFAULT);
+    EXPECT(process_list((struct process_entry *)0x400000, 4), -EFAULT);  /* read-only */
+
+    static struct cpu_stats cpus[CPU_STATS_MAX];
+    long cpu_count = cpu_stats(cpus, CPU_STATS_MAX);
+    EXPECT(cpu_count >= 1, 1);
+    for (long i = 0; i < cpu_count; i++) {
+        EXPECT(cpus[i].idle_ticks <= cpus[i].total_ticks, 1);
+        EXPECT(cpus[i].ticks_per_second, 1000);
+        EXPECT(cpus[i].reserved, 0);
+    }
+    EXPECT(cpus[0].index, 0);
+    EXPECT(cpu_stats(cpus, 1), 1);
+    EXPECT(cpu_stats(cpus, (size_t)-1), cpu_count);
+    EXPECT(cpu_stats(cpus, 0), -EINVAL);
+    EXPECT(cpu_stats((struct cpu_stats *)KERNEL_ADDRESS, 4), -EFAULT);
+    EXPECT(cpu_stats((struct cpu_stats *)UNMAPPED, 4), -EFAULT);
+    EXPECT(cpu_stats((struct cpu_stats *)0x400000, 4), -EFAULT);
+
+    /* Ending: not ourselves, not what doesn't exist. */
+    EXPECT(process_end(getpid()), -EINVAL);
+    EXPECT(process_end(999999), -ESRCH);
+    EXPECT(process_end(0), -ESRCH);
+    EXPECT(process_end(-5), -ESRCH);
+    /* Our own child, even from the background. */
+    const char *spin_argv[] = { "spin", "sleep" };
+    int64_t pid = spawn("spin", spin_argv, 2);
+    EXPECT(pid > 0, 1);
+    EXPECT(process_end(pid), 0);
+    /* Wait until it has finished but is not yet collected: it is listed
+     * as FINISHED, killed - and can't be ended again ("already ended"). */
+    bool finished = false;
+    for (int i = 0; i < 500 && !finished; i++) {
+        long n = process_list(list, PROCESS_LIST_MAX);
+        for (long j = 0; j < n; j++)
+            if (list[j].pid == pid && list[j].state == PROCESS_ENTRY_FINISHED) {
+                finished = true;
+                EXPECT(list[j].exit_code, EXIT_KILLED);
+                EXPECT(list[j].threads, 0);
+            }
+        if (!finished)
+            sleep_ms(2);
+    }
+    EXPECT(finished, 1);
+    EXPECT(process_end(pid), -ESRCH);
+    int code = 0;
+    EXPECT(wait_child(pid, &code), pid);
+    EXPECT(code, EXIT_KILLED);
+    EXPECT(process_end(pid), -ESRCH);               /* collected: gone */
+}
+
 int main(int argc, char **argv)
 {
-    (void)argc; (void)argv;
+    /* `syscalltest end PID`: end that program with SYS_PROCESS_END and
+     * report the result as the exit code (0, or the error number). The
+     * kernel test starts this in and out of the foreground. */
+    if (argc == 3 && strcmp(argv[1], "end") == 0) {
+        int64_t pid;
+        if (!parse_int(argv[2], &pid))
+            return 255;
+        int result = process_end(pid);
+        return result < 0 ? -result : 0;
+    }
+    /* `syscalltest taskman`: only the task manager's calls (the kernel's
+     * task manager tests run this; the full run covers everything). */
+    if (argc == 2 && strcmp(argv[1], "taskman") == 0) {
+        test_task_manager();
+        printf("syscalltest taskman: %s (%d failures)\n", failures ? "FAILED" : "passed",
+               failures);
+        return failures;
+    }
     test_basic();
     test_console();
     test_processes();
@@ -352,6 +456,7 @@ int main(int argc, char **argv)
     test_shared_memory();
     test_handle_wait();
     test_system_info();
+    test_task_manager();
     printf("syscalltest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures;
 }

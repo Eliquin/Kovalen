@@ -233,8 +233,17 @@ monolithic - see the kernel-types discussion in the project history.)
 - [ ] Widget toolkit: buttons, labels, text boxes, lists, scrollbars, menus
       (the desktop has its own small set in `desktop/ui.c`; programs need
       a shared one)
-- [ ] **File manager**: browse folders, create/rename/delete files and folders
-- [ ] Text editor (so files can be created and edited)
+- [x] **File manager** (`files`): browse folders, create/rename/delete files
+      and folders, cut/copy/paste with progress and cancel
+- [x] Text editor (`notepad`): undo/redo, selection, safe save, line endings
+      and UTF-8 kept as they were
+- [x] Calculator (`calc`), Windows 11 style: memory, history, exact decimals
+- [x] Task Manager (`taskmgr`), Windows 11 style: processes, CPU and memory
+      use, per-CPU graphs, end task (system calls `process_list`,
+      `cpu_stats`, `process_end`)
+- [ ] A system clipboard shared by all programs (today each app has its own)
+- [ ] Settings: one standard format and API for every program's settings
+      (text files under `/config`, defaults in `/res/defaults`)
 - [ ] Terminal window (the shell, inside the desktop)
 
 ---

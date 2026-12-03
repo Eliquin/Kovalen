@@ -41,7 +41,9 @@ struct gfx_rect work_area(void)
 #define ICON_MARGIN   8
 
 /* The catalog entries shown on the desktop. */
-static const int desktop_apps[] = { 0, 1, 2, 4 };
+/* Files, Notepad, Calculator, Image Viewer, Pictures, About - indexes
+ * into apps[] (apps.c), so keep the two in step when the catalog changes. */
+static const int desktop_apps[] = { 0, 1, 2, 4, 6, 8 };
 #define DESKTOP_ICON_COUNT ((int)(sizeof desktop_apps / sizeof desktop_apps[0]))
 
 static int icon_selected = -1, icon_hover = -1;

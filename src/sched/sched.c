@@ -520,6 +520,13 @@ void sched_local_tick(void)
     if (t == NULL)
         return;                         /* this CPU isn't scheduling yet */
 
+    /* The CPU's total first, then the thread's: someone reading the idle
+     * thread's count and THEN the total (sched_cpu_snapshot) never sees
+     * more idle ticks than total ones. x86 keeps stores in program order
+     * as seen by other CPUs; the compiler barrier keeps the compiler from
+     * swapping them. */
+    c->ticks_charged++;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     t->cpu_ticks++;
     bool waiting = __atomic_load_n(&ready_count, __ATOMIC_RELAXED) > 0;
     if (t == c->idle) {
@@ -1141,6 +1148,11 @@ size_t sched_cpu_snapshot(struct cpu_sched_info *out, size_t max)
         uint64_t total = now - c->online_since;
         uint64_t idle = c->idle->cpu_ticks;
         info->busy_percent = total > idle ? (total - idle) * 100 / total : 0;
+        /* The cumulative counters for SYS_CPU_STATS: idle FIRST, then the
+         * total (see sched_local_tick), so idle <= total in every sample. */
+        info->idle_ticks = __atomic_load_n(&c->idle->cpu_ticks, __ATOMIC_ACQUIRE);
+        info->total_ticks = __atomic_load_n(&c->ticks_charged, __ATOMIC_ACQUIRE);
+        info->online_ms = timer_ticks_to_ms(c->online_since);
         info->timer_ticks = c->timer_ticks;
         info->ipis = c->ipis_received;
         info->shootdowns = c->shootdowns;

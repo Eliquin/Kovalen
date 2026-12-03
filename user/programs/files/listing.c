@@ -1,0 +1,318 @@
+/*
+ * listing.c - a folder's contents in memory: reading, sorting, and the
+ * text the details view shows for each entry.
+ *
+ * READING
+ * The kernel hands out a folder one entry per dir_read call. We keep
+ * them all: the explorer needs to sort, count and scroll through them,
+ * which needs random access. Memory is two growing blocks (the items and
+ * all the names one after the other), doubled when full - so reading n
+ * entries costs O(n) time and O(log n) allocations. If memory runs out,
+ * listing_load fails cleanly with -ENOMEM and the caller keeps showing
+ * the folder it had.
+ *
+ * SORTING
+ * Heapsort: O(n log n) in the worst case (no quicksort-style bad cases
+ * an unlucky folder could trigger) and in place, so sorting can never
+ * fail for lack of memory. It isn't "stable", but it doesn't need to be:
+ * the comparison always ends with the name, and names are unique within
+ * a folder, so there are never two equal items.
+ */
+#include "files.h"
+#include "lib/time.h"
+
+/* ---------------------------------------------------------- reading -- */
+
+void listing_free(struct listing *l)
+{
+    free(l->items);
+    free(l->names);
+    memset(l, 0, sizeof *l);
+}
+
+/* Extensions shown as text (they open in Notepad either way; this just
+ * gives them the "Text document" type and the right icon). */
+static bool is_text_extension(const char *ext)
+{
+    static const char *const text[] = {
+        "txt", "md", "c", "h", "asm", "s", "cfg", "conf", "ini", "log", "csv",
+        "json", "xml", "html", "htm", "sh", "py", "mk", "ld",
+    };
+    for (size_t i = 0; i < sizeof text / sizeof text[0]; i++) {
+        const char *a = ext, *b = text[i];
+        while (*a != '\0' && *b != '\0' && (*a | 0x20) == *b) {
+            a++;
+            b++;
+        }
+        if (*a == '\0' && *b == '\0')
+            return true;
+    }
+    return false;
+}
+
+static enum item_kind kind_of(const char *folder, const struct file_entry *e)
+{
+    if (e->type == FILE_TYPE_DIR)
+        return KIND_FOLDER;
+    /* Everything in /bin is a program the kernel can start by name. */
+    if (strcmp(folder, "/bin") == 0)
+        return KIND_PROGRAM;
+    const char *ext = name_extension(e->name);
+    if ((ext[0] | 0x20) == 'b' && (ext[1] | 0x20) == 'm' && (ext[2] | 0x20) == 'p' &&
+        ext[3] == '\0')
+        return KIND_IMAGE;
+    return is_text_extension(ext) ? KIND_TEXT : KIND_FILE;
+}
+
+/* Make room for one more item and `name_bytes` more name bytes. */
+static bool grow(struct listing *l, size_t name_bytes)
+{
+    if (l->count == l->capacity) {
+        size_t capacity = l->capacity == 0 ? 64 : l->capacity * 2;
+        struct item *items = realloc(l->items, capacity * sizeof *items);
+        if (items == NULL)
+            return false;
+        l->items = items;
+        l->capacity = capacity;
+    }
+    if (l->names_used + name_bytes > l->names_capacity) {
+        size_t capacity = l->names_capacity == 0 ? 4096 : l->names_capacity;
+        while (capacity < l->names_used + name_bytes)
+            capacity *= 2;
+        /* Offsets are 32-bit: 4 GB of names is far beyond any folder. */
+        if (capacity > UINT32_MAX)
+            return false;
+        char *names = realloc(l->names, capacity);
+        if (names == NULL)
+            return false;
+        l->names = names;
+        l->names_capacity = capacity;
+    }
+    return true;
+}
+
+int listing_load(struct listing *out, const char *path)
+{
+    memset(out, 0, sizeof *out);
+    if (strlen(path) >= sizeof out->path)
+        return -ENAMETOOLONG;
+    strlcpy(out->path, path, sizeof out->path);
+    int dir = file_open(path, FILE_READ | FILE_DIRECTORY);
+    if (dir < 0)
+        return dir;
+
+    /* One entry buffer, reused (it is 280 bytes). */
+    struct file_entry entry;
+    int r;
+    while ((r = dir_read(dir, &entry)) == 1) {
+        /* The kernel guarantees a terminated name; don't rely on it. */
+        entry.name[FILE_NAME_MAX - 1] = '\0';
+        size_t n = strlen(entry.name);
+        if (n == 0)
+            continue;
+        if (!grow(out, n + 1)) {
+            r = -ENOMEM;
+            break;
+        }
+        struct item *it = &out->items[out->count++];
+        memset(it, 0, sizeof *it);
+        it->name = (uint32_t)out->names_used;
+        it->name_length = (uint16_t)n;
+        memcpy(out->names + out->names_used, entry.name, n + 1);
+        out->names_used += n + 1;
+        it->kind = (uint8_t)kind_of(path, &entry);
+        it->attributes = entry.attributes;
+        it->modified = entry.modified;
+        if (it->kind == KIND_FOLDER) {
+            out->folders++;
+        } else {
+            it->size = entry.size;
+            out->files++;
+            out->bytes += entry.size;
+        }
+    }
+    handle_close(dir);
+    if (r < 0) {
+        listing_free(out);
+        return r;
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------------- sorting -- */
+
+/* Compare two extensions, ignoring ASCII case. */
+static int extension_compare(const char *a, const char *b)
+{
+    for (;; a++, b++) {
+        char x = *a >= 'A' && *a <= 'Z' ? (char)(*a + 32) : *a;
+        char y = *b >= 'A' && *b <= 'Z' ? (char)(*b + 32) : *b;
+        if (x != y)
+            return (unsigned char)x < (unsigned char)y ? -1 : 1;
+        if (x == '\0')
+            return 0;
+    }
+}
+
+struct sort_state {
+    const struct listing *l;
+    enum sort_key         key;
+    bool                  descending;
+};
+
+/* <0: a before b. Folders first whatever the key and direction (as in
+ * Explorer's default views); the key; then the name. */
+static int compare(const struct sort_state *s, const struct item *a, const struct item *b)
+{
+    bool fa = a->kind == KIND_FOLDER, fb = b->kind == KIND_FOLDER;
+    if (fa != fb)
+        return fa ? -1 : 1;
+    int c = 0;
+    switch (s->key) {
+    case SORT_DATE:
+        c = a->modified < b->modified ? -1 : a->modified > b->modified;
+        break;
+    case SORT_SIZE:
+        c = a->size < b->size ? -1 : a->size > b->size;
+        break;
+    case SORT_TYPE:
+        /* The type text follows the kind, then the extension. */
+        c = (int)a->kind - (int)b->kind;
+        if (c == 0)
+            c = extension_compare(name_extension(item_name(s->l, a)),
+                                  name_extension(item_name(s->l, b)));
+        break;
+    case SORT_NAME:
+        break;
+    }
+    if (c == 0)
+        c = name_compare(item_name(s->l, a), item_name(s->l, b));
+    return s->descending ? -c : c;
+}
+
+static void swap(struct item *a, struct item *b)
+{
+    struct item t = *a;
+    *a = *b;
+    *b = t;
+}
+
+/* Restore the heap property below `root` (a "max-heap": every parent
+ * sorts after its children, so the root is the last item). */
+static void sift_down(const struct sort_state *s, struct item *items, size_t root, size_t count)
+{
+    for (;;) {
+        size_t child = 2 * root + 1;
+        if (child >= count)
+            return;
+        if (child + 1 < count && compare(s, &items[child], &items[child + 1]) < 0)
+            child++;
+        if (compare(s, &items[root], &items[child]) >= 0)
+            return;
+        swap(&items[root], &items[child]);
+        root = child;
+    }
+}
+
+void listing_sort(struct listing *l, enum sort_key key, bool descending)
+{
+    struct sort_state s = { l, key, descending };
+    size_t n = l->count;
+    if (n < 2)
+        return;
+    /* Build the heap, then repeatedly move its root (the last item in
+     * sorted order) to the end. */
+    for (size_t i = n / 2; i-- > 0;)
+        sift_down(&s, l->items, i, n);
+    for (size_t end = n - 1; end > 0; end--) {
+        swap(&l->items[0], &l->items[end]);
+        sift_down(&s, l->items, 0, end);
+    }
+}
+
+/* ------------------------------------------------------- describing -- */
+
+void item_type_text(const struct listing *l, const struct item *it, char *out, size_t size)
+{
+    const char *ext = name_extension(item_name(l, it));
+    switch ((enum item_kind)it->kind) {
+    case KIND_FOLDER:  strlcpy(out, "File folder", size); return;
+    case KIND_PROGRAM: strlcpy(out, "Application", size); return;
+    case KIND_IMAGE:   strlcpy(out, "BMP image", size); return;
+    case KIND_TEXT:
+        if ((ext[0] | 0x20) == 't' && (ext[1] | 0x20) == 'x' && (ext[2] | 0x20) == 't' &&
+            ext[3] == '\0') {
+            strlcpy(out, "Text document", size);
+            return;
+        }
+        break;
+    case KIND_FILE:
+    case KIND_COUNT:
+        break;
+    }
+    if (ext[0] == '\0') {
+        strlcpy(out, "File", size);
+        return;
+    }
+    /* "ZIP file": the extension in capitals (at most 12 characters). */
+    char upper[16];
+    size_t i = 0;
+    for (; ext[i] != '\0' && i < sizeof upper - 1 && i < 12; i++)
+        upper[i] = ext[i] >= 'a' && ext[i] <= 'z' ? (char)(ext[i] - 32) : ext[i];
+    upper[i] = '\0';
+    snprintf(out, size, "%s file", upper);
+}
+
+/* value / unit with one decimal, rounded, without floating point:
+ * "1.4 MB". Under 100 units one decimal, from 100 on whole numbers. */
+static void format_units(uint64_t bytes, char *out, size_t size)
+{
+    static const char *const names[] = { "KB", "MB", "GB", "TB" };
+    uint64_t unit = 1024;
+    int i = 0;
+    while (i < 3 && bytes >= unit * 1024) {
+        unit *= 1024;
+        i++;
+    }
+    /* Tenths of a unit, rounded to nearest (unit / 10 is exact enough
+     * for display, and this can't overflow). */
+    uint64_t tenths = (bytes + unit / 20) / (unit / 10);
+    if (tenths >= 1000)
+        snprintf(out, size, "%lu %s", (unsigned long)((tenths + 5) / 10), names[i]);
+    else
+        snprintf(out, size, "%lu.%lu %s", (unsigned long)(tenths / 10),
+                 (unsigned long)(tenths % 10), names[i]);
+}
+
+void format_size(uint64_t bytes, char *out, size_t size)
+{
+    if (bytes < 1024) {
+        snprintf(out, size, "%lu bytes", (unsigned long)bytes);
+    } else if (bytes < 1024 * 1024) {
+        /* Rounded up, like Explorer: 1025 bytes is "2 KB". */
+        snprintf(out, size, "%lu KB", (unsigned long)((bytes + 1023) / 1024));
+    } else {
+        format_units(bytes, out, size);
+    }
+}
+
+void format_bytes_short(uint64_t bytes, char *out, size_t size)
+{
+    if (bytes < 1024)
+        snprintf(out, size, "%lu bytes", (unsigned long)bytes);
+    else
+        format_units(bytes, out, size);
+}
+
+void format_date(int64_t seconds, char *out, size_t size)
+{
+    if (seconds <= 0) {
+        if (size > 0)
+            out[0] = '\0';
+        return;
+    }
+    struct date_time dt;
+    time_from_unix(seconds, &dt);
+    snprintf(out, size, "%d-%02u-%02u %02u:%02u", (int)dt.year, dt.month, dt.day, dt.hour,
+             dt.minute);
+}

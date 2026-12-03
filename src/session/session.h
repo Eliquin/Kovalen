@@ -55,7 +55,8 @@
  *       "LearnOS (console only)" entry), or "selftest" (kernel tests)
  *     - there is no framebuffer, or it can't be lent to programs
  *     - the desktop program isn't on the boot disk
- *   then: the desktop runs; if it crashes it is started again (but not
+ *   then: the desktop runs; if it crashes - or a task manager ends it
+ *   (SYS_PROCESS_END) - it is started again (but not
  *   more than SESSION_MAX_CRASHES times within SESSION_CRASH_WINDOW_MS:
  *   a desktop that keeps crashing is broken, and the console is better
  *   than a crash loop). When it ends, for whatever reason, the shell
