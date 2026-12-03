@@ -224,25 +224,29 @@ const char *boot_info_collect(void)
                 info.modules_dropped++;
                 continue;
             }
-            /* Split "/boot/bin/hello" into the name "hello" and the
-             * folder it's in, "bin" (the part between the last two '/'). */
-            const char *name = file->path, *folder = NULL;
-            for (const char *c = file->path; *c; c++) {
-                if (*c == '/') {
-                    folder = name;
+            /* Split "/boot/res/defaults/desktop.conf" into the name
+             * "desktop.conf" and the folder below /boot, "res/defaults"
+             * (bootfs shows deeper folders as subdirectories). A path
+             * outside /boot keeps everything before the name. */
+            const char *path = file->path;
+            if (strncmp(path, "/boot/", 6) == 0)
+                path += 6;
+            else if (path[0] == '/')
+                path++;
+            const char *name = path;
+            for (const char *c = path; *c; c++)
+                if (*c == '/')
                     name = c + 1;
-                }
+            struct boot_module *m = &info.modules[info.module_count];
+            size_t folder_length = name > path ? (size_t)(name - 1 - path) : 0;
+            if (folder_length >= sizeof m->folder || strlen(name) >= sizeof m->name) {
+                info.modules_dropped++;         /* never cut a name short */
+                continue;
             }
-            struct boot_module *m = &info.modules[info.module_count++];
+            info.module_count++;
             strlcpy(m->name, name, sizeof m->name);
-            m->folder[0] = '\0';
-            if (folder != NULL) {
-                size_t length = (size_t)(name - 1 - folder);
-                if (length >= sizeof m->folder)
-                    length = sizeof m->folder - 1;
-                memcpy(m->folder, folder, length);
-                m->folder[length] = '\0';
-            }
+            memcpy(m->folder, path, folder_length);
+            m->folder[folder_length] = '\0';
             m->physical = (uint64_t)file->address - info.hhdm_offset;
             m->size = file->size;
         }

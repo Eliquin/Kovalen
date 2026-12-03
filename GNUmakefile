@@ -127,6 +127,8 @@ FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
 # Pictures for the graphical programs (icons, wallpaper), shown as /res.
 # Made by tools/make_resources.py; the BMP files are committed.
 RESOURCES    := $(sort $(wildcard res/*.bmp))
+# Default settings, shown as /res/defaults (see user/include/settings.h).
+DEFAULTS     := $(sort $(wildcard res/defaults/*.conf))
 PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
 
 .PHONY: all test hw-matrix run clean distclean
@@ -236,6 +238,9 @@ define make_conf
 	@for resource in $(notdir $(RESOURCES)); do \
 	    echo "    module_path: boot():/boot/res/$$resource" >> $(2).modules; \
 	done
+	@for defaults in $(notdir $(DEFAULTS)); do \
+	    echo "    module_path: boot():/boot/res/defaults/$$defaults" >> $(2).modules; \
+	done
 	@touch $(2).modules
 	@awk -v modules=$(2).modules \
 	    '{ print } /^[ \t]*path:[ \t]*boot\(\):\/boot\/kernel\.elf/ \
@@ -244,10 +249,10 @@ define make_conf
 	@rm -f $(2).modules
 endef
 
-build/limine.conf: limine.conf GNUmakefile $(PROGRAM_ELFS) $(RESOURCES)
+build/limine.conf: limine.conf GNUmakefile $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS)
 	$(call make_conf,limine.conf,$@)
 
-build/limine-test.conf: tests/limine-test.conf GNUmakefile $(PROGRAM_ELFS) $(RESOURCES)
+build/limine-test.conf: tests/limine-test.conf GNUmakefile $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS)
 	$(call make_conf,tests/limine-test.conf,$@)
 
 # --- download Limine (the bootloader) once ----------------------------------
@@ -276,6 +281,8 @@ define make_iso
 	@cp build/kernel.elf $(call iso_root_of,$(2))/boot/kernel.elf
 	@cp $(PROGRAM_ELFS) $(call iso_root_of,$(2))/boot/bin/
 	$(if $(RESOURCES),@cp $(RESOURCES) $(call iso_root_of,$(2))/boot/res/)
+	$(if $(DEFAULTS),@mkdir -p $(call iso_root_of,$(2))/boot/res/defaults && \
+	    cp $(DEFAULTS) $(call iso_root_of,$(2))/boot/res/defaults/)
 	@cp $(1) $(call iso_root_of,$(2))/boot/limine/limine.conf
 	@cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
 	   $(LIMINE_DIR)/limine-uefi-cd.bin $(call iso_root_of,$(2))/boot/limine/
@@ -289,10 +296,10 @@ define make_iso
 	@./$(LIMINE_DIR)/limine bios-install $(2) >/dev/null 2>&1
 endef
 
-learnos.iso: build/kernel.elf build/limine.conf $(PROGRAM_ELFS) $(RESOURCES) | $(LIMINE_DIR)
+learnos.iso: build/kernel.elf build/limine.conf $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) | $(LIMINE_DIR)
 	$(call make_iso,build/limine.conf,$@)
 
-build/learnos-test.iso: build/kernel.elf build/limine-test.conf $(PROGRAM_ELFS) $(RESOURCES) | $(LIMINE_DIR)
+build/learnos-test.iso: build/kernel.elf build/limine-test.conf $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) | $(LIMINE_DIR)
 	$(call make_iso,build/limine-test.conf,$@)
 
 # --- automated tests ---------------------------------------------------------
@@ -319,7 +326,7 @@ build/limine-matrix-nodesktop.conf: build/limine-matrix.conf
 # One rule for all three ISOs (they always change together).
 build/learnos-matrix.stamp: build/limine-matrix.conf build/limine-matrix-console.conf \
                             build/limine-matrix-nodesktop.conf build/kernel.elf \
-                            $(PROGRAM_ELFS) $(RESOURCES) | $(LIMINE_DIR)
+                            $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) | $(LIMINE_DIR)
 	$(call make_iso,build/limine-matrix.conf,build/learnos-matrix.iso)
 	$(call make_iso,build/limine-matrix-console.conf,build/learnos-matrix-console.iso)
 	$(call make_iso,build/limine-matrix-nodesktop.conf,build/learnos-matrix-nodesktop.iso)

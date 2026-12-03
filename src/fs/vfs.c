@@ -19,9 +19,19 @@
 
 #define MAX_MOUNTS 16
 
+/*
+ * A mount: `path` shows the filesystem `fs` - its root, or with a BIND
+ * mount, the folder `root` inside it (relative to the filesystem's root,
+ * like the paths drivers get). A bind is a second view of a filesystem
+ * that is already mounted normally: /config shows /disk's LearnOS/Config.
+ * It owns nothing - removing it never unmounts the filesystem - and the
+ * filesystem can't be unmounted while a bind shows part of it.
+ */
 struct mount {
     char               path[FILE_PATH_MAX];
     struct filesystem *fs;
+    char               root[FILE_PATH_MAX]; /* "" unless bind              */
+    bool               bind;
 };
 
 static struct mutex  mount_lock = MUTEX_INIT(mount_lock, "mounts");
@@ -106,29 +116,68 @@ static const char *below(const char *path, const char *m)
 }
 
 /*
- * Find the filesystem for normalised `path` and count us as a user.
- * *relative points into `path`. Returns the filesystem, or NULL (no root
- * filesystem yet).
+ * Find the filesystem for normalised `path` (a FILE_PATH_MAX buffer) and
+ * count us as a user. *relative is the path inside that filesystem. For a
+ * bind mount it is the bind's folder plus the rest, written over `path`
+ * itself (the caller has no further use for the original). Returns 0,
+ * -ENOENT (no root filesystem yet) or -ENAMETOOLONG (the path inside the
+ * filesystem would be too long).
  */
-static struct filesystem *resolve(const char *path, const char **relative)
+static int resolve(char *path, struct filesystem **fs_out, const char **relative)
 {
     mutex_lock(&mount_lock);
     struct mount *best = NULL;
     size_t best_length = 0;
+    const char *rest = NULL;
     for (size_t i = 0; i < mount_count; i++) {
-        const char *rest = below(path, mounts[i].path);
+        const char *r = below(path, mounts[i].path);
         size_t length = strlen(mounts[i].path);
-        if (rest != NULL && (best == NULL || length > best_length)) {
+        if (r != NULL && (best == NULL || length > best_length)) {
             best = &mounts[i];
             best_length = length;
-            *relative = rest;
+            rest = r;
         }
     }
-    struct filesystem *fs = best ? best->fs : NULL;
-    if (fs != NULL)
-        fs->users++;
+    if (best == NULL) {
+        mutex_unlock(&mount_lock);
+        return -ENOENT;
+    }
+    if (best->root[0] != '\0') {
+        char inside[FILE_PATH_MAX];
+        size_t n = *rest ? (size_t)ksnprintf(inside, sizeof inside, "%s/%s", best->root, rest)
+                         : strlcpy(inside, best->root, sizeof inside);
+        if (n >= sizeof inside) {
+            mutex_unlock(&mount_lock);
+            return -ENAMETOOLONG;
+        }
+        strlcpy(path, inside, FILE_PATH_MAX);
+        rest = path;
+    }
+    best->fs->users++;
+    *fs_out = best->fs;
+    *relative = rest;
     mutex_unlock(&mount_lock);
-    return fs;
+    return 0;
+}
+
+/*
+ * Is `relative` (inside fs) the folder a bind mount shows, or a folder
+ * that holds it? Then it can't be removed or renamed: the bind would point
+ * at nothing - like a mount point (holds_mount_point).
+ */
+static bool holds_bind_root(const struct filesystem *fs, const char *relative)
+{
+    mutex_lock(&mount_lock);
+    bool found = false;
+    for (size_t i = 0; i < mount_count && !found; i++) {
+        if (!mounts[i].bind || mounts[i].fs != fs)
+            continue;
+        const char *root = mounts[i].root;
+        size_t n = strlen(relative);
+        found = strncmp(root, relative, n) == 0 && (root[n] == '\0' || root[n] == '/');
+    }
+    mutex_unlock(&mount_lock);
+    return found;
 }
 
 static void release(struct filesystem *fs)
@@ -160,8 +209,7 @@ static int lookup(const char *path, char *normal, struct filesystem **fs,
     int err = vfs_normalize(path, normal);
     if (err < 0)
         return err;
-    *fs = resolve(normal, relative);
-    return *fs ? 0 : -ENOENT;
+    return resolve(normal, fs, relative);
 }
 
 static bool writes(unsigned flags)
@@ -215,6 +263,57 @@ int vfs_mount(const char *path, struct filesystem *fs)
         struct mount *m = &mounts[mount_count++];
         strlcpy(m->path, normal, sizeof m->path);
         m->fs = fs;
+        m->root[0] = '\0';
+        m->bind = false;
+    }
+    mutex_unlock(&mount_lock);
+    return err;
+}
+
+int vfs_bind(const char *path, const char *target)
+{
+    char normal[FILE_PATH_MAX], inside[FILE_PATH_MAX];
+    int err = vfs_normalize(path, normal);
+    if (err == 0)
+        err = vfs_normalize(target, inside);
+    if (err < 0)
+        return err;
+    if (strcmp(normal, "/") == 0 || below(inside, normal) != NULL)
+        return -EINVAL;                 /* not the root; not into itself */
+
+    /* Both must be existing directories. */
+    struct file_info info;
+    err = vfs_stat(normal, &info);
+    if (err == 0 && info.type != FILE_TYPE_DIR)
+        err = -ENOTDIR;
+    if (err == 0)
+        err = vfs_stat(inside, &info);
+    if (err == 0 && info.type != FILE_TYPE_DIR)
+        err = -ENOTDIR;
+    if (err < 0)
+        return err;
+
+    struct filesystem *fs;
+    const char *relative;
+    err = resolve(inside, &fs, &relative);     /* rewrites `inside`... */
+    if (err < 0)
+        return err;
+    char root[FILE_PATH_MAX];
+    strlcpy(root, relative, sizeof root);      /* ...so keep a copy */
+
+    mutex_lock(&mount_lock);
+    fs->users--;                        /* resolve's count: no longer needed */
+    if (mount_count == MAX_MOUNTS)
+        err = -ENOSPC;
+    for (size_t i = 0; i < mount_count && err == 0; i++)
+        if (strcmp(mounts[i].path, normal) == 0)
+            err = -EBUSY;
+    if (err == 0) {
+        struct mount *m = &mounts[mount_count++];
+        strlcpy(m->path, normal, sizeof m->path);
+        m->fs = fs;
+        strlcpy(m->root, root, sizeof m->root);
+        m->bind = true;
     }
     mutex_unlock(&mount_lock);
     return err;
@@ -263,7 +362,26 @@ int vfs_unmount(const char *path)
     for (size_t i = 0; i < mount_count; i++) {
         if (strcmp(mounts[i].path, normal) != 0)
             continue;
+        if (mounts[i].bind) {
+            /*
+             * Only a view goes away: files opened through it hold the
+             * filesystem itself, which stays mounted where it is. Unless
+             * something is mounted inside the view.
+             */
+            err = 0;
+            for (size_t j = 0; j < mount_count && err == 0; j++)
+                if (j != i && below(mounts[j].path, normal) != NULL)
+                    err = -EBUSY;
+            if (err == 0)
+                remove_mount(i);
+            mutex_unlock(&mount_lock);
+            return err;
+        }
         err = mounts[i].fs->users > 0 ? -EBUSY : 0;
+        /* A bind mount still shows part of it? */
+        for (size_t j = 0; j < mount_count && err == 0; j++)
+            if (j != i && mounts[j].bind && mounts[j].fs == mounts[i].fs)
+                err = -EBUSY;
         /* Something mounted inside it? */
         for (size_t j = 0; j < mount_count && err == 0; j++)
             if (j != i && below(mounts[j].path, normal) != NULL)
@@ -300,10 +418,43 @@ struct filesystem *vfs_mounted_at(const char *path)
 bool vfs_mount_at_index(size_t n, char *path_out, struct filesystem **fs_out)
 {
     mutex_lock(&mount_lock);
-    bool ok = n < mount_count;
-    if (ok) {
-        strlcpy(path_out, mounts[n].path, FILE_PATH_MAX);
-        *fs_out = mounts[n].fs;
+    bool ok = false;
+    for (size_t i = 0; i < mount_count; i++) {
+        if (mounts[i].bind || n-- != 0)
+            continue;
+        strlcpy(path_out, mounts[i].path, FILE_PATH_MAX);
+        *fs_out = mounts[i].fs;
+        ok = true;
+        break;
+    }
+    mutex_unlock(&mount_lock);
+    return ok;
+}
+
+/* Where the filesystem `fs` is mounted normally (mount_lock held). */
+static const char *mount_path_of(const struct filesystem *fs)
+{
+    for (size_t i = 0; i < mount_count; i++)
+        if (!mounts[i].bind && mounts[i].fs == fs)
+            return mounts[i].path;
+    return NULL;
+}
+
+bool vfs_bind_at_index(size_t n, char *path_out, char *target_out)
+{
+    mutex_lock(&mount_lock);
+    bool ok = false;
+    for (size_t i = 0; i < mount_count; i++) {
+        if (!mounts[i].bind || n-- != 0)
+            continue;
+        strlcpy(path_out, mounts[i].path, FILE_PATH_MAX);
+        const char *base = mount_path_of(mounts[i].fs);
+        if (base == NULL)
+            base = "?";
+        ksnprintf(target_out, FILE_PATH_MAX, "%s%s%s", strcmp(base, "/") == 0 ? "" : base,
+                  "/", mounts[i].root);
+        ok = true;
+        break;
     }
     mutex_unlock(&mount_lock);
     return ok;
@@ -581,7 +732,8 @@ int vfs_unlink(const char *path)
 int vfs_rmdir(const char *path)
 {
     /* A mount point (or a filesystem's root) can't be removed. */
-    return NAME_OP(path, true, *relative == '\0' ? -EBUSY : fs->ops->rmdir(fs, relative));
+    return NAME_OP(path, true, *relative == '\0' || holds_bind_root(fs, relative)
+                                   ? -EBUSY : fs->ops->rmdir(fs, relative));
 }
 
 int vfs_statfs(const char *path, struct fs_info *out)
@@ -606,19 +758,20 @@ int vfs_rename(const char *from, const char *to)
         return -EBUSY;
 
     const char *rel_a, *rel_b;
-    struct filesystem *fa = resolve(a, &rel_a);
-    if (fa == NULL)
-        return -ENOENT;
-    struct filesystem *fb = resolve(b, &rel_b);
-    if (fb == NULL) {
+    struct filesystem *fa, *fb;
+    err = resolve(a, &fa, &rel_a);
+    if (err < 0)
+        return err;
+    err = resolve(b, &fb, &rel_b);
+    if (err < 0) {
         release(fa);
-        return -ENOENT;
+        return err;
     }
     if (fa != fb)
         err = -EXDEV;
     else if (fa->read_only)
         err = -EROFS;
-    else if (*rel_a == '\0' || *rel_b == '\0')
+    else if (*rel_a == '\0' || *rel_b == '\0' || holds_bind_root(fa, rel_a))
         err = -EBUSY;
     else {
         mutex_lock(&fa->lock);
@@ -638,6 +791,10 @@ int vfs_sync_all(void)
         if (i >= mount_count) {
             mutex_unlock(&mount_lock);
             break;
+        }
+        if (mounts[i].bind) {           /* the same filesystem as its mount */
+            mutex_unlock(&mount_lock);
+            continue;
         }
         struct filesystem *fs = mounts[i].fs;
         fs->users++;

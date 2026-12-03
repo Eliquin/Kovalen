@@ -242,8 +242,13 @@ monolithic - see the kernel-types discussion in the project history.)
       use, per-CPU graphs, end task (system calls `process_list`,
       `cpu_stats`, `process_end`)
 - [ ] A system clipboard shared by all programs (today each app has its own)
-- [ ] Settings: one standard format and API for every program's settings
-      (text files under `/config`, defaults in `/res/defaults`)
+- [x] **Settings**: one standard format and API for every program
+      (`settings.h`): typed INI text files, the user's changes in
+      `/config/<program>.conf` over read-only defaults in `/res/defaults`;
+      atomic, merging saves that survive crashes and concurrent writers;
+      `/config` lives on the FAT32 disk (`LearnOS/Config`, kept across
+      restarts) or in RAM without one; the `config` tool (like macOS
+      `defaults`); the desktop, Notepad, Files and Task Manager use it
 - [ ] Terminal window (the shell, inside the desktop)
 
 ---

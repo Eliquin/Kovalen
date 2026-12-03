@@ -52,6 +52,7 @@
 #include "gfx/font.h"
 #include "gfx/system.h"
 #include "wm/wm.h"
+#include "settings.h"
 
 /* ================================================================ path.c */
 

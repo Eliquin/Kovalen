@@ -1,21 +1,34 @@
 /*
- * bootfs.c - files the bootloader loaded, as a read-only directory.
+ * bootfs.c - files the bootloader loaded, as a read-only directory tree.
  *
- * Mounted twice: at /bin for the programs, at /res for the resources
- * (pictures) - one folder of boot modules each (see proc/programs.h); the
- * folder name is the filesystem's `data`. Each module appears as a file;
- * reading it reads the module's memory directly. Nothing can be changed.
- * This is how `run hello` finds /bin/hello, even on a computer without a
- * disk.
+ * Mounted at /bin for the programs and at /res for the resources: each
+ * shows one boot FOLDER (proc/programs.h) and every folder below it. The
+ * folder name is the filesystem's `data`. A module loaded from
+ * /boot/res/defaults/desktop.conf has the folder "res/defaults", so in the
+ * bootfs of "res" it is the file "defaults/desktop.conf": folders are not
+ * stored anywhere, they exist because files are in them. Reading a file
+ * reads the module's memory directly. Nothing can be changed. This is how
+ * `run hello` finds /bin/hello, even on a computer without a disk.
+ *
+ * OPEN FILES
+ * A file's `node` is its module number + 1. A directory's node is a small
+ * allocated copy of its full folder name ("res/defaults"), freed at close.
+ *
+ * LISTING A DIRECTORY
+ * The cookie walks the module list twice: first (cookie < N) looking for
+ * subfolders - module i shows one if its folder is below this directory and
+ * no earlier module showed the same one - then (N <= cookie < 2N) for the
+ * directory's own files. No state is kept between calls, so a listing can
+ * be resumed anywhere, as readdir requires.
  */
 #include "fs/vfs.h"
 #include "proc/programs.h"
+#include "boot/boot_info.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 
-/* file->node: (index + 1) of the program; 0 means the directory itself. */
-#define NODE_DIR ((void *)0)
+#define FOLDER_MAX BOOT_MODULE_FOLDER_MAX
 
 /* The boot folder a bootfs shows ("bin", "res"). */
 static const char *folder_of(const struct filesystem *fs)
@@ -23,59 +36,123 @@ static const char *folder_of(const struct filesystem *fs)
     return fs->data;
 }
 
-static int find(const char *folder, const char *path, size_t *index_out)
+/* "res" + "defaults" -> "res/defaults" ("" adds nothing). -ENAMETOOLONG
+ * if it can't be a boot folder at all. */
+static int folder_join(const char *folder, const char *sub, size_t sub_length, char *out)
 {
-    for (size_t i = 0; i < boot_file_count(folder); i++) {
-        if (strcmp(boot_file_name(folder, i), path) == 0) {
+    size_t length = strlen(folder);
+    if (sub_length == 0) {
+        strlcpy(out, folder, FOLDER_MAX);
+        return 0;
+    }
+    if (length + 1 + sub_length >= FOLDER_MAX)
+        return -ENAMETOOLONG;
+    memcpy(out, folder, length);
+    out[length] = '/';
+    memcpy(out + length + 1, sub, sub_length);
+    out[length + 1 + sub_length] = '\0';
+    return 0;
+}
+
+/* Is `folder` equal to `dir` (exact) or somewhere below it (below)? */
+static bool is_below(const char *folder, const char *dir)
+{
+    size_t n = strlen(dir);
+    return strncmp(folder, dir, n) == 0 && folder[n] == '/';
+}
+
+/* Does any module live in `dir` or below? Then the directory exists. */
+static bool dir_exists(const char *dir)
+{
+    for (size_t i = 0; i < boot_module_total(); i++) {
+        const char *folder = boot_module_folder(i);
+        if (strcmp(folder, dir) == 0 || is_below(folder, dir))
+            return true;
+    }
+    return false;
+}
+
+/* What `path` (relative to the bootfs root, normalised) names. */
+enum found { FOUND_NOTHING, FOUND_FILE, FOUND_DIR };
+
+static enum found find(const char *root, const char *path, size_t *index_out,
+                       char *dir_out)
+{
+    if (*path == '\0') {
+        strlcpy(dir_out, root, FOLDER_MAX);
+        return FOUND_DIR;
+    }
+    const char *slash = strrchr(path, '/');
+    const char *name = slash ? slash + 1 : path;
+    char parent[FOLDER_MAX];
+    if (folder_join(root, path, slash ? (size_t)(slash - path) : 0, parent) < 0)
+        return FOUND_NOTHING;
+    for (size_t i = 0; i < boot_module_total(); i++) {
+        if (strcmp(boot_module_folder(i), parent) == 0 &&
+            strcmp(boot_module_name(i), name) == 0) {
             *index_out = i;
-            return 0;
+            return FOUND_FILE;
         }
     }
-    return strchr(path, '/') ? -ENOTDIR : -ENOENT;
+    char dir[FOLDER_MAX];
+    if (folder_join(root, path, strlen(path), dir) == 0 && dir_exists(dir)) {
+        strlcpy(dir_out, dir, FOLDER_MAX);
+        return FOUND_DIR;
+    }
+    return FOUND_NOTHING;
+}
+
+static bool is_dir(const struct vfs_file *file)
+{
+    return file->type == FILE_TYPE_DIR;
 }
 
 static int bootfs_open(struct filesystem *fs, const char *path, unsigned flags,
                        struct vfs_file *file)
 {
-    if (flags & (FILE_WRITE | FILE_CREATE | FILE_TRUNCATE))
+    if (flags & (FILE_WRITE | FILE_CREATE | FILE_TRUNCATE | FILE_APPEND))
         return -EROFS;
-    if (*path == '\0') {
-        file->node = NODE_DIR;
+    size_t index = 0;
+    char dir[FOLDER_MAX];
+    switch (find(folder_of(fs), path, &index, dir)) {
+    case FOUND_FILE:
+        file->node = (void *)(index + 1);
+        file->type = FILE_TYPE_FILE;
+        return 0;
+    case FOUND_DIR: {
+        char *copy = kmalloc(FOLDER_MAX);
+        if (copy == NULL)
+            return -ENOMEM;
+        strlcpy(copy, dir, FOLDER_MAX);
+        file->node = copy;
         file->type = FILE_TYPE_DIR;
         return 0;
     }
-    size_t index;
-    int err = find(folder_of(fs), path, &index);
-    if (err < 0)
-        return err;
-    file->node = (void *)(index + 1);
-    file->type = FILE_TYPE_FILE;
-    return 0;
+    case FOUND_NOTHING:
+        break;
+    }
+    return -ENOENT;
 }
 
 static void bootfs_close(struct vfs_file *file)
 {
-    (void)file;
+    if (is_dir(file))
+        kfree(file->node);
+    file->node = NULL;
 }
 
-static void module_data(struct vfs_file *file, const uint8_t **data, size_t *size)
+static size_t module_of(const struct vfs_file *file)
 {
-    const char *folder = folder_of(file->fs);
-    size_t index = (size_t)file->node - 1;
-    const void *image = NULL;
-    *size = 0;
-    const char *name = boot_file_name(folder, index);
-    if (name != NULL)
-        boot_file_find(folder, name, &image, size);
-    *data = image;
+    return (size_t)file->node - 1;
 }
 
 static long bootfs_read(struct vfs_file *file, uint64_t offset, void *buffer, size_t size)
 {
-    const uint8_t *data;
+    if (is_dir(file))
+        return -EISDIR;
     size_t total;
-    module_data(file, &data, &total);
-    if (offset >= total)
+    const uint8_t *data = boot_module_data(module_of(file), &total);
+    if (data == NULL || offset >= total)
         return 0;
     if (size > total - offset)
         size = (size_t)(total - offset);
@@ -96,57 +173,112 @@ static int bootfs_truncate(struct vfs_file *file, uint64_t size)
     return -EROFS;
 }
 
-static void module_info(const char *folder, size_t index, struct file_info *out)
+static void file_info_of(size_t index, struct file_info *out)
 {
-    const void *image;
-    size_t size = 0;
-    const char *name = boot_file_name(folder, index);
-    if (name != NULL)
-        boot_file_find(folder, name, &image, &size);
-    out->type = FILE_TYPE_FILE;
-    out->attributes = FILE_ATTR_READ_ONLY;
-    out->size = size;
-    out->modified = out->created = 0;
+    size_t size;
+    boot_module_data(index, &size);
+    *out = (struct file_info){ .type = FILE_TYPE_FILE, .attributes = FILE_ATTR_READ_ONLY,
+                               .size = size };
+}
+
+static void dir_info(struct file_info *out)
+{
+    *out = (struct file_info){ .type = FILE_TYPE_DIR, .attributes = FILE_ATTR_READ_ONLY };
+}
+
+/* The name of the folder directly below `dir` that `folder` is in:
+ * ("res/defaults/x", "res") -> "defaults". */
+static void child_name(const char *folder, const char *dir, char *out, size_t size)
+{
+    const char *start = folder + strlen(dir) + 1;
+    const char *end = strchr(start, '/');
+    size_t length = end ? (size_t)(end - start) : strlen(start);
+    if (length >= size)
+        length = size - 1;
+    memcpy(out, start, length);
+    out[length] = '\0';
+}
+
+/* Did a module before `index` already show the subfolder `name` of `dir`? */
+static bool shown_before(size_t index, const char *dir, const char *name)
+{
+    for (size_t j = 0; j < index; j++) {
+        const char *folder = boot_module_folder(j);
+        if (!is_below(folder, dir))
+            continue;
+        char other[FILE_NAME_MAX];
+        child_name(folder, dir, other, sizeof other);
+        if (strcmp(other, name) == 0)
+            return true;
+    }
+    return false;
 }
 
 static int bootfs_readdir(struct vfs_file *file, uint64_t *cookie, struct file_entry *out)
 {
-    const char *folder = folder_of(file->fs);
-    if (*cookie >= boot_file_count(folder))
-        return 0;
-    size_t index = (size_t)*cookie;
-    struct file_info info;
-    module_info(folder, index, &info);
-    strlcpy(out->name, boot_file_name(folder, index), sizeof out->name);
-    out->type = info.type;
-    out->attributes = info.attributes;
-    out->size = info.size;
-    out->modified = 0;
-    (*cookie)++;
-    return 1;
+    if (!is_dir(file))
+        return -ENOTDIR;
+    const char *dir = file->node;
+    size_t total = boot_module_total();
+    /* First the subfolders. */
+    for (; *cookie < total; (*cookie)++) {
+        size_t i = (size_t)*cookie;
+        const char *folder = boot_module_folder(i);
+        if (!is_below(folder, dir))
+            continue;
+        char name[FILE_NAME_MAX];
+        child_name(folder, dir, name, sizeof name);
+        if (shown_before(i, dir, name))
+            continue;
+        memset(out, 0, sizeof *out);
+        strlcpy(out->name, name, sizeof out->name);
+        out->type = FILE_TYPE_DIR;
+        out->attributes = FILE_ATTR_READ_ONLY;
+        (*cookie)++;
+        return 1;
+    }
+    /* Then the files. */
+    for (; *cookie < 2 * (uint64_t)total; (*cookie)++) {
+        size_t i = (size_t)(*cookie - total);
+        if (strcmp(boot_module_folder(i), dir) != 0)
+            continue;
+        struct file_info info;
+        file_info_of(i, &info);
+        memset(out, 0, sizeof *out);
+        strlcpy(out->name, boot_module_name(i), sizeof out->name);
+        out->type = info.type;
+        out->attributes = info.attributes;
+        out->size = info.size;
+        (*cookie)++;
+        return 1;
+    }
+    return 0;
 }
 
 static int bootfs_fstat(struct vfs_file *file, struct file_info *out)
 {
-    if (file->node == NODE_DIR) {
-        *out = (struct file_info){ .type = FILE_TYPE_DIR, .attributes = FILE_ATTR_READ_ONLY };
-        return 0;
-    }
-    module_info(folder_of(file->fs), (size_t)file->node - 1, out);
+    if (is_dir(file))
+        dir_info(out);
+    else
+        file_info_of(module_of(file), out);
     return 0;
 }
 
 static int bootfs_stat(struct filesystem *fs, const char *path, struct file_info *out)
 {
-    if (*path == '\0') {
-        *out = (struct file_info){ .type = FILE_TYPE_DIR, .attributes = FILE_ATTR_READ_ONLY };
+    size_t index = 0;
+    char dir[FOLDER_MAX];
+    switch (find(folder_of(fs), path, &index, dir)) {
+    case FOUND_FILE:
+        file_info_of(index, out);
         return 0;
+    case FOUND_DIR:
+        dir_info(out);
+        return 0;
+    case FOUND_NOTHING:
+        break;
     }
-    size_t index;
-    int err = find(folder_of(fs), path, &index);
-    if (err == 0)
-        module_info(folder_of(fs), index, out);
-    return err;
+    return -ENOENT;
 }
 
 static int read_only_name_op(struct filesystem *fs, const char *path)
@@ -171,10 +303,14 @@ static int bootfs_statfs(struct filesystem *fs, struct fs_info *out)
 {
     memset(out, 0, sizeof *out);
     strlcpy(out->type, "bootfs", sizeof out->type);
-    for (size_t i = 0; i < boot_file_count(folder_of(fs)); i++) {
-        struct file_info info;
-        module_info(folder_of(fs), i, &info);
-        out->total_bytes += info.size;
+    const char *root = folder_of(fs);
+    for (size_t i = 0; i < boot_module_total(); i++) {
+        const char *folder = boot_module_folder(i);
+        if (strcmp(folder, root) != 0 && !is_below(folder, root))
+            continue;
+        size_t size;
+        boot_module_data(i, &size);
+        out->total_bytes += size;
     }
     out->block_size = 1;
     out->read_only = 1;

@@ -224,3 +224,17 @@ void jobs_stop_all(void)
     kfree(list);
     jobs_reap();
 }
+
+/*
+ * `config ...`: the settings tool (user/programs/config.c) - a program, so
+ * this is just `run config ...` without having to type `run`.
+ */
+void cmd_config(const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    if ((size_t)ksnprintf(line, sizeof line, "config %s", args) >= sizeof line) {
+        kprintf("config: the line is too long\n");
+        return;
+    }
+    cmd_run(line);
+}

@@ -47,6 +47,7 @@
 #include "gfx/damage.h"
 #include "gfx/system.h"
 #include "wm/protocol.h"
+#include "settings.h"
 #include "wm/cursor.h"
 
 /* ------------------------------------------------------------ sizes -- */
@@ -279,6 +280,9 @@ struct desktop {
     const struct gfx_font *font_huge;   /* 28 px                           */
 
     struct gfx_surface wallpaper;       /* scaled to the screen            */
+    struct settings   *settings;        /* "desktop" (settings.h); may be NULL */
+    char               wallpaper_shown[FILE_PATH_MAX]; /* its file and fit, */
+    char               wallpaper_fit[16];             /* to see a change   */
 
     int32_t            pointer_x, pointer_y;
     uint32_t           buttons;

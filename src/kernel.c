@@ -83,6 +83,7 @@
 #include "block/block.h"
 #include "fs/vfs.h"
 #include "fs/storage.h"
+#include "fs/config_folder.h"
 #include "test/ktest.h"
 #include "arch/x86_64/percpu.h"
 #include "arch/x86_64/smp.h"
@@ -331,8 +332,11 @@ static void log_programs(void)
         klog_ok("%lu picture(s) for graphical programs, in /res", (uint64_t)pictures);
     else
         klog_info("No pictures in /res: graphical programs will look plainer");
+    size_t defaults = boot_file_count(BOOT_FOLDER_DEFAULTS);
+    if (defaults > 0)
+        klog_ok("%lu file(s) of default settings, in /res/defaults", (uint64_t)defaults);
     if (boot_info()->modules_dropped > 0)
-        klog_warn("%lu boot module(s) ignored (more than %d)",
+        klog_warn("%lu boot module(s) ignored (more than %d, or a name or folder too long)",
                   boot_info()->modules_dropped, BOOT_MAX_MODULES);
 }
 
@@ -584,6 +588,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     storage_automount();
     if (count_mounts() == mounts_before)
         klog_info("No FAT32 volume found on the disks (see `disks`, `format`)");
+    config_folder_init();               /* /config: on the disk, or in RAM */
 
     klog_ok("Boot complete in %lu ms", timer_uptime_ms());
 

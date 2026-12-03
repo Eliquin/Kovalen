@@ -347,6 +347,7 @@ static const struct command commands[] = {
     { "cpus",     cmd_cpus,     "list the processors: what each runs, how busy it is" },
     { "programs", cmd_programs, "list the programs you can run" },
     { "run",      cmd_run,      "run a program: 'run hello', 'run spin &' (Ctrl+C stops it)" },
+    { "config",   cmd_config,   "settings: 'config list', 'config show desktop', 'config help'" },
     { "desktop",  cmd_desktop,  "start the graphical desktop (restarted if it crashes)" },
     { "jobs",     cmd_jobs,     "list programs running in the background" },
     { "kill",     cmd_kill,     "stop a program by its process id, e.g. 'kill 3'" },

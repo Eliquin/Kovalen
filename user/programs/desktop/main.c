@@ -35,6 +35,8 @@ static struct client clients[MAX_CLIENTS];
 #define MESSAGE_BATCH   128     /* program messages handled per pass      */
 #define RETRY_MS        10      /* a busy program's backlog: try again    */
 #define REAP_MS         1000    /* look for finished children this often  */
+#define SETTINGS_MS     2000    /* look for changed settings this often    */
+#define WALLPAPER_DEFAULT "/res/wallpaper.bmp"
 
 /* ============================================================ clients == */
 
@@ -494,31 +496,79 @@ static bool read_input(void)
 
 /* =========================================================== start-up == */
 
-/* The wallpaper, scaled to fill the screen (cropped, never stretched).
- * Without the file, a plain Windows 7-like blue gradient. */
-static bool load_wallpaper(void)
+/*
+ * The wallpaper, from the settings (res/defaults/desktop.conf):
+ *   wallpaper.file   a BMP; "" for none
+ *   wallpaper.fit    "fill"    cover the screen, cropped to its shape
+ *                    "fit"     all of it, on the gradient (bands at the sides)
+ *                    "stretch" the screen's shape, whatever the picture's
+ * Behind it (and instead of it, when there is none or it can't be read) a
+ * plain Windows 7-like blue gradient. Painted into the surface the desktop
+ * keeps; nothing else changes, so a failure leaves a usable desktop.
+ */
+static void paint_wallpaper(const char *file, const char *fit)
 {
     struct gfx_surface *wp = &desktop.wallpaper;
-    if (gfx_surface_alloc(wp, desktop.width, desktop.height) < 0)
-        return false;
     gfx_fill_gradient(wp, gfx_surface_rect(wp), gfx_rgb(0x1B, 0x5A, 0x9C),
                       gfx_rgb(0x0A, 0x24, 0x48), GFX_VERTICAL);
+    if (file[0] == '\0')
+        return;
     struct gfx_surface image;
-    if (gfx_image_load("/res/wallpaper.bmp", &image, NULL) < 0)
-        return true;
-    /* Crop the picture to the screen's shape, then scale. */
+    int err = gfx_image_load(file, &image, NULL);
+    if (err < 0) {
+        printf("desktop: can't show the wallpaper %s: %s\n", file, error_name(err));
+        return;
+    }
     struct gfx_rect src = gfx_surface_rect(&image);
+    struct gfx_rect dst = gfx_surface_rect(wp);
     int64_t lhs = (int64_t)image.width * desktop.height;
     int64_t rhs = (int64_t)image.height * desktop.width;
-    if (lhs > rhs) {                    /* picture wider: crop the sides */
-        int32_t w = (int32_t)(rhs / desktop.height);
-        src = gfx_rect_make((image.width - w) / 2, 0, w, image.height);
-    } else if (lhs < rhs) {             /* taller: crop top and bottom */
-        int32_t h = (int32_t)(lhs / desktop.width);
-        src = gfx_rect_make(0, (image.height - h) / 2, image.width, h);
+    if (strcmp(fit, "stretch") == 0) {
+        /* as it is: src and dst are both whole */
+    } else if (strcmp(fit, "fit") == 0) {
+        if (lhs > rhs) {                /* wider: bands above and below */
+            int32_t h = (int32_t)(rhs / image.width);
+            dst = gfx_rect_make(0, (desktop.height - h) / 2, desktop.width, h);
+        } else if (lhs < rhs) {         /* taller: bands at the sides   */
+            int32_t w = (int32_t)(lhs / image.height);
+            dst = gfx_rect_make((desktop.width - w) / 2, 0, w, desktop.height);
+        }
+    } else {                            /* "fill", and anything unknown */
+        if (lhs > rhs) {                /* wider: crop the sides        */
+            int32_t w = (int32_t)(rhs / desktop.height);
+            src = gfx_rect_make((image.width - w) / 2, 0, w, image.height);
+        } else if (lhs < rhs) {         /* taller: crop top and bottom  */
+            int32_t h = (int32_t)(lhs / desktop.width);
+            src = gfx_rect_make(0, (image.height - h) / 2, image.width, h);
+        }
     }
-    gfx_blit_scaled(wp, gfx_surface_rect(wp), &image, src, GFX_SCALE_SMOOTH);
+    if (src.w > 0 && src.h > 0 && dst.w > 0 && dst.h > 0)
+        gfx_blit_scaled(wp, dst, &image, src, GFX_SCALE_SMOOTH);
     gfx_surface_free(&image);
+}
+
+/* Paint the wallpaper the settings ask for, if that isn't the one shown. */
+static void update_wallpaper(void)
+{
+    const char *file = settings_get_string(desktop.settings, "wallpaper", "file",
+                                           WALLPAPER_DEFAULT);
+    const char *fit = settings_get_string(desktop.settings, "wallpaper", "fit", "fill");
+    if (strcmp(file, desktop.wallpaper_shown) == 0 && strcmp(fit, desktop.wallpaper_fit) == 0)
+        return;
+    strlcpy(desktop.wallpaper_shown, file, sizeof desktop.wallpaper_shown);
+    strlcpy(desktop.wallpaper_fit, fit, sizeof desktop.wallpaper_fit);
+    paint_wallpaper(file, fit);
+    damage_all();
+}
+
+static bool load_wallpaper(void)
+{
+    if (gfx_surface_alloc(&desktop.wallpaper, desktop.width, desktop.height) < 0)
+        return false;
+    /* No settings object (out of memory): the defaults, from the fallbacks. */
+    desktop.settings = settings_open("desktop");
+    desktop.wallpaper_shown[0] = '\x01';  /* matches no file: paint now */
+    update_wallpaper();
     return true;
 }
 
@@ -589,6 +639,7 @@ static void shut_down(void)
     handle_close(desktop.input);
     gfx_display_close(&desktop.display);
     gfx_surface_free(&desktop.wallpaper);
+    settings_close(desktop.settings);
 }
 
 /* ========================================================== main loop == */
@@ -602,6 +653,7 @@ int main(int argc, char **argv)
         return 1;
 
     uint64_t next_reap = desktop.now + REAP_MS;
+    uint64_t next_settings = desktop.now + SETTINGS_MS;
     while (!desktop.quit) {
         desktop.now = uptime_ms();
 
@@ -617,6 +669,15 @@ int main(int argc, char **argv)
         }
         if (next_reap - desktop.now < timeout)
             timeout = next_reap - desktop.now;
+        /* Settings changed by `config set desktop ...` (or Notepad) show
+         * within SETTINGS_MS. Reading a small file every 2 s is cheap. */
+        if (desktop.now >= next_settings) {
+            if (settings_refresh(desktop.settings))
+                update_wallpaper();
+            next_settings = desktop.now + SETTINGS_MS;
+        }
+        if (next_settings - desktop.now < timeout)
+            timeout = next_settings - desktop.now;
 
         /* Busy programs' backlogs: retry soon. */
         for (int i = 0; i < MAX_CLIENTS; i++)

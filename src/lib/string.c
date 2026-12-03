@@ -105,6 +105,17 @@ int memcmp(const void *a, const void *b, size_t n)
     return 0;
 }
 
+/* The first byte equal to `value` among the first n bytes, or NULL. */
+void *memchr(const void *s, int value, size_t n)
+{
+    const uint8_t *p = s;
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] == (uint8_t)value)
+            return (void *)(p + i);
+    }
+    return NULL;
+}
+
 /* Length of a text string. C strings end with a zero byte ('\0'). */
 size_t strlen(const char *s)
 {

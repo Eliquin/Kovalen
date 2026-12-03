@@ -112,9 +112,16 @@ int  vfs_join(const char *cwd, const char *path, char *out);
  * The VFS takes ownership of fs (allocated by the driver) when mounted. */
 int  vfs_mount(const char *path, struct filesystem *fs);
 int  vfs_unmount(const char *path);
+/* Show the existing directory `target` (on a mounted filesystem) also at
+ * the existing directory `path`: a bind mount. vfs_unmount(path) removes
+ * it again; the filesystem can't be unmounted while it is bound. */
+int  vfs_bind(const char *path, const char *target);
+/* The n-th bind mount: where, and the folder it shows. */
+bool vfs_bind_at_index(size_t n, char *path_out, char *target_out);
 /* Which filesystem is mounted exactly at `path` (NULL if none). */
 struct filesystem *vfs_mounted_at(const char *path);
 /* For listings: the n-th mount (0, 1, ...); false when there are no more. */
+/* The n-th filesystem mount (bind mounts not included). */
 bool vfs_mount_at_index(size_t n, char *path_out, struct filesystem **fs_out);
 
 /* Files. vfs_open returns a new reference (drop it with vfs_close). */

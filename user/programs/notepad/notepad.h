@@ -47,6 +47,7 @@
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "wm/wm.h"
+#include "settings.h"
 
 /* ------------------------------------------------------------ limits -- */
 
@@ -447,7 +448,13 @@ void view_paint_scrollbars(struct view *v);
 enum command {
     CMD_NONE, CMD_NEW, CMD_OPEN, CMD_SAVE, CMD_SAVE_AS, CMD_EXIT,
     CMD_UNDO, CMD_REDO, CMD_CUT, CMD_COPY, CMD_PASTE, CMD_DELETE, CMD_SELECT_ALL,
+    CMD_RECENT_FIRST,                   /* File menu: the recent files,    */
+    CMD_RECENT_LAST = CMD_RECENT_FIRST + 3, /* newest first (RECENT_MAX) */
 };
+
+/* Files opened or saved lately, remembered in the settings (recent.files)
+ * and listed in the File menu. */
+#define RECENT_MAX 4
 
 /* The in-window dialogs: a message with buttons, or a path to type. */
 enum dialog_kind { DIALOG_NONE, DIALOG_MESSAGE, DIALOG_PROMPT };
@@ -504,6 +511,8 @@ void            menu_close(void);
 enum command    menu_key(const struct input_event *e);
 enum command    menu_pointer(const struct input_event *e, bool *consumed);
 bool            command_enabled(enum command c);
+/* Show these paths (newest first, at most RECENT_MAX) in the File menu. */
+void            menu_set_recent(const char *const *paths, size_t count);
 
 void            status_paint(struct gfx_surface *s);
 

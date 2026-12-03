@@ -1579,15 +1579,86 @@ static void on_pointer(const struct input_event *e)
         go_history(1);
 }
 
+/* ----------------------------------------------------------- settings -- */
+
+/*
+ * The explorer's settings (settings.h; the defaults, explained, are in
+ * res/defaults/files.conf):
+ *   start.folder           where a window opens: a path, or "" for the
+ *                          folder the last window was left in
+ *   start.last             that folder (written by Files when it closes)
+ *   view.sort              name, date, type or size
+ *   view.descending        largest / newest / Z first
+ *   window.width/height    the window's size, remembered on close
+ * A folder named on the command line (`files /res`) beats them all.
+ */
+static struct settings *prefs;
+static const char *const sort_names[] = { "name", "date", "type", "size" };
+
+#define WINDOW_W_DEFAULT 860
+#define WINDOW_H_DEFAULT 560
+
+static enum sort_key sort_from_settings(void)
+{
+    const char *name = settings_get_string(prefs, "view", "sort", "name");
+    for (size_t i = 0; i < sizeof sort_names / sizeof sort_names[0]; i++)
+        if (strcmp(name, sort_names[i]) == 0)
+            return (enum sort_key)i;
+    return SORT_NAME;
+}
+
+/* Where to start without a folder on the command line. */
+static void start_from_settings(char *out, size_t size)
+{
+    const char *folder = settings_get_string(prefs, "start", "folder", "");
+    if (folder[0] == '\0')
+        folder = settings_get_string(prefs, "start", "last", "/");
+    struct file_info info;
+    /* A folder that is gone (a disk taken out) is no reason not to open. */
+    if (folder[0] != '/' || file_stat(folder, &info) < 0 || info.type != FILE_TYPE_DIR)
+        folder = "/";
+    strlcpy(out, folder, size);
+}
+
+/* Remember what the user left: the folder, the sort, the window's size.
+ * Only what changed is written; a failure only loses the memory of it. */
+static void remember_state(void)
+{
+    if (ui.list.path[0] == '/' &&
+        strcmp(ui.list.path, settings_get_string(prefs, "start", "last", "")) != 0)
+        settings_set_string(prefs, "start", "last", ui.list.path);
+    if (ui.sort != sort_from_settings())
+        settings_set_string(prefs, "view", "sort", sort_names[ui.sort]);
+    if (ui.descending != settings_get_bool(prefs, "view", "descending", false))
+        settings_set_bool(prefs, "view", "descending", ui.descending);
+    const struct gfx_surface *surface = ui.window ? wm_window_surface(ui.window) : NULL;
+    if (surface != NULL) {
+        if (surface->width != settings_get_int(prefs, "window", "width", WINDOW_W_DEFAULT))
+            settings_set_int(prefs, "window", "width", surface->width);
+        if (surface->height != settings_get_int(prefs, "window", "height", WINDOW_H_DEFAULT))
+            settings_set_int(prefs, "window", "height", surface->height);
+    }
+    if (settings_dirty(prefs))
+        settings_save(prefs);
+}
+
 /* -------------------------------------------------------------- main -- */
 
 static int run(const char *start)
 {
     ui_init();
-    ui.sort = SORT_NAME;
+    ui.sort = sort_from_settings();
+    ui.descending = settings_get_bool(prefs, "view", "descending", false);
     ui.focus = ui.anchor = -1;
     int err = 0;
-    ui.window = wm_window_open("Files", 860, 560, WM_FLAG_RESIZABLE, "folder", &err);
+    int32_t width = (int32_t)settings_get_int_in(prefs, "window", "width", WINDOW_W_DEFAULT,
+                                                 400, 4096);
+    int32_t height = (int32_t)settings_get_int_in(prefs, "window", "height", WINDOW_H_DEFAULT,
+                                                  300, 4096);
+    ui.window = wm_window_open("Files", width, height, WM_FLAG_RESIZABLE, "folder", &err);
+    if (ui.window == NULL && (width != WINDOW_W_DEFAULT || height != WINDOW_H_DEFAULT))
+        ui.window = wm_window_open("Files", WINDOW_W_DEFAULT, WINDOW_H_DEFAULT,
+                                   WM_FLAG_RESIZABLE, "folder", &err);
     if (ui.window == NULL) {
         printf("files: can't open a window: %s\n", error_name(err));
         return 1;
@@ -1664,6 +1735,8 @@ static int run(const char *start)
     }
 
     reap_children();
+    if (!screen_gone)
+        remember_state();
     if (ui.window != NULL)
         wm_window_close(ui.window);
     listing_free(&ui.list);
@@ -1683,6 +1756,7 @@ int main(int argc, char **argv)
                "       files --selftest      check the copy/move/delete code in /tmp\n");
         return 2;
     }
+    prefs = settings_open("files");     /* NULL: the built-in defaults */
     char start[FILE_PATH_MAX];
     if (argc == 2) {
         /* Relative to the folder we were started in. */
@@ -1694,7 +1768,9 @@ int main(int argc, char **argv)
             return 2;
         }
     } else {
-        strlcpy(start, "/", sizeof start);
+        start_from_settings(start, sizeof start);
     }
-    return run(start);
+    int code = run(start);
+    settings_close(prefs);
+    return code;
 }

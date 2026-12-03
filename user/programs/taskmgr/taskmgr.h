@@ -41,6 +41,7 @@
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "wm/wm.h"
+#include "settings.h"
 
 /* ------------------------------------------------------------- model.c -- */
 

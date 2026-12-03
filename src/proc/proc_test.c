@@ -270,6 +270,69 @@ KTEST(spawn_can_make_the_foreground_before_the_program_runs)
     process_release(p);
 }
 
+/* The settings library (user/lib/settings.c) in /config: values, saving,
+ * merging, crash leftovers, damaged files, several programs at once. */
+KTEST(settings_library_works_in_config)
+{
+    KCHECK_EQ(RUN("settingstest"), 0);
+}
+
+/* Does the file's text contain `part`? */
+static bool file_contains(const char *path, const char *part)
+{
+    void *data;
+    size_t size;
+    if (vfs_read_whole(path, 64 * 1024, &data, &size) < 0)
+        return false;
+    char *text = kmalloc(size + 1);
+    bool found = false;
+    if (text != NULL) {
+        memcpy(text, data, size);
+        text[size] = '\0';
+        found = strstr(text, part) != NULL;
+        kfree(text);
+    }
+    kfree(data);
+    return found;
+}
+
+/* The `config` tool: every command, its exit codes, and what it writes. */
+KTEST(config_tool_reads_and_changes_settings)
+{
+    static const char path[] = "/config/settingstest.conf";
+    vfs_unlink(path);
+    KCHECK_EQ(RUN("config", "where"), 0);
+    KCHECK_EQ(RUN("config", "list"), 0);
+    KCHECK_EQ(RUN("config", "set", "settingstest", "view.size", "14"), 0);
+    KCHECK(file_contains(path, "[view]\nsize = 14\n"));
+    KCHECK_EQ(RUN("config", "get", "settingstest", "view.size"), 0);
+    /* The value keeps its type: a word is not an integer. */
+    KCHECK_EQ(RUN("config", "set", "settingstest", "view.size", "big"), 1);
+    KCHECK_EQ(RUN("config", "set", "-b", "settingstest", "view.size", "true"), 1);
+    KCHECK(file_contains(path, "size = 14\n"));
+    /* Words are joined again; a new setting of no type becomes text. */
+    KCHECK_EQ(RUN("config", "set", "settingstest", "view.font", "Mono", "Bold"), 0);
+    KCHECK(file_contains(path, "font = \"Mono Bold\"\n"));
+    KCHECK_EQ(RUN("config", "set", "-l", "settingstest", "recent.files", "a, b"), 0);
+    KCHECK(file_contains(path, "files = [\"a\", \"b\"]\n"));
+    KCHECK_EQ(RUN("config", "set", "settingstest", "flag", "on"), 0);  /* section "" */
+    KCHECK(file_contains(path, "flag = true\n"));
+    KCHECK_EQ(RUN("config", "show", "settingstest"), 0);
+    KCHECK_EQ(RUN("config", "check", "settingstest"), 0);
+    KCHECK_EQ(RUN("config", "get", "settingstest", "view.missing"), 1);
+    KCHECK_EQ(RUN("config", "reset", "settingstest", "view.size"), 0);
+    KCHECK(!file_contains(path, "size ="));
+    KCHECK_EQ(RUN("config", "reset", "settingstest"), 0);
+    struct file_info info;
+    KCHECK_EQ(vfs_stat(path, &info), -ENOENT);
+    /* Wrong use. */
+    KCHECK_EQ(RUN("config"), 2);
+    KCHECK_EQ(RUN("config", "bogus"), 2);
+    KCHECK_EQ(RUN("config", "set", "settingstest", "a b", "1"), 2);
+    KCHECK_EQ(RUN("config", "show", "Bad"), 1);
+    KCHECK_EQ(RUN("config", "check"), 0);       /* the shipped defaults are clean */
+}
+
 KTEST(graphics_library_and_display_calls_work)
 {
     static const char *const argv[] = { "gfxtest" };

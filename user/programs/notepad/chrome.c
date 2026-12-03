@@ -27,14 +27,20 @@ struct menu_item {
     enum command command;
 };
 
-static const struct menu_item file_items[] = {
+/* The File menu: its fixed items, then (when there are any) a separator
+ * and the recent files, then a separator and Exit. Rebuilt by
+ * menu_set_recent(). */
+static const struct menu_item file_fixed[] = {
     { "New",            "Ctrl+N",       CMD_NEW },
     { "Open...",        "Ctrl+O",       CMD_OPEN },
     { "Save",           "Ctrl+S",       CMD_SAVE },
     { "Save as...",     "Ctrl+Shift+S", CMD_SAVE_AS },
-    { NULL,             NULL,           CMD_NONE },
-    { "Exit",           "Ctrl+Q",       CMD_EXIT },
 };
+#define FILE_FIXED   (int)(sizeof file_fixed / sizeof file_fixed[0])
+#define FILE_ITEMS   (FILE_FIXED + 1 + RECENT_MAX + 2)
+#define RECENT_LABEL 64
+static struct menu_item file_items[FILE_ITEMS];
+static char recent_labels[RECENT_MAX][RECENT_LABEL];
 
 static const struct menu_item edit_items[] = {
     { "Undo",           "Ctrl+Z",       CMD_UNDO },
@@ -48,14 +54,41 @@ static const struct menu_item edit_items[] = {
     { "Select all",     "Ctrl+A",       CMD_SELECT_ALL },
 };
 
-static const struct {
+static struct {
     const char             *title;
     const struct menu_item *items;
     int                     count;
 } menus[MENU_COUNT] = {
-    { "File", file_items, (int)(sizeof file_items / sizeof file_items[0]) },
+    { "File", file_items, 0 },          /* filled by menu_set_recent()    */
     { "Edit", edit_items, (int)(sizeof edit_items / sizeof edit_items[0]) },
 };
+
+void menu_set_recent(const char *const *paths, size_t count)
+{
+    int n = 0;
+    for (int i = 0; i < FILE_FIXED; i++)
+        file_items[n++] = file_fixed[i];
+    if (count > RECENT_MAX)
+        count = RECENT_MAX;
+    if (count > 0) {
+        file_items[n++] = (struct menu_item){ NULL, NULL, CMD_NONE };
+        for (size_t i = 0; i < count; i++) {
+            /* "1  /disk/notes.txt"; a long path keeps its end. */
+            const char *p = paths[i];
+            size_t length = strlen(p);
+            if (length > RECENT_LABEL - 8)
+                snprintf(recent_labels[i], RECENT_LABEL, "%lu  ...%s", (unsigned long)i + 1,
+                         p + length - (RECENT_LABEL - 11));
+            else
+                snprintf(recent_labels[i], RECENT_LABEL, "%lu  %s", (unsigned long)i + 1, p);
+            file_items[n++] = (struct menu_item){ recent_labels[i], "",
+                                                  (enum command)(CMD_RECENT_FIRST + (int)i) };
+        }
+    }
+    file_items[n++] = (struct menu_item){ NULL, NULL, CMD_NONE };
+    file_items[n++] = (struct menu_item){ "Exit", "Ctrl+Q", CMD_EXIT };
+    menus[0].count = n;
+}
 
 bool command_enabled(enum command c)
 {

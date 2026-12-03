@@ -57,6 +57,36 @@ bool boot_file_find(const char *folder, const char *name, const void **data_out,
     return false;
 }
 
+size_t boot_module_total(void)
+{
+    return boot_info()->module_count;
+}
+
+const char *boot_module_folder(size_t index)
+{
+    const struct boot_info *boot = boot_info();
+    if (index >= boot->module_count)
+        return NULL;
+    const struct boot_module *m = &boot->modules[index];
+    return in_folder(m, BOOT_FOLDER_PROGRAMS) ? BOOT_FOLDER_PROGRAMS : m->folder;
+}
+
+const char *boot_module_name(size_t index)
+{
+    const struct boot_info *boot = boot_info();
+    return index < boot->module_count ? boot->modules[index].name : NULL;
+}
+
+const void *boot_module_data(size_t index, size_t *size_out)
+{
+    const struct boot_info *boot = boot_info();
+    *size_out = 0;
+    if (index >= boot->module_count)
+        return NULL;
+    *size_out = boot->modules[index].size;
+    return phys_to_virt(boot->modules[index].physical);
+}
+
 bool program_find(const char *name, const void **image_out, size_t *size_out)
 {
     return boot_file_find(BOOT_FOLDER_PROGRAMS, name, image_out, size_out);

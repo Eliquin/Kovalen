@@ -664,6 +664,9 @@ void cmd_df(const char *args)
                 fs->device ? fs->device->name : "-", info.label,
                 info.read_only ? " (read-only)" : "");
     }
+    char target[FILE_PATH_MAX];
+    for (size_t i = 0; vfs_bind_at_index(i, path, target); i++)
+        kprintf("  %-12s shows %s\n", path, target);
 }
 
 void cmd_sync(const char *args)

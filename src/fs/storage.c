@@ -4,6 +4,7 @@
 #include "fs/storage.h"
 #include "fs/vfs.h"
 #include "fs/fat.h"
+#include "fs/config_folder.h"
 #include "block/block.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -91,6 +92,7 @@ int storage_mount(struct block_device *dev, const char *path, char *path_out)
     }
     if (path_out != NULL)
         strlcpy(path_out, chosen, FILE_PATH_MAX);
+    config_folder_attach();             /* settings go onto a disk if they can */
     return 0;
 }
 
@@ -98,10 +100,23 @@ int storage_unmount(const char *path)
 {
     char normal[FILE_PATH_MAX];
     int err = vfs_normalize(path, normal);
-    if (err == 0)
-        err = vfs_unmount(normal);
+    if (err < 0)
+        return err;
+    if (strcmp(normal, CONFIG_PATH) == 0)
+        return -EBUSY;                      /* the settings folder stays */
+    /* /config may live on this disk: move it into RAM first (settings and
+     * all), or the disk could never be released. */
+    struct filesystem *fs = vfs_mounted_at(normal);
+    if (fs != NULL) {
+        err = config_folder_detach(fs);
+        if (err < 0)
+            return err;
+    }
+    err = vfs_unmount(normal);
     if (err == 0 && made_by_us(normal))
         vfs_rmdir(normal);                  /* just the empty mount point */
+    if (err < 0 && fs != NULL)
+        config_folder_attach();             /* still mounted: settings go back */
     return err;
 }
 

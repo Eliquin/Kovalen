@@ -611,6 +611,79 @@ static void take_sample(void)
     app_invalidate(DIRTY_CONTENT);
 }
 
+/* ----------------------------------------------------------- settings -- */
+
+/*
+ * Task Manager's settings (settings.h; explained in
+ * res/defaults/taskmgr.conf). It opens the way it was left:
+ *   view.page        processes | performance
+ *   view.graph       cpu | memory (the Performance page's choice)
+ *   view.navigation  the left rail with labels (true) or icons only
+ *   processes.sort   name, pid, status, cpu, memory, threads, handles
+ *   processes.descending
+ *   window.width/height
+ */
+static const char *const page_keys[PAGE_COUNT] = { "processes", "performance" };
+static const char *const graph_keys[PERF_COUNT] = { "cpu", "memory" };
+static const char *const column_keys[COLUMN_COUNT] = {
+    "name", "pid", "status", "cpu", "memory", "threads", "handles",
+};
+
+#define WINDOW_W_DEFAULT 940
+#define WINDOW_H_DEFAULT 640
+
+/* The index of the setting's word in `words`, or `fallback`. */
+static int setting_choice(struct settings *s, const char *section, const char *key,
+                          const char *const *words, int count, int fallback)
+{
+    const char *word = settings_get_string(s, section, key, "");
+    for (int i = 0; i < count; i++)
+        if (strcmp(word, words[i]) == 0)
+            return i;
+    return fallback;
+}
+
+static void load_settings(struct settings *s)
+{
+    app.page = (enum page)setting_choice(s, "view", "page", page_keys, PAGE_COUNT,
+                                         PAGE_PROCESSES);
+    app.perf_item = (enum perf_item)setting_choice(s, "view", "graph", graph_keys, PERF_COUNT,
+                                                   PERF_CPU);
+    app.nav_expanded = settings_get_bool(s, "view", "navigation", true);
+    app.sort_key = (enum column)setting_choice(s, "processes", "sort", column_keys,
+                                               COLUMN_COUNT, COLUMN_NAME);
+    app.sort_descending = settings_get_bool(s, "processes", "descending", false);
+}
+
+/* Write what changed (a word setting only if it differs: the user's file
+ * keeps just their choices). A failure only loses the memory of it. */
+static void set_word(struct settings *s, const char *section, const char *key,
+                     const char *const *words, int count, int value)
+{
+    if (setting_choice(s, section, key, words, count, -1) != value)
+        settings_set_string(s, section, key, words[value]);
+}
+
+static void save_settings(struct settings *s)
+{
+    set_word(s, "view", "page", page_keys, PAGE_COUNT, (int)app.page);
+    set_word(s, "view", "graph", graph_keys, PERF_COUNT, (int)app.perf_item);
+    set_word(s, "processes", "sort", column_keys, COLUMN_COUNT, (int)app.sort_key);
+    if (settings_get_bool(s, "view", "navigation", true) != app.nav_expanded)
+        settings_set_bool(s, "view", "navigation", app.nav_expanded);
+    if (settings_get_bool(s, "processes", "descending", false) != app.sort_descending)
+        settings_set_bool(s, "processes", "descending", app.sort_descending);
+    const struct gfx_surface *surface = wm_window_surface(app.window);
+    if (surface != NULL) {
+        if (surface->width != settings_get_int(s, "window", "width", WINDOW_W_DEFAULT))
+            settings_set_int(s, "window", "width", surface->width);
+        if (surface->height != settings_get_int(s, "window", "height", WINDOW_H_DEFAULT))
+            settings_set_int(s, "window", "height", surface->height);
+    }
+    if (settings_dirty(s))
+        settings_save(s);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
@@ -623,15 +696,23 @@ int main(int argc, char **argv)
 
     ui_init();
     app.visible = true;
-    app.page = PAGE_PROCESSES;
-    app.sort_key = COLUMN_NAME;
-    app.nav_expanded = true;
+    struct settings *prefs = settings_open("taskmgr");     /* NULL: defaults */
+    load_settings(prefs);
     app.hover_row = app.hover_column = app.hover_perf = app.hover_nav = -1;
     take_sample();                      /* the list at once; % after a second */
 
     int err = 0;
-    app.window = wm_window_open("Task Manager", 940, 640, WM_FLAG_RESIZABLE, "taskmgr", &err);
+    int32_t width = (int32_t)settings_get_int_in(prefs, "window", "width", WINDOW_W_DEFAULT,
+                                                 480, 4096);
+    int32_t height = (int32_t)settings_get_int_in(prefs, "window", "height", WINDOW_H_DEFAULT,
+                                                  320, 4096);
+    app.window = wm_window_open("Task Manager", width, height, WM_FLAG_RESIZABLE, "taskmgr",
+                                &err);
+    if (app.window == NULL && (width != WINDOW_W_DEFAULT || height != WINDOW_H_DEFAULT))
+        app.window = wm_window_open("Task Manager", WINDOW_W_DEFAULT, WINDOW_H_DEFAULT,
+                                    WM_FLAG_RESIZABLE, "taskmgr", &err);
     if (app.window == NULL) {
+        settings_close(prefs);
         printf("taskmgr: can't open a window: %s\n", error_name(err));
         return 1;
     }
@@ -698,6 +779,9 @@ int main(int argc, char **argv)
             break;
         }
     }
+    if (status != -EPIPE)
+        save_settings(prefs);
+    settings_close(prefs);
     wm_window_close(app.window);
     if (status == -EPIPE && wm_standalone())
         printf("taskmgr: the screen was taken back (Ctrl+Alt+Backspace)\n");

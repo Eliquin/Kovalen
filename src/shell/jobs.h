@@ -4,6 +4,7 @@
 
 void cmd_run(const char *args);
 void cmd_desktop(const char *args);
+void cmd_config(const char *args);
 void cmd_jobs(const char *args);
 void cmd_kill(const char *args);
 void cmd_programs(const char *args);

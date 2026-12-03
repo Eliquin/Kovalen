@@ -50,8 +50,10 @@ enum purpose {
  * the document has no name yet, that needs the Save as dialog first - so
  * the action waits here and runs when the save succeeded.
  */
-enum action { ACTION_NONE, ACTION_NEW, ACTION_OPEN, ACTION_EXIT };
+enum action { ACTION_NONE, ACTION_NEW, ACTION_OPEN, ACTION_OPEN_RECENT, ACTION_EXIT };
 static enum action pending;
+/* ACTION_OPEN_RECENT: which file. */
+static char recent_pending[FILE_PATH_MAX];
 
 /* The path waiting for "replace it?" (PURPOSE_REPLACE). */
 static char replace_path[FILE_PATH_MAX];
@@ -87,6 +89,88 @@ static char title_shown[WM_TITLE_MAX];
 #define IDLE_MS           300
 #define WHEEL_LINES       3
 
+/* ----------------------------------------------------------- settings -- */
+
+/*
+ * Notepad's settings (settings.h; the defaults with their explanations are
+ * in res/defaults/notepad.conf):
+ *   view.font_size      the text's size in pixels
+ *   window.width/height the window's size, remembered when Notepad closes
+ *   recent.files        the files opened or saved lately, newest first:
+ *                       the File menu lists them, and Open / Save as start
+ *                       in the folder of the newest
+ * Settings are a convenience: if they can't be read or saved, Notepad
+ * works the same, with the defaults.
+ */
+static struct settings *prefs;
+static char recent[RECENT_MAX][FILE_PATH_MAX];
+static size_t recent_count;
+
+#define WINDOW_W_DEFAULT 760
+#define WINDOW_H_DEFAULT 540
+
+/* recent[] from the settings, and into the File menu. */
+static void load_recent(void)
+{
+    const char *items[RECENT_MAX];
+    size_t n = settings_get_list(prefs, "recent", "files", items, RECENT_MAX);
+    recent_count = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (items[i][0] != '/' || strlen(items[i]) >= FILE_PATH_MAX)
+            continue;                       /* only absolute paths count */
+        strlcpy(recent[recent_count++], items[i], FILE_PATH_MAX);
+    }
+    const char *paths[RECENT_MAX];
+    for (size_t i = 0; i < recent_count; i++)
+        paths[i] = recent[i];
+    menu_set_recent(paths, recent_count);
+}
+
+/* The absolute form of path (relative paths are from the working folder). */
+static void absolute_path(const char *path, char *out, size_t size)
+{
+    if (path[0] == '/') {
+        strlcpy(out, path, size);
+        return;
+    }
+    long n = getcwd(out, size);
+    if (n <= 0 || (size_t)n >= size) {
+        strlcpy(out, path, size);
+        return;
+    }
+    snprintf(out + n, size - (size_t)n, "%s%s", out[n - 1] == '/' ? "" : "/", path);
+}
+
+/* `path` was opened or saved: first in the recent files. Another Notepad
+ * may have added files meanwhile: the list is read again first. */
+static void remember_file(const char *path)
+{
+    char full[FILE_PATH_MAX];
+    absolute_path(path, full, sizeof full);
+    settings_refresh(prefs);
+    load_recent();
+    const char *list[RECENT_MAX];
+    size_t n = 0;
+    list[n++] = full;
+    for (size_t i = 0; i < recent_count && n < RECENT_MAX; i++)
+        if (strcmp(recent[i], full) != 0)
+            list[n++] = recent[i];
+    if (settings_set_list(prefs, "recent", "files", list, n) == 0)
+        settings_save(prefs);           /* a failure only loses the list */
+    load_recent();
+}
+
+/* Remember the window's size if it changed. */
+static void remember_window(int32_t width, int32_t height)
+{
+    if (width == settings_get_int(prefs, "window", "width", WINDOW_W_DEFAULT) &&
+        height == settings_get_int(prefs, "window", "height", WINDOW_H_DEFAULT))
+        return;
+    settings_set_int(prefs, "window", "width", width);
+    settings_set_int(prefs, "window", "height", height);
+    settings_save(prefs);
+}
+
 /* ------------------------------------------------------------ helpers -- */
 
 static void set_status(const char *text, bool error)
@@ -106,12 +190,16 @@ static void notice(enum dialog_icon icon, const char *title, const char *text)
  * working directory: where Open and Save as start. */
 static void current_folder(char *out, size_t size)
 {
-    const char *slash = strrchr(app.doc.path, '/');
+    /* The document's folder; for a new one, that of the newest recent file. */
+    const char *path = app.doc.path[0] != '\0' ? app.doc.path
+                       : recent_count > 0     ? recent[0]
+                                              : "";
+    const char *slash = strrchr(path, '/');
     if (slash != NULL) {
-        size_t n = (size_t)(slash - app.doc.path) + 1;
+        size_t n = (size_t)(slash - path) + 1;
         if (n >= size)
             n = size - 1;
-        memcpy(out, app.doc.path, n);
+        memcpy(out, path, n);
         out[n] = '\0';
         return;
     }
@@ -329,6 +417,7 @@ static bool save_to(const char *path, char *detail, size_t size)
     int err = doc_save(&app.doc, path, detail, size);
     if (err < 0)
         return false;
+    remember_file(app.doc.path);
     char message[FILE_PATH_MAX + 16];
     snprintf(message, sizeof message, "Saved %s", app.doc.path);
     set_status(message, false);
@@ -337,6 +426,7 @@ static bool save_to(const char *path, char *detail, size_t size)
 }
 
 static void perform(enum action action);
+static bool open_file(const char *path, char *detail, size_t size);
 
 static void open_save_as(const char *value)
 {
@@ -418,6 +508,14 @@ static void perform(enum action action)
         app.dialog.field.anchor = app.dialog.field.cursor;
         break;
     }
+    case ACTION_OPEN_RECENT: {
+        char detail[400];
+        if (!open_file(recent_pending, detail, sizeof detail))
+            notice(ICON_ERROR, "Open", detail);
+        else if (detail[0] != '\0')
+            notice(app.doc.read_only ? ICON_WARNING : ICON_INFO, "Open", detail);
+        break;
+    }
     case ACTION_EXIT:
         quit = true;
         break;
@@ -433,6 +531,7 @@ static bool open_file(const char *path, char *detail, size_t size)
     if (err < 0)
         return false;
     reset_view();
+    remember_file(app.doc.path);
     return true;
 }
 
@@ -569,6 +668,15 @@ static void execute(enum command command)
         changed(first, last, select_all_operation(&app.doc), false);
         break;
     case CMD_NONE:
+        break;
+    default:
+        if (command >= CMD_RECENT_FIRST && command <= CMD_RECENT_LAST) {
+            size_t i = (size_t)(command - CMD_RECENT_FIRST);
+            if (i < recent_count) {
+                strlcpy(recent_pending, recent[i], sizeof recent_pending);
+                request(ACTION_OPEN_RECENT);
+            }
+        }
         break;
     }
 }
@@ -1079,7 +1187,10 @@ int main(int argc, char **argv)
 
     fonts.ui = gfx_font_get(GFX_FONT_SANS, 13);
     fonts.ui_bold = gfx_font_get(GFX_FONT_SANS_BOLD, 13);
-    fonts.text = gfx_font_get(GFX_FONT_MONO, 14);
+    prefs = settings_open("notepad");   /* NULL: the defaults below */
+    load_recent();
+    fonts.text = gfx_font_get(GFX_FONT_MONO,
+                              (int32_t)settings_get_int_in(prefs, "view", "font_size", 14, 8, 72));
     /* One cell = the advance of a space (fonts measure in 1/16 pixels),
      * rounded up so neighbouring letters never touch. */
     fonts.cell = (gfx_font_glyph(fonts.text, ' ')->advance + 15) / 16;
@@ -1096,9 +1207,17 @@ int main(int argc, char **argv)
         open_argument(argv[1], message, sizeof message, &icon);
 
     int err = 0;
-    window = wm_window_open("Notepad", 760, 540, WM_FLAG_RESIZABLE, "notepad", &err);
+    int32_t width = (int32_t)settings_get_int_in(prefs, "window", "width", WINDOW_W_DEFAULT,
+                                                 320, 4096);
+    int32_t height = (int32_t)settings_get_int_in(prefs, "window", "height", WINDOW_H_DEFAULT,
+                                                  200, 4096);
+    window = wm_window_open("Notepad", width, height, WM_FLAG_RESIZABLE, "notepad", &err);
+    if (window == NULL && (width != WINDOW_W_DEFAULT || height != WINDOW_H_DEFAULT))
+        window = wm_window_open("Notepad", WINDOW_W_DEFAULT, WINDOW_H_DEFAULT,
+                                WM_FLAG_RESIZABLE, "notepad", &err);   /* too big here */
     if (window == NULL) {
         printf("notepad: can't open a window: %s\n", error_name(err));
+        settings_close(prefs);
         doc_free(&app.doc);
         return 1;
     }
@@ -1157,6 +1276,9 @@ int main(int argc, char **argv)
 
     if (gone)
         rescue_unsaved();
+    else
+        remember_window(app.view.width, app.view.height);
+    settings_close(prefs);
     wm_window_close(window);
     doc_free(&app.doc);
     free(app.clipboard);
