@@ -72,6 +72,17 @@ void *vmm_alloc(size_t pages, unsigned flags);
 /* Free memory from vmm_alloc. `pages` must be the same number. */
 void vmm_free(void *address, size_t pages);
 
+/*
+ * Map `size` bytes of PHYSICAL address space starting at `pa` (device
+ * registers, ACPI tables) at a new kernel address, with `flags` (normally
+ * VMM_UNCACHED, plus VMM_WRITE). Returns the address matching `pa`
+ * (keeping its offset within the page), or NULL. vmm_unmap_physical()
+ * undoes it with the same address and size; the physical memory is never
+ * freed - it isn't ours.
+ */
+void *vmm_map_physical(phys_addr_t pa, size_t size, unsigned flags);
+void  vmm_unmap_physical(void *address, size_t size);
+
 /* Is `va` one of the guard pages (used to explain crashes)? */
 bool vmm_is_guard_page(uintptr_t va);
 

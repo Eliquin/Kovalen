@@ -17,6 +17,7 @@
  */
 #include <stdint.h>
 #include "shell/jobs.h"
+#include "shell/common.h"
 #include "proc/process.h"
 #include "proc/programs.h"
 #include "abi/exceptions.h"
@@ -25,6 +26,7 @@
 #include "lib/kprintf.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "mm/kheap.h"
 
 #define MAX_JOBS 16
 
@@ -60,39 +62,6 @@ void jobs_reap(void)
     }
 }
 
-/*
- * Split `line` into words, in place. Double quotes group words:
- * run args "two words" -> args, two words. Returns the number of words,
- * or -1 if there are too many / a quote isn't closed.
- */
-static int split_words(char *line, const char **words, int max)
-{
-    int count = 0;
-    char *p = line;
-    for (;;) {
-        while (*p == ' ')
-            p++;
-        if (*p == '\0')
-            return count;
-        if (count == max)
-            return -1;
-        if (*p == '"') {
-            words[count++] = ++p;
-            while (*p && *p != '"')
-                p++;
-            if (*p != '"')
-                return -1;
-        } else {
-            words[count++] = p;
-            while (*p && *p != ' ')
-                p++;
-            if (*p == '\0')
-                return count;
-        }
-        *p++ = '\0';
-    }
-}
-
 /* Wait for a foreground program; Ctrl+C kills it. */
 static void wait_foreground(struct process *p)
 {
@@ -116,10 +85,10 @@ static void wait_foreground(struct process *p)
 
 void cmd_run(const char *args)
 {
-    char line[256];
+    char line[SHELL_LINE_MAX];
     strlcpy(line, args, sizeof line);
     const char *words[SPAWN_MAX_ARGS + 1];
-    int count = split_words(line, words, SPAWN_MAX_ARGS + 1);
+    int count = shell_split(line, words, SPAWN_MAX_ARGS + 1);
     if (count <= 0) {
         kprintf("Usage: run <program> [arguments...] [&]   ('programs' lists them)\n");
         return;
@@ -145,7 +114,7 @@ void cmd_run(const char *args)
     }
 
     struct process *p;
-    int err = process_spawn(words[0], words, (size_t)count, NULL, &p);
+    int err = process_spawn_in(words[0], words, (size_t)count, NULL, shell_cwd(), &p);
     if (err < 0) {
         kprintf("run: can't start '%s': %s\n", words[0], error_name(err));
         return;
@@ -206,4 +175,27 @@ void cmd_programs(const char *args)
     kprintf("Programs (start one with 'run <name>'):\n");
     for (size_t i = 0; i < count; i++)
         kprintf("  %s\n", program_name(i));
+}
+
+void jobs_stop_all(void)
+{
+    enum { MAX_PROCESSES = 128 };
+    struct process_info *list = kmalloc(MAX_PROCESSES * sizeof *list);
+    if (list == NULL)
+        return;
+    size_t count = process_snapshot(list, MAX_PROCESSES);
+    uint64_t deadline = timer_deadline_ms(2000);
+    for (size_t i = 0; i < count; i++) {
+        if (list[i].state != PROCESS_ALIVE)
+            continue;
+        struct process *p = process_find(list[i].pid);
+        if (p == NULL)
+            continue;
+        process_kill(p);
+        int code;
+        process_wait(p, &code, false, deadline);
+        process_put(p);
+    }
+    kfree(list);
+    jobs_reap();
 }

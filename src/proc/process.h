@@ -49,6 +49,7 @@
 #include "sync/mutex.h"
 #include "proc/object.h"
 #include "abi/syscall.h"
+#include "abi/file.h"
 
 struct interrupt_frame;
 struct thread;
@@ -92,6 +93,9 @@ struct process {
     uint64_t           magic;
     int64_t            pid;
     char               name[PROGRAM_NAME_MAX];
+    /* The working directory: relative paths in file system calls start
+     * here. Only the process itself changes it (SYS_CHDIR). */
+    char               cwd[FILE_PATH_MAX];
 
     struct address_space *space;    /* NULL once the process has exited     */
     struct thread     *thread;      /* its thread (we hold its handle)      */
@@ -120,17 +124,25 @@ struct process {
     uint64_t           start_argv;
 };
 
+/* Largest program file process_spawn will load. */
+#define PROGRAM_FILE_MAX   (16u << 20)
+
 /*
- * Start `program` (a boot module name) with the given arguments (kernel
+ * Start `program` - a name in /bin ("hello") or a full path
+ * ("/disk/apps/hello") - with the given arguments (kernel
  * strings; argv[0] is conventionally the program name). `parent` is the
  * process starting it, or NULL for the kernel.
  * On success returns 0 and *out = the new process, with a reference for
  * the creator: kernel callers must later process_release() it; for a user
  * parent, the reference lives in the parent's list of children.
- * Errors: -ENOENT, -ENOEXEC, -E2BIG, -ENOMEM.
+ * Errors: -ENOENT, -ENOEXEC, -E2BIG, -ENOMEM, -EIO (and other file errors).
  */
 int  process_spawn(const char *program, const char *const *argv, size_t argc,
                    struct process *parent, struct process **out);
+/* The same, starting in working directory `cwd` (absolute) instead of the
+ * parent's (or "/"). Relative program paths ("tools/x") start from cwd. */
+int  process_spawn_in(const char *program, const char *const *argv, size_t argc,
+                      struct process *parent, const char *cwd, struct process **out);
 
 /* Wait for `p` to finish, until `deadline` (in timer ticks; WAIT_FOREVER:
  * no limit; timer_ticks(): just check), interruptibly if asked.

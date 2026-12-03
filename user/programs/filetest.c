@@ -1,0 +1,323 @@
+/*
+ * filetest - checks the file system calls from a user program.
+ *
+ *     run filetest            test in /tmp (RAM)
+ *     run filetest /disk      test on the FAT32 disk too
+ *
+ * It creates a scratch directory "filetest.tmp" in each place, exercises
+ * every file call (and the errors they must give), and removes everything
+ * again. Exit code = number of failures (0 = all passed).
+ */
+#include "learnos.h"
+
+static int failures;
+
+#define EXPECT(call, expected)                                                 \
+    do {                                                                       \
+        int64_t got_ = (int64_t)(call);                                        \
+        if (got_ != (int64_t)(expected)) {                                     \
+            printf("filetest: FAILED line %d: %s = %ld, expected %ld\n",       \
+                   __LINE__, #call, (long)got_, (long)(expected));             \
+            failures++;                                                        \
+        }                                                                      \
+    } while (0)
+
+#define BIG_SIZE   (1u << 20)               /* 1 MiB */
+
+/* A recognisable byte for every offset (not a multiple of any cluster). */
+static uint8_t pattern(uint32_t offset)
+{
+    return (uint8_t)((offset * 7u) ^ (offset >> 9));
+}
+
+static void test_basic_file(void)
+{
+    int h = file_open("a.txt", FILE_READ | FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE);
+    EXPECT(h >= 0, 1);
+    EXPECT(file_open("a.txt", FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE), -EEXIST);
+    EXPECT(file_write(h, "hello, world\n", 13), 13);
+    EXPECT(file_seek(h, 0, SEEK_CUR), 13);
+    EXPECT(file_seek(h, 0, SEEK_SET), 0);
+    char buffer[64];
+    memset(buffer, 0, sizeof buffer);
+    EXPECT(file_read(h, buffer, sizeof buffer), 13);
+    EXPECT(memcmp(buffer, "hello, world\n", 13), 0);
+    EXPECT(file_read(h, buffer, sizeof buffer), 0);         /* end of file */
+
+    /* Overwrite in the middle, then check. */
+    EXPECT(file_seek(h, 7, SEEK_SET), 7);
+    EXPECT(file_write(h, "WORLD", 5), 5);
+    EXPECT(file_seek(h, -13, SEEK_END), 0);
+    EXPECT(file_read(h, buffer, 13), 13);
+    EXPECT(memcmp(buffer, "hello, WORLD\n", 13), 0);
+    EXPECT(file_seek(h, -1, SEEK_SET), -EINVAL);
+
+    struct file_info info;
+    EXPECT(file_fstat(h, &info), 0);
+    EXPECT(info.type, FILE_TYPE_FILE);
+    EXPECT(info.size, 13);
+    EXPECT(info.modified > 1600000000, 1);
+
+    /* Shrink, then grow: the new part must read as zeros. */
+    EXPECT(file_truncate(h, 5), 0);
+    EXPECT(file_truncate(h, 9), 0);
+    EXPECT(file_seek(h, 0, SEEK_SET), 0);
+    EXPECT(file_read(h, buffer, sizeof buffer), 9);
+    EXPECT(memcmp(buffer, "hello\0\0\0\0", 9), 0);
+
+    /* Writing past the end leaves a hole of zeros. */
+    EXPECT(file_seek(h, 100, SEEK_SET), 100);
+    EXPECT(file_write(h, "!", 1), 1);
+    EXPECT(file_fstat(h, &info), 0);
+    EXPECT(info.size, 101);
+    EXPECT(file_seek(h, 9, SEEK_SET), 9);
+    EXPECT(file_read(h, buffer, 50), 50);
+    bool zeros = true;
+    for (int i = 0; i < 50; i++)
+        zeros = zeros && buffer[i] == 0;
+    EXPECT(zeros, true);
+    EXPECT(handle_close(h), 0);
+
+    /* Append mode always writes at the end. */
+    h = file_open("a.txt", FILE_WRITE | FILE_APPEND);
+    EXPECT(h >= 0, 1);
+    EXPECT(file_write(h, "XY", 2), 2);
+    EXPECT(handle_close(h), 0);
+    EXPECT(file_stat("a.txt", &info), 0);
+    EXPECT(info.size, 103);
+
+    /* A read-only handle can't write, and vice versa. */
+    h = file_open("a.txt", FILE_READ);
+    EXPECT(file_write(h, "z", 1), -EPERM);
+    EXPECT(file_truncate(h, 0), -EPERM);
+    EXPECT(handle_close(h), 0);
+    h = file_open("a.txt", FILE_WRITE | FILE_TRUNCATE);
+    EXPECT(file_read(h, buffer, 1), -EPERM);
+    EXPECT(file_fstat(h, &info), 0);
+    EXPECT(info.size, 0);
+    EXPECT(handle_close(h), 0);
+    EXPECT(file_delete("a.txt"), 0);
+    EXPECT(file_stat("a.txt", &info), -ENOENT);
+}
+
+static void test_big_file(void)
+{
+    uint8_t *data = malloc(BIG_SIZE);
+    if (data == NULL) {
+        printf("filetest: out of memory\n");
+        failures++;
+        return;
+    }
+    for (uint32_t i = 0; i < BIG_SIZE; i++)
+        data[i] = pattern(i);
+    int h = file_open("big.bin", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    EXPECT(h >= 0, 1);
+    /* In odd-sized pieces, to cross every kind of boundary. */
+    uint32_t done = 0;
+    while (done < BIG_SIZE) {
+        uint32_t piece = BIG_SIZE - done < 12345 ? BIG_SIZE - done : 12345;
+        long n = file_write(h, data + done, piece);
+        if (n != (long)piece) {
+            EXPECT(n, piece);
+            break;
+        }
+        done += piece;
+    }
+    EXPECT(handle_close(h), 0);
+
+    memset(data, 0, BIG_SIZE);
+    h = file_open("big.bin", FILE_READ);
+    EXPECT(file_read(h, data, BIG_SIZE), BIG_SIZE);
+    uint32_t wrong = 0;
+    for (uint32_t i = 0; i < BIG_SIZE; i++)
+        wrong += data[i] != pattern(i);
+    EXPECT(wrong, 0);
+    /* Random access. */
+    uint8_t byte = 0;
+    EXPECT(file_seek(h, 777777, SEEK_SET), 777777);
+    EXPECT(file_read(h, &byte, 1), 1);
+    EXPECT(byte, pattern(777777));
+    EXPECT(handle_close(h), 0);
+    free(data);
+    EXPECT(file_delete("big.bin"), 0);
+}
+
+static void test_directories(void)
+{
+    EXPECT(dir_create("sub"), 0);
+    EXPECT(dir_create("sub"), -EEXIST);
+    EXPECT(dir_create("sub/deeper"), 0);
+    const char *names[] = { "one.txt", "Two Words.txt", "a-rather-long-file-name.text",
+                            "UPPER.TXT" };
+    for (int i = 0; i < 4; i++) {
+        char path[128];
+        snprintf(path, sizeof path, "sub/%s", names[i]);
+        int h = file_open(path, FILE_WRITE | FILE_CREATE);
+        EXPECT(h >= 0, 1);
+        EXPECT(file_write(h, names[i], strlen(names[i])), (long)strlen(names[i]));
+        EXPECT(handle_close(h), 0);
+    }
+
+    /* List it: every name exactly once, plus "deeper". */
+    int d = file_open("sub", FILE_READ | FILE_DIRECTORY);
+    EXPECT(d >= 0, 1);
+    struct file_entry entry;
+    int seen[5] = { 0 };
+    int r;
+    while ((r = dir_read(d, &entry)) == 1) {
+        for (int i = 0; i < 4; i++)
+            if (strcmp(entry.name, names[i]) == 0) {
+                seen[i]++;
+                EXPECT(entry.size, strlen(names[i]));
+                EXPECT(entry.type, FILE_TYPE_FILE);
+            }
+        if (strcmp(entry.name, "deeper") == 0) {
+            seen[4]++;
+            EXPECT(entry.type, FILE_TYPE_DIR);
+        }
+    }
+    EXPECT(r, 0);
+    for (int i = 0; i < 5; i++)
+        EXPECT(seen[i], 1);
+    EXPECT(file_seek(d, 0, SEEK_SET), 0);              /* start over */
+    EXPECT(dir_read(d, &entry), 1);
+    EXPECT(file_read(d, &entry, 1), -EISDIR);
+    EXPECT(handle_close(d), 0);
+    EXPECT(file_open("sub", FILE_WRITE), -EISDIR);
+    EXPECT(file_open("sub/one.txt", FILE_READ | FILE_DIRECTORY), -ENOTDIR);
+
+    /* Names are found regardless of case (FAT) or exactly (RAM). */
+    struct file_info info;
+    EXPECT(file_stat("sub/one.txt", &info), 0);
+    EXPECT(file_stat("sub/deeper/../one.txt", &info), 0);
+    EXPECT(file_stat("sub/one.txt/x", &info), -ENOTDIR);
+    EXPECT(file_stat("sub/nothing", &info), -ENOENT);
+
+    /* Rename and move. An open file can't be renamed or deleted. */
+    int h = file_open("sub/one.txt", FILE_READ);
+    EXPECT(file_rename("sub/one.txt", "sub/uno.txt"), -EBUSY);
+    EXPECT(file_delete("sub/one.txt"), -EBUSY);
+    EXPECT(handle_close(h), 0);
+    EXPECT(file_rename("sub/one.txt", "sub/uno.txt"), 0);
+    EXPECT(file_stat("sub/one.txt", &info), -ENOENT);
+    EXPECT(file_stat("sub/uno.txt", &info), 0);
+    EXPECT(info.size, 7);
+    EXPECT(file_rename("sub/uno.txt", "sub/UPPER.TXT"), -EEXIST);
+    EXPECT(file_rename("sub/uno.txt", "sub/deeper/moved.txt"), 0);
+    EXPECT(file_rename("sub/deeper", "moved-dir"), 0);
+    EXPECT(file_stat("moved-dir/moved.txt", &info), 0);
+    EXPECT(file_rename("moved-dir", "moved-dir/inside"), -EINVAL);
+    /* A moved directory's ".." must lead to its new parent. */
+    EXPECT(file_stat("moved-dir/../sub/UPPER.TXT", &info), 0);
+
+    /* Removing: not-empty directories and wrong types are refused. */
+    EXPECT(dir_delete("sub"), -ENOTEMPTY);
+    EXPECT(dir_delete("sub/UPPER.TXT"), -ENOTDIR);
+    EXPECT(file_delete("moved-dir"), -EISDIR);
+    EXPECT(file_delete("moved-dir/moved.txt"), 0);
+    EXPECT(dir_delete("moved-dir"), 0);
+    for (int i = 1; i < 4; i++) {
+        char path[128];
+        snprintf(path, sizeof path, "sub/%s", names[i]);
+        EXPECT(file_delete(path), 0);
+    }
+    EXPECT(dir_delete("sub"), 0);
+}
+
+static void test_many_files(void)
+{
+    /* Enough long names to need several directory clusters. */
+    EXPECT(dir_create("many"), 0);
+    for (int i = 0; i < 150; i++) {
+        char path[96];
+        snprintf(path, sizeof path, "many/a file with a long name number %d.dat", i);
+        int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE);
+        if (h < 0) {
+            EXPECT(h, 0);
+            break;
+        }
+        handle_close(h);
+    }
+    int d = file_open("many", FILE_READ | FILE_DIRECTORY);
+    struct file_entry entry;
+    int count = 0;
+    while (dir_read(d, &entry) == 1)
+        count++;
+    handle_close(d);
+    EXPECT(count, 150);
+    for (int i = 0; i < 150; i++) {
+        char path[96];
+        snprintf(path, sizeof path, "many/a file with a long name number %d.dat", i);
+        EXPECT(file_delete(path), 0);
+    }
+    EXPECT(dir_delete("many"), 0);
+}
+
+static void test_bad_arguments(void)
+{
+    EXPECT(file_open((const char *)0xffffffff80000000ull, FILE_READ), -EFAULT);
+    EXPECT(file_open("x", 0), -EINVAL);
+    EXPECT(file_open("x", 0x1000 | FILE_READ), -EINVAL);
+    EXPECT(file_open("x", FILE_READ | FILE_TRUNCATE), -EINVAL);
+    EXPECT(file_open("", FILE_READ), -EINVAL);
+    EXPECT(file_read(12345, NULL, 0), -EBADF);
+    int h = file_open("bad.txt", FILE_READ | FILE_WRITE | FILE_CREATE);
+    EXPECT(file_read(h, (void *)0xffffffff80000000ull, 16), -EFAULT);
+    EXPECT(file_write(h, (const void *)0x1000, 16), -EFAULT);
+    EXPECT(file_fstat(h, (struct file_info *)0x1000), -EFAULT);
+    EXPECT(file_seek(h, 0, 7), -EINVAL);
+    EXPECT(handle_close(h), 0);
+    EXPECT(file_delete("bad.txt"), 0);
+    EXPECT(file_open("/bin/hello", FILE_WRITE), -EROFS);
+    EXPECT(file_delete("/bin/hello"), -EROFS);
+    EXPECT(dir_create("/bin/x"), -EROFS);
+    EXPECT(file_rename("/tmp/nothing", "/bin/x"), -EXDEV);
+    EXPECT(dir_delete("/tmp"), -EBUSY);                  /* a mount point */
+    char tiny[2];
+    EXPECT(getcwd(tiny, sizeof tiny) == -ERANGE || getcwd(tiny, sizeof tiny) == 1, 1);
+}
+
+/* Run every test in directory `base`. */
+static void test_in(const char *base)
+{
+    char start[FILE_PATH_MAX], path[FILE_PATH_MAX];
+    struct fs_info fs;
+    int err = fs_info(base, &fs);
+    if (err < 0) {
+        printf("filetest: %s: %s\n", base, error_name(err));
+        failures++;
+        return;
+    }
+    printf("filetest: testing in %s (%s, %lu KiB free)\n", base, fs.type,
+           (unsigned long)(fs.free_bytes / 1024));
+    EXPECT(getcwd(start, sizeof start) > 0, 1);
+    snprintf(path, sizeof path, "%s/filetest.tmp", base);
+    EXPECT(dir_create(path), 0);
+    EXPECT(chdir(path), 0);
+    EXPECT(getcwd(path, sizeof path) > 0, 1);
+    test_basic_file();
+    test_big_file();
+    test_directories();
+    test_many_files();
+    test_bad_arguments();
+    EXPECT(chdir(".."), 0);
+    EXPECT(dir_delete("filetest.tmp"), 0);
+    EXPECT(chdir(start), 0);
+    EXPECT(fs_sync(), 0);
+    struct fs_info after;
+    EXPECT(fs_info(base, &after), 0);
+    if (strcmp(fs.type, "fat32") == 0)
+        EXPECT(after.free_bytes, fs.free_bytes);        /* nothing leaked */
+}
+
+int main(int argc, char **argv)
+{
+    test_in("/tmp");
+    for (int i = 1; i < argc; i++)
+        test_in(argv[i]);
+    if (failures == 0)
+        printf("filetest: all tests passed\n");
+    else
+        printf("filetest: %d FAILED\n", failures);
+    return failures;
+}

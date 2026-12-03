@@ -7,6 +7,7 @@
 
 void pic_init(void);
 void pic_unmask(int irq);
+void pic_mask(int irq);
 void pic_send_eoi(int irq);
 
 /* True if this IRQ was a hardware glitch and must be ignored. */

@@ -1,0 +1,301 @@
+/*
+ * syscall_file.c - the file system calls: user programs using the VFS.
+ *
+ * Same rules as syscall.c: every pointer is only touched through
+ * copy_from_user / copy_to_user, paths are copied into the kernel before
+ * they are used, and every error comes back as a negative number.
+ *
+ * Data is moved through a kernel BOUNCE BUFFER, a chunk at a time: the
+ * filesystem never touches user memory itself. (It holds its lock while it
+ * works; a page fault on a user address at that moment would be a mess.)
+ * A transfer that fails half-way reports the bytes done so far, like a
+ * short read or write on any other system.
+ */
+#include "proc/syscall_file.h"
+#include "proc/process.h"
+#include "proc/uaccess.h"
+#include "proc/object.h"
+#include "fs/vfs.h"
+#include "mm/kheap.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+
+#define BOUNCE_SIZE  (16u * 1024)          /* bytes moved per step             */
+#define IO_MAX       (64u << 20)           /* largest single read/write        */
+
+#define UNUSED3(a, b, c) ((void)(a), (void)(b), (void)(c))
+
+static struct process *self(void)
+{
+    return process_current();
+}
+
+/* Copy a path from the program and make it absolute (from the working
+ * directory) and canonical. */
+static int user_path(uint64_t user_pointer, char *out)
+{
+    char *raw = kmalloc(FILE_PATH_MAX);
+    if (raw == NULL)
+        return -ENOMEM;
+    long length = copy_string_from_user(raw, (const char *)user_pointer, FILE_PATH_MAX);
+    int err = length < 0 ? (int)length : vfs_join(self()->cwd, raw, out);
+    kfree(raw);
+    return err;
+}
+
+/* The open file behind a handle, with a new reference (vfs_close it). */
+static int get_file(uint64_t handle, uint32_t rights, struct vfs_file **out)
+{
+    struct kobject *object;
+    int err = handle_get(&self()->handles, (int)handle, KOBJECT_FILE, rights, &object, NULL);
+    if (err == 0)
+        *out = vfs_file_from_object(object);
+    return err;
+}
+
+FILE_SYSCALL(sys_file_open)
+{
+    UNUSED3(a3, a4, a5);
+    unsigned flags = (unsigned)a2;
+    if (a2 > UINT32_MAX || (flags & ~FILE_OPEN_FLAGS))
+        return -EINVAL;
+    if (!(flags & (FILE_READ | FILE_WRITE)))
+        return -EINVAL;                     /* open it for something */
+    char path[FILE_PATH_MAX];
+    int err = user_path(a1, path);
+    if (err < 0)
+        return err;
+    struct vfs_file *file = NULL;
+    err = vfs_open(path, flags, &file);
+    if (err < 0)
+        return err;
+    uint32_t rights = RIGHT_TRANSFER | ((flags & FILE_READ) ? RIGHT_READ : 0) |
+                      ((flags & FILE_WRITE) ? RIGHT_WRITE : 0);
+    int handle = handle_install(&self()->handles, &file->object, rights);
+    vfs_close(file);                        /* the handle has its own reference */
+    return handle;
+}
+
+FILE_SYSCALL(sys_file_read)
+{
+    UNUSED3(a4, a5, 0);
+    size_t size = a3 > IO_MAX ? IO_MAX : (size_t)a3;
+    if (size > 0 && !user_range_ok(a2, size))
+        return -EFAULT;
+    struct vfs_file *file = NULL;
+    int err = get_file(a1, RIGHT_READ, &file);
+    if (err < 0)
+        return err;
+    uint8_t *bounce = size ? kmalloc(size < BOUNCE_SIZE ? size : BOUNCE_SIZE) : NULL;
+    int64_t done = 0;
+    if (size > 0 && bounce == NULL)
+        done = -ENOMEM;
+    while (done >= 0 && (size_t)done < size) {
+        size_t chunk = size - (size_t)done < BOUNCE_SIZE ? size - (size_t)done : BOUNCE_SIZE;
+        long n = vfs_read(file, bounce, chunk);
+        if (n < 0) {
+            done = done ? done : n;
+            break;
+        }
+        if (n > 0 && copy_to_user((uint8_t *)a2 + done, bounce, (size_t)n) < 0) {
+            /* The data was consumed but can't be delivered: put the
+             * position back so it isn't silently lost. */
+            vfs_seek(file, -n, SEEK_CUR);
+            done = done ? done : -EFAULT;
+            break;
+        }
+        done += n;
+        if ((size_t)n < chunk)
+            break;                          /* end of file */
+    }
+    kfree(bounce);
+    vfs_close(file);
+    return done;
+}
+
+FILE_SYSCALL(sys_file_write)
+{
+    UNUSED3(a4, a5, 0);
+    size_t size = a3 > IO_MAX ? IO_MAX : (size_t)a3;
+    if (size > 0 && !user_range_ok(a2, size))
+        return -EFAULT;
+    struct vfs_file *file = NULL;
+    int err = get_file(a1, RIGHT_WRITE, &file);
+    if (err < 0)
+        return err;
+    uint8_t *bounce = size ? kmalloc(size < BOUNCE_SIZE ? size : BOUNCE_SIZE) : NULL;
+    int64_t done = 0;
+    if (size > 0 && bounce == NULL)
+        done = -ENOMEM;
+    if (size == 0)
+        done = vfs_write(file, NULL, 0);    /* still checks it's writable */
+    while (done >= 0 && (size_t)done < size) {
+        size_t chunk = size - (size_t)done < BOUNCE_SIZE ? size - (size_t)done : BOUNCE_SIZE;
+        if (copy_from_user(bounce, (const uint8_t *)a2 + done, chunk) < 0) {
+            done = done ? done : -EFAULT;
+            break;
+        }
+        long n = vfs_write(file, bounce, chunk);
+        if (n < 0) {
+            done = done ? done : n;
+            break;
+        }
+        done += n;
+        if ((size_t)n < chunk)
+            break;                          /* the disk is full */
+    }
+    kfree(bounce);
+    vfs_close(file);
+    return done;
+}
+
+FILE_SYSCALL(sys_file_seek)
+{
+    UNUSED3(a4, a5, 0);
+    if (a3 > SEEK_END)
+        return -EINVAL;
+    struct vfs_file *file = NULL;
+    int err = get_file(a1, 0, &file);
+    if (err < 0)
+        return err;
+    int64_t result = vfs_seek(file, (int64_t)a2, (int)a3);
+    vfs_close(file);
+    return result;
+}
+
+FILE_SYSCALL(sys_file_truncate)
+{
+    UNUSED3(a3, a4, a5);
+    struct vfs_file *file = NULL;
+    int err = get_file(a1, RIGHT_WRITE, &file);
+    if (err < 0)
+        return err;
+    err = vfs_truncate(file, a2);
+    vfs_close(file);
+    return err;
+}
+
+FILE_SYSCALL(sys_file_fstat)
+{
+    UNUSED3(a3, a4, a5);
+    struct vfs_file *file = NULL;
+    int err = get_file(a1, 0, &file);
+    if (err < 0)
+        return err;
+    struct file_info info;
+    err = vfs_fstat(file, &info);
+    vfs_close(file);
+    if (err == 0 && copy_to_user((void *)a2, &info, sizeof info) < 0)
+        err = -EFAULT;
+    return err;
+}
+
+FILE_SYSCALL(sys_dir_read)
+{
+    UNUSED3(a3, a4, a5);
+    struct vfs_file *file = NULL;
+    int err = get_file(a1, RIGHT_READ, &file);
+    if (err < 0)
+        return err;
+    struct file_entry *entry = kmalloc(sizeof *entry);
+    int result = entry ? vfs_readdir(file, entry) : -ENOMEM;
+    vfs_close(file);
+    if (result > 0 && copy_to_user((void *)a2, entry, sizeof *entry) < 0)
+        result = -EFAULT;
+    kfree(entry);
+    return result;
+}
+
+FILE_SYSCALL(sys_file_stat)
+{
+    UNUSED3(a3, a4, a5);
+    char path[FILE_PATH_MAX];
+    int err = user_path(a1, path);
+    struct file_info info;
+    if (err == 0)
+        err = vfs_stat(path, &info);
+    if (err == 0 && copy_to_user((void *)a2, &info, sizeof info) < 0)
+        err = -EFAULT;
+    return err;
+}
+
+/* The calls that take one path and return 0 or an error. */
+static int64_t path_call(uint64_t user_pointer, int (*fn)(const char *path))
+{
+    char path[FILE_PATH_MAX];
+    int err = user_path(user_pointer, path);
+    return err < 0 ? err : fn(path);
+}
+
+FILE_SYSCALL(sys_dir_create)
+{
+    UNUSED3(a2, a3, a4); (void)a5;
+    return path_call(a1, vfs_mkdir);
+}
+
+FILE_SYSCALL(sys_file_delete)
+{
+    UNUSED3(a2, a3, a4); (void)a5;
+    return path_call(a1, vfs_unlink);
+}
+
+FILE_SYSCALL(sys_dir_delete)
+{
+    UNUSED3(a2, a3, a4); (void)a5;
+    return path_call(a1, vfs_rmdir);
+}
+
+FILE_SYSCALL(sys_rename)
+{
+    UNUSED3(a3, a4, a5);
+    char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
+    int err = user_path(a1, from);
+    if (err == 0)
+        err = user_path(a2, to);
+    return err < 0 ? err : vfs_rename(from, to);
+}
+
+FILE_SYSCALL(sys_fs_sync)
+{
+    UNUSED3(a1, a2, a3); (void)a4; (void)a5;
+    return vfs_sync_all();
+}
+
+FILE_SYSCALL(sys_fs_info)
+{
+    UNUSED3(a3, a4, a5);
+    char path[FILE_PATH_MAX];
+    int err = user_path(a1, path);
+    struct fs_info info;
+    if (err == 0)
+        err = vfs_statfs(path, &info);
+    if (err == 0 && copy_to_user((void *)a2, &info, sizeof info) < 0)
+        err = -EFAULT;
+    return err;
+}
+
+FILE_SYSCALL(sys_chdir)
+{
+    UNUSED3(a2, a3, a4); (void)a5;
+    char path[FILE_PATH_MAX];
+    int err = user_path(a1, path);
+    struct file_info info;
+    if (err == 0)
+        err = vfs_stat(path, &info);
+    if (err == 0 && info.type != FILE_TYPE_DIR)
+        err = -ENOTDIR;
+    if (err == 0)
+        strlcpy(self()->cwd, path, sizeof self()->cwd);
+    return err;
+}
+
+FILE_SYSCALL(sys_getcwd)
+{
+    UNUSED3(a3, a4, a5);
+    size_t length = strlen(self()->cwd);
+    if (a2 < length + 1)
+        return -ERANGE;
+    if (copy_to_user((void *)a1, self()->cwd, length + 1) < 0)
+        return -EFAULT;
+    return (int64_t)length;
+}

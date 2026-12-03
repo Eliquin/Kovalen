@@ -39,6 +39,24 @@ void idt_init(void);
 void irq_register(int irq, irq_handler_t handler);
 
 /*
+ * SHARED interrupt lines. PCI devices often share one IRQ line: when it
+ * fires, every handler on the line is asked "was it you?" and returns true
+ * if its device really had something to report (and has quietened it).
+ *
+ * If the line keeps firing and NO handler claims it (a device we have no
+ * driver for is stuck signalling), the line would freeze the machine in
+ * an endless stream of interrupts. So after many unclaimed interrupts in a
+ * row the line is masked, with a warning, and its drivers must manage
+ * without it: every driver using a shared line must also notice finished
+ * work by itself (with a timeout), never rely only on the interrupt.
+ *
+ * Returns 0, or -EBUSY (the line has an exclusive handler, or is full).
+ */
+typedef bool (*shared_irq_handler_t)(void *context);
+int  irq_register_shared(int irq, shared_irq_handler_t handler, void *context);
+void irq_unregister_shared(int irq, shared_irq_handler_t handler, void *context);
+
+/*
  * Is the CPU running a hardware interrupt handler right now? Code that
  * might sleep (wait for a lock, a key, ...) must never run there: an
  * interrupt handler isn't a thread, so there is nothing to put to sleep.

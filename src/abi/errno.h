@@ -26,13 +26,21 @@
 #define EFAULT   14     /* bad address (memory that isn't accessible)       */
 #define EBUSY    16     /* resource is in use                               */
 #define EEXIST   17     /* already exists                                   */
+#define EXDEV    18     /* can't move between different filesystems         */
+#define ENOTDIR  20     /* not a directory                                  */
+#define EISDIR   21     /* is a directory                                   */
+#define ENODEV   19     /* no such device                                   */
 #define EINVAL   22     /* invalid argument                                 */
 #define EMFILE   24     /* too many open handles                            */
+#define EFBIG    27     /* file too large                                   */
 #define ENOSPC   28     /* no space left (e.g. disk full)                   */
+#define ESPIPE   29     /* can't seek on this                               */
+#define EROFS    30     /* read-only filesystem or device                   */
 #define EPIPE    32     /* the other side is gone                           */
 #define ERANGE   34     /* value out of range                               */
 #define ENAMETOOLONG 36 /* a name is too long                               */
 #define ENOSYS   38     /* function not implemented / unsupported           */
+#define ENOTEMPTY 39    /* directory not empty                              */
 #define EMSGSIZE 90     /* message too long                                 */
 #define ETIMEDOUT 110   /* waited too long                                  */
 

@@ -1,0 +1,30 @@
+/*
+ * acpi.h - just enough ACPI to switch the computer off.
+ *
+ * ACPI is how the firmware describes the machine's power management to the
+ * operating system: a set of tables in memory, found from the RSDP. To
+ * power off ("soft off", sleep state S5) we need two things:
+ *   - the FADT table: which I/O ports control power (PM1a/PM1b control);
+ *   - the value to write for S5, which lives in the DSDT table as AML
+ *     bytecode: the \_S5_ package. A full AML interpreter is a big project
+ *     of its own; we only decode this one well-known pattern, as many small
+ *     operating systems do. It works on VMware, VirtualBox, QEMU and most
+ *     real PCs.
+ */
+#ifndef DRIVERS_ACPI_H
+#define DRIVERS_ACPI_H
+
+#include <stdbool.h>
+
+/* Find and check the tables. Prints what it found. Needs the heap and the
+ * virtual memory manager. */
+void acpi_init(void);
+
+/* Can we power off? */
+bool acpi_can_power_off(void);
+
+/* Switch the machine off now. Returns only if that didn't work. Write
+ * your data to disk first (storage_shutdown). */
+void acpi_power_off(void);
+
+#endif

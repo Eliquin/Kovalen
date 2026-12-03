@@ -33,10 +33,20 @@ understand all of it.
   and message ports for programs to talk to each other, SMEP/SMAP
 - A small C library for programs (`user/`), and programs to try:
   `hello`, `greet`, `crashme` (17 ways to crash), `spin`, and test programs
+- **Files on a real disk**: a PCI bus scan, a SATA (AHCI) driver using DMA
+  and interrupts, a write-back block cache, MBR/GPT partitions, and a
+  **FAT32** filesystem with long names - the disk can be read by Windows
+  and Linux, and `format` makes one the way Windows would. A VFS puts it
+  all in one tree: `/disk` (FAT32), `/tmp` (in RAM), `/bin` (the programs).
+  Programs use files through system calls; `fsck` checks and repairs a
+  volume; `shutdown` writes everything and powers off through ACPI
 - Drivers: PIT timer (1000 Hz), real-time clock (the date), PS/2 keyboard
-  (with Ctrl+C)
-- A little shell: `help`, `clear`, `echo`, `info`, `mem`, `uptime`, `date`,
-  `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`, `crash`, `reboot`
+  (with Ctrl+C), PCI, AHCI, ACPI power-off
+- A little shell: `help`, `clear`, `echo` (also `> file`), `info`, `mem`,
+  `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
+  `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `df`,
+  `sync`, `disks`, `lspci`, `mount`, `umount`, `format`, `fsck`, `crash`,
+  `reboot`, `shutdown`
 - An automated in-kernel test suite (`make test`)
 
 See [ROADMAP.md](ROADMAP.md) for where it's going: the goal is a simple
@@ -48,7 +58,9 @@ desktop with a file manager.
 src/
   kernel.c            the entry point - START READING HERE
   arch/x86_64/        everything specific to the x86-64 CPU
-  drivers/            hardware: screen, serial port, timer, keyboard
+  drivers/            hardware: screen, serial, timer, keyboard, PCI, SATA, ACPI
+  block/              disks: the block cache, partitions, RAM disks
+  fs/                 files: the VFS, FAT32, ramfs (/tmp), bootfs (/bin)
   mm/                 memory management
   sync/               locks
   lib/                support code: strings, printf, panic, font
@@ -104,6 +116,15 @@ Read the files in the order the computer runs them:
 | 29 | `src/proc/object.c`, `shm.c`, `port.c` | Handles with rights; shared memory; message ports |
 | 30 | `user/lib/crt0.asm`, `user/include/learnos.h`, `user/lib/*.c` | The other side: a C library for programs, `malloc` |
 | 31 | `user/programs/*.c` | Programs! Start with `hello.c` and `crashme.c` |
+| 32 | `src/drivers/pci.c` | Finding the devices: the PCI bus, configuration space, BARs |
+| 33 | `src/drivers/ahci.c` | **A real disk driver:** command lists, DMA, interrupts, error recovery |
+| 34 | `src/block/block.h`, `block.c` | Block devices; a write-back cache with an LRU list and a flusher thread |
+| 35 | `src/block/partition.c` | MBR and GPT partition tables (and their checksums) |
+| 36 | `src/fs/vfs.h`, `vfs.c` | **The VFS:** paths, mount points, open files as handles |
+| 37 | `src/fs/ramfs.c`, `bootfs.c` | Two simple filesystems: one in RAM, one for the boot programs |
+| 38 | `src/fs/fat.h`, `fat.c` | **FAT32:** clusters, the FAT, long names, formatting, checking |
+| 39 | `src/fs/storage.c`, `src/proc/syscall_file.c` | Mounting disks; file system calls from programs |
+| 40 | `src/drivers/acpi.c`, `src/shell/files.c` | Powering off; the file commands of the shell |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -113,10 +134,14 @@ You only need the file `learnos.iso`.
 2. Choose **Installer disc image file (iso)** and select `learnos.iso`.
    VMware will say it can't detect the operating system - that's expected.
 3. Guest operating system: **Other**, version **Other 64-bit**.
-4. Name it `LearnOS`. The disk size doesn't matter (we never use it); the
-   default is fine.
+4. Name it `LearnOS`. Any disk size will do (1 GB is plenty); the next step
+   makes sure it is the right kind.
 5. Click **Customize Hardware…**:
    - Memory: 256 MB is plenty.
+   - **The hard disk must be SATA** - LearnOS has a SATA (AHCI) driver only.
+     For "Other 64-bit" VMware usually creates an IDE or SCSI disk: select
+     **Hard Disk** and **Remove** it, then **Add… → Hard Disk → SATA →
+     Create a new virtual disk**, 1 GB, *Store as a single file*.
    - **Add… → Serial Port → Use output file**, e.g.
      `C:\Users\<you>\Documents\learnos-serial.txt`.
      The kernel writes its log there, so you can read it even after a crash.
@@ -129,9 +154,31 @@ choose UEFI, keep **Secure Boot off**: the bootloader isn't signed by Microsoft.
 When you change the code, rebuild the ISO and just restart the VM. VMware
 reads the ISO again on every boot.
 
-**VMware hardware needed later:** keep the defaults for now. From Stage 5
-on, the virtual hard disk must be a **SATA** disk (the roadmap explains why);
-you'll get instructions when we get there.
+**The first time, format the disk.** A new virtual disk is empty. In
+LearnOS:
+
+```
+disks                  shows the disk, e.g. "sata0  1.0 GiB  VMware Virtual SATA Hard Drive"
+format sata0 MYDISK    erases it (you type "sata0" again to confirm), makes
+                       one FAT32 partition and mounts it at /disk
+```
+
+From then on it is mounted at `/disk` at every boot. Try:
+
+```
+cd /disk
+echo my first file > notes.txt
+cat notes.txt
+ls
+shutdown
+```
+
+**Always leave with `shutdown`** (or `reboot`): data is written to the disk
+a few seconds after it changes, and `shutdown` writes everything and marks
+the volume as cleanly closed before switching the VM off. If the VM is
+powered off another way, the next boot warns about it; `fsck` checks the
+disk and `fsck /disk repair` fixes what it can. The disk is ordinary FAT32:
+attach the `.vmdk` to a Windows or Linux VM and the files are there.
 
 ## Build it yourself (on Windows, using WSL)
 
@@ -143,7 +190,7 @@ The build uses Linux tools. On Windows 10 the easiest way is **WSL**
 2. In the Ubuntu window, install the tools:
 
    ```bash
-   sudo apt update && sudo apt install -y build-essential nasm xorriso git qemu-system-x86
+   sudo apt update && sudo apt install -y build-essential nasm xorriso git qemu-system-x86 dosfstools mtools fdisk
    ```
 
 3. Go into the project folder and build:
@@ -175,6 +222,14 @@ model with SMEP/SMAP (when KVM isn't available).
 Many tests start real programs from `user/programs/`; `syscalltest`,
 `memtest`, `ipctest` and `fputest` test the kernel from the inside, from user
 mode, and report through their exit code.
+
+The test machine gets two SATA disks. One holds a FAT32 volume made **by
+Linux's** `mkfs.fat`: the kernel must mount it, read a file and write one,
+and afterwards Linux's `fsck.fat` must find the volume clean - so what LearnOS
+writes is checked by someone else's code. The other is a scratch disk the
+SATA driver tests write to. (These need `dosfstools` and `mtools`; without
+them the host-made disk is skipped.) Inside LearnOS, `run filetest /disk`
+tests the file system calls on the disk from a user program.
 
 To add a test, create or open a `*_test.c` file next to the code and write:
 
@@ -221,6 +276,10 @@ try on your own in the meantime:
    `mem` statistics changing, then frees them again.
 5. **Add a `clock` command** that starts a thread printing the time every
    second (`thread_create` + `thread_sleep_ms`), then watch it in `ps`.
+6. **Write `wc` as a program**: count the lines, words and bytes of a file
+   with `file_open` and `file_read` (see `user/include/learnos.h`), then
+   `run wc /disk/notes.txt`. Programs can be run from the disk too:
+   `run /disk/myprog`.
 
 The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
 

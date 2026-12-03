@@ -8,13 +8,28 @@
 # and 0x11 for "something failed" (status 35). Anything else means the
 # kernel crashed, hung, or reset before finishing.
 #
+# Two SATA disks are attached, so the storage code is tested on "hardware":
+#   build/test-disk.img     64 MiB, an MBR partition formatted FAT32 BY THE
+#                           HOST (mkfs.fat) and holding HELLO.TXT. The kernel
+#                           must mount it at /disk, read the file and write
+#                           one; afterwards the host's fsck.fat checks the
+#                           volume is still consistent - i.e. what we write
+#                           is what Windows and Linux expect.
+#   build/test-scratch.img  48 MiB, marked "LEARNOS-SCRATCH-DISK" in sector
+#                           0: the AHCI tests may overwrite it.
+# Without mkfs.fat/mcopy (package dosfstools, mtools) the first disk is
+# left out and those checks are skipped.
+#
 # Usage: tests/run-tests.sh path/to/learnos-test.iso
 # =============================================================================
 set -u
 
 ISO="${1:?usage: run-tests.sh ISO}"
 LOG="build/test-serial.log"
-TIMEOUT_SECONDS=120
+TIMEOUT_SECONDS=180
+HOST_DISK="build/test-disk.img"
+SCRATCH_DISK="build/test-scratch.img"
+PART_START=2048                     # sectors: the partition starts at 1 MiB
 
 if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
     echo "error: qemu-system-x86_64 is not installed (try: sudo apt install qemu-system-x86)" >&2
@@ -37,9 +52,45 @@ elif [ -n "${TEST_CPU:-}" ]; then
     ACCEL=(-cpu "${TEST_CPU}")
 fi
 
+# --- the disks ----------------------------------------------------------------
+MKFS="$(command -v mkfs.fat || command -v /sbin/mkfs.fat || command -v /usr/sbin/mkfs.fat || true)"
+FSCK="$(command -v fsck.fat || command -v /sbin/fsck.fat || command -v /usr/sbin/fsck.fat || true)"
+DISK_ARGS=(-device ahci,id=ahci)
+HAVE_HOST_DISK=0
+if [ -n "${MKFS}" ] && command -v mcopy >/dev/null 2>&1; then
+    rm -f "${HOST_DISK}" "${HOST_DISK}.part"
+    truncate -s 64M "${HOST_DISK}"
+    # One partition, type 0x0C (FAT32 LBA), from 1 MiB to the end.
+    printf 'label: dos\nstart=%d, type=c\n' "${PART_START}" | \
+        sfdisk --quiet "${HOST_DISK}" >/dev/null 2>&1 || \
+        python3 - "${HOST_DISK}" "${PART_START}" <<'PY'
+import struct, sys
+path, start = sys.argv[1], int(sys.argv[2])
+with open(path, 'r+b') as f:
+    f.seek(0, 2); sectors = f.tell() // 512
+    entry = bytes([0, 0, 0, 0, 0x0C, 0, 0, 0]) + struct.pack('<II', start, sectors - start)
+    f.seek(446); f.write(entry); f.seek(510); f.write(b'\x55\xaa')
+PY
+    PART_SECTORS=$(( 64 * 2048 - PART_START ))
+    "${MKFS}" -F 32 -S 512 -s 1 -n HOSTFAT --offset "${PART_START}" "${HOST_DISK}" \
+        $(( PART_SECTORS / 2 )) >/dev/null
+    printf 'hello from the host\n' > build/hello.txt
+    MTOOLS_SKIP_CHECK=1 mcopy -i "${HOST_DISK}@@$(( PART_START * 512 ))" build/hello.txt ::/HELLO.TXT
+    DISK_ARGS+=(-drive "file=${HOST_DISK},if=none,id=hostdisk,format=raw"
+                -device ide-hd,drive=hostdisk,bus=ahci.0,serial=HOSTDISK)
+    HAVE_HOST_DISK=1
+else
+    echo "note: mkfs.fat or mcopy not found; skipping the host-made FAT32 disk" >&2
+fi
+rm -f "${SCRATCH_DISK}"
+truncate -s 48M "${SCRATCH_DISK}"
+printf 'LEARNOS-SCRATCH-DISK' | dd of="${SCRATCH_DISK}" conv=notrunc status=none
+DISK_ARGS+=(-drive "file=${SCRATCH_DISK},if=none,id=scratch,format=raw"
+            -device ide-hd,drive=scratch,bus=ahci.1,serial=SCRATCH)
+
 timeout "${TIMEOUT_SECONDS}" qemu-system-x86_64 \
     -M pc -m 256M "${ACCEL[@]}" "${EXTRA_QEMU_ARGS[@]}" \
-    -cdrom "${ISO}" \
+    -cdrom "${ISO}" -boot d "${DISK_ARGS[@]}" \
     -display none \
     -serial "file:${LOG}" \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
@@ -49,6 +100,23 @@ STATUS=$?
 # Show the kernel's test output.
 cat "${LOG}"
 echo
+
+# The host's verdict on the FAT32 volume the kernel wrote to.
+if [ "${STATUS}" = 33 ] && [ "${HAVE_HOST_DISK}" = 1 ]; then
+    dd if="${HOST_DISK}" of="${HOST_DISK}.part" bs=512 skip="${PART_START}" status=none
+    if [ -n "${FSCK}" ] && ! "${FSCK}" -n "${HOST_DISK}.part" >build/test-fsck.log 2>&1; then
+        cat build/test-fsck.log
+        echo "==> THE HOST'S fsck.fat FOUND ERRORS on the disk the kernel wrote to" >&2
+        exit 1
+    fi
+    if ! MTOOLS_SKIP_CHECK=1 mtype -i "${HOST_DISK}.part" "::/From LearnOS/Test Result.txt" \
+            2>/dev/null | grep -q "written by the LearnOS kernel tests"; then
+        echo "==> the file the kernel wrote is missing or wrong on the host side" >&2
+        exit 1
+    fi
+    echo "==> host check: fsck.fat finds the volume clean; the kernel's file reads back"
+    rm -f "${HOST_DISK}.part"
+fi
 
 case "${STATUS}" in
     33)  echo "==> ALL KERNEL TESTS PASSED"; exit 0 ;;

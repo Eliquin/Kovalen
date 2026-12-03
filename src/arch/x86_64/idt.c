@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include "arch/x86_64/idt.h"
 #include "abi/exceptions.h"
+#include "lib/errno.h"
 #include "arch/x86_64/gdt.h"
 #include "arch/x86_64/pic.h"
 #include "arch/x86_64/cpu.h"
@@ -52,6 +53,15 @@ extern uint64_t isr_stub_table[48];
 
 /* For each hardware IRQ (0-15): which C function to call, if any. */
 static irq_handler_t irq_handlers[16];
+
+/* Shared lines: up to 4 handlers each (see irq_register_shared). */
+#define SHARED_PER_LINE      4
+#define UNCLAIMED_LIMIT      10000   /* in a row, before the line is masked */
+static struct {
+    shared_irq_handler_t handler;
+    void                *context;
+} shared_handlers[16][SHARED_PER_LINE];
+static uint32_t unclaimed_streak[16];
 
 /* How many hardware interrupt handlers are running (0 or 1: handlers run
  * with interrupts off, so they never nest). */
@@ -115,10 +125,74 @@ void irq_register(int irq, irq_handler_t handler)
     KASSERT(handler != NULL);
     /* Two drivers fighting over one IRQ line is a configuration bug. */
     KASSERT(irq_handlers[irq] == NULL);
+    for (int i = 0; i < SHARED_PER_LINE; i++)
+        KASSERT(shared_handlers[irq][i].handler == NULL);
 
     uint64_t flags = irq_save();     /* don't let the IRQ fire mid-update */
     irq_handlers[irq] = handler;
     irq_restore(flags);
+}
+
+int irq_register_shared(int irq, shared_irq_handler_t handler, void *context)
+{
+    KASSERT(irq >= 0 && irq < 16 && handler != NULL);
+    uint64_t flags = irq_save();
+    int result = -EBUSY;
+    if (irq_handlers[irq] == NULL) {
+        for (int i = 0; i < SHARED_PER_LINE; i++) {
+            if (shared_handlers[irq][i].handler == NULL) {
+                shared_handlers[irq][i].context = context;
+                shared_handlers[irq][i].handler = handler;
+                unclaimed_streak[irq] = 0;
+                result = 0;
+                break;
+            }
+        }
+    }
+    irq_restore(flags);
+    if (result == 0)
+        pic_unmask(irq);
+    return result;
+}
+
+void irq_unregister_shared(int irq, shared_irq_handler_t handler, void *context)
+{
+    KASSERT(irq >= 0 && irq < 16);
+    uint64_t flags = irq_save();
+    bool any_left = false;
+    for (int i = 0; i < SHARED_PER_LINE; i++) {
+        if (shared_handlers[irq][i].handler == handler &&
+            shared_handlers[irq][i].context == context)
+            shared_handlers[irq][i].handler = NULL;
+        else if (shared_handlers[irq][i].handler != NULL)
+            any_left = true;
+    }
+    if (!any_left)
+        pic_mask(irq);
+    irq_restore(flags);
+}
+
+/* Ask every handler on a shared line; mask the line if it's stuck. */
+static void dispatch_shared(int irq)
+{
+    bool claimed = false;
+    bool any = false;
+    for (int i = 0; i < SHARED_PER_LINE; i++) {
+        shared_irq_handler_t handler = shared_handlers[irq][i].handler;
+        if (handler != NULL) {
+            any = true;
+            claimed |= handler(shared_handlers[irq][i].context);
+        }
+    }
+    if (!any || claimed) {
+        unclaimed_streak[irq] = 0;
+        return;
+    }
+    if (++unclaimed_streak[irq] == UNCLAIMED_LIMIT) {
+        pic_mask(irq);
+        kprintf_unlocked("\n[warn] IRQ %d keeps firing but no driver claims it; "
+                         "masked it (its devices continue without interrupts)\n", irq);
+    }
 }
 
 /*
@@ -231,6 +305,8 @@ void interrupt_handler(struct interrupt_frame *frame)
         irq_nesting++;
         if (irq_handlers[irq])
             irq_handlers[irq](frame);
+        else
+            dispatch_shared(irq);
 
         /* Tell the interrupt controller we are done (see pic.c). This
          * must happen BEFORE a possible thread switch below: the other

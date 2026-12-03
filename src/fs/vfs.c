@@ -1,0 +1,703 @@
+/*
+ * vfs.c - mount table, path handling, and open files. See vfs.h.
+ *
+ * KEEPING FILESYSTEMS ALIVE
+ * Every operation first RESOLVES its path: finds the filesystem and takes
+ * a "user" reference on it (fs_users), under the mount lock. An open file
+ * keeps its reference until it is closed. Unmounting is only allowed when
+ * a filesystem has no users, so no operation can ever find its filesystem
+ * freed under its feet.
+ */
+#include "fs/vfs.h"
+#include "mm/kheap.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+#include "lib/kprintf.h"
+#include "lib/panic.h"
+
+#define MAX_MOUNTS 16
+
+struct mount {
+    char               path[FILE_PATH_MAX];
+    struct filesystem *fs;
+};
+
+static struct mutex  mount_lock = MUTEX_INIT(mount_lock, "mounts");
+static struct mount  mounts[MAX_MOUNTS];        /* [0] is "/" once set up   */
+static size_t        mount_count;
+
+/* --------------------------------------------------------------- paths -- */
+
+int vfs_normalize(const char *path, char *out)
+{
+    if (path == NULL || path[0] != '/')
+        return -EINVAL;
+    size_t length = 0;
+    out[length++] = '/';
+    const char *p = path;
+    while (*p) {
+        while (*p == '/')
+            p++;
+        if (*p == '\0')
+            break;
+        const char *start = p;
+        while (*p && *p != '/')
+            p++;
+        size_t n = (size_t)(p - start);
+        if (n >= FILE_NAME_MAX)
+            return -ENAMETOOLONG;
+        if (n == 1 && start[0] == '.')
+            continue;
+        if (n == 2 && start[0] == '.' && start[1] == '.') {
+            /* Back up one component (never above the root). */
+            while (length > 1 && out[length - 1] != '/')
+                length--;
+            if (length > 1)
+                length--;
+            continue;
+        }
+        if (length > 1)
+            out[length++] = '/';
+        if (length + n >= FILE_PATH_MAX)
+            return -ENAMETOOLONG;
+        memcpy(out + length, start, n);
+        length += n;
+    }
+    out[length] = '\0';
+    return 0;
+}
+
+int vfs_join(const char *cwd, const char *path, char *out)
+{
+    if (path == NULL || path[0] == '\0')
+        return -EINVAL;
+    if (path[0] == '/')
+        return vfs_normalize(path, out);
+    /* cwd + "/" + path, then let vfs_normalize resolve "." and "..". */
+    size_t a = strlen(cwd), b = strlen(path);
+    if (a + 1 + b + 1 > 2 * FILE_PATH_MAX)
+        return -ENAMETOOLONG;
+    char *joined = kmalloc(a + b + 2);
+    if (joined == NULL)
+        return -ENOMEM;
+    memcpy(joined, cwd, a);
+    joined[a] = '/';
+    memcpy(joined + a + 1, path, b + 1);
+    int err = vfs_normalize(joined, out);
+    kfree(joined);
+    return err;
+}
+
+/* Is `path` the mount path `m`, or below it? Returns the remainder. */
+static const char *below(const char *path, const char *m)
+{
+    if (strcmp(m, "/") == 0)
+        return path + 1;
+    size_t n = strlen(m);
+    if (strncmp(path, m, n) != 0)
+        return NULL;
+    if (path[n] == '\0')
+        return path + n;
+    if (path[n] == '/')
+        return path + n + 1;
+    return NULL;
+}
+
+/*
+ * Find the filesystem for normalised `path` and count us as a user.
+ * *relative points into `path`. Returns the filesystem, or NULL (no root
+ * filesystem yet).
+ */
+static struct filesystem *resolve(const char *path, const char **relative)
+{
+    mutex_lock(&mount_lock);
+    struct mount *best = NULL;
+    size_t best_length = 0;
+    for (size_t i = 0; i < mount_count; i++) {
+        const char *rest = below(path, mounts[i].path);
+        size_t length = strlen(mounts[i].path);
+        if (rest != NULL && (best == NULL || length > best_length)) {
+            best = &mounts[i];
+            best_length = length;
+            *relative = rest;
+        }
+    }
+    struct filesystem *fs = best ? best->fs : NULL;
+    if (fs != NULL)
+        fs->users++;
+    mutex_unlock(&mount_lock);
+    return fs;
+}
+
+static void release(struct filesystem *fs)
+{
+    mutex_lock(&mount_lock);
+    KASSERT(fs->users > 0);
+    fs->users--;
+    mutex_unlock(&mount_lock);
+}
+
+static bool is_mount_point(const char *path)
+{
+    mutex_lock(&mount_lock);
+    bool found = false;
+    for (size_t i = 0; i < mount_count && !found; i++)
+        found = strcmp(mounts[i].path, path) == 0;
+    mutex_unlock(&mount_lock);
+    return found;
+}
+
+/* Normalise, then resolve. On success the caller must release(*fs). */
+static int lookup(const char *path, char *normal, struct filesystem **fs,
+                  const char **relative)
+{
+    int err = vfs_normalize(path, normal);
+    if (err < 0)
+        return err;
+    *fs = resolve(normal, relative);
+    return *fs ? 0 : -ENOENT;
+}
+
+static bool writes(unsigned flags)
+{
+    return flags & (FILE_WRITE | FILE_CREATE | FILE_TRUNCATE | FILE_APPEND);
+}
+
+/* ------------------------------------------------------------ mounting -- */
+
+void vfs_filesystem_init(struct filesystem *fs, const struct fs_ops *ops,
+                         const char *type, void *data)
+{
+    fs->ops = ops;
+    fs->type = type;
+    fs->data = data;
+    fs->device = NULL;
+    fs->read_only = false;
+    fs->open_files = 0;
+    fs->users = 0;
+    mutex_init(&fs->lock, "filesystem");
+}
+
+int vfs_mount(const char *path, struct filesystem *fs)
+{
+    char normal[FILE_PATH_MAX];
+    int err = vfs_normalize(path, normal);
+    if (err < 0)
+        return err;
+
+    /* Except for the very first ("/"), the mount point must be an
+     * existing directory. */
+    if (mount_count > 0) {
+        struct file_info info;
+        err = vfs_stat(normal, &info);
+        if (err < 0)
+            return err;
+        if (info.type != FILE_TYPE_DIR)
+            return -ENOTDIR;
+    } else if (strcmp(normal, "/") != 0) {
+        return -EINVAL;
+    }
+
+    mutex_lock(&mount_lock);
+    if (mount_count == MAX_MOUNTS)
+        err = -ENOSPC;
+    for (size_t i = 0; i < mount_count && err == 0; i++)
+        if (strcmp(mounts[i].path, normal) == 0)
+            err = -EBUSY;
+    if (err == 0) {
+        struct mount *m = &mounts[mount_count++];
+        strlcpy(m->path, normal, sizeof m->path);
+        m->fs = fs;
+    }
+    mutex_unlock(&mount_lock);
+    return err;
+}
+
+/* Remove mount i (mount_lock held, no users). Returns the filesystem. */
+static struct filesystem *remove_mount(size_t i)
+{
+    struct filesystem *fs = mounts[i].fs;
+    for (size_t j = i; j + 1 < mount_count; j++)
+        mounts[j] = mounts[j + 1];
+    mount_count--;
+    return fs;
+}
+
+int vfs_unmount(const char *path)
+{
+    char normal[FILE_PATH_MAX];
+    int err = vfs_normalize(path, normal);
+    if (err < 0)
+        return err;
+    if (strcmp(normal, "/") == 0)
+        return -EBUSY;
+
+    mutex_lock(&mount_lock);
+    struct filesystem *fs = NULL;
+    err = -EINVAL;                      /* nothing mounted there */
+    for (size_t i = 0; i < mount_count; i++) {
+        if (strcmp(mounts[i].path, normal) != 0)
+            continue;
+        err = mounts[i].fs->users > 0 ? -EBUSY : 0;
+        /* Something mounted inside it? */
+        for (size_t j = 0; j < mount_count && err == 0; j++)
+            if (j != i && below(mounts[j].path, normal) != NULL)
+                err = -EBUSY;
+        if (err == 0)
+            fs = remove_mount(i);
+        break;
+    }
+    mutex_unlock(&mount_lock);
+    if (fs == NULL)
+        return err;
+
+    mutex_lock(&fs->lock);
+    fs->ops->unmount(fs);
+    mutex_unlock(&fs->lock);
+    kfree(fs);
+    return 0;
+}
+
+struct filesystem *vfs_mounted_at(const char *path)
+{
+    char normal[FILE_PATH_MAX];
+    if (vfs_normalize(path, normal) < 0)
+        return NULL;
+    mutex_lock(&mount_lock);
+    struct filesystem *fs = NULL;
+    for (size_t i = 0; i < mount_count && fs == NULL; i++)
+        if (strcmp(mounts[i].path, normal) == 0)
+            fs = mounts[i].fs;
+    mutex_unlock(&mount_lock);
+    return fs;
+}
+
+bool vfs_mount_at_index(size_t n, char *path_out, struct filesystem **fs_out)
+{
+    mutex_lock(&mount_lock);
+    bool ok = n < mount_count;
+    if (ok) {
+        strlcpy(path_out, mounts[n].path, FILE_PATH_MAX);
+        *fs_out = mounts[n].fs;
+    }
+    mutex_unlock(&mount_lock);
+    return ok;
+}
+
+int vfs_unmount_all(void)
+{
+    int failures = 0;
+    /* Deepest first: later mounts can be inside earlier ones. */
+    for (;;) {
+        char path[FILE_PATH_MAX];
+        mutex_lock(&mount_lock);
+        bool any = mount_count > 1;
+        if (any)
+            strlcpy(path, mounts[mount_count - 1].path, sizeof path);
+        mutex_unlock(&mount_lock);
+        if (!any)
+            break;
+        if (vfs_unmount(path) < 0) {
+            /* In use: at least write its data; leave it mounted. */
+            failures++;
+            mutex_lock(&mount_lock);
+            /* Move it to the front of the non-root mounts so the loop
+             * moves on to the others. */
+            for (size_t i = mount_count - 1; i > 1; i--) {
+                struct mount t = mounts[i];
+                mounts[i] = mounts[i - 1];
+                mounts[i - 1] = t;
+            }
+            mutex_unlock(&mount_lock);
+            if ((size_t)failures >= MAX_MOUNTS)
+                break;
+        }
+    }
+    vfs_sync_all();
+    return failures;
+}
+
+/* ----------------------------------------------------------- open files -- */
+
+static void file_destroy(struct kobject *object)
+{
+    struct vfs_file *file = vfs_file_from_object(object);
+    struct filesystem *fs = file->fs;
+    mutex_lock(&fs->lock);
+    fs->ops->close(file);
+    fs->open_files--;
+    mutex_unlock(&fs->lock);
+    release(fs);
+    kfree(file);
+}
+
+static const struct kobject_ops file_ops = {
+    .destroy = file_destroy,
+};
+
+struct vfs_file *vfs_file_from_object(struct kobject *object)
+{
+    KASSERT(object->type == KOBJECT_FILE);
+    return (struct vfs_file *)object;
+}
+
+int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
+{
+    if (flags & ~FILE_OPEN_FLAGS)
+        return -EINVAL;
+    if ((flags & (FILE_TRUNCATE | FILE_APPEND)) && !(flags & FILE_WRITE))
+        return -EINVAL;
+    if ((flags & FILE_EXCLUSIVE) && !(flags & FILE_CREATE))
+        return -EINVAL;
+
+    char normal[FILE_PATH_MAX];
+    struct filesystem *fs;
+    const char *relative;
+    int err = lookup(path, normal, &fs, &relative);
+    if (err < 0)
+        return err;
+    if (fs->read_only && writes(flags)) {
+        release(fs);
+        return -EROFS;
+    }
+
+    struct vfs_file *file = kzalloc(sizeof *file);
+    if (file == NULL) {
+        release(fs);
+        return -ENOMEM;
+    }
+    kobject_init(&file->object, KOBJECT_FILE, &file_ops);
+    file->fs = fs;
+    file->flags = flags;
+    mutex_init(&file->lock, "open file");
+
+    mutex_lock(&fs->lock);
+    err = fs->ops->open(fs, relative, flags, file);
+    if (err == 0) {
+        fs->open_files++;
+        bool is_dir = file->type == FILE_TYPE_DIR;
+        if ((flags & FILE_DIRECTORY) && !is_dir)
+            err = -ENOTDIR;
+        else if (is_dir && (flags & (FILE_WRITE | FILE_TRUNCATE)))
+            err = -EISDIR;
+        if (err < 0) {
+            fs->ops->close(file);
+            fs->open_files--;
+        }
+    }
+    mutex_unlock(&fs->lock);
+    if (err < 0) {
+        kfree(file);
+        release(fs);
+        return err;
+    }
+    *out = file;            /* the user reference now belongs to the file */
+    return 0;
+}
+
+void vfs_close(struct vfs_file *file)
+{
+    kobject_put(&file->object);
+}
+
+long vfs_pread(struct vfs_file *file, uint64_t offset, void *buffer, size_t size)
+{
+    if (!(file->flags & FILE_READ))
+        return -EBADF;
+    if (file->type == FILE_TYPE_DIR)
+        return -EISDIR;
+    if (size == 0)
+        return 0;
+    mutex_lock(&file->fs->lock);
+    long n = file->fs->ops->read(file, offset, buffer, size);
+    mutex_unlock(&file->fs->lock);
+    return n;
+}
+
+long vfs_read(struct vfs_file *file, void *buffer, size_t size)
+{
+    mutex_lock(&file->lock);
+    long n = vfs_pread(file, file->position, buffer, size);
+    if (n > 0)
+        file->position += (uint64_t)n;
+    mutex_unlock(&file->lock);
+    return n;
+}
+
+long vfs_write(struct vfs_file *file, const void *buffer, size_t size)
+{
+    if (!(file->flags & FILE_WRITE))
+        return -EBADF;
+    if (file->type == FILE_TYPE_DIR)
+        return -EISDIR;
+    mutex_lock(&file->lock);
+    struct filesystem *fs = file->fs;
+    mutex_lock(&fs->lock);
+    long n = 0;
+    if (file->flags & FILE_APPEND) {
+        struct file_info info;
+        n = fs->ops->fstat(file, &info);
+        if (n == 0)
+            file->position = info.size;
+    }
+    if (n == 0 && size > 0)
+        n = fs->ops->write(file, file->position, buffer, size);
+    mutex_unlock(&fs->lock);
+    if (n > 0)
+        file->position += (uint64_t)n;
+    mutex_unlock(&file->lock);
+    return n;
+}
+
+int64_t vfs_seek(struct vfs_file *file, int64_t offset, int whence)
+{
+    mutex_lock(&file->lock);
+    int64_t base;
+    int err = 0;
+    if (file->type == FILE_TYPE_DIR) {
+        /* Directories: only "back to the start". */
+        err = (whence == SEEK_SET && offset == 0) ? 0 : -ESPIPE;
+        base = 0;
+    } else if (whence == SEEK_SET) {
+        base = 0;
+    } else if (whence == SEEK_CUR) {
+        base = (int64_t)file->position;
+    } else if (whence == SEEK_END) {
+        struct file_info info;
+        mutex_lock(&file->fs->lock);
+        err = file->fs->ops->fstat(file, &info);
+        mutex_unlock(&file->fs->lock);
+        base = (int64_t)info.size;
+    } else {
+        err = -EINVAL;
+        base = 0;
+    }
+    int64_t result = err;
+    if (err == 0) {
+        if ((offset > 0 && base > INT64_MAX - offset) || base + offset < 0)
+            result = -EINVAL;
+        else
+            result = (int64_t)(file->position = (uint64_t)(base + offset));
+    }
+    mutex_unlock(&file->lock);
+    return result;
+}
+
+int vfs_truncate(struct vfs_file *file, uint64_t size)
+{
+    if (!(file->flags & FILE_WRITE))
+        return -EBADF;
+    if (file->type == FILE_TYPE_DIR)
+        return -EISDIR;
+    mutex_lock(&file->fs->lock);
+    int err = file->fs->ops->truncate(file, size);
+    mutex_unlock(&file->fs->lock);
+    return err;
+}
+
+int vfs_readdir(struct vfs_file *file, struct file_entry *out)
+{
+    if (file->type != FILE_TYPE_DIR)
+        return -ENOTDIR;
+    mutex_lock(&file->lock);
+    mutex_lock(&file->fs->lock);
+    int result = file->fs->ops->readdir(file, &file->position, out);
+    mutex_unlock(&file->fs->lock);
+    mutex_unlock(&file->lock);
+    return result;
+}
+
+int vfs_fstat(struct vfs_file *file, struct file_info *out)
+{
+    mutex_lock(&file->fs->lock);
+    int err = file->fs->ops->fstat(file, out);
+    mutex_unlock(&file->fs->lock);
+    return err;
+}
+
+/* --------------------------------------------------------------- names -- */
+
+/* Run one name operation: resolve, refuse writes to read-only
+ * filesystems, call the driver under its lock. */
+#define NAME_OP(path, is_write, call)                                        \
+    ({                                                                       \
+        char normal_[FILE_PATH_MAX];                                         \
+        struct filesystem *fs;                                               \
+        const char *relative;                                                \
+        int err_ = lookup((path), normal_, &fs, &relative);                  \
+        if (err_ == 0) {                                                     \
+            if ((is_write) && fs->read_only) {                               \
+                err_ = -EROFS;                                               \
+            } else {                                                         \
+                mutex_lock(&fs->lock);                                       \
+                err_ = (call);                                               \
+                mutex_unlock(&fs->lock);                                     \
+            }                                                                \
+            release(fs);                                                     \
+        }                                                                    \
+        err_;                                                                \
+    })
+
+int vfs_stat(const char *path, struct file_info *out)
+{
+    return NAME_OP(path, false, fs->ops->stat(fs, relative, out));
+}
+
+int vfs_mkdir(const char *path)
+{
+    return NAME_OP(path, true, *relative == '\0' ? -EEXIST : fs->ops->mkdir(fs, relative));
+}
+
+int vfs_unlink(const char *path)
+{
+    return NAME_OP(path, true, *relative == '\0' ? -EISDIR : fs->ops->unlink(fs, relative));
+}
+
+int vfs_rmdir(const char *path)
+{
+    /* A mount point (or a filesystem's root) can't be removed. */
+    return NAME_OP(path, true, *relative == '\0' ? -EBUSY : fs->ops->rmdir(fs, relative));
+}
+
+int vfs_statfs(const char *path, struct fs_info *out)
+{
+    return NAME_OP(path, false, fs->ops->statfs(fs, out));
+}
+
+int vfs_rename(const char *from, const char *to)
+{
+    char a[FILE_PATH_MAX], b[FILE_PATH_MAX];
+    int err = vfs_normalize(from, a);
+    if (err == 0)
+        err = vfs_normalize(to, b);
+    if (err < 0)
+        return err;
+    if (strcmp(a, b) == 0)
+        return 0;
+    /* A directory can't move into itself. */
+    if (below(b, a) != NULL)
+        return -EINVAL;
+    if (is_mount_point(a) || is_mount_point(b))
+        return -EBUSY;
+
+    const char *rel_a, *rel_b;
+    struct filesystem *fa = resolve(a, &rel_a);
+    if (fa == NULL)
+        return -ENOENT;
+    struct filesystem *fb = resolve(b, &rel_b);
+    if (fb == NULL) {
+        release(fa);
+        return -ENOENT;
+    }
+    if (fa != fb)
+        err = -EXDEV;
+    else if (fa->read_only)
+        err = -EROFS;
+    else if (*rel_a == '\0' || *rel_b == '\0')
+        err = -EBUSY;
+    else {
+        mutex_lock(&fa->lock);
+        err = fa->ops->rename(fa, rel_a, rel_b);
+        mutex_unlock(&fa->lock);
+    }
+    release(fb);
+    release(fa);
+    return err;
+}
+
+int vfs_sync_all(void)
+{
+    int result = 0;
+    for (size_t i = 0;; i++) {
+        mutex_lock(&mount_lock);
+        if (i >= mount_count) {
+            mutex_unlock(&mount_lock);
+            break;
+        }
+        struct filesystem *fs = mounts[i].fs;
+        fs->users++;
+        mutex_unlock(&mount_lock);
+        mutex_lock(&fs->lock);
+        if (fs->ops->sync != NULL && fs->ops->sync(fs) < 0)
+            result = -EIO;
+        mutex_unlock(&fs->lock);
+        release(fs);
+    }
+    return result;
+}
+
+int vfs_with_filesystem(const char *mount_path, int (*fn)(struct filesystem *fs, void *arg),
+                        void *arg)
+{
+    char normal[FILE_PATH_MAX];
+    int err = vfs_normalize(mount_path, normal);
+    if (err < 0)
+        return err;
+    mutex_lock(&mount_lock);
+    struct filesystem *fs = NULL;
+    for (size_t i = 0; i < mount_count && fs == NULL; i++)
+        if (strcmp(mounts[i].path, normal) == 0)
+            fs = mounts[i].fs;
+    if (fs != NULL)
+        fs->users++;
+    mutex_unlock(&mount_lock);
+    if (fs == NULL)
+        return -EINVAL;
+    mutex_lock(&fs->lock);
+    err = fn(fs, arg);
+    mutex_unlock(&fs->lock);
+    release(fs);
+    return err;
+}
+
+int vfs_read_whole(const char *path, size_t max_size, void **data_out, size_t *size_out)
+{
+    struct vfs_file *file;
+    int err = vfs_open(path, FILE_READ, &file);
+    if (err < 0)
+        return err;
+    struct file_info info;
+    err = vfs_fstat(file, &info);
+    if (err == 0 && info.type != FILE_TYPE_FILE)
+        err = -EISDIR;
+    if (err == 0 && info.size > max_size)
+        err = -EFBIG;
+    uint8_t *data = NULL;
+    if (err == 0) {
+        data = kmalloc(info.size ? info.size : 1);
+        if (data == NULL)
+            err = -ENOMEM;
+    }
+    size_t done = 0;
+    while (err == 0 && done < info.size) {
+        long n = vfs_read(file, data + done, info.size - done);
+        if (n < 0)
+            err = (int)n;
+        else if (n == 0)
+            break;                          /* shorter than it said */
+        else
+            done += (size_t)n;
+    }
+    vfs_close(file);
+    if (err < 0) {
+        kfree(data);
+        return err;
+    }
+    *data_out = data;
+    *size_out = done;
+    return 0;
+}
+
+/* --------------------------------------------------------------- setup -- */
+
+void vfs_init(void)
+{
+    struct filesystem *root = ramfs_create();
+    struct filesystem *tmp = ramfs_create();
+    struct filesystem *bin = bootfs_create();
+    if (root == NULL || tmp == NULL || bin == NULL)
+        panic("vfs_init: out of memory");
+    if (vfs_mount("/", root) < 0 || vfs_mkdir("/bin") < 0 || vfs_mkdir("/tmp") < 0 ||
+        vfs_mount("/bin", bin) < 0 || vfs_mount("/tmp", tmp) < 0)
+        panic("vfs_init: can't set up the root directory");
+}

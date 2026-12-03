@@ -1,0 +1,988 @@
+/*
+ * files.c - shell commands for files, directories and disks.
+ *
+ *   pwd, cd DIR                      where am I / go somewhere
+ *   ls [PATH...]                     list a directory (or show a file)
+ *   cat FILE...                      print files
+ *   echo TEXT > FILE, >> FILE        write (or append) a line to a file
+ *   touch FILE                       create an empty file
+ *   cp FROM TO, mv FROM TO           copy, move or rename
+ *   rm [-r] PATH..., mkdir, rmdir    delete, make directories
+ *   df, sync                         free space; write everything to disk
+ *   disks, lspci                     what hardware is there
+ *   mount DEV [DIR], umount DIR      attach / detach a FAT32 volume
+ *   format DEV [LABEL]               erase a disk and make it FAT32
+ *   fsck [DIR] [repair]              check (and fix) a FAT32 volume
+ *   shutdown                         save everything and power off
+ *
+ * Paths can be relative to the working directory: with cwd /disk,
+ * "notes.txt" means /disk/notes.txt. Names with spaces go in quotes:
+ * cat "my notes.txt".
+ */
+#include "shell/files.h"
+#include "shell/common.h"
+#include "shell/jobs.h"
+#include "fs/vfs.h"
+#include "fs/fat.h"
+#include "fs/storage.h"
+#include "block/block.h"
+#include "drivers/pci.h"
+#include "drivers/acpi.h"
+#include "arch/x86_64/cpu.h"
+#include "arch/x86_64/io.h"
+#include "mm/kheap.h"
+#include "lib/kprintf.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+#include "lib/time.h"
+
+#define MAX_WORDS     16
+#define COPY_BUFFER   (64u * 1024)
+#define MAX_LISTED    8192                  /* entries ls sorts at most       */
+#define MAX_DEPTH     32                    /* rm -r nesting                  */
+#define MAX_DEVICES   64
+
+/* Split args into words; prints a message and returns -1 on bad quoting. */
+static int words_of(const char *args, char *line, const char **words, const char *command)
+{
+    strlcpy(line, args, SHELL_LINE_MAX);
+    int count = shell_split(line, words, MAX_WORDS);
+    if (count < 0)
+        kprintf("%s: too many arguments, or a missing \"\n", command);
+    return count;
+}
+
+static void complain(const char *command, const char *what, int err)
+{
+    kprintf("%s: %s: %s\n", command, what, error_name(err));
+}
+
+/* "12 KiB", "3.4 MiB", "1.2 GiB" */
+static void human_size(uint64_t bytes, char *out, size_t size)
+{
+    static const char *units[] = { "B", "KiB", "MiB", "GiB", "TiB" };
+    int unit = 0;
+    uint64_t whole = bytes, tenths = 0;
+    while (whole >= 1024 && unit < 4) {
+        tenths = (whole % 1024) * 10 / 1024;
+        whole /= 1024;
+        unit++;
+    }
+    if (unit == 0 || whole >= 100)
+        ksnprintf(out, size, "%lu %s", whole, units[unit]);
+    else
+        ksnprintf(out, size, "%lu.%lu %s", whole, tenths, units[unit]);
+}
+
+static void format_date(int64_t t, char out[20])
+{
+    if (t == 0) {
+        strlcpy(out, "                ", 20);
+        return;
+    }
+    struct date_time dt;
+    time_from_unix(t, &dt);
+    ksnprintf(out, 20, "%04d-%02u-%02u %02u:%02u", dt.year, dt.month, dt.day, dt.hour,
+              dt.minute);
+}
+
+/* The last part of a path: "/disk/a/b.txt" -> "b.txt". */
+static const char *base_name(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+/* ------------------------------------------------------------ pwd, cd -- */
+
+void cmd_pwd(const char *args)
+{
+    (void)args;
+    kprintf("%s\n", shell_cwd());
+}
+
+void cmd_cd(const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    int count = words_of(args, line, words, "cd");
+    if (count < 0)
+        return;
+    if (count > 1) {
+        kprintf("Usage: cd [directory]\n");
+        return;
+    }
+    int err = shell_set_cwd(count == 0 ? "/" : words[0]);
+    if (err < 0)
+        complain("cd", words[0], err);
+}
+
+/* ------------------------------------------------------------------ ls -- */
+
+static void print_entry(const struct file_entry *e)
+{
+    char date[20], size[16];
+    format_date(e->modified, date);
+    if (e->type == FILE_TYPE_DIR)
+        strlcpy(size, "<DIR>", sizeof size);
+    else
+        ksnprintf(size, sizeof size, "%lu", e->size);
+    kprintf("  %12s  %s  %s%s\n", size, date, e->name, e->type == FILE_TYPE_DIR ? "/" : "");
+}
+
+/* Directories first, then by name (ignoring case). */
+static int compare_entries(const struct file_entry *a, const struct file_entry *b)
+{
+    if (a->type != b->type)
+        return a->type == FILE_TYPE_DIR ? -1 : 1;
+    for (size_t i = 0;; i++) {
+        char x = a->name[i], y = b->name[i];
+        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+        if (x != y || x == '\0')
+            return (unsigned char)x - (unsigned char)y;
+    }
+}
+
+static void sort_entries(struct file_entry *list, size_t count)
+{
+    /* Shell sort: simple, no recursion, fast enough for a directory. */
+    for (size_t gap = count / 2; gap > 0; gap /= 2) {
+        for (size_t i = gap; i < count; i++) {
+            struct file_entry t = list[i];
+            size_t j = i;
+            while (j >= gap && compare_entries(&list[j - gap], &t) > 0) {
+                list[j] = list[j - gap];
+                j -= gap;
+            }
+            list[j] = t;
+        }
+    }
+}
+
+static void list_directory(const char *path)
+{
+    struct vfs_file *dir;
+    int err = vfs_open(path, FILE_READ | FILE_DIRECTORY, &dir);
+    if (err < 0) {
+        complain("ls", path, err);
+        return;
+    }
+    size_t count = 0, capacity = 64;
+    struct file_entry *list = kmalloc(capacity * sizeof *list);
+    bool truncated = false;
+    int r = list ? 0 : -ENOMEM;
+    while (r == 0 || r == 1) {
+        if (list == NULL)
+            break;
+        if (count == capacity) {
+            struct file_entry *grown = capacity < MAX_LISTED
+                ? krealloc(list, capacity * 2 * sizeof *list) : NULL;
+            if (grown == NULL) {
+                truncated = true;
+                break;
+            }
+            list = grown;
+            capacity *= 2;
+        }
+        r = vfs_readdir(dir, &list[count]);
+        if (r == 1)
+            count++;
+        else
+            break;
+    }
+    vfs_close(dir);
+    if (r < 0)
+        complain("ls", path, r);
+    if (list == NULL)
+        return;
+    sort_entries(list, count);
+    uint64_t mark = shell_break_mark();
+    uint64_t total = 0;
+    size_t files = 0;
+    for (size_t i = 0; i < count && !shell_break_pressed(mark); i++) {
+        print_entry(&list[i]);
+        if (list[i].type == FILE_TYPE_FILE) {
+            files++;
+            total += list[i].size;
+        }
+    }
+    char size[16];
+    human_size(total, size, sizeof size);
+    kprintf("  %lu file(s), %s; %lu dir(s)%s\n", (uint64_t)files, size,
+            (uint64_t)(count - files), truncated ? " (list cut short)" : "");
+    kfree(list);
+}
+
+void cmd_ls(const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    int count = words_of(args, line, words, "ls");
+    if (count < 0)
+        return;
+    if (count == 0) {
+        list_directory(shell_cwd());
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        char path[FILE_PATH_MAX];
+        struct file_info info;
+        int err = shell_path(words[i], path);
+        if (err == 0)
+            err = vfs_stat(path, &info);
+        if (err < 0) {
+            complain("ls", words[i], err);
+            continue;
+        }
+        if (count > 1)
+            kprintf("%s:\n", path);
+        if (info.type == FILE_TYPE_DIR) {
+            list_directory(path);
+        } else {
+            struct file_entry e = { .type = info.type, .size = info.size,
+                                    .modified = info.modified };
+            strlcpy(e.name, base_name(path), sizeof e.name);
+            print_entry(&e);
+        }
+    }
+}
+
+/* ----------------------------------------------------------------- cat -- */
+
+void cmd_cat(const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    int count = words_of(args, line, words, "cat");
+    if (count <= 0) {
+        if (count == 0)
+            kprintf("Usage: cat <file>...\n");
+        return;
+    }
+    char *buffer = kmalloc(4096);
+    if (buffer == NULL)
+        return;
+    uint64_t mark = shell_break_mark();
+    for (int i = 0; i < count && !shell_break_pressed(mark); i++) {
+        char path[FILE_PATH_MAX];
+        struct vfs_file *file;
+        int err = shell_path(words[i], path);
+        if (err == 0)
+            err = vfs_open(path, FILE_READ, &file);
+        if (err < 0) {
+            complain("cat", words[i], err);
+            continue;
+        }
+        long n;
+        char last = '\n';
+        while ((n = vfs_read(file, buffer, 4096)) > 0 && !shell_break_pressed(mark)) {
+            console_write(buffer, (size_t)n);
+            last = buffer[n - 1];
+        }
+        if (n < 0)
+            complain("cat", words[i], (int)n);
+        if (last != '\n')
+            kprintf("\n");                  /* keep the prompt on its own line */
+        vfs_close(file);
+    }
+    kfree(buffer);
+}
+
+/* ---------------------------------------------------- echo, touch -- */
+
+/* echo TEXT [> FILE | >> FILE] */
+void cmd_echo(const char *args)
+{
+    const char *redirect = NULL;
+    bool in_quotes = false;
+    for (const char *p = args; *p; p++) {
+        if (*p == '"')
+            in_quotes = !in_quotes;
+        else if (*p == '>' && !in_quotes) {
+            redirect = p;
+            break;
+        }
+    }
+    if (redirect == NULL) {
+        kprintf("%s\n", args);
+        return;
+    }
+    bool append = redirect[1] == '>';
+    char text[SHELL_LINE_MAX];
+    size_t length = (size_t)(redirect - args);
+    while (length > 0 && args[length - 1] == ' ')
+        length--;
+    if (length >= sizeof text - 1)
+        length = sizeof text - 2;
+    memcpy(text, args, length);
+    text[length++] = '\n';
+    text[length] = '\0';
+
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    int count = words_of(redirect + (append ? 2 : 1), line, words, "echo");
+    if (count != 1) {
+        if (count >= 0)
+            kprintf("Usage: echo <text> > <file>   (or >> to add to the end)\n");
+        return;
+    }
+    char path[FILE_PATH_MAX];
+    struct vfs_file *file;
+    int err = shell_path(words[0], path);
+    if (err == 0)
+        err = vfs_open(path, FILE_WRITE | FILE_CREATE | (append ? FILE_APPEND : FILE_TRUNCATE),
+                       &file);
+    if (err == 0) {
+        long n = vfs_write(file, text, length);
+        if (n >= 0 && (size_t)n != length)
+            n = -ENOSPC;
+        err = n < 0 ? (int)n : 0;
+        vfs_close(file);
+    }
+    if (err < 0)
+        complain("echo", words[0], err);
+}
+
+void cmd_touch(const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    int count = words_of(args, line, words, "touch");
+    if (count == 0)
+        kprintf("Usage: touch <file>...\n");
+    for (int i = 0; i < count; i++) {
+        char path[FILE_PATH_MAX];
+        struct vfs_file *file;
+        int err = shell_path(words[i], path);
+        if (err == 0)
+            err = vfs_open(path, FILE_WRITE | FILE_CREATE, &file);
+        if (err == 0)
+            vfs_close(file);
+        else
+            complain("touch", words[i], err);
+    }
+}
+
+/* ------------------------------------------------------------- cp, mv -- */
+
+/* Copy one file. On failure the partial copy is removed. */
+static int copy_file(const char *from, const char *to, uint64_t *copied)
+{
+    struct vfs_file *in, *out;
+    int err = vfs_open(from, FILE_READ, &in);
+    if (err < 0)
+        return err;
+    err = vfs_open(to, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &out);
+    if (err < 0) {
+        vfs_close(in);
+        return err;
+    }
+    uint8_t *buffer = kmalloc(COPY_BUFFER);
+    if (buffer == NULL)
+        err = -ENOMEM;
+    uint64_t mark = shell_break_mark();
+    *copied = 0;
+    while (err == 0) {
+        long n = vfs_read(in, buffer, COPY_BUFFER);
+        if (n <= 0) {
+            err = (int)n;
+            break;
+        }
+        long w = vfs_write(out, buffer, (size_t)n);
+        if (w < 0)
+            err = (int)w;
+        else if (w < n)
+            err = -ENOSPC;
+        else
+            *copied += (uint64_t)w;
+        if (err == 0 && shell_break_pressed(mark))
+            err = -EINTR;
+    }
+    kfree(buffer);
+    vfs_close(in);
+    vfs_close(out);
+    if (err < 0)
+        vfs_unlink(to);
+    return err;
+}
+
+/* Work out the source and destination paths. "cp a.txt dir" means
+ * dir/a.txt. Returns false (after a message) on error. */
+static bool two_paths(const char *command, const char *args, char *from, char *to,
+                      struct file_info *from_info)
+{
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    int count = words_of(args, line, words, command);
+    if (count != 2) {
+        if (count >= 0)
+            kprintf("Usage: %s <from> <to>\n", command);
+        return false;
+    }
+    int err = shell_path(words[0], from);
+    if (err == 0)
+        err = vfs_stat(from, from_info);
+    if (err < 0) {
+        complain(command, words[0], err);
+        return false;
+    }
+    err = shell_path(words[1], to);
+    struct file_info info;
+    if (err == 0 && vfs_stat(to, &info) == 0 && info.type == FILE_TYPE_DIR) {
+        /* Into the directory, under the same name. */
+        size_t length = strlen(to);
+        const char *name = base_name(from);
+        if (length + 1 + strlen(name) >= FILE_PATH_MAX)
+            err = -ENAMETOOLONG;
+        else
+            ksnprintf(to + length, FILE_PATH_MAX - length, "%s%s",
+                      length > 1 ? "/" : "", name);
+    }
+    if (err < 0) {
+        complain(command, words[1], err);
+        return false;
+    }
+    if (strcmp(from, to) == 0) {
+        kprintf("%s: '%s' and '%s' are the same file\n", command, words[0], words[1]);
+        return false;
+    }
+    return true;
+}
+
+void cmd_cp(const char *args)
+{
+    char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
+    struct file_info info;
+    if (!two_paths("cp", args, from, to, &info))
+        return;
+    if (info.type == FILE_TYPE_DIR) {
+        kprintf("cp: %s is a directory (copying directories isn't supported)\n", from);
+        return;
+    }
+    uint64_t copied;
+    int err = copy_file(from, to, &copied);
+    if (err < 0)
+        complain("cp", to, err);
+}
+
+void cmd_mv(const char *args)
+{
+    char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
+    struct file_info info;
+    if (!two_paths("mv", args, from, to, &info))
+        return;
+    int err = vfs_rename(from, to);
+    if (err == -EXDEV && info.type == FILE_TYPE_FILE) {
+        /* Another filesystem: copy, then delete the original. */
+        uint64_t copied;
+        err = copy_file(from, to, &copied);
+        if (err == 0) {
+            err = vfs_unlink(from);
+            if (err < 0)
+                vfs_unlink(to);             /* don't leave two copies */
+        }
+    } else if (err == -EXDEV) {
+        kprintf("mv: can't move a directory to another disk\n");
+        return;
+    }
+    if (err < 0)
+        complain("mv", from, err);
+}
+
+/* ------------------------------------------------ rm, mkdir, rmdir -- */
+
+/* Delete a directory and everything in it. */
+static int remove_tree(const char *path, int depth)
+{
+    if (depth > MAX_DEPTH)
+        return -ENAMETOOLONG;
+    /* Read the names first: deleting while reading a directory would make
+     * some filesystems skip entries. */
+    struct vfs_file *dir;
+    int err = vfs_open(path, FILE_READ | FILE_DIRECTORY, &dir);
+    if (err < 0)
+        return err;
+    struct file_entry *entry = kmalloc(sizeof *entry);
+    char *names = NULL;
+    size_t used = 0, capacity = 0;
+    int r = entry ? 0 : -ENOMEM;
+    while (r == 0 && (r = vfs_readdir(dir, entry)) == 1) {
+        size_t length = strlen(entry->name) + 2;    /* type byte + name + '\0' */
+        if (used + length > capacity) {
+            size_t bigger = capacity ? capacity * 2 : 1024;
+            while (bigger < used + length)
+                bigger *= 2;
+            char *grown = krealloc(names, bigger);
+            if (grown == NULL) {
+                r = -ENOMEM;
+                break;
+            }
+            names = grown;
+            capacity = bigger;
+        }
+        names[used] = entry->type == FILE_TYPE_DIR ? 'd' : 'f';
+        memcpy(names + used + 1, entry->name, length - 1);
+        used += length;
+        r = 0;
+    }
+    vfs_close(dir);
+    kfree(entry);
+    err = r < 0 ? r : 0;
+
+    char *child = err == 0 ? kmalloc(FILE_PATH_MAX) : NULL;
+    if (err == 0 && child == NULL)
+        err = -ENOMEM;
+    for (size_t at = 0; err == 0 && at < used; at += strlen(names + at + 1) + 2) {
+        const char *name = names + at + 1;
+        if (ksnprintf(child, FILE_PATH_MAX, "%s/%s", strcmp(path, "/") ? path : "", name)
+            >= FILE_PATH_MAX) {
+            err = -ENAMETOOLONG;
+            break;
+        }
+        err = names[at] == 'd' ? remove_tree(child, depth + 1) : vfs_unlink(child);
+        if (err < 0)
+            complain("rm", child, err);
+    }
+    kfree(child);
+    kfree(names);
+    return err < 0 ? err : vfs_rmdir(path);
+}
+
+void cmd_rm(const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    int count = words_of(args, line, words, "rm");
+    if (count < 0)
+        return;
+    bool recursive = count > 0 && strcmp(words[0], "-r") == 0;
+    if (count == (recursive ? 1 : 0)) {
+        kprintf("Usage: rm [-r] <path>...   (-r: also directories, with everything in them)\n");
+        return;
+    }
+    for (int i = recursive ? 1 : 0; i < count; i++) {
+        char path[FILE_PATH_MAX];
+        struct file_info info;
+        int err = shell_path(words[i], path);
+        if (err == 0)
+            err = vfs_stat(path, &info);
+        if (err == 0 && info.type == FILE_TYPE_DIR && !recursive) {
+            kprintf("rm: %s is a directory (use rmdir, or rm -r)\n", words[i]);
+            continue;
+        }
+        if (err == 0 && info.type == FILE_TYPE_DIR) {
+            /* Never pull the working directory out from under the shell. */
+            size_t length = strlen(path);
+            const char *cwd = shell_cwd();
+            if (strncmp(cwd, path, length) == 0 && (cwd[length] == '/' || cwd[length] == '\0')) {
+                shell_set_cwd(path);        /* then up to its parent */
+                shell_set_cwd("..");
+            }
+            err = remove_tree(path, 0);
+        } else if (err == 0) {
+            err = vfs_unlink(path);
+        }
+        if (err < 0)
+            complain("rm", words[i], err);
+    }
+}
+
+static void each_path(const char *command, const char *args, int (*fn)(const char *))
+{
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    int count = words_of(args, line, words, command);
+    if (count == 0)
+        kprintf("Usage: %s <directory>...\n", command);
+    for (int i = 0; i < count; i++) {
+        char path[FILE_PATH_MAX];
+        int err = shell_path(words[i], path);
+        if (err == 0)
+            err = fn(path);
+        if (err < 0)
+            complain(command, words[i], err);
+    }
+}
+
+void cmd_mkdir(const char *args)
+{
+    each_path("mkdir", args, vfs_mkdir);
+}
+
+void cmd_rmdir(const char *args)
+{
+    each_path("rmdir", args, vfs_rmdir);
+}
+
+/* ------------------------------------------------------------ df, sync -- */
+
+void cmd_df(const char *args)
+{
+    (void)args;
+    kprintf("  %-12s %-7s %10s %10s %10s  %-9s %s\n", "Mounted on", "Type", "Size", "Used",
+            "Free", "Device", "Label");
+    char path[FILE_PATH_MAX];
+    struct filesystem *fs;
+    for (size_t i = 0; vfs_mount_at_index(i, path, &fs); i++) {
+        struct fs_info info;
+        if (vfs_statfs(path, &info) < 0)
+            continue;
+        char size[16], used[16], free[16];
+        human_size(info.total_bytes, size, sizeof size);
+        human_size(info.total_bytes - info.free_bytes, used, sizeof used);
+        human_size(info.free_bytes, free, sizeof free);
+        kprintf("  %-12s %-7s %10s %10s %10s  %-9s %s%s\n", path, info.type, size, used, free,
+                fs->device ? fs->device->name : "-", info.label,
+                info.read_only ? " (read-only)" : "");
+    }
+}
+
+void cmd_sync(const char *args)
+{
+    (void)args;
+    int err = vfs_sync_all();
+    int err2 = block_sync(NULL);
+    if (err < 0 || err2 < 0)
+        kprintf("sync: some data could not be written (%s)\n",
+                error_name(err < 0 ? err : err2));
+    else
+        kprintf("All data written to the disks.\n");
+}
+
+/* --------------------------------------------------------- disks, lspci -- */
+
+void cmd_disks(const char *args)
+{
+    (void)args;
+    struct block_device *list[MAX_DEVICES];
+    size_t count = block_list(list, MAX_DEVICES);
+    if (count == 0) {
+        kprintf("No disks found. (In VMware: VM Settings > Add > Hard Disk > SATA.)\n");
+        return;
+    }
+    kprintf("  %-10s %10s  %-28s %s\n", "Device", "Size", "Description", "Mounted on");
+    for (size_t i = 0; i < count; i++) {
+        struct block_device *d = list[i];
+        char size[16], where[FILE_PATH_MAX];
+        human_size(d->sectors * SECTOR_SIZE, size, sizeof size);
+        if (storage_mount_point(d, where) < 0)
+            strlcpy(where, d->parent == NULL ? "" : "-", sizeof where);
+        kprintf("  %s%-*s %10s  %-28s %s%s\n", d->parent ? "  " : "", d->parent ? 8 : 10,
+                d->name, size, d->parent ? d->partition_type : d->model, where,
+                d->read_only ? " (read-only)" : "");
+    }
+    struct block_cache_stats s;
+    block_cache_stats(&s);
+    kprintf("  Cache: %lu of %lu blocks used, %lu dirty, %lu%% hits\n", s.blocks,
+            s.max_blocks, s.dirty,
+            s.hits + s.misses ? s.hits * 100 / (s.hits + s.misses) : 0);
+}
+
+void cmd_lspci(const char *args)
+{
+    (void)args;
+    size_t count = pci_device_count();
+    for (size_t i = 0; i < count; i++) {
+        const struct pci_device *d = pci_device_at(i);
+        char irq[16] = "";
+        if (d->irq_pin != 0 && d->irq_line != 0xFF)
+            ksnprintf(irq, sizeof irq, ", IRQ %u", d->irq_line);
+        kprintf("  %02x:%02x.%u  %04x:%04x  %s (%s%s)\n", d->bus, d->slot, d->function,
+                d->vendor_id, d->device_id, pci_class_name(d), pci_vendor_name(d->vendor_id),
+                irq);
+    }
+    kprintf("  %lu device(s)\n", (uint64_t)count);
+}
+
+/* --------------------------------------------------- mount, umount -- */
+
+static void mount_one(struct block_device *dev, const char *path)
+{
+    char where[FILE_PATH_MAX];
+    int err = storage_mount(dev, path, where);
+    if (err == -EINVAL) {
+        kprintf("mount: %s doesn't hold a FAT32 volume (use 'format %s' to make one)\n",
+                dev->name, dev->name);
+        return;
+    }
+    if (err < 0) {
+        complain("mount", dev->name, err);
+        return;
+    }
+    kprintf("%s mounted at %s\n", dev->name, where);
+}
+
+void cmd_mount(const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    int count = words_of(args, line, words, "mount");
+    if (count < 0)
+        return;
+    if (count == 0) {
+        cmd_df("");
+        return;
+    }
+    if (count > 2) {
+        kprintf("Usage: mount <device> [directory]   ('disks' lists the devices)\n");
+        return;
+    }
+    struct block_device *dev = block_find(words[0]);
+    if (dev == NULL) {
+        kprintf("mount: no device '%s' ('disks' lists them)\n", words[0]);
+        return;
+    }
+    if (count == 2) {
+        char path[FILE_PATH_MAX];
+        int err = shell_path(words[1], path);
+        if (err < 0) {
+            complain("mount", words[1], err);
+            return;
+        }
+        mount_one(dev, path);
+    } else {
+        mount_one(dev, NULL);
+    }
+}
+
+/* Unmount; the shell's working directory moves out of it first. */
+static int unmount_path(const char *path)
+{
+    size_t length = strlen(path);
+    const char *cwd = shell_cwd();
+    char saved[FILE_PATH_MAX];
+    strlcpy(saved, cwd, sizeof saved);
+    bool inside = strncmp(cwd, path, length) == 0 && (cwd[length] == '/' || cwd[length] == '\0');
+    if (inside)
+        shell_set_cwd("/");
+    int err = storage_unmount(path);
+    if (err < 0 && inside)
+        shell_set_cwd(saved);
+    return err;
+}
+
+void cmd_umount(const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    int count = words_of(args, line, words, "umount");
+    if (count != 1) {
+        if (count >= 0)
+            kprintf("Usage: umount <directory or device>\n");
+        return;
+    }
+    char path[FILE_PATH_MAX];
+    struct block_device *dev = block_find(words[0]);
+    int err = dev ? storage_mount_point(dev, path) : shell_path(words[0], path);
+    if (err == 0)
+        err = unmount_path(path);
+    if (err == -EBUSY)
+        kprintf("umount: %s is in use (a program has files open there)\n", words[0]);
+    else if (err == -EINVAL)
+        kprintf("umount: nothing is mounted at %s\n", words[0]);
+    else if (err < 0)
+        complain("umount", words[0], err);
+}
+
+/* -------------------------------------------------------------- format -- */
+
+/* Is the device, its disk, or one of its partitions mounted? */
+static bool anything_mounted(struct block_device *dev)
+{
+    struct block_device *list[MAX_DEVICES];
+    size_t count = block_list(list, MAX_DEVICES);
+    char where[FILE_PATH_MAX];
+    for (size_t i = 0; i < count; i++) {
+        struct block_device *d = list[i];
+        bool related = d == dev || d == dev->parent || d->parent == dev;
+        if (related && storage_mount_point(d, where) == 0) {
+            kprintf("format: %s is mounted at %s; unmount it first: umount %s\n", d->name,
+                    where, where);
+            return true;
+        }
+    }
+    return false;
+}
+
+void cmd_format(const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    int count = words_of(args, line, words, "format");
+    if (count < 1 || count > 2) {
+        if (count >= 0)
+            kprintf("Usage: format <device> [label]   e.g. 'format sata1 DATA'\n"
+                    "  A whole disk gets one partition covering it, formatted FAT32\n"
+                    "  (readable by Windows); a partition (sata1p1) is formatted as is.\n");
+        return;
+    }
+    struct block_device *dev = block_find(words[0]);
+    if (dev == NULL) {
+        kprintf("format: no device '%s' ('disks' lists them)\n", words[0]);
+        return;
+    }
+    if (dev->read_only) {
+        kprintf("format: %s is read-only\n", dev->name);
+        return;
+    }
+    if (anything_mounted(dev))
+        return;
+    char size[16];
+    human_size(dev->sectors * SECTOR_SIZE, size, sizeof size);
+    kprintf("This ERASES EVERYTHING on %s (%s, %s).\n", dev->name, size,
+            dev->parent ? dev->partition_type : dev->model);
+    kprintf("Type the device name (%s) to continue, anything else to cancel: ", dev->name);
+    char answer[SHELL_LINE_MAX];
+    shell_read_line(answer, sizeof answer);
+    if (strcmp(answer, dev->name) != 0) {
+        kprintf("Cancelled; nothing was changed.\n");
+        return;
+    }
+
+    struct block_device *target = dev;
+    if (dev->parent == NULL) {
+        /* A whole disk: give it a partition table first, like Windows
+         * would. Then format the new partition. */
+        int err = block_create_single_partition(dev);
+        if (err < 0) {
+            complain("format", dev->name, err);
+            return;
+        }
+        char name[BLOCK_NAME_MAX + 4];
+        ksnprintf(name, sizeof name, "%sp1", dev->name);
+        target = block_find(name);
+        if (target == NULL) {
+            kprintf("format: the new partition didn't appear\n");
+            return;
+        }
+    }
+    kprintf("Formatting %s as FAT32...\n", target->name);
+    int err = fat_format(target, count == 2 ? words[1] : "LEARNOS");
+    if (err == -ENOSPC) {
+        kprintf("format: %s is too small for FAT32 (it needs at least 33 MiB)\n",
+                target->name);
+        return;
+    }
+    if (err < 0) {
+        complain("format", target->name, err);
+        return;
+    }
+    mount_one(target, NULL);
+}
+
+/* ---------------------------------------------------------------- fsck -- */
+
+struct fsck_request {
+    bool                    repair;
+    struct fat_check_report report;
+};
+
+static int run_check(struct filesystem *fs, void *arg)
+{
+    struct fsck_request *request = arg;
+    if (!fat_is_fat(fs))
+        return -ENODEV;
+    return fat_check(fs, request->repair, &request->report);
+}
+
+void cmd_fsck(const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    int count = words_of(args, line, words, "fsck");
+    if (count < 0)
+        return;
+    struct fsck_request request = { .repair = false };
+    const char *where = "/disk";
+    for (int i = 0; i < count; i++) {
+        if (strcmp(words[i], "repair") == 0)
+            request.repair = true;
+        else
+            where = words[i];
+    }
+    char path[FILE_PATH_MAX];
+    int err = shell_path(where, path);
+    if (err == 0) {
+        kprintf("Checking %s%s...\n", path, request.repair ? " (and repairing)" : "");
+        err = vfs_with_filesystem(path, run_check, &request);
+    }
+    if (err == -EINVAL || err == -ENODEV) {
+        kprintf("fsck: %s is not a mounted FAT32 volume\n", where);
+        return;
+    }
+    if (err == -EBUSY) {
+        kprintf("fsck: files are open on %s; close them (stop the programs) to repair\n", where);
+        return;
+    }
+    if (err < 0) {
+        complain("fsck", where, err);
+        return;
+    }
+    struct fat_check_report *r = &request.report;
+    kprintf("  %u directories, %u files, %u clusters used, %u free\n", r->directories,
+            r->files, r->used_clusters, r->free_clusters);
+    uint32_t problems = r->lost_clusters + r->bad_chains + r->cross_links + r->size_mismatches +
+                        (r->free_count_wrong ? 1 : 0);
+    if (r->lost_clusters)
+        kprintf("  %u lost cluster(s) (used, but no file owns them)\n", r->lost_clusters);
+    if (r->bad_chains)
+        kprintf("  %u damaged cluster chain(s)\n", r->bad_chains);
+    if (r->cross_links)
+        kprintf("  %u cross-linked file(s) (sharing data with another)\n", r->cross_links);
+    if (r->size_mismatches)
+        kprintf("  %u file(s) whose size doesn't match their data\n", r->size_mismatches);
+    if (r->free_count_wrong)
+        kprintf("  the free-space count was wrong (corrected)\n");
+    if (problems == 0)
+        kprintf("  No problems found.%s\n",
+                r->was_dirty ? " (It wasn't unmounted cleanly last time, but it's fine.)" : "");
+    else if (request.repair)
+        kprintf("  %u repair(s) made.\n", r->repaired);
+    else
+        kprintf("  Run 'fsck %s repair' to fix this.\n", where);
+}
+
+/* ------------------------------------------------- shutdown, reboot -- */
+
+/* Save everything: stop programs (so their files are closed), write all
+ * data, unmount every volume. */
+static void save_everything(void)
+{
+    kprintf("Stopping programs...\n");
+    jobs_stop_all();
+    kprintf("Writing data to the disks...\n");
+    int busy = storage_shutdown();
+    if (busy > 0)
+        kprintf("[warn] %d volume(s) still in use; their data was written anyway\n", busy);
+}
+
+void cmd_shutdown(const char *args)
+{
+    (void)args;
+    save_everything();
+    if (acpi_can_power_off()) {
+        kprintf("Powering off.\n");
+        acpi_power_off();
+    }
+    kprintf("It is now safe to turn off the computer.\n");
+    interrupts_disable();
+    for (;;)
+        cpu_halt();
+}
+
+void cmd_reboot(const char *args)
+{
+    (void)args;
+    save_everything();
+    kprintf("Restarting...\n");
+    interrupts_disable();
+    /* The old keyboard controller can pulse the CPU's reset line: command
+     * 0xFE on port 0x64. Strange but true, and it works on almost every PC
+     * and virtual machine. Wait (briefly) until it is ready to listen. */
+    for (int i = 0; i < 1000000 && (inb(0x64) & 2); i++)
+        cpu_relax();
+    outb(0x64, 0xFE);
+    for (;;)
+        cpu_halt();
+}

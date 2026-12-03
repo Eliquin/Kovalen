@@ -1,0 +1,644 @@
+/*
+ * ahci.c - the SATA disk driver (AHCI: "Advanced Host Controller Interface").
+ *
+ * HOW A SATA CONTROLLER WORKS
+ * The controller (the "HBA", host bus adapter) is a PCI device. Its
+ * registers sit in memory (BAR 5, "ABAR"): some global ones, then a block
+ * of registers for each of up to 32 PORTS - one disk per port.
+ *
+ * We don't send a disk the data byte by byte. Instead we prepare, in RAM:
+ *
+ *   COMMAND LIST (1 KiB, per port): 32 slots of 32 bytes. Each slot says
+ *     "there is a command in the table at address X, it reads/writes N
+ *     bytes". We only ever use slot 0: one command at a time per disk.
+ *   COMMAND TABLE: the command itself, as a "FIS" (frame information
+ *     structure: the packet format of SATA) - e.g. "READ DMA EXT, sector
+ *     1234, 8 sectors" - followed by the PRDT, a list of memory areas the
+ *     data goes to or comes from.
+ *   RECEIVED FIS area (256 bytes): where the controller stores the disk's
+ *     answers.
+ *
+ * Then one register write (PxCI, "command issue") starts the command. The
+ * controller sends it to the disk, and moves the data between disk and RAM
+ * BY ITSELF - that's DMA, "direct memory access": the CPU is free in the
+ * meantime. When it's done, the controller clears the PxCI bit and raises
+ * an interrupt.
+ *
+ * ROBUSTNESS
+ *   - Every wait has a timeout. A command that never finishes, or ends
+ *     with an error, leads to a port reset, and the I/O fails with -EIO
+ *     (after a retry) - the kernel never hangs on a broken disk.
+ *   - We don't rely on the interrupt alone: the waiting thread also looks
+ *     at the registers every millisecond. PCI interrupt lines are often
+ *     shared, may be misconfigured by the firmware, or masked if another
+ *     device misbehaves (see irq_register_shared) - the disk still works,
+ *     just a little slower.
+ *   - Data goes through a "bounce buffer" owned by the driver. It is
+ *     physically contiguous and (if the controller can't address more)
+ *     below 4 GiB, whatever memory the caller passed in.
+ */
+#include "drivers/ahci.h"
+#include "drivers/pci.h"
+#include "drivers/timer.h"
+#include "block/block.h"
+#include "arch/x86_64/idt.h"
+#include "arch/x86_64/cpu.h"
+#include "mm/vmm.h"
+#include "mm/pmm.h"
+#include "mm/kheap.h"
+#include "mm/memory.h"
+#include "sync/mutex.h"
+#include "sync/spinlock.h"
+#include "sched/wait.h"
+#include "sched/thread.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+#include "lib/kprintf.h"
+
+/* ---- global HBA registers ---- */
+#define HBA_CAP        0x00
+#define HBA_GHC        0x04
+#define HBA_IS         0x08
+#define HBA_PI         0x0C
+#define HBA_VS         0x10
+#define HBA_CAP2       0x24
+#define HBA_BOHC       0x28
+
+#define CAP_S64A       (1u << 31)       /* can address 64-bit memory   */
+#define CAP_SSS        (1u << 27)       /* staggered spin-up           */
+#define GHC_HR         (1u << 0)        /* HBA reset                   */
+#define GHC_IE         (1u << 1)        /* interrupts enabled          */
+#define GHC_AE         (1u << 31)       /* AHCI mode enabled           */
+#define CAP2_BOH       (1u << 0)        /* BIOS/OS handoff supported   */
+#define BOHC_BOS       (1u << 0)
+#define BOHC_OOS       (1u << 1)
+#define BOHC_BB        (1u << 4)
+
+/* ---- per-port registers (at 0x100 + port * 0x80) ---- */
+#define PORT_CLB       0x00
+#define PORT_CLBU      0x04
+#define PORT_FB        0x08
+#define PORT_FBU       0x0C
+#define PORT_IS        0x10
+#define PORT_IE        0x14
+#define PORT_CMD       0x18
+#define PORT_TFD       0x20
+#define PORT_SIG       0x24
+#define PORT_SSTS      0x28
+#define PORT_SCTL      0x2C
+#define PORT_SERR      0x30
+#define PORT_CI        0x38
+
+#define CMD_ST         (1u << 0)        /* start processing commands   */
+#define CMD_SUD        (1u << 1)        /* spin up device              */
+#define CMD_FRE        (1u << 4)        /* receive FISes               */
+#define CMD_FR         (1u << 14)       /* FIS receive running         */
+#define CMD_CR         (1u << 15)       /* command list running        */
+
+#define TFD_ERR        (1u << 0)
+#define TFD_DRQ        (1u << 3)
+#define TFD_BSY        (1u << 7)
+
+#define IS_DHRS        (1u << 0)        /* the disk answered (D2H FIS) */
+#define IS_ERRORS      ((1u << 30) | (1u << 29) | (1u << 28) | (1u << 27) | \
+                        (1u << 26) | (1u << 24) | (1u << 23))
+#define IS_TFES        (1u << 30)       /* the disk reported an error  */
+
+#define SIG_ATA        0x00000101u      /* a hard disk                 */
+#define SIG_ATAPI      0xEB140101u      /* a CD/DVD drive              */
+
+/* ---- ATA commands ---- */
+#define ATA_READ_DMA_EXT     0x25
+#define ATA_WRITE_DMA_EXT    0x35
+#define ATA_FLUSH_CACHE_EXT  0xEA
+#define ATA_IDENTIFY         0xEC
+
+#define FIS_TYPE_H2D   0x27
+
+#define DMA_BYTES          (128 * 1024)
+#define MAX_SECTORS_PER_IO (DMA_BYTES / SECTOR_SIZE)
+#define COMMAND_TIMEOUT_MS 10000
+#define IO_ATTEMPTS        2
+
+struct ahci_controller;
+
+struct ahci_port {
+    struct block_device     device;
+    struct ahci_controller *hba;
+    int                     index;
+    volatile uint8_t       *regs;
+    struct mutex            lock;           /* one command at a time       */
+    struct spinlock         irq_lock;
+    struct wait_queue       waiters;
+    phys_addr_t             memory_phys;    /* command list, FIS, table    */
+    uint8_t                *memory;
+    phys_addr_t             dma_phys;       /* the bounce buffer           */
+    uint8_t                *dma;
+    char                    serial[24];
+    uint64_t                timeouts, errors;
+};
+
+struct ahci_controller {
+    const struct pci_device *pci;
+    volatile uint8_t        *abar;
+    size_t                   abar_size;
+    int                      irq;           /* -1: none (polling only)     */
+    bool                     s64a;
+    uint32_t                 implemented;
+    struct ahci_port        *ports[32];
+};
+
+static int disk_counter;
+
+/* ------------------------------------------------------ register access -- */
+
+static inline uint32_t hba_read(struct ahci_controller *h, uint32_t reg)
+{
+    return *(volatile uint32_t *)(h->abar + reg);
+}
+static inline void hba_write(struct ahci_controller *h, uint32_t reg, uint32_t value)
+{
+    *(volatile uint32_t *)(h->abar + reg) = value;
+}
+static inline uint32_t port_read(struct ahci_port *p, uint32_t reg)
+{
+    return *(volatile uint32_t *)(p->regs + reg);
+}
+static inline void port_write(struct ahci_port *p, uint32_t reg, uint32_t value)
+{
+    *(volatile uint32_t *)(p->regs + reg) = value;
+}
+
+/* Wait (sleeping 1 ms at a time) until (register & mask) == value. */
+static bool wait_reg(volatile uint8_t *base, uint32_t reg, uint32_t mask, uint32_t value,
+                     uint64_t timeout_ms)
+{
+    uint64_t deadline = timer_uptime_ms() + timeout_ms;
+    for (;;) {
+        if ((*(volatile uint32_t *)(base + reg) & mask) == value)
+            return true;
+        if (timer_uptime_ms() >= deadline)
+            return false;
+        thread_sleep_ms(1);
+    }
+}
+
+/* -------------------------------------------------------- port control -- */
+
+static bool port_stop(struct ahci_port *p)
+{
+    port_write(p, PORT_CMD, port_read(p, PORT_CMD) & ~CMD_ST);
+    if (!wait_reg(p->regs, PORT_CMD, CMD_CR, 0, 500))
+        return false;
+    port_write(p, PORT_CMD, port_read(p, PORT_CMD) & ~CMD_FRE);
+    return wait_reg(p->regs, PORT_CMD, CMD_FR, 0, 500);
+}
+
+static void port_start(struct ahci_port *p)
+{
+    wait_reg(p->regs, PORT_CMD, CMD_CR, 0, 500);
+    port_write(p, PORT_CMD, port_read(p, PORT_CMD) | CMD_FRE);
+    port_write(p, PORT_CMD, port_read(p, PORT_CMD) | CMD_ST);
+}
+
+/* "COMRESET": reset the link to the disk, as if it had been unplugged and
+ * plugged in again. Returns true if a device is there afterwards. */
+static bool port_comreset(struct ahci_port *p)
+{
+    uint32_t sctl = port_read(p, PORT_SCTL) & ~0xFu;
+    port_write(p, PORT_SCTL, sctl | 1);             /* DET = 1: reset      */
+    thread_sleep_ms(2);                             /* at least 1 ms       */
+    port_write(p, PORT_SCTL, sctl);                 /* DET = 0: release    */
+    if (!wait_reg(p->regs, PORT_SSTS, 0xF, 3, 1000))  /* DET = 3: connected */
+        return false;
+    port_write(p, PORT_SERR, 0xFFFFFFFF);           /* clear errors        */
+    return true;
+}
+
+/* After an error or timeout: get the port back into a working state. */
+static void port_recover(struct ahci_port *p)
+{
+    port_stop(p);
+    port_write(p, PORT_SERR, 0xFFFFFFFF);
+    port_write(p, PORT_IS, 0xFFFFFFFF);
+    if (port_read(p, PORT_TFD) & (TFD_BSY | TFD_DRQ)) {
+        port_comreset(p);
+        wait_reg(p->regs, PORT_TFD, TFD_BSY | TFD_DRQ, 0, 2000);
+    }
+    port_write(p, PORT_IS, 0xFFFFFFFF);
+    port_start(p);
+}
+
+/* ----------------------------------------------------------- interrupts -- */
+
+static volatile uint64_t interrupts_handled;
+
+uint64_t ahci_interrupt_count(void)
+{
+    return __atomic_load_n(&interrupts_handled, __ATOMIC_RELAXED);
+}
+
+static bool ahci_irq(void *context)
+{
+    struct ahci_controller *h = context;
+    uint32_t pending = hba_read(h, HBA_IS);
+    if (pending == 0)
+        return false;                               /* not us */
+    __atomic_fetch_add(&interrupts_handled, 1, __ATOMIC_RELAXED);
+    for (int i = 0; i < 32; i++) {
+        if (!(pending & (1u << i)))
+            continue;
+        struct ahci_port *p = h->ports[i];
+        if (p != NULL) {
+            /* Acknowledge, and wake whoever waits. The waiter looks at
+             * PxCI/PxTFD itself, so we don't need to remember anything. */
+            port_write(p, PORT_IS, port_read(p, PORT_IS));
+            spin_lock(&p->irq_lock);
+            wait_queue_wake_all(&p->waiters);
+            spin_unlock(&p->irq_lock);
+        } else {
+            *(volatile uint32_t *)(h->abar + 0x100 + i * 0x80 + PORT_IS) = 0xFFFFFFFF;
+        }
+    }
+    hba_write(h, HBA_IS, pending);
+    return true;
+}
+
+/* ------------------------------------------------------------- commands -- */
+
+/*
+ * Run one ATA command on slot 0. `bytes` of data move between the disk and
+ * the bounce buffer (0 for none). Port lock held. Returns 0 or -EIO.
+ */
+static int run_command(struct ahci_port *p, uint8_t command, uint64_t lba,
+                       uint16_t sectors, size_t bytes, bool write)
+{
+    uint8_t *command_list = p->memory;              /* 1 KiB at offset 0    */
+    uint8_t *table = p->memory + 2048;              /* 128-byte aligned     */
+    phys_addr_t table_phys = p->memory_phys + 2048;
+
+    /* The disk must be idle before a new command. */
+    if (port_read(p, PORT_TFD) & (TFD_BSY | TFD_DRQ)) {
+        port_recover(p);
+        if (port_read(p, PORT_TFD) & (TFD_BSY | TFD_DRQ))
+            return -EIO;
+    }
+
+    /* Command header, slot 0. */
+    uint32_t *header = (uint32_t *)command_list;
+    memset(header, 0, 32);
+    header[0] = 5u                                  /* FIS length: 5 dwords */
+              | (write ? (1u << 6) : 0)
+              | ((bytes ? 1u : 0u) << 16);          /* PRDT entries         */
+    header[2] = (uint32_t)table_phys;
+    header[3] = (uint32_t)(table_phys >> 32);
+
+    /* The command FIS. */
+    memset(table, 0, 0x80 + 16);
+    uint8_t *fis = table;
+    fis[0] = FIS_TYPE_H2D;
+    fis[1] = 0x80;                                  /* "this is a command"  */
+    fis[2] = command;
+    fis[4] = (uint8_t)lba;
+    fis[5] = (uint8_t)(lba >> 8);
+    fis[6] = (uint8_t)(lba >> 16);
+    fis[7] = 0x40;                                  /* LBA addressing       */
+    fis[8] = (uint8_t)(lba >> 24);
+    fis[9] = (uint8_t)(lba >> 32);
+    fis[10] = (uint8_t)(lba >> 40);
+    fis[12] = (uint8_t)sectors;
+    fis[13] = (uint8_t)(sectors >> 8);
+
+    /* One memory area: the bounce buffer. */
+    if (bytes) {
+        uint32_t *prd = (uint32_t *)(table + 0x80);
+        prd[0] = (uint32_t)p->dma_phys;
+        prd[1] = (uint32_t)(p->dma_phys >> 32);
+        prd[2] = 0;
+        prd[3] = (uint32_t)(bytes - 1) | (1u << 31);   /* interrupt when done */
+    }
+
+    port_write(p, PORT_IS, 0xFFFFFFFF);
+    /* Everything above must be in memory before the controller looks. */
+    __asm__ volatile ("mfence" ::: "memory");
+    port_write(p, PORT_CI, 1);
+
+    /* Wait for the slot to clear, an error, or the timeout. */
+    uint64_t give_up = timer_deadline_ms(COMMAND_TIMEOUT_MS);
+    int result = 0;
+    uint64_t flags = spin_lock_irqsave(&p->irq_lock);
+    for (;;) {
+        uint32_t is = port_read(p, PORT_IS);
+        if (is & IS_ERRORS) {
+            result = -EIO;
+            break;
+        }
+        if (!(port_read(p, PORT_CI) & 1))
+            break;
+        if (timer_ticks() >= give_up) {
+            result = -ETIMEDOUT;
+            break;
+        }
+        /* Sleep until the interrupt - or 1 ms, whichever comes first. */
+        wait_queue_wait(&p->waiters, &p->irq_lock, timer_deadline_ms(1));
+    }
+    spin_unlock_irqrestore(&p->irq_lock, flags);
+    __asm__ volatile ("" ::: "memory");
+
+    if (result == 0 && (port_read(p, PORT_TFD) & TFD_ERR))
+        result = -EIO;
+    if (result < 0) {
+        if (result == -ETIMEDOUT)
+            p->timeouts++;
+        else
+            p->errors++;
+        kprintf("[warn] %s: command 0x%x at sector %lu failed (%s, TFD 0x%x); "
+                "resetting the port\n", p->device.name, command, lba,
+                result == -ETIMEDOUT ? "timeout" : "disk error",
+                port_read(p, PORT_TFD));
+        port_recover(p);
+        return -EIO;
+    }
+    return 0;
+}
+
+static int ahci_transfer(struct block_device *dev, uint64_t lba, size_t count,
+                         void *read_buffer, const void *write_buffer)
+{
+    struct ahci_port *p = dev->driver_data;
+    bool write = write_buffer != NULL;
+    mutex_lock(&p->lock);
+    int err = 0;
+    size_t done = 0;
+    while (done < count && err == 0) {
+        size_t chunk = count - done;
+        if (chunk > MAX_SECTORS_PER_IO)
+            chunk = MAX_SECTORS_PER_IO;
+        size_t bytes = chunk * SECTOR_SIZE;
+        if (write)
+            memcpy(p->dma, (const uint8_t *)write_buffer + done * SECTOR_SIZE, bytes);
+        for (int attempt = 0; attempt < IO_ATTEMPTS; attempt++) {
+            err = run_command(p, write ? ATA_WRITE_DMA_EXT : ATA_READ_DMA_EXT,
+                              lba + done, (uint16_t)chunk, bytes, write);
+            if (err == 0)
+                break;
+        }
+        if (err == 0 && !write)
+            memcpy((uint8_t *)read_buffer + done * SECTOR_SIZE, p->dma, bytes);
+        done += chunk;
+    }
+    mutex_unlock(&p->lock);
+    return err;
+}
+
+static int ahci_read(struct block_device *dev, uint64_t lba, size_t count, void *buffer)
+{
+    return ahci_transfer(dev, lba, count, buffer, NULL);
+}
+
+static int ahci_write(struct block_device *dev, uint64_t lba, size_t count,
+                      const void *buffer)
+{
+    return ahci_transfer(dev, lba, count, NULL, buffer);
+}
+
+static int ahci_flush(struct block_device *dev)
+{
+    struct ahci_port *p = dev->driver_data;
+    mutex_lock(&p->lock);
+    int err = run_command(p, ATA_FLUSH_CACHE_EXT, 0, 0, 0, false);
+    mutex_unlock(&p->lock);
+    return err;
+}
+
+static const struct block_ops ahci_ops = {
+    .read = ahci_read,
+    .write = ahci_write,
+    .flush = ahci_flush,
+};
+
+/* ------------------------------------------------------ setting up a disk -- */
+
+/* IDENTIFY strings are stored with the two bytes of each word swapped,
+ * padded with spaces. */
+static void identify_string(const uint16_t *words, int first, int count, char *out,
+                            size_t size)
+{
+    size_t n = 0;
+    for (int i = 0; i < count && n + 2 < size; i++) {
+        out[n++] = (char)(words[first + i] >> 8);
+        out[n++] = (char)(words[first + i] & 0xFF);
+    }
+    while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '\0'))
+        n--;
+    out[n] = '\0';
+    size_t start = 0;
+    while (out[start] == ' ')
+        start++;
+    memmove(out, out + start, n - start + 1);
+}
+
+static void free_port(struct ahci_port *p)
+{
+    if (p->memory_phys != PHYS_NULL)
+        pmm_free_page(p->memory_phys);
+    if (p->dma_phys != PHYS_NULL)
+        pmm_free_pages(p->dma_phys, DMA_BYTES / PAGE_SIZE);
+    kfree(p);
+}
+
+static void setup_port(struct ahci_controller *h, int index)
+{
+    volatile uint8_t *regs = h->abar + 0x100 + index * 0x80;
+    uint32_t ssts = *(volatile uint32_t *)(regs + PORT_SSTS);
+    if ((ssts & 0xF) != 3)
+        return;                                     /* nothing plugged in */
+
+    struct ahci_port *p = kzalloc(sizeof *p);
+    if (p == NULL)
+        return;
+    p->hba = h;
+    p->index = index;
+    p->regs = regs;
+    mutex_init(&p->lock, "ahci port");
+    p->irq_lock = (struct spinlock)SPINLOCK_INIT("ahci irq");
+    wait_queue_init(&p->waiters, "ahci");
+
+    /* Our memory: command list etc. (1 page) and the bounce buffer. */
+    p->memory_phys = pmm_alloc_page_zeroed();
+    p->dma_phys = pmm_alloc_pages(DMA_BYTES / PAGE_SIZE);
+    uint64_t limit = h->s64a ? UINT64_MAX : 0x100000000ull;
+    if (p->memory_phys == PHYS_NULL || p->dma_phys == PHYS_NULL ||
+        p->memory_phys + PAGE_SIZE > limit || p->dma_phys + DMA_BYTES > limit) {
+        kprintf("[warn] ahci: port %d: no suitable memory for DMA\n", index);
+        free_port(p);
+        return;
+    }
+    p->memory = phys_to_virt(p->memory_phys);
+    p->dma = phys_to_virt(p->dma_phys);
+
+    if (!port_stop(p)) {
+        kprintf("[warn] ahci: port %d won't stop; ignoring it\n", index);
+        free_port(p);
+        return;
+    }
+    port_write(p, PORT_CLB, (uint32_t)p->memory_phys);
+    port_write(p, PORT_CLBU, (uint32_t)(p->memory_phys >> 32));
+    port_write(p, PORT_FB, (uint32_t)(p->memory_phys + 1024));
+    port_write(p, PORT_FBU, (uint32_t)((p->memory_phys + 1024) >> 32));
+    port_write(p, PORT_SERR, 0xFFFFFFFF);
+    port_write(p, PORT_IS, 0xFFFFFFFF);
+    port_write(p, PORT_IE, IS_DHRS | IS_ERRORS);
+    port_write(p, PORT_CMD, port_read(p, PORT_CMD) | CMD_SUD);
+    port_start(p);
+
+    /* Wait for the disk to be ready, then see what it is. */
+    wait_reg(p->regs, PORT_TFD, TFD_BSY | TFD_DRQ, 0, 3000);
+    uint32_t signature = port_read(p, PORT_SIG);
+    if (signature == 0xFFFFFFFF) {
+        /* The disk hasn't introduced itself yet (it does so when the link
+         * comes up, and the controller reset may have hidden that): reset
+         * the link to make it do it again. */
+        port_stop(p);
+        port_comreset(p);
+        port_start(p);
+        wait_reg(p->regs, PORT_TFD, TFD_BSY | TFD_DRQ, 0, 3000);
+        signature = port_read(p, PORT_SIG);
+    }
+    if (signature != SIG_ATA) {
+        if (signature == SIG_ATAPI)
+            kprintf("[ ok ] ahci: port %d: CD/DVD drive (not used)\n", index);
+        port_stop(p);
+        free_port(p);
+        return;
+    }
+
+    h->ports[index] = p;                            /* interrupts may come now */
+    mutex_lock(&p->lock);
+    int err = run_command(p, ATA_IDENTIFY, 0, 0, SECTOR_SIZE, false);
+    mutex_unlock(&p->lock);
+    const uint16_t *id = (const uint16_t *)p->dma;
+    bool lba48 = id[83] & (1u << 10);
+    bool big_sectors = (id[106] & 0xC000) == 0x4000 && (id[106] & (1u << 12));
+    uint64_t sectors = (uint64_t)id[100] | (uint64_t)id[101] << 16 |
+                       (uint64_t)id[102] << 32 | (uint64_t)id[103] << 48;
+    if (err < 0 || !lba48 || big_sectors || sectors == 0) {
+        kprintf("[warn] ahci: port %d: %s; ignoring the disk\n", index,
+                err < 0 ? "IDENTIFY failed" : !lba48 ? "no 48-bit addressing"
+                : big_sectors ? "sector size isn't 512 bytes" : "size 0");
+        h->ports[index] = NULL;
+        port_stop(p);
+        free_port(p);
+        return;
+    }
+    identify_string(id, 27, 20, p->device.model, sizeof p->device.model);
+    identify_string(id, 10, 10, p->serial, sizeof p->serial);
+    ksnprintf(p->device.name, sizeof p->device.name, "sata%d", disk_counter++);
+    p->device.sectors = sectors;
+    p->device.ops = &ahci_ops;
+    p->device.driver_data = p;
+
+    if (block_register(&p->device) < 0) {
+        h->ports[index] = NULL;
+        port_stop(p);
+        free_port(p);
+        return;
+    }
+    kprintf("[ ok ] %s: %s, %lu MiB (port %d)\n", p->device.name, p->device.model,
+            sectors / 2048, index);
+    int partitions = block_scan_partitions(&p->device);
+    if (partitions > 0)
+        kprintf("       %d partition(s)\n", partitions);
+}
+
+/* Firmware may still "own" the controller (for its own disk access); ask
+ * it politely to let go. */
+static void bios_handoff(struct ahci_controller *h)
+{
+    if (!(hba_read(h, HBA_CAP2) & CAP2_BOH))
+        return;
+    hba_write(h, HBA_BOHC, hba_read(h, HBA_BOHC) | BOHC_OOS);
+    if (!wait_reg(h->abar, HBA_BOHC, BOHC_BOS, 0, 50))
+        return;
+    thread_sleep_ms(25);
+    wait_reg(h->abar, HBA_BOHC, BOHC_BB, 0, 2000);
+}
+
+/* (Without SSE4 the compiler's popcount needs a library we don't have.) */
+static int count_bits(uint32_t value)
+{
+    int n = 0;
+    for (; value; value &= value - 1)
+        n++;
+    return n;
+}
+
+static void setup_controller(const struct pci_device *pci)
+{
+    const struct pci_bar *bar = &pci->bars[5];
+    if (bar->is_io || bar->address == 0 || bar->size < 0x100) {
+        kprintf("[warn] ahci: %02x:%02x.%x has no register area\n",
+                pci->bus, pci->slot, pci->function);
+        return;
+    }
+    struct ahci_controller *h = kzalloc(sizeof *h);
+    if (h == NULL)
+        return;
+    h->pci = pci;
+    h->abar_size = bar->size;
+    h->abar = vmm_map_physical(bar->address, bar->size, VMM_WRITE | VMM_UNCACHED);
+    if (h->abar == NULL) {
+        kfree(h);
+        return;
+    }
+    pci_enable(pci, true);
+
+    bios_handoff(h);
+    /* Reset the controller: a clean start, whatever the firmware did. */
+    hba_write(h, HBA_GHC, hba_read(h, HBA_GHC) | GHC_AE);
+    hba_write(h, HBA_GHC, hba_read(h, HBA_GHC) | GHC_HR);
+    if (!wait_reg(h->abar, HBA_GHC, GHC_HR, 0, 1000)) {
+        kprintf("[warn] ahci: the controller doesn't come out of reset\n");
+        vmm_unmap_physical((void *)h->abar, h->abar_size);
+        kfree(h);
+        return;
+    }
+    hba_write(h, HBA_GHC, hba_read(h, HBA_GHC) | GHC_AE);
+
+    uint32_t cap = hba_read(h, HBA_CAP);
+    h->s64a = (cap & CAP_S64A) != 0;
+    h->implemented = hba_read(h, HBA_PI);
+    uint32_t version = hba_read(h, HBA_VS);
+    kprintf("[ ok ] AHCI %x.%x controller at %02x:%02x.%x, %d port(s)%s\n",
+            version >> 16, (version >> 8) & 0xFF, pci->bus, pci->slot, pci->function,
+            count_bits(h->implemented), h->s64a ? "" : ", 32-bit DMA");
+
+    /* Interrupts: use the legacy IRQ line if the firmware assigned one. */
+    h->irq = -1;
+    if (pci->irq_line < 16 && irq_register_shared(pci->irq_line, ahci_irq, h) == 0)
+        h->irq = pci->irq_line;
+    hba_write(h, HBA_IS, 0xFFFFFFFF);
+    hba_write(h, HBA_GHC, hba_read(h, HBA_GHC) | GHC_IE);
+
+    /* Bring up each port: wake the link (staggered spin-up controllers
+     * wait for us), then set it up if a disk is there. */
+    for (int i = 0; i < 32; i++) {
+        if (!(h->implemented & (1u << i)))
+            continue;
+        volatile uint8_t *regs = h->abar + 0x100 + i * 0x80;
+        if (cap & CAP_SSS)
+            *(volatile uint32_t *)(regs + PORT_CMD) |= CMD_SUD;
+        wait_reg(regs, PORT_SSTS, 0xF, 3, 100);
+        setup_port(h, i);
+    }
+}
+
+void ahci_init(void)
+{
+    for (size_t n = 0;; n++) {
+        const struct pci_device *pci = pci_find_class(0x01, 0x06, 0x01, n);
+        if (pci == NULL)
+            break;
+        setup_controller(pci);
+    }
+}

@@ -1,0 +1,2443 @@
+/*
+ * fat.c - the FAT32 filesystem driver. See fat.h for the on-disk layout.
+ *
+ * All operations of one volume are serialised by the VFS (the filesystem
+ * lock), so nothing in here needs its own locking. Disk access goes through
+ * the block cache (block/block.c), so reading the same sector twice is
+ * cheap and writes reach the disk a few seconds later (or at sync).
+ *
+ * ROBUSTNESS
+ * A FAT volume can be damaged: by a crash, a bad USB stick, or another
+ * operating system's bug. Every cluster number read from disk is checked
+ * before it is used, every chain walk has an upper bound (a damaged FAT can
+ * contain loops), and every error is passed back up as -EIO instead of
+ * being trusted. Writes are ordered so that a crash at any point leaves at
+ * worst "lost clusters" (space marked used that nobody owns), which
+ * fat_check() gives back - never two files sharing data:
+ *   - growing a file: allocate clusters, write data, then update the size;
+ *   - deleting: remove the directory entry first, then free the clusters;
+ *   - creating: write the long-name entries first, the short entry last.
+ *
+ * TERMS USED BELOW
+ *   cluster   allocation unit; clusters 2 .. max_cluster exist
+ *   chain     the clusters of one file, linked through the FAT
+ *   slot      a 32-byte directory entry; slot n of a directory is at byte
+ *             n*32 of the directory's chain
+ *   entry     a file or directory as seen in a listing: its short slot plus
+ *             the long-name (LFN) slots before it
+ *   node      an open file or directory (one per entry, shared by all the
+ *             handles that have it open)
+ */
+#include "fs/fat.h"
+#include "block/block.h"
+#include "mm/kheap.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+#include "lib/kprintf.h"
+#include "lib/time.h"
+#include "lib/panic.h"
+
+/* ---------------------------------------------------------- constants -- */
+
+#define SECTOR          512u
+#define FAT_MASK        0x0FFFFFFFu     /* only 28 bits are the cluster      */
+#define FAT_EOC         0x0FFFFFFFu     /* what we write for "end of chain"  */
+#define FAT_EOC_MIN     0x0FFFFFF8u     /* anything >= this ends a chain     */
+#define FAT_BAD         0x0FFFFFF7u     /* a cluster marked unusable         */
+#define FAT_MAX_CLUSTERS 0x0FFFFFF5u
+#define FAT1_CLEAN      0x08000000u     /* in FAT[1]: "unmounted cleanly"    */
+#define FAT1_NO_ERRORS  0x04000000u     /* in FAT[1]: "no disk errors"       */
+
+#define ATTR_READ_ONLY  0x01
+#define ATTR_HIDDEN     0x02
+#define ATTR_SYSTEM     0x04
+#define ATTR_VOLUME_ID  0x08
+#define ATTR_DIRECTORY  0x10
+#define ATTR_ARCHIVE    0x20
+#define ATTR_LFN        0x0F            /* RO|HIDDEN|SYSTEM|VOLUME = LFN     */
+#define ATTR_LFN_MASK   0x3F
+
+#define CASE_LOWER_BASE 0x08            /* Windows NT: show the base lowercase */
+#define CASE_LOWER_EXT  0x10            /* ... and the extension             */
+
+#define SLOT_END        0x00            /* first name byte: no more entries  */
+#define SLOT_FREE       0xE5            /* first name byte: deleted entry    */
+#define LFN_LAST        0x40            /* in an LFN order byte              */
+#define LFN_CHARS       13              /* UTF-16 characters per LFN entry   */
+#define LFN_MAX_ENTRIES 20              /* 20 * 13 = 260 >= 255              */
+#define NAME16_MAX      255             /* longest long name (UTF-16 units)  */
+
+#define MAX_DIR_SLOTS   65536u          /* the FAT spec's directory limit    */
+#define MAX_FILE_SIZE   0xFFFFFFFFu     /* 4 GiB - 1                         */
+#define FREE_UNKNOWN    0xFFFFFFFFu
+#define NO_SLOT         0xFFFFFFFFu     /* the root has no directory entry   */
+#define END_OF_CHAIN    1               /* chain_get: the chain is shorter   */
+
+#define FSINFO_LEAD     0x41615252u
+#define FSINFO_STRUCT   0x61417272u
+#define FSINFO_TRAIL    0xAA550000u
+
+/* ------------------------------------------------------ on-disk records -- */
+
+/* The BIOS Parameter Block at the start of the boot sector. */
+struct fat_bpb {
+    uint8_t  jump[3];
+    char     oem[8];
+    uint16_t bytes_per_sector;
+    uint8_t  sectors_per_cluster;
+    uint16_t reserved_sectors;
+    uint8_t  fat_count;
+    uint16_t root_entries;              /* 0 on FAT32                         */
+    uint16_t total_sectors16;
+    uint8_t  media;
+    uint16_t fat_size16;                /* 0 on FAT32                         */
+    uint16_t sectors_per_track;
+    uint16_t heads;
+    uint32_t hidden_sectors;            /* where the partition starts         */
+    uint32_t total_sectors32;
+    /* FAT32 part: */
+    uint32_t fat_size32;                /* sectors per FAT                    */
+    uint16_t ext_flags;                 /* bit 7: only one FAT is used        */
+    uint16_t version;
+    uint32_t root_cluster;
+    uint16_t fsinfo_sector;
+    uint16_t backup_boot_sector;
+    uint8_t  reserved[12];
+    uint8_t  drive_number;
+    uint8_t  reserved1;
+    uint8_t  boot_signature;            /* 0x29: the next three are valid     */
+    uint32_t volume_id;
+    char     volume_label[11];
+    char     fs_type[8];                /* "FAT32   " (informational only)    */
+} __attribute__((packed));
+_Static_assert(sizeof(struct fat_bpb) == 90, "BPB layout");
+
+/* The FSInfo sector: a hint of how many clusters are free. */
+struct fat_fsinfo {
+    uint32_t lead_signature;
+    uint8_t  reserved[480];
+    uint32_t struct_signature;
+    uint32_t free_count;                /* 0xFFFFFFFF = unknown               */
+    uint32_t next_free;                 /* where to start looking             */
+    uint8_t  reserved2[12];
+    uint32_t trail_signature;
+} __attribute__((packed));
+_Static_assert(sizeof(struct fat_fsinfo) == 512, "FSInfo layout");
+
+/* A short (8.3) directory entry. */
+struct fat_dirent {
+    uint8_t  name[11];                  /* "README  TXT": 8 + 3, space padded */
+    uint8_t  attr;
+    uint8_t  nt_case;                   /* CASE_LOWER_BASE / CASE_LOWER_EXT   */
+    uint8_t  created_tenth;             /* 10 ms units, 0..199                */
+    uint16_t created_time;
+    uint16_t created_date;
+    uint16_t accessed_date;
+    uint16_t cluster_high;
+    uint16_t modified_time;
+    uint16_t modified_date;
+    uint16_t cluster_low;
+    uint32_t size;
+} __attribute__((packed));
+_Static_assert(sizeof(struct fat_dirent) == 32, "directory entry layout");
+
+/* A long-name entry is 32 bytes too; its 13 UTF-16 characters are spread
+ * over three places. We read it as raw bytes to stay clear of unaligned
+ * packed-member pointers. */
+#define LFN_ORDER     0
+#define LFN_ATTR      11
+#define LFN_CHECKSUM  13
+static const uint8_t lfn_char_offset[LFN_CHARS] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
+
+/* ------------------------------------------------------ in-memory state -- */
+
+/* A position in a chain: cluster number `index` (0 = first) is `cluster`.
+ * Remembered so reading a file from start to end doesn't walk the FAT from
+ * the beginning for every cluster. cluster == 0: not set. */
+struct chain_pos {
+    uint32_t index;
+    uint32_t cluster;
+};
+
+/* An open file or directory. */
+struct fat_node {
+    struct list_node link;              /* in volume->nodes                   */
+    uint32_t         refs;              /* vfs_files using it                 */
+    uint32_t         dir;               /* first cluster of its directory     */
+    uint32_t         slot;              /* its short entry; NO_SLOT = root    */
+    uint32_t         type;              /* FILE_TYPE_FILE / FILE_TYPE_DIR     */
+    struct fat_dirent de;               /* a copy of its entry                */
+    struct chain_pos pos;
+};
+
+struct fat_volume {
+    struct block_device *dev;
+    bool     read_only;
+    bool     was_dirty;                 /* not unmounted cleanly last time    */
+
+    /* Geometry, from the boot sector. */
+    uint32_t sectors_per_cluster;
+    uint32_t cluster_size;              /* bytes                              */
+    uint32_t reserved_sectors;
+    uint32_t fat_count;
+    uint32_t fat_size;                  /* sectors per FAT                    */
+    uint32_t data_start;                /* sector of cluster 2                */
+    uint32_t cluster_count;             /* clusters 2 .. cluster_count + 1    */
+    uint32_t max_cluster;
+    uint32_t root_cluster;
+    uint32_t fsinfo_sector;             /* 0 = none                           */
+    bool     mirror;                    /* write every FAT copy               */
+    uint32_t active_fat;                /* without mirroring: the one in use  */
+    char     label[12];
+
+    /* Free space bookkeeping (FSInfo). */
+    uint32_t free_count;                /* FREE_UNKNOWN until counted         */
+    uint32_t next_free;
+    bool     fsinfo_dirty;
+
+    /* One sector of the FAT, cached (FAT access is very frequent). */
+    uint8_t  window[SECTOR];
+    uint32_t window_sector;             /* sector within the FAT              */
+    bool     window_valid;
+    bool     window_dirty;
+
+    uint8_t  io[SECTOR];                /* scratch for partial-sector I/O     */
+    uint8_t *zero;                      /* cluster_size zero bytes            */
+    uint16_t name16[LFN_MAX_ENTRIES * LFN_CHARS + 1];   /* long name scratch  */
+
+    struct list_node nodes;             /* open nodes                         */
+};
+
+static struct fat_volume *volume_of(struct filesystem *fs) { return fs->data; }
+
+/* ----------------------------------------------------------- utilities -- */
+
+static uint32_t entry_cluster(const struct fat_dirent *d)
+{
+    return ((uint32_t)d->cluster_high << 16) | d->cluster_low;
+}
+
+static void set_entry_cluster(struct fat_dirent *d, uint32_t cluster)
+{
+    d->cluster_high = (uint16_t)(cluster >> 16);
+    d->cluster_low = (uint16_t)cluster;
+}
+
+static bool valid_cluster(const struct fat_volume *v, uint32_t cluster)
+{
+    return cluster >= 2 && cluster <= v->max_cluster;
+}
+
+static uint64_t cluster_sector(const struct fat_volume *v, uint32_t cluster)
+{
+    return v->data_start + (uint64_t)(cluster - 2) * v->sectors_per_cluster;
+}
+
+/* A directory entry's cluster as a directory: ".." entries say 0 for the
+ * root. */
+static uint32_t dir_cluster(const struct fat_volume *v, const struct fat_dirent *d)
+{
+    uint32_t c = entry_cluster(d);
+    return c == 0 ? v->root_cluster : c;
+}
+
+static uint32_t clusters_for(const struct fat_volume *v, uint64_t bytes)
+{
+    return (uint32_t)((bytes + v->cluster_size - 1) / v->cluster_size);
+}
+
+static char ascii_upper(char c) { return c >= 'a' && c <= 'z' ? (char)(c - 32) : c; }
+static char ascii_lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c; }
+
+/* Same name? FAT is case-insensitive (for ASCII letters, like Windows'
+ * table for the common case). `b` has length `b_length`. */
+static bool name_equal(const char *a, const char *b, size_t b_length)
+{
+    size_t i;
+    for (i = 0; i < b_length; i++) {
+        if (a[i] == '\0' || ascii_upper(a[i]) != ascii_upper(b[i]))
+            return false;
+    }
+    return a[i] == '\0';
+}
+
+/* -------------------------------------------------------------- time -- */
+
+#define FAT_EPOCH 315532800             /* 1980-01-01 00:00:00               */
+
+static void fat_now(uint16_t *date, uint16_t *time, uint8_t *tenth)
+{
+    int64_t now;
+    if (!time_now(&now) || now < FAT_EPOCH)
+        now = FAT_EPOCH;
+    struct date_time dt;
+    time_from_unix(now, &dt);
+    if (dt.year > 2107) {                   /* FAT dates end in 2107 */
+        dt.year = 2107; dt.month = 12; dt.day = 31;
+        dt.hour = 23; dt.minute = 59; dt.second = 58;
+    }
+    *date = (uint16_t)(((dt.year - 1980) << 9) | (dt.month << 5) | dt.day);
+    *time = (uint16_t)((dt.hour << 11) | (dt.minute << 5) | (dt.second / 2));
+    if (tenth != NULL)
+        *tenth = (uint8_t)((dt.second % 2) * 100);
+}
+
+static int64_t fat_to_unix(uint16_t date, uint16_t time)
+{
+    if (date == 0)
+        return 0;
+    struct date_time dt = {
+        .year = 1980 + (date >> 9), .month = (uint8_t)((date >> 5) & 15),
+        .day = (uint8_t)(date & 31), .hour = (uint8_t)(time >> 11),
+        .minute = (uint8_t)((time >> 5) & 63), .second = (uint8_t)((time & 31) * 2),
+    };
+    return time_is_valid(&dt) ? time_to_unix(&dt) : 0;
+}
+
+static void touch_modified(struct fat_dirent *d)
+{
+    uint16_t date, time;
+    fat_now(&date, &time, NULL);
+    d->modified_date = d->accessed_date = date;
+    d->modified_time = time;
+}
+
+/* ------------------------------------------------------------- the FAT -- */
+
+static uint64_t fat_copy_sector(const struct fat_volume *v, uint32_t copy, uint32_t sector)
+{
+    return v->reserved_sectors + (uint64_t)copy * v->fat_size + sector;
+}
+
+/* Write the cached FAT sector to every FAT copy in use. One copy failing is
+ * survivable (the other still has the data); all failing is an error. */
+static int window_flush(struct fat_volume *v)
+{
+    if (!v->window_dirty)
+        return 0;
+    uint32_t written = 0;
+    for (uint32_t copy = 0; copy < v->fat_count; copy++) {
+        if (!v->mirror && copy != v->active_fat)
+            continue;
+        if (block_write(v->dev, fat_copy_sector(v, copy, v->window_sector), 1, v->window) == 0)
+            written++;
+        else
+            kprintf("[warn] fat: can't write FAT #%u, sector %u\n", copy + 1, v->window_sector);
+    }
+    if (written == 0)
+        return -EIO;
+    v->window_dirty = false;
+    return 0;
+}
+
+/* Make FAT sector `sector` the cached one. If the first copy can't be read,
+ * try the others: that is what the second copy is for. */
+static int window_load(struct fat_volume *v, uint32_t sector)
+{
+    if (v->window_valid && v->window_sector == sector)
+        return 0;
+    int err = window_flush(v);
+    if (err < 0)
+        return err;
+    v->window_valid = false;
+    for (uint32_t i = 0; i < v->fat_count; i++) {
+        uint32_t copy = v->mirror ? i : v->active_fat;
+        if (block_read(v->dev, fat_copy_sector(v, copy, sector), 1, v->window) == 0) {
+            v->window_sector = sector;
+            v->window_valid = true;
+            return 0;
+        }
+        if (!v->mirror)
+            break;
+    }
+    return -EIO;
+}
+
+/* Raw FAT entry `index` (no checks: also used for entries 0 and 1). */
+static int fat_raw_get(struct fat_volume *v, uint32_t index, uint32_t *value)
+{
+    uint64_t byte = (uint64_t)index * 4;
+    int err = window_load(v, (uint32_t)(byte / SECTOR));
+    if (err < 0)
+        return err;
+    memcpy(value, v->window + byte % SECTOR, 4);
+    return 0;
+}
+
+static int fat_raw_set(struct fat_volume *v, uint32_t index, uint32_t value)
+{
+    uint64_t byte = (uint64_t)index * 4;
+    int err = window_load(v, (uint32_t)(byte / SECTOR));
+    if (err < 0)
+        return err;
+    memcpy(v->window + byte % SECTOR, &value, 4);
+    v->window_dirty = true;
+    return 0;
+}
+
+/* The FAT entry of cluster c: 0 (free), the next cluster, FAT_BAD, or
+ * >= FAT_EOC_MIN. */
+static int fat_get(struct fat_volume *v, uint32_t cluster, uint32_t *next)
+{
+    if (!valid_cluster(v, cluster))
+        return -EIO;
+    uint32_t raw;
+    int err = fat_raw_get(v, cluster, &raw);
+    if (err == 0)
+        *next = raw & FAT_MASK;
+    return err;
+}
+
+/* Set the FAT entry of cluster c. The top 4 bits are reserved: keep them. */
+static int fat_set(struct fat_volume *v, uint32_t cluster, uint32_t value)
+{
+    if (!valid_cluster(v, cluster))
+        return -EIO;
+    uint32_t raw;
+    int err = fat_raw_get(v, cluster, &raw);
+    if (err == 0)
+        err = fat_raw_set(v, cluster, (raw & ~FAT_MASK) | (value & FAT_MASK));
+    return err;
+}
+
+static int zero_cluster(struct fat_volume *v, uint32_t cluster)
+{
+    return block_write(v->dev, cluster_sector(v, cluster), v->sectors_per_cluster, v->zero);
+}
+
+/*
+ * Allocate a free cluster, mark it end-of-chain and (if `previous` isn't 0)
+ * link it after `previous`. With `zero`, its contents are cleared first
+ * (directories must start empty).
+ */
+static int alloc_cluster(struct fat_volume *v, uint32_t previous, bool zero, uint32_t *out)
+{
+    if (v->free_count == 0)
+        return -ENOSPC;
+    uint32_t c = valid_cluster(v, v->next_free) ? v->next_free : 2;
+    uint32_t value = 1;
+    for (uint32_t tried = 0; tried < v->cluster_count; tried++) {
+        int err = fat_get(v, c, &value);
+        if (err < 0)
+            return err;
+        if (value == 0)
+            break;
+        c = c == v->max_cluster ? 2 : c + 1;
+    }
+    if (value != 0) {
+        v->free_count = 0;                 /* we looked everywhere */
+        v->fsinfo_dirty = true;
+        return -ENOSPC;
+    }
+    int err = zero ? zero_cluster(v, c) : 0;
+    if (err == 0)
+        err = fat_set(v, c, FAT_EOC);
+    if (err == 0 && previous != 0) {
+        err = fat_set(v, previous, c);
+        if (err < 0)
+            fat_set(v, c, 0);              /* undo; best effort */
+    }
+    if (err < 0)
+        return err;
+    if (v->free_count != FREE_UNKNOWN)
+        v->free_count--;
+    v->next_free = c == v->max_cluster ? 2 : c + 1;
+    v->fsinfo_dirty = true;
+    *out = c;
+    return 0;
+}
+
+/* Free a whole chain. Stops at anything that isn't a valid link, and can't
+ * loop forever: a freed cluster reads as 0, which ends the walk. */
+static int free_chain(struct fat_volume *v, uint32_t first)
+{
+    uint32_t c = first;
+    for (uint32_t n = 0; n < v->cluster_count && valid_cluster(v, c); n++) {
+        uint32_t next;
+        int err = fat_get(v, c, &next);
+        if (err == 0 && next == 0)
+            break;                          /* already free: chain was broken */
+        if (err == 0)
+            err = fat_set(v, c, 0);
+        if (err < 0)
+            return err;
+        if (v->free_count != FREE_UNKNOWN)
+            v->free_count++;
+        if (c < v->next_free)
+            v->next_free = c;
+        v->fsinfo_dirty = true;
+        if (next >= FAT_EOC_MIN || next == FAT_BAD)
+            break;
+        c = next;
+    }
+    return 0;
+}
+
+/*
+ * Find cluster `index` of the chain starting at `first`, moving *pos.
+ * Returns 0, END_OF_CHAIN (the chain has fewer clusters; *pos is left on
+ * the last one) or -EIO (a broken chain).
+ */
+static int chain_get(struct fat_volume *v, uint32_t first, struct chain_pos *pos,
+                     uint32_t index, uint32_t *out)
+{
+    if (first == 0)
+        return END_OF_CHAIN;
+    if (!valid_cluster(v, first))
+        return -EIO;
+    if (pos->cluster == 0 || index < pos->index) {
+        pos->index = 0;
+        pos->cluster = first;
+    }
+    while (pos->index < index) {
+        uint32_t next;
+        int err = fat_get(v, pos->cluster, &next);
+        if (err < 0)
+            return err;
+        if (next >= FAT_EOC_MIN)
+            return END_OF_CHAIN;
+        if (!valid_cluster(v, next) || pos->index + 1 > v->cluster_count)
+            return -EIO;
+        pos->cluster = next;
+        pos->index++;
+    }
+    *out = pos->cluster;
+    return 0;
+}
+
+/* The last cluster of a chain. */
+static int chain_last(struct fat_volume *v, uint32_t first, uint32_t *out)
+{
+    struct chain_pos pos = { 0, 0 };
+    uint32_t c;
+    int r = chain_get(v, first, &pos, v->cluster_count, &c);
+    if (r < 0)
+        return r;
+    if (r == 0)
+        return -EIO;                        /* longer than the volume: a loop */
+    *out = pos.cluster;
+    return 0;
+}
+
+/*
+ * Make the chain at *first at least `count` clusters long (allocating the
+ * first cluster too if *first is 0). On -ENOSPC, *have says how many
+ * clusters it has now.
+ */
+static int chain_extend(struct fat_volume *v, uint32_t *first, struct chain_pos *pos,
+                        uint32_t count, bool zero, uint32_t *have)
+{
+    *have = 0;
+    if (count == 0)
+        return 0;
+    if (*first == 0) {
+        uint32_t c;
+        int err = alloc_cluster(v, 0, zero, &c);
+        if (err < 0)
+            return err;
+        *first = c;
+        pos->index = 0;
+        pos->cluster = c;
+    }
+    uint32_t c;
+    int r = chain_get(v, *first, pos, count - 1, &c);
+    if (r < 0)
+        return r;
+    while (r == END_OF_CHAIN && pos->index < count - 1) {
+        int err = alloc_cluster(v, pos->cluster, zero, &c);
+        if (err < 0) {
+            *have = pos->index + 1;
+            return err;
+        }
+        pos->cluster = c;
+        pos->index++;
+    }
+    *have = count;
+    return 0;
+}
+
+/* ------------------------------------------------------------- FSInfo -- */
+
+static int fsinfo_write(struct fat_volume *v)
+{
+    if (!v->fsinfo_dirty || v->fsinfo_sector == 0 || v->read_only)
+        return 0;
+    struct fat_fsinfo *info = (struct fat_fsinfo *)v->io;
+    int err = block_read(v->dev, v->fsinfo_sector, 1, info);
+    if (err < 0)
+        return err;
+    if (info->lead_signature != FSINFO_LEAD || info->struct_signature != FSINFO_STRUCT) {
+        memset(info, 0, sizeof *info);      /* rebuild a damaged one */
+        info->lead_signature = FSINFO_LEAD;
+        info->struct_signature = FSINFO_STRUCT;
+        info->trail_signature = FSINFO_TRAIL;
+    }
+    info->free_count = v->free_count;
+    info->next_free = v->next_free;
+    err = block_write(v->dev, v->fsinfo_sector, 1, info);
+    if (err == 0)
+        v->fsinfo_dirty = false;
+    return err;
+}
+
+/* Count free clusters by reading the whole FAT. */
+static int count_free(struct fat_volume *v)
+{
+    uint32_t free = 0;
+    for (uint32_t c = 2; c <= v->max_cluster; c++) {
+        uint32_t value;
+        int err = fat_get(v, c, &value);
+        if (err < 0)
+            return err;
+        free += value == 0;
+    }
+    v->free_count = free;
+    v->fsinfo_dirty = true;
+    return 0;
+}
+
+/* ------------------------------------------------------ directory slots -- */
+
+/* Where is `slot` of directory `dir` on disk? */
+static int slot_locate(struct fat_volume *v, uint32_t dir, struct chain_pos *pos,
+                       uint32_t slot, uint64_t *sector, uint32_t *offset)
+{
+    uint64_t byte = (uint64_t)slot * 32;
+    uint32_t c;
+    int r = chain_get(v, dir, pos, (uint32_t)(byte / v->cluster_size), &c);
+    if (r != 0)
+        return r < 0 ? r : -EIO;
+    uint32_t inside = (uint32_t)(byte % v->cluster_size);
+    *sector = cluster_sector(v, c) + inside / SECTOR;
+    *offset = inside % SECTOR;
+    return 0;
+}
+
+static int slot_write(struct fat_volume *v, uint32_t dir, uint32_t slot, const void *entry)
+{
+    struct chain_pos pos = { 0, 0 };
+    uint64_t sector;
+    uint32_t offset;
+    int err = slot_locate(v, dir, &pos, slot, &sector, &offset);
+    if (err == 0)
+        err = block_read(v->dev, sector, 1, v->io);
+    if (err == 0) {
+        memcpy(v->io + offset, entry, 32);
+        err = block_write(v->dev, sector, 1, v->io);
+    }
+    return err;
+}
+
+static int slot_read(struct fat_volume *v, uint32_t dir, uint32_t slot, struct fat_dirent *out)
+{
+    struct chain_pos pos = { 0, 0 };
+    uint64_t sector;
+    uint32_t offset;
+    int err = slot_locate(v, dir, &pos, slot, &sector, &offset);
+    if (err == 0)
+        err = block_read(v->dev, sector, 1, v->io);
+    if (err == 0)
+        memcpy(out, v->io + offset, 32);
+    return err;
+}
+
+static int slot_mark_free(struct fat_volume *v, uint32_t dir, uint32_t slot)
+{
+    struct fat_dirent d;
+    int err = slot_read(v, dir, slot, &d);
+    if (err == 0) {
+        d.name[0] = SLOT_FREE;
+        err = slot_write(v, dir, slot, &d);
+    }
+    return err;
+}
+
+/* Reading a directory slot by slot, one sector at a time. */
+struct dir_scan {
+    struct fat_volume *v;
+    uint32_t          dir;
+    struct chain_pos  pos;
+    uint32_t          slot;             /* the next slot                      */
+    uint64_t          loaded;           /* sector in `sector`; UINT64_MAX none */
+    uint8_t           sector[SECTOR];
+};
+
+static void scan_start(struct dir_scan *s, struct fat_volume *v, uint32_t dir, uint32_t slot)
+{
+    s->v = v;
+    s->dir = dir;
+    s->pos = (struct chain_pos){ 0, 0 };
+    s->slot = slot;
+    s->loaded = UINT64_MAX;
+}
+
+/* The next raw slot: 1 (*d points into the scan's buffer), 0 at the end of
+ * the directory's chain, or an error. */
+static int scan_raw(struct dir_scan *s, struct fat_dirent **d, uint32_t *slot_out)
+{
+    if (s->slot >= MAX_DIR_SLOTS)
+        return 0;
+    uint64_t sector;
+    uint32_t offset;
+    int r = slot_locate(s->v, s->dir, &s->pos, s->slot, &sector, &offset);
+    if (r < 0) {
+        /* slot_locate turns END_OF_CHAIN into -EIO; tell them apart. */
+        uint32_t c;
+        if (chain_get(s->v, s->dir, &s->pos,
+                      (uint32_t)((uint64_t)s->slot * 32 / s->v->cluster_size), &c) == END_OF_CHAIN)
+            return 0;
+        return r;
+    }
+    if (sector != s->loaded) {
+        int err = block_read(s->v->dev, sector, 1, s->sector);
+        if (err < 0)
+            return err;
+        s->loaded = sector;
+    }
+    *d = (struct fat_dirent *)(s->sector + offset);
+    *slot_out = s->slot++;
+    return 1;
+}
+
+/* A file or directory found in a directory. */
+struct fat_entry {
+    uint32_t dir;                       /* the directory it is in             */
+    uint32_t slot;                      /* its short entry                    */
+    uint32_t first_slot;                /* its first LFN slot (= slot if none) */
+    struct fat_dirent de;
+};
+
+static uint8_t short_checksum(const uint8_t name[11])
+{
+    uint8_t sum = 0;
+    for (int i = 0; i < 11; i++)
+        sum = (uint8_t)(((sum & 1) << 7) + (sum >> 1) + name[i]);
+    return sum;
+}
+
+static bool is_dot_entry(const struct fat_dirent *d)
+{
+    return d->name[0] == '.' &&
+           (memcmp(d->name + 1, "          ", 10) == 0 ||
+            (d->name[1] == '.' && memcmp(d->name + 2, "         ", 9) == 0));
+}
+
+/* "README  TXT" -> "README.TXT" (or "readme.txt" with the NT case bits). */
+static void short_name_text(const struct fat_dirent *d, char out[13])
+{
+    size_t n = 0;
+    int base_end = 8, ext_end = 11;
+    while (base_end > 0 && d->name[base_end - 1] == ' ')
+        base_end--;
+    while (ext_end > 8 && d->name[ext_end - 1] == ' ')
+        ext_end--;
+    for (int i = 0; i < base_end; i++) {
+        uint8_t c = d->name[i];
+        if (i == 0 && c == 0x05)
+            c = 0xE5;                       /* 0x05 stands for a real 0xE5 */
+        char ch = c < 0x80 ? (char)c : '?'; /* OEM code page: not decoded */
+        out[n++] = (d->nt_case & CASE_LOWER_BASE) ? ascii_lower(ch) : ch;
+    }
+    if (ext_end > 8) {
+        out[n++] = '.';
+        for (int i = 8; i < ext_end; i++) {
+            char ch = d->name[i] < 0x80 ? (char)d->name[i] : '?';
+            out[n++] = (d->nt_case & CASE_LOWER_EXT) ? ascii_lower(ch) : ch;
+        }
+    }
+    out[n] = '\0';
+}
+
+/* UTF-16 (from disk) to UTF-8. False if it doesn't fit (or is empty). */
+static bool utf16_to_utf8(const uint16_t *in, size_t units, char *out, size_t size)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < units && in[i] != 0; i++) {
+        uint32_t cp = in[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < units &&
+            in[i + 1] >= 0xDC00 && in[i + 1] <= 0xDFFF) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (in[i + 1] - 0xDC00u);
+            i++;
+        } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+            cp = 0xFFFD;                    /* a broken pair */
+        }
+        uint8_t bytes[4];
+        size_t length;
+        if (cp < 0x80) {
+            bytes[0] = (uint8_t)cp; length = 1;
+        } else if (cp < 0x800) {
+            bytes[0] = (uint8_t)(0xC0 | (cp >> 6));
+            bytes[1] = (uint8_t)(0x80 | (cp & 0x3F)); length = 2;
+        } else if (cp < 0x10000) {
+            bytes[0] = (uint8_t)(0xE0 | (cp >> 12));
+            bytes[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+            bytes[2] = (uint8_t)(0x80 | (cp & 0x3F)); length = 3;
+        } else {
+            bytes[0] = (uint8_t)(0xF0 | (cp >> 18));
+            bytes[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F));
+            bytes[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+            bytes[3] = (uint8_t)(0x80 | (cp & 0x3F)); length = 4;
+        }
+        if (n + length >= size)
+            return false;
+        memcpy(out + n, bytes, length);
+        n += length;
+    }
+    out[n] = '\0';
+    return n > 0;
+}
+
+/* UTF-8 (from a program) to UTF-16. Rejects malformed UTF-8 (-EINVAL). */
+static int utf8_to_utf16(const char *s, size_t length, uint16_t *out, size_t *units)
+{
+    static const uint32_t minimum[4] = { 0, 0x80, 0x800, 0x10000 };
+    size_t n = 0;
+    for (size_t i = 0; i < length;) {
+        uint8_t c = (uint8_t)s[i];
+        uint32_t cp;
+        size_t extra;
+        if (c < 0x80)                { cp = c;        extra = 0; }
+        else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; extra = 1; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; extra = 2; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; extra = 3; }
+        else return -EINVAL;
+        if (extra >= length - i)
+            return -EINVAL;
+        for (size_t k = 1; k <= extra; k++) {
+            uint8_t b = (uint8_t)s[i + k];
+            if ((b & 0xC0) != 0x80)
+                return -EINVAL;
+            cp = (cp << 6) | (b & 0x3F);
+        }
+        if (cp < minimum[extra] || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+            return -EINVAL;
+        if (cp >= 0x10000) {
+            if (n + 2 > NAME16_MAX)
+                return -ENAMETOOLONG;
+            cp -= 0x10000;
+            out[n++] = (uint16_t)(0xD800 | (cp >> 10));
+            out[n++] = (uint16_t)(0xDC00 | (cp & 0x3FF));
+        } else {
+            if (n + 1 > NAME16_MAX)
+                return -ENAMETOOLONG;
+            out[n++] = (uint16_t)cp;
+        }
+        i += extra + 1;
+    }
+    *units = n;
+    return 0;
+}
+
+/*
+ * The next file or directory in a scan: skips deleted slots, the volume
+ * label and "." / "..", and puts long-name pieces together. With `name`
+ * (FILE_NAME_MAX bytes) it gets the name: the long name if there is a
+ * valid one, otherwise the short name. Returns 1, 0 (end) or an error.
+ */
+static int scan_entry(struct dir_scan *s, struct fat_entry *e, char *name)
+{
+    struct fat_volume *v = s->v;
+    int lfn_next = -1;          /* next LFN order expected; -1 = none, 0 = complete */
+    uint8_t lfn_sum = 0;
+    uint32_t lfn_count = 0, lfn_first = 0;
+    for (;;) {
+        struct fat_dirent *d;
+        uint32_t slot;
+        int r = scan_raw(s, &d, &slot);
+        if (r <= 0)
+            return r;
+        const uint8_t *raw = (const uint8_t *)d;
+        if (d->name[0] == SLOT_END)
+            return 0;
+        if (d->name[0] == SLOT_FREE) {
+            lfn_next = -1;
+            continue;
+        }
+        if ((d->attr & ATTR_LFN_MASK) == ATTR_LFN) {
+            uint32_t order = raw[LFN_ORDER] & 0x1F;
+            if (raw[LFN_ORDER] & LFN_LAST) {
+                if (order == 0 || order > LFN_MAX_ENTRIES) {
+                    lfn_next = -1;
+                    continue;
+                }
+                lfn_count = order;
+                lfn_sum = raw[LFN_CHECKSUM];
+                lfn_first = slot;
+                v->name16[order * LFN_CHARS] = 0;
+            } else if (lfn_next <= 0 || order != (uint32_t)lfn_next ||
+                       raw[LFN_CHECKSUM] != lfn_sum) {
+                lfn_next = -1;              /* out of sequence: ignore it */
+                continue;
+            }
+            for (int k = 0; k < LFN_CHARS; k++) {
+                uint16_t ch;
+                memcpy(&ch, raw + lfn_char_offset[k], 2);
+                v->name16[(order - 1) * LFN_CHARS + k] = ch;
+            }
+            lfn_next = (int)order - 1;
+            continue;
+        }
+        if ((d->attr & ATTR_VOLUME_ID) || is_dot_entry(d)) {
+            lfn_next = -1;
+            continue;
+        }
+        bool has_long = lfn_next == 0 && short_checksum(d->name) == lfn_sum;
+        e->dir = s->dir;
+        e->slot = slot;
+        e->first_slot = has_long ? lfn_first : slot;
+        e->de = *d;
+        if (name != NULL &&
+            !(has_long && utf16_to_utf8(v->name16, lfn_count * LFN_CHARS, name, FILE_NAME_MAX)))
+            short_name_text(d, name);
+        return 1;
+    }
+}
+
+/* Find `name` (length `length`) in directory `dir`, by long or short name. */
+static int dir_lookup(struct fat_volume *v, uint32_t dir, const char *name, size_t length,
+                      struct fat_entry *e)
+{
+    struct dir_scan s;
+    char found[FILE_NAME_MAX];
+    scan_start(&s, v, dir, 0);
+    for (;;) {
+        int r = scan_entry(&s, e, found);
+        if (r <= 0)
+            return r < 0 ? r : -ENOENT;
+        if (name_equal(found, name, length))
+            return 0;
+        if (e->first_slot != e->slot) {     /* it had a long name: try the alias too */
+            char alias[13];
+            short_name_text(&e->de, alias);
+            if (name_equal(alias, name, length))
+                return 0;
+        }
+    }
+}
+
+/*
+ * Walk a relative path (first `length` bytes of `path`). The root itself
+ * ("") sets *is_root. Every component but the last must be a directory.
+ */
+static int walk(struct fat_volume *v, const char *path, size_t length,
+                struct fat_entry *e, bool *is_root)
+{
+    *is_root = length == 0;
+    uint32_t dir = v->root_cluster;
+    size_t i = 0;
+    while (i < length) {
+        size_t end = i;
+        while (end < length && path[end] != '/')
+            end++;
+        int err = dir_lookup(v, dir, path + i, end - i, e);
+        if (err < 0)
+            return err;
+        if (end < length) {
+            if (!(e->de.attr & ATTR_DIRECTORY))
+                return -ENOTDIR;
+            dir = dir_cluster(v, &e->de);
+        }
+        i = end + 1;
+    }
+    return 0;
+}
+
+/* The directory that should contain `path`'s last component, and that
+ * component. */
+static int walk_parent(struct fat_volume *v, const char *path, uint32_t *dir,
+                       const char **name)
+{
+    const char *slash = strrchr(path, '/');
+    if (slash == NULL) {
+        *dir = v->root_cluster;
+        *name = path;
+        return 0;
+    }
+    struct fat_entry e;
+    bool is_root;
+    int err = walk(v, path, (size_t)(slash - path), &e, &is_root);
+    if (err < 0)
+        return err;
+    if (!(e.de.attr & ATTR_DIRECTORY))
+        return -ENOTDIR;
+    *dir = dir_cluster(v, &e.de);
+    *name = slash + 1;
+    return 0;
+}
+
+/* Is a directory empty (except for "." and "..")? */
+static int dir_check_empty(struct fat_volume *v, uint32_t dir)
+{
+    struct dir_scan s;
+    struct fat_entry e;
+    scan_start(&s, v, dir, 0);
+    int r = scan_entry(&s, &e, NULL);
+    return r < 0 ? r : r > 0 ? -ENOTEMPTY : 0;
+}
+
+/* ---------------------------------------------------- creating entries -- */
+
+/* Can this name be stored on FAT? Windows forbids these characters, and
+ * silently drops trailing dots and spaces - which would make two different
+ * names the same, so we refuse them. */
+static int check_name(const char *name, size_t length)
+{
+    if (length == 0)
+        return -EINVAL;
+    if (length >= FILE_NAME_MAX)
+        return -ENAMETOOLONG;
+    if ((length == 1 && name[0] == '.') || (length == 2 && name[0] == '.' && name[1] == '.'))
+        return -EINVAL;
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c < 0x20 || strchr("\"*/:<>?\\|", c) != NULL)
+            return -EINVAL;
+    }
+    if (name[length - 1] == '.' || name[length - 1] == ' ')
+        return -EINVAL;
+    return 0;
+}
+
+static bool short_char_ok(char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           (c != '\0' && strchr("$%'-_@~`!(){}^#&", c) != NULL);
+}
+
+/*
+ * If `name` is a valid 8.3 name (possibly in lower case, like "readme.txt"),
+ * fill in the 11-byte short name and the case bits and return true: it
+ * needs no long-name entries.
+ */
+static bool fits_short(const char *name, size_t length, uint8_t raw[11], uint8_t *nt_case)
+{
+    const char *dot = NULL;
+    for (size_t i = 0; i < length; i++) {
+        if (name[i] == '.') {
+            if (dot != NULL)
+                return false;
+            dot = name + i;
+        }
+    }
+    size_t base = dot ? (size_t)(dot - name) : length;
+    size_t ext = dot ? length - base - 1 : 0;
+    if (base < 1 || base > 8 || ext > 3 || (dot && ext == 0))
+        return false;
+    memset(raw, ' ', 11);
+    bool lower[2] = { false, false }, upper[2] = { false, false };
+    for (size_t i = 0; i < length; i++) {
+        if (name + i == dot)
+            continue;
+        int part = dot && name + i > dot;
+        char c = name[i];
+        if (c >= 'a' && c <= 'z')
+            lower[part] = true;
+        else if (c >= 'A' && c <= 'Z')
+            upper[part] = true;
+        c = ascii_upper(c);
+        if (!short_char_ok(c))
+            return false;
+        raw[part ? 8 + (size_t)(name + i - dot - 1) : i] = (uint8_t)c;
+    }
+    if ((lower[0] && upper[0]) || (lower[1] && upper[1]))
+        return false;                       /* "ReadMe": needs a long name */
+    *nt_case = (uint8_t)((lower[0] ? CASE_LOWER_BASE : 0) | (lower[1] ? CASE_LOWER_EXT : 0));
+    return true;
+}
+
+/* Windows' "basis name" for a long name: upper case, invalid characters
+ * as '_', no spaces, up to 8 + 3 characters. */
+static void basis_name(const char *name, size_t length, uint8_t raw[11])
+{
+    memset(raw, ' ', 11);
+    size_t start = 0;
+    while (start < length && name[start] == '.')
+        start++;                            /* ".profile" -> "PROFILE" */
+    size_t last_dot = length;
+    for (size_t i = start; i < length; i++)
+        if (name[i] == '.')
+            last_dot = i;
+    size_t n = 0;
+    for (size_t i = start; i < last_dot && n < 8; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c == ' ' || c == '.' || (c & 0xC0) == 0x80)
+            continue;                       /* drop spaces, dots, UTF-8 tails */
+        char upper = ascii_upper((char)c);
+        raw[n++] = (uint8_t)(c < 0x80 && short_char_ok(upper) ? upper : '_');
+    }
+    if (n == 0)
+        raw[0] = '_';
+    n = 0;
+    for (size_t i = last_dot + 1; i < length && n < 3; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c == ' ' || (c & 0xC0) == 0x80)
+            continue;
+        char upper = ascii_upper((char)c);
+        raw[8 + n++] = (uint8_t)(c < 0x80 && short_char_ok(upper) ? upper : '_');
+    }
+}
+
+static size_t decimal_digits(uint32_t n)
+{
+    size_t d = 1;
+    while (n >= 10) {
+        n /= 10;
+        d++;
+    }
+    return d;
+}
+
+/* Is raw (a short name in the directory) "<prefix>~<n>.<ext>" with our
+ * basis? Returns n, or 0. */
+static uint32_t alias_number(const uint8_t *raw, const uint8_t basis[11], size_t basis_length)
+{
+    if (memcmp(raw + 8, basis + 8, 3) != 0)
+        return 0;
+    int tilde = -1;
+    for (int i = 7; i >= 0; i--) {
+        if (raw[i] == '~') {
+            tilde = i;
+            break;
+        }
+    }
+    if (tilde < 1)
+        return 0;
+    uint32_t n = 0;
+    int i = tilde + 1;
+    for (; i < 8 && raw[i] >= '0' && raw[i] <= '9'; i++)
+        n = n * 10 + (uint32_t)(raw[i] - '0');
+    for (int k = i; k < 8; k++)
+        if (raw[k] != ' ')
+            return 0;
+    if (i == tilde + 1 || n == 0)
+        return 0;
+    size_t keep = 8 - 1 - decimal_digits(n);
+    if (keep > basis_length)
+        keep = basis_length;
+    return (size_t)tilde == keep && memcmp(raw, basis, keep) == 0 ? n : 0;
+}
+
+/* Turn the basis name into a free "BASIS~N" alias for directory `dir`. */
+static int pick_alias(struct fat_volume *v, uint32_t dir, uint8_t raw[11])
+{
+    size_t basis_length = 8;
+    while (basis_length > 0 && raw[basis_length - 1] == ' ')
+        basis_length--;
+    /* One bit per possible number: a directory can't hold more entries. */
+    uint8_t *used = kzalloc(MAX_DIR_SLOTS / 8 + 1);
+    if (used == NULL)
+        return -ENOMEM;
+    struct dir_scan s;
+    scan_start(&s, v, dir, 0);
+    int r;
+    for (;;) {
+        struct fat_dirent *d;
+        uint32_t slot;
+        r = scan_raw(&s, &d, &slot);
+        if (r <= 0 || d->name[0] == SLOT_END)
+            break;
+        if (d->name[0] == SLOT_FREE || (d->attr & ATTR_LFN_MASK) == ATTR_LFN)
+            continue;
+        uint32_t n = alias_number(d->name, raw, basis_length);
+        if (n > 0 && n <= MAX_DIR_SLOTS)
+            used[n / 8] |= (uint8_t)(1u << (n % 8));
+    }
+    uint32_t n = 1;
+    while (r >= 0 && n <= MAX_DIR_SLOTS && (used[n / 8] & (1u << (n % 8))))
+        n++;
+    kfree(used);
+    if (r < 0)
+        return r;
+    size_t digits = decimal_digits(n);
+    size_t keep = 8 - 1 - digits;
+    if (keep > basis_length)
+        keep = basis_length;
+    memset(raw + keep, ' ', 8 - keep);
+    raw[keep] = '~';
+    for (size_t k = digits; k > 0; k--, n /= 10)
+        raw[keep + k] = (uint8_t)('0' + n % 10);
+    return 0;
+}
+
+/* Find `count` consecutive free slots in `dir`, growing it if needed. */
+static int find_free_slots(struct fat_volume *v, uint32_t dir, uint32_t count, uint32_t *first)
+{
+    struct dir_scan s;
+    scan_start(&s, v, dir, 0);
+    uint32_t run = 0, start = 0;
+    for (;;) {
+        struct fat_dirent *d;
+        uint32_t slot;
+        int r = scan_raw(&s, &d, &slot);
+        if (r < 0)
+            return r;
+        if (r == 0)
+            break;
+        if (d->name[0] == SLOT_END || d->name[0] == SLOT_FREE) {
+            if (run++ == 0)
+                start = slot;
+            if (run == count) {
+                *first = start;
+                return 0;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    /* Not enough room: add zeroed clusters at the end. */
+    if (run == 0)
+        start = s.slot;
+    if ((uint64_t)start + count > MAX_DIR_SLOTS)
+        return -ENOSPC;
+    uint32_t last;
+    int err = chain_last(v, dir, &last);
+    while (err == 0 && run < count) {
+        err = alloc_cluster(v, last, true, &last);
+        run += v->cluster_size / 32;
+    }
+    if (err == 0)
+        *first = start;
+    return err;
+}
+
+/*
+ * Create a directory entry called `name` in `dir`, copying everything but
+ * the name from `template`. Long-name entries are written first and the
+ * short one last: a crash in between leaves only unused LFN slots.
+ */
+static int entry_create(struct fat_volume *v, uint32_t dir, const char *name, size_t length,
+                        const struct fat_dirent *template, struct fat_entry *out)
+{
+    uint8_t raw[11], nt_case = 0;
+    size_t units = 0;
+    uint32_t lfn_count = 0;
+    if (!fits_short(name, length, raw, &nt_case)) {
+        int err = utf8_to_utf16(name, length, v->name16, &units);
+        if (err < 0)
+            return err;
+        basis_name(name, length, raw);
+        err = pick_alias(v, dir, raw);
+        if (err < 0)
+            return err;
+        lfn_count = (uint32_t)((units + LFN_CHARS - 1) / LFN_CHARS);
+    }
+    uint32_t first = 0;
+    int err = find_free_slots(v, dir, lfn_count + 1, &first);
+    if (err < 0)
+        return err;
+
+    uint8_t sum = short_checksum(raw);
+    for (uint32_t k = 0; k < lfn_count && err == 0; k++) {
+        uint32_t order = lfn_count - k;     /* stored last piece first */
+        uint8_t lfn[32];
+        memset(lfn, 0, sizeof lfn);
+        lfn[LFN_ORDER] = (uint8_t)(order | (k == 0 ? LFN_LAST : 0));
+        lfn[LFN_ATTR] = ATTR_LFN;
+        lfn[LFN_CHECKSUM] = sum;
+        for (int c = 0; c < LFN_CHARS; c++) {
+            size_t index = (order - 1) * LFN_CHARS + (size_t)c;
+            /* After the name: one 0x0000, then 0xFFFF padding. */
+            uint16_t ch = index < units ? v->name16[index] : index == units ? 0x0000 : 0xFFFF;
+            memcpy(lfn + lfn_char_offset[c], &ch, 2);
+        }
+        err = slot_write(v, dir, first + k, lfn);
+    }
+    struct fat_dirent d = *template;
+    memcpy(d.name, raw, 11);
+    d.nt_case = nt_case;
+    if (err == 0)
+        err = slot_write(v, dir, first + lfn_count, &d);
+    if (err < 0) {
+        for (uint32_t k = 0; k < lfn_count; k++)
+            slot_mark_free(v, dir, first + k);
+        return err;
+    }
+    out->dir = dir;
+    out->slot = first + lfn_count;
+    out->first_slot = first;
+    out->de = d;
+    return 0;
+}
+
+/* Remove an entry: the short slot first (the file is gone in one write),
+ * then its long-name slots. */
+static int entry_delete(struct fat_volume *v, const struct fat_entry *e)
+{
+    int err = slot_mark_free(v, e->dir, e->slot);
+    for (uint32_t s = e->first_slot; s < e->slot && err == 0; s++)
+        err = slot_mark_free(v, e->dir, s);
+    return err;
+}
+
+static void new_entry_template(struct fat_dirent *d, uint8_t attr, uint32_t cluster)
+{
+    memset(d, 0, sizeof *d);
+    d->attr = attr;
+    set_entry_cluster(d, cluster);
+    uint16_t date, time;
+    uint8_t tenth;
+    fat_now(&date, &time, &tenth);
+    d->created_date = d->modified_date = d->accessed_date = date;
+    d->created_time = d->modified_time = time;
+    d->created_tenth = tenth;
+}
+
+/* ---------------------------------------------------------- open nodes -- */
+
+static struct fat_node *node_find(struct fat_volume *v, uint32_t dir, uint32_t slot)
+{
+    list_for_each(link, &v->nodes) {
+        struct fat_node *n = list_entry(link, struct fat_node, link);
+        if (n->slot == slot && (slot == NO_SLOT || n->dir == dir))
+            return n;
+    }
+    return NULL;
+}
+
+static bool entry_is_open(struct fat_volume *v, const struct fat_entry *e)
+{
+    return node_find(v, e->dir, e->slot) != NULL;
+}
+
+/* The node for an entry (NULL = the root), shared if already open. */
+static struct fat_node *node_get(struct fat_volume *v, const struct fat_entry *e)
+{
+    uint32_t dir = e ? e->dir : 0, slot = e ? e->slot : NO_SLOT;
+    struct fat_node *n = node_find(v, dir, slot);
+    if (n == NULL) {
+        n = kzalloc(sizeof *n);
+        if (n == NULL)
+            return NULL;
+        n->dir = dir;
+        n->slot = slot;
+        if (e != NULL) {
+            n->de = e->de;
+        } else {
+            n->de.attr = ATTR_DIRECTORY;
+            set_entry_cluster(&n->de, v->root_cluster);
+        }
+        n->type = (n->de.attr & ATTR_DIRECTORY) ? FILE_TYPE_DIR : FILE_TYPE_FILE;
+        list_push_back(&v->nodes, &n->link);
+    }
+    n->refs++;
+    return n;
+}
+
+static void node_put(struct fat_node *n)
+{
+    KASSERT(n->refs > 0);
+    if (--n->refs == 0) {
+        list_remove(&n->link);
+        kfree(n);
+    }
+}
+
+/* Write a node's directory entry back (size, first cluster, times). */
+static int node_store(struct fat_volume *v, struct fat_node *n)
+{
+    return n->slot == NO_SLOT ? 0 : slot_write(v, n->dir, n->slot, &n->de);
+}
+
+/* ------------------------------------------------------------ file data -- */
+
+/*
+ * Read or write `length` bytes at `offset` inside cluster `cluster`.
+ * Whole sectors go straight to/from the caller's buffer; partial ones
+ * through v->io. For writes, buffer NULL means zeros.
+ */
+static int cluster_io(struct fat_volume *v, uint32_t cluster, uint32_t offset, void *buffer,
+                      uint32_t length, bool write)
+{
+    uint64_t sector = cluster_sector(v, cluster) + offset / SECTOR;
+    uint32_t inside = offset % SECTOR;
+    uint8_t *p = buffer;
+    while (length > 0) {
+        int err;
+        uint32_t chunk;
+        if (inside == 0 && length >= SECTOR) {
+            uint32_t sectors = length / SECTOR;
+            chunk = sectors * SECTOR;
+            if (!write)
+                err = block_read(v->dev, sector, sectors, p);
+            else
+                err = block_write(v->dev, sector, sectors, p ? p : v->zero);
+            sector += sectors;
+        } else {
+            chunk = SECTOR - inside < length ? SECTOR - inside : length;
+            err = block_read(v->dev, sector, 1, v->io);
+            if (err == 0 && write) {
+                if (p)
+                    memcpy(v->io + inside, p, chunk);
+                else
+                    memset(v->io + inside, 0, chunk);
+                err = block_write(v->dev, sector, 1, v->io);
+            } else if (err == 0) {
+                memcpy(p, v->io + inside, chunk);
+            }
+            sector++;
+            inside = 0;
+        }
+        if (err < 0)
+            return err;
+        if (p)
+            p += chunk;
+        length -= chunk;
+    }
+    return 0;
+}
+
+/*
+ * Write `length` bytes (NULL: zeros) at `offset` of a file, growing its
+ * chain as needed. Doesn't change the size in the entry. Returns the number
+ * of bytes written (less than asked when the disk fills up) or an error.
+ */
+static long write_range(struct fat_volume *v, struct fat_node *n, uint64_t offset,
+                        const void *buffer, uint64_t length)
+{
+    if (length == 0)
+        return 0;
+    uint32_t first = entry_cluster(&n->de), have;
+    int err = chain_extend(v, &first, &n->pos, clusters_for(v, offset + length), false, &have);
+    if (first != entry_cluster(&n->de))
+        set_entry_cluster(&n->de, first);
+    if (err == -ENOSPC) {
+        uint64_t room = (uint64_t)have * v->cluster_size;
+        if (room <= offset)
+            return -ENOSPC;
+        length = room - offset;
+    } else if (err < 0) {
+        return err;
+    }
+    const uint8_t *p = buffer;
+    uint64_t done = 0;
+    while (done < length) {
+        uint64_t position = offset + done;
+        uint32_t c;
+        int r = chain_get(v, first, &n->pos, (uint32_t)(position / v->cluster_size), &c);
+        if (r != 0)
+            return done ? (long)done : -EIO;
+        uint32_t inside = (uint32_t)(position % v->cluster_size);
+        uint32_t chunk = v->cluster_size - inside;
+        if (chunk > length - done)
+            chunk = (uint32_t)(length - done);
+        err = cluster_io(v, c, inside, p ? (void *)(p + done) : NULL, chunk, true);
+        if (err < 0)
+            return done ? (long)done : err;
+        done += chunk;
+    }
+    return (long)done;
+}
+
+static int fat_read_op(struct fat_volume *v, struct fat_node *n, uint64_t offset, void *buffer,
+                       size_t size, long *result)
+{
+    uint64_t file_size = n->de.size;
+    *result = 0;
+    if (offset >= file_size)
+        return 0;
+    if (size > file_size - offset)
+        size = (size_t)(file_size - offset);
+    uint8_t *out = buffer;
+    size_t done = 0;
+    uint32_t first = entry_cluster(&n->de);
+    while (done < size) {
+        uint64_t position = offset + done;
+        uint32_t c;
+        int r = chain_get(v, first, &n->pos, (uint32_t)(position / v->cluster_size), &c);
+        if (r != 0) {
+            /* The chain is shorter than the size says: a damaged file. */
+            if (done == 0)
+                return -EIO;
+            break;
+        }
+        uint32_t inside = (uint32_t)(position % v->cluster_size);
+        uint32_t chunk = v->cluster_size - inside;
+        if (chunk > size - done)
+            chunk = (uint32_t)(size - done);
+        int err = cluster_io(v, c, inside, out + done, chunk, false);
+        if (err < 0) {
+            if (done == 0)
+                return err;
+            break;
+        }
+        done += chunk;
+    }
+    *result = (long)done;
+    return 0;
+}
+
+/* Change a file's size: shrinking frees clusters, growing writes zeros. */
+static int resize(struct fat_volume *v, struct fat_node *n, uint64_t size)
+{
+    if (size > MAX_FILE_SIZE)
+        return -EFBIG;
+    uint64_t old = n->de.size;
+    int err = 0;
+    if (size > old) {
+        long written = write_range(v, n, old, NULL, size - old);
+        if (written < 0)
+            err = (int)written;
+        else if ((uint64_t)written < size - old)
+            err = -ENOSPC;
+        if (written > 0)
+            n->de.size = (uint32_t)(old + (uint64_t)written);
+    } else if (size < old || entry_cluster(&n->de) != 0) {
+        uint32_t first = entry_cluster(&n->de);
+        uint32_t keep = clusters_for(v, size);
+        if (first != 0 && keep == 0) {
+            set_entry_cluster(&n->de, 0);
+            /* Entry first (no cluster), then free: see the top of the file. */
+            err = node_store(v, n);
+            if (err == 0)
+                err = free_chain(v, first);
+        } else if (first != 0) {
+            uint32_t last, next;
+            struct chain_pos pos = { 0, 0 };
+            int r = chain_get(v, first, &pos, keep - 1, &last);
+            if (r == 0) {
+                err = fat_get(v, last, &next);
+                if (err == 0 && next < FAT_EOC_MIN) {
+                    err = fat_set(v, last, FAT_EOC);
+                    if (err == 0 && valid_cluster(v, next))
+                        err = free_chain(v, next);
+                }
+            } else if (r < 0) {
+                err = r;
+            }
+        }
+        n->pos = (struct chain_pos){ 0, 0 };
+        if (err == 0)
+            n->de.size = (uint32_t)size;
+    }
+    touch_modified(&n->de);
+    n->de.attr |= ATTR_ARCHIVE;
+    int store = node_store(v, n);
+    return err < 0 ? err : store;
+}
+
+/* ------------------------------------------------------------ fs_ops -- */
+
+static uint32_t file_attributes(const struct fat_dirent *d)
+{
+    return ((d->attr & ATTR_READ_ONLY) ? FILE_ATTR_READ_ONLY : 0) |
+           ((d->attr & ATTR_HIDDEN) ? FILE_ATTR_HIDDEN : 0) |
+           ((d->attr & ATTR_SYSTEM) ? FILE_ATTR_SYSTEM : 0);
+}
+
+static void fill_info(const struct fat_dirent *d, bool is_root, struct file_info *out)
+{
+    bool dir = is_root || (d->attr & ATTR_DIRECTORY);
+    out->type = dir ? FILE_TYPE_DIR : FILE_TYPE_FILE;
+    out->attributes = is_root ? 0 : file_attributes(d);
+    out->size = dir ? 0 : d->size;
+    out->modified = is_root ? 0 : fat_to_unix(d->modified_date, d->modified_time);
+    out->created = is_root ? 0 : fat_to_unix(d->created_date, d->created_time);
+}
+
+static int fat_open(struct filesystem *fs, const char *path, unsigned flags,
+                    struct vfs_file *file)
+{
+    struct fat_volume *v = volume_of(fs);
+    struct fat_entry e;
+    bool is_root;
+    int err = walk(v, path, strlen(path), &e, &is_root);
+    if (err == -ENOENT && (flags & FILE_CREATE)) {
+        uint32_t dir;
+        const char *name;
+        err = walk_parent(v, path, &dir, &name);
+        if (err == 0)
+            err = check_name(name, strlen(name));
+        if (err == 0) {
+            struct fat_dirent template;
+            new_entry_template(&template, ATTR_ARCHIVE, 0);
+            err = entry_create(v, dir, name, strlen(name), &template, &e);
+        }
+        if (err < 0)
+            return err;
+    } else if (err < 0) {
+        return err;
+    } else if ((flags & FILE_CREATE) && (flags & FILE_EXCLUSIVE)) {
+        return -EEXIST;
+    }
+    bool is_dir = is_root || (e.de.attr & ATTR_DIRECTORY);
+    if (!is_dir && (flags & FILE_WRITE) && (e.de.attr & ATTR_READ_ONLY))
+        return -EPERM;
+
+    struct fat_node *n = node_get(v, is_root ? NULL : &e);
+    if (n == NULL)
+        return -ENOMEM;
+    if (!is_dir && (flags & FILE_TRUNCATE) && (n->de.size > 0 || entry_cluster(&n->de))) {
+        err = resize(v, n, 0);
+        if (err < 0) {
+            node_put(n);
+            return err;
+        }
+    }
+    file->node = n;
+    file->type = n->type;
+    return 0;
+}
+
+static void fat_close(struct vfs_file *file)
+{
+    node_put(file->node);
+}
+
+static long fat_read(struct vfs_file *file, uint64_t offset, void *buffer, size_t size)
+{
+    long result;
+    int err = fat_read_op(volume_of(file->fs), file->node, offset, buffer, size, &result);
+    return err < 0 ? err : result;
+}
+
+static long fat_write(struct vfs_file *file, uint64_t offset, const void *buffer, size_t size)
+{
+    struct fat_volume *v = volume_of(file->fs);
+    struct fat_node *n = file->node;
+    if (offset >= MAX_FILE_SIZE)
+        return -EFBIG;
+    if (size > MAX_FILE_SIZE - offset)
+        size = (size_t)(MAX_FILE_SIZE - offset);
+    /* Writing past the end: the gap must read as zeros. */
+    if (offset > n->de.size) {
+        int err = resize(v, n, offset);
+        if (err < 0)
+            return err;
+    }
+    long written = write_range(v, n, offset, buffer, size);
+    if (written > 0 && offset + (uint64_t)written > n->de.size)
+        n->de.size = (uint32_t)(offset + (uint64_t)written);
+    if (written != 0) {
+        touch_modified(&n->de);
+        n->de.attr |= ATTR_ARCHIVE;
+        int err = node_store(v, n);
+        if (err < 0 && written > 0)
+            return err;
+    }
+    return written;
+}
+
+static int fat_truncate(struct vfs_file *file, uint64_t size)
+{
+    return resize(volume_of(file->fs), file->node, size);
+}
+
+static int fat_readdir(struct vfs_file *file, uint64_t *cookie, struct file_entry *out)
+{
+    struct fat_volume *v = volume_of(file->fs);
+    struct fat_node *n = file->node;
+    if (*cookie >= MAX_DIR_SLOTS)
+        return 0;
+    struct dir_scan s;
+    struct fat_entry e;
+    scan_start(&s, v, dir_cluster(v, &n->de), (uint32_t)*cookie);
+    int r = scan_entry(&s, &e, out->name);
+    if (r <= 0)
+        return r;
+    struct file_info info;
+    fill_info(&e.de, false, &info);
+    out->type = info.type;
+    out->attributes = info.attributes;
+    out->size = info.size;
+    out->modified = info.modified;
+    *cookie = (uint64_t)e.slot + 1;
+    return 1;
+}
+
+static int fat_fstat(struct vfs_file *file, struct file_info *out)
+{
+    struct fat_node *n = file->node;
+    fill_info(&n->de, n->slot == NO_SLOT, out);
+    return 0;
+}
+
+static int fat_stat(struct filesystem *fs, const char *path, struct file_info *out)
+{
+    struct fat_entry e;
+    bool is_root;
+    int err = walk(volume_of(fs), path, strlen(path), &e, &is_root);
+    if (err == 0)
+        fill_info(&e.de, is_root, out);
+    return err;
+}
+
+static int fat_mkdir(struct filesystem *fs, const char *path)
+{
+    struct fat_volume *v = volume_of(fs);
+    uint32_t parent;
+    const char *name;
+    int err = walk_parent(v, path, &parent, &name);
+    if (err == 0)
+        err = check_name(name, strlen(name));
+    if (err < 0)
+        return err;
+    struct fat_entry e;
+    err = dir_lookup(v, parent, name, strlen(name), &e);
+    if (err == 0)
+        return -EEXIST;
+    if (err != -ENOENT)
+        return err;
+
+    uint32_t cluster;
+    err = alloc_cluster(v, 0, true, &cluster);
+    if (err < 0)
+        return err;
+    /* "." points to itself, ".." to the parent (0 if that's the root). */
+    struct fat_dirent dot;
+    new_entry_template(&dot, ATTR_DIRECTORY, cluster);
+    memcpy(dot.name, ".          ", 11);
+    err = slot_write(v, cluster, 0, &dot);
+    if (err == 0) {
+        memcpy(dot.name, "..         ", 11);
+        set_entry_cluster(&dot, parent == v->root_cluster ? 0 : parent);
+        err = slot_write(v, cluster, 1, &dot);
+    }
+    if (err == 0) {
+        struct fat_dirent template;
+        new_entry_template(&template, ATTR_DIRECTORY, cluster);
+        err = entry_create(v, parent, name, strlen(name), &template, &e);
+    }
+    if (err < 0)
+        free_chain(v, cluster);
+    return err;
+}
+
+/* Common part of unlink and rmdir. */
+static int remove_entry(struct filesystem *fs, const char *path, bool want_dir)
+{
+    struct fat_volume *v = volume_of(fs);
+    struct fat_entry e;
+    bool is_root;
+    int err = walk(v, path, strlen(path), &e, &is_root);
+    if (err < 0)
+        return err;
+    if (is_root)
+        return -EBUSY;
+    bool is_dir = e.de.attr & ATTR_DIRECTORY;
+    if (is_dir != want_dir)
+        return want_dir ? -ENOTDIR : -EISDIR;
+    if (entry_is_open(v, &e))
+        return -EBUSY;
+    if (e.de.attr & ATTR_READ_ONLY)
+        return -EPERM;
+    uint32_t first = entry_cluster(&e.de);
+    if (is_dir) {
+        if (!valid_cluster(v, first))
+            return -EIO;
+        err = dir_check_empty(v, first);
+        if (err < 0)
+            return err;
+    }
+    err = entry_delete(v, &e);
+    if (err == 0 && first != 0)
+        err = free_chain(v, first);
+    return err;
+}
+
+static int fat_unlink(struct filesystem *fs, const char *path)
+{
+    return remove_entry(fs, path, false);
+}
+
+static int fat_rmdir(struct filesystem *fs, const char *path)
+{
+    return remove_entry(fs, path, true);
+}
+
+/*
+ * Is directory `dir` inside (or equal to) the directory starting at
+ * `cluster`? Walks up through the ".." entries. The VFS already refuses
+ * "move a directory into itself" by comparing paths, but FAT names are
+ * case-insensitive and have 8.3 aliases: "/disk/dir" -> "/disk/DIR/sub"
+ * looks harmless as text and would cut the directory off from the tree.
+ */
+static int dir_is_inside(struct fat_volume *v, uint32_t dir, uint32_t cluster, bool *inside)
+{
+    *inside = false;
+    for (int depth = 0; depth < 4096; depth++) {
+        if (dir == cluster) {
+            *inside = true;
+            return 0;
+        }
+        if (dir == v->root_cluster)
+            return 0;
+        struct fat_dirent dotdot;
+        int err = slot_read(v, dir, 1, &dotdot);
+        if (err < 0)
+            return err;
+        if (memcmp(dotdot.name, "..         ", 11) != 0)
+            return -EIO;                    /* a directory without ".." */
+        dir = dir_cluster(v, &dotdot);
+    }
+    return -EIO;                            /* deeper than possible: a loop */
+}
+
+static int fat_rename(struct filesystem *fs, const char *from, const char *to)
+{
+    struct fat_volume *v = volume_of(fs);
+    struct fat_entry source, existing, created;
+    bool is_root;
+    int err = walk(v, from, strlen(from), &source, &is_root);
+    if (err < 0)
+        return err;
+    if (is_root)
+        return -EBUSY;
+    if (entry_is_open(v, &source))
+        return -EBUSY;
+    uint32_t parent;
+    const char *name;
+    err = walk_parent(v, to, &parent, &name);
+    if (err == 0)
+        err = check_name(name, strlen(name));
+    if (err < 0)
+        return err;
+    err = dir_lookup(v, parent, name, strlen(name), &existing);
+    if (err == 0 && !(existing.dir == source.dir && existing.slot == source.slot))
+        return -EEXIST;                     /* (the same entry: a case change) */
+    if (err < 0 && err != -ENOENT)
+        return err;
+    if (source.de.attr & ATTR_DIRECTORY) {
+        bool inside;
+        err = dir_is_inside(v, parent, dir_cluster(v, &source.de), &inside);
+        if (err < 0)
+            return err;
+        if (inside)
+            return -EINVAL;
+    }
+
+    /* New entry first, old one removed after: a crash in between leaves two
+     * names for the file (fsck: cross-link) rather than none. */
+    err = entry_create(v, parent, name, strlen(name), &source.de, &created);
+    if (err == 0)
+        err = entry_delete(v, &source);
+    if (err == 0 && (source.de.attr & ATTR_DIRECTORY) && parent != source.dir) {
+        /* A moved directory's ".." must point to its new parent. */
+        uint32_t cluster = entry_cluster(&source.de);
+        struct fat_dirent dotdot;
+        if (valid_cluster(v, cluster) && slot_read(v, cluster, 1, &dotdot) == 0 &&
+            memcmp(dotdot.name, "..         ", 11) == 0) {
+            set_entry_cluster(&dotdot, parent == v->root_cluster ? 0 : parent);
+            err = slot_write(v, cluster, 1, &dotdot);
+        }
+    }
+    return err;
+}
+
+static int fat_sync(struct filesystem *fs)
+{
+    struct fat_volume *v = volume_of(fs);
+    if (v->read_only)
+        return 0;
+    int err = window_flush(v);
+    int err2 = fsinfo_write(v);
+    int err3 = block_sync(v->dev);
+    return err < 0 ? err : err2 < 0 ? err2 : err3;
+}
+
+static int fat_statfs(struct filesystem *fs, struct fs_info *out)
+{
+    struct fat_volume *v = volume_of(fs);
+    if (v->free_count == FREE_UNKNOWN) {
+        int err = count_free(v);
+        if (err < 0)
+            return err;
+    }
+    memset(out, 0, sizeof *out);
+    strlcpy(out->type, "fat32", sizeof out->type);
+    strlcpy(out->label, v->label, sizeof out->label);
+    out->block_size = v->cluster_size;
+    out->total_bytes = (uint64_t)v->cluster_count * v->cluster_size;
+    out->free_bytes = (uint64_t)v->free_count * v->cluster_size;
+    out->read_only = v->read_only;
+    return 0;
+}
+
+/* Set or clear the "unmounted cleanly" bit in FAT[1]. */
+static int set_clean(struct fat_volume *v, bool clean)
+{
+    uint32_t raw;
+    int err = fat_raw_get(v, 1, &raw);
+    if (err == 0) {
+        uint32_t updated = clean ? raw | FAT1_CLEAN : raw & ~FAT1_CLEAN;
+        if (updated != raw)
+            err = fat_raw_set(v, 1, updated);
+    }
+    return err;
+}
+
+static void free_volume(struct fat_volume *v)
+{
+    list_for_each_safe(link, &v->nodes)
+        kfree(list_entry(link, struct fat_node, link));
+    kfree(v->zero);
+    kfree(v);
+}
+
+static void fat_unmount(struct filesystem *fs)
+{
+    struct fat_volume *v = volume_of(fs);
+    KASSERT(list_empty(&v->nodes));
+    if (!v->read_only) {
+        int err = set_clean(v, true);
+        if (err == 0)
+            err = fat_sync(fs);
+        if (err < 0)
+            kprintf("[warn] fat: %s: writing failed while unmounting (%s)\n",
+                    v->dev->name, error_name(err));
+    }
+    block_put_user(v->dev);
+    free_volume(v);
+}
+
+static const struct fs_ops fat_ops = {
+    .open = fat_open, .close = fat_close, .read = fat_read, .write = fat_write,
+    .truncate = fat_truncate, .readdir = fat_readdir, .fstat = fat_fstat,
+    .stat = fat_stat, .mkdir = fat_mkdir, .unlink = fat_unlink, .rmdir = fat_rmdir,
+    .rename = fat_rename, .sync = fat_sync, .statfs = fat_statfs, .unmount = fat_unmount,
+};
+
+bool fat_is_fat(const struct filesystem *fs)
+{
+    return fs->ops == &fat_ops;
+}
+
+/* --------------------------------------------------------------- mount -- */
+
+/* Check a boot sector and work out the geometry. */
+static int parse_boot_sector(const uint8_t *sector, uint64_t device_sectors,
+                             struct fat_volume *v)
+{
+    const struct fat_bpb *b = (const struct fat_bpb *)sector;
+    if (sector[510] != 0x55 || sector[511] != 0xAA)
+        return -EINVAL;
+    uint32_t spc = b->sectors_per_cluster;
+    /* FAT32 the way Linux recognises it: no fixed root directory and no
+     * 16-bit FAT size. */
+    if (b->bytes_per_sector != SECTOR || spc == 0 || spc > 128 || (spc & (spc - 1)) ||
+        b->reserved_sectors == 0 || b->fat_count == 0 || b->fat_count > 4 ||
+        b->root_entries != 0 || b->fat_size16 != 0 || b->fat_size32 == 0 || b->version != 0)
+        return -EINVAL;
+    uint64_t total = b->total_sectors16 ? b->total_sectors16 : b->total_sectors32;
+    if (total == 0)
+        return -EINVAL;
+    if (total > device_sectors)
+        return -EIO;                        /* the volume says it's bigger than the device */
+    uint64_t data_start = b->reserved_sectors + (uint64_t)b->fat_count * b->fat_size32;
+    if (data_start >= total)
+        return -EINVAL;
+    uint64_t clusters = (total - data_start) / spc;
+    uint64_t fat_capacity = (uint64_t)b->fat_size32 * (SECTOR / 4);
+    if (clusters + 2 > fat_capacity)
+        clusters = fat_capacity - 2;        /* the FAT can't describe more */
+    if (clusters == 0 || clusters > FAT_MAX_CLUSTERS)
+        return -EINVAL;
+
+    v->sectors_per_cluster = spc;
+    v->cluster_size = spc * SECTOR;
+    v->reserved_sectors = b->reserved_sectors;
+    v->fat_count = b->fat_count;
+    v->fat_size = b->fat_size32;
+    v->data_start = (uint32_t)data_start;
+    v->cluster_count = (uint32_t)clusters;
+    v->max_cluster = (uint32_t)clusters + 1;
+    v->root_cluster = b->root_cluster;
+    v->fsinfo_sector = b->fsinfo_sector > 0 && b->fsinfo_sector < b->reserved_sectors
+                       ? b->fsinfo_sector : 0;
+    v->mirror = !(b->ext_flags & 0x80);
+    v->active_fat = b->ext_flags & 0x0F;
+    if (!valid_cluster(v, v->root_cluster) || (!v->mirror && v->active_fat >= v->fat_count))
+        return -EINVAL;
+    return 0;
+}
+
+bool fat_probe(struct block_device *dev)
+{
+    uint8_t *sector = kmalloc(SECTOR);
+    struct fat_volume *v = kzalloc(sizeof *v);
+    bool ok = sector && v && block_read(dev, 0, 1, sector) == 0 &&
+              parse_boot_sector(sector, dev->sectors, v) == 0;
+    kfree(sector);
+    kfree(v);
+    return ok;
+}
+
+static void trim_label(const char *raw, char out[12])
+{
+    memcpy(out, raw, 11);
+    out[11] = '\0';
+    for (int i = 10; i >= 0 && out[i] == ' '; i--)
+        out[i] = '\0';
+    if (strcmp(out, "NO NAME") == 0)
+        out[0] = '\0';
+    for (int i = 0; out[i]; i++)
+        if ((unsigned char)out[i] < 0x20 || (unsigned char)out[i] >= 0x80)
+            out[i] = '?';
+}
+
+/* The label is in the root directory (where Windows writes it), or else in
+ * the boot sector. */
+static void read_label(struct fat_volume *v, const struct fat_bpb *b)
+{
+    struct dir_scan s;
+    scan_start(&s, v, v->root_cluster, 0);
+    struct fat_dirent *d;
+    uint32_t slot;
+    while (scan_raw(&s, &d, &slot) > 0 && d->name[0] != SLOT_END) {
+        if (d->name[0] != SLOT_FREE && (d->attr & ATTR_LFN_MASK) != ATTR_LFN &&
+            (d->attr & (ATTR_VOLUME_ID | ATTR_DIRECTORY)) == ATTR_VOLUME_ID) {
+            trim_label((const char *)d->name, v->label);
+            return;
+        }
+    }
+    if (b->boot_signature == 0x29)
+        trim_label(b->volume_label, v->label);
+}
+
+int fat_mount(struct block_device *dev, struct filesystem **out)
+{
+    uint8_t *boot = kmalloc(SECTOR);
+    struct fat_volume *v = kzalloc(sizeof *v);
+    struct filesystem *fs = kzalloc(sizeof *fs);
+    int err = boot && v && fs ? 0 : -ENOMEM;
+    if (err == 0)
+        err = block_read(dev, 0, 1, boot);
+    if (err == 0)
+        err = parse_boot_sector(boot, dev->sectors, v);
+    if (err == 0) {
+        v->zero = kzalloc(v->cluster_size);
+        if (v->zero == NULL)
+            err = -ENOMEM;
+    }
+    if (err < 0) {
+        kfree(boot);
+        if (v)
+            kfree(v->zero);
+        kfree(v);
+        kfree(fs);
+        return err;
+    }
+    v->dev = dev;
+    v->read_only = dev->read_only;
+    list_init(&v->nodes);
+    v->free_count = FREE_UNKNOWN;
+    v->next_free = 2;
+
+    /* Was it unmounted cleanly? */
+    uint32_t fat1 = 0;
+    err = fat_raw_get(v, 1, &fat1);
+    v->was_dirty = err == 0 && !(fat1 & FAT1_CLEAN);
+    if (!(fat1 & FAT1_NO_ERRORS) && err == 0)
+        kprintf("[warn] fat: %s: the volume has recorded disk errors\n", dev->name);
+
+    /* FSInfo is only a hint, and only believable after a clean unmount. */
+    if (v->fsinfo_sector && block_read(dev, v->fsinfo_sector, 1, v->io) == 0) {
+        const struct fat_fsinfo *info = (const struct fat_fsinfo *)v->io;
+        if (info->lead_signature == FSINFO_LEAD && info->struct_signature == FSINFO_STRUCT) {
+            if (!v->was_dirty && info->free_count <= v->cluster_count)
+                v->free_count = info->free_count;
+            if (valid_cluster(v, info->next_free))
+                v->next_free = info->next_free;
+        }
+    }
+    read_label(v, (const struct fat_bpb *)boot);
+    kfree(boot);
+
+    if (v->was_dirty)
+        kprintf("[warn] fat: %s was not unmounted cleanly; run \"fsck\" to check it\n",
+                dev->name);
+    /* Mark it in use: if we crash now, the next mount will know. */
+    if (!v->read_only && (set_clean(v, false) < 0 || window_flush(v) < 0)) {
+        kprintf("[warn] fat: %s: can't write to the volume; mounting read-only\n", dev->name);
+        v->window_dirty = false;
+        v->read_only = true;
+    }
+
+    vfs_filesystem_init(fs, &fat_ops, "fat32", v);
+    fs->device = dev;
+    fs->read_only = v->read_only;
+    block_get_user(dev);
+    *out = fs;
+    return 0;
+}
+
+/* -------------------------------------------------------------- format -- */
+
+/* Cluster size for a volume size, from Microsoft's FAT32 table. */
+static uint32_t format_cluster_sectors(uint64_t sectors)
+{
+    if (sectors <= 532480)              /* up to 260 MiB: 512 B  */
+        return 1;
+    if (sectors <= 16777216)            /* up to 8 GiB:   4 KiB  */
+        return 8;
+    if (sectors <= 33554432)            /* up to 16 GiB:  8 KiB  */
+        return 16;
+    if (sectors <= 67108864)            /* up to 32 GiB:  16 KiB */
+        return 32;
+    return 64;                          /* bigger:        32 KiB */
+}
+
+#define FORMAT_RESERVED 32
+#define FORMAT_FATS     2
+#define FORMAT_CHUNK    128             /* sectors zeroed per write (64 KiB) */
+
+static int zero_sectors(struct block_device *dev, uint64_t start, uint64_t count,
+                        const uint8_t *zero)
+{
+    while (count > 0) {
+        size_t n = count < FORMAT_CHUNK ? (size_t)count : FORMAT_CHUNK;
+        int err = block_write(dev, start, n, zero);
+        if (err < 0)
+            return err;
+        start += n;
+        count -= n;
+    }
+    return 0;
+}
+
+int fat_format(struct block_device *dev, const char *label)
+{
+    if (dev->read_only)
+        return -EROFS;
+    if (block_in_use(dev))
+        return -EBUSY;
+    uint64_t total = dev->sectors;
+    if (total > 0xFFFFFFFFu)
+        total = 0xFFFFFFFFu;                /* FAT32's limit: 2 TiB */
+    uint32_t spc = format_cluster_sectors(total);
+    /* Microsoft's formula for the FAT size. */
+    uint64_t tmp1 = total - FORMAT_RESERVED;
+    uint64_t tmp2 = (256ull * spc + FORMAT_FATS) / 2;
+    uint32_t fat_size = (uint32_t)((tmp1 + tmp2 - 1) / tmp2);
+    uint64_t data_start = FORMAT_RESERVED + (uint64_t)FORMAT_FATS * fat_size;
+    if (total <= data_start + spc)
+        return -ENOSPC;
+    uint64_t clusters = (total - data_start) / spc;
+    /* Below 65525 clusters, Windows would take it for FAT16. */
+    if (clusters < 65525 || clusters > FAT_MAX_CLUSTERS)
+        return -ENOSPC;
+
+    uint8_t *zero = kzalloc(FORMAT_CHUNK * SECTOR);
+    uint8_t *sector = kzalloc(SECTOR);
+    if (zero == NULL || sector == NULL) {
+        kfree(zero);
+        kfree(sector);
+        return -ENOMEM;
+    }
+
+    /* 1. Clear the reserved area, both FATs and the root cluster, so no old
+     *    data can be mistaken for directory entries. */
+    int err = zero_sectors(dev, 0, data_start + spc, zero);
+
+    /* 2. The boot sector. */
+    char raw_label[11];
+    memset(raw_label, ' ', sizeof raw_label);
+    memcpy(raw_label, "NO NAME", 7);
+    if (label != NULL && label[0] != '\0') {
+        memset(raw_label, ' ', sizeof raw_label);
+        for (size_t i = 0; i < 11 && label[i]; i++) {
+            char c = ascii_upper(label[i]);
+            raw_label[i] = (short_char_ok(c) || c == ' ') ? c : '_';
+        }
+    }
+    int64_t now = 0;
+    time_now(&now);
+    struct fat_bpb *b = (struct fat_bpb *)sector;
+    b->jump[0] = 0xEB; b->jump[1] = 0x58; b->jump[2] = 0x90;
+    memcpy(b->oem, "LEARNOS ", 8);
+    b->bytes_per_sector = SECTOR;
+    b->sectors_per_cluster = (uint8_t)spc;
+    b->reserved_sectors = FORMAT_RESERVED;
+    b->fat_count = FORMAT_FATS;
+    b->media = 0xF8;                        /* a fixed disk */
+    b->sectors_per_track = 63;
+    b->heads = 255;
+    b->hidden_sectors = (uint32_t)(dev->parent ? dev->start : 0);
+    b->total_sectors32 = (uint32_t)total;
+    b->fat_size32 = fat_size;
+    b->root_cluster = 2;
+    b->fsinfo_sector = 1;
+    b->backup_boot_sector = 6;
+    b->drive_number = 0x80;
+    b->boot_signature = 0x29;
+    b->volume_id = (uint32_t)now ^ (uint32_t)(total * 2654435761u);
+    memcpy(b->volume_label, raw_label, 11);
+    memcpy(b->fs_type, "FAT32   ", 8);
+    /* Boot code: this volume isn't bootable, so just stop the CPU
+     * (hlt; jmp back to the hlt). */
+    sector[90] = 0xF4; sector[91] = 0xEB; sector[92] = 0xFD;
+    sector[510] = 0x55; sector[511] = 0xAA;
+    if (err == 0)
+        err = block_write(dev, 0, 1, sector);
+    if (err == 0)
+        err = block_write(dev, 6, 1, sector);       /* the backup copy */
+
+    /* 3. FSInfo (and its backup), and the third boot sector Windows writes. */
+    memset(sector, 0, SECTOR);
+    struct fat_fsinfo *info = (struct fat_fsinfo *)sector;
+    info->lead_signature = FSINFO_LEAD;
+    info->struct_signature = FSINFO_STRUCT;
+    info->free_count = (uint32_t)clusters - 1;      /* the root uses one */
+    info->next_free = 3;
+    info->trail_signature = FSINFO_TRAIL;
+    if (err == 0)
+        err = block_write(dev, 1, 1, sector);
+    if (err == 0)
+        err = block_write(dev, 7, 1, sector);
+    memset(sector, 0, SECTOR);
+    sector[510] = 0x55; sector[511] = 0xAA;
+    if (err == 0)
+        err = block_write(dev, 2, 1, sector);
+    if (err == 0)
+        err = block_write(dev, 8, 1, sector);
+
+    /* 4. The first FAT sector of each copy: media byte, the clean and
+     *    no-errors bits, and the root directory's one-cluster chain. */
+    memset(sector, 0, SECTOR);
+    uint32_t first_entries[3] = { 0x0FFFFF00u | 0xF8, FAT_EOC, FAT_EOC };
+    memcpy(sector, first_entries, sizeof first_entries);
+    for (uint32_t copy = 0; copy < FORMAT_FATS && err == 0; copy++)
+        err = block_write(dev, FORMAT_RESERVED + (uint64_t)copy * fat_size, 1, sector);
+
+    /* 5. The volume label as the root directory's first entry. */
+    if (err == 0 && label != NULL && label[0] != '\0') {
+        memset(sector, 0, SECTOR);
+        struct fat_dirent *d = (struct fat_dirent *)sector;
+        memcpy(d->name, raw_label, 11);
+        d->attr = ATTR_VOLUME_ID;
+        touch_modified(d);
+        err = block_write(dev, data_start, 1, sector);
+    }
+    if (err == 0)
+        err = block_sync(dev);
+    kfree(zero);
+    kfree(sector);
+    return err;
+}
+
+/* --------------------------------------------------------------- check -- */
+
+struct check_state {
+    struct fat_volume       *v;
+    bool                     repair;
+    uint8_t                 *seen;      /* one bit per cluster                */
+    struct fat_check_report *report;
+};
+
+static bool seen(struct check_state *c, uint32_t cluster)
+{
+    return c->seen[cluster / 8] & (1u << (cluster % 8));
+}
+
+static void mark_seen(struct check_state *c, uint32_t cluster)
+{
+    c->seen[cluster / 8] |= (uint8_t)(1u << (cluster % 8));
+}
+
+enum chain_problem { CHAIN_OK, CHAIN_BAD, CHAIN_CROSS, CHAIN_LONG, CHAIN_SHORT };
+
+/*
+ * Walk and mark one chain. For files, `size` gives the expected length.
+ * Returns the problem found; *kept / *last describe the good part of the
+ * chain (the clusters before the problem).
+ */
+static int check_chain(struct check_state *c, uint32_t first, bool is_dir, uint32_t size,
+                       enum chain_problem *problem, uint32_t *kept, uint32_t *last)
+{
+    struct fat_volume *v = c->v;
+    uint32_t limit = is_dir ? MAX_DIR_SLOTS * 32 / v->cluster_size : clusters_for(v, size);
+    uint32_t n = 0, cluster = first;
+    *problem = CHAIN_OK;
+    *last = 0;
+    while (first != 0) {
+        if (n == limit) {
+            *problem = CHAIN_LONG;
+            break;
+        }
+        if (!valid_cluster(v, cluster)) {
+            *problem = CHAIN_BAD;
+            break;
+        }
+        if (seen(c, cluster)) {
+            *problem = CHAIN_CROSS;
+            break;
+        }
+        uint32_t next;
+        int err = fat_get(v, cluster, &next);
+        if (err < 0)
+            return err;
+        if (next == 0 || next == FAT_BAD) {
+            *problem = CHAIN_BAD;           /* this cluster isn't really in use */
+            break;
+        }
+        mark_seen(c, cluster);
+        c->report->used_clusters++;
+        n++;
+        *last = cluster;
+        if (next >= FAT_EOC_MIN)
+            break;
+        cluster = next;
+    }
+    if (*problem == CHAIN_OK && !is_dir && n < limit)
+        *problem = CHAIN_SHORT;
+    *kept = n;
+    return 0;
+}
+
+/* Fix an entry whose chain has a problem: end the chain after the good
+ * part and make the size fit. Returns true if the entry should be kept. */
+static int repair_entry(struct check_state *c, struct fat_entry *e, enum chain_problem problem,
+                        uint32_t kept, uint32_t last, bool *keep_entry)
+{
+    struct fat_volume *v = c->v;
+    bool is_dir = e->de.attr & ATTR_DIRECTORY;
+    *keep_entry = true;
+    int err = 0;
+    if (kept == 0) {
+        if (is_dir) {
+            *keep_entry = false;            /* a directory with no clusters */
+            return entry_delete(v, e);
+        }
+        set_entry_cluster(&e->de, 0);
+        e->de.size = 0;
+    } else {
+        if (problem != CHAIN_SHORT)
+            err = fat_set(v, last, FAT_EOC);
+        uint64_t room = (uint64_t)kept * v->cluster_size;
+        if (!is_dir && e->de.size > room)
+            e->de.size = (uint32_t)room;
+    }
+    if (err == 0)
+        err = slot_write(v, e->dir, e->slot, &e->de);
+    return err;
+}
+
+static int check_directory_tree(struct check_state *c)
+{
+    struct fat_volume *v = c->v;
+    size_t capacity = 64, depth = 0;
+    uint32_t *stack = kmalloc(capacity * sizeof *stack);
+    if (stack == NULL)
+        return -ENOMEM;
+
+    /* The root directory's own chain. */
+    enum chain_problem problem;
+    uint32_t kept, last;
+    int err = check_chain(c, v->root_cluster, true, 0, &problem, &kept, &last);
+    if (err == 0 && problem != CHAIN_OK) {
+        c->report->bad_chains++;
+        if (kept == 0) {
+            kprintf("[warn] fsck: the root directory is unreadable\n");
+            err = -EIO;
+        } else if (c->repair && fat_set(v, last, FAT_EOC) == 0) {
+            c->report->repaired++;
+        }
+    }
+    if (err == 0)
+        stack[depth++] = v->root_cluster;
+
+    while (err == 0 && depth > 0) {
+        uint32_t dir = stack[--depth];
+        c->report->directories++;
+        struct dir_scan s;
+        struct fat_entry e;
+        scan_start(&s, v, dir, 0);
+        int r;
+        while ((r = scan_entry(&s, &e, NULL)) > 0) {
+            bool is_dir = e.de.attr & ATTR_DIRECTORY;
+            uint32_t first = entry_cluster(&e.de);
+            if (is_dir)
+                first = first ? first : 0xFFFFFFFFu;    /* a dir must have a cluster */
+            err = check_chain(c, first, is_dir, e.de.size, &problem, &kept, &last);
+            if (err < 0)
+                break;
+            if (problem == CHAIN_BAD)
+                c->report->bad_chains++;
+            else if (problem == CHAIN_CROSS)
+                c->report->cross_links++;
+            else if (problem != CHAIN_OK)
+                c->report->size_mismatches++;
+            bool keep_entry = true;
+            if (problem != CHAIN_OK && c->repair) {
+                err = repair_entry(c, &e, problem, kept, last, &keep_entry);
+                if (err < 0)
+                    break;
+                c->report->repaired++;
+            }
+            if (!keep_entry)
+                continue;
+            if (!is_dir) {
+                c->report->files++;
+                continue;
+            }
+            if (kept == 0)
+                continue;
+            if (depth == capacity) {
+                uint32_t *grown = krealloc(stack, capacity * 2 * sizeof *stack);
+                if (grown == NULL) {
+                    err = -ENOMEM;
+                    break;
+                }
+                stack = grown;
+                capacity *= 2;
+            }
+            stack[depth++] = entry_cluster(&e.de);
+        }
+        if (err == 0 && r < 0)
+            err = r;
+    }
+    kfree(stack);
+    return err;
+}
+
+int fat_check(struct filesystem *fs, bool repair, struct fat_check_report *out)
+{
+    KASSERT(fat_is_fat(fs));
+    struct fat_volume *v = volume_of(fs);
+    memset(out, 0, sizeof *out);
+    out->was_dirty = v->was_dirty;
+    if (repair && v->read_only)
+        return -EROFS;
+    if (repair && !list_empty(&v->nodes))
+        return -EBUSY;
+    struct check_state c = { .v = v, .repair = repair, .report = out };
+    c.seen = kzalloc(v->max_cluster / 8 + 1);
+    if (c.seen == NULL)
+        return -ENOMEM;
+    int err = check_directory_tree(&c);
+
+    /* Every used cluster in the FAT that no file owns is lost. */
+    uint32_t free = 0;
+    for (uint32_t cluster = 2; err == 0 && cluster <= v->max_cluster; cluster++) {
+        uint32_t value;
+        err = fat_get(v, cluster, &value);
+        if (err < 0)
+            break;
+        if (value == 0) {
+            free++;
+        } else if (value != FAT_BAD && !seen(&c, cluster)) {
+            out->lost_clusters++;
+            if (repair) {
+                err = fat_set(v, cluster, 0);
+                free++;
+            }
+        }
+    }
+    kfree(c.seen);
+    if (err < 0)
+        return err;
+    if (repair && out->lost_clusters)
+        out->repaired++;
+    out->free_clusters = free;
+    if (v->free_count != FREE_UNKNOWN && v->free_count != free)
+        out->free_count_wrong = true;
+    if (v->free_count != free) {
+        v->free_count = free;               /* the in-memory value, at least */
+        v->fsinfo_dirty = true;
+    }
+    if (repair) {
+        err = fat_sync(fs);
+        if (err == 0 && !out->bad_chains && !out->cross_links)
+            v->was_dirty = false;           /* it is consistent again */
+    }
+    return err;
+}

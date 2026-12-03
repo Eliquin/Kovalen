@@ -69,6 +69,12 @@ static volatile struct limine_module_request module_request = {
     .revision = 0,
 };
 
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_rsdp_request rsdp_request = {
+    .id = LIMINE_RSDP_REQUEST,
+    .revision = 0,
+};
+
 /* Markers so Limine knows exactly where the requests begin and end. */
 __attribute__((used, section(".limine_requests_start")))
 static volatile LIMINE_REQUESTS_START_MARKER;
@@ -168,6 +174,14 @@ const char *boot_info_collect(void)
             m->physical = (uint64_t)file->address - info.hhdm_offset;
             m->size = file->size;
         }
+    }
+
+    /* ACPI. With base revision 3 Limine gives a physical address; older
+     * revisions gave a direct-map pointer. Accept either. */
+    if (rsdp_request.response != NULL) {
+        uint64_t address = (uint64_t)rsdp_request.response->address;
+        info.acpi_rsdp_physical = address >= info.hhdm_offset ? address - info.hhdm_offset
+                                                              : address;
     }
 
     return NULL;

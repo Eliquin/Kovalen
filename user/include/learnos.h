@@ -9,6 +9,7 @@
  *
  * Programs include only this file. It pulls in:
  *   abi/syscall.h    call numbers, rights, limits (shared with the kernel)
+ *   abi/file.h       file open flags, file_info, file_entry, fs_info
  *   abi/errno.h      error numbers, and error_name() to describe one
  *   abi/exceptions.h CPU exception names (why a child crashed)
  *   lib/string.h     memcpy, strlen, ... (the kernel's own implementation,
@@ -27,6 +28,7 @@
 #include <stdbool.h>
 #include <stdarg.h>
 #include "abi/syscall.h"
+#include "abi/file.h"
 #include "abi/errno.h"
 #include "abi/exceptions.h"
 #include "lib/errno.h"         /* error_name() */
@@ -121,6 +123,51 @@ static inline long port_receive(int port, void *buffer, size_t capacity,
                                 struct port_message_info *info, uint64_t timeout_ms)
 { return syscall5(SYS_PORT_RECEIVE, (uint64_t)port, (uint64_t)buffer, capacity,
                   (uint64_t)info, timeout_ms); }
+
+/* ---------------------------------------------------------------------------
+ * Files and directories. Paths can be absolute ("/disk/notes.txt") or
+ * relative to the working directory ("notes.txt", "../x"). An open file is
+ * a handle: close it with handle_close().
+ * ------------------------------------------------------------------------- */
+/* Open with FILE_READ and/or FILE_WRITE, plus FILE_CREATE, FILE_TRUNCATE,
+ * FILE_APPEND, FILE_EXCLUSIVE, FILE_DIRECTORY. Returns a handle. */
+static inline int file_open(const char *path, unsigned flags)
+{ return (int)syscall2(SYS_FILE_OPEN, path, flags); }
+static inline long file_read(int handle, void *buffer, size_t size)
+{ return syscall3(SYS_FILE_READ, (uint64_t)handle, buffer, size); }
+static inline long file_write(int handle, const void *data, size_t size)
+{ return syscall3(SYS_FILE_WRITE, (uint64_t)handle, data, size); }
+/* whence: SEEK_SET, SEEK_CUR or SEEK_END. Returns the new position. */
+static inline int64_t file_seek(int handle, int64_t offset, int whence)
+{ return syscall3(SYS_FILE_SEEK, (uint64_t)handle, (uint64_t)offset, (uint64_t)whence); }
+static inline int file_truncate(int handle, uint64_t size)
+{ return (int)syscall2(SYS_FILE_TRUNCATE, (uint64_t)handle, size); }
+static inline int file_fstat(int handle, struct file_info *out)
+{ return (int)syscall2(SYS_FILE_FSTAT, (uint64_t)handle, out); }
+/* The next entry of a directory opened with FILE_READ | FILE_DIRECTORY:
+ * 1 (filled in), 0 at the end, or an error. */
+static inline int dir_read(int handle, struct file_entry *out)
+{ return (int)syscall2(SYS_DIR_READ, (uint64_t)handle, out); }
+static inline int file_stat(const char *path, struct file_info *out)
+{ return (int)syscall2(SYS_FILE_STAT, path, out); }
+static inline int dir_create(const char *path)
+{ return (int)syscall1(SYS_DIR_CREATE, path); }
+static inline int file_delete(const char *path)
+{ return (int)syscall1(SYS_FILE_DELETE, path); }
+static inline int dir_delete(const char *path)
+{ return (int)syscall1(SYS_DIR_DELETE, path); }
+static inline int file_rename(const char *from, const char *to)
+{ return (int)syscall2(SYS_RENAME, from, to); }
+/* Write everything still cached to the disks. */
+static inline int fs_sync(void)
+{ return (int)syscall0(SYS_FS_SYNC); }
+static inline int fs_info(const char *path, struct fs_info *out)
+{ return (int)syscall2(SYS_FS_INFO, path, out); }
+static inline int chdir(const char *path)
+{ return (int)syscall1(SYS_CHDIR, path); }
+/* Copy the working directory; returns its length. */
+static inline long getcwd(char *buffer, size_t capacity)
+{ return syscall2(SYS_GETCWD, buffer, capacity); }
 
 /* ---------------------------------------------------------------------------
  * Output and input (stdio.c)

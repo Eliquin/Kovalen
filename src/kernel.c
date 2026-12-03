@@ -51,6 +51,12 @@
 #include "drivers/rtc.h"
 #include "arch/x86_64/user_mode.h"
 #include "proc/programs.h"
+#include "drivers/pci.h"
+#include "drivers/ahci.h"
+#include "drivers/acpi.h"
+#include "block/block.h"
+#include "fs/vfs.h"
+#include "fs/storage.h"
 #include "test/ktest.h"
 
 /* Size of the kernel's main stack (allocated in phase 1). */
@@ -185,7 +191,20 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     /* Everything is ready: let interrupts in! From now on the timer
      * ticks, and the scheduler can switch threads. */
     interrupts_enable();
-    kprintf("[ ok ] Interrupts enabled, multitasking on\n\n");
+    kprintf("[ ok ] Interrupts enabled, multitasking on\n");
+
+    /* The firmware's power-management tables (for shutting down). */
+    acpi_init();
+
+    /* Storage: find the devices, then the disks on them. */
+    kprintf("[ ok ] PCI: %lu device(s)\n", (uint64_t)pci_init());
+    block_init();
+    ahci_init();
+    /* Files: /, /bin and /tmp, then the FAT32 volumes on the disks. */
+    vfs_init();
+    kprintf("[ ok ] Files: / /bin /tmp ready\n");
+    storage_automount();
+    kprintf("\n");
 
     /* Test mode: run every kernel test, then stop. */
     if (boot_cmdline_has("selftest")) {

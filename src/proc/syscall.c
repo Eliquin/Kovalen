@@ -21,6 +21,8 @@
 #include "proc/object.h"
 #include "proc/shm.h"
 #include "proc/port.h"
+#include "proc/syscall_file.h"
+#include "abi/file.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
 #include "drivers/keyboard.h"
@@ -144,7 +146,7 @@ static int64_t sys_spawn(uint64_t program, uint64_t argv, uint64_t argc,
     if (argc > SPAWN_MAX_ARGS)
         return -E2BIG;
 
-    char name[PROGRAM_NAME_MAX];
+    char name[FILE_PATH_MAX];
     long length = copy_string_from_user(name, (const char *)program, sizeof name);
     if (length < 0)
         return length == -ENAMETOOLONG ? -ENOENT : length;
@@ -454,6 +456,22 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_PORT_LOOKUP]   = sys_port_lookup,
     [SYS_PORT_SEND]     = sys_port_send,
     [SYS_PORT_RECEIVE]  = sys_port_receive,
+    [SYS_FILE_OPEN]     = sys_file_open,
+    [SYS_FILE_READ]     = sys_file_read,
+    [SYS_FILE_WRITE]    = sys_file_write,
+    [SYS_FILE_SEEK]     = sys_file_seek,
+    [SYS_FILE_TRUNCATE] = sys_file_truncate,
+    [SYS_FILE_FSTAT]    = sys_file_fstat,
+    [SYS_DIR_READ]      = sys_dir_read,
+    [SYS_FILE_STAT]     = sys_file_stat,
+    [SYS_DIR_CREATE]    = sys_dir_create,
+    [SYS_FILE_DELETE]   = sys_file_delete,
+    [SYS_DIR_DELETE]    = sys_dir_delete,
+    [SYS_RENAME]        = sys_rename,
+    [SYS_FS_SYNC]       = sys_fs_sync,
+    [SYS_FS_INFO]       = sys_fs_info,
+    [SYS_CHDIR]         = sys_chdir,
+    [SYS_GETCWD]        = sys_getcwd,
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

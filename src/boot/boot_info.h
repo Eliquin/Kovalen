@@ -81,6 +81,11 @@ struct boot_info {
     struct boot_module modules[BOOT_MAX_MODULES];
     size_t   module_count;
     uint64_t modules_dropped;
+
+    /* Physical address of the ACPI RSDP (the root of the firmware's
+     * hardware tables, needed to power off); 0 if the bootloader found
+     * none. */
+    uint64_t acpi_rsdp_physical;
 };
 
 /*

@@ -104,19 +104,32 @@ kernel and other apps keep running.
 - [x] Shell: `run` (foreground or `&` background), Ctrl+C, `jobs`, `kill`,
       `programs`; only the foreground program reads the keyboard
 
-## Stage 5 - Storage (the hard disk)
+## Stage 5 - Storage (the hard disk) ✅
 
-- [ ] PCI bus scan (find the devices VMware provides)
-- [ ] **AHCI (SATA) disk driver** with DMA and interrupts
-- [ ] Block cache (keeps recently used disk sectors in RAM)
-- [ ] Partition tables (GPT and MBR)
-- [ ] Virtual File System (VFS): one API for all filesystems; file
-      descriptors; paths like `/disk/notes.txt`
-- [ ] **FAT32 filesystem, read and write** (bonus: the virtual disk can also
-      be opened from Windows)
-- [ ] In-memory filesystem for `/tmp`
-- [ ] Shell commands: `ls`, `cat`, `cp`, `mv`, `rm`, `mkdir`, ...
-- [ ] Clean shutdown (ACPI power-off), flushing all data to disk first
+- [x] PCI bus scan (find the devices VMware provides), with BAR sizing and
+      shared interrupt lines
+- [x] **AHCI (SATA) disk driver** with DMA and interrupts (and polling as a
+      fallback), controller reset and BIOS hand-off, error recovery with a
+      port reset and retry, 10 s command timeouts
+- [x] Block cache: 4 KiB blocks, LRU, write-back with a flusher thread
+      every 5 seconds, sized from free RAM
+- [x] Partition tables: MBR (including the extended/logical chain) and GPT
+      (with CRC checks and the backup copy)
+- [x] Virtual File System (VFS): one API for all filesystems; open files
+      are handles with rights; paths like `/disk/notes.txt`, relative paths
+      from a per-process working directory
+- [x] **FAT32 filesystem, read and write**: long names (UTF-8 ↔ UTF-16),
+      Windows-style 8.3 aliases, both FAT copies, FSInfo, the "cleanly
+      unmounted" flag; `format` (Microsoft's layout rules) and `fsck` (finds
+      and repairs lost clusters, broken chains, cross-links, wrong sizes).
+      Checked against Linux's `mkfs.fat` and `fsck.fat` in `make test`
+- [x] In-memory filesystem for `/tmp` (and `/bin`: the boot programs as
+      read-only files; programs can also be started from the disk)
+- [x] Shell commands: `ls`, `cat`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`,
+      `touch`, `echo > file`, `cd`, `pwd`, `df`, `sync`, `disks`, `lspci`,
+      `mount`, `umount`, `format`, `fsck`
+- [x] Clean shutdown (ACPI power-off), stopping programs and writing all
+      data to disk first
 
 ## Stage 6 - Input
 

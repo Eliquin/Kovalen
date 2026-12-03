@@ -53,12 +53,31 @@ enum syscall_number {
     SYS_PORT_LOOKUP   = 18, /* (const char *name)                          -> handle (SEND|TRANSFER) */
     SYS_PORT_SEND     = 19, /* (int port, const void *data, size_t size, int attach, unsigned attach_rights) -> 0 */
     SYS_PORT_RECEIVE  = 20, /* (int port, void *buffer, size_t capacity, struct port_message_info *info, uint64_t timeout_ms) -> size */
+    /* Files and directories (abi/file.h). Paths may be relative to the
+     * process's working directory. File handles have RIGHT_READ and/or
+     * RIGHT_WRITE as opened, and RIGHT_TRANSFER. */
+    SYS_FILE_OPEN     = 21, /* (const char *path, unsigned flags)          -> handle */
+    SYS_FILE_READ     = 22, /* (int handle, void *buffer, size_t size)     -> bytes read (0 = end) */
+    SYS_FILE_WRITE    = 23, /* (int handle, const void *data, size_t size) -> bytes written */
+    SYS_FILE_SEEK     = 24, /* (int handle, int64_t offset, int whence)    -> new position */
+    SYS_FILE_TRUNCATE = 25, /* (int handle, uint64_t size)                 -> 0 */
+    SYS_FILE_FSTAT    = 26, /* (int handle, struct file_info *out)         -> 0 */
+    SYS_DIR_READ      = 27, /* (int handle, struct file_entry *out)        -> 1, or 0 at the end */
+    SYS_FILE_STAT     = 28, /* (const char *path, struct file_info *out)   -> 0 */
+    SYS_DIR_CREATE    = 29, /* (const char *path)                          -> 0 */
+    SYS_FILE_DELETE   = 30, /* (const char *path)                          -> 0 (files) */
+    SYS_DIR_DELETE    = 31, /* (const char *path)                          -> 0 (empty directories) */
+    SYS_RENAME        = 32, /* (const char *from, const char *to)          -> 0 (same filesystem) */
+    SYS_FS_SYNC       = 33, /* ()                                          -> 0 (write all cached data) */
+    SYS_FS_INFO       = 34, /* (const char *path, struct fs_info *out)     -> 0 */
+    SYS_CHDIR         = 35, /* (const char *path)                          -> 0 */
+    SYS_GETCWD        = 36, /* (char *buffer, size_t capacity)             -> length */
     SYS_COUNT
 };
 
 /* Handle rights. */
-#define RIGHT_READ      (1u << 0)   /* shared memory: map it readable         */
-#define RIGHT_WRITE     (1u << 1)   /* shared memory: map it writable         */
+#define RIGHT_READ      (1u << 0)   /* shm: map it readable; file: read it    */
+#define RIGHT_WRITE     (1u << 1)   /* shm: map it writable; file: write it   */
 #define RIGHT_SEND      (1u << 2)   /* port: send messages to it              */
 #define RIGHT_RECEIVE   (1u << 3)   /* port: receive (only its creator)       */
 #define RIGHT_TRANSFER  (1u << 4)   /* may be sent to another process         */

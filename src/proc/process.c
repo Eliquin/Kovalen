@@ -9,6 +9,7 @@
  * process_memory.c); its handle table has its own lock.
  */
 #include "proc/process.h"
+#include "fs/vfs.h"
 #include "drivers/timer.h"
 #include "proc/elf.h"
 #include "proc/programs.h"
@@ -129,6 +130,7 @@ static struct process *process_allocate(const char *name)
     }
     p->magic = PROCESS_MAGIC;
     strlcpy(p->name, name, sizeof p->name);
+    strlcpy(p->cwd, "/", sizeof p->cwd);
     mutex_init(&p->memory_lock, "process memory");
     list_init(&p->regions);
     handle_table_init(&p->handles);
@@ -210,16 +212,40 @@ static int process_thread_main(void *argument)
 int process_spawn(const char *program, const char *const *argv, size_t argc,
                   struct process *parent, struct process **out)
 {
-    const void *image;
-    size_t image_size;
-    if (!program_find(program, &image, &image_size))
+    return process_spawn_in(program, argv, argc, parent, parent ? parent->cwd : "/", out);
+}
+
+int process_spawn_in(const char *program, const char *const *argv, size_t argc,
+                     struct process *parent, const char *cwd, struct process **out)
+{
+    /* "hello" means /bin/hello (the boot modules); anything with a '/'
+     * must be a full path, e.g. /disk/tools/hello. */
+    char path[FILE_PATH_MAX];
+    if (strchr(program, '/') == NULL) {
+        if (program[0] == '\0' || strlen(program) + 6 > sizeof path)
+            return -ENOENT;
+        strlcpy(path, "/bin/", sizeof path);
+        strlcpy(path + 5, program, sizeof path - 5);
+    } else if (vfs_join(cwd, program, path) < 0) {
         return -ENOENT;
+    }
+    void *image;
+    size_t image_size;
+    int err = vfs_read_whole(path, PROGRAM_FILE_MAX, &image, &image_size);
+    if (err < 0)
+        return err == -EISDIR || err == -EFBIG ? -ENOEXEC : err;
 
-    struct process *p = process_allocate(program);
-    if (p == NULL)
+    /* The process is called by the last part of the path. */
+    const char *name = strrchr(path, '/') + 1;
+    struct process *p = process_allocate(name);
+    if (p == NULL) {
+        kfree(image);
         return -ENOMEM;
+    }
 
-    int err = elf_load(p, image, image_size, &p->start_entry);
+    strlcpy(p->cwd, cwd, sizeof p->cwd);
+    err = elf_load(p, image, image_size, &p->start_entry);
+    kfree(image);                       /* elf_load copied what it needs */
     if (err == 0)
         err = process_map_fixed(p, USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE,
                                 USER_STACK_PAGES, VMM_WRITE, REGION_STACK);
@@ -246,7 +272,7 @@ int process_spawn(const char *program, const char *const *argv, size_t argc,
     list_push_back(&all_processes, &p->all_node);
     spin_unlock(&process_lock);         /* interrupts remain off */
 
-    struct thread *t = thread_create_for_process(program, process_thread_main, p, p);
+    struct thread *t = thread_create_for_process(name, process_thread_main, p, p);
     if (t == NULL) {
         spin_lock(&process_lock);
         list_remove(&p->sibling_node);

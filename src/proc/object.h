@@ -25,6 +25,7 @@
 enum kobject_type {
     KOBJECT_SHM  = 1,
     KOBJECT_PORT = 2,
+    KOBJECT_FILE = 3,       /* an open file or directory (fs/vfs.h)   */
     KOBJECT_ANY  = 0,       /* handle_get only: "whatever type it is" */
 };
 

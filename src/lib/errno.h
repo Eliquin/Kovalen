@@ -42,6 +42,14 @@ static inline const char *error_name(int err)
     case EEXIST: return "already exists";
     case EINVAL: return "invalid argument";
     case ENOSPC: return "no space left";
+    case EXDEV:  return "not on the same filesystem";
+    case ENOTDIR: return "not a directory";
+    case EISDIR: return "is a directory";
+    case EFBIG:  return "file too large";
+    case ESPIPE: return "can't seek";
+    case EROFS:  return "read-only";
+    case ENOTEMPTY: return "directory not empty";
+    case ENODEV: return "no such device";
     case ERANGE: return "out of range";
     case ENOSYS: return "not supported";
     case ETIMEDOUT: return "timed out";

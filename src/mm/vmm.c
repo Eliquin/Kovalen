@@ -675,6 +675,71 @@ void vmm_free(void *address, size_t pages)
     spin_unlock_irqrestore(&kva_lock, lock_flags);
 }
 
+/*
+ * Device memory ("memory-mapped I/O"): a device's registers appear at a
+ * PHYSICAL address, like RAM, but they are not RAM. To use them we map
+ * that physical range at a fresh kernel address - normally uncached, so
+ * every read and write really reaches the device, in order.
+ * The physical pages are not ours: unmapping never frees them.
+ */
+void *vmm_map_physical(phys_addr_t pa, size_t size, unsigned flags)
+{
+    if (size == 0 || (flags & (VMM_USER | VMM_EXEC)) || pa + size < pa)
+        return NULL;
+    phys_addr_t first = ALIGN_DOWN(pa, PAGE_SIZE);
+    size_t pages = (ALIGN_UP(pa + size, PAGE_SIZE) - first) / PAGE_SIZE;
+    if (pages >= KVA_PAGES)
+        return NULL;
+
+    uint64_t lock_flags = spin_lock_irqsave(&kva_lock);
+    int64_t slot = kva_reserve(pages + 1);
+    if (slot >= 0) {
+        bit_set(kva_start, (uint64_t)slot);
+        kva_allocations++;
+    }
+    spin_unlock_irqrestore(&kva_lock, lock_flags);
+    if (slot < 0)
+        return NULL;
+
+    uintptr_t va = KVA_BASE + ((uint64_t)slot + 1) * PAGE_SIZE;
+    for (size_t i = 0; i < pages; i++) {
+        if (vmm_map_page(&kernel_space, va + i * PAGE_SIZE, first + i * PAGE_SIZE,
+                         flags | VMM_SHARED) < 0) {
+            for (size_t j = 0; j < i; j++)
+                vmm_unmap_page(&kernel_space, va + j * PAGE_SIZE, NULL);
+            lock_flags = spin_lock_irqsave(&kva_lock);
+            bit_clear(kva_start, (uint64_t)slot);
+            kva_release((uint64_t)slot, pages + 1);
+            kva_allocations--;
+            spin_unlock_irqrestore(&kva_lock, lock_flags);
+            return NULL;
+        }
+    }
+    return (void *)(va + (pa - first));
+}
+
+void vmm_unmap_physical(void *address, size_t size)
+{
+    uintptr_t start = ALIGN_DOWN((uintptr_t)address, PAGE_SIZE);
+    size_t pages = (ALIGN_UP((uintptr_t)address + size, PAGE_SIZE) - start) / PAGE_SIZE;
+    if (start < KVA_BASE + PAGE_SIZE || start >= KVA_BASE + KVA_SIZE || size == 0)
+        panic("vmm_unmap_physical: invalid address %p", address);
+    uint64_t guard = (start - KVA_BASE) / PAGE_SIZE - 1;
+    uint64_t lock_flags = spin_lock_irqsave(&kva_lock);
+    bool ok = bit_get(kva_start, guard);
+    bit_clear(kva_start, guard);
+    if (ok)
+        kva_allocations--;
+    spin_unlock_irqrestore(&kva_lock, lock_flags);
+    if (!ok)
+        panic("vmm_unmap_physical: %p is not a mapping", address);
+    for (size_t i = 0; i < pages; i++)
+        vmm_unmap_page(&kernel_space, start + i * PAGE_SIZE, NULL);
+    lock_flags = spin_lock_irqsave(&kva_lock);
+    kva_release(guard, pages + 1);
+    spin_unlock_irqrestore(&kva_lock, lock_flags);
+}
+
 bool vmm_is_guard_page(uintptr_t va)
 {
     /* No lock: this is called from crash reports, and only reads. */

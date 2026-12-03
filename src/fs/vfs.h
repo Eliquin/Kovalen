@@ -1,0 +1,160 @@
+/*
+ * vfs.h - the Virtual File System: one way to use files, whatever stores them.
+ *
+ * Programs and the shell say "open /disk/notes.txt". They don't know or care
+ * that /disk is a FAT32 partition on a SATA disk, /tmp lives in RAM and
+ * /bin holds the programs the bootloader loaded. The VFS finds out which
+ * FILESYSTEM is MOUNTED where, and passes the request on:
+ *
+ *     /             ramfs  (a small tree in RAM: just the mount points)
+ *     /bin          bootfs (the programs, read-only)
+ *     /tmp          ramfs  (temporary files, gone at reboot)
+ *     /disk         fat32  (the first FAT32 partition found)
+ *
+ * PATHS are always absolute ("/disk/a/b.txt"). vfs_normalize() cleans
+ * them up: "//disk/./a/../b" becomes "/disk/b". The longest matching
+ * mount point wins: /disk/b goes to the FAT32 filesystem as "b".
+ *
+ * Each filesystem implements the operations in struct fs_ops. All its
+ * operations are serialised by the VFS with the filesystem's lock, so a
+ * filesystem driver never has to worry about two threads at once.
+ *
+ * OPEN FILES
+ * vfs_open() returns a struct vfs_file: an open file or directory, with a
+ * position. It is a kernel object (proc/object.h), so a user program can
+ * hold it as a handle. Read/write/seek use the position; when the last
+ * reference goes, the file is closed.
+ *
+ * A file that is open can't be deleted or renamed (-EBUSY) - like on
+ * Windows. A filesystem with open files can't be unmounted.
+ */
+#ifndef FS_VFS_H
+#define FS_VFS_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "abi/file.h"
+#include "proc/object.h"
+#include "sync/mutex.h"
+#include "lib/list.h"
+
+struct block_device;
+struct filesystem;
+struct vfs_file;
+
+/* What a filesystem driver provides. Paths given to it are RELATIVE to
+ * its root, normalised, without leading '/': "" is the root itself,
+ * "a/b.txt" a file in directory a. Called with the filesystem lock held. */
+struct fs_ops {
+    /* Open (and with FILE_CREATE, maybe create) path. Fill in file->node
+     * (driver data), file->type and file->size_hint as needed. */
+    int  (*open)(struct filesystem *fs, const char *path, unsigned flags,
+                 struct vfs_file *file);
+    void (*close)(struct vfs_file *file);
+    long (*read)(struct vfs_file *file, uint64_t offset, void *buffer, size_t size);
+    long (*write)(struct vfs_file *file, uint64_t offset, const void *buffer, size_t size);
+    int  (*truncate)(struct vfs_file *file, uint64_t size);
+    /* Next directory entry after *cookie (0 = start), skipping "." and
+     * "..". Returns 1 (and advances *cookie), 0 at the end, or an error. */
+    int  (*readdir)(struct vfs_file *file, uint64_t *cookie, struct file_entry *out);
+    int  (*fstat)(struct vfs_file *file, struct file_info *out);
+
+    int  (*stat)(struct filesystem *fs, const char *path, struct file_info *out);
+    int  (*mkdir)(struct filesystem *fs, const char *path);
+    int  (*unlink)(struct filesystem *fs, const char *path);     /* files       */
+    int  (*rmdir)(struct filesystem *fs, const char *path);      /* empty dirs  */
+    int  (*rename)(struct filesystem *fs, const char *from, const char *to);
+    int  (*sync)(struct filesystem *fs);
+    int  (*statfs)(struct filesystem *fs, struct fs_info *out);
+    /* Last step of unmounting: write everything, free the driver data. */
+    void (*unmount)(struct filesystem *fs);
+};
+
+struct filesystem {
+    const struct fs_ops *ops;
+    void                *data;          /* the driver's own state           */
+    const char          *type;          /* "fat32", "ramfs", "bootfs"       */
+    struct block_device *device;        /* NULL for RAM filesystems         */
+    bool                 read_only;
+    struct mutex         lock;          /* serialises every operation       */
+    uint32_t             open_files;    /* protected by lock                */
+    uint32_t             users;         /* operations in flight + open files;
+                                           protected by the VFS mount lock  */
+};
+
+struct vfs_file {
+    struct kobject     object;          /* KOBJECT_FILE                      */
+    struct filesystem *fs;
+    void              *node;            /* the driver's data for this file   */
+    uint32_t           type;            /* FILE_TYPE_FILE / FILE_TYPE_DIR    */
+    unsigned           flags;           /* FILE_READ / FILE_WRITE / ...      */
+    struct mutex       lock;            /* protects position                 */
+    uint64_t           position;        /* files: byte offset; dirs: cookie  */
+};
+
+/* Set up the root, /bin, /tmp. Needs the heap and boot modules. */
+void vfs_init(void);
+
+/* Make an absolute path canonical. Returns 0, -EINVAL (not absolute) or
+ * -ENAMETOOLONG. `out` must hold FILE_PATH_MAX bytes. */
+int  vfs_normalize(const char *path, char *out);
+
+/* Make `path` absolute and canonical: a relative path ("notes.txt",
+ * "../a") is taken from directory `cwd` (itself absolute). `out` must hold
+ * FILE_PATH_MAX bytes. 0, -EINVAL or -ENAMETOOLONG. */
+int  vfs_join(const char *cwd, const char *path, char *out);
+
+/* Attach `fs` at `path` (an existing, empty directory) / detach it.
+ * The VFS takes ownership of fs (allocated by the driver) when mounted. */
+int  vfs_mount(const char *path, struct filesystem *fs);
+int  vfs_unmount(const char *path);
+/* Which filesystem is mounted exactly at `path` (NULL if none). */
+struct filesystem *vfs_mounted_at(const char *path);
+/* For listings: the n-th mount (0, 1, ...); false when there are no more. */
+bool vfs_mount_at_index(size_t n, char *path_out, struct filesystem **fs_out);
+
+/* Files. vfs_open returns a new reference (drop it with vfs_close). */
+int  vfs_open(const char *path, unsigned flags, struct vfs_file **out);
+void vfs_close(struct vfs_file *file);
+long vfs_read(struct vfs_file *file, void *buffer, size_t size);
+long vfs_write(struct vfs_file *file, const void *buffer, size_t size);
+/* At an explicit offset, without moving the position. */
+long vfs_pread(struct vfs_file *file, uint64_t offset, void *buffer, size_t size);
+int64_t vfs_seek(struct vfs_file *file, int64_t offset, int whence);
+int  vfs_truncate(struct vfs_file *file, uint64_t size);
+int  vfs_readdir(struct vfs_file *file, struct file_entry *out);    /* 1, 0, error */
+int  vfs_fstat(struct vfs_file *file, struct file_info *out);
+
+/* Names. */
+int  vfs_stat(const char *path, struct file_info *out);
+int  vfs_mkdir(const char *path);
+int  vfs_unlink(const char *path);
+int  vfs_rmdir(const char *path);
+int  vfs_rename(const char *from, const char *to);
+int  vfs_statfs(const char *path, struct fs_info *out);
+/* Write all cached data of every filesystem to its disk. */
+int  vfs_sync_all(void);
+/* Unmount everything (shutdown). Returns the number that failed. */
+int  vfs_unmount_all(void);
+
+/* Run fn(fs, arg) on the filesystem mounted exactly at `mount_path`, with
+ * its lock held and counted as a user (so it can't be unmounted meanwhile).
+ * Returns fn's result, or -EINVAL if nothing is mounted there. */
+int  vfs_with_filesystem(const char *mount_path, int (*fn)(struct filesystem *fs, void *arg),
+                         void *arg);
+
+/* Read a whole file into a new kmalloc'd buffer (at most max_size bytes). */
+int  vfs_read_whole(const char *path, size_t max_size, void **data_out, size_t *size_out);
+
+/* For filesystem drivers: set up a struct filesystem. */
+void vfs_filesystem_init(struct filesystem *fs, const struct fs_ops *ops,
+                         const char *type, void *data);
+
+struct vfs_file *vfs_file_from_object(struct kobject *object);
+
+/* The RAM filesystem (ramfs.c) and the boot programs (bootfs.c). */
+struct filesystem *ramfs_create(void);
+struct filesystem *bootfs_create(void);
+
+#endif

@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include "arch/x86_64/io.h"
 #include "arch/x86_64/pic.h"
+#include "arch/x86_64/cpu.h"
 #include "lib/panic.h"
 
 #define PIC1_COMMAND 0x20       /* first ("master") PIC */
@@ -67,13 +68,27 @@ void pic_init(void)
 void pic_unmask(int irq)
 {
     KASSERT(irq >= 0 && irq < 16);
+    uint64_t flags = irq_save();
     uint16_t port = PIC1_DATA;
     if (irq >= 8) {
+        /* IRQs 8-15 reach the CPU through IRQ 2 of the first PIC (the
+         * "cascade"), so that one must be open too. */
+        outb(PIC1_DATA, inb(PIC1_DATA) & ~(1 << 2));
         port = PIC2_DATA;
         irq -= 8;
     }
     uint8_t mask = inb(port);
     outb(port, mask & ~(1 << irq));
+    irq_restore(flags);
+}
+
+void pic_mask(int irq)
+{
+    KASSERT(irq >= 0 && irq < 16);
+    uint64_t flags = irq_save();
+    uint16_t port = irq >= 8 ? PIC2_DATA : PIC1_DATA;
+    outb(port, inb(port) | (1 << (irq & 7)));
+    irq_restore(flags);
 }
 
 /*

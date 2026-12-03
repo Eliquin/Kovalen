@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include "test/ktest.h"
+#include "fs/storage.h"
 #include "lib/kprintf.h"
 #include "drivers/screen.h"
 #include "drivers/timer.h"
@@ -68,6 +69,16 @@ bool ktest_run_all(void)
             passed++;
         }
         screen_set_color(COLOR_GRAY);
+    }
+
+    /* Shut the disks down properly, like `shutdown` does: the host checks
+     * the volumes afterwards. A volume still in use here means a test
+     * leaked an open file - that is a failure too. */
+    int busy = storage_shutdown();
+    if (busy > 0) {
+        screen_set_color(COLOR_RED);
+        kprintf("\n%d volume(s) could not be unmounted: a test left files open\n", busy);
+        total++;
     }
 
     bool all_passed = passed == total;

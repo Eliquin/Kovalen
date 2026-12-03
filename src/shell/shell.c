@@ -22,9 +22,10 @@
 #include "sched/thread.h"
 #include "sync/mutex.h"
 #include "shell/jobs.h"
+#include "shell/files.h"
+#include "shell/common.h"
 #include "proc/process.h"
 
-#define LINE_MAX 128
 
 /* ---------------------------------------------------------------- commands */
 
@@ -34,11 +35,6 @@ static void cmd_clear(const char *args)
 {
     (void)args;
     kprintf("\f");             /* form feed: the console clears the screen */
-}
-
-static void cmd_echo(const char *args)
-{
-    kprintf("%s\n", args);
 }
 
 static void cmd_uptime(const char *args)
@@ -226,23 +222,6 @@ static void cmd_crash(const char *args)
 }
 
 /*
- * Restart the computer. The old keyboard controller can pulse the CPU's
- * reset line - command 0xFE on port 0x64. Strange but true, and it works
- * on almost every PC and virtual machine.
- */
-static void cmd_reboot(const char *args)
-{
-    (void)args;
-    kprintf("Rebooting...\n");
-    interrupts_disable();
-    while (inb(0x64) & 2)       /* wait until the controller is ready */
-        ;
-    outb(0x64, 0xFE);
-    for (;;)
-        cpu_halt();
-}
-
-/*
  * HOW TO ADD A COMMAND
  *   1. write a function like the ones above:  static void cmd_xyz(const char *args)
  *   2. add a line for it in this table
@@ -255,21 +234,40 @@ struct command {
 };
 
 static const struct command commands[] = {
-    { "help",   cmd_help,   "show this list" },
-    { "clear",  cmd_clear,  "clear the screen" },
-    { "echo",   cmd_echo,   "print some text, e.g. 'echo hello'" },
-    { "info",   cmd_info,   "show system information" },
-    { "mem",    cmd_mem,    "show the memory map and free RAM" },
-    { "uptime", cmd_uptime, "time since boot" },
-    { "date",   cmd_date,   "show the current date and time" },
-    { "ps",     cmd_ps,     "list the running threads and programs" },
+    { "help",     cmd_help,     "show this list" },
+    { "clear",    cmd_clear,    "clear the screen" },
+    { "echo",     cmd_echo,     "print text: 'echo hi', or into a file: 'echo hi > a.txt' (>> adds)" },
+    { "info",     cmd_info,     "show system information" },
+    { "mem",      cmd_mem,      "show the memory map and free RAM" },
+    { "uptime",   cmd_uptime,   "time since boot" },
+    { "date",     cmd_date,     "show the current date and time" },
+    { "ps",       cmd_ps,       "list the running threads and programs" },
     { "programs", cmd_programs, "list the programs you can run" },
-    { "run",    cmd_run,    "run a program: 'run hello', 'run spin &' (Ctrl+C stops it)" },
-    { "jobs",   cmd_jobs,   "list programs running in the background" },
-    { "kill",   cmd_kill,   "stop a program by its process id, e.g. 'kill 3'" },
-    { "sleep",  cmd_sleep,  "sleep for some seconds, e.g. 'sleep 5'" },
-    { "crash",  cmd_crash,  "crash on purpose: divide|pagefault|stack|overflow|mutex|assert" },
-    { "reboot", cmd_reboot, "restart the computer" },
+    { "run",      cmd_run,      "run a program: 'run hello', 'run spin &' (Ctrl+C stops it)" },
+    { "jobs",     cmd_jobs,     "list programs running in the background" },
+    { "kill",     cmd_kill,     "stop a program by its process id, e.g. 'kill 3'" },
+    { "sleep",    cmd_sleep,    "sleep for some seconds, e.g. 'sleep 5'" },
+    { "pwd",      cmd_pwd,      "show the current directory" },
+    { "cd",       cmd_cd,       "change directory: 'cd /disk', 'cd ..'" },
+    { "ls",       cmd_ls,       "list a directory: 'ls', 'ls /disk'" },
+    { "cat",      cmd_cat,      "show a file: 'cat notes.txt'" },
+    { "touch",    cmd_touch,    "create an empty file" },
+    { "cp",       cmd_cp,       "copy a file: 'cp a.txt b.txt', 'cp a.txt /tmp'" },
+    { "mv",       cmd_mv,       "move or rename: 'mv a.txt docs/'" },
+    { "rm",       cmd_rm,       "delete files: 'rm a.txt'; 'rm -r dir' deletes a directory tree" },
+    { "mkdir",    cmd_mkdir,    "make a directory" },
+    { "rmdir",    cmd_rmdir,    "remove an empty directory" },
+    { "df",       cmd_df,       "show mounted volumes and free space" },
+    { "sync",     cmd_sync,     "write all cached data to the disks now" },
+    { "disks",    cmd_disks,    "list disks and partitions" },
+    { "lspci",    cmd_lspci,    "list PCI devices" },
+    { "mount",    cmd_mount,    "mount a FAT32 volume: 'mount sata1p1 [/data]'" },
+    { "umount",   cmd_umount,   "unmount a volume: 'umount /disk'" },
+    { "format",   cmd_format,   "erase a disk and make it FAT32: 'format sata1 [LABEL]'" },
+    { "fsck",     cmd_fsck,     "check a FAT32 volume: 'fsck [/disk] [repair]'" },
+    { "crash",    cmd_crash,    "crash on purpose: divide|pagefault|stack|overflow|mutex|assert" },
+    { "reboot",   cmd_reboot,   "save everything and restart the computer" },
+    { "shutdown", cmd_shutdown, "save everything and switch the computer off" },
 };
 
 #define COMMAND_COUNT (sizeof(commands) / sizeof(commands[0]))
@@ -283,32 +281,6 @@ static void cmd_help(const char *args)
 }
 
 /* ----------------------------------------------------------------- the shell */
-
-/* Read one line of input, showing each character as it is typed. */
-static void read_line(char *line)
-{
-    unsigned length = 0;
-    for (;;) {
-        char c = keyboard_getc();
-
-        if (c == '\n') {
-            kprintf("\n");
-            line[length] = '\0';
-            return;
-        }
-        if (c == '\b') {
-            if (length > 0) {        /* don't delete past the prompt */
-                length--;
-                kprintf("\b");
-            }
-            continue;
-        }
-        if (c >= ' ' && length < LINE_MAX - 1) {   /* printable characters only */
-            line[length++] = c;
-            kprintf("%c", c);
-        }
-    }
-}
 
 /* Find and run the command typed in `line`. */
 static void execute(char *line)
@@ -339,7 +311,7 @@ static void execute(char *line)
 
 void shell_run(void)
 {
-    char line[LINE_MAX];
+    char line[SHELL_LINE_MAX];
 
     kprintf("Type 'help' to see what you can do.\n\n");
     for (;;) {
@@ -347,7 +319,7 @@ void shell_run(void)
         screen_set_color(COLOR_GREEN);
         kprintf("learnos> ");
         screen_set_color(COLOR_WHITE);
-        read_line(line);
+        shell_read_line(line, sizeof line);
         screen_set_color(COLOR_GRAY);
         execute(line);
     }
