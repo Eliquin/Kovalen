@@ -40,6 +40,16 @@
  *   allocates and frees around an arena boundary would otherwise map and
  *   unmap a whole arena on every call.
  *
+ * CHECKING free(pointer) QUICKLY
+ *   free() must refuse a pointer malloc never returned before it reads the
+ *   "header" in front of it (a wild pointer could be anywhere). Walking
+ *   every arena and large block to find the owner costs O(heap). Instead,
+ *   an ownership index maps each 1 MiB "granule" of the address space
+ *   (address >> 20) to the mappings that touch it: an arena registers the
+ *   (at most two) granules it overlaps, a large block the one granule its
+ *   block header is in. A lookup hashes the pointer's granule and checks
+ *   the few candidates found there - O(1) however big the heap gets.
+ *
  * THREADS
  *   A LearnOS process has exactly one thread, so no locking is needed.
  */
@@ -97,6 +107,113 @@ static size_t        arena_count, large_count, bytes_in_use, blocks_in_use;
  * doesn't map and unmap 1 MiB - a system call plus 256 zeroed pages - on
  * every call. At most one such spare exists at any time. */
 static struct arena *spare_arena;
+
+/* ----------------------------------------------------- ownership index -- */
+
+#define GRANULE_SHIFT    20
+#define INDEX_MIN_SLOTS  512              /* 8 KiB: two pages             */
+#define INDEX_TOMBSTONE  ((struct arena *)1)
+
+struct index_slot {
+    uintptr_t     granule;
+    struct arena *mapping;  /* NULL: never used; INDEX_TOMBSTONE: deleted */
+};
+
+/* Open addressing with linear probing. One granule may hold several
+ * entries (an arena ending in it, another starting in it, a large block
+ * there too), so a lookup probes every entry with the key until it meets
+ * a never-used slot. The table lives in its own mapping, not in the heap
+ * it describes. */
+static struct index_slot *index_slots;
+static size_t             index_capacity;      /* a power of two, or 0      */
+static size_t             index_live;          /* live entries              */
+static size_t             index_used;          /* live + tombstones         */
+
+static inline size_t index_hash(uintptr_t granule)
+{
+    return (size_t)((granule * 0x9e3779b97f4a7c15ull) >> 17);
+}
+
+static void index_place(struct index_slot *slots, size_t capacity, uintptr_t granule,
+                        struct arena *mapping)
+{
+    size_t i = index_hash(granule) & (capacity - 1);
+    while (slots[i].mapping != NULL && slots[i].mapping != INDEX_TOMBSTONE)
+        i = (i + 1) & (capacity - 1);
+    slots[i].granule = granule;
+    slots[i].mapping = mapping;
+}
+
+/* Make room for `extra` more entries: keep the table at most half full,
+ * tombstones included, rebuilding (and growing if live entries need it)
+ * when it would get fuller. False if the kernel has no memory for it -
+ * then nothing changed. */
+static bool index_reserve(size_t extra)
+{
+    if (index_capacity != 0 && (index_used + extra) * 2 <= index_capacity)
+        return true;
+    size_t capacity = index_capacity ? index_capacity : INDEX_MIN_SLOTS;
+    while ((index_live + extra) * 2 > capacity)
+        capacity *= 2;
+    struct index_slot *slots = memory_map(capacity * sizeof *slots, NULL);
+    if (slots == NULL)
+        return false;                          /* fresh mappings are zeroed */
+    for (size_t i = 0; i < index_capacity; i++) {
+        struct arena *m = index_slots[i].mapping;
+        if (m != NULL && m != INDEX_TOMBSTONE)
+            index_place(slots, capacity, index_slots[i].granule, m);
+    }
+    if (index_slots != NULL)
+        memory_unmap(index_slots);
+    index_slots = slots;
+    index_capacity = capacity;
+    index_used = index_live;
+    return true;
+}
+
+/* The granules a mapping registers: [*first, *last]. */
+static void index_span(struct arena *m, uintptr_t *first, uintptr_t *last)
+{
+    if (m->magic == LARGE_MAGIC) {
+        *first = *last = (uintptr_t)(m + 1) >> GRANULE_SHIFT;
+    } else {
+        *first = (uintptr_t)m >> GRANULE_SHIFT;
+        *last = ((uintptr_t)m + m->size - 1) >> GRANULE_SHIFT;
+    }
+}
+
+/* Register a new mapping (its magic and size already set). */
+static bool index_add(struct arena *m)
+{
+    uintptr_t first, last;
+    index_span(m, &first, &last);
+    if (!index_reserve(last - first + 1))
+        return false;
+    for (uintptr_t g = first; g <= last; g++) {
+        index_place(index_slots, index_capacity, g, m);
+        index_live++;
+        index_used++;
+    }
+    return true;
+}
+
+/* Forget a mapping that is about to be returned to the kernel. */
+static void index_remove(struct arena *m)
+{
+    uintptr_t first, last;
+    index_span(m, &first, &last);
+    for (uintptr_t g = first; g <= last; g++) {
+        size_t i = index_hash(g) & (index_capacity - 1);
+        while (index_slots[i].mapping != NULL) {
+            if (index_slots[i].granule == g && index_slots[i].mapping == m) {
+                index_slots[i].mapping = INDEX_TOMBSTONE;
+                index_live--;
+                break;
+            }
+            i = (i + 1) & (index_capacity - 1);
+        }
+    }
+}
 
 /* ------------------------------------------------------------- headers -- */
 
@@ -229,6 +346,10 @@ static bool arena_add(void)
         return false;
     a->magic = ARENA_MAGIC;
     a->size = ARENA_SIZE;
+    if (!index_add(a)) {
+        memory_unmap(a);
+        return false;
+    }
     a->prev = NULL;
     a->next = arenas;
     if (arenas)
@@ -256,6 +377,7 @@ static void arena_release(struct arena *a)
     if (a->next)
         a->next->prev = a->prev;
     arena_count--;
+    index_remove(a);
     memory_unmap(a);
 }
 
@@ -277,6 +399,10 @@ static void *large_alloc(size_t n, size_t size)
         return NULL;
     mapping->magic = LARGE_MAGIC;
     mapping->size = sizeof(struct arena) + size;
+    if (!index_add(mapping)) {
+        memory_unmap(mapping);
+        return NULL;
+    }
     mapping->prev = NULL;
     mapping->next = large_blocks;
     if (large_blocks)
@@ -351,13 +477,21 @@ void *calloc(size_t count, size_t size)
 /* Is `b` a block inside one of our arenas or large mappings? */
 static bool owned_by_us(const struct block *b)
 {
+    if (index_capacity == 0)
+        return false;                   /* nothing allocated yet */
     uintptr_t address = (uintptr_t)b;
-    for (struct arena *a = arenas; a; a = a->next)
-        if (address >= (uintptr_t)(a + 1) && address < (uintptr_t)a + a->size)
+    uintptr_t granule = address >> GRANULE_SHIFT;
+    size_t i = index_hash(granule) & (index_capacity - 1);
+    for (; index_slots[i].mapping != NULL; i = (i + 1) & (index_capacity - 1)) {
+        struct arena *m = index_slots[i].mapping;
+        if (m == INDEX_TOMBSTONE || index_slots[i].granule != granule)
+            continue;
+        /* m is live and ours, so reading its header is safe. */
+        if (m->magic == LARGE_MAGIC ? address == (uintptr_t)(m + 1)
+                                    : address >= (uintptr_t)(m + 1) &&
+                                      address < (uintptr_t)m + m->size)
             return true;
-    for (struct arena *m = large_blocks; m; m = m->next)
-        if (address == (uintptr_t)(m + 1))
-            return true;
+    }
     return false;
 }
 
@@ -396,6 +530,7 @@ void free(void *pointer)
         if (m->next)
             m->next->prev = m->prev;
         large_count--;
+        index_remove(m);
         memory_unmap(m);
         return;
     }
@@ -574,5 +709,22 @@ size_t malloc_check(void)
     }
     if (in_bins != free_blocks || used != blocks_in_use)
         heap_corrupted("block counts don't add up", NULL);
+
+    /* The ownership index must know every mapping, and nothing else. */
+    size_t expected = 0;
+    for (struct arena *a = arenas; a; a = a->next) {
+        if (!owned_by_us((struct block *)(a + 1)))
+            heap_corrupted("arena missing from the ownership index", a);
+        uintptr_t first, last;
+        index_span(a, &first, &last);
+        expected += last - first + 1;
+    }
+    for (struct arena *m = large_blocks; m; m = m->next) {
+        if (!owned_by_us((struct block *)(m + 1)))
+            heap_corrupted("large block missing from the ownership index", m);
+        expected++;
+    }
+    if (expected != index_live)
+        heap_corrupted("ownership index count wrong", NULL);
     return blocks;
 }

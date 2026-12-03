@@ -78,9 +78,11 @@ static void attach_console(void *unused)
 /* Give the screen back to the console (display_lock held). */
 static void release_locked(void)
 {
+    struct display_handle *old = owner;
     __atomic_store_n(&owner, NULL, __ATOMIC_RELEASE);
     console_draw(attach_console, NULL);
-    poll_notify();                      /* the old owner may be waiting */
+    if (old != NULL)
+        poll_notify(&old->object);      /* the old owner may be waiting */
 }
 
 /* The handle let go (closed, or its program ended): if it owns the

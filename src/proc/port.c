@@ -55,7 +55,7 @@ void port_shut_down(struct port *port)
     spin_unlock_irqrestore(&port->lock, flags);
     if (already)
         return;
-    poll_notify();                      /* senders polling see the hang-up */
+    poll_notify(&port->object);         /* senders polling see the hang-up */
     unpublish(port);
     drain(port);
 }
@@ -148,7 +148,7 @@ int port_send(struct port *port, const void *data, size_t size, int64_t sender_p
     if (result != 0)
         kfree(message);         /* attached stays with the caller */
     else
-        poll_notify();          /* a receiver may be in SYS_HANDLE_WAIT */
+        poll_notify(&port->object);     /* a receiver may be in SYS_HANDLE_WAIT */
     return result;
 }
 

@@ -92,25 +92,107 @@ void draw_button(struct gfx_surface *s, struct gfx_rect r, const char *label, bo
     gfx_draw_text_in(s, desktop.font, r, label, GFX_ALIGN_CENTER, TEXT_DARK);
 }
 
+/*
+ * THE GLOW CACHE
+ * The halo is twelve faint copies of the text, nudged around it: twelve
+ * full text passes, every time a title bar is repainted. But a title
+ * rarely changes, so the halo is drawn ONCE into a small transparent
+ * surface and afterwards composited with a single blend. Premultiplied
+ * "over" is associative, so blending the pre-drawn halo gives the same
+ * pixels as drawing its passes straight onto the frame.
+ *
+ * A few entries (one per title on screen, roughly) are kept, the least
+ * recently used one is replaced. A halo that is too big to keep, or a
+ * failed allocation, just falls back to drawing the passes directly - the
+ * cache can make painting faster, never wrong.
+ */
+#define GLOW_SPREAD        2                     /* halo reach, pixels    */
+#define GLOW_CACHE_SLOTS   8
+#define GLOW_TEXT_MAX      (WM_TITLE_MAX + 24)   /* a title + "(Not Responding)" */
+#define GLOW_MAX_PIXELS    (2048 * 48)           /* 384 KiB per entry, at most */
+
+/* The halo: the text in faint white, nudged around its position. */
+static const int8_t glow_offsets[][2] = {
+    { -1, -1 }, { 0, -1 }, { 1, -1 }, { -1, 0 }, { 1, 0 }, { -1, 1 }, { 0, 1 }, { 1, 1 },
+    { -2, 0 }, { 2, 0 }, { 0, -2 }, { 0, 2 },
+};
+
+struct glow_entry {
+    const struct gfx_font *font;        /* NULL: slot unused            */
+    int32_t                w, h;        /* the text rectangle's size    */
+    enum gfx_align         align;
+    uint64_t               last_used;
+    char                   text[GLOW_TEXT_MAX];
+    struct gfx_surface     halo;        /* (w + 4) x (h + 4)            */
+};
+
+static struct glow_entry glow_cache[GLOW_CACHE_SLOTS];
+static uint64_t          glow_clock;
+
+/* Draw the halo passes for text in r onto s. */
+static void draw_halo(struct gfx_surface *s, const struct gfx_font *font, struct gfx_rect r,
+                      const char *text, enum gfx_align align)
+{
+    for (size_t i = 0; i < sizeof glow_offsets / sizeof glow_offsets[0]; i++) {
+        struct gfx_rect shifted = r;
+        shifted.x += glow_offsets[i][0];
+        shifted.y += glow_offsets[i][1];
+        gfx_draw_text_in(s, font, shifted, text, align,
+                         gfx_rgba(255, 255, 255, i < 8 ? 0x58 : 0x28));
+    }
+}
+
+/* The cached halo for this text, made if needed; NULL if it can't be. */
+static const struct gfx_surface *cached_halo(const struct gfx_font *font, struct gfx_rect r,
+                                             const char *text, enum gfx_align align)
+{
+    size_t length = strlen(text);
+    int64_t pixels = (int64_t)(r.w + 2 * GLOW_SPREAD) * (r.h + 2 * GLOW_SPREAD);
+    if (length >= GLOW_TEXT_MAX || pixels > GLOW_MAX_PIXELS)
+        return NULL;
+
+    struct glow_entry *victim = &glow_cache[0];
+    for (size_t i = 0; i < GLOW_CACHE_SLOTS; i++) {
+        struct glow_entry *e = &glow_cache[i];
+        if (e->font == font && e->w == r.w && e->h == r.h && e->align == align &&
+            strcmp(e->text, text) == 0) {
+            e->last_used = ++glow_clock;
+            return &e->halo;
+        }
+        if (e->font == NULL || (victim->font != NULL && e->last_used < victim->last_used))
+            victim = e;
+    }
+
+    /* Not there: replace the least recently used entry. */
+    if (victim->font != NULL)
+        gfx_surface_free(&victim->halo);
+    victim->font = NULL;
+    if (gfx_surface_alloc(&victim->halo, r.w + 2 * GLOW_SPREAD, r.h + 2 * GLOW_SPREAD) != 0)
+        return NULL;
+    draw_halo(&victim->halo, font,
+              gfx_rect_make(GLOW_SPREAD, GLOW_SPREAD, r.w, r.h), text, align);
+    victim->font = font;
+    victim->w = r.w;
+    victim->h = r.h;
+    victim->align = align;
+    memcpy(victim->text, text, length + 1);
+    victim->last_used = ++glow_clock;
+    return &victim->halo;
+}
+
 void draw_text_glow(struct gfx_surface *s, const struct gfx_font *font, struct gfx_rect r,
                     const char *text, enum gfx_align align, uint32_t color)
 {
-    /* Thirteen text passes are not cheap: skip all of them when this
-     * repaint doesn't touch the text (or its 2-pixel halo) at all - most
-     * repaints of a window are its contents, not its title. */
-    if (gfx_rect_empty(gfx_rect_intersect(gfx_rect_inset(r, 2), s->clip)))   /* grows by 2 */
+    /* Skip everything when this repaint doesn't touch the text or its
+     * halo at all - most repaints of a window are its contents, not its
+     * title. (A positive inset GROWS the rectangle.) */
+    if (gfx_rect_empty(gfx_rect_intersect(gfx_rect_inset(r, GLOW_SPREAD), s->clip)))
         return;
-    /* The halo: the text in faint white, nudged around its position. */
-    static const int8_t around[][2] = {
-        { -1, -1 }, { 0, -1 }, { 1, -1 }, { -1, 0 }, { 1, 0 }, { -1, 1 }, { 0, 1 }, { 1, 1 },
-        { -2, 0 }, { 2, 0 }, { 0, -2 }, { 0, 2 },
-    };
-    for (size_t i = 0; i < sizeof around / sizeof around[0]; i++) {
-        struct gfx_rect shifted = r;
-        shifted.x += around[i][0];
-        shifted.y += around[i][1];
-        gfx_draw_text_in(s, font, shifted, text, align, gfx_rgba(255, 255, 255, i < 8 ? 0x58 : 0x28));
-    }
+    const struct gfx_surface *halo = cached_halo(font, r, text, align);
+    if (halo != NULL)
+        gfx_blend(s, r.x - GLOW_SPREAD, r.y - GLOW_SPREAD, halo, gfx_surface_rect(halo), 255);
+    else
+        draw_halo(s, font, r, text, align);
     gfx_draw_text_in(s, font, r, text, align, color);
 }
 

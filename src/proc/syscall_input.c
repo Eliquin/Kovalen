@@ -60,10 +60,18 @@ static uint32_t input_handle_poll(struct kobject *object, uint32_t rights)
     return input_poll(&((struct input_handle *)object)->client);
 }
 
+/* input.c announces changes under the client, which it knows; not under
+ * this wrapper, which it doesn't. */
+static const void *input_handle_poll_key(struct kobject *object)
+{
+    return &((struct input_handle *)object)->client;
+}
+
 static const struct kobject_ops input_handle_ops = {
     .destroy = input_handle_destroy,
     .handle_closed = input_handle_closed,
     .poll = input_handle_poll,
+    .poll_key = input_handle_poll_key,
 };
 
 INPUT_SYSCALL(sys_input_open)

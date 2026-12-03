@@ -68,6 +68,17 @@ CFLAGS := -std=gnu11 -O2 -g -Wall -Wextra -Werror \
 # Linker flags: no standard library, and use OUR memory layout (linker.ld).
 LDFLAGS := -nostdlib -static -z max-page-size=0x1000 -T linker.ld
 
+# REMEMBERING WHAT WENT INTO A LINK
+# Make relinks a program when one of its prerequisites is NEWER than it.
+# Deleting a source file makes nothing newer, so without help the old code
+# would stay in kernel.elf (or liblearnos.a, or a folder program) forever.
+# So each link also depends on a small "list file" naming its objects,
+# rewritten - and so made newer - only when that list actually changes.
+# Usage: $(call object_list,<list file>,<objects>) - returns the file name.
+object_list = $(shell mkdir -p $(dir $(1)) && \
+                printf '%s\n' $(sort $(2)) > $(1).new && \
+                { cmp -s $(1).new $(1) && rm -f $(1).new || mv -f $(1).new $(1); })$(1)
+
 # Every .c and .asm file anywhere under src/ is part of the kernel.
 C_SOURCES   := $(shell find src -name '*.c')
 ASM_SOURCES := $(shell find src -name '*.asm')
@@ -150,7 +161,9 @@ build/obj/%.asm.o: src/%.asm GNUmakefile
 	@nasm -f elf64 -g $< -o $@
 
 # --- step 3: link everything into the kernel program ------------------------
-build/kernel.elf: $(OBJECTS) linker.ld
+KERNEL_OBJECT_LIST := $(call object_list,build/lists/kernel,$(OBJECTS))
+
+build/kernel.elf: $(OBJECTS) linker.ld $(KERNEL_OBJECT_LIST)
 	@echo "  LD   $@"
 	@ld $(LDFLAGS) $(OBJECTS) -o $@
 
@@ -175,7 +188,9 @@ build/user/gfx/%.o: user/gfx/%.c GNUmakefile
 	@echo "  CC   $< (user)"
 	@gcc $(USER_CFLAGS) -c $< -o $@
 
-$(USER_LIB): $(USER_LIB_OBJECTS)
+USER_LIB_OBJECT_LIST := $(call object_list,build/lists/liblearnos,$(USER_LIB_OBJECTS))
+
+$(USER_LIB): $(USER_LIB_OBJECTS) $(USER_LIB_OBJECT_LIST)
 	@echo "  AR   $@"
 	@rm -f $@
 	@ar rcs $@ $(USER_LIB_OBJECTS)
@@ -198,7 +213,10 @@ build/user/bin/%: build/user/programs/%.o $(USER_CRT0) $(USER_LIB) user/user.ld
 # A folder program: every .c file in its folder, linked together.
 define folder_program
 build/user/bin/$(1): $(patsubst user/programs/%.c,build/user/programs/%.o,\
-                       $(wildcard user/programs/$(1)/*.c)) $(USER_CRT0) $(USER_LIB) user/user.ld
+                       $(wildcard user/programs/$(1)/*.c)) $(USER_CRT0) $(USER_LIB) user/user.ld \
+                     $(call object_list,build/lists/program-$(1),\
+                       $(patsubst user/programs/%.c,build/user/programs/%.o,\
+                         $(wildcard user/programs/$(1)/*.c)))
 	@mkdir -p $$(dir $$@)
 	@echo "  LD   $$@"
 	@ld $(USER_LDFLAGS) $(USER_CRT0) $$(filter build/user/programs/%.o,$$^) $(USER_LIB) -o $$@

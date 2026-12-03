@@ -174,6 +174,16 @@ struct fat_node {
 struct fat_volume {
     struct block_device *dev;
     bool     read_only;
+
+    /* Where the last single-slot access (slot_read/slot_write) found its
+     * directory's cluster: creating, renaming or deleting an entry touches
+     * several neighbouring slots, and each used to walk the directory's
+     * cluster chain from its start again - O(directory size) FAT lookups
+     * per slot. With this, the next access continues from here. Forgotten
+     * whenever a chain is cut or freed (fat_set), since `slot_pos` might
+     * then point into clusters that are no longer this directory's. */
+    uint32_t slot_dir;                  /* 0: nothing remembered             */
+    struct chain_pos slot_pos;
     bool     was_dirty;                 /* not unmounted cleanly last time    */
 
     /* Geometry, from the boot sector. */
@@ -422,8 +432,15 @@ static int fat_set(struct fat_volume *v, uint32_t cluster, uint32_t value)
         return -EIO;
     uint32_t raw;
     int err = fat_raw_get(v, cluster, &raw);
-    if (err == 0)
+    if (err == 0) {
+        /* A cluster freed, or an existing link changed (a chain cut or
+         * relinked): a remembered chain position may now be stale. Plain
+         * appends (end-of-chain -> link) and allocations keep it valid. */
+        uint32_t old = raw & FAT_MASK;
+        if ((value & FAT_MASK) == 0 || valid_cluster(v, old))
+            v->slot_dir = 0;
         err = fat_raw_set(v, cluster, (raw & ~FAT_MASK) | (value & FAT_MASK));
+    }
     return err;
 }
 
@@ -640,12 +657,26 @@ static int slot_locate(struct fat_volume *v, uint32_t dir, struct chain_pos *pos
     return 0;
 }
 
+/* slot_locate for single accesses, continuing from the remembered
+ * position when it is the same directory (see fat_volume.slot_pos). */
+static int slot_locate_cached(struct fat_volume *v, uint32_t dir, uint32_t slot,
+                              uint64_t *sector, uint32_t *offset)
+{
+    if (v->slot_dir != dir) {
+        v->slot_dir = dir;
+        v->slot_pos = (struct chain_pos){ 0, 0 };
+    }
+    int err = slot_locate(v, dir, &v->slot_pos, slot, sector, offset);
+    if (err < 0)
+        v->slot_dir = 0;                /* don't keep a failed walk */
+    return err;
+}
+
 static int slot_write(struct fat_volume *v, uint32_t dir, uint32_t slot, const void *entry)
 {
-    struct chain_pos pos = { 0, 0 };
     uint64_t sector;
     uint32_t offset;
-    int err = slot_locate(v, dir, &pos, slot, &sector, &offset);
+    int err = slot_locate_cached(v, dir, slot, &sector, &offset);
     if (err == 0)
         err = block_read(v->dev, sector, 1, v->io);
     if (err == 0) {
@@ -657,10 +688,9 @@ static int slot_write(struct fat_volume *v, uint32_t dir, uint32_t slot, const v
 
 static int slot_read(struct fat_volume *v, uint32_t dir, uint32_t slot, struct fat_dirent *out)
 {
-    struct chain_pos pos = { 0, 0 };
     uint64_t sector;
     uint32_t offset;
-    int err = slot_locate(v, dir, &pos, slot, &sector, &offset);
+    int err = slot_locate_cached(v, dir, slot, &sector, &offset);
     if (err == 0)
         err = block_read(v->dev, sector, 1, v->io);
     if (err == 0)

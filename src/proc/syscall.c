@@ -37,6 +37,8 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "mm/kheap.h"
+#include "mm/pmm.h"
+#include "lib/panic.h"
 
 typedef int64_t (*syscall_function)(uint64_t a1, uint64_t a2, uint64_t a3,
                                     uint64_t a4, uint64_t a5);
@@ -191,9 +193,15 @@ static int64_t sys_spawn(uint64_t program, uint64_t argv, uint64_t argc,
     if (argc > 0 && copy_from_user(user_pointers, (const void *)argv,
                                    argc * sizeof(uint64_t)) < 0)
         return -EFAULT;
-    char *strings = kmalloc(SPAWN_MAX_ARG_BYTES);
-    if (strings == NULL)
+    /* All strings fit in one page (checked at compile time). Take it
+     * straight from the page allocator and use it through the direct map:
+     * a 4 KiB kmalloc is a "large" block, which would map it (plus a guard
+     * page) into the heap area and unmap it again, TLB flush included. */
+    STATIC_ASSERT(SPAWN_MAX_ARG_BYTES <= PAGE_SIZE, "spawn arguments must fit in a page");
+    phys_addr_t strings_page = pmm_alloc_page();
+    if (strings_page == PHYS_NULL)
         return -ENOMEM;
+    char *strings = phys_to_virt(strings_page);
     const char *pointers[SPAWN_MAX_ARGS];
     size_t used = 0;
     int64_t result = 0;
@@ -214,7 +222,7 @@ static int64_t sys_spawn(uint64_t program, uint64_t argv, uint64_t argc,
         if (result == 0)
             result = child->pid;     /* the reference lives in our child list */
     }
-    kfree(strings);
+    pmm_free_page(strings_page);
     return result;
 }
 

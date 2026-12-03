@@ -6,9 +6,9 @@
  * The program passes an array of struct handle_wait (abi/syscall.h). We
  * ask each object "what is true now?" through its poll operation
  * (proc/object.h). If anything the program cares about is true, we
- * return at once; otherwise we sleep until any object anywhere changes
- * (sched/poll.h explains the generation counter that makes this safe)
- * and ask again.
+ * return at once; otherwise we sleep until one of THESE objects changes
+ * (sched/poll.h explains the generation counter and interest mask that
+ * make this safe) and ask again.
  *
  * The array is copied into the kernel once and back once: the program
  * can't change it under our feet, and a bad pointer is just -EFAULT.
@@ -25,10 +25,14 @@
 #include "lib/errno.h"
 
 /* Ask every entry's object; fill in `ready`. Returns how many entries
- * have something to report. */
-static size_t check_all(struct handle_table *handles, struct handle_wait *items, size_t count)
+ * have something to report, and in *mask the poll interest bits of all
+ * the objects (recomputed on every look: a handle may have been closed
+ * and its number reused for another object meanwhile). */
+static size_t check_all(struct handle_table *handles, struct handle_wait *items, size_t count,
+                        uint64_t *mask)
 {
     size_t ready_count = 0;
+    *mask = 0;
     for (size_t i = 0; i < count; i++) {
         struct kobject *object;
         uint32_t rights;
@@ -37,6 +41,8 @@ static size_t check_all(struct handle_table *handles, struct handle_wait *items,
             ready = HANDLE_INVALID;
         } else {
             ready = object->ops->poll != NULL ? object->ops->poll(object, rights) : 0;
+            *mask |= poll_mask(object->ops->poll_key != NULL ? object->ops->poll_key(object)
+                                                             : object);
             /* Readable only if asked; hang-ups always (see abi/syscall.h). */
             ready &= items[i].wanted | HANDLE_HUNG_UP;
             kobject_put(object);
@@ -83,19 +89,20 @@ WAIT_SYSCALL(sys_handle_wait)
     int64_t result;
     for (;;) {
         uint64_t seen = poll_generation();          /* BEFORE looking */
-        size_t ready = check_all(handles, items, count);
+        uint64_t mask;
+        size_t ready = check_all(handles, items, count, &mask);
         if (ready > 0 || timeout_ms == 0) {
             result = (int64_t)ready;
             break;
         }
-        int waited = poll_wait(seen, deadline);
+        int waited = poll_wait(seen, mask, deadline);
         if (waited == -EINTR) {
             result = -EINTR;                        /* being killed */
             break;
         }
         if (waited == -ETIMEDOUT) {
             /* One last look: something may have changed with the timeout. */
-            result = (int64_t)check_all(handles, items, count);
+            result = (int64_t)check_all(handles, items, count, &mask);
             break;
         }
     }

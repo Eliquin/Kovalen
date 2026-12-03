@@ -167,13 +167,13 @@ static void client_push(struct input_client *client, const struct input_event *e
         client->overflowed = true;
         dropped_event_count++;
         wait_queue_wake_all(&client->waiters);
-        poll_notify();
+        poll_notify(client);
         return;
     }
     client->queue[(client->head + client->count) % INPUT_QUEUE_SIZE] = *event;
     client->count++;
     wait_queue_wake_all(&client->waiters);
-    poll_notify();                      /* the desktop waits in SYS_HANDLE_WAIT */
+    poll_notify(client);                      /* the desktop waits in SYS_HANDLE_WAIT */
 }
 
 /* Send an event to its one destination (input_lock held). */
@@ -196,7 +196,7 @@ static struct input_client *revoke_locked(void)
         victim->revoked = true;
         grabber = NULL;
         wait_queue_wake_all(&victim->waiters);
-        poll_notify();
+        poll_notify(victim);
     }
     return victim;
 }
@@ -429,7 +429,7 @@ void input_release(struct input_client *client)
     /* Wake anyone still waiting in input_read so they notice. */
     wait_queue_wake_all(&client->waiters);
     spin_unlock_irqrestore(&input_lock, flags);
-    poll_notify();
+    poll_notify(client);
 }
 
 uint32_t input_poll(struct input_client *client)

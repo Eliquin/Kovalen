@@ -43,8 +43,13 @@ struct kobject_ops {
      * the object is never ready): HANDLE_READABLE and/or HANDLE_HUNG_UP.
      * `rights` are the handle's - a port is readable only for its
      * receiver. Must not sleep. Whoever changes the answer must call
-     * poll_notify() (sched/poll.h) afterwards, or waiters won't notice. */
+     * poll_notify(key) (sched/poll.h) afterwards, or waiters won't notice;
+     * `key` is what poll_key returns. */
     uint32_t (*poll)(struct kobject *object, uint32_t rights);
+    /* The key its state changes are announced under (optional; default:
+     * the object itself). For objects whose state lives in another
+     * structure that does the notifying - an input handle's client. */
+    const void *(*poll_key)(struct kobject *object);
 };
 
 struct kobject {
