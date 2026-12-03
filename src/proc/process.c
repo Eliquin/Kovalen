@@ -483,6 +483,14 @@ static bool in_foreground_locked(const struct process *p)
     return false;
 }
 
+bool process_in_foreground(struct process *p)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    bool result = in_foreground_locked(p);
+    spin_unlock_irqrestore(&process_lock, flags);
+    return result;
+}
+
 int process_wait_for_foreground(struct process *p)
 {
     uint64_t flags = spin_lock_irqsave(&process_lock);

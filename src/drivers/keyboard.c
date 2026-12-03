@@ -1,212 +1,175 @@
 /*
- * keyboard.c - our second driver: the PS/2 keyboard.
+ * keyboard.c - the PS/2 keyboard.
  *
- * HOW IT WORKS
- * When you press or release a key, the keyboard controller raises IRQ 1 and
- * puts a "scancode" byte in I/O port 0x60. A scancode is NOT a letter - it is
- * the number of the physical key. For example, the key labelled A sends 0x1E
- * when pressed and 0x9E (0x1E + 0x80) when released.
+ * WHAT THE DRIVER DOES
+ *   - At boot: reset the keyboard, choose how fast held keys repeat,
+ *     switch the LEDs off and let it send key codes.
+ *   - In its interrupt handler: feed every byte to the scancode decoder
+ *     (input/scancode.c) and report each key that went down or up to the
+ *     input hub (input/input.c). That's all - the hub does the rest.
+ *   - Light the Caps/Num/Scroll Lock LEDs when the hub asks.
  *
- * So the driver must:
- *   1. read the scancode in the interrupt handler
- *   2. keep track of Shift / Caps Lock
- *   3. translate the key number into a character using a table
- *   4. store the character in a buffer until the shell asks for it
+ * VMware and QEMU emulate a PS/2 keyboard even though your real keyboard
+ * is USB. (A USB driver is MUCH more work - this is exactly why hobby
+ * operating systems love PS/2.)
  *
- * VMware emulates a PS/2 keyboard, even though your real keyboard is USB.
- * (Writing a USB driver is MUCH harder - this is exactly why hobby OSes love
- * PS/2.) The table below is for a US keyboard layout.
+ * THE LEDs, WITHOUT WAITING
+ * Setting the LEDs is a two-byte conversation: we send 0xED, the keyboard
+ * answers ACK (0xFA), we send the LED bits, it answers ACK again. The
+ * answers arrive as INTERRUPTS, mixed with key codes, and the request
+ * itself comes from inside the interrupt handler (the hub calls us when
+ * Caps Lock is pressed). Waiting there is impossible, so it is a small
+ * state machine instead: each ACK moves it one step. If the keyboard
+ * never answers, a time limit puts it back to "idle" so a lost byte
+ * can't block the LEDs forever.
  */
 #include <stdint.h>
-#include "arch/x86_64/io.h"
-#include "arch/x86_64/cpu.h"
-#include "lib/panic.h"
-#include "arch/x86_64/idt.h"
-#include "arch/x86_64/pic.h"
 #include "drivers/keyboard.h"
+#include "drivers/ps2.h"
+#include "drivers/timer.h"
+#include "input/input.h"
+#include "input/scancode.h"
 #include "sync/spinlock.h"
-#include "sched/wait.h"
-#include "sched/thread.h"
-#include "lib/errno.h"
+#include "lib/kprintf.h"
 
-#define KEYBOARD_DATA_PORT 0x60
+#define CMD_SET_LEDS        0xED
+#define CMD_SET_TYPEMATIC   0xF3
+#define CMD_ENABLE_SCANNING 0xF4
+#define CMD_RESET           0xFF
 
-/* Scancodes of the special keys we care about. */
-#define SC_LEFT_SHIFT   0x2A
-#define SC_RIGHT_SHIFT  0x36
-#define SC_CAPS_LOCK    0x3A
-#define SC_CTRL         0x1D    /* left Ctrl; right Ctrl is 0xE0 0x1D */
-#define SC_C            0x2E
-#define SC_RELEASED     0x80    /* added to a scancode when a key is let go */
+/* Typematic byte: bits 5-6 = delay before repeating (1 = 500 ms),
+ * bits 0-4 = repeat rate (4 = about 20 per second). */
+#define TYPEMATIC_500MS_20HZ 0x24
 
-/*
- * Scancode -> character, without Shift. Index = scancode.
- * 0 means "no character" (e.g. Ctrl, F1, ...).
- */
-static const char keymap_normal[128] = {
-    0,   27,  '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b', /* 0x00-0x0E */
-    '\t','q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n',     /* 0x0F-0x1C */
-    0,   'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`',          /* 0x1D-0x29 */
-    0,   '\\','z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0,             /* 0x2A-0x36 */
-    '*', 0,   ' ',                                                             /* 0x37-0x39 */
-};
+#define LED_SCROLL 0x01
+#define LED_NUM    0x02
+#define LED_CAPS   0x04
 
-/* The same keys with Shift held down. */
-static const char keymap_shift[128] = {
-    0,   27,  '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', '\b',
-    '\t','Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n',
-    0,   'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~',
-    0,   '|', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0,
-    '*', 0,   ' ',
-};
+#define LED_TIMEOUT_MS 250
 
-static int shift_down;
-static int caps_lock;
-static int ctrl_down;
+static struct scancode_decoder decoder;
 
-/* How often Ctrl+C was pressed since boot (see keyboard.h). */
-static volatile uint64_t interrupt_presses;
+enum led_step { LED_IDLE, LED_WAIT_COMMAND_ACK, LED_WAIT_VALUE_ACK };
 
-/*
- * A "ring buffer": a small array used as a queue. The interrupt handler
- * writes at `head`, the shell reads at `tail`. When an index reaches the end
- * it wraps back to 0 - like a ring. If the user types faster than the shell
- * reads, keys wait here.
- *
- * Threads waiting for a key sleep on `key_waiters`; the interrupt handler
- * wakes them. `buffer_lock` protects the buffer AND makes "check if empty,
- * then sleep" one step (see wait.h - the lost wake-up trap).
- */
-#define BUFFER_SIZE 64
-static char buffer[BUFFER_SIZE];
-static unsigned head, tail;
-static struct spinlock buffer_lock = SPINLOCK_INIT("keyboard buffer");
-static struct wait_queue key_waiters = WAIT_QUEUE_INIT(key_waiters, "keyboard");
+static struct spinlock led_lock = SPINLOCK_INIT("keyboard leds");
+static enum led_step led_step;
+static uint8_t  led_wanted;         /* what the LEDs should show          */
+static uint8_t  led_sending;        /* the value in flight                */
+static uint8_t  led_last_byte;      /* for a RESEND request               */
+static uint8_t  led_retries;
+static uint64_t led_started_ms;
 
-/* Called only from the interrupt handler (interrupts are off there). */
-static void buffer_put(char c)
+/* Begin (or restart) the conversation. led_lock held. */
+static void led_begin(void)
 {
-    unsigned next = (head + 1) % BUFFER_SIZE;
-    if (next != tail) {         /* if the buffer is full, drop the key */
-        buffer[head] = c;
-        head = next;
-    }
+    led_step = LED_WAIT_COMMAND_ACK;
+    led_last_byte = CMD_SET_LEDS;
+    led_retries = 0;
+    led_started_ms = timer_uptime_ms();
+    if (!ps2_send_async(PS2_KEYBOARD, CMD_SET_LEDS))
+        led_step = LED_IDLE;            /* controller stuck: try next time */
 }
 
-/* Runs on every key press AND release (IRQ 1). */
-static void keyboard_irq(struct interrupt_frame *frame)
+/* Called by the input hub when a lock key changes. */
+static void keyboard_set_leds(uint32_t modifiers)
 {
-    (void)frame;
-    uint8_t scancode = inb(KEYBOARD_DATA_PORT);
+    uint8_t leds = 0;
+    if (modifiers & MOD_SCROLL_LOCK)
+        leds |= LED_SCROLL;
+    if (modifiers & MOD_NUM_LOCK)
+        leds |= LED_NUM;
+    if (modifiers & MOD_CAPS_LOCK)
+        leds |= LED_CAPS;
 
-    /* 0xE0 starts a two-byte code (arrow keys, right Ctrl, ...).
-     * We keep things simple and ignore those keys. */
-    static int extended;
-    if (scancode == 0xE0) {
-        extended = 1;
-        return;
-    }
-    int released = scancode & SC_RELEASED;
-    uint8_t key = scancode & ~SC_RELEASED;
-    if (extended) {
-        extended = 0;
-        if (key == SC_CTRL)             /* right Ctrl counts too */
-            ctrl_down = !released;
-        return;
-    }
-
-    if (key == SC_CTRL) {
-        ctrl_down = !released;
-        return;
-    }
-
-    /* Shift: remember whether it is held down. */
-    if (key == SC_LEFT_SHIFT || key == SC_RIGHT_SHIFT) {
-        shift_down = !released;
-        return;
-    }
-
-    /* We only care about key PRESSES from here on. */
-    if (released)
-        return;
-
-    if (key == SC_CAPS_LOCK) {
-        caps_lock = !caps_lock;
-        return;
-    }
-
-    /* Ctrl+C: not a character, a request to stop the running program. */
-    if (ctrl_down && key == SC_C) {
-        interrupt_presses++;
-        return;
-    }
-
-    char c = shift_down ? keymap_shift[key] : keymap_normal[key];
-
-    /* Caps Lock only affects letters, and Shift reverses it. */
-    if (caps_lock) {
-        if (c >= 'a' && c <= 'z')
-            c = c - 'a' + 'A';
-        else if (c >= 'A' && c <= 'Z')
-            c = c - 'A' + 'a';
-    }
-
-    if (c != 0) {
-        spin_lock(&buffer_lock);        /* interrupts are already off here */
-        buffer_put(c);
-        wait_queue_wake_one(&key_waiters);
-        spin_unlock(&buffer_lock);
-    }
+    uint64_t flags = spin_lock_irqsave(&led_lock);
+    led_wanted = leds;
+    if (led_step == LED_IDLE)
+        led_begin();
+    /* Otherwise the running conversation notices the new wish at its
+     * end and starts another round. */
+    spin_unlock_irqrestore(&led_lock, flags);
 }
 
-void keyboard_init(void)
+/* Is this byte an answer to our LED conversation? Then consume it. */
+static bool led_answer(uint8_t byte)
 {
-    /* Throw away any old bytes left over from the bootloader. While bit 0
-     * of the status port (0x64) is set, there is a byte waiting. */
-    while (inb(0x64) & 1)
-        inb(KEYBOARD_DATA_PORT);
+    bool consumed = false;
+    spin_lock(&led_lock);               /* interrupts are already off */
+    if (led_step != LED_IDLE &&
+        timer_uptime_ms() - led_started_ms > LED_TIMEOUT_MS)
+        led_step = LED_IDLE;            /* the keyboard forgot us; give up */
 
-    irq_register(1, keyboard_irq);
-    pic_unmask(1);
-}
-
-/*
- * Take up to `max` characters, waiting for at least one. With
- * `interruptible`, a kill request ends the wait: returns -EINTR.
- */
-long keyboard_read(char *out, size_t max, bool interruptible)
-{
-    sched_assert_may_block();
-    if (max == 0)
-        return 0;
-
-    uint64_t flags = spin_lock_irqsave(&buffer_lock);
-    while (head == tail) {
-        int result = interruptible
-            ? wait_queue_wait_interruptible(&key_waiters, &buffer_lock, WAIT_FOREVER)
-            : wait_queue_wait(&key_waiters, &buffer_lock, WAIT_FOREVER);
-        if (result == -EINTR) {
-            spin_unlock_irqrestore(&buffer_lock, flags);
-            return -EINTR;
+    if (led_step != LED_IDLE && byte == PS2_ACK) {
+        consumed = true;
+        if (led_step == LED_WAIT_COMMAND_ACK) {
+            led_sending = led_wanted;
+            led_last_byte = led_sending;
+            led_step = LED_WAIT_VALUE_ACK;
+            if (!ps2_send_async(PS2_KEYBOARD, led_sending))
+                led_step = LED_IDLE;
+        } else {
+            led_step = LED_IDLE;
+            if (led_wanted != led_sending)
+                led_begin();            /* changed again meanwhile */
         }
+    } else if (led_step != LED_IDLE && byte == PS2_RESEND) {
+        consumed = true;
+        if (led_retries++ < 3)
+            ps2_send_async(PS2_KEYBOARD, led_last_byte);
+        else
+            led_step = LED_IDLE;
     }
-    size_t count = 0;
-    while (count < max && head != tail) {
-        out[count++] = buffer[tail];
-        tail = (tail + 1) % BUFFER_SIZE;
-    }
-    spin_unlock_irqrestore(&buffer_lock, flags);
-    return (long)count;
+    spin_unlock(&led_lock);
+    return consumed;
 }
 
-uint64_t keyboard_interrupt_count(void)
+/* Every byte the keyboard sends (interrupt context). */
+static void keyboard_byte(uint8_t byte)
 {
-    return interrupt_presses;
+    if (led_answer(byte))
+        return;
+    if (byte == PS2_ACK || byte == PS2_RESEND)
+        return;                         /* a late answer: not a key */
+
+    struct key_change changes[2];
+    int count = scancode_decode(&decoder, byte, changes);
+    for (int i = 0; i < count; i++)
+        input_report_key(changes[i].key, changes[i].pressed);
 }
 
-char keyboard_getc(void)
+bool keyboard_init(void)
 {
-    char c;
-    keyboard_read(&c, 1, false);
-    return c;
+    if (!ps2_port_exists(PS2_KEYBOARD))
+        return false;
+    ps2_port_enable(PS2_KEYBOARD, true);
+
+    /* Reset: the keyboard answers ACK, runs its self test (up to about
+     * half a second on real hardware) and reports 0xAA. A keyboard that
+     * refuses the reset may still work, so this only gives a warning. */
+    bool confirmed = false;
+    if (ps2_command(PS2_KEYBOARD, CMD_RESET) == 0) {
+        int result = ps2_receive(PS2_KEYBOARD, 1000);
+        confirmed = result == PS2_SELF_TEST_PASSED;
+        if (!confirmed)
+            kprintf("[warn] Keyboard: self test result %d\n", result);
+    }
+    if (!confirmed && ps2_command(PS2_KEYBOARD, CMD_ENABLE_SCANNING) == 0)
+        confirmed = true;               /* it answers, so it is there */
+    if (!confirmed) {
+        ps2_port_enable(PS2_KEYBOARD, false);
+        kprintf("[warn] Keyboard: no answer on the PS/2 port\n");
+        return false;
+    }
+
+    /* Nice to have; failures don't matter. */
+    ps2_command_arg(PS2_KEYBOARD, CMD_SET_TYPEMATIC, TYPEMATIC_500MS_20HZ);
+    ps2_command_arg(PS2_KEYBOARD, CMD_SET_LEDS, 0);
+    ps2_command(PS2_KEYBOARD, CMD_ENABLE_SCANNING);
+
+    ps2_port_enable(PS2_KEYBOARD, false);  /* ps2_start turns it back on */
+    scancode_decoder_reset(&decoder);
+    ps2_set_handler(PS2_KEYBOARD, keyboard_byte);
+    input_set_led_handler(keyboard_set_leds);
+    input_devices_add(INPUT_DEVICE_KEYBOARD);
+    return true;
 }

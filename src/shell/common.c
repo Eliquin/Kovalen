@@ -3,7 +3,8 @@
  */
 #include "shell/common.h"
 #include "fs/vfs.h"
-#include "drivers/keyboard.h"
+#include "input/tty.h"
+#include "lib/line_edit.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -62,36 +63,34 @@ int shell_path(const char *typed, char *out)
     return vfs_join(cwd, typed, out);
 }
 
+/* The shell's history: Up and Down bring back earlier commands. */
+static struct line_history history;
+
+static void echo(const char *text, size_t length, void *context)
+{
+    (void)context;
+    console_write(text, length);
+}
+
 void shell_read_line(char *line, size_t capacity)
 {
-    size_t length = 0;
+    static const struct line_edit_io io = { .write = echo, .context = NULL };
+    struct line_editor editor;
+    line_edit_start(&editor, line, capacity, &history, &io);
     for (;;) {
-        char c = keyboard_getc();
-        if (c == '\n') {
-            kprintf("\n");
-            line[length] = '\0';
+        enum line_edit_result result = line_edit_feed(&editor, tty_getc());
+        if (result == LINE_EDIT_DONE)
             return;
-        }
-        if (c == '\b') {
-            if (length > 0) {               /* don't delete past the prompt */
-                length--;
-                kprintf("\b");
-            }
-            continue;
-        }
-        if ((unsigned char)c >= ' ' && length + 1 < capacity) {
-            line[length++] = c;
-            kprintf("%c", c);
-        }
+        /* Ctrl+D on an empty line means nothing to the shell: keep going. */
     }
 }
 
 uint64_t shell_break_mark(void)
 {
-    return keyboard_interrupt_count();
+    return tty_interrupt_count();
 }
 
 bool shell_break_pressed(uint64_t mark)
 {
-    return keyboard_interrupt_count() != mark;
+    return tty_interrupt_count() != mark;
 }

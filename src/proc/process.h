@@ -183,6 +183,8 @@ void process_return_to_user_check(void);
 void process_set_foreground(int64_t pid);
 /* Wait until `p` may read the console: 0, or -EINTR if it is killed. */
 int  process_wait_for_foreground(struct process *p);
+/* Is `p` (or an ancestor) in the foreground right now? */
+bool process_in_foreground(struct process *p);
 
 /* --- memory (process_memory.c) --- */
 

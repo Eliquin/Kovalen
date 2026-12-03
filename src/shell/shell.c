@@ -9,7 +9,6 @@
 #include "shell/shell.h"
 #include "kernel.h"
 #include "lib/panic.h"
-#include "drivers/keyboard.h"
 #include "lib/kprintf.h"
 #include "drivers/screen.h"
 #include "lib/string.h"
@@ -23,6 +22,7 @@
 #include "sync/mutex.h"
 #include "shell/jobs.h"
 #include "shell/files.h"
+#include "shell/input_cmds.h"
 #include "shell/common.h"
 #include "proc/process.h"
 
@@ -265,6 +265,8 @@ static const struct command commands[] = {
     { "umount",   cmd_umount,   "unmount a volume: 'umount /disk'" },
     { "format",   cmd_format,   "erase a disk and make it FAT32: 'format sata1 [LABEL]'" },
     { "fsck",     cmd_fsck,     "check a FAT32 volume: 'fsck [/disk] [repair]'" },
+    { "keymap",   cmd_keymap,   "keyboard layout: 'keymap' lists them, 'keymap de' switches" },
+    { "input",    cmd_input,    "show the keyboard and mouse: devices, pointer, locks" },
     { "crash",    cmd_crash,    "crash on purpose: divide|pagefault|stack|overflow|mutex|assert" },
     { "reboot",   cmd_reboot,   "save everything and restart the computer" },
     { "shutdown", cmd_shutdown, "save everything and switch the computer off" },

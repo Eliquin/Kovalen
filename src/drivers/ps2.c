@@ -1,0 +1,393 @@
+/*
+ * ps2.c - the PS/2 controller ("8042").
+ *
+ * THE HARDWARE
+ * Since the IBM PC/AT (1984), keyboards and mice have been attached to a
+ * small controller chip, the Intel 8042 or something pretending to be one.
+ * VMware and QEMU emulate it, and on real PCs the firmware fakes it for
+ * USB keyboards. The CPU talks to it through two I/O ports:
+ *
+ *   0x60  data      read: a byte from a device (or a controller answer)
+ *                   write: a byte for a device (or a command's argument)
+ *   0x64  status    read: bit 0 = a byte waits in 0x60 for us
+ *                         bit 1 = the controller is still busy with the
+ *                                 last byte we wrote; don't write yet
+ *                         bit 5 = the waiting byte came from the mouse
+ *         command   write: a command for the CONTROLLER itself
+ *
+ * The controller has a "configuration byte" (commands 0x20 read, 0x60
+ * write) with, among others:
+ *   bit 0  raise IRQ 1 when the keyboard sent a byte
+ *   bit 1  raise IRQ 12 when the mouse sent a byte
+ *   bit 4  keyboard clock OFF          bit 5  mouse clock OFF
+ *   bit 6  translate the keyboard's scancode set 2 to set 1
+ *
+ * Writing to the MOUSE takes two steps: command 0xD4 ("the next data
+ * byte is for port 2"), then the byte.
+ *
+ * ROBUSTNESS
+ * Every wait has a time limit: a missing or broken device must never hang
+ * the boot. A port that fails its test is treated as absent. And there is
+ * a nasty trap: if a byte arrives while the interrupts are still off, it
+ * sits in the controller, which then sends NOTHING more (it only has room
+ * for one byte). ps2_start() therefore checks for such a byte after
+ * enabling the interrupts and hands it over itself.
+ */
+#include "drivers/ps2.h"
+#include "drivers/timer.h"
+#include "arch/x86_64/io.h"
+#include "arch/x86_64/cpu.h"
+#include "arch/x86_64/idt.h"
+#include "arch/x86_64/pic.h"
+#include "sync/spinlock.h"
+#include "lib/kprintf.h"
+#include "lib/errno.h"
+
+#define DATA_PORT    0x60
+#define STATUS_PORT  0x64
+#define COMMAND_PORT 0x64
+
+#define STATUS_OUTPUT_FULL 0x01
+#define STATUS_INPUT_FULL  0x02
+#define STATUS_AUX_DATA    0x20
+
+#define CMD_READ_CONFIG    0x20
+#define CMD_WRITE_CONFIG   0x60
+#define CMD_DISABLE_PORT2  0xA7
+#define CMD_ENABLE_PORT2   0xA8
+#define CMD_TEST_PORT2     0xA9
+#define CMD_SELF_TEST      0xAA
+#define CMD_TEST_PORT1     0xAB
+#define CMD_DISABLE_PORT1  0xAD
+#define CMD_ENABLE_PORT1   0xAE
+#define CMD_WRITE_PORT2    0xD4
+
+#define CONFIG_IRQ1        0x01
+#define CONFIG_IRQ12       0x02
+#define CONFIG_CLOCK1_OFF  0x10
+#define CONFIG_CLOCK2_OFF  0x20
+#define CONFIG_TRANSLATE   0x40
+
+#define SELF_TEST_OK       0x55
+#define PORT_TEST_OK       0x00
+
+/* How long the controller gets for one byte. Generous: emulators can be
+ * slow while the host is busy. */
+#define CONTROLLER_TIMEOUT_MS 50
+/* For interrupt handlers we can't watch the clock; count status reads
+ * instead (each takes about a microsecond on real hardware). */
+#define ASYNC_SPIN_LIMIT      100000
+
+static bool controller_ok;
+static bool port_present[3];
+static bool port_on[3];
+static void (*handlers[3])(uint8_t byte);
+
+/* Serialises everything that writes to the controller, including the
+ * keyboard's LED updates from its interrupt handler. */
+static struct spinlock ps2_lock = SPINLOCK_INIT("ps2");
+
+/* ----------------------------------------------------- low level -- */
+
+static bool wait_input_empty(void)
+{
+    uint64_t deadline = timer_uptime_ms() + CONTROLLER_TIMEOUT_MS;
+    for (uint32_t spins = 0;; spins++) {
+        if ((inb(STATUS_PORT) & STATUS_INPUT_FULL) == 0)
+            return true;
+        /* Before the timer runs, or with interrupts off, the clock
+         * doesn't move; the spin count still ends the wait. */
+        if (timer_uptime_ms() > deadline || spins > ASYNC_SPIN_LIMIT * 10)
+            return false;
+        cpu_relax();
+    }
+}
+
+static bool wait_output_full(uint32_t timeout_ms)
+{
+    uint64_t deadline = timer_uptime_ms() + timeout_ms;
+    for (;;) {
+        if (inb(STATUS_PORT) & STATUS_OUTPUT_FULL)
+            return true;
+        if (timer_uptime_ms() > deadline)
+            return false;
+        cpu_relax();
+    }
+}
+
+static bool controller_command(uint8_t command)
+{
+    if (!wait_input_empty())
+        return false;
+    outb(COMMAND_PORT, command);
+    return true;
+}
+
+static bool controller_write_data(uint8_t value)
+{
+    if (!wait_input_empty())
+        return false;
+    outb(DATA_PORT, value);
+    return true;
+}
+
+/* A controller command that answers with a byte: the byte or -1. */
+static int controller_query(uint8_t command)
+{
+    if (!controller_command(command))
+        return -1;
+    if (!wait_output_full(CONTROLLER_TIMEOUT_MS))
+        return -1;
+    return inb(DATA_PORT);
+}
+
+static void drain_output(void)
+{
+    for (int i = 0; i < 64 && (inb(STATUS_PORT) & STATUS_OUTPUT_FULL); i++)
+        (void)inb(DATA_PORT);
+}
+
+static int read_config(void)
+{
+    return controller_query(CMD_READ_CONFIG);
+}
+
+static bool write_config(uint8_t config)
+{
+    return controller_command(CMD_WRITE_CONFIG) && controller_write_data(config);
+}
+
+/* --------------------------------------------------------- setup -- */
+
+bool ps2_init(void)
+{
+    /* With no controller, the ports read as all ones ("floating bus"). */
+    if (inb(STATUS_PORT) == 0xFF) {
+        kprintf("[info] PS/2: no controller\n");
+        return false;
+    }
+
+    /* 1. Silence both devices and throw away anything already waiting. */
+    controller_command(CMD_DISABLE_PORT1);
+    controller_command(CMD_DISABLE_PORT2);
+    drain_output();
+
+    /* 2. No interrupts while we set things up; keep translation on (our
+     *    scancode decoder speaks set 1). */
+    int config = read_config();
+    if (config < 0) {
+        kprintf("[warn] PS/2: the controller does not answer\n");
+        return false;
+    }
+    config &= ~(CONFIG_IRQ1 | CONFIG_IRQ12);
+    config |= CONFIG_TRANSLATE;
+    bool maybe_two_ports = (config & CONFIG_CLOCK2_OFF) != 0;
+    write_config((uint8_t)config);
+
+    /* 3. The controller's self test. Some controllers reset their
+     *    configuration while testing, so write it again afterwards. */
+    if (controller_query(CMD_SELF_TEST) != SELF_TEST_OK) {
+        kprintf("[warn] PS/2: controller self test failed\n");
+        return false;
+    }
+    write_config((uint8_t)config);
+
+    /* 4. Is there a second (mouse) port? Enabling it must clear the
+     *    "mouse clock off" bit. */
+    bool two_ports = false;
+    if (maybe_two_ports) {
+        controller_command(CMD_ENABLE_PORT2);
+        int check = read_config();
+        two_ports = check >= 0 && (check & CONFIG_CLOCK2_OFF) == 0;
+        controller_command(CMD_DISABLE_PORT2);
+        drain_output();
+    }
+
+    /* 5. Test the ports' wiring. */
+    port_present[PS2_KEYBOARD] = controller_query(CMD_TEST_PORT1) == PORT_TEST_OK;
+    if (two_ports)
+        port_present[PS2_MOUSE] = controller_query(CMD_TEST_PORT2) == PORT_TEST_OK;
+    drain_output();
+
+    controller_ok = port_present[PS2_KEYBOARD] || port_present[PS2_MOUSE];
+    if (!controller_ok)
+        kprintf("[warn] PS/2: neither port works\n");
+    return controller_ok;
+}
+
+bool ps2_port_exists(int port)
+{
+    return controller_ok && (port == PS2_KEYBOARD || port == PS2_MOUSE) &&
+           port_present[port];
+}
+
+void ps2_port_enable(int port, bool on)
+{
+    if (!ps2_port_exists(port))
+        return;
+    uint64_t flags = spin_lock_irqsave(&ps2_lock);
+    if (port == PS2_KEYBOARD)
+        controller_command(on ? CMD_ENABLE_PORT1 : CMD_DISABLE_PORT1);
+    else
+        controller_command(on ? CMD_ENABLE_PORT2 : CMD_DISABLE_PORT2);
+    port_on[port] = on;
+    spin_unlock_irqrestore(&ps2_lock, flags);
+}
+
+/* ------------------------------------------------------- polling -- */
+
+static bool send_locked(int port, uint8_t byte)
+{
+    if (port == PS2_MOUSE && !controller_command(CMD_WRITE_PORT2))
+        return false;
+    return controller_write_data(byte);
+}
+
+int ps2_send(int port, uint8_t byte)
+{
+    if (!ps2_port_exists(port))
+        return -ENODEV;
+    uint64_t flags = spin_lock_irqsave(&ps2_lock);
+    bool ok = send_locked(port, byte);
+    spin_unlock_irqrestore(&ps2_lock, flags);
+    return ok ? 0 : -ETIMEDOUT;
+}
+
+int ps2_receive(int port, uint32_t timeout_ms)
+{
+    uint64_t deadline = timer_uptime_ms() + timeout_ms;
+    for (;;) {
+        uint8_t status = inb(STATUS_PORT);
+        if (status & STATUS_OUTPUT_FULL) {
+            uint8_t byte = inb(DATA_PORT);
+            /* With both ports on, a byte from the other device (a key
+             * pressed while the mouse starts up) is not our answer.
+             * Bit 5 tells them apart. */
+            bool from_mouse = (status & STATUS_AUX_DATA) != 0;
+            bool both_on = port_on[PS2_KEYBOARD] && port_on[PS2_MOUSE];
+            if (!both_on || from_mouse == (port == PS2_MOUSE))
+                return byte;
+            continue;
+        }
+        if (timer_uptime_ms() > deadline)
+            return -ETIMEDOUT;
+        cpu_relax();
+    }
+}
+
+int ps2_command(int port, uint8_t byte)
+{
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int err = ps2_send(port, byte);
+        if (err < 0)
+            return err;
+        /* Some devices take a while (a mouse reset answers only after
+         * its self test); the caller then waits for the rest. */
+        for (;;) {
+            int reply = ps2_receive(port, 250);
+            if (reply < 0)
+                return reply;
+            if (reply == PS2_ACK)
+                return 0;
+            if (reply == PS2_RESEND)
+                break;                  /* try again */
+            /* Anything else: a stray byte (e.g. a movement report from
+             * a mouse that is still streaming); keep waiting. */
+        }
+    }
+    return -EIO;
+}
+
+int ps2_command_arg(int port, uint8_t byte, uint8_t argument)
+{
+    int err = ps2_command(port, byte);
+    return err < 0 ? err : ps2_command(port, argument);
+}
+
+/* ---------------------------------------------------- interrupts -- */
+
+static void dispatch(int port, uint8_t byte)
+{
+    if (handlers[port] != NULL)
+        handlers[port](byte);
+}
+
+static void irq1(struct interrupt_frame *frame)
+{
+    (void)frame;
+    if (inb(STATUS_PORT) & STATUS_OUTPUT_FULL)
+        dispatch(PS2_KEYBOARD, inb(DATA_PORT));
+}
+
+static void irq12(struct interrupt_frame *frame)
+{
+    (void)frame;
+    if (inb(STATUS_PORT) & STATUS_OUTPUT_FULL)
+        dispatch(PS2_MOUSE, inb(DATA_PORT));
+}
+
+void ps2_set_handler(int port, void (*handler)(uint8_t byte))
+{
+    if (port == PS2_KEYBOARD || port == PS2_MOUSE)
+        handlers[port] = handler;
+}
+
+void ps2_start(void)
+{
+    if (!controller_ok)
+        return;
+    bool keyboard = handlers[PS2_KEYBOARD] != NULL && port_present[PS2_KEYBOARD];
+    bool mouse = handlers[PS2_MOUSE] != NULL && port_present[PS2_MOUSE];
+
+    if (keyboard)
+        irq_register(1, irq1);
+    if (mouse)
+        irq_register(12, irq12);
+
+    uint64_t flags = irq_save();
+    spin_lock(&ps2_lock);
+    /* Read-modify-write the configuration with both devices silent, so
+     * that no device byte can be mistaken for the controller's answer. */
+    controller_command(CMD_DISABLE_PORT1);
+    controller_command(CMD_DISABLE_PORT2);
+    int config = read_config();
+    if (config >= 0) {
+        if (keyboard)
+            config = (config | CONFIG_IRQ1) & ~CONFIG_CLOCK1_OFF;
+        if (mouse)
+            config = (config | CONFIG_IRQ12) & ~CONFIG_CLOCK2_OFF;
+        write_config((uint8_t)config);
+    }
+    if (keyboard)
+        controller_command(CMD_ENABLE_PORT1);
+    if (mouse)
+        controller_command(CMD_ENABLE_PORT2);
+    port_on[PS2_KEYBOARD] = keyboard;
+    port_on[PS2_MOUSE] = mouse;
+
+    /* The trap described at the top: a byte that arrived in between.
+     * Hand it over after dropping the lock (the handler may send), but
+     * still with interrupts off, as a real interrupt would. */
+    uint8_t status = inb(STATUS_PORT);
+    spin_unlock(&ps2_lock);
+    if (status & STATUS_OUTPUT_FULL) {
+        uint8_t byte = inb(DATA_PORT);
+        dispatch((status & STATUS_AUX_DATA) ? PS2_MOUSE : PS2_KEYBOARD, byte);
+    }
+    irq_restore(flags);
+
+    if (keyboard)
+        pic_unmask(1);
+    if (mouse)
+        pic_unmask(12);
+}
+
+bool ps2_send_async(int port, uint8_t byte)
+{
+    if (!ps2_port_exists(port))
+        return false;
+    uint64_t flags = spin_lock_irqsave(&ps2_lock);
+    bool ok = send_locked(port, byte);
+    spin_unlock_irqrestore(&ps2_lock, flags);
+    return ok;
+}

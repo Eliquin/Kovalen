@@ -25,6 +25,7 @@
 
 #include <stdarg.h>
 #include <stddef.h>
+#include <stdint.h>
 #include "lib/format.h"
 
 
@@ -33,6 +34,10 @@ void kputc(char c);
 /* Write raw text (may contain any bytes) as one piece. */
 void console_write(const char *text, size_t length);
 void kprintf(const char *format, ...) KPRINTF_FORMAT(1, 2);
+
+/* The mouse pointer moved to pixel (x, y): draw it there as soon as the
+ * console is free. Safe in interrupt handlers. */
+void console_pointer_moved(int64_t x, int64_t y);
 void kvprintf(const char *format, va_list args);
 
 /*

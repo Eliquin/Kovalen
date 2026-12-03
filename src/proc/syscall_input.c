@@ -1,0 +1,125 @@
+/*
+ * syscall_input.c - keyboard and mouse events for programs.
+ *
+ * A program that wants raw input - a game, and in Stage 8 the window
+ * manager - opens it with SYS_INPUT_OPEN. The handle is a kernel object
+ * wrapping an input client (input/input.h) that has GRABBED the input:
+ * from then on every key press and release and every mouse movement goes
+ * to this program alone, the console gets nothing.
+ *
+ * WHO MAY
+ * Only the foreground program, the one the user is looking at: a program
+ * running in the background must not be able to steal - or spy on - the
+ * keyboard. And only one at a time (-EBUSY).
+ *
+ * GIVING IT BACK
+ * The grab ends when the handle is closed, which also happens when the
+ * program exits or crashes. If a program hangs while holding it, the user
+ * presses Ctrl+Alt+Backspace; the program's reads then fail with -EPIPE.
+ */
+#include "proc/syscall_input.h"
+#include "proc/process.h"
+#include "proc/object.h"
+#include "proc/uaccess.h"
+#include "abi/syscall.h"
+#include "input/input.h"
+#include "drivers/timer.h"
+#include "sched/wait.h"
+#include "mm/kheap.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+
+/* Events moved per system call, through a buffer on the kernel stack. */
+#define READ_CHUNK 16
+
+struct input_handle {
+    struct kobject      object;         /* first: see proc/object.h */
+    struct input_client client;
+    char                name[PROGRAM_NAME_MAX];
+};
+
+static void input_handle_destroy(struct kobject *object)
+{
+    struct input_handle *handle = (struct input_handle *)object;
+    input_release(&handle->client);     /* in case it still holds it */
+    kfree(handle);
+}
+
+/* The program closed its handle (or exited): give the input back now,
+ * not only when the last reference goes - a thread blocked in a read
+ * holds one, and must be woken up. */
+static void input_handle_closed(struct kobject *object, uint32_t rights)
+{
+    (void)rights;
+    input_release(&((struct input_handle *)object)->client);
+}
+
+static const struct kobject_ops input_handle_ops = {
+    .destroy = input_handle_destroy,
+    .handle_closed = input_handle_closed,
+};
+
+INPUT_SYSCALL(sys_input_open)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    if (a1 != 0)
+        return -EINVAL;                 /* no flags defined yet */
+    struct process *self = process_current();
+    if (!process_in_foreground(self))
+        return -EPERM;
+
+    struct input_handle *handle = kzalloc(sizeof *handle);
+    if (handle == NULL)
+        return -ENOMEM;
+    kobject_init(&handle->object, KOBJECT_INPUT, &input_handle_ops);
+    strlcpy(handle->name, self->name, sizeof handle->name);
+    input_client_init(&handle->client, handle->name);
+
+    int err = input_grab(&handle->client);
+    int result = err;
+    if (err == 0) {
+        result = handle_install(&self->handles, &handle->object, RIGHT_READ);
+        if (result < 0)
+            input_release(&handle->client);
+    }
+    kobject_put(&handle->object);       /* the handle has its own reference */
+    return result;
+}
+
+INPUT_SYSCALL(sys_input_read)
+{
+    (void)a5;
+    size_t max = (size_t)a3;
+    if (max == 0)
+        return 0;
+    if (a3 > (1u << 20) || !user_range_ok(a2, max * sizeof(struct input_event)))
+        return -EFAULT;
+    if (max > READ_CHUNK)
+        max = READ_CHUNK;
+
+    struct kobject *object;
+    int err = handle_get(&process_current()->handles, (int)a1, KOBJECT_INPUT,
+                         RIGHT_READ, &object, NULL);
+    if (err < 0)
+        return err;
+    struct input_handle *handle = (struct input_handle *)object;
+
+    uint64_t deadline = a4 == 0 ? 0
+                      : a4 == TIMEOUT_FOREVER ? WAIT_FOREVER
+                      : timer_deadline_ms(a4);
+    struct input_event events[READ_CHUNK];
+    long count = input_read(&handle->client, events, max, deadline, true);
+    if (count > 0 &&
+        copy_to_user((void *)a2, events, (size_t)count * sizeof events[0]) < 0)
+        count = -EFAULT;
+    kobject_put(object);
+    return count;
+}
+
+INPUT_SYSCALL(sys_input_state)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    struct input_state state;
+    input_get_state(&state);
+    return copy_to_user((void *)a1, &state, sizeof state);
+}

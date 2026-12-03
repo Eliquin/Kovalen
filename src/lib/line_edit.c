@@ -1,0 +1,410 @@
+/*
+ * line_edit.c - editing a line of input, like a terminal shell does.
+ *
+ * Keys (as the console sends them, see input/tty.c):
+ *
+ *   Left / Right, Ctrl+B / Ctrl+F     move by one character
+ *   Home / End, Ctrl+A / Ctrl+E       to the start / end of the line
+ *   Backspace                         delete the character before the cursor
+ *   Delete                            delete the character under the cursor
+ *   Up / Down, Ctrl+P / Ctrl+N        older / newer lines from the history
+ *   Ctrl+U                            delete the whole line
+ *   Ctrl+K                            delete from the cursor to the end
+ *   Ctrl+W                            delete the word before the cursor
+ *   Ctrl+D                            on an empty line: "end of input"
+ *   Enter                             done
+ *
+ * HOW THE SCREEN IS KEPT IN STEP
+ * The editor never redraws the whole screen. It knows where the terminal's
+ * cursor is (at `cursor` in the line) and changes only what must change:
+ * to insert 'x' in the middle it prints 'x' plus the rest of the line, then
+ * moves the cursor back over that rest (ESC [ n D). Moving right reprints
+ * the characters passed over (which also works where the line wraps).
+ *
+ * The line is UTF-8. Every character is one screen cell wide, but may be
+ * 1-4 bytes, so counts of "cells" and "bytes" differ; the helpers below
+ * step over whole characters. Bytes of a character arriving one at a time
+ * are collected first, and inserted together.
+ */
+#include "lib/line_edit.h"
+#include "lib/string.h"
+#include "lib/format.h"
+
+/* ------------------------------------------------------------- utf-8 -- */
+
+static bool is_continuation(char c)
+{
+    return ((unsigned char)c & 0xC0) == 0x80;
+}
+
+/* Characters (screen cells) in buffer[from, to). */
+static size_t cells(const struct line_editor *e, size_t from, size_t to)
+{
+    size_t n = 0;
+    for (size_t i = from; i < to; i++)
+        if (!is_continuation(e->buffer[i]))
+            n++;
+    return n;
+}
+
+static size_t previous_char(const struct line_editor *e, size_t at)
+{
+    if (at == 0)
+        return 0;
+    at--;
+    while (at > 0 && is_continuation(e->buffer[at]))
+        at--;
+    return at;
+}
+
+static size_t next_char(const struct line_editor *e, size_t at)
+{
+    if (at >= e->length)
+        return e->length;
+    at++;
+    while (at < e->length && is_continuation(e->buffer[at]))
+        at++;
+    return at;
+}
+
+/* ------------------------------------------------------------ output -- */
+
+static void out(struct line_editor *e, const char *text, size_t length)
+{
+    if (length > 0)
+        e->io->write(text, length, e->io->context);
+}
+
+static void out_spaces(struct line_editor *e, size_t count)
+{
+    static const char spaces[] = "                                ";
+    while (count > 0) {
+        size_t piece = count < sizeof spaces - 1 ? count : sizeof spaces - 1;
+        out(e, spaces, piece);
+        count -= piece;
+    }
+}
+
+static void move_left(struct line_editor *e, size_t count)
+{
+    if (count == 0)
+        return;
+    char sequence[24];
+    size_t n = ksnprintf(sequence, sizeof sequence, "\x1b[%zuD", count);
+    out(e, sequence, n);
+}
+
+/* Print the line from the cursor to the end, then `erase` blanks (to wipe
+ * characters that were removed), and go back to the cursor. */
+static void redraw_tail(struct line_editor *e, size_t erase)
+{
+    out(e, e->buffer + e->cursor, e->length - e->cursor);
+    out_spaces(e, erase);
+    move_left(e, cells(e, e->cursor, e->length) + erase);
+}
+
+/* --------------------------------------------------------- editing -- */
+
+static void insert(struct line_editor *e, const char *bytes, size_t count)
+{
+    if (e->length + count + 1 > e->capacity)
+        return;                         /* line full: ignore the key */
+    memmove(e->buffer + e->cursor + count, e->buffer + e->cursor,
+            e->length - e->cursor);
+    memcpy(e->buffer + e->cursor, bytes, count);
+    e->length += count;
+    e->buffer[e->length] = '\0';
+    out(e, bytes, count);
+    e->cursor += count;
+    redraw_tail(e, 0);
+}
+
+/* Remove buffer[from, to). The caller has already put the screen's
+ * cursor at `from`. */
+static void remove_range(struct line_editor *e, size_t from, size_t to)
+{
+    size_t removed_cells = cells(e, from, to);
+    memmove(e->buffer + from, e->buffer + to, e->length - to);
+    e->length -= to - from;
+    e->buffer[e->length] = '\0';
+    e->cursor = from;
+    redraw_tail(e, removed_cells);
+}
+
+static void go_home(struct line_editor *e)
+{
+    move_left(e, cells(e, 0, e->cursor));
+    e->cursor = 0;
+}
+
+static void go_end(struct line_editor *e)
+{
+    out(e, e->buffer + e->cursor, e->length - e->cursor);
+    e->cursor = e->length;
+}
+
+/* Show `text` instead of the current line (history browsing, Ctrl+U). */
+static void replace_line(struct line_editor *e, const char *text)
+{
+    size_t old_cells = cells(e, 0, e->length);
+    go_home(e);
+    size_t length = strlen(text);
+    if (length + 1 > e->capacity)
+        length = 0;                     /* can't happen with equal sizes */
+    memcpy(e->buffer, text, length);
+    e->buffer[length] = '\0';
+    e->length = length;
+    out(e, e->buffer, length);
+    e->cursor = length;
+    size_t new_cells = cells(e, 0, length);
+    if (old_cells > new_cells) {
+        out_spaces(e, old_cells - new_cells);
+        move_left(e, old_cells - new_cells);
+    }
+}
+
+/* ---------------------------------------------------------- history -- */
+
+static const char *history_entry(const struct line_history *h, unsigned back)
+{
+    return h->lines[(h->newest + LINE_HISTORY_MAX - back) % LINE_HISTORY_MAX];
+}
+
+void line_history_add(struct line_history *h, const char *line)
+{
+    size_t length = strlen(line);
+    if (length == 0 || length >= LINE_HISTORY_WIDTH)
+        return;                         /* nothing to keep / too long */
+    if (h->count > 0 && strcmp(history_entry(h, 0), line) == 0)
+        return;                         /* same as the last one */
+    h->newest = (h->newest + 1) % LINE_HISTORY_MAX;
+    strlcpy(h->lines[h->newest], line, LINE_HISTORY_WIDTH);
+    if (h->count < LINE_HISTORY_MAX)
+        h->count++;
+}
+
+static void history_older(struct line_editor *e)
+{
+    struct line_history *h = e->history;
+    if (h == NULL || h->count == 0)
+        return;
+    if (e->browsing < 0) {
+        if (e->length >= LINE_HISTORY_WIDTH)
+            return;                     /* can't save the draft */
+        strlcpy(h->draft, e->buffer, LINE_HISTORY_WIDTH);
+        e->browsing = 0;
+    } else if ((unsigned)e->browsing + 1 < h->count) {
+        e->browsing++;
+    } else {
+        return;                         /* already at the oldest */
+    }
+    replace_line(e, history_entry(h, (unsigned)e->browsing));
+}
+
+static void history_newer(struct line_editor *e)
+{
+    struct line_history *h = e->history;
+    if (h == NULL || e->browsing < 0)
+        return;
+    if (e->browsing == 0) {
+        e->browsing = -1;
+        replace_line(e, h->draft);
+    } else {
+        e->browsing--;
+        replace_line(e, history_entry(h, (unsigned)e->browsing));
+    }
+}
+
+/* ------------------------------------------------------------- keys -- */
+
+enum action {
+    ACT_NONE, ACT_LEFT, ACT_RIGHT, ACT_HOME, ACT_END, ACT_UP, ACT_DOWN,
+    ACT_DELETE,
+};
+
+static void perform(struct line_editor *e, enum action action)
+{
+    switch (action) {
+    case ACT_LEFT:
+        if (e->cursor > 0) {
+            e->cursor = previous_char(e, e->cursor);
+            move_left(e, 1);
+        }
+        break;
+    case ACT_RIGHT:
+        if (e->cursor < e->length) {
+            size_t next = next_char(e, e->cursor);
+            out(e, e->buffer + e->cursor, next - e->cursor);
+            e->cursor = next;
+        }
+        break;
+    case ACT_HOME:   go_home(e);       break;
+    case ACT_END:    go_end(e);        break;
+    case ACT_UP:     history_older(e); break;
+    case ACT_DOWN:   history_newer(e); break;
+    case ACT_DELETE:
+        if (e->cursor < e->length)
+            remove_range(e, e->cursor, next_char(e, e->cursor));
+        break;
+    case ACT_NONE:
+        break;
+    }
+}
+
+/* The end of an escape sequence: which key was it? */
+static enum action escape_action(int kind, unsigned number, char final)
+{
+    if (kind == 2 && final == '~') {
+        switch (number) {
+        case 1: case 7: return ACT_HOME;
+        case 4: case 8: return ACT_END;
+        case 3:         return ACT_DELETE;
+        default:        return ACT_NONE;
+        }
+    }
+    switch (final) {
+    case 'A': return ACT_UP;
+    case 'B': return ACT_DOWN;
+    case 'C': return ACT_RIGHT;
+    case 'D': return ACT_LEFT;
+    case 'H': return ACT_HOME;
+    case 'F': return ACT_END;
+    default:  return ACT_NONE;
+    }
+}
+
+void line_edit_start(struct line_editor *e, char *buffer, size_t capacity,
+                     struct line_history *history, const struct line_edit_io *io)
+{
+    memset(e, 0, sizeof *e);
+    e->buffer = buffer;
+    e->capacity = capacity;
+    e->history = history;
+    e->io = io;
+    e->browsing = -1;
+    if (capacity > 0)
+        buffer[0] = '\0';
+}
+
+enum line_edit_result line_edit_feed(struct line_editor *e, char byte)
+{
+    unsigned char c = (unsigned char)byte;
+    if (e->capacity == 0)
+        return LINE_EDIT_DONE;
+
+    /* Inside an escape sequence. */
+    if (e->escape == 1) {
+        if (c == '[') {
+            e->escape = 2;
+            e->escape_number = 0;
+        } else if (c == 'O') {
+            e->escape = 3;
+        } else {
+            e->escape = 0;              /* Alt+key or a lone Esc: ignored */
+        }
+        return LINE_EDIT_CONTINUE;
+    }
+    if (e->escape >= 2) {
+        if (e->escape == 2 && c >= '0' && c <= '9') {
+            if (e->escape_number < 1000)
+                e->escape_number = e->escape_number * 10 + (c - '0');
+            return LINE_EDIT_CONTINUE;
+        }
+        if (e->escape == 2 && c == ';') {
+            e->escape_number = 0;       /* modifiers (Ctrl+arrow): ignored */
+            return LINE_EDIT_CONTINUE;
+        }
+        int kind = e->escape;
+        e->escape = 0;
+        if (c >= 0x40 && c <= 0x7E)
+            perform(e, escape_action(kind, e->escape_number, (char)c));
+        return LINE_EDIT_CONTINUE;
+    }
+
+    /* A multi-byte UTF-8 character arriving. */
+    if (e->pending_needed > 0) {
+        if (is_continuation((char)c)) {
+            e->pending[e->pending_length++] = (char)c;
+            if (e->pending_length == e->pending_needed) {
+                e->pending_needed = 0;
+                insert(e, e->pending, e->pending_length);
+            }
+            return LINE_EDIT_CONTINUE;
+        }
+        e->pending_needed = 0;          /* broken: drop it, go on */
+    }
+    if (c >= 0x80) {
+        unsigned needed = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3
+                        : (c & 0xF8) == 0xF0 ? 4 : 0;
+        if (needed != 0) {
+            e->pending[0] = (char)c;
+            e->pending_length = 1;
+            e->pending_needed = needed;
+        }
+        return LINE_EDIT_CONTINUE;      /* (a stray byte is dropped) */
+    }
+
+    switch (c) {
+    case '\n':
+    case '\r':
+        go_end(e);
+        out(e, "\n", 1);
+        e->buffer[e->length] = '\0';
+        if (e->history != NULL)
+            line_history_add(e->history, e->buffer);
+        return LINE_EDIT_DONE;
+    case 0x1B:
+        e->escape = 1;
+        break;
+    case '\b':
+    case 0x7F:
+        if (e->cursor > 0) {
+            size_t start = previous_char(e, e->cursor);
+            move_left(e, 1);
+            remove_range(e, start, e->cursor);
+        }
+        break;
+    case 0x01: perform(e, ACT_HOME);  break;    /* Ctrl+A */
+    case 0x02: perform(e, ACT_LEFT);  break;    /* Ctrl+B */
+    case 0x05: perform(e, ACT_END);   break;    /* Ctrl+E */
+    case 0x06: perform(e, ACT_RIGHT); break;    /* Ctrl+F */
+    case 0x0E: perform(e, ACT_DOWN);  break;    /* Ctrl+N */
+    case 0x10: perform(e, ACT_UP);    break;    /* Ctrl+P */
+    case 0x04:                                  /* Ctrl+D */
+        if (e->length == 0)
+            return LINE_EDIT_END_OF_INPUT;
+        perform(e, ACT_DELETE);
+        break;
+    case 0x0B: {                                /* Ctrl+K */
+        size_t removed = cells(e, e->cursor, e->length);
+        e->length = e->cursor;
+        e->buffer[e->length] = '\0';
+        out_spaces(e, removed);
+        move_left(e, removed);
+        break;
+    }
+    case 0x15:                                  /* Ctrl+U */
+        replace_line(e, "");
+        break;
+    case 0x17: {                                /* Ctrl+W */
+        size_t start = e->cursor;
+        while (start > 0 && e->buffer[start - 1] == ' ')
+            start--;
+        while (start > 0 && e->buffer[start - 1] != ' ')
+            start--;
+        if (start < e->cursor) {
+            move_left(e, cells(e, start, e->cursor));
+            remove_range(e, start, e->cursor);
+        }
+        break;
+    }
+    default:
+        if (c >= 0x20) {
+            char ch = (char)c;
+            insert(e, &ch, 1);
+        }
+        /* Other control characters (Tab, Ctrl+L, ...): ignored. */
+        break;
+    }
+    return LINE_EDIT_CONTINUE;
+}

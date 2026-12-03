@@ -1,0 +1,62 @@
+/*
+ * ps2.h - the PS/2 controller (the "8042"): the chip the keyboard and
+ * the mouse are plugged into. See ps2.c.
+ *
+ * Port 1 is the keyboard, port 2 the mouse ("auxiliary device").
+ *
+ * HOW DRIVERS USE IT
+ *   1. ps2_init() once.
+ *   2. Each driver sets up its device by POLLING (ps2_command,
+ *      ps2_receive) - interrupts are still off for both ports - and
+ *      registers a byte handler with ps2_set_handler().
+ *   3. ps2_start() turns both ports' interrupts on. From then on, every
+ *      byte a device sends reaches its handler, in interrupt context.
+ */
+#ifndef DRIVERS_PS2_H
+#define DRIVERS_PS2_H
+
+#include <stdint.h>
+#include <stdbool.h>
+
+#define PS2_KEYBOARD 1
+#define PS2_MOUSE    2
+
+/* Replies of PS/2 devices. */
+#define PS2_ACK              0xFA   /* "command received"                 */
+#define PS2_RESEND           0xFE   /* "say that again"                   */
+#define PS2_SELF_TEST_PASSED 0xAA
+
+/* Find and set up the controller, both ports off and quiet. false if
+ * there is no working controller. Needs the timer (interrupts on). */
+bool ps2_init(void);
+bool ps2_port_exists(int port);
+
+/* Turn a port's clock on or off. While off, its device can't send. */
+void ps2_port_enable(int port, bool on);
+
+/* ---- polling, for driver initialisation (before ps2_start) --------- */
+
+/* Send a byte to a device. 0 or -ETIMEDOUT. */
+int  ps2_send(int port, uint8_t byte);
+/* Wait for a byte from the device: the byte (0-255) or -ETIMEDOUT. */
+int  ps2_receive(int port, uint32_t timeout_ms);
+/* Send a command byte and wait for its ACK, resending when asked to.
+ * 0, -EIO (the device refused) or -ETIMEDOUT. */
+int  ps2_command(int port, uint8_t byte);
+/* A command with one argument byte (e.g. "set sample rate", 100). */
+int  ps2_command_arg(int port, uint8_t byte, uint8_t argument);
+
+/* ---- interrupts ---------------------------------------------------- */
+
+/* Who gets the bytes a port's device sends (in interrupt context). */
+void ps2_set_handler(int port, void (*handler)(uint8_t byte));
+
+/* Enable the interrupts of every port that has a handler, and its clock. */
+void ps2_start(void);
+
+/* Send a byte without waiting for the answer (it will arrive at the
+ * handler). Usable in interrupt handlers. false if the controller stayed
+ * busy. */
+bool ps2_send_async(int port, uint8_t byte);
+
+#endif

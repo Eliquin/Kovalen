@@ -20,9 +20,19 @@
 /* Returns false (and draws nothing, ever) if the framebuffer is unusable. */
 bool screen_init(void *address, uint64_t width, uint64_t height, uint64_t pitch);
 void screen_clear(void);
-/* Draw one character. '\n' = new line, '\b' = backspace, '\f' = clear. */
+/* Output one byte of UTF-8 text, which may contain control characters
+ * and ANSI escape sequences (see screen.c for the list). */
 void screen_putc(char c);
 void screen_set_color(uint32_t foreground);
+
+/* The mouse pointer: draw the arrow with its tip at pixel (x, y). It
+ * stays hidden until the first call. */
+void screen_pointer_set(int64_t x, int64_t y);
+
+/* Bracket a batch of output: the pointer is hidden during it, so text
+ * never draws over it and scrolling never moves it. May be nested. */
+void screen_update_begin(void);
+void screen_update_end(void);
 
 uint64_t screen_width(void);
 uint64_t screen_height(void);

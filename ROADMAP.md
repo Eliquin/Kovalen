@@ -131,12 +131,28 @@ kernel and other apps keep running.
 - [x] Clean shutdown (ACPI power-off), stopping programs and writing all
       data to disk first
 
-## Stage 6 - Input
+## Stage 6 - Input ✅
 
-- [ ] Keyboard: arrow keys, Ctrl/Alt, key-release events, layouts
-- [ ] **PS/2 mouse** driver
-- [ ] VMware absolute mouse (no mouse capture needed in the VM window)
-- [ ] Input event system shared by keyboard and mouse
+- [x] Keyboard: every key (arrows, F1-F12, keypad, Pause, Print Screen),
+      key releases and repeats, Ctrl/Alt/AltGr/Windows keys, the Caps/Num/
+      Scroll Lock LEDs (an interrupt-driven state machine); layouts US, UK,
+      German, French, Spanish with dead keys (`keymap`)
+- [x] A proper PS/2 controller driver (self test, port tests, time limits
+      everywhere; a missing controller or device never stops the boot)
+- [x] **PS/2 mouse** driver: wheel and 5-button modes, packet
+      resynchronisation, reset detection
+- [x] VMware absolute mouse (no mouse capture needed in the VM window),
+      falling back to the PS/2 mouse if VMware reports an error
+- [x] Input event system shared by keyboard and mouse: one event format,
+      modifier and pointer state, mouse moves merged while queued, overflow
+      reporting; events go to the console or to ONE program that grabbed
+      them (SYS_INPUT_OPEN/READ/STATE, foreground programs only);
+      Ctrl+Alt+Backspace takes the input back
+- [x] Console: UTF-8 and Latin-1 font, terminal escape codes, a mouse
+      pointer; keys become terminal byte sequences; messages printed by
+      interrupt handlers are parked instead of colliding with other output
+- [x] Line editor with history for the shell and for programs' `readline`
+- [x] `input` command and `inputtest` program; tests for every layer
 
 ## Stage 7 - Graphics
 

@@ -29,6 +29,7 @@
 #include <stdarg.h>
 #include "abi/syscall.h"
 #include "abi/file.h"
+#include "abi/input.h"
 #include "abi/errno.h"
 #include "abi/exceptions.h"
 #include "lib/errno.h"         /* error_name() */
@@ -57,6 +58,7 @@ static inline int64_t syscall5(uint64_t number, uint64_t a1, uint64_t a2, uint64
 #define syscall1(n, a)              syscall5((n), (uint64_t)(a), 0, 0, 0, 0)
 #define syscall2(n, a, b)           syscall5((n), (uint64_t)(a), (uint64_t)(b), 0, 0, 0)
 #define syscall3(n, a, b, c)        syscall5((n), (uint64_t)(a), (uint64_t)(b), (uint64_t)(c), 0, 0)
+#define syscall4(n, a, b, c, d)     syscall5((n), (uint64_t)(a), (uint64_t)(b), (uint64_t)(c), (uint64_t)(d), 0)
 
 /* ---------------------------------------------------------------------------
  * Typed wrappers, one per system call. The comments in abi/syscall.h say
@@ -170,6 +172,23 @@ static inline long getcwd(char *buffer, size_t capacity)
 { return syscall2(SYS_GETCWD, buffer, capacity); }
 
 /* ---------------------------------------------------------------------------
+ * Keyboard and mouse events (abi/input.h)
+ * ------------------------------------------------------------------------- */
+/* Take ALL keyboard and mouse input (only the foreground program may).
+ * Returns a handle, or -EPERM / -EBUSY. Close it to give the input back. */
+static inline int input_open(void)
+{ return (int)syscall1(SYS_INPUT_OPEN, 0); }
+/* Up to `max` events; waits up to `timeout_ms` (TIMEOUT_FOREVER, or 0 to
+ * just look). Returns the count, 0 on timeout, -EPIPE if the user took
+ * the input back (Ctrl+Alt+Backspace). */
+static inline long input_read(int handle, struct input_event *out, size_t max,
+                              uint64_t timeout_ms)
+{ return syscall4(SYS_INPUT_READ, handle, out, max, timeout_ms); }
+/* The pointer position, buttons, modifiers, keys held down, devices. */
+static inline int input_state(struct input_state *out)
+{ return (int)syscall1(SYS_INPUT_STATE, out); }
+
+/* ---------------------------------------------------------------------------
  * Output and input (stdio.c)
  * ------------------------------------------------------------------------- */
 #define PRINTF_FORMAT(f, a) __attribute__((format(printf, f, a)))
@@ -182,8 +201,10 @@ int    puts(const char *text);              /* text + newline */
 int    putchar(int c);
 /* Wait for one key; returns the character, or a negative error. */
 int    getchar(void);
-/* Read a line with echo and backspace; no newline stored. Returns the
- * length, or a negative error (e.g. -EINTR if the process is killed). */
+/* Read a line, with editing: arrows, Home/End, Backspace/Delete, and
+ * Up/Down for earlier lines (lib/line_edit.c). No newline is stored.
+ * Returns the length, -EPIPE for Ctrl+D on an empty line ("end of
+ * input"), or another negative error (-EINTR if the process is killed). */
 long   readline(char *buffer, size_t capacity);
 
 /* ---------------------------------------------------------------------------

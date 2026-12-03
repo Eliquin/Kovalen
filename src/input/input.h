@@ -1,0 +1,108 @@
+/*
+ * input.h - the input hub: where keyboard and mouse events meet.
+ * See input.c for the design; the event format is in abi/input.h.
+ *
+ * WHO CALLS WHAT
+ *   Drivers (keyboard.c, mouse.c, vmmouse.c) report what happened, from
+ *   their interrupt handlers:  input_report_key / _motion / _position.
+ *   The hub delivers each event to the program that grabbed the input, or
+ *   else to the text console (input/tty.c).
+ *   Readers (a program's input handle, the tests) are "clients": they
+ *   grab, then read events from their own queue.
+ */
+#ifndef INPUT_INPUT_H
+#define INPUT_INPUT_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include "abi/input.h"
+#include "sched/wait.h"
+
+struct keymap;
+
+/* Events a client can hold before it must read them. Mouse movements are
+ * merged while they wait, so this only fills up if the reader is stuck. */
+#define INPUT_QUEUE_SIZE 256
+
+struct input_client {
+    const char        *name;            /* for messages                     */
+    struct input_event queue[INPUT_QUEUE_SIZE];
+    unsigned           head;            /* index of the oldest event        */
+    unsigned           count;           /* events waiting                   */
+    bool               overflowed;      /* events were lost (see read)      */
+    bool               grabbing;        /* it has the input now             */
+    bool               revoked;         /* the user took the input back     */
+    struct wait_queue  waiters;
+};
+
+/* Start the hub (layout "us"; the pointer in the middle of the screen). */
+void input_init(void);
+
+/* ---------------------------------------------------- for drivers -- */
+/* All of these may be called from interrupt handlers. */
+
+/* A key went down (pressed = true) or up. Repeats are detected here: a
+ * press of a key that is already down is reported as KEY_ACTION_REPEAT. */
+void input_report_key(uint16_t key, bool pressed);
+
+/* A mouse moved by (dx, dy) pixels (+y = down), scrolled, and/or now has
+ * `buttons` (BUTTON_*) held down. */
+void input_report_motion(int32_t dx, int32_t dy, int32_t wheel, int32_t hwheel,
+                         uint32_t buttons);
+
+/* An ABSOLUTE pointer (VMware's): it is at (x, y) out of 0..range on each
+ * axis, i.e. (0,0) is the top left corner and (range,range) the bottom
+ * right one of the screen. */
+void input_report_position(uint32_t x, uint32_t y, uint32_t range, int32_t wheel,
+                           uint32_t buttons);
+
+/* Which devices exist (INPUT_DEVICE_*), for SYS_INPUT_STATE and `input`. */
+void input_devices_add(uint32_t devices);
+void input_devices_remove(uint32_t devices);
+
+/* The keyboard driver's function to light the Caps/Num/Scroll Lock LEDs.
+ * Called (from any context) whenever a lock key changes. */
+void input_set_led_handler(void (*handler)(uint32_t modifiers));
+
+/* ---------------------------------------------------- for readers -- */
+
+void input_client_init(struct input_client *client, const char *name);
+
+/* Take ALL input for this client: from now on no other client and not
+ * the console sees any event. 0, or -EBUSY if someone else has it. */
+int  input_grab(struct input_client *client);
+
+/* Give it back (does nothing if the client doesn't have it). Must be
+ * called before the client's memory is freed. */
+void input_release(struct input_client *client);
+
+/*
+ * Take up to `max` events, waiting until `deadline` (timer_deadline_ms;
+ * WAIT_FOREVER; 0 = don't wait) for at least one. Returns the count, 0
+ * if the deadline passed, -EINTR if the thread is being killed (only when
+ * `interruptible`), or -EPIPE if the user took the input back with
+ * Ctrl+Alt+Backspace (the client then has no grab).
+ */
+long input_read(struct input_client *client, struct input_event *out, size_t max,
+                uint64_t deadline, bool interruptible);
+
+/* Take the input away from whoever grabbed it (Ctrl+Alt+Backspace does
+ * this, so a stuck program can't keep the keyboard). True if there was
+ * a grab. */
+bool input_revoke_grab(void);
+
+/* A snapshot of the current state. */
+void input_get_state(struct input_state *out);
+
+/* The keyboard layout: by name ("us", "de", ...). 0 or -ENOENT. */
+int  input_set_layout(const char *name);
+const struct keymap *input_layout(void);
+
+/* --------------------------------------------- for the tests only -- */
+
+/* Forget the keys and buttons held down, the locks and a pending dead
+ * key, so a test starts from a known state. */
+void input_reset_state(void);
+
+#endif

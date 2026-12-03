@@ -21,7 +21,7 @@
 #include "proc/process.h"
 #include "proc/programs.h"
 #include "abi/exceptions.h"
-#include "drivers/keyboard.h"
+#include "input/tty.h"
 #include "drivers/timer.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
@@ -65,13 +65,13 @@ void jobs_reap(void)
 /* Wait for a foreground program; Ctrl+C kills it. */
 static void wait_foreground(struct process *p)
 {
-    uint64_t interrupts = keyboard_interrupt_count();
+    uint64_t interrupts = tty_interrupt_count();
     bool killed = false;
     int code;
     process_set_foreground(process_pid(p));     /* it gets the keyboard */
     /* Check for Ctrl+C 20 times a second. */
     while (process_wait(p, &code, false, timer_deadline_ms(50)) == -ETIMEDOUT) {
-        if (!killed && keyboard_interrupt_count() != interrupts) {
+        if (!killed && tty_interrupt_count() != interrupts) {
             kprintf("^C\n");
             process_kill(p);
             killed = true;

@@ -22,10 +22,11 @@
 #include "proc/shm.h"
 #include "proc/port.h"
 #include "proc/syscall_file.h"
+#include "proc/syscall_input.h"
 #include "abi/file.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
-#include "drivers/keyboard.h"
+#include "input/tty.h"
 #include "lib/time.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
@@ -87,7 +88,7 @@ static int64_t sys_console_read(uint64_t buffer, uint64_t capacity, uint64_t a3,
         return err;
     char chunk[64];
     size_t want = capacity < sizeof chunk ? capacity : sizeof chunk;
-    long count = keyboard_read(chunk, want, true);
+    long count = tty_read(chunk, want, true);
     if (count < 0)
         return count;
     if (copy_to_user((void *)buffer, chunk, (size_t)count) < 0)
@@ -472,6 +473,9 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_FS_INFO]       = sys_fs_info,
     [SYS_CHDIR]         = sys_chdir,
     [SYS_GETCWD]        = sys_getcwd,
+    [SYS_INPUT_OPEN]    = sys_input_open,
+    [SYS_INPUT_READ]    = sys_input_read,
+    [SYS_INPUT_STATE]   = sys_input_state,
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

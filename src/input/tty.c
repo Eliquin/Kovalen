@@ -1,0 +1,257 @@
+/*
+ * tty.c - the console's keyboard side.
+ *
+ * Programs that read the console (the shell, `readline` in user
+ * programs) don't want key events, they want TEXT - the way a terminal
+ * delivers it. So for the console, key presses become bytes:
+ *
+ *   letters, digits, é, ß, €   the character in UTF-8 (1-3 bytes)
+ *   Enter, Tab, Backspace      '\n', '\t', '\b'
+ *   Esc                        0x1B
+ *   Ctrl+A ... Ctrl+Z          the control bytes 1 ... 26
+ *   arrows, Home, End, ...     "escape sequences", as terminals (xterm,
+ *                              the Windows console) send them:
+ *                                  Up = ESC [ A    Down  = ESC [ B
+ *                                  Right = ESC [ C Left  = ESC [ D
+ *                                  Home = ESC [ H  End   = ESC [ F
+ *                                  Insert = ESC [ 2 ~   Delete = ESC [ 3 ~
+ *                                  Page Up/Down = ESC [ 5 ~ / ESC [ 6 ~
+ *                                  F1-F4 = ESC O P..S, F5-F12 = ESC [ 15 ~ ...
+ *   Alt+key                    ESC, then the key's bytes ("meta")
+ *   Ctrl+C                     no byte: it counts as an "interrupt", and
+ *                              the shell stops the foreground program
+ *
+ * Key releases and mouse events mean nothing to a text console and are
+ * dropped. The bytes wait in a ring buffer until someone reads them; a
+ * whole sequence is dropped if it doesn't fit, so a reader never sees half
+ * an escape sequence.
+ */
+#include "input/tty.h"
+#include "sync/spinlock.h"
+#include "sched/wait.h"
+#include "sched/thread.h"
+#include "lib/errno.h"
+
+#define TTY_BUFFER_SIZE 256
+
+static char buffer[TTY_BUFFER_SIZE];
+static unsigned head, tail;             /* write at head, read at tail */
+static struct spinlock tty_lock = SPINLOCK_INIT("tty input");
+static struct wait_queue readers = WAIT_QUEUE_INIT(readers, "console input");
+static volatile uint64_t interrupt_presses;
+
+/* ----------------------------------------------------- translation -- */
+
+static size_t put_utf8(char *out, uint32_t c)
+{
+    if (c < 0x80) {
+        out[0] = (char)c;
+        return 1;
+    }
+    if (c < 0x800) {
+        out[0] = (char)(0xC0 | (c >> 6));
+        out[1] = (char)(0x80 | (c & 0x3F));
+        return 2;
+    }
+    if (c < 0x10000) {
+        out[0] = (char)(0xE0 | (c >> 12));
+        out[1] = (char)(0x80 | ((c >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (c & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (c >> 18));
+    out[1] = (char)(0x80 | ((c >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((c >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (c & 0x3F));
+    return 4;
+}
+
+static size_t put_text(char *out, const char *text)
+{
+    size_t n = 0;
+    while (text[n] != '\0') {
+        out[n] = text[n];
+        n++;
+    }
+    return n;
+}
+
+/* The escape sequence of a non-character key, or NULL. With Num Lock
+ * off, the keypad's digit keys act as the arrow and navigation keys. */
+static const char *key_sequence(uint16_t key, bool keypad_navigation)
+{
+    switch (key) {
+    case KEY_UP:        return "\x1b[A";
+    case KEY_DOWN:      return "\x1b[B";
+    case KEY_RIGHT:     return "\x1b[C";
+    case KEY_LEFT:      return "\x1b[D";
+    case KEY_HOME:      return "\x1b[H";
+    case KEY_END:       return "\x1b[F";
+    case KEY_INSERT:    return "\x1b[2~";
+    case KEY_DELETE:    return "\x1b[3~";
+    case KEY_PAGE_UP:   return "\x1b[5~";
+    case KEY_PAGE_DOWN: return "\x1b[6~";
+    case KEY_F1:  return "\x1bOP";
+    case KEY_F2:  return "\x1bOQ";
+    case KEY_F3:  return "\x1bOR";
+    case KEY_F4:  return "\x1bOS";
+    case KEY_F5:  return "\x1b[15~";
+    case KEY_F6:  return "\x1b[17~";
+    case KEY_F7:  return "\x1b[18~";
+    case KEY_F8:  return "\x1b[19~";
+    case KEY_F9:  return "\x1b[20~";
+    case KEY_F10: return "\x1b[21~";
+    case KEY_F11: return "\x1b[23~";
+    case KEY_F12: return "\x1b[24~";
+    case KEY_ENTER:
+    case KEY_KP_ENTER:  return "\n";
+    case KEY_TAB:       return "\t";
+    case KEY_BACKSPACE: return "\b";
+    case KEY_ESCAPE:    return "\x1b";
+    default: break;
+    }
+    if (!keypad_navigation)
+        return NULL;
+    switch (key) {
+    case KEY_KP_8:      return "\x1b[A";
+    case KEY_KP_2:      return "\x1b[B";
+    case KEY_KP_6:      return "\x1b[C";
+    case KEY_KP_4:      return "\x1b[D";
+    case KEY_KP_7:      return "\x1b[H";
+    case KEY_KP_1:      return "\x1b[F";
+    case KEY_KP_0:      return "\x1b[2~";
+    case KEY_KP_PERIOD: return "\x1b[3~";
+    case KEY_KP_9:      return "\x1b[5~";
+    case KEY_KP_3:      return "\x1b[6~";
+    default:            return NULL;
+    }
+}
+
+size_t tty_translate(const struct input_event *event, char *out, bool *interrupt)
+{
+    *interrupt = false;
+    if (event->type != INPUT_EVENT_KEY || event->action == KEY_ACTION_RELEASE)
+        return 0;
+
+    bool ctrl = (event->modifiers & MOD_CTRL) != 0;
+    bool alt = (event->modifiers & MOD_LEFT_ALT) != 0;
+    uint32_t c = event->codepoint;
+    size_t n = 0;
+
+    /* Keys that type no character: their escape sequence, if any. */
+    if (c == 0) {
+        const char *sequence = key_sequence(event->key, true);
+        if (sequence == NULL)
+            return 0;
+        if (alt && sequence[0] != '\x1b')
+            out[n++] = '\x1b';
+        return n + put_text(out + n, sequence);
+    }
+
+    /* Ctrl + a letter (in the current layout) and a few symbols: the
+     * control bytes. Ctrl+C is the interrupt, never a byte. */
+    if (ctrl) {
+        uint32_t lower = (c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c;
+        if (lower == 'c' && !alt) {
+            *interrupt = true;
+            return 0;
+        }
+        char control = 0;
+        if (lower >= 'a' && lower <= 'z')
+            control = (char)(lower - 'a' + 1);
+        else if (c == '[')
+            control = 0x1B;
+        else if (c == '\\')
+            control = 0x1C;
+        else if (c == ']')
+            control = 0x1D;
+        if (control == 0)
+            return 0;                   /* Ctrl + something else: nothing */
+        if (alt)
+            out[n++] = '\x1b';
+        out[n++] = control;
+        return n;
+    }
+
+    if (alt)
+        out[n++] = '\x1b';
+    if (event->accent != 0)
+        n += put_utf8(out + n, event->accent);
+    n += put_utf8(out + n, c);
+    return n;
+}
+
+/* ------------------------------------------------------- the buffer -- */
+
+static unsigned used(void)
+{
+    return (head - tail) % TTY_BUFFER_SIZE;
+}
+
+void tty_deliver(const struct input_event *event)
+{
+    char bytes[TTY_SEQUENCE_MAX];
+    bool interrupt;
+    size_t n = tty_translate(event, bytes, &interrupt);
+    if (interrupt) {
+        interrupt_presses++;
+        return;
+    }
+    if (n == 0)
+        return;
+
+    uint64_t flags = spin_lock_irqsave(&tty_lock);
+    /* One slot always stays empty, to tell "full" from "empty". */
+    if (used() + n < TTY_BUFFER_SIZE) {
+        for (size_t i = 0; i < n; i++) {
+            buffer[head] = bytes[i];
+            head = (head + 1) % TTY_BUFFER_SIZE;
+        }
+        wait_queue_wake_all(&readers);
+    }
+    spin_unlock_irqrestore(&tty_lock, flags);
+}
+
+long tty_read(char *out, size_t max, bool interruptible)
+{
+    sched_assert_may_block();
+    if (max == 0)
+        return 0;
+
+    uint64_t flags = spin_lock_irqsave(&tty_lock);
+    while (head == tail) {
+        int result = interruptible
+            ? wait_queue_wait_interruptible(&readers, &tty_lock, WAIT_FOREVER)
+            : wait_queue_wait(&readers, &tty_lock, WAIT_FOREVER);
+        if (result == -EINTR) {
+            spin_unlock_irqrestore(&tty_lock, flags);
+            return -EINTR;
+        }
+    }
+    size_t count = 0;
+    while (count < max && head != tail) {
+        out[count++] = buffer[tail];
+        tail = (tail + 1) % TTY_BUFFER_SIZE;
+    }
+    spin_unlock_irqrestore(&tty_lock, flags);
+    return (long)count;
+}
+
+char tty_getc(void)
+{
+    char c;
+    tty_read(&c, 1, false);
+    return c;
+}
+
+void tty_discard_input(void)
+{
+    uint64_t flags = spin_lock_irqsave(&tty_lock);
+    tail = head;
+    spin_unlock_irqrestore(&tty_lock, flags);
+}
+
+uint64_t tty_interrupt_count(void)
+{
+    return interrupt_presses;
+}

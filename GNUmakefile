@@ -84,7 +84,8 @@ USER_LDFLAGS := -nostdlib -static -z max-page-size=0x1000 -T user/user.ld
 
 USER_LIB_OBJECTS := build/user/lib/crt0.asm.o \
                     $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/lib/*.c)) \
-                    build/user/lib/string.o build/user/lib/format.o
+                    build/user/lib/string.o build/user/lib/format.o \
+                    build/user/lib/line_edit.o build/user/lib/key_names.o
 PROGRAMS     := $(sort $(basename $(notdir $(wildcard user/programs/*.c))))
 PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
 

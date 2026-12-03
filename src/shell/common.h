@@ -24,7 +24,8 @@ int  shell_set_cwd(const char *path);
  * when the working directory is /disk. `out`: FILE_PATH_MAX bytes. */
 int  shell_path(const char *typed, char *out);
 
-/* Read a line from the keyboard, with echo and backspace. */
+/* Read a line from the keyboard, with editing and history
+ * (lib/line_edit.c). */
 void shell_read_line(char *line, size_t capacity);
 
 /* Ctrl+C: take a mark before a long job, then ask whether it was pressed

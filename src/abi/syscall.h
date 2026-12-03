@@ -72,6 +72,13 @@ enum syscall_number {
     SYS_FS_INFO       = 34, /* (const char *path, struct fs_info *out)     -> 0 */
     SYS_CHDIR         = 35, /* (const char *path)                          -> 0 */
     SYS_GETCWD        = 36, /* (char *buffer, size_t capacity)             -> length */
+    /* Keyboard and mouse (abi/input.h). Only the foreground program may
+     * open the input; it then gets ALL events (the console gets none)
+     * until it closes the handle or exits - or the user presses
+     * Ctrl+Alt+Backspace, after which reads fail with -EPIPE. */
+    SYS_INPUT_OPEN    = 37, /* (unsigned flags = 0)                        -> handle (READ); -EBUSY if taken */
+    SYS_INPUT_READ    = 38, /* (int handle, struct input_event *out, size_t max, uint64_t timeout_ms) -> count (0 = timeout) */
+    SYS_INPUT_STATE   = 39, /* (struct input_state *out)                   -> 0 */
     SYS_COUNT
 };
 

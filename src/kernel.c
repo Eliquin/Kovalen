@@ -40,6 +40,10 @@
 #include "drivers/screen.h"
 #include "drivers/timer.h"
 #include "drivers/keyboard.h"
+#include "drivers/mouse.h"
+#include "drivers/ps2.h"
+#include "drivers/vmmouse.h"
+#include "input/input.h"
 #include "lib/kprintf.h"
 #include "lib/panic.h"
 #include "mm/memory.h"
@@ -147,6 +151,35 @@ void print_memory_map(void)
 /* --------------------------------------------------------------------------
  * Phase 2: everything here runs on our own stack and page tables.
  * -------------------------------------------------------------------------- */
+/*
+ * The input devices: the PS/2 controller, then the mouse and the keyboard
+ * on it (each set up while the other's port is quiet), then interrupts on.
+ * Missing devices are reported but never stop the boot.
+ */
+static void input_devices_init(void)
+{
+    input_init();
+    if (!ps2_init()) {
+        kprintf("[warn] No PS/2 controller: no keyboard or mouse\n");
+        return;
+    }
+    bool have_mouse = mouse_init();
+    bool have_keyboard = keyboard_init();
+    ps2_start();
+
+    if (have_keyboard)
+        kprintf("[ ok ] Keyboard ready (layout: us; change it with `keymap`)\n");
+    else
+        kprintf("[warn] No keyboard found\n");
+    if (have_mouse) {
+        int id = mouse_device_id();
+        kprintf("[ ok ] Mouse ready: %s%s\n",
+                id == MOUSE_ID_5BUTTONS ? "wheel, 5 buttons"
+                : id == MOUSE_ID_WHEEL ? "wheel, 3 buttons" : "3 buttons",
+                vmmouse_active() ? ", VMware absolute pointer" : "");
+    }
+}
+
 __attribute__((noreturn)) static void kmain_phase2(void)
 {
     kprintf("[ ok ] Running on our own stack (with guard page)\n");
@@ -174,9 +207,6 @@ __attribute__((noreturn)) static void kmain_phase2(void)
 
     rtc_init();
 
-    keyboard_init();
-    kprintf("[ ok ] Keyboard ready\n");
-
     /* User mode: the FPU, the SYSCALL instruction, and the CPU's own
      * protections against the kernel touching user memory by accident. */
     user_mode_init();
@@ -192,6 +222,10 @@ __attribute__((noreturn)) static void kmain_phase2(void)
      * ticks, and the scheduler can switch threads. */
     interrupts_enable();
     kprintf("[ ok ] Interrupts enabled, multitasking on\n");
+
+    /* Keyboard and mouse. Their setup waits for the devices' answers
+     * (with time limits), so it needs the timer ticking. */
+    input_devices_init();
 
     /* The firmware's power-management tables (for shutting down). */
     acpi_init();

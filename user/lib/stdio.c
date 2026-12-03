@@ -12,6 +12,7 @@
  * tested once.
  */
 #include "learnos.h"
+#include "lib/line_edit.h"
 #include "lib/format.h"
 
 /* Collects output; flushes to the console when full or at the end. */
@@ -103,31 +104,30 @@ int getchar(void)
     return (unsigned char)input[input_start++];
 }
 
+/* The program's history of entered lines (Up/Down bring them back). */
+static struct line_history history;
+
+static void echo(const char *text, size_t length, void *context)
+{
+    (void)context;
+    console_write(text, length);
+}
+
 long readline(char *buffer, size_t capacity)
 {
     if (capacity == 0)
         return -EINVAL;
-    size_t length = 0;
+    static const struct line_edit_io io = { .write = echo, .context = NULL };
+    struct line_editor editor;
+    line_edit_start(&editor, buffer, capacity, &history, &io);
     for (;;) {
         int c = getchar();
         if (c < 0)
             return c;
-        if (c == '\n' || c == '\r') {
-            putchar('\n');
-            break;
-        }
-        if (c == '\b' || c == 127) {
-            if (length > 0) {
-                length--;
-                console_write("\b", 1);         /* the console erases it */
-            }
-            continue;
-        }
-        if (c < ' ' || length + 1 >= capacity)
-            continue;                         /* control key, or line full */
-        buffer[length++] = (char)c;
-        putchar(c);
+        enum line_edit_result result = line_edit_feed(&editor, (char)c);
+        if (result == LINE_EDIT_DONE)
+            return (long)editor.length;
+        if (result == LINE_EDIT_END_OF_INPUT)
+            return -EPIPE;              /* Ctrl+D on an empty line */
     }
-    buffer[length] = '\0';
-    return (long)length;
 }

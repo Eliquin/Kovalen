@@ -1,0 +1,581 @@
+/*
+ * input_test.c - tests for the input stack: the scancode decoder, the
+ * keyboard layouts, the console's byte translation, the input hub, the
+ * PS/2 mouse packet parser, and (on QEMU) that the devices were found.
+ */
+#include "test/ktest.h"
+#include "input/input.h"
+#include "input/keymap.h"
+#include "input/scancode.h"
+#include "input/tty.h"
+#include "drivers/mouse.h"
+#include "drivers/timer.h"
+#include "mm/kheap.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+
+/* -------------------------------------------------------- scancodes -- */
+
+/* Feed bytes; collect the key changes. Returns how many. */
+static int decode(const uint8_t *bytes, int count, struct key_change *out, int max)
+{
+    struct scancode_decoder decoder;
+    scancode_decoder_reset(&decoder);
+    int total = 0;
+    for (int i = 0; i < count; i++) {
+        struct key_change changes[2];
+        int n = scancode_decode(&decoder, bytes[i], changes);
+        for (int j = 0; j < n && total < max; j++)
+            out[total++] = changes[j];
+    }
+    return total;
+}
+
+KTEST(scancode_decoder_handles_prefixes_and_oddities)
+{
+    struct key_change c[8];
+
+    static const uint8_t press_release[] = { 0x1E, 0x9E };
+    KCHECK_EQ(decode(press_release, 2, c, 8), 2);
+    KCHECK(c[0].key == KEY_A && c[0].pressed);
+    KCHECK(c[1].key == KEY_A && !c[1].pressed);
+
+    static const uint8_t arrow[] = { 0xE0, 0x48, 0xE0, 0xC8 };
+    KCHECK_EQ(decode(arrow, 4, c, 8), 2);
+    KCHECK(c[0].key == KEY_UP && c[0].pressed);
+    KCHECK(c[1].key == KEY_UP && !c[1].pressed);
+
+    /* Without the prefix the same code is the keypad's 8. */
+    static const uint8_t keypad[] = { 0x48 };
+    KCHECK_EQ(decode(keypad, 1, c, 8), 1);
+    KCHECK_EQ(c[0].key, KEY_KP_8);
+
+    /* Print Screen with its "fake shift" around it: one key only. */
+    static const uint8_t print_screen[] = { 0xE0, 0x2A, 0xE0, 0x37, 0xE0, 0xB7, 0xE0, 0xAA };
+    KCHECK_EQ(decode(print_screen, 8, c, 8), 2);
+    KCHECK(c[0].key == KEY_PRINT_SCREEN && c[0].pressed);
+    KCHECK(c[1].key == KEY_PRINT_SCREEN && !c[1].pressed);
+
+    /* Pause: six bytes, press and release reported together. */
+    static const uint8_t pause[] = { 0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5 };
+    KCHECK_EQ(decode(pause, 6, c, 8), 2);
+    KCHECK(c[0].key == KEY_PAUSE && c[0].pressed);
+    KCHECK(c[1].key == KEY_PAUSE && !c[1].pressed);
+
+    /* Left and right Ctrl are different keys. */
+    static const uint8_t ctrls[] = { 0x1D, 0xE0, 0x1D };
+    KCHECK_EQ(decode(ctrls, 3, c, 8), 2);
+    KCHECK_EQ(c[0].key, KEY_LEFT_CTRL);
+    KCHECK_EQ(c[1].key, KEY_RIGHT_CTRL);
+
+    /* An error byte cancels a half-received prefix. */
+    static const uint8_t broken[] = { 0xE0, 0xFF, 0x48 };
+    KCHECK_EQ(decode(broken, 3, c, 8), 1);
+    KCHECK_EQ(c[0].key, KEY_KP_8);
+
+    /* Codes we don't know produce nothing. */
+    static const uint8_t unknown[] = { 0x59, 0xE0, 0x10 };
+    KCHECK_EQ(decode(unknown, 3, c, 8), 0);
+}
+
+/* ---------------------------------------------------------- layouts -- */
+
+/* What `key` types in `layout` with `mods`, continuing dead-key state. */
+static uint32_t type_key(const struct keymap *map, struct keymap_state *state,
+                         uint16_t key, uint32_t mods, uint32_t *accent)
+{
+    uint32_t codepoint, accent_out;
+    keymap_translate(map, state, key, mods, &codepoint, &accent_out);
+    if (accent != NULL)
+        *accent = accent_out;
+    return codepoint;
+}
+
+KTEST(keymap_us_uk_and_locks)
+{
+    struct keymap_state st = { 0 };
+    const struct keymap *us = keymap_find("us");
+    const struct keymap *uk = keymap_find("uk");
+    KCHECK(us != NULL && uk != NULL);
+    KCHECK(keymap_find("xx") == NULL);
+    KCHECK(keymap_default() == us);
+
+    KCHECK_EQ(type_key(us, &st, KEY_A, 0, NULL), 'a');
+    KCHECK_EQ(type_key(us, &st, KEY_A, MOD_LEFT_SHIFT, NULL), 'A');
+    KCHECK_EQ(type_key(us, &st, KEY_A, MOD_CAPS_LOCK, NULL), 'A');
+    KCHECK_EQ(type_key(us, &st, KEY_A, MOD_CAPS_LOCK | MOD_RIGHT_SHIFT, NULL), 'a');
+    KCHECK_EQ(type_key(us, &st, KEY_1, MOD_CAPS_LOCK, NULL), '1');     /* caps: letters only */
+    KCHECK_EQ(type_key(us, &st, KEY_2, MOD_LEFT_SHIFT, NULL), '@');
+    KCHECK_EQ(type_key(us, &st, KEY_SPACE, 0, NULL), ' ');
+    KCHECK_EQ(type_key(us, &st, KEY_F1, 0, NULL), 0);
+    KCHECK_EQ(type_key(us, &st, KEY_ENTER, 0, NULL), 0);
+    /* The keypad: digits only with Num Lock; Shift reverses it. */
+    KCHECK_EQ(type_key(us, &st, KEY_KP_5, MOD_NUM_LOCK, NULL), '5');
+    KCHECK_EQ(type_key(us, &st, KEY_KP_5, 0, NULL), 0);
+    KCHECK_EQ(type_key(us, &st, KEY_KP_5, MOD_NUM_LOCK | MOD_LEFT_SHIFT, NULL), 0);
+    KCHECK_EQ(type_key(us, &st, KEY_KP_PERIOD, MOD_NUM_LOCK, NULL), '.');
+    KCHECK_EQ(type_key(us, &st, KEY_KP_PLUS, 0, NULL), '+');
+    /* No AltGr on US: right Alt is a plain Alt, the key types its letter. */
+    KCHECK_EQ(type_key(us, &st, KEY_Q, MOD_RIGHT_ALT, NULL), 'q');
+
+    KCHECK_EQ(type_key(uk, &st, KEY_3, MOD_LEFT_SHIFT, NULL), 0xA3);   /* £ */
+    KCHECK_EQ(type_key(uk, &st, KEY_4, MOD_RIGHT_ALT, NULL), 0x20AC);  /* € */
+    KCHECK_EQ(type_key(uk, &st, KEY_BACKSLASH, 0, NULL), '#');
+    KCHECK_EQ(type_key(uk, &st, KEY_APOSTROPHE, MOD_LEFT_SHIFT, NULL), '@');
+    KCHECK_EQ(type_key(uk, &st, KEY_E, MOD_RIGHT_ALT | MOD_LEFT_SHIFT, NULL), 0xC9);
+    KCHECK_EQ(keymap_upper(0xE9), 0xC9);
+    KCHECK_EQ(keymap_upper(0xF7), 0xF7);
+}
+
+KTEST(keymap_german_with_dead_keys)
+{
+    struct keymap_state st = { 0 };
+    const struct keymap *de = keymap_find("de");
+    KCHECK(de != NULL && keymap_has_altgr(de));
+    uint32_t accent;
+
+    KCHECK_EQ(type_key(de, &st, KEY_Y, 0, NULL), 'z');
+    KCHECK_EQ(type_key(de, &st, KEY_Z, MOD_LEFT_SHIFT, NULL), 'Y');
+    KCHECK_EQ(type_key(de, &st, KEY_Q, MOD_RIGHT_ALT, NULL), '@');
+    KCHECK_EQ(type_key(de, &st, KEY_MINUS, 0, NULL), 0xDF);           /* ß */
+    KCHECK_EQ(type_key(de, &st, KEY_MINUS, MOD_CAPS_LOCK, NULL), 0xDF);
+    KCHECK_EQ(type_key(de, &st, KEY_SEMICOLON, MOD_CAPS_LOCK, NULL), 0xD6); /* Ö */
+    KCHECK_EQ(type_key(de, &st, KEY_KP_PERIOD, MOD_NUM_LOCK, NULL), ',');
+
+    /* ^ then e = ê. The ^ alone types nothing. */
+    KCHECK_EQ(type_key(de, &st, KEY_GRAVE, 0, &accent), 0);
+    KCHECK_EQ(type_key(de, &st, KEY_E, 0, &accent), 0xEA);
+    KCHECK_EQ(accent, 0);
+    /* ^ then Space = ^. */
+    type_key(de, &st, KEY_GRAVE, 0, NULL);
+    KCHECK_EQ(type_key(de, &st, KEY_SPACE, 0, &accent), '^');
+    /* ^ then x: no such letter, both are typed. */
+    type_key(de, &st, KEY_GRAVE, 0, NULL);
+    KCHECK_EQ(type_key(de, &st, KEY_X, 0, &accent), 'x');
+    KCHECK_EQ(accent, '^');
+    /* ´ twice: one ´. ^ then ´: both. */
+    type_key(de, &st, KEY_EQUAL, 0, NULL);
+    KCHECK_EQ(type_key(de, &st, KEY_EQUAL, 0, &accent), 0xB4);
+    KCHECK_EQ(accent, 0);
+    type_key(de, &st, KEY_GRAVE, 0, NULL);
+    KCHECK_EQ(type_key(de, &st, KEY_EQUAL, 0, &accent), 0xB4);
+    KCHECK_EQ(accent, '^');
+    /* Shift+´ is the grave accent: ` then A = À. */
+    type_key(de, &st, KEY_EQUAL, MOD_LEFT_SHIFT, NULL);
+    KCHECK_EQ(type_key(de, &st, KEY_A, MOD_LEFT_SHIFT, NULL), 0xC0);
+    /* With Ctrl held, a dead key is a plain key and keeps nothing pending. */
+    KCHECK_EQ(type_key(de, &st, KEY_GRAVE, MOD_LEFT_CTRL, NULL), '^');
+    KCHECK_EQ(st.dead, 0);
+    KCHECK_EQ(type_key(de, &st, KEY_E, 0, NULL), 'e');
+}
+
+KTEST(keymap_french_and_spanish)
+{
+    struct keymap_state st = { 0 };
+    const struct keymap *fr = keymap_find("fr");
+    const struct keymap *es = keymap_find("es");
+    KCHECK(fr != NULL && es != NULL);
+
+    KCHECK_EQ(type_key(fr, &st, KEY_Q, 0, NULL), 'a');
+    KCHECK_EQ(type_key(fr, &st, KEY_A, 0, NULL), 'q');
+    KCHECK_EQ(type_key(fr, &st, KEY_SEMICOLON, MOD_LEFT_SHIFT, NULL), 'M');
+    KCHECK_EQ(type_key(fr, &st, KEY_2, 0, NULL), 0xE9);               /* é */
+    KCHECK_EQ(type_key(fr, &st, KEY_2, MOD_LEFT_SHIFT, NULL), '2');
+    KCHECK_EQ(type_key(fr, &st, KEY_2, MOD_CAPS_LOCK, NULL), 0xE9);   /* stays é */
+    KCHECK_EQ(type_key(fr, &st, KEY_0, MOD_RIGHT_ALT, NULL), '@');
+    KCHECK_EQ(type_key(fr, &st, KEY_M, 0, NULL), ',');
+    /* ^ (dead) then e, Shift+^ = ¨ (dead) then i. */
+    type_key(fr, &st, KEY_LEFT_BRACKET, 0, NULL);
+    KCHECK_EQ(type_key(fr, &st, KEY_E, 0, NULL), 0xEA);
+    type_key(fr, &st, KEY_LEFT_BRACKET, MOD_LEFT_SHIFT, NULL);
+    KCHECK_EQ(type_key(fr, &st, KEY_I, 0, NULL), 0xEF);
+    /* AltGr+2 = dead ~, then n. */
+    type_key(fr, &st, KEY_2, MOD_RIGHT_ALT, NULL);
+    KCHECK_EQ(type_key(fr, &st, KEY_N, 0, NULL), 0xF1);
+
+    KCHECK_EQ(type_key(es, &st, KEY_SEMICOLON, 0, NULL), 0xF1);       /* ñ */
+    KCHECK_EQ(type_key(es, &st, KEY_SEMICOLON, MOD_CAPS_LOCK, NULL), 0xD1);
+    type_key(es, &st, KEY_APOSTROPHE, 0, NULL);                       /* dead ´ */
+    KCHECK_EQ(type_key(es, &st, KEY_O, 0, NULL), 0xF3);
+    KCHECK_EQ(type_key(es, &st, KEY_EQUAL, MOD_LEFT_SHIFT, NULL), 0xBF); /* ¿ */
+}
+
+/* ----------------------------------------------------- tty bytes -- */
+
+static size_t translate(uint16_t key, uint32_t codepoint, uint32_t mods,
+                        char *out, bool *interrupt)
+{
+    struct input_event e = {
+        .type = INPUT_EVENT_KEY, .key = key, .action = KEY_ACTION_PRESS,
+        .codepoint = codepoint, .modifiers = (uint16_t)mods,
+    };
+    size_t n = tty_translate(&e, out, interrupt);
+    out[n] = '\0';
+    return n;
+}
+
+KTEST(tty_turns_keys_into_terminal_bytes)
+{
+    char out[TTY_SEQUENCE_MAX + 1];
+    bool interrupt;
+
+    KCHECK_EQ(translate(KEY_A, 'a', 0, out, &interrupt), 1);
+    KCHECK_STR_EQ(out, "a");
+    KCHECK_EQ(translate(KEY_2, 0xE9, 0, out, &interrupt), 2);          /* é */
+    KCHECK_STR_EQ(out, "\xC3\xA9");
+    KCHECK_EQ(translate(KEY_E, 0x20AC, MOD_RIGHT_ALT, out, &interrupt), 3);   /* € */
+    KCHECK_STR_EQ(out, "\xE2\x82\xAC");
+    translate(KEY_UP, 0, 0, out, &interrupt);
+    KCHECK_STR_EQ(out, "\x1b[A");
+    translate(KEY_DELETE, 0, 0, out, &interrupt);
+    KCHECK_STR_EQ(out, "\x1b[3~");
+    translate(KEY_F5, 0, 0, out, &interrupt);
+    KCHECK_STR_EQ(out, "\x1b[15~");
+    translate(KEY_KP_8, 0, 0, out, &interrupt);                        /* Num Lock off */
+    KCHECK_STR_EQ(out, "\x1b[A");
+    translate(KEY_ENTER, 0, 0, out, &interrupt);
+    KCHECK_STR_EQ(out, "\n");
+    translate(KEY_BACKSPACE, 0, 0, out, &interrupt);
+    KCHECK_STR_EQ(out, "\b");
+
+    KCHECK_EQ(translate(KEY_C, 'c', MOD_LEFT_CTRL, out, &interrupt), 0);
+    KCHECK(interrupt);
+    KCHECK_EQ(translate(KEY_D, 'd', MOD_RIGHT_CTRL, out, &interrupt), 1);
+    KCHECK(!interrupt);
+    KCHECK_EQ(out[0], 4);
+    translate(KEY_X, 'x', MOD_LEFT_ALT, out, &interrupt);
+    KCHECK_STR_EQ(out, "\x1bx");
+    KCHECK_EQ(translate(KEY_F1, 0, MOD_LEFT_CTRL, out, &interrupt), 3);
+    KCHECK_EQ(translate(KEY_LEFT_SHIFT, 0, 0, out, &interrupt), 0);
+
+    /* A dead accent that didn't combine comes first. */
+    struct input_event e = {
+        .type = INPUT_EVENT_KEY, .key = KEY_X, .action = KEY_ACTION_PRESS,
+        .codepoint = 'x', .accent = '^',
+    };
+    size_t n = tty_translate(&e, out, &interrupt);
+    out[n] = '\0';
+    KCHECK_STR_EQ(out, "^x");
+    /* Releases and mouse events: nothing. */
+    e.action = KEY_ACTION_RELEASE;
+    KCHECK_EQ(tty_translate(&e, out, &interrupt), 0);
+    struct input_event pointer = { .type = INPUT_EVENT_POINTER, .dx = 5 };
+    KCHECK_EQ(tty_translate(&pointer, out, &interrupt), 0);
+}
+
+/* ---------------------------------------------------------- the hub -- */
+
+static long take_all(struct input_client *c, struct input_event *out, size_t max)
+{
+    return input_read(c, out, max, 0, false);
+}
+
+/* The hub test proper; the caller grabs and always cleans up. */
+static void hub_body(struct ktest_context *ktest_ctx, struct input_client *client,
+                     struct input_event *ev)
+{
+    /* Shift + A. */
+    input_report_key(KEY_LEFT_SHIFT, true);
+    input_report_key(KEY_A, true);
+    input_report_key(KEY_A, false);
+    input_report_key(KEY_LEFT_SHIFT, false);
+    KCHECK_EQ(take_all(client, ev, 16), 4);
+    KCHECK(ev[0].key == KEY_LEFT_SHIFT && ev[0].action == KEY_ACTION_PRESS);
+    KCHECK(ev[0].modifiers & MOD_LEFT_SHIFT);
+    KCHECK_EQ(ev[0].codepoint, 0);
+    KCHECK(ev[1].key == KEY_A && ev[1].codepoint == 'A');
+    KCHECK(ev[2].action == KEY_ACTION_RELEASE && ev[2].codepoint == 0);
+    KCHECK_EQ(ev[3].modifiers & MOD_SHIFT, 0);
+
+    /* Held down: the second press is a repeat; releasing an unpressed
+     * key is ignored; holding Shift doesn't repeat at all. */
+    input_report_key(KEY_B, true);
+    input_report_key(KEY_B, true);
+    input_report_key(KEY_B, false);
+    input_report_key(KEY_C, false);
+    input_report_key(KEY_LEFT_SHIFT, true);
+    input_report_key(KEY_LEFT_SHIFT, true);
+    input_report_key(KEY_LEFT_SHIFT, false);
+    KCHECK_EQ(take_all(client, ev, 16), 5);
+    KCHECK_EQ(ev[1].action, KEY_ACTION_REPEAT);
+    KCHECK_EQ(ev[1].codepoint, 'b');
+
+    /* Caps Lock toggles on press, not on release or repeat. */
+    input_report_key(KEY_CAPS_LOCK, true);
+    input_report_key(KEY_CAPS_LOCK, true);
+    input_report_key(KEY_CAPS_LOCK, false);
+    input_report_key(KEY_D, true);
+    input_report_key(KEY_D, false);
+    KCHECK_EQ(take_all(client, ev, 16), 4);
+    KCHECK(ev[2].modifiers & MOD_CAPS_LOCK);
+    KCHECK_EQ(ev[2].codepoint, 'D');
+    input_report_key(KEY_CAPS_LOCK, true);
+    input_report_key(KEY_CAPS_LOCK, false);
+    take_all(client, ev, 16);
+    struct input_state state;
+    input_get_state(&state);
+    KCHECK_EQ(state.modifiers & MOD_CAPS_LOCK, 0);
+    KCHECK_EQ(state.keys_down[0] | state.keys_down[1], 0);
+
+    /* The layout applies at once, dead keys included. */
+    KCHECK_EQ(input_set_layout("de"), 0);
+    KCHECK_EQ(input_set_layout("klingon"), -ENOENT);
+    input_report_key(KEY_Y, true);
+    input_report_key(KEY_Y, false);
+    input_report_key(KEY_GRAVE, true);
+    input_report_key(KEY_GRAVE, false);
+    input_report_key(KEY_O, true);
+    input_report_key(KEY_O, false);
+    KCHECK_EQ(take_all(client, ev, 16), 6);
+    KCHECK_EQ(ev[0].codepoint, 'z');
+    KCHECK_EQ(ev[2].codepoint, 0);
+    KCHECK_EQ(ev[4].codepoint, 0xF4);                   /* ô */
+    input_set_layout("us");
+
+    /* The pointer: absolute to the corners, then relative, clamped. */
+    input_get_state(&state);
+    int32_t w = (int32_t)state.screen_width, h = (int32_t)state.screen_height;
+    input_report_position(0, 0, 0xFFFF, 0, 0);
+    input_report_position(0xFFFF, 0xFFFF, 0xFFFF, 0, 0);
+    input_report_position(0x8000, 0x8000, 0xFFFF, 0, 0);
+    long n = take_all(client, ev, 16);
+    /* (The first may merge into nothing if we were at 0,0 already, and
+     * plain moves merge while queued: look at the last.) */
+    KCHECK(n >= 1);
+    KCHECK_EQ(ev[n - 1].type, INPUT_EVENT_POINTER);
+    KCHECK_EQ(ev[n - 1].x, (int32_t)(((uint64_t)0x8000 * (uint32_t)(w - 1) + 0x7FFF) / 0xFFFF));
+    KCHECK_EQ(ev[n - 1].y, (int32_t)(((uint64_t)0x8000 * (uint32_t)(h - 1) + 0x7FFF) / 0xFFFF));
+    int32_t x0 = ev[n - 1].x, y0 = ev[n - 1].y;
+
+    /* Three small moves while nobody reads: merged into one. */
+    input_report_motion(3, 1, 0, 0, 0);
+    input_report_motion(4, 2, 0, 0, 0);
+    input_report_motion(-2, 3, 1, 0, 0);
+    KCHECK_EQ(take_all(client, ev, 16), 1);
+    KCHECK_EQ(ev[0].dx, 5);
+    KCHECK_EQ(ev[0].dy, 6);
+    KCHECK_EQ(ev[0].wheel, 1);
+    KCHECK_EQ(ev[0].x, x0 + 5);
+    KCHECK_EQ(ev[0].y, y0 + 6);
+
+    /* A button change is never merged away. */
+    input_report_motion(0, 0, 0, 0, BUTTON_LEFT);
+    input_report_motion(0, 0, 0, 0, 0);
+    KCHECK_EQ(take_all(client, ev, 16), 2);
+    KCHECK(ev[0].buttons == BUTTON_LEFT && ev[0].changed == BUTTON_LEFT);
+    KCHECK(ev[1].buttons == 0 && ev[1].changed == BUTTON_LEFT);
+
+    /* Far off the screen: stopped at the edge. */
+    input_report_motion(100000, -100000, 0, 0, 0);
+    KCHECK_EQ(take_all(client, ev, 16), 1);
+    KCHECK_EQ(ev[0].x, w - 1);
+    KCHECK_EQ(ev[0].y, 0);
+    input_report_motion(10, -10, 0, 0, 0);              /* no change: no event */
+    KCHECK_EQ(take_all(client, ev, 16), 0);
+
+    /* A reader that doesn't keep up: the queue fills, new events are
+     * dropped, and after the backlog one OVERFLOW marks the gap. */
+    for (int i = 0; i < INPUT_QUEUE_SIZE / 2 + 10; i++) {
+        input_report_key(KEY_E, true);
+        input_report_key(KEY_E, false);
+    }
+    long total = 0;
+    bool saw_overflow = false;
+    for (;;) {
+        n = take_all(client, ev, 16);
+        if (n <= 0)
+            break;
+        for (long i = 0; i < n; i++) {
+            if (ev[i].type == INPUT_EVENT_OVERFLOW) {
+                KCHECK(!saw_overflow);
+                KCHECK_EQ(total, INPUT_QUEUE_SIZE);
+                saw_overflow = true;
+            }
+            total++;
+        }
+    }
+    KCHECK(saw_overflow);
+    KCHECK_EQ(total, INPUT_QUEUE_SIZE + 1);
+    /* ... and it works normally again. */
+    input_report_key(KEY_E, true);
+    input_report_key(KEY_E, false);
+    KCHECK_EQ(take_all(client, ev, 16), 2);
+
+    /* Waiting with a deadline and nothing happening: 0 after the wait. */
+    uint64_t start = timer_uptime_ms();
+    KCHECK_EQ(input_read(client, ev, 16, timer_deadline_ms(30), false), 0);
+    KCHECK(timer_uptime_ms() - start >= 20);
+}
+
+KTEST(input_hub_delivers_merges_and_limits)
+{
+    struct input_client *client = kzalloc(sizeof *client);
+    struct input_client *other = kzalloc(sizeof *other);
+    struct input_event *ev = kmalloc(16 * sizeof *ev);
+    KCHECK(client != NULL && other != NULL && ev != NULL);
+    if (client == NULL || other == NULL || ev == NULL)
+        goto out;
+    input_reset_state();
+    input_client_init(client, "ktest");
+    input_client_init(other, "ktest-other");
+    KCHECK_EQ(input_grab(client), 0);
+    KCHECK_EQ(input_grab(other), -EBUSY);       /* one at a time */
+
+    hub_body(ktest_ctx, client, ev);
+
+    input_release(client);
+    KCHECK_EQ(input_read(client, ev, 16, 0, false), -EPIPE);
+    KCHECK_EQ(input_grab(other), 0);            /* free again */
+    input_release(other);
+out:
+    input_set_layout("us");
+    input_reset_state();
+    kfree(client);
+    kfree(other);
+    kfree(ev);
+}
+
+KTEST(input_ctrl_alt_backspace_takes_the_input_back)
+{
+    struct input_client *client = kzalloc(sizeof *client);
+    struct input_event *ev = kmalloc(16 * sizeof *ev);
+    KCHECK(client != NULL && ev != NULL);
+    if (client == NULL || ev == NULL)
+        goto out;
+    input_reset_state();
+    input_client_init(client, "stuck program");
+    KCHECK_EQ(input_grab(client), 0);
+
+    input_report_key(KEY_LEFT_CTRL, true);
+    input_report_key(KEY_LEFT_ALT, true);
+    input_report_key(KEY_BACKSPACE, true);       /* the emergency exit */
+    /* What came before is still delivered; then the reader is told. */
+    KCHECK_EQ(input_read(client, ev, 16, 0, false), 2);
+    KCHECK_EQ(input_read(client, ev, 16, WAIT_FOREVER, false), -EPIPE);
+    struct input_state state;
+    input_get_state(&state);
+    KCHECK_EQ(state.grabbed, 0);
+    KCHECK(!input_revoke_grab());               /* nothing left to take */
+
+    input_report_key(KEY_BACKSPACE, false);     /* to the console now */
+    input_report_key(KEY_LEFT_ALT, false);
+    input_report_key(KEY_LEFT_CTRL, false);
+    input_release(client);
+out:
+    input_reset_state();
+    kfree(client);
+    kfree(ev);
+}
+
+/* -------------------------------------------------- mouse packets -- */
+
+static int feed(struct mouse_parser *p, const uint8_t *bytes, int count,
+                uint64_t now, struct mouse_packet *out)
+{
+    int packets = 0;
+    for (int i = 0; i < count; i++)
+        if (mouse_parser_feed(p, bytes[i], now, out))
+            packets++;
+    return packets;
+}
+
+KTEST(mouse_parser_decodes_and_resynchronises)
+{
+    struct mouse_parser p;
+    struct mouse_packet m;
+    mouse_parser_init(&p, MOUSE_ID_STANDARD);
+
+    static const uint8_t simple[] = { 0x08, 5, 3 };
+    KCHECK_EQ(feed(&p, simple, 3, 1000, &m), 1);
+    KCHECK(m.dx == 5 && m.dy == 3 && m.buttons == 0 && m.wheel == 0);
+
+    /* X negative (9-bit), left button. */
+    static const uint8_t left[] = { 0x08 | 0x10 | 0x01, 0xFB, 0x00 };
+    KCHECK_EQ(feed(&p, left, 3, 1000, &m), 1);
+    KCHECK(m.dx == -5 && m.dy == 0 && m.buttons == BUTTON_LEFT);
+
+    /* Overflow: dropped, but the next packet is fine. */
+    static const uint8_t overflow[] = { 0x48, 1, 1, 0x0A, 1, 2 };
+    KCHECK_EQ(feed(&p, overflow, 6, 1000, &m), 1);
+    KCHECK(m.dx == 1 && m.dy == 2 && m.buttons == BUTTON_RIGHT);
+
+    /* A lost byte: 0x02 can't start a packet (bit 3 clear) and is skipped. */
+    uint64_t before = p.resyncs;
+    static const uint8_t shifted[] = { 0x02, 0x08, 7, 7 };
+    KCHECK_EQ(feed(&p, shifted, 4, 1000, &m), 1);
+    KCHECK(m.dx == 7 && p.resyncs == before + 1);
+
+    /* Half a packet, then silence: the half is forgotten. */
+    static const uint8_t half[] = { 0x08, 9 };
+    static const uint8_t later[] = { 0x08, 2, 2 };
+    KCHECK_EQ(feed(&p, half, 2, 2000, &m), 0);
+    KCHECK_EQ(feed(&p, later, 3, 2100, &m), 1);
+    KCHECK(m.dx == 2 && m.dy == 2);
+
+    /* Wheel mouse: 4th byte, + = down in PS/2, reported as - (up = +). */
+    mouse_parser_init(&p, MOUSE_ID_WHEEL);
+    static const uint8_t wheel[] = { 0x08, 0, 0, 0xFF };
+    KCHECK_EQ(feed(&p, wheel, 4, 3000, &m), 1);
+    KCHECK_EQ(m.wheel, 1);
+
+    /* 5-button mouse: 4-bit wheel and the side buttons. */
+    mouse_parser_init(&p, MOUSE_ID_5BUTTONS);
+    static const uint8_t five[] = { 0x08 | 0x04, 0, 0, 0x20 | 0x01 };
+    KCHECK_EQ(feed(&p, five, 4, 4000, &m), 1);
+    KCHECK_EQ(m.wheel, -1);
+    KCHECK_EQ(m.buttons, BUTTON_MIDDLE | BUTTON_FORWARD);
+}
+
+/* ------------------------------------------------- the real devices -- */
+
+/* The test machine (QEMU, tests/run-tests.sh) has a PS/2 keyboard, a
+ * wheel mouse, and VMware's absolute pointer ("vmport"). */
+KTEST(input_devices_found_on_the_test_machine)
+{
+    struct input_state state;
+    input_get_state(&state);
+    KCHECK(state.devices & INPUT_DEVICE_KEYBOARD);
+    KCHECK(state.devices & INPUT_DEVICE_MOUSE);
+    KCHECK(state.devices & INPUT_DEVICE_WHEEL);
+    KCHECK(state.devices & INPUT_DEVICE_ABSOLUTE);
+    KCHECK(mouse_device_id() >= MOUSE_ID_WHEEL);
+    KCHECK_STR_EQ(state.layout, "us");
+}
+
+/* A program started with Enter must not begin with "Enter released"; and
+ * after the grab ends, the console doesn't get releases of keys it never
+ * saw pressed either. */
+KTEST(input_grab_hides_releases_of_earlier_presses)
+{
+    struct input_client *client = kzalloc(sizeof *client);
+    struct input_event *ev = kmalloc(16 * sizeof *ev);
+    KCHECK(client != NULL && ev != NULL);
+    if (client == NULL || ev == NULL)
+        goto out;
+    input_reset_state();
+    input_report_key(KEY_ENTER, true);          /* goes to the console */
+    tty_discard_input();
+    input_client_init(client, "ktest");
+    KCHECK_EQ(input_grab(client), 0);
+
+    input_report_key(KEY_ENTER, false);         /* hidden */
+    input_report_key(KEY_ENTER, true);
+    input_report_key(KEY_ENTER, false);
+    KCHECK_EQ(input_read(client, ev, 16, 0, false), 2);
+    KCHECK(ev[0].key == KEY_ENTER && ev[0].action == KEY_ACTION_PRESS);
+
+    /* Shift held down across the grab's end: its release changes the
+     * modifier state even though nobody is told. */
+    input_report_key(KEY_LEFT_SHIFT, true);
+    KCHECK_EQ(input_read(client, ev, 16, 0, false), 1);
+    input_release(client);
+    input_report_key(KEY_LEFT_SHIFT, false);
+    struct input_state state;
+    input_get_state(&state);
+    KCHECK_EQ(state.modifiers & MOD_SHIFT, 0);
+out:
+    input_reset_state();
+    tty_discard_input();
+    kfree(client);
+    kfree(ev);
+}

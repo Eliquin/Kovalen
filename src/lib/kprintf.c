@@ -12,6 +12,7 @@
 #include "sync/spinlock.h"
 #include "lib/panic.h"
 #include "arch/x86_64/idt.h"
+#include "arch/x86_64/cpu.h"
 
 /* ================================== output to the screen + serial port === */
 
@@ -29,8 +30,12 @@
  * The one tricky case is printing from an INTERRUPT handler: the thread it
  * interrupted might be holding the lock, and would never get to release
  * it while the handler waits. So in an interrupt handler we only TRY to
- * take the lock; if it's busy, we print without it (text may get mixed,
- * but nothing hangs).
+ * take the lock. If it's busy, the handler must not touch the screen
+ * either: the interrupted thread may be half-way through drawing a
+ * character or scrolling, and two drawers at once corrupt each other's
+ * cursor and state (in the worst case writing outside the screen). So
+ * the message is PARKED in a small buffer, and the thread that holds the
+ * lock prints it when it is done (console_unlock).
  */
 static struct spinlock console_lock = SPINLOCK_INIT("console");
 
@@ -50,18 +55,129 @@ static void emit_to_console(char c, void *context)
     kputc(c);
 }
 
+/* ------------------------------------------------ parked messages -- */
+
+#define PARKED_SIZE 2048
+static char parked[PARKED_SIZE];
+static volatile size_t parked_length;
+static volatile uint64_t parked_lost;   /* characters that didn't fit */
+
+/* Interrupt context, interrupts off: nothing else can touch the buffer. */
+static void park_char(char c, void *context)
+{
+    (void)context;
+    if (parked_length < PARKED_SIZE)
+        parked[parked_length++] = c;
+    else
+        parked_lost++;
+}
+
+/* Print the parked messages. The console lock must be held. */
+static void print_parked_locked(void)
+{
+    for (;;) {
+        char chunk[128];
+        size_t count;
+        uint64_t lost;
+        /* Take a piece with interrupts off (a handler may be adding). */
+        uint64_t flags = irq_save();
+        count = parked_length < sizeof chunk ? parked_length : sizeof chunk;
+        memcpy(chunk, parked, count);
+        memmove(parked, parked + count, parked_length - count);
+        parked_length -= count;
+        lost = parked_length == 0 ? parked_lost : 0;
+        if (parked_length == 0)
+            parked_lost = 0;
+        irq_restore(flags);
+
+        for (size_t i = 0; i < count; i++)
+            kputc(chunk[i]);
+        if (lost > 0) {
+            static const char note[] = "\n[console] some interrupt-time messages were lost\n";
+            for (size_t i = 0; i < sizeof note - 1; i++)
+                kputc(note[i]);
+        }
+        if (count < sizeof chunk)
+            return;
+    }
+}
+
+/* ------------------------------------------------- the mouse pointer -- */
+
+/*
+ * The pointer moves in interrupt handlers (input/input.c), but drawing
+ * on the screen needs the console lock - which the interrupted thread may
+ * hold. So the new position is parked here too; whoever can get the lock
+ * draws it: the interrupt handler right away if the lock is free, else
+ * the lock's holder when it lets go (console_unlock).
+ */
+static volatile int64_t pending_x, pending_y;
+static volatile bool    pending_pointer;
+
+/* Do what interrupt handlers left for us, if the console is free. */
+static void console_catch_up(void)
+{
+    while (pending_pointer || parked_length > 0) {
+        if (!spin_trylock(&console_lock))
+            return;                     /* the holder will do it */
+        screen_update_begin();
+        print_parked_locked();
+        screen_update_end();
+        /* Read the position as a pair, with no interrupt in between. */
+        uint64_t flags = irq_save();
+        int64_t x = pending_x, y = pending_y;
+        bool move = pending_pointer;
+        pending_pointer = false;
+        irq_restore(flags);
+        if (move)
+            screen_pointer_set(x, y);
+        spin_unlock(&console_lock);
+    }
+}
+
+void console_pointer_moved(int64_t x, int64_t y)
+{
+    uint64_t flags = irq_save();
+    pending_x = x;
+    pending_y = y;
+    pending_pointer = true;
+    irq_restore(flags);
+    console_catch_up();
+}
+
+/* Take the console for a batch of output: hide the pointer. */
+static void console_lock_for_output(void)
+{
+    spin_lock(&console_lock);
+    screen_update_begin();
+    print_parked_locked();              /* older messages first */
+}
+
+static void console_unlock(void)
+{
+    print_parked_locked();
+    screen_update_end();
+    spin_unlock(&console_lock);
+    console_catch_up();                 /* anything that came meanwhile */
+}
+
 void kvprintf(const char *format, va_list args)
 {
     if (in_interrupt()) {
-        bool locked = spin_trylock(&console_lock);
+        if (!spin_trylock(&console_lock)) {
+            kvformat(park_char, NULL, format, args);    /* see the top */
+            return;
+        }
+        screen_update_begin();
+        print_parked_locked();
         kvformat(emit_to_console, NULL, format, args);
-        if (locked)
-            spin_unlock(&console_lock);
+        screen_update_end();
+        spin_unlock(&console_lock);
         return;
     }
-    spin_lock(&console_lock);
+    console_lock_for_output();
     kvformat(emit_to_console, NULL, format, args);
-    spin_unlock(&console_lock);
+    console_unlock();
 }
 
 void kprintf(const char *format, ...)
@@ -83,8 +199,8 @@ void kprintf_unlocked(const char *format, ...)
 void console_write(const char *text, size_t length)
 {
     KASSERT(!in_interrupt());
-    spin_lock(&console_lock);
+    console_lock_for_output();
     for (size_t i = 0; i < length; i++)
         kputc(text[i]);
-    spin_unlock(&console_lock);
+    console_unlock();
 }

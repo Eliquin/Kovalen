@@ -32,7 +32,8 @@ understand all of it.
   System calls, an ELF loader, processes (spawn/wait/kill), shared memory
   and message ports for programs to talk to each other, SMEP/SMAP
 - A small C library for programs (`user/`), and programs to try:
-  `hello`, `greet`, `crashme` (17 ways to crash), `spin`, and test programs
+  `hello`, `greet`, `crashme` (17 ways to crash), `spin`, `inputtest` (shows
+  every keyboard and mouse event), and test programs
 - **Files on a real disk**: a PCI bus scan, a SATA (AHCI) driver using DMA
   and interrupts, a write-back block cache, MBR/GPT partitions, and a
   **FAT32** filesystem with long names - the disk can be read by Windows
@@ -40,13 +41,26 @@ understand all of it.
   all in one tree: `/disk` (FAT32), `/tmp` (in RAM), `/bin` (the programs).
   Programs use files through system calls; `fsck` checks and repairs a
   volume; `shutdown` writes everything and powers off through ACPI
+- **Keyboard and mouse**: a PS/2 controller driver; every key (arrows,
+  F-keys, keypad, Pause...), key releases and repeats, the lock LEDs, and
+  keyboard layouts (US, UK, German, French, Spanish, with dead keys: ^ then
+  e = ê); a PS/2 mouse with wheel and 5 buttons; and **VMware's absolute
+  pointer**, so the mouse moves in and out of the VM window without being
+  captured. One input event system serves both: the console turns keys into
+  text (UTF-8, terminal escape codes), and a program can take all keyboard
+  and mouse events for itself (the window manager will). Ctrl+Alt+Backspace
+  takes them back from a program that hangs
+- The console understands UTF-8 (Latin-1 characters such as é ñ ü £) and the
+  common terminal escape codes (cursor movement, erasing, 16 colours), and
+  draws a mouse pointer; the shell's **line editor** has arrow keys,
+  Home/End, Delete and a command history (Up/Down)
 - Drivers: PIT timer (1000 Hz), real-time clock (the date), PS/2 keyboard
-  (with Ctrl+C), PCI, AHCI, ACPI power-off
+  and mouse, VMware pointer, PCI, AHCI, ACPI power-off
 - A little shell: `help`, `clear`, `echo` (also `> file`), `info`, `mem`,
   `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
   `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `df`,
-  `sync`, `disks`, `lspci`, `mount`, `umount`, `format`, `fsck`, `crash`,
-  `reboot`, `shutdown`
+  `sync`, `disks`, `lspci`, `mount`, `umount`, `format`, `fsck`, `keymap`,
+  `input`, `crash`, `reboot`, `shutdown`
 - An automated in-kernel test suite (`make test`)
 
 See [ROADMAP.md](ROADMAP.md) for where it's going: the goal is a simple
@@ -58,7 +72,9 @@ desktop with a file manager.
 src/
   kernel.c            the entry point - START READING HERE
   arch/x86_64/        everything specific to the x86-64 CPU
-  drivers/            hardware: screen, serial, timer, keyboard, PCI, SATA, ACPI
+  drivers/            hardware: screen, serial, timer, PS/2 keyboard and mouse,
+                      VMware pointer, PCI, SATA, ACPI
+  input/              the input hub, keyboard layouts, keys -> console text
   block/              disks: the block cache, partitions, RAM disks
   fs/                 files: the VFS, FAT32, ramfs (/tmp), bootfs (/bin)
   mm/                 memory management
@@ -105,7 +121,7 @@ Read the files in the order the computer runs them:
 | 18 | `src/lib/list.h` | The linked list used everywhere in the kernel |
 | 19 | `src/sched/thread.h`, `context_switch.asm`, `sched.c` | **Multitasking:** threads, switching, the scheduler |
 | 20 | `src/sched/wait.h`, `src/sync/mutex.c`, `semaphore.c` | Sleeping until something happens; locks that sleep |
-| 21 | `src/drivers/keyboard.c` | A real driver: scancodes, Shift, a ring buffer, waking a waiting thread |
+| 21 | `src/drivers/keyboard.c`, `src/input/scancode.c`, `src/input/tty.c` | A real driver: scancodes; turning key presses into text in a ring buffer, and waking a waiting thread |
 | 22 | `src/shell/shell.c` | Putting it together. **Add your own commands here!** |
 | 23 | `src/test/ktest.h`, any `*_test.c` | How the kernel tests itself |
 | 24 | `src/proc/process.h`, `src/arch/x86_64/user_mode.c` | **User mode:** what a process is; FPU state, SMEP/SMAP, the `syscall` instruction |
@@ -125,6 +141,13 @@ Read the files in the order the computer runs them:
 | 38 | `src/fs/fat.h`, `fat.c` | **FAT32:** clusters, the FAT, long names, formatting, checking |
 | 39 | `src/fs/storage.c`, `src/proc/syscall_file.c` | Mounting disks; file system calls from programs |
 | 40 | `src/drivers/acpi.c`, `src/shell/files.c` | Powering off; the file commands of the shell |
+| 41 | `src/drivers/ps2.c` | The PS/2 controller: two devices on one chip, and never hanging on a dead one |
+| 42 | `src/abi/input.h`, `src/input/input.c` | **The input hub:** one event format for every device; modifiers, grabs, merging mouse moves |
+| 43 | `src/input/keymap.c` | Keyboard layouts and dead keys; Unicode code points |
+| 44 | `src/drivers/mouse.c`, `src/drivers/vmmouse.c` | Mouse packets and staying in step; VMware's "backdoor" for the absolute pointer |
+| 45 | `src/drivers/screen.c`, `src/lib/kprintf.c` (again) | UTF-8 and escape codes; drawing a pointer over text; messages from interrupt handlers |
+| 46 | `src/lib/line_edit.c` | A line editor with history, shared by the shell and programs |
+| 47 | `src/proc/syscall_input.c`, `user/programs/inputtest.c` | Giving a program the keyboard and mouse, safely |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -146,7 +169,21 @@ You only need the file `learnos.iso`.
      `C:\Users\<you>\Documents\learnos-serial.txt`.
      The kernel writes its log there, so you can read it even after a crash.
 6. Finish, then **Power on**.
-7. Click inside the VM window to type. Press **Ctrl+Alt** to get your mouse back.
+7. Click inside the VM window to type. The mouse doesn't need to be
+   captured: LearnOS uses VMware's absolute pointer, so it simply follows
+   your mouse over the window (you see LearnOS's own arrow there). If the
+   keyboard is captured, **Ctrl+Alt** gives it back to Windows.
+
+**Keyboard layout.** LearnOS starts with the US layout. If your keyboard is
+different, type `keymap` to see the choices and e.g. `keymap de` (also `uk`,
+`fr`, `es`) to switch. Accent keys work as on Windows: ^ then e types ê.
+`input` shows what LearnOS found (keyboard, mouse type, VMware pointer) and
+`run inputtest` shows every key and mouse event as it happens (Esc stops it).
+
+In the shell, **Up/Down** bring back earlier commands, **Left/Right**,
+**Home/End**, **Backspace/Delete** edit the line, and **Ctrl+C** stops the
+program running in the foreground. If a program that took over the keyboard
+ever hangs, **Ctrl+Alt+Backspace** takes the keyboard back (then Ctrl+C).
 
 BIOS or UEFI firmware both work (*VM Settings → Options → Advanced*). If you
 choose UEFI, keep **Secure Boot off**: the bootloader isn't signed by Microsoft.
@@ -231,6 +268,11 @@ SATA driver tests write to. (These need `dosfstools` and `mtools`; without
 them the host-made disk is skipped.) Inside LearnOS, `run filetest /disk`
 tests the file system calls on the disk from a user program.
 
+The input tests feed made-up scancodes, mouse bytes and key events through
+the decoders, the layouts and the input hub, and check that QEMU's PS/2
+keyboard, wheel mouse and VMware-compatible pointer were all found. To try
+input by hand, `make run` and use `run inputtest`.
+
 To add a test, create or open a `*_test.c` file next to the code and write:
 
 ```c
@@ -276,7 +318,12 @@ try on your own in the meantime:
    `mem` statistics changing, then frees them again.
 5. **Add a `clock` command** that starts a thread printing the time every
    second (`thread_create` + `thread_sleep_ms`), then watch it in `ps`.
-6. **Write `wc` as a program**: count the lines, words and bytes of a file
+6. **Add a keyboard layout** to `src/input/keymap.c` (Italian? Dvorak?),
+   with a test in `src/input/input_test.c`.
+7. **Write a tiny game** with `input_open` / `input_read`: move a `@`
+   around the screen with the arrow keys (escape codes position the
+   cursor: `ESC [ row ; col H`).
+8. **Write `wc` as a program**: count the lines, words and bytes of a file
    with `file_open` and `file_read` (see `user/include/learnos.h`), then
    `run wc /disk/notes.txt`. Programs can be run from the disk too:
    `run /disk/myprog`.
@@ -286,4 +333,4 @@ The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
 ## Credits
 
 - Bootloader: [Limine](https://github.com/limine-bootloader/limine) (BSD license); `src/limine.h` is 0BSD.
-- Font: public domain 8x8 VGA font by Daniel Hepper ([font8x8](https://github.com/dhepper/font8x8)).
+- Font: public domain 8x8 VGA font by Daniel Hepper ([font8x8](https://github.com/dhepper/font8x8)), ASCII and Latin-1.

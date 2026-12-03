@@ -1,0 +1,162 @@
+/*
+ * abi/input.h - keyboard and mouse events: the definitions shared by the
+ * kernel (input/input.h) and user programs (the SYS_INPUT_* system calls).
+ *
+ * THE BIG PICTURE
+ * Every keyboard and mouse driver turns its hardware's bytes into the SAME
+ * kind of message, a `struct input_event`, and hands it to the kernel's
+ * input hub (input/input.c). The hub keeps track of the modifier keys and
+ * the mouse position, works out which character a key types in the chosen
+ * keyboard layout, and delivers the event to ONE place:
+ *
+ *   - normally the text console, which turns key presses into the bytes
+ *     that programs read with SYS_CONSOLE_READ (letters as UTF-8, arrow
+ *     keys as "ESC [ A" ... like a terminal);
+ *   - or the program that has GRABBED the input with SYS_INPUT_OPEN (in
+ *     Stage 8: the window manager). It receives every event, key releases
+ *     and mouse movements included, and nobody else sees them.
+ *
+ * KEY CODES name PHYSICAL keys, by what is printed on them on a US
+ * keyboard: KEY_Q is the key right of Tab, whatever the layout. On a
+ * French keyboard that key types 'a' - which character a key types is in
+ * the event's `codepoint`, computed with the layout. Use `key` for
+ * shortcuts and games (WASD), `codepoint` for text.
+ */
+#ifndef ABI_INPUT_H
+#define ABI_INPUT_H
+
+#include <stdint.h>
+
+enum key_code {
+    KEY_NONE = 0,
+    /* Letters (1-26), by their US position. */
+    KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I, KEY_J,
+    KEY_K, KEY_L, KEY_M, KEY_N, KEY_O, KEY_P, KEY_Q, KEY_R, KEY_S, KEY_T,
+    KEY_U, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z,
+    /* The number row (27-36). */
+    KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_0,
+    /* Typing keys. */
+    KEY_ENTER, KEY_ESCAPE, KEY_BACKSPACE, KEY_TAB, KEY_SPACE,
+    KEY_MINUS,          /* - _ */
+    KEY_EQUAL,          /* = + */
+    KEY_LEFT_BRACKET,   /* [ { */
+    KEY_RIGHT_BRACKET,  /* ] } */
+    KEY_BACKSLASH,      /* \ | (on ISO keyboards: the key left of Enter) */
+    KEY_SEMICOLON,      /* ; : */
+    KEY_APOSTROPHE,     /* ' " */
+    KEY_GRAVE,          /* ` ~ (left of 1) */
+    KEY_COMMA,          /* , < */
+    KEY_PERIOD,         /* . > */
+    KEY_SLASH,          /* / ? */
+    KEY_102ND,          /* ISO keyboards only: the key right of left Shift */
+    /* Function and control keys. */
+    KEY_CAPS_LOCK,
+    KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6,
+    KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F11, KEY_F12,
+    KEY_PRINT_SCREEN, KEY_SCROLL_LOCK, KEY_PAUSE,
+    KEY_INSERT, KEY_HOME, KEY_PAGE_UP, KEY_DELETE, KEY_END, KEY_PAGE_DOWN,
+    KEY_RIGHT, KEY_LEFT, KEY_DOWN, KEY_UP,
+    /* The numeric keypad. */
+    KEY_NUM_LOCK, KEY_KP_SLASH, KEY_KP_STAR, KEY_KP_MINUS, KEY_KP_PLUS,
+    KEY_KP_ENTER,
+    KEY_KP_1, KEY_KP_2, KEY_KP_3, KEY_KP_4, KEY_KP_5,
+    KEY_KP_6, KEY_KP_7, KEY_KP_8, KEY_KP_9, KEY_KP_0, KEY_KP_PERIOD,
+    KEY_MENU,           /* the "context menu" key */
+    /* Modifiers. */
+    KEY_LEFT_CTRL, KEY_LEFT_SHIFT, KEY_LEFT_ALT, KEY_LEFT_SUPER,
+    KEY_RIGHT_CTRL, KEY_RIGHT_SHIFT, KEY_RIGHT_ALT, KEY_RIGHT_SUPER,
+    KEY_COUNT           /* keep last; stays below 128 (a 128-bit "down" map) */
+};
+
+/* Modifier and lock state, in every event (combine with |). */
+#define MOD_LEFT_SHIFT    (1u << 0)
+#define MOD_RIGHT_SHIFT   (1u << 1)
+#define MOD_LEFT_CTRL     (1u << 2)
+#define MOD_RIGHT_CTRL    (1u << 3)
+#define MOD_LEFT_ALT      (1u << 4)
+#define MOD_RIGHT_ALT     (1u << 5)   /* "AltGr" on most European layouts */
+#define MOD_LEFT_SUPER    (1u << 6)   /* the Windows key */
+#define MOD_RIGHT_SUPER   (1u << 7)
+#define MOD_CAPS_LOCK     (1u << 8)
+#define MOD_NUM_LOCK      (1u << 9)
+#define MOD_SCROLL_LOCK   (1u << 10)
+#define MOD_SHIFT  (MOD_LEFT_SHIFT | MOD_RIGHT_SHIFT)
+#define MOD_CTRL   (MOD_LEFT_CTRL  | MOD_RIGHT_CTRL)
+#define MOD_ALT    (MOD_LEFT_ALT   | MOD_RIGHT_ALT)
+#define MOD_SUPER  (MOD_LEFT_SUPER | MOD_RIGHT_SUPER)
+
+/* Mouse buttons (combine with |). */
+#define BUTTON_LEFT       (1u << 0)
+#define BUTTON_RIGHT      (1u << 1)
+#define BUTTON_MIDDLE     (1u << 2)
+#define BUTTON_BACK       (1u << 3)   /* "button 4", the side button */
+#define BUTTON_FORWARD    (1u << 4)   /* "button 5" */
+
+enum input_event_type {
+    INPUT_EVENT_KEY      = 1,
+    INPUT_EVENT_POINTER  = 2,   /* the mouse moved, a button or the wheel */
+    /* The reader was too slow and events were LOST before this one. Key
+     * releases may be missing: ask SYS_INPUT_STATE which keys and buttons
+     * are really down now. */
+    INPUT_EVENT_OVERFLOW = 3,
+};
+
+enum key_action {
+    KEY_ACTION_RELEASE = 0,
+    KEY_ACTION_PRESS   = 1,
+    KEY_ACTION_REPEAT  = 2,     /* held down: the keyboard repeats it */
+};
+
+struct input_event {
+    uint64_t time_ms;           /* uptime when it happened                  */
+    uint16_t type;              /* enum input_event_type                    */
+    uint16_t modifiers;         /* MOD_* after this event                   */
+
+    /* --- INPUT_EVENT_KEY --- */
+    uint16_t key;               /* enum key_code                            */
+    uint16_t action;            /* enum key_action                          */
+    /* The Unicode character this press types in the current layout, or 0
+     * (releases, keys like F1, the first half of a dead-key accent). With
+     * Ctrl or Alt held this is the plain character of the key ('c' for
+     * Ctrl+C), so shortcuts work in every layout. */
+    uint32_t codepoint;
+    /* Rarely non-zero: a dead-key accent (e.g. '^') that could not be
+     * combined with this character. Type it BEFORE `codepoint`. */
+    uint32_t accent;
+
+    /* --- INPUT_EVENT_POINTER --- */
+    uint32_t buttons;           /* BUTTON_* held down after this event      */
+    uint32_t changed;           /* BUTTON_* that went down or up            */
+    int32_t  x, y;              /* pointer position, in screen pixels       */
+    int32_t  dx, dy;            /* how far it moved, in pixels              */
+    int32_t  wheel;             /* scroll steps: + = up (away from you)     */
+    int32_t  hwheel;            /* horizontal steps: + = right              */
+};
+
+/* SYS_INPUT_STATE: what is true RIGHT NOW. */
+#define INPUT_DEVICE_KEYBOARD   (1u << 0)
+#define INPUT_DEVICE_MOUSE      (1u << 1)   /* a PS/2 mouse                    */
+#define INPUT_DEVICE_WHEEL      (1u << 2)   /* ... with a scroll wheel         */
+#define INPUT_DEVICE_5BUTTONS   (1u << 3)   /* ... with back/forward buttons   */
+#define INPUT_DEVICE_ABSOLUTE   (1u << 4)   /* VMware's absolute pointer: the
+                                               mouse enters and leaves the VM
+                                               window freely */
+
+#define INPUT_LAYOUT_NAME_MAX   16
+
+struct input_state {
+    int32_t  x, y;              /* pointer position                         */
+    uint32_t buttons;
+    uint32_t modifiers;
+    uint32_t screen_width;      /* the pointer stays inside this            */
+    uint32_t screen_height;
+    uint32_t devices;           /* INPUT_DEVICE_*                           */
+    uint32_t grabbed;           /* 1 = some program has the input           */
+    uint64_t keys_down[2];      /* bit k = key code k is held down          */
+    uint64_t key_events;        /* totals since boot                        */
+    uint64_t pointer_events;
+    uint64_t dropped_events;    /* lost because a reader was too slow       */
+    char     layout[INPUT_LAYOUT_NAME_MAX];
+};
+
+#endif

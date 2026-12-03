@@ -1,24 +1,17 @@
-/* keyboard.h - the PS/2 keyboard driver. See keyboard.c. */
+/*
+ * keyboard.h - the PS/2 keyboard driver. See keyboard.c.
+ *
+ * The driver only reports which keys go down and up; what they mean (the
+ * layout, Shift, the text the shell reads) is the business of the input
+ * hub (input/input.h) and the console (input/tty.h).
+ */
 #ifndef DRIVERS_KEYBOARD_H
 #define DRIVERS_KEYBOARD_H
 
-#include <stddef.h>
-#include <stdint.h>
 #include <stdbool.h>
 
-void keyboard_init(void);
-
-/* Wait until a key is pressed and return its character. The calling
- * thread sleeps meanwhile; other threads keep running. */
-char keyboard_getc(void);
-
-/* Take up to `max` waiting characters, sleeping until there is at least
- * one. Interruptible waits end with -EINTR when the thread is killed. */
-long keyboard_read(char *out, size_t max, bool interruptible);
-
-/* How many times Ctrl+C has been pressed since boot. Ctrl+C never appears
- * as a character; the shell watches this count instead, to stop the
- * program running in the foreground. */
-uint64_t keyboard_interrupt_count(void);
+/* Set up the keyboard on PS/2 port 1 (after ps2_init, before ps2_start).
+ * false if there is none. */
+bool keyboard_init(void);
 
 #endif
