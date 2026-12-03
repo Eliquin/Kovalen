@@ -1,0 +1,98 @@
+/*
+ * abi/syscall.h - the system call interface: how programs ask the kernel
+ * for things. Shared by the kernel and the user C library.
+ *
+ * HOW A SYSTEM CALL WORKS
+ * A user program runs in ring 3 and can't touch hardware or kernel memory.
+ * To get anything done (print, sleep, allocate memory, start a program) it
+ * executes the `syscall` instruction. The CPU then jumps - in ring 0 - to
+ * the ONE entry point the kernel registered (user_entry.asm). The kernel looks
+ * at the call number, does the work (after checking EVERY argument: the
+ * program may be buggy or malicious), and returns to the program.
+ *
+ * REGISTERS (the same convention as Linux)
+ *   rax                       the call number (enum below)
+ *   rdi, rsi, rdx, r10, r8    arguments 1-5 (r10 instead of rcx, because
+ *                             the CPU overwrites rcx during `syscall`)
+ *   rax on return             the result; negative = -error (abi/errno.h)
+ *   rcx, r11                  destroyed; every other register is kept
+ *
+ * HANDLES
+ * Kernel objects (shared memory, message ports) are referred to by small
+ * numbers, "handles", private to each process - like file descriptors.
+ * Each handle carries RIGHTS: what its holder may do with the object. A
+ * handle can be sent to another process inside a message, optionally with
+ * fewer rights (e.g. give the window manager READ access to your window's
+ * pixels, but not WRITE).
+ */
+#ifndef ABI_SYSCALL_H
+#define ABI_SYSCALL_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+enum syscall_number {
+    SYS_EXIT          = 0,  /* (int code)                                  never returns */
+    SYS_CONSOLE_WRITE = 1,  /* (const char *text, size_t length)           -> bytes written */
+    SYS_CONSOLE_READ  = 2,  /* (char *buffer, size_t capacity)             -> bytes read (waits for >= 1) */
+    SYS_SLEEP         = 3,  /* (uint64_t milliseconds)                     -> 0 */
+    SYS_UPTIME        = 4,  /* ()                                          -> milliseconds since boot */
+    SYS_TIME          = 5,  /* (int64_t *unix_seconds)                     -> 0 */
+    SYS_GETPID        = 6,  /* ()                                          -> process id */
+    SYS_SPAWN         = 7,  /* (const char *program, const char *const *argv, size_t argc) -> child pid */
+    SYS_WAIT          = 8,  /* (int64_t pid, int *exit_code)               -> pid (waits for the child to exit) */
+    SYS_KILL          = 9,  /* (int64_t pid)                               -> 0 (own children only) */
+    SYS_YIELD         = 10, /* ()                                          -> 0 */
+    SYS_MEMORY_MAP    = 11, /* (size_t bytes)                              -> address of new zeroed read/write memory */
+    SYS_MEMORY_UNMAP  = 12, /* (void *address)                             -> 0 (a whole mapping, anonymous or shared) */
+    SYS_HANDLE_CLOSE  = 13, /* (int handle)                                -> 0 */
+    SYS_SHM_CREATE    = 14, /* (size_t bytes)                              -> handle (READ|WRITE|TRANSFER) */
+    SYS_SHM_MAP       = 15, /* (int handle, unsigned map_flags)            -> address */
+    SYS_PORT_CREATE   = 16, /* ()                                          -> handle (SEND|RECEIVE|TRANSFER) */
+    SYS_PORT_PUBLISH  = 17, /* (int handle, const char *name)              -> 0 (needs RECEIVE) */
+    SYS_PORT_LOOKUP   = 18, /* (const char *name)                          -> handle (SEND|TRANSFER) */
+    SYS_PORT_SEND     = 19, /* (int port, const void *data, size_t size, int attach, unsigned attach_rights) -> 0 */
+    SYS_PORT_RECEIVE  = 20, /* (int port, void *buffer, size_t capacity, struct port_message_info *info, uint64_t timeout_ms) -> size */
+    SYS_COUNT
+};
+
+/* Handle rights. */
+#define RIGHT_READ      (1u << 0)   /* shared memory: map it readable         */
+#define RIGHT_WRITE     (1u << 1)   /* shared memory: map it writable         */
+#define RIGHT_SEND      (1u << 2)   /* port: send messages to it              */
+#define RIGHT_RECEIVE   (1u << 3)   /* port: receive (only its creator)       */
+#define RIGHT_TRANSFER  (1u << 4)   /* may be sent to another process         */
+
+/* SYS_SHM_MAP flags. */
+#define MAP_READ        (1u << 0)
+#define MAP_WRITE       (1u << 1)
+
+/* Messages. */
+#define PORT_MESSAGE_MAX   256      /* bytes of data per message              */
+#define PORT_QUEUE_MAX     64       /* messages waiting before send says EAGAIN */
+#define PORT_NAME_MAX      32       /* including the terminating '\0'         */
+#define NO_HANDLE          (-1)     /* "no handle attached"                   */
+#define TIMEOUT_FOREVER    UINT64_MAX
+
+/* Filled in by SYS_PORT_RECEIVE. */
+struct port_message_info {
+    int64_t  sender_pid;    /* who sent it                                    */
+    int32_t  handle;        /* attached handle, now in YOUR table, or NO_HANDLE */
+    uint32_t size;          /* bytes of data                                  */
+};
+
+/* Limits. */
+#define SPAWN_MAX_ARGS        32
+#define SPAWN_MAX_ARG_BYTES   4096  /* all argument strings together          */
+#define PROGRAM_NAME_MAX      64
+
+/*
+ * Exit codes chosen by the KERNEL, for processes that didn't exit by
+ * themselves. Normal programs use 0..255.
+ */
+#define EXIT_KILLED            (-1000)                  /* SYS_KILL / `kill`  */
+#define EXIT_CRASHED(vector)   (-1100 - (int)(vector))  /* CPU exception      */
+#define EXIT_IS_CRASH(code)    ((code) <= -1100 && (code) > -1132)
+#define EXIT_CRASH_VECTOR(code) (-(code) - 1100)
+
+#endif

@@ -11,7 +11,10 @@
 #   1. compile every .c file into a .o (object) file with gcc
 #   2. assemble every .asm file into a .o file with nasm
 #   3. link all .o files together into ONE program: build/kernel.elf
-#   4. put kernel.elf + the Limine bootloader + limine.conf into an ISO image
+#   4. compile the user programs (user/) into separate ELF files
+#   5. put kernel.elf + the programs + the Limine bootloader + limine.conf
+#      into an ISO image. Limine loads the programs into memory as "modules"
+#      for us, so the kernel can start them without a disk driver.
 # =============================================================================
 
 # Where the Limine bootloader files live. They are downloaded automatically
@@ -62,7 +65,32 @@ ASM_SOURCES := $(shell find src -name '*.asm')
 OBJECTS     := $(patsubst src/%.c,build/obj/%.o,$(C_SOURCES)) \
                $(patsubst src/%.asm,build/obj/%.asm.o,$(ASM_SOURCES))
 
+# -----------------------------------------------------------------------------
+# User programs. They are ordinary (if small) C programs, compiled for ring 3:
+#   - no -mcmodel=kernel: they live at 0x400000, in the lower half
+#   - floating point and SSE are allowed: the kernel saves those registers
+#     for each program
+#   - -Iuser/include for learnos.h, the user library
+# They share a few files with the kernel: the ABI headers (src/abi/), the
+# string functions and the printf formatter (src/lib/), compiled again with
+# these flags.
+# -----------------------------------------------------------------------------
+USER_CFLAGS := -std=gnu11 -O2 -g -Wall -Wextra -Werror \
+               -ffreestanding -fno-stack-protector -fno-stack-check \
+               -fno-PIC -fno-PIE -fno-omit-frame-pointer -m64 -march=x86-64 \
+               -fno-tree-loop-distribute-patterns \
+               -Isrc -Iuser/include -MMD -MP
+USER_LDFLAGS := -nostdlib -static -z max-page-size=0x1000 -T user/user.ld
+
+USER_LIB_OBJECTS := build/user/lib/crt0.asm.o \
+                    $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/lib/*.c)) \
+                    build/user/lib/string.o build/user/lib/format.o
+PROGRAMS     := $(sort $(basename $(notdir $(wildcard user/programs/*.c))))
+PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
+
 .PHONY: all test run clean distclean
+# Keep the intermediate object files (make would delete them otherwise).
+.SECONDARY:
 
 all: learnos.iso
 
@@ -83,6 +111,48 @@ build/kernel.elf: $(OBJECTS) linker.ld
 	@echo "  LD   $@"
 	@ld $(LDFLAGS) $(OBJECTS) -o $@
 
+# --- step 4: user programs -------------------------------------------------
+build/user/lib/%.o: user/lib/%.c GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $< (user)"
+	@gcc $(USER_CFLAGS) -c $< -o $@
+
+build/user/lib/%.o: src/lib/%.c GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $< (user)"
+	@gcc $(USER_CFLAGS) -c $< -o $@
+
+build/user/lib/crt0.asm.o: user/lib/crt0.asm GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  ASM  $<"
+	@nasm -f elf64 -g $< -o $@
+
+build/user/programs/%.o: user/programs/%.c GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $<"
+	@gcc $(USER_CFLAGS) -c $< -o $@
+
+build/user/bin/%: build/user/programs/%.o $(USER_LIB_OBJECTS) user/user.ld
+	@mkdir -p $(dir $@)
+	@echo "  LD   $@"
+	@ld $(USER_LDFLAGS) $< $(USER_LIB_OBJECTS) -o $@
+
+# The Limine configuration with one "module_path" line per program, so the
+# bootloader loads them all (see src/proc/programs.c).
+define make_conf
+	@mkdir -p build
+	@cp $(1) $(2)
+	@for program in $(PROGRAMS); do \
+	    echo "    module_path: boot():/boot/bin/$$program" >> $(2); \
+	done
+endef
+
+build/limine.conf: limine.conf GNUmakefile $(PROGRAM_ELFS)
+	$(call make_conf,limine.conf,$@)
+
+build/limine-test.conf: tests/limine-test.conf GNUmakefile $(PROGRAM_ELFS)
+	$(call make_conf,tests/limine-test.conf,$@)
+
 # --- download Limine (the bootloader) once ----------------------------------
 # We use the prebuilt "binary" branch, so nothing has to be compiled except
 # the small `limine` helper tool that makes the ISO bootable from a hard disk.
@@ -91,7 +161,7 @@ $(LIMINE_DIR):
 	    --branch=v9.x-binary --depth=1 $(LIMINE_DIR)
 	$(MAKE) -C $(LIMINE_DIR)
 
-# --- step 4: build a bootable ISO -------------------------------------------
+# --- step 5: build a bootable ISO -------------------------------------------
 # make_iso(config file, output iso): the normal ISO and the test ISO contain
 # the SAME kernel; only limine.conf differs (the test one passes "selftest"
 # on the kernel command line).
@@ -100,8 +170,9 @@ $(LIMINE_DIR):
 define make_iso
 	@echo "  ISO  $(2)"
 	@rm -rf build/iso_root
-	@mkdir -p build/iso_root/boot/limine build/iso_root/EFI/BOOT
+	@mkdir -p build/iso_root/boot/limine build/iso_root/boot/bin build/iso_root/EFI/BOOT
 	@cp build/kernel.elf build/iso_root/boot/kernel.elf
+	@cp $(PROGRAM_ELFS) build/iso_root/boot/bin/
 	@cp $(1) build/iso_root/boot/limine/limine.conf
 	@cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
 	   $(LIMINE_DIR)/limine-uefi-cd.bin build/iso_root/boot/limine/
@@ -115,11 +186,11 @@ define make_iso
 	@./$(LIMINE_DIR)/limine bios-install $(2) >/dev/null 2>&1
 endef
 
-learnos.iso: build/kernel.elf limine.conf | $(LIMINE_DIR)
-	$(call make_iso,limine.conf,$@)
+learnos.iso: build/kernel.elf build/limine.conf $(PROGRAM_ELFS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine.conf,$@)
 
-build/learnos-test.iso: build/kernel.elf tests/limine-test.conf | $(LIMINE_DIR)
-	$(call make_iso,tests/limine-test.conf,$@)
+build/learnos-test.iso: build/kernel.elf build/limine-test.conf $(PROGRAM_ELFS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-test.conf,$@)
 
 # --- automated tests ---------------------------------------------------------
 # Boots the test ISO in QEMU with no window. The kernel runs all its tests,
@@ -140,4 +211,5 @@ distclean: clean
 	rm -rf $(LIMINE_DIR)
 
 # Header dependencies written by gcc -MMD (ignored if they don't exist yet).
--include $(OBJECTS:.o=.d)
+-include $(OBJECTS:.o=.d) $(USER_LIB_OBJECTS:.o=.d) \
+         $(patsubst %,build/user/programs/%.d,$(PROGRAMS))

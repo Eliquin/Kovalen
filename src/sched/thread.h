@@ -59,6 +59,8 @@ enum thread_state {
 /* A thread runs this function. Its return value is the exit code. */
 typedef int (*thread_entry_t)(void *argument);
 
+struct process;
+
 struct thread {
     /* Where the thread's stack pointer was when it was switched out.
      * context_switch.asm saves and loads it. */
@@ -93,6 +95,12 @@ struct thread {
     uint64_t           cpu_ticks;       /* total CPU time used, in ticks     */
 
     struct wait_queue  exit_waiters;    /* threads in thread_join()          */
+
+    /* User programs (Stage 4). For kernel threads these are NULL/false. */
+    struct process    *process;         /* the program this thread runs      */
+    void              *fpu_state;       /* its saved FPU/SSE registers       */
+    bool               interruptible;   /* in an interruptible wait?         */
+    volatile bool      stop_requested;  /* thread_interrupt() was called     */
 };
 
 /*
@@ -101,6 +109,22 @@ struct thread {
  * Returns NULL if there isn't enough memory.
  */
 struct thread *thread_create(const char *name, thread_entry_t entry, void *argument);
+
+/*
+ * Like thread_create, but the thread belongs to a user process: the
+ * scheduler loads the process's address space and FPU state whenever it
+ * runs. The thread holds a reference to the process until it has exited
+ * (see process_thread_released). Starts immediately.
+ */
+struct thread *thread_create_for_process(const char *name, thread_entry_t entry,
+                                         void *argument, struct process *process);
+
+/*
+ * Ask a thread to stop: sets stop_requested and, if the thread is in an
+ * interruptible wait, ends that wait with -EINTR. The thread itself acts
+ * on the request (user threads: before returning to the program).
+ */
+void thread_interrupt(struct thread *t);
 
 /* Wait until `t` has finished; return its exit code; release the handle. */
 int  thread_join(struct thread *t);

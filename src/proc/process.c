@@ -1,0 +1,473 @@
+/*
+ * process.c - creating, running, ending and cleaning up processes.
+ * Read process.h first.
+ *
+ * LOCKING
+ * `process_lock` protects the relationships between processes: the list
+ * of all processes, parents and children, states and exit codes, and the
+ * reference counts. Each process's memory has its own mutex (see
+ * process_memory.c); its handle table has its own lock.
+ */
+#include "proc/process.h"
+#include "drivers/timer.h"
+#include "proc/elf.h"
+#include "proc/programs.h"
+#include "proc/shm.h"
+#include "sched/thread.h"
+#include "arch/x86_64/idt.h"
+#include "arch/x86_64/cpu.h"
+#include "arch/x86_64/user_mode.h"
+#include "mm/vmm.h"
+#include "mm/kheap.h"
+#include "mm/memory.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+#include "lib/panic.h"
+#include "lib/kprintf.h"
+
+#define PROCESS_MAGIC 0x50524f4345535321ull     /* "PROCESS!" */
+
+static struct spinlock process_lock = SPINLOCK_INIT("processes");
+static struct list_node all_processes = LIST_INIT(all_processes);
+static int64_t next_pid = 1;
+
+/* The program that owns the keyboard (see process_set_foreground). */
+static int64_t foreground_pid;
+static struct wait_queue foreground_waiters =
+    WAIT_QUEUE_INIT(foreground_waiters, "console foreground");
+
+static void check_process(const struct process *p)
+{
+    if (p->magic != PROCESS_MAGIC)
+        panic("process descriptor %p is corrupted", (const void *)p);
+}
+
+int64_t process_pid(const struct process *p)
+{
+    return p->pid;
+}
+
+struct process *process_current(void)
+{
+    struct thread *t = thread_current();
+    return t ? t->process : NULL;
+}
+
+struct address_space *process_address_space(struct process *p)
+{
+    return p->space;
+}
+
+/* ------------------------------------------------------------ lifetime -- */
+
+/* Drop a reference, process_lock held. Returns true if it was the last
+ * one: the caller must then call free_process() after unlocking. */
+/* A finished process whose exit code was collected is gone as far as
+ * anyone can tell - even if its thread is still finishing its last steps
+ * and holds the final reference for a moment longer. */
+static bool visible(const struct process *p)
+{
+    return !(p->state == PROCESS_ZOMBIE && p->handle_released);
+}
+
+static bool put_locked(struct process *p)
+{
+    KASSERT(p->references > 0);
+    if (--p->references > 0)
+        return false;
+    list_remove(&p->all_node);
+    return true;
+}
+
+/*
+ * Free the descriptor. By now the process has exited (memory, handles and
+ * address space are already gone) or never started. Must be safe with
+ * interrupts off: the scheduler calls it (see process_thread_released).
+ */
+static void free_process(struct process *p)
+{
+    KASSERT(p->space == NULL);
+    if (p->thread != NULL)
+        thread_detach(p->thread);
+    p->magic = 0;
+    kfree(p);
+}
+
+void process_put(struct process *p)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    bool last = put_locked(p);
+    spin_unlock_irqrestore(&process_lock, flags);
+    if (last)
+        free_process(p);
+}
+
+void process_thread_acquired(struct process *p)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    p->references++;
+    spin_unlock_irqrestore(&process_lock, flags);
+}
+
+void process_thread_released(struct process *p)
+{
+    process_put(p);
+}
+
+/* ------------------------------------------------------------- starting -- */
+
+/* Build a new, empty process (not yet visible to anyone). */
+static struct process *process_allocate(const char *name)
+{
+    struct process *p = kzalloc(sizeof *p);
+    if (p == NULL)
+        return NULL;
+    p->space = vmm_space_create();
+    if (p->space == NULL) {
+        kfree(p);
+        return NULL;
+    }
+    p->magic = PROCESS_MAGIC;
+    strlcpy(p->name, name, sizeof p->name);
+    mutex_init(&p->memory_lock, "process memory");
+    list_init(&p->regions);
+    handle_table_init(&p->handles);
+    list_init(&p->children);
+    list_node_init(&p->sibling_node);
+    list_node_init(&p->all_node);
+    wait_queue_init(&p->exit_waiters, "process exit");
+    p->state = PROCESS_ALIVE;
+    p->references = 1;              /* the creator's */
+    return p;
+}
+
+/* Undo process_allocate + whatever was mapped (spawn failed half-way). */
+static void process_discard(struct process *p)
+{
+    process_free_all_memory(p);
+    vmm_space_destroy(p->space);
+    p->space = NULL;
+    free_process(p);
+}
+
+/*
+ * Put the arguments on the new program's stack:
+ *
+ *   USER_STACK_TOP  -> +---------------------------+
+ *                      | "hello\0" "world\0" ...   |  the strings
+ *                      +---------------------------+
+ *                      | argv[0] argv[1] ... NULL  |  pointers to them
+ *   initial rsp     -> +---------------------------+  (16-byte aligned)
+ *
+ * main() receives argc and argv in registers (rdi, rsi).
+ */
+static int push_arguments(struct process *p, const char *const *argv, size_t argc)
+{
+    if (argc > SPAWN_MAX_ARGS)
+        return -E2BIG;
+    size_t strings_size = 0;
+    for (size_t i = 0; i < argc; i++)
+        strings_size += strlen(argv[i]) + 1;
+    if (strings_size > SPAWN_MAX_ARG_BYTES)
+        return -E2BIG;
+
+    uint64_t strings = ALIGN_DOWN(USER_STACK_TOP - strings_size, 8);
+    uint64_t pointers = strings - (argc + 1) * sizeof(uint64_t);
+    uint64_t rsp = ALIGN_DOWN(pointers, 16);
+    if (pointers - rsp < 8)
+        rsp -= 16;          /* keep a gap: nothing below argv is live data */
+
+    uint64_t string_address = strings;
+    for (size_t i = 0; i < argc; i++) {
+        size_t length = strlen(argv[i]) + 1;
+        int err = process_write_memory(p, string_address, argv[i], length);
+        if (err == 0)
+            err = process_write_memory(p, pointers + i * 8, &string_address, 8);
+        if (err < 0)
+            return err;
+        string_address += length;
+    }
+    uint64_t null_pointer = 0;
+    int err = process_write_memory(p, pointers + argc * 8, &null_pointer, 8);
+    if (err < 0)
+        return err;
+
+    p->start_stack = rsp;
+    p->start_argc = argc;
+    p->start_argv = pointers;
+    return 0;
+}
+
+/* The first code the new process's thread runs (still in the kernel). */
+static int process_thread_main(void *argument)
+{
+    struct process *p = argument;
+    /* Killed before it even started? Then don't. */
+    process_return_to_user_check();
+    user_enter(p->start_entry, p->start_stack, p->start_argc, p->start_argv);
+}
+
+int process_spawn(const char *program, const char *const *argv, size_t argc,
+                  struct process *parent, struct process **out)
+{
+    const void *image;
+    size_t image_size;
+    if (!program_find(program, &image, &image_size))
+        return -ENOENT;
+
+    struct process *p = process_allocate(program);
+    if (p == NULL)
+        return -ENOMEM;
+
+    int err = elf_load(p, image, image_size, &p->start_entry);
+    if (err == 0)
+        err = process_map_fixed(p, USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE,
+                                USER_STACK_PAGES, VMM_WRITE, REGION_STACK);
+    if (err == 0)
+        err = push_arguments(p, argv, argc);
+    if (err < 0) {
+        process_discard(p);
+        return err;
+    }
+
+    /* Make it known, then start its thread. Interrupts stay off from
+     * here until p->thread is set, so the new thread can't run (or be
+     * killed) before that. */
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    if (parent != NULL && parent->state != PROCESS_ALIVE) {
+        spin_unlock_irqrestore(&process_lock, flags);
+        process_discard(p);
+        return -ESRCH;
+    }
+    p->pid = next_pid++;
+    p->parent = parent;
+    if (parent != NULL)
+        list_push_back(&parent->children, &p->sibling_node);
+    list_push_back(&all_processes, &p->all_node);
+    spin_unlock(&process_lock);         /* interrupts remain off */
+
+    struct thread *t = thread_create_for_process(program, process_thread_main, p, p);
+    if (t == NULL) {
+        spin_lock(&process_lock);
+        list_remove(&p->sibling_node);
+        list_remove(&p->all_node);
+        spin_unlock_irqrestore(&process_lock, flags);
+        process_discard(p);
+        return -ENOMEM;
+    }
+    p->thread = t;
+    irq_restore(flags);
+
+    *out = p;
+    return 0;
+}
+
+/* ------------------------------------------------------------- waiting -- */
+
+int process_wait(struct process *p, int *exit_code, bool interruptible, uint64_t deadline)
+{
+    check_process(p);
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    int result = 0;
+    while (p->state != PROCESS_ZOMBIE) {
+        if (deadline != WAIT_FOREVER && timer_ticks() >= deadline) {
+            result = -ETIMEDOUT;
+            break;
+        }
+        result = interruptible
+            ? wait_queue_wait_interruptible(&p->exit_waiters, &process_lock, deadline)
+            : wait_queue_wait(&p->exit_waiters, &process_lock, deadline);
+        if (result == -EINTR)
+            break;
+        result = 0;             /* woken or timed out: look again */
+    }
+    if (result == 0 && exit_code != NULL)
+        *exit_code = p->exit_code;
+    spin_unlock_irqrestore(&process_lock, flags);
+    return result;
+}
+
+void process_release(struct process *p)
+{
+    check_process(p);
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    if (p->handle_released)
+        panic("process %ld: creator's handle released twice", p->pid);
+    p->handle_released = true;
+    list_remove(&p->sibling_node);      /* no longer the parent's child */
+    p->parent = NULL;
+    bool last = put_locked(p);
+    spin_unlock_irqrestore(&process_lock, flags);
+    if (last)
+        free_process(p);
+}
+
+struct process *process_find(int64_t pid)
+{
+    struct process *found = NULL;
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    list_for_each(node, &all_processes) {
+        struct process *p = list_entry(node, struct process, all_node);
+        if (p->pid == pid && visible(p)) {
+            found = p;
+            p->references++;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return found;
+}
+
+int process_kill(struct process *p)
+{
+    check_process(p);
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    int result = -ESRCH;
+    if (p->state == PROCESS_ALIVE && p->thread != NULL) {
+        thread_interrupt(p->thread);
+        result = 0;
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return result;
+}
+
+/* ------------------------------------------------------------- ending -- */
+
+void process_exit(int exit_code)
+{
+    struct process *p = process_current();
+    KASSERT(p != NULL);
+    check_process(p);
+    sched_assert_may_block();
+
+    /* 1. Close every handle: ports it receives on die, objects it was the
+     *    last user of are freed. */
+    handle_table_close_all(&p->handles);
+
+    /* 2. Its memory. First leave its address space (we are running on
+     *    it!), so that from now on the scheduler gives this thread the
+     *    kernel's page tables. */
+    uint64_t flags = irq_save();
+    struct address_space *space = p->space;
+    p->space = NULL;
+    vmm_activate(NULL);
+    irq_restore(flags);
+    process_free_all_memory(p);
+    vmm_space_destroy(space);
+
+    /* 3. Its children carry on without a parent; nobody will collect
+     *    their exit codes, so they are freed as soon as they finish. */
+    struct list_node orphans = LIST_INIT(orphans);
+    flags = spin_lock_irqsave(&process_lock);
+    while (!list_empty(&p->children)) {
+        struct list_node *node = list_pop_front(&p->children);
+        list_push_back(&orphans, node);
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    struct list_node *node;
+    while ((node = list_pop_front(&orphans)) != NULL)
+        process_release(list_entry(node, struct process, sibling_node));
+
+    /* 4. Become a zombie: record the exit code and tell anyone waiting. */
+    flags = spin_lock_irqsave(&process_lock);
+    p->exit_code = exit_code;
+    p->state = PROCESS_ZOMBIE;
+    wait_queue_wake_all(&p->exit_waiters);
+    spin_unlock_irqrestore(&process_lock, flags);
+
+    /* 5. End the thread. When the scheduler has freed its stack, it drops
+     *    the thread's reference to this process (process_thread_released). */
+    thread_exit(exit_code);
+}
+
+/* Explain what the program did wrong, in words. */
+void process_crash(const struct interrupt_frame *frame)
+{
+    struct process *p = process_current();
+    KASSERT(p != NULL);
+
+    kprintf("\n[process %ld '%s' crashed: %s", p->pid, p->name,
+            exception_name(frame->vector));
+    if (frame->vector == 14) {
+        uint64_t address = read_cr2();
+        uint64_t e = frame->error_code;
+        kprintf("\n  %s address %p (%s)",
+                (e & 0x10) ? "executing code at" : (e & 2) ? "writing to" : "reading from",
+                (void *)address,
+                address >= 0xffff800000000000ull ? "kernel memory - not allowed"
+                : address >= USER_SPACE_END ? "not a valid address at all"
+                : (e & 1) ? "not allowed there" : "nothing mapped there");
+    }
+    kprintf("\n  at rip=%p rsp=%p - only this program was ended]\n",
+            (void *)frame->rip, (void *)frame->rsp);
+
+    process_exit(EXIT_CRASHED(frame->vector));
+}
+
+void process_return_to_user_check(void)
+{
+    struct thread *t = thread_current();
+    if (t->process != NULL && t->stop_requested) {
+        interrupts_enable();
+        process_exit(EXIT_KILLED);
+    }
+}
+
+/* ---------------------------------------------------------- statistics -- */
+
+size_t process_snapshot(struct process_info *out, size_t max)
+{
+    size_t count = 0;
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    list_for_each(node, &all_processes) {
+        if (count == max)
+            break;
+        const struct process *p = list_entry(node, struct process, all_node);
+        if (!visible(p))
+            continue;
+        struct process_info *info = &out[count++];
+        info->pid = p->pid;
+        info->parent_pid = p->parent ? p->parent->pid : 0;
+        memcpy(info->name, p->name, sizeof info->name);
+        info->state = p->state;
+        info->exit_code = p->exit_code;
+        info->memory_pages = p->private_pages;
+        info->handles = handle_count((struct handle_table *)&p->handles);
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return count;
+}
+
+/* ------------------------------------------------------- the foreground -- */
+
+void process_set_foreground(int64_t pid)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    foreground_pid = pid;
+    wait_queue_wake_all(&foreground_waiters);
+    spin_unlock_irqrestore(&process_lock, flags);
+}
+
+/* Is `p`, or one of its ancestors, the foreground process? */
+static bool in_foreground_locked(const struct process *p)
+{
+    for (; p != NULL; p = p->parent)
+        if (p->pid == foreground_pid)
+            return true;
+    return false;
+}
+
+int process_wait_for_foreground(struct process *p)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    int result = 0;
+    while (!in_foreground_locked(p)) {
+        result = wait_queue_wait_interruptible(&foreground_waiters, &process_lock,
+                                               WAIT_FOREVER);
+        if (result == -EINTR)
+            break;
+        result = 0;
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return result;
+}

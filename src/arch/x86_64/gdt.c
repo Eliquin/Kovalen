@@ -16,8 +16,15 @@
  *   0x00  the "null" entry - must exist, must be all zeros
  *   0x08  kernel code      - ring 0, executable, 64-bit
  *   0x10  kernel data      - ring 0, writable
- *   0x18  the TSS          - 16 bytes, so it uses two slots
- * (User-mode code/data entries are added in Stage 4.)
+ *   0x18  user data        - ring 3, writable
+ *   0x20  user code        - ring 3, executable, 64-bit
+ *   0x28  the TSS          - 16 bytes, so it uses two slots
+ * The order kernel code, kernel data, user data, user code is NOT a free
+ * choice: the `syscall` instruction computes the selectors from one base
+ * number, assuming exactly this order (see syscall.c).
+ *
+ * A selector's lowest two bits are the "requested privilege level": user
+ * code runs with CS = 0x20 | 3 = 0x23 and SS = 0x18 | 3 = 0x1B.
  *
  * ============================================================== THE TSS ===
  * The Task State Segment was once used for hardware task switching. In
@@ -36,6 +43,12 @@
  * error report instead. NMI and machine check get their own stacks too,
  * because they can arrive at any moment, even in the middle of a stack
  * switch.
+ *
+ * The TSS has a second job since Stage 4: RSP0, the stack the CPU switches
+ * to when an interrupt arrives while a USER program runs. A user program's
+ * stack can't be trusted (it may point anywhere), so the CPU always moves
+ * to a kernel stack first. Every thread has its own kernel stack, so the
+ * scheduler updates RSP0 on every thread switch (gdt_set_kernel_stack).
  */
 #include <stdint.h>
 #include "arch/x86_64/gdt.h"
@@ -84,12 +97,17 @@ static uint8_t machine_check_stack[IST_STACK_SIZE] __attribute__((aligned(16)));
  * double fault, then a triple fault, and the computer instantly resets.
  * (We also pre-set the accessed bits, so the CPU has less reason to write.)
  */
-static uint64_t gdt[5] = {
+static uint64_t gdt[7] = {
     [0] = 0x0000000000000000,   /* 0x00: null                               */
     [1] = 0x00AF9B000000FFFF,   /* 0x08: kernel code                        */
     [2] = 0x00CF93000000FFFF,   /* 0x10: kernel data                        */
-    /* [3] and [4]: the TSS entry, filled in by gdt_init() because it
-     * contains the TSS's address, which is only known at link time. */
+    /* User entries: the same, but with privilege level 3 in the access
+     * byte: 0xF3 = 1111 0011 (present, ring 3, data, writable, accessed),
+     * 0xFB = 1111 1011 (present, ring 3, code, readable, accessed). */
+    [3] = 0x00CFF3000000FFFF,   /* 0x18: user data                          */
+    [4] = 0x00AFFB000000FFFF,   /* 0x20: user code                          */
+    /* [5] and [6]: the TSS entry, filled in by gdt_init() because it
+     * contains the TSS's address, which is only known at run time. */
 };
 
 /* The structure for the LGDT instruction: table size - 1, and address. */
@@ -117,8 +135,13 @@ static void set_tss_entry(void)
     low |= ((limit >> 16) & 0xF) << 48;         /* limit bits 16-19        */
     low |= ((base >> 24) & 0xFF) << 56;         /* base bits 24-31         */
 
-    gdt[3] = low;
-    gdt[4] = base >> 32;                        /* base bits 32-63         */
+    gdt[5] = low;
+    gdt[6] = base >> 32;                        /* base bits 32-63         */
+}
+
+void gdt_set_kernel_stack(uint64_t stack_top)
+{
+    tss.rsp[0] = stack_top;
 }
 
 void gdt_init(void)
@@ -168,7 +191,7 @@ void gdt_init(void)
         "lretq\n"
         "1:\n"
 
-        /* Load the Task Register: "the TSS is at GDT entry 0x18". */
+        /* Load the Task Register: "the TSS is at GDT entry 0x28". */
         "mov %3, %%ax\n"
         "ltr %%ax\n"
         :

@@ -45,6 +45,7 @@
 #include <stdbool.h>
 #include "mm/vmm.h"
 #include "mm/pmm.h"
+#include "mm/kheap.h"
 #include "mm/memory.h"
 #include "arch/x86_64/paging.h"
 #include "arch/x86_64/cpu.h"
@@ -97,6 +98,8 @@ static uint64_t flags_to_pte(uintptr_t va, unsigned flags)
         pte |= PTE_WRITABLE;
     if (flags & VMM_USER)
         pte |= PTE_USER;
+    if (flags & VMM_SHARED)
+        pte |= PTE_SHARED;
     if (!(flags & VMM_EXEC) && nx_supported)
         pte |= PTE_NX;
     if (flags & VMM_UNCACHED)
@@ -117,6 +120,8 @@ static unsigned pte_to_flags(uint64_t pte)
         flags |= VMM_WRITE;
     if (pte & PTE_USER)
         flags |= VMM_USER;
+    if (pte & PTE_SHARED)
+        flags |= VMM_SHARED;
     if (!(pte & PTE_NX))
         flags |= VMM_EXEC;
     if ((pte & (PTE_PWT | PTE_PCD)) == (PTE_PWT | PTE_PCD))
@@ -320,6 +325,100 @@ bool vmm_query(struct address_space *space, uintptr_t va,
             *flags_out = pte_to_flags(entry);
     }
     return found;
+}
+
+/* -------------------------------------------- process address spaces -- */
+
+/* The address space loaded in CR3 right now. */
+static struct address_space *active_space = &kernel_space;
+
+struct address_space *vmm_space_create(void)
+{
+    KASSERT(kernel_pml4_fixed);
+    struct address_space *space = kzalloc(sizeof *space);
+    if (space == NULL)
+        return NULL;
+    space->pml4 = pmm_alloc_page_zeroed();
+    if (space->pml4 == PHYS_NULL) {
+        kfree(space);
+        return NULL;
+    }
+    space->lock = (struct spinlock)SPINLOCK_INIT("process page tables");
+
+    /*
+     * Share the kernel: copy the upper half of the top-level table (entries
+     * 256-511). Both tables then point to the SAME lower-level tables, so
+     * every later change inside the kernel half is seen everywhere. That
+     * only works because no NEW top-level kernel entry can appear after
+     * boot (kernel_pml4_fixed).
+     */
+    const uint64_t *kernel_pml4 = phys_to_virt(kernel_space.pml4);
+    uint64_t *pml4 = phys_to_virt(space->pml4);
+    for (int i = PAGE_TABLE_ENTRIES / 2; i < PAGE_TABLE_ENTRIES; i++)
+        pml4[i] = kernel_pml4[i];
+    return space;
+}
+
+/* Free a level-1 table and every page it maps (unless shared). */
+static void free_page_table(uint64_t *pt)
+{
+    for (int i = 0; i < PAGE_TABLE_ENTRIES; i++) {
+        uint64_t entry = pt[i];
+        if ((entry & PTE_PRESENT) && !(entry & PTE_SHARED))
+            pmm_free_page(entry & PTE_ADDRESS_MASK);
+    }
+}
+
+void vmm_space_destroy(struct address_space *space)
+{
+    KASSERT(space != &kernel_space);
+    if (space == active_space)
+        panic("vmm: destroying the active address space");
+
+    /* Walk the lower half (entries 0-255) and free everything. User
+     * mappings never use 2 MiB pages, so every PD entry is a table. */
+    uint64_t *pml4 = phys_to_virt(space->pml4);
+    for (int i = 0; i < PAGE_TABLE_ENTRIES / 2; i++) {
+        if (!(pml4[i] & PTE_PRESENT))
+            continue;
+        uint64_t *pdpt = table_at(pml4[i]);
+        for (int j = 0; j < PAGE_TABLE_ENTRIES; j++) {
+            if (!(pdpt[j] & PTE_PRESENT))
+                continue;
+            uint64_t *pd = table_at(pdpt[j]);
+            for (int k = 0; k < PAGE_TABLE_ENTRIES; k++) {
+                if (!(pd[k] & PTE_PRESENT))
+                    continue;
+                KASSERT(!(pd[k] & PTE_HUGE));
+                free_page_table(table_at(pd[k]));
+                pmm_free_page(pd[k] & PTE_ADDRESS_MASK);
+            }
+            pmm_free_page(pdpt[j] & PTE_ADDRESS_MASK);
+        }
+        pmm_free_page(pml4[i] & PTE_ADDRESS_MASK);
+    }
+    pmm_free_page(space->pml4);
+    space->pml4 = PHYS_NULL;
+    kfree(space);
+}
+
+void vmm_activate(struct address_space *space)
+{
+    if (space == NULL)
+        space = &kernel_space;
+    uint64_t flags = irq_save();
+    if (space != active_space) {
+        /* Loading CR3 also empties the TLB of every non-global entry -
+         * exactly the user-half translations of the previous process. */
+        write_cr3(space->pml4);
+        active_space = space;
+    }
+    irq_restore(flags);
+}
+
+struct address_space *vmm_active_space(void)
+{
+    return active_space;
 }
 
 /* ------------------------------------------------- building the tables -- */
@@ -639,6 +738,14 @@ void vmm_init(void)
         default:
             break;
         }
+    }
+    /* The bootloader's modules (program files): read-only, never
+     * executable. Programs are COPIED out of them into their own memory,
+     * so nothing ever needs to write here. */
+    for (size_t i = 0; i < boot->module_count; i++) {
+        const struct boot_module *m = &boot->modules[i];
+        if (m->size > 0)
+            map_direct_range(m->physical, m->physical + m->size, 0);
     }
     /* The screen, with write-combining. */
     if (boot->framebuffer_present) {

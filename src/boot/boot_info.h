@@ -39,6 +39,19 @@ struct boot_memory_region {
 
 #define BOOT_MAX_MEMORY_REGIONS 128
 #define BOOT_CMDLINE_MAX        256
+#define BOOT_MAX_MODULES        32
+#define BOOT_MODULE_NAME_MAX    64
+
+/*
+ * A "module": a file the bootloader loaded into memory for us, listed with
+ * `module_path:` in limine.conf. Until we have a disk driver (Stage 5),
+ * this is how user programs get into the computer.
+ */
+struct boot_module {
+    char     name[BOOT_MODULE_NAME_MAX];  /* the file name, without folders */
+    uint64_t physical;                    /* where it is in RAM             */
+    uint64_t size;                        /* bytes                          */
+};
 
 struct boot_info {
     /* Physical RAM is visible at virtual address hhdm_offset + physical. */
@@ -62,6 +75,12 @@ struct boot_info {
 
     /* The text after "cmdline:" in limine.conf. */
     char cmdline[BOOT_CMDLINE_MAX];
+
+    /* Files loaded by the bootloader. Their memory is of type "kernel and
+     * modules", which is never reclaimed, so it stays valid forever. */
+    struct boot_module modules[BOOT_MAX_MODULES];
+    size_t   module_count;
+    uint64_t modules_dropped;
 };
 
 /*

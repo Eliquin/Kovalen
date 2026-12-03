@@ -1,0 +1,473 @@
+/*
+ * syscall.c - the system calls: what user programs may ask the kernel.
+ * The numbers and arguments are listed in abi/syscall.h.
+ *
+ * Every function here follows the same discipline:
+ *   1. Treat every argument as hostile. Numbers are range-checked;
+ *      pointers are NEVER dereferenced - data is moved with copy_from_user
+ *      / copy_to_user (proc/uaccess.h), which fail with -EFAULT instead of
+ *      crashing.
+ *   2. Copy input into the kernel FIRST, then validate and use the copy.
+ *      (If we checked the program's memory and used it later, the program
+ *      could change it in between.)
+ *   3. Return a negative error code for anything wrong. A bad system call
+ *      must never harm the kernel or any other process.
+ */
+#include <stdint.h>
+#include "abi/syscall.h"
+#include "arch/x86_64/idt.h"
+#include "proc/process.h"
+#include "proc/uaccess.h"
+#include "proc/object.h"
+#include "proc/shm.h"
+#include "proc/port.h"
+#include "sched/thread.h"
+#include "drivers/timer.h"
+#include "drivers/keyboard.h"
+#include "lib/time.h"
+#include "lib/kprintf.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+#include "mm/kheap.h"
+
+typedef int64_t (*syscall_function)(uint64_t a1, uint64_t a2, uint64_t a3,
+                                    uint64_t a4, uint64_t a5);
+
+static struct process *self(void)
+{
+    return process_current();
+}
+
+/* ------------------------------------------------------- basic services -- */
+
+static int64_t sys_exit(uint64_t code, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    process_exit((int)code);
+}
+
+static int64_t sys_console_write(uint64_t text, uint64_t length, uint64_t a3,
+                                 uint64_t a4, uint64_t a5)
+{
+    (void)a3; (void)a4; (void)a5;
+    if (!user_range_ok(text, length))
+        return -EFAULT;
+    /* In pieces, through a small kernel buffer. */
+    char chunk[256];
+    uint64_t done = 0;
+    while (done < length) {
+        size_t piece = length - done < sizeof chunk ? length - done : sizeof chunk;
+        if (copy_from_user(chunk, (const void *)(text + done), piece) < 0)
+            return done > 0 ? (int64_t)done : -EFAULT;
+        console_write(chunk, piece);
+        done += piece;
+        /* A huge write must not delay a kill for long. */
+        if (thread_current()->stop_requested)
+            return -EINTR;
+    }
+    return (int64_t)done;
+}
+
+static int64_t sys_console_read(uint64_t buffer, uint64_t capacity, uint64_t a3,
+                                uint64_t a4, uint64_t a5)
+{
+    (void)a3; (void)a4; (void)a5;
+    if (capacity == 0)
+        return 0;
+    if (!user_range_ok(buffer, capacity))
+        return -EFAULT;
+    /* Only the foreground program may take keys (see process.h). There's
+     * a small window between this check and the read in which the shell
+     * could take the foreground back; at worst this program gets one more
+     * line of input. */
+    int err = process_wait_for_foreground(self());
+    if (err < 0)
+        return err;
+    char chunk[64];
+    size_t want = capacity < sizeof chunk ? capacity : sizeof chunk;
+    long count = keyboard_read(chunk, want, true);
+    if (count < 0)
+        return count;
+    if (copy_to_user((void *)buffer, chunk, (size_t)count) < 0)
+        return -EFAULT;
+    return count;
+}
+
+static int64_t sys_sleep(uint64_t milliseconds, uint64_t a2, uint64_t a3,
+                         uint64_t a4, uint64_t a5)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    uint64_t deadline = timer_deadline_ms(milliseconds);
+    uint64_t flags = irq_save();
+    int result;
+    do {
+        result = wait_queue_wait_interruptible(NULL, NULL, deadline);
+    } while (result == 0);
+    irq_restore(flags);
+    return result == -EINTR ? -EINTR : 0;
+}
+
+static int64_t sys_uptime(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return (int64_t)timer_uptime_ms();
+}
+
+static int64_t sys_time(uint64_t out, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    int64_t now;
+    if (!time_now(&now))
+        return -EIO;
+    return copy_to_user((void *)out, &now, sizeof now);
+}
+
+static int64_t sys_getpid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return self()->pid;
+}
+
+static int64_t sys_yield(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    thread_yield();
+    return 0;
+}
+
+/* ------------------------------------------------------------ processes -- */
+
+static int64_t sys_spawn(uint64_t program, uint64_t argv, uint64_t argc,
+                         uint64_t a4, uint64_t a5)
+{
+    (void)a4; (void)a5;
+    if (argc > SPAWN_MAX_ARGS)
+        return -E2BIG;
+
+    char name[PROGRAM_NAME_MAX];
+    long length = copy_string_from_user(name, (const char *)program, sizeof name);
+    if (length < 0)
+        return length == -ENAMETOOLONG ? -ENOENT : length;
+
+    /* Copy the argument pointers, then each string, into one kernel
+     * buffer (strings) plus a pointer array. */
+    uint64_t user_pointers[SPAWN_MAX_ARGS];
+    if (argc > 0 && copy_from_user(user_pointers, (const void *)argv,
+                                   argc * sizeof(uint64_t)) < 0)
+        return -EFAULT;
+    char *strings = kmalloc(SPAWN_MAX_ARG_BYTES);
+    if (strings == NULL)
+        return -ENOMEM;
+    const char *pointers[SPAWN_MAX_ARGS];
+    size_t used = 0;
+    int64_t result = 0;
+    for (size_t i = 0; i < argc && result == 0; i++) {
+        long n = copy_string_from_user(strings + used, (const char *)user_pointers[i],
+                                       SPAWN_MAX_ARG_BYTES - used);
+        if (n < 0)
+            result = n == -ENAMETOOLONG ? -E2BIG : n;
+        else {
+            pointers[i] = strings + used;
+            used += (size_t)n + 1;
+        }
+    }
+
+    if (result == 0) {
+        struct process *child;
+        result = process_spawn(name, pointers, argc, self(), &child);
+        if (result == 0)
+            result = child->pid;     /* the reference lives in our child list */
+    }
+    kfree(strings);
+    return result;
+}
+
+/* Find one of OUR children by pid (new reference). */
+static struct process *find_child(int64_t pid)
+{
+    struct process *child = process_find(pid);
+    if (child != NULL && child->parent != self()) {
+        process_put(child);
+        child = NULL;
+    }
+    return child;
+}
+
+static int64_t sys_wait(uint64_t pid, uint64_t exit_code_out, uint64_t a3,
+                        uint64_t a4, uint64_t a5)
+{
+    (void)a3; (void)a4; (void)a5;
+    struct process *child = find_child((int64_t)pid);
+    if (child == NULL)
+        return -ECHILD;
+    int code;
+    int result = process_wait(child, &code, true, WAIT_FOREVER);
+    if (result == 0 && exit_code_out != 0 &&
+        copy_to_user((void *)exit_code_out, &code, sizeof code) < 0)
+        result = -EFAULT;          /* the child stays collectable */
+    else if (result == 0)
+        process_release(child);    /* collected: the zombie can go */
+    process_put(child);
+    return result == 0 ? (int64_t)pid : result;
+}
+
+static int64_t sys_kill(uint64_t pid, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    struct process *child = find_child((int64_t)pid);
+    if (child == NULL)
+        return -ESRCH;
+    int result = process_kill(child);
+    process_put(child);
+    return result;
+}
+
+/* --------------------------------------------------------------- memory -- */
+
+static int64_t sys_memory_map(uint64_t bytes, uint64_t a2, uint64_t a3,
+                              uint64_t a4, uint64_t a5)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    uintptr_t address;
+    int err = process_map_anonymous(self(), bytes, &address);
+    return err < 0 ? err : (int64_t)address;
+}
+
+static int64_t sys_memory_unmap(uint64_t address, uint64_t a2, uint64_t a3,
+                                uint64_t a4, uint64_t a5)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    return process_unmap(self(), address);
+}
+
+/* -------------------------------------------------------------- handles -- */
+
+static int64_t sys_handle_close(uint64_t handle, uint64_t a2, uint64_t a3,
+                                uint64_t a4, uint64_t a5)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    return handle_close(&self()->handles, (int)handle);
+}
+
+static int64_t sys_shm_create(uint64_t bytes, uint64_t a2, uint64_t a3,
+                              uint64_t a4, uint64_t a5)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    int err;
+    struct shm *shm = shm_create(bytes, &err);
+    if (shm == NULL)
+        return err;
+    int handle = handle_install(&self()->handles, &shm->object,
+                                RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER);
+    kobject_put(&shm->object);          /* the handle holds it now */
+    return handle;
+}
+
+static int64_t sys_shm_map(uint64_t handle, uint64_t map_flags, uint64_t a3,
+                           uint64_t a4, uint64_t a5)
+{
+    (void)a3; (void)a4; (void)a5;
+    if (map_flags & ~(uint64_t)(MAP_READ | MAP_WRITE))
+        return -EINVAL;
+    bool writable = (map_flags & MAP_WRITE) != 0;
+    struct kobject *object;
+    int err = handle_get(&self()->handles, (int)handle, KOBJECT_SHM,
+                         RIGHT_READ | (writable ? RIGHT_WRITE : 0), &object, NULL);
+    if (err < 0)
+        return err;
+    uintptr_t address;
+    err = process_map_shared(self(), shm_from_object(object), writable, &address);
+    kobject_put(object);                /* the mapping holds its own */
+    return err < 0 ? err : (int64_t)address;
+}
+
+/* ---------------------------------------------------------------- ports -- */
+
+static int64_t sys_port_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    struct port *port = port_create();
+    if (port == NULL)
+        return -ENOMEM;
+    int handle = handle_install(&self()->handles, &port->object,
+                                RIGHT_SEND | RIGHT_RECEIVE | RIGHT_TRANSFER);
+    /* No handle (table full)? Then nobody can ever receive: shut it down
+     * while we still hold our reference, THEN drop it (which frees it). */
+    if (handle < 0)
+        port_shut_down(port);
+    kobject_put(&port->object);
+    return handle;
+}
+
+static int64_t sys_port_publish(uint64_t handle, uint64_t user_name, uint64_t a3,
+                                uint64_t a4, uint64_t a5)
+{
+    (void)a3; (void)a4; (void)a5;
+    char name[PORT_NAME_MAX];
+    long length = copy_string_from_user(name, (const char *)user_name, sizeof name);
+    if (length < 0)
+        return length == -ENAMETOOLONG ? -EINVAL : length;
+    struct kobject *object;
+    int err = handle_get(&self()->handles, (int)handle, KOBJECT_PORT, RIGHT_RECEIVE,
+                         &object, NULL);
+    if (err < 0)
+        return err;
+    err = port_publish(port_from_object(object), name);
+    kobject_put(object);
+    return err;
+}
+
+static int64_t sys_port_lookup(uint64_t user_name, uint64_t a2, uint64_t a3,
+                               uint64_t a4, uint64_t a5)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    char name[PORT_NAME_MAX];
+    long length = copy_string_from_user(name, (const char *)user_name, sizeof name);
+    if (length < 0)
+        return length == -ENAMETOOLONG ? -ENOENT : length;
+    struct port *port = port_lookup(name);
+    if (port == NULL)
+        return -ENOENT;
+    int handle = handle_install(&self()->handles, &port->object,
+                                RIGHT_SEND | RIGHT_TRANSFER);
+    kobject_put(&port->object);
+    return handle;
+}
+
+static int64_t sys_port_send(uint64_t handle, uint64_t data, uint64_t size,
+                             uint64_t attach, uint64_t attach_rights)
+{
+    if (size > PORT_MESSAGE_MAX)
+        return -EMSGSIZE;
+    uint8_t buffer[PORT_MESSAGE_MAX];
+    if (copy_from_user(buffer, (const void *)data, size) < 0)
+        return -EFAULT;
+
+    struct process *me = self();
+    struct kobject *port;
+    int err = handle_get(&me->handles, (int)handle, KOBJECT_PORT, RIGHT_SEND, &port, NULL);
+    if (err < 0)
+        return err;
+
+    /* An attached handle: must be transferable. The receiver gets at most
+     * the rights we have, at most the ones asked for, and never RECEIVE. */
+    struct kobject *attached = NULL;
+    uint32_t rights = 0;
+    if ((int)attach != NO_HANDLE) {
+        uint32_t our_rights;
+        err = handle_get(&me->handles, (int)attach, KOBJECT_ANY, RIGHT_TRANSFER,
+                         &attached, &our_rights);
+        if (err < 0) {
+            kobject_put(port);
+            return err;
+        }
+        rights = our_rights & (uint32_t)attach_rights & ~RIGHT_RECEIVE;
+    }
+
+    err = port_send(port_from_object(port), buffer, size, me->pid, attached, rights);
+    if (err < 0 && attached != NULL)
+        kobject_put(attached);          /* not delivered: still ours */
+    kobject_put(port);
+    return err;
+}
+
+static int64_t sys_port_receive(uint64_t handle, uint64_t buffer, uint64_t capacity,
+                                uint64_t info_out, uint64_t timeout_ms)
+{
+    struct process *me = self();
+    if (!user_range_ok(buffer, capacity) ||
+        !user_range_ok(info_out, sizeof(struct port_message_info)))
+        return -EFAULT;
+    struct kobject *object;
+    int err = handle_get(&me->handles, (int)handle, KOBJECT_PORT, RIGHT_RECEIVE,
+                         &object, NULL);
+    if (err < 0)
+        return err;
+    struct port *port = port_from_object(object);
+
+    uint64_t deadline = timeout_ms == TIMEOUT_FOREVER ? WAIT_FOREVER
+                      : timeout_ms == 0 ? timer_ticks()       /* just look */
+                      : timer_deadline_ms(timeout_ms);
+    struct port_message *message;
+    err = port_receive(port, &message, deadline);
+    if (err < 0) {
+        kobject_put(object);
+        return err;
+    }
+
+    /* Deliver: data and info first. If the program's buffers are bad or
+     * too small, the message goes back into the queue, untouched. */
+    struct port_message_info info = {
+        .sender_pid = message->sender_pid,
+        .handle = NO_HANDLE,
+        .size = message->size,
+    };
+    if (message->size > capacity)
+        err = -EMSGSIZE;
+    else if (copy_to_user((void *)buffer, message->data, message->size) < 0 ||
+             copy_to_user((void *)info_out, &info, sizeof info) < 0)
+        err = -EFAULT;
+    if (err < 0) {
+        if (err == -EMSGSIZE)
+            copy_to_user((void *)info_out, &info, sizeof info);  /* tell the size */
+        port_message_return(port, message);
+        kobject_put(object);
+        return err;
+    }
+
+    /* Then the attached handle, into OUR table. If the table is full, the
+     * object is dropped and the program sees NO_HANDLE. */
+    if (message->attached != NULL) {
+        int h = handle_install(&me->handles, message->attached, message->attached_rights);
+        if (h >= 0) {
+            info.handle = h;
+            copy_to_user((void *)info_out, &info, sizeof info);
+        }
+    }
+    int64_t size = message->size;
+    port_message_free(message);
+    kobject_put(object);
+    return size;
+}
+
+/* -------------------------------------------------------- the dispatcher -- */
+
+static const syscall_function syscall_table[SYS_COUNT] = {
+    [SYS_EXIT]          = sys_exit,
+    [SYS_CONSOLE_WRITE] = sys_console_write,
+    [SYS_CONSOLE_READ]  = sys_console_read,
+    [SYS_SLEEP]         = sys_sleep,
+    [SYS_UPTIME]        = sys_uptime,
+    [SYS_TIME]          = sys_time,
+    [SYS_GETPID]        = sys_getpid,
+    [SYS_SPAWN]         = sys_spawn,
+    [SYS_WAIT]          = sys_wait,
+    [SYS_KILL]          = sys_kill,
+    [SYS_YIELD]         = sys_yield,
+    [SYS_MEMORY_MAP]    = sys_memory_map,
+    [SYS_MEMORY_UNMAP]  = sys_memory_unmap,
+    [SYS_HANDLE_CLOSE]  = sys_handle_close,
+    [SYS_SHM_CREATE]    = sys_shm_create,
+    [SYS_SHM_MAP]       = sys_shm_map,
+    [SYS_PORT_CREATE]   = sys_port_create,
+    [SYS_PORT_PUBLISH]  = sys_port_publish,
+    [SYS_PORT_LOOKUP]   = sys_port_lookup,
+    [SYS_PORT_SEND]     = sys_port_send,
+    [SYS_PORT_RECEIVE]  = sys_port_receive,
+};
+
+/* Called by syscall_entry (user_entry.asm) with interrupts enabled. */
+void syscall_dispatch(struct interrupt_frame *frame)
+{
+    uint64_t number = frame->rax;
+    int64_t result;
+    if (number < SYS_COUNT && syscall_table[number] != NULL)
+        result = syscall_table[number](frame->rdi, frame->rsi, frame->rdx,
+                                       frame->r10, frame->r8);
+    else
+        result = -ENOSYS;
+    frame->rax = (uint64_t)result;
+
+    /* Killed while in the kernel? Then don't go back to the program. */
+    process_return_to_user_check();
+}

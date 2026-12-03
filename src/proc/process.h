@@ -1,0 +1,214 @@
+/*
+ * process.h - user processes: running programs, isolated from each other.
+ *
+ * WHAT IS A PROCESS?
+ * A running program, with everything it owns:
+ *   - its own ADDRESS SPACE: the lower half of virtual memory is private.
+ *     Address 0x400000 means different RAM in every process, so one
+ *     program can't even SEE another's memory, let alone damage it.
+ *   - a THREAD that runs it (one per process in LearnOS)
+ *   - its HANDLES: the kernel objects it may use (shared memory, ports)
+ *   - its MEMORY REGIONS: the program image, its stack, memory it asked for
+ *
+ * The program runs in ring 3 ("user mode"). It can't execute privileged
+ * instructions, can't touch kernel memory, can't talk to hardware. Its only
+ * way to get anything done is to ask the kernel with a system call.
+ *
+ * CRASH RESILIENCE - the point of all this
+ * If a program does something illegal (reads a bad address, executes
+ * garbage, divides by zero), the CPU raises an exception. In the kernel
+ * that would mean panic. But when the exception came from ring 3, the
+ * kernel simply ends THAT process, frees everything it owned, and carries
+ * on. The kernel and every other program keep running.
+ *
+ * USER MEMORY LAYOUT (lower half, 128 TiB)
+ *   0x0000000000000000  never mapped: NULL pointers always crash
+ *   0x0000000000400000  the program (code, constants, data), from its ELF file
+ *   0x0000100000000000  memory the program asks for (SYS_MEMORY_MAP) and
+ *                       shared memory it maps, each behind a guard gap
+ *   0x00007fffffff0000  the top of the stack (grows down; 256 KiB), with
+ *                       unmapped space below it, so an overflow crashes
+ *                       cleanly instead of running into other data
+ *
+ * LIFETIME
+ * A process is reference-counted: its thread holds a reference until the
+ * thread is gone, and its creator holds one (the "handle") until it has
+ * collected the exit code (process_wait + process_release, or SYS_WAIT) or
+ * no longer cares. A finished process whose exit code hasn't been
+ * collected yet is a "zombie": it owns no memory any more, only its exit
+ * code.
+ */
+#ifndef PROC_PROCESS_H
+#define PROC_PROCESS_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "lib/list.h"
+#include "sched/wait.h"
+#include "sync/mutex.h"
+#include "proc/object.h"
+#include "abi/syscall.h"
+
+struct interrupt_frame;
+struct thread;
+struct shm;
+
+#define USER_IMAGE_START   0x0000000000010000ull  /* lowest address for a program */
+#define USER_MAP_START     0x0000100000000000ull  /* SYS_MEMORY_MAP area          */
+#define USER_MAP_END       0x0000700000000000ull
+#define USER_STACK_TOP     0x00007fffffff0000ull
+#define USER_STACK_PAGES   64                      /* 256 KiB                     */
+
+/* At most this much private memory per process (256 MiB)... */
+#define PROCESS_MEMORY_LIMIT_PAGES 65536
+/* ...and programs can never take the last 2 MiB of RAM: the kernel needs
+ * some to keep running (and to clean up the greedy program). */
+#define USER_MEMORY_RESERVE_PAGES  512
+
+enum process_state {
+    PROCESS_ALIVE,
+    PROCESS_ZOMBIE,         /* finished; exit code not yet collected */
+};
+
+enum region_kind {
+    REGION_IMAGE,           /* part of the program file   */
+    REGION_STACK,
+    REGION_ANONYMOUS,       /* SYS_MEMORY_MAP             */
+    REGION_SHARED,          /* a mapped shared memory object */
+};
+
+/* One contiguous piece of a process's memory. */
+struct vm_region {
+    struct list_node node;          /* in process->regions, sorted by start */
+    uintptr_t        start;
+    size_t           pages;
+    unsigned         flags;         /* VMM_ flags                           */
+    enum region_kind kind;
+    struct shm      *shm;           /* REGION_SHARED: a reference           */
+};
+
+struct process {
+    uint64_t           magic;
+    int64_t            pid;
+    char               name[PROGRAM_NAME_MAX];
+
+    struct address_space *space;    /* NULL once the process has exited     */
+    struct thread     *thread;      /* its thread (we hold its handle)      */
+
+    struct mutex       memory_lock; /* protects regions, private_pages      */
+    struct list_node   regions;
+    size_t             private_pages;
+
+    struct handle_table handles;
+
+    /* Protected by the global process lock (process.c). */
+    struct process    *parent;      /* NULL: started by the kernel          */
+    struct list_node   children;
+    struct list_node   sibling_node;
+    struct list_node   all_node;
+    enum process_state state;
+    int                exit_code;
+    struct wait_queue  exit_waiters;
+    uint32_t           references;
+    bool               handle_released;
+
+    /* How to start: filled in by process_spawn for the first jump. */
+    uint64_t           start_entry;
+    uint64_t           start_stack;
+    uint64_t           start_argc;
+    uint64_t           start_argv;
+};
+
+/*
+ * Start `program` (a boot module name) with the given arguments (kernel
+ * strings; argv[0] is conventionally the program name). `parent` is the
+ * process starting it, or NULL for the kernel.
+ * On success returns 0 and *out = the new process, with a reference for
+ * the creator: kernel callers must later process_release() it; for a user
+ * parent, the reference lives in the parent's list of children.
+ * Errors: -ENOENT, -ENOEXEC, -E2BIG, -ENOMEM.
+ */
+int  process_spawn(const char *program, const char *const *argv, size_t argc,
+                   struct process *parent, struct process **out);
+
+/* Wait for `p` to finish, until `deadline` (in timer ticks; WAIT_FOREVER:
+ * no limit; timer_ticks(): just check), interruptibly if asked.
+ * 0 (and *exit_code), -ETIMEDOUT or -EINTR. */
+int  process_wait(struct process *p, int *exit_code, bool interruptible, uint64_t deadline);
+
+/* Give back the creator's reference (the exit code is no longer wanted). */
+void process_release(struct process *p);
+
+/* Ask `p` to stop: it exits with EXIT_KILLED as soon as it would return to
+ * user mode, even if it's waiting for something. 0 or -ESRCH (finished). */
+int  process_kill(struct process *p);
+
+/* Find a live or zombie process by id (new reference: process_put it). */
+struct process *process_find(int64_t pid);
+void process_put(struct process *p);
+
+/* The calling thread's process (NULL for kernel threads). */
+struct process *process_current(void);
+
+/* End the calling process. Never returns. */
+__attribute__((noreturn)) void process_exit(int exit_code);
+
+/* A CPU exception in user mode: report it and end the process. */
+__attribute__((noreturn)) void process_crash(const struct interrupt_frame *frame);
+
+/* Called on every return to user mode: acts on a pending kill. */
+void process_return_to_user_check(void);
+
+/*
+ * THE FOREGROUND
+ * There is one keyboard, so only one program may read it at a time: the
+ * "foreground" one (and the programs it starts). The shell makes the
+ * program it waits for the foreground; background programs that try to
+ * read wait until they are brought forward (or killed). pid 0 = nobody
+ * (the shell is reading itself).
+ */
+void process_set_foreground(int64_t pid);
+/* Wait until `p` may read the console: 0, or -EINTR if it is killed. */
+int  process_wait_for_foreground(struct process *p);
+
+/* --- memory (process_memory.c) --- */
+
+/* Fresh zeroed read/write memory; 0 and *address_out, or -EINVAL/-ENOMEM. */
+int  process_map_anonymous(struct process *p, size_t bytes, uintptr_t *address_out);
+/* Map a shared memory object. */
+int  process_map_shared(struct process *p, struct shm *shm, bool writable,
+                        uintptr_t *address_out);
+/* Remove a mapping made by one of the two above, by its start address. */
+int  process_unmap(struct process *p, uintptr_t address);
+
+/* Map pages at a fixed address (program loading). */
+int  process_map_fixed(struct process *p, uintptr_t start, size_t pages,
+                       unsigned vmm_flags, enum region_kind kind);
+/* Copy into the process's memory through the kernel's view of RAM (works
+ * whether or not the process is the one running). The range must be
+ * mapped. */
+int  process_write_memory(struct process *p, uintptr_t address, const void *data,
+                          size_t size);
+void process_free_all_memory(struct process *p);
+
+/* --- for the scheduler --- */
+struct address_space *process_address_space(struct process *p);
+void process_thread_acquired(struct process *p);
+/* The process's thread has been completely cleaned up. Interrupts are off. */
+void process_thread_released(struct process *p);
+
+/* --- for `ps` --- */
+struct process_info {
+    int64_t            pid;
+    int64_t            parent_pid;          /* 0 = the kernel */
+    char               name[PROGRAM_NAME_MAX];
+    enum process_state state;
+    int                exit_code;
+    size_t             memory_pages;
+    int                handles;
+};
+size_t process_snapshot(struct process_info *out, size_t max);
+int64_t process_pid(const struct process *p);
+
+#endif

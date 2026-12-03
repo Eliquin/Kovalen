@@ -1,0 +1,251 @@
+/*
+ * syscalltest - attacks the system call interface with bad arguments.
+ *
+ * Every call here is WRONG on purpose: bad pointers, pointers into the
+ * kernel, impossible sizes, handles that don't exist. The kernel must
+ * answer each with the right error code - and must not crash, hang, or
+ * leak memory. Exit code = number of failures (0 = all passed).
+ */
+#include "learnos.h"
+
+static int failures;
+
+#define EXPECT(call, expected)                                                 \
+    do {                                                                       \
+        int64_t got_ = (int64_t)(call);                                        \
+        if (got_ != (int64_t)(expected)) {                                     \
+            printf("syscalltest: FAILED line %d: %s = %ld, expected %ld\n",    \
+                   __LINE__, #call, (long)got_, (long)(expected));             \
+            failures++;                                                        \
+        }                                                                      \
+    } while (0)
+
+#define KERNEL_ADDRESS  0xffffffff80000000ull
+#define UNMAPPED        0x0000000000001000ull
+#define NONCANONICAL    0x0000900000000000ull
+
+static void test_basic(void)
+{
+    EXPECT(syscall0(9999), -ENOSYS);
+    EXPECT(syscall0(SYS_COUNT), -ENOSYS);
+    EXPECT(syscall0((uint64_t)-1), -ENOSYS);
+    EXPECT(getpid() > 0, 1);
+    EXPECT(syscall0(SYS_YIELD), 0);
+
+    uint64_t before = uptime_ms();
+    EXPECT(sleep_ms(20), 0);
+    EXPECT(uptime_ms() - before >= 20, 1);
+    EXPECT(sleep_ms(0), 0);
+
+    int64_t now = 0;
+    EXPECT(unix_time(&now), 0);
+    EXPECT(now > 1600000000, 1);            /* after September 2020 */
+    EXPECT(unix_time((int64_t *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(unix_time((int64_t *)UNMAPPED), -EFAULT);
+    EXPECT(unix_time((int64_t *)0x400000), -EFAULT);   /* our code: read-only */
+}
+
+static void test_console(void)
+{
+    EXPECT(console_write("", 0), 0);
+    EXPECT(console_write((const char *)KERNEL_ADDRESS, 16), -EFAULT);
+    EXPECT(console_write((const char *)UNMAPPED, 16), -EFAULT);
+    EXPECT(console_write((const char *)NONCANONICAL, 16), -EFAULT);
+    EXPECT(console_write("x", (size_t)-1), -EFAULT);    /* wraps around */
+    EXPECT(console_read(NULL, 0), 0);
+    EXPECT(console_read((char *)KERNEL_ADDRESS, 16), -EFAULT);
+}
+
+static void test_processes(void)
+{
+    const char *argv[] = { "args" };
+    EXPECT(spawn("no-such-program", argv, 1), -ENOENT);
+    EXPECT(spawn((const char *)KERNEL_ADDRESS, argv, 1), -EFAULT);
+    EXPECT(spawn("args", (const char *const *)KERNEL_ADDRESS, 1), -EFAULT);
+    EXPECT(spawn("args", argv, SPAWN_MAX_ARGS + 1), -E2BIG);
+    const char *bad_argv[] = { "args", (const char *)UNMAPPED };
+    EXPECT(spawn("args", bad_argv, 2), -EFAULT);
+
+    /* A name longer than any program can't exist. */
+    char long_name[200];
+    memset(long_name, 'a', sizeof long_name - 1);
+    long_name[sizeof long_name - 1] = '\0';
+    EXPECT(spawn(long_name, argv, 1), -ENOENT);
+
+    /* Arguments that together are too big. */
+    static char huge[SPAWN_MAX_ARG_BYTES + 10];
+    memset(huge, 'h', sizeof huge - 1);
+    const char *huge_argv[] = { "args", huge };
+    EXPECT(spawn("args", huge_argv, 2), -E2BIG);
+
+    /* Only our own children can be waited for or killed. */
+    EXPECT(wait_child(1, NULL), -ECHILD);         /* pid 1: not our child */
+    EXPECT(wait_child(getpid(), NULL), -ECHILD);  /* ourselves */
+    EXPECT(wait_child(-5, NULL), -ECHILD);
+    EXPECT(kill(getpid()), -ESRCH);
+    EXPECT(kill(999999), -ESRCH);
+
+    /* A real child: argument passing and exit code. */
+    const char *child_argv[] = { "args", "one", "two" };
+    int64_t pid = spawn("args", child_argv, 3);
+    EXPECT(pid > 0, 1);
+    int code = -1;
+    /* A bad pointer for the exit code: the child stays collectable. */
+    EXPECT(wait_child(pid, (int *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(wait_child(pid, &code), pid);
+    EXPECT(code, 3);
+    EXPECT(wait_child(pid, &code), -ECHILD);      /* already collected */
+
+    /* Kill a child that would run forever. */
+    const char *spin_argv[] = { "spin", "sleep" };
+    pid = spawn("spin", spin_argv, 2);
+    EXPECT(pid > 0, 1);
+    EXPECT(kill(pid), 0);
+    EXPECT(wait_child(pid, &code), pid);
+    EXPECT(code, EXIT_KILLED);
+}
+
+static void test_handles(void)
+{
+    EXPECT(handle_close(-1), -EBADF);
+    EXPECT(handle_close(64), -EBADF);
+    EXPECT(handle_close(5), -EBADF);
+    EXPECT(shm_create(0), -EINVAL);
+    EXPECT(shm_create((size_t)1 << 40), -EINVAL);
+
+    int err;
+    EXPECT(shm_map(7, MAP_READ, &err) == NULL && err == -EBADF, 1);
+    int port = port_create();
+    EXPECT(port >= 0, 1);
+    EXPECT(shm_map(port, MAP_READ, &err) == NULL && err == -EBADF, 1);  /* wrong type */
+
+    /* Names. */
+    EXPECT(port_publish(port, (const char *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(port_publish(port, ""), -EINVAL);
+    EXPECT(port_publish(port, "a-name-that-is-much-too-long-for-a-port"), -EINVAL);
+    EXPECT(port_lookup("nobody-has-this-name"), -ENOENT);
+
+    /* Messages. */
+    char buffer[PORT_MESSAGE_MAX + 1];
+    struct port_message_info info;
+    EXPECT(port_send(port, buffer, PORT_MESSAGE_MAX + 1, NO_HANDLE, 0), -EMSGSIZE);
+    EXPECT(port_send(port, (void *)KERNEL_ADDRESS, 8, NO_HANDLE, 0), -EFAULT);
+    EXPECT(port_send(port, buffer, 8, 42, RIGHT_SEND), -EBADF);   /* bad attachment */
+    EXPECT(port_receive(port, buffer, sizeof buffer, &info, 0), -ETIMEDOUT);
+    uint64_t before = uptime_ms();
+    EXPECT(port_receive(port, buffer, sizeof buffer, &info, 30), -ETIMEDOUT);
+    EXPECT(uptime_ms() - before >= 30, 1);
+
+    /* A message that doesn't fit stays in the queue. */
+    EXPECT(port_send(port, "hello", 5, NO_HANDLE, 0), 0);
+    EXPECT(port_receive(port, buffer, 2, &info, 0), -EMSGSIZE);
+    EXPECT(info.size, 5);
+    EXPECT(port_receive(port, (void *)KERNEL_ADDRESS, 16, &info, 0), -EFAULT);
+    EXPECT(port_receive(port, buffer, sizeof buffer, (void *)KERNEL_ADDRESS, 0), -EFAULT);
+    EXPECT(port_receive(port, buffer, sizeof buffer, &info, 0), 5);
+    EXPECT(info.sender_pid, getpid());
+    EXPECT(info.handle, NO_HANDLE);
+
+    /* The queue has a limit. */
+    int sent = 0;
+    while (port_send(port, "x", 1, NO_HANDLE, 0) == 0)
+        sent++;
+    EXPECT(sent, PORT_QUEUE_MAX);
+    EXPECT(port_send(port, "x", 1, NO_HANDLE, 0), -EAGAIN);
+
+    /* Rights: a lookup handle can send but not receive or publish. */
+    EXPECT(port_publish(port, "syscalltest-port"), 0);
+    EXPECT(port_publish(port, "syscalltest-port"), -EBUSY);     /* already has a name */
+    int other = port_create();
+    EXPECT(port_publish(other, "syscalltest-port"), -EEXIST);
+    int sender = port_lookup("syscalltest-port");
+    EXPECT(sender >= 0, 1);
+    EXPECT(port_receive(sender, buffer, sizeof buffer, &info, 0), -EPERM);
+    EXPECT(port_publish(sender, "another-name"), -EPERM);
+
+    /* Closing the receiving handle kills the port: senders get EPIPE,
+     * and the name disappears. */
+    EXPECT(handle_close(port), 0);
+    EXPECT(port_send(sender, "x", 1, NO_HANDLE, 0), -EPIPE);
+    EXPECT(port_lookup("syscalltest-port"), -ENOENT);
+    EXPECT(handle_close(sender), 0);
+    EXPECT(handle_close(sender), -EBADF);
+    EXPECT(handle_close(other), 0);
+
+    /* The handle table has a limit too. */
+    int handles[70];
+    int opened = 0;
+    for (; opened < 70; opened++) {
+        handles[opened] = port_create();
+        if (handles[opened] < 0)
+            break;
+    }
+    EXPECT(opened < 70 && handles[opened] == -EMFILE, 1);
+    for (int i = 0; i < opened; i++)
+        EXPECT(handle_close(handles[i]), 0);
+}
+
+static void test_shared_memory(void)
+{
+    int err;
+    int shm = shm_create(10000);
+    EXPECT(shm >= 0, 1);
+    uint8_t *a = shm_map(shm, MAP_READ | MAP_WRITE, &err);
+    uint8_t *b = shm_map(shm, MAP_READ, &err);
+    EXPECT(a != NULL && b != NULL && a != b, 1);
+    if (a && b) {
+        a[0] = 42;
+        a[9999] = 7;
+        EXPECT(b[0], 42);                  /* the same memory, twice */
+        EXPECT(b[9999], 7);
+    }
+    EXPECT(shm_map(shm, 4, &err) == NULL && err == -EINVAL, 1);   /* unknown flag */
+    /* The memory outlives the handle while it's mapped. */
+    EXPECT(handle_close(shm), 0);
+    if (a && b) {
+        a[1] = 1;
+        EXPECT(b[1], 1);
+        EXPECT(memory_unmap(a), 0);
+        EXPECT(memory_unmap(b), 0);
+    }
+
+    /* Send a read-only copy of a handle to ourselves: the received
+     * handle can map for reading, but not for writing. */
+    shm = shm_create(4096);
+    int port = port_create();
+    EXPECT(port_send(port, "s", 1, shm, RIGHT_READ | RIGHT_TRANSFER), 0);
+    char buffer[8];
+    struct port_message_info info;
+    EXPECT(port_receive(port, buffer, sizeof buffer, &info, 0), 1);
+    EXPECT(info.handle >= 0 && info.handle != shm, 1);
+    EXPECT(shm_map(info.handle, MAP_READ | MAP_WRITE, &err) == NULL && err == -EPERM, 1);
+    void *view = shm_map(info.handle, MAP_READ, &err);
+    EXPECT(view != NULL, 1);
+    memory_unmap(view);
+    /* Without TRANSFER it can't be passed on. */
+    int read_only = info.handle;
+    EXPECT(port_send(port, "s", 1, read_only, RIGHT_READ), 0);
+    EXPECT(port_receive(port, buffer, sizeof buffer, &info, 0), 1);
+    EXPECT(port_send(port, "s", 1, info.handle, RIGHT_READ), -EPERM);
+    EXPECT(handle_close(info.handle), 0);
+    EXPECT(handle_close(read_only), 0);
+    /* A port's RECEIVE right can never be given away. */
+    EXPECT(port_send(port, "p", 1, port, RIGHT_SEND | RIGHT_RECEIVE | RIGHT_TRANSFER), 0);
+    EXPECT(port_receive(port, buffer, sizeof buffer, &info, 0), 1);
+    EXPECT(port_receive(info.handle, buffer, sizeof buffer, &info, 0), -EPERM);
+    EXPECT(handle_close(info.handle), 0);
+    EXPECT(handle_close(port), 0);
+    EXPECT(handle_close(shm), 0);
+}
+
+int main(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    test_basic();
+    test_console();
+    test_processes();
+    test_handles();
+    test_shared_memory();
+    printf("syscalltest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
+    return failures;
+}

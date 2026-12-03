@@ -49,6 +49,8 @@
 #include "shell/shell.h"
 #include "sched/thread.h"
 #include "drivers/rtc.h"
+#include "arch/x86_64/user_mode.h"
+#include "proc/programs.h"
 #include "test/ktest.h"
 
 /* Size of the kernel's main stack (allocated in phase 1). */
@@ -168,6 +170,17 @@ __attribute__((noreturn)) static void kmain_phase2(void)
 
     keyboard_init();
     kprintf("[ ok ] Keyboard ready\n");
+
+    /* User mode: the FPU, the SYSCALL instruction, and the CPU's own
+     * protections against the kernel touching user memory by accident. */
+    user_mode_init();
+    kprintf("[ ok ] User mode ready (system calls; SMEP %s, SMAP %s)\n",
+            cpu_has_smep() ? "on" : "not supported",
+            cpu_has_smap() ? "on" : "not supported");
+    kprintf("[ ok ] %lu program(s) loaded by the bootloader\n", (uint64_t)program_count());
+    if (boot_info()->modules_dropped > 0)
+        kprintf("[warn] %lu boot modules ignored (too many)\n",
+                (uint64_t)boot_info()->modules_dropped);
 
     /* Everything is ready: let interrupts in! From now on the timer
      * ticks, and the scheduler can switch threads. */

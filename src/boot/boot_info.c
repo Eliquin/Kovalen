@@ -62,6 +62,13 @@ static volatile struct limine_executable_cmdline_request cmdline_request = {
     .revision = 0,
 };
 
+/* "Which files did you load for me (module_path: in limine.conf)?" */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_module_request module_request = {
+    .id = LIMINE_MODULE_REQUEST,
+    .revision = 0,
+};
+
 /* Markers so Limine knows exactly where the requests begin and end. */
 __attribute__((used, section(".limine_requests_start")))
 static volatile LIMINE_REQUESTS_START_MARKER;
@@ -140,6 +147,28 @@ const char *boot_info_collect(void)
     /* --- optional: the command line --- */
     if (cmdline_request.response != NULL && cmdline_request.response->cmdline != NULL)
         strlcpy(info.cmdline, cmdline_request.response->cmdline, sizeof info.cmdline);
+
+    /* --- optional: modules (user programs) --- */
+    if (module_request.response != NULL) {
+        struct limine_module_response *mods = module_request.response;
+        for (uint64_t i = 0; i < mods->module_count; i++) {
+            struct limine_file *file = mods->modules[i];
+            if (info.module_count == BOOT_MAX_MODULES || file->path == NULL) {
+                info.modules_dropped++;
+                continue;
+            }
+            /* Keep only the part after the last '/': "/boot/bin/hello"
+             * becomes "hello". */
+            const char *name = file->path;
+            for (const char *c = file->path; *c; c++)
+                if (*c == '/')
+                    name = c + 1;
+            struct boot_module *m = &info.modules[info.module_count++];
+            strlcpy(m->name, name, sizeof m->name);
+            m->physical = (uint64_t)file->address - info.hhdm_offset;
+            m->size = file->size;
+        }
+    }
 
     return NULL;
 }

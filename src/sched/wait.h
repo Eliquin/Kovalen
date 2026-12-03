@@ -74,6 +74,16 @@ void wait_queue_init(struct wait_queue *queue, const char *name);
  */
 int wait_queue_wait(struct wait_queue *queue, struct spinlock *lock, uint64_t deadline);
 
+/*
+ * The same, but the wait also ends - with -EINTR - when the thread is
+ * asked to stop (thread_interrupt, used to kill processes). Use it for
+ * waits that can last indefinitely on behalf of a user program: waiting
+ * for a message, for a key, for a child process. Short internal waits
+ * (a mutex) use the normal one.
+ */
+int wait_queue_wait_interruptible(struct wait_queue *queue, struct spinlock *lock,
+                                  uint64_t deadline);
+
 /* Wake the thread that has waited longest. Returns it, or NULL if the
  * queue was empty. Interrupts must be off. */
 struct thread *wait_queue_wake_one(struct wait_queue *queue);

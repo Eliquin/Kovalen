@@ -45,4 +45,7 @@ void irq_register(int irq, irq_handler_t handler);
  */
 bool in_interrupt(void);
 
+/* "Page fault", "Divide by zero", ... for a CPU exception number. */
+const char *exception_name(uint64_t vector);
+
 #endif

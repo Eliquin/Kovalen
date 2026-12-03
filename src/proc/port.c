@@ -1,0 +1,217 @@
+/*
+ * port.c - message ports. See port.h.
+ */
+#include "proc/port.h"
+#include "mm/kheap.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+#include "lib/panic.h"
+
+/* The published names. Short list, rarely used: a simple list is fine. */
+static struct list_node registry = LIST_INIT(registry);
+static struct spinlock registry_lock = SPINLOCK_INIT("port registry");
+
+static void unpublish(struct port *port)
+{
+    uint64_t flags = spin_lock_irqsave(&registry_lock);
+    bool was_published = list_node_linked(&port->registry_node);
+    list_remove(&port->registry_node);
+    spin_unlock_irqrestore(&registry_lock, flags);
+    if (was_published)
+        kobject_put(&port->object);      /* the registry's reference */
+}
+
+void port_message_free(struct port_message *message)
+{
+    if (message->attached != NULL)
+        kobject_put(message->attached);
+    kfree(message);
+}
+
+/* Throw away every queued message. Called once the port is dead. */
+static void drain(struct port *port)
+{
+    struct list_node doomed = LIST_INIT(doomed);
+    uint64_t flags = spin_lock_irqsave(&port->lock);
+    while (!list_empty(&port->queue))
+        list_push_back(&doomed, list_pop_front(&port->queue));
+    port->queued = 0;
+    spin_unlock_irqrestore(&port->lock, flags);
+
+    /* Free outside the lock: dropping an attached object may destroy it,
+     * and destroying a port takes other locks. */
+    struct list_node *node;
+    while ((node = list_pop_front(&doomed)) != NULL)
+        port_message_free(list_entry(node, struct port_message, node));
+}
+
+void port_shut_down(struct port *port)
+{
+    uint64_t flags = spin_lock_irqsave(&port->lock);
+    bool already = port->dead;
+    port->dead = true;
+    wait_queue_wake_all(&port->receivers);
+    spin_unlock_irqrestore(&port->lock, flags);
+    if (already)
+        return;
+    unpublish(port);
+    drain(port);
+}
+
+static void port_destroy(struct kobject *object)
+{
+    struct port *port = port_from_object(object);
+    /* Nobody references it any more, so it can't be in the registry
+     * (which holds a reference) - but it may still hold messages if its
+     * receive handle was never closed normally. */
+    KASSERT(!list_node_linked(&port->registry_node));
+    port->dead = true;
+    drain(port);
+    kfree(port);
+}
+
+static void port_handle_closed(struct kobject *object, uint32_t rights)
+{
+    /* Only the creator has RECEIVE, and it can't be copied or sent: when
+     * that one handle closes, nobody can ever receive again. */
+    if (rights & RIGHT_RECEIVE)
+        port_shut_down(port_from_object(object));
+}
+
+static const struct kobject_ops port_ops = {
+    .destroy = port_destroy,
+    .handle_closed = port_handle_closed,
+};
+
+struct port *port_create(void)
+{
+    struct port *port = kzalloc(sizeof *port);
+    if (port == NULL)
+        return NULL;
+    kobject_init(&port->object, KOBJECT_PORT, &port_ops);
+    port->lock = (struct spinlock)SPINLOCK_INIT("port");
+    list_init(&port->queue);
+    wait_queue_init(&port->receivers, "port receive");
+    list_node_init(&port->registry_node);
+    return port;
+}
+
+int port_send(struct port *port, const void *data, size_t size, int64_t sender_pid,
+              struct kobject *attached, uint32_t attached_rights)
+{
+    if (size > PORT_MESSAGE_MAX)
+        return -EMSGSIZE;
+
+    /* Allocate and fill the message before taking the lock. */
+    struct port_message *message = kmalloc(sizeof *message + size);
+    if (message == NULL)
+        return -ENOMEM;
+    list_node_init(&message->node);
+    message->sender_pid = sender_pid;
+    message->attached = NULL;
+    message->attached_rights = attached_rights;
+    message->size = (uint32_t)size;
+    memcpy(message->data, data, size);
+
+    uint64_t flags = spin_lock_irqsave(&port->lock);
+    int result = 0;
+    if (port->dead)
+        result = -EPIPE;
+    else if (port->queued >= PORT_QUEUE_MAX)
+        result = -EAGAIN;       /* a slow receiver must not eat all memory */
+    if (result == 0) {
+        message->attached = attached;          /* the port owns it now */
+        list_push_back(&port->queue, &message->node);
+        port->queued++;
+        wait_queue_wake_one(&port->receivers);
+    }
+    spin_unlock_irqrestore(&port->lock, flags);
+
+    if (result != 0)
+        kfree(message);         /* attached stays with the caller */
+    return result;
+}
+
+int port_receive(struct port *port, struct port_message **message_out, uint64_t deadline)
+{
+    uint64_t flags = spin_lock_irqsave(&port->lock);
+    int result = 0;
+    while (list_empty(&port->queue)) {
+        if (port->dead) {
+            result = -EPIPE;
+            break;
+        }
+        result = wait_queue_wait_interruptible(&port->receivers, &port->lock, deadline);
+        if (result != 0 && list_empty(&port->queue))
+            break;              /* -ETIMEDOUT or -EINTR, nothing arrived */
+        result = 0;
+    }
+    if (result == 0) {
+        struct list_node *node = list_pop_front(&port->queue);
+        port->queued--;
+        *message_out = list_entry(node, struct port_message, node);
+    }
+    spin_unlock_irqrestore(&port->lock, flags);
+    return result;
+}
+
+void port_message_return(struct port *port, struct port_message *message)
+{
+    uint64_t flags = spin_lock_irqsave(&port->lock);
+    bool dead = port->dead;
+    if (!dead) {
+        list_push_front(&port->queue, &message->node);
+        port->queued++;
+    }
+    spin_unlock_irqrestore(&port->lock, flags);
+    if (dead)
+        port_message_free(message);
+}
+
+int port_publish(struct port *port, const char *name)
+{
+    size_t length = strnlen(name, PORT_NAME_MAX);
+    if (length == 0 || length >= PORT_NAME_MAX)
+        return -EINVAL;
+
+    kobject_get(&port->object);         /* for the registry */
+    uint64_t flags = spin_lock_irqsave(&registry_lock);
+    int result = 0;
+    if (port->dead)
+        result = -EPIPE;
+    else if (list_node_linked(&port->registry_node))
+        result = -EBUSY;
+    else {
+        list_for_each(node, &registry) {
+            struct port *other = list_entry(node, struct port, registry_node);
+            if (strcmp(other->name, name) == 0) {
+                result = -EEXIST;
+                break;
+            }
+        }
+    }
+    if (result == 0) {
+        strlcpy(port->name, name, sizeof port->name);
+        list_push_back(&registry, &port->registry_node);
+    }
+    spin_unlock_irqrestore(&registry_lock, flags);
+    if (result != 0)
+        kobject_put(&port->object);
+    return result;
+}
+
+struct port *port_lookup(const char *name)
+{
+    struct port *found = NULL;
+    uint64_t flags = spin_lock_irqsave(&registry_lock);
+    list_for_each(node, &registry) {
+        struct port *port = list_entry(node, struct port, registry_node);
+        if (strcmp(port->name, name) == 0) {
+            found = port;
+            kobject_get(&found->object);
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&registry_lock, flags);
+    return found;
+}

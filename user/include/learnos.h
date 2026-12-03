@@ -1,0 +1,183 @@
+/*
+ * learnos.h - the LearnOS user library: everything a program can use.
+ *
+ * A user program can't call kernel functions: it runs in ring 3, in its own
+ * address space, and the kernel's code isn't even mapped for it. All it can
+ * do is execute the `syscall` instruction (see abi/syscall.h). This library
+ * wraps those calls in ordinary C functions, and adds the comforts every C
+ * program expects: printf, malloc, string functions.
+ *
+ * Programs include only this file. It pulls in:
+ *   abi/syscall.h    call numbers, rights, limits (shared with the kernel)
+ *   abi/errno.h      error numbers, and error_name() to describe one
+ *   abi/exceptions.h CPU exception names (why a child crashed)
+ *   lib/string.h     memcpy, strlen, ... (the kernel's own implementation,
+ *                    compiled a second time for user mode)
+ *
+ * ERRORS
+ * Like the kernel (and Linux's raw system calls), every function that can
+ * fail returns a NEGATIVE error code: -ENOMEM, -EFAULT, ... There is no
+ * global errno. error_name(-result) turns one into text.
+ */
+#ifndef LEARNOS_H
+#define LEARNOS_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <stdarg.h>
+#include "abi/syscall.h"
+#include "abi/errno.h"
+#include "abi/exceptions.h"
+#include "lib/errno.h"         /* error_name() */
+#include "lib/string.h"
+
+/* ---------------------------------------------------------------------------
+ * The raw system call. The `syscall` instruction overwrites rcx (with the
+ * return address) and r11 (with the flags), so they are listed as
+ * clobbered; "memory" tells the compiler the kernel may read and write any
+ * memory we passed pointers to, so it must not cache values in registers
+ * across the call.
+ * ------------------------------------------------------------------------- */
+static inline int64_t syscall5(uint64_t number, uint64_t a1, uint64_t a2, uint64_t a3,
+                               uint64_t a4, uint64_t a5)
+{
+    int64_t result;
+    register uint64_t r10 __asm__("r10") = a4;
+    register uint64_t r8 __asm__("r8") = a5;
+    __asm__ volatile ("syscall"
+                      : "=a"(result)
+                      : "a"(number), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8)
+                      : "rcx", "r11", "memory");
+    return result;
+}
+#define syscall0(n)                 syscall5((n), 0, 0, 0, 0, 0)
+#define syscall1(n, a)              syscall5((n), (uint64_t)(a), 0, 0, 0, 0)
+#define syscall2(n, a, b)           syscall5((n), (uint64_t)(a), (uint64_t)(b), 0, 0, 0)
+#define syscall3(n, a, b, c)        syscall5((n), (uint64_t)(a), (uint64_t)(b), (uint64_t)(c), 0, 0)
+
+/* ---------------------------------------------------------------------------
+ * Typed wrappers, one per system call. The comments in abi/syscall.h say
+ * what each one does and returns.
+ * ------------------------------------------------------------------------- */
+__attribute__((noreturn)) void exit(int code);
+
+static inline long console_write(const char *text, size_t length)
+{ return syscall2(SYS_CONSOLE_WRITE, text, length); }
+static inline long console_read(char *buffer, size_t capacity)
+{ return syscall2(SYS_CONSOLE_READ, buffer, capacity); }
+static inline int sleep_ms(uint64_t milliseconds)
+{ return (int)syscall1(SYS_SLEEP, milliseconds); }
+static inline uint64_t uptime_ms(void)
+{ return (uint64_t)syscall0(SYS_UPTIME); }
+static inline int unix_time(int64_t *seconds)
+{ return (int)syscall1(SYS_TIME, seconds); }
+static inline int64_t getpid(void)
+{ return syscall0(SYS_GETPID); }
+static inline int64_t spawn(const char *program, const char *const *argv, size_t argc)
+{ return syscall3(SYS_SPAWN, program, argv, argc); }
+static inline int64_t wait_child(int64_t pid, int *exit_code)
+{ return syscall2(SYS_WAIT, pid, exit_code); }
+static inline int kill(int64_t pid)
+{ return (int)syscall1(SYS_KILL, pid); }
+static inline void yield(void)
+{ syscall0(SYS_YIELD); }
+static inline void *memory_map(size_t bytes, int *error)
+{
+    int64_t r = syscall1(SYS_MEMORY_MAP, bytes);
+    if (error)
+        *error = r < 0 ? (int)r : 0;
+    return r < 0 ? NULL : (void *)r;
+}
+static inline int memory_unmap(void *address)
+{ return (int)syscall1(SYS_MEMORY_UNMAP, address); }
+static inline int handle_close(int handle)
+{ return (int)syscall1(SYS_HANDLE_CLOSE, handle); }
+static inline int shm_create(size_t bytes)
+{ return (int)syscall1(SYS_SHM_CREATE, bytes); }
+/* Map shared memory. Returns the address, or NULL with *error set. */
+static inline void *shm_map(int handle, unsigned map_flags, int *error)
+{
+    int64_t r = syscall2(SYS_SHM_MAP, handle, map_flags);
+    if (error)
+        *error = r < 0 ? (int)r : 0;
+    return r < 0 ? NULL : (void *)r;
+}
+static inline int port_create(void)
+{ return (int)syscall0(SYS_PORT_CREATE); }
+static inline int port_publish(int port, const char *name)
+{ return (int)syscall2(SYS_PORT_PUBLISH, port, name); }
+static inline int port_lookup(const char *name)
+{ return (int)syscall1(SYS_PORT_LOOKUP, name); }
+/* Send `size` bytes; optionally attach a handle (NO_HANDLE for none),
+ * passing on at most `attach_rights`. */
+static inline int port_send(int port, const void *data, size_t size, int attach,
+                            unsigned attach_rights)
+{ return (int)syscall5(SYS_PORT_SEND, (uint64_t)port, (uint64_t)data, size, (uint64_t)(int64_t)attach,
+                       attach_rights); }
+/* Wait for a message (timeout 0: don't wait; TIMEOUT_FOREVER: no limit).
+ * Returns its size; *info says who sent it and which handle came with it. */
+static inline long port_receive(int port, void *buffer, size_t capacity,
+                                struct port_message_info *info, uint64_t timeout_ms)
+{ return syscall5(SYS_PORT_RECEIVE, (uint64_t)port, (uint64_t)buffer, capacity,
+                  (uint64_t)info, timeout_ms); }
+
+/* ---------------------------------------------------------------------------
+ * Output and input (stdio.c)
+ * ------------------------------------------------------------------------- */
+#define PRINTF_FORMAT(f, a) __attribute__((format(printf, f, a)))
+
+int    printf(const char *format, ...) PRINTF_FORMAT(1, 2);
+int    vprintf(const char *format, va_list args);
+size_t snprintf(char *buffer, size_t size, const char *format, ...) PRINTF_FORMAT(3, 4);
+size_t vsnprintf(char *buffer, size_t size, const char *format, va_list args);
+int    puts(const char *text);              /* text + newline */
+int    putchar(int c);
+/* Wait for one key; returns the character, or a negative error. */
+int    getchar(void);
+/* Read a line with echo and backspace; no newline stored. Returns the
+ * length, or a negative error (e.g. -EINTR if the process is killed). */
+long   readline(char *buffer, size_t capacity);
+
+/* ---------------------------------------------------------------------------
+ * Memory (malloc.c). Checked: freeing a bad pointer, freeing twice, or
+ * writing past the end of a block (detected at free) stops the program
+ * with a clear message instead of corrupting memory silently.
+ * ------------------------------------------------------------------------- */
+void  *malloc(size_t size);
+void  *calloc(size_t count, size_t size);
+void  *realloc(void *pointer, size_t size);
+void   free(void *pointer);
+
+struct malloc_stats {
+    size_t arenas;              /* 1 MiB pieces of memory from the kernel */
+    size_t large_blocks;        /* blocks big enough to get their own mapping */
+    size_t bytes_in_use;
+    size_t blocks_in_use;
+};
+void   malloc_get_stats(struct malloc_stats *out);
+/* Walk every block and verify all the checks; stops the program if the
+ * heap is damaged. Returns the number of blocks checked. */
+size_t malloc_check(void);
+
+/* ---------------------------------------------------------------------------
+ * Small helpers (util.c)
+ * ------------------------------------------------------------------------- */
+/* "Something is badly wrong": print the message and exit with code 134. */
+__attribute__((noreturn)) void abort_with(const char *message);
+/* Parse a decimal number (optional leading '-'); false if it isn't one. */
+bool        parse_int(const char *text, int64_t *out);
+/* Describe an exit code: "0", "killed", "crashed: page fault", ... */
+void        describe_exit_code(int code, char *buffer, size_t size);
+
+#define ABORT_EXIT_CODE 134
+
+#define assert(condition)                                                    \
+    do {                                                                     \
+        if (!(condition))                                                    \
+            abort_with("assertion failed: " #condition " (" __FILE__ ")");   \
+    } while (0)
+
+int main(int argc, char **argv);
+
+#endif

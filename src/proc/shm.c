@@ -1,0 +1,66 @@
+/*
+ * shm.c - shared memory objects. See shm.h.
+ */
+#include "proc/shm.h"
+#include "proc/process.h"     /* USER_MEMORY_RESERVE_PAGES */
+#include "mm/pmm.h"
+#include "mm/kheap.h"
+#include "lib/errno.h"
+#include "lib/panic.h"
+
+static void shm_destroy(struct kobject *object)
+{
+    struct shm *shm = shm_from_object(object);
+    for (size_t i = 0; i < shm->pages; i++)
+        pmm_free_page(shm->frames[i]);
+    kfree(shm->frames);
+    kfree(shm);
+}
+
+static const struct kobject_ops shm_ops = {
+    .destroy = shm_destroy,
+};
+
+struct shm *shm_create(size_t bytes, int *error)
+{
+    if (bytes == 0 || bytes > SHM_MAX_BYTES) {
+        *error = -EINVAL;
+        return NULL;
+    }
+    size_t pages = ALIGN_UP(bytes, PAGE_SIZE) / PAGE_SIZE;
+
+    /* Like private memory, shared memory may never eat into the RAM the
+     * kernel keeps for itself. (A rough check - another allocation may
+     * race with it - but the allocations below fail cleanly anyway.) */
+    struct pmm_stats stats;
+    pmm_get_stats(&stats);
+    if (stats.free_pages < USER_MEMORY_RESERVE_PAGES + pages) {
+        *error = -ENOMEM;
+        return NULL;
+    }
+
+    struct shm *shm = kzalloc(sizeof *shm);
+    phys_addr_t *frames = kcalloc(pages, sizeof *frames);
+    if (shm == NULL || frames == NULL) {
+        kfree(shm);
+        kfree(frames);
+        *error = -ENOMEM;
+        return NULL;
+    }
+    for (size_t i = 0; i < pages; i++) {
+        frames[i] = pmm_alloc_page_zeroed();
+        if (frames[i] == PHYS_NULL) {
+            /* Give back what we got so far. */
+            while (i-- > 0)
+                pmm_free_page(frames[i]);
+            kfree(frames);
+            kfree(shm);
+            *error = -ENOMEM;
+            return NULL;
+        }
+    }
+    kobject_init(&shm->object, KOBJECT_SHM, &shm_ops);
+    shm->pages = pages;
+    shm->frames = frames;
+    return shm;
+}

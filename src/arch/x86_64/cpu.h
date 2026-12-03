@@ -100,8 +100,16 @@ __attribute__((noreturn)) static inline void cpu_halt_forever(void)
  *   CR4  bit 7 "PGE": allow "global" pages that stay in the TLB cache when
  *                     CR3 changes (used for kernel mappings, a speed-up)
  */
-#define CR0_WP  (1ul << 16)
-#define CR4_PGE (1ul << 7)
+#define CR0_MP  (1ul << 1)     /* "monitor coprocessor" (FPU present)        */
+#define CR0_EM  (1ul << 2)     /* "emulate FPU": must be 0 to use the FPU    */
+#define CR0_TS  (1ul << 3)     /* "task switched": FPU use would trap        */
+#define CR0_WP  (1ul << 16)    /* read-only pages are read-only for ring 0   */
+#define CR4_PGE (1ul << 7)     /* global pages                               */
+#define CR4_OSFXSR     (1ul << 9)   /* OS saves SSE state with fxsave        */
+#define CR4_OSXMMEXCPT (1ul << 10)  /* OS handles SSE exceptions             */
+#define CR4_SMEP (1ul << 20)   /* kernel may not EXECUTE user pages          */
+#define CR4_SMAP (1ul << 21)   /* kernel may not ACCESS user pages (unless
+                                  it says so with `stac`)                    */
 
 static inline uint64_t read_cr0(void)
 {
@@ -184,6 +192,10 @@ static inline void cpuid(uint32_t leaf, uint32_t *eax, uint32_t *ebx,
 #define MSR_EFER 0xC0000080     /* "extended features": bit 11 = NX enable */
 #define MSR_PAT  0x277          /* page attribute table: cache types       */
 #define EFER_NXE (1ul << 11)
+#define EFER_SCE (1ul << 0)     /* enable the syscall instruction          */
+#define MSR_STAR   0xC0000081   /* segment selectors for syscall           */
+#define MSR_LSTAR  0xC0000082   /* address of the syscall entry point      */
+#define MSR_FMASK  0xC0000084   /* RFLAGS bits cleared on syscall          */
 
 static inline uint64_t rdmsr(uint32_t msr)
 {

@@ -1,0 +1,97 @@
+/*
+ * port.h - message ports: how processes talk to each other.
+ *
+ * A port is a mailbox. Its creator holds the only handle with the RECEIVE
+ * right; anyone holding a SEND handle can drop messages into it. Messages
+ * are small (up to PORT_MESSAGE_MAX bytes) and are COPIED into the kernel
+ * on send and out again on receive, so sender and receiver never share
+ * memory by accident.
+ *
+ * A message can carry ONE handle. The kernel moves the object into the
+ * receiver's handle table, possibly with fewer rights. That's how an
+ * application will give the window manager access to its window buffer
+ * (a shared memory handle), or give a server a port to reply to.
+ *
+ * FINDING A PORT: a server publishes its port under a name ("wm"); clients
+ * look the name up and get a SEND handle.
+ *
+ * WHEN THE RECEIVER DIES (or closes its handle) the port is "dead":
+ * waiting messages are thrown away, the name is unpublished, and senders
+ * get -EPIPE. A restarted server simply publishes a new port under the
+ * same name, and clients reconnect - the basis for restarting a crashed
+ * window manager without losing the whole system.
+ */
+#ifndef PROC_PORT_H
+#define PROC_PORT_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "proc/object.h"
+#include "sched/wait.h"
+#include "lib/list.h"
+#include "abi/syscall.h"
+
+struct port_message {
+    struct list_node node;
+    int64_t          sender_pid;
+    struct kobject  *attached;          /* NULL, or a reference we own   */
+    uint32_t         attached_rights;
+    uint32_t         size;
+    uint8_t          data[];            /* `size` bytes                  */
+};
+
+struct port {
+    struct kobject    object;           /* must be first */
+    struct spinlock   lock;             /* protects everything below     */
+    struct list_node  queue;            /* waiting messages, oldest first */
+    uint32_t          queued;
+    bool              dead;
+    struct wait_queue receivers;
+    char              name[PORT_NAME_MAX];
+    struct list_node  registry_node;    /* in the name registry if published */
+};
+
+/* A new port with one reference. NULL if out of memory. */
+struct port *port_create(void);
+
+static inline struct port *port_from_object(struct kobject *object)
+{
+    return (struct port *)object;
+}
+
+/*
+ * Queue a message (data is copied). If `attached` is not NULL, the port
+ * takes over the caller's reference to it on success.
+ * Returns 0, -EMSGSIZE, -EAGAIN (queue full), -EPIPE (port dead), -ENOMEM.
+ */
+int port_send(struct port *port, const void *data, size_t size, int64_t sender_pid,
+              struct kobject *attached, uint32_t attached_rights);
+
+/*
+ * Take the oldest message, waiting until the tick `deadline` if there is
+ * none (the wait is interruptible). The caller owns the message: free it
+ * with port_message_free(), or give it back with port_message_return().
+ * Returns 0, -ETIMEDOUT, -EINTR or -EPIPE (dead and empty).
+ */
+int port_receive(struct port *port, struct port_message **message_out, uint64_t deadline);
+
+/* Put a received message back at the FRONT of the queue (e.g. because
+ * copying it to the program failed). */
+void port_message_return(struct port *port, struct port_message *message);
+
+/* Free a message, dropping its attached reference if it still has one. */
+void port_message_free(struct port_message *message);
+
+/* Mark the port dead (its receiver is gone). */
+void port_shut_down(struct port *port);
+
+/*
+ * The name registry. port_publish: 0, -EINVAL (empty name), -EEXIST (the
+ * name is taken by a live port), -EBUSY (this port already has a name),
+ * -EPIPE (port dead). port_lookup returns a new reference, or NULL.
+ */
+int port_publish(struct port *port, const char *name);
+struct port *port_lookup(const char *name);
+
+#endif

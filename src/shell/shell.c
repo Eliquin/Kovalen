@@ -21,6 +21,8 @@
 #include "mm/kheap.h"
 #include "sched/thread.h"
 #include "sync/mutex.h"
+#include "shell/jobs.h"
+#include "proc/process.h"
 
 #define LINE_MAX 128
 
@@ -94,6 +96,27 @@ static void cmd_ps(const char *args)
     kprintf("%lu threads, %lu context switches, CPU busy %lu%% of the time\n",
             stats.threads, stats.context_switches, percent);
     kfree(list);
+
+    /* And the user programs. */
+    struct process_info *procs = kmalloc(MAX_SHOWN * sizeof *procs);
+    if (procs == NULL)
+        return;
+    count = process_snapshot(procs, MAX_SHOWN);
+    if (count > 0) {
+        kprintf("\n PID  PARENT  %-16s %-8s %10s  %s\n", "PROGRAM", "STATE", "MEMORY", "HANDLES");
+        for (size_t i = 0; i < count; i++) {
+            const struct process_info *p = &procs[i];
+            char parent[16];
+            if (p->parent_pid == 0)
+                strlcpy(parent, "shell", sizeof parent);
+            else
+                ksnprintf(parent, sizeof parent, "%ld", p->parent_pid);
+            kprintf("%4ld  %6s  %-16s %-8s %7lu KiB  %d\n", p->pid, parent, p->name,
+                    p->state == PROCESS_ALIVE ? "running" : "finished",
+                    p->memory_pages * 4, p->handles);
+        }
+    }
+    kfree(procs);
 }
 
 static void cmd_mem(const char *args)
@@ -239,7 +262,11 @@ static const struct command commands[] = {
     { "mem",    cmd_mem,    "show the memory map and free RAM" },
     { "uptime", cmd_uptime, "time since boot" },
     { "date",   cmd_date,   "show the current date and time" },
-    { "ps",     cmd_ps,     "list the running threads" },
+    { "ps",     cmd_ps,     "list the running threads and programs" },
+    { "programs", cmd_programs, "list the programs you can run" },
+    { "run",    cmd_run,    "run a program: 'run hello', 'run spin &' (Ctrl+C stops it)" },
+    { "jobs",   cmd_jobs,   "list programs running in the background" },
+    { "kill",   cmd_kill,   "stop a program by its process id, e.g. 'kill 3'" },
     { "sleep",  cmd_sleep,  "sleep for some seconds, e.g. 'sleep 5'" },
     { "crash",  cmd_crash,  "crash on purpose: divide|pagefault|stack|overflow|mutex|assert" },
     { "reboot", cmd_reboot, "restart the computer" },
@@ -316,6 +343,7 @@ void shell_run(void)
 
     kprintf("Type 'help' to see what you can do.\n\n");
     for (;;) {
+        jobs_reap();
         screen_set_color(COLOR_GREEN);
         kprintf("learnos> ");
         screen_set_color(COLOR_WHITE);

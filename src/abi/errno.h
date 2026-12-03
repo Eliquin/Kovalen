@@ -1,0 +1,39 @@
+/*
+ * abi/errno.h - error numbers, shared by the kernel and user programs.
+ *
+ * "ABI" = Application Binary Interface: the exact numbers and layouts that
+ * programs and the kernel must agree on. Everything in src/abi/ is used by
+ * BOTH sides, so changing a value here changes it everywhere at once.
+ *
+ * A system call that fails returns a NEGATIVE number from this list, e.g.
+ * -ENOMEM. The numbers are the same as Linux uses, which makes them
+ * familiar.
+ */
+#ifndef ABI_ERRNO_H
+#define ABI_ERRNO_H
+
+#define EPERM     1     /* not allowed                                      */
+#define ENOENT    2     /* no such file or entry                            */
+#define ESRCH     3     /* no such process                                  */
+#define EINTR     4     /* interrupted (the process is being killed)        */
+#define EIO       5     /* input/output error (e.g. the disk failed)        */
+#define E2BIG     7     /* argument list too long                           */
+#define ENOEXEC   8     /* not a valid program file                         */
+#define EBADF     9     /* bad handle                                       */
+#define ECHILD   10     /* no such child process                            */
+#define EAGAIN   11     /* not available right now, try again later         */
+#define ENOMEM   12     /* out of memory                                    */
+#define EFAULT   14     /* bad address (memory that isn't accessible)       */
+#define EBUSY    16     /* resource is in use                               */
+#define EEXIST   17     /* already exists                                   */
+#define EINVAL   22     /* invalid argument                                 */
+#define EMFILE   24     /* too many open handles                            */
+#define ENOSPC   28     /* no space left (e.g. disk full)                   */
+#define EPIPE    32     /* the other side is gone                           */
+#define ERANGE   34     /* value out of range                               */
+#define ENAMETOOLONG 36 /* a name is too long                               */
+#define ENOSYS   38     /* function not implemented / unsupported           */
+#define EMSGSIZE 90     /* message too long                                 */
+#define ETIMEDOUT 110   /* waited too long                                  */
+
+#endif

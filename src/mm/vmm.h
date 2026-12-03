@@ -19,10 +19,13 @@
 #define VMM_USER          (1u << 2)  /* accessible from user mode (Stage 4) */
 #define VMM_WRITE_COMBINE (1u << 3)  /* for the framebuffer: fast writes   */
 #define VMM_UNCACHED      (1u << 4)  /* for device registers (Stage 5)     */
+#define VMM_SHARED        (1u << 5)  /* the physical page is owned by a
+                                        shared memory object: destroying
+                                        the address space must NOT free it */
 
 /*
- * An address space = one set of page tables. Right now there is only the
- * kernel's; in Stage 4 every process gets its own (sharing the kernel half).
+ * An address space = one set of page tables. Every process has its own;
+ * the upper (kernel) half is the same in all of them.
  */
 struct address_space {
     phys_addr_t     pml4;       /* physical address of the top-level table */
@@ -71,6 +74,24 @@ void vmm_free(void *address, size_t pages);
 
 /* Is `va` one of the guard pages (used to explain crashes)? */
 bool vmm_is_guard_page(uintptr_t va);
+
+/*
+ * Process address spaces.
+ *
+ *   vmm_space_create()   new page tables: empty lower half, kernel upper
+ *                        half shared with everyone. NULL if out of memory.
+ *   vmm_space_destroy()  free every page mapped in the lower half (except
+ *                        VMM_SHARED ones) and all the tables. The space
+ *                        must not be active.
+ *   vmm_activate()       load it into the CPU (CR3). NULL = kernel space.
+ */
+struct address_space *vmm_space_create(void);
+void vmm_space_destroy(struct address_space *space);
+void vmm_activate(struct address_space *space);
+struct address_space *vmm_active_space(void);
+
+/* The highest user address + 1: the lower half of the address space. */
+#define USER_SPACE_END 0x0000800000000000ull
 
 struct vmm_stats {
     uint64_t kva_total_pages;       /* size of the kernel allocation area  */

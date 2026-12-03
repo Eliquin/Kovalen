@@ -35,6 +35,8 @@
 #include "mm/kheap.h"
 #include "mm/vmm.h"
 #include "mm/memory.h"
+#include "arch/x86_64/user_mode.h"
+#include "proc/process.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
@@ -59,6 +61,9 @@ static struct thread *idle_thread;
 /* The thread we are switching AWAY from; read by the thread we switch TO
  * (in finish_switch), which may need to clean it up. */
 static struct thread *switching_from;
+
+/* Whose FPU/SSE registers are in the CPU right now (see switch_hardware). */
+static struct thread *fpu_owner;
 
 static bool     running;            /* has sched_init() run? */
 static uint64_t next_thread_id = 1;
@@ -200,7 +205,43 @@ static void finish_switch(void)
     thread_count--;
     vmm_free(previous->stack, previous->stack_pages);
     previous->stack = NULL;
+    if (previous->process != NULL) {
+        /* Its FPU registers in the CPU are now meaningless. */
+        if (fpu_owner == previous)
+            fpu_owner = NULL;
+        kfree(previous->fpu_state);
+        previous->fpu_state = NULL;
+        struct process *process = previous->process;
+        previous->process = NULL;
+        process_thread_released(process);
+    }
     thread_put(previous);               /* the "alive" reference */
+}
+
+/*
+ * Prepare the hardware for running `next`:
+ *  - its kernel stack, for interrupts and syscalls from user mode
+ *  - its address space (CR3): its process's, or the kernel's
+ *  - its FPU/SSE registers. Done LAZILY: the kernel never uses the FPU,
+ *    so when we switch from program A to kernel threads and back to A,
+ *    A's registers are still in the CPU and nothing needs to be copied.
+ *    Only when a DIFFERENT program runs do we save the old owner's
+ *    registers and load the new one's.
+ */
+static void switch_hardware(struct thread *next)
+{
+    if (next->process == NULL) {
+        vmm_activate(NULL);
+        return;
+    }
+    user_mode_set_kernel_stack((uint64_t)(next->stack + next->stack_pages * PAGE_SIZE));
+    vmm_activate(process_address_space(next->process));
+    if (fpu_owner != next) {
+        if (fpu_owner != NULL)
+            fpu_save(fpu_owner->fpu_state);
+        fpu_restore(next->fpu_state);
+        fpu_owner = next;
+    }
 }
 
 /*
@@ -240,6 +281,7 @@ static void schedule(void)
     context_switches++;
     switching_from = previous;
     current = next;
+    switch_hardware(next);
     context_switch(&previous->saved_rsp, next->saved_rsp);
 
     /* We are back: some other thread switched to us. */
@@ -323,7 +365,8 @@ static void add_to_sleep_list(struct thread *t, uint64_t deadline)
     list_insert_before(position, &t->sleep_node);
 }
 
-int wait_queue_wait(struct wait_queue *queue, struct spinlock *lock, uint64_t deadline)
+static int block_current(struct wait_queue *queue, struct spinlock *lock, uint64_t deadline,
+                         bool interruptible)
 {
     assert_irqs_off();
     if (!running)
@@ -340,12 +383,17 @@ int wait_queue_wait(struct wait_queue *queue, struct spinlock *lock, uint64_t de
     struct thread *self = current;
     KASSERT(self != idle_thread);          /* the idle thread must never block */
 
+    /* Asked to stop? Then don't start an interruptible wait at all. */
+    if (interruptible && self->stop_requested)
+        return -EINTR;
+
     /* Already too late? Then don't sleep at all. */
     if (deadline != WAIT_FOREVER && deadline <= timer_ticks())
         return -ETIMEDOUT;
 
     self->state = THREAD_BLOCKED;
     self->wait_result = 0;
+    self->interruptible = interruptible;
     if (queue != NULL) {
         list_push_back(&queue->waiters, &self->run_node);
         self->waiting_on = queue;
@@ -358,10 +406,22 @@ int wait_queue_wait(struct wait_queue *queue, struct spinlock *lock, uint64_t de
     if (lock != NULL)
         spin_unlock(lock);
     schedule();
+    self->interruptible = false;
     if (lock != NULL)
         spin_lock(lock);
 
     return self->wait_result;
+}
+
+int wait_queue_wait(struct wait_queue *queue, struct spinlock *lock, uint64_t deadline)
+{
+    return block_current(queue, lock, deadline, false);
+}
+
+int wait_queue_wait_interruptible(struct wait_queue *queue, struct spinlock *lock,
+                                  uint64_t deadline)
+{
+    return block_current(queue, lock, deadline, true);
 }
 
 struct thread *wait_queue_wake_one(struct wait_queue *queue)
@@ -448,7 +508,8 @@ static struct thread *thread_allocate(const char *name, thread_entry_t entry, vo
     return t;
 }
 
-struct thread *thread_create(const char *name, thread_entry_t entry, void *argument)
+static struct thread *create_thread(const char *name, thread_entry_t entry,
+                                    void *argument, struct process *process)
 {
     KASSERT(running);
     KASSERT(entry != NULL);
@@ -457,6 +518,18 @@ struct thread *thread_create(const char *name, thread_entry_t entry, void *argum
     if (t == NULL)
         return NULL;
     t->references = 2;                  /* alive + the creator's handle */
+
+    if (process != NULL) {
+        t->fpu_state = kmalloc(FPU_STATE_SIZE);    /* kmalloc aligns to 16 */
+        if (t->fpu_state == NULL) {
+            vmm_free(t->stack, t->stack_pages);
+            free_descriptor(t);
+            return NULL;
+        }
+        fpu_init_state(t->fpu_state);
+        t->process = process;
+        process_thread_acquired(process);
+    }
 
     uint64_t flags = irq_save();
     t->id = next_thread_id++;
@@ -467,6 +540,18 @@ struct thread *thread_create(const char *name, thread_entry_t entry, void *argum
         need_resched = true;
     irq_restore(flags);
     return t;
+}
+
+struct thread *thread_create(const char *name, thread_entry_t entry, void *argument)
+{
+    return create_thread(name, entry, argument, NULL);
+}
+
+struct thread *thread_create_for_process(const char *name, thread_entry_t entry,
+                                         void *argument, struct process *process)
+{
+    KASSERT(process != NULL);
+    return create_thread(name, entry, argument, process);
 }
 
 static void release_handle(struct thread *t)
@@ -515,6 +600,16 @@ void thread_exit(int exit_code)
     wait_queue_wake_all(&self->exit_waiters);
     schedule();                         /* never comes back: we are DEAD */
     panic("dead thread '%s' was scheduled again", self->name);
+}
+
+void thread_interrupt(struct thread *t)
+{
+    uint64_t flags = irq_save();
+    check_thread(t);
+    t->stop_requested = true;
+    if (t->state == THREAD_BLOCKED && t->interruptible)
+        make_ready(t, -EINTR);
+    irq_restore(flags);
 }
 
 void thread_yield(void)

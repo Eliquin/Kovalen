@@ -27,9 +27,16 @@ understand all of it.
 - Multitasking: kernel threads with guard-paged stacks, a preemptive
   round-robin scheduler (10 ms slices), sleeping, wait queues, mutexes
   and semaphores; the CPU halts when there is nothing to do
+- **User programs** in ring 3, each in its own address space: a crashing
+  program is ended and cleaned up, the rest of the system runs on.
+  System calls, an ELF loader, processes (spawn/wait/kill), shared memory
+  and message ports for programs to talk to each other, SMEP/SMAP
+- A small C library for programs (`user/`), and programs to try:
+  `hello`, `greet`, `crashme` (17 ways to crash), `spin`, and test programs
 - Drivers: PIT timer (1000 Hz), real-time clock (the date), PS/2 keyboard
+  (with Ctrl+C)
 - A little shell: `help`, `clear`, `echo`, `info`, `mem`, `uptime`, `date`,
-  `ps`, `sleep`, `crash`, `reboot`
+  `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`, `crash`, `reboot`
 - An automated in-kernel test suite (`make test`)
 
 See [ROADMAP.md](ROADMAP.md) for where it's going: the goal is a simple
@@ -45,9 +52,16 @@ src/
   mm/                 memory management
   sync/               locks
   lib/                support code: strings, printf, panic, font
+  proc/               user programs: processes, system calls, ELF loader, IPC
+  abi/                definitions shared by the kernel and user programs
   shell/              the command line
   test/               the test framework
   limine.h            the bootloader's official header
+user/
+  include/learnos.h   the C library for programs (system calls, printf, malloc)
+  lib/                its implementation, and crt0.asm, where programs start
+  programs/           the programs (one .c file each)
+  user.ld             the memory layout of a program
 tests/                scripts and config for `make test`
 ```
 
@@ -82,6 +96,14 @@ Read the files in the order the computer runs them:
 | 21 | `src/drivers/keyboard.c` | A real driver: scancodes, Shift, a ring buffer, waking a waiting thread |
 | 22 | `src/shell/shell.c` | Putting it together. **Add your own commands here!** |
 | 23 | `src/test/ktest.h`, any `*_test.c` | How the kernel tests itself |
+| 24 | `src/proc/process.h`, `src/arch/x86_64/user_mode.c` | **User mode:** what a process is; FPU state, SMEP/SMAP, the `syscall` instruction |
+| 25 | `src/arch/x86_64/gdt.c`, `user_entry.asm` | Ring 3 segments; entering user mode and coming back on a system call |
+| 26 | `src/abi/syscall.h`, `src/proc/syscall.c`, `uaccess.c` | The system call interface, and never trusting a program's pointers |
+| 27 | `src/mm/vmm.c` (address spaces), `src/proc/process_memory.c` | One address space per process; memory regions |
+| 28 | `src/proc/elf.c`, `src/proc/process.c` | Loading a program file; the life of a process, from spawn to zombie |
+| 29 | `src/proc/object.c`, `shm.c`, `port.c` | Handles with rights; shared memory; message ports |
+| 30 | `user/lib/crt0.asm`, `user/include/learnos.h`, `user/lib/*.c` | The other side: a C library for programs, `malloc` |
+| 31 | `user/programs/*.c` | Programs! Start with `hello.c` and `crashme.c` |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -147,7 +169,12 @@ make test
 This builds a special test ISO, boots it in QEMU without a window, runs
 every kernel test and prints `ALL KERNEL TESTS PASSED` (or what failed, with
 file and line). It needs QEMU installed. Add `TEST_UEFI=1` to test with UEFI
-firmware (needs the `ovmf` package).
+firmware (needs the `ovmf` package), or `TEST_CPU=max` to test on a CPU
+model with SMEP/SMAP (when KVM isn't available).
+
+Many tests start real programs from `user/programs/`; `syscalltest`,
+`memtest`, `ipctest` and `fputest` test the kernel from the inside, from user
+mode, and report through their exit code.
 
 To add a test, create or open a `*_test.c` file next to the code and write:
 
@@ -176,16 +203,23 @@ Try `crash divide`, `crash pagefault`, `crash stack`, `crash overflow`, `crash m
 the shell to see each kind of report. Use the same `build/kernel.elf` the ISO
 was built from, or the addresses won't match.
 
+A crash in a **user program** is different: the kernel prints a one-line
+report, ends that program, and carries on. Try `run crashme null`,
+`run crashme cli` or `run crashme stack`, then keep using the shell. For a
+program, use `addr2line -e build/user/bin/<program> <rip>`.
+
 ## What's next
 
 The full plan is in [ROADMAP.md](ROADMAP.md). Small experiments you can
 try on your own in the meantime:
 
-1. **Add a shell command**, e.g. `color` or `calc 2+3`.
-2. **Write a test** for something, and see it run with `make test`.
-3. **Add a `heap` command** that `kmalloc`s a few blocks and shows the
+1. **Write a program**: copy `user/programs/hello.c` to a new file - the
+   Makefile picks it up automatically - and start it with `run`.
+2. **Add a shell command**, e.g. `color` or `calc 2+3`.
+3. **Write a test** for something, and see it run with `make test`.
+4. **Add a `heap` command** that `kmalloc`s a few blocks and shows the
    `mem` statistics changing, then frees them again.
-4. **Add a `clock` command** that starts a thread printing the time every
+5. **Add a `clock` command** that starts a thread printing the time every
    second (`thread_create` + `thread_sleep_ms`), then watch it in `ps`.
 
 The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.

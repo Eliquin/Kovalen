@@ -27,6 +27,7 @@
 #include "sync/spinlock.h"
 #include "sched/wait.h"
 #include "sched/thread.h"
+#include "lib/errno.h"
 
 #define KEYBOARD_DATA_PORT 0x60
 
@@ -34,6 +35,8 @@
 #define SC_LEFT_SHIFT   0x2A
 #define SC_RIGHT_SHIFT  0x36
 #define SC_CAPS_LOCK    0x3A
+#define SC_CTRL         0x1D    /* left Ctrl; right Ctrl is 0xE0 0x1D */
+#define SC_C            0x2E
 #define SC_RELEASED     0x80    /* added to a scancode when a key is let go */
 
 /*
@@ -59,6 +62,10 @@ static const char keymap_shift[128] = {
 
 static int shift_down;
 static int caps_lock;
+static int ctrl_down;
+
+/* How often Ctrl+C was pressed since boot (see keyboard.h). */
+static volatile uint64_t interrupt_presses;
 
 /*
  * A "ring buffer": a small array used as a queue. The interrupt handler
@@ -99,13 +106,19 @@ static void keyboard_irq(struct interrupt_frame *frame)
         extended = 1;
         return;
     }
+    int released = scancode & SC_RELEASED;
+    uint8_t key = scancode & ~SC_RELEASED;
     if (extended) {
         extended = 0;
+        if (key == SC_CTRL)             /* right Ctrl counts too */
+            ctrl_down = !released;
         return;
     }
 
-    int released = scancode & SC_RELEASED;
-    uint8_t key = scancode & ~SC_RELEASED;
+    if (key == SC_CTRL) {
+        ctrl_down = !released;
+        return;
+    }
 
     /* Shift: remember whether it is held down. */
     if (key == SC_LEFT_SHIFT || key == SC_RIGHT_SHIFT) {
@@ -119,6 +132,12 @@ static void keyboard_irq(struct interrupt_frame *frame)
 
     if (key == SC_CAPS_LOCK) {
         caps_lock = !caps_lock;
+        return;
+    }
+
+    /* Ctrl+C: not a character, a request to stop the running program. */
+    if (ctrl_down && key == SC_C) {
+        interrupt_presses++;
         return;
     }
 
@@ -151,19 +170,43 @@ void keyboard_init(void)
     pic_unmask(1);
 }
 
-char keyboard_getc(void)
+/*
+ * Take up to `max` characters, waiting for at least one. With
+ * `interruptible`, a kill request ends the wait: returns -EINTR.
+ */
+long keyboard_read(char *out, size_t max, bool interruptible)
 {
-    /* Waiting for a key means sleeping: only allowed in a normal thread,
-     * not in an interrupt handler or while holding a spinlock. */
     sched_assert_may_block();
+    if (max == 0)
+        return 0;
 
     uint64_t flags = spin_lock_irqsave(&buffer_lock);
-    /* Nothing there yet: sleep until the interrupt handler wakes us. The
-     * CPU runs other threads (or idles) meanwhile. */
-    while (head == tail)
-        wait_queue_wait(&key_waiters, &buffer_lock, WAIT_FOREVER);
-    char c = buffer[tail];
-    tail = (tail + 1) % BUFFER_SIZE;
+    while (head == tail) {
+        int result = interruptible
+            ? wait_queue_wait_interruptible(&key_waiters, &buffer_lock, WAIT_FOREVER)
+            : wait_queue_wait(&key_waiters, &buffer_lock, WAIT_FOREVER);
+        if (result == -EINTR) {
+            spin_unlock_irqrestore(&buffer_lock, flags);
+            return -EINTR;
+        }
+    }
+    size_t count = 0;
+    while (count < max && head != tail) {
+        out[count++] = buffer[tail];
+        tail = (tail + 1) % BUFFER_SIZE;
+    }
     spin_unlock_irqrestore(&buffer_lock, flags);
+    return (long)count;
+}
+
+uint64_t keyboard_interrupt_count(void)
+{
+    return interrupt_presses;
+}
+
+char keyboard_getc(void)
+{
+    char c;
+    keyboard_read(&c, 1, false);
     return c;
 }

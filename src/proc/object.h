@@ -1,0 +1,90 @@
+/*
+ * object.h - kernel objects and handles.
+ *
+ * KERNEL OBJECTS
+ * Things a program can own: a piece of shared memory, a message port (and
+ * in Stage 5, open files). Each is a C struct that STARTS with a
+ * `struct kobject`, so generic code (the handle table) can work with any
+ * of them. A kobject is reference-counted: every handle, every mapping and
+ * every message carrying it holds one reference; the object is destroyed
+ * when the last reference goes.
+ *
+ * HANDLES
+ * A program never sees kernel pointers. It gets small integers - handles -
+ * that index ITS OWN handle table. Handle 3 in one process has nothing to
+ * do with handle 3 in another. A program can only use objects it has a
+ * handle for, and only in the ways its RIGHTS allow (abi/syscall.h). This
+ * is called a "capability" design: having the handle IS the permission.
+ */
+#ifndef PROC_OBJECT_H
+#define PROC_OBJECT_H
+
+#include <stdint.h>
+#include "sync/spinlock.h"
+
+enum kobject_type {
+    KOBJECT_SHM  = 1,
+    KOBJECT_PORT = 2,
+    KOBJECT_ANY  = 0,       /* handle_get only: "whatever type it is" */
+};
+
+struct kobject;
+
+struct kobject_ops {
+    /* The last reference is gone: free the object. */
+    void (*destroy)(struct kobject *object);
+    /* A handle to it was closed (optional). Ports use this to notice that
+     * their receiver went away. */
+    void (*handle_closed)(struct kobject *object, uint32_t rights);
+};
+
+struct kobject {
+    enum kobject_type         type;
+    uint32_t                  references;
+    const struct kobject_ops *ops;
+};
+
+/* Start with one reference (owned by the creator). */
+void kobject_init(struct kobject *object, enum kobject_type type,
+                  const struct kobject_ops *ops);
+void kobject_get(struct kobject *object);
+void kobject_put(struct kobject *object);
+
+#define HANDLE_TABLE_SIZE 64
+
+struct handle_slot {
+    struct kobject *object;     /* NULL = free slot */
+    uint32_t        rights;
+};
+
+struct handle_table {
+    struct spinlock    lock;
+    struct handle_slot slots[HANDLE_TABLE_SIZE];
+};
+
+void handle_table_init(struct handle_table *table);
+
+/* Put `object` in a free slot (taking a new reference). Returns the
+ * handle, or -EMFILE if the table is full. */
+int  handle_install(struct handle_table *table, struct kobject *object, uint32_t rights);
+
+/*
+ * Look up handle `h`: it must be of `type` (or anything, for KOBJECT_ANY)
+ * and have at least `needed`
+ * rights. On success returns 0 with a NEW reference in *object_out (the
+ * caller must kobject_put it) and the handle's rights in *rights_out.
+ * Errors: -EBADF (no such handle, wrong type), -EPERM (missing rights).
+ */
+int  handle_get(struct handle_table *table, int h, enum kobject_type type,
+                uint32_t needed, struct kobject **object_out, uint32_t *rights_out);
+
+/* 0 or -EBADF. */
+int  handle_close(struct handle_table *table, int h);
+
+/* Close every handle (when a process ends). */
+void handle_table_close_all(struct handle_table *table);
+
+/* Number of handles in use (for tests and statistics). */
+int  handle_count(struct handle_table *table);
+
+#endif

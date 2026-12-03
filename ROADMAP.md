@@ -78,22 +78,31 @@ Things every later stage depends on.
 - [x] Sleeping, wait queues, mutexes, semaphores
 - [x] Input drivers wake waiting threads instead of busy-waiting
 
-## Stage 4 - Programs and protection
+## Stage 4 - Programs and protection ✅
 
 This is what makes the OS crash-resilient: a buggy app is killed, the
 kernel and other apps keep running.
 
-- [ ] User mode (ring 3) with its own address space per process; each
+- [x] User mode (ring 3) with its own address space per process; each
       thread gets a kernel stack for system calls (TSS RSP0 on every switch)
-      and its floating-point/SSE registers saved on every switch (the
-      kernel itself uses none, so Stage 3 doesn't need to)
-- [ ] System calls (the API programs use to ask the kernel for things)
-- [ ] Load programs from ELF files
-- [ ] Processes: create, exit, wait, kill; a crashing program is cleaned up
-- [ ] A small user-space C library for our own programs
-- [ ] Shared memory between processes (needed by the window manager: each
+      and its own floating-point/SSE registers (saved lazily: only when
+      another program used them in between)
+- [x] SMEP and SMAP when the CPU has them: the kernel can't run user code,
+      and only touches user memory through checked copy functions
+- [x] System calls via the `syscall` instruction; every argument checked
+- [x] Load programs from ELF files (strictly validated, W^X per page);
+      the bootloader loads them as modules until we have a disk (Stage 5)
+- [x] Processes: spawn (with arguments), exit, wait, kill; any CPU
+      exception in a program ends just that program, which is cleaned up
+      completely (memory, handles, children)
+- [x] A small user-space C library (`user/`): `printf`, `readline`, a
+      checked `malloc`, system call wrappers
+- [x] Shared memory between processes (needed by the window manager: each
       app draws into a buffer the window manager can read)
-- [ ] Message passing between processes (apps <-> window manager)
+- [x] Message passing between processes: ports with names, and handles
+      (with rights) sent inside messages
+- [x] Shell: `run` (foreground or `&` background), Ctrl+C, `jobs`, `kill`,
+      `programs`; only the foreground program reads the keyboard
 
 ## Stage 5 - Storage (the hard disk)
 

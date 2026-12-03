@@ -25,11 +25,16 @@ fi
 ACCEL=()
 EXTRA_QEMU_ARGS=()
 # Set TEST_UEFI=1 to boot with UEFI firmware instead of BIOS.
+# Set TEST_CPU=max to test with a CPU model that has SMEP/SMAP (no KVM).
 if [ "${TEST_UEFI:-0}" = 1 ]; then
     EXTRA_QEMU_ARGS=(-drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}")
 fi
 if [ -w /dev/kvm ]; then
     ACCEL=(-enable-kvm -cpu host)
+elif [ -n "${TEST_CPU:-}" ]; then
+    # E.g. TEST_CPU=max: a software CPU with every feature QEMU knows,
+    # including SMEP and SMAP, so the kernel's use of them is tested too.
+    ACCEL=(-cpu "${TEST_CPU}")
 fi
 
 timeout "${TIMEOUT_SECONDS}" qemu-system-x86_64 \

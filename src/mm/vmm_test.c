@@ -10,6 +10,7 @@
 #include "mm/pmm.h"
 #include "mm/memory.h"
 #include "arch/x86_64/probe.h"
+#include "arch/x86_64/user_mode.h"
 #include "lib/errno.h"
 #include "lib/string.h"
 #include "test/ktest.h"
@@ -108,7 +109,14 @@ KTEST(vmm_map_and_unmap_page)
 
     /* Map the same physical page at a second address ("alias"). */
     KCHECK_EQ(vmm_map_page(k, TEST_LOWER_VA, page, VMM_WRITE | VMM_USER), 0);
-    KCHECK_EQ(probe_write_u64((void *)TEST_LOWER_VA, 0xFEEDFACE), 0);
+    /* It's a USER page: with SMAP the kernel may only touch it inside an
+     * explicit user_access_begin/end window. */
+    if (cpu_has_smap())     /* outside the window: refused by the CPU */
+        KCHECK_EQ(probe_write_u64((void *)TEST_LOWER_VA, 1), -EFAULT);
+    user_access_begin();
+    int written = probe_write_u64((void *)TEST_LOWER_VA, 0xFEEDFACE);
+    user_access_end();
+    KCHECK_EQ(written, 0);
     KCHECK_EQ(*(uint64_t *)phys_to_virt(page), 0xFEEDFACE);   /* same RAM */
 
     /* Mapping the same address twice is refused. */
@@ -118,7 +126,10 @@ KTEST(vmm_map_and_unmap_page)
     KCHECK_EQ(vmm_unmap_page(k, TEST_LOWER_VA, &old), 0);
     KCHECK_EQ(old, page);
     uint64_t value;
-    KCHECK_EQ(probe_read_u64((void *)TEST_LOWER_VA, &value), -EFAULT);
+    user_access_begin();
+    int read = probe_read_u64((void *)TEST_LOWER_VA, &value);
+    user_access_end();
+    KCHECK_EQ(read, -EFAULT);
     KCHECK_EQ(vmm_unmap_page(k, TEST_LOWER_VA, NULL), -ENOENT);
 
     /* The page tables created for the alias were freed again: no leak. */

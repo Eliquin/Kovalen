@@ -8,6 +8,7 @@
  */
 #include <stdint.h>
 #include "arch/x86_64/idt.h"
+#include "abi/exceptions.h"
 #include "arch/x86_64/gdt.h"
 #include "arch/x86_64/pic.h"
 #include "arch/x86_64/cpu.h"
@@ -15,6 +16,7 @@
 #include "arch/x86_64/probe.h"
 #include "mm/vmm.h"
 #include "sched/thread.h"
+#include "proc/process.h"
 #include "lib/kprintf.h"
 #include "lib/panic.h"
 
@@ -61,22 +63,15 @@ bool in_interrupt(void)
 }
 
 /* Names for the CPU exceptions, for nice error messages. */
-static const char *const exception_names[32] = {
-    "Divide by zero", "Debug", "Non-maskable interrupt", "Breakpoint",
-    "Overflow", "Bound range exceeded", "Invalid opcode", "Device not available",
-    "Double fault", "Coprocessor segment overrun", "Invalid TSS",
-    "Segment not present", "Stack-segment fault", "General protection fault",
-    "Page fault", "Reserved", "x87 floating point", "Alignment check",
-    "Machine check", "SIMD floating point", "Virtualization", "Control protection",
-    "Reserved", "Reserved", "Reserved", "Reserved", "Reserved", "Reserved",
-    "Hypervisor injection", "VMM communication", "Security", "Reserved",
-};
 
 #define EXCEPTION_NMI           2
 #define EXCEPTION_DOUBLE_FAULT  8
-#define EXCEPTION_GENERAL_PROTECTION 13
-#define EXCEPTION_PAGE_FAULT    14
 #define EXCEPTION_MACHINE_CHECK 18
+
+const char *exception_name(uint64_t vector)
+{
+    return exception_name_of(vector);
+}
 
 static void set_entry(int number, uint64_t handler_address, uint8_t ist)
 {
@@ -151,7 +146,7 @@ __attribute__((noreturn)) static void handle_exception(struct interrupt_frame *f
         cpu_halt_forever();
 
     uint64_t n = f->vector;
-    kprintf_unlocked("\n*** CPU EXCEPTION %lu: %s ***\n", n, exception_names[n]);
+    kprintf_unlocked("\n*** CPU EXCEPTION %lu: %s ***\n", n, exception_name(n));
     kprintf_unlocked("  in thread '%s'%s\n", thread_current_name(),
                      in_interrupt() ? ", inside an interrupt handler" : "");
 
@@ -205,9 +200,22 @@ void interrupt_handler(struct interrupt_frame *frame)
         }
 
         /*
-         * A CPU exception. In a real OS, some of these are normal (a page
-         * fault might just mean "load this page from disk"). For now, every
-         * exception in the kernel is a bug, so we report it and stop.
+         * An exception in a USER PROGRAM (the saved CS has privilege level
+         * 3): the program did something illegal. That's the program's
+         * problem, not the kernel's: end the process, keep everything
+         * else running. (NMI and machine check are hardware events, not
+         * the program's fault; they stay fatal.)
+         */
+        if ((frame->cs & 3) == 3 && n != EXCEPTION_NMI && n != EXCEPTION_MACHINE_CHECK) {
+            interrupts_enable();
+            process_crash(frame);
+        }
+
+        /*
+         * A CPU exception in the KERNEL. In a real OS, some of these are
+         * normal (a page fault might just mean "load this page from
+         * disk"). In LearnOS every exception in the kernel is a bug, so
+         * we report it and stop.
          */
         handle_exception(frame);
     }
@@ -240,6 +248,11 @@ void interrupt_handler(struct interrupt_frame *frame)
          * interrupted - it never notices it was paused.
          */
         sched_irq_exit();
+
+        /* Going back to a user program? If it was killed meanwhile, end
+         * it now instead. */
+        if ((frame->cs & 3) == 3)
+            process_return_to_user_check();
         return;
     }
 

@@ -25,29 +25,15 @@
 
 #include <stdarg.h>
 #include <stddef.h>
+#include "lib/format.h"
 
-/* The compiler checks our format strings like it does for printf. */
-#define KPRINTF_FORMAT(fmt_index, args_index) \
-    __attribute__((format(printf, fmt_index, args_index)))
 
 void kputc(char c);
+
+/* Write raw text (may contain any bytes) as one piece. */
+void console_write(const char *text, size_t length);
 void kprintf(const char *format, ...) KPRINTF_FORMAT(1, 2);
 void kvprintf(const char *format, va_list args);
-
-/*
- * Format into `buffer` (which holds `size` bytes). The result is always
- * '\0'-terminated if size > 0. Returns the length the full text WOULD have,
- * so `if (ksnprintf(...) >= size)` means it was cut off.
- */
-size_t ksnprintf(char *buffer, size_t size, const char *format, ...) KPRINTF_FORMAT(3, 4);
-size_t kvsnprintf(char *buffer, size_t size, const char *format, va_list args);
-
-/*
- * The engine underneath: formats text and hands each character to `emit`.
- * Returns the number of characters produced.
- */
-typedef void (*format_emit_fn)(char c, void *context);
-size_t kvformat(format_emit_fn emit, void *context, const char *format, va_list args);
 
 /*
  * Raw output, used only by panic(): no locking, so it works even if the

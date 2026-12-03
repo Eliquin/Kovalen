@@ -134,7 +134,10 @@ interrupt_common:
     mov rdi, rsp
     call interrupt_handler
 
-    ; Restore all registers, in the exact reverse order.
+    ; Restore all registers, in the exact reverse order. System calls
+    ; (user_entry.asm) build the same frame and also return through here.
+global interrupt_return
+interrupt_return:
     pop r15
     pop r14
     pop r13

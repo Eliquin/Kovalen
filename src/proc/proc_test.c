@@ -1,0 +1,387 @@
+/*
+ * proc_test.c - tests for user processes: starting programs, exit codes,
+ * crashes, kill, system calls, IPC, and cleaning up afterwards.
+ *
+ * Most of these start real programs from user/programs/ (the test ISO
+ * contains them, like the normal one) and check how they end. The
+ * programs syscalltest, memtest, ipctest and fputest test the system call
+ * interface from the inside, in user mode, and report through their exit
+ * code (0 = everything passed; they print the details of any failure).
+ */
+#include <stdint.h>
+#include "proc/process.h"
+#include "proc/programs.h"
+#include "proc/elf.h"
+#include "sched/thread.h"
+#include "drivers/timer.h"
+#include "mm/pmm.h"
+#include "mm/kheap.h"
+#include "lib/errno.h"
+#include "lib/string.h"
+#include "abi/exceptions.h"
+#include "test/ktest.h"
+
+/* Start a program (from the kernel) and wait for its exit code. Returns
+ * the exit code, or the spawn error (which are all > -100). */
+static int run(const char *program, const char *const *argv, size_t argc)
+{
+    struct process *p;
+    int err = process_spawn(program, argv, argc, NULL, &p);
+    if (err < 0)
+        return err;
+    int code;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    return code;
+}
+
+#define RUN(...) ({                                                          \
+    const char *run_argv_[] = { __VA_ARGS__ };                               \
+    run(run_argv_[0], run_argv_, sizeof run_argv_ / sizeof run_argv_[0]);    \
+})
+
+static uint64_t free_pages(void)
+{
+    struct pmm_stats s;
+    pmm_get_stats(&s);
+    return s.free_pages;
+}
+
+static uint64_t live_allocations(void)
+{
+    struct kheap_stats s;
+    kheap_get_stats(&s);
+    return s.live_allocations;
+}
+
+static uint64_t thread_count(void)
+{
+    struct sched_stats s;
+    sched_get_stats(&s);
+    return s.threads;
+}
+
+/* ------------------------------------------------------------ basics -- */
+
+KTEST(the_test_programs_were_loaded)
+{
+    const void *image;
+    size_t size;
+    KCHECK(program_find("hello", &image, &size));
+    KCHECK(size > 64 && memcmp(image, "\x7f" "ELF", 4) == 0);
+    KCHECK(program_find("syscalltest", &image, &size));
+    KCHECK(!program_find("no-such-program", &image, &size));
+    KCHECK(!program_find("", &image, &size));
+    KCHECK(program_count() >= 10);
+}
+
+KTEST(a_program_runs_and_returns_its_exit_code)
+{
+    KCHECK_EQ(RUN("args", "one", "two"), 3);      /* args returns argc */
+    KCHECK_EQ(RUN("hello"), 0);
+    KCHECK_EQ(RUN("spin", "10"), 0);              /* busy for 10 ms    */
+}
+
+KTEST(arguments_reach_the_program_intact)
+{
+    static char long_argument[201];
+    memset(long_argument, 'x', 200);
+    long_argument[200] = '\0';
+    KCHECK_EQ(RUN("args", "check", "alpha", "beta", "", long_argument), 0);
+}
+
+KTEST(spawn_rejects_bad_requests)
+{
+    const char *argv[SPAWN_MAX_ARGS + 1];
+    for (int i = 0; i <= SPAWN_MAX_ARGS; i++)
+        argv[i] = "args";
+    struct process *p;
+    KCHECK_EQ(process_spawn("no-such-program", argv, 1, NULL, &p), -ENOENT);
+    KCHECK_EQ(process_spawn("args", argv, SPAWN_MAX_ARGS + 1, NULL, &p), -E2BIG);
+
+    static char huge[SPAWN_MAX_ARG_BYTES + 1];
+    memset(huge, 'h', SPAWN_MAX_ARG_BYTES);
+    const char *huge_argv[] = { "args", huge };
+    KCHECK_EQ(process_spawn("args", huge_argv, 2, NULL, &p), -E2BIG);
+}
+
+/* ------------------------------------------------------------ crashes -- */
+
+/* Each way of crashing, and how the process must end. The kernel prints a
+ * crash report for each - that's expected. */
+static const struct {
+    const char *mode;
+    int         exit_code;
+} crash_cases[] = {
+    { "null",         EXIT_CRASHED(EXCEPTION_PAGE_FAULT) },
+    { "write-code",   EXIT_CRASHED(EXCEPTION_PAGE_FAULT) },
+    { "exec-data",    EXIT_CRASHED(EXCEPTION_PAGE_FAULT) },
+    { "kernel",       EXIT_CRASHED(EXCEPTION_PAGE_FAULT) },
+    { "kernel-jump",  EXIT_CRASHED(EXCEPTION_PAGE_FAULT) },
+    { "stack",        EXIT_CRASHED(EXCEPTION_PAGE_FAULT) },
+    { "ud2",          EXIT_CRASHED(EXCEPTION_INVALID_OPCODE) },
+    { "divide",       EXIT_CRASHED(EXCEPTION_DIVIDE) },
+    { "cli",          EXIT_CRASHED(EXCEPTION_GENERAL_PROTECTION) },
+    { "hlt",          EXIT_CRASHED(EXCEPTION_GENERAL_PROTECTION) },
+    { "port",         EXIT_CRASHED(EXCEPTION_GENERAL_PROTECTION) },
+    { "cr3",          EXIT_CRASHED(EXCEPTION_GENERAL_PROTECTION) },
+    { "int3",         EXIT_CRASHED(EXCEPTION_GENERAL_PROTECTION) },
+    { "noncanonical", EXIT_CRASHED(EXCEPTION_GENERAL_PROTECTION) },
+    { "abort",        134 },       /* the C library's own checks */
+    { "badfree",      134 },
+    { "overflow",     134 },
+};
+
+KTEST(every_kind_of_crash_ends_only_the_crashing_process)
+{
+    for (size_t i = 0; i < sizeof crash_cases / sizeof crash_cases[0]; i++) {
+        int code = RUN("crashme", crash_cases[i].mode);
+        /* A "non-canonical" address (in the hole between the user and
+         * kernel halves) raises a general protection fault on real CPUs;
+         * QEMU's software CPU reports a page fault instead. */
+        if (strcmp(crash_cases[i].mode, "noncanonical") == 0 &&
+            code == EXIT_CRASHED(EXCEPTION_PAGE_FAULT))
+            continue;
+        if (code != crash_cases[i].exit_code) {
+            ktest_fail(ktest_ctx, __FILE__, __LINE__,
+                       "crashme %s: exit code %d, expected %d", crash_cases[i].mode,
+                       code, crash_cases[i].exit_code);
+            return;
+        }
+    }
+    /* And the system is fine: programs still run normally. */
+    KCHECK_EQ(RUN("args", "after", "crashes"), 3);
+}
+
+/* --------------------------------------------------------------- kill -- */
+
+KTEST(kill_stops_a_process_whatever_it_is_doing)
+{
+    /* Busy computing; sleeping; waiting for a key; waiting for a message. */
+    static const char *const modes[] = { "busy", "sleep", "read", "port" };
+    for (size_t i = 0; i < 4; i++) {
+        const char *argv[] = { "spin", modes[i] };
+        struct process *p;
+        KCHECK_EQ(process_spawn("spin", argv, 2, NULL, &p), 0);
+        process_set_foreground(process_pid(p));   /* may read the keyboard */
+        thread_sleep_ms(30);            /* let it get going */
+        process_set_foreground(0);
+        KCHECK_EQ(process_kill(p), 0);
+        int code;
+        KCHECK_EQ(process_wait(p, &code, false, timer_deadline_ms(2000)), 0);
+        KCHECK_EQ(process_kill(p), -ESRCH);     /* already finished */
+        process_release(p);
+        KCHECK_EQ(code, EXIT_KILLED);
+    }
+}
+
+KTEST(only_the_foreground_program_reads_the_keyboard)
+{
+    /* Not in the foreground: it waits for its turn (and stays killable). */
+    const char *argv[] = { "spin", "read" };
+    struct process *p;
+    KCHECK_EQ(process_spawn("spin", argv, 2, NULL, &p), 0);
+    thread_sleep_ms(20);
+    int code;
+    int waited = process_wait(p, &code, false, timer_ticks());
+    process_kill(p);
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    KCHECK_EQ(waited, -ETIMEDOUT);      /* still waiting, not crashed */
+    KCHECK_EQ(code, EXIT_KILLED);
+}
+
+KTEST(kill_right_after_spawn)
+{
+    /* The new process's thread is ready but usually hasn't run yet: the
+     * kill must stop it before it ever reaches user mode (or, if it did
+     * get to run, right after). Either way it ends as "killed". */
+    for (int i = 0; i < 10; i++) {
+        const char *argv[] = { "spin" };
+        struct process *p;
+        KCHECK_EQ(process_spawn("spin", argv, 1, NULL, &p), 0);
+        int killed = process_kill(p);
+        int code;
+        int waited = process_wait(p, &code, false, timer_deadline_ms(2000));
+        process_release(p);
+        KCHECK_EQ(killed, 0);
+        KCHECK_EQ(waited, 0);
+        KCHECK_EQ(code, EXIT_KILLED);
+    }
+}
+
+KTEST(process_wait_times_out_and_finds_zombies)
+{
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p;
+    KCHECK_EQ(process_spawn("spin", argv, 2, NULL, &p), 0);
+    int code = 12345;
+    KCHECK_EQ(process_wait(p, &code, false, timer_ticks()), -ETIMEDOUT);
+    KCHECK_EQ(process_wait(p, &code, false, timer_deadline_ms(20)), -ETIMEDOUT);
+    KCHECK_EQ(code, 12345);
+
+    /* Until it is released, a finished process stays findable. */
+    int64_t pid = process_pid(p);
+    process_kill(p);
+    KCHECK_EQ(process_wait(p, &code, false, WAIT_FOREVER), 0);
+    struct process *found = process_find(pid);
+    KCHECK(found == p);
+    process_put(found);
+    process_release(p);
+    KCHECK(process_find(pid) == NULL);
+}
+
+/* ------------------------------------------- the programs that test us -- */
+
+KTEST(system_calls_reject_every_bad_argument)
+{
+    KCHECK_EQ(RUN("syscalltest"), 0);
+}
+
+KTEST(user_memory_and_malloc_work)
+{
+    KCHECK_EQ(RUN("memtest"), 0);
+}
+
+KTEST(two_processes_talk_through_ports_and_shared_memory)
+{
+    KCHECK_EQ(RUN("ipctest"), 0);
+}
+
+KTEST(each_process_has_its_own_fpu_registers)
+{
+    /* Four at once, with different numbers, switching all the time. */
+    enum { COUNT = 4 };
+    static const char *const seeds[COUNT] = { "1", "22", "333", "4444" };
+    struct process *p[COUNT];
+    int started = 0;
+    for (; started < COUNT; started++) {
+        const char *argv[] = { "fputest", seeds[started] };
+        if (process_spawn("fputest", argv, 2, NULL, &p[started]) < 0)
+            break;
+    }
+    int codes[COUNT] = { 0 };
+    for (int i = 0; i < started; i++) {
+        process_wait(p[i], &codes[i], false, WAIT_FOREVER);
+        process_release(p[i]);
+    }
+    KCHECK_EQ(started, COUNT);
+    for (int i = 0; i < COUNT; i++)
+        KCHECK_EQ(codes[i], 0);
+}
+
+/* ----------------------------------------------------------- clean up -- */
+
+static void workload(void)
+{
+    RUN("hello");
+    RUN("crashme", "null");
+    RUN("ipctest");
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p;
+    if (process_spawn("spin", argv, 2, NULL, &p) == 0) {
+        thread_sleep_ms(10);
+        process_kill(p);
+        process_wait(p, NULL, false, WAIT_FOREVER);
+        process_release(p);
+    }
+}
+
+KTEST(finished_processes_give_back_all_their_memory)
+{
+    workload();                       /* warm up the kernel heap's caches */
+    thread_sleep_ms(20);              /* let the last threads finish dying */
+    uint64_t pages = free_pages();
+    uint64_t allocations = live_allocations();
+    uint64_t threads = thread_count();
+
+    for (int i = 0; i < 3; i++)
+        workload();
+    thread_sleep_ms(20);
+
+    KCHECK_EQ(thread_count(), threads);
+    KCHECK_EQ(live_allocations(), allocations);
+    KCHECK_EQ(free_pages(), pages);
+    struct process_info info[4];
+    KCHECK_EQ(process_snapshot(info, 4), 0);    /* no leftover processes */
+}
+
+/* ------------------------------------------------- the ELF validator -- */
+
+/* Field offsets in the ELF header and program headers (see elf.c). */
+#define E_TYPE      16
+#define E_MACHINE   18
+#define E_ENTRY     24
+#define E_PHOFF     32
+#define E_PHENTSIZE 54
+#define E_PHNUM     56
+#define P_FLAGS     4
+#define P_OFFSET    8
+#define P_VADDR     16
+#define P_FILESZ    32
+#define P_MEMSZ     40
+#define PHDR_SIZE   56
+
+static uint8_t *elf_copy;
+static size_t   elf_size;
+
+static void put16(size_t offset, uint16_t v) { memcpy(elf_copy + offset, &v, 2); }
+static void put32(size_t offset, uint32_t v) { memcpy(elf_copy + offset, &v, 4); }
+static void put64(size_t offset, uint64_t v) { memcpy(elf_copy + offset, &v, 8); }
+static uint64_t get64(size_t offset) { uint64_t v; memcpy(&v, elf_copy + offset, 8); return v; }
+
+static size_t phdr(int index)
+{
+    return get64(E_PHOFF) + (size_t)index * PHDR_SIZE;
+}
+
+KTEST(the_elf_loader_rejects_damaged_program_files)
+{
+    const void *image;
+    KCHECK(program_find("hello", &image, &elf_size));
+    elf_copy = kmalloc(elf_size);
+    KCHECK(elf_copy != NULL);
+
+    struct elf_info info;
+    /* Each case: restore the original, damage one thing, expect -ENOEXEC. */
+#define DAMAGED(description, damage)                                         \
+    do {                                                                     \
+        memcpy(elf_copy, image, elf_size);                                   \
+        damage;                                                              \
+        if (elf_check(elf_copy, elf_size, &info) != -ENOEXEC) {              \
+            ktest_fail(ktest_ctx, __FILE__, __LINE__, "accepted: %s", description); \
+            kfree(elf_copy);                                                 \
+            return;                                                          \
+        }                                                                    \
+    } while (0)
+
+    memcpy(elf_copy, image, elf_size);
+    int ok = elf_check(elf_copy, elf_size, &info);
+    if (ok != 0) {
+        kfree(elf_copy);
+        KCHECK_EQ(ok, 0);
+    }
+
+    DAMAGED("bad magic",               elf_copy[1] = 'X');
+    DAMAGED("32-bit file",             elf_copy[4] = 1);
+    DAMAGED("big endian",              elf_copy[5] = 2);
+    DAMAGED("shared library",          put16(E_TYPE, 3));
+    DAMAGED("ARM program",             put16(E_MACHINE, 183));
+    DAMAGED("wrong header size",       put16(E_PHENTSIZE, 32));
+    DAMAGED("no segments",             put16(E_PHNUM, 0));
+    DAMAGED("too many segments",       put16(E_PHNUM, 1000));
+    DAMAGED("headers past the end",    put64(E_PHOFF, elf_size - 10));
+    DAMAGED("header offset overflow",  put64(E_PHOFF, UINT64_MAX - 8));
+    DAMAGED("entry not in code",       put64(E_ENTRY, get64(phdr(2) + P_VADDR)));
+    DAMAGED("entry in kernel",         put64(E_ENTRY, 0xffffffff80000000ull));
+    DAMAGED("writable code",           put32(phdr(0) + P_FLAGS, 7));
+    DAMAGED("data past the file end",  put64(phdr(0) + P_OFFSET, elf_size));
+    DAMAGED("file size > memory size", put64(phdr(1) + P_FILESZ, get64(phdr(1) + P_MEMSZ) + 1));
+    DAMAGED("segment in the kernel",   put64(phdr(1) + P_VADDR, 0xffff800000000000ull));
+    DAMAGED("segment at address 0",    put64(phdr(0) + P_VADDR, 0));
+    DAMAGED("segments overlap",        put64(phdr(1) + P_VADDR, get64(phdr(0) + P_VADDR)));
+    DAMAGED("huge segment",            put64(phdr(2) + P_MEMSZ, 1ull << 46));
+    DAMAGED("cut off",                 elf_size = 40);
+#undef DAMAGED
+    kfree(elf_copy);
+}

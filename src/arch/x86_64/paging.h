@@ -39,6 +39,9 @@
 #define PTE_DIRTY     (1ull << 6)   /* set by the CPU when it is written     */
 #define PTE_HUGE      (1ull << 7)   /* in a PD entry: this is a 2 MiB page   */
 #define PTE_GLOBAL    (1ull << 8)   /* keep in TLB across CR3 changes        */
+#define PTE_SHARED    (1ull << 9)   /* (ours: bits 9-11 are free for the OS)
+                                       the page belongs to a shared memory
+                                       object, not to this address space   */
 #define PTE_NX        (1ull << 63)  /* "no execute": code can't run here     */
 
 /* Bits 12-51 hold the physical address of the page or next table. */
