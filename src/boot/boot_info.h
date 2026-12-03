@@ -1,0 +1,82 @@
+/*
+ * boot_info.h - everything the bootloader told us, in our own format.
+ *
+ * WHY COPY IT?
+ * Limine's answers (the memory map, the command line, ...) are stored in
+ * "bootloader reclaimable" memory. Once our own page tables and stack are
+ * running, we give that memory back to the physical memory manager so it
+ * isn't wasted - and from then on, Limine's data may be overwritten at any
+ * time. So boot_info_collect() copies what we need into kernel variables
+ * FIRST, and the rest of the kernel only ever uses this copy.
+ *
+ * This is also the ONLY part of the kernel that knows about Limine. If we
+ * ever switched bootloaders, only src/boot/ would change.
+ */
+#ifndef BOOT_BOOT_INFO_H
+#define BOOT_BOOT_INFO_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+enum boot_memory_type {
+    BOOT_MEMORY_USABLE,                 /* free RAM                            */
+    BOOT_MEMORY_RESERVED,               /* firmware/devices: never touch       */
+    BOOT_MEMORY_ACPI_RECLAIMABLE,       /* ACPI tables (needed for power-off)  */
+    BOOT_MEMORY_ACPI_NVS,               /* firmware storage: never touch       */
+    BOOT_MEMORY_BAD,                    /* broken RAM                          */
+    BOOT_MEMORY_BOOTLOADER_RECLAIMABLE, /* Limine's data: free after startup   */
+    BOOT_MEMORY_KERNEL,                 /* our own kernel image                */
+    BOOT_MEMORY_FRAMEBUFFER,            /* the screen's memory                 */
+    BOOT_MEMORY_UNKNOWN,
+};
+
+struct boot_memory_region {
+    uint64_t base;          /* physical address */
+    uint64_t length;        /* bytes            */
+    enum boot_memory_type type;
+};
+
+#define BOOT_MAX_MEMORY_REGIONS 128
+#define BOOT_CMDLINE_MAX        256
+
+struct boot_info {
+    /* Physical RAM is visible at virtual address hhdm_offset + physical. */
+    uint64_t hhdm_offset;
+
+    /* Where the kernel image was loaded. */
+    uint64_t kernel_physical_base;
+    uint64_t kernel_virtual_base;
+
+    /* The memory map. */
+    struct boot_memory_region memory[BOOT_MAX_MEMORY_REGIONS];
+    size_t   memory_count;
+    uint64_t memory_dropped;    /* entries beyond the limit (should be 0) */
+
+    /* The screen, if the bootloader set one up. */
+    bool     framebuffer_present;
+    uint64_t framebuffer_physical;
+    uint64_t framebuffer_width;     /* pixels                  */
+    uint64_t framebuffer_height;    /* pixels                  */
+    uint64_t framebuffer_pitch;     /* bytes per row           */
+
+    /* The text after "cmdline:" in limine.conf. */
+    char cmdline[BOOT_CMDLINE_MAX];
+};
+
+/*
+ * Copy everything from the bootloader's answers. Called once, very early.
+ * On a fatal problem (unsupported bootloader, no direct map) it returns a
+ * message describing it; otherwise NULL.
+ */
+const char *boot_info_collect(void);
+
+/* The copied information. Valid after boot_info_collect(). */
+const struct boot_info *boot_info(void);
+
+/* Is `word` one of the space-separated words on the kernel command line? */
+bool boot_cmdline_has(const char *word);
+
+const char *boot_memory_type_name(enum boot_memory_type type);
+
+#endif

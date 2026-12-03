@@ -1,0 +1,63 @@
+/*
+ * paging.h - the format of x86-64 page tables.
+ *
+ * HOW VIRTUAL ADDRESSES ARE TRANSLATED
+ * A 64-bit virtual address uses only its low 48 bits. They are split into
+ * four 9-bit indexes and a 12-bit offset:
+ *
+ *   bits 47-39  38-30   29-21  20-12  11-0
+ *        PML4   PDPT    PD     PT     offset inside the 4 KiB page
+ *
+ * Each level is a table of 512 entries (512 * 8 bytes = exactly one page).
+ * The CPU starts at the PML4 table (its physical address is in CR3), uses
+ * the first index to pick an entry, which points to a PDPT table, and so on
+ * down to the PT ("page table"), whose entry holds the physical page.
+ *
+ *     CR3 -> PML4[i4] -> PDPT[i3] -> PD[i2] -> PT[i1] -> physical page + offset
+ *
+ * A PD entry can also point DIRECTLY to a 2 MiB page (the "PS" bit), which
+ * skips the last level: 512 times fewer entries, and fewer TLB misses. We
+ * use these "huge pages" for the big direct map of all RAM.
+ *
+ * Bits 48-63 of a virtual address must all equal bit 47 ("canonical"
+ * addresses). So the address space has two halves with a huge gap between:
+ *   0x0000000000000000 - 0x00007fffffffffff   lower half: user programs
+ *   0xffff800000000000 - 0xffffffffffffffff   upper half: the kernel
+ */
+#ifndef ARCH_X86_64_PAGING_H
+#define ARCH_X86_64_PAGING_H
+
+#include <stdint.h>
+
+/* Bits in a page table entry. */
+#define PTE_PRESENT   (1ull << 0)   /* the entry is valid                    */
+#define PTE_WRITABLE  (1ull << 1)   /* writes allowed                        */
+#define PTE_USER      (1ull << 2)   /* user programs (ring 3) may access     */
+#define PTE_PWT       (1ull << 3)   /* cache type selector bit 0 (see PAT)   */
+#define PTE_PCD       (1ull << 4)   /* cache type selector bit 1             */
+#define PTE_ACCESSED  (1ull << 5)   /* set by the CPU when the page is used  */
+#define PTE_DIRTY     (1ull << 6)   /* set by the CPU when it is written     */
+#define PTE_HUGE      (1ull << 7)   /* in a PD entry: this is a 2 MiB page   */
+#define PTE_GLOBAL    (1ull << 8)   /* keep in TLB across CR3 changes        */
+#define PTE_NX        (1ull << 63)  /* "no execute": code can't run here     */
+
+/* Bits 12-51 hold the physical address of the page or next table. */
+#define PTE_ADDRESS_MASK 0x000ffffffffff000ull
+
+#define PAGE_TABLE_ENTRIES 512
+#define HUGE_PAGE_SIZE     (2ull * 1024 * 1024)     /* 2 MiB */
+
+/* The table index for each level of a virtual address. */
+static inline unsigned pml4_index(uint64_t va) { return (va >> 39) & 0x1FF; }
+static inline unsigned pdpt_index(uint64_t va) { return (va >> 30) & 0x1FF; }
+static inline unsigned pd_index(uint64_t va)   { return (va >> 21) & 0x1FF; }
+static inline unsigned pt_index(uint64_t va)   { return (va >> 12) & 0x1FF; }
+
+/* Is this a valid ("canonical") x86-64 address? */
+static inline int is_canonical(uint64_t va)
+{
+    uint64_t top = va >> 47;            /* bits 47..63 */
+    return top == 0 || top == 0x1FFFF;
+}
+
+#endif

@@ -12,6 +12,8 @@
 #include "arch/x86_64/pic.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/stacktrace.h"
+#include "arch/x86_64/probe.h"
+#include "mm/vmm.h"
 #include "lib/kprintf.h"
 #include "lib/panic.h"
 
@@ -62,6 +64,7 @@ static const char *const exception_names[32] = {
 
 #define EXCEPTION_NMI           2
 #define EXCEPTION_DOUBLE_FAULT  8
+#define EXCEPTION_GENERAL_PROTECTION 13
 #define EXCEPTION_PAGE_FAULT    14
 #define EXCEPTION_MACHINE_CHECK 18
 
@@ -144,6 +147,10 @@ __attribute__((noreturn)) static void handle_exception(struct interrupt_frame *f
         explain_page_fault(f->error_code);
     if (n == EXCEPTION_DOUBLE_FAULT)
         kprintf_unlocked("  (often caused by a stack overflow or a corrupted stack pointer)\n");
+    if ((n == EXCEPTION_PAGE_FAULT || n == EXCEPTION_DOUBLE_FAULT) &&
+        vmm_is_guard_page(read_cr2()))
+        kprintf_unlocked("  >>> %p is a GUARD PAGE: a kernel stack overflowed, or code\n"
+                         "  >>> ran past the end of a memory block.\n", (void *)read_cr2());
 
     kprintf_unlocked("  RIP=%016lx  RSP=%016lx  RFLAGS=%016lx\n", f->rip, f->rsp, f->rflags);
     kprintf_unlocked("  RAX=%016lx  RBX=%016lx  RCX=%016lx\n", f->rax, f->rbx, f->rcx);
@@ -170,6 +177,21 @@ void interrupt_handler(struct interrupt_frame *frame)
     uint64_t n = frame->vector;
 
     if (n < 32) {
+        /*
+         * Was it a fault in one of the "risky" instructions that are
+         * allowed to fault (see probe.asm)? Then don't crash: continue at
+         * its fixup code, which reports the error to the caller. Only for
+         * kernel code (CS ring 0) and memory faults.
+         */
+        if ((n == EXCEPTION_PAGE_FAULT || n == EXCEPTION_GENERAL_PROTECTION) &&
+            (frame->cs & 3) == 0) {
+            uint64_t fixup = extable_find_fixup(frame->rip);
+            if (fixup != 0) {
+                frame->rip = fixup;
+                return;
+            }
+        }
+
         /*
          * A CPU exception. In a real OS, some of these are normal (a page
          * fault might just mean "load this page from disk"). For now, every

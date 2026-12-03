@@ -9,6 +9,12 @@
  *   .rodata  constants, e.g. string literals, the font -> read only
  *   .data    global variables with a starting value    -> read + write
  *   .bss     global variables that start as zero       -> read + write
+ *
+ * Each group starts on a new 4 KiB page, because page-table permissions
+ * work per page. mm/vmm.c uses the __kernel_*_start/end symbols defined
+ * here to give each group exactly its permissions ("W^X": memory is either
+ * writable or executable, never both - this blocks many kinds of attack
+ * and catches bugs that write over code).
  */
 
 OUTPUT_FORMAT(elf64-x86-64)
@@ -33,27 +39,29 @@ SECTIONS
     /*
      * Put the kernel at the very top of the 64-bit address space, in the
      * last 2 GiB. This is called a "higher half" kernel. It leaves the whole
-     * lower part of memory free for user programs later on. The Limine
-     * bootloader sets up the page tables so this address actually works.
+     * lower part of memory free for user programs later on.
      */
     . = 0xffffffff80000000;
+    __kernel_start = .;
 
     /* Our messages to the bootloader ("please give me a framebuffer..."). */
+    __kernel_requests_start = .;
     .limine_requests : {
         KEEP(*(.limine_requests_start))
         KEEP(*(.limine_requests))
         KEEP(*(.limine_requests_end))
     } :limine_requests
-
-    /* Each new permission type starts on a fresh 4 KiB page. */
     . = ALIGN(CONSTANT(MAXPAGESIZE));
-    .text : {
-        __kernel_text_start = .;    /* used by the stack trace code */
-        *(.text .text.*)
-        __kernel_text_end = .;
-    } :text
+    __kernel_requests_end = .;
 
+    /* Machine code: read + execute. */
+    __kernel_text_start = .;
+    .text : { *(.text .text.*) } :text
     . = ALIGN(CONSTANT(MAXPAGESIZE));
+    __kernel_text_end = .;
+
+    /* Constants: read only. */
+    __kernel_rodata_start = .;
     .rodata : { *(.rodata .rodata.*) } :rodata
 
     /*
@@ -67,7 +75,17 @@ SECTIONS
         __kernel_tests_end = .;
     } :rodata
 
+    /* The exception table: instructions allowed to fault (see probe.asm). */
+    .extable : ALIGN(8) {
+        __extable_start = .;
+        KEEP(*(.extable))
+        __extable_end = .;
+    } :rodata
     . = ALIGN(CONSTANT(MAXPAGESIZE));
+    __kernel_rodata_end = .;
+
+    /* Variables: read + write. */
+    __kernel_data_start = .;
     .data : { *(.data .data.*) } :data
 
     /* .bss takes no space in the file; the bootloader fills it with zeros. */
@@ -75,6 +93,10 @@ SECTIONS
         *(.bss .bss.*)
         *(COMMON)
     } :data
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+    __kernel_data_end = .;
+
+    __kernel_end = .;
 
     /* Throw away sections we do not need. */
     /DISCARD/ : {

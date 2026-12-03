@@ -22,13 +22,18 @@
  */
 #include <stdint.h>
 #include "arch/x86_64/stacktrace.h"
+#include "arch/x86_64/probe.h"
 #include "lib/kprintf.h"
 
 /* Start/end of our machine code, defined in linker.ld. */
 extern const char __kernel_text_start[];
 extern const char __kernel_text_end[];
 
-#define MAX_FRAMES 32
+/* At most this many lines are printed... */
+#define MAX_PRINTED_FRAMES 32
+/* ...but runaway recursion can be thousands of frames deep: we walk this
+ * far, so the "repeated N times" count is meaningful. */
+#define MAX_WALKED_FRAMES 100000
 
 /* Kernel stacks are in the upper half of the address space. */
 #define KERNEL_SPACE_START 0xffff800000000000ull
@@ -39,18 +44,37 @@ static int is_kernel_code(uint64_t address)
            address <  (uint64_t)__kernel_text_end;
 }
 
+static void print_frame(int number, uint64_t address, uint64_t repeats)
+{
+    if (repeats == 0)
+        kprintf_unlocked("  #%-2d %p\n", number, (void *)address);
+    else
+        kprintf_unlocked("  #%-2d %p  (repeated %lu more times: recursion?)\n",
+                         number, (void *)address, repeats);
+}
+
 void stacktrace_print(uint64_t rbp)
 {
     kprintf_unlocked("Stack trace (most recent call first):\n");
 
-    for (int depth = 0; depth < MAX_FRAMES; depth++) {
+    int printed = 0;
+    uint64_t pending = 0;        /* address shown on the line not yet printed */
+    uint64_t repeats = 0;        /* how often it appeared again in a row      */
+
+    for (int walked = 0; walked < MAX_WALKED_FRAMES; walked++) {
         /* A frame pointer must be in kernel memory and 8-byte aligned. */
         if (rbp < KERNEL_SPACE_START || (rbp & 7) != 0)
             break;
 
-        uint64_t *frame = (uint64_t *)rbp;
-        uint64_t next_rbp = frame[0];
-        uint64_t return_address = frame[1];
+        /*
+         * Read the frame with the fault-safe probes (probe.asm): after a
+         * crash, rbp may point anywhere, and faulting INSIDE the crash
+         * report would lose the report. A failed read simply ends the trace.
+         */
+        uint64_t next_rbp, return_address;
+        if (probe_read_u64((const void *)rbp, &next_rbp) != 0 ||
+            probe_read_u64((const void *)(rbp + 8), &return_address) != 0)
+            break;
 
         if (!is_kernel_code(return_address))
             break;
@@ -60,7 +84,21 @@ void stacktrace_print(uint64_t rbp)
          * 1 lands inside the call itself, so addr2line reports the line of
          * the call, not the line after it.
          */
-        kprintf_unlocked("  #%-2d %p\n", depth, (void *)(return_address - 1));
+        uint64_t address = return_address - 1;
+
+        /* The same caller again and again is recursion: count it, and
+         * print it once instead of filling the screen. */
+        if (walked > 0 && address == pending) {
+            repeats++;
+        } else {
+            if (walked > 0) {
+                if (printed == MAX_PRINTED_FRAMES)
+                    break;
+                print_frame(printed++, pending, repeats);
+            }
+            pending = address;
+            repeats = 0;
+        }
 
         /* Stacks grow down, so each older frame is at a HIGHER address.
          * If not, the chain is corrupted (or loops): stop. */
@@ -68,4 +106,6 @@ void stacktrace_print(uint64_t rbp)
             break;
         rbp = next_rbp;
     }
+    if (pending != 0 && printed < MAX_PRINTED_FRAMES)
+        print_frame(printed, pending, repeats);
 }

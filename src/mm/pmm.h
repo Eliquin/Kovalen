@@ -13,12 +13,20 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include "mm/memory.h"
 
-/* One area of usable RAM, as reported by the bootloader. */
+/* One area of RAM, as reported by the bootloader. */
 struct pmm_region {
     phys_addr_t base;
-    uint64_t    length;     /* in bytes */
+    uint64_t    length;         /* in bytes */
+    /*
+     * false: free right away.
+     * true:  RAM that is still in use during startup (the bootloader's
+     *        data, page tables and stack). It is tracked from the start but
+     *        only becomes free when pmm_reclaim() is called.
+     */
+    bool        reclaim_later;
 };
 
 struct pmm_stats {
@@ -27,6 +35,7 @@ struct pmm_stats {
     uint64_t bitmap_pages;  /* pages used by the PMM's own bookkeeping      */
     uint64_t region_count;  /* number of separate usable RAM areas           */
     uint64_t lost_pages;    /* usable RAM we had to ignore (should be 0)     */
+    uint64_t waiting_pages; /* "reclaim later" pages not yet reclaimed      */
 };
 
 /*
@@ -34,6 +43,13 @@ struct pmm_stats {
  * before any other pmm_ function. Panics if there's no usable memory.
  */
 void pmm_init(const struct pmm_region *regions, size_t region_count);
+
+/*
+ * Make all "reclaim later" regions free. Call this once the bootloader's
+ * memory is no longer used (own page tables, own stack, boot info copied).
+ * Returns the number of pages that became free.
+ */
+uint64_t pmm_reclaim(void);
 
 /*
  * Allocate one page. Returns its physical address (always 4 KiB aligned),

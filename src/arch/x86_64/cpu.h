@@ -90,12 +90,112 @@ __attribute__((noreturn)) static inline void cpu_halt_forever(void)
     }
 }
 
-/* Read the CR2 register: after a page fault, it holds the faulting address. */
+/* ------------------------------------------------- control registers -- */
+/*
+ * The control registers CR0, CR2, CR3, CR4 switch CPU features on and off:
+ *   CR0  bit 16 "WP": write-protect - read-only pages are read-only even
+ *                     for the kernel (without it, the kernel ignores them!)
+ *   CR2  after a page fault: the address that caused it
+ *   CR3  the physical address of the active page table (see mm/vmm.c)
+ *   CR4  bit 7 "PGE": allow "global" pages that stay in the TLB cache when
+ *                     CR3 changes (used for kernel mappings, a speed-up)
+ */
+#define CR0_WP  (1ul << 16)
+#define CR4_PGE (1ul << 7)
+
+static inline uint64_t read_cr0(void)
+{
+    uint64_t value;
+    __asm__ volatile ("mov %%cr0, %0" : "=r"(value));
+    return value;
+}
+
+static inline void write_cr0(uint64_t value)
+{
+    __asm__ volatile ("mov %0, %%cr0" : : "r"(value) : "memory");
+}
+
+/* After a page fault, CR2 holds the address that caused it. */
 static inline uint64_t read_cr2(void)
 {
     uint64_t value;
     __asm__ volatile ("mov %%cr2, %0" : "=r"(value));
     return value;
+}
+
+static inline uint64_t read_cr3(void)
+{
+    uint64_t value;
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(value));
+    return value;
+}
+
+/* Switch to another page table. This also empties the TLB (the CPU's cache
+ * of address translations), except for "global" entries. */
+static inline void write_cr3(uint64_t value)
+{
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(value) : "memory");
+}
+
+static inline uint64_t read_cr4(void)
+{
+    uint64_t value;
+    __asm__ volatile ("mov %%cr4, %0" : "=r"(value));
+    return value;
+}
+
+static inline void write_cr4(uint64_t value)
+{
+    __asm__ volatile ("mov %0, %%cr4" : : "r"(value) : "memory");
+}
+
+/* Remove one page's translation from the TLB. Needed after changing or
+ * removing a mapping, or the CPU may keep using the old one. */
+static inline void invlpg(uintptr_t address)
+{
+    __asm__ volatile ("invlpg (%0)" : : "r"(address) : "memory");
+}
+
+/* Write all modified cache lines back to RAM and empty the caches. Slow;
+ * only needed when changing memory caching types (the PAT, see vmm.c). */
+static inline void wbinvd(void)
+{
+    __asm__ volatile ("wbinvd" ::: "memory");
+}
+
+/*
+ * CPUID asks the CPU about itself: its features, vendor, cache sizes...
+ * `leaf` selects the question; the answer comes back in four registers.
+ */
+static inline void cpuid(uint32_t leaf, uint32_t *eax, uint32_t *ebx,
+                         uint32_t *ecx, uint32_t *edx)
+{
+    __asm__ volatile ("cpuid"
+                      : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                      : "a"(leaf), "c"(0));
+}
+
+/* ------------------------------------------------- model-specific regs -- */
+/*
+ * MSRs ("model-specific registers") are hundreds of extra CPU settings,
+ * each with a number. rdmsr/wrmsr read and write them; the 64-bit value is
+ * split across EDX (high half) and EAX (low half).
+ */
+#define MSR_EFER 0xC0000080     /* "extended features": bit 11 = NX enable */
+#define MSR_PAT  0x277          /* page attribute table: cache types       */
+#define EFER_NXE (1ul << 11)
+
+static inline uint64_t rdmsr(uint32_t msr)
+{
+    uint32_t low, high;
+    __asm__ volatile ("rdmsr" : "=a"(low), "=d"(high) : "c"(msr));
+    return ((uint64_t)high << 32) | low;
+}
+
+static inline void wrmsr(uint32_t msr, uint64_t value)
+{
+    __asm__ volatile ("wrmsr" : : "c"(msr), "a"((uint32_t)value),
+                      "d"((uint32_t)(value >> 32)) : "memory");
 }
 
 #endif

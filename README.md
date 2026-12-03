@@ -17,6 +17,11 @@ understand all of it.
 - Logs everything to the serial port (great for debugging)
 - Sets up the CPU's GDT, TSS (with emergency stacks) and IDT
 - Physical memory manager: tracks every 4 KiB page of RAM, catches double frees
+- Virtual memory: its own page tables; code is read-only, data can't be
+  executed (W^X + NX); guard pages catch stack overflows; the bootloader's
+  memory is reclaimed after boot
+- Kernel heap: `kmalloc`/`kfree` with size-class slabs, poisoning of freed
+  memory and detection of invalid or double frees
 - Crash reports: every CPU exception or failed check prints the registers
   and a **stack trace** instead of silently resetting
 - Drivers: PIT timer (100 Hz) and PS/2 keyboard
@@ -50,22 +55,26 @@ Read the files in the order the computer runs them:
 
 | # | File | What you learn |
 |---|------|----------------|
-| 1 | `limine.conf`, `linker.ld` | How the bootloader finds the kernel, and where it goes in memory |
-| 2 | `src/kernel.c` | **Start here.** Asking the bootloader for things; the boot sequence |
-| 3 | `src/arch/x86_64/io.h`, `cpu.h` | Talking to hardware ports; controlling interrupts |
-| 4 | `src/drivers/serial.c` | The simplest possible driver |
-| 5 | `src/drivers/screen.c`, `src/lib/font.c` | What a framebuffer is; drawing letters from pixels |
-| 6 | `src/lib/kprintf.c` | Writing printf without a C library |
-| 7 | `src/arch/x86_64/gdt.c` | CPU segments, the TSS and emergency stacks (and a real bug story!) |
-| 8 | `src/arch/x86_64/idt.c`, `interrupts.asm` | **The hardest part:** how interrupts work |
-| 9 | `src/lib/panic.c`, `src/arch/x86_64/stacktrace.c` | Stopping safely after a bug; finding the cause |
-| 10 | `src/sync/spinlock.h` | Why shared data needs locks, and how they work |
-| 11 | `src/mm/memory.h`, `src/mm/pmm.c` | Physical vs virtual memory; handing out RAM pages |
-| 12 | `src/arch/x86_64/pic.c` | How devices signal the CPU |
-| 13 | `src/drivers/timer.c` | Counting time |
-| 14 | `src/drivers/keyboard.c` | A real driver: scancodes, Shift, a ring buffer |
-| 15 | `src/shell/shell.c` | Putting it together. **Add your own commands here!** |
-| 16 | `src/test/ktest.h`, any `*_test.c` | How the kernel tests itself |
+| 1 | `limine.conf`, `linker.ld` | How the bootloader finds the kernel, and where each section goes in memory |
+| 2 | `src/kernel.c` | **Start here.** The boot sequence, in two phases |
+| 3 | `src/boot/boot_info.c` | Asking the bootloader for things, and copying the answers |
+| 4 | `src/arch/x86_64/io.h`, `cpu.h` | Talking to hardware ports; controlling interrupts |
+| 5 | `src/drivers/serial.c` | The simplest possible driver |
+| 6 | `src/drivers/screen.c`, `src/lib/font.c` | What a framebuffer is; drawing letters from pixels |
+| 7 | `src/lib/kprintf.c` | Writing printf without a C library |
+| 8 | `src/arch/x86_64/gdt.c` | CPU segments, the TSS and emergency stacks (and a real bug story!) |
+| 9 | `src/arch/x86_64/idt.c`, `interrupts.asm` | **The hardest part:** how interrupts work |
+| 10 | `src/lib/panic.c`, `src/arch/x86_64/stacktrace.c` | Stopping safely after a bug; finding the cause |
+| 11 | `src/arch/x86_64/probe.asm`, `extable.c` | Memory accesses that are *allowed* to fail |
+| 12 | `src/sync/spinlock.h` | Why shared data needs locks, and how they work |
+| 13 | `src/mm/memory.h`, `src/mm/pmm.c` | Physical vs virtual memory; handing out RAM pages |
+| 14 | `src/arch/x86_64/paging.h`, `src/mm/vmm.c` | Page tables, permissions (W^X, no-execute), guard pages |
+| 15 | `src/mm/kheap.c` | `kmalloc`/`kfree`: a slab allocator with corruption checks |
+| 16 | `src/arch/x86_64/pic.c` | How devices signal the CPU |
+| 17 | `src/drivers/timer.c` | Counting time |
+| 18 | `src/drivers/keyboard.c` | A real driver: scancodes, Shift, a ring buffer |
+| 19 | `src/shell/shell.c` | Putting it together. **Add your own commands here!** |
+| 20 | `src/test/ktest.h`, any `*_test.c` | How the kernel tests itself |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -156,21 +165,19 @@ line number, run this in WSL:
 addr2line -f -e build/kernel.elf 0xffffffff80003220
 ```
 
-Try `crash divide`, `crash pagefault`, `crash stack` or `crash assert` in
+Try `crash divide`, `crash pagefault`, `crash stack`, `crash overflow` or `crash assert` in
 the shell to see each kind of report. Use the same `build/kernel.elf` the ISO
 was built from, or the addresses won't match.
 
 ## What's next
-
-Roughly from easiest to hardest:
 
 The full plan is in [ROADMAP.md](ROADMAP.md). Small experiments you can
 try on your own in the meantime:
 
 1. **Add a shell command**, e.g. `color` or `calc 2+3`.
 2. **Write a test** for something, and see it run with `make test`.
-3. **Add a `pages` command** that allocates and frees a few pages with
-   `pmm_alloc_page()` and shows the free count changing.
+3. **Add a `heap` command** that `kmalloc`s a few blocks and shows the
+   `mem` statistics changing, then frees them again.
 
 The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
 

@@ -1,0 +1,179 @@
+/*
+ * boot_info.c - ask Limine for information, and copy its answers.
+ */
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "limine.h"
+#include "boot/boot_info.h"
+#include "lib/string.h"
+
+/* ==========================================================================
+ * LIMINE REQUESTS
+ *
+ * How do we ask the bootloader for things? We place special structures
+ * ("requests") in our program. Each starts with a unique magic ID number.
+ * Before starting us, Limine searches kernel.elf for these IDs, and for each
+ * one it finds, it fills in the `response` field. It's like leaving a form
+ * on the desk that the bootloader fills in before we arrive.
+ *
+ *   __attribute__((used))      : keep it even though no code seems to use it
+ *   section(".limine_requests"): put it where Limine will look (linker.ld)
+ *   volatile                   : Limine writes it, not our code, so the
+ *                                compiler must not assume it's unchanged
+ * ========================================================================== */
+
+/* Which version of the Limine protocol we speak. */
+__attribute__((used, section(".limine_requests")))
+static volatile LIMINE_BASE_REVISION(3);
+
+/* "Please set up a graphics framebuffer for me." */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_framebuffer_request framebuffer_request = {
+    .id = LIMINE_FRAMEBUFFER_REQUEST,
+    .revision = 0,
+};
+
+/* "Please tell me which parts of RAM are free to use." */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_memmap_request memmap_request = {
+    .id = LIMINE_MEMMAP_REQUEST,
+    .revision = 0,
+};
+
+/* "Where did you map all of physical RAM?" (see mm/memory.h) */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_hhdm_request hhdm_request = {
+    .id = LIMINE_HHDM_REQUEST,
+    .revision = 0,
+};
+
+/* "Where in physical memory did you load the kernel?" (for mm/vmm.c) */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_kernel_address_request kernel_address_request = {
+    .id = LIMINE_KERNEL_ADDRESS_REQUEST,
+    .revision = 0,
+};
+
+/* "What was written after `cmdline:` in limine.conf?" */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_executable_cmdline_request cmdline_request = {
+    .id = LIMINE_EXECUTABLE_CMDLINE_REQUEST,
+    .revision = 0,
+};
+
+/* Markers so Limine knows exactly where the requests begin and end. */
+__attribute__((used, section(".limine_requests_start")))
+static volatile LIMINE_REQUESTS_START_MARKER;
+
+__attribute__((used, section(".limine_requests_end")))
+static volatile LIMINE_REQUESTS_END_MARKER;
+
+/* ========================================================================= */
+
+static struct boot_info info;
+
+const struct boot_info *boot_info(void)
+{
+    return &info;
+}
+
+static enum boot_memory_type convert_type(uint64_t limine_type)
+{
+    switch (limine_type) {
+    case LIMINE_MEMMAP_USABLE:                 return BOOT_MEMORY_USABLE;
+    case LIMINE_MEMMAP_RESERVED:               return BOOT_MEMORY_RESERVED;
+    case LIMINE_MEMMAP_ACPI_RECLAIMABLE:       return BOOT_MEMORY_ACPI_RECLAIMABLE;
+    case LIMINE_MEMMAP_ACPI_NVS:               return BOOT_MEMORY_ACPI_NVS;
+    case LIMINE_MEMMAP_BAD_MEMORY:             return BOOT_MEMORY_BAD;
+    case LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE: return BOOT_MEMORY_BOOTLOADER_RECLAIMABLE;
+    case LIMINE_MEMMAP_KERNEL_AND_MODULES:     return BOOT_MEMORY_KERNEL;
+    case LIMINE_MEMMAP_FRAMEBUFFER:            return BOOT_MEMORY_FRAMEBUFFER;
+    default:                                   return BOOT_MEMORY_UNKNOWN;
+    }
+}
+
+const char *boot_info_collect(void)
+{
+    if (!LIMINE_BASE_REVISION_SUPPORTED)
+        return "Limine base revision 3 is not supported by this bootloader";
+
+    /* --- essentials: without these we cannot run at all --- */
+    if (hhdm_request.response == NULL)
+        return "the bootloader did not provide the higher-half direct map";
+    info.hhdm_offset = hhdm_request.response->offset;
+
+    if (kernel_address_request.response == NULL)
+        return "the bootloader did not report the kernel's load address";
+    info.kernel_physical_base = kernel_address_request.response->physical_base;
+    info.kernel_virtual_base = kernel_address_request.response->virtual_base;
+
+    if (memmap_request.response == NULL)
+        return "the bootloader did not provide a memory map";
+    struct limine_memmap_response *map = memmap_request.response;
+    for (uint64_t i = 0; i < map->entry_count; i++) {
+        if (info.memory_count == BOOT_MAX_MEMORY_REGIONS) {
+            info.memory_dropped++;
+            continue;
+        }
+        struct boot_memory_region *r = &info.memory[info.memory_count++];
+        r->base = map->entries[i]->base;
+        r->length = map->entries[i]->length;
+        r->type = convert_type(map->entries[i]->type);
+    }
+
+    /* --- optional: the screen. Only a 32-bit RGB framebuffer is usable. --- */
+    if (framebuffer_request.response != NULL &&
+        framebuffer_request.response->framebuffer_count > 0) {
+        struct limine_framebuffer *fb = framebuffer_request.response->framebuffers[0];
+        if (fb->bpp == 32 && fb->memory_model == LIMINE_FRAMEBUFFER_RGB) {
+            info.framebuffer_present = true;
+            /* Limine gives a direct-map address; we store the physical one,
+             * because our own page tables will decide how it's mapped. */
+            info.framebuffer_physical = (uint64_t)fb->address - info.hhdm_offset;
+            info.framebuffer_width = fb->width;
+            info.framebuffer_height = fb->height;
+            info.framebuffer_pitch = fb->pitch;
+        }
+    }
+
+    /* --- optional: the command line --- */
+    if (cmdline_request.response != NULL && cmdline_request.response->cmdline != NULL)
+        strlcpy(info.cmdline, cmdline_request.response->cmdline, sizeof info.cmdline);
+
+    return NULL;
+}
+
+bool boot_cmdline_has(const char *word)
+{
+    const char *p = info.cmdline;
+    size_t word_len = strlen(word);
+
+    while (*p) {
+        while (*p == ' ')
+            p++;
+        const char *start = p;
+        while (*p && *p != ' ')
+            p++;
+        if ((size_t)(p - start) == word_len && word_len > 0 &&
+            strncmp(start, word, word_len) == 0)
+            return true;
+    }
+    return false;
+}
+
+const char *boot_memory_type_name(enum boot_memory_type type)
+{
+    switch (type) {
+    case BOOT_MEMORY_USABLE:                 return "usable";
+    case BOOT_MEMORY_RESERVED:               return "reserved";
+    case BOOT_MEMORY_ACPI_RECLAIMABLE:       return "ACPI reclaimable";
+    case BOOT_MEMORY_ACPI_NVS:               return "ACPI NVS";
+    case BOOT_MEMORY_BAD:                    return "bad memory";
+    case BOOT_MEMORY_BOOTLOADER_RECLAIMABLE: return "bootloader";
+    case BOOT_MEMORY_KERNEL:                 return "kernel";
+    case BOOT_MEMORY_FRAMEBUFFER:            return "framebuffer";
+    case BOOT_MEMORY_UNKNOWN:                break;
+    }
+    return "unknown";
+}

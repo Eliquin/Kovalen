@@ -73,8 +73,29 @@ static void cmd_sleep(const char *args)
  *   stack     - a destroyed stack pointer: the CPU can't even report the
  *               fault, which becomes a DOUBLE FAULT. Without the emergency
  *               stack from the TSS (gdt.c) this would reset the computer.
+ *   overflow  - endless recursion: the stack grows down into its GUARD
+ *               PAGE (see vmm_alloc), and the report names the cause.
  *   assert    - a failed KASSERT: a kernel bug detected by our own checks
  */
+/*
+ * Calls itself forever, using 256 bytes of stack per call. The noinline
+ * attribute and the asm stop the compiler from turning the recursion into
+ * a loop (which would use no stack at all). The compiler also refuses
+ * recursion that obviously never ends, so there is an exit it can't rule
+ * out: a volatile variable that nothing ever sets.
+ */
+static volatile bool stop_recursing;
+
+__attribute__((noinline)) static uint64_t recurse_forever(uint64_t depth)
+{
+    if (stop_recursing)
+        return depth;
+    volatile uint8_t buffer[256];
+    buffer[0] = (uint8_t)depth;
+    __asm__ volatile ("" : : "r"(buffer) : "memory");
+    return recurse_forever(depth + 1) + buffer[0];
+}
+
 static void cmd_crash(const char *args)
 {
     if (strcmp(args, "divide") == 0) {
@@ -96,13 +117,16 @@ static void cmd_crash(const char *args)
         /* Point rsp at unmapped memory, then use the stack. */
         __asm__ volatile ("xor %%esp, %%esp\n"
                           "push %%rax" : : : "memory");
+    } else if (strcmp(args, "overflow") == 0) {
+        kprintf("Recursing forever on purpose, until the stack overflows...\n");
+        recurse_forever(0);
     } else if (strcmp(args, "assert") == 0) {
         kprintf("Failing an assertion on purpose...\n");
         int two = 2;
         __asm__ volatile ("" : "+r"(two));   /* hide the value from the optimiser */
         KASSERT(two + two == 5);
     } else {
-        kprintf("Usage: crash divide | pagefault | stack | assert\n"
+        kprintf("Usage: crash divide | pagefault | stack | overflow | assert\n"
                 "Each stops the kernel with an error report.\n");
     }
 }
@@ -144,7 +168,7 @@ static const struct command commands[] = {
     { "mem",    cmd_mem,    "show the memory map and free RAM" },
     { "uptime", cmd_uptime, "time since boot" },
     { "sleep",  cmd_sleep,  "wait 3 seconds using the timer" },
-    { "crash",  cmd_crash,  "crash on purpose: divide|pagefault|stack|assert" },
+    { "crash",  cmd_crash,  "crash on purpose: divide|pagefault|stack|overflow|assert" },
     { "reboot", cmd_reboot, "restart the computer" },
 };
 

@@ -49,6 +49,7 @@
 struct region {
     phys_addr_t base;
     phys_addr_t end;
+    bool        waiting;    /* "reclaim later" and not reclaimed yet */
 };
 
 static struct region regions[MAX_REGIONS];
@@ -63,6 +64,7 @@ static uint64_t  bitmap_pages;  /* pages the bitmap occupies               */
 static uint64_t  total_pages;   /* pages we hand out (excl. bitmap, page 0)*/
 static uint64_t  free_pages;
 static uint64_t  lost_pages;    /* usable but ignored (too many regions)   */
+static uint64_t  waiting_pages; /* "reclaim later" pages not yet reclaimed */
 static uint64_t  search_hint;   /* word index where the next search starts */
 
 static bool initialized;
@@ -101,11 +103,15 @@ static void mark_pages(uint64_t first, uint64_t count, bool used)
 
 /* ---------------------------------------------------------------- init -- */
 
-/* Insert a region into the sorted list, merging it with any it touches. */
-static void add_region(phys_addr_t base, phys_addr_t end)
+/*
+ * Insert a region into the sorted list, merging it with neighbours of the
+ * same kind that it touches. Regions of DIFFERENT kinds (free now vs.
+ * reclaim later) are kept apart, so pmm_reclaim() knows exactly what to free.
+ */
+static void add_region(phys_addr_t base, phys_addr_t end, bool waiting)
 {
     if (region_count == MAX_REGIONS) {
-        /* Extremely unlikely (VMware reports ~5 regions). We don't fail:
+        /* Extremely unlikely (VMware reports ~10 regions). We don't fail:
          * we just can't use this memory, and report it in the stats. */
         lost_pages += (end - base) / PAGE_SIZE;
         return;
@@ -119,17 +125,22 @@ static void add_region(phys_addr_t base, phys_addr_t end)
     }
     regions[i].base = base;
     regions[i].end = end;
+    regions[i].waiting = waiting;
     region_count++;
 
-    /*
-     * Firmware bugs can produce overlapping or touching entries. Merge them,
-     * so later range checks can assume regions never overlap.
-     */
+    /* Merge touching/overlapping regions of the same kind. Overlapping
+     * regions of different kinds mean a broken memory map: we can't know
+     * which is right, and guessing could hand out memory that is in use. */
     size_t out = 0;
     for (size_t j = 1; j < region_count; j++) {
-        if (regions[j].base <= regions[out].end) {
-            if (regions[j].end > regions[out].end)
-                regions[out].end = regions[j].end;
+        struct region *prev = &regions[out];
+        if (regions[j].base < prev->end && regions[j].waiting != prev->waiting)
+            panic("pmm: memory map has overlapping regions of different types "
+                  "(0x%lx-0x%lx and 0x%lx-0x%lx)",
+                  prev->base, prev->end, regions[j].base, regions[j].end);
+        if (regions[j].base <= prev->end && regions[j].waiting == prev->waiting) {
+            if (regions[j].end > prev->end)
+                prev->end = regions[j].end;
         } else {
             regions[++out] = regions[j];
         }
@@ -150,10 +161,11 @@ void pmm_init(const struct pmm_region *input, size_t input_count)
                                : input[i].base + input[i].length;
         phys_addr_t end = ALIGN_DOWN(raw_end, PAGE_SIZE);
         if (end > base)
-            add_region(base, end);
+            add_region(base, end, input[i].reclaim_later);
     }
     if (region_count == 0)
         panic("pmm: the bootloader reported no usable memory");
+    /* (Whether any of it is free right now is checked in step 4.) */
 
     /* 2. How big must the bitmap be? One bit per page up to the highest
      *    usable address. (Holes in between cost a few bits; that's fine.) */
@@ -161,10 +173,12 @@ void pmm_init(const struct pmm_region *input, size_t input_count)
     bitmap_words = (page_count + 63) / 64;
     bitmap_pages = ALIGN_UP(bitmap_words * sizeof(uint64_t), PAGE_SIZE) / PAGE_SIZE;
 
-    /* 3. Find a place for it: the first region big enough. Never use
+    /* 3. Find a place for it: the first FREE region big enough. Never use
      *    physical page 0 (see PHYS_NULL in memory.h). */
     bitmap_phys = PHYS_NULL;
     for (size_t i = 0; i < region_count; i++) {
+        if (regions[i].waiting)
+            continue;
         phys_addr_t start = regions[i].base < PAGE_SIZE ? PAGE_SIZE : regions[i].base;
         if (start < regions[i].end &&
             (regions[i].end - start) / PAGE_SIZE >= bitmap_pages) {
@@ -184,14 +198,20 @@ void pmm_init(const struct pmm_region *input, size_t input_count)
     for (size_t i = 0; i < region_count; i++) {
         uint64_t first = regions[i].base / PAGE_SIZE;
         uint64_t count = (regions[i].end - regions[i].base) / PAGE_SIZE;
+        if (regions[i].waiting) {
+            waiting_pages += count;     /* stays "used" until pmm_reclaim() */
+            continue;
+        }
         mark_pages(first, count, false);
         usable_pages += count;
     }
+    if (usable_pages == 0)
+        panic("pmm: the bootloader reported no usable memory");
 
     /* 5. Reserve the bitmap's own pages and page 0. */
     mark_pages(bitmap_phys / PAGE_SIZE, bitmap_pages, true);
     uint64_t reserved = bitmap_pages;
-    if (regions[0].base == 0) {
+    if (regions[0].base == 0 && !regions[0].waiting) {
         mark_pages(0, 1, true);
         reserved++;
     }
@@ -200,6 +220,34 @@ void pmm_init(const struct pmm_region *input, size_t input_count)
     free_pages = total_pages;
     search_hint = 0;
     initialized = true;
+}
+
+uint64_t pmm_reclaim(void)
+{
+    KASSERT(initialized);
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+
+    uint64_t reclaimed = 0;
+    for (size_t i = 0; i < region_count; i++) {
+        if (!regions[i].waiting)
+            continue;
+        phys_addr_t base = regions[i].base;
+        /* Page 0 is never handed out (see PHYS_NULL). */
+        if (base == 0)
+            base = PAGE_SIZE;
+        if (base < regions[i].end) {
+            uint64_t count = (regions[i].end - base) / PAGE_SIZE;
+            mark_pages(base / PAGE_SIZE, count, false);
+            reclaimed += count;
+        }
+        regions[i].waiting = false;
+    }
+    total_pages += reclaimed;
+    free_pages += reclaimed;
+    waiting_pages = 0;
+
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return reclaimed;
 }
 
 /* ---------------------------------------------------------- allocation -- */
@@ -310,11 +358,12 @@ static enum pmm_free_status check_free_locked(phys_addr_t first, size_t count)
 
     phys_addr_t end = first + count * PAGE_SIZE;
 
-    /* The whole range must lie inside ONE usable region. */
+    /* The whole range must lie inside ONE region that has already been
+     * handed over to us (not one still waiting to be reclaimed). */
     bool inside = false;
     for (size_t i = 0; i < region_count; i++) {
         if (first >= regions[i].base && end <= regions[i].end) {
-            inside = true;
+            inside = !regions[i].waiting;
             break;
         }
     }
@@ -395,5 +444,6 @@ void pmm_get_stats(struct pmm_stats *stats)
     stats->bitmap_pages = bitmap_pages;
     stats->region_count = region_count;
     stats->lost_pages = lost_pages;
+    stats->waiting_pages = waiting_pages;
     spin_unlock_irqrestore(&pmm_lock, flags);
 }

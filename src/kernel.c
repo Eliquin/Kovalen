@@ -6,25 +6,31 @@
  *      bootloader on the CD/ISO.
  *   2. Limine reads limine.conf, loads our kernel.elf into memory, switches
  *      the CPU into 64-bit mode, turns on paging (virtual memory), sets up
- *      a graphics mode, and answers our "requests" (see below).
+ *      a graphics mode, and answers our "requests" (see boot/boot_info.c).
  *   3. Limine jumps to kmain() - our code is now in full control of the
  *      computer. There is no Windows, no Linux, no C library: only us.
  *
- * kmain() then starts each part of the kernel, in an order where every part
- * only depends on parts that are already running:
+ * kmain() starts each part of the kernel, in an order where every part only
+ * depends on parts that are already running. Startup has two phases:
  *
+ * PHASE 1 - kmain(), still on the bootloader's stack and page tables:
  *   serial port      -> so we can report problems from the very start
+ *   boot info        -> copy what Limine told us, before we free its memory
  *   screen           -> so kprintf works
  *   GDT + TSS, IDT   -> so CPU exceptions produce a report, not a reset
- *   physical memory  -> so later parts can get RAM
- *   PIC, timer, keyboard, then interrupts on
- *   shell (or, in test mode, the kernel tests)
+ *   physical memory  -> so we can get RAM
+ *   virtual memory   -> our own page tables; switch to them
+ *   our own stack    -> then jump to phase 2
+ *
+ * PHASE 2 - kmain_phase2(), entirely on our own memory:
+ *   reclaim the bootloader's memory, kernel heap, PIC, timer, keyboard,
+ *   interrupts on, then the shell (or, in test mode, the kernel tests)
  */
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
-#include "limine.h"
 #include "kernel.h"
+#include "boot/boot_info.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/gdt.h"
 #include "arch/x86_64/idt.h"
@@ -35,67 +41,15 @@
 #include "drivers/keyboard.h"
 #include "lib/kprintf.h"
 #include "lib/panic.h"
-#include "lib/string.h"
 #include "mm/memory.h"
 #include "mm/pmm.h"
+#include "mm/vmm.h"
+#include "mm/kheap.h"
 #include "shell/shell.h"
 #include "test/ktest.h"
 
-/* ==========================================================================
- * LIMINE REQUESTS
- *
- * How do we ask the bootloader for things? We place special structures
- * ("requests") in our program. Each starts with a unique magic ID number.
- * Before starting us, Limine searches kernel.elf for these IDs, and for each
- * one it finds, it fills in the `response` field. It's like leaving a form
- * on the desk that the bootloader fills in before we arrive.
- *
- *   __attribute__((used))      : keep it even though no code seems to use it
- *   section(".limine_requests"): put it where Limine will look (linker.ld)
- *   volatile                   : Limine writes it, not our code, so the
- *                                compiler must not assume it's unchanged
- * ========================================================================== */
-
-/* Which version of the Limine protocol we speak. */
-__attribute__((used, section(".limine_requests")))
-static volatile LIMINE_BASE_REVISION(3);
-
-/* "Please set up a graphics framebuffer for me." */
-__attribute__((used, section(".limine_requests")))
-static volatile struct limine_framebuffer_request framebuffer_request = {
-    .id = LIMINE_FRAMEBUFFER_REQUEST,
-    .revision = 0,
-};
-
-/* "Please tell me which parts of RAM are free to use." */
-__attribute__((used, section(".limine_requests")))
-static volatile struct limine_memmap_request memmap_request = {
-    .id = LIMINE_MEMMAP_REQUEST,
-    .revision = 0,
-};
-
-/* "Where did you map all of physical RAM?" (see mm/memory.h) */
-__attribute__((used, section(".limine_requests")))
-static volatile struct limine_hhdm_request hhdm_request = {
-    .id = LIMINE_HHDM_REQUEST,
-    .revision = 0,
-};
-
-/* "What was written after `cmdline:` in limine.conf?" */
-__attribute__((used, section(".limine_requests")))
-static volatile struct limine_executable_cmdline_request cmdline_request = {
-    .id = LIMINE_EXECUTABLE_CMDLINE_REQUEST,
-    .revision = 0,
-};
-
-/* Markers so Limine knows exactly where the requests begin and end. */
-__attribute__((used, section(".limine_requests_start")))
-static volatile LIMINE_REQUESTS_START_MARKER;
-
-__attribute__((used, section(".limine_requests_end")))
-static volatile LIMINE_REQUESTS_END_MARKER;
-
-/* ========================================================================= */
+/* Size of the kernel's main stack (allocated in phase 1). */
+#define BOOT_STACK_PAGES 16             /* 64 KiB */
 
 /*
  * Something essential is missing before the screen works: report it on the
@@ -109,115 +63,112 @@ __attribute__((noreturn)) static void early_fatal(const char *message)
     cpu_halt_forever();
 }
 
-/*
- * Is `word` one of the space-separated words on the kernel command line?
- * E.g. with cmdline "selftest verbose", kernel_cmdline_has("selftest") is
- * true but kernel_cmdline_has("self") is false.
- */
-static bool kernel_cmdline_has(const char *word)
+/* Hand RAM to the physical memory manager: usable memory right away, the
+ * bootloader's memory marked "reclaim later" (we're still using it). */
+static void pmm_setup(void)
 {
-    if (cmdline_request.response == NULL || cmdline_request.response->cmdline == NULL)
-        return false;
-
-    const char *p = cmdline_request.response->cmdline;
-    size_t word_len = strlen(word);
-
-    while (*p) {
-        while (*p == ' ')
-            p++;
-        const char *start = p;
-        while (*p && *p != ' ')
-            p++;
-        if ((size_t)(p - start) == word_len && strncmp(start, word, word_len) == 0)
-            return true;
-    }
-    return false;
-}
-
-/* Turn a Limine memory type number into a readable name. */
-static const char *memory_type_name(uint64_t type)
-{
-    switch (type) {
-    case LIMINE_MEMMAP_USABLE:                 return "usable";
-    case LIMINE_MEMMAP_RESERVED:               return "reserved";
-    case LIMINE_MEMMAP_ACPI_RECLAIMABLE:       return "ACPI reclaimable";
-    case LIMINE_MEMMAP_ACPI_NVS:               return "ACPI NVS";
-    case LIMINE_MEMMAP_BAD_MEMORY:             return "bad memory";
-    case LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE: return "bootloader";
-    case LIMINE_MEMMAP_KERNEL_AND_MODULES:     return "kernel";
-    case LIMINE_MEMMAP_FRAMEBUFFER:            return "framebuffer";
-    default:                                   return "unknown";
-    }
-}
-
-/*
- * Hand all USABLE memory to the physical memory manager.
- *
- * Why not the "bootloader" areas too? They hold things we still use right
- * now: our current stack, the page tables, and this very memory map! They
- * can be reclaimed once we have our own page tables and stack (Stage 2).
- */
-static void memory_init(void)
-{
-    struct limine_memmap_response *map = memmap_request.response;
-    if (map == NULL)
-        panic("the bootloader did not provide a memory map");
-
-    /* Limine may report many entries; collect the usable ones. The array
-     * lives on the stack; 128 entries is far more than any PC reports.
-     * If there are ever more, we say so instead of failing. */
-    struct pmm_region usable[128] = { 0 };
+    const struct boot_info *boot = boot_info();
+    struct pmm_region regions[BOOT_MAX_MEMORY_REGIONS] = { 0 };
     size_t count = 0;
-    uint64_t skipped_bytes = 0;
-    for (uint64_t i = 0; i < map->entry_count; i++) {
-        struct limine_memmap_entry *e = map->entries[i];
-        if (e->type != LIMINE_MEMMAP_USABLE)
-            continue;
-        if (count == 128) {
-            skipped_bytes += e->length;
-            continue;
+
+    for (size_t i = 0; i < boot->memory_count; i++) {
+        const struct boot_memory_region *r = &boot->memory[i];
+        if (r->type == BOOT_MEMORY_USABLE || r->type == BOOT_MEMORY_BOOTLOADER_RECLAIMABLE) {
+            regions[count].base = r->base;
+            regions[count].length = r->length;
+            regions[count].reclaim_later = r->type == BOOT_MEMORY_BOOTLOADER_RECLAIMABLE;
+            count++;
         }
-        usable[count].base = e->base;
-        usable[count].length = e->length;
-        count++;
     }
-    pmm_init(usable, count);
-    if (skipped_bytes > 0)
-        kprintf("[warn] %lu KiB of usable RAM ignored: too many memory map entries\n",
-                skipped_bytes / 1024);
+    pmm_init(regions, count);
+}
+
+static uint64_t free_mib(void)
+{
+    struct pmm_stats stats;
+    pmm_get_stats(&stats);
+    return stats.free_pages * PAGE_SIZE / (1024 * 1024);
 }
 
 void print_memory_map(void)
 {
-    struct limine_memmap_response *map = memmap_request.response;
-    if (map == NULL) {
-        kprintf("No memory map from the bootloader.\n");
-        return;
-    }
+    const struct boot_info *boot = boot_info();
 
     kprintf("Physical memory map (from the bootloader):\n");
     kprintf("  %-18s %-18s %10s  %s\n", "Start", "End", "Size KiB", "Type");
-    for (uint64_t i = 0; i < map->entry_count; i++) {
-        struct limine_memmap_entry *e = map->entries[i];
-        kprintf("  %016lx   %016lx   %10lu  %s\n",
-                e->base, e->base + e->length, e->length / 1024,
-                memory_type_name(e->type));
+    for (size_t i = 0; i < boot->memory_count; i++) {
+        const struct boot_memory_region *r = &boot->memory[i];
+        kprintf("  %016lx   %016lx   %10lu  %s\n", r->base, r->base + r->length,
+                r->length / 1024, boot_memory_type_name(r->type));
+    }
+    if (boot->memory_dropped > 0)
+        kprintf("  WARNING: %lu memory map entries were ignored\n", boot->memory_dropped);
+
+    struct pmm_stats p;
+    pmm_get_stats(&p);
+    uint64_t used = p.total_pages - p.free_pages;
+    kprintf("\nPhysical memory (RAM):\n");
+    kprintf("  managed: %lu pages (%lu MiB) in %lu region(s)\n",
+            p.total_pages, p.total_pages * PAGE_SIZE / (1024 * 1024), p.region_count);
+    kprintf("  free:    %lu pages (%lu MiB)\n",
+            p.free_pages, p.free_pages * PAGE_SIZE / (1024 * 1024));
+    kprintf("  in use:  %lu pages (%lu KiB)\n", used, used * PAGE_SIZE / 1024);
+    if (p.lost_pages > 0)
+        kprintf("  WARNING: %lu usable pages ignored (too many regions)\n", p.lost_pages);
+
+    struct vmm_stats v;
+    vmm_get_stats(&v);
+    kprintf("\nKernel virtual memory:\n");
+    kprintf("  allocations: %lu, using %lu of %lu pages (incl. guard pages)\n",
+            v.kva_allocations, v.kva_used_pages, v.kva_total_pages);
+    kprintf("  no-execute protection: %s\n", v.nx_supported ? "on" : "NOT SUPPORTED by this CPU");
+
+    struct kheap_stats h;
+    kheap_get_stats(&h);
+    kprintf("\nKernel heap (kmalloc):\n");
+    kprintf("  %lu live allocations, %lu bytes\n", h.live_allocations, h.live_bytes);
+    kprintf("  %lu slab pages, %lu large-block pages\n", h.slab_pages, h.large_pages);
+}
+
+/* --------------------------------------------------------------------------
+ * Phase 2: everything here runs on our own stack and page tables.
+ * -------------------------------------------------------------------------- */
+__attribute__((noreturn)) static void kmain_phase2(void)
+{
+    kprintf("[ ok ] Running on our own stack (with guard page)\n");
+
+    /* Nothing uses the bootloader's memory any more: the boot info was
+     * copied, the page tables and stack are ours. Give it back. */
+    uint64_t reclaimed = pmm_reclaim();
+    kprintf("[ ok ] Reclaimed %lu KiB of bootloader memory; %lu MiB free\n",
+            reclaimed * PAGE_SIZE / 1024, free_mib());
+
+    kheap_init();
+    kprintf("[ ok ] Kernel heap ready\n");
+
+    /* Interrupt controller, then the devices that use interrupts. */
+    pic_init();
+    kprintf("[ ok ] PIC remapped (IRQs -> interrupts 32-47)\n");
+
+    timer_init();
+    kprintf("[ ok ] Timer running at %d Hz\n", TIMER_HZ);
+
+    keyboard_init();
+    kprintf("[ ok ] Keyboard ready\n");
+
+    /* Everything is ready: let interrupts in! */
+    interrupts_enable();
+    kprintf("[ ok ] Interrupts enabled\n\n");
+
+    /* Test mode: run every kernel test, then stop. */
+    if (boot_cmdline_has("selftest")) {
+        ktest_run_all();
+        kprintf("Test run finished. You can turn off the machine.\n");
+        cpu_halt_forever();
     }
 
-    struct pmm_stats stats;
-    pmm_get_stats(&stats);
-    uint64_t used = stats.total_pages - stats.free_pages;
-    kprintf("\nPhysical memory manager:\n");
-    kprintf("  managed: %lu pages (%lu MiB) in %lu region(s)\n",
-            stats.total_pages, stats.total_pages * PAGE_SIZE / (1024 * 1024),
-            stats.region_count);
-    kprintf("  free:    %lu pages (%lu MiB)\n",
-            stats.free_pages, stats.free_pages * PAGE_SIZE / (1024 * 1024));
-    kprintf("  in use:  %lu pages (%lu KiB)\n", used, used * PAGE_SIZE / 1024);
-    kprintf("  bitmap:  %lu page(s)\n", stats.bitmap_pages);
-    if (stats.lost_pages > 0)
-        kprintf("  WARNING: %lu usable pages ignored (too many regions)\n",
-                stats.lost_pages);
+    /* Normal mode: hand over to the command line. It never returns. */
+    shell_run();
 }
 
 /* --------------------------------------------------------------------------
@@ -230,25 +181,21 @@ void kmain(void)
     serial_init();
     serial_write("\n[early boot] LearnOS kernel started\n");
 
-    /* Does this Limine version understand our requests? */
-    if (!LIMINE_BASE_REVISION_SUPPORTED)
-        early_fatal("Limine base revision 3 is not supported by this bootloader");
+    /* 2. Copy the bootloader's answers before anything can overwrite them. */
+    const char *problem = boot_info_collect();
+    if (problem != NULL)
+        early_fatal(problem);
+    const struct boot_info *boot = boot_info();
+    hhdm_offset = boot->hhdm_offset;
 
-    /* We can't reach physical memory without the direct map. */
-    if (hhdm_request.response == NULL)
-        early_fatal("the bootloader did not provide the higher-half direct map");
-    hhdm_offset = hhdm_request.response->offset;
-
-    /* 2. The screen. Without one we keep running with serial output only:
-     *    a missing display is no reason to stop the whole OS. */
-    struct limine_framebuffer *fb = NULL;
-    if (framebuffer_request.response != NULL &&
-        framebuffer_request.response->framebuffer_count > 0)
-        fb = framebuffer_request.response->framebuffers[0];
-
+    /* 3. The screen. Without one we keep running with serial output only:
+     *    a missing display is no reason to stop the whole OS. The address
+     *    is in the direct map, which our own page tables keep identical. */
     bool have_screen = false;
-    if (fb != NULL && fb->bpp == 32 && fb->memory_model == LIMINE_FRAMEBUFFER_RGB)
-        have_screen = screen_init(fb->address, fb->width, fb->height, fb->pitch);
+    if (boot->framebuffer_present)
+        have_screen = screen_init(phys_to_virt(boot->framebuffer_physical),
+                                  boot->framebuffer_width, boot->framebuffer_height,
+                                  boot->framebuffer_pitch);
     if (!have_screen)
         serial_write("[early boot] no usable 32-bit framebuffer; serial console only\n");
 
@@ -258,47 +205,48 @@ void kmain(void)
     kprintf(" | |    ___  __ _ _ __ _ __  / _ \\/ ___|\n");
     kprintf(" | |   / _ \\/ _` | '__| '_ \\| | | \\___ \\\n");
     kprintf(" | |__|  __/ (_| | |  | | | | |_| |___) |\n");
-    kprintf(" |_____\\___|\\__,_|_|  |_| |_|\\___/|____/\n\n");
+    kprintf(" |_____\\___|\\__,_|_|  |_| |_|\\___/|____/   %s\n\n", LEARNOS_VERSION);
     screen_set_color(COLOR_GRAY);
 
     if (have_screen)
-        kprintf("[ ok ] Screen: %lu x %lu pixels\n", fb->width, fb->height);
+        kprintf("[ ok ] Screen: %lu x %lu pixels\n",
+                boot->framebuffer_width, boot->framebuffer_height);
+    if (boot->memory_dropped > 0)
+        kprintf("[warn] %lu memory map entries ignored (too many)\n", boot->memory_dropped);
 
-    /* 3. CPU tables: segments, emergency stacks and interrupts. */
+    /* 4. CPU tables: segments, emergency stacks and interrupts. */
     gdt_init();
     kprintf("[ ok ] GDT and TSS loaded (with emergency stacks)\n");
 
     idt_init();
     kprintf("[ ok ] IDT loaded (48 interrupt handlers)\n");
 
-    /* 4. Memory. */
-    memory_init();
-    struct pmm_stats stats;
-    pmm_get_stats(&stats);
-    kprintf("[ ok ] Physical memory: %lu MiB free\n",
-            stats.free_pages * PAGE_SIZE / (1024 * 1024));
+    /* 5. Memory. */
+    pmm_setup();
+    kprintf("[ ok ] Physical memory: %lu MiB free\n", free_mib());
 
-    /* 5. Interrupt controller, then the devices that use interrupts. */
-    pic_init();
-    kprintf("[ ok ] PIC remapped (IRQs -> interrupts 32-47)\n");
+    vmm_init();
+    kprintf("[ ok ] Own page tables active (W^X, no-execute, guard pages)\n");
 
-    timer_init();
-    kprintf("[ ok ] Timer running at %d Hz\n", TIMER_HZ);
+    /*
+     * 6. Our own stack. Limine's stack is in memory we want to reclaim, so
+     *    we allocate a new one (with a guard page below it, so an overflow
+     *    is caught) and move onto it. A stack grows DOWN, so we start at
+     *    its top. rbp = 0 marks the end of the stack trace chain.
+     *    We CALL phase 2 and it never returns, so nothing ever touches the
+     *    old stack again.
+     */
+    uint8_t *stack = vmm_alloc(BOOT_STACK_PAGES, VMM_WRITE);
+    if (stack == NULL)
+        panic("could not allocate the kernel stack");
+    uint64_t stack_top = (uint64_t)(stack + BOOT_STACK_PAGES * PAGE_SIZE);
 
-    keyboard_init();
-    kprintf("[ ok ] Keyboard ready\n");
-
-    /* 6. Everything is ready: let interrupts in! */
-    interrupts_enable();
-    kprintf("[ ok ] Interrupts enabled\n\n");
-
-    /* 7a. Test mode: run every kernel test, then stop. */
-    if (kernel_cmdline_has("selftest")) {
-        ktest_run_all();
-        kprintf("Test run finished. You can turn off the machine.\n");
-        cpu_halt_forever();
-    }
-
-    /* 7b. Normal mode: hand over to the command line. It never returns. */
-    shell_run();
+    __asm__ volatile ("mov %0, %%rsp\n"
+                      "xor %%ebp, %%ebp\n"
+                      "call *%1\n"
+                      "ud2\n"                   /* never reached */
+                      :
+                      : "r"(stack_top), "r"(kmain_phase2)
+                      : "memory");
+    __builtin_unreachable();
 }

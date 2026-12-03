@@ -62,11 +62,11 @@ Things every later stage depends on.
 
 ## Stage 2 - Memory
 
-- [ ] **RAM, part 2: virtual memory manager** - our own page tables;
+- [x] **RAM, part 2: virtual memory manager** - our own page tables;
       map/unmap pages, per-section permissions (code read-only,
       data non-executable), guard pages that catch stack overflows
-- [ ] Reclaim the memory the bootloader used
-- [ ] **Kernel heap** - `kmalloc()` / `kfree()` (size-class slab allocator,
+- [x] Reclaim the memory the bootloader used
+- [x] **Kernel heap** - `kmalloc()` / `kfree()` (size-class slab allocator,
       with corruption checks)
 
 ## Stage 3 - Time and multitasking
@@ -88,6 +88,9 @@ kernel and other apps keep running.
 - [ ] Load programs from ELF files
 - [ ] Processes: create, exit, wait, kill; a crashing program is cleaned up
 - [ ] A small user-space C library for our own programs
+- [ ] Shared memory between processes (needed by the window manager: each
+      app draws into a buffer the window manager can read)
+- [ ] Message passing between processes (apps <-> window manager)
 
 ## Stage 5 - Storage (the hard disk)
 
@@ -119,7 +122,18 @@ kernel and other apps keep running.
 
 ## Stage 8 - Desktop and file manager → **Alpha v0.1**
 
-- [ ] Window manager: windows, title bars, drag, focus, z-order, close
+**Design decision: the window manager runs in USER MODE**, as a separate
+process, like a "server" in a microkernel. The kernel only gives it access
+to the screen and the input events; apps talk to it with messages and share
+their window contents through shared memory. If the window manager crashes,
+the kernel survives and can restart it. (The rest of the kernel stays
+monolithic - see the kernel-types discussion in the project history.)
+
+- [ ] Kernel side: let one privileged process map the framebuffer and
+      receive all keyboard/mouse events
+- [ ] Window manager process: windows, title bars, drag, focus, z-order, close
+- [ ] Window manager protocol: create window, draw, input events, close
+- [ ] The kernel restarts the window manager if it crashes
 - [ ] Widget toolkit: buttons, labels, text boxes, lists, scrollbars, menus
 - [ ] Desktop: wallpaper, taskbar, clock, app launcher
 - [ ] **File manager**: browse folders, create/rename/delete files and folders
