@@ -43,9 +43,61 @@ struct pmm_stats {
 
 /*
  * Set up the PMM from the list of usable RAM regions. Must be called once,
- * before any other pmm_ function. Panics if there's no usable memory.
+ * before any other pmm_ function, on one CPU with nothing else running
+ * (the statistics read `initialized` without the lock on that promise).
+ * Panics if there's no usable memory or the list contradicts itself.
+ *
+ * Contract: every region must be reachable through the direct map
+ * (phys_to_virt) - the bitmap is placed in one of them and written
+ * through it. Limine's HHDM and our own (vmm_init maps every usable and
+ * reclaimable region) both guarantee that.
  */
 void pmm_init(const struct pmm_region *regions, size_t region_count);
+
+/* ---------------------------------------------------------------------
+ * The cleaned-up region list ("layout"), as pmm_init builds it. Public so
+ * the tests can feed it impossible memory maps: pmm_init itself runs once.
+ * ------------------------------------------------------------------- */
+#define PMM_MAX_REGIONS 64
+/* The highest physical address x86-64 can ever have: 52 bits. Anything
+ * above it in a memory map is nonsense and is ignored (counted as lost). */
+#define PMM_PHYS_LIMIT  (1ull << 52)
+
+struct pmm_layout_region {
+    phys_addr_t base;           /* page aligned                          */
+    phys_addr_t end;            /* page aligned, EXCLUSIVE               */
+    bool        waiting;        /* "reclaim later" and not reclaimed yet */
+};
+
+struct pmm_layout {
+    struct pmm_layout_region regions[PMM_MAX_REGIONS];
+    size_t   count;             /* sorted by base, none touching the same kind */
+    uint64_t lost_pages;        /* usable pages left out: too many regions,
+                                 * or beyond PMM_PHYS_LIMIT              */
+    /* Set if two regions of DIFFERENT kinds overlap (a broken map): */
+    bool     conflict;
+    struct pmm_layout_region conflict_a, conflict_b;
+};
+
+/*
+ * Turn the bootloader's list into whole, sorted, merged pages: bases are
+ * aligned UP and ends DOWN with overflow checks, empty and partial-page
+ * regions vanish, touching regions of the same kind merge (also when the
+ * table is full), and if there are still more than PMM_MAX_REGIONS, the
+ * SMALLEST are left out (losing as little memory as possible). Returns
+ * false if `conflict` was set.
+ */
+bool pmm_layout_build(const struct pmm_region *input, size_t input_count,
+                      struct pmm_layout *out);
+
+/*
+ * Walk the whole bitmap and compare it with the counters: the number of
+ * free bits must equal free_pages, page 0, the bitmap's own pages and the
+ * bits past the last page must be "used". Slow (reads every word): for
+ * tests and debugging, not for every allocation. True if consistent;
+ * otherwise false with a description in problem[size].
+ */
+bool pmm_check_consistency(char *problem, size_t size);
 
 /*
  * Make all "reclaim later" regions free. Call this once the bootloader's

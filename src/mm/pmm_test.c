@@ -170,3 +170,140 @@ KTEST(pmm_survives_running_out_of_memory)
     KCHECK(page != PHYS_NULL);
     pmm_free_page(page);
 }
+
+/* ===================================================================
+ * The region clean-up (pmm_layout_build), fed memory maps no sane
+ * bootloader produces - which is exactly why it must handle them.
+ * ================================================================= */
+
+/* A static layout: it is ~1.6 KiB, too big for comfort on a test stack. */
+static struct pmm_layout test_layout;
+
+KTEST(pmm_layout_aligns_without_wrapping_around)
+{
+    /* A base just below 2^64: ALIGN_UP would wrap it to 0 and turn this
+     * into a region covering ALL of memory. It must simply vanish. */
+    struct pmm_region near_top[] = {
+        { 0xFFFFFFFFFFFFF001ull, 0x100, false },
+        { UINT64_MAX - 0x10, UINT64_MAX, false },
+    };
+    KCHECK(pmm_layout_build(near_top, 2, &test_layout));
+    KCHECK_EQ(test_layout.count, 0);
+
+    /* Partial pages are cut off at both ends: [0x1001, 0x4001) holds the
+     * two whole pages 0x2000 and 0x3000. */
+    struct pmm_region partial[] = { { 0x1001, 0x3000, false } };
+    KCHECK(pmm_layout_build(partial, 1, &test_layout));
+    KCHECK_EQ(test_layout.count, 1);
+    KCHECK_EQ(test_layout.regions[0].base, 0x2000);
+    KCHECK_EQ(test_layout.regions[0].end, 0x4000);
+
+    /* Less than a page, and nothing at all. */
+    struct pmm_region tiny[] = { { 0x5010, 0xF00, false }, { 0x9000, 0, false } };
+    KCHECK(pmm_layout_build(tiny, 2, &test_layout));
+    KCHECK_EQ(test_layout.count, 0);
+    KCHECK(pmm_layout_build(NULL, 0, &test_layout));
+    KCHECK_EQ(test_layout.count, 0);
+}
+
+KTEST(pmm_layout_ignores_memory_beyond_the_physical_limit)
+{
+    /* 64 KiB straddling 2^52: the 8 KiB below stays, the 56 KiB above is
+     * counted as lost; a region entirely above is lost as a whole. */
+    struct pmm_region map[] = {
+        { PMM_PHYS_LIMIT - 0x2000, 0x10000, false },
+        { PMM_PHYS_LIMIT + 0x100000, 0x4000, false },
+    };
+    KCHECK(pmm_layout_build(map, 2, &test_layout));
+    KCHECK_EQ(test_layout.count, 1);
+    KCHECK_EQ(test_layout.regions[0].end, PMM_PHYS_LIMIT);
+    KCHECK_EQ(test_layout.lost_pages, 14 + 4);
+}
+
+KTEST(pmm_layout_sorts_merges_and_keeps_kinds_apart)
+{
+    struct pmm_region map[] = {
+        { 0x300000, 0x100000, false },      /* given out of order       */
+        { 0x100000, 0x100000, false },
+        { 0x200000, 0x100000, false },      /* touches both: one region */
+        { 0x400000, 0x100000, true },       /* touches, other kind      */
+    };
+    KCHECK(pmm_layout_build(map, 4, &test_layout));
+    KCHECK_EQ(test_layout.count, 2);
+    KCHECK_EQ(test_layout.regions[0].base, 0x100000);
+    KCHECK_EQ(test_layout.regions[0].end, 0x400000);
+    KCHECK(!test_layout.regions[0].waiting);
+    KCHECK_EQ(test_layout.regions[1].base, 0x400000);
+    KCHECK(test_layout.regions[1].waiting);
+
+    /* OVERLAPPING regions of different kinds: a broken map, refused. */
+    struct pmm_region broken[] = {
+        { 0x100000, 0x200000, false },
+        { 0x200000, 0x100000, true },
+    };
+    KCHECK(!pmm_layout_build(broken, 2, &test_layout));
+    KCHECK(test_layout.conflict);
+}
+
+KTEST(pmm_layout_merges_even_when_the_table_is_full)
+{
+    /* PMM_MAX_REGIONS separate regions of 2 pages, 1 MiB apart. */
+    static struct pmm_region map[PMM_MAX_REGIONS + 2];
+    for (size_t i = 0; i < PMM_MAX_REGIONS; i++)
+        map[i] = (struct pmm_region){ 0x1000000 + i * 0x100000, 0x2000, false };
+    /* One more that TOUCHES the first: it must merge, costing no slot. */
+    map[PMM_MAX_REGIONS] = (struct pmm_region){ 0x1002000, 0x3000, false };
+    KCHECK(pmm_layout_build(map, PMM_MAX_REGIONS + 1, &test_layout));
+    KCHECK_EQ(test_layout.count, PMM_MAX_REGIONS);
+    KCHECK_EQ(test_layout.lost_pages, 0);
+    KCHECK_EQ(test_layout.regions[0].end, 0x1005000);
+
+    /* A truly separate extra one: the SMALLEST region is left out - here
+     * the new 1-page one - and only its pages are counted as lost. */
+    map[PMM_MAX_REGIONS + 1] = (struct pmm_region){ 0x9000000, 0x1000, false };
+    KCHECK(pmm_layout_build(map, PMM_MAX_REGIONS + 2, &test_layout));
+    KCHECK_EQ(test_layout.count, PMM_MAX_REGIONS);
+    KCHECK_EQ(test_layout.lost_pages, 1);
+    for (size_t i = 0; i < test_layout.count; i++)
+        KCHECK(test_layout.regions[i].base != 0x9000000);
+}
+
+/* ===================================================================
+ * The live allocator: bitmap and counters must always agree.
+ * ================================================================= */
+
+KTEST(pmm_bitmap_matches_counters_through_alloc_and_free)
+{
+    char problem[128];
+    KCHECK(pmm_check_consistency(problem, sizeof problem));
+
+    /* A mix: single pages, contiguous runs, frees in a different order
+     * (fragmentation), checked after every phase. */
+    enum { SINGLES = 40 };
+    phys_addr_t singles[SINGLES];
+    for (int i = 0; i < SINGLES; i++) {
+        singles[i] = pmm_alloc_page();
+        KCHECK(singles[i] != PHYS_NULL);
+    }
+    phys_addr_t run = pmm_alloc_pages(17);
+    KCHECK(run != PHYS_NULL);
+    KCHECK(pmm_check_consistency(problem, sizeof problem));
+
+    for (int i = 0; i < SINGLES; i += 2)       /* every other: holes */
+        pmm_free_page(singles[i]);
+    phys_addr_t run2 = pmm_alloc_pages(3);
+    KCHECK(run2 != PHYS_NULL);
+    KCHECK(pmm_check_consistency(problem, sizeof problem));
+
+    pmm_free_pages(run, 17);
+    pmm_free_pages(run2, 3);
+    for (int i = 1; i < SINGLES; i += 2)
+        pmm_free_page(singles[i]);
+    KCHECK(pmm_check_consistency(problem, sizeof problem));
+
+    /* After the boot, all bootloader memory has been reclaimed. */
+    struct pmm_stats stats;
+    pmm_get_stats(&stats);
+    KCHECK_EQ(stats.waiting_pages, 0);
+    KCHECK_EQ(stats.lost_pages, 0);
+}
