@@ -100,3 +100,16 @@ KTEST(strlcpy_always_terminates)
     KCHECK_EQ(strlcpy(buf, "abc", 0), 3);
     KCHECK_EQ(buf[0], 'Z');
 }
+
+KTEST(strstr_finds_substrings)
+{
+    const char *text = "a NULL pointer (+0x14)";
+    KCHECK(strstr(text, "NULL") == text + 2);
+    KCHECK(strstr(text, "a") == text);
+    KCHECK(strstr(text, "(+0x14)") == text + 15);
+    KCHECK(strstr(text, "nope") == NULL);
+    KCHECK(strstr(text, "") == text);
+    KCHECK(strstr("", "") != NULL);
+    KCHECK(strstr("", "x") == NULL);
+    KCHECK(strstr("aab", "ab") != NULL);
+}

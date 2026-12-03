@@ -147,6 +147,9 @@ struct thread *thread_current(void);
 /* Name of the running thread, safe to call at any time (even in a crash,
  * or before the scheduler started). */
 const char *thread_current_name(void);
+/* The current thread if the scheduler runs and its descriptor looks
+ * intact, else NULL: for crash reports, which can't trust anything. */
+struct thread *thread_current_checked(void);
 
 const char *thread_state_name(enum thread_state state);
 

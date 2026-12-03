@@ -36,6 +36,9 @@ struct pmm_stats {
     uint64_t region_count;  /* number of separate usable RAM areas           */
     uint64_t lost_pages;    /* usable RAM we had to ignore (should be 0)     */
     uint64_t waiting_pages; /* "reclaim later" pages not yet reclaimed      */
+    uint64_t peak_used_pages;   /* the most ever in use at the same time */
+    uint64_t failed_requests;   /* allocations refused (out of memory, or
+                                 * no free run long enough)             */
 };
 
 /*

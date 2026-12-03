@@ -149,6 +149,9 @@ static void format_uptime(char *out, size_t size, uint64_t ms)
         snprintf(out, size, "%u min %u s", (unsigned)m, (unsigned)(s % 60));
 }
 
+/* Label: value rows in the About box. */
+#define ABOUT_ROWS 7
+
 static void about_draw(struct window *w)
 {
     draw_frame(w);
@@ -181,13 +184,34 @@ static void about_draw(struct window *w)
                  (unsigned)(fs.total_bytes >> 20));
     else
         strlcpy(disk, "none", sizeof disk);
-    const char *labels[] = { "Screen", "Running for", "Keyboard", "Disk", "Programs" };
-    char windows_text[32];
-    snprintf(windows_text, sizeof windows_text, "%d window%s open", stack_count,
-             stack_count == 1 ? "" : "s");
-    const char *values[] = { screen, uptime, keyboard, disk, windows_text };
+    /* Memory and health, from the kernel (SYS_SYSTEM_INFO). Drawn when
+     * the box opens; it is a snapshot, like Windows' own About box. */
+    char memory[64], health[64], programs[64];
+    struct system_info sys;
+    bool have_sys = system_info(&sys) == 0;
+    if (have_sys) {
+        snprintf(memory, sizeof memory, "%u MB free of %u MB (peak use %u MB)",
+                 (unsigned)(sys.ram_free >> 20), (unsigned)(sys.ram_total >> 20),
+                 (unsigned)(sys.ram_peak_used >> 20));
+        if (sys.log_warnings + sys.log_failures == 0)
+            strlcpy(health, "no problems reported", sizeof health);
+        else
+            snprintf(health, sizeof health, "%u warning(s), %u failure(s) - see 'log'",
+                     sys.log_warnings, sys.log_failures);
+        /* Programs, not windows: this box is drawn before it joins the
+         * window list, so a window count would be one short. */
+        snprintf(programs, sizeof programs, "%u running (with the desktop)", sys.processes);
+    } else {
+        strlcpy(memory, "unknown", sizeof memory);
+        strlcpy(health, "unknown", sizeof health);
+        strlcpy(programs, "unknown", sizeof programs);
+    }
+    const char *labels[ABOUT_ROWS] = { "Screen", "Running for", "Memory", "Keyboard", "Disk",
+                                       "Programs", "Kernel log" };
+    const char *values[ABOUT_ROWS] = { screen, uptime, memory, keyboard, disk, programs,
+                                       health };
     int32_t y = banner.h + 12;
-    for (int i = 0; i < 5; i++, y += 22) {
+    for (int i = 0; i < ABOUT_ROWS; i++, y += 22) {
         gfx_draw_text(s, desktop.font, DIALOG_PAD, y, labels[i], TEXT_GREY);
         gfx_draw_text_fit(s, desktop.font, DIALOG_PAD + 100, y, values[i],
                           s->width - DIALOG_PAD * 2 - 100, TEXT_DARK);
@@ -358,7 +382,8 @@ void about_open(void)
         return;
     d->buttons[0] = "OK";
     d->button_count = 1;
-    dialog_show(d, &about_ops, "About LearnOS", "info", 380, 74 + 12 + 5 * 22 + 46 + FOOTER_H);
+    dialog_show(d, &about_ops, "About LearnOS", "info", 420,
+                74 + 12 + ABOUT_ROWS * 22 + 46 + FOOTER_H);
 }
 
 /* --------------------------------------------------------------- power -- */

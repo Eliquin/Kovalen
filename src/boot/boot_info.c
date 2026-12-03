@@ -7,6 +7,7 @@
 #include "limine.h"
 #include "boot/boot_info.h"
 #include "lib/string.h"
+#include "lib/kprintf.h"
 
 /* ==========================================================================
  * LIMINE REQUESTS
@@ -66,6 +67,15 @@ static volatile struct limine_executable_cmdline_request cmdline_request = {
 __attribute__((used, section(".limine_requests")))
 static volatile struct limine_module_request module_request = {
     .id = LIMINE_MODULE_REQUEST,
+    .revision = 0,
+};
+
+/* "Give me my own ELF file, as it was on the disk." It still holds the
+ * symbol table (function names), which the kernel image in memory does
+ * not: crash reports use it to name the functions in a stack trace. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_kernel_file_request kernel_file_request = {
+    .id = LIMINE_KERNEL_FILE_REQUEST,
     .revision = 0,
 };
 
@@ -149,11 +159,32 @@ const char *boot_info_collect(void)
         r->type = convert_type(map->entries[i]->type);
     }
 
-    /* --- optional: the screen. Only a 32-bit RGB framebuffer is usable. --- */
-    if (framebuffer_request.response != NULL &&
-        framebuffer_request.response->framebuffer_count > 0) {
+    /*
+     * --- optional: the screen. Only 32-bit pixels laid out 0x00RRGGBB are
+     * usable (everything that draws - the console, the display calls,
+     * the programs - writes them directly). Anything else is refused WITH
+     * the reason, so the log can say why there is no picture.
+     */
+    if (framebuffer_request.response == NULL ||
+        framebuffer_request.response->framebuffer_count == 0) {
+        strlcpy(info.framebuffer_problem, "the bootloader set up no graphics mode",
+                sizeof info.framebuffer_problem);
+    } else {
         struct limine_framebuffer *fb = framebuffer_request.response->framebuffers[0];
-        if (fb->bpp == 32 && fb->memory_model == LIMINE_FRAMEBUFFER_RGB) {
+        bool xrgb = fb->red_mask_size == 8 && fb->red_mask_shift == 16 &&
+                    fb->green_mask_size == 8 && fb->green_mask_shift == 8 &&
+                    fb->blue_mask_size == 8 && fb->blue_mask_shift == 0;
+        if (fb->memory_model != LIMINE_FRAMEBUFFER_RGB || fb->bpp != 32 || !xrgb) {
+            ksnprintf(info.framebuffer_problem, sizeof info.framebuffer_problem,
+                      "the graphics mode is %lux%lu with %u bits per pixel%s; "
+                      "only 32-bit RGB is supported",
+                      fb->width, fb->height, (unsigned)fb->bpp,
+                      fb->bpp == 32 ? " in another colour order" : "");
+        } else if (fb->width == 0 || fb->height == 0 || fb->pitch < fb->width * 4) {
+            ksnprintf(info.framebuffer_problem, sizeof info.framebuffer_problem,
+                      "the graphics mode's size is impossible (%lux%lu, %lu bytes per row)",
+                      fb->width, fb->height, fb->pitch);
+        } else {
             info.framebuffer_present = true;
             /* Limine gives a direct-map address; we store the physical one,
              * because our own page tables will decide how it's mapped. */
@@ -167,6 +198,14 @@ const char *boot_info_collect(void)
     /* --- optional: the command line --- */
     if (cmdline_request.response != NULL && cmdline_request.response->cmdline != NULL)
         strlcpy(info.cmdline, cmdline_request.response->cmdline, sizeof info.cmdline);
+
+    /* --- optional: the kernel's ELF file (for symbol names) --- */
+    if (kernel_file_request.response != NULL &&
+        kernel_file_request.response->kernel_file != NULL) {
+        struct limine_file *file = kernel_file_request.response->kernel_file;
+        info.kernel_file_physical = (uint64_t)file->address - info.hhdm_offset;
+        info.kernel_file_size = file->size;
+    }
 
     /* --- optional: modules (user programs) --- */
     if (module_request.response != NULL) {
@@ -274,4 +313,10 @@ const char *boot_memory_type_name(enum boot_memory_type type)
     case BOOT_MEMORY_UNKNOWN:                break;
     }
     return "unknown";
+}
+
+void boot_info_set_screen_problem(const char *problem)
+{
+    info.framebuffer_present = false;
+    strlcpy(info.framebuffer_problem, problem, sizeof info.framebuffer_problem);
 }

@@ -225,6 +225,9 @@ static inline long handle_wait(struct handle_wait *items, size_t count, uint64_t
  * this program is stopped too, a moment later. */
 static inline int power(unsigned action)
 { return (int)syscall1(SYS_POWER, action); }
+/* Memory, uptime, programs and log problems (struct system_info). */
+static inline int system_info(struct system_info *out)
+{ return (int)syscall1(SYS_SYSTEM_INFO, out); }
 
 /* ---------------------------------------------------------------------------
  * Output and input (stdio.c)

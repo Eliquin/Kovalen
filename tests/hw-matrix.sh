@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# =============================================================================
+# hw-matrix.sh - boot LearnOS on many different (virtual) machines.
+#
+# `make test` checks the kernel's parts one by one, on one machine. This
+# checks the WHOLE boot - every initialisation step, then the session
+# (desktop or console) - on machines that differ the way real ones do:
+# little and lots of RAM, BIOS and UEFI, one or four CPUs, old and new CPU
+# models, no ACPI, no HPET, no PS/2 controller, no screen at all, other
+# graphics cards (among them VMware's own SVGA), no disk, an empty disk, a
+# disk full of garbage, a GPT disk, a different chipset.
+#
+# For each machine we read its serial log (the kernel's klog lines, with
+# time stamps) and check, in this order:
+#   1. no kernel crash report ("*** KERNEL CRASH ***") ever appears
+#   2. the boot finishes                  "Boot complete in ..."
+#   3. the session ends up where it should:
+#        desktop: "Session: desktop started" and "Graphics: screen lent to
+#                 'desktop'", and SETTLE_SECONDS later the desktop has
+#                 neither crashed nor stopped
+#        console: "Session: console, because <the expected reason>"
+# A case passes only if all hold. The serial logs stay in build/hw-matrix/
+# for reading (`less -R build/hw-matrix/<case>.log`).
+#
+# The machines boot the normal kernel from special ISOs that differ only in
+# limine.conf (GNUmakefile: hw-matrix): no menu wait; the console entry
+# picked; or the desktop program left out.
+#
+# Usage:   make hw-matrix                 (builds the ISOs, runs every case)
+#          tests/hw-matrix.sh [case...]   (just these cases; after a build)
+# Options: JOBS=n        machines booting at once (default: CPU count, max 4)
+#          TIMEOUT=s     seconds per machine (default 120; no KVM is slow)
+# Exit status 0 only if every case passed.
+# =============================================================================
+set -u
+
+OUT=build/hw-matrix
+ISO=build/learnos-matrix.iso
+ISO_CONSOLE=build/learnos-matrix-console.iso
+ISO_NODESKTOP=build/learnos-matrix-nodesktop.iso
+OVMF="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
+TIMEOUT="${TIMEOUT:-120}"
+SETTLE_SECONDS=6
+JOBS="${JOBS:-$(nproc 2>/dev/null || echo 2)}"
+[ "$JOBS" -gt 4 ] && JOBS=4
+
+for f in "$ISO" "$ISO_CONSOLE" "$ISO_NODESKTOP"; do
+    if [ ! -f "$f" ]; then
+        echo "error: $f is missing - run 'make hw-matrix'" >&2
+        exit 2
+    fi
+done
+command -v qemu-system-x86_64 >/dev/null || { echo "error: qemu-system-x86_64 not installed" >&2; exit 2; }
+mkdir -p "$OUT"
+
+ACCEL=()
+[ -w /dev/kvm ] && ACCEL=(-enable-kvm)
+
+# --- the disks the cases use ------------------------------------------------
+make_disks() {
+    # A blank disk: no partition table at all.
+    [ -f "$OUT/disk-empty.img" ] || truncate -s 32M "$OUT/disk-empty.img"
+    # Garbage: random bytes everywhere, including where tables would be.
+    [ -f "$OUT/disk-garbage.img" ] ||
+        head -c $((32 * 1024 * 1024)) /dev/urandom > "$OUT/disk-garbage.img"
+    # A GPT disk with one partition (formatted FAT32 if mkfs.fat exists).
+    if [ ! -f "$OUT/disk-gpt.img" ] && command -v sfdisk >/dev/null; then
+        truncate -s 64M "$OUT/disk-gpt.img"
+        printf 'label: gpt\nstart=2048, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7\n' |
+            sfdisk -q "$OUT/disk-gpt.img" >/dev/null 2>&1
+    fi
+    # An MBR disk whose partition entry points past the end of the disk.
+    if [ ! -f "$OUT/disk-badmbr.img" ]; then
+        truncate -s 16M "$OUT/disk-badmbr.img"
+        # Partition 1: type 0x0C (FAT32 LBA), start sector 0x7FFFFFF0,
+        # 0x10000000 sectors - far beyond 16 MiB. Then the 55 AA signature.
+        printf '\x80\x00\x00\x00\x0c\x00\x00\x00\xf0\xff\xff\x7f\x00\x00\x00\x10' |
+            dd of="$OUT/disk-badmbr.img" bs=1 seek=446 conv=notrunc status=none
+        printf '\x55\xaa' | dd of="$OUT/disk-badmbr.img" bs=1 seek=510 conv=notrunc status=none
+    fi
+}
+disk() {  # disk FILE -> the QEMU arguments for a SATA disk
+    echo "-device ahci,id=ahci -drive id=d0,if=none,format=raw,file=$1 -device ide-hd,drive=d0,bus=ahci.0"
+}
+
+# --- the cases --------------------------------------------------------------
+# name | iso | expected session | extra QEMU arguments
+# Expected: "desktop", or "console:<words from the reason>".
+CASES=(
+"baseline-bios      |$ISO          |desktop                   |-m 256M"
+"uefi               |$ISO          |desktop                   |-m 256M -drive if=pflash,format=raw,readonly=on,file=$OVMF"
+"ram-64M            |$ISO          |desktop                   |-m 64M"
+"ram-4G             |$ISO          |desktop                   |-m 4G"
+"ram-4G-uefi        |$ISO          |desktop                   |-m 4G -drive if=pflash,format=raw,readonly=on,file=$OVMF"
+"smp-4              |$ISO          |desktop                   |-m 256M -smp 4"
+"cpu-qemu64         |$ISO          |desktop                   |-m 256M -cpu qemu64"
+"cpu-max            |$ISO          |desktop                   |-m 256M -cpu max"
+"no-acpi            |$ISO          |desktop                   |-m 256M -machine acpi=off"
+"no-hpet            |$ISO          |desktop                   |-m 256M -machine hpet=off"
+"no-ps2             |$ISO          |desktop                   |-m 256M -machine i8042=off"
+"no-vmport          |$ISO          |desktop                   |-m 256M -machine vmport=off"
+"usb-tablet         |$ISO          |desktop                   |-m 256M -usb -device usb-tablet"
+"vga-vmware         |$ISO          |desktop                   |-m 256M -vga vmware"
+"vga-1920x1080      |$ISO          |desktop                   |-m 256M -vga none -device VGA,xres=1920,yres=1080"
+"vga-cirrus         |$ISO          |console:bits per pixel     |-m 256M -vga cirrus"
+"no-screen          |$ISO          |console:no usable screen   |-m 256M -vga none"
+"q35                |$ISO          |desktop                   |-m 256M -M q35"
+"q35-uefi           |$ISO          |desktop                   |-m 256M -M q35 -drive if=pflash,format=raw,readonly=on,file=$OVMF"
+"disk-empty         |$ISO          |desktop                   |-m 256M DISK:disk-empty.img"
+"disk-garbage       |$ISO          |desktop                   |-m 256M DISK:disk-garbage.img"
+"disk-gpt           |$ISO          |desktop                   |-m 256M DISK:disk-gpt.img"
+"disk-bad-mbr       |$ISO          |desktop                   |-m 256M DISK:disk-badmbr.img"
+"console-entry      |$ISO_CONSOLE  |console:boot menu asked   |-m 256M"
+"desktop-missing    |$ISO_NODESKTOP|console:not on the boot disk|-m 256M"
+)
+
+# --- running one case -------------------------------------------------------
+trim() { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; echo "${s%"${s##*[![:space:]]}"}"; }
+
+# run_case LINE -> prints "PASS name ..." or "FAIL name: why"; logs to $OUT
+run_case() {
+    IFS='|' read -r name iso expect args <<< "$1"
+    name=$(trim "$name"); iso=$(trim "$iso"); expect=$(trim "$expect"); args=$(trim "$args")
+    if [[ "$args" == *DISK:* ]]; then
+        local file="${args##*DISK:}"
+        args="${args%%DISK:*}$(disk "$OUT/$file")"
+    fi
+    local log="$OUT/$name.log"
+    rm -f "$log"
+    # shellcheck disable=SC2086  # $args is a list of arguments on purpose
+    # -boot d: start from the CD even when a disk is attached (some of our
+    # disks carry a boot signature but no boot code).
+    qemu-system-x86_64 "${ACCEL[@]}" -cdrom "$iso" -boot d -display none -no-reboot \
+        -serial "file:$log" -monitor none $args >/dev/null 2>"$OUT/$name.qemu.txt" &
+    local qemu=$!
+
+    local verdict="" started=$SECONDS settled_at=0
+    while [ -z "$verdict" ]; do
+        sleep 1
+        if ! kill -0 "$qemu" 2>/dev/null; then
+            verdict="FAIL: the machine stopped (reset or QEMU error: $(head -c 200 "$OUT/$name.qemu.txt"))"
+            break
+        fi
+        [ -f "$log" ] || continue
+        if grep -q "KERNEL CRASH" "$log"; then
+            verdict="FAIL: kernel crash - $(grep -m1 -A2 'KERNEL CRASH' "$log" | tr '\n' ' ')"
+        elif ! grep -q "Boot complete in" "$log"; then
+            [ $((SECONDS - started)) -ge "$TIMEOUT" ] && verdict="FAIL: the boot did not finish in ${TIMEOUT}s"
+        elif [ "$expect" = desktop ]; then
+            if grep -q "Session: console" "$log"; then
+                verdict="FAIL: console instead of the desktop - $(grep -m1 'Session: console' "$log")"
+            elif grep -Eq "Session: desktop (crashed|stopped|closed)" "$log"; then
+                verdict="FAIL: $(grep -m1 -E 'Session: desktop (crashed|stopped|closed)' "$log")"
+            elif grep -q "Graphics: screen lent to 'desktop'" "$log"; then
+                [ "$settled_at" = 0 ] && settled_at=$((SECONDS + SETTLE_SECONDS))
+                [ "$SECONDS" -ge "$settled_at" ] && verdict="PASS"
+            elif [ $((SECONDS - started)) -ge "$TIMEOUT" ]; then
+                verdict="FAIL: the desktop did not take the screen in ${TIMEOUT}s"
+            fi
+        else
+            local reason="${expect#console:}"
+            if grep -q "Session: console" "$log"; then
+                if grep "Session: console" "$log" | grep -q "$reason"; then
+                    verdict="PASS"
+                else
+                    verdict="FAIL: wrong reason - $(grep -m1 'Session: console' "$log")"
+                fi
+            elif grep -q "Session: desktop started" "$log"; then
+                verdict="FAIL: started the desktop, expected the console ($reason)"
+            elif [ $((SECONDS - started)) -ge "$TIMEOUT" ]; then
+                verdict="FAIL: no session decision in ${TIMEOUT}s"
+            fi
+        fi
+    done
+    kill "$qemu" 2>/dev/null
+    wait "$qemu" 2>/dev/null
+
+    # The facts worth a glance even when it passed: RAM, screen, problems.
+    local boot_ms problems
+    boot_ms=$(grep -m1 -o "Boot complete in [0-9]* ms" "$log" | grep -o "[0-9]*")
+    problems=$(grep -cE "\[ WARN \]|\[FAILED\]" "$log")
+    printf '%-4s %-16s boot %5s ms, %2s warning/failure line(s)%s\n' \
+        "${verdict%%:*}" "$name" "${boot_ms:-?}" "$problems" \
+        "$([ "$verdict" = PASS ] || echo "  -- ${verdict#FAIL: }")"
+}
+
+# --- main -------------------------------------------------------------------
+make_disks
+SELECTED=()
+if [ $# -gt 0 ]; then
+    for want in "$@"; do
+        for c in "${CASES[@]}"; do
+            [ "$(trim "${c%%|*}")" = "$want" ] && SELECTED+=("$c")
+        done
+    done
+    [ ${#SELECTED[@]} -eq 0 ] && { echo "error: no such case(s): $*" >&2; exit 2; }
+else
+    SELECTED=("${CASES[@]}")
+fi
+
+echo "==> Booting ${#SELECTED[@]} machine(s), $JOBS at a time$([ ${#ACCEL[@]} -eq 0 ] && echo ' (no KVM: slow)')"
+RESULTS="$OUT/results.txt"
+: > "$RESULTS"
+running=0
+for c in "${SELECTED[@]}"; do
+    run_case "$c" | tee -a "$RESULTS" &
+    running=$((running + 1))
+    if [ "$running" -ge "$JOBS" ]; then
+        wait -n
+        running=$((running - 1))
+    fi
+done
+wait
+
+failed=$(grep -c "^FAIL" "$RESULTS")
+passed=$(grep -c "^PASS" "$RESULTS")
+echo
+if [ "$failed" -eq 0 ]; then
+    echo "==> ALL ${passed} MACHINES PASSED (logs in $OUT/)"
+    exit 0
+fi
+echo "==> ${failed} of $((passed + failed)) MACHINES FAILED (logs in $OUT/)"
+exit 1

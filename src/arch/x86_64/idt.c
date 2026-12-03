@@ -20,6 +20,8 @@
 #include "proc/process.h"
 #include "lib/kprintf.h"
 #include "lib/panic.h"
+#include "lib/elf_symbols.h"
+#include "lib/crash_report.h"
 
 /*
  * One IDT entry is 16 bytes. The handler address is split into three parts
@@ -196,42 +198,118 @@ static void dispatch_shared(int irq)
 }
 
 /*
- * Explain a page fault's error code. Each bit answers a question:
+ * Explain a page fault. The error code's bits answer questions:
  *   bit 0: was the page present?    (0 = page not mapped at all)
  *   bit 1: was it a write?          (0 = read)
  *   bit 2: from user mode?          (0 = kernel)
+ *   bit 3: a reserved bit set in a page table entry (corrupted tables)
  *   bit 4: an instruction fetch?    (= tried to EXECUTE non-executable memory)
+ *   bit 5: protection keys          (we don't use them)
+ * CR2 holds the address it tried to use; we also say what lives there.
  */
 static void explain_page_fault(uint64_t error_code)
 {
-    kprintf_unlocked("  cause: %s %s %s of address %p\n",
+    uint64_t address = read_cr2();
+    char region[128];
+    crash_describe_address(address, region, sizeof region);
+    kprintf_unlocked("  cause: %s %s of %p (%s)\n",
                      (error_code & 0x4) ? "user-mode" : "kernel",
                      (error_code & 0x10) ? "instruction fetch"
                          : (error_code & 0x2) ? "write" : "read",
-                     (error_code & 0x1) ? "(page protection violation)"
-                                        : "(page not mapped)",
-                     (void *)read_cr2());
+                     (void *)address,
+                     (error_code & 0x1) ? "page protection violation" : "page not mapped");
+    kprintf_unlocked("  that address is %s\n", region);
+    if (error_code & 0x8)
+        kprintf_unlocked("  >>> a page table entry has RESERVED bits set: the page tables\n"
+                         "  >>> themselves are corrupted.\n");
+    /* The kernel touching user memory directly (not through uaccess.c's
+     * checked copies) is stopped by SMAP; running user code, by SMEP. */
+    if (!(error_code & 0x4) && address < USER_SPACE_END && address >= PAGE_SIZE &&
+        (error_code & 0x1))
+        kprintf_unlocked("  >>> the kernel used a user address directly: %s\n",
+                         (error_code & 0x10) ? "SMEP forbids running user code"
+                                             : "use copy_from_user/copy_to_user (SMAP)");
+    if ((error_code & 0x10) && !(error_code & 0x4) && address >= USER_SPACE_END)
+        kprintf_unlocked("  >>> jumped to non-executable memory: a bad function pointer\n"
+                         "  >>> or a smashed return address?\n");
 }
 
-/* A CPU exception: print a full report and stop. */
+/*
+ * The error code of a general protection fault, invalid TSS, segment not
+ * present or stack fault: 0, or the SELECTOR that caused it:
+ *   bit 0: external event   bits 1-2: table (0 GDT, 1 IDT, 2 LDT, 3 IDT)
+ *   bits 3-15: index in that table
+ */
+static void explain_selector_error(uint64_t error_code)
+{
+    if (error_code == 0) {
+        kprintf_unlocked("  cause: no segment involved - e.g. a non-canonical address,\n"
+                         "  a privileged instruction, or a bad bit in a control register\n");
+        return;
+    }
+    static const char *const tables[] = { "GDT", "IDT", "LDT", "IDT" };
+    unsigned table = (unsigned)(error_code >> 1) & 3;
+    unsigned index = (unsigned)(error_code >> 3) & 0x1FFF;
+    kprintf_unlocked("  cause: selector 0x%lx = %s entry %u%s", error_code, tables[table], index,
+                     (error_code & 1) ? ", during an external event" : "");
+    if (table == 1 || table == 3)
+        kprintf_unlocked(" (interrupt vector %u)", index);
+    kprintf_unlocked("\n");
+}
+
+/* The bytes of the instruction at `rip` (read safely): with these, an
+ * "invalid opcode" can be looked up in the CPU manual. */
+static void print_code_bytes(uint64_t rip)
+{
+    kprintf_unlocked("  code at RIP:");
+    for (int i = 0; i < 2; i++) {
+        uint64_t word;
+        if (probe_read_u64((const void *)(rip + (uint64_t)i * 8), &word) != 0) {
+            kprintf_unlocked(" (unreadable)");
+            break;
+        }
+        for (int b = 0; b < 8; b++)
+            kprintf_unlocked(" %02lx", (word >> (b * 8)) & 0xFF);
+    }
+    kprintf_unlocked("\n");
+}
+
+/* A CPU exception in the kernel: print a full report and stop. */
 __attribute__((noreturn)) static void handle_exception(struct interrupt_frame *f)
 {
     if (!panic_begin())
         cpu_halt_forever();
 
     uint64_t n = f->vector;
-    kprintf_unlocked("\n*** CPU EXCEPTION %lu: %s ***\n", n, exception_name(n));
+    char where[96];
+    elf_symbol_format(NULL, 0, f->rip, where, sizeof where);
+    kprintf_unlocked("\n%s CPU EXCEPTION %lu: %s\n", CRASH_REPORT_MARKER, n, exception_name(n));
+    kprintf_unlocked("  at %p in %s\n", (void *)f->rip, where);
     kprintf_unlocked("  in thread '%s'%s\n", thread_current_name(),
                      in_interrupt() ? ", inside an interrupt handler" : "");
 
-    if (n == EXCEPTION_PAGE_FAULT)
+    switch (n) {
+    case EXCEPTION_PAGE_FAULT:
         explain_page_fault(f->error_code);
-    if (n == EXCEPTION_DOUBLE_FAULT)
+        break;
+    case EXCEPTION_GENERAL_PROTECTION:
+    case 10:    /* invalid TSS          */
+    case 11:    /* segment not present  */
+    case 12:    /* stack-segment fault  */
+        explain_selector_error(f->error_code);
+        break;
+    case EXCEPTION_DOUBLE_FAULT:
         kprintf_unlocked("  (often caused by a stack overflow or a corrupted stack pointer)\n");
+        break;
+    default:
+        break;
+    }
     if ((n == EXCEPTION_PAGE_FAULT || n == EXCEPTION_DOUBLE_FAULT) &&
         vmm_is_guard_page(read_cr2()))
         kprintf_unlocked("  >>> %p is a GUARD PAGE: a kernel stack overflowed, or code\n"
                          "  >>> ran past the end of a memory block.\n", (void *)read_cr2());
+    if (n == 6)     /* invalid opcode: show what the CPU refused */
+        print_code_bytes(f->rip);
 
     kprintf_unlocked("  RIP=%016lx  RSP=%016lx  RFLAGS=%016lx\n", f->rip, f->rsp, f->rflags);
     kprintf_unlocked("  RAX=%016lx  RBX=%016lx  RCX=%016lx\n", f->rax, f->rbx, f->rcx);
@@ -239,10 +317,10 @@ __attribute__((noreturn)) static void handle_exception(struct interrupt_frame *f
     kprintf_unlocked("  RBP=%016lx  R8 =%016lx  R9 =%016lx\n", f->rbp, f->r8, f->r9);
     kprintf_unlocked("  R10=%016lx  R11=%016lx  R12=%016lx\n", f->r10, f->r11, f->r12);
     kprintf_unlocked("  R13=%016lx  R14=%016lx  R15=%016lx\n", f->r13, f->r14, f->r15);
-    kprintf_unlocked("  CS=%lx  SS=%lx  error code=%lx\n\n", f->cs, f->ss, f->error_code);
+    kprintf_unlocked("  CR2=%016lx  CR3=%016lx  CS=%lx SS=%lx error code=%lx\n\n",
+                     read_cr2(), read_cr3(), f->cs, f->ss, f->error_code);
 
-    /* The faulting instruction itself, then the functions that called it. */
-    kprintf_unlocked("Faulting instruction: %p\n", (void *)f->rip);
+    /* The functions that led to the faulting instruction. */
     stacktrace_print(f->rbp);
 
     panic_finish();

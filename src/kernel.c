@@ -27,7 +27,7 @@
  *   reclaim the bootloader's memory, kernel heap, scheduler (from here on
  *   we are thread "main"), PIC, timer, real-time clock, user mode,
  *   interrupts on, keyboard and mouse, ACPI, PCI, disks, files, then the
- *   shell (or, in test mode, the kernel tests)
+ *   session: the desktop or the shell (or, in test mode, the kernel tests)
  *
  * THE BOOT LOG
  * Every step reports what it found through klog (lib/klog.h): a line with
@@ -68,7 +68,8 @@
 #include "mm/pmm.h"
 #include "mm/vmm.h"
 #include "mm/kheap.h"
-#include "shell/shell.h"
+#include "session/session.h"
+#include "lib/elf_symbols.h"
 #include "sched/thread.h"
 #include "drivers/rtc.h"
 #include "arch/x86_64/user_mode.h"
@@ -143,28 +144,11 @@ void print_memory_map(void)
 
     struct pmm_stats p;
     pmm_get_stats(&p);
-    uint64_t used = p.total_pages - p.free_pages;
-    kprintf("\nPhysical memory (RAM):\n");
-    kprintf("  managed: %lu pages (%lu MiB) in %lu region(s)\n",
-            p.total_pages, p.total_pages * PAGE_SIZE / (1024 * 1024), p.region_count);
-    kprintf("  free:    %lu pages (%lu MiB)\n",
-            p.free_pages, p.free_pages * PAGE_SIZE / (1024 * 1024));
-    kprintf("  in use:  %lu pages (%lu KiB)\n", used, used * PAGE_SIZE / 1024);
     if (p.lost_pages > 0)
         kprintf("  WARNING: %lu usable pages ignored (too many regions)\n", p.lost_pages);
-
     struct vmm_stats v;
     vmm_get_stats(&v);
-    kprintf("\nKernel virtual memory:\n");
-    kprintf("  allocations: %lu, using %lu of %lu pages (incl. guard pages)\n",
-            v.kva_allocations, v.kva_used_pages, v.kva_total_pages);
     kprintf("  no-execute protection: %s\n", v.nx_supported ? "on" : "NOT SUPPORTED by this CPU");
-
-    struct kheap_stats h;
-    kheap_get_stats(&h);
-    kprintf("\nKernel heap (kmalloc):\n");
-    kprintf("  %lu live allocations, %lu bytes\n", h.live_allocations, h.live_bytes);
-    kprintf("  %lu slab pages, %lu large-block pages\n", h.slab_pages, h.large_pages);
 }
 
 /* --------------------------------------------------------------------------
@@ -437,6 +421,15 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     klog_ok("Kernel stack: %d KiB, with a guard page below it",
             BOOT_STACK_PAGES * (int)PAGE_SIZE / 1024);
 
+    /* Function names for crash reports come from kernel.elf's symbol
+     * table, which the bootloader handed us (lib/elf_symbols.h). Keep a
+     * copy NOW: the next step gives the bootloader's memory away. */
+    size_t symbols = elf_symbols_keep_kernel();
+    if (symbols > 0)
+        klog_ok("Kernel symbols: %lu functions, so crash reports show names", symbols);
+    else
+        klog_warn("Kernel symbols: not available; crash reports show bare addresses");
+
     /* Nothing uses the bootloader's memory any more: the boot info was
      * copied, the page tables and stack are ours. Give it back. */
     STEP(24, "Reclaiming the bootloader's memory");
@@ -455,11 +448,11 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     klog_detail("Small objects share pages (slabs); big ones get whole pages");
 
     /* From here on, this code is thread 1 ("main"); later it becomes the
-     * shell. Nothing switches threads until the timer starts ticking. */
+     * session. Nothing switches threads until the timer starts ticking. */
     STEP(32, "Starting the scheduler");
     sched_init(boot_stack, BOOT_STACK_PAGES);
     klog_ok("Scheduler: threads take turns every %d ms", SCHED_SLICE_MS);
-    klog_detail("This code is now thread 1, \"main\"; it becomes the shell");
+    klog_detail("This code is now thread 1, \"main\"; it becomes the session");
 
     /* Interrupt controller, then the devices that use interrupts. */
     STEP(36, "Starting the interrupt controller and the timer");
@@ -550,8 +543,9 @@ __attribute__((noreturn)) static void kmain_phase2(void)
         cpu_halt_forever();
     }
 
-    /* Normal mode: hand over to the command line. It never returns. */
-    shell_run();
+    /* Normal mode: the desktop, or the console (session/session.h has the
+     * rules). It never returns. */
+    session_start();
 }
 
 /* --------------------------------------------------------------------------
@@ -579,8 +573,14 @@ void kmain(void)
         have_screen = screen_init(phys_to_virt(boot->framebuffer_physical),
                                   boot->framebuffer_width, boot->framebuffer_height,
                                   boot->framebuffer_pitch);
-    if (!have_screen)
-        serial_write("[early boot] no usable 32-bit framebuffer; serial console only\n");
+    if (boot->framebuffer_present && !have_screen)
+        boot_info_set_screen_problem("the screen driver refused the graphics mode "
+                                     "(too small for the text console?)");
+    if (!have_screen) {
+        serial_write("[early boot] no usable screen: ");
+        serial_write(boot->framebuffer_problem);
+        serial_write("; serial console only\n");
+    }
 
     /* From here on kprintf, klog (and panic) work. The boot screen takes
      * over the display; every step below reports through klog. */
@@ -589,6 +589,9 @@ void kmain(void)
     log_bootloader();
     if (have_screen)
         log_screen();
+    else
+        klog_warn("Display: none usable - %s. Messages go to the serial port only",
+                  boot->framebuffer_problem);
 
     STEP(5, "Identifying the processor");
     cpu_info_collect();

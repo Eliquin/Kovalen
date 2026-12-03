@@ -148,6 +148,17 @@ char *strchr(const char *s, int c)
     }
 }
 
+/* The first place `needle` occurs in `haystack`, or NULL. An empty needle
+ * is found at the start. Simple O(n*m): our strings are short. */
+char *strstr(const char *haystack, const char *needle)
+{
+    size_t n = strlen(needle);
+    for (; *haystack != '\0'; haystack++)
+        if (strncmp(haystack, needle, n) == 0)
+            return (char *)haystack;
+    return n == 0 ? (char *)haystack : NULL;
+}
+
 char *strrchr(const char *s, int c)
 {
     const char *found = NULL;

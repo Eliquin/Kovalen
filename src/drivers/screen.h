@@ -99,6 +99,8 @@ bool   screen_attach_back_buffer(void *memory, size_t size);
 bool screen_console_detach(void);
 void screen_console_attach(void);
 bool screen_console_detached(void);
+/* True if the console can be detached at all (a screen and a back buffer). */
+bool screen_can_detach(void);
 /* The real framebuffer's row y (NULL if out of range): for the program
  * that owns the screen. Pixels are 0x00RRGGBB, 4 bytes each. */
 uint32_t *screen_framebuffer_row(uint64_t y);

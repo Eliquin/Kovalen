@@ -32,7 +32,8 @@ __attribute__((noreturn)) void panic(const char *format, ...) KPRINTF_FORMAT(1, 
  *   panic_begin()  - claim the "panicking" state, stop interrupts; returns
  *                    false if we were ALREADY panicking (a crash inside the
  *                    crash handler) - then the caller should just halt.
- *   panic_finish() - final message, notify the test runner, halt forever.
+ *   panic_finish() - the shared context (lib/crash_report.h), the final
+ *                    message, notify the test runner, halt forever.
  */
 bool panic_begin(void);
 __attribute__((noreturn)) void panic_finish(void);

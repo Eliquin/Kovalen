@@ -267,10 +267,19 @@ void klog(enum klog_level level, const char *format, ...)
 
     remember(level, text);
 
-    char screen[SCREEN_MAX], serial[MESSAGE_MAX + 24];
+    /*
+     * The serial copy gets the time since boot in front, "[   1.234] ":
+     * the serial log is what you read when something went wrong, and
+     * there the WHEN matters (which step hung, how long it took). The
+     * screen copy stays clean; `log` shows the times on demand.
+     */
+    char screen[SCREEN_MAX], serial[MESSAGE_MAX + 40];
     size_t screen_length = klog_render(level, text, wrap_width(), true,
                                        screen, sizeof screen - 1);
-    size_t serial_length = klog_render(level, text, 0, false, serial, sizeof serial - 1);
+    uint64_t now = timer_uptime_ms();
+    size_t stamp = ksnprintf(serial, sizeof serial, "[%4lu.%03lu] ", now / 1000, now % 1000);
+    size_t serial_length = stamp +
+        klog_render(level, text, 0, false, serial + stamp, sizeof serial - stamp - 1);
     screen[screen_length++] = '\n';
     serial[serial_length++] = '\n';
     console_write_line(screen, screen_length, serial, serial_length);
@@ -354,4 +363,32 @@ void klog_print_history(bool problems_only)
         kprintf("(%lu boot message(s) did not fit in the history)\n", lost);
     if (problems_only && shown == 0)
         kprintf("No warnings or failures since the computer started.\n");
+}
+
+void klog_print_recent(unsigned count)
+{
+    /*
+     * For crash reports: NO lock (the crash may have happened inside
+     * klog, holding it), no allocation, the unlocked print. An entry being
+     * written at the moment of the crash may show half-updated text -
+     * still the best evidence there is.
+     */
+    size_t boot = history_boot_count, runtime = history_runtime_count;
+    size_t next = history_runtime_next;
+    if (boot > HISTORY_SLOTS || runtime > HISTORY_SLOTS - boot)
+        return;                         /* the counters themselves are damaged */
+    size_t slots = HISTORY_SLOTS - boot;
+    size_t total = boot + runtime;
+    size_t first = total > count ? total - count : 0;
+    for (size_t i = first; i < total; i++) {
+        size_t index;
+        if (i < boot || runtime < slots)
+            index = i;
+        else
+            index = boot + (next + (i - boot)) % slots;
+        const struct history_entry *e = &history[index];
+        char line[MESSAGE_MAX];
+        klog_render((enum klog_level)e->level, e->text, 0, false, line, sizeof line);
+        kprintf_unlocked("  [%4lu.%03lu] %s\n", e->time_ms / 1000, e->time_ms % 1000, line);
+    }
 }

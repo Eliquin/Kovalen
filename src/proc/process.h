@@ -228,7 +228,13 @@ struct process_info {
     size_t             memory_pages;
     int                handles;
 };
+/* For crash reports: "'desktop' (process 3)" if the current thread runs a
+ * program (true), else false. Safe to call with damaged structures. */
+bool process_describe_current(char *out, size_t size);
+
 size_t process_snapshot(struct process_info *out, size_t max);
+/* How many programs are running (alive, not yet collected). */
+size_t process_count(void);
 int64_t process_pid(const struct process *p);
 
 #endif

@@ -63,6 +63,20 @@ static uint64_t  bitmap_pages;  /* pages the bitmap occupies               */
 
 static uint64_t  total_pages;   /* pages we hand out (excl. bitmap, page 0)*/
 static uint64_t  free_pages;
+/* For the statistics (`mem`, crash reports): the most pages ever in use
+ * at once since the boot, and how many requests could not be met. Both
+ * under pmm_lock. (Counted as used pages, not as a low point of
+ * free_pages: reclaiming the bootloader's memory raises the total.) */
+static uint64_t  peak_used_pages;
+static uint64_t  failed_requests;
+
+/* After free_pages went down: remember a new peak. */
+static inline void note_low_water(void)
+{
+    uint64_t used = total_pages - free_pages;
+    if (used > peak_used_pages)
+        peak_used_pages = used;
+}
 static uint64_t  lost_pages;    /* usable but ignored (too many regions)   */
 static uint64_t  waiting_pages; /* "reclaim later" pages not yet reclaimed */
 static uint64_t  search_hint;   /* word index where the next search starts */
@@ -258,6 +272,7 @@ phys_addr_t pmm_alloc_page(void)
     uint64_t flags = spin_lock_irqsave(&pmm_lock);
 
     if (free_pages == 0) {
+        failed_requests++;
         spin_unlock_irqrestore(&pmm_lock, flags);
         return PHYS_NULL;
     }
@@ -276,6 +291,7 @@ phys_addr_t pmm_alloc_page(void)
 
             bitmap[word] |= 1ull << bit;
             free_pages--;
+            note_low_water();
             search_hint = word;
             spin_unlock_irqrestore(&pmm_lock, flags);
             return page * PAGE_SIZE;
@@ -308,6 +324,7 @@ phys_addr_t pmm_alloc_pages(size_t count)
     uint64_t flags = spin_lock_irqsave(&pmm_lock);
 
     if (count > free_pages) {
+        failed_requests++;
         spin_unlock_irqrestore(&pmm_lock, flags);
         return PHYS_NULL;
     }
@@ -336,12 +353,14 @@ phys_addr_t pmm_alloc_pages(size_t count)
         if (run_length == count) {
             mark_pages(run_start, count, true);
             free_pages -= count;
+            note_low_water();
             spin_unlock_irqrestore(&pmm_lock, flags);
             return run_start * PAGE_SIZE;
         }
     }
 
     /* Enough free pages exist, but not next to each other ("fragmented"). */
+    failed_requests++;
     spin_unlock_irqrestore(&pmm_lock, flags);
     return PHYS_NULL;
 }
@@ -437,13 +456,24 @@ void pmm_free_page(phys_addr_t page)
 
 void pmm_get_stats(struct pmm_stats *stats)
 {
-    KASSERT(initialized);
-    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    /* All zeros before pmm_init: crash reports may ask that early. */
+    if (!initialized) {
+        memset(stats, 0, sizeof *stats);
+        return;
+    }
+    /* During a panic, read without the lock: the crash may have happened
+     * while it was held, and a slightly stale number beats a hang. */
+    bool locked = !panic_in_progress();
+    uint64_t flags = locked ? spin_lock_irqsave(&pmm_lock) : 0;
     stats->total_pages = total_pages;
     stats->free_pages = free_pages;
     stats->bitmap_pages = bitmap_pages;
     stats->region_count = region_count;
     stats->lost_pages = lost_pages;
     stats->waiting_pages = waiting_pages;
-    spin_unlock_irqrestore(&pmm_lock, flags);
+    stats->peak_used_pages = peak_used_pages > total_pages - free_pages
+                             ? peak_used_pages : total_pages - free_pages;
+    stats->failed_requests = failed_requests;
+    if (locked)
+        spin_unlock_irqrestore(&pmm_lock, flags);
 }

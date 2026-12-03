@@ -29,6 +29,7 @@
 #include "shell/input_cmds.h"
 #include "shell/common.h"
 #include "proc/process.h"
+#include "mm/mem_stats.h"
 
 
 /* ---------------------------------------------------------------- commands */
@@ -119,10 +120,36 @@ static void cmd_ps(const char *args)
     kfree(procs);
 }
 
+/*
+ * `mem`: how the memory is used - RAM, the kernel heap (with its peak and
+ * its objects by size), kernel address space, and each program's share.
+ * `mem map`: the physical memory map the bootloader gave us.
+ */
 static void cmd_mem(const char *args)
 {
-    (void)args;
-    print_memory_map();
+    if (strcmp(args, "map") == 0) {
+        print_memory_map();
+        return;
+    }
+    if (*args != '\0') {
+        kprintf("Usage: mem [map]\n");
+        return;
+    }
+    mem_stats_print(kprintf, "");
+
+    enum { PROCESSES_SHOWN = 64 };
+    struct process_info *procs = kmalloc(PROCESSES_SHOWN * sizeof *procs);
+    if (procs == NULL)
+        return;
+    size_t count = process_snapshot(procs, PROCESSES_SHOWN);
+    uint64_t total_pages = 0;
+    for (size_t i = 0; i < count; i++)
+        total_pages += procs[i].memory_pages;
+    kprintf("Programs:      %lu running, %lu KiB of their own memory", count, total_pages * 4);
+    for (size_t i = 0; i < count; i++)
+        kprintf("%s %s %lu KiB", i == 0 ? ":" : ",", procs[i].name, procs[i].memory_pages * 4);
+    kprintf("\n('mem map' shows the physical memory map; 'ps' the programs in detail.)\n");
+    kfree(procs);
 }
 
 static void cmd_info(const char *args)
@@ -269,7 +296,7 @@ static const struct command commands[] = {
     { "echo",     cmd_echo,     "print text: 'echo hi', or into a file: 'echo hi > a.txt' (>> adds)" },
     { "info",     cmd_info,     "show system information" },
     { "log",      cmd_log,      "the kernel's messages since boot; 'log problems': only warnings" },
-    { "mem",      cmd_mem,      "show the memory map and free RAM" },
+    { "mem",      cmd_mem,      "memory use ('mem map': the memory map)" },
     { "uptime",   cmd_uptime,   "time since boot" },
     { "date",     cmd_date,     "show the current date and time" },
     { "ps",       cmd_ps,       "list the running threads and programs" },

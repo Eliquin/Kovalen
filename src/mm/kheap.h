@@ -35,11 +35,19 @@ size_t ksize(const void *ptr);
  */
 int kheap_validate(const void *ptr);
 
+/* The small-object size classes (16 ... 1024 bytes); see kheap.c. */
+#define KHEAP_CLASS_COUNT 7
+
 struct kheap_stats {
     uint64_t live_allocations;  /* kmalloc'd and not yet freed             */
     uint64_t live_bytes;        /* their usable size (slot/block sizes)    */
     uint64_t slab_pages;        /* pages used for small objects            */
     uint64_t large_pages;       /* pages used for large blocks             */
+    uint64_t large_live;        /* large blocks in use                     */
+    uint64_t peak_bytes;        /* the most live_bytes ever, since boot    */
+    uint64_t failed_allocations;/* requests that got NULL (out of memory)  */
+    uint32_t class_size[KHEAP_CLASS_COUNT];   /* slot size of each class    */
+    uint64_t class_live[KHEAP_CLASS_COUNT];   /* objects in use, per class  */
 };
 void kheap_get_stats(struct kheap_stats *stats);
 

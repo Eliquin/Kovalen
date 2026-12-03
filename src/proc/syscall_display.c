@@ -88,9 +88,14 @@ static void release_locked(void)
 static void release(struct display_handle *handle)
 {
     mutex_lock(&display_lock);
-    if (owner == handle)
+    bool owned = owner == handle;
+    if (owned)
         release_locked();
     mutex_unlock(&display_lock);
+    /* Who has the screen is worth a log line: it is the first thing to
+     * know when "the screen froze" (and tests/hw-matrix.sh checks it). */
+    if (owned && !handle->revoked)
+        klog_info("Graphics: screen back to the console (from '%s')", handle->name);
 }
 
 /* ----------------------------------------------- the emergency exit -- */
@@ -115,9 +120,14 @@ static int revoke_thread(void *unused)
         }
         mutex_unlock(&display_lock);
         if (name[0] != '\0')
-            kprintf("\n[display] Ctrl+Alt+Backspace: screen taken back from \"%s\"\n", name);
+            klog_info("Graphics: Ctrl+Alt+Backspace took the screen back from '%s'", name);
     }
     return 0;
+}
+
+bool display_available(void)
+{
+    return ready;
 }
 
 void display_init(void)
@@ -126,6 +136,13 @@ void display_init(void)
     semaphore_init(&revoke_request, 0, "display revoke");
     if (screen_width() == 0) {
         klog_info("Graphics: no screen, graphical programs can't run");
+        return;
+    }
+    if (!screen_can_detach()) {
+        /* Lending the screen needs somewhere for the console to draw in
+         * the meantime (the back buffer, allocated earlier in the boot). */
+        klog_warn("Graphics: no memory for the console's back buffer; "
+                  "graphical programs can't run");
         return;
     }
     struct thread *t = thread_create("display", revoke_thread, NULL);
@@ -233,6 +250,8 @@ DISPLAY_SYSCALL(sys_display_open)
         }
     }
     mutex_unlock(&display_lock);
+    if (result >= 0)
+        klog_info("Graphics: screen lent to '%s' (process %ld)", self->name, self->pid);
 
     /* The info last: if this copy fails, the program has the display but
      * not its size - it can still ask with SYS_DISPLAY_INFO. */

@@ -507,6 +507,11 @@ bool screen_console_detached(void)
     return detached;
 }
 
+bool screen_can_detach(void)
+{
+    return fb != NULL && back != NULL;
+}
+
 uint32_t *screen_framebuffer_row(uint64_t y)
 {
     if (fb == NULL || y >= fb_height)

@@ -11,6 +11,7 @@
 #include "test/ktest.h"
 #include "sched/thread.h"
 #include "arch/x86_64/idt.h"
+#include "lib/crash_report.h"
 
 /* Becomes true the first time panic starts. */
 static volatile bool panicking;
@@ -43,8 +44,11 @@ bool panic_begin(void)
 
 void panic_finish(void)
 {
+    /* What led here: uptime, process, memory, the last log lines. */
+    crash_report_context();
     kprintf_unlocked("\nSystem halted. Tip: on Linux/WSL, `addr2line -e build/kernel.elf ADDRESS`\n"
                      "shows the source line for an address in the stack trace.\n");
+    kprintf_unlocked("%s\n", CRASH_REPORT_END);
 
     /* When running the automated tests, a panic means the tests failed:
      * tell QEMU to exit right away instead of waiting for the timeout. */
@@ -62,7 +66,7 @@ void panic(const char *format, ...)
      * We use the UNLOCKED print: if the crash happened while someone held
      * the console lock, the normal kprintf would wait for that lock forever.
      */
-    kprintf_unlocked("\n*** KERNEL PANIC ***\n");
+    kprintf_unlocked("\n%s KERNEL PANIC\n", CRASH_REPORT_MARKER);
 
     va_list args;
     va_start(args, format);

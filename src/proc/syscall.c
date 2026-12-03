@@ -17,6 +17,9 @@
 #include "abi/syscall.h"
 #include "arch/x86_64/idt.h"
 #include "proc/process.h"
+#include "mm/memory.h"
+#include "lib/klog.h"
+#include "mm/mem_stats.h"
 #include "proc/uaccess.h"
 #include "proc/object.h"
 #include "proc/shm.h"
@@ -125,6 +128,29 @@ static int64_t sys_time(uint64_t out, uint64_t a2, uint64_t a3, uint64_t a4, uin
     if (!time_now(&now))
         return -EIO;
     return copy_to_user((void *)out, &now, sizeof now);
+}
+
+static int64_t sys_system_info(uint64_t out, uint64_t a2, uint64_t a3, uint64_t a4,
+                               uint64_t a5)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    struct mem_summary m;
+    mem_stats_summary(&m);
+    struct klog_counts counts;
+    klog_get_counts(&counts);
+    struct system_info info = {
+        .uptime_ms = timer_uptime_ms(),
+        .ram_total = m.ram_total,
+        .ram_free = m.ram_free,
+        .ram_peak_used = m.ram_peak_used,
+        .kernel_heap = m.heap_live,
+        .kernel_heap_peak = m.heap_peak,
+        .own_memory = process_current()->private_pages * PAGE_SIZE,
+        .processes = (uint32_t)process_count(),
+        .log_warnings = (uint32_t)counts.warn,
+        .log_failures = (uint32_t)counts.fail,
+    };
+    return copy_to_user((void *)out, &info, sizeof info);
 }
 
 static int64_t sys_getpid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
@@ -491,6 +517,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_DISPLAY_PRESENT] = sys_display_present,
     [SYS_HANDLE_WAIT]     = sys_handle_wait,
     [SYS_POWER]           = sys_power,
+    [SYS_SYSTEM_INFO]     = sys_system_info,
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

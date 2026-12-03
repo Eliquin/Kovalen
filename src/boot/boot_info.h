@@ -73,6 +73,12 @@ struct boot_info {
     uint64_t kernel_physical_base;
     uint64_t kernel_virtual_base;
 
+    /* The kernel's ELF file (with its symbol table); size 0 if not given.
+     * CAREFUL: it is in bootloader-reclaimable memory, valid only until
+     * pmm_reclaim() - lib/elf_symbols.c copies what it needs before. */
+    uint64_t kernel_file_physical;
+    uint64_t kernel_file_size;
+
     /* The memory map. */
     struct boot_memory_region memory[BOOT_MAX_MEMORY_REGIONS];
     size_t   memory_count;
@@ -84,6 +90,8 @@ struct boot_info {
     uint64_t framebuffer_width;     /* pixels                  */
     uint64_t framebuffer_height;    /* pixels                  */
     uint64_t framebuffer_pitch;     /* bytes per row           */
+    /* If there is no usable screen: why, in words (for the log). */
+    char     framebuffer_problem[128];
 
     /* The text after "cmdline:" in limine.conf. */
     char cmdline[BOOT_CMDLINE_MAX];
@@ -114,6 +122,10 @@ const char *boot_info_collect(void);
 
 /* The copied information. Valid after boot_info_collect(). */
 const struct boot_info *boot_info(void);
+
+/* The screen turned out unusable after all (screen_init refused it):
+ * record why, and that there is none. */
+void boot_info_set_screen_problem(const char *problem);
 
 /* Is `word` one of the space-separated words on the kernel command line? */
 bool boot_cmdline_has(const char *word);

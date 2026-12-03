@@ -62,6 +62,10 @@ void klog_boot_finished(void);
  * warnings and failures, each with the details that followed it. */
 void klog_print_history(bool problems_only);
 
+/* The last `count` messages, with their times, printed with no locks
+ * taken: for crash reports (lib/crash_report.c). */
+void klog_print_recent(unsigned count);
+
 /*
  * Format one message as it appears on screen, word-wrapped to `width`
  * characters (0 = no wrapping). Returns the length; `out` is always

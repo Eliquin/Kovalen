@@ -23,7 +23,8 @@ understand all of it.
   progress bar. `log` shows the messages again later; `log problems` only
   the warnings
 - Draws text on the screen pixel by pixel (its own font renderer)
-- Logs everything to the serial port (great for debugging)
+- Logs everything to the serial port, each line with the time since boot
+  (`[   1.234] [  OK  ] ...`) - great for debugging
 - Sets up the CPU's GDT, TSS (with emergency stacks) and IDT
 - Physical memory manager: tracks every 4 KiB page of RAM, catches double frees
 - Virtual memory: its own page tables; code is read-only, data can't be
@@ -31,8 +32,17 @@ understand all of it.
   memory is reclaimed after boot
 - Kernel heap: `kmalloc`/`kfree` with size-class slabs, poisoning of freed
   memory and detection of invalid or double frees
-- Crash reports: every CPU exception or failed check prints the registers
-  and a **stack trace** instead of silently resetting
+- **Crash reports**: every CPU exception or failed check prints a report
+  instead of silently resetting - the registers, a **stack trace with
+  function names** (read from kernel.elf's own symbol table), what the
+  faulting address is ("a NULL pointer", "a GUARD PAGE", "user memory",
+  "not a valid address"...), the decoded error code, then the uptime, the
+  process, the memory statistics and the last kernel messages. It always
+  reaches the screen (taken back from the desktop by force) and the
+  serial port, between fixed markers so tools can cut it out
+- Memory statistics (`mem`): RAM in use and its peak, the kernel heap by
+  size class with its peak and failed allocations, kernel address space,
+  and each program's memory (also in `ps`, and in the desktop's About box)
 - Multitasking: kernel threads with guard-paged stacks, a preemptive
   round-robin scheduler (10 ms slices), sleeping, wait queues, mutexes
   and semaphores; the CPU halts when there is nothing to do
@@ -84,7 +94,8 @@ understand all of it.
   fuzz-tested). Icons and a wallpaper come along in `/res`.
   The console keeps running out of sight and comes back when the program
   ends - or when you press Ctrl+Alt+Backspace
-- **A desktop**, in the style of Windows 7 (type `desktop`): a dark glass
+- **A desktop**, in the style of Windows 7, **started automatically** at
+  the end of the boot (the console is the fallback - see below): a dark glass
   taskbar with a round Start button, program buttons (pinned and running,
   grouped per program) with **live thumbnails**, a two-line clock with a
   calendar, and "Show desktop" in the corner; a two-column **Start menu**
@@ -103,8 +114,18 @@ understand all of it.
   is cut off, a crashed program's windows just go away (with a "has
   stopped working" message), a hung one gets "(Not Responding)" and can be
   ended with a second click on X. And if the desktop itself crashes, the
-  `desktop` command starts it again; its programs are told and close
-- An automated in-kernel test suite (`make test`)
+  kernel starts it again; its programs are told and close
+- **A clear line between the console and the desktop**
+  (`src/session/session.h`): the kernel decides once, at the end of the
+  boot, and logs why - the desktop, or the text console with the shell
+  when the boot menu's *console only* entry was chosen, there is no usable
+  screen, the desktop program is missing, or it crashed 3 times within a
+  minute. The desktop owns the screen and input only through system
+  calls; the console comes back when it exits, crashes, on
+  Ctrl+Alt+Backspace, and for a kernel crash report
+- An automated in-kernel test suite (`make test`), and a **hardware
+  matrix** (`make hw-matrix`) that boots the real system on 25 different
+  virtual machines and checks each ends up in the right place
 
 See [ROADMAP.md](ROADMAP.md) for where it's going: the goal is a simple
 desktop with a file manager.
@@ -211,6 +232,10 @@ Read the files in the order the computer runs them:
 | 58 | `user/programs/desktop/compose.c`, `windows.c` | Compositing from damage; window frames, dragging, snapping, focus |
 | 59 | `user/programs/desktop/taskbar.c`, `startmenu.c`, `ui.c` | A shell's look: glass, the Start menu, thumbnails, a calendar |
 | 60 | `user/programs/imgview.c`, `gfxdemo.c`, `wmtest.c` | Programs in windows; testing a server by breaking its rules |
+| 61 | `src/session/session.h`, `session.c` | **The session:** desktop or console, and who owns the screen and the keyboard |
+| 62 | `src/lib/elf_symbols.c`, `src/lib/crash_report.c`, `src/arch/x86_64/idt.c` | Crash reports that explain themselves: function names, addresses in words |
+| 63 | `src/mm/mem_stats.c`, `src/lib/klog.c` | Memory statistics and peaks; a log with time stamps that survives a crash |
+| 64 | `tests/hw-matrix.sh` | Testing the whole boot on many machines, and the missing-device paths |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -232,7 +257,7 @@ You only need the file `learnos.iso`.
      `C:\Users\<you>\Documents\learnos-serial.txt`.
      The kernel writes its log there, so you can read it even after a crash.
 6. Finish, then **Power on**. The boot screen lists every step and what it
-   found. If everything is `[  OK  ]` the shell starts after a moment; if a
+   found. If everything is `[  OK  ]` the desktop starts after a moment; if a
    step reports a problem the screen stays up (up to 15 seconds, any key
    continues) so you can read it. `log` shows all the messages again,
    `log problems` only the warnings. (To skip the pause, add
@@ -253,7 +278,7 @@ In the shell, **Up/Down** bring back earlier commands, **Left/Right**,
 program running in the foreground. If a program that took over the keyboard
 ever hangs, **Ctrl+Alt+Backspace** takes the keyboard back (then Ctrl+C).
 
-**The desktop.** Type `desktop`. Double-click an icon or use the Start
+**The desktop** starts by itself after the boot. Double-click an icon or use the Start
 button (or the Windows key) to start the Image Viewer or the Graphics
 Demo; in the Start menu just type to search. Windows move by their title
 bar and resize from any edge; drag one to the top of the screen to
@@ -261,7 +286,14 @@ maximize it, to the left or right edge to fill that half. Alt+Tab
 switches, Win+D shows the desktop, Win+R opens Run (try `imgview /res`).
 Rest the pointer on a taskbar button to see its windows. **Start → Shut
 down** saves the disks and powers off; the arrow next to it has Restart
-and Exit to console (Ctrl+Alt+Backspace also returns to the console).
+and Exit to console (Ctrl+Alt+Backspace also returns to the console);
+at the console, `desktop` starts it again.
+
+**The console instead.** The boot menu (3 seconds) has a second entry,
+*LearnOS (console only)*: the same system, but it stays at the text
+console with the shell. LearnOS also falls back to the console by itself
+when the desktop can't run - no usable screen, or a desktop that keeps
+crashing - and says why (`log` shows the `Session:` lines).
 Programs like `imgview` and `gfxdemo` also work without the desktop
 (`run imgview /res/wallpaper.bmp`): then they use the whole screen.
 
@@ -336,6 +368,24 @@ file and line). It needs QEMU installed. Add `TEST_UEFI=1` to test with UEFI
 firmware (needs the `ovmf` package), or `TEST_CPU=max` to test on a CPU
 model with SMEP/SMAP (when KVM isn't available).
 
+**The hardware matrix** tests the whole boot, not the parts:
+
+```bash
+make hw-matrix
+```
+
+It boots the normal system (no test mode) on 25 virtual machines - 64 MB
+and 4 GB of RAM, BIOS and UEFI, 4 CPUs, old and new CPU models, no ACPI,
+no HPET, no PS/2 controller, no screen, VMware's and other graphics cards,
+a Full HD screen, another chipset (q35), no disk, an empty disk, a disk of
+random bytes, a GPT disk, a broken partition table, the *console only*
+menu entry, a boot disk without the desktop - and checks from each
+serial log that the boot finished without a crash report and the session
+ended where it should: the desktop holding the screen (and still running
+a few seconds later), or the console for the expected reason. The logs
+stay in `build/hw-matrix/`; `tests/hw-matrix.sh no-acpi q35` runs just
+those machines.
+
 Many tests start real programs from `user/programs/`; `syscalltest`,
 `memtest`, `ipctest` and `fputest` test the kernel from the inside, from user
 mode, and report through their exit code.
@@ -368,9 +418,33 @@ It is found and run automatically.
 
 ## When it crashes
 
-A kernel bug stops the system with a report: the error, the CPU registers
-and a stack trace (a list of addresses). To turn an address into a file and
-line number, run this in WSL:
+A kernel bug stops the system with a report, on the screen (even if the
+desktop had it) and on the serial port:
+
+```
+*** KERNEL CRASH *** CPU EXCEPTION 14: Page fault
+  at 0xffffffff800177a4 in cmd_crash+0x64
+  in thread 'main'
+  cause: kernel read of 0x10 (page not mapped)
+  that address is a NULL pointer (+0x10): a missing check for NULL
+  RIP=...  (all the registers, CR2, CR3, the error code)
+
+Stack trace (most recent call first):
+  #0  0xffffffff80017999  shell_run+0xe9
+  #1  0xffffffff8002fd9b  session_start+0x3b
+  ...
+--- context ---
+LearnOS 0.1-dev (stage 8), built ...; up 10.307 s
+Thread 'main' (a kernel thread)
+Physical RAM:  505 MiB managed, 500 MiB free; in use 4.1 MiB, peak 16 MiB
+Kernel heap:   ...
+Last kernel messages:
+  [   5.917] [ INFO ] Session: console (after the desktop closed by the user)
+=== END OF CRASH REPORT ===
+```
+
+The function names come with the report; for the exact source line, run
+this in WSL:
 
 ```bash
 addr2line -f -e build/kernel.elf 0xffffffff80003220
@@ -380,10 +454,12 @@ Try `crash divide`, `crash pagefault`, `crash stack`, `crash overflow`, `crash m
 the shell to see each kind of report. Use the same `build/kernel.elf` the ISO
 was built from, or the addresses won't match.
 
-A crash in a **user program** is different: the kernel prints a one-line
-report, ends that program, and carries on. Try `run crashme null`,
-`run crashme cli` or `run crashme stack`, then keep using the shell. For a
-program, use `addr2line -e build/user/bin/<program> <rip>`.
+A crash in a **user program** is different: the kernel prints a short
+report - the cause, the address in words, the function and its callers
+(`at 0x4000fd in main+0x3d`, `called from ... in _start+0x6`) - ends that
+program, logs it (`log problems`), and carries on. Try `run crashme null`,
+`run crashme cli` or `run crashme stack`, then keep using the shell. For
+the source line, use `addr2line -e build/user/bin/<program> <address>`.
 
 ## What's next
 

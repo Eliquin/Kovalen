@@ -28,6 +28,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "mm/kheap.h"
+#include "session/session.h"
 
 #define MAX_JOBS 16
 
@@ -63,8 +64,7 @@ void jobs_reap(void)
     }
 }
 
-/* Wait for a foreground program; Ctrl+C kills it. Returns its exit code. */
-static int wait_foreground(struct process *p)
+int jobs_wait_foreground(struct process *p)
 {
     uint64_t interrupts = tty_interrupt_count();
     bool killed = false;
@@ -126,61 +126,30 @@ void cmd_run(const char *args)
         jobs[slot] = p;
         kprintf("[%ld] %s started in the background\n", process_pid(p), p->name);
     } else {
-        wait_foreground(p);
+        jobs_wait_foreground(p);
     }
 }
 
 /*
- * `desktop`: start the graphical desktop (user/programs/desktop) and wait
- * for it, like `run desktop` - but if it CRASHES, start it again. The
- * window manager is an ordinary user program: a bug in it must not cost
- * the user the machine. Its programs lose their windows (they are told,
- * and close); the kernel and the files are untouched.
- *
- * A desktop that crashes again and again (3 times within a minute) is
- * broken, not unlucky: then we stop and leave the user at the console.
- * Leaving it normally (Start > Exit to console, Ctrl+Alt+Backspace, Ctrl+C
- * here) is not a crash and ends the command.
+ * `desktop`: start the graphical desktop again - the same desktop session
+ * the boot starts (session/session.c): in the foreground, restarted after
+ * a crash, given up on if it crashes again and again. When it ends, we
+ * are back here at the prompt.
  */
-#define DESKTOP_MAX_CRASHES   3
-#define DESKTOP_CRASH_WINDOW  60000     /* ms */
-
 void cmd_desktop(const char *args)
 {
     if (args != NULL && args[0] != '\0') {
         kprintf("Usage: desktop   (start the graphical desktop)\n");
         return;
     }
-    uint64_t crashes[DESKTOP_MAX_CRASHES];
-    int crash_count = 0;
-    for (;;) {
-        const char *argv[] = { "desktop" };
-        struct process *p;
-        int err = process_spawn_flags("desktop", argv, 1, NULL, shell_cwd(), SPAWN_FOREGROUND,
-                                      &p);
-        if (err < 0) {
-            kprintf("desktop: can't start it: %s\n", error_name(err));
-            return;
-        }
-        int code = wait_foreground(p);
-        if (!EXIT_IS_CRASH(code))
-            return;
-        /* Forget crashes older than the window; count this one. */
-        uint64_t now = timer_uptime_ms();
-        int kept = 0;
-        for (int i = 0; i < crash_count; i++)
-            if (now - crashes[i] < DESKTOP_CRASH_WINDOW)
-                crashes[kept++] = crashes[i];
-        crash_count = kept;
-        crashes[crash_count++] = now;
-        if (crash_count >= DESKTOP_MAX_CRASHES) {
-            kprintf("The desktop crashed %d times within a minute: not starting it again.\n"
-                    "'log problems' may say why.\n", crash_count);
-            return;
-        }
-        kprintf("The desktop crashed; starting it again...\n");
-        thread_sleep_ms(500);       /* let its programs see it go first */
+    const char *why_not = session_desktop_unavailable();
+    if (why_not != NULL) {
+        kprintf("desktop: can't start it: %s\n", why_not);
+        return;
     }
+    enum session_end end = session_run_desktop(shell_cwd());
+    if (end != SESSION_LEFT)
+        kprintf("desktop: it %s; 'log problems' may say why.\n", session_end_name(end));
 }
 
 void cmd_jobs(const char *args)

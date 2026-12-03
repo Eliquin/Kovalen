@@ -94,6 +94,9 @@ enum syscall_number {
     /* Switch the computer off or restart it, after stopping every program
      * and writing all data to the disks. Only the foreground program. */
     SYS_POWER           = 44, /* (unsigned action = POWER_*)               -> 0 (then everything stops) */
+    /* How the machine is doing: memory, uptime, programs, log problems
+     * (struct system_info below) - for the desktop's About box. */
+    SYS_SYSTEM_INFO     = 45, /* (struct system_info *out)                 -> 0 */
     SYS_COUNT
 };
 
@@ -150,6 +153,21 @@ struct handle_wait {
 /* SYS_POWER actions. */
 #define POWER_OFF           1
 #define POWER_RESTART       2
+
+/* Filled in by SYS_SYSTEM_INFO. All sizes in bytes. */
+struct system_info {
+    uint64_t uptime_ms;
+    uint64_t ram_total;         /* RAM the kernel manages                 */
+    uint64_t ram_free;
+    uint64_t ram_peak_used;     /* the most in use at once since boot     */
+    uint64_t kernel_heap;       /* the kernel's own allocations           */
+    uint64_t kernel_heap_peak;
+    uint64_t own_memory;        /* the calling program's private memory   */
+    uint32_t processes;         /* programs running                       */
+    uint32_t log_warnings;      /* kernel log problems since boot         */
+    uint32_t log_failures;
+    uint32_t reserved;          /* 0                                      */
+};
 
 /* SYS_WAIT flags. */
 #define WAIT_NO_HANG        (1u << 0)   /* don't wait: -EAGAIN if still running */

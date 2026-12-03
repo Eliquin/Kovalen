@@ -9,6 +9,10 @@
  * process_memory.c); its handle table has its own lock.
  */
 #include "proc/process.h"
+#include "proc/uaccess.h"
+#include "lib/klog.h"
+#include "lib/elf_symbols.h"
+#include "arch/x86_64/probe.h"
 #include "fs/vfs.h"
 #include "drivers/timer.h"
 #include "proc/elf.h"
@@ -426,26 +430,102 @@ void process_exit(int exit_code)
     thread_exit(exit_code);
 }
 
-/* Explain what the program did wrong, in words. */
+bool process_describe_current(char *out, size_t size)
+{
+    /* Called from crash reports: every pointer is checked, and the magic
+     * number is read with a fault-safe probe (the descriptor may be gone). */
+    struct thread *t = thread_current_checked();
+    if (t == NULL || t->process == NULL)
+        return false;
+    const struct process *p = t->process;
+    uint64_t magic;
+    if ((uint64_t)p < 0xffff800000000000ull || probe_read_u64(&p->magic, &magic) != 0 ||
+        magic != PROCESS_MAGIC)
+        return false;
+    ksnprintf(out, size, "'%.*s' (process %ld)", (int)sizeof p->name, p->name, p->pid);
+    return true;
+}
+
+/* How many of a crashed program's callers its report lists. */
+#define USER_TRACE_FRAMES 8
+
+/* "main+0x1a" for an address in the program, from its file's symbol
+ * table (the boot module it was loaded from; lib/elf_symbols.h). */
+static void user_symbol(const struct process *p, uint64_t address, char *out, size_t size)
+{
+    const void *image;
+    size_t image_size;
+    if (program_find(p->name, &image, &image_size))
+        elf_symbol_format(image, image_size, address, out, size);
+    else
+        ksnprintf(out, size, "?");
+}
+
+/*
+ * Explain what the program did wrong, in words, then end it:
+ *
+ *   [process 4 'imgview' crashed: Page fault
+ *     reading from address 0x14 (a NULL pointer (+0x14): a missing check for NULL)
+ *     at 0x401a2c in view+0x3c
+ *     called from 0x4012f0 in open_current+0x80
+ *     called from 0x401100 in main+0x50
+ *    only this program was ended]
+ *
+ * The same summary goes to the kernel log (`log problems`, and the serial
+ * port with a time stamp), so a crash is never just a message that
+ * scrolled away.
+ */
 void process_crash(const struct interrupt_frame *frame)
 {
     struct process *p = process_current();
     KASSERT(p != NULL);
 
-    kprintf("\n[process %ld '%s' crashed: %s", p->pid, p->name,
-            exception_name(frame->vector));
+    char where[96];
+    user_symbol(p, frame->rip, where, sizeof where);
+    kprintf("\n[process %ld '%s' crashed: %s", p->pid, p->name, exception_name(frame->vector));
+
+    char cause[192] = "";
     if (frame->vector == 14) {
         uint64_t address = read_cr2();
         uint64_t e = frame->error_code;
-        kprintf("\n  %s address %p (%s)",
-                (e & 0x10) ? "executing code at" : (e & 2) ? "writing to" : "reading from",
-                (void *)address,
-                address >= 0xffff800000000000ull ? "kernel memory - not allowed"
-                : address >= USER_SPACE_END ? "not a valid address at all"
-                : (e & 1) ? "not allowed there" : "nothing mapped there");
+        char region[128];
+        if (address < PAGE_SIZE)
+            ksnprintf(region, sizeof region, "a NULL pointer (+0x%lx)", address);
+        else if (address >= 0xffff800000000000ull)
+            ksnprintf(region, sizeof region, "kernel memory - not allowed");
+        else if (address >= USER_SPACE_END)
+            ksnprintf(region, sizeof region, "not a valid address at all");
+        else
+            ksnprintf(region, sizeof region, "%s",
+                      (e & 1) ? "not allowed there (read-only or not executable)"
+                              : "nothing mapped there");
+        ksnprintf(cause, sizeof cause, "%s address %p (%s)",
+                  (e & 0x10) ? "executing code at" : (e & 2) ? "writing to" : "reading from",
+                  (void *)address, region);
+        kprintf("\n  %s", cause);
     }
-    kprintf("\n  at rip=%p rsp=%p - only this program was ended]\n",
-            (void *)frame->rip, (void *)frame->rsp);
+    kprintf("\n  at %p in %s (rsp=%p)", (void *)frame->rip, where, (void *)frame->rsp);
+
+    /* Its callers: the frame-pointer chain (user programs are compiled
+     * with frame pointers, like the kernel), read with copy_from_user, so
+     * a smashed stack ends the list instead of causing a second fault. */
+    uint64_t rbp = frame->rbp;
+    for (int i = 0; i < USER_TRACE_FRAMES; i++) {
+        uint64_t pair[2];               /* saved rbp, return address */
+        if (rbp == 0 || (rbp & 7) != 0 || rbp >= USER_SPACE_END ||
+            copy_from_user(pair, (const void *)rbp, sizeof pair) != 0 || pair[1] == 0)
+            break;
+        char caller[96];
+        user_symbol(p, pair[1] - 1, caller, sizeof caller);
+        kprintf("\n  called from %p in %s", (void *)(pair[1] - 1), caller);
+        if (pair[0] <= rbp)
+            break;                      /* not going up the stack: corrupted */
+        rbp = pair[0];
+    }
+    kprintf("\n  only this program was ended]\n");
+
+    klog_warn("Program '%s' (process %ld) crashed: %s at %s%s%s", p->name, p->pid,
+              exception_name(frame->vector), where, cause[0] ? "; " : "", cause);
 
     process_exit(EXIT_CRASHED(frame->vector));
 }
@@ -460,6 +540,19 @@ void process_return_to_user_check(void)
 }
 
 /* ---------------------------------------------------------- statistics -- */
+
+size_t process_count(void)
+{
+    size_t count = 0;
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    list_for_each(node, &all_processes) {
+        const struct process *p = list_entry(node, struct process, all_node);
+        if (visible(p) && p->state == PROCESS_ALIVE)
+            count++;
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return count;
+}
 
 size_t process_snapshot(struct process_info *out, size_t max)
 {

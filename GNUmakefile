@@ -108,7 +108,7 @@ FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
 RESOURCES    := $(sort $(wildcard res/*.bmp))
 PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
 
-.PHONY: all test run clean distclean
+.PHONY: all test hw-matrix run clean distclean
 # Keep the intermediate object files (make would delete them otherwise).
 .SECONDARY:
 
@@ -195,15 +195,23 @@ $(foreach program,$(FOLDER_PROGRAMS),$(eval $(call folder_program,$(program))))
 
 # The Limine configuration with one "module_path" line per program and per
 # resource, so the bootloader loads them all (see src/proc/programs.h).
+# limine.conf may have several entries (normal, console only); every one
+# gets the full list, right after its kernel "path:" line.
 define make_conf
 	@mkdir -p build
-	@cp $(1) $(2)
+	@rm -f $(2).modules
 	@for program in $(PROGRAMS); do \
-	    echo "    module_path: boot():/boot/bin/$$program" >> $(2); \
+	    echo "    module_path: boot():/boot/bin/$$program" >> $(2).modules; \
 	done
 	@for resource in $(notdir $(RESOURCES)); do \
-	    echo "    module_path: boot():/boot/res/$$resource" >> $(2); \
+	    echo "    module_path: boot():/boot/res/$$resource" >> $(2).modules; \
 	done
+	@touch $(2).modules
+	@awk -v modules=$(2).modules \
+	    '{ print } /^[ \t]*path:[ \t]*boot\(\):\/boot\/kernel\.elf/ \
+	       { while ((getline line < modules) > 0) print line; close(modules) }' \
+	    $(1) > $(2)
+	@rm -f $(2).modules
 endef
 
 build/limine.conf: limine.conf GNUmakefile $(PROGRAM_ELFS) $(RESOURCES)
@@ -259,6 +267,33 @@ build/learnos-test.iso: build/kernel.elf build/limine-test.conf $(PROGRAM_ELFS) 
 # "isa-debug-exit" device. See tests/run-tests.sh for the details.
 test: build/learnos-test.iso
 	tests/run-tests.sh build/learnos-test.iso
+
+# --- the hardware matrix -----------------------------------------------------
+# Boots the NORMAL kernel (desktop session and all) on many virtual machines
+# - little and lots of RAM, BIOS and UEFI, no ACPI, no PS/2, no screen, odd
+# disks, ... - and checks each boots and ends up in the desktop, or in the
+# console for the right reason. See tests/hw-matrix.sh.
+# Its ISOs differ from learnos.iso only in limine.conf: no menu timeout,
+# and a choice of entry or a missing desktop program.
+build/limine-matrix.conf: build/limine.conf
+	@sed 's/^timeout:.*/timeout: 0/' $< > $@
+build/limine-matrix-console.conf: build/limine-matrix.conf
+	@{ echo "default_entry: 2"; cat $<; } > $@
+build/limine-matrix-nodesktop.conf: build/limine-matrix.conf
+	@grep -v 'boot/bin/desktop$$' $< > $@
+
+# One rule for all three, one after the other: make_iso works in the
+# shared build/iso_root folder, so two must never run at the same time.
+build/learnos-matrix.stamp: build/limine-matrix.conf build/limine-matrix-console.conf \
+                            build/limine-matrix-nodesktop.conf build/kernel.elf \
+                            $(PROGRAM_ELFS) $(RESOURCES) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-matrix.conf,build/learnos-matrix.iso)
+	$(call make_iso,build/limine-matrix-console.conf,build/learnos-matrix-console.iso)
+	$(call make_iso,build/limine-matrix-nodesktop.conf,build/learnos-matrix-nodesktop.iso)
+	@touch $@
+
+hw-matrix: build/learnos-matrix.stamp
+	tests/hw-matrix.sh
 
 # --- optional: try it in QEMU instead of VMware -----------------------------
 # -serial stdio shows the serial port output in your terminal.

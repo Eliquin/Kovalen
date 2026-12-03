@@ -23,6 +23,7 @@ int    strncmp(const char *a, const char *b, size_t n);
 size_t strlcpy(char *dest, const char *src, size_t size);
 /* First / last occurrence of character c in s (NULL if absent). */
 char  *strchr(const char *s, int c);
+char  *strstr(const char *haystack, const char *needle);
 char  *strrchr(const char *s, int c);
 
 #endif

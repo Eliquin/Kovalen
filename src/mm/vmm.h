@@ -85,6 +85,9 @@ void  vmm_unmap_physical(void *address, size_t size);
 
 /* Is `va` one of the guard pages (used to explain crashes)? */
 bool vmm_is_guard_page(uintptr_t va);
+/* Is `va` in the kernel allocation area (vmm_alloc: heap blocks, thread
+ * stacks, the back buffer)? Also for crash reports. */
+bool vmm_in_kernel_area(uintptr_t va);
 
 /*
  * Process address spaces.

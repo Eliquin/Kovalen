@@ -51,7 +51,7 @@
 #define LARGE_MAGIC  0x4C41524745424C4Bull   /* "LARGEBLK"          */
 #define POISON_BYTE  0x6B
 
-#define CLASS_COUNT     7
+#define CLASS_COUNT     KHEAP_CLASS_COUNT
 #define SMALLEST_CLASS  16
 #define LARGEST_CLASS   1024
 static const uint32_t class_sizes[CLASS_COUNT] = { 16, 32, 64, 128, 256, 512, 1024 };
@@ -95,6 +95,17 @@ static bool initialized;
 
 /* Statistics (protected by heap_lock). */
 static uint64_t live_allocations, live_bytes, slab_pages, large_pages;
+static uint64_t peak_bytes;                     /* the most live_bytes ever  */
+static uint64_t failed_allocations;             /* kmalloc returned NULL     */
+static uint64_t class_live[CLASS_COUNT];        /* live objects per class    */
+static uint64_t large_live;                     /* live large blocks         */
+
+/* After live_bytes went up (heap_lock held). */
+static inline void note_peak(void)
+{
+    if (live_bytes > peak_bytes)
+        peak_bytes = live_bytes;
+}
 
 /* ------------------------------------------------------------- helpers -- */
 
@@ -232,8 +243,12 @@ static void *alloc_large(size_t size)
         return NULL;
     size_t pages = ALIGN_UP(size + LARGE_HEADER_SIZE, PAGE_SIZE) / PAGE_SIZE;
     uint8_t *block = vmm_alloc(pages, VMM_WRITE);
-    if (block == NULL)
+    if (block == NULL) {
+        uint64_t flags = spin_lock_irqsave(&heap_lock);
+        failed_allocations++;
+        spin_unlock_irqrestore(&heap_lock, flags);
         return NULL;
+    }
 
     struct large_header *h = (struct large_header *)block;
     h->magic = LARGE_MAGIC;
@@ -244,6 +259,8 @@ static void *alloc_large(size_t size)
     live_allocations++;
     live_bytes += h->usable;
     large_pages += pages;
+    large_live++;
+    note_peak();
     spin_unlock_irqrestore(&heap_lock, flags);
     return block + LARGE_HEADER_SIZE;
 }
@@ -269,6 +286,7 @@ void *kmalloc(size_t size)
         if (s == NULL)
             s = slab_create(ci);
         if (s == NULL) {
+            failed_allocations++;
             spin_unlock_irqrestore(&heap_lock, flags);
             return NULL;
         }
@@ -291,6 +309,8 @@ void *kmalloc(size_t size)
 
     live_allocations++;
     live_bytes += s->slot_size;
+    class_live[ci]++;
+    note_peak();
     spin_unlock_irqrestore(&heap_lock, flags);
     return slot;
 }
@@ -326,6 +346,7 @@ void kfree(void *ptr)
         live_allocations--;
         live_bytes -= h->usable;
         large_pages -= pages;
+        large_live--;
         spin_unlock_irqrestore(&heap_lock, flags);
         h->magic = 0;               /* a second kfree won't recognise it */
         vmm_free(h, pages);
@@ -353,6 +374,7 @@ void kfree(void *ptr)
     s->free_count++;
     live_allocations--;
     live_bytes -= s->slot_size;
+    class_live[s->class_index]--;
 
     if (s->free_count == 1)
         list_push(c, s);            /* was full: has a free slot again */
@@ -426,10 +448,21 @@ int kheap_validate(const void *ptr)
 
 void kheap_get_stats(struct kheap_stats *stats)
 {
-    uint64_t flags = spin_lock_irqsave(&heap_lock);
+    /* During a panic, read without the lock: the crash may have happened
+     * while it was held, and a slightly stale number beats a hang. */
+    bool locked = !panic_in_progress();
+    uint64_t flags = locked ? spin_lock_irqsave(&heap_lock) : 0;
     stats->live_allocations = live_allocations;
     stats->live_bytes = live_bytes;
     stats->slab_pages = slab_pages;
     stats->large_pages = large_pages;
-    spin_unlock_irqrestore(&heap_lock, flags);
+    stats->peak_bytes = peak_bytes;
+    stats->failed_allocations = failed_allocations;
+    stats->large_live = large_live;
+    for (int i = 0; i < CLASS_COUNT; i++) {
+        stats->class_size[i] = class_sizes[i];
+        stats->class_live[i] = class_live[i];
+    }
+    if (locked)
+        spin_unlock_irqrestore(&heap_lock, flags);
 }

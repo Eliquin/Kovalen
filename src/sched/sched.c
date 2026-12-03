@@ -116,6 +116,13 @@ struct thread *thread_current(void)
     return current;
 }
 
+struct thread *thread_current_checked(void)
+{
+    if (!running || current == NULL || current->magic != THREAD_MAGIC)
+        return NULL;
+    return current;
+}
+
 const char *thread_current_name(void)
 {
     /* Used by crash reports: must work even if `current` is damaged. */

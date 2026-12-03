@@ -5,6 +5,7 @@
 #ifndef PROC_SYSCALL_DISPLAY_H
 #define PROC_SYSCALL_DISPLAY_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #define DISPLAY_SYSCALL(name) \
@@ -13,6 +14,9 @@
 /* Set up (after the scheduler and the input devices): starts the thread
  * behind Ctrl+Alt+Backspace. Without a screen, the calls give -ENODEV. */
 void display_init(void);
+
+/* True if graphical programs can have the screen (display_init worked). */
+bool display_available(void);
 
 DISPLAY_SYSCALL(sys_display_open);
 DISPLAY_SYSCALL(sys_display_info);

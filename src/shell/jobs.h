@@ -8,6 +8,12 @@ void cmd_jobs(const char *args);
 void cmd_kill(const char *args);
 void cmd_programs(const char *args);
 
+/* Wait for a program started with SPAWN_FOREGROUND, which then has the
+ * keyboard; Ctrl+C at the console kills it. Reports an unusual end,
+ * releases `p` and returns its exit code. */
+struct process;
+int jobs_wait_foreground(struct process *p);
+
 /* Report (and clean up after) background jobs that have finished. */
 void jobs_reap(void);
 

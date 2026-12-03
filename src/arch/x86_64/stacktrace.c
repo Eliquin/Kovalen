@@ -24,6 +24,7 @@
 #include "arch/x86_64/stacktrace.h"
 #include "arch/x86_64/probe.h"
 #include "lib/kprintf.h"
+#include "lib/elf_symbols.h"
 
 /* Start/end of our machine code, defined in linker.ld. */
 extern const char __kernel_text_start[];
@@ -44,13 +45,17 @@ static int is_kernel_code(uint64_t address)
            address <  (uint64_t)__kernel_text_end;
 }
 
+/* "  #3  0xffffffff80012345  vfs_open+0x45": the function's name comes
+ * from kernel.elf's symbol table (lib/elf_symbols.h). */
 static void print_frame(int number, uint64_t address, uint64_t repeats)
 {
+    char where[96];
+    elf_symbol_format(NULL, 0, address, where, sizeof where);
     if (repeats == 0)
-        kprintf_unlocked("  #%-2d %p\n", number, (void *)address);
+        kprintf_unlocked("  #%-2d %p  %s\n", number, (void *)address, where);
     else
-        kprintf_unlocked("  #%-2d %p  (repeated %lu more times: recursion?)\n",
-                         number, (void *)address, repeats);
+        kprintf_unlocked("  #%-2d %p  %s  (repeated %lu more times: recursion?)\n",
+                         number, (void *)address, where, repeats);
 }
 
 void stacktrace_print(uint64_t rbp)

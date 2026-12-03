@@ -323,6 +323,23 @@ static void test_handle_wait(void)
     EXPECT(power(3), -EINVAL);
 }
 
+/* SYS_SYSTEM_INFO: plausible numbers, and bad pointers refused. */
+static void test_system_info(void)
+{
+    struct system_info info;
+    EXPECT(system_info(&info), 0);
+    EXPECT(info.ram_total > 0, 1);
+    EXPECT(info.ram_free <= info.ram_total, 1);
+    EXPECT(info.ram_peak_used >= info.ram_total - info.ram_free, 1);
+    EXPECT(info.kernel_heap_peak >= info.kernel_heap, 1);
+    EXPECT(info.own_memory > 0, 1);             /* at least our stack */
+    EXPECT(info.processes >= 1, 1);             /* at least us */
+    EXPECT(info.uptime_ms > 0, 1);
+    EXPECT(system_info((struct system_info *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(system_info((struct system_info *)UNMAPPED), -EFAULT);
+    EXPECT(system_info((struct system_info *)0x400000), -EFAULT);   /* read-only code */
+}
+
 int main(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -332,6 +349,7 @@ int main(int argc, char **argv)
     test_handles();
     test_shared_memory();
     test_handle_wait();
+    test_system_info();
     printf("syscalltest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures;
 }

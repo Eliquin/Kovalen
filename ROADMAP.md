@@ -201,8 +201,23 @@ monolithic - see the kernel-types discussion in the project history.)
 - [x] Window manager protocol: create window, draw (shared memory, paced
       presents of dirty rectangles), input events, resize, close; a client
       library (`user/wm/`) that also runs programs full screen without it
-- [x] The window manager is restarted if it crashes (the `desktop`
-      command; its programs are told and close)
+- [x] The window manager is restarted if it crashes; its programs are
+      told and close
+- [x] **The desktop is the default**: the kernel starts it at the end of
+      the boot (`src/session/`), with a clean, documented boundary to the
+      console - the console is the fallback (boot menu "console only", no
+      usable screen, desktop missing, or crashing again and again), and
+      every decision is logged
+- [x] Observability: time-stamped serial log; crash reports with function
+      names (kernel and programs), addresses explained, decoded error
+      codes, uptime, process, memory statistics and the last log lines;
+      memory peaks and heap size classes (`mem`, `SYS_SYSTEM_INFO`, the
+      About box)
+- [x] Stability: the whole boot tested on 25 virtual machines and
+      missing-device setups (`make hw-matrix`)
+- [ ] Screens with 16 or 24 bits per pixel (some old graphics cards, e.g.
+      QEMU's Cirrus): today the kernel says why and uses the serial port
+      only. VMware's SVGA always offers 32 bits, so this is low priority
 - [x] Desktop, in the style of Windows 7: wallpaper, desktop icons, glass
       taskbar with grouped program buttons and live thumbnails, clock and
       calendar, Start menu with search, Run / About / message windows

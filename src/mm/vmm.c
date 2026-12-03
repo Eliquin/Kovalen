@@ -748,14 +748,23 @@ bool vmm_is_guard_page(uintptr_t va)
     return bit_get(kva_start, (va - KVA_BASE) / PAGE_SIZE);
 }
 
+bool vmm_in_kernel_area(uintptr_t va)
+{
+    return va >= KVA_BASE && va < KVA_BASE + KVA_SIZE;
+}
+
 void vmm_get_stats(struct vmm_stats *stats)
 {
-    uint64_t lock_flags = spin_lock_irqsave(&kva_lock);
+    /* During a panic, read without the lock: the crash may have happened
+     * while it was held, and a slightly stale number beats a hang. */
+    bool locked = !panic_in_progress();
+    uint64_t lock_flags = locked ? spin_lock_irqsave(&kva_lock) : 0;
     stats->kva_total_pages = KVA_PAGES;
     stats->kva_used_pages = kva_used_pages;
     stats->kva_allocations = kva_allocations;
     stats->nx_supported = nx_supported;
-    spin_unlock_irqrestore(&kva_lock, lock_flags);
+    if (locked)
+        spin_unlock_irqrestore(&kva_lock, lock_flags);
 }
 
 /* ---------------------------------------------------------------- init -- */
