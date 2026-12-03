@@ -11,11 +11,12 @@
 #include "mm/memory.h"
 #include "arch/x86_64/probe.h"
 #include "arch/x86_64/user_mode.h"
+#include "arch/x86_64/paging.h"
 #include "lib/errno.h"
 #include "lib/string.h"
 #include "test/ktest.h"
 
-extern const char __kernel_text_start[], __kernel_rodata_start[], __kernel_data_start[];
+extern const char __kernel_start[], __kernel_text_start[], __kernel_rodata_start[], __kernel_data_start[];
 
 /* Something writable in .data and something constant in .rodata. */
 static volatile uint64_t test_data_word = 0x1234;
@@ -221,4 +222,276 @@ KTEST(vmm_alloc_rolls_back_when_memory_runs_out)
     KCHECK_EQ(vafter.kva_used_pages, vbefore.kva_used_pages);
     KCHECK_EQ(vafter.kva_allocations, vbefore.kva_allocations);
     KCHECK(free_pages_now() + 2 >= free_before);
+}
+
+/* ---------------------------------------------------------------------
+ * The rules from the independent review: W^X, frozen kernel layout,
+ * all-or-nothing table creation, exact ownership of KVA blocks, address
+ * space lifetime, page-size boundaries.
+ * --------------------------------------------------------------------- */
+
+/* Take pages from the allocator until only `keep` are free. Returns the
+ * taken pages as a list threaded through the pages themselves. */
+static phys_addr_t drain_until(uint64_t keep)
+{
+    phys_addr_t list = PHYS_NULL;
+    while (free_pages_now() > keep) {
+        phys_addr_t page = pmm_alloc_page();
+        if (page == PHYS_NULL)
+            break;
+        *(phys_addr_t *)phys_to_virt(page) = list;
+        list = page;
+    }
+    return list;
+}
+
+static void give_back(phys_addr_t list)
+{
+    while (list != PHYS_NULL) {
+        phys_addr_t next = *(phys_addr_t *)phys_to_virt(list);
+        pmm_free_page(list);
+        list = next;
+    }
+}
+
+KTEST(vmm_refuses_writable_executable_and_unknown_flags)
+{
+    struct address_space *k = vmm_kernel_space();
+    phys_addr_t page = 0x200000;
+    /* W^X, at every entry point. */
+    KCHECK_EQ(vmm_map_page(k, TEST_LOWER_VA, page, VMM_USER | VMM_WRITE | VMM_EXEC), -EINVAL);
+    KCHECK(vmm_alloc(1, VMM_WRITE | VMM_EXEC) == NULL);
+    /* Flags nobody defined, and two cache types at once. */
+    KCHECK_EQ(vmm_map_page(k, TEST_LOWER_VA, page, VMM_USER | (1u << 12)), -EINVAL);
+    KCHECK_EQ(vmm_map_page(k, TEST_LOWER_VA, page,
+                           VMM_USER | VMM_UNCACHED | VMM_WRITE_COMBINE), -EINVAL);
+    KCHECK(vmm_alloc(1, VMM_WRITE | (1u << 30)) == NULL);
+    /* vmm_alloc owns its pages: "shared" (not ours) makes no sense there. */
+    KCHECK(vmm_alloc(1, VMM_WRITE | VMM_SHARED) == NULL);
+    /* Device memory is never executable or for user mode. */
+    KCHECK(vmm_map_physical(0xfee00000, 16, VMM_UNCACHED | VMM_EXEC) == NULL);
+    KCHECK(vmm_map_physical(0xfee00000, 16, VMM_UNCACHED | VMM_USER) == NULL);
+    /* No space at all. */
+    KCHECK_EQ(vmm_map_page(NULL, TEST_LOWER_VA, page, VMM_USER), -EINVAL);
+    KCHECK_EQ(vmm_unmap_page(NULL, TEST_LOWER_VA, NULL), -EINVAL);
+    KCHECK(!vmm_query(NULL, TEST_LOWER_VA, NULL, NULL));
+    vmm_space_destroy(NULL);                    /* allowed: does nothing */
+    /* Nothing above created a mapping. */
+    KCHECK(!vmm_query(k, TEST_LOWER_VA, NULL, NULL));
+}
+
+KTEST(vmm_kernel_layout_is_frozen_after_boot)
+{
+    struct address_space *k = vmm_kernel_space();
+    uintptr_t text = (uintptr_t)__kernel_text_start;
+    uintptr_t direct = (uintptr_t)phys_to_virt(0x100000);
+
+    /* The kernel's code and the direct map can't be unmapped... */
+    KCHECK_EQ(vmm_unmap_page(k, text, NULL), -EPERM);
+    KCHECK_EQ(vmm_unmap_page(k, ALIGN_DOWN(direct, PAGE_SIZE), NULL), -EPERM);
+    /* ...nor can anything new appear next to them. */
+    KCHECK_EQ(vmm_map_page(k, ALIGN_DOWN((uintptr_t)__kernel_start, PAGE_SIZE) - PAGE_SIZE,
+                           0x200000, 0), -EPERM);
+    /* And it is all still there. */
+    phys_addr_t pa;
+    unsigned flags;
+    KCHECK(vmm_query(k, text, &pa, &flags));
+    KCHECK(flags & VMM_EXEC);
+    KCHECK(!(flags & VMM_WRITE));
+    KCHECK(vmm_query(k, direct, &pa, &flags));
+    KCHECK_EQ(pa, 0x100000);
+
+    /* A process's space reaches the same (shared) kernel tables, under
+     * the kernel's rules. */
+    struct address_space *space = vmm_space_create();
+    KCHECK(space != NULL);
+    KCHECK_EQ(vmm_unmap_page(space, text, NULL), -EPERM);
+    KCHECK(vmm_query(space, direct, &pa, NULL));
+    KCHECK_EQ(pa, 0x100000);
+    vmm_space_destroy(space);
+}
+
+KTEST(vmm_mapping_out_of_memory_leaves_no_tables_behind)
+{
+    /* TEST_LOWER_VA's top-level slot is empty in the kernel space, so a
+     * mapping there needs THREE new tables. With 0, 1 or 2 free pages it
+     * must fail - and give back the tables it did manage to create. */
+    struct address_space *k = vmm_kernel_space();
+    KCHECK(!vmm_query(k, TEST_LOWER_VA, NULL, NULL));
+    int exercised = 0;          /* rounds where the drain hit its target */
+    for (uint64_t keep = 0; keep <= 3; keep++) {
+        phys_addr_t taken = drain_until(keep);
+        uint64_t before = free_pages_now();
+        int err = vmm_map_page(k, TEST_LOWER_VA, 0x200000, VMM_USER);
+        uint64_t after_map = free_pages_now();
+        int unmapped = err == 0 ? vmm_unmap_page(k, TEST_LOWER_VA, NULL) : -ENOENT;
+        uint64_t after_unmap = free_pages_now();
+        give_back(taken);
+
+        if (before == keep)
+            exercised++;
+        if (before == keep && keep < 3) {
+            KCHECK_EQ(err, -ENOMEM);
+            KCHECK_EQ(after_map, before);       /* every new table freed */
+        } else if (before == 3) {
+            KCHECK_EQ(err, 0);                  /* exactly enough       */
+            KCHECK_EQ(after_map, 0);
+            KCHECK_EQ(unmapped, 0);
+            KCHECK_EQ(after_unmap, 3);          /* tables freed on unmap */
+        }
+    }
+    KCHECK_EQ(exercised, 4);
+    KCHECK(!vmm_query(k, TEST_LOWER_VA, NULL, NULL));
+}
+
+KTEST(vmm_blocks_are_freed_only_whole_and_by_their_kind)
+{
+    uint64_t before = free_pages_now();
+    uint8_t *mem = vmm_alloc(4, VMM_WRITE);
+    uint8_t *next = vmm_alloc(1, VMM_WRITE);
+    KCHECK(mem != NULL && next != NULL);
+
+    KCHECK_EQ(vmm_check_free(mem, 4), VMM_FREE_OK);
+    KCHECK_EQ(vmm_check_free(mem, 3), VMM_FREE_WRONG_SIZE);      /* too small  */
+    KCHECK_EQ(vmm_check_free(mem, 5), VMM_FREE_WRONG_SIZE);      /* too big    */
+    KCHECK_EQ(vmm_check_free(mem, 6), VMM_FREE_WRONG_SIZE);      /* + neighbour */
+    KCHECK_EQ(vmm_check_free(mem + PAGE_SIZE, 1), VMM_FREE_NOT_A_BLOCK); /* middle */
+    KCHECK_EQ(vmm_check_free(mem + 1, 4), VMM_FREE_OUTSIDE);     /* unaligned  */
+    KCHECK_EQ(vmm_check_free(mem, 0), VMM_FREE_OUTSIDE);
+    KCHECK_EQ(vmm_check_free((void *)phys_to_virt(0x100000), 1), VMM_FREE_OUTSIDE);
+    /* RAM is not device memory: vmm_unmap_physical must refuse it. */
+    KCHECK_EQ(vmm_check_unmap_physical(mem, 4 * PAGE_SIZE), VMM_FREE_WRONG_KIND);
+
+    vmm_free(mem, 4);
+    KCHECK_EQ(vmm_check_free(mem, 4), VMM_FREE_NOT_A_BLOCK);     /* double free */
+    KCHECK_EQ(vmm_check_free(next, 1), VMM_FREE_OK);             /* untouched  */
+    vmm_free(next, 1);
+    KCHECK_EQ(free_pages_now(), before);
+}
+
+KTEST(vmm_physical_mappings_are_owned_exactly)
+{
+    struct vmm_stats s0, s1;
+    vmm_get_stats(&s0);
+
+    /* Some RAM: in the direct map (write-back), so it may be mapped again
+     * write-back - but NOT uncached (two cache types for one page). */
+    phys_addr_t ram = pmm_alloc_pages(3);
+    KCHECK(ram != PHYS_NULL);
+    memset(phys_to_virt(ram), 0x5A, 3 * PAGE_SIZE);
+    KCHECK(vmm_map_physical(ram, PAGE_SIZE, VMM_UNCACHED) == NULL);
+
+    /* 100 bytes at offset 0x10: one page, address keeps the offset. */
+    uint8_t *small = vmm_map_physical(ram + 0x10, 100, 0);
+    KCHECK(small != NULL);
+    KCHECK_EQ((uintptr_t)small % PAGE_SIZE, 0x10);
+    KCHECK_EQ(small[0], 0x5A);
+    /* Two-and-a-bit pages starting mid-page: three pages. */
+    uint8_t *big = vmm_map_physical(ram + 8, 2 * PAGE_SIZE, VMM_WRITE);
+    KCHECK(big != NULL);
+    big[2 * PAGE_SIZE - 1] = 0x11;
+    KCHECK_EQ(*(uint8_t *)phys_to_virt(ram + 8 + 2 * PAGE_SIZE - 1), 0x11);
+    vmm_get_stats(&s1);
+    KCHECK_EQ(s1.kva_device_mappings, s0.kva_device_mappings + 2);
+
+    /* Only the exact address and size undo it. */
+    KCHECK_EQ(vmm_check_unmap_physical(small, 100), VMM_FREE_OK);
+    KCHECK_EQ(vmm_check_unmap_physical(small, PAGE_SIZE), VMM_FREE_WRONG_SIZE); /* 2 pages */
+    KCHECK_EQ(vmm_check_unmap_physical(big, 2 * PAGE_SIZE), VMM_FREE_OK);
+    KCHECK_EQ(vmm_check_unmap_physical(big, PAGE_SIZE), VMM_FREE_WRONG_SIZE);
+    KCHECK_EQ(vmm_check_unmap_physical(big, 4 * PAGE_SIZE), VMM_FREE_WRONG_SIZE);
+    KCHECK_EQ(vmm_check_unmap_physical(big + PAGE_SIZE, 100), VMM_FREE_NOT_A_BLOCK);
+    KCHECK_EQ(vmm_check_unmap_physical(small, 0), VMM_FREE_OUTSIDE);
+    /* And device memory is not RAM: vmm_free must refuse it (it would hand
+     * the pages to the page allocator). */
+    KCHECK_EQ(vmm_check_free((void *)ALIGN_DOWN((uintptr_t)small, PAGE_SIZE), 1),
+              VMM_FREE_WRONG_KIND);
+
+    vmm_unmap_physical(small, 100);
+    vmm_unmap_physical(big, 2 * PAGE_SIZE);
+    KCHECK_EQ(vmm_check_unmap_physical(small, 100), VMM_FREE_NOT_A_BLOCK);
+    uint64_t value;
+    KCHECK_EQ(probe_read_u64(big, &value), -EFAULT);            /* gone      */
+    /* The RAM itself was not freed by the unmaps: still ours, intact. */
+    KCHECK_EQ(*(uint8_t *)phys_to_virt(ram), 0x5A);
+    pmm_free_pages(ram, 3);
+
+    vmm_get_stats(&s1);
+    KCHECK_EQ(s1.kva_device_mappings, s0.kva_device_mappings);
+    KCHECK_EQ(s1.kva_allocations, s0.kva_allocations);
+    KCHECK_EQ(s1.kva_used_pages, s0.kva_used_pages);
+}
+
+KTEST(vmm_address_space_create_and_destroy_leak_nothing)
+{
+    /* Warm-up: the first round may grow the kernel heap's caches. */
+    struct address_space *space = vmm_space_create();
+    KCHECK(space != NULL);
+    vmm_space_destroy(space);
+
+    uint64_t before = free_pages_now();
+    phys_addr_t shared = pmm_alloc_page_zeroed();
+    KCHECK(shared != PHYS_NULL);
+    space = vmm_space_create();
+    KCHECK(space != NULL);
+    /* Private pages in two far-apart places (separate table paths) and a
+     * shared one, which destroy must NOT free. */
+    const uintptr_t where[3] = { 0x400000, 0x400000 + PAGE_SIZE, 0x00007f0000000000ull };
+    for (int i = 0; i < 3; i++) {
+        phys_addr_t page = pmm_alloc_page_zeroed();
+        KCHECK(page != PHYS_NULL);
+        KCHECK_EQ(vmm_map_page(space, where[i], page, VMM_USER | VMM_WRITE), 0);
+    }
+    KCHECK_EQ(vmm_map_page(space, 0x800000, shared, VMM_USER | VMM_SHARED), 0);
+    KCHECK(free_pages_now() < before);
+    vmm_space_destroy(space);
+
+    KCHECK_EQ(free_pages_now() + 1, before);    /* only `shared` remains */
+    pmm_free_page(shared);
+    KCHECK_EQ(free_pages_now(), before);
+}
+
+KTEST(vmm_query_is_exact_at_page_boundaries)
+{
+    struct address_space *k = vmm_kernel_space();
+
+    /* Lower half: the last page of one page table and the first of the
+     * next (2 MiB apart in table terms), each translated exactly. */
+    uint64_t before = free_pages_now();
+    phys_addr_t a = pmm_alloc_page(), b = pmm_alloc_page();
+    KCHECK(a != PHYS_NULL && b != PHYS_NULL);
+    uintptr_t edge = TEST_LOWER_VA + HUGE_PAGE_SIZE;
+    KCHECK_EQ(vmm_map_page(k, edge - PAGE_SIZE, a, VMM_USER), 0);
+    KCHECK_EQ(vmm_map_page(k, edge, b, VMM_USER | VMM_WRITE), 0);
+    phys_addr_t pa;
+    unsigned flags;
+    KCHECK(vmm_query(k, edge - 1, &pa, &flags));
+    KCHECK_EQ(pa, a + PAGE_SIZE - 1);
+    KCHECK(!(flags & VMM_WRITE));
+    KCHECK(vmm_query(k, edge, &pa, &flags));
+    KCHECK_EQ(pa, b);
+    KCHECK(flags & VMM_WRITE);
+    KCHECK(!vmm_query(k, edge + PAGE_SIZE, NULL, NULL));
+    KCHECK(!vmm_query(k, edge - 2 * PAGE_SIZE, NULL, NULL));
+    KCHECK_EQ(vmm_unmap_page(k, edge - PAGE_SIZE, NULL), 0);
+    KCHECK_EQ(vmm_unmap_page(k, edge, NULL), 0);
+    pmm_free_page(a);
+    pmm_free_page(b);
+    KCHECK_EQ(free_pages_now(), before);
+
+    /* Upper half: around every 2 MiB boundary of the direct map's first
+     * 64 MiB (huge pages where the RAM allows), the translation is linear:
+     * the byte before and the byte at each boundary. */
+    int checked = 0;
+    for (phys_addr_t p = HUGE_PAGE_SIZE; p < 64ull << 20; p += HUGE_PAGE_SIZE) {
+        uintptr_t va = (uintptr_t)phys_to_virt(p);
+        if (!vmm_query(k, va - 1, &pa, &flags) || !vmm_query(k, va, NULL, NULL))
+            continue;
+        KCHECK_EQ(pa, p - 1);
+        KCHECK(vmm_query(k, va, &pa, &flags));
+        KCHECK_EQ(pa, p);
+        KCHECK(!(flags & VMM_EXEC));
+        checked++;
+    }
+    KCHECK(checked > 4);
 }

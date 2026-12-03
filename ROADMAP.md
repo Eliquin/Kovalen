@@ -234,5 +234,5 @@ monolithic - see the kernel-types discussion in the project history.)
 
 - Networking (Intel e1000 network card, IPv4, a tiny HTTP client)
 - Sound (Intel HD Audio or Sound Blaster 16)
-- Multiple CPU cores (SMP)
+- Multiple CPU cores (SMP). Prepared in the memory manager: every TLB invalidation goes through `arch/x86_64/tlb.h` (becomes the cross-CPU shootdown), and page tables are freed only after invalidation
 - A small game or two

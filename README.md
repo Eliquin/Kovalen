@@ -188,7 +188,7 @@ Read the files in the order the computer runs them:
 | 11 | `src/arch/x86_64/probe.asm`, `extable.c` | Memory accesses that are *allowed* to fail |
 | 12 | `src/sync/spinlock.h`, `src/sched/preempt.h` | Why shared data needs locks, and how they work |
 | 13 | `src/mm/memory.h`, `src/mm/pmm.c` | Physical vs virtual memory; handing out RAM pages |
-| 14 | `src/arch/x86_64/paging.h`, `src/mm/vmm.c` | Page tables, permissions (W^X, no-execute), guard pages |
+| 14 | `src/arch/x86_64/paging.h`, `src/mm/vmm.c`, `src/arch/x86_64/tlb.h` | Page tables, enforced W^X and no-execute, frozen kernel layout, all-or-nothing mapping, owned KVA blocks, TLB invalidation |
 | 15 | `src/mm/kheap.c` | `kmalloc`/`kfree`: a slab allocator with corruption checks |
 | 16 | `src/arch/x86_64/pic.c` | How devices signal the CPU |
 | 17 | `src/drivers/timer.c`, `src/drivers/rtc.c`, `src/lib/time.c` | Counting time; reading the date; calendar maths |

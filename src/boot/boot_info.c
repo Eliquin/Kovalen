@@ -8,6 +8,7 @@
 #include "boot/boot_info.h"
 #include "lib/string.h"
 #include "lib/kprintf.h"
+#include "mm/pmm.h"           /* PMM_PHYS_LIMIT */
 
 /* ==========================================================================
  * LIMINE REQUESTS
@@ -180,7 +181,14 @@ const char *boot_info_collect(void)
                       "only 32-bit RGB is supported",
                       fb->width, fb->height, (unsigned)fb->bpp,
                       fb->bpp == 32 ? " in another colour order" : "");
-        } else if (fb->width == 0 || fb->height == 0 || fb->pitch < fb->width * 4) {
+        } else if (fb->width == 0 || fb->height == 0 || fb->width > UINT64_MAX / 4 ||
+                   fb->pitch < fb->width * 4 || fb->pitch > UINT64_MAX / fb->height ||
+                   (uint64_t)fb->address < info.hhdm_offset ||
+                   fb->pitch * fb->height > PMM_PHYS_LIMIT ||
+                   (uint64_t)fb->address - info.hhdm_offset >
+                       PMM_PHYS_LIMIT - fb->pitch * fb->height) {
+            /* Checked without overflowing: width*4 and pitch*height must
+             * fit, and the whole screen must lie in addressable memory. */
             ksnprintf(info.framebuffer_problem, sizeof info.framebuffer_problem,
                       "the graphics mode's size is impossible (%lux%lu, %lu bytes per row)",
                       fb->width, fb->height, fb->pitch);

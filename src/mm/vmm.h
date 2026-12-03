@@ -22,6 +22,13 @@
 #define VMM_SHARED        (1u << 5)  /* the physical page is owned by a
                                         shared memory object: destroying
                                         the address space must NOT free it */
+#define VMM_ALL_FLAGS (VMM_WRITE | VMM_EXEC | VMM_USER | VMM_WRITE_COMBINE | \
+                       VMM_UNCACHED | VMM_SHARED)
+/*
+ * Every function here REFUSES (-EINVAL / NULL) flags outside VMM_ALL_FLAGS,
+ * VMM_WRITE together with VMM_EXEC (W^X: never writable and executable),
+ * and VMM_UNCACHED together with VMM_WRITE_COMBINE.
+ */
 
 /*
  * An address space = one set of page tables. Every process has its own;
@@ -29,8 +36,18 @@
  */
 struct address_space {
     phys_addr_t     pml4;       /* physical address of the top-level table */
-    struct spinlock lock;       /* protects the page tables                */
+    struct spinlock lock;       /* protects the LOWER half's tables        */
 };
+/*
+ * LOCKING: the upper (kernel) half's tables are shared by all address
+ * spaces and are protected by the KERNEL space's lock, whichever space a
+ * call names. The functions below choose the lock by the address; callers
+ * never need to think about it.
+ *
+ * FROZEN KERNEL HALF: after vmm_init(), mapping or unmapping a kernel-half
+ * address outside the kernel virtual area (vmm_alloc's area) is refused
+ * with -EPERM - the kernel image and the direct map can't be changed.
+ */
 
 /* Build the kernel's page tables and switch to them. Needs pmm_init(). */
 void vmm_init(void);
@@ -39,8 +56,11 @@ struct address_space *vmm_kernel_space(void);
 
 /*
  * Map one 4 KiB page: virtual address `va` -> physical page `pa`.
- * Returns 0, -EINVAL (bad/unaligned address or flags), -EEXIST (already
- * mapped), or -ENOMEM (no memory for a new page table).
+ * Returns 0, -EINVAL (bad space, unaligned/non-canonical address, illegal
+ * flags, user page in the kernel half or the other way round), -EPERM
+ * (frozen kernel address), -EEXIST (already mapped, or inside a huge
+ * page), or -ENOMEM (no memory for a new page table). On failure nothing
+ * has changed: page tables created on the way are freed again.
  */
 int vmm_map_page(struct address_space *space, uintptr_t va, phys_addr_t pa,
                  unsigned flags);
@@ -48,13 +68,16 @@ int vmm_map_page(struct address_space *space, uintptr_t va, phys_addr_t pa,
 /*
  * Remove the mapping of one page. The physical page is NOT freed (the
  * caller owns it); its address is stored in *pa_out if pa_out isn't NULL.
- * Returns 0, -EINVAL or -ENOENT (nothing mapped there).
+ * Returns 0, -EINVAL (bad space or address, or part of a huge page),
+ * -EPERM (frozen kernel address) or -ENOENT (nothing mapped there).
  */
 int vmm_unmap_page(struct address_space *space, uintptr_t va, phys_addr_t *pa_out);
 
 /*
- * Look up how `va` is mapped. Returns false if it isn't. Otherwise fills in
- * the physical address (of that exact byte) and the VMM_ flags.
+ * Look up how `va` is mapped. Returns false if it isn't (or `space` is
+ * NULL). Otherwise fills in the physical address (of that exact byte) and
+ * the VMM_ flags. Works for 4 KiB, 2 MiB and 1 GiB pages. Takes a lock:
+ * not for crash reports.
  */
 bool vmm_query(struct address_space *space, uintptr_t va,
                phys_addr_t *pa_out, unsigned *flags_out);
@@ -69,21 +92,42 @@ bool vmm_query(struct address_space *space, uintptr_t va,
  */
 void *vmm_alloc(size_t pages, unsigned flags);
 
-/* Free memory from vmm_alloc. `pages` must be the same number. */
+/* Free memory from vmm_alloc. `pages` must be the same number. Anything
+ * else (wrong size, double free, a vmm_map_physical address) panics. */
 void vmm_free(void *address, size_t pages);
 
 /*
  * Map `size` bytes of PHYSICAL address space starting at `pa` (device
  * registers, ACPI tables) at a new kernel address, with `flags` (normally
  * VMM_UNCACHED, plus VMM_WRITE). Returns the address matching `pa`
- * (keeping its offset within the page), or NULL. vmm_unmap_physical()
- * undoes it with the same address and size; the physical memory is never
- * freed - it isn't ours.
+ * (keeping its offset within the page), or NULL: illegal flags (also
+ * VMM_EXEC, VMM_USER, VMM_SHARED), an empty or impossible range, no
+ * address space left, or RAM that the direct map already caches another
+ * way (one physical page must never have two cache types).
+ * vmm_unmap_physical() undoes it with EXACTLY the returned address and
+ * the same size; anything else (another size, a double unmap, a
+ * vmm_alloc block) panics. The physical memory is never freed: not ours.
  */
 void *vmm_map_physical(phys_addr_t pa, size_t size, unsigned flags);
 void  vmm_unmap_physical(void *address, size_t size);
 
-/* Is `va` one of the guard pages (used to explain crashes)? */
+/* Why vmm_free / vmm_unmap_physical would refuse (and panic). The check
+ * functions let tests exercise the validation without the panic; they
+ * change nothing. */
+enum vmm_free_status {
+    VMM_FREE_OK = 0,
+    VMM_FREE_OUTSIDE,           /* not in the area, unaligned, or empty     */
+    VMM_FREE_NOT_A_BLOCK,       /* no block starts here (double free?)      */
+    VMM_FREE_WRONG_SIZE,        /* the block is bigger or smaller           */
+    VMM_FREE_WRONG_KIND,        /* RAM block vs device mapping mixed up     */
+};
+enum vmm_free_status vmm_check_free(void *address, size_t pages);
+enum vmm_free_status vmm_check_unmap_physical(void *address, size_t size);
+const char *vmm_free_status_name(enum vmm_free_status status);
+
+/* Is `va` one of the guard pages (used to explain crashes)? Best effort:
+ * reads without a lock (a crash may hold it), so the answer may be just
+ * outdated. Never use it for decisions. */
 bool vmm_is_guard_page(uintptr_t va);
 /* Is `va` in the kernel allocation area (vmm_alloc: heap blocks, thread
  * stacks, the back buffer)? Also for crash reports. */
@@ -95,8 +139,13 @@ bool vmm_in_kernel_area(uintptr_t va);
  *   vmm_space_create()   new page tables: empty lower half, kernel upper
  *                        half shared with everyone. NULL if out of memory.
  *   vmm_space_destroy()  free every page mapped in the lower half (except
- *                        VMM_SHARED ones) and all the tables. The space
- *                        must not be active.
+ *                        VMM_SHARED ones), all the tables, and `space`
+ *                        itself. NULL is allowed (does nothing). The
+ *                        caller guarantees nobody can reach the space any
+ *                        more: it is not active (checked: panic), no thread
+ *                        runs in it, and no other code holds a pointer to
+ *                        it - destroy takes no lock. The kernel half is
+ *                        shared and never touched.
  *   vmm_activate()       load it into the CPU (CR3). NULL = kernel space.
  */
 struct address_space *vmm_space_create(void);
@@ -110,8 +159,11 @@ struct address_space *vmm_active_space(void);
 struct vmm_stats {
     uint64_t kva_total_pages;       /* size of the kernel allocation area  */
     uint64_t kva_used_pages;        /* in use, including guard pages       */
-    uint64_t kva_allocations;
+    uint64_t kva_allocations;       /* blocks, device mappings included    */
+    uint64_t kva_device_mappings;   /* of those: vmm_map_physical blocks   */
     bool     nx_supported;          /* does the CPU support "no execute"?  */
+    bool     pat_supported;         /* own cache types (write-combining)?  */
+    bool     global_pages;          /* kernel TLB entries kept on switch?  */
 };
 void vmm_get_stats(struct vmm_stats *stats);
 

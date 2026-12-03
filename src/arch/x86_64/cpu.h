@@ -104,6 +104,8 @@ __attribute__((noreturn)) static inline void cpu_halt_forever(void)
 #define CR0_EM  (1ul << 2)     /* "emulate FPU": must be 0 to use the FPU    */
 #define CR0_TS  (1ul << 3)     /* "task switched": FPU use would trap        */
 #define CR0_WP  (1ul << 16)    /* read-only pages are read-only for ring 0   */
+#define CR0_NW  (1ul << 29)    /* "not write-through" (only with CD)         */
+#define CR0_CD  (1ul << 30)    /* "cache disable": no new cache line fills   */
 #define CR4_PGE (1ul << 7)     /* global pages                               */
 #define CR4_OSFXSR     (1ul << 9)   /* OS saves SSE state with fxsave        */
 #define CR4_OSXMMEXCPT (1ul << 10)  /* OS handles SSE exceptions             */

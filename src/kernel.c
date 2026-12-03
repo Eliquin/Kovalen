@@ -151,6 +151,12 @@ void print_memory_map(void)
     struct vmm_stats v;
     vmm_get_stats(&v);
     kprintf("  no-execute protection: %s\n", v.nx_supported ? "on" : "NOT SUPPORTED by this CPU");
+    kprintf("  caching: %s; global pages: %s\n",
+            v.pat_supported ? "own page attribute table (write-combining screen)"
+                            : "CPU defaults (NO page attribute table)",
+            v.global_pages ? "on" : "not supported");
+    kprintf("  kernel area: %lu of %lu pages, %lu blocks (%lu device mappings)\n",
+            v.kva_used_pages, v.kva_total_pages, v.kva_allocations, v.kva_device_mappings);
 }
 
 /* --------------------------------------------------------------------------
@@ -285,6 +291,12 @@ static void log_virtual_memory(void)
         klog_detail("No-execute protection: on");
     else
         klog_warn("This CPU has no no-execute (NX) support: data pages stay executable");
+    if (!v.pat_supported)
+        klog_warn("This CPU has no page attribute table: the screen is write-through, "
+                  "not write-combining (slower drawing)");
+    if (!v.global_pages)
+        klog_detail("This CPU has no global pages: kernel TLB entries are refilled on "
+                    "every process switch");
 }
 
 /* "greet, hello, inputtest, ..." - the programs the bootloader loaded. */
