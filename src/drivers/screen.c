@@ -14,10 +14,23 @@
  * "pitch" is the number of BYTES in one row. It can be larger than width*4,
  * because the graphics card may pad each row, so always use pitch.
  *
- * PERFORMANCE NOTE
- * Reading from framebuffer memory is very slow (it is not cached), and
- * scroll() reads the whole screen. Stage 7 fixes this with a "back buffer"
- * in normal RAM. For a text console it's fast enough.
+ * PERFORMANCE: THE BACK BUFFER
+ * The framebuffer is mapped "write-combining" (mm/vmm.c): writes are
+ * collected and sent to the graphics card in bursts - fast. READING it is
+ * very slow, though: every read goes all the way to the device, uncached.
+ * Scrolling needs to read the screen (to move the lines up), which on
+ * real hardware or VMware costs milliseconds per line.
+ *
+ * So once the kernel has memory to spare (screen_attach_back_buffer, from
+ * kernel.c), we keep a copy of every pixel in normal RAM: the BACK BUFFER.
+ * Every drawing operation writes both copies; anything that needs to READ
+ * pixels reads the back buffer. Scrolling then moves the lines in RAM
+ * (fast) and writes them to the framebuffer (fast). Before that - early in
+ * the boot - drawing works the same, only scrolling is slower.
+ *
+ * The mouse pointer is drawn only on the framebuffer, never into the back
+ * buffer: the back buffer always holds the picture WITHOUT the arrow, so
+ * removing the arrow is just copying those pixels back.
  *
  * LOCKING
  * These functions don't lock anything themselves: they are only called by
@@ -43,6 +56,21 @@
  *                           40-47 and 100-107 background, 39/49 default
  * Unknown sequences are swallowed, so they never show as garbage.
  *
+ * THE TEXT WINDOW
+ * Normally text uses the whole screen. The boot screen (boot/boot_screen.c)
+ * draws a logo above the text and a progress bar below it, so it narrows
+ * the text to a WINDOW: a block of rows and columns. Text wraps at the
+ * window's right edge, starts new lines at its left edge, and scrolls only
+ * the window's rows - the pictures around it stay where they are. Cursor
+ * positions in escape sequences (ESC [ row ; col H) count from the
+ * window's top-left corner. screen_reset() returns to the whole screen.
+ *
+ * DRAWING PICTURES
+ * screen_fill_rect() and screen_draw_text() draw at any pixel position,
+ * outside the text grid: the boot screen's logo, lines and progress bar.
+ * They clip everything to the screen, so a wrong coordinate can never
+ * write outside the framebuffer.
+ *
  * THE MOUSE POINTER
  * Stage 6 draws an arrow where the mouse is. Before drawing it we save the
  * pixels under it, and put them back when it moves. Text output must not
@@ -64,13 +92,19 @@ static uint8_t  *fb;          /* start of framebuffer memory               */
 static uint64_t  fb_width;    /* in pixels                                  */
 static uint64_t  fb_height;   /* in pixels                                  */
 static uint64_t  fb_pitch;    /* bytes per row                              */
+static uint32_t *back;        /* the back buffer (width x height), or NULL  */
 
 static uint64_t  columns, rows;       /* size of the text grid              */
 static uint64_t  cursor_col, cursor_row;
 static uint64_t  saved_col, saved_row;
 static uint32_t  default_fg = COLOR_GRAY;
+static uint32_t  default_bg = COLOR_BLUE;
 static uint32_t  fg_color = COLOR_GRAY;
 static uint32_t  bg_color = COLOR_BLUE;
+
+/* The text window: rows [win_top, win_bottom) and columns [win_left,
+ * win_right). The cursor always stays inside it. */
+static uint64_t  win_top, win_bottom, win_left, win_right;
 
 /* The byte-stream decoder: escape sequences and UTF-8. */
 enum parse_state { TEXT, ESCAPE, CSI };
@@ -124,6 +158,20 @@ static inline uint32_t *pixel_at(uint64_t x, uint64_t y)
     return (uint32_t *)(fb + y * fb_pitch + x * 4);
 }
 
+/* The same pixel in the back buffer (only if there is one). */
+static inline uint32_t *back_at(uint64_t x, uint64_t y)
+{
+    return back + y * fb_width + x;
+}
+
+/* Write a run of pixels to the screen (and the back buffer). */
+static inline void put_pixels(uint64_t x, uint64_t y, const uint32_t *pixels, uint64_t count)
+{
+    memcpy(pixel_at(x, y), pixels, count * 4);
+    if (back != NULL)
+        memcpy(back_at(x, y), pixels, count * 4);
+}
+
 /* Fill a rectangle with one colour. */
 static void fill_rect(uint64_t x, uint64_t y, uint64_t w, uint64_t h, uint32_t color)
 {
@@ -131,6 +179,11 @@ static void fill_rect(uint64_t x, uint64_t y, uint64_t w, uint64_t h, uint32_t c
         uint32_t *p = pixel_at(x, row);
         for (uint64_t col = 0; col < w; col++)
             p[col] = color;
+        if (back != NULL) {
+            uint32_t *b = back_at(x, row);
+            for (uint64_t col = 0; col < w; col++)
+                b[col] = color;
+        }
     }
 }
 
@@ -152,16 +205,19 @@ static void draw_char(uint32_t c, uint64_t col, uint64_t row)
     uint64_t px = col * CHAR_W;
     uint64_t py = row * CHAR_H;
 
+    /* Build each pixel row once, then write it (all of its scaled copies)
+     * as one run: whole runs are what write-combining is fast at. */
+    uint32_t line[CHAR_W];
     for (int gy = 0; gy < 8; gy++) {
         uint8_t bits = glyph[gy];
-        for (int sy = 0; sy < SCALE; sy++) {
-            uint32_t *p = pixel_at(px, py + (uint64_t)(gy * SCALE + sy));
-            for (int gx = 0; gx < 8; gx++) {
-                uint32_t color = (bits >> gx) & 1 ? fg_color : bg_color;
-                for (int sx = 0; sx < SCALE; sx++)
-                    *p++ = color;
-            }
+        uint32_t *p = line;
+        for (int gx = 0; gx < 8; gx++) {
+            uint32_t color = (bits >> gx) & 1 ? fg_color : bg_color;
+            for (int sx = 0; sx < SCALE; sx++)
+                *p++ = color;
         }
+        for (int sy = 0; sy < SCALE; sy++)
+            put_pixels(px, py + (uint64_t)(gy * SCALE + sy), line, CHAR_W);
     }
     /* The line spacing below the glyph. */
     fill_rect(px, py + 8 * SCALE, CHAR_W, CHAR_H - 8 * SCALE, bg_color);
@@ -175,15 +231,27 @@ static void clear_cells(uint64_t row, uint64_t from, uint64_t to)
 }
 
 /*
- * The cursor reached the bottom: move everything up by one text line.
- * We copy every pixel row up by CHAR_H rows, then clear the last line.
+ * The cursor reached the bottom of the window: move the window's lines up
+ * by one. We copy the pixel rows of lines 2..n up by CHAR_H rows (whole
+ * pixel rows, which is one fast memmove; outside the window's columns
+ * there is only background, so copying it too changes nothing), then
+ * clear the window's last line.
  */
 static void scroll(void)
 {
-    uint64_t line_bytes = CHAR_H * fb_pitch;
-    memmove(fb, fb + line_bytes, (rows - 1) * line_bytes);
-    fill_rect(0, (rows - 1) * CHAR_H, fb_width, CHAR_H, bg_color);
-    cursor_row = rows - 1;
+    uint64_t first = win_top * CHAR_H;                     /* pixel rows */
+    uint64_t count = (win_bottom - win_top - 1) * CHAR_H;
+    if (back != NULL) {
+        /* Move the lines in RAM, then write the result to the screen:
+         * no slow framebuffer reads at all. */
+        memmove(back_at(0, first), back_at(0, first + CHAR_H), count * fb_width * 4);
+        for (uint64_t y = first; y < first + count; y++)
+            memcpy(pixel_at(0, y), back_at(0, y), fb_width * 4);
+    } else {
+        memmove(pixel_at(0, first), pixel_at(0, first + CHAR_H), count * fb_pitch);
+    }
+    clear_cells(win_bottom - 1, win_left, win_right);
+    cursor_row = win_bottom - 1;
 }
 
 /* Draw a thin bar under the cell where the next character will go. */
@@ -205,7 +273,8 @@ static void pointer_restore(void)
         for (int x = 0; x < POINTER_W; x++) {
             int64_t sx = pointer_x + x;
             if (sx >= 0 && (uint64_t)sx < fb_width && pointer_shape[y][x] != '.')
-                *pixel_at((uint64_t)sx, (uint64_t)sy) = under_pointer[y][x];
+                *pixel_at((uint64_t)sx, (uint64_t)sy) =
+                    back != NULL ? *back_at((uint64_t)sx, (uint64_t)sy) : under_pointer[y][x];
         }
     }
     pointer_drawn = false;
@@ -225,7 +294,8 @@ static void pointer_draw(void)
             if (sx < 0 || (uint64_t)sx >= fb_width || shape == '.')
                 continue;
             uint32_t *p = pixel_at((uint64_t)sx, (uint64_t)sy);
-            under_pointer[y][x] = *p;
+            if (back == NULL)
+                under_pointer[y][x] = *p;   /* (else the back buffer has it) */
             *p = shape == 'X' ? 0x000000 : 0xFFFFFF;
         }
     }
@@ -273,28 +343,242 @@ bool screen_init(void *address, uint64_t width, uint64_t height, uint64_t pitch)
     fb_pitch = pitch;
     columns = width / CHAR_W;
     rows = height / CHAR_H;
+    win_top = 0;
+    win_bottom = rows;
+    win_left = 0;
+    win_right = columns;
     fb = address;               /* set last: from now on, drawing is on */
     screen_clear();
     return true;
+}
+
+/* Clear the whole framebuffer (not just the window). */
+static void clear_everything(void)
+{
+    bool had_pointer = pointer_drawn;
+    pointer_drawn = false;      /* the pixels under it are gone anyway */
+    fill_rect(0, 0, fb_width, fb_height, bg_color);
+    if (had_pointer)
+        pointer_draw();
 }
 
 void screen_clear(void)
 {
     if (fb == NULL)
         return;
-    bool had_pointer = pointer_drawn;
-    pointer_drawn = false;      /* the pixels under it are gone anyway */
-    fill_rect(0, 0, fb_width, fb_height, bg_color);
-    cursor_col = 0;
-    cursor_row = 0;
-    if (had_pointer)
-        pointer_draw();
+    if (win_top == 0 && win_bottom == rows && win_left == 0 && win_right == columns) {
+        clear_everything();
+    } else {
+        for (uint64_t r = win_top; r < win_bottom; r++)
+            clear_cells(r, win_left, win_right);
+    }
+    cursor_col = win_left;
+    cursor_row = win_top;
 }
 
 void screen_set_color(uint32_t foreground)
 {
     fg_color = foreground;
     default_fg = foreground;
+}
+
+void screen_set_background(uint32_t background)
+{
+    bg_color = background;
+    default_bg = background;
+}
+
+bool screen_set_text_window(uint64_t top, uint64_t bottom, uint64_t left, uint64_t right)
+{
+    if (fb == NULL || top >= bottom || bottom > rows || left >= right || right > columns)
+        return false;
+    win_top = top;
+    win_bottom = bottom;
+    win_left = left;
+    win_right = right;
+    cursor_row = top;
+    cursor_col = left;
+    saved_row = top;
+    saved_col = left;
+    return true;
+}
+
+void screen_use_whole_screen(void)
+{
+    if (fb == NULL)
+        return;
+    win_top = 0;
+    win_bottom = rows;
+    win_left = 0;
+    win_right = columns;
+    /* The cursor stays where it is (inside the old window, so inside the
+     * screen); the next line simply starts at the left edge. */
+}
+
+void screen_reset(void)
+{
+    if (fb == NULL)
+        return;
+    win_top = 0;
+    win_bottom = rows;
+    win_left = 0;
+    win_right = columns;
+    parse_state = TEXT;
+    utf8_remaining = 0;
+    fg_color = default_fg;
+    bg_color = default_bg;
+    clear_everything();
+    cursor_col = 0;
+    cursor_row = 0;
+    saved_col = 0;
+    saved_row = 0;
+}
+
+size_t screen_back_buffer_size(void)
+{
+    return fb == NULL ? 0 : fb_width * fb_height * 4;
+}
+
+bool screen_attach_back_buffer(void *memory, size_t size)
+{
+    if (fb == NULL || back != NULL || memory == NULL || size < screen_back_buffer_size())
+        return false;
+    /*
+     * Copy what is on the screen now (the last slow read we'll ever do),
+     * minus the mouse arrow: the back buffer holds the picture without it.
+     */
+    bool had_pointer = pointer_drawn;
+    pointer_restore();
+    uint32_t *copy = memory;
+    for (uint64_t y = 0; y < fb_height; y++)
+        memcpy(copy + y * fb_width, pixel_at(0, y), fb_width * 4);
+    back = copy;
+    if (had_pointer)
+        pointer_draw();
+    return true;
+}
+
+uint64_t screen_window_columns(void) { return fb == NULL ? 0 : win_right - win_left; }
+bool     screen_at_line_start(void)  { return fb == NULL || cursor_col == win_left; }
+uint64_t screen_columns(void)        { return fb == NULL ? 0 : columns; }
+uint64_t screen_rows(void)           { return fb == NULL ? 0 : rows; }
+uint64_t screen_cell_width(void)     { return CHAR_W; }
+uint64_t screen_cell_height(void)    { return CHAR_H; }
+
+/* ----------------------------------------------------- drawing pictures -- */
+
+/* Clip the rectangle (x, y, w, h) to the screen; false if nothing is left. */
+static bool clip(int64_t *x, int64_t *y, int64_t *w, int64_t *h)
+{
+    if (*x < 0) { *w += *x; *x = 0; }
+    if (*y < 0) { *h += *y; *y = 0; }
+    if (*x + *w > (int64_t)fb_width)  *w = (int64_t)fb_width - *x;
+    if (*y + *h > (int64_t)fb_height) *h = (int64_t)fb_height - *y;
+    return *w > 0 && *h > 0;
+}
+
+void screen_fill_rect(int64_t x, int64_t y, int64_t w, int64_t h, uint32_t color)
+{
+    if (fb == NULL || !clip(&x, &y, &w, &h))
+        return;
+    fill_rect((uint64_t)x, (uint64_t)y, (uint64_t)w, (uint64_t)h, color);
+}
+
+/* Mix two colours: weight 0 = all `a`, `total` = all `b`. */
+static uint32_t blend(uint32_t a, uint32_t b, uint64_t weight, uint64_t total)
+{
+    if (total == 0)
+        return a;
+    uint32_t result = 0;
+    for (int shift = 0; shift <= 16; shift += 8) {
+        uint64_t ca = (a >> shift) & 0xFF, cb = (b >> shift) & 0xFF;
+        uint64_t c = (ca * (total - weight) + cb * weight) / total;
+        result |= (uint32_t)c << shift;
+    }
+    return result;
+}
+
+/* Next character of a UTF-8 string (advancing *s); '?' for broken bytes. */
+static uint32_t next_utf8(const char **s)
+{
+    const uint8_t *p = (const uint8_t *)*s;
+    uint32_t c = *p++;
+    unsigned more = 0;
+    if (c >= 0x80) {
+        if ((c & 0xE0) == 0xC0)      { c &= 0x1F; more = 1; }
+        else if ((c & 0xF0) == 0xE0) { c &= 0x0F; more = 2; }
+        else if ((c & 0xF8) == 0xF0) { c &= 0x07; more = 3; }
+        else                         { *s = (const char *)p; return '?'; }
+        while (more > 0 && (*p & 0xC0) == 0x80) {
+            c = (c << 6) | (*p++ & 0x3F);
+            more--;
+        }
+        if (more > 0)
+            c = '?';                    /* cut short */
+    }
+    *s = (const char *)p;
+    return c;
+}
+
+uint64_t screen_text_width(const char *text, unsigned scale)
+{
+    uint64_t n = 0;
+    while (*text != '\0') {
+        next_utf8(&text);
+        n++;
+    }
+    return n * 8 * scale;
+}
+
+/*
+ * Draw text at pixel (x, y) - its top-left corner - with the font scaled
+ * up `scale` times. Only the letters' own pixels are drawn: whatever is
+ * behind them stays (draw a background first with screen_fill_rect).
+ * The style can add a vertical colour gradient, "scan lines" (the last
+ * `gap` pixel rows of every font row left out) and a slant to the right.
+ */
+int64_t screen_draw_text(int64_t x, int64_t y, const char *text,
+                         const struct screen_text_style *style)
+{
+    if (fb == NULL || style == NULL || style->scale == 0)
+        return x;
+    int64_t s = style->scale;
+    int64_t height = 8 * s;
+    unsigned gap = style->gap < style->scale ? style->gap : 0;
+    uint32_t bottom = style->color_bottom != 0 ? style->color_bottom : style->color;
+
+    while (*text != '\0') {
+        const uint8_t *glyph = glyph_for(next_utf8(&text));
+        for (int64_t py = 0; py < height; py++) {
+            int64_t gy = py / s;
+            if ((uint64_t)(py % s) >= style->scale - gap)
+                continue;                               /* a scan-line gap */
+            int64_t sy = y + py;
+            if (sy < 0 || sy >= (int64_t)fb_height)
+                continue;
+            uint32_t color = blend(style->color, bottom, (uint64_t)py, (uint64_t)height - 1);
+            /* Slant: the top row moves right by `slant` pixels, the
+             * bottom row not at all. */
+            int64_t shift = (int64_t)style->slant * (height - 1 - py) / (height - 1 ? height - 1 : 1);
+            uint32_t *row = pixel_at(0, (uint64_t)sy);
+            uint32_t *back_row = back != NULL ? back_at(0, (uint64_t)sy) : NULL;
+            uint8_t bits = glyph[gy];
+            for (int gx = 0; gx < 8; gx++) {
+                if (!((bits >> gx) & 1))
+                    continue;
+                int64_t sx = x + shift + gx * s;
+                for (int64_t k = 0; k < s; k++, sx++) {
+                    if (sx < 0 || sx >= (int64_t)fb_width)
+                        continue;
+                    row[sx] = color;
+                    if (back_row != NULL)
+                        back_row[sx] = color;
+                }
+            }
+        }
+        x += 8 * s;
+    }
+    return x;
 }
 
 /* ------------------------------------------------- escape sequences -- */
@@ -310,14 +594,14 @@ static void select_graphic_rendition(void)
 {
     if (csi_count == 0) {
         fg_color = default_fg;
-        bg_color = COLOR_BLUE;
+        bg_color = default_bg;
         return;
     }
     for (unsigned i = 0; i < csi_count && i < CSI_MAX_PARAMS; i++) {
         uint32_t p = csi_params[i];
         if (p == 0) {
             fg_color = default_fg;
-            bg_color = COLOR_BLUE;
+            bg_color = default_bg;
         } else if (p >= 30 && p <= 37) {
             fg_color = ansi_colors[p - 30];
         } else if (p >= 90 && p <= 97) {
@@ -329,7 +613,7 @@ static void select_graphic_rendition(void)
         } else if (p >= 100 && p <= 107) {
             bg_color = ansi_colors[p - 100 + 8];
         } else if (p == 49) {
-            bg_color = COLOR_BLUE;
+            bg_color = default_bg;
         }
         /* Bold, underline etc.: not supported, ignored. */
     }
@@ -340,23 +624,23 @@ static void run_csi(char final)
     uint64_t n = param(0, 1);
     switch (final) {
     case 'A':
-        cursor_row = cursor_row > n ? cursor_row - n : 0;
+        cursor_row = cursor_row >= win_top + n ? cursor_row - n : win_top;
         break;
     case 'B':
-        cursor_row = cursor_row + n < rows ? cursor_row + n : rows - 1;
+        cursor_row = cursor_row + n < win_bottom ? cursor_row + n : win_bottom - 1;
         break;
     case 'C':
-        cursor_col = cursor_col + n < columns ? cursor_col + n : columns - 1;
+        cursor_col = cursor_col + n < win_right ? cursor_col + n : win_right - 1;
         break;
     case 'D':
         /* Unlike most terminals we wrap to the previous line: the shell's
          * line editor relies on it for lines longer than the screen. */
         while (n-- > 0) {
-            if (cursor_col > 0) {
+            if (cursor_col > win_left) {
                 cursor_col--;
-            } else if (cursor_row > 0) {
+            } else if (cursor_row > win_top) {
                 cursor_row--;
-                cursor_col = columns - 1;
+                cursor_col = win_right - 1;
             } else {
                 break;
             }
@@ -364,30 +648,32 @@ static void run_csi(char final)
         break;
     case 'H':
     case 'f': {
+        /* Counted from the window's corner (the whole screen normally). */
         uint64_t row = param(0, 1), col = param(1, 1);
-        cursor_row = row <= rows ? row - 1 : rows - 1;
-        cursor_col = col <= columns ? col - 1 : columns - 1;
+        uint64_t height = win_bottom - win_top, width = win_right - win_left;
+        cursor_row = win_top + (row <= height ? row - 1 : height - 1);
+        cursor_col = win_left + (col <= width ? col - 1 : width - 1);
         break;
     }
     case 'K': {
         uint32_t mode = csi_count > 0 ? csi_params[0] : 0;
         if (mode == 0)
-            clear_cells(cursor_row, cursor_col, columns);
+            clear_cells(cursor_row, cursor_col, win_right);
         else if (mode == 1)
-            clear_cells(cursor_row, 0, cursor_col + 1);
+            clear_cells(cursor_row, win_left, cursor_col + 1);
         else if (mode == 2)
-            clear_cells(cursor_row, 0, columns);
+            clear_cells(cursor_row, win_left, win_right);
         break;
     }
     case 'J': {
         uint32_t mode = csi_count > 0 ? csi_params[0] : 0;
         if (mode == 0) {
-            clear_cells(cursor_row, cursor_col, columns);
-            for (uint64_t r = cursor_row + 1; r < rows; r++)
-                clear_cells(r, 0, columns);
+            clear_cells(cursor_row, cursor_col, win_right);
+            for (uint64_t r = cursor_row + 1; r < win_bottom; r++)
+                clear_cells(r, win_left, win_right);
         } else if (mode == 2 || mode == 3) {
-            for (uint64_t r = 0; r < rows; r++)
-                clear_cells(r, 0, columns);
+            for (uint64_t r = win_top; r < win_bottom; r++)
+                clear_cells(r, win_left, win_right);
         }
         break;
     }
@@ -396,8 +682,8 @@ static void run_csi(char final)
         saved_row = cursor_row;
         break;
     case 'u':
-        cursor_col = saved_col < columns ? saved_col : columns - 1;
-        cursor_row = saved_row < rows ? saved_row : rows - 1;
+        cursor_col = saved_col >= win_left && saved_col < win_right ? saved_col : win_left;
+        cursor_row = saved_row >= win_top && saved_row < win_bottom ? saved_row : win_top;
         break;
     case 'm':
         select_graphic_rendition();
@@ -411,9 +697,9 @@ static void run_csi(char final)
 
 static void new_line(void)
 {
-    cursor_col = 0;
+    cursor_col = win_left;
     cursor_row++;
-    if (cursor_row >= rows)
+    if (cursor_row >= win_bottom)
         scroll();
 }
 
@@ -424,22 +710,22 @@ static void put_codepoint(uint32_t c)
         new_line();
         return;
     case '\r':
-        cursor_col = 0;
+        cursor_col = win_left;
         return;
     case '\t':
         do {
             draw_char(' ', cursor_col, cursor_row);
             cursor_col++;
-        } while (cursor_col % 8 != 0 && cursor_col < columns);
-        if (cursor_col >= columns)
+        } while ((cursor_col - win_left) % 8 != 0 && cursor_col < win_right);
+        if (cursor_col >= win_right)
             new_line();
         return;
     case '\b':                          /* step back and erase */
-        if (cursor_col > 0) {
+        if (cursor_col > win_left) {
             cursor_col--;
-        } else if (cursor_row > 0) {
+        } else if (cursor_row > win_top) {
             cursor_row--;
-            cursor_col = columns - 1;
+            cursor_col = win_right - 1;
         }
         draw_char(' ', cursor_col, cursor_row);
         return;
@@ -454,7 +740,7 @@ static void put_codepoint(uint32_t c)
 
     draw_char(c, cursor_col, cursor_row);
     cursor_col++;
-    if (cursor_col >= columns)          /* line full: wrap around */
+    if (cursor_col >= win_right)        /* line full: wrap around */
         new_line();
 }
 

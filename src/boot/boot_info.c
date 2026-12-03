@@ -75,6 +75,20 @@ static volatile struct limine_rsdp_request rsdp_request = {
     .revision = 0,
 };
 
+/* "Who are you?" - the bootloader's name and version, for the boot log. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_bootloader_info_request bootloader_info_request = {
+    .id = LIMINE_BOOTLOADER_INFO_REQUEST,
+    .revision = 0,
+};
+
+/* "Did BIOS or UEFI firmware start you?" - also only for the boot log. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_firmware_type_request firmware_type_request = {
+    .id = LIMINE_FIRMWARE_TYPE_REQUEST,
+    .revision = 0,
+};
+
 /* Markers so Limine knows exactly where the requests begin and end. */
 __attribute__((used, section(".limine_requests_start")))
 static volatile LIMINE_REQUESTS_START_MARKER;
@@ -184,7 +198,37 @@ const char *boot_info_collect(void)
                                                               : address;
     }
 
+    /* --- optional: who started us (only shown in the boot log) --- */
+    strlcpy(info.bootloader_name, "unknown bootloader", sizeof info.bootloader_name);
+    if (bootloader_info_request.response != NULL) {
+        struct limine_bootloader_info_response *b = bootloader_info_request.response;
+        if (b->name != NULL)
+            strlcpy(info.bootloader_name, b->name, sizeof info.bootloader_name);
+        if (b->version != NULL)
+            strlcpy(info.bootloader_version, b->version, sizeof info.bootloader_version);
+    }
+    info.firmware = BOOT_FIRMWARE_UNKNOWN;
+    if (firmware_type_request.response != NULL) {
+        switch (firmware_type_request.response->firmware_type) {
+        case LIMINE_FIRMWARE_TYPE_X86BIOS: info.firmware = BOOT_FIRMWARE_BIOS;    break;
+        case LIMINE_FIRMWARE_TYPE_UEFI32:  info.firmware = BOOT_FIRMWARE_UEFI32;  break;
+        case LIMINE_FIRMWARE_TYPE_UEFI64:  info.firmware = BOOT_FIRMWARE_UEFI64;  break;
+        default:                           break;
+        }
+    }
+
     return NULL;
+}
+
+const char *boot_firmware_name(enum boot_firmware firmware)
+{
+    switch (firmware) {
+    case BOOT_FIRMWARE_BIOS:    return "BIOS (legacy)";
+    case BOOT_FIRMWARE_UEFI32:  return "UEFI (32-bit)";
+    case BOOT_FIRMWARE_UEFI64:  return "UEFI (64-bit)";
+    case BOOT_FIRMWARE_UNKNOWN: break;
+    }
+    return "unknown firmware";
 }
 
 bool boot_cmdline_has(const char *word)

@@ -33,6 +33,7 @@
 #include "arch/x86_64/cpu.h"
 #include "input/input.h"
 #include "lib/kprintf.h"
+#include "lib/klog.h"
 
 #define BACKDOOR_MAGIC          0x564D5868u
 #define BACKDOOR_PORT           0x5658
@@ -100,13 +101,13 @@ bool vmmouse_enable(void)
     backdoor(CMD_ABSPOINTER_COMMAND, ABSPOINTER_ENABLE);
     r = backdoor(CMD_ABSPOINTER_STATUS, 0);
     if ((r.eax & STATUS_ERROR) == STATUS_ERROR || (r.eax & 0xFFFF) == 0) {
-        kprintf("[info] VMware pointer: not available\n");
+        klog_info("VMware pointer: not available");
         return false;
     }
     /* After ENABLE, VMware queues one word: its version. */
     r = backdoor(CMD_ABSPOINTER_DATA, 1);
     if (r.eax != VERSION_ID) {
-        kprintf("[warn] VMware pointer: unknown version %x\n", r.eax);
+        klog_warn("VMware pointer: unknown version %x", r.eax);
         backdoor(CMD_ABSPOINTER_COMMAND, ABSPOINTER_DISABLE);
         return false;
     }
@@ -139,7 +140,7 @@ void vmmouse_poll(void)
         struct backdoor_regs r = backdoor(CMD_ABSPOINTER_STATUS, 0);
         if ((r.eax & STATUS_ERROR) == STATUS_ERROR) {
             vmmouse_disable();
-            kprintf("\n[warn] VMware pointer failed; using the plain PS/2 mouse\n");
+            klog_warn("VMware pointer failed; using the plain PS/2 mouse");
             return;
         }
         uint32_t queued = r.eax & 0xFFFF;
@@ -148,7 +149,7 @@ void vmmouse_poll(void)
         if (queued % 4 != 0) {
             /* Out of step with VMware: we can't trust what follows. */
             vmmouse_disable();
-            kprintf("\n[warn] VMware pointer out of step; using the plain PS/2 mouse\n");
+            klog_warn("VMware pointer out of step; using the plain PS/2 mouse");
             return;
         }
         r = backdoor(CMD_ABSPOINTER_DATA, 4);

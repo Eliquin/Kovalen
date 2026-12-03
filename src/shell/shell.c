@@ -10,6 +10,10 @@
 #include "kernel.h"
 #include "lib/panic.h"
 #include "lib/kprintf.h"
+#include "lib/klog.h"
+#include "arch/x86_64/cpu_info.h"
+#include "boot/boot_info.h"
+#include "boot/build_info.h"
 #include "drivers/screen.h"
 #include "lib/string.h"
 #include "drivers/timer.h"
@@ -124,9 +128,35 @@ static void cmd_mem(const char *args)
 static void cmd_info(const char *args)
 {
     (void)args;
+    const struct cpu_info *cpu = cpu_info();
+    char features[256];
+    cpu_info_feature_names(features, sizeof features);
+    const char *hypervisor = cpu_hypervisor_name();
+
     kprintf("LearnOS %s - a small x86_64 learning kernel\n", LEARNOS_VERSION);
-    kprintf("Screen: %lu x %lu pixels\n", screen_width(), screen_height());
+    kprintf("Built:    %s\n", learnos_build_date);
+    kprintf("CPU:      %s\n", cpu->brand[0] ? cpu->brand : cpu->vendor);
+    kprintf("          %s, family %u, model %u, stepping %u\n", cpu->vendor,
+            cpu->family, cpu->model, cpu->stepping);
+    kprintf("Features: %s\n", features);
+    kprintf("Machine:  %s\n", hypervisor != NULL ? hypervisor : "real hardware");
+    kprintf("Firmware: %s, started by %s %s\n", boot_firmware_name(boot_info()->firmware),
+            boot_info()->bootloader_name, boot_info()->bootloader_version);
+    kprintf("Screen:   %lu x %lu pixels\n", screen_width(), screen_height());
+    kprintf("Uptime:   %lu s\n", timer_uptime_ms() / 1000);
     kprintf("Kernel code is at %p\n", (void *)&cmd_info);
+}
+
+/* The kernel's messages since it started: `log`, or `log problems`. */
+static void cmd_log(const char *args)
+{
+    if (strcmp(args, "problems") == 0) {
+        klog_print_history(true);
+    } else if (*args == '\0') {
+        klog_print_history(false);
+    } else {
+        kprintf("Usage: log [problems]\n");
+    }
 }
 
 /* Sleep for some seconds (default 3). The shell thread sleeps; the CPU
@@ -238,6 +268,7 @@ static const struct command commands[] = {
     { "clear",    cmd_clear,    "clear the screen" },
     { "echo",     cmd_echo,     "print text: 'echo hi', or into a file: 'echo hi > a.txt' (>> adds)" },
     { "info",     cmd_info,     "show system information" },
+    { "log",      cmd_log,      "the kernel's messages since boot; 'log problems': only warnings" },
     { "mem",      cmd_mem,      "show the memory map and free RAM" },
     { "uptime",   cmd_uptime,   "time since boot" },
     { "date",     cmd_date,     "show the current date and time" },

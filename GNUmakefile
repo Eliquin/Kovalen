@@ -101,6 +101,17 @@ build/obj/%.o: src/%.c GNUmakefile
 	@echo "  CC   $<"
 	@gcc $(CFLAGS) -c $< -o $@
 
+# The build date shown on the boot screen (src/boot/build_info.c). That one
+# file is compiled with the date, and again whenever any other part of the
+# kernel was recompiled - so the date is that of the last real change, and
+# running `make` on an unchanged tree still does nothing.
+BUILD_DATE = $(shell date -u '+%Y-%m-%d %H:%M UTC')
+build/obj/boot/build_info.o: src/boot/build_info.c \
+                             $(filter-out build/obj/boot/build_info.o,$(OBJECTS)) GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $< ($(BUILD_DATE))"
+	@gcc $(CFLAGS) -DLEARNOS_BUILD_DATE='"$(BUILD_DATE)"' -c $< -o $@
+
 # --- step 2: assembly file -> object file -----------------------------------
 build/obj/%.asm.o: src/%.asm GNUmakefile
 	@mkdir -p $(dir $@)

@@ -35,6 +35,22 @@ void kputc(char c);
 void console_write(const char *text, size_t length);
 void kprintf(const char *format, ...) KPRINTF_FORMAT(1, 2);
 
+/*
+ * Run draw(context) while holding the console: nothing else prints, and
+ * the mouse pointer is hidden. For code that draws pictures with the
+ * screen_* functions (the boot screen). Not in interrupt handlers.
+ */
+void console_draw(void (*draw)(void *context), void *context);
+
+/*
+ * Print one complete line (or several, for a wrapped message), with the
+ * screen and the serial port getting different versions: colours for the
+ * screen, plain text for the serial log. Starts on a fresh line. Safe in
+ * interrupt handlers. Used by klog (lib/klog.h).
+ */
+void console_write_line(const char *screen_text, size_t screen_length,
+                        const char *serial_text, size_t serial_length);
+
 /* The mouse pointer moved to pixel (x, y): draw it there as soon as the
  * console is free. Safe in interrupt handlers. */
 void console_pointer_moved(int64_t x, int64_t y);

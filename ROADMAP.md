@@ -153,10 +153,15 @@ kernel and other apps keep running.
       interrupt handlers are parked instead of colliding with other output
 - [x] Line editor with history for the shell and for programs' `readline`
 - [x] `input` command and `inputtest` program; tests for every layer
+- [x] Boot screen: logo, every boot step with details (`[  OK  ]` /
+      `[ WARN ]` / `[FAILED]`), progress bar, a pause to read problems;
+      the kernel message history (`log`, `log problems`); CPU identification
+      (CPUID); a back buffer in RAM so scrolling never reads video memory
 
 ## Stage 7 - Graphics
 
-- [ ] Double-buffered drawing (no flicker), dirty-rectangle updates
+- [ ] Double-buffered drawing (no flicker), dirty-rectangle updates (the
+      console already keeps a back buffer in RAM; see drivers/screen.c)
 - [ ] Drawing library: rectangles, lines, images, transparency, clipping
 - [ ] Better fonts (larger, proportional, anti-aliased)
 - [ ] Image loading (BMP) for icons and wallpaper

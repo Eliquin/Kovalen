@@ -38,6 +38,7 @@
 #include "drivers/timer.h"
 #include "input/input.h"
 #include "lib/kprintf.h"
+#include "lib/klog.h"
 
 #define CMD_SET_RESOLUTION   0xE8
 #define CMD_SET_SCALING_1_1  0xE6
@@ -144,7 +145,7 @@ static void mouse_byte(uint8_t byte)
             input_devices_remove(INPUT_DEVICE_WHEEL | INPUT_DEVICE_5BUTTONS);
             expect_ack = true;
             ps2_send_async(PS2_MOUSE, CMD_ENABLE_REPORTING);
-            kprintf("[info] Mouse was reset; it works again (without the wheel)\n");
+            klog_info("Mouse was reset; it works again (without the wheel)");
             return;
         }
         /* It was a real packet's first byte after all. */
@@ -191,7 +192,7 @@ bool mouse_init(void)
         (void)ps2_receive(PS2_MOUSE, 200);
     if (!ok) {
         ps2_port_enable(PS2_MOUSE, false);
-        kprintf("[info] PS/2 mouse: none\n");
+        klog_info("PS/2 mouse: none");
         return false;
     }
 
@@ -222,7 +223,7 @@ bool mouse_init(void)
     vmmouse_enable();
 
     if (ps2_command(PS2_MOUSE, CMD_ENABLE_REPORTING) < 0)
-        kprintf("[warn] PS/2 mouse: could not switch reporting on\n");
+        klog_warn("PS/2 mouse: could not switch reporting on");
     ps2_port_enable(PS2_MOUSE, false);      /* ps2_start turns it back on */
     ps2_set_handler(PS2_MOUSE, mouse_byte);
     return true;

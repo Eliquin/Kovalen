@@ -8,11 +8,18 @@ It only targets one machine: a virtual PC (VMware or QEMU). No real hardware
 support, no 30 million lines of drivers - just the basics, so you can
 understand all of it.
 
-![LearnOS running](screenshot.png)
+![LearnOS starting](boot-screen.png)
+
+![The LearnOS shell](screenshot.png)
 
 ## What it can do
 
 - Boots on both BIOS and UEFI (using the [Limine](https://github.com/limine-bootloader/limine) bootloader)
+- A **boot screen**: the LearnOS logo, every boot step as it happens
+  (`[  OK  ]`, `[ WARN ]`, `[FAILED]`) with details under it - CPU model and
+  features, RAM, each PCI device, disks and partitions, ... - and a
+  progress bar. `log` shows the messages again later; `log problems` only
+  the warnings
 - Draws text on the screen pixel by pixel (its own font renderer)
 - Logs everything to the serial port (great for debugging)
 - Sets up the CPU's GDT, TSS (with emergency stacks) and IDT
@@ -60,7 +67,7 @@ understand all of it.
   `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
   `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `df`,
   `sync`, `disks`, `lspci`, `mount`, `umount`, `format`, `fsck`, `keymap`,
-  `input`, `crash`, `reboot`, `shutdown`
+  `input`, `log`, `crash`, `reboot`, `shutdown`
 - An automated in-kernel test suite (`make test`)
 
 See [ROADMAP.md](ROADMAP.md) for where it's going: the goal is a simple
@@ -148,6 +155,8 @@ Read the files in the order the computer runs them:
 | 45 | `src/drivers/screen.c`, `src/lib/kprintf.c` (again) | UTF-8 and escape codes; drawing a pointer over text; messages from interrupt handlers |
 | 46 | `src/lib/line_edit.c` | A line editor with history, shared by the shell and programs |
 | 47 | `src/proc/syscall_input.c`, `user/programs/inputtest.c` | Giving a program the keyboard and mouse, safely |
+| 48 | `src/lib/klog.c`, `src/arch/x86_64/cpu_info.c` | Status messages with a history; asking the CPU what it is (CPUID) |
+| 49 | `src/boot/boot_screen.c`, `src/drivers/screen.c` (again) | The boot screen: a text window, scaled letters, a progress bar; the back buffer that makes scrolling fast |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -168,7 +177,12 @@ You only need the file `learnos.iso`.
    - **Add… → Serial Port → Use output file**, e.g.
      `C:\Users\<you>\Documents\learnos-serial.txt`.
      The kernel writes its log there, so you can read it even after a crash.
-6. Finish, then **Power on**.
+6. Finish, then **Power on**. The boot screen lists every step and what it
+   found. If everything is `[  OK  ]` the shell starts after a moment; if a
+   step reports a problem the screen stays up (up to 15 seconds, any key
+   continues) so you can read it. `log` shows all the messages again,
+   `log problems` only the warnings. (To skip the pause, add
+   `cmdline: nopause` under `/LearnOS` in `limine.conf`.)
 7. Click inside the VM window to type. The mouse doesn't need to be
    captured: LearnOS uses VMware's absolute pointer, so it simply follows
    your mouse over the window (you see LearnOS's own arrow there). If the

@@ -13,6 +13,7 @@
 #include "arch/x86_64/io.h"
 #include "arch/x86_64/cpu.h"
 #include "lib/kprintf.h"
+#include "lib/klog.h"
 #include "lib/string.h"
 
 #define MAX_TABLE_SIZE  (4u << 20)      /* refuse absurd lengths (a DSDT is ~10-200 KiB) */
@@ -77,7 +78,7 @@ static struct acpi_header *map_table(uint64_t physical)
         return NULL;
     h = vmm_map_physical(physical, length, 0);
     if (h != NULL && !checksum_ok(h, length)) {
-        kprintf("[warn] ACPI: table %.4s has a bad checksum\n", h->signature);
+        klog_warn("ACPI: table %.4s has a bad checksum", h->signature);
         vmm_unmap_physical(h, length);
         return NULL;
     }
@@ -114,6 +115,39 @@ static uint64_t find_table(const struct acpi_rsdp *rsdp, const char *signature)
     }
     unmap_table(root);
     return found;
+}
+
+/*
+ * The signatures of all tables in the root table, "FACP APIC HPET ...",
+ * for the boot log. Always '\0'-terminated; cut short if out is full.
+ */
+static void list_tables(const struct acpi_rsdp *rsdp, char *out, size_t size)
+{
+    out[0] = '\0';
+    bool extended = rsdp->revision >= 2 && rsdp->xsdt_address != 0;
+    struct acpi_header *root = map_table(extended ? rsdp->xsdt_address : rsdp->rsdt_address);
+    if (root == NULL)
+        return;
+    size_t entry_size = extended ? 8 : 4;
+    size_t count = (root->length - sizeof *root) / entry_size;
+    const uint8_t *entries = (const uint8_t *)(root + 1);
+    size_t length = 0;
+    for (size_t i = 0; i < count && length + 6 <= size; i++) {
+        uint64_t address = 0;
+        memcpy(&address, entries + i * entry_size, entry_size);
+        struct acpi_header *h = vmm_map_physical(address, sizeof *h, 0);
+        if (h == NULL)
+            continue;
+        if (length > 0)
+            out[length++] = ' ';
+        for (int c = 0; c < 4; c++) {
+            char ch = h->signature[c];
+            out[length++] = ch >= 0x20 && ch < 0x7F ? ch : '?';
+        }
+        out[length] = '\0';
+        vmm_unmap_physical(h, sizeof *h);
+    }
+    unmap_table(root);
 }
 
 /* One AML integer as used in a package: 0x0A nn (byte), 0x0B nnnn (word),
@@ -174,7 +208,7 @@ void acpi_init(void)
 {
     uint64_t rsdp_physical = boot_info()->acpi_rsdp_physical;
     if (rsdp_physical == 0) {
-        kprintf("[warn] ACPI: no tables found; power-off won't work\n");
+        klog_warn("ACPI: no tables found; power-off won't work");
         return;
     }
     struct acpi_rsdp *rsdp = vmm_map_physical(rsdp_physical, sizeof *rsdp, 0);
@@ -183,15 +217,30 @@ void acpi_init(void)
     bool valid = memcmp(rsdp->signature, "RSD PTR ", 8) == 0 && checksum_ok(rsdp, 20) &&
                  (rsdp->revision < 2 || checksum_ok(rsdp, sizeof *rsdp));
     uint64_t fadt_physical = valid ? find_table(rsdp, "FACP") : 0;
+    /* For the boot log: which ACPI version, who made the tables, which
+     * tables there are. */
+    char oem[7] = "";
+    char tables[128] = "";
+    uint8_t revision = rsdp->revision;
+    if (valid) {
+        for (int i = 0; i < 6; i++)
+            oem[i] = rsdp->oem_id[i] >= 0x20 && rsdp->oem_id[i] < 0x7F ? rsdp->oem_id[i] : ' ';
+        oem[6] = '\0';
+        for (int i = 5; i >= 0 && oem[i] == ' '; i--)
+            oem[i] = '\0';
+        list_tables(rsdp, tables, sizeof tables);
+    }
     vmm_unmap_physical(rsdp, sizeof *rsdp);
     if (!valid) {
-        kprintf("[warn] ACPI: the RSDP is damaged\n");
+        klog_warn("ACPI: the RSDP is damaged");
         return;
     }
+    klog_ok("ACPI %s tables from \"%s\"", revision >= 2 ? "2.0+" : "1.0", oem);
+    klog_detail("Tables: %s", tables[0] ? tables : "(none)");
 
     struct acpi_header *fadt = map_table(fadt_physical);
     if (fadt == NULL) {
-        kprintf("[warn] ACPI: no FADT; power-off won't work\n");
+        klog_warn("ACPI: no FADT; power-off won't work");
         return;
     }
     const uint8_t *f = (const uint8_t *)fadt;
@@ -218,7 +267,7 @@ void acpi_init(void)
     bool s5 = dsdt != NULL && parse_s5(dsdt, &a, &b);
     unmap_table(dsdt);
     if (!s5 || pm1a == 0 || pm1a > 0xFFFF || pm1b > 0xFFFF) {
-        kprintf("[warn] ACPI: no usable power-off (S5) information\n");
+        klog_warn("ACPI: no usable power-off (S5) information");
         return;
     }
     power.pm1a_control = (uint16_t)pm1a;
@@ -226,7 +275,8 @@ void acpi_init(void)
     power.sleep_type_a = a & 7;
     power.sleep_type_b = b & 7;
     power.ready = true;
-    kprintf("[ ok ] ACPI: power-off ready (PM1a control port 0x%x)\n", power.pm1a_control);
+    klog_detail("Power-off ready: PM1a control port 0x%x, sleep type %u",
+                power.pm1a_control, power.sleep_type_a);
 }
 
 bool acpi_can_power_off(void)

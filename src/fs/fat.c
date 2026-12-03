@@ -34,6 +34,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
+#include "lib/klog.h"
 #include "lib/time.h"
 #include "lib/panic.h"
 
@@ -322,7 +323,7 @@ static int window_flush(struct fat_volume *v)
         if (block_write(v->dev, fat_copy_sector(v, copy, v->window_sector), 1, v->window) == 0)
             written++;
         else
-            kprintf("[warn] fat: can't write FAT #%u, sector %u\n", copy + 1, v->window_sector);
+            klog_warn("fat: can't write FAT #%u, sector %u", copy + 1, v->window_sector);
     }
     if (written == 0)
         return -EIO;
@@ -1882,7 +1883,7 @@ static void fat_unmount(struct filesystem *fs)
         if (err == 0)
             err = fat_sync(fs);
         if (err < 0)
-            kprintf("[warn] fat: %s: writing failed while unmounting (%s)\n",
+            klog_warn("fat: %s: writing failed while unmounting (%s)",
                     v->dev->name, error_name(err));
     }
     block_put_user(v->dev);
@@ -2027,7 +2028,7 @@ int fat_mount(struct block_device *dev, struct filesystem **out)
     err = fat_raw_get(v, 1, &fat1);
     v->was_dirty = err == 0 && !(fat1 & FAT1_CLEAN);
     if (!(fat1 & FAT1_NO_ERRORS) && err == 0)
-        kprintf("[warn] fat: %s: the volume has recorded disk errors\n", dev->name);
+        klog_warn("fat: %s: the volume has recorded disk errors", dev->name);
 
     /* FSInfo is only a hint, and only believable after a clean unmount. */
     if (v->fsinfo_sector && block_read(dev, v->fsinfo_sector, 1, v->io) == 0) {
@@ -2043,11 +2044,11 @@ int fat_mount(struct block_device *dev, struct filesystem **out)
     kfree(boot);
 
     if (v->was_dirty)
-        kprintf("[warn] fat: %s was not unmounted cleanly; run \"fsck\" to check it\n",
+        klog_warn("fat: %s was not unmounted cleanly; run \"fsck\" to check it",
                 dev->name);
     /* Mark it in use: if we crash now, the next mount will know. */
     if (!v->read_only && (set_clean(v, false) < 0 || window_flush(v) < 0)) {
-        kprintf("[warn] fat: %s: can't write to the volume; mounting read-only\n", dev->name);
+        klog_warn("fat: %s: can't write to the volume; mounting read-only", dev->name);
         v->window_dirty = false;
         v->read_only = true;
     }

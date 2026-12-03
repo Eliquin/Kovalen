@@ -9,6 +9,7 @@
 #include "lib/errno.h"
 #include "lib/format.h"
 #include "lib/kprintf.h"
+#include "lib/klog.h"
 #include "mm/kheap.h"
 
 #define MAX_DEVICES 64
@@ -109,17 +110,17 @@ void storage_automount(void)
             continue;
         int err = storage_mount(dev, NULL, path);
         if (err < 0) {
-            kprintf("[warn] %s: can't mount its FAT32 volume (%s)\n", dev->name,
+            klog_warn("%s: can't mount its FAT32 volume (%s)", dev->name,
                     error_name(err));
             continue;
         }
         struct fs_info info;
         if (vfs_statfs(path, &info) == 0)
-            kprintf("[ ok ] %s: FAT32 \"%s\" mounted at %s (%lu MiB free of %lu)\n",
+            klog_ok("%s: FAT32 \"%s\" mounted at %s (%lu MiB free of %lu)",
                     dev->name, info.label, path, info.free_bytes >> 20,
                     info.total_bytes >> 20);
         else
-            kprintf("[ ok ] %s: FAT32 mounted at %s\n", dev->name, path);
+            klog_ok("%s: FAT32 mounted at %s", dev->name, path);
     }
 }
 

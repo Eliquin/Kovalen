@@ -41,6 +41,7 @@
 #include "arch/x86_64/pic.h"
 #include "sync/spinlock.h"
 #include "lib/kprintf.h"
+#include "lib/klog.h"
 #include "lib/errno.h"
 
 #define DATA_PORT    0x60
@@ -162,10 +163,8 @@ static bool write_config(uint8_t config)
 bool ps2_init(void)
 {
     /* With no controller, the ports read as all ones ("floating bus"). */
-    if (inb(STATUS_PORT) == 0xFF) {
-        kprintf("[info] PS/2: no controller\n");
-        return false;
-    }
+    if (inb(STATUS_PORT) == 0xFF)
+        return false;                   /* the caller reports it */
 
     /* 1. Silence both devices and throw away anything already waiting. */
     controller_command(CMD_DISABLE_PORT1);
@@ -176,7 +175,7 @@ bool ps2_init(void)
      *    scancode decoder speaks set 1). */
     int config = read_config();
     if (config < 0) {
-        kprintf("[warn] PS/2: the controller does not answer\n");
+        klog_warn("PS/2: the controller does not answer");
         return false;
     }
     config &= ~(CONFIG_IRQ1 | CONFIG_IRQ12);
@@ -187,7 +186,7 @@ bool ps2_init(void)
     /* 3. The controller's self test. Some controllers reset their
      *    configuration while testing, so write it again afterwards. */
     if (controller_query(CMD_SELF_TEST) != SELF_TEST_OK) {
-        kprintf("[warn] PS/2: controller self test failed\n");
+        klog_warn("PS/2: controller self test failed");
         return false;
     }
     write_config((uint8_t)config);
@@ -211,7 +210,7 @@ bool ps2_init(void)
 
     controller_ok = port_present[PS2_KEYBOARD] || port_present[PS2_MOUSE];
     if (!controller_ok)
-        kprintf("[warn] PS/2: neither port works\n");
+        klog_warn("PS/2: neither port works");
     return controller_ok;
 }
 

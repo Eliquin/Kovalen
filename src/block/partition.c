@@ -29,6 +29,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
+#include "lib/klog.h"
 
 #define MAX_PARTITIONS   32
 #define MAX_LOGICAL      24          /* extended partition chain length limit */
@@ -53,8 +54,8 @@ static void add(struct scan *s, uint64_t start, uint64_t sectors, const char *ty
 {
     if (sectors == 0 || start == 0 || start >= s->disk->sectors ||
         sectors > s->disk->sectors - start) {
-        kprintf("[warn] %s: ignoring a partition outside the disk "
-                "(start %lu, %lu sectors)\n", s->disk->name, start, sectors);
+        klog_warn("%s: ignoring a partition outside the disk "
+                "(start %lu, %lu sectors)", s->disk->name, start, sectors);
         return;
     }
     if (s->count == MAX_PARTITIONS)
@@ -195,12 +196,12 @@ static void scan_gpt(struct scan *s)
         return;
     s->count = 0;
     if (scan_gpt_at(s, s->disk->sectors - 1)) {
-        kprintf("[warn] %s: the main GPT is damaged; using the backup copy\n",
+        klog_warn("%s: the main GPT is damaged; using the backup copy",
                 s->disk->name);
         return;
     }
     s->count = 0;
-    kprintf("[warn] %s: the GPT partition table is damaged (both copies)\n", s->disk->name);
+    klog_warn("%s: the GPT partition table is damaged (both copies)", s->disk->name);
 }
 
 /* ---------------------------------------------------------- registering -- */

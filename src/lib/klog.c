@@ -1,0 +1,357 @@
+/*
+ * klog.c - status messages with tags, colours, wrapping and a history.
+ * See klog.h for what it is for.
+ */
+#include <stdarg.h>
+#include "lib/klog.h"
+#include "lib/kprintf.h"
+#include "lib/string.h"
+#include "drivers/screen.h"
+#include "drivers/timer.h"
+#include "sync/spinlock.h"
+
+/* --------------------------------------------------------- the look -- */
+
+/* Every tag is 8 characters plus a space, so the messages line up. */
+#define TAG_WIDTH 9
+/* Details hang under the message text: 9 spaces, a dot, a space. */
+#define DETAIL_INDENT 11
+
+struct level_style {
+    const char *tag;            /* exactly 8 visible characters         */
+    const char *tag_color;      /* escape code for the tag              */
+    const char *text_color;     /* ... and for the message ("" = normal) */
+};
+
+/* ANSI colour codes: 92 green, 96 cyan, 93 yellow, 91 red, 37 grey. */
+static const struct level_style styles[] = {
+    [KLOG_OK]     = { "[  OK  ]", "\x1b[92m", "" },
+    [KLOG_INFO]   = { "[ INFO ]", "\x1b[96m", "" },
+    [KLOG_WARN]   = { "[ WARN ]", "\x1b[93m", "\x1b[93m" },
+    [KLOG_FAIL]   = { "[FAILED]", "\x1b[91m", "\x1b[91m" },
+    [KLOG_DETAIL] = { "",         "",         "\x1b[37m" },
+};
+#define COLOR_RESET "\x1b[0m"
+
+/* ------------------------------------------------------- rendering -- */
+
+/* A bounded string builder: appends never overflow, `length` keeps
+ * counting so a cut-off can be detected. */
+struct builder {
+    char  *out;
+    size_t size, length;
+};
+
+static void add(struct builder *b, const char *text, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (b->length + 1 < b->size)
+            b->out[b->length] = text[i];
+        b->length++;
+    }
+    if (b->size > 0)
+        b->out[b->length < b->size ? b->length : b->size - 1] = '\0';
+}
+
+static void add_str(struct builder *b, const char *text)
+{
+    add(b, text, strlen(text));
+}
+
+static void add_spaces(struct builder *b, unsigned n)
+{
+    while (n-- > 0)
+        add(b, " ", 1);
+}
+
+/* Characters on screen of n bytes of UTF-8 (continuation bytes don't count). */
+static unsigned visible_length(const char *text, size_t n)
+{
+    unsigned count = 0;
+    for (size_t i = 0; i < n; i++)
+        if (((uint8_t)text[i] & 0xC0) != 0x80)
+            count++;
+    return count;
+}
+
+/* Bytes of the first `chars` characters of a UTF-8 string of n bytes. */
+static size_t bytes_for_chars(const char *text, size_t n, unsigned chars)
+{
+    size_t i = 0;
+    while (i < n && chars > 0) {
+        i++;
+        while (i < n && ((uint8_t)text[i] & 0xC0) == 0x80)
+            i++;
+        chars--;
+    }
+    return i;
+}
+
+size_t klog_render(enum klog_level level, const char *text, unsigned width,
+                   bool colors, char *out, size_t size)
+{
+    struct builder b = { out, size, 0 };
+    if (size > 0)
+        out[0] = '\0';
+    if ((unsigned)level > KLOG_DETAIL)
+        level = KLOG_INFO;
+    const struct level_style *style = &styles[level];
+    unsigned indent;
+
+    if (level == KLOG_DETAIL) {
+        add_spaces(&b, TAG_WIDTH);
+        if (colors)
+            add_str(&b, style->text_color);
+        add_str(&b, "\xC2\xB7 ");       /* a middle dot (U+00B7) */
+        indent = DETAIL_INDENT;
+    } else {
+        if (colors)
+            add_str(&b, style->tag_color);
+        add_str(&b, style->tag);
+        if (colors) {
+            add_str(&b, COLOR_RESET);
+            add_str(&b, style->text_color);
+        }
+        add(&b, " ", 1);
+        indent = TAG_WIDTH;
+    }
+    /* Too narrow to wrap sensibly: don't. */
+    if (width <= indent + 8)
+        width = 0;
+
+    /* Word wrap: words go on the line while they fit; a word longer than
+     * a whole line is cut into line-sized pieces. */
+    unsigned column = indent;
+    const char *p = text;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\n')
+            p++;
+        if (*p == '\0')
+            break;
+        const char *word = p;
+        while (*p != '\0' && *p != ' ' && *p != '\n')
+            p++;
+        size_t word_bytes = (size_t)(p - word);
+        unsigned word_chars = visible_length(word, word_bytes);
+
+        bool first = column == indent;
+        if (width != 0 && !first && column + 1 + word_chars > width) {
+            add(&b, "\n", 1);
+            add_spaces(&b, indent);
+            column = indent;
+            first = true;
+        }
+        if (!first) {
+            add(&b, " ", 1);
+            column++;
+        }
+        while (width != 0 && column + word_chars > width) {
+            /* Only for words longer than a line: cut. */
+            unsigned fit = width - column;
+            size_t n = bytes_for_chars(word, word_bytes, fit);
+            add(&b, word, n);
+            add(&b, "\n", 1);
+            add_spaces(&b, indent);
+            column = indent;
+            word += n;
+            word_bytes -= n;
+            word_chars -= fit;
+        }
+        add(&b, word, word_bytes);
+        column += word_chars;
+    }
+    if (colors && (style->text_color[0] != '\0'))
+        add_str(&b, COLOR_RESET);
+    return b.length < size ? b.length : (size > 0 ? size - 1 : 0);
+}
+
+/* --------------------------------------------------------- history -- */
+
+/*
+ * A fixed table: no memory allocation, so klog works before the heap
+ * exists and in interrupt handlers. The boot's messages fill it from the
+ * start and stay; after the boot, new messages cycle through the slots
+ * that are left. Messages longer than a slot are kept cut short (the
+ * screen showed them whole).
+ */
+#define HISTORY_SLOTS     384
+#define HISTORY_TEXT_MAX  160
+#define RUNTIME_MIN_SLOTS 64            /* always room for later messages */
+
+struct history_entry {
+    uint64_t time_ms;                   /* since the timer started        */
+    uint8_t  level;
+    char     text[HISTORY_TEXT_MAX];
+};
+
+static struct history_entry history[HISTORY_SLOTS];
+static size_t history_boot_count;      /* entries [0, this) are the boot's   */
+static size_t history_runtime_next;    /* next slot for a later message      */
+static size_t history_runtime_count;   /* later messages stored (<= slots)  */
+static bool   history_booting = true;
+static uint64_t history_lost;          /* boot messages that didn't fit     */
+static struct klog_counts counts;
+static struct spinlock history_lock = SPINLOCK_INIT("klog");
+
+static void remember(enum klog_level level, const char *text)
+{
+    uint64_t flags = spin_lock_irqsave(&history_lock);
+    struct history_entry *e = NULL;
+    if (history_booting) {
+        if (history_boot_count < HISTORY_SLOTS - RUNTIME_MIN_SLOTS)
+            e = &history[history_boot_count++];
+        else
+            history_lost++;
+    } else {
+        size_t slots = HISTORY_SLOTS - history_boot_count;
+        e = &history[history_boot_count + history_runtime_next];
+        history_runtime_next = (history_runtime_next + 1) % slots;
+        if (history_runtime_count < slots)
+            history_runtime_count++;
+    }
+    if (e != NULL) {
+        e->time_ms = timer_uptime_ms();
+        e->level = (uint8_t)level;
+        strlcpy(e->text, text, sizeof e->text);
+    }
+    switch (level) {
+    case KLOG_OK:   counts.ok++;   break;
+    case KLOG_INFO: counts.info++; break;
+    case KLOG_WARN: counts.warn++; break;
+    case KLOG_FAIL: counts.fail++; break;
+    default:        break;
+    }
+    spin_unlock_irqrestore(&history_lock, flags);
+}
+
+void klog_get_counts(struct klog_counts *out)
+{
+    uint64_t flags = spin_lock_irqsave(&history_lock);
+    *out = counts;
+    spin_unlock_irqrestore(&history_lock, flags);
+}
+
+void klog_boot_finished(void)
+{
+    uint64_t flags = spin_lock_irqsave(&history_lock);
+    history_booting = false;
+    spin_unlock_irqrestore(&history_lock, flags);
+}
+
+/* ---------------------------------------------------------- output -- */
+
+/* Sizes for one message: the text, then its rendered screen version
+ * (with colour codes and wrapping indents, so it can grow ~2x). Kept
+ * modest: klog may run on an interrupt handler's stack. */
+#define MESSAGE_MAX 320
+#define SCREEN_MAX  (MESSAGE_MAX * 2 + 64)
+
+/*
+ * The width to wrap at: one less than the console's width. A line that
+ * filled the very last column would make the console wrap by itself, and
+ * the '\n' after it would then leave an empty line.
+ */
+static unsigned wrap_width(void)
+{
+    uint64_t columns = screen_window_columns();
+    return columns > 1 ? (unsigned)(columns - 1) : 0;
+}
+
+void klog(enum klog_level level, const char *format, ...)
+{
+    char text[MESSAGE_MAX];
+    va_list args;
+    va_start(args, format);
+    kvsnprintf(text, sizeof text, format, args);
+    va_end(args);
+
+    remember(level, text);
+
+    char screen[SCREEN_MAX], serial[MESSAGE_MAX + 24];
+    size_t screen_length = klog_render(level, text, wrap_width(), true,
+                                       screen, sizeof screen - 1);
+    size_t serial_length = klog_render(level, text, 0, false, serial, sizeof serial - 1);
+    screen[screen_length++] = '\n';
+    serial[serial_length++] = '\n';
+    console_write_line(screen, screen_length, serial, serial_length);
+}
+
+/* One remembered message, with the time in front: "[   0.412] [  OK  ] ...".
+ * Not for interrupt handlers (the `log` command only). */
+static void print_entry(const struct history_entry *e)
+{
+    enum { STAMP_WIDTH = 11 };          /* "[   0.412] " */
+    char screen[SCREEN_MAX];
+    unsigned width = wrap_width();
+    size_t n = klog_render((enum klog_level)e->level, e->text,
+                           width > STAMP_WIDTH ? width - STAMP_WIDTH : 0,
+                           true, screen, sizeof screen);
+
+    /* The time stamp, then the message; continuation lines get the
+     * stamp's width as extra indent so the columns stay lined up. */
+    char line[SCREEN_MAX * 2 + 32];     /* room for an indent on every line */
+    struct builder b = { line, sizeof line, 0 };
+    char stamp[32];
+    ksnprintf(stamp, sizeof stamp, "\x1b[36m[%4lu.%03lu]\x1b[0m ",
+              e->time_ms / 1000, e->time_ms % 1000);
+    add_str(&b, stamp);
+    for (size_t i = 0; i < n; i++) {
+        add(&b, &screen[i], 1);
+        if (screen[i] == '\n')
+            add_spaces(&b, STAMP_WIDTH);
+    }
+    add(&b, "\n", 1);
+    console_write(line, b.length < sizeof line ? b.length : sizeof line - 1);
+}
+
+void klog_print_history(bool problems_only)
+{
+    /*
+     * Copy the entries out first: printing takes a while, and new messages
+     * must not wait for it (or change the table under our feet).
+     * One entry at a time, so no big buffer is needed.
+     */
+    uint64_t flags = spin_lock_irqsave(&history_lock);
+    size_t boot = history_boot_count, runtime = history_runtime_count;
+    size_t next = history_runtime_next;
+    uint64_t lost = history_lost;
+    spin_unlock_irqrestore(&history_lock, flags);
+
+    size_t slots = HISTORY_SLOTS - boot;
+    size_t total = boot + runtime;
+    bool showing_details = false;       /* the last message was shown */
+    size_t shown = 0;
+    for (size_t i = 0; i < total; i++) {
+        size_t index;
+        if (i < boot)
+            index = i;
+        else if (runtime < slots)
+            index = i;                  /* not wrapped around yet */
+        else
+            index = boot + (next + (i - boot)) % slots;
+
+        struct history_entry e;
+        flags = spin_lock_irqsave(&history_lock);
+        e = history[index];
+        spin_unlock_irqrestore(&history_lock, flags);
+
+        if (problems_only) {
+            if (e.level == KLOG_DETAIL) {
+                if (!showing_details)
+                    continue;
+            } else {
+                showing_details = e.level == KLOG_WARN || e.level == KLOG_FAIL;
+                if (!showing_details)
+                    continue;
+            }
+        }
+        if (i == boot && boot > 0 && runtime > 0 && !problems_only)
+            kprintf("\x1b[90m--- after the boot ---\x1b[0m\n");
+        print_entry(&e);
+        shown++;
+    }
+    if (lost > 0)
+        kprintf("(%lu boot message(s) did not fit in the history)\n", lost);
+    if (problems_only && shown == 0)
+        kprintf("No warnings or failures since the computer started.\n");
+}

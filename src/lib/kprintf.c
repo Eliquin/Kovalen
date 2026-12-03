@@ -196,6 +196,55 @@ void kprintf_unlocked(const char *format, ...)
     va_end(args);
 }
 
+void console_draw(void (*draw)(void *context), void *context)
+{
+    KASSERT(!in_interrupt());
+    console_lock_for_output();
+    draw(context);
+    console_unlock();
+}
+
+/*
+ * One finished log line: the screen gets `screen_text` (with colour escape
+ * codes), the serial port `serial_text` (plain). If the screen's cursor is
+ * in the middle of a line (a program was printing, someone is typing), a
+ * line break comes first, so the message never sticks to other text.
+ */
+static void write_line_locked(const char *screen_text, size_t screen_length,
+                              const char *serial_text, size_t serial_length)
+{
+    if (!screen_at_line_start())
+        screen_putc('\n');
+    for (size_t i = 0; i < serial_length; i++)
+        serial_putc(serial_text[i]);
+    for (size_t i = 0; i < screen_length; i++)
+        screen_putc(screen_text[i]);
+}
+
+void console_write_line(const char *screen_text, size_t screen_length,
+                        const char *serial_text, size_t serial_length)
+{
+    if (in_interrupt()) {
+        if (!spin_trylock(&console_lock)) {
+            /* Busy: park the plain version (see the top). It starts with
+             * a line break, as we can't look at the screen's cursor. */
+            park_char('\n', NULL);
+            for (size_t i = 0; i < serial_length; i++)
+                park_char(serial_text[i], NULL);
+            return;
+        }
+        screen_update_begin();
+        print_parked_locked();
+        write_line_locked(screen_text, screen_length, serial_text, serial_length);
+        screen_update_end();
+        spin_unlock(&console_lock);
+        return;
+    }
+    console_lock_for_output();
+    write_line_locked(screen_text, screen_length, serial_text, serial_length);
+    console_unlock();
+}
+
 void console_write(const char *text, size_t length)
 {
     KASSERT(!in_interrupt());

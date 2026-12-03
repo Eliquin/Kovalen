@@ -16,7 +16,8 @@
  * PHASE 1 - kmain(), still on the bootloader's stack and page tables:
  *   serial port      -> so we can report problems from the very start
  *   boot info        -> copy what Limine told us, before we free its memory
- *   screen           -> so kprintf works
+ *   screen           -> so kprintf works; then the boot screen
+ *                       (boot/boot_screen.c) and the CPU identification
  *   GDT + TSS, IDT   -> so CPU exceptions produce a report, not a reset
  *   physical memory  -> so we can get RAM
  *   virtual memory   -> our own page tables; switch to them
@@ -24,8 +25,20 @@
  *
  * PHASE 2 - kmain_phase2(), entirely on our own memory:
  *   reclaim the bootloader's memory, kernel heap, scheduler (from here on
- *   we are thread "main"), PIC, timer, real-time clock, keyboard,
- *   interrupts on, then the shell (or, in test mode, the kernel tests)
+ *   we are thread "main"), PIC, timer, real-time clock, user mode,
+ *   interrupts on, keyboard and mouse, ACPI, PCI, disks, files, then the
+ *   shell (or, in test mode, the kernel tests)
+ *
+ * THE BOOT LOG
+ * Every step reports what it found through klog (lib/klog.h): a line with
+ * a status tag - [  OK  ], [ INFO ], [ WARN ] or [FAILED] - and indented
+ * detail lines under it. The boot screen shows them as they come, with a
+ * progress bar (the STEP lines below); the `log` command shows them again
+ * later. Nothing here stops the boot unless the kernel truly cannot run:
+ * missing devices are reported and skipped.
+ *
+ * Add "nopause" to the command line in limine.conf to skip the short
+ * pause at the end of the boot screen.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -45,6 +58,11 @@
 #include "drivers/vmmouse.h"
 #include "input/input.h"
 #include "lib/kprintf.h"
+#include "lib/klog.h"
+#include "boot/boot_screen.h"
+#include "arch/x86_64/cpu_info.h"
+#include "input/keymap.h"
+#include "fs/vfs.h"
 #include "lib/panic.h"
 #include "mm/memory.h"
 #include "mm/pmm.h"
@@ -149,6 +167,190 @@ void print_memory_map(void)
 }
 
 /* --------------------------------------------------------------------------
+ * The boot log: what each step found, for the boot screen (and `log`).
+ * -------------------------------------------------------------------------- */
+
+#define KIB(bytes) ((bytes) / 1024)
+#define MIB(bytes) ((bytes) / (1024 * 1024))
+
+/* The linker script marks where each part of the kernel image is. */
+extern char __kernel_start[], __kernel_end[];
+extern char __kernel_text_start[], __kernel_text_end[];
+extern char __kernel_rodata_start[], __kernel_rodata_end[];
+extern char __kernel_data_start[], __kernel_data_end[];
+
+static void log_bootloader(void)
+{
+    const struct boot_info *boot = boot_info();
+    klog_ok("Bootloader handoff: %s%s%s", boot->bootloader_name,
+            boot->bootloader_version[0] ? " " : "", boot->bootloader_version);
+    klog_detail("Started by %s firmware", boot_firmware_name(boot->firmware));
+    klog_detail("Kernel loaded at physical address %p, running at %p",
+                (void *)boot->kernel_physical_base, (void *)boot->kernel_virtual_base);
+    klog_detail("Command line: %s", boot->cmdline[0] ? boot->cmdline : "(empty)");
+    klog_detail("%lu memory map entries, %lu file(s) loaded with the kernel",
+                (uint64_t)boot->memory_count, (uint64_t)boot->module_count);
+    if (boot->memory_dropped > 0)
+        klog_warn("%lu memory map entries ignored (more than %d)", boot->memory_dropped,
+                  BOOT_MAX_MEMORY_REGIONS);
+}
+
+static void log_screen(void)
+{
+    const struct boot_info *boot = boot_info();
+    klog_ok("Display: %lu x %lu pixels, 32-bit colour", boot->framebuffer_width,
+            boot->framebuffer_height);
+    klog_detail("Text console: %lu x %lu characters", screen_columns(), screen_rows());
+    klog_detail("Framebuffer at physical address %p, %lu bytes per row",
+                (void *)boot->framebuffer_physical, boot->framebuffer_pitch);
+}
+
+static void log_cpu(void)
+{
+    const struct cpu_info *cpu = cpu_info();
+    klog_ok("CPU: %s", cpu->brand[0] ? cpu->brand : cpu->vendor);
+    klog_detail("%s, family %u, model %u, stepping %u", cpu->vendor, cpu->family,
+                cpu->model, cpu->stepping);
+    char features[256];
+    cpu_info_feature_names(features, sizeof features);
+    klog_detail("Features: %s", features[0] ? features : "(none reported)");
+    if (cpu->physical_address_bits > 0)
+        klog_detail("Addresses: %u-bit physical, %u-bit virtual",
+                    cpu->physical_address_bits, cpu->virtual_address_bits);
+    klog_detail("Logical processors: %u (LearnOS uses one)", cpu->logical_processors);
+    const char *hypervisor = cpu_hypervisor_name();
+    if (hypervisor != NULL)
+        klog_detail("Running in a virtual machine: %s", hypervisor);
+    else
+        klog_detail("Running on real hardware (no hypervisor reported)");
+}
+
+static void log_cpu_tables(void)
+{
+    klog_ok("CPU tables loaded: GDT, TSS and IDT");
+    klog_detail("GDT: kernel and user code/data segments, plus the TSS");
+    klog_detail("TSS: emergency stacks for double faults, NMIs and machine checks");
+    klog_detail("IDT: 32 CPU exception handlers and 16 hardware interrupt handlers");
+}
+
+/* What the memory map says, added up by kind. */
+static void log_physical_memory(void)
+{
+    const struct boot_info *boot = boot_info();
+    uint64_t ram = 0, bootloader = 0, kernel = 0, acpi = 0, bad = 0;
+    uint64_t reserved_regions = 0;
+    for (size_t i = 0; i < boot->memory_count; i++) {
+        const struct boot_memory_region *r = &boot->memory[i];
+        switch (r->type) {
+        case BOOT_MEMORY_USABLE:                 ram += r->length; break;
+        case BOOT_MEMORY_BOOTLOADER_RECLAIMABLE: ram += r->length; bootloader += r->length; break;
+        case BOOT_MEMORY_KERNEL:                 ram += r->length; kernel += r->length; break;
+        case BOOT_MEMORY_ACPI_RECLAIMABLE:
+        case BOOT_MEMORY_ACPI_NVS:               ram += r->length; acpi += r->length; break;
+        case BOOT_MEMORY_BAD:                    bad += r->length; break;
+        case BOOT_MEMORY_RESERVED:               reserved_regions++; break;
+        default:                                 break;
+        }
+    }
+    struct pmm_stats p;
+    pmm_get_stats(&p);
+    klog_ok("Physical memory: %lu MiB of RAM, %lu MiB free", MIB(ram), free_mib());
+    klog_detail("%lu usable region(s); page bitmap uses %lu KiB",
+                p.region_count, KIB(p.bitmap_pages * PAGE_SIZE));
+    klog_detail("Kernel and programs: %lu KiB; ACPI tables: %lu KiB",
+                KIB(kernel), KIB(acpi));
+    klog_detail("Bootloader data: %lu KiB (given back once we no longer need it)",
+                KIB(bootloader));
+    /* Reserved areas are mostly device address ranges, not RAM: count
+     * them rather than add up their (often huge) sizes. */
+    klog_detail("%lu area(s) reserved for the firmware and devices", reserved_regions);
+    if (bad > 0)
+        klog_warn("%lu KiB of RAM is marked as broken and will not be used", KIB(bad));
+    if (p.lost_pages > 0)
+        klog_warn("%lu usable pages ignored (too many memory regions)", p.lost_pages);
+}
+
+static void log_virtual_memory(void)
+{
+    struct vmm_stats v;
+    vmm_get_stats(&v);
+    klog_ok("Virtual memory: the kernel's own page tables are active");
+    klog_detail("Kernel image: %lu KiB at %p (code %lu KiB, constants %lu KiB, data %lu KiB)",
+                KIB((uint64_t)(__kernel_end - __kernel_start)), (void *)__kernel_start,
+                KIB((uint64_t)(__kernel_text_end - __kernel_text_start)),
+                KIB((uint64_t)(__kernel_rodata_end - __kernel_rodata_start)),
+                KIB((uint64_t)(__kernel_data_end - __kernel_data_start)));
+    klog_detail("All RAM is also mapped at %p (the direct map)", (void *)hhdm_offset);
+    klog_detail("Code is never writable, data never executable (W^X)");
+    if (v.nx_supported)
+        klog_detail("No-execute protection: on");
+    else
+        klog_warn("This CPU has no no-execute (NX) support: data pages stay executable");
+}
+
+/* "greet, hello, inputtest, ..." - the programs the bootloader loaded. */
+static void log_programs(void)
+{
+    size_t count = program_count();
+    if (count == 0) {
+        klog_warn("No programs were loaded with the kernel (limine.conf module_path)");
+        return;
+    }
+    klog_ok("%lu program(s) loaded with the kernel, in /bin", (uint64_t)count);
+    char names[256];
+    size_t length = 0;
+    names[0] = '\0';
+    for (size_t i = 0; i < count; i++) {
+        int n = (int)ksnprintf(names + length, sizeof names - length, "%s%s",
+                               i > 0 ? ", " : "", program_name(i));
+        if (n < 0 || length + (size_t)n >= sizeof names) {
+            names[length] = '\0';
+            break;                      /* out of room: the rest is in `programs` */
+        }
+        length += (size_t)n;
+    }
+    klog_detail("%s", names);
+    if (boot_info()->modules_dropped > 0)
+        klog_warn("%lu boot module(s) ignored (more than %d)",
+                  boot_info()->modules_dropped, BOOT_MAX_MODULES);
+}
+
+/*
+ * The PCI devices, one detail line each - except the many identical
+ * "PCI bridge" entries (a VMware VM has dozens of them, one per virtual
+ * PCI Express slot), which are only counted.
+ */
+static void log_pci(size_t count)
+{
+    klog_ok("PCI bus: %lu device(s)", (uint64_t)count);
+    size_t bridges = 0;
+    for (size_t i = 0; i < count; i++) {
+        const struct pci_device *d = pci_device_at(i);
+        if (d == NULL)
+            continue;
+        if (d->class_code == 0x06 && d->subclass == 0x04) {
+            bridges++;
+            continue;
+        }
+        klog_detail("%02x:%02x.%x %s %s [%04x:%04x]", d->bus, d->slot, d->function,
+                    pci_vendor_name(d->vendor_id), pci_class_name(d),
+                    d->vendor_id, d->device_id);
+    }
+    if (bridges > 0)
+        klog_detail("... and %lu PCI-to-PCI bridge(s)", (uint64_t)bridges);
+}
+
+static size_t count_mounts(void)
+{
+    size_t n = 0;
+    char path[FILE_PATH_MAX];
+    struct filesystem *fs;
+    while (vfs_mount_at_index(n, path, &fs))
+        n++;
+    return n;
+}
+
+/* --------------------------------------------------------------------------
  * Phase 2: everything here runs on our own stack and page tables.
  * -------------------------------------------------------------------------- */
 /*
@@ -160,88 +362,177 @@ static void input_devices_init(void)
 {
     input_init();
     if (!ps2_init()) {
-        kprintf("[warn] No PS/2 controller: no keyboard or mouse\n");
+        klog_warn("No PS/2 controller: no keyboard or mouse");
         return;
     }
+    klog_ok("PS/2 controller: %s%s%s", ps2_port_exists(PS2_KEYBOARD) ? "keyboard port" : "",
+            ps2_port_exists(PS2_KEYBOARD) && ps2_port_exists(PS2_MOUSE) ? " and " : "",
+            ps2_port_exists(PS2_MOUSE) ? "mouse port" : "");
     bool have_mouse = mouse_init();
     bool have_keyboard = keyboard_init();
     ps2_start();
 
-    if (have_keyboard)
-        kprintf("[ ok ] Keyboard ready (layout: us; change it with `keymap`)\n");
-    else
-        kprintf("[warn] No keyboard found\n");
+    if (have_keyboard) {
+        const struct keymap *map = input_layout();
+        klog_ok("Keyboard: layout %s (%s)", keymap_name(map), keymap_description(map));
+        klog_detail("%lu layouts built in; change it with the `keymap` command",
+                    (uint64_t)keymap_count());
+    } else {
+        klog_warn("No keyboard found");
+    }
     if (have_mouse) {
         int id = mouse_device_id();
-        kprintf("[ ok ] Mouse ready: %s%s\n",
-                id == MOUSE_ID_5BUTTONS ? "wheel, 5 buttons"
-                : id == MOUSE_ID_WHEEL ? "wheel, 3 buttons" : "3 buttons",
-                vmmouse_active() ? ", VMware absolute pointer" : "");
+        klog_ok("Mouse: PS/2, %s", id == MOUSE_ID_5BUTTONS ? "wheel and 5 buttons"
+                                   : id == MOUSE_ID_WHEEL ? "wheel and 3 buttons" : "3 buttons");
+        if (vmmouse_active())
+            klog_detail("VMware absolute pointer: the mouse moves in and out of the "
+                        "window freely, no capture needed");
     }
 }
 
+struct back_buffer_request {
+    void  *memory;
+    size_t size;
+    bool   attached;
+};
+
+static void attach_back_buffer_locked(void *context)
+{
+    struct back_buffer_request *r = context;
+    r->attached = screen_attach_back_buffer(r->memory, r->size);
+}
+
+static void attach_back_buffer(void)
+{
+    size_t size = screen_back_buffer_size();
+    if (size == 0)
+        return;                         /* no screen */
+    struct back_buffer_request r = { NULL, size, false };
+    size_t pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
+    r.memory = vmm_alloc(pages, VMM_WRITE);
+    if (r.memory != NULL)
+        console_draw(attach_back_buffer_locked, &r);
+    if (r.attached) {
+        klog_ok("Screen back buffer: %lu KiB of RAM for fast scrolling", (uint64_t)KIB(size));
+    } else {
+        if (r.memory != NULL)
+            vmm_free(r.memory, pages);
+        klog_warn("No memory for the screen's back buffer: scrolling will be slower");
+    }
+}
+
+/* Progress bar steps: how far the boot is, and what it is doing. */
+#define STEP(percent, task) boot_screen_progress((percent), (task))
+
 __attribute__((noreturn)) static void kmain_phase2(void)
 {
-    kprintf("[ ok ] Running on our own stack (with guard page)\n");
+    klog_ok("Kernel stack: %d KiB, with a guard page below it",
+            BOOT_STACK_PAGES * (int)PAGE_SIZE / 1024);
 
     /* Nothing uses the bootloader's memory any more: the boot info was
      * copied, the page tables and stack are ours. Give it back. */
+    STEP(24, "Reclaiming the bootloader's memory");
     uint64_t reclaimed = pmm_reclaim();
-    kprintf("[ ok ] Reclaimed %lu KiB of bootloader memory; %lu MiB free\n",
+    klog_ok("Bootloader memory given back: %lu KiB; %lu MiB free now",
             reclaimed * PAGE_SIZE / 1024, free_mib());
 
+    /* A copy of the screen in RAM, so scrolling never reads the (slow,
+     * uncached) video memory. Without it everything still works. */
+    STEP(26, "Setting up the screen's back buffer");
+    attach_back_buffer();
+
+    STEP(28, "Starting the kernel heap");
     kheap_init();
-    kprintf("[ ok ] Kernel heap ready\n");
+    klog_ok("Kernel heap (kmalloc) ready");
+    klog_detail("Small objects share pages (slabs); big ones get whole pages");
 
     /* From here on, this code is thread 1 ("main"); later it becomes the
      * shell. Nothing switches threads until the timer starts ticking. */
+    STEP(32, "Starting the scheduler");
     sched_init(boot_stack, BOOT_STACK_PAGES);
-    kprintf("[ ok ] Scheduler ready (%d ms time slices)\n", SCHED_SLICE_MS);
+    klog_ok("Scheduler: threads take turns every %d ms", SCHED_SLICE_MS);
+    klog_detail("This code is now thread 1, \"main\"; it becomes the shell");
 
     /* Interrupt controller, then the devices that use interrupts. */
+    STEP(36, "Starting the interrupt controller and the timer");
     pic_init();
-    kprintf("[ ok ] PIC remapped (IRQs -> interrupts 32-47)\n");
-
+    klog_ok("Interrupt controller (8259 PIC): IRQ 0-15 on vectors 32-47");
     timer_init();
-    kprintf("[ ok ] Timer running at %d Hz\n", TIMER_HZ);
+    klog_ok("Timer (PIT): %d ticks per second", TIMER_HZ);
 
+    STEP(40, "Reading the real-time clock");
     rtc_init();
 
     /* User mode: the FPU, the SYSCALL instruction, and the CPU's own
      * protections against the kernel touching user memory by accident. */
+    STEP(44, "Preparing user mode");
     user_mode_init();
-    kprintf("[ ok ] User mode ready (system calls; SMEP %s, SMAP %s)\n",
-            cpu_has_smep() ? "on" : "not supported",
-            cpu_has_smap() ? "on" : "not supported");
-    kprintf("[ ok ] %lu program(s) loaded by the bootloader\n", (uint64_t)program_count());
-    if (boot_info()->modules_dropped > 0)
-        kprintf("[warn] %lu boot modules ignored (too many)\n",
-                (uint64_t)boot_info()->modules_dropped);
+    klog_ok("User mode: system calls ready");
+    klog_detail("SMEP (kernel never runs user code): %s",
+                cpu_has_smep() ? "on" : "not supported by this CPU");
+    klog_detail("SMAP (kernel never reads user memory by accident): %s",
+                cpu_has_smap() ? "on" : "not supported by this CPU");
+    log_programs();
 
     /* Everything is ready: let interrupts in! From now on the timer
      * ticks, and the scheduler can switch threads. */
+    STEP(50, "Enabling interrupts");
     interrupts_enable();
-    kprintf("[ ok ] Interrupts enabled, multitasking on\n");
+    klog_ok("Interrupts enabled: multitasking is on");
 
     /* Keyboard and mouse. Their setup waits for the devices' answers
      * (with time limits), so it needs the timer ticking. */
+    STEP(55, "Detecting the keyboard and mouse");
     input_devices_init();
 
     /* The firmware's power-management tables (for shutting down). */
+    STEP(65, "Reading the ACPI tables");
     acpi_init();
 
     /* Storage: find the devices, then the disks on them. */
-    kprintf("[ ok ] PCI: %lu device(s)\n", (uint64_t)pci_init());
+    STEP(70, "Scanning the PCI bus");
+    log_pci(pci_init());
+
+    STEP(78, "Starting the disk controllers");
     block_init();
-    ahci_init();
+    if (ahci_init() == 0)
+        klog_info("No SATA (AHCI) disk controller: only the RAM file systems are available");
+
     /* Files: /, /bin and /tmp, then the FAT32 volumes on the disks. */
+    STEP(88, "Setting up the file system");
     vfs_init();
-    kprintf("[ ok ] Files: / /bin /tmp ready\n");
+    klog_ok("File system: / and /tmp in RAM, programs in /bin");
+    STEP(94, "Mounting the disks");
+    size_t mounts_before = count_mounts();
     storage_automount();
-    kprintf("\n");
+    if (count_mounts() == mounts_before)
+        klog_info("No FAT32 volume found on the disks (see `disks`, `format`)");
+
+    klog_ok("Boot complete in %lu ms", timer_uptime_ms());
+
+    /* The summary stays on the console for the shell. */
+    struct klog_counts counts;
+    klog_get_counts(&counts);
+    bool selftest = boot_cmdline_has("selftest");
+    boot_screen_finish(!selftest && !boot_cmdline_has("nopause"));
+
+    screen_set_color(COLOR_WHITE);
+    kprintf("LearnOS %s is ready: ", LEARNOS_VERSION);
+    screen_set_color(COLOR_GRAY);
+    kprintf("\x1b[92m%lu OK\x1b[0m", counts.ok);
+    if (counts.warn > 0)
+        kprintf(", \x1b[93m%lu warning(s)\x1b[0m", counts.warn);
+    if (counts.fail > 0)
+        kprintf(", \x1b[91m%lu failure(s)\x1b[0m", counts.fail);
+    if (counts.warn + counts.fail == 0)
+        kprintf(", no problems");
+    kprintf(".\nType 'log' to see the boot messages again");
+    if (counts.warn + counts.fail > 0)
+        kprintf(", 'log problems' for just the problems");
+    kprintf(".\n");
 
     /* Test mode: run every kernel test, then stop. */
-    if (boot_cmdline_has("selftest")) {
+    if (selftest) {
         ktest_run_all();
         kprintf("Test run finished. You can turn off the machine.\n");
         cpu_halt_forever();
@@ -279,34 +570,32 @@ void kmain(void)
     if (!have_screen)
         serial_write("[early boot] no usable 32-bit framebuffer; serial console only\n");
 
-    /* From here on kprintf (and panic) work. */
-    screen_set_color(COLOR_CYAN);
-    kprintf("  _                           ___  ____\n");
-    kprintf(" | |    ___  __ _ _ __ _ __  / _ \\/ ___|\n");
-    kprintf(" | |   / _ \\/ _` | '__| '_ \\| | | \\___ \\\n");
-    kprintf(" | |__|  __/ (_| | |  | | | | |_| |___) |\n");
-    kprintf(" |_____\\___|\\__,_|_|  |_| |_|\\___/|____/   %s\n\n", LEARNOS_VERSION);
-    screen_set_color(COLOR_GRAY);
-
+    /* From here on kprintf, klog (and panic) work. The boot screen takes
+     * over the display; every step below reports through klog. */
+    boot_screen_start();
+    STEP(2, "Reading the bootloader's information");
+    log_bootloader();
     if (have_screen)
-        kprintf("[ ok ] Screen: %lu x %lu pixels\n",
-                boot->framebuffer_width, boot->framebuffer_height);
-    if (boot->memory_dropped > 0)
-        kprintf("[warn] %lu memory map entries ignored (too many)\n", boot->memory_dropped);
+        log_screen();
+
+    STEP(5, "Identifying the processor");
+    cpu_info_collect();
+    log_cpu();
 
     /* 4. CPU tables: segments, emergency stacks and interrupts. */
+    STEP(8, "Loading the CPU tables");
     gdt_init();
-    kprintf("[ ok ] GDT and TSS loaded (with emergency stacks)\n");
-
     idt_init();
-    kprintf("[ ok ] IDT loaded (48 interrupt handlers)\n");
+    log_cpu_tables();
 
     /* 5. Memory. */
+    STEP(12, "Setting up physical memory");
     pmm_setup();
-    kprintf("[ ok ] Physical memory: %lu MiB free\n", free_mib());
+    log_physical_memory();
 
+    STEP(16, "Setting up virtual memory");
     vmm_init();
-    kprintf("[ ok ] Own page tables active (W^X, no-execute, guard pages)\n");
+    log_virtual_memory();
 
     /*
      * 6. Our own stack. Limine's stack is in memory we want to reclaim, so
@@ -316,6 +605,7 @@ void kmain(void)
      *    We CALL phase 2 and it never returns, so nothing ever touches the
      *    old stack again.
      */
+    STEP(20, "Switching to the kernel's own stack");
     boot_stack = vmm_alloc(BOOT_STACK_PAGES, VMM_WRITE);
     if (boot_stack == NULL)
         panic("could not allocate the kernel stack");

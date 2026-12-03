@@ -29,6 +29,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
+#include "lib/klog.h"
 #include "lib/panic.h"
 
 #define SECTORS_PER_BLOCK   8
@@ -91,7 +92,7 @@ static int read_from_disk(struct cache_block *b)
     int err = b->disk->ops->read(b->disk, b->index * SECTORS_PER_BLOCK, count, b->data);
     if (err < 0) {
         b->disk->io_errors++;
-        kprintf("[warn] %s: read error at sector %lu: %s\n", b->disk->name,
+        klog_warn("%s: read error at sector %lu: %s", b->disk->name,
                 b->index * SECTORS_PER_BLOCK, error_name(err));
         return -EIO;
     }
@@ -122,7 +123,7 @@ static int write_to_disk(struct cache_block *b)
     }
     mutex_unlock(&cache_lock);
     if (err < 0)
-        kprintf("[warn] %s: write error at sector %lu: %s%s\n", b->disk->name,
+        klog_warn("%s: write error at sector %lu: %s%s", b->disk->name,
                 b->index * SECTORS_PER_BLOCK, error_name(err),
                 give_up ? " - giving up, data lost" : " - will retry");
     return err < 0 ? -EIO : 0;

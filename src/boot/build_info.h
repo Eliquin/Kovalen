@@ -1,0 +1,15 @@
+/*
+ * build_info.h - when this kernel was built, for the boot screen and `info`.
+ *
+ * The GNUmakefile passes the date in when it compiles build_info.c, and
+ * recompiles that file whenever any other part of the kernel changed - so
+ * the date is the date of the last real change, and an unchanged tree
+ * still builds nothing.
+ */
+#ifndef BOOT_BUILD_INFO_H
+#define BOOT_BUILD_INFO_H
+
+/* "2026-12-03 21:45 UTC", or "unknown" if built without the makefile. */
+extern const char learnos_build_date[];
+
+#endif

@@ -1,10 +1,15 @@
 /*
- * screen.h - a simple text console drawn on the graphics framebuffer.
+ * screen.h - a simple text console drawn on the graphics framebuffer,
+ * plus a few drawing functions for the boot screen.
+ *
+ * Like the console itself, these are called with the console lock held:
+ * through kprintf/console_write, or console_draw() (lib/kprintf.h).
  */
 #ifndef DRIVERS_SCREEN_H
 #define DRIVERS_SCREEN_H
 
 #include <stdint.h>
+#include <stddef.h>
 #include <stdbool.h>
 
 /* Colours are 0xRRGGBB: red, green, blue, each 0x00-0xFF. */
@@ -24,6 +29,48 @@ void screen_clear(void);
  * and ANSI escape sequences (see screen.c for the list). */
 void screen_putc(char c);
 void screen_set_color(uint32_t foreground);
+/* The background for text (and for "reset" escape codes); used by text
+ * drawn from now on. screen_reset() paints the whole screen with it. */
+void screen_set_background(uint32_t background);
+
+/* The text grid: its size, and the size of one character cell in pixels. */
+uint64_t screen_columns(void);
+uint64_t screen_rows(void);
+uint64_t screen_cell_width(void);
+uint64_t screen_cell_height(void);
+
+/*
+ * Narrow text output to rows [top, bottom) and columns [left, right) of
+ * the grid: text wraps and scrolls inside, the rest of the screen is left
+ * alone. The cursor moves to the window's top-left corner. False (and no
+ * change) if the window doesn't fit on the screen.
+ */
+bool screen_set_text_window(uint64_t top, uint64_t bottom, uint64_t left, uint64_t right);
+/* Let text use the whole screen again, leaving what is on it (for crash
+ * reports during the boot screen). */
+void screen_use_whole_screen(void);
+/* Back to the whole screen: clear it, cursor home, default colours. */
+void screen_reset(void);
+/* The width of the text window in characters (0 without a screen). */
+uint64_t screen_window_columns(void);
+/* Is the cursor at the start of a line? */
+bool screen_at_line_start(void);
+
+/* Pictures, at any pixel position (clipped to the screen). */
+struct screen_text_style {
+    unsigned scale;          /* each font pixel becomes scale x scale        */
+    uint32_t color;          /* colour at the top of the letters             */
+    uint32_t color_bottom;   /* ... at the bottom (0 = same as color)        */
+    unsigned gap;            /* pixel rows left out under each font row:     *
+                              * "scan lines" (0 = solid letters)             */
+    unsigned slant;          /* pixels the top leans right (0 = upright)     */
+};
+void     screen_fill_rect(int64_t x, int64_t y, int64_t w, int64_t h, uint32_t color);
+/* Draw UTF-8 text with its top-left corner at (x, y); returns the x just
+ * after it. Draws only the letters, not a background. */
+int64_t  screen_draw_text(int64_t x, int64_t y, const char *text,
+                          const struct screen_text_style *style);
+uint64_t screen_text_width(const char *text, unsigned scale);
 
 /* The mouse pointer: draw the arrow with its tip at pixel (x, y). It
  * stays hidden until the first call. */
@@ -33,6 +80,14 @@ void screen_pointer_set(int64_t x, int64_t y);
  * never draws over it and scrolling never moves it. May be nested. */
 void screen_update_begin(void);
 void screen_update_end(void);
+
+/*
+ * The back buffer (see screen.c): a copy of the screen in normal RAM that
+ * makes scrolling fast. Give it `screen_back_buffer_size()` bytes, once,
+ * holding the console lock (console_draw). False if not used.
+ */
+size_t screen_back_buffer_size(void);
+bool   screen_attach_back_buffer(void *memory, size_t size);
 
 uint64_t screen_width(void);
 uint64_t screen_height(void);

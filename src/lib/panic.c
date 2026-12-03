@@ -32,6 +32,9 @@ bool panic_begin(void)
          */
         return false;
     }
+    /* If the boot screen narrowed the text to its middle part, use the
+     * whole screen again: a crash report needs every line it can get. */
+    screen_use_whole_screen();
     screen_set_color(COLOR_RED);
     return true;
 }

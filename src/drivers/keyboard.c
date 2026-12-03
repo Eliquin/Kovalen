@@ -31,6 +31,7 @@
 #include "input/scancode.h"
 #include "sync/spinlock.h"
 #include "lib/kprintf.h"
+#include "lib/klog.h"
 
 #define CMD_SET_LEDS        0xED
 #define CMD_SET_TYPEMATIC   0xF3
@@ -151,13 +152,13 @@ bool keyboard_init(void)
         int result = ps2_receive(PS2_KEYBOARD, 1000);
         confirmed = result == PS2_SELF_TEST_PASSED;
         if (!confirmed)
-            kprintf("[warn] Keyboard: self test result %d\n", result);
+            klog_warn("Keyboard: self test result %d", result);
     }
     if (!confirmed && ps2_command(PS2_KEYBOARD, CMD_ENABLE_SCANNING) == 0)
         confirmed = true;               /* it answers, so it is there */
     if (!confirmed) {
         ps2_port_enable(PS2_KEYBOARD, false);
-        kprintf("[warn] Keyboard: no answer on the PS/2 port\n");
+        klog_warn("Keyboard: no answer on the PS/2 port");
         return false;
     }
 

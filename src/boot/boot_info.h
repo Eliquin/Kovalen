@@ -31,6 +31,14 @@ enum boot_memory_type {
     BOOT_MEMORY_UNKNOWN,
 };
 
+/* Which kind of firmware started the bootloader. */
+enum boot_firmware {
+    BOOT_FIRMWARE_UNKNOWN,
+    BOOT_FIRMWARE_BIOS,                 /* old-style PC BIOS                   */
+    BOOT_FIRMWARE_UEFI32,
+    BOOT_FIRMWARE_UEFI64,
+};
+
 struct boot_memory_region {
     uint64_t base;          /* physical address */
     uint64_t length;        /* bytes            */
@@ -86,6 +94,11 @@ struct boot_info {
      * hardware tables, needed to power off); 0 if the bootloader found
      * none. */
     uint64_t acpi_rsdp_physical;
+
+    /* Who started us: for the boot log only, never needed to run. */
+    char bootloader_name[32];           /* "Limine"                         */
+    char bootloader_version[32];        /* "9.3.4", or "" if not reported    */
+    enum boot_firmware firmware;
 };
 
 /*
@@ -102,5 +115,6 @@ const struct boot_info *boot_info(void);
 bool boot_cmdline_has(const char *word);
 
 const char *boot_memory_type_name(enum boot_memory_type type);
+const char *boot_firmware_name(enum boot_firmware firmware);
 
 #endif

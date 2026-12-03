@@ -39,6 +39,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
+#include "lib/klog.h"
 
 #define CMOS_INDEX 0x70
 #define CMOS_DATA  0x71
@@ -176,7 +177,7 @@ void rtc_init(void)
 {
     struct date_time dt;
     if (rtc_read(&dt) != 0) {
-        kprintf("[warn] Real-time clock unreadable; the date is unknown\n");
+        klog_warn("Real-time clock unreadable; the date is unknown");
         return;
     }
     clock_unix_at_read = time_to_unix(&dt);
@@ -185,7 +186,7 @@ void rtc_init(void)
 
     char text[TIME_STRING_SIZE];
     time_format(&dt, text);
-    kprintf("[ ok ] Real-time clock: %s\n", text);
+    klog_ok("Real-time clock: %s", text);
 }
 
 bool time_now(int64_t *unix_seconds)

@@ -54,6 +54,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
+#include "lib/klog.h"
 
 /* ---- global HBA registers ---- */
 #define HBA_CAP        0x00
@@ -352,8 +353,8 @@ static int run_command(struct ahci_port *p, uint8_t command, uint64_t lba,
             p->timeouts++;
         else
             p->errors++;
-        kprintf("[warn] %s: command 0x%x at sector %lu failed (%s, TFD 0x%x); "
-                "resetting the port\n", p->device.name, command, lba,
+        klog_warn("%s: command 0x%x at sector %lu failed (%s, TFD 0x%x); "
+                "resetting the port", p->device.name, command, lba,
                 result == -ETIMEDOUT ? "timeout" : "disk error",
                 port_read(p, PORT_TFD));
         port_recover(p);
@@ -447,6 +448,20 @@ static void free_port(struct ahci_port *p)
     kfree(p);
 }
 
+/* One detail line per partition found on a new disk, for the boot log. */
+static void log_partitions(struct block_device *disk)
+{
+    struct block_device *devices[32];
+    size_t count = block_list(devices, 32);
+    for (size_t i = 0; i < count; i++) {
+        struct block_device *d = devices[i];
+        if (d->parent == disk)
+            klog_detail("Partition %d: %s, %s, %lu MiB", d->partition_number, d->name,
+                        d->partition_type[0] ? d->partition_type : "unknown type",
+                        d->sectors / 2048);
+    }
+}
+
 static void setup_port(struct ahci_controller *h, int index)
 {
     volatile uint8_t *regs = h->abar + 0x100 + index * 0x80;
@@ -470,7 +485,7 @@ static void setup_port(struct ahci_controller *h, int index)
     uint64_t limit = h->s64a ? UINT64_MAX : 0x100000000ull;
     if (p->memory_phys == PHYS_NULL || p->dma_phys == PHYS_NULL ||
         p->memory_phys + PAGE_SIZE > limit || p->dma_phys + DMA_BYTES > limit) {
-        kprintf("[warn] ahci: port %d: no suitable memory for DMA\n", index);
+        klog_warn("AHCI port %d: no suitable memory for DMA", index);
         free_port(p);
         return;
     }
@@ -478,7 +493,7 @@ static void setup_port(struct ahci_controller *h, int index)
     p->dma = phys_to_virt(p->dma_phys);
 
     if (!port_stop(p)) {
-        kprintf("[warn] ahci: port %d won't stop; ignoring it\n", index);
+        klog_warn("AHCI port %d won't stop; ignoring it", index);
         free_port(p);
         return;
     }
@@ -507,7 +522,7 @@ static void setup_port(struct ahci_controller *h, int index)
     }
     if (signature != SIG_ATA) {
         if (signature == SIG_ATAPI)
-            kprintf("[ ok ] ahci: port %d: CD/DVD drive (not used)\n", index);
+            klog_detail("Port %d: CD/DVD drive (not used)", index);
         port_stop(p);
         free_port(p);
         return;
@@ -523,7 +538,7 @@ static void setup_port(struct ahci_controller *h, int index)
     uint64_t sectors = (uint64_t)id[100] | (uint64_t)id[101] << 16 |
                        (uint64_t)id[102] << 32 | (uint64_t)id[103] << 48;
     if (err < 0 || !lba48 || big_sectors || sectors == 0) {
-        kprintf("[warn] ahci: port %d: %s; ignoring the disk\n", index,
+        klog_warn("AHCI port %d: %s; ignoring the disk", index,
                 err < 0 ? "IDENTIFY failed" : !lba48 ? "no 48-bit addressing"
                 : big_sectors ? "sector size isn't 512 bytes" : "size 0");
         h->ports[index] = NULL;
@@ -544,11 +559,11 @@ static void setup_port(struct ahci_controller *h, int index)
         free_port(p);
         return;
     }
-    kprintf("[ ok ] %s: %s, %lu MiB (port %d)\n", p->device.name, p->device.model,
-            sectors / 2048, index);
+    klog_detail("Port %d: %s \"%s\", %lu MiB", index, p->device.name, p->device.model,
+                sectors / 2048);
     int partitions = block_scan_partitions(&p->device);
     if (partitions > 0)
-        kprintf("       %d partition(s)\n", partitions);
+        log_partitions(&p->device);
 }
 
 /* Firmware may still "own" the controller (for its own disk access); ask
@@ -573,23 +588,24 @@ static int count_bits(uint32_t value)
     return n;
 }
 
-static void setup_controller(const struct pci_device *pci)
+/* Returns true if the controller is working (with or without disks). */
+static bool setup_controller(const struct pci_device *pci)
 {
     const struct pci_bar *bar = &pci->bars[5];
     if (bar->is_io || bar->address == 0 || bar->size < 0x100) {
-        kprintf("[warn] ahci: %02x:%02x.%x has no register area\n",
+        klog_warn("AHCI %02x:%02x.%x has no register area",
                 pci->bus, pci->slot, pci->function);
-        return;
+        return false;
     }
     struct ahci_controller *h = kzalloc(sizeof *h);
     if (h == NULL)
-        return;
+        return false;
     h->pci = pci;
     h->abar_size = bar->size;
     h->abar = vmm_map_physical(bar->address, bar->size, VMM_WRITE | VMM_UNCACHED);
     if (h->abar == NULL) {
         kfree(h);
-        return;
+        return false;
     }
     pci_enable(pci, true);
 
@@ -598,10 +614,10 @@ static void setup_controller(const struct pci_device *pci)
     hba_write(h, HBA_GHC, hba_read(h, HBA_GHC) | GHC_AE);
     hba_write(h, HBA_GHC, hba_read(h, HBA_GHC) | GHC_HR);
     if (!wait_reg(h->abar, HBA_GHC, GHC_HR, 0, 1000)) {
-        kprintf("[warn] ahci: the controller doesn't come out of reset\n");
+        klog_warn("AHCI: the controller doesn't come out of reset");
         vmm_unmap_physical((void *)h->abar, h->abar_size);
         kfree(h);
-        return;
+        return false;
     }
     hba_write(h, HBA_GHC, hba_read(h, HBA_GHC) | GHC_AE);
 
@@ -609,7 +625,7 @@ static void setup_controller(const struct pci_device *pci)
     h->s64a = (cap & CAP_S64A) != 0;
     h->implemented = hba_read(h, HBA_PI);
     uint32_t version = hba_read(h, HBA_VS);
-    kprintf("[ ok ] AHCI %x.%x controller at %02x:%02x.%x, %d port(s)%s\n",
+    klog_ok("AHCI %x.%x disk controller at %02x:%02x.%x: %d port(s)%s",
             version >> 16, (version >> 8) & 0xFF, pci->bus, pci->slot, pci->function,
             count_bits(h->implemented), h->s64a ? "" : ", 32-bit DMA");
 
@@ -617,6 +633,10 @@ static void setup_controller(const struct pci_device *pci)
     h->irq = -1;
     if (pci->irq_line < 16 && irq_register_shared(pci->irq_line, ahci_irq, h) == 0)
         h->irq = pci->irq_line;
+    if (h->irq >= 0)
+        klog_detail("Interrupts on IRQ %d", h->irq);
+    else
+        klog_detail("No interrupt line: the driver polls instead");
     hba_write(h, HBA_IS, 0xFFFFFFFF);
     hba_write(h, HBA_GHC, hba_read(h, HBA_GHC) | GHC_IE);
 
@@ -631,14 +651,18 @@ static void setup_controller(const struct pci_device *pci)
         wait_reg(regs, PORT_SSTS, 0xF, 3, 100);
         setup_port(h, i);
     }
+    return true;
 }
 
-void ahci_init(void)
+size_t ahci_init(void)
 {
+    size_t working = 0;
     for (size_t n = 0;; n++) {
         const struct pci_device *pci = pci_find_class(0x01, 0x06, 0x01, n);
         if (pci == NULL)
             break;
-        setup_controller(pci);
+        if (setup_controller(pci))
+            working++;
     }
+    return working;
 }

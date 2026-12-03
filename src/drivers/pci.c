@@ -20,6 +20,7 @@
 #include "arch/x86_64/cpu.h"
 #include "sync/spinlock.h"
 #include "lib/kprintf.h"
+#include "lib/klog.h"
 
 #define CONFIG_ADDRESS 0xCF8
 #define CONFIG_DATA    0xCFC
@@ -183,7 +184,7 @@ size_t pci_init(void)
         }
     }
     if (devices_dropped > 0)
-        kprintf("[warn] PCI: %lu devices ignored (more than %d)\n",
+        klog_warn("PCI: %lu devices ignored (more than %d)",
                 (uint64_t)devices_dropped, PCI_MAX_DEVICES);
     return device_count;
 }
