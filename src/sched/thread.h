@@ -22,10 +22,12 @@
  *          |                                  | waits for something
  *          +------- woken up / timeout ---- BLOCKED
  *
- * Exactly one thread is RUNNING. READY threads wait in the "run queue" and
- * get the CPU in turn ("round robin"), each for a time slice of 10 ms.
- * When nothing at all is ready, the special "idle" thread runs: it halts
- * the CPU until the next interrupt, saving power.
+ * Each CPU runs one thread at a time: one RUNNING thread per CPU. READY
+ * threads wait in the "run queue" and get a CPU in turn ("round robin"),
+ * each for a time slice of 10 ms - whichever CPU is free first, so a
+ * thread may continue on a different CPU every time. When a CPU has
+ * nothing to do, its own "idle" thread runs: it halts the CPU until the
+ * next interrupt, saving power.
  *
  * WHO FREES A THREAD?
  * thread_create() returns a handle. The creator must give it back exactly
@@ -93,6 +95,12 @@ struct thread {
     int                wait_result;     /* 0 = woken, -ETIMEDOUT             */
     uint32_t           slice_left;      /* timer ticks left in its turn      */
     uint64_t           cpu_ticks;       /* total CPU time used, in ticks     */
+    int32_t            cpu;             /* CPU it runs / last ran on, or -1  */
+    bool               on_cpu;          /* its registers are in a CPU, not yet
+                                           saved: it must not be picked     */
+    int32_t            fpu_cpu;         /* CPU its FPU registers were last
+                                           saved or loaded on, or -1 (sched.c:
+                                           switch_hardware)                  */
 
     struct wait_queue  exit_waiters;    /* threads in thread_join()          */
 
@@ -165,8 +173,20 @@ void sched_assert_may_block(void);
 void sched_init(uint8_t *boot_stack, size_t boot_stack_pages);
 bool sched_started(void);
 
-/* Called by the timer interrupt on every tick. */
+/* Called by the PIT's interrupt on every tick: wakes threads whose
+ * deadline came (and, with one CPU, does sched_local_tick too). */
 void sched_tick(uint64_t now);
+
+/* Called by each CPU's own timer on every tick: time slices. */
+void sched_local_tick(void);
+
+/* Bringing up another CPU (smp.c). First, on the boot CPU: create the
+ * descriptor of `c`'s idle thread (false: out of memory). Then, on `c`
+ * itself, with interrupts off: become that idle thread and take part in
+ * scheduling. */
+struct cpu;
+bool sched_prepare_cpu(struct cpu *c);
+__attribute__((noreturn)) void sched_enter_cpu(struct cpu *c);
 
 /* Called at the end of every hardware interrupt: switch threads if one is
  * due (the time slice ran out, or a woken thread should run). */
@@ -177,6 +197,7 @@ struct thread_info {
     uint64_t          id;
     char              name[THREAD_NAME_MAX];
     enum thread_state state;
+    int32_t           cpu;              /* where it runs now, -1 if not running */
     uint64_t          cpu_ms;
     size_t            stack_size;
     size_t            stack_used;       /* deepest the stack has ever been */
@@ -188,9 +209,23 @@ size_t thread_snapshot(struct thread_info *out, size_t max);
 struct sched_stats {
     uint64_t threads;
     uint64_t context_switches;
-    uint64_t idle_ms;           /* time with nothing to do  */
-    uint64_t total_ms;          /* time since the scheduler started */
+    uint32_t cpus;              /* CPUs scheduling threads */
+    uint64_t idle_ms;           /* CPU time with nothing to do, all CPUs */
+    uint64_t total_ms;          /* CPU time since each CPU started, all CPUs */
 };
 void sched_get_stats(struct sched_stats *out);
+
+/* Information about each processor, for the `cpus` command. */
+struct cpu_sched_info {
+    uint32_t index;                     /* 0 = the boot processor        */
+    uint32_t apic_id;
+    char     running[THREAD_NAME_MAX];  /* the thread on it right now    */
+    uint64_t busy_percent;              /* since it started scheduling   */
+    uint64_t timer_ticks;               /* its own timer's interrupts    */
+    uint64_t ipis;                      /* messages from other CPUs      */
+    uint64_t shootdowns;                /* TLB requests it served        */
+};
+/* Copy information about up to `max` scheduling CPUs; returns how many. */
+size_t sched_cpu_snapshot(struct cpu_sched_info *out, size_t max);
 
 #endif

@@ -19,9 +19,39 @@
 
 #include <stdint.h>
 
+/* The exact layout the CPU expects (Intel SDM vol. 3, "64-bit TSS"). */
+struct __attribute__((packed)) tss {
+    uint32_t reserved0;
+    uint64_t rsp[3];        /* stacks for switching from ring 3             */
+    uint64_t reserved1;
+    uint64_t ist[7];        /* the 7 emergency stacks, IST slots 1-7        */
+    uint64_t reserved2;
+    uint16_t reserved3;
+    uint16_t iomap_base;    /* offset of the I/O permission map (unused)    */
+};
+
+/* null, kernel code, kernel data, user data, user code, TSS (two slots) */
+#define GDT_ENTRIES 7
+
+/* Size of each emergency (IST) stack. */
+#define IST_STACK_SIZE (16 * 1024)
+
+struct cpu;
+
+/* The boot CPU: its tables, with emergency stacks from the kernel image
+ * (no memory allocator exists yet). */
 void gdt_init(void);
 
-/* The stack the CPU switches to on an interrupt from user mode. */
+/*
+ * Any CPU: build and load `c`'s own GDT and TSS. ist_tops[i] is the top of
+ * the emergency stack for IST slot i + 1 (double fault, NMI, machine
+ * check). Keeps the CPU's GS base (loading the segment registers may
+ * clear it).
+ */
+void gdt_init_cpu(struct cpu *c, const uint64_t ist_tops[3]);
+
+/* The stack THIS CPU switches to on an interrupt from user mode. Call
+ * with interrupts off (the caller must not move to another CPU). */
 void gdt_set_kernel_stack(uint64_t stack_top);
 
 #endif

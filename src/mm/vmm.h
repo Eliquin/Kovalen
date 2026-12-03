@@ -37,6 +37,10 @@
 struct address_space {
     phys_addr_t     pml4;       /* physical address of the top-level table */
     struct spinlock lock;       /* protects the LOWER half's tables        */
+    /* The CPUs that have it loaded in CR3 (bit = CPU index): the ones that
+     * may cache its translations, so a TLB shootdown for its lower half
+     * goes to them (arch/x86_64/tlb.h). Changed only by vmm_activate. */
+    volatile uint64_t active_cpus;
 };
 /*
  * LOCKING: the upper (kernel) half's tables are shared by all address
@@ -153,7 +157,35 @@ bool vmm_in_kernel_area(uintptr_t va);
 struct address_space *vmm_space_create(void);
 void vmm_space_destroy(struct address_space *space);
 void vmm_activate(struct address_space *space);
+/* The space loaded on THIS CPU (call with interrupts off or preemption
+ * disabled to be sure the answer is about the CPU you are still on). */
 struct address_space *vmm_active_space(void);
+
+/*
+ * Unmap pages [va, va + pages * 4 KiB) of `space` - all at once, with one
+ * TLB invalidation (and so at most one cross-CPU shootdown) per batch
+ * instead of one per page. Pages that aren't mapped are skipped. For each
+ * page that was, `release(pa, context)` is called (if not NULL) AFTER the
+ * invalidation, when the frame may be reused. Returns how many pages were
+ * unmapped, or -EINVAL / -EPERM like vmm_unmap_page.
+ */
+int64_t vmm_unmap_range(struct address_space *space, uintptr_t va, size_t pages,
+                        void (*release)(phys_addr_t pa, void *context), void *context);
+
+/* ----------------------------------------------------------- several CPUs -- */
+
+/* For starting the other CPUs (smp.c): the kernel's top-level table, and
+ * whether NX is in use (EFER.NXE must be on before loading it). */
+phys_addr_t vmm_kernel_cr3(void);
+bool        vmm_nx_supported(void);
+
+/* A starting CPU, on the kernel's page tables: the same paging features
+ * as the boot CPU (PAT, write protection, global pages), clean TLB. */
+void vmm_init_cpu(void);
+
+/* If THIS CPU has `space` loaded, switch to the kernel's (smp.c, for a
+ * space about to be destroyed). */
+void vmm_leave_space(const void *space);
 
 /* The highest user address + 1: the lower half of the address space. */
 #define USER_SPACE_END 0x0000800000000000ull

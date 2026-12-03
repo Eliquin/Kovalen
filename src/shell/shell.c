@@ -24,6 +24,7 @@
 #include "mm/kheap.h"
 #include "mm/pmm.h"
 #include "sched/thread.h"
+#include "arch/x86_64/percpu.h"
 #include "sync/mutex.h"
 #include "shell/jobs.h"
 #include "shell/files.h"
@@ -83,11 +84,14 @@ static void cmd_ps(const char *args)
     struct sched_stats stats;
     sched_get_stats(&stats);
 
-    kprintf("  ID  %-20s %-8s %10s  %s\n", "NAME", "STATE", "CPU (ms)", "STACK USED");
+    kprintf("  ID  %-20s %-8s %3s %10s  %s\n", "NAME", "STATE", "ON", "CPU (ms)", "STACK USED");
     for (size_t i = 0; i < count; i++) {
         const struct thread_info *t = &list[i];
-        kprintf("%4lu  %-20s %-8s %10lu  %lu of %lu KiB\n", t->id, t->name,
-                thread_state_name(t->state), t->cpu_ms,
+        char on[8] = "-";               /* which processor runs it now */
+        if (t->cpu >= 0)
+            ksnprintf(on, sizeof on, "%d", t->cpu);
+        kprintf("%4lu  %-20s %-8s %3s %10lu  %lu of %lu KiB\n", t->id, t->name,
+                thread_state_name(t->state), on, t->cpu_ms,
                 (t->stack_used + 1023) / 1024, t->stack_size / 1024);
     }
     if (stats.threads > count)
@@ -95,8 +99,8 @@ static void cmd_ps(const char *args)
 
     uint64_t busy = stats.total_ms > stats.idle_ms ? stats.total_ms - stats.idle_ms : 0;
     uint64_t percent = stats.total_ms ? busy * 100 / stats.total_ms : 0;
-    kprintf("%lu threads, %lu context switches, CPU busy %lu%% of the time\n",
-            stats.threads, stats.context_switches, percent);
+    kprintf("%lu threads, %lu context switches, %u processor(s) busy %lu%% of the time\n",
+            stats.threads, stats.context_switches, stats.cpus, percent);
     kfree(list);
 
     /* And the user programs. */
@@ -119,6 +123,32 @@ static void cmd_ps(const char *args)
         }
     }
     kfree(procs);
+}
+
+/* `cpus`: each processor - what it runs now, how busy it has been, and
+ * how much it hears from its timer and from the other processors. */
+static void cmd_cpus(const char *args)
+{
+    (void)args;
+    struct cpu_sched_info *list = kmalloc(MAX_CPUS * sizeof *list);
+    if (list == NULL) {
+        kprintf("cpus: out of memory\n");
+        return;
+    }
+    size_t count = sched_cpu_snapshot(list, MAX_CPUS);
+    kprintf(" CPU  APIC  %-20s %5s %12s %10s %10s\n", "RUNNING", "BUSY", "TIMER TICKS",
+            "IPIS", "TLB FLUSH");
+    for (size_t i = 0; i < count; i++) {
+        const struct cpu_sched_info *c = &list[i];
+        kprintf("%4u  %4u  %-20s %4lu%% %12lu %10lu %10lu\n", c->index, c->apic_id,
+                c->running, c->busy_percent, c->timer_ticks, c->ipis, c->shootdowns);
+    }
+    if (count <= 1)
+        kprintf("One processor schedules threads (its timer ticks are counted by the PIT).\n");
+    else
+        kprintf("%zu processors share one run queue; device interrupts go to processor 0.\n",
+                count);
+    kfree(list);
 }
 
 /*
@@ -314,6 +344,7 @@ static const struct command commands[] = {
     { "uptime",   cmd_uptime,   "time since boot" },
     { "date",     cmd_date,     "show the current date and time" },
     { "ps",       cmd_ps,       "list the running threads and programs" },
+    { "cpus",     cmd_cpus,     "list the processors: what each runs, how busy it is" },
     { "programs", cmd_programs, "list the programs you can run" },
     { "run",      cmd_run,      "run a program: 'run hello', 'run spin &' (Ctrl+C stops it)" },
     { "desktop",  cmd_desktop,  "start the graphical desktop (restarted if it crashes)" },

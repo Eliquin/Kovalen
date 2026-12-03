@@ -38,11 +38,11 @@
 #include "arch/x86_64/user_mode.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/gdt.h"
+#include "arch/x86_64/percpu.h"
 #include "lib/string.h"
 
 /* In user_entry.asm. */
 extern void syscall_entry(void);
-extern uint64_t syscall_kernel_stack;
 
 #define RFLAGS_TF (1ul << 8)
 #define RFLAGS_DF (1ul << 10)
@@ -73,7 +73,8 @@ void fpu_init_state(void *state)
     memcpy(state, clean_fpu_state, FPU_STATE_SIZE);
 }
 
-static void fpu_setup(void)
+/* This CPU's FPU control bits (every CPU, at start-up). */
+static void fpu_enable(void)
 {
     /* EM off (use the real unit), MP on, TS off (no trap on first use). */
     uint64_t cr0 = read_cr0();
@@ -84,7 +85,11 @@ static void fpu_setup(void)
     write_cr0(cr0);
     /* Tell the CPU we save SSE state properly and handle SSE errors. */
     write_cr4(read_cr4() | CR4_OSFXSR | CR4_OSXMMEXCPT);
+}
 
+static void fpu_setup(void)
+{
+    fpu_enable();
     /* Reset the unit; MXCSR 0x1F80 = all SSE exceptions masked (the
      * standard default: results become infinity/NaN instead of trapping). */
     uint32_t mxcsr = 0x1F80;
@@ -132,8 +137,26 @@ void user_mode_init(void)
     syscall_setup();
 }
 
+void user_mode_init_cpu(void)
+{
+    /* The same as the boot CPU, minus what is decided once for all: the
+     * clean FPU image and whether SMEP/SMAP are in use (every CPU of a
+     * machine has the same features). */
+    fpu_enable();
+    uint32_t mxcsr = 0x1F80;
+    __asm__ volatile ("fninit\n"
+                      "ldmxcsr %0" : : "m"(mxcsr));
+    uint64_t cr4 = read_cr4();
+    if (smep_enabled)
+        cr4 |= CR4_SMEP;
+    if (smap_enabled)
+        cr4 |= CR4_SMAP;
+    write_cr4(cr4);
+    syscall_setup();
+}
+
 void user_mode_set_kernel_stack(uint64_t stack_top)
 {
     gdt_set_kernel_stack(stack_top);
-    syscall_kernel_stack = stack_top;
+    this_cpu()->syscall_stack = stack_top;
 }

@@ -17,13 +17,10 @@ bits 64
 extern syscall_dispatch         ; syscall.c
 extern interrupt_return         ; interrupts.asm: restore registers + iretq
 
-; -----------------------------------------------------------------------------
-section .bss
-align 8
-global syscall_kernel_stack
-syscall_kernel_stack: resq 1    ; top of the running thread's kernel stack
+; Fields of this CPU's struct cpu (percpu.h), reached through GS.
+%define PERCPU_SYSCALL_STACK 8  ; top of the running thread's kernel stack
                                 ; (updated by the scheduler on every switch)
-syscall_user_rsp:     resq 1    ; scratch: the program's rsp during entry
+%define PERCPU_USER_RSP      16 ; scratch: the program's rsp during entry
 
 section .text
 
@@ -39,9 +36,11 @@ section .text
 ; we must never use (the program could point it anywhere). So the first
 ; thing we do is move to this thread's kernel stack.
 ;
-; Using a global scratch variable for that is safe because LearnOS runs on
-; one CPU and interrupts are off until we are on the kernel stack. (A
-; multi-CPU kernel uses `swapgs` and a per-CPU area instead.)
+; Which stack is that? Each CPU runs its own thread, so the answer is in
+; this CPU's struct cpu (percpu.h) - reached through GS, after `swapgs`
+; has replaced the program's GS with the kernel's. The program's rsp is
+; parked there too for a moment: no register is free yet, and interrupts
+; are off (FMASK), so nothing else on this CPU can use the slot meanwhile.
 ;
 ; Then we build EXACTLY the same frame on the stack as an interrupt would
 ; (struct interrupt_frame in idt.h). One frame format means one return
@@ -55,12 +54,13 @@ section .text
 ; -----------------------------------------------------------------------------
 global syscall_entry
 syscall_entry:
-    mov [rel syscall_user_rsp], rsp
-    mov rsp, [rel syscall_kernel_stack]
+    swapgs
+    mov [gs:PERCPU_USER_RSP], rsp
+    mov rsp, [gs:PERCPU_SYSCALL_STACK]
 
     ; What the CPU would push for an interrupt from ring 3:
     push USER_DATA_SELECTOR             ; ss
-    push qword [rel syscall_user_rsp]   ; rsp
+    push qword [gs:PERCPU_USER_RSP]     ; rsp
     push r11                            ; rflags
     push USER_CODE_SELECTOR             ; cs
     push rcx                            ; rip
@@ -90,7 +90,7 @@ syscall_entry:
     mov rdi, rsp
     call syscall_dispatch       ; puts the result into the frame's rax
     cli
-    jmp interrupt_return
+    jmp interrupt_return        ; (its swapgs gives the program its GS back)
 
 ; -----------------------------------------------------------------------------
 ; void user_enter(uint64_t entry, uint64_t user_stack, uint64_t arg0, uint64_t arg1)
@@ -102,6 +102,11 @@ syscall_entry:
 ;
 ; Every other register is cleared: the program must not see leftovers of
 ; kernel data (they could contain secrets, or kernel addresses).
+;
+; GS is NOT loaded with a selector here: on some CPUs that resets the GS
+; base, which in the kernel is this CPU's struct cpu. Instead `swapgs`
+; hands the program the user value (0) and keeps the kernel's for the next
+; entry (see percpu.h).
 ; -----------------------------------------------------------------------------
 global user_enter
 user_enter:
@@ -120,7 +125,6 @@ user_enter:
     mov es, ax
     xor eax, eax
     mov fs, ax
-    mov gs, ax
 
     xor ebx, ebx
     xor ecx, ecx
@@ -134,6 +138,7 @@ user_enter:
     xor r13d, r13d
     xor r14d, r14d
     xor r15d, r15d
+    swapgs
     iretq
 
 ; -----------------------------------------------------------------------------

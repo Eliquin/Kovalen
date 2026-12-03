@@ -1,0 +1,217 @@
+/*
+ * percpu.h - data that every CPU has its own copy of.
+ *
+ * WHY PER-CPU DATA
+ * With several CPUs, some things exist once PER CPU, not once for the
+ * whole machine: the thread running right now, the "don't switch threads"
+ * counter, the stack the CPU jumps to on a system call, its Task State
+ * Segment, whose FPU registers it holds, which address space it has
+ * loaded. A plain global variable can't hold them - every CPU would
+ * overwrite the others'. So each CPU gets a `struct cpu`, and code asks
+ * "which one is mine?".
+ *
+ * HOW A CPU FINDS ITS OWN: THE GS REGISTER
+ * x86-64 keeps one leftover of segmentation alive for exactly this: the
+ * GS segment has a 64-bit BASE address, set with an MSR, and an access
+ * like `mov rax, gs:[24]` reads address GS.base + 24. Each CPU points its
+ * GS base at its own struct cpu, so the SAME instruction reads a
+ * different variable on each CPU - one instruction, no lookup, no lock.
+ *
+ * USER PROGRAMS AND `swapgs`
+ * User programs can change GS too (loading a segment selector into GS sets
+ * its base to 0). So the kernel's value can't simply stay in GS: the CPU
+ * keeps a SECOND, hidden base (MSR_KERNEL_GS_BASE), and the `swapgs`
+ * instruction exchanges the two. The rule, kept by the entry code
+ * (interrupts.asm, user_entry.asm):
+ *   - while the CPU runs kernel code, GS.base = this CPU's struct cpu
+ *   - while it runs a user program, the kernel's value waits in
+ *     MSR_KERNEL_GS_BASE
+ *   - every entry from user mode starts with swapgs, every return to user
+ *     mode ends with one.
+ *
+ * MIGRATION: A WORD OF WARNING
+ * A thread can be moved to another CPU at any moment when preemption is
+ * allowed. A POINTER to "my" struct cpu taken at that moment may then
+ * point at another CPU's. So:
+ *   - single-instruction accesses (this_cpu_preempt_count, ...) are always
+ *     safe: they are atomic with respect to interrupts and switches;
+ *   - this_cpu() may only be used with interrupts off or preemption
+ *     disabled (holding a spinlock), and the pointer only until then.
+ */
+#ifndef ARCH_X86_64_PERCPU_H
+#define ARCH_X86_64_PERCPU_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "arch/x86_64/gdt.h"
+
+/* Upper limit of CPUs used. The CPU sets used for TLB shootdowns are
+ * 64-bit masks; more CPUs than this are left unused (see smp.c). */
+#define MAX_CPUS 64
+
+#define MSR_GS_BASE        0xC0000101
+#define MSR_KERNEL_GS_BASE 0xC0000102
+
+struct thread;
+struct address_space;
+
+struct cpu {
+    /* ---- read and written by assembly code at FIXED offsets (below) ---- */
+    struct cpu        *self;            /*  0: this struct, for this_cpu()     */
+    uint64_t           syscall_stack;   /*  8: kernel stack top for `syscall`  */
+    uint64_t           user_rsp;        /* 16: the program's rsp during entry  */
+    volatile uint32_t  preempt_count;   /* 24: see sched/preempt.h             */
+    volatile uint32_t  irq_nesting;     /* 28: >0 inside an interrupt handler  */
+    volatile uint8_t   need_resched;    /* 32: a thread switch is due here     */
+    uint8_t            padding[7];
+    uint64_t           boot_stack_top;  /* 40: where a starting CPU's code runs */
+    struct thread     *current;         /* 48: the thread running here         */
+
+    /* ---- C only ---- */
+    uint32_t           index;           /* 0 = the boot CPU, then 1, 2, ...    */
+    uint32_t           apic_id;         /* its local APIC's ID (lapic.c)       */
+    struct thread     *idle;            /* runs when nothing else can          */
+    struct thread     *switching_from;  /* sched.c: the thread just left       */
+    uint64_t           fpu_owner_id;    /* whose FPU registers are loaded: a
+                                           thread id (never reused), 0 = none  */
+    struct address_space *active_space; /* loaded in CR3 (mm/vmm.c)           */
+
+    /* Its stacks: the one it started on (which becomes its idle thread's)
+     * and its emergency stacks (gdt.c). Set up by smp.c. */
+    uint8_t           *boot_stack;
+    size_t             boot_stack_pages;
+    uint64_t           ist_tops[3];
+
+    /* Start-up hand-shake (smp.c). */
+    volatile bool      parked;          /* reached the kernel, waiting         */
+    volatile bool      go;              /* the boot CPU says: start            */
+    volatile bool      online;          /* scheduling threads                  */
+    uint64_t           online_since;    /* timer tick it began (for idle %)    */
+
+    /* Statistics, for `cpus`. Written only by this CPU. */
+    volatile uint64_t  timer_ticks;     /* local timer interrupts              */
+    volatile uint64_t  ipis_received;   /* inter-processor interrupts          */
+    volatile uint64_t  shootdowns;      /* TLB invalidation requests served    */
+
+    /* Its own segment tables (gdt.c): the TSS holds this CPU's kernel stack
+     * for interrupts from user mode and its emergency stacks, and every
+     * CPU's GDT needs its own TSS entry (loading a TSS marks the entry
+     * "busy", so two CPUs can't share one). */
+    uint64_t           gdt[GDT_ENTRIES];
+    struct tss         tss __attribute__((aligned(16)));
+};
+
+/* The assembly code relies on these offsets: keep them in sync with
+ * PERCPU_* in interrupts.asm, user_entry.asm and ap_entry.asm. */
+_Static_assert(offsetof(struct cpu, self) == 0, "percpu layout");
+_Static_assert(offsetof(struct cpu, syscall_stack) == 8, "percpu layout");
+_Static_assert(offsetof(struct cpu, user_rsp) == 16, "percpu layout");
+_Static_assert(offsetof(struct cpu, preempt_count) == 24, "percpu layout");
+_Static_assert(offsetof(struct cpu, irq_nesting) == 28, "percpu layout");
+_Static_assert(offsetof(struct cpu, need_resched) == 32, "percpu layout");
+_Static_assert(offsetof(struct cpu, boot_stack_top) == 40, "percpu layout");
+_Static_assert(offsetof(struct cpu, current) == 48, "percpu layout");
+
+/* GS-relative accesses. %c prints the constant offset without the '$'. */
+#define PERCPU_OFFSET(field) offsetof(struct cpu, field)
+
+/* This CPU's struct (see MIGRATION above). */
+static inline struct cpu *this_cpu(void)
+{
+    struct cpu *c;
+    __asm__ volatile ("mov %%gs:0, %0" : "=r"(c));
+    return c;
+}
+
+/* The counters below are read or changed with ONE instruction each: an
+ * interrupt (and so a thread switch) can't fall in the middle. */
+static inline uint32_t this_cpu_preempt_count(void)
+{
+    uint32_t value;
+    __asm__ volatile ("movl %%gs:%c1, %0"
+                      : "=r"(value) : "i"(PERCPU_OFFSET(preempt_count)));
+    return value;
+}
+
+static inline void this_cpu_preempt_inc(void)
+{
+    __asm__ volatile ("incl %%gs:%c0" : : "i"(PERCPU_OFFSET(preempt_count)) : "memory");
+}
+
+static inline void this_cpu_preempt_dec(void)
+{
+    __asm__ volatile ("decl %%gs:%c0" : : "i"(PERCPU_OFFSET(preempt_count)) : "memory");
+}
+
+static inline bool this_cpu_need_resched(void)
+{
+    uint8_t value;
+    __asm__ volatile ("movb %%gs:%c1, %0"
+                      : "=q"(value) : "i"(PERCPU_OFFSET(need_resched)));
+    return value != 0;
+}
+
+static inline void this_cpu_set_need_resched(bool value)
+{
+    __asm__ volatile ("movb %0, %%gs:%c1"
+                      : : "q"((uint8_t)value), "i"(PERCPU_OFFSET(need_resched)) : "memory");
+}
+
+static inline uint32_t this_cpu_irq_nesting(void)
+{
+    uint32_t value;
+    __asm__ volatile ("movl %%gs:%c1, %0"
+                      : "=r"(value) : "i"(PERCPU_OFFSET(irq_nesting)));
+    return value;
+}
+
+static inline void this_cpu_irq_enter(void)
+{
+    __asm__ volatile ("incl %%gs:%c0" : : "i"(PERCPU_OFFSET(irq_nesting)) : "memory");
+}
+
+static inline void this_cpu_irq_exit(void)
+{
+    __asm__ volatile ("decl %%gs:%c0" : : "i"(PERCPU_OFFSET(irq_nesting)) : "memory");
+}
+
+/* The thread running on this CPU - which is always the caller itself, so
+ * this is safe at any time: one instruction, and whichever CPU executes
+ * it, the answer is the thread that executed it. */
+static inline struct thread *this_cpu_current(void)
+{
+    struct thread *t;
+    __asm__ volatile ("movq %%gs:%c1, %0" : "=r"(t) : "i"(PERCPU_OFFSET(current)));
+    return t;
+}
+
+/* This CPU's index (a CPU never changes its own index, but the CALLER may
+ * move to another CPU right after reading it - see MIGRATION above). */
+static inline uint32_t this_cpu_index(void)
+{
+    uint32_t value;
+    __asm__ volatile ("movl %%gs:%c1, %0"
+                      : "=r"(value) : "i"(PERCPU_OFFSET(index)));
+    return value;
+}
+
+/* ------------------------------------------------------------- setup -- */
+
+/* The boot CPU's struct: static, because it is needed before any memory
+ * allocator exists (the very first spinlock in kmain uses it). */
+extern struct cpu boot_cpu;
+
+/* Point this CPU's GS base at `c` (and the hidden user value at 0). The
+ * first thing every CPU does, before it takes any lock. */
+void percpu_install(struct cpu *c);
+
+/* How many CPUs are in use (1 until the others have started), and the
+ * struct of CPU number `index` (0 .. MAX_CPUS-1; NULL if there is none). */
+uint32_t    cpu_count(void);
+struct cpu *cpu_at(uint32_t index);
+
+/* For smp.c, while bringing up the others: make `c` known as CPU c->index. */
+void percpu_register(struct cpu *c);
+
+#endif

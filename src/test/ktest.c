@@ -4,6 +4,10 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include "test/ktest.h"
+#include "arch/x86_64/smp.h"
+#include "arch/x86_64/cpu.h"
+#include "sched/preempt.h"
+#include "lib/panic.h"
 #include "fs/storage.h"
 #include "mm/pmm.h"
 #include "mm/kheap.h"
@@ -43,6 +47,28 @@ void ktest_fail(struct ktest_context *ctx, const char *file, int line,
     screen_set_color(COLOR_GRAY);
 }
 
+/*
+ * A failed KCHECK returns from the test at once - possibly in the middle
+ * of a stretch with interrupts off, or with the other CPUs paused. Left
+ * like that, every following test would fail for no reason of its own
+ * (or the machine would hang). So after each test, put things back and
+ * count it as this test's failure.
+ */
+static void check_left_clean(struct ktest_context *ctx)
+{
+    if (smp_others_paused()) {
+        smp_resume_others();
+        ktest_fail(ctx, __FILE__, __LINE__, "the test left the other CPUs paused");
+    }
+    if (this_cpu_preempt_count() != 0)
+        panic("test left %u spinlock(s) held (preempt_count): later tests can't run",
+              this_cpu_preempt_count());
+    if (!interrupts_enabled()) {
+        interrupts_enable();
+        ktest_fail(ctx, __FILE__, __LINE__, "the test left interrupts disabled");
+    }
+}
+
 bool ktest_run_all(void)
 {
     /* The linker symbols are separate objects to C: compute the count from
@@ -62,6 +88,7 @@ bool ktest_run_all(void)
         uint64_t start = timer_ticks();
         test->function(&ctx);
         uint64_t elapsed_ms = timer_ticks_to_ms(timer_ticks() - start);
+        check_left_clean(&ctx);
 
         if (ctx.failed) {
             screen_set_color(COLOR_RED);

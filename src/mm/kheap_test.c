@@ -1,6 +1,7 @@
 /*
  * kheap_test.c - tests for kmalloc/kfree.
  */
+#include "arch/x86_64/smp.h"
 #include <stdint.h>
 #include "mm/kheap.h"
 #include "mm/kheap_internal.h"
@@ -265,12 +266,13 @@ KTEST(kheap_sizes_map_to_the_right_class)
     KCHECK(!vmm_in_kernel_area((uintptr_t)c));
     kfree(a); kfree(b); kfree(c); kfree(d);
 
-    /* A freed slot is the next one handed out (last in, first out). */
-    uint64_t irq = irq_save();
+    /* A freed slot is the next one handed out (last in, first out). The
+     * other CPUs stand still meanwhile: one of them could take the slot. */
+    smp_pause_others();
     void *first = kmalloc(200);
     kfree(first);
     void *again = kmalloc(200);
-    irq_restore(irq);
+    smp_resume_others();
     KCHECK(first == again);
     kfree(again);
     KCHECK(heap_consistent());
@@ -311,7 +313,9 @@ KTEST(kheap_rejects_damaged_slab_headers)
     struct slab saved;
     enum kheap_status magic, cls, zero_size, capacity, free_count, seal, intact;
 
-    uint64_t irq = irq_save();
+    /* The damage is visible to every CPU: the others stand still until it
+     * is repaired (another CPU allocating from this slab would panic). */
+    smp_pause_others();
     memcpy(&saved, s, sizeof saved);
     s->magic = 0;                  magic = kheap_check(p);      *s = saved;
     s->class_index = 15;           cls = kheap_check(p);        *s = saved;
@@ -320,7 +324,7 @@ KTEST(kheap_rejects_damaged_slab_headers)
     s->free_count = 9999;          free_count = kheap_check(p); *s = saved;
     s->seal ^= 1;                  seal = kheap_check(p);       *s = saved;
     intact = kheap_check(p);
-    irq_restore(irq);
+    smp_resume_others();
 
     KCHECK_EQ(magic, KHEAP_NOT_HEAP);           /* no magic: not a slab   */
     KCHECK_EQ(cls, KHEAP_CORRUPT);
@@ -335,12 +339,35 @@ KTEST(kheap_rejects_damaged_slab_headers)
 
 KTEST(kheap_detects_damaged_free_lists_and_poison)
 {
-    /* Two blocks in one slab: free `victim`, keep `keep` so the slab stays. */
-    uint64_t irq = irq_save();
+    /* The damage below is visible to every CPU: the others stand still
+     * until it is repaired. No KCHECK in between: a failed one returns at
+     * once, and the others would never be resumed. */
+    smp_pause_others();
+
+    /* Two blocks in one slab: free `victim`, keep `keep` so the slab stays.
+     * Two allocations in a row usually share a slab; when `keep` took the
+     * last slot of one, try again (the misses are freed at the end). */
+    enum { TRIES = 32 };
+    uint8_t *misses[TRIES];
+    size_t missed = 0;
     uint8_t *keep = kmalloc(256);
     uint8_t *victim = kmalloc(256);
-    KCHECK(keep && victim);
-    KCHECK_EQ(ALIGN_DOWN((uintptr_t)keep, PAGE_SIZE), ALIGN_DOWN((uintptr_t)victim, PAGE_SIZE));
+    while (keep != NULL && victim != NULL && missed < TRIES &&
+           ALIGN_DOWN((uintptr_t)keep, PAGE_SIZE) != ALIGN_DOWN((uintptr_t)victim, PAGE_SIZE)) {
+        misses[missed++] = keep;
+        keep = victim;
+        victim = kmalloc(256);
+    }
+    bool same_slab = keep != NULL && victim != NULL &&
+        ALIGN_DOWN((uintptr_t)keep, PAGE_SIZE) == ALIGN_DOWN((uintptr_t)victim, PAGE_SIZE);
+    if (!same_slab) {
+        smp_resume_others();
+        while (missed > 0)
+            kfree(misses[--missed]);
+        kfree(keep);
+        kfree(victim);
+        KCHECK(same_slab);
+    }
     kfree(victim);
 
     /* 1. A use-after-free write into the poison. */
@@ -358,7 +385,9 @@ KTEST(kheap_detects_damaged_free_lists_and_poison)
     bool allocated_seen = !kheap_check_consistency(NULL, 0);
     *(void **)victim = link;
     bool repaired = kheap_check_consistency(NULL, 0);
-    irq_restore(irq);
+    smp_resume_others();
+    while (missed > 0)
+        kfree(misses[--missed]);
 
     KCHECK(poison_seen);
     KCHECK(middle_seen);
@@ -379,7 +408,7 @@ KTEST(kheap_large_blocks_follow_the_registry_not_the_header)
 
     /* An underflow that rewrites the page count (2 -> 200, as in the
      * review), or the magic: detected, never used. */
-    uint64_t irq = irq_save();
+    smp_pause_others();                 /* see the test above */
     uint64_t pages = h->pages;
     h->pages = 200;
     enum kheap_status grown = kheap_check(big);
@@ -388,7 +417,7 @@ KTEST(kheap_large_blocks_follow_the_registry_not_the_header)
     h->magic ^= 1;
     enum kheap_status no_magic = kheap_check(big);
     h->magic ^= 1;
-    irq_restore(irq);
+    smp_resume_others();
     KCHECK_EQ(grown, KHEAP_CORRUPT);
     KCHECK(grown_seen);
     KCHECK_EQ(no_magic, KHEAP_CORRUPT);

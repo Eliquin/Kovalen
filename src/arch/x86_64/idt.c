@@ -15,6 +15,10 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/stacktrace.h"
 #include "arch/x86_64/probe.h"
+#include "arch/x86_64/percpu.h"
+#include "arch/x86_64/vectors.h"
+#include "arch/x86_64/smp.h"
+#include "sync/spinlock.h"
 #include "mm/vmm.h"
 #include "sched/thread.h"
 #include "proc/process.h"
@@ -45,13 +49,15 @@ struct __attribute__((packed)) idt_pointer {
     uint64_t base;
 };
 
-/* The table itself: 256 entries, but we only fill in 48. The rest stay
- * "not present"; if one is ever triggered, the CPU raises a general
- * protection fault, which we DO handle and report. */
+/* The table itself: 256 entries, but we only fill in those of vectors.h.
+ * The rest stay "not present"; if one is ever triggered, the CPU raises a
+ * general protection fault, which we DO handle and report. All CPUs share
+ * this one table (it never changes after idt_init). */
 static struct idt_entry idt[256];
 
-/* The stub addresses, defined at the end of interrupts.asm. */
-extern uint64_t isr_stub_table[48];
+/* The stub addresses, defined in interrupts.asm. */
+extern uint64_t isr_stub_table[VECTOR_STUB_COUNT];
+extern void isr_stub_spurious(void);
 
 /* For each hardware IRQ (0-15): which C function to call, if any. */
 static irq_handler_t irq_handlers[16];
@@ -65,13 +71,17 @@ static struct {
 } shared_handlers[16][SHARED_PER_LINE];
 static uint32_t unclaimed_streak[16];
 
-/* How many hardware interrupt handlers are running (0 or 1: handlers run
- * with interrupts off, so they never nest). */
-static volatile uint32_t irq_nesting;
+/* Registering, unregistering and running the handlers of a line can
+ * happen on different CPUs at once (the PIC's interrupts arrive on the
+ * boot CPU, drivers may unregister anywhere): this lock keeps a handler
+ * from being run while it is being removed. */
+static struct spinlock handlers_lock = SPINLOCK_INIT("IRQ handlers");
 
 bool in_interrupt(void)
 {
-    return irq_nesting != 0;
+    /* Per CPU (percpu.h): handlers run with interrupts off, so they never
+     * nest on one CPU - but another CPU may be in one at the same time. */
+    return this_cpu_irq_nesting() != 0;
 }
 
 /* Names for the CPU exceptions, for nice error messages. */
@@ -104,21 +114,27 @@ static void set_entry(int number, uint64_t handler_address, uint8_t ist)
     e->zero        = 0;
 }
 
+void idt_load(void)
+{
+    struct idt_pointer ptr = {
+        .limit = sizeof(idt) - 1,
+        .base  = (uint64_t)&idt,
+    };
+    __asm__ volatile ("lidt %0" : : "m"(ptr));
+}
+
 void idt_init(void)
 {
-    for (int i = 0; i < 48; i++)
+    for (int i = 0; i < VECTOR_STUB_COUNT; i++)
         set_entry(i, isr_stub_table[i], 0);
+    set_entry(VECTOR_SPURIOUS, (uint64_t)isr_stub_spurious, 0);
 
     /* These three always run on their own emergency stack (see gdt.c). */
     set_entry(EXCEPTION_DOUBLE_FAULT,  isr_stub_table[EXCEPTION_DOUBLE_FAULT],  IST_DOUBLE_FAULT);
     set_entry(EXCEPTION_NMI,           isr_stub_table[EXCEPTION_NMI],           IST_NMI);
     set_entry(EXCEPTION_MACHINE_CHECK, isr_stub_table[EXCEPTION_MACHINE_CHECK], IST_MACHINE_CHECK);
 
-    struct idt_pointer ptr = {
-        .limit = sizeof(idt) - 1,
-        .base  = (uint64_t)&idt,
-    };
-    __asm__ volatile ("lidt %0" : : "m"(ptr));
+    idt_load();
 }
 
 void irq_register(int irq, irq_handler_t handler)
@@ -130,15 +146,15 @@ void irq_register(int irq, irq_handler_t handler)
     for (int i = 0; i < SHARED_PER_LINE; i++)
         KASSERT(shared_handlers[irq][i].handler == NULL);
 
-    uint64_t flags = irq_save();     /* don't let the IRQ fire mid-update */
+    uint64_t flags = spin_lock_irqsave(&handlers_lock);
     irq_handlers[irq] = handler;
-    irq_restore(flags);
+    spin_unlock_irqrestore(&handlers_lock, flags);
 }
 
 int irq_register_shared(int irq, shared_irq_handler_t handler, void *context)
 {
     KASSERT(irq >= 0 && irq < 16 && handler != NULL);
-    uint64_t flags = irq_save();
+    uint64_t flags = spin_lock_irqsave(&handlers_lock);
     int result = -EBUSY;
     if (irq_handlers[irq] == NULL) {
         for (int i = 0; i < SHARED_PER_LINE; i++) {
@@ -151,7 +167,7 @@ int irq_register_shared(int irq, shared_irq_handler_t handler, void *context)
             }
         }
     }
-    irq_restore(flags);
+    spin_unlock_irqrestore(&handlers_lock, flags);
     if (result == 0)
         pic_unmask(irq);
     return result;
@@ -160,7 +176,7 @@ int irq_register_shared(int irq, shared_irq_handler_t handler, void *context)
 void irq_unregister_shared(int irq, shared_irq_handler_t handler, void *context)
 {
     KASSERT(irq >= 0 && irq < 16);
-    uint64_t flags = irq_save();
+    uint64_t flags = spin_lock_irqsave(&handlers_lock);
     bool any_left = false;
     for (int i = 0; i < SHARED_PER_LINE; i++) {
         if (shared_handlers[irq][i].handler == handler &&
@@ -171,10 +187,11 @@ void irq_unregister_shared(int irq, shared_irq_handler_t handler, void *context)
     }
     if (!any_left)
         pic_mask(irq);
-    irq_restore(flags);
+    spin_unlock_irqrestore(&handlers_lock, flags);
 }
 
-/* Ask every handler on a shared line; mask the line if it's stuck. */
+/* Ask every handler on a shared line; mask the line if it's stuck. Called
+ * with handlers_lock held. */
 static void dispatch_shared(int irq)
 {
     bool claimed = false;
@@ -336,6 +353,11 @@ void interrupt_handler(struct interrupt_frame *frame)
     uint64_t n = frame->vector;
 
     if (n < 32) {
+        /* A panic on another CPU stops this one with an NMI (smp.c): halt
+         * here, quietly - the report is being printed over there. */
+        if (n == EXCEPTION_NMI && panic_in_progress())
+            cpu_halt_forever();
+
         /* The faulting address, read NOW: CR2 is overwritten by the next
          * page fault anywhere - after interrupts come back on, a fault in
          * another thread (or a fixed-up one in the kernel) would replace
@@ -386,18 +408,23 @@ void interrupt_handler(struct interrupt_frame *frame)
         if (pic_is_spurious(irq))
             return;
 
-        irq_nesting++;
-        if (irq_handlers[irq])
-            irq_handlers[irq](frame);
-        else
+        this_cpu_irq_enter();
+        raw_spin_lock(&handlers_lock);      /* interrupts are off here */
+        irq_handler_t handler = irq_handlers[irq];
+        if (handler == NULL)
             dispatch_shared(irq);
+        raw_spin_unlock(&handlers_lock);
+        /* An exclusive handler is never unregistered, so it runs outside
+         * the lock (it may take others, e.g. the scheduler's). */
+        if (handler != NULL)
+            handler(frame);
 
         /* Tell the interrupt controller we are done (see pic.c). This
          * must happen BEFORE a possible thread switch below: the other
          * thread may run for a long time, and until the EOI the PIC
          * delivers no more interrupts of this kind - not even the timer. */
         pic_send_eoi(irq);
-        irq_nesting--;
+        this_cpu_irq_exit();
 
         /*
          * PREEMPTION. If the handler decided another thread should run
@@ -416,7 +443,27 @@ void interrupt_handler(struct interrupt_frame *frame)
         return;
     }
 
-    /* Only 0-47 have entries, so this can't happen unless the IDT or the
-     * assembly stubs are broken. */
+    /* The local APIC's vectors (lapic.c, smp.c): the same shape as an
+     * IRQ - count it, handle it (each handler sends its own EOI), then
+     * maybe switch threads. The spurious vector needs nothing at all. */
+    if (n == VECTOR_SPURIOUS)
+        return;
+    if (n == VECTOR_LAPIC_TIMER || n == VECTOR_RESCHEDULE || n == VECTOR_TLB_SHOOTDOWN) {
+        this_cpu_irq_enter();
+        if (n == VECTOR_LAPIC_TIMER)
+            smp_timer_interrupt();
+        else if (n == VECTOR_RESCHEDULE)
+            smp_reschedule_interrupt();
+        else
+            smp_tlb_interrupt();
+        this_cpu_irq_exit();
+        sched_irq_exit();
+        if ((frame->cs & 3) == 3)
+            process_return_to_user_check();
+        return;
+    }
+
+    /* Only the vectors of vectors.h have entries, so this can't happen
+     * unless the IDT or the assembly stubs are broken. */
     panic("interrupt with impossible vector %lu", n);
 }

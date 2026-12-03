@@ -60,15 +60,20 @@ static bool overlaps_existing(struct process *p, uintptr_t start, size_t pages)
     return false;
 }
 
+static void free_frame(phys_addr_t frame, void *context)
+{
+    (void)context;
+    pmm_free_page(frame);
+}
+
 /* Undo the first `count` pages of a mapping: unmap, and free the physical
- * pages unless they belong to a shared memory object. */
+ * pages unless they belong to a shared memory object. One TLB invalidation
+ * per batch of pages (vmm_unmap_range), not one per page: with several
+ * CPUs each invalidation may mean interrupting other CPUs. */
 static void unmap_pages(struct process *p, uintptr_t start, size_t count, bool shared)
 {
-    for (size_t i = 0; i < count; i++) {
-        phys_addr_t frame;
-        if (vmm_unmap_page(p->space, start + i * PAGE_SIZE, &frame) == 0 && !shared)
-            pmm_free_page(frame);
-    }
+    if (count > 0)
+        vmm_unmap_range(p->space, start, count, shared ? NULL : free_frame, NULL);
 }
 
 /*

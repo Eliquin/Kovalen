@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include "lib/panic.h"
+#include "arch/x86_64/smp.h"
 #include "lib/kprintf.h"
 #include "drivers/screen.h"
 #include "arch/x86_64/cpu.h"
@@ -33,6 +34,11 @@ bool panic_begin(void)
          */
         return false;
     }
+    /* Stop the other CPUs (an NMI, which even a CPU with interrupts off
+     * takes; idt.c halts it for good because a panic is in progress).
+     * Otherwise they would keep running threads, print over the report,
+     * and possibly hold locks the report needs forever anyway. */
+    smp_stop_others();
     /* If a program owns the screen, take it back by force: the report
      * must be seen. If the boot screen narrowed the text to its middle
      * part, use the whole screen again: it needs every line it can get. */

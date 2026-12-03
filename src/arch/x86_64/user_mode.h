@@ -10,6 +10,8 @@
 
 /* Set up: the FPU/SSE unit, SMEP/SMAP, and the syscall instruction. */
 void user_mode_init(void);
+/* The same for each further CPU, after the boot CPU's user_mode_init(). */
+void user_mode_init_cpu(void);
 
 /* Which protections the CPU offers (for `info` and the boot log). */
 bool cpu_has_smep(void);

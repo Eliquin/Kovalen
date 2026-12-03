@@ -2,26 +2,63 @@
  * sched.c - threads and the scheduler. Read thread.h and wait.h first.
  *
  * HOW THE PIECES FIT
- *   run_queue    READY threads, in the order they get the CPU (FIFO)
+ *   run_queue    READY threads, in the order they get a CPU (FIFO). ONE
+ *                queue for all CPUs: whichever CPU looks next takes the
+ *                front thread, so the work spreads by itself.
  *   sleep_list   BLOCKED threads that have a deadline, sorted by deadline,
  *                so the timer only has to look at the front
  *   all_threads  every thread that exists (for `ps`)
- *   current      the RUNNING thread
+ *   per CPU      (percpu.h) the thread running there (`current`), its idle
+ *                thread, the thread it just left, whose FPU registers it
+ *                holds
  *
- * schedule() is the only place that switches threads. It is reached in
- * three ways:
+ * schedule_locked() is the only place that switches threads. It is reached
+ * in three ways:
  *   - VOLUNTARILY: a thread blocks (wait_queue_wait), yields or exits
  *   - PREEMPTION: at the end of an interrupt (sched_irq_exit), if the
  *     timer decided the time slice is over, or a woken thread should run
  *   - POSTPONED PREEMPTION: when a spinlock is released (see preempt.h)
  *
- * PROTECTING THE SCHEDULER'S DATA
- * The lists above are changed by threads AND by interrupt handlers (the
- * timer wakes sleepers, the keyboard wakes readers). LearnOS runs on one
- * CPU, so turning interrupts off is enough to make a group of changes
- * atomic: nothing else can run. Every function here that touches the
- * lists requires interrupts off, and checks it (assert_irqs_off).
- * A multi-CPU kernel would need a real lock here as well.
+ * PROTECTING THE SCHEDULER'S DATA: THE SCHEDULER LOCK
+ * The lists above, every wait queue's list, and every thread's `state`
+ * are changed by threads AND interrupt handlers on ALL CPUs at once.
+ * Turning interrupts off only stops THIS CPU's interrupts; the others run
+ * on. So they are protected by one spinlock, `sched_lock`, always taken
+ * with interrupts off (an interrupt handler on the same CPU that wanted it
+ * would otherwise wait forever for its own CPU).
+ *
+ * THE LOCK IS HANDED ACROSS THE SWITCH
+ * The tricky moment is the switch itself. Thread A, preempted on CPU 0, is
+ * put back on the run queue - but its registers are only saved a few
+ * instructions LATER, inside context_switch. If CPU 1 took A from the
+ * queue in between, it would resume A from stale registers, on the stack
+ * CPU 0 is still using. So the lock stays held through context_switch:
+ * the old thread takes it, the NEW thread (on the same CPU) releases it
+ * in finish_switch(), when A's registers are safely stored. Nobody else
+ * can pick A before that.
+ *
+ *    thread A (CPU 0)                    thread B (CPU 0)
+ *    lock(sched_lock)
+ *    put A on the run queue, pick B
+ *    context_switch ---- registers ---->  finish_switch:
+ *                         saved            unlock(sched_lock)
+ *                                          ...runs on...
+ *
+ * LOCK ORDER
+ * Code that waits holds its own lock (a port's, a mutex's) when it calls
+ * wait_queue_wait(), which then takes the scheduler lock: so the order is
+ * always "the caller's lock, then sched_lock", never the reverse. While
+ * holding sched_lock the code here calls nothing that takes another lock
+ * (freeing memory happens after it is released), and never waits for
+ * another CPU.
+ *
+ * WHICH CPU RUNS A WOKEN THREAD?
+ * A CPU with nothing to do halts in its idle thread and marks itself in
+ * `idle_cpus`. Whoever makes a thread ready picks one marked CPU, takes
+ * the mark away (so the next wake-up picks another one) and wakes it with
+ * an inter-processor interrupt (smp_kick). A CPU that finds the queue
+ * empty after all simply marks itself again. As a safety net, every timer
+ * tick an idle CPU checks the queue too.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -32,6 +69,8 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/idt.h"
 #include "arch/x86_64/probe.h"
+#include "arch/x86_64/percpu.h"
+#include "arch/x86_64/smp.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
 #include "mm/vmm.h"
@@ -45,32 +84,33 @@
 /* In context_switch.asm. */
 void context_switch(uint64_t *save_rsp, uint64_t load_rsp);
 
+/* In smp.c: called once a CPU schedules threads. */
+void smp_cpu_online(struct cpu *c);
+
 #define THREAD_MAGIC      0x5448524541444f4bull   /* "THREADOK" */
 #define THREAD_DEAD_MAGIC 0x4445414454485244ull   /* freed descriptor */
 
-/* The counters from preempt.h. */
-volatile uint32_t preempt_count;
-volatile bool need_resched;
+/* See "THE SCHEDULER LOCK" above. Always taken with the raw_ functions:
+ * it is held with interrupts off, so preemption is impossible anyway, and
+ * it is released by a different thread than the one that took it - the
+ * per-CPU preemption counter must not count it. */
+static struct spinlock sched_lock = SPINLOCK_INIT("scheduler");
 
+/* All protected by sched_lock. */
 static struct list_node run_queue   = LIST_INIT(run_queue);
 static struct list_node sleep_list  = LIST_INIT(sleep_list);
 static struct list_node all_threads = LIST_INIT(all_threads);
-
-static struct thread *current;
-static struct thread *idle_thread;
-
-/* The thread we are switching AWAY from; read by the thread we switch TO
- * (in finish_switch), which may need to clean it up. */
-static struct thread *switching_from;
-
-/* Whose FPU/SSE registers are in the CPU right now (see switch_hardware). */
-static struct thread *fpu_owner;
-
-static bool     running;            /* has sched_init() run? */
 static uint64_t next_thread_id = 1;
 static uint64_t thread_count;
 static uint64_t context_switches;
-static uint64_t start_tick;
+
+/* Changed under sched_lock, but also READ without it, as a hint, by the
+ * timer tick ("is anybody waiting for a CPU?"). */
+static volatile uint32_t ready_count;     /* threads in run_queue        */
+static volatile uint64_t idle_cpus;       /* see "WHICH CPU" above       */
+static volatile uint64_t next_wake_tick = UINT64_MAX;  /* sleep_list's front */
+
+static volatile bool running;             /* has sched_init() run?       */
 static uint32_t slice_ticks;
 
 /* --------------------------------------------------------------------------
@@ -80,6 +120,11 @@ static uint32_t slice_ticks;
 static inline void assert_irqs_off(void)
 {
     KASSERT(!interrupts_enabled());
+}
+
+static inline void assert_sched_locked(void)
+{
+    KASSERT(spin_is_locked(&sched_lock));
 }
 
 __attribute__((noreturn)) void preempt_count_underflow(void)
@@ -107,6 +152,11 @@ static void check_saved_stack(const struct thread *t)
               t->name, t->saved_rsp, low, high);
 }
 
+static inline uint64_t cpu_bit(uint32_t index)
+{
+    return 1ull << index;
+}
+
 bool sched_started(void)
 {
     return running;
@@ -114,7 +164,9 @@ bool sched_started(void)
 
 struct thread *thread_current(void)
 {
-    return current;
+    /* One instruction (percpu.h): correct even if the caller is moved to
+     * another CPU right before or after it. */
+    return this_cpu_current();
 }
 
 /*
@@ -139,17 +191,17 @@ static bool thread_pointer_plausible(const struct thread *t)
 
 struct thread *thread_current_checked(void)
 {
-    if (!running || !thread_pointer_plausible(current))
+    struct thread *t = this_cpu_current();
+    if (!running || !thread_pointer_plausible(t))
         return NULL;
-    return current;
+    return t;
 }
 
 const char *thread_current_name(void)
 {
     /* Used by crash reports: must work even if `current` is damaged. */
-    if (!running || !thread_pointer_plausible(current))
-        return "(none)";
-    return current->name;
+    struct thread *t = thread_current_checked();
+    return t != NULL ? t->name : "(none)";
 }
 
 const char *thread_state_name(enum thread_state state)
@@ -170,33 +222,85 @@ void sched_assert_may_block(void)
     if (in_interrupt())
         panic("cannot block inside an interrupt handler");
     if (!interrupts_enabled())
-        panic("thread '%s' tried to block with interrupts disabled", current->name);
-    if (preempt_count != 0)
-        panic("thread '%s' tried to block while holding a spinlock", current->name);
+        panic("thread '%s' tried to block with interrupts disabled", thread_current_name());
+    if (this_cpu_preempt_count() != 0)
+        panic("thread '%s' tried to block while holding a spinlock", thread_current_name());
+}
+
+/* --------------------------------------------------------------------------
+ * The run queue, and finding a CPU for new work
+ * -------------------------------------------------------------------------- */
+
+static void run_queue_push(struct thread *t)
+{
+    list_push_back(&run_queue, &t->run_node);
+    __atomic_store_n(&ready_count, ready_count + 1, __ATOMIC_RELAXED);
+}
+
+static struct thread *run_queue_pop(void)
+{
+    struct list_node *node = list_pop_front(&run_queue);
+    if (node == NULL)
+        return NULL;
+    __atomic_store_n(&ready_count, ready_count - 1, __ATOMIC_RELAXED);
+    return list_entry(node, struct thread, run_node);
+}
+
+/*
+ * A thread was just put on the run queue: make sure some CPU notices
+ * soon (sched_lock held). Preference: this CPU, if it is idling (the
+ * common case on one CPU: an interrupt woke a thread while the CPU
+ * halted), else any other idling CPU. If none idles, all are busy, and the
+ * thread waits until a time slice ends - nobody needs waking.
+ */
+static void claim_idle_cpu(void)
+{
+    assert_sched_locked();
+    uint64_t candidates = idle_cpus & smp_online_cpus();
+    if (candidates == 0)
+        return;
+    uint32_t me = this_cpu_index();
+    uint32_t target = (candidates & cpu_bit(me)) ? me : (uint32_t)__builtin_ctzll(candidates);
+    __atomic_and_fetch(&idle_cpus, ~cpu_bit(target), __ATOMIC_RELAXED);
+    if (target == me) {
+        this_cpu_set_need_resched(true);    /* switch at the end of the interrupt */
+        return;
+    }
+    struct cpu *c = cpu_at(target);
+    __atomic_store_n(&c->need_resched, 1, __ATOMIC_RELEASE);
+    smp_kick(target);
 }
 
 /* --------------------------------------------------------------------------
  * The core: making threads ready, and switching
  * -------------------------------------------------------------------------- */
 
+/* Keep next_wake_tick equal to the earliest deadline (sched_lock held). */
+static void update_next_wake(void)
+{
+    uint64_t tick = list_empty(&sleep_list)
+        ? UINT64_MAX
+        : list_entry(sleep_list.next, struct thread, sleep_node)->wake_tick;
+    __atomic_store_n(&next_wake_tick, tick, __ATOMIC_RELAXED);
+}
+
 /* A blocked thread becomes ready (woken up or timed out). */
 static void make_ready(struct thread *t, int wait_result)
 {
-    assert_irqs_off();
+    assert_sched_locked();
     check_thread(t);
     KASSERT(t->state == THREAD_BLOCKED);
 
     list_remove(&t->run_node);          /* off its wait queue, if any    */
-    list_remove(&t->sleep_node);        /* off the timeout list, if any  */
+    if (list_node_linked(&t->sleep_node)) {
+        list_remove(&t->sleep_node);    /* off the timeout list          */
+        update_next_wake();
+    }
     t->waiting_on = NULL;
     t->wait_result = wait_result;
     t->state = THREAD_READY;
-    list_push_back(&run_queue, &t->run_node);
-
-    /* If the CPU is idling, switch to the woken thread right away (at the
-     * end of the current interrupt, or the next scheduling point). */
-    if (current == idle_thread)
-        need_resched = true;
+    run_queue_push(t);
+    claim_idle_cpu();
 }
 
 static void free_descriptor(struct thread *t)
@@ -205,38 +309,56 @@ static void free_descriptor(struct thread *t)
     kfree(t);
 }
 
-/* Drop one reference (interrupts off). */
+/* Drop one reference. Atomic: the two holders (the thread being alive,
+ * the creator's handle) may let go at the same moment on two CPUs. */
 static void thread_put(struct thread *t)
 {
-    assert_irqs_off();
-    KASSERT(t->references > 0);
-    if (--t->references == 0)
+    uint32_t left = __atomic_sub_fetch(&t->references, 1, __ATOMIC_ACQ_REL);
+    if (left == UINT32_MAX)
+        panic("thread '%s': reference count underflow", t->name);
+    if (left == 0)
         free_descriptor(t);
 }
 
 /*
- * Runs in the NEW thread right after every switch. If the old thread has
- * exited, its stack can be freed now: we are no longer running on it.
- * (A thread can't free its own stack - it would pull the floor from under
- * its own feet.) This is safe with interrupts off: no thread is ever
- * switched out while holding a spinlock, so the memory manager's locks are
- * all free at this moment.
+ * Runs in the NEW thread right after every switch, with sched_lock still
+ * held by the switch (see "THE LOCK IS HANDED ACROSS THE SWITCH"). It
+ * releases the lock, and if the old thread has exited, frees its stack:
+ * we are no longer running on it. (A thread can't free its own stack - it
+ * would pull the floor from under its own feet.) The freeing happens with
+ * interrupts still off but the scheduler lock released; no thread is ever
+ * switched out while holding a spinlock, so the memory manager's locks
+ * can be taken.
  */
 static void finish_switch(void)
 {
-    struct thread *previous = switching_from;
-    switching_from = NULL;
-    if (previous == NULL || previous->state != THREAD_DEAD)
+    struct cpu *c = this_cpu();
+    struct thread *previous = c->switching_from;
+    c->switching_from = NULL;
+    if (previous != NULL)
+        previous->on_cpu = false;       /* its registers are saved now */
+
+    bool dead = previous != NULL && previous->state == THREAD_DEAD;
+    uint8_t *stack = NULL;
+    size_t stack_pages = 0;
+    if (dead) {
+        /* Gone from `ps` (which reads the list under the lock) before its
+         * stack goes. */
+        list_remove(&previous->all_node);
+        thread_count--;
+        stack = previous->stack;
+        stack_pages = previous->stack_pages;
+        previous->stack = NULL;
+    }
+    raw_spin_unlock(&sched_lock);
+    if (!dead)
         return;
 
-    list_remove(&previous->all_node);
-    thread_count--;
-    vmm_free(previous->stack, previous->stack_pages);
-    previous->stack = NULL;
+    vmm_free(stack, stack_pages);
     if (previous->process != NULL) {
-        /* Its FPU registers in the CPU are now meaningless. */
-        if (fpu_owner == previous)
-            fpu_owner = NULL;
+        /* Its FPU registers are meaningless now. Thread ids are never
+         * reused, so a CPU whose fpu_owner_id still names it can never
+         * mistake them for someone else's. */
         kfree(previous->fpu_state);
         previous->fpu_state = NULL;
         struct process *process = previous->process;
@@ -247,81 +369,111 @@ static void finish_switch(void)
 }
 
 /*
- * Prepare the hardware for running `next`:
+ * Prepare the hardware for running `next` on CPU `c`:
  *  - its kernel stack, for interrupts and syscalls from user mode
  *  - its address space (CR3): its process's, or the kernel's
- *  - its FPU/SSE registers. Done LAZILY: the kernel never uses the FPU,
- *    so when we switch from program A to kernel threads and back to A,
- *    A's registers are still in the CPU and nothing needs to be copied.
- *    Only when a DIFFERENT program runs do we save the old owner's
- *    registers and load the new one's.
+ *  - its FPU/SSE registers.
+ *
+ * THE FPU REGISTERS
+ * The kernel itself never touches the FPU, so the registers in a CPU
+ * always belong to the last PROGRAM thread that ran there. When a program
+ * thread is switched out, its registers are saved (a thread may continue
+ * on another CPU, which must find them in memory). When one is switched
+ * IN, they are loaded - unless they are still in this CPU untouched: it
+ * was the last program thread here (fpu_owner_id) and has not run on any
+ * other CPU since (fpu_cpu). The usual case - a program, a short kernel
+ * task such as the disk flusher, the same program again - then costs no
+ * load at all.
  */
-static void switch_hardware(struct thread *next)
+static void switch_hardware(struct cpu *c, struct thread *previous, struct thread *next)
 {
+    if (previous->process != NULL && previous->state != THREAD_DEAD) {
+        fpu_save(previous->fpu_state);
+        c->fpu_owner_id = previous->id;
+        previous->fpu_cpu = (int32_t)c->index;
+    }
+
     /*
      * A kernel thread keeps whatever address space is loaded ("lazy TLB",
      * as in Linux): it only ever touches the kernel half, which is the
      * same in every address space. Loading the kernel's CR3 would throw
      * away the TLB entries of the program that ran before - and when that
-     * program is next (the usual case: a program, a short kernel task such
-     * as the disk flusher, the program again), they would all have to be
-     * refilled. vmm_space_destroy() copes with a space still loaded this
-     * way after its process has gone.
+     * program is next, they would all have to be refilled.
+     * vmm_space_destroy() copes with a space still loaded this way after
+     * its process has gone (on any CPU: see vmm.c, active_cpus).
      */
     if (next->process == NULL)
         return;
     user_mode_set_kernel_stack((uint64_t)(next->stack + next->stack_pages * PAGE_SIZE));
     vmm_activate(process_address_space(next->process));
-    if (fpu_owner != next) {
-        if (fpu_owner != NULL)
-            fpu_save(fpu_owner->fpu_state);
+    if (c->fpu_owner_id != next->id || next->fpu_cpu != (int32_t)c->index) {
         fpu_restore(next->fpu_state);
-        fpu_owner = next;
+        c->fpu_owner_id = next->id;
+        next->fpu_cpu = (int32_t)c->index;
     }
 }
 
 /*
- * Pick the next thread and switch to it. Interrupts must be off, and no
- * spinlock may be held. The caller has already set current->state:
+ * Pick the next thread and switch to it. Interrupts must be off, sched_lock
+ * held (it is released before this returns - by finish_switch, in whatever
+ * thread runs next on this CPU), and no other spinlock held. The caller
+ * has already set current->state:
  *   RUNNING (preempted or yielding): it goes to the back of the run queue
  *   BLOCKED (waiting) or DEAD (exited): it doesn't
- * Returns when the calling thread is chosen again.
+ * Returns when the calling thread is chosen again (on any CPU).
  */
-static void schedule(void)
+static void schedule_locked(void)
 {
     assert_irqs_off();
-    if (preempt_count != 0)
+    assert_sched_locked();
+    if (this_cpu_preempt_count() != 0)
         panic("schedule() called while holding a spinlock (preempt_count %u)",
-              preempt_count);
+              this_cpu_preempt_count());
 
-    struct thread *previous = current;
+    struct cpu *c = this_cpu();
+    struct thread *previous = c->current;
     check_thread(previous);
-    need_resched = false;
+    this_cpu_set_need_resched(false);
 
     if (previous->state == THREAD_RUNNING) {
         previous->state = THREAD_READY;
-        if (previous != idle_thread)    /* idle is the fallback, never queued */
-            list_push_back(&run_queue, &previous->run_node);
+        if (previous != c->idle)        /* idle is the fallback, never queued */
+            run_queue_push(previous);
     }
 
-    struct list_node *node = list_pop_front(&run_queue);
-    struct thread *next = node ? list_entry(node, struct thread, run_node) : idle_thread;
+    struct thread *next = run_queue_pop();
+    if (next == NULL) {
+        next = c->idle;
+        __atomic_or_fetch(&idle_cpus, cpu_bit(c->index), __ATOMIC_RELAXED);
+    } else {
+        __atomic_and_fetch(&idle_cpus, ~cpu_bit(c->index), __ATOMIC_RELAXED);
+    }
     check_thread(next);
-    KASSERT(next->state == THREAD_READY || next == idle_thread);
+    KASSERT(next->state == THREAD_READY);
+    /* The run queue holds only threads whose registers are saved; one
+     * still marked on a CPU would run twice at once. */
+    if (next->on_cpu && next != previous)
+        panic("scheduler: thread '%s' picked on CPU %u while still running on CPU %d",
+              next->name, c->index, next->cpu);
 
     next->state = THREAD_RUNNING;
     next->slice_left = slice_ticks;
-    if (next == previous)
+    next->cpu = (int32_t)c->index;
+    if (next == previous) {
+        raw_spin_unlock(&sched_lock);
         return;
+    }
 
     context_switches++;
-    switching_from = previous;
-    current = next;
-    switch_hardware(next);
+    next->on_cpu = true;
+    c->switching_from = previous;
+    c->current = next;
+    switch_hardware(c, previous, next);
     context_switch(&previous->saved_rsp, next->saved_rsp);
 
-    /* We are back: some other thread switched to us. */
-    check_saved_stack(current);
+    /* We are back: some thread switched to us - possibly on another CPU,
+     * so `c` above may be stale; finish_switch reads this_cpu() again. */
+    check_saved_stack(this_cpu_current());
     finish_switch();
 }
 
@@ -330,8 +482,11 @@ void sched_irq_exit(void)
     /* Interrupts are off here (we are at the end of an interrupt). If the
      * interrupted thread holds a spinlock, the switch waits until it
      * releases it (preempt_enable). */
-    if (running && need_resched && preempt_count == 0)
-        schedule();
+    if (running && this_cpu_need_resched() && this_cpu_preempt_count() == 0 &&
+        this_cpu_current() != NULL) {
+        raw_spin_lock(&sched_lock);
+        schedule_locked();
+    }
 }
 
 void sched_preempt(void)
@@ -342,11 +497,44 @@ void sched_preempt(void)
     if (!running || in_interrupt())
         return;
     uint64_t flags = irq_save();
-    if (need_resched && preempt_count == 0)
-        schedule();
+    if (this_cpu_need_resched() && this_cpu_preempt_count() == 0) {
+        raw_spin_lock(&sched_lock);
+        schedule_locked();
+    }
     irq_restore(flags);
 }
 
+/*
+ * The part of a timer tick that concerns THIS CPU: charge the tick to its
+ * running thread, and end that thread's turn when its slice is used up -
+ * but only if someone is waiting for a CPU. With several CPUs every CPU's
+ * own local APIC timer calls this; with one, sched_tick() does.
+ */
+void sched_local_tick(void)
+{
+    assert_irqs_off();
+    if (!running)
+        return;
+    struct cpu *c = this_cpu();
+    struct thread *t = c->current;
+    if (t == NULL)
+        return;                         /* this CPU isn't scheduling yet */
+
+    t->cpu_ticks++;
+    bool waiting = __atomic_load_n(&ready_count, __ATOMIC_RELAXED) > 0;
+    if (t == c->idle) {
+        /* The safety net from "WHICH CPU RUNS A WOKEN THREAD?". */
+        if (waiting)
+            this_cpu_set_need_resched(true);
+    } else if (t->slice_left > 0 && --t->slice_left == 0) {
+        if (waiting)
+            this_cpu_set_need_resched(true);
+        else
+            t->slice_left = slice_ticks;     /* nobody waiting: keep going */
+    }
+}
+
+/* The machine-wide part of a timer tick (the PIT, on the boot CPU). */
 void sched_tick(uint64_t now)
 {
     assert_irqs_off();
@@ -354,26 +542,23 @@ void sched_tick(uint64_t now)
         return;
 
     /* Wake every thread whose deadline has come. The list is sorted, so
-     * we stop at the first one that has to wait longer. */
+     * we stop at the first one that has to wait longer. The peek at
+     * next_wake_tick keeps the common case - nobody due - free of the
+     * lock (a deadline added meanwhile is caught by the next tick). */
+    if (__atomic_load_n(&next_wake_tick, __ATOMIC_RELAXED) > now)
+        goto local;
+    raw_spin_lock(&sched_lock);
     while (!list_empty(&sleep_list)) {
         struct thread *t = list_entry(sleep_list.next, struct thread, sleep_node);
         if (t->wake_tick > now)
             break;
         make_ready(t, -ETIMEDOUT);
     }
+    raw_spin_unlock(&sched_lock);
 
-    /* Charge this tick to the running thread, and end its turn when its
-     * slice is used up - but only if someone else is waiting. */
-    current->cpu_ticks++;
-    if (current == idle_thread) {
-        if (!list_empty(&run_queue))
-            need_resched = true;
-    } else if (current->slice_left > 0 && --current->slice_left == 0) {
-        if (!list_empty(&run_queue))
-            need_resched = true;
-        else
-            current->slice_left = slice_ticks;   /* nobody waiting: keep going */
-    }
+local:
+    if (!smp_active())
+        sched_local_tick();
 }
 
 /* --------------------------------------------------------------------------
@@ -399,33 +584,34 @@ static void add_to_sleep_list(struct thread *t, uint64_t deadline)
         }
     }
     list_insert_before(position, &t->sleep_node);
+    update_next_wake();
 }
 
-static int block_current(struct wait_queue *queue, struct spinlock *lock, uint64_t deadline,
-                         bool interruptible)
+/*
+ * The heart of every wait. Called with interrupts off and sched_lock held;
+ * `lock` (if any) is the caller's, held as well. Queues the calling thread,
+ * releases `lock`, and switches away. Returns - with BOTH locks released -
+ * when woken, timed out or interrupted (or at once, if there's no need to
+ * wait at all).
+ */
+static int block_locked(struct wait_queue *queue, struct spinlock *lock, uint64_t deadline,
+                        bool interruptible)
 {
-    assert_irqs_off();
-    if (!running)
-        panic("wait_queue_wait() before the scheduler started");
-    if (in_interrupt())
-        panic("wait_queue_wait() inside an interrupt handler");
-    /* The only spinlock allowed is the one we are about to release. */
-    if (preempt_count != (lock ? 1u : 0u))
-        panic("thread '%s' tried to sleep while holding a spinlock", current->name);
-    if (lock != NULL)
-        KASSERT(spin_is_locked(lock));
-    KASSERT(queue != NULL || deadline != WAIT_FOREVER);   /* would sleep forever */
+    assert_sched_locked();
+    struct thread *self = this_cpu_current();
+    KASSERT(self != this_cpu()->idle);  /* the idle thread must never block */
 
-    struct thread *self = current;
-    KASSERT(self != idle_thread);          /* the idle thread must never block */
-
-    /* Asked to stop? Then don't start an interruptible wait at all. */
+    int early = 0;
     if (interruptible && self->stop_requested)
-        return -EINTR;
-
-    /* Already too late? Then don't sleep at all. */
-    if (deadline != WAIT_FOREVER && deadline <= timer_ticks())
-        return -ETIMEDOUT;
+        early = -EINTR;                 /* asked to stop: don't start waiting */
+    else if (deadline != WAIT_FOREVER && deadline <= timer_ticks())
+        early = -ETIMEDOUT;             /* already too late: don't sleep */
+    if (early != 0) {
+        raw_spin_unlock(&sched_lock);
+        if (lock != NULL)
+            spin_unlock(lock);
+        return early;
+    }
 
     self->state = THREAD_BLOCKED;
     self->wait_result = 0;
@@ -437,16 +623,37 @@ static int block_current(struct wait_queue *queue, struct spinlock *lock, uint64
     if (deadline != WAIT_FOREVER)
         add_to_sleep_list(self, deadline);
 
-    /* Now that we are on the queue, a wake-up can't be lost: release the
-     * lock (interrupts stay off) and let other threads run. */
+    /* Now that we are on the queue, a wake-up can't be lost: whoever wakes
+     * us needs sched_lock, which we hold until we are switched out. So the
+     * caller's lock can go now (interrupts stay off: spin_unlock won't
+     * switch threads). */
     if (lock != NULL)
         spin_unlock(lock);
-    schedule();
+    schedule_locked();
     self->interruptible = false;
+    return self->wait_result;
+}
+
+static int block_current(struct wait_queue *queue, struct spinlock *lock, uint64_t deadline,
+                         bool interruptible)
+{
+    assert_irqs_off();
+    if (!running)
+        panic("wait_queue_wait() before the scheduler started");
+    if (in_interrupt())
+        panic("wait_queue_wait() inside an interrupt handler");
+    /* The only spinlock allowed is the one we are about to release. */
+    if (this_cpu_preempt_count() != (lock ? 1u : 0u))
+        panic("thread '%s' tried to sleep while holding a spinlock", thread_current_name());
+    if (lock != NULL)
+        KASSERT(spin_is_locked(lock));
+    KASSERT(queue != NULL || deadline != WAIT_FOREVER);   /* would sleep forever */
+
+    raw_spin_lock(&sched_lock);
+    int result = block_locked(queue, lock, deadline, interruptible);
     if (lock != NULL)
         spin_lock(lock);
-
-    return self->wait_result;
+    return result;
 }
 
 int wait_queue_wait(struct wait_queue *queue, struct spinlock *lock, uint64_t deadline)
@@ -460,9 +667,8 @@ int wait_queue_wait_interruptible(struct wait_queue *queue, struct spinlock *loc
     return block_current(queue, lock, deadline, true);
 }
 
-struct thread *wait_queue_wake_one(struct wait_queue *queue)
+static struct thread *wake_one_locked(struct wait_queue *queue)
 {
-    assert_irqs_off();
     if (list_empty(&queue->waiters))
         return NULL;
     struct thread *t = list_entry(queue->waiters.next, struct thread, run_node);
@@ -471,11 +677,29 @@ struct thread *wait_queue_wake_one(struct wait_queue *queue)
     return t;
 }
 
-size_t wait_queue_wake_all(struct wait_queue *queue)
+static size_t wake_all_locked(struct wait_queue *queue)
 {
     size_t woken = 0;
-    while (wait_queue_wake_one(queue) != NULL)
+    while (wake_one_locked(queue) != NULL)
         woken++;
+    return woken;
+}
+
+struct thread *wait_queue_wake_one(struct wait_queue *queue)
+{
+    assert_irqs_off();
+    raw_spin_lock(&sched_lock);
+    struct thread *t = wake_one_locked(queue);
+    raw_spin_unlock(&sched_lock);
+    return t;
+}
+
+size_t wait_queue_wake_all(struct wait_queue *queue)
+{
+    assert_irqs_off();
+    raw_spin_lock(&sched_lock);
+    size_t woken = wake_all_locked(queue);
+    raw_spin_unlock(&sched_lock);
     return woken;
 }
 
@@ -485,13 +709,14 @@ size_t wait_queue_wake_all(struct wait_queue *queue)
 
 /*
  * The first code every new thread runs (reached by the "ret" at the end
- * of context_switch). Interrupts are still off from schedule().
+ * of context_switch). Interrupts are still off, and sched_lock still held,
+ * from the switch.
  */
 __attribute__((noreturn)) static void thread_start(void)
 {
     finish_switch();                    /* as after every switch */
     interrupts_enable();
-    struct thread *self = current;
+    struct thread *self = this_cpu_current();
     int code = self->entry(self->argument);
     thread_exit(code);
 }
@@ -499,6 +724,19 @@ __attribute__((noreturn)) static void thread_start(void)
 static void copy_name(char *destination, const char *name)
 {
     strlcpy(destination, name ? name : "(unnamed)", THREAD_NAME_MAX);
+}
+
+/* Fill in the fields every thread descriptor starts with. */
+static void init_descriptor(struct thread *t, const char *name)
+{
+    t->magic = THREAD_MAGIC;
+    copy_name(t->name, name);
+    t->cpu = -1;
+    t->fpu_cpu = -1;
+    list_node_init(&t->run_node);
+    list_node_init(&t->sleep_node);
+    list_node_init(&t->all_node);
+    wait_queue_init(&t->exit_waiters, "thread exit");
 }
 
 /* Allocate a thread with a fresh stack, prepared so that switching to it
@@ -514,17 +752,12 @@ static struct thread *thread_allocate(const char *name, thread_entry_t entry, vo
         return NULL;
     }
 
-    t->magic = THREAD_MAGIC;
-    copy_name(t->name, name);
+    init_descriptor(t, name);
     t->stack = stack;
     t->stack_pages = THREAD_STACK_PAGES;
     t->entry = entry;
     t->argument = argument;
     t->state = THREAD_READY;
-    list_node_init(&t->run_node);
-    list_node_init(&t->sleep_node);
-    list_node_init(&t->all_node);
-    wait_queue_init(&t->exit_waiters, "thread exit");
 
     /*
      * The fake stack, from the top down (the top is 16-byte aligned):
@@ -571,13 +804,16 @@ static struct thread *create_thread(const char *name, thread_entry_t entry,
     }
 
     uint64_t flags = irq_save();
+    raw_spin_lock(&sched_lock);
     t->id = next_thread_id++;
     list_push_back(&all_threads, &t->all_node);
     thread_count++;
-    list_push_back(&run_queue, &t->run_node);
-    if (current == idle_thread)
-        need_resched = true;
+    run_queue_push(t);
+    claim_idle_cpu();
+    raw_spin_unlock(&sched_lock);
     irq_restore(flags);
+    /* If this CPU was idle (claim_idle_cpu chose it), switch now. */
+    preempt_check_resched();
     return t;
 }
 
@@ -596,9 +832,9 @@ struct thread *thread_create_for_process(const char *name, thread_entry_t entry,
 static void release_handle(struct thread *t)
 {
     check_thread(t);
-    if (t->handle_released)
+    /* An atomic exchange, so two CPUs releasing at once are caught too. */
+    if (__atomic_exchange_n(&t->handle_released, true, __ATOMIC_ACQ_REL))
         panic("thread '%s': handle released twice (joined or detached twice)", t->name);
-    t->handle_released = true;
     thread_put(t);
 }
 
@@ -606,48 +842,60 @@ int thread_join(struct thread *t)
 {
     sched_assert_may_block();
     check_thread(t);
-    if (t == current)
+    if (t == this_cpu_current())
         panic("thread '%s' tried to join itself (it would wait forever)", t->name);
 
+    /* `state` changes only under sched_lock, and thread_exit() wakes
+     * exit_waiters under it: checking and queueing under the same lock
+     * can't miss the exit. */
     uint64_t flags = irq_save();
-    while (t->state != THREAD_DEAD)
-        wait_queue_wait(&t->exit_waiters, NULL, WAIT_FOREVER);
+    raw_spin_lock(&sched_lock);
+    while (t->state != THREAD_DEAD) {
+        block_locked(&t->exit_waiters, NULL, WAIT_FOREVER, false);
+        raw_spin_lock(&sched_lock);
+    }
     int code = t->exit_code;
-    release_handle(t);
+    raw_spin_unlock(&sched_lock);
     irq_restore(flags);
+    release_handle(t);
     return code;
 }
 
 void thread_detach(struct thread *t)
 {
-    uint64_t flags = irq_save();
     release_handle(t);
-    irq_restore(flags);
 }
 
 void thread_exit(int exit_code)
 {
     interrupts_disable();
-    struct thread *self = current;
-    if (self == idle_thread)
+    struct cpu *c = this_cpu();
+    struct thread *self = c->current;
+    if (self == c->idle)
         panic("the idle thread must never exit");
-    if (preempt_count != 0)
+    if (this_cpu_preempt_count() != 0)
         panic("thread '%s' exited while holding a spinlock", self->name);
 
+    raw_spin_lock(&sched_lock);
     self->exit_code = exit_code;
     self->state = THREAD_DEAD;
-    wait_queue_wake_all(&self->exit_waiters);
-    schedule();                         /* never comes back: we are DEAD */
+    wake_all_locked(&self->exit_waiters);
+    schedule_locked();                  /* never comes back: we are DEAD */
     panic("dead thread '%s' was scheduled again", self->name);
 }
 
 void thread_interrupt(struct thread *t)
 {
     uint64_t flags = irq_save();
+    raw_spin_lock(&sched_lock);
     check_thread(t);
+    /* Set under the lock that block_locked() checks it under: a thread
+     * that is just about to wait either sees the request, or is already
+     * queued and gets woken here. */
     t->stop_requested = true;
     if (t->state == THREAD_BLOCKED && t->interruptible)
         make_ready(t, -EINTR);
+    raw_spin_unlock(&sched_lock);
     irq_restore(flags);
 }
 
@@ -657,7 +905,8 @@ void thread_yield(void)
         return;
     sched_assert_may_block();
     uint64_t flags = irq_save();
-    schedule();
+    raw_spin_lock(&sched_lock);
+    schedule_locked();
     irq_restore(flags);
 }
 
@@ -674,27 +923,59 @@ void thread_sleep_ms(uint64_t milliseconds)
 }
 
 /* --------------------------------------------------------------------------
- * Start-up and the idle thread
+ * Start-up and the idle threads
  * -------------------------------------------------------------------------- */
 
 /*
- * Runs when no other thread is ready. It halts the CPU until an interrupt
- * comes; if that interrupt made a thread ready, the scheduler switches to
- * it at the end of the interrupt. The check and the halt happen with
- * interrupts off, and "sti; hlt" re-enables them in one step, so a wake-up
- * between the check and the halt can't be missed (see cpu.h).
+ * Each CPU's idle thread runs this when no other thread is ready. It halts
+ * the CPU until an interrupt comes; if that interrupt made a thread ready,
+ * the scheduler switches to it at the end of the interrupt. The check and
+ * the halt happen with interrupts off, and "sti; hlt" re-enables them in
+ * one step, so a wake-up between the check and the halt can't be missed:
+ * a kick (IPI) sent in that gap stays pending and ends the halt at once.
  */
+__attribute__((noreturn)) static void idle_loop(void)
+{
+    uint32_t me = this_cpu_index();
+    for (;;) {
+        interrupts_disable();
+        raw_spin_lock(&sched_lock);
+        if (ready_count > 0) {
+            schedule_locked();          /* releases the lock */
+            continue;
+        }
+        /* Nothing to do: be found by the next wake-up. */
+        __atomic_or_fetch(&idle_cpus, cpu_bit(me), __ATOMIC_RELAXED);
+        raw_spin_unlock(&sched_lock);
+        cpu_enable_interrupts_and_halt();
+    }
+}
+
 static int idle_main(void *argument)
 {
     (void)argument;
-    for (;;) {
-        interrupts_disable();
-        if (!list_empty(&run_queue))
-            schedule();
-        else
-            cpu_enable_interrupts_and_halt();
-    }
-    __builtin_unreachable();
+    idle_loop();
+}
+
+/* Describe the code running right now, on the stack it already runs on,
+ * as a thread (for kmain's "main" and every other CPU's idle thread). */
+static struct thread *adopt_running_code(const char *name, uint8_t *stack, size_t stack_pages)
+{
+    struct thread *t = kzalloc(sizeof *t);
+    if (t == NULL)
+        return NULL;
+    init_descriptor(t, name);
+    t->stack = stack;
+    t->stack_pages = stack_pages;
+    t->state = THREAD_RUNNING;
+    t->on_cpu = true;
+    /* A full time slice, like every thread gets when it is switched in.
+     * Left at 0 (kzalloc), the first timer tick would see "slice used up"
+     * and preempt immediately - harmless, but not what was meant. */
+    t->slice_left = slice_ticks;
+    t->references = 1;                  /* alive; nobody holds a handle */
+    t->handle_released = true;
+    return t;
 }
 
 void sched_init(uint8_t *boot_stack, size_t boot_stack_pages)
@@ -709,40 +990,61 @@ void sched_init(uint8_t *boot_stack, size_t boot_stack_pages)
     /* The code running right now becomes thread 1, "main". It already has
      * a stack (allocated in kmain); its registers get saved the first time
      * it is switched out, like any other thread. */
-    struct thread *main_thread = kzalloc(sizeof *main_thread);
+    struct thread *main_thread = adopt_running_code("main", boot_stack, boot_stack_pages);
     if (main_thread == NULL)
         panic("sched_init: out of memory");
-    main_thread->magic = THREAD_MAGIC;
     main_thread->id = next_thread_id++;
-    copy_name(main_thread->name, "main");
-    main_thread->stack = boot_stack;
-    main_thread->stack_pages = boot_stack_pages;
-    main_thread->state = THREAD_RUNNING;
-    /* A full time slice, like every thread gets when it is switched in.
-     * Left at 0 (kzalloc), the first timer tick would see "slice used up"
-     * and preempt main immediately - harmless, but not what was meant. */
-    main_thread->slice_left = slice_ticks;
-    main_thread->references = 1;        /* alive; nobody holds a handle */
-    main_thread->handle_released = true;
-    list_node_init(&main_thread->run_node);
-    list_node_init(&main_thread->sleep_node);
-    wait_queue_init(&main_thread->exit_waiters, "thread exit");
+    main_thread->cpu = 0;
     list_push_back(&all_threads, &main_thread->all_node);
     thread_count++;
 
-    /* The idle thread: id 0, never in the run queue, never exits. */
-    idle_thread = thread_allocate("idle", idle_main, NULL);
-    if (idle_thread == NULL)
+    /* The boot CPU's idle thread: id 0, never in the run queue, never
+     * exits. (Every CPU's idle thread has id 0; `ps` shows the CPU.) */
+    struct thread *idle = thread_allocate("idle", idle_main, NULL);
+    if (idle == NULL)
         panic("sched_init: out of memory");
-    idle_thread->id = 0;
-    idle_thread->references = 1;
-    idle_thread->handle_released = true;
-    list_push_back(&all_threads, &idle_thread->all_node);
+    idle->id = 0;
+    idle->references = 1;
+    idle->handle_released = true;
+    list_push_back(&all_threads, &idle->all_node);
     thread_count++;
 
-    current = main_thread;
-    start_tick = timer_ticks();
+    struct cpu *c = this_cpu();
+    c->idle = idle;
+    c->current = main_thread;
+    c->online_since = timer_ticks();
     running = true;
+}
+
+bool sched_prepare_cpu(struct cpu *c)
+{
+    KASSERT(running);
+    /* The CPU already runs on c->boot_stack (smp.c); that code becomes its
+     * idle thread, so the thread needs no stack of its own. */
+    struct thread *idle = adopt_running_code("idle", c->boot_stack, c->boot_stack_pages);
+    if (idle == NULL)
+        return false;
+    idle->id = 0;
+    idle->cpu = (int32_t)c->index;
+    c->idle = idle;
+
+    uint64_t flags = irq_save();
+    raw_spin_lock(&sched_lock);
+    list_push_back(&all_threads, &idle->all_node);
+    thread_count++;
+    raw_spin_unlock(&sched_lock);
+    irq_restore(flags);
+    return true;
+}
+
+void sched_enter_cpu(struct cpu *c)
+{
+    assert_irqs_off();
+    KASSERT(c == this_cpu() && c->idle != NULL);
+    c->current = c->idle;
+    c->online_since = timer_ticks();
+    smp_cpu_online(c);                  /* the boot CPU may stop waiting */
+    idle_loop();
 }
 
 /* --------------------------------------------------------------------------
@@ -770,6 +1072,7 @@ size_t thread_snapshot(struct thread_info *out, size_t max)
 {
     size_t count = 0;
     uint64_t flags = irq_save();
+    raw_spin_lock(&sched_lock);
     list_for_each(node, &all_threads) {
         if (count == max)
             break;
@@ -778,10 +1081,12 @@ size_t thread_snapshot(struct thread_info *out, size_t max)
         info->id = t->id;
         memcpy(info->name, t->name, THREAD_NAME_MAX);
         info->state = t->state;
+        info->cpu = t->state == THREAD_RUNNING ? t->cpu : -1;
         info->cpu_ms = timer_ticks_to_ms(t->cpu_ticks);
         info->stack_size = t->stack_pages * PAGE_SIZE;
         info->stack_used = stack_high_water(t);
     }
+    raw_spin_unlock(&sched_lock);
     irq_restore(flags);
     return count;
 }
@@ -789,9 +1094,58 @@ size_t thread_snapshot(struct thread_info *out, size_t max)
 void sched_get_stats(struct sched_stats *out)
 {
     uint64_t flags = irq_save();
+    raw_spin_lock(&sched_lock);
     out->threads = thread_count;
     out->context_switches = context_switches;
-    out->idle_ms = running ? timer_ticks_to_ms(idle_thread->cpu_ticks) : 0;
-    out->total_ms = running ? timer_ticks_to_ms(timer_ticks() - start_tick) : 0;
+    raw_spin_unlock(&sched_lock);
     irq_restore(flags);
+
+    /* Idle and total time summed over the CPUs that schedule threads:
+     * with 4 CPUs, one second of uptime is 4 seconds of CPU time. */
+    uint64_t now = timer_ticks();
+    uint64_t idle_ticks = 0, total_ticks = 0;
+    uint32_t cpus = 0;
+    uint64_t online = running ? smp_online_cpus() : 0;
+    for (uint32_t i = 0; i < MAX_CPUS; i++) {
+        struct cpu *c = cpu_at(i);
+        if (c == NULL || !(online & cpu_bit(i)) || c->idle == NULL)
+            continue;
+        cpus++;
+        idle_ticks += c->idle->cpu_ticks;
+        total_ticks += now - c->online_since;
+    }
+    out->cpus = cpus;
+    out->idle_ms = timer_ticks_to_ms(idle_ticks);
+    out->total_ms = timer_ticks_to_ms(total_ticks);
+}
+
+size_t sched_cpu_snapshot(struct cpu_sched_info *out, size_t max)
+{
+    if (!running)
+        return 0;
+    uint64_t now = timer_ticks();
+    uint64_t online = smp_online_cpus();
+    size_t count = 0;
+    /* Under the lock: a CPU's `current` changes only under it, and a
+     * thread that is current somewhere can't be freed. */
+    uint64_t flags = irq_save();
+    raw_spin_lock(&sched_lock);
+    for (uint32_t i = 0; i < MAX_CPUS && count < max; i++) {
+        struct cpu *c = cpu_at(i);
+        if (c == NULL || !(online & cpu_bit(i)) || c->idle == NULL || c->current == NULL)
+            continue;
+        struct cpu_sched_info *info = &out[count++];
+        info->index = c->index;
+        info->apic_id = c->apic_id;
+        memcpy(info->running, c->current->name, THREAD_NAME_MAX);
+        uint64_t total = now - c->online_since;
+        uint64_t idle = c->idle->cpu_ticks;
+        info->busy_percent = total > idle ? (total - idle) * 100 / total : 0;
+        info->timer_ticks = c->timer_ticks;
+        info->ipis = c->ipis_received;
+        info->shootdowns = c->shootdowns;
+    }
+    raw_spin_unlock(&sched_lock);
+    irq_restore(flags);
+    return count;
 }

@@ -59,11 +59,14 @@
  *           free or freeing a device mapping as RAM (which would hand
  *           device addresses to the page allocator!) panics instead.
  *
- *  TLB      Every invalidation goes through arch/x86_64/tlb.h, the one
- *           place that will become a cross-CPU "shootdown" with SMP. Page
- *           tables are freed only AFTER the invalidation: the CPU also
- *           caches the upper levels of a walk ("paging-structure caches"),
- *           and must not keep a path into a page that is being reused.
+ *  TLB      Every invalidation goes through arch/x86_64/tlb.h, which also
+ *           tells the other CPUs that may cache the translation (a
+ *           "shootdown"). Page tables and frames are freed only AFTER the
+ *           invalidation: the CPU also caches the upper levels of a walk
+ *           ("paging-structure caches"), and must not keep a path into a
+ *           page that is being reused. Each address space knows which CPUs
+ *           have it loaded (active_cpus), so a user-half change disturbs
+ *           only those.
  *
  * SAFETY FEATURES TURNED ON HERE (each only if CPUID says it exists)
  *  - NX ("no execute"): data can't be run as code.
@@ -95,6 +98,8 @@
 #include "arch/x86_64/paging.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/tlb.h"
+#include "arch/x86_64/percpu.h"
+#include "arch/x86_64/smp.h"
 #include "boot/boot_info.h"
 #include "lib/errno.h"
 #include "lib/klog.h"
@@ -138,8 +143,13 @@ static bool kernel_pml4_fixed;
 /* Once true (end of vmm_init), the kernel half is frozen except the KVA. */
 static bool vmm_ready;
 
-/* The address space loaded in CR3 right now. */
-static struct address_space *active_space = &kernel_space;
+/* The address space loaded in CR3 on THIS CPU (percpu.h). Before vmm_init
+ * switched to our tables, the kernel space stands in for the bootloader's. */
+static inline struct address_space *active_here(void)
+{
+    struct address_space *active = this_cpu()->active_space;
+    return active != NULL ? active : &kernel_space;
+}
 
 /* What the CPU supports (CPUID), decided once in vmm_init. */
 static bool nx_supported;
@@ -299,7 +309,7 @@ static void remove_created_tables(struct created_tables *created, uintptr_t va,
         *created->entry[i] = 0;
     }
     /* invlpg also drops the cached upper levels of the walk for va. */
-    tlb_invalidate_page(va, in_upper_half(va), owner == active_space);
+    tlb_invalidate_page(va, in_upper_half(va), &owner->active_cpus);
     for (int i = 0; i < created->count; i++)
         pmm_free_page(pages[i]);
     created->count = 0;
@@ -463,13 +473,64 @@ int vmm_unmap_page(struct address_space *space, uintptr_t va, phys_addr_t *pa_ou
         empty_count = unlink_empty_tables(owner, va, empty_tables);
         /* The CPU may still have the old translation (and the path to it)
          * cached: drop them, then the tables may be reused. */
-        tlb_invalidate_page(va, in_upper_half(va), owner == active_space);
+        tlb_invalidate_page(va, in_upper_half(va), &owner->active_cpus);
     }
 
     spin_unlock_irqrestore(&owner->lock, lock_flags);
     for (int i = 0; i < empty_count; i++)
         pmm_free_page(empty_tables[i]);
     return err;
+}
+
+/* How many pages vmm_unmap_range handles per lock hold and invalidation:
+ * bounds the time interrupts are off, and the frames remembered on the
+ * stack until they may be released. */
+#define UNMAP_BATCH 64
+
+int64_t vmm_unmap_range(struct address_space *space, uintptr_t va, size_t pages,
+                        void (*release)(phys_addr_t pa, void *context), void *context)
+{
+    if (!space_valid(space) || !IS_ALIGNED(va, PAGE_SIZE) || !is_canonical(va) ||
+        pages > (UINT64_MAX - va) / PAGE_SIZE)
+        return -EINVAL;
+    uintptr_t end = va + pages * PAGE_SIZE;
+    if (pages > 0 && (!is_canonical(end - 1) || in_upper_half(va) != in_upper_half(end - 1)))
+        return -EINVAL;                 /* must stay inside one half */
+    if (pages > 0 && (!changeable(va) || !changeable(end - 1)))
+        return -EPERM;
+
+    struct address_space *owner = owner_of(space, va);
+    int64_t unmapped = 0;
+    for (uintptr_t batch = va; batch < end; batch += UNMAP_BATCH * PAGE_SIZE) {
+        size_t count = (end - batch) / PAGE_SIZE < UNMAP_BATCH ? (end - batch) / PAGE_SIZE
+                                                               : UNMAP_BATCH;
+        phys_addr_t frames[UNMAP_BATCH];
+        phys_addr_t tables[UNMAP_BATCH * 3];
+        size_t frame_count = 0, table_count = 0;
+
+        uint64_t lock_flags = spin_lock_irqsave(&owner->lock);
+        for (size_t i = 0; i < count; i++) {
+            uintptr_t page = batch + i * PAGE_SIZE;
+            uint64_t *pte;
+            if (walk(owner, page, 3, false, false, &pte) != 0 || !(*pte & PTE_PRESENT))
+                continue;               /* not mapped (or part of a huge page) */
+            frames[frame_count++] = *pte & PTE_ADDRESS_MASK;
+            *pte = 0;
+            table_count += (size_t)unlink_empty_tables(owner, page, &tables[table_count]);
+        }
+        if (frame_count > 0)
+            tlb_invalidate_range(batch, count, in_upper_half(batch), &owner->active_cpus);
+        spin_unlock_irqrestore(&owner->lock, lock_flags);
+
+        for (size_t i = 0; i < frame_count; i++) {
+            if (release != NULL)
+                release(frames[i], context);
+        }
+        for (size_t i = 0; i < table_count; i++)
+            pmm_free_page(tables[i]);
+        unmapped += (int64_t)frame_count;
+    }
+    return unmapped;
 }
 
 bool vmm_query(struct address_space *space, uintptr_t va,
@@ -571,10 +632,19 @@ void vmm_space_destroy(struct address_space *space)
     /* Still loaded in CR3? Kernel threads run on whatever address space
      * was active before them (the scheduler's "lazy" switching, see
      * switch_hardware), so a space no thread uses any more can still be
-     * loaded. Switch to the kernel's before freeing its tables: the CPU
-     * must never walk page tables that are being freed. */
-    if (space == active_space)
+     * loaded - here, or on other CPUs. Switch every one of them to the
+     * kernel's before freeing its tables: no CPU may ever walk page
+     * tables that are being freed. */
+    uint64_t flags = irq_save();
+    if (active_here() == space)
         vmm_activate(NULL);
+    irq_restore(flags);
+    uint64_t others = __atomic_load_n(&space->active_cpus, __ATOMIC_ACQUIRE);
+    if (others != 0)
+        smp_leave_space(others, space);
+    if (__atomic_load_n(&space->active_cpus, __ATOMIC_ACQUIRE) != 0)
+        panic("vmm: address space %p is still loaded on CPUs %lx while being destroyed",
+              (void *)space, space->active_cpus);
 
     /* Walk the lower half (entries 0-255) and free everything. User
      * mappings never use huge pages, so every entry below is a table. The
@@ -612,18 +682,44 @@ void vmm_activate(struct address_space *space)
         space = &kernel_space;
     KASSERT(space->pml4 != PHYS_NULL);
     uint64_t flags = irq_save();
-    if (space != active_space) {
-        /* Loading CR3 also empties the TLB of every non-global entry -
-         * exactly the user-half translations of the previous process. */
+    struct cpu *c = this_cpu();
+    struct address_space *old = active_here();
+    if (space != old) {
+        uint64_t me = 1ull << c->index;
+        /* Join the new space's set BEFORE loading it (from now on a
+         * shootdown for it must reach us), leave the old one's AFTER (its
+         * translations are gone with the CR3 load). Loading CR3 empties
+         * the TLB of every non-global entry - exactly the user-half
+         * translations of the previous process. */
+        __atomic_or_fetch(&space->active_cpus, me, __ATOMIC_SEQ_CST);
         write_cr3(space->pml4);
-        active_space = space;
+        c->active_space = space;
+        __atomic_and_fetch(&old->active_cpus, ~me, __ATOMIC_SEQ_CST);
     }
     irq_restore(flags);
 }
 
 struct address_space *vmm_active_space(void)
 {
-    return active_space;
+    return active_here();
+}
+
+void vmm_leave_space(const void *space)
+{
+    uint64_t flags = irq_save();
+    if (active_here() == space)
+        vmm_activate(NULL);
+    irq_restore(flags);
+}
+
+phys_addr_t vmm_kernel_cr3(void)
+{
+    return kernel_space.pml4;
+}
+
+bool vmm_nx_supported(void)
+{
+    return nx_supported;
 }
 
 /* ------------------------------------------------- building the tables -- */
@@ -748,14 +844,25 @@ static void map_kernel_section(const char *start, const char *end, unsigned flag
  *   kva_start:  page is the GUARD page at the start of a block
  *   kva_device: (at the guard page) the block maps DEVICE memory - from
  *               vmm_map_physical, whose pages are not ours to free
+ *   kva_dying:  (at the guard page) the block is being freed: claimed by
+ *               vmm_free, its pages not yet unmapped and given back
  * A block is exactly: its guard page, then the run of used pages that are
  * not themselves a guard. So the bitmaps alone tell where every block
  * starts, how long it is and what kind it is; no other bookkeeping can go
  * out of step with them.
+ *
+ * WHY "DYING" IS A BIT OF ITS OWN
+ * Freeing takes three steps: claim the block (so that a second free of it
+ * fails), unmap its pages (which waits for the other CPUs' TLBs), give the
+ * pages back. A dying block must keep its guard marked as a block START
+ * all along: otherwise its guard page would look like the continuation of
+ * the block BEFORE it, and a free of that neighbour - on another CPU, in
+ * that very moment - would be refused as "the wrong size".
  */
 static uint64_t *kva_used;
 static uint64_t *kva_start;
 static uint64_t *kva_device;
+static uint64_t *kva_dying;
 static uint64_t  kva_used_pages;
 static uint64_t  kva_allocations;
 static uint64_t  kva_device_mappings;
@@ -773,14 +880,17 @@ static void kva_init(void)
     phys_addr_t used = pmm_alloc_pages(bitmap_pages);
     phys_addr_t start = pmm_alloc_pages(bitmap_pages);
     phys_addr_t device = pmm_alloc_pages(bitmap_pages);
-    if (used == PHYS_NULL || start == PHYS_NULL || device == PHYS_NULL)
+    phys_addr_t dying = pmm_alloc_pages(bitmap_pages);
+    if (used == PHYS_NULL || start == PHYS_NULL || device == PHYS_NULL || dying == PHYS_NULL)
         panic("vmm: no memory for the kernel virtual area bitmaps");
     kva_used = phys_to_virt(used);
     kva_start = phys_to_virt(start);
     kva_device = phys_to_virt(device);
+    kva_dying = phys_to_virt(dying);
     memset(kva_used, 0, bitmap_bytes);
     memset(kva_start, 0, bitmap_bytes);
     memset(kva_device, 0, bitmap_bytes);
+    memset(kva_dying, 0, bitmap_bytes);
 }
 
 /* Find and reserve `count` consecutive free KVA pages. Returns the first
@@ -878,8 +988,8 @@ static enum vmm_free_status kva_check_block(uintptr_t va, size_t pages, bool dev
 
     uint64_t guard = (va - KVA_BASE) / PAGE_SIZE - 1;
     /* The page before must be a block's guard page... */
-    if (!bit_get(kva_start, guard))
-        return VMM_FREE_NOT_A_BLOCK;
+    if (!bit_get(kva_start, guard) || bit_get(kva_dying, guard))
+        return VMM_FREE_NOT_A_BLOCK;     /* none, or already being freed */
     /* ...of the kind the caller thinks it is... */
     if (bit_get(kva_device, guard) != device)
         return VMM_FREE_WRONG_KIND;
@@ -905,10 +1015,11 @@ static void kva_claim_block(uintptr_t va, size_t pages, bool device, const char 
     uint64_t lock_flags = spin_lock_irqsave(&kva_lock);
     enum vmm_free_status status = kva_check_block(va, pages, device);
     if (status == VMM_FREE_OK) {
-        /* Mark it as no longer a live block, but keep its pages "used"
-         * until they are unmapped (nobody may reserve them meanwhile). */
+        /* Mark it as dying: no longer a live block, but still a block
+         * (see "WHY DYING"), its pages still "used" until they are
+         * unmapped (nobody may reserve them meanwhile). */
         uint64_t guard = (va - KVA_BASE) / PAGE_SIZE - 1;
-        bit_clear(kva_start, guard);
+        bit_set(kva_dying, guard);
         if (device) {
             bit_clear(kva_device, guard);
             kva_device_mappings--;
@@ -925,6 +1036,9 @@ static void kva_finish_release(uintptr_t va, size_t pages)
 {
     uint64_t guard = (va - KVA_BASE) / PAGE_SIZE - 1;
     uint64_t lock_flags = spin_lock_irqsave(&kva_lock);
+    KASSERT(bit_get(kva_start, guard) && bit_get(kva_dying, guard));
+    bit_clear(kva_dying, guard);
+    bit_clear(kva_start, guard);
     kva_release(guard, pages + 1);
     spin_unlock_irqrestore(&kva_lock, lock_flags);
 }
@@ -935,17 +1049,21 @@ static void kva_finish_release(uintptr_t va, size_t pages)
  * leave them (device memory isn't ours). Every page MUST be mapped: a
  * missing one means the tables and the bitmaps disagree - corruption.
  */
+static void free_frame(phys_addr_t pa, void *context)
+{
+    (void)context;
+    pmm_free_page(pa);              /* after the unmap's TLB invalidation */
+}
+
 static void unmap_block_pages(uintptr_t va, size_t pages, bool free_frames)
 {
-    for (size_t i = 0; i < pages; i++) {
-        phys_addr_t pa;
-        int err = vmm_unmap_page(&kernel_space, va + i * PAGE_SIZE, &pa);
-        if (err < 0)
-            panic("vmm: page %p of a kernel block could not be unmapped: %s",
-                  (void *)(va + i * PAGE_SIZE), error_name(err));
-        if (free_frames)
-            pmm_free_page(pa);      /* after the unmap's TLB invalidation */
-    }
+    if (pages == 0)
+        return;
+    int64_t unmapped = vmm_unmap_range(&kernel_space, va, pages,
+                                       free_frames ? free_frame : NULL, NULL);
+    if (unmapped != (int64_t)pages)
+        panic("vmm: kernel block %p (%zu pages): only %ld could be unmapped",
+              (void *)va, pages, unmapped);
 }
 
 void *vmm_alloc(size_t pages, unsigned flags)
@@ -1276,6 +1394,8 @@ void vmm_init(void)
 
     /* 8. Switch! From this instruction on, the CPU uses our tables. */
     write_cr3(kernel_space.pml4);
+    this_cpu()->active_space = &kernel_space;
+    __atomic_or_fetch(&kernel_space.active_cpus, 1ull << this_cpu_index(), __ATOMIC_SEQ_CST);
 
     /* Writing CR3 doesn't flush "global" TLB entries, and Limine's tables
      * may have had some: flush everything. */
@@ -1285,4 +1405,18 @@ void vmm_init(void)
 
     /* From now on the kernel half is frozen except the KVA. */
     vmm_ready = true;
+}
+
+void vmm_init_cpu(void)
+{
+    /* ap_entry.asm already set EFER.NXE (if used) and loaded our tables. */
+    if (pat_supported)
+        load_pat();
+    write_cr0(read_cr0() | CR0_WP);
+    if (pge_supported)
+        write_cr4(read_cr4() | CR4_PGE);
+    /* The bootloader's global entries may still be cached. */
+    tlb_invalidate_everything();
+    this_cpu()->active_space = &kernel_space;
+    __atomic_or_fetch(&kernel_space.active_cpus, 1ull << this_cpu_index(), __ATOMIC_SEQ_CST);
 }

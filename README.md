@@ -48,7 +48,12 @@ understand all of it.
   and each program's memory (also in `ps`, and in the desktop's About box)
 - Multitasking: kernel threads with guard-paged stacks, a preemptive
   round-robin scheduler (10 ms slices), sleeping, wait queues, mutexes
-  and semaphores; the CPU halts when there is nothing to do
+  and semaphores; a CPU halts when there is nothing to do
+- **Multiple processors**: every CPU core of the machine runs threads (up
+  to 64), taking them from one shared run queue. Each core has its own
+  data (via the GS register), segment tables, local APIC timer and idle
+  thread; cores wake each other, keep their TLBs consistent (shootdowns)
+  and are all stopped when the kernel crashes. `cpus` shows each core
 - **User programs** in ring 3, each in its own address space: a crashing
   program is ended and cleaned up, the rest of the system runs on.
   System calls, an ELF loader, processes (spawn/wait/kill), shared memory
@@ -234,6 +239,8 @@ Read the files in the order the computer runs them:
 | 57 | `user/programs/desktop/desktop.h`, `main.c` | **The window manager:** a server that trusts no one; one wait for everything |
 | 58 | `user/programs/desktop/compose.c`, `windows.c` | Compositing from damage; window frames, dragging, snapping, focus |
 | 59 | `user/programs/desktop/taskbar.c`, `startmenu.c`, `ui.c` | A shell's look: glass, the Start menu, thumbnails, a calendar |
+| 60 | `src/arch/x86_64/percpu.h`, `lapic.c`, `smp.h`, `smp.c`, `ap_entry.asm` | **Several processors:** each CPU's own data, starting the others, messages between CPUs, TLB shootdowns |
+| 61 | `src/sched/sched.c` (top), `src/sync/spinlock.c` | One run queue for all CPUs: the lock handed across the switch; spinlocks that wait safely |
 | 60 | `user/programs/imgview.c`, `gfxdemo.c`, `wmtest.c` | Programs in windows; testing a server by breaking its rules |
 | 61 | `src/session/session.h`, `session.c` | **The session:** desktop or console, and who owns the screen and the keyboard |
 | 62 | `src/lib/elf_symbols.c`, `src/lib/crash_report.c`, `src/arch/x86_64/idt.c` | Crash reports that explain themselves: function names, addresses in words |
@@ -252,6 +259,8 @@ You only need the file `learnos.iso`.
    makes sure it is the right kind.
 5. Click **Customize Hardware…**:
    - Memory: 256 MB is plenty.
+   - Processors: any number works (LearnOS uses every core, up to 64).
+     `cpus` in the shell shows what each one does.
    - **The hard disk must be SATA** - LearnOS has a SATA (AHCI) driver only.
      For "Other 64-bit" VMware usually creates an IDE or SCSI disk: select
      **Hard Disk** and **Remove** it, then **Add… → Hard Disk → SATA →
@@ -368,8 +377,10 @@ make test
 This builds a special test ISO, boots it in QEMU without a window, runs
 every kernel test and prints `ALL KERNEL TESTS PASSED` (or what failed, with
 file and line). It needs QEMU installed. Add `TEST_UEFI=1` to test with UEFI
-firmware (needs the `ovmf` package), or `TEST_CPU=max` to test on a CPU
-model with SMEP/SMAP (when KVM isn't available).
+firmware (needs the `ovmf` package), `TEST_CPU=max` to test on a CPU
+model with SMEP/SMAP (when KVM isn't available), or `TEST_SMP=4` to give
+the machine 4 processors (they really run at the same time: QEMU uses one
+host thread per processor).
 
 **The hardware matrix** tests the whole boot, not the parts:
 
@@ -377,8 +388,8 @@ model with SMEP/SMAP (when KVM isn't available).
 make hw-matrix
 ```
 
-It boots the normal system (no test mode) on 25 virtual machines - 64 MB
-and 4 GB of RAM, BIOS and UEFI, 4 CPUs, old and new CPU models, no ACPI,
+It boots the normal system (no test mode) on 28 virtual machines - 64 MB
+and 4 GB of RAM, BIOS and UEFI, 2, 4 and 8 CPUs, old and new CPU models, no ACPI,
 no HPET, no PS/2 controller, no screen, VMware's and other graphics cards,
 a Full HD screen, another chipset (q35), no disk, an empty disk, a disk of
 random bytes, a GPT disk, a broken partition table, the *console only*

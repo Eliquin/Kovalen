@@ -30,6 +30,8 @@ struct interrupt_frame {
 typedef void (*irq_handler_t)(struct interrupt_frame *frame);
 
 void idt_init(void);
+/* Load the (shared) table on this CPU: every further CPU at start-up. */
+void idt_load(void);
 
 /*
  * Ask for `handler` to be called whenever hardware IRQ number `irq` fires.

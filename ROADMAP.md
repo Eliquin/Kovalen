@@ -29,8 +29,8 @@ These are what "production quality" means for this project:
 6. **Explained.** Every file starts with what it does and why; tricky lines
    get comments. It is a learning OS first.
 
-Honest limits: this is a single-machine learning OS (VMware/QEMU, one CPU
-core, x86_64). "Robust" here means correct and defensive within that scope,
+Honest limits: this is a single-machine learning OS (VMware/QEMU, x86_64;
+up to 64 CPU cores, all sharing one run queue). "Robust" here means correct and defensive within that scope,
 not "certified to run a bank".
 
 ---
@@ -213,8 +213,17 @@ monolithic - see the kernel-types discussion in the project history.)
       codes, uptime, process, memory statistics and the last log lines;
       memory peaks and heap size classes (`mem`, `SYS_SYSTEM_INFO`, the
       About box)
-- [x] Stability: the whole boot tested on 25 virtual machines and
+- [x] Stability: the whole boot tested on 28 virtual machines and
       missing-device setups (`make hw-matrix`)
+- [x] **Multiple processors (SMP)**: every CPU core runs threads (up to
+      64). Per-CPU data through the GS register (`swapgs` on every entry
+      from user mode), a GDT and TSS per CPU, the local APIC with its own
+      timer on each CPU, messages between CPUs (IPIs): wake an idle CPU,
+      TLB shootdown, stop everything on a crash (NMI). One run queue with
+      a scheduler lock handed across the context switch; FPU registers
+      that follow a thread to another CPU; spinlocks that name the CPU
+      holding them; `cpus` and `ps` show who runs where. Tested with 1, 2
+      and 4 CPUs (`make test TEST_SMP=4`) and in the hardware matrix
 - [ ] Screens with 16 or 24 bits per pixel (some old graphics cards, e.g.
       QEMU's Cirrus): today the kernel says why and uses the serial port
       only. VMware's SVGA always offers 32 bits, so this is low priority
@@ -234,5 +243,4 @@ monolithic - see the kernel-types discussion in the project history.)
 
 - Networking (Intel e1000 network card, IPv4, a tiny HTTP client)
 - Sound (Intel HD Audio or Sound Blaster 16)
-- Multiple CPU cores (SMP). Prepared in the memory manager: every TLB invalidation goes through `arch/x86_64/tlb.h` (becomes the cross-CPU shootdown), and page tables are freed only after invalidation
 - A small game or two

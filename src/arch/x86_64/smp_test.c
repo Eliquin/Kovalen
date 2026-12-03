@@ -1,0 +1,272 @@
+/*
+ * smp_test.c - tests for running on several CPUs at once.
+ *
+ * On a machine with one CPU these tests have nothing to show and pass at
+ * once (`make test` runs on one CPU; `make test TEST_SMP=4` on four).
+ *
+ * Like sched_test.c: every test joins all its threads BEFORE it checks
+ * anything (a failed KCHECK returns at once, and the threads would keep
+ * using the test's data).
+ */
+#include <stdint.h>
+#include <stdbool.h>
+#include "sched/thread.h"
+#include "sched/preempt.h"
+#include "arch/x86_64/cpu.h"
+#include "arch/x86_64/percpu.h"
+#include "arch/x86_64/probe.h"
+#include "arch/x86_64/smp.h"
+#include "drivers/timer.h"
+#include "mm/vmm.h"
+#include "test/ktest.h"
+
+/* How many CPUs schedule threads right now. */
+static uint32_t online_cpus(void)
+{
+    struct sched_stats stats;
+    sched_get_stats(&stats);
+    return stats.cpus;
+}
+
+/* Spin (without giving up the CPU) until `*flag` reaches `value` or
+ * `timeout_ms` passed. Returns whether it did. */
+static bool spin_until(const volatile int *flag, int value, uint64_t timeout_ms)
+{
+    uint64_t end = timer_uptime_ms() + timeout_ms;
+    while (__atomic_load_n(flag, __ATOMIC_ACQUIRE) != value) {
+        if (timer_uptime_ms() > end)
+            return false;
+        cpu_relax();
+    }
+    return true;
+}
+
+/* --- threads really run at the same time --------------------------------- */
+
+static volatile uint32_t inside;      /* threads on a CPU right now      */
+static volatile uint32_t arrived;     /* threads that got this far       */
+static volatile uint32_t peak;        /* the most `inside` ever seen     */
+static uint32_t expected;
+
+static int meet(void *argument)
+{
+    (void)argument;
+    /* With preemption off this thread can't be switched out, so `inside`
+     * counts threads that are on a CPU at this very moment - not ones
+     * that merely started and were put aside. */
+    preempt_disable();
+    uint32_t now = __atomic_add_fetch(&inside, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&arrived, 1, __ATOMIC_SEQ_CST);
+    uint64_t end = timer_uptime_ms() + 2000;
+    while (__atomic_load_n(&arrived, __ATOMIC_ACQUIRE) < expected && timer_uptime_ms() < end) {
+        now = __atomic_load_n(&inside, __ATOMIC_ACQUIRE);
+        uint32_t seen = peak;
+        while (now > seen && !__atomic_compare_exchange_n(&peak, &seen, now, false,
+                                                          __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            ;
+        cpu_relax();
+    }
+    uint32_t seen = peak;
+    while (now > seen && !__atomic_compare_exchange_n(&peak, &seen, now, false,
+                                                      __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        ;
+    __atomic_sub_fetch(&inside, 1, __ATOMIC_SEQ_CST);
+    preempt_enable();
+    return 0;
+}
+
+KTEST(smp_threads_run_on_every_cpu_at_once)
+{
+    uint32_t cpus = online_cpus();
+    if (cpus < 2)
+        return;                         /* one CPU: nothing to show */
+    enum { MAX = 16 };
+    expected = cpus < MAX ? cpus : MAX;
+    inside = arrived = peak = 0;
+    struct thread *threads[MAX];
+    for (uint32_t i = 0; i < expected; i++)
+        threads[i] = thread_create("meet", meet, NULL);
+    for (uint32_t i = 0; i < expected; i++)
+        if (threads[i] != NULL)
+            thread_join(threads[i]);
+    for (uint32_t i = 0; i < expected; i++)
+        KCHECK(threads[i] != NULL);
+    /* Every CPU ran one of them, all at the same moment. */
+    KCHECK_EQ(peak, expected);
+}
+
+/* --- an idle CPU takes new work at once ----------------------------------- */
+
+static volatile int started;
+static volatile int started_cpu;
+
+static int note_start(void *argument)
+{
+    (void)argument;
+    started_cpu = (int)this_cpu_index();
+    __atomic_store_n(&started, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+KTEST(smp_idle_cpu_starts_a_new_thread_at_once)
+{
+    if (online_cpus() < 2)
+        return;
+    started = 0;
+    /* Keep THIS CPU: the new thread can only run if another CPU picks it
+     * up - which an idle one must do right away (kicked by an IPI), not
+     * at its next timer tick or never. */
+    preempt_disable();
+    int me = (int)this_cpu_index();
+    uint64_t before = timer_uptime_ms();
+    struct thread *t = thread_create("note start", note_start, NULL);
+    bool ran = t != NULL && spin_until(&started, 1, 1000);
+    uint64_t latency = timer_uptime_ms() - before;
+    preempt_enable();
+    if (t != NULL)
+        thread_join(t);
+
+    KCHECK(t != NULL);
+    KCHECK(ran);
+    KCHECK(started_cpu != me);
+    /* An IPI arrives in microseconds; allow for a slow emulator. */
+    KCHECK(latency <= 20);
+}
+
+/* --- memory freed on one CPU is gone on all ------------------------------- */
+
+#define STALE_MAGIC 0x5354414c45544c42ull   /* "STALETLB" */
+
+static volatile uint64_t *test_page;
+static volatile int phase;
+static volatile int reader_cpu;
+static volatile int read_result;
+static volatile uint64_t read_value;
+
+static int read_before_and_after(void *argument)
+{
+    (void)argument;
+    preempt_disable();                  /* stay on this CPU, TLB and all */
+    reader_cpu = (int)this_cpu_index();
+    read_value = *test_page;            /* the translation is now cached */
+    __atomic_store_n(&phase, 1, __ATOMIC_RELEASE);
+    if (spin_until(&phase, 2, 2000)) {
+        uint64_t value = 0;
+        read_result = probe_read_u64((const void *)test_page, &value);
+        read_value = value;
+    }
+    __atomic_store_n(&phase, 3, __ATOMIC_RELEASE);
+    preempt_enable();
+    return 0;
+}
+
+static uint64_t shootdowns_elsewhere(uint32_t me)
+{
+    uint64_t sum = 0;
+    for (uint32_t i = 0; i < MAX_CPUS; i++) {
+        struct cpu *c = cpu_at(i);
+        if (c != NULL && i != me && c->online)
+            sum += c->shootdowns;
+    }
+    return sum;
+}
+
+KTEST(smp_freed_memory_is_gone_on_every_cpu)
+{
+    if (online_cpus() < 2)
+        return;
+    /* The reader must run on ANOTHER CPU than the one that frees; the
+     * scheduler decides where it runs, so try a few times. */
+    bool checked = false, stale = false, counted = true;
+    for (int attempt = 0; attempt < 8 && !checked; attempt++) {
+        uint64_t *page = vmm_alloc(1, VMM_WRITE);
+        KCHECK(page != NULL);
+        *page = STALE_MAGIC;
+        test_page = page;
+        phase = 0;
+        read_result = 0;
+        struct thread *t = thread_create("tlb reader", read_before_and_after, NULL);
+        if (t == NULL) {
+            vmm_free(page, 1);
+            KCHECK(t != NULL);
+        }
+        while (__atomic_load_n(&phase, __ATOMIC_ACQUIRE) == 0)
+            thread_sleep_ms(1);
+
+        preempt_disable();
+        uint32_t me = this_cpu_index();
+        uint64_t before = shootdowns_elsewhere(me);
+        vmm_free(page, 1);
+        uint64_t after = shootdowns_elsewhere(me);
+        preempt_enable();
+        __atomic_store_n(&phase, 2, __ATOMIC_RELEASE);
+        thread_join(t);
+
+        if (reader_cpu == (int)me)
+            continue;                   /* same CPU: proves nothing, again */
+        checked = true;
+        /* Through a stale translation the reader would still see the old
+         * page and its magic. (If the address was given out again in
+         * between, it reads something else - also fine.) */
+        stale = read_result == 0 && read_value == STALE_MAGIC;
+        counted = after > before;
+    }
+    KCHECK(checked);
+    KCHECK(!stale);
+    KCHECK(counted);                    /* the other CPUs were asked */
+}
+
+/* --- pausing the others really stops them ---------------------------------- */
+
+static volatile bool counting_stop;
+static volatile uint64_t counts[MAX_CPUS];
+
+static int count_forever(void *argument)
+{
+    volatile uint64_t *counter = argument;
+    while (!counting_stop)
+        (*counter)++;
+    return 0;
+}
+
+static uint64_t total_count(uint32_t n)
+{
+    uint64_t sum = 0;
+    for (uint32_t i = 0; i < n; i++)
+        sum += counts[i];
+    return sum;
+}
+
+KTEST(smp_pause_stops_every_other_cpu)
+{
+    uint32_t cpus = online_cpus();
+    if (cpus < 2)
+        return;
+    uint32_t n = cpus - 1 < 8 ? cpus - 1 : 8;
+    counting_stop = false;
+    struct thread *threads[8];
+    for (uint32_t i = 0; i < n; i++) {
+        counts[i] = 0;
+        threads[i] = thread_create("counter", count_forever, (void *)&counts[i]);
+    }
+    thread_sleep_ms(20);                /* they are counting now */
+
+    smp_pause_others();
+    uint64_t at_pause = total_count(n);
+    for (int i = 0; i < (1 << 20); i++)  /* a while (the timer may not tick) */
+        cpu_relax();
+    uint64_t while_paused = total_count(n);
+    smp_resume_others();
+
+    thread_sleep_ms(20);
+    uint64_t after_resume = total_count(n);
+    counting_stop = true;
+    for (uint32_t i = 0; i < n; i++)
+        if (threads[i] != NULL)
+            thread_join(threads[i]);
+
+    for (uint32_t i = 0; i < n; i++)
+        KCHECK(threads[i] != NULL);
+    KCHECK_EQ(while_paused, at_pause);   /* nobody counted while paused */
+    KCHECK(after_resume > while_paused); /* and everybody goes on after */
+}

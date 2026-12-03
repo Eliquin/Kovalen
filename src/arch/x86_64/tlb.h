@@ -10,15 +10,22 @@
  * CPU never caches "not present".)
  *
  * WHY A SEPARATE LAYER
- * Today there is one CPU, and invalidating means one instruction. With
- * several CPUs, every OTHER CPU that may have the translation cached must
- * be told too (an inter-processor interrupt, "TLB shootdown"), and must
- * have finished before the old physical page is reused. Keeping all
- * invalidations behind these few functions means that change happens in
- * ONE place, and no caller can forget it: callers say WHAT changed (a page
- * of some address space, a whole address space, everything), never HOW.
+ * With several CPUs, every OTHER CPU that may have the translation cached
+ * must be told too (an inter-processor interrupt, "TLB shootdown", see
+ * smp.c), and must have finished before the old physical page is reused.
+ * Keeping all invalidations behind these few functions means no caller
+ * can forget that: callers say WHAT changed, never HOW.
  *
- * The contract callers must keep, now and with SMP:
+ * WHO MAY HAVE A TRANSLATION CACHED
+ *   - kernel-half addresses: every CPU (the kernel half is the same in
+ *     every address space, and its entries are "global");
+ *   - user-half addresses: only the CPUs that have that address space
+ *     loaded in CR3 right now. Each address space keeps that set
+ *     (`active_cpus`, maintained by vmm_activate); a CPU that loads it
+ *     later starts with a clean TLB for it (loading CR3 flushes every
+ *     non-global entry).
+ *
+ * The contract callers must keep:
  *   - invalidate AFTER the page-table entry has been changed;
  *   - do not free (or reuse) the physical page until the call returned.
  */
@@ -26,38 +33,19 @@
 #define ARCH_X86_64_TLB_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "arch/x86_64/cpu.h"
+#include "arch/x86_64/percpu.h"
+#include "arch/x86_64/smp.h"
 
-/*
- * One page's mapping changed or went away.
- *  `shared`   true for kernel-half addresses: they are the same in every
- *             address space (global pages), so they must go even if the
- *             changed space is not the active one.
- *  `active`   true if the changed address space is loaded in CR3 now.
- * A lower-half change in a space that is NOT active needs nothing on one
- * CPU: loading CR3 for it later empties all its non-global entries anyway.
- */
-static inline void tlb_invalidate_page(uintptr_t va, bool shared, bool active)
-{
-    if (shared || active)
-        invlpg(va);
-    /* SMP: send the same request to every other CPU that may cache it
-     * (all CPUs for `shared`, those running this space otherwise), and
-     * wait for their acknowledgement. */
-}
+#define TLB_PAGE_SIZE 4096
+#define TLB_FULL_FLUSH_PAGES 32     /* more than this: flush everything */
 
-/* Every non-global translation of the active address space (the user
- * half). Reloading CR3 does exactly this. */
-static inline void tlb_invalidate_address_space(void)
-{
-    write_cr3(read_cr3());
-}
-
-/* Everything, global (kernel) entries included: switching CR4.PGE off and
- * on again flushes the whole TLB. Only if global pages are in use (PGE
- * on); otherwise there are no global entries and a CR3 reload suffices. */
-static inline void tlb_invalidate_everything(void)
+/* Everything on THIS CPU, global (kernel) entries included: switching
+ * CR4.PGE off and on again flushes the whole TLB. Only if global pages
+ * are in use (PGE on); otherwise a CR3 reload is enough. */
+static inline void tlb_flush_local_everything(void)
 {
     uint64_t cr4 = read_cr4();
     if (cr4 & CR4_PGE) {
@@ -66,6 +54,48 @@ static inline void tlb_invalidate_everything(void)
     } else {
         write_cr3(read_cr3());
     }
+}
+
+/*
+ * The mappings of pages [va, va + pages * 4 KiB) changed or went away.
+ *  `shared`       true for kernel-half addresses (see the top);
+ *  `active_cpus`  for user-half addresses: the changed address space's set
+ *                 of CPUs that have it loaded.
+ * Call with the page-table lock held (so the caller stays on this CPU).
+ */
+static inline void tlb_invalidate_range(uintptr_t va, size_t pages, bool shared,
+                                        const volatile uint64_t *active_cpus)
+{
+    uint64_t me = 1ull << this_cpu_index();
+    /* The entries were changed just before. A CPU that loads this address
+     * space from now on sees the new entries; one that loaded it earlier
+     * is in active_cpus. The full fence keeps the CPU from reading the set
+     * BEFORE its own entry writes are visible to the others. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint64_t holders = shared ? ~0ull : *active_cpus;
+
+    if (holders & me) {
+        if (pages > TLB_FULL_FLUSH_PAGES) {
+            tlb_flush_local_everything();
+        } else {
+            for (size_t i = 0; i < pages; i++)
+                invlpg(va + i * TLB_PAGE_SIZE);
+        }
+    }
+    if (smp_active() && (holders & ~me) != 0)
+        smp_tlb_shootdown(holders & ~me, va, pages);
+}
+
+static inline void tlb_invalidate_page(uintptr_t va, bool shared,
+                                       const volatile uint64_t *active_cpus)
+{
+    tlb_invalidate_range(va, 1, shared, active_cpus);
+}
+
+/* Everything on this CPU (used while setting up a CPU's tables). */
+static inline void tlb_invalidate_everything(void)
+{
+    tlb_flush_local_everything();
 }
 
 #endif

@@ -61,15 +61,27 @@ static void emit_to_console(char c, void *context)
 static char parked[PARKED_SIZE];
 static volatile size_t parked_length;
 static volatile uint64_t parked_lost;   /* characters that didn't fit */
+/* The parking area and the pending pointer position are written by
+ * interrupt handlers (on the boot CPU) and read by whoever holds the
+ * console (on any CPU): this small lock, always taken with interrupts
+ * off, keeps them consistent. Never held while drawing. */
+static struct spinlock parked_lock = SPINLOCK_INIT("console parking");
 
-/* Interrupt context, interrupts off: nothing else can touch the buffer. */
-static void park_char(char c, void *context)
+static void park_char_locked(char c)
 {
-    (void)context;
     if (parked_length < PARKED_SIZE)
         parked[parked_length++] = c;
     else
         parked_lost++;
+}
+
+/* Interrupt context (interrupts off). */
+static void park_char(char c, void *context)
+{
+    (void)context;
+    raw_spin_lock(&parked_lock);
+    park_char_locked(c);
+    raw_spin_unlock(&parked_lock);
 }
 
 /* Print the parked messages. The console lock must be held. */
@@ -79,8 +91,8 @@ static void print_parked_locked(void)
         char chunk[128];
         size_t count;
         uint64_t lost;
-        /* Take a piece with interrupts off (a handler may be adding). */
-        uint64_t flags = irq_save();
+        /* Take a piece (a handler may be adding, here or on another CPU). */
+        uint64_t flags = spin_lock_irqsave(&parked_lock);
         count = parked_length < sizeof chunk ? parked_length : sizeof chunk;
         memcpy(chunk, parked, count);
         memmove(parked, parked + count, parked_length - count);
@@ -88,7 +100,7 @@ static void print_parked_locked(void)
         lost = parked_length == 0 ? parked_lost : 0;
         if (parked_length == 0)
             parked_lost = 0;
-        irq_restore(flags);
+        spin_unlock_irqrestore(&parked_lock, flags);
 
         for (size_t i = 0; i < count; i++)
             kputc(chunk[i]);
@@ -123,12 +135,12 @@ static void console_catch_up(void)
         screen_update_begin();
         print_parked_locked();
         screen_update_end();
-        /* Read the position as a pair, with no interrupt in between. */
-        uint64_t flags = irq_save();
+        /* Read the position as a pair, with no change in between. */
+        uint64_t flags = spin_lock_irqsave(&parked_lock);
         int64_t x = pending_x, y = pending_y;
         bool move = pending_pointer;
         pending_pointer = false;
-        irq_restore(flags);
+        spin_unlock_irqrestore(&parked_lock, flags);
         if (move)
             screen_pointer_set(x, y);
         spin_unlock(&console_lock);
@@ -137,11 +149,11 @@ static void console_catch_up(void)
 
 void console_pointer_moved(int64_t x, int64_t y)
 {
-    uint64_t flags = irq_save();
+    uint64_t flags = spin_lock_irqsave(&parked_lock);
     pending_x = x;
     pending_y = y;
     pending_pointer = true;
-    irq_restore(flags);
+    spin_unlock_irqrestore(&parked_lock, flags);
     console_catch_up();
 }
 
@@ -166,6 +178,9 @@ void kvprintf(const char *format, va_list args)
     if (in_interrupt()) {
         if (!spin_trylock(&console_lock)) {
             kvformat(park_char, NULL, format, args);    /* see the top */
+            /* The holder (maybe on another CPU) may have finished between
+             * our try and the parking: then nobody would print it. */
+            console_catch_up();
             return;
         }
         screen_update_begin();
@@ -228,9 +243,12 @@ void console_write_line(const char *screen_text, size_t screen_length,
         if (!spin_trylock(&console_lock)) {
             /* Busy: park the plain version (see the top). It starts with
              * a line break, as we can't look at the screen's cursor. */
-            park_char('\n', NULL);
+            raw_spin_lock(&parked_lock);
+            park_char_locked('\n');
             for (size_t i = 0; i < serial_length; i++)
-                park_char(serial_text[i], NULL);
+                park_char_locked(serial_text[i]);
+            raw_spin_unlock(&parked_lock);
+            console_catch_up();         /* see kvprintf */
             return;
         }
         screen_update_begin();

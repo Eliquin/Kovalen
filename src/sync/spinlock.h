@@ -29,10 +29,24 @@
  * The flip side: NEVER sleep (block) while holding a spinlock. The
  * scheduler checks this and panics if you do.
  *
+ * SEVERAL CPUS
+ * With more than one CPU a lock really is contended: its holder runs on
+ * another CPU and will be done soon, so waiting is right. Two details make
+ * the waiting safe:
+ *  - the wait first spins on a plain READ, and retries the atomic exchange
+ *    only when the lock looks free: the exchange needs the cache line in
+ *    exclusive state, and a crowd of CPUs exchanging in a loop would steal
+ *    it from each other (and from the holder) all the time;
+ *  - while it waits, a CPU still answers TLB shootdown requests (smp.c).
+ *    The waiter usually has interrupts off; if the lock's holder is
+ *    waiting for THIS CPU to confirm a TLB invalidation, and this CPU
+ *    waited for the lock without answering, the two would wait for each
+ *    other forever.
+ *
  * DEADLOCK DETECTION
  * A lock that never becomes free is a kernel bug. Instead of freezing
- * silently, we panic with the lock's name after spinning for a very long
- * time, so the bug can be found (see SPINLOCK_SPIN_LIMIT).
+ * silently, we panic with the lock's name, and which CPU holds it, so the
+ * bug can be found (see spin_lock_contended in spinlock.c for the limits).
  */
 #ifndef SYNC_SPINLOCK_H
 #define SYNC_SPINLOCK_H
@@ -40,75 +54,73 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "arch/x86_64/cpu.h"
+#include "arch/x86_64/percpu.h"
 #include "sched/preempt.h"
 
 struct spinlock {
     volatile uint32_t locked;   /* 0 = free, 1 = taken                      */
+    volatile uint32_t holder;   /* CPU index + 1 of the holder (diagnostics) */
     const char       *name;     /* for error messages                       */
 };
 
-#define SPINLOCK_INIT(lock_name) { .locked = 0, .name = (lock_name) }
+#define SPINLOCK_INIT(lock_name) { .locked = 0, .holder = 0, .name = (lock_name) }
 
 /* Called when a lock looks stuck. Defined in spinlock.c. */
 __attribute__((noreturn)) void spinlock_deadlock(struct spinlock *lock);
 
-/*
- * How long to spin before calling it a deadlock.
- *
- * The kernel runs on ONE CPU. A holder cannot be switched out (holding a
- * lock disables preemption) and cannot sleep, so the only way to find a
- * lock taken is that the code holding it was INTERRUPTED and the interrupt
- * handler (or exception path) now wants the same lock. The holder can
- * never run again until we give up: on one CPU, any contended spin is a
- * certain deadlock, and waiting longer only delays the report. 2^24 pause
- * iterations is between tens of milliseconds and about a second (PAUSE
- * takes 10 to 140 cycles depending on the CPU generation) - long enough
- * never to trigger on a merely slow emulator, short enough that the panic
- * message appears at once instead of after a minute of frozen screen.
- *
- * SMP: with several CPUs a holder on another core makes real progress, and
- * this limit must grow back to seconds (and be measured in time, not
- * iterations).
- */
-#define SPINLOCK_SPIN_LIMIT (1ull << 24)
+/* The slow path: wait until the lock is ours (spinlock.c). */
+void spin_lock_contended(struct spinlock *lock);
 
-static inline void spin_lock(struct spinlock *lock)
+/*
+ * Take the lock WITHOUT touching the preemption counter. Only for code
+ * that runs with interrupts off and accounts for preemption itself: the
+ * scheduler's own lock, which is handed from one thread to the next
+ * across a thread switch (sched.c).
+ */
+static inline void raw_spin_lock(struct spinlock *lock)
 {
-    uint64_t spins = 0;
-    preempt_disable();
     /*
      * __atomic_exchange_n writes 1 and returns the OLD value in one atomic
      * step. Old value 0 = it was free and now it's ours. Old value 1 = it
-     * was already taken; we wait and try again.
+     * was already taken: the slow path waits.
      * __ATOMIC_ACQUIRE: no memory access inside the locked region may be
      * moved (by the compiler or CPU) to before this point.
      */
-    while (__atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE) != 0) {
-        /* Spin on a plain read until it LOOKS free, then retry the
-         * exchange. Cheaper for the CPU's caches than exchanging in a loop. */
-        while (lock->locked) {
-            cpu_relax();
-            if (++spins > SPINLOCK_SPIN_LIMIT)
-                spinlock_deadlock(lock);
-        }
-    }
+    if (__builtin_expect(__atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE) != 0, 0))
+        spin_lock_contended(lock);
+    lock->holder = this_cpu_index() + 1;
 }
 
-/* Take the lock only if it is free right now; never waits. */
+static inline void raw_spin_unlock(struct spinlock *lock)
+{
+    lock->holder = 0;
+    /* __ATOMIC_RELEASE: everything done inside the lock is visible to
+     * others before they can see the lock as free. */
+    __atomic_store_n(&lock->locked, 0, __ATOMIC_RELEASE);
+}
+
+static inline void spin_lock(struct spinlock *lock)
+{
+    preempt_disable();
+    raw_spin_lock(lock);
+}
+
 static inline bool spin_trylock(struct spinlock *lock)
 {
     preempt_disable();
-    if (__atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE) == 0)
+    /* A plain read first: don't take the cache line from a holder for an
+     * exchange that is bound to fail. */
+    if (lock->locked == 0 && __atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE) == 0) {
+        lock->holder = this_cpu_index() + 1;
         return true;
+    }
     preempt_enable();
     return false;
 }
 
 static inline void spin_unlock(struct spinlock *lock)
 {
-    /* __ATOMIC_RELEASE: everything done inside the lock is visible to
-     * others before they can see the lock as free. */
-    __atomic_store_n(&lock->locked, 0, __ATOMIC_RELEASE);
+    raw_spin_unlock(lock);
     preempt_enable();
 }
 
@@ -122,7 +134,7 @@ static inline uint64_t spin_lock_irqsave(struct spinlock *lock)
 
 static inline void spin_unlock_irqrestore(struct spinlock *lock, uint64_t flags)
 {
-    __atomic_store_n(&lock->locked, 0, __ATOMIC_RELEASE);
+    raw_spin_unlock(lock);
     preempt_enable_no_resched();
     irq_restore(flags);
     /* Only now, with interrupts back on, may a postponed switch happen. */

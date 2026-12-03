@@ -22,6 +22,7 @@
 #include "arch/x86_64/pic.h"
 #include "arch/x86_64/cpu.h"
 #include "lib/panic.h"
+#include "sync/spinlock.h"
 
 #define PIC1_COMMAND 0x20       /* first ("master") PIC */
 #define PIC1_DATA    0x21
@@ -30,6 +31,12 @@
 
 #define PIC_EOI      0x20       /* "end of interrupt" command */
 #define PIC_READ_ISR 0x0B       /* "tell me which IRQs are being served" */
+
+/* The mask registers are changed by read-modify-write, from any CPU: one
+ * lock, or two CPUs masking different lines could undo each other's
+ * change. (EOI and the spurious check run only on the boot CPU, inside
+ * the interrupt the PIC delivered there, and need no lock.) */
+static struct spinlock pic_lock = SPINLOCK_INIT("8259 PIC");
 
 void pic_init(void)
 {
@@ -68,7 +75,7 @@ void pic_init(void)
 void pic_unmask(int irq)
 {
     KASSERT(irq >= 0 && irq < 16);
-    uint64_t flags = irq_save();
+    uint64_t flags = spin_lock_irqsave(&pic_lock);
     uint16_t port = PIC1_DATA;
     if (irq >= 8) {
         /* IRQs 8-15 reach the CPU through IRQ 2 of the first PIC (the
@@ -79,16 +86,16 @@ void pic_unmask(int irq)
     }
     uint8_t mask = inb(port);
     outb(port, mask & ~(1 << irq));
-    irq_restore(flags);
+    spin_unlock_irqrestore(&pic_lock, flags);
 }
 
 void pic_mask(int irq)
 {
     KASSERT(irq >= 0 && irq < 16);
-    uint64_t flags = irq_save();
+    uint64_t flags = spin_lock_irqsave(&pic_lock);
     uint16_t port = irq >= 8 ? PIC2_DATA : PIC1_DATA;
     outb(port, inb(port) | (1 << (irq & 7)));
-    irq_restore(flags);
+    spin_unlock_irqrestore(&pic_lock, flags);
 }
 
 /*

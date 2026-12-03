@@ -49,31 +49,29 @@
  * stack can't be trusted (it may point anywhere), so the CPU always moves
  * to a kernel stack first. Every thread has its own kernel stack, so the
  * scheduler updates RSP0 on every thread switch (gdt_set_kernel_stack).
+ *
+ * ========================================================== SEVERAL CPUS ===
+ * Each CPU has its own GDT and TSS (in its struct cpu, see percpu.h): its
+ * own RSP0 (it runs its own thread), its own emergency stacks (two CPUs
+ * can fault at the same time), and its own TSS entry, because loading a
+ * TSS marks its GDT entry "busy" - a second CPU loading the same entry
+ * would get a general protection fault.
  */
 #include <stdint.h>
 #include "arch/x86_64/gdt.h"
+#include "arch/x86_64/percpu.h"
+#include "arch/x86_64/cpu.h"
 #include "lib/panic.h"
 #include "lib/string.h"
 
 /* ------------------------------------------------------------- the TSS -- */
 
-/* The exact layout the CPU expects (Intel SDM vol. 3, "64-bit TSS"). */
-struct __attribute__((packed)) tss {
-    uint32_t reserved0;
-    uint64_t rsp[3];        /* stacks for switching from ring 3 (Stage 4)   */
-    uint64_t reserved1;
-    uint64_t ist[7];        /* the 7 emergency stacks, IST slots 1-7        */
-    uint64_t reserved2;
-    uint16_t reserved3;
-    uint16_t iomap_base;    /* offset of the I/O permission map (unused)    */
-};
 STATIC_ASSERT(sizeof(struct tss) == 104, "the CPU requires a 104-byte TSS");
 
-static struct tss tss;
-
-/* The emergency stacks themselves. 16 KiB each is plenty for printing an
- * error report. 16-byte alignment is required by the calling convention. */
-#define IST_STACK_SIZE (16 * 1024)
+/* The BOOT CPU's emergency stacks. (The other CPUs get theirs from
+ * vmm_alloc, with guard pages, when they are started: see smp.c.) 16 KiB
+ * each is plenty for printing an error report; 16-byte alignment is
+ * required by the calling convention. */
 static uint8_t double_fault_stack[IST_STACK_SIZE]  __attribute__((aligned(16)));
 static uint8_t nmi_stack[IST_STACK_SIZE]           __attribute__((aligned(16)));
 static uint8_t machine_check_stack[IST_STACK_SIZE] __attribute__((aligned(16)));
@@ -88,26 +86,25 @@ static uint8_t machine_check_stack[IST_STACK_SIZE] __attribute__((aligned(16)));
  *                             and "accessed" (bit 0) already set
  *   0xA  = 1010 ............. "granularity" + "L" bit: L means 64-bit code
  * The data entry has 0x93 = present, ring 0, data, writable, accessed.
+ * User entries: the same, but with privilege level 3 in the access byte:
+ * 0xF3 = 1111 0011 (present, ring 3, data, writable, accessed),
+ * 0xFB = 1111 1011 (present, ring 3, code, readable, accessed).
  *
- * WARNING - lesson learned the hard way: this table must NOT be "const".
- * When the CPU loads a segment register, it WRITES the "accessed" bit into
- * the entry if it isn't set yet. And loading the TSS writes a "busy" bit
- * into the TSS entry. A const table lives in read-only memory, so that
- * write causes a page fault... before the IDT exists, which becomes a
- * double fault, then a triple fault, and the computer instantly resets.
- * (We also pre-set the accessed bits, so the CPU has less reason to write.)
+ * Every CPU gets a COPY of this table in its struct cpu (with its own TSS
+ * entry). Lesson learned the hard way: the copy must be writable memory -
+ * when the CPU loads a segment register it may WRITE the "accessed" bit
+ * into the entry, and loading the TSS writes a "busy" bit into its entry.
+ * In read-only memory that write is a page fault... before the IDT
+ * exists: a double, then triple fault, and the computer resets.
  */
-static uint64_t gdt[7] = {
+static const uint64_t gdt_template[GDT_ENTRIES] = {
     [0] = 0x0000000000000000,   /* 0x00: null                               */
     [1] = 0x00AF9B000000FFFF,   /* 0x08: kernel code                        */
     [2] = 0x00CF93000000FFFF,   /* 0x10: kernel data                        */
-    /* User entries: the same, but with privilege level 3 in the access
-     * byte: 0xF3 = 1111 0011 (present, ring 3, data, writable, accessed),
-     * 0xFB = 1111 1011 (present, ring 3, code, readable, accessed). */
     [3] = 0x00CFF3000000FFFF,   /* 0x18: user data                          */
     [4] = 0x00AFFB000000FFFF,   /* 0x20: user code                          */
-    /* [5] and [6]: the TSS entry, filled in by gdt_init() because it
-     * contains the TSS's address, which is only known at run time. */
+    /* [5] and [6]: the TSS entry, filled in per CPU (it contains the TSS's
+     * address). */
 };
 
 /* The structure for the LGDT instruction: table size - 1, and address. */
@@ -122,10 +119,10 @@ struct __attribute__((packed)) gdt_pointer {
  *   low  8 bytes: limit[0:15] | base[0:23] | type | limit[16:19] | base[24:31]
  *   high 8 bytes: base[32:63] | reserved
  */
-static void set_tss_entry(void)
+static void set_tss_entry(uint64_t *gdt, const struct tss *tss)
 {
-    uint64_t base = (uint64_t)&tss;
-    uint64_t limit = sizeof(tss) - 1;
+    uint64_t base = (uint64_t)tss;
+    uint64_t limit = sizeof(*tss) - 1;
 
     uint64_t low = 0;
     low |= limit & 0xFFFF;                      /* limit bits 0-15         */
@@ -141,27 +138,32 @@ static void set_tss_entry(void)
 
 void gdt_set_kernel_stack(uint64_t stack_top)
 {
-    tss.rsp[0] = stack_top;
+    this_cpu()->tss.rsp[0] = stack_top;
 }
 
-void gdt_init(void)
+void gdt_init_cpu(struct cpu *c, const uint64_t ist_tops[3])
 {
     /* Fill in the TSS: the emergency stacks. A stack grows DOWN, so the
-     * pointer we give is the END of the array, not the start. */
-    memset(&tss, 0, sizeof tss);
-    tss.ist[IST_DOUBLE_FAULT - 1]  = (uint64_t)(double_fault_stack + IST_STACK_SIZE);
-    tss.ist[IST_NMI - 1]           = (uint64_t)(nmi_stack + IST_STACK_SIZE);
-    tss.ist[IST_MACHINE_CHECK - 1] = (uint64_t)(machine_check_stack + IST_STACK_SIZE);
+     * pointer we give is the END of the area, not the start. */
+    memset(&c->tss, 0, sizeof c->tss);
+    c->tss.ist[IST_DOUBLE_FAULT - 1]  = ist_tops[0];
+    c->tss.ist[IST_NMI - 1]           = ist_tops[1];
+    c->tss.ist[IST_MACHINE_CHECK - 1] = ist_tops[2];
     /* An iomap_base beyond the TSS's end means "no I/O permission map":
-     * user programs (later) may not touch any I/O port. */
-    tss.iomap_base = sizeof(tss);
+     * user programs may not touch any I/O port. */
+    c->tss.iomap_base = sizeof(c->tss);
 
-    set_tss_entry();
+    memcpy(c->gdt, gdt_template, sizeof c->gdt);
+    set_tss_entry(c->gdt, &c->tss);
 
     struct gdt_pointer ptr = {
-        .limit = sizeof(gdt) - 1,
-        .base  = (uint64_t)&gdt,
+        .limit = sizeof(c->gdt) - 1,
+        .base  = (uint64_t)c->gdt,
     };
+
+    /* Loading GS with a selector may reset its base (CPUs differ in what
+     * they do with a null selector): keep the per-CPU pointer across. */
+    uint64_t gs_base = rdmsr(MSR_GS_BASE);
 
     __asm__ volatile (
         /* Tell the CPU where the new table is. */
@@ -175,7 +177,7 @@ void gdt_init(void)
         "mov %%ax, %%ds\n"
         "mov %%ax, %%es\n"
         "mov %%ax, %%ss\n"
-        "xor %%ax, %%ax\n"          /* fs and gs are unused for now: set 0 */
+        "xor %%ax, %%ax\n"          /* fs and gs hold no selector: 0       */
         "mov %%ax, %%fs\n"
         "mov %%ax, %%gs\n"
 
@@ -199,4 +201,16 @@ void gdt_init(void)
           "i"(TSS_SELECTOR)
         : "rax", "memory"
     );
+
+    wrmsr(MSR_GS_BASE, gs_base);
+}
+
+void gdt_init(void)
+{
+    const uint64_t ist_tops[3] = {
+        (uint64_t)(double_fault_stack + IST_STACK_SIZE),
+        (uint64_t)(nmi_stack + IST_STACK_SIZE),
+        (uint64_t)(machine_check_stack + IST_STACK_SIZE),
+    };
+    gdt_init_cpu(&boot_cpu, ist_tops);
 }

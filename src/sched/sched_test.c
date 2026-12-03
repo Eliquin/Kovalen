@@ -163,18 +163,22 @@ KTEST(timer_conversions_round_correctly)
 
 /* --- wait queues --- */
 
+/* The event and the counter are protected by a lock, as wait.h demands:
+ * with several CPUs, interrupts off alone would not keep the waker from
+ * setting the event between a waiter's check and its sleep. */
 static struct wait_queue test_queue = WAIT_QUEUE_INIT(test_queue, "test");
-static volatile bool test_event;
-static volatile int woken_count;
+static struct spinlock test_lock = SPINLOCK_INIT("wait test");
+static bool test_event;
+static int woken_count;
 
 static int wait_for_event(void *argument)
 {
     (void)argument;
-    uint64_t flags = irq_save();
+    uint64_t flags = spin_lock_irqsave(&test_lock);
     while (!test_event)
-        wait_queue_wait(&test_queue, NULL, WAIT_FOREVER);
+        wait_queue_wait(&test_queue, &test_lock, WAIT_FOREVER);
     woken_count++;
-    irq_restore(flags);
+    spin_unlock_irqrestore(&test_lock, flags);
     return 0;
 }
 
@@ -188,11 +192,11 @@ KTEST(wait_queue_wakes_every_waiter)
         waiters[i] = thread_create("waiter", wait_for_event, NULL);
     thread_sleep_ms(20);              /* all of them are asleep by now */
 
+    uint64_t flags = spin_lock_irqsave(&test_lock);
     int asleep = woken_count;
-    uint64_t flags = irq_save();
     test_event = true;
     size_t woken = wait_queue_wake_all(&test_queue);
-    irq_restore(flags);
+    spin_unlock_irqrestore(&test_lock, flags);
     for (int i = 0; i < N; i++)
         if (waiters[i] != NULL)
             thread_join(waiters[i]);

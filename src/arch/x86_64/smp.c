@@ -1,0 +1,524 @@
+/*
+ * smp.c - bringing up the other CPUs, and the messages between CPUs.
+ * Read smp.h first.
+ *
+ * ============================================================ START-UP ===
+ * Limine's MP feature already did the hard part: every CPU runs in 64-bit
+ * mode, spinning on a `goto_address` field. Writing an address there makes
+ * that CPU jump to it, with a pointer to its info block (in which we leave
+ * a pointer to its struct cpu, "extra_argument"). ap_entry.asm then loads
+ * the kernel's page tables and the CPU's own stack and calls ap_main().
+ *
+ * ======================================================= TLB SHOOTDOWN ===
+ * Each CPU caches address translations in its own TLB. When a mapping is
+ * removed, invlpg only cleans THIS CPU's TLB; another CPU may still use
+ * the old translation - and write into a page that has meanwhile been
+ * given to someone else. So the CPU that removes a mapping must ask the
+ * others to forget it too, and WAIT until they have, before the page can
+ * be reused. That request is an IPI; the wait is the "shootdown".
+ *
+ * There is one request slot. A CPU takes the slot's lock, describes the
+ * request, sets one bit per target CPU in `pending`, sends the IPIs and
+ * waits until every target has cleared its bit. The danger is a target
+ * that can't take the interrupt because it waits with interrupts off -
+ * for a spinlock the requester holds, or for the slot itself. Every such
+ * wait (spinlock.c) therefore serves pending requests while it spins.
+ *
+ * =================================================== PAUSING THE OTHERS ===
+ * A few things (the heap's self-tests, which damage the heap on purpose for
+ * a moment) need the other CPUs to stand still - not only "not run this
+ * code", but "touch nothing at all". smp_pause_others() asks each of them,
+ * with the reschedule IPI, to spin in its interrupt handler until
+ * smp_resume_others(). A CPU may only stop where it holds nothing: if the
+ * interrupted code holds a spinlock (preempt_count > 0), stopping there
+ * could leave the pausing CPU waiting for that lock forever. Such a CPU
+ * ignores the request; the pausing CPU repeats the IPI until each CPU has
+ * caught a clean moment, which comes within microseconds. A paused CPU
+ * keeps serving TLB requests, so the pausing CPU may still free memory.
+ *
+ * ========================================================== THE PANIC ===
+ * When the kernel crashes on one CPU, the others must stop at once: they
+ * would otherwise keep changing the state the crash report describes, or
+ * crash too and garble it. A normal IPI can be held off by a CPU with
+ * interrupts off; an NMI ("non-maskable interrupt") can't. idt.c sees an
+ * NMI during a panic and halts the CPU.
+ */
+#include <stdint.h>
+#include <stdbool.h>
+#include "limine.h"
+#include "arch/x86_64/smp.h"
+#include "arch/x86_64/percpu.h"
+#include "arch/x86_64/lapic.h"
+#include "arch/x86_64/vectors.h"
+#include "arch/x86_64/gdt.h"
+#include "arch/x86_64/idt.h"
+#include "arch/x86_64/cpu.h"
+#include "arch/x86_64/tlb.h"
+#include "arch/x86_64/user_mode.h"
+#include "sched/thread.h"
+#include "sched/preempt.h"
+#include "sync/mutex.h"
+#include "drivers/timer.h"
+#include "mm/vmm.h"
+#include "mm/memory.h"
+#include "lib/panic.h"
+#include "lib/string.h"
+
+/* "Start the other CPUs for us" - Limine fills in the response. No flags:
+ * we don't ask for x2APIC mode, but cope if the firmware chose it. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_smp_request smp_request = {
+    .id = LIMINE_SMP_REQUEST,
+    .revision = 0,
+    .flags = 0,
+};
+
+/* In ap_entry.asm. */
+extern void ap_entry(struct limine_smp_info *info);
+/* Read by ap_entry.asm before the CPU uses our page tables. */
+uint64_t ap_kernel_cr3;
+uint8_t  ap_enable_nx;
+
+volatile bool smp_running;
+volatile uint64_t smp_requests_pending;
+
+static volatile uint64_t online_mask = 1;  /* the boot CPU (index 0) */
+static uint32_t parked_count;              /* CPUs waiting in the kernel */
+static uint32_t machine_cpus = 1;          /* what the machine has */
+
+/* How long a starting CPU may take to answer. Real hardware needs
+ * microseconds; a busy host running a VM with many virtual CPUs can be
+ * much slower. Counted in pause iterations before the timer runs. */
+#define PARK_SPIN_LIMIT   (1ull << 28)
+#define ONLINE_TIMEOUT_MS 2000
+
+uint64_t smp_online_cpus(void)
+{
+    return online_mask;
+}
+
+/* ------------------------------------------------------------ start-up -- */
+
+/*
+ * The first C code a starting CPU runs: on its own stack and the kernel's
+ * page tables, interrupts off. Set up everything that is per CPU, report
+ * "parked", wait for the go, then become this CPU's idle thread.
+ */
+__attribute__((noreturn)) void ap_main(struct cpu *c);
+void ap_main(struct cpu *c)
+{
+    percpu_install(c);              /* before anything that takes a lock */
+    gdt_init_cpu(c, c->ist_tops);
+    idt_load();
+    vmm_init_cpu();                 /* PAT, write protection, global pages */
+    user_mode_init_cpu();           /* FPU, SMEP/SMAP, the syscall MSRs */
+    __atomic_store_n(&c->parked, true, __ATOMIC_RELEASE);
+
+    while (!__atomic_load_n(&c->go, __ATOMIC_ACQUIRE))
+        cpu_relax();
+
+    lapic_enable(false);
+    lapic_timer_start();
+    sched_enter_cpu(c);             /* never returns */
+}
+
+/* Memory for one more CPU: its struct, its start-up stack (which becomes
+ * its idle thread's stack) and its three emergency stacks, each behind a
+ * guard page (vmm_alloc). Nothing is freed on failure: a CPU we can't set
+ * up is simply not used, and the memory is a few pages. */
+static struct cpu *prepare_cpu(uint32_t index, uint32_t apic_id)
+{
+    size_t struct_pages = (sizeof(struct cpu) + PAGE_SIZE - 1) / PAGE_SIZE;
+    struct cpu *c = vmm_alloc(struct_pages, VMM_WRITE);
+    if (c == NULL)
+        return NULL;
+    c->self = c;
+    c->index = index;
+    c->apic_id = apic_id;
+    c->boot_stack_pages = THREAD_STACK_PAGES;
+    c->boot_stack = vmm_alloc(c->boot_stack_pages, VMM_WRITE);
+    if (c->boot_stack == NULL)
+        return NULL;
+    c->boot_stack_top = (uint64_t)(c->boot_stack + c->boot_stack_pages * PAGE_SIZE);
+    for (int i = 0; i < 3; i++) {
+        uint8_t *ist = vmm_alloc(IST_STACK_SIZE / PAGE_SIZE, VMM_WRITE);
+        if (ist == NULL)
+            return NULL;
+        c->ist_tops[i] = (uint64_t)(ist + IST_STACK_SIZE);
+    }
+    return c;
+}
+
+bool smp_park_others(uint32_t *found)
+{
+    struct limine_smp_response *response = smp_request.response;
+    *found = 1;
+    if (response == NULL || response->cpu_count <= 1)
+        return true;                /* nothing to take over */
+    machine_cpus = (uint32_t)(response->cpu_count < 0xFFFFFFFFu ? response->cpu_count : 0xFFFFFFFFu);
+    *found = machine_cpus;
+
+    boot_cpu.apic_id = response->bsp_lapic_id;
+    ap_kernel_cr3 = vmm_kernel_cr3();
+    ap_enable_nx = vmm_nx_supported();
+
+    /* Point each CPU at ap_entry. CPUs beyond MAX_CPUS stay where they are
+     * - in the bootloader's memory, so then nothing may be reclaimed. */
+    uint32_t next_index = 1;
+    bool all_taken = true;
+    for (uint64_t i = 0; i < response->cpu_count; i++) {
+        struct limine_smp_info *info = response->cpus[i];
+        if (info->lapic_id == response->bsp_lapic_id)
+            continue;
+        if (next_index >= MAX_CPUS) {
+            all_taken = false;
+            continue;
+        }
+        struct cpu *c = prepare_cpu(next_index, info->lapic_id);
+        if (c == NULL) {
+            all_taken = false;
+            continue;
+        }
+        next_index++;
+        info->extra_argument = (uint64_t)c;
+        /* The write that starts it. Everything above must be visible
+         * first: a release store orders it after them. */
+        __atomic_store_n(&info->goto_address, ap_entry, __ATOMIC_RELEASE);
+
+        uint64_t spins = 0;
+        while (!__atomic_load_n(&c->parked, __ATOMIC_ACQUIRE) && ++spins < PARK_SPIN_LIMIT)
+            cpu_relax();
+        if (!c->parked) {
+            /* It may still arrive later and run our code; never hand it
+             * work, and keep the bootloader's memory (it may be in there). */
+            all_taken = false;
+            continue;
+        }
+        percpu_register(c);
+        parked_count++;
+    }
+    return all_taken;
+}
+
+uint32_t smp_start_others(const char **problem)
+{
+    *problem = NULL;
+    if (parked_count == 0) {
+        if (machine_cpus > 1)
+            *problem = "the other processors did not start";
+        return 1;
+    }
+    if (!lapic_probe(problem))
+        return 1;
+    if (lapic_timer_calibrate() == 0) {
+        *problem = "the local APIC timer could not be measured";
+        return 1;
+    }
+
+    /* The boot CPU joins first: its local APIC receives the IPIs, and its
+     * own timer takes over the time slices (sched.c: sched_local_tick). */
+    uint64_t flags = irq_save();
+    lapic_enable(true);
+    smp_running = true;
+    lapic_timer_start();
+    irq_restore(flags);
+
+    uint32_t online = 1;
+    for (uint32_t i = 1; i < MAX_CPUS; i++) {
+        struct cpu *c = cpu_at(i);
+        if (c == NULL || !c->parked)
+            continue;
+        if (!sched_prepare_cpu(c)) {
+            *problem = "out of memory for a processor's idle thread";
+            continue;
+        }
+        __atomic_store_n(&c->go, true, __ATOMIC_RELEASE);
+        uint64_t deadline = timer_uptime_ms() + ONLINE_TIMEOUT_MS;
+        while (!__atomic_load_n(&c->online, __ATOMIC_ACQUIRE) && timer_uptime_ms() < deadline)
+            thread_sleep_ms(1);
+        if (c->online)
+            online++;
+        else
+            *problem = "a processor did not come online in time";
+    }
+    return online;
+}
+
+/* Called by sched_enter_cpu() when CPU `c` is ready for threads. */
+void smp_cpu_online(struct cpu *c);
+void smp_cpu_online(struct cpu *c)
+{
+    __atomic_or_fetch(&online_mask, 1ull << c->index, __ATOMIC_SEQ_CST);
+    /*
+     * Until this moment the CPU was not in online_mask, so TLB shootdowns
+     * skipped it - yet it ran kernel code on the kernel's page tables
+     * since it was parked, and a CPU may cache translations of ANY mapped
+     * address, even ones it never touched (speculation). Kernel mappings
+     * are global and survive CR3 loads. So it may hold translations of
+     * memory the boot CPU has meanwhile unmapped and reused (heap pages,
+     * thread stacks), and would read stale data through them. Forget
+     * everything now, AFTER joining the mask: an unmap before this point
+     * is covered by the flush, one after it by the shootdown.
+     */
+    tlb_flush_local_everything();
+    __atomic_store_n(&c->online, true, __ATOMIC_RELEASE);
+}
+
+/* ------------------------------------------------------ the IPI vectors -- */
+
+void smp_kick(uint32_t index)
+{
+    struct cpu *c = cpu_at(index);
+    if (c == NULL || !c->online || index == this_cpu_index())
+        return;
+    lapic_send_ipi(c->apic_id, VECTOR_RESCHEDULE);
+}
+
+void smp_timer_interrupt(void)
+{
+    this_cpu()->timer_ticks++;
+    lapic_eoi();
+    sched_local_tick();
+}
+
+static void pause_if_asked(void);
+
+void smp_reschedule_interrupt(void)
+{
+    /* The sender already set our need_resched (if it wants a switch); the
+     * switch happens at the end of this interrupt (sched_irq_exit). The
+     * same IPI also carries "pause" requests (see the top). */
+    this_cpu()->ipis_received++;
+    lapic_eoi();
+    pause_if_asked();
+}
+
+void smp_tlb_interrupt(void)
+{
+    this_cpu()->ipis_received++;
+    smp_handle_requests();
+    lapic_eoi();
+}
+
+/* ------------------------------------------------------- TLB shootdown -- */
+
+enum request_kind {
+    REQUEST_PAGES,          /* forget [start, start + pages pages)        */
+    REQUEST_LEAVE_SPACE,    /* stop using `space`                         */
+};
+
+/* The one request slot (see the top). Written by the lock holder before it
+ * sets `pending` (smp_requests_pending); read by the targets after. */
+static struct {
+    enum request_kind kind;
+    uintptr_t         start;
+    size_t            pages;
+    const void       *space;
+} request;
+static struct spinlock request_lock = SPINLOCK_INIT("TLB shootdown");
+
+/* Above this many pages, flushing everything is cheaper than invlpg one
+ * by one (and a full flush is always correct). */
+#define FULL_FLUSH_PAGES 32
+
+void smp_handle_requests(void)
+{
+    /* Interrupts off: a TLB IPI arriving in the middle must not run this
+     * again (it would clear our bit of a LATER request it hadn't done). */
+    uint64_t flags = irq_save();
+    uint64_t me = 1ull << this_cpu_index();
+    if (__atomic_load_n(&smp_requests_pending, __ATOMIC_ACQUIRE) & me) {
+        switch (request.kind) {
+        case REQUEST_PAGES:
+            if (request.pages > FULL_FLUSH_PAGES) {
+                tlb_flush_local_everything();
+            } else {
+                for (size_t i = 0; i < request.pages; i++)
+                    invlpg(request.start + i * PAGE_SIZE);
+            }
+            break;
+        case REQUEST_LEAVE_SPACE:
+            vmm_leave_space(request.space);
+            break;
+        }
+        this_cpu()->shootdowns++;
+        __atomic_and_fetch(&smp_requests_pending, ~me, __ATOMIC_RELEASE);
+    }
+    irq_restore(flags);
+}
+
+/* Post the request (already filled in) to `targets`, wait for all. */
+static void post_and_wait(uint64_t targets)
+{
+    __atomic_store_n(&smp_requests_pending, targets, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < MAX_CPUS; i++) {
+        if (targets & (1ull << i))
+            lapic_send_ipi(cpu_at(i)->apic_id, VECTOR_TLB_SHOOTDOWN);
+    }
+    uint64_t spins = 0;
+    uint64_t pending;
+    while ((pending = __atomic_load_n(&smp_requests_pending, __ATOMIC_ACQUIRE)) != 0) {
+        cpu_relax();
+        if (panic_in_progress())
+            return;             /* the others are being stopped: don't wait */
+        if (++spins == (1ull << 31)) {
+            uint32_t late = (uint32_t)__builtin_ctzll(pending);
+            panic("TLB shootdown: CPU %u does not answer (pending mask %lx)", late, pending);
+        }
+    }
+}
+
+static bool begin_request(uint64_t *targets, uint64_t *flags)
+{
+    if (!smp_running)
+        return false;
+    *flags = irq_save();
+    *targets &= online_mask & ~(1ull << this_cpu_index());
+    if (*targets == 0) {
+        irq_restore(*flags);
+        return false;
+    }
+    /* raw: interrupts are off, so preemption needs no accounting; the
+     * wait in spin_lock_contended serves other CPUs' requests meanwhile. */
+    raw_spin_lock(&request_lock);
+    return true;
+}
+
+static void end_request(uint64_t flags)
+{
+    raw_spin_unlock(&request_lock);
+    irq_restore(flags);
+}
+
+void smp_tlb_shootdown(uint64_t targets, uintptr_t start, size_t pages)
+{
+    uint64_t flags;
+    if (pages == 0 || !begin_request(&targets, &flags))
+        return;
+    request.kind = REQUEST_PAGES;
+    request.start = start;
+    request.pages = pages;
+    request.space = NULL;
+    post_and_wait(targets);
+    end_request(flags);
+}
+
+void smp_leave_space(uint64_t targets, const void *space)
+{
+    uint64_t flags;
+    if (!begin_request(&targets, &flags))
+        return;
+    request.kind = REQUEST_LEAVE_SPACE;
+    request.start = 0;
+    request.pages = 0;
+    request.space = space;
+    post_and_wait(targets);
+    end_request(flags);
+}
+
+/* ------------------------------------------------- pausing the others -- */
+
+static struct mutex pause_mutex = MUTEX_INIT(pause_mutex, "CPU pause");
+static volatile uint64_t pause_requested;   /* asked, not yet stopped     */
+static volatile uint64_t paused;            /* stopped, spinning          */
+static volatile bool     pause_release;     /* smp_resume_others() says go */
+static bool              pause_active;      /* between pause and resume   */
+
+/* How long the others may take to reach a clean moment. They normally do
+ * within microseconds; a CPU that doesn't in this time is stuck. */
+#define PAUSE_TIMEOUT_SPINS (1ull << 32)
+#define PAUSE_RESEND_SPINS  (1ull << 14)
+
+/* In the reschedule IPI's handler: interrupts off, irq_nesting 1. */
+static void pause_if_asked(void)
+{
+    uint64_t me = 1ull << this_cpu_index();
+    if (!(__atomic_load_n(&pause_requested, __ATOMIC_ACQUIRE) & me))
+        return;
+    /* A clean moment? The interrupted code holds no spinlock (raw locks
+     * are only held with interrupts off, so they can't be interrupted),
+     * and this isn't an interrupt that arrived inside another one. */
+    if (this_cpu_preempt_count() != 0 || this_cpu_irq_nesting() != 1)
+        return;                         /* the next IPI will ask again */
+
+    __atomic_or_fetch(&paused, me, __ATOMIC_ACQ_REL);
+    __atomic_and_fetch(&pause_requested, ~me, __ATOMIC_ACQ_REL);
+    while (!__atomic_load_n(&pause_release, __ATOMIC_ACQUIRE)) {
+        cpu_relax();
+        smp_service_requests();         /* TLB requests from the pauser */
+    }
+    __atomic_and_fetch(&paused, ~me, __ATOMIC_RELEASE);
+}
+
+void smp_pause_others(void)
+{
+    /* Serialised by a mutex, not a spinlock: a second pauser must SLEEP
+     * while it waits - spinning with a spinlock held, its CPU could never
+     * reach a clean moment, and the first pauser would wait forever. */
+    sched_assert_may_block();
+    mutex_lock(&pause_mutex);
+    /* From here this thread stays on this CPU until smp_resume_others(). */
+    preempt_disable();
+    pause_active = true;
+    if (!smp_running)
+        return;                         /* nobody else runs anything */
+
+    uint64_t me = 1ull << this_cpu_index();
+    uint64_t targets = online_mask & ~me;
+    if (targets == 0)
+        return;
+    __atomic_store_n(&pause_release, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&pause_requested, targets, __ATOMIC_RELEASE);
+
+    uint64_t spins = 0;
+    uint64_t waiting;
+    while ((waiting = __atomic_load_n(&pause_requested, __ATOMIC_ACQUIRE)) != 0) {
+        if (spins % PAUSE_RESEND_SPINS == 0) {
+            for (uint32_t i = 0; i < MAX_CPUS; i++)
+                if (waiting & (1ull << i))
+                    lapic_send_ipi(cpu_at(i)->apic_id, VECTOR_RESCHEDULE);
+        }
+        cpu_relax();
+        smp_service_requests();
+        if (++spins == PAUSE_TIMEOUT_SPINS)
+            panic("CPU %u does not pause (pending mask %lx)",
+                  (uint32_t)__builtin_ctzll(waiting), waiting);
+    }
+}
+
+void smp_resume_others(void)
+{
+    KASSERT(pause_active && mutex_is_held_by_me(&pause_mutex));
+    __atomic_store_n(&pause_release, true, __ATOMIC_RELEASE);
+    /* Wait until all have left the loop, so a following pause can't find
+     * one still spinning in the old one. */
+    while (__atomic_load_n(&paused, __ATOMIC_ACQUIRE) != 0)
+        cpu_relax();
+    pause_active = false;
+    preempt_enable();
+    mutex_unlock(&pause_mutex);
+}
+
+bool smp_others_paused(void)
+{
+    return pause_active && mutex_is_held_by_me(&pause_mutex);
+}
+
+/* ----------------------------------------------------------- the panic -- */
+
+void smp_stop_others(void)
+{
+    if (cpu_count() <= 1)
+        return;
+    uint32_t me = this_cpu_index();
+    /* Every CPU we know, parked or running: an NMI reaches them all.
+     * (Without a local APIC set up there is no way to send one - but
+     * then no other CPU runs kernel threads either.) */
+    if (!smp_running)
+        return;
+    for (uint32_t i = 0; i < MAX_CPUS; i++) {
+        struct cpu *c = cpu_at(i);
+        if (c != NULL && i != me)
+            lapic_send_nmi(c->apic_id);
+    }
+}

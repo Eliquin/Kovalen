@@ -18,11 +18,25 @@
 ; find its registers scrambled. C cannot do this, so we use assembly.
 ;
 ; The plan:
-;   1. 48 tiny "stubs", one per interrupt number. Each one pushes the
+;   1. Tiny "stubs", one per interrupt number. Each one pushes the
 ;      interrupt number on the stack, then jumps to the common code.
 ;   2. The common code saves all registers, calls the C function
 ;      interrupt_handler() (in idt.c), restores the registers, and returns
 ;      with "iretq" (interrupt return).
+;
+; THE GS REGISTER (see percpu.h)
+; In the kernel, GS points at this CPU's struct cpu; in a user program it
+; is the program's. An interrupt that arrives while a PROGRAM runs must
+; start with `swapgs` (and the return to the program end with one): the
+; saved CS tells which case it is - its low two bits are the privilege
+; level the CPU was running at.
+;
+; Three vectors can't trust CS: NMI, double fault and machine check. They
+; can arrive anywhere, even between a `syscall` and the `swapgs` right
+; after it (kernel CS, but still the program's GS). They are "paranoid":
+; they read the GS base itself (a kernel pointer has its top bit set) and
+; swap only if it isn't the kernel's. They never return (idt.c reports and
+; stops), so there is no way back to get wrong.
 ; =============================================================================
 
 bits 64
@@ -30,6 +44,9 @@ bits 64
 extern smap_enabled            ; user_mode.c: true once SMAP is on
 
 extern interrupt_handler        ; the C function in idt.c
+
+%define MSR_GS_BASE 0xC0000101
+%define VECTOR_STUB_COUNT 51   ; vectors.h
 
 ; -----------------------------------------------------------------------------
 ; Some exceptions make the CPU push an extra "error code" (e.g. a page fault
@@ -52,18 +69,32 @@ isr_stub_%1:
     jmp interrupt_common
 %endmacro
 
+; The paranoid ones (see the top): NMI, double fault, machine check.
+%macro STUB_PARANOID_NO_ERROR 1
+isr_stub_%1:
+    push 0
+    push %1
+    jmp interrupt_paranoid
+%endmacro
+
+%macro STUB_PARANOID_WITH_ERROR 1
+isr_stub_%1:
+    push %1
+    jmp interrupt_paranoid
+%endmacro
+
 section .text
 
 ; The CPU exceptions 0-31. These numbers are fixed by Intel/AMD.
 STUB_NO_ERROR   0               ; divide by zero
 STUB_NO_ERROR   1               ; debug
-STUB_NO_ERROR   2               ; non-maskable interrupt
+STUB_PARANOID_NO_ERROR   2      ; non-maskable interrupt
 STUB_NO_ERROR   3               ; breakpoint
 STUB_NO_ERROR   4               ; overflow
 STUB_NO_ERROR   5               ; bound range exceeded
 STUB_NO_ERROR   6               ; invalid opcode (unknown instruction)
 STUB_NO_ERROR   7               ; device not available
-STUB_WITH_ERROR 8               ; double fault
+STUB_PARANOID_WITH_ERROR 8      ; double fault
 STUB_NO_ERROR   9               ; (old, unused)
 STUB_WITH_ERROR 10              ; invalid TSS
 STUB_WITH_ERROR 11              ; segment not present
@@ -73,7 +104,7 @@ STUB_WITH_ERROR 14              ; page fault
 STUB_NO_ERROR   15              ; (reserved)
 STUB_NO_ERROR   16              ; x87 floating point error
 STUB_WITH_ERROR 17              ; alignment check
-STUB_NO_ERROR   18              ; machine check (hardware failure)
+STUB_PARANOID_NO_ERROR   18     ; machine check (hardware failure)
 STUB_NO_ERROR   19              ; SIMD floating point error
 STUB_NO_ERROR   20              ; virtualization exception
 STUB_WITH_ERROR 21              ; control protection exception
@@ -88,12 +119,22 @@ STUB_WITH_ERROR 29              ; VMM communication exception
 STUB_WITH_ERROR 30              ; security exception
 STUB_NO_ERROR   31              ; (reserved)
 
-; Hardware interrupts (IRQ 0-15), moved to numbers 32-47 by pic.c.
+; Hardware interrupts (IRQ 0-15), moved to numbers 32-47 by pic.c, then
+; the local APIC's own vectors 48-50 (vectors.h).
 %assign i 32
-%rep 16
+%rep VECTOR_STUB_COUNT - 32
     STUB_NO_ERROR i
     %assign i i+1
 %endrep
+
+; The local APIC's spurious vector (255): it needs no EOI and no work, and
+; touches no register - just return. (From user mode it still arrives
+; through the normal path, so it stays simple: through the common code.)
+global isr_stub_spurious
+isr_stub_spurious:
+    push 0
+    push 255
+    jmp interrupt_common
 
 ; -----------------------------------------------------------------------------
 ; The common part. When we get here, the stack looks like this (it grows
@@ -108,6 +149,12 @@ STUB_NO_ERROR   31              ; (reserved)
 ;     ss                                                       /
 ; -----------------------------------------------------------------------------
 interrupt_common:
+    ; From a user program? Then take the kernel's GS (see the top). The
+    ; saved CS is at rsp + 24 (above the vector and the error code).
+    test byte [rsp + 24], 3
+    jz .from_kernel
+    swapgs
+.from_kernel:
     ; Save every general-purpose register. The order here must match
     ; "struct interrupt_frame" in idt.h (reversed, because the stack grows
     ; downwards: r15 is pushed last, so it ends up FIRST in the struct).
@@ -167,18 +214,65 @@ interrupt_return:
     ; Remove the interrupt number and error code (2 x 8 bytes).
     add rsp, 16
 
+    ; Back to a user program? Then give it its GS back. (The saved CS is
+    ; now at rsp + 8, above the saved rip.)
+    test byte [rsp + 8], 3
+    jz .to_kernel
+    swapgs
+.to_kernel:
     ; Return to the interrupted code. iretq pops rip, cs, rflags, rsp, ss.
     iretq
 
 ; -----------------------------------------------------------------------------
+; The paranoid entry (NMI, double fault, machine check): see the top.
+; -----------------------------------------------------------------------------
+interrupt_paranoid:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    cld
+
+    ; Is GS the kernel's? Kernel addresses have their top bit set, so the
+    ; high half of the base (edx after rdmsr) is negative.
+    mov ecx, MSR_GS_BASE
+    rdmsr
+    test edx, edx
+    js .kernel_gs
+    swapgs
+.kernel_gs:
+    cmp byte [rel smap_enabled], 0
+    je .ac_clear
+    clac
+.ac_clear:
+    mov rdi, rsp
+    call interrupt_handler
+    ; Not reached: these vectors end in a crash report or a halt.
+.stuck:
+    cli
+    hlt
+    jmp .stuck
+
+; -----------------------------------------------------------------------------
 ; A table with the address of every stub, so idt.c can fill in the IDT with
-; a simple loop instead of writing 48 lines by hand.
+; a simple loop instead of writing one line per vector.
 ; -----------------------------------------------------------------------------
 section .rodata
 global isr_stub_table
 isr_stub_table:
 %assign i 0
-%rep 48
+%rep VECTOR_STUB_COUNT
     dq isr_stub_ %+ i
     %assign i i+1
 %endrep

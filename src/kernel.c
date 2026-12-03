@@ -84,6 +84,9 @@
 #include "fs/vfs.h"
 #include "fs/storage.h"
 #include "test/ktest.h"
+#include "arch/x86_64/percpu.h"
+#include "arch/x86_64/smp.h"
+#include "arch/x86_64/lapic.h"
 
 /* Size of the kernel's main stack (allocated in phase 1). */
 #define BOOT_STACK_PAGES 16             /* 64 KiB */
@@ -439,6 +442,26 @@ static void attach_back_buffer(void)
     }
 }
 
+/* Start the parked processors and report how it went. */
+static void log_processors(void)
+{
+    const char *problem = NULL;
+    uint32_t online = smp_start_others(&problem);
+    if (online > 1) {
+        klog_ok("Multiprocessing: %u processors run threads", online);
+        /* Counts per millisecond / 1000 = MHz, with one decimal. */
+        unsigned long per_ms = lapic_timer_counts_per_ms();
+        klog_detail("Local APIC timers count at %lu.%lu MHz (%s mode); "
+                    "device interrupts go to processor 0",
+                    per_ms / 1000, per_ms % 1000 / 100,
+                    lapic_x2apic_mode() ? "x2APIC" : "xAPIC");
+    } else {
+        klog_info("Multiprocessing: 1 processor runs threads");
+    }
+    if (problem != NULL)
+        klog_warn("Multiprocessing: %s", problem);
+}
+
 /* Progress bar steps: how far the boot is, and what it is doing. */
 #define STEP(percent, task) boot_screen_progress((percent), (task))
 
@@ -456,12 +479,27 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     else
         klog_warn("Kernel symbols: not available; crash reports show bare addresses");
 
+    /* The other processors wait in a loop the bootloader left them in -
+     * in the bootloader's memory, which is about to be given back. Move
+     * them into the kernel first (they wait there until the scheduler
+     * runs; see smp.h). */
+    STEP(22, "Taking over the other processors");
+    uint32_t processors = 1;
+    bool all_parked = smp_park_others(&processors);
+    if (processors > 1)
+        klog_ok("Processors: %u found, %u waiting to start", processors, cpu_count() - 1);
+    if (!all_parked)
+        klog_warn("A processor did not answer; the bootloader's memory is kept "
+                  "(it may still be running code there)");
+
     /* Nothing uses the bootloader's memory any more: the boot info was
      * copied, the page tables and stack are ours. Give it back. */
     STEP(24, "Reclaiming the bootloader's memory");
-    uint64_t reclaimed = pmm_reclaim();
-    klog_ok("Bootloader memory given back: %lu KiB; %lu MiB free now",
-            reclaimed * PAGE_SIZE / 1024, free_mib());
+    if (all_parked) {
+        uint64_t reclaimed = pmm_reclaim();
+        klog_ok("Bootloader memory given back: %lu KiB; %lu MiB free now",
+                reclaimed * PAGE_SIZE / 1024, free_mib());
+    }
 
     /* A copy of the screen in RAM, so scrolling never reads the (slow,
      * uncached) video memory. Without it everything still works. */
@@ -506,6 +544,11 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     STEP(50, "Enabling interrupts");
     interrupts_enable();
     klog_ok("Interrupts enabled: multitasking is on");
+
+    /* The other processors: each gets its own local timer and idle
+     * thread, and from then on takes threads from the run queue. */
+    STEP(52, "Starting the other processors");
+    log_processors();
 
     /* Keyboard and mouse. Their setup waits for the devices' answers
      * (with time limits), so it needs the timer ticking. */
@@ -583,6 +626,11 @@ __attribute__((noreturn)) static void kmain_phase2(void)
  * -------------------------------------------------------------------------- */
 void kmain(void)
 {
+    /* 0. This CPU's own data (percpu.h) - before anything takes a lock:
+     *    every spinlock records which CPU holds it, and the preemption
+     *    counter lives there. */
+    percpu_install(&boot_cpu);
+
     /* 1. Serial port first: our debug output, even if the screen fails. */
     serial_init();
     serial_write("\n[early boot] LearnOS kernel started\n");
