@@ -22,6 +22,7 @@
 #include "shell/files.h"
 #include "shell/common.h"
 #include "shell/jobs.h"
+#include "shell/power.h"
 #include "fs/vfs.h"
 #include "fs/fat.h"
 #include "fs/storage.h"
@@ -945,44 +946,15 @@ void cmd_fsck(const char *args)
 
 /* ------------------------------------------------- shutdown, reboot -- */
 
-/* Save everything: stop programs (so their files are closed), write all
- * data, unmount every volume. */
-static void save_everything(void)
-{
-    kprintf("Stopping programs...\n");
-    jobs_stop_all();
-    kprintf("Writing data to the disks...\n");
-    int busy = storage_shutdown();
-    if (busy > 0)
-        kprintf("[warn] %d volume(s) still in use; their data was written anyway\n", busy);
-}
-
+/* The work is in shell/power.c, shared with the desktop's Shut down. */
 void cmd_shutdown(const char *args)
 {
     (void)args;
-    save_everything();
-    if (acpi_can_power_off()) {
-        kprintf("Powering off.\n");
-        acpi_power_off();
-    }
-    kprintf("It is now safe to turn off the computer.\n");
-    interrupts_disable();
-    for (;;)
-        cpu_halt();
+    power_off_now();
 }
 
 void cmd_reboot(const char *args)
 {
     (void)args;
-    save_everything();
-    kprintf("Restarting...\n");
-    interrupts_disable();
-    /* The old keyboard controller can pulse the CPU's reset line: command
-     * 0xFE on port 0x64. Strange but true, and it works on almost every PC
-     * and virtual machine. Wait (briefly) until it is ready to listen. */
-    for (int i = 0; i < 1000000 && (inb(0x64) & 2); i++)
-        cpu_relax();
-    outb(0x64, 0xFE);
-    for (;;)
-        cpu_halt();
+    power_restart_now();
 }

@@ -1,0 +1,397 @@
+/*
+ * desktop.h - the LearnOS desktop: window manager, compositor and shell.
+ *
+ * WHAT IT IS
+ * One user program that owns the screen and the input, and gives every
+ * other graphical program a WINDOW. The look follows Windows 7: a dark
+ * glass taskbar with a round Start button, big icon buttons for the
+ * programs, a two-line clock; a two-column Start menu; windows with
+ * glass frames and minimize / maximize / close buttons.
+ *
+ * HOW IT WORKS (the files)
+ *   main.c       start-up, the main loop, talking to programs (the
+ *                protocol in wm/protocol.h), routing input
+ *   windows.c    windows: create, move, resize, minimize, maximize, snap,
+ *                focus, stacking order, close; drawing their frames
+ *   compose.c    building each screen picture from the parts that
+ *                changed ("damage"), then presenting it
+ *   taskbar.c    the taskbar, its buttons and thumbnails, the clock and
+ *                its calendar
+ *   startmenu.c  the Start menu: programs, search, links, Shut down
+ *   apps.c       the programs it can start, their icons, children
+ *   dialogs.c    windows the desktop draws itself: Run, About, messages
+ *   ui.c         small pieces shared by the rest: glass, buttons, text
+ *                boxes, pop-up menus
+ *
+ * EVERYTHING IS REDRAWN FROM SCRATCH, BUT ONLY WHERE NEEDED
+ * The desktop never draws "on top of" what is on the screen. When
+ * something changes, it marks that rectangle as damaged; once per loop
+ * it repaints each damaged rectangle completely - wallpaper, icons,
+ * windows from the bottom up, taskbar, menus, pointer - and presents
+ * just those rectangles. Glass (see-through) frames are then free: what
+ * is behind them was just painted.
+ *
+ * ROBUSTNESS
+ * Programs are not trusted: every message is checked, every window id
+ * must belong to its sender, a program that stops reading its messages
+ * can't block the desktop, and a crashed program's windows simply go
+ * away. If the desktop itself crashes, the kernel gives the screen back
+ * to the console and the programs get WM_EVENT_GONE.
+ */
+#ifndef DESKTOP_H
+#define DESKTOP_H
+
+#include "learnos.h"
+#include "gfx/gfx.h"
+#include "gfx/font.h"
+#include "gfx/damage.h"
+#include "gfx/system.h"
+#include "wm/protocol.h"
+#include "wm/cursor.h"
+
+/* ------------------------------------------------------------ sizes -- */
+
+#define TASKBAR_HEIGHT      40
+#define BORDER              8       /* window frame: left, right, bottom   */
+#define TITLE_HEIGHT        30      /* frame top to the contents           */
+#define MAX_TITLE_HEIGHT    24      /* a maximized window's title bar      */
+#define FRAME_RADIUS        6       /* rounded top corners                 */
+#define SHADOW_BLUR         14      /* how far a window's shadow reaches   */
+#define SHADOW_OFFSET       3       /* ... shifted down this much          */
+#define SNAP_EDGE           2       /* pointer this close to an edge: snap */
+
+#define MAX_CLIENTS         24      /* programs connected at once          */
+#define MAX_WINDOWS         48
+#define MAX_CHILDREN        32      /* programs started from the desktop   */
+#define BACKLOG             32      /* messages waiting for a busy program */
+#define CLOSE_GRACE_MS      4000    /* then a second click on X ends it    */
+
+/* Shown in About LearnOS (the kernel says the same at boot). */
+#define DESKTOP_VERSION     "0.1-dev (stage 8)"
+
+/* ----------------------------------------------------------- colours -- */
+
+/* Colours are premultiplied ARGB (gfx.h): gfx_rgba() makes them. */
+#define ACCENT              gfx_rgb(0x2D, 0x7D, 0xD2)
+#define TEXT_DARK           gfx_rgb(0x1E, 0x1E, 0x1E)
+#define TEXT_GREY           gfx_rgb(0x6D, 0x6D, 0x6D)
+#define TEXT_LIGHT          gfx_rgb(0xFF, 0xFF, 0xFF)
+#define WINDOW_BACKGROUND   gfx_rgb(0xF0, 0xF0, 0xF0)
+
+/* ------------------------------------------------------------- icons -- */
+
+/* A picture from /res in the three sizes the desktop uses. */
+struct icon {
+    char               name[WM_ICON_MAX];
+    struct gfx_surface large;           /* 48: desktop, Start menu user    */
+    struct gfx_surface medium;          /* 32: taskbar, Start menu rows    */
+    struct gfx_surface small;           /* 16: title bars, lists           */
+};
+
+/* The icon called `name` (/res/NAME.bmp), loaded once and kept. Falls
+ * back to the generic program icon; never NULL. */
+const struct icon *icon_get(const char *name);
+
+/* --------------------------------------------------------- programs -- */
+
+/* A program the desktop knows how to start (apps.c). */
+struct app {
+    const char *program;                /* in /bin                         */
+    const char *name;                   /* shown to the user               */
+    const char *description;            /* the Start menu's tooltip        */
+    const char *icon;
+    const char *argument;               /* passed to it, or NULL           */
+    bool        pinned;                 /* on the taskbar even when closed */
+    void      (*internal)(void);        /* desktop's own window, not a program */
+};
+
+extern const struct app apps[];
+extern const int app_count;
+
+/* Start app `index` (with an extra argument, e.g. a file, or NULL).
+ * Shows a message if it can't. */
+void app_launch(int index, const char *argument);
+/* Start any program by name with arguments (the Run box). 0 or error. */
+int  program_launch(const char *command_line);
+/* The app a process belongs to (we started it), or -1. */
+int  app_of_process(int64_t pid);
+/* Collect programs that have finished; report crashes. */
+void apps_reap(void);
+/* Recently started apps, newest first (for the Start menu). */
+int  apps_recent(int *out, int max);
+/* Pictures in /res, for the Start menu's search: name `index`, or NULL
+ * past the end. */
+const char *picture_name(int index);
+
+/* ------------------------------------------------------------ programs connected -- */
+
+struct outgoing {                       /* a message a program couldn't take yet */
+    uint8_t  data[PORT_MESSAGE_MAX];
+    uint32_t size;
+    int      handle;                    /* attached handle, or -1          */
+};
+
+struct client {
+    bool     used;
+    int64_t  pid;
+    int      port;                      /* SEND handle to its event port   */
+    int      windows;
+    struct outgoing backlog[BACKLOG];
+    unsigned backlog_head, backlog_count;
+    uint64_t dropped;                   /* messages it lost (too slow)     */
+};
+
+/* Send a message to a program. Pointer movements are dropped if it is
+ * busy; anything else waits in its backlog. `handle` (or -1) is attached
+ * and then CLOSED here, sent or not. */
+void client_send(struct client *c, const void *message, size_t size, int handle);
+
+/* ------------------------------------------------------------- windows -- */
+
+struct window;
+
+/* For the desktop's own windows (dialogs.c): how to draw and use them. */
+struct window_ops {
+    void (*draw)(struct window *w);             /* into w->shown           */
+    void (*pointer)(struct window *w, const struct input_event *e);  /* local x, y */
+    void (*key)(struct window *w, const struct input_event *e);
+    void (*close)(struct window *w);            /* X clicked: free w->data */
+};
+
+struct window {
+    bool                used;
+    uint32_t            id;
+    struct client      *client;         /* NULL: one of the desktop's own  */
+    const struct window_ops *ops;       /* the desktop's own windows only  */
+    void               *data;
+    char                title[WM_TITLE_MAX];
+    const struct icon  *icon;
+    uint32_t            flags;          /* WM_FLAG_*                       */
+    int                 app;            /* apps[] index, or -1             */
+
+    struct gfx_rect     frame;          /* outer edge, screen coordinates  */
+    struct gfx_rect     restore;        /* frame before maximize or snap   */
+    bool                maximized, snapped, minimized;
+
+    /* What is shown: a buffer of the program's (shared memory). During a
+     * resize, `next` is the new one until the program has drawn it. */
+    struct gfx_surface  shown;
+    void               *shown_memory;
+    uint32_t            shown_serial;
+    struct gfx_surface  next;
+    void               *next_memory;
+    uint32_t            next_serial;
+    uint32_t            serials;        /* the last serial handed out      */
+    bool                drawn;          /* the program presented at least once */
+
+    bool                ack_due;        /* send WM_EV_PRESENTED after compose */
+    uint32_t            ack_serial;
+    uint64_t            close_asked_at; /* 0, or when we sent WM_EV_CLOSE  */
+};
+
+/* All windows, bottom to top (minimized ones too). */
+extern struct window *stack[MAX_WINDOWS];
+extern int stack_count;
+
+struct window *window_find(uint32_t id);
+/* A new window (not yet shown): contents width x height. NULL if full. */
+struct window *window_new(struct client *c, const char *title, int32_t width, int32_t height,
+                          uint32_t flags, const char *icon);
+/* Give it its first buffer (program windows: answers WM_CREATE number
+ * `request`) and show it on top. */
+int  window_show_new(struct window *w, uint32_t request);
+void window_destroy(struct window *w);
+
+/* The contents' rectangle on the screen. */
+struct gfx_rect window_content(const struct window *w);
+/* Everything it may draw, shadow included (for damage). */
+struct gfx_rect window_bounds(const struct window *w);
+void window_damage(const struct window *w);
+
+void window_activate(struct window *w);         /* raise, focus, restore   */
+void window_minimize(struct window *w);
+void window_toggle_maximize(struct window *w);
+void window_ask_close(struct window *w);        /* like clicking X         */
+/* Move/resize to `frame` (outer). Program windows get a new buffer. */
+void window_set_frame(struct window *w, struct gfx_rect frame);
+void window_set_title(struct window *w, const char *title);
+/* The window under (x, y), skipping minimized ones; NULL for none. */
+struct window *window_at(int32_t x, int32_t y);
+/* The active (focused) window, or NULL. */
+struct window *window_active(void);
+/* The program presented: switch buffers if needed; note the damage. */
+void window_presented(struct window *w, uint32_t serial, const struct wm_rect *rects,
+                      uint32_t count);
+
+/* Frame parts under a point (window coordinates relative to the frame). */
+enum frame_part {
+    PART_NONE,
+    PART_CONTENT,
+    PART_TITLE,
+    PART_MINIMIZE, PART_MAXIMIZE, PART_CLOSE,
+    PART_LEFT, PART_RIGHT, PART_TOP, PART_BOTTOM,
+    PART_TOP_LEFT, PART_TOP_RIGHT, PART_BOTTOM_LEFT, PART_BOTTOM_RIGHT,
+};
+enum frame_part window_part_at(const struct window *w, int32_t x, int32_t y);
+void window_draw(struct gfx_surface *s, const struct window *w);
+
+/* Pointer handling for windows (frame dragging, caption buttons,
+ * passing input to the contents). True if it used the event. */
+bool windows_pointer(const struct input_event *e);
+/* The pointer is elsewhere (taskbar, pop-up): drop hover effects. */
+void windows_pointer_away(const struct input_event *e);
+/* The cursor shape over (x, y) (resize arrows on edges). */
+enum wm_cursor windows_cursor(int32_t x, int32_t y);
+/* A drag (move/resize) is in progress. */
+bool windows_dragging(void);
+/* The Aero Snap preview while dragging, or an empty rectangle. */
+struct gfx_rect windows_snap_preview(void);
+/* Send a key to the active window. */
+void windows_key(const struct input_event *e);
+/* Now and then: marks windows that ignored "please close". Returns the
+ * milliseconds until it needs calling again. */
+uint64_t windows_tick(void);
+/* Minimize everything, or bring it all back ("Show desktop"). */
+void windows_show_desktop(void);
+/* Send a pointer event to a window's contents (x, y made local). */
+void window_send_pointer(struct window *w, const struct input_event *e);
+
+/* --------------------------------------------------------- the screen -- */
+
+struct desktop {
+    struct gfx_display display;         /* frame = the back buffer         */
+    int                input;
+    int                port;            /* published as WM_PORT_NAME       */
+    int32_t            width, height;   /* the screen                      */
+    int32_t            work_height;     /* above the taskbar               */
+
+    const struct gfx_font *font;        /* UI text (13 px)                 */
+    const struct gfx_font *font_bold;
+    const struct gfx_font *font_small;  /* 11 px                           */
+    const struct gfx_font *font_large;  /* 20 px                           */
+    const struct gfx_font *font_huge;   /* 28 px                           */
+
+    struct gfx_surface wallpaper;       /* scaled to the screen            */
+
+    int32_t            pointer_x, pointer_y;
+    uint32_t           buttons;
+    uint32_t           modifiers;
+    enum wm_cursor     cursor;
+
+    bool               quit;            /* leave the main loop             */
+    uint64_t           now;             /* uptime at the top of the loop   */
+};
+
+extern struct desktop desktop;
+
+/* Repaint this part of the screen (soon: in the next compose). */
+void damage(struct gfx_rect r);
+void damage_all(void);
+/* Repaint everything damaged and show it. */
+void compose(void);
+/* The screen's background rectangle above the taskbar. */
+struct gfx_rect work_area(void);
+
+/* ------------------------------------------------------- desktop icons -- */
+
+void desktop_icons_draw(struct gfx_surface *s);
+bool desktop_icons_pointer(const struct input_event *e);
+void desktop_icons_leave(void);
+
+/* ------------------------------------------------------------ taskbar -- */
+
+struct gfx_rect taskbar_rect(void);
+void taskbar_draw(struct gfx_surface *s);
+bool taskbar_pointer(const struct input_event *e);
+/* Windows were added, removed, renamed or (de)activated. */
+void taskbar_changed(void);
+/* Once a second or so: the clock. Returns ms until it next needs a tick. */
+uint64_t taskbar_tick(void);
+/* A window presented a new picture (its thumbnail may be showing). */
+void taskbar_window_drawn(const struct window *w);
+
+/* ------------------------------------------------------------ pop-ups -- */
+
+/* At most one pop-up is open: the Start menu, the calendar, the
+ * thumbnails, a pop-up menu, or the Alt+Tab switcher. Clicking outside
+ * closes it. */
+enum popup_kind { POPUP_NONE, POPUP_START, POPUP_CALENDAR, POPUP_THUMBNAILS, POPUP_MENU,
+                  POPUP_SWITCHER };
+struct popup {
+    enum popup_kind kind;
+    struct gfx_rect rect;
+    void (*draw)(struct gfx_surface *s);
+    bool (*pointer)(const struct input_event *e);   /* inside its rect     */
+    bool (*key)(const struct input_event *e);
+    void (*closed)(void);
+};
+extern struct popup popup;
+void popup_open(const struct popup *p);
+void popup_close(void);
+void popup_resize(struct gfx_rect rect);
+
+void start_menu_toggle(void);
+void calendar_toggle(void);
+void thumbnails_show(int group);
+void switcher_key(const struct input_event *e);    /* Alt+Tab */
+
+/* A pop-up menu: items with a label (NULL = separator); `chosen` gets
+ * the item's index. Opens with its corner at (x, y), kept on screen. */
+struct menu_item {
+    const char *label;
+    bool        disabled;
+    bool        bold;
+};
+void menu_open(int32_t x, int32_t y, bool above, const struct menu_item *items, int count,
+               void (*chosen)(int index, void *context), void *context);
+
+/* --------------------------------------------------------- dialogs -- */
+
+/* A message in a small window with an OK button. */
+void message_box(const char *title, const char *text, const char *icon);
+void run_dialog_open(void);
+void about_open(void);
+/* Shut down (POWER_OFF) or restart (POWER_RESTART) now. Like Windows 7,
+ * it doesn't ask first: the kernel saves the disks before power goes. */
+void power_action(unsigned action);
+/* Leave the desktop and go back to the console. */
+void exit_to_console(void);
+
+/* ------------------------------------------------------------- ui.c -- */
+
+/* A rounded rectangle with a vertical gradient. */
+void fill_round_gradient(struct gfx_surface *s, struct gfx_rect r, int32_t radius,
+                         uint32_t top, uint32_t bottom);
+/* Dark glass, like the taskbar: see-through, lighter at the top. */
+void draw_dark_glass(struct gfx_surface *s, struct gfx_rect r, int32_t radius);
+/* The highlight under the mouse on glass (white, faint). */
+void draw_glass_hover(struct gfx_surface *s, struct gfx_rect r, bool pressed);
+/* The light-blue selection of lists and menus. */
+void draw_selection(struct gfx_surface *s, struct gfx_rect r);
+/* A classic push button (Windows 7 style: light gradient, rounded). */
+void draw_button(struct gfx_surface *s, struct gfx_rect r, const char *label, bool hover,
+                 bool pressed, bool is_default);
+/* Text with a soft light halo, readable on glass (title bars). */
+void draw_text_glow(struct gfx_surface *s, const struct gfx_font *font, struct gfx_rect r,
+                    const char *text, enum gfx_align align, uint32_t color);
+/* A drop shadow for pop-ups. */
+void draw_popup_shadow(struct gfx_surface *s, struct gfx_rect r, int32_t radius);
+
+/* A one-line text box. */
+#define TEXT_MAX 128
+struct text_box {
+    char   text[TEXT_MAX];
+    size_t length;                      /* bytes                           */
+    size_t cursor;                      /* byte offset                     */
+};
+void text_box_clear(struct text_box *t);
+/* Edit with a key press. True if the text or cursor changed. */
+bool text_box_key(struct text_box *t, const struct input_event *e);
+/* Draw it in r (white box, border, text, cursor if `focused`). */
+void text_box_draw(struct gfx_surface *s, struct gfx_rect r, const struct text_box *t,
+                   const char *placeholder, bool focused);
+
+/* Case-insensitive "does `text` contain `word`" (ASCII letters only). */
+bool text_contains(const char *text, const char *word);
+
+#endif

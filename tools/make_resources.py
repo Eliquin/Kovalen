@@ -171,6 +171,87 @@ def disk(path):
     finish(img, path)
 
 
+def shapes(path):
+    """Graphics Demo: three overlapping glossy shapes."""
+    img = canvas()
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([s(4), s(20), s(26), s(42)], radius=s(3), fill=(66, 133, 244, 235))
+    d.ellipse([s(18), s(6), s(42), s(30)], fill=(234, 67, 53, 225))
+    d.polygon([(s(30), s(22)), (s(44), s(44)), (s(16), s(44))], fill=(52, 168, 83, 225))
+    gloss = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    ImageDraw.Draw(gloss).ellipse([s(22), s(8), s(36), s(16)], fill=(255, 255, 255, 90))
+    img.alpha_composite(gloss)
+    finish(img, path)
+
+
+def run_box(path):
+    """Run...: a small window with an arrow going in."""
+    img = canvas()
+    shape = Image.new("L", img.size, 0)
+    ImageDraw.Draw(shape).rounded_rectangle([s(6), s(8), s(42), s(40)], radius=s(3), fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (250, 252, 255, 255),
+                                                 (214, 224, 238, 255)), shape))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([s(6), s(8), s(42), s(40)], radius=s(3), outline=(110, 130, 160, 255),
+                        width=SS)
+    d.rectangle([s(7), s(9), s(41), s(14)], fill=(90, 140, 210, 255))
+    d.line([s(12), s(27), s(30), s(27)], fill=(40, 120, 60, 255), width=SS * 3)
+    d.polygon([(s(28), s(20)), (s(37), s(27)), (s(28), s(34))], fill=(40, 120, 60, 255))
+    finish(img, path)
+
+
+def info(path):
+    """About: a blue disc with a white 'i'."""
+    img = canvas()
+    shape = Image.new("L", img.size, 0)
+    ImageDraw.Draw(shape).ellipse([s(5), s(5), s(43), s(43)], fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (110, 170, 245, 255),
+                                                 (30, 90, 190, 255)), shape))
+    d = ImageDraw.Draw(img)
+    d.ellipse([s(5), s(5), s(43), s(43)], outline=(20, 60, 140, 255), width=SS)
+    d.ellipse([s(21), s(12), s(27), s(18)], fill=(255, 255, 255, 255))
+    d.rounded_rectangle([s(21), s(21), s(27), s(36)], radius=s(1), fill=(255, 255, 255, 255))
+    finish(img, path)
+
+
+def user(path):
+    """The Start menu's account picture: a person on a sky background."""
+    img = canvas()
+    shape = Image.new("L", img.size, 0)
+    ImageDraw.Draw(shape).rounded_rectangle([s(1), s(1), s(47), s(47)], radius=s(4), fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (140, 200, 250, 255),
+                                                 (60, 130, 210, 255)), shape))
+    d = ImageDraw.Draw(img)
+    d.ellipse([s(16), s(9), s(32), s(25)], fill=(250, 250, 252, 255))
+    d.pieslice([s(8), s(26), s(40), s(58)], 180, 360, fill=(250, 250, 252, 255))
+    d.rectangle([s(8), s(42), s(40), s(47)], fill=(250, 250, 252, 255))
+    mask = Image.new("L", img.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle([s(1), s(1), s(47), s(47)], radius=s(4), fill=255)
+    out = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    out.paste(img, (0, 0), mask)
+    write_bmp_alpha(out.resize((ICON, ICON), Image.LANCZOS), path)
+
+
+def pictures(path):
+    """Pictures: two photos, one tilted behind the other."""
+    img = canvas()
+    back = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(back)
+    d.rectangle([s(10), s(8), s(40), s(32)], fill=(250, 250, 250, 255), outline=(150, 150, 160, 255),
+                width=SS)
+    d.rectangle([s(13), s(11), s(37), s(29)], fill=(250, 190, 120, 255))
+    back = back.rotate(12, resample=Image.BICUBIC, center=(s(24), s(20)))
+    img.alpha_composite(back)
+    d = ImageDraw.Draw(img)
+    d.rectangle([s(6), s(16), s(38), s(42)], fill=(255, 255, 255, 255), outline=(140, 145, 155, 255),
+                width=SS)
+    d.rectangle([s(9), s(19), s(35), s(39)], fill=(120, 190, 255, 255))
+    d.ellipse([s(26), s(21), s(32), s(27)], fill=(255, 225, 90, 255))
+    d.polygon([(s(9), s(39)), (s(17), s(28)), (s(24), s(35)), (s(28), s(31)), (s(35), s(39))],
+              fill=(60, 160, 90, 255))
+    finish(img, path)
+
+
 def wallpaper(path, w=960, h=540):
     """Soft glowing shapes on a deep blue-violet gradient."""
     img = Image.new("RGB", (w, h))
@@ -212,6 +293,11 @@ def main():
     document(f"{out}/image.bmp", picture_lines)
     application(f"{out}/app.bmp")
     disk(f"{out}/disk.bmp")
+    shapes(f"{out}/shapes.bmp")
+    run_box(f"{out}/run.bmp")
+    info(f"{out}/info.bmp")
+    user(f"{out}/user.bmp")
+    pictures(f"{out}/pictures.bmp")
     wallpaper(f"{out}/wallpaper.bmp")
     print("wrote", out)
 

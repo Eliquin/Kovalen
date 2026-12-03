@@ -1,0 +1,1056 @@
+/*
+ * windows.c - the windows: geometry, stacking order, focus, moving,
+ * resizing, minimizing, maximizing, snapping, closing - and drawing
+ * their glass frames.
+ *
+ * A WINDOW'S PARTS (normal state; maximized windows lose the borders)
+ *
+ *     +--------------------------------------------+  <- frame
+ *     | [ic] Title                    [_][o][  X ] |  TITLE_HEIGHT (30)
+ *     |  +--------------------------------------+  |
+ *     |  |                                      |  |
+ *     |  |          contents (the program's     |  |
+ *     |  |          shared buffer)              |  |
+ *     |  +--------------------------------------+  |
+ *     +--------------------------------------------+  BORDER (8)
+ *
+ * BUFFERS AND RESIZING
+ * The desktop makes each window's buffer (shared memory) at the contents'
+ * size. When the window gets a new size, the desktop makes a NEW buffer
+ * and sends it (WM_EV_RESIZE) with a new serial; it keeps showing the old
+ * buffer until the program presents the new serial - so the user never
+ * sees a half-drawn window. While one resize is waiting for the program,
+ * no other is sent; when the program catches up, the desktop checks
+ * whether the size changed again meanwhile and sends one more. So a slow
+ * program during a fast drag gets a few resizes, not hundreds.
+ */
+#include "desktop.h"
+
+struct window *stack[MAX_WINDOWS];
+int stack_count;
+
+static struct window windows[MAX_WINDOWS];
+static uint32_t next_window_id = 1;
+static struct window *focused;
+static int cascade;                     /* where the next new window goes */
+
+/* What the pointer is doing with the windows. */
+enum drag_kind { DRAG_NONE, DRAG_MOVE, DRAG_RESIZE, DRAG_BUTTON, DRAG_CONTENT };
+static struct {
+    enum drag_kind   kind;
+    struct window   *w;
+    enum frame_part  part;
+    int32_t          start_x, start_y;
+    struct gfx_rect  start_frame;
+    bool             moved;             /* past the "it's a drag" threshold */
+    struct gfx_rect  snap;              /* where the window would snap to   */
+} drag;
+
+/* The caption button under the pointer (for the hover colour). */
+static struct {
+    struct window   *w;
+    enum frame_part  part;
+} hover;
+
+/* The window the pointer was last over (to tell it when it leaves). */
+static struct window *pointer_window;
+
+/* Double-clicks on a title bar. */
+static uint64_t last_title_click;
+static struct window *last_title_window;
+
+/* "Show desktop" remembers what it minimized. */
+static uint32_t shown_before[MAX_WINDOWS];
+static int shown_before_count;
+
+/* ------------------------------------------------------------ geometry -- */
+
+static int32_t top_size(const struct window *w)
+{
+    return w->maximized ? MAX_TITLE_HEIGHT : TITLE_HEIGHT;
+}
+
+static int32_t side_size(const struct window *w)
+{
+    return w->maximized ? 0 : BORDER;
+}
+
+struct gfx_rect window_content(const struct window *w)
+{
+    int32_t side = side_size(w), top = top_size(w);
+    return gfx_rect_make(w->frame.x + side, w->frame.y + top, w->frame.w - 2 * side,
+                         w->frame.h - top - side);
+}
+
+struct gfx_rect window_bounds(const struct window *w)
+{
+    struct gfx_rect r = w->frame;
+    return gfx_rect_make(r.x - SHADOW_BLUR, r.y - SHADOW_BLUR, r.w + 2 * SHADOW_BLUR,
+                         r.h + 2 * SHADOW_BLUR + SHADOW_OFFSET);
+}
+
+void window_damage(const struct window *w)
+{
+    damage(window_bounds(w));
+}
+
+static bool resizable(const struct window *w)
+{
+    return (w->flags & WM_FLAG_RESIZABLE) != 0;
+}
+
+/* Which caption buttons it has: the desktop's dialogs only X; fixed-size
+ * windows _ and X; resizable ones all three. */
+static bool has_minimize(const struct window *w) { return w->ops == NULL; }
+static bool has_maximize(const struct window *w) { return w->ops == NULL && resizable(w); }
+
+static struct gfx_rect button_rect(const struct window *w, enum frame_part part)
+{
+    int32_t right = w->frame.x + w->frame.w - (w->maximized ? 2 : 6);
+    int32_t y = w->frame.y + (w->maximized ? 0 : 1);
+    int32_t h = w->maximized ? 19 : 20;
+    struct gfx_rect close = gfx_rect_make(right - 43, y, 43, h);
+    if (part == PART_CLOSE)
+        return close;
+    struct gfx_rect max = gfx_rect_make(close.x - 26, y, 27, h);
+    if (part == PART_MAXIMIZE)
+        return has_maximize(w) ? max : gfx_rect_make(0, 0, 0, 0);
+    if (part == PART_MINIMIZE) {
+        if (!has_minimize(w))
+            return gfx_rect_make(0, 0, 0, 0);
+        int32_t x = has_maximize(w) ? max.x - 26 : close.x - 26;
+        return gfx_rect_make(x, y, 27, h);
+    }
+    return gfx_rect_make(0, 0, 0, 0);
+}
+
+/* The frame for contents of width x height at (x, y) (outer top-left). */
+static struct gfx_rect frame_around(const struct window *w, int32_t x, int32_t y,
+                                    int32_t width, int32_t height)
+{
+    int32_t side = side_size(w), top = top_size(w);
+    return gfx_rect_make(x, y, width + 2 * side, height + top + side);
+}
+
+enum frame_part window_part_at(const struct window *w, int32_t x, int32_t y)
+{
+    if (!gfx_rect_contains(w->frame, x, y))
+        return PART_NONE;
+    static const enum frame_part buttons[] = { PART_CLOSE, PART_MAXIMIZE, PART_MINIMIZE };
+    for (int i = 0; i < 3; i++)
+        if (gfx_rect_contains(button_rect(w, buttons[i]), x, y))
+            return buttons[i];
+    if (resizable(w) && !w->maximized) {
+        const int32_t corner = 16, edge_top = 5;
+        int32_t left = x - w->frame.x, right = w->frame.x + w->frame.w - 1 - x;
+        int32_t top = y - w->frame.y, bottom = w->frame.y + w->frame.h - 1 - y;
+        bool l = left < BORDER, r = right < BORDER, t = top < edge_top, b = bottom < BORDER;
+        bool near_l = left < corner, near_r = right < corner;
+        bool near_t = top < corner, near_b = bottom < corner;
+        if ((t && near_l) || (l && near_t)) return PART_TOP_LEFT;
+        if ((t && near_r) || (r && near_t)) return PART_TOP_RIGHT;
+        if ((b && near_l) || (l && near_b)) return PART_BOTTOM_LEFT;
+        if ((b && near_r) || (r && near_b)) return PART_BOTTOM_RIGHT;
+        if (l) return PART_LEFT;
+        if (r) return PART_RIGHT;
+        if (t) return PART_TOP;
+        if (b) return PART_BOTTOM;
+    }
+    if (gfx_rect_contains(window_content(w), x, y))
+        return PART_CONTENT;
+    return PART_TITLE;
+}
+
+struct window *window_at(int32_t x, int32_t y)
+{
+    for (int i = stack_count - 1; i >= 0; i--)
+        if (!stack[i]->minimized && gfx_rect_contains(stack[i]->frame, x, y))
+            return stack[i];
+    return NULL;
+}
+
+struct window *window_find(uint32_t id)
+{
+    for (int i = 0; i < MAX_WINDOWS; i++)
+        if (windows[i].used && windows[i].id == id)
+            return &windows[i];
+    return NULL;
+}
+
+struct window *window_active(void)
+{
+    return focused != NULL && !focused->minimized ? focused : NULL;
+}
+
+/* ------------------------------------------------------- talking to it -- */
+
+static void send_state(struct window *w, uint32_t type, bool on)
+{
+    if (w->client == NULL)
+        return;
+    struct wm_ev_state m = { { type, w->id }, on ? 1u : 0u, 0 };
+    client_send(w->client, &m, sizeof m, -1);
+}
+
+void window_send_pointer(struct window *w, const struct input_event *e)
+{
+    struct gfx_rect c = window_content(w);
+    struct input_event local = *e;
+    local.x -= c.x;
+    local.y -= c.y;
+    if (w->client == NULL) {
+        if (w->ops != NULL && w->ops->pointer != NULL)
+            w->ops->pointer(w, &local);
+        return;
+    }
+    struct wm_ev_input m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_EV_INPUT;
+    m.header.window = w->id;
+    m.event = local;
+    client_send(w->client, &m, sizeof m, -1);
+}
+
+void windows_key(const struct input_event *e)
+{
+    struct window *w = window_active();
+    if (w == NULL)
+        return;
+    if (w->client == NULL) {
+        if (w->ops != NULL && w->ops->key != NULL)
+            w->ops->key(w, e);
+        return;
+    }
+    struct wm_ev_input m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_EV_INPUT;
+    m.header.window = w->id;
+    m.event = *e;
+    client_send(w->client, &m, sizeof m, -1);
+}
+
+/* --------------------------------------------------------------- buffers -- */
+
+/* A new buffer for a program window: shared memory we map too. Filled
+ * with the window colour so the window looks right before the program
+ * draws. Returns the handle to send, or a negative error. */
+static int make_buffer(int32_t width, int32_t height, struct gfx_surface *out, void **memory)
+{
+    size_t bytes = (size_t)width * (size_t)height * 4;
+    int handle = shm_create(bytes);
+    if (handle < 0)
+        return handle;
+    int err;
+    void *address = shm_map(handle, MAP_READ | MAP_WRITE, &err);
+    if (address == NULL) {
+        handle_close(handle);
+        return err;
+    }
+    gfx_surface_init(out, (uint32_t *)address, width, height, width);
+    gfx_clear(out, WINDOW_BACKGROUND);
+    *memory = address;
+    return handle;
+}
+
+/* Give the program a buffer of the contents' current size, if it doesn't
+ * have one (and none is on its way). */
+static void request_buffer(struct window *w)
+{
+    if (w->client == NULL || w->next_memory != NULL)
+        return;
+    struct gfx_rect c = window_content(w);
+    if (c.w == w->shown.width && c.h == w->shown.height)
+        return;
+    int handle = make_buffer(c.w, c.h, &w->next, &w->next_memory);
+    if (handle < 0)
+        return;                 /* out of memory: keep the old size; try on the next change */
+    w->next_serial = ++w->serials;
+    struct wm_ev_resize m = { { WM_EV_RESIZE, w->id }, w->next_serial, c.w, c.h,
+                              (uint32_t)c.w };
+    client_send(w->client, &m, sizeof m, handle);
+}
+
+void window_presented(struct window *w, uint32_t serial, const struct wm_rect *rects,
+                      uint32_t count)
+{
+    struct gfx_rect c = window_content(w);
+    if (w->next_memory != NULL && serial == w->next_serial) {
+        /* The program drew its new buffer: show it from now on. */
+        memory_unmap(w->shown_memory);
+        w->shown = w->next;
+        w->shown_memory = w->next_memory;
+        w->shown_serial = w->next_serial;
+        w->next_memory = NULL;
+        w->drawn = true;
+        damage(c);
+        request_buffer(w);      /* the size may have changed again since */
+    } else if (serial == w->shown_serial) {
+        w->drawn = true;
+        if (count == 0) {
+            damage(c);
+        } else {
+            for (uint32_t i = 0; i < count && i < WM_PRESENT_RECTS; i++) {
+                struct gfx_rect r = gfx_rect_make(rects[i].x, rects[i].y, rects[i].w,
+                                                  rects[i].h);
+                r = gfx_rect_intersect(r, gfx_surface_rect(&w->shown));
+                r.x += c.x;
+                r.y += c.y;
+                damage(gfx_rect_intersect(r, c));
+            }
+        }
+    }
+    /* Older serials: drawn in a buffer we no longer show. Nothing to do,
+     * but the program still gets its confirmation. */
+    w->ack_due = true;          /* sent after the next compose (main.c) */
+    w->ack_serial = serial;
+}
+
+/* ------------------------------------------------------- creating -- */
+
+/* Clean up text from a program: no control characters in a title. */
+static void copy_title(char *dst, const char *src)
+{
+    size_t i = 0;
+    for (; i + 1 < WM_TITLE_MAX && src[i] != '\0'; i++)
+        dst[i] = (uint8_t)src[i] < 0x20 ? ' ' : src[i];
+    dst[i] = '\0';
+}
+
+struct window *window_new(struct client *c, const char *title, int32_t width, int32_t height,
+                          uint32_t flags, const char *icon)
+{
+    if (stack_count >= MAX_WINDOWS)
+        return NULL;
+    struct window *w = NULL;
+    for (int i = 0; i < MAX_WINDOWS && w == NULL; i++)
+        if (!windows[i].used)
+            w = &windows[i];
+    if (w == NULL)
+        return NULL;
+    memset(w, 0, sizeof *w);
+    w->used = true;
+    w->id = next_window_id++;
+    if (next_window_id == 0)
+        next_window_id = 1;
+    w->client = c;
+    if (c != NULL)
+        c->windows++;                   /* window_destroy takes it back */
+    w->flags = flags & WM_FLAG_RESIZABLE;
+    w->app = c != NULL ? app_of_process(c->pid) : -1;
+    copy_title(w->title, title);
+    /* The program's icon if it named one; else its catalog icon. */
+    if (icon != NULL && icon[0] != '\0')
+        w->icon = icon_get(icon);
+    else
+        w->icon = icon_get(w->app >= 0 ? apps[w->app].icon : "app");
+
+    /* Never bigger than the screen allows. */
+    int32_t max_w = desktop.width - 2 * BORDER;
+    int32_t max_h = desktop.work_height - TITLE_HEIGHT - BORDER;
+    if (width > max_w) width = max_w;
+    if (height > max_h) height = max_h;
+    if (width < WM_WINDOW_MIN_SIDE) width = WM_WINDOW_MIN_SIDE;
+    if (height < WM_WINDOW_MIN_SIDE) height = WM_WINDOW_MIN_SIDE;
+
+    /* Where: dialogs in the middle; others cascade from the top left. */
+    struct gfx_rect f = frame_around(w, 0, 0, width, height);
+    if (c == NULL) {
+        f.x = (desktop.width - f.w) / 2;
+        f.y = (desktop.work_height - f.h) / 3;
+    } else {
+        f.x = 60 + cascade * 28;
+        f.y = 30 + cascade * 28;
+        if (f.x + f.w > desktop.width || f.y + f.h > desktop.work_height) {
+            cascade = 0;
+            f.x = (desktop.width - f.w) / 2;
+            f.y = (desktop.work_height - f.h) / 2;
+        } else {
+            cascade = (cascade + 1) % 8;
+        }
+    }
+    if (f.x < 0) f.x = 0;
+    if (f.y < 0) f.y = 0;
+    w->frame = f;
+    w->restore = f;
+    return w;
+}
+
+int window_show_new(struct window *w, uint32_t request)
+{
+    if (w->client != NULL) {
+        /* Its first buffer, sent with the answer to WM_CREATE. */
+        struct gfx_rect c = window_content(w);
+        int handle = make_buffer(c.w, c.h, &w->shown, &w->shown_memory);
+        if (handle < 0)
+            return handle;
+        w->shown_serial = ++w->serials;
+        struct wm_ev_created m = { { WM_EV_CREATED, w->id }, request, c.w, c.h,
+                                   w->shown_serial, (uint32_t)c.w };
+        client_send(w->client, &m, sizeof m, handle);
+    }
+    stack[stack_count++] = w;
+    window_activate(w);
+    window_damage(w);
+    taskbar_changed();
+    return 0;
+}
+
+void window_destroy(struct window *w)
+{
+    if (w == NULL || !w->used)
+        return;
+    window_damage(w);
+    int at = -1;
+    for (int i = 0; i < stack_count; i++)
+        if (stack[i] == w)
+            at = i;
+    if (at >= 0) {
+        for (int i = at; i + 1 < stack_count; i++)
+            stack[i] = stack[i + 1];
+        stack_count--;
+    }
+    if (w->client == NULL) {
+        gfx_surface_free(&w->shown);
+    } else {
+        memory_unmap(w->shown_memory);
+        if (w->next_memory != NULL)
+            memory_unmap(w->next_memory);
+        w->client->windows--;
+    }
+    if (drag.w == w) {
+        if (!gfx_rect_empty(drag.snap))
+            damage(drag.snap);
+        memset(&drag, 0, sizeof drag);
+    }
+    if (hover.w == w)
+        hover.w = NULL;
+    if (pointer_window == w)
+        pointer_window = NULL;
+    if (last_title_window == w)
+        last_title_window = NULL;
+    bool was_focused = focused == w;
+    if (was_focused)
+        focused = NULL;
+    memset(w, 0, sizeof *w);
+    /* Focus goes to the top window that is still showing. */
+    if (was_focused)
+        for (int i = stack_count - 1; i >= 0; i--)
+            if (!stack[i]->minimized) {
+                window_activate(stack[i]);
+                break;
+            }
+    taskbar_changed();
+}
+
+/* ---------------------------------------------------------- states -- */
+
+static void set_focus(struct window *w)
+{
+    if (focused == w)
+        return;
+    if (focused != NULL) {
+        send_state(focused, WM_EV_FOCUS, false);
+        window_damage(focused);
+    }
+    focused = w;
+    if (w != NULL) {
+        send_state(w, WM_EV_FOCUS, true);
+        window_damage(w);
+    }
+}
+
+void window_activate(struct window *w)
+{
+    if (w->minimized) {
+        w->minimized = false;
+        send_state(w, WM_EV_VISIBLE, true);
+        window_damage(w);
+    }
+    /* To the top of the stack. */
+    int at = -1;
+    for (int i = 0; i < stack_count; i++)
+        if (stack[i] == w)
+            at = i;
+    if (at >= 0 && at != stack_count - 1) {
+        for (int i = at; i + 1 < stack_count; i++)
+            stack[i] = stack[i + 1];
+        stack[stack_count - 1] = w;
+        window_damage(w);
+    }
+    set_focus(w);
+    taskbar_changed();
+}
+
+void window_minimize(struct window *w)
+{
+    if (w->minimized || !has_minimize(w))
+        return;
+    window_damage(w);
+    w->minimized = true;
+    send_state(w, WM_EV_VISIBLE, false);
+    if (focused == w) {
+        struct window *next = NULL;
+        for (int i = stack_count - 1; i >= 0 && next == NULL; i--)
+            if (!stack[i]->minimized)
+                next = stack[i];
+        set_focus(next);
+    }
+    taskbar_changed();
+}
+
+void window_set_frame(struct window *w, struct gfx_rect frame)
+{
+    if (frame.x == w->frame.x && frame.y == w->frame.y && frame.w == w->frame.w &&
+        frame.h == w->frame.h)
+        return;
+    window_damage(w);
+    w->frame = frame;
+    window_damage(w);
+    request_buffer(w);
+}
+
+void window_toggle_maximize(struct window *w)
+{
+    if (!has_maximize(w))
+        return;
+    if (w->maximized) {
+        w->maximized = false;
+        window_set_frame(w, w->restore);
+    } else {
+        if (!w->snapped)
+            w->restore = w->frame;
+        w->snapped = false;
+        w->maximized = true;
+        window_set_frame(w, work_area());
+    }
+    window_damage(w);           /* the decorations changed even if the size didn't */
+    window_activate(w);
+}
+
+/* Aero Snap: fill the left or right half of the screen. */
+static void snap_to(struct window *w, struct gfx_rect area)
+{
+    if (!w->maximized && !w->snapped)
+        w->restore = drag.start_frame;
+    w->maximized = false;
+    w->snapped = true;
+    window_set_frame(w, area);
+}
+
+void window_ask_close(struct window *w)
+{
+    if (w->client == NULL) {
+        if (w->ops != NULL && w->ops->close != NULL)
+            w->ops->close(w);
+        else
+            window_destroy(w);
+        return;
+    }
+    /* Asked before and it didn't listen: end it. Our own child: stop the
+     * process (its windows go when it disconnects). Someone else's: we
+     * can't stop it, but we can stop showing its windows. */
+    if (w->close_asked_at != 0 && desktop.now - w->close_asked_at >= CLOSE_GRACE_MS) {
+        if (kill(w->client->pid) != 0)
+            window_destroy(w);
+        return;
+    }
+    if (w->close_asked_at == 0)
+        w->close_asked_at = desktop.now;
+    struct wm_header m = { WM_EV_CLOSE, w->id };
+    client_send(w->client, &m, sizeof m, -1);
+}
+
+void window_set_title(struct window *w, const char *title)
+{
+    copy_title(w->title, title);
+    damage(gfx_rect_make(w->frame.x, w->frame.y, w->frame.w, top_size(w)));
+    taskbar_changed();
+}
+
+void windows_show_desktop(void)
+{
+    bool any_shown = false;
+    for (int i = 0; i < stack_count; i++)
+        if (!stack[i]->minimized && has_minimize(stack[i]))
+            any_shown = true;
+    if (any_shown) {
+        shown_before_count = 0;
+        for (int i = 0; i < stack_count; i++)
+            if (!stack[i]->minimized && has_minimize(stack[i])) {
+                shown_before[shown_before_count++] = stack[i]->id;
+                window_minimize(stack[i]);
+            }
+    } else {
+        for (int i = 0; i < shown_before_count; i++) {
+            struct window *w = window_find(shown_before[i]);
+            if (w != NULL)
+                window_activate(w);
+        }
+        shown_before_count = 0;
+    }
+}
+
+/* Called now and then (main loop): windows that ignored "please close"
+ * get "(Not Responding)" in their title. */
+uint64_t windows_tick(void)
+{
+    uint64_t next = UINT64_MAX;
+    for (int i = 0; i < stack_count; i++) {
+        struct window *w = stack[i];
+        if (w->close_asked_at == 0)
+            continue;
+        uint64_t age = desktop.now - w->close_asked_at;
+        if (age >= CLOSE_GRACE_MS) {
+            window_damage(w);
+        } else if (CLOSE_GRACE_MS - age < next) {
+            next = CLOSE_GRACE_MS - age;
+        }
+    }
+    return next;
+}
+
+/* -------------------------------------------------------------- drawing -- */
+
+static void draw_caption_glyph(struct gfx_surface *s, struct gfx_rect r, enum frame_part part,
+                               bool maximized)
+{
+    float cx = (float)r.x + (float)r.w / 2.0f, cy = (float)r.y + (float)r.h / 2.0f;
+    uint32_t dark = gfx_rgba(0, 0, 0, 0xC0), white = gfx_rgb(255, 255, 255);
+    if (part == PART_CLOSE) {
+        float d = 4.0f;
+        gfx_draw_line_smooth(s, cx - d, cy - d, cx + d, cy + d, 4.2f, dark);
+        gfx_draw_line_smooth(s, cx - d, cy + d, cx + d, cy - d, 4.2f, dark);
+        gfx_draw_line_smooth(s, cx - d, cy - d, cx + d, cy + d, 2.2f, white);
+        gfx_draw_line_smooth(s, cx - d, cy + d, cx + d, cy - d, 2.2f, white);
+        return;
+    }
+    int32_t x = (int32_t)cx, y = (int32_t)cy;
+    if (part == PART_MINIMIZE) {
+        struct gfx_rect bar = gfx_rect_make(x - 5, y + 2, 10, 3);
+        gfx_fill_rect(s, gfx_rect_make(bar.x - 1, bar.y - 1, bar.w + 2, bar.h + 2), dark);
+        gfx_fill_rect(s, bar, white);
+        return;
+    }
+    if (!maximized) {
+        struct gfx_rect box = gfx_rect_make(x - 5, y - 4, 11, 9);
+        /* Maximize: one box with a thick top (its title bar), outlined
+         * in dark so it shows on light and dark glass alike. */
+        gfx_draw_rect(s, gfx_rect_make(box.x - 1, box.y - 1, box.w + 2, box.h + 2), 1, dark);
+        gfx_draw_rect(s, box, 1, white);
+        gfx_draw_rect(s, gfx_rect_make(box.x + 1, box.y + 1, box.w - 2, 2), 1, white);
+    } else {
+        /* Restore: two overlapping boxes. */
+        struct gfx_rect back = gfx_rect_make(x - 2, y - 6, 9, 7);
+        struct gfx_rect front = gfx_rect_make(x - 6, y - 2, 9, 7);
+        gfx_draw_rect(s, gfx_rect_make(back.x - 1, back.y - 1, back.w + 2, back.h + 2), 1, dark);
+        gfx_draw_rect(s, back, 1, white);
+        gfx_fill_rect(s, gfx_rect_make(front.x - 1, front.y - 1, front.w + 2, front.h + 2), dark);
+        gfx_fill_rect(s, gfx_rect_inset(front, -1), gfx_rgba(0x7E, 0xA6, 0xD6, 0xFF));
+        gfx_draw_rect(s, front, 1, white);
+        gfx_draw_hline(s, front.x, front.y + 1, front.w, white);
+    }
+}
+
+static void draw_caption_button(struct gfx_surface *s, const struct window *w,
+                                enum frame_part part, bool active)
+{
+    struct gfx_rect r = button_rect(w, part);
+    if (gfx_rect_empty(r))
+        return;
+    bool hot = hover.w == w && hover.part == part;
+    bool pressed = drag.kind == DRAG_BUTTON && drag.w == w && drag.part == part && hot;
+    uint32_t top, bottom;
+    if (part == PART_CLOSE && (active || hot)) {
+        top = pressed ? gfx_rgb(0xB0, 0x40, 0x30) : hot ? gfx_rgb(0xF4, 0xA8, 0x98)
+                                                        : gfx_rgb(0xE3, 0x9C, 0x8D);
+        bottom = pressed ? gfx_rgb(0x88, 0x18, 0x08) : hot ? gfx_rgb(0xE0, 0x3C, 0x1E)
+                                                           : gfx_rgb(0xC1, 0x41, 0x28);
+    } else if (pressed) {
+        top = gfx_rgba(0x60, 0x90, 0xC0, 0xF0);
+        bottom = gfx_rgba(0x20, 0x50, 0x80, 0xF0);
+    } else if (hot) {
+        top = gfx_rgba(0xC8, 0xE8, 0xFF, 0xF0);
+        bottom = gfx_rgba(0x48, 0x98, 0xD8, 0xF0);
+    } else {
+        top = gfx_rgba(255, 255, 255, active ? 0x70 : 0x50);
+        bottom = gfx_rgba(0xA0, 0xB8, 0xD0, active ? 0x60 : 0x40);
+    }
+    fill_round_gradient(s, r, 3, top, bottom);
+    gfx_draw_round_rect(s, gfx_rect_inset(r, -1), 2, 1, gfx_rgba(255, 255, 255, 0x70));
+    gfx_draw_round_rect(s, r, 3, 1, gfx_rgba(0x10, 0x20, 0x40, active ? 0xB0 : 0x70));
+    draw_caption_glyph(s, r, part, w->maximized);
+}
+
+void window_draw(struct gfx_surface *s, const struct window *w)
+{
+    if (w->minimized)
+        return;
+    if (gfx_rect_empty(gfx_rect_intersect(window_bounds(w), s->clip)))
+        return;                         /* nothing of it in this repaint */
+    bool active = w == window_active();
+    struct gfx_rect f = w->frame;
+    int32_t radius = w->maximized ? 0 : FRAME_RADIUS;
+    struct gfx_rect content = window_content(w);
+
+    /* 1. The shadow. */
+    if (!w->maximized) {
+        struct gfx_rect sh = f;
+        sh.y += SHADOW_OFFSET;
+        gfx_draw_shadow(s, sh, radius, SHADOW_BLUR, gfx_rgba(0, 0, 0, active ? 0x90 : 0x58));
+    }
+
+    /* 2. The glass frame (only where the contents don't cover it). */
+    struct gfx_rect saved = s->clip;
+    uint32_t top = active ? gfx_rgba(0xB4, 0xD0, 0xEE, 0xE4) : gfx_rgba(0xD2, 0xDE, 0xEB, 0xD0);
+    uint32_t bottom = active ? gfx_rgba(0x86, 0xAC, 0xD8, 0xE4) : gfx_rgba(0xB8, 0xC8, 0xDA, 0xD0);
+    /* Four strips around the contents: top, left, right, bottom. */
+    struct gfx_rect strips[4] = {
+        gfx_rect_make(f.x, f.y, f.w, content.y - f.y),
+        gfx_rect_make(f.x, content.y, content.x - f.x, content.h),
+        gfx_rect_make(content.x + content.w, content.y, f.x + f.w - content.x - content.w,
+                      content.h),
+        gfx_rect_make(f.x, content.y + content.h, f.w, f.y + f.h - content.y - content.h),
+    };
+    for (int i = 0; i < 4; i++) {
+        struct gfx_rect clip = gfx_rect_intersect(saved, strips[i]);
+        if (gfx_rect_empty(clip))
+            continue;
+        gfx_set_clip(s, clip);
+        fill_round_gradient(s, f, radius, top, bottom);
+        /* The gloss: a soft white sheen over the top of the title bar. */
+        fill_round_gradient(s, gfx_rect_make(f.x, f.y, f.w, top_size(w) / 2 + 2), radius,
+                            gfx_rgba(255, 255, 255, active ? 0x70 : 0x50),
+                            gfx_rgba(255, 255, 255, 0x08));
+    }
+    gfx_set_clip(s, saved);
+    gfx_draw_round_rect(s, gfx_rect_inset(f, -1), radius > 0 ? radius - 1 : 0, 1,
+                        gfx_rgba(255, 255, 255, active ? 0x90 : 0x70));
+    gfx_draw_round_rect(s, f, radius, 1, gfx_rgba(0x10, 0x20, 0x40, active ? 0xC0 : 0x80));
+
+    /* 3. Icon and title. */
+    int32_t title_h = top_size(w);
+    int32_t x = f.x + (w->maximized ? 6 : 10);
+    if (w->icon != NULL) {
+        int32_t iy = f.y + (title_h - 16) / 2 + (w->maximized ? 0 : 1);
+        gfx_blend(s, x, iy, &w->icon->small, gfx_surface_rect(&w->icon->small), 255);
+        x += 22;
+    }
+    int32_t buttons_left = f.x + f.w;
+    static const enum frame_part parts[] = { PART_MINIMIZE, PART_MAXIMIZE, PART_CLOSE };
+    for (int i = 0; i < 3; i++) {
+        struct gfx_rect b = button_rect(w, parts[i]);
+        if (!gfx_rect_empty(b) && b.x < buttons_left)
+            buttons_left = b.x;
+    }
+    char title[WM_TITLE_MAX + 20];
+    bool hung = w->close_asked_at != 0 && desktop.now - w->close_asked_at >= CLOSE_GRACE_MS;
+    snprintf(title, sizeof title, "%s%s", w->title, hung ? " (Not Responding)" : "");
+    struct gfx_rect text = gfx_rect_make(x, f.y + (w->maximized ? 0 : 1), buttons_left - 8 - x,
+                                         title_h - 1);
+    if (text.w > 0)
+        draw_text_glow(s, desktop.font, text, title, GFX_ALIGN_LEFT,
+                       active ? TEXT_DARK : gfx_rgb(0x50, 0x58, 0x64));
+
+    /* 4. Caption buttons. */
+    for (int i = 0; i < 3; i++)
+        draw_caption_button(s, w, parts[i], active);
+
+    /* 5. The contents, inside a thin line. */
+    if (!w->maximized)
+        gfx_draw_rect(s, gfx_rect_make(content.x - 1, content.y - 1, content.w + 2,
+                                       content.h + 2), 1, gfx_rgba(0x30, 0x40, 0x58, 0x90));
+    struct gfx_rect shown = gfx_rect_make(content.x, content.y, w->shown.width, w->shown.height);
+    shown = gfx_rect_intersect(shown, content);
+    if (w->shown.pixels != NULL && !gfx_rect_empty(shown))
+        gfx_blit(s, shown.x, shown.y, &w->shown,
+                 gfx_rect_make(0, 0, shown.w, shown.h));
+    /* During a resize the old buffer may be smaller than the window. */
+    if (shown.w < content.w)
+        gfx_fill_rect(s, gfx_rect_make(content.x + shown.w, content.y, content.w - shown.w,
+                                       content.h), WINDOW_BACKGROUND);
+    if (shown.h < content.h)
+        gfx_fill_rect(s, gfx_rect_make(content.x, content.y + shown.h, shown.w,
+                                       content.h - shown.h), WINDOW_BACKGROUND);
+}
+
+/* ----------------------------------------------------------- the pointer -- */
+
+static enum wm_cursor cursor_for(enum frame_part part)
+{
+    switch (part) {
+    case PART_LEFT: case PART_RIGHT:               return WM_CURSOR_RESIZE_LR;
+    case PART_TOP: case PART_BOTTOM:               return WM_CURSOR_RESIZE_UD;
+    case PART_TOP_LEFT: case PART_BOTTOM_RIGHT:    return WM_CURSOR_RESIZE_NWSE;
+    case PART_TOP_RIGHT: case PART_BOTTOM_LEFT:    return WM_CURSOR_RESIZE_NESW;
+    default:                                       return WM_CURSOR_ARROW;
+    }
+}
+
+enum wm_cursor windows_cursor(int32_t x, int32_t y)
+{
+    if (drag.kind == DRAG_RESIZE)
+        return cursor_for(drag.part);
+    if (drag.kind != DRAG_NONE)
+        return WM_CURSOR_ARROW;
+    struct window *w = window_at(x, y);
+    return w != NULL ? cursor_for(window_part_at(w, x, y)) : WM_CURSOR_ARROW;
+}
+
+bool windows_dragging(void)
+{
+    return drag.kind != DRAG_NONE;
+}
+
+struct gfx_rect windows_snap_preview(void)
+{
+    return drag.kind == DRAG_MOVE ? drag.snap : gfx_rect_make(0, 0, 0, 0);
+}
+
+static void set_hover(struct window *w, enum frame_part part)
+{
+    if (part != PART_MINIMIZE && part != PART_MAXIMIZE && part != PART_CLOSE)
+        w = NULL;
+    if (w == hover.w && (w == NULL || part == hover.part))
+        return;
+    if (hover.w != NULL)
+        damage(button_rect(hover.w, hover.part));
+    hover.w = w;
+    hover.part = part;
+    if (w != NULL)
+        damage(button_rect(w, part));
+}
+
+/* The frame a resize drag gives, from the frame at the start and how far
+ * the pointer moved. Never smaller than a minimum, never off the top. */
+static struct gfx_rect resized(enum frame_part part, struct gfx_rect f, int32_t dx, int32_t dy)
+{
+    const int32_t min_w = WM_WINDOW_MIN_SIDE + 2 * BORDER + 100;
+    const int32_t min_h = WM_WINDOW_MIN_SIDE + TITLE_HEIGHT + BORDER;
+    int32_t left = f.x, top = f.y, right = f.x + f.w, bottom = f.y + f.h;
+    if (part == PART_LEFT || part == PART_TOP_LEFT || part == PART_BOTTOM_LEFT)
+        left = right - min_w < left + dx ? right - min_w : left + dx;
+    if (part == PART_RIGHT || part == PART_TOP_RIGHT || part == PART_BOTTOM_RIGHT)
+        right = left + min_w > right + dx ? left + min_w : right + dx;
+    if (part == PART_TOP || part == PART_TOP_LEFT || part == PART_TOP_RIGHT) {
+        top = bottom - min_h < top + dy ? bottom - min_h : top + dy;
+        if (top < 0)
+            top = 0;
+    }
+    if (part == PART_BOTTOM || part == PART_BOTTOM_LEFT || part == PART_BOTTOM_RIGHT)
+        bottom = top + min_h > bottom + dy ? top + min_h : bottom + dy;
+    /* Not bigger than the contents may be. */
+    if (right - left > WM_WINDOW_MAX_SIDE)
+        right = left + WM_WINDOW_MAX_SIDE;
+    if (bottom - top > WM_WINDOW_MAX_SIDE)
+        bottom = top + WM_WINDOW_MAX_SIDE;
+    return gfx_rect_make(left, top, right - left, bottom - top);
+}
+
+/* Where a window dragged to the pointer's position would snap. */
+static struct gfx_rect snap_target(const struct window *w, int32_t x, int32_t y)
+{
+    struct gfx_rect none = gfx_rect_make(0, 0, 0, 0);
+    if (!has_maximize(w))
+        return none;
+    struct gfx_rect area = work_area();
+    if (y <= SNAP_EDGE)
+        return area;
+    if (x <= SNAP_EDGE)
+        return gfx_rect_make(0, 0, area.w / 2, area.h);
+    if (x >= desktop.width - 1 - SNAP_EDGE)
+        return gfx_rect_make(area.w - area.w / 2, 0, area.w / 2, area.h);
+    return none;
+}
+
+static void window_menu_chosen(int index, void *context)
+{
+    struct window *w = window_find((uint32_t)(uintptr_t)context);
+    if (w == NULL)
+        return;
+    switch (index) {
+    case 0: if (w->maximized) window_toggle_maximize(w); break;
+    case 1: window_minimize(w); break;
+    case 2: if (!w->maximized) window_toggle_maximize(w); break;
+    case 4: window_ask_close(w); break;
+    }
+}
+
+/* Right-click on a title bar: the window menu. */
+static void open_window_menu(struct window *w, int32_t x, int32_t y)
+{
+    struct menu_item items[] = {
+        { "Restore", !w->maximized || !has_maximize(w), false },
+        { "Minimize", !has_minimize(w), false },
+        { "Maximize", w->maximized || !has_maximize(w), false },
+        { NULL, false, false },
+        { "Close            Alt+F4", false, true },
+    };
+    menu_open(x, y, false, items, 5, window_menu_chosen, (void *)(uintptr_t)w->id);
+}
+
+/* Tell the window the pointer was last over that it has left (it gets
+ * a pointer event at a position outside itself, so it can drop hover
+ * highlights). */
+static void track_pointer_window(struct window *now, const struct input_event *e)
+{
+    if (pointer_window != NULL && pointer_window != now && drag.kind == DRAG_NONE)
+        window_send_pointer(pointer_window, e);
+    pointer_window = now;
+}
+
+/* The pointer went somewhere windows don't get it (the taskbar, a
+ * pop-up): drop caption-button highlights and tell the window under it
+ * before that it has left. */
+void windows_pointer_away(const struct input_event *e)
+{
+    if (drag.kind != DRAG_NONE)
+        return;
+    set_hover(NULL, PART_NONE);
+    track_pointer_window(NULL, e);
+}
+
+bool windows_pointer(const struct input_event *e)
+{
+    int32_t x = e->x, y = e->y;
+    bool left_down = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
+    bool left_up = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
+
+    /* A drag in progress gets everything until the button goes up. */
+    switch (drag.kind) {
+    case DRAG_CONTENT:
+        window_send_pointer(drag.w, e);
+        if (e->buttons == 0)
+            drag.kind = DRAG_NONE;
+        return true;
+    case DRAG_BUTTON:
+        set_hover(window_part_at(drag.w, x, y) == drag.part ? drag.w : NULL, drag.part);
+        if (left_up) {
+            struct window *w = drag.w;
+            enum frame_part part = drag.part;
+            bool over = window_part_at(w, x, y) == part;
+            drag.kind = DRAG_NONE;
+            damage(button_rect(w, part));
+            if (over) {
+                if (part == PART_CLOSE) window_ask_close(w);
+                else if (part == PART_MINIMIZE) window_minimize(w);
+                else if (part == PART_MAXIMIZE) window_toggle_maximize(w);
+            }
+        }
+        return true;
+    case DRAG_MOVE: {
+        struct window *w = drag.w;
+        int32_t dx = x - drag.start_x, dy = y - drag.start_y;
+        if (!drag.moved && dx * dx + dy * dy < 16 && !left_up)
+            return true;                /* not a drag yet: just a click */
+        drag.moved = true;
+        if (left_up) {
+            if (!gfx_rect_empty(drag.snap)) {
+                damage(drag.snap);
+                if (drag.snap.w == desktop.width && drag.snap.h == desktop.work_height) {
+                    if (!w->snapped)
+                        w->restore = drag.start_frame;
+                    w->snapped = true;      /* the restore size is kept */
+                    window_toggle_maximize(w);
+                } else {
+                    snap_to(w, drag.snap);
+                }
+            }
+            memset(&drag, 0, sizeof drag);
+            return true;
+        }
+        if (w->maximized || w->snapped) {
+            /* Pulling a maximized or snapped window off: back to its
+             * normal size, keeping the pointer at the same spot of the
+             * title bar (in proportion). */
+            struct gfx_rect r = w->restore;
+            int32_t from_left = (x - w->frame.x) * r.w / (w->frame.w > 0 ? w->frame.w : 1);
+            w->maximized = false;
+            w->snapped = false;
+            drag.start_frame = gfx_rect_make(x - from_left, y - 12, r.w, r.h);
+            drag.start_x = x;
+            drag.start_y = y;
+            dx = dy = 0;
+            window_damage(w);
+        }
+        struct gfx_rect f = drag.start_frame;
+        f.x += dx;
+        f.y += dy;
+        /* Keep the title bar reachable. */
+        if (f.y < 0) f.y = 0;
+        if (f.y > desktop.work_height - 24) f.y = desktop.work_height - 24;
+        if (f.x + f.w < 80) f.x = 80 - f.w;
+        if (f.x > desktop.width - 80) f.x = desktop.width - 80;
+        window_set_frame(w, f);
+        struct gfx_rect snap = snap_target(w, x, y);
+        if (snap.x != drag.snap.x || snap.y != drag.snap.y || snap.w != drag.snap.w ||
+            snap.h != drag.snap.h) {
+            damage(drag.snap);
+            drag.snap = snap;
+            damage(drag.snap);
+        }
+        return true;
+    }
+    case DRAG_RESIZE:
+        window_set_frame(drag.w, resized(drag.part, drag.start_frame, x - drag.start_x,
+                                         y - drag.start_y));
+        if (left_up)
+            memset(&drag, 0, sizeof drag);
+        return true;
+    case DRAG_NONE:
+        break;
+    }
+
+    struct window *w = window_at(x, y);
+    enum frame_part part = w != NULL ? window_part_at(w, x, y) : PART_NONE;
+    set_hover(w, part);
+    track_pointer_window(part == PART_CONTENT ? w : NULL, e);
+    if (w == NULL)
+        return false;
+
+    bool any_down = (e->changed & e->buttons) != 0;
+    if (any_down)
+        window_activate(w);
+    if (part == PART_CONTENT) {
+        window_send_pointer(w, e);
+        if (any_down) {
+            drag.kind = DRAG_CONTENT;
+            drag.w = w;
+        }
+        return true;
+    }
+    if ((e->changed & BUTTON_RIGHT) && !(e->buttons & BUTTON_RIGHT) && part == PART_TITLE) {
+        open_window_menu(w, x, y);
+        return true;
+    }
+    if (!left_down)
+        return true;
+
+    drag.w = w;
+    drag.part = part;
+    drag.start_x = x;
+    drag.start_y = y;
+    drag.start_frame = w->frame;
+    drag.moved = false;
+    drag.snap = gfx_rect_make(0, 0, 0, 0);
+    switch (part) {
+    case PART_MINIMIZE: case PART_MAXIMIZE: case PART_CLOSE:
+        drag.kind = DRAG_BUTTON;
+        damage(button_rect(w, part));
+        break;
+    case PART_TITLE:
+        if (last_title_window == w && desktop.now - last_title_click < 450 && has_maximize(w)) {
+            last_title_window = NULL;
+            drag.kind = DRAG_NONE;
+            window_toggle_maximize(w);
+        } else {
+            last_title_window = w;
+            last_title_click = desktop.now;
+            drag.kind = DRAG_MOVE;
+        }
+        break;
+    default:
+        drag.kind = DRAG_RESIZE;
+        break;
+    }
+    return true;
+}

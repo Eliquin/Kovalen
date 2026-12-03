@@ -92,9 +92,17 @@ USER_CRT0        := build/user/lib/crt0.asm.o
 USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/lib/*.c)) \
                     build/user/lib/string.o build/user/lib/format.o \
                     build/user/lib/line_edit.o build/user/lib/key_names.o \
-                    $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c))
+                    build/user/lib/time.o \
+                    $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c)) \
+                    $(patsubst user/%.c,build/user/%.o,$(wildcard user/wm/*.c))
 USER_LIB         := build/user/liblearnos.a
-PROGRAMS     := $(sort $(basename $(notdir $(wildcard user/programs/*.c))))
+# A program is either one file (user/programs/hello.c) or, when it is big,
+# a folder of files (user/programs/desktop/*.c) linked together.
+SINGLE_PROGRAMS := $(basename $(notdir $(wildcard user/programs/*.c)))
+FOLDER_PROGRAMS := $(patsubst user/programs/%/,%,$(sort $(dir $(wildcard user/programs/*/*.c))))
+PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS))
+FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
+                            $(wildcard user/programs/*/*.c))
 # Pictures for the graphical programs (icons, wallpaper), shown as /res.
 # Made by tools/make_resources.py; the BMP files are committed.
 RESOURCES    := $(sort $(wildcard res/*.bmp))
@@ -145,6 +153,11 @@ build/user/lib/%.o: src/lib/%.c GNUmakefile
 	@echo "  CC   $< (user)"
 	@gcc $(USER_CFLAGS) -c $< -o $@
 
+build/user/wm/%.o: user/wm/%.c GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $< (user)"
+	@gcc $(USER_CFLAGS) -c $< -o $@
+
 build/user/gfx/%.o: user/gfx/%.c GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $< (user)"
@@ -169,6 +182,16 @@ build/user/bin/%: build/user/programs/%.o $(USER_CRT0) $(USER_LIB) user/user.ld
 	@mkdir -p $(dir $@)
 	@echo "  LD   $@"
 	@ld $(USER_LDFLAGS) $(USER_CRT0) $< $(USER_LIB) -o $@
+
+# A folder program: every .c file in its folder, linked together.
+define folder_program
+build/user/bin/$(1): $(patsubst user/programs/%.c,build/user/programs/%.o,\
+                       $(wildcard user/programs/$(1)/*.c)) $(USER_CRT0) $(USER_LIB) user/user.ld
+	@mkdir -p $$(dir $$@)
+	@echo "  LD   $$@"
+	@ld $(USER_LDFLAGS) $(USER_CRT0) $$(filter build/user/programs/%.o,$$^) $(USER_LIB) -o $$@
+endef
+$(foreach program,$(FOLDER_PROGRAMS),$(eval $(call folder_program,$(program))))
 
 # The Limine configuration with one "module_path" line per program and per
 # resource, so the bootloader loads them all (see src/proc/programs.h).
@@ -250,4 +273,5 @@ distclean: clean
 
 # Header dependencies written by gcc -MMD (ignored if they don't exist yet).
 -include $(OBJECTS:.o=.d) $(USER_LIB_OBJECTS:.o=.d) \
-         $(patsubst %,build/user/programs/%.d,$(PROGRAMS))
+         $(patsubst %,build/user/programs/%.d,$(SINGLE_PROGRAMS)) \
+         $(FOLDER_PROGRAM_OBJECTS:.o=.d)

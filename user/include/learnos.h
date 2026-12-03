@@ -84,6 +84,9 @@ static inline int64_t spawn(const char *program, const char *const *argv, size_t
 { return syscall3(SYS_SPAWN, program, argv, argc); }
 static inline int64_t wait_child(int64_t pid, int *exit_code)
 { return syscall2(SYS_WAIT, pid, exit_code); }
+/* The same, but don't wait: -EAGAIN if the child is still running. */
+static inline int64_t wait_child_no_hang(int64_t pid, int *exit_code)
+{ return syscall3(SYS_WAIT, pid, exit_code, WAIT_NO_HANG); }
 static inline int kill(int64_t pid)
 { return (int)syscall1(SYS_KILL, pid); }
 static inline void yield(void)
@@ -208,6 +211,20 @@ static inline int display_info(struct display_info *info)
 static inline int display_present(int handle, const struct display_frame *frame,
                                   const struct display_rect *rects, size_t count)
 { return (int)syscall4(SYS_DISPLAY_PRESENT, handle, frame, rects, count); }
+
+/* ---------------------------------------------------------------------------
+ * Waiting for several things at once, and power
+ * ------------------------------------------------------------------------- */
+/* Wait until at least one of `items` is ready (struct handle_wait in
+ * abi/syscall.h), or `timeout_ms` passes (0: just look; TIMEOUT_FOREVER).
+ * Returns how many entries have a non-zero `ready`, 0 on timeout. */
+static inline long handle_wait(struct handle_wait *items, size_t count, uint64_t timeout_ms)
+{ return syscall3(SYS_HANDLE_WAIT, items, count, timeout_ms); }
+/* Stop every program, save all data and switch off (POWER_OFF) or
+ * restart (POWER_RESTART). Only the foreground program may. On success
+ * this program is stopped too, a moment later. */
+static inline int power(unsigned action)
+{ return (int)syscall1(SYS_POWER, action); }
 
 /* ---------------------------------------------------------------------------
  * Output and input (stdio.c)

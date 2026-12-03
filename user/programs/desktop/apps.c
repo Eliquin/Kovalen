@@ -1,0 +1,329 @@
+/*
+ * apps.c - the programs the desktop can start, their icons, and the
+ * children it started.
+ *
+ * THE CATALOG
+ * Only graphical programs belong in the Start menu: a text program
+ * started from the desktop would write to the console, which is hidden
+ * behind it. So the catalog lists them explicitly, with a friendly name
+ * and an icon. Some entries are the desktop's own windows (Run, About).
+ *
+ * CHILDREN
+ * Every program we start is our child: we must collect its exit code
+ * (or it stays a "zombie"). We look with WAIT_NO_HANG - never waiting -
+ * whenever a program disconnects, and once a second. A program that
+ * CRASHED gets a "has stopped working" message, like Windows; one that
+ * ended with an error before ever opening a window gets its error code
+ * shown, since its error message went to the hidden console.
+ */
+#include "desktop.h"
+#include "abi/exceptions.h"
+
+const struct app apps[] = {
+    { "imgview", "Image Viewer", "Look at pictures: zoom, move around, see the next one",
+      "image", NULL, true, NULL },
+    { "gfxdemo", "Graphics Demo", "Shapes, text and animation drawn by the gfx library",
+      "shapes", NULL, true, NULL },
+    { "imgview", "Pictures", "The pictures that came with LearnOS (/res)",
+      "pictures", "/res", false, NULL },
+    { NULL, "Run...", "Start a program by typing its name", "run", NULL, false,
+      run_dialog_open },
+    { NULL, "About LearnOS", "Version, memory and screen", "info", NULL, false, about_open },
+};
+const int app_count = (int)(sizeof apps / sizeof apps[0]);
+
+/* ------------------------------------------------------------- icons -- */
+
+#define MAX_ICONS 32
+
+static struct icon icons[MAX_ICONS];
+static int icon_count;
+
+/*
+ * Shrink src into dst (any sizes, dst smaller) by averaging: each new
+ * pixel is the mean of a 4x4 grid of samples over the source pixels it
+ * covers. Plain bilinear scaling only looks at 4 source pixels, so
+ * shrinking 48 -> 16 would skip most of them and look ragged. Pixels are
+ * premultiplied, so averaging them directly is correct, transparency
+ * included.
+ */
+static void shrink(struct gfx_surface *dst, const struct gfx_surface *src)
+{
+    for (int32_t y = 0; y < dst->height; y++) {
+        for (int32_t x = 0; x < dst->width; x++) {
+            uint32_t sum[4] = { 0, 0, 0, 0 };
+            for (int sy = 0; sy < 4; sy++) {
+                for (int sx = 0; sx < 4; sx++) {
+                    int32_t px = (int32_t)(((int64_t)x * 4 + sx) * src->width / (dst->width * 4));
+                    int32_t py = (int32_t)(((int64_t)y * 4 + sy) * src->height / (dst->height * 4));
+                    uint32_t p = src->pixels[py * src->stride + px];
+                    for (int c = 0; c < 4; c++)
+                        sum[c] += (p >> (c * 8)) & 0xFF;
+                }
+            }
+            uint32_t out = 0;
+            for (int c = 0; c < 4; c++)
+                out |= ((sum[c] + 8) / 16) << (c * 8);
+            dst->pixels[y * dst->stride + x] = out;
+        }
+    }
+}
+
+static bool valid_icon_name(const char *name)
+{
+    size_t n = 0;
+    for (; name[n] != '\0'; n++) {
+        char c = name[n];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return false;
+    }
+    return n > 0 && n < 32;
+}
+
+/* Load /res/NAME.bmp into the three sizes. */
+static bool load_icon(struct icon *icon, const char *name)
+{
+    char path[64];
+    snprintf(path, sizeof path, "/res/%s.bmp", name);
+    struct gfx_surface image;
+    if (gfx_image_load(path, &image, NULL) < 0)
+        return false;
+    bool ok = image.width >= 16 && image.height >= 16 && image.width <= 256 &&
+              image.height <= 256 &&
+              gfx_surface_alloc(&icon->large, 48, 48) == 0 &&
+              gfx_surface_alloc(&icon->medium, 32, 32) == 0 &&
+              gfx_surface_alloc(&icon->small, 16, 16) == 0;
+    if (ok) {
+        if (image.width == 48 && image.height == 48)
+            gfx_blit(&icon->large, 0, 0, &image, gfx_surface_rect(&image));
+        else
+            gfx_blit_scaled(&icon->large, gfx_surface_rect(&icon->large), &image,
+                            gfx_surface_rect(&image), GFX_SCALE_SMOOTH);
+        shrink(&icon->medium, &icon->large);
+        shrink(&icon->small, &icon->large);
+        strlcpy(icon->name, name, sizeof icon->name);
+    } else {
+        gfx_surface_free(&icon->large);
+        gfx_surface_free(&icon->medium);
+        gfx_surface_free(&icon->small);
+    }
+    gfx_surface_free(&image);
+    return ok;
+}
+
+/* If even the generic icon is missing, a plain grey square stands in. */
+static const struct icon *fallback_icon(void)
+{
+    static struct icon plain;
+    static uint32_t large[48 * 48], medium[32 * 32], small[16 * 16];
+    if (plain.large.pixels == NULL) {
+        gfx_surface_init(&plain.large, large, 48, 48, 48);
+        gfx_surface_init(&plain.medium, medium, 32, 32, 32);
+        gfx_surface_init(&plain.small, small, 16, 16, 16);
+        gfx_fill_round_rect(&plain.large, gfx_rect_make(6, 6, 36, 36), 5, gfx_rgb(120, 130, 150));
+        gfx_fill_round_rect(&plain.medium, gfx_rect_make(4, 4, 24, 24), 4, gfx_rgb(120, 130, 150));
+        gfx_fill_round_rect(&plain.small, gfx_rect_make(2, 2, 12, 12), 2, gfx_rgb(120, 130, 150));
+    }
+    return &plain;
+}
+
+const struct icon *icon_get(const char *name)
+{
+    if (name == NULL || !valid_icon_name(name))
+        name = "app";
+    for (int i = 0; i < icon_count; i++)
+        if (strcmp(icons[i].name, name) == 0)
+            return &icons[i];
+    if (icon_count < MAX_ICONS && load_icon(&icons[icon_count], name))
+        return &icons[icon_count++];
+    /* Missing or broken: use the generic one (and remember that, so we
+     * don't try to load the file again and again). */
+    const struct icon *generic = strcmp(name, "app") == 0 ? fallback_icon() : icon_get("app");
+    if (icon_count < MAX_ICONS) {
+        icons[icon_count] = *generic;   /* shares the pictures: never freed */
+        strlcpy(icons[icon_count].name, name, sizeof icons[icon_count].name);
+        return &icons[icon_count++];
+    }
+    return generic;
+}
+
+/* ---------------------------------------------------------- children -- */
+
+struct child {
+    bool     used;
+    int64_t  pid;
+    int      app;                       /* apps[] index, or -1 (Run box)   */
+    char     name[40];                  /* for messages                    */
+};
+
+static struct child children[MAX_CHILDREN];
+static int recent[6];
+static int recent_count;
+
+static void remember_recent(int app)
+{
+    int keep = 0;
+    int list[6];
+    list[keep++] = app;
+    for (int i = 0; i < recent_count && keep < 6; i++)
+        if (recent[i] != app)
+            list[keep++] = recent[i];
+    memcpy(recent, list, sizeof list);
+    recent_count = keep;
+}
+
+int apps_recent(int *out, int max)
+{
+    int n = recent_count < max ? recent_count : max;
+    for (int i = 0; i < n; i++)
+        out[i] = recent[i];
+    return n;
+}
+
+static struct child *free_child(void)
+{
+    for (int i = 0; i < MAX_CHILDREN; i++)
+        if (!children[i].used)
+            return &children[i];
+    return NULL;
+}
+
+/* Start a program; remember it. 0 or a negative error. */
+static int start(const char *program, const char *const *argv, size_t argc, int app,
+                 const char *name)
+{
+    struct child *slot = free_child();
+    if (slot == NULL)
+        return -EAGAIN;
+    int64_t pid = spawn(program, argv, argc);
+    if (pid < 0)
+        return (int)pid;
+    slot->used = true;
+    slot->pid = pid;
+    slot->app = app;
+    strlcpy(slot->name, name, sizeof slot->name);
+    return 0;
+}
+
+void app_launch(int index, const char *argument)
+{
+    if (index < 0 || index >= app_count)
+        return;
+    const struct app *a = &apps[index];
+    remember_recent(index);
+    if (a->internal != NULL) {
+        a->internal();
+        return;
+    }
+    const char *argv[2] = { a->program, argument != NULL ? argument : a->argument };
+    int err = start(a->program, argv, argv[1] != NULL ? 2 : 1, index, a->name);
+    if (err < 0) {
+        char text[160];
+        snprintf(text, sizeof text, "%s couldn't be started: %s.%s", a->name, error_name(err),
+                 err == -EAGAIN ? " Close some programs first." : "");
+        message_box(a->name, text, "info");
+    }
+}
+
+int program_launch(const char *command_line)
+{
+    /* Split "imgview /res/user.bmp" into words (no quoting: LearnOS file
+     * names in /res have no spaces). */
+    char copy[TEXT_MAX];
+    strlcpy(copy, command_line, sizeof copy);
+    const char *argv[8];
+    size_t argc = 0;
+    char *p = copy;
+    while (*p != '\0' && argc < 8) {
+        while (*p == ' ')
+            *p++ = '\0';
+        if (*p == '\0')
+            break;
+        argv[argc++] = p;
+        while (*p != '\0' && *p != ' ')
+            p++;
+    }
+    if (argc == 0)
+        return -EINVAL;
+    /* If it is one of ours, it gets its icon and name. */
+    int app = -1;
+    for (int i = 0; i < app_count; i++)
+        if (apps[i].program != NULL && strcmp(apps[i].program, argv[0]) == 0) {
+            app = i;
+            break;
+        }
+    return start(argv[0], argv, argc, app, argv[0]);
+}
+
+int app_of_process(int64_t pid)
+{
+    for (int i = 0; i < MAX_CHILDREN; i++)
+        if (children[i].used && children[i].pid == pid)
+            return children[i].app;
+    return -1;
+}
+
+/* Does process `pid` have a window now? */
+static bool has_window(int64_t pid)
+{
+    for (int i = 0; i < stack_count; i++)
+        if (stack[i]->client != NULL && stack[i]->client->pid == pid)
+            return true;
+    return false;
+}
+
+void apps_reap(void)
+{
+    for (int i = 0; i < MAX_CHILDREN; i++) {
+        struct child *c = &children[i];
+        if (!c->used)
+            continue;
+        int code = 0;
+        int64_t got = wait_child_no_hang(c->pid, &code);
+        if (got == -EAGAIN)
+            continue;                   /* still running */
+        c->used = false;
+        if (got < 0)
+            continue;                   /* -ECHILD: not ours any more */
+        char text[200];
+        if (EXIT_IS_CRASH(code)) {
+            snprintf(text, sizeof text,
+                     "%s has stopped working.\n\nIt crashed (%s). Its windows were closed; "
+                     "the rest of the system is fine.",
+                     c->name, exception_name_of((uint64_t)EXIT_CRASH_VECTOR(code)));
+            message_box(c->name, text, "info");
+        } else if (code > 0 && !has_window(c->pid)) {
+            snprintf(text, sizeof text, "%s ended with error code %d.", c->name, code);
+            message_box(c->name, text, "info");
+        }
+    }
+}
+
+/* ---------------------------------------------------------- pictures -- */
+
+#define MAX_PICTURES 32
+static char pictures[MAX_PICTURES][FILE_NAME_MAX];
+static int picture_count = -1;          /* -1: not looked yet */
+
+static void find_pictures(void)
+{
+    picture_count = 0;
+    int dir = file_open("/res", FILE_READ | FILE_DIRECTORY);
+    if (dir < 0)
+        return;
+    struct file_entry entry;
+    while (picture_count < MAX_PICTURES && dir_read(dir, &entry) == 1) {
+        size_t n = strlen(entry.name);
+        if (n > 4 && (strcmp(entry.name + n - 4, ".bmp") == 0 ||
+                      strcmp(entry.name + n - 4, ".BMP") == 0))
+            strlcpy(pictures[picture_count++], entry.name, FILE_NAME_MAX);
+    }
+    handle_close(dir);
+}
+
+const char *picture_name(int index)
+{
+    if (picture_count < 0)
+        find_pictures();
+    return index >= 0 && index < picture_count ? pictures[index] : NULL;
+}

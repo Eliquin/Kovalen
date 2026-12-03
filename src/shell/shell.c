@@ -275,6 +275,7 @@ static const struct command commands[] = {
     { "ps",       cmd_ps,       "list the running threads and programs" },
     { "programs", cmd_programs, "list the programs you can run" },
     { "run",      cmd_run,      "run a program: 'run hello', 'run spin &' (Ctrl+C stops it)" },
+    { "desktop",  cmd_desktop,  "start the graphical desktop (restarted if it crashes)" },
     { "jobs",     cmd_jobs,     "list programs running in the background" },
     { "kill",     cmd_kill,     "stop a program by its process id, e.g. 'kill 3'" },
     { "sleep",    cmd_sleep,    "sleep for some seconds, e.g. 'sleep 5'" },

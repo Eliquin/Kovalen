@@ -87,6 +87,10 @@ void input_release(struct input_client *client);
 long input_read(struct input_client *client, struct input_event *out, size_t max,
                 uint64_t deadline, bool interruptible);
 
+/* For SYS_HANDLE_WAIT: HANDLE_READABLE if events are waiting,
+ * HANDLE_HUNG_UP if the client no longer has the input. */
+uint32_t input_poll(struct input_client *client);
+
 /* Take the input away from whoever grabbed it (Ctrl+Alt+Backspace does
  * this, so a stuck program can't keep the keyboard). True if there was
  * a grab. */

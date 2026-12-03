@@ -218,6 +218,15 @@ int process_spawn(const char *program, const char *const *argv, size_t argc,
 int process_spawn_in(const char *program, const char *const *argv, size_t argc,
                      struct process *parent, const char *cwd, struct process **out)
 {
+    return process_spawn_flags(program, argv, argc, parent, cwd, 0, out);
+}
+
+int process_spawn_flags(const char *program, const char *const *argv, size_t argc,
+                        struct process *parent, const char *cwd, unsigned flags_in,
+                        struct process **out)
+{
+    if ((flags_in & ~SPAWN_FOREGROUND) != 0)
+        return -EINVAL;
     /* "hello" means /bin/hello (the boot modules); anything with a '/'
      * must be a full path, e.g. /disk/tools/hello. */
     char path[FILE_PATH_MAX];
@@ -270,11 +279,22 @@ int process_spawn_in(const char *program, const char *const *argv, size_t argc,
     if (parent != NULL)
         list_push_back(&parent->children, &p->sibling_node);
     list_push_back(&all_processes, &p->all_node);
+    /* SPAWN_FOREGROUND: it is the foreground BEFORE its first instruction.
+     * Setting it after the spawn would be a race: a program that opens
+     * the screen at once (the desktop) could ask before it was allowed,
+     * and be refused. */
+    int64_t old_foreground = foreground_pid;
+    if (flags_in & SPAWN_FOREGROUND) {
+        foreground_pid = p->pid;
+        wait_queue_wake_all(&foreground_waiters);
+    }
     spin_unlock(&process_lock);         /* interrupts remain off */
 
     struct thread *t = thread_create_for_process(name, process_thread_main, p, p);
     if (t == NULL) {
         spin_lock(&process_lock);
+        if (flags_in & SPAWN_FOREGROUND)
+            foreground_pid = old_foreground;
         list_remove(&p->sibling_node);
         list_remove(&p->all_node);
         spin_unlock_irqrestore(&process_lock, flags);

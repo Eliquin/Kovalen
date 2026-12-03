@@ -40,7 +40,7 @@ enum syscall_number {
     SYS_TIME          = 5,  /* (int64_t *unix_seconds)                     -> 0 */
     SYS_GETPID        = 6,  /* ()                                          -> process id */
     SYS_SPAWN         = 7,  /* (const char *program, const char *const *argv, size_t argc) -> child pid */
-    SYS_WAIT          = 8,  /* (int64_t pid, int *exit_code)               -> pid (waits for the child to exit) */
+    SYS_WAIT          = 8,  /* (int64_t pid, int *exit_code, unsigned flags) -> pid (waits for the child to exit; WAIT_NO_HANG: -EAGAIN if it hasn't) */
     SYS_KILL          = 9,  /* (int64_t pid)                               -> 0 (own children only) */
     SYS_YIELD         = 10, /* ()                                          -> 0 */
     SYS_MEMORY_MAP    = 11, /* (size_t bytes)                              -> address of new zeroed read/write memory */
@@ -86,6 +86,14 @@ enum syscall_number {
     SYS_DISPLAY_OPEN    = 40, /* (unsigned flags = 0, struct display_info *out) -> handle (WRITE); -EBUSY if taken */
     SYS_DISPLAY_INFO    = 41, /* (struct display_info *out)                -> 0; -ENODEV without a screen */
     SYS_DISPLAY_PRESENT = 42, /* (int handle, const struct display_frame *frame, const struct display_rect *rects, size_t count) -> 0 (count 0 = all) */
+    /* Wait for the FIRST of several things: a message on a port, an input
+     * event, the other end of a port going away... (struct handle_wait
+     * below). A server like the desktop uses it to listen to the keyboard
+     * and to all its programs at once. */
+    SYS_HANDLE_WAIT     = 43, /* (struct handle_wait *items, size_t count, uint64_t timeout_ms) -> ready items (0 = timeout) */
+    /* Switch the computer off or restart it, after stopping every program
+     * and writing all data to the disks. Only the foreground program. */
+    SYS_POWER           = 44, /* (unsigned action = POWER_*)               -> 0 (then everything stops) */
     SYS_COUNT
 };
 
@@ -113,6 +121,38 @@ struct port_message_info {
     int32_t  handle;        /* attached handle, now in YOUR table, or NO_HANDLE */
     uint32_t size;          /* bytes of data                                  */
 };
+
+/*
+ * SYS_HANDLE_WAIT: one entry per handle to watch. Fill in `handle` and
+ * `wanted`; the kernel fills in `ready` (which of the wanted things are
+ * true now). HANDLE_HUNG_UP and HANDLE_INVALID are always reported, even
+ * when not asked for: they mean waiting on that handle is pointless.
+ *
+ *   port, receive handle   READABLE = a message is waiting
+ *                          HUNG_UP  = (never: you are the receiver)
+ *   port, send handle      HUNG_UP  = its receiver is gone (closed/exited)
+ *   input                  READABLE = events are waiting
+ *                          HUNG_UP  = taken back (Ctrl+Alt+Backspace)
+ *   display                HUNG_UP  = taken back (Ctrl+Alt+Backspace)
+ *   anything else          never ready (only INVALID if not a handle)
+ */
+struct handle_wait {
+    int32_t  handle;
+    uint32_t wanted;        /* HANDLE_READABLE, or 0 just to watch for hang-ups */
+    uint32_t ready;         /* out */
+    uint32_t reserved;      /* must be 0 */
+};
+#define HANDLE_READABLE     (1u << 0)
+#define HANDLE_HUNG_UP      (1u << 1)
+#define HANDLE_INVALID      (1u << 2)   /* not an open handle */
+#define HANDLE_WAIT_MAX     128         /* entries per call */
+
+/* SYS_POWER actions. */
+#define POWER_OFF           1
+#define POWER_RESTART       2
+
+/* SYS_WAIT flags. */
+#define WAIT_NO_HANG        (1u << 0)   /* don't wait: -EAGAIN if still running */
 
 /* Limits. */
 #define SPAWN_MAX_ARGS        32

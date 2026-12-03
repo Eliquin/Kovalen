@@ -21,6 +21,7 @@
 #include "abi/exceptions.h"
 #include "drivers/screen.h"
 #include "input/input.h"
+#include "fs/vfs.h"
 #include "test/ktest.h"
 
 /* Start a program (from the kernel) and wait for its exit code. Returns
@@ -250,10 +251,23 @@ KTEST(user_memory_and_malloc_work)
 static struct process *spawn_foreground(const char *const *argv, size_t argc)
 {
     struct process *p;
-    if (process_spawn(argv[0], argv, argc, NULL, &p) < 0)
+    if (process_spawn_flags(argv[0], argv, argc, NULL, "/", SPAWN_FOREGROUND, &p) < 0)
         return NULL;
-    process_set_foreground(process_pid(p));
     return p;
+}
+
+KTEST(spawn_can_make_the_foreground_before_the_program_runs)
+{
+    static const char *const argv[] = { "spin", "sleep" };
+    struct process *p;
+    KCHECK_EQ(process_spawn_flags("spin", argv, 2, NULL, "/", 0x80, &p), -EINVAL);
+    KCHECK_EQ(process_spawn_flags("spin", argv, 2, NULL, "/", SPAWN_FOREGROUND, &p), 0);
+    KCHECK(process_in_foreground(p));
+    process_kill(p);
+    int code;
+    KCHECK_EQ(process_wait(p, &code, false, timer_deadline_ms(2000)), 0);
+    process_set_foreground(0);
+    process_release(p);
 }
 
 KTEST(graphics_library_and_display_calls_work)
@@ -302,6 +316,80 @@ KTEST(ctrl_alt_backspace_takes_the_screen_back)
     input_reset_state();
     KCHECK_EQ(code, 0);                 /* it was told: -EPIPE */
     KCHECK(!screen_console_detached());
+}
+
+/*
+ * The desktop (user/programs/desktop) with real programs: `wmtest` checks
+ * the window protocol, including a child that breaks every rule; then
+ * waits for a key in its window, which we press here as the keyboard
+ * driver would. Then `wmtest gone` waits while we KILL the desktop: the
+ * program must be told (WM_EVENT_GONE), and the console must come back.
+ */
+static bool ready_file_exists(void)
+{
+    struct file_info info;
+    return vfs_stat("/tmp/wmtest.ready", &info) == 0;
+}
+
+/* Wait for p to finish, at most ms milliseconds; its exit code, or -1. */
+static int finish(struct process *p, uint64_t ms)
+{
+    int code = -1;
+    if (process_wait(p, &code, false, timer_deadline_ms(ms)) != 0) {
+        process_kill(p);
+        process_wait(p, &code, false, WAIT_FOREVER);
+        code = -1;
+    }
+    process_release(p);
+    return code;
+}
+
+KTEST(desktop_serves_windows_and_survives_bad_programs)
+{
+    if (screen_width() == 0)
+        return;                         /* no screen on this machine */
+    vfs_unlink("/tmp/wmtest.ready");
+    input_reset_state();
+    static const char *const desktop_argv[] = { "desktop" };
+    struct process *desktop = spawn_foreground(desktop_argv, 1);
+    KCHECK(desktop != NULL);
+    if (desktop == NULL)
+        return;
+
+    /* 1. The protocol, and a key reaching the right window. */
+    static const char *const test_argv[] = { "wmtest" };
+    struct process *test;
+    KCHECK_EQ(process_spawn("wmtest", test_argv, 1, NULL, &test), 0);
+    int code = -1;
+    if (test != NULL) {
+        for (int i = 0; i < 600 && process_wait(test, &code, false, timer_ticks()) != 0; i++) {
+            if (ready_file_exists()) {
+                input_report_key(KEY_W, true);
+                input_report_key(KEY_W, false);
+            }
+            thread_sleep_ms(50);
+        }
+        code = finish(test, 1000);
+    }
+    KCHECK_EQ(code, 0);
+
+    /* 2. The desktop dies: its programs are told, the console returns. */
+    vfs_unlink("/tmp/wmtest.ready");
+    static const char *const gone_argv[] = { "wmtest", "gone" };
+    KCHECK_EQ(process_spawn("wmtest", gone_argv, 2, NULL, &test), 0);
+    for (int i = 0; i < 600 && !ready_file_exists(); i++)
+        thread_sleep_ms(50);
+    KCHECK(ready_file_exists());
+    KCHECK_EQ(process_kill(desktop), 0);
+    int desktop_code = -1;
+    KCHECK_EQ(process_wait(desktop, &desktop_code, false, timer_deadline_ms(5000)), 0);
+    KCHECK_EQ(desktop_code, EXIT_KILLED);
+    process_set_foreground(0);
+    process_release(desktop);
+    KCHECK_EQ(finish(test, 10000), 0);
+    KCHECK(!screen_console_detached());
+    vfs_unlink("/tmp/wmtest.ready");
+    input_reset_state();
 }
 
 KTEST(two_processes_talk_through_ports_and_shared_memory)

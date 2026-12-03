@@ -100,9 +100,24 @@ static void test_processes(void)
     const char *spin_argv[] = { "spin", "sleep" };
     pid = spawn("spin", spin_argv, 2);
     EXPECT(pid > 0, 1);
+    /* Not finished: WAIT_NO_HANG says so instead of waiting. */
+    EXPECT(wait_child_no_hang(pid, &code), -EAGAIN);
+    EXPECT(syscall3(SYS_WAIT, pid, &code, 0x80), -EINVAL);    /* unknown flag */
     EXPECT(kill(pid), 0);
     EXPECT(wait_child(pid, &code), pid);
     EXPECT(code, EXIT_KILLED);
+
+    /* WAIT_NO_HANG collects a child that has finished. */
+    pid = spawn("args", child_argv, 3);
+    EXPECT(pid > 0, 1);
+    int64_t got = -EAGAIN;
+    for (int i = 0; i < 500 && got == -EAGAIN; i++) {
+        got = wait_child_no_hang(pid, &code);
+        if (got == -EAGAIN)
+            sleep_ms(2);
+    }
+    EXPECT(got, pid);
+    EXPECT(code, 3);
 }
 
 static void test_handles(void)
@@ -173,14 +188,14 @@ static void test_handles(void)
     EXPECT(handle_close(other), 0);
 
     /* The handle table has a limit too. */
-    int handles[70];
+    int handles[140];
     int opened = 0;
-    for (; opened < 70; opened++) {
+    for (; opened < 140; opened++) {
         handles[opened] = port_create();
         if (handles[opened] < 0)
             break;
     }
-    EXPECT(opened < 70 && handles[opened] == -EMFILE, 1);
+    EXPECT(opened < 140 && handles[opened] == -EMFILE, 1);
     for (int i = 0; i < opened; i++)
         EXPECT(handle_close(handles[i]), 0);
 }
@@ -238,6 +253,76 @@ static void test_shared_memory(void)
     EXPECT(handle_close(shm), 0);
 }
 
+/* SYS_HANDLE_WAIT: bad arguments, then what it reports for ports. */
+static void test_handle_wait(void)
+{
+    struct handle_wait w[2];
+    memset(w, 0, sizeof w);
+    EXPECT(handle_wait(w, 0, 0), -EINVAL);
+    EXPECT(handle_wait(w, HANDLE_WAIT_MAX + 1, 0), -EINVAL);
+    EXPECT(handle_wait((struct handle_wait *)KERNEL_ADDRESS, 1, 0), -EFAULT);
+    EXPECT(handle_wait((struct handle_wait *)UNMAPPED, 1, 0), -EFAULT);
+    EXPECT(handle_wait((struct handle_wait *)NONCANONICAL, 1, 0), -EFAULT);
+    w[0].handle = 0;
+    w[0].reserved = 1;
+    EXPECT(handle_wait(w, 1, 0), -EINVAL);
+    w[0].reserved = 0;
+    w[0].wanted = 0x80;                 /* not a known condition */
+    EXPECT(handle_wait(w, 1, 0), -EINVAL);
+
+    /* A handle that doesn't exist is reported, not an error. */
+    w[0].handle = 999;
+    w[0].wanted = HANDLE_READABLE;
+    EXPECT(handle_wait(w, 1, TIMEOUT_FOREVER), 1);
+    EXPECT(w[0].ready, HANDLE_INVALID);
+
+    /* An empty port: nothing ready; the timeout is honoured. */
+    int port = port_create();
+    EXPECT(port >= 0, 1);
+    w[0].handle = port;
+    w[0].wanted = HANDLE_READABLE;
+    EXPECT(handle_wait(w, 1, 0), 0);
+    uint64_t before = uptime_ms();
+    EXPECT(handle_wait(w, 1, 30), 0);
+    EXPECT(uptime_ms() - before >= 30, 1);
+    EXPECT(w[0].ready, 0);
+
+    /* A message makes it readable, and only the entry that has one. */
+    int sender = port_lookup("nonexistent-port");
+    EXPECT(sender, -ENOENT);
+    EXPECT(port_publish(port, "syscalltest-wait"), 0);
+    sender = port_lookup("syscalltest-wait");
+    EXPECT(sender >= 0, 1);
+    int quiet = port_create();
+    EXPECT(quiet >= 0, 1);
+    EXPECT(port_send(sender, "x", 1, NO_HANDLE, 0), 0);
+    w[0].handle = quiet;
+    w[0].wanted = HANDLE_READABLE;
+    w[1].handle = port;
+    w[1].wanted = HANDLE_READABLE;
+    w[1].ready = 0xdead;                /* overwritten */
+    EXPECT(handle_wait(w, 2, TIMEOUT_FOREVER), 1);
+    EXPECT(w[0].ready, 0);
+    EXPECT(w[1].ready, HANDLE_READABLE);
+    /* Without asking for READABLE, a waiting message is not reported. */
+    w[1].wanted = 0;
+    EXPECT(handle_wait(&w[1], 1, 0), 0);
+
+    /* A send handle hangs up when the receiver closes its port. */
+    w[0].handle = sender;
+    w[0].wanted = HANDLE_READABLE;      /* never true for a send handle */
+    EXPECT(handle_wait(w, 1, 0), 0);
+    EXPECT(handle_close(port), 0);
+    EXPECT(handle_wait(w, 1, TIMEOUT_FOREVER), 1);
+    EXPECT(w[0].ready, HANDLE_HUNG_UP);
+    EXPECT(handle_close(sender), 0);
+    EXPECT(handle_close(quiet), 0);
+
+    /* SYS_POWER refuses nonsense (we don't try a real one here!). */
+    EXPECT(power(0), -EINVAL);
+    EXPECT(power(3), -EINVAL);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -246,6 +331,7 @@ int main(int argc, char **argv)
     test_processes();
     test_handles();
     test_shared_memory();
+    test_handle_wait();
     printf("syscalltest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures;
 }

@@ -54,9 +54,16 @@ static void input_handle_closed(struct kobject *object, uint32_t rights)
     input_release(&((struct input_handle *)object)->client);
 }
 
+static uint32_t input_handle_poll(struct kobject *object, uint32_t rights)
+{
+    (void)rights;
+    return input_poll(&((struct input_handle *)object)->client);
+}
+
 static const struct kobject_ops input_handle_ops = {
     .destroy = input_handle_destroy,
     .handle_closed = input_handle_closed,
+    .poll = input_handle_poll,
 };
 
 INPUT_SYSCALL(sys_input_open)

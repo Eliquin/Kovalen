@@ -1,0 +1,387 @@
+/*
+ * dialogs.c - the windows the desktop draws itself: message boxes, the
+ * Run box, About LearnOS, and what Shut down / Restart do.
+ *
+ * These are ordinary windows in the stack (they move, get focus, show on
+ * the taskbar) but they have no program behind them: w->client is NULL,
+ * w->shown is a surface the desktop allocated, and w->ops says how to
+ * draw them and what to do with their input. They are deliberately
+ * independent of the programs: a message saying "X has stopped working"
+ * must work however broken X was.
+ *
+ * Each dialog keeps its state in a `struct dialog` (w->data), freed when
+ * the window closes. Drawing is always a full repaint of the contents,
+ * then window_damage - dialogs are small, so that is cheap.
+ */
+#include "desktop.h"
+
+#define DIALOG_PAD     14
+#define BUTTON_W       84
+#define BUTTON_H       26
+#define BUTTON_GAP     8
+#define FOOTER_H       (BUTTON_H + 2 * 11)
+#define MAX_BUTTONS    2
+#define MAX_DIALOGS    8                /* message boxes etc. open at once */
+
+enum dialog_kind { DIALOG_MESSAGE, DIALOG_RUN, DIALOG_ABOUT };
+
+struct dialog {
+    bool             used;
+    enum dialog_kind kind;
+    char             text[400];         /* the message (DIALOG_MESSAGE)    */
+    const struct icon *icon;            /* shown left of the message       */
+    struct text_box  input;             /* DIALOG_RUN                      */
+    char             error[120];        /* DIALOG_RUN: why it didn't start */
+    const char      *buttons[MAX_BUTTONS];
+    int              button_count;
+    int              hover;             /* button under the pointer, or -1 */
+    int              pressed;           /* button held down, or -1         */
+};
+
+/* A fixed pool: a dialog can always be made, even with no memory to spare
+ * (that is when "couldn't start" messages are needed most). */
+static struct dialog dialogs[MAX_DIALOGS];
+
+static struct dialog *dialog_new(enum dialog_kind kind)
+{
+    for (int i = 0; i < MAX_DIALOGS; i++)
+        if (!dialogs[i].used) {
+            memset(&dialogs[i], 0, sizeof dialogs[i]);
+            dialogs[i].used = true;
+            dialogs[i].kind = kind;
+            dialogs[i].hover = -1;
+            dialogs[i].pressed = -1;
+            return &dialogs[i];
+        }
+    return NULL;
+}
+
+/* ------------------------------------------------------------- layout -- */
+
+/* Buttons sit at the bottom right, the first one (the default) leftmost
+ * - like Windows: [  OK  ] [Cancel]. */
+static struct gfx_rect button_rect(const struct window *w, int i)
+{
+    const struct dialog *d = w->data;
+    int32_t width = w->shown.width, height = w->shown.height;
+    int32_t total = d->button_count * BUTTON_W + (d->button_count - 1) * BUTTON_GAP;
+    int32_t x = width - DIALOG_PAD - total + i * (BUTTON_W + BUTTON_GAP);
+    return gfx_rect_make(x, height - FOOTER_H + 11, BUTTON_W, BUTTON_H);
+}
+
+static int button_at(const struct window *w, int32_t x, int32_t y)
+{
+    const struct dialog *d = w->data;
+    for (int i = 0; i < d->button_count; i++)
+        if (gfx_rect_contains(button_rect(w, i), x, y))
+            return i;
+    return -1;
+}
+
+/* The Run box's text field. */
+static struct gfx_rect run_input_rect(const struct window *w)
+{
+    return gfx_rect_make(DIALOG_PAD + 56, 70, w->shown.width - 2 * DIALOG_PAD - 56, 24);
+}
+
+/* ------------------------------------------------------------ drawing -- */
+
+/* The common parts: white body, grey footer with the buttons. */
+static void draw_frame(struct window *w)
+{
+    struct gfx_surface *s = &w->shown;
+    struct dialog *d = w->data;
+    gfx_reset_clip(s);
+    gfx_clear(s, gfx_rgb(0xFF, 0xFF, 0xFF));
+    struct gfx_rect footer = gfx_rect_make(0, s->height - FOOTER_H, s->width, FOOTER_H);
+    gfx_fill_rect(s, footer, WINDOW_BACKGROUND);
+    gfx_draw_hline(s, 0, footer.y, s->width, gfx_rgb(0xDF, 0xDF, 0xDF));
+    for (int i = 0; i < d->button_count; i++)
+        draw_button(s, button_rect(w, i), d->buttons[i], d->hover == i,
+                    d->pressed == i && d->hover == i, i == 0);
+}
+
+static void message_draw(struct window *w)
+{
+    struct dialog *d = w->data;
+    draw_frame(w);
+    struct gfx_surface *s = &w->shown;
+    gfx_blend(s, DIALOG_PAD, DIALOG_PAD, &d->icon->medium, gfx_surface_rect(&d->icon->medium), 255);
+    int32_t x = DIALOG_PAD + 32 + 12;
+    gfx_draw_text_wrapped(s, desktop.font,
+                          gfx_rect_make(x, DIALOG_PAD + 6, s->width - x - DIALOG_PAD,
+                                        s->height - FOOTER_H - DIALOG_PAD - 6),
+                          d->text, GFX_ALIGN_LEFT, TEXT_DARK);
+}
+
+static void run_draw(struct window *w)
+{
+    struct dialog *d = w->data;
+    draw_frame(w);
+    struct gfx_surface *s = &w->shown;
+    const struct icon *icon = icon_get("run");
+    gfx_blend(s, DIALOG_PAD, DIALOG_PAD, &icon->medium, gfx_surface_rect(&icon->medium), 255);
+    int32_t x = DIALOG_PAD + 32 + 12;
+    gfx_draw_text_wrapped(s, desktop.font,
+                          gfx_rect_make(x, DIALOG_PAD + 2, s->width - x - DIALOG_PAD, 40),
+                          "Type the name of a program, and LearnOS will start it for you. "
+                          "Add a file after it to open that file.",
+                          GFX_ALIGN_LEFT, TEXT_DARK);
+    struct gfx_rect field = run_input_rect(w);
+    gfx_draw_text_in(s, desktop.font, gfx_rect_make(DIALOG_PAD, field.y, 52, field.h), "Open:",
+                     GFX_ALIGN_LEFT, TEXT_DARK);
+    text_box_draw(s, field, &d->input, "e.g. imgview /res/wallpaper.bmp", true);
+    if (d->error[0] != '\0')
+        gfx_draw_text_fit(s, desktop.font_small, field.x, field.y + field.h + 6, d->error,
+                          field.w, gfx_rgb(0xC4, 0x2B, 0x1C));
+}
+
+/* "1 h 5 min", "3 min 12 s". */
+static void format_uptime(char *out, size_t size, uint64_t ms)
+{
+    uint64_t s = ms / 1000, m = s / 60, h = m / 60, days = h / 24;
+    if (days > 0)
+        snprintf(out, size, "%u d %u h %u min", (unsigned)days, (unsigned)(h % 24),
+                 (unsigned)(m % 60));
+    else if (h > 0)
+        snprintf(out, size, "%u h %u min", (unsigned)h, (unsigned)(m % 60));
+    else
+        snprintf(out, size, "%u min %u s", (unsigned)m, (unsigned)(s % 60));
+}
+
+static void about_draw(struct window *w)
+{
+    draw_frame(w);
+    struct gfx_surface *s = &w->shown;
+    /* A banner in the taskbar's colours, with the name big on it. */
+    struct gfx_rect banner = gfx_rect_make(0, 0, s->width, 74);
+    gfx_fill_gradient(s, banner, gfx_rgb(0x1C, 0x3E, 0x66), gfx_rgb(0x2D, 0x7D, 0xD2), GFX_HORIZONTAL);
+    gfx_fill_gradient(s, gfx_rect_make(0, 0, s->width, 30), gfx_rgba(255, 255, 255, 0x30),
+                      gfx_rgba(255, 255, 255, 0x00), GFX_VERTICAL);
+    const struct icon *icon = icon_get("info");
+    gfx_blend(s, DIALOG_PAD, 13, &icon->large, gfx_surface_rect(&icon->large), 255);
+    gfx_draw_text(s, desktop.font_huge, DIALOG_PAD + 60, 12, "LearnOS", TEXT_LIGHT);
+    gfx_draw_text(s, desktop.font, DIALOG_PAD + 62, 46, "Version " DESKTOP_VERSION, TEXT_LIGHT);
+
+    /* Facts, as label: value rows. */
+    char screen[48], uptime[48], keyboard[64], disk[64];
+    snprintf(screen, sizeof screen, "%d x %d pixels", (int)desktop.width, (int)desktop.height);
+    format_uptime(uptime, sizeof uptime, uptime_ms());
+    struct input_state st;
+    if (input_state(&st) == 0) {
+        st.layout[INPUT_LAYOUT_NAME_MAX - 1] = '\0';
+        snprintf(keyboard, sizeof keyboard, "%s%s", st.layout,
+                 (st.devices & INPUT_DEVICE_ABSOLUTE) ? ", VMware mouse" : "");
+    } else {
+        strlcpy(keyboard, "unknown", sizeof keyboard);
+    }
+    struct fs_info fs;
+    if (fs_info("/disk", &fs) == 0)
+        snprintf(disk, sizeof disk, "%u MB free of %u MB", (unsigned)(fs.free_bytes >> 20),
+                 (unsigned)(fs.total_bytes >> 20));
+    else
+        strlcpy(disk, "none", sizeof disk);
+    const char *labels[] = { "Screen", "Running for", "Keyboard", "Disk", "Programs" };
+    char windows_text[32];
+    snprintf(windows_text, sizeof windows_text, "%d window%s open", stack_count,
+             stack_count == 1 ? "" : "s");
+    const char *values[] = { screen, uptime, keyboard, disk, windows_text };
+    int32_t y = banner.h + 12;
+    for (int i = 0; i < 5; i++, y += 22) {
+        gfx_draw_text(s, desktop.font, DIALOG_PAD, y, labels[i], TEXT_GREY);
+        gfx_draw_text_fit(s, desktop.font, DIALOG_PAD + 100, y, values[i],
+                          s->width - DIALOG_PAD * 2 - 100, TEXT_DARK);
+    }
+    gfx_draw_text_wrapped(s, desktop.font_small,
+                          gfx_rect_make(DIALOG_PAD, y + 6, s->width - 2 * DIALOG_PAD, 34),
+                          "A small operating system written to learn how they work: "
+                          "x86-64, made for VMware.",
+                          GFX_ALIGN_LEFT, TEXT_GREY);
+}
+
+static void redraw(struct window *w)
+{
+    w->ops->draw(w);
+    damage(window_content(w));
+}
+
+/* ------------------------------------------------------------ closing -- */
+
+static void dialog_close(struct window *w)
+{
+    struct dialog *d = w->data;
+    if (d != NULL)
+        d->used = false;
+    window_destroy(w);
+}
+
+/* Button `i` was clicked (or Enter / Esc). */
+static void dialog_button(struct window *w, int i)
+{
+    struct dialog *d = w->data;
+    if (d->kind == DIALOG_RUN && i == 0) {
+        if (d->input.length == 0)
+            return;
+        int err = program_launch(d->input.text);
+        if (err < 0) {
+            snprintf(d->error, sizeof d->error, "Couldn't start \"%s\": %s.", d->input.text,
+                     error_name(err));
+            redraw(w);
+            return;
+        }
+    }
+    dialog_close(w);
+}
+
+/* ------------------------------------------------------------- input -- */
+
+static void dialog_pointer(struct window *w, const struct input_event *e)
+{
+    struct dialog *d = w->data;
+    int hit = button_at(w, e->x, e->y);
+    bool changed = hit != d->hover;
+    d->hover = hit;
+    if ((e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT)) {
+        d->pressed = hit;
+        changed = true;
+    } else if ((e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT)) {
+        int pressed = d->pressed;
+        d->pressed = -1;
+        if (pressed >= 0 && pressed == hit) {
+            dialog_button(w, hit);      /* may close w */
+            return;
+        }
+        changed = true;
+    }
+    if (changed)
+        redraw(w);
+}
+
+static void dialog_key(struct window *w, const struct input_event *e)
+{
+    struct dialog *d = w->data;
+    if (e->action == KEY_ACTION_RELEASE)
+        return;
+    if (e->key == KEY_ENTER || e->key == KEY_KP_ENTER) {
+        dialog_button(w, 0);
+        return;
+    }
+    if (e->key == KEY_ESCAPE) {
+        dialog_close(w);
+        return;
+    }
+    if (d->kind == DIALOG_RUN && text_box_key(&d->input, e)) {
+        d->error[0] = '\0';
+        redraw(w);
+    }
+}
+
+static const struct window_ops message_ops = { message_draw, dialog_pointer, dialog_key,
+                                               dialog_close };
+static const struct window_ops run_ops = { run_draw, dialog_pointer, dialog_key, dialog_close };
+static const struct window_ops about_ops = { about_draw, dialog_pointer, dialog_key,
+                                             dialog_close };
+
+/* Make the window for dialog d, contents width x height, and show it. */
+static struct window *dialog_show(struct dialog *d, const struct window_ops *ops,
+                                  const char *title, const char *icon, int32_t width,
+                                  int32_t height)
+{
+    struct window *w = window_new(NULL, title, width, height, 0, icon);
+    if (w == NULL) {
+        d->used = false;
+        return NULL;
+    }
+    struct gfx_rect c = window_content(w);
+    if (gfx_surface_alloc(&w->shown, c.w, c.h) < 0) {
+        d->used = false;
+        window_destroy(w);              /* never shown: just frees the slot */
+        return NULL;
+    }
+    w->ops = ops;
+    w->data = d;
+    w->drawn = true;
+    ops->draw(w);
+    if (window_show_new(w, 0) < 0) {
+        d->used = false;
+        window_destroy(w);
+        return NULL;
+    }
+    return w;
+}
+
+/* ------------------------------------------------------------- public -- */
+
+void message_box(const char *title, const char *text, const char *icon)
+{
+    struct dialog *d = dialog_new(DIALOG_MESSAGE);
+    if (d == NULL)
+        return;                         /* eight messages open: enough */
+    strlcpy(d->text, text, sizeof d->text);
+    d->icon = icon_get(icon);
+    d->buttons[0] = "OK";
+    d->button_count = 1;
+    /* Size: wide enough for a comfortable line, tall enough for the text. */
+    int32_t width = 380;
+    int32_t text_w = width - DIALOG_PAD * 2 - 44;
+    int32_t text_h = gfx_text_wrapped_height(desktop.font, d->text, text_w);
+    int32_t body = text_h + 12 > 32 ? text_h + 12 : 32;
+    dialog_show(d, &message_ops, title, icon, width, DIALOG_PAD * 2 + body + FOOTER_H);
+}
+
+void run_dialog_open(void)
+{
+    /* One Run box is enough: bring it forward if it is already open. */
+    for (int i = 0; i < stack_count; i++)
+        if (stack[i]->ops == &run_ops) {
+            window_activate(stack[i]);
+            return;
+        }
+    struct dialog *d = dialog_new(DIALOG_RUN);
+    if (d == NULL)
+        return;
+    d->buttons[0] = "OK";
+    d->buttons[1] = "Cancel";
+    d->button_count = 2;
+    dialog_show(d, &run_ops, "Run", "run", 400, 126 + FOOTER_H);
+}
+
+void about_open(void)
+{
+    for (int i = 0; i < stack_count; i++)
+        if (stack[i]->ops == &about_ops) {
+            window_activate(stack[i]);
+            return;
+        }
+    struct dialog *d = dialog_new(DIALOG_ABOUT);
+    if (d == NULL)
+        return;
+    d->buttons[0] = "OK";
+    d->button_count = 1;
+    dialog_show(d, &about_ops, "About LearnOS", "info", 380, 74 + 12 + 5 * 22 + 46 + FOOTER_H);
+}
+
+/* --------------------------------------------------------------- power -- */
+
+void power_action(unsigned action)
+{
+    /* The kernel saves the disks and asks the programs to stop. It only
+     * listens to the foreground program - that's us. If it refuses
+     * (already shutting down), say why rather than doing nothing. */
+    int err = power(action);
+    if (err < 0) {
+        char text[120];
+        snprintf(text, sizeof text, "LearnOS couldn't %s: %s.",
+                 action == POWER_RESTART ? "restart" : "shut down", error_name(err));
+        message_box(action == POWER_RESTART ? "Restart" : "Shut down", text, "info");
+        return;
+    }
+    /* It is happening: show it while the kernel works. */
+    message_box(action == POWER_RESTART ? "Restart" : "Shut down",
+                action == POWER_RESTART ? "Restarting..." : "Shutting down...", "info");
+}
+
+void exit_to_console(void)
+{
+    desktop.quit = true;
+}

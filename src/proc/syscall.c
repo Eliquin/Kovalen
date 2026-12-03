@@ -24,6 +24,7 @@
 #include "proc/syscall_file.h"
 #include "proc/syscall_input.h"
 #include "proc/syscall_display.h"
+#include "proc/syscall_wait.h"
 #include "abi/file.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
@@ -197,15 +198,23 @@ static struct process *find_child(int64_t pid)
     return child;
 }
 
-static int64_t sys_wait(uint64_t pid, uint64_t exit_code_out, uint64_t a3,
+static int64_t sys_wait(uint64_t pid, uint64_t exit_code_out, uint64_t flags,
                         uint64_t a4, uint64_t a5)
 {
-    (void)a3; (void)a4; (void)a5;
+    (void)a4; (void)a5;
+    if (flags & ~(uint64_t)WAIT_NO_HANG)
+        return -EINVAL;
     struct process *child = find_child((int64_t)pid);
     if (child == NULL)
         return -ECHILD;
     int code;
-    int result = process_wait(child, &code, true, WAIT_FOREVER);
+    /* WAIT_NO_HANG: just look (a deadline that has already come). */
+    uint64_t deadline = (flags & WAIT_NO_HANG) ? timer_ticks() : WAIT_FOREVER;
+    int result = process_wait(child, &code, true, deadline);
+    if (result == -ETIMEDOUT) {
+        process_put(child);
+        return -EAGAIN;            /* still running */
+    }
     if (result == 0 && exit_code_out != 0 &&
         copy_to_user((void *)exit_code_out, &code, sizeof code) < 0)
         result = -EFAULT;          /* the child stays collectable */
@@ -480,6 +489,8 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_DISPLAY_OPEN]    = sys_display_open,
     [SYS_DISPLAY_INFO]    = sys_display_info,
     [SYS_DISPLAY_PRESENT] = sys_display_present,
+    [SYS_HANDLE_WAIT]     = sys_handle_wait,
+    [SYS_POWER]           = sys_power,
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

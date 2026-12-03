@@ -23,6 +23,7 @@
 #include "abi/exceptions.h"
 #include "input/tty.h"
 #include "drivers/timer.h"
+#include "sched/thread.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -62,8 +63,8 @@ void jobs_reap(void)
     }
 }
 
-/* Wait for a foreground program; Ctrl+C kills it. */
-static void wait_foreground(struct process *p)
+/* Wait for a foreground program; Ctrl+C kills it. Returns its exit code. */
+static int wait_foreground(struct process *p)
 {
     uint64_t interrupts = tty_interrupt_count();
     bool killed = false;
@@ -81,6 +82,7 @@ static void wait_foreground(struct process *p)
     if (code != 0)
         report_exit(p, code);
     process_release(p);
+    return code;
 }
 
 void cmd_run(const char *args)
@@ -114,7 +116,8 @@ void cmd_run(const char *args)
     }
 
     struct process *p;
-    int err = process_spawn_in(words[0], words, (size_t)count, NULL, shell_cwd(), &p);
+    int err = process_spawn_flags(words[0], words, (size_t)count, NULL, shell_cwd(),
+                                  background ? 0 : SPAWN_FOREGROUND, &p);
     if (err < 0) {
         kprintf("run: can't start '%s': %s\n", words[0], error_name(err));
         return;
@@ -124,6 +127,59 @@ void cmd_run(const char *args)
         kprintf("[%ld] %s started in the background\n", process_pid(p), p->name);
     } else {
         wait_foreground(p);
+    }
+}
+
+/*
+ * `desktop`: start the graphical desktop (user/programs/desktop) and wait
+ * for it, like `run desktop` - but if it CRASHES, start it again. The
+ * window manager is an ordinary user program: a bug in it must not cost
+ * the user the machine. Its programs lose their windows (they are told,
+ * and close); the kernel and the files are untouched.
+ *
+ * A desktop that crashes again and again (3 times within a minute) is
+ * broken, not unlucky: then we stop and leave the user at the console.
+ * Leaving it normally (Start > Exit to console, Ctrl+Alt+Backspace, Ctrl+C
+ * here) is not a crash and ends the command.
+ */
+#define DESKTOP_MAX_CRASHES   3
+#define DESKTOP_CRASH_WINDOW  60000     /* ms */
+
+void cmd_desktop(const char *args)
+{
+    if (args != NULL && args[0] != '\0') {
+        kprintf("Usage: desktop   (start the graphical desktop)\n");
+        return;
+    }
+    uint64_t crashes[DESKTOP_MAX_CRASHES];
+    int crash_count = 0;
+    for (;;) {
+        const char *argv[] = { "desktop" };
+        struct process *p;
+        int err = process_spawn_flags("desktop", argv, 1, NULL, shell_cwd(), SPAWN_FOREGROUND,
+                                      &p);
+        if (err < 0) {
+            kprintf("desktop: can't start it: %s\n", error_name(err));
+            return;
+        }
+        int code = wait_foreground(p);
+        if (!EXIT_IS_CRASH(code))
+            return;
+        /* Forget crashes older than the window; count this one. */
+        uint64_t now = timer_uptime_ms();
+        int kept = 0;
+        for (int i = 0; i < crash_count; i++)
+            if (now - crashes[i] < DESKTOP_CRASH_WINDOW)
+                crashes[kept++] = crashes[i];
+        crash_count = kept;
+        crashes[crash_count++] = now;
+        if (crash_count >= DESKTOP_MAX_CRASHES) {
+            kprintf("The desktop crashed %d times within a minute: not starting it again.\n"
+                    "'log problems' may say why.\n", crash_count);
+            return;
+        }
+        kprintf("The desktop crashed; starting it again...\n");
+        thread_sleep_ms(500);       /* let its programs see it go first */
     }
 }
 

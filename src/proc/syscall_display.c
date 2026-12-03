@@ -39,6 +39,7 @@
 #include "sync/mutex.h"
 #include "sync/semaphore.h"
 #include "sched/thread.h"
+#include "sched/poll.h"
 #include "mm/kheap.h"
 #include "lib/kprintf.h"
 #include "lib/klog.h"
@@ -77,8 +78,9 @@ static void attach_console(void *unused)
 /* Give the screen back to the console (display_lock held). */
 static void release_locked(void)
 {
-    owner = NULL;
+    __atomic_store_n(&owner, NULL, __ATOMIC_RELEASE);
     console_draw(attach_console, NULL);
+    poll_notify();                      /* the old owner may be waiting */
 }
 
 /* The handle let go (closed, or its program ended): if it owns the
@@ -154,9 +156,20 @@ static void display_handle_closed(struct kobject *object, uint32_t rights)
     release((struct display_handle *)object);
 }
 
+/* SYS_HANDLE_WAIT: hung up once the handle no longer owns the screen.
+ * A lock-free look (no mutex in here: polling must not sleep); release
+ * calls poll_notify() after changing `owner`, so a waiter re-checks. */
+static uint32_t display_handle_poll(struct kobject *object, uint32_t rights)
+{
+    (void)rights;
+    struct display_handle *handle = (struct display_handle *)object;
+    return __atomic_load_n(&owner, __ATOMIC_ACQUIRE) == handle ? 0 : HANDLE_HUNG_UP;
+}
+
 static const struct kobject_ops display_handle_ops = {
     .destroy = display_handle_destroy,
     .handle_closed = display_handle_closed,
+    .poll = display_handle_poll,
 };
 
 static int fill_info(struct display_info *info)
@@ -213,7 +226,7 @@ DISPLAY_SYSCALL(sys_display_open)
         if (!detached) {
             result = -ENODEV;           /* no back buffer for the console */
         } else {
-            owner = handle;
+            __atomic_store_n(&owner, handle, __ATOMIC_RELEASE);
             result = handle_install(&self->handles, &handle->object, RIGHT_WRITE);
             if (result < 0)
                 release_locked();

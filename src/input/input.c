@@ -44,6 +44,8 @@
  * dropped. Lock order: input_lock, then the console's input lock (tty.c).
  */
 #include "input/input.h"
+#include "sched/poll.h"
+#include "abi/syscall.h"
 #include "input/keymap.h"
 #include "input/tty.h"
 #include "drivers/screen.h"
@@ -165,11 +167,13 @@ static void client_push(struct input_client *client, const struct input_event *e
         client->overflowed = true;
         dropped_event_count++;
         wait_queue_wake_all(&client->waiters);
+        poll_notify();
         return;
     }
     client->queue[(client->head + client->count) % INPUT_QUEUE_SIZE] = *event;
     client->count++;
     wait_queue_wake_all(&client->waiters);
+    poll_notify();                      /* the desktop waits in SYS_HANDLE_WAIT */
 }
 
 /* Send an event to its one destination (input_lock held). */
@@ -192,6 +196,7 @@ static struct input_client *revoke_locked(void)
         victim->revoked = true;
         grabber = NULL;
         wait_queue_wake_all(&victim->waiters);
+        poll_notify();
     }
     return victim;
 }
@@ -424,6 +429,19 @@ void input_release(struct input_client *client)
     /* Wake anyone still waiting in input_read so they notice. */
     wait_queue_wake_all(&client->waiters);
     spin_unlock_irqrestore(&input_lock, flags);
+    poll_notify();
+}
+
+uint32_t input_poll(struct input_client *client)
+{
+    uint64_t flags = spin_lock_irqsave(&input_lock);
+    uint32_t ready = 0;
+    if (client->count > 0 || client->overflowed)
+        ready |= HANDLE_READABLE;
+    if (client->revoked || !client->grabbing)
+        ready |= HANDLE_HUNG_UP;
+    spin_unlock_irqrestore(&input_lock, flags);
+    return ready;
 }
 
 bool input_revoke_grab(void)

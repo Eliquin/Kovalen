@@ -143,6 +143,12 @@ int  process_spawn(const char *program, const char *const *argv, size_t argc,
  * parent's (or "/"). Relative program paths ("tools/x") start from cwd. */
 int  process_spawn_in(const char *program, const char *const *argv, size_t argc,
                       struct process *parent, const char *cwd, struct process **out);
+/* The same, with SPAWN_* flags. SPAWN_FOREGROUND makes it the foreground
+ * process (process_set_foreground) before it starts running. */
+#define SPAWN_FOREGROUND  (1u << 0)
+int  process_spawn_flags(const char *program, const char *const *argv, size_t argc,
+                         struct process *parent, const char *cwd, unsigned flags,
+                         struct process **out);
 
 /* Wait for `p` to finish, until `deadline` (in timer ticks; WAIT_FOREVER:
  * no limit; timer_ticks(): just check), interruptibly if asked.

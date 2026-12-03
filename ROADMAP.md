@@ -193,11 +193,22 @@ monolithic - see the kernel-types discussion in the project history.)
 
 - [x] Kernel side: one process can own the screen and receive all
       keyboard/mouse events (Stages 6 and 7)
-- [ ] Window manager process: windows, title bars, drag, focus, z-order, close
-- [ ] Window manager protocol: create window, draw, input events, close
-- [ ] The kernel restarts the window manager if it crashes
+- [x] Waiting for many handles at once (`handle_wait`: input, ports,
+      the display), and power off / restart for the desktop (`power`)
+- [x] Window manager process: windows, title bars, drag, focus, z-order,
+      close; minimize, maximize, resize from every edge, Aero Snap,
+      Alt+Tab, "(Not Responding)" for hung programs
+- [x] Window manager protocol: create window, draw (shared memory, paced
+      presents of dirty rectangles), input events, resize, close; a client
+      library (`user/wm/`) that also runs programs full screen without it
+- [x] The window manager is restarted if it crashes (the `desktop`
+      command; its programs are told and close)
+- [x] Desktop, in the style of Windows 7: wallpaper, desktop icons, glass
+      taskbar with grouped program buttons and live thumbnails, clock and
+      calendar, Start menu with search, Run / About / message windows
 - [ ] Widget toolkit: buttons, labels, text boxes, lists, scrollbars, menus
-- [ ] Desktop: wallpaper, taskbar, clock, app launcher
+      (the desktop has its own small set in `desktop/ui.c`; programs need
+      a shared one)
 - [ ] **File manager**: browse folders, create/rename/delete files and folders
 - [ ] Text editor (so files can be created and edited)
 - [ ] Terminal window (the shell, inside the desktop)

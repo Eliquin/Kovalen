@@ -1,0 +1,651 @@
+/*
+ * main.c - the desktop's start-up, its main loop, the window protocol
+ * (the server side of wm/protocol.h) and input routing.
+ *
+ * THE MAIN LOOP
+ * The desktop sleeps in ONE system call, handle_wait, until something
+ * happens anywhere:
+ *
+ *     the input device       a key or the mouse          -> route it
+ *     our port               a program sent a request    -> handle it
+ *     each program's port    the program died            -> drop it
+ *     the display            the user took it back       -> quit
+ *     a timeout              the clock, delayed things   -> tick
+ *
+ * then does all the work that came in, and finally compose()s the screen
+ * ONCE - however many things changed, there is one repaint per pass.
+ *
+ * TRUST
+ * The desktop must survive any program. So:
+ *   - every message's size and type is checked before it is read;
+ *   - who sent it comes from the kernel (sender pid), never from the
+ *     message; a window id is only accepted from its owner;
+ *   - we never wait on a program: a program that doesn't read its
+ *     messages fills its backlog, and is cut off if that fills too;
+ *   - an attached handle we didn't ask for is closed at once, so a
+ *     program can't fill our handle table.
+ */
+#include "desktop.h"
+
+struct desktop desktop;
+
+static struct client clients[MAX_CLIENTS];
+
+#define INPUT_BATCH     64      /* input events read per pass             */
+#define MESSAGE_BATCH   128     /* program messages handled per pass      */
+#define RETRY_MS        10      /* a busy program's backlog: try again    */
+#define REAP_MS         1000    /* look for finished children this often  */
+
+/* ============================================================ clients == */
+
+static struct client *client_of(int64_t pid)
+{
+    for (int i = 0; i < MAX_CLIENTS; i++)
+        if (clients[i].used && clients[i].pid == pid)
+            return &clients[i];
+    return NULL;
+}
+
+/* A pointer movement with no buttons changing and no wheel: if a busy
+ * program misses one, the next one says where the pointer is anyway. */
+static bool is_motion(const void *message, size_t size)
+{
+    const struct wm_ev_input *m = message;
+    return size == sizeof *m && m->header.type == WM_EV_INPUT &&
+           m->event.type == INPUT_EVENT_POINTER && m->event.changed == 0 &&
+           m->event.wheel == 0 && m->event.hwheel == 0;
+}
+
+/* Programs that broke the rules or can't keep up: dropped at the end of
+ * the pass (not on the spot - we may be in the middle of walking the
+ * window stack when we find out). */
+static bool doomed[MAX_CLIENTS];
+
+static void doom(struct client *c)
+{
+    doomed[c - clients] = true;
+}
+
+/* Send what waits in c's backlog, oldest first, until it is empty or
+ * the program's queue is full again. */
+static void flush_backlog(struct client *c)
+{
+    while (c->backlog_count > 0) {
+        struct outgoing *o = &c->backlog[c->backlog_head];
+        int err = port_send(c->port, o->data, o->size, o->handle,
+                            o->handle >= 0 ? RIGHT_READ | RIGHT_WRITE : 0);
+        if (err == -EAGAIN)
+            return;
+        if (o->handle >= 0)
+            handle_close(o->handle);
+        o->handle = -1;
+        c->backlog_head = (c->backlog_head + 1) % BACKLOG;
+        c->backlog_count--;
+        if (err < 0) {
+            doom(c);                    /* -EPIPE: it's gone */
+            return;
+        }
+    }
+}
+
+void client_send(struct client *c, const void *message, size_t size, int handle)
+{
+    if (c == NULL || !c->used || doomed[c - clients] || size > PORT_MESSAGE_MAX) {
+        if (handle >= 0)
+            handle_close(handle);
+        return;
+    }
+    /* Keep the order: nothing jumps ahead of what is already waiting. */
+    if (c->backlog_count == 0) {
+        int err = port_send(c->port, message, size, handle,
+                            handle >= 0 ? RIGHT_READ | RIGHT_WRITE : 0);
+        if (err != -EAGAIN) {
+            /* Sent (the program got its own copy of the handle), or the
+             * program is gone. Either way our handle is done. */
+            if (handle >= 0)
+                handle_close(handle);
+            if (err < 0)
+                doom(c);
+            return;
+        }
+    }
+    if (is_motion(message, size) && handle < 0) {
+        c->dropped++;                   /* busy: it'll get the next one */
+        return;
+    }
+    if (c->backlog_count == BACKLOG) {
+        /* It hasn't read anything for BACKLOG messages: it's hung or
+         * hostile. Cut it off; its windows go away. */
+        if (handle >= 0)
+            handle_close(handle);
+        doom(c);
+        return;
+    }
+    struct outgoing *o = &c->backlog[(c->backlog_head + c->backlog_count) % BACKLOG];
+    memcpy(o->data, message, size);
+    o->size = (uint32_t)size;
+    o->handle = handle;
+    c->backlog_count++;
+}
+
+static void client_remove(struct client *c)
+{
+    /* Its windows first (top to bottom, since destroying shifts the
+     * stack). */
+    for (int i = stack_count - 1; i >= 0; i--)
+        if (i < stack_count && stack[i]->client == c)
+            window_destroy(stack[i]);
+    while (c->backlog_count > 0) {
+        struct outgoing *o = &c->backlog[c->backlog_head];
+        if (o->handle >= 0)
+            handle_close(o->handle);
+        c->backlog_head = (c->backlog_head + 1) % BACKLOG;
+        c->backlog_count--;
+    }
+    handle_close(c->port);
+    doomed[c - clients] = false;
+    memset(c, 0, sizeof *c);
+    apps_reap();                        /* a crash shows its message now */
+}
+
+static void remove_doomed(void)
+{
+    for (int i = 0; i < MAX_CLIENTS; i++)
+        if (doomed[i] && clients[i].used)
+            client_remove(&clients[i]);
+}
+
+/* ==================================================== protocol requests == */
+
+static void send_failed(struct client *c, uint32_t request, int error)
+{
+    struct wm_ev_failed m = { { WM_EV_FAILED, 0 }, request, error };
+    client_send(c, &m, sizeof m, -1);
+}
+
+static void on_hello(int64_t pid, const struct wm_hello *m, int handle)
+{
+    if (handle < 0)
+        return;                         /* nothing to answer to */
+    if (m->version != WM_PROTOCOL_VERSION || client_of(pid) != NULL) {
+        /* Wrong protocol, or a second hello: the program gets nothing
+         * (its wm library times out and reports it). */
+        handle_close(handle);
+        return;
+    }
+    struct client *c = NULL;
+    for (int i = 0; i < MAX_CLIENTS && c == NULL; i++)
+        if (!clients[i].used && !doomed[i])
+            c = &clients[i];
+    if (c == NULL) {
+        handle_close(handle);           /* too many programs */
+        return;
+    }
+    memset(c, 0, sizeof *c);
+    c->used = true;
+    c->pid = pid;
+    c->port = handle;
+    for (int i = 0; i < BACKLOG; i++)
+        c->backlog[i].handle = -1;
+    struct wm_ev_welcome w = { { WM_EV_WELCOME, 0 }, WM_PROTOCOL_VERSION, desktop.width,
+                               desktop.height, desktop.work_height };
+    client_send(c, &w, sizeof w, -1);
+}
+
+/* A string field from a program: make sure it ends inside the field. */
+static void terminate(char *field, size_t size)
+{
+    field[size - 1] = '\0';
+}
+
+static void on_create(struct client *c, struct wm_create *m)
+{
+    terminate(m->title, sizeof m->title);
+    terminate(m->icon, sizeof m->icon);
+    if (m->width < WM_WINDOW_MIN_SIDE || m->height < WM_WINDOW_MIN_SIDE ||
+        m->width > WM_WINDOW_MAX_SIDE || m->height > WM_WINDOW_MAX_SIDE ||
+        (m->flags & ~WM_FLAG_RESIZABLE) != 0) {
+        send_failed(c, m->request, -EINVAL);
+        return;
+    }
+    if (c->windows >= WM_WINDOWS_PER_PROGRAM) {
+        send_failed(c, m->request, -EMFILE);
+        return;
+    }
+    struct window *w = window_new(c, m->title, m->width, m->height, m->flags, m->icon);
+    if (w == NULL) {
+        send_failed(c, m->request, -ENOMEM);
+        return;
+    }
+    int err = window_show_new(w, m->request);
+    if (err < 0) {
+        window_destroy(w);
+        send_failed(c, m->request, err);
+    }
+}
+
+/* The window `id`, if it belongs to c. */
+static struct window *owned(struct client *c, uint32_t id)
+{
+    struct window *w = window_find(id);
+    return w != NULL && w->client == c ? w : NULL;
+}
+
+static void on_message(int64_t pid, void *data, size_t size, int handle)
+{
+    const struct wm_header *h = data;
+    if (size < sizeof *h) {
+        if (handle >= 0)
+            handle_close(handle);
+        return;
+    }
+    if (h->type == WM_HELLO) {
+        if (size == sizeof(struct wm_hello))
+            on_hello(pid, data, handle);
+        else if (handle >= 0)
+            handle_close(handle);
+        return;
+    }
+    /* Only hello carries a handle. */
+    if (handle >= 0)
+        handle_close(handle);
+    struct client *c = client_of(pid);
+    if (c == NULL || doomed[c - clients])
+        return;                         /* never said hello */
+    switch (h->type) {
+    case WM_CREATE:
+        if (size == sizeof(struct wm_create))
+            on_create(c, data);
+        break;
+    case WM_DESTROY: {
+        struct window *w = owned(c, h->window);
+        if (size == sizeof *h && w != NULL)
+            window_destroy(w);
+        break;
+    }
+    case WM_PRESENT: {
+        const struct wm_present *m = data;
+        /* Variable length: the header part plus `count` rectangles. */
+        size_t fixed = sizeof *m - sizeof m->rects;
+        if (size < fixed || m->count > WM_PRESENT_RECTS ||
+            size < fixed + m->count * sizeof m->rects[0])
+            break;
+        struct window *w = owned(c, h->window);
+        if (w != NULL) {
+            window_presented(w, m->serial, m->rects, m->count);
+            taskbar_window_drawn(w);
+        }
+        break;
+    }
+    case WM_SET_TITLE: {
+        struct wm_set_title *m = data;
+        struct window *w = owned(c, h->window);
+        if (size == sizeof *m && w != NULL) {
+            terminate(m->title, sizeof m->title);
+            window_set_title(w, m->title);
+        }
+        break;
+    }
+    default:
+        break;                          /* unknown: a newer program? ignore */
+    }
+}
+
+static void read_messages(void)
+{
+    /* Messages are at most PORT_MESSAGE_MAX bytes; align for the structs. */
+    _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
+    for (int n = 0; n < MESSAGE_BATCH; n++) {
+        struct port_message_info info;
+        long size = port_receive(desktop.port, data, sizeof data, &info, 0);
+        if (size < 0)
+            return;                     /* -ETIMEDOUT/-EAGAIN: no more */
+        on_message(info.sender_pid, data, (size_t)size, info.handle);
+    }
+}
+
+/* ============================================================== input == */
+
+static bool super_alone;                /* Win pressed, nothing else since */
+
+static void set_cursor(enum wm_cursor cursor, int32_t x, int32_t y)
+{
+    if (cursor == desktop.cursor && x == desktop.pointer_x && y == desktop.pointer_y)
+        return;
+    damage(wm_cursor_rect(desktop.cursor, desktop.pointer_x, desktop.pointer_y));
+    desktop.cursor = cursor;
+    desktop.pointer_x = x;
+    desktop.pointer_y = y;
+    damage(wm_cursor_rect(cursor, x, y));
+}
+
+static void desktop_menu_chosen(int index, void *context)
+{
+    (void)context;
+    if (index == 0)
+        run_dialog_open();
+    else if (index == 1)
+        windows_show_desktop();
+    else if (index == 3)
+        about_open();
+}
+
+static void on_pointer(const struct input_event *e)
+{
+    desktop.buttons = e->buttons;
+    bool pressed = (e->changed & e->buttons) != 0;
+
+    if (windows_dragging()) {
+        windows_pointer(e);
+    } else if (popup.kind != POPUP_NONE && gfx_rect_contains(popup.rect, e->x, e->y)) {
+        windows_pointer_away(e);
+        desktop_icons_leave();
+        if (popup.pointer != NULL)
+            popup.pointer(e);
+    } else {
+        bool on_taskbar = gfx_rect_contains(taskbar_rect(), e->x, e->y);
+        if (popup.kind != POPUP_NONE && pressed) {
+            /* A click outside the pop-up closes it. On the taskbar the
+             * click is used up, or clicking the Start button to close
+             * the menu would open it again. */
+            popup_close();
+            if (on_taskbar) {
+                taskbar_pointer(e);     /* hover states only */
+                goto cursor;
+            }
+        }
+        if (taskbar_pointer(e)) {
+            windows_pointer_away(e);
+            desktop_icons_leave();
+        } else if (windows_pointer(e)) {
+            desktop_icons_leave();
+        } else if (!desktop_icons_pointer(e) && (e->changed & BUTTON_RIGHT) &&
+                   !(e->buttons & BUTTON_RIGHT)) {
+            /* Right-click on the empty desktop. */
+            static const struct menu_item items[] = {
+                { "Run...", false, false },
+                { "Show desktop", false, false },
+                { NULL, false, false },
+                { "About LearnOS", false, false },
+            };
+            menu_open(e->x, e->y, false, items, 4, desktop_menu_chosen, NULL);
+        }
+    }
+cursor:;
+    bool over_popup = popup.kind != POPUP_NONE && gfx_rect_contains(popup.rect, e->x, e->y);
+    bool over_taskbar = gfx_rect_contains(taskbar_rect(), e->x, e->y) && !windows_dragging();
+    set_cursor(over_popup || over_taskbar ? WM_CURSOR_ARROW : windows_cursor(e->x, e->y), e->x,
+               e->y);
+}
+
+static bool is_super(uint16_t key)
+{
+    return key == KEY_LEFT_SUPER || key == KEY_RIGHT_SUPER;
+}
+
+static void on_key(const struct input_event *e)
+{
+    desktop.modifiers = e->modifiers;
+    bool press = e->action != KEY_ACTION_RELEASE;   /* press or repeat */
+
+    /* The Windows key alone opens the Start menu - on its RELEASE, so
+     * that Win+D and friends don't. */
+    if (is_super(e->key)) {
+        if (e->action == KEY_ACTION_PRESS)
+            super_alone = true;
+        else if (e->action == KEY_ACTION_RELEASE && super_alone) {
+            super_alone = false;
+            if (popup.kind != POPUP_START && popup.kind != POPUP_NONE)
+                popup_close();
+            start_menu_toggle();
+        }
+        return;
+    }
+    if (press)
+        super_alone = false;
+
+    /* Alt+Tab, and everything while the switcher is up. */
+    if (popup.kind == POPUP_SWITCHER ||
+        (e->key == KEY_TAB && press && (e->modifiers & MOD_ALT))) {
+        switcher_key(e);
+        return;
+    }
+    /* Win+key shortcuts. */
+    if ((e->modifiers & MOD_SUPER) && e->action == KEY_ACTION_PRESS) {
+        struct window *w = window_active();
+        switch (e->key) {
+        case KEY_D:
+            popup_close();
+            windows_show_desktop();
+            return;
+        case KEY_R:
+            popup_close();
+            run_dialog_open();
+            return;
+        case KEY_UP:
+            if (w != NULL && !w->maximized && (w->flags & WM_FLAG_RESIZABLE))
+                window_toggle_maximize(w);
+            return;
+        case KEY_DOWN:
+            if (w != NULL && w->maximized)
+                window_toggle_maximize(w);
+            else if (w != NULL && w->ops == NULL)
+                window_minimize(w);
+            return;
+        default:
+            break;
+        }
+    }
+    /* Alt+F4 closes the active window. */
+    if (e->key == KEY_F4 && (e->modifiers & MOD_ALT) && e->action == KEY_ACTION_PRESS) {
+        struct window *w = window_active();
+        if (w != NULL)
+            window_ask_close(w);
+        return;
+    }
+    if (popup.kind != POPUP_NONE && popup.key != NULL) {
+        popup.key(e);
+        return;
+    }
+    windows_key(e);
+}
+
+/* Returns false when the input is gone (Ctrl+Alt+Backspace). */
+static bool read_input(void)
+{
+    struct input_event events[INPUT_BATCH];
+    for (;;) {
+        long n = input_read(desktop.input, events, INPUT_BATCH, 0);
+        if (n == -EPIPE)
+            return false;
+        if (n <= 0)
+            return true;
+        for (long i = 0; i < n; i++) {
+            const struct input_event *e = &events[i];
+            desktop.now = uptime_ms();
+            if (e->type == INPUT_EVENT_POINTER)
+                on_pointer(e);
+            else if (e->type == INPUT_EVENT_KEY)
+                on_key(e);
+            /* INPUT_EVENT_OVERFLOW: some were lost; nothing to repair -
+             * the next pointer event carries the full state. */
+        }
+        remove_doomed();
+        if (n < INPUT_BATCH)
+            return true;
+    }
+}
+
+/* =========================================================== start-up == */
+
+/* The wallpaper, scaled to fill the screen (cropped, never stretched).
+ * Without the file, a plain Windows 7-like blue gradient. */
+static bool load_wallpaper(void)
+{
+    struct gfx_surface *wp = &desktop.wallpaper;
+    if (gfx_surface_alloc(wp, desktop.width, desktop.height) < 0)
+        return false;
+    gfx_fill_gradient(wp, gfx_surface_rect(wp), gfx_rgb(0x1B, 0x5A, 0x9C),
+                      gfx_rgb(0x0A, 0x24, 0x48), GFX_VERTICAL);
+    struct gfx_surface image;
+    if (gfx_image_load("/res/wallpaper.bmp", &image, NULL) < 0)
+        return true;
+    /* Crop the picture to the screen's shape, then scale. */
+    struct gfx_rect src = gfx_surface_rect(&image);
+    int64_t lhs = (int64_t)image.width * desktop.height;
+    int64_t rhs = (int64_t)image.height * desktop.width;
+    if (lhs > rhs) {                    /* picture wider: crop the sides */
+        int32_t w = (int32_t)(rhs / desktop.height);
+        src = gfx_rect_make((image.width - w) / 2, 0, w, image.height);
+    } else if (lhs < rhs) {             /* taller: crop top and bottom */
+        int32_t h = (int32_t)(lhs / desktop.width);
+        src = gfx_rect_make(0, (image.height - h) / 2, image.width, h);
+    }
+    gfx_blit_scaled(wp, gfx_surface_rect(wp), &image, src, GFX_SCALE_SMOOTH);
+    gfx_surface_free(&image);
+    return true;
+}
+
+static int start_up(void)
+{
+    /* The screen and the input are only given to the foreground program
+     * - the one the shell started and is waiting for. */
+    int err = gfx_display_open(&desktop.display);
+    if (err < 0) {
+        printf("desktop: can't open the screen: %s\n", error_name(err));
+        return err;
+    }
+    desktop.input = input_open();
+    if (desktop.input < 0) {
+        gfx_display_close(&desktop.display);
+        printf("desktop: can't open the keyboard and mouse: %s\n", error_name(desktop.input));
+        return desktop.input;
+    }
+    desktop.width = desktop.display.frame.width;
+    desktop.height = desktop.display.frame.height;
+    desktop.work_height = desktop.height - TASKBAR_HEIGHT;
+
+    desktop.port = port_create();
+    err = desktop.port < 0 ? desktop.port : port_publish(desktop.port, WM_PORT_NAME);
+    if (err < 0) {
+        handle_close(desktop.input);
+        gfx_display_close(&desktop.display);
+        printf("desktop: can't publish the \"%s\" port: %s%s\n", WM_PORT_NAME, error_name(err),
+               err == -EEXIST ? " (is a desktop already running?)" : "");
+        return err;
+    }
+
+    desktop.font = gfx_font_get(GFX_FONT_SANS, 13);
+    desktop.font_bold = gfx_font_get(GFX_FONT_SANS_BOLD, 13);
+    desktop.font_small = gfx_font_get(GFX_FONT_SANS, 11);
+    desktop.font_large = gfx_font_get(GFX_FONT_SANS, 20);
+    desktop.font_huge = gfx_font_get(GFX_FONT_SANS, 28);
+    if (!load_wallpaper()) {
+        handle_close(desktop.port);
+        handle_close(desktop.input);
+        gfx_display_close(&desktop.display);
+        printf("desktop: not enough memory for the screen\n");
+        return -ENOMEM;
+    }
+
+    struct input_state st;
+    if (input_state(&st) == 0) {
+        desktop.pointer_x = st.x;
+        desktop.pointer_y = st.y;
+        desktop.buttons = st.buttons;
+        desktop.modifiers = st.modifiers;
+    }
+    desktop.cursor = WM_CURSOR_ARROW;
+    desktop.now = uptime_ms();
+    taskbar_changed();
+    damage_all();
+    return 0;
+}
+
+static void shut_down(void)
+{
+    /* Dropping every program: they see our port hang up and get
+     * WM_EVENT_GONE; the wm library then gives up its windows. */
+    for (int i = 0; i < MAX_CLIENTS; i++)
+        if (clients[i].used)
+            client_remove(&clients[i]);
+    handle_close(desktop.port);
+    handle_close(desktop.input);
+    gfx_display_close(&desktop.display);
+    gfx_surface_free(&desktop.wallpaper);
+}
+
+/* ========================================================== main loop == */
+
+int main(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    int err = start_up();
+    if (err < 0)
+        return 1;
+
+    uint64_t next_reap = desktop.now + REAP_MS;
+    while (!desktop.quit) {
+        desktop.now = uptime_ms();
+
+        /* Timed things: the clock, delayed pop-ups, "(Not Responding)",
+         * finished programs. Each says when it next needs us. */
+        uint64_t timeout = taskbar_tick();
+        uint64_t t = windows_tick();
+        if (t < timeout)
+            timeout = t;
+        if (desktop.now >= next_reap) {
+            apps_reap();
+            next_reap = desktop.now + REAP_MS;
+        }
+        if (next_reap - desktop.now < timeout)
+            timeout = next_reap - desktop.now;
+
+        /* Busy programs' backlogs: retry soon. */
+        for (int i = 0; i < MAX_CLIENTS; i++)
+            if (clients[i].used) {
+                flush_backlog(&clients[i]);
+                if (clients[i].backlog_count > 0 && timeout > RETRY_MS)
+                    timeout = RETRY_MS;
+            }
+        remove_doomed();
+
+        compose();
+        if (desktop.quit)
+            break;
+
+        /* Sleep until something happens. */
+        struct handle_wait items[3 + MAX_CLIENTS];
+        int owner[3 + MAX_CLIENTS];
+        size_t count = 0;
+        items[count++] = (struct handle_wait){ .handle = desktop.input, .wanted = HANDLE_READABLE };
+        items[count++] = (struct handle_wait){ .handle = desktop.display.handle, .wanted = 0 };
+        items[count++] = (struct handle_wait){ .handle = desktop.port, .wanted = HANDLE_READABLE };
+        for (int i = 0; i < MAX_CLIENTS; i++)
+            if (clients[i].used) {
+                owner[count] = i;
+                items[count++] = (struct handle_wait){ .handle = clients[i].port, .wanted = 0 };
+            }
+        long ready = handle_wait(items, count, timeout);
+        if (ready < 0 && ready != -ETIMEDOUT) {
+            if (ready == -EINTR)
+                break;                  /* we are being stopped */
+            sleep_ms(RETRY_MS);         /* shouldn't happen; don't spin */
+            continue;
+        }
+        desktop.now = uptime_ms();
+        if (items[1].ready & (HANDLE_HUNG_UP | HANDLE_INVALID))
+            break;                      /* Ctrl+Alt+Backspace took the screen */
+        if (!read_input())
+            break;
+        if (items[2].ready & HANDLE_READABLE)
+            read_messages();
+        for (size_t i = 3; i < count; i++)
+            if (items[i].ready & (HANDLE_HUNG_UP | HANDLE_INVALID))
+                doom(&clients[owner[i]]);
+        remove_doomed();
+    }
+    shut_down();
+    return 0;
+}

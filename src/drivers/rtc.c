@@ -27,8 +27,12 @@
  *    89. Each hex digit is one decimal digit. Status B says which format.
  * 3. In 12-hour mode, bit 7 of the hour means PM, and "12" means 0 for AM.
  *
- * We read the chip ONCE at boot and from then on add the timer's count
- * (time_now). That's cheaper and never goes backwards.
+ * time_now() doesn't read the chip each time: it adds the timer's count
+ * to the last reading. But a timer can LOSE ticks - an emulator or a busy
+ * host may not deliver every interrupt - and the clock would slowly fall
+ * behind (the taskbar clock would be minutes late after a day). So the
+ * chip is read again every CLOCK_RESYNC_MS, and the result is kept from
+ * ever going backwards.
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -168,10 +172,16 @@ int rtc_read(struct date_time *out)
     return 0;
 }
 
-/* The wall-clock time at the moment the timer showed `boot_ticks`. */
+/* The wall-clock time at the moment the timer showed `clock_ticks_at_read`
+ * (both protected by clock_lock, so they are always read as a pair). */
+#define CLOCK_RESYNC_MS 10000
+
 static bool clock_known;
 static int64_t clock_unix_at_read;
 static uint64_t clock_ticks_at_read;
+static int64_t clock_last_returned;     /* time_now never goes below this */
+static struct spinlock clock_lock = SPINLOCK_INIT("clock");
+static struct spinlock resync_lock = SPINLOCK_INIT("clock-resync");
 
 void rtc_init(void)
 {
@@ -180,8 +190,11 @@ void rtc_init(void)
         klog_warn("Real-time clock unreadable; the date is unknown");
         return;
     }
+    uint64_t flags = spin_lock_irqsave(&clock_lock);
     clock_unix_at_read = time_to_unix(&dt);
     clock_ticks_at_read = timer_ticks();
+    clock_last_returned = clock_unix_at_read;
+    spin_unlock_irqrestore(&clock_lock, flags);
     __atomic_store_n(&clock_known, true, __ATOMIC_RELEASE);
 
     char text[TIME_STRING_SIZE];
@@ -189,11 +202,53 @@ void rtc_init(void)
     klog_ok("Real-time clock: %s", text);
 }
 
+/* Read the chip again and make it the new starting point. Only one
+ * thread does it at a time; the others just use the old starting point
+ * (a few more seconds of it can't hurt). */
+static void resync(void)
+{
+    if (!spin_trylock(&resync_lock))
+        return;
+    struct date_time dt;
+    uint64_t ticks = timer_ticks();
+    if (rtc_read(&dt) == 0) {
+        uint64_t flags = spin_lock_irqsave(&clock_lock);
+        clock_unix_at_read = time_to_unix(&dt);
+        clock_ticks_at_read = ticks;
+        spin_unlock_irqrestore(&clock_lock, flags);
+    } else {
+        /* Unreadable now (it was readable at boot): keep counting from the
+         * old reading, and try again in CLOCK_RESYNC_MS. */
+        uint64_t flags = spin_lock_irqsave(&clock_lock);
+        int64_t seconds = (int64_t)(timer_ticks_to_ms(ticks - clock_ticks_at_read) / 1000);
+        clock_unix_at_read += seconds;
+        clock_ticks_at_read += timer_ms_to_ticks((uint64_t)seconds * 1000);
+        spin_unlock_irqrestore(&clock_lock, flags);
+    }
+    spin_unlock(&resync_lock);
+}
+
 bool time_now(int64_t *unix_seconds)
 {
     if (!__atomic_load_n(&clock_known, __ATOMIC_ACQUIRE))
         return false;
-    uint64_t elapsed = timer_ticks() - clock_ticks_at_read;
-    *unix_seconds = clock_unix_at_read + (int64_t)(timer_ticks_to_ms(elapsed) / 1000);
+    uint64_t now = timer_ticks();
+    uint64_t flags = spin_lock_irqsave(&clock_lock);
+    uint64_t since_read = timer_ticks_to_ms(now - clock_ticks_at_read);
+    spin_unlock_irqrestore(&clock_lock, flags);
+    if (since_read >= CLOCK_RESYNC_MS)
+        resync();
+
+    flags = spin_lock_irqsave(&clock_lock);
+    now = timer_ticks();
+    int64_t t = clock_unix_at_read + (int64_t)(timer_ticks_to_ms(now - clock_ticks_at_read) / 1000);
+    /* If the timer ran FAST, the chip may now say a little earlier than
+     * we said before: hold still until it catches up, never step back
+     * (file times and "how long did that take" would go wrong). */
+    if (t < clock_last_returned)
+        t = clock_last_returned;
+    clock_last_returned = t;
+    spin_unlock_irqrestore(&clock_lock, flags);
+    *unix_seconds = t;
     return true;
 }

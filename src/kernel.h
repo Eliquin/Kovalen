@@ -2,7 +2,7 @@
 #ifndef KERNEL_H
 #define KERNEL_H
 
-#define LEARNOS_VERSION "0.1-dev (stage 7)"
+#define LEARNOS_VERSION "0.1-dev (stage 8)"
 
 /* Print the list of RAM areas that the bootloader gave us. */
 void print_memory_map(void);

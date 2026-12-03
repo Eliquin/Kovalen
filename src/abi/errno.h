@@ -41,6 +41,7 @@
 #define ENAMETOOLONG 36 /* a name is too long                               */
 #define ENOSYS   38     /* function not implemented / unsupported           */
 #define ENOTEMPTY 39    /* directory not empty                              */
+#define EPROTO   71     /* the other side broke the rules of a protocol    */
 #define EMSGSIZE 90     /* message too long                                 */
 #define ETIMEDOUT 110   /* waited too long                                  */
 

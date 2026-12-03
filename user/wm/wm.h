@@ -1,0 +1,105 @@
+/*
+ * wm.h - windows for graphical programs.
+ *
+ * A program asks for a window, draws into it with the gfx library, says
+ * what changed, and handles events. The same program works in two places:
+ *
+ *   - ON THE DESKTOP (the `desktop` program is running): it gets a real
+ *     window with a title bar, a taskbar button, focus, minimize...
+ *   - ALONE, from the console: no desktop is running, so the "window" is
+ *     the whole screen (the library opens the display and the input
+ *     itself, and draws the mouse pointer).
+ *
+ * The program doesn't need to care which. A typical program:
+ *
+ *     struct wm_window *w = wm_window_open("Clock", 300, 200, 0, "app", &err);
+ *     struct gfx_surface *s = wm_window_surface(w);
+ *     draw(s);
+ *     wm_window_present(w, NULL, 0);              // show all of it
+ *     for (;;) {
+ *         struct wm_event e;
+ *         if (wm_wait_event(&e, TIMEOUT_FOREVER) <= 0) break;
+ *         switch (e.type) {
+ *         case WM_EVENT_CLOSE:   goto done;       // the user clicked X
+ *         case WM_EVENT_RESIZE:  s = wm_window_surface(w); draw(s);
+ *                                wm_window_present(w, NULL, 0); break;
+ *         case WM_EVENT_KEY:     ...
+ *         }
+ *     }
+ *   done:
+ *     wm_window_close(w);
+ *
+ * Presenting is PACED: if the desktop hasn't shown the last frame yet,
+ * wm_window_present remembers what changed and sends it when the desktop
+ * is ready (while you wait for events). Just keep calling wm_wait_event.
+ *
+ * Not thread-safe (LearnOS programs have one thread).
+ */
+#ifndef WM_WM_H
+#define WM_WM_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include "gfx/gfx.h"
+#include "abi/input.h"
+#include "wm/protocol.h"
+
+struct wm_window;
+
+enum wm_event_type {
+    WM_EVENT_KEY = 1,       /* input: a key went down, up, or repeated     */
+    WM_EVENT_POINTER,       /* input: the pointer moved/clicked/scrolled   */
+    WM_EVENT_FOCUS,         /* on: the window is now the active one        */
+    WM_EVENT_CLOSE,         /* the user wants the window closed            */
+    WM_EVENT_RESIZE,        /* new size: get the surface again, redraw ALL */
+    WM_EVENT_VISIBLE,       /* on: shown; off: minimized (stop animating)  */
+    WM_EVENT_GONE,          /* the desktop is gone, or the user took the
+                               screen back: nothing more will work; exit */
+};
+
+struct wm_event {
+    enum wm_event_type type;
+    struct wm_window  *window;      /* NULL for WM_EVENT_GONE               */
+    /* KEY and POINTER. For the pointer, x and y are relative to the
+     * window's contents. */
+    struct input_event input;
+    bool               on;          /* FOCUS, VISIBLE                       */
+    int32_t            width, height;   /* RESIZE                           */
+};
+
+/*
+ * Open a window of width x height pixels of contents. `flags` are
+ * WM_FLAG_*; `icon` names a picture in /res for the taskbar ("image" for
+ * /res/image.bmp), or NULL. Returns NULL with *error set on failure
+ * (-ENOMEM, -EBUSY: full screen and the screen is taken...). Standalone,
+ * the window is the whole screen whatever size was asked; only one.
+ */
+struct wm_window *wm_window_open(const char *title, int32_t width, int32_t height,
+                                 uint32_t flags, const char *icon, int *error);
+
+/* Close it (its buffer is freed; the surface pointer becomes invalid).
+ * Closing the last window also disconnects from the desktop. */
+void wm_window_close(struct wm_window *window);
+
+/* Where to draw. Changes after WM_EVENT_RESIZE: ask again then. */
+struct gfx_surface *wm_window_surface(struct wm_window *window);
+
+/* Show what changed: `count` rectangles, or all of it (rects NULL, count
+ * 0). 0, or -EPIPE if the desktop or the screen is gone. */
+int wm_window_present(struct wm_window *window, const struct gfx_rect *rects, size_t count);
+
+/* Change the title bar's text (UTF-8; cut to WM_TITLE_MAX - 1 bytes). */
+int wm_window_set_title(struct wm_window *window, const char *title);
+
+/* Wait up to timeout_ms (0: just look; TIMEOUT_FOREVER) for an event.
+ * 1 (an event in *out), 0 (timeout), or a negative error. */
+int wm_wait_event(struct wm_event *out, uint64_t timeout_ms);
+
+/* True if running without the desktop (the window is the screen). */
+bool wm_standalone(void);
+
+/* The screen's size, and the height above the taskbar (the whole screen
+ * when standalone). Valid once a window is open. */
+void wm_screen_size(int32_t *width, int32_t *height, int32_t *work_height);
+
+#endif

@@ -1,0 +1,113 @@
+/*
+ * syscall_wait.c - waiting for the first of several handles, and asking
+ * for the power to be switched off.
+ *
+ * SYS_HANDLE_WAIT
+ * The program passes an array of struct handle_wait (abi/syscall.h). We
+ * ask each object "what is true now?" through its poll operation
+ * (proc/object.h). If anything the program cares about is true, we
+ * return at once; otherwise we sleep until any object anywhere changes
+ * (sched/poll.h explains the generation counter that makes this safe)
+ * and ask again.
+ *
+ * The array is copied into the kernel once and back once: the program
+ * can't change it under our feet, and a bad pointer is just -EFAULT.
+ */
+#include "proc/syscall_wait.h"
+#include "proc/process.h"
+#include "proc/object.h"
+#include "proc/uaccess.h"
+#include "abi/syscall.h"
+#include "sched/poll.h"
+#include "drivers/timer.h"
+#include "shell/power.h"
+#include "mm/kheap.h"
+#include "lib/errno.h"
+
+/* Ask every entry's object; fill in `ready`. Returns how many entries
+ * have something to report. */
+static size_t check_all(struct handle_table *handles, struct handle_wait *items, size_t count)
+{
+    size_t ready_count = 0;
+    for (size_t i = 0; i < count; i++) {
+        struct kobject *object;
+        uint32_t rights;
+        uint32_t ready;
+        if (handle_get(handles, items[i].handle, KOBJECT_ANY, 0, &object, &rights) < 0) {
+            ready = HANDLE_INVALID;
+        } else {
+            ready = object->ops->poll != NULL ? object->ops->poll(object, rights) : 0;
+            /* Readable only if asked; hang-ups always (see abi/syscall.h). */
+            ready &= items[i].wanted | HANDLE_HUNG_UP;
+            kobject_put(object);
+        }
+        items[i].ready = ready;
+        if (ready != 0)
+            ready_count++;
+    }
+    return ready_count;
+}
+
+WAIT_SYSCALL(sys_handle_wait)
+{
+    (void)a4; (void)a5;
+    size_t count = (size_t)a2;
+    uint64_t timeout_ms = a3;
+    if (count == 0 || count > HANDLE_WAIT_MAX)
+        return -EINVAL;
+
+    size_t bytes = count * sizeof(struct handle_wait);
+    struct handle_wait *items = kmalloc(bytes);     /* up to 2 KB: not the stack */
+    if (items == NULL)
+        return -ENOMEM;
+    if (copy_from_user(items, (const void *)a1, bytes) < 0) {
+        kfree(items);
+        return -EFAULT;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (items[i].reserved != 0 || (items[i].wanted & ~HANDLE_READABLE) != 0) {
+            kfree(items);
+            return -EINVAL;
+        }
+    }
+
+    uint64_t deadline = timeout_ms == TIMEOUT_FOREVER ? WAIT_FOREVER
+                      : timer_deadline_ms(timeout_ms);
+    struct handle_table *handles = &process_current()->handles;
+    int64_t result;
+    for (;;) {
+        uint64_t seen = poll_generation();          /* BEFORE looking */
+        size_t ready = check_all(handles, items, count);
+        if (ready > 0 || timeout_ms == 0) {
+            result = (int64_t)ready;
+            break;
+        }
+        int waited = poll_wait(seen, deadline);
+        if (waited == -EINTR) {
+            result = -EINTR;                        /* being killed */
+            break;
+        }
+        if (waited == -ETIMEDOUT) {
+            /* One last look: something may have changed with the timeout. */
+            result = (int64_t)check_all(handles, items, count);
+            break;
+        }
+    }
+
+    if (result >= 0 && copy_to_user((void *)a1, items, bytes) < 0)
+        result = -EFAULT;
+    kfree(items);
+    return result;
+}
+
+WAIT_SYSCALL(sys_power)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    if (a1 != POWER_OFF && a1 != POWER_RESTART)
+        return -EINVAL;
+    /* Only the program the user is looking at: a background program
+     * must not be able to switch the computer off. */
+    if (!process_in_foreground(process_current()))
+        return -EPERM;
+    return power_request((unsigned)a1);
+}

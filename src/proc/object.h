@@ -39,6 +39,12 @@ struct kobject_ops {
     /* A handle to it was closed (optional). Ports use this to notice that
      * their receiver went away. */
     void (*handle_closed)(struct kobject *object, uint32_t rights);
+    /* What is true right now, for SYS_HANDLE_WAIT (optional; without it
+     * the object is never ready): HANDLE_READABLE and/or HANDLE_HUNG_UP.
+     * `rights` are the handle's - a port is readable only for its
+     * receiver. Must not sleep. Whoever changes the answer must call
+     * poll_notify() (sched/poll.h) afterwards, or waiters won't notice. */
+    uint32_t (*poll)(struct kobject *object, uint32_t rights);
 };
 
 struct kobject {
@@ -53,7 +59,9 @@ void kobject_init(struct kobject *object, enum kobject_type type,
 void kobject_get(struct kobject *object);
 void kobject_put(struct kobject *object);
 
-#define HANDLE_TABLE_SIZE 64
+/* Per process. The desktop needs a few per window (a port to each
+ * program, the window's shared memory), so this is generous. */
+#define HANDLE_TABLE_SIZE 128
 
 struct handle_slot {
     struct kobject *object;     /* NULL = free slot */

@@ -2,6 +2,7 @@
  * port.c - message ports. See port.h.
  */
 #include "proc/port.h"
+#include "sched/poll.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -54,6 +55,7 @@ void port_shut_down(struct port *port)
     spin_unlock_irqrestore(&port->lock, flags);
     if (already)
         return;
+    poll_notify();                      /* senders polling see the hang-up */
     unpublish(port);
     drain(port);
 }
@@ -78,9 +80,25 @@ static void port_handle_closed(struct kobject *object, uint32_t rights)
         port_shut_down(port_from_object(object));
 }
 
+/* SYS_HANDLE_WAIT: the receiver asks "is there a message?", a sender
+ * "is the receiver still there?". */
+static uint32_t port_poll(struct kobject *object, uint32_t rights)
+{
+    struct port *port = port_from_object(object);
+    uint64_t flags = spin_lock_irqsave(&port->lock);
+    uint32_t ready = 0;
+    if ((rights & RIGHT_RECEIVE) && port->queued > 0)
+        ready |= HANDLE_READABLE;
+    if (port->dead && !(rights & RIGHT_RECEIVE))
+        ready |= HANDLE_HUNG_UP;
+    spin_unlock_irqrestore(&port->lock, flags);
+    return ready;
+}
+
 static const struct kobject_ops port_ops = {
     .destroy = port_destroy,
     .handle_closed = port_handle_closed,
+    .poll = port_poll,
 };
 
 struct port *port_create(void)
@@ -129,6 +147,8 @@ int port_send(struct port *port, const void *data, size_t size, int64_t sender_p
 
     if (result != 0)
         kfree(message);         /* attached stays with the caller */
+    else
+        poll_notify();          /* a receiver may be in SYS_HANDLE_WAIT */
     return result;
 }
 
