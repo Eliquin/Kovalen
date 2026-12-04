@@ -215,6 +215,11 @@ const char *thread_state_name(enum thread_state state)
     return "?";
 }
 
+bool sched_may_block(void)
+{
+    return running && !in_interrupt() && interrupts_enabled() && this_cpu_preempt_count() == 0;
+}
+
 void sched_assert_may_block(void)
 {
     if (!running)

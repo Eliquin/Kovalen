@@ -17,6 +17,7 @@
 #include "abi/syscall.h"
 #include "arch/x86_64/idt.h"
 #include "proc/process.h"
+#include "proc/terminal.h"
 #include "mm/memory.h"
 #include "lib/klog.h"
 #include "mm/mem_stats.h"
@@ -74,7 +75,15 @@ static int64_t sys_console_write(uint64_t text, uint64_t length, uint64_t a3,
         size_t piece = length - done < sizeof chunk ? length - done : sizeof chunk;
         if (copy_from_user(chunk, (const void *)(text + done), piece) < 0)
             return done > 0 ? (int64_t)done : -EFAULT;
-        console_write(chunk, piece);
+        struct terminal *terminal = self()->terminal;
+        if (terminal != NULL) {
+            /* May wait for the window to make room: interruptible. */
+            long taken = terminal_write(terminal, chunk, piece, true);
+            if (taken < 0)
+                return done > 0 ? (int64_t)done : taken;
+        } else {
+            console_write(chunk, piece);
+        }
         done += piece;
         /* A huge write must not delay a kill for long. */
         if (thread_current()->stop_requested)
@@ -95,12 +104,15 @@ static int64_t sys_console_read(uint64_t buffer, uint64_t capacity, uint64_t a3,
      * a small window between this check and the read in which the shell
      * could take the foreground back; at worst this program gets one more
      * line of input. */
-    int err = process_wait_for_foreground(self());
+    struct terminal *terminal = self()->terminal;
+    int err = terminal != NULL ? terminal_wait_for_foreground(terminal, self())
+                               : process_wait_for_foreground(self());
     if (err < 0)
         return err;
     char chunk[64];
     size_t want = capacity < sizeof chunk ? capacity : sizeof chunk;
-    long count = tty_read(chunk, want, true);
+    long count = terminal != NULL ? terminal_read(terminal, chunk, want, true)
+                                  : tty_read(chunk, want, true);
     if (count < 0)
         return count;
     if (copy_to_user((void *)buffer, chunk, (size_t)count) < 0)
@@ -720,6 +732,9 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_CHDIR]         = sys_chdir,
     [SYS_GETCWD]        = sys_getcwd,
     [SYS_INPUT_OPEN]    = sys_input_open,
+    [SYS_TERMINAL_OPEN] = sys_terminal_open,
+    [SYS_TERMINAL_READ] = sys_terminal_read,
+    [SYS_TERMINAL_WRITE] = sys_terminal_write,
     [SYS_INPUT_READ]    = sys_input_read,
     [SYS_INPUT_STATE]   = sys_input_state,
     [SYS_DISPLAY_OPEN]    = sys_display_open,

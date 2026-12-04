@@ -1,0 +1,47 @@
+/*
+ * terminal_test.c - terminal windows' shells (proc/terminal.h).
+ *
+ * `termtest` (user/programs/termtest.c) drives a terminal the way the
+ * Terminal window does - typing commands, starting programs, Ctrl+C,
+ * `exit`, closing - and `terminal --selftest` checks the window's text
+ * grid. Both report failures through their exit code.
+ */
+#include <stdint.h>
+#include "proc/process.h"
+#include "proc/programs.h"
+#include "test/ktest.h"
+
+static int run(const char *program, const char *const *argv, size_t argc)
+{
+    struct process *p;
+    int err = process_spawn(program, argv, argc, NULL, &p);
+    if (err < 0)
+        return err;
+    int code;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    return code;
+}
+
+#define RUN(...) ({                                                          \
+    const char *run_argv_[] = { __VA_ARGS__ };                               \
+    run(run_argv_[0], run_argv_, sizeof run_argv_ / sizeof run_argv_[0]);    \
+})
+
+KTEST(a_terminal_runs_a_shell_of_its_own)
+{
+    const void *image;
+    size_t size;
+    KCHECK(program_find("termtest", &image, &size));
+    KCHECK_EQ(RUN("termtest"), 0);
+}
+
+KTEST(the_terminal_text_grid_passes_its_selftest)
+{
+    KCHECK_EQ(RUN("terminal", "--selftest"), 0);
+}
+
+KTEST(the_terminal_refuses_unknown_arguments)
+{
+    KCHECK_EQ(RUN("terminal", "--no-such-option"), 2);
+}

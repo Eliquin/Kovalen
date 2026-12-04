@@ -1,0 +1,401 @@
+/*
+ * grid.c - the Terminal's text grid. See terminal.h.
+ *
+ * It understands what the console (src/drivers/screen.c) understands, the
+ * same way, because the same shell and programs write to both:
+ *
+ *   \n new line   \r start of line   \b back one and erase   \t to the
+ *   next multiple of 8   \f clear (here: the old screen scrolls up into
+ *   the scrollback, as in Windows Terminal)
+ *   ESC [ n A/B/C/D  cursor up/down/right/left (left wraps to the end of
+ *                    the line above: the shell's line editor relies on it)
+ *   ESC [ r ; c H    cursor to row r, column c (from 1)
+ *   ESC [ K / 1K / 2K, ESC [ J / 2J   erase line / screen parts
+ *   ESC [ s / u      save / restore the cursor
+ *   ESC [ ... m      colours 30-37, 90-97, 39, 0 (and 1: brighter)
+ *
+ * A full line wraps AT ONCE (the cursor goes to the next line as soon as
+ * the last column is written), again like the console.
+ */
+#include "learnos.h"
+#include "terminal.h"
+
+enum { TEXT, ESCAPE, CSI };
+
+/* ------------------------------------------------------------ lines -- */
+
+static void clear_cells(struct grid *g, uint64_t line, int32_t from, int32_t to)
+{
+    struct cell *c = grid_line(g, line);
+    for (int32_t i = from; i < to; i++) {
+        c[i].ch = ' ';
+        c[i].fg = GRID_DEFAULT;
+    }
+}
+
+static void clear_line(struct grid *g, uint64_t line)
+{
+    clear_cells(g, line, 0, GRID_MAX_COLS);
+    g->wrapped[line % GRID_HISTORY] = false;
+}
+
+/* A new, empty line at the bottom; the screen moves up by one. */
+static void add_line(struct grid *g)
+{
+    g->lines++;
+    clear_line(g, g->lines - 1);
+}
+
+static uint64_t cursor_line(const struct grid *g)
+{
+    return grid_top(g) + (uint64_t)g->row;
+}
+
+uint64_t grid_oldest(const struct grid *g)
+{
+    uint64_t kept = g->lines > GRID_HISTORY ? g->lines - GRID_HISTORY : 0;
+    return kept > g->first ? kept : g->first;
+}
+
+int grid_init(struct grid *g, int32_t cols, int32_t rows)
+{
+    memset(g, 0, sizeof *g);
+    g->cells = malloc((size_t)GRID_HISTORY * GRID_MAX_COLS * sizeof *g->cells);
+    g->wrapped = malloc(GRID_HISTORY * sizeof *g->wrapped);
+    if (g->cells == NULL || g->wrapped == NULL) {
+        grid_free(g);
+        return -ENOMEM;
+    }
+    g->cols = cols < 1 ? 1 : cols > GRID_MAX_COLS ? GRID_MAX_COLS : cols;
+    g->rows = rows < 1 ? 1 : rows > GRID_MAX_ROWS ? GRID_MAX_ROWS : rows;
+    g->fg = GRID_DEFAULT;
+    for (int32_t i = 0; i < g->rows; i++)
+        add_line(g);
+    return 0;
+}
+
+void grid_free(struct grid *g)
+{
+    free(g->cells);
+    free(g->wrapped);
+    g->cells = NULL;
+    g->wrapped = NULL;
+}
+
+void grid_resize(struct grid *g, int32_t cols, int32_t rows)
+{
+    cols = cols < 1 ? 1 : cols > GRID_MAX_COLS ? GRID_MAX_COLS : cols;
+    rows = rows < 1 ? 1 : rows > GRID_MAX_ROWS ? GRID_MAX_ROWS : rows;
+    uint64_t cursor = cursor_line(g);
+    if (rows < g->rows) {
+        /* Fewer rows: drop empty lines below the cursor first, so what
+         * is above it stays in view. */
+        uint64_t below = g->lines - 1 - cursor;
+        uint64_t drop = (uint64_t)(g->rows - rows);
+        g->lines -= drop < below ? drop : below;
+    }
+    g->rows = rows;
+    while (g->lines < (uint64_t)rows)
+        add_line(g);
+    g->row = (int32_t)(cursor - grid_top(g));
+    if (g->row >= rows)
+        g->row = rows - 1;
+    g->cols = cols;
+    if (g->col >= cols)
+        g->col = cols - 1;
+    if (g->saved_row >= rows)
+        g->saved_row = rows - 1;
+    if (g->saved_col >= cols)
+        g->saved_col = cols - 1;
+    g->changes++;
+}
+
+/* ----------------------------------------------------------- cursor -- */
+
+static void new_line(struct grid *g)
+{
+    g->col = 0;
+    if (g->row < g->rows - 1)
+        g->row++;
+    else
+        add_line(g);
+}
+
+static void step_back(struct grid *g)
+{
+    if (g->col > 0) {
+        g->col--;
+    } else if (g->row > 0) {
+        g->row--;
+        g->col = g->cols - 1;
+    }
+}
+
+static void put_char(struct grid *g, uint32_t c)
+{
+    switch (c) {
+    case '\n':
+        new_line(g);
+        return;
+    case '\r':
+        g->col = 0;
+        return;
+    case '\t':
+        do {
+            grid_line(g, cursor_line(g))[g->col] = (struct cell){ ' ', g->fg };
+            g->col++;
+        } while (g->col % 8 != 0 && g->col < g->cols);
+        if (g->col >= g->cols) {
+            g->wrapped[cursor_line(g) % GRID_HISTORY] = true;
+            new_line(g);
+        }
+        return;
+    case '\b':
+        step_back(g);
+        grid_line(g, cursor_line(g))[g->col] = (struct cell){ ' ', GRID_DEFAULT };
+        return;
+    case '\f':
+        /* Clear: the old screen goes up into the scrollback. */
+        for (int32_t i = 0; i < g->rows; i++)
+            add_line(g);
+        g->row = g->col = 0;
+        return;
+    default:
+        break;
+    }
+    if (c < 0x20 || c == 0x7F || (c >= 0x80 && c < 0xA0))
+        return;                         /* other control characters */
+    grid_line(g, cursor_line(g))[g->col] = (struct cell){ c, g->fg };
+    g->col++;
+    if (g->col >= g->cols) {            /* full: wrap at once */
+        g->wrapped[cursor_line(g) % GRID_HISTORY] = true;
+        new_line(g);
+    }
+}
+
+/* ---------------------------------------------------- escape codes -- */
+
+static uint32_t param(const struct grid *g, int i, uint32_t fallback)
+{
+    return i < g->param_count && g->params[i] != 0 ? g->params[i] : fallback;
+}
+
+static void colours(struct grid *g)
+{
+    if (g->param_count == 0) {
+        g->fg = GRID_DEFAULT;
+        return;
+    }
+    for (int i = 0; i < g->param_count; i++) {
+        uint32_t p = g->params[i];
+        if (p == 0 || p == 39)
+            g->fg = GRID_DEFAULT;
+        else if (p >= 30 && p <= 37)
+            g->fg = (uint8_t)(p - 30);
+        else if (p >= 90 && p <= 97)
+            g->fg = (uint8_t)(p - 90 + 8);
+        else if (p == 1 && g->fg < 8)
+            g->fg = (uint8_t)(g->fg + 8);
+        /* backgrounds and the rest: ignored */
+    }
+}
+
+static void run_csi(struct grid *g, char final)
+{
+    uint32_t n = param(g, 0, 1);
+    uint64_t line = cursor_line(g);
+    switch (final) {
+    case 'A':
+        g->row = (uint32_t)g->row >= n ? g->row - (int32_t)n : 0;
+        break;
+    case 'B':
+        g->row = (uint32_t)g->row + n < (uint32_t)g->rows ? g->row + (int32_t)n : g->rows - 1;
+        break;
+    case 'C':
+        g->col = (uint32_t)g->col + n < (uint32_t)g->cols ? g->col + (int32_t)n : g->cols - 1;
+        break;
+    case 'D':
+        while (n-- > 0 && (g->col > 0 || g->row > 0))
+            step_back(g);
+        break;
+    case 'H':
+    case 'f': {
+        uint32_t r = param(g, 0, 1), c = param(g, 1, 1);
+        g->row = r <= (uint32_t)g->rows ? (int32_t)r - 1 : g->rows - 1;
+        g->col = c <= (uint32_t)g->cols ? (int32_t)c - 1 : g->cols - 1;
+        break;
+    }
+    case 'K': {
+        uint32_t mode = g->param_count > 0 ? g->params[0] : 0;
+        if (mode == 0)
+            clear_cells(g, line, g->col, GRID_MAX_COLS);
+        else if (mode == 1)
+            clear_cells(g, line, 0, g->col + 1);
+        else if (mode == 2)
+            clear_cells(g, line, 0, GRID_MAX_COLS);
+        break;
+    }
+    case 'J': {
+        uint32_t mode = g->param_count > 0 ? g->params[0] : 0;
+        if (mode == 0) {
+            clear_cells(g, line, g->col, GRID_MAX_COLS);
+            for (uint64_t l = line + 1; l < g->lines; l++)
+                clear_line(g, l);
+        } else if (mode == 2 || mode == 3) {
+            for (uint64_t l = grid_top(g); l < g->lines; l++)
+                clear_line(g, l);
+        }
+        break;
+    }
+    case 's':
+        g->saved_row = g->row;
+        g->saved_col = g->col;
+        break;
+    case 'u':
+        g->row = g->saved_row < g->rows ? g->saved_row : 0;
+        g->col = g->saved_col < g->cols ? g->saved_col : 0;
+        break;
+    case 'm':
+        colours(g);
+        break;
+    default:
+        break;                          /* unknown: swallowed */
+    }
+}
+
+/* ------------------------------------------------------------ bytes -- */
+
+static void feed_byte(struct grid *g, uint8_t b)
+{
+    if (g->state == ESCAPE) {
+        if (b == '[') {
+            g->state = CSI;
+            g->param_count = 0;
+            memset(g->params, 0, sizeof g->params);
+        } else {
+            g->state = TEXT;            /* ESC + something we don't know */
+        }
+        return;
+    }
+    if (g->state == CSI) {
+        if (b >= '0' && b <= '9') {
+            if (g->param_count == 0)
+                g->param_count = 1;
+            uint32_t *p = &g->params[g->param_count - 1];
+            if (*p < 100000)
+                *p = *p * 10 + (b - '0');
+        } else if (b == ';') {
+            if (g->param_count == 0)
+                g->param_count = 1;
+            if (g->param_count < (int)(sizeof g->params / sizeof g->params[0]))
+                g->param_count++;
+        } else if (b >= 0x40 && b <= 0x7E) {
+            g->state = TEXT;
+            run_csi(g, (char)b);
+        } else if (b < 0x20 || b > 0x7E) {
+            g->state = TEXT;            /* broken sequence: give up */
+        }
+        /* '?' and other intermediates: ignored */
+        return;
+    }
+
+    /* UTF-8. */
+    if (g->utf8_left > 0) {
+        if ((b & 0xC0) == 0x80) {
+            g->utf8 = (g->utf8 << 6) | (b & 0x3F);
+            if (--g->utf8_left == 0)
+                put_char(g, g->utf8);
+            return;
+        }
+        g->utf8_left = 0;
+        put_char(g, 0xFFFD);            /* cut short: then the new byte */
+    }
+    if (b == 0x1B) {
+        g->state = ESCAPE;
+    } else if (b < 0x80) {
+        put_char(g, b);
+    } else if (b >= 0xC2 && b <= 0xDF) {
+        g->utf8 = b & 0x1F;
+        g->utf8_left = 1;
+    } else if (b >= 0xE0 && b <= 0xEF) {
+        g->utf8 = b & 0x0F;
+        g->utf8_left = 2;
+    } else if (b >= 0xF0 && b <= 0xF4) {
+        g->utf8 = b & 0x07;
+        g->utf8_left = 3;
+    } else {
+        put_char(g, 0xFFFD);
+    }
+}
+
+void grid_feed(struct grid *g, const char *bytes, size_t length)
+{
+    for (size_t i = 0; i < length; i++)
+        feed_byte(g, (uint8_t)bytes[i]);
+    if (length > 0)
+        g->changes++;
+}
+
+/* ------------------------------------------------------------- text -- */
+
+static size_t put_utf8(char *out, uint32_t c)
+{
+    if (c < 0x80) {
+        out[0] = (char)c;
+        return 1;
+    }
+    if (c < 0x800) {
+        out[0] = (char)(0xC0 | (c >> 6));
+        out[1] = (char)(0x80 | (c & 0x3F));
+        return 2;
+    }
+    if (c < 0x10000) {
+        out[0] = (char)(0xE0 | (c >> 12));
+        out[1] = (char)(0x80 | ((c >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (c & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (c >> 18));
+    out[1] = (char)(0x80 | ((c >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((c >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (c & 0x3F));
+    return 4;
+}
+
+size_t grid_text(const struct grid *g, uint64_t a, int32_t ca, uint64_t b, int32_t cb,
+                 char *out, size_t size)
+{
+    size_t n = 0;
+    char bytes[4];
+    if (a < grid_oldest(g)) {
+        a = grid_oldest(g);
+        ca = 0;
+    }
+    for (uint64_t line = a; line <= b && line < g->lines; line++) {
+        const struct cell *c = grid_line(g, line);
+        int32_t from = line == a ? ca : 0;
+        int32_t to = line == b ? cb : g->cols;
+        if (to > g->cols)
+            to = g->cols;
+        /* No blanks at the end of a line (unless it wraps on). */
+        int32_t end = to;
+        bool wraps = g->wrapped[line % GRID_HISTORY] && line != b;
+        if (!wraps)
+            while (end > from && c[end - 1].ch == ' ')
+                end--;
+        for (int32_t i = from; i < end; i++) {
+            size_t k = put_utf8(bytes, c[i].ch);
+            if (n + k < size)
+                memcpy(out + n, bytes, k);
+            n += k;
+        }
+        if (line != b && !wraps) {
+            if (n + 1 < size)
+                out[n] = '\n';
+            n++;
+        }
+    }
+    if (size > 0)
+        out[n < size ? n : size - 1] = '\0';
+    return n;
+}

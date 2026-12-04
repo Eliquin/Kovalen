@@ -28,6 +28,7 @@ enum kobject_type {
     KOBJECT_FILE = 3,       /* an open file or directory (fs/vfs.h)   */
     KOBJECT_INPUT = 4,      /* the grabbed keyboard and mouse          */
     KOBJECT_DISPLAY = 5,    /* the screen, owned by a graphical program */
+    KOBJECT_TERMINAL = 6,   /* a terminal window's shell (proc/terminal.h) */
     KOBJECT_ANY  = 0,       /* handle_get only: "whatever type it is" */
 };
 

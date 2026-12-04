@@ -221,6 +221,14 @@ static inline long account_list(struct account_entry *out, size_t max)
  * ------------------------------------------------------------------------- */
 /* Take ALL keyboard and mouse input (only the foreground program may).
  * Returns a handle, or -EPERM / -EBUSY. Close it to give the input back. */
+/* A terminal: a shell of its own, for a terminal window (abi/syscall.h). */
+static inline int terminal_open(const char *cwd)
+{ return (int)syscall1(SYS_TERMINAL_OPEN, cwd); }
+static inline long terminal_read(int handle, char *buffer, size_t capacity)
+{ return syscall3(SYS_TERMINAL_READ, handle, buffer, capacity); }
+static inline long terminal_write(int handle, const void *data, size_t size, unsigned kind)
+{ return syscall4(SYS_TERMINAL_WRITE, handle, data, size, kind); }
+
 static inline int input_open(void)
 { return (int)syscall1(SYS_INPUT_OPEN, 0); }
 /* Up to `max` events; waits up to `timeout_ms` (TIMEOUT_FOREVER, or 0 to

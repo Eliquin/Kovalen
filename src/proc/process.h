@@ -147,6 +147,11 @@ struct process {
      * Lets the session tell "the user ended the desktop from a task
      * manager" (start it again) from "the user left it" (session.c). */
     int64_t            ended_by;
+    /* Its console when it runs in a terminal window (proc/terminal.h),
+     * else NULL (the real console). Inherited at spawn - from the parent,
+     * or from the kernel thread that starts it (a terminal's shell) - and
+     * held (a reference) until the descriptor is freed. */
+    struct terminal   *terminal;
 
     /* How to start: filled in by process_spawn for the first jump. */
     uint64_t           start_entry;
@@ -237,6 +242,9 @@ int64_t process_ended_by(struct process *p);
 
 /* Find a live or zombie process by id (new reference: process_put it). */
 struct process *process_find(int64_t pid);
+
+/* Is `p` the process `pid`, or started by it (directly or not)? */
+bool process_descends_from(struct process *p, int64_t pid);
 void process_put(struct process *p);
 
 /* The calling thread's process (NULL for kernel threads). */

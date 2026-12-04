@@ -9,7 +9,37 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#include "fs/vfs.h"
+#include "proc/cred.h"
+#include "lib/line_edit.h"
+
 #define SHELL_LINE_MAX 256
+#define SHELL_SU_DEPTH 8        /* nested `su`s that `exit` can undo   */
+#define SHELL_MAX_JOBS 16       /* background programs at once          */
+
+struct terminal;
+struct process;
+
+/*
+ * One shell's state. There is one shell on the console and one in each
+ * terminal window (proc/terminal.h); they run at the same time, so
+ * nothing a shell remembers may be global: it lives here, and every
+ * command finds its shell's with shell_session().
+ */
+struct shell_session {
+    struct terminal     *terminal;      /* NULL: the real console          */
+    char                 cwd[FILE_PATH_MAX];
+    struct line_history  history;       /* Up / Down                        */
+    /* The credentials before each `su`, newest last: what `exit` goes
+     * back to. */
+    struct cred          su_stack[SHELL_SU_DEPTH];
+    int                  su_depth;
+    struct process      *jobs[SHELL_MAX_JOBS];
+    bool                 ended;         /* terminal: `exit`, or window gone */
+};
+
+/* The calling thread's shell (the console's, unless it is a terminal's). */
+struct shell_session *shell_session(void);
 
 /* Split `line` in place into words separated by spaces; "double quotes"
  * keep spaces inside one word. Returns the number of words, or -1 if
@@ -25,12 +55,18 @@ int  shell_set_cwd(const char *path);
 int  shell_path(const char *typed, char *out);
 
 /* Read a line from the keyboard, with editing and history
- * (lib/line_edit.c). */
+ * (lib/line_edit.c). In a terminal whose window is gone: an empty line,
+ * and the session is marked ended. */
 void shell_read_line(char *line, size_t capacity);
 
 /* Ctrl+C: take a mark before a long job, then ask whether it was pressed
  * since. */
 uint64_t shell_break_mark(void);
 bool     shell_break_pressed(uint64_t mark);
+
+/* Prompt colours: escape codes in a terminal window, the screen's own
+ * colours on the console. */
+enum shell_color { SHELL_GREEN, SHELL_RED, SHELL_WHITE, SHELL_GRAY };
+void shell_color(enum shell_color color);
 
 #endif

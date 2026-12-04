@@ -9,8 +9,21 @@
 #include "lib/kprintf.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "proc/terminal.h"
+#include "sched/thread.h"
+#include "drivers/screen.h"
 
-static char cwd[FILE_PATH_MAX] = "/";
+/* The console's shell. Terminal windows' are made by shell_terminal_main
+ * (shell.c). */
+static struct shell_session console_session = { .cwd = "/" };
+
+struct shell_session *shell_session(void)
+{
+    struct thread *self = thread_current();
+    if (self != NULL && self->shell_session != NULL)
+        return self->shell_session;
+    return &console_session;
+}
 
 int shell_split(char *line, const char **words, int max)
 {
@@ -42,7 +55,7 @@ int shell_split(char *line, const char **words, int max)
 
 const char *shell_cwd(void)
 {
-    return cwd;
+    return shell_session()->cwd;
 }
 
 int shell_set_cwd(const char *path)
@@ -60,17 +73,14 @@ int shell_set_cwd(const char *path)
         err = cred_check(&me, &info, ACCESS_EXEC);
     }
     if (err == 0)
-        strlcpy(cwd, normal, sizeof cwd);
+        strlcpy(shell_session()->cwd, normal, sizeof shell_session()->cwd);
     return err;
 }
 
 int shell_path(const char *typed, char *out)
 {
-    return vfs_join(cwd, typed, out);
+    return vfs_join(shell_session()->cwd, typed, out);
 }
-
-/* The shell's history: Up and Down bring back earlier commands. */
-static struct line_history history;
 
 static void echo(const char *text, size_t length, void *context)
 {
@@ -81,10 +91,19 @@ static void echo(const char *text, size_t length, void *context)
 void shell_read_line(char *line, size_t capacity)
 {
     static const struct line_edit_io io = { .write = echo, .context = NULL };
+    struct shell_session *session = shell_session();
     struct line_editor editor;
-    line_edit_start(&editor, line, capacity, &history, &io);
+    line_edit_start(&editor, line, capacity, &session->history, &io);
     for (;;) {
-        enum line_edit_result result = line_edit_feed(&editor, tty_getc());
+        char c;
+        if (session->terminal == NULL) {
+            c = tty_getc();
+        } else if (terminal_read(session->terminal, &c, 1, false) < 0) {
+            session->ended = true;      /* the window is gone */
+            line[0] = '\0';
+            return;
+        }
+        enum line_edit_result result = line_edit_feed(&editor, c);
         if (result == LINE_EDIT_DONE)
             return;
         /* Ctrl+D on an empty line means nothing to the shell: keep going. */
@@ -93,10 +112,32 @@ void shell_read_line(char *line, size_t capacity)
 
 uint64_t shell_break_mark(void)
 {
-    return tty_interrupt_count();
+    struct terminal *t = shell_session()->terminal;
+    return t != NULL ? terminal_interrupts(t) : tty_interrupt_count();
 }
 
 bool shell_break_pressed(uint64_t mark)
 {
-    return tty_interrupt_count() != mark;
+    struct terminal *t = shell_session()->terminal;
+    /* A closed window counts as Ctrl+C: nobody is left to wait for. */
+    if (t != NULL && terminal_hung_up(t))
+        return true;
+    return shell_break_mark() != mark;
+}
+
+void shell_color(enum shell_color color)
+{
+    if (shell_session()->terminal != NULL) {
+        static const char *const codes[] = {
+            [SHELL_GREEN] = "\x1b[92m", [SHELL_RED] = "\x1b[91m",
+            [SHELL_WHITE] = "\x1b[97m", [SHELL_GRAY] = "\x1b[0m",
+        };
+        kprintf("%s", codes[color]);
+        return;
+    }
+    static const uint32_t colors[] = {
+        [SHELL_GREEN] = COLOR_GREEN, [SHELL_RED] = COLOR_RED,
+        [SHELL_WHITE] = COLOR_WHITE, [SHELL_GRAY] = COLOR_GRAY,
+    };
+    screen_set_color(colors[color]);
 }

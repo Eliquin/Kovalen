@@ -30,10 +30,12 @@
 #include "lib/errno.h"
 #include "mm/kheap.h"
 #include "session/session.h"
+#include "proc/terminal.h"
 
-#define MAX_JOBS 16
+#define MAX_JOBS SHELL_MAX_JOBS
 
-static struct process *jobs[MAX_JOBS];
+/* The background jobs are the shell's session's (common.h). */
+#define jobs (shell_session()->jobs)
 
 /* "exit code 0", "killed", "crashed: Page fault" */
 static void describe_exit(int code, char *text, size_t size)
@@ -67,19 +69,28 @@ void jobs_reap(void)
 
 int jobs_wait_foreground(struct process *p)
 {
-    uint64_t interrupts = tty_interrupt_count();
+    struct terminal *terminal = shell_session()->terminal;
+    uint64_t interrupts = shell_break_mark();
     bool killed = false;
     int code;
-    process_set_foreground(process_pid(p));     /* it gets the keyboard */
-    /* Check for Ctrl+C 20 times a second. */
+    /* It gets the keyboard: the console's, or its terminal window's. */
+    if (terminal != NULL)
+        terminal_set_foreground(terminal, process_pid(p));
+    else
+        process_set_foreground(process_pid(p));
+    /* Check for Ctrl+C (or a closed window) 20 times a second. */
     while (process_wait(p, &code, false, timer_deadline_ms(50)) == -ETIMEDOUT) {
-        if (!killed && tty_interrupt_count() != interrupts) {
+        if (!killed && shell_break_pressed(interrupts)) {
             kprintf("^C\n");
             process_kill(p);
             killed = true;
         }
     }
-    process_set_foreground(0);                  /* the shell gets it back */
+    /* The shell gets it back. */
+    if (terminal != NULL)
+        terminal_set_foreground(terminal, 0);
+    else
+        process_set_foreground(0);
     if (code != 0)
         report_exit(p, code);
     process_release(p);
@@ -117,8 +128,11 @@ void cmd_run(const char *args)
     }
 
     struct process *p;
+    /* SPAWN_FOREGROUND gives it the CONSOLE's keyboard; in a terminal
+     * window, jobs_wait_foreground hands it the window's instead. */
+    bool console = shell_session()->terminal == NULL;
     int err = process_spawn_flags(words[0], words, (size_t)count, NULL, shell_cwd(),
-                                  background ? 0 : SPAWN_FOREGROUND, &p);
+                                  background || !console ? 0 : SPAWN_FOREGROUND, &p);
     if (err < 0) {
         kprintf("run: can't start '%s': %s\n", words[0], error_name(err));
         return;
@@ -141,6 +155,10 @@ void cmd_desktop(const char *args)
 {
     if (args != NULL && args[0] != '\0') {
         kprintf("Usage: desktop   (start the graphical desktop)\n");
+        return;
+    }
+    if (shell_session()->terminal != NULL) {
+        kprintf("desktop: you are in it already (this is a terminal window)\n");
         return;
     }
     const char *why_not = session_desktop_unavailable();
@@ -212,6 +230,19 @@ void cmd_programs(const char *args)
     kprintf("Programs (start one with 'run <name>'):\n");
     for (size_t i = 0; i < count; i++)
         kprintf("  %s\n", program_name(i));
+}
+
+void jobs_release_all(void)
+{
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (jobs[i] == NULL)
+            continue;
+        process_kill(jobs[i]);
+        int code;
+        process_wait(jobs[i], &code, false, timer_deadline_ms(2000));
+        process_release(jobs[i]);
+        jobs[i] = NULL;
+    }
 }
 
 void jobs_stop_all(void)

@@ -721,6 +721,14 @@ static void take_event(struct wm_event *out)
 
 int wm_wait_event(struct wm_event *out, uint64_t timeout_ms)
 {
+    return wm_wait_event_or(out, timeout_ms, -1, NULL);
+}
+
+int wm_wait_event_or(struct wm_event *out, uint64_t timeout_ms, int extra,
+                     uint32_t *extra_ready)
+{
+    if (extra_ready != NULL)
+        *extra_ready = 0;
     uint64_t start = uptime_ms();
     for (;;) {
         if (wm.count > 0) {
@@ -751,13 +759,21 @@ int wm_wait_event(struct wm_event *out, uint64_t timeout_ms)
                         wait = retry;
                 }
             }
-            struct handle_wait items[2] = {
+            struct handle_wait items[3] = {
                 { .handle = wm.events, .wanted = HANDLE_READABLE },
                 { .handle = wm.server, .wanted = 0 },
+                { .handle = extra, .wanted = HANDLE_READABLE },
             };
-            long ready = handle_wait(items, 2, wait);
+            long ready = handle_wait(items, extra >= 0 ? 3 : 2, wait);
             if (ready < 0)
                 return (int)ready;
+            if (extra >= 0 && items[2].ready != 0) {
+                if (items[0].ready & HANDLE_READABLE && drain_messages() < 0)
+                    push_gone();
+                if (extra_ready != NULL)
+                    *extra_ready = items[2].ready;
+                return 2;
+            }
             if (items[0].ready & HANDLE_READABLE) {
                 int err = drain_messages();
                 if (err < 0)

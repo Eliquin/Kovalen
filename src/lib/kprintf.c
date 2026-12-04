@@ -13,6 +13,7 @@
 #include "lib/panic.h"
 #include "arch/x86_64/idt.h"
 #include "arch/x86_64/cpu.h"
+#include "proc/terminal.h"
 
 /* ================================== output to the screen + serial port === */
 
@@ -173,8 +174,22 @@ static void console_unlock(void)
     console_catch_up();                 /* anything that came meanwhile */
 }
 
+/* A terminal window's shell, or a program in one: its text goes to the
+ * window (proc/terminal.h), not to the screen. Never during a panic. */
+static struct terminal *redirected(void)
+{
+    if (panic_in_progress() || in_interrupt())
+        return NULL;
+    return terminal_current();
+}
+
 void kvprintf(const char *format, va_list args)
 {
+    struct terminal *t = redirected();
+    if (t != NULL) {
+        terminal_vprintf(t, format, args);
+        return;
+    }
     if (in_interrupt()) {
         if (!spin_trylock(&console_lock)) {
             kvformat(park_char, NULL, format, args);    /* see the top */
@@ -266,6 +281,11 @@ void console_write_line(const char *screen_text, size_t screen_length,
 void console_write(const char *text, size_t length)
 {
     KASSERT(!in_interrupt());
+    struct terminal *t = redirected();
+    if (t != NULL) {
+        terminal_write(t, text, length, false);
+        return;
+    }
     console_lock_for_output();
     for (size_t i = 0; i < length; i++)
         kputc(text[i]);

@@ -322,6 +322,24 @@ def calculator(path):
     finish(img, path)
 
 
+def terminal(path):
+    """Terminal: a black console window with a prompt and a cursor."""
+    img = canvas()
+    shape = Image.new("L", img.size, 0)
+    ImageDraw.Draw(shape).rounded_rectangle([s(4), s(7), s(44), s(41)], radius=s(3.5), fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (52, 56, 66, 255),
+                                                 (22, 24, 30, 255)), shape))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([s(7), s(13), s(41), s(38)], radius=s(1.5), fill=(12, 12, 12, 255))
+    for i in range(3):                                                   # title bar buttons
+        d.ellipse([s(34 - i * 4), s(9), s(36.5 - i * 4), s(11.5)], fill=(150, 156, 170, 255))
+    d.line([s(11), s(18), s(17), s(23), s(11), s(28)], fill=(22, 198, 12, 255), width=SS * 2,
+           joint="curve")                                                # ">"
+    d.rectangle([s(20), s(26), s(28), s(28)], fill=(204, 204, 204, 255))   # "_"
+    d.line([s(11), s(33), s(30), s(33)], fill=(90, 90, 90, 255), width=SS)   # older output
+    finish(img, path)
+
+
 def wallpaper(path, w=960, h=540):
     """Soft glowing shapes on a deep blue-violet gradient."""
     img = Image.new("RGB", (w, h))
@@ -371,6 +389,7 @@ def main():
     notepad(f"{out}/notepad.bmp")
     task_manager(f"{out}/taskmgr.bmp")
     calculator(f"{out}/calc.bmp")
+    terminal(f"{out}/terminal.bmp")
     wallpaper(f"{out}/wallpaper.bmp")
     print("wrote", out)
 

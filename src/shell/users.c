@@ -39,12 +39,10 @@
 #include "lib/errno.h"
 
 #define MAX_WORDS   16
-#define SU_DEPTH    8           /* nested `su`s that `exit` can undo */
+#define SU_DEPTH    SHELL_SU_DEPTH
 
-/* The credentials before each `su`, newest last: what `exit` goes back to.
- * Only the shell's one thread touches this. */
-static struct cred su_stack[SU_DEPTH];
-static int su_depth;
+/* The credentials before each `su` are in the shell's session (common.h):
+ * each terminal window has its own. */
 
 bool shell_is_root(void)
 {
@@ -147,23 +145,29 @@ void cmd_su(const char *args)
                 name);
         return;
     }
-    if (su_depth == SU_DEPTH) {
+    struct shell_session *session = shell_session();
+    if (session->su_depth == SU_DEPTH) {
         kprintf("su: %d nested su's is the limit; 'exit' leaves one\n", SU_DEPTH);
         return;
     }
-    su_stack[su_depth++] = cred_set_current((struct cred){ a.uid, a.gid });
+    session->su_stack[session->su_depth++] = cred_set_current((struct cred){ a.uid, a.gid });
     kprintf("You are %s now; 'exit' goes back.\n", a.name);
 }
 
 void cmd_exit(const char *args)
 {
     (void)args;
-    if (su_depth == 0) {
+    struct shell_session *session = shell_session();
+    if (session->su_depth == 0) {
+        if (session->terminal != NULL) {
+            session->ended = true;      /* closes the terminal window */
+            return;
+        }
         /* The console IS the session: there is nothing to leave to. */
         kprintf("exit: no 'su' to leave. 'shutdown' or 'reboot' end the session.\n");
         return;
     }
-    cred_set_current(su_stack[--su_depth]);
+    cred_set_current(session->su_stack[--session->su_depth]);
     char number[16];
     struct cred me = cred_current();
     kprintf("You are %s again.\n", account_user_name(me.uid, number, sizeof number));

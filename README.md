@@ -79,7 +79,10 @@ understand all of it.
   were, a save that can't lose the old file), **Calculator** (Windows 11
   style: memory, history, exact decimal display), **Task Manager**
   (Windows 11 style: processes with CPU and memory, end task, a live
-  graph per processor)
+  graph per processor), **Terminal** (the shell in a window - as many as
+  you like, each with its own working directory, history, `su` and
+  background jobs; programs started there print into it and read what is
+  typed there; scrollback, select and copy, paste)
 - **Settings** the Linux way, standardised the macOS way: every program
   keeps its settings in a small text file (`/config/notepad.conf`) that
   holds only what you changed, over LearnOS's defaults in
@@ -319,6 +322,9 @@ Read the files in the order the computer runs them:
 | 81 | `src/fs/ntfs.c` | **NTFS:** the MFT, attributes and run lists, fixups, B-tree folders, LZNT1 compression |
 | 82 | `src/fs/exfat.c` | **exFAT:** FAT's successor - entry sets, checksums, "no FAT chain" files |
 | 83 | `user/programs/files/menu.c`, `properties.c` | **Right-click menus and Properties:** one function that measures, draws and hit-tests; counting a huge folder without freezing the window; showing only what the kernel would allow |
+| 84 | `src/proc/terminal.h`, `terminal.c` | **Terminals:** a pseudo-terminal - two rings, a foreground of its own, hanging up when the window closes |
+| 85 | `src/shell/common.h` (`struct shell_session`), `shell.c` (`shell_terminal_main`) | Many shells at once: everything a shell remembers moved into a session; where `kprintf` goes (`src/lib/kprintf.c`) |
+| 86 | `user/programs/terminal/grid.c`, `main.c` | **The Terminal window:** the same escape codes as the console, scrollback in a ring of lines, selecting across wrapped lines |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -365,8 +371,14 @@ ever hangs, **Ctrl+Alt+Backspace** takes the keyboard back (then Ctrl+C).
 
 **The desktop** starts by itself after the boot. Double-click an icon or use the Start
 button (or the Windows key) to start Files, Notepad, the Calculator, the
-Task Manager, the Image Viewer or the Graphics Demo; in the Start menu
-just type to search. In Files, double-click a text file to open it in
+Terminal, the Task Manager, the Image Viewer or the Graphics Demo; in the
+Start menu just type to search. **The Terminal** is the same shell as the
+console, in a window: right-click the desktop for "Open terminal", or in
+Files right-click the empty list or a place for "Open terminal here".
+Select text by dragging; right-click copies it (or pastes when nothing is
+selected), as do Ctrl+C (with a selection; without one it stops the
+program) and Ctrl+V. The wheel and Shift+Page Up/Down scroll back;
+`exit` closes it. In Files, double-click a text file to open it in
 Notepad, a picture to open it in the Image Viewer. Right-click (or the
 Menu key, or Shift+F10) an item, the empty list, a place or a desktop
 icon for its menu; **Properties** (Alt+Enter) shows its size, dates and

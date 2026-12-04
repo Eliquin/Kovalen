@@ -94,6 +94,13 @@ int wm_window_set_title(struct wm_window *window, const char *title);
 /* Wait up to timeout_ms (0: just look; TIMEOUT_FOREVER) for an event.
  * 1 (an event in *out), 0 (timeout), or a negative error. */
 int wm_wait_event(struct wm_event *out, uint64_t timeout_ms);
+/* The same, also watching handle `extra` of the program's own (a
+ * terminal, a port): 2 when it is ready - readable or hung up, in
+ * *extra_ready (HANDLE_*) - before the next event. Window events still
+ * waiting are kept for the next call. Only with a desktop (not
+ * standalone, where `extra` is not watched). */
+int wm_wait_event_or(struct wm_event *out, uint64_t timeout_ms, int extra,
+                     uint32_t *extra_ready);
 
 /* True if running without the desktop (the window is the screen). */
 bool wm_standalone(void);

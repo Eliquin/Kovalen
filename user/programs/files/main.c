@@ -1336,9 +1336,24 @@ bool command_run(enum command c)
 
 /* ------------------------------------------------------ context menus -- */
 
-/* Menu actions: the commands, and two for the places pane. */
-enum { ACTION_PLACE_OPEN = CMD_COUNT, ACTION_PLACE_PROPERTIES };
+/* Menu actions: the commands, a few for the places pane, and the
+ * terminal. */
+enum { ACTION_PLACE_OPEN = CMD_COUNT, ACTION_PLACE_PROPERTIES, ACTION_PLACE_TERMINAL,
+       ACTION_TERMINAL };
 static char menu_place[FILE_PATH_MAX];     /* the place right-clicked */
+
+/* A Terminal window whose shell starts in `folder`. It needs the
+ * desktop (standalone, the console is the terminal). */
+static bool terminal_possible(const char *folder)
+{
+    return folder[0] != '\0' && !wm_standalone();
+}
+
+static void open_terminal(const char *folder)
+{
+    if (terminal_possible(folder))
+        launch_with("terminal", NULL, folder, path_is_root(folder) ? "/" : path_name(folder));
+}
 
 static void menu_action(int action)
 {
@@ -1346,6 +1361,10 @@ static void menu_action(int action)
         navigate(menu_place, true);
     else if (action == ACTION_PLACE_PROPERTIES)
         show_properties(menu_place);
+    else if (action == ACTION_PLACE_TERMINAL)
+        open_terminal(menu_place);
+    else if (action == ACTION_TERMINAL)
+        open_terminal(ui.list.path);
     else if (action >= 0 && action < CMD_COUNT && command_enabled((enum command)action))
         command_run((enum command)action);
 }
@@ -1377,6 +1396,9 @@ static void open_context_menu(int32_t x, int32_t y)
         items[n++] = separator;
         items[n++] = command_item(CMD_PASTE, "Ctrl+V", false);
         items[n++] = command_item(CMD_NEW_FOLDER, "Ctrl+Shift+N", false);
+        items[n++] = separator;
+        items[n++] = (struct menu_item){ "Open terminal here", NULL, ACTION_TERMINAL,
+                                         terminal_possible(ui.list.path), false };
     }
     items[n++] = separator;
     items[n++] = command_item(CMD_PROPERTIES, "Alt+Enter", false);
@@ -1390,10 +1412,12 @@ static void open_place_menu(int place, int32_t x, int32_t y)
     strlcpy(menu_place, ui.places[place].path, sizeof menu_place);
     const struct menu_item items[] = {
         { "Open", NULL, ACTION_PLACE_OPEN, true, true },
+        { "Open terminal here", NULL, ACTION_PLACE_TERMINAL, terminal_possible(menu_place),
+          false },
         separator,
         { "Properties", NULL, ACTION_PLACE_PROPERTIES, true, false },
     };
-    menu_show(x, y, items, 3, menu_action);
+    menu_show(x, y, items, 4, menu_action);
 }
 
 /* The Menu key / Shift+F10: the menu at the focused row (or the top of

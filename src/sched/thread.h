@@ -63,6 +63,8 @@ enum thread_state {
 typedef int (*thread_entry_t)(void *argument);
 
 struct process;
+struct terminal;
+struct shell_session;
 
 struct thread {
     /* Where the thread's stack pointer was when it was switched out.
@@ -113,6 +115,13 @@ struct thread {
     void              *fpu_state;       /* its saved FPU/SSE registers       */
     bool               interruptible;   /* in an interruptible wait?         */
     volatile bool      stop_requested;  /* thread_interrupt() was called     */
+    /* A kernel thread's terminal (proc/terminal.h): where its console
+     * output goes and its input comes from; NULL = the real console. A
+     * program's threads use their process's instead. The thread holds a
+     * reference while this is set. */
+    struct terminal   *terminal;
+    /* The shell session this thread runs (shell/common.h), or NULL. */
+    struct shell_session *shell_session;
 };
 
 /*
@@ -171,6 +180,8 @@ const char *thread_state_name(enum thread_state state);
  * interrupts off, or while holding a spinlock.
  */
 void sched_assert_may_block(void);
+/* The same question, answered instead of enforced. */
+bool sched_may_block(void);
 
 /* Turn the code that is running now (kmain, on its boot stack) into the
  * first thread, and create the idle thread. Interrupts must be off. */

@@ -26,6 +26,8 @@ const struct app apps[] = {
       "notepad", NULL, true, NULL },
     { "calc", "Calculator", "Add, subtract, multiply and divide, with memory and history",
       "calc", NULL, false, NULL },
+    { "terminal", "Terminal", "The command line in a window: the shell, its commands and programs",
+      "terminal", NULL, true, NULL },
     { "taskmgr", "Task Manager", "See what is running and how busy each processor is; end a program",
       "taskmgr", NULL, false, NULL },
     { "imgview", "Image Viewer", "Look at pictures: zoom, move around, see the next one",
@@ -268,6 +270,19 @@ int app_of_process(int64_t pid)
     for (int i = 0; i < MAX_CHILDREN; i++)
         if (children[i].used && children[i].pid == pid)
             return children[i].app;
+    /* Not started by us (Files opened it, say): the catalog entry that
+     * starts the same program, so its window joins that taskbar button. */
+    static struct process_entry list[128];
+    long count = process_list(list, sizeof list / sizeof list[0]);
+    for (long i = 0; i < count; i++) {
+        if (list[i].pid != pid)
+            continue;
+        for (int a = 0; a < app_count; a++)
+            if (apps[a].program != NULL && apps[a].argument == NULL &&
+                strcmp(apps[a].program, list[i].name) == 0)
+                return a;
+        break;
+    }
     return -1;
 }
 

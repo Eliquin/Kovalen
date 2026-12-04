@@ -1,0 +1,510 @@
+/*
+ * terminal.c - the console of a terminal window. See terminal.h.
+ *
+ * Two rings, one lock:
+ *
+ *     output  the shell and its programs write, the window reads (64 KiB:
+ *             a long `ls` must not stall the shell on every line)
+ *     input   the window writes what is typed, the shell / the foreground
+ *             program reads
+ *
+ * The lock is a spinlock taken with interrupts off, as the wait queues
+ * want it. Nothing here prints while holding it (kprintf could end up
+ * here again).
+ */
+#include "proc/terminal.h"
+#include "proc/object.h"
+#include "proc/process.h"
+#include "proc/uaccess.h"
+#include "abi/syscall.h"
+#include "input/tty.h"
+#include "sched/thread.h"
+#include "sched/wait.h"
+#include "sched/poll.h"
+#include "sync/spinlock.h"
+#include "mm/kheap.h"
+#include "lib/format.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+#include "lib/klog.h"
+#include "fs/vfs.h"
+#include "shell/shell.h"
+#include "arch/x86_64/idt.h"
+
+/* At most this many terminal windows at once: each has a kernel thread
+ * and 65 KiB of buffers, and a program must not be able to open them
+ * without end. */
+#define TERMINALS_MAX 16
+
+/* Bytes of input taken per SYS_TERMINAL_WRITE (on the kernel stack). */
+#define WRITE_CHUNK 1024
+
+struct terminal {
+    struct kobject    object;           /* first: see proc/object.h */
+    struct spinlock   lock;
+
+    char             *output;           /* TERMINAL_OUTPUT_SIZE bytes */
+    size_t            out_head, out_tail;   /* write at head, read at tail */
+    char              input[TERMINAL_INPUT_SIZE];
+    size_t            in_head, in_tail;
+
+    struct wait_queue readers;          /* input readers                  */
+    struct wait_queue writers;          /* waiting for room in the output */
+    struct wait_queue foreground_waiters;
+
+    uint64_t          interrupts;       /* Ctrl+C presses                 */
+    int64_t           foreground;       /* pid, 0: the shell              */
+    uint64_t          foreground_generation;
+    int64_t           owner;            /* the window's program           */
+    bool              hung_up;          /* the window let go              */
+    bool              shell_done;       /* the shell ended                */
+};
+
+static struct spinlock count_lock = SPINLOCK_INIT("terminal count");
+static unsigned terminal_count;
+
+/* ------------------------------------------------------------- rings -- */
+
+static size_t out_used(const struct terminal *t)
+{
+    return (t->out_head - t->out_tail) % TERMINAL_OUTPUT_SIZE;
+}
+
+static size_t out_room(const struct terminal *t)
+{
+    return TERMINAL_OUTPUT_SIZE - 1 - out_used(t);    /* one slot stays empty */
+}
+
+static size_t in_used(const struct terminal *t)
+{
+    return (t->in_head - t->in_tail) % TERMINAL_INPUT_SIZE;
+}
+
+static size_t in_room(const struct terminal *t)
+{
+    return TERMINAL_INPUT_SIZE - 1 - in_used(t);
+}
+
+/* --------------------------------------------------------- the object -- */
+
+static void terminal_destroy(struct kobject *object)
+{
+    struct terminal *t = (struct terminal *)object;
+    kfree(t->output);
+    kfree(t);
+    uint64_t flags = spin_lock_irqsave(&count_lock);
+    terminal_count--;
+    spin_unlock_irqrestore(&count_lock, flags);
+}
+
+/* The window closed its handle (or ended): hang up. Everyone waiting
+ * wakes: the shell sees -EPIPE and ends, programs too. */
+static void terminal_handle_closed(struct kobject *object, uint32_t rights)
+{
+    (void)rights;
+    struct terminal *t = (struct terminal *)object;
+    uint64_t flags = spin_lock_irqsave(&t->lock);
+    t->hung_up = true;
+    t->out_tail = t->out_head;          /* nobody will show it */
+    wait_queue_wake_all(&t->readers);
+    wait_queue_wake_all(&t->writers);
+    wait_queue_wake_all(&t->foreground_waiters);
+    spin_unlock_irqrestore(&t->lock, flags);
+}
+
+static uint32_t terminal_poll(struct kobject *object, uint32_t rights)
+{
+    (void)rights;
+    struct terminal *t = (struct terminal *)object;
+    uint64_t flags = spin_lock_irqsave(&t->lock);
+    uint32_t ready = (out_used(t) > 0 ? HANDLE_READABLE : 0) |
+                     (t->shell_done ? HANDLE_HUNG_UP : 0);
+    spin_unlock_irqrestore(&t->lock, flags);
+    return ready;
+}
+
+static const struct kobject_ops terminal_ops = {
+    .destroy = terminal_destroy,
+    .handle_closed = terminal_handle_closed,
+    .poll = terminal_poll,
+};
+
+void terminal_get(struct terminal *t)
+{
+    kobject_get(&t->object);
+}
+
+void terminal_put(struct terminal *t)
+{
+    kobject_put(&t->object);
+}
+
+struct terminal *terminal_current(void)
+{
+    if (in_interrupt())
+        return NULL;
+    struct thread *self = thread_current();
+    if (self == NULL)
+        return NULL;
+    if (self->process != NULL)
+        return self->process->terminal;
+    return self->terminal;
+}
+
+/* ------------------------------------------------------------ output -- */
+
+long terminal_write(struct terminal *t, const char *data, size_t length, bool interruptible)
+{
+    bool may_block = sched_may_block();
+    size_t done = 0;
+    long result = 0;
+    uint64_t flags = spin_lock_irqsave(&t->lock);
+    while (done < length) {
+        if (t->hung_up) {
+            done = length;              /* thrown away, as if shown */
+            break;
+        }
+        size_t room = out_room(t);
+        if (room == 0) {
+            if (!may_block)
+                break;                  /* can't wait: drop the rest */
+            int err = interruptible
+                ? wait_queue_wait_interruptible(&t->writers, &t->lock, WAIT_FOREVER)
+                : wait_queue_wait(&t->writers, &t->lock, WAIT_FOREVER);
+            if (err == -EINTR) {
+                result = -EINTR;
+                break;
+            }
+            continue;
+        }
+        size_t n = length - done < room ? length - done : room;
+        for (size_t i = 0; i < n; i++) {
+            t->output[t->out_head] = data[done + i];
+            t->out_head = (t->out_head + 1) % TERMINAL_OUTPUT_SIZE;
+        }
+        done += n;
+    }
+    spin_unlock_irqrestore(&t->lock, flags);
+    poll_notify(&t->object);            /* the window has something to show */
+    if (result < 0 && done == 0)
+        return result;
+    return (long)done;
+}
+
+/* kprintf collects its characters here and hands them over in pieces. */
+struct print_buffer {
+    struct terminal *t;
+    size_t           length;
+    char             text[128];
+};
+
+static void print_emit(char c, void *context)
+{
+    struct print_buffer *b = context;
+    b->text[b->length++] = c;
+    if (b->length == sizeof b->text) {
+        terminal_write(b->t, b->text, b->length, false);
+        b->length = 0;
+    }
+}
+
+void terminal_vprintf(struct terminal *t, const char *format, va_list args)
+{
+    struct print_buffer b = { .t = t, .length = 0 };
+    kvformat(print_emit, &b, format, args);
+    if (b.length > 0)
+        terminal_write(t, b.text, b.length, false);
+}
+
+/* ------------------------------------------------------------- input -- */
+
+long terminal_read(struct terminal *t, char *out, size_t max, bool interruptible)
+{
+    sched_assert_may_block();
+    if (max == 0)
+        return 0;
+    uint64_t flags = spin_lock_irqsave(&t->lock);
+    long result = 0;
+    while (in_used(t) == 0) {
+        if (t->hung_up) {
+            result = -EPIPE;
+            break;
+        }
+        int err = interruptible
+            ? wait_queue_wait_interruptible(&t->readers, &t->lock, WAIT_FOREVER)
+            : wait_queue_wait(&t->readers, &t->lock, WAIT_FOREVER);
+        if (err == -EINTR) {
+            result = -EINTR;
+            break;
+        }
+    }
+    if (result == 0) {
+        size_t count = 0;
+        while (count < max && t->in_head != t->in_tail) {
+            out[count++] = t->input[t->in_tail];
+            t->in_tail = (t->in_tail + 1) % TERMINAL_INPUT_SIZE;
+        }
+        result = (long)count;
+    }
+    spin_unlock_irqrestore(&t->lock, flags);
+    return result;
+}
+
+/* Lock held. Whole or nothing, so a reader never sees half a sequence. */
+static bool put_input_locked(struct terminal *t, const char *bytes, size_t n)
+{
+    if (n == 0 || n > in_room(t))
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        t->input[t->in_head] = bytes[i];
+        t->in_head = (t->in_head + 1) % TERMINAL_INPUT_SIZE;
+    }
+    wait_queue_wake_all(&t->readers);
+    return true;
+}
+
+uint64_t terminal_interrupts(struct terminal *t)
+{
+    uint64_t flags = spin_lock_irqsave(&t->lock);
+    uint64_t n = t->interrupts;
+    spin_unlock_irqrestore(&t->lock, flags);
+    return n;
+}
+
+bool terminal_hung_up(struct terminal *t)
+{
+    uint64_t flags = spin_lock_irqsave(&t->lock);
+    bool gone = t->hung_up;
+    spin_unlock_irqrestore(&t->lock, flags);
+    return gone;
+}
+
+/* -------------------------------------------------------- foreground -- */
+
+void terminal_set_foreground(struct terminal *t, int64_t pid)
+{
+    uint64_t flags = spin_lock_irqsave(&t->lock);
+    t->foreground = pid;
+    t->foreground_generation++;
+    wait_queue_wake_all(&t->foreground_waiters);
+    spin_unlock_irqrestore(&t->lock, flags);
+}
+
+int terminal_wait_for_foreground(struct terminal *t, struct process *p)
+{
+    for (;;) {
+        uint64_t flags = spin_lock_irqsave(&t->lock);
+        if (t->hung_up) {
+            spin_unlock_irqrestore(&t->lock, flags);
+            return -EPIPE;
+        }
+        int64_t foreground = t->foreground;
+        uint64_t generation = t->foreground_generation;
+        spin_unlock_irqrestore(&t->lock, flags);
+
+        /* Asked outside our lock: process.c takes its own. */
+        if (foreground != 0 && process_descends_from(p, foreground))
+            return 0;
+
+        flags = spin_lock_irqsave(&t->lock);
+        int err = 0;
+        while (err == 0 && generation == t->foreground_generation && !t->hung_up)
+            err = wait_queue_wait_interruptible(&t->foreground_waiters, &t->lock,
+                                                WAIT_FOREVER);
+        spin_unlock_irqrestore(&t->lock, flags);
+        if (err == -EINTR)
+            return -EINTR;
+    }
+}
+
+int64_t terminal_owner(const struct terminal *t)
+{
+    return t->owner;
+}
+
+void terminal_shell_ended(struct terminal *t)
+{
+    uint64_t flags = spin_lock_irqsave(&t->lock);
+    t->shell_done = true;
+    t->hung_up = true;                  /* programs left over: no more input */
+    wait_queue_wake_all(&t->readers);
+    wait_queue_wake_all(&t->foreground_waiters);
+    spin_unlock_irqrestore(&t->lock, flags);
+    poll_notify(&t->object);
+}
+
+/* ------------------------------------------------------ system calls -- */
+
+struct shell_start {
+    struct terminal *t;
+    char             cwd[FILE_PATH_MAX];
+};
+
+static int terminal_thread(void *argument)
+{
+    struct shell_start *start = argument;
+    struct terminal *t = start->t;
+    char cwd[FILE_PATH_MAX];
+    strlcpy(cwd, start->cwd, sizeof cwd);
+    kfree(start);
+    shell_terminal_main(t, cwd);        /* takes over our reference */
+    return 0;
+}
+
+int64_t sys_terminal_open(uint64_t cwd_address, uint64_t a2, uint64_t a3, uint64_t a4,
+                          uint64_t a5)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    struct process *self = process_current();
+    struct shell_start *start = kzalloc(sizeof *start);
+    if (start == NULL)
+        return -ENOMEM;
+    strlcpy(start->cwd, "/", sizeof start->cwd);
+    if (cwd_address != 0) {
+        char typed[FILE_PATH_MAX];
+        long n = copy_string_from_user(typed, (const char *)cwd_address, sizeof typed);
+        if (n < 0) {
+            kfree(start);
+            return n;
+        }
+        if (typed[0] != '\0' && vfs_join(self->cwd, typed, start->cwd) < 0)
+            strlcpy(start->cwd, "/", sizeof start->cwd);
+    }
+
+    uint64_t flags = spin_lock_irqsave(&count_lock);
+    bool full = terminal_count >= TERMINALS_MAX;
+    if (!full)
+        terminal_count++;
+    spin_unlock_irqrestore(&count_lock, flags);
+    if (full) {
+        kfree(start);
+        return -EAGAIN;
+    }
+
+    struct terminal *t = kzalloc(sizeof *t);
+    char *output = kmalloc(TERMINAL_OUTPUT_SIZE);
+    if (t == NULL || output == NULL) {
+        kfree(t);
+        kfree(output);
+        kfree(start);
+        flags = spin_lock_irqsave(&count_lock);
+        terminal_count--;
+        spin_unlock_irqrestore(&count_lock, flags);
+        return -ENOMEM;
+    }
+    kobject_init(&t->object, KOBJECT_TERMINAL, &terminal_ops);   /* our reference */
+    t->lock = (struct spinlock)SPINLOCK_INIT("terminal");
+    t->output = output;
+    wait_queue_init(&t->readers, "terminal input");
+    wait_queue_init(&t->writers, "terminal output");
+    wait_queue_init(&t->foreground_waiters, "terminal foreground");
+    t->owner = process_pid(self);
+
+    int handle = handle_install(&self->handles, &t->object, RIGHT_READ | RIGHT_WRITE);
+    if (handle < 0) {
+        kfree(start);
+        terminal_put(t);
+        return handle;
+    }
+    /* The shell: a kernel thread, running as the caller (threads take
+     * their creator's credentials), with our reference. */
+    start->t = t;
+    struct thread *shell = thread_create("terminal shell", terminal_thread, start);
+    if (shell == NULL) {
+        kfree(start);
+        terminal_shell_ended(t);
+        terminal_put(t);
+        return handle;                  /* the window sees HUNG_UP at once */
+    }
+    thread_detach(shell);
+    return handle;
+}
+
+int64_t sys_terminal_read(uint64_t h, uint64_t buffer, uint64_t capacity, uint64_t a4,
+                          uint64_t a5)
+{
+    (void)a4; (void)a5;
+    if (capacity == 0)
+        return 0;
+    if (!user_range_ok(buffer, capacity))
+        return -EFAULT;
+    struct kobject *object;
+    int err = handle_get(&process_current()->handles, (int)h, KOBJECT_TERMINAL, RIGHT_READ,
+                         &object, NULL);
+    if (err < 0)
+        return err;
+    struct terminal *t = (struct terminal *)object;
+
+    char chunk[1024];
+    size_t want = capacity < sizeof chunk ? capacity : sizeof chunk;
+    uint64_t flags = spin_lock_irqsave(&t->lock);
+    size_t count = 0;
+    while (count < want && t->out_tail != t->out_head) {
+        chunk[count++] = t->output[t->out_tail];
+        t->out_tail = (t->out_tail + 1) % TERMINAL_OUTPUT_SIZE;
+    }
+    bool ended = count == 0 && t->shell_done;
+    if (count > 0)
+        wait_queue_wake_all(&t->writers);
+    spin_unlock_irqrestore(&t->lock, flags);
+    kobject_put(object);
+
+    if (ended)
+        return -EPIPE;
+    if (count > 0 && copy_to_user((void *)buffer, chunk, count) < 0)
+        return -EFAULT;
+    return (int64_t)count;
+}
+
+int64_t sys_terminal_write(uint64_t h, uint64_t data, uint64_t size, uint64_t kind,
+                           uint64_t a5)
+{
+    (void)a5;
+    if (kind != TERMINAL_INPUT_KEYS && kind != TERMINAL_INPUT_TEXT)
+        return -EINVAL;
+    if (!user_range_ok(data, size))
+        return -EFAULT;
+    /* At most a buffer's worth per call (the window sends again). */
+    if (size > WRITE_CHUNK)
+        size = WRITE_CHUNK - WRITE_CHUNK % (kind == TERMINAL_INPUT_KEYS
+                                            ? sizeof(struct input_event) : 1);
+    struct kobject *object;
+    int err = handle_get(&process_current()->handles, (int)h, KOBJECT_TERMINAL, RIGHT_WRITE,
+                         &object, NULL);
+    if (err < 0)
+        return err;
+    struct terminal *t = (struct terminal *)object;
+
+    uint8_t copy[WRITE_CHUNK];
+    int64_t result = 0;
+    if (copy_from_user(copy, (const void *)data, size) < 0) {
+        kobject_put(object);
+        return -EFAULT;
+    }
+    if (kind == TERMINAL_INPUT_TEXT) {
+        uint64_t flags = spin_lock_irqsave(&t->lock);
+        size_t n = size < in_room(t) ? size : in_room(t);
+        if (n > 0)
+            put_input_locked(t, (const char *)copy, n);
+        spin_unlock_irqrestore(&t->lock, flags);
+        result = (int64_t)n;
+    } else {
+        size_t count = size / sizeof(struct input_event);
+        for (size_t i = 0; i < count; i++) {
+            struct input_event event;
+            memcpy(&event, copy + i * sizeof event, sizeof event);
+            char bytes[TTY_SEQUENCE_MAX];
+            bool interrupt;
+            size_t n = tty_translate(&event, bytes, &interrupt);
+            uint64_t flags = spin_lock_irqsave(&t->lock);
+            if (interrupt)
+                t->interrupts++;
+            else if (n > 0)
+                put_input_locked(t, bytes, n);
+            spin_unlock_irqrestore(&t->lock, flags);
+        }
+        result = (int64_t)(count * sizeof(struct input_event));
+    }
+    kobject_put(object);
+    return result;
+}

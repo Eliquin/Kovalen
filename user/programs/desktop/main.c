@@ -338,7 +338,7 @@ static void set_cursor(enum wm_cursor cursor, int32_t x, int32_t y)
 }
 
 /* The menu of the empty desktop. Indexes into its items, below. */
-enum { DM_FILES, DM_TASKMGR, DM_RUN, DM_SEPARATOR1, DM_SHOW_DESKTOP, DM_REFRESH,
+enum { DM_FILES, DM_TERMINAL, DM_TASKMGR, DM_RUN, DM_SEPARATOR1, DM_SHOW_DESKTOP, DM_REFRESH,
        DM_SEPARATOR2, DM_PROPERTIES, DM_ABOUT, DM_COUNT };
 
 /* The catalog entry that starts `program`, or -1. */
@@ -356,6 +356,7 @@ static void desktop_menu_chosen(int index, void *context)
     (void)context;
     switch (index) {
     case DM_FILES:        app_launch(app_for_program("files"), NULL); break;
+    case DM_TERMINAL:     app_launch(app_for_program("terminal"), NULL); break;
     case DM_TASKMGR:      app_launch(app_for_program("taskmgr"), NULL); break;
     case DM_RUN:          run_dialog_open(); break;
     case DM_SHOW_DESKTOP: windows_show_desktop(); break;
@@ -404,6 +405,7 @@ static void on_pointer(const struct input_event *e)
             /* Right-click on the empty desktop. */
             static const struct menu_item items[DM_COUNT] = {
                 [DM_FILES]        = { "Open Files", false, true },
+                [DM_TERMINAL]     = { "Open terminal", false, false },
                 [DM_TASKMGR]      = { "Task Manager", false, false },
                 [DM_RUN]          = { "Run...", false, false },
                 [DM_SEPARATOR1]   = { NULL, false, false },

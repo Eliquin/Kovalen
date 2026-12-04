@@ -35,6 +35,7 @@
 #include "proc/process.h"
 #include "proc/cred.h"
 #include "mm/mem_stats.h"
+#include "proc/terminal.h"
 
 
 /* ---------------------------------------------------------------- commands */
@@ -442,22 +443,61 @@ void shell_execute(char *line)
     kprintf("Unknown command '%s'. Type 'help' for a list.\n", line);
 }
 
-void shell_run(void)
+/* Prompt, line, command - until the session ends (never, on the console). */
+static void shell_loop(struct shell_session *session)
 {
     char line[SHELL_LINE_MAX];
-
-    kprintf("Type 'help' to see what you can do.\n\n");
-    for (;;) {
+    while (!session->ended) {
         jobs_reap();
-        screen_set_color(COLOR_GREEN);
         /* '>' for user, '#' for root - the Unix sign that care is needed. */
         bool root = shell_is_root();
-        if (root)
-            screen_set_color(COLOR_RED);
+        shell_color(root ? SHELL_RED : SHELL_GREEN);
         kprintf(root ? "learnos# " : "learnos> ");
-        screen_set_color(COLOR_WHITE);
+        shell_color(SHELL_WHITE);
         shell_read_line(line, sizeof line);
-        screen_set_color(COLOR_GRAY);
-        shell_execute(line);
+        shell_color(SHELL_GRAY);
+        if (!session->ended)
+            shell_execute(line);
     }
+}
+
+void shell_run(void)
+{
+    kprintf("Type 'help' to see what you can do.\n\n");
+    for (;;)
+        shell_loop(shell_session());
+}
+
+/*
+ * A terminal window's shell (proc/terminal.c starts a kernel thread here,
+ * running as the window's user). Its own session: working directory,
+ * history, `su`s and jobs. It ends with `exit`, or when the window
+ * closes; then its jobs are stopped and the window is told.
+ */
+void shell_terminal_main(struct terminal *t, const char *cwd)
+{
+    struct thread *self = thread_current();
+    struct shell_session *session = kzalloc(sizeof *session);
+    if (session == NULL) {
+        terminal_shell_ended(t);
+        terminal_put(t);
+        return;
+    }
+    session->terminal = t;
+    strlcpy(session->cwd, cwd, sizeof session->cwd);
+    self->terminal = t;                 /* from here on kprintf goes there */
+    self->shell_session = session;
+
+    kprintf("LearnOS shell. Type 'help' to see what you can do, 'exit' to close.\n\n");
+    shell_loop(session);
+
+    jobs_release_all();
+    /* Leave the account as it was, for whatever runs on this thread. */
+    while (session->su_depth > 0)
+        cred_set_current(session->su_stack[--session->su_depth]);
+    self->terminal = NULL;
+    self->shell_session = NULL;
+    terminal_shell_ended(t);
+    terminal_put(t);
+    kfree(session);
 }

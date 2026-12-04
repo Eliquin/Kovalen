@@ -9,6 +9,7 @@
  * process_memory.c); its handle table has its own lock.
  */
 #include "proc/process.h"
+#include "proc/terminal.h"
 #include "proc/uaccess.h"
 #include "lib/klog.h"
 #include "lib/elf_symbols.h"
@@ -98,6 +99,8 @@ static void free_process(struct process *p)
     KASSERT(p->space == NULL);
     if (p->thread != NULL)
         thread_detach(p->thread);
+    if (p->terminal != NULL)
+        terminal_put(p->terminal);
     p->magic = 0;
     kfree(p);
 }
@@ -282,6 +285,12 @@ int process_spawn_as(const char *program, const char *const *argv, size_t argc,
 
     strlcpy(p->cwd, cwd, sizeof p->cwd);
     p->cred = cred;
+    /* Its console: its parent's, or the starting kernel thread's (a
+     * terminal window's shell). Only the parent itself spawns its
+     * children, so parent->terminal can't change under us. */
+    p->terminal = parent != NULL ? parent->terminal : thread_current()->terminal;
+    if (p->terminal != NULL)
+        terminal_get(p->terminal);
     /* `path` is normalised, so "/bin/../disk/x" can't pass for /bin. */
     p->system_program = strncmp(path, "/bin/", 5) == 0;
     err = elf_load(p, image, image_size, &p->start_entry);
@@ -734,6 +743,16 @@ static bool in_foreground_locked(const struct process *p)
         if (p->pid == foreground_pid)
             return true;
     return false;
+}
+
+bool process_descends_from(struct process *p, int64_t pid)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    bool found = false;
+    for (const struct process *q = p; q != NULL && !found; q = q->parent)
+        found = q->pid == pid;
+    spin_unlock_irqrestore(&process_lock, flags);
+    return found;
 }
 
 bool process_in_foreground(struct process *p)

@@ -119,6 +119,20 @@ enum syscall_number {
                                *  uint64_t *sequence)                     -> full size */
     SYS_CLIPBOARD_INFO  = 55, /* (struct clipboard_info *out)              -> 0 */
     SYS_CLIPBOARD_CLEAR = 56, /* (uint64_t expected_sequence; 0 = any)     -> 0 / -EAGAIN */
+    /* Terminals (proc/terminal.h): a shell for a terminal window. OPEN
+     * starts a new shell session, running as the caller, in folder `cwd`
+     * (NULL or "": "/"); the handle (READ|WRITE) is readable for
+     * SYS_HANDLE_WAIT when there is output, hung up when the shell has
+     * ended. READ takes output without waiting (0: none now; -EPIPE: the
+     * shell ended and everything was read). WRITE gives the shell and its
+     * programs input: TERMINAL_INPUT_KEYS (struct input_event[]: keys,
+     * translated as the console does - Ctrl+C stops the running program)
+     * or TERMINAL_INPUT_TEXT (UTF-8, e.g. pasted). Returns how much was
+     * taken (events or bytes; less when the input is full). Closing the
+     * handle ends the session and stops its programs. */
+    SYS_TERMINAL_OPEN   = 57, /* (const char *cwd)                         -> handle */
+    SYS_TERMINAL_READ   = 58, /* (int handle, char *buffer, size_t capacity) -> bytes (0 = none now) */
+    SYS_TERMINAL_WRITE  = 59, /* (int handle, const void *data, size_t size, unsigned kind) -> taken */
     SYS_COUNT
 };
 
@@ -128,6 +142,10 @@ enum syscall_number {
 #define RIGHT_SEND      (1u << 2)   /* port: send messages to it              */
 #define RIGHT_RECEIVE   (1u << 3)   /* port: receive (only its creator)       */
 #define RIGHT_TRANSFER  (1u << 4)   /* may be sent to another process         */
+
+/* SYS_TERMINAL_WRITE kinds. */
+#define TERMINAL_INPUT_KEYS   1     /* data: struct input_event[], size in bytes */
+#define TERMINAL_INPUT_TEXT   2     /* data: UTF-8 text                         */
 
 /* SYS_SHM_MAP flags. */
 #define MAP_READ        (1u << 0)
@@ -159,6 +177,8 @@ struct port_message_info {
  *   input                  READABLE = events are waiting
  *                          HUNG_UP  = taken back (Ctrl+Alt+Backspace)
  *   display                HUNG_UP  = taken back (Ctrl+Alt+Backspace)
+ *   terminal               READABLE = the shell printed something
+ *                          HUNG_UP  = the shell has ended
  *   anything else          never ready (only INVALID if not a handle)
  */
 struct handle_wait {

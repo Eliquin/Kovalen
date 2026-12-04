@@ -280,7 +280,16 @@ monolithic - see the kernel-types discussion in the project history.)
       another user's program; system calls `chmod`, `chown`, `identity`,
       `account_list`; shell `whoami`, `id`, `su`, `sudo`, `chmod`,
       `chown`, `ls -l`, root-only `format` / `mount` / `umount` / `fsck`
-- [ ] Terminal window (the shell, inside the desktop)
+- [x] **Terminal window** (the shell, inside the desktop): a kernel
+      terminal object (SYS_TERMINAL_OPEN / READ / WRITE) with its own
+      output and input rings, Ctrl+C count and foreground program;
+      `kprintf` and programs' console text go to the calling thread's
+      terminal; one shell per window, each with its own session (working
+      directory, history, `su` stack, jobs); closing the window hangs up
+      and stops its programs, `exit` closes the window. The window: the
+      console's escape codes, 1000 lines of scrollback, selection, copy
+      and paste; "Open terminal" on the desktop, "Open terminal here" in
+      Files
 
 ---
 
@@ -298,8 +307,8 @@ time, each finished, tested and documented before the next.
 1. [x] **Right-click menus and Properties with permissions** (above)
 2. [ ] **The touchpad** (I2C-HID): today the laptop needs a USB mouse
 3. [ ] **USB hubs**: keyboards, mice and disks behind a hub or a dock
-4. [ ] **A terminal window** on the desktop: the shell (chmod, mount,
-       fsck...) without leaving the desktop
+4. [x] **A terminal window** on the desktop: the shell (chmod, mount,
+       fsck...) without leaving the desktop (above)
 5. [ ] **A shared widget toolkit** (menus, buttons, check boxes, text
        fields, lists): every app has its own copy today
 6. [ ] **A Settings app**: wallpaper, mouse speed, date and time,
