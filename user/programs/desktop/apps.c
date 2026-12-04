@@ -28,6 +28,8 @@ const struct app apps[] = {
       "calc", NULL, false, NULL },
     { "terminal", "Terminal", "The command line in a window: the shell, its commands and programs",
       "terminal", NULL, true, NULL },
+    { "calendar", "Calendar", "Your events by month, week or day, with reminders",
+      "calendar", NULL, false, NULL },
     { "taskmgr", "Task Manager", "See what is running and how busy each processor is; end a program",
       "taskmgr", NULL, false, NULL },
     { "disks", "Disks", "See the disks and their partitions; partition, format, resize, check",

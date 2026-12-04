@@ -340,6 +340,31 @@ def terminal(path):
     finish(img, path)
 
 
+def calendar(path):
+    """Calendar: a white page with a red top, two rings and the day's number."""
+    img = canvas()
+    shape = Image.new("L", img.size, 0)
+    ImageDraw.Draw(shape).rounded_rectangle([s(6), s(8), s(42), s(43)], radius=s(4), fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (252, 252, 252, 255),
+                                                 (222, 226, 232, 255)), shape))
+    top = Image.new("L", img.size, 0)
+    ImageDraw.Draw(top).rounded_rectangle([s(6), s(8), s(42), s(19)], radius=s(4), fill=255)
+    ImageDraw.Draw(top).rectangle([s(6), s(14), s(42), s(19)], fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (236, 84, 84, 255),
+                                                 (196, 48, 48, 255)), top))
+    d = ImageDraw.Draw(img)
+    for x in (15, 33):                                                   # the rings
+        d.rounded_rectangle([s(x - 1.5), s(4), s(x + 1.5), s(12)], radius=s(1.5),
+                            fill=(90, 96, 110, 255))
+    # A grid of days, with one marked in blue.
+    for row in range(3):
+        for col in range(5):
+            x, y = 10.5 + col * 6, 23 + row * 6
+            fill = (45, 125, 210, 255) if (row, col) == (1, 3) else (160, 166, 178, 255)
+            d.rounded_rectangle([s(x), s(y), s(x + 3.8), s(y + 3.8)], radius=s(0.8), fill=fill)
+    finish(img, path)
+
+
 def settings(path):
     """Settings: a steel gear with eight teeth and a round hole."""
     img = canvas()
@@ -488,6 +513,7 @@ def main():
     calculator(f"{out}/calc.bmp")
     terminal(f"{out}/terminal.bmp")
     settings(f"{out}/settings.bmp")
+    calendar(f"{out}/calendar.bmp")
     wallpaper(f"{out}/wallpaper.bmp")
     wallpaper_dusk(f"{out}/dusk.bmp")
     wallpaper_aurora(f"{out}/aurora.bmp")

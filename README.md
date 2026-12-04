@@ -91,7 +91,10 @@ understand all of it.
   group / everyone permissions, editable by the file's owner),
   **Notepad** (undo, selection, Unix and Windows line endings kept as they
   were, a save that can't lose the old file), **Calculator** (memory,
-  history, exact decimal display), **Task Manager** (laid out like
+  history, exact decimal display), **Calendar** (month, week and day
+  views, an event editor with repeats, reminders, colours, place and
+  notes; drag an event to move it in the week view; search; reminders
+  pop up as desktop toasts even when the app is closed), **Task Manager** (laid out like
   Windows 11's: a process table with 13 columns to choose from, search by
   name, PID or path, a right-click menu - End process, End process tree,
   Open file location, Properties, Copy; a Performance page with a card and
@@ -248,7 +251,10 @@ understand all of it.
   type, Enter runs a command when nothing matches), an **open-apps
   drop-down** (icons and titles or icons only; switch, minimize, close,
   right-click menu, pinned programs, keyboard), the date and time in the
-  middle with a calendar; on the right, in the style of Pear OS's menu bar,
+  middle with a **calendar** pop-up (big time and date, a month grid with
+  week numbers and event dots, zoom out to the year and the decade,
+  keyboard navigation, today's agenda and a "+ Add event" box that takes
+  `14:00 Lunch with Ana`); on the right, in the style of Pear OS's menu bar,
   a **volume** icon (slider, mute, the wheel) and a **network** icon (link,
   address, router; a toast when the cable comes or goes), a
   **notifications bell**, the keyboard layout, your name and search,
@@ -455,6 +461,9 @@ Read the files in the order the computer runs them:
 | 106 | `src/lib/line_edit.c` (`complete`, `search_feed`), `src/shell/complete.c` | **Tab completion and Ctrl+R:** the shared line editor asks its owner for names; the shell offers commands, programs or paths (checked like any open); searching the history backwards |
 | 107 | `user/programs/terminal/terminal.h`, `tabs.c`, `find.c`, `scheme.c`, `prefs.c` | **The Terminal's models:** tabs, find over wrapped lines, colour schemes checked for contrast, preferences - plain data that `terminal --selftest` checks without a window |
 | 108 | `user/programs/terminal/view.c`, `main.c`, `src/proc/terminal.c` (`sys_terminal_read`) | **Drawing fast:** a cache of ready-blended glyphs, redrawing only the rows that changed, reading 64 KiB a call, one wait on every tab's terminal (`wm_wait_event_any`) |
+| 109 | `user/include/calendar.h`, `user/lib/calendar.c` | **Dates and events:** leap years, weekdays and ISO week numbers from day numbers; a documented one-line-per-event text file that survives damage (bad lines are kept, not lost) and is saved atomically under a lock; repeats and reminder times |
+| 110 | `user/programs/desktop/calendar.c` | The clock's calendar pop-up: month, year and decade views, an agenda and quick add; repainting only what changed; checking reminders once a minute without re-reading an unchanged file, and never showing one twice |
+| 111 | `user/programs/calendar/calapp.h`, `model.c`, `views.c`, `editor.c`, `main.c`, `selftest.c` | **Calendar:** month, week and day views drawn from one list of hit targets, dragging in a time grid, an editor that validates before it saves; `calendar --selftest` checks the whole library |
 
 ## Run it in VMware Workstation (Windows)
 

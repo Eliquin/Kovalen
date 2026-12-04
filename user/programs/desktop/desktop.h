@@ -24,8 +24,10 @@
  *   launcher.c   Pantheon: the Applications launcher
  *   quick.c      Pantheon: the power button's pop-over (brightness,
  *                shortcuts, power)
- *   taskbar.c    Classic: the taskbar, its buttons and thumbnails; the
- *                clock's calendar and Alt+Tab (both layouts)
+ *   taskbar.c    Classic: the taskbar, its buttons and thumbnails;
+ *                Alt+Tab (both layouts)
+ *   calendar.c   the clock's calendar pop-up (both layouts) and the
+ *                calendar's reminders
  *   startmenu.c  Classic: the Start menu: programs, search, links, Shut down
  *   apps.c       the programs it can start, their icons, children
  *   dialogs.c    windows the desktop draws itself: Run, About, messages
@@ -413,7 +415,8 @@ void thumbnails_show(int group);
 void switcher_key(const struct input_event *e);    /* Alt+Tab */
 /* Windows changed: a window the switcher lists may be gone. */
 void switcher_check(void);
-/* The calendar shows seconds: its part of a tick. */
+/* The calendar shows seconds, and checks reminders once a minute: its
+ * part of a tick (calendar.c). */
 uint64_t calendar_tick(uint64_t next);
 
 /* A pop-up menu: items with a label (NULL = separator); `chosen` gets
