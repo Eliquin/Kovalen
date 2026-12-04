@@ -206,7 +206,7 @@ static void on_hello(int64_t pid, const struct wm_hello *m, int handle)
     for (int i = 0; i < BACKLOG; i++)
         c->backlog[i].handle = -1;
     struct wm_ev_welcome w = { { WM_EV_WELCOME, 0 }, WM_PROTOCOL_VERSION, desktop.width,
-                               desktop.height, desktop.work_height };
+                               desktop.height, desktop.work.h };
     client_send(c, &w, sizeof w, -1);
 }
 
@@ -291,7 +291,7 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         struct window *w = owned(c, h->window);
         if (w != NULL) {
             window_presented(w, m->serial, m->rects, m->count);
-            taskbar_window_drawn(w);
+            bar_window_drawn(w);
         }
         break;
     }
@@ -375,6 +375,7 @@ static void on_pointer(const struct input_event *e)
 {
     desktop.buttons = e->buttons;
     bool pressed = (e->changed & e->buttons) != 0;
+    desktop.closed_by_press = POPUP_NONE;
 
     if (windows_dragging()) {
         windows_pointer(e);
@@ -384,18 +385,19 @@ static void on_pointer(const struct input_event *e)
         if (popup.pointer != NULL)
             popup.pointer(e);
     } else {
-        bool on_taskbar = gfx_rect_contains(taskbar_rect(), e->x, e->y);
+        bool on_taskbar = gfx_rect_contains(bar_rect(), e->x, e->y);
         if (popup.kind != POPUP_NONE && pressed) {
             /* A click outside the pop-up closes it. On the taskbar the
              * click is used up, or clicking the Start button to close
              * the menu would open it again. */
+            desktop.closed_by_press = popup.kind;
             popup_close();
             if (on_taskbar) {
-                taskbar_pointer(e);     /* hover states only */
+                bar_pointer(e);         /* hover states only */
                 goto cursor;
             }
         }
-        if (taskbar_pointer(e)) {
+        if (bar_pointer(e)) {
             windows_pointer_away(e);
             desktop_icons_leave();
         } else if (windows_pointer(e)) {
@@ -420,7 +422,7 @@ static void on_pointer(const struct input_event *e)
     }
 cursor:;
     bool over_popup = popup.kind != POPUP_NONE && gfx_rect_contains(popup.rect, e->x, e->y);
-    bool over_taskbar = gfx_rect_contains(taskbar_rect(), e->x, e->y) && !windows_dragging();
+    bool over_taskbar = gfx_rect_contains(bar_rect(), e->x, e->y) && !windows_dragging();
     set_cursor(over_popup || over_taskbar ? WM_CURSOR_ARROW : windows_cursor(e->x, e->y), e->x,
                e->y);
 }
@@ -435,16 +437,14 @@ static void on_key(const struct input_event *e)
     desktop.modifiers = e->modifiers;
     bool press = e->action != KEY_ACTION_RELEASE;   /* press or repeat */
 
-    /* The Windows key alone opens the Start menu - on its RELEASE, so
+    /* The Windows key alone opens the Start menu (or the launcher) - on its RELEASE, so
      * that Win+D and friends don't. */
     if (is_super(e->key)) {
         if (e->action == KEY_ACTION_PRESS)
             super_alone = true;
         else if (e->action == KEY_ACTION_RELEASE && super_alone) {
             super_alone = false;
-            if (popup.kind != POPUP_START && popup.kind != POPUP_NONE)
-                popup_close();
-            start_menu_toggle();
+            main_menu_toggle();
         }
         return;
     }
@@ -618,7 +618,7 @@ static int start_up(void)
     }
     desktop.width = desktop.display.frame.width;
     desktop.height = desktop.display.frame.height;
-    desktop.work_height = desktop.height - TASKBAR_HEIGHT;
+    desktop.work = gfx_rect_make(0, PANEL_HEIGHT, desktop.width, desktop.height - PANEL_HEIGHT);
 
     desktop.port = port_create();
     err = desktop.port < 0 ? desktop.port : port_publish(desktop.port, WM_PORT_NAME);
@@ -652,7 +652,8 @@ static int start_up(void)
     }
     desktop.cursor = WM_CURSOR_ARROW;
     desktop.now = uptime_ms();
-    taskbar_changed();
+    layout_load();
+    bar_changed();
     damage_all();
     return 0;
 }
@@ -688,7 +689,7 @@ int main(int argc, char **argv)
 
         /* Timed things: the clock, delayed pop-ups, "(Not Responding)",
          * finished programs. Each says when it next needs us. */
-        uint64_t timeout = taskbar_tick();
+        uint64_t timeout = bar_tick();
         uint64_t t = windows_tick();
         if (t < timeout)
             timeout = t;
@@ -701,8 +702,11 @@ int main(int argc, char **argv)
         /* Settings changed by `config set desktop ...` (or Notepad) show
          * within SETTINGS_MS. Reading a small file every 2 s is cheap. */
         if (desktop.now >= next_settings) {
-            if (settings_refresh(desktop.settings))
+            if (settings_refresh(desktop.settings)) {
                 update_wallpaper();
+                layout_load();
+                panel_settings_changed();
+            }
             next_settings = desktop.now + SETTINGS_MS;
         }
         if (next_settings - desktop.now < timeout)

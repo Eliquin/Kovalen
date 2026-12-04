@@ -60,6 +60,20 @@ void draw_glass_hover(struct gfx_surface *s, struct gfx_rect r, bool pressed)
     gfx_draw_round_rect(s, r, 3, 1, gfx_rgba(255, 255, 255, pressed ? 0x60 : 0x78));
 }
 
+/* The Pantheon look (as ByteShell's dark theme): a near-black flyout,
+ * hardly see-through, with a faint grey edge. */
+void draw_flyout(struct gfx_surface *s, struct gfx_rect r, int32_t radius)
+{
+    gfx_fill_round_rect(s, r, radius, gfx_rgba(0x24, 0x24, 0x24, 0xFA));
+    gfx_draw_round_rect(s, r, radius, 1, gfx_rgba(0x50, 0x50, 0x50, 0x90));
+}
+
+/* The faint white pill under the pointer on the panel and in flyouts. */
+void draw_flat_hover(struct gfx_surface *s, struct gfx_rect r, int32_t radius, bool pressed)
+{
+    gfx_fill_round_rect(s, r, radius, gfx_rgba(255, 255, 255, pressed ? 0x3A : 0x26));
+}
+
 void draw_selection(struct gfx_surface *s, struct gfx_rect r)
 {
     fill_round_gradient(s, r, 3, gfx_rgb(0xFA, 0xFC, 0xFF), gfx_rgb(0xDC, 0xEB, 0xFC));
@@ -448,6 +462,28 @@ static int menu_item_at(int32_t x, int32_t y)
 static void menu_draw(struct gfx_surface *s)
 {
     struct gfx_rect r = popup.rect;
+    if (desktop.layout == LAYOUT_PANTHEON) {
+        /* Flat and dark, like the panel's other flyouts. */
+        draw_popup_shadow(s, r, 8);
+        draw_flyout(s, r, 8);
+        for (int i = 0; i < menu.count; i++) {
+            int32_t y = menu_item_y(i);
+            if (menu.items[i].label == NULL) {
+                gfx_draw_hline(s, r.x + 10, y + 3, r.w - 20, gfx_rgba(0x80, 0x80, 0x80, 0x60));
+                continue;
+            }
+            struct gfx_rect row = gfx_rect_make(r.x + MENU_PAD + 1, y, r.w - 2 * MENU_PAD - 2,
+                                                MENU_ROW);
+            if (i == menu.hover)
+                draw_flat_hover(s, row, 5, false);
+            gfx_draw_text_in(s, menu.items[i].bold ? desktop.font_bold : desktop.font,
+                             gfx_rect_make(r.x + 14, y, r.w - 24, MENU_ROW), menu.items[i].label,
+                             GFX_ALIGN_LEFT,
+                             menu.items[i].disabled && !menu.items[i].bold ? gfx_rgb(0x80, 0x80, 0x80)
+                                                                           : FLAT_TEXT);
+        }
+        return;
+    }
     draw_popup_shadow(s, r, 0);
     gfx_fill_rect(s, r, gfx_rgb(0xF0, 0xF0, 0xF0));
     gfx_draw_rect(s, r, 1, gfx_rgb(0x97, 0x97, 0x97));

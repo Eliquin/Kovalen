@@ -3,10 +3,13 @@
  *
  * WHAT IT IS
  * One user program that owns the screen and the input, and gives every
- * other graphical program a WINDOW. The look follows Windows 7: a dark
- * glass taskbar with a round Start button, big icon buttons for the
- * programs, a two-line clock; a two-column Start menu; windows with
- * glass frames and minimize / maximize / close buttons.
+ * other graphical program a WINDOW. Two layouts (layout.c): Pantheon, the
+ * default - a thin dark panel along the top with an Applications launcher,
+ * the open apps in a drop-down, a centred clock and a power menu, like
+ * ByteShell's Pantheon layout - or Classic, after Windows 7: a dark glass
+ * taskbar with a round Start button, big icon buttons for the programs, a
+ * two-line clock and a two-column Start menu. Windows have glass frames
+ * and minimize / maximize / close buttons in both.
  *
  * HOW IT WORKS (the files)
  *   main.c       start-up, the main loop, talking to programs (the
@@ -15,9 +18,13 @@
  *                focus, stacking order, close; drawing their frames
  *   compose.c    building each screen picture from the parts that
  *                changed ("damage"), then presenting it
- *   taskbar.c    the taskbar, its buttons and thumbnails, the clock and
- *                its calendar
- *   startmenu.c  the Start menu: programs, search, links, Shut down
+ *   layout.c     the two layouts: which bar, the work area, switching
+ *   panel.c      Pantheon: the top panel, the open-apps drop-down, the
+ *                power menu
+ *   launcher.c   Pantheon: the Applications launcher
+ *   taskbar.c    Classic: the taskbar, its buttons and thumbnails; the
+ *                clock's calendar and Alt+Tab (both layouts)
+ *   startmenu.c  Classic: the Start menu: programs, search, links, Shut down
  *   apps.c       the programs it can start, their icons, children
  *   dialogs.c    windows the desktop draws itself: Run, About, messages
  *   ui.c         small pieces shared by the rest: glass, buttons, text
@@ -53,7 +60,8 @@
 
 /* ------------------------------------------------------------ sizes -- */
 
-#define TASKBAR_HEIGHT      40
+#define TASKBAR_HEIGHT      40      /* the Classic layout's bar, at the bottom */
+#define PANEL_HEIGHT        28      /* the Pantheon layout's panel, at the top */
 #define BORDER              8       /* window frame: left, right, bottom   */
 #define TITLE_HEIGHT        30      /* frame top to the contents           */
 #define MAX_TITLE_HEIGHT    24      /* a maximized window's title bar      */
@@ -267,12 +275,20 @@ void window_send_pointer(struct window *w, const struct input_event *e);
 
 /* --------------------------------------------------------- the screen -- */
 
+/* The pop-ups (see below). */
+enum popup_kind { POPUP_NONE, POPUP_START, POPUP_CALENDAR, POPUP_THUMBNAILS, POPUP_MENU,
+                  POPUP_SWITCHER, POPUP_LAUNCHER, POPUP_WINDOWLIST };
+
+/* The two looks (layout.c): the panel along the top, or the taskbar. */
+enum desktop_layout { LAYOUT_PANTHEON, LAYOUT_CLASSIC };
+
 struct desktop {
     struct gfx_display display;         /* frame = the back buffer         */
     int                input;
     int                port;            /* published as WM_PORT_NAME       */
     int32_t            width, height;   /* the screen                      */
-    int32_t            work_height;     /* above the taskbar               */
+    enum desktop_layout layout;         /* Pantheon (panel) or Classic (taskbar) */
+    struct gfx_rect    work;            /* where windows go: the screen less the bar */
 
     const struct gfx_font *font;        /* UI text (13 px)                 */
     const struct gfx_font *font_bold;
@@ -291,6 +307,7 @@ struct desktop {
     enum wm_cursor     cursor;
 
     bool               quit;            /* leave the main loop             */
+    enum popup_kind    closed_by_press; /* the pop-up this pointer press closed */
     uint64_t           now;             /* uptime at the top of the loop   */
 };
 
@@ -301,7 +318,7 @@ void damage(struct gfx_rect r);
 void damage_all(void);
 /* Repaint everything damaged and show it. */
 void compose(void);
-/* The screen's background rectangle above the taskbar. */
+/* Where windows go: the screen less the panel or taskbar. */
 struct gfx_rect work_area(void);
 
 /* ------------------------------------------------------- desktop icons -- */
@@ -313,6 +330,7 @@ void desktop_icons_leave(void);
 /* ------------------------------------------------------------ taskbar -- */
 
 struct gfx_rect taskbar_rect(void);
+struct gfx_rect taskbar_clock_rect(void);
 void taskbar_draw(struct gfx_surface *s);
 bool taskbar_pointer(const struct input_event *e);
 /* Windows were added, removed, renamed or (de)activated. */
@@ -322,13 +340,48 @@ uint64_t taskbar_tick(void);
 /* A window presented a new picture (its thumbnail may be showing). */
 void taskbar_window_drawn(const struct window *w);
 
+/* ------------------------------------------------------- the bar (layout.c) -- */
+
+/* Whichever bar the layout shows: the Pantheon panel or the taskbar. */
+struct gfx_rect bar_rect(void);
+void bar_draw(struct gfx_surface *s);
+bool bar_pointer(const struct input_event *e);
+void bar_changed(void);
+uint64_t bar_tick(void);
+void bar_window_drawn(const struct window *w);
+/* The clock on the bar (the calendar opens next to it). */
+struct gfx_rect bar_clock_rect(void);
+/* The Super key: the Start menu, or the Applications launcher. */
+void main_menu_toggle(void);
+/* Read the layout from the settings (at start, and when they change). */
+void layout_load(void);
+/* Switch to another layout now, and remember it. */
+void layout_choose(enum desktop_layout layout);
+/* The "Layout" menu (right-click on the bar). */
+void bar_menu_open(int32_t x, int32_t y, bool above);
+
+/* ----------------------------------------------------------- panel.c -- */
+
+/* The Pantheon panel: Applications, open apps, the clock, the user. */
+struct gfx_rect panel_rect(void);
+struct gfx_rect panel_clock_rect(void);
+void panel_draw(struct gfx_surface *s);
+bool panel_pointer(const struct input_event *e);
+void panel_changed(void);
+uint64_t panel_tick(void);
+/* The open-apps list's look: icons and titles, or icons only. */
+void panel_settings_changed(void);
+
+/* -------------------------------------------------------- launcher.c -- */
+
+void launcher_toggle(void);
+
 /* ------------------------------------------------------------ pop-ups -- */
 
-/* At most one pop-up is open: the Start menu, the calendar, the
- * thumbnails, a pop-up menu, or the Alt+Tab switcher. Clicking outside
+/* At most one pop-up is open: the Start menu or the launcher, the
+ * calendar, the thumbnails, the open-apps list, a pop-up menu, or the
+ * Alt+Tab switcher. Clicking outside
  * closes it. */
-enum popup_kind { POPUP_NONE, POPUP_START, POPUP_CALENDAR, POPUP_THUMBNAILS, POPUP_MENU,
-                  POPUP_SWITCHER };
 struct popup {
     enum popup_kind kind;
     struct gfx_rect rect;
@@ -346,6 +399,10 @@ void start_menu_toggle(void);
 void calendar_toggle(void);
 void thumbnails_show(int group);
 void switcher_key(const struct input_event *e);    /* Alt+Tab */
+/* Windows changed: a window the switcher lists may be gone. */
+void switcher_check(void);
+/* The calendar shows seconds: its part of a tick. */
+uint64_t calendar_tick(uint64_t next);
 
 /* A pop-up menu: items with a label (NULL = separator); `chosen` gets
  * the item's index. Opens with its corner at (x, y), kept on screen. */
@@ -386,6 +443,13 @@ void draw_button(struct gfx_surface *s, struct gfx_rect r, const char *label, bo
 /* Text with a soft light halo, readable on glass (title bars). */
 void draw_text_glow(struct gfx_surface *s, const struct gfx_font *font, struct gfx_rect r,
                     const char *text, enum gfx_align align, uint32_t color);
+/* The Pantheon look: a dark, rounded flyout (launcher, lists) and the
+ * faint pill under the pointer. */
+#define FLAT_TEXT           gfx_rgb(0xFF, 0xFF, 0xFF)
+#define FLAT_TEXT_DIM       gfx_rgb(0xC5, 0xC5, 0xC5)
+#define FLAT_ACCENT         gfx_mix(ACCENT, gfx_rgb(0xFF, 0xFF, 0xFF), 90)
+void draw_flyout(struct gfx_surface *s, struct gfx_rect r, int32_t radius);
+void draw_flat_hover(struct gfx_surface *s, struct gfx_rect r, int32_t radius, bool pressed);
 /* A drop shadow for pop-ups. */
 void draw_popup_shadow(struct gfx_surface *s, struct gfx_rect r, int32_t radius);
 

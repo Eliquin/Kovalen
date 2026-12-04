@@ -371,7 +371,7 @@ struct window *window_new(struct client *c, const char *title, int32_t width, in
 
     /* Never bigger than the screen allows. */
     int32_t max_w = desktop.width - 2 * BORDER;
-    int32_t max_h = desktop.work_height - TITLE_HEIGHT - BORDER;
+    int32_t max_h = desktop.work.h - TITLE_HEIGHT - BORDER;
     if (width > max_w) width = max_w;
     if (height > max_h) height = max_h;
     if (width < WM_WINDOW_MIN_SIDE) width = WM_WINDOW_MIN_SIDE;
@@ -381,14 +381,14 @@ struct window *window_new(struct client *c, const char *title, int32_t width, in
     struct gfx_rect f = frame_around(w, 0, 0, width, height);
     if (c == NULL) {
         f.x = (desktop.width - f.w) / 2;
-        f.y = (desktop.work_height - f.h) / 3;
+        f.y = desktop.work.y + (desktop.work.h - f.h) / 3;
     } else {
         f.x = 60 + cascade * 28;
-        f.y = 30 + cascade * 28;
-        if (f.x + f.w > desktop.width || f.y + f.h > desktop.work_height) {
+        f.y = desktop.work.y + 30 + cascade * 28;
+        if (f.x + f.w > desktop.width || f.y + f.h > desktop.work.y + desktop.work.h) {
             cascade = 0;
             f.x = (desktop.width - f.w) / 2;
-            f.y = (desktop.work_height - f.h) / 2;
+            f.y = desktop.work.y + (desktop.work.h - f.h) / 2;
         } else {
             cascade = (cascade + 1) % 8;
         }
@@ -416,7 +416,7 @@ int window_show_new(struct window *w, uint32_t request)
     stack[stack_count++] = w;
     window_activate(w);
     window_damage(w);
-    taskbar_changed();
+    bar_changed();
     return 0;
 }
 
@@ -464,7 +464,7 @@ void window_destroy(struct window *w)
                 window_activate(stack[i]);
                 break;
             }
-    taskbar_changed();
+    bar_changed();
 }
 
 /* ---------------------------------------------------------- states -- */
@@ -508,7 +508,7 @@ void window_activate(struct window *w)
         window_damage(w);
     }
     set_focus(w);
-    taskbar_changed();
+    bar_changed();
 }
 
 void window_minimize(struct window *w)
@@ -525,7 +525,7 @@ void window_minimize(struct window *w)
                 next = stack[i];
         set_focus(next);
     }
-    taskbar_changed();
+    bar_changed();
 }
 
 void window_set_frame(struct window *w, struct gfx_rect frame)
@@ -594,7 +594,7 @@ void window_set_title(struct window *w, const char *title)
 {
     copy_title(w->title, title);
     damage(gfx_rect_make(w->frame.x, w->frame.y, w->frame.w, top_size(w)));
-    taskbar_changed();
+    bar_changed();
 }
 
 void windows_show_desktop(void)
@@ -892,9 +892,9 @@ static struct gfx_rect snap_target(const struct window *w, int32_t x, int32_t y)
     if (y <= SNAP_EDGE)
         return area;
     if (x <= SNAP_EDGE)
-        return gfx_rect_make(0, 0, area.w / 2, area.h);
+        return gfx_rect_make(area.x, area.y, area.w / 2, area.h);
     if (x >= desktop.width - 1 - SNAP_EDGE)
-        return gfx_rect_make(area.w - area.w / 2, 0, area.w / 2, area.h);
+        return gfx_rect_make(area.x + area.w - area.w / 2, area.y, area.w / 2, area.h);
     return none;
 }
 
@@ -982,7 +982,7 @@ bool windows_pointer(const struct input_event *e)
         if (left_up) {
             if (!gfx_rect_empty(drag.snap)) {
                 damage(drag.snap);
-                if (drag.snap.w == desktop.width && drag.snap.h == desktop.work_height) {
+                if (drag.snap.w == desktop.work.w && drag.snap.h == desktop.work.h) {
                     if (!w->snapped)
                         w->restore = drag.start_frame;
                     w->snapped = true;      /* the restore size is kept */
@@ -1012,8 +1012,8 @@ bool windows_pointer(const struct input_event *e)
         f.x += dx;
         f.y += dy;
         /* Keep the title bar reachable. */
-        if (f.y < 0) f.y = 0;
-        if (f.y > desktop.work_height - 24) f.y = desktop.work_height - 24;
+        if (f.y < desktop.work.y) f.y = desktop.work.y;
+        if (f.y > desktop.work.y + desktop.work.h - 24) f.y = desktop.work.y + desktop.work.h - 24;
         if (f.x + f.w < 80) f.x = 80 - f.w;
         if (f.x > desktop.width - 80) f.x = desktop.width - 80;
         window_set_frame(w, f);

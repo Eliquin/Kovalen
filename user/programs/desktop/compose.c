@@ -31,7 +31,7 @@ void damage_all(void)
 
 struct gfx_rect work_area(void)
 {
-    return gfx_rect_make(0, 0, desktop.width, desktop.work_height);
+    return desktop.work;
 }
 
 /* ------------------------------------------------------- desktop icons -- */
@@ -53,11 +53,11 @@ static int icon_last_clicked = -1;
 static struct gfx_rect icon_cell(int i)
 {
     /* Down the left side, top to bottom, then the next column. */
-    int32_t per_column = (desktop.work_height - ICON_MARGIN) / ICON_CELL_H;
+    int32_t per_column = (desktop.work.h - ICON_MARGIN) / ICON_CELL_H;
     if (per_column < 1)
         per_column = 1;
     return gfx_rect_make(ICON_MARGIN + (i / per_column) * (ICON_CELL_W + 4),
-                         ICON_MARGIN + (i % per_column) * ICON_CELL_H, ICON_CELL_W,
+                         desktop.work.y + ICON_MARGIN + (i % per_column) * ICON_CELL_H, ICON_CELL_W,
                          ICON_CELL_H - 6);
 }
 
@@ -243,7 +243,7 @@ static void draw_scene(struct gfx_surface *s)
     for (int i = first; i < stack_count; i++)
         window_draw(s, stack[i]);
     draw_snap_preview(s);
-    taskbar_draw(s);
+    bar_draw(s);
     if (popup.kind != POPUP_NONE && popup.draw != NULL)
         popup.draw(s);
     wm_cursor_draw(s, desktop.cursor, desktop.pointer_x, desktop.pointer_y);

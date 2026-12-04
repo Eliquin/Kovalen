@@ -245,6 +245,13 @@ monolithic - see the kernel-types discussion in the project history.)
 - [x] Desktop, in the style of Windows 7: wallpaper, desktop icons, glass
       taskbar with grouped program buttons and live thumbnails, clock and
       calendar, Start menu with search, Run / About / message windows
+- [x] **Pantheon layout** (the default; after ByteShell's Pantheon layout):
+      a top panel with an Applications launcher (icon grid, search, run a
+      command), an open-apps drop-down (two looks, pinned programs,
+      keyboard, right-click menu), a centred clock with a calendar and the
+      user's power menu; flat dark menus. Switch live between Pantheon and
+      Classic (right-click the bar, or `layout.style` in desktop.conf);
+      windows refit to the new work area
 - [x] Right-click menus: on the desktop (its icons and the empty
       desktop) and in Files (items, the empty list, the places; Menu key,
       Shift+F10); a **Properties** window (`files --properties PATH`,

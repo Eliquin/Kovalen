@@ -53,19 +53,21 @@ static bool orb_ready;
 
 /* --------------------------------------------------------------- layout -- */
 
+/* The Classic layout: the bar is at the bottom, the work area above it. */
+
 struct gfx_rect taskbar_rect(void)
 {
-    return gfx_rect_make(0, desktop.work_height, desktop.width, TASKBAR_HEIGHT);
+    return gfx_rect_make(0, desktop.work.h, desktop.width, TASKBAR_HEIGHT);
 }
 
 static struct gfx_rect orb_rect(void)
 {
-    return gfx_rect_make(0, desktop.work_height, ORB_WIDTH, TASKBAR_HEIGHT);
+    return gfx_rect_make(0, desktop.work.h, ORB_WIDTH, TASKBAR_HEIGHT);
 }
 
 static struct gfx_rect show_desktop_rect(void)
 {
-    return gfx_rect_make(desktop.width - SHOW_DESKTOP_W, desktop.work_height, SHOW_DESKTOP_W,
+    return gfx_rect_make(desktop.width - SHOW_DESKTOP_W, desktop.work.h, SHOW_DESKTOP_W,
                          TASKBAR_HEIGHT);
 }
 
@@ -82,25 +84,25 @@ static void clock_text(char *time_line, char *date_line, size_t size, struct dat
         *out = dt;
 }
 
-static struct gfx_rect clock_rect(void)
+struct gfx_rect taskbar_clock_rect(void)
 {
     char t[16], d[16];
     clock_text(t, d, sizeof t, NULL);
     int32_t w = gfx_text_width(desktop.font, d) + 20;
     struct gfx_rect sd = show_desktop_rect();
-    return gfx_rect_make(sd.x - 4 - w, desktop.work_height, w, TASKBAR_HEIGHT);
+    return gfx_rect_make(sd.x - 4 - w, desktop.work.h, w, TASKBAR_HEIGHT);
 }
 
 static struct gfx_rect group_rect(int i)
 {
     int32_t x = ORB_WIDTH + 2 + i * BUTTON_WIDTH;
-    return gfx_rect_make(x, desktop.work_height, BUTTON_WIDTH, TASKBAR_HEIGHT);
+    return gfx_rect_make(x, desktop.work.h, BUTTON_WIDTH, TASKBAR_HEIGHT);
 }
 
 /* How many buttons fit before the clock. */
 static int visible_groups(void)
 {
-    int32_t room = clock_rect().x - 8 - (ORB_WIDTH + 2);
+    int32_t room = taskbar_clock_rect().x - 8 - (ORB_WIDTH + 2);
     int fit = room > 0 ? room / BUTTON_WIDTH : 0;
     return group_count < fit ? group_count : fit;
 }
@@ -162,8 +164,6 @@ static void build_groups(void)
             groups[g].windows[groups[g].count++] = w;
     }
 }
-
-static void switcher_check(void);
 
 void taskbar_changed(void)
 {
@@ -341,7 +341,7 @@ static void draw_task_button(struct gfx_surface *s, int i)
 
 static void draw_clock(struct gfx_surface *s)
 {
-    struct gfx_rect r = clock_rect();
+    struct gfx_rect r = taskbar_clock_rect();
     if (clock_hover || popup.kind == POPUP_CALENDAR)
         draw_glass_hover(s, gfx_rect_make(r.x, r.y + 2, r.w, r.h - 4),
                          popup.kind == POPUP_CALENDAR);
@@ -378,7 +378,7 @@ static struct gfx_rect tooltip_rect(const char **text_out)
         snprintf(long_date, sizeof long_date, "%s, %s %u, %d", days[dt.weekday % 7],
                  months[(dt.month + 11) % 12], dt.day, (int)dt.year);
         text = long_date;
-        anchor = clock_rect();
+        anchor = taskbar_clock_rect();
     } else if (orb_hover && popup.kind == POPUP_NONE) {
         text = "Start";
         anchor = orb_rect();
@@ -392,7 +392,7 @@ static struct gfx_rect tooltip_rect(const char **text_out)
         x = desktop.width - 2 - w;
     if (x < 2)
         x = 2;
-    return gfx_rect_make(x, desktop.work_height - h - 4, w, h);
+    return gfx_rect_make(x, desktop.work.h - h - 4, w, h);
 }
 
 static struct gfx_rect last_tooltip;
@@ -568,7 +568,7 @@ void thumbnails_show(int group)
         x = desktop.width - 4 - w;
     if (x < 4)
         x = 4;
-    struct gfx_rect r = gfx_rect_make(x, desktop.work_height - h - 6, w, h);
+    struct gfx_rect r = gfx_rect_make(x, desktop.work.h - h - 6, w, h);
     if (popup.kind == POPUP_THUMBNAILS && thumbnails_group == group) {
         popup_resize(r);
         return;
@@ -608,11 +608,22 @@ static void calendar_draw(struct gfx_surface *s)
                                           "December" };
     static const char *const days[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday",
                                         "Friday", "Saturday" };
-    draw_popup_shadow(s, popup.rect, 5);
-    draw_dark_glass(s, popup.rect, 5);
+    /* Classic: white, in a glass frame. Pantheon: a dark flyout. */
+    bool flat = desktop.layout == LAYOUT_PANTHEON;
+    uint32_t ink = flat ? FLAT_TEXT : gfx_rgb(0x1E, 0x39, 0x5B);
+    uint32_t plain = flat ? FLAT_TEXT : TEXT_DARK;
+    uint32_t dim = flat ? FLAT_TEXT_DIM : TEXT_GREY;
+    uint32_t other = flat ? gfx_rgb(0x70, 0x70, 0x70) : gfx_rgb(0xAA, 0xAA, 0xAA);
     struct gfx_rect panel = gfx_rect_inset(popup.rect, -8);
-    gfx_fill_rect(s, panel, gfx_rgb(0xFF, 0xFF, 0xFF));
-    gfx_draw_rect(s, panel, 1, gfx_rgba(0, 0, 0, 0x60));
+    if (flat) {
+        draw_popup_shadow(s, popup.rect, 10);
+        draw_flyout(s, popup.rect, 10);
+    } else {
+        draw_popup_shadow(s, popup.rect, 5);
+        draw_dark_glass(s, popup.rect, 5);
+        gfx_fill_rect(s, panel, gfx_rgb(0xFF, 0xFF, 0xFF));
+        gfx_draw_rect(s, panel, 1, gfx_rgba(0, 0, 0, 0x60));
+    }
 
     int64_t now = 0;
     unix_time(&now);
@@ -621,22 +632,24 @@ static void calendar_draw(struct gfx_surface *s)
     char text[64];
     snprintf(text, sizeof text, "%02u:%02u:%02u", today.hour, today.minute, today.second);
     gfx_draw_text_in(s, desktop.font_huge, gfx_rect_make(panel.x, panel.y + 6, panel.w, 36), text,
-                     GFX_ALIGN_CENTER, gfx_rgb(0x1E, 0x39, 0x5B));
+                     GFX_ALIGN_CENTER, ink);
     snprintf(text, sizeof text, "%s, %s %u, %d", days[today.weekday % 7],
              months[(today.month + 11) % 12], today.day, (int)today.year);
     gfx_draw_text_in(s, desktop.font, gfx_rect_make(panel.x, panel.y + 44, panel.w, 20), text,
-                     GFX_ALIGN_CENTER, gfx_rgb(0x1E, 0x39, 0x5B));
-    gfx_draw_hline(s, panel.x + 8, panel.y + 70, panel.w - 16, gfx_rgb(0xD6, 0xE5, 0xF5));
+                     GFX_ALIGN_CENTER, ink);
+    gfx_draw_hline(s, panel.x + 8, panel.y + 70, panel.w - 16,
+                   flat ? gfx_rgba(0x80, 0x80, 0x80, 0x60) : gfx_rgb(0xD6, 0xE5, 0xF5));
 
     /* The month, with arrows. */
     snprintf(text, sizeof text, "%s %d", months[(cal_month + 11) % 12], cal_year);
     gfx_draw_text_in(s, desktop.font_bold, gfx_rect_make(panel.x, panel.y + 78, panel.w, 22), text,
-                     GFX_ALIGN_CENTER, TEXT_DARK);
+                     GFX_ALIGN_CENTER, plain);
     for (int side = -1; side <= 1; side += 2) {
         struct gfx_rect a = cal_arrow(side);
         float cx = (float)a.x + 12.0f, cy = (float)a.y + 11.0f, d = (float)side * 3.0f;
-        gfx_draw_line_smooth(s, cx - d, cy - 5.0f, cx + d, cy, 2.0f, gfx_rgb(0x3C, 0x5A, 0x80));
-        gfx_draw_line_smooth(s, cx + d, cy, cx - d, cy + 5.0f, 2.0f, gfx_rgb(0x3C, 0x5A, 0x80));
+        gfx_draw_line_smooth(s, cx - d, cy - 5.0f, cx + d, cy, 2.0f, flat ? FLAT_TEXT_DIM : gfx_rgb(0x3C, 0x5A, 0x80));
+        gfx_draw_line_smooth(s, cx + d, cy, cx - d, cy + 5.0f, 2.0f,
+                             flat ? FLAT_TEXT_DIM : gfx_rgb(0x3C, 0x5A, 0x80));
     }
 
     /* The days: weeks start on Monday. */
@@ -645,7 +658,7 @@ static void calendar_draw(struct gfx_surface *s)
     int32_t gx = panel.x + 8 + (panel.w - 16 - 7 * cell_w) / 2, gy = panel.y + 106;
     for (int i = 0; i < 7; i++)
         gfx_draw_text_in(s, desktop.font_small, gfx_rect_make(gx + i * cell_w, gy, cell_w, 18),
-                         initials[i], GFX_ALIGN_CENTER, TEXT_GREY);
+                         initials[i], GFX_ALIGN_CENTER, dim);
     gy += 20;
     struct date_time first = { cal_year, (uint8_t)cal_month, 1, 0, 0, 0, 0 };
     struct date_time f;
@@ -663,13 +676,16 @@ static void calendar_draw(struct gfx_surface *s)
                                           cell_w, cell_h);
         bool is_today = this_month && day == today.day && cal_month == today.month &&
                         cal_year == today.year;
-        if (is_today) {
+        if (is_today && flat) {
+            struct gfx_rect dot = gfx_rect_make(r.x + (r.w - 24) / 2, r.y, 24, 24);
+            gfx_fill_round_rect(s, dot, 12, ACCENT);
+        } else if (is_today) {
             gfx_fill_round_rect(s, gfx_rect_inset(r, -1), 3, gfx_rgb(0xDC, 0xEB, 0xFC));
             gfx_draw_round_rect(s, gfx_rect_inset(r, -1), 3, 1, gfx_rgb(0x3C, 0x7F, 0xB1));
         }
         snprintf(text, sizeof text, "%d", shown);
         gfx_draw_text_in(s, is_today ? desktop.font_bold : desktop.font, r, text, GFX_ALIGN_CENTER,
-                         this_month ? TEXT_DARK : gfx_rgb(0xAA, 0xAA, 0xAA));
+                         is_today && flat ? FLAT_TEXT : this_month ? plain : other);
     }
 }
 
@@ -697,7 +713,7 @@ static bool calendar_key(const struct input_event *e)
 
 static void calendar_closed(void)
 {
-    damage(clock_rect());
+    damage(bar_clock_rect());
 }
 
 void calendar_toggle(void)
@@ -712,15 +728,17 @@ void calendar_toggle(void)
     time_from_unix(now, &today);
     cal_year = today.year;
     cal_month = today.month;
-    struct gfx_rect c = clock_rect();
-    int32_t x = c.x + c.w - CAL_W;
+    struct gfx_rect c = bar_clock_rect();
+    bool below = desktop.layout == LAYOUT_PANTHEON;     /* the clock is at the top */
+    int32_t x = below ? c.x + c.w / 2 - CAL_W / 2 : c.x + c.w - CAL_W;
     if (x + CAL_W > desktop.width - 4)
         x = desktop.width - 4 - CAL_W;
     if (x < 4)
         x = 4;
     struct popup p = {
         .kind = POPUP_CALENDAR,
-        .rect = gfx_rect_make(x, desktop.work_height - CAL_H - 6, CAL_W, CAL_H),
+        .rect = gfx_rect_make(x, below ? desktop.work.y + 14 : desktop.work.h - CAL_H - 6, CAL_W,
+                              CAL_H),
         .draw = calendar_draw,
         .pointer = calendar_pointer,
         .key = calendar_key,
@@ -728,6 +746,24 @@ void calendar_toggle(void)
     };
     popup_open(&p);
     damage(c);
+}
+
+/* The calendar shows seconds: redraw it when the second changes - not on
+ * every pass of the main loop (that runs after every event, so moving the
+ * mouse over it used to repaint it continuously). Returns `next`, or
+ * sooner. */
+uint64_t calendar_tick(uint64_t next)
+{
+    if (popup.kind != POPUP_CALENDAR)
+        return next;
+    static uint64_t last_second = UINT64_MAX;
+    uint64_t second = desktop.now / 1000;
+    if (second != last_second) {
+        last_second = second;
+        damage(popup.rect);
+    }
+    uint64_t until = 1000 - desktop.now % 1000;
+    return until < next ? until : next;
 }
 
 /* --------------------------------------------------------- the switcher -- */
@@ -784,7 +820,7 @@ static void switcher_closed(void)
 /* A window closed while Alt+Tab is up: its entry would point at a freed
  * window. Simplest correct answer: cancel the switcher (Windows does
  * much the same - the list is rebuilt on the next Tab). */
-static void switcher_check(void)
+void switcher_check(void)
 {
     if (popup.kind != POPUP_SWITCHER)
         return;
@@ -827,7 +863,8 @@ void switcher_key(const struct input_event *e)
         int32_t w = switch_count * SWITCH_CELL + 22, h = 132;
         struct popup p = {
             .kind = POPUP_SWITCHER,
-            .rect = gfx_rect_make((desktop.width - w) / 2, (desktop.work_height - h) / 2, w, h),
+            .rect = gfx_rect_make((desktop.width - w) / 2, desktop.work.y + (desktop.work.h - h) / 2, w,
+                                  h),
             .draw = switcher_draw,
             .pointer = switcher_pointer,
             .key = switcher_popup_key,
@@ -889,7 +926,7 @@ static void open_group_menu(int g)
         { grp->count > 1 ? "Close all windows" : "Close window", grp->count == 0, false },
     };
     struct gfx_rect r = group_rect(g);
-    menu_open(r.x, desktop.work_height - 2, true, items, grp->count > 0 ? 3 : 1,
+    menu_open(r.x, desktop.work.h - 2, true, items, grp->count > 0 ? 3 : 1,
               group_menu_chosen, (void *)(intptr_t)g);
 }
 
@@ -934,7 +971,7 @@ bool taskbar_pointer(const struct input_event *e)
     int g = inside ? group_at(x, y) : -1;
     bool on_orb = inside && gfx_rect_contains(orb_rect(), x, y);
     bool on_sd = inside && gfx_rect_contains(show_desktop_rect(), x, y);
-    bool on_clock = inside && gfx_rect_contains(clock_rect(), x, y);
+    bool on_clock = inside && gfx_rect_contains(taskbar_clock_rect(), x, y);
 
     if (g != hover_group) {
         if (hover_group >= 0)
@@ -958,7 +995,7 @@ bool taskbar_pointer(const struct input_event *e)
     }
     if (on_clock != clock_hover) {
         clock_hover = on_clock;
-        damage(clock_rect());
+        damage(taskbar_clock_rect());
     }
     if (popup.kind == POPUP_THUMBNAILS && g < 0 && left_at == 0)
         left_at = desktop.now;          /* left the button: maybe close soon */
@@ -1001,6 +1038,8 @@ bool taskbar_pointer(const struct input_event *e)
             calendar_toggle();
     } else if (right_up && g >= 0) {
         open_group_menu(g);
+    } else if (right_up && !on_orb && !on_sd) {
+        bar_menu_open(x, desktop.work.h - 2, true);     /* the empty bar: Layout */
     } else if (middle_up && g >= 0 && groups[g].app >= 0 && apps[groups[g].app].internal == NULL) {
         app_launch(groups[g].app, NULL);
     }
@@ -1017,23 +1056,10 @@ uint64_t taskbar_tick(void)
     clock_text(t, d, sizeof t, &dt);
     if (strcmp(t, last_time) != 0) {
         strlcpy(last_time, t, sizeof last_time);
-        damage(clock_rect());
-        damage(gfx_rect_make(clock_rect().x - 40, desktop.work_height, 40, TASKBAR_HEIGHT));
+        damage(taskbar_clock_rect());
+        damage(gfx_rect_make(taskbar_clock_rect().x - 40, desktop.work.h, 40, TASKBAR_HEIGHT));
     }
-    uint64_t next = (uint64_t)(60 - dt.second) * 1000;
-    if (popup.kind == POPUP_CALENDAR) {
-        /* The calendar shows seconds: redraw it when the second changes -
-         * not on every pass of the main loop (this runs after every event,
-         * so moving the mouse over it used to repaint it continuously). */
-        static uint64_t last_second = UINT64_MAX;
-        uint64_t second = desktop.now / 1000;
-        if (second != last_second) {
-            last_second = second;
-            damage(popup.rect);
-        }
-        next = 1000 - desktop.now % 1000;
-    }
-
+    uint64_t next = calendar_tick((uint64_t)(60 - dt.second) * 1000);
     /* Thumbnails: appear after resting on a running button... */
     if (hover_group >= 0 && popup.kind == POPUP_NONE && groups[hover_group].count > 0 &&
         !windows_dragging()) {

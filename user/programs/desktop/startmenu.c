@@ -535,11 +535,11 @@ void start_menu_toggle(void)
         popup_close();
         return;
     }
-    int32_t h = desktop.work_height - 8 < MENU_H_MAX ? desktop.work_height - 8 : MENU_H_MAX;
+    int32_t h = desktop.work.h - 8 < MENU_H_MAX ? desktop.work.h - 8 : MENU_H_MAX;
     int32_t w = desktop.width - 4 < MENU_W ? desktop.width - 4 : MENU_W;
     struct popup p = {
         .kind = POPUP_START,
-        .rect = gfx_rect_make(2, desktop.work_height - h, w, h),
+        .rect = gfx_rect_make(2, desktop.work.h - h, w, h),
         .draw = start_draw,
         .pointer = start_pointer,
         .key = start_key,
