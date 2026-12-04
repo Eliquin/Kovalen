@@ -13,6 +13,8 @@
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "proc/syscall_input.h"
+#include "session/session.h"
 
 /* -------------------------------------------------------- scancodes -- */
 
@@ -465,6 +467,124 @@ out:
     input_reset_state();
     kfree(client);
     kfree(ev);
+}
+
+/* ------------------------------------------- pointer configuration -- */
+
+/* Everything back as it was at boot: speed 100 %, no flags. */
+static void config_reset(void)
+{
+    struct input_config c = { .pointer_speed = INPUT_SPEED_DEFAULT };
+    input_set_config(&c);
+}
+
+/* The configuration body; the caller grabs and cleans up. */
+static void config_body(struct ktest_context *ktest_ctx, struct input_client *client,
+                        struct input_event *ev)
+{
+    /* The pointer in the middle of the screen, away from the edges
+     * (which would stop the movements below). */
+    input_report_position(50, 50, 100, 0, 0);
+    take_all(client, ev, 16);
+
+    /* Bad configurations are refused and change nothing. */
+    struct input_config bad = { .pointer_speed = INPUT_SPEED_MIN - 1 };
+    KCHECK_EQ(input_set_config(&bad), -EINVAL);
+    bad.pointer_speed = INPUT_SPEED_MAX + 1;
+    KCHECK_EQ(input_set_config(&bad), -EINVAL);
+    bad = (struct input_config){ .pointer_speed = 100, .flags = 1u << 7 };
+    KCHECK_EQ(input_set_config(&bad), -EINVAL);
+    bad = (struct input_config){ .pointer_speed = 100, .reserved = { 0, 1 } };
+    KCHECK_EQ(input_set_config(&bad), -EINVAL);
+    struct input_config now;
+    input_get_config(&now);
+    KCHECK_EQ(now.pointer_speed, INPUT_SPEED_DEFAULT);
+    KCHECK_EQ(now.flags, 0);
+
+    /* Double speed: 3 pixels become 6. */
+    struct input_config c = { .pointer_speed = 200 };
+    KCHECK_EQ(input_set_config(&c), 0);
+    input_report_motion(3, -2, 0, 0, 0);
+    KCHECK_EQ(take_all(client, ev, 16), 1);
+    KCHECK_EQ(ev[0].dx, 6);
+    KCHECK_EQ(ev[0].dy, -4);
+
+    /* Half speed: single-pixel steps are not lost - two make one. */
+    c.pointer_speed = 50;
+    KCHECK_EQ(input_set_config(&c), 0);
+    input_report_motion(1, 0, 0, 0, 0);
+    KCHECK_EQ(take_all(client, ev, 16), 0);         /* half a pixel: nothing yet */
+    input_report_motion(1, 0, 0, 0, 0);
+    KCHECK_EQ(take_all(client, ev, 16), 1);
+    KCHECK_EQ(ev[0].dx, 1);
+    /* Turning back starts afresh: no drift from the half pixel left. */
+    input_report_motion(1, 0, 0, 0, 0);             /* +0.5 kept */
+    input_report_motion(-1, 0, 0, 0, 0);            /* -0.5: forgets the +0.5 */
+    KCHECK_EQ(take_all(client, ev, 16), 0);
+    input_report_motion(-1, 0, 0, 0, 0);
+    KCHECK_EQ(take_all(client, ev, 16), 1);
+    KCHECK_EQ(ev[0].dx, -1);
+
+    /* Left-handed: the left button reports as the right one, and back. */
+    c = (struct input_config){ .pointer_speed = 100, .flags = INPUT_CONFIG_LEFT_HANDED };
+    KCHECK_EQ(input_set_config(&c), 0);
+    input_report_motion(0, 0, 0, 0, BUTTON_LEFT);
+    input_report_motion(0, 0, 0, 0, 0);
+    input_report_motion(0, 0, 0, 0, BUTTON_RIGHT | BUTTON_MIDDLE);
+    input_report_motion(0, 0, 0, 0, BUTTON_LEFT | BUTTON_RIGHT);
+    input_report_motion(0, 0, 0, 0, 0);
+    KCHECK_EQ(take_all(client, ev, 16), 5);
+    KCHECK_EQ(ev[0].buttons, BUTTON_RIGHT);
+    KCHECK_EQ(ev[0].changed, BUTTON_RIGHT);
+    KCHECK_EQ(ev[1].buttons, 0);
+    KCHECK_EQ(ev[2].buttons, BUTTON_LEFT | BUTTON_MIDDLE);
+    KCHECK_EQ(ev[3].buttons, BUTTON_LEFT | BUTTON_RIGHT);   /* both: the same */
+    KCHECK_EQ(ev[4].buttons, 0);
+
+    /* Natural scrolling: the wheel turns the other way, both axes. */
+    c = (struct input_config){ .pointer_speed = 100, .flags = INPUT_CONFIG_NATURAL_SCROLL };
+    KCHECK_EQ(input_set_config(&c), 0);
+    input_report_motion(0, 0, 2, -1, 0);
+    KCHECK_EQ(take_all(client, ev, 16), 1);
+    KCHECK_EQ(ev[0].wheel, -2);
+    KCHECK_EQ(ev[0].hwheel, 1);
+    /* The absolute pointer: its buttons and wheel obey, its position is
+     * not scaled (it is where the host's pointer is). */
+    input_report_position(0, 0, 100, 1, 0);
+    KCHECK_EQ(take_all(client, ev, 16), 1);
+    KCHECK_EQ(ev[0].wheel, -1);
+    KCHECK_EQ(ev[0].x, 0);
+}
+
+KTEST(input_pointer_configuration_speed_buttons_and_wheel)
+{
+    struct input_client *client = kzalloc(sizeof *client);
+    struct input_event *ev = kmalloc(16 * sizeof *ev);
+    KCHECK(client != NULL && ev != NULL);
+    if (client == NULL || ev == NULL)
+        goto out;
+    input_reset_state();
+    config_reset();
+    input_client_init(client, "ktest-config");
+    KCHECK_EQ(input_grab(client), 0);
+    config_body(ktest_ctx, client, ev);
+    input_release(client);
+out:
+    config_reset();
+    input_reset_state();
+    kfree(client);
+    kfree(ev);
+}
+
+KTEST(input_configuration_belongs_to_the_person_logged_in)
+{
+    struct cred root = CRED_ROOT, user = CRED_USER;
+    KCHECK(input_may_configure(&root));
+    if (session_user(NULL, 0, NULL)) {
+        /* Skipped: someone is logged in. */
+        return;
+    }
+    KCHECK(input_may_configure(&user));             /* nobody to protect */
 }
 
 /* -------------------------------------------------- mouse packets -- */

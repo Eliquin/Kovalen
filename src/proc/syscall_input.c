@@ -16,11 +16,18 @@
  * The grab ends when the handle is closed, which also happens when the
  * program exits or crashes. If a program hangs while holding it, the user
  * presses Ctrl+Alt+Backspace; the program's reads then fail with -EPIPE.
+ *
+ * THE POINTER'S CONFIGURATION (SYS_INPUT_CONFIG)
+ * Speed, left-handed buttons and scroll direction belong to the person at
+ * the computer, like the volume: root and the logged-in account's
+ * programs may change them (input_may_configure), anyone may read them.
+ * The values are checked by the hub (input_config_valid).
  */
 #include "proc/syscall_input.h"
 #include "proc/process.h"
 #include "proc/object.h"
 #include "proc/uaccess.h"
+#include "session/session.h"
 #include "abi/syscall.h"
 #include "input/input.h"
 #include "drivers/timer.h"
@@ -137,4 +144,38 @@ INPUT_SYSCALL(sys_input_state)
     struct input_state state;
     input_get_state(&state);
     return copy_to_user((void *)a1, &state, sizeof state);
+}
+
+bool input_may_configure(const struct cred *who)
+{
+    if (cred_is_root(who))
+        return true;
+    struct cred session;
+    if (!session_user(NULL, 0, &session))
+        return true;                    /* nobody is logged in */
+    return session.uid == who->uid;
+}
+
+INPUT_SYSCALL(sys_input_config)
+{
+    if (a3 != 0 || a4 != 0 || a5 != 0)
+        return -EINVAL;
+    struct input_config config;
+    switch (a1) {
+    case INPUT_CONFIG_GET:
+        input_get_config(&config);
+        return copy_to_user((void *)a2, &config, sizeof config) < 0 ? -EFAULT : 0;
+    case INPUT_CONFIG_SET: {
+        if (copy_from_user(&config, (const void *)a2, sizeof config) < 0)
+            return -EFAULT;
+        if (!input_config_valid(&config))
+            return -EINVAL;
+        struct cred me = process_cred(process_current());
+        if (!input_may_configure(&me))
+            return -EPERM;
+        return input_set_config(&config);
+    }
+    default:
+        return -EINVAL;
+    }
 }

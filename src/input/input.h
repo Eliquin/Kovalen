@@ -104,6 +104,13 @@ void input_set_emergency_handler(void (*handler)(void));
 /* A snapshot of the current state. */
 void input_get_state(struct input_state *out);
 
+/* The pointer configuration (SYS_INPUT_CONFIG, abi/input.h). Set
+ * checks it first (input_config_valid): 0 or -EINVAL. Who may set it is
+ * the system call's business (proc/syscall_input.c). */
+bool input_config_valid(const struct input_config *c);
+void input_get_config(struct input_config *out);
+int  input_set_config(const struct input_config *c);
+
 /* The keyboard layout: by name ("us", "de", ...). 0 or -ENOENT. */
 int  input_set_layout(const char *name);
 const struct keymap *input_layout(void);

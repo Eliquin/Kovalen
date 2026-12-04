@@ -778,6 +778,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_NET]             = net_syscall,         /* net/net.c [net] */
     [SYS_VOLUME]          = sys_volume,          /* proc/syscall_volume.c */
     [SYS_DISK]            = sys_disk,            /* proc/syscall_disk.c */
+    [SYS_INPUT_CONFIG]    = sys_input_config,    /* proc/syscall_input.c */
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

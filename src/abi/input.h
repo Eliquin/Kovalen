@@ -159,4 +159,48 @@ struct input_state {
     char     layout[INPUT_LAYOUT_NAME_MAX];
 };
 
+/*
+ * SYS_INPUT_CONFIG: how the pointer behaves, for everyone (the hub
+ * applies it before any program sees an event).
+ *
+ *   SYS_INPUT_CONFIG(INPUT_CONFIG_GET, struct input_config *out)      -> 0
+ *   SYS_INPUT_CONFIG(INPUT_CONFIG_SET, const struct input_config *in) -> 0
+ *
+ *   pointer_speed  per cent, INPUT_SPEED_MIN..INPUT_SPEED_MAX: a relative
+ *                  mouse's (PS/2) movements are multiplied by it (with
+ *                  the fractions carried over, so slow movements are not
+ *                  lost). VMware's absolute pointer is not affected: it
+ *                  is wherever your own computer's pointer is.
+ *   flags          INPUT_CONFIG_LEFT_HANDED: the left and right buttons
+ *                  are swapped; INPUT_CONFIG_NATURAL_SCROLL: the wheel
+ *                  scrolls the other way ("content follows the finger").
+ *   reserved       must be 0.
+ *
+ * Anyone may GET. SET is for root and the programs of the person logged
+ * in (with nobody logged in, anyone) - the same rule as the volume
+ * (abi/audio.h): a background job of another account must not turn the
+ * mouse of whoever sits at the computer upside down. Errors: -EINVAL (an
+ * unknown op, a speed out of range, unknown flags, reserved not 0),
+ * -EFAULT (a bad pointer), -EPERM. Nothing is kept on disk: the desktop
+ * sets it from its settings ([mouse] in desktop.conf) when it starts.
+ * Key repeat is not here: the keyboard repeats keys by itself.
+ */
+#define INPUT_CONFIG_GET            0u
+#define INPUT_CONFIG_SET            1u
+
+#define INPUT_SPEED_MIN             25u     /* per cent                    */
+#define INPUT_SPEED_DEFAULT         100u
+#define INPUT_SPEED_MAX             400u
+
+#define INPUT_CONFIG_LEFT_HANDED    (1u << 0)
+#define INPUT_CONFIG_NATURAL_SCROLL (1u << 1)
+#define INPUT_CONFIG_FLAGS          (INPUT_CONFIG_LEFT_HANDED | INPUT_CONFIG_NATURAL_SCROLL)
+
+struct input_config {
+    uint32_t pointer_speed;     /* per cent                                 */
+    uint32_t flags;             /* INPUT_CONFIG_*                           */
+    uint32_t reserved[2];       /* 0                                        */
+};
+_Static_assert(sizeof(struct input_config) == 16, "struct input_config is ABI");
+
 #endif

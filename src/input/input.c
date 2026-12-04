@@ -23,6 +23,10 @@
  *   - the pointer position and buttons. Relative mice (PS/2) move it by
  *     their deltas; VMware's absolute pointer sets it directly. Either way
  *     it stays on the screen.
+ *   - the pointer configuration (SYS_INPUT_CONFIG, abi/input.h): a speed
+ *     for relative mice, left-handed buttons, the scroll direction. It is
+ *     applied here, before the event exists, so every program - and the
+ *     console's mouse - sees the same, already-adjusted pointer.
  *
  * GRABS
  * At most one client "grabs" the input: it then gets every event and
@@ -76,6 +80,12 @@ static struct input_client *grabber;
  * releases are not passed on - it never saw them go down. Without this,
  * a program started with Enter would begin with "Enter released". */
 static uint64_t hidden_releases[2];
+
+/* The pointer configuration, and the fractions of a pixel a slowed-down
+ * (or sped-up) relative mouse has moved but not yet shown: at 50 %, two
+ * 1-pixel steps make one pixel, instead of none at all. */
+static struct input_config config = { .pointer_speed = INPUT_SPEED_DEFAULT };
+static int32_t speed_carry_x, speed_carry_y;
 
 static uint64_t key_event_count;
 static uint64_t pointer_event_count;
@@ -295,6 +305,13 @@ static void pointer_update_locked(int32_t new_x, int32_t new_y, int32_t wheel,
                                   int32_t hwheel, uint32_t buttons)
 {
     buttons &= BUTTON_LEFT | BUTTON_RIGHT | BUTTON_MIDDLE | BUTTON_BACK | BUTTON_FORWARD;
+    if ((config.flags & INPUT_CONFIG_LEFT_HANDED) &&
+        ((buttons & BUTTON_LEFT) != 0) != ((buttons & BUTTON_RIGHT) != 0))
+        buttons ^= BUTTON_LEFT | BUTTON_RIGHT;  /* exactly one of them: swap */
+    if (config.flags & INPUT_CONFIG_NATURAL_SCROLL) {
+        wheel = -wheel;
+        hwheel = -hwheel;
+    }
     new_x = clamp(new_x, 0, (int32_t)screen_w - 1);
     new_y = clamp(new_y, 0, (int32_t)screen_h - 1);
     uint32_t changed = buttons ^ pointer_buttons;
@@ -322,12 +339,34 @@ static void pointer_update_locked(int32_t new_x, int32_t new_y, int32_t wheel,
     deliver(&event);
 }
 
+/*
+ * A relative movement at the configured speed (input_lock held). The
+ * hundredths that don't make a whole pixel are kept in *carry for the
+ * next movement in that direction; a change of direction starts afresh
+ * (else a jitter back and forth would add up to a drift).
+ */
+static int32_t scale_motion(int32_t delta, int32_t *carry)
+{
+    if (config.pointer_speed == 100)
+        return delta;
+    if ((delta > 0 && *carry < 0) || (delta < 0 && *carry > 0))
+        *carry = 0;
+    /* |delta| is at most a few hundred (one mouse packet), the speed at
+     * most 400: the product fits easily in 64 bits. */
+    int64_t hundredths = (int64_t)delta * config.pointer_speed + *carry;
+    int64_t pixels = hundredths / 100;      /* towards zero, either sign */
+    *carry = (int32_t)(hundredths - pixels * 100);
+    return clamp(pixels, INT32_MIN, INT32_MAX);
+}
+
 void input_report_motion(int32_t dx, int32_t dy, int32_t wheel, int32_t hwheel,
                          uint32_t buttons)
 {
     random_note_event((uint64_t)(uint32_t)dx << 32 | (uint32_t)dy);
     uint64_t flags = spin_lock_irqsave(&input_lock);
     int32_t old_x = pointer_x, old_y = pointer_y;
+    dx = scale_motion(dx, &speed_carry_x);
+    dy = scale_motion(dy, &speed_carry_y);
     pointer_update_locked(clamp((int64_t)pointer_x + dx, INT32_MIN, INT32_MAX),
                           clamp((int64_t)pointer_y + dy, INT32_MIN, INT32_MAX),
                           wheel, hwheel, buttons);
@@ -538,6 +577,30 @@ void input_get_state(struct input_state *out)
     out->dropped_events = dropped_event_count;
     strlcpy(out->layout, keymap_name(layout), sizeof out->layout);
     spin_unlock_irqrestore(&input_lock, flags);
+}
+
+bool input_config_valid(const struct input_config *c)
+{
+    return c->pointer_speed >= INPUT_SPEED_MIN && c->pointer_speed <= INPUT_SPEED_MAX &&
+           (c->flags & ~INPUT_CONFIG_FLAGS) == 0 && c->reserved[0] == 0 && c->reserved[1] == 0;
+}
+
+void input_get_config(struct input_config *out)
+{
+    uint64_t flags = spin_lock_irqsave(&input_lock);
+    *out = config;
+    spin_unlock_irqrestore(&input_lock, flags);
+}
+
+int input_set_config(const struct input_config *c)
+{
+    if (!input_config_valid(c))
+        return -EINVAL;
+    uint64_t flags = spin_lock_irqsave(&input_lock);
+    config = *c;
+    speed_carry_x = speed_carry_y = 0;
+    spin_unlock_irqrestore(&input_lock, flags);
+    return 0;
 }
 
 int input_set_layout(const char *name)

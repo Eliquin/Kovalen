@@ -294,6 +294,12 @@ static inline long input_read(int handle, struct input_event *out, size_t max,
 /* The pointer position, buttons, modifiers, keys held down, devices. */
 static inline int input_state(struct input_state *out)
 { return (int)syscall1(SYS_INPUT_STATE, out); }
+/* The pointer's speed, left-handed buttons, scroll direction (abi/input.h).
+ * Setting it: root and the logged-in person (-EPERM), -EINVAL if invalid. */
+static inline int input_config_get(struct input_config *out)
+{ return (int)syscall2(SYS_INPUT_CONFIG, INPUT_CONFIG_GET, out); }
+static inline int input_config_set(const struct input_config *config)
+{ return (int)syscall2(SYS_INPUT_CONFIG, INPUT_CONFIG_SET, config); }
 
 /* ---------------------------------------------------------------------------
  * The screen, for graphical programs (abi/display.h). Draw with the gfx
