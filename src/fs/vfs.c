@@ -9,6 +9,7 @@
  * freed under its feet.
  */
 #include "fs/vfs.h"
+#include "block/block.h"
 #include "proc/cred.h"
 #include "sched/thread.h"
 #include "proc/programs.h"
@@ -945,9 +946,21 @@ int vfs_chown(const char *path, uint32_t uid, uint32_t gid)
                                                        : fs->ops->chown(fs, relative, uid, gid));
 }
 
+/* The driver's answer, plus the name of the disk the volume is on. */
+static int statfs_with_device(struct filesystem *fs, struct fs_info *out)
+{
+    int err = fs->ops->statfs(fs, out);
+    if (err == 0) {
+        memset(out->device, 0, sizeof out->device);
+        if (fs->device != NULL)
+            strlcpy(out->device, fs->device->name, sizeof out->device);
+    }
+    return err;
+}
+
 int vfs_statfs(const char *path, struct fs_info *out)
 {
-    return NAME_OP(path, false, fs->ops->statfs(fs, out));
+    return NAME_OP(path, false, statfs_with_device(fs, out));
 }
 
 int vfs_rename(const char *from, const char *to)

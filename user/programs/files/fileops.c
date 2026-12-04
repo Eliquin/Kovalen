@@ -43,7 +43,7 @@ void report_init(struct op_report *r)
 }
 
 /* A line that isn't a failure of its own (an explanation). */
-static void report_note(struct op_report *r, const char *text)
+void report_note(struct op_report *r, const char *text)
 {
     for (int i = 0; i < REPORT_LINES; i++)
         if (r->lines[i][0] == '\0') {

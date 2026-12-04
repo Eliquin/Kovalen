@@ -1,0 +1,344 @@
+/*
+ * trash.c - the Trash: deleting that can be undone.
+ *
+ * "Move to Trash" doesn't delete anything: it moves the file (or the
+ * folder, with everything in it) into a folder of your home, and writes
+ * down where it came from, so "Restore" can put it back. Only "Empty
+ * Trash", or deleting from inside the Trash, or Shift+Delete, removes
+ * things for good.
+ *
+ * THE LAYOUT, the one Linux desktops share (freedesktop.org's "Trash
+ * specification"), so it is easy to look at with the Terminal:
+ *
+ *   ~/.Trash/files/notes.txt              the file itself
+ *   ~/.Trash/info/notes.txt.trashinfo     where it came from:
+ *       [Trash Info]
+ *       Path=/home/alice/projects/notes.txt
+ *       DeletionDate=2026-12-04T10:15:00
+ *
+ * Two files called notes.txt from two folders become "notes.txt" and
+ * "notes (2).txt" in the Trash; each has its own .trashinfo, so each
+ * goes back to its own folder - under its own name, or as "notes (2).txt"
+ * if a new notes.txt was made there meanwhile. If the folder it came
+ * from is gone, it is made again.
+ *
+ * One trash per person, in the home. Moving something there from
+ * another volume (a USB drive, /tmp in memory) copies it and then deletes
+ * the original - move_tree() does that, and keeps the original if the
+ * copy failed. A read-only volume can't give anything to the Trash (it
+ * can't delete either).
+ *
+ * Every function takes the trash folder, so `files --selftest` can try
+ * all of this in /tmp without touching anybody's real Trash. Nothing
+ * here draws.
+ */
+#include "files.h"
+#include "lib/time.h"
+
+#define INFO_SUFFIX ".trashinfo"
+
+int trash_folder(char *out)
+{
+    struct account_entry me;
+    if (identity(&me) < 0)
+        return -ENOENT;
+    char home[FILE_PATH_MAX];
+    if (snprintf(home, sizeof home, "/home/%s", me.name) >= (int)sizeof home)
+        return -ENAMETOOLONG;
+    struct file_info info;
+    if (file_stat(home, &info) < 0 || info.type != FILE_TYPE_DIR)
+        return -ENOENT;
+    return path_join(home, ".Trash", out);
+}
+
+/* trash + "/files" or "/info" (+ "/" + name [+ suffix]). */
+static int part(const char *trash, const char *which, const char *name, const char *suffix,
+                char *out)
+{
+    char dir[FILE_PATH_MAX];
+    int err = path_join(trash, which, dir);
+    if (err < 0 || name == NULL) {
+        if (err == 0)
+            strlcpy(out, dir, FILE_PATH_MAX);
+        return err;
+    }
+    char full_name[FILE_NAME_MAX];
+    if (snprintf(full_name, sizeof full_name, "%s%s", name, suffix != NULL ? suffix : "") >=
+        (int)sizeof full_name)
+        return -ENAMETOOLONG;
+    return path_join(dir, full_name, out);
+}
+
+int trash_files_folder(const char *trash, char *out)
+{
+    return part(trash, "files", NULL, NULL, out);
+}
+
+static int make_folder(const char *path)
+{
+    int err = dir_create(path);
+    return err == -EEXIST ? 0 : err;
+}
+
+int trash_prepare(const char *trash)
+{
+    char path[FILE_PATH_MAX];
+    int err = make_folder(trash);
+    if (err == 0)
+        err = part(trash, "files", NULL, NULL, path);
+    if (err == 0)
+        err = make_folder(path);
+    if (err == 0)
+        err = part(trash, "info", NULL, NULL, path);
+    if (err == 0)
+        err = make_folder(path);
+    return err;
+}
+
+static int write_text(const char *path, const char *text)
+{
+    int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    if (h < 0)
+        return h;
+    size_t n = strlen(text);
+    long written = file_write(h, text, n);
+    int err = handle_close(h);
+    if (written < 0)
+        return (int)written;
+    if ((size_t)written != n)
+        return -ENOSPC;
+    return err;
+}
+
+int trash_put(const char *trash, const char *path, char *trashed_name, size_t name_size,
+              struct op_report *r, struct op_context *ctx)
+{
+    char files[FILE_PATH_MAX], target[FILE_PATH_MAX], info_path[FILE_PATH_MAX];
+    int err = trash_prepare(trash);
+    if (err < 0) {
+        report_failure(r, "make the Trash folder", trash, err);
+        return err;
+    }
+    if (path_is_within(path, trash) || path_is_within(trash, path)) {
+        char line[REPORT_LINE_MAX];
+        snprintf(line, sizeof line, "%s is the Trash itself, or holds it.", path);
+        r->failures++;
+        report_note(r, line);
+        return -EINVAL;
+    }
+    struct file_info info;
+    err = file_stat(path, &info);
+    if (err < 0) {
+        report_failure(r, "find", path, err);
+        return err;
+    }
+    part(trash, "files", NULL, NULL, files);
+    /* A free name in files/ whose info/ name is free too (a stale
+     * .trashinfo without its file is just removed). */
+    for (int attempt = 0; attempt < 2; attempt++) {
+        err = free_destination(files, path_name(path), info.type == FILE_TYPE_DIR, false,
+                               target);
+        if (err < 0) {
+            report_failure(r, "find a name in the Trash for", path, err);
+            return err;
+        }
+        err = part(trash, "info", path_name(target), INFO_SUFFIX, info_path);
+        if (err < 0) {
+            report_failure(r, "move to the Trash", path, err);
+            return err;
+        }
+        struct file_info stale;
+        if (file_stat(info_path, &stale) < 0)
+            break;
+        file_delete(info_path);
+    }
+
+    /* The note first: if writing it fails, nothing has moved yet. */
+    int64_t now = 0;
+    unix_time(&now);
+    struct date_time dt;
+    time_from_unix(now, &dt);
+    char text[FILE_PATH_MAX + 96];
+    snprintf(text, sizeof text, "[Trash Info]\nPath=%s\nDeletionDate=%d-%02u-%02uT%02u:%02u:%02u\n",
+             path, (int)dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second);
+    err = write_text(info_path, text);
+    if (err < 0) {
+        file_delete(info_path);
+        report_failure(r, "write where it came from, for", path, err);
+        return err;
+    }
+    err = move_tree(path, target, r, ctx);
+    if (err < 0) {
+        /* Not (completely) moved: the original is still where it was. If
+         * a partial copy is in the Trash, it can stay there - its note
+         * says where it belongs - but a note without anything to restore
+         * would only confuse. */
+        if (file_stat(target, &info) < 0)
+            file_delete(info_path);
+        return err;
+    }
+    if (trashed_name != NULL)
+        strlcpy(trashed_name, path_name(target), name_size);
+    return 0;
+}
+
+int trash_origin(const char *trash, const char *name, char *out)
+{
+    char info_path[FILE_PATH_MAX];
+    int err = part(trash, "info", name, INFO_SUFFIX, info_path);
+    if (err < 0)
+        return err;
+    int h = file_open(info_path, FILE_READ);
+    if (h < 0)
+        return h;
+    char text[FILE_PATH_MAX + 128];
+    long n = file_read(h, text, sizeof text - 1);
+    handle_close(h);
+    if (n < 0)
+        return (int)n;
+    text[n] = '\0';
+    /* The "Path=" line. */
+    for (char *line = text; line != NULL && *line != '\0';) {
+        char *end = strchr(line, '\n');
+        if (end != NULL)
+            *end = '\0';
+        if (strncmp(line, "Path=", 5) == 0) {
+            char resolved[FILE_PATH_MAX];
+            if (line[5] != '/' || path_resolve("/", line + 5, resolved) < 0)
+                return -EINVAL;
+            strlcpy(out, resolved, FILE_PATH_MAX);
+            return 0;
+        }
+        line = end != NULL ? end + 1 : NULL;
+    }
+    return -EINVAL;
+}
+
+/* Make folder `path` and every missing folder above it. */
+static int make_folders(const char *path)
+{
+    struct file_info info;
+    if (file_stat(path, &info) == 0)
+        return info.type == FILE_TYPE_DIR ? 0 : -ENOTDIR;
+    if (path_is_root(path))
+        return -ENOENT;
+    char parent[FILE_PATH_MAX];
+    path_parent(path, parent);
+    int err = make_folders(parent);
+    return err < 0 ? err : make_folder(path);
+}
+
+int trash_restore(const char *trash, const char *name, char *restored,
+                  struct op_report *r, struct op_context *ctx)
+{
+    char from[FILE_PATH_MAX], origin[FILE_PATH_MAX], info_path[FILE_PATH_MAX];
+    int err = part(trash, "files", name, NULL, from);
+    if (err == 0)
+        err = part(trash, "info", name, INFO_SUFFIX, info_path);
+    if (err < 0) {
+        report_failure(r, "restore", name, err);
+        return err;
+    }
+    err = trash_origin(trash, name, origin);
+    if (err < 0) {
+        char line[REPORT_LINE_MAX];
+        snprintf(line, sizeof line, "Nobody knows where %s came from (its note in the Trash "
+                 "is missing): drag it out by hand - Cut, then Paste.", name);
+        r->failures++;
+        report_note(r, line);
+        return -ENOENT;
+    }
+    struct file_info info;
+    err = file_stat(from, &info);
+    if (err < 0) {
+        report_failure(r, "find", from, err);
+        return err;
+    }
+    char folder[FILE_PATH_MAX], target[FILE_PATH_MAX];
+    path_parent(origin, folder);
+    err = make_folders(folder);
+    if (err < 0) {
+        report_failure(r, "make the folder again:", folder, err);
+        return err;
+    }
+    err = free_destination(folder, path_name(origin), info.type == FILE_TYPE_DIR, false, target);
+    if (err < 0) {
+        report_failure(r, "find a free name in", folder, err);
+        return err;
+    }
+    err = move_tree(from, target, r, ctx);
+    if (err < 0)
+        return err;
+    file_delete(info_path);
+    if (restored != NULL)
+        strlcpy(restored, target, FILE_PATH_MAX);
+    return 0;
+}
+
+int trash_erase(const char *trash, const char *name, struct op_report *r,
+                struct op_context *ctx)
+{
+    char path[FILE_PATH_MAX], info_path[FILE_PATH_MAX];
+    int err = part(trash, "files", name, NULL, path);
+    if (err == 0)
+        err = part(trash, "info", name, INFO_SUFFIX, info_path);
+    if (err < 0) {
+        report_failure(r, "delete", name, err);
+        return err;
+    }
+    err = delete_tree(path, r, ctx);
+    struct file_info info;
+    if (file_stat(path, &info) < 0)
+        file_delete(info_path);         /* gone: its note goes too */
+    return err;
+}
+
+int trash_empty(const char *trash, struct op_report *r, struct op_context *ctx)
+{
+    char files[FILE_PATH_MAX], infos[FILE_PATH_MAX];
+    part(trash, "files", NULL, NULL, files);
+    part(trash, "info", NULL, NULL, infos);
+    struct listing l;
+    int first_error = 0;
+    if (listing_load(&l, files) == 0) {
+        for (size_t i = 0; i < l.count && !r->cancelled; i++) {
+            int err = trash_erase(trash, item_name(&l, &l.items[i]), r, ctx);
+            if (err < 0 && first_error == 0)
+                first_error = err;
+        }
+        listing_free(&l);
+    }
+    /* Notes whose files are gone (a crash half-way, an earlier failure). */
+    if (!r->cancelled && listing_load(&l, infos) == 0) {
+        for (size_t i = 0; i < l.count; i++) {
+            char path[FILE_PATH_MAX], name[FILE_NAME_MAX], target[FILE_PATH_MAX];
+            const char *info_name = item_name(&l, &l.items[i]);
+            size_t n = strlen(info_name), suffix = strlen(INFO_SUFFIX);
+            if (n <= suffix || strcmp(info_name + n - suffix, INFO_SUFFIX) != 0)
+                continue;
+            snprintf(name, sizeof name, "%.*s", (int)(n - suffix), info_name);
+            struct file_info info;
+            if (path_join(files, name, target) == 0 && file_stat(target, &info) < 0 &&
+                path_join(infos, info_name, path) == 0)
+                file_delete(path);
+        }
+        listing_free(&l);
+    }
+    return first_error;
+}
+
+size_t trash_count(const char *trash)
+{
+    char files[FILE_PATH_MAX];
+    if (part(trash, "files", NULL, NULL, files) < 0)
+        return 0;
+    int dir = file_open(files, FILE_READ | FILE_DIRECTORY);
+    if (dir < 0)
+        return 0;
+    struct file_entry entry;
+    size_t n = 0;
+    while (dir_read(dir, &entry) == 1)
+        n++;
+    handle_close(dir);
+    return n;
+}

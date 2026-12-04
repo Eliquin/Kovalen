@@ -488,6 +488,209 @@ static void test_many(void)
     CHECK(err == 0 && r.files == MANY && r.folders == 1, "delete many: %d %u", err, r.files);
 }
 
+/* ------------------------------------------------- drives, by name -- */
+
+static struct fs_info fake_fs(const char *type, const char *label, const char *device,
+                              uint64_t total, uint64_t free)
+{
+    struct fs_info fs;
+    memset(&fs, 0, sizeof fs);
+    strlcpy(fs.type, type, sizeof fs.type);
+    strlcpy(fs.label, label, sizeof fs.label);
+    strlcpy(fs.device, device, sizeof fs.device);
+    fs.total_bytes = total;
+    fs.free_bytes = free;
+    fs.block_size = 4096;
+    return fs;
+}
+
+/* The sidebar's friendly names, from made-up answers of fs_info: one
+ * per kind of drive, a label in front, bind folders shown once. */
+static void test_volumes(void)
+{
+    struct volume list[MAX_VOLUMES];
+    int n = 0;
+    struct fs_info ram = fake_fs("ramfs", "", "", 64u << 20, 32u << 20);
+    struct fs_info ram2 = fake_fs("ramfs", "", "", 64u << 20, 31u << 20);
+    struct fs_info sata = fake_fs("fat32", "NO NAME    ", "sata0p1", 1ull << 30, 1ull << 29);
+    struct fs_info sata2 = fake_fs("fat32", "", "sata1", 1ull << 30, 1ull << 28);
+    struct fs_info usb = fake_fs("fat32", "DATA", "usb0", 8ull << 30, 1ull << 30);
+    struct fs_info nvme = fake_fs("fat32", "", "nvme0p1", 32ull << 30, 16ull << 30);
+    struct fs_info boot = fake_fs("bootfs", "", "", 4u << 20, 0);
+    boot.read_only = 1;
+    n = volumes_add(list, n, MAX_VOLUMES, "/", &ram);
+    n = volumes_add(list, n, MAX_VOLUMES, "/tmp", &ram2);       /* the same RAM           */
+    n = volumes_add(list, n, MAX_VOLUMES, "/home", &sata);      /* a bind folder...       */
+    n = volumes_add(list, n, MAX_VOLUMES, "/disk0", &sata);     /* ...of this disk        */
+    n = volumes_add(list, n, MAX_VOLUMES, "/config", &sata);
+    n = volumes_add(list, n, MAX_VOLUMES, "/usb0", &usb);
+    n = volumes_add(list, n, MAX_VOLUMES, "/nvme0", &nvme);
+    n = volumes_add(list, n, MAX_VOLUMES, "/disk1", &sata2);
+    n = volumes_add(list, n, MAX_VOLUMES, "/bin", &boot);
+    volumes_finish(list, n);
+    CHECK(n == 6, "volumes found once each: %d", n);
+    static const struct {
+        const char      *path, *name;
+        enum volume_kind kind;
+    } want[] = {
+        { "/",      "System (memory)",    VOLUME_MEMORY },
+        { "/disk0", "Local disk",         VOLUME_DISK },
+        { "/disk1", "Local disk (disk1)", VOLUME_DISK },
+        { "/nvme0", "NVMe drive",         VOLUME_NVME },
+        { "/usb0",  "DATA (USB drive)",   VOLUME_USB },
+        { "/bin",   "Programs",           VOLUME_SYSTEM },
+    };
+    for (int i = 0; i < n && i < 6; i++)
+        CHECK(strcmp(list[i].path, want[i].path) == 0 &&
+              strcmp(list[i].name, want[i].name) == 0 && list[i].kind == want[i].kind,
+              "volume %d: %s \"%s\" (want %s \"%s\")", i, list[i].path, list[i].name,
+              want[i].path, want[i].name);
+    CHECK(strcmp(volume_kind_text(VOLUME_USB), "USB drive") == 0, "kind text");
+
+    CHECK(usage_permille(1000, 250) == 750, "usage 75%%: %u", usage_permille(1000, 250));
+    CHECK(usage_permille(0, 0) == 0 && usage_permille(10, 20) == 0, "usage edge cases");
+    CHECK(usage_permille(UINT64_MAX, 0) == 1000, "usage of a huge full disk");
+    char text[64];
+    volume_usage_text(&usb, text, sizeof text);
+    CHECK(strstr(text, " free of ") != NULL, "usage text: %s", text);
+    volume_usage_text(&boot, text, sizeof text);
+    CHECK(strstr(text, "read-only") != NULL, "read-only usage text: %s", text);
+
+    /* The real ones: at least the root's, named. */
+    n = volumes_scan(list, MAX_VOLUMES);
+    CHECK(n >= 1 && list[0].name[0] != '\0', "scan: %d volumes", n);
+    CHECK(volume_holding(list, n, "/tmp") >= 0, "a volume holds /tmp");
+}
+
+/* -------------------------------------- search, Recent and Starred -- */
+
+static bool not_b(const struct listing *l, const struct item *it, const void *context)
+{
+    (void)context;
+    return strcmp(item_name(l, it), "b.txt") != 0;
+}
+
+static void test_virtual(void)
+{
+    CHECK(name_contains("Report.TXT", "port.t") && name_contains("x", ""), "contains");
+    CHECK(!name_contains("abc", "abcd") && !name_contains("abc", "x"), "doesn't contain");
+
+    char a[FILE_PATH_MAX], b[FILE_PATH_MAX], gone[FILE_PATH_MAX];
+    strlcpy(a, at("vt/a.txt"), sizeof a);
+    strlcpy(b, at("vt/b.txt"), sizeof b);
+    strlcpy(gone, at("vt/gone.txt"), sizeof gone);
+    CHECK(dir_create(at("vt")) == 0 && write_file(a, "a", 1) == 0 && write_file(b, "bb", 2) == 0,
+          "create the files of the Recent test");
+    const char *paths[] = { b, "relative", "/", gone, a };
+    struct listing l;
+    int err = listing_load_paths(&l, "recent:", paths, 5);
+    CHECK(err == 0 && l.count == 2 && l.virtual_view, "virtual listing: %d %u", err,
+          (unsigned)l.count);
+    if (err == 0 && l.count == 2) {
+        char full[FILE_PATH_MAX] = "";
+        CHECK(strcmp(item_name(&l, &l.items[0]), "b.txt") == 0 &&
+              item_path(&l, &l.items[0], full) == 0 && strcmp(full, b) == 0,
+              "first item: %s", full);
+        CHECK(l.items[0].size == 2, "its size: %lu", (unsigned long)l.items[0].size);
+        listing_keep(&l, not_b, NULL);
+        CHECK(l.count == 1 && item_path(&l, &l.items[0], full) == 0 && strcmp(full, a) == 0,
+              "filtered: %u %s", (unsigned)l.count, full);
+    }
+    if (err == 0)
+        listing_free(&l);
+    struct op_report r;
+    report_init(&r);
+    delete_tree(at("vt"), &r, NULL);
+}
+
+/* -------------------------------------------------------- the Trash -- */
+
+static void test_trash(void)
+{
+    char trash[FILE_PATH_MAX], files[FILE_PATH_MAX], name[FILE_NAME_MAX] = "";
+    char origin[FILE_PATH_MAX] = "", restored[FILE_PATH_MAX] = "";
+    strlcpy(trash, at(".Trash"), sizeof trash);
+    CHECK(trash_files_folder(trash, files) == 0, "the Trash's files folder");
+    CHECK(trash_count(trash) == 0, "no Trash yet: nothing in it");
+    struct op_report r;
+    report_init(&r);
+
+    /* A file: in, noted, back. */
+    CHECK(dir_create(at("tr")) == 0 && write_file(at("tr/note.txt"), "hello", 5) == 0,
+          "create the Trash test file");
+    char note[FILE_PATH_MAX];
+    strlcpy(note, at("tr/note.txt"), sizeof note);
+    int err = trash_put(trash, note, name, sizeof name, &r, NULL);
+    CHECK(err == 0 && strcmp(name, "note.txt") == 0 && !exists(note),
+          "to the Trash: %d %s '%s'", err, name, r.lines[0]);
+    CHECK(trash_count(trash) == 1, "one item in the Trash");
+    CHECK(trash_origin(trash, "note.txt", origin) == 0 && strcmp(origin, note) == 0,
+          "origin: %s", origin);
+
+    /* The same name again: both kept, under different names. */
+    CHECK(write_file(note, "again", 5) == 0, "create the second file");
+    err = trash_put(trash, note, name, sizeof name, &r, NULL);
+    CHECK(err == 0 && strcmp(name, "note.txt") != 0 && trash_count(trash) == 2,
+          "the same name twice: %d %s", err, name);
+    char second[FILE_NAME_MAX];
+    strlcpy(second, name, sizeof second);
+
+    /* Restore while the name is taken: a free name next to it. */
+    CHECK(write_file(note, "new", 3) == 0, "create the third file");
+    err = trash_restore(trash, "note.txt", restored, &r, NULL);
+    CHECK(err == 0 && strcmp(restored, note) != 0 && exists(restored) &&
+          path_is_within(restored, at("tr")), "restore beside: %d %s", err, restored);
+    char moved_back[FILE_PATH_MAX];
+    strlcpy(moved_back, restored, sizeof moved_back);
+    CHECK(same_contents(moved_back, note) == false, "the restored file is the first one");
+    CHECK(trash_count(trash) == 1, "restored: one left");
+
+    /* A folder whose parent is gone meanwhile: the parent comes back. */
+    CHECK(dir_create(at("tr/sub")) == 0 && dir_create(at("tr/sub/inner")) == 0 &&
+          write_file(at("tr/sub/inner/x.bin"), "xyz", 3) == 0, "create the folder test");
+    char inner[FILE_PATH_MAX];
+    strlcpy(inner, at("tr/sub/inner"), sizeof inner);
+    err = trash_put(trash, inner, name, sizeof name, &r, NULL);
+    CHECK(err == 0 && !exists(inner), "folder to the Trash: %d", err);
+    report_init(&r);
+    delete_tree(at("tr/sub"), &r, NULL);
+    err = trash_restore(trash, name, restored, &r, NULL);
+    CHECK(err == 0 && strcmp(restored, inner) == 0 && exists(at("tr/sub/inner/x.bin")),
+          "restore into a folder made again: %d %s '%s'", err, restored, r.lines[0]);
+
+    /* The Trash itself can't go to the Trash. */
+    report_init(&r);
+    CHECK(trash_put(trash, trash, NULL, 0, &r, NULL) < 0 && exists(trash),
+          "the Trash refuses itself");
+
+    /* Erase one, then empty the rest. */
+    report_init(&r);
+    err = trash_erase(trash, second, &r, NULL);
+    CHECK(err == 0 && trash_count(trash) == 0, "erase: %d, %lu left", err,
+          (unsigned long)trash_count(trash));
+    CHECK(trash_origin(trash, second, origin) < 0, "an erased item's note is gone");
+    char sub[FILE_PATH_MAX];
+    strlcpy(sub, at("tr/sub"), sizeof sub);
+    CHECK(trash_put(trash, moved_back, NULL, 0, &r, NULL) == 0 &&
+          trash_put(trash, sub, NULL, 0, &r, NULL) == 0 && trash_count(trash) == 2,
+          "two more in the Trash");
+    report_init(&r);
+    err = trash_empty(trash, &r, NULL);
+    CHECK(err == 0 && trash_count(trash) == 0, "empty: %d '%s'", err, r.lines[0]);
+    struct listing l;
+    char infos[FILE_PATH_MAX];
+    snprintf(infos, sizeof infos, "%s/info", trash);
+    if (listing_load(&l, infos) == 0) {
+        CHECK(l.count == 0, "no notes left after emptying: %u", (unsigned)l.count);
+        listing_free(&l);
+    } else {
+        CHECK(false, "the Trash's info folder can be listed");
+    }
+    report_init(&r);
+    delete_tree(at("tr"), &r, NULL);
+    delete_tree(trash, &r, NULL);
+}
+
 int files_selftest(void)
 {
     snprintf(root, sizeof root, "/tmp/files-selftest-%ld", (long)getpid());
@@ -503,7 +706,10 @@ int files_selftest(void)
         test_listing();
         test_operations();
         test_many();
+        test_virtual();
+        test_trash();
     }
+    test_volumes();
 
     /* Clean up, whatever happened. */
     struct op_report r;

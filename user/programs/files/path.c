@@ -229,3 +229,14 @@ bool name_starts_with(const char *name, const char *prefix, size_t prefix_length
     }
     return true;
 }
+
+bool name_contains(const char *name, const char *query)
+{
+    size_t n = strlen(query);
+    if (n == 0)
+        return true;
+    for (const char *p = name; *p != '\0'; p++)
+        if (name_starts_with(p, query, n))
+            return true;
+    return false;
+}

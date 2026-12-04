@@ -273,6 +273,15 @@ monolithic - see the kernel-types discussion in the project history.)
       a shared one)
 - [x] **File manager** (`files`): browse folders, create/rename/delete files
       and folders, cut/copy/paste with progress and cancel
+- [x] Files, polished: a Pear OS-style dark sidebar (Home, Recent,
+      Starred, Trash, starred folders, then the drives by friendly name -
+      "Local disk", "NVMe drive", "DATA (USB drive)" - with usage bars and
+      a free-space tooltip; `fs_info` now names the disk a volume is on),
+      a Computer page of drive cards, breadcrumbs, search, icon view, a
+      per-user Trash (`~/.Trash`, restore, empty, Shift+Delete), Recent
+      (with Notepad's recent files), Starred
+- [ ] Files: eject a USB drive (needs an unmount system call), a network
+      place (needs networking), thumbnails in the icon view
 - [x] Text editor (`notepad`): undo/redo, selection, safe save, line endings
       and UTF-8 kept as they were
 - [x] Calculator (`calc`): memory, history, exact decimals

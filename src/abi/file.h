@@ -101,6 +101,10 @@ struct fs_info {
     uint64_t free_bytes;
     uint32_t block_size;            /* allocation unit (FAT: the cluster)    */
     uint32_t read_only;
+    char     device[16];            /* the disk it is on: "sata0p1", "usb0",
+                                     * "nvme0"; "" for a volume in memory.
+                                     * Says what KIND of drive it is (Files
+                                     * calls a "usb..." one a USB drive)    */
 };
 
 #endif

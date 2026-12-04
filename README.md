@@ -76,11 +76,16 @@ understand all of it.
   every keyboard and mouse event), `gfxdemo` and `imgview` (graphical, in
   windows), the `desktop` itself, and test programs
 - **Desktop apps**, each with a built-in self-test (`<app> --selftest`):
-  **Files** (a Windows-style explorer: places, details view, sort, cut /
-  copy / paste / rename / delete with progress and Esc to cancel,
-  right-click menus, and a **Properties** window: size, dates, volume
-  space, and the owner / group / everyone permissions, editable by the
-  file's owner),
+  **Files** (a dark, flat explorer in the Pantheon style: a sidebar of
+  places - Home, Recent, Starred, Trash, your starred folders - and the
+  drives by friendly name ("Local disk", "DATA (USB drive)", "System
+  (memory)") with a slim bar of how full each is; a Computer page of
+  drive cards; clickable breadcrumbs, search-as-you-type, list or icon
+  view, sortable columns; cut / copy / paste / rename with progress and
+  Esc to cancel; a real **Trash** in `~/.Trash` with Restore and Empty
+  Trash (Shift+Delete deletes for good); right-click menus everywhere,
+  and a **Properties** window: size, dates, volume space, and the owner /
+  group / everyone permissions, editable by the file's owner),
   **Notepad** (undo, selection, Unix and Windows line endings kept as they
   were, a save that can't lose the old file), **Calculator** (memory,
   history, exact decimal display), **Task Manager** (laid out like
@@ -369,7 +374,7 @@ Read the files in the order the computer runs them:
 | 65 | `src/mm/mem_stats.h`, `mem_stats.c`, `src/lib/klog.c` | What "how much RAM" means (five different answers); peaks; a log that survives a crash |
 | 66 | `tests/hw-matrix.sh` | Testing the whole boot on many machines, and the missing-device paths |
 | 67 | `user/programs/notepad/notepad.h`, `buffer.c`, `fileio.c` | **Notepad:** a gap buffer, undo that groups typing, saving without ever losing the old file |
-| 68 | `user/programs/files/files.h`, `fileops.c`, `view.c` | **Files:** an explorer; copying folders safely, with progress and cancel |
+| 68 | `user/programs/files/files.h`, `fileops.c`, `view.c`, `volumes.c`, `trash.c` | **Files:** an explorer; copying folders safely, with progress and cancel; naming drives from what `fs_info` says (file system, label, the disk they are on); a Trash that remembers where things came from |
 | 69 | `src/proc/process.c` (`process_list`, `process_end`), `user/programs/taskmgr/model.c` | **Task Manager:** what the kernel tells about its processes and CPUs; turning counters into percentages |
 | 70 | `user/programs/calc/engine.c`, `number.c` | **Calculator:** why 0.1 + 0.2 shows 0.3; printing and reading floating-point numbers exactly |
 | 71 | `user/include/settings.h`, `res/defaults/desktop.conf` | **Settings:** what a program sees - layers, types, the file format |
@@ -463,7 +468,12 @@ Select text by dragging; right-click copies it (or pastes when nothing is
 selected), as do Ctrl+C (with a selection; without one it stops the
 program) and Ctrl+V. The wheel and Shift+Page Up/Down scroll back;
 `exit` closes it. In Files, double-click a text file to open it in
-Notepad, a picture to open it in the Image Viewer. Right-click (or the
+Notepad, a picture to open it in the Image Viewer (or right-click, Open
+with). Delete moves to the Trash (restore from there with right-click,
+Restore); Shift+Delete deletes for good after asking. Ctrl+D stars an
+item (Starred; a starred folder also gets a place in the sidebar),
+Ctrl+F searches the folder, Ctrl+1 / Ctrl+2 switch between the list and
+the icons, and hovering a drive shows its free space. Right-click (or the
 Menu key, or Shift+F10) an item, the empty list, a place or a desktop
 icon for its menu; **Properties** (Alt+Enter) shows its size, dates and
 permissions, and lets the file's owner tick which of owner, group and
