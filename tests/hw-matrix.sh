@@ -112,6 +112,9 @@ CASES=(
 "no-pit-uefi        |$ISO          |desktop                   |-m 256M -M q35,pit=off,hpet=off -smp 4 -drive if=pflash,format=raw,readonly=on,file=$OVMF"
 "no-pit-1cpu-uefi   |$ISO          |desktop                   |-m 256M -M q35,pit=off,hpet=off -drive if=pflash,format=raw,readonly=on,file=$OVMF"
 "laptop-like-uefi   |$ISO          |desktop                   |-m 1G -M q35,pit=off,hpet=off,i8042=off -smp 4 -cpu max -device qemu-xhci -device usb-kbd -device usb-mouse -drive if=pflash,format=raw,readonly=on,file=$OVMF"
+"usb-only-uefi      |$ISO          |desktop                   |-m 512M -M q35,i8042=off -smp 2 -drive if=pflash,format=raw,readonly=on,file=$OVMF -device qemu-xhci -device usb-kbd -device usb-mouse"
+"usb-only-bios      |$ISO          |desktop                   |-m 512M -M q35,i8042=off -device qemu-xhci -device usb-kbd,usb_version=1 -device usb-mouse,usb_version=1"
+"usb-nec-and-ps2    |$ISO          |desktop                   |-m 512M -device nec-usb-xhci -device usb-kbd -device usb-tablet"
 "disk-empty         |$ISO          |desktop                   |-m 256M DISK:disk-empty.img"
 "disk-garbage       |$ISO          |desktop                   |-m 256M DISK:disk-garbage.img"
 "disk-gpt           |$ISO          |desktop                   |-m 256M DISK:disk-gpt.img"
@@ -180,6 +183,14 @@ run_case() {
     done
     kill "$qemu" 2>/dev/null
     wait "$qemu" 2>/dev/null
+    # USB devices on the command line must have been found.
+    if [ "$verdict" = PASS ]; then
+        if [[ "$args" == *usb-kbd* ]] && ! grep -q "USB keyboard" "$log"; then
+            verdict="FAIL: the USB keyboard was not found"
+        elif [[ "$args" == *usb-mouse* ]] && ! grep -q "USB mouse" "$log"; then
+            verdict="FAIL: the USB mouse was not found"
+        fi
+    fi
 
     # The facts worth a glance even when it passed: RAM, screen, problems.
     local boot_ms problems

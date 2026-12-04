@@ -1,0 +1,1009 @@
+/*
+ * xhci.c - USB 3 host controllers (xHCI), for keyboards and mice.
+ *
+ * THE SHAPE OF xHCI (Intel's eXtensible Host Controller Interface, 1.2)
+ * The controller and the driver talk through rings in RAM: arrays of
+ * 16-byte TRBs ("Transfer Request Blocks"). Each TRB has a "cycle" bit;
+ * the producer flips the value it writes every lap round the ring, so
+ * the consumer can tell new TRBs from old ones without any index
+ * register. The last TRB of a ring is a "link" back to the start.
+ *   - The command ring: we ask the controller to do things ("give me a
+ *     device slot", "this device's address", "configure its endpoints").
+ *   - One transfer ring per endpoint: we queue data transfers.
+ *   - The event ring: the controller reports what finished.
+ * A doorbell register tells the controller "look at this ring".
+ * Each device gets a slot, and a "device context" in RAM describing it
+ * and its endpoints; we fill an "input context" and the controller
+ * copies it in when it runs a command.
+ *
+ * WHAT WE DO WITH IT
+ * Keyboards and mice ("HID" class), plugged into the controller's own
+ * ports (no external hubs yet). For each one: reset the port, address
+ * the device, read its descriptors, pick its HID interfaces, and keep a
+ * transfer queued on each interrupt endpoint; every completed transfer
+ * is a report for hid.c.
+ *
+ * POLLING
+ * One kernel thread per controller does everything, so nothing here
+ * needs a lock. It looks at the event ring every 2 ms and at the ports
+ * every 250 ms. No interrupt is used: on modern machines the
+ * controller's interrupt goes through MSI or an IOAPIC, which LearnOS
+ * doesn't set up yet. A keyboard or mouse sends at most one report per
+ * 1-10 ms, and while we don't look it simply waits (and a mouse adds up
+ * its movement), so nothing is lost.
+ *
+ * REAL-HARDWARE DETAILS (that QEMU forgives)
+ *  - The BIOS may own the controller (to emulate a PS/2 keyboard); we ask
+ *    for it through the "USB legacy support" capability.
+ *  - The controller may want "scratchpad" pages of RAM for itself.
+ *  - The 64-byte context format (HCCPARAMS1.CSZ).
+ */
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include "drivers/usb/xhci.h"
+#include "drivers/usb/hid.h"
+#include "drivers/pci.h"
+#include "drivers/timer.h"
+#include "input/input.h"
+#include "abi/input.h"
+#include "mm/pmm.h"
+#include "mm/vmm.h"
+#include "mm/memory.h"
+#include "mm/kheap.h"
+#include "sched/thread.h"
+#include "arch/x86_64/cpu.h"
+#include "lib/klog.h"
+#include "boot/boot_info.h"
+#include "lib/string.h"
+
+/* ------------------------------------------------------- registers -- */
+
+/* Capability registers (from the start of BAR 0). */
+#define CAP_LENGTH      0x00    /* byte: where the operational registers start */
+#define CAP_HCSPARAMS1  0x04
+#define CAP_HCSPARAMS2  0x08
+#define CAP_HCCPARAMS1  0x10
+#define CAP_DBOFF       0x14
+#define CAP_RTSOFF      0x18
+
+/* Operational registers. */
+#define OP_USBCMD       0x00
+#define OP_USBSTS       0x04
+#define OP_PAGESIZE     0x08
+#define OP_CRCR         0x18
+#define OP_DCBAAP       0x30
+#define OP_CONFIG       0x38
+#define OP_PORTSC(n)    (0x400 + 0x10 * ((n) - 1))      /* ports count from 1 */
+
+#define CMD_RUN         (1u << 0)
+#define CMD_RESET       (1u << 1)
+#define STS_HALTED      (1u << 0)
+#define STS_NOT_READY   (1u << 11)
+
+/* Interrupter 0, in the runtime registers. */
+#define IR0_IMAN        0x20
+#define IR0_ERSTSZ      0x28
+#define IR0_ERSTBA      0x30
+#define IR0_ERDP        0x38
+#define ERDP_BUSY       (1u << 3)                       /* "event handler busy", write 1 to clear */
+
+/* PORTSC. */
+#define PORT_CONNECTED  (1u << 0)
+#define PORT_ENABLED    (1u << 1)
+#define PORT_RESET      (1u << 4)
+#define PORT_POWER      (1u << 9)
+#define PORT_SPEED(v)   (((v) >> 10) & 0xF)
+#define PORT_RESET_DONE (1u << 21)
+#define PORT_CHANGES    0x00FE0000u                     /* the "...C" bits, write 1 to clear */
+/* Writing PORTSC: keep these bits as they are; every other bit either
+ * does something when written as 1 (PED: disable the port!) or is a
+ * change bit. (Linux: xhci_port_state_to_neutral.) */
+#define PORT_KEEP       0x4E00FFE9u & ~(PORT_ENABLED | PORT_RESET)
+
+/* Speeds (PORTSC and the slot context use the same numbers). */
+#define SPEED_FULL      1
+#define SPEED_LOW       2
+#define SPEED_HIGH      3
+#define SPEED_SUPER     4
+
+/* ------------------------------------------------------------- TRBs -- */
+
+struct trb {
+    uint64_t param;
+    uint32_t status;
+    uint32_t control;
+};
+
+#define TRB_CYCLE       (1u << 0)
+#define TRB_TOGGLE      (1u << 1)       /* link: flip the cycle bit */
+#define TRB_SHORT_OK    (1u << 2)       /* ISP: report a short packet */
+#define TRB_IOC         (1u << 5)       /* interrupt (= event) on completion */
+#define TRB_IMMEDIATE   (1u << 6)       /* IDT: the data is in the TRB */
+#define TRB_TYPE(t)     ((uint32_t)(t) << 10)
+#define TRB_GET_TYPE(c) (((c) >> 10) & 0x3F)
+
+enum {
+    TRB_NORMAL = 1, TRB_SETUP = 2, TRB_DATA = 3, TRB_STATUS = 4, TRB_LINK = 6,
+    TRB_NOOP = 8,
+    TRB_ENABLE_SLOT = 9, TRB_DISABLE_SLOT = 10, TRB_ADDRESS_DEVICE = 11,
+    TRB_CONFIGURE_ENDPOINT = 12, TRB_EVALUATE_CONTEXT = 13, TRB_RESET_ENDPOINT = 14,
+    TRB_SET_DEQUEUE = 16,
+    TRB_EV_TRANSFER = 32, TRB_EV_COMMAND = 33, TRB_EV_PORT = 34,
+};
+
+/* Completion codes (event TRB status bits 24-31). */
+#define CC_SUCCESS      1
+#define CC_STALL        6
+#define CC_SHORT        13
+#define CC_TIMEOUT      0x100           /* ours: no event came */
+
+#define RING_TRBS       256             /* one page */
+
+struct ring {
+    volatile struct trb *trbs;
+    phys_addr_t phys;
+    uint32_t enqueue;
+    uint32_t cycle;
+};
+
+/* --------------------------------------------------- driver state -- */
+
+#define MAX_DEVICES     16
+#define MAX_PORTS       64
+#define MAX_HID         4               /* HID interfaces per device */
+
+struct hid_endpoint {
+    bool        active;
+    uint8_t     interface;
+    uint8_t     address;                /* endpoint number | 0x80 */
+    uint8_t     dci;                    /* device context index = number * 2 + 1 (IN) */
+    uint16_t    max_packet;
+    uint8_t     interval;               /* bInterval */
+    uint16_t    report_length;          /* of the report descriptor */
+    struct ring ring;
+    uint8_t    *buffer;
+    phys_addr_t buffer_phys;
+    struct hid_layout layout;
+    struct hid_state  state;
+};
+
+struct usb_device {
+    bool        used;
+    uint8_t     slot;
+    uint8_t     port;
+    uint8_t     speed;
+    void       *out_ctx;                /* the device context (the controller's) */
+    phys_addr_t out_phys;
+    void       *in_ctx;                 /* the input context (ours) */
+    phys_addr_t in_phys;
+    struct ring ep0;
+    uint8_t    *buf;                    /* one page for control transfers */
+    phys_addr_t buf_phys;
+    uint16_t    vendor, product;
+    struct hid_endpoint hid[MAX_HID];
+    size_t      hid_count;
+};
+
+struct xhci {
+    const struct pci_device *pci;
+    volatile uint8_t *cap, *op, *rt;
+    volatile uint32_t *doorbells;
+    uint32_t max_slots, max_ports, ctx_size;
+    bool     addr64;
+    uint64_t *dcbaa;                    /* device context base address array */
+    phys_addr_t dcbaa_phys;
+    struct ring cmd;
+    volatile struct trb *events;
+    phys_addr_t events_phys;
+    uint32_t ev_dequeue, ev_cycle;
+    uint8_t  port_major[MAX_PORTS + 1]; /* 2 or 3 (USB version), 0 = unknown */
+    struct usb_device *port_device[MAX_PORTS + 1];
+    bool     port_failed[MAX_PORTS + 1];
+    struct usb_device devices[MAX_DEVICES];
+    uint32_t keyboards, mice;
+};
+
+/* ------------------------------------------------------ MMIO access -- */
+
+static inline uint32_t rd32(volatile uint8_t *base, uint32_t offset)
+{
+    return *(volatile uint32_t *)(base + offset);
+}
+
+static inline void wr32(volatile uint8_t *base, uint32_t offset, uint32_t value)
+{
+    *(volatile uint32_t *)(base + offset) = value;
+}
+
+/* 64-bit registers: low half first (xHCI 5.1). */
+static inline void wr64(volatile uint8_t *base, uint32_t offset, uint64_t value)
+{
+    wr32(base, offset, (uint32_t)value);
+    wr32(base, offset + 4, (uint32_t)(value >> 32));
+}
+
+static inline void barrier(void)
+{
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+/* Wait (sleeping) until (register & mask) == want, up to ms. */
+static bool wait_reg(volatile uint8_t *base, uint32_t offset, uint32_t mask, uint32_t want,
+                     uint32_t ms)
+{
+    uint64_t deadline = timer_deadline_ms(ms);
+    for (;;) {
+        if ((rd32(base, offset) & mask) == want)
+            return true;
+        if (timer_ticks() >= deadline)
+            return (rd32(base, offset) & mask) == want;
+        thread_sleep_ms(1);
+    }
+}
+
+/* ------------------------------------------------------ DMA memory -- */
+
+/* One zeroed page the controller can reach. */
+static void *dma_page(struct xhci *x, phys_addr_t *phys)
+{
+    phys_addr_t p = pmm_alloc_page_zeroed();
+    if (p == 0)
+        return NULL;
+    if (!x->addr64 && p + PAGE_SIZE > (1ull << 32)) {
+        pmm_free_page(p);           /* above 4 GiB: this controller can't reach it */
+        return NULL;
+    }
+    *phys = p;
+    return phys_to_virt(p);
+}
+
+static void dma_free(void *virt, phys_addr_t phys)
+{
+    (void)virt;
+    if (phys != 0)
+        pmm_free_page(phys);
+}
+
+/* ----------------------------------------------------------- rings -- */
+
+static bool ring_init(struct xhci *x, struct ring *r)
+{
+    void *page = dma_page(x, &r->phys);
+    if (page == NULL)
+        return false;
+    r->trbs = page;
+    r->enqueue = 0;
+    r->cycle = 1;
+    volatile struct trb *link = &r->trbs[RING_TRBS - 1];
+    link->param = r->phys;
+    link->status = 0;
+    link->control = TRB_TYPE(TRB_LINK) | TRB_TOGGLE;    /* cycle 0: not ours yet */
+    return true;
+}
+
+/* Put one TRB on a ring; returns its physical address. */
+static phys_addr_t ring_push(struct ring *r, uint64_t param, uint32_t status, uint32_t control)
+{
+    volatile struct trb *t = &r->trbs[r->enqueue];
+    phys_addr_t at = r->phys + (phys_addr_t)r->enqueue * sizeof(struct trb);
+    t->param = param;
+    t->status = status;
+    barrier();
+    t->control = (control & ~TRB_CYCLE) | r->cycle;     /* last: hands it over */
+    barrier();
+    if (++r->enqueue == RING_TRBS - 1) {
+        /* Hand the link TRB over too, then start the next lap. */
+        volatile struct trb *link = &r->trbs[RING_TRBS - 1];
+        link->control = TRB_TYPE(TRB_LINK) | TRB_TOGGLE | r->cycle;
+        barrier();
+        r->enqueue = 0;
+        r->cycle ^= 1;
+    }
+    return at;
+}
+
+/* Make sure `count` TRBs fit before the link, so a multi-TRB transfer
+ * never wraps (a wrapped one would need the chain bit on the link). */
+static void ring_reserve(struct ring *r, uint32_t count)
+{
+    while (r->enqueue + count > RING_TRBS - 1)
+        ring_push(r, 0, 0, TRB_TYPE(TRB_NOOP));
+}
+
+static void ring_free(struct ring *r)
+{
+    if (r->trbs != NULL)
+        dma_free((void *)r->trbs, r->phys);
+    r->trbs = NULL;
+}
+
+static void doorbell(struct xhci *x, uint32_t slot, uint32_t target)
+{
+    barrier();
+    x->doorbells[slot] = target;
+}
+
+/* --------------------------------------------------------- events -- */
+
+static bool next_event(struct xhci *x, struct trb *out)
+{
+    volatile struct trb *e = &x->events[x->ev_dequeue];
+    uint32_t control = e->control;
+    if ((control & TRB_CYCLE) != x->ev_cycle)
+        return false;
+    barrier();
+    out->param = e->param;
+    out->status = e->status;
+    out->control = control;
+    if (++x->ev_dequeue == RING_TRBS) {
+        x->ev_dequeue = 0;
+        x->ev_cycle ^= 1;
+    }
+    wr64(x->rt, IR0_ERDP, (x->events_phys + x->ev_dequeue * sizeof(struct trb)) | ERDP_BUSY);
+    return true;
+}
+
+static struct usb_device *device_by_slot(struct xhci *x, uint32_t slot)
+{
+    for (size_t i = 0; i < MAX_DEVICES; i++)
+        if (x->devices[i].used && x->devices[i].slot == slot)
+            return &x->devices[i];
+    return NULL;
+}
+
+static void queue_report(struct xhci *x, struct usb_device *d, struct hid_endpoint *e)
+{
+    ring_push(&e->ring, e->buffer_phys, e->max_packet,
+              TRB_TYPE(TRB_NORMAL) | TRB_IOC | TRB_SHORT_OK);
+    doorbell(x, d->slot, e->dci);
+}
+
+/* An event nobody is waiting for: a report arrived, or a port changed. */
+static void handle_event(struct xhci *x, const struct trb *ev)
+{
+    if (TRB_GET_TYPE(ev->control) != TRB_EV_TRANSFER)
+        return;                         /* port changes: the port scan sees them */
+    uint32_t slot = ev->control >> 24;
+    uint32_t dci = (ev->control >> 16) & 0x1F;
+    uint32_t code = ev->status >> 24;
+    struct usb_device *d = device_by_slot(x, slot);
+    if (d == NULL)
+        return;
+    for (size_t i = 0; i < d->hid_count; i++) {
+        struct hid_endpoint *e = &d->hid[i];
+        if (!e->active || e->dci != dci)
+            continue;
+        if (code == CC_SUCCESS || code == CC_SHORT) {
+            uint32_t left = ev->status & 0xFFFFFF;
+            uint32_t got = left <= e->max_packet ? e->max_packet - left : 0;
+            hid_decode(&e->layout, &e->state, e->buffer, got);
+            queue_report(x, d, e);
+        } else {
+            klog_warn("USB: device on port %u: reports stopped (error %u)", d->port, code);
+            hid_release_all(&e->state);
+            e->active = false;
+        }
+        return;
+    }
+}
+
+/* Wait for one particular event, handling the others meanwhile. */
+static bool wait_event(struct xhci *x, uint32_t type, uint32_t slot, uint32_t dci,
+                       uint64_t trb, struct trb *out, uint32_t ms)
+{
+    uint64_t deadline = timer_deadline_ms(ms);
+    for (;;) {
+        struct trb ev;
+        while (next_event(x, &ev)) {
+            uint32_t t = TRB_GET_TYPE(ev.control);
+            bool match = t == type &&
+                (type == TRB_EV_COMMAND ? ev.param == trb
+                 : (ev.control >> 24) == slot && ((ev.control >> 16) & 0x1F) == dci);
+            if (match) {
+                *out = ev;
+                return true;
+            }
+            handle_event(x, &ev);
+        }
+        if (timer_ticks() >= deadline)
+            return false;
+        thread_sleep_ms(1);
+    }
+}
+
+/* ------------------------------------------------------- commands -- */
+
+/* Run a command; returns its completion code (CC_TIMEOUT if none). */
+static uint32_t command(struct xhci *x, uint64_t param, uint32_t control, uint32_t *slot)
+{
+    phys_addr_t at = ring_push(&x->cmd, param, 0, control);
+    doorbell(x, 0, 0);
+    struct trb ev;
+    if (!wait_event(x, TRB_EV_COMMAND, 0, 0, at, &ev, 2000))
+        return CC_TIMEOUT;
+    if (slot != NULL)
+        *slot = ev.control >> 24;
+    return ev.status >> 24;
+}
+
+static volatile uint32_t *in_ctx(struct xhci *x, struct usb_device *d, uint32_t index)
+{
+    return (volatile uint32_t *)((uint8_t *)d->in_ctx + index * x->ctx_size);
+}
+
+/* After an error (e.g. a STALL), an endpoint is "halted": reset it and
+ * move its ring past the failed transfer. */
+static void recover_endpoint(struct xhci *x, struct usb_device *d, uint32_t dci, struct ring *r)
+{
+    command(x, 0, TRB_TYPE(TRB_RESET_ENDPOINT) | dci << 16 | (uint32_t)d->slot << 24, NULL);
+    phys_addr_t next = r->phys + (phys_addr_t)r->enqueue * sizeof(struct trb);
+    command(x, next | r->cycle, TRB_TYPE(TRB_SET_DEQUEUE) | dci << 16 | (uint32_t)d->slot << 24,
+            NULL);
+}
+
+/* A control transfer on endpoint 0, data in/out of d->buf. Returns the
+ * completion code. */
+static uint32_t control(struct xhci *x, struct usb_device *d, uint8_t type, uint8_t request,
+                        uint16_t value, uint16_t index, uint16_t length)
+{
+    bool in = (type & 0x80) != 0;
+    uint64_t setup = type | (uint64_t)request << 8 | (uint64_t)value << 16 |
+                     (uint64_t)index << 32 | (uint64_t)length << 48;
+    uint32_t transfer_type = length == 0 ? 0 : in ? 3 : 2;
+
+    ring_reserve(&d->ep0, 3);
+    ring_push(&d->ep0, setup, 8, TRB_TYPE(TRB_SETUP) | TRB_IMMEDIATE | transfer_type << 16);
+    if (length != 0)
+        ring_push(&d->ep0, d->buf_phys, length, TRB_TYPE(TRB_DATA) | (in ? 1u << 16 : 0));
+    ring_push(&d->ep0, 0, 0, TRB_TYPE(TRB_STATUS) | TRB_IOC |
+              (length != 0 && in ? 0 : 1u << 16));
+    doorbell(x, d->slot, 1);
+
+    struct trb ev;
+    if (!wait_event(x, TRB_EV_TRANSFER, d->slot, 1, 0, &ev, 1000))
+        return CC_TIMEOUT;
+    uint32_t code = ev.status >> 24;
+    if (code == CC_SHORT)
+        code = CC_SUCCESS;
+    if (code != CC_SUCCESS) {
+        recover_endpoint(x, d, 1, &d->ep0);
+        /* The transfer's other TRBs may still report: drain them. */
+        while (wait_event(x, TRB_EV_TRANSFER, d->slot, 1, 0, &ev, 5))
+            ;
+    }
+    return code;
+}
+
+static uint32_t get_descriptor(struct xhci *x, struct usb_device *d, uint8_t kind,
+                               uint8_t index, uint16_t interface, uint16_t length)
+{
+    uint8_t type = kind == 0x22 ? 0x81 : 0x80;     /* HID report: to the interface */
+    memset(d->buf, 0, length);
+    return control(x, d, type, 6, (uint16_t)(kind << 8 | index), interface, length);
+}
+
+/* ----------------------------------------------------------- ports -- */
+
+static uint32_t port_read(struct xhci *x, uint32_t port)
+{
+    return rd32(x->op, OP_PORTSC(port));
+}
+
+static void port_write(struct xhci *x, uint32_t port, uint32_t value)
+{
+    wr32(x->op, OP_PORTSC(port), value);
+}
+
+static void port_clear_changes(struct xhci *x, uint32_t port)
+{
+    uint32_t v = port_read(x, port);
+    if (v & PORT_CHANGES)
+        port_write(x, port, (v & (PORT_KEEP)) | (v & PORT_CHANGES));
+}
+
+/* Reset a port (USB 2 ports need it to become enabled). */
+static bool port_reset(struct xhci *x, uint32_t port)
+{
+    uint32_t v = port_read(x, port);
+    port_write(x, port, (v & (PORT_KEEP)) | PORT_RESET);
+    uint64_t deadline = timer_deadline_ms(500);
+    while (!(port_read(x, port) & PORT_RESET_DONE) && timer_ticks() < deadline)
+        thread_sleep_ms(1);
+    port_clear_changes(x, port);
+    thread_sleep_ms(10);                /* reset recovery (USB 2.0, 7.1.7.5) */
+    return (port_read(x, port) & PORT_ENABLED) != 0;
+}
+
+/* --------------------------------------------------------- devices -- */
+
+static void device_free(struct xhci *x, struct usb_device *d)
+{
+    for (size_t i = 0; i < d->hid_count; i++) {
+        hid_release_all(&d->hid[i].state);
+        ring_free(&d->hid[i].ring);
+        dma_free(d->hid[i].buffer, d->hid[i].buffer_phys);
+    }
+    ring_free(&d->ep0);
+    dma_free(d->buf, d->buf_phys);
+    dma_free(d->in_ctx, d->in_phys);
+    if (d->slot != 0 && d->slot <= x->max_slots)
+        x->dcbaa[d->slot] = 0;
+    dma_free(d->out_ctx, d->out_phys);
+    memset(d, 0, sizeof *d);
+}
+
+/* bInterval -> the endpoint context's interval (2^n x 125 us). */
+static uint32_t ep_interval(uint8_t speed, uint8_t interval)
+{
+    if (speed == SPEED_FULL || speed == SPEED_LOW) {
+        /* bInterval is in milliseconds (8 x 125 us). */
+        uint32_t frames = interval == 0 ? 1 : interval, n = 0;
+        while ((1u << (n + 1)) <= frames * 8)
+            n++;
+        return n < 3 ? 3 : n > 10 ? 10 : n;
+    }
+    uint32_t n = interval == 0 ? 0 : interval - 1u;     /* 2^(bInterval-1) x 125 us */
+    return n > 15 ? 15 : n;
+}
+
+/* Read the configuration descriptor: note the HID interfaces and their
+ * interrupt IN endpoints. Returns the configuration value. */
+static uint8_t parse_configuration(struct usb_device *d, const uint8_t *c, size_t length)
+{
+    uint8_t value = length >= 6 ? c[5] : 1;
+    struct hid_endpoint *current = NULL;
+    size_t i = 0;
+    while (i + 2 <= length) {
+        uint8_t len = c[i], type = c[i + 1];
+        if (len < 2 || i + len > length)
+            break;
+        if (type == 4 && len >= 9) {                    /* interface */
+            current = NULL;
+            if (c[i + 3] == 0 && c[i + 5] == 3 && d->hid_count < MAX_HID) {
+                current = &d->hid[d->hid_count];
+                memset(current, 0, sizeof *current);
+                current->interface = c[i + 2];
+                /* subclass 1 = boot interface; protocol 1 keyboard, 2 mouse */
+                current->layout.keyboard = c[i + 6] == 1 && c[i + 7] == 1;
+                current->layout.mouse = c[i + 6] == 1 && c[i + 7] == 2;
+            }
+        } else if (type == 0x21 && len >= 9 && current != NULL) {  /* HID descriptor */
+            current->report_length = (uint16_t)(c[i + 7] | c[i + 8] << 8);
+        } else if (type == 5 && len >= 7 && current != NULL && current->address == 0) {
+            uint8_t address = c[i + 2], attributes = c[i + 3];
+            if ((address & 0x80) && (attributes & 3) == 3) {        /* interrupt IN */
+                current->address = address;
+                current->max_packet = (uint16_t)((c[i + 4] | c[i + 5] << 8) & 0x7FF);
+                current->interval = c[i + 6];
+                current->dci = (uint8_t)((address & 0xF) * 2 + 1);
+                d->hid_count++;
+                current = NULL;
+            }
+        }
+        i += len;
+    }
+    return value;
+}
+
+static const char *speed_name(uint8_t speed)
+{
+    switch (speed) {
+    case SPEED_LOW:   return "low speed";
+    case SPEED_FULL:  return "full speed";
+    case SPEED_HIGH:  return "high speed";
+    case SPEED_SUPER: return "SuperSpeed";
+    default:          return "SuperSpeed+";
+    }
+}
+
+/* Set up one HID interface: boot protocol, or parse its descriptor. */
+static bool setup_hid(struct xhci *x, struct usb_device *d, struct hid_endpoint *e)
+{
+    bool boot_keyboard = e->layout.keyboard, boot_mouse = e->layout.mouse;
+    /* "usbhid=report" (boot option): always parse the descriptors - to
+     * test that path, or if a device's boot format misbehaves. */
+    if ((boot_keyboard || boot_mouse) && !boot_cmdline_has("usbhid=report")) {
+        /* SET_PROTOCOL(boot): a fixed report format, no parsing needed. */
+        if (control(x, d, 0x21, 0x0B, 0, e->interface, 0) == CC_SUCCESS) {
+            if (boot_keyboard)
+                hid_boot_keyboard(&e->layout);
+            else
+                hid_boot_mouse(&e->layout);
+            control(x, d, 0x21, 0x0A, 0, e->interface, 0);  /* SET_IDLE: only on change */
+            return true;
+        }
+    }
+    /* Report protocol: read and parse the report descriptor. */
+    uint16_t length = e->report_length;
+    if (length == 0 || length > PAGE_SIZE)
+        length = PAGE_SIZE;
+    if (get_descriptor(x, d, 0x22, 0, e->interface, length) != CC_SUCCESS)
+        return false;
+    if (!hid_parse(d->buf, length, &e->layout))
+        return false;
+    control(x, d, 0x21, 0x0A, 0, e->interface, 0);
+    return true;
+}
+
+static bool attach(struct xhci *x, uint32_t port)
+{
+    if (x->port_major[port] != 3 && !port_reset(x, port))
+        return false;
+    uint32_t status = port_read(x, port);
+    if (!(status & PORT_ENABLED) && !port_reset(x, port))
+        return false;
+    uint8_t speed = (uint8_t)PORT_SPEED(port_read(x, port));
+
+    struct usb_device *d = NULL;
+    for (size_t i = 0; i < MAX_DEVICES && d == NULL; i++)
+        if (!x->devices[i].used)
+            d = &x->devices[i];
+    if (d == NULL)
+        return false;
+    memset(d, 0, sizeof *d);
+    d->used = true;
+    d->port = (uint8_t)port;
+    d->speed = speed;
+
+    uint32_t slot = 0;
+    uint32_t code = command(x, 0, TRB_TYPE(TRB_ENABLE_SLOT), &slot);
+    if (code != CC_SUCCESS || slot == 0 || slot > x->max_slots) {
+        klog_warn("USB: port %u: no device slot (error %u)", port, code);
+        d->slot = 0;
+        device_free(x, d);
+        return false;
+    }
+    d->slot = (uint8_t)slot;
+    d->out_ctx = dma_page(x, &d->out_phys);
+    d->in_ctx = dma_page(x, &d->in_phys);
+    d->buf = dma_page(x, &d->buf_phys);
+    if (d->out_ctx == NULL || d->in_ctx == NULL || d->buf == NULL || !ring_init(x, &d->ep0))
+        goto fail;
+    x->dcbaa[slot] = d->out_phys;
+
+    /* Address the device: slot context + endpoint 0. */
+    uint16_t mps0 = speed == SPEED_LOW || speed == SPEED_FULL ? 8 : speed == SPEED_HIGH ? 64 : 512;
+    in_ctx(x, d, 0)[1] = 0x3;                               /* add: slot, endpoint 0 */
+    in_ctx(x, d, 1)[0] = (uint32_t)speed << 20 | 1u << 27;  /* 1 context entry */
+    in_ctx(x, d, 1)[1] = port << 16;                        /* root hub port */
+    volatile uint32_t *ep0 = in_ctx(x, d, 2);
+    ep0[1] = 3u << 1 | 4u << 3 | (uint32_t)mps0 << 16;      /* 3 retries, control */
+    ep0[2] = (uint32_t)d->ep0.phys | 1;                     /* dequeue + cycle */
+    ep0[3] = (uint32_t)(d->ep0.phys >> 32);
+    ep0[4] = 8;                                             /* average TRB length */
+    code = command(x, d->in_phys, TRB_TYPE(TRB_ADDRESS_DEVICE) | slot << 24, NULL);
+    if (code != CC_SUCCESS) {
+        klog_warn("USB: port %u: the device didn't take an address (error %u)", port, code);
+        goto fail;
+    }
+    thread_sleep_ms(10);
+
+    /* The first 8 bytes of the device descriptor tell endpoint 0's size. */
+    code = get_descriptor(x, d, 1, 0, 0, 8);
+    if (code != CC_SUCCESS) {
+        klog_warn("USB: port %u: no device descriptor (error %u)", port, code);
+        goto fail;
+    }
+    uint16_t real_mps0 = speed >= SPEED_SUPER ? (uint16_t)(1u << (d->buf[7] & 15)) : d->buf[7];
+    if (real_mps0 != 0 && real_mps0 != mps0) {
+        in_ctx(x, d, 0)[0] = 0;
+        in_ctx(x, d, 0)[1] = 0x2;                           /* endpoint 0 only */
+        ep0[1] = 3u << 1 | 4u << 3 | (uint32_t)real_mps0 << 16;
+        command(x, d->in_phys, TRB_TYPE(TRB_EVALUATE_CONTEXT) | slot << 24, NULL);
+    }
+    if (get_descriptor(x, d, 1, 0, 0, 18) != CC_SUCCESS)
+        goto fail;
+    d->vendor = (uint16_t)(d->buf[8] | d->buf[9] << 8);
+    d->product = (uint16_t)(d->buf[10] | d->buf[11] << 8);
+
+    /* The configuration: its 9-byte header says the total length. */
+    if (get_descriptor(x, d, 2, 0, 0, 9) != CC_SUCCESS)
+        goto fail;
+    uint16_t total = (uint16_t)(d->buf[2] | d->buf[3] << 8);
+    if (total > PAGE_SIZE)
+        total = PAGE_SIZE;
+    if (total < 9 || get_descriptor(x, d, 2, 0, 0, total) != CC_SUCCESS)
+        goto fail;
+    uint8_t configuration = parse_configuration(d, d->buf, total);
+    if (d->hid_count == 0) {
+        klog_info("USB: port %u: device %04x:%04x (%s) is not a keyboard or mouse",
+                  port, d->vendor, d->product, speed_name(speed));
+        goto fail;
+    }
+    if (control(x, d, 0x00, 9, configuration, 0, 0) != CC_SUCCESS)    /* SET_CONFIGURATION */
+        goto fail;
+
+    /* Each HID interface: its report format, then its endpoint. */
+    uint32_t add = 1, last_dci = 1;
+    for (size_t i = 0; i < d->hid_count; i++) {
+        struct hid_endpoint *e = &d->hid[i];
+        if (!setup_hid(x, d, e) || !ring_init(x, &e->ring))
+            continue;
+        e->buffer = dma_page(x, &e->buffer_phys);
+        if (e->buffer == NULL)
+            continue;
+        if (e->max_packet == 0)
+            e->max_packet = 8;
+        if (e->max_packet > 1024)
+            e->max_packet = 1024;
+        volatile uint32_t *ep = in_ctx(x, d, 1u + e->dci);
+        ep[0] = ep_interval(speed, e->interval) << 16;
+        ep[1] = 3u << 1 | 7u << 3 | (uint32_t)e->max_packet << 16;   /* interrupt IN */
+        ep[2] = (uint32_t)e->ring.phys | 1;
+        ep[3] = (uint32_t)(e->ring.phys >> 32);
+        ep[4] = e->max_packet | (uint32_t)e->max_packet << 16;      /* avg TRB, max ESIT */
+        add |= 1u << e->dci;
+        if (e->dci > last_dci)
+            last_dci = e->dci;
+        e->active = true;
+    }
+    if (add == 1)
+        goto fail;
+    in_ctx(x, d, 0)[0] = 0;
+    in_ctx(x, d, 0)[1] = add;
+    in_ctx(x, d, 1)[0] = (uint32_t)speed << 20 | last_dci << 27;
+    code = command(x, d->in_phys, TRB_TYPE(TRB_CONFIGURE_ENDPOINT) | slot << 24, NULL);
+    if (code != CC_SUCCESS) {
+        klog_warn("USB: port %u: endpoints not configured (error %u)", port, code);
+        goto fail;
+    }
+
+    const char *what = "";
+    uint32_t devices = 0;
+    for (size_t i = 0; i < d->hid_count; i++) {
+        struct hid_endpoint *e = &d->hid[i];
+        if (!e->active)
+            continue;
+        if (e->layout.keyboard) {
+            devices |= INPUT_DEVICE_KEYBOARD;
+            x->keyboards++;
+        }
+        if (e->layout.mouse) {
+            devices |= INPUT_DEVICE_MOUSE;
+            if (e->layout.wheel.size)
+                devices |= INPUT_DEVICE_WHEEL;
+            x->mice++;
+        }
+        queue_report(x, d, e);
+    }
+    if ((devices & INPUT_DEVICE_KEYBOARD) && (devices & INPUT_DEVICE_MOUSE))
+        what = "keyboard and mouse";
+    else if (devices & INPUT_DEVICE_KEYBOARD)
+        what = "keyboard";
+    else if (devices & INPUT_DEVICE_MOUSE)
+        what = "mouse";
+    else
+        what = "input device (no keys or movement we understand)";
+    input_devices_add(devices);
+    klog_ok("USB %s: %04x:%04x on port %u, %s", what, d->vendor, d->product, port,
+            speed_name(speed));
+    x->port_device[port] = d;
+    return true;
+
+fail:
+    if (d->slot != 0)
+        command(x, 0, TRB_TYPE(TRB_DISABLE_SLOT) | (uint32_t)d->slot << 24, NULL);
+    device_free(x, d);
+    return false;
+}
+
+static void detach(struct xhci *x, uint32_t port)
+{
+    struct usb_device *d = x->port_device[port];
+    x->port_device[port] = NULL;
+    if (d == NULL)
+        return;
+    klog_info("USB: device %04x:%04x on port %u unplugged", d->vendor, d->product, port);
+    command(x, 0, TRB_TYPE(TRB_DISABLE_SLOT) | (uint32_t)d->slot << 24, NULL);
+    device_free(x, d);
+}
+
+static void scan_ports(struct xhci *x)
+{
+    for (uint32_t port = 1; port <= x->max_ports; port++) {
+        uint32_t v = port_read(x, port);
+        bool changed = (v & PORT_CHANGES) != 0;
+        port_clear_changes(x, port);
+        bool connected = (v & PORT_CONNECTED) != 0;
+        if (!connected || changed) {
+            if (x->port_device[port] != NULL && (!connected || (v & (1u << 17))))
+                detach(x, port);
+            x->port_failed[port] = false;
+        }
+        if (connected && x->port_device[port] == NULL && !x->port_failed[port]) {
+            thread_sleep_ms(100);           /* let the plug settle (debounce) */
+            if (!(port_read(x, port) & PORT_CONNECTED))
+                continue;
+            if (!attach(x, port))
+                x->port_failed[port] = true;    /* try again after a re-plug */
+        }
+    }
+}
+
+/* ---------------------------------------------------- controller -- */
+
+/* Take the controller from the BIOS (xHCI 7.1, "USB legacy support"). */
+static void take_from_bios(struct xhci *x)
+{
+    uint32_t offset = (rd32(x->cap, CAP_HCCPARAMS1) >> 16) * 4;
+    while (offset != 0 && offset < 0x10000) {
+        uint32_t v = rd32(x->cap, offset);
+        uint8_t id = v & 0xFF;
+        if (id == 1) {
+            if (v & (1u << 16)) {
+                *(volatile uint8_t *)(x->cap + offset + 3) = 1;     /* "the OS wants it" */
+                uint64_t deadline = timer_deadline_ms(1000);
+                while ((rd32(x->cap, offset) & (1u << 16)) && timer_ticks() < deadline)
+                    thread_sleep_ms(1);
+                if (rd32(x->cap, offset) & (1u << 16)) {
+                    klog_warn("USB: the BIOS didn't let go of the controller; taking it anyway");
+                    *(volatile uint8_t *)(x->cap + offset + 2) = 0;
+                }
+            }
+            /* No more SMIs to the BIOS; clear the ones pending. */
+            uint32_t ctl = rd32(x->cap, offset + 4);
+            wr32(x->cap, offset + 4, (ctl & ~0x000E1FEEu) | 0xE0000000u);
+        } else if (id == 2) {
+            /* "Supported protocol": which ports are USB 2, which USB 3. */
+            uint8_t major = (uint8_t)(v >> 24);
+            uint32_t ports = rd32(x->cap, offset + 8);
+            uint32_t first = ports & 0xFF, count = (ports >> 8) & 0xFF;
+            for (uint32_t p = first; p < first + count && p <= MAX_PORTS; p++)
+                if (p >= 1)
+                    x->port_major[p] = major;
+        }
+        uint32_t next = (v >> 8) & 0xFF;
+        offset = next ? offset + next * 4 : 0;
+    }
+}
+
+static bool start(struct xhci *x)
+{
+    const struct pci_bar *bar = &x->pci->bars[0];
+    if (bar->address == 0 || bar->is_io) {
+        klog_warn("USB: controller without registers (BAR 0)");
+        return false;
+    }
+    pci_enable(x->pci, true);
+    x->cap = vmm_map_physical(bar->address, bar->size, VMM_WRITE | VMM_UNCACHED);
+    if (x->cap == NULL)
+        return false;
+    x->op = x->cap + (rd32(x->cap, CAP_LENGTH) & 0xFF);
+    x->rt = x->cap + (rd32(x->cap, CAP_RTSOFF) & ~0x1Fu);
+    x->doorbells = (volatile uint32_t *)(x->cap + (rd32(x->cap, CAP_DBOFF) & ~0x3u));
+    uint32_t hcs1 = rd32(x->cap, CAP_HCSPARAMS1);
+    uint32_t hcs2 = rd32(x->cap, CAP_HCSPARAMS2);
+    uint32_t hcc1 = rd32(x->cap, CAP_HCCPARAMS1);
+    x->max_slots = hcs1 & 0xFF;
+    if (x->max_slots > 32)
+        x->max_slots = 32;
+    x->max_ports = (hcs1 >> 24) & 0xFF;
+    if (x->max_ports > MAX_PORTS)
+        x->max_ports = MAX_PORTS;
+    x->ctx_size = (hcc1 & (1u << 2)) ? 64 : 32;
+    x->addr64 = (hcc1 & 1) != 0;
+
+    take_from_bios(x);
+
+    /* Stop, then reset. */
+    if (!(rd32(x->op, OP_USBSTS) & STS_HALTED)) {
+        wr32(x->op, OP_USBCMD, rd32(x->op, OP_USBCMD) & ~CMD_RUN);
+        wait_reg(x->op, OP_USBSTS, STS_HALTED, STS_HALTED, 100);
+    }
+    wr32(x->op, OP_USBCMD, CMD_RESET);
+    thread_sleep_ms(2);                 /* some Intel controllers hang if read too soon */
+    if (!wait_reg(x->op, OP_USBCMD, CMD_RESET, 0, 1000) ||
+        !wait_reg(x->op, OP_USBSTS, STS_NOT_READY, 0, 1000)) {
+        klog_warn("USB: the controller didn't come out of reset");
+        return false;
+    }
+    if (!(rd32(x->op, OP_PAGESIZE) & 1)) {
+        klog_warn("USB: the controller doesn't do 4 KiB pages");
+        return false;
+    }
+
+    /* Device context array, with the scratchpad pages in entry 0. */
+    x->dcbaa = dma_page(x, &x->dcbaa_phys);
+    if (x->dcbaa == NULL)
+        return false;
+    uint32_t scratchpads = ((hcs2 >> 27) & 0x1F) | ((hcs2 >> 21) & 0x1F) << 5;
+    if (scratchpads > 0) {
+        phys_addr_t array_phys;
+        uint64_t *array = dma_page(x, &array_phys);
+        if (array == NULL || scratchpads > PAGE_SIZE / 8)
+            return false;
+        for (uint32_t i = 0; i < scratchpads; i++) {
+            phys_addr_t page;
+            if (dma_page(x, &page) == NULL)
+                return false;
+            array[i] = page;
+        }
+        x->dcbaa[0] = array_phys;
+    }
+
+    /* Command ring and event ring. */
+    phys_addr_t erst_phys;
+    uint64_t *erst = dma_page(x, &erst_phys);
+    x->events = dma_page(x, &x->events_phys);
+    if (!ring_init(x, &x->cmd) || erst == NULL || x->events == NULL)
+        return false;
+    erst[0] = x->events_phys;
+    erst[1] = RING_TRBS;                /* segment size, in TRBs */
+    x->ev_dequeue = 0;
+    x->ev_cycle = 1;
+
+    wr32(x->op, OP_CONFIG, x->max_slots);
+    wr64(x->op, OP_DCBAAP, x->dcbaa_phys);
+    wr64(x->op, OP_CRCR, x->cmd.phys | 1);
+    wr32(x->rt, IR0_ERSTSZ, 1);
+    wr64(x->rt, IR0_ERDP, x->events_phys);
+    wr64(x->rt, IR0_ERSTBA, erst_phys);
+    wr32(x->op, OP_USBCMD, CMD_RUN);
+    if (!wait_reg(x->op, OP_USBSTS, STS_HALTED, 0, 100)) {
+        klog_warn("USB: the controller didn't start");
+        return false;
+    }
+
+    /* Power the ports that are off (most come up powered). */
+    bool powered = false;
+    for (uint32_t port = 1; port <= x->max_ports; port++) {
+        uint32_t v = port_read(x, port);
+        if (!(v & PORT_POWER)) {
+            port_write(x, port, (v & (PORT_KEEP)) | PORT_POWER);
+            powered = true;
+        }
+    }
+    if (powered)
+        thread_sleep_ms(100);
+    klog_ok("USB controller (xHCI %x.%02x) at %02x:%02x.%u: %u ports, polled",
+            rd32(x->cap, 0) >> 24, (rd32(x->cap, 0) >> 16) & 0xFF,
+            x->pci->bus, x->pci->slot, x->pci->function, x->max_ports);
+    return true;
+}
+
+static int xhci_thread(void *argument)
+{
+    struct xhci *x = argument;
+    if (!start(x))
+        return 1;
+    scan_ports(x);
+    uint64_t next_scan = timer_deadline_ms(250);
+    for (;;) {
+        struct trb ev;
+        while (next_event(x, &ev))
+            handle_event(x, &ev);
+        if (timer_ticks() >= next_scan) {
+            scan_ports(x);
+            next_scan = timer_deadline_ms(250);
+        }
+        for (size_t i = 0; i < MAX_DEVICES; i++)
+            for (size_t j = 0; x->devices[i].used && j < x->devices[i].hid_count; j++)
+                hid_tick(&x->devices[i].hid[j].state);
+        thread_sleep_ms(2);
+    }
+    return 0;
+}
+
+size_t xhci_init(void)
+{
+    size_t started = 0;
+    for (size_t n = 0;; n++) {
+        const struct pci_device *pci = pci_find_class(0x0C, 0x03, 0x30, n);
+        if (pci == NULL)
+            break;
+        struct xhci *x = kmalloc(sizeof *x);
+        if (x == NULL)
+            break;
+        memset(x, 0, sizeof *x);
+        x->pci = pci;
+        struct thread *t = thread_create("usb", xhci_thread, x);
+        if (t == NULL) {
+            kfree(x);
+            break;
+        }
+        thread_detach(t);
+        started++;
+    }
+    return started;
+}

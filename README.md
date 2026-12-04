@@ -122,7 +122,8 @@ understand all of it.
 - Drivers: a 1000 Hz clock from the PIT, or from the local APIC timer
   (measured against the ACPI PM timer) on laptops whose PIT is switched
   off; real-time clock (the date), PS/2 keyboard
-  and mouse, VMware pointer, PCI, AHCI, ACPI power-off
+  and mouse, USB keyboards and mice (xHCI controllers), VMware pointer,
+  PCI, AHCI, ACPI power-off
 - A little shell: `help`, `clear`, `echo` (also `> file`), `info`, `mem`,
   `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
   `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `df`,
@@ -606,14 +607,16 @@ multiple processors, crash reports that explain themselves, settings,
 accounts and file permissions, and a clipboard shared by every program.
 
 In numbers: about 44,000 lines in the kernel and 52,000 in the programs
-and their libraries (both counting the many comments), 25 programs, 187
+and their libraries (both counting the many comments), 25 programs, 193
 kernel tests run in six machine setups (BIOS, UEFI, a modern CPU, each
-with 1 and 4 processors), and a boot test on 28 virtual machines with
-missing or unusual hardware.
+with 1 and 4 processors), and a boot test on 34 virtual machines with
+missing or unusual hardware (among them laptop-like ones: no PIT, no
+PS/2, only USB input).
 
 **What it never got** - each a big project of its own, and the reason
 LearnOS stays a learning system rather than one to use every day:
-networking, USB, NVMe disks, sound, real-hardware graphics drivers,
+networking, USB beyond keyboards and mice (no hubs, no USB sticks), NVMe
+disks, sound, real-hardware graphics drivers,
 demand paging and copy-on-write memory, a page cache, POSIX
 compatibility (so no existing Linux or Unix programs run on it), a
 shared widget toolkit and a terminal window on the desktop.

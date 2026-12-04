@@ -52,6 +52,7 @@
 #include "drivers/serial.h"
 #include "drivers/screen.h"
 #include "drivers/timer.h"
+#include "drivers/usb/xhci.h"
 #include "drivers/keyboard.h"
 #include "drivers/mouse.h"
 #include "drivers/ps2.h"
@@ -387,7 +388,7 @@ static void input_devices_init(void)
 {
     input_init();
     if (!ps2_init()) {
-        klog_warn("No PS/2 controller: no keyboard or mouse");
+        klog_info("No PS/2 controller: the keyboard and mouse can only be USB");
         return;
     }
     klog_ok("PS/2 controller: %s%s%s", ps2_port_exists(PS2_KEYBOARD) ? "keyboard port" : "",
@@ -571,6 +572,12 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     /* Storage: find the devices, then the disks on them. */
     STEP(70, "Scanning the PCI bus");
     log_pci(pci_init());
+
+    /* USB keyboards and mice: a thread per controller sets it up and
+     * serves it, so the boot doesn't wait for the devices. */
+    STEP(74, "Starting the USB controllers");
+    if (xhci_init() == 0)
+        klog_info("No USB 3 (xHCI) controller: USB keyboards and mice won't work");
 
     STEP(78, "Starting the disk controllers");
     block_init();

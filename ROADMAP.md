@@ -279,3 +279,17 @@ monolithic - see the kernel-types discussion in the project history.)
 - Networking (Intel e1000 network card, IPv4, a tiny HTTP client)
 - Sound (Intel HD Audio or Sound Blaster 16)
 - A small game or two
+
+## Real hardware: a 2021 laptop (Lenovo Legion 5 15IMH6)
+
+Making LearnOS run on a real modern laptop, one blocker at a time.
+
+- [x] A clock without the PIT: the local APIC timer, measured against the
+      ACPI PM timer (or the CPU's crystal frequency), drives the tick on
+      machines whose PIT is switched off
+- [x] USB keyboards and mice: an xHCI driver (polled), HID boot protocol
+      and a report-descriptor parser, key repeat, hot-plug
+- [ ] The touchpad: I2C controller (Intel DesignWare), I2C-HID, and the
+      IOAPIC for its interrupt
+- [ ] USB hubs (keyboards and mice behind an external hub)
+- [ ] NVMe disks
