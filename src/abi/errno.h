@@ -48,5 +48,7 @@
 #define ENETUNREACH 101 /* no route to that network (no address yet?)       */
 #define ETIMEDOUT 110   /* waited too long                                  */
 #define EHOSTUNREACH 113 /* nobody answers to that address                  */
+#define ESTALE   116    /* what was asked about changed meanwhile (look again) */
+#define ECANCELED 125   /* stopped because someone asked                    */
 
 #endif

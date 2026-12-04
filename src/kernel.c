@@ -91,6 +91,7 @@
 #include "fs/storage.h"
 #include "session/homes.h"
 #include "proc/accounts.h"
+#include "fs/diskman.h"
 #include "test/ktest.h"
 #include "arch/x86_64/percpu.h"
 #include "arch/x86_64/smp.h"
@@ -619,6 +620,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     if (count_mounts() == mounts_before)
         klog_info("No FAT32 volume found on the disks (see `disks`, `format`)");
     homes_init();                       /* /home and the accounts: disk or RAM */
+    diskman_init();                     /* the Disks app's describer and worker */
 
     klog_ok("Boot complete in %lu ms", timer_uptime_ms());
 

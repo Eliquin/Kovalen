@@ -769,6 +769,97 @@ void block_init(void)
     thread_detach(t);
 }
 
+/* ------------------------------------------------- generation, claims -- */
+
+static uint64_t generation = 1;
+
+uint64_t block_generation(void)
+{
+    return __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
+}
+
+void block_changed(void)
+{
+    __atomic_add_fetch(&generation, 1, __ATOMIC_ACQ_REL);
+}
+
+int block_claim(struct block_device *disk)
+{
+    KASSERT(disk->parent == NULL);
+    mutex_lock(&devices_lock);
+    int err = disk->claimed ? -EBUSY : 0;
+    if (err == 0)
+        disk->claimed = true;
+    mutex_unlock(&devices_lock);
+    if (err == 0)
+        block_changed();                /* "busy" shows in the Disks app */
+    return err;
+}
+
+void block_unclaim(struct block_device *disk)
+{
+    mutex_lock(&devices_lock);
+    KASSERT(disk->claimed);
+    disk->claimed = false;
+    mutex_unlock(&devices_lock);
+    block_changed();
+}
+
+bool block_claimed(const struct block_device *dev)
+{
+    const struct block_device *disk = dev->parent ? dev->parent : dev;
+    mutex_lock(&devices_lock);
+    bool claimed = disk->claimed;
+    mutex_unlock(&devices_lock);
+    return claimed;
+}
+
+/*
+ * Around the cache: whole blocks into a bounce buffer, the wanted sectors
+ * copied out. Up to CLUSTER_BLOCKS blocks per driver call (the drivers'
+ * transfer limits are at least that).
+ */
+int block_read_device(struct block_device *disk, uint64_t lba, size_t count, void *buffer)
+{
+    sched_assert_may_block();
+    if (disk->parent != NULL)
+        return -EINVAL;
+    int err = check_range(disk, lba, count);
+    if (err < 0 || count == 0)
+        return err;
+    uint8_t *bounce = kmalloc(CLUSTER_BLOCKS * BLOCK_BYTES);
+    if (bounce == NULL)
+        return -ENOMEM;
+    uint8_t *out = buffer;
+    while (count > 0) {
+        uint64_t index = lba / SECTORS_PER_BLOCK;
+        size_t offset = (size_t)(lba % SECTORS_PER_BLOCK);
+        uint64_t disk_blocks = (disk->sectors + SECTORS_PER_BLOCK - 1) / SECTORS_PER_BLOCK;
+        uint64_t blocks = (offset + count + SECTORS_PER_BLOCK - 1) / SECTORS_PER_BLOCK;
+        if (blocks > CLUSTER_BLOCKS)
+            blocks = CLUSTER_BLOCKS;
+        if (blocks > disk_blocks - index)
+            blocks = disk_blocks - index;
+        uint64_t sectors = (blocks - 1) * SECTORS_PER_BLOCK +
+                           sectors_in_block(disk, index + blocks - 1);
+        err = disk->ops->read(disk, index * SECTORS_PER_BLOCK, (size_t)sectors, bounce);
+        if (err < 0) {
+            disk->io_errors++;
+            err = -EIO;
+            break;
+        }
+        disk->sectors_read += sectors;
+        size_t usable = (size_t)sectors - offset;
+        size_t n = count < usable ? count : usable;
+        memcpy(out, bounce + offset * SECTOR_SIZE, n * SECTOR_SIZE);
+        out += n * SECTOR_SIZE;
+        lba += n;
+        count -= n;
+    }
+    kfree(bounce);
+    return err;
+}
+
 static struct block_device *find_locked(const char *name)
 {
     list_for_each(node, &devices) {
@@ -801,6 +892,8 @@ int block_register(struct block_device *dev)
         }
     }
     mutex_unlock(&devices_lock);
+    if (result == 0)
+        block_changed();
     return result;
 }
 
@@ -867,13 +960,17 @@ static int remove_partitions_locked(struct block_device *disk)
         if (d->parent == disk && d->users > 0)
             return -EBUSY;
     }
+    bool removed = false;
     list_for_each_safe(node, &devices) {
         struct block_device *d = list_entry(node, struct block_device, node);
         if (d->parent == disk) {
             list_remove(&d->node);
             kfree(d);
+            removed = true;
         }
     }
+    if (removed)
+        block_changed();
     return 0;
 }
 
@@ -889,12 +986,16 @@ int block_unregister(struct block_device *dev)
 {
     KASSERT(dev->parent == NULL);
     mutex_lock(&devices_lock);
-    int err = in_use_locked(dev) ? -EBUSY : remove_partitions_locked(dev);
+    /* Claimed: the disk manager is changing it right now; the caller (a
+     * USB stick's thread) tries again later, as for a disk in use. */
+    int err = in_use_locked(dev) || dev->claimed ? -EBUSY : remove_partitions_locked(dev);
     if (err == 0)
         list_remove(&dev->node);
     mutex_unlock(&devices_lock);
-    if (err == 0)
+    if (err == 0) {
         discard_disk_blocks(dev);
+        block_changed();
+    }
     return err;
 }
 

@@ -585,6 +585,7 @@ static void setup_port(struct ahci_controller *h, int index)
     ksnprintf(p->device.name, sizeof p->device.name, "sata%d", disk_counter++);
     p->device.sectors = sectors;
     p->device.ops = &ahci_ops;
+    p->device.bus = BLOCK_BUS_SATA;
     p->device.driver_data = p;
 
     if (block_register(&p->device) < 0) {

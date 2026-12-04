@@ -53,11 +53,25 @@ struct block_ops {
     int (*flush)(struct block_device *dev);
 };
 
+/* What a disk is attached to (struct block_device.bus): shown by the
+ * Disks app, which picks an icon by it. */
+enum block_bus {
+    BLOCK_BUS_OTHER,
+    BLOCK_BUS_SATA,                     /* AHCI: SATA (and IDE-emulating) disks */
+    BLOCK_BUS_NVME,
+    BLOCK_BUS_USB,
+    BLOCK_BUS_MEMORY,                   /* a RAM disk                       */
+};
+
 struct block_device {
     char     name[BLOCK_NAME_MAX];      /* "sata0", "sata0p1", "ram0"      */
     char     model[BLOCK_MODEL_MAX];    /* for listings                     */
     uint64_t sectors;                   /* size in 512-byte sectors         */
     bool     read_only;
+    /* Why it is read-only, for people ("started without nvme=rw"); set by
+     * the driver, "" when writable (or when there is nothing to explain). */
+    char     read_only_reason[48];
+    uint8_t  bus;                       /* enum block_bus (whole disks)     */
 
     /* Whole disks: */
     const struct block_ops *ops;
@@ -80,6 +94,8 @@ struct block_device {
                                          * last cache flush (cache_lock)   */
     bool     ejected;                   /* unmounted by the person: not
                                          * mounted again by itself (storage.c) */
+    bool     claimed;                   /* whole disks: being changed by the
+                                         * disk manager (block_claim)       */
 };
 
 /* Set up the cache and start the flusher thread. Needs the scheduler. */
@@ -94,6 +110,39 @@ int  block_register(struct block_device *dev);
 /* Remove a disk (and its partitions). Its cached data is DISCARDED - call
  * block_sync first if it matters. -EBUSY if it or a partition is in use. */
 int  block_unregister(struct block_device *dev);
+
+/*
+ * A counter that changes whenever a device appears or goes, partitions are
+ * rescanned, or a file system is mounted or unmounted (block_changed). A
+ * program that shows the disks (the Disks app) asks for it a few times a
+ * second and only describes everything again when it moved.
+ */
+uint64_t block_generation(void);
+void     block_changed(void);
+
+/*
+ * CLAIMING A DISK
+ * While the disk manager (fs/diskman.c) changes a disk - writes its
+ * partition table, formats or resizes one of its volumes - nothing else
+ * may start using it: no mount (storage.c checks), no shell `format`, no
+ * unregistering (a USB stick pulled out waits, see block_unregister). A
+ * claim is not a "user" (block_get_user): the claimer itself still
+ * formats and rescans the disk, which refuse disks with users.
+ * block_claim: 0, or -EBUSY if it is claimed already. Whole disks only.
+ */
+int  block_claim(struct block_device *disk);
+void block_unclaim(struct block_device *disk);
+/* Is `dev`'s disk claimed? */
+bool block_claimed(const struct block_device *dev);
+
+/*
+ * Read sectors straight from the DRIVER, around the cache: what the disk
+ * really holds. For checking that something written (and synced) arrived
+ * - reading through the cache would just return our own copy. Any range
+ * of a whole disk; reads whole 4 KiB blocks underneath (as the cache does,
+ * so drivers with 4 KiB sectors work). Thread context.
+ */
+int  block_read_device(struct block_device *disk, uint64_t lba, size_t count, void *buffer);
 
 /* Look up a device by name; NULL if none. */
 struct block_device *block_find(const char *name);
@@ -132,8 +181,11 @@ bool block_in_use(struct block_device *dev);   /* it, its disk or a partition */
 
 /*
  * Partitions (partition.c). Read the partition table of a whole disk and
- * register a device for each partition: "<disk>p1", ... Existing
- * partition devices are removed first (-EBUSY if one is in use).
+ * register a device for each partition: "<disk>p<number>", numbered the
+ * way Linux numbers them - by their place in the table, so a name stays
+ * the same when another partition is added or deleted: GPT entry n is
+ * pn, MBR primary slots are p1-p4 and logical partitions p5, p6, ...
+ * Existing partition devices are removed first (-EBUSY if one is in use).
  * Returns the number of partitions found, or an error.
  */
 int  block_scan_partitions(struct block_device *disk);

@@ -21,7 +21,7 @@
 
 /* Mounting and unmounting happen at boot, from the shell, and from the
  * USB driver when a disk is plugged in or out: one at a time. */
-static struct mutex storage_lock = MUTEX_INIT(storage_lock, "storage");
+static struct mutex storage_mutex = MUTEX_INIT(storage_mutex, "storage");
 
 int storage_mount_point(const struct block_device *dev, char *path_out)
 {
@@ -104,8 +104,8 @@ static int mount_locked(struct block_device *dev, const char *path, char *path_o
 
     /* The disk itself, or one of its partitions, already mounted (or being
      * formatted): mounting this too would give two filesystems the same
-     * sectors. */
-    if (block_in_use(dev))
+     * sectors. A disk the disk manager is changing (claimed) waits too. */
+    if (block_in_use(dev) || block_claimed(dev))
         return -EBUSY;
 
     struct filesystem *fs;
@@ -169,7 +169,7 @@ static void automount_locked(void)
         char path[FILE_PATH_MAX];
         size_t kind;
         const char *name;
-        if (dev->ejected || storage_mount_point(dev, path) == 0 ||
+        if (dev->ejected || block_claimed(dev) || storage_mount_point(dev, path) == 0 ||
             (name = kind_of(dev, &kind)) == NULL)
             continue;
         int err = mount_locked(dev, NULL, path);
@@ -191,17 +191,17 @@ static void automount_locked(void)
 
 int storage_mount(struct block_device *dev, const char *path, char *path_out)
 {
-    mutex_lock(&storage_lock);
+    mutex_lock(&storage_mutex);
     int err = mount_locked(dev, path, path_out);
     if (err == 0)
         dev->ejected = false;           /* mounted by hand: no longer ejected */
-    mutex_unlock(&storage_lock);
+    mutex_unlock(&storage_mutex);
     return err;
 }
 
 int storage_unmount(const char *path)
 {
-    mutex_lock(&storage_lock);
+    mutex_lock(&storage_mutex);
     /* Unmounted by hand: it stays so (automount skips it) until mounted
      * again or plugged in again. */
     char normal[FILE_PATH_MAX];
@@ -210,14 +210,47 @@ int storage_unmount(const char *path)
     int err = unmount_locked(path);
     if (err == 0 && dev != NULL)
         dev->ejected = true;
-    mutex_unlock(&storage_lock);
+    mutex_unlock(&storage_mutex);
     return err;
+}
+
+/* ------------------------------------------- for the disk manager -- */
+
+void storage_lock(void)   { mutex_lock(&storage_mutex); }
+void storage_unlock(void) { mutex_unlock(&storage_mutex); }
+
+int storage_mount_locked(struct block_device *dev, char *path_out)
+{
+    int err = mount_locked(dev, NULL, path_out);
+    if (err == 0)
+        dev->ejected = false;
+    return err;
+}
+
+int storage_unmount_locked(const char *path)
+{
+    char normal[FILE_PATH_MAX];
+    struct filesystem *fs = vfs_normalize(path, normal) == 0 ? vfs_mounted_at(normal) : NULL;
+    struct block_device *dev = fs != NULL ? fs->device : NULL;
+    int err = unmount_locked(path);
+    if (err == 0 && dev != NULL)
+        dev->ejected = true;
+    return err;
+}
+
+const char *storage_kind(struct block_device *dev, bool *writable)
+{
+    size_t index = 0;
+    const char *name = kind_of(dev, &index);
+    if (writable != NULL)
+        *writable = name != NULL && index == 0;     /* FAT32 only */
+    return name;
 }
 
 /* ------------------------------------------------------------- eject -- */
 
 /* A USB drive (or a partition of one): what a person may eject. */
-static bool removable(const struct block_device *dev)
+bool storage_removable(const struct block_device *dev)
 {
     const struct block_device *disk = dev->parent != NULL ? dev->parent : dev;
     return strncmp(disk->name, "usb", 3) == 0;
@@ -229,13 +262,13 @@ int storage_eject(const char *path, bool removable_only)
     int err = vfs_normalize(path, normal);
     if (err < 0)
         return err;
-    mutex_lock(&storage_lock);
+    mutex_lock(&storage_mutex);
     /* Only a disk's volume, mounted exactly here (not /, /bin, /tmp...). */
     struct filesystem *fs = vfs_mounted_at(normal);
     struct block_device *dev = fs != NULL ? fs->device : NULL;
     if (dev == NULL) {
         err = -EINVAL;
-    } else if (removable_only && !removable(dev)) {
+    } else if (removable_only && !storage_removable(dev)) {
         err = -EPERM;
     } else {
         err = unmount_locked(normal);
@@ -244,7 +277,7 @@ int storage_eject(const char *path, bool removable_only)
             klog_info("%s: ejected (was at %s); safe to remove", dev->name, normal);
         }
     }
-    mutex_unlock(&storage_lock);
+    mutex_unlock(&storage_mutex);
     return err;
 }
 
@@ -253,14 +286,14 @@ int storage_mount_named(const char *device, bool removable_only, char *path_out)
     struct block_device *dev = block_find(device);
     if (dev == NULL)
         return -ENODEV;
-    if (removable_only && !removable(dev))
+    if (removable_only && !storage_removable(dev))
         return -EPERM;
     return storage_mount(dev, NULL, path_out);
 }
 
 size_t storage_list(struct volume_device *out, size_t max)
 {
-    mutex_lock(&storage_lock);
+    mutex_lock(&storage_mutex);
     struct block_device *devices[MAX_DEVICES];
     size_t count = block_list(devices, MAX_DEVICES);
     size_t n = 0;
@@ -282,7 +315,7 @@ size_t storage_list(struct volume_device *out, size_t max)
             if (mounted)
                 strlcpy(v->path, path, sizeof v->path);
             strlcpy(v->kind, name != NULL ? name : "", sizeof v->kind);
-            v->flags = (mounted ? VOLUME_MOUNTED : 0) | (removable(dev) ? VOLUME_REMOVABLE : 0) |
+            v->flags = (mounted ? VOLUME_MOUNTED : 0) | (storage_removable(dev) ? VOLUME_REMOVABLE : 0) |
                        (dev->read_only || (fs != NULL && fs->read_only) || (name != NULL && kind != 0)
                             ? VOLUME_READ_ONLY : 0) |
                        (dev->ejected ? VOLUME_EJECTED : 0);
@@ -290,7 +323,7 @@ size_t storage_list(struct volume_device *out, size_t max)
         }
         n++;
     }
-    mutex_unlock(&storage_lock);
+    mutex_unlock(&storage_mutex);
     return n;
 }
 
@@ -299,23 +332,23 @@ static bool booted;
 
 void storage_automount(void)
 {
-    mutex_lock(&storage_lock);
+    mutex_lock(&storage_mutex);
     automount_locked();
     booted = true;
-    mutex_unlock(&storage_lock);
+    mutex_unlock(&storage_mutex);
 }
 
 void storage_hotplug(void)
 {
-    mutex_lock(&storage_lock);
+    mutex_lock(&storage_mutex);
     if (booted)                 /* else boot's own automount will find it */
         automount_locked();
-    mutex_unlock(&storage_lock);
+    mutex_unlock(&storage_mutex);
 }
 
 int storage_forget(struct block_device *disk)
 {
-    mutex_lock(&storage_lock);
+    mutex_lock(&storage_mutex);
     struct block_device *devices[MAX_DEVICES];
     size_t count = block_list(devices, MAX_DEVICES);
     int err = 0;
@@ -332,7 +365,7 @@ int storage_forget(struct block_device *disk)
     }
     if (err == 0)
         err = block_unregister(disk);
-    mutex_unlock(&storage_lock);
+    mutex_unlock(&storage_mutex);
     return err;
 }
 

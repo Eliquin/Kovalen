@@ -50,6 +50,74 @@ int  fat_mount(struct block_device *dev, struct filesystem **out);
  * ones that are too small for FAT32, about 33 MiB (-ENOSPC). */
 int  fat_format(struct block_device *dev, const char *label);
 
+/*
+ * Long operations (format, check) can tell how far they are, and a check
+ * that only reads can be stopped. `report` gets 0-1000 and what is being
+ * done; `cancelled` is asked now and then (NULL: can't be stopped).
+ */
+struct fat_progress {
+    void (*report)(void *context, uint32_t permille, const char *phase);
+    bool (*cancelled)(void *context);
+    void *context;
+};
+
+/*
+ * fat_format with room to GROW. A FAT32 volume can only use as many
+ * clusters as its File Allocation Table has entries for, and the table
+ * sits right before the data: making it bigger later would mean moving
+ * every file. So when LearnOS formats a partition it gives the table room
+ * for the volume to grow to `grow_limit` sectors (0: no extra room), but
+ * never more than 1/128 of the volume per table copy (under 1.6% of the
+ * space for both), and never beyond FAT32's limits. A table bigger than
+ * the clusters need is valid FAT32 (the cluster count comes from the size
+ * of the volume); Windows, Linux and fsck.fat accept it. fat_resize can
+ * then grow the volume in place, safely. `progress` may be NULL.
+ */
+int  fat_format_ex(struct block_device *dev, const char *label, uint64_t grow_limit,
+                   const struct fat_progress *progress);
+
+/* Would fat_format fit on `sectors`? 0 or -ENOSPC (too small/too big). */
+int  fat_format_fits(uint64_t sectors);
+
+/* What is known about the FAT32 volume on `dev` without mounting it. */
+struct fat_peek {
+    char     label[12];
+    uint32_t cluster_size;              /* bytes                            */
+    uint64_t total_sectors;             /* the volume's size                */
+    uint64_t min_sectors;               /* smallest it can be (65525 clusters) */
+    uint64_t max_sectors;               /* largest its FAT can describe     */
+    bool     clean;                     /* unmounted cleanly last time      */
+};
+/* 0, or -EINVAL if `dev` holds no FAT32 volume we can use. Only reads. */
+int  fat_peek(struct block_device *dev, struct fat_peek *out);
+
+/*
+ * Change the size of the (unmounted) FAT32 volume on `dev` to `sectors`.
+ *  GROW: the device must already be that big (grow the partition first).
+ *        Allowed up to what the FAT can describe (fat_peek.max_sectors);
+ *        the new clusters' FAT entries are made free (zero), written and
+ *        synced, and only then is the size in the boot sector changed.
+ *  SHRINK: only if every cluster past the new end is free - nothing is
+ *        ever moved. Then the boot sector says the new size; the caller
+ *        shrinks the partition afterwards.
+ * At every moment the volume on disk is valid: before the boot sector
+ * changes it is the old volume (with spare room after it), after, the new
+ * one. Also refused: a volume not unmounted cleanly (check it first).
+ * 0 or an error, with `why` (may be NULL) saying it in words.
+ */
+int  fat_resize(struct block_device *dev, uint64_t sectors, char *why, size_t size);
+
+/* Give the unmounted FAT32 volume on `dev` a new label (up to 11
+ * characters; "" removes it): in the root directory, where Windows reads
+ * it, and in the boot sector and its backup. */
+int  fat_set_label(struct block_device *dev, const char *label);
+
+/* Mount the volume on `dev` privately - not in the VFS - e.g. to check it.
+ * read_only: write nothing at all (not even the "in use" mark). Release it
+ * with fat_unmount_private. */
+int  fat_mount_private(struct block_device *dev, bool read_only, struct filesystem **out);
+void fat_unmount_private(struct filesystem *fs);
+
 /* What fat_check found. */
 struct fat_check_report {
     uint32_t directories;       /* directories visited (including the root) */
@@ -70,6 +138,10 @@ struct fat_check_report {
  * safely: free lost clusters, cut broken chains, correct sizes and the free
  * count. Repairing needs no files open on the volume (-EBUSY). */
 int  fat_check(struct filesystem *fs, bool repair, struct fat_check_report *out);
+/* The same, reporting progress; a check without repair can be cancelled
+ * (-ECANCELED; nothing was changed). */
+int  fat_check_ex(struct filesystem *fs, bool repair, struct fat_check_report *out,
+                  const struct fat_progress *progress);
 
 /* Is this filesystem ours? */
 bool fat_is_fat(const struct filesystem *fs);

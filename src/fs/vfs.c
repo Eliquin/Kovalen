@@ -377,6 +377,8 @@ int vfs_mount(const char *path, struct filesystem *fs)
         m->bind = false;
     }
     mutex_unlock(&mount_lock);
+    if (err == 0)
+        block_changed();                /* the Disks app shows mount points */
     return err;
 }
 
@@ -508,6 +510,7 @@ int vfs_unmount(const char *path)
     fs->ops->unmount(fs);
     mutex_unlock(&fs->lock);
     kfree(fs);
+    block_changed();
     return 0;
 }
 

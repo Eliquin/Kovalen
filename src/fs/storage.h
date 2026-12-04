@@ -51,6 +51,25 @@ int  storage_mount_point(const struct block_device *dev, char *path_out);
  * open (try again later). */
 int  storage_forget(struct block_device *disk);
 
+/*
+ * For the disk manager (fs/diskman.c), which does several steps that must
+ * not be interleaved with a mount or a hot-plug: it takes the lock itself
+ * and uses the _locked variants inside.
+ *   storage_mount_locked    at the first free /diskN; clears "ejected"
+ *   storage_unmount_locked  like storage_unmount (marks it ejected)
+ * Lock order: the disk manager's own locks, then this one, then the
+ * VFS's and the block layer's.
+ */
+void storage_lock(void);
+void storage_unlock(void);
+int  storage_mount_locked(struct block_device *dev, char *path_out);
+int  storage_unmount_locked(const char *path);
+/* The file system on `dev`: "FAT32", "NTFS", "exFAT" or NULL. *writable
+ * (may be NULL): LearnOS can write it (FAT32). Reads the disk. */
+const char *storage_kind(struct block_device *dev, bool *writable);
+/* A USB drive or one of its partitions? */
+bool storage_removable(const struct block_device *dev);
+
 /* Write all cached data and unmount everything: before power-off. Returns
  * the number of filesystems that couldn't be unmounted (still in use);
  * their data is written anyway. */

@@ -866,6 +866,8 @@ static bool anything_mounted(struct block_device *dev)
     return false;
 }
 
+static struct block_device *format_claimed(struct block_device *dev, const char *label);
+
 void cmd_format(const char *args)
 {
     char line[SHELL_LINE_MAX];
@@ -884,7 +886,12 @@ void cmd_format(const char *args)
         return;
     }
     if (dev->read_only) {
-        kprintf("format: %s is read-only\n", dev->name);
+        kprintf("format: %s is read-only (%s)\n", dev->name,
+                dev->read_only_reason[0] ? dev->read_only_reason : "the device");
+        return;
+    }
+    if (block_claimed(dev)) {
+        kprintf("format: %s is being changed (the Disks app); try again later\n", dev->name);
         return;
     }
     if (anything_mounted(dev))
@@ -901,6 +908,34 @@ void cmd_format(const char *args)
         return;
     }
 
+    /* Claim the disk (checked again under the storage lock: nothing may
+     * have been mounted meanwhile): no mount, no Disks job, no unplugging
+     * while the shell changes it. */
+    struct block_device *disk = dev->parent != NULL ? dev->parent : dev;
+    storage_lock();
+    bool busy = anything_mounted(dev);
+    int claim = busy ? -EBUSY : block_claim(disk);
+    storage_unlock();
+    if (claim < 0) {
+        if (!busy)
+            kprintf("format: %s is being changed (the Disks app); try again later\n",
+                    dev->name);
+        return;
+    }
+    struct block_device *target = format_claimed(dev, count == 2 ? words[1] : "LEARNOS");
+    char formatted[BLOCK_NAME_MAX];
+    if (target != NULL)
+        strlcpy(formatted, target->name, sizeof formatted);
+    block_unclaim(disk);
+    /* Found again by name: once unclaimed, a USB stick may be gone. */
+    if (target != NULL && (target = block_find(formatted)) != NULL)
+        mount_one(target, NULL);
+}
+
+/* cmd_format's work, with the disk claimed. The formatted device, or NULL
+ * (the reason printed). */
+static struct block_device *format_claimed(struct block_device *dev, const char *label)
+{
     struct block_device *target = dev;
     if (dev->parent == NULL) {
         /* A whole disk: give it a partition table first, like Windows
@@ -908,28 +943,28 @@ void cmd_format(const char *args)
         int err = block_create_single_partition(dev);
         if (err < 0) {
             complain("format", dev->name, err);
-            return;
+            return NULL;
         }
         char name[BLOCK_NAME_MAX + 4];
         ksnprintf(name, sizeof name, "%sp1", dev->name);
         target = block_find(name);
         if (target == NULL) {
             kprintf("format: the new partition didn't appear\n");
-            return;
+            return NULL;
         }
     }
     kprintf("Formatting %s as FAT32...\n", target->name);
-    int err = fat_format(target, count == 2 ? words[1] : "LEARNOS");
+    int err = fat_format(target, label);
     if (err == -ENOSPC) {
         kprintf("format: %s is too small for FAT32 (it needs at least 33 MiB)\n",
                 target->name);
-        return;
+        return NULL;
     }
     if (err < 0) {
         complain("format", target->name, err);
-        return;
+        return NULL;
     }
-    mount_one(target, NULL);
+    return target;
 }
 
 /* ---------------------------------------------------------------- fsck -- */

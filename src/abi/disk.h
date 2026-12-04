@@ -1,0 +1,282 @@
+/*
+ * abi/disk.h - SYS_DISK: the disks, their partition tables, and changing
+ * them. What the Disks app (user/programs/disks/) is built on; the kernel
+ * side is fs/diskman.c (the work) and proc/syscall_disk.c (the checks).
+ *
+ *   op            a                            b                      returns
+ *   DISK_STATUS   struct disk_status *out      0                      0
+ *   DISK_LIST     struct disk_info *out        max entries            how many disks
+ *   DISK_LAYOUT   const char *disk             struct disk_layout *out 0
+ *   DISK_START    struct disk_request *req     0                      job id (> 0)
+ *   DISK_JOB      uint64_t job id              struct disk_job *out   0
+ *   DISK_CANCEL   uint64_t job id              0                      0
+ *   DISK_REFRESH  0                            0                      0
+ *
+ * LOOKING (anyone)
+ * The kernel keeps a DESCRIPTION of every disk: its partition table, the
+ * partitions with their file systems, labels, mount points and how full
+ * they are, and the free space between them. A kernel thread ("disk
+ * watcher") builds it again whenever something changes - a USB stick
+ * plugged in or out, a mount, a partition table written - and once in a
+ * while for the fill levels. Asking for it never touches a disk, so it
+ * never waits: a program can ask several times a second.
+ *   DISK_STATUS  cheap: `serial` changes whenever the description does;
+ *                only then is it worth asking for the list and layouts.
+ *   DISK_LIST    one disk_info per disk (max 0: just count).
+ *   DISK_LAYOUT  one disk in full: -ENODEV if there is no such disk.
+ *   DISK_REFRESH describe everything again now (e.g. after copying
+ *                files, for the fill levels).
+ *
+ * CHANGING (root only: -EPERM for everyone else)
+ * DISK_START hands a disk_request to the kernel's disk worker and returns
+ * at once with a job id; the work (which can take minutes: formatting a
+ * big partition, checking one) happens in the background while the
+ * program keeps drawing. DISK_JOB tells how far it is (phase, progress
+ * 0-1000) and, at the end, the result in numbers and words. Only one job
+ * runs at a time (-EBUSY while one does). DISK_START checks only the form
+ * of the request (and the rights); EVERYTHING else is checked by the
+ * worker before it writes a single sector, against the disk as it is at
+ * that moment - a refusal is then the job's result, with the reason in
+ * its `message`. When DISK_START itself refuses, req->reply says why.
+ *
+ * SAFETY RULES (fs/diskman.c enforces them; the app only mirrors them)
+ *  - A read-only disk (nvme=rw / usbdisk=rw missing, write-protected) is
+ *    never written: -EROFS.
+ *  - The partition table is only changed while NOTHING on the disk is
+ *    mounted or in use; a partition is only formatted, checked with
+ *    repair, relabelled or resized while IT is not mounted. With
+ *    DISK_REQ_UNMOUNT_FIRST the worker unmounts what is in the way first
+ *    (refused - -EBUSY - for the disk holding the logged-in person's
+ *    /home, or with files open).
+ *  - Partitions never overlap and never leave the usable area; new ones
+ *    start and end on 1 MiB boundaries.
+ *  - A PROTECTED partition (another system's: EFI, Microsoft reserved,
+ *    NTFS / BitLocker, Windows recovery, Linux, Apple, unknown types)
+ *    is only deleted, formatted or resized when `confirm` holds its
+ *    device name ("nvme0p3"); a new partition table on a disk that has
+ *    partitions or a file system needs the DISK name ("sata1").
+ *  - expect_start / expect_sectors must match the partition as it is:
+ *    -ESTALE if it changed since the program looked.
+ *  - A damaged or unusual table (overlapping entries, a broken GPT copy,
+ *    a hybrid MBR) is not edited: only a new table, or for a GPT with one
+ *    good copy, DISK_OP_REPAIR_TABLE (rewrite both copies from the good
+ *    one).
+ *  - Everything written is read back from the disk itself (around the
+ *    cache) and compared; the table is read again and must say exactly
+ *    what was meant. If anything fails half-way, the job's message says
+ *    precisely what was done and what was not.
+ */
+#ifndef ABI_DISK_H
+#define ABI_DISK_H
+
+#include <stdint.h>
+
+#define DISK_STATUS   0u
+#define DISK_LIST     1u
+#define DISK_LAYOUT   2u
+#define DISK_START    3u
+#define DISK_JOB      4u
+#define DISK_CANCEL   5u
+#define DISK_REFRESH  6u
+
+#define DISK_NAME_MAX   16
+#define DISK_PART_MAX   32          /* partitions described per disk         */
+#define DISK_GAP_MAX    (DISK_PART_MAX + 1)
+#define DISK_MAX        16          /* disks described                       */
+#define DISK_ALIGN      2048u       /* 1 MiB in sectors: where partitions start */
+#define DISK_SECTOR     512u
+
+/* disk_info.bus */
+#define DISK_BUS_OTHER   0u
+#define DISK_BUS_SATA    1u
+#define DISK_BUS_NVME    2u
+#define DISK_BUS_USB     3u
+#define DISK_BUS_MEMORY  4u
+
+/* disk_info.flags */
+#define DISK_READ_ONLY   (1u << 0)  /* never written: read_only_reason says why */
+#define DISK_REMOVABLE   (1u << 1)  /* a USB drive                           */
+#define DISK_IN_USE      (1u << 2)  /* something on it is mounted / in use   */
+#define DISK_BUSY        (1u << 3)  /* a job is changing it right now        */
+#define DISK_SYSTEM      (1u << 4)  /* holds /home (the accounts' files)     */
+#define DISK_EDITABLE    (1u << 5)  /* the table can be edited (state OK)    */
+#define DISK_TABLE_FULL  (1u << 6)  /* no free entry for another partition   */
+
+/* disk_info.table */
+#define DISK_TABLE_NONE     0u      /* empty: no table, no file system       */
+#define DISK_TABLE_MBR      1u
+#define DISK_TABLE_GPT      2u
+#define DISK_TABLE_WHOLE    3u      /* a file system on the whole disk, no table */
+#define DISK_TABLE_UNKNOWN  4u      /* data we don't recognise               */
+
+/* disk_info.state: how healthy the table is (note says it in words). */
+#define DISK_STATE_OK            0u
+#define DISK_STATE_PRIMARY_BAD   1u /* GPT: main copy damaged, backup used   */
+#define DISK_STATE_BACKUP_BAD    2u /* GPT: backup damaged/missing/moved     */
+#define DISK_STATE_DAMAGED       3u /* unreadable table                      */
+#define DISK_STATE_BAD_ENTRIES   4u /* entries overlap or leave the disk     */
+#define DISK_STATE_UNSUPPORTED   5u /* hybrid MBR, too many partitions, ...  */
+#define DISK_STATE_IO_ERROR      6u /* the disk could not be read            */
+
+/* disk_part.fs */
+#define DISK_FS_NONE      0u        /* nothing recognised (maybe empty)      */
+#define DISK_FS_FAT32     1u
+#define DISK_FS_NTFS      2u
+#define DISK_FS_EXFAT     3u
+#define DISK_FS_BITLOCKER 4u
+#define DISK_FS_OTHER     5u        /* some data we can't read               */
+
+/* disk_part.flags */
+#define DPART_PROTECTED   (1u << 0) /* another system's: why_protected       */
+#define DPART_MOUNTED     (1u << 1)
+#define DPART_IN_USE      (1u << 2) /* mounted, or otherwise busy            */
+#define DPART_LOGICAL     (1u << 3) /* MBR logical partition (read-only here) */
+#define DPART_EXTENDED    (1u << 4) /* MBR extended container (not a volume) */
+#define DPART_ACTIVE      (1u << 5) /* MBR "bootable" flag                    */
+#define DPART_FS_READ_ONLY (1u << 6)/* LearnOS only reads this file system   */
+#define DPART_FS_DIRTY    (1u << 7) /* FAT32 not unmounted cleanly           */
+#define DPART_SYSTEM      (1u << 8) /* holds /home                            */
+#define DPART_WHOLE_DISK  (1u << 9) /* number 0: the disk itself, no table   */
+#define DPART_FREE_KNOWN  (1u << 10)/* fs_free is valid                      */
+
+struct disk_info {
+    char     name[DISK_NAME_MAX];   /* "sata1", "nvme0", "usb0"              */
+    char     model[48];
+    char     read_only_reason[48];  /* "" when writable                      */
+    uint64_t sectors;               /* size, in 512-byte sectors             */
+    uint32_t sector_size;           /* 512                                   */
+    uint32_t bus;                   /* DISK_BUS_*                            */
+    uint32_t flags;                 /* DISK_*                                */
+    uint32_t table;                 /* DISK_TABLE_*                          */
+    uint32_t state;                 /* DISK_STATE_*                          */
+    uint32_t partition_count;       /* in the layout                         */
+    uint32_t gap_count;
+    uint32_t max_entries;           /* 4 (MBR), 128 (GPT), 0                 */
+    uint32_t used_entries;
+    uint32_t mbr_signature;         /* MBR: the disk signature               */
+    uint8_t  guid[16];              /* GPT: the disk GUID                    */
+    uint64_t first_usable;          /* the first sector a partition may use  */
+    uint64_t usable_end;            /* ... and one past the last             */
+    char     note[128];             /* the table's state in words            */
+};
+
+struct disk_part {
+    char     device[DISK_NAME_MAX]; /* "sata1p2"; "" if not registered       */
+    uint32_t number;                /* GPT: entry; MBR: 1-4, logical 5+; 0 = whole disk */
+    uint32_t flags;                 /* DPART_*                               */
+    uint64_t start, sectors;
+    uint8_t  type_guid[16];         /* GPT                                   */
+    uint8_t  unique_guid[16];       /* GPT                                   */
+    uint64_t attributes;            /* GPT attribute bits                    */
+    uint32_t mbr_type;              /* MBR type byte                         */
+    uint32_t fs;                    /* DISK_FS_*                             */
+    char     type_name[32];         /* "Microsoft basic data", "Linux", ...  */
+    char     name[76];              /* GPT name (UTF-8, cut if longer)       */
+    char     label[36];             /* the file system's label               */
+    char     mount[64];             /* where mounted; "" if not              */
+    char     why_protected[48];     /* "Windows (NTFS)", "EFI system", ...   */
+    uint64_t fs_bytes;              /* the file system's size (0: unknown)   */
+    uint64_t fs_free;               /* free bytes (DPART_FREE_KNOWN)         */
+    uint64_t fs_max_sectors;        /* FAT32: largest size it can grow to (its FAT); 0 */
+    uint32_t cluster_size;          /* FAT32: bytes per cluster              */
+    uint32_t reserved;
+};
+
+struct disk_gap {                   /* free space, 1 MiB aligned, >= 1 MiB   */
+    uint64_t start, sectors;
+};
+
+struct disk_layout {
+    struct disk_info info;
+    struct disk_part parts[DISK_PART_MAX];      /* by start sector          */
+    struct disk_gap  gaps[DISK_GAP_MAX];        /* by start sector          */
+};
+
+struct disk_status {
+    uint64_t serial;                /* changes with the description          */
+    uint64_t generation;            /* the block layer's change counter      */
+    uint64_t job;                   /* the running job's id, 0 if none       */
+    uint32_t disks;                 /* how many disks are described          */
+    uint32_t refreshing;            /* 1: a new description is being made    */
+};
+
+/* disk_request.op */
+#define DISK_OP_NEW_TABLE    1u     /* table: MBR or GPT. Wipes the disk.    */
+#define DISK_OP_CREATE       2u     /* start, sectors, type (+ FORMAT, label, name) */
+#define DISK_OP_DELETE       3u     /* number                                */
+#define DISK_OP_FORMAT       4u     /* number (0: whole disk), label: FAT32  */
+#define DISK_OP_SET          5u     /* number; SET_NAME / SET_TYPE / SET_LABEL */
+#define DISK_OP_RESIZE       6u     /* number, sectors: grow (or shrink) with its FAT32 */
+#define DISK_OP_MERGE        7u     /* number2 (deleted) merged into number  */
+#define DISK_OP_CHECK        8u     /* number; REPAIR to fix                 */
+#define DISK_OP_MOUNT        9u     /* number                                */
+#define DISK_OP_UNMOUNT     10u     /* number                                */
+#define DISK_OP_REPAIR_TABLE 11u    /* GPT with one good copy: rewrite both   */
+
+/* disk_request.flags */
+#define DISK_REQ_FORMAT         (1u << 0)   /* CREATE: format it FAT32 too   */
+#define DISK_REQ_MOUNT          (1u << 1)   /* mount it when done            */
+#define DISK_REQ_REPAIR         (1u << 2)   /* CHECK: fix what can be fixed  */
+#define DISK_REQ_UNMOUNT_FIRST  (1u << 3)   /* unmount what is in the way    */
+#define DISK_REQ_SET_NAME       (1u << 4)   /* SET: the GPT name             */
+#define DISK_REQ_SET_TYPE       (1u << 5)   /* SET: the type                 */
+#define DISK_REQ_SET_LABEL      (1u << 6)   /* SET: the FAT32 label          */
+
+struct disk_request {
+    uint32_t op;                    /* DISK_OP_*                             */
+    uint32_t flags;                 /* DISK_REQ_*                            */
+    char     disk[DISK_NAME_MAX];
+    uint32_t number;                /* the partition                         */
+    uint32_t number2;               /* MERGE: the one that disappears        */
+    uint64_t expect_start;          /* the partition as the program saw it   */
+    uint64_t expect_sectors;
+    uint64_t start, sectors;        /* CREATE: where; RESIZE: the new size   */
+    uint32_t table;                 /* NEW_TABLE: DISK_TABLE_MBR / _GPT      */
+    uint32_t mbr_type;              /* CREATE / SET_TYPE on MBR              */
+    uint8_t  type_guid[16];         /* CREATE / SET_TYPE on GPT              */
+    char     name[76];              /* GPT name (UTF-8, up to 36 characters) */
+    char     label[12];             /* FAT32 label: up to 11 characters      */
+    char     confirm[DISK_NAME_MAX];/* typed name, for protected/whole disk  */
+    char     reply[160];            /* out: why DISK_START refused           */
+};
+
+/* disk_job.state */
+#define DISK_JOB_QUEUED     0u
+#define DISK_JOB_RUNNING    1u
+#define DISK_JOB_DONE       2u      /* result 0                              */
+#define DISK_JOB_FAILED     3u      /* result < 0; message says what happened */
+#define DISK_JOB_CANCELLED  4u
+
+/* disk_job.flags */
+#define DISK_JOB_CAN_CANCEL (1u << 0)   /* DISK_CANCEL would stop it now     */
+
+struct disk_job {
+    uint64_t id;
+    uint32_t op;                    /* DISK_OP_*                             */
+    uint32_t state;                 /* DISK_JOB_*                            */
+    int32_t  result;                /* 0 or -errno                           */
+    uint32_t progress;              /* 0..1000                               */
+    uint32_t flags;                 /* DISK_JOB_*                            */
+    uint32_t reserved;
+    char     disk[DISK_NAME_MAX];
+    char     device[DISK_NAME_MAX]; /* the partition it worked on            */
+    char     phase[64];             /* what it is doing now                  */
+    char     message[256];          /* the outcome in words                  */
+    char     mount[64];             /* where it ended up mounted, if it did  */
+};
+
+/* GPT partition types the app offers (the bytes as stored on disk). */
+#define DISK_GUID_BASIC_DATA { 0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, \
+                               0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7 }
+#define DISK_GUID_EFI_SYSTEM { 0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, \
+                               0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B }
+#define DISK_GUID_LINUX_DATA { 0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, \
+                               0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4 }
+
+/* MBR types the app offers. */
+#define DISK_MBR_FAT32      0x0Cu   /* FAT32 with LBA                        */
+#define DISK_MBR_NTFS_EXFAT 0x07u
+#define DISK_MBR_LINUX      0x83u
+#define DISK_MBR_EFI        0xEFu
+
+#endif
