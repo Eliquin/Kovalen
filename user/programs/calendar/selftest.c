@@ -1,0 +1,851 @@
+/*
+ * selftest.c - `calendar --selftest`: checks the calendar library
+ * (user/lib/calendar.c) without opening a window.
+ *
+ * The kernel's test run starts it (src/proc/calendar_app_test.c) and
+ * expects exit code 0. Every failed check is printed with its line and
+ * what was expected; the exit code is the number of failures (at most
+ * 100), so the test log says exactly what broke.
+ *
+ * What is covered:
+ *   - date maths: leap years (1900, 2000, 2024, 2100), month lengths,
+ *     day numbers both ways over the whole supported range, weekdays of
+ *     known dates, ISO week numbers including the 53-week years and the
+ *     weeks that belong to the year before or after, adding days and
+ *     months (31 January + 1 month), the month grid
+ *   - one line of the events file: written and read back, damaged lines
+ *     of every kind, comments, unknown fields, over-long text
+ *   - a whole file: empty, damaged (bad lines skipped and kept), repeated
+ *     and missing ids, a huge line, CRLF line ends, too many events
+ *   - the store on a real file in /tmp: add, change, remove, two
+ *     programs changing it in turn, a damaged file, a file too big, a
+ *     stale lock, an interrupted save
+ *   - repeats: daily, weekly, monthly on the 31st, yearly on 29 February,
+ *     the sorted list of a range
+ *   - reminders: due / not yet / already shown, across midnight, a day
+ *     before, repeating events, all-day events, the toast's text
+ *   - the quick "+ Add event" box
+ */
+#include "learnos.h"
+#include "calendar.h"
+#include "calapp.h"
+
+static int failures, checks;
+
+#define CHECK(cond) check((cond), #cond, __LINE__)
+#define CHECK_EQ(a, b) check_eq((int64_t)(a), (int64_t)(b), #a, #b, __LINE__)
+#define CHECK_STR(a, b) check_str((a), (b), #a, __LINE__)
+
+static void check(bool ok, const char *what, int line)
+{
+    checks++;
+    if (!ok) {
+        failures++;
+        printf("calendar selftest FAILED (line %d): %s\n", line, what);
+    }
+}
+
+static void check_eq(int64_t a, int64_t b, const char *wa, const char *wb, int line)
+{
+    checks++;
+    if (a != b) {
+        failures++;
+        printf("calendar selftest FAILED (line %d): %s == %s\n    got %lld, expected %lld\n",
+               line, wa, wb, (long long)a, (long long)b);
+    }
+}
+
+static void check_str(const char *a, const char *b, const char *wa, int line)
+{
+    checks++;
+    if (strcmp(a, b) != 0) {
+        failures++;
+        printf("calendar selftest FAILED (line %d): %s\n    got      \"%s\"\n    expected \"%s\"\n",
+               line, wa, a, b);
+    }
+}
+
+static struct cal_date D(int y, int m, int d)
+{
+    return cal_date_make(y, m, d);
+}
+
+static bool same(struct cal_date a, struct cal_date b)
+{
+    return cal_same(a, b);
+}
+
+/* Field by field: a struct's padding bytes are not part of its value. */
+static bool same_event(const struct cal_event *a, const struct cal_event *b)
+{
+    return a->id == b->id && same(a->date, b->date) && a->start == b->start &&
+           a->end == b->end && a->remind == b->remind && a->repeat == b->repeat &&
+           a->color == b->color && strcmp(a->title, b->title) == 0 &&
+           strcmp(a->place, b->place) == 0 && strcmp(a->notes, b->notes) == 0;
+}
+
+/* Unix time of a date and a time of day. */
+static int64_t T(int y, int m, int d, int h, int mi)
+{
+    return cal_day_number(D(y, m, d)) * 86400 + h * 3600 + mi * 60;
+}
+
+static int64_t DN(int y, int m, int d)
+{
+    return cal_day_number(D(y, m, d));
+}
+
+/* ======================================================== date maths == */
+
+static void test_leap_years(void)
+{
+    CHECK(!cal_is_leap_year(1900));     /* every 100th: not            */
+    CHECK(cal_is_leap_year(2000));      /* every 400th: yes            */
+    CHECK(cal_is_leap_year(2024));
+    CHECK(!cal_is_leap_year(2100));
+    CHECK(!cal_is_leap_year(2026));
+    CHECK_EQ(cal_days_in_month(1900, 2), 28);
+    CHECK_EQ(cal_days_in_month(2000, 2), 29);
+    CHECK_EQ(cal_days_in_month(2024, 2), 29);
+    CHECK_EQ(cal_days_in_month(2100, 2), 28);
+    CHECK_EQ(cal_days_in_month(2026, 4), 30);
+    CHECK_EQ(cal_days_in_month(2026, 12), 31);
+    CHECK_EQ(cal_days_in_month(2026, 0), 0);
+    CHECK_EQ(cal_days_in_month(2026, 13), 0);
+    CHECK(cal_date_valid(D(2024, 2, 29)));
+    CHECK(!cal_date_valid(D(2026, 2, 29)));
+    CHECK(!cal_date_valid(D(2026, 4, 31)));
+    CHECK(!cal_date_valid(D(0, 1, 1)));
+    CHECK(!cal_date_valid(D(10000, 1, 1)));
+    CHECK(cal_date_valid(D(1, 1, 1)) && cal_date_valid(D(9999, 12, 31)));
+}
+
+static void test_day_numbers(void)
+{
+    CHECK_EQ(DN(1970, 1, 1), 0);
+    CHECK_EQ(DN(1969, 12, 31), -1);
+    CHECK_EQ(DN(2000, 1, 1), 10957);
+    CHECK_EQ(DN(2026, 12, 4), 20791);
+    /* Both ways, all through the supported years (every 13th day). */
+    int bad = 0;
+    for (int64_t day = DN(1, 1, 1); day <= DN(9999, 12, 31); day += 13) {
+        struct cal_date d = cal_from_day_number(day);
+        if (!cal_date_valid(d) || cal_day_number(d) != day)
+            bad++;
+    }
+    CHECK_EQ(bad, 0);
+    /* And each day of a leap year and its neighbours, in order. */
+    bad = 0;
+    struct cal_date d = D(2023, 12, 31);
+    for (int i = 0; i < 800; i++) {
+        struct cal_date next = cal_add_days(d, 1);
+        if (cal_compare(next, d) <= 0 || cal_day_number(next) != cal_day_number(d) + 1)
+            bad++;
+        d = next;
+    }
+    CHECK_EQ(bad, 0);
+    CHECK(cal_compare(D(2026, 1, 1), D(2025, 12, 31)) > 0);
+    CHECK(cal_compare(D(2026, 1, 1), D(2026, 1, 2)) < 0);
+}
+
+static void test_weekdays(void)
+{
+    CHECK_EQ(cal_weekday(D(2026, 12, 4)), 5);       /* a Friday            */
+    CHECK_EQ(cal_weekday(D(1970, 1, 1)), 4);        /* a Thursday          */
+    CHECK_EQ(cal_weekday(D(2000, 1, 1)), 6);        /* a Saturday          */
+    CHECK_EQ(cal_weekday(D(1900, 1, 1)), 1);        /* a Monday            */
+    CHECK_EQ(cal_weekday(D(2024, 2, 29)), 4);
+    CHECK_EQ(cal_weekday(D(1, 1, 1)), 1);           /* proleptic Gregorian */
+    CHECK_EQ(cal_weekday(D(9999, 12, 31)), 5);
+    CHECK_EQ(cal_weekday(D(1969, 12, 28)), 7);      /* before 1970: Sunday */
+    CHECK_STR(cal_weekday_name(5), "Friday");
+    CHECK_STR(cal_weekday_short(7), "Sun");
+    CHECK_STR(cal_month_name(12), "December");
+    CHECK_STR(cal_month_name(13), "?");
+}
+
+static void test_iso_weeks(void)
+{
+    int32_t y;
+    CHECK_EQ(cal_iso_week(D(2026, 12, 4), &y), 49);
+    CHECK_EQ(y, 2026);
+    CHECK_EQ(cal_iso_week(D(2027, 1, 1), &y), 53);  /* the end of 2026's  */
+    CHECK_EQ(y, 2026);
+    CHECK_EQ(cal_iso_week(D(2024, 12, 30), &y), 1); /* already 2025's     */
+    CHECK_EQ(y, 2025);
+    CHECK_EQ(cal_iso_week(D(2021, 1, 3), &y), 53);
+    CHECK_EQ(y, 2020);
+    CHECK_EQ(cal_iso_week(D(2008, 12, 29), &y), 1);
+    CHECK_EQ(y, 2009);
+    CHECK_EQ(cal_iso_week(D(2010, 1, 3), &y), 53);
+    CHECK_EQ(y, 2009);
+    CHECK_EQ(cal_iso_week(D(2026, 1, 1), &y), 1);
+    CHECK_EQ(cal_iso_week(D(2025, 1, 1), NULL), 1);
+    CHECK_EQ(cal_iso_weeks_in_year(2026), 53);      /* starts on a Thursday */
+    CHECK_EQ(cal_iso_weeks_in_year(2020), 53);      /* leap, starts Wednesday */
+    CHECK_EQ(cal_iso_weeks_in_year(2015), 53);
+    CHECK_EQ(cal_iso_weeks_in_year(2004), 53);
+    CHECK_EQ(cal_iso_weeks_in_year(2025), 52);
+    CHECK_EQ(cal_iso_weeks_in_year(2024), 52);
+    CHECK_EQ(cal_iso_weeks_in_year(2100), 52);
+    /* Every week number is 1..weeks_in_year of its own year. */
+    int bad = 0;
+    for (int64_t day = DN(1999, 1, 1); day <= DN(2031, 1, 1); day++) {
+        int week = cal_iso_week(cal_from_day_number(day), &y);
+        if (week < 1 || week > cal_iso_weeks_in_year(y))
+            bad++;
+        /* A Monday starts the next week number (or week 1). */
+        if (cal_weekday_of_day(day) == 1 && day > DN(1999, 1, 1)) {
+            int32_t py;
+            int prev = cal_iso_week(cal_from_day_number(day - 1), &py);
+            if (!(week == prev + 1 || (week == 1 && prev == cal_iso_weeks_in_year(py))))
+                bad++;
+        }
+    }
+    CHECK_EQ(bad, 0);
+}
+
+static void test_adding(void)
+{
+    CHECK(same(cal_add_days(D(2026, 12, 31), 1), D(2027, 1, 1)));
+    CHECK(same(cal_add_days(D(2024, 2, 28), 1), D(2024, 2, 29)));
+    CHECK(same(cal_add_days(D(2100, 2, 28), 1), D(2100, 3, 1)));
+    CHECK(same(cal_add_days(D(2000, 3, 1), -1), D(2000, 2, 29)));
+    CHECK(same(cal_add_days(D(2026, 12, 4), 365), D(2027, 12, 4)));
+    CHECK(same(cal_add_days(D(9999, 12, 30), 10), D(9999, 12, 31)));    /* clamped */
+    CHECK(same(cal_add_days(D(1, 1, 2), -10), D(1, 1, 1)));
+    CHECK(same(cal_add_months(D(2026, 1, 31), 1), D(2026, 2, 28)));
+    CHECK(same(cal_add_months(D(2024, 1, 31), 1), D(2024, 2, 29)));
+    CHECK(same(cal_add_months(D(2024, 2, 29), 12), D(2025, 2, 28)));
+    CHECK(same(cal_add_months(D(2024, 2, 29), 48), D(2028, 2, 29)));
+    CHECK(same(cal_add_months(D(2026, 12, 15), 1), D(2027, 1, 15)));
+    CHECK(same(cal_add_months(D(2026, 3, 31), -1), D(2026, 2, 28)));
+    CHECK(same(cal_add_months(D(2026, 1, 15), -13), D(2024, 12, 15)));
+    CHECK(same(cal_add_months(D(2026, 5, 31), 1), D(2026, 6, 30)));
+    CHECK(same(cal_add_months(D(9999, 12, 1), 5), D(9999, 12, 1)));       /* clamped */
+    CHECK(same(cal_add_months(D(1, 1, 31), -1), D(1, 1, 31)));
+    int32_t y = 2026;
+    int m = 12;
+    cal_month_step(&y, &m, 1);
+    CHECK(y == 2027 && m == 1);
+    cal_month_step(&y, &m, -2);
+    CHECK(y == 2026 && m == 11);
+    CHECK(same(cal_grid_start(2026, 12), D(2026, 11, 30)));
+    CHECK(same(cal_grid_start(2026, 6), D(2026, 6, 1)));       /* a Monday */
+    CHECK(same(cal_grid_start(2027, 1), D(2026, 12, 28)));
+    CHECK_EQ(cal_grid_rows(2026, 12), 5);
+    CHECK_EQ(cal_grid_rows(2021, 2), 4);    /* 28 days from a Monday */
+    CHECK_EQ(cal_grid_rows(2025, 6), 6);    /* 30 days from a Sunday */
+    CHECK_EQ(cal_grid_rows(2024, 2), 5);
+}
+
+static void test_text(void)
+{
+    char text[64], iso[11], t[6];
+    cal_format_long(D(2026, 12, 4), text, sizeof text);
+    CHECK_STR(text, "Friday, 4 December 2026");
+    cal_format_iso(D(7, 3, 9), iso);
+    CHECK_STR(iso, "0007-03-09");
+    cal_format_time(845, t);
+    CHECK_STR(t, "14:05");
+    cal_format_time(1440, t);
+    CHECK_STR(t, "24:00");
+    struct cal_date d;
+    CHECK(cal_parse_date("2026-12-04", &d) && same(d, D(2026, 12, 4)));
+    CHECK(!cal_parse_date("2026-02-30", &d));
+    CHECK(!cal_parse_date("2026-1-04", &d));
+    CHECK(!cal_parse_date("abcd-12-04", &d));
+    CHECK(!cal_parse_date("0000-01-01", &d));
+    CHECK(!cal_parse_date("2026-12-04x", &d));
+    int m;
+    CHECK(cal_parse_time("9:05", &m, false) && m == 545);
+    CHECK(cal_parse_time("00:00", &m, false) && m == 0);
+    CHECK(cal_parse_time("24:00", &m, true) && m == 1440);
+    CHECK(!cal_parse_time("24:00", &m, false));
+    CHECK(!cal_parse_time("12:60", &m, false));
+    CHECK(!cal_parse_time("25:00", &m, true));
+    CHECK(!cal_parse_time("1200", &m, false));
+    cal_reminder_label(15, text, sizeof text);
+    CHECK_STR(text, "15 minutes before");
+    cal_reminder_label(60, text, sizeof text);
+    CHECK_STR(text, "1 hour before");
+    cal_reminder_label(1440, text, sizeof text);
+    CHECK_STR(text, "1 day before");
+    cal_reminder_label(0, text, sizeof text);
+    CHECK_STR(text, "At the start");
+    cal_reminder_label(CAL_NO_REMINDER, text, sizeof text);
+    CHECK_STR(text, "None");
+}
+
+/* ===================================================== one event line == */
+
+static void test_event_lines(void)
+{
+    struct cal_event e, back;
+    cal_event_init(&e, D(2026, 12, 4));
+    e.id = 0x6c1f02aa;
+    e.start = 14 * 60;
+    e.end = 15 * 60;
+    e.repeat = CAL_REPEAT_WEEKLY;
+    e.remind = 15;
+    e.color = CAL_COLOR_GREEN;
+    strlcpy(e.title, "Meeting with \"Ana\"", sizeof e.title);
+    strlcpy(e.place, "Room 2 \\ east", sizeof e.place);
+    strlcpy(e.notes, "Line 1\nLine 2\tend", sizeof e.notes);
+    char line[CAL_LINE_MAX + 1];
+    size_t n = cal_event_format(&e, line, sizeof line);
+    CHECK(n > 0);
+    CHECK_STR(line, "event id=6c1f02aa date=2026-12-04 time=14:00-15:00 repeat=weekly remind=15 "
+                    "color=green title=\"Meeting with \\\"Ana\\\"\" place=\"Room 2 \\\\ east\" "
+                    "notes=\"Line 1\\nLine 2\\tend\"");
+    CHECK_EQ(cal_event_parse(line, n, &back, NULL), 1);
+    CHECK(same_event(&e, &back));
+    CHECK_EQ(cal_event_format(&e, line, 20), 0);    /* doesn't fit: nothing */
+
+    const char *why;
+    const char *good = "  event date=2027-01-01 title=Lunch time=all-day remind=0 mood=great";
+    CHECK_EQ(cal_event_parse(good, strlen(good), &back, &why), 1);
+    CHECK(back.id == 0 && back.start == CAL_ALL_DAY && back.remind == 0);
+    CHECK_STR(back.title, "Lunch");
+    CHECK_EQ(cal_event_parse("", 0, &back, NULL), 0);
+    CHECK_EQ(cal_event_parse("   # a comment", 14, &back, NULL), 0);
+
+    static const char *const bad[] = {
+        "event date=2026-12-04 title=\"no end",
+        "event date=2026-13-01 title=x",
+        "event date=2026-12-04 time=15:00-14:00 title=x",
+        "event date=2026-12-04 time=14:00-14:00 title=x",
+        "event date=2026-12-04 time=14:00 title=x",
+        "event date=2026-12-04 time=24:00-24:00 title=x",
+        "event date=2026-12-04 repeat=hourly title=x",
+        "event date=2026-12-04 remind=99999 title=x",
+        "event date=2026-12-04 remind=-5 title=x",
+        "event date=2026-12-04 color=pink title=x",
+        "event date=2026-12-04",
+        "event date=2026-12-04 title=\"   \"",
+        "event title=x",
+        "event id=xyz date=2026-12-04 title=x",
+        "event id=123456789 date=2026-12-04 title=x",
+        "event date=2026-12-04 title=\"x\"y",
+        "event date=2026-12-04 title=ab\"c",
+        "event date=2026-12-04 title=\"bad \\q escape\"",
+        "event date=2026-12-04 =x title=x",
+        "event date=2026-12-04 Title=x",
+        "eventdate=2026-12-04 title=x",
+        "garbage",
+        "event",
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        why = NULL;
+        if (cal_event_parse(bad[i], strlen(bad[i]), &back, &why) != -1 || why == NULL) {
+            printf("    accepted: %s\n", bad[i]);
+            wrong++;
+        }
+    }
+    CHECK_EQ(wrong, 0);
+
+    /* Over-long text is cut, never in the middle of a character. */
+    char longline[1200];
+    size_t at = (size_t)snprintf(longline, sizeof longline, "event date=2026-12-04 title=\"");
+    for (int i = 0; i < 200; i++) {
+        longline[at++] = (char)0xC3;     /* é */
+        longline[at++] = (char)0xA9;
+    }
+    longline[at++] = '"';
+    longline[at] = '\0';
+    CHECK_EQ(cal_event_parse(longline, at, &back, NULL), 1);
+    size_t tl = strlen(back.title);
+    CHECK(tl < CAL_TITLE_MAX && tl % 2 == 0 && (uint8_t)back.title[tl - 1] == 0xA9);
+
+    /* Problems, as the editor shows them. */
+    cal_event_init(&e, D(2026, 12, 4));
+    CHECK(cal_event_problem(&e) != NULL);           /* no title            */
+    strlcpy(e.title, "x", sizeof e.title);
+    CHECK(cal_event_problem(&e) == NULL);
+    e.start = 600;
+    e.end = 600;
+    CHECK_STR(cal_event_problem(&e), "The end must be after the start.");
+    e.end = 1441;
+    CHECK(cal_event_problem(&e) != NULL);
+    e.end = 1440;
+    CHECK(cal_event_problem(&e) == NULL);
+    e.date = D(2026, 2, 29);
+    CHECK(cal_event_problem(&e) != NULL);
+}
+
+/* ========================================================= a whole file == */
+
+static void test_parse_files(void)
+{
+    struct cal_store s;
+    cal_store_init(&s, "/tmp/unused.events");
+    CHECK_EQ(cal_store_parse(&s, "", 0), 0);
+    CHECK_EQ(s.count, 0);
+    CHECK_EQ(s.skipped, 0);
+
+    const char *text =
+        "# a comment\r\n"
+        "event id=00000001 date=2026-12-04 time=09:00-10:00 title=\"First\"\r\n"
+        "\n"
+        "event id=00000002 date=2026-12-05 title=Broken\"\n"
+        "this is not an event\n"
+        "event id=00000001 date=2026-12-06 title=\"Same id\"\n"
+        "event date=2026-12-07 title=\"No id\"\n"
+        "event id=00000003 date=2026-12-08 title=\"Last, no newline\"";
+    CHECK_EQ(cal_store_parse(&s, text, strlen(text)), 0);
+    CHECK_EQ(s.count, 4);
+    CHECK_EQ(s.skipped, 2);
+    CHECK_EQ(s.first_bad_line, 4);
+    if (s.count == 4) {
+        CHECK_EQ(s.events[0].id, 1);
+        CHECK(s.events[1].id != 0 && s.events[1].id != 1 && s.events[1].id != 3);
+        CHECK(s.events[2].id != 0 && s.events[2].id != s.events[1].id);
+        CHECK_STR(s.events[3].title, "Last, no newline");
+    }
+    /* The made-up ids are the same every time the file is read. */
+    uint32_t made1 = s.count == 4 ? s.events[1].id : 0, made2 = s.count == 4 ? s.events[2].id : 0;
+    CHECK(s.kept != NULL && strstr(s.kept, "this is not an event\n") != NULL);
+    CHECK(s.kept != NULL && strstr(s.kept, "title=Broken\"") != NULL);
+
+    /* Written out and read again: the same events, the bad lines kept. */
+    char *out;
+    size_t size;
+    CHECK_EQ(cal_store_format(&s, &out, &size), 0);
+    struct cal_store again;
+    cal_store_init(&again, "/tmp/unused.events");
+    CHECK_EQ(cal_store_parse(&again, out, size), 0);
+    CHECK_EQ(again.count, 4);
+    CHECK_EQ(again.skipped, 2);
+    for (int i = 0; i < again.count && i < s.count; i++)
+        CHECK(same_event(&again.events[i], &s.events[i]));
+    free(out);
+    CHECK_EQ(cal_store_parse(&again, text, strlen(text)), 0);
+    CHECK(again.count == 4 && again.events[1].id == made1 && again.events[2].id == made2);
+    cal_store_free(&again);
+
+    /* A huge line is skipped (and not kept); the next line still counts. */
+    size_t huge = 100000;
+    char *big = malloc(huge + 200);
+    CHECK(big != NULL);
+    if (big != NULL) {
+        size_t n = (size_t)snprintf(big, 200, "event date=2026-12-04 title=\"");
+        memset(big + n, 'x', huge);
+        n += huge;
+        n += (size_t)snprintf(big + n, 200, "\"\nevent date=2026-12-05 title=ok\n");
+        CHECK_EQ(cal_store_parse(&s, big, n), 0);
+        CHECK_EQ(s.count, 1);
+        CHECK_EQ(s.skipped, 1);
+        CHECK_EQ(s.kept_size, 0);
+        free(big);
+    }
+
+    /* Too many events: the first CAL_EVENTS_MAX count, the rest are kept
+     * as they are (as far as CAL_KEPT_MAX goes). */
+    size_t many = CAL_EVENTS_MAX + 10;
+    char *lots = malloc(many * 48 + 1);
+    CHECK(lots != NULL);
+    if (lots != NULL) {
+        size_t n = 0;
+        for (size_t i = 0; i < many; i++)
+            n += (size_t)snprintf(lots + n, 48, "event date=2026-12-04 title=e%u\n", (unsigned)i);
+        CHECK_EQ(cal_store_parse(&s, lots, n), 0);
+        CHECK_EQ(s.count, CAL_EVENTS_MAX);
+        CHECK_EQ(s.skipped, 10);
+        free(lots);
+    }
+    /* Just a header, or just junk: an empty calendar, no crash. */
+    CHECK_EQ(cal_store_parse(&s, "# x\n# y\n", 8), 0);
+    CHECK_EQ(s.count, 0);
+    CHECK_EQ(cal_store_parse(&s, "\n\n\n\x01\x02\xFF\n", 7), 0);
+    CHECK_EQ(s.count, 0);
+    CHECK_EQ(s.skipped, 1);
+    cal_store_free(&s);
+}
+
+/* ======================================================= a real file == */
+
+#define PATH "/tmp/calendar-selftest.events"
+
+static void remove_files(void)
+{
+    file_delete(PATH);
+    file_delete(PATH ".new");
+    file_delete(PATH ".old");
+    file_delete(PATH ".lock");
+}
+
+static int write_text(const char *path, const char *text, size_t size)
+{
+    int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    if (h < 0)
+        return h;
+    long n = file_write(h, text, size);
+    handle_close(h);
+    return n == (long)size ? 0 : -EIO;
+}
+
+static uint64_t file_size(const char *path)
+{
+    struct file_info info;
+    return file_stat(path, &info) == 0 ? info.size : 0;
+}
+
+static struct cal_event make(const char *title, struct cal_date d, int start, int end)
+{
+    struct cal_event e;
+    cal_event_init(&e, d);
+    strlcpy(e.title, title, sizeof e.title);
+    e.start = (int16_t)start;
+    e.end = (int16_t)end;
+    return e;
+}
+
+static void test_store_files(void)
+{
+    remove_files();
+    struct cal_store a, b;
+    cal_store_init(&a, PATH);
+    cal_store_init(&b, PATH);
+    CHECK_EQ(cal_store_load(&a), 0);                /* no file: empty      */
+    CHECK_EQ(a.count, 0);
+    CHECK(!cal_store_changed(&a));
+
+    struct cal_event e1 = make("One", D(2026, 12, 4), 600, 660);
+    struct cal_event e2 = make("Two", D(2026, 12, 5), CAL_ALL_DAY, CAL_ALL_DAY);
+    CHECK_EQ(cal_store_add(&a, &e1), 0);
+    CHECK_EQ(cal_store_add(&a, &e2), 0);
+    CHECK(e1.id != 0 && e2.id != 0 && e1.id != e2.id);
+    CHECK_EQ(a.count, 2);
+    CHECK(!cal_store_changed(&a));                  /* our own write       */
+
+    /* Another program sees them, and adds one; the first notices. */
+    CHECK_EQ(cal_store_load(&b), 0);
+    CHECK_EQ(b.count, 2);
+    struct cal_event e3 = make("Three", D(2026, 12, 6), 0, 1440);
+    CHECK_EQ(cal_store_add(&b, &e3), 0);
+    CHECK(cal_store_changed(&a));
+    CHECK_EQ(cal_store_refresh(&a), 1);
+    CHECK_EQ(a.count, 3);
+    CHECK_EQ(cal_store_refresh(&a), 0);
+
+    /* Changing in one program doesn't undo what the other did: a changes
+     * e1 without having seen b's newest add. */
+    struct cal_event e4 = make("Four", D(2026, 12, 7), 60, 120);
+    CHECK_EQ(cal_store_add(&b, &e4), 0);
+    struct cal_event changed = *cal_store_find(&a, e1.id);
+    strlcpy(changed.title, "One, renamed", sizeof changed.title);
+    CHECK_EQ(cal_store_update(&a, &changed), 0);
+    CHECK_EQ(a.count, 4);
+    CHECK(cal_store_find(&a, e4.id) != NULL);
+    CHECK_STR(cal_store_find(&a, e1.id)->title, "One, renamed");
+
+    /* Remove; a second remove finds nothing. */
+    CHECK_EQ(cal_store_remove(&b, e2.id), 0);
+    CHECK_EQ(cal_store_remove(&a, e2.id), -ENOENT);
+    CHECK_EQ(a.count, 3);
+    CHECK_EQ(cal_store_update(&a, &e2), -ENOENT);
+    struct cal_event invalid = make("", D(2026, 12, 4), CAL_ALL_DAY, CAL_ALL_DAY);
+    CHECK_EQ(cal_store_add(&a, &invalid), -EINVAL);
+
+    /* A damaged file: the good lines count, the bad one survives a save. */
+    const char *damaged = "event id=0000000a date=2026-12-04 title=Good\n"
+                          "event id=0000000b date=2026-99-04 title=Bad\n";
+    CHECK_EQ(write_text(PATH, damaged, strlen(damaged)), 0);
+    CHECK_EQ(cal_store_load(&a), 0);
+    CHECK_EQ(a.count, 1);
+    CHECK_EQ(a.skipped, 1);
+    struct cal_event e5 = make("Five", D(2026, 12, 9), CAL_ALL_DAY, CAL_ALL_DAY);
+    CHECK_EQ(cal_store_add(&a, &e5), 0);
+    CHECK_EQ(a.count, 2);
+    char *text = NULL;
+    int h = file_open(PATH, FILE_READ);
+    if (h >= 0) {
+        text = malloc(4096);
+        long n = text != NULL ? file_read(h, text, 4095) : -1;
+        if (n >= 0)
+            text[n] = '\0';
+        handle_close(h);
+    }
+    CHECK(text != NULL && strstr(text, "date=2026-99-04 title=Bad") != NULL);
+    CHECK(text != NULL && strstr(text, "title=\"Five\"") != NULL);
+    free(text);
+
+    /* A stale lock (its program is gone: the file isn't open) is taken
+     * over; a held one makes saving give up with -EBUSY. */
+    CHECK_EQ(write_text(PATH ".lock", "", 0), 0);
+    struct cal_event e6 = make("Six", D(2026, 12, 10), CAL_ALL_DAY, CAL_ALL_DAY);
+    CHECK_EQ(cal_store_add(&a, &e6), 0);
+    int held = file_open(PATH ".lock", FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE);
+    CHECK(held >= 0);
+    struct cal_event e7 = make("Seven", D(2026, 12, 11), CAL_ALL_DAY, CAL_ALL_DAY);
+    CHECK_EQ(cal_store_add(&a, &e7), -EBUSY);
+    handle_close(held);
+    file_delete(PATH ".lock");
+
+    /* A save interrupted between its renames: .new is the good one. */
+    const char *newer = "event id=00000042 date=2026-12-24 title=\"From .new\"\n";
+    CHECK_EQ(file_rename(PATH, PATH ".old"), 0);
+    CHECK_EQ(write_text(PATH ".new", newer, strlen(newer)), 0);
+    struct cal_event e8 = make("Eight", D(2026, 12, 25), CAL_ALL_DAY, CAL_ALL_DAY);
+    CHECK_EQ(cal_store_add(&a, &e8), 0);
+    CHECK_EQ(a.count, 2);
+    CHECK(cal_store_find(&a, 0x42) != NULL);
+    struct file_info info;
+    CHECK(file_stat(PATH ".new", &info) == -ENOENT && file_stat(PATH ".old", &info) == -ENOENT);
+
+    /* A file too big is not read - nor overwritten. */
+    size_t big = CAL_FILE_MAX + 100;
+    char *junk = malloc(big);
+    CHECK(junk != NULL);
+    if (junk != NULL) {
+        memset(junk, '#', big);
+        CHECK_EQ(write_text(PATH, junk, big), 0);
+        free(junk);
+        CHECK_EQ(cal_store_load(&b), -EFBIG);
+        CHECK(b.count > 0);                         /* kept what it had    */
+        CHECK_EQ(cal_store_add(&b, &e8), -EFBIG);
+        CHECK_EQ(file_size(PATH), big);
+    }
+    /* Not a text file. */
+    CHECK_EQ(write_text(PATH, "event\0x", 7), 0);
+    CHECK_EQ(cal_store_load(&b), -EINVAL);
+    /* Gone again: an empty calendar. */
+    remove_files();
+    CHECK(cal_store_changed(&b));
+    CHECK_EQ(cal_store_refresh(&b), 1);
+    CHECK_EQ(b.count, 0);
+    cal_store_free(&a);
+    cal_store_free(&b);
+    remove_files();
+}
+
+/* ============================================================ repeats == */
+
+static void test_repeats(void)
+{
+    struct cal_event w = make("Weekly", D(2026, 12, 4), 600, 660);
+    w.repeat = CAL_REPEAT_WEEKLY;
+    int64_t d;
+    CHECK(cal_occurs_on(&w, DN(2026, 12, 4)));
+    CHECK(cal_occurs_on(&w, DN(2026, 12, 11)));
+    CHECK(!cal_occurs_on(&w, DN(2026, 12, 10)));
+    CHECK(!cal_occurs_on(&w, DN(2026, 11, 27)));    /* before it began     */
+    CHECK(cal_next_occurrence(&w, DN(2026, 12, 5), &d) && d == DN(2026, 12, 11));
+    CHECK(cal_next_occurrence(&w, DN(2020, 1, 1), &d) && d == DN(2026, 12, 4));
+    CHECK(cal_occurs_on(&w, DN(2036, 12, 5)));      /* 522 weeks later     */
+
+    struct cal_event m = make("Monthly", D(2026, 1, 31), CAL_ALL_DAY, CAL_ALL_DAY);
+    m.repeat = CAL_REPEAT_MONTHLY;
+    CHECK(cal_occurs_on(&m, DN(2026, 2, 28)));      /* the last day        */
+    CHECK(cal_occurs_on(&m, DN(2026, 3, 31)));
+    CHECK(cal_occurs_on(&m, DN(2026, 4, 30)));
+    CHECK(!cal_occurs_on(&m, DN(2026, 3, 28)));
+    CHECK(cal_occurs_on(&m, DN(2028, 2, 29)));
+    CHECK(cal_next_occurrence(&m, DN(2026, 2, 1), &d) && d == DN(2026, 2, 28));
+    CHECK(cal_next_occurrence(&m, DN(2026, 3, 1), &d) && d == DN(2026, 3, 31));
+
+    struct cal_event y = make("Leap birthday", D(2024, 2, 29), CAL_ALL_DAY, CAL_ALL_DAY);
+    y.repeat = CAL_REPEAT_YEARLY;
+    CHECK(cal_occurs_on(&y, DN(2025, 2, 28)));
+    CHECK(!cal_occurs_on(&y, DN(2025, 3, 1)));
+    CHECK(cal_occurs_on(&y, DN(2028, 2, 29)));
+    CHECK(!cal_occurs_on(&y, DN(2028, 2, 28)));
+    CHECK(cal_next_occurrence(&y, DN(2025, 3, 1), &d) && d == DN(2026, 2, 28));
+    CHECK(cal_next_occurrence(&y, DN(9999, 3, 1), &d) == false);    /* the end of time */
+
+    struct cal_event one = make("Once", D(2026, 12, 4), 600, 660);
+    CHECK(!cal_next_occurrence(&one, DN(2026, 12, 5), &d));
+    CHECK(cal_occurs_on(&one, DN(2026, 12, 4)));
+
+    /* A week of everything, sorted: day, all-day first, then by time. */
+    struct cal_event list[4];
+    list[0] = make("Daily standup", D(2026, 11, 1), 9 * 60, 9 * 60 + 15);
+    list[0].repeat = CAL_REPEAT_DAILY;
+    list[1] = make("B lunch", D(2026, 12, 2), 12 * 60, 13 * 60);
+    list[2] = make("A holiday", D(2026, 12, 2), CAL_ALL_DAY, CAL_ALL_DAY);
+    list[3] = make("Early", D(2026, 12, 2), 7 * 60, 8 * 60);
+    struct cal_occurrence occ[16];
+    int n = cal_occurrences(list, 4, DN(2026, 11, 30), DN(2026, 12, 6), occ, 16);
+    CHECK_EQ(n, 10);
+    if (n == 10) {
+        CHECK(occ[0].day == DN(2026, 11, 30) && occ[0].event == &list[0]);
+        CHECK(occ[2].day == DN(2026, 12, 2) && occ[2].event == &list[2]);   /* all day */
+        CHECK(occ[3].event == &list[3]);                                    /* 07:00   */
+        CHECK(occ[4].event == &list[0]);                                    /* 09:00   */
+        CHECK(occ[5].event == &list[1]);                                    /* 12:00   */
+        CHECK(occ[9].day == DN(2026, 12, 6));
+    }
+    CHECK_EQ(cal_occurrences(list, 4, DN(2026, 11, 30), DN(2026, 12, 6), occ, 3), 10);
+    CHECK_EQ(cal_occurrences(list, 4, DN(2026, 10, 1), DN(2026, 10, 31), occ, 16), 0);
+    bool busy[7];
+    cal_busy_days(&list[1], 3, DN(2026, 11, 30), 7, busy);
+    CHECK(!busy[0] && !busy[1] && busy[2] && !busy[3] && !busy[6]);
+    /* A daily event over a long range is capped, not looped forever. */
+    struct cal_occurrence many[8];
+    CHECK_EQ(cal_occurrences(list, 1, DN(2026, 11, 1), DN(2099, 1, 1), many, 8), 400);
+}
+
+/* ========================================================== reminders == */
+
+static void test_reminders(void)
+{
+    struct cal_event e[4];
+    e[0] = make("Meeting with Ana", D(2026, 12, 4), 14 * 60, 15 * 60);
+    e[0].remind = 15;
+    strlcpy(e[0].place, "Room 2", sizeof e[0].place);
+    struct cal_due due[8];
+    char title[CAL_TITLE_MAX], body[160];
+
+    /* Due in the minute it fires, not before, not again after. */
+    CHECK_EQ(cal_reminders_due(e, 1, T(2026, 12, 4, 13, 44), T(2026, 12, 4, 13, 45), due, 8), 1);
+    CHECK_EQ(due[0].fire, T(2026, 12, 4, 13, 45));
+    CHECK_EQ(due[0].day, DN(2026, 12, 4));
+    CHECK_EQ(cal_reminders_due(e, 1, T(2026, 12, 4, 13, 40), T(2026, 12, 4, 13, 44), due, 8), 0);
+    CHECK_EQ(cal_reminders_due(e, 1, T(2026, 12, 4, 13, 45), T(2026, 12, 4, 13, 46), due, 8), 0);
+    CHECK_EQ(cal_next_reminder(e, 1, T(2026, 12, 4, 13, 0)), T(2026, 12, 4, 13, 45));
+    CHECK_EQ(cal_next_reminder(e, 1, T(2026, 12, 4, 13, 45)), INT64_MAX);
+    due[0].event = &e[0];
+    due[0].day = DN(2026, 12, 4);
+    cal_reminder_text(&due[0], T(2026, 12, 4, 13, 45), title, sizeof title, body, sizeof body);
+    CHECK_STR(title, "Meeting with Ana");
+    CHECK_STR(body, "in 15 minutes, 14:00 \xC2\xB7 Room 2");
+    cal_reminder_text(&due[0], T(2026, 12, 4, 14, 0), title, sizeof title, body, sizeof body);
+    CHECK_STR(body, "now, 14:00 \xC2\xB7 Room 2");
+    cal_reminder_text(&due[0], T(2026, 12, 4, 13, 0), title, sizeof title, body, sizeof body);
+    CHECK_STR(body, "in 1 hour, 14:00 \xC2\xB7 Room 2");
+    cal_reminder_text(&due[0], T(2026, 12, 4, 14, 10), title, sizeof title, body, sizeof body);
+    CHECK_STR(body, "started at 14:00 \xC2\xB7 Room 2");
+
+    /* Across midnight: the reminder is on the day before the event. */
+    e[1] = make("Night train", D(2026, 12, 5), 10, 70);
+    e[1].remind = 30;
+    CHECK_EQ(cal_reminders_due(&e[1], 1, T(2026, 12, 4, 23, 39), T(2026, 12, 4, 23, 40), due, 8), 1);
+    CHECK_EQ(due[0].day, DN(2026, 12, 5));
+    cal_reminder_text(&due[0], T(2026, 12, 4, 23, 40), title, sizeof title, body, sizeof body);
+    CHECK_STR(body, "in 30 minutes, 00:10");
+    CHECK_EQ(cal_next_reminder(&e[1], 1, T(2026, 12, 4, 12, 0)), T(2026, 12, 4, 23, 40));
+
+    /* A day before. */
+    e[2] = make("Dentist", D(2026, 12, 5), 9 * 60, 10 * 60);
+    e[2].remind = 1440;
+    CHECK_EQ(cal_next_reminder(&e[2], 1, T(2026, 12, 1, 0, 0)), T(2026, 12, 4, 9, 0));
+    CHECK_EQ(cal_reminders_due(&e[2], 1, T(2026, 12, 4, 8, 59), T(2026, 12, 4, 9, 0), due, 8), 1);
+    cal_reminder_text(&due[0], T(2026, 12, 4, 9, 0), title, sizeof title, body, sizeof body);
+    CHECK_STR(body, "tomorrow, 09:00");
+
+    /* Repeating: every day at 08:00, at the start; and long after its
+     * first day. */
+    e[3] = make("Pills", D(2020, 1, 1), 8 * 60, 8 * 60 + 5);
+    e[3].repeat = CAL_REPEAT_DAILY;
+    e[3].remind = 0;
+    CHECK_EQ(cal_next_reminder(&e[3], 1, T(2026, 12, 4, 8, 0)), T(2026, 12, 5, 8, 0));
+    CHECK_EQ(cal_next_reminder(&e[3], 1, T(2026, 12, 4, 7, 59)), T(2026, 12, 4, 8, 0));
+    CHECK_EQ(cal_reminders_due(&e[3], 1, T(2026, 12, 4, 7, 0), T(2026, 12, 4, 8, 0), due, 8), 1);
+    /* Asleep for three days: only the last day's reminders come. */
+    CHECK_EQ(cal_reminders_due(&e[3], 1, T(2026, 12, 1, 7, 0), T(2026, 12, 4, 8, 0), due, 8), 1);
+    struct cal_event weekly = e[0];
+    weekly.date = D(2026, 11, 6);
+    weekly.repeat = CAL_REPEAT_WEEKLY;
+    CHECK_EQ(cal_next_reminder(&weekly, 1, T(2026, 12, 4, 14, 0)), T(2026, 12, 11, 13, 45));
+
+    /* All day: counted from 09:00. */
+    struct cal_event allday = make("Holiday", D(2026, 12, 4), CAL_ALL_DAY, CAL_ALL_DAY);
+    allday.remind = 0;
+    CHECK_EQ(cal_next_reminder(&allday, 1, T(2026, 12, 4, 0, 0)), T(2026, 12, 4, 9, 0));
+    due[0].event = &allday;
+    due[0].day = DN(2026, 12, 4);
+    cal_reminder_text(&due[0], T(2026, 12, 4, 9, 0), title, sizeof title, body, sizeof body);
+    CHECK_STR(body, "today, all day");
+    due[0].day = DN(2026, 12, 12);
+    cal_reminder_text(&due[0], T(2026, 12, 4, 9, 0), title, sizeof title, body, sizeof body);
+    CHECK_STR(body, "Sat 12 Dec, all day");
+
+    /* Several at once, in order of time; none without a reminder. */
+    struct cal_event two[3];
+    two[0] = make("Later", D(2026, 12, 4), 10 * 60, 11 * 60);
+    two[0].remind = 0;
+    two[1] = make("Sooner", D(2026, 12, 4), 9 * 60 + 30, 10 * 60);
+    two[1].remind = 0;
+    two[2] = make("Silent", D(2026, 12, 4), 9 * 60 + 45, 10 * 60);
+    CHECK_EQ(cal_reminders_due(two, 3, T(2026, 12, 4, 9, 0), T(2026, 12, 4, 10, 0), due, 8), 2);
+    CHECK(due[0].event == &two[1] && due[1].event == &two[0]);
+    CHECK_EQ(cal_reminders_due(two, 3, T(2026, 12, 4, 9, 0), T(2026, 12, 4, 10, 0), due, 1), 1);
+    CHECK_EQ(cal_reminders_due(two, 3, T(2026, 12, 4, 10, 0), T(2026, 12, 4, 9, 0), due, 8), 0);
+    CHECK_EQ(cal_next_reminder(two, 0, 0), INT64_MAX);
+}
+
+/* ========================================================== quick add == */
+
+static void test_quick(void)
+{
+    struct cal_event e;
+    CHECK(cal_quick_event("14:00 Meeting with Ana", D(2026, 12, 4), &e));
+    CHECK(e.start == 840 && e.end == 900 && e.remind == CAL_QUICK_REMINDER);
+    CHECK_STR(e.title, "Meeting with Ana");
+    CHECK(cal_quick_event("  9:30-10:15 Dentist  ", D(2026, 12, 4), &e));
+    CHECK(e.start == 570 && e.end == 615);
+    CHECK_STR(e.title, "Dentist");
+    CHECK(cal_quick_event("Lunch", D(2026, 12, 4), &e));
+    CHECK(e.start == CAL_ALL_DAY && e.remind == CAL_NO_REMINDER);
+    CHECK(cal_quick_event("2027 plans", D(2026, 12, 4), &e));
+    CHECK(e.start == CAL_ALL_DAY);
+    CHECK_STR(e.title, "2027 plans");
+    CHECK(cal_quick_event("23:30 Late", D(2026, 12, 4), &e));
+    CHECK(e.end == 1440);
+    CHECK(cal_quick_event("22:00-24:00 Party", D(2026, 12, 4), &e));
+    CHECK(e.end == 1440);
+    CHECK(!cal_quick_event("15:00-14:00 Backwards", D(2026, 12, 4), &e));
+    CHECK(!cal_quick_event("14:00", D(2026, 12, 4), &e));
+    CHECK(!cal_quick_event("   ", D(2026, 12, 4), &e));
+    CHECK(!cal_quick_event("x", D(2026, 2, 30), &e));
+}
+
+/* ========================================================= app model == */
+
+static void test_app_model(void)
+{
+    /* The week a date is in, and the period steps of each view. */
+    CHECK(same(calapp_week_start(D(2026, 12, 4)), D(2026, 11, 30)));
+    CHECK(same(calapp_week_start(D(2026, 11, 30)), D(2026, 11, 30)));
+    CHECK(same(calapp_week_start(D(2027, 1, 3)), D(2026, 12, 28)));
+    CHECK(same(calapp_step(D(2026, 1, 31), VIEW_MONTH, 1), D(2026, 2, 28)));
+    CHECK(same(calapp_step(D(2026, 12, 4), VIEW_WEEK, -1), D(2026, 11, 27)));
+    CHECK(same(calapp_step(D(2026, 12, 31), VIEW_DAY, 1), D(2027, 1, 1)));
+    /* Dragging snaps to 15 minutes and keeps the event within its day. */
+    CHECK_EQ(calapp_snap(14 * 60 + 7), 14 * 60);
+    CHECK_EQ(calapp_snap(14 * 60 + 8), 14 * 60 + 15);
+    struct cal_event e = make("x", D(2026, 12, 4), 600, 690);
+    calapp_move(&e, D(2026, 12, 6), 23 * 60);
+    CHECK(same(e.date, D(2026, 12, 6)) && e.start == 1440 - 90 && e.end == 1440);
+    calapp_move(&e, D(2026, 12, 7), -30);
+    CHECK(e.start == 0 && e.end == 90);
+    /* Search matches title, place and notes, ignoring case. */
+    struct cal_event s = make("Meeting with Ana", D(2026, 12, 4), 600, 660);
+    strlcpy(s.place, "Room 2", sizeof s.place);
+    strlcpy(s.notes, "bring SLIDES", sizeof s.notes);
+    CHECK(calapp_matches(&s, "ana"));
+    CHECK(calapp_matches(&s, "room"));
+    CHECK(calapp_matches(&s, "slides"));
+    CHECK(!calapp_matches(&s, "dentist"));
+    CHECK(calapp_matches(&s, ""));
+}
+
+int calendar_selftest(void)
+{
+    test_leap_years();
+    test_day_numbers();
+    test_weekdays();
+    test_iso_weeks();
+    test_adding();
+    test_text();
+    test_event_lines();
+    test_parse_files();
+    test_store_files();
+    test_repeats();
+    test_reminders();
+    test_quick();
+    test_app_model();
+    printf("calendar selftest: %d checks, %d failed\n", checks, failures);
+    return failures > 100 ? 100 : failures;
+}
