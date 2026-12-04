@@ -46,6 +46,7 @@
 #include <stdbool.h>
 #include "lib/list.h"
 #include "sched/wait.h"
+#include "proc/cred.h"
 
 #define THREAD_NAME_MAX     32
 #define THREAD_STACK_PAGES  4       /* 16 KiB, plus a guard page below   */
@@ -106,6 +107,9 @@ struct thread {
 
     /* User programs (Stage 4). For kernel threads these are NULL/false. */
     struct process    *process;         /* the program this thread runs      */
+    /* Who it acts for (proc/cred.h): its process's for a program's
+     * thread; its creator's for a kernel thread (root at boot). */
+    struct cred        cred;
     void              *fpu_state;       /* its saved FPU/SSE registers       */
     bool               interruptible;   /* in an interruptible wait?         */
     volatile bool      stop_requested;  /* thread_interrupt() was called     */

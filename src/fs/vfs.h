@@ -28,6 +28,12 @@
  *
  * A file that is open can't be deleted or renamed (-EBUSY) - like on
  * Windows. A filesystem with open files can't be unmounted.
+ *
+ * PERMISSIONS (abi/file.h): every operation is checked against the
+ * calling thread's credentials (proc/cred.h) - opening for reading needs
+ * r, for writing w, creating/deleting/renaming w on the directory, with
+ * the sticky rule; -EACCES otherwise. The check is the VFS's: drivers only
+ * report modes (stat) and store them (chmod, chown).
  */
 #ifndef FS_VFS_H
 #define FS_VFS_H
@@ -66,6 +72,12 @@ struct fs_ops {
     int  (*unlink)(struct filesystem *fs, const char *path);     /* files       */
     int  (*rmdir)(struct filesystem *fs, const char *path);      /* empty dirs  */
     int  (*rename)(struct filesystem *fs, const char *from, const char *to);
+    /* Permissions (abi/file.h). The VFS has checked who may; the driver
+     * stores what it can. NULL: the filesystem has no permissions to
+     * change (-ENOSYS). New files and directories get the caller's
+     * credentials (cred_current()) as owner, if the driver keeps owners. */
+    int  (*chmod)(struct filesystem *fs, const char *path, uint32_t mode);
+    int  (*chown)(struct filesystem *fs, const char *path, uint32_t uid, uint32_t gid);
     int  (*sync)(struct filesystem *fs);
     int  (*statfs)(struct filesystem *fs, struct fs_info *out);
     /* Last step of unmounting: write everything, free the driver data. */
@@ -94,6 +106,10 @@ struct vfs_file {
     unsigned           flags;           /* FILE_READ / FILE_WRITE / ...      */
     struct mutex       lock;            /* protects position                 */
     uint64_t           position;        /* files: byte offset; dirs: cookie  */
+    char              *dir_path;        /* directories: their full path, so
+                                         * vfs_readdir can show a mount point
+                                         * as what is mounted there (NULL if
+                                         * out of memory: then it doesn't)   */
 };
 
 /* Set up the root, /bin, /res, /tmp. Needs the heap and boot modules. */
@@ -142,6 +158,11 @@ int  vfs_mkdir(const char *path);
 int  vfs_unlink(const char *path);
 int  vfs_rmdir(const char *path);
 int  vfs_rename(const char *from, const char *to);
+/* Change a file's mode (the owner or root: else -EPERM) / owner and group
+ * (root only: -EPERM; an unknown account: -EINVAL). A filesystem that
+ * can't store them: -ENOSYS. FAT32 keeps only "read-only" (fat.c). */
+int  vfs_chmod(const char *path, uint32_t mode);
+int  vfs_chown(const char *path, uint32_t uid, uint32_t gid);
 int  vfs_statfs(const char *path, struct fs_info *out);
 /* Write all cached data of every filesystem to its disk. */
 int  vfs_sync_all(void);
@@ -163,8 +184,9 @@ void vfs_filesystem_init(struct filesystem *fs, const struct fs_ops *ops,
 
 struct vfs_file *vfs_file_from_object(struct kobject *object);
 
-/* The RAM filesystem (ramfs.c) and the boot programs (bootfs.c). */
-struct filesystem *ramfs_create(void);
+/* The RAM filesystem (ramfs.c): its root directory belongs to uid/gid
+ * with `mode` (e.g. 01777 for /tmp). And the boot programs (bootfs.c). */
+struct filesystem *ramfs_create(uint32_t uid, uint32_t gid, uint32_t mode);
 /* A bootfs showing the boot modules of one folder (BOOT_FOLDER_PROGRAMS or
  * BOOT_FOLDER_RESOURCES, proc/programs.h). */
 struct filesystem *bootfs_create(const char *folder);

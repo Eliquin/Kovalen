@@ -797,6 +797,8 @@ static struct thread *create_thread(const char *name, thread_entry_t entry,
     if (t == NULL)
         return NULL;
     t->references = 2;                  /* alive + the creator's handle */
+    struct thread *creator = thread_current();
+    t->cred = creator != NULL ? creator->cred : CRED_ROOT;
 
     if (process != NULL) {
         t->fpu_state = kmalloc(FPU_STATE_SIZE);    /* kmalloc aligns to 16 */
@@ -807,6 +809,7 @@ static struct thread *create_thread(const char *name, thread_entry_t entry,
         }
         fpu_init_state(t->fpu_state);
         t->process = process;
+        t->cred = process_cred(process);
         process_thread_acquired(process);
     }
 

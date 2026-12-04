@@ -2,6 +2,7 @@
  * common.c - shared helpers for the shell commands. See common.h.
  */
 #include "shell/common.h"
+#include "proc/cred.h"
 #include "fs/vfs.h"
 #include "input/tty.h"
 #include "lib/line_edit.h"
@@ -53,6 +54,11 @@ int shell_set_cwd(const char *path)
         err = vfs_stat(normal, &info);
     if (err == 0 && info.type != FILE_TYPE_DIR)
         err = -ENOTDIR;
+    if (err == 0) {
+        /* Going into a directory needs x on it (as `cd` on Unix). */
+        struct cred me = cred_current();
+        err = cred_check(&me, &info, ACCESS_EXEC);
+    }
     if (err == 0)
         strlcpy(cwd, normal, sizeof cwd);
     return err;

@@ -27,6 +27,45 @@
 #define FILE_ATTR_HIDDEN    (1u << 1)
 #define FILE_ATTR_SYSTEM    (1u << 2)
 
+/*
+ * PERMISSIONS - the Unix way. Every file and directory has an OWNER (a
+ * user id), a GROUP (a group id) and a MODE: three sets of three bits,
+ *
+ *        owner   group   others          e.g. 0644 = rw- r-- r--
+ *        r w x   r w x   r w x                0755 = rwx r-x r-x
+ *
+ * r = read the file / list the directory
+ * w = change the file / create, delete, rename entries in the directory
+ * x = run the file as a program / make the directory the working one
+ *
+ * The first set that applies to a program counts: the owner's if it runs
+ * as the owner, else the group's if it is in the group, else the others'.
+ * root (user id 0) may read and write everything; it may run a file only
+ * if some x bit is set. STICKY on a directory (like /tmp): anyone with w
+ * may create entries, but only an entry's owner (or the directory's, or
+ * root) may delete or rename it.
+ *
+ * Directories are passed through without checking their x bit on the way
+ * (like Windows' "bypass traverse checking", given to everyone): only the
+ * file asked for and the directory that holds it are checked.
+ *
+ * Where a filesystem can't store owners (FAT32), every file belongs to
+ * the volume's owner, and only "read-only" (no w at all) is kept per file
+ * - FAT's own read-only attribute, which Windows shows too.
+ */
+#define FILE_MODE_STICKY    01000u
+#define FILE_MODE_OWNER_R   0400u
+#define FILE_MODE_OWNER_W   0200u
+#define FILE_MODE_OWNER_X   0100u
+#define FILE_MODE_GROUP_R   0040u
+#define FILE_MODE_GROUP_W   0020u
+#define FILE_MODE_GROUP_X   0010u
+#define FILE_MODE_OTHER_R   0004u
+#define FILE_MODE_OTHER_W   0002u
+#define FILE_MODE_OTHER_X   0001u
+#define FILE_MODE_ALL_W     0222u
+#define FILE_MODE_BITS      01777u      /* everything chmod may set       */
+
 #define SEEK_SET 0                  /* from the start                        */
 #define SEEK_CUR 1                  /* from the current position             */
 #define SEEK_END 2                  /* from the end                          */
@@ -37,6 +76,10 @@ struct file_info {
     uint64_t size;
     int64_t  modified;              /* seconds since 1970 (0 = unknown)      */
     int64_t  created;
+    uint32_t mode;                  /* FILE_MODE_* bits                      */
+    uint32_t uid;                   /* owner                                 */
+    uint32_t gid;                   /* group                                 */
+    uint32_t reserved;
 };
 
 struct file_entry {                 /* one directory entry                   */
@@ -45,6 +88,10 @@ struct file_entry {                 /* one directory entry                   */
     uint32_t attributes;
     uint64_t size;
     int64_t  modified;
+    uint32_t mode;                  /* as in struct file_info                */
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t reserved;
 };
 
 struct fs_info {

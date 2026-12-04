@@ -17,6 +17,7 @@
  */
 #include <stdint.h>
 #include "shell/jobs.h"
+#include "proc/cred.h"
 #include "shell/common.h"
 #include "proc/process.h"
 #include "proc/programs.h"
@@ -180,6 +181,17 @@ void cmd_kill(const char *args)
     struct process *target = process_find(pid);
     if (target == NULL) {
         kprintf("kill: no process %ld\n", pid);
+        return;
+    }
+    /* A user may stop only their own programs; root, any (process_end
+     * has the same rule for programs that end others). */
+    struct cred me = cred_current(), owner = process_cred(target);
+    if (!cred_is_root(&me) && me.uid != owner.uid) {
+        char name[16];
+        kprintf("kill: process %ld belongs to %s; only they or root may stop it "
+                "(try 'sudo kill %ld')\n", pid, account_user_name(owner.uid, name, sizeof name),
+                pid);
+        process_put(target);
         return;
     }
     int err = process_kill(target);

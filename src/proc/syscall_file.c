@@ -16,6 +16,7 @@
 #include "proc/uaccess.h"
 #include "proc/object.h"
 #include "fs/vfs.h"
+#include "proc/cred.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -331,9 +332,34 @@ FILE_SYSCALL(sys_chdir)
         err = vfs_stat(path, &info);
     if (err == 0 && info.type != FILE_TYPE_DIR)
         err = -ENOTDIR;
+    if (err == 0) {
+        /* x on a directory: may it be the working one (abi/file.h). */
+        struct cred cred = cred_current();
+        err = cred_check(&cred, &info, ACCESS_EXEC);
+    }
     if (err == 0)
         strlcpy(self()->cwd, path, sizeof self()->cwd);
     return err;
+}
+
+FILE_SYSCALL(sys_chmod)
+{
+    UNUSED3(a3, a4, a5);
+    char path[FILE_PATH_MAX];
+    int err = user_path(a1, path);
+    if (err == 0 && a2 > UINT32_MAX)
+        err = -EINVAL;
+    return err < 0 ? err : vfs_chmod(path, (uint32_t)a2);
+}
+
+FILE_SYSCALL(sys_chown)
+{
+    UNUSED3(a4, a5, 0);
+    char path[FILE_PATH_MAX];
+    int err = user_path(a1, path);
+    if (err == 0 && (a2 > UINT32_MAX || a3 > UINT32_MAX))
+        err = -EINVAL;
+    return err < 0 ? err : vfs_chown(path, (uint32_t)a2, (uint32_t)a3);
 }
 
 FILE_SYSCALL(sys_getcwd)

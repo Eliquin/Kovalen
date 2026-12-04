@@ -233,6 +233,19 @@ int process_spawn_flags(const char *program, const char *const *argv, size_t arg
                         struct process *parent, const char *cwd, unsigned flags_in,
                         struct process **out)
 {
+    return process_spawn_as(program, argv, argc, parent, cwd, flags_in, NULL, out);
+}
+
+struct cred process_cred(const struct process *p)
+{
+    return p->cred;                     /* set before it runs, never changed */
+}
+
+int process_spawn_as(const char *program, const char *const *argv, size_t argc,
+                     struct process *parent, const char *cwd, unsigned flags_in,
+                     const struct cred *cred_in, struct process **out)
+{
+    struct cred cred = cred_in != NULL ? *cred_in : cred_current();
     if ((flags_in & ~SPAWN_FOREGROUND) != 0)
         return -EINVAL;
     /* "hello" means /bin/hello (the boot modules); anything with a '/'
@@ -246,9 +259,16 @@ int process_spawn_flags(const char *program, const char *const *argv, size_t arg
     } else if (vfs_join(cwd, program, path) < 0) {
         return -ENOENT;
     }
+    /* Running a file needs r and x for the one who will run it. */
+    struct file_info info;
+    int err = vfs_stat(path, &info);
+    if (err == 0 && info.type == FILE_TYPE_FILE)
+        err = cred_check(&cred, &info, ACCESS_READ | ACCESS_EXEC);
+    if (err < 0)
+        return err;
     void *image;
     size_t image_size;
-    int err = vfs_read_whole(path, PROGRAM_FILE_MAX, &image, &image_size);
+    err = vfs_read_whole(path, PROGRAM_FILE_MAX, &image, &image_size);
     if (err < 0)
         return err == -EISDIR || err == -EFBIG ? -ENOEXEC : err;
 
@@ -261,6 +281,7 @@ int process_spawn_flags(const char *program, const char *const *argv, size_t arg
     }
 
     strlcpy(p->cwd, cwd, sizeof p->cwd);
+    p->cred = cred;
     /* `path` is normalised, so "/bin/../disk/x" can't pass for /bin. */
     p->system_program = strncmp(path, "/bin/", 5) == 0;
     err = elf_load(p, image, image_size, &p->start_entry);
@@ -428,6 +449,9 @@ int process_end(struct process *caller, int64_t pid)
         result = -ESRCH;                /* finished, exit code not collected */
     else if (__atomic_load_n(&target->thread, __ATOMIC_ACQUIRE) == NULL)
         result = -EAGAIN;               /* process_spawn hasn't set it yet */
+    else if (caller != NULL && !cred_is_root(&caller->cred) &&
+             caller->cred.uid != target->cred.uid)
+        result = -EPERM;                /* another user's program */
     else if (caller != NULL && target->parent != caller && !in_foreground_locked(caller))
         result = -EPERM;
     else if (target->ended_by == 0)
@@ -642,6 +666,7 @@ size_t process_snapshot(struct process_info *out, size_t max)
         info->exit_code = p->exit_code;
         info->memory_pages = p->private_pages;
         info->handles = handle_count((struct handle_table *)&p->handles);
+        info->uid = p->cred.uid;
     }
     spin_unlock_irqrestore(&process_lock, flags);
     return count;
@@ -686,6 +711,7 @@ size_t process_list(struct process_entry *out, size_t max, int64_t after_pid)
         e->start_ms = p->start_ms;
         e->flags = (p->system_program ? PROCESS_ENTRY_SYSTEM : 0) |
                    (in_foreground_locked(p) ? PROCESS_ENTRY_FOREGROUND : 0);
+        e->uid = p->cred.uid;
     }
     spin_unlock_irqrestore(&process_lock, flags);
     return count;

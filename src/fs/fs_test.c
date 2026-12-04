@@ -8,6 +8,7 @@
  */
 #include "test/ktest.h"
 #include "fs/vfs.h"
+#include "proc/cred.h"
 #include "fs/fat.h"
 #include "fs/storage.h"
 #include "block/block.h"
@@ -109,7 +110,7 @@ KTEST(ramfs_files_and_directories)
 KTEST(vfs_mount_rules)
 {
     KCHECK_EQ(vfs_mkdir("/tmp/mnt"), 0);
-    struct filesystem *fs = ramfs_create();
+    struct filesystem *fs = ramfs_create(UID_ROOT, GID_ROOT, 0755);
     KCHECK(fs != NULL);
     KCHECK_EQ(vfs_mount("/tmp/mnt", fs), 0);
     KCHECK(vfs_mounted_at("/tmp/mnt/") == fs);
@@ -118,7 +119,7 @@ KTEST(vfs_mount_rules)
     KCHECK_EQ(vfs_rename("/tmp/mnt/x", "/tmp/x"), -EXDEV);
     KCHECK_EQ(vfs_rmdir("/tmp/mnt"), -EBUSY);
     KCHECK_EQ(vfs_rename("/tmp/mnt", "/tmp/elsewhere"), -EBUSY);
-    struct filesystem *other = ramfs_create();
+    struct filesystem *other = ramfs_create(UID_ROOT, GID_ROOT, 0755);
     KCHECK_EQ(vfs_mount("/tmp/mnt", other), -EBUSY);     /* already used */
     KCHECK_EQ(vfs_mount("/tmp/nothing", other), -ENOENT);
     KCHECK_EQ(vfs_mount("/tmp/mnt/x", other), -ENOTDIR);

@@ -11,8 +11,14 @@
  *
  * Memory is RAM, so the filesystem is "full" when RAM runs low: it never
  * takes the last few MiB, which the kernel needs to keep running.
+ *
+ * Every node has an owner, a group and a mode, like on any Unix
+ * filesystem: a new one belongs to whoever created it (cred_current()),
+ * with mode 0644 (files) or 0755 (directories); chmod and chown change
+ * them. The VFS does the checking (vfs.c); here they are only kept.
  */
 #include "fs/vfs.h"
+#include "proc/cred.h"
 #include "mm/pmm.h"
 #include "mm/kheap.h"
 #include "mm/memory.h"
@@ -35,6 +41,9 @@ struct ram_node {
     uint64_t          size;
     int64_t           created, modified;
     uint32_t          open_count;
+    /* Permissions (abi/file.h): kept exactly, as Unix filesystems do. */
+    uint32_t          mode;
+    uint32_t          uid, gid;
 };
 
 struct ramfs {
@@ -59,6 +68,10 @@ static struct ram_node *new_node(const char *name, uint32_t type, struct ram_nod
     list_init(&n->children);
     list_node_init(&n->sibling);
     n->created = n->modified = now();
+    struct cred c = cred_current();
+    n->uid = c.uid;
+    n->gid = c.gid;
+    n->mode = type == FILE_TYPE_DIR ? 0755u : 0644u;
     if (parent != NULL) {
         list_push_back(&parent->children, &n->sibling);
         parent->modified = n->modified;
@@ -286,6 +299,10 @@ static void fill_info(const struct ram_node *n, struct file_info *out)
     out->size = n->type == FILE_TYPE_FILE ? n->size : 0;
     out->modified = n->modified;
     out->created = n->created;
+    out->mode = n->mode;
+    out->uid = n->uid;
+    out->gid = n->gid;
+    out->reserved = 0;
 }
 
 static int ramfs_readdir(struct vfs_file *file, uint64_t *cookie, struct file_entry *out)
@@ -303,6 +320,10 @@ static int ramfs_readdir(struct vfs_file *file, uint64_t *cookie, struct file_en
         out->attributes = 0;
         out->size = info.size;
         out->modified = info.modified;
+        out->mode = info.mode;
+        out->uid = info.uid;
+        out->gid = info.gid;
+        out->reserved = 0;
         (*cookie)++;
         return 1;
     }
@@ -423,15 +444,37 @@ static void ramfs_unmount(struct filesystem *fs)
     kfree(r);
 }
 
+static int ramfs_chmod(struct filesystem *fs, const char *path, uint32_t mode)
+{
+    int err;
+    struct ram_node *n = walk(ramfs_of(fs), path, NULL, NULL, &err);
+    if (n == NULL)
+        return err;
+    n->mode = mode;
+    return 0;
+}
+
+static int ramfs_chown(struct filesystem *fs, const char *path, uint32_t uid, uint32_t gid)
+{
+    int err;
+    struct ram_node *n = walk(ramfs_of(fs), path, NULL, NULL, &err);
+    if (n == NULL)
+        return err;
+    n->uid = uid;
+    n->gid = gid;
+    return 0;
+}
+
 static const struct fs_ops ramfs_ops = {
     .open = ramfs_open, .close = ramfs_close, .read = ramfs_read, .write = ramfs_write,
     .truncate = ramfs_truncate, .readdir = ramfs_readdir, .fstat = ramfs_fstat,
     .stat = ramfs_stat, .mkdir = ramfs_mkdir, .unlink = ramfs_unlink,
     .rmdir = ramfs_rmdir, .rename = ramfs_rename, .sync = ramfs_sync,
     .statfs = ramfs_statfs, .unmount = ramfs_unmount,
+    .chmod = ramfs_chmod, .chown = ramfs_chown,
 };
 
-struct filesystem *ramfs_create(void)
+struct filesystem *ramfs_create(uint32_t uid, uint32_t gid, uint32_t mode)
 {
     struct filesystem *fs = kzalloc(sizeof *fs);
     struct ramfs *r = kzalloc(sizeof *r);
@@ -442,6 +485,9 @@ struct filesystem *ramfs_create(void)
         kfree(root);
         return NULL;
     }
+    root->uid = uid;
+    root->gid = gid;
+    root->mode = mode & FILE_MODE_BITS;
     r->root = root;
     vfs_filesystem_init(fs, &ramfs_ops, "ramfs", r);
     return fs;

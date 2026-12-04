@@ -26,5 +26,7 @@ FILE_SYSCALL(sys_fs_sync);
 FILE_SYSCALL(sys_fs_info);
 FILE_SYSCALL(sys_chdir);
 FILE_SYSCALL(sys_getcwd);
+FILE_SYSCALL(sys_chmod);
+FILE_SYSCALL(sys_chown);
 
 #endif

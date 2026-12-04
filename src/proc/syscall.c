@@ -371,6 +371,42 @@ static int64_t sys_process_end(uint64_t pid, uint64_t a2, uint64_t a3, uint64_t 
     return process_end(self(), (int64_t)pid);
 }
 
+/* ------------------------------------------------------------- accounts -- */
+
+/* SYS_IDENTITY: who this program runs as (proc/cred.h). */
+static int64_t sys_identity(uint64_t out, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    struct cred cred = process_cred(self());
+    struct account_entry e;
+    if (!account_by_uid(cred.uid, &e)) {
+        /* (Every process runs as a known account; just in case.) */
+        memset(&e, 0, sizeof e);
+        e.uid = cred.uid;
+    }
+    e.gid = cred.gid;
+    return copy_to_user((void *)out, &e, sizeof e) < 0 ? -EFAULT : 0;
+}
+
+/* SYS_ACCOUNT_LIST: every account - anyone may look, as in /etc/passwd. */
+static int64_t sys_account_list(uint64_t out, uint64_t max, uint64_t a3, uint64_t a4,
+                                uint64_t a5)
+{
+    (void)a3; (void)a4; (void)a5;
+    if (max > ACCOUNT_LIST_MAX)
+        max = ACCOUNT_LIST_MAX;
+    if (!user_range_ok(out, max * sizeof(struct account_entry)))
+        return -EFAULT;
+    size_t n = 0;
+    struct account_entry e;
+    while (n < max && account_at(n, &e)) {
+        if (copy_to_user((struct account_entry *)out + n, &e, sizeof e) < 0)
+            return -EFAULT;
+        n++;
+    }
+    return (int64_t)n;
+}
+
 /* --------------------------------------------------------------- memory -- */
 
 static int64_t sys_memory_map(uint64_t bytes, uint64_t a2, uint64_t a3,
@@ -633,6 +669,10 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_PROCESS_LIST]    = sys_process_list,
     [SYS_CPU_STATS]       = sys_cpu_stats,
     [SYS_PROCESS_END]     = sys_process_end,
+    [SYS_CHMOD]           = sys_chmod,
+    [SYS_CHOWN]           = sys_chown,
+    [SYS_IDENTITY]        = sys_identity,
+    [SYS_ACCOUNT_LIST]    = sys_account_list,
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

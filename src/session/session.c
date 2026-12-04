@@ -82,7 +82,11 @@ enum session_end session_run(const char *const *argv, size_t argc, const char *c
         struct process *p;
         /* SPAWN_FOREGROUND: it owns the screen and input from its first
          * instruction - nothing can slip in between (session.h). */
-        int err = process_spawn_flags(argv[0], argv, argc, NULL, cwd, SPAWN_FOREGROUND, &p);
+        /* The desktop is the user's (proc/cred.h), whoever asks for it -
+         * even a shell that `su`-ed to root. */
+        struct cred user = CRED_USER;
+        int err = process_spawn_as(argv[0], argv, argc, NULL, cwd, SPAWN_FOREGROUND, &user,
+                                   &p);
         if (err < 0) {
             klog_fail("Session: can't start %s: %s", argv[0], error_name(err));
             return SESSION_CANT_START;
@@ -155,6 +159,10 @@ static const char *console_reason(void)
 
 void session_start(void)
 {
+    /* From here on this thread is the person at the computer: the
+     * desktop and the console shell act as `user` (shell/users.c has su
+     * and sudo). Everything before - the boot - ran as root. */
+    cred_set_current(CRED_USER);
     const char *reason = console_reason();
     if (reason == NULL) {
         klog_info("Session: starting the desktop");

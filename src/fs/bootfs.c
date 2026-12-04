@@ -22,6 +22,7 @@
  * be resumed anywhere, as readdir requires.
  */
 #include "fs/vfs.h"
+#include "proc/cred.h"
 #include "proc/programs.h"
 #include "boot/boot_info.h"
 #include "mm/kheap.h"
@@ -173,17 +174,29 @@ static int bootfs_truncate(struct vfs_file *file, uint64_t size)
     return -EROFS;
 }
 
+/*
+ * Permissions: everything belongs to root and can't be changed (the boot
+ * image is read-only). Programs (/bin) are r-x for everybody, other files
+ * (/res) r--, folders r-x.
+ */
+#define MODE_PROGRAM 0555u
+#define MODE_FILE    0444u
+#define MODE_DIR     0555u
+
 static void file_info_of(size_t index, struct file_info *out)
 {
     size_t size;
     boot_module_data(index, &size);
+    bool program = strcmp(boot_module_folder(index), BOOT_FOLDER_PROGRAMS) == 0;
     *out = (struct file_info){ .type = FILE_TYPE_FILE, .attributes = FILE_ATTR_READ_ONLY,
-                               .size = size };
+                               .size = size, .mode = program ? MODE_PROGRAM : MODE_FILE,
+                               .uid = UID_ROOT, .gid = GID_ROOT };
 }
 
 static void dir_info(struct file_info *out)
 {
-    *out = (struct file_info){ .type = FILE_TYPE_DIR, .attributes = FILE_ATTR_READ_ONLY };
+    *out = (struct file_info){ .type = FILE_TYPE_DIR, .attributes = FILE_ATTR_READ_ONLY,
+                               .mode = MODE_DIR, .uid = UID_ROOT, .gid = GID_ROOT };
 }
 
 /* The name of the folder directly below `dir` that `folder` is in:
@@ -234,6 +247,7 @@ static int bootfs_readdir(struct vfs_file *file, uint64_t *cookie, struct file_e
         strlcpy(out->name, name, sizeof out->name);
         out->type = FILE_TYPE_DIR;
         out->attributes = FILE_ATTR_READ_ONLY;
+        out->mode = MODE_DIR;                   /* uid, gid: root (0) */
         (*cookie)++;
         return 1;
     }
@@ -249,6 +263,9 @@ static int bootfs_readdir(struct vfs_file *file, uint64_t *cookie, struct file_e
         out->type = info.type;
         out->attributes = info.attributes;
         out->size = info.size;
+        out->mode = info.mode;
+        out->uid = info.uid;
+        out->gid = info.gid;
         (*cookie)++;
         return 1;
     }

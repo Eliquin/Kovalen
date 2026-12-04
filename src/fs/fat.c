@@ -29,6 +29,7 @@
  *             handles that have it open)
  */
 #include "fs/fat.h"
+#include "proc/cred.h"
 #include "block/block.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -174,6 +175,10 @@ struct fat_node {
 struct fat_volume {
     struct block_device *dev;
     bool     read_only;
+    /* FAT has no owners: every file belongs to the volume's owner (like
+     * Linux's vfat uid=/gid= mount options) - the person at the computer,
+     * so they can use their disk; see fill_info for the modes. */
+    uint32_t owner_uid, owner_gid;
 
     /* Where the last single-slot access (slot_read/slot_write) found its
      * directory's cluster: creating, renaming or deleting an entry touches
@@ -1637,10 +1642,26 @@ static uint32_t file_attributes(const struct fat_dirent *d)
            ((d->attr & ATTR_SYSTEM) ? FILE_ATTR_SYSTEM : 0);
 }
 
-static void fill_info(const struct fat_dirent *d, bool is_root, struct file_info *out)
+/*
+ * Permissions on FAT (abi/file.h): FAT stores no owner and no mode, only a
+ * READ-ONLY attribute (which Windows shows and obeys too). So, like Linux's
+ * vfat with its default umask 022, everything is rwxr-xr-x (programs on
+ * the disk can be run) and belongs to the volume's owner; a read-only
+ * file or folder has no w bits at all. chmod sets or clears that
+ * attribute from the w bits (fat_chmod).
+ */
+#define FAT_MODE        0755u
+
+static void fill_info(const struct fat_volume *v, const struct fat_dirent *d, bool is_root,
+                      struct file_info *out)
 {
     bool dir = is_root || (d->attr & ATTR_DIRECTORY);
     out->type = dir ? FILE_TYPE_DIR : FILE_TYPE_FILE;
+    out->mode = (!is_root && (d->attr & ATTR_READ_ONLY)) ? FAT_MODE & ~FILE_MODE_ALL_W
+                                                        : FAT_MODE;
+    out->uid = v->owner_uid;
+    out->gid = v->owner_gid;
+    out->reserved = 0;
     out->attributes = is_root ? 0 : file_attributes(d);
     out->size = dir ? 0 : d->size;
     out->modified = is_root ? 0 : fat_to_unix(d->modified_date, d->modified_time);
@@ -1674,7 +1695,7 @@ static int fat_open(struct filesystem *fs, const char *path, unsigned flags,
     }
     bool is_dir = is_root || (e.de.attr & ATTR_DIRECTORY);
     if (!is_dir && (flags & FILE_WRITE) && (e.de.attr & ATTR_READ_ONLY))
-        return -EPERM;
+        return -EACCES;                 /* even for root, as on Windows */
 
     struct fat_node *n = node_get(v, is_root ? NULL : &e);
     if (n == NULL)
@@ -1751,11 +1772,15 @@ static int fat_readdir(struct vfs_file *file, uint64_t *cookie, struct file_entr
     if (r <= 0)
         return r;
     struct file_info info;
-    fill_info(&e.de, false, &info);
+    fill_info(v, &e.de, false, &info);
     out->type = info.type;
     out->attributes = info.attributes;
     out->size = info.size;
     out->modified = info.modified;
+    out->mode = info.mode;
+    out->uid = info.uid;
+    out->gid = info.gid;
+    out->reserved = 0;
     *cookie = (uint64_t)e.slot + 1;
     return 1;
 }
@@ -1763,7 +1788,7 @@ static int fat_readdir(struct vfs_file *file, uint64_t *cookie, struct file_entr
 static int fat_fstat(struct vfs_file *file, struct file_info *out)
 {
     struct fat_node *n = file->node;
-    fill_info(&n->de, n->slot == NO_SLOT, out);
+    fill_info(volume_of(file->fs), &n->de, n->slot == NO_SLOT, out);
     return 0;
 }
 
@@ -1773,7 +1798,35 @@ static int fat_stat(struct filesystem *fs, const char *path, struct file_info *o
     bool is_root;
     int err = walk(volume_of(fs), path, strlen(path), &e, &is_root);
     if (err == 0)
-        fill_info(&e.de, is_root, out);
+        fill_info(volume_of(fs), &e.de, is_root, out);
+    return err;
+}
+
+/* chmod: FAT keeps only "read-only" - set when the mode has no w bit at
+ * all, cleared otherwise. The other bits can't be stored (see FAT_MODE);
+ * stat shows what was kept. The root folder has no attributes. */
+static int fat_chmod(struct filesystem *fs, const char *path, uint32_t mode)
+{
+    struct fat_volume *v = volume_of(fs);
+    struct fat_entry e;
+    bool is_root;
+    int err = walk(v, path, strlen(path), &e, &is_root);
+    if (err < 0)
+        return err;
+    if (is_root)
+        return (mode & FILE_MODE_ALL_W) ? 0 : -ENOSYS;
+    uint8_t attr = (mode & FILE_MODE_ALL_W) ? (uint8_t)(e.de.attr & ~ATTR_READ_ONLY)
+                                            : (uint8_t)(e.de.attr | ATTR_READ_ONLY);
+    if (attr == e.de.attr)
+        return 0;
+    /* Through the node: if the file is open, its node holds the copy of
+     * the entry that is written back later - it must have the change. */
+    struct fat_node *n = node_get(v, &e);
+    if (n == NULL)
+        return -ENOMEM;
+    n->de.attr = (uint8_t)((n->de.attr & ~ATTR_READ_ONLY) | (attr & ATTR_READ_ONLY));
+    err = node_store(v, n);
+    node_put(n);
     return err;
 }
 
@@ -1835,7 +1888,7 @@ static int remove_entry(struct filesystem *fs, const char *path, bool want_dir)
     if (entry_is_open(v, &e))
         return -EBUSY;
     if (e.de.attr & ATTR_READ_ONLY)
-        return -EPERM;
+        return -EACCES;                 /* Windows refuses too */
     uint32_t first = entry_cluster(&e.de);
     if (is_dir) {
         if (!valid_cluster(v, first))
@@ -2023,6 +2076,7 @@ static const struct fs_ops fat_ops = {
     .truncate = fat_truncate, .readdir = fat_readdir, .fstat = fat_fstat,
     .stat = fat_stat, .mkdir = fat_mkdir, .unlink = fat_unlink, .rmdir = fat_rmdir,
     .rename = fat_rename, .sync = fat_sync, .statfs = fat_statfs, .unmount = fat_unmount,
+    .chmod = fat_chmod,                 /* no chown: FAT has no owners (-ENOSYS) */
 };
 
 bool fat_is_fat(const struct filesystem *fs)
@@ -2147,6 +2201,8 @@ int fat_mount(struct block_device *dev, struct filesystem **out)
     }
     v->dev = dev;
     v->read_only = dev->read_only;
+    v->owner_uid = UID_USER;
+    v->owner_gid = GID_USERS;
     list_init(&v->nodes);
     v->free_count = FREE_UNKNOWN;
     v->next_free = 2;

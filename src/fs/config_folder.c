@@ -14,6 +14,7 @@
  */
 #include "fs/config_folder.h"
 #include "fs/vfs.h"
+#include "proc/cred.h"
 #include "sync/mutex.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -95,10 +96,19 @@ static size_t hold_files(const char *from, struct held_file **list_out)
 }
 
 /* Write held files into folder `to`. Existing files are kept unless
- * `overwrite`. Returns how many were written. */
+ * `overwrite`. Returns how many were written.
+ *
+ * The settings are the USER's: the files are made as `user`, whoever
+ * moves them (usually root's disk thread, at a mount or unmount) - or the
+ * desktop could read its settings in the RAM /config but not save them.
+ * On a FAT disk owners don't exist and this changes nothing. A program's
+ * thread can't switch credentials; one that gets here (a user's umount)
+ * already acts as the user. */
 static size_t place_files(const struct held_file *list, const char *to, bool overwrite)
 {
     size_t written = 0;
+    bool switched = cred_can_switch();
+    struct cred old = switched ? cred_set_current(CRED_USER) : CRED_ROOT;
     for (const struct held_file *h = list; h != NULL; h = h->next) {
         char path[FILE_PATH_MAX];
         if ((size_t)ksnprintf(path, sizeof path, "%s/%s", to, h->name) >= sizeof path)
@@ -123,6 +133,8 @@ static size_t place_files(const struct held_file *list, const char *to, bool ove
         }
         written++;
     }
+    if (switched)
+        cred_set_current(old);
     return written;
 }
 
@@ -160,7 +172,8 @@ static int ensure_dir(const char *path)
 /* Mount a fresh RAM filesystem at /config (lock held, nothing there). */
 static int mount_ram(void)
 {
-    struct filesystem *fs = ramfs_create();
+    /* The user's settings: the folder belongs to them (proc/cred.h). */
+    struct filesystem *fs = ramfs_create(UID_USER, GID_USERS, 0755);
     if (fs == NULL)
         return -ENOMEM;
     int err = vfs_mount(CONFIG_PATH, fs);

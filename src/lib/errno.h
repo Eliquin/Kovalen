@@ -23,6 +23,7 @@ static inline const char *error_name(int err)
     switch (err < 0 ? -err : err) {
     case 0:      return "success";
     case EPERM:  return "not allowed";
+    case EACCES: return "permission denied";
     case ESRCH:  return "no such process";
     case EINTR:  return "interrupted";
     case E2BIG:  return "argument list too long";

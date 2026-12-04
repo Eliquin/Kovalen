@@ -50,6 +50,7 @@
 #include "proc/object.h"
 #include "abi/syscall.h"
 #include "abi/file.h"
+#include "proc/cred.h"
 
 struct interrupt_frame;
 struct thread;
@@ -131,6 +132,8 @@ struct process {
     struct list_node   children;
     uint32_t           child_count;     /* entries in `children`            */
     bool               system_program;  /* loaded from /bin (boot image)    */
+    /* Who it runs as (proc/cred.h): set at spawn, never changed. */
+    struct cred        cred;
     struct list_node   sibling_node;
     struct list_node   all_node;
     enum process_state state;
@@ -177,6 +180,14 @@ int  process_spawn_in(const char *program, const char *const *argv, size_t argc,
 int  process_spawn_flags(const char *program, const char *const *argv, size_t argc,
                          struct process *parent, const char *cwd, unsigned flags,
                          struct process **out);
+/* The same, running as `cred` instead of as the caller (cred_current():
+ * a program's children run as it does). The program file must be one the
+ * new process may run: r and x for `cred` (else -EACCES). */
+int  process_spawn_as(const char *program, const char *const *argv, size_t argc,
+                      struct process *parent, const char *cwd, unsigned flags,
+                      const struct cred *cred, struct process **out);
+/* Who `p` runs as. */
+struct cred process_cred(const struct process *p);
 
 /* Wait for `p` to finish, until `deadline` (in timer ticks; WAIT_FOREVER:
  * no limit; timer_ticks(): just check), interruptibly if asked.
@@ -201,14 +212,16 @@ int  process_kill(struct process *p);
  *     (unknown, or already finished)                           -ESRCH
  *   - it is still being started (no thread yet): try again    -EAGAIN
  *   - the caller's own children: always allowed (as SYS_KILL)
+ *   - another user's program: only if the caller runs as root
+ *     (a program of `user` can't end root's)                   -EPERM
  *   - any other program: only if the caller is in the
  *     FOREGROUND, i.e. it is what the person at the keyboard
  *     is using (the desktop and the programs it started, or
  *     the program the console runs). A program running unseen
  *     in the background can't end other people's work.          -EPERM
  *
- * LearnOS has one user and every program is that user's, so these rules
- * are about mistakes, not about security between users. Every process is
+ * The user rule is security (proc/cred.h); the foreground rule is about
+ * mistakes. Every process is
  * a user program (kernel threads are not processes), so the kernel itself
  * can't be ended this way. Ending the desktop is allowed: the session
  * starts it again (session/session.c), the same as after a crash.
@@ -289,6 +302,7 @@ struct process_info {
     int                exit_code;
     size_t             memory_pages;
     int                handles;
+    uint32_t           uid;                 /* the account it runs as */
 };
 /* For crash reports: "'desktop' (process 3)" if the current thread runs a
  * program (true), else false. Safe to call with damaged structures. */

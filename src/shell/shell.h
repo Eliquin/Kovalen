@@ -4,4 +4,7 @@
 
 __attribute__((noreturn)) void shell_run(void);
 
+/* Run one command line, as if typed (sudo uses it). `line` is changed. */
+void shell_execute(char *line);
+
 #endif

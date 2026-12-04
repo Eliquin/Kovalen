@@ -23,6 +23,7 @@
 #define ECHILD   10     /* no such child process                            */
 #define EAGAIN   11     /* not available right now, try again later         */
 #define ENOMEM   12     /* out of memory                                    */
+#define EACCES   13     /* permission denied (the file's mode forbids it)    */
 #define EFAULT   14     /* bad address (memory that isn't accessible)       */
 #define EBUSY    16     /* resource is in use                               */
 #define EEXIST   17     /* already exists                                   */

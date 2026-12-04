@@ -9,6 +9,7 @@
  * freed under its feet.
  */
 #include "fs/vfs.h"
+#include "proc/cred.h"
 #include "sched/thread.h"
 #include "proc/programs.h"
 #include "mm/kheap.h"
@@ -215,6 +216,80 @@ static int lookup(const char *path, char *normal, struct filesystem **fs,
 static bool writes(unsigned flags)
 {
     return flags & (FILE_WRITE | FILE_CREATE | FILE_TRUNCATE | FILE_APPEND);
+}
+
+/* ------------------------------------------------------------ permissions -- */
+
+/*
+ * The permission checks (abi/file.h has the rules, proc/cred.h the
+ * accounts). They run with the filesystem's lock held, right before the
+ * operation they guard, so nothing can change in between. They ask the
+ * driver for the file's mode with its stat operation; for root they are
+ * skipped altogether (root may do all of it), so the kernel's own work
+ * costs nothing extra.
+ */
+
+/* The directory that holds `relative` ("a/b" -> "a", "b" -> ""). */
+static void parent_of(const char *relative, char *out)
+{
+    const char *slash = strrchr(relative, '/');
+    size_t n = slash != NULL ? (size_t)(slash - relative) : 0;
+    memcpy(out, relative, n);
+    out[n] = '\0';
+}
+
+/* Lock held. May `c` do `want` to relative (which must exist)? */
+static int check_path(struct filesystem *fs, const char *relative, const struct cred *c,
+                      unsigned want)
+{
+    struct file_info info;
+    int err = fs->ops->stat(fs, relative, &info);
+    return err < 0 ? err : cred_check(c, &info, want);
+}
+
+/* Lock held. May `c` add an entry to the directory holding `relative`? */
+static int check_create(struct filesystem *fs, const char *relative, const struct cred *c)
+{
+    char parent[FILE_PATH_MAX];
+    parent_of(relative, parent);
+    return check_path(fs, parent, c, ACCESS_WRITE);
+}
+
+/* Lock held. May `c` delete or rename `relative`: w on its directory,
+ * and the sticky rule. */
+static int check_remove(struct filesystem *fs, const char *relative, const struct cred *c)
+{
+    char parent[FILE_PATH_MAX];
+    parent_of(relative, parent);
+    struct file_info dir, entry;
+    int err = fs->ops->stat(fs, parent, &dir);
+    if (err == 0)
+        err = cred_check(c, &dir, ACCESS_WRITE);
+    if (err == 0)
+        err = fs->ops->stat(fs, relative, &entry);
+    if (err == 0)
+        err = cred_check_sticky(c, &dir, &entry);
+    return err;
+}
+
+/* Lock held. The checks of vfs_open: r and/or w on an existing file (or
+ * r on a directory to list it), w on the directory to create one. A
+ * missing file without FILE_CREATE, and other errors, are left to the
+ * driver to report as it always did. */
+static int check_open(struct filesystem *fs, const char *relative, unsigned flags,
+                      const struct cred *c)
+{
+    struct file_info info;
+    int err = fs->ops->stat(fs, relative, &info);
+    if (err == -ENOENT)
+        return (flags & FILE_CREATE) ? check_create(fs, relative, c) : 0;
+    if (err < 0)
+        return 0;
+    if ((flags & FILE_CREATE) && (flags & FILE_EXCLUSIVE))
+        return 0;                       /* the driver says -EEXIST */
+    unsigned want = ((flags & FILE_READ) ? ACCESS_READ : 0) |
+                    ((flags & (FILE_WRITE | FILE_TRUNCATE | FILE_APPEND)) ? ACCESS_WRITE : 0);
+    return want ? cred_check(c, &info, want) : 0;
 }
 
 /* ------------------------------------------------------------ mounting -- */
@@ -504,6 +579,7 @@ static void file_destroy(struct kobject *object)
     fs->open_files--;
     mutex_unlock(&fs->lock);
     release(fs);
+    kfree(file->dir_path);
     kfree(file);
 }
 
@@ -547,8 +623,11 @@ int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
     file->flags = flags;
     mutex_init(&file->lock, "open file");
 
+    struct cred cred = cred_current();
     mutex_lock(&fs->lock);
-    err = fs->ops->open(fs, relative, flags, file);
+    err = cred_is_root(&cred) ? 0 : check_open(fs, relative, flags, &cred);
+    if (err == 0)
+        err = fs->ops->open(fs, relative, flags, file);
     if (err == 0) {
         fs->open_files++;
         bool is_dir = file->type == FILE_TYPE_DIR;
@@ -566,6 +645,14 @@ int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
         kfree(file);
         release(fs);
         return err;
+    }
+    if (file->type == FILE_TYPE_DIR) {
+        /* For vfs_readdir's mount points. Without the memory the listing
+         * just shows the bare folder under a mount - not worth failing. */
+        size_t n = strlen(normal) + 1;
+        file->dir_path = kmalloc(n);
+        if (file->dir_path != NULL)
+            memcpy(file->dir_path, normal, n);
     }
     *out = file;            /* the user reference now belongs to the file */
     return 0;
@@ -671,6 +758,34 @@ int vfs_truncate(struct vfs_file *file, uint64_t size)
     return err;
 }
 
+/*
+ * A directory entry that is a mount point (/tmp, /disk, /config) is shown
+ * as what is mounted there - the owner and mode of THAT file system's
+ * root, as `stat` gives - not the empty folder underneath, which nobody
+ * can reach. (Unix does the same.) Called with no locks held: the stat
+ * takes the mounted file system's lock, which must never be taken while
+ * holding the parent's.
+ */
+static void show_mounted(const char *dir, struct file_entry *e)
+{
+    char path[FILE_PATH_MAX];
+    if ((size_t)ksnprintf(path, sizeof path, "%s/%s", strcmp(dir, "/") == 0 ? "" : dir,
+                          e->name) >= sizeof path)
+        return;
+    mutex_lock(&mount_lock);
+    bool mounted = false;
+    for (size_t i = 0; i < mount_count && !mounted; i++)
+        mounted = strcmp(mounts[i].path, path) == 0;
+    mutex_unlock(&mount_lock);
+    struct file_info info;
+    if (mounted && vfs_stat(path, &info) == 0) {
+        e->type = info.type;
+        e->mode = info.mode;
+        e->uid = info.uid;
+        e->gid = info.gid;
+    }
+}
+
 int vfs_readdir(struct vfs_file *file, struct file_entry *out)
 {
     if (file->type != FILE_TYPE_DIR)
@@ -680,6 +795,8 @@ int vfs_readdir(struct vfs_file *file, struct file_entry *out)
     int result = file->fs->ops->readdir(file, &file->position, out);
     mutex_unlock(&file->fs->lock);
     mutex_unlock(&file->lock);
+    if (result == 1 && file->dir_path != NULL)
+        show_mounted(file->dir_path, out);
     return result;
 }
 
@@ -719,21 +836,73 @@ int vfs_stat(const char *path, struct file_info *out)
     return NAME_OP(path, false, fs->ops->stat(fs, relative, out));
 }
 
+/* The caller's credentials, for the checks in NAME_OP calls. */
+#define CALLER_MAY(check) (cred_is_root(&cred) ? 0 : (check))
+
 int vfs_mkdir(const char *path)
 {
-    return NAME_OP(path, true, *relative == '\0' ? -EEXIST : fs->ops->mkdir(fs, relative));
+    struct cred cred = cred_current();
+    int err;
+    return NAME_OP(path, true,
+                   *relative == '\0'                                      ? -EEXIST
+                   : (err = CALLER_MAY(check_create(fs, relative, &cred))) < 0 ? err
+                   : fs->ops->mkdir(fs, relative));
 }
 
 int vfs_unlink(const char *path)
 {
-    return NAME_OP(path, true, *relative == '\0' ? -EISDIR : fs->ops->unlink(fs, relative));
+    struct cred cred = cred_current();
+    int err;
+    return NAME_OP(path, true,
+                   *relative == '\0'                                      ? -EISDIR
+                   : (err = CALLER_MAY(check_remove(fs, relative, &cred))) < 0 ? err
+                   : fs->ops->unlink(fs, relative));
 }
 
 int vfs_rmdir(const char *path)
 {
     /* A mount point (or a filesystem's root) can't be removed. */
-    return NAME_OP(path, true, *relative == '\0' || holds_bind_root(fs, relative)
-                                   ? -EBUSY : fs->ops->rmdir(fs, relative));
+    struct cred cred = cred_current();
+    int err;
+    return NAME_OP(path, true,
+                   *relative == '\0' || holds_bind_root(fs, relative)      ? -EBUSY
+                   : (err = CALLER_MAY(check_remove(fs, relative, &cred))) < 0 ? err
+                   : fs->ops->rmdir(fs, relative));
+}
+
+/* Lock held: chmod's checks and the driver call. */
+static int chmod_locked(struct filesystem *fs, const char *relative, uint32_t mode,
+                        const struct cred *c)
+{
+    struct file_info info;
+    int err = fs->ops->stat(fs, relative, &info);
+    if (err < 0)
+        return err;
+    if (!cred_is_root(c) && c->uid != info.uid)
+        return -EPERM;                  /* only the owner (or root) */
+    if (fs->ops->chmod == NULL)
+        return -ENOSYS;
+    return fs->ops->chmod(fs, relative, mode);
+}
+
+int vfs_chmod(const char *path, uint32_t mode)
+{
+    if (mode & ~FILE_MODE_BITS)
+        return -EINVAL;
+    struct cred cred = cred_current();
+    return NAME_OP(path, true, chmod_locked(fs, relative, mode, &cred));
+}
+
+int vfs_chown(const char *path, uint32_t uid, uint32_t gid)
+{
+    struct cred cred = cred_current();
+    if (!cred_is_root(&cred))
+        return -EPERM;                  /* giving files away: root only */
+    struct account_entry account;
+    if (!account_by_uid(uid, &account) || !account_group_exists(gid))
+        return -EINVAL;
+    return NAME_OP(path, true, fs->ops->chown == NULL ? -ENOSYS
+                                                       : fs->ops->chown(fs, relative, uid, gid));
 }
 
 int vfs_statfs(const char *path, struct fs_info *out)
@@ -774,8 +943,15 @@ int vfs_rename(const char *from, const char *to)
     else if (*rel_a == '\0' || *rel_b == '\0' || holds_bind_root(fa, rel_a))
         err = -EBUSY;
     else {
+        struct cred cred = cred_current();
         mutex_lock(&fa->lock);
-        err = fa->ops->rename(fa, rel_a, rel_b);
+        if (!cred_is_root(&cred)) {
+            err = check_remove(fa, rel_a, &cred);           /* taken from here */
+            if (err == 0)
+                err = check_create(fa, rel_b, &cred);       /* put there       */
+        }
+        if (err == 0)
+            err = fa->ops->rename(fa, rel_a, rel_b);
         mutex_unlock(&fa->lock);
     }
     release(fb);
@@ -878,8 +1054,10 @@ int vfs_read_whole(const char *path, size_t max_size, void **data_out, size_t *s
 
 void vfs_init(void)
 {
-    struct filesystem *root = ramfs_create();
-    struct filesystem *tmp = ramfs_create();
+    /* "/" belongs to root (0755); /tmp is for everybody, sticky (1777):
+     * anyone may make files there, only their owner delete them. */
+    struct filesystem *root = ramfs_create(UID_ROOT, GID_ROOT, 0755);
+    struct filesystem *tmp = ramfs_create(UID_ROOT, GID_ROOT, 01777);
     struct filesystem *bin = bootfs_create(BOOT_FOLDER_PROGRAMS);
     struct filesystem *res = bootfs_create(BOOT_FOLDER_RESOURCES);
     if (root == NULL || tmp == NULL || bin == NULL || res == NULL)

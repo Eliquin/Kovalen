@@ -30,7 +30,9 @@
 #include "shell/files.h"
 #include "shell/input_cmds.h"
 #include "shell/common.h"
+#include "shell/users.h"
 #include "proc/process.h"
+#include "proc/cred.h"
 #include "mm/mem_stats.h"
 
 
@@ -109,7 +111,8 @@ static void cmd_ps(const char *args)
         return;
     count = process_snapshot(procs, MAX_SHOWN);
     if (count > 0) {
-        kprintf("\n PID  PARENT  %-16s %-8s %10s  %s\n", "PROGRAM", "STATE", "MEMORY", "HANDLES");
+        kprintf("\n PID  PARENT  %-6s %-16s %-8s %10s  %s\n", "USER", "PROGRAM", "STATE",
+                "MEMORY", "HANDLES");
         for (size_t i = 0; i < count; i++) {
             const struct process_info *p = &procs[i];
             char parent[16];
@@ -117,7 +120,9 @@ static void cmd_ps(const char *args)
                 strlcpy(parent, "shell", sizeof parent);
             else
                 ksnprintf(parent, sizeof parent, "%ld", p->parent_pid);
-            kprintf("%4ld  %6s  %-16s %-8s %7lu KiB  %d\n", p->pid, parent, p->name,
+            char user[16];
+            kprintf("%4ld  %6s  %-6s %-16s %-8s %7lu KiB  %d\n", p->pid, parent,
+                    account_user_name(p->uid, user, sizeof user), p->name,
                     p->state == PROCESS_ALIVE ? "running" : "finished",
                     p->memory_pages * 4, p->handles);
         }
@@ -332,49 +337,61 @@ struct command {
     const char *name;
     void (*function)(const char *args);
     const char *description;
+    /* Only root may run it: it reaches past the file permissions (raw
+     * disks, the kernel itself). As `user` the shell says so and points at
+     * sudo, instead of failing half-way with a puzzling error. */
+    bool root_only;
 };
+#define ROOT true                   /* the table's last column */
 
 static const struct command commands[] = {
-    { "help",     cmd_help,     "show this list" },
-    { "clear",    cmd_clear,    "clear the screen" },
-    { "echo",     cmd_echo,     "print text: 'echo hi', or into a file: 'echo hi > a.txt' (>> adds)" },
-    { "info",     cmd_info,     "show system information" },
-    { "log",      cmd_log,      "the kernel's messages since boot; 'log problems': only warnings" },
-    { "mem",      cmd_mem,      "memory use ('mem map': the memory map, 'mem check': check the allocators)" },
-    { "uptime",   cmd_uptime,   "time since boot" },
-    { "date",     cmd_date,     "show the current date and time" },
-    { "ps",       cmd_ps,       "list the running threads and programs" },
-    { "cpus",     cmd_cpus,     "list the processors: what each runs, how busy it is" },
-    { "programs", cmd_programs, "list the programs you can run" },
-    { "run",      cmd_run,      "run a program: 'run hello', 'run spin &' (Ctrl+C stops it)" },
-    { "config",   cmd_config,   "settings: 'config list', 'config show desktop', 'config help'" },
-    { "desktop",  cmd_desktop,  "start the graphical desktop (restarted if it crashes)" },
-    { "jobs",     cmd_jobs,     "list programs running in the background" },
-    { "kill",     cmd_kill,     "stop a program by its process id, e.g. 'kill 3'" },
-    { "sleep",    cmd_sleep,    "sleep for some seconds, e.g. 'sleep 5'" },
-    { "pwd",      cmd_pwd,      "show the current directory" },
-    { "cd",       cmd_cd,       "change directory: 'cd /disk', 'cd ..'" },
-    { "ls",       cmd_ls,       "list a directory: 'ls', 'ls /disk'" },
-    { "cat",      cmd_cat,      "show a file: 'cat notes.txt'" },
-    { "touch",    cmd_touch,    "create an empty file" },
-    { "cp",       cmd_cp,       "copy a file: 'cp a.txt b.txt', 'cp a.txt /tmp'" },
-    { "mv",       cmd_mv,       "move or rename: 'mv a.txt docs/'" },
-    { "rm",       cmd_rm,       "delete files: 'rm a.txt'; 'rm -r dir' deletes a directory tree" },
-    { "mkdir",    cmd_mkdir,    "make a directory" },
-    { "rmdir",    cmd_rmdir,    "remove an empty directory" },
-    { "df",       cmd_df,       "show mounted volumes and free space" },
-    { "sync",     cmd_sync,     "write all cached data to the disks now" },
-    { "disks",    cmd_disks,    "list disks and partitions" },
-    { "lspci",    cmd_lspci,    "list PCI devices" },
-    { "mount",    cmd_mount,    "mount a FAT32 volume: 'mount sata1p1 [/data]'" },
-    { "umount",   cmd_umount,   "unmount a volume: 'umount /disk'" },
-    { "format",   cmd_format,   "erase a disk and make it FAT32: 'format sata1 [LABEL]'" },
-    { "fsck",     cmd_fsck,     "check a FAT32 volume: 'fsck [/disk] [repair]'" },
-    { "keymap",   cmd_keymap,   "keyboard layout: 'keymap' lists them, 'keymap de' switches" },
-    { "input",    cmd_input,    "show the keyboard and mouse: devices, pointer, locks" },
-    { "crash",    cmd_crash,    "crash on purpose: divide|pagefault|stack|overflow|mutex|assert" },
-    { "reboot",   cmd_reboot,   "save everything and restart the computer" },
-    { "shutdown", cmd_shutdown, "save everything and switch the computer off" },
+    { "help",     cmd_help,     "show this list", false },
+    { "clear",    cmd_clear,    "clear the screen", false },
+    { "echo",     cmd_echo,     "print text: 'echo hi', or into a file: 'echo hi > a.txt' (>> adds)", false },
+    { "info",     cmd_info,     "show system information", false },
+    { "log",      cmd_log,      "the kernel's messages since boot; 'log problems': only warnings", false },
+    { "mem",      cmd_mem,      "memory use ('mem map': the memory map, 'mem check': check the allocators)", false },
+    { "uptime",   cmd_uptime,   "time since boot", false },
+    { "date",     cmd_date,     "show the current date and time", false },
+    { "ps",       cmd_ps,       "list the running threads and programs", false },
+    { "cpus",     cmd_cpus,     "list the processors: what each runs, how busy it is", false },
+    { "programs", cmd_programs, "list the programs you can run", false },
+    { "run",      cmd_run,      "run a program: 'run hello', 'run spin &' (Ctrl+C stops it)", false },
+    { "config",   cmd_config,   "settings: 'config list', 'config show desktop', 'config help'", false },
+    { "desktop",  cmd_desktop,  "start the graphical desktop (restarted if it crashes)", false },
+    { "jobs",     cmd_jobs,     "list programs running in the background", false },
+    { "whoami",   cmd_whoami,   "show which account the shell acts as", false },
+    { "id",       cmd_id,       "the account's numbers: 'id', 'id root'", false },
+    { "su",       cmd_su,       "act as another account: 'su' (root), 'su user'; 'exit' goes back", false },
+    { "exit",     cmd_exit,     "go back to the account you had before 'su'", false },
+    { "sudo",     cmd_sudo,     "run one command as root: 'sudo format sata1'", false },
+    { "chmod",    cmd_chmod,    "change permissions: 'chmod 644 a.txt', 'chmod u+x', 'chmod go-w'", false },
+    { "chown",    cmd_chown,    "change a file's owner (root): 'chown user:users a.txt'", false },
+    { "kill",     cmd_kill,     "stop a program by its process id, e.g. 'kill 3'", false },
+    { "sleep",    cmd_sleep,    "sleep for some seconds, e.g. 'sleep 5'", false },
+    { "pwd",      cmd_pwd,      "show the current directory", false },
+    { "cd",       cmd_cd,       "change directory: 'cd /disk', 'cd ..'", false },
+    { "ls",       cmd_ls,       "list a directory: 'ls', 'ls /disk'", false },
+    { "cat",      cmd_cat,      "show a file: 'cat notes.txt'", false },
+    { "touch",    cmd_touch,    "create an empty file", false },
+    { "cp",       cmd_cp,       "copy a file: 'cp a.txt b.txt', 'cp a.txt /tmp'", false },
+    { "mv",       cmd_mv,       "move or rename: 'mv a.txt docs/'", false },
+    { "rm",       cmd_rm,       "delete files: 'rm a.txt'; 'rm -r dir' deletes a directory tree", false },
+    { "mkdir",    cmd_mkdir,    "make a directory", false },
+    { "rmdir",    cmd_rmdir,    "remove an empty directory", false },
+    { "df",       cmd_df,       "show mounted volumes and free space", false },
+    { "sync",     cmd_sync,     "write all cached data to the disks now", false },
+    { "disks",    cmd_disks,    "list disks and partitions", false },
+    { "lspci",    cmd_lspci,    "list PCI devices", false },
+    { "mount",    cmd_mount,    "mount a FAT32 volume: 'mount sata1p1 [/data]'", ROOT },
+    { "umount",   cmd_umount,   "unmount a volume: 'umount /disk'", ROOT },
+    { "format",   cmd_format,   "erase a disk and make it FAT32: 'format sata1 [LABEL]'", ROOT },
+    { "fsck",     cmd_fsck,     "check a FAT32 volume: 'fsck [/disk] [repair]'", ROOT },
+    { "keymap",   cmd_keymap,   "keyboard layout: 'keymap' lists them, 'keymap de' switches", false },
+    { "input",    cmd_input,    "show the keyboard and mouse: devices, pointer, locks", false },
+    { "crash",    cmd_crash,    "crash on purpose: divide|pagefault|stack|overflow|mutex|assert", ROOT },
+    { "reboot",   cmd_reboot,   "save everything and restart the computer", false },
+    { "shutdown", cmd_shutdown, "save everything and switch the computer off", false },
 };
 
 #define COMMAND_COUNT (sizeof(commands) / sizeof(commands[0]))
@@ -384,13 +401,15 @@ static void cmd_help(const char *args)
     (void)args;
     kprintf("Commands:\n");
     for (unsigned i = 0; i < COMMAND_COUNT; i++)
-        kprintf("  %s - %s\n", commands[i].name, commands[i].description);
+        kprintf("  %s - %s%s\n", commands[i].name, commands[i].description,
+                commands[i].root_only ? " [root]" : "");
+    kprintf("[root]: only root may; as 'user' type 'sudo <command>'.\n");
 }
 
 /* ----------------------------------------------------------------- the shell */
 
-/* Find and run the command typed in `line`. */
-static void execute(char *line)
+/* Find and run the command typed in `line` (shell.h). */
+void shell_execute(char *line)
 {
     /* Skip leading spaces. */
     while (*line == ' ')
@@ -409,6 +428,11 @@ static void execute(char *line)
 
     for (unsigned i = 0; i < COMMAND_COUNT; i++) {
         if (strcmp(line, commands[i].name) == 0) {
+            if (commands[i].root_only && !shell_is_root()) {
+                kprintf("%s: only root may do this. Try 'sudo %s%s%s'.\n", line, line,
+                        *args ? " " : "", args);
+                return;
+            }
             commands[i].function(args);
             return;
         }
@@ -424,10 +448,14 @@ void shell_run(void)
     for (;;) {
         jobs_reap();
         screen_set_color(COLOR_GREEN);
-        kprintf("learnos> ");
+        /* '>' for user, '#' for root - the Unix sign that care is needed. */
+        bool root = shell_is_root();
+        if (root)
+            screen_set_color(COLOR_RED);
+        kprintf(root ? "learnos# " : "learnos> ");
         screen_set_color(COLOR_WHITE);
         shell_read_line(line, sizeof line);
         screen_set_color(COLOR_GRAY);
-        execute(line);
+        shell_execute(line);
     }
 }

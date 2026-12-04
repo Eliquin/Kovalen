@@ -78,6 +78,14 @@ understand all of it.
   can't damage - and the `config` command shows and changes them. On a
   FAT32 disk they are kept across restarts (Windows can read them too:
   `LearnOS\Config` on the disk)
+- **Accounts and file permissions**, the Unix way: every file has an
+  owner, a group and `rwx` bits for the owner, the group and everyone
+  else; `/tmp` is sticky (only a file's owner may delete it). The desktop
+  and its programs run as `user`, so a program can't damage what the
+  system needs - only what belongs to you; `su` and `sudo` at the console
+  act as `root`. `ls -l`, `chmod` (`644`, `u+x`, `go-w`), `chown`,
+  `whoami`, `id`; on a FAT32 disk a file without w bits is read-only, as
+  in Windows
 - **Files on a real disk**: a PCI bus scan, a SATA (AHCI) driver using DMA
   and interrupts, a write-back block cache, MBR/GPT partitions, and a
   **FAT32** filesystem with long names - the disk can be read by Windows
@@ -105,7 +113,8 @@ understand all of it.
   `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
   `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `df`,
   `sync`, `disks`, `lspci`, `mount`, `umount`, `format`, `fsck`, `keymap`,
-  `input`, `log`, `crash`, `reboot`, `shutdown`
+  `input`, `log`, `crash`, `reboot`, `shutdown`; for accounts `whoami`, `id`,
+  `su`, `exit`, `sudo`, `chmod`, `chown`, `ls -l`
 - **Graphics** (in user mode, `user/gfx/`): a program can take over the
   screen; it draws a whole frame in its own memory and the kernel copies
   only the parts that changed ("dirty rectangles") - no flicker, little
@@ -273,6 +282,9 @@ Read the files in the order the computer runs them:
 | 72 | `user/lib/settings_format.c`, `user/lib/settings.c` | A parser that survives any input; saving atomically with two renames and a lock file nobody can leave behind |
 | 73 | `src/fs/config_folder.c`, `vfs_bind` in `src/fs/vfs.c` | **/config:** a bind mount onto the disk, and moving it to RAM and back as disks come and go |
 | 74 | `user/programs/config.c` | The `config` command (like macOS's `defaults`) |
+| 75 | `src/abi/file.h` (PERMISSIONS), `src/proc/cred.h`, `cred.c` | **Permissions:** accounts, credentials per thread, the one check every file operation goes through |
+| 76 | `src/fs/vfs.c` (the permission checks), `fat.c` (`fill_info`, `fat_chmod`) | Where the checks run (under the file system's lock), the sticky rule, and mapping Unix modes onto FAT's read-only attribute |
+| 77 | `src/shell/users.c` | `su`, `sudo`, `chmod u+x` parsing, and why there is no password |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -356,6 +368,29 @@ reported (`config check`) and skipped, never a reason for a program not to
 start. With a FAT32 disk they live in `LearnOS/Config` on it and survive
 restarts; without one, in memory until shutdown.
 
+**Accounts.** The desktop and the console run as **user**; the
+administrator is **root**. Your files - the disk, `/config`, what you make
+in `/tmp` - are yours; the system's (`/`, `/bin`, `/res`) are root's and
+can be read but not changed. At the console the prompt shows who you are:
+`learnos>` for user, a red `learnos#` for root.
+
+```
+whoami, id                    who am I (uid=1000(user) gid=100(users))
+ls -l /                       permissions and owners: drwxrwxrwt root root ... tmp/
+chmod 600 notes.txt           only I may read and write it; also u+x, go-w, a=r, +t
+sudo format sata1             one command as root (format, mount, umount, fsck)
+su                            become root until 'exit'
+sudo chown root notes.txt     give a file away (only root may)
+kill 4                        your own programs; 'sudo kill' for anyone's
+```
+
+There is no password: LearnOS has one person at one computer and no login,
+so `su` asks nothing, like an administrator's elevation prompt in Windows.
+What the accounts protect against is a program - or a typo - running as
+user and damaging the system. A FAT32 disk has no owners (it belongs to
+whoever uses the computer, as Linux shows it); `chmod` there sets or clears
+the read-only attribute, which Windows sees too.
+
 **The console instead.** The boot menu (3 seconds) has a second entry,
 *LearnOS (console only)*: the same system, but it stays at the text
 console with the shell. LearnOS also falls back to the console by itself
@@ -375,8 +410,9 @@ LearnOS:
 
 ```
 disks                  shows the disk, e.g. "sata0  1.0 GiB  VMware Virtual SATA Hard Drive"
-format sata0 MYDISK    erases it (you type "sata0" again to confirm), makes
-                       one FAT32 partition and mounts it at /disk
+sudo format sata0 MYDISK   erases it (you type "sata0" again to confirm), makes
+                           one FAT32 partition and mounts it at /disk
+                           (sudo: only root may erase a disk)
 ```
 
 From then on it is mounted at `/disk` at every boot. Try:
@@ -392,8 +428,8 @@ shutdown
 **Always leave with `shutdown`** (or `reboot`): data is written to the disk
 a few seconds after it changes, and `shutdown` writes everything and marks
 the volume as cleanly closed before switching the VM off. If the VM is
-powered off another way, the next boot warns about it; `fsck` checks the
-disk and `fsck /disk repair` fixes what it can. The disk is ordinary FAT32:
+powered off another way, the next boot warns about it; `sudo fsck` checks
+the disk and `sudo fsck /disk repair` fixes what it can. The disk is ordinary FAT32:
 attach the `.vmdk` to a Windows or Linux VM and the files are there.
 
 ## Build it yourself (on Windows, using WSL)

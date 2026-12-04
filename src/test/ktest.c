@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include "test/ktest.h"
+#include "proc/cred.h"
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/cpu.h"
 #include "sched/preempt.h"
@@ -66,6 +67,14 @@ static void check_left_clean(struct ktest_context *ctx)
     if (!interrupts_enabled()) {
         interrupts_enable();
         ktest_fail(ctx, __FILE__, __LINE__, "the test left interrupts disabled");
+    }
+    /* Tests run as root; one that acts as `user` (perm_test.c) and stops
+     * half-way must not make every later test a test of `user`. */
+    struct cred now = cred_current();
+    if (!cred_is_root(&now)) {
+        cred_set_current(CRED_ROOT);
+        ktest_fail(ctx, __FILE__, __LINE__, "the test left the thread acting as uid %u",
+                   now.uid);
     }
 }
 

@@ -2,7 +2,8 @@
  * files.c - shell commands for files, directories and disks.
  *
  *   pwd, cd DIR                      where am I / go somewhere
- *   ls [PATH...]                     list a directory (or show a file)
+ *   ls [-l] [PATH...]                list a directory (or show a file);
+ *                                    -l adds permissions and owners
  *   cat FILE...                      print files
  *   echo TEXT > FILE, >> FILE        write (or append) a line to a file
  *   touch FILE                       create an empty file
@@ -36,6 +37,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/time.h"
+#include "proc/cred.h"
 
 #define MAX_WORDS     16
 #define COPY_BUFFER   (64u * 1024)
@@ -113,14 +115,22 @@ void cmd_cd(const char *args)
         kprintf("Usage: cd [directory]\n");
         return;
     }
-    int err = shell_set_cwd(count == 0 ? "/" : words[0]);
+    const char *where = count == 0 ? "/" : words[0];
+    int err = shell_set_cwd(where);
     if (err < 0)
-        complain("cd", words[0], err);
+        complain("cd", where, err);
 }
 
 /* ------------------------------------------------------------------ ls -- */
 
-static void print_entry(const struct file_entry *e)
+/*
+ * One line of `ls`. The long form (`ls -l`) puts the permissions and the
+ * owner in front, as Unix does:
+ *
+ *   drwxr-xr-x  user   users        <DIR>  2026-12-04 10:31  docs/
+ *   -rw-r--r--  user   users          120  2026-12-04 10:30  notes.txt
+ */
+static void print_entry(const struct file_entry *e, bool long_format)
 {
     char date[20], size[16];
     format_date(e->modified, date);
@@ -128,6 +138,12 @@ static void print_entry(const struct file_entry *e)
         strlcpy(size, "<DIR>", sizeof size);
     else
         ksnprintf(size, sizeof size, "%lu", e->size);
+    if (long_format) {
+        char mode[11], user[16], group[16];
+        mode_string(e->type, e->mode, mode);
+        kprintf("  %s  %-6s %-6s ", mode, account_user_name(e->uid, user, sizeof user),
+                account_group_name(e->gid, group, sizeof group));
+    }
     kprintf("  %12s  %s  %s%s\n", size, date, e->name, e->type == FILE_TYPE_DIR ? "/" : "");
 }
 
@@ -161,7 +177,7 @@ static void sort_entries(struct file_entry *list, size_t count)
     }
 }
 
-static void list_directory(const char *path)
+static void list_directory(const char *path, bool long_format)
 {
     struct vfs_file *dir;
     int err = vfs_open(path, FILE_READ | FILE_DIRECTORY, &dir);
@@ -202,7 +218,7 @@ static void list_directory(const char *path)
     uint64_t total = 0;
     size_t files = 0;
     for (size_t i = 0; i < count && !shell_break_pressed(mark); i++) {
-        print_entry(&list[i]);
+        print_entry(&list[i], long_format);
         if (list[i].type == FILE_TYPE_FILE) {
             files++;
             total += list[i].size;
@@ -222,11 +238,23 @@ void cmd_ls(const char *args)
     int count = words_of(args, line, words, "ls");
     if (count < 0)
         return;
-    if (count == 0) {
-        list_directory(shell_cwd());
+    /* Options first: "-l" (long). Anything else starting with '-' is a
+     * mistake, said as such - not "no such file '-x'". */
+    bool long_format = false;
+    int first = 0;
+    for (; first < count && words[first][0] == '-' && words[first][1] != '\0'; first++) {
+        if (strcmp(words[first], "-l") == 0) {
+            long_format = true;
+        } else {
+            kprintf("ls: unknown option '%s'. Usage: ls [-l] [path...]\n", words[first]);
+            return;
+        }
+    }
+    if (first == count) {
+        list_directory(shell_cwd(), long_format);
         return;
     }
-    for (int i = 0; i < count; i++) {
+    for (int i = first; i < count; i++) {
         char path[FILE_PATH_MAX];
         struct file_info info;
         int err = shell_path(words[i], path);
@@ -236,15 +264,16 @@ void cmd_ls(const char *args)
             complain("ls", words[i], err);
             continue;
         }
-        if (count > 1)
+        if (count - first > 1)
             kprintf("%s:\n", path);
         if (info.type == FILE_TYPE_DIR) {
-            list_directory(path);
+            list_directory(path, long_format);
         } else {
             struct file_entry e = { .type = info.type, .size = info.size,
-                                    .modified = info.modified };
+                                    .modified = info.modified, .mode = info.mode,
+                                    .uid = info.uid, .gid = info.gid };
             strlcpy(e.name, base_name(path), sizeof e.name);
-            print_entry(&e);
+            print_entry(&e, long_format);
         }
     }
 }

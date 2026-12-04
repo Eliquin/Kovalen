@@ -177,6 +177,29 @@ static inline long getcwd(char *buffer, size_t capacity)
 { return syscall2(SYS_GETCWD, buffer, capacity); }
 
 /* ---------------------------------------------------------------------------
+ * Permissions and accounts (abi/file.h has the mode bits)
+ * Every file has an owner (uid), a group (gid) and a mode: rwx for the
+ * owner, the group and everyone else - file_stat() shows them. Programs
+ * run as the account that started them: usually `user` (1000).
+ * ------------------------------------------------------------------------- */
+/* Change a file's mode (FILE_MODE_* bits, e.g. 0644). Only its owner or
+ * root may: -EPERM otherwise. On a FAT disk only the w bits count (none:
+ * read-only); -ENOSYS for what the file system can't store. */
+static inline int file_chmod(const char *path, uint32_t mode)
+{ return (int)syscall2(SYS_CHMOD, path, mode); }
+/* Give a file to another owner and group. Only root may (-EPERM);
+ * -EINVAL for an account that doesn't exist; -ENOSYS on a FAT disk. */
+static inline int file_chown(const char *path, uint32_t uid, uint32_t gid)
+{ return (int)syscall3(SYS_CHOWN, path, uid, gid); }
+/* Which account this program runs as (struct account_entry). */
+static inline int identity(struct account_entry *out)
+{ return (int)syscall1(SYS_IDENTITY, out); }
+/* The computer's accounts, up to `max` (ACCOUNT_LIST_MAX gets them all).
+ * Returns how many were written. */
+static inline long account_list(struct account_entry *out, size_t max)
+{ return syscall2(SYS_ACCOUNT_LIST, out, max); }
+
+/* ---------------------------------------------------------------------------
  * Keyboard and mouse events (abi/input.h)
  * ------------------------------------------------------------------------- */
 /* Take ALL keyboard and mouse input (only the foreground program may).

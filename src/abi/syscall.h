@@ -104,6 +104,13 @@ enum syscall_number {
     SYS_PROCESS_LIST    = 46, /* (struct process_entry *out, size_t max)   -> entries written (<= PROCESS_LIST_MAX) */
     SYS_CPU_STATS       = 47, /* (struct cpu_stats *out, size_t max)       -> CPUs written */
     SYS_PROCESS_END     = 48, /* (int64_t pid)                             -> 0 (any program but yourself; see process_end) */
+
+    /* Permissions (abi/file.h explains them; proc/cred.h the accounts).
+     * chmod: the owner or root; chown: root only. */
+    SYS_CHMOD           = 49, /* (const char *path, uint32_t mode)         -> 0 (-EPERM: not the owner) */
+    SYS_CHOWN           = 50, /* (const char *path, uint32_t uid, uint32_t gid) -> 0 (-EPERM: not root) */
+    SYS_IDENTITY        = 51, /* (struct account_entry *out)               -> 0 (who this program runs as) */
+    SYS_ACCOUNT_LIST    = 52, /* (struct account_entry *out, size_t max)   -> entries written */
     SYS_COUNT
 };
 
@@ -198,7 +205,7 @@ struct process_entry {
     uint64_t cpu_time_ms;           /* CPU time used, all its life         */
     uint64_t start_ms;              /* uptime (SYS_UPTIME) when it started */
     uint32_t flags;                 /* PROCESS_ENTRY_* below               */
-    uint32_t reserved;              /* 0                                   */
+    uint32_t uid;                   /* the user it runs as (proc/cred.h)   */
 };
 #define PROCESS_ENTRY_RUNNING    0u
 #define PROCESS_ENTRY_FINISHED   1u
@@ -208,6 +215,18 @@ struct process_entry {
  * buffer of PROCESS_LIST_MAX entries always receives the whole list. */
 #define PROCESS_LIST_MAX         256
 _Static_assert(sizeof(struct process_entry) == 128, "struct process_entry is ABI");
+
+/* A user account (SYS_IDENTITY, SYS_ACCOUNT_LIST). */
+#define ACCOUNT_NAME_MAX 32
+struct account_entry {
+    uint32_t uid;
+    uint32_t gid;                   /* its group                            */
+    char     name[ACCOUNT_NAME_MAX];        /* "root", "user"               */
+    char     group[ACCOUNT_NAME_MAX];       /* "root", "users"              */
+    char     description[64];       /* "The administrator", ...             */
+};
+#define ACCOUNT_LIST_MAX 16
+_Static_assert(sizeof(struct account_entry) == 136, "struct account_entry is ABI");
 
 /*
  * Filled in by SYS_CPU_STATS: one entry per processor that schedules

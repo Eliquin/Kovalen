@@ -111,7 +111,7 @@ KTEST(process_list_shows_a_spawned_program_with_sane_numbers)
               e->threads == 1 && e->memory_bytes >= PAGE_SIZE &&
               e->memory_bytes % PAGE_SIZE == 0 && e->start_ms >= before &&
               e->start_ms <= timer_uptime_ms() && (e->flags & PROCESS_ENTRY_SYSTEM) &&
-              !(e->flags & PROCESS_ENTRY_FOREGROUND) && e->reserved == 0;
+              !(e->flags & PROCESS_ENTRY_FOREGROUND) && e->uid == UID_ROOT;
     finish(ok ? NULL : p);
     KCHECK(ok);
 

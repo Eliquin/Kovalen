@@ -249,6 +249,16 @@ monolithic - see the kernel-types discussion in the project history.)
       `/config` lives on the FAT32 disk (`LearnOS/Config`, kept across
       restarts) or in RAM without one; the `config` tool (like macOS
       `defaults`); the desktop, Notepad, Files and Task Manager use it
+- [x] **Accounts and file permissions**, Unix style: owner, group and
+      `rwx` for owner / group / others on every file, a sticky `/tmp`;
+      credentials per thread (the desktop and its programs run as `user`,
+      the kernel as `root`); the checks in the VFS under each file
+      system's lock; ramfs stores modes and owners, the boot files are
+      root's and read-only, FAT32 maps the w bits to its read-only
+      attribute; running a program needs r and x; a user can't end
+      another user's program; system calls `chmod`, `chown`, `identity`,
+      `account_list`; shell `whoami`, `id`, `su`, `sudo`, `chmod`,
+      `chown`, `ls -l`, root-only `format` / `mount` / `umount` / `fsck`
 - [ ] Terminal window (the shell, inside the desktop)
 
 ---
