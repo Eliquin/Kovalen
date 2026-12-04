@@ -8,6 +8,13 @@ It only targets one machine: a virtual PC (VMware or QEMU). No real hardware
 support, no 30 million lines of drivers - just the basics, so you can
 understand all of it.
 
+> **Status: complete (v0.1 alpha, December 2026).** LearnOS did what it
+> was built for: learning how an operating system works by writing every
+> part of one. It is no longer being developed. The code stays here as a
+> finished, working whole - read it, run it, fork it and build on it.
+> See [Where it ended](#where-it-ended) for what it became and what it
+> never got.
+
 ![LearnOS starting](boot-screen.png)
 
 ![The LearnOS shell](screenshot.png)
@@ -587,10 +594,34 @@ program, logs it (`log problems`), and carries on. Try `run crashme null`,
 `run crashme cli` or `run crashme stack`, then keep using the shell. For
 the source line, use `addr2line -e build/user/bin/<program> <address>`.
 
-## What's next
+## Where it ended
 
-The full plan is in [ROADMAP.md](ROADMAP.md). Small experiments you can
-try on your own in the meantime:
+LearnOS stops at **v0.1 alpha**, with the alpha's goal reached: it boots in
+VMware into a graphical desktop, windows move with the mouse, and a file
+manager creates, opens, saves, renames and deletes files on a virtual hard
+disk that keeps them across restarts. On the way it got more than planned:
+multiple processors, crash reports that explain themselves, settings,
+accounts and file permissions, and a clipboard shared by every program.
+
+In numbers: about 44,000 lines in the kernel and 52,000 in the programs
+and their libraries (both counting the many comments), 25 programs, 187
+kernel tests run in six machine setups (BIOS, UEFI, a modern CPU, each
+with 1 and 4 processors), and a boot test on 28 virtual machines with
+missing or unusual hardware.
+
+**What it never got** - each a big project of its own, and the reason
+LearnOS stays a learning system rather than one to use every day:
+networking, USB, NVMe disks, sound, real-hardware graphics drivers,
+demand paging and copy-on-write memory, a page cache, POSIX
+compatibility (so no existing Linux or Unix programs run on it), a
+shared widget toolkit and a terminal window on the desktop.
+[ROADMAP.md](ROADMAP.md) lists what was done and what was left open.
+
+**Reading it.** The [reading order](#reading-order) above goes from the
+first instruction at boot to the clipboard, one file at a time. Each file
+explains *why* as well as *what*, so it can be read like a book.
+
+**Building on it.** Small experiments, each a good first change:
 
 1. **Write a program**: copy `user/programs/hello.c` to a new file - the
    Makefile picks it up automatically - and start it with `run`.

@@ -1,5 +1,11 @@
 # LearnOS Roadmap
 
+> **Final status (December 2026): LearnOS is complete at v0.1 alpha and no
+> longer developed.** Stages 0-8 reached the alpha's goal below. The boxes
+> still open in Stage 8 and the "after the alpha" list were left undone on
+> purpose: they stay here as a map for anyone who wants to continue from
+> where it ended.
+
 **Goal of the alpha (v0.1):** boot in VMware, log in to a simple graphical
 desktop, move windows with the mouse, and use a file manager to create, open,
 save, rename and delete files on a real virtual hard disk that survive a
@@ -182,7 +188,7 @@ kernel and other apps keep running.
       F12 screenshot), `imgview` (zoom and pan), `gfxtest` (tests, also
       run by `make test`)
 
-## Stage 8 - Desktop and file manager → **Alpha v0.1**
+## Stage 8 - Desktop and file manager → **Alpha v0.1** ✅
 
 **Design decision: the window manager runs in USER MODE**, as a separate
 process, like a "server" in a microkernel. The kernel only gives it access
