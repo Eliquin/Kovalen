@@ -20,6 +20,8 @@
 #include "lib/errno.h"
 #include "lib/kprintf.h"
 #include "mm/kheap.h"
+#include "proc/process.h"
+#include "proc/cred.h"
 
 #define MIB         2048ull                 /* sectors */
 #define DISK_GIB    (1024 * MIB)
@@ -971,4 +973,33 @@ KTEST(diskman_watcher_describes_disks_and_shows_busy)
     KCHECK_EQ(diskman_settle(5000), 0);
     KCHECK_EQ(diskman_layout("ktdmf", l), -ENODEV);
     kfree(l);
+}
+
+/* ------------------------------------------------- the Disks program -- */
+
+/* Run `disks --selftest [disk]` as `who`; its exit code (failed checks). */
+static int run_disks_selftest(const char *disk, struct cred who)
+{
+    const char *argv[] = { "disks", "--selftest", disk };
+    struct process *p;
+    int err = process_spawn_as("disks", argv, disk != NULL ? 3 : 2, NULL, "/", 0, &who, &p);
+    if (err < 0)
+        return err;
+    int code;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    return code;
+}
+
+KTEST(disks_program_passes_its_selftest)
+{
+    /* The app's logic (sizes, the map, which action is allowed and why,
+     * what a confirmation says), SYS_DISK's refusals, and as root a whole
+     * session through the system call on a scratch RAM disk. */
+    struct block_device *disk = make_disk("ktdmz", DISK_GIB);
+    KCHECK(disk != NULL);
+    KCHECK_EQ(run_disks_selftest("ktdmz", CRED_ROOT), 0);
+    /* As an ordinary user: everything to change disks is refused. */
+    KCHECK_EQ(run_disks_selftest(NULL, CRED_USER), 0);
+    drop_disk(disk);
 }
