@@ -340,7 +340,26 @@ monolithic - see the kernel-types discussion in the project history.)
 ## After the alpha (optional, small additions only)
 
 - Networking (Intel e1000 network card, IPv4, a tiny HTTP client)
-- Sound (Intel HD Audio or Sound Blaster 16)
+- [x] **Sound: Intel HD Audio** (`src/drivers/audio/`). The controller
+      (link reset, codec discovery through STATESTS, CORB/RIRB command
+      rings with a fall-back to immediate commands, one output stream with
+      an 8-piece buffer descriptor list over a 128 KiB ring) and the codec
+      (its widget graph; a search from every speaker, headphone and line-out
+      pin back to an analog DAC, preferring routes with a volume
+      amplifier; powering, selecting, unmuting, EAPD; headphones switch the
+      speakers off). Polled, no interrupts: a thread silences what was
+      played every 5 ms and stops the stream after a quarter second of
+      nothing. Every controller and codec is looked at and the best analog
+      output wins (a laptop: the Realtek, not the HDMI codecs). One system
+      call, `SYS_AUDIO` (61): info, volume 0-100 and mute (root and the
+      logged-in user's programs), play (never waits), stop. Programs
+      `volume`, `beep` (chime or tone), `play` (PCM WAV, any rate, 8/16
+      bit, converted to 48 kHz). Tests on made-up codecs (a laptop's
+      Realtek, an HDMI-only one, loops) and on QEMU's device; hardware
+      matrix cases with one, two and codec-less sound cards.
+      Left open: recording, HDMI/DisplayPort audio, mixing several
+      programs' sound, remembering the volume across restarts, codec
+      quirks (GPIO-switched speaker amplifiers on some laptops)
 - A small game or two
 
 ## What next: priorities (most important first)

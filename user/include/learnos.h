@@ -301,6 +301,40 @@ static inline int process_end(int64_t pid)
 { return (int)syscall1(SYS_PROCESS_END, pid); }
 
 /* ---------------------------------------------------------------------------
+ * Sound (abi/audio.h): 48 kHz, 16-bit, stereo. Every call returns -ENODEV
+ * when the computer has no sound device - audio_info() is how to find out.
+ * ------------------------------------------------------------------------- */
+/* The device, its volume and mute, what is playing. 0 or -ENODEV. */
+static inline int audio_info(struct audio_info *out)
+{ return (int)syscall3(SYS_AUDIO, AUDIO_INFO, out, 0); }
+/* Volume 0..100 / mute on or off: root and the logged-in user's programs
+ * (-EPERM for others). */
+static inline int audio_set_volume(unsigned volume)
+{ return (int)syscall3(SYS_AUDIO, AUDIO_SET_VOLUME, volume, 0); }
+static inline int audio_set_mute(bool muted)
+{ return (int)syscall3(SYS_AUDIO, AUDIO_SET_MUTE, muted ? 1 : 0, 0); }
+/* Queue samples (left, right, left, ...; `bytes` a multiple of 4). Never
+ * waits: returns how many bytes were taken (0 = the buffer is full, try
+ * again a little later). audio_play_all() below waits until all are in. */
+static inline long audio_play(const void *samples, size_t bytes)
+{ return syscall3(SYS_AUDIO, AUDIO_PLAY, samples, bytes); }
+/* Throw away what is still waiting to be played. */
+static inline int audio_stop(void)
+{ return (int)syscall3(SYS_AUDIO, AUDIO_STOP, 0, 0); }
+/* Queue all of `bytes`, sleeping while the buffer is full; then, if
+ * `wait_until_played`, until the last sample has been played. 0 or an
+ * error (util.c). */
+int audio_play_all(const void *samples, size_t bytes, bool wait_until_played);
+/* Write a pleasant two-note chime ("ding-dong", E5 then C5, like a door
+ * bell) into `out`: up to `max_frames` stereo frames (AUDIO_CHIME_FRAMES
+ * is all of it, one second). Returns the frames written (audio.c). */
+#define AUDIO_CHIME_FRAMES  48000u
+size_t audio_make_chime(int16_t *out, size_t max_frames);
+/* A plain sine tone: `frequency` Hz, `amplitude` 0..32767, with 5 ms
+ * fades at both ends (no click). Returns the frames written. */
+size_t audio_make_tone(int16_t *out, size_t frames, unsigned frequency, unsigned amplitude);
+
+/* ---------------------------------------------------------------------------
  * Output and input (stdio.c)
  * ------------------------------------------------------------------------- */
 #define PRINTF_FORMAT(f, a) __attribute__((format(printf, f, a)))

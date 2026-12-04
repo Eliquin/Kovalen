@@ -8,7 +8,8 @@
 # little and lots of RAM, BIOS and UEFI, one or four CPUs, old and new CPU
 # models, no ACPI, no HPET, no PS/2 controller, no screen at all, other
 # graphics cards (among them VMware's own SVGA), no disk, an empty disk, a
-# disk full of garbage, a GPT disk, a different chipset.
+# disk full of garbage, a GPT disk, a different chipset, sound cards (one,
+# two, one without a codec).
 #
 # For each machine we read its serial log (the kernel's klog lines, with
 # time stamps) and check, in this order:
@@ -135,6 +136,10 @@ CASES=(
 "disk-garbage       |$ISO          |desktop                   |-m 256M DISK:disk-garbage.img"
 "disk-gpt           |$ISO          |desktop                   |-m 256M DISK:disk-gpt.img"
 "disk-bad-mbr       |$ISO          |desktop                   |-m 256M DISK:disk-badmbr.img"
+"hda-ich6-duplex    |$ISO          |desktop                   |-m 256M -audiodev none,id=a -device intel-hda -device hda-duplex,audiodev=a"
+"hda-q35-micro-uefi |$ISO          |desktop                   |-m 512M -M q35 -smp 4 -audiodev none,id=a -device ich9-intel-hda -device hda-micro,audiodev=a -drive if=pflash,format=raw,readonly=on,file=$OVMF"
+"hda-no-codec       |$ISO          |desktop                   |-m 256M -M q35 -device ich9-intel-hda"
+"hda-two-cards      |$ISO          |desktop                   |-m 256M -audiodev none,id=a -device intel-hda,id=h1 -device hda-output,bus=h1.0,audiodev=a -device ich9-intel-hda,id=h2 -device hda-micro,bus=h2.0,audiodev=a"
 "console-entry      |$ISO_CONSOLE  |console:boot menu asked   |-m 256M"
 "desktop-missing    |$ISO_NODESKTOP|console:not on the boot disk|-m 256M"
 )

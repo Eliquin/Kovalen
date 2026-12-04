@@ -31,6 +31,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "abi/clipboard.h"
+#include "abi/audio.h"
 
 enum syscall_number {
     SYS_EXIT          = 0,  /* (int code)                                  never returns */
@@ -141,6 +142,9 @@ enum syscall_number {
      * only they (or root) may. */
     SYS_LOGIN           = 60, /* (uint32_t op, const char *name, const char *password,
                                *  struct login_info *info)                -> 0 */
+    /* Sound (abi/audio.h): info, volume, mute, play. -ENODEV: no sound
+     * device. The volume: root and the logged-in person's programs. */
+    SYS_AUDIO           = 61, /* (uint32_t op, uint64_t a, uint64_t b)    -> see abi/audio.h */
     SYS_COUNT
 };
 

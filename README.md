@@ -135,6 +135,17 @@ understand all of it.
   volumes there.)
   Programs use files through system calls; `fsck` checks and repairs a
   volume; `shutdown` writes everything and powers off through ACPI
+- **Sound**: an **Intel High Definition Audio** driver (the sound chip
+  of practically every PC since 2005, and QEMU's `intel-hda`): it resets
+  the controller, talks to the codecs through the CORB/RIRB command rings
+  (or immediate commands), reads each codec's graph of widgets and picks
+  the outputs itself - built-in speakers, headphones, line out - by the
+  firmware's pin descriptions; switches the speakers off while headphones
+  are plugged in. 48 kHz 16-bit stereo through one DMA stream; volume
+  0-100 % on the codec's amplifier, and mute. Programs: `volume` (show,
+  `volume 70`, `volume +10`, `mute`, `unmute`), `beep` (a two-note chime,
+  or `beep 440`) and `play file.wav`; one system call, `SYS_AUDIO`
+  (`src/abi/audio.h`). No sound card is fine: the boot logs it and goes on
 - **Keyboard and mouse**: a PS/2 controller driver; every key (arrows,
   F-keys, keypad, Pause...), key releases and repeats, the lock LEDs, and
   keyboard layouts (US, UK, German, French, Spanish, with dead keys: ^ then
@@ -152,7 +163,7 @@ understand all of it.
   (measured against the ACPI PM timer) on laptops whose PIT is switched
   off; real-time clock (the date), PS/2 keyboard
   and mouse, USB keyboards, mice and disks (xHCI controllers), VMware
-  pointer, PCI, AHCI (SATA), NVMe, ACPI power-off
+  pointer, PCI, AHCI (SATA), NVMe, HD Audio, ACPI power-off
 - A little shell: `help`, `clear`, `echo` (also `> file`), `info`, `mem`,
   `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
   `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `df`,
@@ -356,6 +367,8 @@ Read the files in the order the computer runs them:
 | 85 | `src/shell/common.h` (`struct shell_session`), `shell.c` (`shell_terminal_main`) | Many shells at once: everything a shell remembers moved into a session; where `kprintf` goes (`src/lib/kprintf.c`) |
 | 86 | `user/programs/terminal/grid.c`, `main.c` | **The Terminal window:** the same escape codes as the console, scrollback in a ring of lines, selecting across wrapped lines |
 | 87 | `user/programs/settings/settingsapp.h`, `main.c`, `shell.c` | **The Settings app:** immediate-mode controls (one list for drawing, clicks and Tab); doing what a program has no system call for by driving the shell in a hidden terminal, like `expect` |
+| 88 | `src/drivers/audio/hda.h`, `hda.c`, `hda_codec.c` | **Sound:** HD Audio's controller (link reset, CORB/RIRB, stream descriptors and buffer descriptor lists) and its codecs (verbs, a graph of widgets, finding a path from a pin back to a DAC) |
+| 89 | `src/drivers/audio/audio.c`, `src/proc/syscall_audio.c`, `user/lib/audio.c` | Playing without interrupts: a ring the hardware loops over, silence behind it; the volume rule; making a chime from sine waves |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -612,17 +625,26 @@ host thread per processor).
 make hw-matrix
 ```
 
-It boots the normal system (no test mode) on 28 virtual machines - 64 MB
+It boots the normal system (no test mode) on 42 virtual machines - 64 MB
 and 4 GB of RAM, BIOS and UEFI, 2, 4 and 8 CPUs, old and new CPU models, no ACPI,
 no HPET, no PS/2 controller, no screen, VMware's and other graphics cards,
-a Full HD screen, another chipset (q35), no disk, an empty disk, a disk of
-random bytes, a GPT disk, a broken partition table, the *console only*
+a Full HD screen, another chipset (q35), sound cards (one, two, one
+without a codec), no disk, an empty disk, a disk of random bytes, a GPT disk, a broken partition table, the *console only*
 menu entry, a boot disk without the desktop - and checks from each
 serial log that the boot finished without a crash report and the session
 ended where it should: the desktop holding the screen (and still running
 a few seconds later), or the console for the expected reason. The logs
 stay in `build/hw-matrix/`; `tests/hw-matrix.sh no-acpi q35` runs just
 those machines.
+
+The test machine also has a sound card (QEMU's `intel-hda` with an
+`hda-duplex` codec, playing into nothing): the tests check the driver
+finds the codec and its line out, that the volume reaches the codec's
+amplifier, that samples are played to the end, and run `audiotest`,
+`volume`, `beep` and `play`. Without the device the same tests check
+that everything answers "no sound device". To *hear* it, boot with
+`-audiodev wav,id=a,path=out.wav -device intel-hda -device
+hda-output,audiodev=a` and run `beep`: `out.wav` holds the chime.
 
 Many tests start real programs from `user/programs/`; `syscalltest`,
 `memtest`, `ipctest` and `fputest` test the kernel from the inside, from user
@@ -716,13 +738,14 @@ accounts and file permissions, and a clipboard shared by every program.
 In numbers: about 44,000 lines in the kernel and 52,000 in the programs
 and their libraries (both counting the many comments), 25 programs, 198
 kernel tests run in six machine setups (BIOS, UEFI, a modern CPU, each
-with 1 and 4 processors), and a boot test on 38 virtual machines with
+with 1 and 4 processors), and a boot test on 42 virtual machines with
 missing or unusual hardware (among them laptop-like ones: no PIT, no
 PS/2, only USB input, NVMe and USB disks).
 
 **What it never got** - each a big project of its own, and the reason
 LearnOS stays a learning system rather than one to use every day:
-networking, USB hubs, writing to NTFS and exFAT, sound, real-hardware graphics drivers,
+networking, USB hubs, writing to NTFS and exFAT, recording sound (and
+HDMI audio), real-hardware graphics drivers,
 demand paging and copy-on-write memory, a page cache, POSIX
 compatibility (so no existing Linux or Unix programs run on it), a
 shared widget toolkit and a terminal window on the desktop.

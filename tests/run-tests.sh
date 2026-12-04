@@ -135,9 +135,19 @@ if [ ! -s "${WINDOWS_DISK}" ]; then
     echo "note: no NTFS/exFAT test disk (needs mkntfs, ntfs-3g, mkfs.exfat); skipping it" >&2
 fi
 
+# A sound card: an HD Audio controller with a line-out/line-in codec, its
+# sound going nowhere (-audiodev none). The audio tests check the driver
+# finds it and plays through it; without it they check "no sound device".
+AUDIO_ARGS=()
+if qemu-system-x86_64 -device help 2>/dev/null | grep -q '"intel-hda"'; then
+    AUDIO_ARGS=(-audiodev none,id=snd -device intel-hda -device hda-duplex,audiodev=snd)
+else
+    echo "note: this QEMU has no intel-hda; the sound tests run without a device" >&2
+fi
+
 timeout "${TIMEOUT_SECONDS}" qemu-system-x86_64 \
     -M pc -m 256M "${ACCEL[@]}" "${EXTRA_QEMU_ARGS[@]}" \
-    -cdrom "${ISO}" -boot d "${DISK_ARGS[@]}" \
+    -cdrom "${ISO}" -boot d "${DISK_ARGS[@]}" "${AUDIO_ARGS[@]}" \
     -display none \
     -serial "file:${LOG}" \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
