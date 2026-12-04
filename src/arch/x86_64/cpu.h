@@ -110,6 +110,8 @@ __attribute__((noreturn)) static inline void cpu_halt_forever(void)
 #define CR4_PGE (1ul << 7)     /* global pages                               */
 #define CR4_OSFXSR     (1ul << 9)   /* OS saves SSE state with fxsave        */
 #define CR4_OSXMMEXCPT (1ul << 10)  /* OS handles SSE exceptions             */
+#define CR4_UMIP (1ul << 11)   /* programs may not read the GDT/IDT/... address
+                                  (sgdt, sidt, sldt, smsw, str)              */
 #define CR4_SMEP (1ul << 20)   /* kernel may not EXECUTE user pages          */
 #define CR4_SMAP (1ul << 21)   /* kernel may not ACCESS user pages (unless
                                   it says so with `stac`)                    */

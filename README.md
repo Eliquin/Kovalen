@@ -64,9 +64,13 @@ understand all of it.
 - **User programs** in ring 3, each in its own address space: a crashing
   program is ended and cleaned up, the rest of the system runs on.
   System calls, an ELF loader, processes (spawn/wait/kill), shared memory
-  and message ports for programs to talk to each other, SMEP/SMAP
+  and message ports for programs to talk to each other, SMEP/SMAP/UMIP
+  (the kernel never runs or reads program memory by accident; programs
+  can't learn where the kernel's tables are), and a kernel built with a
+  random stack canary: an overflow on a kernel stack is caught before
+  the function returns
 - A small C library for programs (`user/`), and programs to try:
-  `hello`, `greet`, `crashme` (17 ways to crash), `spin`, `inputtest` (shows
+  `hello`, `greet`, `crashme` (18 ways to crash), `spin`, `inputtest` (shows
   every keyboard and mouse event), `gfxdemo` and `imgview` (graphical, in
   windows), the `desktop` itself, and test programs
 - **Desktop apps**, each with a built-in self-test (`<app> --selftest`):
@@ -268,7 +272,7 @@ Read the files in the order the computer runs them:
 | 21 | `src/drivers/keyboard.c`, `src/input/scancode.c`, `src/input/tty.c` | A real driver: scancodes; turning key presses into text in a ring buffer, and waking a waiting thread |
 | 22 | `src/shell/shell.c` | Putting it together. **Add your own commands here!** |
 | 23 | `src/test/ktest.h`, any `*_test.c` | How the kernel tests itself |
-| 24 | `src/proc/process.h`, `src/arch/x86_64/user_mode.c` | **User mode:** what a process is; FPU state, SMEP/SMAP, the `syscall` instruction |
+| 24 | `src/proc/process.h`, `src/arch/x86_64/user_mode.c`, `src/lib/stack_protector.c` | **User mode:** what a process is; FPU state, SMEP/SMAP/UMIP, the `syscall` instruction, the stack canary |
 | 25 | `src/arch/x86_64/gdt.c`, `user_entry.asm` | Ring 3 segments; entering user mode and coming back on a system call |
 | 26 | `src/abi/syscall.h`, `src/proc/syscall.c`, `uaccess.c` | The system call interface, and never trusting a program's pointers |
 | 27 | `src/mm/vmm.c` (address spaces), `src/proc/process_memory.c` | One address space per process; memory regions |
@@ -568,7 +572,7 @@ This builds a special test ISO, boots it in QEMU without a window, runs
 every kernel test and prints `ALL KERNEL TESTS PASSED` (or what failed, with
 file and line). It needs QEMU installed. Add `TEST_UEFI=1` to test with UEFI
 firmware (needs the `ovmf` package), `TEST_CPU=max` to test on a CPU
-model with SMEP/SMAP (when KVM isn't available), or `TEST_SMP=4` to give
+model with SMEP/SMAP/UMIP (when KVM isn't available), or `TEST_SMP=4` to give
 the machine 4 processors (they really run at the same time: QEMU uses one
 host thread per processor).
 
@@ -659,7 +663,7 @@ this in WSL:
 addr2line -f -e build/kernel.elf 0xffffffff80003220
 ```
 
-Try `crash divide`, `crash pagefault`, `crash stack`, `crash overflow`, `crash mutex` or `crash assert` in
+Try `crash divide`, `crash pagefault`, `crash stack`, `crash overflow`, `crash smash` (the stack canary), `crash mutex` or `crash assert` in
 the shell to see each kind of report. Use the same `build/kernel.elf` the ISO
 was built from, or the addresses won't match.
 

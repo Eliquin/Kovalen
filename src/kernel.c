@@ -77,6 +77,7 @@
 #include "sched/thread.h"
 #include "drivers/rtc.h"
 #include "arch/x86_64/user_mode.h"
+#include "lib/stack_protector.h"
 #include "proc/programs.h"
 #include "proc/syscall_display.h"
 #include "drivers/pci.h"
@@ -545,6 +546,8 @@ __attribute__((noreturn)) static void kmain_phase2(void)
                 cpu_has_smep() ? "on" : "not supported by this CPU");
     klog_detail("SMAP (kernel never reads user memory by accident): %s",
                 cpu_has_smap() ? "on" : "not supported by this CPU");
+    klog_detail("UMIP (programs can't see where the kernel's tables are): %s",
+                cpu_has_umip() ? "on" : "not supported by this CPU");
     log_programs();
 
     /* Everything is ready: let interrupts in! From now on the timer
@@ -657,8 +660,13 @@ __attribute__((noreturn)) static void kmain_phase2(void)
  * The entry point. Limine jumps here. It must never return - there is
  * nothing to return TO.
  * -------------------------------------------------------------------------- */
+__attribute__((no_stack_protector))     /* it sets the canary: see below */
 void kmain(void)
 {
+    /* Before anything else: the secret stack canary (lib/stack_protector.c).
+     * Every function that returns after this checks it. */
+    stack_protector_init();
+
     /* 0. This CPU's own data (percpu.h) - before anything takes a lock:
      *    every spinlock records which CPU holds it, and the preemption
      *    counter lives there. */

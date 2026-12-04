@@ -30,7 +30,10 @@ LIMINE_VERSION := v9.6.7-binary
 #
 #   -Werror               every warning is an error: warnings are often bugs
 #   -ffreestanding        no C standard library exists - we ARE the OS!
-#   -fno-stack-protector  the stack protector needs library support we lack
+#   -fstack-protector-strong -mstack-protector-guard=global
+#                         a secret "canary" before the return address of
+#                         every function with an array: an overflow is
+#                         caught before it returns (lib/stack_protector.c)
 #   -fno-PIC -fno-PIE     our code lives at one fixed address
 #   -fno-omit-frame-pointer
 #                         keep the "frame pointer" (rbp) chain, so panic()
@@ -57,7 +60,8 @@ LIMINE_VERSION := v9.6.7-binary
 #                         so changing a header rebuilds exactly the right files
 # -----------------------------------------------------------------------------
 CFLAGS := -std=gnu11 -O2 -g -Wall -Wextra -Werror \
-          -ffreestanding -fno-stack-protector -fno-stack-check \
+          -ffreestanding -fstack-protector-strong -mstack-protector-guard=global \
+          -fno-stack-check \
           -fno-PIC -fno-PIE -fno-omit-frame-pointer -m64 -march=x86-64 \
           -mno-80387 -mno-mmx -mno-sse -mno-sse2 \
           -mno-red-zone -mcmodel=kernel \

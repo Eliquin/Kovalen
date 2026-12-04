@@ -95,6 +95,10 @@ kernel and other apps keep running.
       another program used them in between)
 - [x] SMEP and SMAP when the CPU has them: the kernel can't run user code,
       and only touches user memory through checked copy functions
+- [x] UMIP when the CPU has it: programs can't read where the GDT/IDT are
+      (`sgdt`, `sidt`, ...); the kernel built with `-fstack-protector-strong`
+      and a canary picked at boot (RDRAND), so a stack overflow stops the
+      kernel with a report naming the function
 - [x] System calls via the `syscall` instruction; every argument checked
 - [x] Load programs from ELF files (strictly validated, W^X per page);
       the bootloader loads them as modules until we have a disk (Stage 5)

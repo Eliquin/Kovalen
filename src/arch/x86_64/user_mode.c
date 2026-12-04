@@ -51,12 +51,14 @@ extern void syscall_entry(void);
 
 bool smap_enabled;
 static bool smep_enabled;
+static bool umip_enabled;
 
 /* What the FPU looks like right after a reset (fninit). */
 static uint8_t clean_fpu_state[FPU_STATE_SIZE] __attribute__((aligned(16)));
 
 bool cpu_has_smep(void) { return smep_enabled; }
 bool cpu_has_smap(void) { return smap_enabled; }
+bool cpu_has_umip(void) { return umip_enabled; }
 
 void fpu_save(void *state)
 {
@@ -114,6 +116,13 @@ static void protections_setup(void)
         cr4 |= CR4_SMAP;
         smap_enabled = true;
     }
+    /* UMIP: sgdt, sidt, sldt, smsw and str work only in the kernel. In
+     * ring 3 they would tell a program where the kernel keeps its tables
+     * - a first step to attacking them. */
+    if (ecx & (1u << 2)) {
+        cr4 |= CR4_UMIP;
+        umip_enabled = true;
+    }
     write_cr4(cr4);
 }
 
@@ -140,7 +149,7 @@ void user_mode_init(void)
 void user_mode_init_cpu(void)
 {
     /* The same as the boot CPU, minus what is decided once for all: the
-     * clean FPU image and whether SMEP/SMAP are in use (every CPU of a
+     * clean FPU image and whether SMEP/SMAP/UMIP are in use (every CPU of a
      * machine has the same features). */
     fpu_enable();
     uint32_t mxcsr = 0x1F80;
@@ -151,6 +160,8 @@ void user_mode_init_cpu(void)
         cr4 |= CR4_SMEP;
     if (smap_enabled)
         cr4 |= CR4_SMAP;
+    if (umip_enabled)
+        cr4 |= CR4_UMIP;
     write_cr4(cr4);
     syscall_setup();
 }

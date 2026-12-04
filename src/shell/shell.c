@@ -291,6 +291,19 @@ __attribute__((noinline)) static uint64_t recurse_forever(uint64_t depth)
     return recurse_forever(depth + 1) + buffer[0];
 }
 
+/* Write `count` bytes into a 16-byte array: more than 16 run over the
+ * stack canary, and the check on return stops the kernel. */
+__attribute__((noinline))
+static void overflow_an_array(size_t count)
+{
+    char buffer[16];
+    char *p = buffer;
+    __asm__ volatile ("" : "+r"(p));    /* hide the size from the compiler */
+    for (size_t i = 0; i < count; i++)
+        p[i] = 'A';
+    __asm__ volatile ("" : : "r"(buffer) : "memory");
+}
+
 static void cmd_crash(const char *args)
 {
     if (strcmp(args, "divide") == 0) {
@@ -315,6 +328,9 @@ static void cmd_crash(const char *args)
     } else if (strcmp(args, "overflow") == 0) {
         kprintf("Recursing forever on purpose, until the stack overflows...\n");
         recurse_forever(0);
+    } else if (strcmp(args, "smash") == 0) {
+        kprintf("Writing past the end of an array on the stack on purpose...\n");
+        overflow_an_array(64);
     } else if (strcmp(args, "mutex") == 0) {
         kprintf("Locking the same mutex twice on purpose...\n");
         static struct mutex demo = MUTEX_INIT(demo, "crash demo");
@@ -326,7 +342,7 @@ static void cmd_crash(const char *args)
         __asm__ volatile ("" : "+r"(two));   /* hide the value from the optimiser */
         KASSERT(two + two == 5);
     } else {
-        kprintf("Usage: crash divide | pagefault | stack | overflow | mutex | assert\n"
+        kprintf("Usage: crash divide | pagefault | stack | overflow | smash | mutex | assert\n"
                 "Each stops the kernel with an error report.\n");
     }
 }

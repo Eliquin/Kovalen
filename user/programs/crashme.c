@@ -18,6 +18,8 @@
  *   port        try to read an I/O port (privileged)
  *   cr3         try to read a control register (privileged)
  *   int3        breakpoint instruction (not allowed from user mode here)
+ *   sgdt        ask where the kernel's descriptor table is (blocked by UMIP;
+ *               on a CPU without UMIP it works: "did not crash")
  *   stack       endless recursion until the stack runs out
  *   noncanonical  use an address in the "hole" of x86_64 addresses
  *   abort       a failed assert() in the C library (a normal exit, code 134)
@@ -85,6 +87,11 @@ int main(int argc, char **argv)
     }
     if (strcmp(mode, "int3") == 0)
         __asm__ volatile ("int3");
+    if (strcmp(mode, "sgdt") == 0) {
+        struct __attribute__((packed)) { uint16_t limit; uint64_t base; } gdt;
+        __asm__ volatile ("sgdt %0" : "=m"(gdt));
+        printf("crashme: the GDT is at %p\n", (void *)gdt.base);
+    }
     if (strcmp(mode, "stack") == 0)
         return recurse(0);
     if (strcmp(mode, "noncanonical") == 0)

@@ -23,6 +23,7 @@
 #include "input/input.h"
 #include "fs/vfs.h"
 #include "test/ktest.h"
+#include "arch/x86_64/user_mode.h"
 
 /* Start a program (from the kernel) and wait for its exit code. Returns
  * the exit code, or the spawn error (which are all > -100). */
@@ -152,6 +153,10 @@ KTEST(every_kind_of_crash_ends_only_the_crashing_process)
             return;
         }
     }
+    /* UMIP: a program may not learn where the kernel's tables are (on a
+     * CPU without UMIP, sgdt works and crashme reports "did not crash"). */
+    KCHECK_EQ(RUN("crashme", "sgdt"),
+              cpu_has_umip() ? EXIT_CRASHED(EXCEPTION_GENERAL_PROTECTION) : 1);
     /* And the system is fine: programs still run normally. */
     KCHECK_EQ(RUN("args", "after", "crashes"), 3);
 }

@@ -16,6 +16,7 @@ void user_mode_init_cpu(void);
 /* Which protections the CPU offers (for `info` and the boot log). */
 bool cpu_has_smep(void);
 bool cpu_has_smap(void);
+bool cpu_has_umip(void);   /* programs can't use sgdt, sidt, sldt, smsw, str */
 
 /* The kernel stack used when the running thread enters the kernel from
  * user mode (by interrupt or syscall). Called on every thread switch. */
