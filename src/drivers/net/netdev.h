@@ -1,0 +1,142 @@
+/*
+ * netdev.h - network adapters: what every network card driver provides,
+ * and the small layer that holds them together.
+ *
+ * WHAT A NETWORK CARD DOES
+ * Much less than one might think. It sends and receives ETHERNET FRAMES:
+ * up to 1514 bytes, starting with the receiver's and the sender's MAC
+ * address (6 bytes each, burnt into each card) and a type ("IPv4",
+ * "ARP"). Everything else - IP addresses, ping, DHCP - is software, the
+ * "network stack" (src/net/). The card also tells whether a cable is
+ * plugged in and a partner answers at the other end: the LINK, with its
+ * speed (10, 100 or 1000 Mbit/s).
+ *
+ * Like a disk controller, a network card moves the data by DMA: the driver
+ * gives it RINGS of "descriptors" in RAM, each pointing at a buffer. For
+ * receiving, empty buffers the card fills as frames arrive; for sending,
+ * full buffers it reads and sends. See e1000.c - the simplest real one.
+ *
+ * THIS LAYER
+ *   - drivers register their adapters (netdev_register): a name, the MAC
+ *     address, and two functions - transmit a frame, and poll (collect
+ *     received frames, notice link changes);
+ *   - one kernel thread, "net", calls every adapter's poll: woken by the
+ *     adapters' interrupts, and in any case at least every 100 ms (every
+ *     10 ms while an adapter's interrupts have not been seen working) - so
+ *     a pulled cable is noticed within a fraction of a second, even on
+ *     a machine whose interrupt routing is broken;
+ *   - received frames go to ONE receiver (the network stack), on that
+ *     thread; counters (packets, bytes, drops) are kept here for all.
+ *
+ * Nothing on the receive or send path allocates memory: the rings are
+ * made once, when the adapter starts.
+ */
+#ifndef DRIVERS_NET_NETDEV_H
+#define DRIVERS_NET_NETDEV_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "abi/net.h"
+
+#define ETH_ALEN        6           /* bytes in a MAC address                 */
+#define ETH_HEADER      14          /* destination, source, type              */
+#define ETH_FRAME_MAX   1514        /* header + 1500 bytes of data (no CRC)   */
+#define ETH_FRAME_MIN   60          /* shorter frames are padded with zeros   */
+
+struct netdev;
+
+struct netdev_ops {
+    /* Queue one frame (ETH_HEADER..ETH_FRAME_MAX bytes) for sending; it is
+     * copied, so the caller may reuse its buffer at once. 0, -EAGAIN (the
+     * ring is full), -ENETDOWN (no link) or -EIO (the card is gone). Any
+     * thread; must not sleep. */
+    int  (*transmit)(struct netdev *dev, const void *frame, size_t length);
+    /* Called on the "net" thread only: hand every received frame to
+     * netdev_receive(), and report the link with netdev_set_link(). */
+    void (*poll)(struct netdev *dev);
+};
+
+/* IPv4 settings of an adapter: owned by the network stack (src/net/),
+ * kept here so one place describes an adapter completely. */
+struct netdev_ipv4 {
+    uint32_t address, netmask, gateway, dns;    /* 0 = none */
+    bool     from_dhcp;
+    uint64_t lease_end_ms;                      /* uptime; 0 = forever / none */
+};
+
+struct netdev {
+    /* --- filled in by the driver before netdev_register --- */
+    char     name[NET_NAME_MAX];        /* "Intel 82540EM (e1000)"            */
+    char     driver[16];                /* "e1000"                            */
+    char     location[16];              /* "00:03.0"                          */
+    uint8_t  mac[ETH_ALEN];
+    bool     has_irq;                   /* an interrupt handler is installed  */
+    const struct netdev_ops *ops;
+    void    *driver_data;
+
+    /* --- filled in by this layer --- */
+    uint32_t index;                     /* 0, 1, ...                          */
+    char     ifname[8];                 /* "eth0"                             */
+    bool     link_up, full_duplex;      /* netdev_set_link() changes these   */
+    uint32_t speed_mbps;
+    bool     link_known;                /* set_link was called at least once  */
+    uint64_t interrupts;                /* the driver counts its interrupts  */
+
+    /* Counters: only ever grow; updated with atomic adds. */
+    uint64_t rx_packets, rx_bytes, tx_packets, tx_bytes;
+    uint64_t rx_dropped, tx_dropped, rx_errors, link_changes;
+
+    struct netdev_ipv4 ip;              /* the stack's, under its lock        */
+};
+
+/* Find the adapters on the PCI bus and start their drivers, and the "net"
+ * thread. Logs what it found (also cards without a driver). Never waits
+ * long: a card that doesn't answer is given up after a short time. */
+void netdev_init(void);
+
+/* For drivers. register: 0, or -ENOSPC (NET_ADAPTERS_MAX already). */
+int  netdev_register(struct netdev *dev);
+void netdev_set_link(struct netdev *dev, bool up, uint32_t speed_mbps, bool full_duplex);
+void netdev_receive(struct netdev *dev, const void *frame, size_t length);
+void netdev_count_rx_error(struct netdev *dev);
+/* From an interrupt handler (or anywhere): "something happened, poll". */
+void netdev_kick(void);
+
+/* For everyone: send a frame (counts it), and look at the adapters. */
+int  netdev_transmit(struct netdev *dev, const void *frame, size_t length);
+size_t         netdev_count(void);
+struct netdev *netdev_at(size_t index);
+
+/* The network stack: who gets the received frames, and a function called
+ * on the "net" thread about every 100 ms (for timers: DHCP, ARP). */
+typedef void (*netdev_receiver_t)(struct netdev *dev, const uint8_t *frame, size_t length);
+void netdev_set_receiver(netdev_receiver_t receiver, void (*tick)(uint64_t now_ms));
+
+/* Grows whenever an adapter's link or address changes (NET_STATUS). */
+uint64_t netdev_generation(void);
+void     netdev_changed(void);
+
+/* Network controllers that were found but have no driver. */
+size_t      netdev_unsupported_count(void);
+const char *netdev_unsupported_name(size_t index);
+bool        netdev_wifi_present(void);
+
+/* Driver probes (e1000.c, rtl8168.c): 1 = an adapter of theirs, started;
+ * 0 = not theirs; -1 = theirs, but it failed to start (logged). */
+struct pci_device;
+int e1000_probe(const struct pci_device *pci);
+int rtl8168_probe(const struct pci_device *pci);
+
+/* For the tests: run a driver's start-up on registers that are plain RAM
+ * (a card that never answers properly). Returns what went wrong, or NULL.
+ * Must never hang, whatever the RAM holds. */
+const char *e1000_test_start(volatile uint8_t *regs, bool e1000e);
+const char *rtl8168_test_start(volatile uint8_t *regs);
+
+/* Wait for a 32-bit register to show `value` under `mask`, up to
+ * `timeout_ms`. False on a timeout, or when the register reads all ones
+ * (the device is gone - from the bus, or it never was a real one). */
+bool netdev_wait_reg32(volatile void *reg, uint32_t mask, uint32_t value, uint32_t timeout_ms);
+
+#endif

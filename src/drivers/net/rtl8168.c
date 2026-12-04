@@ -1,0 +1,569 @@
+/*
+ * rtl8168.c - Realtek's gigabit Ethernet chips: the RTL8111/8168 (PCI
+ * Express) and the older RTL8169 (PCI). The RTL8111 is the wired port of
+ * a great many laptops and mainboards - among them the Lenovo Legion 5
+ * this driver was written for. (QEMU has no model of it: its
+ * "-device rtl8139" is an older, different chip. So this driver has only
+ * been tested in pieces - see net_test.c - and is written to give up
+ * cleanly rather than guess: every wait has a time limit, and a chip that
+ * reads all ones or never leaves its reset is left alone.)
+ *
+ * THE SAME IDEA AS THE e1000 (e1000.c), DIFFERENT DETAILS
+ * Registers in memory (a BAR of 256 bytes or more). Two rings of 16-byte
+ * descriptors - but instead of HEAD/TAIL registers each descriptor has an
+ * OWN bit: set = it belongs to the chip. We set OWN on empty receive
+ * buffers; the chip fills one, clears OWN and writes the length. To send,
+ * we fill a buffer, set OWN, and knock on the TxPoll register; the chip
+ * sends the frame and clears OWN. The last descriptor has EOR ("end of
+ * ring") set, so the chip goes back to the first one.
+ *
+ *   opts1:  bit 31 OWN, 30 EOR, 29 first piece, 28 last piece,
+ *           bits 0-13 the length (buffer size, or the frame received)
+ *   opts2:  VLAN tags (not used)
+ *   addr:   the buffer's physical address
+ *
+ * THE LINK is shown by the PHYstatus register. The chip's PHY negotiates
+ * by itself; we only make sure it is powered up and negotiating (a
+ * previous operating system may have switched it off).
+ *
+ * CHIP VERSIONS. Realtek made dozens of versions under the same PCI id;
+ * bits of the TxConfig register (the "XID") say which. Linux's r8169
+ * driver has a page of special settings for each, and loads PHY firmware
+ * patches for some. We only do what all need, plus the two things the
+ * newer ones (RTL8168G and later, 2012 on - the Legion's included) can't
+ * receive without: the "RXDV gate" opened, and their own way of reaching
+ * the PHY (through "OCP" registers).
+ */
+#include "drivers/net/netdev.h"
+#include "drivers/pci.h"
+#include "drivers/timer.h"
+#include "arch/x86_64/idt.h"
+#include "arch/x86_64/cpu.h"
+#include "sched/thread.h"
+#include "sync/spinlock.h"
+#include "mm/pmm.h"
+#include "mm/vmm.h"
+#include "mm/memory.h"
+#include "mm/kheap.h"
+#include "lib/klog.h"
+#include "lib/kprintf.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+
+/* Registers. */
+#define REG_IDR0        0x00            /* the MAC address, 6 bytes            */
+#define REG_MAR0        0x08            /* multicast filter, 8 bytes           */
+#define REG_TNPDS       0x20            /* transmit ring address (64-bit)      */
+#define REG_CHIPCMD     0x37
+#define REG_TXPOLL      0x38
+#define REG_INTRMASK    0x3C            /* 16-bit                              */
+#define REG_INTRSTATUS  0x3E            /* 16-bit; write 1s to clear           */
+#define REG_TXCONFIG    0x40
+#define REG_RXCONFIG    0x44
+#define REG_CFG9346     0x50            /* unlocks the configuration registers */
+#define REG_PHYAR       0x60            /* PHY access, older chips             */
+#define REG_PHYSTATUS   0x6C
+#define REG_GPHY_OCP    0xB8            /* PHY access, RTL8168G and later      */
+#define REG_RXMAXSIZE   0xDA
+#define REG_CPLUSCMD    0xE0
+#define REG_INTRMITIGATE 0xE2
+#define REG_RDSAR       0xE4            /* receive ring address (64-bit)       */
+#define REG_MAXTXPACKET 0xEC
+#define REG_MISC        0xF0
+
+#define CMD_RESET       0x10
+#define CMD_RX_ENABLE   0x08
+#define CMD_TX_ENABLE   0x04
+#define TXPOLL_NPQ      0x40            /* "normal priority queue: look"       */
+#define CFG9346_UNLOCK  0xC0
+#define CFG9346_LOCK    0x00
+#define MISC_RXDV_GATED (1u << 19)
+
+#define INT_RX_OK       0x0001
+#define INT_RX_ERR      0x0002
+#define INT_RX_NO_DESC  0x0010
+#define INT_LINK_CHANGE 0x0020
+#define INT_RX_FIFO     0x0040
+#define INT_SYSTEM_ERR  0x8000
+#define INT_WANTED      (INT_RX_OK | INT_RX_ERR | INT_RX_NO_DESC | INT_LINK_CHANGE | \
+                         INT_RX_FIFO | INT_SYSTEM_ERR)
+
+#define RX_ACCEPT_MINE      0x02
+#define RX_ACCEPT_MULTICAST 0x04
+#define RX_ACCEPT_BROADCAST 0x08
+#define RX_ACCEPT       (RX_ACCEPT_MINE | RX_ACCEPT_BROADCAST)
+
+#define PHY_LINK        0x02
+#define PHY_FULL_DUPLEX 0x01
+#define PHY_10          0x04
+#define PHY_100         0x08
+#define PHY_1000        0x10
+
+#define DESC_OWN        (1u << 31)
+#define DESC_EOR        (1u << 30)
+#define DESC_FIRST      (1u << 29)
+#define DESC_LAST       (1u << 28)
+#define RX_ERROR        (1u << 21)      /* RxRES: CRC, runt, too long, ...     */
+#define DESC_LENGTH     0x3FFFu
+
+#define RX_COUNT        64
+#define TX_COUNT        32
+#define BUFFER_SIZE     2048
+#define RESET_TIMEOUT_MS 100
+
+struct desc {
+    uint32_t opts1, opts2;
+    uint64_t address;
+};
+_Static_assert(sizeof(struct desc) == 16, "RTL8168 descriptors are 16 bytes");
+
+/* The chip families, from the XID bits of TxConfig (as in Linux's r8169).
+ * `generation`: 0 = RTL8169/8168B..D, 1 = 8168E/F, 2 = 8168G and later. */
+struct family {
+    uint16_t mask, xid;
+    const char *name;
+    uint8_t generation;
+};
+
+static const struct family families[] = {
+    { 0x7cf, 0x502, "RTL8168EP", 2 },
+    { 0x7cf, 0x54a, "RTL8168FP", 2 },
+    { 0x7cf, 0x54b, "RTL8168FP", 2 },
+    { 0x7cf, 0x541, "RTL8168H/8111H", 2 },
+    { 0x7cf, 0x5c8, "RTL8168G/8111G", 2 },
+    { 0x7cf, 0x509, "RTL8168G/8111G", 2 },
+    { 0x7cf, 0x4c1, "RTL8168G/8111G", 2 },
+    { 0x7cf, 0x4c0, "RTL8168G/8111G", 2 },
+    { 0x7c8, 0x488, "RTL8168F/8411", 1 },
+    { 0x7cf, 0x481, "RTL8168F/8111F", 1 },
+    { 0x7cf, 0x480, "RTL8168F/8111F", 1 },
+    { 0x7c8, 0x2c8, "RTL8168E-VL/8111E-VL", 1 },
+    { 0x7cf, 0x2c1, "RTL8168E/8111E", 1 },
+    { 0x7c8, 0x2c0, "RTL8168E/8111E", 1 },
+    { 0x7c8, 0x280, "RTL8168D/8111D", 0 },
+    { 0x7c8, 0x3c0, "RTL8168C/8111C", 0 },
+    { 0x7c8, 0x380, "RTL8168B/8111B", 0 },
+    { 0x7c8, 0x300, "RTL8168B/8111B", 0 },
+    { 0xfc8, 0x980, "RTL8169SC/8110SC", 0 },
+    { 0xfc8, 0x180, "RTL8169SB/8110SB", 0 },
+    { 0xfc8, 0x100, "RTL8169SB/8110SB", 0 },
+    { 0xfc8, 0x040, "RTL8169SC", 0 },
+    { 0xfc8, 0x008, "RTL8169S/8110S", 0 },
+    { 0xfc8, 0x000, "RTL8169", 0 },
+};
+
+struct rtl {
+    struct netdev dev;
+    volatile uint8_t *regs;
+    size_t regs_size;
+    const struct family *family;        /* NULL: a version we don't know       */
+    uint32_t xid;
+    bool dead;
+    struct desc *rx, *tx;
+    uint8_t *rx_buffers, *tx_buffers;
+    phys_addr_t rx_phys, tx_phys, rx_buffers_phys, tx_buffers_phys;
+    uint32_t rx_next, tx_next;
+    struct spinlock tx_lock;
+    int irq;
+    const char *phy_note;               /* what phy_power_up did, or NULL      */
+};
+
+static inline uint8_t  r8(struct rtl *r, uint32_t reg)  { return *(volatile uint8_t *)(r->regs + reg); }
+static inline uint16_t r16(struct rtl *r, uint32_t reg) { return *(volatile uint16_t *)(r->regs + reg); }
+static inline uint32_t r32(struct rtl *r, uint32_t reg) { return *(volatile uint32_t *)(r->regs + reg); }
+static inline void w8(struct rtl *r, uint32_t reg, uint8_t v)   { *(volatile uint8_t *)(r->regs + reg) = v; }
+static inline void w16(struct rtl *r, uint32_t reg, uint16_t v) { *(volatile uint16_t *)(r->regs + reg) = v; }
+static inline void w32(struct rtl *r, uint32_t reg, uint32_t v) { *(volatile uint32_t *)(r->regs + reg) = v; }
+
+/* Exported for the tests: which family an XID belongs to (NULL: unknown). */
+const char *rtl8168_family_name(uint32_t xid);
+uint32_t rtl8168_link_speed(uint8_t phy_status);
+
+static const struct family *find_family(uint32_t xid)
+{
+    for (size_t i = 0; i < sizeof families / sizeof families[0]; i++)
+        if ((xid & families[i].mask) == families[i].xid)
+            return &families[i];
+    return NULL;
+}
+
+const char *rtl8168_family_name(uint32_t xid)
+{
+    const struct family *f = find_family(xid);
+    return f != NULL ? f->name : NULL;
+}
+
+/* Unknown versions are newer than the table (it ends where Realtek's
+ * 2.5-gigabit chips, with another PCI id, begin): treat them as such. */
+static int generation(const struct rtl *r)
+{
+    return r->family != NULL ? r->family->generation : 2;
+}
+
+uint32_t rtl8168_link_speed(uint8_t phy_status)
+{
+    if (!(phy_status & PHY_LINK))
+        return 0;
+    if (phy_status & PHY_1000)
+        return 1000;
+    if (phy_status & PHY_100)
+        return 100;
+    return 10;
+}
+
+/* ------------------------------------------------------------- the PHY -- */
+
+/* Wait (briefly, spinning) until `reg & flag` is set or clear. */
+static bool wait_flag32(struct rtl *r, uint32_t reg, uint32_t flag, bool set)
+{
+    uint64_t deadline = timer_deadline_ms(3);
+    for (;;) {
+        uint32_t v = r32(r, reg);
+        if (v == 0xFFFFFFFFu)
+            return false;
+        if (((v & flag) != 0) == set)
+            return true;
+        if (timer_ticks() >= deadline)
+            return false;
+        cpu_relax();
+    }
+}
+
+/* PHY registers of page 0 (the standard ones: 0 = BMCR, 1 = BMSR, ...).
+ * Older chips use PHYAR; the G family and later reach the PHY's registers
+ * at OCP addresses 0xA400 + 2 * reg. Return -1 on a timeout. */
+static int phy_read(struct rtl *r, uint32_t reg)
+{
+    if (generation(r) >= 2) {
+        w32(r, REG_GPHY_OCP, (0xA400 + reg * 2) << 15);
+        if (!wait_flag32(r, REG_GPHY_OCP, 1u << 31, true))
+            return -1;
+        return (int)(r32(r, REG_GPHY_OCP) & 0xFFFF);
+    }
+    w32(r, REG_PHYAR, (reg & 0x1F) << 16);
+    if (!wait_flag32(r, REG_PHYAR, 1u << 31, true))
+        return -1;
+    return (int)(r32(r, REG_PHYAR) & 0xFFFF);
+}
+
+static bool phy_write(struct rtl *r, uint32_t reg, uint16_t value)
+{
+    if (generation(r) >= 2) {
+        w32(r, REG_GPHY_OCP, 1u << 31 | (0xA400 + reg * 2) << 15 | value);
+        return wait_flag32(r, REG_GPHY_OCP, 1u << 31, false);
+    }
+    w32(r, REG_PHYAR, 1u << 31 | (reg & 0x1F) << 16 | value);
+    return wait_flag32(r, REG_PHYAR, 1u << 31, false);
+}
+
+#define BMCR_RESTART_AUTONEG (1u << 9)
+#define BMCR_POWER_DOWN      (1u << 11)
+#define BMCR_AUTONEG         (1u << 12)
+
+/* Make sure the PHY is on and negotiating. Returns what it did, for the log. */
+static const char *phy_power_up(struct rtl *r)
+{
+    if (generation(r) < 2 && !phy_write(r, 0x1F, 0))  /* page 0 */
+        return "PHY not reachable";
+    int bmcr = phy_read(r, 0);
+    if (bmcr < 0)
+        return "PHY not reachable";
+    if (!(bmcr & BMCR_POWER_DOWN) && (bmcr & BMCR_AUTONEG))
+        return NULL;
+    if (!phy_write(r, 0, BMCR_AUTONEG | BMCR_RESTART_AUTONEG))
+        return "PHY not reachable";
+    return "PHY was switched off or fixed; now negotiating";
+}
+
+/* -------------------------------------------------------- send, receive -- */
+
+static int rtl_transmit(struct netdev *dev, const void *frame, size_t length)
+{
+    struct rtl *r = dev->driver_data;
+    if (r->dead)
+        return -EIO;
+    if (!dev->link_up)
+        return -ENETDOWN;
+    uint64_t flags = spin_lock_irqsave(&r->tx_lock);
+    uint32_t i = r->tx_next;
+    volatile struct desc *d = &r->tx[i];
+    if (d->opts1 & DESC_OWN) {
+        spin_unlock_irqrestore(&r->tx_lock, flags);
+        return -EAGAIN;
+    }
+    uint8_t *buffer = r->tx_buffers + (size_t)i * BUFFER_SIZE;
+    memcpy(buffer, frame, length);
+    if (length < ETH_FRAME_MIN) {               /* this chip doesn't pad */
+        memset(buffer + length, 0, ETH_FRAME_MIN - length);
+        length = ETH_FRAME_MIN;
+    }
+    d->address = r->tx_buffers_phys + (uint64_t)i * BUFFER_SIZE;
+    d->opts2 = 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);    /* address before OWN */
+    d->opts1 = DESC_OWN | DESC_FIRST | DESC_LAST | (i == TX_COUNT - 1 ? DESC_EOR : 0) |
+               (uint32_t)length;
+    r->tx_next = (i + 1) % TX_COUNT;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    w8(r, REG_TXPOLL, TXPOLL_NPQ);
+    spin_unlock_irqrestore(&r->tx_lock, flags);
+    return 0;
+}
+
+static void update_link(struct rtl *r)
+{
+    uint8_t phy = r8(r, REG_PHYSTATUS);
+    if (phy == 0xFF && r32(r, REG_TXCONFIG) == 0xFFFFFFFFu) {
+        if (!r->dead)
+            klog_warn("%s: the network chip stopped answering", r->dev.ifname);
+        r->dead = true;
+        netdev_set_link(&r->dev, false, 0, false);
+        return;
+    }
+    netdev_set_link(&r->dev, (phy & PHY_LINK) != 0, rtl8168_link_speed(phy),
+                    (phy & PHY_FULL_DUPLEX) != 0);
+}
+
+static void give_rx(struct rtl *r, uint32_t i)
+{
+    r->rx[i].opts2 = 0;
+    r->rx[i].address = r->rx_buffers_phys + (uint64_t)i * BUFFER_SIZE;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    r->rx[i].opts1 = DESC_OWN | (i == RX_COUNT - 1 ? DESC_EOR : 0) | BUFFER_SIZE;
+}
+
+static void rtl_poll(struct netdev *dev)
+{
+    struct rtl *r = dev->driver_data;
+    if (r->dead)
+        return;
+    update_link(r);
+    if (r->dead)
+        return;
+    for (int n = 0; n < RX_COUNT; n++) {
+        uint32_t i = r->rx_next;
+        uint32_t status = ((volatile struct desc *)&r->rx[i])->opts1;
+        if (status & DESC_OWN)
+            break;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t length = status & DESC_LENGTH;
+        bool whole = (status & (DESC_FIRST | DESC_LAST)) == (DESC_FIRST | DESC_LAST);
+        if ((status & RX_ERROR) || !whole || length < 4 || length > BUFFER_SIZE)
+            netdev_count_rx_error(dev);
+        else                                    /* the length includes the CRC */
+            netdev_receive(dev, r->rx_buffers + (size_t)i * BUFFER_SIZE, length - 4);
+        give_rx(r, i);
+        r->rx_next = (i + 1) % RX_COUNT;
+    }
+}
+
+static const struct netdev_ops rtl_ops = {
+    .transmit = rtl_transmit,
+    .poll = rtl_poll,
+};
+
+static bool rtl_irq(void *context)
+{
+    struct rtl *r = context;
+    uint16_t status = r16(r, REG_INTRSTATUS);
+    if (status == 0xFFFF || !(status & INT_WANTED))
+        return false;
+    w16(r, REG_INTRSTATUS, status);             /* acknowledge */
+    __atomic_fetch_add(&r->dev.interrupts, 1, __ATOMIC_RELAXED);
+    netdev_kick();
+    return true;
+}
+
+/* ----------------------------------------------------------- starting -- */
+
+static bool wait_reset(struct rtl *r)
+{
+    uint64_t deadline = timer_deadline_ms(RESET_TIMEOUT_MS);
+    for (;;) {
+        uint8_t cmd = r8(r, REG_CHIPCMD);
+        if (cmd == 0xFF)
+            return false;
+        if (!(cmd & CMD_RESET))
+            return true;
+        if (timer_ticks() >= deadline)
+            return false;
+        thread_sleep_ms(1);
+    }
+}
+
+static bool mac_valid(const uint8_t mac[6])
+{
+    static const uint8_t zero[6], ones[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    return memcmp(mac, zero, 6) != 0 && memcmp(mac, ones, 6) != 0 && !(mac[0] & 1);
+}
+
+/* Bring the chip up; NULL, or what went wrong. `r->regs` may be RAM in the
+ * tests: this must return within its time limits whatever it reads. */
+static const char *rtl_start(struct rtl *r)
+{
+    uint32_t txconfig = r32(r, REG_TXCONFIG);
+    if (txconfig == 0xFFFFFFFFu)
+        return "the chip does not answer (registers read all ones)";
+    r->xid = (txconfig >> 20) & 0xFCF;
+    r->family = find_family(r->xid);
+
+    /* Quiet, then reset (the PHY keeps its settings). */
+    w16(r, REG_INTRMASK, 0);
+    w16(r, REG_INTRSTATUS, 0xFFFF);
+    w8(r, REG_CHIPCMD, CMD_RESET);
+    if (!wait_reset(r))
+        return "the chip does not come out of reset";
+
+    for (int i = 0; i < 6; i++)
+        r->dev.mac[i] = r8(r, REG_IDR0 + i);
+    if (!mac_valid(r->dev.mac))
+        return "no valid MAC address";
+
+    r->rx_phys = pmm_alloc_page_zeroed();
+    r->tx_phys = pmm_alloc_page_zeroed();
+    r->rx_buffers_phys = pmm_alloc_pages(RX_COUNT * BUFFER_SIZE / PAGE_SIZE);
+    r->tx_buffers_phys = pmm_alloc_pages(TX_COUNT * BUFFER_SIZE / PAGE_SIZE);
+    if (!r->rx_phys || !r->tx_phys || !r->rx_buffers_phys || !r->tx_buffers_phys)
+        return "out of memory for the rings";
+    r->rx = phys_to_virt(r->rx_phys);
+    r->tx = phys_to_virt(r->tx_phys);
+    r->rx_buffers = phys_to_virt(r->rx_buffers_phys);
+    r->tx_buffers = phys_to_virt(r->tx_buffers_phys);
+    for (uint32_t i = 0; i < RX_COUNT; i++)
+        give_rx(r, i);
+    r->tx[TX_COUNT - 1].opts1 = DESC_EOR;       /* the others: 0, ours */
+    r->rx_next = r->tx_next = 0;
+
+    /* The order follows Linux's rtl_hw_start(): configuration while
+     * unlocked, then switch on, then the receive and send settings. */
+    w8(r, REG_CFG9346, CFG9346_UNLOCK);
+    if (generation(r) >= 2)
+        w32(r, REG_MISC, r32(r, REG_MISC) & ~MISC_RXDV_GATED);
+    w8(r, REG_MAXTXPACKET, 0x3F);               /* (8064 >> 7): no early send */
+    w16(r, REG_INTRMITIGATE, 0);
+    w16(r, REG_RXMAXSIZE, ETH_FRAME_MAX + 4 + 4 + 1);   /* + CRC, + VLAN tag */
+    w32(r, REG_TNPDS, (uint32_t)r->tx_phys);
+    w32(r, REG_TNPDS + 4, (uint32_t)(r->tx_phys >> 32));
+    w32(r, REG_RDSAR, (uint32_t)r->rx_phys);
+    w32(r, REG_RDSAR + 4, (uint32_t)(r->rx_phys >> 32));
+    w8(r, REG_CFG9346, CFG9346_LOCK);
+    (void)r8(r, REG_CHIPCMD);                   /* make sure the writes arrived */
+    w8(r, REG_CHIPCMD, CMD_RX_ENABLE | CMD_TX_ENABLE);
+
+    /* Receive: DMA bursts unlimited; the newer chips' own bits. */
+    static const uint32_t rx_base[3] = { 0xE700, 0xC700, 0xCF00 };
+    w32(r, REG_RXCONFIG, rx_base[generation(r)] | RX_ACCEPT);
+    w32(r, REG_MAR0, 0);
+    w32(r, REG_MAR0 + 4, 0);
+    /* Send: DMA bursts unlimited, the standard gap between frames (and
+     * the newer chips' automatic FIFO). */
+    w32(r, REG_TXCONFIG, 7u << 8 | 3u << 24 | (generation(r) >= 1 ? 1u << 7 : 0));
+
+    r->phy_note = phy_power_up(r);              /* logged by the caller */
+    return NULL;
+}
+
+static void rtl_cleanup(struct rtl *r)
+{
+    if (r->regs != NULL && r32(r, REG_TXCONFIG) != 0xFFFFFFFFu) {
+        w16(r, REG_INTRMASK, 0);
+        w8(r, REG_CHIPCMD, 0);                  /* receive and send off */
+    }
+    if (r->rx_phys)
+        pmm_free_page(r->rx_phys);
+    if (r->tx_phys)
+        pmm_free_page(r->tx_phys);
+    if (r->rx_buffers_phys)
+        pmm_free_pages(r->rx_buffers_phys, RX_COUNT * BUFFER_SIZE / PAGE_SIZE);
+    if (r->tx_buffers_phys)
+        pmm_free_pages(r->tx_buffers_phys, TX_COUNT * BUFFER_SIZE / PAGE_SIZE);
+    r->rx_phys = r->tx_phys = r->rx_buffers_phys = r->tx_buffers_phys = 0;
+}
+
+const char *rtl8168_test_start(volatile uint8_t *regs)
+{
+    struct rtl r;
+    memset(&r, 0, sizeof r);
+    r.regs = regs;
+    const char *problem = rtl_start(&r);
+    rtl_cleanup(&r);
+    return problem;
+}
+
+int rtl8168_probe(const struct pci_device *pci)
+{
+    if (pci->vendor_id != 0x10EC)
+        return 0;
+    bool pcie;
+    switch (pci->device_id) {
+    case 0x8168: case 0x8161: pcie = true; break;      /* RTL8111/8168 */
+    case 0x8169: case 0x8167: pcie = false; break;     /* RTL8169, 8110 */
+    default: return 0;
+    }
+    /* The registers: the first memory BAR (BAR 2 on the 8168, BAR 1 on
+     * the 8169; BAR 0 is the same registers as I/O ports). */
+    const struct pci_bar *bar = NULL;
+    for (int i = 0; i < 6 && bar == NULL; i++)
+        if (!pci->bars[i].is_io && pci->bars[i].address != 0 && pci->bars[i].size >= 0x100)
+            bar = &pci->bars[i];
+    if (bar == NULL) {
+        klog_warn("Realtek network chip at %02x:%02x.%u: no register window", pci->bus,
+                  pci->slot, pci->function);
+        return -1;
+    }
+    struct rtl *r = kzalloc(sizeof *r);
+    if (r == NULL)
+        return -1;
+    r->tx_lock = (struct spinlock)SPINLOCK_INIT("rtl8168 tx");
+    r->irq = -1;
+    r->regs_size = bar->size;
+    r->regs = vmm_map_physical(bar->address, bar->size, VMM_WRITE | VMM_UNCACHED);
+    if (r->regs == NULL) {
+        kfree(r);
+        return -1;
+    }
+    pci_enable(pci, true);
+
+    const char *problem = rtl_start(r);
+    struct netdev *dev = &r->dev;
+    if (problem == NULL) {
+        ksnprintf(dev->name, sizeof dev->name, "Realtek %s (rtl8168)",
+                  pcie ? "RTL8111/8168" : "RTL8169");
+        strlcpy(dev->driver, "rtl8168", sizeof dev->driver);
+        ksnprintf(dev->location, sizeof dev->location, "%02x:%02x.%u", pci->bus, pci->slot,
+                  pci->function);
+        dev->ops = &rtl_ops;
+        dev->driver_data = r;
+        if (netdev_register(dev) < 0)
+            problem = "too many network adapters";
+    }
+    if (problem != NULL) {
+        klog_warn("Realtek network chip at %02x:%02x.%u: %s; not used", pci->bus, pci->slot,
+                  pci->function, problem);
+        rtl_cleanup(r);
+        vmm_unmap_physical((void *)r->regs, r->regs_size);
+        kfree(r);
+        return -1;
+    }
+
+    if (pci->irq_line < 16 && irq_register_shared(pci->irq_line, rtl_irq, r) == 0) {
+        r->irq = pci->irq_line;
+        dev->has_irq = true;
+        w16(r, REG_INTRSTATUS, 0xFFFF);
+        w16(r, REG_INTRMASK, INT_WANTED);
+    }
+    const uint8_t *m = dev->mac;
+    klog_ok("Network: %s at %s, %s, MAC %02x:%02x:%02x:%02x:%02x:%02x", dev->name,
+            dev->location, dev->ifname, m[0], m[1], m[2], m[3], m[4], m[5]);
+    klog_detail("Chip %s (XID %03x)%s", r->family ? r->family->name : "version unknown",
+                r->xid, r->family ? "" : ": treated as a recent one");
+    if (r->phy_note != NULL)
+        klog_detail("%s", r->phy_note);
+    if (r->irq >= 0)
+        klog_detail("Interrupts on IRQ %d", r->irq);
+    else
+        klog_detail("No interrupt line: the driver polls");
+    update_link(r);
+    if (!dev->link_up)
+        klog_info("%s: no link yet (cable unplugged, or still negotiating)", dev->ifname);
+    return 1;
+}

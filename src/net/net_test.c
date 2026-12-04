@@ -1,0 +1,175 @@
+/*
+ * net_test.c - the network stack and the system call, on the test
+ * machine's network card.
+ *
+ * `make test` gives the machine an Intel e1000 on QEMU's "user mode"
+ * network (tests/run-tests.sh): a pretend LAN with a DHCP server and a
+ * gateway at 10.0.2.2 that answers pings, all inside QEMU. On a machine
+ * without that card the hardware tests say "skipped" and pass; the
+ * argument checks run everywhere.
+ */
+#include "test/ktest.h"
+#include "net/net.h"
+#include "drivers/net/netdev.h"
+#include "drivers/timer.h"
+#include "proc/process.h"
+#include "proc/cred.h"
+#include "sched/thread.h"
+#include "lib/kprintf.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+
+#define TEST_MAC { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 }    /* run-tests.sh */
+
+/* The test machine's e1000, or NULL (then the test is skipped). */
+static struct netdev *test_adapter(const char *test)
+{
+    for (size_t i = 0; i < netdev_count(); i++) {
+        struct netdev *dev = netdev_at(i);
+        if (strcmp(dev->driver, "e1000") == 0)
+            return dev;
+    }
+    kprintf("      (%s: skipped - no e1000 network card in this machine)\n", test);
+    return NULL;
+}
+
+/* Wait up to `ms` for `condition` (re-evaluated every 10 ms). */
+#define WAIT_UNTIL(condition, ms) ({                                         \
+    uint64_t wait_end_ = timer_uptime_ms() + (ms);                           \
+    while (!(condition) && timer_uptime_ms() < wait_end_)                    \
+        thread_sleep_ms(10);                                                 \
+    (condition);                                                             \
+})
+
+KTEST(internet_checksum_is_rfc1071)
+{
+    /* A real IPv4 header (from RFC 1071's examples' usual companion):
+     * its checksum is 0xB861; with the checksum filled in, the sum over
+     * the whole header checks out as 0. */
+    uint8_t header[20] = { 0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11,
+                           0x00, 0x00, 0xC0, 0xA8, 0x00, 0x01, 0xC0, 0xA8, 0x00, 0xC7 };
+    KCHECK_EQ(net_checksum(header, 20), 0xB861);
+    put_be16(header + 10, 0xB861);
+    KCHECK_EQ(net_checksum(header, 20), 0);
+    uint8_t odd[3] = { 0x01, 0x02, 0x03 };          /* an odd length: padded with 0 */
+    KCHECK_EQ(net_checksum(odd, 3), (uint16_t)~(0x0102 + 0x0300));
+}
+
+KTEST(net_ping_rejects_impossible_addresses)
+{
+    struct net_ping_result r;
+    KCHECK_EQ(net_ping(0, 100, &r), -EINVAL);
+    KCHECK_EQ(net_ping(IPV4_BROADCAST, 100, &r), -EINVAL);
+    KCHECK_EQ(net_ping(NET_IPV4(239, 1, 2, 3), 100, &r), -EINVAL);
+    if (netdev_count() == 0)
+        KCHECK_EQ(net_ping(NET_IPV4(10, 0, 2, 2), 100, &r), -ENODEV);
+    /* Our own machine needs no network at all - if there is an adapter. */
+    if (netdev_count() > 0) {
+        KCHECK_EQ(net_ping(NET_IPV4(127, 0, 0, 1), 0, &r), 0);
+        KCHECK_EQ(r.address, NET_IPV4(127, 0, 0, 1));
+    }
+}
+
+KTEST(net_syscall_checks_its_arguments)
+{
+    /* The argument checks from user mode, as an ordinary user. */
+    const char *argv[] = { "nettest" };
+    struct cred user = CRED_USER;
+    struct process *p;
+    KCHECK_EQ(process_spawn_as("nettest", argv, 1, NULL, "/", 0, &user, &p), 0);
+    int code = -1;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    KCHECK_EQ(code, 0);
+}
+
+KTEST(e1000_is_found_with_qemus_mac_and_a_link)
+{
+    struct netdev *dev = test_adapter("e1000");
+    if (dev == NULL)
+        return;
+    static const uint8_t mac[ETH_ALEN] = TEST_MAC;
+    KCHECK_EQ(memcmp(dev->mac, mac, ETH_ALEN), 0);
+    KCHECK_STR_EQ(dev->name, "Intel 82540EM (e1000)");
+    KCHECK(WAIT_UNTIL(dev->link_up, 3000));
+    KCHECK_EQ(dev->speed_mbps, 1000);
+
+    struct net_status status;
+    net_get_status(&status);
+    KCHECK(status.adapters >= 1);
+    KCHECK(status.state == NET_STATE_LINK_UP || status.state == NET_STATE_ONLINE);
+    KCHECK(status.links_up >= 1);
+    struct net_adapter_info info;
+    KCHECK(net_get_adapter(dev->index, &info));
+    KCHECK_EQ(memcmp(info.mac, mac, ETH_ALEN), 0);
+    KCHECK(info.flags & NET_ADAPTER_LINK_UP);
+    KCHECK_STR_EQ(info.driver, "e1000");
+}
+
+KTEST(e1000_sends_a_frame_and_counts_it)
+{
+    struct netdev *dev = test_adapter("e1000");
+    if (dev == NULL)
+        return;
+    KCHECK(WAIT_UNTIL(dev->link_up, 3000));
+    /* A broadcast ARP request for the gateway - harmless on any network. */
+    uint8_t frame[42];
+    memset(frame, 0xFF, 6);
+    memcpy(frame + 6, dev->mac, 6);
+    put_be16(frame + 12, ETHERTYPE_ARP);
+    put_be16(frame + 14, 1);
+    put_be16(frame + 16, ETHERTYPE_IPV4);
+    frame[18] = 6;
+    frame[19] = 4;
+    put_be16(frame + 20, 1);
+    memcpy(frame + 22, dev->mac, 6);
+    put_be32(frame + 28, 0);                        /* (a probe: no address of ours) */
+    memset(frame + 32, 0, 6);
+    put_be32(frame + 38, NET_IPV4(10, 0, 2, 2));
+    uint64_t packets = dev->tx_packets, bytes = dev->tx_bytes;
+    uint64_t received = dev->rx_packets;
+    KCHECK_EQ(netdev_transmit(dev, frame, sizeof frame), 0);
+    KCHECK_EQ(dev->tx_packets, packets + 1);
+    KCHECK_EQ(dev->tx_bytes, bytes + sizeof frame);
+    /* QEMU's gateway answers it: the receive side works too. */
+    KCHECK(WAIT_UNTIL(dev->rx_packets > received, 2000));
+}
+
+KTEST(dhcp_gives_an_address_and_the_gateway_answers_ping)
+{
+    struct netdev *dev = test_adapter("dhcp/ping");
+    if (dev == NULL)
+        return;
+    /* DHCP started when the link came up, during the boot. */
+    KCHECK(WAIT_UNTIL(dev->ip.address != 0, 15000));
+    KCHECK_EQ(dev->ip.address, NET_IPV4(10, 0, 2, 15));
+    KCHECK_EQ(dev->ip.netmask, NET_IPV4(255, 255, 255, 0));
+    KCHECK_EQ(dev->ip.gateway, NET_IPV4(10, 0, 2, 2));
+    KCHECK_EQ(dev->ip.dns, NET_IPV4(10, 0, 2, 3));
+    KCHECK(dev->ip.from_dhcp);
+
+    struct net_ping_result r;
+    uint64_t received = dev->rx_packets;
+    KCHECK_EQ(net_ping(NET_IPV4(10, 0, 2, 2), 3000, &r), 0);
+    KCHECK_EQ(r.address, NET_IPV4(10, 0, 2, 2));
+    KCHECK_EQ(r.bytes, NET_PING_PAYLOAD);
+    KCHECK(r.ttl > 0);
+    KCHECK(dev->rx_packets > received);
+    /* Nobody has 10.0.2.77: ARP gets no answer. */
+    KCHECK_EQ(net_ping(NET_IPV4(10, 0, 2, 77), 1200, &r), -EHOSTUNREACH);
+
+    struct net_status status;
+    net_get_status(&status);
+    KCHECK_EQ(status.state, NET_STATE_ONLINE);
+    KCHECK_EQ(status.ipv4, NET_IPV4(10, 0, 2, 15));
+
+    /* And the same from user mode, as an ordinary user. */
+    const char *argv[] = { "nettest", "online" };
+    struct cred user = CRED_USER;
+    struct process *p;
+    KCHECK_EQ(process_spawn_as("nettest", argv, 2, NULL, "/", 0, &user, &p), 0);
+    int code = -1;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    KCHECK_EQ(code, 0);
+}

@@ -1,0 +1,617 @@
+/*
+ * net.c - Ethernet, ARP, IPv4 and ICMP: enough to answer and send a ping.
+ * See net.h for the layers; dhcp.c gets the address.
+ *
+ * RECEIVING runs on the "net" thread (netdev.c), one frame at a time:
+ *   net_receive -> arp_input            learn MACs, answer "who has us?"
+ *               -> ipv4_input -> icmp   answer pings, collect replies
+ *                             -> udp    port 68: DHCP
+ *
+ * SENDING a ping (net_ping, on the calling program's thread):
+ *   1. ROUTE: which adapter, and which machine gets the frame - the target
+ *      itself if it is on our network (same address under the netmask),
+ *      else the gateway (the router) passes it on.
+ *   2. ARP: the MAC address of that machine. Asked by a broadcast, cached
+ *      (16 entries, 5 minutes): "Who has 10.0.2.2? Tell 10.0.2.15."
+ *   3. The echo request; then wait until the receiving side marks our
+ *      "ping slot" as answered, or the time is up.
+ * The waits sleep on one wait queue, woken by every ARP answer and every
+ * echo reply; each waiter looks whether it was its own.
+ *
+ * Nothing here allocates memory: frames are built in one buffer under the
+ * lock, and the driver copies them into its ring before we let go.
+ */
+#include "net/net.h"
+#include "drivers/net/netdev.h"
+#include "drivers/timer.h"
+#include "sched/wait.h"
+#include "sync/spinlock.h"
+#include "proc/uaccess.h"
+#include "lib/klog.h"
+#include "lib/kprintf.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+
+#define ARP_ENTRIES         16
+#define ARP_LIFETIME_MS     (5 * 60 * 1000)
+#define ARP_RETRY_MS        1000
+#define PING_SLOTS          8
+#define PING_ID_BASE        0x4C00              /* "L": ours                 */
+#define IP_TTL              64
+
+static struct spinlock net_lock = SPINLOCK_INIT("net");
+static struct wait_queue net_events = WAIT_QUEUE_INIT(net_events, "net events");
+
+/* Frames are built here (net lock held) and copied out by the driver. */
+static uint8_t frame[ETH_FRAME_MAX];
+static uint16_t ip_identification;
+
+static const uint8_t broadcast_mac[ETH_ALEN] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+
+struct arp_entry {
+    bool used;
+    struct netdev *dev;
+    uint32_t address;
+    uint8_t mac[ETH_ALEN];
+    uint64_t updated_ms;
+};
+static struct arp_entry arp_cache[ARP_ENTRIES];
+
+struct ping_slot {
+    bool used, answered;
+    uint16_t id, sequence;
+    uint32_t address;
+    uint32_t ttl, bytes;
+    uint64_t answered_ms;
+};
+static struct ping_slot pings[PING_SLOTS];
+static uint16_t ping_sequence;
+
+/* ------------------------------------------------------------- helpers -- */
+
+uint16_t net_checksum(const void *data, size_t length)
+{
+    const uint8_t *p = data;
+    uint32_t sum = 0;
+    for (; length > 1; p += 2, length -= 2)
+        sum += (uint32_t)(p[0] << 8 | p[1]);
+    if (length)
+        sum += (uint32_t)p[0] << 8;
+    while (sum >> 16)
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+static int prefix_length(uint32_t netmask)
+{
+    int bits = 0;
+    while (netmask & 0x80000000u) {
+        bits++;
+        netmask <<= 1;
+    }
+    return bits;
+}
+
+#define IP_ARGS(a) (a) >> 24, ((a) >> 16) & 0xFF, ((a) >> 8) & 0xFF, (a) & 0xFF
+
+void net_set_address(struct netdev *dev, uint32_t address, uint32_t netmask,
+                     uint32_t gateway, uint32_t dns, uint64_t lease_end_ms, bool from_dhcp)
+{
+    struct netdev_ipv4 *ip = &dev->ip;
+    bool changed = ip->address != address || ip->netmask != netmask || ip->gateway != gateway;
+    ip->address = address;
+    ip->netmask = address ? netmask : 0;
+    ip->gateway = address ? gateway : 0;
+    ip->dns = address ? dns : 0;
+    ip->lease_end_ms = address ? lease_end_ms : 0;
+    ip->from_dhcp = address && from_dhcp;
+    if (!changed)
+        return;
+    netdev_changed();
+    /* Cached MACs of the old network mean nothing on a new one. */
+    for (size_t i = 0; i < ARP_ENTRIES; i++)
+        if (arp_cache[i].dev == dev)
+            arp_cache[i].used = false;
+    if (address == 0) {
+        klog_info("%s: IPv4 address released", dev->ifname);
+        return;
+    }
+    klog_info("%s: IPv4 address %u.%u.%u.%u/%d%s, gateway %u.%u.%u.%u", dev->ifname,
+              IP_ARGS(address), prefix_length(netmask), from_dhcp ? " (DHCP)" : "",
+              IP_ARGS(gateway));
+}
+
+/* ------------------------------------------------------------- sending -- */
+
+/* Send what is in `frame` after the Ethernet header (net lock held). */
+static int send_ethernet(struct netdev *dev, const uint8_t *destination, uint16_t type,
+                         size_t payload)
+{
+    memcpy(frame, destination, ETH_ALEN);
+    memcpy(frame + 6, dev->mac, ETH_ALEN);
+    put_be16(frame + 12, type);
+    return netdev_transmit(dev, frame, ETH_HEADER + payload);
+}
+
+/* Put an IPv4 header in front of `payload` bytes at frame + 34 and send. */
+static int send_ipv4(struct netdev *dev, const uint8_t *destination_mac, uint32_t source,
+                     uint32_t destination, uint8_t protocol, size_t payload)
+{
+    uint8_t *ip = frame + ETH_HEADER;
+    ip[0] = 0x45;                               /* version 4, 5 x 4 header bytes */
+    ip[1] = 0;
+    put_be16(ip + 2, (uint16_t)(20 + payload));
+    put_be16(ip + 4, ++ip_identification);
+    put_be16(ip + 6, 0);                        /* no fragments */
+    ip[8] = IP_TTL;
+    ip[9] = protocol;
+    put_be16(ip + 10, 0);
+    put_be32(ip + 12, source);
+    put_be32(ip + 16, destination);
+    put_be16(ip + 10, net_checksum(ip, 20));
+    return send_ethernet(dev, destination_mac, ETHERTYPE_IPV4, 20 + payload);
+}
+
+static int send_arp(struct netdev *dev, uint16_t operation, const uint8_t *target_mac,
+                    uint32_t target, const uint8_t *destination_mac)
+{
+    uint8_t *arp = frame + ETH_HEADER;
+    put_be16(arp, 1);                           /* hardware: Ethernet */
+    put_be16(arp + 2, ETHERTYPE_IPV4);          /* protocol: IPv4     */
+    arp[4] = ETH_ALEN;
+    arp[5] = 4;
+    put_be16(arp + 6, operation);               /* 1 request, 2 reply */
+    memcpy(arp + 8, dev->mac, ETH_ALEN);
+    put_be32(arp + 14, dev->ip.address);
+    memcpy(arp + 18, target_mac, ETH_ALEN);
+    put_be32(arp + 24, target);
+    return send_ethernet(dev, destination_mac, ETHERTYPE_ARP, 28);
+}
+
+int net_send_udp(struct netdev *dev, uint32_t source, uint32_t destination,
+                 uint16_t source_port, uint16_t destination_port, const void *data,
+                 size_t length)
+{
+    if (length > ETH_FRAME_MAX - ETH_HEADER - 20 - 8)
+        return -EMSGSIZE;
+    if (destination != IPV4_BROADCAST)
+        return -EINVAL;                         /* (only DHCP uses UDP) */
+    uint8_t *udp = frame + ETH_HEADER + 20;
+    put_be16(udp, source_port);
+    put_be16(udp + 2, destination_port);
+    put_be16(udp + 4, (uint16_t)(8 + length));
+    put_be16(udp + 6, 0);                       /* no checksum: allowed in IPv4 */
+    memcpy(udp + 8, data, length);
+    return send_ipv4(dev, broadcast_mac, source, destination, IP_PROTO_UDP, 8 + length);
+}
+
+/* ----------------------------------------------------------------- ARP -- */
+
+static struct arp_entry *arp_find(struct netdev *dev, uint32_t address)
+{
+    uint64_t now = timer_uptime_ms();
+    for (size_t i = 0; i < ARP_ENTRIES; i++) {
+        struct arp_entry *e = &arp_cache[i];
+        if (e->used && e->dev == dev && e->address == address) {
+            if (now - e->updated_ms > ARP_LIFETIME_MS) {
+                e->used = false;
+                return NULL;
+            }
+            return e;
+        }
+    }
+    return NULL;
+}
+
+static void arp_learn(struct netdev *dev, uint32_t address, const uint8_t *mac, bool create)
+{
+    struct arp_entry *e = arp_find(dev, address);
+    if (e == NULL) {
+        if (!create)
+            return;
+        e = &arp_cache[0];                      /* a free entry, or the oldest */
+        for (size_t i = 0; i < ARP_ENTRIES; i++) {
+            if (!arp_cache[i].used) {
+                e = &arp_cache[i];
+                break;
+            }
+            if (arp_cache[i].updated_ms < e->updated_ms)
+                e = &arp_cache[i];
+        }
+    }
+    e->used = true;
+    e->dev = dev;
+    e->address = address;
+    memcpy(e->mac, mac, ETH_ALEN);
+    e->updated_ms = timer_uptime_ms();
+    wait_queue_wake_all(&net_events);
+}
+
+static void arp_input(struct netdev *dev, const uint8_t *arp, size_t length)
+{
+    if (length < 28 || be16(arp) != 1 || be16(arp + 2) != ETHERTYPE_IPV4 ||
+        arp[4] != ETH_ALEN || arp[5] != 4)
+        return;
+    uint16_t operation = be16(arp + 6);
+    const uint8_t *sender_mac = arp + 8;
+    uint32_t sender = be32(arp + 14);
+    uint32_t target = be32(arp + 24);
+    if (sender == 0 || (sender_mac[0] & 1))
+        return;                                 /* a probe, or nonsense */
+    bool for_us = dev->ip.address != 0 && target == dev->ip.address;
+    /* RFC 826: refresh what we know; learn new pairs only when asked
+     * ourselves (so a busy network doesn't flush the cache). */
+    arp_learn(dev, sender, sender_mac, for_us);
+    if (for_us && operation == 1)
+        send_arp(dev, 2, sender_mac, sender, sender_mac);
+}
+
+/* ---------------------------------------------------------- IPv4, ICMP -- */
+
+static void icmp_input(struct netdev *dev, const uint8_t *eth, const uint8_t *ip,
+                       const uint8_t *icmp, size_t length, uint32_t source, uint32_t destination)
+{
+    if (length < 8 || net_checksum(icmp, length) != 0)
+        return;
+    if (icmp[0] == 8 && icmp[1] == 0 && destination == dev->ip.address) {
+        /* An echo request to us: send the same data back as a reply. */
+        size_t room = ETH_FRAME_MAX - ETH_HEADER - 20;
+        if (length > room)
+            return;
+        uint8_t *reply = frame + ETH_HEADER + 20;
+        memmove(reply, icmp, length);
+        reply[0] = 0;
+        put_be16(reply + 2, 0);
+        put_be16(reply + 2, net_checksum(reply, length));
+        send_ipv4(dev, eth + 6, dev->ip.address, source, IP_PROTO_ICMP, length);
+        return;
+    }
+    if (icmp[0] == 0 && icmp[1] == 0) {
+        uint16_t id = be16(icmp + 4), sequence = be16(icmp + 6);
+        for (size_t i = 0; i < PING_SLOTS; i++) {
+            struct ping_slot *p = &pings[i];
+            if (p->used && !p->answered && p->id == id && p->sequence == sequence &&
+                p->address == source) {
+                p->answered = true;
+                p->answered_ms = timer_uptime_ms();
+                p->ttl = ip[8];
+                p->bytes = (uint32_t)(length - 8);
+                wait_queue_wake_all(&net_events);
+            }
+        }
+    }
+}
+
+static void ipv4_input(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, size_t length)
+{
+    if (length < 20 || (ip[0] >> 4) != 4)
+        return;
+    size_t header = (size_t)(ip[0] & 0xF) * 4;
+    size_t total = be16(ip + 2);
+    if (header < 20 || total < header || total > length || net_checksum(ip, header) != 0)
+        return;
+    if (be16(ip + 6) & 0x3FFF)
+        return;                                 /* a fragment: not supported */
+    uint32_t source = be32(ip + 12), destination = be32(ip + 16);
+    const struct netdev_ipv4 *me = &dev->ip;
+    bool to_us = me->address != 0 && destination == me->address;
+    bool broadcast = destination == IPV4_BROADCAST ||
+                     (me->address != 0 && me->netmask != 0 &&
+                      destination == (me->address | ~me->netmask));
+    const uint8_t *payload = ip + header;
+    size_t payload_length = total - header;
+    if (ip[9] == IP_PROTO_ICMP && to_us) {
+        icmp_input(dev, eth, ip, payload, payload_length, source, destination);
+    } else if (ip[9] == IP_PROTO_UDP && payload_length >= 8) {
+        /* Before it has an address, an adapter takes DHCP answers sent
+         * to the address being offered. */
+        bool dhcp = be16(payload + 2) == 68 && be16(payload + 0) == 67;
+        size_t udp_length = be16(payload + 4);
+        if (udp_length < 8 || udp_length > payload_length)
+            return;
+        if (dhcp && (to_us || broadcast || me->address == 0))
+            dhcp_receive(dev, payload + 8, udp_length - 8, timer_uptime_ms());
+    }
+}
+
+/* Every received frame (the "net" thread). */
+static void net_receive(struct netdev *dev, const uint8_t *eth, size_t length)
+{
+    uint16_t type = be16(eth + 12);
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    if (type == ETHERTYPE_ARP)
+        arp_input(dev, eth + ETH_HEADER, length - ETH_HEADER);
+    else if (type == ETHERTYPE_IPV4)
+        ipv4_input(dev, eth, eth + ETH_HEADER, length - ETH_HEADER);
+    else
+        __atomic_fetch_add(&dev->rx_dropped, 1, __ATOMIC_RELAXED);
+    spin_unlock_irqrestore(&net_lock, flags);
+}
+
+/* About every 100 ms (the "net" thread): DHCP's timers. */
+static void net_tick(uint64_t now_ms)
+{
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    for (size_t i = 0; i < netdev_count(); i++)
+        dhcp_tick(netdev_at(i), now_ms);
+    spin_unlock_irqrestore(&net_lock, flags);
+}
+
+void net_init(void)
+{
+    netdev_set_receiver(net_receive, net_tick);
+}
+
+/* ---------------------------------------------------------------- ping -- */
+
+/* Which adapter, and which machine next, for `destination`? 0 or an error
+ * (net lock held). */
+static int route(uint32_t destination, struct netdev **dev_out, uint32_t *next_hop)
+{
+    size_t n = netdev_count();
+    if (n == 0)
+        return -ENODEV;
+    bool any_link = false;
+    for (size_t i = 0; i < n; i++) {
+        struct netdev *dev = netdev_at(i);
+        any_link |= dev->link_up;
+        if (dev->link_up && dev->ip.address != 0 &&
+            ((destination ^ dev->ip.address) & dev->ip.netmask) == 0) {
+            *dev_out = dev;
+            *next_hop = destination;
+            return 0;
+        }
+    }
+    for (size_t i = 0; i < n; i++) {
+        struct netdev *dev = netdev_at(i);
+        if (dev->link_up && dev->ip.address != 0 && dev->ip.gateway != 0) {
+            *dev_out = dev;
+            *next_hop = dev->ip.gateway;
+            return 0;
+        }
+    }
+    return any_link ? -ENETUNREACH : -ENETDOWN;
+}
+
+static bool is_own_address(uint32_t address)
+{
+    if ((address >> 24) == 127)
+        return true;                            /* loopback: this machine */
+    for (size_t i = 0; i < netdev_count(); i++)
+        if (netdev_at(i)->ip.address == address)
+            return true;
+    return false;
+}
+
+static int send_echo(struct netdev *dev, const uint8_t *mac, uint32_t destination,
+                     const struct ping_slot *p)
+{
+    uint8_t *icmp = frame + ETH_HEADER + 20;
+    icmp[0] = 8;                                /* echo request */
+    icmp[1] = 0;
+    put_be16(icmp + 2, 0);
+    put_be16(icmp + 4, p->id);
+    put_be16(icmp + 6, p->sequence);
+    for (int i = 0; i < NET_PING_PAYLOAD; i++)
+        icmp[8 + i] = (uint8_t)(0x20 + i);      /* like other pings: " !\"#$%..." */
+    put_be16(icmp + 2, net_checksum(icmp, 8 + NET_PING_PAYLOAD));
+    return send_ipv4(dev, mac, dev->ip.address, destination, IP_PROTO_ICMP,
+                     8 + NET_PING_PAYLOAD);
+}
+
+/* Sleep until woken or `deadline` (ticks); -EINTR if the program is being
+ * killed. Net lock held (released while asleep). */
+static int wait_event(uint64_t deadline)
+{
+    int err = wait_queue_wait_interruptible(&net_events, &net_lock, deadline);
+    return err == -EINTR ? -EINTR : 0;
+}
+
+int net_ping(uint32_t address, uint64_t timeout_ms, struct net_ping_result *out)
+{
+    memset(out, 0, sizeof *out);
+    if (address == 0 || address == IPV4_BROADCAST || (address >> 28) >= 0xE)
+        return -EINVAL;                         /* nobody, everybody, multicast */
+    if (timeout_ms > NET_PING_TIMEOUT_MAX)
+        timeout_ms = NET_PING_TIMEOUT_MAX;
+    uint64_t deadline = timer_deadline_ms(timeout_ms);
+
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    int err = 0;
+    struct ping_slot *p = NULL;
+    if (netdev_count() == 0) {
+        err = -ENODEV;
+        goto out;
+    }
+    uint16_t sequence = ++ping_sequence;
+    if (is_own_address(address)) {
+        /* Ourselves: no need to bother the network. */
+        *out = (struct net_ping_result){ .address = address, .ttl = IP_TTL,
+                                         .bytes = NET_PING_PAYLOAD, .sequence = sequence };
+        goto out;
+    }
+    for (size_t i = 0; i < PING_SLOTS && p == NULL; i++)
+        if (!pings[i].used)
+            p = &pings[i];
+    if (p == NULL) {
+        err = -EAGAIN;                          /* many pings at once */
+        goto out;
+    }
+    *p = (struct ping_slot){ .used = true, .id = (uint16_t)(PING_ID_BASE + (p - pings)),
+                             .sequence = sequence, .address = address };
+
+    /* Find the next machine's MAC, asking by ARP every second. */
+    struct netdev *dev;
+    uint32_t next_hop;
+    uint64_t next_ask = 0;
+    for (;;) {
+        if ((err = route(address, &dev, &next_hop)) < 0)
+            goto out;
+        if (arp_find(dev, next_hop) != NULL)
+            break;
+        if (timer_ticks() >= next_ask) {
+            static const uint8_t unknown[ETH_ALEN];
+            send_arp(dev, 1, unknown, next_hop, broadcast_mac);
+            next_ask = timer_deadline_ms(ARP_RETRY_MS);
+            if (timeout_ms == 0) {
+                err = -ETIMEDOUT;               /* asked; not waiting */
+                goto out;
+            }
+        }
+        if (timer_ticks() >= deadline) {
+            err = timeout_ms == 0 ? -ETIMEDOUT : -EHOSTUNREACH;
+            goto out;
+        }
+        if ((err = wait_event(next_ask < deadline ? next_ask : deadline)) < 0)
+            goto out;
+    }
+
+    /* Send the echo request and wait for its reply. */
+    uint64_t sent_ms = timer_uptime_ms();
+    if ((err = send_echo(dev, arp_find(dev, next_hop)->mac, address, p)) < 0)
+        goto out;
+    if (timeout_ms == 0) {
+        err = -ETIMEDOUT;                       /* sent; not waiting */
+        goto out;
+    }
+    while (!p->answered) {
+        if (timer_ticks() >= deadline) {
+            err = -ETIMEDOUT;
+            goto out;
+        }
+        if ((err = wait_event(deadline)) < 0)
+            goto out;
+    }
+    *out = (struct net_ping_result){ .address = address, .ttl = p->ttl, .bytes = p->bytes,
+                                     .sequence = sequence,
+                                     .rtt_ms = (uint32_t)(p->answered_ms - sent_ms) };
+out:
+    if (p != NULL)
+        p->used = false;
+    spin_unlock_irqrestore(&net_lock, flags);
+    return err;
+}
+
+/* -------------------------------------------------------------- status -- */
+
+void net_get_status(struct net_status *out)
+{
+    memset(out, 0, sizeof *out);
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    out->generation = netdev_generation();
+    size_t n = netdev_count();
+    out->adapters = (uint32_t)n;
+    out->unsupported = (uint32_t)netdev_unsupported_count();
+    strlcpy(out->unsupported_name, netdev_unsupported_name(0), sizeof out->unsupported_name);
+    if (netdev_wifi_present())
+        out->flags |= NET_STATUS_WIFI_PRESENT;
+    out->primary = NET_NONE;
+    int best = -1;                              /* 0 any, 1 link, 2 online */
+    for (size_t i = 0; i < n; i++) {
+        struct netdev *dev = netdev_at(i);
+        int rank = !dev->link_up ? 0 : dev->ip.address == 0 ? 1 : 2;
+        out->links_up += dev->link_up;
+        if (rank > best) {
+            best = rank;
+            out->primary = (uint32_t)i;
+            out->speed_mbps = dev->speed_mbps;
+            out->ipv4 = dev->link_up ? dev->ip.address : 0;
+            out->gateway = dev->link_up ? dev->ip.gateway : 0;
+        }
+    }
+    static const uint32_t states[] = { NET_STATE_UNPLUGGED, NET_STATE_LINK_UP, NET_STATE_ONLINE };
+    out->state = best < 0 ? NET_STATE_NO_ADAPTER : states[best];
+    spin_unlock_irqrestore(&net_lock, flags);
+}
+
+bool net_get_adapter(size_t index, struct net_adapter_info *out)
+{
+    struct netdev *dev = netdev_at(index);
+    if (dev == NULL)
+        return false;
+    memset(out, 0, sizeof *out);
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    out->index = dev->index;
+    out->flags = (dev->link_up ? NET_ADAPTER_LINK_UP : 0) |
+                 (dev->full_duplex ? NET_ADAPTER_FULL_DUPLEX : 0) |
+                 (dev->ip.address ? NET_ADAPTER_IPV4 : 0) |
+                 (dev->ip.from_dhcp ? NET_ADAPTER_DHCP : 0) |
+                 (dev->has_irq && dev->interrupts ? NET_ADAPTER_INTERRUPTS : 0);
+    out->speed_mbps = dev->speed_mbps;
+    out->ipv4 = dev->ip.address;
+    out->netmask = dev->ip.netmask;
+    out->gateway = dev->ip.gateway;
+    out->dns = dev->ip.dns;
+    uint64_t now = timer_uptime_ms();
+    if (dev->ip.lease_end_ms > now)
+        out->lease_seconds = (uint32_t)((dev->ip.lease_end_ms - now) / 1000);
+    spin_unlock_irqrestore(&net_lock, flags);
+    memcpy(out->mac, dev->mac, ETH_ALEN);
+    strlcpy(out->ifname, dev->ifname, sizeof out->ifname);
+    strlcpy(out->name, dev->name, sizeof out->name);
+    strlcpy(out->driver, dev->driver, sizeof out->driver);
+    strlcpy(out->location, dev->location, sizeof out->location);
+#define READ(field) __atomic_load_n(&dev->field, __ATOMIC_RELAXED)
+    out->rx_packets = READ(rx_packets);
+    out->rx_bytes = READ(rx_bytes);
+    out->tx_packets = READ(tx_packets);
+    out->tx_bytes = READ(tx_bytes);
+    out->rx_dropped = READ(rx_dropped);
+    out->tx_dropped = READ(tx_dropped);
+    out->rx_errors = READ(rx_errors);
+    out->link_changes = READ(link_changes);
+#undef READ
+    return true;
+}
+
+/* ---------------------------------------------------------- SYS_NET (62) -- */
+
+/*
+ * The system call. As everywhere (proc/syscall.c), every argument is
+ * hostile: the operation is checked, pointers are only used through
+ * copy_to_user (a ping's result buffer is written BEFORE the ping goes out,
+ * so a bad pointer costs nothing), the timeout is capped. Nothing is copied in: the program
+ * passes numbers only.
+ */
+int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
+{
+    (void)a4;
+    switch (op) {
+    case NET_STATUS: {
+        struct net_status status;
+        net_get_status(&status);
+        return copy_to_user((void *)a1, &status, sizeof status) < 0 ? -EFAULT : 0;
+    }
+    case NET_INFO: {
+        uint64_t max = a2;
+        if (max > NET_ADAPTERS_MAX)
+            max = NET_ADAPTERS_MAX;
+        if (max > 0 && !user_range_ok(a1, max * sizeof(struct net_adapter_info)))
+            return -EFAULT;
+        size_t n = netdev_count();
+        for (size_t i = 0; i < n && i < max; i++) {
+            struct net_adapter_info info;
+            if (!net_get_adapter(i, &info))
+                break;
+            if (copy_to_user((struct net_adapter_info *)a1 + i, &info, sizeof info) < 0)
+                return -EFAULT;
+        }
+        return (int64_t)n;
+    }
+    case NET_PING: {
+        if (a1 > 0xFFFFFFFFu)
+            return -EINVAL;
+        /* Zeros first: proves `out` is writable before anything is sent. */
+        struct net_ping_result result;
+        memset(&result, 0, sizeof result);
+        if (copy_to_user((void *)a3, &result, sizeof result) < 0)
+            return -EFAULT;
+        int err = net_ping((uint32_t)a1, a2, &result);
+        if (err < 0)
+            return err;
+        return copy_to_user((void *)a3, &result, sizeof result) < 0 ? -EFAULT : 0;
+    }
+    default:
+        return -EINVAL;
+    }
+}

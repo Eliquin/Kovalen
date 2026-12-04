@@ -144,6 +144,8 @@ enum syscall_number {
      * -EPERM = not the desktop, -ENOENT = nobody logged in. */
     SYS_LOGIN           = 60, /* (uint32_t op, const char *name, const char *password,
                                *  struct login_info *info)                -> 0 */
+    /* Networking (abi/net.h): adapters, link, addresses, ping. [net] */
+    SYS_NET             = 62, /* (uint32_t op = NET_*, ...)               -> see abi/net.h */
     SYS_COUNT
 };
 

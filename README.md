@@ -157,14 +157,25 @@ understand all of it.
   (measured against the ACPI PM timer) on laptops whose PIT is switched
   off; real-time clock (the date), PS/2 keyboard
   and mouse, USB keyboards, mice and disks (xHCI controllers), VMware
-  pointer, PCI, AHCI (SATA), NVMe, ACPI power-off
+  pointer, PCI, AHCI (SATA), NVMe, network cards (Intel e1000/e1000e,
+  Realtek RTL8111/8168), ACPI power-off
+- **Networking**: drivers for the Intel e1000 and e1000e (what QEMU,
+  VirtualBox and VMware emulate) and the Realtek RTL8111/8168 (the wired
+  port of many laptops), with DMA descriptor rings and interrupts; the
+  link is watched (a cable pulled out or plugged in shows within a
+  fraction of a second); a small IPv4 stack - Ethernet, ARP, ICMP echo
+  both ways and a **DHCP client**, so an address comes by itself.
+  `ifconfig` shows each adapter (link, speed, MAC, address, counters),
+  `ping 10.0.2.2` asks whether a machine is there; programs get all of it
+  through one system call (`SYS_NET`, `src/abi/net.h`) - e.g. for a
+  network icon. Wi-Fi cards are reported, not supported. No TCP or DNS
 - A little shell: `help`, `clear`, `echo` (also `> file`), `info`, `mem`,
   `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
   `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `df`,
   `sync`, `disks`, `lspci`, `mount`, `umount`, `format`, `fsck`, `keymap`,
   `input`, `log`, `crash`, `reboot`, `shutdown`; for accounts `whoami`, `id`,
-  `su`, `exit`, `sudo`, `chmod`, `chown`, `ls -l`; and `clip` for the
-  clipboard
+  `su`, `exit`, `sudo`, `chmod`, `chown`, `ls -l`; `clip` for the
+  clipboard; `ifconfig` (or `net`) and `ping` for the network
 - **Graphics** (in user mode, `user/gfx/`): a program can take over the
   screen; it draws a whole frame in its own memory and the kernel copies
   only the parts that changed ("dirty rectangles") - no flicker, little
@@ -239,7 +250,9 @@ src/
   arch/x86_64/        everything specific to the x86-64 CPU
   drivers/            hardware: screen, serial, timer, PS/2 keyboard and mouse,
                       VMware pointer, PCI, SATA, NVMe, ACPI, usb/ (xHCI,
-                      HID keyboards and mice, mass storage)
+                      HID keyboards and mice, mass storage), net/ (network
+                      cards: e1000, RTL8168)
+  net/                the network stack: ARP, IPv4, ping, DHCP; SYS_NET
   input/              the input hub, keyboard layouts, keys -> console text
   block/              disks: the block cache, partitions, RAM disks
   fs/                 files: the VFS, FAT32, NTFS and exFAT (read-only),
@@ -368,6 +381,11 @@ Read the files in the order the computer runs them:
 | 86 | `user/programs/terminal/grid.c`, `main.c` | **The Terminal window:** the same escape codes as the console, scrollback in a ring of lines, selecting across wrapped lines |
 | 87 | `user/programs/settings/settingsapp.h`, `main.c`, `shell.c` | **The Settings app:** immediate-mode controls (one list for drawing, clicks and Tab); doing what a program has no system call for by driving the shell in a hidden terminal, like `expect` |
 | 88 | `user/look/look.h`, `look.c` | **The apps' shared look:** one palette and stateless controls (buttons, fields, menus, slim scroll bars, sliders) that any app can draw - and hit-test with the same arithmetic |
+| 89 | `src/drivers/net/netdev.h`, `netdev.c` | **Network cards:** what every driver provides; one thread for all receiving, woken by interrupts but never trusting them; noticing a pulled cable |
+| 90 | `src/drivers/net/e1000.c` | **A network driver:** descriptor rings and the DD bit, HEAD and TAIL, the EEPROM, link status |
+| 91 | `src/drivers/net/rtl8168.c` | The same idea with an OWN bit; one PCI id, dozens of chip versions; a driver written for hardware it was never tested on, so it gives up instead of guessing |
+| 92 | `src/net/net.h`, `net.c` | **The network stack:** Ethernet, ARP, IPv4 and ICMP; checksums; routing to the gateway; how `ping` waits for its answer |
+| 93 | `src/net/dhcp.c`, `src/abi/net.h` | **DHCP:** four messages to get an address, leases and renewal; the one system call (`SYS_NET`) behind `ifconfig`, `ping` and a panel's network icon |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -626,15 +644,17 @@ host thread per processor).
 make hw-matrix
 ```
 
-It boots the normal system (no test mode) on 28 virtual machines - 64 MB
+It boots the normal system (no test mode) on 42 virtual machines - 64 MB
 and 4 GB of RAM, BIOS and UEFI, 2, 4 and 8 CPUs, old and new CPU models, no ACPI,
 no HPET, no PS/2 controller, no screen, VMware's and other graphics cards,
 a Full HD screen, another chipset (q35), no disk, an empty disk, a disk of
-random bytes, a GPT disk, a broken partition table, the *console only*
+random bytes, a GPT disk, a broken partition table, no network card, an
+unsupported one (RTL8139) and two, the *console only*
 menu entry, a boot disk without the desktop - and checks from each
 serial log that the boot finished without a crash report and the session
 ended where it should: the desktop holding the screen (and still running
-a few seconds later), or the console for the expected reason. The logs
+a few seconds later), or the console for the expected reason; and that
+the network card QEMU gives each machine got an address by DHCP. The logs
 stay in `build/hw-matrix/`; `tests/hw-matrix.sh no-acpi q35` runs just
 those machines.
 
@@ -659,6 +679,18 @@ The input tests feed made-up scancodes, mouse bytes and key events through
 the decoders, the layouts and the input hub, and check that QEMU's PS/2
 keyboard, wheel mouse and VMware-compatible pointer were all found. To try
 input by hand, `make run` and use `run inputtest`.
+
+The test machine also gets a network card: an Intel e1000 with a fixed
+MAC address on QEMU's "user mode" network, a pretend LAN inside QEMU with
+a DHCP server and a gateway (10.0.2.2) that answers pings - nothing
+leaves the computer. The tests check the card is found with that MAC and
+a link, that a sent frame is counted, that DHCP gives 10.0.2.15 and that
+the gateway answers a ping; `nettest` checks the `SYS_NET` system call
+from user mode. The RTL8168 driver can't be tried in QEMU (it has no such
+card): its chip table, and what every driver does with a card that never
+answers, are tested without one. By hand, `make run` and `ifconfig`,
+`ping 10.0.2.2`; in QEMU's monitor (Ctrl+Alt+2) `set_link e1000.0 off`
+pulls the cable out.
 
 To add a test, create or open a `*_test.c` file next to the code and write:
 
@@ -736,7 +768,7 @@ PS/2, only USB input, NVMe and USB disks).
 
 **What it never got** - each a big project of its own, and the reason
 LearnOS stays a learning system rather than one to use every day:
-networking, USB hubs, writing to NTFS and exFAT, sound, real-hardware graphics drivers,
+networking beyond ping and DHCP (TCP, DNS) and Wi-Fi, USB hubs, writing to NTFS and exFAT, sound, real-hardware graphics drivers,
 demand paging and copy-on-write memory, a page cache, POSIX
 compatibility (so no existing Linux or Unix programs run on it), a
 shared widget toolkit and a terminal window on the desktop.

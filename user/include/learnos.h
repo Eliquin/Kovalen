@@ -32,6 +32,7 @@
 #include "abi/file.h"
 #include "abi/input.h"
 #include "abi/display.h"
+#include "abi/net.h"
 #include "abi/errno.h"
 #include "abi/exceptions.h"
 #include "lib/errno.h"         /* error_name() */
@@ -239,6 +240,21 @@ static inline int login_try(const char *name, const char *password)
 { return (int)syscall4(SYS_LOGIN, LOGIN_TRY, name, password, 0); }
 static inline int logout(void)
 { return (int)syscall4(SYS_LOGIN, LOGIN_LOGOUT, 0, 0, 0); }
+
+/* ---------------------------------------------------------------------------
+ * Networking (abi/net.h explains the structures and every error).
+ * ------------------------------------------------------------------------- */
+/* The overall state, for an icon: NET_STATE_NO_ADAPTER, _UNPLUGGED,
+ * _LINK_UP (cable in, no address yet), _ONLINE. 0 or -EFAULT. */
+static inline int net_status(struct net_status *out)
+{ return (int)syscall2(SYS_NET, NET_STATUS, out); }
+/* Up to `max` adapters into `out`; returns how many there are (0: none). */
+static inline int net_info(struct net_adapter_info *out, size_t max)
+{ return (int)syscall3(SYS_NET, NET_INFO, out, max); }
+/* One ping to `address` (NET_IPV4(10, 0, 2, 2)), waiting up to `timeout_ms`.
+ * 0 with *out filled in, or -ETIMEDOUT, -EHOSTUNREACH, -ENETDOWN, ... */
+static inline int net_ping(uint32_t address, uint64_t timeout_ms, struct net_ping_result *out)
+{ return (int)syscall4(SYS_NET, NET_PING, address, timeout_ms, out); }
 
 static inline int input_open(void)
 { return (int)syscall1(SYS_INPUT_OPEN, 0); }

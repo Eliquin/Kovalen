@@ -54,6 +54,9 @@ static inline const char *error_name(int err)
     case ERANGE: return "out of range";
     case ENOSYS: return "not supported";
     case ETIMEDOUT: return "timed out";
+    case ENETDOWN: return "network is down";
+    case ENETUNREACH: return "network unreachable";
+    case EHOSTUNREACH: return "host unreachable";
     case EPROTO: return "protocol error";
     default:     return "unknown error";
     }

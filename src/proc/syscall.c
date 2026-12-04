@@ -32,6 +32,7 @@
 #include "proc/syscall_display.h"
 #include "proc/syscall_wait.h"
 #include "proc/clipboard.h"
+#include "net/net.h"                 /* SYS_NET [net] */
 #include "abi/file.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
@@ -770,6 +771,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_CLIPBOARD_GET]   = sys_clipboard_get,
     [SYS_CLIPBOARD_INFO]  = sys_clipboard_info,
     [SYS_CLIPBOARD_CLEAR] = sys_clipboard_clear,
+    [SYS_NET]             = net_syscall,         /* net/net.c [net] */
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */
