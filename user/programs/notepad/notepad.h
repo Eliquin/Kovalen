@@ -48,6 +48,7 @@
 #include "gfx/font.h"
 #include "wm/wm.h"
 #include "settings.h"
+#include "clipboard.h"
 
 /* ------------------------------------------------------------ limits -- */
 
@@ -482,8 +483,6 @@ struct dialog {
 struct app {
     struct document doc;
     struct view     view;
-    char           *clipboard;          /* Cut/Copy put text here           */
-    size_t          clipboard_length;
     int             menu_open;          /* -1, or which menu is down        */
     int             menu_hover;         /* item under the pointer/keyboard  */
     int             menu_bar_hover;     /* title under the pointer, or -1   */

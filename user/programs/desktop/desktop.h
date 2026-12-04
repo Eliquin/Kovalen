@@ -48,6 +48,7 @@
 #include "gfx/system.h"
 #include "wm/protocol.h"
 #include "settings.h"
+#include "clipboard.h"
 #include "wm/cursor.h"
 
 /* ------------------------------------------------------------ sizes -- */
@@ -396,7 +397,9 @@ struct text_box {
     size_t cursor;                      /* byte offset                     */
 };
 void text_box_clear(struct text_box *t);
-/* Edit with a key press. True if the text or cursor changed. */
+/* Edit with a key press. True if the text or cursor changed. Ctrl+V
+ * pastes the clipboard's first line, Ctrl+C copies the whole text,
+ * Ctrl+X cuts it (the box has no selection). */
 bool text_box_key(struct text_box *t, const struct input_event *e);
 /* Draw it in r (white box, border, text, cursor if `focused`). */
 void text_box_draw(struct gfx_surface *s, struct gfx_rect r, const struct text_box *t,

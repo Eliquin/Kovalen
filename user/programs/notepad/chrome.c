@@ -99,7 +99,7 @@ bool command_enabled(enum command c)
     case CMD_CUT:
     case CMD_DELETE: return doc_has_selection(doc) && !doc->read_only;
     case CMD_COPY:   return doc_has_selection(doc);
-    case CMD_PASTE:  return app.clipboard_length > 0 && !doc->read_only;
+    case CMD_PASTE:  return clipboard_has(CLIPBOARD_TEXT) && !doc->read_only;
     default:         return c != CMD_NONE;
     }
 }

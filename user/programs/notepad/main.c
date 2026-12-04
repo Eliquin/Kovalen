@@ -382,6 +382,11 @@ static void reset_view(void)
 
 /* ------------------------------------------------------ the clipboard -- */
 
+/*
+ * Cut, Copy and Paste use the system clipboard (clipboard.h): text copied
+ * here can be pasted in any program, and text copied anywhere - also the
+ * paths of files copied in Files - can be pasted here.
+ */
 static bool copy_selection(void)
 {
     size_t n;
@@ -392,15 +397,50 @@ static bool copy_selection(void)
     }
     if (text == NULL)
         return false;                       /* nothing selected */
-    free(app.clipboard);
-    app.clipboard = text;
-    app.clipboard_length = n;
+    int err = clipboard_put_text(text, n);
+    free(text);
+    if (err == -EINVAL) {
+        /* The clipboard holds text, and text has no NUL bytes; a binary
+         * file opened read-only can have them. */
+        notice(ICON_WARNING, "Notepad", "The selection contains NUL bytes, which the "
+               "clipboard can't hold as text. Nothing was copied.");
+        return false;
+    }
+    if (err == -EFBIG) {
+        notice(ICON_WARNING, "Notepad", "The selection is larger than the clipboard can "
+               "hold (4 MB). Nothing was copied.");
+        return false;
+    }
+    if (err < 0) {
+        notice(ICON_ERROR, "Notepad", "There is not enough memory to copy the selection.");
+        return false;
+    }
     return true;
 }
 
+/* What Paste inserts: fetched from the clipboard just before the edit. */
+static char  *paste_text;
+static size_t paste_length;
+
 static int paste_operation(struct document *doc)
 {
-    return doc_paste(doc, app.clipboard, app.clipboard_length);
+    return doc_paste(doc, paste_text, paste_length);
+}
+
+static void paste(void)
+{
+    int err;
+    paste_text = clipboard_get_text(&paste_length, &err);
+    if (paste_text == NULL) {
+        if (err == -ENOENT)
+            set_status("The clipboard has no text to paste.", false);
+        else
+            edit_failed(err == -EAGAIN ? -EAGAIN : -ENOMEM);
+        return;
+    }
+    edit(paste_operation);
+    free(paste_text);
+    paste_text = NULL;
 }
 
 static int select_all_operation(struct document *doc)
@@ -659,8 +699,10 @@ static void execute(enum command command)
             set_status("Copied.", false);
         break;
     case CMD_PASTE:
-        if (app.clipboard_length > 0)
-            edit(paste_operation);
+        if (!app.doc.read_only)
+            paste();
+        else
+            edit_failed(-EROFS);
         break;
     case CMD_DELETE:     edit(doc_delete_selection); break;
     case CMD_SELECT_ALL:
@@ -1281,6 +1323,5 @@ int main(int argc, char **argv)
     settings_close(prefs);
     wm_window_close(window);
     doc_free(&app.doc);
-    free(app.clipboard);
     return 0;
 }

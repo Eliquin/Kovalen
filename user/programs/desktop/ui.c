@@ -231,11 +231,61 @@ static size_t next_char(const struct text_box *t, size_t at)
     return at;
 }
 
+/* Ctrl+V: insert the clipboard's text at the cursor - its first line
+ * only (the box holds one), without control characters, and as much as
+ * fits, cut at a character boundary. */
+static void text_box_paste(struct text_box *t)
+{
+    size_t length;
+    char *clip = clipboard_get_text(&length, NULL);
+    if (clip == NULL)
+        return;
+    size_t room = TEXT_MAX - 1 - t->length, n = 0;
+    while (n < length && clip[n] != '\n' && clip[n] != '\r')
+        n++;
+    /* Whole characters only: a UTF-8 character that doesn't fit entirely
+     * is left out, never split. */
+    char insert[TEXT_MAX];
+    size_t m = 0;
+    for (size_t i = 0; i < n;) {
+        uint8_t c = (uint8_t)clip[i];
+        size_t size = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+        if (i + size > n)
+            break;                          /* a character cut short */
+        if (size == 1 && (c < 0x20 || c == 0x7F)) {
+            if (c == '\t' && m < room)
+                insert[m++] = ' ';
+            i++;
+            continue;
+        }
+        if (m + size > room)
+            break;
+        memcpy(insert + m, clip + i, size);
+        m += size;
+        i += size;
+    }
+    free(clip);
+    memmove(t->text + t->cursor + m, t->text + t->cursor, t->length - t->cursor + 1);
+    memcpy(t->text + t->cursor, insert, m);
+    t->length += m;
+    t->cursor += m;
+}
+
 bool text_box_key(struct text_box *t, const struct input_event *e)
 {
     if (e->type != INPUT_EVENT_KEY || e->action == KEY_ACTION_RELEASE)
         return false;
     size_t old_cursor = t->cursor, old_length = t->length;
+    bool ctrl = (e->modifiers & MOD_CTRL) && !(e->modifiers & MOD_LEFT_ALT);
+    if (ctrl && e->key == KEY_V) {
+        text_box_paste(t);
+        return t->cursor != old_cursor || t->length != old_length;
+    }
+    if (ctrl && (e->key == KEY_C || e->key == KEY_X)) {
+        if (t->length > 0 && clipboard_put_text(t->text, t->length) == 0 && e->key == KEY_X)
+            text_box_clear(t);
+        return t->length != old_length;
+    }
     switch (e->key) {
     case KEY_LEFT:      t->cursor = previous_char(t, t->cursor); break;
     case KEY_RIGHT:     t->cursor = next_char(t, t->cursor); break;

@@ -194,6 +194,23 @@ static inline int file_chown(const char *path, uint32_t uid, uint32_t gid)
 /* Which account this program runs as (struct account_entry). */
 static inline int identity(struct account_entry *out)
 { return (int)syscall1(SYS_IDENTITY, out); }
+/* ---- the system clipboard, raw (clipboard.h has the easy functions) ---- */
+/* Replace the clip with `count` formats (struct clipboard_item); flags
+ * CLIPBOARD_CUT. Returns the new sequence number, or an error. */
+static inline long clipboard_set_raw(const struct clipboard_item *items, size_t count,
+                                     uint32_t flags)
+{ return syscall3(SYS_CLIPBOARD_SET, items, count, flags); }
+/* Copy up to `capacity` bytes of `format`; returns its FULL size (more
+ * than capacity: only the start was copied), -ENOENT if not there.
+ * *sequence (may be NULL) gets the clip's sequence number. */
+static inline long clipboard_get_raw(uint32_t format, void *buffer, size_t capacity,
+                                     uint64_t *sequence)
+{ return syscall4(SYS_CLIPBOARD_GET, format, buffer, capacity, sequence); }
+static inline int clipboard_info(struct clipboard_info *out)
+{ return (int)syscall1(SYS_CLIPBOARD_INFO, out); }
+static inline int clipboard_clear_raw(uint64_t expected_sequence)
+{ return (int)syscall1(SYS_CLIPBOARD_CLEAR, expected_sequence); }
+
 /* The computer's accounts, up to `max` (ACCOUNT_LIST_MAX gets them all).
  * Returns how many were written. */
 static inline long account_list(struct account_entry *out, size_t max)

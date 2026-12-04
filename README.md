@@ -78,6 +78,11 @@ understand all of it.
   can't damage - and the `config` command shows and changes them. On a
   FAT32 disk they are kept across restarts (Windows can read them too:
   `LearnOS\Config` on the disk)
+- **One clipboard for every program**: copy text in Notepad and paste it
+  in Calculator, the Run box or at the console (`clip`); copy files in
+  Files and paste them in another Files window - or their paths into
+  Notepad. It is kept by the kernel, so it survives the program that
+  copied quitting and the desktop restarting
 - **Accounts and file permissions**, the Unix way: every file has an
   owner, a group and `rwx` bits for the owner, the group and everyone
   else; `/tmp` is sticky (only a file's owner may delete it). The desktop
@@ -114,7 +119,8 @@ understand all of it.
   `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `df`,
   `sync`, `disks`, `lspci`, `mount`, `umount`, `format`, `fsck`, `keymap`,
   `input`, `log`, `crash`, `reboot`, `shutdown`; for accounts `whoami`, `id`,
-  `su`, `exit`, `sudo`, `chmod`, `chown`, `ls -l`
+  `su`, `exit`, `sudo`, `chmod`, `chown`, `ls -l`; and `clip` for the
+  clipboard
 - **Graphics** (in user mode, `user/gfx/`): a program can take over the
   screen; it draws a whole frame in its own memory and the kernel copies
   only the parts that changed ("dirty rectangles") - no flicker, little
@@ -285,6 +291,7 @@ Read the files in the order the computer runs them:
 | 75 | `src/abi/file.h` (PERMISSIONS), `src/proc/cred.h`, `cred.c` | **Permissions:** accounts, credentials per thread, the one check every file operation goes through |
 | 76 | `src/fs/vfs.c` (the permission checks), `fat.c` (`fill_info`, `fat_chmod`) | Where the checks run (under the file system's lock), the sticky rule, and mapping Unix modes onto FAT's read-only attribute |
 | 77 | `src/shell/users.c` | `su`, `sudo`, `chmod u+x` parsing, and why there is no password |
+| 78 | `src/proc/clipboard.h`, `clipboard.c`, `user/include/clipboard.h` | **The clipboard:** why in the kernel, formats, sequence numbers, and copying out without holding a lock |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -367,6 +374,20 @@ setting, are in `/res/defaults`. A line that can't be understood is
 reported (`config check`) and skipped, never a reason for a program not to
 start. With a FAT32 disk they live in `LearnOS/Config` on it and survive
 restarts; without one, in memory until shutdown.
+
+**The clipboard.** Ctrl+X, Ctrl+C and Ctrl+V work between all programs:
+Notepad, Files, Calculator (copy a result, paste a number) and the text
+boxes of the desktop (Run, Start search). Files copied in Files paste as
+files in Files and as their paths in Notepad; what was Cut is taken off
+the clipboard once it has been moved. At the console:
+
+```
+clip                          show what is on it
+clip some text                put text on it, to paste on the desktop
+clip < notes.txt              a text file's contents
+clip > copy.txt               write it into a file (>> adds)
+clip clear                    empty it
+```
 
 **Accounts.** The desktop and the console run as **user**; the
 administrator is **root**. Your files - the disk, `/config`, what you make

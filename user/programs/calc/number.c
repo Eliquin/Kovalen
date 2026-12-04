@@ -594,9 +594,11 @@ static void big_from_digits(struct big *b, const char *digits, size_t n)
 /* ====================================================== text -> double == */
 
 /* Skip spaces and tabs. */
+/* Blanks around a pasted number: spaces, tabs and line ends (a line
+ * copied from Notepad brings its newline along). */
 static size_t skip_blanks(const char *t, size_t i, size_t n)
 {
-    while (i < n && (t[i] == ' ' || t[i] == '\t'))
+    while (i < n && (t[i] == ' ' || t[i] == '\t' || t[i] == '\r' || t[i] == '\n'))
         i++;
     return i;
 }

@@ -1,0 +1,90 @@
+/*
+ * clipboard.h - the system clipboard: one place every program shares for
+ * Cut, Copy and Paste.
+ *
+ * WHERE IT LIVES, AND WHY IN THE KERNEL
+ * On Windows the clipboard is part of the window system (win32k), on
+ * Linux the X server or Wayland compositor keeps track of it. LearnOS
+ * keeps it in the kernel, behind four system calls, because that makes it
+ * the most robust choice here:
+ *   - it works with and without the desktop (console programs, the shell);
+ *   - it survives the desktop crashing and being restarted - what you
+ *     copied is still there;
+ *   - no program has to stay alive to "own" it: X11's clipboard is gone
+ *     when the program that copied quits; this one isn't.
+ *
+ * WHAT IT HOLDS
+ * One CLIP at a time, in one or more FORMATS - the same thing said in
+ * different ways, like Windows' clipboard formats. Copying files in Files
+ * stores CLIPBOARD_FILES (the paths, for pasting files) AND CLIPBOARD_TEXT
+ * (the same paths as text, for pasting into Notepad). Every Cut or Copy
+ * replaces the whole clip, all formats at once, atomically: a program that
+ * reads never sees half of an old clip and half of a new one.
+ *
+ *   CLIPBOARD_TEXT    UTF-8 text without NUL bytes
+ *   CLIPBOARD_FILES   absolute paths, one per line ('\n' between them)
+ *
+ * The clip has FLAGS (CLIPBOARD_CUT: the files are to be moved, not
+ * copied) and a SEQUENCE number that grows with every change - a program
+ * can tell "is this still what I put there?" (Files clears the clip after
+ * pasting what was cut - but only if nobody copied something new in the
+ * meantime: clipboard_clear(sequence)).
+ *
+ * The data is immutable once stored and reference-counted: a Paste copies
+ * it out WITHOUT holding the clipboard's lock, so a slow reader (or one
+ * whose buffer faults) never holds up a Copy elsewhere.
+ *
+ * Limits: CLIPBOARD_ITEM_MAX per format, CLIPBOARD_TOTAL_MAX per clip.
+ */
+#ifndef PROC_CLIPBOARD_H
+#define PROC_CLIPBOARD_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "abi/clipboard.h"
+
+/* One format of a clip to store, from kernel memory. */
+struct clipboard_part {
+    uint32_t    format;         /* CLIPBOARD_TEXT, ... */
+    const void *data;
+    size_t      size;
+};
+
+/*
+ * Replace the clip with `count` parts (each format at most once; count 0
+ * empties the clipboard) and `flags`. `pid` and `uid` say who did it
+ * (shown by clipboard_info; pid 0 = the kernel or the shell). Returns the
+ * new sequence number (> 0), or -EINVAL (unknown format or flag, a format
+ * twice, text with a NUL byte, file lines that aren't absolute paths),
+ * -EFBIG (too big), -ENOMEM; -EFAULT if `from_user` (the parts' data are
+ * a program's addresses) and one can't be read.
+ */
+int64_t clipboard_set(const struct clipboard_part *parts, size_t count, uint32_t flags,
+                      int64_t pid, uint32_t uid, bool from_user);
+
+/*
+ * Copy format `format` of the clip into `buffer` (at most `capacity`
+ * bytes; buffer may be NULL with capacity 0 to ask the size). Returns the
+ * FULL size of that format - larger than `capacity` means the buffer was
+ * too small and only the start was copied - or -ENOENT (the clip has no
+ * such format), -EINVAL (no such format at all). *sequence_out (may be
+ * NULL) gets the sequence of the clip it came from.
+ *
+ * `to_user`: `buffer` is a program's address (copied with copy_to_user,
+ * -EFAULT if that fails).
+ */
+int64_t clipboard_get(uint32_t format, void *buffer, size_t capacity, uint64_t *sequence_out,
+                      bool to_user);
+
+/* What is on the clipboard now (struct clipboard_info, abi/clipboard.h). */
+void clipboard_info(struct clipboard_info *out);
+
+/*
+ * Empty the clipboard - if its sequence is still `expected` (0: whatever
+ * it is). 0, or -EAGAIN if something else was copied meanwhile (then it
+ * stays). Emptying counts as a change: the sequence grows.
+ */
+int clipboard_clear(uint64_t expected);
+
+#endif

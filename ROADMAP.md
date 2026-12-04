@@ -241,7 +241,12 @@ monolithic - see the kernel-types discussion in the project history.)
 - [x] Task Manager (`taskmgr`), Windows 11 style: processes, CPU and memory
       use, per-CPU graphs, end task (system calls `process_list`,
       `cpu_stats`, `process_end`)
-- [ ] A system clipboard shared by all programs (today each app has its own)
+- [x] **A system clipboard shared by all programs**, kept by the kernel
+      (survives the copying program and desktop restarts): text and file
+      formats in one atomic clip, Cut flag, sequence numbers and
+      clear-if-unchanged; system calls `clipboard_set/get/info/clear`, a
+      library (`clipboard.h`); Notepad, Files, Calculator, the desktop's
+      text boxes and the shell's `clip` use it
 - [x] **Settings**: one standard format and API for every program
       (`settings.h`): typed INI text files, the user's changes in
       `/config/<program>.conf` over read-only defaults in `/res/defaults`;

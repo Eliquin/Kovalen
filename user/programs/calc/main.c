@@ -22,11 +22,10 @@
  *   history   Ctrl+C / Ctrl+V copy and paste   Alt+F4 closes
  *
  * THE CLIPBOARD
- * LearnOS has no system-wide clipboard (no service programs could share
- * one through), so Ctrl+C and Ctrl+V use a clipboard INSIDE this program:
- * you can copy a result and paste it back later, also after C, but not
- * into another program. When LearnOS gets a real clipboard, copy() and
- * paste() below are the only places to change.
+ * Ctrl+C and Ctrl+V use the system clipboard (clipboard.h): copy a result
+ * and paste it into Notepad, or copy a number anywhere and paste it here.
+ * calc_paste() decides what text is a number ("1,234.5", " -42 "); other
+ * text is refused without changing the display, as in Windows.
  *
  * ROBUSTNESS
  * Every key goes through calc_press(), which ignores keys that make no
@@ -36,11 +35,10 @@
  */
 #include "ui.h"
 #include "selftest.h"
+#include "clipboard.h"
 
 /* How long a key typed on the keyboard shows its button pressed. */
 #define FLASH_MS 110
-
-static char clipboard[CALC_PARSE_MAX + 1];
 
 /* --------------------------------------------------------- presenting -- */
 
@@ -99,13 +97,22 @@ static void press(enum calc_key key, bool from_keyboard)
 
 static void copy(void)
 {
-    calc_copy(&app.calc, clipboard, sizeof clipboard);
+    char text[CALC_PARSE_MAX + 1];
+    calc_copy(&app.calc, text, sizeof text);
+    clipboard_put_text(text, strlen(text));     /* (a short number: can't fail
+                                                 * but for lack of memory) */
 }
 
 static void paste(void)
 {
-    if (clipboard[0] != '\0' && calc_paste(&app.calc, clipboard, strlen(clipboard)))
+    size_t length;
+    char *text = clipboard_get_text(&length, NULL);
+    if (text == NULL)
+        return;                                 /* no text there */
+    /* Longer than any number: not one, and not worth parsing. */
+    if (length <= CALC_PARSE_MAX && calc_paste(&app.calc, text, length))
         show_all();
+    free(text);
 }
 
 /* ------------------------------------------------------------- input -- */

@@ -30,6 +30,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "abi/clipboard.h"
 
 enum syscall_number {
     SYS_EXIT          = 0,  /* (int code)                                  never returns */
@@ -111,6 +112,13 @@ enum syscall_number {
     SYS_CHOWN           = 50, /* (const char *path, uint32_t uid, uint32_t gid) -> 0 (-EPERM: not root) */
     SYS_IDENTITY        = 51, /* (struct account_entry *out)               -> 0 (who this program runs as) */
     SYS_ACCOUNT_LIST    = 52, /* (struct account_entry *out, size_t max)   -> entries written */
+    /* The system clipboard (abi/clipboard.h, proc/clipboard.h). */
+    SYS_CLIPBOARD_SET   = 53, /* (const struct clipboard_item *items, size_t count,
+                               *  uint32_t flags)                         -> sequence */
+    SYS_CLIPBOARD_GET   = 54, /* (uint32_t format, void *buffer, size_t capacity,
+                               *  uint64_t *sequence)                     -> full size */
+    SYS_CLIPBOARD_INFO  = 55, /* (struct clipboard_info *out)              -> 0 */
+    SYS_CLIPBOARD_CLEAR = 56, /* (uint64_t expected_sequence; 0 = any)     -> 0 / -EAGAIN */
     SYS_COUNT
 };
 

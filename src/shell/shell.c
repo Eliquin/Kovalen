@@ -31,6 +31,7 @@
 #include "shell/input_cmds.h"
 #include "shell/common.h"
 #include "shell/users.h"
+#include "shell/clip.h"
 #include "proc/process.h"
 #include "proc/cred.h"
 #include "mm/mem_stats.h"
@@ -359,6 +360,7 @@ static const struct command commands[] = {
     { "run",      cmd_run,      "run a program: 'run hello', 'run spin &' (Ctrl+C stops it)", false },
     { "config",   cmd_config,   "settings: 'config list', 'config show desktop', 'config help'", false },
     { "desktop",  cmd_desktop,  "start the graphical desktop (restarted if it crashes)", false },
+    { "clip",     cmd_clip,     "the clipboard: 'clip' shows it, 'clip hi', 'clip < a.txt', 'clip > b.txt'", false },
     { "jobs",     cmd_jobs,     "list programs running in the background", false },
     { "whoami",   cmd_whoami,   "show which account the shell acts as", false },
     { "id",       cmd_id,       "the account's numbers: 'id', 'id root'", false },

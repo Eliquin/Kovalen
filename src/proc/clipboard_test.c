@@ -1,0 +1,168 @@
+/*
+ * clipboard_test.c - tests for the system clipboard (proc/clipboard.h)
+ * and, through the cliptest program, its system calls and the library
+ * programs use (user/include/clipboard.h).
+ */
+#include "test/ktest.h"
+#include "proc/clipboard.h"
+#include "proc/process.h"
+#include "drivers/timer.h"
+#include "mm/kheap.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+
+static int64_t put_text(const char *text)
+{
+    struct clipboard_part p = { CLIPBOARD_TEXT, text, strlen(text) };
+    return clipboard_set(&p, 1, 0, 7, 1000, false);
+}
+
+KTEST(clipboard_keeps_the_last_clip_in_every_format)
+{
+    char buffer[64];
+    uint64_t seq = 0;
+    int64_t s1 = put_text("hello");
+    KCHECK(s1 > 0);
+    KCHECK_EQ(clipboard_get(CLIPBOARD_TEXT, buffer, sizeof buffer, &seq, false), 5);
+    KCHECK(memcmp(buffer, "hello", 5) == 0);
+    KCHECK_EQ(seq, s1);
+    KCHECK_EQ(clipboard_get(CLIPBOARD_FILES, buffer, sizeof buffer, NULL, false), -ENOENT);
+
+    struct clipboard_info info;
+    clipboard_info(&info);
+    KCHECK_EQ(info.sequence, s1);
+    KCHECK_EQ(info.formats, 1u << CLIPBOARD_TEXT);
+    KCHECK_EQ(info.size[CLIPBOARD_TEXT], 5);
+    KCHECK_EQ(info.owner_pid, 7);
+    KCHECK_EQ(info.owner_uid, 1000);
+    KCHECK_EQ(info.flags, 0);
+
+    /* Two formats at once, replacing everything. */
+    const char *paths = "/disk/a.txt\n/tmp/b";
+    struct clipboard_part two[2] = {
+        { CLIPBOARD_FILES, paths, strlen(paths) },
+        { CLIPBOARD_TEXT,  paths, strlen(paths) },
+    };
+    int64_t s2 = clipboard_set(two, 2, CLIPBOARD_CUT, 9, 0, false);
+    KCHECK(s2 > s1);
+    clipboard_info(&info);
+    KCHECK_EQ(info.formats, (1u << CLIPBOARD_TEXT) | (1u << CLIPBOARD_FILES));
+    KCHECK_EQ(info.flags, CLIPBOARD_CUT);
+    KCHECK_EQ(clipboard_get(CLIPBOARD_FILES, buffer, sizeof buffer, NULL, false),
+              (int64_t)strlen(paths));
+    KCHECK(memcmp(buffer, paths, strlen(paths)) == 0);
+
+    /* A short buffer gets the start, and the full size. */
+    memset(buffer, 'x', sizeof buffer);
+    KCHECK_EQ(clipboard_get(CLIPBOARD_TEXT, buffer, 4, NULL, false), (int64_t)strlen(paths));
+    KCHECK(memcmp(buffer, "/dis", 4) == 0 && buffer[4] == 'x');
+    KCHECK_EQ(clipboard_get(CLIPBOARD_TEXT, NULL, 0, NULL, false), (int64_t)strlen(paths));
+
+    /* Text only again: the files are gone with the old clip. */
+    int64_t s3 = put_text("");
+    KCHECK(s3 > s2);
+    KCHECK_EQ(clipboard_get(CLIPBOARD_TEXT, buffer, sizeof buffer, NULL, false), 0);
+    KCHECK_EQ(clipboard_get(CLIPBOARD_FILES, buffer, sizeof buffer, NULL, false), -ENOENT);
+    clipboard_info(&info);
+    KCHECK_EQ(info.flags, 0);
+}
+
+KTEST(clipboard_refuses_what_it_cannot_hold)
+{
+    struct clipboard_info before, after;
+    KCHECK(put_text("keep me") > 0);
+    clipboard_info(&before);
+
+    char nul[3] = { 'a', '\0', 'b' };
+    struct clipboard_part p = { CLIPBOARD_TEXT, nul, 3 };
+    KCHECK_EQ(clipboard_set(&p, 1, 0, 0, 0, false), -EINVAL);       /* NUL in text */
+    p = (struct clipboard_part){ 0, "x", 1 };
+    KCHECK_EQ(clipboard_set(&p, 1, 0, 0, 0, false), -EINVAL);       /* format 0 */
+    p = (struct clipboard_part){ CLIPBOARD_FORMATS + 1, "x", 1 };
+    KCHECK_EQ(clipboard_set(&p, 1, 0, 0, 0, false), -EINVAL);
+    p = (struct clipboard_part){ CLIPBOARD_TEXT, "x", 1 };
+    KCHECK_EQ(clipboard_set(&p, 1, 0x80, 0, 0, false), -EINVAL);    /* unknown flag */
+    KCHECK_EQ(clipboard_set(NULL, 0, CLIPBOARD_CUT, 0, 0, false), -EINVAL);
+    struct clipboard_part twice[2] = { { CLIPBOARD_TEXT, "a", 1 }, { CLIPBOARD_TEXT, "b", 1 } };
+    KCHECK_EQ(clipboard_set(twice, 2, 0, 0, 0, false), -EINVAL);
+    KCHECK_EQ(clipboard_set(twice, 3, 0, 0, 0, false), -EINVAL);    /* too many parts */
+    p = (struct clipboard_part){ CLIPBOARD_TEXT, NULL, 5 };
+    KCHECK_EQ(clipboard_set(&p, 1, 0, 0, 0, false), -EINVAL);
+
+    /* Files: absolute paths, one per line, nothing empty. */
+    static const char *const bad_files[] = {
+        "", "relative.txt", "/a\n", "\n/a", "/a\n\n/b", "/a\nb",
+    };
+    for (size_t i = 0; i < sizeof bad_files / sizeof bad_files[0]; i++) {
+        p = (struct clipboard_part){ CLIPBOARD_FILES, bad_files[i], strlen(bad_files[i]) };
+        KCHECK_EQ(clipboard_set(&p, 1, 0, 0, 0, false), -EINVAL);
+    }
+    char long_path[FILE_PATH_MAX + 1];
+    memset(long_path, 'a', sizeof long_path);
+    long_path[0] = '/';
+    p = (struct clipboard_part){ CLIPBOARD_FILES, long_path, FILE_PATH_MAX };
+    KCHECK_EQ(clipboard_set(&p, 1, 0, 0, 0, false), -EINVAL);
+    p.size = FILE_PATH_MAX - 1;
+    struct clipboard_part ok = p;
+    KCHECK(clipboard_set(&ok, 1, 0, 0, 0, false) > 0);              /* just fits */
+    KCHECK(put_text("keep me") > 0);
+    clipboard_info(&before);
+
+    /* Too big: per format, and in all. */
+    char *big = kmalloc(CLIPBOARD_ITEM_MAX + 1);
+    KCHECK(big != NULL);
+    memset(big, 'z', CLIPBOARD_ITEM_MAX + 1);
+    p = (struct clipboard_part){ CLIPBOARD_TEXT, big, CLIPBOARD_ITEM_MAX + 1 };
+    int64_t too_big = clipboard_set(&p, 1, 0, 0, 0, false);
+    p.size = CLIPBOARD_ITEM_MAX;
+    int64_t biggest = clipboard_set(&p, 1, 0, 0, 0, false);
+    int64_t size = clipboard_get(CLIPBOARD_TEXT, NULL, 0, NULL, false);
+    kfree(big);
+    KCHECK_EQ(too_big, -EFBIG);
+    KCHECK(biggest > 0);
+    KCHECK_EQ(size, CLIPBOARD_ITEM_MAX);
+
+    /* A refused set leaves the clip as it was. */
+    KCHECK(put_text("keep me") > 0);
+    clipboard_info(&before);
+    p = (struct clipboard_part){ CLIPBOARD_TEXT, nul, 3 };
+    KCHECK_EQ(clipboard_set(&p, 1, 0, 0, 0, false), -EINVAL);
+    clipboard_info(&after);
+    KCHECK_EQ(after.sequence, before.sequence);
+    char buffer[16];
+    KCHECK_EQ(clipboard_get(CLIPBOARD_TEXT, buffer, sizeof buffer, NULL, false), 7);
+    KCHECK(memcmp(buffer, "keep me", 7) == 0);
+    KCHECK_EQ(clipboard_get(0, buffer, sizeof buffer, NULL, false), -EINVAL);
+    KCHECK_EQ(clipboard_get(99, buffer, sizeof buffer, NULL, false), -EINVAL);
+}
+
+KTEST(clipboard_clear_only_clears_the_clip_it_expects)
+{
+    int64_t s = put_text("one");
+    KCHECK(s > 0);
+    KCHECK_EQ(clipboard_clear((uint64_t)s + 1), -EAGAIN);           /* not that clip */
+    KCHECK_EQ(clipboard_get(CLIPBOARD_TEXT, NULL, 0, NULL, false), 3);
+    KCHECK_EQ(clipboard_clear((uint64_t)s), 0);
+    KCHECK_EQ(clipboard_get(CLIPBOARD_TEXT, NULL, 0, NULL, false), -ENOENT);
+    struct clipboard_info info;
+    clipboard_info(&info);
+    KCHECK(info.sequence > (uint64_t)s);                            /* a change, too */
+    KCHECK_EQ(info.formats, 0);
+    KCHECK_EQ(info.owner_pid, 0);
+    KCHECK_EQ(clipboard_clear(0), 0);                               /* empty: fine */
+    KCHECK_EQ(clipboard_set(NULL, 0, 0, 0, 0, false) > 0, 1);       /* also empties */
+}
+
+/* The system calls and the library, from programs: bad pointers, a clip
+ * copied by one program and pasted by another after the first exited,
+ * files with Cut, several programs copying at once. */
+KTEST(clipboard_works_between_programs)
+{
+    const char *argv[] = { "cliptest" };
+    struct process *p;
+    KCHECK_EQ(process_spawn("cliptest", argv, 1, NULL, &p), 0);
+    int code = -1;
+    KCHECK_EQ(process_wait(p, &code, false, timer_deadline_ms(30000)), 0);
+    process_release(p);
+    KCHECK_EQ(code, 0);
+}

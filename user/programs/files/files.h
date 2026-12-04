@@ -53,6 +53,7 @@
 #include "gfx/system.h"
 #include "wm/wm.h"
 #include "settings.h"
+#include "clipboard.h"
 
 /* ================================================================ path.c */
 

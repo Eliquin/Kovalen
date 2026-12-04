@@ -28,6 +28,7 @@
 #include "proc/syscall_input.h"
 #include "proc/syscall_display.h"
 #include "proc/syscall_wait.h"
+#include "proc/clipboard.h"
 #include "abi/file.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
@@ -407,6 +408,67 @@ static int64_t sys_account_list(uint64_t out, uint64_t max, uint64_t a3, uint64_
     return (int64_t)n;
 }
 
+/* ------------------------------------------------------------ clipboard -- */
+
+/* SYS_CLIPBOARD_SET: replace the clip. The items array is copied in
+ * first; the bytes go straight from the program into the clipboard
+ * (clipboard_set with from_user). */
+static int64_t sys_clipboard_set(uint64_t items, uint64_t count, uint64_t flags, uint64_t a4,
+                                 uint64_t a5)
+{
+    (void)a4; (void)a5;
+    if (count > CLIPBOARD_FORMATS || flags > UINT32_MAX)
+        return -EINVAL;
+    struct clipboard_item in[CLIPBOARD_FORMATS];
+    if (count > 0 && copy_from_user(in, (const void *)items, count * sizeof in[0]) < 0)
+        return -EFAULT;
+    struct clipboard_part parts[CLIPBOARD_FORMATS];
+    for (size_t i = 0; i < count; i++) {
+        if (in[i].reserved != 0)
+            return -EINVAL;
+        parts[i].format = in[i].format;
+        parts[i].data = (const void *)(uintptr_t)in[i].data;
+        parts[i].size = in[i].size > SIZE_MAX ? SIZE_MAX : (size_t)in[i].size;
+    }
+    struct process *me = self();
+    return clipboard_set(parts, count, (uint32_t)flags, me->pid, process_cred(me).uid, true);
+}
+
+/* SYS_CLIPBOARD_GET: copy one format out; returns its full size. */
+static int64_t sys_clipboard_get(uint64_t format, uint64_t buffer, uint64_t capacity,
+                                 uint64_t sequence_out, uint64_t a5)
+{
+    (void)a5;
+    if (format > UINT32_MAX)
+        return -EINVAL;
+    if (capacity > 0 && !user_range_ok(buffer, capacity))
+        return -EFAULT;
+    if (sequence_out != 0 && !user_range_ok(sequence_out, sizeof(uint64_t)))
+        return -EFAULT;
+    uint64_t sequence = 0;
+    int64_t result = clipboard_get((uint32_t)format, (void *)buffer, capacity, &sequence, true);
+    if (sequence_out != 0 && result != -EFAULT &&
+        copy_to_user((void *)sequence_out, &sequence, sizeof sequence) < 0)
+        return -EFAULT;
+    return result;
+}
+
+static int64_t sys_clipboard_info(uint64_t out, uint64_t a2, uint64_t a3, uint64_t a4,
+                                  uint64_t a5)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    struct clipboard_info info;
+    clipboard_info(&info);
+    return copy_to_user((void *)out, &info, sizeof info) < 0 ? -EFAULT : 0;
+}
+
+static int64_t sys_clipboard_clear(uint64_t expected, uint64_t a2, uint64_t a3, uint64_t a4,
+                                   uint64_t a5)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    return clipboard_clear(expected);
+}
+
 /* --------------------------------------------------------------- memory -- */
 
 static int64_t sys_memory_map(uint64_t bytes, uint64_t a2, uint64_t a3,
@@ -673,6 +735,10 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_CHOWN]           = sys_chown,
     [SYS_IDENTITY]        = sys_identity,
     [SYS_ACCOUNT_LIST]    = sys_account_list,
+    [SYS_CLIPBOARD_SET]   = sys_clipboard_set,
+    [SYS_CLIPBOARD_GET]   = sys_clipboard_get,
+    [SYS_CLIPBOARD_INFO]  = sys_clipboard_info,
+    [SYS_CLIPBOARD_CLEAR] = sys_clipboard_clear,
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

@@ -398,6 +398,8 @@ static void test_clipboard(void)
 
     check_paste("", "1,234.5", true, "1,234.5");
     check_paste("", "  -42  ", true, "-42");
+    check_paste("", "17\r\n", true, "17");                  /* a line from Notepad */
+    check_paste("", "\n3.5\n", true, "3.5");
     check_paste("", "1e3", true, "1,000");
     check_paste("", "\xE2\x88\x92" "7", true, "-7");
     check_paste("", "3.14159265358979323846", true, "3.141592653589793");

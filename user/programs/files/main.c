@@ -69,6 +69,20 @@ void set_status(const char *text, bool error)
     invalidate(DIRTY_STATUS);
 }
 
+/* The Paste button follows the clipboard: lit when it holds files - also
+ * files copied in another Files window. Checked after every batch of
+ * events (one cheap system call); switching to this window is an event,
+ * so the button is right by the time you can click it. */
+static void watch_clipboard(void)
+{
+    static uint64_t seen;
+    uint64_t now = clipboard_sequence();
+    if (now != seen) {
+        seen = now;
+        invalidate(DIRTY_NAV);
+    }
+}
+
 static void expire_status(void)
 {
     if (ui.status[0] != '\0' && uptime_ms() >= ui.status_until) {
@@ -1044,10 +1058,18 @@ static void run_delete(void)
     dialog_message(r.cancelled ? "Delete cancelled" : "Delete", text);
 }
 
-/* The clipboard: paths, and whether they are to be moved. */
+/*
+ * THE CLIPBOARD
+ * Cut and Copy put the selected paths on the system clipboard
+ * (clipboard.h), as files AND as text - so they paste as files into any
+ * Files window, and as their paths into Notepad. Paste reads them back
+ * at the moment of pasting (another program may have copied something
+ * since) into the list below, which run_paste() works through.
+ */
 static char (*clip_paths)[FILE_PATH_MAX];
 static size_t clip_count;
 static bool clip_cut;
+static uint64_t clip_sequence;          /* the clip they came from */
 
 static void clipboard_set(bool cut)
 {
@@ -1055,22 +1077,83 @@ static void clipboard_set(bool cut)
     char (*paths)[FILE_PATH_MAX] = selected_paths(&count);
     if (paths == NULL)
         return;
-    free(clip_paths);
-    clip_paths = paths;
-    clip_count = count;
-    clip_cut = cut;
+    const char **list = malloc(count * sizeof *list);
+    int err = -ENOMEM;
+    if (list != NULL) {
+        for (size_t i = 0; i < count; i++)
+            list[i] = paths[i];
+        err = clipboard_put_files(list, count, cut, NULL);
+        free(list);
+    }
+    free(paths);
     char text[160];
-    snprintf(text, sizeof text, "%lu item%s %s. Open the destination folder and press "
-             "Ctrl+V (Paste).", (unsigned long)count, count == 1 ? "" : "s",
-             cut ? "to move" : "copied");
-    set_status(text, false);
+    if (err < 0)
+        snprintf(text, sizeof text, "Could not put the selection on the clipboard (%s).",
+                 err == -EFBIG ? "too many items" : error_name(err));
+    else
+        snprintf(text, sizeof text, "%lu item%s %s. Open the destination folder and press "
+                 "Ctrl+V (Paste).", (unsigned long)count, count == 1 ? "" : "s",
+                 cut ? "to move" : "copied");
+    set_status(text, err < 0);
+}
+
+/* Read the clipboard's files into clip_paths. false (with a message) if
+ * there are none or they can't be read. */
+static bool clipboard_load(void)
+{
+    free(clip_paths);
+    clip_paths = NULL;
+    clip_count = 0;
+    struct clipboard_files f;
+    int err = clipboard_get_files(&f);
+    if (err == -ENOENT) {
+        set_status("The clipboard holds no files: select some and press Ctrl+C first.",
+                   false);
+        return false;
+    }
+    if (err == 0 && f.count > 0) {
+        clip_paths = malloc(f.count * FILE_PATH_MAX);
+        if (clip_paths != NULL) {
+            for (size_t i = 0; i < f.count; i++)
+                strlcpy(clip_paths[i], f.paths[i], FILE_PATH_MAX);
+            clip_count = f.count;
+            clip_cut = f.cut;
+            clip_sequence = f.sequence;
+        }
+    }
+    clipboard_files_free(&f);
+    if (clip_count == 0) {
+        set_status("The clipboard could not be read (out of memory).", true);
+        return false;
+    }
+    return true;
+}
+
+/* After pasting what was Cut: what was moved is gone from where it was,
+ * so take it off the clipboard - but only if nobody copied something
+ * else meanwhile. What failed stays on it, to try again. */
+static void clipboard_after_move(void)
+{
+    if (clip_count == 0) {
+        clipboard_clear(clip_sequence);
+        return;
+    }
+    if (clipboard_sequence() != clip_sequence)
+        return;
+    const char **list = malloc(clip_count * sizeof *list);
+    if (list == NULL)
+        return;
+    for (size_t i = 0; i < clip_count; i++)
+        list[i] = clip_paths[i];
+    clipboard_put_files(list, clip_count, true, &clip_sequence);
+    free(list);
 }
 
 static bool pending_paste;
 
 static void run_paste(void)
 {
-    if (clip_count == 0 || !can_change_here())
+    if (!can_change_here() || !clipboard_load())
         return;
     struct op_report r;
     report_init(&r);
@@ -1123,6 +1206,7 @@ static void run_paste(void)
             if (!done[i])
                 memmove(clip_paths[kept++], clip_paths[i], FILE_PATH_MAX);
         clip_count = kept;
+        clipboard_after_move();
     }
     free(done);
     ui.status[0] = '\0';
@@ -1179,7 +1263,7 @@ bool command_enabled(enum command c)
     case CMD_NEW_FOLDER: return !ui.read_only;
     case CMD_CUT:        return ui.selected > 0 && !ui.read_only;
     case CMD_COPY:       return ui.selected > 0;
-    case CMD_PASTE:      return clip_count > 0 && !ui.read_only;
+    case CMD_PASTE:      return clipboard_has(CLIPBOARD_FILES) && !ui.read_only;
     case CMD_RENAME:     return ui.selected == 1 && !ui.read_only;
     case CMD_DELETE:     return ui.selected > 0 && !ui.read_only;
     case CMD_REFRESH:    return true;
@@ -1196,8 +1280,8 @@ bool command_run(enum command c)
     case CMD_CUT:        if (ui.selected > 0 && can_change_here()) clipboard_set(true); break;
     case CMD_COPY:       if (ui.selected > 0) clipboard_set(false); break;
     case CMD_PASTE:
-        if (clip_count == 0)
-            set_status("The clipboard is empty: select something and press Ctrl+C first.",
+        if (!clipboard_has(CLIPBOARD_FILES))
+            set_status("The clipboard holds no files: select some and press Ctrl+C first.",
                        false);
         else
             pending_paste = true;
@@ -1730,6 +1814,7 @@ static int run(const char *start)
         }
         reap_children();
         expire_status();
+        watch_clipboard();
         if (ui.window != NULL)
             view_flush();
     }
