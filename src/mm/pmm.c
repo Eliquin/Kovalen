@@ -177,8 +177,10 @@ bool pmm_layout_build(const struct pmm_region *input, size_t input_count,
     memset(out, 0, sizeof *out);
     /* One slot more than the limit: a new region is always inserted and
      * merged FIRST, so one that merges into a neighbour never costs a
-     * slot - only a true surplus is dropped. */
-    struct pmm_layout_region work[PMM_MAX_REGIONS + 1];
+     * slot - only a true surplus is dropped. Static: 6 KiB is too much
+     * for a thread's stack (only pmm_init and the tests call this, one at
+     * a time). */
+    static struct pmm_layout_region work[PMM_MAX_REGIONS + 1];
     size_t count = 0;
 
     for (size_t i = 0; i < input_count; i++) {
@@ -207,7 +209,7 @@ bool pmm_layout_build(const struct pmm_region *input, size_t input_count,
         insert_and_merge(work, &count, add, out);
 
         /* Still one too many: leave out the smallest region. We don't
-         * fail (VMware reports ~10 regions; 64 is plenty): that memory is
+         * fail (VMware reports ~10 regions; QEMU with all our files ~70): that memory is
          * simply not used, and the statistics say so. */
         if (count > PMM_MAX_REGIONS) {
             size_t smallest = 0;

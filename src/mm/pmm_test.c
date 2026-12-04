@@ -260,12 +260,13 @@ KTEST(pmm_layout_merges_even_when_the_table_is_full)
 
     /* A truly separate extra one: the SMALLEST region is left out - here
      * the new 1-page one - and only its pages are counted as lost. */
-    map[PMM_MAX_REGIONS + 1] = (struct pmm_region){ 0x9000000, 0x1000, false };
+    const uint64_t apart = 0x1000000 + (PMM_MAX_REGIONS + 8) * 0x100000ull;   /* past them all */
+    map[PMM_MAX_REGIONS + 1] = (struct pmm_region){ apart, 0x1000, false };
     KCHECK(pmm_layout_build(map, PMM_MAX_REGIONS + 2, &test_layout));
     KCHECK_EQ(test_layout.count, PMM_MAX_REGIONS);
     KCHECK_EQ(test_layout.lost_pages, 1);
     for (size_t i = 0; i < test_layout.count; i++)
-        KCHECK(test_layout.regions[i].base != 0x9000000);
+        KCHECK(test_layout.regions[i].base != apart);
 }
 
 /* ===================================================================

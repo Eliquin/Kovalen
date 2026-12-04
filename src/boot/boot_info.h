@@ -45,7 +45,10 @@ struct boot_memory_region {
     enum boot_memory_type type;
 };
 
-#define BOOT_MAX_MEMORY_REGIONS 128
+/* Limine gives every file it loads (each program in /bin, each picture in
+ * /res) a memory map entry of its own, so this grows with the programs:
+ * 128 overflowed at about 55 files. */
+#define BOOT_MAX_MEMORY_REGIONS 256
 #define BOOT_CMDLINE_MAX        256
 #define BOOT_MAX_MODULES        128
 #define BOOT_MODULE_NAME_MAX    64
