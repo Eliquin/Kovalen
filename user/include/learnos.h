@@ -35,6 +35,7 @@
 #include "abi/net.h"
 #include "abi/volume.h"
 #include "abi/disk.h"
+#include "abi/stats.h"
 #include "abi/errno.h"
 #include "abi/exceptions.h"
 #include "lib/errno.h"         /* error_name() */
@@ -267,6 +268,22 @@ static inline int disk_cancel(uint64_t id)
 { return (int)syscall3(SYS_DISK, DISK_CANCEL, id, 0); }
 static inline int disk_refresh(void)
 { return (int)syscall3(SYS_DISK, DISK_REFRESH, 0, 0); }
+/* Every whole disk's read / written / failed counters (max 0: count).
+ * Returns how many disks there are. */
+static inline long disk_io(struct disk_io *out, size_t max)
+{ return syscall3(SYS_DISK, DISK_IO, out, max); }
+
+/* ---------------------------------------------------------------------------
+ * Statistics for a task manager (abi/stats.h): where the memory is, the
+ * scheduler's counters, one program in detail. 0 or a negative error.
+ * ------------------------------------------------------------------------- */
+static inline int stats_memory(struct memory_stats *out)
+{ return (int)syscall3(SYS_STATS, STATS_MEMORY, out, 0); }
+static inline int stats_sched(struct sched_summary *out)
+{ return (int)syscall3(SYS_STATS, STATS_SCHED, out, 0); }
+/* -ESRCH: no such program (any more). */
+static inline int process_details(int64_t pid, struct process_details *out)
+{ return (int)syscall3(SYS_STATS, STATS_PROCESS, pid, out); }
 
 /* ---------------------------------------------------------------------------
  * Networking (abi/net.h explains the structures and every error).

@@ -427,6 +427,61 @@ static void test_task_manager(void)
     EXPECT(wait_child(pid, &code), pid);
     EXPECT(code, EXIT_KILLED);
     EXPECT(process_end(pid), -ESRCH);               /* collected: gone */
+
+    /* SYS_STATS (abi/stats.h): read-only, but every pointer is checked. */
+    static struct memory_stats memory;
+    EXPECT(stats_memory(&memory), 0);
+    EXPECT(memory.managed > 0, 1);
+    EXPECT(memory.available <= memory.managed, 1);
+    EXPECT(memory.largest_free <= memory.available, 1);
+    EXPECT(memory.programs > 0, 1);                 /* at least this program */
+    EXPECT(stats_memory(NULL), -EFAULT);
+    EXPECT(stats_memory((struct memory_stats *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(stats_memory((struct memory_stats *)NONCANONICAL), -EFAULT);
+    EXPECT(stats_memory((struct memory_stats *)0x400000), -EFAULT);    /* read-only */
+    EXPECT((int)syscall3(SYS_STATS, STATS_MEMORY, &memory, 1), -EINVAL);
+    EXPECT((int)syscall5(SYS_STATS, STATS_MEMORY, (uint64_t)&memory, 0, 1, 0), -EINVAL);
+    EXPECT((int)syscall3(SYS_STATS, 99, &memory, 0), -EINVAL);
+    EXPECT((int)syscall3(SYS_STATS, (uint64_t)-1, &memory, 0), -EINVAL);
+
+    static struct sched_summary sched;
+    EXPECT(stats_sched(&sched), 0);
+    EXPECT(sched.cpus >= 1, 1);
+    EXPECT(sched.timer_hz, 1000);
+    EXPECT(sched.threads >= 1, 1);
+    EXPECT(sched.context_switches > 0, 1);
+    EXPECT(stats_sched((struct sched_summary *)UNMAPPED), -EFAULT);
+    EXPECT((int)syscall3(SYS_STATS, STATS_SCHED, &sched, 5), -EINVAL);
+
+    static struct process_details details;
+    EXPECT(process_details(getpid(), &details), 0);
+    EXPECT(details.pid, getpid());
+    EXPECT(strcmp(details.path, "/bin/syscalltest"), 0);
+    EXPECT(strncmp(details.command_line, "syscalltest", 11), 0);
+    EXPECT(details.cwd[0], '/');                    /* our own: not hidden */
+    EXPECT(details.private_bytes > 0, 1);
+    EXPECT(details.flags & PROCESS_DETAIL_FINISHED, 0);
+    EXPECT(process_details(999999, &details), -ESRCH);
+    EXPECT(process_details(0, &details), -ESRCH);
+    EXPECT(process_details(-1, &details), -ESRCH);
+    EXPECT(process_details(getpid(), NULL), -EFAULT);
+    EXPECT(process_details(getpid(), (struct process_details *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(process_details(getpid(), (struct process_details *)0x400000), -EFAULT);
+
+    /* SYS_DISK's DISK_IO: the whole disks' traffic counters. */
+    static struct disk_io disks[DISK_MAX];
+    long disk_count = disk_io(NULL, 0);             /* max 0: just count */
+    EXPECT(disk_count >= 0, 1);
+    EXPECT(disk_io(disks, DISK_MAX), disk_count);
+    for (long i = 0; i < disk_count && i < DISK_MAX; i++) {
+        EXPECT(strnlen(disks[i].name, sizeof disks[i].name) < sizeof disks[i].name, 1);
+        EXPECT(disks[i].reserved[0] | disks[i].reserved[1], 0);
+    }
+    EXPECT(disk_io(disks, (size_t)-1), disk_count);  /* a huge max is capped */
+    if (disk_count > 0) {
+        EXPECT(disk_io((struct disk_io *)KERNEL_ADDRESS, 1), -EFAULT);
+        EXPECT(disk_io((struct disk_io *)0x400000, 1), -EFAULT);
+    }
 }
 
 int main(int argc, char **argv)

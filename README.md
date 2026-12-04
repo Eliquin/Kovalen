@@ -92,8 +92,14 @@ understand all of it.
   **Notepad** (undo, selection, Unix and Windows line endings kept as they
   were, a save that can't lose the old file), **Calculator** (memory,
   history, exact decimal display), **Task Manager** (laid out like
-  Windows 11's: processes with CPU and memory, end task, a live graph per
-  processor), **Terminal** (the shell in a window - as many as
+  Windows 11's: a process table with 13 columns to choose from, search by
+  name, PID or path, a right-click menu - End process, End process tree,
+  Open file location, Properties, Copy; a Performance page with a card and
+  60-second graph for the CPU (overall or per core), the memory (what it is
+  spent on: programs, shared, kernel heap, file cache, free), every disk
+  (read and write speed, each volume's free space), the network adapter
+  (receive and send, address, link, packets) and the sound card; a
+  Settings page with the update speed and its own measuring cost), **Terminal** (the shell in a window - as many as
   you like, each with its own working directory, history, `su` and
   background jobs; programs started there print into it and read what is
   typed there; scrollback, select and copy, paste), **Settings** (macOS
@@ -430,6 +436,10 @@ Read the files in the order the computer runs them:
 | 97 | `src/fs/diskman.h`, `diskman.c`, `src/abi/disk.h` | **The disk manager:** snapshots of every disk, one job at a time on a worker thread, claims, checks against a stale view, protected partitions, progress and cancel |
 | 98 | `src/proc/syscall_disk.c` | `SYS_DISK`: copying a request in and a reply out; only root may start a change |
 | 99 | `user/programs/disks/disks.h`, `model.c`, `main.c`, `ui.c` | **Disks:** a model without drawing (what is allowed and why, what will be lost, typed confirmations), a window that never waits for the disk |
+| 100 | `src/abi/stats.h`, `src/proc/syscall_stats.c`, `DISK_IO` in `src/proc/syscall_disk.c` | **Resource statistics:** one system call (`SYS_STATS`) for memory composition, scheduler counters and one process's details; counters that only grow, so a reader can never see a rate go backwards |
+| 101 | `user/programs/taskmgr/sample.c`, `model.c` | **Task Manager's measuring:** two samples make a rate; rings of 60 values; CPUID and the TSC from ring 3; timing its own cost |
+| 102 | `user/programs/taskmgr/performance.c` | Graphs that read well: 1-2-5 scales, hover to see a past value, a view built as data (stats and facts) that fits any window size |
+| 103 | `user/programs/taskmgr/processes.c`, `menu.c`, `dialogs.c`, `main.c` | A process table with chosen columns, a right-click menu with submenus, ending a whole tree of programs (children first, yourself last), Properties that keep the last facts after the program is gone |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -520,7 +530,7 @@ at the console, `desktop` starts it again.
 
 **Settings.** Programs remember things: the desktop its wallpaper,
 Notepad its recent files (File menu) and window size, Files the folder
-and sort order you left, Task Manager its page and sorting. Each program
+and sort order you left, Task Manager its page, columns, sorting and update speed. Each program
 has a text file of settings; at the console:
 
 ```

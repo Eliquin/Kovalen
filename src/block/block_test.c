@@ -81,6 +81,52 @@ KTEST(ramdisk_reads_back_what_was_written)
     drop_disk(dev);
 }
 
+/* The entry for `name` in a block_io_snapshot, or false. */
+static bool io_of(const char *name, struct block_io_info *out)
+{
+    static struct block_io_info all[32];
+    size_t count = block_io_snapshot(all, 32);
+    for (size_t i = 0; i < count; i++)
+        if (strcmp(all[i].name, name) == 0) {
+            *out = all[i];
+            return true;
+        }
+    return false;
+}
+
+KTEST(io_counters_count_driver_traffic_of_whole_disks)
+{
+    /* What a task manager's Disk page shows (SYS_DISK, DISK_IO): sectors
+     * that really went to and came from the driver - not cache hits. */
+    struct block_device *dev = make_disk("ktio0", 4096);
+    KCHECK(dev != NULL);
+    struct block_io_info a, b, c;
+    KCHECK(io_of("ktio0", &a));
+    KCHECK_EQ(a.sectors, 4096);
+    KCHECK_EQ(a.bus, BLOCK_BUS_MEMORY);
+    KCHECK(!a.read_only);
+
+    uint8_t *buffer = kzalloc(8 * SECTOR_SIZE);
+    KCHECK(buffer != NULL);
+    KCHECK_EQ(block_write(dev, 16, 8, buffer), 0);
+    KCHECK_EQ(block_sync(dev), 0);                  /* now it reached the driver */
+    KCHECK(io_of("ktio0", &b));
+    KCHECK(b.sectors_written >= a.sectors_written + 8);
+    KCHECK_EQ(b.io_errors, 0);
+    KCHECK_EQ(block_read_device(dev, 32, 8, buffer), 0);   /* around the cache */
+    KCHECK(io_of("ktio0", &c));
+    KCHECK(c.sectors_read >= b.sectors_read + 8);
+    kfree(buffer);
+
+    /* Partitions are counted with their disk, never listed themselves;
+     * a buffer of one gets one; a disk that has gone is not listed. */
+    struct block_io_info one[1];
+    KCHECK_EQ(block_io_snapshot(one, 1), 1);
+    KCHECK_EQ(block_io_snapshot(one, 0), 0);
+    drop_disk(dev);
+    KCHECK(!io_of("ktio0", &a));
+}
+
 KTEST(block_names_are_unique_and_read_only_is_enforced)
 {
     struct block_device *dev = make_disk("ktram1", 64);

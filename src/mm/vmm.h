@@ -195,6 +195,7 @@ struct vmm_stats {
     uint64_t kva_used_pages;        /* in use, including guard pages       */
     uint64_t kva_allocations;       /* blocks, device mappings included    */
     uint64_t kva_device_mappings;   /* of those: vmm_map_physical blocks   */
+    uint64_t table_pages;           /* pages holding page tables, all spaces */
     bool     nx_supported;          /* does the CPU support "no execute"?  */
     bool     pat_supported;         /* own cache types (write-combining)?  */
     bool     global_pages;          /* kernel TLB entries kept on switch?  */

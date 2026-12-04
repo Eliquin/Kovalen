@@ -293,6 +293,16 @@ monolithic - see the kernel-types discussion in the project history.)
 - [x] Task Manager (`taskmgr`), laid out like Windows 11's: processes, CPU and memory
       use, per-CPU graphs, end task (system calls `process_list`,
       `cpu_stats`, `process_end`)
+- [x] Task Manager, in detail: chosen columns (user, CPU time, threads,
+      handles, parent, started, path, command line), search by path, a
+      right-click menu (End process / tree, Open file location,
+      Properties, Copy), Performance cards for the CPU (per core, CPUID
+      brand and measured speed), memory composition, each disk's I/O and
+      volumes, the network adapter and sound; update speed and its own
+      cost on a Settings page (system call `SYS_STATS`, `DISK_IO`)
+- [ ] Task Manager: Switch to / a polite End task (the window manager has
+      no window list), priority and suspend (the scheduler has neither),
+      disk and network use per process (the kernel doesn't count them)
 - [x] **A system clipboard shared by all programs**, kept by the kernel
       (survives the copying program and desktop restarts): text and file
       formats in one atomic clip, Cut flag, sequence numbers and

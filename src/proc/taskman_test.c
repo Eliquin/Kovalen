@@ -10,11 +10,17 @@
  * from user mode: `syscalltest taskman` feeds them every bad pointer and
  * size, and `syscalltest end PID` ends a program that is NOT its child -
  * once from the foreground (allowed) and once from the background (not).
+ * SYS_STATS (abi/stats.h, proc/syscall_stats.c) is checked the same two
+ * ways: the memory breakdown and a program's details from the kernel
+ * side, bad arguments from user mode.
  * Finally the task manager program checks its own arithmetic
- * (`taskmgr --selftest`: counter deltas, ring buffers, sorting, filter).
+ * (`taskmgr --selftest`: counter deltas, ring buffers, sorting, filter,
+ * rates and units, the memory composition, columns and menus).
  */
 #include <stdint.h>
 #include "proc/process.h"
+#include "proc/syscall_stats.h"
+#include "mm/pmm.h"
 #include "sched/thread.h"
 #include "session/session.h"
 #include "drivers/timer.h"
@@ -188,6 +194,118 @@ KTEST(cpu_stats_cover_every_online_cpu_and_advance)
     }
     /* A smaller buffer gets exactly that many. */
     KCHECK_EQ(sched_cpu_snapshot(first, 1), 1);
+}
+
+/* ------------------------------------------------------------ SYS_STATS -- */
+
+KTEST(memory_stats_parts_fit_inside_the_ram_in_use)
+{
+    struct process *p = spawn_spin("sleep");        /* a program for sure */
+    KCHECK(p != NULL);
+    thread_sleep_ms(20);
+    const struct process_entry *e = find_entry(process_pid(p));
+    uint64_t spin_memory = e != NULL ? e->memory_bytes : 0;
+    struct memory_stats m;
+    stats_memory(&m);
+    finish(p);
+
+    KCHECK(m.managed > 0);
+    KCHECK(m.available <= m.managed);
+    KCHECK(m.reported >= m.managed);
+    KCHECK_EQ(m.not_managed, m.reported - m.managed);
+    KCHECK(m.peak_used >= m.managed - m.available - (4u << 20));
+    /* The biggest free piece is free, and with any free RAM there is one. */
+    KCHECK(m.largest_free <= m.available);
+    KCHECK(m.available == 0 || m.largest_free >= PAGE_SIZE);
+    KCHECK(m.largest_free % PAGE_SIZE == 0);
+    /* The parts are separate pages: together no more than what is in
+     * use (a few MiB of slack: the numbers are read one after another
+     * while the machine runs). */
+    uint64_t parts = m.programs + m.shared + m.file_cache + m.kernel_heap + m.page_tables;
+    KCHECK(parts <= m.managed - m.available + (4u << 20));
+    KCHECK(spin_memory >= PAGE_SIZE);
+    KCHECK(m.programs >= spin_memory);
+    /* A running program has at least four levels of page table. */
+    KCHECK(m.page_tables >= 4 * PAGE_SIZE);
+    KCHECK(m.kernel_heap > 0);
+    KCHECK(m.kernel_heap_used <= m.kernel_heap);
+    KCHECK(m.file_cache_dirty <= m.file_cache);
+    for (size_t i = 0; i < sizeof m.reserved / sizeof m.reserved[0]; i++)
+        KCHECK_EQ(m.reserved[i], 0);
+}
+
+KTEST(largest_free_run_is_a_real_contiguous_block)
+{
+    struct pmm_stats before;
+    pmm_get_stats(&before);
+    uint64_t largest = pmm_largest_free_run();
+    KCHECK(largest >= 1);
+    KCHECK(largest <= before.free_pages);
+    /* A block of up to 8 pages that fits must really be there. */
+    size_t want = largest < 8 ? (size_t)largest : 8;
+    phys_addr_t block = pmm_alloc_pages(want);
+    KCHECK(block != PHYS_NULL);
+    if (block != PHYS_NULL)
+        pmm_free_pages(block, want);
+}
+
+KTEST(process_details_tell_path_command_line_and_cwd)
+{
+    /* A program that ends at once: its details are kept while it is a
+     * zombie (not yet collected), then it is gone. */
+    const char *argv[] = { "args", "two words", "", "plain" };
+    struct process *p;
+    KCHECK_EQ(process_spawn_in("args", argv, 4, NULL, "/tmp", &p), 0);
+    process_wait(p, NULL, false, WAIT_FOREVER);
+    int64_t pid = process_pid(p);
+    struct process_details d;
+    struct cred root = CRED_ROOT, user = CRED_USER;
+    int as_root = process_get_details(pid, &root, &d);
+    struct process_details seen = d;
+    int as_user = process_get_details(pid, &user, &d);
+    struct process_details hidden = d;
+    process_release(p);
+    int after = process_get_details(pid, &root, &d);
+
+    KCHECK_EQ(as_root, 0);
+    KCHECK_EQ(seen.pid, pid);
+    KCHECK_EQ(seen.parent_pid, 0);
+    KCHECK(strcmp(seen.path, "/bin/args") == 0);
+    KCHECK(strcmp(seen.command_line, "args \"two words\" \"\" plain") == 0);
+    KCHECK(strcmp(seen.cwd, "/tmp") == 0);
+    KCHECK(seen.flags & PROCESS_DETAIL_FINISHED);
+    KCHECK(seen.flags & PROCESS_DETAIL_SYSTEM);
+    KCHECK(!(seen.flags & (PROCESS_DETAIL_CWD_HIDDEN | PROCESS_DETAIL_CUT)));
+    KCHECK_EQ(seen.uid, UID_ROOT);
+    KCHECK_EQ(seen.private_bytes, 0);               /* a zombie owns no memory */
+    /* Another account's program: everything but the working directory. */
+    KCHECK_EQ(as_user, 0);
+    KCHECK(hidden.flags & PROCESS_DETAIL_CWD_HIDDEN);
+    KCHECK_EQ(hidden.cwd[0], '\0');
+    KCHECK(strcmp(hidden.path, "/bin/args") == 0);
+    KCHECK_EQ(after, -ESRCH);
+    KCHECK_EQ(process_get_details(999999, &root, &d), -ESRCH);
+    KCHECK_EQ(process_get_details(0, &root, &d), -ESRCH);
+
+    /* A running program: its memory, and a command line too long to keep
+     * whole is cut after the last argument that fits. */
+    static const char long_arg[] = "0123456789012345678901234567890123456789";
+    const char *many[12] = { "spin", "sleep" };
+    for (int i = 2; i < 12; i++)
+        many[i] = long_arg;
+    KCHECK_EQ(process_spawn("spin", many, 12, NULL, &p), 0);
+    thread_sleep_ms(20);
+    int running = process_get_details(process_pid(p), &root, &d);
+    finish(p);
+    KCHECK_EQ(running, 0);
+    KCHECK(d.private_bytes >= PAGE_SIZE);
+    KCHECK(!(d.flags & PROCESS_DETAIL_FINISHED));
+    KCHECK(d.flags & PROCESS_DETAIL_CUT);
+    size_t length = strlen(d.command_line);
+    KCHECK(length < sizeof d.command_line);
+    KCHECK(length > 200);
+    KCHECK(strncmp(d.command_line, "spin sleep 0123", 15) == 0);
+    KCHECK(d.command_line[length - 1] == '9');      /* ends on a whole argument */
 }
 
 /* -------------------------------------------------------- ending tasks -- */

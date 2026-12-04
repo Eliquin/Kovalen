@@ -11,6 +11,7 @@
  *   DISK_JOB      uint64_t job id              struct disk_job *out   0
  *   DISK_CANCEL   uint64_t job id              0                      0
  *   DISK_REFRESH  0                            0                      0
+ *   DISK_IO       struct disk_io *out          max entries            how many disks
  *
  * LOOKING (anyone)
  * The kernel keeps a DESCRIPTION of every disk: its partition table, the
@@ -26,6 +27,12 @@
  *   DISK_LAYOUT  one disk in full: -ENODEV if there is no such disk.
  *   DISK_REFRESH describe everything again now (e.g. after copying
  *                files, for the fill levels).
+ *   DISK_IO      how much each whole disk has read and written since it
+ *                appeared, and how many of its transfers failed (max 0:
+ *                just count). The counters only grow, so a task manager
+ *                gets "MB/s" from two samples. Counted where the block
+ *                layer talks to the driver - data served from the cache
+ *                is not disk traffic, and is not counted.
  *
  * CHANGING (root only: -EPERM for everyone else)
  * DISK_START hands a disk_request to the kernel's disk worker and returns
@@ -78,6 +85,7 @@
 #define DISK_JOB      4u
 #define DISK_CANCEL   5u
 #define DISK_REFRESH  6u
+#define DISK_IO       7u
 
 #define DISK_NAME_MAX   16
 #define DISK_PART_MAX   32          /* partitions described per disk         */
@@ -191,6 +199,20 @@ struct disk_layout {
     struct disk_part parts[DISK_PART_MAX];      /* by start sector          */
     struct disk_gap  gaps[DISK_GAP_MAX];        /* by start sector          */
 };
+
+/* DISK_IO: one whole disk's traffic (partitions are counted with their
+ * disk). In the block layer's order: the order the disks appeared. */
+struct disk_io {
+    char     name[DISK_NAME_MAX];   /* "sata0", "nvme0", "usb0"              */
+    uint64_t sectors;               /* size, in 512-byte sectors             */
+    uint64_t sectors_read;          /* read from the device since it appeared */
+    uint64_t sectors_written;       /* written to it                         */
+    uint64_t io_errors;             /* transfers the driver reported failed  */
+    uint32_t bus;                   /* DISK_BUS_*                            */
+    uint32_t flags;                 /* DISK_READ_ONLY, DISK_REMOVABLE        */
+    uint64_t reserved[2];           /* 0                                     */
+};
+_Static_assert(sizeof(struct disk_io) == 72, "struct disk_io is ABI");
 
 struct disk_status {
     uint64_t serial;                /* changes with the description          */

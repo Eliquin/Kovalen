@@ -433,6 +433,40 @@ phys_addr_t pmm_alloc_pages(size_t count)
     return PHYS_NULL;
 }
 
+uint64_t pmm_largest_free_run(void)
+{
+    if (!initialized)
+        return 0;
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    uint64_t best = 0, run = 0, page = 0;
+    while (page < page_count) {
+        /* Whole words first: all used ends a run, all free adds 64. */
+        if (page % 64 == 0 && page + 64 <= page_count) {
+            uint64_t word = bitmap[page / 64];
+            if (word == WORD_FULL) {
+                run = 0;
+                page += 64;
+                continue;
+            }
+            if (word == 0) {
+                run += 64;
+                if (run > best)
+                    best = run;
+                page += 64;
+                continue;
+            }
+        }
+        if (page_is_used(page)) {
+            run = 0;
+        } else if (++run > best) {
+            best = run;
+        }
+        page++;
+    }
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return best;
+}
+
 /* ------------------------------------------------------------- freeing -- */
 
 /* The real check. The caller must hold pmm_lock. */

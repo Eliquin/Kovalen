@@ -155,6 +155,9 @@ enum syscall_number {
     /* Disks (abi/disk.h): describe them (anyone); partition and format
      * them in the background (root only). */
     SYS_DISK            = 64, /* (uint32_t op, uint64_t a, uint64_t b)    -> see abi/disk.h */
+    /* For a task manager (abi/stats.h): where the memory is, scheduler
+     * counters, one program in detail. Anyone may look. */
+    SYS_STATS           = 65, /* (uint32_t op, uint64_t a, uint64_t b)    -> see abi/stats.h */
     SYS_COUNT
 };
 

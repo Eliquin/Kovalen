@@ -1,6 +1,7 @@
 /*
- * ui.c - the Task Manager's drawing pieces: fonts, the heat tint, vector
- * icons, buttons and the history graphs.
+ * ui.c - the Task Manager's drawing pieces: fonts, the heat tint, the
+ * memory bar's colours, vector icons, the history graphs and their
+ * tooltips.
  *
  * The layout follows Windows 11's Task Manager; the look is the desktop's
  * dark, flat Pantheon one (look/look.h): a darker rail and top bar, the
@@ -47,6 +48,44 @@ uint32_t heat_color(uint32_t permille)
     return gfx_rgba(0xF0, 0x96, 0x28, alpha);
 }
 
+/* -------------------------------------------------- memory parts -- */
+
+uint32_t mem_part_color(enum mem_part part)
+{
+    /* Programs in the memory colour; the kernel's parts in blues and
+     * greys (the system's own); the cache green (it is reusable: the
+     * kernel can drop clean cached blocks when RAM runs short); free as
+     * the graph's ground; reserved hatched-looking dark grey. */
+    switch (part) {
+    case MEM_PROGRAMS:     return COLOR_MEMORY;
+    case MEM_SHARED:       return gfx_rgb(0xD0, 0x9C, 0xF0);
+    case MEM_KERNEL_HEAP:  return gfx_rgb(0x2D, 0x7D, 0xD2);
+    case MEM_PAGE_TABLES:  return gfx_rgb(0x5B, 0xA8, 0xF0);
+    case MEM_KERNEL_OTHER: return gfx_rgb(0x8A, 0xA4, 0xC0);
+    case MEM_FILE_CACHE:   return COLOR_DISK;
+    case MEM_FREE:         return gfx_rgb(0x3A, 0x3A, 0x3A);
+    case MEM_RESERVED:     return gfx_rgb(0x55, 0x55, 0x55);
+    case MEM_PART_COUNT:   break;
+    }
+    return COLOR_TEXT_2;
+}
+
+const char *mem_part_name(enum mem_part part)
+{
+    switch (part) {
+    case MEM_PROGRAMS:     return "Programs";
+    case MEM_SHARED:       return "Shared memory";
+    case MEM_KERNEL_HEAP:  return "Kernel heap";
+    case MEM_PAGE_TABLES:  return "Page tables";
+    case MEM_KERNEL_OTHER: return "Kernel, other";
+    case MEM_FILE_CACHE:   return "Disk cache";
+    case MEM_FREE:         return "Free";
+    case MEM_RESERVED:     return "Reserved";
+    case MEM_PART_COUNT:   break;
+    }
+    return "";
+}
+
 /* -------------------------------------------------------------- icons -- */
 
 /* Scale a 16-unit design coordinate to the icon's size, as a float. */
@@ -78,6 +117,20 @@ void icon_performance(struct gfx_surface *s, int32_t x, int32_t y, int32_t size,
     };
     for (size_t i = 1; i < sizeof points / sizeof points[0]; i++)
         LINE(points[i - 1][0], points[i - 1][1], points[i][0], points[i][1], 1.3f);
+}
+
+void icon_settings(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color)
+{
+    /* A gear: a ring with six short teeth. */
+    static const float teeth[6][2] = {
+        { 0.0f, -1.0f }, { 0.866f, -0.5f }, { 0.866f, 0.5f },
+        { 0.0f, 1.0f }, { -0.866f, 0.5f }, { -0.866f, -0.5f },
+    };
+    gfx_draw_circle(s, SX(8.0f), SY(8.0f), (float)size * 4.2f / 16.0f, 1.4f, color);
+    gfx_draw_circle(s, SX(8.0f), SY(8.0f), (float)size * 1.6f / 16.0f, 1.2f, color);
+    for (int i = 0; i < 6; i++)
+        LINE(8.0f + teeth[i][0] * 4.6f, 8.0f + teeth[i][1] * 4.6f,
+             8.0f + teeth[i][0] * 7.0f, 8.0f + teeth[i][1] * 7.0f, 1.8f);
 }
 
 void icon_menu(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color)
@@ -164,28 +217,83 @@ void fill_top_left_rounded(struct gfx_surface *s, struct gfx_rect r, int32_t rad
 
 /* -------------------------------------------------------------- graphs -- */
 
-void draw_graph(struct gfx_surface *s, struct gfx_rect r, const struct ring *history,
-                uint32_t color, bool grid, uint64_t phase)
+struct gfx_rect graph_inner(struct gfx_rect r)
 {
-    if (r.w < 4 || r.h < 4)
-        return;
-    const uint32_t ground = COLOR_GRAPH;
-    gfx_fill_rect(s, r, ground);
+    return gfx_rect_inset(r, -1);       /* inside the 1-pixel border */
+}
 
-    /* Everything inside the 1-pixel border. */
-    struct gfx_rect inner = gfx_rect_inset(r, -1);
-    struct gfx_rect saved = s->clip;
-    s->clip = gfx_rect_intersect(saved, inner);
-
-    /* Pixels from one sample to the next: the 60 samples span the width. */
+/* Where sample i of `count` is drawn, and its height for `value`. */
+static float sample_x(struct gfx_rect inner, uint32_t count, uint32_t i)
+{
     float step = (float)(inner.w - 1) / (float)(HISTORY_LENGTH - 1);
     float right = (float)(inner.x + inner.w) - 0.5f;
+    return right - (float)(count - 1 - i) * step;
+}
+
+static float sample_y(struct gfx_rect inner, uint64_t value, uint64_t scale)
+{
+    if (value > scale)
+        value = scale;
     float bottom = (float)(inner.y + inner.h) - 0.5f;
     float height = (float)(inner.h - 1);
+    /* Through a fraction in 1/65536ths: a 64-bit value can't be turned
+     * into a float exactly, but the ratio can. */
+    uint64_t fraction = scale > 0 ? (uint64_t)((value * 65536.0) / (double)scale) : 0;
+    return bottom - (float)fraction * height / 65536.0f;
+}
+
+/* One series: an optional fill under it (one pixel column at a time, at
+ * the line's height in that column), then the smooth line. */
+static void draw_series(struct gfx_surface *s, struct gfx_rect inner, const struct ring *h,
+                        uint32_t color, uint64_t scale, bool fill, float width)
+{
+    uint32_t count = h->count;
+    if (count == 0)
+        return;
+    uint32_t fill_color = gfx_with_alpha(color, 0x48);
+    float prev_x = 0.0f, prev_y = 0.0f;
+    for (uint32_t i = 0; i < count; i++) {
+        float px = sample_x(inner, count, i);
+        float py = sample_y(inner, ring_get(h, i), scale);
+        if (i > 0) {
+            if (fill) {
+                int32_t x0 = (int32_t)prev_x, x1 = (int32_t)px;
+                for (int32_t cx = x0; cx < x1; cx++) {
+                    float t = (x1 > x0) ? ((float)cx - prev_x) / (px - prev_x) : 0.0f;
+                    if (t < 0.0f)
+                        t = 0.0f;
+                    float cy = prev_y + (py - prev_y) * t;
+                    int32_t top = (int32_t)(cy + 0.5f);
+                    gfx_fill_rect(s, gfx_rect_make(cx, top, 1, inner.y + inner.h - top),
+                                  fill_color);
+                }
+            }
+            gfx_draw_line_smooth(s, prev_x, prev_y, px, py, width, color);
+        }
+        prev_x = px;
+        prev_y = py;
+    }
+    if (count == 1)                     /* a single sample: a dot */
+        gfx_fill_circle(s, prev_x, prev_y, 1.5f, color);
+}
+
+void draw_graph(struct gfx_surface *s, struct gfx_rect r, const struct graph_series *series,
+                size_t series_count, uint64_t scale, bool grid, uint64_t phase, int hover)
+{
+    if (r.w < 4 || r.h < 4 || series_count == 0)
+        return;
+    const uint32_t ground = COLOR_GRAPH;
+    uint32_t color = series[0].color;
+    gfx_fill_rect(s, r, ground);
+    struct gfx_rect inner = graph_inner(r);
+    struct gfx_rect saved = s->clip;
+    s->clip = gfx_rect_intersect(saved, inner);
 
     if (grid) {
         /* A 10 x 10 grid; the vertical lines are 6 samples apart and move
          * left one step per sample, so the grid scrolls with the data. */
+        float step = (float)(inner.w - 1) / (float)(HISTORY_LENGTH - 1);
+        float right = (float)(inner.x + inner.w) - 0.5f;
         uint32_t line = gfx_mix(ground, color, 0x30);
         for (int k = 1; k < 10; k++)
             gfx_draw_hline(s, inner.x, inner.y + inner.h * k / 10, inner.w, line);
@@ -194,35 +302,61 @@ void draw_graph(struct gfx_surface *s, struct gfx_rect r, const struct ring *his
             gfx_draw_vline(s, (int32_t)gx, inner.y, inner.h, line);
     }
 
-    uint32_t count = history->count;
-    if (count >= 1) {
-        uint32_t fill = gfx_with_alpha(color, 0x48);
-        /* Where sample i is drawn: the newest at the right edge. */
-        float prev_x = 0.0f, prev_y = 0.0f;
-        for (uint32_t i = 0; i < count; i++) {
-            float px = right - (float)(count - 1 - i) * step;
-            float py = bottom - (float)ring_get(history, i) * height / (float)PERMILLE_MAX;
-            if (i > 0) {
-                /* Fill under the segment, one pixel column at a time, at
-                 * the height of the line in that column. */
-                int32_t x0 = (int32_t)prev_x, x1 = (int32_t)px;
-                for (int32_t cx = x0; cx < x1; cx++) {
-                    float t = (x1 > x0) ? ((float)cx - prev_x) / (px - prev_x) : 0.0f;
-                    if (t < 0.0f)
-                        t = 0.0f;
-                    float cy = prev_y + (py - prev_y) * t;
-                    int32_t top = (int32_t)(cy + 0.5f);
-                    gfx_fill_rect(s, gfx_rect_make(cx, top, 1, inner.y + inner.h - top), fill);
-                }
-                gfx_draw_line_smooth(s, prev_x, prev_y, px, py, grid ? 1.5f : 1.2f, color);
-            }
-            prev_x = px;
-            prev_y = py;
+    /* The second series (Send, Write) first, as a lighter line, so the
+     * main one with its fill stays readable on top. */
+    for (size_t k = series_count; k-- > 0;)
+        draw_series(s, inner, series[k].history,
+                    k == 0 ? series[k].color : gfx_mix(series[k].color, 0xFFFFFFFFu, 0x60),
+                    scale, k == 0, grid ? 1.5f : 1.2f);
+
+    /* The sample under the pointer: a guide line and a dot per series. */
+    if (hover >= 0 && (uint32_t)hover < series[0].history->count) {
+        uint32_t count = series[0].history->count;
+        float hx = sample_x(inner, count, (uint32_t)hover);
+        gfx_draw_vline(s, (int32_t)hx, inner.y, inner.h, gfx_rgba(0xFF, 0xFF, 0xFF, 0x70));
+        for (size_t k = 0; k < series_count; k++) {
+            const struct ring *h = series[k].history;
+            if ((uint32_t)hover >= h->count)
+                continue;
+            float hy = sample_y(inner, ring_get(h, (uint32_t)hover), scale);
+            gfx_fill_circle(s, hx, hy, 3.5f, gfx_rgb(0xFF, 0xFF, 0xFF));
+            gfx_fill_circle(s, hx, hy, 2.2f, series[k].color);
         }
-        if (count == 1)                 /* a single sample: a dot */
-            gfx_fill_circle(s, prev_x, prev_y, 1.5f, color);
     }
 
     s->clip = saved;
     gfx_draw_rect(s, r, 1, gfx_mix(ground, color, grid ? 0x90 : 0x70));
+}
+
+void draw_tooltip(struct gfx_surface *s, struct gfx_rect bounds, int32_t x, int32_t y,
+                  const char *const *lines, size_t count)
+{
+    if (count == 0)
+        return;
+    if (count > 4)
+        count = 4;
+    int32_t w = 0;
+    for (size_t i = 0; i < count; i++) {
+        int32_t lw = gfx_text_width(i == 0 ? fonts.bold : fonts.normal, lines[i]);
+        if (lw > w)
+            w = lw;
+    }
+    w += 20;
+    int32_t h = (int32_t)count * 18 + 12;
+    /* Beside the pointer, flipped to the other side near an edge. */
+    int32_t tx = x + 16, ty = y + 16;
+    if (tx + w > bounds.x + bounds.w)
+        tx = x - 12 - w;
+    if (ty + h > bounds.y + bounds.h)
+        ty = y - 8 - h;
+    if (tx < bounds.x)
+        tx = bounds.x;
+    if (ty < bounds.y)
+        ty = bounds.y;
+    struct gfx_rect r = gfx_rect_make(tx, ty, w, h);
+    look_flyout(s, r, 6);
+    for (size_t i = 0; i < count; i++)
+        gfx_draw_text_in(s, i == 0 ? fonts.bold : fonts.normal,
+                         gfx_rect_make(r.x + 10, r.y + 6 + (int32_t)i * 18, w - 20, 18),
+                         lines[i], GFX_ALIGN_LEFT, i == 0 ? COLOR_TEXT : COLOR_TEXT_2);
 }

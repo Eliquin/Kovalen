@@ -50,6 +50,7 @@
 #include "proc/object.h"
 #include "abi/syscall.h"
 #include "abi/file.h"
+#include "abi/stats.h"
 #include "proc/cred.h"
 
 struct interrupt_frame;
@@ -121,6 +122,13 @@ struct process {
     /* The working directory: relative paths in file system calls start
      * here. Only the process itself changes it (SYS_CHDIR). */
     char               cwd[FILE_PATH_MAX];
+    /* Where it was loaded from ("/bin/spin") and how it was started
+     * ("spin busy": its arguments joined by spaces, cut to fit - see
+     * command_line_cut). Set at spawn, never changed: shown by a task
+     * manager (SYS_STATS, STATS_PROCESS). */
+    char               path[FILE_PATH_MAX];
+    char               command_line[PROCESS_DETAIL_TEXT_MAX];
+    bool               command_line_cut;
 
     struct address_space *space;    /* NULL once the process has exited     */
     struct thread     *thread;      /* its thread (we hold its handle)      */
@@ -332,6 +340,16 @@ size_t process_snapshot(struct process_info *out, size_t max);
  * kernel buffer is needed and the lock is held only briefly per piece.
  */
 size_t process_list(struct process_entry *out, size_t max, int64_t after_pid);
+/*
+ * For SYS_STATS (abi/stats.h): one program in detail, as `asker` may see
+ * it (another account's working directory stays hidden unless the asker
+ * is root). 0, or -ESRCH if there is no such program (or it has been
+ * collected already).
+ */
+int  process_get_details(int64_t pid, const struct cred *asker, struct process_details *out);
+/* The private memory of every program together, in pages (SYS_STATS's
+ * memory breakdown). Shared memory is not in it: shm_total_pages(). */
+size_t process_private_pages_total(void);
 /* How many programs are running (alive, not yet collected). */
 size_t process_count(void);
 int64_t process_pid(const struct process *p);

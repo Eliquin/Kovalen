@@ -144,6 +144,22 @@ bool block_claimed(const struct block_device *dev);
  */
 int  block_read_device(struct block_device *disk, uint64_t lba, size_t count, void *buffer);
 
+/*
+ * For a task manager (SYS_DISK's DISK_IO): every WHOLE disk's traffic
+ * counters, copied while the device list is locked - so a disk that is
+ * unplugged meanwhile is either fully in the copy or not at all, never a
+ * pointer to something freed. Returns how many were written (<= max).
+ */
+struct block_io_info {
+    char     name[BLOCK_NAME_MAX];
+    uint64_t sectors;
+    uint64_t sectors_read, sectors_written;
+    uint64_t io_errors;
+    uint8_t  bus;                       /* enum block_bus                   */
+    bool     read_only;
+};
+size_t block_io_snapshot(struct block_io_info *out, size_t max);
+
 /* Look up a device by name; NULL if none. */
 struct block_device *block_find(const char *name);
 /* For listings: the devices, disks each followed by their partitions. */

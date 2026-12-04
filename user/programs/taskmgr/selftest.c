@@ -4,8 +4,16 @@
  *
  * Every case here is one a real machine produces only rarely - a counter
  * wrapping around after years, a processor whose timer stalled, two
- * programs with exactly the same CPU use - so it would otherwise go
- * untested until it showed nonsense on someone's screen. The exit code is
+ * programs with exactly the same CPU use, a disk that came back and
+ * counts from 0, memory figures read a moment apart that don't add up,
+ * a parent loop in the process table - so it would otherwise go
+ * untested until it showed nonsense on someone's screen.
+ *
+ * What is checked: the ring buffers, CPU deltas, rates and graph scales,
+ * which graph sample is under the pointer, sorting and searching (all
+ * thirteen columns), the column chooser and its layout, process trees,
+ * which menu items apply, the memory composition bar, and every number
+ * format. The exit code is
  * the number of failed checks (0 = all passed), and the kernel test suite
  * (src/proc/taskman_test.c) runs this.
  */
@@ -75,9 +83,20 @@ static void test_ring(void)
             ordered = false;
     CHECK(ordered);
 
-    /* Values are clamped to 100%. */
-    ring_push(&r, 5000);
-    CHECK_EQ(ring_latest(&r), PERMILLE_MAX);
+    CHECK_EQ(ring_max(&r), HISTORY_LENGTH + 4);
+
+    /* 64-bit values (bytes and bits per second) are kept whole: a 10
+     * Gbit/s link and more must not wrap around on the graph. */
+    ring_push(&r, 40000000000ull);
+    CHECK(ring_latest(&r) == 40000000000ull);
+    CHECK(ring_max(&r) == 40000000000ull);
+    ring_clear(&r);
+    CHECK_EQ(ring_max(&r), 0);
+
+    /* A corrupted `next` can't make the ring write outside its array. */
+    r.next = 1000;
+    ring_push(&r, 7);
+    CHECK(r.next < HISTORY_LENGTH);
 }
 
 /* ------------------------------------------------------ CPU counters -- */
@@ -267,6 +286,365 @@ static void test_filter(void)
     CHECK_EQ(build_view(rows, 4, "zzz", COLUMN_NAME, false, view), 0);
     CHECK_EQ(build_view(rows, 4, "", COLUMN_NAME, false, view), 4);
     CHECK_EQ(build_view(rows, 4, "p", COLUMN_NAME, false, view), 3);  /* desktop, spin, notepad */
+
+    /* The file's path matches too, once the kernel told it. */
+    static struct proc_extra extra = { .pid = 120, .known = true, .path = "/disk/tools/spin" };
+    rows[2].extra = &extra;
+    CHECK(row_matches(&rows[2], "/DISK"));
+    CHECK(row_matches(&rows[2], "tools"));
+    CHECK(!row_matches(&rows[0], "tools"));
+    extra.known = false;                            /* not told: not matched */
+    CHECK(!row_matches(&rows[2], "tools"));
+    rows[2].extra = NULL;
+    /* A filter longer than FILTER_MAX is only read up to it. */
+    char long_filter[FILTER_MAX + 20];
+    memset(long_filter, 'a', sizeof long_filter - 1);
+    long_filter[sizeof long_filter - 1] = '\0';
+    CHECK(!row_matches(&rows[0], long_filter));
+}
+
+static void test_sort_new_columns(void)
+{
+    static struct proc_row rows[3];
+    static struct proc_extra extras[3] = {
+        { .pid = 1, .known = true, .path = "/bin/zeta", .command_line = "zeta" },
+        { .pid = 2, .known = true, .path = "/bin/alpha", .command_line = "alpha -x" },
+        { .pid = 3, .known = false },
+    };
+    make_row(&rows[0], 1, "a", 0, 0);
+    make_row(&rows[1], 2, "b", 0, 0);
+    make_row(&rows[2], 3, "c", 0, 0);
+    for (int i = 0; i < 3; i++)
+        rows[i].extra = &extras[i];
+    rows[0].cpu_time_ms = 500;
+    rows[1].cpu_time_ms = 100;
+    rows[2].cpu_time_ms = 300;
+    rows[0].start_ms = 30;
+    rows[1].start_ms = 10;
+    rows[2].start_ms = 20;
+    rows[0].user = "root";
+    rows[1].user = "alice";
+    rows[2].user = NULL;
+    rows[1].parent_pid = 1;
+    rows[2].parent_pid = 1;
+    static uint16_t view[PROCESS_LIST_MAX];
+    build_view(rows, 3, "", COLUMN_CPU_TIME, true, view);
+    CHECK_EQ(rows[view[0]].pid, 1);
+    CHECK_EQ(rows[view[2]].pid, 2);
+    build_view(rows, 3, "", COLUMN_STARTED, false, view);
+    CHECK_EQ(rows[view[0]].pid, 2);
+    CHECK_EQ(rows[view[2]].pid, 1);
+    build_view(rows, 3, "", COLUMN_PATH, false, view);
+    CHECK_EQ(rows[view[0]].pid, 3);                 /* unknown sorts as "" */
+    CHECK_EQ(rows[view[1]].pid, 2);
+    build_view(rows, 3, "", COLUMN_USER, false, view);
+    CHECK_EQ(rows[view[0]].pid, 3);                 /* NULL user: "" */
+    CHECK_EQ(rows[view[1]].pid, 2);
+    build_view(rows, 3, "", COLUMN_COMMAND, false, view);
+    CHECK_EQ(rows[view[1]].pid, 2);
+    build_view(rows, 3, "", COLUMN_PARENT, false, view);
+    CHECK_EQ(rows[view[0]].pid, 1);
+    CHECK_EQ(rows[view[1]].pid, 2);                 /* tie: pid order */
+}
+
+
+/* ------------------------------------------------ rates and graphs -- */
+
+static void test_rates(void)
+{
+    /* 12,000 bytes more after one second: 12,000 a second. */
+    CHECK_EQ(counter_rate(1000, 13000, 1000), 12000);
+    /* Over half a second it is twice as fast; rounded to the nearest. */
+    CHECK_EQ(counter_rate(0, 500, 500), 1000);
+    CHECK_EQ(counter_rate(0, 1, 3000), 0);          /* 0.33/s rounds to 0 */
+    CHECK_EQ(counter_rate(0, 2, 3000), 1);          /* 0.67/s rounds to 1 */
+    /* No interval, or a counter that went down (a device came back):
+     * 0 - a new baseline, never 2^64 a second. */
+    CHECK_EQ(counter_rate(5, 10, 0), 0);
+    CHECK_EQ(counter_rate(10, 5, 1000), 0);
+    /* Huge counters don't overflow in the arithmetic. */
+    CHECK(counter_rate(0, UINT64_MAX / 10, 1000) > 0);
+    CHECK(counter_rate(0, UINT64_MAX, 1000) == UINT64_MAX / 1000 * 1000);
+}
+
+static void test_graph_scale(void)
+{
+    /* The next 1-2-5 step at or above the largest value. */
+    CHECK_EQ(graph_scale(0, 0), 1);                 /* never 0: no division by 0 */
+    CHECK_EQ(graph_scale(1, 0), 1);
+    CHECK_EQ(graph_scale(3, 0), 5);
+    CHECK_EQ(graph_scale(7, 0), 10);
+    CHECK_EQ(graph_scale(10, 0), 10);
+    CHECK_EQ(graph_scale(11, 0), 20);
+    CHECK_EQ(graph_scale(120000, 0), 200000);
+    CHECK_EQ(graph_scale(499999, 0), 500000);
+    /* The floor: a quiet link shows a flat line, not noise at full height. */
+    CHECK_EQ(graph_scale(12, 10000), 10000);
+    CHECK_EQ(graph_scale(15000, 10000), 20000);
+    /* Astronomical: no overflow, and still at least the value. */
+    CHECK(graph_scale(UINT64_MAX, 0) >= UINT64_MAX / 2);
+
+    /* Which sample is under the pointer. A 60-sample graph 591 px wide
+     * puts samples 10 px apart, the newest at the last pixel (x = 590). */
+    CHECK_EQ(graph_index_at(590, 0, 591, 60), 59);  /* the newest */
+    CHECK_EQ(graph_index_at(586, 0, 591, 60), 59);  /* nearest is the newest */
+    CHECK_EQ(graph_index_at(584, 0, 591, 60), 58);
+    CHECK_EQ(graph_index_at(0, 0, 591, 60), 0);     /* the oldest, at the left */
+    CHECK_EQ(graph_index_at(-1, 0, 591, 60), -1);   /* outside */
+    CHECK_EQ(graph_index_at(591, 0, 591, 60), -1);
+    /* Only 10 samples so far: they fill the right sixth of the graph. */
+    CHECK_EQ(graph_index_at(590, 0, 591, 10), 9);
+    CHECK_EQ(graph_index_at(500, 0, 591, 10), 0);
+    CHECK_EQ(graph_index_at(400, 0, 591, 10), -1);  /* left of the oldest */
+    /* Offsets and nonsense. */
+    CHECK_EQ(graph_index_at(1100, 510, 591, 60), 59);
+    CHECK_EQ(graph_index_at(5, 0, 591, 0), -1);     /* empty */
+    CHECK_EQ(graph_index_at(0, 0, 1, 60), -1);      /* too narrow */
+    CHECK_EQ(graph_index_at(590, 0, 591, 5000), 59);/* count clamped */
+}
+
+/* ------------------------------------------------------------ columns -- */
+
+static void test_columns(void)
+{
+    uint32_t def = columns_default();
+    CHECK(def & COLUMN_BIT(COLUMN_NAME));
+    CHECK(def & COLUMN_BIT(COLUMN_CPU));
+    CHECK(def & COLUMN_BIT(COLUMN_MEMORY));
+    CHECK(!(def & COLUMN_BIT(COLUMN_COMMAND)));
+    /* Every column has a heading and a unique settings word. */
+    bool unique = true;
+    for (int a = 0; a < COLUMN_COUNT; a++)
+        for (int b = a + 1; b < COLUMN_COUNT; b++)
+            if (strcmp(column_info[a].key, column_info[b].key) == 0)
+                unique = false;
+    CHECK(unique);
+
+    /* Words <-> bits, both ways; unknown words ignored; Name always. */
+    const char *words[] = { "cpu", "nonsense", "path", NULL };
+    uint32_t shown = columns_from_words(words, 4);
+    CHECK_EQ(shown, COLUMN_BIT(COLUMN_NAME) | COLUMN_BIT(COLUMN_CPU) | COLUMN_BIT(COLUMN_PATH));
+    const char *out[COLUMN_COUNT];
+    size_t n = columns_to_words(shown, out, COLUMN_COUNT);
+    CHECK_EQ(n, 3);
+    CHECK_STR(out[0], "name");
+    CHECK_STR(out[1], "cpu");
+    CHECK_STR(out[2], "path");
+    CHECK_EQ(columns_to_words(COLUMNS_ALL, out, 2), 2);     /* max respected */
+    CHECK_EQ(columns_from_words(out, 0), COLUMN_BIT(COLUMN_NAME));
+
+    /* Layout: wide enough for all chosen ones -> they add up exactly. */
+    int32_t w[COLUMN_COUNT];
+    columns_layout(def, 900, w);
+    int32_t sum = 0;
+    bool chosen_shown = true;
+    for (int c = 0; c < COLUMN_COUNT; c++) {
+        sum += w[c];
+        if (((def >> c) & 1) ? w[c] <= 0 : w[c] != 0)
+            chosen_shown = false;
+    }
+    CHECK(chosen_shown);
+    CHECK_EQ(sum, 900);
+    CHECK(w[COLUMN_NAME] >= NAME_MIN_WIDTH && w[COLUMN_NAME] <= NAME_MAX_WIDTH);
+    /* Very wide: Name stops at its maximum, the rest share the extra. */
+    columns_layout(def, 3000, w);
+    CHECK_EQ(w[COLUMN_NAME], NAME_MAX_WIDTH);
+    sum = 0;
+    for (int c = 0; c < COLUMN_COUNT; c++)
+        sum += w[c];
+    CHECK_EQ(sum, 3000);
+    CHECK(w[COLUMN_PID] > column_info[COLUMN_PID].width);
+    /* Narrow: the lowest priority columns go first; CPU and Memory stay,
+     * Name keeps its minimum. */
+    columns_layout(COLUMNS_ALL, 420, w);
+    CHECK(w[COLUMN_NAME] >= NAME_MIN_WIDTH);
+    CHECK(w[COLUMN_CPU] > 0);
+    CHECK(w[COLUMN_MEMORY] > 0);
+    CHECK_EQ(w[COLUMN_COMMAND], 0);
+    CHECK_EQ(w[COLUMN_PATH], 0);
+    sum = 0;
+    for (int c = 0; c < COLUMN_COUNT; c++)
+        sum += w[c];
+    CHECK_EQ(sum, 420);
+    /* Hopelessly narrow: only Name, never negative. */
+    columns_layout(COLUMNS_ALL, 40, w);
+    CHECK_EQ(w[COLUMN_NAME], 40);
+    CHECK_EQ(w[COLUMN_CPU], 0);
+    columns_layout(COLUMNS_ALL, -5, w);
+    CHECK(w[COLUMN_NAME] >= 0);
+    /* Name is added even when not asked for. */
+    columns_layout(COLUMN_BIT(COLUMN_PID), 500, w);
+    CHECK(w[COLUMN_NAME] > 0);
+}
+
+/* -------------------------------------------------------- process tree -- */
+
+static void test_process_tree(void)
+{
+    /*   1 desktop
+     *   +- 2 terminal
+     *   |  +- 4 shell
+     *   |     +- 6 spin
+     *   +- 3 taskmgr
+     *   5 (ended, child of 2)     7 (its parent 99 is gone) */
+    static struct proc_row rows[7];
+    make_row(&rows[0], 1, "desktop", 0, 0);
+    make_row(&rows[1], 2, "terminal", 0, 0);   rows[1].parent_pid = 1;
+    make_row(&rows[2], 3, "taskmgr", 0, 0);    rows[2].parent_pid = 1;
+    make_row(&rows[3], 4, "shell", 0, 0);      rows[3].parent_pid = 2;
+    make_row(&rows[4], 5, "old", 0, 0);        rows[4].parent_pid = 2;
+    rows[4].finished = true;
+    make_row(&rows[5], 6, "spin", 0, 0);       rows[5].parent_pid = 4;
+    make_row(&rows[6], 7, "orphan", 0, 0);     rows[6].parent_pid = 99;
+    int64_t out[16];
+
+    /* The terminal's tree: children before parents, itself last, the
+     * ended program left out. */
+    size_t n = process_tree(rows, 7, 2, out, 16);
+    CHECK_EQ(n, 3);
+    CHECK_EQ(out[n - 1], 2);
+    int pos4 = -1, pos6 = -1;
+    for (size_t i = 0; i < n; i++) {
+        if (out[i] == 4)
+            pos4 = (int)i;
+        if (out[i] == 6)
+            pos6 = (int)i;
+    }
+    CHECK(pos6 >= 0 && pos4 > pos6);                /* spin before its shell */
+    /* The whole desktop. */
+    n = process_tree(rows, 7, 1, out, 16);
+    CHECK_EQ(n, 5);
+    CHECK_EQ(out[4], 1);
+    /* A leaf: just itself. Not running, or not there: nothing. */
+    CHECK_EQ(process_tree(rows, 7, 6, out, 16), 1);
+    CHECK_EQ(out[0], 6);
+    CHECK_EQ(process_tree(rows, 7, 5, out, 16), 0);
+    CHECK_EQ(process_tree(rows, 7, 42, out, 16), 0);
+    CHECK_EQ(process_tree(rows, 7, 1, out, 0), 0);
+    /* `max` is respected. */
+    CHECK_EQ(process_tree(rows, 7, 1, out, 2), 2);
+    /* A parent loop (impossible, but the data comes from outside): each
+     * program once, and it ends. */
+    rows[0].parent_pid = 6;
+    n = process_tree(rows, 7, 1, out, 16);
+    CHECK_EQ(n, 5);
+    /* Its own parent. */
+    rows[6].parent_pid = 7;
+    CHECK_EQ(process_tree(rows, 7, 7, out, 16), 1);
+}
+
+/* ------------------------------------------------------------ actions -- */
+
+static void test_actions(void)
+{
+    char why[96];
+    struct action_context c;
+    memset(&c, 0, sizeof c);
+    /* Nothing selected: nothing applies, with a reason. */
+    bool none = true;
+    for (int a = 0; a < ACT_COUNT; a++)
+        if (action_allowed((enum proc_action)a, &c, why, sizeof why))
+            none = false;
+    CHECK(none);
+    CHECK(why[0] != '\0');
+
+    c.has_row = true;
+    c.can_launch = true;
+    c.has_path = true;
+    c.has_command_line = true;
+    CHECK(action_allowed(ACT_END_TASK, &c, why, sizeof why));
+    CHECK_STR(why, "");
+    /* No children: no tree to end. */
+    CHECK(!action_allowed(ACT_END_TREE, &c, why, sizeof why));
+    c.running_children = 2;
+    CHECK(action_allowed(ACT_END_TREE, &c, why, sizeof why));
+    CHECK(action_allowed(ACT_OPEN_LOCATION, &c, why, sizeof why));
+    CHECK(action_allowed(ACT_PROPERTIES, &c, NULL, 0));     /* NULL why is fine */
+    /* Ourselves: End closes the Task Manager - allowed. */
+    c.is_self = true;
+    CHECK(action_allowed(ACT_END_TASK, &c, why, sizeof why));
+    c.is_self = false;
+    /* Ended: can't end again, but can still be looked at and copied. */
+    c.finished = true;
+    CHECK(!action_allowed(ACT_END_TASK, &c, why, sizeof why));
+    CHECK(!action_allowed(ACT_END_TREE, &c, why, sizeof why));
+    CHECK(action_allowed(ACT_PROPERTIES, &c, why, sizeof why));
+    CHECK(action_allowed(ACT_COPY_PID, &c, why, sizeof why));
+    /* Without the desktop, Files can't be opened. */
+    c.can_launch = false;
+    CHECK(!action_allowed(ACT_OPEN_LOCATION, &c, why, sizeof why));
+    /* Unknown file and command line. */
+    c.has_path = c.has_command_line = false;
+    CHECK(!action_allowed(ACT_COPY_PATH, &c, why, sizeof why));
+    CHECK(!action_allowed(ACT_COPY_COMMAND, &c, why, sizeof why));
+    CHECK(action_allowed(ACT_COPY_NAME, &c, why, sizeof why));
+    /* A tiny buffer for the reason is cut, never overflowed. */
+    char tiny[4] = "xyz";
+    CHECK(!action_allowed(ACT_COPY_PATH, &c, tiny, sizeof tiny));
+    CHECK_EQ(strlen(tiny), 3);
+    CHECK(!action_allowed(ACT_COUNT, &c, why, sizeof why));
+}
+
+/* ------------------------------------------------- memory composition -- */
+
+static uint64_t parts_sum(const uint64_t *parts)
+{
+    uint64_t sum = 0;
+    for (int i = 0; i < MEM_PART_COUNT; i++)
+        sum += parts[i];
+    return sum;
+}
+
+static void test_memory_composition(void)
+{
+    const uint64_t mb = 1024 * 1024;
+    struct memory_stats m;
+    memset(&m, 0, sizeof m);
+    m.reported = 512 * mb;
+    m.managed = 500 * mb;
+    m.available = 300 * mb;                         /* 200 MB in use */
+    m.programs = 80 * mb;
+    m.shared = 20 * mb;
+    m.file_cache = 30 * mb;
+    m.kernel_heap = 10 * mb;
+    m.page_tables = 4 * mb;
+    uint64_t parts[MEM_PART_COUNT];
+    memory_composition(&m, parts);
+    CHECK(parts[MEM_PROGRAMS] == 80 * mb);
+    CHECK(parts[MEM_SHARED] == 20 * mb);
+    CHECK(parts[MEM_FILE_CACHE] == 30 * mb);
+    CHECK(parts[MEM_KERNEL_HEAP] == 10 * mb);
+    CHECK(parts[MEM_PAGE_TABLES] == 4 * mb);
+    CHECK(parts[MEM_KERNEL_OTHER] == 56 * mb);      /* 200 - 144 */
+    CHECK(parts[MEM_FREE] == 300 * mb);
+    CHECK(parts[MEM_RESERVED] == 12 * mb);
+    CHECK(parts_sum(parts) == m.reported);          /* the bar is exactly full */
+
+    /* Parts read a moment apart can claim more than is in use: they are
+     * cut, in order, and the bar still adds up. */
+    m.programs = 400 * mb;
+    memory_composition(&m, parts);
+    CHECK(parts[MEM_PROGRAMS] == 200 * mb);
+    CHECK(parts[MEM_SHARED] == 0);
+    CHECK(parts[MEM_KERNEL_OTHER] == 0);
+    CHECK(parts_sum(parts) == m.reported);
+
+    /* Available above managed (a torn read): nothing in use, no wrap. */
+    m.available = 900 * mb;
+    memory_composition(&m, parts);
+    CHECK(parts[MEM_FREE] == 500 * mb);
+    CHECK(parts[MEM_PROGRAMS] == 0);
+    CHECK(parts_sum(parts) == m.reported);
+
+    /* The firmware reporting less than is managed: no negative reserve. */
+    m.reported = 100 * mb;
+    memory_composition(&m, parts);
+    CHECK(parts[MEM_RESERVED] == 0);
+
+    /* All zeros: all parts zero. */
+    memset(&m, 0, sizeof m);
+    memory_composition(&m, parts);
+    CHECK(parts_sum(parts) == 0);
 }
 
 /* ---------------------------------------------------------- formatting -- */
@@ -311,6 +689,89 @@ static void test_formatting(void)
     row.exit_code = EXIT_KILLED;
     format_status(&row, text, sizeof text);
     CHECK_STR(text, "Ended (killed)");
+
+    /* Network speeds: bits, powers of 1000; never "1000 Kbps". */
+    format_bits_rate(0, text, sizeof text);
+    CHECK_STR(text, "0 bps");
+    format_bits_rate(850, text, sizeof text);
+    CHECK_STR(text, "850 bps");
+    format_bits_rate(12345, text, sizeof text);
+    CHECK_STR(text, "12.3 Kbps");
+    format_bits_rate(450000, text, sizeof text);
+    CHECK_STR(text, "450 Kbps");
+    format_bits_rate(999400, text, sizeof text);
+    CHECK_STR(text, "999 Kbps");
+    format_bits_rate(999600, text, sizeof text);
+    CHECK_STR(text, "1.0 Mbps");
+    format_bits_rate(4500000, text, sizeof text);
+    CHECK_STR(text, "4.5 Mbps");
+    format_bits_rate(1000000000, text, sizeof text);
+    CHECK_STR(text, "1.0 Gbps");
+    format_bits_rate(UINT64_MAX, text, sizeof text);
+    CHECK(strstr(text, "Gbps") != NULL);            /* no overflow, no garbage */
+    /* Disk speeds: bytes, powers of 1024. */
+    format_bytes_rate(0, text, sizeof text);
+    CHECK_STR(text, "0 B/s");
+    format_bytes_rate(512, text, sizeof text);
+    CHECK_STR(text, "512 B/s");
+    format_bytes_rate(1024 * 12 + 300, text, sizeof text);
+    CHECK_STR(text, "12.3 KB/s");
+    format_bytes_rate(5 * 1024 * 1024, text, sizeof text);
+    CHECK_STR(text, "5.0 MB/s");
+    format_bytes_rate(1023 * 1024, text, sizeof text);
+    CHECK_STR(text, "1.0 MB/s");                    /* not "1023 KB/s" */
+
+    format_count(0, text, sizeof text);
+    CHECK_STR(text, "0");
+    format_count(999, text, sizeof text);
+    CHECK_STR(text, "999");
+    format_count(1234567, text, sizeof text);
+    CHECK_STR(text, "1,234,567");
+    format_count(UINT64_MAX, text, sizeof text);
+    CHECK_STR(text, "18,446,744,073,709,551,615");
+    char small[4];
+    format_count(1234567, small, sizeof small);      /* cut, not overflowed */
+    CHECK_EQ(strlen(small), 3);
+
+    format_duration(45, text, sizeof text);
+    CHECK_STR(text, "45 s");
+    format_duration(12 * 60 + 5, text, sizeof text);
+    CHECK_STR(text, "12 min");
+    format_duration(3 * 3600 + 25 * 60, text, sizeof text);
+    CHECK_STR(text, "3 h 25 min");
+    format_duration(2 * 86400 + 3 * 3600 + 59, text, sizeof text);
+    CHECK_STR(text, "2 d 3 h");
+
+    format_cpu_time(0, text, sizeof text);
+    CHECK_STR(text, "0:00:00");
+    format_cpu_time((125ull * 3600 + 3 * 60) * 1000 + 999, text, sizeof text);
+    CHECK_STR(text, "125:03:00");
+
+    format_clock(0, text, sizeof text);
+    CHECK_STR(text, "00:00:00");
+    format_clock(1700000000, text, sizeof text);    /* 2023-11-14 22:13:20 UTC */
+    CHECK_STR(text, "22:13:20");
+    format_clock(-1, text, sizeof text);            /* before 1970: still a time */
+    CHECK_STR(text, "23:59:59");
+
+    format_mhz(0, text, sizeof text);
+    CHECK_STR(text, "");
+    format_mhz(800, text, sizeof text);
+    CHECK_STR(text, "800 MHz");
+    format_mhz(2400, text, sizeof text);
+    CHECK_STR(text, "2.40 GHz");
+    format_mhz(2996, text, sizeof text);
+    CHECK_STR(text, "3.00 GHz");
+
+    format_ipv4(0, text, sizeof text);
+    CHECK_STR(text, "-");
+    format_ipv4(NET_IPV4(10, 0, 2, 15), text, sizeof text);
+    CHECK_STR(text, "10.0.2.15");
+    format_ipv4(0xFFFFFF00u, text, sizeof text);
+    CHECK_STR(text, "255.255.255.0");
+    const uint8_t mac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0xAB };
+    format_mac(mac, text, sizeof text);
+    CHECK_STR(text, "52:54:00:12:34:ab");
 }
 
 int selftest_run(void)
@@ -322,6 +783,13 @@ int selftest_run(void)
     test_process_cpu();
     test_sorting();
     test_filter();
+    test_sort_new_columns();
+    test_rates();
+    test_graph_scale();
+    test_columns();
+    test_process_tree();
+    test_actions();
+    test_memory_composition();
     test_formatting();
     printf("taskmgr selftest: %s (%d checks, %d failed)\n", failures ? "FAILED" : "passed",
            checks, failures);

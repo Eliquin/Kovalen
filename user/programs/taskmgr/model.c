@@ -5,14 +5,18 @@
  * numbers and return numbers. That is deliberate - the parts of a task
  * manager most likely to be subtly wrong are the ones that LOOK right on
  * screen: a percentage computed from counters that wrapped around, a
- * division by an interval that happened to be zero, a sort that reorders
- * equal rows every second so the table flickers. `taskmgr --selftest`
- * (selftest.c) drives these functions with made-up samples and checks
- * every one of those cases; the kernel test suite runs it.
+ * division by an interval that happened to be zero, a rate from a disk
+ * that was unplugged and came back counting from zero, memory parts that
+ * add up to more than the whole, a sort that reorders equal rows every
+ * second so the table flickers. `taskmgr --selftest` (selftest.c) drives
+ * these functions with made-up samples and checks every one of those
+ * cases; the kernel test suite runs it.
  *
  * Percentages are kept in TENTHS of a percent ("permille", 0..1000) as
  * integers: the user library has no printf for floating point, and
- * integers make the rounding exact and testable.
+ * integers make the rounding exact and testable. The same goes for every
+ * "12.3 MB" below: tenths computed with integer division, rounded to the
+ * nearest.
  */
 #include "taskmgr.h"
 
@@ -23,20 +27,18 @@ void ring_clear(struct ring *r)
     memset(r, 0, sizeof *r);
 }
 
-void ring_push(struct ring *r, uint32_t value)
+void ring_push(struct ring *r, uint64_t value)
 {
-    if (value > PERMILLE_MAX)
-        value = PERMILLE_MAX;
     /* `next` always stays inside the array (it is reduced modulo the
      * length at every step), so a corrupted count can't make us write
      * outside it. */
-    r->values[r->next % HISTORY_LENGTH] = (uint16_t)value;
+    r->values[r->next % HISTORY_LENGTH] = value;
     r->next = (r->next + 1) % HISTORY_LENGTH;
     if (r->count < HISTORY_LENGTH)
         r->count++;
 }
 
-uint16_t ring_get(const struct ring *r, uint32_t i)
+uint64_t ring_get(const struct ring *r, uint32_t i)
 {
     if (i >= r->count || r->count > HISTORY_LENGTH)
         return 0;
@@ -46,9 +48,18 @@ uint16_t ring_get(const struct ring *r, uint32_t i)
     return r->values[(oldest + i) % HISTORY_LENGTH];
 }
 
-uint16_t ring_latest(const struct ring *r)
+uint64_t ring_latest(const struct ring *r)
 {
     return r->count > 0 ? ring_get(r, r->count - 1) : 0;
+}
+
+uint64_t ring_max(const struct ring *r)
+{
+    uint64_t max = 0;
+    for (uint32_t i = 0; i < r->count && i < HISTORY_LENGTH; i++)
+        if (ring_get(r, i) > max)
+            max = ring_get(r, i);
+    return max;
 }
 
 /* ------------------------------------------------------ CPU counters -- */
@@ -133,6 +144,57 @@ void rows_compute_cpu(struct proc_row *rows, size_t count, const struct proc_row
     }
 }
 
+/* ----------------------------------------------------- rates and graphs -- */
+
+uint64_t counter_rate(uint64_t before, uint64_t now, uint64_t elapsed_ms)
+{
+    if (elapsed_ms == 0 || now < before)
+        return 0;
+    uint64_t delta = now - before;
+    /* delta * 1000 overflows past ~1.8e16: divide first for such sizes
+     * (then the lost fraction of a unit no longer matters). */
+    if (delta > UINT64_MAX / 1000)
+        return delta / elapsed_ms * 1000;
+    return (delta * 1000 + elapsed_ms / 2) / elapsed_ms;
+}
+
+uint64_t graph_scale(uint64_t max, uint64_t floor)
+{
+    if (max < floor)
+        max = floor;
+    if (max == 0)
+        return 1;                       /* never a division by zero later */
+    /* The steps 1, 2, 5, 10, 20, 50, ... - stop at the first >= max, or
+     * when the next step would overflow. */
+    uint64_t base = 1;
+    for (;;) {
+        static const uint64_t steps[3] = { 1, 2, 5 };
+        for (int i = 0; i < 3; i++)
+            if (base * steps[i] >= max)
+                return base * steps[i];
+        if (base > UINT64_MAX / 100)
+            return max;                 /* astronomical: just the value */
+        base *= 10;
+    }
+}
+
+int graph_index_at(int32_t x, int32_t area_x, int32_t area_w, uint32_t count)
+{
+    if (count == 0 || area_w < 2 || x < area_x || x >= area_x + area_w)
+        return -1;
+    if (count > HISTORY_LENGTH)
+        count = HISTORY_LENGTH;
+    /* Sample i (0 = oldest valid) sits at right - (count - 1 - i) * step,
+     * with right = the last pixel and step = (w - 1) / (HISTORY - 1).
+     * Solve for i in 1/1024ths of a pixel, round to the nearest. */
+    int64_t right = area_x + area_w - 1;
+    int64_t from_right = (right - x) * 1024 * (HISTORY_LENGTH - 1) / (area_w - 1);
+    int64_t back = (from_right + 512) / 1024;          /* samples from the newest */
+    if (back > (int64_t)count - 1)
+        return -1;                      /* left of the oldest sample */
+    return (int)((int64_t)count - 1 - back);
+}
+
 /* ---------------------------------------------------- sort and filter -- */
 
 static int lower(int c)
@@ -157,6 +219,16 @@ static int compare_names(const char *a, const char *b)
 
 #define COMPARE(a, b) ((a) < (b) ? -1 : (a) > (b) ? 1 : 0)
 
+static const char *path_of(const struct proc_row *r)
+{
+    return r->extra != NULL && r->extra->known ? r->extra->path : "";
+}
+
+static const char *command_of(const struct proc_row *r)
+{
+    return r->extra != NULL && r->extra->known ? r->extra->command_line : "";
+}
+
 int row_compare(const struct proc_row *a, const struct proc_row *b, enum column key)
 {
     switch (key) {
@@ -167,13 +239,34 @@ int row_compare(const struct proc_row *a, const struct proc_row *b, enum column 
         if (a->finished != b->finished)
             return a->finished ? 1 : -1;
         return a->finished ? COMPARE(a->exit_code, b->exit_code) : 0;
-    case COLUMN_CPU:     return COMPARE(a->cpu_permille, b->cpu_permille);
-    case COLUMN_MEMORY:  return COMPARE(a->memory_bytes, b->memory_bytes);
-    case COLUMN_THREADS: return COMPARE(a->threads, b->threads);
-    case COLUMN_HANDLES: return COMPARE(a->handles, b->handles);
-    case COLUMN_COUNT:   break;
+    case COLUMN_USER:
+        return compare_names(a->user != NULL ? a->user : "", b->user != NULL ? b->user : "");
+    case COLUMN_CPU:      return COMPARE(a->cpu_permille, b->cpu_permille);
+    case COLUMN_CPU_TIME: return COMPARE(a->cpu_time_ms, b->cpu_time_ms);
+    case COLUMN_MEMORY:   return COMPARE(a->memory_bytes, b->memory_bytes);
+    case COLUMN_THREADS:  return COMPARE(a->threads, b->threads);
+    case COLUMN_HANDLES:  return COMPARE(a->handles, b->handles);
+    case COLUMN_PARENT:   return COMPARE(a->parent_pid, b->parent_pid);
+    case COLUMN_STARTED:  return COMPARE(a->start_ms, b->start_ms);
+    case COLUMN_PATH:     return compare_names(path_of(a), path_of(b));
+    case COLUMN_COMMAND:  return compare_names(command_of(a), command_of(b));
+    case COLUMN_COUNT:    break;
     }
     return 0;
+}
+
+/* Does `text` contain the first `flen` bytes of `filter`, ignoring case? */
+static bool contains(const char *text, size_t tlen, const char *filter, size_t flen)
+{
+    for (size_t start = 0; start + flen <= tlen; start++) {
+        size_t k = 0;
+        while (k < flen && lower((unsigned char)text[start + k]) ==
+                               lower((unsigned char)filter[k]))
+            k++;
+        if (k == flen)
+            return true;
+    }
+    return false;
 }
 
 bool row_matches(const struct proc_row *row, const char *filter)
@@ -187,17 +280,12 @@ bool row_matches(const struct proc_row *row, const char *filter)
     snprintf(pid, sizeof pid, "%ld", (long)row->pid);
     if (strncmp(pid, filter, flen) == 0)
         return true;
-    /* The name, as a substring, ignoring case. */
-    size_t nlen = strnlen(row->name, sizeof row->name);
-    for (size_t start = 0; start + flen <= nlen; start++) {
-        size_t k = 0;
-        while (k < flen && lower((unsigned char)row->name[start + k]) ==
-                               lower((unsigned char)filter[k]))
-            k++;
-        if (k == flen)
-            return true;
-    }
-    return false;
+    /* The name, or the program's file ("/disk" finds everything started
+     * from the disk), as a substring, ignoring case. */
+    if (contains(row->name, strnlen(row->name, sizeof row->name), filter, flen))
+        return true;
+    const char *path = path_of(row);
+    return contains(path, strnlen(path, PROCESS_DETAIL_TEXT_MAX), filter, flen);
 }
 
 size_t build_view(const struct proc_row *rows, size_t count, const char *filter,
@@ -213,8 +301,10 @@ size_t build_view(const struct proc_row *rows, size_t count, const char *filter,
      * Insertion sort: STABLE (an element only moves past elements that
      * are strictly greater), simple, and for at most PROCESS_LIST_MAX
      * (256) rows at most ~33,000 comparisons - nothing, once a second.
-     * Descending order negates the comparison, which keeps it stable:
-     * equal rows still keep their pid order.
+     * And the usual case is cheaper still: last second's order is almost
+     * this second's, and insertion sort on nearly sorted data is close to
+     * one comparison per row. Descending order negates the comparison,
+     * which keeps it stable: equal rows still keep their pid order.
      */
     for (size_t i = 1; i < n; i++) {
         uint16_t item = view[i];
@@ -231,6 +321,234 @@ size_t build_view(const struct proc_row *rows, size_t count, const char *filter,
         view[j] = item;
     }
     return n;
+}
+
+/* ------------------------------------------------------------ columns -- */
+
+const struct column_info column_info[COLUMN_COUNT] = {
+    /*                  label            key        width numeric prio default */
+    [COLUMN_NAME]     = { "Name",         "name",     0,   false, 255, true  },
+    [COLUMN_PID]      = { "PID",          "pid",      64,  true,  60,  true  },
+    [COLUMN_STATUS]   = { "Status",       "status",   130, false, 50,  true  },
+    [COLUMN_USER]     = { "User",         "user",     80,  false, 45,  false },
+    [COLUMN_CPU]      = { "CPU",          "cpu",      76,  true,  200, true  },
+    [COLUMN_CPU_TIME] = { "CPU time",     "cputime",  86,  true,  35,  false },
+    [COLUMN_MEMORY]   = { "Memory",       "memory",   92,  true,  190, true  },
+    [COLUMN_THREADS]  = { "Threads",      "threads",  78,  true,  30,  true  },
+    [COLUMN_HANDLES]  = { "Handles",      "handles",  78,  true,  25,  true  },
+    [COLUMN_PARENT]   = { "Parent",       "parent",   64,  true,  20,  false },
+    [COLUMN_STARTED]  = { "Started",      "started",  78,  true,  15,  false },
+    [COLUMN_PATH]     = { "Path",         "path",     170, false, 10,  false },
+    [COLUMN_COMMAND]  = { "Command line", "command",  220, false, 5,   false },
+};
+
+uint32_t columns_default(void)
+{
+    uint32_t shown = 0;
+    for (int c = 0; c < COLUMN_COUNT; c++)
+        if (column_info[c].shown_by_default)
+            shown |= COLUMN_BIT(c);
+    return shown;
+}
+
+uint32_t columns_from_words(const char *const *words, size_t count)
+{
+    uint32_t shown = COLUMN_BIT(COLUMN_NAME);
+    for (size_t i = 0; i < count; i++)
+        for (int c = 0; c < COLUMN_COUNT; c++)
+            if (words[i] != NULL && strcmp(words[i], column_info[c].key) == 0)
+                shown |= COLUMN_BIT(c);
+    return shown;
+}
+
+size_t columns_to_words(uint32_t shown, const char **words, size_t max)
+{
+    size_t n = 0;
+    for (int c = 0; c < COLUMN_COUNT && n < max; c++)
+        if (shown & COLUMN_BIT(c))
+            words[n++] = column_info[c].key;
+    return n;
+}
+
+void columns_layout(uint32_t shown, int32_t available, int32_t widths[COLUMN_COUNT])
+{
+    shown |= COLUMN_BIT(COLUMN_NAME);
+    bool on[COLUMN_COUNT];
+    int32_t fixed = 0;
+    for (int c = 0; c < COLUMN_COUNT; c++) {
+        on[c] = (shown & COLUMN_BIT(c)) != 0;
+        if (on[c])
+            fixed += column_info[c].width;
+        widths[c] = 0;
+    }
+    /* Too narrow: leave out the lowest priority column, again and again. */
+    while (available - fixed < NAME_MIN_WIDTH) {
+        int drop = -1;
+        for (int c = 1; c < COLUMN_COUNT; c++)
+            if (on[c] && (drop < 0 || column_info[c].priority < column_info[drop].priority))
+                drop = c;
+        if (drop < 0)
+            break;                      /* only Name left */
+        on[drop] = false;
+        fixed -= column_info[drop].width;
+    }
+    /* Name takes what is left, up to its maximum; beyond that the others
+     * share the extra in proportion to their widths, so a wide window
+     * gets a balanced table instead of a vast name column. */
+    int32_t name_w = available - fixed;
+    if (name_w < 0)
+        name_w = 0;
+    int32_t extra = 0;
+    if (name_w > NAME_MAX_WIDTH && fixed > 0) {
+        extra = name_w - NAME_MAX_WIDTH;
+        name_w = NAME_MAX_WIDTH;
+    }
+    int32_t given = 0;
+    int last = COLUMN_NAME;
+    for (int c = 0; c < COLUMN_COUNT; c++) {
+        if (!on[c])
+            continue;
+        if (c == COLUMN_NAME) {
+            widths[c] = name_w;
+        } else {
+            int32_t share = fixed > 0 ? (int32_t)((int64_t)extra * column_info[c].width / fixed)
+                                      : 0;
+            widths[c] = column_info[c].width + share;
+            given += share;
+        }
+        last = c;
+    }
+    /* Rounding leftovers go to the last column: the table ends exactly at
+     * the right edge. */
+    widths[last] += extra - given;
+}
+
+/* --------------------------------------------------------- process tree -- */
+
+size_t process_tree(const struct proc_row *rows, size_t count, int64_t root, int64_t *out,
+                    size_t max)
+{
+    /*
+     * Depth-first, iteratively (no recursion: a long chain of programs
+     * can't overflow our stack). `stack` holds the pids still to visit;
+     * a pid is written out after its children (post-order) by pushing it
+     * twice: once to expand, once - marked negative - to emit. `done`
+     * records which rows were taken, so even a parent loop (impossible,
+     * but the data comes from outside) visits each program once.
+     */
+    if (count > PROCESS_LIST_MAX)
+        count = PROCESS_LIST_MAX;
+    static bool done[PROCESS_LIST_MAX];
+    static int64_t stack[2 * PROCESS_LIST_MAX + 2];
+    memset(done, 0, sizeof done);
+    size_t root_row = count;
+    for (size_t i = 0; i < count; i++)
+        if (rows[i].pid == root && !rows[i].finished)
+            root_row = i;
+    if (root_row == count || max == 0)
+        return 0;
+    size_t top = 0, written = 0;
+    done[root_row] = true;
+    stack[top++] = -(int64_t)root_row - 1;          /* emit last */
+    stack[top++] = (int64_t)root_row;               /* expand first */
+    while (top > 0 && written < max) {
+        int64_t item = stack[--top];
+        if (item < 0) {
+            out[written++] = rows[-item - 1].pid;
+            continue;
+        }
+        int64_t parent = rows[item].pid;
+        for (size_t i = 0; i < count; i++) {
+            if (done[i] || rows[i].finished || rows[i].parent_pid != parent ||
+                top + 2 > sizeof stack / sizeof stack[0])
+                continue;
+            done[i] = true;
+            stack[top++] = -(int64_t)i - 1;
+            stack[top++] = (int64_t)i;
+        }
+    }
+    return written;
+}
+
+/* ------------------------------------------------------------ actions -- */
+
+static bool refuse(char *why, size_t size, const char *reason)
+{
+    if (why != NULL && size > 0)
+        strlcpy(why, reason, size);
+    return false;
+}
+
+bool action_allowed(enum proc_action action, const struct action_context *c, char *why,
+                    size_t size)
+{
+    if (why != NULL && size > 0)
+        why[0] = '\0';
+    if (!c->has_row)
+        return refuse(why, size, "Select a program first");
+    switch (action) {
+    case ACT_END_TASK:
+        if (c->finished)
+            return refuse(why, size, "It has already ended");
+        return true;                    /* ourselves too: it just closes */
+    case ACT_END_TREE:
+        if (c->finished)
+            return refuse(why, size, "It has already ended");
+        if (c->running_children == 0)
+            return refuse(why, size, "It has not started any programs");
+        return true;
+    case ACT_OPEN_LOCATION:
+        if (!c->has_path)
+            return refuse(why, size, "Its file is not known (it has ended)");
+        if (!c->can_launch)
+            return refuse(why, size, "Files needs the desktop");
+        return true;
+    case ACT_COPY_PATH:
+        if (!c->has_path)
+            return refuse(why, size, "Its file is not known (it has ended)");
+        return true;
+    case ACT_COPY_COMMAND:
+        if (!c->has_command_line)
+            return refuse(why, size, "Its command line is not known (it has ended)");
+        return true;
+    case ACT_PROPERTIES:
+    case ACT_COPY_PID:
+    case ACT_COPY_NAME:
+    case ACT_COPY_DETAILS:
+        return true;
+    case ACT_COUNT:
+        break;
+    }
+    return refuse(why, size, "Not available");
+}
+
+/* ------------------------------------------------- memory composition -- */
+
+void memory_composition(const struct memory_stats *m, uint64_t parts[MEM_PART_COUNT])
+{
+    for (int i = 0; i < MEM_PART_COUNT; i++)
+        parts[i] = 0;
+    uint64_t available = m->available < m->managed ? m->available : m->managed;
+    uint64_t used = m->managed - available;
+    /* Hand out the memory in use, part by part, never more than is left:
+     * a part read a moment after another can't make the bar overflow. */
+    uint64_t left = used;
+    const struct { enum mem_part part; uint64_t bytes; } counted[] = {
+        { MEM_PROGRAMS, m->programs },
+        { MEM_SHARED, m->shared },
+        { MEM_FILE_CACHE, m->file_cache },
+        { MEM_KERNEL_HEAP, m->kernel_heap },
+        { MEM_PAGE_TABLES, m->page_tables },
+    };
+    for (size_t i = 0; i < sizeof counted / sizeof counted[0]; i++) {
+        uint64_t take = counted[i].bytes < left ? counted[i].bytes : left;
+        parts[counted[i].part] = take;
+        left -= take;
+    }
+    parts[MEM_KERNEL_OTHER] = left;             /* stacks, drivers, ...     */
+    parts[MEM_FREE] = available;
+    /* What the firmware calls RAM but the kernel never hands out. */
+    parts[MEM_RESERVED] = m->reported > m->managed ? m->reported - m->managed : 0;
 }
 
 /* ---------------------------------------------------------- formatting -- */
@@ -279,4 +597,122 @@ void format_status(const struct proc_row *row, char *out, size_t size)
     char how[64];
     describe_exit_code(row->exit_code, how, sizeof how);
     snprintf(out, size, "Ended (%s)", how);
+}
+
+/* "value unit" with one decimal below 100 units and none above ("12.3
+ * Kbps", "450 Kbps"), `value` counted in units of `unit_size` (at most
+ * 2^34, so nothing below can overflow for any realistic speed). */
+static void format_scaled(uint64_t value, uint64_t unit_size, const char *unit, char *out,
+                          size_t size)
+{
+    uint64_t tenths = value / unit_size * 10 + (value % unit_size * 10 + unit_size / 2) / unit_size;
+    if (tenths >= 1000)
+        snprintf(out, size, "%lu %s", (unsigned long)((value + unit_size / 2) / unit_size),
+                 unit);
+    else
+        snprintf(out, size, "%lu.%lu %s", (unsigned long)(tenths / 10),
+                 (unsigned long)(tenths % 10), unit);
+}
+
+/* The bigger unit starts where the smaller would round to 1000 ("999
+ * Kbps", then "1.0 Mbps" - never "1000 Kbps"). */
+#define NEXT_UNIT_AT(unit) ((unit) * 1000 - (unit) / 2)
+
+void format_bits_rate(uint64_t bps, char *out, size_t size)
+{
+    /* Networks count in powers of 1000: 1 Mbps = 1,000,000 bits/s. */
+    if (bps < 1000)
+        snprintf(out, size, "%lu bps", (unsigned long)bps);
+    else if (bps < NEXT_UNIT_AT(1000ull))
+        format_scaled(bps, 1000, "Kbps", out, size);
+    else if (bps < NEXT_UNIT_AT(1000000ull))
+        format_scaled(bps, 1000000, "Mbps", out, size);
+    else
+        format_scaled(bps, 1000000000ull, "Gbps", out, size);
+}
+
+void format_bytes_rate(uint64_t bytes, char *out, size_t size)
+{
+    /* Storage, like format_bytes, counts in powers of 1024. */
+    const uint64_t k = 1024, m = k * 1024, g = m * 1024;
+    if (bytes < 1000)
+        snprintf(out, size, "%lu B/s", (unsigned long)bytes);
+    else if (bytes < NEXT_UNIT_AT(k))
+        format_scaled(bytes, k, "KB/s", out, size);
+    else if (bytes < NEXT_UNIT_AT(m))
+        format_scaled(bytes, m, "MB/s", out, size);
+    else
+        format_scaled(bytes, g, "GB/s", out, size);
+}
+
+void format_count(uint64_t n, char *out, size_t size)
+{
+    char digits[24];
+    int length = snprintf(digits, sizeof digits, "%lu", (unsigned long)n);
+    char grouped[32];
+    size_t g = 0;
+    for (int i = 0; i < length; i++) {
+        if (i > 0 && (length - i) % 3 == 0)
+            grouped[g++] = ',';
+        grouped[g++] = digits[i];
+    }
+    grouped[g] = '\0';
+    strlcpy(out, grouped, size);
+}
+
+void format_duration(uint64_t seconds, char *out, size_t size)
+{
+    uint64_t minutes = seconds / 60, hours = minutes / 60, days = hours / 24;
+    if (seconds < 60)
+        snprintf(out, size, "%lu s", (unsigned long)seconds);
+    else if (minutes < 60)
+        snprintf(out, size, "%lu min", (unsigned long)minutes);
+    else if (hours < 24)
+        snprintf(out, size, "%lu h %lu min", (unsigned long)hours, (unsigned long)(minutes % 60));
+    else
+        snprintf(out, size, "%lu d %lu h", (unsigned long)days, (unsigned long)(hours % 24));
+}
+
+void format_cpu_time(uint64_t ms, char *out, size_t size)
+{
+    uint64_t seconds = ms / 1000;
+    snprintf(out, size, "%lu:%02lu:%02lu", (unsigned long)(seconds / 3600),
+             (unsigned long)(seconds / 60 % 60), (unsigned long)(seconds % 60));
+}
+
+void format_clock(int64_t unix_seconds, char *out, size_t size)
+{
+    /* The time of day: what is left over after whole days (86400 s). The
+     * clock never goes before 1970 here, but a negative value must still
+     * give a time of day, not "-3:-02:..". */
+    int64_t day = unix_seconds % 86400;
+    if (day < 0)
+        day += 86400;
+    snprintf(out, size, "%02d:%02d:%02d", (int)(day / 3600), (int)(day / 60 % 60),
+             (int)(day % 60));
+}
+
+void format_mhz(uint32_t mhz, char *out, size_t size)
+{
+    if (mhz == 0)
+        snprintf(out, size, "%s", "");
+    else if (mhz < 1000)
+        snprintf(out, size, "%u MHz", mhz);
+    else                                /* hundredths of a GHz, rounded */
+        snprintf(out, size, "%u.%02u GHz", (mhz + 5) / 1000, (mhz + 5) % 1000 / 10);
+}
+
+void format_ipv4(uint32_t a, char *out, size_t size)
+{
+    if (a == 0)
+        snprintf(out, size, "-");
+    else
+        snprintf(out, size, "%u.%u.%u.%u", a >> 24, (a >> 16) & 0xFF, (a >> 8) & 0xFF,
+                 a & 0xFF);
+}
+
+void format_mac(const uint8_t mac[6], char *out, size_t size)
+{
+    snprintf(out, size, "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3],
+             mac[4], mac[5]);
 }

@@ -15,7 +15,7 @@
  * Left out, because they would end the run rather than test anything:
  * exit, spawn (random programs might run forever), power, ending other
  * programs and logging out. SYS_DISK only looks (status, list, layout,
- * job): starting jobs is root's and refused anyway, but never risked. Calls that can wait get a zero timeout
+ * job, io): starting jobs is root's and refused anyway, but never risked. Calls that can wait get a zero timeout
  * (also SYS_NET's ping).
  *
  * Run it as an ordinary user: then it can damage nothing but its own
@@ -126,9 +126,11 @@ int main(int argc, char **argv)
         case SYS_LOGIN:          a[0] = a[0] == LOGIN_LOGOUT ? LOGIN_INFO : a[0]; break;
         case SYS_NET:            a[2] = 0; break;    /* a ping: don't wait */
         case SYS_VOLUME:         a[0] = VOLUME_LIST; break;  /* never eject the test disk */
+        case SYS_STATS:          a[0] = below(4); break;     /* read-only: mostly real ops */
         case SYS_DISK: {                                     /* looking only, never a job */
-            static const uint64_t looks[] = { DISK_STATUS, DISK_LIST, DISK_LAYOUT, DISK_JOB };
-            a[0] = looks[below(4)];
+            static const uint64_t looks[] = { DISK_STATUS, DISK_LIST, DISK_LAYOUT, DISK_JOB,
+                                              DISK_IO };
+            a[0] = looks[below(5)];
             break;
         }
         default: break;
