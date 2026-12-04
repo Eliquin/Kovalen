@@ -33,6 +33,7 @@
 #include "abi/input.h"
 #include "abi/display.h"
 #include "abi/net.h"
+#include "abi/volume.h"
 #include "abi/errno.h"
 #include "abi/exceptions.h"
 #include "lib/errno.h"         /* error_name() */
@@ -240,6 +241,14 @@ static inline int login_try(const char *name, const char *password)
 { return (int)syscall4(SYS_LOGIN, LOGIN_TRY, name, password, 0); }
 static inline int logout(void)
 { return (int)syscall4(SYS_LOGIN, LOGIN_LOGOUT, 0, 0, 0); }
+
+/* Drives (abi/volume.h): list them, eject one safely, mount it again. */
+static inline long volume_list(struct volume_device *out, size_t max)
+{ return syscall3(SYS_VOLUME, VOLUME_LIST, out, max); }
+static inline int volume_eject(const char *path)
+{ return (int)syscall3(SYS_VOLUME, VOLUME_EJECT, path, 0); }
+static inline int volume_mount(const char *device, char *path_out)
+{ return (int)syscall3(SYS_VOLUME, VOLUME_MOUNT, device, path_out); }
 
 /* ---------------------------------------------------------------------------
  * Networking (abi/net.h explains the structures and every error).

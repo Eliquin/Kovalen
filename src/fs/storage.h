@@ -9,6 +9,9 @@
 #ifndef FS_STORAGE_H
 #define FS_STORAGE_H
 
+#include <stdbool.h>
+#include <stddef.h>
+
 struct block_device;
 
 /* Mount every volume (FAT32, NTFS, exFAT) not mounted yet. Prints what
@@ -27,6 +30,18 @@ int  storage_mount(struct block_device *dev, const char *path, char *path_out);
 /* Unmount `path`, writing everything first; a /diskN directory made by
  * storage_mount is removed again. */
 int  storage_unmount(const char *path);
+
+/* SYS_VOLUME (abi/volume.h). Eject: unmount the disk volume at `path` and
+ * keep it unmounted (automount skips it) until mounted again by hand or
+ * plugged in again. -EINVAL if no disk volume is mounted exactly there.
+ * `removable_only`: refuse (-EPERM) anything but a USB drive. */
+int  storage_eject(const char *path, bool removable_only);
+/* Mount `device` by name at the first free /diskN (clears "ejected"). */
+int  storage_mount_named(const char *device, bool removable_only, char *path_out);
+/* Every device with a file system we can read, mounted or not. Fills up to
+ * `max` (out may be NULL with max 0); returns how many there are. */
+struct volume_device;
+size_t storage_list(struct volume_device *out, size_t max);
 
 /* Where is the filesystem on `dev` mounted? Copies the path; 0 or -ENOENT. */
 int  storage_mount_point(const struct block_device *dev, char *path_out);

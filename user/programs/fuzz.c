@@ -124,6 +124,7 @@ int main(int argc, char **argv)
         case SYS_HANDLE_WAIT:    a[2] = 0; break;
         case SYS_LOGIN:          a[0] = a[0] == LOGIN_LOGOUT ? LOGIN_INFO : a[0]; break;
         case SYS_NET:            a[2] = 0; break;    /* a ping: don't wait */
+        case SYS_VOLUME:         a[0] = VOLUME_LIST; break;  /* never eject the test disk */
         default: break;
         }
         syscall5(n, a[0], a[1], a[2], a[3], a[4]);

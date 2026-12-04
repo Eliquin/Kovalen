@@ -150,6 +150,8 @@ enum syscall_number {
     SYS_AUDIO           = 61, /* (uint32_t op, uint64_t a, uint64_t b)    -> see abi/audio.h */
     /* Networking (abi/net.h): adapters, link, addresses, ping. [net] */
     SYS_NET             = 62, /* (uint32_t op = NET_*, ...)               -> see abi/net.h */
+    /* Drives (abi/volume.h): list them, eject one, mount it again. */
+    SYS_VOLUME          = 63, /* (uint32_t op, uint64_t a, uint64_t b)    -> see abi/volume.h */
     SYS_COUNT
 };
 

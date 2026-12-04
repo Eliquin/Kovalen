@@ -15,6 +15,7 @@
 #include "lib/klog.h"
 #include "mm/kheap.h"
 #include "sync/mutex.h"
+#include "abi/volume.h"
 
 #define MAX_DEVICES 64
 
@@ -168,7 +169,8 @@ static void automount_locked(void)
         char path[FILE_PATH_MAX];
         size_t kind;
         const char *name;
-        if (storage_mount_point(dev, path) == 0 || (name = kind_of(dev, &kind)) == NULL)
+        if (dev->ejected || storage_mount_point(dev, path) == 0 ||
+            (name = kind_of(dev, &kind)) == NULL)
             continue;
         int err = mount_locked(dev, NULL, path);
         if (err < 0) {
@@ -191,6 +193,8 @@ int storage_mount(struct block_device *dev, const char *path, char *path_out)
 {
     mutex_lock(&storage_lock);
     int err = mount_locked(dev, path, path_out);
+    if (err == 0)
+        dev->ejected = false;           /* mounted by hand: no longer ejected */
     mutex_unlock(&storage_lock);
     return err;
 }
@@ -198,9 +202,96 @@ int storage_mount(struct block_device *dev, const char *path, char *path_out)
 int storage_unmount(const char *path)
 {
     mutex_lock(&storage_lock);
+    /* Unmounted by hand: it stays so (automount skips it) until mounted
+     * again or plugged in again. */
+    char normal[FILE_PATH_MAX];
+    struct filesystem *fs = vfs_normalize(path, normal) == 0 ? vfs_mounted_at(normal) : NULL;
+    struct block_device *dev = fs != NULL ? fs->device : NULL;
     int err = unmount_locked(path);
+    if (err == 0 && dev != NULL)
+        dev->ejected = true;
     mutex_unlock(&storage_lock);
     return err;
+}
+
+/* ------------------------------------------------------------- eject -- */
+
+/* A USB drive (or a partition of one): what a person may eject. */
+static bool removable(const struct block_device *dev)
+{
+    const struct block_device *disk = dev->parent != NULL ? dev->parent : dev;
+    return strncmp(disk->name, "usb", 3) == 0;
+}
+
+int storage_eject(const char *path, bool removable_only)
+{
+    char normal[FILE_PATH_MAX];
+    int err = vfs_normalize(path, normal);
+    if (err < 0)
+        return err;
+    mutex_lock(&storage_lock);
+    /* Only a disk's volume, mounted exactly here (not /, /bin, /tmp...). */
+    struct filesystem *fs = vfs_mounted_at(normal);
+    struct block_device *dev = fs != NULL ? fs->device : NULL;
+    if (dev == NULL) {
+        err = -EINVAL;
+    } else if (removable_only && !removable(dev)) {
+        err = -EPERM;
+    } else {
+        err = unmount_locked(normal);
+        if (err == 0) {
+            dev->ejected = true;
+            klog_info("%s: ejected (was at %s); safe to remove", dev->name, normal);
+        }
+    }
+    mutex_unlock(&storage_lock);
+    return err;
+}
+
+int storage_mount_named(const char *device, bool removable_only, char *path_out)
+{
+    struct block_device *dev = block_find(device);
+    if (dev == NULL)
+        return -ENODEV;
+    if (removable_only && !removable(dev))
+        return -EPERM;
+    return storage_mount(dev, NULL, path_out);
+}
+
+size_t storage_list(struct volume_device *out, size_t max)
+{
+    mutex_lock(&storage_lock);
+    struct block_device *devices[MAX_DEVICES];
+    size_t count = block_list(devices, MAX_DEVICES);
+    size_t n = 0;
+    for (size_t i = 0; i < count; i++) {
+        struct block_device *dev = devices[i];
+        char path[FILE_PATH_MAX];
+        bool mounted = storage_mount_point(dev, path) == 0;
+        size_t kind = 0;
+        const char *name = kind_of(dev, &kind);
+        struct filesystem *fs = mounted ? vfs_mounted_at(path) : NULL;
+        if (!mounted && name == NULL)
+            continue;                   /* nothing we can read on it */
+        if (n < max) {
+            struct volume_device *v = &out[n];
+            memset(v, 0, sizeof *v);
+            const struct block_device *disk = dev->parent != NULL ? dev->parent : dev;
+            strlcpy(v->name, dev->name, sizeof v->name);
+            strlcpy(v->model, disk->model, sizeof v->model);
+            if (mounted)
+                strlcpy(v->path, path, sizeof v->path);
+            strlcpy(v->kind, name != NULL ? name : "", sizeof v->kind);
+            v->flags = (mounted ? VOLUME_MOUNTED : 0) | (removable(dev) ? VOLUME_REMOVABLE : 0) |
+                       (dev->read_only || (fs != NULL && fs->read_only) || (name != NULL && kind != 0)
+                            ? VOLUME_READ_ONLY : 0) |
+                       (dev->ejected ? VOLUME_EJECTED : 0);
+            v->bytes = dev->sectors * 512u;
+        }
+        n++;
+    }
+    mutex_unlock(&storage_lock);
+    return n;
 }
 
 /* Set once boot has mounted the disks (the file system is up by then). */

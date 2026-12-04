@@ -78,6 +78,8 @@ struct block_device {
                                          * last read (sequential hint)     */
     bool     unflushed;                 /* whole disks: written since the
                                          * last cache flush (cache_lock)   */
+    bool     ejected;                   /* unmounted by the person: not
+                                         * mounted again by itself (storage.c) */
 };
 
 /* Set up the cache and start the flusher thread. Needs the scheduler. */

@@ -16,6 +16,8 @@
 #include "lib/errno.h"
 #include "lib/format.h"
 #include "mm/kheap.h"
+#include "abi/volume.h"
+#include "proc/syscall_volume.h"
 
 /* ------------------------------------------------------------------ VFS -- */
 
@@ -483,4 +485,85 @@ KTEST(host_made_fat_volume_is_readable)
     static const char text[] = "written by the LearnOS kernel tests\n";
     KCHECK_EQ(put_file("/disk/From LearnOS/Test Result.txt", text, sizeof text - 1), 0);
     KCHECK_EQ(vfs_sync_all(), 0);
+}
+
+/* ---------------------------------------------------------------- eject -- */
+
+/* A RAM disk named like a USB drive ("usb..."), so it counts as removable. */
+KTEST(an_ejected_drive_stays_unmounted_until_mounted_again)
+{
+    struct block_device *disk = ramdisk_create("usbkt", FAT_DISK_SECTORS);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    KCHECK_EQ(block_register(disk), 0);
+    KCHECK_EQ(fat_format(disk, "EJECTME"), 0);
+    char path[FILE_PATH_MAX];
+    KCHECK_EQ(storage_mount(disk, NULL, path), 0);       /* at /diskN */
+
+    /* Only a disk's own mount point can be ejected. */
+    KCHECK_EQ(storage_eject("/tmp", false), -EINVAL);
+    KCHECK_EQ(storage_eject("/", true), -EINVAL);
+
+    /* A file open there: busy, and still mounted. */
+    char file[FILE_PATH_MAX];
+    ksnprintf(file, sizeof file, "%s/open.txt", path);
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open(file, FILE_WRITE | FILE_CREATE, &f), 0);
+    KCHECK_EQ(storage_eject(path, true), -EBUSY);
+    vfs_close(f);
+
+    /* Ejected: gone from the tree, and plugging something in (automount)
+     * doesn't bring it back. */
+    KCHECK_EQ(storage_eject(path, true), 0);
+    KCHECK(disk->ejected);
+    char where[FILE_PATH_MAX];
+    KCHECK_EQ(storage_mount_point(disk, where), -ENOENT);
+    storage_hotplug();
+    KCHECK_EQ(storage_mount_point(disk, where), -ENOENT);
+
+    /* The list shows it: FAT32, removable, ejected, not mounted. */
+    struct volume_device list[16];
+    size_t n = storage_list(list, 16);
+    bool seen = false;
+    for (size_t i = 0; i < n && i < 16; i++) {
+        if (strcmp(list[i].name, "usbkt") != 0)
+            continue;
+        seen = true;
+        KCHECK_EQ(strcmp(list[i].kind, "FAT32"), 0);
+        KCHECK_EQ(list[i].flags & (VOLUME_MOUNTED | VOLUME_REMOVABLE | VOLUME_EJECTED),
+                  VOLUME_REMOVABLE | VOLUME_EJECTED);
+        KCHECK_EQ(list[i].path[0], '\0');
+        KCHECK(list[i].bytes == (uint64_t)FAT_DISK_SECTORS * 512u);
+    }
+    KCHECK(seen);
+    KCHECK(storage_list(NULL, 0) == n);
+
+    /* Mounted again by name: no longer ejected; the file is still there. */
+    KCHECK_EQ(storage_mount_named("no-such-disk", false, where), -ENODEV);
+    KCHECK_EQ(storage_mount_named("usbkt", true, where), 0);
+    KCHECK(!disk->ejected);
+    KCHECK_EQ(storage_mount_named("usbkt", true, where), -EBUSY);
+    ksnprintf(file, sizeof file, "%s/open.txt", where);
+    struct file_info info;
+    KCHECK_EQ(vfs_stat(file, &info), 0);
+
+    KCHECK_EQ(storage_unmount(where), 0);
+    KCHECK_EQ(block_unregister(disk), 0);
+    ramdisk_destroy(disk);
+}
+
+/* The computer's own disks are root's to eject. */
+KTEST(only_root_ejects_a_fixed_disk)
+{
+    KCHECK_EQ(fat_setup(), 0);
+    KCHECK_EQ(storage_eject(MOUNT, true), -EPERM);          /* "ktfat": not USB */
+    KCHECK(!fat_disk->ejected);
+    KCHECK_EQ(storage_mount_named("ktfat", true, NULL), -EPERM);
+    struct cred root = { 0, 0 };
+    KCHECK_EQ(volume_rights(&root), VOLUME_RIGHTS_ALL);
+    /* Nobody is logged in during the tests: anyone, removable drives only. */
+    struct cred someone = { 1234, 1234 };
+    KCHECK_EQ(volume_rights(&someone), VOLUME_RIGHTS_REMOVABLE);
+    fat_teardown();
 }
