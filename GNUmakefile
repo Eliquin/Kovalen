@@ -95,7 +95,7 @@ OBJECTS     := $(patsubst src/%.c,build/obj/%.o,$(C_SOURCES)) \
 #   - floating point and SSE are allowed: the kernel saves those registers
 #     for each program
 #   - -Iuser/include for learnos.h, the user library; -Iuser for the
-#     graphics library's headers ("gfx/gfx.h", ...)
+#     graphics library's headers ("gfx/gfx.h", "look/look.h", ...)
 # They share a few files with the kernel: the ABI headers (src/abi/), the
 # string functions and the printf formatter (src/lib/), compiled again with
 # these flags.
@@ -119,7 +119,8 @@ USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/l
                     build/user/lib/line_edit.o build/user/lib/key_names.o \
                     build/user/lib/time.o \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c)) \
-                    $(patsubst user/%.c,build/user/%.o,$(wildcard user/wm/*.c))
+                    $(patsubst user/%.c,build/user/%.o,$(wildcard user/wm/*.c)) \
+                    $(patsubst user/%.c,build/user/%.o,$(wildcard user/look/*.c))
 USER_LIB         := build/user/liblearnos.a
 # A program is either one file (user/programs/hello.c) or, when it is big,
 # a folder of files (user/programs/desktop/*.c) linked together.
@@ -185,6 +186,11 @@ build/user/lib/%.o: src/lib/%.c GNUmakefile
 	@gcc $(USER_CFLAGS) -c $< -o $@
 
 build/user/wm/%.o: user/wm/%.c GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $< (user)"
+	@gcc $(USER_CFLAGS) -c $< -o $@
+
+build/user/look/%.o: user/look/%.c GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $< (user)"
 	@gcc $(USER_CFLAGS) -c $< -o $@

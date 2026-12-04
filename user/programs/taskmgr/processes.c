@@ -195,7 +195,8 @@ static void draw_header(struct gfx_surface *s, const struct table *t)
         struct gfx_rect cell = gfx_rect_make(t->col_x[c], t->header.y, t->col_w[c],
                                              t->header.h);
         if (app.hover_column == c)
-            gfx_fill_rect(s, cell, COLOR_HOVER);
+            gfx_fill_round_rect(s, gfx_rect_make(cell.x + 2, cell.y + 3, cell.w - 4, cell.h - 7),
+                                6, COLOR_HOVER);
         struct gfx_rect text = gfx_rect_inset(cell, -CELL_PAD);
         enum gfx_align align = columns[c].numeric ? GFX_ALIGN_RIGHT : GFX_ALIGN_LEFT;
         /* CPU and Memory show the machine's total above the label, as in
@@ -229,27 +230,31 @@ static void draw_row(struct gfx_surface *s, const struct table *t, size_t view_i
     struct gfx_rect full = gfx_rect_make(t->rows.x, y, right - t->rows.x, ROW_HEIGHT);
     bool selected = row->pid == app.selected_pid;
 
-    /* The heat tint of the busy cells first; selection and hover go over
-     * it, so a selected hot row still shows a trace of its warmth. */
+    /* The heat tint of the busy cells first (small rounded chips); the
+     * selection and hover pills go over it, so a selected hot row still
+     * shows a trace of its warmth. */
     if (t->col_w[COLUMN_CPU] > 0) {
         uint32_t heat = row->finished ? 0 : row->cpu_permille * 3 / 2;
-        gfx_fill_rect(s, gfx_rect_make(t->col_x[COLUMN_CPU], y, t->col_w[COLUMN_CPU],
-                                       ROW_HEIGHT), heat_color(heat));
+        if (heat_color(heat) != 0)
+            gfx_fill_round_rect(s, gfx_rect_make(t->col_x[COLUMN_CPU] + 2, y + 2,
+                                                 t->col_w[COLUMN_CPU] - 4, ROW_HEIGHT - 4),
+                                5, heat_color(heat));
     }
     if (t->col_w[COLUMN_MEMORY] > 0) {
         /* A program holding a quarter of the RAM is "hot". */
         uint64_t total = m->system.ram_managed;
         uint32_t share = total > 0 ? (uint32_t)(row->memory_bytes * PERMILLE_MAX / total) : 0;
-        gfx_fill_rect(s, gfx_rect_make(t->col_x[COLUMN_MEMORY], y, t->col_w[COLUMN_MEMORY],
-                                       ROW_HEIGHT), heat_color(share * 4));
+        if (heat_color(share * 4) != 0)
+            gfx_fill_round_rect(s, gfx_rect_make(t->col_x[COLUMN_MEMORY] + 2, y + 2,
+                                                 t->col_w[COLUMN_MEMORY] - 4, ROW_HEIGHT - 4),
+                                5, heat_color(share * 4));
     }
-    if (selected) {
-        gfx_fill_rect(s, full, gfx_with_alpha(COLOR_ACCENT_LIGHT, 0xD8));
-        gfx_fill_round_rect(s, gfx_rect_make(full.x + 1, y + 7, 3, ROW_HEIGHT - 14), 1,
-                            COLOR_ACCENT);
-    } else if ((int)view_index == app.hover_row) {
-        gfx_fill_rect(s, full, COLOR_HOVER);
-    }
+    /* Selection and hover are rounded "pills", as on the panel. */
+    struct gfx_rect pill = gfx_rect_make(full.x + 2, y + 1, full.w - 4, ROW_HEIGHT - 2);
+    if (selected)
+        gfx_fill_round_rect(s, pill, 6, COLOR_SELECTED);
+    else if ((int)view_index == app.hover_row)
+        gfx_fill_round_rect(s, pill, 6, COLOR_HOVER);
 
     uint32_t color = row->finished ? COLOR_TEXT_DISABLED : COLOR_TEXT;
     char text[96];
@@ -350,10 +355,12 @@ void processes_draw(struct gfx_surface *s, const struct layout *l)
     for (size_t i = 0; app.scroll + i < app.view_count && i <= t.visible_rows; i++)
         draw_row(s, &t, app.scroll + i, t.rows.y + (int32_t)i * ROW_HEIGHT);
     if (t.scrollable) {
-        gfx_fill_round_rect(s, t.track, SCROLLBAR_W / 2, gfx_rgba(0, 0, 0, 0x08));
-        gfx_fill_round_rect(s, gfx_rect_inset(thumb_rect(&t), -2), SCROLLBAR_W / 2 - 2,
-                            app.dragging_thumb ? gfx_rgba(0, 0, 0, 0x90)
-                                               : gfx_rgba(0, 0, 0, 0x60));
+        /* The shared look's slim pill (look_scrollbar_draw's colours). */
+        struct gfx_rect thumb = gfx_rect_inset(thumb_rect(&t), -2);
+        gfx_fill_round_rect(s, t.track, SCROLLBAR_W / 2, gfx_rgba(0xFF, 0xFF, 0xFF, 0x0C));
+        gfx_fill_round_rect(s, thumb, thumb.w / 2,
+                            app.dragging_thumb ? gfx_rgba(0xFF, 0xFF, 0xFF, 0xB0)
+                                               : gfx_rgba(0xFF, 0xFF, 0xFF, 0x60));
     }
     s->clip = gfx_rect_intersect(saved, l->body);
     draw_footer(s, &t);

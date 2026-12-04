@@ -708,6 +708,30 @@ static const struct control *control_at(int32_t x, int32_t y)
     return NULL;
 }
 
+/* The slider being dragged (the pressed control, if it is one), found by
+ * id: the list is rebuilt on every draw, so a pointer into it would not
+ * last. */
+static const struct control *pressed_slider(void)
+{
+    if (controls.press_id < 0)
+        return NULL;
+    for (int i = 0; i < controls.count; i++) {
+        const struct control *c = &controls.list[i];
+        if (c->id == controls.press_id && c->value == controls.press_value &&
+            c->kind == CONTROL_SLIDER)
+            return c;
+    }
+    return NULL;
+}
+
+/* Tell the page where its slider is being dragged to. */
+static void slide(const struct control *c, int32_t x, bool done)
+{
+    if (current()->slide != NULL)
+        current()->slide(c->id, look_slider_value_at(c->full, x), done);
+    app_redraw();
+}
+
 static void on_pointer(const struct input_event *e)
 {
     struct gfx_surface *s = wm_window_surface(app.window);
@@ -765,6 +789,8 @@ static void on_pointer(const struct input_event *e)
             if (ui.area != AREA_CONTENT)
                 set_area(AREA_CONTENT);
             control_focus(c->id, c->value);     /* fields take the typing */
+            if (c->kind == CONTROL_SLIDER)
+                slide(c, e->x, false);          /* a click jumps there */
             app_redraw();
         } else if (gfx_rect_contains(l.panel, e->x, e->y)) {
             if (ui.area != AREA_CONTENT)
@@ -773,6 +799,15 @@ static void on_pointer(const struct input_event *e)
                 controls.focus_id = -1;
             app_redraw();
         }
+    }
+    /* Dragging a slider: it follows the pointer, wherever it goes. */
+    const struct control *held = pressed_slider();
+    if (held != NULL && !pressed) {
+        bool done = !(e->buttons & BUTTON_LEFT);    /* let go (or a lost release) */
+        slide(held, e->x, done);
+        if (done)
+            controls.press_id = -1;
+        return;
     }
     if (released && controls.press_id >= 0) {
         int id = controls.press_id, value = controls.press_value;

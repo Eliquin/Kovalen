@@ -2,6 +2,11 @@
  * ui.c - the calculator window: where things go and how they look.
  * See ui.h for the picture.
  *
+ * THE LOOK comes from the shared library look/look.h: the palette (dark
+ * greys, white text, the accent blue for "="), the hover pill of the
+ * memory keys and the history. The keys themselves are drawn here, since
+ * only a calculator has them.
+ *
  * PAINTING
  * paint(area) draws everything that touches `area`, with the surface's
  * clip set to it: the gfx library never writes a pixel outside the clip,
@@ -28,39 +33,38 @@ struct app app;
 
 /* ------------------------------------------------------------- colours -- */
 
-#define COLOR_BACKGROUND     gfx_rgb(0xF3, 0xF3, 0xF3)
-#define COLOR_PANEL          gfx_rgb(0xF9, 0xF9, 0xF9)
-#define COLOR_SEPARATOR      gfx_rgb(0xE0, 0xE0, 0xE0)
-#define COLOR_TEXT           gfx_rgb(0x1B, 0x1B, 0x1B)
-#define COLOR_TEXT_SECONDARY gfx_rgb(0x61, 0x61, 0x61)
-#define COLOR_TEXT_PRESSED   gfx_rgb(0x5F, 0x5F, 0x5F)
-#define COLOR_TEXT_DISABLED  gfx_rgb(0xA8, 0xA8, 0xA8)
-#define COLOR_ACCENT         gfx_rgb(0x00, 0x5F, 0xB8)    /* Windows 11 blue */
-#define COLOR_ACCENT_HOVER   gfx_rgb(0x19, 0x6E, 0xBF)
-#define COLOR_ACCENT_PRESSED gfx_rgb(0x33, 0x7F, 0xC6)
-#define COLOR_ACCENT_DISABLED gfx_rgb(0xA6, 0xC5, 0xE4)
+#define COLOR_BACKGROUND     LOOK_WINDOW
+#define COLOR_PANEL          LOOK_SIDEBAR                 /* the history       */
+#define COLOR_DISPLAY        gfx_rgb(0x21, 0x21, 0x21)    /* behind the number */
+#define COLOR_TEXT           LOOK_TEXT
+#define COLOR_TEXT_SECONDARY LOOK_TEXT_2
+#define COLOR_TEXT_PRESSED   gfx_rgb(0xD8, 0xD8, 0xD8)
+#define COLOR_TEXT_DISABLED  gfx_rgb(0x70, 0x70, 0x70)
+#define COLOR_ACCENT         LOOK_ACCENT
+#define COLOR_ACCENT_HOVER   LOOK_ACCENT_HOVER
+#define COLOR_ACCENT_PRESSED LOOK_ACCENT_PRESSED
+#define COLOR_ACCENT_DISABLED gfx_rgb(0x2E, 0x45, 0x5E)
 #define COLOR_ACCENT_TEXT    gfx_rgb(0xFF, 0xFF, 0xFF)
-#define COLOR_ACCENT_TEXT_PRESSED gfx_rgb(0xCC, 0xE0, 0xF2)
-#define COLOR_BUTTON_BORDER  gfx_rgb(0xE5, 0xE5, 0xE5)
-#define COLOR_BUTTON_SHADOW  gfx_rgb(0xD4, 0xD4, 0xD4)    /* bottom edge */
-#define COLOR_HOVER_FLAT     gfx_rgb(0xE8, 0xE8, 0xE8)    /* memory row, history */
-#define COLOR_PRESSED_FLAT   gfx_rgb(0xDF, 0xDF, 0xDF)
-#define COLOR_CLOSE_HOVER    gfx_rgb(0xC4, 0x2B, 0x1C)
-#define COLOR_CLOSE_PRESSED  gfx_rgb(0xC8, 0x40, 0x31)
+#define COLOR_ACCENT_TEXT_PRESSED gfx_rgb(0xDD, 0xEA, 0xF8)
+#define COLOR_HOVER_FLAT     LOOK_HOVER                   /* memory row, history */
+#define COLOR_PRESSED_FLAT   LOOK_PRESSED
+#define COLOR_CLOSE_HOVER    gfx_rgb(0xC8, 0x3C, 0x3C)
+#define COLOR_CLOSE_PRESSED  gfx_rgb(0xA8, 0x30, 0x30)
 
-/* Button faces: normal, hover, pressed. Digits are the lightest, the
- * operators and functions a shade darker, as in Windows 11. */
+/* Key faces: normal, hover, pressed. Digits are a shade lighter than the
+ * operators and functions, so the number pad stands out, as in GNOME's
+ * and elementary's calculators. Flat: no edges, no shadows. */
 static const uint32_t digit_faces[3] = {
-    0xFFFDFDFDu, 0xFFF6F6F6u, 0xFFF0F0F0u,
+    0xFF464646u, 0xFF505050u, 0xFF3C3C3Cu,
 };
 static const uint32_t function_faces[3] = {
-    0xFFF8F8F8u, 0xFFF0F0F0u, 0xFFEAEAEAu,
+    0xFF383838u, 0xFF424242u, 0xFF303030u,
 };
 
-#define RADIUS          5       /* button corners */
-#define GAP             2       /* between grid buttons */
-#define MARGIN          4       /* around the grid */
-#define HEADER_HEIGHT   44
+#define RADIUS          8       /* button corners */
+#define GAP             6       /* between grid buttons */
+#define MARGIN          10      /* around the grid */
+#define HEADER_HEIGHT   40
 #define EXPRESSION_HEIGHT 28
 
 /* ---------------------------------------------------------- the keys -- */
@@ -164,11 +168,11 @@ void layout(void)
 
     /* Top to bottom: header, expression, display, memory row, grid. */
     app.header = gfx_rect_make(0, 0, calc_w, HEADER_HEIGHT);
-    int32_t text_x = MARGIN + 8, text_w = calc_w - 2 * (MARGIN + 8);
+    int32_t text_x = MARGIN + 14, text_w = calc_w - 2 * (MARGIN + 14);
     app.expression = gfx_rect_make(text_x, HEADER_HEIGHT, text_w, EXPRESSION_HEIGHT);
     int32_t display_h = clamp32(h * 15 / 100, 52, 96);
     app.display = gfx_rect_make(text_x, HEADER_HEIGHT + EXPRESSION_HEIGHT, text_w, display_h);
-    int32_t memory_y = app.display.y + display_h + 4;
+    int32_t memory_y = app.display.y + display_h + 12;
     int32_t memory_h = clamp32(h * 6 / 100, 30, 44);
     int32_t grid_y = memory_y + memory_h + 4;
 
@@ -439,6 +443,8 @@ static void draw_button(struct gfx_surface *s, int index)
     case STYLE_MEMORY:
         if (look > 0)
             gfx_fill_round_rect(s, r, RADIUS, look == 2 ? COLOR_PRESSED_FLAT : COLOR_HOVER_FLAT);
+        if (enabled)
+            text_color = COLOR_TEXT_SECONDARY;
         break;
     case STYLE_EQUALS: {
         uint32_t face = !enabled ? COLOR_ACCENT_DISABLED
@@ -452,16 +458,7 @@ static void draw_button(struct gfx_surface *s, int index)
     case STYLE_FUNCTION:
     default: {
         const uint32_t *faces = b->style == STYLE_DIGIT ? digit_faces : function_faces;
-        /* A darker bottom edge under the face gives the slight lift of
-         * Windows 11 buttons: draw the edge colour, then the face 1 pixel
-         * shorter on top of it. */
-        if (look < 2)
-            gfx_fill_round_rect(s, r, RADIUS, COLOR_BUTTON_SHADOW);
-        struct gfx_rect face = r;
-        if (look < 2)
-            face.h -= 1;
-        gfx_fill_round_rect(s, face, RADIUS, faces[look]);
-        gfx_draw_round_rect(s, face, RADIUS, 1, gfx_with_alpha(COLOR_BUTTON_BORDER, 0x90));
+        gfx_fill_round_rect(s, r, RADIUS, enabled ? faces[look] : gfx_rgb(0x33, 0x33, 0x33));
         if (pressed && enabled)
             text_color = COLOR_TEXT_PRESSED;
         break;
@@ -498,14 +495,19 @@ static void draw_button(struct gfx_surface *s, int index)
 
 static void draw_header(struct gfx_surface *s)
 {
-    struct gfx_rect title = gfx_rect_make(MARGIN + 12, 0, app.header.w - 24, app.header.h);
-    gfx_draw_text_in(s, font(GFX_FONT_SANS_BOLD, 20), title, "Standard", GFX_ALIGN_LEFT,
+    struct gfx_rect title = gfx_rect_make(MARGIN + 6, 0, app.header.w - 24, app.header.h);
+    gfx_draw_text_in(s, font(GFX_FONT_SANS_BOLD, 16), title, "Standard", GFX_ALIGN_LEFT,
                      COLOR_TEXT);
 }
 
 static void draw_display(struct gfx_surface *s)
 {
     const struct calc *c = &app.calc;
+    /* The display's dark box, around the expression line and the number. */
+    struct gfx_rect box = gfx_rect_make(MARGIN, app.expression.y - 6, app.header.w - 2 * MARGIN,
+                                        app.display.y + app.display.h + 4 - (app.expression.y - 6));
+    gfx_fill_round_rect(s, box, 10, COLOR_DISPLAY);
+    gfx_draw_round_rect(s, box, 10, 1, LOOK_CARD_BORDER);
     draw_rich_right(s, font(GFX_FONT_SANS, 16), app.expression, c->expression,
                     COLOR_TEXT_SECONDARY);
 
@@ -548,9 +550,9 @@ static void draw_display(struct gfx_surface *s)
     if (c->has_memory) {
         int32_t middle = line.y + f->ascent - f->size * 36 / 100;
         struct gfx_rect badge = gfx_rect_make(app.display.x, middle - 10, 22, 20);
-        gfx_fill_round_rect(s, badge, 4, gfx_rgb(0xE1, 0xEC, 0xF7));
+        gfx_fill_round_rect(s, badge, 5, gfx_rgba(0x2D, 0x7D, 0xD2, 0x60));
         gfx_draw_text_in(s, font(GFX_FONT_SANS_BOLD, 13), badge, "M", GFX_ALIGN_CENTER,
-                         COLOR_ACCENT);
+                         COLOR_TEXT);
     }
 }
 
@@ -560,7 +562,7 @@ static void draw_history(struct gfx_surface *s)
         return;
     struct gfx_rect panel = app.history_panel;
     gfx_fill_rect(s, panel, COLOR_PANEL);
-    gfx_draw_vline(s, panel.x, 0, panel.h, COLOR_SEPARATOR);
+    gfx_draw_vline(s, panel.x, 0, panel.h, gfx_rgba(0x00, 0x00, 0x00, 0x60));
     gfx_draw_text_in(s, font(GFX_FONT_SANS_BOLD, 16),
                      gfx_rect_make(panel.x + 16, 0, panel.w - 32 - 46, HEADER_HEIGHT), "History",
                      GFX_ALIGN_LEFT, COLOR_TEXT);

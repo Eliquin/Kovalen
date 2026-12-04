@@ -14,7 +14,9 @@
  *   sample.c       the once-a-second sample: asks the kernel
  *                  (SYS_PROCESS_LIST, SYS_CPU_STATS, SYS_SYSTEM_INFO) and
  *                  turns the answers into the model's tables and histories.
- *   ui.c           drawing pieces: colours, fonts, icons, buttons, graphs.
+ *   ui.c           drawing pieces: colours, fonts, icons, graphs (the
+ *                  buttons, the dialog and the palette are the shared
+ *                  look's, look/look.h).
  *   processes.c    the Processes page: the table, its columns, selection,
  *                  scrolling, sorting, the search filter.
  *   performance.c  the Performance page: CPU and Memory graphs and numbers.
@@ -42,6 +44,7 @@
 #include "gfx/font.h"
 #include "wm/wm.h"
 #include "settings.h"
+#include "look/look.h"
 
 /* ------------------------------------------------------------- model.c -- */
 
@@ -199,23 +202,23 @@ void monitor_sample(struct monitor *m);
 
 /* -------------------------------------------------------------- ui.c -- */
 
-/* The look: Windows 11's light theme. */
-#define COLOR_BACKGROUND    gfx_rgb(0xF3, 0xF3, 0xF3)   /* Mica, behind it all  */
-#define COLOR_BACKGROUND_2  gfx_rgb(0xEC, 0xF0, 0xF6)   /* its cool tint at the top */
-#define COLOR_PANEL         gfx_rgb(0xF9, 0xF9, 0xF9)   /* the page area        */
-#define COLOR_CARD          gfx_rgb(0xFF, 0xFF, 0xFF)
-#define COLOR_STROKE        gfx_rgb(0xE5, 0xE5, 0xE5)   /* borders, separators  */
-#define COLOR_STROKE_STRONG gfx_rgb(0xD1, 0xD1, 0xD1)
-#define COLOR_TEXT          gfx_rgb(0x1A, 0x1A, 0x1A)
-#define COLOR_TEXT_2        gfx_rgb(0x5F, 0x5F, 0x5F)   /* secondary text       */
-#define COLOR_TEXT_DISABLED gfx_rgb(0xA0, 0xA0, 0xA0)
-#define COLOR_ACCENT        gfx_rgb(0x00, 0x5F, 0xB8)   /* Windows 11 blue      */
-#define COLOR_ACCENT_LIGHT  gfx_rgb(0xDF, 0xEB, 0xF7)   /* selection            */
-#define COLOR_HOVER         gfx_rgba(0x00, 0x00, 0x00, 0x0A)
-#define COLOR_PRESSED       gfx_rgba(0x00, 0x00, 0x00, 0x14)
-#define COLOR_CPU           gfx_rgb(0x11, 0x7D, 0xBB)   /* CPU graphs           */
-#define COLOR_MEMORY        gfx_rgb(0x8B, 0x12, 0xAE)   /* memory graphs        */
-#define COLOR_DANGER        gfx_rgb(0xC4, 0x2B, 0x1C)
+/* The look: the desktop's dark, flat Pantheon look (look/look.h). */
+#define COLOR_BACKGROUND    LOOK_SIDEBAR                /* top bar and rail      */
+#define COLOR_PANEL         LOOK_WINDOW                 /* the page area         */
+#define COLOR_CARD          LOOK_CARD
+#define COLOR_GRAPH         gfx_rgb(0x1E, 0x1E, 0x1E)   /* behind the graphs     */
+#define COLOR_STROKE        LOOK_SEPARATOR              /* separators            */
+#define COLOR_STROKE_STRONG LOOK_CARD_BORDER            /* borders               */
+#define COLOR_TEXT          LOOK_TEXT
+#define COLOR_TEXT_2        LOOK_TEXT_2                 /* secondary text        */
+#define COLOR_TEXT_DISABLED LOOK_DISABLED
+#define COLOR_ACCENT        LOOK_ACCENT
+#define COLOR_SELECTED      gfx_rgba(0x2D, 0x7D, 0xD2, 0x70)    /* a selected row */
+#define COLOR_HOVER         LOOK_HOVER
+#define COLOR_PRESSED       LOOK_PRESSED
+#define COLOR_CPU           LOOK_ACCENT                 /* CPU graphs            */
+#define COLOR_MEMORY        gfx_rgb(0xA8, 0x6B, 0xE0)   /* memory graphs         */
+#define COLOR_DANGER        LOOK_DANGER
 
 struct fonts {
     const struct gfx_font *small;   /* 11 */
@@ -229,8 +232,8 @@ struct fonts {
 extern struct fonts fonts;
 void ui_init(void);
 
-/* A pale yellow-to-orange background for a cell, by how "hot" it is
- * (0..1000), as Windows 11 tints its CPU and Memory columns. */
+/* A see-through amber tint for a cell, by how "hot" it is (0..1000), as
+ * Windows tints its CPU and Memory columns; 0 for an idle one. */
 uint32_t heat_color(uint32_t permille);
 
 /* Icons, drawn as vector shapes (no image files): each fits a size x size
@@ -245,16 +248,13 @@ void icon_app(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, bool sy
 void icon_info(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, bool error);
 void icon_chevron(struct gfx_surface *s, int32_t cx, int32_t cy, bool up, uint32_t color);
 
-/* A flat command button (icon + label) as in Windows 11's command bar. */
-enum button_style { BUTTON_FLAT, BUTTON_ACCENT, BUTTON_STANDARD };
-void draw_button(struct gfx_surface *s, struct gfx_rect r, const char *label,
-                 enum button_style style, bool hover, bool enabled);
 
 /*
  * A graph of a history: newest value at the right edge, one sample every
  * (width / (HISTORY_LENGTH - 1)) pixels, filled underneath. `grid` draws
- * the light 10 x 10 grid of the big graphs; it scrolls with `phase` (the
- * sample count) so the grid moves with the data, as in Windows.
+ * the faint 10 x 10 grid of the big graphs; it scrolls with `phase` (the
+ * sample count) so the grid moves with the data, as in Windows. Drawn on
+ * a dark ground, the line in `color` over a see-through fill of it.
  */
 void draw_graph(struct gfx_surface *s, struct gfx_rect r, const struct ring *history,
                 uint32_t color, bool grid, uint64_t phase);

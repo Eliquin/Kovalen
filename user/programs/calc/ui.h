@@ -5,17 +5,20 @@
  * presses; ui.c decides where everything goes and paints it. They share
  * one `struct app` (there is one window, so one global: `app`).
  *
- * THE LOOK (the Windows 11 calculator, drawn from scratch)
+ * THE LOOK (the desktop's dark, flat Pantheon look - see look/look.h -
+ * laid out like the Windows and GNOME calculators)
  *
  *     Standard                              [x]  <- close: standalone only
- *                                5 + √(9)        <- expression line
- *                                       3        <- the display
- *     MC   MR   M+   M-   MS                     <- memory row
- *     [ % ][ CE ][ C ][ ⌫ ]                      <- the key grid: 6 x 4
- *     [1/x][ x² ][√x ][ ÷ ]
- *     [ 7 ][ 8 ][ 9 ][ × ]
+ *    +--------------------------------------+
+ *    |                           5 + √(9)    |   <- expression line
+ *    |                                  3    |   <- the display: a dark box
+ *    +--------------------------------------+
+ *     MC   MR   M+   M-   MS                     <- memory row: flat text keys
+ *     ( % )( CE )( C )( ⌫ )                      <- the key grid: 6 x 4, round-
+ *     (1/x)( x² )(√x )( ÷ )                         cornered flat keys; digits a
+ *     ( 7 )( 8 )( 9 )( × )                          shade lighter than operators
  *     ...
- *     [+/-][ 0 ][ . ][ = ]                       <- "=" in the accent colour
+ *     (+/-)( 0 )( . )( = )                       <- "=" in the accent colour
  *
  * and, when the window is wide enough (HISTORY_MIN_WIDTH), a history
  * panel on the right. Everything is placed from the window size on every
@@ -31,6 +34,7 @@
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "wm/wm.h"
+#include "look/look.h"
 #include "calc.h"
 
 #define MIN_WIDTH          280      /* the layout's smallest size        */

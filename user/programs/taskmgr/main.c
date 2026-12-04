@@ -203,17 +203,11 @@ static void end_confirmed(void)
 
 /* -------------------------------------------------------------- drawing -- */
 
-/* The Mica background (top bar and rail): a faint cool tint at the top
- * fading to grey, computed over the whole window so the two parts match. */
+/* The background of the top bar and the rail: one flat dark grey. */
 static void draw_background(struct gfx_surface *s, const struct layout *l, struct gfx_rect part)
 {
-    struct gfx_rect saved = s->clip;
-    s->clip = gfx_rect_intersect(saved, part);
-    gfx_fill_gradient(s, gfx_rect_make(0, 0, l->all.w, l->all.h > 300 ? 300 : l->all.h),
-                      COLOR_BACKGROUND_2, COLOR_BACKGROUND, GFX_VERTICAL);
-    if (l->all.h > 300)
-        gfx_fill_rect(s, gfx_rect_make(0, 300, l->all.w, l->all.h - 300), COLOR_BACKGROUND);
-    s->clip = saved;
+    (void)l;
+    gfx_fill_rect(s, part, COLOR_BACKGROUND);
 }
 
 static void draw_top(struct gfx_surface *s, const struct layout *l)
@@ -233,20 +227,21 @@ static void draw_top(struct gfx_surface *s, const struct layout *l)
     if (l->search.w > 0) {
         struct gfx_rect r = l->search;
         bool focused = app.search_focused;
-        gfx_fill_round_rect(s, r, 4, focused ? COLOR_CARD
-                                     : app.hover_search ? gfx_rgb(0xFB, 0xFB, 0xFB)
-                                                        : gfx_rgba(0xFF, 0xFF, 0xFF, 0xB0));
-        gfx_draw_round_rect(s, r, 4, 1, COLOR_STROKE);
-        /* Windows marks the focused box with an accent line at the bottom. */
+        /* The shared look's text field (look_field), with a magnifier. */
+        gfx_fill_round_rect(s, r, LOOK_RADIUS, LOOK_FIELD);
         if (focused)
-            gfx_fill_rect(s, gfx_rect_make(r.x + 2, r.y + r.h - 2, r.w - 4, 2), COLOR_ACCENT);
-        icon_search(s, r.x + 12, r.y + 8, 16, COLOR_TEXT_2);
+            gfx_draw_round_rect(s, r, LOOK_RADIUS, 2, COLOR_ACCENT);
+        else
+            gfx_draw_round_rect(s, r, LOOK_RADIUS, 1, app.hover_search
+                                                          ? gfx_rgba(0xA0, 0xA0, 0xA0, 0x80)
+                                                          : LOOK_FIELD_BORDER);
+        icon_search(s, r.x + 12, r.y + (r.h - 16) / 2, 16, LOOK_TEXT_3);
         struct gfx_rect text = gfx_rect_make(r.x + 38, r.y, r.w - 46, r.h);
         if (app.filter[0] != '\0') {
             gfx_draw_text_in(s, fonts.normal, text, app.filter, GFX_ALIGN_LEFT, COLOR_TEXT);
         } else {
             gfx_draw_text_in(s, fonts.normal, text, "Type a name or PID to search",
-                             GFX_ALIGN_LEFT, COLOR_TEXT_2);
+                             GFX_ALIGN_LEFT, LOOK_TEXT_3);
         }
         if (focused) {                  /* the text cursor */
             int32_t cx = text.x + (app.filter[0] ? gfx_text_width(fonts.normal, app.filter) : 0);
@@ -259,19 +254,17 @@ static void draw_top(struct gfx_surface *s, const struct layout *l)
 static void draw_nav(struct gfx_surface *s, const struct layout *l)
 {
     draw_background(s, l, l->nav);
-    if (app.hover_nav == 0)
-        gfx_fill_round_rect(s, l->nav_menu, 4, COLOR_HOVER);
+    /* A darker edge between the rail and the page, as in Settings. */
+    gfx_draw_vline(s, l->nav.x + l->nav.w - 1, l->nav.y, l->nav.h, gfx_rgba(0, 0, 0, 0x60));
+    look_hover(s, l->nav_menu, LOOK_RADIUS, app.hover_nav == 0 ? LOOK_HOT : 0);
     icon_menu(s, l->nav_menu.x + 12, l->nav_menu.y + 10, 16, COLOR_TEXT);
+    /* The pages are the rail's tabs: the one shown in the accent colour,
+     * a pill under the pointer (look_nav_item). */
     for (int i = 0; i < PAGE_COUNT; i++) {
         struct gfx_rect r = l->nav_items[i];
         bool selected = app.page == (enum page)i;
-        if (selected)
-            gfx_fill_round_rect(s, r, 4, gfx_rgba(0, 0, 0, 0x0F));
-        else if (app.hover_nav == 1 + i)
-            gfx_fill_round_rect(s, r, 4, COLOR_HOVER);
-        if (selected)                   /* the accent "pill" */
-            gfx_fill_round_rect(s, gfx_rect_make(r.x, r.y + 10, 3, r.h - 20), 1, COLOR_ACCENT);
-        uint32_t color = selected ? COLOR_ACCENT : COLOR_TEXT;
+        look_nav_item(s, r, selected ? LOOK_ON : app.hover_nav == 1 + i ? LOOK_HOT : 0);
+        uint32_t color = COLOR_TEXT;
         if (i == PAGE_PROCESSES)
             icon_processes(s, r.x + 12, r.y + 10, 16, color);
         else
@@ -285,10 +278,12 @@ static void draw_nav(struct gfx_surface *s, const struct layout *l)
 static void draw_message(struct gfx_surface *s, const struct layout *l)
 {
     struct gfx_rect r = l->message;
-    gfx_fill_round_rect(s, r, 4, app.message_error ? gfx_rgb(0xFD, 0xE7, 0xE9)
-                                                   : gfx_rgb(0xE6, 0xF0, 0xFA));
-    gfx_draw_round_rect(s, r, 4, 1, app.message_error ? gfx_rgb(0xF1, 0xBB, 0xBB)
-                                                      : gfx_rgb(0xC5, 0xDA, 0xEF));
+    gfx_fill_round_rect(s, r, LOOK_CARD_RADIUS, app.message_error
+                                                    ? gfx_rgba(0xE5, 0x4B, 0x4B, 0x30)
+                                                    : gfx_rgba(0x2D, 0x7D, 0xD2, 0x30));
+    gfx_draw_round_rect(s, r, LOOK_CARD_RADIUS, 1, app.message_error
+                                                       ? gfx_rgba(0xE5, 0x4B, 0x4B, 0x80)
+                                                       : gfx_rgba(0x2D, 0x7D, 0xD2, 0x80));
     icon_info(s, r.x + 12, r.y + 10, 16, app.message_error);
     gfx_draw_text_in(s, fonts.normal, gfx_rect_make(r.x + 40, r.y, r.w - 50, r.h), app.message,
                      GFX_ALIGN_LEFT, COLOR_TEXT);
@@ -298,7 +293,7 @@ static void draw_content(struct gfx_surface *s, const struct layout *l)
 {
     /* What shows through the panel's rounded corner is the background. */
     draw_background(s, l, gfx_rect_make(l->content.x, l->content.y, 10, 10));
-    fill_top_left_rounded(s, l->content, 8, COLOR_PANEL, COLOR_STROKE);
+    fill_top_left_rounded(s, l->content, 8, COLOR_PANEL, gfx_rgba(0, 0, 0, 0x60));
     struct gfx_rect saved = s->clip;
     s->clip = gfx_rect_intersect(saved, gfx_rect_inset(l->content, -1));
 
@@ -310,8 +305,8 @@ static void draw_content(struct gfx_surface *s, const struct layout *l)
         const struct proc_row *selected = processes_selected();
         bool enabled = selected != NULL && !selected->finished;
         struct gfx_rect b = l->end_button;
-        draw_button(s, b, NULL, BUTTON_FLAT, app.hover_end, enabled);
-        uint32_t color = enabled ? COLOR_TEXT : COLOR_TEXT_DISABLED;
+        uint32_t color = look_button(s, b, NULL, LOOK_BUTTON_NORMAL,
+                                     (app.hover_end ? LOOK_HOT : 0) | (enabled ? 0 : LOOK_OFF));
         icon_end_task(s, b.x + 14, b.y + 8, 16, color);
         gfx_draw_text_in(s, fonts.normal, gfx_rect_make(b.x + 40, b.y, b.w - 44, b.h),
                          "End task", GFX_ALIGN_LEFT, color);
@@ -338,24 +333,12 @@ static void dialog_rects(const struct layout *l, struct gfx_rect *box, struct gf
 
 static void draw_dialog(struct gfx_surface *s, const struct layout *l)
 {
-    gfx_fill_rect(s, l->all, gfx_rgba(0, 0, 0, 0x50));      /* the dim veil */
+    look_dim(s, l->all);                                    /* the dim veil */
     struct gfx_rect box, end, cancel;
     dialog_rects(l, &box, &end, &cancel);
-    gfx_draw_shadow(s, box, 8, 16, gfx_rgba(0, 0, 0, 0x50));
-    gfx_fill_round_rect(s, box, 8, COLOR_CARD);
-    /* Windows 11 dialogs: the buttons sit in a grey band at the bottom. */
-    struct gfx_rect saved = s->clip;
-    s->clip = gfx_rect_intersect(saved, gfx_rect_make(box.x, end.y - 20, box.w,
-                                                      box.y + box.h - end.y + 20));
-    gfx_fill_round_rect(s, box, 8, COLOR_BACKGROUND);
-    s->clip = saved;
-    gfx_draw_hline(s, box.x, end.y - 20, box.w, COLOR_STROKE);
-    gfx_draw_round_rect(s, box, 8, 1, COLOR_STROKE_STRONG);
-
     char title[PROGRAM_NAME_MAX + 32];
     snprintf(title, sizeof title, "End %s?", app.confirm_name);
-    gfx_draw_text_in(s, fonts.medium, gfx_rect_make(box.x + 24, box.y + 20, box.w - 48, 24),
-                     title, GFX_ALIGN_LEFT, COLOR_TEXT);
+    look_dialog(s, box, title);
     char text[256];
     if (app.confirm_pid == getpid())
         snprintf(text, sizeof text, "This is the Task Manager itself (PID %ld). It will close.",
@@ -369,8 +352,8 @@ static void draw_dialog(struct gfx_surface *s, const struct layout *l)
                  (long)app.confirm_pid);
     gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(box.x + 24, box.y + 54, box.w - 48, 60),
                           text, GFX_ALIGN_LEFT, COLOR_TEXT_2);
-    draw_button(s, end, "End process", BUTTON_ACCENT, app.hover_confirm == 1, true);
-    draw_button(s, cancel, "Cancel", BUTTON_STANDARD, app.hover_confirm == 2, true);
+    look_button(s, end, "End process", LOOK_BUTTON_DANGER, app.hover_confirm == 1 ? LOOK_HOT : 0);
+    look_button(s, cancel, "Cancel", LOOK_BUTTON_NORMAL, app.hover_confirm == 2 ? LOOK_HOT : 0);
 }
 
 /* Redraw and present whatever is dirty. */
