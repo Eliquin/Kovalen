@@ -1,0 +1,954 @@
+/*
+ * settings - LearnOS's Settings app (System Preferences).
+ *
+ *   settings              open it, on the page it was left on
+ *   settings PAGE         open it on a page: appearance, wallpaper,
+ *                         display, keyboard, users, datetime, storage,
+ *                         about
+ *   settings --selftest   check its calculations without a window; exit
+ *                         code = number of failed checks (the kernel
+ *                         tests run it)
+ *
+ * THE WINDOW
+ *   +-------------+--------------------------------------+
+ *   | [ Search  ] |  Appearance                          |  <- page title
+ *   |  Appearance |  +--------------------------------+  |
+ *   |  Wallpaper  |  | card: rows and controls        |  |  <- the page
+ *   |  Display    |  +--------------------------------+  |     (scrolls)
+ *   |  ...        |                                      |
+ *   +-------------+--------------------------------------+
+ * The sidebar lists the categories (struct page, settingsapp.h); typing
+ * in the search field keeps only those whose name or one of whose
+ * settings matches, and names the matching setting under it.
+ *
+ * KEYBOARD
+ *   Up / Down       the previous / next category (in the sidebar)
+ *   Tab, Shift+Tab  through the search field, the sidebar and every
+ *                   control of the page; Enter or Space presses the
+ *                   focused one; Left / Right move between choices
+ *   Ctrl+F          the search field; typing in the sidebar searches too
+ *   Esc             close a box, clear the search, back to the sidebar
+ *   Ctrl+Q, Alt+F4  quit (from the console also Esc)
+ *
+ * DRAWING
+ * Two parts, the sidebar and the page panel, each redrawn only when
+ * something in it changed (`dirty`), then presented together. The page
+ * is drawn into the panel's scrolling area with the panel's clip, so a
+ * page never needs to know whether it is scrolled.
+ *
+ * WHAT IT REMEMBERS (settings domain "settings", res/defaults/settings.conf)
+ *   view.page        the page that was open
+ *   window.width/height
+ */
+#include "settingsapp.h"
+
+struct app_state app;
+
+static const struct page *const pages[] = {
+    &page_appearance, &page_wallpaper, &page_display,
+    &page_keyboard, &page_users,
+    &page_datetime, &page_storage, &page_about,
+};
+#define PAGE_COUNT ((int)(sizeof pages / sizeof pages[0]))
+static const char *const page_keys[PAGE_COUNT] = {
+    "appearance", "wallpaper", "display", "keyboard", "users", "datetime", "storage", "about",
+};
+
+#define SIDEBAR_W        220
+#define SIDEBAR_W_NARROW 172
+#define SEARCH_TOP       14
+#define SEARCH_H         30
+#define ITEMS_TOP        58
+#define ITEM_H           32
+#define ITEM_H_HINT      44     /* with the matching setting under the name */
+#define GROUP_GAP        12
+#define TITLE_H          60
+#define COLUMN_MAX       680
+#define SEARCH_MAX       40
+#define TOAST_MS         4500
+#define WINDOW_W_DEFAULT 900
+#define WINDOW_H_DEFAULT 620
+
+#define DIRTY_SIDEBAR (1u << 0)
+#define DIRTY_CONTENT (1u << 1)
+#define DIRTY_ALL     (DIRTY_SIDEBAR | DIRTY_CONTENT)
+
+enum area { AREA_SIDEBAR, AREA_SEARCH, AREA_CONTENT };
+
+static struct {
+    int       page;                 /* index into pages[]                   */
+    enum area area;                 /* where the keyboard is                */
+    char      search[SEARCH_MAX];
+    int       shown[PAGE_COUNT];    /* the categories the search keeps     */
+    char      hints[PAGE_COUNT][48];
+    int       shown_count;
+    int       hover_item;           /* index into shown, -1                 */
+    bool      hover_search;
+    int32_t   scroll;               /* the page's scroll offset             */
+    int32_t   page_height;          /* what the page drew last time         */
+    char      toast[160];
+    bool      toast_error;
+    uint64_t  toast_until;
+    unsigned  dirty;
+    bool      visible;
+    bool      quit;
+} ui = { .dirty = DIRTY_ALL, .hover_item = -1, .visible = true };
+
+/* ------------------------------------------------------------- layout -- */
+
+struct layout {
+    struct gfx_rect sidebar, search, panel, title, body;
+    int32_t         column_x, column_w;
+};
+
+static void layout_compute(const struct gfx_surface *s, struct layout *l)
+{
+    int32_t w = s->width, h = s->height;
+    int32_t side = w >= 640 ? SIDEBAR_W : SIDEBAR_W_NARROW;
+    if (side > w)
+        side = w;
+    l->sidebar = gfx_rect_make(0, 0, side, h);
+    l->search = gfx_rect_make(12, SEARCH_TOP, side - 24, SEARCH_H);
+    l->panel = gfx_rect_make(side, 0, w - side, h);
+    l->title = gfx_rect_make(side, 0, w - side, TITLE_H);
+    l->body = gfx_rect_make(side, TITLE_H, w - side, h - TITLE_H > 0 ? h - TITLE_H : 0);
+    int32_t margin = l->panel.w >= 520 ? 28 : 16;
+    l->column_x = side + margin;
+    l->column_w = l->panel.w - 2 * margin;
+    if (l->column_w > COLUMN_MAX)
+        l->column_w = COLUMN_MAX;
+    if (l->column_w < 0)
+        l->column_w = 0;
+}
+
+static struct gfx_rect item_rect(int index)
+{
+    int32_t y = ITEMS_TOP;
+    for (int i = 0; i < index; i++) {
+        y += ui.hints[ui.shown[i]][0] != '\0' ? ITEM_H_HINT : ITEM_H;
+        if (pages[ui.shown[i]]->group_end && ui.search[0] == '\0')
+            y += GROUP_GAP;
+    }
+    int32_t h = ui.hints[ui.shown[index]][0] != '\0' ? ITEM_H_HINT : ITEM_H;
+    return gfx_rect_make(10, y, 0, h);  /* width filled in by the caller */
+}
+
+/* -------------------------------------------------------------- state -- */
+
+void app_redraw(void)
+{
+    ui.dirty |= DIRTY_CONTENT;
+}
+
+void app_toast(bool error, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    vsnprintf(ui.toast, sizeof ui.toast, format, args);
+    va_end(args);
+    ui.toast_error = error;
+    ui.toast_until = uptime_ms() + TOAST_MS;
+    ui.dirty |= DIRTY_CONTENT;
+}
+
+void app_save_desktop(void)
+{
+    int err = settings_save(app.desktop);
+    if (err < 0)
+        app_toast(true, "The setting could not be saved: %s.", error_name(err));
+}
+
+static const struct page *current(void)
+{
+    return pages[ui.page];
+}
+
+static bool sheet_open(void)
+{
+    return current()->sheet_open != NULL && current()->sheet_open();
+}
+
+static void set_page(int page)
+{
+    if (page < 0 || page >= PAGE_COUNT)
+        return;
+    if (page != ui.page && sheet_open() && current()->close_sheet != NULL)
+        current()->close_sheet();
+    ui.page = page;
+    ui.scroll = 0;
+    controls.focus_id = -1;
+    controls.hover_id = -1;
+    controls.press_id = -1;
+    current()->enter();
+    ui.dirty = DIRTY_ALL;
+}
+
+/* Which categories the search keeps (all of them when it is empty). */
+static void apply_search(void)
+{
+    ui.shown_count = 0;
+    for (int i = 0; i < PAGE_COUNT; i++) {
+        if (page_matches(pages[i]->name, pages[i]->keywords, ui.search, ui.hints[i],
+                         sizeof ui.hints[i]))
+            ui.shown[ui.shown_count++] = i;
+        else
+            ui.hints[i][0] = '\0';
+    }
+    /* Keep the open page if it still matches; else open the best match. */
+    bool kept = false;
+    for (int i = 0; i < ui.shown_count; i++)
+        if (ui.shown[i] == ui.page)
+            kept = true;
+    if (!kept && ui.shown_count > 0)
+        set_page(ui.shown[0]);
+    ui.hover_item = -1;
+    ui.dirty = DIRTY_ALL;
+}
+
+/* -------------------------------------------------------------- drawing -- */
+
+static void draw_sidebar(struct gfx_surface *s, const struct layout *l)
+{
+    gfx_fill_rect(s, l->sidebar, COLOR_SIDEBAR);
+    gfx_draw_vline(s, l->sidebar.x + l->sidebar.w - 1, 0, l->sidebar.h,
+                   gfx_rgba(0x00, 0x00, 0x00, 0x60));
+
+    /* The search field, like the launcher's. */
+    struct gfx_rect r = l->search;
+    bool focused = ui.area == AREA_SEARCH;
+    gfx_fill_round_rect(s, r, 8, COLOR_FIELD);
+    gfx_draw_round_rect(s, r, 8, focused ? 2 : 1,
+                        focused ? COLOR_ACCENT
+                                : ui.hover_search ? gfx_rgba(0xA0, 0xA0, 0xA0, 0x80)
+                                                  : COLOR_FIELD_BORDER);
+    draw_magnifier(s, (float)r.x + 16.0f, (float)r.y + (float)r.h / 2.0f - 1.0f, COLOR_TEXT_3);
+    struct gfx_rect text = gfx_rect_make(r.x + 30, r.y, r.w - 38, r.h);
+    if (ui.search[0] == '\0') {
+        gfx_draw_text_in(s, fonts.normal, text, "Search", GFX_ALIGN_LEFT, COLOR_TEXT_3);
+        if (focused)
+            gfx_draw_vline(s, text.x, r.y + 8, r.h - 16, COLOR_TEXT);
+    } else {
+        gfx_draw_text_in(s, fonts.normal, text, ui.search, GFX_ALIGN_LEFT, COLOR_TEXT);
+        int32_t caret = text.x + gfx_text_width(fonts.normal, ui.search);
+        if (focused && caret < r.x + r.w - 6)
+            gfx_draw_vline(s, caret + 1, r.y + 8, r.h - 16, COLOR_TEXT);
+    }
+
+    /* The categories. */
+    for (int i = 0; i < ui.shown_count; i++) {
+        int p = ui.shown[i];
+        struct gfx_rect item = item_rect(i);
+        item.w = l->sidebar.w - 20;
+        bool selected = p == ui.page;
+        if (selected)
+            gfx_fill_round_rect(s, item, 7, ui.area == AREA_SIDEBAR || ui.area == AREA_SEARCH
+                                                ? COLOR_ACCENT
+                                                : gfx_rgba(0x2D, 0x7D, 0xD2, 0xC8));
+        else if (i == ui.hover_item)
+            gfx_fill_round_rect(s, item, 7, COLOR_HOVER);
+        if (selected && ui.area == AREA_SIDEBAR && controls.focus_visible)
+            draw_focus_ring(s, item, 7);
+        int32_t icon = 22;
+        int32_t line_y = item.y + (ITEM_H - icon) / 2;
+        draw_category_icon(s, item.x + 6, line_y, icon, pages[p]->icon);
+        struct gfx_rect label = gfx_rect_make(item.x + 38, item.y, item.w - 44, ITEM_H);
+        gfx_draw_text_in(s, fonts.normal, label, pages[p]->name, GFX_ALIGN_LEFT, COLOR_TEXT);
+        if (ui.hints[p][0] != '\0')
+            gfx_draw_text_fit(s, fonts.small, label.x, item.y + ITEM_H - 6, ui.hints[p],
+                              label.w, selected ? gfx_rgb(0xDD, 0xEA, 0xF8) : COLOR_TEXT_3);
+    }
+    if (ui.shown_count == 0) {
+        gfx_draw_text_wrapped(s, fonts.normal,
+                              gfx_rect_make(18, ITEMS_TOP + 8, l->sidebar.w - 36, 80),
+                              "No settings match your search.", GFX_ALIGN_LEFT, COLOR_TEXT_3);
+    }
+}
+
+static void draw_toast(struct gfx_surface *s, const struct layout *l)
+{
+    if (ui.toast[0] == '\0')
+        return;
+    int32_t w = gfx_text_width(fonts.normal, ui.toast) + 44;
+    if (w > l->panel.w - 32)
+        w = l->panel.w - 32;
+    struct gfx_rect r = gfx_rect_make(l->panel.x + (l->panel.w - w) / 2,
+                                      l->panel.y + l->panel.h - 52, w, 34);
+    gfx_draw_shadow(s, r, 17, 10, gfx_rgba(0, 0, 0, 0x80));
+    gfx_fill_round_rect(s, r, 17, gfx_rgb(0x3A, 0x3A, 0x3A));
+    gfx_draw_round_rect(s, r, 17, 1, gfx_rgba(0x70, 0x70, 0x70, 0xA0));
+    gfx_fill_circle(s, (float)r.x + 18.0f, (float)r.y + 17.0f, 4.0f,
+                    ui.toast_error ? COLOR_DANGER : COLOR_GOOD);
+    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(r.x + 30, r.y, r.w - 40, r.h), ui.toast,
+                     GFX_ALIGN_LEFT, COLOR_TEXT);
+}
+
+/* If the keyboard-focused control is scrolled out of view, scroll to it.
+ * True if the scroll changed (draw again). */
+static bool scroll_to_focus(const struct layout *l)
+{
+    if (!controls.focus_visible || controls.focus_id < 0 || sheet_open())
+        return false;
+    for (int i = 0; i < controls.count; i++) {
+        const struct control *c = &controls.list[i];
+        if (c->id != controls.focus_id || c->value != controls.focus_value)
+            continue;
+        int32_t top = l->body.y + 8, bottom = l->body.y + l->body.h - 8;
+        if (c->full.y < top) {
+            ui.scroll -= top - c->full.y;
+            return true;
+        }
+        if (c->full.y + c->full.h > bottom && c->full.h < bottom - top) {
+            ui.scroll += c->full.y + c->full.h - bottom;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+static void draw_content(struct gfx_surface *s, const struct layout *l)
+{
+    for (int pass = 0; pass < 3; pass++) {
+        gfx_reset_clip(s);
+        gfx_fill_rect(s, l->panel, COLOR_CONTENT);
+        gfx_draw_text_fit(s, fonts.title, l->column_x, 20, current()->name, l->column_w,
+                          COLOR_TEXT);
+
+        /* The page, scrolled, clipped to the body. */
+        gfx_set_clip(s, l->body);
+        controls.count = 0;
+        controls.clip = l->body;
+        struct gfx_rect area = gfx_rect_make(l->column_x, l->body.y + 4 - ui.scroll,
+                                             l->column_w, 0);
+        ui.page_height = current()->draw(s, area) + 28;
+
+        /* Keep the scroll inside what there is (the page may have
+         * shrunk, or the window grown). */
+        int32_t max = ui.page_height - l->body.h;
+        if (max < 0)
+            max = 0;
+        int32_t clamped = ui.scroll < 0 ? 0 : ui.scroll > max ? max : ui.scroll;
+        if (clamped != ui.scroll) {
+            ui.scroll = clamped;
+            continue;
+        }
+        if (scroll_to_focus(l)) {
+            if (ui.scroll < 0)
+                ui.scroll = 0;
+            if (ui.scroll > max)
+                ui.scroll = max;
+            continue;
+        }
+        break;
+    }
+    /* A thin scroll bar when the page is taller than the panel. */
+    if (ui.page_height > l->body.h && l->body.h > 40) {
+        int32_t track = l->body.h - 16;
+        int32_t thumb = (int32_t)((int64_t)track * l->body.h / ui.page_height);
+        if (thumb < 24)
+            thumb = 24;
+        int32_t y = l->body.y + 8 + (int32_t)((int64_t)(track - thumb) * ui.scroll /
+                                                (ui.page_height - l->body.h));
+        gfx_fill_round_rect(s, gfx_rect_make(l->panel.x + l->panel.w - 8, y, 4, thumb), 2,
+                            gfx_rgba(0xFF, 0xFF, 0xFF, 0x40));
+    }
+    gfx_reset_clip(s);
+    /* A thin line under the title once the page scrolls under it. */
+    if (ui.scroll > 0)
+        gfx_draw_hline(s, l->panel.x, l->body.y - 1, l->panel.w, gfx_rgba(0, 0, 0, 0x70));
+    if (sheet_open()) {
+        controls.count = 0;
+        controls.clip = l->panel;
+        current()->draw_sheet(s, l->panel);
+    }
+    draw_toast(s, l);
+
+    /* The focused control may be gone (page changed, box closed). */
+    bool found = false;
+    for (int i = 0; i < controls.count; i++)
+        if (control_focused(controls.list[i].id, controls.list[i].value))
+            found = true;
+    if (!found)
+        controls.focus_id = -1;
+}
+
+static void flush(void)
+{
+    if (ui.dirty == 0 || !ui.visible || app.window == NULL)
+        return;
+    struct gfx_surface *s = wm_window_surface(app.window);
+    if (s == NULL)
+        return;
+    struct layout l;
+    layout_compute(s, &l);
+    gfx_reset_clip(s);
+    struct gfx_rect rects[2];
+    size_t count = 0;
+    if (ui.dirty & DIRTY_SIDEBAR) {
+        draw_sidebar(s, &l);
+        rects[count++] = l.sidebar;
+    }
+    if (ui.dirty & DIRTY_CONTENT) {
+        draw_content(s, &l);
+        rects[count++] = l.panel;
+    }
+    int err = ui.dirty == DIRTY_ALL ? wm_window_present(app.window, NULL, 0)
+                                    : wm_window_present(app.window, rects, count);
+    ui.dirty = 0;
+    if (err == -EPIPE)
+        ui.quit = true;
+}
+
+/* ---------------------------------------------------------- the keyboard -- */
+
+static int shown_index_of(int page)
+{
+    for (int i = 0; i < ui.shown_count; i++)
+        if (ui.shown[i] == page)
+            return i;
+    return -1;
+}
+
+static void sidebar_step(int delta)
+{
+    if (ui.shown_count == 0)
+        return;
+    int i = shown_index_of(ui.page);
+    i = i < 0 ? 0 : i + delta;
+    if (i < 0)
+        i = 0;
+    if (i >= ui.shown_count)
+        i = ui.shown_count - 1;
+    set_page(ui.shown[i]);
+}
+
+static void set_area(enum area area)
+{
+    ui.area = area;
+    if (area != AREA_CONTENT && !sheet_open())
+        controls.focus_id = -1;
+    ui.dirty = DIRTY_ALL;
+}
+
+/* Move the keyboard focus through the page's controls. False when it
+ * runs off either end (the caller moves on to the sidebar). */
+static bool focus_step(int delta)
+{
+    int start = -1;
+    for (int i = 0; i < controls.count; i++)
+        if (control_focused(controls.list[i].id, controls.list[i].value))
+            start = i;
+    for (int i = start + delta; i >= 0 && i < controls.count; i += delta) {
+        const struct control *c = &controls.list[i];
+        if (!c->enabled)
+            continue;
+        /* A group of choices is one stop for Tab (the selected one is
+         * reached with the arrows), as with radio buttons everywhere. */
+        if (c->kind == CONTROL_CHOICE && start >= 0 &&
+            controls.list[start].kind == CONTROL_CHOICE && controls.list[start].id == c->id)
+            continue;
+        control_focus(c->id, c->value);
+        return true;
+    }
+    if (start < 0 && delta < 0 && controls.count > 0) {
+        for (int i = controls.count - 1; i >= 0; i--)
+            if (controls.list[i].enabled) {
+                control_focus(controls.list[i].id, controls.list[i].value);
+                return true;
+            }
+    }
+    return false;
+}
+
+static const struct control *focused_control(void)
+{
+    for (int i = 0; i < controls.count; i++)
+        if (control_focused(controls.list[i].id, controls.list[i].value))
+            return &controls.list[i];
+    return NULL;
+}
+
+/* Left / Right on a choice: the neighbour in its group, chosen at once. */
+static bool choice_step(int delta)
+{
+    const struct control *c = focused_control();
+    if (c == NULL || c->kind != CONTROL_CHOICE)
+        return false;
+    int index = (int)(c - controls.list);
+    for (int i = index + delta; i >= 0 && i < controls.count; i += delta) {
+        const struct control *n = &controls.list[i];
+        if (n->id != c->id || n->kind != CONTROL_CHOICE)
+            break;
+        if (!n->enabled)
+            continue;
+        control_focus(n->id, n->value);
+        current()->activate(n->id, n->value);
+        app_redraw();
+        return true;
+    }
+    return true;                        /* at the end: nothing to do, but used */
+}
+
+static void search_changed(void)
+{
+    apply_search();
+}
+
+static bool search_key(const struct input_event *e)
+{
+    size_t length = strlen(ui.search);
+    switch (e->key) {
+    case KEY_BACKSPACE:
+        if (length > 0) {
+            ui.search[length - 1] = '\0';
+            search_changed();
+        }
+        return true;
+    case KEY_ESCAPE:
+        if (length > 0) {
+            ui.search[0] = '\0';
+            search_changed();
+        } else {
+            set_area(AREA_SIDEBAR);
+        }
+        return true;
+    case KEY_ENTER:
+    case KEY_KP_ENTER:
+    case KEY_DOWN:
+        set_area(AREA_SIDEBAR);
+        return true;
+    default:
+        break;
+    }
+    if (e->codepoint >= 0x20 && e->codepoint < 0x7F && !(e->modifiers & (MOD_CTRL | MOD_ALT))) {
+        if (length + 1 < sizeof ui.search) {
+            ui.search[length] = (char)e->codepoint;
+            ui.search[length + 1] = '\0';
+            search_changed();
+        }
+        return true;
+    }
+    return false;
+}
+
+static void tab(bool backwards)
+{
+    controls.focus_visible = true;
+    if (sheet_open()) {                 /* a box keeps Tab to itself */
+        if (!focus_step(backwards ? -1 : 1)) {
+            controls.focus_id = -1;
+            focus_step(backwards ? -1 : 1);
+        }
+        app_redraw();
+        return;
+    }
+    switch (ui.area) {
+    case AREA_SEARCH:
+        if (backwards) {
+            set_area(AREA_CONTENT);
+            controls.focus_id = -1;
+            if (!focus_step(-1))
+                set_area(AREA_SIDEBAR);
+        } else {
+            set_area(AREA_SIDEBAR);
+        }
+        break;
+    case AREA_SIDEBAR:
+        if (backwards) {
+            set_area(AREA_SEARCH);
+        } else {
+            set_area(AREA_CONTENT);
+            controls.focus_id = -1;
+            if (!focus_step(1))
+                set_area(AREA_SEARCH);
+        }
+        break;
+    case AREA_CONTENT:
+        if (!focus_step(backwards ? -1 : 1))
+            set_area(backwards ? AREA_SIDEBAR : AREA_SEARCH);
+        break;
+    }
+    ui.dirty = DIRTY_ALL;
+}
+
+static void on_key(const struct input_event *e)
+{
+    if (e->action == KEY_ACTION_RELEASE)
+        return;
+    bool ctrl = (e->modifiers & MOD_CTRL) != 0;
+    bool alt = (e->modifiers & MOD_ALT) != 0;
+    bool shift = (e->modifiers & MOD_SHIFT) != 0;
+
+    if ((ctrl && e->key == KEY_Q) || (alt && e->key == KEY_F4)) {
+        ui.quit = true;
+        return;
+    }
+    if (e->key == KEY_TAB && !ctrl && !alt) {
+        tab(shift);
+        return;
+    }
+    if (sheet_open()) {
+        if (current()->key != NULL && current()->key(e)) {
+            app_redraw();
+            return;
+        }
+        if (e->key == KEY_ESCAPE && current()->close_sheet != NULL) {
+            current()->close_sheet();
+            app_redraw();
+        } else if (e->key == KEY_LEFT || e->key == KEY_RIGHT) {
+            choice_step(e->key == KEY_LEFT ? -1 : 1);
+        } else if (e->key == KEY_SPACE || e->key == KEY_ENTER || e->key == KEY_KP_ENTER) {
+            const struct control *c = focused_control();
+            if (c != NULL && c->enabled && c->kind != CONTROL_FIELD) {
+                current()->activate(c->id, c->value);
+                app_redraw();
+            }
+        }
+        return;
+    }
+    if (ctrl && e->key == KEY_F) {
+        set_area(AREA_SEARCH);
+        return;
+    }
+    if (ui.area == AREA_SEARCH && search_key(e))
+        return;
+
+    if (ui.area == AREA_CONTENT) {
+        if (current()->key != NULL && current()->key(e)) {
+            app_redraw();
+            return;
+        }
+        const struct control *c = focused_control();
+        switch (e->key) {
+        case KEY_ESCAPE:
+            set_area(AREA_SIDEBAR);
+            return;
+        case KEY_LEFT:
+        case KEY_RIGHT:
+            if (choice_step(e->key == KEY_LEFT ? -1 : 1))
+                return;
+            break;
+        case KEY_SPACE:
+        case KEY_ENTER:
+        case KEY_KP_ENTER:
+            if (c != NULL && c->enabled && c->kind != CONTROL_FIELD) {
+                current()->activate(c->id, c->value);
+                app_redraw();
+            }
+            return;
+        case KEY_UP:
+        case KEY_DOWN:
+            ui.scroll += e->key == KEY_UP ? -40 : 40;
+            app_redraw();
+            return;
+        default:
+            break;
+        }
+    }
+
+    switch (e->key) {
+    case KEY_UP:
+        set_area(AREA_SIDEBAR);
+        sidebar_step(-1);
+        return;
+    case KEY_DOWN:
+        set_area(AREA_SIDEBAR);
+        sidebar_step(1);
+        return;
+    case KEY_HOME:
+        if (ui.shown_count > 0)
+            set_page(ui.shown[0]);
+        return;
+    case KEY_END:
+        if (ui.shown_count > 0)
+            set_page(ui.shown[ui.shown_count - 1]);
+        return;
+    case KEY_PAGE_UP:
+    case KEY_PAGE_DOWN:
+        ui.scroll += e->key == KEY_PAGE_UP ? -300 : 300;
+        app_redraw();
+        return;
+    case KEY_RIGHT:
+    case KEY_ENTER:
+    case KEY_KP_ENTER:
+        if (ui.area == AREA_SIDEBAR) {
+            controls.focus_visible = true;
+            set_area(AREA_CONTENT);
+            controls.focus_id = -1;
+            if (!focus_step(1))
+                set_area(AREA_SIDEBAR);
+        }
+        return;
+    case KEY_ESCAPE:
+        if (ui.search[0] != '\0') {
+            ui.search[0] = '\0';
+            search_changed();
+        } else if (wm_standalone()) {
+            ui.quit = true;             /* from the console, Esc leaves */
+        }
+        return;
+    default:
+        break;
+    }
+    /* Typing in the sidebar starts a search, as in macOS. */
+    if (ui.area == AREA_SIDEBAR && !ctrl && !alt && e->codepoint > 0x20 &&
+        e->codepoint < 0x7F) {
+        set_area(AREA_SEARCH);
+        search_key(e);
+    }
+}
+
+/* ------------------------------------------------------------ the mouse -- */
+
+static const struct control *control_at(int32_t x, int32_t y)
+{
+    for (int i = controls.count - 1; i >= 0; i--)
+        if (gfx_rect_contains(controls.list[i].rect, x, y))
+            return &controls.list[i];
+    return NULL;
+}
+
+static void on_pointer(const struct input_event *e)
+{
+    struct gfx_surface *s = wm_window_surface(app.window);
+    if (s == NULL)
+        return;
+    struct layout l;
+    layout_compute(s, &l);
+    bool pressed = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
+    bool released = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
+    bool sheet = sheet_open();
+
+    /* The sidebar. */
+    int hover_item = -1;
+    bool hover_search = false;
+    if (!sheet && gfx_rect_contains(l.sidebar, e->x, e->y)) {
+        hover_search = gfx_rect_contains(l.search, e->x, e->y);
+        for (int i = 0; i < ui.shown_count; i++) {
+            struct gfx_rect r = item_rect(i);
+            r.w = l.sidebar.w - 20;
+            if (gfx_rect_contains(r, e->x, e->y))
+                hover_item = i;
+        }
+    }
+    if (hover_item != ui.hover_item || hover_search != ui.hover_search) {
+        ui.hover_item = hover_item;
+        ui.hover_search = hover_search;
+        ui.dirty |= DIRTY_SIDEBAR;
+    }
+
+    /* The page's controls. */
+    const struct control *c = control_at(e->x, e->y);
+    int hid = c != NULL && c->enabled ? c->id : -1;
+    int hvalue = c != NULL ? c->value : 0;
+    if (hid != controls.hover_id || hvalue != controls.hover_value) {
+        controls.hover_id = hid;
+        controls.hover_value = hvalue;
+        app_redraw();
+    }
+
+    if (e->wheel != 0 && !sheet && gfx_rect_contains(l.panel, e->x, e->y)) {
+        ui.scroll -= e->wheel * 48;
+        app_redraw();
+    }
+
+    if (pressed) {
+        controls.focus_visible = false;
+        if (hover_search) {
+            set_area(AREA_SEARCH);
+        } else if (hover_item >= 0) {
+            set_area(AREA_SIDEBAR);
+            set_page(ui.shown[hover_item]);
+        } else if (c != NULL && c->enabled) {
+            controls.press_id = c->id;
+            controls.press_value = c->value;
+            if (ui.area != AREA_CONTENT)
+                set_area(AREA_CONTENT);
+            control_focus(c->id, c->value);     /* fields take the typing */
+            app_redraw();
+        } else if (gfx_rect_contains(l.panel, e->x, e->y)) {
+            if (ui.area != AREA_CONTENT)
+                set_area(AREA_CONTENT);
+            if (!sheet)
+                controls.focus_id = -1;
+            app_redraw();
+        }
+    }
+    if (released && controls.press_id >= 0) {
+        int id = controls.press_id, value = controls.press_value;
+        controls.press_id = -1;
+        /* A press counts only if it is released over the same control. */
+        if (c != NULL && c->enabled && c->id == id && c->value == value &&
+            c->kind != CONTROL_FIELD)
+            current()->activate(id, value);
+        app_redraw();
+    }
+}
+
+/* ----------------------------------------------------------- settings -- */
+
+static void load_own_settings(void)
+{
+    const char *key = settings_get_string(app.own, "view", "page", "appearance");
+    ui.page = 0;
+    for (int i = 0; i < PAGE_COUNT; i++)
+        if (strcmp(key, page_keys[i]) == 0)
+            ui.page = i;
+}
+
+static void save_own_settings(void)
+{
+    if (strcmp(settings_get_string(app.own, "view", "page", ""), page_keys[ui.page]) != 0)
+        settings_set_string(app.own, "view", "page", page_keys[ui.page]);
+    const struct gfx_surface *surface = wm_window_surface(app.window);
+    if (surface != NULL && !wm_standalone()) {
+        if (surface->width != settings_get_int(app.own, "window", "width", WINDOW_W_DEFAULT))
+            settings_set_int(app.own, "window", "width", surface->width);
+        if (surface->height != settings_get_int(app.own, "window", "height", WINDOW_H_DEFAULT))
+            settings_set_int(app.own, "window", "height", surface->height);
+    }
+    if (settings_dirty(app.own))
+        settings_save(app.own);
+}
+
+/* ---------------------------------------------------------------- main -- */
+
+static void usage(void)
+{
+    printf("usage: settings [PAGE]       open Settings (on a page: appearance, wallpaper,\n"
+           "                             display, keyboard, users, datetime, storage, about)\n"
+           "       settings --selftest   check its calculations\n");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
+        return selftest_run();
+    int wanted = -1;
+    if (argc == 2) {
+        for (int i = 0; i < PAGE_COUNT; i++)
+            if (strcmp(argv[1], page_keys[i]) == 0)
+                wanted = i;
+    }
+    if (argc > 2 || (argc == 2 && wanted < 0)) {
+        usage();
+        return 2;
+    }
+
+    fonts_init();
+    app.desktop = settings_open("desktop");     /* NULL: defaults, read-only */
+    app.own = settings_open("settings");
+    load_own_settings();
+    if (wanted >= 0)
+        ui.page = wanted;
+
+    int err = 0;
+    int32_t width = (int32_t)settings_get_int_in(app.own, "window", "width", WINDOW_W_DEFAULT,
+                                                 480, 4096);
+    int32_t height = (int32_t)settings_get_int_in(app.own, "window", "height",
+                                                  WINDOW_H_DEFAULT, 320, 4096);
+    app.window = wm_window_open(APP_TITLE, width, height, WM_FLAG_RESIZABLE, "settings", &err);
+    if (app.window == NULL && (width != WINDOW_W_DEFAULT || height != WINDOW_H_DEFAULT))
+        app.window = wm_window_open(APP_TITLE, WINDOW_W_DEFAULT, WINDOW_H_DEFAULT,
+                                    WM_FLAG_RESIZABLE, "settings", &err);
+    if (app.window == NULL) {
+        printf("settings: can't open a window: %s\n", error_name(err));
+        settings_close(app.desktop);
+        settings_close(app.own);
+        return 1;
+    }
+    wm_screen_size(&app.screen_w, &app.screen_h, &app.work_h);
+    apply_search();
+    current()->enter();
+
+    uint64_t next_tick = (uptime_ms() / 1000 + 1) * 1000;
+    uint64_t next_refresh = uptime_ms() + 2000;
+    int status = 0;
+    while (!ui.quit) {
+        uint64_t now = uptime_ms();
+        if (now >= next_tick) {
+            /* Once a second, on the second: the clock pages tick. */
+            if (current()->tick != NULL && current()->tick())
+                app_redraw();
+            next_tick = (now / 1000 + 1) * 1000;
+        }
+        if (now >= next_refresh) {
+            /* Someone else (the panel's menu, `config set`) may have
+             * changed the desktop's settings: show what is true now. */
+            if (settings_refresh(app.desktop))
+                app_redraw();
+            next_refresh = now + 2000;
+        }
+        if (ui.toast[0] != '\0' && now >= ui.toast_until) {
+            ui.toast[0] = '\0';
+            app_redraw();
+        }
+        if (shell_busy() && now >= shell_deadline())
+            shell_poll();
+        flush();
+
+        now = uptime_ms();
+        uint64_t wake = next_tick < next_refresh ? next_tick : next_refresh;
+        if (ui.toast[0] != '\0' && ui.toast_until < wake)
+            wake = ui.toast_until;
+        if (shell_busy() && shell_deadline() < wake)
+            wake = shell_deadline();
+        uint64_t timeout = wake > now ? wake - now : 1;
+        struct wm_event e;
+        int r;
+        int shell = shell_handle();
+        if (shell >= 0 && !wm_standalone()) {
+            uint32_t ready = 0;
+            r = wm_wait_event_or(&e, timeout, shell, &ready);
+        } else {
+            /* Standalone the terminal can't be waited on with the
+             * events: look at it often instead. */
+            r = wm_wait_event(&e, shell >= 0 && timeout > 100 ? 100 : timeout);
+            if (shell >= 0)
+                shell_poll();
+        }
+        if (r < 0) {
+            status = r;
+            break;
+        }
+        if (r == 2) {
+            shell_poll();
+            continue;
+        }
+        if (r == 0)
+            continue;
+        switch (e.type) {
+        case WM_EVENT_KEY:
+            on_key(&e.input);
+            break;
+        case WM_EVENT_POINTER:
+            on_pointer(&e.input);
+            break;
+        case WM_EVENT_RESIZE:
+            ui.dirty = DIRTY_ALL;
+            break;
+        case WM_EVENT_VISIBLE:
+            ui.visible = e.on;
+            if (e.on)
+                ui.dirty = DIRTY_ALL;
+            break;
+        case WM_EVENT_CLOSE:
+            ui.quit = true;
+            break;
+        case WM_EVENT_GONE:
+            status = -EPIPE;
+            ui.quit = true;
+            break;
+        case WM_EVENT_FOCUS:
+            break;
+        }
+    }
+    if (status != -EPIPE)
+        save_own_settings();
+    settings_close(app.desktop);
+    settings_close(app.own);
+    wm_window_close(app.window);
+    if (status == -EPIPE && wm_standalone())
+        printf("settings: the screen was taken back (Ctrl+Alt+Backspace)\n");
+    return 0;
+}

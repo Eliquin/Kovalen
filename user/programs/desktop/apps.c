@@ -39,6 +39,8 @@ const struct app apps[] = {
     { NULL, "Run...", "Start a program by typing its name", "run", NULL, false,
       run_dialog_open },
     { NULL, "About LearnOS", "Version, memory and screen", "info", NULL, false, about_open },
+    { "settings", "Settings", "Appearance, wallpaper, users, date and time, storage and more",
+      "settings", NULL, true, NULL },
 };
 const int app_count = (int)(sizeof apps / sizeof apps[0]);
 

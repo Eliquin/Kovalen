@@ -340,6 +340,33 @@ def terminal(path):
     finish(img, path)
 
 
+def settings(path):
+    """Settings: a steel gear with eight teeth and a round hole."""
+    img = canvas()
+    shape = Image.new("L", img.size, 0)
+    d = ImageDraw.Draw(shape)
+    cx = cy = s(24)
+    # The teeth: eight short trapezoids around the rim, then the body.
+    for k in range(8):
+        a = k * math.pi / 4
+        pts = []
+        for da, r in ((-0.20, 15.5), (-0.13, 21.5), (0.13, 21.5), (0.20, 15.5)):
+            pts.append((cx + s(r) * math.cos(a + da), cy + s(r) * math.sin(a + da)))
+        d.polygon(pts, fill=255)
+    d.ellipse([cx - s(16.5), cy - s(16.5), cx + s(16.5), cy + s(16.5)], fill=255)
+    d.ellipse([cx - s(6.5), cy - s(6.5), cx + s(6.5), cy + s(6.5)], fill=0)   # the hole
+    img.alpha_composite(masked(vertical_gradient(img.size, (196, 202, 212, 255),
+                                                 (104, 112, 126, 255)), shape))
+    d = ImageDraw.Draw(img)
+    # A darker groove around the hole and a light ring on the face give
+    # the metal some depth.
+    d.ellipse([cx - s(11), cy - s(11), cx + s(11), cy + s(11)], outline=(130, 137, 150, 255),
+              width=SS)
+    d.ellipse([cx - s(7.5), cy - s(7.5), cx + s(7.5), cy + s(7.5)], outline=(80, 86, 98, 255),
+              width=SS)
+    finish(img, path)
+
+
 def wallpaper(path, w=960, h=540):
     """Soft glowing shapes on a deep blue-violet gradient."""
     img = Image.new("RGB", (w, h))
@@ -372,6 +399,76 @@ def wallpaper(path, w=960, h=540):
     out.convert("RGB").save(path)       # Pillow writes a plain 24-bit BMP
 
 
+def gradient_image(w, h, stops):
+    """A top-to-bottom gradient through several (position, colour) stops."""
+    img = Image.new("RGB", (w, h))
+    px = img.load()
+    for y in range(h):
+        t = y / (h - 1)
+        for i in range(len(stops) - 1):
+            if stops[i][0] <= t <= stops[i + 1][0]:
+                (t0, c0), (t1, c1) = stops[i], stops[i + 1]
+                k = (t - t0) / (t1 - t0)
+                c = tuple(int(c0[j] + (c1[j] - c0[j]) * k) for j in range(3))
+                break
+        for x in range(w):
+            px[x, y] = c
+    return img.convert("RGBA")
+
+
+def wallpaper_dusk(path, w=800, h=450):
+    """Dusk: an evening sky over layers of hills, each a little paler."""
+    out = gradient_image(w, h, [(0.0, (22, 26, 58)), (0.45, (92, 58, 112)),
+                                (0.72, (232, 128, 98)), (1.0, (250, 196, 128))])
+    glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).ellipse([w * 0.62 - 110, h * 0.64 - 110, w * 0.62 + 110,
+                                  h * 0.64 + 110], fill=(255, 190, 130, 110))
+    out.alpha_composite(glow.filter(ImageFilter.GaussianBlur(50)))
+    sun = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    ImageDraw.Draw(sun).ellipse([w * 0.62 - 30, h * 0.64 - 30, w * 0.62 + 30, h * 0.64 + 30],
+                                fill=(255, 226, 170, 255))
+    out.alpha_composite(sun.filter(ImageFilter.GaussianBlur(1.5)))
+    hills = [(0.66, 34, 1.3, 0.4, (120, 70, 110)), (0.74, 28, 2.1, 1.7, (84, 50, 92)),
+             (0.83, 22, 1.7, 3.1, (52, 34, 70)), (0.92, 16, 2.6, 0.9, (30, 22, 46))]
+    for base, amp, freq, phase, colour in hills:
+        layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        pts = [(x, h * base - amp * math.sin(x / w * math.pi * freq + phase)
+                - amp * 0.4 * math.sin(x / w * math.pi * freq * 3.1 + phase * 2))
+               for x in range(0, w + 8, 8)]
+        ImageDraw.Draw(layer).polygon(pts + [(w, h), (0, h)], fill=colour + (255,))
+        out.alpha_composite(layer.filter(ImageFilter.GaussianBlur(1)))
+    out.convert("RGB").save(path)
+
+
+def wallpaper_aurora(path, w=800, h=450):
+    """Aurora: green and teal curtains of light across a night sky."""
+    out = gradient_image(w, h, [(0.0, (6, 12, 26)), (0.6, (10, 30, 48)), (1.0, (8, 20, 30))])
+    for colour, base, amp, phase, width in [((60, 230, 160, 170), 0.42, 50, 0.0, 46),
+                                            ((40, 190, 220, 130), 0.52, 40, 1.9, 34),
+                                            ((150, 110, 240, 90), 0.34, 36, 3.4, 26)]:
+        band = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        pts = [(x, h * base + amp * math.sin(x / w * math.pi * 2.2 + phase))
+               for x in range(-16, w + 24, 8)]
+        ImageDraw.Draw(band).line(pts, fill=colour, width=width, joint="curve")
+        out.alpha_composite(band.filter(ImageFilter.GaussianBlur(22)))
+    stars = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(stars)
+    seed = 12345
+    for _ in range(140):                    # a fixed pseudo-random sky
+        seed = (seed * 1103515245 + 12345) % (1 << 31)
+        x = seed % w
+        seed = (seed * 1103515245 + 12345) % (1 << 31)
+        y = seed % int(h * 0.75)
+        d.point((x, y), fill=(255, 255, 255, 60 + seed % 120))
+    out.alpha_composite(stars)
+    ground = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    pts = [(x, h * 0.9 - 14 * math.sin(x / w * math.pi * 3 + 1) - 6 * math.sin(x / 23.0))
+           for x in range(0, w + 8, 8)]
+    ImageDraw.Draw(ground).polygon(pts + [(w, h), (0, h)], fill=(4, 8, 14, 255))
+    out.alpha_composite(ground)
+    out.convert("RGB").save(path)
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -390,7 +487,10 @@ def main():
     task_manager(f"{out}/taskmgr.bmp")
     calculator(f"{out}/calc.bmp")
     terminal(f"{out}/terminal.bmp")
+    settings(f"{out}/settings.bmp")
     wallpaper(f"{out}/wallpaper.bmp")
+    wallpaper_dusk(f"{out}/dusk.bmp")
+    wallpaper_aurora(f"{out}/aurora.bmp")
     print("wrote", out)
 
 

@@ -1,0 +1,351 @@
+/*
+ * page_wallpaper.c - Wallpaper: the picture behind the desktop.
+ *
+ * Two settings of the desktop (res/defaults/desktop.conf):
+ *   wallpaper.file   a BMP file, or "" for none (a plain blue gradient)
+ *   wallpaper.fit    fill | fit | stretch
+ *
+ * The pictures offered are the BMP files in /res big enough to be a
+ * wallpaper (the icons there are 48x48: anything under 64 KB is skipped
+ * without even opening it), and those in your home folder and its
+ * Pictures folder - so a picture of your own shows up here once it is
+ * copied there. A wallpaper set some other way (`config set desktop
+ * wallpaper.file ...`) is added to the list too, so the list always
+ * shows what is chosen.
+ *
+ * THUMBNAILS
+ * Each picture is loaded once, when the page is first shown, and shrunk
+ * to at most 256 x 160 with its own shape kept. A big shrink in one step
+ * would skip most of the pixels (smooth scaling looks at 4 of them), so
+ * it is done in halves first. The tiles crop that thumbnail to their
+ * shape; the preview at the top places it the way the desktop will
+ * (wallpaper_geometry in model.c uses the desktop's own rules).
+ */
+#include "settingsapp.h"
+
+enum { ID_PICTURE = 1, ID_FIT };
+
+#define MAX_PICTURES 16
+#define THUMB_W      256
+#define THUMB_H      160
+#define MIN_FILE     (64 * 1024)
+#define TILE_W       148
+#define TILE_H       93
+
+struct picture {
+    char               path[FILE_PATH_MAX];     /* "" = none                */
+    char               label[48];
+    struct gfx_surface thumb;                   /* pixels NULL: no picture  */
+};
+
+static struct picture pictures[MAX_PICTURES];
+static int picture_count;
+static bool scanned;
+
+static const char *const fit_keys[] = { "fill", "fit", "stretch" };
+static const char *const fit_labels[] = { "Fill", "Fit", "Stretch" };
+static const char *const fit_notes[] = {
+    "Fill: covers the whole screen; the edges that don't fit are cut off.",
+    "Fit: shows all of the picture, with bands of colour beside it.",
+    "Stretch: pulled to the screen's shape, even if that distorts it.",
+};
+
+static const char *current_file(void)
+{
+    return settings_get_string(app.desktop, "wallpaper", "file", "/res/wallpaper.bmp");
+}
+
+static int current_fit(void)
+{
+    const char *fit = settings_get_string(app.desktop, "wallpaper", "fit", "fill");
+    for (int i = 0; i < 3; i++)
+        if (strcmp(fit, fit_keys[i]) == 0)
+            return i;
+    return 0;
+}
+
+/* "dusk.bmp" -> "Dusk"; LearnOS's own wallpaper gets its name. */
+static void label_of(const char *path, char *out, size_t size)
+{
+    if (strcmp(path, "/res/wallpaper.bmp") == 0) {
+        strlcpy(out, "LearnOS", size);
+        return;
+    }
+    const char *name = path;
+    for (const char *p = path; *p != '\0'; p++)
+        if (*p == '/')
+            name = p + 1;
+    strlcpy(out, name, size);
+    size_t n = strlen(out);
+    if (n > 4 && (strcmp(out + n - 4, ".bmp") == 0 || strcmp(out + n - 4, ".BMP") == 0))
+        out[n - 4] = '\0';
+    if (strncmp(path, "/res/", 5) == 0 && out[0] >= 'a' && out[0] <= 'z')
+        out[0] = (char)(out[0] - 'a' + 'A');
+}
+
+/* Shrink `image` to fit THUMB_W x THUMB_H, keeping its shape. */
+static bool make_thumbnail(struct gfx_surface *image, struct gfx_surface *out)
+{
+    int32_t w = image->width, h = image->height;
+    int32_t tw = THUMB_W, th = (int32_t)((int64_t)h * THUMB_W / w);
+    if (th > THUMB_H) {
+        th = THUMB_H;
+        tw = (int32_t)((int64_t)w * THUMB_H / h);
+    }
+    if (tw < 1)
+        tw = 1;
+    if (th < 1)
+        th = 1;
+    /* Halve while more than twice too big. */
+    struct gfx_surface current = *image;
+    bool owned = false;
+    while (current.width >= tw * 4 && current.height >= th * 4) {
+        struct gfx_surface half;
+        if (gfx_surface_alloc(&half, current.width / 2, current.height / 2) < 0)
+            break;
+        gfx_blit_scaled(&half, gfx_surface_rect(&half), &current, gfx_surface_rect(&current),
+                        GFX_SCALE_SMOOTH);
+        if (owned)
+            gfx_surface_free(&current);
+        current = half;
+        owned = true;
+    }
+    bool ok = gfx_surface_alloc(out, tw, th) == 0;
+    if (ok)
+        gfx_blit_scaled(out, gfx_surface_rect(out), &current, gfx_surface_rect(&current),
+                        GFX_SCALE_SMOOTH);
+    if (owned)
+        gfx_surface_free(&current);
+    return ok;
+}
+
+static bool known(const char *path)
+{
+    for (int i = 0; i < picture_count; i++)
+        if (strcmp(pictures[i].path, path) == 0)
+            return true;
+    return false;
+}
+
+static void add_picture(const char *path)
+{
+    if (picture_count >= MAX_PICTURES || known(path))
+        return;
+    struct gfx_surface image;
+    if (gfx_image_load(path, &image, NULL) < 0)
+        return;
+    struct picture *p = &pictures[picture_count];
+    if (image.width >= 160 && image.height >= 100 && make_thumbnail(&image, &p->thumb)) {
+        strlcpy(p->path, path, sizeof p->path);
+        label_of(path, p->label, sizeof p->label);
+        picture_count++;
+    }
+    gfx_surface_free(&image);
+}
+
+/* Every big-enough BMP in a folder. */
+static void scan_folder(const char *folder)
+{
+    int dir = file_open(folder, FILE_READ | FILE_DIRECTORY);
+    if (dir < 0)
+        return;
+    struct file_entry entry;
+    while (picture_count < MAX_PICTURES && dir_read(dir, &entry) == 1) {
+        size_t n = strlen(entry.name);
+        if (entry.type != FILE_TYPE_FILE || entry.size < MIN_FILE || n < 5 ||
+            (strcmp(entry.name + n - 4, ".bmp") != 0 && strcmp(entry.name + n - 4, ".BMP") != 0))
+            continue;
+        char path[FILE_PATH_MAX];
+        if (snprintf(path, sizeof path, "%s/%s", folder, entry.name) >= (int)sizeof path)
+            continue;
+        add_picture(path);
+    }
+    handle_close(dir);
+}
+
+static void scan(void)
+{
+    scanned = true;
+    picture_count = 1;                  /* [0] is "None" */
+    strlcpy(pictures[0].label, "None", sizeof pictures[0].label);
+    add_picture("/res/wallpaper.bmp");  /* LearnOS's own first */
+    scan_folder("/res");
+    struct account_entry me;
+    if (identity(&me) == 0) {
+        char home[FILE_PATH_MAX];
+        snprintf(home, sizeof home, "/home/%s", me.name);
+        scan_folder(home);
+        snprintf(home, sizeof home, "/home/%s/Pictures", me.name);
+        scan_folder(home);
+    }
+}
+
+static void enter(void)
+{
+    if (!scanned)
+        scan();
+    /* A wallpaper chosen elsewhere joins the list. */
+    const char *file = current_file();
+    if (file[0] != '\0')
+        add_picture(file);
+}
+
+static int selected_index(void)
+{
+    const char *file = current_file();
+    if (file[0] == '\0')
+        return 0;
+    for (int i = 1; i < picture_count; i++)
+        if (strcmp(pictures[i].path, file) == 0)
+            return i;
+    return -1;
+}
+
+/* What the desktop draws with no picture (desktop/main.c). */
+static void draw_plain(struct gfx_surface *s, struct gfx_rect r)
+{
+    gfx_fill_gradient(s, r, gfx_rgb(0x1B, 0x5A, 0x9C), gfx_rgb(0x0A, 0x24, 0x48), GFX_VERTICAL);
+}
+
+/* A picture's thumbnail placed into r the desktop's way. */
+static void draw_placed(struct gfx_surface *s, struct gfx_rect r, const struct picture *p,
+                        const char *fit)
+{
+    draw_plain(s, r);
+    if (p == NULL || p->thumb.pixels == NULL)
+        return;
+    struct gfx_rect src, dst;
+    wallpaper_geometry(p->thumb.width, p->thumb.height, r.w, r.h, fit, &src, &dst);
+    dst.x += r.x;
+    dst.y += r.y;
+    gfx_blit_scaled(s, dst, &p->thumb, src, GFX_SCALE_SMOOTH);
+}
+
+/* The preview: a little screen with the wallpaper as it will be, and the
+ * panel or taskbar of the chosen layout over it. */
+static void draw_screen(struct gfx_surface *s, struct gfx_rect r, const struct picture *p,
+                        const char *fit)
+{
+    gfx_fill_round_rect(s, gfx_rect_inset(r, 5), 8, gfx_rgb(0x15, 0x15, 0x15));
+    gfx_draw_round_rect(s, gfx_rect_inset(r, 5), 8, 1, gfx_rgba(0x80, 0x80, 0x80, 0x60));
+    struct gfx_rect saved = s->clip;
+    gfx_set_clip(s, gfx_rect_intersect(saved, r));
+    draw_placed(s, r, p, fit);
+    bool pantheon = strcmp(settings_get_string(app.desktop, "layout", "style", "pantheon"),
+                           "classic") != 0;
+    if (pantheon)
+        gfx_fill_rect(s, gfx_rect_make(r.x, r.y, r.w, 7), gfx_rgba(0x14, 0x14, 0x14, 0xE0));
+    else
+        gfx_fill_rect(s, gfx_rect_make(r.x, r.y + r.h - 9, r.w, 9),
+                      gfx_rgba(0x16, 0x26, 0x3A, 0xE0));
+    s->clip = saved;
+}
+
+static void draw_tile(struct gfx_surface *s, struct gfx_rect tile, int index, bool selected)
+{
+    const struct picture *p = &pictures[index];
+    struct gfx_rect img = gfx_rect_make(tile.x, tile.y, TILE_W, TILE_H);
+    bool hover = control_hovered(ID_PICTURE, index);
+    struct gfx_rect saved = s->clip;
+    gfx_set_clip(s, gfx_rect_intersect(saved, img));
+    draw_placed(s, img, index == 0 ? NULL : p, "fill");
+    s->clip = saved;
+    /* Round the corners off by painting the background over them. */
+    gfx_draw_round_rect(s, gfx_rect_inset(img, 3), 9, 3, COLOR_CONTENT);
+    if (selected) {
+        gfx_draw_round_rect(s, gfx_rect_inset(img, 3), 9, 2, COLOR_ACCENT);
+        draw_check_badge(s, (float)(img.x + img.w - 13), (float)(img.y + 13), 8.0f);
+    } else {
+        gfx_draw_round_rect(s, img, 6, 1,
+                            hover ? gfx_rgba(0xFF, 0xFF, 0xFF, 0x90)
+                                  : gfx_rgba(0xFF, 0xFF, 0xFF, 0x20));
+    }
+    if (index == 0)
+        gfx_draw_text_in(s, fonts.normal, img, "No picture", GFX_ALIGN_CENTER,
+                         gfx_rgba(0xFF, 0xFF, 0xFF, 0xC0));
+    gfx_draw_text_in(s, selected ? fonts.bold : fonts.normal,
+                     gfx_rect_make(tile.x, img.y + img.h + 6, TILE_W, 18), p->label,
+                     GFX_ALIGN_CENTER, selected ? COLOR_TEXT : COLOR_TEXT_2);
+    if (control_focused(ID_PICTURE, index) && controls.focus_visible)
+        draw_focus_ring(s, gfx_rect_inset(img, 2), 8);
+    control_add(gfx_rect_make(tile.x, tile.y, TILE_W, TILE_H + 26), ID_PICTURE, index,
+                CONTROL_CHOICE, true);
+}
+
+static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
+{
+    int32_t x = area.x, w = area.w, y = area.y;
+    int selected = selected_index();
+    int fit = current_fit();
+    const char *file = current_file();
+
+    /* The current choice: preview, name, and how it fits. */
+    int32_t screen_w = app.screen_w > 0 ? app.screen_w : 16;
+    int32_t screen_h = app.screen_h > 0 ? app.screen_h : 10;
+    int32_t pw = w >= 520 ? 216 : 150;
+    int32_t ph = (int32_t)((int64_t)pw * screen_h / screen_w);
+    struct gfx_rect card = gfx_rect_make(x, y, w, ph + 40);
+    draw_card(s, card);
+    struct gfx_rect screen = gfx_rect_make(x + 22, y + 20, pw, ph);
+    draw_screen(s, screen, selected > 0 ? &pictures[selected] : NULL, fit_keys[fit]);
+    int32_t tx = screen.x + screen.w + 26, tw = x + w - 18 - tx;
+    int32_t ty = y + 22;
+    gfx_draw_text_fit(s, fonts.medium, tx, ty,
+                      selected >= 0 ? pictures[selected].label : "A picture that can't be shown",
+                      tw, COLOR_TEXT);
+    ty += fonts.medium->line_height + 2;
+    gfx_draw_text_fit(s, fonts.small, tx, ty,
+                      file[0] != '\0' ? file : "The plain blue gradient", tw, COLOR_TEXT_3);
+    ty += fonts.small->line_height + 14;
+    if (selected != 0)
+        ui_segmented(s, tx + segmented_width(fit_labels, 3), ty + 15, ID_FIT, fit_labels, 3, fit,
+                     true);
+    y += card.h + 8;
+    if (selected != 0)
+        y = draw_note(s, x, y, w, fit_notes[fit]) + 16;
+    else
+        y += 16;
+
+    /* Every picture there is. */
+    y = draw_heading(s, x, y, w, "Pictures");
+    int32_t gap = 18;
+    int columns = (w + gap) / (TILE_W + gap);
+    if (columns < 1)
+        columns = 1;
+    for (int i = 0; i < picture_count; i++) {
+        int32_t tx2 = x + (i % columns) * (TILE_W + gap);
+        int32_t ty2 = y + (i / columns) * (TILE_H + 26 + gap);
+        draw_tile(s, gfx_rect_make(tx2, ty2, TILE_W, TILE_H + 26), i, i == selected);
+    }
+    y += ((picture_count + columns - 1) / columns) * (TILE_H + 26 + gap);
+    y = draw_note(s, x, y, w,
+                  "Copy a BMP picture into your home folder (or its Pictures folder) to see "
+                  "it here. The desktop shows a new wallpaper within two seconds.");
+    return y - area.y;
+}
+
+static void activate(int id, int value)
+{
+    if (id == ID_PICTURE && value >= 0 && value < picture_count) {
+        if (value == selected_index())
+            return;
+        settings_set_string(app.desktop, "wallpaper", "file", pictures[value].path);
+        app_save_desktop();
+    } else if (id == ID_FIT && value >= 0 && value < 3) {
+        if (value == current_fit())
+            return;
+        settings_set_string(app.desktop, "wallpaper", "fit", fit_keys[value]);
+        app_save_desktop();
+    }
+    app_redraw();
+}
+
+const struct page page_wallpaper = {
+    .name = "Wallpaper",
+    .keywords = "Desktop picture|Background|Fill|Fit|Stretch|Pictures",
+    .icon = ICON_WALLPAPER,
+    .group_end = false,
+    .enter = enter,
+    .draw = draw,
+    .activate = activate,
+};
