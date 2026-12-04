@@ -17,6 +17,10 @@
 #                           is what Windows and Linux expect.
 #   build/test-scratch.img  48 MiB, marked "LEARNOS-SCRATCH-DISK" in sector
 #                           0: the AHCI tests may overwrite it.
+# And a disk shaped like a Windows laptop's (tests/make-test-disk.sh), as
+# an NVMe SSD and again as a USB disk:
+#   build/test-windows-disk.img  GPT with FAT32, NTFS and exFAT partitions
+#                           full of files the kernel must read back exactly.
 # Without mkfs.fat/mcopy (package dosfstools, mtools) the first disk is
 # left out and those checks are skipped.
 #
@@ -98,6 +102,39 @@ printf 'LEARNOS-SCRATCH-DISK' | dd of="${SCRATCH_DISK}" conv=notrunc status=none
 DISK_ARGS+=(-drive "file=${SCRATCH_DISK},if=none,id=scratch,format=raw"
             -device ide-hd,drive=scratch,bus=ahci.1,serial=SCRATCH)
 
+# A laptop-like NVMe SSD with Windows' file systems (NTFS, exFAT), made by
+# tests/make-test-disk.sh; the kernel must read every file on it back. Made
+# once (it needs FUSE), and attached read-only: the kernel must not write.
+WINDOWS_DISK="build/test-windows-disk.img"
+if [ ! -s "${WINDOWS_DISK}" ] && command -v mkntfs >/dev/null 2>&1 && \
+        command -v ntfs-3g >/dev/null 2>&1 && command -v mkfs.exfat >/dev/null 2>&1; then
+    tests/make-test-disk.sh "${WINDOWS_DISK}.new" >/dev/null 2>&1 && \
+        mv "${WINDOWS_DISK}.new" "${WINDOWS_DISK}" || rm -f "${WINDOWS_DISK}.new"
+fi
+if [ -s "${WINDOWS_DISK}" ]; then
+    # Twice: as an NVMe SSD and as a USB disk (an external drive).
+    DISK_ARGS+=(-drive "file=${WINDOWS_DISK},if=none,id=windisk,format=raw,readonly=on"
+                -device nvme,drive=windisk,serial=WINDISK
+                -drive "file=${WINDOWS_DISK},if=none,id=usbdisk,format=raw,readonly=on"
+                -device qemu-xhci,id=xhci -device usb-storage,drive=usbdisk,bus=xhci.0)
+fi
+# A USB stick the kernel writes to (the test boot has "usbdisk=rw"): FAT32
+# without a partition table, like many sticks. Checked by the host after.
+USB_FAT="build/test-usb-fat.img"
+HAVE_USB_FAT=0
+if [ -n "${MKFS}" ] && command -v mtype >/dev/null 2>&1; then
+    rm -f "${USB_FAT}"
+    truncate -s 48M "${USB_FAT}"
+    "${MKFS}" -F 32 -n USBRW "${USB_FAT}" >/dev/null
+    [ -s "${WINDOWS_DISK}" ] || DISK_ARGS+=(-device qemu-xhci,id=xhci)
+    DISK_ARGS+=(-drive "file=${USB_FAT},if=none,id=usbfat,format=raw"
+                -device usb-storage,drive=usbfat,bus=xhci.0)
+    HAVE_USB_FAT=1
+fi
+if [ ! -s "${WINDOWS_DISK}" ]; then
+    echo "note: no NTFS/exFAT test disk (needs mkntfs, ntfs-3g, mkfs.exfat); skipping it" >&2
+fi
+
 timeout "${TIMEOUT_SECONDS}" qemu-system-x86_64 \
     -M pc -m 256M "${ACCEL[@]}" "${EXTRA_QEMU_ARGS[@]}" \
     -cdrom "${ISO}" -boot d "${DISK_ARGS[@]}" \
@@ -126,6 +163,23 @@ if [ "${STATUS}" = 33 ] && [ "${HAVE_HOST_DISK}" = 1 ]; then
     fi
     echo "==> host check: fsck.fat finds the volume clean; the kernel's file reads back"
     rm -f "${HOST_DISK}.part"
+fi
+
+# The host's verdict on the USB stick the kernel wrote to.
+if [ "${STATUS}" = 33 ] && [ "${HAVE_USB_FAT}" = 1 ]; then
+    if [ -n "${FSCK}" ] && ! "${FSCK}" -n "${USB_FAT}" >build/test-fsck.log 2>&1; then
+        cat build/test-fsck.log
+        echo "==> THE HOST'S fsck.fat FOUND ERRORS on the USB stick the kernel wrote to" >&2
+        exit 1
+    fi
+    if ! MTOOLS_SKIP_CHECK=1 mtype -i "${USB_FAT}" "::/From LearnOS/usb.bin" 2>/dev/null |
+            cmp -s - <(python3 -c "
+import sys
+sys.stdout.buffer.write(bytes((i * 7 + i // 251) & 255 for i in range(300000)))"); then
+        echo "==> the file the kernel wrote to the USB stick is missing or wrong" >&2
+        exit 1
+    fi
+    echo "==> host check: the USB stick is clean and the kernel's 300 KB file reads back"
 fi
 
 case "${STATUS}" in

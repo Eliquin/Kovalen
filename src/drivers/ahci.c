@@ -496,19 +496,6 @@ static void free_port(struct ahci_port *p)
 }
 
 /* One detail line per partition found on a new disk, for the boot log. */
-static void log_partitions(struct block_device *disk)
-{
-    struct block_device *devices[32];
-    size_t count = block_list(devices, 32);
-    for (size_t i = 0; i < count; i++) {
-        struct block_device *d = devices[i];
-        if (d->parent == disk)
-            klog_detail("Partition %d: %s, %s, %lu MiB", d->partition_number, d->name,
-                        d->partition_type[0] ? d->partition_type : "unknown type",
-                        d->sectors / 2048);
-    }
-}
-
 static void setup_port(struct ahci_controller *h, int index)
 {
     volatile uint8_t *regs = h->abar + 0x100 + index * 0x80;
@@ -610,7 +597,7 @@ static void setup_port(struct ahci_controller *h, int index)
                 sectors / 2048);
     int partitions = block_scan_partitions(&p->device);
     if (partitions > 0)
-        log_partitions(&p->device);
+        block_log_partitions(&p->device);
 }
 
 /* Firmware may still "own" the controller (for its own disk access); ask

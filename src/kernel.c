@@ -53,6 +53,7 @@
 #include "drivers/screen.h"
 #include "drivers/timer.h"
 #include "drivers/usb/xhci.h"
+#include "drivers/nvme.h"
 #include "drivers/keyboard.h"
 #include "drivers/mouse.h"
 #include "drivers/ps2.h"
@@ -581,8 +582,10 @@ __attribute__((noreturn)) static void kmain_phase2(void)
 
     STEP(78, "Starting the disk controllers");
     block_init();
-    if (ahci_init() == 0)
-        klog_info("No SATA (AHCI) disk controller: only the RAM file systems are available");
+    size_t sata = ahci_init();
+    size_t nvme = nvme_init();
+    if (sata == 0 && nvme == 0)
+        klog_info("No SATA (AHCI) or NVMe disk: only the RAM file systems are available");
 
     /* Files: /, /bin and /tmp, then the FAT32 volumes on the disks. */
     STEP(88, "Setting up the file system");

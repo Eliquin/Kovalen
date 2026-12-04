@@ -79,6 +79,17 @@ make_disks() {
         printf '\x55\xaa' | dd of="$OUT/disk-badmbr.img" bs=1 seek=510 conv=notrunc status=none
     fi
 }
+# A disk like a Windows laptop's (NTFS, exFAT, FAT32 partitions), if the
+# host has the tools to make one (tests/make-test-disk.sh); else a blank one.
+WINDISK="build/test-windows-disk.img"
+make_windows_disk() {
+    if [ ! -s "$WINDISK" ] && command -v mkntfs >/dev/null && command -v mkfs.exfat >/dev/null; then
+        tests/make-test-disk.sh "$WINDISK.new" >/dev/null 2>&1 && mv "$WINDISK.new" "$WINDISK"
+    fi
+    [ -s "$WINDISK" ] || { WINDISK="$OUT/disk-empty.img"; HAVE_WINDISK=0; }
+}
+HAVE_WINDISK=1
+
 disk() {  # disk FILE -> the QEMU arguments for a SATA disk
     echo "-device ahci,id=ahci -drive id=d0,if=none,format=raw,file=$1 -device ide-hd,drive=d0,bus=ahci.0"
 }
@@ -113,6 +124,10 @@ CASES=(
 "no-pit-1cpu-uefi   |$ISO          |desktop                   |-m 256M -M q35,pit=off,hpet=off -drive if=pflash,format=raw,readonly=on,file=$OVMF"
 "laptop-like-uefi   |$ISO          |desktop                   |-m 1G -M q35,pit=off,hpet=off,i8042=off -smp 4 -cpu max -device qemu-xhci -device usb-kbd -device usb-mouse -drive if=pflash,format=raw,readonly=on,file=$OVMF"
 "usb-only-uefi      |$ISO          |desktop                   |-m 512M -M q35,i8042=off -smp 2 -drive if=pflash,format=raw,readonly=on,file=$OVMF -device qemu-xhci -device usb-kbd -device usb-mouse"
+"laptop-disks-uefi  |$ISO          |desktop                   |-m 1G -M q35,pit=off,hpet=off,i8042=off -smp 4 -cpu max -drive if=pflash,format=raw,readonly=on,file=$OVMF -device qemu-xhci -device usb-kbd -device usb-mouse -drive id=nv,if=none,format=raw,snapshot=on,file=WINDISK -device nvme,serial=SSD,drive=nv -drive id=us,if=none,format=raw,snapshot=on,file=WINDISK -device usb-storage,drive=us"
+"usb-disk-bios      |$ISO          |desktop                   |-m 512M -M q35 -device qemu-xhci -drive id=us,if=none,format=raw,snapshot=on,file=WINDISK -device usb-storage,drive=us"
+"nvme-garbage       |$ISO          |desktop                   |-m 256M -M q35 -drive id=nv,if=none,format=raw,snapshot=on,file=$OUT/disk-garbage.img -device nvme,serial=G,drive=nv"
+"usb-disk-garbage   |$ISO          |desktop                   |-m 256M -M q35 -device qemu-xhci -drive id=us,if=none,format=raw,snapshot=on,file=$OUT/disk-garbage.img -device usb-storage,drive=us"
 "usb-only-bios      |$ISO          |desktop                   |-m 512M -M q35,i8042=off -device qemu-xhci -device usb-kbd,usb_version=1 -device usb-mouse,usb_version=1"
 "usb-nec-and-ps2    |$ISO          |desktop                   |-m 512M -device nec-usb-xhci -device usb-kbd -device usb-tablet"
 "disk-empty         |$ISO          |desktop                   |-m 256M DISK:disk-empty.img"
@@ -134,6 +149,7 @@ run_case() {
         local file="${args##*DISK:}"
         args="${args%%DISK:*}$(disk "$OUT/$file")"
     fi
+    args="${args//WINDISK/$WINDISK}"
     local log="$OUT/$name.log"
     rm -f "$log"
     # shellcheck disable=SC2086  # $args is a list of arguments on purpose
@@ -189,6 +205,18 @@ run_case() {
             verdict="FAIL: the USB keyboard was not found"
         elif [[ "$args" == *usb-mouse* ]] && ! grep -q "USB mouse" "$log"; then
             verdict="FAIL: the USB mouse was not found"
+        elif [[ "$args" == *usb-storage* ]] && ! grep -q "USB disk: " "$log"; then
+            verdict="FAIL: the USB disk was not found"
+        fi
+        # The Windows-like disk: every partition mounted, wherever it is.
+        if [ "$verdict" = PASS ] && [ "$HAVE_WINDISK" = 1 ] && [[ "$args" == *"$WINDISK"* ]]; then
+            for dev in $([[ "$args" == *nvme* ]] && echo nvme0) \
+                       $([[ "$args" == *usb-storage* ]] && echo usb0); do
+                for fs in 'p1: FAT32' 'p2: NTFS' 'p3: exFAT'; do
+                    grep -q "$dev$fs .* mounted at" "$log" ||
+                        verdict="FAIL: $dev$fs was not mounted"
+                done
+            done
         fi
     fi
 
@@ -203,6 +231,7 @@ run_case() {
 
 # --- main -------------------------------------------------------------------
 make_disks
+make_windows_disk
 SELECTED=()
 if [ $# -gt 0 ]; then
     for want in "$@"; do

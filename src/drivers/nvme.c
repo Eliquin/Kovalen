@@ -1,0 +1,490 @@
+/*
+ * nvme.c - NVMe SSDs (the "M.2" disks of modern laptops). See nvme.h.
+ *
+ * NVMe IN ONE MINUTE (NVM Express base specification 1.4)
+ * Like xHCI, NVMe talks through queues in RAM. A "submission queue" holds
+ * 64-byte commands we write; the matching "completion queue" holds
+ * 16-byte answers the SSD writes. A doorbell register tells the SSD "I
+ * added commands up to here" (submission tail) or "I have read answers up
+ * to here" (completion head). Each answer carries a "phase" bit that the
+ * SSD flips on every lap around the queue - so we know a new answer when
+ * we see one, without reading any register.
+ *
+ * Queue 0 is the ADMIN queue: "identify yourself", "create an I/O queue".
+ * We create one I/O queue pair (1) for reads and writes. Data is passed by
+ * physical address ("PRP" entries): PRP1 is the first page, PRP2 the second
+ * page or, for longer transfers, a page listing all the others.
+ *
+ * Disks are made up of NAMESPACES; a laptop SSD has one (number 1). Its
+ * sectors ("logical blocks") are 512 or 4096 bytes. The block layer counts
+ * in 512-byte sectors; with 4096-byte blocks we read whole blocks into the
+ * bounce buffer and copy out what was asked.
+ *
+ * POLLING: we watch the completion queue instead of using interrupts (the
+ * SSD's interrupts are MSI-X, which LearnOS doesn't set up). A command
+ * takes from tens of microseconds to a few milliseconds.
+ *
+ * SAFETY: NVMe disks are READ-ONLY unless the boot command line says
+ * "nvme=rw". The SSD of a laptop holds its real operating system: LearnOS
+ * should look, not touch.
+ */
+#include <stdint.h>
+#include <stdbool.h>
+#include "drivers/nvme.h"
+#include "drivers/pci.h"
+#include "drivers/timer.h"
+#include "block/block.h"
+#include "boot/boot_info.h"
+#include "mm/pmm.h"
+#include "mm/vmm.h"
+#include "mm/memory.h"
+#include "mm/kheap.h"
+#include "sync/mutex.h"
+#include "sched/thread.h"
+#include "arch/x86_64/cpu.h"
+#include "lib/klog.h"
+#include "lib/kprintf.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+
+/* Controller registers. */
+#define REG_CAP     0x00
+#define REG_VS      0x08
+#define REG_CC      0x14
+#define REG_CSTS    0x1C
+#define REG_AQA     0x24
+#define REG_ASQ     0x28
+#define REG_ACQ     0x30
+
+#define CC_ENABLE   (1u << 0)
+#define CC_QUEUE_ENTRY_SIZES (6u << 16 | 4u << 20)  /* 64-byte commands, 16-byte answers */
+#define CSTS_READY  (1u << 0)
+#define CSTS_FATAL  (1u << 1)
+
+/* Commands. */
+#define ADMIN_CREATE_SQ   0x01
+#define ADMIN_CREATE_CQ   0x05
+#define ADMIN_IDENTIFY    0x06
+#define IO_FLUSH          0x00
+#define IO_WRITE          0x01
+#define IO_READ           0x02
+
+#define QUEUE_ENTRIES     64
+#define BOUNCE_PAGES      32                /* 128 KiB per command at most */
+#define BOUNCE_BYTES      (BOUNCE_PAGES * PAGE_SIZE)
+
+struct command {
+    uint8_t  opcode, flags;
+    uint16_t id;
+    uint32_t nsid;
+    uint64_t reserved;
+    uint64_t metadata;
+    uint64_t prp1, prp2;
+    uint32_t cdw10, cdw11, cdw12, cdw13, cdw14, cdw15;
+};
+_Static_assert(sizeof(struct command) == 64, "NVMe commands are 64 bytes");
+
+struct completion {
+    uint32_t result, reserved;
+    uint16_t sq_head, sq_id;
+    uint16_t id;
+    uint16_t status;                        /* bit 0: phase; bits 1-15: status */
+};
+
+struct queue {
+    volatile struct command    *sq;
+    volatile struct completion *cq;
+    phys_addr_t sq_phys, cq_phys;
+    uint16_t tail, head, id;
+    uint8_t  phase;
+    volatile uint32_t *sq_doorbell, *cq_doorbell;
+};
+
+struct nvme {
+    const struct pci_device *pci;
+    volatile uint8_t *regs;
+    uint64_t regs_size;
+    uint32_t timeout_ms;
+    struct queue admin, io;
+    struct mutex lock;                      /* one command at a time */
+    uint8_t    *bounce;                     /* BOUNCE_BYTES, physically contiguous */
+    phys_addr_t bounce_phys;
+    uint64_t   *prp_list;                   /* one page */
+    phys_addr_t prp_list_phys;
+    uint32_t block_shift;                   /* 9 (512) or 12 (4096) */
+    uint32_t max_blocks;                    /* per command */
+    struct block_device device;
+};
+
+static size_t disk_count;
+
+static inline uint32_t rd32(struct nvme *n, uint32_t offset)
+{
+    return *(volatile uint32_t *)(n->regs + offset);
+}
+
+static inline uint64_t rd64(struct nvme *n, uint32_t offset)
+{
+    return rd32(n, offset) | (uint64_t)rd32(n, offset + 4) << 32;
+}
+
+static inline void wr32(struct nvme *n, uint32_t offset, uint32_t value)
+{
+    *(volatile uint32_t *)(n->regs + offset) = value;
+}
+
+static inline void wr64(struct nvme *n, uint32_t offset, uint64_t value)
+{
+    wr32(n, offset, (uint32_t)value);
+    wr32(n, offset + 4, (uint32_t)(value >> 32));
+}
+
+static bool wait_ready(struct nvme *n, bool ready)
+{
+    uint64_t deadline = timer_deadline_ms(n->timeout_ms);
+    for (;;) {
+        uint32_t csts = rd32(n, REG_CSTS);
+        if (csts == 0xFFFFFFFFu)
+            return false;                   /* the device is gone */
+        if (((csts & CSTS_READY) != 0) == ready)
+            return true;
+        if (timer_ticks() >= deadline)
+            return false;
+        thread_sleep_ms(1);
+    }
+}
+
+static bool queue_init(struct nvme *n, struct queue *q, uint16_t id)
+{
+    q->sq_phys = pmm_alloc_page_zeroed();
+    q->cq_phys = pmm_alloc_page_zeroed();
+    if (q->sq_phys == 0 || q->cq_phys == 0)
+        return false;
+    q->sq = phys_to_virt(q->sq_phys);
+    q->cq = phys_to_virt(q->cq_phys);
+    q->tail = q->head = 0;
+    q->phase = 1;
+    q->id = id;
+    uint32_t stride = 4u << ((rd64(n, REG_CAP) >> 32) & 0xF);
+    q->sq_doorbell = (volatile uint32_t *)(n->regs + 0x1000 + (2 * id) * stride);
+    q->cq_doorbell = (volatile uint32_t *)(n->regs + 0x1000 + (2 * id + 1) * stride);
+    return true;
+}
+
+/* Submit one command and wait for its answer. Returns the status (0 =
+ * success), or -1 if no answer came in time. Lock held (or setup). */
+static int submit(struct nvme *n, struct queue *q, struct command *c, uint32_t *result)
+{
+    static uint16_t next_id;
+    c->id = ++next_id;
+    volatile struct command *slot = &q->sq[q->tail];
+    memcpy((void *)slot, c, sizeof *c);
+    q->tail = (uint16_t)((q->tail + 1) % QUEUE_ENTRIES);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    *q->sq_doorbell = q->tail;
+
+    uint64_t deadline = timer_deadline_ms(n->timeout_ms);
+    uint32_t spins = 0;
+    for (;;) {
+        volatile struct completion *e = &q->cq[q->head];
+        uint16_t status = e->status;
+        if ((status & 1) == q->phase) {
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            uint16_t id = e->id;
+            if (result != NULL)
+                *result = e->result;
+            if (++q->head == QUEUE_ENTRIES) {
+                q->head = 0;
+                q->phase ^= 1;
+            }
+            *q->cq_doorbell = q->head;
+            if (id != c->id)
+                continue;                   /* a stale answer (after a timeout) */
+            return status >> 1;
+        }
+        if (timer_ticks() >= deadline)
+            return -1;
+        /* Most commands finish within microseconds: spin a little first. */
+        if (++spins < 2000)
+            cpu_relax();
+        else
+            thread_sleep_ms(1);
+    }
+}
+
+/* Point the command at `bytes` of the bounce buffer (PRP1, PRP2/list). */
+static void set_data(struct nvme *n, struct command *c, size_t bytes)
+{
+    size_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    c->prp1 = n->bounce_phys;
+    if (pages <= 1)
+        c->prp2 = 0;
+    else if (pages == 2)
+        c->prp2 = n->bounce_phys + PAGE_SIZE;
+    else {
+        for (size_t i = 1; i < pages; i++)
+            n->prp_list[i - 1] = n->bounce_phys + i * PAGE_SIZE;
+        c->prp2 = n->prp_list_phys;
+    }
+}
+
+static int admin_identify(struct nvme *n, uint32_t cns, uint32_t nsid)
+{
+    struct command c;
+    memset(&c, 0, sizeof c);
+    c.opcode = ADMIN_IDENTIFY;
+    c.nsid = nsid;
+    c.cdw10 = cns;
+    set_data(n, &c, PAGE_SIZE);
+    return submit(n, &n->admin, &c, NULL);
+}
+
+/* Read or write whole device blocks through the bounce buffer. */
+static int io_blocks(struct nvme *n, bool write, uint64_t block, uint32_t count)
+{
+    struct command c;
+    memset(&c, 0, sizeof c);
+    c.opcode = write ? IO_WRITE : IO_READ;
+    c.nsid = 1;
+    c.cdw10 = (uint32_t)block;
+    c.cdw11 = (uint32_t)(block >> 32);
+    c.cdw12 = count - 1;
+    set_data(n, &c, (size_t)count << n->block_shift);
+    int status = submit(n, &n->io, &c, NULL);
+    if (status != 0) {
+        klog_warn("%s: %s at block %lu failed (%s 0x%x)", n->device.name,
+                  write ? "write" : "read", block,
+                  status < 0 ? "no answer" : "status", status < 0 ? 0 : status);
+        return -EIO;
+    }
+    return 0;
+}
+
+/* The block layer's 512-byte sectors -> device blocks. */
+static int nvme_transfer(struct block_device *dev, uint64_t lba, size_t count,
+                         void *read_buffer, const void *write_buffer)
+{
+    struct nvme *n = dev->driver_data;
+    bool write = write_buffer != NULL;
+    uint32_t per_block = 1u << (n->block_shift - 9);        /* sectors per block */
+    mutex_lock(&n->lock);
+    int err = 0;
+    while (count > 0 && err == 0) {
+        uint64_t block = lba / per_block;
+        uint32_t skip = (uint32_t)(lba % per_block);         /* sectors */
+        uint64_t blocks = (skip + count + per_block - 1) / per_block;
+        if (blocks > n->max_blocks)
+            blocks = n->max_blocks;
+        size_t sectors = (size_t)blocks * per_block - skip;
+        if (sectors > count)
+            sectors = count;
+        size_t bytes = sectors * SECTOR_SIZE;
+        if (write) {
+            /* Partial blocks: read them first (read-modify-write). */
+            if (skip != 0 || (skip + sectors) % per_block != 0)
+                err = io_blocks(n, false, block, (uint32_t)blocks);
+            if (err == 0) {
+                memcpy(n->bounce + skip * SECTOR_SIZE, write_buffer, bytes);
+                err = io_blocks(n, true, block, (uint32_t)blocks);
+            }
+            write_buffer = (const uint8_t *)write_buffer + bytes;
+        } else {
+            err = io_blocks(n, false, block, (uint32_t)blocks);
+            if (err == 0)
+                memcpy(read_buffer, n->bounce + skip * SECTOR_SIZE, bytes);
+            read_buffer = (uint8_t *)read_buffer + bytes;
+        }
+        lba += sectors;
+        count -= sectors;
+    }
+    mutex_unlock(&n->lock);
+    return err;
+}
+
+static int nvme_read(struct block_device *dev, uint64_t lba, size_t count, void *buffer)
+{
+    return nvme_transfer(dev, lba, count, buffer, NULL);
+}
+
+static int nvme_write(struct block_device *dev, uint64_t lba, size_t count, const void *buffer)
+{
+    return nvme_transfer(dev, lba, count, NULL, buffer);
+}
+
+static int nvme_flush(struct block_device *dev)
+{
+    struct nvme *n = dev->driver_data;
+    struct command c;
+    memset(&c, 0, sizeof c);
+    c.opcode = IO_FLUSH;
+    c.nsid = 1;
+    mutex_lock(&n->lock);
+    int status = submit(n, &n->io, &c, NULL);
+    mutex_unlock(&n->lock);
+    return status == 0 ? 0 : -EIO;
+}
+
+static const struct block_ops nvme_ops = {
+    .read = nvme_read,
+    .write = nvme_write,
+    .flush = nvme_flush,
+};
+
+/* Identify strings: ASCII padded with spaces. */
+static void copy_trimmed(char *out, size_t size, const uint8_t *in, size_t length)
+{
+    size_t end = length;
+    while (end > 0 && (in[end - 1] == ' ' || in[end - 1] == 0))
+        end--;
+    size_t i = 0;
+    for (; i < end && i + 1 < size; i++)
+        out[i] = in[i] >= 0x20 && in[i] < 0x7F ? (char)in[i] : '?';
+    out[i] = '\0';
+}
+
+/* "512 GB"-style sizes for the log: GiB, or MiB below 1 GiB. */
+static void format_size(uint64_t bytes, char *out, size_t size)
+{
+    if (bytes >= (1ull << 30))
+        ksnprintf(out, size, "%lu GiB", bytes >> 30);
+    else
+        ksnprintf(out, size, "%lu MiB", bytes >> 20);
+}
+
+static bool setup(const struct pci_device *pci)
+{
+    const struct pci_bar *bar = &pci->bars[0];
+    if (bar->is_io || bar->address == 0 || bar->size < 0x2000)
+        return false;
+    struct nvme *n = kzalloc(sizeof *n);
+    if (n == NULL)
+        return false;
+    n->pci = pci;
+    n->regs_size = bar->size;
+    n->regs = vmm_map_physical(bar->address, bar->size, VMM_WRITE | VMM_UNCACHED);
+    if (n->regs == NULL)
+        goto fail;
+    pci_enable(pci, true);
+    mutex_init(&n->lock, "nvme");
+
+    uint64_t cap = rd64(n, REG_CAP);
+    n->timeout_ms = (uint32_t)((cap >> 24) & 0xFF) * 500;
+    if (n->timeout_ms < 1000)
+        n->timeout_ms = 1000;
+    if (((cap >> 48) & 0xF) != 0) {
+        klog_warn("NVMe %02x:%02x.%u: needs pages bigger than 4 KiB", pci->bus, pci->slot,
+                  pci->function);
+        goto fail;
+    }
+    uint32_t max_entries = (uint32_t)(cap & 0xFFFF) + 1;
+
+    /* Turn it off, give it the admin queues, turn it on. */
+    wr32(n, REG_CC, rd32(n, REG_CC) & ~CC_ENABLE);
+    if (!wait_ready(n, false))
+        goto fail;
+    if (!queue_init(n, &n->admin, 0))
+        goto fail;
+    wr32(n, REG_AQA, (QUEUE_ENTRIES - 1) << 16 | (QUEUE_ENTRIES - 1));
+    wr64(n, REG_ASQ, n->admin.sq_phys);
+    wr64(n, REG_ACQ, n->admin.cq_phys);
+    wr32(n, REG_CC, CC_QUEUE_ENTRY_SIZES | CC_ENABLE);
+    if (!wait_ready(n, true) || (rd32(n, REG_CSTS) & CSTS_FATAL)) {
+        klog_warn("NVMe %02x:%02x.%u: the controller didn't start", pci->bus, pci->slot,
+                  pci->function);
+        goto fail;
+    }
+
+    n->bounce_phys = pmm_alloc_pages(BOUNCE_PAGES);
+    n->prp_list_phys = pmm_alloc_page_zeroed();
+    if (n->bounce_phys == 0 || n->prp_list_phys == 0)
+        goto fail;
+    n->bounce = phys_to_virt(n->bounce_phys);
+    n->prp_list = phys_to_virt(n->prp_list_phys);
+
+    /* Who are you? (model, largest transfer) */
+    if (admin_identify(n, 1, 0) != 0)
+        goto fail;
+    char model[BLOCK_MODEL_MAX];
+    copy_trimmed(model, sizeof model, n->bounce + 24, 40);
+    uint8_t mdts = n->bounce[77];
+    uint32_t max_bytes = BOUNCE_BYTES;
+    if (mdts != 0 && mdts < 32 && (PAGE_SIZE << mdts) < max_bytes)
+        max_bytes = (uint32_t)(PAGE_SIZE << mdts);
+
+    /* Namespace 1: its size and block size. */
+    if (admin_identify(n, 0, 1) != 0)
+        goto fail;
+    uint64_t blocks;
+    memcpy(&blocks, n->bounce, 8);
+    uint8_t format = n->bounce[26] & 0xF;
+    uint32_t lbaf;
+    memcpy(&lbaf, n->bounce + 128 + 4 * format, 4);
+    n->block_shift = (lbaf >> 16) & 0xFF;
+    if (blocks == 0 || n->block_shift < 9 || n->block_shift > 12) {
+        klog_warn("NVMe %02x:%02x.%u: namespace 1 is empty or has %u-byte blocks",
+                  pci->bus, pci->slot, pci->function, 1u << n->block_shift);
+        goto fail;
+    }
+    n->max_blocks = max_bytes >> n->block_shift;
+
+    /* One I/O queue pair: completion queue first, then submission. */
+    uint32_t entries = QUEUE_ENTRIES <= max_entries ? QUEUE_ENTRIES : max_entries;
+    if (entries != QUEUE_ENTRIES || !queue_init(n, &n->io, 1))
+        goto fail;
+    struct command c;
+    memset(&c, 0, sizeof c);
+    c.opcode = ADMIN_CREATE_CQ;
+    c.prp1 = n->io.cq_phys;
+    c.cdw10 = (QUEUE_ENTRIES - 1) << 16 | 1;
+    c.cdw11 = 1;                            /* physically contiguous, no interrupt */
+    if (submit(n, &n->admin, &c, NULL) != 0)
+        goto fail;
+    memset(&c, 0, sizeof c);
+    c.opcode = ADMIN_CREATE_SQ;
+    c.prp1 = n->io.sq_phys;
+    c.cdw10 = (QUEUE_ENTRIES - 1) << 16 | 1;
+    c.cdw11 = 1u << 16 | 1;                 /* completion queue 1, contiguous */
+    if (submit(n, &n->admin, &c, NULL) != 0)
+        goto fail;
+
+    struct block_device *d = &n->device;
+    ksnprintf(d->name, sizeof d->name, "nvme%lu", (uint64_t)disk_count);
+    strlcpy(d->model, model, sizeof d->model);
+    d->sectors = blocks << (n->block_shift - 9);
+    d->read_only = !boot_cmdline_has("nvme=rw");
+    d->ops = &nvme_ops;
+    d->driver_data = n;
+    if (block_register(d) < 0)
+        goto fail;
+    disk_count++;
+    uint32_t version = rd32(n, REG_VS);
+    char size[16];
+    format_size(d->sectors * SECTOR_SIZE, size, sizeof size);
+    klog_ok("NVMe %u.%u SSD at %02x:%02x.%u: %s \"%s\", %s%s", version >> 16,
+            (version >> 8) & 0xFF, pci->bus, pci->slot, pci->function, d->name, d->model,
+            size, d->read_only ? ", read-only (boot option nvme=rw to write)" : "");
+    if (n->block_shift != 9)
+        klog_detail("%u-byte blocks", 1u << n->block_shift);
+    if (block_scan_partitions(d) > 0)
+        block_log_partitions(d);
+    return true;
+
+fail:
+    /* Leave the controller off; the memory is a few pages, kept. */
+    if (n->regs != NULL)
+        wr32(n, REG_CC, rd32(n, REG_CC) & ~CC_ENABLE);
+    return false;
+}
+
+size_t nvme_init(void)
+{
+    size_t working = 0;
+    for (size_t i = 0;; i++) {
+        const struct pci_device *pci = pci_find_class(0x01, 0x08, 0x02, i);
+        if (pci == NULL)
+            break;
+        if (setup(pci))
+            working++;
+    }
+    return working;
+}

@@ -292,4 +292,12 @@ Making LearnOS run on a real modern laptop, one blocker at a time.
 - [ ] The touchpad: I2C controller (Intel DesignWare), I2C-HID, and the
       IOAPIC for its interrupt
 - [ ] USB hubs (keyboards and mice behind an external hub)
-- [ ] NVMe disks
+- [x] NVMe disks (polled, one I/O queue; read-only unless `nvme=rw`)
+- [x] USB disks: bulk-only transport and SCSI, a thread per disk, hot-plug
+      (unmounted when pulled out); read-only unless `usbdisk=rw`
+- [x] Windows' file systems, read-only: NTFS (attribute lists, B-tree
+      folders, LZNT1 compression, sparse files) and exFAT
+- [ ] USB disks that only speak UAS (most also speak bulk-only), and disks
+      with 4 KiB logical sectors whose partition tables count in them
+- [ ] NTFS files Windows compressed with CompactOS (WOF: XPRESS/LZX) and
+      OneDrive online-only files: reading them reports "unsupported"

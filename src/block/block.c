@@ -897,3 +897,16 @@ int block_unregister(struct block_device *dev)
         discard_disk_blocks(dev);
     return err;
 }
+
+void block_log_partitions(struct block_device *disk)
+{
+    struct block_device *devices[32];
+    size_t count = block_list(devices, 32);
+    for (size_t i = 0; i < count; i++) {
+        struct block_device *d = devices[i];
+        if (d->parent == disk)
+            klog_detail("Partition %d: %s, %s, %lu MiB", d->partition_number, d->name,
+                        d->partition_type[0] ? d->partition_type : "unknown type",
+                        d->sectors / 2048);
+    }
+}

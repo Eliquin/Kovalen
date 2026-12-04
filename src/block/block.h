@@ -135,6 +135,8 @@ bool block_in_use(struct block_device *dev);   /* it, its disk or a partition */
  * Returns the number of partitions found, or an error.
  */
 int  block_scan_partitions(struct block_device *disk);
+/* Log the partitions found on `disk` (after block_scan_partitions). */
+void block_log_partitions(struct block_device *disk);
 /* Remove a disk's partition devices (-EBUSY if one is in use). */
 int  block_remove_partitions(struct block_device *disk);
 /* Write a new partition table: ONE partition covering the whole disk

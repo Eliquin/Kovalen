@@ -43,6 +43,9 @@
 #include <stddef.h>
 #include "drivers/usb/xhci.h"
 #include "drivers/usb/hid.h"
+#include "drivers/usb/msc.h"
+#include "sync/mutex.h"
+#include "lib/errno.h"
 #include "drivers/pci.h"
 #include "drivers/timer.h"
 #include "input/input.h"
@@ -118,6 +121,7 @@ struct trb {
 #define TRB_CYCLE       (1u << 0)
 #define TRB_TOGGLE      (1u << 1)       /* link: flip the cycle bit */
 #define TRB_SHORT_OK    (1u << 2)       /* ISP: report a short packet */
+#define TRB_CHAIN       (1u << 4)       /* the TD goes on in the next TRB */
 #define TRB_IOC         (1u << 5)       /* interrupt (= event) on completion */
 #define TRB_IMMEDIATE   (1u << 6)       /* IDT: the data is in the TRB */
 #define TRB_TYPE(t)     ((uint32_t)(t) << 10)
@@ -128,7 +132,7 @@ enum {
     TRB_NOOP = 8,
     TRB_ENABLE_SLOT = 9, TRB_DISABLE_SLOT = 10, TRB_ADDRESS_DEVICE = 11,
     TRB_CONFIGURE_ENDPOINT = 12, TRB_EVALUATE_CONTEXT = 13, TRB_RESET_ENDPOINT = 14,
-    TRB_SET_DEQUEUE = 16,
+    TRB_STOP_ENDPOINT = 15, TRB_SET_DEQUEUE = 16,
     TRB_EV_TRANSFER = 32, TRB_EV_COMMAND = 33, TRB_EV_PORT = 34,
 };
 
@@ -168,6 +172,19 @@ struct hid_endpoint {
     struct hid_state  state;
 };
 
+/* A bulk endpoint (USB disks have one IN, one OUT). */
+struct bulk_endpoint {
+    uint8_t     address;
+    uint8_t     dci;
+    uint16_t    max_packet;
+    uint8_t     max_burst;              /* SuperSpeed: packets per burst - 1 */
+    struct ring ring;
+};
+
+#define MSC_PAGES       16              /* 64 KiB per SCSI command */
+
+struct usb_storage;
+
 struct usb_device {
     bool        used;
     uint8_t     slot;
@@ -183,6 +200,13 @@ struct usb_device {
     uint16_t    vendor, product;
     struct hid_endpoint hid[MAX_HID];
     size_t      hid_count;
+    /* A disk ("mass storage", bulk-only transport): */
+    bool        msc;
+    uint8_t     msc_interface;
+    struct bulk_endpoint bulk_in, bulk_out;
+    uint8_t    *pages[MSC_PAGES];       /* data, a page per TRB */
+    phys_addr_t pages_phys[MSC_PAGES];
+    struct usb_storage *storage;
 };
 
 struct xhci {
@@ -199,9 +223,23 @@ struct xhci {
     uint32_t ev_dequeue, ev_cycle;
     uint8_t  port_major[MAX_PORTS + 1]; /* 2 or 3 (USB version), 0 = unknown */
     struct usb_device *port_device[MAX_PORTS + 1];
-    bool     port_failed[MAX_PORTS + 1];
+    uint8_t  port_failed[MAX_PORTS + 1]; /* attempts that failed */
+    bool     unsupported;               /* attach(): a device we can't use */
     struct usb_device devices[MAX_DEVICES];
     uint32_t keyboards, mice;
+    /* Everything above is used by the controller's thread and, for USB
+     * disks, by the threads reading them: one at a time. */
+    struct mutex lock;
+};
+
+/* A USB disk, as its own thread (msc.c) sees it. Outlives the device: it
+ * is freed by that thread, after the device is gone. */
+struct usb_storage {
+    struct xhci *x;
+    struct usb_device *d;               /* NULL once unplugged */
+    volatile bool gone;
+    uint32_t tag;
+    struct msc_transport transport;
 };
 
 /* ------------------------------------------------------ MMIO access -- */
@@ -393,6 +431,10 @@ static bool wait_event(struct xhci *x, uint32_t type, uint32_t slot, uint32_t dc
                        uint64_t trb, struct trb *out, uint32_t ms)
 {
     uint64_t deadline = timer_deadline_ms(ms);
+    /* Most transfers finish in microseconds: look again at once for a
+     * little while, then once a millisecond (a disk read of 64 KiB would
+     * otherwise always cost a whole sleep). */
+    uint32_t spins = 0;
     for (;;) {
         struct trb ev;
         while (next_event(x, &ev)) {
@@ -408,6 +450,11 @@ static bool wait_event(struct xhci *x, uint32_t type, uint32_t slot, uint32_t dc
         }
         if (timer_ticks() >= deadline)
             return false;
+        if (spins < 20000) {
+            spins++;
+            cpu_relax();
+            continue;
+        }
         thread_sleep_ms(1);
     }
 }
@@ -433,10 +480,16 @@ static volatile uint32_t *in_ctx(struct xhci *x, struct usb_device *d, uint32_t 
 }
 
 /* After an error (e.g. a STALL), an endpoint is "halted": reset it and
- * move its ring past the failed transfer. */
+ * move its ring past the failed transfer. After a timeout it is still
+ * running, waiting for the device: stop it first. */
 static void recover_endpoint(struct xhci *x, struct usb_device *d, uint32_t dci, struct ring *r)
 {
-    command(x, 0, TRB_TYPE(TRB_RESET_ENDPOINT) | dci << 16 | (uint32_t)d->slot << 24, NULL);
+    volatile uint32_t *ep = (volatile uint32_t *)((uint8_t *)d->out_ctx + dci * x->ctx_size);
+    uint32_t state = ep[0] & 7;                 /* 1 running, 2 halted, 3 stopped */
+    if (state == 2)
+        command(x, 0, TRB_TYPE(TRB_RESET_ENDPOINT) | dci << 16 | (uint32_t)d->slot << 24, NULL);
+    else if (state == 1)
+        command(x, 0, TRB_TYPE(TRB_STOP_ENDPOINT) | dci << 16 | (uint32_t)d->slot << 24, NULL);
     phys_addr_t next = r->phys + (phys_addr_t)r->enqueue * sizeof(struct trb);
     command(x, next | r->cycle, TRB_TYPE(TRB_SET_DEQUEUE) | dci << 16 | (uint32_t)d->slot << 24,
             NULL);
@@ -524,6 +577,16 @@ static void device_free(struct xhci *x, struct usb_device *d)
         ring_free(&d->hid[i].ring);
         dma_free(d->hid[i].buffer, d->hid[i].buffer_phys);
     }
+    ring_free(&d->bulk_in.ring);
+    ring_free(&d->bulk_out.ring);
+    for (size_t i = 0; i < MSC_PAGES; i++)
+        if (d->pages[i] != NULL)
+            dma_free(d->pages[i], d->pages_phys[i]);
+    if (d->storage != NULL) {
+        /* Its thread finds out, unmounts and frees it. */
+        d->storage->d = NULL;
+        d->storage->gone = true;
+    }
     ring_free(&d->ep0);
     dma_free(d->buf, d->buf_phys);
     dma_free(d->in_ctx, d->in_phys);
@@ -553,6 +616,8 @@ static uint8_t parse_configuration(struct usb_device *d, const uint8_t *c, size_
 {
     uint8_t value = length >= 6 ? c[5] : 1;
     struct hid_endpoint *current = NULL;
+    bool in_msc = false;
+    struct bulk_endpoint *last_bulk = NULL;
     size_t i = 0;
     while (i + 2 <= length) {
         uint8_t len = c[i], type = c[i + 1];
@@ -560,6 +625,17 @@ static uint8_t parse_configuration(struct usb_device *d, const uint8_t *c, size_
             break;
         if (type == 4 && len >= 9) {                    /* interface */
             current = NULL;
+            last_bulk = NULL;
+            /* A disk: class 8 (mass storage), SCSI commands (6), bulk-only
+             * transport (0x50). Alternate setting 0: UAS disks offer the
+             * faster "UAS" protocol as setting 1, and bulk-only as 0. */
+            in_msc = !d->msc && c[i + 3] == 0 && c[i + 5] == 8 && c[i + 6] == 6 &&
+                     c[i + 7] == 0x50;
+            if (in_msc) {
+                d->msc_interface = c[i + 2];
+                memset(&d->bulk_in, 0, sizeof d->bulk_in);
+                memset(&d->bulk_out, 0, sizeof d->bulk_out);
+            }
             if (c[i + 3] == 0 && c[i + 5] == 3 && d->hid_count < MAX_HID) {
                 current = &d->hid[d->hid_count];
                 memset(current, 0, sizeof *current);
@@ -570,6 +646,20 @@ static uint8_t parse_configuration(struct usb_device *d, const uint8_t *c, size_
             }
         } else if (type == 0x21 && len >= 9 && current != NULL) {  /* HID descriptor */
             current->report_length = (uint16_t)(c[i + 7] | c[i + 8] << 8);
+        } else if (type == 5 && len >= 7 && in_msc && (c[i + 3] & 3) == 2) {   /* bulk */
+            uint8_t address = c[i + 2];
+            struct bulk_endpoint *e = (address & 0x80) ? &d->bulk_in : &d->bulk_out;
+            if (e->address == 0) {
+                e->address = address;
+                e->max_packet = (uint16_t)((c[i + 4] | c[i + 5] << 8) & 0x7FF);
+                e->dci = (uint8_t)((address & 0xF) * 2 + ((address & 0x80) ? 1 : 0));
+                last_bulk = e;
+            }
+            if (d->bulk_in.address != 0 && d->bulk_out.address != 0)
+                d->msc = true;
+        } else if (type == 0x30 && len >= 6 && last_bulk != NULL) {   /* SuperSpeed companion */
+            last_bulk->max_burst = c[i + 2] > 15 ? 15 : c[i + 2];
+            last_bulk = NULL;
         } else if (type == 5 && len >= 7 && current != NULL && current->address == 0) {
             uint8_t address = c[i + 2], attributes = c[i + 3];
             if ((address & 0x80) && (attributes & 3) == 3) {        /* interrupt IN */
@@ -626,13 +716,210 @@ static bool setup_hid(struct xhci *x, struct usb_device *d, struct hid_endpoint 
     return true;
 }
 
+/* ------------------------------------------------------ USB disks -- */
+
+/*
+ * One bulk transfer of `length` bytes, in pages (a TRB each, chained into
+ * one "TD"). Returns the completion code (a short transfer counts as
+ * success) and the bytes moved. On a STALL the endpoint is reset, here
+ * and on the device.
+ */
+static uint32_t bulk(struct xhci *x, struct usb_device *d, struct bulk_endpoint *e,
+                     const phys_addr_t *pages, uint32_t length, uint32_t *actual)
+{
+    uint32_t count = (length + PAGE_SIZE - 1) / PAGE_SIZE;
+    phys_addr_t at[MSC_PAGES];
+    *actual = 0;
+    if (count == 0 || count > MSC_PAGES)
+        return CC_TIMEOUT;
+    ring_reserve(&e->ring, count);
+    uint32_t mps = e->max_packet ? e->max_packet : 512;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t piece = length - i * PAGE_SIZE < PAGE_SIZE ? length - i * PAGE_SIZE : PAGE_SIZE;
+        /* "TD size": how many packets are still to come after this TRB. */
+        uint32_t rest = length - i * PAGE_SIZE - piece, packets = (rest + mps - 1) / mps;
+        uint32_t status = piece | (packets > 31 ? 31 : packets) << 17;
+        uint32_t control = TRB_TYPE(TRB_NORMAL) | TRB_SHORT_OK |
+                           (i + 1 == count ? TRB_IOC : TRB_CHAIN);
+        at[i] = ring_push(&e->ring, pages[i], status, control);
+    }
+    doorbell(x, d->slot, e->dci);
+
+    struct trb ev;
+    if (!wait_event(x, TRB_EV_TRANSFER, d->slot, e->dci, 0, &ev, 20000)) {
+        recover_endpoint(x, d, e->dci, &e->ring);
+        while (wait_event(x, TRB_EV_TRANSFER, d->slot, e->dci, 0, &ev, 5))
+            ;
+        return CC_TIMEOUT;
+    }
+    uint32_t code = ev.status >> 24, residual = ev.status & 0xFFFFFF;
+    uint32_t index = count - 1;
+    for (uint32_t i = 0; i < count; i++)
+        if (at[i] == ev.param)
+            index = i;
+    uint32_t piece = length - index * PAGE_SIZE < PAGE_SIZE ? length - index * PAGE_SIZE : PAGE_SIZE;
+    *actual = index * PAGE_SIZE + (residual <= piece ? piece - residual : 0);
+    if (code == CC_SHORT && index + 1 != count) {
+        /* Stopped early: the last TRB may still report. */
+        while (wait_event(x, TRB_EV_TRANSFER, d->slot, e->dci, 0, &ev, 2))
+            ;
+    }
+    if (code == CC_SUCCESS || code == CC_SHORT)
+        return CC_SUCCESS;
+    recover_endpoint(x, d, e->dci, &e->ring);
+    if (code == CC_STALL)
+        control(x, d, 0x02, 1, 0, e->address, 0);   /* CLEAR_FEATURE(ENDPOINT_HALT) */
+    return code;
+}
+
+/* After a protocol error: "Bulk-Only Mass Storage Reset", then un-halt
+ * both endpoints (USB MSC bulk-only spec, 5.3.4). */
+static void reset_recovery(struct xhci *x, struct usb_device *d)
+{
+    control(x, d, 0x21, 0xFF, 0, d->msc_interface, 0);
+    control(x, d, 0x02, 1, 0, d->bulk_in.address, 0);
+    control(x, d, 0x02, 1, 0, d->bulk_out.address, 0);
+    recover_endpoint(x, d, d->bulk_in.dci, &d->bulk_in.ring);
+    recover_endpoint(x, d, d->bulk_out.dci, &d->bulk_out.ring);
+}
+
+#define CBW_SIGNATURE   0x43425355u     /* "USBC" */
+#define CSW_SIGNATURE   0x53425355u     /* "USBS" */
+#define CSW_OFFSET      64              /* in d->buf; the CBW is at 0 */
+
+/*
+ * Bulk-only transport: a 31-byte "command block wrapper" (CBW) holding
+ * the SCSI command goes OUT, the data goes IN or OUT, and a 13-byte
+ * "command status wrapper" (CSW) comes IN: passed, failed, or "phase
+ * error" (we disagreed about the data).
+ */
+static int storage_command(void *context, const uint8_t *cdb, uint8_t cdb_length, bool in,
+                           void *data, uint32_t length, uint32_t *actual)
+{
+    struct usb_storage *s = context;
+    struct xhci *x = s->x;
+    *actual = 0;
+    if (length > MSC_PAGES * PAGE_SIZE || cdb_length > 16)
+        return -EIO;
+    mutex_lock(&x->lock);
+    struct usb_device *d = s->d;
+    if (d == NULL) {
+        mutex_unlock(&x->lock);
+        return -ENODEV;
+    }
+    uint32_t tag = ++s->tag;
+    uint8_t *cbw = d->buf;
+    memset(cbw, 0, 31);
+    uint32_t signature = CBW_SIGNATURE;
+    memcpy(cbw, &signature, 4);
+    memcpy(cbw + 4, &tag, 4);
+    memcpy(cbw + 8, &length, 4);
+    cbw[12] = in ? 0x80 : 0;
+    cbw[13] = 0;                                /* LUN 0 */
+    cbw[14] = cdb_length;
+    memcpy(cbw + 15, cdb, cdb_length);
+
+    int result = -EIO;
+    uint32_t moved = 0, got;
+    if (bulk(x, d, &d->bulk_out, &d->buf_phys, 31, &got) != CC_SUCCESS)
+        goto reset;
+    if (length > 0) {
+        if (!in)
+            for (uint32_t i = 0; i * PAGE_SIZE < length; i++)
+                memcpy(d->pages[i], (const uint8_t *)data + i * PAGE_SIZE,
+                       length - i * PAGE_SIZE < PAGE_SIZE ? length - i * PAGE_SIZE : PAGE_SIZE);
+        uint32_t code = bulk(x, d, in ? &d->bulk_in : &d->bulk_out, d->pages_phys, length, &moved);
+        if (code != CC_SUCCESS && code != CC_STALL)
+            goto reset;                         /* a STALL: the CSW says why */
+    }
+    phys_addr_t csw_phys = d->buf_phys + CSW_OFFSET;
+    uint32_t code = bulk(x, d, &d->bulk_in, &csw_phys, 13, &got);
+    if (code == CC_STALL)
+        code = bulk(x, d, &d->bulk_in, &csw_phys, 13, &got);
+    const uint8_t *csw = d->buf + CSW_OFFSET;
+    uint32_t csw_signature, csw_tag;
+    memcpy(&csw_signature, csw, 4);
+    memcpy(&csw_tag, csw + 4, 4);
+    if (code != CC_SUCCESS || got != 13 || csw_signature != CSW_SIGNATURE || csw_tag != tag ||
+        csw[12] > 1)
+        goto reset;                             /* incl. status 2, "phase error" */
+    result = csw[12];                           /* 0 passed, 1 failed */
+    if (in)
+        for (uint32_t i = 0; i * PAGE_SIZE < moved; i++)
+            memcpy((uint8_t *)data + i * PAGE_SIZE, d->pages[i],
+                   moved - i * PAGE_SIZE < PAGE_SIZE ? moved - i * PAGE_SIZE : PAGE_SIZE);
+    *actual = moved;
+    mutex_unlock(&x->lock);
+    return result;
+
+reset:
+    reset_recovery(x, d);
+    mutex_unlock(&x->lock);
+    return -EIO;
+}
+
+static int storage_thread(void *argument)
+{
+    struct usb_storage *s = argument;
+    msc_run(&s->transport);
+    /* Done: unplugged and forgotten, or not a usable disk (then the device
+     * stays attached, unused). */
+    mutex_lock(&s->x->lock);
+    if (s->d != NULL)
+        s->d->storage = NULL;
+    mutex_unlock(&s->x->lock);
+    kfree(s);
+    return 0;
+}
+
+/* Hand a configured disk to a thread of its own (msc.c). */
+static void start_storage(struct xhci *x, struct usb_device *d)
+{
+    struct usb_storage *s = kzalloc(sizeof *s);
+    if (s == NULL)
+        return;
+    s->x = x;
+    s->d = d;
+    s->transport = (struct msc_transport){
+        .command = storage_command, .context = s, .max_transfer = MSC_PAGES * PAGE_SIZE,
+        .gone = &s->gone, .vendor = d->vendor, .product = d->product,
+    };
+    d->storage = s;
+    struct thread *t = thread_create("usb-disk", storage_thread, s);
+    if (t == NULL) {
+        d->storage = NULL;
+        kfree(s);
+        return;
+    }
+    thread_detach(t);
+}
+
+/* Set up a bulk endpoint's context (in the input context). */
+static bool setup_bulk(struct xhci *x, struct usb_device *d, struct bulk_endpoint *e)
+{
+    if (!ring_init(x, &e->ring))
+        return false;
+    uint16_t mps = e->max_packet;
+    if (mps == 0)
+        mps = d->speed >= SPEED_SUPER ? 1024 : d->speed == SPEED_HIGH ? 512 : 64;
+    e->max_packet = mps;
+    uint32_t type = (e->address & 0x80) ? 6 : 2;         /* bulk IN / bulk OUT */
+    volatile uint32_t *ep = in_ctx(x, d, 1u + e->dci);
+    ep[0] = 0;
+    ep[1] = 3u << 1 | type << 3 | (uint32_t)e->max_burst << 8 | (uint32_t)mps << 16;
+    ep[2] = (uint32_t)e->ring.phys | 1;
+    ep[3] = (uint32_t)(e->ring.phys >> 32);
+    ep[4] = 3072;                                       /* average TRB length */
+    return true;
+}
+
 static bool attach(struct xhci *x, uint32_t port)
 {
-    if (x->port_major[port] != 3 && !port_reset(x, port))
+    if ((x->port_major[port] != 3 && !port_reset(x, port)) ||
+        (!(port_read(x, port) & PORT_ENABLED) && !port_reset(x, port))) {
+        klog_warn("USB: port %u: the port didn't come up after a reset", port);
         return false;
-    uint32_t status = port_read(x, port);
-    if (!(status & PORT_ENABLED) && !port_reset(x, port))
-        return false;
+    }
     uint8_t speed = (uint8_t)PORT_SPEED(port_read(x, port));
 
     struct usb_device *d = NULL;
@@ -706,9 +993,10 @@ static bool attach(struct xhci *x, uint32_t port)
     if (total < 9 || get_descriptor(x, d, 2, 0, 0, total) != CC_SUCCESS)
         goto fail;
     uint8_t configuration = parse_configuration(d, d->buf, total);
-    if (d->hid_count == 0) {
-        klog_info("USB: port %u: device %04x:%04x (%s) is not a keyboard or mouse",
+    if (d->hid_count == 0 && !d->msc) {
+        klog_info("USB: port %u: device %04x:%04x (%s) is not a keyboard, mouse or disk",
                   port, d->vendor, d->product, speed_name(speed));
+        x->unsupported = true;
         goto fail;
     }
     if (control(x, d, 0x00, 9, configuration, 0, 0) != CC_SUCCESS)    /* SET_CONFIGURATION */
@@ -738,8 +1026,26 @@ static bool attach(struct xhci *x, uint32_t port)
             last_dci = e->dci;
         e->active = true;
     }
-    if (add == 1)
+    if (d->msc) {
+        bool ok = setup_bulk(x, d, &d->bulk_in) && setup_bulk(x, d, &d->bulk_out);
+        for (size_t i = 0; ok && i < MSC_PAGES; i++)
+            ok = (d->pages[i] = dma_page(x, &d->pages_phys[i])) != NULL;
+        if (ok) {
+            add |= 1u << d->bulk_in.dci | 1u << d->bulk_out.dci;
+            if (d->bulk_in.dci > last_dci)
+                last_dci = d->bulk_in.dci;
+            if (d->bulk_out.dci > last_dci)
+                last_dci = d->bulk_out.dci;
+        } else {
+            d->msc = false;
+        }
+    }
+    if (add == 1) {
+        klog_info("USB: port %u: device %04x:%04x: no interface we can use", port,
+                  d->vendor, d->product);
+        x->unsupported = true;
         goto fail;
+    }
     in_ctx(x, d, 0)[0] = 0;
     in_ctx(x, d, 0)[1] = add;
     in_ctx(x, d, 1)[0] = (uint32_t)speed << 20 | last_dci << 27;
@@ -749,6 +1055,14 @@ static bool attach(struct xhci *x, uint32_t port)
         goto fail;
     }
 
+    x->port_device[port] = d;
+    if (d->msc) {
+        klog_ok("USB disk: %04x:%04x on port %u, %s", d->vendor, d->product, port,
+                speed_name(speed));
+        start_storage(x, d);
+    }
+    if (d->hid_count == 0)
+        return true;
     const char *what = "";
     uint32_t devices = 0;
     for (size_t i = 0; i < d->hid_count; i++) {
@@ -778,7 +1092,6 @@ static bool attach(struct xhci *x, uint32_t port)
     input_devices_add(devices);
     klog_ok("USB %s: %04x:%04x on port %u, %s", what, d->vendor, d->product, port,
             speed_name(speed));
-    x->port_device[port] = d;
     return true;
 
 fail:
@@ -799,6 +1112,8 @@ static void detach(struct xhci *x, uint32_t port)
     device_free(x, d);
 }
 
+#define ATTACH_TRIES    3
+
 static void scan_ports(struct xhci *x)
 {
     for (uint32_t port = 1; port <= x->max_ports; port++) {
@@ -809,14 +1124,19 @@ static void scan_ports(struct xhci *x)
         if (!connected || changed) {
             if (x->port_device[port] != NULL && (!connected || (v & (1u << 17))))
                 detach(x, port);
-            x->port_failed[port] = false;
+            x->port_failed[port] = 0;
         }
-        if (connected && x->port_device[port] == NULL && !x->port_failed[port]) {
+        if (connected && x->port_device[port] == NULL && x->port_failed[port] < ATTACH_TRIES) {
             thread_sleep_ms(100);           /* let the plug settle (debounce) */
             if (!(port_read(x, port) & PORT_CONNECTED))
                 continue;
-            if (!attach(x, port))
-                x->port_failed[port] = true;    /* try again after a re-plug */
+            x->unsupported = false;
+            if (!attach(x, port) && x->unsupported)
+                x->port_failed[port] = ATTACH_TRIES;        /* no point trying again */
+            else if (x->port_device[port] == NULL &&
+                     ++x->port_failed[port] == ATTACH_TRIES)   /* then: after a re-plug */
+                klog_warn("USB: port %u: giving up on the device there (unplug and "
+                          "plug it in again to retry)", port);
         }
     }
 }
@@ -923,7 +1243,7 @@ static bool start(struct xhci *x)
     }
 
     /* Command ring and event ring. */
-    phys_addr_t erst_phys;
+    phys_addr_t erst_phys = 0;
     uint64_t *erst = dma_page(x, &erst_phys);
     x->events = dma_page(x, &x->events_phys);
     if (!ring_init(x, &x->cmd) || erst == NULL || x->events == NULL)
@@ -965,11 +1285,16 @@ static bool start(struct xhci *x)
 static int xhci_thread(void *argument)
 {
     struct xhci *x = argument;
-    if (!start(x))
+    mutex_lock(&x->lock);
+    if (!start(x)) {
+        mutex_unlock(&x->lock);
         return 1;
+    }
     scan_ports(x);
+    mutex_unlock(&x->lock);
     uint64_t next_scan = timer_deadline_ms(250);
     for (;;) {
+        mutex_lock(&x->lock);
         struct trb ev;
         while (next_event(x, &ev))
             handle_event(x, &ev);
@@ -980,6 +1305,7 @@ static int xhci_thread(void *argument)
         for (size_t i = 0; i < MAX_DEVICES; i++)
             for (size_t j = 0; x->devices[i].used && j < x->devices[i].hid_count; j++)
                 hid_tick(&x->devices[i].hid[j].state);
+        mutex_unlock(&x->lock);
         thread_sleep_ms(2);
     }
     return 0;
@@ -997,6 +1323,7 @@ size_t xhci_init(void)
             break;
         memset(x, 0, sizeof *x);
         x->pci = pci;
+        mutex_init(&x->lock, "usb");
         struct thread *t = thread_create("usb", xhci_thread, x);
         if (t == NULL) {
             kfree(x);

@@ -33,6 +33,7 @@
 #include "block/block.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
+#include "lib/unicode.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
 #include "lib/klog.h"
@@ -840,86 +841,6 @@ static bool long_name_is_safe(const char *name)
     return true;
 }
 
-/* UTF-16 (from disk) to UTF-8. False if it doesn't fit (or is empty). */
-static bool utf16_to_utf8(const uint16_t *in, size_t units, char *out, size_t size)
-{
-    size_t n = 0;
-    for (size_t i = 0; i < units && in[i] != 0; i++) {
-        uint32_t cp = in[i];
-        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < units &&
-            in[i + 1] >= 0xDC00 && in[i + 1] <= 0xDFFF) {
-            cp = 0x10000 + ((cp - 0xD800) << 10) + (in[i + 1] - 0xDC00u);
-            i++;
-        } else if (cp >= 0xD800 && cp <= 0xDFFF) {
-            cp = 0xFFFD;                    /* a broken pair */
-        }
-        uint8_t bytes[4];
-        size_t length;
-        if (cp < 0x80) {
-            bytes[0] = (uint8_t)cp; length = 1;
-        } else if (cp < 0x800) {
-            bytes[0] = (uint8_t)(0xC0 | (cp >> 6));
-            bytes[1] = (uint8_t)(0x80 | (cp & 0x3F)); length = 2;
-        } else if (cp < 0x10000) {
-            bytes[0] = (uint8_t)(0xE0 | (cp >> 12));
-            bytes[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
-            bytes[2] = (uint8_t)(0x80 | (cp & 0x3F)); length = 3;
-        } else {
-            bytes[0] = (uint8_t)(0xF0 | (cp >> 18));
-            bytes[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F));
-            bytes[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
-            bytes[3] = (uint8_t)(0x80 | (cp & 0x3F)); length = 4;
-        }
-        if (n + length >= size)
-            return false;
-        memcpy(out + n, bytes, length);
-        n += length;
-    }
-    out[n] = '\0';
-    return n > 0;
-}
-
-/* UTF-8 (from a program) to UTF-16. Rejects malformed UTF-8 (-EINVAL). */
-static int utf8_to_utf16(const char *s, size_t length, uint16_t *out, size_t *units)
-{
-    static const uint32_t minimum[4] = { 0, 0x80, 0x800, 0x10000 };
-    size_t n = 0;
-    for (size_t i = 0; i < length;) {
-        uint8_t c = (uint8_t)s[i];
-        uint32_t cp;
-        size_t extra;
-        if (c < 0x80)                { cp = c;        extra = 0; }
-        else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; extra = 1; }
-        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; extra = 2; }
-        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; extra = 3; }
-        else return -EINVAL;
-        if (extra >= length - i)
-            return -EINVAL;
-        for (size_t k = 1; k <= extra; k++) {
-            uint8_t b = (uint8_t)s[i + k];
-            if ((b & 0xC0) != 0x80)
-                return -EINVAL;
-            cp = (cp << 6) | (b & 0x3F);
-        }
-        if (cp < minimum[extra] || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
-            return -EINVAL;
-        if (cp >= 0x10000) {
-            if (n + 2 > NAME16_MAX)
-                return -ENAMETOOLONG;
-            cp -= 0x10000;
-            out[n++] = (uint16_t)(0xD800 | (cp >> 10));
-            out[n++] = (uint16_t)(0xDC00 | (cp & 0x3FF));
-        } else {
-            if (n + 1 > NAME16_MAX)
-                return -ENAMETOOLONG;
-            out[n++] = (uint16_t)cp;
-        }
-        i += extra + 1;
-    }
-    *units = n;
-    return 0;
-}
-
 /*
  * The next file or directory in a scan: skips deleted slots, the volume
  * label and "." / "..", and puts long-name pieces together. With `name`
@@ -1330,7 +1251,7 @@ static int entry_create(struct fat_volume *v, uint32_t dir, const char *name, si
     size_t units = 0;
     uint32_t lfn_count = 0;
     if (!fits_short(name, length, raw, &nt_case)) {
-        int err = utf8_to_utf16(name, length, v->name16, &units);
+        int err = utf8_to_utf16(name, length, v->name16, NAME16_MAX, &units);
         if (err < 0)
             return err;
         basis_name(name, length, raw);

@@ -104,6 +104,13 @@ understand all of it.
   and Linux, and `format` makes one the way Windows would. A VFS puts it
   all in one tree: `/disk` (FAT32), `/tmp` (in RAM), `/bin` (the programs),
   `/res` (pictures).
+  **Other systems' disks, read-only**: NVMe SSDs and USB disks (external
+  hard disks, sticks, card readers - plugged in and out while running),
+  with Windows' **NTFS** (compressed, sparse and fragmented files, big
+  folders) and **exFAT**: a laptop's Windows partitions and an external
+  drive show up as `/disk1`, `/disk2`, ... and nothing on them can be
+  changed. (Boot options `nvme=rw` and `usbdisk=rw` allow writing FAT32
+  volumes there.)
   Programs use files through system calls; `fsck` checks and repairs a
   volume; `shutdown` writes everything and powers off through ACPI
 - **Keyboard and mouse**: a PS/2 controller driver; every key (arrows,
@@ -122,8 +129,8 @@ understand all of it.
 - Drivers: a 1000 Hz clock from the PIT, or from the local APIC timer
   (measured against the ACPI PM timer) on laptops whose PIT is switched
   off; real-time clock (the date), PS/2 keyboard
-  and mouse, USB keyboards and mice (xHCI controllers), VMware pointer,
-  PCI, AHCI, ACPI power-off
+  and mouse, USB keyboards, mice and disks (xHCI controllers), VMware
+  pointer, PCI, AHCI (SATA), NVMe, ACPI power-off
 - A little shell: `help`, `clear`, `echo` (also `> file`), `info`, `mem`,
   `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
   `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `df`,
@@ -186,10 +193,12 @@ src/
   kernel.c            the entry point - START READING HERE
   arch/x86_64/        everything specific to the x86-64 CPU
   drivers/            hardware: screen, serial, timer, PS/2 keyboard and mouse,
-                      VMware pointer, PCI, SATA, ACPI
+                      VMware pointer, PCI, SATA, NVMe, ACPI, usb/ (xHCI,
+                      HID keyboards and mice, mass storage)
   input/              the input hub, keyboard layouts, keys -> console text
   block/              disks: the block cache, partitions, RAM disks
-  fs/                 files: the VFS, FAT32, ramfs (/tmp), bootfs (/bin, /res),
+  fs/                 files: the VFS, FAT32, NTFS and exFAT (read-only),
+                      ramfs (/tmp), bootfs (/bin, /res),
                       config_folder.c (where /config lives)
   mm/                 memory management
   sync/               locks
@@ -302,6 +311,10 @@ Read the files in the order the computer runs them:
 | 76 | `src/fs/vfs.c` (the permission checks), `fat.c` (`fill_info`, `fat_chmod`) | Where the checks run (under the file system's lock), the sticky rule, and mapping Unix modes onto FAT's read-only attribute |
 | 77 | `src/shell/users.c` | `su`, `sudo`, `chmod u+x` parsing, and why there is no password |
 | 78 | `src/proc/clipboard.h`, `clipboard.c`, `user/include/clipboard.h` | **The clipboard:** why in the kernel, formats, sequence numbers, and copying out without holding a lock |
+| 79 | `src/drivers/nvme.c` | **NVMe SSDs:** submission and completion queues, phase bits, PRP lists |
+| 80 | `src/drivers/usb/xhci.c` (bulk, `storage_command`), `msc.c` | **USB disks:** bulk-only transport, SCSI commands, a thread per disk, unplugging while mounted |
+| 81 | `src/fs/ntfs.c` | **NTFS:** the MFT, attributes and run lists, fixups, B-tree folders, LZNT1 compression |
+| 82 | `src/fs/exfat.c` | **exFAT:** FAT's successor - entry sets, checksums, "no FAT chain" files |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -531,7 +544,12 @@ Linux's** `mkfs.fat`: the kernel must mount it, read a file and write one,
 and afterwards Linux's `fsck.fat` must find the volume clean - so what LearnOS
 writes is checked by someone else's code. The other is a scratch disk the
 SATA driver tests write to. (These need `dosfstools` and `mtools`; without
-them the host-made disk is skipped.) Inside LearnOS, `run filetest /disk`
+them the host-made disk is skipped.) A third disk is shaped like a Windows
+laptop's (`tests/make-test-disk.sh`, made with Linux's `mkntfs`, `ntfs-3g`
+and `mkfs.exfat`): FAT32, NTFS and exFAT partitions full of compressed,
+sparse and fragmented files and folders of thousands of names. It is
+attached twice, as an NVMe SSD and as a USB disk, and every file must read
+back exactly as Linux wrote it. Inside LearnOS, `run filetest /disk`
 tests the file system calls on the disk from a user program.
 
 The input tests feed made-up scancodes, mouse bytes and key events through
@@ -607,16 +625,15 @@ multiple processors, crash reports that explain themselves, settings,
 accounts and file permissions, and a clipboard shared by every program.
 
 In numbers: about 44,000 lines in the kernel and 52,000 in the programs
-and their libraries (both counting the many comments), 25 programs, 193
+and their libraries (both counting the many comments), 25 programs, 198
 kernel tests run in six machine setups (BIOS, UEFI, a modern CPU, each
-with 1 and 4 processors), and a boot test on 34 virtual machines with
+with 1 and 4 processors), and a boot test on 38 virtual machines with
 missing or unusual hardware (among them laptop-like ones: no PIT, no
-PS/2, only USB input).
+PS/2, only USB input, NVMe and USB disks).
 
 **What it never got** - each a big project of its own, and the reason
 LearnOS stays a learning system rather than one to use every day:
-networking, USB beyond keyboards and mice (no hubs, no USB sticks), NVMe
-disks, sound, real-hardware graphics drivers,
+networking, USB hubs, writing to NTFS and exFAT, sound, real-hardware graphics drivers,
 demand paging and copy-on-write memory, a page cache, POSIX
 compatibility (so no existing Linux or Unix programs run on it), a
 shared widget toolkit and a terminal window on the desktop.
