@@ -49,7 +49,7 @@
 #define PANEL_EDGE          gfx_rgba(0, 0, 0, 0x50)
 #define PILL_BACKGROUND     gfx_rgba(255, 255, 255, 0x22)
 
-enum part { PART_NOTHING, PART_APPS, PART_WINDOWS, PART_CLOCK, PART_BELL, PART_KEYBOARD, PART_USER,
+enum part { PART_NOTHING, PART_APPS, PART_WINDOWS, PART_CLOCK, PART_NETWORK, PART_BELL, PART_KEYBOARD, PART_USER,
             PART_SEARCH, PART_POWER, PART_DESKTOP };
 #define PART_FIRST  PART_APPS
 #define PART_LAST   PART_DESKTOP
@@ -196,6 +196,14 @@ static struct gfx_rect bell_rect(void)
     return gfx_rect_make(k.x - 2 - GLYPH_W, 0, GLYPH_W, PANEL_HEIGHT);
 }
 
+static struct gfx_rect network_rect(void)
+{
+    struct gfx_rect b = bell_rect();
+    if (!net_icon_shown())
+        return gfx_rect_make(b.x, 0, 0, PANEL_HEIGHT);
+    return gfx_rect_make(b.x - 2 - GLYPH_W, 0, GLYPH_W, PANEL_HEIGHT);
+}
+
 static struct gfx_rect part_rect(enum part p)
 {
     switch (p) {
@@ -203,6 +211,7 @@ static struct gfx_rect part_rect(enum part p)
     case PART_WINDOWS: return windows_rect();
     case PART_CLOCK:   return panel_clock_rect();
     case PART_BELL:    return bell_rect();
+    case PART_NETWORK: return network_rect();
     case PART_KEYBOARD: return keyboard_rect();
     case PART_USER:    return user_rect();
     case PART_SEARCH:  return search_rect();
@@ -229,6 +238,7 @@ static enum popup_kind part_popup(enum part p)
     case PART_CLOCK:   return POPUP_CALENDAR;
     case PART_POWER:   return POPUP_QUICK;
     case PART_BELL:    return POPUP_NOTIFY;
+    case PART_NETWORK: return POPUP_NETWORK;
     default:           return POPUP_NONE;
     }
 }
@@ -359,6 +369,10 @@ void panel_draw(struct gfx_surface *s)
 
     /* The right side: the layout in a little outlined box, your name,
      * search, power. */
+    if (net_icon_shown()) {
+        struct gfx_rect nr = network_rect();
+        draw_net_glyph(s, (float)nr.x + (float)nr.w / 2.0f, (float)mid, FLAT_TEXT);
+    }
     struct gfx_rect bl = bell_rect();
     float bx = (float)bl.x + (float)bl.w / 2.0f;
     draw_bell(s, bx, (float)mid, FLAT_TEXT);
@@ -805,6 +819,7 @@ static void activate_part(enum part p)
         break;
     case PART_POWER:   quick_toggle(power_rect()); break;
     case PART_BELL:    notify_center_toggle(bell_rect()); break;
+    case PART_NETWORK: net_flyout_toggle(network_rect()); break;
     case PART_DESKTOP: windows_show_desktop(); break;
     default:           break;
     }
