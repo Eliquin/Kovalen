@@ -121,7 +121,7 @@ enum syscall_number {
     SYS_CLIPBOARD_CLEAR = 56, /* (uint64_t expected_sequence; 0 = any)     -> 0 / -EAGAIN */
     /* Terminals (proc/terminal.h): a shell for a terminal window. OPEN
      * starts a new shell session, running as the caller, in folder `cwd`
-     * (NULL or "": "/"); the handle (READ|WRITE) is readable for
+     * (NULL or "": the caller's working directory); the handle (READ|WRITE) is readable for
      * SYS_HANDLE_WAIT when there is output, hung up when the shell has
      * ended. READ takes output without waiting (0: none now; -EPIPE: the
      * shell ended and everything was read). WRITE gives the shell and its
@@ -133,7 +133,29 @@ enum syscall_number {
     SYS_TERMINAL_OPEN   = 57, /* (const char *cwd)                         -> handle */
     SYS_TERMINAL_READ   = 58, /* (int handle, char *buffer, size_t capacity) -> bytes (0 = none now) */
     SYS_TERMINAL_WRITE  = 59, /* (int handle, const void *data, size_t size, unsigned kind) -> taken */
+    /* Logging in (session/session.h). LOGIN_INFO: anyone (fills `info`).
+     * LOGIN_TRY: only the login screen the session started; 0 = right
+     * (the program should exit now: the session takes over), -EACCES =
+     * wrong name or password (after a delay), -EPERM = not the login
+     * screen. LOGIN_LOGOUT: end the session of whoever is logged in -
+     * only they (or root) may. */
+    SYS_LOGIN           = 60, /* (uint32_t op, const char *name, const char *password,
+                               *  struct login_info *info)                -> 0 */
     SYS_COUNT
+};
+
+/* SYS_LOGIN. */
+#define LOGIN_INFO    0u
+#define LOGIN_TRY     1u
+#define LOGIN_LOGOUT  2u
+#define LOGIN_FLAG_DEFAULT_ROOT 1u      /* root's password is still "toor"     */
+#define LOGIN_FLAG_IN_MEMORY    2u      /* no disk: accounts and homes are
+                                         * forgotten at shutdown              */
+struct login_info {
+    uint32_t flags;
+    uint32_t accounts;                  /* how many there are                  */
+    char     last_name[32];             /* who logged in last ("" at first)    */
+    char     reserved[24];
 };
 
 /* Handle rights. */

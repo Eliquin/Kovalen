@@ -34,6 +34,8 @@
 #include "shell/clip.h"
 #include "proc/process.h"
 #include "proc/cred.h"
+#include "proc/accounts.h"
+#include "session/session.h"
 #include "mm/mem_stats.h"
 #include "proc/terminal.h"
 
@@ -365,11 +367,14 @@ static const struct command commands[] = {
     { "jobs",     cmd_jobs,     "list programs running in the background", false },
     { "whoami",   cmd_whoami,   "show which account the shell acts as", false },
     { "id",       cmd_id,       "the account's numbers: 'id', 'id root'", false },
-    { "su",       cmd_su,       "act as another account: 'su' (root), 'su user'; 'exit' goes back", false },
-    { "exit",     cmd_exit,     "go back to the account you had before 'su'", false },
-    { "sudo",     cmd_sudo,     "run one command as root: 'sudo format sata1'", false },
+    { "su",       cmd_su,       "act as another account: 'su' (root), 'su alice'; 'exit' goes back", false },
+    { "exit",     cmd_exit,     "go back to the account you had before 'su' (or log out)", false },
+    { "sudo",     cmd_sudo,     "run one command as root (asks root's password): 'sudo format sata1'", false },
+    { "logout",   cmd_logout,   "log out: everything you started ends, the login screen comes back", false },
+    { "passwd",   cmd_passwd,   "change your password; root: 'passwd alice' changes anyone's", false },
+    { "users",    cmd_users,    "accounts: 'users', 'users create alice', 'users delete alice'", ROOT },
     { "chmod",    cmd_chmod,    "change permissions: 'chmod 644 a.txt', 'chmod u+x', 'chmod go-w'", false },
-    { "chown",    cmd_chown,    "change a file's owner (root): 'chown user:users a.txt'", false },
+    { "chown",    cmd_chown,    "change a file's owner (root): 'chown alice:alice a.txt'", false },
     { "kill",     cmd_kill,     "stop a program by its process id, e.g. 'kill 3'", false },
     { "sleep",    cmd_sleep,    "sleep for some seconds, e.g. 'sleep 5'", false },
     { "pwd",      cmd_pwd,      "show the current directory", false },
@@ -449,23 +454,42 @@ static void shell_loop(struct shell_session *session)
     char line[SHELL_LINE_MAX];
     while (!session->ended) {
         jobs_reap();
-        /* '>' for user, '#' for root - the Unix sign that care is needed. */
-        bool root = shell_is_root();
+        /* "alice@learnos>" - '>' for an ordinary account, '#' for root:
+         * the Unix sign that care is needed. */
+        struct cred me = cred_current();
+        char name[ACCOUNT_NAME_MAX];
+        account_user_name(me.uid, name, sizeof name);
+        bool root = cred_is_root(&me);
         shell_color(root ? SHELL_RED : SHELL_GREEN);
-        kprintf(root ? "learnos# " : "learnos> ");
+        kprintf("%s@learnos%s ", name, root ? "#" : ">");
         shell_color(SHELL_WHITE);
         shell_read_line(line, sizeof line);
         shell_color(SHELL_GRAY);
         if (!session->ended)
             shell_execute(line);
+        if (session->terminal == NULL && session_logout_requested())
+            session->ended = true;
     }
 }
 
-void shell_run(void)
+void shell_run_session(void)
 {
-    kprintf("Type 'help' to see what you can do.\n\n");
-    for (;;)
-        shell_loop(shell_session());
+    struct shell_session *session = shell_session();
+    session->ended = false;
+    shell_loop(session);
+    session->ended = false;
+}
+
+void shell_console_reset(const char *cwd)
+{
+    struct shell_session *session = shell_console_session();
+    jobs_release_all();
+    while (session->su_depth > 0)
+        session->su_depth--;            /* (the caller sets the account) */
+    memset(session->su_stack, 0, sizeof session->su_stack);
+    line_history_clear(&session->history);
+    strlcpy(session->cwd, cwd, sizeof session->cwd);
+    session->ended = false;
 }
 
 /*

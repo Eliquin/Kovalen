@@ -25,6 +25,11 @@ struct shell_session *shell_session(void)
     return &console_session;
 }
 
+struct shell_session *shell_console_session(void)
+{
+    return &console_session;
+}
+
 int shell_split(char *line, const char **words, int max)
 {
     int count = 0;
@@ -108,6 +113,37 @@ void shell_read_line(char *line, size_t capacity)
             return;
         /* Ctrl+D on an empty line means nothing to the shell: keep going. */
     }
+}
+
+bool shell_read_secret(char *line, size_t capacity)
+{
+    struct shell_session *session = shell_session();
+    size_t length = 0;
+    bool ok = true;
+    for (;;) {
+        char c;
+        if (session->terminal == NULL) {
+            c = tty_getc();
+        } else if (terminal_read(session->terminal, &c, 1, false) < 0) {
+            session->ended = true;
+            ok = false;
+            break;
+        }
+        if (c == '\n' || c == '\r')
+            break;
+        if (c == '\b' || c == 0x7F) {
+            if (length > 0)
+                length--;
+            continue;
+        }
+        if ((unsigned char)c < 0x20)
+            continue;                   /* escape sequences, Tab, ... */
+        if (length + 1 < capacity)
+            line[length++] = c;
+    }
+    line[length] = '\0';
+    kprintf("\n");
+    return ok;
 }
 
 uint64_t shell_break_mark(void)

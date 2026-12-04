@@ -278,7 +278,7 @@ static const char *place_label(const char *name)
 {
     static const struct { const char *name, *label; } known[] = {
         { "bin", "Programs" }, { "res", "Resources" }, { "tmp", "Temporary files" },
-        { "disk", "Disk" },
+        { "disk", "Disk" }, { "home", "Homes" }, { "config", "Settings" },
     };
     for (size_t i = 0; i < sizeof known / sizeof known[0]; i++)
         if (strcmp(name, known[i].name) == 0)
@@ -314,6 +314,19 @@ static void load_places(void)
     strlcpy(p->path, "/", sizeof p->path);
     strlcpy(p->label, "Computer", sizeof p->label);
     strlcpy(p->detail, "/  (all volumes)", sizeof p->detail);
+
+    /* Your home: /home/NAME, which only you (and root) can see. */
+    struct account_entry me;
+    struct file_info home_info;
+    char home[FILE_PATH_MAX];
+    if (identity(&me) == 0 &&
+        snprintf(home, sizeof home, "/home/%s", me.name) < (int)sizeof home &&
+        file_stat(home, &home_info) == 0 && home_info.type == FILE_TYPE_DIR) {
+        p = &ui.places[ui.place_count++];
+        strlcpy(p->path, home, sizeof p->path);
+        snprintf(p->label, sizeof p->label, "Home (%s)", me.name);
+        snprintf(p->detail, sizeof p->detail, "%s  (yours alone)", home);
+    }
 
     struct listing root;
     if (listing_load(&root, "/") == 0) {

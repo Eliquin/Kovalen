@@ -70,6 +70,10 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+#include "proc/cred.h"
+
+struct login_info;
 
 #define SESSION_MAX_CRASHES      3
 #define SESSION_CRASH_WINDOW_MS  60000
@@ -108,9 +112,27 @@ enum session_end session_run(const char *const *argv, size_t argc, const char *c
 const char *session_end_name(enum session_end end);
 
 /*
- * The end of the boot: pick the desktop or the console as described
- * above, run it, and finally the shell. Never returns.
+ * The end of the boot, and from then on the computer's whole life: the
+ * login screen (or a login at the console), the person's desktop (or
+ * console shell) as them, and when they log out, everything of theirs
+ * ended and the login screen again. Never returns.
  */
 __attribute__((noreturn)) void session_start(void);
+
+/* Who is logged in: false if nobody is. `name` (may be NULL) gets the
+ * name, `out` (may be NULL) the credentials. */
+bool session_user(char *name, size_t size, struct cred *out);
+/* The credentials the session's programs get: the logged-in person's,
+ * or (nobody logged in: tests) the caller's own. */
+struct cred session_cred(void);
+
+/* Log out: ends the desktop; the console shell notices after the
+ * command it is running. */
+void session_request_logout(void);
+bool session_logout_requested(void);
+
+/* SYS_LOGIN (abi/syscall.h). */
+int64_t session_sys_login(uint32_t op, const char *name, const char *password,
+                          struct login_info *info);
 
 #endif

@@ -238,12 +238,40 @@ static void parent_of(const char *relative, char *out)
     out[n] = '\0';
 }
 
+/*
+ * Lock held. May `c` get to `relative` at all: x ("search") on every
+ * directory above it, from the filesystem's root down - as on Unix. A
+ * folder of mode 0700 keeps everything inside it private, however open
+ * the files in it are, and whichever way the path is spelled. (A missing
+ * directory is not an error here: the operation itself reports it.)
+ */
+static int check_traverse(struct filesystem *fs, const char *relative, const struct cred *c)
+{
+    char prefix[FILE_PATH_MAX];
+    size_t n = 0;                       /* the directory: relative[0..n) */
+    for (;;) {
+        memcpy(prefix, relative, n);
+        prefix[n] = '\0';
+        struct file_info info;
+        if (fs->ops->stat(fs, prefix, &info) < 0)
+            return 0;
+        if (info.type == FILE_TYPE_DIR && cred_check(c, &info, ACCESS_EXEC) < 0)
+            return -EACCES;
+        const char *slash = strchr(relative + (n > 0 ? n + 1 : 0), '/');
+        if (slash == NULL)
+            return 0;
+        n = (size_t)(slash - relative);
+    }
+}
+
 /* Lock held. May `c` do `want` to relative (which must exist)? */
 static int check_path(struct filesystem *fs, const char *relative, const struct cred *c,
                       unsigned want)
 {
     struct file_info info;
-    int err = fs->ops->stat(fs, relative, &info);
+    int err = check_traverse(fs, relative, c);
+    if (err == 0)
+        err = fs->ops->stat(fs, relative, &info);
     return err < 0 ? err : cred_check(c, &info, want);
 }
 
@@ -252,7 +280,8 @@ static int check_create(struct filesystem *fs, const char *relative, const struc
 {
     char parent[FILE_PATH_MAX];
     parent_of(relative, parent);
-    return check_path(fs, parent, c, ACCESS_WRITE);
+    int err = check_traverse(fs, relative, c);
+    return err < 0 ? err : check_path(fs, parent, c, ACCESS_WRITE);
 }
 
 /* Lock held. May `c` delete or rename `relative`: w on its directory,
@@ -262,7 +291,9 @@ static int check_remove(struct filesystem *fs, const char *relative, const struc
     char parent[FILE_PATH_MAX];
     parent_of(relative, parent);
     struct file_info dir, entry;
-    int err = fs->ops->stat(fs, parent, &dir);
+    int err = check_traverse(fs, relative, c);
+    if (err == 0)
+        err = fs->ops->stat(fs, parent, &dir);
     if (err == 0)
         err = cred_check(c, &dir, ACCESS_WRITE);
     if (err == 0)
@@ -280,7 +311,10 @@ static int check_open(struct filesystem *fs, const char *relative, unsigned flag
                       const struct cred *c)
 {
     struct file_info info;
-    int err = fs->ops->stat(fs, relative, &info);
+    int err = check_traverse(fs, relative, c);
+    if (err < 0)
+        return err;
+    err = fs->ops->stat(fs, relative, &info);
     if (err == -ENOENT)
         return (flags & FILE_CREATE) ? check_create(fs, relative, c) : 0;
     if (err < 0)
@@ -831,13 +865,17 @@ int vfs_fstat(struct vfs_file *file, struct file_info *out)
         err_;                                                                \
     })
 
-int vfs_stat(const char *path, struct file_info *out)
-{
-    return NAME_OP(path, false, fs->ops->stat(fs, relative, out));
-}
-
 /* The caller's credentials, for the checks in NAME_OP calls. */
 #define CALLER_MAY(check) (cred_is_root(&cred) ? 0 : (check))
+
+int vfs_stat(const char *path, struct file_info *out)
+{
+    struct cred cred = cred_current();
+    int err;
+    return NAME_OP(path, false,
+                   (err = CALLER_MAY(check_traverse(fs, relative, &cred))) < 0 ? err
+                   : fs->ops->stat(fs, relative, out));
+}
 
 int vfs_mkdir(const char *path)
 {
@@ -875,7 +913,9 @@ static int chmod_locked(struct filesystem *fs, const char *relative, uint32_t mo
                         const struct cred *c)
 {
     struct file_info info;
-    int err = fs->ops->stat(fs, relative, &info);
+    int err = cred_is_root(c) ? 0 : check_traverse(fs, relative, c);
+    if (err == 0)
+        err = fs->ops->stat(fs, relative, &info);
     if (err < 0)
         return err;
     if (!cred_is_root(c) && c->uid != info.uid)

@@ -470,7 +470,11 @@ KTEST(host_made_fat_volume_is_readable)
         return;
     void *data;
     size_t size;
-    KCHECK_EQ(vfs_read_whole("/disk/hello.txt", 4096, &data, &size), 0);
+    /* It became the system disk at boot: its loose files moved into
+     * root's home. */
+    struct file_info moved;
+    KCHECK_EQ(vfs_stat("/disk/hello.txt", &moved), -ENOENT);
+    KCHECK_EQ(vfs_read_whole("/disk/LearnOS/Home/root/hello.txt", 4096, &data, &size), 0);
     KCHECK_EQ(size, 20);
     KCHECK_EQ(memcmp(data, "hello from the host\n", 20), 0);
     kfree(data);

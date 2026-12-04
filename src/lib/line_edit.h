@@ -68,5 +68,9 @@ enum line_edit_result line_edit_feed(struct line_editor *editor, char byte);
 
 /* Add a line to a history (the editor does this itself on Enter). */
 void line_history_add(struct line_history *history, const char *line);
+/* Take back the newest line (it held a password), or all of them (the
+ * next person at the console mustn't see the last one's commands). */
+void line_history_forget_newest(struct line_history *history);
+void line_history_clear(struct line_history *history);
 
 #endif

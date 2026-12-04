@@ -359,7 +359,9 @@ int64_t sys_terminal_open(uint64_t cwd_address, uint64_t a2, uint64_t a3, uint64
     struct shell_start *start = kzalloc(sizeof *start);
     if (start == NULL)
         return -ENOMEM;
-    strlcpy(start->cwd, "/", sizeof start->cwd);
+    /* By default the caller's own folder (a terminal opened from the
+     * desktop starts in the person's home). */
+    strlcpy(start->cwd, self->cwd[0] == '/' ? self->cwd : "/", sizeof start->cwd);
     if (cwd_address != 0) {
         char typed[FILE_PATH_MAX];
         long n = copy_string_from_user(typed, (const char *)cwd_address, sizeof typed);

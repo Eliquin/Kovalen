@@ -58,6 +58,14 @@ static void test_identity(struct account_entry *me)
     EXPECT(account_list((void *)0xffffffff80000000ull, 2), -EFAULT);
     EXPECT(identity((void *)0x1000), -EFAULT);
 
+    /* Only the login screen the system started may try passwords. */
+    EXPECT(login_try("root", "toor"), -EPERM);
+    EXPECT(login_try("root", "wrong"), -EPERM);
+    /* A user sees only themselves and root in the account list. */
+    if (me->uid != 0)
+        for (long i = 0; i < n; i++)
+            EXPECT(list[i].uid == me->uid || list[i].uid == 0, 1);
+
     /* The process list shows our account. */
     static struct process_entry procs[PROCESS_LIST_MAX];
     long count = process_list(procs, PROCESS_LIST_MAX);
@@ -88,7 +96,7 @@ static void test_as_user(void)
         struct file_info info;
         EXPECT(file_fstat(h, &info), 0);
         EXPECT(info.uid, 1000);
-        EXPECT(info.gid, 100);
+        EXPECT(info.gid, 1000);             /* its own group */
         EXPECT(info.mode, 0644);
         handle_close(h);
     }
@@ -150,12 +158,12 @@ static void test_as_root(void)
         handle_close(h);
     EXPECT(file_chmod(MINE, 0000), 0);
     EXPECT(try_open(MINE, FILE_READ | FILE_WRITE), 0);  /* root: anyway */
-    EXPECT(file_chown(MINE, 1000, 100), 0);
+    EXPECT(file_chown(MINE, 1000, 1000), 0);
     struct file_info info;
     EXPECT(file_stat(MINE, &info), 0);
     EXPECT(info.uid, 1000);
-    EXPECT(file_chown(MINE, 4242, 100), -EINVAL);
-    EXPECT(file_chown(MINE, 0x100000000ull >> 1, 100), -EINVAL);
+    EXPECT(file_chown(MINE, 4242, 1000), -EINVAL);
+    EXPECT(file_chown(MINE, 0x100000000ull >> 1, 1000), -EINVAL);
     EXPECT(file_delete(MINE), 0);
 }
 

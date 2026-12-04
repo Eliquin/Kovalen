@@ -366,8 +366,8 @@ void about_open(void);
 /* Shut down (POWER_OFF) or restart (POWER_RESTART) now. Like Windows 7,
  * it doesn't ask first: the kernel saves the disks before power goes. */
 void power_action(unsigned action);
-/* Leave the desktop and go back to the console. */
-void exit_to_console(void);
+/* Log off: the session ends, the login screen comes back. */
+void log_off(void);
 
 /* ------------------------------------------------------------- ui.c -- */
 

@@ -1,0 +1,505 @@
+/*
+ * homes.c - /home and /config. See homes.h.
+ *
+ * STATE (under homes_lock)
+ *   ram        the RAM filesystem mounted at /home, or NULL
+ *   disk       the filesystem /home is bound to, or NULL
+ *   in_session someone is logged in: /home stays where it is
+ * After homes_init() exactly one of ram/disk is set (unless memory ran
+ * out: then there is no /home, and logging in says so).
+ *
+ * Everything here runs as root: it is the system arranging folders, not a
+ * user. Lock order: homes_lock, then the accounts' store lock (through
+ * accounts_set_store), then the filesystems' locks.
+ */
+#include "session/homes.h"
+#include "proc/accounts.h"
+#include "fs/vfs.h"
+#include "sync/mutex.h"
+#include "mm/kheap.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+#include "lib/format.h"
+#include "lib/klog.h"
+
+#define MAX_DEPTH  32
+#define MAX_MOVED  256                  /* loose entries moved at setup */
+
+static struct mutex homes_lock = MUTEX_INIT(homes_lock, "/home");
+static struct filesystem *ram;
+static struct filesystem *disk;
+static char disk_mount[FILE_PATH_MAX];  /* "/disk"                       */
+static bool in_session;
+static bool ready;                      /* homes_init() ran           */
+static bool config_bound;
+
+/* ------------------------------------------------------------ helpers -- */
+
+static struct cred become_root(bool *switched)
+{
+    *switched = cred_can_switch();
+    return *switched ? cred_set_current(CRED_ROOT) : CRED_ROOT;
+}
+
+static void restore(bool switched, struct cred old)
+{
+    if (switched)
+        cred_set_current(old);
+}
+
+static int ensure_dir(const char *path)
+{
+    struct file_info info;
+    int err = vfs_stat(path, &info);
+    if (err == 0)
+        return info.type == FILE_TYPE_DIR ? 0 : -ENOTDIR;
+    if (err != -ENOENT)
+        return err;
+    err = vfs_mkdir(path);
+    return err == -EEXIST ? 0 : err;
+}
+
+static bool exists(const char *path)
+{
+    struct file_info info;
+    return vfs_stat(path, &info) == 0;
+}
+
+/* The first FAT32 volume at /disk, /disk1, ... that can be written. */
+static struct filesystem *find_disk(char *path_out)
+{
+    char path[FILE_PATH_MAX];
+    struct filesystem *fs;
+    for (size_t i = 0; vfs_mount_at_index(i, path, &fs); i++) {
+        bool disk_path = strncmp(path, "/disk", 5) == 0 && strchr(path + 1, '/') == NULL;
+        if (disk_path && !fs->read_only && strcmp(fs->type, "fat32") == 0) {
+            strlcpy(path_out, path, FILE_PATH_MAX);
+            return fs;
+        }
+    }
+    return NULL;
+}
+
+static int delete_tree(const char *path, int depth)
+{
+    if (depth > MAX_DEPTH)
+        return -ENAMETOOLONG;
+    struct file_info info;
+    int err = vfs_stat(path, &info);
+    if (err < 0)
+        return err;
+    if (info.type != FILE_TYPE_DIR)
+        return vfs_unlink(path);
+    /* Names first, deleting after: deleting while reading a directory
+     * could skip entries. One at a time, from the start, until empty. */
+    struct file_entry *entry = kmalloc(sizeof *entry);
+    char *child = kmalloc(FILE_PATH_MAX);
+    if (entry == NULL || child == NULL) {
+        kfree(entry);
+        kfree(child);
+        return -ENOMEM;
+    }
+    for (;;) {
+        struct vfs_file *dir;
+        err = vfs_open(path, FILE_READ | FILE_DIRECTORY, &dir);
+        if (err < 0)
+            break;
+        int r = vfs_readdir(dir, entry);
+        vfs_close(dir);
+        if (r <= 0) {
+            err = r;
+            break;
+        }
+        if ((size_t)ksnprintf(child, FILE_PATH_MAX, "%s/%s", path, entry->name) >= FILE_PATH_MAX) {
+            err = -ENAMETOOLONG;
+            break;
+        }
+        err = entry->type == FILE_TYPE_DIR ? delete_tree(child, depth + 1) : vfs_unlink(child);
+        if (err < 0)
+            break;
+    }
+    kfree(entry);
+    kfree(child);
+    return err < 0 ? err : vfs_rmdir(path);
+}
+
+int homes_delete_tree(const char *path)
+{
+    return delete_tree(path, 0);
+}
+
+/* Give a folder in a RAM /home to its account (a FAT disk needs nothing:
+ * the place decides). */
+static void give(const char *path, uint32_t uid)
+{
+    if (ram != NULL) {
+        vfs_chown(path, uid, uid);
+        vfs_chmod(path, 0700);
+    }
+}
+
+/* ------------------------------------------------------ disk set up -- */
+
+/* Does the volume at `mount` look like one LearnOS (or anything) boots
+ * from? Its boot files must stay where the firmware looks. */
+static bool looks_bootable(const char *mount)
+{
+    static const char *const markers[] = {
+        "EFI", "boot", "limine.conf", "limine-bios.sys", "bootmgr", "syslinux.cfg",
+    };
+    char path[FILE_PATH_MAX];
+    for (size_t i = 0; i < sizeof markers / sizeof markers[0]; i++) {
+        ksnprintf(path, sizeof path, "%s/%s", mount, markers[i]);
+        if (exists(path))
+            return true;
+    }
+    return false;
+}
+
+static bool same_name(const char *a, const char *b)
+{
+    for (; *a && *b; a++, b++) {
+        char x = *a >= 'A' && *a <= 'Z' ? (char)(*a + 32) : *a;
+        char y = *b >= 'A' && *b <= 'Z' ? (char)(*b + 32) : *b;
+        if (x != y)
+            return false;
+    }
+    return *a == *b;
+}
+
+static bool never_moved(const char *name)
+{
+    static const char *const kept[] = {
+        "LearnOS", "System Volume Information", "$RECYCLE.BIN", "RECYCLER", ".Trashes",
+        ".Spotlight-V100", ".fseventsd",
+    };
+    for (size_t i = 0; i < sizeof kept / sizeof kept[0]; i++)
+        if (same_name(name, kept[i]))
+            return true;
+    return false;
+}
+
+/* The disk's loose files and folders go into root's home. */
+static void move_loose_files(const char *mount, const char *root_home)
+{
+    if (looks_bootable(mount)) {
+        klog_info("Homes: %s has boot files; its other files stay where they are "
+                  "(only root can see them)", mount);
+        return;
+    }
+    struct vfs_file *dir;
+    if (vfs_open(mount, FILE_READ | FILE_DIRECTORY, &dir) < 0)
+        return;
+    /* The names first (moving while reading the folder could skip some). */
+    char (*names)[FILE_NAME_MAX] = kmalloc(sizeof *names * MAX_MOVED);
+    size_t count = 0;
+    struct file_entry entry;
+    while (names != NULL && count < MAX_MOVED && vfs_readdir(dir, &entry) == 1)
+        if (!never_moved(entry.name))
+            strlcpy(names[count++], entry.name, FILE_NAME_MAX);
+    vfs_close(dir);
+    size_t moved = 0;
+    for (size_t i = 0; i < count; i++) {
+        char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
+        if ((size_t)ksnprintf(from, sizeof from, "%s/%s", mount, names[i]) >= sizeof from ||
+            (size_t)ksnprintf(to, sizeof to, "%s/%s", root_home, names[i]) >= sizeof to)
+            continue;
+        int err = vfs_rename(from, to);
+        if (err == 0)
+            moved++;
+        else
+            klog_warn("Homes: can't move %s into root's home (%s)", from, error_name(err));
+    }
+    kfree(names);
+    if (moved > 0)
+        klog_info("Homes: %lu file(s) and folder(s) that were on %s are now in %s",
+                  (uint64_t)moved, mount, root_home);
+}
+
+/*
+ * homes_lock held, as root. Make `mount` a system disk if it isn't yet:
+ * LearnOS/System, LearnOS/Home, LearnOS/Home/root - and the first time,
+ * the loose files into root's home.
+ */
+static int set_up_disk(const char *mount)
+{
+    char learnos[FILE_PATH_MAX], home[FILE_PATH_MAX], system[FILE_PATH_MAX];
+    char root_home[FILE_PATH_MAX], old_config[FILE_PATH_MAX], root_settings[FILE_PATH_MAX];
+    ksnprintf(learnos, sizeof learnos, "%s/LearnOS", mount);
+    ksnprintf(home, sizeof home, "%s/" HOMES_DISK_FOLDER, mount);
+    ksnprintf(system, sizeof system, "%s/" SYSTEM_DISK_FOLDER, mount);
+    ksnprintf(root_home, sizeof root_home, "%s/root", home);
+    ksnprintf(old_config, sizeof old_config, "%s/Config", learnos);
+    ksnprintf(root_settings, sizeof root_settings, "%s/" HOME_SETTINGS, root_home);
+
+    bool first_time = !exists(home);
+    int err = ensure_dir(learnos);
+    if (err == 0)
+        err = ensure_dir(system);
+    if (err == 0)
+        err = ensure_dir(home);
+    if (err == 0)
+        err = ensure_dir(root_home);
+    if (err < 0) {
+        klog_fail("Homes: can't set up %s (%s)", mount, error_name(err));
+        return err;
+    }
+    if (first_time) {
+        klog_info("Homes: setting up %s for accounts (first time)", mount);
+        move_loose_files(mount, root_home);
+        /* The settings everyone shared until now: root's. */
+        if (exists(old_config) && !exists(root_settings) &&
+            vfs_rename(old_config, root_settings) == 0)
+            klog_info("Homes: %s is now root's settings", old_config);
+        vfs_sync_all();
+    }
+    return 0;
+}
+
+/* homes_lock held, nobody logged in. Put /home on `fs` (mounted at
+ * `mount`). */
+static int use_disk(struct filesystem *fs, const char *mount)
+{
+    int err = set_up_disk(mount);
+    char folder[FILE_PATH_MAX], system[FILE_PATH_MAX];
+    ksnprintf(folder, sizeof folder, "%s/" HOMES_DISK_FOLDER, mount);
+    ksnprintf(system, sizeof system, "%s/" SYSTEM_DISK_FOLDER, mount);
+    if (err == 0 && ram != NULL) {
+        err = vfs_unmount(HOME_PATH);
+        if (err == 0)
+            ram = NULL;     /* (the RAM filesystem is freed by vfs_unmount) */
+    }
+    if (err == 0)
+        err = ensure_dir(HOME_PATH);
+    if (err == 0)
+        err = vfs_bind(HOME_PATH, folder);
+    if (err < 0) {
+        klog_warn("Homes: can't show %s as /home (%s)", folder, error_name(err));
+        return err;
+    }
+    disk = fs;
+    strlcpy(disk_mount, mount, sizeof disk_mount);
+    klog_ok("Homes: /home is %s", folder);
+    err = accounts_set_store(system);
+    if (err < 0)
+        klog_warn("Homes: the accounts can't be kept on the disk (%s); "
+                  "only in memory until shutdown", error_name(err));
+    return 0;
+}
+
+/* homes_lock held. /home in RAM. */
+static int use_ram(void)
+{
+    if (ram != NULL)
+        return 0;
+    struct filesystem *fs = ramfs_create(UID_ROOT, GID_ROOT, 0755);
+    if (fs == NULL)
+        return -ENOMEM;
+    ramfs_make_private(fs);
+    int err = ensure_dir(HOME_PATH);
+    if (err == 0)
+        err = vfs_mount(HOME_PATH, fs);
+    if (err < 0) {
+        mutex_lock(&fs->lock);
+        fs->ops->unmount(fs);
+        mutex_unlock(&fs->lock);
+        kfree(fs);
+        klog_fail("Homes: no /home at all (%s)", error_name(err));
+        return err;
+    }
+    ram = fs;
+    ensure_dir(HOME_PATH "/root");
+    give(HOME_PATH "/root", UID_ROOT);
+    accounts_set_store(NULL);
+    klog_info("Homes: no FAT32 disk to keep them on: /home and the accounts are in "
+              "memory until shutdown (see `format`, `mount`)");
+    return 0;
+}
+
+/* homes_lock held: a disk if there is one now (and nobody is logged in). */
+static void choose_locked(void)
+{
+    if (!ready || in_session || disk != NULL)
+        return;
+    char mount[FILE_PATH_MAX];
+    struct filesystem *fs = find_disk(mount);
+    if (fs != NULL && use_disk(fs, mount) == 0)
+        return;
+    use_ram();
+}
+
+/* -------------------------------------------------------------- API -- */
+
+void homes_init(void)
+{
+    bool switched;
+    struct cred old = become_root(&switched);
+    mutex_lock(&homes_lock);
+    ready = true;
+    choose_locked();
+    mutex_unlock(&homes_lock);
+    restore(switched, old);
+}
+
+void homes_refresh(void)
+{
+    bool switched;
+    struct cred old = become_root(&switched);
+    mutex_lock(&homes_lock);
+    choose_locked();
+    bool on_disk = disk != NULL;
+    mutex_unlock(&homes_lock);
+    if (on_disk)
+        accounts_reload();
+    restore(switched, old);
+}
+
+void homes_attach(void)
+{
+    /* Only between sessions: a session's home doesn't move under it. */
+    homes_refresh();
+}
+
+int homes_detach(struct filesystem *fs)
+{
+    bool switched;
+    struct cred old = become_root(&switched);
+    mutex_lock(&homes_lock);
+    int err = 0;
+    if (disk == fs) {
+        if (in_session) {
+            err = -EBUSY;
+        } else {
+            err = vfs_unmount(HOME_PATH);       /* the bind only */
+            if (err == 0) {
+                disk = NULL;
+                disk_mount[0] = '\0';
+                klog_info("Homes: the disk is leaving; /home is in memory now");
+                use_ram();
+            }
+        }
+    }
+    mutex_unlock(&homes_lock);
+    restore(switched, old);
+    return err;
+}
+
+int homes_create(const char *name, uint32_t uid)
+{
+    char path[FILE_PATH_MAX], settings[FILE_PATH_MAX];
+    if ((size_t)ksnprintf(path, sizeof path, HOME_PATH "/%s", name) >= sizeof path ||
+        (size_t)ksnprintf(settings, sizeof settings, "%s/" HOME_SETTINGS, path) >= sizeof settings)
+        return -ENAMETOOLONG;
+    bool switched;
+    struct cred old = become_root(&switched);
+    mutex_lock(&homes_lock);
+    int err = disk == NULL && ram == NULL ? -ENOENT : ensure_dir(path);
+    if (err == 0)
+        err = ensure_dir(settings);
+    if (err == 0) {
+        give(path, uid);
+        give(settings, uid);
+    }
+    mutex_unlock(&homes_lock);
+    restore(switched, old);
+    return err;
+}
+
+int homes_retire(const char *name, bool delete_files, char *kept_as, size_t size)
+{
+    char path[FILE_PATH_MAX];
+    if ((size_t)ksnprintf(path, sizeof path, HOME_PATH "/%s", name) >= sizeof path)
+        return -ENAMETOOLONG;
+    if (kept_as != NULL && size > 0)
+        kept_as[0] = '\0';
+    bool switched;
+    struct cred old = become_root(&switched);
+    mutex_lock(&homes_lock);
+    int err = 0;
+    if (!exists(path)) {
+        err = 0;
+    } else if (delete_files) {
+        err = delete_tree(path, 0);
+    } else {
+        /* "NAME.old" can never be an account's name ('.' isn't allowed),
+         * so the files stay root's - even if NAME is made again later. */
+        char new_path[FILE_PATH_MAX];
+        err = -EEXIST;
+        for (int n = 1; n < 100 && err == -EEXIST; n++) {
+            if (n == 1)
+                ksnprintf(new_path, sizeof new_path, "%s.old", path);
+            else
+                ksnprintf(new_path, sizeof new_path, "%s.old%d", path, n);
+            err = exists(new_path) ? -EEXIST : vfs_rename(path, new_path);
+        }
+        if (err == 0) {
+            give(new_path, UID_ROOT);
+            if (kept_as != NULL)
+                strlcpy(kept_as, new_path, size);
+        }
+    }
+    mutex_unlock(&homes_lock);
+    restore(switched, old);
+    return err;
+}
+
+int homes_session_begin(const char *name, uint32_t uid, char *home_out)
+{
+    char settings[FILE_PATH_MAX];
+    if ((size_t)ksnprintf(home_out, FILE_PATH_MAX, HOME_PATH "/%s", name) >= FILE_PATH_MAX ||
+        (size_t)ksnprintf(settings, sizeof settings, "%s/" HOME_SETTINGS, home_out) >= sizeof settings)
+        return -ENAMETOOLONG;
+    homes_refresh();
+    int err = homes_create(name, uid);
+    bool switched;
+    struct cred old = become_root(&switched);
+    mutex_lock(&homes_lock);
+    if (err == 0 && config_bound) {
+        vfs_unmount(CONFIG_PATH);
+        config_bound = false;
+    }
+    if (err == 0)
+        err = ensure_dir(CONFIG_PATH);
+    if (err == 0)
+        err = vfs_bind(CONFIG_PATH, settings);
+    if (err == 0) {
+        config_bound = true;
+        in_session = true;
+    } else {
+        klog_warn("Homes: can't show %s as /config (%s)", settings, error_name(err));
+        in_session = true;              /* logging in still works */
+        err = 0;
+    }
+    mutex_unlock(&homes_lock);
+    restore(switched, old);
+    return err;
+}
+
+void homes_session_end(void)
+{
+    bool switched;
+    struct cred old = become_root(&switched);
+    mutex_lock(&homes_lock);
+    if (config_bound) {
+        int err = vfs_unmount(CONFIG_PATH);
+        if (err == 0)
+            config_bound = false;
+        else
+            klog_warn("Homes: /config is still in use (%s)", error_name(err));
+    }
+    in_session = false;
+    mutex_unlock(&homes_lock);
+    restore(switched, old);
+}
+
+bool homes_where(char *out, size_t size)
+{
+    mutex_lock(&homes_lock);
+    bool kept = disk != NULL;
+    if (kept)
+        ksnprintf(out, size, "%s/" HOMES_DISK_FOLDER, disk_mount);
+    else if (size > 0)
+        out[0] = '\0';
+    mutex_unlock(&homes_lock);
+    return kept;
+}

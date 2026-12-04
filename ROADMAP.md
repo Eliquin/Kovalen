@@ -290,6 +290,21 @@ monolithic - see the kernel-types discussion in the project history.)
       console's escape codes, 1000 lines of scrollback, selection, copy
       and paste; "Open terminal" on the desktop, "Open terminal here" in
       Files
+- [x] **A login screen, accounts with passwords, private homes**: the
+      login screen (root / toor until changed) and the session loop -
+      login, desktop as that user, log off, login again; one session at a
+      time; logging out ends every program and empties the clipboard and
+      `/tmp`. Passwords as salted PBKDF2-HMAC-SHA-256 (30000 rounds),
+      compared in constant time, a growing wait after wrong ones; random
+      salts from RDRAND mixed with input timing. Accounts in
+      `LearnOS/System/accounts` on the FAT32 disk (written atomically) or
+      in RAM. `/home/NAME` per account, `/config` = its `Settings`; the
+      kernel hides other users' homes (FAT: owners by position in
+      `LearnOS/Home`, found by cluster so no spelling or 8.3 alias gets
+      around it; ramfs: a private top folder) and every path needs x on
+      each folder above it. Shell `users create|delete`, `passwd`,
+      `logout`; `su` and `sudo` ask for passwords. Bypass tests in
+      `src/session/homes_test.c`
 
 ---
 
@@ -312,7 +327,7 @@ time, each finished, tested and documented before the next.
 5. [ ] **A shared widget toolkit** (menus, buttons, check boxes, text
        fields, lists): every app has its own copy today
 6. [ ] **A Settings app**: wallpaper, mouse speed, date and time,
-       accounts - what the `config` tool does, with a window
+       accounts and passwords - what `config` and `users` do, with a window
 7. [ ] **Laptop power**: battery level, the lid, sleep (ACPI's AML
        interpreter - a big one)
 8. [ ] **Networking** on the laptop's wired port (Realtek RTL8168), IPv4,

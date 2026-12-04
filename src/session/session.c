@@ -18,11 +18,65 @@
 #include "lib/kprintf.h"
 #include "lib/klog.h"
 #include "lib/errno.h"
+#include "lib/string.h"
+#include "lib/sha256.h"
+#include "proc/accounts.h"
+#include "proc/clipboard.h"
+#include "proc/uaccess.h"
+#include "mm/kheap.h"
+#include "lib/format.h"
+#include "session/homes.h"
+#include "shell/common.h"
+#include "sync/spinlock.h"
+#include "fs/vfs.h"
 
 #define DESKTOP_PROGRAM "desktop"
+#define LOGIN_PROGRAM   "login"
+#define END_WAIT_MS     3000            /* for the programs to end at logout */
 /* After a crash, a short pause before the restart: the crashed desktop's
  * programs notice it is gone and close in the meantime. */
 #define RESTART_DELAY_MS 500
+
+/* ------------------------------------------------------------ state -- */
+
+/*
+ * Who is logged in, and the login screen's process. Under state_lock;
+ * written only by the session thread, except `pending` (by the login
+ * screen's SYS_LOGIN).
+ */
+static struct spinlock state_lock = SPINLOCK_INIT("session");
+static bool        logged_in;
+static struct cred user_cred;
+static char        user_name[ACCOUNT_NAME_MAX];
+static char        last_name[ACCOUNT_NAME_MAX];
+static int64_t     login_pid;               /* the login screen; 0: none   */
+static bool        pending;                 /* it logged someone in        */
+static struct cred pending_cred;
+static char        pending_name[ACCOUNT_NAME_MAX];
+static int64_t     desktop_pid;             /* the session's desktop, or 0 */
+static bool        logout_requested;
+
+struct cred session_cred(void)
+{
+    uint64_t flags = spin_lock_irqsave(&state_lock);
+    struct cred c = logged_in ? user_cred : cred_current();
+    spin_unlock_irqrestore(&state_lock, flags);
+    return c;
+}
+
+bool session_user(char *name, size_t size, struct cred *out)
+{
+    uint64_t flags = spin_lock_irqsave(&state_lock);
+    bool in = logged_in;
+    if (in) {
+        if (name != NULL)
+            strlcpy(name, user_name, size);
+        if (out != NULL)
+            *out = user_cred;
+    }
+    spin_unlock_irqrestore(&state_lock, flags);
+    return in;
+}
 
 const char *session_desktop_program(void)
 {
@@ -82,9 +136,9 @@ enum session_end session_run(const char *const *argv, size_t argc, const char *c
         struct process *p;
         /* SPAWN_FOREGROUND: it owns the screen and input from its first
          * instruction - nothing can slip in between (session.h). */
-        /* The desktop is the user's (proc/cred.h), whoever asks for it -
-         * even a shell that `su`-ed to root. */
-        struct cred user = CRED_USER;
+        /* The desktop is the logged-in user's, whoever asks for it - even
+         * a shell that `su`-ed to root. */
+        struct cred user = session_cred();
         int err = process_spawn_as(argv[0], argv, argc, NULL, cwd, SPAWN_FOREGROUND, &user,
                                    &p);
         if (err < 0) {
@@ -97,7 +151,9 @@ enum session_end session_run(const char *const *argv, size_t argc, const char *c
         /* jobs_wait_foreground gives our reference back, so keep one of
          * our own to ask afterwards HOW it was ended. */
         struct process *watched = process_find(process_pid(p));
+        __atomic_store_n(&desktop_pid, process_pid(p), __ATOMIC_RELEASE);
         int code = jobs_wait_foreground(p);
+        __atomic_store_n(&desktop_pid, 0, __ATOMIC_RELEASE);
         int64_t ended_by = watched != NULL ? process_ended_by(watched) : 0;
         if (watched != NULL)
             process_put(watched);
@@ -149,32 +205,319 @@ enum session_end session_run_desktop(const char *cwd)
     return session_run(argv, 1, cwd);
 }
 
-/* Why the console was chosen, or NULL to start the desktop. */
+/* ------------------------------------------------------------ login -- */
+
+int64_t session_sys_login(uint32_t op, const char *name, const char *password,
+                          struct login_info *info)
+{
+    struct process *me = process_current();
+    if (op == LOGIN_INFO) {
+        struct login_info out;
+        memset(&out, 0, sizeof out);
+        out.flags = (account_root_password_is_default() ? LOGIN_FLAG_DEFAULT_ROOT : 0) |
+                    (accounts_persistent() ? 0 : LOGIN_FLAG_IN_MEMORY);
+        out.accounts = (uint32_t)account_count();
+        uint64_t flags = spin_lock_irqsave(&state_lock);
+        strlcpy(out.last_name, last_name, sizeof out.last_name);
+        spin_unlock_irqrestore(&state_lock, flags);
+        return copy_to_user(info, &out, sizeof out) < 0 ? -EFAULT : 0;
+    }
+    if (op == LOGIN_LOGOUT) {
+        struct cred caller = me != NULL ? process_cred(me) : cred_current();
+        uint64_t flags = spin_lock_irqsave(&state_lock);
+        int err = !logged_in ? -ENOENT
+                : cred_is_root(&caller) || caller.uid == user_cred.uid ? 0 : -EPERM;
+        spin_unlock_irqrestore(&state_lock, flags);
+        if (err == 0)
+            session_request_logout();
+        return err;
+    }
+    if (op != LOGIN_TRY)
+        return -EINVAL;
+
+    /* Only the login screen the session is waiting for. */
+    uint64_t flags = spin_lock_irqsave(&state_lock);
+    bool allowed = me != NULL && login_pid != 0 && process_pid(me) == login_pid && !pending;
+    spin_unlock_irqrestore(&state_lock, flags);
+    if (!allowed)
+        return -EPERM;
+
+    char user[ACCOUNT_NAME_MAX], secret[ACCOUNT_PASSWORD_MAX + 1];
+    long n = copy_string_from_user(user, name, sizeof user);
+    if (n < 0)
+        return n == -ENAMETOOLONG ? -EACCES : n;
+    n = copy_string_from_user(secret, password, sizeof secret);
+    if (n < 0) {
+        secure_zero(secret, sizeof secret);
+        return n == -ENAMETOOLONG ? -EACCES : n;
+    }
+    struct cred who;
+    int err = account_check_password(user, secret, &who);
+    secure_zero(secret, sizeof secret);
+    if (err < 0)
+        return err;
+    flags = spin_lock_irqsave(&state_lock);
+    pending = true;
+    pending_cred = who;
+    strlcpy(pending_name, user, sizeof pending_name);
+    spin_unlock_irqrestore(&state_lock, flags);
+    return 0;
+}
+
+void session_request_logout(void)
+{
+    uint64_t flags = spin_lock_irqsave(&state_lock);
+    logout_requested = logged_in;
+    int64_t pid = desktop_pid;
+    spin_unlock_irqrestore(&state_lock, flags);
+    /* The desktop ending is the end of a graphical session. (In the
+     * console, the shell checks logout_requested after each command.) */
+    if (pid != 0) {
+        struct process *p = process_find(pid);
+        if (p != NULL) {
+            process_kill(p);
+            process_put(p);
+        }
+    }
+}
+
+bool session_logout_requested(void)
+{
+    return __atomic_load_n(&logout_requested, __ATOMIC_ACQUIRE);
+}
+
+enum login_result { LOGIN_DONE, LOGIN_NONE, LOGIN_BROKEN };
+
+/* The login screen: a program running as nobody. */
+static enum login_result login_graphical(void)
+{
+    const char *argv[] = { LOGIN_PROGRAM };
+    struct process *p;
+    struct cred nobody = CRED_NOBODY;
+    int err = process_spawn_as(LOGIN_PROGRAM, argv, 1, NULL, "/", SPAWN_FOREGROUND, &nobody, &p);
+    if (err < 0) {
+        klog_fail("Session: can't start the login screen: %s", error_name(err));
+        return LOGIN_BROKEN;
+    }
+    uint64_t flags = spin_lock_irqsave(&state_lock);
+    login_pid = process_pid(p);
+    pending = false;
+    spin_unlock_irqrestore(&state_lock, flags);
+    klog_info("Session: login screen started (process %ld)", process_pid(p));
+    int code = jobs_wait_foreground(p);
+    flags = spin_lock_irqsave(&state_lock);
+    login_pid = 0;
+    bool done = pending;
+    pending = false;
+    if (done) {
+        logged_in = true;
+        logout_requested = false;
+        user_cred = pending_cred;
+        strlcpy(user_name, pending_name, sizeof user_name);
+        strlcpy(last_name, pending_name, sizeof last_name);
+    }
+    spin_unlock_irqrestore(&state_lock, flags);
+    if (done)
+        return LOGIN_DONE;
+    if (EXIT_IS_CRASH(code)) {
+        klog_warn("Session: the login screen crashed: %s",
+                  exception_name_of(EXIT_CRASH_VECTOR(code)));
+        return LOGIN_BROKEN;
+    }
+    klog_info("Session: the login screen ended (exit code %d) without a login", code);
+    return LOGIN_NONE;
+}
+
+/* At the console: "login:", "Password:". */
+static void login_console(void)
+{
+    char name[SHELL_LINE_MAX], secret[ACCOUNT_PASSWORD_MAX + 1];
+    kprintf("\n");
+    if (account_root_password_is_default())
+        kprintf("(root's password is still the built-in one; change it with 'passwd')\n");
+    for (;;) {
+        shell_color(SHELL_WHITE);
+        kprintf("LearnOS login: ");
+        shell_read_line(name, sizeof name);
+        line_history_clear(&shell_session()->history);
+        shell_color(SHELL_GRAY);
+        if (name[0] == '\0')
+            continue;
+        kprintf("Password: ");
+        shell_read_secret(secret, sizeof secret);
+        struct cred who;
+        int err = account_check_password(name, secret, &who);
+        secure_zero(secret, sizeof secret);
+        if (err == 0) {
+            uint64_t flags = spin_lock_irqsave(&state_lock);
+            logged_in = true;
+            logout_requested = false;
+            user_cred = who;
+            strlcpy(user_name, name, sizeof user_name);
+            strlcpy(last_name, name, sizeof last_name);
+            spin_unlock_irqrestore(&state_lock, flags);
+            return;
+        }
+        kprintf("Wrong name or password.\n\n");
+    }
+}
+
+/* ----------------------------------------------------------- logout -- */
+
+/* Stop every program (all of them are the user's: one session at a
+ * time), and wait for them to be gone. */
+static void end_all_programs(void)
+{
+    struct process_entry *list = kmalloc(sizeof *list * 64);
+    if (list == NULL)
+        return;
+    uint64_t start = timer_uptime_ms();
+    for (;;) {
+        size_t count = process_list(list, 64, 0);
+        size_t running = 0;
+        for (size_t i = 0; i < count; i++) {
+            if (list[i].state != PROCESS_ENTRY_RUNNING)
+                continue;
+            running++;
+            struct process *p = process_find(list[i].pid);
+            if (p != NULL) {
+                process_kill(p);
+                process_put(p);
+            }
+        }
+        if (running == 0 || timer_uptime_ms() - start > END_WAIT_MS)
+            break;
+        thread_sleep_ms(20);
+    }
+    kfree(list);
+}
+
+/* Empty /tmp: the next person mustn't find this one's files. */
+static void empty_tmp(void)
+{
+    struct vfs_file *dir;
+    struct file_entry entry;
+    char path[FILE_PATH_MAX];
+    for (int i = 0; i < 4096; i++) {
+        if (vfs_open("/tmp", FILE_READ | FILE_DIRECTORY, &dir) < 0)
+            return;
+        int r = vfs_readdir(dir, &entry);
+        vfs_close(dir);
+        if (r <= 0)
+            return;
+        ksnprintf(path, sizeof path, "/tmp/%s", entry.name);
+        if (homes_delete_tree(path) < 0)
+            return;                     /* (in use: leave the rest) */
+    }
+}
+
+static void logout(void)
+{
+    char name[ACCOUNT_NAME_MAX];
+    session_user(name, sizeof name, NULL);
+    cred_set_current(CRED_ROOT);
+    end_all_programs();
+    jobs_release_all();
+    clipboard_clear(0);
+    empty_tmp();
+    homes_session_end();
+    account_session_set(UID_ROOT);
+    uint64_t flags = spin_lock_irqsave(&state_lock);
+    logged_in = false;
+    logout_requested = false;
+    memset(&user_cred, 0, sizeof user_cred);
+    user_name[0] = '\0';
+    spin_unlock_irqrestore(&state_lock, flags);
+    shell_console_reset("/");
+    vfs_sync_all();
+    kprintf("\f");                     /* nothing of theirs left on the screen */
+    klog_info("Session: '%s' logged out", name);
+}
+
+/* --------------------------------------------------------- sessions -- */
+
+/* Someone is logged in: their desktop (or the console) until they log
+ * out. */
+static void user_session(bool graphical)
+{
+    char name[ACCOUNT_NAME_MAX], home[FILE_PATH_MAX];
+    struct cred who;
+    session_user(name, sizeof name, &who);
+    int err = homes_session_begin(name, who.uid, home);
+    if (err < 0) {
+        klog_warn("Session: no home folder for '%s' (%s)", name, error_name(err));
+        strlcpy(home, "/", sizeof home);
+    }
+    account_session_set(who.uid);
+    klog_info("Session: '%s' logged in", name);
+    cred_set_current(who);
+    shell_console_reset(home);
+    if (graphical) {
+        enum session_end end = session_run_desktop(home);
+        if (end == SESSION_LEFT || session_logout_requested()) {
+            logout();
+            return;
+        }
+        kprintf("\nThe desktop %s. You are at the console; 'desktop' tries again,\n"
+                "'log problems' shows what went wrong, 'logout' logs you out.\n",
+                session_end_name(end));
+    } else {
+        kprintf("Welcome, %s. Type 'help' to see what you can do; 'logout' when you "
+                "are done.\n\n", name);
+    }
+    shell_run_session();
+    logout();
+}
+
+/* Why the console was chosen, or NULL for the graphical login. */
 static const char *console_reason(void)
 {
     if (boot_cmdline_has("console"))
         return "the boot menu asked for the console";
-    return session_desktop_unavailable();
+    const char *reason = session_desktop_unavailable();
+    if (reason != NULL)
+        return reason;
+    const void *image;
+    size_t size;
+    if (!program_find(LOGIN_PROGRAM, &image, &size))
+        return "the login program is not on the boot disk";
+    return NULL;
 }
 
 void session_start(void)
 {
-    /* From here on this thread is the person at the computer: the
-     * desktop and the console shell act as `user` (shell/users.c has su
-     * and sudo). Everything before - the boot - ran as root. */
-    cred_set_current(CRED_USER);
+    /* The session itself acts as root: it arranges the homes and starts
+     * the login screen. Whoever logs in gets their own credentials. */
+    cred_set_current(CRED_ROOT);
     const char *reason = console_reason();
-    if (reason == NULL) {
-        klog_info("Session: starting the desktop");
-        enum session_end end = session_run_desktop("/");
-        if (end != SESSION_LEFT) {
-            /* The user didn't ask for the console: say why they got it. */
-            kprintf("\nThe desktop %s. You are at the console; 'desktop' tries again,\n"
-                    "'log problems' shows what went wrong.\n", session_end_name(end));
-        }
-        klog_info("Session: console (after the desktop %s)", session_end_name(end));
-    } else {
+    bool graphical = reason == NULL;
+    if (graphical)
+        klog_info("Session: starting the login screen");
+    else
         klog_info("Session: console, because %s", reason);
+    uint64_t broken_times[SESSION_MAX_CRASHES];
+    int broken_count = 0;
+    for (;;) {
+        homes_refresh();
+        if (graphical) {
+            enum login_result r = login_graphical();
+            if (r == LOGIN_DONE) {
+                user_session(true);
+                continue;
+            }
+            if (r == LOGIN_BROKEN &&
+                too_many_crashes(broken_times, &broken_count, timer_uptime_ms())) {
+                klog_fail("Session: the login screen keeps failing; using the console");
+                graphical = false;
+            }
+            if (r == LOGIN_BROKEN && graphical) {
+                thread_sleep_ms(RESTART_DELAY_MS);
+                continue;
+            }
+            /* Ended on purpose (Ctrl+Alt+Backspace): log in at the
+             * console this once. */
+        }
+        login_console();
+        user_session(false);
     }
-    shell_run();
 }

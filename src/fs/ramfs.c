@@ -49,7 +49,19 @@ struct ram_node {
 struct ramfs {
     struct ram_node *root;
     uint64_t         pages_used;
+    /* Private folders (ramfs_make_private): the root's entries are seen
+     * only by their owner and root - /home without a disk. */
+    bool             private_root;
 };
+
+/* Is the root's entry `c` hidden from the calling thread? */
+static bool hidden(const struct ramfs *r, const struct ram_node *dir, const struct ram_node *c)
+{
+    if (!r->private_root || dir != r->root)
+        return false;
+    struct cred me = cred_current();
+    return !cred_is_root(&me) && me.uid != c->uid;
+}
 
 static int64_t now(void)
 {
@@ -133,7 +145,7 @@ static struct ram_node *walk(struct ramfs *r, const char *path, struct ram_node 
             return n;
         }
         struct ram_node *c = child(n, p, (size_t)(end - p));
-        if (c == NULL) {
+        if (c == NULL || hidden(r, n, c)) {
             *error = -ENOENT;
             return NULL;
         }
@@ -313,6 +325,9 @@ static int ramfs_readdir(struct vfs_file *file, uint64_t *cookie, struct file_en
         if (index++ < *cookie)
             continue;
         struct ram_node *c = list_entry(node, struct ram_node, sibling);
+        (*cookie)++;
+        if (hidden(ramfs_of(file->fs), dir, c))
+            continue;
         strlcpy(out->name, c->name, sizeof out->name);
         struct file_info info;
         fill_info(c, &info);
@@ -324,7 +339,6 @@ static int ramfs_readdir(struct vfs_file *file, uint64_t *cookie, struct file_en
         out->uid = info.uid;
         out->gid = info.gid;
         out->reserved = 0;
-        (*cookie)++;
         return 1;
     }
     return 0;
@@ -491,4 +505,9 @@ struct filesystem *ramfs_create(uint32_t uid, uint32_t gid, uint32_t mode)
     r->root = root;
     vfs_filesystem_init(fs, &ramfs_ops, "ramfs", r);
     return fs;
+}
+
+void ramfs_make_private(struct filesystem *fs)
+{
+    ramfs_of(fs)->private_root = true;
 }

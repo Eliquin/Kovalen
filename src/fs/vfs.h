@@ -187,6 +187,9 @@ struct vfs_file *vfs_file_from_object(struct kobject *object);
 /* The RAM filesystem (ramfs.c): its root directory belongs to uid/gid
  * with `mode` (e.g. 01777 for /tmp). And the boot programs (bootfs.c). */
 struct filesystem *ramfs_create(uint32_t uid, uint32_t gid, uint32_t mode);
+/* Its top folder's entries are seen only by their owners and root (the
+ * folders in /home, when there is no disk to keep them on). */
+void ramfs_make_private(struct filesystem *fs);
 /* A bootfs showing the boot modules of one folder (BOOT_FOLDER_PROGRAMS or
  * BOOT_FOLDER_RESOURCES, proc/programs.h). */
 struct filesystem *bootfs_create(const char *folder);

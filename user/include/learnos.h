@@ -229,6 +229,14 @@ static inline long terminal_read(int handle, char *buffer, size_t capacity)
 static inline long terminal_write(int handle, const void *data, size_t size, unsigned kind)
 { return syscall4(SYS_TERMINAL_WRITE, handle, data, size, kind); }
 
+/* Logging in (only the login screen may LOGIN_TRY), and logging off. */
+static inline int login_info(struct login_info *info)
+{ return (int)syscall4(SYS_LOGIN, LOGIN_INFO, 0, 0, info); }
+static inline int login_try(const char *name, const char *password)
+{ return (int)syscall4(SYS_LOGIN, LOGIN_TRY, name, password, 0); }
+static inline int logout(void)
+{ return (int)syscall4(SYS_LOGIN, LOGIN_LOGOUT, 0, 0, 0); }
+
 static inline int input_open(void)
 { return (int)syscall1(SYS_INPUT_OPEN, 0); }
 /* Up to `max` events; waits up to `timeout_ms` (TIMEOUT_FOREVER, or 0 to

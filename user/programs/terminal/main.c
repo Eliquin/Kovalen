@@ -385,7 +385,7 @@ int main(int argc, char **argv)
         printf("terminal: out of memory\n");
         return 1;
     }
-    app.shell = terminal_open(argc == 2 ? argv[1] : "/");
+    app.shell = terminal_open(argc == 2 ? argv[1] : NULL);
     if (app.shell < 0) {
         static const char text[] = "\x1b[91mThe shell could not be started: ";
         grid_feed(&app.grid, text, sizeof text - 1);

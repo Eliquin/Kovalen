@@ -5,34 +5,40 @@
  *   id [name]                    the numbers: uid, gid, and the names
  *   su [name]                    act as another account (root if none)
  *   exit                         go back to the account before `su`
+ *                                (none: log out, or close the window)
  *   sudo COMMAND                 run one command as root
+ *   logout                       end the session: back to the login
+ *   passwd [name]                change a password (root: anyone's)
+ *   users                        root: list, create and delete accounts
  *   chmod MODE PATH...           change permissions: 755, u+x, go-w, +t
  *   chown USER[:GROUP] PATH...   change the owner (root only)
  *
  * HOW THE SHELL'S ACCOUNT WORKS
- * The console shell is a kernel thread acting for the person at the
- * computer: it starts as `user` (session.c) and every file operation it
- * does is checked as the credentials of its thread (proc/cred.h). `su`
- * and `sudo` simply change those credentials - which is why only a KERNEL
- * thread may do it (a program's credentials are fixed when it starts).
+ * The console shell is a kernel thread acting for whoever logged in
+ * (session/session.c), and every file operation it does is checked as
+ * the credentials of its thread (proc/cred.h). `su` and `sudo` simply
+ * change those credentials - which is why only a KERNEL thread may do it
+ * (a program's credentials are fixed when it starts).
  *
  * Programs started from the shell (`run`) get the shell's credentials at
  * that moment: `sudo run hello` runs hello as root, and it stays root
  * even after sudo returns.
  *
- * NO PASSWORD - ON PURPOSE
- * LearnOS has one person at one computer and no login screen, so there is
- * nobody to keep out at the keyboard: `su` asks nothing, like an
- * administrator's elevation prompt on Windows. What the accounts DO
- * protect against is the far more common danger - a program (or a typo)
- * running as `user` damaging what the system needs. The protection a
- * password adds only matters once several people share a machine; the
- * account table in cred.c is where that would start.
+ * PASSWORDS
+ * `su NAME` asks for NAME's password, `sudo` for root's - unless the
+ * shell already acts as root (root may become anyone). Passwords are
+ * read without showing them and never kept in the history; a command
+ * line that had one in it (`users create bob secret`) is taken out of
+ * the history too.
  */
 #include "shell/users.h"
 #include "shell/common.h"
 #include "shell/shell.h"
 #include "proc/cred.h"
+#include "proc/accounts.h"
+#include "session/session.h"
+#include "session/homes.h"
+#include "lib/sha256.h"
 #include "fs/vfs.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
@@ -105,6 +111,50 @@ static int words_of(const char *args, char *line, const char **words, const char
     return count;
 }
 
+/* ---------------------------------------------------------- passwords -- */
+
+/* Ask for `name`'s password and check it. True if right. */
+static bool ask_password(const char *prompt, const char *name)
+{
+    char secret[ACCOUNT_PASSWORD_MAX + 1];
+    kprintf("%s", prompt);
+    if (!shell_read_secret(secret, sizeof secret)) {
+        secure_zero(secret, sizeof secret);
+        return false;
+    }
+    int err = account_check_password(name, secret, NULL);
+    secure_zero(secret, sizeof secret);
+    if (err < 0)
+        kprintf("Wrong password.\n");
+    return err == 0;
+}
+
+/* Ask for a new password twice. True with it in `out` (the caller
+ * zeroes it). */
+static bool ask_new_password(char *out, size_t size)
+{
+    char again[ACCOUNT_PASSWORD_MAX + 1];
+    kprintf("New password: ");
+    if (!shell_read_secret(out, size))
+        return false;
+    if (out[0] == '\0') {
+        kprintf("No password given; nothing changed.\n");
+        return false;
+    }
+    kprintf("The same again: ");
+    bool ok = shell_read_secret(again, sizeof again) && strcmp(out, again) == 0;
+    secure_zero(again, sizeof again);
+    if (!ok)
+        kprintf("The two don't match; nothing changed.\n");
+    return ok;
+}
+
+/* The command line just run had a password in it: out of the history. */
+static void forget_command_line(void)
+{
+    line_history_forget_newest(&shell_session()->history);
+}
+
 /* -------------------------------------------------------------- whoami -- */
 
 void cmd_whoami(const char *args)
@@ -140,15 +190,21 @@ void cmd_su(const char *args)
 {
     const char *name = *args != '\0' ? args : "root";
     struct account_entry a;
-    if (!find_user(name, &a)) {
-        kprintf("su: no account '%s'. 'id root' and 'id user' show the two there are.\n",
-                name);
+    if (!find_user(name, &a) || a.uid == UID_NOBODY) {
+        kprintf("su: no account '%s'\n", name);
         return;
     }
     struct shell_session *session = shell_session();
     if (session->su_depth == SU_DEPTH) {
         kprintf("su: %d nested su's is the limit; 'exit' leaves one\n", SU_DEPTH);
         return;
+    }
+    /* Root may become anyone; anyone else needs that account's password. */
+    if (!shell_is_root()) {
+        char prompt[ACCOUNT_NAME_MAX + 32];
+        ksnprintf(prompt, sizeof prompt, "%s's password: ", a.name);
+        if (!ask_password(prompt, a.name))
+            return;
     }
     session->su_stack[session->su_depth++] = cred_set_current((struct cred){ a.uid, a.gid });
     kprintf("You are %s now; 'exit' goes back.\n", a.name);
@@ -159,12 +215,8 @@ void cmd_exit(const char *args)
     (void)args;
     struct shell_session *session = shell_session();
     if (session->su_depth == 0) {
-        if (session->terminal != NULL) {
-            session->ended = true;      /* closes the terminal window */
-            return;
-        }
-        /* The console IS the session: there is nothing to leave to. */
-        kprintf("exit: no 'su' to leave. 'shutdown' or 'reboot' end the session.\n");
+        /* A terminal window closes; the console logs out. */
+        session->ended = true;
         return;
     }
     cred_set_current(session->su_stack[--session->su_depth]);
@@ -194,11 +246,202 @@ void cmd_sudo(const char *args)
             return;
         }
     }
+    if (!shell_is_root() && !ask_password("root's password: ", "root"))
+        return;
     char line[SHELL_LINE_MAX];
     strlcpy(line, args, sizeof line);
     struct cred old = cred_set_current(CRED_ROOT);
     shell_execute(line);
     cred_set_current(old);
+}
+
+/* -------------------------------------------------------------- logout -- */
+
+void cmd_logout(const char *args)
+{
+    (void)args;
+    struct shell_session *session = shell_session();
+    if (!session_user(NULL, 0, NULL)) {
+        kprintf("logout: nobody is logged in\n");
+        return;
+    }
+    if (session->terminal != NULL) {
+        /* The whole session: the desktop goes, and this window with it. */
+        session_request_logout();
+        session->ended = true;
+        return;
+    }
+    session_request_logout();
+    session->ended = true;
+}
+
+/* -------------------------------------------------------------- passwd -- */
+
+void cmd_passwd(const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    int count = words_of(args, line, words, "passwd");
+    if (count < 0)
+        return;
+    if (count > 1) {
+        kprintf("Usage: passwd [name]   (it asks for the new password)\n");
+        return;
+    }
+    struct cred me = cred_current();
+    char own[ACCOUNT_NAME_MAX];
+    account_user_name(me.uid, own, sizeof own);
+    const char *name = count == 1 ? words[0] : own;
+    struct account_entry a;
+    if (!account_by_name(name, &a) || a.uid == UID_NOBODY) {
+        kprintf("passwd: no account '%s'\n", name);
+        return;
+    }
+    if (!cred_is_root(&me)) {
+        if (a.uid != me.uid) {
+            kprintf("passwd: only root may change someone else's password\n");
+            return;
+        }
+        if (!ask_password("Current password: ", name))
+            return;
+    }
+    char secret[ACCOUNT_PASSWORD_MAX + 1];
+    if (ask_new_password(secret, sizeof secret)) {
+        int err = account_set_password(name, secret);
+        if (err == 0)
+            kprintf("The password of %s was changed%s.\n", name,
+                    accounts_persistent() ? "" : " (kept in memory only: no system disk)");
+        else if (err == -EINVAL)
+            kprintf("passwd: a password is 1-%d characters, no control characters\n",
+                    ACCOUNT_PASSWORD_MAX);
+        else
+            kprintf("passwd: %s\n", error_name(err));
+    }
+    secure_zero(secret, sizeof secret);
+}
+
+/* --------------------------------------------------------------- users -- */
+
+static void users_list(void)
+{
+    struct account_entry a;
+    char where[FILE_PATH_MAX];
+    bool kept = homes_where(where, sizeof where);
+    kprintf("  uid   name\n");
+    for (size_t i = 0; account_at(i, &a); i++)
+        kprintf("  %-5u %s%s\n", a.uid, a.name,
+                a.uid == UID_ROOT && account_root_password_is_default()
+                    ? "   (built-in password: change it with 'passwd')" : "");
+    kprintf("Homes: %s\n", kept ? where : "/home, in memory (no FAT32 disk): forgotten at "
+                                           "shutdown");
+}
+
+static void users_create(const char *name, const char *given)
+{
+    if (!account_name_valid(name)) {
+        kprintf("users: '%s' can't be a name: 1-31 of a-z 0-9 _ -, starting with a letter,\n"
+                "       and not one of the reserved ones (root, nobody, login, ...)\n", name);
+        return;
+    }
+    struct account_entry existing;
+    if (account_by_name(name, &existing)) {
+        kprintf("users: '%s' exists already\n", name);
+        return;
+    }
+    char secret[ACCOUNT_PASSWORD_MAX + 1];
+    if (given != NULL) {
+        strlcpy(secret, given, sizeof secret);
+    } else if (!ask_new_password(secret, sizeof secret)) {
+        secure_zero(secret, sizeof secret);
+        return;
+    }
+    uint32_t uid;
+    int err = account_create(name, secret, &uid);
+    secure_zero(secret, sizeof secret);
+    if (err == -EINVAL) {
+        kprintf("users: a password is 1-%d characters, no control characters\n",
+                ACCOUNT_PASSWORD_MAX);
+        return;
+    }
+    if (err == -ENOSPC) {
+        kprintf("users: %d accounts is the most there can be\n", ACCOUNT_LIST_MAX);
+        return;
+    }
+    if (err < 0) {
+        kprintf("users: can't create '%s': %s\n", name, error_name(err));
+        return;
+    }
+    err = homes_create(name, uid);
+    kprintf("Account '%s' created (uid %u). Home: /home/%s%s\n", name, uid, name,
+            err < 0 ? " - which could not be made now; it will be at the first login" : "");
+    if (!accounts_persistent())
+        kprintf("No system disk: the account is kept in memory only, until shutdown.\n");
+}
+
+static void users_delete(const char *name, bool delete_home)
+{
+    struct account_entry a;
+    if (strcmp(name, "root") == 0) {
+        kprintf("users: root can't be deleted\n");
+        return;
+    }
+    if (!account_by_name(name, &a)) {
+        kprintf("users: no account '%s'\n", name);
+        return;
+    }
+    char current[ACCOUNT_NAME_MAX];
+    if (session_user(current, sizeof current, NULL) && strcmp(current, name) == 0) {
+        kprintf("users: '%s' is logged in now\n", name);
+        return;
+    }
+    int err = account_delete(name);
+    if (err < 0) {
+        kprintf("users: can't delete '%s': %s\n", name, error_name(err));
+        return;
+    }
+    char kept[FILE_PATH_MAX];
+    err = homes_retire(name, delete_home, kept, sizeof kept);
+    if (err < 0)
+        kprintf("Account '%s' deleted; its home could not be %s: %s\n", name,
+                delete_home ? "deleted" : "kept", error_name(err));
+    else if (delete_home)
+        kprintf("Account '%s' and its home deleted.\n", name);
+    else if (kept[0] != '\0')
+        kprintf("Account '%s' deleted. Its files are root's now, in %s\n", name, kept);
+    else
+        kprintf("Account '%s' deleted.\n", name);
+}
+
+void cmd_users(const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    int count = words_of(args, line, words, "users");
+    if (count < 0)
+        return;
+    if (count == 0 || (count == 1 && strcmp(words[0], "list") == 0)) {
+        accounts_reload();
+        users_list();
+        return;
+    }
+    if (strcmp(words[0], "create") == 0 && (count == 2 || count == 3)) {
+        if (count == 3)
+            forget_command_line();
+        accounts_reload();
+        users_create(words[1], count == 3 ? words[2] : NULL);
+        return;
+    }
+    if (strcmp(words[0], "delete") == 0 && (count == 2 || count == 3) &&
+        (count == 2 || strcmp(words[2], "--delete-home") == 0)) {
+        accounts_reload();
+        users_delete(words[1], count == 3);
+        return;
+    }
+    kprintf("Usage: users [list]                     the accounts\n"
+            "       users create NAME [PASSWORD]     a new account and its home, /home/NAME\n"
+            "                                        (without PASSWORD it is asked for)\n"
+            "       users delete NAME [--delete-home]  without --delete-home, root keeps\n"
+            "                                        the files, as /home/NAME.old\n");
 }
 
 /* --------------------------------------------------------------- chmod -- */
@@ -346,7 +589,7 @@ void cmd_chown(const char *args)
     if (count < 0)
         return;
     if (count < 2) {
-        kprintf("Usage: chown <user>[:<group>] <path>...   e.g. 'chown user:users notes.txt'\n"
+        kprintf("Usage: chown <user>[:<group>] <path>...   e.g. 'chown alice:alice notes.txt'\n"
                 "Only root may (try 'sudo chown ...').\n");
         return;
     }
@@ -361,15 +604,15 @@ void cmd_chown(const char *args)
             uid = info.uid;
             gid = info.gid;
             if (chown_parse(words[0], &uid, &gid) < 0) {
-                kprintf("chown: '%s': no such user or group ('id root', 'id user')\n",
+                kprintf("chown: '%s': no such user or group ('users' lists them)\n",
                         words[0]);
                 return;
             }
             err = vfs_chown(path, uid, gid);
         }
         if (err == -ENOSYS)
-            kprintf("chown: %s: this file system has no owners (a FAT disk belongs to "
-                    "whoever uses the computer)\n", words[i]);
+            kprintf("chown: %s: this file system has no owners to change (on a FAT disk "
+                    "the place decides: a home is its account's)\n", words[i]);
         else if (err == -EPERM)
             kprintf("chown: %s: only root may give a file away (try 'sudo chown')\n",
                     words[i]);

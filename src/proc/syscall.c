@@ -14,6 +14,8 @@
  *      must never harm the kernel or any other process.
  */
 #include <stdint.h>
+#include "session/session.h"
+#include "proc/accounts.h"
 #include "abi/syscall.h"
 #include "arch/x86_64/idt.h"
 #include "proc/process.h"
@@ -387,6 +389,14 @@ static int64_t sys_process_end(uint64_t pid, uint64_t a2, uint64_t a3, uint64_t 
 /* ------------------------------------------------------------- accounts -- */
 
 /* SYS_IDENTITY: who this program runs as (proc/cred.h). */
+static int64_t sys_login(uint64_t op, uint64_t name, uint64_t password, uint64_t info,
+                         uint64_t a5)
+{
+    (void)a5;
+    return session_sys_login((uint32_t)op, (const char *)name, (const char *)password,
+                             (struct login_info *)info);
+}
+
 static int64_t sys_identity(uint64_t out, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
@@ -410,9 +420,14 @@ static int64_t sys_account_list(uint64_t out, uint64_t max, uint64_t a3, uint64_
         max = ACCOUNT_LIST_MAX;
     if (!user_range_ok(out, max * sizeof(struct account_entry)))
         return -EFAULT;
+    /* Root sees every account; anyone else only themselves and root -
+     * who else uses the computer is none of their business. */
+    struct cred me = process_cred(self());
     size_t n = 0;
     struct account_entry e;
-    while (n < max && account_at(n, &e)) {
+    for (size_t i = 0; n < max && account_at(i, &e); i++) {
+        if (!cred_is_root(&me) && e.uid != me.uid && e.uid != UID_ROOT)
+            continue;
         if (copy_to_user((struct account_entry *)out + n, &e, sizeof e) < 0)
             return -EFAULT;
         n++;
@@ -735,6 +750,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_TERMINAL_OPEN] = sys_terminal_open,
     [SYS_TERMINAL_READ] = sys_terminal_read,
     [SYS_TERMINAL_WRITE] = sys_terminal_write,
+    [SYS_LOGIN]          = sys_login,
     [SYS_INPUT_READ]    = sys_input_read,
     [SYS_INPUT_STATE]   = sys_input_state,
     [SYS_DISPLAY_OPEN]    = sys_display_open,

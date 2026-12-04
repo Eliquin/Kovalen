@@ -13,7 +13,7 @@
  * settings_get_*() - is used. So a missing, empty or damaged file never
  * stops a program: it just gets the defaults. /config is on the disk when
  * there is a FAT32 one (/disk/LearnOS/Config: kept across restarts), in
- * memory otherwise (see src/fs/config_folder.h).
+ * memory otherwise (see src/session/homes.h).
  *
  * THE FORMAT - plain text, so Notepad (or Windows, from the disk) can
  * read and change it:

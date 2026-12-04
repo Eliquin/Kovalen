@@ -96,11 +96,17 @@ understand all of it.
   Files and paste them in another Files window - or their paths into
   Notepad. It is kept by the kernel, so it survives the program that
   copied quitting and the desktop restarting
-- **Accounts and file permissions**, the Unix way: every file has an
+- **A login screen, accounts and private homes**: you log in with a name
+  and a password (root / toor the first time); root makes more accounts
+  (`users create alice`). Each account has its own home folder, which the
+  kernel hides from everyone else - another user's home isn't "locked",
+  it doesn't exist for you, by any name or path. Passwords are kept only
+  as salted PBKDF2-SHA-256 hashes
+- **File permissions**, the Unix way: every file has an
   owner, a group and `rwx` bits for the owner, the group and everyone
   else; `/tmp` is sticky (only a file's owner may delete it). The desktop
-  and its programs run as `user`, so a program can't damage what the
-  system needs - only what belongs to you; `su` and `sudo` at the console
+  and its programs run as the one who logged in, so a program can't damage
+  what the system or someone else needs; `su` and `sudo` (with a password)
   act as `root`. `ls -l`, `chmod` (`644`, `u+x`, `go-w`), `chown`,
   `whoami`, `id`; on a FAT32 disk a file without w bits is read-only, as
   in Windows
@@ -205,12 +211,12 @@ src/
   block/              disks: the block cache, partitions, RAM disks
   fs/                 files: the VFS, FAT32, NTFS and exFAT (read-only),
                       ramfs (/tmp), bootfs (/bin, /res),
-                      config_folder.c (where /config lives)
   mm/                 memory management
   sync/               locks
   lib/                support code: strings, printf, panic, font
   proc/               user programs: processes, system calls, ELF loader, IPC
   abi/                definitions shared by the kernel and user programs
+  session/            the login screen loop, logging out, homes.c (/home and /config)
   shell/              the command line
   test/               the test framework
   limine.h            the bootloader's official header
@@ -311,11 +317,13 @@ Read the files in the order the computer runs them:
 | 70 | `user/programs/calc/engine.c`, `number.c` | **Calculator:** why 0.1 + 0.2 shows 0.3; printing and reading floating-point numbers exactly |
 | 71 | `user/include/settings.h`, `res/defaults/desktop.conf` | **Settings:** what a program sees - layers, types, the file format |
 | 72 | `user/lib/settings_format.c`, `user/lib/settings.c` | A parser that survives any input; saving atomically with two renames and a lock file nobody can leave behind |
-| 73 | `src/fs/config_folder.c`, `vfs_bind` in `src/fs/vfs.c` | **/config:** a bind mount onto the disk, and moving it to RAM and back as disks come and go |
+| 73 | `src/session/homes.c`, `vfs_bind` in `src/fs/vfs.c` | **/home and /config:** bind mounts onto the disk's homes, RAM without a disk, moving the old files into root's home |
 | 74 | `user/programs/config.c` | The `config` command (like macOS's `defaults`) |
 | 75 | `src/abi/file.h` (PERMISSIONS), `src/proc/cred.h`, `cred.c` | **Permissions:** accounts, credentials per thread, the one check every file operation goes through |
 | 76 | `src/fs/vfs.c` (the permission checks), `fat.c` (`fill_info`, `fat_chmod`) | Where the checks run (under the file system's lock), the sticky rule, and mapping Unix modes onto FAT's read-only attribute |
-| 77 | `src/shell/users.c` | `su`, `sudo`, `chmod u+x` parsing, and why there is no password |
+| 77 | `src/shell/users.c` | `su`, `sudo` and their passwords, `users`, `passwd`, `chmod u+x` parsing |
+| 77a | `src/lib/sha256.c`, `src/proc/accounts.c`, `src/session/session.c` | **Logging in:** PBKDF2, the accounts file, the login screen loop and what logging out cleans up |
+| 77b | `src/fs/fat.c` (`owner_below`, `hidden_from_caller`), `src/session/homes_test.c` | **Private homes:** why another user's home is "not found" by any path, and the tests that try |
 | 78 | `src/proc/clipboard.h`, `clipboard.c`, `user/include/clipboard.h` | **The clipboard:** why in the kernel, formats, sequence numbers, and copying out without holding a lock |
 | 79 | `src/drivers/nvme.c` | **NVMe SSDs:** submission and completion queues, phase bits, PRP lists |
 | 80 | `src/drivers/usb/xhci.c` (bulk, `storage_command`), `msc.c` | **USB disks:** bulk-only transport, SCSI commands, a thread per disk, unplugging while mounted |
@@ -415,8 +423,8 @@ The files are plain text - `/config/desktop.conf` opens in Notepad - and
 only hold what you changed; the defaults, with an explanation of every
 setting, are in `/res/defaults`. A line that can't be understood is
 reported (`config check`) and skipped, never a reason for a program not to
-start. With a FAT32 disk they live in `LearnOS/Config` on it and survive
-restarts; without one, in memory until shutdown.
+start. They are yours: `/config` is the `Settings` folder in your home, so
+every account has its own wallpaper and its own Notepad font.
 
 **The clipboard.** Ctrl+X, Ctrl+C and Ctrl+V work between all programs:
 Notepad, Files, Calculator (copy a result, paste a number) and the text
@@ -432,28 +440,55 @@ clip > copy.txt               write it into a file (>> adds)
 clip clear                    empty it
 ```
 
-**Accounts.** The desktop and the console run as **user**; the
-administrator is **root**. Your files - the disk, `/config`, what you make
-in `/tmp` - are yours; the system's (`/`, `/bin`, `/res`) are root's and
-can be read but not changed. At the console the prompt shows who you are:
-`learnos>` for user, a red `learnos#` for root.
+**Logging in.** LearnOS starts at a login screen. The first time there is
+one account, the administrator: name **root**, password **toor** (the
+screen reminds you to change it, with `passwd`). Root makes the others:
 
 ```
-whoami, id                    who am I (uid=1000(user) gid=100(users))
+users                         the accounts
+users create alice            a new account; asks for its password twice
+users create alice s3cret     ...or with the password on the line (not kept in the history)
+users delete alice            the account; its home is kept as alice.old
+users delete alice --delete-home    ...or deleted with it
+passwd                        change your own password (root: passwd alice)
+logout                        back to the login screen (Start menu: Log off)
+```
+
+**Homes.** Every account has a home folder, `/home/NAME`, where its
+programs start, where Files opens and where its settings live
+(`/home/NAME/Settings` is its `/config`). A home belongs to its owner, and
+the kernel hides it from everyone else but root: logged in as alice,
+`/home` holds `alice` and nothing else, and `/home/bob/notes.txt` - by any
+spelling, through `..`, by its short 8.3 name or through `/disk` - is "not
+found". On the FAT32 disk the homes are `LearnOS/Home` (the accounts file
+is `LearnOS/System/accounts`, root's alone); the first time LearnOS uses a
+disk it moves the files already on it into root's home. Without a disk,
+homes and accounts live in memory until shutdown. Logging out ends your
+programs and empties the clipboard and `/tmp`.
+
+**Accounts.** The system's files (`/`, `/bin`, `/res`) are root's and can
+be read but not changed; your home is yours. At the console the prompt
+shows who you are: `alice@learnos>`, and a red `root@learnos#` for root.
+
+```
+whoami, id                    who am I (uid=1000(alice) gid=1000(alice))
 ls -l /                       permissions and owners: drwxrwxrwt root root ... tmp/
 chmod 600 notes.txt           only I may read and write it; also u+x, go-w, a=r, +t
 sudo format sata1             one command as root (format, mount, umount, fsck)
-su                            become root until 'exit'
+su                            become root until 'exit' (asks root's password)
+su bob                        become bob (asks bob's password; root isn't asked)
 sudo chown root notes.txt     give a file away (only root may)
 kill 4                        your own programs; 'sudo kill' for anyone's
 ```
 
-There is no password: LearnOS has one person at one computer and no login,
-so `su` asks nothing, like an administrator's elevation prompt in Windows.
-What the accounts protect against is a program - or a typo - running as
-user and damaging the system. A FAT32 disk has no owners (it belongs to
-whoever uses the computer, as Linux shows it); `chmod` there sets or clears
-the read-only attribute, which Windows sees too.
+A wrong password costs a wait that grows (1, 2, 4, 8, then 10 seconds), and
+an unknown name takes as long as a wrong password, so neither tells a
+guesser anything. FAT32 has no owners of its own: on the system disk the
+owner comes from where a file is (in `LearnOS/Home/alice`: alice's), on any
+other FAT32 disk - a USB stick - everything belongs to whoever is logged
+in. `chmod` there sets or clears the read-only attribute, which Windows
+sees too. What this does not protect against: someone who takes the disk
+to another computer - the files are not encrypted.
 
 **The console instead.** The boot menu (3 seconds) has a second entry,
 *LearnOS (console only)*: the same system, but it stays at the text

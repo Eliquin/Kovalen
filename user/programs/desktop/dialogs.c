@@ -408,7 +408,10 @@ void power_action(unsigned action)
                 action == POWER_RESTART ? "Restarting..." : "Shutting down...", "info");
 }
 
-void exit_to_console(void)
+void log_off(void)
 {
+    /* The session ends: every program of ours, then the login screen
+     * again (the kernel does it all - this desktop is ended with it). */
+    logout();
     desktop.quit = true;
 }

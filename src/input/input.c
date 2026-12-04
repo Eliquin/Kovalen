@@ -55,6 +55,7 @@
 #include "lib/kprintf.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "lib/random.h"
 
 static struct spinlock input_lock = SPINLOCK_INIT("input");
 
@@ -207,6 +208,7 @@ void input_report_key(uint16_t key, bool pressed)
 {
     if (key == KEY_NONE || key >= KEY_COUNT)
         return;
+    random_note_event((uint64_t)key << 1 | pressed);
 
     uint64_t flags = spin_lock_irqsave(&input_lock);
     bool was_down = key_is_down(key);
@@ -323,6 +325,7 @@ static void pointer_update_locked(int32_t new_x, int32_t new_y, int32_t wheel,
 void input_report_motion(int32_t dx, int32_t dy, int32_t wheel, int32_t hwheel,
                          uint32_t buttons)
 {
+    random_note_event((uint64_t)(uint32_t)dx << 32 | (uint32_t)dy);
     uint64_t flags = spin_lock_irqsave(&input_lock);
     int32_t old_x = pointer_x, old_y = pointer_y;
     pointer_update_locked(clamp((int64_t)pointer_x + dx, INT32_MIN, INT32_MAX),

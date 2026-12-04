@@ -6,7 +6,7 @@
 #include "fs/fat.h"
 #include "fs/ntfs.h"
 #include "fs/exfat.h"
-#include "fs/config_folder.h"
+#include "session/homes.h"
 #include "block/block.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -131,7 +131,7 @@ static int mount_locked(struct block_device *dev, const char *path, char *path_o
     }
     if (path_out != NULL)
         strlcpy(path_out, chosen, FILE_PATH_MAX);
-    config_folder_attach();             /* settings go onto a disk if they can */
+    homes_attach();                     /* /home goes onto a disk if it can */
     return 0;
 }
 
@@ -141,13 +141,13 @@ static int unmount_locked(const char *path)
     int err = vfs_normalize(path, normal);
     if (err < 0)
         return err;
-    if (strcmp(normal, CONFIG_PATH) == 0)
-        return -EBUSY;                      /* the settings folder stays */
-    /* /config may live on this disk: move it into RAM first (settings and
-     * all), or the disk could never be released. */
+    if (strcmp(normal, CONFIG_PATH) == 0 || strcmp(normal, HOME_PATH) == 0)
+        return -EBUSY;                      /* these folders stay */
+    /* /home may be on this disk: it moves into RAM first (only between
+     * sessions: a logged-in user's files stay where they are). */
     struct filesystem *fs = vfs_mounted_at(normal);
     if (fs != NULL) {
-        err = config_folder_detach(fs);
+        err = homes_detach(fs);
         if (err < 0)
             return err;
     }
@@ -155,7 +155,7 @@ static int unmount_locked(const char *path)
     if (err == 0 && made_by_us(normal))
         vfs_rmdir(normal);                  /* just the empty mount point */
     if (err < 0 && fs != NULL)
-        config_folder_attach();             /* still mounted: settings go back */
+        homes_attach();                     /* still mounted: /home goes back */
     return err;
 }
 

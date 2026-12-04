@@ -1,0 +1,82 @@
+/*
+ * homes.h - /home, the private folders of the accounts, and /config.
+ *
+ * Every account has a home folder, /home/NAME, where its files and its
+ * settings are kept. Only its owner and root can see it: for anyone
+ * else it is not there at all - not in the listing of /home, and not when
+ * asked for by name. The KERNEL enforces that, in the file system itself
+ * (fs/fat.c, fs/ramfs.c), so no program, path trick or spelling can get
+ * around it while LearnOS is running.
+ *
+ * WHERE /home IS
+ *   with a FAT32 disk   /home shows /disk/LearnOS/Home (a bind mount).
+ *                       The disk is a SYSTEM disk from then on: the FAT
+ *                       driver gives every file an owner by where it is
+ *                       (fs/fat.c, "ownership"), and the accounts are kept
+ *                       in LearnOS/System, which only root can read.
+ *   without one         /home is in RAM, with the same rules (ramfs's
+ *                       private folders) - but forgotten at shutdown.
+ * The choice is made at boot, and again before each login (a disk
+ * plugged in meanwhile is used from then on; homes in RAM are lost then).
+ *
+ * SETTING UP A DISK (once)
+ * The first time a FAT32 disk becomes the system disk, LearnOS/System,
+ * LearnOS/Home and LearnOS/Home/root are made, and the files that were
+ * loose on the disk are MOVED into root's home - from then on only root
+ * sees them. (Not on a disk LearnOS boots from: its boot files must stay
+ * where the firmware looks for them. Then nothing is moved.) The old
+ * shared settings folder, LearnOS/Config, becomes root's settings.
+ *
+ * /config
+ * Programs keep their settings in /config (fs/config.h has the format).
+ * While someone is logged in, it shows THEIR /home/NAME/Settings: each
+ * account has its own settings. Between sessions there is no /config.
+ */
+#ifndef SESSION_HOMES_H
+#define SESSION_HOMES_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+struct filesystem;
+
+#define HOME_PATH          "/home"
+#define CONFIG_PATH        "/config"
+#define HOME_SETTINGS      "Settings"           /* in each home          */
+#define HOMES_DISK_FOLDER  "LearnOS/Home"       /* on the system disk    */
+#define SYSTEM_DISK_FOLDER "LearnOS/System"
+
+/* At boot, after the disks are mounted: choose where /home is (setting a
+ * disk up the first time) and read the accounts from it. */
+void homes_init(void);
+
+/* Before a login: a disk that came since is used now (see the top). */
+void homes_refresh(void);
+
+/* A disk was mounted / is about to be unmounted. detach: 0, or -EBUSY
+ * when /home is on it and someone is logged in. */
+void homes_attach(void);
+int  homes_detach(struct filesystem *fs);
+
+/* Make /home/NAME for a new account (root does). 0 or an error. */
+int  homes_create(const char *name, uint32_t uid);
+/* The account is gone: delete its home, or keep it for root as
+ * "NAME.old" (".old2", ...). Writes the new name to `kept_as`. */
+int  homes_retire(const char *name, bool delete_files, char *kept_as, size_t size);
+
+/* Someone logs in: make sure their home exists, show its Settings as
+ * /config. The home's path goes to `home_out` (FILE_PATH_MAX). */
+int  homes_session_begin(const char *name, uint32_t uid, char *home_out);
+/* They logged out: no /config any more. */
+void homes_session_end(void);
+
+/* Where the homes are: "/disk/LearnOS/Home", or "" in RAM. Returns
+ * whether they are kept on a disk. */
+bool homes_where(char *out, size_t size);
+
+/* Delete a folder and everything in it (as the caller). 0 or the first
+ * error. */
+int  homes_delete_tree(const char *path);
+
+#endif

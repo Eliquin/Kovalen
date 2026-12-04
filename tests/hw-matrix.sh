@@ -15,9 +15,10 @@
 #   1. no kernel crash report ("*** KERNEL CRASH ***") ever appears
 #   2. the boot finishes                  "Boot complete in ..."
 #   3. the session ends up where it should:
-#        desktop: "Session: desktop started" and "Graphics: screen lent to
-#                 'desktop'", and SETTLE_SECONDS later the desktop has
-#                 neither crashed nor stopped
+#        desktop: "Session: login screen started" and "Graphics: screen
+#                 lent to 'login'", and SETTLE_SECONDS later the login
+#                 screen has neither crashed nor stopped (the desktop
+#                 itself comes after a login: tests/ has those checks)
 #        console: "Session: console, because <the expected reason>"
 # A case passes only if all hold. The serial logs stay in build/hw-matrix/
 # for reading (`less -R build/hw-matrix/<case>.log`).
@@ -174,13 +175,13 @@ run_case() {
         elif [ "$expect" = desktop ]; then
             if grep -q "Session: console" "$log"; then
                 verdict="FAIL: console instead of the desktop - $(grep -m1 'Session: console' "$log")"
-            elif grep -Eq "Session: desktop (crashed|stopped|closed)" "$log"; then
-                verdict="FAIL: $(grep -m1 -E 'Session: desktop (crashed|stopped|closed)' "$log")"
-            elif grep -q "Graphics: screen lent to 'desktop'" "$log"; then
+            elif grep -Eq "Session: (login|desktop) (crashed|stopped|closed)|login screen keeps failing" "$log"; then
+                verdict="FAIL: $(grep -m1 -E 'Session: (login|desktop) (crashed|stopped|closed)|login screen keeps failing' "$log")"
+            elif grep -q "Graphics: screen lent to 'login'" "$log"; then
                 [ "$settled_at" = 0 ] && settled_at=$((SECONDS + SETTLE_SECONDS))
                 [ "$SECONDS" -ge "$settled_at" ] && verdict="PASS"
             elif [ $((SECONDS - started)) -ge "$TIMEOUT" ]; then
-                verdict="FAIL: the desktop did not take the screen in ${TIMEOUT}s"
+                verdict="FAIL: the login screen did not take the screen in ${TIMEOUT}s"
             fi
         else
             local reason="${expect#console:}"
@@ -190,8 +191,8 @@ run_case() {
                 else
                     verdict="FAIL: wrong reason - $(grep -m1 'Session: console' "$log")"
                 fi
-            elif grep -q "Session: desktop started" "$log"; then
-                verdict="FAIL: started the desktop, expected the console ($reason)"
+            elif grep -q "Session: login screen started" "$log"; then
+                verdict="FAIL: started the login screen, expected the console ($reason)"
             elif [ $((SECONDS - started)) -ge "$TIMEOUT" ]; then
                 verdict="FAIL: no session decision in ${TIMEOUT}s"
             fi

@@ -30,6 +30,7 @@
  */
 #include "fs/fat.h"
 #include "proc/cred.h"
+#include "proc/accounts.h"
 #include "block/block.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -162,6 +163,12 @@ struct chain_pos {
     uint32_t cluster;
 };
 
+/* Who owns an entry, and its permission bits (see fill_info). */
+struct fat_owner {
+    uint32_t uid;
+    uint32_t mode;
+};
+
 /* An open file or directory. */
 struct fat_node {
     struct list_node link;              /* in volume->nodes                   */
@@ -171,15 +178,18 @@ struct fat_node {
     uint32_t         type;              /* FILE_TYPE_FILE / FILE_TYPE_DIR     */
     struct fat_dirent de;               /* a copy of its entry                */
     struct chain_pos pos;
+    struct fat_owner owner;             /* by where it is (owner_below)       */
 };
 
 struct fat_volume {
     struct block_device *dev;
     bool     read_only;
-    /* FAT has no owners: every file belongs to the volume's owner (like
-     * Linux's vfat uid=/gid= mount options) - the person at the computer,
-     * so they can use their disk; see fill_info for the modes. */
-    uint32_t owner_uid, owner_gid;
+    /* FAT stores no owners. A SYSTEM volume - one with LearnOS/Home - gets
+     * them from WHERE things are (owner_below); any other belongs to
+     * whoever is logged in. The two folders are known by their first
+     * cluster, not their spelling (detect_layout): "LEARNOS/HOME" or an
+     * 8.3 alias leads to the same place and the same rules. 0: none. */
+    uint32_t learnos_cluster, home_cluster;
 
     /* Where the last single-slot access (slot_read/slot_write) found its
      * directory's cluster: creating, renaming or deleting an entry touches
@@ -910,12 +920,15 @@ static int scan_entry(struct dir_scan *s, struct fat_entry *e, char *name)
     }
 }
 
-/* Find `name` (length `length`) in directory `dir`, by long or short name. */
-static int dir_lookup(struct fat_volume *v, uint32_t dir, const char *name, size_t length,
-                      struct fat_entry *e)
+/* Find `name` (length `length`) in directory `dir`, by long or short name.
+ * `found` (FILE_NAME_MAX bytes, or NULL) gets the entry's own name - the
+ * long one if it has one - however it was asked for. */
+static int dir_lookup_named(struct fat_volume *v, uint32_t dir, const char *name, size_t length,
+                            struct fat_entry *e, char *found_out)
 {
     struct dir_scan s;
-    char found[FILE_NAME_MAX];
+    char buffer[FILE_NAME_MAX];
+    char *found = found_out != NULL ? found_out : buffer;
     scan_start(&s, v, dir, 0);
     for (;;) {
         int r = scan_entry(&s, e, found);
@@ -932,23 +945,125 @@ static int dir_lookup(struct fat_volume *v, uint32_t dir, const char *name, size
     }
 }
 
+static int dir_lookup(struct fat_volume *v, uint32_t dir, const char *name, size_t length,
+                      struct fat_entry *e)
+{
+    return dir_lookup_named(v, dir, name, length, e, NULL);
+}
+
+/* ---------------------------------------------------------- ownership -- */
+
+/*
+ * OWNERS ON A SYSTEM VOLUME (one with LearnOS/Home; session/homes.h)
+ *
+ *   the volume's root            root  rwx--x--x   (0711: pass through)
+ *   LearnOS                      root  rwx--x--x
+ *   LearnOS/Home                 root  rwxr-xr-x   (lists only your own)
+ *   LearnOS/Home/NAME and all    NAME  rwx------   (root if no account
+ *     that is inside it                             has that name)
+ *   everything else              root  rwx------
+ *
+ * Nothing is stored: it follows from the place, so no file can be
+ * "given away", and moving something into or out of a home changes its
+ * owner (only root can do that). On top of the permission bits, the Home
+ * folder HIDES the homes of others: they are not in its listing, and
+ * looking one up by name - any spelling, any alias - finds nothing
+ * (-ENOENT), exactly as if it weren't there.
+ *
+ * Any other volume (a USB stick, a disk before LearnOS set it up)
+ * belongs to whoever is logged in, rwxr-xr-x: it is theirs to use.
+ */
+#define FAT_MODE        0755u
+
+static bool is_system(const struct fat_volume *v)
+{
+    return v->home_cluster != 0;
+}
+
+static struct fat_owner volume_owner(const struct fat_volume *v)
+{
+    if (is_system(v))
+        return (struct fat_owner){ UID_ROOT, 0711 };
+    return (struct fat_owner){ account_session_uid(), FAT_MODE };
+}
+
+/* The owner of entry `e`, named `name`, in directory `dir` whose owner is
+ * `parent`. */
+static struct fat_owner owner_below(const struct fat_volume *v, const struct fat_owner *parent,
+                                    uint32_t dir, const struct fat_entry *e, const char *name)
+{
+    if (!is_system(v))
+        return volume_owner(v);
+    uint32_t cluster = (e->de.attr & ATTR_DIRECTORY) ? entry_cluster(&e->de) : 0;
+    if (dir == v->root_cluster && cluster != 0 && cluster == v->learnos_cluster)
+        return (struct fat_owner){ UID_ROOT, 0711 };
+    if (dir == v->learnos_cluster && cluster != 0 && cluster == v->home_cluster)
+        return (struct fat_owner){ UID_ROOT, 0755 };
+    if (dir == v->home_cluster)
+        return (struct fat_owner){ account_home_owner(name, strlen(name)), 0700 };
+    return (struct fat_owner){ parent->uid, 0700 };
+}
+
+/* Is an entry with this owner, in directory `dir`, hidden from the
+ * calling thread? Only the homes in the Home folder are. */
+static bool hidden_from_caller(const struct fat_volume *v, uint32_t dir,
+                               const struct fat_owner *owner)
+{
+    if (!is_system(v) || dir != v->home_cluster)
+        return false;
+    struct cred me = cred_current();
+    return !cred_is_root(&me) && me.uid != owner->uid;
+}
+
+/* Find LearnOS and LearnOS/Home (after mounting, and whenever a folder
+ * changes in the root or in LearnOS). */
+static void detect_layout(struct fat_volume *v)
+{
+    v->learnos_cluster = 0;
+    v->home_cluster = 0;
+    struct fat_entry e;
+    if (dir_lookup(v, v->root_cluster, "LearnOS", 7, &e) < 0 ||
+        !(e.de.attr & ATTR_DIRECTORY) || !valid_cluster(v, entry_cluster(&e.de)))
+        return;
+    uint32_t learnos = entry_cluster(&e.de);
+    /* Kept even without a Home in it yet: making Home there (a change in
+     * this folder) must find it at once, not at the next mount. */
+    v->learnos_cluster = learnos;
+    if (dir_lookup(v, learnos, "Home", 4, &e) < 0 || !(e.de.attr & ATTR_DIRECTORY) ||
+        !valid_cluster(v, entry_cluster(&e.de)) || entry_cluster(&e.de) == learnos)
+        return;
+    v->home_cluster = entry_cluster(&e.de);
+}
+
+/* A change in directory `dir` may have made or moved LearnOS or Home. */
+static void layout_changed(struct fat_volume *v, uint32_t dir)
+{
+    if (dir == v->root_cluster || (dir != 0 && dir == v->learnos_cluster))
+        detect_layout(v);
+}
+
 /*
  * Walk a relative path (first `length` bytes of `path`). The root itself
  * ("") sets *is_root. Every component but the last must be a directory.
  */
-static int walk(struct fat_volume *v, const char *path, size_t length,
-                struct fat_entry *e, bool *is_root)
+static int walk_owned(struct fat_volume *v, const char *path, size_t length,
+                      struct fat_entry *e, bool *is_root, struct fat_owner *owner_out)
 {
     *is_root = length == 0;
     uint32_t dir = v->root_cluster;
+    struct fat_owner owner = volume_owner(v);
+    char name[FILE_NAME_MAX];
     size_t i = 0;
     while (i < length) {
         size_t end = i;
         while (end < length && path[end] != '/')
             end++;
-        int err = dir_lookup(v, dir, path + i, end - i, e);
+        int err = dir_lookup_named(v, dir, path + i, end - i, e, name);
         if (err < 0)
             return err;
+        owner = owner_below(v, &owner, dir, e, name);
+        if (hidden_from_caller(v, dir, &owner))
+            return -ENOENT;
         if (end < length) {
             if (!(e->de.attr & ATTR_DIRECTORY))
                 return -ENOTDIR;
@@ -958,7 +1073,15 @@ static int walk(struct fat_volume *v, const char *path, size_t length,
         }
         i = end + 1;
     }
+    if (owner_out != NULL)
+        *owner_out = owner;
     return 0;
+}
+
+static int walk(struct fat_volume *v, const char *path, size_t length,
+                struct fat_entry *e, bool *is_root)
+{
+    return walk_owned(v, path, length, e, is_root, NULL);
 }
 
 /* The directory that should contain `path`'s last component, and that
@@ -1565,23 +1688,22 @@ static uint32_t file_attributes(const struct fat_dirent *d)
 
 /*
  * Permissions on FAT (abi/file.h): FAT stores no owner and no mode, only a
- * READ-ONLY attribute (which Windows shows and obeys too). So, like Linux's
- * vfat with its default umask 022, everything is rwxr-xr-x (programs on
- * the disk can be run) and belongs to the volume's owner; a read-only
- * file or folder has no w bits at all. chmod sets or clears that
- * attribute from the w bits (fat_chmod).
+ * READ-ONLY attribute (which Windows shows and obeys too). The owner and
+ * the bits come from where the entry is (see "ownership" above); a
+ * read-only file or folder has no w bits at all. chmod sets or clears
+ * that attribute from the w bits (fat_chmod). Each account's group is its
+ * own, of the same number.
  */
-#define FAT_MODE        0755u
-
 static void fill_info(const struct fat_volume *v, const struct fat_dirent *d, bool is_root,
-                      struct file_info *out)
+                      const struct fat_owner *owner, struct file_info *out)
 {
     bool dir = is_root || (d->attr & ATTR_DIRECTORY);
+    /* Not a system volume: whoever is logged in NOW. */
+    struct fat_owner o = is_system(v) ? *owner : volume_owner(v);
     out->type = dir ? FILE_TYPE_DIR : FILE_TYPE_FILE;
-    out->mode = (!is_root && (d->attr & ATTR_READ_ONLY)) ? FAT_MODE & ~FILE_MODE_ALL_W
-                                                        : FAT_MODE;
-    out->uid = v->owner_uid;
-    out->gid = v->owner_gid;
+    out->mode = (!is_root && (d->attr & ATTR_READ_ONLY)) ? o.mode & ~FILE_MODE_ALL_W : o.mode;
+    out->uid = o.uid;
+    out->gid = o.uid;
     out->reserved = 0;
     out->attributes = is_root ? 0 : file_attributes(d);
     out->size = dir ? 0 : d->size;
@@ -1595,7 +1717,8 @@ static int fat_open(struct filesystem *fs, const char *path, unsigned flags,
     struct fat_volume *v = volume_of(fs);
     struct fat_entry e;
     bool is_root;
-    int err = walk(v, path, strlen(path), &e, &is_root);
+    struct fat_owner owner = { UID_ROOT, 0 };
+    int err = walk_owned(v, path, strlen(path), &e, &is_root, &owner);
     if (err == -ENOENT && (flags & FILE_CREATE)) {
         uint32_t dir;
         const char *name;
@@ -1607,6 +1730,10 @@ static int fat_open(struct filesystem *fs, const char *path, unsigned flags,
             new_entry_template(&template, ATTR_ARCHIVE, 0);
             err = entry_create(v, dir, name, strlen(name), &template, &e);
         }
+        if (err < 0)
+            return err;
+        /* Its owner, now that it exists. */
+        err = walk_owned(v, path, strlen(path), &e, &is_root, &owner);
         if (err < 0)
             return err;
     } else if (err < 0) {
@@ -1621,6 +1748,7 @@ static int fat_open(struct filesystem *fs, const char *path, unsigned flags,
     struct fat_node *n = node_get(v, is_root ? NULL : &e);
     if (n == NULL)
         return -ENOMEM;
+    n->owner = owner;
     if (!is_dir && (flags & FILE_TRUNCATE) && (n->de.size > 0 || entry_cluster(&n->de))) {
         err = resize(v, n, 0);
         if (err < 0) {
@@ -1689,11 +1817,18 @@ static int fat_readdir(struct vfs_file *file, uint64_t *cookie, struct file_entr
     if (dir == 0)
         return -EIO;
     scan_start(&s, v, dir, (uint32_t)*cookie);
-    int r = scan_entry(&s, &e, out->name);
-    if (r <= 0)
-        return r;
+    struct fat_owner owner;
+    for (;;) {
+        int r = scan_entry(&s, &e, out->name);
+        if (r <= 0)
+            return r;
+        owner = owner_below(v, &n->owner, dir, &e, out->name);
+        if (!hidden_from_caller(v, dir, &owner))
+            break;
+        *cookie = (uint64_t)e.slot + 1;        /* someone else's home: skip */
+    }
     struct file_info info;
-    fill_info(v, &e.de, false, &info);
+    fill_info(v, &e.de, false, &owner, &info);
     out->type = info.type;
     out->attributes = info.attributes;
     out->size = info.size;
@@ -1709,7 +1844,7 @@ static int fat_readdir(struct vfs_file *file, uint64_t *cookie, struct file_entr
 static int fat_fstat(struct vfs_file *file, struct file_info *out)
 {
     struct fat_node *n = file->node;
-    fill_info(volume_of(file->fs), &n->de, n->slot == NO_SLOT, out);
+    fill_info(volume_of(file->fs), &n->de, n->slot == NO_SLOT, &n->owner, out);
     return 0;
 }
 
@@ -1717,9 +1852,10 @@ static int fat_stat(struct filesystem *fs, const char *path, struct file_info *o
 {
     struct fat_entry e;
     bool is_root;
-    int err = walk(volume_of(fs), path, strlen(path), &e, &is_root);
+    struct fat_owner owner;
+    int err = walk_owned(volume_of(fs), path, strlen(path), &e, &is_root, &owner);
     if (err == 0)
-        fill_info(volume_of(fs), &e.de, is_root, out);
+        fill_info(volume_of(fs), &e.de, is_root, &owner, out);
     return err;
 }
 
@@ -1789,6 +1925,8 @@ static int fat_mkdir(struct filesystem *fs, const char *path)
     }
     if (err < 0)
         free_chain(v, cluster);
+    else
+        layout_changed(v, parent);
     return err;
 }
 
@@ -1821,6 +1959,8 @@ static int remove_entry(struct filesystem *fs, const char *path, bool want_dir)
     err = entry_delete(v, &e);
     if (err == 0 && first != 0)
         err = free_chain(v, first);
+    if (is_dir)
+        layout_changed(v, e.dir);
     return err;
 }
 
@@ -1914,6 +2054,10 @@ static int fat_rename(struct filesystem *fs, const char *from, const char *to)
             set_entry_cluster(&dotdot, parent == v->root_cluster ? 0 : parent);
             err = slot_write(v, cluster, 1, &dotdot);
         }
+    }
+    if (source.de.attr & ATTR_DIRECTORY) {
+        layout_changed(v, source.dir);
+        layout_changed(v, parent);
     }
     return err;
 }
@@ -2122,8 +2266,6 @@ int fat_mount(struct block_device *dev, struct filesystem **out)
     }
     v->dev = dev;
     v->read_only = dev->read_only;
-    v->owner_uid = UID_USER;
-    v->owner_gid = GID_USERS;
     list_init(&v->nodes);
     v->free_count = FREE_UNKNOWN;
     v->next_free = 2;
@@ -2147,6 +2289,7 @@ int fat_mount(struct block_device *dev, struct filesystem **out)
     }
     read_label(v, (const struct fat_bpb *)boot);
     kfree(boot);
+    detect_layout(v);
 
     if (v->was_dirty)
         klog_warn("fat: %s was not unmounted cleanly; run \"fsck\" to check it",

@@ -3,20 +3,11 @@
  * the permission check every file operation goes through.
  *
  * ACCOUNTS
- * LearnOS is a one-person computer without a login, so the accounts are
- * fixed, like the built-in accounts of Linux or Windows:
- *
- *   uid 0     root   group root (0)     the administrator: may do anything
- *   uid 1000  user   group users (100)  the person at the computer
- *
- * The desktop and every program started from it run as `user`. So does
- * the console shell; `su` and `sudo` there act as root (shell/users.c).
- * The kernel's own threads (drivers, the boot) act as root.
- *
- * Why bother on a one-person machine? The same reason Linux and Windows
- * do: a program running as `user` can't damage what the system needs
- * (root's files, the disks themselves, other users' programs), even by
- * mistake - only what belongs to the user.
+ * root (uid 0, the administrator) and the people root creates (uid 1000
+ * and up, each with a group of its own): proc/accounts.h. Someone logs
+ * in (session/session.c) and from then on the desktop and every program
+ * started from it run as them. The kernel's own threads (drivers, the
+ * boot) act as root.
  *
  * WHERE CREDENTIALS LIVE
  * Every thread has its own (struct thread.cred): a kernel thread starts
@@ -41,8 +32,10 @@ struct cred {
 
 #define UID_ROOT    0u
 #define GID_ROOT    0u
+/* For tests: an ordinary account's numbers (no such account need
+ * exist). */
 #define UID_USER    1000u
-#define GID_USERS   100u
+#define GID_USERS   1000u
 
 #define CRED_ROOT   ((struct cred){ UID_ROOT, GID_ROOT })
 #define CRED_USER   ((struct cred){ UID_USER, GID_USERS })

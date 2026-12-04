@@ -85,7 +85,8 @@
 #include "block/block.h"
 #include "fs/vfs.h"
 #include "fs/storage.h"
-#include "fs/config_folder.h"
+#include "session/homes.h"
+#include "proc/accounts.h"
 #include "test/ktest.h"
 #include "arch/x86_64/percpu.h"
 #include "arch/x86_64/smp.h"
@@ -589,6 +590,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
 
     /* Files: /, /bin and /tmp, then the FAT32 volumes on the disks. */
     STEP(88, "Setting up the file system");
+    accounts_init();                    /* root, until the disk has more */
     vfs_init();
     /* From now on the disk flusher also syncs the filesystems (FAT keeps
      * state of its own in memory; see block_set_sync_hook). */
@@ -599,7 +601,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     storage_automount();
     if (count_mounts() == mounts_before)
         klog_info("No FAT32 volume found on the disks (see `disks`, `format`)");
-    config_folder_init();               /* /config: on the disk, or in RAM */
+    homes_init();                       /* /home and the accounts: disk or RAM */
 
     klog_ok("Boot complete in %lu ms", timer_uptime_ms());
 
@@ -626,6 +628,21 @@ __attribute__((noreturn)) static void kmain_phase2(void)
 
     /* Test mode: run every kernel test, then stop. */
     if (selftest) {
+        /* The tests run in root's session: /config is root's settings. */
+        char home[FILE_PATH_MAX];
+        if (homes_session_begin("root", UID_ROOT, home) < 0)
+            klog_warn("Tests: no session for root");
+        /* ...and know one more account: "ktuser", uid 1000 (CRED_USER).
+         * Test mode: quick password hashes, no delays after a wrong one. */
+        accounts_test_mode(true);
+        uint32_t uid = 0;
+        struct account_entry who;
+        if (account_by_name("ktuser", &who))
+            uid = who.uid;
+        else if (account_create("ktuser", "ktuser", &uid) == 0)
+            homes_create("ktuser", uid);
+        if (uid != UID_USER)
+            klog_warn("Tests: ktuser is uid %u, not %u", uid, UID_USER);
         ktest_run_all();
         kprintf("Test run finished. You can turn off the machine.\n");
         cpu_halt_forever();

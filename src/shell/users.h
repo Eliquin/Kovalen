@@ -9,6 +9,9 @@ void cmd_id(const char *args);
 void cmd_su(const char *args);
 void cmd_exit(const char *args);
 void cmd_sudo(const char *args);
+void cmd_logout(const char *args);
+void cmd_passwd(const char *args);
+void cmd_users(const char *args);
 void cmd_chmod(const char *args);
 void cmd_chown(const char *args);
 

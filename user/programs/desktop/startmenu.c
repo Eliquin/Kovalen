@@ -314,8 +314,12 @@ static void start_draw(struct gfx_surface *s)
     fill_round_gradient(s, pic, 4, gfx_rgba(255, 255, 255, 0x60), gfx_rgba(255, 255, 255, 0x20));
     gfx_draw_round_rect(s, pic, 4, 1, gfx_rgba(255, 255, 255, 0xA0));
     gfx_blend(s, pic.x + 5, pic.y + 5, &user->large, gfx_surface_rect(&user->large), 255);
+    /* Who is logged in (this desktop runs as them). */
+    static struct account_entry me;
+    if (me.name[0] == '\0' && identity(&me) < 0)
+        strlcpy(me.name, "LearnOS", sizeof me.name);
     gfx_draw_text_in(s, desktop.font_bold, gfx_rect_make(c.x + 10, c.y + 66, c.w - 20, 24),
-                     "LearnOS", GFX_ALIGN_LEFT, TEXT_LIGHT);
+                     me.name, GFX_ALIGN_LEFT, TEXT_LIGHT);
     for (int i = 0; i < LINK_COUNT; i++) {
         struct gfx_rect r = link_rect(i);
         if (start.hover == T_LINK && start.hover_index == i)
@@ -368,7 +372,7 @@ static void power_chosen(int index, void *context)
     if (index == 0)
         power_action(POWER_RESTART);
     else if (index == 1)
-        exit_to_console();
+        log_off();
 }
 
 static void set_view(enum view v)
@@ -451,7 +455,7 @@ static bool start_pointer(const struct input_event *e)
         struct gfx_rect b = power_menu_button();
         static const struct menu_item items[] = {
             { "Restart", false, false },
-            { "Exit to console", false, false },
+            { "Log off", false, false },
         };
         menu_open(b.x + b.w, b.y + b.h, true, items, 2, power_chosen, NULL);
         break;

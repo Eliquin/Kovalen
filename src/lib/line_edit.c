@@ -189,6 +189,29 @@ void line_history_add(struct line_history *h, const char *line)
         h->count++;
 }
 
+/* Overwrite (a line may have held a password); volatile so the compiler
+ * can't skip it. (Not secure_zero: this file is in the user library too.) */
+static void wipe(void *p, size_t size)
+{
+    volatile char *bytes = p;
+    for (size_t i = 0; i < size; i++)
+        bytes[i] = 0;
+}
+
+void line_history_forget_newest(struct line_history *h)
+{
+    if (h->count == 0)
+        return;
+    wipe(h->lines[h->newest], LINE_HISTORY_WIDTH);
+    h->newest = (h->newest + LINE_HISTORY_MAX - 1) % LINE_HISTORY_MAX;
+    h->count--;
+}
+
+void line_history_clear(struct line_history *h)
+{
+    wipe(h, sizeof *h);
+}
+
 static void history_older(struct line_editor *e)
 {
     struct line_history *h = e->history;

@@ -1,16 +1,12 @@
 /*
- * config_test.c - tests for bind mounts, nested boot folders and /config.
+ * bind_test.c - tests for bind mounts and nested boot folders.
  *
- * The bind tests use folders in /tmp (RAM), so they run everywhere. The
- * /config tests depend on the machine: run-tests.sh attaches a FAT32 disk
- * (mounted at /disk), and then /config must be on it - and must survive
- * that disk being unmounted and mounted again with every setting intact.
- * Without that disk, /config must be in RAM.
+ * They use folders in /tmp (RAM), so they run everywhere. /home and
+ * /config (which are binds too) have their own: session/homes_test.c.
  */
 #include "test/ktest.h"
 #include "fs/vfs.h"
 #include "fs/storage.h"
-#include "fs/config_folder.h"
 #include "block/block.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -38,12 +34,6 @@ static bool holds(const char *path, const char *text)
     bool same = size == strlen(text) && memcmp(data, text, size) == 0;
     kfree(data);
     return same;
-}
-
-static bool type_is(const char *path, const char *type)
-{
-    struct fs_info info;
-    return vfs_statfs(path, &info) == 0 && strcmp(info.type, type) == 0;
 }
 
 /* Is `name` in directory `dir`, of type `type`? */
@@ -159,88 +149,4 @@ KTEST(bootfs_shows_nested_boot_folders)
     char byte;
     KCHECK_EQ(vfs_read(f, &byte, 1), -EISDIR);
     vfs_close(f);
-}
-
-/* ------------------------------------------------------------ /config -- */
-
-/* The disk run-tests.sh made on the host, if it is attached. */
-static struct block_device *host_disk(void)
-{
-    struct fs_info info;
-    if (vfs_statfs("/disk", &info) < 0 || strcmp(info.label, "HOSTFAT") != 0)
-        return NULL;
-    struct block_device *list[64];
-    size_t count = block_list(list, 64);
-    char where[FILE_PATH_MAX];
-    for (size_t i = 0; i < count; i++)
-        if (storage_mount_point(list[i], where) == 0 && strcmp(where, "/disk") == 0)
-            return list[i];
-    return NULL;
-}
-
-KTEST(config_folder_is_on_the_disk_or_in_ram)
-{
-    struct file_info info;
-    KCHECK_EQ(vfs_stat(CONFIG_PATH, &info), 0);
-    KCHECK_EQ(info.type, FILE_TYPE_DIR);
-    char where[FILE_PATH_MAX];
-    bool kept = config_folder_where(where, sizeof where);
-    if (host_disk() != NULL) {
-        KCHECK(kept);
-        KCHECK_EQ(strcmp(where, "/disk/" CONFIG_DISK_FOLDER), 0);
-        KCHECK(type_is(CONFIG_PATH, "fat32"));
-    } else if (!kept) {
-        KCHECK(type_is(CONFIG_PATH, "ramfs"));
-        KCHECK_EQ(where[0], '\0');
-    }
-    /* Usable either way, and protected. */
-    KCHECK_EQ(put(CONFIG_PATH "/ktest.conf", "x = 1\n"), 0);
-    KCHECK(holds(CONFIG_PATH "/ktest.conf", "x = 1\n"));
-    KCHECK_EQ(vfs_unlink(CONFIG_PATH "/ktest.conf"), 0);
-    KCHECK_EQ(storage_unmount(CONFIG_PATH), -EBUSY);
-    KCHECK_EQ(vfs_rmdir(CONFIG_PATH), -EBUSY);
-    if (kept)
-        KCHECK_EQ(vfs_rmdir("/disk/" CONFIG_DISK_FOLDER), -EBUSY);
-}
-
-KTEST(config_folder_moves_with_the_disk_and_keeps_settings)
-{
-    struct block_device *disk = host_disk();
-    if (disk == NULL)
-        return;                         /* no disk to move between */
-    char where[FILE_PATH_MAX];
-    KCHECK_EQ(put(CONFIG_PATH "/ktest-a.conf", "made on the disk\n"), 0);
-    KCHECK(holds("/disk/" CONFIG_DISK_FOLDER "/ktest-a.conf", "made on the disk\n"));
-
-    /* The disk goes: /config moves into RAM, the settings along. */
-    KCHECK_EQ(storage_unmount("/disk"), 0);
-    KCHECK(!config_folder_where(where, sizeof where));
-    KCHECK(type_is(CONFIG_PATH, "ramfs"));
-    KCHECK(holds(CONFIG_PATH "/ktest-a.conf", "made on the disk\n"));
-    KCHECK_EQ(put(CONFIG_PATH "/ktest-b.conf", "made in RAM\n"), 0);
-    KCHECK_EQ(put(CONFIG_PATH "/ktest-a.conf", "changed in RAM\n"), 0);
-
-    /* It comes back: /config moves onto it; the disk's own copy of a
-     * file wins, files only made in RAM are added. */
-    char path[FILE_PATH_MAX];
-    KCHECK_EQ(storage_mount(disk, NULL, path), 0);
-    KCHECK_EQ(strcmp(path, "/disk"), 0);
-    KCHECK(config_folder_where(where, sizeof where));
-    KCHECK(type_is(CONFIG_PATH, "fat32"));
-    KCHECK(holds(CONFIG_PATH "/ktest-a.conf", "made on the disk\n"));
-    KCHECK(holds(CONFIG_PATH "/ktest-b.conf", "made in RAM\n"));
-    KCHECK(holds("/disk/" CONFIG_DISK_FOLDER "/ktest-b.conf", "made in RAM\n"));
-
-    /* An unmount that fails (a file is open) leaves /config on the disk. */
-    struct vfs_file *f;
-    KCHECK_EQ(vfs_open("/disk/hello.txt", FILE_READ, &f), 0);
-    KCHECK_EQ(storage_unmount("/disk"), -EBUSY);
-    vfs_close(f);
-    KCHECK(config_folder_where(where, sizeof where));
-    KCHECK(type_is(CONFIG_PATH, "fat32"));
-    KCHECK(holds(CONFIG_PATH "/ktest-b.conf", "made in RAM\n"));
-
-    KCHECK_EQ(vfs_unlink(CONFIG_PATH "/ktest-a.conf"), 0);
-    KCHECK_EQ(vfs_unlink(CONFIG_PATH "/ktest-b.conf"), 0);
-    KCHECK_EQ(vfs_sync_all(), 0);
 }

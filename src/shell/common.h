@@ -40,6 +40,8 @@ struct shell_session {
 
 /* The calling thread's shell (the console's, unless it is a terminal's). */
 struct shell_session *shell_session(void);
+/* The console's own. */
+struct shell_session *shell_console_session(void);
 
 /* Split `line` in place into words separated by spaces; "double quotes"
  * keep spaces inside one word. Returns the number of words, or -1 if
@@ -58,6 +60,11 @@ int  shell_path(const char *typed, char *out);
  * (lib/line_edit.c). In a terminal whose window is gone: an empty line,
  * and the session is marked ended. */
 void shell_read_line(char *line, size_t capacity);
+
+/* Read a password: nothing is shown, nothing goes into the history.
+ * Backspace works; Enter ends it. False if the terminal is gone. The
+ * caller should secure_zero() it after use. */
+bool shell_read_secret(char *line, size_t capacity);
 
 /* Ctrl+C: take a mark before a long job, then ask whether it was pressed
  * since. */
