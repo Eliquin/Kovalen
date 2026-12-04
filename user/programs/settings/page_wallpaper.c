@@ -13,9 +13,14 @@
  * wallpaper.file ...`) is added to the list too, so the list always
  * shows what is chosen.
  *
- * THUMBNAILS
+ * THUMBNAILS, IN THE BACKGROUND
  * Each picture is loaded once, when the page is first shown, and shrunk
- * to at most 256 x 160 with its own shape kept. A big shrink in one step
+ * to at most 256 x 160 with its own shape kept. Loading a 1920 x 1080
+ * BMP takes a noticeable moment, so it is done ONE STEP AT A TIME from
+ * the event loop (work()): first each folder is listed (one per step)
+ * into a queue of candidate files, then one picture is loaded per step.
+ * The tiles appear one by one, a spinner tile shows that more are
+ * coming, and the window answers clicks all the while. A big shrink in one step
  * would skip most of the pixels (smooth scaling looks at 4 of them), so
  * it is done in halves first. The tiles crop that thumbnail to their
  * shape; the preview at the top places it the way the desktop will
@@ -40,7 +45,14 @@ struct picture {
 
 static struct picture pictures[MAX_PICTURES];
 static int picture_count;
-static bool scanned;
+
+/* The background scan: folders to list, then files to load. */
+#define MAX_QUEUE    32
+#define FOLDERS      3              /* /res, ~, ~/Pictures                  */
+static bool started;                /* the scan has begun (once per run)    */
+static int folder_step;             /* next folder to list (FOLDERS: done)  */
+static char queue[MAX_QUEUE][FILE_PATH_MAX];
+static int queue_len, queue_next;
 
 static const char *const fit_keys[] = { "fill", "fit", "stretch" };
 static const char *const fit_labels[] = { "Fill", "Fit", "Stretch" };
@@ -143,14 +155,37 @@ static void add_picture(const char *path)
     gfx_surface_free(&image);
 }
 
-/* Every big-enough BMP in a folder. */
-static void scan_folder(const char *folder)
+static bool queued(const char *path)
+{
+    for (int i = queue_next; i < queue_len; i++)
+        if (strcmp(queue[i], path) == 0)
+            return true;
+    return false;
+}
+
+/* Remember a file to load in a later step (once). */
+static void enqueue(const char *path)
+{
+    if (known(path) || queued(path))
+        return;
+    if (queue_len == MAX_QUEUE && queue_next > 0) {
+        /* Make room: drop what has been loaded already. */
+        memmove(queue, queue + queue_next, (size_t)(queue_len - queue_next) * sizeof queue[0]);
+        queue_len -= queue_next;
+        queue_next = 0;
+    }
+    if (queue_len < MAX_QUEUE)
+        strlcpy(queue[queue_len++], path, sizeof queue[0]);
+}
+
+/* Every big-enough BMP in a folder goes into the queue. */
+static void list_folder(const char *folder)
 {
     int dir = file_open(folder, FILE_READ | FILE_DIRECTORY);
     if (dir < 0)
-        return;
+        return;                     /* no Pictures folder: nothing to do */
     struct file_entry entry;
-    while (picture_count < MAX_PICTURES && dir_read(dir, &entry) == 1) {
+    while (queue_len < MAX_QUEUE && dir_read(dir, &entry) == 1) {
         size_t n = strlen(entry.name);
         if (entry.type != FILE_TYPE_FILE || entry.size < MIN_FILE || n < 5 ||
             (strcmp(entry.name + n - 4, ".bmp") != 0 && strcmp(entry.name + n - 4, ".BMP") != 0))
@@ -158,36 +193,66 @@ static void scan_folder(const char *folder)
         char path[FILE_PATH_MAX];
         if (snprintf(path, sizeof path, "%s/%s", folder, entry.name) >= (int)sizeof path)
             continue;
-        add_picture(path);
+        enqueue(path);
     }
     handle_close(dir);
 }
 
-static void scan(void)
+static bool loading(void)
 {
-    scanned = true;
-    picture_count = 1;                  /* [0] is "None" */
-    strlcpy(pictures[0].label, "None", sizeof pictures[0].label);
-    add_picture("/res/wallpaper.bmp");  /* LearnOS's own first */
-    scan_folder("/res");
-    struct account_entry me;
-    if (identity(&me) == 0) {
-        char home[FILE_PATH_MAX];
-        snprintf(home, sizeof home, "/home/%s", me.name);
-        scan_folder(home);
-        snprintf(home, sizeof home, "/home/%s/Pictures", me.name);
-        scan_folder(home);
+    return started && (folder_step < FOLDERS || queue_next < queue_len);
+}
+
+/* One step: list one folder, or load one picture. */
+static uint64_t work(uint64_t now)
+{
+    if (!loading())
+        return UINT64_MAX;
+    if (folder_step < FOLDERS) {
+        int step = folder_step++;
+        if (step == 0) {
+            list_folder("/res");
+        } else {
+            struct account_entry me;
+            if (identity(&me) == 0) {
+                char folder[FILE_PATH_MAX];
+                snprintf(folder, sizeof folder, step == 1 ? "/home/%s" : "/home/%s/Pictures",
+                         me.name);
+                list_folder(folder);
+            }
+        }
+    } else {
+        add_picture(queue[queue_next++]);
+        app_redraw();               /* a new tile (or the end of the spinner) */
     }
+    if (loading())
+        app_animate();
+    return loading() ? now : UINT64_MAX;
 }
 
 static void enter(void)
 {
-    if (!scanned)
-        scan();
-    /* A wallpaper chosen elsewhere joins the list. */
+    if (!started) {
+        started = true;
+        picture_count = 1;                  /* [0] is "None" */
+        strlcpy(pictures[0].label, "None", sizeof pictures[0].label);
+        enqueue("/res/wallpaper.bmp");      /* LearnOS's own first */
+    }
+    /* A wallpaper chosen elsewhere joins the list - loaded next, so the
+     * preview is soon right. */
     const char *file = current_file();
-    if (file[0] != '\0')
-        add_picture(file);
+    if (file[0] != '\0' && !known(file) && !queued(file)) {
+        enqueue(file);
+        if (queue_len - 1 > queue_next) {
+            char path[FILE_PATH_MAX];
+            strlcpy(path, queue[queue_len - 1], sizeof path);
+            memmove(queue + queue_next + 1, queue + queue_next,
+                    (size_t)(queue_len - 1 - queue_next) * sizeof queue[0]);
+            strlcpy(queue[queue_next], path, sizeof queue[0]);
+        }
+    }
+    if (loading())
+        app_work_soon();
 }
 
 static int selected_index(void)
@@ -290,21 +355,30 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     draw_screen(s, screen, selected > 0 ? &pictures[selected] : NULL, fit_keys[fit]);
     int32_t tx = screen.x + screen.w + 26, tw = x + w - 18 - tx;
     int32_t ty = y + 22;
-    gfx_draw_text_fit(s, fonts.medium, tx, ty,
-                      selected >= 0 ? pictures[selected].label : "A picture that can't be shown",
-                      tw, COLOR_TEXT);
+    char pending[48];
+    const char *title = "A picture that can't be shown";
+    if (selected >= 0) {
+        title = pictures[selected].label;
+    } else if (loading()) {
+        label_of(file, pending, sizeof pending);
+        title = pending;            /* its thumbnail is on the way */
+    }
+    gfx_draw_text_fit(s, fonts.medium, tx, ty, title, tw, COLOR_TEXT);
     ty += fonts.medium->line_height + 2;
     gfx_draw_text_fit(s, fonts.small, tx, ty,
                       file[0] != '\0' ? file : "The plain blue gradient", tw, COLOR_TEXT_3);
     ty += fonts.small->line_height + 14;
+    if (selected != 0) {
+        struct gfx_rect seg = ui_segmented(s, tx + segmented_width(fit_labels, 3), ty + 15,
+                                           ID_FIT, fit_labels, 3, fit, true);
+        anchor_add("How it fits", seg);
+    }
+    anchor_add("Current wallpaper", card);
+    y += card.h + GAP_AFTER_CARD;
     if (selected != 0)
-        ui_segmented(s, tx + segmented_width(fit_labels, 3), ty + 15, ID_FIT, fit_labels, 3, fit,
-                     true);
-    y += card.h + 8;
-    if (selected != 0)
-        y = draw_note(s, x, y, w, fit_notes[fit]) + 16;
+        y = draw_note(s, x, y, w, fit_notes[fit]) + GAP_SECTION;
     else
-        y += 16;
+        y += GAP_SECTION - GAP_AFTER_CARD;
 
     /* Every picture there is. */
     y = draw_heading(s, x, y, w, "Pictures");
@@ -317,7 +391,20 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
         int32_t ty2 = y + (i / columns) * (TILE_H + 26 + gap);
         draw_tile(s, gfx_rect_make(tx2, ty2, TILE_W, TILE_H + 26), i, i == selected);
     }
-    y += ((picture_count + columns - 1) / columns) * (TILE_H + 26 + gap);
+    int tiles = picture_count;
+    if (loading()) {
+        /* One more tile: a spinner while pictures are still coming. */
+        int32_t tx2 = x + (tiles % columns) * (TILE_W + gap);
+        int32_t ty2 = y + (tiles / columns) * (TILE_H + 26 + gap);
+        struct gfx_rect img = gfx_rect_make(tx2, ty2, TILE_W, TILE_H);
+        gfx_draw_round_rect(s, img, 6, 1, gfx_rgba(0xFF, 0xFF, 0xFF, 0x20));
+        draw_spinner(s, (float)(img.x + img.w / 2), (float)(img.y + img.h / 2), 10.0f);
+        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(tx2, img.y + img.h + 6, TILE_W, 18),
+                         "Loading...", GFX_ALIGN_CENTER, COLOR_TEXT_3);
+        app_animate();
+        tiles++;
+    }
+    y += ((tiles + columns - 1) / columns) * (TILE_H + 26 + gap);
     y = draw_note(s, x, y, w,
                   "Copy a BMP picture into your home folder (or its Pictures folder) to see "
                   "it here. The desktop shows a new wallpaper within two seconds.");
@@ -342,10 +429,13 @@ static void activate(int id, int value)
 
 const struct page page_wallpaper = {
     .name = "Wallpaper",
-    .keywords = "Desktop picture|Background|Fill|Fit|Stretch|Pictures",
+    .key = "wallpaper",
+    .keywords = "Desktop picture=Pictures|Background=Pictures|Pictures|"
+                "Fill=How it fits|Fit=How it fits|Stretch=How it fits|How it fits|"
+                "Current wallpaper",
     .icon = ICON_WALLPAPER,
-    .group_end = false,
     .enter = enter,
     .draw = draw,
     .activate = activate,
+    .work = work,
 };

@@ -107,6 +107,10 @@ int wm_wait_event_or(struct wm_event *out, uint64_t timeout_ms, int extra,
  * desktop to show it. */
 int wm_notify(const char *title, const char *body, const char *icon);
 
+/* Lock the screen now, as Super+L does (Settings' "Lock Now"). Needs no
+ * window. 0, or -ENOENT when there is no desktop. */
+int wm_lock_screen(void);
+
 /* True if running without the desktop (the window is the screen). */
 bool wm_standalone(void);
 

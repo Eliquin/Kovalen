@@ -352,6 +352,28 @@ monolithic - see the kernel-types discussion in the project history.)
       clock and calendar) and About; remembers the page and window size;
       a `--selftest` run by the kernel tests. Display also has a
       **brightness** slider (software, like the panel's)
+- [x] **Settings, second round**: the search finds single settings
+      (each page's keywords name anchors - headings and rows - and a
+      result scrolls to its setting and flashes it; best matches first;
+      the self-test checks every keyword's anchor is drawn). New pages:
+      **Network** (status, adapter details and live counters from
+      `SYS_NET`, Test Connection pinging the router one echo per step),
+      **Sound** (device and output, the kernel's volume and mute - the
+      same the panel sets - a test chime fed to `AUDIO_PLAY` without
+      waiting, a clear no-device page), **Notifications** (Do Not
+      Disturb, toast time; the desktop reads them), **Mouse & Touchpad**
+      (pointer speed, left-handed, natural scrolling: new
+      `SYS_INPUT_CONFIG` in the input hub, set again at each login),
+      **Lock Screen & Privacy** (lock after 1-30 idle minutes - counted by
+      the desktop - Lock Now via the new `WM_LOCK` request, home folder
+      privacy, the clipboard and a Clear button). About gained the
+      kernel's version and build (`info`, asked through the hidden shell),
+      cores, disks, network adapter, sound device and Copy Details;
+      Storage scans one folder per step and opens Disks. Nothing slow
+      runs on the UI path: each page's `work()` does one short step and a
+      spinner shows it. Not done: key repeat (the PS/2 keyboard repeats by
+      itself; LearnOS can't set its rate yet) and default apps (Files
+      reads no such setting yet)
 - [x] **One look for the apps** (`user/look/look.h`): the desktop's dark,
       flat Pantheon palette and the common controls (button, text field,
       menu bar and drop-down menus, slim scroll bar, tab, switch, slider,
@@ -422,8 +444,9 @@ time, each finished, tested and documented before the next.
        fsck...) without leaving the desktop (above)
 5. [ ] **A shared widget toolkit** (menus, buttons, check boxes, text
        fields, lists): every app has its own copy today
-6. [ ] **A Settings app**: wallpaper, mouse speed, date and time,
+6. [x] **A Settings app**: wallpaper, mouse speed, date and time,
        accounts and passwords - what `config` and `users` do, with a window
+       (above; open: key repeat rate, default apps)
 7. [ ] **Laptop power**: battery level, the lid, sleep (ACPI's AML
        interpreter - a big one)
 8. [ ] **Networking** on the laptop's wired port (Realtek RTL8168), IPv4,

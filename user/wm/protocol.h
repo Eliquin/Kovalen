@@ -74,6 +74,7 @@ enum wm_request {
     WM_PRESENT,         /* these rectangles of the buffer changed         */
     WM_SET_TITLE,
     WM_NOTIFY,          /* show a notification (needs no window or hello) */
+    WM_LOCK,            /* lock the screen now (a bare header; no hello) */
 };
 
 struct wm_hello {

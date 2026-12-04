@@ -1,5 +1,5 @@
 /*
- * page_keyboard.c - Keyboard & Mouse: the layout, and what is connected.
+ * page_keyboard.c - Keyboard: the layout, and the keyboard itself.
  *
  * THE LAYOUT
  * The keyboard layout belongs to the kernel's input hub (src/input/
@@ -7,13 +7,18 @@
  * no system call for it. So choosing one here runs `keymap de` in a
  * hidden shell (shell.c), exactly as typing it in the Terminal would,
  * and reads the layout back from SYS_INPUT_STATE to show what is really
- * in use. Like `keymap`, the choice lasts until LearnOS restarts (it
- * always starts with the US layout).
+ * in use. The shell answers within a moment; meanwhile the row shows a
+ * spinner and the window stays usable. Like `keymap`, the choice lasts
+ * until LearnOS restarts (it always starts with the US layout).
  *
- * THE DEVICES
- * SYS_INPUT_STATE also says which devices the kernel found (PS/2
- * keyboard, PS/2 mouse with or without a wheel, VMware's absolute
- * pointer) and counts the events since start-up.
+ * THE KEYBOARD
+ * SYS_INPUT_STATE also says whether the kernel found a keyboard and
+ * counts the key presses since start-up.
+ *
+ * KEY REPEAT (how soon and how fast a held key repeats) is NOT offered:
+ * the PS/2 keyboard repeats keys by itself, at the speed it was built
+ * with, and LearnOS has no command to change it - the page says so
+ * instead of showing a control that would do nothing.
  */
 #include "settingsapp.h"
 
@@ -47,10 +52,14 @@ static void enter(void)
     read_state();
 }
 
+/* The key count goes up as you type: redraw only when it moved. */
 static bool tick(void)
 {
-    read_state();                   /* the counts go up as you type */
-    return true;
+    struct input_state before = state;
+    bool had = have_state;
+    read_state();
+    return had != have_state || before.key_events != state.key_events ||
+           strcmp(before.layout, state.layout) != 0 || before.devices != state.devices;
 }
 
 static int current_layout(void)
@@ -71,10 +80,11 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     y = draw_heading(s, x, y, w, "Keyboard layout");
     struct gfx_rect card = gfx_rect_make(x, y, w, LAYOUT_COUNT * ROW_H);
     draw_card(s, card);
+    anchor_add("Keyboard layout", card);
     for (int i = 0; i < LAYOUT_COUNT; i++) {
         struct gfx_rect row = gfx_rect_make(x, y + i * ROW_H, w, ROW_H);
         if (i > 0)
-            draw_separator(s, x + 14, row.y, w - 28);
+            draw_separator(s, x + CARD_PAD, row.y, w - 2 * CARD_PAD);
         bool busy = shell_busy();
         if (control_hovered(ID_LAYOUT, i) && !busy)
             gfx_fill_round_rect(s, gfx_rect_inset(row, -3), 6, COLOR_HOVER);
@@ -91,50 +101,35 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
         for (char *p = code; *p != '\0'; p++)
             *p = (char)(*p - 'a' + 'A');
         draw_row(s, gfx_rect_make(row.x + 26, row.y, row.w - 26, row.h), layouts[i].description,
-                 NULL, i == switching ? "Switching..." : code);
+                 NULL, i == switching ? NULL : code);
+        if (i == switching) {
+            draw_spinner(s, (float)(row.x + row.w - CARD_PAD - 9), cy, 8.0f);
+            app_animate();
+        }
         if (control_focused(ID_LAYOUT, i) && controls.focus_visible)
             draw_focus_ring(s, gfx_rect_inset(row, -3), 6);
         control_add(row, ID_LAYOUT, i, CONTROL_CHOICE, !busy);
     }
-    y += card.h + 12;
+    y += card.h + GAP_AFTER_CARD;
     y = draw_note(s, x, y, w,
                   "The layout is used at once, everywhere. LearnOS starts with the US layout "
                   "each time; in the Terminal, 'keymap' does the same. Accent keys work as in "
-                  "Windows: ^ then e types \xC3\xAA.") + 22;
+                  "Windows: ^ then e types \xC3\xAA.") + GAP_SECTION;
 
-    y = draw_heading(s, x, y, w, "Devices");
-    char keyboard[64], mouse[96], keys[32], moves[32], lost[32];
+    y = draw_heading(s, x, y, w, "Keyboard");
+    char keyboard[64], keys[32];
     uint32_t d = have_state ? state.devices : 0;
     snprintf(keyboard, sizeof keyboard, "%s",
              (d & INPUT_DEVICE_KEYBOARD) ? "PS/2 keyboard" : "none found");
-    if (d & INPUT_DEVICE_ABSOLUTE)
-        snprintf(mouse, sizeof mouse, "VMware absolute pointer%s",
-                 (d & INPUT_DEVICE_WHEEL) ? ", with a wheel" : "");
-    else if (d & INPUT_DEVICE_MOUSE)
-        snprintf(mouse, sizeof mouse, "PS/2 mouse, %s",
-                 (d & INPUT_DEVICE_5BUTTONS) ? "wheel and 5 buttons"
-                 : (d & INPUT_DEVICE_WHEEL) ? "wheel and 3 buttons" : "3 buttons");
-    else
-        strlcpy(mouse, "none found", sizeof mouse);
-    snprintf(keys, sizeof keys, "%u", have_state ? (unsigned)state.key_events : 0);
-    snprintf(moves, sizeof moves, "%u", have_state ? (unsigned)state.pointer_events : 0);
-    snprintf(lost, sizeof lost, "%u", have_state ? (unsigned)state.dropped_events : 0);
-    const char *labels[] = { "Keyboard", "Pointer", "Key presses since start-up",
-                             "Pointer events since start-up", "Events lost (a slow program)" };
-    const char *values[] = { keyboard, mouse, keys, moves, lost };
-    int rows = 5;
-    card = gfx_rect_make(x, y, w, rows * ROW_H);
-    draw_card(s, card);
-    for (int i = 0; i < rows; i++) {
-        if (i > 0)
-            draw_separator(s, x + 14, y + i * ROW_H, w - 28);
-        draw_row(s, gfx_rect_make(x, y + i * ROW_H, w, ROW_H), labels[i], NULL, values[i]);
-    }
-    y += card.h + 12;
+    format_count(have_state ? state.key_events : 0, keys, sizeof keys);
+    const char *labels[] = { "Connected keyboard", "Key presses since start-up", "Key repeat" };
+    const char *values[] = { keyboard, keys, "set by the keyboard" };
+    y = draw_table(s, x, y, w, labels, values, 3);
     y = draw_note(s, x, y, w,
-                  "With VMware's pointer the mouse moves in and out of the virtual machine's "
-                  "window freely. If a program that took the keyboard stops responding, "
-                  "Ctrl+Alt+Backspace takes it back.");
+                  "A key held down repeats at the speed the keyboard itself was made with; "
+                  "LearnOS can't change it yet. If a program that took the keyboard stops "
+                  "responding, Ctrl+Alt+Backspace takes it back. The mouse has a page of its "
+                  "own.");
     return y - area.y;
 }
 
@@ -159,7 +154,9 @@ static void activate(int id, int value)
     snprintf(command, sizeof command, "keymap %s", layouts[value].name);
     int err = shell_run(command, NULL, NULL, NULL, switched);
     if (err < 0) {
-        app_toast(true, "A shell could not be started: %s.", error_name(err));
+        app_toast(true, err == -EBUSY ? "Settings is still busy with something else; try "
+                                        "again in a moment."
+                                      : "A shell could not be started.");
         return;
     }
     switching = value;
@@ -167,9 +164,13 @@ static void activate(int id, int value)
 }
 
 const struct page page_keyboard = {
-    .name = "Keyboard & Mouse",
-    .keywords = "Keyboard layout|Keymap|US|UK|German|French|Spanish|Mouse|Pointer|"
-                "Ctrl+Alt+Backspace",
+    .name = "Keyboard",
+    .key = "keyboard",
+    .keywords = "Keyboard layout|Keymap=Keyboard layout|US=Keyboard layout|"
+                "UK=Keyboard layout|German=Keyboard layout|French=Keyboard layout|"
+                "Spanish=Keyboard layout|AZERTY=Keyboard layout|QWERTZ=Keyboard layout|"
+                "Key repeat|Repeat rate=Key repeat|Key presses since start-up|"
+                "Ctrl+Alt+Backspace=Keyboard",
     .icon = ICON_KEYBOARD,
     .enter = enter,
     .draw = draw,

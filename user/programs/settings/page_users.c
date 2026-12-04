@@ -223,6 +223,11 @@ static int32_t sheet_buttons(struct gfx_surface *s, struct gfx_rect box, int32_t
               !sheet.working);
     ui_button(s, gfx_rect_make(right - ok_w - 10 - cancel_w, y, cancel_w, 32), ID_CANCEL, 0,
               "Cancel", BUTTON_NORMAL, !sheet.working);
+    if (sheet.working) {
+        /* The shell is on it (a wrong password takes it ~2 s). */
+        draw_spinner(s, (float)(right - ok_w - 10 - cancel_w - 22), (float)y + 16.0f, 9.0f);
+        app_animate();
+    }
     return y + 32 + 20;
 }
 
@@ -359,6 +364,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     /* You. */
     struct gfx_rect card = gfx_rect_make(x, y, w, 96);
     draw_card(s, card);
+    anchor_add("Your account", card);
     const char *name = have_me ? me.name : "unknown";
     draw_avatar(s, (float)(x + 50), (float)(y + 48), 28.0f, name, false);
     gfx_draw_text_fit(s, fonts.medium, x + 92, y + 22, name, w - 110, COLOR_TEXT);
@@ -376,9 +382,11 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     int32_t bw = button_width("Change Password...");
     ui_button(s, gfx_rect_make(x, y, bw, 32), ID_CHANGE_PASSWORD, 0, "Change Password...",
               BUTTON_NORMAL, have_me && !shell_busy());
+    anchor_add("Change Password", gfx_rect_make(x, y, bw, 32));
     int32_t lw = button_width("Log Out...");
     ui_button(s, gfx_rect_make(x + bw + 10, y, lw, 32), ID_LOGOUT, 0, "Log Out...",
               BUTTON_NORMAL, have_me);
+    anchor_add("Log Out", gfx_rect_make(x + bw + 10, y, lw, 32));
     y += 32 + 24;
 
     if (have_login && (login.flags & LOGIN_FLAG_DEFAULT_ROOT)) {
@@ -430,6 +438,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     int32_t aw = button_width("Add Account...");
     ui_button(s, gfx_rect_make(x, y, aw, 32), ID_ADD, 0, "Add Account...", BUTTON_NORMAL,
               !shell_busy());
+    anchor_add("Add Account", gfx_rect_make(x, y, aw, 32));
     y += 32 + 12;
 
     text[0] = '\0';
@@ -482,14 +491,17 @@ static void activate(int id, int value)
 
 const struct page page_users = {
     .name = "Users",
-    .keywords = "Accounts|Password|Change password|Add account|New user|Remove account|"
-                "Log out|Administrator|root|Home folder",
+    .key = "users",
+    .keywords = "Accounts=Accounts on this computer|Change password=Change Password|"
+                "Password=Change Password|Add account=Add Account|New user=Add Account|"
+                "Remove account=Accounts on this computer|Log out=Log Out|"
+                "Administrator=Accounts on this computer|root=Accounts on this computer|"
+                "Home folder=Your account",
     .icon = ICON_USERS,
-    .group_end = true,
     .enter = enter,
     .draw = draw,
     .activate = activate,
-    .key = key,
+    .key_press = key,
     .sheet_open = sheet_open,
     .draw_sheet = draw_sheet,
     .close_sheet = close_sheet,

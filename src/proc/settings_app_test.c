@@ -3,9 +3,12 @@
  * `settings --selftest`.
  *
  * The Settings app (user/programs/settings/) keeps its computation - the
- * search, calendar maths, sizes and durations, wallpaper geometry, and
- * reading a shell's prompts and answers - in model.c, apart from its
- * window, and checks it when started with --selftest. Like the other
+ * search and its ranking, calendar maths, sizes and durations, network
+ * numbers and the connection test's verdict, slider scales, wallpaper
+ * geometry, and reading a shell's prompts and answers - in model.c,
+ * apart from its window, and checks it when started with --selftest,
+ * along with the rules it shares with the desktop (desktop_prefs.h) and
+ * that every page draws the anchors its search keywords name. Like the other
  * apps' self-tests it reports through its exit code: 0 = every check
  * passed, else the number of failed checks (each one is printed).
  */

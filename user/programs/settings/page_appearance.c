@@ -122,6 +122,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
                "A thin panel along the top: Applications, the open apps, the clock");
     radio_card(s, gfx_rect_make(x + card_w + gap, y, card_w, card_h), 1, !is_pantheon,
                "Classic", "A taskbar along the bottom with a Start menu, as in Windows 7");
+    anchor_add("Desktop layout", gfx_rect_make(x, y, 2 * card_w + gap, card_h));
     y += card_h + 24;
 
     y = draw_heading(s, x, y, w, "Panel");
@@ -160,8 +161,11 @@ static void activate(int id, int value)
 
 const struct page page_appearance = {
     .name = "Appearance",
-    .keywords = "Desktop layout|Pantheon|Classic|Panel|Taskbar|Start menu|Open apps|"
-                "Icons only|Icons and titles|Window list|Look",
+    .key = "appearance",
+    .keywords = "Desktop layout|Pantheon=Desktop layout|Classic=Desktop layout|"
+                "Taskbar=Desktop layout|Start menu=Desktop layout|Look=Desktop layout|"
+                "Panel|Open apps|Icons only=Open apps|Icons and titles=Open apps|"
+                "Window list=Open apps",
     .icon = ICON_APPEARANCE,
     .enter = enter,
     .draw = draw,

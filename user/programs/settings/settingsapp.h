@@ -15,19 +15,21 @@
  *
  * THE PARTS
  *   main.c         the window: sidebar, search, the page panel, scrolling,
- *                  keyboard focus, the event loop, remembering the page
- *                  and window size (settings domain "settings")
+ *                  keyboard focus, the event loop, background work,
+ *                  remembering the page and window size (domain "settings")
  *   widgets.c      the controls: cards, switches, segmented controls,
- *                  radio cards, buttons, text fields, sliders, the
- *                  sidebar's icons - and the CONTROL LIST (below). The
+ *                  buttons, text fields, sliders, a spinner, the icons -
+ *                  and the CONTROL LIST and the ANCHORS (below). The
  *                  palette and the common controls' drawing are the
  *                  shared look of the desktop's apps (look/look.h)
  *   model.c        pure computation, no system calls and no drawing:
- *                  search matching, calendar maths, sizes and durations,
+ *                  search, calendar maths, sizes and durations, network
+ *                  numbers, the connection test's verdict, slider scales,
  *                  reading the shell's answers, wallpaper geometry - so
  *                  `settings --selftest` (selftest.c) can check it
  *   shell.c        a shell of our own, out of sight, for what only the
- *                  shell can do: passwords, accounts, the keyboard layout
+ *                  shell can do: passwords, accounts, the keyboard layout,
+ *                  the kernel's version
  *   page_*.c       one file per category
  *
  * THE CONTROL LIST (immediate mode)
@@ -39,6 +41,20 @@
  * decides what that means - and Tab walks the list in drawing order.
  * So a page is just a draw function and an activate function, and what
  * you see is always exactly what you can click.
+ *
+ * ANCHORS AND THE SEARCH
+ * Drawing also leaves ANCHORS: every section heading and every row of a
+ * card is listed with its name and where it is. The search looks at each
+ * page's keywords (struct page); choosing a result opens the page,
+ * scrolls to the anchor of that name and makes it flash - so a search
+ * for "mute" lands on the Mute switch, not just on the Sound page.
+ *
+ * NEVER BLOCKING
+ * Anything that may take time runs in small steps between events: a
+ * page's work() is called from the event loop when it asked to be, does
+ * one short step (load one picture, send one ping, queue some sound) and
+ * says when it wants the next. Meanwhile the page shows a spinner and
+ * stays usable. The hidden shell is a step machine of the same kind.
  */
 #ifndef SETTINGSAPP_H
 #define SETTINGSAPP_H
@@ -60,15 +76,33 @@
 
 /* Does `text` contain `query`, ignoring ASCII case? Empty matches. */
 bool text_contains(const char *text, const char *query);
+/* Are a and b the same, ignoring ASCII case? */
+bool text_equal(const char *a, const char *b);
 
 /*
- * Does a category match the search? It does if its name contains the
- * query, or one of its keywords ('|'-separated, e.g. "Desktop layout|
- * Pantheon|Classic") does. For a keyword match, `hint` gets that keyword
- * (shown under the category in the sidebar); for a name match it is "".
+ * THE SEARCH. A page's keywords are a '|'-separated list; each is a
+ * setting's name as the page shows it ("Brightness"), or "Words=Anchor"
+ * for another way to say it that leads to the anchor named after the
+ * '=' ("Monitor=Resolution").
+ *
+ * search_page() looks for `query` in a page: if the page's NAME contains
+ * it, that is one hit with no hint (the page itself); otherwise each
+ * keyword containing it is a hit (up to `max`), with the words as the
+ * hint (shown under the page in the sidebar) and where to jump as the
+ * anchor. Returns the number of hits.
  */
-bool page_matches(const char *name, const char *keywords, const char *query, char *hint,
-                  size_t hint_size);
+#define SEARCH_TEXT_MAX 48
+struct search_hit {
+    int  page;                      /* filled in by the caller             */
+    char hint[SEARCH_TEXT_MAX];     /* "" for the page itself              */
+    char anchor[SEARCH_TEXT_MAX];   /* "" = the top of the page            */
+};
+int search_page(const char *name, const char *keywords, const char *query,
+                struct search_hit *out, int max);
+/* How well `words` match `query`, for ordering the results: 0 = they
+ * start with it ("Speed" for "spe"), 1 = a later word does ("Pointer
+ * speed"), 2 = only inside a word ("Wallpaper" for "paper"). */
+int search_rank(const char *words, const char *query);
 
 /* 1 = Monday ... 7 = Sunday of the first day of a month (ISO weekdays:
  * the calendar starts its weeks on Monday). */
@@ -84,11 +118,73 @@ void format_size(uint64_t bytes, char *out, size_t size);
 void format_duration(uint64_t ms, char *out, size_t size);
 /* Used share of a volume in tenths of a percent (0-1000). */
 uint32_t usage_permille(uint64_t total, uint64_t free);
+/* "1,234,567": thousands separated, for counters. */
+void format_count(uint64_t n, char *out, size_t size);
+
+/* ---- network numbers ---- */
+
+/* "10.0.2.15" (0 gives "none"). */
+void format_ipv4(uint32_t address, char *out, size_t size);
+/* "52:54:00:12:34:56". */
+void format_mac(const uint8_t mac[6], char *out, size_t size);
+/* "1 Gb/s, full duplex", "100 Mb/s, half duplex"; 0 Mb/s: "no link". */
+void format_link(uint32_t mbps, bool full_duplex, char *out, size_t size);
+/* The prefix length of a netmask (255.255.255.0 -> 24), -1 if the mask
+ * is not a run of ones followed by zeros. */
+int  netmask_bits(uint32_t mask);
+
+/* What the network is doing, in words, from NET_STATUS: a title
+ * ("Connected", "Cable unplugged", ...) and whether it is good news. */
+const char *net_state_title(uint32_t state, uint32_t flags, bool *good);
+
+/*
+ * THE CONNECTION TEST pings the router a few times, ONE echo per step of
+ * the event loop, each waiting at most PING_WAIT_MS (so the window never
+ * stops for longer). These functions are its pure part: record() takes
+ * one echo's outcome (0 and a round trip, or the error) and says whether
+ * to send another; summary() turns the counts into a sentence.
+ */
+#define PING_ECHOES   4             /* echoes in one test                  */
+#define PING_WAIT_MS  100           /* the longest one step may block      */
+#define PING_GAP_MS   150           /* between two echoes: the UI runs     */
+struct ping_test {
+    uint32_t target;                /* who is asked (the router)           */
+    int      sent, answered;
+    int      last_error;            /* of the last echo that failed (0)    */
+    uint32_t rtt_min, rtt_max, rtt_sum;
+    bool     running, done;
+};
+void ping_test_start(struct ping_test *t, uint32_t target);
+/* One echo: err 0 with rtt_ms, or the negative error. True if another
+ * echo should follow; false when the test is over (t->done). Errors that
+ * mean asking again is pointless (no adapter, no cable, no address) end
+ * it at once. */
+bool ping_test_record(struct ping_test *t, int err, uint32_t rtt_ms);
+/* "The router answered 4 of 4 times, in 1 ms on average." and whether
+ * that is good news. */
+void ping_test_summary(const struct ping_test *t, char *out, size_t size, bool *good);
+/* An error of NET_PING, in words. */
+const char *net_error_text(int err);
+
+/* ---- slider scales ---- */
+
+/* The pointer speed slider: 25 % at the left end, 100 % in the middle,
+ * 400 % at the right - each half even, so "normal" sits in the middle
+ * and both slower and faster get half the slider. Rounded to 5 %. */
+uint32_t speed_from_permille(uint32_t permille);
+uint32_t permille_from_speed(uint32_t speed);
+
+/* Which of `count` choices is `value` (-1: none of them). */
+int choice_index(const uint32_t *choices, int count, uint32_t value);
 
 /* Could this be an account name? (the kernel's rule: 1-31 of a-z 0-9 _ -,
  * starting with a letter or _, not a reserved name). The kernel decides
  * in the end; this is for telling the user at once. */
 bool account_name_ok(const char *name);
+
+/* Who may read a home folder, from its mode bits (file_stat): "Only you"
+ * (and root, who may read everything), "You and your group", "Everyone". */
+const char *home_privacy_text(uint32_t mode);
 
 /*
  * Wallpaper geometry, the desktop's own rules (desktop/main.c,
@@ -123,6 +219,15 @@ enum prompt prompt_at_end(const char *text, size_t length);
  * final prompt (prompts and echoed input taken out). */
 void transcript_answer(const char *text, size_t length, char *out, size_t size);
 
+/* In a command's output, the rest of the line that starts with `label`
+ * ("Built:" in "Built:    Dec  4 2026"), spaces trimmed. False if no
+ * line starts so. */
+bool transcript_field(const char *text, size_t length, const char *label, char *out,
+                      size_t size);
+/* The kernel's version from `info`'s first line ("LearnOS 0.1-dev (stage
+ * 8) - a small ...": "0.1-dev (stage 8)"). False if there is none. */
+bool info_version(const char *text, size_t length, char *out, size_t size);
+
 /* selftest.c: 0 if every check passed. */
 int selftest_run(void);
 
@@ -135,14 +240,17 @@ int selftest_run(void);
  * password: " with `admin`, "New password: " and "The same again: " with
  * `fresh` (each may be NULL if not expected; an unexpected question
  * cancels). When the prompt comes back, `done` is called with the
- * shell's last line ("The password of alice was changed."). Passwords
- * are copied and wiped as soon as they are typed in or the job ends.
+ * shell's last line ("The password of alice was changed."); during the
+ * call shell_output() is everything it printed. Passwords are copied and
+ * wiped as soon as they are typed in or the job ends.
  * Returns 0, -EBUSY (one at a time) or the error opening the terminal.
  */
 typedef void (*shell_done_fn)(bool finished, const char *answer);
 int  shell_run(const char *command, const char *current, const char *admin, const char *fresh,
                shell_done_fn done);
 bool shell_busy(void);
+/* What the shell printed (cleaned), valid only inside `done`. */
+const char *shell_output(size_t *length);
 /* The terminal's handle, to wait on it with the window's events (-1). */
 int  shell_handle(void);
 /* Read what the shell printed and react. Call when its handle is ready
@@ -174,6 +282,12 @@ uint64_t shell_deadline(void);
 #define COLOR_WARNING       LOOK_WARNING
 #define COLOR_DANGER        LOOK_DANGER
 
+/* Spacing, the same on every page: between a card and what follows it,
+ * between sections, and the inner padding of a card. */
+#define GAP_AFTER_CARD    12
+#define GAP_SECTION       24
+#define CARD_PAD          14
+
 struct fonts {
     const struct gfx_font *small;   /* 11 */
     const struct gfx_font *normal;  /* 13 */
@@ -202,7 +316,7 @@ struct control {
     uint8_t         kind;           /* enum control_kind                   */
     bool            enabled;
 };
-#define MAX_CONTROLS 96
+#define MAX_CONTROLS 128
 
 /* The list, and where the pointer and the keyboard are on it (main.c
  * fills `clip`, clears `count` before each draw and reads the rest). */
@@ -226,19 +340,41 @@ bool control_focused(int id, int value);
 /* Focus a control (e.g. the first field of a sheet that just opened). */
 void control_focus(int id, int value);
 
+/* The anchors of this frame (see ANCHORS above): name -> rectangle. The
+ * name is copied (cut to SEARCH_TEXT_MAX), so it may be any text. */
+#define MAX_ANCHORS 96
+struct anchor {
+    char            name[SEARCH_TEXT_MAX];
+    struct gfx_rect rect;           /* window coordinates (may be scrolled away) */
+};
+struct anchor_state {
+    struct anchor list[MAX_ANCHORS];
+    int           count;
+};
+extern struct anchor_state anchors;
+void anchor_add(const char *name, struct gfx_rect r);
+/* The anchor called `name` (ignoring case), or NULL. */
+const struct anchor *anchor_find(const char *name);
+
 /* A grouped card (a rounded box) and a separator line inside one. */
 void draw_card(struct gfx_surface *s, struct gfx_rect r);
 void draw_separator(struct gfx_surface *s, int32_t x, int32_t y, int32_t w);
-/* A section heading above a card ("Desktop layout"). Returns the y below. */
+/* A section heading above a card ("Desktop layout"); also an anchor.
+ * Returns the y below. */
 int32_t draw_heading(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, const char *text);
 /* Grey explanatory text, wrapped; returns the y below it. */
 int32_t draw_note(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, const char *text);
 
 /* One row of a card: a label on the left (and a grey detail under it if
- * not NULL), `value` right-aligned (may be NULL). Rows are ROW_H tall. */
+ * not NULL), `value` right-aligned (may be NULL). Rows are ROW_H tall.
+ * The label is also an anchor. */
 #define ROW_H 44
 void draw_row(struct gfx_surface *s, struct gfx_rect r, const char *label, const char *detail,
               const char *value);
+/* A card of `count` plain label/value rows with separators; returns the
+ * y below it (and the gap after a card). */
+int32_t draw_table(struct gfx_surface *s, int32_t x, int32_t y, int32_t w,
+                   const char *const *labels, const char *const *values, int count);
 
 /* The controls. Each draws itself AND joins the control list. */
 void ui_switch(struct gfx_surface *s, int32_t right, int32_t cy, int id, bool on, bool enabled);
@@ -277,11 +413,19 @@ void draw_usage_bar(struct gfx_surface *s, struct gfx_rect r, uint32_t permille)
 /* A focus ring around r (keyboard focus). */
 void draw_focus_ring(struct gfx_surface *s, struct gfx_rect r, int32_t radius);
 
+/* A spinner (something is being done) of radius r at (cx, cy): eight
+ * dots, the bright one going round. It moves only while the page keeps
+ * asking to be drawn again (app_animate). */
+void draw_spinner(struct gfx_surface *s, float cx, float cy, float r);
+/* A small status dot: green for good news, orange for a warning, grey. */
+void draw_status_dot(struct gfx_surface *s, float cx, float cy, uint32_t color);
+
 /* The sidebar's category icons: a coloured rounded square with a white
  * symbol, size x size at (x, y). */
 enum icon_kind {
-    ICON_APPEARANCE, ICON_WALLPAPER, ICON_DISPLAY, ICON_KEYBOARD, ICON_USERS,
-    ICON_DATETIME, ICON_STORAGE, ICON_ABOUT,
+    ICON_APPEARANCE, ICON_WALLPAPER, ICON_DISPLAY, ICON_NOTIFICATIONS, ICON_NETWORK,
+    ICON_SOUND, ICON_KEYBOARD, ICON_MOUSE, ICON_USERS, ICON_LOCK, ICON_DATETIME,
+    ICON_STORAGE, ICON_ABOUT,
 };
 void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t size,
                         enum icon_kind kind);
@@ -292,6 +436,13 @@ void draw_avatar(struct gfx_surface *s, float cx, float cy, float r, const char 
                  bool highlighted);
 /* The magnifier of search fields. */
 void draw_magnifier(struct gfx_surface *s, float cx, float cy, uint32_t color);
+
+/* A page's "hero" card: a big icon, a title and a line under it, with a
+ * coloured status dot before the line (color 0: none). Returns the y
+ * below the card. Used by Network, Sound and the others that open with
+ * one big fact. */
+int32_t draw_hero(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, enum icon_kind icon,
+                  const char *title, const char *line, uint32_t dot);
 
 /* ------------------------------------------------------------ the app -- */
 
@@ -304,14 +455,21 @@ void draw_magnifier(struct gfx_surface *s, float cx, float cy, uint32_t color);
  */
 struct page {
     const char    *name;
-    const char    *keywords;        /* for the search, '|'-separated       */
+    const char    *key;             /* "sound": `settings sound`, view.page */
+    const char    *keywords;        /* for the search (see search_page)    */
     enum icon_kind icon;
     bool           group_end;       /* a gap after it in the sidebar       */
     void    (*enter)(void);         /* shown: refresh what it shows        */
     int32_t (*draw)(struct gfx_surface *s, struct gfx_rect area);
     void    (*activate)(int id, int value);
-    bool    (*key)(const struct input_event *e);        /* may be NULL     */
-    bool    (*tick)(void);          /* once a second: true = redraw (NULL) */
+    bool    (*key_press)(const struct input_event *e);  /* may be NULL     */
+    /* Once a second while shown: true = something changed, draw again.
+     * May be NULL. */
+    bool    (*tick)(void);
+    /* Background work, shown or not (may be NULL): do ONE short step if
+     * there is something to do, and return the uptime (ms) at which to
+     * be called again - UINT64_MAX when there is nothing to do. */
+    uint64_t (*work)(uint64_t now);
     bool    (*sheet_open)(void);                        /* may be NULL     */
     void    (*draw_sheet)(struct gfx_surface *s, struct gfx_rect panel);
     void    (*close_sheet)(void);                       /* Esc             */
@@ -320,8 +478,9 @@ struct page {
     void    (*slide)(int id, uint32_t permille, bool done);
 };
 
-extern const struct page page_appearance, page_wallpaper, page_display, page_keyboard,
-                         page_users, page_datetime, page_storage, page_about;
+extern const struct page page_appearance, page_wallpaper, page_display, page_notifications,
+                         page_network, page_sound, page_keyboard, page_mouse, page_users,
+                         page_lock, page_datetime, page_storage, page_about;
 
 /* The app's shared state (main.c). */
 struct app_state {
@@ -334,11 +493,20 @@ extern struct app_state app;
 
 /* Something on the page changed: draw it again. */
 void app_redraw(void);
+/* Draw the page again in a moment (a spinner turning): the event loop
+ * wakes up for it, about 12 times a second, while this keeps being
+ * asked for. */
+void app_animate(void);
+/* A page started background work: call every page's work() at once. */
+void app_work_soon(void);
 /* Show a short line of feedback at the bottom of the page panel. */
 void app_toast(bool error, const char *format, ...) PRINTF_FORMAT(2, 3);
 /* Save the "desktop" settings now (the desktop sees it within 2 s);
- * reports a failure as a toast. */
-void app_save_desktop(void);
+ * reports a failure as a toast. True if saved. */
+bool app_save_desktop(void);
+/* Start another program (e.g. "disks") in a window of its own. Reports
+ * a failure as a toast; true if started. */
+bool app_launch(const char *program);
 
 /* Helpers shared by the pages: a centred sheet (modal box) of w x h in
  * the panel, drawn over a dimmed page. Returns the box. */

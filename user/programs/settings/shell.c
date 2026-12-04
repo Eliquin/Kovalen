@@ -4,7 +4,8 @@
  * Some things in LearnOS are done by shell commands and by no system call
  * a program could make: changing a password (`passwd`), creating and
  * deleting accounts (`users create`, `users delete`), switching the
- * keyboard layout (`keymap`). The kernel decides who may do them - it
+ * keyboard layout (`keymap`) - and telling the kernel's version and
+ * build date (`info`, for About). The kernel decides who may do them - it
  * asks for passwords itself - so the app must not (and can't) go around
  * that. What it CAN do is what the Terminal window does: open a terminal
  * (SYS_TERMINAL_OPEN starts a shell of its own, running as us), type the
@@ -54,6 +55,7 @@ static struct {
     size_t        seen;             /* text before this has been answered  */
     uint64_t      deadline;
     shell_done_fn done;
+    bool          in_done;          /* calling `done`: the text is valid   */
 } job = { .handle = -1 };
 
 /* Overwrite a secret so it doesn't linger in memory. `volatile` stops the
@@ -123,10 +125,25 @@ static void finish(bool finished, const char *answer)
         handle_close(job.handle);
     job.handle = -1;
     wipe_all();
-    wipe(job.text, sizeof job.text);
     job.busy = false;
+    /* The transcript is readable (shell_output) during the call only:
+     * it may hold what a command printed about an account. */
+    job.in_done = true;
     if (job.done != NULL)
         job.done(finished, answer);
+    job.in_done = false;
+    wipe(job.text, sizeof job.text);
+    job.length = job.pending = job.seen = 0;
+}
+
+const char *shell_output(size_t *length)
+{
+    if (!job.in_done) {
+        *length = 0;
+        return "";
+    }
+    *length = job.length - job.pending;
+    return job.text;
 }
 
 /* Type a line into the shell, as if pasted. */

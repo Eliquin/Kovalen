@@ -14,12 +14,24 @@
  * kept in memory (ramfs: / itself and /tmp) all share the same RAM, so
  * they answer alike and are shown together too.
  *
- * The numbers are read again every few seconds while the page is shown.
+ * NEVER WAITING ON A DISK
+ * A USB stick or a slow disk may take a moment to answer SYS_FS_INFO, so
+ * the folders are asked ONE PER STEP of the event loop (work()), into a
+ * second list; only when all have answered does it replace the list on
+ * the screen (and the page is drawn again only if a number changed). The
+ * first scan shows a spinner; after that the numbers are refreshed every
+ * REFRESH_MS while the page is shown, without one.
+ *
+ * DISKS
+ * Volumes are what is ON the disks. The disks themselves - partitions,
+ * formatting, checking - are the Disks app's: "Open Disks" starts it.
  */
 #include "settingsapp.h"
 
 #define MAX_VOLUMES 12
-#define REFRESH_TICKS 3
+#define REFRESH_MS  3000
+
+enum { ID_DISKS = 1 };
 
 struct volume {
     char           path[FILE_PATH_MAX];
@@ -27,9 +39,14 @@ struct volume {
     struct fs_info info;
 };
 
-static struct volume volumes[MAX_VOLUMES];
-static int volume_count;
-static int ticks;
+/* What is shown, and the scan in progress (filled step by step). */
+static struct volume volumes[MAX_VOLUMES], scanning[MAX_VOLUMES];
+static int volume_count, scan_count;
+static bool scanned;                /* a scan has finished once            */
+static int scan_dir = -1;           /* "/" being read, or -1               */
+static bool scan_root_done;         /* "/" itself asked                    */
+static bool scan_running;
+static uint64_t next_scan;          /* when to refresh                     */
 
 static bool same_volume(const struct fs_info *a, const struct fs_info *b)
 {
@@ -45,57 +62,102 @@ static bool same_volume(const struct fs_info *a, const struct fs_info *b)
 static void add(const char *path)
 {
     struct fs_info info;
+    memset(&info, 0, sizeof info);      /* compared whole when committing */
     if (fs_info(path, &info) < 0)
         return;
     info.type[sizeof info.type - 1] = '\0';
     info.label[sizeof info.label - 1] = '\0';
-    for (int i = 0; i < volume_count; i++) {
-        if (!same_volume(&volumes[i].info, &info))
+    for (int i = 0; i < scan_count; i++) {
+        if (!same_volume(&scanning[i].info, &info))
             continue;
-        size_t n = strlen(volumes[i].also);
-        snprintf(volumes[i].also + n, sizeof volumes[i].also - n, "%s%s", n > 0 ? ", " : "",
-                 path);
+        size_t n = strlen(scanning[i].also);
+        snprintf(scanning[i].also + n, sizeof scanning[i].also - n, "%s%s",
+                 n > 0 ? ", " : "", path);
         return;
     }
-    if (volume_count >= MAX_VOLUMES)
+    if (scan_count >= MAX_VOLUMES)
         return;
-    struct volume *v = &volumes[volume_count++];
+    struct volume *v = &scanning[scan_count++];
+    memset(v, 0, sizeof *v);
     strlcpy(v->path, path, sizeof v->path);
     v->also[0] = '\0';
     v->info = info;
 }
 
-static void scan(void)
+static void scan_start(void)
 {
-    volume_count = 0;
-    add("/");
-    int dir = file_open("/", FILE_READ | FILE_DIRECTORY);
-    if (dir < 0)
+    if (scan_running)
         return;
+    scan_running = true;
+    scan_count = 0;
+    scan_root_done = false;
+    scan_dir = -1;
+    app_work_soon();
+}
+
+/* The scan is over: show its list - drawing again only if it differs. */
+static void scan_finish(void)
+{
+    if (scan_dir >= 0)
+        handle_close(scan_dir);
+    scan_dir = -1;
+    scan_running = false;
+    bool changed = !scanned || scan_count != volume_count ||
+                   memcmp(scanning, volumes, (size_t)scan_count * sizeof volumes[0]) != 0;
+    memcpy(volumes, scanning, (size_t)scan_count * sizeof volumes[0]);
+    volume_count = scan_count;
+    scanned = true;
+    next_scan = uptime_ms() + REFRESH_MS;
+    if (changed)
+        app_redraw();
+}
+
+/* One step: "/" itself, then one folder of it. */
+static uint64_t work(uint64_t now)
+{
+    if (!scan_running)
+        return UINT64_MAX;
+    if (!scan_root_done) {
+        add("/");
+        scan_root_done = true;
+        scan_dir = file_open("/", FILE_READ | FILE_DIRECTORY);
+        if (scan_dir < 0) {
+            scan_finish();
+            return UINT64_MAX;
+        }
+        return now;
+    }
     struct file_entry entry;
-    while (dir_read(dir, &entry) == 1) {
+    for (;;) {
+        int r = dir_read(scan_dir, &entry);
+        if (r != 1) {
+            scan_finish();
+            return UINT64_MAX;
+        }
         if (entry.type != FILE_TYPE_DIR)
-            continue;
+            continue;               /* plain files cost nothing: go on */
         char path[FILE_PATH_MAX];
         snprintf(path, sizeof path, "/%s", entry.name);
         add(path);
+        if (!scanned)
+            app_animate();          /* the first scan's spinner        */
+        return now;
     }
-    handle_close(dir);
 }
 
 static void enter(void)
 {
-    scan();
-    ticks = 0;
+    scan_start();
 }
 
+/* Once a second while the page is shown: time for fresh numbers? (So
+ * the refresh stops by itself when another page is chosen.) The redraw
+ * comes from scan_finish, if anything changed. */
 static bool tick(void)
 {
-    if (++ticks < REFRESH_TICKS)
-        return false;
-    ticks = 0;
-    scan();
-    return true;
+    if (!scan_running && uptime_ms() >= next_scan)
+        scan_start();
+    return false;
 }
 
 /* What a volume is, in words. */
@@ -121,6 +183,17 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
 {
     int32_t x = area.x, w = area.w, y = area.y;
 
+    y = draw_heading(s, x, y, w, "Volumes");
+    if (!scanned) {
+        /* The first scan: a spinner until every folder has answered. */
+        struct gfx_rect card = gfx_rect_make(x, y, w, 60);
+        draw_card(s, card);
+        draw_spinner(s, (float)(x + CARD_PAD + 9), (float)(y + 30), 8.0f);
+        gfx_draw_text(s, fonts.normal, x + CARD_PAD + 26, y + 21, "Looking at the volumes...",
+                      COLOR_TEXT_2);
+        app_animate();
+        y += card.h + GAP_AFTER_CARD;
+    }
     for (int i = 0; i < volume_count; i++) {
         const struct volume *v = &volumes[i];
         const struct fs_info *f = &v->info;
@@ -128,6 +201,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
         struct gfx_rect card = gfx_rect_make(x, y, w, h);
         draw_card(s, card);
         draw_category_icon(s, x + 16, y + 18, 36, ICON_STORAGE);
+        anchor_add(describe(v), card);
 
         char title[FILE_PATH_MAX + 64];
         snprintf(title, sizeof title, "%s", describe(v));
@@ -164,33 +238,54 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
             gfx_draw_text_in(s, fonts.bold, gfx_rect_make(tx + tw / 2, y + 76, tw / 2, 18), line,
                              GFX_ALIGN_RIGHT, COLOR_TEXT);
         }
-        y += h + 12;
+        y += h + GAP_AFTER_CARD;
     }
-    if (volume_count == 0) {
+    if (scanned && volume_count == 0) {
         draw_card(s, gfx_rect_make(x, y, w, ROW_H));
         draw_row(s, gfx_rect_make(x, y, w, ROW_H), "No volumes could be read", NULL, NULL);
-        y += ROW_H + 12;
+        y += ROW_H + GAP_AFTER_CARD;
     }
     y = draw_note(s, x, y, w,
                   "What is in memory (a \"ramfs\" volume, such as /tmp) is gone when LearnOS "
                   "shuts down; a FAT32 disk keeps its files, and Windows and Linux can read "
                   "it too. In the Terminal: 'df' lists the volumes, 'sudo fsck' checks a "
-                  "disk.");
+                  "disk.") + GAP_SECTION;
+
+    /* The disks themselves: the Disks app. */
+    y = draw_heading(s, x, y, w, "Disks");
+    int32_t bw = button_width("Open Disks");
+    struct gfx_rect card = gfx_rect_make(x, y, w, 60);
+    draw_card(s, card);
+    gfx_draw_text_fit(s, fonts.normal, x + CARD_PAD, y + 12, "Partitions, formatting, checking",
+                      w - 3 * CARD_PAD - bw, COLOR_TEXT);
+    gfx_draw_text_fit(s, fonts.small, x + CARD_PAD, y + 31,
+                      "The disks themselves, and what is on them", w - 3 * CARD_PAD - bw,
+                      COLOR_TEXT_3);
+    ui_button(s, gfx_rect_make(x + w - CARD_PAD - bw, y + 15, bw, LOOK_BUTTON_H), ID_DISKS, 0,
+              "Open Disks", BUTTON_NORMAL, !wm_standalone());
+    anchor_add("Open Disks", card);
+    y += card.h + GAP_AFTER_CARD;
     return y - area.y;
 }
 
 static void activate(int id, int value)
 {
-    (void)id;
     (void)value;
+    if (id == ID_DISKS && app_launch("disks"))
+        app_toast(false, "Disks is starting in a window of its own.");
+    app_redraw();
 }
 
 const struct page page_storage = {
     .name = "Storage",
-    .keywords = "Disk|Volumes|Free space|FAT32|df|Memory disk|tmp",
+    .key = "storage",
+    .keywords = "Volumes|Free space=Volumes|FAT32=Volumes|df=Volumes|"
+                "Memory disk=Volumes|tmp=Volumes|Open Disks|Partitions=Open Disks|"
+                "Format=Open Disks|Disks=Open Disks",
     .icon = ICON_STORAGE,
     .enter = enter,
     .draw = draw,
     .activate = activate,
     .tick = tick,
+    .work = work,
 };

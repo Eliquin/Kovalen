@@ -10,7 +10,8 @@
  *     our port               a program sent a request    -> handle it
  *     each program's port    the program died            -> drop it
  *     the display            the user took it back       -> quit
- *     a timeout              the clock, delayed things   -> tick
+ *     a timeout              the clock, delayed things,  -> tick
+ *                            locking an idle screen
  *
  * then does all the work that came in, and finally compose()s the screen
  * ONCE - however many things changed, there is one repaint per pass.
@@ -26,6 +27,7 @@
  *     program can't fill our handle table.
  */
 #include "desktop.h"
+#include "desktop_prefs.h"
 
 struct desktop desktop;
 
@@ -278,6 +280,13 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         }
         return;
     }
+    if (h->type == WM_LOCK) {
+        /* Settings' "Lock Now": like Super+L. Anyone may ask - locking
+         * hides the screen, and only the password opens it again. */
+        if (size == sizeof *h)
+            lock_screen();
+        return;
+    }
     struct client *c = client_of(pid);
     if (c == NULL || doomed[c - clients])
         return;                         /* never said hello */
@@ -520,6 +529,63 @@ static void on_key(const struct input_event *e)
     windows_key(e);
 }
 
+/* ============================================ idle lock, pointer prefs == */
+
+/*
+ * LOCKING AN IDLE SCREEN ([lock] idle_minutes in desktop.conf; 0 = never)
+ * Every key and mouse event the desktop reads - whichever window it goes
+ * to - marks the time; when nothing came for that many minutes the
+ * screen locks, as with Super+L. The sum is prefs_idle_lock_in()
+ * (desktop_prefs.h). Only a desktop that can unlock does it: one started
+ * without anybody logged in (from the console, for a test) could never
+ * be opened again. Asking the kernel to check a password we don't pass
+ * (NULL) tells which: the session's own desktop gets -EFAULT for the bad
+ * pointer at once, any other -EPERM or -ENOENT - and no delay either way.
+ *
+ * THE POINTER ([mouse] speed, left_handed, natural_scroll)
+ * The kernel applies them (SYS_INPUT_CONFIG) but keeps them nowhere:
+ * they are set from the settings when the desktop starts - after each
+ * login, so each person gets their own - and again when they change.
+ */
+static struct {
+    uint64_t last_input;            /* uptime of the last key or movement  */
+    uint32_t minutes;               /* [lock] idle_minutes, valid          */
+    bool     can_unlock;            /* we are the session's desktop        */
+} idle;
+
+static void prefs_load(void)
+{
+    idle.minutes = prefs_idle_minutes(settings_get_int(desktop.settings, "lock",
+                                                       "idle_minutes", 0));
+    struct input_config want = prefs_input_config(
+        prefs_mouse_speed(settings_get_int(desktop.settings, "mouse", "speed",
+                                           INPUT_SPEED_DEFAULT)),
+        settings_get_bool(desktop.settings, "mouse", "left_handed", false),
+        settings_get_bool(desktop.settings, "mouse", "natural_scroll", false));
+    struct input_config now;
+    if (input_config_get(&now) == 0 &&
+        (now.pointer_speed != want.pointer_speed || now.flags != want.flags)) {
+        int err = input_config_set(&want);
+        if (err < 0)
+            printf("desktop: can't set the pointer's speed and buttons: %s\n",
+                   error_name(err));
+    }
+}
+
+/* Lock if it has been idle long enough; returns ms until it should look
+ * again (UINT64_MAX: never). */
+static uint64_t idle_tick(void)
+{
+    if (!idle.can_unlock || lock_active())
+        return UINT64_MAX;
+    uint64_t wait = prefs_idle_lock_in(desktop.now, idle.last_input, idle.minutes);
+    if (wait == 0) {
+        lock_screen();
+        return UINT64_MAX;          /* unlocking is input: it starts over */
+    }
+    return wait;
+}
+
 /* Returns false when the input is gone (Ctrl+Alt+Backspace). */
 static bool read_input(void)
 {
@@ -530,6 +596,7 @@ static bool read_input(void)
             return false;
         if (n <= 0)
             return true;
+        idle.last_input = uptime_ms();  /* someone is there */
         for (long i = 0; i < n; i++) {
             const struct input_event *e = &events[i];
             desktop.now = uptime_ms();
@@ -677,6 +744,9 @@ static int start_up(void)
     desktop.now = uptime_ms();
     layout_load();
     brightness_load();
+    idle.last_input = desktop.now;
+    idle.can_unlock = login_unlock(NULL) == -EFAULT;
+    prefs_load();
     bar_changed();
     damage_all();
     return 0;
@@ -727,6 +797,9 @@ int main(int argc, char **argv)
         t = notify_tick();
         if (t < timeout)
             timeout = t;
+        t = idle_tick();
+        if (t < timeout)
+            timeout = t;
         if (desktop.now >= next_reap) {
             apps_reap();
             next_reap = desktop.now + REAP_MS;
@@ -740,6 +813,7 @@ int main(int argc, char **argv)
                 update_wallpaper();
                 layout_load();
                 brightness_load();
+                prefs_load();
                 panel_settings_changed();
             }
             next_settings = desktop.now + SETTINGS_MS;

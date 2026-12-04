@@ -17,7 +17,8 @@
  *
  * Each control function both DRAWS the control and ADDS it to the
  * control list (settingsapp.h explains why): drawing and hit-testing can
- * never disagree about where a control is.
+ * never disagree about where a control is. Headings and rows leave an
+ * ANCHOR the same way, so the search can jump to them.
  *
  * Icon designs are given on a 20-unit grid and scaled to the size asked
  * for; x.5 coordinates are pixel centres, which keeps thin lines crisp.
@@ -28,6 +29,7 @@ struct fonts fonts;
 struct control_state controls = {
     .hover_id = -1, .press_id = -1, .focus_id = -1,
 };
+struct anchor_state anchors;
 
 void fonts_init(void)
 {
@@ -56,6 +58,26 @@ void control_add(struct gfx_rect r, int id, int value, enum control_kind kind, b
     c->value = value;
     c->kind = (uint8_t)kind;
     c->enabled = enabled;
+}
+
+void anchor_add(const char *name, struct gfx_rect r)
+{
+    if (anchors.count >= MAX_ANCHORS || name == NULL || name[0] == '\0')
+        return;
+    strlcpy(anchors.list[anchors.count].name, name, sizeof anchors.list[0].name);
+    anchors.list[anchors.count].rect = r;
+    anchors.count++;
+}
+
+/* The LAST one of that name: a page may name a whole card after its
+ * heading (anchor_add after draw_heading), and the card is the better
+ * place to land - its controls get the focus. */
+const struct anchor *anchor_find(const char *name)
+{
+    for (int i = anchors.count - 1; i >= 0; i--)
+        if (text_equal(anchors.list[i].name, name))
+            return &anchors.list[i];
+    return NULL;
 }
 
 bool control_hovered(int id, int value)
@@ -107,6 +129,7 @@ void draw_separator(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
 int32_t draw_heading(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, const char *text)
 {
     gfx_draw_text_fit(s, fonts.bold, x + 2, y, text, w - 4, COLOR_TEXT_2);
+    anchor_add(text, gfx_rect_make(x - 6, y - 4, w + 12, fonts.bold->line_height + 8));
     return y + fonts.bold->line_height + 8;
 }
 
@@ -120,6 +143,7 @@ int32_t draw_note(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, const 
 void draw_row(struct gfx_surface *s, struct gfx_rect r, const char *label, const char *detail,
               const char *value)
 {
+    anchor_add(label, r);
     int32_t value_w = 0;
     if (value != NULL) {
         value_w = gfx_text_width(fonts.normal, value);
@@ -141,6 +165,61 @@ void draw_row(struct gfx_surface *s, struct gfx_rect r, const char *label, const
         gfx_draw_text_in(s, fonts.normal, gfx_rect_make(r.x + r.w - 14 - value_w, r.y, value_w,
                                                         r.h),
                          value, GFX_ALIGN_RIGHT, COLOR_TEXT_2);
+}
+
+int32_t draw_table(struct gfx_surface *s, int32_t x, int32_t y, int32_t w,
+                   const char *const *labels, const char *const *values, int count)
+{
+    draw_card(s, gfx_rect_make(x, y, w, count * ROW_H));
+    for (int i = 0; i < count; i++) {
+        if (i > 0)
+            draw_separator(s, x + CARD_PAD, y + i * ROW_H, w - 2 * CARD_PAD);
+        draw_row(s, gfx_rect_make(x, y + i * ROW_H, w, ROW_H), labels[i], NULL, values[i]);
+    }
+    return y + count * ROW_H + GAP_AFTER_CARD;
+}
+
+int32_t draw_hero(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, enum icon_kind icon,
+                  const char *title, const char *line, uint32_t dot)
+{
+    struct gfx_rect card = gfx_rect_make(x, y, w, 88);
+    draw_card(s, card);
+    draw_category_icon(s, x + 20, y + 18, 52, icon);
+    int32_t tx = x + 92, tw = w - 92 - CARD_PAD;
+    gfx_draw_text_fit(s, fonts.title, tx, y + 18, title, tw, COLOR_TEXT);
+    anchor_add(title, card);
+    int32_t ly = y + 18 + fonts.title->line_height + 6;
+    if (dot != 0) {
+        draw_status_dot(s, (float)tx + 4.0f, (float)ly + (float)fonts.normal->line_height / 2.0f,
+                        dot);
+        tx += 14;
+        tw -= 14;
+    }
+    gfx_draw_text_fit(s, fonts.normal, tx, ly, line, tw, COLOR_TEXT_2);
+    return y + card.h + GAP_AFTER_CARD;
+}
+
+void draw_spinner(struct gfx_surface *s, float cx, float cy, float r)
+{
+    /* Eight dots on a circle; which one is brightest follows the clock,
+     * so each frame drawn shows it a step further round. */
+    static const float dir[8][2] = {
+        { 0.0f, -1.0f }, { 0.7071f, -0.7071f }, { 1.0f, 0.0f }, { 0.7071f, 0.7071f },
+        { 0.0f, 1.0f }, { -0.7071f, 0.7071f }, { -1.0f, 0.0f }, { -0.7071f, -0.7071f },
+    };
+    int lead = (int)(uptime_ms() / 90 % 8);
+    float dot = r / 4.0f < 1.2f ? 1.2f : r / 4.0f;
+    for (int i = 0; i < 8; i++) {
+        int behind = (lead - i + 8) % 8;            /* 0 = the bright one */
+        uint32_t alpha = 0xF0 - (uint32_t)behind * 0x1A;
+        gfx_fill_circle(s, cx + dir[i][0] * (r - dot), cy + dir[i][1] * (r - dot), dot,
+                        gfx_rgba(0xFF, 0xFF, 0xFF, alpha));
+    }
+}
+
+void draw_status_dot(struct gfx_surface *s, float cx, float cy, uint32_t color)
+{
+    gfx_fill_circle(s, cx, cy, 4.0f, color);
 }
 
 /* ----------------------------------------------------------- controls -- */
@@ -387,6 +466,9 @@ void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t siz
         [ICON_DISPLAY]    = 0xFF2D7DD2, [ICON_KEYBOARD]  = 0xFF7A7A80,
         [ICON_USERS]      = 0xFF6A5ACD, [ICON_DATETIME]  = 0xFFE0663A,
         [ICON_STORAGE]    = 0xFF5F7C8A, [ICON_ABOUT]     = 0xFF3A9B5C,
+        [ICON_NOTIFICATIONS] = 0xFFD9483B, [ICON_NETWORK] = 0xFF2F8FE0,
+        [ICON_SOUND]      = 0xFFE0457B, [ICON_MOUSE]     = 0xFF6E7A86,
+        [ICON_LOCK]       = 0xFF4A6FA5,
     };
     const uint32_t white = gfx_rgb(0xFF, 0xFF, 0xFF);
     gfx_fill_round_rect(s, gfx_rect_make(x, y, size, size), size / 4, tiles[kind]);
@@ -456,6 +538,61 @@ void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t siz
         gfx_fill_circle(s, PX(10), PY(6), U(1.3), white);
         LINE(10, 9, 10, 14.5, 2.2);
         LINE(8.5, 9, 10, 9, 1.4);
+        break;
+    case ICON_NOTIFICATIONS:
+        /* A bell: dome, rim, clapper. */
+        LINE(6.5, 13, 6.5, 9, 1.4);
+        LINE(13.5, 13, 13.5, 9, 1.4);
+        LINE(6.5, 9, 8.3, 6.2, 1.4);
+        LINE(13.5, 9, 11.7, 6.2, 1.4);
+        LINE(8.3, 6.2, 11.7, 6.2, 1.4);
+        LINE(5, 13.3, 15, 13.3, 1.4);
+        gfx_fill_circle(s, PX(10), PY(15.2), U(1.3), white);
+        gfx_fill_circle(s, PX(10), PY(5.2), U(0.9), white);
+        break;
+    case ICON_NETWORK:
+        /* Three computers joined: the network. */
+        gfx_draw_round_rect(s, gfx_rect_make((int32_t)PX(7.5), (int32_t)PY(3.5), (int32_t)U(5),
+                                             (int32_t)U(4)), (int32_t)U(0.8), 1, white);
+        gfx_draw_round_rect(s, gfx_rect_make((int32_t)PX(3), (int32_t)PY(12.5), (int32_t)U(5),
+                                             (int32_t)U(4)), (int32_t)U(0.8), 1, white);
+        gfx_draw_round_rect(s, gfx_rect_make((int32_t)PX(12), (int32_t)PY(12.5), (int32_t)U(5),
+                                             (int32_t)U(4)), (int32_t)U(0.8), 1, white);
+        LINE(10, 7.5, 10, 10, 1.2);
+        LINE(5.5, 10, 14.5, 10, 1.2);
+        LINE(5.5, 10, 5.5, 12.5, 1.2);
+        LINE(14.5, 10, 14.5, 12.5, 1.2);
+        break;
+    case ICON_SOUND:
+        /* A speaker with two waves. */
+        gfx_fill_rect(s, gfx_rect_make((int32_t)PX(4), (int32_t)PY(8), (int32_t)U(2.6),
+                                       (int32_t)U(4)), white);
+        LINE(6.3, 8.2, 9.5, 5.2, 1.4);
+        LINE(6.3, 11.8, 9.5, 14.8, 1.4);
+        LINE(9.5, 5.2, 9.5, 14.8, 1.4);
+        LINE(12, 8, 12.8, 10, 1.2);
+        LINE(12.8, 10, 12, 12, 1.2);
+        LINE(14.2, 6.2, 15.6, 10, 1.2);
+        LINE(15.6, 10, 14.2, 13.8, 1.2);
+        break;
+    case ICON_MOUSE:
+        /* A mouse: a rounded body with a wheel and a button line. */
+        gfx_draw_round_rect(s, gfx_rect_make((int32_t)PX(6.2), (int32_t)PY(3.5), (int32_t)U(7.6),
+                                             (int32_t)U(13)), (int32_t)U(3.8),
+                            (int32_t)(U(1.2) + 0.5f), white);
+        LINE(10, 4.2, 10, 8.8, 1.0);
+        LINE(6.6, 8.8, 13.4, 8.8, 1.0);
+        break;
+    case ICON_LOCK:
+        /* A padlock: shackle and body. */
+        LINE(7.2, 9.5, 7.2, 7, 1.5);
+        LINE(12.8, 9.5, 12.8, 7, 1.5);
+        LINE(7.2, 7, 8.6, 5, 1.5);
+        LINE(12.8, 7, 11.4, 5, 1.5);
+        LINE(8.6, 5, 11.4, 5, 1.5);
+        gfx_fill_round_rect(s, gfx_rect_make((int32_t)PX(5.3), (int32_t)PY(9.3), (int32_t)U(9.4),
+                                             (int32_t)U(7)), (int32_t)U(1.4), white);
+        gfx_fill_circle(s, PX(10), PY(12.8), U(1.1), tiles[kind]);
         break;
     }
 }

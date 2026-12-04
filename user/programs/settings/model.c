@@ -14,6 +14,13 @@
  * So the questions are recognised by how the output ENDS, after the
  * colour codes are taken out - never by where in the output they are,
  * which depends on how the text happened to arrive in pieces.
+ *
+ * THE CONNECTION TEST
+ * NET_PING waits for its answer inside the kernel. Waiting a second there
+ * would freeze the window for a second, so the Network page sends one
+ * echo per step of its event loop, each waiting at most PING_WAIT_MS, with
+ * the window drawn and answering in between. What to make of the answers
+ * - go on, stop, what to say - is decided here, where it can be tested.
  */
 #include "settingsapp.h"
 
@@ -39,31 +46,72 @@ bool text_contains(const char *text, const char *query)
     return false;
 }
 
-bool page_matches(const char *name, const char *keywords, const char *query, char *hint,
-                  size_t hint_size)
+bool text_equal(const char *a, const char *b)
 {
-    if (hint_size > 0)
-        hint[0] = '\0';
-    if (text_contains(name, query))
-        return true;
-    /* Each keyword in turn: copy it out of the '|' list and look in it. */
+    while (*a != '\0' && lower(*a) == lower(*b)) {
+        a++;
+        b++;
+    }
+    return lower(*a) == lower(*b);
+}
+
+int search_rank(const char *words, const char *query)
+{
+    size_t n = strlen(query);
+    for (const char *p = words; *p != '\0'; p++) {
+        bool word_start = p == words || p[-1] == ' ' || p[-1] == '-' || p[-1] == '/';
+        if (!word_start)
+            continue;
+        size_t i = 0;
+        while (i < n && p[i] != '\0' && lower(p[i]) == lower(query[i]))
+            i++;
+        if (i == n)
+            return p == words ? 0 : 1;
+    }
+    return 2;
+}
+
+/* Copy n bytes of src to a SEARCH_TEXT_MAX buffer, cut if need be. */
+static void copy_part(char *out, const char *src, size_t n)
+{
+    if (n > SEARCH_TEXT_MAX - 1)
+        n = SEARCH_TEXT_MAX - 1;
+    memcpy(out, src, n);
+    out[n] = '\0';
+}
+
+int search_page(const char *name, const char *keywords, const char *query,
+                struct search_hit *out, int max)
+{
+    if (max <= 0)
+        return 0;
+    if (text_contains(name, query)) {
+        out[0].hint[0] = out[0].anchor[0] = '\0';
+        return 1;
+    }
+    int hits = 0;
+    /* Each keyword in turn: "Words" or "Words=Anchor". */
     const char *p = keywords;
-    while (p != NULL && *p != '\0') {
+    while (p != NULL && *p != '\0' && hits < max) {
         const char *end = p;
         while (*end != '\0' && *end != '|')
             end++;
-        char word[64];
-        size_t length = (size_t)(end - p) < sizeof word - 1 ? (size_t)(end - p) : sizeof word - 1;
-        memcpy(word, p, length);
-        word[length] = '\0';
-        if (length > 0 && text_contains(word, query)) {
-            if (hint_size > 0)
-                strlcpy(hint, word, hint_size);
-            return true;
+        const char *equals = p;
+        while (equals < end && *equals != '=')
+            equals++;
+        char words[SEARCH_TEXT_MAX];
+        copy_part(words, p, (size_t)(equals - p));
+        if (words[0] != '\0' && text_contains(words, query)) {
+            struct search_hit *h = &out[hits++];
+            strlcpy(h->hint, words, sizeof h->hint);
+            if (equals < end)
+                copy_part(h->anchor, equals + 1, (size_t)(end - equals - 1));
+            else
+                strlcpy(h->anchor, words, sizeof h->anchor);
         }
         p = *end == '|' ? end + 1 : end;
     }
-    return false;
+    return hits;
 }
 
 /* ----------------------------------------------------------- calendar -- */
@@ -174,6 +222,187 @@ uint32_t usage_permille(uint64_t total, uint64_t free)
     return (uint32_t)(used * 1000 / total);
 }
 
+void format_count(uint64_t n, char *out, size_t size)
+{
+    char digits[24];
+    int length = snprintf(digits, sizeof digits, "%lu", (unsigned long)n);
+    char text[32];
+    int used = 0;
+    for (int i = 0; i < length; i++) {
+        if (i > 0 && (length - i) % 3 == 0)
+            text[used++] = ',';
+        text[used++] = digits[i];
+    }
+    text[used] = '\0';
+    strlcpy(out, text, size);
+}
+
+/* ------------------------------------------------------------ network -- */
+
+void format_ipv4(uint32_t address, char *out, size_t size)
+{
+    if (address == 0) {
+        strlcpy(out, "none", size);
+        return;
+    }
+    snprintf(out, size, "%u.%u.%u.%u", address >> 24, (address >> 16) & 0xFF,
+             (address >> 8) & 0xFF, address & 0xFF);
+}
+
+void format_mac(const uint8_t mac[6], char *out, size_t size)
+{
+    snprintf(out, size, "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3],
+             mac[4], mac[5]);
+}
+
+void format_link(uint32_t mbps, bool full_duplex, char *out, size_t size)
+{
+    if (mbps == 0) {
+        strlcpy(out, "no link", size);
+        return;
+    }
+    const char *duplex = full_duplex ? "full duplex" : "half duplex";
+    if (mbps >= 1000 && mbps % 1000 == 0)
+        snprintf(out, size, "%u Gb/s, %s", mbps / 1000, duplex);
+    else
+        snprintf(out, size, "%u Mb/s, %s", mbps, duplex);
+}
+
+int netmask_bits(uint32_t mask)
+{
+    int bits = 0;
+    while (bits < 32 && (mask & (0x80000000u >> bits)) != 0)
+        bits++;
+    /* Everything after the ones must be zero. */
+    if (bits < 32 && (mask & (0xFFFFFFFFu >> bits)) != 0)
+        return -1;
+    return bits;
+}
+
+const char *net_state_title(uint32_t state, uint32_t flags, bool *good)
+{
+    *good = state == NET_STATE_ONLINE;
+    switch (state) {
+    case NET_STATE_ONLINE:     return "Connected";
+    case NET_STATE_LINK_UP:    return "Getting an address...";
+    case NET_STATE_UNPLUGGED:  return "Cable unplugged";
+    case NET_STATE_NO_ADAPTER:
+        return (flags & NET_STATUS_WIFI_PRESENT) ? "Wi-Fi is not supported"
+                                                  : "No network adapter";
+    default:                   return "Unknown";
+    }
+}
+
+const char *net_error_text(int err)
+{
+    switch (err) {
+    case 0:             return "it answered";
+    case -ENODEV:       return "there is no network adapter";
+    case -ENETDOWN:     return "no cable is plugged in";
+    case -ENETUNREACH:  return "there is no address yet";
+    case -EHOSTUNREACH: return "nobody has that address";
+    case -ETIMEDOUT:    return "no answer came in time";
+    case -EAGAIN:       return "too many tests at once; try again";
+    case -EINVAL:       return "that is not an address one can ask";
+    default:            return "it could not be asked";
+    }
+}
+
+void ping_test_start(struct ping_test *t, uint32_t target)
+{
+    memset(t, 0, sizeof *t);
+    t->target = target;
+    t->running = true;
+}
+
+bool ping_test_record(struct ping_test *t, int err, uint32_t rtt_ms)
+{
+    if (!t->running)
+        return false;
+    t->sent++;
+    if (err == 0) {
+        if (t->answered == 0 || rtt_ms < t->rtt_min)
+            t->rtt_min = rtt_ms;
+        if (rtt_ms > t->rtt_max)
+            t->rtt_max = rtt_ms;
+        t->rtt_sum += rtt_ms;
+        t->answered++;
+    } else {
+        t->last_error = err;
+    }
+    /* Asking again can't help when the network itself is missing. */
+    bool hopeless = err == -ENODEV || err == -ENETDOWN || err == -ENETUNREACH ||
+                    err == -EINVAL;
+    if (hopeless || t->sent >= PING_ECHOES) {
+        t->running = false;
+        t->done = true;
+        return false;
+    }
+    return true;
+}
+
+void ping_test_summary(const struct ping_test *t, char *out, size_t size, bool *good)
+{
+    char who[20];
+    format_ipv4(t->target, who, sizeof who);
+    *good = t->answered > 0;
+    if (t->answered == 0) {
+        snprintf(out, size, "The router (%s) did not answer: %s.", who,
+                 net_error_text(t->last_error != 0 ? t->last_error : -ETIMEDOUT));
+        return;
+    }
+    uint32_t average = (t->rtt_sum + (uint32_t)t->answered / 2) / (uint32_t)t->answered;
+    char time[24];
+    if (average == 0)
+        strlcpy(time, "under 1 ms", sizeof time);
+    else
+        snprintf(time, sizeof time, "%u ms", average);
+    if (t->answered == t->sent)
+        snprintf(out, size, "The router (%s) answered %d of %d times, in %s on average.", who,
+                 t->answered, t->sent, time);
+    else
+        snprintf(out, size, "The router (%s) answered only %d of %d times (%s on average): "
+                 "the connection loses some.", who, t->answered, t->sent, time);
+}
+
+/* ------------------------------------------------------- slider scales -- */
+
+uint32_t speed_from_permille(uint32_t permille)
+{
+    if (permille > 1000)
+        permille = 1000;
+    uint32_t speed;
+    if (permille <= 500)            /* 25 .. 100 over the left half  */
+        speed = INPUT_SPEED_MIN + (100 - INPUT_SPEED_MIN) * permille / 500;
+    else                            /* 100 .. 400 over the right half */
+        speed = 100 + (INPUT_SPEED_MAX - 100) * (permille - 500) / 500;
+    speed = (speed + 2) / 5 * 5;    /* to 5 % */
+    if (speed < INPUT_SPEED_MIN)
+        speed = INPUT_SPEED_MIN;
+    if (speed > INPUT_SPEED_MAX)
+        speed = INPUT_SPEED_MAX;
+    return speed;
+}
+
+uint32_t permille_from_speed(uint32_t speed)
+{
+    if (speed <= INPUT_SPEED_MIN)
+        return 0;
+    if (speed >= INPUT_SPEED_MAX)
+        return 1000;
+    if (speed <= 100)
+        return (speed - INPUT_SPEED_MIN) * 500 / (100 - INPUT_SPEED_MIN);
+    return 500 + (speed - 100) * 500 / (INPUT_SPEED_MAX - 100);
+}
+
+int choice_index(const uint32_t *choices, int count, uint32_t value)
+{
+    for (int i = 0; i < count; i++)
+        if (choices[i] == value)
+            return i;
+    return -1;
+}
+
 /* ----------------------------------------------------------- accounts -- */
 
 bool account_name_ok(const char *name)
@@ -196,6 +425,15 @@ bool account_name_ok(const char *name)
         if (strcmp(name, reserved[i]) == 0)
             return false;
     return true;
+}
+
+const char *home_privacy_text(uint32_t mode)
+{
+    if (mode & (FILE_MODE_OTHER_R | FILE_MODE_OTHER_X))
+        return "Everyone can look in it";
+    if (mode & (FILE_MODE_GROUP_R | FILE_MODE_GROUP_X))
+        return "You and your group (and root)";
+    return "Only you (and root)";
 }
 
 /* ---------------------------------------------------------- wallpaper -- */
@@ -362,4 +600,66 @@ void transcript_answer(const char *text, size_t length, char *out, size_t size)
             break;
         end = start - 1;
     }
+}
+
+bool transcript_field(const char *text, size_t length, const char *label, char *out,
+                      size_t size)
+{
+    if (size == 0)
+        return false;
+    size_t n = strlen(label);
+    size_t start = 0;
+    while (start < length) {
+        size_t end = start;
+        while (end < length && text[end] != '\n')
+            end++;
+        if (end - start >= n && memcmp(text + start, label, n) == 0) {
+            size_t from = start + n, to = end;
+            while (from < to && text[from] == ' ')
+                from++;
+            while (to > from && text[to - 1] == ' ')
+                to--;
+            size_t copy = to - from < size - 1 ? to - from : size - 1;
+            memcpy(out, text + from, copy);
+            out[copy] = '\0';
+            return true;
+        }
+        start = end + 1;
+    }
+    out[0] = '\0';
+    return false;
+}
+
+/* `info` prints "LearnOS 0.1-dev (stage 8) - a small x86_64 learning
+ * kernel"; the shell's own greeting also starts with "LearnOS " ("LearnOS
+ * shell. Type ...") - so the line wanted is the one with " - " in it. */
+bool info_version(const char *text, size_t length, char *out, size_t size)
+{
+    static const char prefix[] = "LearnOS ";
+    const size_t n = sizeof prefix - 1;
+    if (size == 0)
+        return false;
+    size_t start = 0;
+    while (start < length) {
+        size_t end = start;
+        while (end < length && text[end] != '\n')
+            end++;
+        if (end - start > n && memcmp(text + start, prefix, n) == 0) {
+            for (size_t i = start + n; i + 3 <= end; i++) {
+                if (memcmp(text + i, " - ", 3) != 0)
+                    continue;
+                size_t copy = i - (start + n);
+                if (copy == 0)
+                    break;
+                if (copy > size - 1)
+                    copy = size - 1;
+                memcpy(out, text + start + n, copy);
+                out[copy] = '\0';
+                return true;
+            }
+        }
+        start = end + 1;
+    }
+    out[0] = '\0';
+    return false;
 }

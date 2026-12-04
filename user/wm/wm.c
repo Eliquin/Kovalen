@@ -704,6 +704,19 @@ int wm_notify(const char *title, const char *body, const char *icon)
     return err;
 }
 
+int wm_lock_screen(void)
+{
+    struct wm_header h = { .type = WM_LOCK, .window = 0 };
+    if (wm.mode == ON_DESKTOP)
+        return port_send(wm.server, &h, sizeof h, NO_HANDLE, 0);
+    int server = port_lookup(WM_PORT_NAME);
+    if (server < 0)
+        return server;
+    int err = port_send(server, &h, sizeof h, NO_HANDLE, 0);
+    handle_close(server);
+    return err;
+}
+
 /* A pure pointer MOVE: no button changed, no wheel. */
 static bool is_plain_move(const struct wm_event *e)
 {

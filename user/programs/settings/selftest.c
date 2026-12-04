@@ -5,11 +5,21 @@
  * on a screen: a month that starts on a Sunday (six week rows), sizes
  * just under a unit, a disk bigger than 2^64 / 1000 bytes, the colour
  * codes a shell wraps its prompt in, an escape sequence cut in half by
- * a read, a line that merely LOOKS like a prompt. The exit code is the
- * number of failed checks (0 = all passed); the kernel test suite runs
- * it (src/proc/settings_app_test.c).
+ * a read, a line that merely LOOKS like a prompt, a ping that loses one
+ * echo in four, an idle timer read a moment "in the future".
+ *
+ * It also checks the rules the desktop shares with this app
+ * (desktop_prefs.h: toast seconds, Do Not Disturb, when to lock, the
+ * mouse) - and that every page draws what its search keywords promise:
+ * each page is drawn once into a picture in memory, and each keyword's
+ * anchor must be among the anchors the drawing left (a search result
+ * that jumps nowhere would be a silent bug).
+ *
+ * The exit code is the number of failed checks (0 = all passed); the
+ * kernel test suite runs it (src/proc/settings_app_test.c).
  */
 #include "settingsapp.h"
+#include "desktop_prefs.h"
 
 static int failures;
 static int checks;
@@ -52,19 +62,51 @@ static void test_search(void)
     CHECK(!text_contains("Wallpaper", "paperw"));
     CHECK(!text_contains("", "a"));
 
-    char hint[48];
-    CHECK(page_matches("Appearance", "Desktop layout|Pantheon|Classic", "appear", hint,
-                       sizeof hint));
-    CHECK_STR(hint, "");                            /* the name itself: no hint */
-    CHECK(page_matches("Appearance", "Desktop layout|Pantheon|Classic", "classic", hint,
-                       sizeof hint));
-    CHECK_STR(hint, "Classic");
-    CHECK(page_matches("Users", "Accounts|Password|Change password", "pass", hint, sizeof hint));
-    CHECK_STR(hint, "Password");                    /* the first keyword that matches */
-    CHECK(!page_matches("Users", "Accounts|Password", "wallpaper", hint, sizeof hint));
-    CHECK_STR(hint, "");
-    CHECK(!page_matches("Users", "", "x", hint, sizeof hint));
-    CHECK(page_matches("Users", "Accounts||Password|", "pass", hint, sizeof hint));
+    CHECK(text_equal("Volume", "volume"));
+    CHECK(text_equal("", ""));
+    CHECK(!text_equal("Volume", "Volumes"));
+    CHECK(!text_equal("Mute", "Mut"));
+
+    struct search_hit hits[3];
+    /* The page's own name: one hit, no hint, no anchor. */
+    CHECK_EQ(search_page("Appearance", "Desktop layout|Pantheon|Classic", "appear", hits, 3), 1);
+    CHECK_STR(hits[0].hint, "");
+    CHECK_STR(hits[0].anchor, "");
+    /* A keyword: its words are the hint and the anchor. */
+    CHECK_EQ(search_page("Appearance", "Desktop layout|Pantheon|Classic", "classic", hits, 3), 1);
+    CHECK_STR(hits[0].hint, "Classic");
+    CHECK_STR(hits[0].anchor, "Classic");
+    /* "Words=Anchor": found by the words, jumps to the anchor. */
+    CHECK_EQ(search_page("Sound", "Volume|Silence=Mute", "silen", hits, 3), 1);
+    CHECK_STR(hits[0].hint, "Silence");
+    CHECK_STR(hits[0].anchor, "Mute");
+    /* The anchor's text is not searched. */
+    CHECK_EQ(search_page("Sound", "Silence=Mute", "mute", hits, 3), 0);
+    /* Several hits, in order, at most `max`. */
+    CHECK_EQ(search_page("Users", "Accounts|Password|Change password", "pass", hits, 3), 2);
+    CHECK_STR(hits[0].hint, "Password");
+    CHECK_STR(hits[1].hint, "Change password");
+    CHECK_EQ(search_page("X", "ab|abc|abcd|abcde", "ab", hits, 3), 3);
+    CHECK_EQ(search_page("X", "ab|abc", "ab", hits, 0), 0);
+    /* An empty anchor ("Wi-Fi=") is the top of the page. */
+    CHECK_EQ(search_page("Network", "Wi-Fi=|Router", "wi-fi", hits, 3), 1);
+    CHECK_STR(hits[0].anchor, "");
+    /* Nothing, empty lists, empty keywords between bars. */
+    CHECK_EQ(search_page("Users", "Accounts|Password", "wallpaper", hits, 3), 0);
+    CHECK_EQ(search_page("Users", "", "x", hits, 3), 0);
+    CHECK_EQ(search_page("Users", "Accounts||Password|", "pass", hits, 3), 1);
+    /* A keyword longer than a hint holds is cut, not overrun. */
+    CHECK_EQ(search_page("X", "A very long keyword that goes on and on beyond forty-eight "
+                         "characters", "very", hits, 3), 1);
+    CHECK_EQ(strlen(hits[0].hint), SEARCH_TEXT_MAX - 1);
+
+    /* Ranking: the start, a word's start, inside a word. */
+    CHECK_EQ(search_rank("Speed", "spe"), 0);
+    CHECK_EQ(search_rank("Pointer speed", "speed"), 1);
+    CHECK_EQ(search_rank("Left-handed", "hand"), 1);
+    CHECK_EQ(search_rank("Wallpaper", "paper"), 2);
+    CHECK_EQ(search_rank("Mute", ""), 0);
+    CHECK_EQ(search_rank("", "x"), 2);
 }
 
 static void test_calendar(void)
@@ -181,6 +223,204 @@ static void test_wallpaper(void)
     CHECK_EQ(dst.w, 1280);
 }
 
+static void test_counts(void)
+{
+    char text[32];
+    format_count(0, text, sizeof text);
+    CHECK_STR(text, "0");
+    format_count(999, text, sizeof text);
+    CHECK_STR(text, "999");
+    format_count(1000, text, sizeof text);
+    CHECK_STR(text, "1,000");
+    format_count(1234567, text, sizeof text);
+    CHECK_STR(text, "1,234,567");
+    format_count(UINT64_MAX, text, sizeof text);
+    CHECK_STR(text, "18,446,744,073,709,551,615");
+    format_count(1234567, text, 4);                 /* cut, still a string */
+    CHECK_STR(text, "1,2");
+}
+
+static void test_network(void)
+{
+    char text[64];
+    format_ipv4(0x0A00020Fu, text, sizeof text);
+    CHECK_STR(text, "10.0.2.15");
+    format_ipv4(0xFFFFFFFFu, text, sizeof text);
+    CHECK_STR(text, "255.255.255.255");
+    format_ipv4(0, text, sizeof text);
+    CHECK_STR(text, "none");
+    const uint8_t mac[6] = { 0x52, 0x54, 0x00, 0x12, 0xAB, 0x0F };
+    format_mac(mac, text, sizeof text);
+    CHECK_STR(text, "52:54:00:12:ab:0f");
+    format_link(1000, true, text, sizeof text);
+    CHECK_STR(text, "1 Gb/s, full duplex");
+    format_link(100, false, text, sizeof text);
+    CHECK_STR(text, "100 Mb/s, half duplex");
+    format_link(2500, true, text, sizeof text);
+    CHECK_STR(text, "2500 Mb/s, full duplex");
+    format_link(0, true, text, sizeof text);
+    CHECK_STR(text, "no link");
+
+    CHECK_EQ(netmask_bits(0xFFFFFF00u), 24);
+    CHECK_EQ(netmask_bits(0xFFFFFFFFu), 32);
+    CHECK_EQ(netmask_bits(0), 0);
+    CHECK_EQ(netmask_bits(0xFFFF8000u), 17);
+    CHECK_EQ(netmask_bits(0xFF00FF00u), -1);        /* holes: not a mask */
+    CHECK_EQ(netmask_bits(0x000000FFu), -1);
+
+    bool good = false;
+    CHECK_STR(net_state_title(NET_STATE_ONLINE, 0, &good), "Connected");
+    CHECK(good);
+    CHECK_STR(net_state_title(NET_STATE_UNPLUGGED, 0, &good), "Cable unplugged");
+    CHECK(!good);
+    CHECK_STR(net_state_title(NET_STATE_NO_ADAPTER, NET_STATUS_WIFI_PRESENT, &good),
+              "Wi-Fi is not supported");
+    CHECK_STR(net_state_title(NET_STATE_NO_ADAPTER, 0, &good), "No network adapter");
+    CHECK_STR(net_state_title(99, 0, &good), "Unknown");
+    CHECK(!good);
+    CHECK_STR(net_error_text(-ETIMEDOUT), "no answer came in time");
+    CHECK_STR(net_error_text(-12345), "it could not be asked");
+}
+
+static void test_ping(void)
+{
+    struct ping_test t;
+    char text[200];
+    bool good;
+
+    /* All answer: four echoes, then done. */
+    ping_test_start(&t, 0x0A000202u);
+    CHECK(t.running && !t.done);
+    CHECK(ping_test_record(&t, 0, 2));
+    CHECK(ping_test_record(&t, 0, 1));
+    CHECK(ping_test_record(&t, 0, 3));
+    CHECK(!ping_test_record(&t, 0, 2));
+    CHECK(t.done && !t.running);
+    CHECK_EQ(t.answered, 4);
+    CHECK_EQ(t.rtt_min, 1);
+    CHECK_EQ(t.rtt_max, 3);
+    ping_test_summary(&t, text, sizeof text, &good);
+    CHECK(good);
+    CHECK_STR(text, "The router (10.0.2.2) answered 4 of 4 times, in 2 ms on average.");
+    /* Once done, nothing more is counted. */
+    CHECK(!ping_test_record(&t, 0, 50));
+    CHECK_EQ(t.sent, 4);
+
+    /* One lost of four; round trips under a millisecond. */
+    ping_test_start(&t, 0x0A000202u);
+    ping_test_record(&t, 0, 0);
+    ping_test_record(&t, -ETIMEDOUT, 0);
+    ping_test_record(&t, 0, 0);
+    CHECK(!ping_test_record(&t, 0, 0));
+    ping_test_summary(&t, text, sizeof text, &good);
+    CHECK(good);
+    CHECK_STR(text, "The router (10.0.2.2) answered only 3 of 4 times (under 1 ms on average): "
+                    "the connection loses some.");
+
+    /* No cable: asking again is pointless - over after one. */
+    ping_test_start(&t, 0x0A000202u);
+    CHECK(!ping_test_record(&t, -ENETDOWN, 0));
+    CHECK(t.done);
+    CHECK_EQ(t.sent, 1);
+    ping_test_summary(&t, text, sizeof text, &good);
+    CHECK(!good);
+    CHECK_STR(text, "The router (10.0.2.2) did not answer: no cable is plugged in.");
+
+    /* Nobody answers: four tries, then the time-out is the reason. */
+    ping_test_start(&t, 0x0A000202u);
+    for (int i = 0; i < PING_ECHOES - 1; i++)
+        CHECK(ping_test_record(&t, -ETIMEDOUT, 0));
+    CHECK(!ping_test_record(&t, -ETIMEDOUT, 0));
+    ping_test_summary(&t, text, sizeof text, &good);
+    CHECK(!good);
+    CHECK_STR(text, "The router (10.0.2.2) did not answer: no answer came in time.");
+}
+
+static void test_scales(void)
+{
+    /* Pointer speed: the ends, the middle, rounding to 5 %. */
+    CHECK_EQ(speed_from_permille(0), INPUT_SPEED_MIN);
+    CHECK_EQ(speed_from_permille(500), 100);
+    CHECK_EQ(speed_from_permille(1000), INPUT_SPEED_MAX);
+    CHECK_EQ(speed_from_permille(5000), INPUT_SPEED_MAX);   /* past the end */
+    CHECK_EQ(speed_from_permille(750), 250);
+    CHECK_EQ(speed_from_permille(250) % 5, 0);
+    CHECK_EQ(permille_from_speed(INPUT_SPEED_MIN), 0);
+    CHECK_EQ(permille_from_speed(100), 500);
+    CHECK_EQ(permille_from_speed(INPUT_SPEED_MAX), 1000);
+    CHECK_EQ(permille_from_speed(0), 0);
+    CHECK_EQ(permille_from_speed(10000), 1000);
+    /* There and back again lands on the same speed, all the way. */
+    bool round_trip = true;
+    for (uint32_t speed = INPUT_SPEED_MIN; speed <= INPUT_SPEED_MAX; speed += 5)
+        if (speed_from_permille(permille_from_speed(speed)) != speed)
+            round_trip = false;
+    CHECK(round_trip);
+    /* And the slider only ever moves one way as it is dragged right. */
+    bool monotonic = true;
+    for (uint32_t p = 1; p <= 1000; p++)
+        if (speed_from_permille(p) < speed_from_permille(p - 1))
+            monotonic = false;
+    CHECK(monotonic);
+
+    static const uint32_t choices[] = { 0, 1, 5, 10 };
+    CHECK_EQ(choice_index(choices, 4, 5), 2);
+    CHECK_EQ(choice_index(choices, 4, 0), 0);
+    CHECK_EQ(choice_index(choices, 4, 7), -1);
+    CHECK_EQ(choice_index(choices, 0, 0), -1);
+
+    CHECK_STR(home_privacy_text(0700), "Only you (and root)");
+    CHECK_STR(home_privacy_text(0750), "You and your group (and root)");
+    CHECK_STR(home_privacy_text(0710), "You and your group (and root)");
+    CHECK_STR(home_privacy_text(0755), "Everyone can look in it");
+    CHECK_STR(home_privacy_text(0701), "Everyone can look in it");
+}
+
+/* desktop_prefs.h: the rules the desktop and this app share. */
+static void test_desktop_prefs(void)
+{
+    CHECK_EQ(prefs_toast_seconds(4), 4);
+    CHECK_EQ(prefs_toast_seconds(30), 30);
+    CHECK_EQ(prefs_toast_seconds(3), PREFS_TOAST_SECONDS_DEFAULT);
+    CHECK_EQ(prefs_toast_seconds(31), PREFS_TOAST_SECONDS_DEFAULT);
+    CHECK_EQ(prefs_toast_seconds(-6), PREFS_TOAST_SECONDS_DEFAULT);
+    for (int i = 0; i < PREFS_TOAST_CHOICE_COUNT; i++)      /* the offered ones are valid */
+        CHECK_EQ(prefs_toast_seconds(prefs_toast_choices[i]), prefs_toast_choices[i]);
+    CHECK(prefs_toast_shown(false));
+    CHECK(!prefs_toast_shown(true));
+
+    CHECK_EQ(prefs_idle_minutes(5), 5);
+    CHECK_EQ(prefs_idle_minutes(0), 0);
+    CHECK_EQ(prefs_idle_minutes(-1), 0);
+    CHECK_EQ(prefs_idle_minutes(PREFS_IDLE_MINUTES_MAX), PREFS_IDLE_MINUTES_MAX);
+    CHECK_EQ(prefs_idle_minutes(PREFS_IDLE_MINUTES_MAX + 1), 0);    /* nonsense: never */
+    for (int i = 0; i < PREFS_IDLE_CHOICE_COUNT; i++)
+        CHECK_EQ(prefs_idle_minutes(prefs_idle_choices[i]), prefs_idle_choices[i]);
+
+    /* When to lock: never, later, exactly now, overdue, input "after" now. */
+    CHECK(prefs_idle_lock_in(100000, 0, 0) == UINT64_MAX);
+    CHECK_EQ(prefs_idle_lock_in(10000, 0, 1), 50000);
+    CHECK_EQ(prefs_idle_lock_in(60000, 0, 1), 0);
+    CHECK_EQ(prefs_idle_lock_in(500000, 1000, 1), 0);
+    CHECK_EQ(prefs_idle_lock_in(1000, 2000, 1), 60000);
+    CHECK_EQ(prefs_idle_lock_in(UINT64_MAX - 1, UINT64_MAX - 60001, 1), 0);
+
+    CHECK_EQ(prefs_mouse_speed(150), 150);
+    CHECK_EQ(prefs_mouse_speed(INPUT_SPEED_MIN), INPUT_SPEED_MIN);
+    CHECK_EQ(prefs_mouse_speed(INPUT_SPEED_MAX), INPUT_SPEED_MAX);
+    CHECK_EQ(prefs_mouse_speed(INPUT_SPEED_MIN - 1), INPUT_SPEED_DEFAULT);
+    CHECK_EQ(prefs_mouse_speed(INPUT_SPEED_MAX + 1), INPUT_SPEED_DEFAULT);
+    CHECK_EQ(prefs_mouse_speed(-100), INPUT_SPEED_DEFAULT);
+    struct input_config c = prefs_input_config(200, true, false);
+    CHECK_EQ(c.pointer_speed, 200);
+    CHECK_EQ(c.flags, INPUT_CONFIG_LEFT_HANDED);
+    c = prefs_input_config(100, false, true);
+    CHECK_EQ(c.flags, INPUT_CONFIG_NATURAL_SCROLL);
+    c = prefs_input_config(100, true, true);
+    CHECK_EQ(c.flags, INPUT_CONFIG_FLAGS);
+    CHECK_EQ(c.reserved[0] | c.reserved[1], 0);     /* the kernel insists */
+}
+
 static void test_shell_text(void)
 {
     char text[128];
@@ -237,6 +477,95 @@ static void test_shell_text(void)
     CHECK_STR(answer, "Keyboard la");
 }
 
+/* `info`'s output, as the hidden shell gets it. */
+static void test_info(void)
+{
+    const char *t = "LearnOS shell. Type 'help' to see what you can do, 'exit' to close.\n\n"
+                    "root@learnos# info\n"
+                    "LearnOS 0.1-dev (stage 8) - a small x86_64 learning kernel\n"
+                    "Built:    Dec  4 2026 10:12:00\n"
+                    "CPU:      QEMU Virtual CPU\n"
+                    "Machine:  QEMU\n"
+                    "Firmware: UEFI, started by Limine 8.0\n"
+                    "root@learnos# ";
+    size_t n = strlen(t);
+    char out[64];
+    CHECK(info_version(t, n, out, sizeof out));
+    CHECK_STR(out, "0.1-dev (stage 8)");            /* not the greeting's "shell." */
+    CHECK(transcript_field(t, n, "Built:", out, sizeof out));
+    CHECK_STR(out, "Dec  4 2026 10:12:00");
+    CHECK(transcript_field(t, n, "Machine:", out, sizeof out));
+    CHECK_STR(out, "QEMU");
+    CHECK(!transcript_field(t, n, "Disk:", out, sizeof out));
+    CHECK_STR(out, "");
+    CHECK(transcript_field(t, n, "Firmware:", out, 5));     /* cut to the buffer */
+    CHECK_STR(out, "UEFI");
+    CHECK(!transcript_field(t, n, "Built:", out, 0));       /* no room at all */
+    CHECK(info_version(t, n, out, 4));
+    CHECK_STR(out, "0.1");
+    const char *none = "LearnOS shell. Type 'help'.\nroot@learnos# ";
+    CHECK(!info_version(none, strlen(none), out, sizeof out));
+    CHECK(!info_version("LearnOS  - x", 12, out, sizeof out));  /* no version */
+    CHECK(!info_version("", 0, out, sizeof out));
+}
+
+/*
+ * Every keyword's anchor is drawn by its page. Each page is shown once
+ * (enter) and drawn into a picture in memory, as main.c draws it into
+ * the window; then each "Words=Anchor" (or plain "Words") must name an
+ * anchor the drawing left. The pages draw a stand-in anchor where a
+ * device is missing (no sound card: "Volume" is the card saying so), so
+ * this holds on any computer.
+ */
+static void test_anchors(void)
+{
+    static const struct page *const all[] = {
+        &page_appearance, &page_wallpaper, &page_display, &page_notifications, &page_network,
+        &page_sound, &page_keyboard, &page_mouse, &page_users, &page_lock, &page_datetime,
+        &page_storage, &page_about,
+    };
+    struct gfx_surface surface;
+    if (gfx_surface_alloc(&surface, 720, 2400) < 0) {
+        CHECK(!"no memory for a picture to draw the pages in");
+        return;
+    }
+    fonts_init();
+    app.screen_w = 1280;
+    app.screen_h = 800;
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        const struct page *page = all[i];
+        CHECK(page->key != NULL && page->key[0] != '\0');
+        page->enter();
+        controls.count = 0;
+        controls.clip = gfx_surface_rect(&surface);
+        anchors.count = 0;
+        int32_t used = page->draw(&surface, gfx_rect_make(20, 0, 680, 2400));
+        CHECK(used > 0);
+        /* Each keyword in turn: its anchor, the words after '=' or the words. */
+        const char *p = page->keywords;
+        while (*p != '\0') {
+            const char *end = strchr(p, '|');
+            if (end == NULL)
+                end = p + strlen(p);
+            const char *eq = memchr(p, '=', (size_t)(end - p));
+            const char *from = eq != NULL ? eq + 1 : p;
+            char anchor[SEARCH_TEXT_MAX];
+            size_t n = (size_t)(end - from) < sizeof anchor - 1 ? (size_t)(end - from)
+                                                                : sizeof anchor - 1;
+            memcpy(anchor, from, n);
+            anchor[n] = '\0';
+            checks++;
+            if (anchor[0] != '\0' && anchor_find(anchor) == NULL) {
+                failures++;
+                printf("settings selftest: FAILED: page %s draws no anchor \"%s\"\n",
+                       page->key, anchor);
+            }
+            p = *end == '|' ? end + 1 : end;
+        }
+    }
+    gfx_surface_free(&surface);
+}
+
 int selftest_run(void)
 {
     test_search();
@@ -244,7 +573,14 @@ int selftest_run(void)
     test_sizes();
     test_accounts();
     test_wallpaper();
+    test_counts();
+    test_network();
+    test_ping();
+    test_scales();
+    test_desktop_prefs();
     test_shell_text();
+    test_info();
+    test_anchors();
     printf("settings selftest: %d of %d checks passed\n", checks - failures, checks);
     return failures;
 }

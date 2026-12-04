@@ -97,10 +97,15 @@ understand all of it.
   you like, each with its own working directory, history, `su` and
   background jobs; programs started there print into it and read what is
   typed there; scrollback, select and copy, paste), **Settings** (macOS
-  System Preferences style: a searchable sidebar; the desktop's layout and
-  wallpaper - three pictures come with LearnOS - with live previews; the
-  keyboard layout; your password and the accounts; the date, the screen
-  and its brightness, the disks and the computer, all live). They all
+  System Preferences style: a sidebar whose search finds single settings
+  and jumps to them; the desktop's layout and wallpaper - three pictures
+  come with LearnOS - with live previews; notifications and Do Not
+  Disturb; the network with a connection test; sound with the volume,
+  mute and a test chime; the keyboard layout; the mouse's speed,
+  left-handed buttons and natural scrolling; your password and the
+  accounts; locking when you are away; the date, the screen and its
+  brightness, the disks and the computer, all live - and nothing in it
+  ever makes the window wait). They all
   share the desktop's dark, flat **Pantheon look**: one small library
   (`user/look/look.h`) holds the palette and the common controls -
   buttons, text fields, menu bars and drop-down menus, slim scroll bars,
@@ -430,6 +435,8 @@ Read the files in the order the computer runs them:
 | 97 | `src/fs/diskman.h`, `diskman.c`, `src/abi/disk.h` | **The disk manager:** snapshots of every disk, one job at a time on a worker thread, claims, checks against a stale view, protected partitions, progress and cancel |
 | 98 | `src/proc/syscall_disk.c` | `SYS_DISK`: copying a request in and a reply out; only root may start a change |
 | 99 | `user/programs/disks/disks.h`, `model.c`, `main.c`, `ui.c` | **Disks:** a model without drawing (what is allowed and why, what will be lost, typed confirmations), a window that never waits for the disk |
+| 100 | `user/include/desktop_prefs.h`, `src/abi/input.h` (`SYS_INPUT_CONFIG`), `src/input/input.c` | **Preferences two programs share:** one header of rules for the desktop and Settings (toast time, Do Not Disturb, when to lock); pointer speed with a carried remainder, swapped buttons and natural scrolling in the kernel's input hub |
+| 101 | `user/programs/settings/page_network.c`, `page_sound.c`, `page_about.c`, `page_storage.c` | **Never blocking a window:** a ping per event-loop step, sound fed to a non-blocking driver, `info` asked through a hidden shell, one disk asked per step - each with a spinner |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -483,11 +490,13 @@ open windows: click one to switch to it. Right-click the panel to switch
 to the Classic layout (Windows 7 taskbar) and back - or do it in
 **Settings** (Applications, Settings, or `settings wallpaper` in the
 Terminal to open a page): pick a category on the left (Up/Down, or type
-in the search box - it finds setting names too, e.g. "password"), Tab
-moves between the controls and Space or Enter uses one. Changes apply at
-once; Users changes passwords and adds or removes accounts (as root, or
-with the administrator's password), and Settings remembers the page you
-were on. **The Terminal** is the same shell as the
+in the search box, or Ctrl+F - it finds setting names too, e.g. "mute"
+or "password", opens the page as you type and makes the setting flash;
+Enter goes to it). Tab moves between the controls and Space or Enter
+uses one. Changes apply at once; Users changes passwords and adds or
+removes accounts (as root, or with the administrator's password), Lock
+Screen & Privacy locks the screen after 1-30 idle minutes, and Settings
+remembers the page and the window size. **The Terminal** is the same shell as the
 console, in a window: right-click the desktop for "Open terminal", or in
 Files right-click the empty list or a place for "Open terminal here".
 Select text by dragging; right-click copies it (or pastes when nothing is

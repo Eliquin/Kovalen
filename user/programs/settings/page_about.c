@@ -2,25 +2,57 @@
  * page_about.c - About: what this computer and this LearnOS are.
  *
  * Where each fact comes from:
+ *   kernel version,   the shell's `info` command, run once in the hidden
+ *   build date,       shell (shell.c) when the page is first shown - no
+ *   machine           system call tells them. Until it answers (a moment)
+ *                     those rows show a spinner; the rest of the page is
+ *                     there at once. model.c's info_version() and
+ *                     transcript_field() pick the lines out.
  *   processor model   the CPUID instruction - any program may execute it
  *                     (leaves 0x80000002-4 hold the "brand string", as the
  *                     kernel's own boot screen shows it)
- *   processors        SYS_CPU_STATS: one entry per processor that runs
+ *   cores             SYS_CPU_STATS: one entry per processor that runs
  *                     programs
- *   memory, programs, kernel log problems, uptime
+ *   memory, programs, kernel log problems
  *                     SYS_SYSTEM_INFO (as the desktop's About box)
  *   screen            SYS_DISPLAY_INFO
- * The numbers that change (uptime, memory, programs) are read again
- * every second while the page is shown.
+ *   disks             SYS_DISK's DISK_LIST: how many, how big, which
+ *   network           SYS_NET's NET_INFO: the first adapter's name
+ *   sound             SYS_AUDIO's AUDIO_INFO: the codec, or "none"
+ *   running for       the uptime clock
+ *
+ * All the values are put into words by compose() into one table; the
+ * page is redrawn once a second only if a word changed (the uptime does,
+ * a minute at a time after the first one). "Copy Details" puts the same
+ * table on the clipboard as text ("Processor: ..."), for a bug report or
+ * a forum question.
  */
 #include "settingsapp.h"
+#include "clipboard.h"
+
+enum { ID_COPY = 1 };
+
+/* The details table: labels fixed, values composed. */
+enum {
+    ROW_VERSION, ROW_KERNEL, ROW_MACHINE, ROW_PROCESSOR, ROW_CORES, ROW_MEMORY, ROW_SCREEN,
+    ROW_DISKS, ROW_NETWORK, ROW_SOUND, ROW_UPTIME, ROW_PROGRAMS, ROW_LOG, ROW_COUNT
+};
+static const char *const labels[ROW_COUNT] = {
+    "LearnOS", "Kernel", "Machine", "Processor", "Processor cores", "Memory", "Screen",
+    "Disks", "Network adapter", "Sound device", "Running for", "Programs", "Kernel log",
+};
+#define VALUE_MAX 96
+static char values[ROW_COUNT][VALUE_MAX];
 
 static char cpu_model[49];
-static int cpu_count;
-static struct system_info sys;
-static bool have_sys;
-static struct display_info screen;
-static bool have_screen;
+
+/* What `info` said (filled in by info_done). */
+enum info_state { INFO_NOT_ASKED, INFO_ASKING, INFO_KNOWN, INFO_FAILED };
+static enum info_state info_state;
+static char kernel_version[48], build_date[48], machine[48];
+static uint64_t info_retry_at;      /* the shell was busy: try again then */
+
+#define INFO_RETRY_MS 500
 
 static void cpuid(uint32_t leaf, uint32_t out[4])
 {
@@ -53,27 +85,189 @@ static void read_cpu_model(void)
         strlcpy(cpu_model, "x86-64 processor", sizeof cpu_model);
 }
 
-static void refresh(void)
+/* ---- the values, in words ---- */
+
+static void compose_disks(char *out, size_t size)
 {
+    static struct disk_info disks[DISK_MAX];
+    long n = disk_list(disks, DISK_MAX);
+    if (n < 0) {
+        snprintf(out, size, "unknown (%s)", error_name((int)n));
+        return;
+    }
+    if (n == 0) {
+        strlcpy(out, "none", size);
+        return;
+    }
+    if (n > DISK_MAX)
+        n = DISK_MAX;
+    uint64_t total = 0;
+    for (long i = 0; i < n; i++)
+        total += disks[i].sectors * (disks[i].sector_size ? disks[i].sector_size : 512);
+    char amount[32];
+    format_size(total, amount, sizeof amount);
+    disks[0].name[DISK_NAME_MAX - 1] = '\0';
+    if (n == 1)
+        snprintf(out, size, "1 disk, %s (%s)", amount, disks[0].name);
+    else
+        snprintf(out, size, "%ld disks, %s in all", n, amount);
+}
+
+static void compose_network(char *out, size_t size)
+{
+    static struct net_adapter_info adapters[NET_ADAPTERS_MAX];
+    long n = net_info(adapters, NET_ADAPTERS_MAX);
+    if (n < 0) {
+        snprintf(out, size, "unknown (%s)", error_name((int)n));
+    } else if (n == 0) {
+        strlcpy(out, "none LearnOS can drive", size);
+    } else {
+        adapters[0].name[NET_NAME_MAX - 1] = '\0';
+        adapters[0].ifname[sizeof adapters[0].ifname - 1] = '\0';
+        snprintf(out, size, "%s (%s)%s", adapters[0].name, adapters[0].ifname,
+                 n > 1 ? " and more" : "");
+    }
+}
+
+static void compose_sound(char *out, size_t size)
+{
+    struct audio_info info;
+    int err = audio_info(&info);
+    if (err == -ENODEV) {
+        strlcpy(out, "none", size);
+    } else if (err < 0) {
+        snprintf(out, size, "unknown (%s)", error_name(err));
+    } else {
+        info.name[sizeof info.name - 1] = '\0';
+        strlcpy(out, info.name[0] ? info.name : "Intel HDA", size);
+    }
+}
+
+static const char *info_value(const char *known)
+{
+    switch (info_state) {
+    case INFO_KNOWN:  return known[0] ? known : "unknown";
+    case INFO_FAILED: return "unknown";
+    default:          return "";        /* asking: a spinner is drawn */
+    }
+}
+
+/* Every value, now. True if any of them changed. */
+static bool compose(void)
+{
+    char fresh[ROW_COUNT][VALUE_MAX];
+    memset(fresh, 0, sizeof fresh);     /* compared whole, below */
+    snprintf(fresh[ROW_VERSION], VALUE_MAX, "%s \xC2\xB7 x86-64", OS_VERSION);
+    if (info_state == INFO_KNOWN && kernel_version[0] != '\0')
+        snprintf(fresh[ROW_KERNEL], VALUE_MAX, "%s, built %s", kernel_version,
+                 build_date[0] ? build_date : "on an unknown date");
+    else
+        strlcpy(fresh[ROW_KERNEL], info_value(""), VALUE_MAX);
+    strlcpy(fresh[ROW_MACHINE], info_value(machine), VALUE_MAX);
+    strlcpy(fresh[ROW_PROCESSOR], cpu_model, VALUE_MAX);
+
     static struct cpu_stats stats[CPU_STATS_MAX];
-    long n = cpu_stats(stats, CPU_STATS_MAX);
-    cpu_count = n < 0 ? 0 : (int)n;
-    have_sys = system_info(&sys) == 0;
-    have_screen = display_info(&screen) == 0;
+    long cpus = cpu_stats(stats, CPU_STATS_MAX);
+    if (cpus < 0)
+        snprintf(fresh[ROW_CORES], VALUE_MAX, "unknown (%s)", error_name((int)cpus));
+    else
+        snprintf(fresh[ROW_CORES], VALUE_MAX, "%ld", cpus > 0 ? cpus : 1);
+
+    struct system_info sys;
+    if (system_info(&sys) == 0) {
+        char total[32], available[32];
+        format_size(sys.ram_managed, total, sizeof total);
+        format_size(sys.ram_available, available, sizeof available);
+        snprintf(fresh[ROW_MEMORY], VALUE_MAX, "%s (%s free)", total, available);
+        snprintf(fresh[ROW_PROGRAMS], VALUE_MAX, "%u running", sys.processes);
+        if (sys.log_warnings + sys.log_failures == 0)
+            strlcpy(fresh[ROW_LOG], "No problems reported", VALUE_MAX);
+        else
+            snprintf(fresh[ROW_LOG], VALUE_MAX, "%u warning%s, %u failure%s ('log problems')",
+                     sys.log_warnings, sys.log_warnings == 1 ? "" : "s", sys.log_failures,
+                     sys.log_failures == 1 ? "" : "s");
+    } else {
+        strlcpy(fresh[ROW_MEMORY], "unknown", VALUE_MAX);
+        strlcpy(fresh[ROW_PROGRAMS], "unknown", VALUE_MAX);
+        strlcpy(fresh[ROW_LOG], "unknown", VALUE_MAX);
+    }
+
+    struct display_info screen;
+    if (display_info(&screen) == 0)
+        snprintf(fresh[ROW_SCREEN], VALUE_MAX, "%u \xC3\x97 %u pixels", screen.width,
+                 screen.height);
+    else
+        strlcpy(fresh[ROW_SCREEN], "none", VALUE_MAX);
+
+    compose_disks(fresh[ROW_DISKS], VALUE_MAX);
+    compose_network(fresh[ROW_NETWORK], VALUE_MAX);
+    compose_sound(fresh[ROW_SOUND], VALUE_MAX);
+    format_duration(uptime_ms(), fresh[ROW_UPTIME], VALUE_MAX);
+
+    bool changed = memcmp(fresh, values, sizeof values) != 0;
+    memcpy(values, fresh, sizeof values);
+    return changed;
+}
+
+/* ---- `info`, asked once ---- */
+
+static void info_done(bool finished, const char *answer)
+{
+    (void)answer;
+    size_t length = 0;
+    const char *text = shell_output(&length);
+    if (finished && text != NULL && info_version(text, length, kernel_version,
+                                                 sizeof kernel_version)) {
+        transcript_field(text, length, "Built:", build_date, sizeof build_date);
+        transcript_field(text, length, "Machine:", machine, sizeof machine);
+        info_state = INFO_KNOWN;
+    } else {
+        info_state = INFO_FAILED;
+    }
+    compose();
+    app_redraw();
+}
+
+static uint64_t work(uint64_t now)
+{
+    if (info_state != INFO_NOT_ASKED)
+        return UINT64_MAX;
+    if (now < info_retry_at)
+        return info_retry_at;
+    int err = shell_run("info", NULL, NULL, NULL, info_done);
+    if (err == -EBUSY) {
+        /* Another page's job (a keyboard layout, a password): after it. */
+        info_retry_at = now + INFO_RETRY_MS;
+        return info_retry_at;
+    }
+    if (err < 0) {
+        info_state = INFO_FAILED;
+        compose();
+        app_redraw();
+        return UINT64_MAX;
+    }
+    info_state = INFO_ASKING;
+    app_redraw();
+    return UINT64_MAX;
 }
 
 static void enter(void)
 {
     if (cpu_model[0] == '\0')
         read_cpu_model();
-    refresh();
+    if (info_state == INFO_FAILED)
+        info_state = INFO_NOT_ASKED;    /* try once more on each visit */
+    compose();
+    if (info_state == INFO_NOT_ASKED)
+        app_work_soon();
 }
 
 static bool tick(void)
 {
-    refresh();
-    return true;
+    return compose();
 }
+
+/* ---- drawing ---- */
 
 /* The LearnOS mark: the boot screen's blue, as a rounded tile with the
  * name's first letter. */
@@ -106,76 +300,89 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
 {
     int32_t x = area.x, w = area.w, y = area.y;
 
-    /* The name, big. */
+    /* The name, big, and Copy Details at its right. */
     struct gfx_rect hero = gfx_rect_make(x, y, w, 124);
     draw_card(s, hero);
     draw_logo(s, x + 26, y + 26, 72);
+    int32_t bw = button_width("Copy Details");
+    bool room = w >= 460;               /* else the button goes under the card */
+    int32_t text_w = w - 140 - (room ? bw + CARD_PAD : 0);
     gfx_draw_text(s, fonts.large, x + 120, y + 26, OS_NAME, COLOR_TEXT);
     gfx_draw_text(s, fonts.normal, x + 122, y + 26 + fonts.large->line_height + 2,
                   "Version " OS_VERSION " \xC2\xB7 x86-64", COLOR_TEXT_2);
-    gfx_draw_text_wrapped(s, fonts.small, gfx_rect_make(x + 122, y + 84, w - 140, 34),
+    gfx_draw_text_wrapped(s, fonts.small, gfx_rect_make(x + 122, y + 84, text_w, 34),
                           "A small operating system written to learn how they work, every "
                           "part of it.", GFX_ALIGN_LEFT, COLOR_TEXT_3);
-    y += hero.h + 20;
+    struct gfx_rect copy = room ? gfx_rect_make(x + w - CARD_PAD - bw, y + 26, bw, LOOK_BUTTON_H)
+                                : gfx_rect_make(x, y + hero.h + GAP_AFTER_CARD, bw,
+                                                LOOK_BUTTON_H);
+    ui_button(s, copy, ID_COPY, 0, "Copy Details", BUTTON_NORMAL, true);
+    anchor_add("Copy Details", copy);
+    y += hero.h + (room ? 0 : GAP_AFTER_CARD + LOOK_BUTTON_H) + GAP_SECTION;
 
+    /* The details: a table, with spinners where `info` hasn't answered. */
     y = draw_heading(s, x, y, w, "This computer");
-    char processors[96], memory[96], display[48], uptime[64], programs[48], health[96];
-    snprintf(processors, sizeof processors, "%d \xC3\x97 %s", cpu_count > 0 ? cpu_count : 1,
-             cpu_model);
-    if (have_sys) {
-        char total[32], available[32];
-        format_size(sys.ram_managed, total, sizeof total);
-        format_size(sys.ram_available, available, sizeof available);
-        snprintf(memory, sizeof memory, "%s (%s free)", total, available);
-        snprintf(programs, sizeof programs, "%u running", sys.processes);
-        if (sys.log_warnings + sys.log_failures == 0)
-            strlcpy(health, "No problems reported", sizeof health);
-        else
-            snprintf(health, sizeof health, "%u warning%s, %u failure%s ('log problems')",
-                     sys.log_warnings, sys.log_warnings == 1 ? "" : "s", sys.log_failures,
-                     sys.log_failures == 1 ? "" : "s");
-    } else {
-        strlcpy(memory, "unknown", sizeof memory);
-        strlcpy(programs, "unknown", sizeof programs);
-        strlcpy(health, "unknown", sizeof health);
+    const char *texts[ROW_COUNT];
+    for (int i = 0; i < ROW_COUNT; i++)
+        texts[i] = values[i];
+    int32_t top = y;
+    y = draw_table(s, x, y, w, labels, texts, ROW_COUNT);
+    if (info_state == INFO_ASKING || info_state == INFO_NOT_ASKED) {
+        static const int waiting[] = { ROW_KERNEL, ROW_MACHINE };
+        for (size_t i = 0; i < sizeof waiting / sizeof waiting[0]; i++)
+            draw_spinner(s, (float)(x + w - CARD_PAD - 9),
+                         (float)(top + waiting[i] * ROW_H + ROW_H / 2), 7.0f);
+        app_animate();
     }
-    if (have_screen)
-        snprintf(display, sizeof display, "%u \xC3\x97 %u", screen.width, screen.height);
-    else
-        strlcpy(display, "none", sizeof display);
-    format_duration(uptime_ms(), uptime, sizeof uptime);
-
-    const char *labels[] = { "Processor", "Memory", "Screen", "Running for", "Programs",
-                             "Kernel log" };
-    const char *values[] = { processors, memory, display, uptime, programs, health };
-    int rows = 6;
-    struct gfx_rect card = gfx_rect_make(x, y, w, rows * ROW_H);
-    draw_card(s, card);
-    for (int i = 0; i < rows; i++) {
-        if (i > 0)
-            draw_separator(s, x + 14, y + i * ROW_H, w - 28);
-        draw_row(s, gfx_rect_make(x, y + i * ROW_H, w, ROW_H), labels[i], NULL, values[i]);
-    }
-    y += card.h + 12;
     y = draw_note(s, x, y, w,
                   "Memory is what LearnOS manages - a little less than the virtual machine "
                   "has, as the firmware and the kernel keep some. The Task Manager shows "
-                  "what each program uses; in the Terminal, 'mem' and 'cpus' tell more.");
+                  "what each program uses; in the Terminal, 'info', 'mem' and 'cpus' tell "
+                  "more. Storage shows the disks' space.");
     return y - area.y;
+}
+
+/* "Label: value" lines, for the clipboard. */
+static void copy_details(void)
+{
+    char text[ROW_COUNT * (VALUE_MAX + 24) + 16];
+    size_t used = 0;
+    for (int i = 0; i < ROW_COUNT && used < sizeof text; i++) {
+        int n = snprintf(text + used, sizeof text - used, "%s: %s\n", labels[i],
+                         values[i][0] ? values[i] : "(not known yet)");
+        if (n < 0)
+            break;
+        used += (size_t)n;
+    }
+    if (used > sizeof text - 1)
+        used = sizeof text - 1;
+    int err = clipboard_put_text(text, used);
+    if (err < 0)
+        app_toast(true, "The details could not be copied: %s.", error_name(err));
+    else
+        app_toast(false, "The details are on the clipboard.");
 }
 
 static void activate(int id, int value)
 {
-    (void)id;
     (void)value;
+    if (id == ID_COPY)
+        copy_details();
+    app_redraw();
 }
 
 const struct page page_about = {
     .name = "About",
-    .keywords = "Version|Processor|CPU|Memory|RAM|Uptime|Programs|System",
+    .key = "about",
+    .keywords = "Copy Details|Version=LearnOS|Kernel|Build=Kernel|Machine|"
+                "Virtual machine=Machine|Processor|CPU=Processor|Cores=Processor cores|"
+                "Memory|RAM=Memory|Screen|Resolution=Screen|Disks|Network adapter|"
+                "Sound device|Uptime=Running for|Running for|Programs|Kernel log|"
+                "System=This computer",
     .icon = ICON_ABOUT,
     .enter = enter,
     .draw = draw,
     .activate = activate,
     .tick = tick,
+    .work = work,
 };

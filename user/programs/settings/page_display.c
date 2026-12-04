@@ -113,6 +113,7 @@ static int32_t draw_brightness(struct gfx_surface *s, int32_t x, int32_t y, int3
     y = draw_heading(s, x, y, w, "Brightness");
     struct gfx_rect card = gfx_rect_make(x, y, w, 56);
     draw_card(s, card);
+    anchor_add("Brightness", card);
     int percent = brightness();
     float cy = (float)card.y + (float)card.h / 2.0f;
     draw_sun(s, (float)x + 24.0f, cy, 5.5f, COLOR_TEXT_3);
@@ -235,12 +236,13 @@ static void activate(int id, int value)
 
 const struct page page_display = {
     .name = "Display",
-    .keywords = "Brightness|Resolution|Screen size|Aspect ratio|Colours|Monitor",
+    .key = "display",
+    .keywords = "Brightness|Dim=Brightness|Resolution|Screen size=Resolution|Monitor=Resolution|"
+                "Aspect ratio|Pixels|Colours|Room for windows",
     .icon = ICON_DISPLAY,
-    .group_end = true,
     .enter = enter,
     .draw = draw,
     .activate = activate,
-    .key = key,
+    .key_press = key,
     .slide = slide,
 };

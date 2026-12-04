@@ -12,14 +12,23 @@
  * toast for a few seconds - a click sends it away sooner - at most
  * TOASTS_SHOWN at a time, and is kept in the bell's list (the panel's
  * bell, which carries a dot while there are unseen ones) until cleared.
+ *
+ * TWO SETTINGS (desktop.conf, [notifications]; desktop_prefs.h has the
+ * rules, the Settings app's Notifications page changes them):
+ *   do_not_disturb  no toasts at all - each notification only goes into
+ *                   the bell's list (and lights its dot), to be read when
+ *                   you choose
+ *   toast_seconds   how long a toast stays up (4-30, normally 6)
+ * Both are read when a notification arrives, from the settings the main
+ * loop keeps fresh, so a change counts from the next one.
  */
 #include "desktop.h"
+#include "desktop_prefs.h"
 #include "lib/time.h"
 
 #define TOAST_W        340
 #define TOAST_H        72
 #define TOAST_GAP      8
-#define TOAST_MS       6000
 #define TOASTS_SHOWN   3
 #define HISTORY        20
 #define CENTER_W       360
@@ -131,7 +140,11 @@ void notify(const char *title, const char *body, const char *icon)
     struct date_time dt;
     time_from_unix(seconds, &dt);
     snprintf(n->when, sizeof n->when, "%02u:%02u", dt.hour, dt.minute);
-    n->until = uptime_ms() + TOAST_MS;
+    /* Do Not Disturb: into the list only (until 0 = no toast). */
+    bool dnd = settings_get_bool(desktop.settings, "notifications", "do_not_disturb", false);
+    uint32_t toast_s = prefs_toast_seconds(settings_get_int(
+        desktop.settings, "notifications", "toast_seconds", PREFS_TOAST_SECONDS_DEFAULT));
+    n->until = prefs_toast_shown(dnd) ? uptime_ms() + toast_s * 1000ull : 0;
     /* Only the newest TOASTS_SHOWN stay up. */
     int up = 0;
     for (int i = 0; i < nt.count; i++)

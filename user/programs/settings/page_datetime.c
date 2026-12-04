@@ -90,6 +90,7 @@ static int32_t draw_calendar(struct gfx_surface *s, int32_t x, int32_t y, int32_
     int32_t cell_h = 32;
     int32_t h = 56 + 24 + rows * cell_h + 12;
     draw_card(s, gfx_rect_make(x, y, w, h));
+    anchor_add("Calendar", gfx_rect_make(x, y, w, h));
 
     /* "December 2026"   [<] [Today] [>] */
     char title[40];
@@ -215,7 +216,10 @@ static void activate(int id, int value)
 
 const struct page page_datetime = {
     .name = "Date & Time",
-    .keywords = "Clock|Calendar|Time zone|Uptime|Running for|Month",
+    .key = "datetime",
+    .keywords = "Clock|Time=Clock|Calendar|Month=Calendar|Time zone|"
+                "Uptime=LearnOS has been running for|Running for=LearnOS has been running for|"
+                "Started",
     .icon = ICON_DATETIME,
     .enter = enter,
     .draw = draw,
