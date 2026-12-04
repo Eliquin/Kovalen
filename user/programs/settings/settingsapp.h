@@ -17,9 +17,11 @@
  *   main.c         the window: sidebar, search, the page panel, scrolling,
  *                  keyboard focus, the event loop, remembering the page
  *                  and window size (settings domain "settings")
- *   widgets.c      the look: palette, fonts, cards, switches, segmented
- *                  controls, radio cards, buttons, text fields, the
- *                  sidebar's icons - and the CONTROL LIST (below)
+ *   widgets.c      the controls: cards, switches, segmented controls,
+ *                  radio cards, buttons, text fields, sliders, the
+ *                  sidebar's icons - and the CONTROL LIST (below). The
+ *                  palette and the common controls' drawing are the
+ *                  shared look of the desktop's apps (look/look.h)
  *   model.c        pure computation, no system calls and no drawing:
  *                  search matching, calendar maths, sizes and durations,
  *                  reading the shell's answers, wallpaper geometry - so
@@ -48,6 +50,7 @@
 #include "gfx/system.h"
 #include "wm/wm.h"
 #include "lib/time.h"
+#include "look/look.h"
 
 #define APP_TITLE        "Settings"
 #define OS_NAME          "LearnOS"
@@ -150,25 +153,26 @@ uint64_t shell_deadline(void);
 
 /* ----------------------------------------------------------- widgets.c -- */
 
-/* The palette: ByteShell "Pantheon", dark. */
-#define COLOR_SIDEBAR       gfx_rgb(0x24, 0x24, 0x24)
-#define COLOR_CONTENT       gfx_rgb(0x2C, 0x2C, 0x2C)
-#define COLOR_CARD          gfx_rgb(0x33, 0x33, 0x33)
-#define COLOR_CARD_BORDER   gfx_rgba(0x50, 0x50, 0x50, 0x90)
-#define COLOR_SEPARATOR     gfx_rgba(0x80, 0x80, 0x80, 0x50)
-#define COLOR_TEXT          gfx_rgb(0xFF, 0xFF, 0xFF)
-#define COLOR_TEXT_2        gfx_rgb(0xC5, 0xC5, 0xC5)
-#define COLOR_TEXT_3        gfx_rgb(0x9A, 0x9A, 0x9A)
-#define COLOR_DISABLED      gfx_rgb(0x80, 0x80, 0x80)
-#define COLOR_HOVER         gfx_rgba(0xFF, 0xFF, 0xFF, 0x18)
-#define COLOR_PRESSED       gfx_rgba(0xFF, 0xFF, 0xFF, 0x26)
-#define COLOR_ACCENT        gfx_rgb(0x2D, 0x7D, 0xD2)
-#define COLOR_ACCENT_HOVER  gfx_rgb(0x3B, 0x8B, 0xE0)
-#define COLOR_FIELD         gfx_rgba(0, 0, 0, 0x40)
-#define COLOR_FIELD_BORDER  gfx_rgba(0x80, 0x80, 0x80, 0x60)
-#define COLOR_GOOD          gfx_rgb(0x4C, 0xC3, 0x6E)
-#define COLOR_WARNING       gfx_rgb(0xF0, 0xB4, 0x3C)
-#define COLOR_DANGER        gfx_rgb(0xE5, 0x4B, 0x4B)
+/* The palette: the desktop's dark Pantheon look, shared with the other
+ * apps (look/look.h). */
+#define COLOR_SIDEBAR       LOOK_SIDEBAR
+#define COLOR_CONTENT       LOOK_WINDOW
+#define COLOR_CARD          LOOK_CARD
+#define COLOR_CARD_BORDER   LOOK_CARD_BORDER
+#define COLOR_SEPARATOR     LOOK_SEPARATOR
+#define COLOR_TEXT          LOOK_TEXT
+#define COLOR_TEXT_2        LOOK_TEXT_2
+#define COLOR_TEXT_3        LOOK_TEXT_3
+#define COLOR_DISABLED      LOOK_DISABLED
+#define COLOR_HOVER         LOOK_HOVER
+#define COLOR_PRESSED       LOOK_PRESSED
+#define COLOR_ACCENT        LOOK_ACCENT
+#define COLOR_ACCENT_HOVER  LOOK_ACCENT_HOVER
+#define COLOR_FIELD         LOOK_FIELD
+#define COLOR_FIELD_BORDER  LOOK_FIELD_BORDER
+#define COLOR_GOOD          LOOK_GOOD
+#define COLOR_WARNING       LOOK_WARNING
+#define COLOR_DANGER        LOOK_DANGER
 
 struct fonts {
     const struct gfx_font *small;   /* 11 */
@@ -184,8 +188,11 @@ void fonts_init(void);
 
 /* What a control is, for the keyboard: Enter/Space presses a BUTTON,
  * CHOICE or SWITCH; Left/Right move between the CHOICEs of one id; a
- * FIELD takes typing. */
-enum control_kind { CONTROL_BUTTON, CONTROL_CHOICE, CONTROL_SWITCH, CONTROL_FIELD };
+ * FIELD takes typing. A SLIDER is dragged: while the button is held its
+ * page's slide() hears the value under the pointer (the page's key()
+ * handles Left/Right for it). */
+enum control_kind { CONTROL_BUTTON, CONTROL_CHOICE, CONTROL_SWITCH, CONTROL_FIELD,
+                    CONTROL_SLIDER };
 
 struct control {
     struct gfx_rect rect;           /* window coordinates, visible part    */
@@ -259,6 +266,11 @@ void ui_field(struct gfx_surface *s, struct gfx_rect r, int id, const struct tex
 bool field_key(struct text_field *f, const struct input_event *e);
 void field_clear(struct text_field *f);     /* also wipes the old text  */
 
+/* A slider across r (give it ~28 px of height: all of r takes clicks),
+ * at `permille` (0-1000). Dragging it calls the page's slide(). */
+void ui_slider(struct gfx_surface *s, struct gfx_rect r, int id, uint32_t permille,
+               bool enabled);
+
 /* A horizontal usage bar (0-1000), green / orange / red as it fills. */
 void draw_usage_bar(struct gfx_surface *s, struct gfx_rect r, uint32_t permille);
 
@@ -303,6 +315,9 @@ struct page {
     bool    (*sheet_open)(void);                        /* may be NULL     */
     void    (*draw_sheet)(struct gfx_surface *s, struct gfx_rect panel);
     void    (*close_sheet)(void);                       /* Esc             */
+    /* A slider of the page is being dragged to `permille` (0-1000);
+     * `done`: the button was let go. May be NULL (no sliders). */
+    void    (*slide)(int id, uint32_t permille, bool done);
 };
 
 extern const struct page page_appearance, page_wallpaper, page_display, page_keyboard,

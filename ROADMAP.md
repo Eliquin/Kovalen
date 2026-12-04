@@ -272,8 +272,8 @@ monolithic - see the kernel-types discussion in the project history.)
       and folders, cut/copy/paste with progress and cancel
 - [x] Text editor (`notepad`): undo/redo, selection, safe save, line endings
       and UTF-8 kept as they were
-- [x] Calculator (`calc`), Windows 11 style: memory, history, exact decimals
-- [x] Task Manager (`taskmgr`), Windows 11 style: processes, CPU and memory
+- [x] Calculator (`calc`): memory, history, exact decimals
+- [x] Task Manager (`taskmgr`), laid out like Windows 11's: processes, CPU and memory
       use, per-CPU graphs, end task (system calls `process_list`,
       `cpu_stats`, `process_end`)
 - [x] **A system clipboard shared by all programs**, kept by the kernel
@@ -333,7 +333,13 @@ monolithic - see the kernel-types discussion in the project history.)
       password, add / remove accounts, log out - by driving `passwd` and
       `users` in a hidden terminal, no new system calls), Date & Time (live
       clock and calendar) and About; remembers the page and window size;
-      a `--selftest` run by the kernel tests
+      a `--selftest` run by the kernel tests. Display also has a
+      **brightness** slider (software, like the panel's)
+- [x] **One look for the apps** (`user/look/look.h`): the desktop's dark,
+      flat Pantheon palette and the common controls (button, text field,
+      menu bar and drop-down menus, slim scroll bar, tab, switch, slider,
+      dialog) in the user library; Settings, Notepad, Calculator and Task
+      Manager draw with it, so their contents match the dark window frames
 
 ---
 

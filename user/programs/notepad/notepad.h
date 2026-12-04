@@ -15,8 +15,9 @@
  *     selftest.c  `notepad --selftest`: exercises all of the above.
  *
  *   THE USER INTERFACE
- *     widgets.c   small controls drawn in the Windows 7 style: buttons,
- *                 a one-line text field, scrollbars, menus, dialogs.
+ *     widgets.c   the one-line text field of the dialogs (its editing;
+ *                 it and every other control are drawn in the desktop's
+ *                 dark, flat look by the shared library, look/look.h).
  *     view.c      the editor's window: layout, painting only what changed,
  *                 scrolling, hit testing.
  *     main.c      the program: arguments, the event loop, keyboard and
@@ -49,6 +50,7 @@
 #include "wm/wm.h"
 #include "settings.h"
 #include "clipboard.h"
+#include "look/look.h"
 
 /* ------------------------------------------------------------ limits -- */
 
@@ -343,32 +345,31 @@ int  notepad_selftest(void);
 
 /* ------------------------------------------ widgets (widgets.c) -- */
 
-/* Colours: Windows 7's. */
-#define COLOR_TEXT          gfx_rgb(0x1E, 0x1E, 0x1E)
-#define COLOR_TEXT_GREY     gfx_rgb(0x6D, 0x6D, 0x6D)
-#define COLOR_DISABLED      gfx_rgb(0xA0, 0xA0, 0xA0)
-#define COLOR_WINDOW        gfx_rgb(0xF0, 0xF0, 0xF0)
-#define COLOR_PAPER         gfx_rgb(0xFF, 0xFF, 0xFF)
-#define COLOR_SELECTION     gfx_rgb(0x33, 0x99, 0xFF)
-#define COLOR_SELECTION_DIM gfx_rgb(0xCC, 0xD9, 0xEA)
-#define COLOR_ERROR         gfx_rgb(0xC4, 0x2B, 0x1C)
+/* Colours: the desktop's dark Pantheon look (look/look.h), with the
+ * document on a darker "editor" ground. */
+#define COLOR_TEXT          gfx_rgb(0xE8, 0xE8, 0xE8)   /* the document's text   */
+#define COLOR_PAPER         LOOK_EDITOR                 /* behind it             */
+#define COLOR_CONTROL_CHAR  gfx_rgb(0x70, 0x70, 0x70)   /* a control character   */
+#define COLOR_SELECTION     LOOK_SELECTION
+#define COLOR_SELECTION_DIM LOOK_SELECTION_DIM          /* the window is not focused */
+#define COLOR_ERROR         gfx_rgb(0xFF, 0x7B, 0x72)
 
 struct fonts {
     const struct gfx_font *ui;          /* Sans 13: menus, buttons, status */
     const struct gfx_font *ui_bold;
     const struct gfx_font *text;        /* Mono: the document              */
     int32_t cell;                       /* width of one character, pixels  */
+    int32_t line;                       /* height of one text row, pixels:
+                                           the font's line plus LINE_GAP   */
 };
 extern struct fonts fonts;
 
-void fill_round_gradient(struct gfx_surface *s, struct gfx_rect r, int32_t radius,
-                         uint32_t top, uint32_t bottom);
-void draw_button(struct gfx_surface *s, struct gfx_rect r, const char *label, bool hover,
-                 bool pressed, bool is_default);
-void draw_hover(struct gfx_surface *s, struct gfx_rect r);
-void draw_arrow(struct gfx_surface *s, struct gfx_rect r, int direction, uint32_t color);
+/* Extra pixels between text rows (half above, half below the letters):
+ * the font's own line height is tight for reading a whole page. */
+#define LINE_GAP 5
 
-/* A one-line text field (dialogs: the path to open or save as). */
+/* A one-line text field (dialogs: the path to open or save as). The
+ * editing is here; the drawing is the shared look's (look_field). */
 #define FIELD_MAX FILE_PATH_MAX
 struct text_field {
     char   text[FIELD_MAX];
@@ -383,30 +384,15 @@ void field_click(struct text_field *f, struct gfx_rect r, int32_t x, bool extend
 void field_draw(struct gfx_surface *s, struct gfx_rect r, const struct text_field *f,
                 bool focused);
 
-/* Scrollbars. A scrollbar shows `visible` of `total` units starting at
- * `position`; `vertical` or horizontal. */
-#define SCROLLBAR_SIZE 17
-enum scroll_part { SCROLL_NONE, SCROLL_BACK, SCROLL_FORWARD, SCROLL_PAGE_BACK,
-                   SCROLL_PAGE_FORWARD, SCROLL_THUMB };
-struct scrollbar {
-    struct gfx_rect rect;               /* empty = not shown               */
-    bool     vertical;
-    int64_t  total, visible, position;
-    enum scroll_part hot;               /* under the pointer / pressed     */
-    bool     pressed;
-};
-struct gfx_rect scrollbar_thumb(const struct scrollbar *sb);
-enum scroll_part scrollbar_hit(const struct scrollbar *sb, int32_t x, int32_t y);
-/* The position that puts the thumb's start at pixel `at` along the bar. */
-int64_t scrollbar_position_at(const struct scrollbar *sb, int32_t at);
-void scrollbar_draw(struct gfx_surface *s, const struct scrollbar *sb);
+/* Scrollbars: the shared look's slim ones (look/look.h). */
+#define SCROLLBAR_SIZE LOOK_SCROLLBAR_SIZE
 
 /* ------------------------------------------------- the view (view.c) -- */
 
 /* Layout constants. */
-#define MENU_BAR_H   24
-#define STATUS_H     24
-#define TEXT_PAD_X   6                  /* left margin inside the text area */
+#define MENU_BAR_H   LOOK_MENU_BAR_H
+#define STATUS_H     26
+#define TEXT_PAD_X   10                 /* left margin inside the text area */
 
 struct view {
     struct wm_window   *window;
@@ -416,7 +402,7 @@ struct view {
 
     /* Areas, from view_layout(). */
     struct gfx_rect menu_bar, text, status, corner;
-    struct scrollbar vbar, hbar;
+    struct look_scrollbar vbar, hbar;
     int32_t  rows;                      /* whole text rows that fit        */
 
     /* Scrolling: the first line shown and the horizontal offset (px). */

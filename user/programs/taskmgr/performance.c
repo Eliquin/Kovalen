@@ -86,12 +86,10 @@ static void draw_card(struct gfx_surface *s, const struct layout *l, enum perf_i
 {
     struct gfx_rect r = card_rect(l, item);
     bool selected = app.perf_item == item;
-    if (selected) {
-        gfx_fill_round_rect(s, r, 6, COLOR_ACCENT_LIGHT);
-        gfx_fill_round_rect(s, gfx_rect_make(r.x, r.y + 22, 3, r.h - 44), 1, COLOR_ACCENT);
-    } else if (app.hover_perf == (int)item) {
-        gfx_fill_round_rect(s, r, 6, COLOR_HOVER);
-    }
+    if (selected)
+        gfx_fill_round_rect(s, r, 8, COLOR_SELECTED);
+    else if (app.hover_perf == (int)item)
+        gfx_fill_round_rect(s, r, 8, COLOR_HOVER);
     const struct monitor *m = &app.monitor;
     struct gfx_rect spark = gfx_rect_make(r.x + 12, r.y + 14, 64, r.h - 28);
     draw_graph(s, spark, item == PERF_CPU ? &m->total_history : &m->memory_history,
@@ -281,12 +279,12 @@ static void draw_memory(struct gfx_surface *s, struct gfx_rect d)
         gfx_draw_text_in(s, fonts.bold, gfx_rect_make(d.x, y + 2, d.w, 18), "Memory composition",
                          GFX_ALIGN_LEFT, COLOR_TEXT);
         struct gfx_rect bar = gfx_rect_make(d.x, y + 22, d.w, 34);
-        gfx_fill_rect(s, bar, COLOR_CARD);
+        gfx_fill_rect(s, bar, COLOR_GRAPH);
         int32_t used_w = (int32_t)((int64_t)bar.w * m->memory_permille / PERMILLE_MAX);
         gfx_fill_rect(s, gfx_rect_make(bar.x, bar.y, used_w, bar.h),
-                      gfx_mix(COLOR_CARD, COLOR_MEMORY, 0x40));
-        gfx_draw_vline(s, bar.x + used_w, bar.y, bar.h, gfx_mix(COLOR_CARD, COLOR_MEMORY, 0xA0));
-        gfx_draw_rect(s, bar, 1, gfx_mix(COLOR_CARD, COLOR_MEMORY, 0xA0));
+                      gfx_mix(COLOR_GRAPH, COLOR_MEMORY, 0x40));
+        gfx_draw_vline(s, bar.x + used_w, bar.y, bar.h, gfx_mix(COLOR_GRAPH, COLOR_MEMORY, 0xA0));
+        gfx_draw_rect(s, bar, 1, gfx_mix(COLOR_GRAPH, COLOR_MEMORY, 0xA0));
         snprintf(text, sizeof text, "In use %s", used);
         if (gfx_text_width(fonts.small, text) + 12 < used_w)
             gfx_draw_text_in(s, fonts.small, gfx_rect_inset(gfx_rect_make(bar.x, bar.y, used_w,

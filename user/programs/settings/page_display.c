@@ -1,15 +1,33 @@
 /*
- * page_display.c - Display: what the screen is.
+ * page_display.c - Display: what the screen is, and how bright.
  *
- * Read-only, because that is the truth: LearnOS draws on the framebuffer
- * the boot loader set up (Limine asks the firmware for a graphics mode
- * before the kernel starts) and has no graphics driver that could switch
- * to another mode later. So this page tells what there is - the size,
- * its shape, the pixel format, the room left for windows - from
- * SYS_DISPLAY_INFO and the window manager, and how to get another size:
- * change the virtual machine's display, then restart.
+ * THE SIZE is read-only, because that is the truth: LearnOS draws on the
+ * framebuffer the boot loader set up (Limine asks the firmware for a
+ * graphics mode before the kernel starts) and has no graphics driver
+ * that could switch to another mode later. So this page tells what there
+ * is - the size, its shape, the pixel format, the room left for windows -
+ * from SYS_DISPLAY_INFO and the window manager, and how to get another
+ * size: change the virtual machine's display, then restart.
+ *
+ * THE BRIGHTNESS can be changed, in software: there is no backlight
+ * driver either, so the desktop lays black of some transparency over its
+ * whole picture (desktop/quick.c, which has the same slider in the
+ * panel's power pop-over). The setting is display.brightness in the
+ * "desktop" domain, 20-100 per cent; the desktop re-reads its settings
+ * every 2 seconds. While the slider is dragged the value is saved now and
+ * then (at most every SAVE_EVERY_MS), so the screen follows the hand;
+ * letting go saves the final value.
  */
 #include "settingsapp.h"
+
+enum { ID_BRIGHTNESS = 1 };
+
+#define BRIGHT_MIN     20               /* per cent: never black            */
+#define BRIGHT_MAX     100
+#define BRIGHT_STEP    5                /* Left / Right                     */
+#define SAVE_EVERY_MS  250
+
+static uint64_t last_save_ms;
 
 static struct display_info info;
 static bool have_info;
@@ -49,6 +67,104 @@ static void aspect_text(uint32_t w, uint32_t h, char *out, size_t size)
         snprintf(out, size, "%u:%u", a, b);
 }
 
+/* ------------------------------------------------------- brightness -- */
+
+static int brightness(void)
+{
+    return (int)settings_get_int_in(app.desktop, "display", "brightness", BRIGHT_MAX, BRIGHT_MIN,
+                                    BRIGHT_MAX);
+}
+
+/* Change it (clamped); saved now if `save`, else at most every
+ * SAVE_EVERY_MS. */
+static void set_brightness(int percent, bool save)
+{
+    if (app.desktop == NULL)
+        return;
+    if (percent < BRIGHT_MIN)
+        percent = BRIGHT_MIN;
+    if (percent > BRIGHT_MAX)
+        percent = BRIGHT_MAX;
+    bool changed = percent != brightness();
+    if (changed)
+        settings_set_int(app.desktop, "display", "brightness", percent);
+    uint64_t now = uptime_ms();
+    if (settings_dirty(app.desktop) && (save || now - last_save_ms >= SAVE_EVERY_MS)) {
+        last_save_ms = now;
+        app_save_desktop();
+    }
+}
+
+/* A small sun: rays around a disc (bigger rays for "bright"). */
+static void draw_sun(struct gfx_surface *s, float cx, float cy, float size, uint32_t color)
+{
+    gfx_fill_circle(s, cx, cy, size * 0.42f, color);
+    for (int i = 0; i < 8; i++) {
+        float a = (float)i * 0.7853982f;
+        gfx_draw_line_smooth(s, cx + size * 0.68f * gfx_cos(a), cy + size * 0.68f * gfx_sin(a),
+                             cx + size * 0.95f * gfx_cos(a), cy + size * 0.95f * gfx_sin(a),
+                             1.3f, color);
+    }
+}
+
+/* The card with the slider; returns the y below the note under it. */
+static int32_t draw_brightness(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
+{
+    y = draw_heading(s, x, y, w, "Brightness");
+    struct gfx_rect card = gfx_rect_make(x, y, w, 56);
+    draw_card(s, card);
+    int percent = brightness();
+    float cy = (float)card.y + (float)card.h / 2.0f;
+    draw_sun(s, (float)x + 24.0f, cy, 5.5f, COLOR_TEXT_3);
+    int32_t value_w = 52;
+    int32_t right = x + w - 14 - value_w - 30;
+    draw_sun(s, (float)right + 16.0f, cy, 8.0f, COLOR_TEXT_2);
+    struct gfx_rect slider = gfx_rect_make(x + 40, card.y + 14, right - 6 - (x + 40), 28);
+    ui_slider(s, slider, ID_BRIGHTNESS,
+              (uint32_t)(percent - BRIGHT_MIN) * 1000 / (BRIGHT_MAX - BRIGHT_MIN),
+              app.desktop != NULL);
+    char text[16];
+    snprintf(text, sizeof text, "%d %%", percent);
+    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(x + w - 14 - value_w, card.y, value_w, card.h),
+                     text, GFX_ALIGN_RIGHT, COLOR_TEXT);
+    y += card.h + 10;
+    y = draw_note(s, x, y, w,
+                  wm_standalone()
+                      ? "Done in software by the desktop, which is not running now: the "
+                        "setting is kept for when it is."
+                      : "Done in software: LearnOS has no backlight driver, so the desktop "
+                        "darkens its picture. 20 % is the least, so the screen never goes "
+                        "black. The power menu on the panel has the same slider.");
+    return y + 20;
+}
+
+static void slide(int id, uint32_t permille, bool done)
+{
+    if (id != ID_BRIGHTNESS)
+        return;
+    int percent = BRIGHT_MIN + (int)((permille * (BRIGHT_MAX - BRIGHT_MIN) + 500) / 1000);
+    set_brightness(percent, done);
+}
+
+/* Left / Right (Home / End) on the focused slider: 5 % at a time. */
+static bool key(const struct input_event *e)
+{
+    if (!control_focused(ID_BRIGHTNESS, 0) || app.desktop == NULL)
+        return false;
+    int percent = brightness();
+    switch (e->key) {
+    case KEY_LEFT:  percent -= BRIGHT_STEP; break;
+    case KEY_RIGHT: percent += BRIGHT_STEP; break;
+    case KEY_HOME:  percent = BRIGHT_MIN; break;
+    case KEY_END:   percent = BRIGHT_MAX; break;
+    default:        return false;
+    }
+    set_brightness(percent, true);
+    return true;
+}
+
+/* ------------------------------------------------------------ the page -- */
+
 static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
 {
     int32_t x = area.x, w = area.w, y = area.y;
@@ -73,6 +189,8 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     gfx_fill_round_rect(s, gfx_rect_make(screen.x + screen.w / 2 - 36, screen.y + screen.h + 13,
                                          72, 5), 2, gfx_rgb(0x20, 0x20, 0x20));
     y += card.h + 20;
+
+    y = draw_brightness(s, x, y, w);
 
     y = draw_heading(s, x, y, w, "This screen");
     char aspect[32], format[64], work[64], pixels[48];
@@ -117,10 +235,12 @@ static void activate(int id, int value)
 
 const struct page page_display = {
     .name = "Display",
-    .keywords = "Resolution|Screen size|Aspect ratio|Colours|Monitor",
+    .keywords = "Brightness|Resolution|Screen size|Aspect ratio|Colours|Monitor",
     .icon = ICON_DISPLAY,
     .group_end = true,
     .enter = enter,
     .draw = draw,
     .activate = activate,
+    .key = key,
+    .slide = slide,
 };

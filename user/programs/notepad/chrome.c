@@ -8,6 +8,11 @@
  * Save as", "button 1 was pressed" - that main.c acts on. They never
  * change the document themselves.
  *
+ * All of it is drawn in the desktop's dark, flat look with the shared
+ * library look/look.h: a dark menu bar whose menus drop down as rounded
+ * flyouts, a dark status bar, and dialogs as rounded dark boxes with the
+ * default button in the accent colour.
+ *
  * Dialogs are drawn INSIDE the window, over the dimmed editor, and are
  * modal: while one is open, all input goes to it. That works the same on
  * the desktop and full screen from the console, where there is no window
@@ -17,9 +22,9 @@
 
 /* ---------------------------------------------------------------- menus -- */
 
-#define MENU_ROW        22
-#define MENU_SEPARATOR  7
-#define MENU_PAD        3
+#define MENU_ROW        LOOK_MENU_ROW
+#define MENU_SEPARATOR  LOOK_MENU_SEPARATOR
+#define MENU_PAD        LOOK_MENU_PAD
 
 struct menu_item {
     const char  *label;                 /* NULL: a separator line          */
@@ -106,10 +111,10 @@ bool command_enabled(enum command c)
 
 struct gfx_rect menu_title_rect(int menu)
 {
-    int32_t x = 4;
+    int32_t x = 6;
     for (int i = 0; i < menu; i++)
-        x += gfx_text_width(fonts.ui, menus[i].title) + 18;
-    return gfx_rect_make(x, 2, gfx_text_width(fonts.ui, menus[menu].title) + 18, MENU_BAR_H - 4);
+        x += gfx_text_width(fonts.ui, menus[i].title) + 24;
+    return gfx_rect_make(x, 4, gfx_text_width(fonts.ui, menus[menu].title) + 24, MENU_BAR_H - 8);
 }
 
 int menu_title_at(int32_t x, int32_t y)
@@ -135,23 +140,22 @@ struct gfx_rect menu_popup_rect(int menu)
         if (a > label_w) label_w = a;
         if (b > shortcut_w) shortcut_w = b;
     }
-    int32_t w = 34 + label_w + 36 + shortcut_w + 16;
-    if (w < 180)
-        w = 180;
+    int32_t w = LOOK_MENU_INDENT + label_w + 48 + shortcut_w + 14;
+    if (w < 200)
+        w = 200;
     struct gfx_rect title = menu_title_rect(menu);
     int32_t x = title.x;
     /* Keep it inside the window. */
-    if (x + w > app.view.width)
-        x = app.view.width - w;
+    if (x + w > app.view.width - 4)
+        x = app.view.width - 4 - w;
     if (x < 0)
         x = 0;
-    return gfx_rect_make(x, MENU_BAR_H - 1, w, h);
+    return gfx_rect_make(x, MENU_BAR_H + 2, w, h);
 }
 
 struct gfx_rect menu_extent(int menu)
 {
-    struct gfx_rect r = menu_popup_rect(menu);
-    return gfx_rect_make(r.x - 12, r.y - 12, r.w + 24, r.h + 26);
+    return look_flyout_extent(menu_popup_rect(menu));
 }
 
 static int32_t item_y(int menu, int index)
@@ -299,17 +303,11 @@ void menu_bar_paint(struct gfx_surface *s)
     struct gfx_rect bar = app.view.menu_bar;
     if (gfx_rect_empty(gfx_rect_intersect(bar, s->clip)))
         return;
-    gfx_fill_gradient(s, bar, gfx_rgb(0xFD, 0xFE, 0xFF), gfx_rgb(0xE6, 0xEC, 0xF4), GFX_VERTICAL);
-    gfx_draw_hline(s, 0, bar.y + bar.h - 1, bar.w, gfx_rgb(0xB6, 0xBC, 0xCC));
+    look_menu_bar(s, bar);
     for (int i = 0; i < MENU_COUNT; i++) {
-        struct gfx_rect r = menu_title_rect(i);
-        if (app.menu_open == i) {
-            fill_round_gradient(s, r, 2, gfx_rgb(0xE5, 0xF4, 0xFC), gfx_rgb(0xC4, 0xE5, 0xF6));
-            gfx_draw_round_rect(s, r, 2, 1, gfx_rgb(0x56, 0x8D, 0xB6));
-        } else if (app.menu_bar_hover == i && app.dialog.kind == DIALOG_NONE) {
-            draw_hover(s, r);
-        }
-        gfx_draw_text_in(s, fonts.ui, r, menus[i].title, GFX_ALIGN_CENTER, COLOR_TEXT);
+        unsigned flags = app.menu_open == i ? LOOK_ON
+                       : app.menu_bar_hover == i && app.dialog.kind == DIALOG_NONE ? LOOK_HOT : 0;
+        look_menu_title(s, menu_title_rect(i), menus[i].title, flags);
     }
     /* Full screen there is no title bar: say what is being edited here. */
     if (wm_standalone()) {
@@ -317,8 +315,8 @@ void menu_bar_paint(struct gfx_surface *s)
         snprintf(title, sizeof title, "%s%s - Notepad", doc_modified(&app.doc) ? "*" : "",
                  app.doc.path[0] ? app.doc.path : "Untitled");
         int32_t x = menu_title_rect(MENU_COUNT - 1).x + menu_title_rect(MENU_COUNT - 1).w + 24;
-        gfx_draw_text_in(s, fonts.ui, gfx_rect_make(x, bar.y, bar.w - x - 10, bar.h - 1), title,
-                         GFX_ALIGN_RIGHT, COLOR_TEXT_GREY);
+        gfx_draw_text_in(s, fonts.ui, gfx_rect_make(x, bar.y, bar.w - x - 12, bar.h - 1), title,
+                         GFX_ALIGN_RIGHT, LOOK_TEXT_3);
     }
 }
 
@@ -328,32 +326,17 @@ void menu_popup_paint(struct gfx_surface *s)
     if (menu < 0 || gfx_rect_empty(gfx_rect_intersect(menu_extent(menu), s->clip)))
         return;
     struct gfx_rect r = menu_popup_rect(menu);
-    struct gfx_rect shadow = r;
-    shadow.y += 2;
-    gfx_draw_shadow(s, shadow, 0, 8, gfx_rgba(0, 0, 0, 0x60));
-    gfx_fill_rect(s, r, gfx_rgb(0xF0, 0xF0, 0xF0));
-    gfx_draw_rect(s, r, 1, gfx_rgb(0x97, 0x97, 0x97));
-    /* The classic icon column on the left, set off by a line. */
-    gfx_draw_vline(s, r.x + 28, r.y + 2, r.h - 4, gfx_rgb(0xE2, 0xE3, 0xE3));
-    gfx_draw_vline(s, r.x + 29, r.y + 2, r.h - 4, gfx_rgb(0xFF, 0xFF, 0xFF));
+    look_menu(s, r);
     for (int i = 0; i < menus[menu].count; i++) {
         const struct menu_item *it = &menus[menu].items[i];
         int32_t y = item_y(menu, i);
         if (it->label == NULL) {
-            gfx_draw_hline(s, r.x + 30, y + 3, r.w - 33, gfx_rgb(0xE0, 0xE0, 0xE0));
-            gfx_draw_hline(s, r.x + 30, y + 4, r.w - 33, gfx_rgb(0xFF, 0xFF, 0xFF));
+            look_menu_separator(s, r.x, y, r.w);
             continue;
         }
         bool enabled = command_enabled(it->command);
-        struct gfx_rect row = gfx_rect_make(r.x + MENU_PAD, y, r.w - 2 * MENU_PAD, MENU_ROW);
-        if (i == app.menu_hover && enabled)
-            draw_hover(s, row);
-        uint32_t color = enabled ? COLOR_TEXT : COLOR_DISABLED;
-        gfx_draw_text_in(s, fonts.ui, gfx_rect_make(r.x + 34, y, r.w - 44, MENU_ROW), it->label,
-                         GFX_ALIGN_LEFT, color);
-        gfx_draw_text_in(s, fonts.ui, gfx_rect_make(r.x + 34, y, r.w - 34 - 14, MENU_ROW),
-                         it->shortcut, GFX_ALIGN_RIGHT,
-                         enabled ? COLOR_TEXT_GREY : COLOR_DISABLED);
+        unsigned flags = !enabled ? LOOK_OFF : i == app.menu_hover ? LOOK_HOT : 0;
+        look_menu_item(s, gfx_rect_make(r.x, y, r.w, MENU_ROW), it->label, it->shortcut, flags);
     }
 }
 
@@ -379,8 +362,8 @@ void status_paint(struct gfx_surface *s)
     if (gfx_rect_empty(gfx_rect_intersect(bar, s->clip)))
         return;
     const struct document *doc = &app.doc;
-    gfx_fill_rect(s, bar, COLOR_WINDOW);
-    gfx_draw_hline(s, bar.x, bar.y, bar.w, gfx_rgb(0xD7, 0xD7, 0xD7));
+    gfx_fill_rect(s, bar, LOOK_TOOLBAR);
+    gfx_draw_hline(s, bar.x, bar.y, bar.w, gfx_rgba(0x00, 0x00, 0x00, 0x60));
 
     /* Right to left: position, size, line endings, encoding. */
     char position[64], size[48], bytes[32];
@@ -407,31 +390,44 @@ void status_paint(struct gfx_surface *s)
         if (right - w < bar.w / 3)
             break;                          /* a narrow window: drop the rest */
         gfx_draw_text_in(s, fonts.ui, gfx_rect_make(right - w + 10, bar.y + 1, w - 20, bar.h - 1),
-                         parts[i], GFX_ALIGN_LEFT, COLOR_TEXT);
-        gfx_draw_vline(s, right - w, bar.y + 4, bar.h - 8, gfx_rgb(0xC8, 0xC8, 0xC8));
+                         parts[i], GFX_ALIGN_LEFT, LOOK_TEXT_2);
+        look_separator_v(s, right - w, bar.y + 6, bar.h - 12);
         right -= w;
     }
 
     /* Left: a passing message, else the document's state. */
     const char *left = app.status;
-    uint32_t color = app.status_is_error ? COLOR_ERROR : COLOR_TEXT;
+    uint32_t color = app.status_is_error ? COLOR_ERROR : LOOK_TEXT;
     if (left[0] == '\0') {
-        color = COLOR_TEXT_GREY;
+        color = LOOK_TEXT_3;
         left = doc->read_only ? "Read-only" : doc_modified(doc) ? "Modified" : "";
     }
-    gfx_draw_text_in(s, fonts.ui, gfx_rect_make(bar.x + 8, bar.y + 1, right - bar.x - 16, bar.h - 1),
+    gfx_draw_text_in(s, fonts.ui,
+                     gfx_rect_make(bar.x + 12, bar.y + 1, right - bar.x - 16, bar.h - 1),
                      left, GFX_ALIGN_LEFT, color);
 }
 
 /* -------------------------------------------------------------- dialogs -- */
 
-#define DIALOG_CAPTION 28
-#define DIALOG_PAD     16
-#define DIALOG_FOOTER  46
-#define BUTTON_W       88
-#define BUTTON_H       26
+/*
+ *   +----------------------------------------------+
+ *   |  (icon)  Title                               |   DIALOG_TOP above the title
+ *   |          The message, wrapped...             |
+ *   |                                              |
+ *   |                       [ Cancel ] [   Save  ] |   DIALOG_FOOTER: the buttons
+ *   +----------------------------------------------+
+ *
+ * A prompt has no icon: its title, a line of text, the field and room
+ * for an error under it.
+ */
+#define DIALOG_PAD     22
+#define DIALOG_TOP     20
+#define DIALOG_FOOTER  70
+#define BUTTON_W       96
+#define BUTTON_H       LOOK_BUTTON_H
 #define BUTTON_GAP     8
-#define ICON_SIZE      32
+#define ICON_SIZE      40
+#define SHADOW         24               /* how far the box's shadow reaches */
 
 static void dialog_open_common(int purpose, const char *title, const char *text)
 {
@@ -485,28 +481,42 @@ void dialog_close(void)
     view_damage_all(&app.view);
 }
 
+static const struct gfx_font *title_font(void)
+{
+    return look_font(LOOK_FONT_MEDIUM);
+}
+
+/* Where the title and the text start: right of the icon, if there is one. */
+static int32_t text_x(const struct dialog *d)
+{
+    return d->rect.x + DIALOG_PAD + (d->kind == DIALOG_MESSAGE ? ICON_SIZE + 16 : 0);
+}
+
 static int32_t message_text_width(const struct dialog *d)
 {
-    return d->rect.w - 3 * DIALOG_PAD - ICON_SIZE;
+    return d->rect.x + d->rect.w - DIALOG_PAD - text_x(d);
 }
 
 void dialog_layout(void)
 {
     struct dialog *d = &app.dialog;
-    int32_t w = 460;
+    int32_t w = 480;
     if (w > app.view.width - 16)
         w = app.view.width - 16;
     d->rect.w = w;
+    d->rect.x = (app.view.width - d->rect.w) / 2;
+    int32_t title_h = title_font()->line_height;
     int32_t body;
     if (d->kind == DIALOG_PROMPT) {
-        /* Label, field, then room for an error of up to two lines. */
-        body = DIALOG_PAD + 20 + 26 + 6 + 2 * fonts.ui->line_height + 8;
+        /* Title, label, field, then room for an error of up to two lines. */
+        body = DIALOG_TOP + title_h + 12 + 20 + 6 + BUTTON_H + 6 + 2 * fonts.ui->line_height;
     } else {
         int32_t text_h = gfx_text_wrapped_height(fonts.ui, d->text, message_text_width(d));
-        body = 2 * DIALOG_PAD + (text_h > ICON_SIZE ? text_h : ICON_SIZE);
+        body = DIALOG_TOP + title_h + 8 + text_h;
+        if (body < DIALOG_TOP + ICON_SIZE)
+            body = DIALOG_TOP + ICON_SIZE;
     }
-    d->rect.h = DIALOG_CAPTION + body + DIALOG_FOOTER;
-    d->rect.x = (app.view.width - d->rect.w) / 2;
+    d->rect.h = body + DIALOG_FOOTER;
     d->rect.y = (app.view.height - d->rect.h) / 2;
     if (d->rect.y < 4)
         d->rect.y = 4;
@@ -517,40 +527,20 @@ static struct gfx_rect button_rect(int i)
     const struct dialog *d = &app.dialog;
     int32_t total = d->button_count * BUTTON_W + (d->button_count - 1) * BUTTON_GAP;
     int32_t x = d->rect.x + d->rect.w - DIALOG_PAD - total + i * (BUTTON_W + BUTTON_GAP);
-    int32_t y = d->rect.y + d->rect.h - DIALOG_FOOTER + (DIALOG_FOOTER - BUTTON_H) / 2;
+    int32_t y = d->rect.y + d->rect.h - DIALOG_PAD - BUTTON_H;
     return gfx_rect_make(x, y, BUTTON_W, BUTTON_H);
 }
 
 static struct gfx_rect field_rect(void)
 {
     const struct dialog *d = &app.dialog;
-    return gfx_rect_make(d->rect.x + DIALOG_PAD, d->rect.y + DIALOG_CAPTION + DIALOG_PAD + 20,
-                         d->rect.w - 2 * DIALOG_PAD, 26);
+    int32_t y = d->rect.y + DIALOG_TOP + title_font()->line_height + 12 + 20 + 6;
+    return gfx_rect_make(d->rect.x + DIALOG_PAD, y, d->rect.w - 2 * DIALOG_PAD, BUTTON_H);
 }
 
 static void damage_dialog(void)
 {
-    view_damage(&app.view, gfx_rect_inset(app.dialog.rect, 16));
-}
-
-/* A round coloured badge with a symbol: what kind of message this is. */
-static void paint_icon(struct gfx_surface *s, int32_t x, int32_t y, enum dialog_icon icon)
-{
-    uint32_t color;
-    const char *symbol;
-    switch (icon) {
-    case ICON_WARNING:  color = gfx_rgb(0xE8, 0xA3, 0x17); symbol = "!"; break;
-    case ICON_ERROR:    color = gfx_rgb(0xD9, 0x34, 0x2B); symbol = "\xC3\x97"; break;   /* × */
-    case ICON_QUESTION: color = gfx_rgb(0x2E, 0x7B, 0xD6); symbol = "?"; break;
-    default:            color = gfx_rgb(0x2E, 0x7B, 0xD6); symbol = "i"; break;
-    }
-    float c = ICON_SIZE / 2.0f;
-    gfx_fill_circle(s, (float)x + c, (float)y + c + 1.0f, c, gfx_rgba(0, 0, 0, 0x30));
-    gfx_fill_circle(s, (float)x + c, (float)y + c, c - 0.5f, color);
-    gfx_draw_circle(s, (float)x + c, (float)y + c, c - 2.0f, 1.0f, gfx_rgba(255, 255, 255, 0x60));
-    gfx_draw_text_in(s, gfx_font_get(GFX_FONT_SANS_BOLD, 20),
-                     gfx_rect_make(x, y, ICON_SIZE, ICON_SIZE), symbol, GFX_ALIGN_CENTER,
-                     gfx_rgb(0xFF, 0xFF, 0xFF));
+    view_damage(&app.view, gfx_rect_inset(app.dialog.rect, SHADOW));
 }
 
 void dialog_paint(struct gfx_surface *s)
@@ -559,57 +549,45 @@ void dialog_paint(struct gfx_surface *s)
     if (d->kind == DIALOG_NONE)
         return;
     /* The editor behind is dimmed (painted under us, this frame). */
-    gfx_fill_rect(s, gfx_rect_make(0, 0, app.view.width, app.view.height),
-                  gfx_rgba(0x10, 0x18, 0x28, 0x50));
+    look_dim(s, gfx_rect_make(0, 0, app.view.width, app.view.height));
     struct gfx_rect r = d->rect;
-    if (gfx_rect_empty(gfx_rect_intersect(gfx_rect_inset(r, 16), s->clip)))
+    if (gfx_rect_empty(gfx_rect_intersect(gfx_rect_inset(r, SHADOW), s->clip)))
         return;
-    gfx_draw_shadow(s, r, 5, 12, gfx_rgba(0, 0, 0, 0x80));
-    gfx_fill_round_rect(s, r, 5, COLOR_PAPER);
+    look_dialog(s, r, NULL);
 
-    /* Caption. */
-    struct gfx_rect caption = gfx_rect_make(r.x, r.y, r.w, DIALOG_CAPTION);
-    struct gfx_rect saved = s->clip;
-    gfx_set_clip(s, gfx_rect_intersect(saved, caption));
-    fill_round_gradient(s, gfx_rect_make(r.x, r.y, r.w, DIALOG_CAPTION + 8), 5,
-                        gfx_rgb(0xE9, 0xF1, 0xFB), gfx_rgb(0xC6, 0xD8, 0xEE));
-    s->clip = saved;
-    gfx_draw_hline(s, r.x, r.y + DIALOG_CAPTION, r.w, gfx_rgb(0xA9, 0xBD, 0xD6));
-    gfx_draw_text_in(s, fonts.ui_bold, gfx_rect_make(r.x + 12, r.y, r.w - 24, DIALOG_CAPTION),
-                     d->title, GFX_ALIGN_LEFT, COLOR_TEXT);
-
-    /* Footer with the buttons. */
-    struct gfx_rect footer = gfx_rect_make(r.x + 1, r.y + r.h - DIALOG_FOOTER, r.w - 2,
-                                           DIALOG_FOOTER - 1);
-    gfx_set_clip(s, gfx_rect_intersect(saved, footer));
-    gfx_fill_round_rect(s, gfx_rect_make(footer.x, footer.y - 10, footer.w, footer.h + 10), 4,
-                        COLOR_WINDOW);
-    s->clip = saved;
-    gfx_draw_hline(s, footer.x, footer.y, footer.w, gfx_rgb(0xDF, 0xDF, 0xDF));
-    for (int i = 0; i < d->button_count; i++)
-        draw_button(s, button_rect(i), d->buttons[i], d->hover == i,
-                    d->pressed == i && d->hover == i, i == d->focus);
-    gfx_draw_round_rect(s, r, 5, 1, gfx_rgb(0x6B, 0x83, 0xA3));
-
-    /* Body. */
-    int32_t top = r.y + DIALOG_CAPTION + DIALOG_PAD;
+    /* The title, and under it the text (a prompt: what to type). */
+    int32_t x = text_x(d), y = r.y + DIALOG_TOP;
+    const struct gfx_font *tf = title_font();
+    gfx_draw_text_fit(s, tf, x, y, d->title, r.x + r.w - DIALOG_PAD - x, LOOK_TEXT);
+    y += tf->line_height;
     if (d->kind == DIALOG_PROMPT) {
-        gfx_draw_text_in(s, fonts.ui, gfx_rect_make(r.x + DIALOG_PAD, top, r.w - 2 * DIALOG_PAD, 18),
-                         d->text, GFX_ALIGN_LEFT, COLOR_TEXT);
+        gfx_draw_text_in(s, fonts.ui, gfx_rect_make(x, y + 12, r.w - 2 * DIALOG_PAD, 20),
+                         d->text, GFX_ALIGN_LEFT, LOOK_TEXT_2);
         struct gfx_rect field = field_rect();
         field_draw(s, field, &d->field, true);
         if (d->error[0] != '\0')
             gfx_draw_text_wrapped(s, fonts.ui,
-                                  gfx_rect_make(field.x, field.y + field.h + 6, field.w,
+                                  gfx_rect_make(field.x + 2, field.y + field.h + 6, field.w - 4,
                                                 2 * fonts.ui->line_height),
                                   d->error, GFX_ALIGN_LEFT, COLOR_ERROR);
     } else {
-        paint_icon(s, r.x + DIALOG_PAD, top, d->icon);
-        int32_t x = r.x + 2 * DIALOG_PAD + ICON_SIZE;
+        static const enum look_badge badges[] = {
+            [ICON_INFO] = LOOK_BADGE_INFO, [ICON_WARNING] = LOOK_BADGE_WARNING,
+            [ICON_ERROR] = LOOK_BADGE_ERROR, [ICON_QUESTION] = LOOK_BADGE_QUESTION,
+        };
+        look_badge(s, r.x + DIALOG_PAD, r.y + DIALOG_TOP, ICON_SIZE, badges[d->icon]);
         int32_t text_h = gfx_text_wrapped_height(fonts.ui, d->text, message_text_width(d));
-        int32_t y = text_h < ICON_SIZE ? top + (ICON_SIZE - text_h) / 2 : top;
-        gfx_draw_text_wrapped(s, fonts.ui, gfx_rect_make(x, y, message_text_width(d), text_h + 4),
-                              d->text, GFX_ALIGN_LEFT, COLOR_TEXT);
+        gfx_draw_text_wrapped(s, fonts.ui, gfx_rect_make(x, y + 8, message_text_width(d),
+                                                         text_h + 4),
+                              d->text, GFX_ALIGN_LEFT, LOOK_TEXT_2);
+    }
+
+    /* The buttons; the one Enter presses is the accent-coloured one. */
+    for (int i = 0; i < d->button_count; i++) {
+        unsigned flags = (d->hover == i ? LOOK_HOT : 0) |
+                         (d->pressed == i && d->hover == i ? LOOK_DOWN : 0);
+        look_button(s, button_rect(i), d->buttons[i],
+                    i == d->focus ? LOOK_BUTTON_PRIMARY : LOOK_BUTTON_NORMAL, flags);
     }
 }
 

@@ -9,6 +9,12 @@
  * glass. All of it is drawn from shapes - no picture files - so nothing
  * can fail to load and everything is sharp at any size.
  *
+ * The palette, cards, buttons, switches and sliders are drawn by the
+ * shared library look/look.h, which the other apps (Notepad, Calculator,
+ * Task Manager) use too: Settings was its model, so they all match.
+ * What is only Settings' own - the control list, segmented controls,
+ * text fields with secret dots, the icons - stays here.
+ *
  * Each control function both DRAWS the control and ADDS it to the
  * control list (settingsapp.h explains why): drawing and hit-testing can
  * never disagree about where a control is.
@@ -76,8 +82,7 @@ void control_focus(int id, int value)
 
 void draw_focus_ring(struct gfx_surface *s, struct gfx_rect r, int32_t radius)
 {
-    gfx_draw_round_rect(s, gfx_rect_inset(r, 3), radius + 3, 2,
-                        gfx_rgba(0x2D, 0x7D, 0xD2, 0xD0));
+    look_focus_ring(s, r, radius);
 }
 
 /* The keyboard focus is shown for buttons and choices only after Tab
@@ -91,13 +96,12 @@ static bool show_focus(int id, int value)
 
 void draw_card(struct gfx_surface *s, struct gfx_rect r)
 {
-    gfx_fill_round_rect(s, r, 8, COLOR_CARD);
-    gfx_draw_round_rect(s, r, 8, 1, COLOR_CARD_BORDER);
+    look_card(s, r);
 }
 
 void draw_separator(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
 {
-    gfx_draw_hline(s, x, y, w, COLOR_SEPARATOR);
+    look_separator(s, x, y, w);
 }
 
 int32_t draw_heading(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, const char *text)
@@ -141,21 +145,30 @@ void draw_row(struct gfx_surface *s, struct gfx_rect r, const char *label, const
 
 /* ----------------------------------------------------------- controls -- */
 
+/* The state flags of the shared look (look/look.h) for control (id, value). */
+static unsigned look_flags(int id, int value, bool enabled)
+{
+    if (!enabled)
+        return LOOK_OFF;
+    return (control_hovered(id, value) ? LOOK_HOT : 0) |
+           (control_pressed(id, value) ? LOOK_DOWN : 0) |
+           (show_focus(id, value) ? LOOK_FOCUS : 0);
+}
+
 void ui_switch(struct gfx_surface *s, int32_t right, int32_t cy, int id, bool on, bool enabled)
 {
-    struct gfx_rect r = gfx_rect_make(right - 40, cy - 11, 40, 22);
-    uint32_t track = on ? COLOR_ACCENT : gfx_rgba(0x78, 0x78, 0x78, 0x80);
-    if (!enabled)
-        track = gfx_with_alpha(track, 0x60);
-    else if (control_hovered(id, 0) && on)
-        track = COLOR_ACCENT_HOVER;
-    gfx_fill_round_rect(s, r, 11, track);
-    float knob_x = on ? (float)(r.x + r.w - 11) : (float)(r.x + 11);
-    gfx_fill_circle(s, knob_x, (float)cy, 9.0f,
-                    enabled ? gfx_rgb(0xFF, 0xFF, 0xFF) : gfx_rgb(0xA0, 0xA0, 0xA0));
-    if (show_focus(id, 0))
-        draw_focus_ring(s, r, 11);
+    struct gfx_rect r = look_switch(s, right, cy, on, look_flags(id, 0, enabled));
     control_add(r, id, 0, CONTROL_SWITCH, enabled);
+}
+
+void ui_slider(struct gfx_surface *s, struct gfx_rect r, int id, uint32_t permille,
+               bool enabled)
+{
+    unsigned flags = look_flags(id, 0, enabled);
+    if (enabled && controls.press_id == id)
+        flags |= LOOK_DOWN;             /* held, even off the knob */
+    look_slider(s, r, permille, flags);
+    control_add(r, id, 0, CONTROL_SLIDER, enabled);
 }
 
 int32_t segmented_width(const char *const *labels, int count)
@@ -212,33 +225,11 @@ int32_t button_width(const char *label)
 void ui_button(struct gfx_surface *s, struct gfx_rect r, int id, int value, const char *label,
                enum button_style style, bool enabled)
 {
-    bool hover = enabled && control_hovered(id, value);
-    bool pressed = enabled && control_pressed(id, value);
-    uint32_t fill, text = COLOR_TEXT;
-    switch (style) {
-    case BUTTON_PRIMARY:
-        fill = !enabled ? gfx_rgba(0x2D, 0x7D, 0xD2, 0x60)
-             : pressed  ? gfx_rgb(0x25, 0x6C, 0xB8)
-             : hover    ? COLOR_ACCENT_HOVER : COLOR_ACCENT;
-        break;
-    case BUTTON_DANGER:
-        fill = !enabled ? gfx_rgba(0xC8, 0x3C, 0x3C, 0x50)
-             : pressed  ? gfx_rgb(0xA8, 0x30, 0x30)
-             : hover    ? gfx_rgb(0xD8, 0x48, 0x48) : gfx_rgb(0xC8, 0x3C, 0x3C);
-        break;
-    default:
-        fill = pressed ? gfx_rgba(0xFF, 0xFF, 0xFF, 0x30)
-             : hover   ? gfx_rgba(0xFF, 0xFF, 0xFF, 0x26) : gfx_rgba(0xFF, 0xFF, 0xFF, 0x14);
-        break;
-    }
-    gfx_fill_round_rect(s, r, 7, fill);
-    if (style == BUTTON_NORMAL)
-        gfx_draw_round_rect(s, r, 7, 1, gfx_rgba(0x80, 0x80, 0x80, 0x50));
-    if (!enabled)
-        text = COLOR_DISABLED;
-    gfx_draw_text_in(s, fonts.normal, r, label, GFX_ALIGN_CENTER, text);
-    if (show_focus(id, value))
-        draw_focus_ring(s, r, 7);
+    static const enum look_button_style styles[] = {
+        [BUTTON_NORMAL] = LOOK_BUTTON_NORMAL, [BUTTON_PRIMARY] = LOOK_BUTTON_PRIMARY,
+        [BUTTON_DANGER] = LOOK_BUTTON_DANGER,
+    };
+    look_button(s, r, label, styles[style], look_flags(id, value, enabled));
     control_add(r, id, value, CONTROL_BUTTON, enabled);
 }
 

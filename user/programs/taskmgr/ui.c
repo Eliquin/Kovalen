@@ -2,12 +2,13 @@
  * ui.c - the Task Manager's drawing pieces: fonts, the heat tint, vector
  * icons, buttons and the history graphs.
  *
- * The look follows Windows 11's Task Manager in its light theme: a quiet
- * grey "Mica" background, a lighter page panel with a rounded corner,
- * thin #E5E5E5 separators, the Windows blue as accent, and graphs drawn as
- * a line over a translucent fill on a faint grid. Everything is drawn
- * here from shapes - no picture files - so it scales to any size and
- * nothing can fail to load.
+ * The layout follows Windows 11's Task Manager; the look is the desktop's
+ * dark, flat Pantheon one (look/look.h): a darker rail and top bar, the
+ * page panel one step lighter with a rounded corner, faint separators,
+ * the LearnOS blue as accent, and graphs drawn as a line over a
+ * translucent fill on a faint grid, on a near-black ground. Everything
+ * is drawn here from shapes - no picture files - so it scales to any
+ * size and nothing can fail to load.
  *
  * Coordinates in the icon functions are given for a 16-pixel design and
  * scaled by size / 16, so the same icon works in the 16-pixel navigation
@@ -34,17 +35,16 @@ void ui_init(void)
 
 uint32_t heat_color(uint32_t permille)
 {
-    /* Three stops, as Windows 11 tints busy cells: barely-there cream at
-     * 0%, a clear yellow around 30%, a warm orange at 100%. Between stops
-     * the colour is mixed linearly. */
-    const uint32_t cool = gfx_rgb(0xFF, 0xF7, 0xDB);
-    const uint32_t warm = gfx_rgb(0xFF, 0xE3, 0x8F);
-    const uint32_t hot = gfx_rgb(0xFF, 0xA3, 0x4A);
+    /* Amber laid over the dark row, more opaque the busier the cell: a
+     * trace at a few per cent, clearly warm around 30%, a strong orange at
+     * 100%. Nothing at all for an idle cell, so a quiet list stays calm. */
     if (permille > PERMILLE_MAX)
         permille = PERMILLE_MAX;
-    if (permille <= 300)
-        return gfx_mix(cool, warm, permille * 255 / 300);
-    return gfx_mix(warm, hot, (permille - 300) * 255 / 700);
+    if (permille < 5)
+        return 0;
+    uint32_t alpha = permille <= 300 ? 0x18 + permille * (0x48 - 0x18) / 300
+                                     : 0x48 + (permille - 300) * (0xA0 - 0x48) / 700;
+    return gfx_rgba(0xF0, 0x96, 0x28, alpha);
 }
 
 /* -------------------------------------------------------------- icons -- */
@@ -107,7 +107,7 @@ void icon_close(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint3
 
 void icon_app(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, bool system)
 {
-    /* A small window: coloured frame, white page, a title strip. Programs
+    /* A small window: coloured frame, light page, a title strip. Programs
      * from the boot image (/bin) are blue, others (from a disk) teal. */
     uint32_t top = system ? gfx_rgb(0x2B, 0x88, 0xD8) : gfx_rgb(0x1C, 0xA3, 0x8C);
     uint32_t bottom = system ? gfx_rgb(0x00, 0x5F, 0xB8) : gfx_rgb(0x0E, 0x7A, 0x69);
@@ -115,7 +115,7 @@ void icon_app(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, bool sy
     gfx_fill_round_rect(s, r, 3, bottom);
     gfx_fill_rect(s, gfx_rect_make(r.x + 1, r.y + 1, r.w - 2, r.h / 3), top);
     gfx_fill_rect(s, gfx_rect_make(r.x + 2, r.y + r.h / 3 + 1, r.w - 4, r.h - r.h / 3 - 3),
-                  gfx_rgb(0xFF, 0xFF, 0xFF));
+                  gfx_rgb(0xE8, 0xEC, 0xF0));
 }
 
 void icon_info(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, bool error)
@@ -144,31 +144,6 @@ void icon_chevron(struct gfx_surface *s, int32_t cx, int32_t cy, bool up, uint32
 #undef SY
 #undef LINE
 
-/* ------------------------------------------------------------ buttons -- */
-
-void draw_button(struct gfx_surface *s, struct gfx_rect r, const char *label,
-                 enum button_style style, bool hover, bool enabled)
-{
-    uint32_t text = enabled ? COLOR_TEXT : COLOR_TEXT_DISABLED;
-    switch (style) {
-    case BUTTON_ACCENT:
-        gfx_fill_round_rect(s, r, 4, !enabled ? gfx_rgb(0xBF, 0xBF, 0xBF)
-                                    : hover ? gfx_rgb(0x19, 0x6E, 0xBF) : COLOR_ACCENT);
-        text = gfx_rgb(0xFF, 0xFF, 0xFF);
-        break;
-    case BUTTON_STANDARD:
-        gfx_fill_round_rect(s, r, 4, hover && enabled ? gfx_rgb(0xF6, 0xF6, 0xF6) : COLOR_CARD);
-        gfx_draw_round_rect(s, r, 4, 1, COLOR_STROKE_STRONG);
-        break;
-    case BUTTON_FLAT:
-        if (hover && enabled)
-            gfx_fill_round_rect(s, r, 4, COLOR_HOVER);
-        break;
-    }
-    if (label != NULL)
-        gfx_draw_text_in(s, fonts.normal, r, label, GFX_ALIGN_CENTER, text);
-}
-
 /* -------------------------------------------------------------- panels -- */
 
 void fill_top_left_rounded(struct gfx_surface *s, struct gfx_rect r, int32_t radius,
@@ -194,8 +169,8 @@ void draw_graph(struct gfx_surface *s, struct gfx_rect r, const struct ring *his
 {
     if (r.w < 4 || r.h < 4)
         return;
-    const uint32_t white = gfx_rgb(0xFF, 0xFF, 0xFF);
-    gfx_fill_rect(s, r, white);
+    const uint32_t ground = COLOR_GRAPH;
+    gfx_fill_rect(s, r, ground);
 
     /* Everything inside the 1-pixel border. */
     struct gfx_rect inner = gfx_rect_inset(r, -1);
@@ -211,7 +186,7 @@ void draw_graph(struct gfx_surface *s, struct gfx_rect r, const struct ring *his
     if (grid) {
         /* A 10 x 10 grid; the vertical lines are 6 samples apart and move
          * left one step per sample, so the grid scrolls with the data. */
-        uint32_t line = gfx_mix(white, color, 0x28);
+        uint32_t line = gfx_mix(ground, color, 0x30);
         for (int k = 1; k < 10; k++)
             gfx_draw_hline(s, inner.x, inner.y + inner.h * k / 10, inner.w, line);
         float offset = (float)(phase % 6) * step;
@@ -221,7 +196,7 @@ void draw_graph(struct gfx_surface *s, struct gfx_rect r, const struct ring *his
 
     uint32_t count = history->count;
     if (count >= 1) {
-        uint32_t fill = gfx_with_alpha(color, 0x30);
+        uint32_t fill = gfx_with_alpha(color, 0x48);
         /* Where sample i is drawn: the newest at the right edge. */
         float prev_x = 0.0f, prev_y = 0.0f;
         for (uint32_t i = 0; i < count; i++) {
@@ -249,5 +224,5 @@ void draw_graph(struct gfx_surface *s, struct gfx_rect r, const struct ring *his
     }
 
     s->clip = saved;
-    gfx_draw_rect(s, r, 1, gfx_mix(white, color, grid ? 0xA0 : 0x80));
+    gfx_draw_rect(s, r, 1, gfx_mix(ground, color, grid ? 0x90 : 0x70));
 }

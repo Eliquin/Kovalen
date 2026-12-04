@@ -82,17 +82,22 @@ understand all of it.
   space, and the owner / group / everyone permissions, editable by the
   file's owner),
   **Notepad** (undo, selection, Unix and Windows line endings kept as they
-  were, a save that can't lose the old file), **Calculator** (Windows 11
-  style: memory, history, exact decimal display), **Task Manager**
-  (Windows 11 style: processes with CPU and memory, end task, a live
-  graph per processor), **Terminal** (the shell in a window - as many as
+  were, a save that can't lose the old file), **Calculator** (memory,
+  history, exact decimal display), **Task Manager** (laid out like
+  Windows 11's: processes with CPU and memory, end task, a live graph per
+  processor), **Terminal** (the shell in a window - as many as
   you like, each with its own working directory, history, `su` and
   background jobs; programs started there print into it and read what is
   typed there; scrollback, select and copy, paste), **Settings** (macOS
   System Preferences style: a searchable sidebar; the desktop's layout and
   wallpaper - three pictures come with LearnOS - with live previews; the
-  keyboard layout; your password and the accounts; the date, the screen,
-  the disks and the computer, all live)
+  keyboard layout; your password and the accounts; the date, the screen
+  and its brightness, the disks and the computer, all live). They all
+  share the desktop's dark, flat **Pantheon look**: one small library
+  (`user/look/look.h`) holds the palette and the common controls -
+  buttons, text fields, menu bars and drop-down menus, slim scroll bars,
+  tabs, switches, sliders, dialogs - so every app matches its window
+  frame and the others
 - **Settings** the Linux way, standardised the macOS way: every program
   keeps its settings in a small text file (`/config/notepad.conf`) that
   holds only what you changed, over LearnOS's defaults in
@@ -356,6 +361,7 @@ Read the files in the order the computer runs them:
 | 85 | `src/shell/common.h` (`struct shell_session`), `shell.c` (`shell_terminal_main`) | Many shells at once: everything a shell remembers moved into a session; where `kprintf` goes (`src/lib/kprintf.c`) |
 | 86 | `user/programs/terminal/grid.c`, `main.c` | **The Terminal window:** the same escape codes as the console, scrollback in a ring of lines, selecting across wrapped lines |
 | 87 | `user/programs/settings/settingsapp.h`, `main.c`, `shell.c` | **The Settings app:** immediate-mode controls (one list for drawing, clicks and Tab); doing what a program has no system call for by driving the shell in a hidden terminal, like `expect` |
+| 88 | `user/look/look.h`, `look.c` | **The apps' shared look:** one palette and stateless controls (buttons, fields, menus, slim scroll bars, sliders) that any app can draw - and hit-test with the same arithmetic |
 
 ## Run it in VMware Workstation (Windows)
 

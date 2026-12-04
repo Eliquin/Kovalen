@@ -20,8 +20,8 @@
  *
  * The mouse places the caret, drags a selection (the view scrolls when
  * dragging past an edge), double-click selects a word and triple-click a
- * line; the wheel scrolls (with Shift: sideways); the scrollbars work as
- * in Windows - arrows and the track repeat while held.
+ * line; the wheel scrolls (with Shift: sideways); the slim scrollbars'
+ * thumbs drag, and a click on the track pages (repeating while held).
  *
  * THIS FILE is the program around the editing core: it turns input into
  * document commands, runs the File actions and the dialogs they need,
@@ -63,12 +63,12 @@ enum drag {
     DRAG_NONE,
     DRAG_TEXT,              /* selecting text                                 */
     DRAG_THUMB,             /* moving a scrollbar's thumb                     */
-    DRAG_REPEAT,            /* holding a scrollbar arrow or track             */
+    DRAG_REPEAT,            /* holding a scrollbar's track                    */
 };
 static struct {
     enum drag        drag;
-    struct scrollbar *bar;          /* DRAG_THUMB / DRAG_REPEAT              */
-    enum scroll_part part;          /* DRAG_REPEAT: what repeats             */
+    struct look_scrollbar *bar;     /* DRAG_THUMB / DRAG_REPEAT              */
+    enum look_scroll_part part;     /* DRAG_REPEAT: what repeats             */
     int32_t          grab;          /* DRAG_THUMB: pointer - thumb start     */
     uint64_t         next_repeat;   /* DRAG_REPEAT: when, in uptime ms       */
     uint64_t         next_scroll;   /* DRAG_TEXT past an edge: when to scroll */
@@ -896,15 +896,14 @@ static void on_key(const struct input_event *e)
 
 /* -------------------------------------------------------------- mouse -- */
 
-/* Scroll a scrollbar by one step of `part`. */
-static void scroll_step(struct scrollbar *bar, enum scroll_part part)
+/* Scroll a scrollbar by a page, before or after its thumb. */
+static void scroll_step(struct look_scrollbar *bar, enum look_scroll_part part)
 {
     struct view *v = &app.view;
     int64_t top = (int64_t)v->top_line, x = v->scroll_x;
-    int64_t small = bar->vertical ? 1 : 3 * fonts.cell;
     int64_t page = bar->vertical ? (v->rows > 1 ? v->rows - 1 : 1) : v->text.w - 2 * fonts.cell;
-    int64_t by = part == SCROLL_BACK ? -small : part == SCROLL_FORWARD ? small
-               : part == SCROLL_PAGE_BACK ? -page : part == SCROLL_PAGE_FORWARD ? page : 0;
+    int64_t by = part == LOOK_SCROLL_PAGE_BACK ? -page
+               : part == LOOK_SCROLL_PAGE_FORWARD ? page : 0;
     if (bar->vertical)
         top += by;
     else
@@ -935,7 +934,7 @@ static void drag_select(size_t pos)
         select_range(mouse.unit_from, b > mouse.unit_to ? b : mouse.unit_to);
 }
 
-static void set_hot(struct scrollbar *bar, enum scroll_part part, bool pressed)
+static void set_hot(struct look_scrollbar *bar, enum look_scroll_part part, bool pressed)
 {
     if (bar->hot != part || bar->pressed != pressed) {
         bar->hot = part;
@@ -972,8 +971,8 @@ static void on_pointer(const struct input_event *e)
         view_damage(v, v->menu_bar);
     }
     if (mouse.drag == DRAG_NONE) {
-        set_hot(&v->vbar, scrollbar_hit(&v->vbar, e->x, e->y), false);
-        set_hot(&v->hbar, scrollbar_hit(&v->hbar, e->x, e->y), false);
+        set_hot(&v->vbar, look_scrollbar_hit(&v->vbar, e->x, e->y), false);
+        set_hot(&v->hbar, look_scrollbar_hit(&v->hbar, e->x, e->y), false);
     }
 
     /* The wheel. */
@@ -994,14 +993,14 @@ static void on_pointer(const struct input_event *e)
             menu_open(title, false);
             return;
         }
-        struct scrollbar *bars[2] = { &v->vbar, &v->hbar };
+        struct look_scrollbar *bars[2] = { &v->vbar, &v->hbar };
         for (int i = 0; i < 2; i++) {
-            enum scroll_part part = scrollbar_hit(bars[i], e->x, e->y);
-            if (part == SCROLL_NONE)
+            enum look_scroll_part part = look_scrollbar_hit(bars[i], e->x, e->y);
+            if (part == LOOK_SCROLL_NONE)
                 continue;
             mouse.bar = bars[i];
-            if (part == SCROLL_THUMB) {
-                struct gfx_rect thumb = scrollbar_thumb(bars[i]);
+            if (part == LOOK_SCROLL_THUMB) {
+                struct gfx_rect thumb = look_scrollbar_thumb(bars[i]);
                 mouse.drag = DRAG_THUMB;
                 mouse.grab = bars[i]->vertical ? e->y - thumb.y : e->x - thumb.x;
             } else {
@@ -1046,7 +1045,7 @@ static void on_pointer(const struct input_event *e)
 
     if (released) {
         if (mouse.bar != NULL)
-            set_hot(mouse.bar, scrollbar_hit(mouse.bar, e->x, e->y), false);
+            set_hot(mouse.bar, look_scrollbar_hit(mouse.bar, e->x, e->y), false);
         mouse.drag = DRAG_NONE;
         mouse.bar = NULL;
         return;
@@ -1060,8 +1059,8 @@ static void on_pointer(const struct input_event *e)
     if (mouse.drag == DRAG_TEXT) {
         drag_select(view_pos_at(v, &app.doc, e->x, e->y));
     } else if (mouse.drag == DRAG_THUMB) {
-        struct scrollbar *bar = mouse.bar;
-        int64_t p = scrollbar_position_at(bar, (bar->vertical ? e->y : e->x) - mouse.grab);
+        struct look_scrollbar *bar = mouse.bar;
+        int64_t p = look_scrollbar_position_at(bar, (bar->vertical ? e->y : e->x) - mouse.grab);
         if (bar->vertical)
             view_scroll_to(v, &app.doc, p, v->scroll_x);
         else
@@ -1069,8 +1068,8 @@ static void on_pointer(const struct input_event *e)
     } else if (mouse.drag == DRAG_REPEAT) {
         /* Repeat only while the pointer stays on the part (Windows does
          * the same): show it un-pressed when it leaves. */
-        enum scroll_part part = scrollbar_hit(mouse.bar, e->x, e->y);
-        set_hot(mouse.bar, part == mouse.part ? part : SCROLL_NONE, part == mouse.part);
+        enum look_scroll_part part = look_scrollbar_hit(mouse.bar, e->x, e->y);
+        set_hot(mouse.bar, part == mouse.part ? part : LOOK_SCROLL_NONE, part == mouse.part);
     }
 }
 
@@ -1104,7 +1103,7 @@ static void tick(void)
         /* Dragging past an edge scrolls, faster the farther away. */
         mouse.next_scroll = now + AUTOSCROLL_MS;
         int64_t top = (int64_t)v->top_line, x = v->scroll_x;
-        int32_t lh = fonts.text->line_height;
+        int32_t lh = fonts.line;
         if (mouse.y < v->text.y)
             top -= 1 + (v->text.y - mouse.y) / lh;
         else if (mouse.y >= v->text.y + v->text.h)
@@ -1116,7 +1115,7 @@ static void tick(void)
         view_scroll_to(v, &app.doc, top, x);
         drag_select(view_pos_at(v, &app.doc, mouse.x, mouse.y));
     } else if (mouse.drag == DRAG_REPEAT && now >= mouse.next_repeat) {
-        if (scrollbar_hit(mouse.bar, mouse.x, mouse.y) == mouse.part)
+        if (look_scrollbar_hit(mouse.bar, mouse.x, mouse.y) == mouse.part)
             scroll_step(mouse.bar, mouse.part);
         mouse.next_repeat = now + REPEAT_EVERY_MS;
     }
@@ -1238,6 +1237,7 @@ int main(int argc, char **argv)
     fonts.cell = (gfx_font_glyph(fonts.text, ' ')->advance + 15) / 16;
     if (fonts.cell < 1)
         fonts.cell = 1;
+    fonts.line = fonts.text->line_height + LINE_GAP;
 
     doc_init(&app.doc);
     app.menu_open = -1;

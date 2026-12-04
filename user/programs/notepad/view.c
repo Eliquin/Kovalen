@@ -32,9 +32,10 @@
 
 /* --------------------------------------------------------------- layout -- */
 
+/* A row: the font's line plus LINE_GAP (main() sets fonts.line). */
 static int32_t line_height(void)
 {
-    return fonts.text->line_height;
+    return fonts.line;
 }
 
 /* Pixels needed to show the widest line, plus room for the caret after it. */
@@ -234,7 +235,8 @@ static void paint_line(struct view *v, const struct document *doc, size_t line, 
     size_t start = tb_line_start(tb, line), end = tb_line_end(tb, line);
     size_t sel_a = doc_sel_start(doc), sel_b = doc_sel_end(doc);
     uint32_t sel_color = v->focused ? COLOR_SELECTION : COLOR_SELECTION_DIM;
-    uint32_t sel_text = v->focused ? COLOR_PAPER : COLOR_TEXT;
+    uint32_t sel_text = COLOR_TEXT;     /* the selection is see-through */
+    int32_t text_y = y + (h - fonts.text->line_height) / 2;     /* the letters, centred */
     int64_t x0 = (int64_t)v->text.x + TEXT_PAD_X - v->scroll_x;
     int64_t right = (int64_t)clip.x + clip.w;
     int64_t caret_x = -1;
@@ -264,11 +266,11 @@ static void paint_line(struct view *v, const struct document *doc, size_t line, 
             if (c == '\t' || c == ' ') {
                 /* blank */
             } else if (c < 0x20 || c == 0x7F || (c >= 0x80 && c < 0xA0)) {
-                draw_control(s, xi, y, selected ? sel_text : gfx_rgb(0x90, 0x90, 0x90));
+                draw_control(s, xi, y, selected ? sel_text : COLOR_CONTROL_CHAR);
             } else {
                 char bytes[4];
                 size_t n = gfx_utf8_encode(c, bytes);
-                gfx_draw_text_n(s, fonts.text, xi, y, bytes, n, color);
+                gfx_draw_text_n(s, fonts.text, xi, text_y, bytes, n, color);
             }
         }
         col += width;
@@ -282,9 +284,10 @@ static void paint_line(struct view *v, const struct document *doc, size_t line, 
         if (x < right)
             gfx_fill_rect(s, gfx_rect_make((int32_t)x, y, fonts.cell / 2 + 1, h), sel_color);
     }
-    /* The caret: a 2-pixel bar (1 pixel is easy to lose on a big screen). */
+    /* The caret: a 2-pixel bar (1 pixel is easy to lose on a big screen),
+     * as tall as the letters with a little to spare. */
     if (v->focused && caret_x >= 0 && caret_x < right)
-        gfx_fill_rect(s, gfx_rect_make((int32_t)caret_x, y, 2, h), COLOR_TEXT);
+        gfx_fill_rect(s, gfx_rect_make((int32_t)caret_x, y + 1, 2, h - 2), COLOR_TEXT);
 }
 
 void view_paint_text(struct view *v, const struct document *doc, struct gfx_rect clip)
@@ -311,8 +314,13 @@ void view_paint_text(struct view *v, const struct document *doc, struct gfx_rect
 
 void view_paint_scrollbars(struct view *v)
 {
-    scrollbar_draw(v->surface, &v->vbar);
-    scrollbar_draw(v->surface, &v->hbar);
+    /* The slim bars have no track of their own: they sit on the paper. */
+    struct look_scrollbar *bars[2] = { &v->vbar, &v->hbar };
+    for (int i = 0; i < 2; i++)
+        if (!gfx_rect_empty(bars[i]->rect)) {
+            gfx_fill_rect(v->surface, bars[i]->rect, COLOR_PAPER);
+            look_scrollbar_draw(v->surface, bars[i]);
+        }
     if (!gfx_rect_empty(v->corner))
-        gfx_fill_rect(v->surface, v->corner, COLOR_WINDOW);
+        gfx_fill_rect(v->surface, v->corner, COLOR_PAPER);
 }

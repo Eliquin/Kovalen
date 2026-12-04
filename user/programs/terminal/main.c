@@ -184,11 +184,13 @@ static void draw(void)
         uint64_t above = top - grid_oldest(g);
         int32_t thumb_y = PAD + (int32_t)((uint64_t)(track_h - thumb_h) * above /
                                           (history > 0 ? history : 1));
-        int32_t x = s->width - SCROLLBAR_W - 2;
-        gfx_fill_rect(s, gfx_rect_make(x, PAD, SCROLLBAR_W - 4, track_h),
-                      gfx_rgb(0x1E, 0x1E, 0x1E));
-        gfx_fill_rect(s, gfx_rect_make(x, thumb_y, SCROLLBAR_W - 4, thumb_h),
-                      app.back > 0 ? gfx_rgb(0x9A, 0x9A, 0x9A) : gfx_rgb(0x55, 0x55, 0x55));
+        /* A slim rounded pill with no track, like the other apps' scroll
+         * bars (look/look.h): brighter while scrolled back. */
+        int32_t x = s->width - SCROLLBAR_W + 2;
+        gfx_fill_round_rect(s, gfx_rect_make(x, thumb_y, SCROLLBAR_W - 4, thumb_h),
+                            (SCROLLBAR_W - 4) / 2,
+                            app.back > 0 ? gfx_rgba(0xFF, 0xFF, 0xFF, 0x90)
+                                         : gfx_rgba(0xFF, 0xFF, 0xFF, 0x50));
     }
     wm_window_present(app.window, NULL, 0);
     app.dirty = false;
