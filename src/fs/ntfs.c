@@ -48,6 +48,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/unicode.h"
+#include "lib/bits.h"
 #include "lib/klog.h"
 
 /* Attribute types. */
@@ -301,6 +302,8 @@ static size_t lznt1_decompress(const uint8_t *in, size_t in_size, uint8_t *out, 
                         return o;
                     uint16_t token = get16(in + i);
                     i += 2;
+                    if (o == start)
+                        return o;                           /* nothing to refer back to */
                     unsigned shift = 0;
                     for (size_t p = o - start - 1; p >= 0x10; p >>= 1)
                         shift++;
@@ -324,7 +327,7 @@ static size_t lznt1_decompress(const uint8_t *in, size_t in_size, uint8_t *out, 
 /* ------------------------------------------------------ reading data -- */
 
 static int read_plain(struct volume *v, const struct attr *a, uint64_t offset, size_t size,
-                      uint8_t *out);
+                      uint8_t *out, uint64_t limit);
 
 /* Compressed attributes, one compression unit at a time. */
 static int read_compressed(struct volume *v, struct attr *a, uint64_t offset, size_t size,
@@ -351,18 +354,25 @@ static int read_compressed(struct volume *v, struct attr *a, uint64_t offset, si
             }
             uint8_t *expanded = a->unit_buffer, *packed = a->unit_buffer + unit_bytes;
             if (stored == a->unit_clusters) {
-                int err = read_plain(v, a, unit * unit_bytes, unit_bytes, expanded);
+                int err = read_plain(v, a, unit * unit_bytes, unit_bytes, expanded, UINT64_MAX);
                 if (err < 0)
                     return err;
             } else {
                 memset(expanded, 0, unit_bytes);
                 if (stored > 0) {
                     int err = read_plain(v, a, unit * unit_bytes, stored * v->cluster_size,
-                                         packed);
+                                         packed, UINT64_MAX);
                     if (err < 0)
                         return err;
                     lznt1_decompress(packed, stored * v->cluster_size, expanded, unit_bytes);
                 }
+            }
+            /* Past the initialized size: zeros (in the file's terms, which
+             * only make sense once expanded). */
+            uint64_t start = unit * unit_bytes;
+            if (a->initialized < start + unit_bytes) {
+                uint64_t from = a->initialized > start ? a->initialized - start : 0;
+                memset(expanded + from, 0, (size_t)(unit_bytes - from));
             }
             a->unit_loaded = unit;
         }
@@ -374,10 +384,10 @@ static int read_compressed(struct volume *v, struct attr *a, uint64_t offset, si
     return 0;
 }
 
-/* Read clusters as they are on disk (holes and the uninitialized tail
- * read as zeros). */
+/* Read clusters as they are on disk; holes, and everything from byte
+ * `limit` on (the uninitialized tail), read as zeros. */
 static int read_plain(struct volume *v, const struct attr *a, uint64_t offset, size_t size,
-                      uint8_t *out)
+                      uint8_t *out, uint64_t limit)
 {
     uint32_t cs = v->cluster_size;
     while (size > 0) {
@@ -385,7 +395,7 @@ static int read_plain(struct volume *v, const struct attr *a, uint64_t offset, s
         uint32_t within = (uint32_t)(offset % cs);
         const struct run *r = find_run(a, vcn);
         size_t n;
-        if (r == NULL || r->lcn == NO_CLUSTER || offset >= a->initialized) {
+        if (r == NULL || r->lcn == NO_CLUSTER || offset >= limit) {
             /* A hole: zeros up to the end of the run (or of the request). */
             uint64_t run_end = r != NULL ? (r->vcn + r->length) * cs : offset + size;
             n = run_end - offset < size ? (size_t)(run_end - offset) : size;
@@ -411,8 +421,8 @@ static int read_plain(struct volume *v, const struct attr *a, uint64_t offset, s
             memcpy(out, v->cluster + within, n);
         }
         /* Past the initialized size, the disk may hold old data: zero it. */
-        if (offset + n > a->initialized && a->initialized < a->size) {
-            uint64_t from = offset < a->initialized ? a->initialized - offset : 0;
+        if (offset + n > limit) {
+            uint64_t from = offset < limit ? limit - offset : 0;
             memset(out + from, 0, n - from);
         }
         out += n;
@@ -437,7 +447,7 @@ static long attr_read(struct volume *v, struct attr *a, uint64_t offset, size_t 
     if (a->flags & ATTR_ENCRYPTED)
         return -EACCES;
     int err = a->unit_clusters ? read_compressed(v, a, offset, size, out)
-                               : read_plain(v, a, offset, size, out);
+                               : read_plain(v, a, offset, size, out, a->initialized);
     return err < 0 ? err : (long)size;
 }
 
@@ -480,6 +490,20 @@ static const uint8_t *find_attr(const struct volume *v, const uint8_t *record, u
         p += length;
     }
     return NULL;
+}
+
+/* A resident attribute's value, if it really lies inside the attribute
+ * (a damaged record could say otherwise). NULL if not resident or bad. */
+static const uint8_t *resident_value(const uint8_t *a, uint32_t *size)
+{
+    if (a == NULL || a[8] != 0)
+        return NULL;
+    uint32_t length = get32(a + 4), value_size = get32(a + 0x10);
+    uint16_t offset = get16(a + 0x14);
+    if (length < 0x18 || (uint64_t)offset + value_size > length)
+        return NULL;
+    *size = value_size;
+    return a + offset;
 }
 
 /* Take one attribute piece from a record: the value (resident) or the
@@ -662,17 +686,19 @@ static int node_load(struct volume *v, uint64_t number, struct node **out)
      * say so instead of showing them. "WOF" (CompactOS: Windows compresses
      * its own files into a hidden stream) and OneDrive's "online-only"
      * files (cloud placeholders). */
-    const uint8_t *reparse = find_attr(v, record, AT_REPARSE_POINT, NULL, 0, -1);
-    if (reparse != NULL && reparse[8] == 0 && get32(reparse + 0x10) >= 4) {
-        uint32_t tag = get32(reparse + get16(reparse + 0x14));
+    uint32_t value_size;
+    const uint8_t *reparse = resident_value(find_attr(v, record, AT_REPARSE_POINT, NULL, 0, -1),
+                                            &value_size);
+    if (reparse != NULL && value_size >= 4) {
+        uint32_t tag = get32(reparse);
         if (tag == 0x80000017u || (tag & 0xFFFF0FFFu) == 0x9000001Au)
             n->unreadable = -ENOSYS;
     }
 
-    const uint8_t *si = find_attr(v, record, AT_STANDARD_INFORMATION, NULL, 0, -1);
+    const uint8_t *value = resident_value(find_attr(v, record, AT_STANDARD_INFORMATION, NULL,
+                                                    0, -1), &value_size);
     uint32_t windows = 0;
-    if (si != NULL && si[8] == 0 && get32(si + 0x10) >= 0x24) {
-        const uint8_t *value = si + get16(si + 0x14);
+    if (value != NULL && value_size >= 0x24) {
         n->info.created = nt_time(get64(value));
         n->info.modified = nt_time(get64(value + 8));
         windows = get32(value + 0x20);
@@ -715,6 +741,11 @@ static int node_load(struct volume *v, uint64_t number, struct node **out)
         struct attr bitmap;
         if (n->block_size < SECTOR_SIZE || n->block_size > 65536 ||
             load_attr(v, number, record, AT_BITMAP, I30, 4, &bitmap) < 0) {
+            err = -EIO;
+            goto done;
+        }
+        if (bitmap.size > (1u << 20)) {             /* 8 million blocks: damaged */
+            attr_free(&bitmap);
             err = -EIO;
             goto done;
         }
@@ -890,7 +921,8 @@ static int dir_lookup(struct volume *v, struct node *dir, const char *name, size
                 return -EIO;
             if (!(flags & INDEX_ENTRY_LAST)) {
                 const uint8_t *fn = p + 0x10;
-                if (key < 0x42 || 0x10u + 0x42 + fn[0x40] * 2u > entry_length)
+                if (key < 0x42 || 0x10u + key > entry_length ||
+                    0x10u + 0x42 + fn[0x40] * 2u > entry_length)
                     return -EIO;
                 int order = compare_names(v, wanted, units, fn + 0x42, fn[0x40]);
                 if (order == 0) {
@@ -1066,9 +1098,10 @@ static void count_free(struct volume *v)
         long got = attr_read(v, &n->data, offset, 65536, chunk);
         if (got <= 0)
             break;
-        for (long i = 0; i < got && (offset + (uint64_t)i) * 8 < bits; i++)
-            for (uint8_t b = chunk[i]; b; b &= (uint8_t)(b - 1))
-                used++;
+        uint64_t chunk_bits = (uint64_t)got * 8;
+        if (chunk_bits > bits - offset * 8)
+            chunk_bits = bits - offset * 8;
+        used += (int64_t)count_ones(chunk, chunk_bits);
     }
     if (chunk != NULL)
         v->free_clusters = (int64_t)v->total_clusters - used;
@@ -1211,13 +1244,15 @@ int ntfs_mount(struct block_device *dev, struct filesystem **out)
     }
     /* The label, from $Volume. */
     if (err == 0 && read_record(v, RECORD_VOLUME, record) == 0) {
-        const uint8_t *a = find_attr(v, record, AT_VOLUME_NAME, NULL, 0, -1);
-        if (a != NULL && a[8] == 0) {
+        uint32_t size;
+        const uint8_t *value = resident_value(find_attr(v, record, AT_VOLUME_NAME, NULL, 0, -1),
+                                              &size);
+        if (value != NULL) {
             uint16_t name[32];
-            size_t units = get32(a + 0x10) / 2;
+            size_t units = size / 2;
             if (units > 32)
                 units = 32;
-            memcpy(name, a + get16(a + 0x14), units * 2);
+            memcpy(name, value, units * 2);
             if (!utf16_to_utf8(name, units, v->label, sizeof v->label))
                 v->label[0] = '\0';
         }

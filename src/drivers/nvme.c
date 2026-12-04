@@ -96,6 +96,7 @@ struct queue {
     volatile struct completion *cq;
     phys_addr_t sq_phys, cq_phys;
     uint16_t tail, head, id;
+    uint16_t next_command;                  /* command IDs, per queue */
     uint8_t  phase;
     volatile uint32_t *sq_doorbell, *cq_doorbell;
 };
@@ -107,6 +108,7 @@ struct nvme {
     uint32_t timeout_ms;
     struct queue admin, io;
     struct mutex lock;                      /* one command at a time */
+    bool     dead;                          /* a command never answered */
     uint8_t    *bounce;                     /* BOUNCE_BYTES, physically contiguous */
     phys_addr_t bounce_phys;
     uint64_t   *prp_list;                   /* one page */
@@ -175,8 +177,7 @@ static bool queue_init(struct nvme *n, struct queue *q, uint16_t id)
  * success), or -1 if no answer came in time. Lock held (or setup). */
 static int submit(struct nvme *n, struct queue *q, struct command *c, uint32_t *result)
 {
-    static uint16_t next_id;
-    c->id = ++next_id;
+    c->id = ++q->next_command;
     volatile struct command *slot = &q->sq[q->tail];
     memcpy((void *)slot, c, sizeof *c);
     q->tail = (uint16_t)((q->tail + 1) % QUEUE_ENTRIES);
@@ -204,8 +205,9 @@ static int submit(struct nvme *n, struct queue *q, struct command *c, uint32_t *
         }
         if (timer_ticks() >= deadline)
             return -1;
-        /* Most commands finish within microseconds: spin a little first. */
-        if (++spins < 2000)
+        /* Most commands finish within microseconds, a big read in a few
+         * hundred: spin first (a sleep costs a whole millisecond). */
+        if (++spins < 50000)
             cpu_relax();
         else
             thread_sleep_ms(1);
@@ -250,11 +252,20 @@ static int io_blocks(struct nvme *n, bool write, uint64_t block, uint32_t count)
     c.cdw11 = (uint32_t)(block >> 32);
     c.cdw12 = count - 1;
     set_data(n, &c, (size_t)count << n->block_shift);
+    if (n->dead)
+        return -EIO;
     int status = submit(n, &n->io, &c, NULL);
+    if (status < 0) {
+        /* The command may still be running, and finish later by writing
+         * into the bounce buffer - in the middle of the next command's
+         * data. So no more commands to this disk. */
+        n->dead = true;
+        klog_warn("%s: the SSD stopped answering; it is no longer used", n->device.name);
+        return -EIO;
+    }
     if (status != 0) {
-        klog_warn("%s: %s at block %lu failed (%s 0x%x)", n->device.name,
-                  write ? "write" : "read", block,
-                  status < 0 ? "no answer" : "status", status < 0 ? 0 : status);
+        klog_warn("%s: %s at block %lu failed (status 0x%x)", n->device.name,
+                  write ? "write" : "read", block, status);
         return -EIO;
     }
     return 0;

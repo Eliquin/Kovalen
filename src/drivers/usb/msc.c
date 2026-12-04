@@ -168,8 +168,14 @@ static int msc_flush(struct block_device *dev)
 {
     struct msc_disk *d = dev->driver_data;
     uint8_t cdb[10] = { SCSI_SYNCHRONIZE_CACHE };
-    /* Many USB bridges don't know the command: that's not an error. */
-    return run(d->t, cdb, 10, false, NULL, 0, NULL) == -ENODEV ? -EIO : 0;
+    /* Many USB bridges don't know the command: that's not an error - but
+     * the disk keeps the failure's details until asked; ask, to clear. */
+    int result = run(d->t, cdb, 10, false, NULL, 0, NULL);
+    if (result == 1) {
+        uint8_t asc;
+        request_sense(d->t, &asc);
+    }
+    return result == -ENODEV ? -EIO : 0;
 }
 
 static const struct block_ops msc_ops = {

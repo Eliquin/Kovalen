@@ -426,6 +426,14 @@ static void handle_event(struct xhci *x, const struct trb *ev)
     }
 }
 
+/* Key repeat: held keys repeat on time, also while a disk command waits. */
+static void tick_keyboards(struct xhci *x)
+{
+    for (size_t i = 0; i < MAX_DEVICES; i++)
+        for (size_t j = 0; x->devices[i].used && j < x->devices[i].hid_count; j++)
+            hid_tick(&x->devices[i].hid[j].state);
+}
+
 /* Wait for one particular event, handling the others meanwhile. */
 static bool wait_event(struct xhci *x, uint32_t type, uint32_t slot, uint32_t dci,
                        uint64_t trb, struct trb *out, uint32_t ms)
@@ -455,6 +463,7 @@ static bool wait_event(struct xhci *x, uint32_t type, uint32_t slot, uint32_t dc
             cpu_relax();
             continue;
         }
+        tick_keyboards(x);
         thread_sleep_ms(1);
     }
 }
@@ -1302,9 +1311,7 @@ static int xhci_thread(void *argument)
             scan_ports(x);
             next_scan = timer_deadline_ms(250);
         }
-        for (size_t i = 0; i < MAX_DEVICES; i++)
-            for (size_t j = 0; x->devices[i].used && j < x->devices[i].hid_count; j++)
-                hid_tick(&x->devices[i].hid[j].state);
+        tick_keyboards(x);
         mutex_unlock(&x->lock);
         thread_sleep_ms(2);
     }

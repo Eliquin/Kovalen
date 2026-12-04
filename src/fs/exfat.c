@@ -29,6 +29,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/unicode.h"
+#include "lib/bits.h"
 #include "lib/time.h"
 #include "lib/klog.h"
 
@@ -509,9 +510,10 @@ static void count_free(struct volume *v)
             kfree(chunk);
             return;
         }
-        for (long i = 0; i < got && (offset + (uint64_t)i) * 8 < bits; i++)
-            for (uint8_t b = chunk[i]; b; b &= (uint8_t)(b - 1))
-                used++;
+        uint64_t chunk_bits = (uint64_t)got * 8;
+        if (chunk_bits > bits - offset * 8)
+            chunk_bits = bits - offset * 8;
+        used += count_ones(chunk, chunk_bits);
     }
     kfree(chunk);
     v->free_clusters = used > bits ? 0 : (int64_t)(bits - used);
