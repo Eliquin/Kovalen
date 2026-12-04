@@ -424,6 +424,17 @@ static const struct command commands[] = {
 
 #define COMMAND_COUNT (sizeof(commands) / sizeof(commands[0]))
 
+/* For Tab completion (complete.h). */
+size_t shell_command_count(void)
+{
+    return COMMAND_COUNT;
+}
+
+const char *shell_command_name(size_t index)
+{
+    return index < COMMAND_COUNT ? commands[index].name : "";
+}
+
 static void cmd_help(const char *args)
 {
     (void)args;
@@ -468,22 +479,63 @@ void shell_execute(char *line)
     kprintf("Unknown command '%s'. Type 'help' for a list.\n", line);
 }
 
+/*
+ * A terminal window learns where the shell is from two escape codes the
+ * console doesn't need (xterm's "operating system commands"):
+ *     ESC ] 7 ; file://learnos/disk/docs BEL    the working directory
+ *     ESC ] 0 ; /disk/docs BEL                  the title (tab, window)
+ * The Terminal names its tab after it, opens new tabs and Files there.
+ * In the path, '%', ' ' and control bytes are written %XX (as in a URL);
+ * the title just gets '?' for control bytes (they would end the code).
+ */
+static void tell_terminal_where(const char *cwd)
+{
+    char url[FILE_PATH_MAX * 3 + 1];
+    char title[FILE_PATH_MAX];
+    size_t n = 0, t = 0;
+    for (const char *p = cwd; *p && n + 4 < sizeof url; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c <= ' ' || c == '%' || c == 0x7F) {
+            static const char hex[] = "0123456789ABCDEF";
+            url[n++] = '%';
+            url[n++] = hex[c >> 4];
+            url[n++] = hex[c & 15];
+        } else {
+            url[n++] = (char)c;
+        }
+        if (t + 1 < sizeof title)
+            title[t++] = c < ' ' || c == 0x7F ? '?' : (char)c;
+    }
+    url[n] = '\0';
+    title[t] = '\0';
+    kprintf("\x1b]7;file://learnos%s\x07\x1b]0;%s\x07", url, title);
+}
+
+/* "alice@learnos>" - '>' for an ordinary account, '#' for root: the
+ * Unix sign that care is needed. Also the line editor's prompt callback
+ * (Ctrl+L, a list of completions). */
+void shell_prompt(void)
+{
+    struct shell_session *session = shell_session();
+    if (session->terminal != NULL)
+        tell_terminal_where(session->cwd);
+    struct cred me = cred_current();
+    char name[ACCOUNT_NAME_MAX];
+    account_user_name(me.uid, name, sizeof name);
+    bool root = cred_is_root(&me);
+    shell_color(root ? SHELL_RED : SHELL_GREEN);
+    kprintf("%s@learnos%s ", name, root ? "#" : ">");
+    shell_color(SHELL_WHITE);
+}
+
 /* Prompt, line, command - until the session ends (never, on the console). */
 static void shell_loop(struct shell_session *session)
 {
     char line[SHELL_LINE_MAX];
     while (!session->ended) {
         jobs_reap();
-        /* "alice@learnos>" - '>' for an ordinary account, '#' for root:
-         * the Unix sign that care is needed. */
-        struct cred me = cred_current();
-        char name[ACCOUNT_NAME_MAX];
-        account_user_name(me.uid, name, sizeof name);
-        bool root = cred_is_root(&me);
-        shell_color(root ? SHELL_RED : SHELL_GREEN);
-        kprintf("%s@learnos%s ", name, root ? "#" : ">");
-        shell_color(SHELL_WHITE);
-        shell_read_line(line, sizeof line);
+        shell_prompt();
+        shell_read_command(line, sizeof line);
         shell_color(SHELL_GRAY);
         if (!session->ended)
             shell_execute(line);

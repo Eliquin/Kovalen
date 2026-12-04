@@ -73,11 +73,15 @@ int jobs_wait_foreground(struct process *p)
     uint64_t interrupts = shell_break_mark();
     bool killed = false;
     int code;
-    /* It gets the keyboard: the console's, or its terminal window's. */
-    if (terminal != NULL)
+    /* It gets the keyboard: the console's, or its terminal window's. A
+     * window also names its tab after it while it runs (ESC ] 0 ; title
+     * BEL; the next prompt names it after the folder again). */
+    if (terminal != NULL) {
+        kprintf("\x1b]0;%s\x07", p->name);
         terminal_set_foreground(terminal, process_pid(p));
-    else
+    } else {
         process_set_foreground(process_pid(p));
+    }
     /* Check for Ctrl+C (or a closed window) 20 times a second. */
     while (process_wait(p, &code, false, timer_deadline_ms(50)) == -ETIMEDOUT) {
         if (!killed && shell_break_pressed(interrupts)) {

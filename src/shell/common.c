@@ -2,6 +2,7 @@
  * common.c - shared helpers for the shell commands. See common.h.
  */
 #include "shell/common.h"
+#include "shell/complete.h"
 #include "proc/cred.h"
 #include "fs/vfs.h"
 #include "input/tty.h"
@@ -93,10 +94,23 @@ static void echo(const char *text, size_t length, void *context)
     console_write(text, length);
 }
 
-void shell_read_line(char *line, size_t capacity)
+static void prompt_again(void *context)
 {
-    static const struct line_edit_io io = { .write = echo, .context = NULL };
+    (void)context;
+    shell_prompt();
+}
+
+/* A command line gets Tab completion and the prompt helpers; an answer
+ * ("login:", "Delete? (y/n)") only the editing and the history. */
+static void read_line(char *line, size_t capacity, bool command)
+{
     struct shell_session *session = shell_session();
+    const struct line_edit_io io = {
+        .write = echo, .context = NULL,
+        .complete = command ? shell_complete : NULL,
+        .completion = command ? &session->completion : NULL,
+        .prompt = command ? prompt_again : NULL,
+    };
     struct line_editor editor;
     line_edit_start(&editor, line, capacity, &session->history, &io);
     for (;;) {
@@ -113,6 +127,16 @@ void shell_read_line(char *line, size_t capacity)
             return;
         /* Ctrl+D on an empty line means nothing to the shell: keep going. */
     }
+}
+
+void shell_read_line(char *line, size_t capacity)
+{
+    read_line(line, capacity, false);
+}
+
+void shell_read_command(char *line, size_t capacity)
+{
+    read_line(line, capacity, true);
 }
 
 bool shell_read_secret(char *line, size_t capacity)
