@@ -83,11 +83,23 @@ KTEST(clipboard_refuses_what_it_cannot_hold)
     p = (struct clipboard_part){ CLIPBOARD_TEXT, "x", 1 };
     KCHECK_EQ(clipboard_set(&p, 1, 0x80, 0, 0, false), -EINVAL);    /* unknown flag */
     KCHECK_EQ(clipboard_set(NULL, 0, CLIPBOARD_CUT, 0, 0, false), -EINVAL);
-    struct clipboard_part twice[2] = { { CLIPBOARD_TEXT, "a", 1 }, { CLIPBOARD_TEXT, "b", 1 } };
+    struct clipboard_part twice[CLIPBOARD_FORMATS + 1] = {
+        { CLIPBOARD_TEXT, "a", 1 }, { CLIPBOARD_TEXT, "b", 1 },
+    };
+    for (size_t i = 2; i <= CLIPBOARD_FORMATS; i++)
+        twice[i] = (struct clipboard_part){ (uint32_t)i + 1, "x", 1 };
     KCHECK_EQ(clipboard_set(twice, 2, 0, 0, 0, false), -EINVAL);
-    KCHECK_EQ(clipboard_set(twice, 3, 0, 0, 0, false), -EINVAL);    /* too many parts */
+    KCHECK_EQ(clipboard_set(twice, CLIPBOARD_FORMATS + 1, 0, 0, 0, false),
+              -EINVAL);                                             /* too many parts */
     p = (struct clipboard_part){ CLIPBOARD_TEXT, NULL, 5 };
     KCHECK_EQ(clipboard_set(&p, 1, 0, 0, 0, false), -EINVAL);
+
+    /* Images: a BMP file, at least its headers' start. */
+    static const char *const bad_images[] = { "", "BM", "PNG.............. ", "MB................" };
+    for (size_t i = 0; i < sizeof bad_images / sizeof bad_images[0]; i++) {
+        p = (struct clipboard_part){ CLIPBOARD_IMAGE, bad_images[i], strlen(bad_images[i]) };
+        KCHECK_EQ(clipboard_set(&p, 1, 0, 0, 0, false), -EINVAL);
+    }
 
     /* Files: absolute paths, one per line, nothing empty. */
     static const char *const bad_files[] = {
@@ -165,4 +177,26 @@ KTEST(clipboard_works_between_programs)
     KCHECK_EQ(process_wait(p, &code, false, timer_deadline_ms(30000)), 0);
     process_release(p);
     KCHECK_EQ(code, 0);
+}
+
+KTEST(clipboard_holds_a_picture_next_to_text)
+{
+    /* Paint copies a picture as a BMP file; it may carry NUL bytes. */
+    static const char bmp[26] = { 'B', 'M', 26, 0, 0, 0, 0, 0, 0, 0, 26, 0, 0, 0, 12, 0, 0, 0,
+                                  1, 0, 1, 0, 1, 0, 24, 0 };
+    struct clipboard_part parts[2] = {
+        { CLIPBOARD_IMAGE, bmp, sizeof bmp },
+        { CLIPBOARD_TEXT, "picture", 7 },
+    };
+    int64_t seq = clipboard_set(parts, 2, 0, 0, 0, false);
+    KCHECK(seq > 0);
+    struct clipboard_info info;
+    clipboard_info(&info);
+    KCHECK_EQ(info.formats, (1u << CLIPBOARD_IMAGE) | (1u << CLIPBOARD_TEXT));
+    KCHECK_EQ(info.size[CLIPBOARD_IMAGE], sizeof bmp);
+    char buffer[32];
+    KCHECK_EQ(clipboard_get(CLIPBOARD_IMAGE, buffer, sizeof buffer, NULL, false),
+              (int64_t)sizeof bmp);
+    KCHECK(memcmp(buffer, bmp, sizeof bmp) == 0);
+    KCHECK_EQ(clipboard_clear(0), 0);
 }

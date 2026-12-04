@@ -23,6 +23,10 @@
  *
  *   CLIPBOARD_TEXT    UTF-8 text without NUL bytes
  *   CLIPBOARD_FILES   absolute paths, one per line ('\n' between them)
+ *   CLIPBOARD_IMAGE   a picture, as the bytes of a BMP file (Paint's Copy).
+ *                     The kernel only checks it starts like one; the
+ *                     programs that paste it decode it as untrusted data
+ *                     (gfx/bmp.h), exactly like a file from the disk.
  *
  * The clip has FLAGS (CLIPBOARD_CUT: the files are to be moved, not
  * copied) and a SEQUENCE number that grows with every change - a program
@@ -56,7 +60,8 @@ struct clipboard_part {
  * empties the clipboard) and `flags`. `pid` and `uid` say who did it
  * (shown by clipboard_info; pid 0 = the kernel or the shell). Returns the
  * new sequence number (> 0), or -EINVAL (unknown format or flag, a format
- * twice, text with a NUL byte, file lines that aren't absolute paths),
+ * twice, text with a NUL byte, file lines that aren't absolute paths, an
+ * image that isn't a BMP),
  * -EFBIG (too big), -ENOMEM; -EFAULT if `from_user` (the parts' data are
  * a program's addresses) and one can't be read.
  */

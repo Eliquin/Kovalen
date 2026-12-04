@@ -298,6 +298,14 @@ monolithic - see the kernel-types discussion in the project history.)
       views, and the desktop shows reminder toasts. Still missing: changing
       or skipping one occurrence of a repeating event, events that span
       several days
+- [x] Paint (`paint`), like the classic Windows paint program: pencil,
+      brushes, shapes that stay adjustable, text, fill, picker, magnifier;
+      selections (move, copy, resize, transparent, rotate/flip, crop);
+      resize and skew; zoom 12.5-800% with a pixel grid; tile-based undo
+      bounded in memory; BMP open and safe save; pictures on the system
+      clipboard (`CLIPBOARD_IMAGE`); `paint --selftest` in the kernel tests
+- [ ] Paint: PNG and JPEG (needs decoders/encoders in the gfx library),
+      anti-aliased shapes, rulers, rotating by any angle
 - [x] Task Manager (`taskmgr`), laid out like Windows 11's: processes, CPU and memory
       use, per-CPU graphs, end task (system calls `process_list`,
       `cpu_stats`, `process_end`)
@@ -313,7 +321,7 @@ monolithic - see the kernel-types discussion in the project history.)
       disk and network use per process (the kernel doesn't count them)
 - [x] **A system clipboard shared by all programs**, kept by the kernel
       (survives the copying program and desktop restarts): text and file
-      formats in one atomic clip, Cut flag, sequence numbers and
+      formats in one atomic clip (and pictures, as BMP data), Cut flag, sequence numbers and
       clear-if-unchanged; system calls `clipboard_set/get/info/clear`, a
       library (`clipboard.h`); Notepad, Files, Calculator, the desktop's
       text boxes and the shell's `clip` use it

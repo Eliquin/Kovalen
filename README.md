@@ -91,7 +91,12 @@ understand all of it.
   group / everyone permissions, editable by the file's owner),
   **Notepad** (undo, selection, Unix and Windows line endings kept as they
   were, a save that can't lose the old file), **Calculator** (memory,
-  history, exact decimal display), **Calendar** (month, week and day
+  history, exact decimal display), **Paint** (the classic bitmap editor:
+  pencil, brushes, airbrush, marker, twelve shapes that stay adjustable
+  until you click away, text, fill, colour picker and magnifier; a
+  selection to move, copy, resize, rotate, flip, crop and paste; zoom
+  from 12.5% to 800% with a pixel grid; undo that keeps only the 64x64
+  tiles a change touched; BMP files saved safely), **Calendar** (month, week and day
   views, an event editor with repeats, reminders, colours, place and
   notes; drag an event to move it in the week view; search; reminders
   pop up as desktop toasts even when the app is closed), **Task Manager** (laid out like
@@ -464,6 +469,9 @@ Read the files in the order the computer runs them:
 | 109 | `user/include/calendar.h`, `user/lib/calendar.c` | **Dates and events:** leap years, weekdays and ISO week numbers from day numbers; a documented one-line-per-event text file that survives damage (bad lines are kept, not lost) and is saved atomically under a lock; repeats and reminder times |
 | 110 | `user/programs/desktop/calendar.c` | The clock's calendar pop-up: month, year and decade views, an agenda and quick add; repainting only what changed; checking reminders once a minute without re-reading an unchanged file, and never showing one twice |
 | 111 | `user/programs/calendar/calapp.h`, `model.c`, `views.c`, `editor.c`, `main.c`, `selftest.c` | **Calendar:** month, week and day views drawn from one list of hit targets, dragging in a time grid, an editor that validates before it saves; `calendar --selftest` checks the whole library |
+| 112 | `user/programs/paint/paint.h`, `history.c`, `image.c` | **Paint:** a picture core without a window; undo that saves 64x64 tiles and swaps them back, bounded in steps and bytes; what to do when undo memory runs out |
+| 113 | `user/programs/paint/raster.c`, `select.c` | Drawing every pixel through one span function; Bresenham lines, shapes sampled at pixel centres, a scanline flood fill in bounded memory; floating selections |
+| 114 | `user/programs/paint/view.c`, `tools.c`, `main.c` | Zoom as eighths and coordinate maps that round-trip; repainting only damaged rectangles; coalescing pointer moves; shapes that stay adjustable |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -542,7 +550,7 @@ Dark, Solarized Dark), cursor, scrollback, bell and the window's size
 are remembered in `terminal.conf`. The wheel and Shift+Page Up/Down
 scroll back; `exit` closes the tab. In Files, double-click a text file to open it in
 Notepad, a picture to open it in the Image Viewer (or right-click, Open
-with). Delete moves to the Trash (restore from there with right-click,
+with: Image Viewer or Paint). Delete moves to the Trash (restore from there with right-click,
 Restore); Shift+Delete deletes for good after asking. Ctrl+D stars an
 item (Starred; a starred folder also gets a place in the sidebar),
 Ctrl+F searches the folder, Ctrl+1 / Ctrl+2 switch between the list and
@@ -589,7 +597,9 @@ start. They are yours: `/config` is the `Settings` folder in your home, so
 every account has its own wallpaper and its own Notepad font.
 
 **The clipboard.** Ctrl+X, Ctrl+C and Ctrl+V work between all programs:
-Notepad, Files, Calculator (copy a result, paste a number) and the text
+Notepad, Files, Calculator (copy a result, paste a number), Paint
+(pictures travel as BMP data; one too big for the clipboard can still be
+pasted in the same Paint) and the text
 boxes of the desktop (Run, Start search). Files copied in Files paste as
 files in Files and as their paths in Notepad; what was Cut is taken off
 the clipboard once it has been moved. At the console:

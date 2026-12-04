@@ -279,6 +279,34 @@ def notepad(path):
     finish(img, path)
 
 
+def paint(path):
+    """Paint: a wooden painter's palette with colour dabs and a brush."""
+    img = canvas()
+    shape = Image.new("L", img.size, 0)
+    sd = ImageDraw.Draw(shape)
+    sd.ellipse([s(3), s(8), s(43), s(42)], fill=255)
+    sd.ellipse([s(25), s(30), s(37), s(44)], fill=0)            # the notch
+    sd.ellipse([s(12), s(27), s(18), s(33)], fill=0)            # the thumb hole
+    img.alpha_composite(masked(vertical_gradient(img.size, (236, 200, 150, 255),
+                                                 (200, 150, 95, 255)), shape))
+    d = ImageDraw.Draw(img)
+    dabs = [((12, 15), (230, 60, 60)), ((21, 12), (250, 190, 40)), ((30, 14), (70, 190, 90)),
+            ((37, 21), (50, 130, 235)), ((24, 22), (150, 80, 200))]
+    for (x, y), (r, g, b) in dabs:
+        d.ellipse([s(x - 3.3), s(y - 3.3), s(x + 3.3), s(y + 3.3)], fill=(r, g, b, 255))
+        d.ellipse([s(x - 1.8), s(y - 2.4), s(x - 0.2), s(y - 1)], fill=(255, 255, 255, 120))
+    # The brush: drawn level on its own canvas, then turned.
+    brush = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    b = ImageDraw.Draw(brush)
+    b.rounded_rectangle([s(20), s(22.5), s(44), s(25.5)], radius=s(1.5), fill=(60, 60, 70, 255))
+    b.rectangle([s(15), s(22), s(20), s(26)], fill=(200, 205, 215, 255))     # the ferrule
+    b.polygon([(s(15), s(22)), (s(15), s(26)), (s(7), s(24.6)), (s(6), s(24))],
+              fill=(50, 130, 235, 255))                                     # the tip
+    brush = brush.rotate(-50, resample=Image.BICUBIC, center=(s(24), s(24)))
+    img.alpha_composite(brush, (s(2), s(4)))
+    finish(img, path)
+
+
 def task_manager(path):
     """Task Manager: a dark monitor showing a busy-processor graph."""
     img = canvas()
@@ -509,6 +537,7 @@ def main():
     user(f"{out}/user.bmp")
     pictures(f"{out}/pictures.bmp")
     notepad(f"{out}/notepad.bmp")
+    paint(f"{out}/paint.bmp")
     task_manager(f"{out}/taskmgr.bmp")
     calculator(f"{out}/calc.bmp")
     terminal(f"{out}/terminal.bmp")

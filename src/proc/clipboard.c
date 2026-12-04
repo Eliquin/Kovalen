@@ -73,6 +73,24 @@ static bool files_ok(const char *bytes, size_t size)
     return true;
 }
 
+/* An image: a BMP file - at least its 14-byte file header and the size
+ * of the header after it, starting with "BM". Everything else is for
+ * the program that decodes it to check (gfx/bmp.h treats it as hostile);
+ * this only keeps obvious non-images out of the format. */
+static bool image_ok(const char *bytes, size_t size)
+{
+    return size >= 18 && bytes[0] == 'B' && bytes[1] == 'M';
+}
+
+static bool format_ok(uint32_t format, const char *bytes, size_t size)
+{
+    switch (format) {
+    case CLIPBOARD_TEXT:  return text_ok(bytes, size);
+    case CLIPBOARD_FILES: return files_ok(bytes, size);
+    default:              return image_ok(bytes, size);
+    }
+}
+
 /* ---------------------------------------------------------------- set -- */
 
 int64_t clipboard_set(const struct clipboard_part *parts, size_t count, uint32_t flags,
@@ -117,8 +135,7 @@ int64_t clipboard_set(const struct clipboard_part *parts, size_t count, uint32_t
             memcpy(b->bytes, parts[i].data, size);
         }
         total += size;
-        bool ok = f == CLIPBOARD_TEXT ? text_ok(b->bytes, size) : files_ok(b->bytes, size);
-        if (!ok)
+        if (!format_ok(f, b->bytes, size))
             err = -EINVAL;
     }
     if (err < 0) {

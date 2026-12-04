@@ -12,6 +12,9 @@
  *     clipboard_get_files(&f);                    ...and paste them
  *     clipboard_files_free(&f);
  *
+ *     clipboard_put_image(bmp, size);             Copy a picture (BMP bytes)
+ *     void *bmp = clipboard_get_image(&size, &e); ...and paste it (free() it)
+ *
  * There is one clipboard for the whole computer, kept by the kernel (see
  * src/proc/clipboard.h for why): what one program copies, every other can
  * paste - also after the copying program has quit, and also after the
@@ -60,7 +63,18 @@ struct clipboard_files {
 int   clipboard_get_files(struct clipboard_files *out);
 void  clipboard_files_free(struct clipboard_files *files);
 
-/* Is there something in `format` (CLIPBOARD_TEXT, CLIPBOARD_FILES)? */
+/* Replace the clipboard with a picture: the bytes of a BMP file (Paint
+ * makes them with gfx_bmp_encode). 0, or -EINVAL (not a BMP), -EFBIG
+ * (over CLIPBOARD_ITEM_MAX: copy a smaller part), -ENOMEM. */
+int   clipboard_put_image(const void *bmp, size_t size);
+
+/* The clipboard's picture, as BMP file bytes in memory from malloc() -
+ * free() it; *size gets their number. NULL if there is none (-ENOENT in
+ * *error), or -ENOMEM. Decode it as untrusted (gfx_bmp_info first). */
+void *clipboard_get_image(size_t *size, int *error);
+
+/* Is there something in `format` (CLIPBOARD_TEXT, CLIPBOARD_FILES,
+ * CLIPBOARD_IMAGE)? */
 bool  clipboard_has(uint32_t format);
 /* The current sequence number: changes whenever the clipboard does. */
 uint64_t clipboard_sequence(void);
