@@ -684,6 +684,26 @@ int wm_window_set_title(struct wm_window *w, const char *title)
     return err == -EAGAIN ? 0 : err;    /* a lost title is not worth failing for */
 }
 
+int wm_notify(const char *title, const char *body, const char *icon)
+{
+    struct wm_notify n;
+    memset(&n, 0, sizeof n);
+    n.header.type = WM_NOTIFY;
+    copy_text(n.title, title != NULL ? title : "", sizeof n.title);
+    copy_text(n.body, body != NULL ? body : "", sizeof n.body);
+    copy_text(n.icon, icon != NULL ? icon : "", sizeof n.icon);
+    /* Connected: the line we have. Otherwise a one-off message to the
+     * desktop's port - no hello needed for this. */
+    if (wm.mode == ON_DESKTOP)
+        return port_send(wm.server, &n, sizeof n, NO_HANDLE, 0);
+    int server = port_lookup(WM_PORT_NAME);
+    if (server < 0)
+        return server;
+    int err = port_send(server, &n, sizeof n, NO_HANDLE, 0);
+    handle_close(server);
+    return err;
+}
+
 /* A pure pointer MOVE: no button changed, no wheel. */
 static bool is_plain_move(const struct wm_event *e)
 {

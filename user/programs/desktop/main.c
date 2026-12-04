@@ -267,6 +267,17 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
     /* Only hello carries a handle. */
     if (handle >= 0)
         handle_close(handle);
+    if (h->type == WM_NOTIFY) {
+        /* From any program of the session, connected or not. */
+        struct wm_notify *m = data;
+        if (size == sizeof *m) {
+            terminate(m->title, sizeof m->title);
+            terminate(m->body, sizeof m->body);
+            terminate(m->icon, sizeof m->icon);
+            notify(m->title, m->body, m->icon);
+        }
+        return;
+    }
     struct client *c = client_of(pid);
     if (c == NULL || doomed[c - clients])
         return;                         /* never said hello */
@@ -402,6 +413,8 @@ static void on_pointer(const struct input_event *e)
             }
         }
         if (bar_pointer(e)) {
+            windows_pointer_away(e);
+        } else if (notify_pointer(e)) {
             windows_pointer_away(e);
         } else if (windows_pointer(e)) {
             /* used by a window */
@@ -703,6 +716,9 @@ int main(int argc, char **argv)
         lock_tick();
         uint64_t timeout = bar_tick();
         uint64_t t = windows_tick();
+        if (t < timeout)
+            timeout = t;
+        t = notify_tick();
         if (t < timeout)
             timeout = t;
         if (desktop.now >= next_reap) {

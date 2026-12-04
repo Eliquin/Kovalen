@@ -97,6 +97,7 @@ static void draw_scene(struct gfx_surface *s)
         window_draw(s, stack[i]);
     draw_snap_preview(s);
     bar_draw(s);
+    notify_draw(s);
     if (popup.kind != POPUP_NONE && popup.draw != NULL)
         popup.draw(s);
     /* Brightness, in software (there is no backlight driver): the whole

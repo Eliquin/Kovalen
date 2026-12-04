@@ -282,7 +282,8 @@ void window_send_pointer(struct window *w, const struct input_event *e);
 
 /* The pop-ups (see below). */
 enum popup_kind { POPUP_NONE, POPUP_START, POPUP_CALENDAR, POPUP_THUMBNAILS, POPUP_MENU,
-                  POPUP_SWITCHER, POPUP_LAUNCHER, POPUP_WINDOWLIST, POPUP_QUICK };
+                  POPUP_SWITCHER, POPUP_LAUNCHER, POPUP_WINDOWLIST, POPUP_QUICK,
+                  POPUP_NOTIFY };
 
 /* The two looks (layout.c): the panel along the top, or the taskbar. */
 enum desktop_layout { LAYOUT_PANTHEON, LAYOUT_CLASSIC };
@@ -436,6 +437,15 @@ void about_open(void);
 void power_action(unsigned action);
 /* Log off: the session ends, the login screen comes back. */
 void log_off(void);
+
+/* Notifications (notify.c): toasts, and the bell's list. */
+void notify(const char *title, const char *body, const char *icon);
+void notify_draw(struct gfx_surface *s);
+bool notify_pointer(const struct input_event *e);
+uint64_t notify_tick(void);
+int notify_unseen(void);
+void notify_center_toggle(struct gfx_rect anchor);
+void draw_bell(struct gfx_surface *s, float cx, float cy, uint32_t color);
 
 /* The lock screen (lock.c): covers everything and takes all input until
  * the user's password is typed. */

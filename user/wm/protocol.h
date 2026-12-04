@@ -73,6 +73,7 @@ enum wm_request {
     WM_DESTROY,         /* close one of our windows                       */
     WM_PRESENT,         /* these rectangles of the buffer changed         */
     WM_SET_TITLE,
+    WM_NOTIFY,          /* show a notification (needs no window or hello) */
 };
 
 struct wm_hello {
@@ -101,6 +102,19 @@ struct wm_set_title {
     struct wm_header header;
     char title[WM_TITLE_MAX];
 };
+
+/* A toast in the corner, kept in the panel bell's list. Any program of
+ * the session may send it, with or without windows. Exactly one message
+ * (PORT_MESSAGE_MAX bytes). */
+#define WM_NOTIFY_TITLE_MAX 48
+#define WM_NOTIFY_BODY_MAX  152
+struct wm_notify {
+    struct wm_header header;        /* window = 0                            */
+    char title[WM_NOTIFY_TITLE_MAX];
+    char body[WM_NOTIFY_BODY_MAX];
+    char icon[WM_ICON_MAX];         /* "" = the information icon             */
+};
+_Static_assert(sizeof(struct wm_notify) <= 256, "a notification is one port message");
 
 /* ------------------------------------------- desktop -> program -- */
 

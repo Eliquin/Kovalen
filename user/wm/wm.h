@@ -102,6 +102,11 @@ int wm_wait_event(struct wm_event *out, uint64_t timeout_ms);
 int wm_wait_event_or(struct wm_event *out, uint64_t timeout_ms, int extra,
                      uint32_t *extra_ready);
 
+/* A notification: a toast in the corner of the desktop, kept in the
+ * panel bell's list. Needs no window. 0, or -ENOENT when there is no
+ * desktop to show it. */
+int wm_notify(const char *title, const char *body, const char *icon);
+
 /* True if running without the desktop (the window is the screen). */
 bool wm_standalone(void);
 
