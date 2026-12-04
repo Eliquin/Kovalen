@@ -228,7 +228,7 @@ static void log_cpu(void)
     if (cpu->physical_address_bits > 0)
         klog_detail("Addresses: %u-bit physical, %u-bit virtual",
                     cpu->physical_address_bits, cpu->virtual_address_bits);
-    klog_detail("Logical processors: %u (LearnOS uses one)", cpu->logical_processors);
+    klog_detail("Logical processors: %u", cpu->logical_processors);
     const char *hypervisor = cpu_hypervisor_name();
     if (hypervisor != NULL)
         klog_detail("Running in a virtual machine: %s", hypervisor);
