@@ -252,6 +252,10 @@ static void draw_scene(struct gfx_surface *s)
     bar_draw(s);
     if (popup.kind != POPUP_NONE && popup.draw != NULL)
         popup.draw(s);
+    /* Brightness, in software (there is no backlight driver): the whole
+     * picture darkened - all but the pointer. */
+    if (desktop.dim > 0)
+        gfx_fill_rect(s, s->clip, gfx_rgba(0, 0, 0, desktop.dim));
     wm_cursor_draw(s, desktop.cursor, desktop.pointer_x, desktop.pointer_y);
 }
 

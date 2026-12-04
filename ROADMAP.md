@@ -252,6 +252,9 @@ monolithic - see the kernel-types discussion in the project history.)
       user's power menu; flat dark menus. Switch live between Pantheon and
       Classic (right-click the bar, or `layout.style` in desktop.conf);
       windows refit to the new work area
+- [x] Panel right side: keyboard layout, user, search; a power button with
+      a pop-over (software brightness, shortcuts, power) and a
+      show-desktop strip at the edge
 - [x] Right-click menus: on the desktop (its icons and the empty
       desktop) and in Files (items, the empty list, the places; Menu key,
       Shift+F10); a **Properties** window (`files --properties PATH`,

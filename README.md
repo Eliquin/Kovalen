@@ -180,7 +180,11 @@ understand all of it.
   type, Enter runs a command when nothing matches), an **open-apps
   drop-down** (icons and titles or icons only; switch, minimize, close,
   right-click menu, pinned programs, keyboard), the date and time in the
-  middle with a calendar, and the user's power menu. **Classic**, in the
+  middle with a calendar; on the right, in the style of Pear OS's menu bar,
+  the keyboard layout, your name and search, then a **power button** whose
+  pop-over (after SliTaz's panel menu) has a **brightness** slider,
+  shortcuts and Log off / Restart / Shut down, and at the very edge a
+  Windows 7-style strip that **shows the desktop**. **Classic**, in the
   style of Windows 7: a dark glass
   taskbar with a round Start button, program buttons (pinned and running,
   grouped per program) with **live thumbnails**, a two-line clock with a
@@ -428,8 +432,8 @@ bar and resize from any edge; drag one to the top of the screen to
 maximize it, to the left or right edge to fill that half. Alt+Tab
 switches, Win+D shows the desktop, Win+R opens Run (try `imgview /res`).
 In the Classic layout, rest the pointer on a taskbar button to see its
-windows. **Shut down** (your name on the right of the panel, or Start → Shut
-down) saves the disks and powers off; the arrow next to it has Restart
+windows. **Shut down** (the power button at the right of the panel, or
+Start → Shut down) saves the disks and powers off; the arrow next to it has Restart
 and Exit to console (Ctrl+Alt+Backspace also returns to the console);
 at the console, `desktop` starts it again.
 

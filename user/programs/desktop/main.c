@@ -379,7 +379,8 @@ static void on_pointer(const struct input_event *e)
 
     if (windows_dragging()) {
         windows_pointer(e);
-    } else if (popup.kind != POPUP_NONE && gfx_rect_contains(popup.rect, e->x, e->y)) {
+    } else if (popup.kind != POPUP_NONE &&
+               (popup.grabbed || gfx_rect_contains(popup.rect, e->x, e->y))) {
         windows_pointer_away(e);
         desktop_icons_leave();
         if (popup.pointer != NULL)
@@ -653,6 +654,7 @@ static int start_up(void)
     desktop.cursor = WM_CURSOR_ARROW;
     desktop.now = uptime_ms();
     layout_load();
+    brightness_load();
     bar_changed();
     damage_all();
     return 0;
@@ -705,6 +707,7 @@ int main(int argc, char **argv)
             if (settings_refresh(desktop.settings)) {
                 update_wallpaper();
                 layout_load();
+                brightness_load();
                 panel_settings_changed();
             }
             next_settings = desktop.now + SETTINGS_MS;

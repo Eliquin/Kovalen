@@ -22,6 +22,8 @@
  *   panel.c      Pantheon: the top panel, the open-apps drop-down, the
  *                power menu
  *   launcher.c   Pantheon: the Applications launcher
+ *   quick.c      Pantheon: the power button's pop-over (brightness,
+ *                shortcuts, power)
  *   taskbar.c    Classic: the taskbar, its buttons and thumbnails; the
  *                clock's calendar and Alt+Tab (both layouts)
  *   startmenu.c  Classic: the Start menu: programs, search, links, Shut down
@@ -280,7 +282,7 @@ void window_send_pointer(struct window *w, const struct input_event *e);
 
 /* The pop-ups (see below). */
 enum popup_kind { POPUP_NONE, POPUP_START, POPUP_CALENDAR, POPUP_THUMBNAILS, POPUP_MENU,
-                  POPUP_SWITCHER, POPUP_LAUNCHER, POPUP_WINDOWLIST };
+                  POPUP_SWITCHER, POPUP_LAUNCHER, POPUP_WINDOWLIST, POPUP_QUICK };
 
 /* The two looks (layout.c): the panel along the top, or the taskbar. */
 enum desktop_layout { LAYOUT_PANTHEON, LAYOUT_CLASSIC };
@@ -311,6 +313,8 @@ struct desktop {
 
     bool               quit;            /* leave the main loop             */
     enum popup_kind    closed_by_press; /* the pop-up this pointer press closed */
+    uint32_t           dim;             /* software brightness: 0 = full, else
+                                           black of this alpha over everything */
     uint64_t           now;             /* uptime at the top of the loop   */
 };
 
@@ -375,6 +379,14 @@ uint64_t panel_tick(void);
 /* The open-apps list's look: icons and titles, or icons only. */
 void panel_settings_changed(void);
 
+/* ----------------------------------------------------------- quick.c -- */
+
+/* The power button's pop-over: you, brightness, shortcuts, power. Opens
+ * under `anchor` (the button), its right edge kept on the screen. */
+void quick_toggle(struct gfx_rect anchor);
+/* Read display.brightness from the settings (at start and on changes). */
+void brightness_load(void);
+
 /* -------------------------------------------------------- launcher.c -- */
 
 void launcher_toggle(void);
@@ -392,6 +404,8 @@ struct popup {
     bool (*pointer)(const struct input_event *e);   /* inside its rect     */
     bool (*key)(const struct input_event *e);
     void (*closed)(void);
+    bool grabbed;                       /* a drag in it: all pointer input
+                                           goes to it, inside or not      */
 };
 extern struct popup popup;
 void popup_open(const struct popup *p);

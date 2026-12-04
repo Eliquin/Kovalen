@@ -2,8 +2,17 @@
  * panel.c - the Pantheon layout's panel along the top of the screen, as in
  * ByteShell's Pantheon layout.
  *
- *  ( Applications ) ( [o][o][o] 3 v )      ( Fri 4 Dec  15:42 )      ( root (|) )
- *    ^ launcher       ^ open apps: drop-down   ^ calendar               ^ power menu
+ *  ( Applications ) ( [o][o][o] 3 v )    ( Fri 4 Dec  15:42 )    [us] root  Q  (|) |
+ *    ^ launcher       ^ open apps: drop-down  ^ calendar    keyboard ^  ^  ^   ^   ^ show
+ *                                                           layout   you search  power  desktop
+ *
+ * The right side follows Pear OS's menu bar: plain white glyphs and
+ * words, each with a pill under the pointer - the keyboard layout (opens
+ * Settings > Keyboard), your name (Settings > Users), search (the
+ * launcher). Then the power button, whose pop-over (quick.c) has the
+ * brightness, shortcuts and power choices, as SliTaz's panel menu does;
+ * and at the very edge a thin strip, as on Windows 7, that shows the
+ * desktop.
  *
  * The panel is dark and a little see-through, with a faint line along its
  * bottom. Its buttons have no frame: a rounded "pill" shows under the
@@ -40,7 +49,12 @@
 #define PANEL_EDGE          gfx_rgba(0, 0, 0, 0x50)
 #define PILL_BACKGROUND     gfx_rgba(255, 255, 255, 0x22)
 
-enum part { PART_NOTHING, PART_APPS, PART_WINDOWS, PART_CLOCK, PART_USER };
+enum part { PART_NOTHING, PART_APPS, PART_WINDOWS, PART_CLOCK, PART_KEYBOARD, PART_USER,
+            PART_SEARCH, PART_POWER, PART_DESKTOP };
+#define PART_FIRST  PART_APPS
+#define PART_LAST   PART_DESKTOP
+#define DESKTOP_W   12          /* the show-desktop strip              */
+#define GLYPH_W     30          /* search and power buttons            */
 
 static enum part hover, pressed;
 /* The press closed this part's own pop-up: its release must not open it
@@ -132,10 +146,48 @@ struct gfx_rect panel_clock_rect(void)
     return gfx_rect_make((desktop.width - w) / 2, 0, w, PANEL_HEIGHT);
 }
 
+/* The keyboard layout in use ("us", "de"...), as the input hub says. */
+static const char *layout_code(void)
+{
+    static char code[INPUT_LAYOUT_NAME_MAX];
+    struct input_state st;
+    if (input_state(&st) == 0) {
+        st.layout[INPUT_LAYOUT_NAME_MAX - 1] = '\0';
+        strlcpy(code, st.layout, sizeof code);
+    }
+    if (code[0] == '\0')
+        strlcpy(code, "us", sizeof code);
+    return code;
+}
+
+static struct gfx_rect desktop_strip_rect(void)
+{
+    return gfx_rect_make(desktop.width - DESKTOP_W, 0, DESKTOP_W, PANEL_HEIGHT);
+}
+
+static struct gfx_rect power_rect(void)
+{
+    return gfx_rect_make(desktop.width - DESKTOP_W - 4 - GLYPH_W, 0, GLYPH_W, PANEL_HEIGHT);
+}
+
+static struct gfx_rect search_rect(void)
+{
+    struct gfx_rect p = power_rect();
+    return gfx_rect_make(p.x - 2 - GLYPH_W, 0, GLYPH_W, PANEL_HEIGHT);
+}
+
 static struct gfx_rect user_rect(void)
 {
-    int32_t w = 12 + gfx_text_width(desktop.font, user_name()) + 10 + 14 + 12;
-    return gfx_rect_make(desktop.width - 4 - w, 0, w, PANEL_HEIGHT);
+    struct gfx_rect q = search_rect();
+    int32_t w = gfx_text_width(desktop.font, user_name()) + 22;
+    return gfx_rect_make(q.x - 2 - w, 0, w, PANEL_HEIGHT);
+}
+
+static struct gfx_rect keyboard_rect(void)
+{
+    struct gfx_rect u = user_rect();
+    int32_t w = gfx_text_width(desktop.font_small, layout_code()) + 12 + 18;
+    return gfx_rect_make(u.x - 2 - w, 0, w, PANEL_HEIGHT);
 }
 
 static struct gfx_rect part_rect(enum part p)
@@ -144,14 +196,18 @@ static struct gfx_rect part_rect(enum part p)
     case PART_APPS:    return apps_rect();
     case PART_WINDOWS: return windows_rect();
     case PART_CLOCK:   return panel_clock_rect();
+    case PART_KEYBOARD: return keyboard_rect();
     case PART_USER:    return user_rect();
+    case PART_SEARCH:  return search_rect();
+    case PART_POWER:   return power_rect();
+    case PART_DESKTOP: return desktop_strip_rect();
     default:           return gfx_rect_make(0, 0, 0, 0);
     }
 }
 
 static enum part part_at(int32_t x, int32_t y)
 {
-    for (enum part p = PART_APPS; p <= PART_USER; p++)
+    for (enum part p = PART_FIRST; p <= PART_LAST; p++)
         if (gfx_rect_contains(part_rect(p), x, y))
             return p;
     return PART_NOTHING;
@@ -164,18 +220,14 @@ static enum popup_kind part_popup(enum part p)
     case PART_APPS:    return POPUP_LAUNCHER;
     case PART_WINDOWS: return POPUP_WINDOWLIST;
     case PART_CLOCK:   return POPUP_CALENDAR;
-    case PART_USER:    return POPUP_MENU;
+    case PART_POWER:   return POPUP_QUICK;
     default:           return POPUP_NONE;
     }
 }
 
-static bool user_menu_open;     /* the POPUP_MENU showing is the power menu */
-
 static bool part_open(enum part p)
 {
-    if (p == PART_USER)
-        return popup.kind == POPUP_MENU && user_menu_open;
-    return p != PART_NOTHING && popup.kind == part_popup(p);
+    return part_popup(p) != POPUP_NONE && popup.kind == part_popup(p);
 }
 
 /* ------------------------------------------------------------ drawing -- */
@@ -223,8 +275,24 @@ static void draw_power_glyph(struct gfx_surface *s, float cx, float cy, uint32_t
     gfx_draw_line_smooth(s, cx, cy - 7.0f, cx, cy - 1.0f, 1.6f, color);
 }
 
+/* A magnifying glass. */
+static void draw_search_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
+{
+    gfx_draw_circle(s, cx - 1.5f, cy - 1.5f, 5.0f, 1.6f, color);
+    gfx_draw_line_smooth(s, cx + 2.2f, cy + 2.2f, cx + 5.5f, cy + 5.5f, 1.8f, color);
+}
+
 static void draw_part_background(struct gfx_surface *s, enum part p)
 {
+    if (p == PART_DESKTOP) {
+        /* Windows 7's corner: set off by a line, lit under the pointer. */
+        struct gfx_rect r = desktop_strip_rect();
+        if (hover == p)
+            gfx_fill_rect(s, r, gfx_rgba(255, 255, 255, pressed == p ? 0x3A : 0x26));
+        gfx_draw_vline(s, r.x, r.y + 4, r.h - 8, gfx_rgba(255, 255, 255, 0x30));
+        gfx_draw_vline(s, r.x - 1, r.y + 4, r.h - 8, gfx_rgba(0, 0, 0, 0x60));
+        return;
+    }
     struct gfx_rect r = pill(part_rect(p));
     if (p == PART_WINDOWS)
         gfx_fill_round_rect(s, r, PILL_RADIUS, PILL_BACKGROUND);
@@ -240,7 +308,7 @@ void panel_draw(struct gfx_surface *s)
     gfx_fill_rect(s, bar, PANEL_BACKGROUND);
     gfx_draw_hline(s, bar.x, bar.y + bar.h - 1, bar.w, PANEL_EDGE);
 
-    for (enum part p = PART_APPS; p <= PART_USER; p++)
+    for (enum part p = PART_FIRST; p <= PART_LAST; p++)
         draw_part_background(s, p);
 
     gfx_draw_text_in(s, desktop.font_bold, apps_rect(), "Applications", GFX_ALIGN_CENTER,
@@ -281,47 +349,25 @@ void panel_draw(struct gfx_surface *s)
     gfx_draw_text_in(s, desktop.font_bold, panel_clock_rect(), clock, GFX_ALIGN_CENTER,
                      FLAT_TEXT);
 
-    struct gfx_rect ur = user_rect();
-    int32_t nw = gfx_text_width(desktop.font, user_name());
-    gfx_draw_text_in(s, desktop.font, gfx_rect_make(ur.x + 12, ur.y, nw, ur.h), user_name(),
-                     GFX_ALIGN_LEFT, FLAT_TEXT);
-    draw_power_glyph(s, (float)(ur.x + 12 + nw + 10) + 7.0f, (float)mid + 0.5f, FLAT_TEXT);
+    /* The right side: the layout in a little outlined box, your name,
+     * search, power. */
+    struct gfx_rect kr = keyboard_rect();
+    struct gfx_rect box = gfx_rect_make(kr.x + 9, mid - 8, kr.w - 18, 16);
+    gfx_draw_round_rect(s, box, 4, 1, gfx_rgba(255, 255, 255, 0xB0));
+    gfx_draw_text_in(s, desktop.font_small, box, layout_code(), GFX_ALIGN_CENTER, FLAT_TEXT);
+    gfx_draw_text_in(s, desktop.font, user_rect(), user_name(), GFX_ALIGN_CENTER, FLAT_TEXT);
+    struct gfx_rect sr = search_rect(), pr = power_rect();
+    draw_search_glyph(s, (float)sr.x + (float)sr.w / 2.0f, (float)mid + 0.5f, FLAT_TEXT);
+    draw_power_glyph(s, (float)pr.x + (float)pr.w / 2.0f, (float)mid + 1.0f, FLAT_TEXT);
 }
 
-/* ------------------------------------------------------ the power menu -- */
-
-enum { PM_NAME, PM_SEPARATOR1, PM_ABOUT, PM_SEPARATOR2, PM_LOG_OFF, PM_RESTART, PM_SHUT_DOWN,
-       PM_COUNT };
-
-static void power_menu_chosen(int index, void *context)
+/* Settings, at one of its pages. */
+static void open_settings(const char *page)
 {
-    (void)context;
-    switch (index) {
-    case PM_ABOUT:     about_open(); break;
-    case PM_LOG_OFF:   log_off(); break;
-    case PM_RESTART:   power_action(POWER_RESTART); break;
-    case PM_SHUT_DOWN: power_action(POWER_OFF); break;
-    default:           break;
-    }
-}
-
-static void open_power_menu(void)
-{
-    const struct menu_item items[PM_COUNT] = {
-        [PM_NAME]       = { user_name(), true, true },
-        [PM_SEPARATOR1] = { NULL, false, false },
-        [PM_ABOUT]      = { "About LearnOS", false, false },
-        [PM_SEPARATOR2] = { NULL, false, false },
-        [PM_LOG_OFF]    = { "Log off", false, false },
-        [PM_RESTART]    = { "Restart", false, false },
-        [PM_SHUT_DOWN]  = { "Shut down", false, false },
-    };
-    struct gfx_rect ur = user_rect();
-    /* Its right edge under the button's (menu_open keeps it on screen). */
-    menu_open(ur.x + ur.w - 180, PANEL_HEIGHT + 4, false, items, PM_COUNT, power_menu_chosen,
-              NULL);
-    user_menu_open = popup.kind == POPUP_MENU;
-    damage(panel_rect());
+    char command[64];
+    snprintf(command, sizeof command, "settings %s", page);
+    if (program_launch(command) < 0)
+        message_box("Settings", "Settings couldn't be started.", "info");
 }
 
 /* ------------------------------------------------- the open-apps list -- */
@@ -728,8 +774,6 @@ void panel_changed(void)
 {
     if (popup.kind == POPUP_WINDOWLIST)
         popup_resize(wl_build());
-    if (popup.kind != POPUP_MENU)
-        user_menu_open = false;
     damage(panel_rect());
 }
 
@@ -739,7 +783,14 @@ static void activate_part(enum part p)
     case PART_APPS:    main_menu_toggle(); break;
     case PART_WINDOWS: window_list_toggle(); break;
     case PART_CLOCK:   calendar_toggle(); break;
-    case PART_USER:    open_power_menu(); break;
+    case PART_KEYBOARD: open_settings("keyboard"); break;
+    case PART_USER:    open_settings("users"); break;
+    case PART_SEARCH:
+        if (popup.kind != POPUP_LAUNCHER)
+            main_menu_toggle();
+        break;
+    case PART_POWER:   quick_toggle(power_rect()); break;
+    case PART_DESKTOP: windows_show_desktop(); break;
     default:           break;
     }
     damage(panel_rect());
@@ -751,10 +802,6 @@ bool panel_pointer(const struct input_event *e)
     enum part p = inside ? part_at(e->x, e->y) : PART_NOTHING;
     if (p != hover) {
         hover = p;
-        damage(panel_rect());
-    }
-    if (popup.kind != POPUP_MENU && user_menu_open) {
-        user_menu_open = false;
         damage(panel_rect());
     }
     if (!inside) {
@@ -802,8 +849,17 @@ uint64_t panel_tick(void)
         strlcpy(last, text, sizeof last);
         damage(panel_rect());
     }
+    /* The keyboard layout can change at any time (`keymap`, Settings):
+     * look every two seconds. */
+    static char last_layout[INPUT_LAYOUT_NAME_MAX];
+    if (strcmp(layout_code(), last_layout) != 0) {
+        strlcpy(last_layout, layout_code(), sizeof last_layout);
+        damage(panel_rect());
+    }
     int64_t seconds = 0;
     unix_time(&seconds);
     uint64_t next = (uint64_t)(60 - seconds % 60) * 1000;
+    if (next > 2000)
+        next = 2000;
     return calendar_tick(next);
 }
