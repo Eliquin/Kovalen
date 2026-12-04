@@ -1,0 +1,148 @@
+/*
+ * fuzz - throws random system calls at the kernel.
+ *
+ *   fuzz [SEED [CALLS]]        default: a seed from the clock, 20000 calls
+ *
+ * syscalltest checks that each bad argument gets the RIGHT answer; this
+ * checks something simpler over far more cases: whatever a program
+ * passes, the kernel survives. Each call is a random system call number
+ * (some out of range) with arguments drawn from a pool of nasty values -
+ * kernel addresses, non-canonical addresses, unmapped pages, read-only
+ * code, the very end of user space, huge sizes, random handles - mixed
+ * with sensible ones (a real buffer, real paths), so the calls get past
+ * the first checks and into the code behind them.
+ *
+ * Left out, because they would end the run rather than test anything:
+ * exit, spawn (random programs might run forever), power, ending other
+ * programs and logging out. Calls that can wait get a zero timeout.
+ *
+ * Run it as an ordinary user: then it can damage nothing but its own
+ * files in /tmp (fz*), which it deletes at the end. Exit code 0 = it got
+ * through every call (the kernel test also checks the kernel is fine).
+ * The seed is printed: the same seed makes the same calls again.
+ */
+#include "learnos.h"
+
+static uint64_t state;
+
+static uint64_t next(void)                  /* xorshift64* */
+{
+    state ^= state >> 12;
+    state ^= state << 25;
+    state ^= state >> 27;
+    return state * 0x2545F4914F6CDD1Dull;
+}
+
+static uint64_t below(uint64_t n) { return next() % n; }
+
+static uint8_t buffer[65536] __attribute__((aligned(4096)));
+
+static const char *const paths[] = {
+    "/tmp/fz", "/tmp/fz1", "/tmp/fzdir", "/tmp/fzdir/inner", "/tmp", "/",
+    "/bin/hello", "/bin", "/home", "/home/root", "/disk", "/config",
+    "/res/defaults/desktop.conf", "", ".", "..", "/tmp/../tmp/fz", "//tmp//fz",
+    "/nonexistent/x", "fz_relative",
+};
+
+/* A value for one argument. */
+static uint64_t argument(void)
+{
+    switch (below(24)) {
+    case 0:  return 0;
+    case 1:  return 1;
+    case 2:  return (uint64_t)-1;
+    case 3:  return below(8);
+    case 4:  return below(64);                          /* handles, small sizes */
+    case 5:  return (uint64_t)buffer;                   /* a real buffer */
+    case 6:  return (uint64_t)buffer + below(sizeof buffer);
+    case 7:  return (uint64_t)paths[below(sizeof paths / sizeof paths[0])];
+    case 8:  return (uint64_t)paths[below(sizeof paths / sizeof paths[0])];
+    case 9:  return 0xffffffff80000000ull + below(1u << 20);   /* the kernel */
+    case 10: return 0xffff800000000000ull + below(1u << 30);   /* all of RAM */
+    case 11: return 0x0000800000000000ull - below(64);         /* end of user space */
+    case 12: return 0x0000900000000000ull;                     /* non-canonical */
+    case 13: return 0x1000;                                     /* unmapped */
+    case 14: return (uint64_t)&next;                            /* read-only code */
+    case 15: return (uint64_t)buffer + sizeof buffer - below(16); /* runs off the end */
+    case 16: return 1ull << below(64);                          /* a power of two */
+    case 17: return sizeof buffer;
+    case 18: return 0x7fffffff;
+    case 19: return 0x80000000ull;
+    case 20: return 4096;
+    case 21: return 16;
+    default: return next();
+    }
+}
+
+/* Sometimes fill the buffer with garbage: it is passed as a struct. */
+static void stir_buffer(void)
+{
+    size_t at = below(sizeof buffer - 256);
+    for (size_t i = 0; i < 256; i++)
+        buffer[at + i] = (uint8_t)next();
+}
+
+static uint64_t number(const char *text)
+{
+    uint64_t value = 0;
+    for (; *text >= '0' && *text <= '9'; text++)
+        value = value * 10 + (uint64_t)(*text - '0');
+    return value;
+}
+
+int main(int argc, char **argv)
+{
+    uint64_t seed = argc > 1 ? number(argv[1]) : uptime_ms() * 2654435761u;
+    uint64_t calls = argc > 2 ? number(argv[2]) : 20000;
+    if (seed == 0)
+        seed = 1;
+    state = seed;
+    printf("fuzz: seed %lu, %lu calls\n", (unsigned long)seed, (unsigned long)calls);
+    file_delete("/tmp/fz");
+
+    for (uint64_t i = 0; i < calls; i++) {
+        if (below(8) == 0)
+            stir_buffer();
+        uint64_t n = below(SYS_COUNT + 4);
+        if (below(64) == 0)
+            n = next();                                 /* far out of range */
+        uint64_t a[5];
+        for (int k = 0; k < 5; k++)
+            a[k] = argument();
+
+        switch (n) {
+        case SYS_EXIT: case SYS_SPAWN: case SYS_POWER:
+        case SYS_PROCESS_END: case SYS_CONSOLE_READ:
+            continue;
+        case SYS_CONSOLE_WRITE:  a[1] &= 3; break;      /* checked, but not 64 KiB of noise */
+        case SYS_TERMINAL_WRITE: a[2] &= 3; break;
+        case SYS_SLEEP:          a[0] = below(3); break;
+        case SYS_WAIT:           a[2] |= WAIT_NO_HANG; break;
+        case SYS_PORT_RECEIVE:   a[4] = 0; break;
+        case SYS_INPUT_READ:     a[3] = 0; break;
+        case SYS_HANDLE_WAIT:    a[2] = 0; break;
+        case SYS_LOGIN:          a[0] = a[0] == LOGIN_LOGOUT ? LOGIN_INFO : a[0]; break;
+        default: break;
+        }
+        syscall5(n, a[0], a[1], a[2], a[3], a[4]);
+    }
+
+    /* Tidy up what it may have made (as itself: only its own). */
+    chdir("/");
+    for (int h = 0; h < 256; h++)
+        syscall1(SYS_HANDLE_CLOSE, h);
+    /* Files or folders, perhaps chmod'ed to nothing: deepest first. */
+    static const char *const made[] = {
+        "/tmp/fzdir/inner/fz_relative", "/tmp/fzdir/fz_relative", "/tmp/fzdir/inner",
+        "/tmp/fzdir", "/tmp/fz", "/tmp/fz1", "/tmp/fz_relative",
+    };
+    size_t count = sizeof made / sizeof made[0];
+    for (size_t i = count; i-- > 0;)                /* open up: outermost first */
+        file_chmod(made[i], 0700);
+    for (size_t i = 0; i < count; i++) {            /* remove: deepest first */
+        file_delete(made[i]);
+        dir_delete(made[i]);
+    }
+    printf("fuzz: survived %lu calls\n", (unsigned long)calls);
+    return 0;
+}

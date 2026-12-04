@@ -62,6 +62,12 @@ struct shm;
 #define USER_STACK_TOP     0x00007fffffff0000ull
 #define USER_STACK_PAGES   64                      /* 256 KiB                     */
 
+/* Address space layout randomisation: each program's stack top is moved
+ * down, and its mapped memory (heap, shared memory) up, by a random
+ * number of pages, so an attacker can't know where they are. */
+#define ASLR_STACK_PAGES   (1ull << 22)            /* stack: up to 16 GiB lower   */
+#define ASLR_MAP_PAGES     (1ull << 28)            /* map area: up to 1 TiB higher */
+
 /* At most this much private memory per process (256 MiB)... */
 #define PROCESS_MEMORY_LIMIT_PAGES 65536
 /* ...and programs can never take the last 2 MiB of RAM: the kernel needs
@@ -155,6 +161,8 @@ struct process {
 
     /* How to start: filled in by process_spawn for the first jump. */
     uint64_t           start_entry;
+    uint64_t           stack_top;    /* USER_STACK_TOP minus a random amount */
+    uint64_t           map_base;     /* USER_MAP_START plus a random amount  */
     uint64_t           start_stack;
     uint64_t           start_argc;
     uint64_t           start_argv;

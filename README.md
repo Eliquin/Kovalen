@@ -68,9 +68,11 @@ understand all of it.
   (the kernel never runs or reads program memory by accident; programs
   can't learn where the kernel's tables are), and a kernel built with a
   random stack canary: an overflow on a kernel stack is caught before
-  the function returns
+  the function returns. Each program's stack and memory are placed at
+  random addresses (ASLR), and `fuzz` throws thousands of random system
+  calls at the kernel as an ordinary user, in every test run
 - A small C library for programs (`user/`), and programs to try:
-  `hello`, `greet`, `crashme` (18 ways to crash), `spin`, `inputtest` (shows
+  `hello`, `greet`, `crashme` (18 ways to crash), `fuzz` (random system calls), `spin`, `inputtest` (shows
   every keyboard and mouse event), `gfxdemo` and `imgview` (graphical, in
   windows), the `desktop` itself, and test programs
 - **Desktop apps**, each with a built-in self-test (`<app> --selftest`):

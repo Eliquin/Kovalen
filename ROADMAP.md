@@ -98,7 +98,12 @@ kernel and other apps keep running.
 - [x] UMIP when the CPU has it: programs can't read where the GDT/IDT are
       (`sgdt`, `sidt`, ...); the kernel built with `-fstack-protector-strong`
       and a canary picked at boot (RDRAND), so a stack overflow stops the
-      kernel with a report naming the function
+      kernel with a report naming the function; every CPU has them, not
+      just the boot CPU (the others used to be set up too early and had
+      none)
+- [x] ASLR: each program's stack top and mapped memory start at random
+      addresses (22 and 28 bits); `fuzz`: random system calls with nasty
+      arguments, run as a user in the kernel tests, checking nothing leaks
 - [x] System calls via the `syscall` instruction; every argument checked
 - [x] Load programs from ELF files (strictly validated, W^X per page);
       the bootloader loads them as modules until we have a disk (Stage 5)

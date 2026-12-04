@@ -147,18 +147,21 @@ static void remove_region(struct process *p, struct vm_region *region)
 }
 
 /*
- * First fit: the lowest free range in the map area, with an unmapped
+ * First fit: the lowest free range in the map area from the process's
+ * random base (ASLR, process.h) up, with an unmapped
  * guard page after the previous region, so running off the end of one
  * mapping faults instead of silently entering the next.
  */
 static int find_free_range(struct process *p, size_t pages, uintptr_t *start_out)
 {
-    uintptr_t candidate = USER_MAP_START;
+    uintptr_t base = p->map_base >= USER_MAP_START && p->map_base < USER_MAP_END
+                   ? p->map_base : USER_MAP_START;
+    uintptr_t candidate = base;
     list_for_each(node, &p->regions) {
         struct vm_region *r = list_entry(node, struct vm_region, node);
         uintptr_t r_end = r->start + r->pages * PAGE_SIZE;
-        if (r_end + PAGE_SIZE <= USER_MAP_START)
-            continue;                         /* below the map area */
+        if (r_end + PAGE_SIZE <= base)
+            continue;                         /* below where we look */
         if (r->start >= candidate + (pages + 1) * PAGE_SIZE)
             break;                            /* the gap before r is big enough */
         if (r_end + PAGE_SIZE > candidate)

@@ -124,6 +124,7 @@ static void protections_setup(void)
         umip_enabled = true;
     }
     write_cr4(cr4);
+    this_cpu()->cr4 = read_cr4();
 }
 
 static void syscall_setup(void)
@@ -163,6 +164,7 @@ void user_mode_init_cpu(void)
     if (umip_enabled)
         cr4 |= CR4_UMIP;
     write_cr4(cr4);
+    this_cpu()->cr4 = read_cr4();
     syscall_setup();
 }
 

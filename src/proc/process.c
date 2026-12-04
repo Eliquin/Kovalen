@@ -30,6 +30,7 @@
 #include "lib/errno.h"
 #include "lib/panic.h"
 #include "lib/kprintf.h"
+#include "lib/random.h"
 
 #define PROCESS_MAGIC 0x50524f4345535321ull     /* "PROCESS!" */
 
@@ -166,7 +167,7 @@ static void process_discard(struct process *p)
 /*
  * Put the arguments on the new program's stack:
  *
- *   USER_STACK_TOP  -> +---------------------------+
+ *   p->stack_top    -> +---------------------------+
  *                      | "hello\0" "world\0" ...   |  the strings
  *                      +---------------------------+
  *                      | argv[0] argv[1] ... NULL  |  pointers to them
@@ -184,7 +185,7 @@ static int push_arguments(struct process *p, const char *const *argv, size_t arg
     if (strings_size > SPAWN_MAX_ARG_BYTES)
         return -E2BIG;
 
-    uint64_t strings = ALIGN_DOWN(USER_STACK_TOP - strings_size, 8);
+    uint64_t strings = ALIGN_DOWN(p->stack_top - strings_size, 8);
     uint64_t pointers = strings - (argc + 1) * sizeof(uint64_t);
     uint64_t rsp = ALIGN_DOWN(pointers, 16);
     if (pointers - rsp < 8)
@@ -293,10 +294,15 @@ int process_spawn_as(const char *program, const char *const *argv, size_t argc,
         terminal_get(p->terminal);
     /* `path` is normalised, so "/bin/../disk/x" can't pass for /bin. */
     p->system_program = strncmp(path, "/bin/", 5) == 0;
+    /* ASLR (process.h): where its stack and its mapped memory go. */
+    uint64_t random[2];
+    random_bytes(random, sizeof random);
+    p->stack_top = USER_STACK_TOP - (random[0] % ASLR_STACK_PAGES) * PAGE_SIZE;
+    p->map_base = USER_MAP_START + (random[1] % ASLR_MAP_PAGES) * PAGE_SIZE;
     err = elf_load(p, image, image_size, &p->start_entry);
     kfree(image);                       /* elf_load copied what it needs */
     if (err == 0)
-        err = process_map_fixed(p, USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE,
+        err = process_map_fixed(p, p->stack_top - USER_STACK_PAGES * PAGE_SIZE,
                                 USER_STACK_PAGES, VMM_WRITE, REGION_STACK);
     if (err == 0)
         err = push_arguments(p, argv, argc);

@@ -111,11 +111,17 @@ void ap_main(struct cpu *c)
     gdt_init_cpu(c, c->ist_tops);
     idt_load();
     vmm_init_cpu();                 /* PAT, write protection, global pages */
-    user_mode_init_cpu();           /* FPU, SMEP/SMAP, the syscall MSRs */
     __atomic_store_n(&c->parked, true, __ATOMIC_RELEASE);
 
     while (!__atomic_load_n(&c->go, __ATOMIC_ACQUIRE))
         cpu_relax();
+
+    /* FPU, SMEP/SMAP/UMIP, the syscall MSRs - only now: the CPUs are
+     * parked early in the boot, long before the boot CPU's
+     * user_mode_init() decides which protections the machine has. Done
+     * while parked, they copied "none", and only the boot CPU was
+     * protected. */
+    user_mode_init_cpu();
 
     lapic_enable(false);
     lapic_timer_start();

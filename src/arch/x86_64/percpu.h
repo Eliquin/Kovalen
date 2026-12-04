@@ -101,6 +101,10 @@ struct cpu {
      * CPU loses ticks while its host thread is descheduled. */
     volatile uint64_t  ticks_charged;
 
+    /* CR4 as this CPU left user_mode_init(_cpu): which protections (SMEP,
+     * SMAP, UMIP) it really has on. For the tests and crash reports. */
+    uint64_t           cr4;
+
     /* Its own segment tables (gdt.c): the TSS holds this CPU's kernel stack
      * for interrupts from user mode and its emergency stacks, and every
      * CPU's GDT needs its own TSS entry (loading a TSS marks the entry
