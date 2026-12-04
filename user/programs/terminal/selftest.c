@@ -1,11 +1,21 @@
 /*
- * selftest.c - `terminal --selftest`: the text grid, without a window.
+ * selftest.c - `terminal --selftest`: the Terminal's models, without a
+ * window or a shell.
  *
- * Feeds the grid what the shell sends and checks what it would show -
- * the text (grid_text) and where the cursor is. Exit code: the number of
- * failed checks (0: all passed). The kernel runs it (terminal_test.c).
+ *   the grid      feed it what the shell sends, check what it would show
+ *                 (grid_text), where the cursor is, titles, the bell,
+ *                 "Clear", a changed scrollback length
+ *   selecting     words and lines (double / triple click), dragging
+ *   find          matches, also over a wrapped line, case, next/previous
+ *   tabs          adding, closing, which one is active, labels
+ *   schemes       every scheme's text and bright colours readable
+ *   preferences   parsing terminal.conf's words and numbers
+ *
+ * Exit code: the number of failed checks (0: all passed). The kernel runs
+ * it (src/proc/terminal_test.c).
  */
 #include "learnos.h"
+#include "settings.h"
 #include "terminal.h"
 
 static int failures, checks;
@@ -29,6 +39,11 @@ static void check_int(const char *what, long expected, long got)
     }
 }
 
+static void check(const char *what, bool ok)
+{
+    check_int(what, 1, ok ? 1 : 0);
+}
+
 /* The whole screen as text. */
 static const char *screen(struct grid *g)
 {
@@ -41,6 +56,14 @@ static const char *screen(struct grid *g)
     return text;
 }
 
+/* The text between two places. */
+static const char *between(struct grid *g, struct grid_pos a, struct grid_pos b)
+{
+    static char text[1024];
+    grid_text(g, a.line, a.col, b.line, b.col, text, sizeof text);
+    return text;
+}
+
 static void feed(struct grid *g, const char *text)
 {
     grid_feed(g, text, strlen(text));
@@ -49,7 +72,7 @@ static void feed(struct grid *g, const char *text)
 static bool fresh(struct grid *g, int32_t cols, int32_t rows)
 {
     grid_free(g);
-    if (grid_init(g, cols, rows) < 0) {
+    if (grid_init(g, cols, rows, GRID_HISTORY_MIN) < 0) {
         failures++;
         printf("terminal selftest FAILED: no memory for a grid\n");
         return false;
@@ -57,115 +80,434 @@ static bool fresh(struct grid *g, int32_t cols, int32_t rows)
     return true;
 }
 
+/* ------------------------------------------------------------ grid -- */
+
+static void test_grid(struct grid *g)
+{
+    /* Plain text and new lines. */
+    if (!fresh(g, 20, 5))
+        return;
+    feed(g, "hello\nworld");
+    check_text("two lines", "hello\nworld", screen(g));
+    check_int("cursor row", 1, g->row);
+    check_int("cursor col", 5, g->col);
+
+    /* \r and \b (back and erase), as the line editor uses them. */
+    feed(g, "\rW");
+    check_text("carriage return", "hello\nWorld", screen(g));
+    feed(g, "\b");
+    check_text("backspace erases", "hello\n orld", screen(g));
+    check_int("backspace col", 0, g->col);
+    feed(g, "\b");
+    check_int("backspace at the start goes up: row", 0, g->row);
+    check_int("backspace at the start goes up: col", 19, g->col);
+
+    /* Escape codes: left (wrapping to the line above), erase line. */
+    if (!fresh(g, 10, 4))
+        return;
+    feed(g, "abcdefghijKL");            /* 10 columns: wraps after j */
+    check_int("wrapped row", 1, g->row);
+    check_int("wrapped col", 2, g->col);
+    feed(g, "\x1b[3D");
+    check_int("left wraps up: row", 0, g->row);
+    check_int("left wraps up: col", 9, g->col);
+    feed(g, "\x1b[K");
+    /* (Still one wrapped line: the blank is copied too.) */
+    check_text("erase to end of line", "abcdefghi KL", screen(g));
+
+    /* A wrapped line copies as one. */
+    if (!fresh(g, 4, 4))
+        return;
+    feed(g, "abcdef\nxy");
+    check_text("wrapped line copies whole", "abcdef\nxy", screen(g));
+
+    /* Colours. */
+    if (!fresh(g, 20, 4))
+        return;
+    feed(g, "\x1b[92mA\x1b[0mB\x1b[91;1mC");
+    check_int("bright green", 10, grid_line(g, grid_top(g))[0].fg);
+    check_int("reset", GRID_DEFAULT, grid_line(g, grid_top(g))[1].fg);
+    check_int("last of several", 9, grid_line(g, grid_top(g))[2].fg);
+    check_text("colour codes don't show", "ABC", screen(g));
+
+    /* Cursor position, save / restore, erase screen. */
+    feed(g, "\x1b[3;5HX\x1b[s\x1b[1;1HY\x1b[uZ");
+    check_text("positioning", "YBC\n\n    XZ", screen(g));
+    feed(g, "\x1b[2J");
+    check_text("erase screen", "", screen(g));
+
+    /* UTF-8, also split over two feeds; a broken sequence shows U+FFFD. */
+    if (!fresh(g, 20, 3))
+        return;
+    feed(g, "caf\xc3");
+    feed(g, "\xa9 \xe2\x82\xac");
+    check_text("utf-8", "caf\xc3\xa9 \xe2\x82\xac", screen(g));
+    feed(g, " \xc3x");
+    check_text("broken utf-8", "caf\xc3\xa9 \xe2\x82\xac \xef\xbf\xbdx", screen(g));
+    feed(g, "\x1b[5ZQ");                /* unknown code: swallowed */
+    check_text("unknown escape", "caf\xc3\xa9 \xe2\x82\xac \xef\xbf\xbdxQ", screen(g));
+
+    /* Scrolling into the history; \f keeps the old screen there. */
+    if (!fresh(g, 10, 3))
+        return;
+    feed(g, "1\n2\n3\n4\n5");
+    check_text("scrolled", "3\n4\n5", screen(g));
+    check_int("history", 2, (long)(grid_top(g) - grid_oldest(g)));
+    feed(g, "\f");
+    check_text("cleared", "", screen(g));
+    char old[64];
+    grid_text(g, grid_oldest(g), 0, grid_oldest(g) + 4, 10, old, sizeof old);
+    check_text("old screen in the history", "1\n2\n3\n4\n5", old);
+
+    /* Tabs. */
+    if (!fresh(g, 20, 2))
+        return;
+    feed(g, "a\tb");
+    check_int("tab stop", 9, g->col);
+
+    /* Resizing: smaller keeps the cursor's line in view, larger adds
+     * room; the cursor stays on its line. */
+    if (!fresh(g, 10, 6))
+        return;
+    feed(g, "a\nb\nc");
+    grid_resize(g, 10, 2);
+    check_text("smaller", "b\nc", screen(g));
+    check_int("smaller: cursor row", 1, g->row);
+    grid_resize(g, 10, 6);
+    check_int("larger: cursor row", 2, g->row);
+    check_text("larger", "a\nb\nc", screen(g));
+    grid_resize(g, 3, 6);
+    check_int("narrower: cursor col", 1, g->col);
+
+    /* The history is a ring: very long output keeps the newest lines. */
+    if (!fresh(g, 10, 3))
+        return;
+    for (unsigned i = 0; i < g->history + 50; i++)
+        feed(g, "line\n");
+    check_int("history is bounded", (long)g->history - 3, (long)(grid_top(g) - grid_oldest(g)));
+}
+
+/* Titles, the folder, the bell, Clear, the scrollback length. */
+static void test_grid_extras(struct grid *g)
+{
+    if (!fresh(g, 30, 4))
+        return;
+    feed(g, "a\x1b]0;my title\x07" "b");
+    check_text("ESC ] 0 sets the title", "my title", g->title);
+    check_text("... and doesn't show", "ab", screen(g));
+    feed(g, "\x1b]2;other\x1b\\c");
+    check_text("ESC ] 2, ended by ESC \\", "other", g->title);
+    feed(g, "\x1b]7;file://learnos/disk/my%20docs\x07");
+    check_text("ESC ] 7 gives the folder", "/disk/my docs", g->cwd);
+    feed(g, "\x1b]7;/plain/path\x07");
+    check_text("... also a plain path", "/plain/path", g->cwd);
+    uint64_t changes = g->title_changes;
+    feed(g, "\x1b]0;split ");
+    feed(g, "in two\x07");
+    check_text("a title over two feeds", "split in two", g->title);
+    check_int("title changes counted", (long)changes + 1, (long)g->title_changes);
+    feed(g, "\x1b]0;bad\x01title\x07");
+    check_text("control bytes in a title become spaces", "bad title", g->title);
+    feed(g, "\x1b]99;unknown\x07" "d");
+    check_text("unknown ESC ] codes are swallowed", "abcd", screen(g));
+    uint64_t bells = g->bells;
+    feed(g, "\a\a");
+    check_int("the bell is counted", (long)bells + 2, (long)g->bells);
+    check_text("... and doesn't show", "abcd", screen(g));
+
+    /* Clear keeps only the cursor's line, at the top. */
+    if (!fresh(g, 10, 4))
+        return;
+    feed(g, "1\n2\n3\n4\n5\n$ typed");
+    grid_clear(g);
+    check_text("clear keeps the prompt line", "$ typed", screen(g));
+    check_int("clear: nothing to scroll back to", 0, (long)(grid_top(g) - grid_oldest(g)));
+    check_int("clear: cursor row", 0, g->row);
+    check_int("clear: cursor col", 7, g->col);
+    /* ... also when that line wrapped. */
+    feed(g, "abcdefgh");                /* "$ typedabc|defgh" */
+    grid_clear(g);
+    check_text("clear keeps a wrapped prompt line", "$ typedabcdefgh", screen(g));
+    check_int("clear: wrapped cursor row", 1, g->row);
+
+    /* A different scrollback length keeps the newest lines. */
+    if (!fresh(g, 10, 3))
+        return;
+    for (int i = 0; i < 700; i++) {
+        char line[16];
+        snprintf(line, sizeof line, "%d\n", i);
+        feed(g, line);
+    }
+    check_int("set history", 0, grid_set_history(g, 1000));
+    check_int("longer: the lines kept", 500 - 3, (long)(grid_top(g) - grid_oldest(g)));
+    char text[16];
+    grid_text(g, grid_oldest(g), 0, grid_oldest(g), 10, text, sizeof text);
+    check_text("longer: the oldest kept", "201", text);
+    check_text("longer: the screen", "698\n699", screen(g));
+    check_int("shorter", 0, grid_set_history(g, 100));     /* (at least the minimum) */
+    check_int("shorter: the minimum", GRID_HISTORY_MIN, (long)g->history);
+    for (int i = 0; i < 600; i++)
+        feed(g, "x\n");
+    check_int("after more output", GRID_HISTORY_MIN - 3, (long)(grid_top(g) - grid_oldest(g)));
+}
+
+/* ------------------------------------------------------- selecting -- */
+
+static void test_selecting(struct grid *g)
+{
+    if (!fresh(g, 20, 4))
+        return;
+    feed(g, "ls /disk/my_docs; echo hi\n");
+    uint64_t line = grid_top(g);
+    struct grid_pos from, to;
+    grid_word_at(g, (struct grid_pos){ line, 6 }, &from, &to);
+    check_text("double-click a path", "/disk/my_docs", between(g, from, to));
+    grid_word_at(g, (struct grid_pos){ line, 16 }, &from, &to);
+    check_text("a ';' is a word of its own", ";", between(g, from, to));
+    grid_word_at(g, (struct grid_pos){ line, 0 }, &from, &to);
+    check_text("the first word", "ls", between(g, from, to));
+    /* Wrapped: the line was 25 characters on a 20-column grid. */
+    grid_word_at(g, (struct grid_pos){ line + 1, 1 }, &from, &to);
+    check_text("a word over a wrap", "echo", between(g, from, to));
+    grid_line_at(g, line + 1, &from, &to);
+    check_text("triple-click the whole wrapped line", "ls /disk/my_docs; echo hi",
+               between(g, from, to));
+
+    /* Selecting by words, dragging forwards and backwards. */
+    struct tab *t = calloc(1, sizeof *t);
+    if (t == NULL || grid_init(&t->grid, 40, 3, GRID_HISTORY_MIN) < 0) {
+        free(t);
+        check("no memory for a tab", false);
+        return;
+    }
+    feed(&t->grid, "one two three four");
+    uint64_t l = grid_top(&t->grid);
+    tab_select_start(t, (struct grid_pos){ l, 5 }, SELECT_WORDS);
+    check("double-click selects at once", t->selected);
+    check_text("the word", "two", between(&t->grid, t->anchor, t->end));
+    tab_select_to(t, (struct grid_pos){ l, 15 });
+    struct grid_pos a, b;
+    tab_selection(t, &a, &b);
+    check_text("drag on by words", "two three four", between(&t->grid, a, b));
+    tab_select_to(t, (struct grid_pos){ l, 1 });
+    tab_selection(t, &a, &b);
+    check_text("drag back by words", "one two", between(&t->grid, a, b));
+    tab_select_start(t, (struct grid_pos){ l, 2 }, SELECT_CHARS);
+    check("a click alone selects nothing", !t->selected);
+    tab_select_to(t, (struct grid_pos){ l, 6 });
+    tab_selection(t, &a, &b);
+    check_text("drag by characters", "e tw", between(&t->grid, a, b));
+    tab_select_all(t);
+    tab_selection(t, &a, &b);
+    check_text("select all", "one two three four", between(&t->grid, a, b));
+    grid_free(&t->grid);
+    free(t);
+}
+
+/* ------------------------------------------------------------ find -- */
+
+static void test_find(struct grid *g)
+{
+    if (!fresh(g, 10, 4))
+        return;
+    feed(g, "cat dog\nCat\nconcatenate\n");     /* "concatenat|e" wraps */
+    struct finder f;
+    finder_init(&f);
+    strlcpy(f.query, "cat", sizeof f.query);
+    check_int("find runs", 0, finder_run(&f, g));
+    check_int("three without case", 3, (long)f.count);
+    f.match_case = true;
+    finder_run(&f, g);
+    check_int("two with case", 2, (long)f.count);
+    uint64_t top = grid_oldest(g);
+    check_int("a match's cell", 1, finder_cell(&f, top, 1, g->cols));
+    check_int("not a match", 0, finder_cell(&f, top, 5, g->cols));
+
+    /* Across the wrap. */
+    strlcpy(f.query, "tenate", sizeof f.query);
+    f.searched = false;
+    finder_run(&f, g);
+    check_int("found over a wrapped line", 1, (long)f.count);
+    check_int("its last cell is on the next row", 1, finder_cell(&f, top + 3, 0, g->cols));
+
+    /* Next / previous, and the current one. */
+    f.match_case = false;
+    strlcpy(f.query, "cat", sizeof f.query);
+    finder_run(&f, g);
+    finder_pick_near(&f, top + 3, g->cols);
+    check_int("picked the last one above", 2, f.current);
+    check_int("the current one shows as such", 2, finder_cell(&f, top + 2, 4, g->cols));
+    finder_step(&f, 1);
+    check_int("next wraps around", 0, f.current);
+    finder_step(&f, -1);
+    check_int("previous wraps back", 2, f.current);
+    check_int("its line", (long)(top + 2), (long)finder_current_line(&f, g->cols));
+    /* More output: the same match stays current. */
+    feed(g, "more cat\n");
+    check("stale after output", finder_stale(&f, g));
+    finder_run(&f, g);
+    check_int("four now", 4, (long)f.count);
+    check_int("still the same one", 2, f.current);
+    /* UTF-8 and Latin-1 case. */
+    feed(g, "\xc3\x89t\xc3\xa9\n");                 /* Été */
+    strlcpy(f.query, "\xc3\xa9t\xc3\xa9", sizeof f.query);   /* été */
+    finder_run(&f, g);
+    check_int("accented, without case", 1, (long)f.count);
+    strlcpy(f.query, "", sizeof f.query);
+    finder_run(&f, g);
+    check_int("an empty query finds nothing", 0, (long)f.count);
+    finder_free(&f);
+}
+
+/* ------------------------------------------------------------ tabs -- */
+
+static void test_tabs(void)
+{
+    struct tab_list l = { .count = 0, .active = -1 };
+    static struct tab tabs[TABS_MAX + 1];
+    memset(tabs, 0, sizeof tabs);
+    check("add the first", tabs_add(&l, &tabs[0]));
+    check("add a second", tabs_add(&l, &tabs[1]));
+    check_int("the new one is active", 1, l.active);
+    tabs_activate(&l, 0);
+    tabs_add(&l, &tabs[2]);
+    check("added right after the active one", l.tabs[1] == &tabs[2] && l.tabs[2] == &tabs[1]);
+    check_int("... and active", 1, l.active);
+    tabs_cycle(&l, 1);
+    check_int("next", 2, l.active);
+    tabs_cycle(&l, 1);
+    check_int("next wraps", 0, l.active);
+    tabs_cycle(&l, -1);
+    check_int("previous wraps", 2, l.active);
+    /* Closing the active one: its right neighbour (or the last). */
+    tabs_activate(&l, 1);
+    check("remove gives the tab", tabs_remove(&l, 1) == &tabs[2]);
+    check_int("count", 2, l.count);
+    check_int("the right neighbour is active", 1, l.active);
+    tabs_remove(&l, 1);
+    check_int("the last one closed: the one left", 0, l.active);
+    tabs_add(&l, &tabs[3]);
+    tabs_activate(&l, 1);
+    tabs_remove(&l, 0);
+    check_int("one before the active closed: same tab active", 0, l.active);
+    check("... which is the same tab", l.tabs[0] == &tabs[3]);
+    check("a bad index", tabs_remove(&l, 5) == NULL);
+    tabs_remove(&l, 0);
+    check_int("none left", -1, l.active);
+    for (int i = 0; i < TABS_MAX; i++)
+        tabs_add(&l, &tabs[i]);
+    check("full", !tabs_add(&l, &tabs[TABS_MAX]));
+
+    /* Labels. */
+    char label[64];
+    struct tab *t = &tabs[0];
+    memset(t, 0, sizeof *t);
+    tab_label(t, label, sizeof label);
+    check_text("no title yet", "Terminal", label);
+    strlcpy(t->grid.cwd, "/disk/docs", sizeof t->grid.cwd);
+    tab_label(t, label, sizeof label);
+    check_text("the folder's name", "docs", label);
+    strlcpy(t->grid.title, "/", sizeof t->grid.title);
+    tab_label(t, label, sizeof label);
+    check_text("the root", "/", label);
+    strlcpy(t->grid.title, "/disk/", sizeof t->grid.title);
+    tab_label(t, label, sizeof label);
+    check_text("a trailing slash", "disk", label);
+    strlcpy(t->grid.title, "greet", sizeof t->grid.title);
+    tab_label(t, label, sizeof label);
+    check_text("a program's title", "greet", label);
+}
+
+/* --------------------------------------------- schemes, preferences -- */
+
+static void test_schemes_and_prefs(void)
+{
+    for (int i = 0; i < SCHEME_COUNT; i++) {
+        const struct scheme *s = &schemes[i];
+        char what[96];
+        snprintf(what, sizeof what, "%s: the text is readable", s->name);
+        check(what, scheme_contrast(s->foreground, s->background) >= 450);
+        /* The prompt's colours (bright green, red, white) and the other
+         * bright ones: at least 3:1. */
+        for (int c = 9; c < 16; c++) {
+            snprintf(what, sizeof what, "%s: bright colour %d is readable", s->name, c);
+            check(what, scheme_contrast(s->colors[c], s->background) >= 300);
+        }
+        snprintf(what, sizeof what, "%s: selected text is readable", s->name);
+        check(what, scheme_contrast(s->foreground, s->selection) >= 300);
+        snprintf(what, sizeof what, "%s: found text is readable", s->name);
+        check(what, scheme_contrast(s->foreground, s->match) >= 300);
+        snprintf(what, sizeof what, "%s: the current match is readable", s->name);
+        check(what, scheme_contrast(s->background, s->match_current) >= 300);
+        check("found by its id", scheme_find(s->id) == s);
+    }
+    check("an unknown scheme gives the first", scheme_find("nope") == &schemes[0]);
+    check_int("black on white", 2100, (long)scheme_contrast(0x000000, 0xFFFFFF));
+
+    struct prefs p;
+    prefs_defaults(&p);
+    check_text("default scheme", "pantheon", p.scheme);
+    enum cursor_shape shape = CURSOR_BLOCK;
+    check("parse bar", prefs_parse_cursor("bar", &shape) && shape == CURSOR_BAR);
+    check("parse nonsense", !prefs_parse_cursor("round", &shape) && shape == CURSOR_BAR);
+    enum right_click rc = RIGHT_CLICK_MENU;
+    check("parse copy-paste",
+          prefs_parse_right_click("copy-paste", &rc) && rc == RIGHT_CLICK_COPY_PASTE);
+    check_text("cursor names", "underline", prefs_cursor_name(CURSOR_UNDERLINE));
+    check_int("scrollback rounds down", 2000, prefs_nearest_scrollback(4999));
+    check_int("scrollback at least the smallest", 1000, prefs_nearest_scrollback(3));
+    check_int("scrollback at most the largest", 10000, prefs_nearest_scrollback(99999));
+    check_int("font 15 -> 14", 14, prefs_nearest_font(15));
+    check_int("font 40 -> 16", 16, prefs_nearest_font(40));
+
+    /* Through the settings library: values set in memory (never saved:
+     * this domain has no file). */
+    struct settings *s = settings_open("terminal-selftest");
+    check("settings open", s != NULL);
+    settings_set_string(s, "appearance", "scheme", "solarized-dark");
+    settings_set_int(s, "appearance", "font_size", 14);
+    settings_set_string(s, "appearance", "cursor", "underline");
+    settings_set_int(s, "behavior", "scrollback", 5000);
+    settings_set_string(s, "behavior", "right_click", "sideways");    /* bad */
+    settings_set_bool(s, "behavior", "copy_on_select", true);
+    settings_set_int(s, "window", "width", 50);                       /* too small */
+    prefs_load(&p, s);
+    check_text("loaded scheme", "solarized-dark", p.scheme);
+    check_int("loaded font", 14, p.font_size);
+    check_int("loaded cursor", CURSOR_UNDERLINE, p.cursor);
+    check_int("loaded scrollback", 5000, (long)p.scrollback);
+    check_int("a bad word: the default", RIGHT_CLICK_MENU, p.right_click);
+    check("loaded copy on select", p.copy_on_select);
+    check_int("a bad width: the default", 0, p.width);
+    settings_set_string(s, "appearance", "scheme", "no-such-scheme");
+    prefs_load(&p, s);
+    check_text("an unknown scheme: the default", "pantheon", p.scheme);
+    /* Storing writes only what changed. */
+    struct prefs was = p, now = p;
+    now.cursor_blink = !was.cursor_blink;
+    settings_remove(s, "appearance", "cursor");
+    check_int("store", 0, prefs_store(&now, &was, s));
+    check("the change is stored",
+          settings_get_bool(s, "appearance", "cursor_blink", was.cursor_blink) ==
+              now.cursor_blink);
+    check("what didn't change is not",
+          settings_type_of(s, "appearance", "cursor", NULL) != SETTINGS_STRING ||
+              strcmp(settings_get_string(s, "appearance", "cursor", ""), "underline") != 0);
+    settings_close(s);
+}
+
 int terminal_selftest(void)
 {
     struct grid g;
     memset(&g, 0, sizeof g);
-
-    /* Plain text and new lines. */
-    if (!fresh(&g, 20, 5))
-        return failures;
-    feed(&g, "hello\nworld");
-    check_text("two lines", "hello\nworld", screen(&g));
-    check_int("cursor row", 1, g.row);
-    check_int("cursor col", 5, g.col);
-
-    /* \r and \b (back and erase), as the line editor uses them. */
-    feed(&g, "\rW");
-    check_text("carriage return", "hello\nWorld", screen(&g));
-    feed(&g, "\b");
-    check_text("backspace erases", "hello\n orld", screen(&g));
-    check_int("backspace col", 0, g.col);
-    feed(&g, "\b");
-    check_int("backspace at the start goes up: row", 0, g.row);
-    check_int("backspace at the start goes up: col", 19, g.col);
-
-    /* Escape codes: left (wrapping to the line above), erase line. */
-    if (!fresh(&g, 10, 4))
-        return failures;
-    feed(&g, "abcdefghijKL");          /* 10 columns: wraps after j */
-    check_int("wrapped row", 1, g.row);
-    check_int("wrapped col", 2, g.col);
-    feed(&g, "\x1b[3D");
-    check_int("left wraps up: row", 0, g.row);
-    check_int("left wraps up: col", 9, g.col);
-    feed(&g, "\x1b[K");
-    /* (Still one wrapped line: the blank is copied too.) */
-    check_text("erase to end of line", "abcdefghi KL", screen(&g));
-
-    /* A wrapped line copies as one. */
-    if (!fresh(&g, 4, 4))
-        return failures;
-    feed(&g, "abcdef\nxy");
-    check_text("wrapped line copies whole", "abcdef\nxy", screen(&g));
-
-    /* Colours. */
-    if (!fresh(&g, 20, 4))
-        return failures;
-    feed(&g, "\x1b[92mA\x1b[0mB\x1b[91;1mC");
-    check_int("bright green", 10, grid_line(&g, grid_top(&g))[0].fg);
-    check_int("reset", GRID_DEFAULT, grid_line(&g, grid_top(&g))[1].fg);
-    check_int("last of several", 9, grid_line(&g, grid_top(&g))[2].fg);
-    check_text("colour codes don't show", "ABC", screen(&g));
-
-    /* Cursor position, save / restore, erase screen. */
-    feed(&g, "\x1b[3;5HX\x1b[s\x1b[1;1HY\x1b[uZ");
-    check_text("positioning", "YBC\n\n    XZ", screen(&g));
-    feed(&g, "\x1b[2J");
-    check_text("erase screen", "", screen(&g));
-
-    /* UTF-8, also split over two feeds; a broken sequence shows U+FFFD. */
-    if (!fresh(&g, 20, 3))
-        return failures;
-    feed(&g, "caf\xc3");
-    feed(&g, "\xa9 \xe2\x82\xac");
-    check_text("utf-8", "caf\xc3\xa9 \xe2\x82\xac", screen(&g));
-    feed(&g, " \xc3x");
-    check_text("broken utf-8", "caf\xc3\xa9 \xe2\x82\xac \xef\xbf\xbdx", screen(&g));
-    feed(&g, "\x1b[5ZQ");               /* unknown code: swallowed */
-    check_text("unknown escape", "caf\xc3\xa9 \xe2\x82\xac \xef\xbf\xbdxQ", screen(&g));
-
-    /* Scrolling into the history; \f keeps the old screen there. */
-    if (!fresh(&g, 10, 3))
-        return failures;
-    feed(&g, "1\n2\n3\n4\n5");
-    check_text("scrolled", "3\n4\n5", screen(&g));
-    check_int("history", 2, (long)(grid_top(&g) - grid_oldest(&g)));
-    feed(&g, "\f");
-    check_text("cleared", "", screen(&g));
-    char old[64];
-    grid_text(&g, grid_oldest(&g), 0, grid_oldest(&g) + 4, 10, old, sizeof old);
-    check_text("old screen in the history", "1\n2\n3\n4\n5", old);
-
-    /* Tabs. */
-    if (!fresh(&g, 20, 2))
-        return failures;
-    feed(&g, "a\tb");
-    check_int("tab stop", 9, g.col);
-
-    /* Resizing: smaller keeps the cursor's line in view, larger adds
-     * room; the cursor stays on its line. */
-    if (!fresh(&g, 10, 6))
-        return failures;
-    feed(&g, "a\nb\nc");
-    grid_resize(&g, 10, 2);
-    check_text("smaller", "b\nc", screen(&g));
-    check_int("smaller: cursor row", 1, g.row);
-    grid_resize(&g, 10, 6);
-    check_int("larger: cursor row", 2, g.row);
-    check_text("larger", "a\nb\nc", screen(&g));
-    grid_resize(&g, 3, 6);
-    check_int("narrower: cursor col", 1, g.col);
-
-    /* The history is a ring: very long output keeps the newest lines. */
-    if (!fresh(&g, 10, 3))
-        return failures;
-    for (int i = 0; i < GRID_HISTORY + 50; i++)
-        feed(&g, "line\n");
-    check_int("history is bounded", GRID_HISTORY - 3,
-              (long)(grid_top(&g) - grid_oldest(&g)));
-
+    test_grid(&g);
+    test_grid_extras(&g);
+    test_selecting(&g);
+    test_find(&g);
     grid_free(&g);
+    test_tabs();
+    test_schemes_and_prefs();
+
     if (failures == 0)
         printf("terminal selftest: all %d checks passed\n", checks);
     else

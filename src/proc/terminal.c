@@ -38,6 +38,8 @@
 
 /* Bytes of input taken per SYS_TERMINAL_WRITE (on the kernel stack). */
 #define WRITE_CHUNK 1024
+/* Bytes of output handed over per SYS_TERMINAL_READ at most. */
+#define READ_MAX    (64 * 1024)
 
 struct terminal {
     struct kobject    object;           /* first: see proc/object.h */
@@ -437,25 +439,39 @@ int64_t sys_terminal_read(uint64_t h, uint64_t buffer, uint64_t capacity, uint64
         return err;
     struct terminal *t = (struct terminal *)object;
 
+    /* In pieces of a kernel-stack buffer: take one under the lock, copy
+     * it out without the lock (copying to the program may fault in a
+     * page), and go on while there is more and room for it - a flood of
+     * output then costs one call per READ_MAX, not per KiB. */
     char chunk[1024];
-    size_t want = capacity < sizeof chunk ? capacity : sizeof chunk;
-    uint64_t flags = spin_lock_irqsave(&t->lock);
-    size_t count = 0;
-    while (count < want && t->out_tail != t->out_head) {
-        chunk[count++] = t->output[t->out_tail];
-        t->out_tail = (t->out_tail + 1) % TERMINAL_OUTPUT_SIZE;
+    if (capacity > READ_MAX)
+        capacity = READ_MAX;
+    size_t done = 0;
+    bool ended = false;
+    while (done < capacity) {
+        size_t want = capacity - done < sizeof chunk ? capacity - done : sizeof chunk;
+        uint64_t flags = spin_lock_irqsave(&t->lock);
+        size_t count = 0;
+        while (count < want && t->out_tail != t->out_head) {
+            chunk[count++] = t->output[t->out_tail];
+            t->out_tail = (t->out_tail + 1) % TERMINAL_OUTPUT_SIZE;
+        }
+        ended = done == 0 && count == 0 && t->shell_done;
+        if (count > 0)
+            wait_queue_wake_all(&t->writers);
+        spin_unlock_irqrestore(&t->lock, flags);
+        if (count == 0)
+            break;
+        if (copy_to_user((char *)buffer + done, chunk, count) < 0) {
+            kobject_put(object);
+            return done > 0 ? (int64_t)done : -EFAULT;
+        }
+        done += count;
     }
-    bool ended = count == 0 && t->shell_done;
-    if (count > 0)
-        wait_queue_wake_all(&t->writers);
-    spin_unlock_irqrestore(&t->lock, flags);
     kobject_put(object);
-
     if (ended)
         return -EPIPE;
-    if (count > 0 && copy_to_user((void *)buffer, chunk, count) < 0)
-        return -EFAULT;
-    return (int64_t)count;
+    return (int64_t)done;
 }
 
 int64_t sys_terminal_write(uint64_t h, uint64_t data, uint64_t size, uint64_t kind,

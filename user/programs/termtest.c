@@ -4,7 +4,10 @@
  *
  *   - the shell greets and shows a prompt
  *   - a command's output arrives ("echo")
- *   - each terminal's shell has its own working directory
+ *   - each terminal's shell has its own working directory, and tells
+ *     the window about it (ESC ] 7) at every prompt
+ *   - Tab completes a command, Ctrl+R finds an earlier line
+ *   - a running program's name becomes the title (ESC ] 0)
  *   - a program started from it prints into it, and reads what is typed
  *     there (it is the terminal's foreground)
  *   - Ctrl+C (a key event) stops the program
@@ -101,9 +104,26 @@ int main(int argc, char **argv)
     type(h, "pwd\n");
     if (!expect(h, "/bin\n"))
         fail("the terminal's own working directory");
+    /* Each prompt tells the window the folder (ESC ] 7) and a title. */
+    if (!expect(h, "\x1b]7;file://learnos/bin\x07\x1b]0;/bin\x07"))
+        fail("the prompt's working-directory escape code");
+
+    /* Tab completes a command name; Ctrl+R finds an earlier line. */
+    type(h, "ech\t");
+    if (!expect(h, "echo "))
+        fail("Tab did not complete 'ech'");
+    type(h, "completed\n");
+    if (!expect(h, "completed\n"))
+        fail("the completed command's output");
+    type(h, "\x12" "from the\n");
+    if (!expect(h, "(search)'from the': echo hello from the terminal") ||
+        !expect(h, "hello from the terminal\n"))
+        fail("Ctrl+R did not find and run the earlier line");
 
     /* A program prints into the terminal and reads from it. */
     type(h, "run greet\n");
+    if (!expect(h, "\x1b]0;greet\x07"))
+        fail("the title while a program runs");
     if (!expect(h, "What's your name?"))
         fail("greet's question");
     type(h, "Terminal\n");

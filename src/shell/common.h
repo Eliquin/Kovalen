@@ -29,7 +29,8 @@ struct process;
 struct shell_session {
     struct terminal     *terminal;      /* NULL: the real console          */
     char                 cwd[FILE_PATH_MAX];
-    struct line_history  history;       /* Up / Down                        */
+    struct line_history  history;       /* Up / Down, Ctrl+R                */
+    struct line_completion completion;  /* Tab's working room (complete.c)  */
     /* The credentials before each `su`, newest last: what `exit` goes
      * back to. */
     struct cred          su_stack[SHELL_SU_DEPTH];
@@ -56,10 +57,17 @@ int  shell_set_cwd(const char *path);
  * when the working directory is /disk. `out`: FILE_PATH_MAX bytes. */
 int  shell_path(const char *typed, char *out);
 
-/* Read a line from the keyboard, with editing and history
- * (lib/line_edit.c). In a terminal whose window is gone: an empty line,
- * and the session is marked ended. */
+/* Read a line from the keyboard, with editing and history (Up/Down,
+ * Ctrl+R; lib/line_edit.c). In a terminal whose window is gone: an empty
+ * line, and the session is marked ended. */
 void shell_read_line(char *line, size_t capacity);
+/* The same for a command line after the prompt: also Tab completion
+ * (complete.c) and Ctrl+L. */
+void shell_read_command(char *line, size_t capacity);
+
+/* Print the prompt ("alice@learnos> "; shell.c). In a terminal window it
+ * also tells the window the working directory (an escape code). */
+void shell_prompt(void);
 
 /* Read a password: nothing is shown, nothing goes into the history.
  * Backspace works; Enter ends it. False if the terminal is gone. The

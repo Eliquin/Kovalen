@@ -31,11 +31,61 @@ struct line_history {
                                            browsing older ones          */
 };
 
-/* Where the editor's output (echo, cursor movements) goes. */
+/*
+ * TAB COMPLETION (optional). On Tab the editor finds the word before the
+ * cursor and asks the program's `complete` callback what could replace
+ * it; the callback answers with line_completion_offer() for every text it
+ * knows (a command name, "docs/notes.txt", ...) and the editor keeps
+ * those that start with the word:
+ *
+ *   one        it replaces the word, then a space (or nothing after a
+ *              folder's '/', so the next Tab goes on inside it)
+ *   several    it adds what they all start with; when that adds nothing,
+ *              a second Tab lists them (and prints the prompt again)
+ *   none       a bell ("\a": the Terminal flashes)
+ *
+ * A text with a space gets double quotes, as the shell wants them. The
+ * collecting needs room (a few KiB, too much for a kernel stack), so the
+ * caller provides it: `struct line_completion` in line_edit_io.
+ */
+#define LINE_COMPLETION_LISTED 64   /* names shown by a second Tab       */
+#define LINE_COMPLETION_NAME   64   /* bytes of one shown name           */
+
+struct line_completion {
+    /* Set by the editor before it calls complete(): */
+    char     word[LINE_HISTORY_WIDTH];  /* the word so far, without a '"' */
+    size_t   word_length;
+    /* Collected by line_completion_offer(): */
+    unsigned count;                     /* texts that start with the word */
+    char     common[LINE_HISTORY_WIDTH];/* ... and what they all start with */
+    size_t   common_length;
+    bool     only_one_is_folder;        /* count == 1 and it ends in '/'  */
+    unsigned listed;                    /* names[] filled                 */
+    char     names[LINE_COMPLETION_LISTED][LINE_COMPLETION_NAME];
+};
+
+/* Offer `text` as a completion. `shown_from`: the list shows the text from
+ * there (a file's name, not its folder); `folder` adds a '/'. Texts that
+ * don't start with the word are ignored, so a callback may offer all. */
+void line_completion_offer(struct line_completion *c, const char *text, size_t shown_from,
+                           bool folder);
+
+/* Where the editor's output (echo, cursor movements) goes, and the
+ * optional helpers (NULL: that key does nothing). */
 struct line_edit_io {
     void (*write)(const char *text, size_t length, void *context);
     void *context;
+    /* Tab: offer what could replace the word that starts at
+     * line[word_start] (see above). Needs `completion`. */
+    void (*complete)(struct line_completion *c, const char *line, size_t word_start,
+                     void *context);
+    struct line_completion *completion;
+    /* Print the prompt again on a fresh line: after Ctrl+L (clear the
+     * screen) and after Tab listed the choices. */
+    void (*prompt)(void *context);
 };
+
+#define LINE_SEARCH_MAX 64          /* bytes of a Ctrl+R search          */
 
 struct line_editor {
     char       *buffer;             /* the line, UTF-8, '\0'-terminated */
@@ -45,6 +95,16 @@ struct line_editor {
     struct line_history *history;   /* may be NULL                      */
     int         browsing;           /* -1, or how far back in history   */
     const struct line_edit_io *io;
+
+    bool        tabbed;             /* the last key was a Tab that did nothing */
+
+    /* Ctrl+R: searching the history for a line containing `search`. */
+    bool        searching;
+    char        search[LINE_SEARCH_MAX];
+    size_t      search_length;
+    int         search_hit;         /* history entry shown (how far back), -1 */
+    size_t      search_shown;       /* screen cells the search line takes   */
+    size_t      search_erase;       /* cells of the old line still showing  */
 
     /* Input decoding: escape sequences and multi-byte characters. */
     int         escape;             /* 0 none, 1 after ESC, 2 in ESC [, 3 in ESC O */
