@@ -918,6 +918,32 @@ size_t block_list(struct block_device **out, size_t max)
     return count < max ? count : max;
 }
 
+size_t block_io_snapshot(struct block_io_info *out, size_t max)
+{
+    size_t count = 0;
+    mutex_lock(&devices_lock);
+    list_for_each(node, &devices) {
+        const struct block_device *d = list_entry(node, struct block_device, node);
+        if (d->parent != NULL)
+            continue;                   /* a partition: counted with its disk */
+        if (count == max)
+            break;
+        struct block_io_info *info = &out[count++];
+        memset(info, 0, sizeof *info);
+        strlcpy(info->name, d->name, sizeof info->name);
+        info->sectors = d->sectors;
+        /* The counters change under the cache's lock, not this one: read
+         * each as one aligned 64-bit load - at worst a moment old. */
+        info->sectors_read = __atomic_load_n(&d->sectors_read, __ATOMIC_RELAXED);
+        info->sectors_written = __atomic_load_n(&d->sectors_written, __ATOMIC_RELAXED);
+        info->io_errors = __atomic_load_n(&d->io_errors, __ATOMIC_RELAXED);
+        info->bus = d->bus;
+        info->read_only = d->read_only;
+    }
+    mutex_unlock(&devices_lock);
+    return count;
+}
+
 void block_get_user(struct block_device *dev)
 {
     mutex_lock(&devices_lock);

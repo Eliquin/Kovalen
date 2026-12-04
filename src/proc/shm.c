@@ -18,6 +18,14 @@
  */
 static size_t total_shm_pages;
 
+size_t shm_total_pages(void)
+{
+    /* The cap's own counter: reserved in shm_create BEFORE the pages are
+     * taken, so for a moment it can be a few pages ahead of the RAM really
+     * in use - never behind it. */
+    return __atomic_load_n(&total_shm_pages, __ATOMIC_RELAXED);
+}
+
 static void shm_destroy(struct kobject *object)
 {
     struct shm *shm = shm_from_object(object);

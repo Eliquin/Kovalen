@@ -221,6 +221,28 @@ static int process_thread_main(void *argument)
     user_enter(p->start_entry, p->start_stack, p->start_argc, p->start_argv);
 }
 
+/*
+ * The command line a task manager shows: the arguments joined by spaces,
+ * an argument with a space in it (or an empty one) in double quotes, so
+ * `notepad "my notes.txt"` reads back the way it was meant. False if it
+ * had to be cut to fit (`out` is always '\0'-terminated). Called before
+ * the program runs: argv is the kernel's own copy (sys_spawn copied it).
+ */
+static bool join_command_line(const char *const *argv, size_t argc, char *out, size_t size)
+{
+    size_t used = 0;
+    out[0] = '\0';
+    for (size_t i = 0; i < argc; i++) {
+        bool quote = argv[i][0] == '\0' || strchr(argv[i], ' ') != NULL;
+        size_t need = strlen(argv[i]) + (quote ? 2 : 0) + (i > 0 ? 1 : 0);
+        if (used + need + 1 > size)
+            return false;               /* the last whole argument stays */
+        used += (size_t)ksnprintf(out + used, size - used, "%s%s%s%s", i > 0 ? " " : "",
+                                  quote ? "\"" : "", argv[i], quote ? "\"" : "");
+    }
+    return true;
+}
+
 int process_spawn(const char *program, const char *const *argv, size_t argc,
                   struct process *parent, struct process **out)
 {
@@ -285,6 +307,9 @@ int process_spawn_as(const char *program, const char *const *argv, size_t argc,
     }
 
     strlcpy(p->cwd, cwd, sizeof p->cwd);
+    strlcpy(p->path, path, sizeof p->path);
+    p->command_line_cut = !join_command_line(argv, argc, p->command_line,
+                                             sizeof p->command_line);
     p->cred = cred;
     /* Its console: its parent's, or the starting kernel thread's (a
      * terminal window's shell). Only the parent itself spawns its
@@ -730,6 +755,65 @@ size_t process_list(struct process_entry *out, size_t max, int64_t after_pid)
     }
     spin_unlock_irqrestore(&process_lock, flags);
     return count;
+}
+
+int process_get_details(int64_t pid, const struct cred *asker, struct process_details *out)
+{
+    memset(out, 0, sizeof *out);        /* no stale kernel bytes reach a program */
+    int result = -ESRCH;
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    list_for_each(node, &all_processes) {
+        const struct process *p = list_entry(node, struct process, all_node);
+        if (p->pid != pid || !visible(p))
+            continue;
+        out->pid = p->pid;
+        out->parent_pid = p->parent ? p->parent->pid : 0;
+        /* path and command_line never change after the spawn. */
+        strlcpy(out->path, p->path, sizeof out->path);
+        strlcpy(out->command_line, p->command_line, sizeof out->command_line);
+        /* The cwd only for its own account (or root). Only the process
+         * itself changes it (SYS_CHDIR), without this lock: the copy may
+         * catch it half-way, but it is always within the array and ends in
+         * a '\0' - at worst a mix of the old and the new folder's name. */
+        if (asker->uid == UID_ROOT || asker->uid == p->cred.uid) {
+            memcpy(out->cwd, p->cwd, sizeof out->cwd);
+            out->cwd[sizeof out->cwd - 1] = '\0';
+        } else {
+            out->flags |= PROCESS_DETAIL_CWD_HIDDEN;
+        }
+        /* Word-sized counters read without the memory mutex (we can't
+         * sleep under a spinlock): a moment old at worst. */
+        size_t private_pages = __atomic_load_n(&p->private_pages, __ATOMIC_RELAXED);
+        size_t mapped_pages = __atomic_load_n(&p->mapped_pages, __ATOMIC_RELAXED);
+        out->private_bytes = (uint64_t)private_pages * PAGE_SIZE;
+        out->shared_bytes = mapped_pages > private_pages
+                          ? (uint64_t)(mapped_pages - private_pages) * PAGE_SIZE : 0;
+        out->regions = __atomic_load_n(&p->region_count, __ATOMIC_RELAXED);
+        out->uid = p->cred.uid;
+        out->gid = p->cred.gid;
+        out->flags |= (p->state != PROCESS_ALIVE ? PROCESS_DETAIL_FINISHED : 0) |
+                      (p->system_program ? PROCESS_DETAIL_SYSTEM : 0) |
+                      (p->terminal != NULL ? PROCESS_DETAIL_TERMINAL : 0) |
+                      (p->command_line_cut ? PROCESS_DETAIL_CUT : 0);
+        out->children = p->child_count;
+        out->ended_by = p->ended_by;
+        result = 0;
+        break;
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return result;
+}
+
+size_t process_private_pages_total(void)
+{
+    size_t total = 0;
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    list_for_each(node, &all_processes) {
+        const struct process *p = list_entry(node, struct process, all_node);
+        total += __atomic_load_n(&p->private_pages, __ATOMIC_RELAXED);
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return total;
 }
 
 /* ------------------------------------------------------- the foreground -- */

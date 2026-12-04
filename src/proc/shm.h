@@ -35,6 +35,10 @@ struct shm {
  * one reference. Returns NULL with *error set (-EINVAL, -ENOMEM). */
 struct shm *shm_create(size_t bytes, int *error);
 
+/* Pages held by all shared memory objects together right now (for a task
+ * manager's memory breakdown, SYS_STATS). */
+size_t shm_total_pages(void);
+
 static inline struct shm *shm_from_object(struct kobject *object)
 {
     return (struct shm *)object;

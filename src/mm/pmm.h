@@ -148,4 +148,13 @@ const char *pmm_free_status_name(enum pmm_free_status status);
 
 void pmm_get_stats(struct pmm_stats *stats);
 
+/*
+ * The longest run of free pages right now: the largest block
+ * pmm_alloc_pages could hand out in one piece. Next to free_pages it
+ * shows FRAGMENTATION - 400 MiB free but at most 64 KiB in one piece
+ * means many small holes. Scans the bitmap (whole free or used words at a
+ * time: a few microseconds per GiB); for statistics, not for hot paths.
+ */
+uint64_t pmm_largest_free_run(void);
+
 #endif

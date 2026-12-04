@@ -4,7 +4,7 @@
  * here; fs/diskman.c keeps the description and runs the jobs.
  *
  * WHO MAY
- * Looking (STATUS, LIST, LAYOUT, JOB, REFRESH) is open to every program:
+ * Looking (STATUS, LIST, LAYOUT, JOB, REFRESH, IO) is open to every program:
  * the description holds nothing private (no file names, only sizes and
  * labels). Changing (START, CANCEL) is for root alone, checked by
  * diskman_start / diskman_cancel with the caller's credentials - so the
@@ -14,6 +14,7 @@
 #include "proc/process.h"
 #include "proc/uaccess.h"
 #include "fs/diskman.h"
+#include "block/block.h"
 #include "abi/disk.h"
 #include "lib/errno.h"
 #include "lib/string.h"
@@ -51,6 +52,43 @@ static int64_t disk_layout(uint64_t a, uint64_t b)
         err = -EFAULT;
     kfree(l);
     return err;
+}
+
+/* DISK_IO: the whole disks' traffic counters (block_io_snapshot). The
+ * copy is made in a kernel buffer first: user memory is never touched
+ * while the block layer's device list is locked. */
+static int64_t disk_io(uint64_t a, uint64_t b)
+{
+    if (b > DISK_MAX)
+        b = DISK_MAX;
+    if (b > 0 && !user_range_ok(a, b * sizeof(struct disk_io)))
+        return -EFAULT;
+    struct block_io_info *info = kmalloc(DISK_MAX * sizeof *info);
+    if (info == NULL)
+        return -ENOMEM;
+    size_t total = block_io_snapshot(info, DISK_MAX);
+    int64_t result = (int64_t)total;
+    for (size_t i = 0; i < total && i < b; i++) {
+        struct disk_io out;
+        memset(&out, 0, sizeof out);        /* no stale kernel bytes */
+        strlcpy(out.name, info[i].name, sizeof out.name);
+        out.sectors = info[i].sectors;
+        out.sectors_read = info[i].sectors_read;
+        out.sectors_written = info[i].sectors_written;
+        out.io_errors = info[i].io_errors;
+        out.bus = info[i].bus == BLOCK_BUS_SATA   ? DISK_BUS_SATA
+                : info[i].bus == BLOCK_BUS_NVME   ? DISK_BUS_NVME
+                : info[i].bus == BLOCK_BUS_USB    ? DISK_BUS_USB
+                : info[i].bus == BLOCK_BUS_MEMORY ? DISK_BUS_MEMORY : DISK_BUS_OTHER;
+        out.flags = (info[i].read_only ? DISK_READ_ONLY : 0) |
+                    (info[i].bus == BLOCK_BUS_USB ? DISK_REMOVABLE : 0);
+        if (copy_to_user((struct disk_io *)a + i, &out, sizeof out) < 0) {
+            result = -EFAULT;
+            break;
+        }
+    }
+    kfree(info);
+    return result;
 }
 
 static int64_t disk_start(uint64_t a, const struct cred *who)
@@ -111,6 +149,8 @@ int64_t sys_disk(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5)
         if (b != 0)
             return -EINVAL;
         return diskman_cancel(a, &me);
+    case DISK_IO:
+        return disk_io(a, b);
     case DISK_REFRESH:
         if (a != 0 || b != 0)
             return -EINVAL;

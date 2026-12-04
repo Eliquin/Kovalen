@@ -34,6 +34,7 @@
 #include "proc/syscall_audio.h"     /* SYS_AUDIO */
 #include "proc/syscall_volume.h"    /* SYS_VOLUME */
 #include "proc/syscall_disk.h"      /* SYS_DISK */
+#include "proc/syscall_stats.h"     /* SYS_STATS */
 #include "proc/clipboard.h"
 #include "net/net.h"                 /* SYS_NET [net] */
 #include "abi/file.h"
@@ -779,6 +780,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_VOLUME]          = sys_volume,          /* proc/syscall_volume.c */
     [SYS_DISK]            = sys_disk,            /* proc/syscall_disk.c */
     [SYS_INPUT_CONFIG]    = sys_input_config,    /* proc/syscall_input.c */
+    [SYS_STATS]           = sys_stats,           /* proc/syscall_stats.c */
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

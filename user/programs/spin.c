@@ -7,6 +7,10 @@
  *   spin read     wait for keyboard input forever
  *   spin port     wait for a message on a port forever
  *   spin N        burn CPU for N milliseconds, then exit with code 0
+ *   spin tree N   start N copies of `spin sleep`, then sleep forever: a
+ *                 big process table and a tree of programs (for the Task
+ *                 Manager's End process tree, and to see that it stays
+ *                 smooth with a hundred programs)
  */
 #include "learnos.h"
 
@@ -27,6 +31,24 @@ int main(int argc, char **argv)
         struct port_message_info info;
         for (;;)
             port_receive(port, buffer, sizeof buffer, &info, TIMEOUT_FOREVER);
+    } else if (strcmp(mode, "tree") == 0) {
+        int64_t count = 0;
+        if (argc < 3 || !parse_int(argv[2], &count) || count < 0) {
+            printf("usage: spin tree N\n");
+            return 2;
+        }
+        const char *child[2] = { "spin", "sleep" };
+        int64_t started = 0;
+        for (; started < count; started++) {
+            int64_t pid = spawn("spin", child, 2);
+            if (pid < 0) {
+                printf("spin: started %ld, then: %s\n", (long)started, error_name((int)-pid));
+                break;
+            }
+        }
+        printf("spin: %ld sleeping children started\n", (long)started);
+        for (;;)
+            sleep_ms(1000000);
     } else if (parse_int(mode, &ms) && ms >= 0) {
         uint64_t end = uptime_ms() + (uint64_t)ms;
         volatile uint64_t counter = 0;

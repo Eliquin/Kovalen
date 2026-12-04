@@ -1,0 +1,123 @@
+/*
+ * abi/stats.h - SYS_STATS: read-only numbers about the whole machine, for
+ * a task manager (user/programs/taskmgr/). Shared by the kernel and the
+ * programs: only fixed-size types, layouts checked below.
+ *
+ *   op              a                          b                        returns
+ *   STATS_MEMORY    struct memory_stats *out   0                        0
+ *   STATS_SCHED     struct sched_summary *out  0                        0
+ *   STATS_PROCESS   int64_t pid                struct process_details * 0
+ *
+ * WHY A SEPARATE CALL
+ * SYS_SYSTEM_INFO (abi/syscall.h) answers "how much memory is free"; a
+ * task manager also wants to know WHERE the rest went - so many pages for
+ * the programs, so many for the file cache, the kernel's heap, its page
+ * tables. Those numbers live in four different parts of the kernel (the
+ * page allocator, the heap, the page tables, the block cache) and in
+ * every process. Collecting them is a little more work than a plain
+ * "free pages" count, and the structure that holds them is bigger, so it
+ * is a call of its own instead of a change to an existing structure that
+ * programs already depend on byte for byte.
+ *
+ * EVERYTHING IS A SNAPSHOT
+ * Each number is read under its own owner's lock, one after the other,
+ * while the machine keeps running. So the parts of a memory_stats need not
+ * add up EXACTLY (a program may have taken a page between two reads); a
+ * program that draws them as one bar must clamp (taskmgr's model.c does,
+ * memory_composition()). No number is ever torn or nonsense on its own.
+ *
+ * WHO MAY: anyone - except a process's working directory (cwd below),
+ * which only its own account (or root) is told: it can reveal the names of
+ * another person's folders. Paths of programs and command lines are
+ * public, as `ps` shows them on every Unix.
+ *
+ * Errors: -EINVAL an unknown op or a non-zero unused argument, -EFAULT a
+ * bad pointer, -ESRCH (STATS_PROCESS) no program with that pid.
+ */
+#ifndef ABI_STATS_H
+#define ABI_STATS_H
+
+#include <stdint.h>
+
+#define STATS_MEMORY    0u
+#define STATS_SCHED     1u
+#define STATS_PROCESS   2u
+
+/*
+ * STATS_MEMORY: where the RAM is (all in bytes). How the parts relate:
+ *
+ *   reported   = what the firmware calls RAM
+ *              = not_managed + managed (roughly: see mm/mem_stats.h)
+ *   managed    = what the page allocator hands out
+ *              = available + everything in use:
+ *                  programs + shared + file_cache + kernel_heap
+ *                  + page_tables + (the kernel's other pages: thread
+ *                  stacks, driver buffers, RAM-disk files... - not counted
+ *                  separately, so: managed - available - the rest)
+ */
+struct memory_stats {
+    uint64_t reported;          /* RAM in the firmware's memory map          */
+    uint64_t managed;           /* handed out by the page allocator          */
+    uint64_t available;         /* managed and free right now                */
+    uint64_t not_managed;       /* reported - managed: the kernel image, boot
+                                 * modules, firmware data, the allocator's
+                                 * own bitmap, broken RAM                    */
+    uint64_t peak_used;         /* the most managed RAM ever in use at once  */
+    uint64_t largest_free;      /* the biggest run of free pages: the largest
+                                 * block that could be given out in one piece
+                                 * (small next to `available` = fragmented)  */
+    uint64_t programs;          /* private memory of every program (code,
+                                 * stack, heap) - LearnOS gives memory at
+                                 * once, never "later", so this is all used  */
+    uint64_t shared;            /* shared memory objects (window pictures...) */
+    uint64_t file_cache;        /* the block cache: recently used disk data  */
+    uint64_t file_cache_dirty;  /* ...of which changed, not yet on the disk  */
+    uint64_t kernel_heap;       /* pages the kernel's heap (kmalloc) holds   */
+    uint64_t kernel_heap_used;  /* ...of which in objects right now          */
+    uint64_t page_tables;       /* the page tables of every address space    */
+    uint64_t failed_allocations;/* page and heap requests refused since boot */
+    uint64_t reserved[6];       /* 0                                         */
+};
+_Static_assert(sizeof(struct memory_stats) == 160, "struct memory_stats is ABI");
+
+/* STATS_SCHED: the scheduler's counters (they only grow: a rate needs two
+ * samples, like SYS_CPU_STATS). */
+struct sched_summary {
+    uint64_t context_switches;  /* thread switches since boot, all processors */
+    uint64_t threads;           /* every thread: programs' and the kernel's   */
+    uint64_t ipis;              /* messages between processors, since boot    */
+    uint64_t tlb_shootdowns;    /* "forget this mapping" requests served      */
+    uint32_t cpus;              /* processors scheduling threads              */
+    uint32_t timer_hz;          /* scheduler ticks per second                 */
+    uint64_t reserved[4];       /* 0                                          */
+};
+_Static_assert(sizeof(struct sched_summary) == 72, "struct sched_summary is ABI");
+
+/* STATS_PROCESS: one program in detail (SYS_PROCESS_LIST has the numbers
+ * that change every second; these mostly never change). */
+#define PROCESS_DETAIL_TEXT_MAX     256     /* each text, with its '\0'       */
+
+#define PROCESS_DETAIL_FINISHED     (1u << 0)   /* ended, not yet collected    */
+#define PROCESS_DETAIL_SYSTEM       (1u << 1)   /* loaded from /bin            */
+#define PROCESS_DETAIL_TERMINAL     (1u << 2)   /* runs in a terminal window   */
+#define PROCESS_DETAIL_CWD_HIDDEN   (1u << 3)   /* another account's: no cwd   */
+#define PROCESS_DETAIL_CUT          (1u << 4)   /* command line cut to fit     */
+
+struct process_details {
+    int64_t  pid;
+    int64_t  parent_pid;                /* 0: started by the kernel         */
+    char     path[PROCESS_DETAIL_TEXT_MAX];         /* "/bin/spin"           */
+    char     command_line[PROCESS_DETAIL_TEXT_MAX]; /* "spin busy"           */
+    char     cwd[PROCESS_DETAIL_TEXT_MAX];          /* working directory     */
+    uint64_t private_bytes;             /* = process_entry.memory_bytes     */
+    uint64_t shared_bytes;              /* shared memory it has mapped      */
+    uint64_t regions;                   /* separate pieces of its memory    */
+    uint32_t uid, gid;                  /* the account it runs as           */
+    uint32_t flags;                     /* PROCESS_DETAIL_*                 */
+    uint32_t children;                  /* programs it started, not collected */
+    int64_t  ended_by;                  /* who ended it (0: nobody)         */
+    uint64_t reserved[4];               /* 0                                */
+};
+_Static_assert(sizeof(struct process_details) == 864, "struct process_details is ABI");
+
+#endif
