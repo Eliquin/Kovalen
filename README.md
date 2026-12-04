@@ -96,7 +96,9 @@ understand all of it.
   processor), **Terminal** (the shell in a window - as many as
   you like, each with its own working directory, history, `su` and
   background jobs; programs started there print into it and read what is
-  typed there; scrollback, select and copy, paste), **Settings** (macOS
+  typed there; tabs, find in the scrollback, four colour schemes, a
+  right-click menu and a Preferences dialog; Tab completion and Ctrl+R
+  history search in the shell), **Settings** (macOS
   System Preferences style: a searchable sidebar; the desktop's layout and
   wallpaper - three pictures come with LearnOS - with live previews; the
   keyboard layout; your password and the accounts; the date, the screen
@@ -188,7 +190,10 @@ understand all of it.
 - The console understands UTF-8 (Latin-1 characters such as é ñ ü £) and the
   common terminal escape codes (cursor movement, erasing, 16 colours), and
   draws a mouse pointer; the shell's **line editor** has arrow keys,
-  Home/End, Delete and a command history (Up/Down)
+  Home/End, Delete, a command history (Up/Down), **Tab
+  completion** (commands, programs after `run`, files and folders; a
+  second Tab lists the choices), **Ctrl+R** to search the history
+  backwards, Ctrl+L to clear the screen, and Ctrl+A / E / K / U / W
 - Drivers: a 1000 Hz clock from the PIT, or from the local APIC timer
   (measured against the ACPI PM timer) on laptops whose PIT is switched
   off; real-time clock (the date), PS/2 keyboard
@@ -430,6 +435,9 @@ Read the files in the order the computer runs them:
 | 97 | `src/fs/diskman.h`, `diskman.c`, `src/abi/disk.h` | **The disk manager:** snapshots of every disk, one job at a time on a worker thread, claims, checks against a stale view, protected partitions, progress and cancel |
 | 98 | `src/proc/syscall_disk.c` | `SYS_DISK`: copying a request in and a reply out; only root may start a change |
 | 99 | `user/programs/disks/disks.h`, `model.c`, `main.c`, `ui.c` | **Disks:** a model without drawing (what is allowed and why, what will be lost, typed confirmations), a window that never waits for the disk |
+| 100 | `src/lib/line_edit.c` (`complete`, `search_feed`), `src/shell/complete.c` | **Tab completion and Ctrl+R:** the shared line editor asks its owner for names; the shell offers commands, programs or paths (checked like any open); searching the history backwards |
+| 101 | `user/programs/terminal/terminal.h`, `tabs.c`, `find.c`, `scheme.c`, `prefs.c` | **The Terminal's models:** tabs, find over wrapped lines, colour schemes checked for contrast, preferences - plain data that `terminal --selftest` checks without a window |
+| 102 | `user/programs/terminal/view.c`, `main.c`, `src/proc/terminal.c` (`sys_terminal_read`) | **Drawing fast:** a cache of ready-blended glyphs, redrawing only the rows that changed, reading 64 KiB a call, one wait on every tab's terminal (`wm_wait_event_any`) |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -490,10 +498,21 @@ with the administrator's password), and Settings remembers the page you
 were on. **The Terminal** is the same shell as the
 console, in a window: right-click the desktop for "Open terminal", or in
 Files right-click the empty list or a place for "Open terminal here".
-Select text by dragging; right-click copies it (or pastes when nothing is
-selected), as do Ctrl+C (with a selection; without one it stops the
-program) and Ctrl+V. The wheel and Shift+Page Up/Down scroll back;
-`exit` closes it. In Files, double-click a text file to open it in
+Select text by dragging (past the top or bottom edge it scrolls),
+double-click for a word, triple-click for a line, Shift+click to extend;
+Ctrl+C copies (with a selection; without one it stops the program) and
+Ctrl+V pastes. Right-click opens a menu (Copy, Paste, Select all, Find,
+Clear, New tab, Open in Files, font size, Preferences); Preferences can
+make right-click copy and paste instead. **Tabs**: Ctrl+Shift+T opens
+one, Ctrl+Shift+W (or the x, or a middle click) closes it and its shell,
+Ctrl+Tab / Ctrl+Shift+Tab and Ctrl+1..9 switch; the window's title
+follows the tab, and a program can set it (`ESC ] 0 ; title BEL`).
+Ctrl+Shift+F finds in the scrollback (Enter / Shift+Enter for the
+match above / below, "Aa" for case, Esc closes). Ctrl+= / Ctrl+-
+change the font size; the colour scheme (Pantheon, Campbell, One Half
+Dark, Solarized Dark), cursor, scrollback, bell and the window's size
+are remembered in `terminal.conf`. The wheel and Shift+Page Up/Down
+scroll back; `exit` closes the tab. In Files, double-click a text file to open it in
 Notepad, a picture to open it in the Image Viewer (or right-click, Open
 with). Delete moves to the Trash (restore from there with right-click,
 Restore); Shift+Delete deletes for good after asking. Ctrl+D stars an

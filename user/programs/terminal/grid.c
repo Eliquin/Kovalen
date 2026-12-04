@@ -6,7 +6,8 @@
  *
  *   \n new line   \r start of line   \b back one and erase   \t to the
  *   next multiple of 8   \f clear (here: the old screen scrolls up into
- *   the scrollback, as in Windows Terminal)
+ *   the scrollback, as in Windows Terminal)   \a the bell (counted; the
+ *   window flashes or beeps)
  *   ESC [ n A/B/C/D  cursor up/down/right/left (left wraps to the end of
  *                    the line above: the shell's line editor relies on it)
  *   ESC [ r ; c H    cursor to row r, column c (from 1)
@@ -14,29 +15,37 @@
  *   ESC [ s / u      save / restore the cursor
  *   ESC [ ... m      colours 30-37, 90-97, 39, 0 (and 1: brighter)
  *
+ * and, which only windows need, the "operating system commands" of xterm:
+ *
+ *   ESC ] 0 ; text BEL   (or 2; or ended by ESC \)   the title: the tab
+ *                        and the window are named after it
+ *   ESC ] 7 ; file://host/path BEL   the shell's working directory (new
+ *                        tabs and "Open in Files" start there)
+ *
+ * The shell sends both at every prompt, and the title of a program while
+ * it runs (src/shell/shell.c, jobs.c).
+ *
  * A full line wraps AT ONCE (the cursor goes to the next line as soon as
  * the last column is written), again like the console.
  */
 #include "learnos.h"
 #include "terminal.h"
 
-enum { TEXT, ESCAPE, CSI };
+enum { TEXT, ESCAPE, CSI, OSC, OSC_ESCAPE };
 
 /* ------------------------------------------------------------ lines -- */
 
 static void clear_cells(struct grid *g, uint64_t line, int32_t from, int32_t to)
 {
     struct cell *c = grid_line(g, line);
-    for (int32_t i = from; i < to; i++) {
-        c[i].ch = ' ';
-        c[i].fg = GRID_DEFAULT;
-    }
+    for (int32_t i = from; i < to; i++)
+        c[i] = (struct cell){ ' ', GRID_DEFAULT };
 }
 
 static void clear_line(struct grid *g, uint64_t line)
 {
     clear_cells(g, line, 0, GRID_MAX_COLS);
-    g->wrapped[line % GRID_HISTORY] = false;
+    g->wrapped[line % g->history] = false;
 }
 
 /* A new, empty line at the bottom; the screen moves up by one. */
@@ -53,15 +62,22 @@ static uint64_t cursor_line(const struct grid *g)
 
 uint64_t grid_oldest(const struct grid *g)
 {
-    uint64_t kept = g->lines > GRID_HISTORY ? g->lines - GRID_HISTORY : 0;
+    uint64_t kept = g->lines > g->history ? g->lines - g->history : 0;
     return kept > g->first ? kept : g->first;
 }
 
-int grid_init(struct grid *g, int32_t cols, int32_t rows)
+static uint32_t clamp_history(uint32_t history)
+{
+    return history < GRID_HISTORY_MIN ? GRID_HISTORY_MIN
+         : history > GRID_HISTORY_MAX ? GRID_HISTORY_MAX : history;
+}
+
+int grid_init(struct grid *g, int32_t cols, int32_t rows, uint32_t history)
 {
     memset(g, 0, sizeof *g);
-    g->cells = malloc((size_t)GRID_HISTORY * GRID_MAX_COLS * sizeof *g->cells);
-    g->wrapped = malloc(GRID_HISTORY * sizeof *g->wrapped);
+    g->history = clamp_history(history);
+    g->cells = malloc((size_t)g->history * GRID_MAX_COLS * sizeof *g->cells);
+    g->wrapped = malloc(g->history * sizeof *g->wrapped);
     if (g->cells == NULL || g->wrapped == NULL) {
         grid_free(g);
         return -ENOMEM;
@@ -82,6 +98,38 @@ void grid_free(struct grid *g)
     g->wrapped = NULL;
 }
 
+int grid_set_history(struct grid *g, uint32_t history)
+{
+    history = clamp_history(history);
+    if (history == g->history)
+        return 0;
+    struct cell *cells = malloc((size_t)history * GRID_MAX_COLS * sizeof *cells);
+    bool *wrapped = malloc(history * sizeof *wrapped);
+    if (cells == NULL || wrapped == NULL) {
+        free(cells);
+        free(wrapped);
+        return -ENOMEM;
+    }
+    /* The newest lines move over, each to its slot in the new ring. */
+    uint64_t from = grid_oldest(g);
+    if (g->lines - from > history)
+        from = g->lines - history;
+    for (uint64_t line = from; line < g->lines; line++) {
+        memcpy(cells + (size_t)(line % history) * GRID_MAX_COLS, grid_line(g, line),
+               GRID_MAX_COLS * sizeof *cells);
+        wrapped[line % history] = grid_wrapped(g, line);
+    }
+    free(g->cells);
+    free(g->wrapped);
+    g->cells = cells;
+    g->wrapped = wrapped;
+    g->history = history;
+    if (g->first < from)
+        g->first = from;
+    g->changes++;
+    return 0;
+}
+
 void grid_resize(struct grid *g, int32_t cols, int32_t rows)
 {
     cols = cols < 1 ? 1 : cols > GRID_MAX_COLS ? GRID_MAX_COLS : cols;
@@ -97,9 +145,14 @@ void grid_resize(struct grid *g, int32_t cols, int32_t rows)
     g->rows = rows;
     while (g->lines < (uint64_t)rows)
         add_line(g);
+    /* Never show lines that were dropped or never written as "history". */
+    if (g->first > grid_top(g))
+        g->first = grid_top(g);
     g->row = (int32_t)(cursor - grid_top(g));
     if (g->row >= rows)
         g->row = rows - 1;
+    if (g->row < 0)
+        g->row = 0;
     g->cols = cols;
     if (g->col >= cols)
         g->col = cols - 1;
@@ -107,6 +160,31 @@ void grid_resize(struct grid *g, int32_t cols, int32_t rows)
         g->saved_row = rows - 1;
     if (g->saved_col >= cols)
         g->saved_col = cols - 1;
+    g->changes++;
+}
+
+void grid_clear(struct grid *g)
+{
+    /* The cursor's whole line, also the part on the rows above it when
+     * it wrapped (a long command being typed). */
+    uint64_t cursor = cursor_line(g);
+    uint64_t start = cursor;
+    while (start > grid_oldest(g) && start > grid_top(g) && grid_wrapped(g, start - 1))
+        start--;
+    int32_t keep = (int32_t)(cursor - start) + 1;
+    /* Push the screen up into the history, as \f does... */
+    for (int32_t i = 0; i < g->rows; i++)
+        add_line(g);
+    /* ... copy the kept rows to the top of the new screen ... */
+    for (int32_t i = 0; i < keep && i < g->rows; i++) {
+        memcpy(grid_line(g, grid_top(g) + (uint64_t)i), grid_line(g, start + (uint64_t)i),
+               GRID_MAX_COLS * sizeof(struct cell));
+        g->wrapped[(grid_top(g) + (uint64_t)i) % g->history] =
+            i + 1 < keep && grid_wrapped(g, start + (uint64_t)i);
+    }
+    /* ... and forget everything above. */
+    g->first = grid_top(g);
+    g->row = keep - 1 < g->rows ? keep - 1 : g->rows - 1;
     g->changes++;
 }
 
@@ -146,7 +224,7 @@ static void put_char(struct grid *g, uint32_t c)
             g->col++;
         } while (g->col % 8 != 0 && g->col < g->cols);
         if (g->col >= g->cols) {
-            g->wrapped[cursor_line(g) % GRID_HISTORY] = true;
+            g->wrapped[cursor_line(g) % g->history] = true;
             new_line(g);
         }
         return;
@@ -160,15 +238,20 @@ static void put_char(struct grid *g, uint32_t c)
             add_line(g);
         g->row = g->col = 0;
         return;
+    case '\a':
+        g->bells++;
+        return;
     default:
         break;
     }
     if (c < 0x20 || c == 0x7F || (c >= 0x80 && c < 0xA0))
         return;                         /* other control characters */
+    if (c > 0x10FFFF)
+        c = 0xFFFD;
     grid_line(g, cursor_line(g))[g->col] = (struct cell){ c, g->fg };
     g->col++;
     if (g->col >= g->cols) {            /* full: wrap at once */
-        g->wrapped[cursor_line(g) % GRID_HISTORY] = true;
+        g->wrapped[cursor_line(g) % g->history] = true;
         new_line(g);
     }
 }
@@ -263,6 +346,70 @@ static void run_csi(struct grid *g, char final)
     }
 }
 
+/* "file://host/disk/my%20docs" -> "/disk/my docs" (false: not a path). */
+static bool path_of_url(const char *url, char *out, size_t size)
+{
+    const char *p = url;
+    if (strncmp(p, "file://", 7) == 0) {
+        p += 7;
+        while (*p != '\0' && *p != '/')
+            p++;                        /* the host name */
+    }
+    if (*p != '/' || size == 0)
+        return false;
+    size_t n = 0;
+    while (*p != '\0' && n + 1 < size) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '%' && p[1] != '\0' && p[2] != '\0') {
+            unsigned value = 0;
+            bool ok = true;
+            for (int i = 1; i <= 2; i++) {
+                char h = p[i];
+                value <<= 4;
+                if (h >= '0' && h <= '9')
+                    value |= (unsigned)(h - '0');
+                else if (h >= 'a' && h <= 'f')
+                    value |= (unsigned)(h - 'a' + 10);
+                else if (h >= 'A' && h <= 'F')
+                    value |= (unsigned)(h - 'A' + 10);
+                else
+                    ok = false;
+            }
+            if (ok && value != 0) {
+                out[n++] = (char)value;
+                p += 3;
+                continue;
+            }
+        }
+        out[n++] = (char)c;
+        p++;
+    }
+    out[n] = '\0';
+    return true;
+}
+
+/* A complete ESC ] number ; text code. */
+static void run_osc(struct grid *g)
+{
+    g->osc[g->osc_length] = '\0';
+    char *text = strchr(g->osc, ';');
+    if (text == NULL)
+        return;
+    *text++ = '\0';
+    if (strcmp(g->osc, "0") == 0 || strcmp(g->osc, "2") == 0) {
+        /* Keep it printable: control bytes become spaces. */
+        size_t n = 0;
+        for (; text[n] != '\0' && n + 1 < sizeof g->title; n++)
+            g->title[n] = (unsigned char)text[n] < ' ' ? ' ' : text[n];
+        g->title[n] = '\0';
+        g->title_changes++;
+    } else if (strcmp(g->osc, "7") == 0) {
+        if (path_of_url(text, g->cwd, sizeof g->cwd))
+            g->title_changes++;
+    }
+    /* Other numbers (colours, hyperlinks, ...): ignored. */
+}
+
 /* ------------------------------------------------------------ bytes -- */
 
 static void feed_byte(struct grid *g, uint8_t b)
@@ -272,6 +419,9 @@ static void feed_byte(struct grid *g, uint8_t b)
             g->state = CSI;
             g->param_count = 0;
             memset(g->params, 0, sizeof g->params);
+        } else if (b == ']') {
+            g->state = OSC;
+            g->osc_length = 0;
         } else {
             g->state = TEXT;            /* ESC + something we don't know */
         }
@@ -296,6 +446,21 @@ static void feed_byte(struct grid *g, uint8_t b)
             g->state = TEXT;            /* broken sequence: give up */
         }
         /* '?' and other intermediates: ignored */
+        return;
+    }
+    if (g->state == OSC || g->state == OSC_ESCAPE) {
+        /* Ends with BEL, or ESC \ ("string terminator"). */
+        if (b == 0x07 || (g->state == OSC_ESCAPE && b == '\\')) {
+            g->state = TEXT;
+            run_osc(g);
+        } else if (b == 0x1B) {
+            g->state = OSC_ESCAPE;
+        } else if (g->state == OSC_ESCAPE || b == '\n' || b == '\r') {
+            g->state = TEXT;            /* broken: dropped */
+        } else if (g->osc_length + 1 < sizeof g->osc) {
+            g->osc[g->osc_length++] = (char)b;
+        }
+        /* (too long: the rest is dropped, what fits is used) */
         return;
     }
 
@@ -330,8 +495,21 @@ static void feed_byte(struct grid *g, uint8_t b)
 
 void grid_feed(struct grid *g, const char *bytes, size_t length)
 {
-    for (size_t i = 0; i < length; i++)
-        feed_byte(g, (uint8_t)bytes[i]);
+    /* The common case first: printable ASCII outside any escape code
+     * goes straight onto the line, without the state machine. A flood
+     * of `ls` or a log is mostly that. */
+    for (size_t i = 0; i < length; i++) {
+        uint8_t b = (uint8_t)bytes[i];
+        if (g->state == TEXT && g->utf8_left == 0 && b >= 0x20 && b < 0x7F) {
+            grid_line(g, cursor_line(g))[g->col] = (struct cell){ b, g->fg };
+            if (++g->col >= g->cols) {
+                g->wrapped[cursor_line(g) % g->history] = true;
+                new_line(g);
+            }
+            continue;
+        }
+        feed_byte(g, b);
+    }
     if (length > 0)
         g->changes++;
 }
@@ -379,7 +557,7 @@ size_t grid_text(const struct grid *g, uint64_t a, int32_t ca, uint64_t b, int32
             to = g->cols;
         /* No blanks at the end of a line (unless it wraps on). */
         int32_t end = to;
-        bool wraps = g->wrapped[line % GRID_HISTORY] && line != b;
+        bool wraps = grid_wrapped(g, line) && line != b;
         if (!wraps)
             while (end > from && c[end - 1].ch == ' ')
                 end--;
@@ -398,4 +576,95 @@ size_t grid_text(const struct grid *g, uint64_t a, int32_t ca, uint64_t b, int32
     if (size > 0)
         out[n < size ? n : size - 1] = '\0';
     return n;
+}
+
+/* ------------------------------------------------- words and lines -- */
+
+/* What a double-click takes together: letters and digits (any script),
+ * and what paths, options and addresses are made of. */
+static int char_class(uint32_t c)
+{
+    if (c == ' ' || c == '\t' || c == 0)
+        return 0;                       /* blank */
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+        c >= 0x80 || (c != 0 && strchr("/._-~:+=%@#$?&*!,", (int)c) != NULL))
+        return 1;                       /* word */
+    return 2 + (int)c;                  /* punctuation: each its own */
+}
+
+/* One cell back / forward, across wrapped lines. False at the end. */
+static bool step_left(const struct grid *g, struct grid_pos *p)
+{
+    if (p->col > 0) {
+        p->col--;
+        return true;
+    }
+    if (p->line > grid_oldest(g) && grid_wrapped(g, p->line - 1)) {
+        p->line--;
+        p->col = g->cols - 1;
+        return true;
+    }
+    return false;
+}
+
+static bool step_right(const struct grid *g, struct grid_pos *p)
+{
+    if (p->col + 1 < g->cols) {
+        p->col++;
+        return true;
+    }
+    if (grid_wrapped(g, p->line) && p->line + 1 < g->lines) {
+        p->line++;
+        p->col = 0;
+        return true;
+    }
+    return false;
+}
+
+static uint32_t char_at(const struct grid *g, struct grid_pos p)
+{
+    return grid_line(g, p.line)[p.col].ch;
+}
+
+void grid_word_at(const struct grid *g, struct grid_pos at, struct grid_pos *from,
+                  struct grid_pos *to)
+{
+    if (at.line < grid_oldest(g))
+        at = (struct grid_pos){ grid_oldest(g), 0 };
+    if (at.line >= g->lines)
+        at = (struct grid_pos){ g->lines - 1, g->cols - 1 };
+    if (at.col >= g->cols)
+        at.col = g->cols - 1;
+    if (at.col < 0)
+        at.col = 0;
+    int kind = char_class(char_at(g, at));
+    struct grid_pos start = at, end = at;
+    if (kind < 2) {
+        struct grid_pos p = at;
+        while (step_left(g, &p) && char_class(char_at(g, p)) == kind)
+            start = p;
+        p = at;
+        while (step_right(g, &p) && char_class(char_at(g, p)) == kind)
+            end = p;
+    }
+    *from = start;
+    /* `to` is just past the last cell. */
+    *to = end;
+    to->col++;
+}
+
+void grid_line_at(const struct grid *g, uint64_t line, struct grid_pos *from,
+                  struct grid_pos *to)
+{
+    if (line < grid_oldest(g))
+        line = grid_oldest(g);
+    if (line >= g->lines)
+        line = g->lines - 1;
+    uint64_t start = line, end = line;
+    while (start > grid_oldest(g) && grid_wrapped(g, start - 1))
+        start--;
+    while (end + 1 < g->lines && grid_wrapped(g, end))
+        end++;
+    *from = (struct grid_pos){ start, 0 };
+    *to = (struct grid_pos){ end, g->cols };
 }

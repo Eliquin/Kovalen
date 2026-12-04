@@ -326,6 +326,17 @@ monolithic - see the kernel-types discussion in the project history.)
       console's escape codes, 1000 lines of scrollback, selection, copy
       and paste; "Open terminal" on the desktop, "Open terminal here" in
       Files
+- [x] **Terminal, polished**: tabs (Ctrl+Shift+T / W, Ctrl+Tab,
+      Ctrl+1..9, a flat tab strip, middle-click closes, each tab its own
+      shell, scrollback, selection and find); find in the scrollback
+      (Ctrl+Shift+F: highlights, "3 of 12", case, over wrapped lines);
+      word / line / Shift+click selection and auto-scroll while dragging;
+      a right-click menu; four colour schemes checked for contrast, font
+      14/16, cursor shape and blink, scrollback length, visual or audible
+      bell, copy on select - in `terminal.conf` and a Preferences dialog;
+      OSC 0 / 7 for the tab's title and folder. Faster: 64 KiB per read,
+      only changed rows redrawn, a glyph cache. Shell: Tab completion,
+      Ctrl+R history search, Ctrl+L
 - [x] **A login screen, accounts with passwords, private homes**: the
       login screen (root / toor until changed) and the session loop -
       login, desktop as that user, log off, login again; one session at a

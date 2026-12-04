@@ -747,8 +747,21 @@ int wm_wait_event(struct wm_event *out, uint64_t timeout_ms)
 int wm_wait_event_or(struct wm_event *out, uint64_t timeout_ms, int extra,
                      uint32_t *extra_ready)
 {
+    uint32_t ready = 0;
+    int r = wm_wait_event_any(out, timeout_ms, &extra, extra >= 0 ? 1 : 0, &ready);
     if (extra_ready != NULL)
-        *extra_ready = 0;
+        *extra_ready = ready;
+    return r;
+}
+
+int wm_wait_event_any(struct wm_event *out, uint64_t timeout_ms, const int *extras,
+                      size_t count, uint32_t *extra_ready)
+{
+    if (count > WM_WAIT_EXTRA_MAX)
+        count = WM_WAIT_EXTRA_MAX;
+    for (size_t i = 0; i < count; i++)
+        if (extra_ready != NULL)
+            extra_ready[i] = 0;
     uint64_t start = uptime_ms();
     for (;;) {
         if (wm.count > 0) {
@@ -779,19 +792,28 @@ int wm_wait_event_or(struct wm_event *out, uint64_t timeout_ms, int extra,
                         wait = retry;
                 }
             }
-            struct handle_wait items[3] = {
+            struct handle_wait items[2 + WM_WAIT_EXTRA_MAX] = {
                 { .handle = wm.events, .wanted = HANDLE_READABLE },
                 { .handle = wm.server, .wanted = 0 },
-                { .handle = extra, .wanted = HANDLE_READABLE },
             };
-            long ready = handle_wait(items, extra >= 0 ? 3 : 2, wait);
+            for (size_t i = 0; i < count; i++)
+                items[2 + i] = (struct handle_wait){ .handle = extras[i],
+                                                     .wanted = HANDLE_READABLE };
+            long ready = handle_wait(items, 2 + count, wait);
             if (ready < 0)
                 return (int)ready;
-            if (extra >= 0 && items[2].ready != 0) {
+            bool extra = false;
+            for (size_t i = 0; i < count; i++) {
+                if (items[2 + i].ready != 0)
+                    extra = true;
+                if (extra_ready != NULL)
+                    extra_ready[i] = items[2 + i].ready;
+            }
+            if (extra) {
+                /* Window events that came at the same time are queued
+                 * now and returned first by the next call. */
                 if (items[0].ready & HANDLE_READABLE && drain_messages() < 0)
                     push_gone();
-                if (extra_ready != NULL)
-                    *extra_ready = items[2].ready;
                 return 2;
             }
             if (items[0].ready & HANDLE_READABLE) {

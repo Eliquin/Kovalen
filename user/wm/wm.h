@@ -101,6 +101,12 @@ int wm_wait_event(struct wm_event *out, uint64_t timeout_ms);
  * standalone, where `extra` is not watched). */
 int wm_wait_event_or(struct wm_event *out, uint64_t timeout_ms, int extra,
                      uint32_t *extra_ready);
+/* The same for several handles (the Terminal's tabs): 2 when any of
+ * extras[0..count) is ready; extra_ready[i] (count entries) says which.
+ * At most WM_WAIT_EXTRA_MAX handles. */
+#define WM_WAIT_EXTRA_MAX 16
+int wm_wait_event_any(struct wm_event *out, uint64_t timeout_ms, const int *extras,
+                      size_t count, uint32_t *extra_ready);
 
 /* A notification: a toast in the corner of the desktop, kept in the
  * panel bell's list. Needs no window. 0, or -ENOENT when there is no
