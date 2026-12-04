@@ -1889,7 +1889,8 @@ bool command_enabled(enum command c)
     switch (c) {
     case CMD_OPEN:          return ui.selected > 0;
     case CMD_OPEN_NOTEPAD:  return ui.selected == 1 && kind != KIND_FOLDER && !ui.in_trash;
-    case CMD_OPEN_IMGVIEW:  return ui.selected == 1 && kind == KIND_IMAGE && !ui.in_trash;
+    case CMD_OPEN_IMGVIEW:
+    case CMD_OPEN_PAINT:    return ui.selected == 1 && kind == KIND_IMAGE && !ui.in_trash;
     case CMD_OPEN_WINDOW:   return ui.selected == 1 && kind == KIND_FOLDER && !wm_standalone();
     case CMD_OPEN_LOCATION: return ui.selected == 1 && ui.list.virtual_view;
     case CMD_NEW_FOLDER:
@@ -1931,9 +1932,11 @@ bool command_run(enum command c)
     case CMD_OPEN:          open_item(i); break;
     case CMD_OPEN_NOTEPAD:
     case CMD_OPEN_IMGVIEW:
+    case CMD_OPEN_PAINT:
         if (primary_path(path)) {
             remember_recent(path);
-            launch(c == CMD_OPEN_NOTEPAD ? "notepad" : "imgview", path, path_name(path));
+            launch(c == CMD_OPEN_NOTEPAD ? "notepad" : c == CMD_OPEN_PAINT ? "paint" : "imgview",
+                   path, path_name(path));
         }
         break;
     case CMD_OPEN_WINDOW:
@@ -2209,7 +2212,7 @@ static struct menu_item command_item(enum command c, const char *shortcut)
 static const struct menu_item separator = { NULL, NULL, -1, false, false, false, false, NULL, 0 };
 
 /* Submenus must outlive menu_show(): they live here. */
-static struct menu_item open_with_items[2], sort_items[6], view_items[2];
+static struct menu_item open_with_items[3], sort_items[6], view_items[2];
 
 static int fill_sort_menu(void)
 {
@@ -2263,8 +2266,10 @@ static void open_context_menu(int32_t x, int32_t y)
         } else {
             int k = 0;
             open_with_items[k++] = command_item(CMD_OPEN_NOTEPAD, NULL);
-            if (kind == KIND_IMAGE)
+            if (kind == KIND_IMAGE) {
                 open_with_items[k++] = command_item(CMD_OPEN_IMGVIEW, NULL);
+                open_with_items[k++] = command_item(CMD_OPEN_PAINT, NULL);
+            }
             items[n] = command_item(CMD_OPEN_NOTEPAD, NULL);
             items[n].label = "Open with";
             items[n].enabled = ui.selected == 1;

@@ -13,7 +13,8 @@
 /* Formats. A clip holds each at most once. */
 #define CLIPBOARD_TEXT      1u      /* UTF-8 text, no NUL bytes               */
 #define CLIPBOARD_FILES     2u      /* absolute paths, '\n' between them      */
-#define CLIPBOARD_FORMATS   2u      /* the highest format number              */
+#define CLIPBOARD_IMAGE     3u      /* a picture: a whole BMP file ("BM...")  */
+#define CLIPBOARD_FORMATS   3u      /* the highest format number              */
 
 /* Flags of a clip. */
 #define CLIPBOARD_CUT       (1u << 0)   /* the files are to be MOVED (Cut)    */
@@ -44,6 +45,6 @@ struct clipboard_info {
 };
 
 _Static_assert(sizeof(struct clipboard_item) == 24, "ABI: clipboard_item");
-_Static_assert(sizeof(struct clipboard_info) == 56, "ABI: clipboard_info");
+_Static_assert(sizeof(struct clipboard_info) == 64, "ABI: clipboard_info");
 
 #endif

@@ -164,6 +164,27 @@ void clipboard_files_free(struct clipboard_files *files)
     memset(files, 0, sizeof *files);
 }
 
+int clipboard_put_image(const void *bmp, size_t size)
+{
+    struct clipboard_item item = { CLIPBOARD_IMAGE, 0, (uint64_t)(uintptr_t)bmp, size };
+    long r = clipboard_set_raw(&item, 1, 0);
+    return r < 0 ? (int)r : 0;
+}
+
+void *clipboard_get_image(size_t *size, int *error)
+{
+    char *data = NULL;
+    size_t n = 0;
+    int err = read_format(CLIPBOARD_IMAGE, &data, &n, NULL);
+    if (error != NULL)
+        *error = err;
+    if (err < 0)
+        return NULL;
+    if (size != NULL)
+        *size = n;
+    return data;
+}
+
 bool clipboard_has(uint32_t format)
 {
     struct clipboard_info info;

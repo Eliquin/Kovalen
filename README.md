@@ -91,7 +91,12 @@ understand all of it.
   group / everyone permissions, editable by the file's owner),
   **Notepad** (undo, selection, Unix and Windows line endings kept as they
   were, a save that can't lose the old file), **Calculator** (memory,
-  history, exact decimal display), **Task Manager** (laid out like
+  history, exact decimal display), **Paint** (the classic bitmap editor:
+  pencil, brushes, airbrush, marker, twelve shapes that stay adjustable
+  until you click away, text, fill, colour picker and magnifier; a
+  selection to move, copy, resize, rotate, flip, crop and paste; zoom
+  from 12.5% to 800% with a pixel grid; undo that keeps only the 64x64
+  tiles a change touched; BMP files saved safely), **Task Manager** (laid out like
   Windows 11's: processes with CPU and memory, end task, a live graph per
   processor), **Terminal** (the shell in a window - as many as
   you like, each with its own working directory, history, `su` and
@@ -430,6 +435,9 @@ Read the files in the order the computer runs them:
 | 97 | `src/fs/diskman.h`, `diskman.c`, `src/abi/disk.h` | **The disk manager:** snapshots of every disk, one job at a time on a worker thread, claims, checks against a stale view, protected partitions, progress and cancel |
 | 98 | `src/proc/syscall_disk.c` | `SYS_DISK`: copying a request in and a reply out; only root may start a change |
 | 99 | `user/programs/disks/disks.h`, `model.c`, `main.c`, `ui.c` | **Disks:** a model without drawing (what is allowed and why, what will be lost, typed confirmations), a window that never waits for the disk |
+| 100 | `user/programs/paint/paint.h`, `history.c`, `image.c` | **Paint:** a picture core without a window; undo that saves 64x64 tiles and swaps them back, bounded in steps and bytes; what to do when undo memory runs out |
+| 101 | `user/programs/paint/raster.c`, `select.c` | Drawing every pixel through one span function; Bresenham lines, shapes sampled at pixel centres, a scanline flood fill in bounded memory; floating selections |
+| 102 | `user/programs/paint/view.c`, `tools.c`, `main.c` | Zoom as eighths and coordinate maps that round-trip; repainting only damaged rectangles; coalescing pointer moves; shapes that stay adjustable |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -495,7 +503,7 @@ selected), as do Ctrl+C (with a selection; without one it stops the
 program) and Ctrl+V. The wheel and Shift+Page Up/Down scroll back;
 `exit` closes it. In Files, double-click a text file to open it in
 Notepad, a picture to open it in the Image Viewer (or right-click, Open
-with). Delete moves to the Trash (restore from there with right-click,
+with: Image Viewer or Paint). Delete moves to the Trash (restore from there with right-click,
 Restore); Shift+Delete deletes for good after asking. Ctrl+D stars an
 item (Starred; a starred folder also gets a place in the sidebar),
 Ctrl+F searches the folder, Ctrl+1 / Ctrl+2 switch between the list and
@@ -542,7 +550,9 @@ start. They are yours: `/config` is the `Settings` folder in your home, so
 every account has its own wallpaper and its own Notepad font.
 
 **The clipboard.** Ctrl+X, Ctrl+C and Ctrl+V work between all programs:
-Notepad, Files, Calculator (copy a result, paste a number) and the text
+Notepad, Files, Calculator (copy a result, paste a number), Paint
+(pictures travel as BMP data; one too big for the clipboard can still be
+pasted in the same Paint) and the text
 boxes of the desktop (Run, Start search). Files copied in Files paste as
 files in Files and as their paths in Notepad; what was Cut is taken off
 the clipboard once it has been moved. At the console:
