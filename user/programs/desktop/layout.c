@@ -22,7 +22,8 @@
  * `config set desktop layout.style classic` works too (it shows within
  * two seconds). Everything else asks this file where the bar is: its
  * rectangle, and the WORK AREA - the rest of the screen, where windows
- * go and maximize to.
+ * go and maximize to. The window frames follow the layout too
+ * (windows.c).
  */
 #include "desktop.h"
 
@@ -35,39 +36,17 @@ static struct gfx_rect work_for(enum desktop_layout layout)
     return gfx_rect_make(0, PANEL_HEIGHT, desktop.width, desktop.height - PANEL_HEIGHT);
 }
 
-/* Windows move with the work area: maximized and snapped ones fill their
- * part of the new one, the others keep their title bar inside it. */
-static void refit_windows(void)
-{
-    struct gfx_rect area = desktop.work;
-    for (int i = 0; i < stack_count; i++) {
-        struct window *w = stack[i];
-        struct gfx_rect f = w->frame;
-        if (w->maximized) {
-            f = area;
-        } else if (w->snapped) {
-            f.y = area.y;
-            f.h = area.h;
-        } else {
-            if (f.y < area.y)
-                f.y = area.y;
-            if (f.y > area.y + area.h - 24)
-                f.y = area.y + area.h - 24;
-        }
-        /* Where it goes back to after maximize or snap, too. */
-        if (w->restore.y < area.y)
-            w->restore.y = area.y;
-        if (f.x != w->frame.x || f.y != w->frame.y || f.w != w->frame.w || f.h != w->frame.h)
-            window_set_frame(w, f);
-    }
-}
-
 static void layout_apply(enum desktop_layout layout)
 {
     popup_close();
+    /* Each layout has its own window frames: the contents keep their
+     * size and place, the frames change around them. */
+    static struct gfx_rect contents[MAX_WINDOWS];
+    for (int i = 0; i < stack_count; i++)
+        contents[i] = window_content(stack[i]);
     desktop.layout = layout;
     desktop.work = work_for(layout);
-    refit_windows();
+    windows_refit(contents);
     bar_changed();
     damage_all();
 }

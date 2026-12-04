@@ -268,6 +268,9 @@ void windows_key(const struct input_event *e);
 /* Now and then: marks windows that ignored "please close". Returns the
  * milliseconds until it needs calling again. */
 uint64_t windows_tick(void);
+/* The layout changed: refit the frames (layout.c). `contents`: each
+ * window's contents rectangle before, in stack order. */
+void windows_refit(const struct gfx_rect *contents);
 /* Minimize everything, or bring it all back ("Show desktop"). */
 void windows_show_desktop(void);
 /* Send a pointer event to a window's contents (x, y made local). */

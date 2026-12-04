@@ -201,6 +201,12 @@ static void draw_snap_preview(struct gfx_surface *s)
     if (gfx_rect_empty(r))
         return;
     r = gfx_rect_inset(r, -6);
+    if (desktop.layout == LAYOUT_PANTHEON) {
+        /* Flat: the accent colour, see-through, with a firm edge. */
+        gfx_fill_round_rect(s, r, 10, gfx_rgba(0x2D, 0x7D, 0xD2, 0x48));
+        gfx_draw_round_rect(s, r, 10, 2, gfx_rgba(0x5A, 0x9E, 0xE6, 0xC0));
+        return;
+    }
     fill_round_gradient(s, r, 6, gfx_rgba(0xD8, 0xEC, 0xFF, 0x60), gfx_rgba(0x90, 0xC0, 0xF0, 0x40));
     gfx_draw_round_rect(s, r, 6, 1, gfx_rgba(255, 255, 255, 0xB0));
     gfx_draw_round_rect(s, gfx_rect_inset(r, 1), 7, 1, gfx_rgba(0, 0x20, 0x50, 0x80));

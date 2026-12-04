@@ -14,6 +14,16 @@
  *     |  +--------------------------------------+  |
  *     +--------------------------------------------+  BORDER (8)
  *
+ * TWO LOOKS
+ * Classic (the Windows 7 layout): glass frames as above, the icon and
+ * title on the left, three caption buttons on the right. Pantheon (the
+ * default; after elementary OS): a flat dark header bar with the title
+ * centred, close on the LEFT and minimize / maximize (diagonal arrows) on
+ * the right, round highlights under the pointer; a 1-pixel edge instead of
+ * a border, with an invisible band just outside it to resize by. The
+ * look follows desktop.layout; switching keeps each window's contents
+ * the same size (windows_refit).
+ *
  * BUFFERS AND RESIZING
  * The desktop makes each window's buffer (shared memory) at the contents'
  * size. When the window gets a new size, the desktop makes a NEW buffer
@@ -65,14 +75,28 @@ static int shown_before_count;
 
 /* ------------------------------------------------------------ geometry -- */
 
+/* The Pantheon (flat) frame. */
+#define FLAT_TITLE_HEIGHT       36
+#define FLAT_MAX_TITLE_HEIGHT   30
+#define FLAT_RADIUS             8
+#define FLAT_GRAB               6       /* resize band outside the edge     */
+#define FLAT_BUTTON             28
+
+static bool flat(void)
+{
+    return desktop.layout == LAYOUT_PANTHEON;
+}
+
 static int32_t top_size(const struct window *w)
 {
+    if (flat())
+        return w->maximized ? FLAT_MAX_TITLE_HEIGHT : FLAT_TITLE_HEIGHT;
     return w->maximized ? MAX_TITLE_HEIGHT : TITLE_HEIGHT;
 }
 
 static int32_t side_size(const struct window *w)
 {
-    return w->maximized ? 0 : BORDER;
+    return w->maximized ? 0 : flat() ? 1 : BORDER;
 }
 
 struct gfx_rect window_content(const struct window *w)
@@ -106,6 +130,21 @@ static bool has_maximize(const struct window *w) { return w->ops == NULL && resi
 
 static struct gfx_rect button_rect(const struct window *w, enum frame_part part)
 {
+    if (flat()) {
+        /* Close on the left; minimize and maximize on the right. */
+        int32_t y = w->frame.y + (top_size(w) - FLAT_BUTTON) / 2;
+        int32_t right = w->frame.x + w->frame.w - 6;
+        if (part == PART_CLOSE)
+            return gfx_rect_make(w->frame.x + 6, y, FLAT_BUTTON, FLAT_BUTTON);
+        if (part == PART_MAXIMIZE)
+            return has_maximize(w) ? gfx_rect_make(right - FLAT_BUTTON, y, FLAT_BUTTON,
+                                                   FLAT_BUTTON)
+                                   : gfx_rect_make(0, 0, 0, 0);
+        if (part == PART_MINIMIZE && has_minimize(w))
+            return gfx_rect_make(right - (has_maximize(w) ? 2 : 1) * FLAT_BUTTON, y,
+                                 FLAT_BUTTON, FLAT_BUTTON);
+        return gfx_rect_make(0, 0, 0, 0);
+    }
     int32_t right = w->frame.x + w->frame.w - (w->maximized ? 2 : 6);
     int32_t y = w->frame.y + (w->maximized ? 0 : 1);
     int32_t h = w->maximized ? 19 : 20;
@@ -132,19 +171,30 @@ static struct gfx_rect frame_around(const struct window *w, int32_t x, int32_t y
     return gfx_rect_make(x, y, width + 2 * side, height + top + side);
 }
 
+/* Where the pointer finds the window: its frame, and in the flat look the
+ * band around it that resizes it. */
+static struct gfx_rect hit_rect(const struct window *w)
+{
+    if (flat() && resizable(w) && !w->maximized)
+        return gfx_rect_inset(w->frame, -FLAT_GRAB);
+    return w->frame;
+}
+
 enum frame_part window_part_at(const struct window *w, int32_t x, int32_t y)
 {
-    if (!gfx_rect_contains(w->frame, x, y))
+    struct gfx_rect hit = hit_rect(w);
+    if (!gfx_rect_contains(hit, x, y))
         return PART_NONE;
     static const enum frame_part buttons[] = { PART_CLOSE, PART_MAXIMIZE, PART_MINIMIZE };
     for (int i = 0; i < 3; i++)
         if (gfx_rect_contains(button_rect(w, buttons[i]), x, y))
             return buttons[i];
     if (resizable(w) && !w->maximized) {
-        const int32_t corner = 16, edge_top = 5;
-        int32_t left = x - w->frame.x, right = w->frame.x + w->frame.w - 1 - x;
-        int32_t top = y - w->frame.y, bottom = w->frame.y + w->frame.h - 1 - y;
-        bool l = left < BORDER, r = right < BORDER, t = top < edge_top, b = bottom < BORDER;
+        const int32_t corner = 16;
+        int32_t edge = flat() ? FLAT_GRAB + 2 : BORDER, edge_top = flat() ? FLAT_GRAB + 2 : 5;
+        int32_t left = x - hit.x, right = hit.x + hit.w - 1 - x;
+        int32_t top = y - hit.y, bottom = hit.y + hit.h - 1 - y;
+        bool l = left < edge, r = right < edge, t = top < edge_top, b = bottom < edge;
         bool near_l = left < corner, near_r = right < corner;
         bool near_t = top < corner, near_b = bottom < corner;
         if ((t && near_l) || (l && near_t)) return PART_TOP_LEFT;
@@ -158,13 +208,13 @@ enum frame_part window_part_at(const struct window *w, int32_t x, int32_t y)
     }
     if (gfx_rect_contains(window_content(w), x, y))
         return PART_CONTENT;
-    return PART_TITLE;
+    return gfx_rect_contains(w->frame, x, y) ? PART_TITLE : PART_NONE;
 }
 
 struct window *window_at(int32_t x, int32_t y)
 {
     for (int i = stack_count - 1; i >= 0; i--)
-        if (!stack[i]->minimized && gfx_rect_contains(stack[i]->frame, x, y))
+        if (!stack[i]->minimized && gfx_rect_contains(hit_rect(stack[i]), x, y))
             return stack[i];
     return NULL;
 }
@@ -539,6 +589,38 @@ void window_set_frame(struct window *w, struct gfx_rect frame)
     request_buffer(w);
 }
 
+/* The layout changed (layout.c): the frames have new borders and title
+ * bars, and the work area moved. `contents` holds each window's contents
+ * rectangle (stack order) from before: they keep their size and place;
+ * maximized and snapped windows fill their part of the new work area. */
+void windows_refit(const struct gfx_rect *contents)
+{
+    struct gfx_rect area = desktop.work;
+    for (int i = 0; i < stack_count; i++) {
+        struct window *w = stack[i];
+        struct gfx_rect f;
+        if (w->maximized) {
+            f = area;
+        } else if (w->snapped) {
+            f = w->frame;
+            f.y = area.y;
+            f.h = area.h;
+        } else {
+            struct gfx_rect c = contents[i];
+            f = frame_around(w, c.x - side_size(w), c.y - top_size(w), c.w, c.h);
+            if (f.y < area.y)
+                f.y = area.y;
+            if (f.y > area.y + area.h - 24)
+                f.y = area.y + area.h - 24;
+        }
+        if (w->restore.y < area.y)
+            w->restore.y = area.y;
+        window_damage(w);
+        window_set_frame(w, f);
+        window_damage(w);
+    }
+}
+
 void window_toggle_maximize(struct window *w)
 {
     if (!has_maximize(w))
@@ -717,6 +799,134 @@ static void draw_caption_button(struct gfx_surface *s, const struct window *w,
     draw_caption_glyph(s, r, part, w->maximized);
 }
 
+/* --- the flat (Pantheon) frame --- */
+
+static void draw_flat_button(struct gfx_surface *s, const struct window *w, enum frame_part part,
+                             bool active)
+{
+    struct gfx_rect r = button_rect(w, part);
+    if (gfx_rect_empty(r))
+        return;
+    bool hot = hover.w == w && hover.part == part;
+    bool pressed = drag.kind == DRAG_BUTTON && drag.w == w && drag.part == part && hot;
+    float cx = (float)r.x + (float)r.w / 2.0f, cy = (float)r.y + (float)r.h / 2.0f;
+    if (hot && part == PART_CLOSE)
+        gfx_fill_circle(s, cx, cy, 11.0f, pressed ? gfx_rgb(0xA0, 0x28, 0x1C)
+                                                  : gfx_rgb(0xD8, 0x3B, 0x2B));
+    else if (hot)
+        gfx_fill_circle(s, cx, cy, 11.0f, gfx_rgba(255, 255, 255, pressed ? 0x3A : 0x22));
+    uint32_t c = active || hot ? gfx_rgb(0xEC, 0xEC, 0xEC) : gfx_rgb(0x8A, 0x8A, 0x8A);
+    const float wd = 1.6f;
+    if (part == PART_CLOSE) {
+        float d = 4.5f;
+        gfx_draw_line_smooth(s, cx - d, cy - d, cx + d, cy + d, wd, c);
+        gfx_draw_line_smooth(s, cx - d, cy + d, cx + d, cy - d, wd, c);
+    } else if (part == PART_MINIMIZE) {
+        gfx_draw_line_smooth(s, cx - 5.0f, cy + 0.5f, cx + 5.0f, cy + 0.5f, wd, c);
+    } else if (!w->maximized) {
+        /* Maximize: a diagonal with arrow heads at both ends, pointing out. */
+        float d = 5.0f, a = 3.5f;
+        gfx_draw_line_smooth(s, cx - d, cy + d, cx + d, cy - d, wd, c);
+        gfx_draw_line_smooth(s, cx + d, cy - d, cx + d - a, cy - d, wd, c);
+        gfx_draw_line_smooth(s, cx + d, cy - d, cx + d, cy - d + a, wd, c);
+        gfx_draw_line_smooth(s, cx - d, cy + d, cx - d + a, cy + d, wd, c);
+        gfx_draw_line_smooth(s, cx - d, cy + d, cx - d, cy + d - a, wd, c);
+    } else {
+        /* Restore: two arrows pointing in, to the middle. */
+        float o = 5.5f, i = 1.5f, a = 3.5f;
+        gfx_draw_line_smooth(s, cx + o, cy - o, cx + i, cy - i, wd, c);
+        gfx_draw_line_smooth(s, cx + i, cy - i, cx + i, cy - i - a, wd, c);
+        gfx_draw_line_smooth(s, cx + i, cy - i, cx + i + a, cy - i, wd, c);
+        gfx_draw_line_smooth(s, cx - o, cy + o, cx - i, cy + i, wd, c);
+        gfx_draw_line_smooth(s, cx - i, cy + i, cx - i, cy + i + a, wd, c);
+        gfx_draw_line_smooth(s, cx - i, cy + i, cx - i - a, cy + i, wd, c);
+    }
+}
+
+static void draw_flat_frame(struct gfx_surface *s, const struct window *w, bool active)
+{
+    struct gfx_rect f = w->frame;
+    int32_t radius = w->maximized ? 0 : FLAT_RADIUS;
+    struct gfx_rect content = window_content(w);
+
+    /* A big, soft shadow: windows float over the wallpaper. */
+    if (!w->maximized) {
+        struct gfx_rect sh = f;
+        sh.y += SHADOW_OFFSET;
+        gfx_draw_shadow(s, sh, radius, SHADOW_BLUR, gfx_rgba(0, 0, 0, active ? 0xA8 : 0x60));
+    }
+    /* The header bar (and the 1-pixel sides), where the contents don't
+     * cover them: one flat colour, a touch lighter when active. */
+    uint32_t bar = active ? gfx_rgb(0x30, 0x30, 0x30) : gfx_rgb(0x27, 0x27, 0x27);
+    struct gfx_rect saved = s->clip;
+    struct gfx_rect strips[4] = {
+        gfx_rect_make(f.x, f.y, f.w, content.y - f.y),
+        gfx_rect_make(f.x, content.y, content.x - f.x, content.h),
+        gfx_rect_make(content.x + content.w, content.y, f.x + f.w - content.x - content.w,
+                      content.h),
+        gfx_rect_make(f.x, content.y + content.h, f.w, f.y + f.h - content.y - content.h),
+    };
+    for (int i = 0; i < 4; i++) {
+        struct gfx_rect clip = gfx_rect_intersect(saved, strips[i]);
+        if (gfx_rect_empty(clip))
+            continue;
+        gfx_set_clip(s, clip);
+        gfx_fill_round_rect(s, f, radius, bar);
+    }
+    gfx_set_clip(s, saved);
+    /* A faint light line along the top, the edge, a line under the bar. */
+    gfx_draw_hline(s, f.x + radius, f.y + 1, f.w - 2 * radius,
+                   gfx_rgba(255, 255, 255, active ? 0x1C : 0x10));
+    if (!w->maximized)
+        gfx_draw_round_rect(s, f, radius, 1, gfx_rgba(0, 0, 0, active ? 0xC0 : 0x90));
+    gfx_draw_hline(s, content.x, content.y - 1, content.w, gfx_rgba(0, 0, 0, 0x60));
+
+    /* The title, bold and centred (in the room between the buttons). */
+    int32_t title_h = top_size(w);
+    int32_t lo = f.x + 10, hi = f.x + f.w - 10;
+    static const enum frame_part parts[] = { PART_CLOSE, PART_MINIMIZE, PART_MAXIMIZE };
+    for (int i = 0; i < 3; i++) {
+        struct gfx_rect b = button_rect(w, parts[i]);
+        if (gfx_rect_empty(b))
+            continue;
+        if (parts[i] == PART_CLOSE)
+            lo = b.x + b.w + 8;
+        else if (b.x - 8 < hi)
+            hi = b.x - 8;
+    }
+    char title[WM_TITLE_MAX + 20];
+    bool hung = w->close_asked_at != 0 && desktop.now - w->close_asked_at >= CLOSE_GRACE_MS;
+    snprintf(title, sizeof title, "%s%s", w->title, hung ? " (Not Responding)" : "");
+    int32_t tw = gfx_text_width(desktop.font_bold, title);
+    int32_t x = f.x + (f.w - tw) / 2;
+    if (x + tw > hi)
+        x = hi - tw;
+    if (x < lo)
+        x = lo;
+    if (hi - x > 0)
+        gfx_draw_text_in(s, desktop.font_bold, gfx_rect_make(x, f.y, hi - x, title_h), title,
+                         GFX_ALIGN_LEFT, active ? FLAT_TEXT : gfx_rgb(0x9A, 0x9A, 0x9A));
+    for (int i = 0; i < 3; i++)
+        draw_flat_button(s, w, parts[i], active);
+}
+
+/* The program's picture, in the contents rectangle. */
+static void draw_contents(struct gfx_surface *s, const struct window *w, struct gfx_rect content)
+{
+    struct gfx_rect shown = gfx_rect_make(content.x, content.y, w->shown.width, w->shown.height);
+    shown = gfx_rect_intersect(shown, content);
+    if (w->shown.pixels != NULL && !gfx_rect_empty(shown))
+        gfx_blit(s, shown.x, shown.y, &w->shown,
+                 gfx_rect_make(0, 0, shown.w, shown.h));
+    /* During a resize the old buffer may be smaller than the window. */
+    if (shown.w < content.w)
+        gfx_fill_rect(s, gfx_rect_make(content.x + shown.w, content.y, content.w - shown.w,
+                                       content.h), WINDOW_BACKGROUND);
+    if (shown.h < content.h)
+        gfx_fill_rect(s, gfx_rect_make(content.x, content.y + shown.h, shown.w,
+                                       content.h - shown.h), WINDOW_BACKGROUND);
+}
+
 void window_draw(struct gfx_surface *s, const struct window *w)
 {
     if (w->minimized)
@@ -724,6 +934,11 @@ void window_draw(struct gfx_surface *s, const struct window *w)
     if (gfx_rect_empty(gfx_rect_intersect(window_bounds(w), s->clip)))
         return;                         /* nothing of it in this repaint */
     bool active = w == window_active();
+    if (flat()) {
+        draw_flat_frame(s, w, active);
+        draw_contents(s, w, window_content(w));
+        return;
+    }
     struct gfx_rect f = w->frame;
     int32_t radius = w->maximized ? 0 : FRAME_RADIUS;
     struct gfx_rect content = window_content(w);
@@ -795,18 +1010,7 @@ void window_draw(struct gfx_surface *s, const struct window *w)
     if (!w->maximized)
         gfx_draw_rect(s, gfx_rect_make(content.x - 1, content.y - 1, content.w + 2,
                                        content.h + 2), 1, gfx_rgba(0x30, 0x40, 0x58, 0x90));
-    struct gfx_rect shown = gfx_rect_make(content.x, content.y, w->shown.width, w->shown.height);
-    shown = gfx_rect_intersect(shown, content);
-    if (w->shown.pixels != NULL && !gfx_rect_empty(shown))
-        gfx_blit(s, shown.x, shown.y, &w->shown,
-                 gfx_rect_make(0, 0, shown.w, shown.h));
-    /* During a resize the old buffer may be smaller than the window. */
-    if (shown.w < content.w)
-        gfx_fill_rect(s, gfx_rect_make(content.x + shown.w, content.y, content.w - shown.w,
-                                       content.h), WINDOW_BACKGROUND);
-    if (shown.h < content.h)
-        gfx_fill_rect(s, gfx_rect_make(content.x, content.y + shown.h, shown.w,
-                                       content.h - shown.h), WINDOW_BACKGROUND);
+    draw_contents(s, w, content);
 }
 
 /* ----------------------------------------------------------- the pointer -- */
