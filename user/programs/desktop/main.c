@@ -718,6 +718,9 @@ int main(int argc, char **argv)
         uint64_t t = windows_tick();
         if (t < timeout)
             timeout = t;
+        t = volume_tick();
+        if (t < timeout)
+            timeout = t;
         t = net_status_tick();
         if (t < timeout)
             timeout = t;

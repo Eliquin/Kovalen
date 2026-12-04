@@ -283,7 +283,7 @@ void window_send_pointer(struct window *w, const struct input_event *e);
 /* The pop-ups (see below). */
 enum popup_kind { POPUP_NONE, POPUP_START, POPUP_CALENDAR, POPUP_THUMBNAILS, POPUP_MENU,
                   POPUP_SWITCHER, POPUP_LAUNCHER, POPUP_WINDOWLIST, POPUP_QUICK,
-                  POPUP_NOTIFY, POPUP_NETWORK };
+                  POPUP_NOTIFY, POPUP_NETWORK, POPUP_VOLUME };
 
 /* The two looks (layout.c): the panel along the top, or the taskbar. */
 enum desktop_layout { LAYOUT_PANTHEON, LAYOUT_CLASSIC };
@@ -452,6 +452,13 @@ uint64_t net_status_tick(void);
 bool net_icon_shown(void);
 void draw_net_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color);
 void net_flyout_toggle(struct gfx_rect anchor);
+
+/* The sound volume on the panel (volume.c). */
+uint64_t volume_tick(void);
+bool volume_icon_shown(void);
+void draw_speaker(struct gfx_surface *s, float cx, float cy, uint32_t color);
+void volume_wheel(int steps);
+void volume_flyout_toggle(struct gfx_rect anchor);
 
 /* The lock screen (lock.c): covers everything and takes all input until
  * the user's password is typed. */

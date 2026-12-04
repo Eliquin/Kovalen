@@ -213,7 +213,9 @@ understand all of it.
   drop-down** (icons and titles or icons only; switch, minimize, close,
   right-click menu, pinned programs, keyboard), the date and time in the
   middle with a calendar; on the right, in the style of Pear OS's menu bar,
-  a **notifications bell**, the keyboard layout, your name and search,
+  a **volume** icon (slider, mute, the wheel) and a **network** icon (link,
+  address, router; a toast when the cable comes or goes), a
+  **notifications bell**, the keyboard layout, your name and search,
   then a **power button** whose pop-over (after SliTaz's panel menu) has a
   **brightness** slider, shortcuts and Lock / Log off / Restart / Shut
   down, and at the very edge a
