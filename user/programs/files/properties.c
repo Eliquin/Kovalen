@@ -42,15 +42,15 @@
  */
 #include "files.h"
 
-#define PROP_W       430
-#define PAD          14
+#define PROP_W       460
+#define PAD          20
 #define LABEL_W      100
-#define LINE_H       21
+#define LINE_H       24
 #define BIG_ICON     32
-#define CHECK        13
+#define CHECK        16
 #define COL_W        70
-#define BUTTON_W     80
-#define BUTTON_H     26
+#define BUTTON_W     88
+#define BUTTON_H     30
 #define FOOTER_H     (BUTTON_H + 24)
 #define MESSAGE_H    34         /* room kept for "Saved." / an error   */
 
@@ -281,11 +281,13 @@ static int load(const char *path)
         strlcpy(p.type, "All volumes (the root folder)", sizeof p.type);
         p.icon_id = ICON_DISK;
     } else if (p.is_volume) {
-        if (p.have_fs && p.fs.label[0] != '\0')
-            snprintf(p.name, sizeof p.name, "%s (%s)", p.fs.label, p.path);
+        /* The friendly name the sidebar shows: "DATA (USB drive)". */
+        if (p.have_fs)
+            volume_name(&p.fs, p.path, p.name, sizeof p.name);
         else
             strlcpy(p.name, p.path, sizeof p.name);
-        snprintf(p.type, sizeof p.type, "Volume");
+        snprintf(p.type, sizeof p.type, "%s",
+                 p.have_fs ? volume_kind_text(volume_kind_of(&p.fs)) : "Volume");
         p.icon_id = ICON_DISK;
     } else {
         strlcpy(p.name, name, sizeof p.name);
@@ -320,9 +322,9 @@ static int32_t render(struct gfx_surface *s, int32_t width)
 
     if (s != NULL) {
         gfx_reset_clip(s);
-        gfx_clear(s, gfx_rgb(0xFF, 0xFF, 0xFF));
+        gfx_clear(s, COLOR_CONTENT);
         gfx_blend(s, PAD, y, &p.big_icon, gfx_surface_rect(&p.big_icon), 255);
-        gfx_draw_text_in(s, fonts.bold, gfx_rect_make(PAD + BIG_ICON + 12, y,
+        gfx_draw_text_in(s, fonts.medium, gfx_rect_make(PAD + BIG_ICON + 12, y,
                                                       width - PAD * 2 - BIG_ICON - 12, BIG_ICON),
                          p.name, GFX_ALIGN_LEFT, COLOR_TEXT);
     }
@@ -331,7 +333,7 @@ static int32_t render(struct gfx_surface *s, int32_t width)
 #define SEPARATOR()                                                                      \
     do {                                                                                 \
         if (s != NULL)                                                                   \
-            gfx_draw_hline(s, PAD, y + 5, width - 2 * PAD, gfx_rgb(0xDF, 0xDF, 0xDF));   \
+            gfx_draw_hline(s, PAD, y + 5, width - 2 * PAD, COLOR_SEPARATOR);             \
         y += 12;                                                                         \
     } while (0)
 #define ROW(label, value)                                                                \
@@ -346,10 +348,14 @@ static int32_t render(struct gfx_surface *s, int32_t width)
     char text[FILE_PATH_MAX + 64], more[64];
     SEPARATOR();
     ROW("Type:", p.type);
-    if (!p.is_root)
+    if (p.is_volume)
+        ROW("Opens at:", p.path);
+    else if (!p.is_root)
         ROW("Location:", p.location);
     if (p.is_volume || p.is_root) {
         if (p.have_fs && !p.is_root) {
+            if (p.fs.device[0] != '\0')
+                ROW("Disk:", p.fs.device);
             snprintf(text, sizeof text, "%s%s", p.fs.type, p.fs.read_only ? ", read-only" : "");
             ROW("File system:", text);
             uint64_t used = p.fs.total_bytes > p.fs.free_bytes
@@ -360,22 +366,10 @@ static int32_t render(struct gfx_surface *s, int32_t width)
             ROW("Free space:", text);
             size_text(p.fs.total_bytes, text, sizeof text);
             ROW("Capacity:", text);
-            /* A bar: used in blue, free in light grey, like Windows'. */
+            /* The same slim bar as the sidebar's: accent, orange
+             * then red as it fills; grey when read-only. */
             if (s != NULL && p.fs.total_bytes > 0) {
-                struct gfx_rect bar = gfx_rect_make(x_value, y + 3, value_w, 12);
-                gfx_fill_rect(s, bar, gfx_rgb(0xE6, 0xE6, 0xE6));
-                int32_t filled = (int32_t)((used * (uint64_t)bar.w) / p.fs.total_bytes);
-                /* Nearly full turns red - unless nothing can be written
-                 * there anyway (the boot files are always "full"). */
-                uint64_t free_percent = p.fs.read_only ? 100
-                                                       : p.fs.free_bytes * 100 / p.fs.total_bytes;
-                uint32_t top = free_percent < 10 ? gfx_rgb(0xF0, 0x6E, 0x5E)
-                                                 : gfx_rgb(0x5F, 0xB2, 0xF0);
-                uint32_t bottom = free_percent < 10 ? gfx_rgb(0xD0, 0x30, 0x24)
-                                                    : gfx_rgb(0x26, 0x83, 0xD0);
-                fill_round_gradient(s, gfx_rect_make(bar.x, bar.y, filled, bar.h), 0, top,
-                                    bottom);
-                gfx_draw_rect(s, bar, 1, gfx_rgb(0xA0, 0xA0, 0xA0));
+                draw_volume_bar(s, gfx_rect_make(x_value, y + 4, value_w, 6), &p.fs);
             }
             y += 20;
         }
@@ -414,7 +408,7 @@ static int32_t render(struct gfx_surface *s, int32_t width)
     /* ---- permissions ---- */
     SEPARATOR();
     if (s != NULL)
-        gfx_draw_text(s, fonts.bold, PAD, y + text_dy, "Permissions", COLOR_LINK);
+        gfx_draw_text(s, fonts.bold, PAD, y + text_dy, "Permissions", COLOR_TEXT);
     y += LINE_H + 2;
     if (p.fat) {
         ROW("Owner:", "the disk's owner (FAT32 keeps none per file)");
@@ -465,16 +459,15 @@ static int32_t render(struct gfx_surface *s, int32_t width)
     if (s != NULL && p.message[0] != '\0')
         gfx_draw_text_wrapped(s, fonts.small, gfx_rect_make(PAD, y, width - 2 * PAD, MESSAGE_H),
                               p.message, GFX_ALIGN_LEFT,
-                              p.message_error ? COLOR_ERROR : gfx_rgb(0x2E, 0x7D, 0x32));
+                              p.message_error ? COLOR_ERROR : COLOR_GOOD);
     y += MESSAGE_H;
 
     /* ---- the buttons, in a grey footer ---- */
     int32_t footer_y = y;
     if (s != NULL) {
         int32_t bottom = s->height > footer_y + FOOTER_H ? s->height : footer_y + FOOTER_H;
-        gfx_fill_rect(s, gfx_rect_make(0, footer_y, width, bottom - footer_y),
-                      gfx_rgb(0xF0, 0xF0, 0xF0));
-        gfx_draw_hline(s, 0, footer_y, width, gfx_rgb(0xDF, 0xDF, 0xDF));
+        gfx_fill_rect(s, gfx_rect_make(0, footer_y, width, bottom - footer_y), COLOR_SIDEBAR);
+        gfx_draw_hline(s, 0, footer_y, width, COLOR_LINE);
     }
     int32_t bx = width - PAD - 3 * BUTTON_W - 2 * 8;
     p.rect[C_OK] = gfx_rect_make(bx, footer_y + 12, BUTTON_W, BUTTON_H);
@@ -484,23 +477,6 @@ static int32_t render(struct gfx_surface *s, int32_t width)
 #undef ROW
 #undef SEPARATOR
     return y;
-}
-
-static void draw_check_box(struct gfx_surface *s, int c, struct gfx_rect box, bool checked)
-{
-    bool on = enabled(c);
-    bool hot = on && p.hover == c;
-    gfx_fill_rect(s, box, on ? (p.pressed == c && hot ? gfx_rgb(0xD9, 0xEC, 0xFA)
-                                                      : gfx_rgb(0xFF, 0xFF, 0xFF))
-                             : gfx_rgb(0xF0, 0xF0, 0xF0));
-    gfx_draw_rect(s, box, 1, hot ? gfx_rgb(0x3C, 0x7F, 0xB1)
-                                 : on ? gfx_rgb(0x70, 0x70, 0x70) : gfx_rgb(0xB0, 0xB0, 0xB0));
-    if (checked) {
-        uint32_t ink = on ? gfx_rgb(0x1E, 0x39, 0x5B) : gfx_rgb(0x9A, 0x9A, 0x9A);
-        float x = (float)box.x, y = (float)box.y;
-        gfx_draw_line_smooth(s, x + 3.0f, y + 6.5f, x + 5.5f, y + 9.5f, 1.8f, ink);
-        gfx_draw_line_smooth(s, x + 5.5f, y + 9.5f, x + 10.0f, y + 3.5f, 1.8f, ink);
-    }
 }
 
 /* Draw the controls over what render() drew. */
@@ -537,13 +513,13 @@ static void draw_controls(struct gfx_surface *s)
                               r.y + (r.h - fonts.normal->line_height) / 2, label,
                               r.w - CHECK - 8, enabled(c) ? COLOR_TEXT : COLOR_DISABLED);
         }
-        draw_check_box(s, c, box, checked);
+        draw_check_box(s, box, checked, enabled(c), enabled(c) && p.hover == c);
         if (focus) {
             struct gfx_rect ring = label != NULL
                 ? gfx_rect_make(box.x - 2, r.y + 1,
                                 CHECK + 12 + gfx_text_width(fonts.normal, label), r.h - 2)
-                : gfx_rect_inset(box, -3);
-            gfx_draw_rect(s, ring, 1, gfx_rgb(0x3C, 0x7F, 0xB1));
+                : gfx_rect_inset(box, 3);
+            gfx_draw_round_rect(s, ring, 4, 1, COLOR_ACCENT);
         }
     }
 }

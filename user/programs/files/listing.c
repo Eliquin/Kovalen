@@ -321,3 +321,84 @@ void format_date(int64_t seconds, char *out, size_t size)
     snprintf(out, size, "%d-%02u-%02u %02u:%02u", (int)dt.year, dt.month, dt.day, dt.hour,
              dt.minute);
 }
+
+/* -------------------------------------------------- lists of paths -- */
+
+/*
+ * A listing that is not one folder: Recent and Starred show files from
+ * anywhere. Each entry keeps TWO strings in `names`, one after the
+ * other: the name shown ("notes.txt") and then the full path
+ * ("/home/alice/notes.txt"). item_name() finds the first, as for any
+ * listing, so sorting, type-to-find and drawing need no special case;
+ * item_path() knows to take the second.
+ */
+int listing_load_paths(struct listing *out, const char *tag, const char *const *paths,
+                       size_t count)
+{
+    memset(out, 0, sizeof *out);
+    strlcpy(out->path, tag, sizeof out->path);
+    out->virtual_view = true;
+    for (size_t i = 0; i < count; i++) {
+        struct file_info info;
+        if (paths[i][0] != '/' || path_is_root(paths[i]) || file_stat(paths[i], &info) < 0)
+            continue;                   /* gone since: just not shown */
+        const char *name = path_name(paths[i]);
+        size_t n = strlen(name), full = strlen(paths[i]);
+        if (!grow(out, n + 1 + full + 1)) {
+            listing_free(out);
+            return -ENOMEM;
+        }
+        char parent[FILE_PATH_MAX];
+        path_parent(paths[i], parent);
+        struct item *it = &out->items[out->count++];
+        memset(it, 0, sizeof *it);
+        it->name = (uint32_t)out->names_used;
+        it->name_length = (uint16_t)n;
+        memcpy(out->names + out->names_used, name, n + 1);
+        memcpy(out->names + out->names_used + n + 1, paths[i], full + 1);
+        out->names_used += n + 1 + full + 1;
+        it->kind = (uint8_t)kind_for(parent, name, info.type);
+        it->attributes = info.attributes;
+        it->modified = info.modified;
+        if (it->kind == KIND_FOLDER) {
+            out->folders++;
+        } else {
+            it->size = info.size;
+            out->files++;
+            out->bytes += info.size;
+        }
+    }
+    return 0;
+}
+
+int item_path(const struct listing *l, const struct item *it, char *out)
+{
+    if (l->virtual_view) {
+        const char *full = l->names + it->name + it->name_length + 1;
+        if (strlen(full) >= FILE_PATH_MAX)
+            return -ENAMETOOLONG;
+        strlcpy(out, full, FILE_PATH_MAX);
+        return 0;
+    }
+    return path_join(l->path, item_name(l, it), out);
+}
+
+void listing_keep(struct listing *l, listing_keep_fn keep, const void *context)
+{
+    size_t kept = 0;
+    l->folders = l->files = 0;
+    l->bytes = 0;
+    for (size_t i = 0; i < l->count; i++) {
+        if (!keep(l, &l->items[i], context))
+            continue;
+        l->items[kept] = l->items[i];
+        if (l->items[kept].kind == KIND_FOLDER) {
+            l->folders++;
+        } else {
+            l->files++;
+            l->bytes += l->items[kept].size;
+        }
+        kept++;
+    }
+    l->count = kept;
+}

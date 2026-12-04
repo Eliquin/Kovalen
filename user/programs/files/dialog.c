@@ -14,17 +14,21 @@
  * While a box is open it takes all keyboard and mouse input (that is
  * what "modal" means): Enter picks the first button, Esc the last, Tab
  * moves between the buttons.
+ *
+ * The look is the Settings app's "sheet": a dark rounded box over the
+ * dimmed window, the title in semibold, the default button in the
+ * accent colour - or red, for what can't be undone ("Delete").
  */
 #include "files.h"
 
 #define BOX_W        440
-#define TITLE_H      30
-#define PAD          16
-#define BUTTON_W     88
-#define BUTTON_H     26
+#define TITLE_H      44
+#define PAD          22
+#define BUTTON_W     96
+#define BUTTON_H     30
 #define BUTTON_GAP   8
-#define FOOTER_H     (BUTTON_H + 2 * 12)
-#define FIELD_H      26
+#define FOOTER_H     (BUTTON_H + 2 * 16)
+#define FIELD_H      30
 #define MAX_BUTTONS  2
 
 enum box_type { BOX_NONE, BOX_MESSAGE, BOX_ASK, BOX_INPUT };
@@ -40,6 +44,7 @@ static struct {
     int               hover, pressed;   /* -1: none                      */
     struct text_field field;            /* BOX_INPUT                     */
     char              error[200];       /* under the field               */
+    bool              danger;           /* the first button is red       */
     dialog_done       done;
     struct gfx_rect   rect;             /* where it was drawn last       */
 } box;
@@ -73,6 +78,13 @@ void dialog_ask(const char *title, const char *text, const char *yes, const char
                 dialog_done done)
 {
     open_box(BOX_ASK, title, text, yes, no, done);
+}
+
+void dialog_ask_danger(const char *title, const char *text, const char *yes, const char *no,
+                       dialog_done done)
+{
+    open_box(BOX_ASK, title, text, yes, no, done);
+    box.danger = true;
 }
 
 void dialog_input(const char *title, const char *prompt, const char *initial,
@@ -133,12 +145,12 @@ static void compute(const struct gfx_surface *s, struct box_layout *l)
     int32_t text_w = w - 2 * PAD;
     int32_t text_h = gfx_text_wrapped_height(fonts.normal, box.text, text_w);
     /* Very long texts (a long list of failures) are cut to the window. */
-    int32_t max_text = s->height - TITLE_H - FOOTER_H - 2 * PAD - 60;
+    int32_t max_text = s->height - TITLE_H - FOOTER_H - PAD - 60;
     if (max_text < fonts.normal->line_height)
         max_text = fonts.normal->line_height;
     if (text_h > max_text)
         text_h = max_text;
-    int32_t h = TITLE_H + PAD + text_h + PAD + FOOTER_H;
+    int32_t h = TITLE_H + 6 + text_h + PAD + FOOTER_H;
     if (box.type == BOX_INPUT)
         h += FIELD_H + 6 + fonts.small->line_height + 4;
     l->rect = gfx_rect_make((s->width - w) / 2, (s->height - h) / 2, w, h);
@@ -146,13 +158,13 @@ static void compute(const struct gfx_surface *s, struct box_layout *l)
         l->rect.y = 0;
     struct gfx_rect r = l->rect;
     l->title = gfx_rect_make(r.x, r.y, r.w, TITLE_H);
-    l->text = gfx_rect_make(r.x + PAD, r.y + TITLE_H + PAD, text_w, text_h);
+    l->text = gfx_rect_make(r.x + PAD, r.y + TITLE_H + 6, text_w, text_h);
     int32_t y = l->text.y + text_h + PAD / 2;
     l->field = gfx_rect_make(r.x + PAD, y, text_w, FIELD_H);
     l->error = gfx_rect_make(r.x + PAD, y + FIELD_H + 4, text_w, fonts.small->line_height);
-    int32_t total = box.button_count * BUTTON_W + (box.button_count - 1) * BUTTON_GAP;
+    /* The first button (OK, Yes) on the right, as in elementary OS. */
     for (int i = 0; i < box.button_count; i++)
-        l->buttons[i] = gfx_rect_make(r.x + r.w - PAD - total + i * (BUTTON_W + BUTTON_GAP),
+        l->buttons[i] = gfx_rect_make(r.x + r.w - PAD - BUTTON_W - i * (BUTTON_W + BUTTON_GAP),
                                       r.y + r.h - FOOTER_H + 12, BUTTON_W, BUTTON_H);
 }
 
@@ -167,32 +179,17 @@ void dialog_draw(struct gfx_surface *s)
     box.rect = l.rect;
     gfx_reset_clip(s);
     /* Dim everything behind: the box is the only thing that answers. */
-    gfx_fill_rect(s, gfx_surface_rect(s), gfx_rgba(0x10, 0x18, 0x28, 0x60));
-    struct gfx_rect shadow = l.rect;
-    shadow.y += 3;
-    gfx_draw_shadow(s, shadow, 6, 14, gfx_rgba(0, 0, 0, 0x80));
+    gfx_fill_rect(s, gfx_surface_rect(s), gfx_rgba(0, 0, 0, 0x80));
+    gfx_draw_shadow(s, l.rect, 12, 18, gfx_rgba(0, 0, 0, 0x90));
+    gfx_fill_round_rect(s, l.rect, 12, gfx_rgb(0x30, 0x30, 0x32));
+    gfx_draw_round_rect(s, l.rect, 12, 1, gfx_rgba(0x60, 0x60, 0x60, 0xA0));
 
-    /* A Windows 7 style frame: light glass title, white body, grey footer. */
-    gfx_fill_round_rect(s, l.rect, 6, gfx_rgb(0xFF, 0xFF, 0xFF));
-    fill_round_gradient(s, gfx_rect_make(l.rect.x, l.rect.y, l.rect.w, TITLE_H + 6), 6,
-                        gfx_rgb(0xD9, 0xE7, 0xF5), gfx_rgb(0xBF, 0xD4, 0xEB));
-    gfx_fill_rect(s, gfx_rect_make(l.rect.x + 1, l.rect.y + TITLE_H, l.rect.w - 2, 6),
-                  gfx_rgb(0xFF, 0xFF, 0xFF));
-    gfx_draw_hline(s, l.rect.x, l.rect.y + TITLE_H, l.rect.w, gfx_rgb(0x9C, 0xB3, 0xCF));
-    struct gfx_rect footer = gfx_rect_make(l.rect.x + 1, l.rect.y + l.rect.h - FOOTER_H,
-                                           l.rect.w - 2, FOOTER_H - 4);
-    gfx_fill_rect(s, footer, gfx_rgb(0xF0, 0xF0, 0xF0));
-    fill_round_gradient(s, gfx_rect_make(l.rect.x, l.rect.y + l.rect.h - 12, l.rect.w, 12), 6,
-                        gfx_rgb(0xF0, 0xF0, 0xF0), gfx_rgb(0xF0, 0xF0, 0xF0));
-    gfx_draw_hline(s, l.rect.x, footer.y, l.rect.w, gfx_rgb(0xDF, 0xDF, 0xDF));
-    gfx_draw_round_rect(s, l.rect, 6, 1, gfx_rgb(0x53, 0x6E, 0x8E));
-
-    gfx_draw_text_in(s, fonts.bold, gfx_rect_make(l.title.x + 12, l.title.y, l.title.w - 24,
-                                                  l.title.h),
-                     box.title, GFX_ALIGN_LEFT, gfx_rgb(0x1E, 0x39, 0x5B));
+    gfx_draw_text_in(s, fonts.medium, gfx_rect_make(l.title.x + PAD, l.title.y + 10,
+                                                    l.title.w - 2 * PAD, l.title.h - 10),
+                     box.title, GFX_ALIGN_LEFT, COLOR_TEXT);
     struct gfx_rect saved = s->clip;
     gfx_set_clip(s, gfx_rect_intersect(saved, l.text));
-    gfx_draw_text_wrapped(s, fonts.normal, l.text, box.text, GFX_ALIGN_LEFT, COLOR_TEXT);
+    gfx_draw_text_wrapped(s, fonts.normal, l.text, box.text, GFX_ALIGN_LEFT, COLOR_GREY_TEXT);
     s->clip = saved;
 
     if (box.type == BOX_INPUT) {
@@ -201,9 +198,17 @@ void dialog_draw(struct gfx_surface *s)
             gfx_draw_text_fit(s, fonts.small, l.error.x, l.error.y, box.error, l.error.w,
                               COLOR_ERROR);
     }
-    for (int i = 0; i < box.button_count; i++)
-        draw_button(s, l.buttons[i], box.buttons[i], box.hover == i,
-                    box.pressed == i && box.hover == i, i == box.focus, true);
+    for (int i = 0; i < box.button_count; i++) {
+        bool hover = box.hover == i, pressed = box.pressed == i && box.hover == i;
+        if (i == 0 && box.danger)
+            draw_danger_button(s, l.buttons[i], box.buttons[i], hover, pressed);
+        else
+            draw_button(s, l.buttons[i], box.buttons[i], hover, pressed,
+                        i == 0 && !box.danger, true);
+        if (i == box.focus && box.focus != 0)
+            gfx_draw_round_rect(s, gfx_rect_inset(l.buttons[i], 3), 9, 2,
+                                gfx_rgba(0x2D, 0x7D, 0xD2, 0xD0));
+    }
 }
 
 /* ------------------------------------------------------------- input -- */
@@ -230,7 +235,7 @@ void dialog_key(const struct input_event *e)
     case KEY_LEFT:
     case KEY_RIGHT:
         if (box.type != BOX_INPUT) {
-            box.focus = e->key == KEY_LEFT ? 0 : box.button_count - 1;
+            box.focus = e->key == KEY_RIGHT ? 0 : box.button_count - 1;
             invalidate(DIRTY_ALL);
             return;
         }
@@ -270,7 +275,7 @@ void dialog_pointer(const struct input_event *e)
     if (down) {
         box.pressed = hit;
         if (box.type == BOX_INPUT && gfx_rect_contains(l.field, e->x, e->y)) {
-            field_click(&box.field, l.field, e->x, (e->modifiers & MOD_SHIFT) != 0);
+            field_click(&box.field, field_inner(l.field), e->x, (e->modifiers & MOD_SHIFT) != 0);
             box.pressed = -2;           /* selecting text */
         }
         invalidate(DIRTY_ALL);
@@ -281,7 +286,7 @@ void dialog_pointer(const struct input_event *e)
         if (pressed >= 0 && pressed == hit)
             choose(hit);
     } else if (box.pressed == -2 && (e->buttons & BUTTON_LEFT)) {
-        field_click(&box.field, l.field, e->x, true);       /* drag-select */
+        field_click(&box.field, field_inner(l.field), e->x, true);       /* drag-select */
         invalidate(DIRTY_ALL);
     }
 }

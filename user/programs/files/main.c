@@ -1,12 +1,26 @@
 /*
  * main.c - the explorer itself: start-up, the event loop, the keyboard
- * and the mouse, and the commands (open, new folder, rename, delete,
- * cut / copy / paste, back / forward / up).
+ * and the mouse, the sidebar's places, and the commands (open, new
+ * folder, rename, star, move to Trash, cut / copy / paste, back /
+ * forward / up).
  *
  * See files.h for the big picture. In short: `ui` (struct explorer) is
  * everything on screen; every change to it also marks what must be
  * repainted (invalidate*), and once per batch of events view_flush()
  * repaints exactly that.
+ *
+ * PAGES THAT ARE NOT FOLDERS
+ * Recent, Starred and Computer are kept in the history like folders,
+ * under made-up paths ("recent:", "starred:", "computer:" - see
+ * TAG_* in files.h), so Back and Forward simply work. Recent and Starred
+ * are listings of paths from anywhere (listing_load_paths); Computer
+ * has no listing at all, only the volumes' cards.
+ *
+ * WHAT FILES REMEMBERS (settings domain "files", res/defaults/files.conf)
+ * Besides the view and the window, two lists: the files opened here
+ * lately (Recent shows them, together with Notepad's own recent files)
+ * and what you starred. Both are read again whenever the window comes
+ * back to the front, so two Files windows agree.
  *
  * PROGRAMS WE START
  * Opening a picture starts the Image Viewer, a text file Notepad, a
@@ -32,15 +46,19 @@ struct explorer ui;
 #define FIND_RESET_MS   1000
 #define STATUS_SHOW_MS  6000
 #define REFRESH_ON_FOCUS_MS 1000
+#define RECENT_MAX      12
+#define STARRED_MAX     32
+#define LIST_BUDGET     900     /* bytes of paths in one settings line   */
 
 static bool quit_requested;             /* close / Ctrl+W / Alt+F4       */
 static bool screen_gone;                /* WM_EVENT_GONE                 */
 static uint64_t last_load;              /* when the listing was read     */
+static struct settings *prefs;
 
 /* ----------------------------------------------------------- history -- */
 
-/* Two stacks of folders: where Back and Forward lead. When full, the
- * oldest entry is forgotten. */
+/* Two stacks of folders (or page tags): where Back and Forward lead.
+ * When full, the oldest entry is forgotten. */
 static char back_stack[HISTORY_MAX][FILE_PATH_MAX];
 static char forward_stack[HISTORY_MAX][FILE_PATH_MAX];
 static int back_count, forward_count;
@@ -69,10 +87,9 @@ void set_status(const char *text, bool error)
     invalidate(DIRTY_STATUS);
 }
 
-/* The Paste button follows the clipboard: lit when it holds files - also
- * files copied in another Files window. Checked after every batch of
- * events (one cheap system call); switching to this window is an event,
- * so the button is right by the time you can click it. */
+/* Paste follows the clipboard: possible when it holds files - also files
+ * copied in another Files window. Checked after every batch of events
+ * (one cheap system call). */
 static void watch_clipboard(void)
 {
     static uint64_t seen;
@@ -107,7 +124,7 @@ static void set_selected(long i, bool on)
         ui.selected_bytes -= it->size;
     }
     invalidate_row(i);
-    invalidate(DIRTY_STATUS | DIRTY_NAV);       /* counts, command buttons */
+    invalidate(DIRTY_STATUS);
 }
 
 static void clear_selection(void)
@@ -165,6 +182,13 @@ static long primary_item(void)
     return -1;
 }
 
+/* The full path of the primary item; false if there is none. */
+static bool primary_path(char *out)
+{
+    long i = primary_item();
+    return i >= 0 && item_path(&ui.list, &ui.list.items[i], out) == 0;
+}
+
 /* Full paths of the selected items, in a new block (free it). NULL with
  * a message if there's no memory. */
 static char (*selected_paths(size_t *count))[FILE_PATH_MAX]
@@ -180,8 +204,7 @@ static char (*selected_paths(size_t *count))[FILE_PATH_MAX]
     }
     for (size_t i = 0; i < ui.list.count && *count < ui.selected; i++)
         if (ui.list.items[i].selected &&
-            path_join(ui.list.path, item_name(&ui.list, &ui.list.items[i]),
-                      paths[*count]) == 0)
+            item_path(&ui.list, &ui.list.items[i], paths[*count]) == 0)
             (*count)++;
     return paths;
 }
@@ -271,85 +294,191 @@ static void select_names(const char *const *names, size_t count, const char *foc
     }
 }
 
+/* ------------------------------------------- remembered lists of paths -- */
+
+/*
+ * Recent files and starred items are lists of paths in the settings,
+ * newest first. A settings line holds about a thousand characters, so
+ * the oldest entries give way when the paths are long.
+ */
+static size_t read_list(struct settings *from, const char *section, const char *key,
+                        char (*out)[FILE_PATH_MAX], size_t max)
+{
+    const char *items[SETTINGS_LIST_MAX];
+    size_t n = settings_get_list(from, section, key, items,
+                                 max < SETTINGS_LIST_MAX ? max : SETTINGS_LIST_MAX);
+    size_t kept = 0;
+    for (size_t i = 0; i < n; i++)
+        if (items[i][0] == '/' && strlen(items[i]) < FILE_PATH_MAX)
+            strlcpy(out[kept++], items[i], FILE_PATH_MAX);
+    return kept;
+}
+
+static void write_list(const char *section, const char *key, const char *const *items,
+                       size_t count)
+{
+    size_t bytes = 0, n = 0;
+    while (n < count && bytes + strlen(items[n]) + 4 < LIST_BUDGET)
+        bytes += strlen(items[n++]) + 4;
+    if (settings_set_list(prefs, section, key, items, n) == 0)
+        settings_save(prefs);           /* a failure only loses the list */
+}
+
+static char starred[STARRED_MAX][FILE_PATH_MAX];
+static size_t starred_count;
+
+static void load_starred(void)
+{
+    starred_count = read_list(prefs, "starred", "items", starred, STARRED_MAX);
+}
+
+bool is_starred(const char *path)
+{
+    for (size_t i = 0; i < starred_count; i++)
+        if (strcmp(starred[i], path) == 0)
+            return true;
+    return false;
+}
+
+/* Star `path` (newest first), or unstar it. */
+static void set_starred(const char *path, bool on)
+{
+    settings_refresh(prefs);
+    load_starred();
+    const char *list[STARRED_MAX];
+    size_t n = 0;
+    if (on)
+        list[n++] = path;
+    for (size_t i = 0; i < starred_count && n < STARRED_MAX; i++)
+        if (strcmp(starred[i], path) != 0)
+            list[n++] = starred[i];
+    char keep[FILE_PATH_MAX];
+    strlcpy(keep, path, sizeof keep);       /* `path` may point into starred[] */
+    if (on)
+        list[0] = keep;
+    write_list("starred", "items", list, n);
+    load_starred();
+}
+
+/* A file was opened from here: first in Recent. */
+static void remember_recent(const char *path)
+{
+    char recent[RECENT_MAX][FILE_PATH_MAX];
+    settings_refresh(prefs);
+    size_t count = read_list(prefs, "recent", "files", recent, RECENT_MAX);
+    const char *list[RECENT_MAX];
+    size_t n = 0;
+    list[n++] = path;
+    for (size_t i = 0; i < count && n < RECENT_MAX; i++)
+        if (strcmp(recent[i], path) != 0)
+            list[n++] = recent[i];
+    write_list("recent", "files", list, n);
+}
+
+/* What Recent shows: ours, then Notepad's own recent files (opened from
+ * its File menu or saved there), each once. */
+static int load_recent_listing(struct listing *out)
+{
+    static char paths[2 * RECENT_MAX][FILE_PATH_MAX];
+    settings_refresh(prefs);
+    size_t n = read_list(prefs, "recent", "files", paths, RECENT_MAX);
+    struct settings *notepad = settings_open("notepad");
+    if (notepad != NULL) {
+        char theirs[RECENT_MAX][FILE_PATH_MAX];
+        size_t m = read_list(notepad, "recent", "files", theirs, RECENT_MAX);
+        for (size_t i = 0; i < m && n < 2 * RECENT_MAX; i++) {
+            bool seen = false;
+            for (size_t k = 0; k < n && !seen; k++)
+                seen = strcmp(paths[k], theirs[i]) == 0;
+            if (!seen)
+                strlcpy(paths[n++], theirs[i], FILE_PATH_MAX);
+        }
+        settings_close(notepad);
+    }
+    const char *list[2 * RECENT_MAX];
+    for (size_t i = 0; i < n; i++)
+        list[i] = paths[i];
+    return listing_load_paths(out, TAG_RECENT, list, n);
+}
+
+static int load_starred_listing(struct listing *out)
+{
+    settings_refresh(prefs);
+    load_starred();
+    const char *list[STARRED_MAX];
+    for (size_t i = 0; i < starred_count; i++)
+        list[i] = starred[i];
+    return listing_load_paths(out, TAG_STARRED, list, starred_count);
+}
+
 /* ------------------------------------------------------------ places -- */
 
-/* A friendly name for the usual top-level places. */
-static const char *place_label(const char *name)
+static struct place *add_place(enum place_kind kind, const char *path, const char *label)
 {
-    static const struct { const char *name, *label; } known[] = {
-        { "bin", "Programs" }, { "res", "Resources" }, { "tmp", "Temporary files" },
-        { "disk", "Disk" }, { "home", "Homes" }, { "config", "Settings" },
-    };
-    for (size_t i = 0; i < sizeof known / sizeof known[0]; i++)
-        if (strcmp(name, known[i].name) == 0)
-            return known[i].label;
-    return NULL;
+    if (ui.place_count >= MAX_PLACES)
+        return NULL;
+    struct place *p = &ui.places[ui.place_count++];
+    memset(p, 0, sizeof *p);
+    p->kind = (uint8_t)kind;
+    p->volume = -1;
+    strlcpy(p->path, path, sizeof p->path);
+    strlcpy(p->label, label, sizeof p->label);
+    return p;
 }
 
-static void describe_volume(const char *path, char *out, size_t size, bool with_type)
-{
-    struct fs_info fs;
-    if (fs_info(path, &fs) < 0) {
-        strlcpy(out, "not available", size);
-        return;
-    }
-    fs.type[sizeof fs.type - 1] = '\0';
-    if (fs.read_only) {
-        snprintf(out, size, "%s%sread-only", with_type ? fs.type : "", with_type ? ", " : "");
-        return;
-    }
-    char free_text[32];
-    format_bytes_short(fs.free_bytes, free_text, sizeof free_text);
-    snprintf(out, size, "%s%s%s free", with_type ? fs.type : "", with_type ? ", " : "",
-             free_text);
-}
-
-/* The places pane: the root, then every folder right under it - the
- * volumes mounted there (the kernel has no "list the mounts" call, but
- * every mount point is a folder of /, and fs_info describes each). */
+/*
+ * The sidebar: Home, Recent, Starred, Trash, your starred folders, then
+ * the drives. The kernel has no "list the mounts" call, but every mount
+ * point is a folder of /, and fs_info describes each (volumes.c). Read
+ * again with every folder change - a USB drive may have come or gone.
+ */
 static void load_places(void)
 {
+    ui.volume_count = volumes_scan(ui.volumes, MAX_VOLUMES);
     ui.place_count = 0;
-    struct place *p = &ui.places[ui.place_count++];
-    strlcpy(p->path, "/", sizeof p->path);
-    strlcpy(p->label, "Computer", sizeof p->label);
-    strlcpy(p->detail, "/  (all volumes)", sizeof p->detail);
 
     /* Your home: /home/NAME, which only you (and root) can see. */
     struct account_entry me;
-    struct file_info home_info;
-    char home[FILE_PATH_MAX];
+    struct file_info info;
+    ui.home[0] = '\0';
     if (identity(&me) == 0 &&
-        snprintf(home, sizeof home, "/home/%s", me.name) < (int)sizeof home &&
-        file_stat(home, &home_info) == 0 && home_info.type == FILE_TYPE_DIR) {
-        p = &ui.places[ui.place_count++];
-        strlcpy(p->path, home, sizeof p->path);
-        snprintf(p->label, sizeof p->label, "Home (%s)", me.name);
-        snprintf(p->detail, sizeof p->detail, "%s  (yours alone)", home);
+        snprintf(ui.home, sizeof ui.home, "/home/%s", me.name) < (int)sizeof ui.home &&
+        file_stat(ui.home, &info) == 0 && info.type == FILE_TYPE_DIR)
+        add_place(PLACE_HOME, ui.home, "Home");
+    else
+        ui.home[0] = '\0';
+    add_place(PLACE_RECENT, TAG_RECENT, "Recent");
+    add_place(PLACE_STARRED, TAG_STARRED, "Starred");
+    ui.trash[0] = ui.trash_files[0] = '\0';
+    if (ui.home[0] != '\0' && trash_folder(ui.trash) == 0 &&
+        trash_files_folder(ui.trash, ui.trash_files) == 0) {
+        add_place(PLACE_TRASH, ui.trash_files, "Trash");
+        ui.trash_full = trash_count(ui.trash) > 0;
+    } else {
+        ui.trash[0] = ui.trash_files[0] = '\0';
     }
 
-    struct listing root;
-    if (listing_load(&root, "/") == 0) {
-        listing_sort(&root, SORT_NAME, false);
-        for (size_t i = 0; i < root.count && ui.place_count < MAX_PLACES; i++) {
-            if (root.items[i].kind != KIND_FOLDER)
-                continue;
-            const char *name = item_name(&root, &root.items[i]);
-            p = &ui.places[ui.place_count++];
-            if (path_join("/", name, p->path) < 0) {
-                ui.place_count--;
-                continue;
-            }
-            const char *label = place_label(name);
-            if (label != NULL)
-                snprintf(p->label, sizeof p->label, "%s (%s)", label, p->path);
-            else
-                strlcpy(p->label, p->path, sizeof p->label);
-            describe_volume(p->path, p->detail, sizeof p->detail, true);
-        }
-        listing_free(&root);
+    /* Starred folders, as bookmarks. */
+    int bookmarks = 0;
+    for (size_t i = 0; i < starred_count && bookmarks < MAX_BOOKMARKS; i++)
+        if (file_stat(starred[i], &info) == 0 && info.type == FILE_TYPE_DIR &&
+            add_place(PLACE_BOOKMARK, starred[i], path_name(starred[i])) != NULL)
+            bookmarks++;
+
+    add_place(PLACE_DRIVES, TAG_COMPUTER, "Drives");
+    for (int i = 0; i < ui.volume_count; i++) {
+        if (ui.volumes[i].kind == VOLUME_SYSTEM)
+            continue;                   /* /bin and /res: on the Computer page */
+        struct place *p = add_place(PLACE_DRIVE, ui.volumes[i].path, ui.volumes[i].name);
+        if (p != NULL)
+            p->volume = (int8_t)i;
     }
-    invalidate(DIRTY_PLACES);
+    ui.volume = ui.mode == MODE_FOLDER ? volume_holding(ui.volumes, ui.volume_count,
+                                                        ui.list.path)
+                                       : -1;
+    if (ui.card_focus >= ui.volume_count)
+        ui.card_focus = 0;
+    invalidate(DIRTY_PLACES | DIRTY_NAV | DIRTY_STATUS);
 }
 
 /* ----------------------------------------------------------- loading -- */
@@ -357,20 +486,69 @@ static void load_places(void)
 static void update_title(void)
 {
     char title[WM_TITLE_MAX];
-    const char *name = path_is_root(ui.list.path) ? "Computer" : path_name(ui.list.path);
+    const char *name = crumb_count > 0 ? crumbs[crumb_count - 1].label : "Files";
+    if (ui.mode == MODE_FOLDER && path_is_root(ui.list.path))
+        name = "/";
     snprintf(title, sizeof title, "%s - Files", name);
     if (ui.window != NULL)
         wm_window_set_title(ui.window, title);
 }
 
+static bool matches_search(const struct listing *l, const struct item *it, const void *context)
+{
+    (void)context;
+    return name_contains(item_name(l, it), ui.search.text);
+}
+
+static bool not_the_trash(const struct listing *l, const struct item *it, const void *context)
+{
+    (void)context;
+    return strcmp(item_name(l, it), ".Trash") != 0;
+}
+
+static enum view_mode mode_of(const char *path)
+{
+    if (strcmp(path, TAG_RECENT) == 0)
+        return MODE_RECENT;
+    if (strcmp(path, TAG_STARRED) == 0)
+        return MODE_STARRED;
+    if (strcmp(path, TAG_COMPUTER) == 0)
+        return MODE_COMPUTER;
+    return MODE_FOLDER;
+}
+
+/* Read `path` (a folder or a page tag) into `out`. */
+static int load_any(struct listing *out, const char *path)
+{
+    switch (mode_of(path)) {
+    case MODE_RECENT:   return load_recent_listing(out);
+    case MODE_STARRED:  return load_starred_listing(out);
+    case MODE_COMPUTER:
+        memset(out, 0, sizeof *out);
+        strlcpy(out->path, TAG_COMPUTER, sizeof out->path);
+        out->virtual_view = true;
+        return 0;
+    case MODE_FOLDER:   break;
+    }
+    return listing_load(out, path);
+}
+
 /* Replace the shown listing with `fresh` (taking it over): reset the
- * view state, sort, update everything that depends on the folder. */
+ * view state, filter, sort, update everything that depends on it. */
 static void install_listing(struct listing *fresh)
 {
     listing_free(&ui.list);
     ui.list = *fresh;
     memset(fresh, 0, sizeof *fresh);
-    listing_sort(&ui.list, ui.sort, ui.descending);
+    ui.mode = mode_of(ui.list.path);
+    ui.in_trash = ui.mode == MODE_FOLDER && ui.trash_files[0] != '\0' &&
+                  path_is_within(ui.list.path, ui.trash_files);
+    if (ui.mode == MODE_FOLDER && ui.home[0] != '\0' && strcmp(ui.list.path, ui.home) == 0)
+        listing_keep(&ui.list, not_the_trash, NULL);    /* it has its own place */
+    if (ui.search.length > 0)
+        listing_keep(&ui.list, matches_search, NULL);
+    if (ui.mode != MODE_RECENT)         /* Recent stays newest first */
+        listing_sort(&ui.list, ui.sort, ui.descending);
     for (size_t i = 0; i < ui.list.count; i++)
         ui.list.items[i].selected = false;
     ui.selected = 0;
@@ -378,12 +556,10 @@ static void install_listing(struct listing *fresh)
     ui.focus = ui.anchor = -1;
     ui.top = 0;
     ui.hover.kind = HIT_NONE;
-    ui.read_only = folder_write_problem(ui.list.path) != NULL;
-    describe_volume(ui.list.path, ui.free_text, sizeof ui.free_text, false);
+    ui.read_only = ui.mode != MODE_FOLDER || folder_write_problem(ui.list.path) != NULL;
     if (!ui.address_focused)
-        field_set(&ui.address, ui.list.path);
+        field_set(&ui.address, ui.mode == MODE_FOLDER ? ui.list.path : "");
     last_load = uptime_ms();
-    update_title();
     invalidate(DIRTY_ALL);
 }
 
@@ -397,30 +573,52 @@ static void explain_load_error(const char *path, int err, char *out, size_t size
         snprintf(out, size, "%s doesn't exist.", path);
     else if (err == -ENOTDIR)
         snprintf(out, size, "%s isn't a folder.", path);
+    else if (err == -EACCES || err == -EPERM)
+        snprintf(out, size, "You aren't allowed to look into %s.", path);
     else
         snprintf(out, size, "%s can't be opened: %s.", path, error_name(err));
+}
+
+/* After the listing changed: the sidebar, the title, the path bar. */
+static void after_load(void)
+{
+    load_places();
+    struct layout l;
+    struct gfx_surface *s = ui.window != NULL ? wm_window_surface(ui.window) : NULL;
+    layout_compute(&l, s != NULL ? s->width : 800, s != NULL ? s->height : 600);
+    update_title();
 }
 
 void navigate(const char *input, bool remember)
 {
     char path[FILE_PATH_MAX];
     char message[DIALOG_TEXT_MAX];
-    int err = path_resolve(ui.list.path[0] != '\0' ? ui.list.path : "/", input, path);
-    if (err < 0) {
-        snprintf(message, sizeof message, "\"%s\" isn't a valid path: %s.", input,
-                 error_name(err));
-        dialog_message("Files", message);
-        return;
-    }
-    /* A file: show its folder, with the file selected. */
     char select[FILE_NAME_MAX] = "";
-    struct file_info info;
-    if (file_stat(path, &info) == 0 && info.type != FILE_TYPE_DIR) {
-        strlcpy(select, path_name(path), sizeof select);
-        path_parent(path, path);
+    if (mode_of(input) != MODE_FOLDER) {
+        strlcpy(path, input, sizeof path);
+    } else {
+        const char *base = ui.list.path[0] == '/' ? ui.list.path : "/";
+        int err = path_resolve(base, input, path);
+        if (err < 0) {
+            snprintf(message, sizeof message, "\"%s\" isn't a valid path: %s.", input,
+                     error_name(err));
+            dialog_message("Files", message);
+            return;
+        }
+        /* A file: show its folder, with the file selected. */
+        struct file_info info;
+        if (file_stat(path, &info) == 0 && info.type != FILE_TYPE_DIR) {
+            strlcpy(select, path_name(path), sizeof select);
+            path_parent(path, path);
+        }
+    }
+    /* A new place: the search starts afresh. */
+    if (strcmp(path, ui.list.path) != 0 && ui.search.length > 0) {
+        field_set(&ui.search, "");
+        ui.search_focused = false;
     }
     struct listing fresh;
-    err = listing_load(&fresh, path);
+    int err = load_any(&fresh, path);
     if (err < 0) {
         explain_load_error(path, err, message, sizeof message);
         dialog_message("Files", message);
@@ -431,7 +629,7 @@ void navigate(const char *input, bool remember)
         forward_count = 0;
     }
     install_listing(&fresh);
-    load_places();
+    after_load();
     if (select[0] != '\0') {
         const char *names[1] = { select };
         select_names(names, 1, select);
@@ -447,7 +645,7 @@ void navigate(const char *input, bool remember)
 static void reload(const char *const *select, size_t select_count)
 {
     struct listing fresh;
-    int err = listing_load(&fresh, ui.list.path);
+    int err = load_any(&fresh, ui.list.path);
     if (err == -ENOMEM) {
         char message[DIALOG_TEXT_MAX];
         explain_load_error(ui.list.path, err, message, sizeof message);
@@ -471,10 +669,10 @@ static void reload(const char *const *select, size_t select_count)
             return;
         }
         install_listing(&fresh);
-        load_places();
+        after_load();
         char message[DIALOG_TEXT_MAX];
         snprintf(message, sizeof message, "%s can't be opened any more (it was deleted or "
-                 "its volume was removed). Showing %s instead.", missing, path);
+                 "its drive was removed). Showing %s instead.", missing, path);
         dialog_message("Folder not found", message);
         return;
     }
@@ -508,12 +706,12 @@ static void reload(const char *const *select, size_t select_count)
             names[i] = kept[i];
     }
     install_listing(&fresh);
+    after_load();
     ui.top = old_top;
     list_scroll_to(old_top);            /* clamps if the list got shorter */
     select_names(names, keep_count, focus_name[0] != '\0' ? focus_name : NULL);
     free(kept);
     free(names);
-    load_places();
 }
 
 static void go_history(int direction)
@@ -527,14 +725,19 @@ static void go_history(int direction)
         char target[FILE_PATH_MAX];
         strlcpy(target, from[--*from_count], sizeof target);
         struct listing fresh;
-        if (listing_load(&fresh, target) < 0)
+        if (ui.search.length > 0) {
+            field_set(&ui.search, "");
+            ui.search_focused = false;
+        }
+        if (load_any(&fresh, target) < 0)
             continue;
         stack_push(to, to_count, ui.list.path);
         char previous[FILE_NAME_MAX];
         strlcpy(previous, path_name(ui.list.path), sizeof previous);
-        bool was_child = path_is_within(ui.list.path, target);
+        bool was_child = ui.mode == MODE_FOLDER && mode_of(target) == MODE_FOLDER &&
+                         path_is_within(ui.list.path, target);
         install_listing(&fresh);
-        load_places();
+        after_load();
         /* Going back up to a parent: select the folder we came from. */
         if (was_child) {
             const char *names[1] = { previous };
@@ -547,7 +750,8 @@ static void go_history(int direction)
 
 static void go_up(void)
 {
-    if (path_is_root(ui.list.path))
+    if (ui.mode != MODE_FOLDER || path_is_root(ui.list.path) ||
+        strcmp(ui.list.path, ui.trash_files) == 0)     /* the Trash is a place of its own */
         return;
     char parent[FILE_PATH_MAX], previous[FILE_NAME_MAX];
     path_parent(ui.list.path, parent);
@@ -625,7 +829,7 @@ static void explain_spawn_error(const char *program, const char *target, int err
 static bool reopen_window(void)
 {
     int err = 0;
-    ui.window = wm_window_open("Files", 860, 560, WM_FLAG_RESIZABLE, "folder", &err);
+    ui.window = wm_window_open("Files", 900, 580, WM_FLAG_RESIZABLE, "folder", &err);
     if (ui.window == NULL) {
         printf("files: can't open the window again: %s\n", error_name(err));
         return false;
@@ -636,10 +840,6 @@ static bool reopen_window(void)
     return true;
 }
 
-/*
- * Start `program` ("imgview", or a full path) with `argument` (or none).
- * `target` names what is opened, for messages.
- */
 /* Run `program` [option] [argument] for `target` (a name, for messages).
  * True if it was started. */
 static bool launch_with(const char *program, const char *option, const char *argument,
@@ -706,15 +906,13 @@ static void launch(const char *program, const char *argument, const char *target
  * working meanwhile, and several can be open). */
 static void show_properties(const char *path)
 {
-    const char *name = path_is_root(path) ? "Computer" : path_name(path);
+    const char *name = path_is_root(path) ? "/" : path_name(path);
     if (launch_with("files", "--properties", path, name) && !wm_standalone()) {
         char message[FILE_NAME_MAX + 48];
         snprintf(message, sizeof message, "Showing the properties of %s.", name);
         set_status(message, false);
     }
 }
-
-
 
 /* Does the file start like an ELF program? */
 static bool is_program_file(const char *path)
@@ -728,36 +926,37 @@ static bool is_program_file(const char *path)
     return n == 4 && memcmp(magic, "\x7f" "ELF", 4) == 0;
 }
 
+/* Open a file (not a folder) with what suits it; remember it in Recent. */
+static void open_file(const char *path, enum item_kind kind)
+{
+    const char *name = path_name(path);
+    if (kind == KIND_PROGRAM || is_program_file(path)) {
+        launch(path, NULL, name);
+        return;
+    }
+    if (ui.in_trash) {
+        dialog_message("In the Trash", "Files in the Trash can't be opened. Restore it first "
+                       "(right-click, Restore).");
+        return;
+    }
+    remember_recent(path);
+    launch(kind == KIND_IMAGE ? "imgview" : "notepad", path, name);
+}
+
 static void open_item(long index)
 {
     if (index < 0 || index >= (long)ui.list.count)
         return;
     const struct item *it = &ui.list.items[index];
     char path[FILE_PATH_MAX];
-    const char *name = item_name(&ui.list, it);
-    if (path_join(ui.list.path, name, path) < 0) {
+    if (item_path(&ui.list, it, path) < 0) {
         dialog_message("Can't open", "The path of that item is too long.");
         return;
     }
-    switch ((enum item_kind)it->kind) {
-    case KIND_FOLDER:
+    if (it->kind == KIND_FOLDER)
         navigate(path, true);
-        return;
-    case KIND_IMAGE:
-        launch("imgview", path, name);
-        return;
-    case KIND_PROGRAM:
-        launch(path, NULL, name);
-        return;
-    case KIND_TEXT:
-    case KIND_FILE:
-    case KIND_COUNT:
-        break;
-    }
-    if (is_program_file(path))
-        launch(path, NULL, name);
     else
-        launch("notepad", path, name);
+        open_file(path, (enum item_kind)it->kind);
 }
 
 /* ---------------------------------------------------------- progress -- */
@@ -848,7 +1047,25 @@ static char pending_path[FILE_PATH_MAX];       /* rename: the item         */
 
 static bool can_change_here(void)
 {
+    if (ui.mode != MODE_FOLDER) {
+        dialog_message("Can't change this page", "Recent and Starred only show files that "
+                       "are elsewhere: open a folder to add things to it.");
+        return false;
+    }
     const char *problem = folder_write_problem(ui.list.path);
+    if (problem != NULL) {
+        dialog_message("Can't change this folder", problem);
+        return false;
+    }
+    return true;
+}
+
+/* Can the folder holding `path` be changed (rename, delete...)? */
+static bool can_change_parent_of(const char *path)
+{
+    char parent[FILE_PATH_MAX];
+    path_parent(path, parent);
+    const char *problem = folder_write_problem(parent);
     if (problem != NULL) {
         dialog_message("Can't change this folder", problem);
         return false;
@@ -867,7 +1084,9 @@ static char *trim(char *text)
     return text;
 }
 
-static bool new_folder_done(int button, const char *typed)
+static bool new_file_is_folder;
+
+static bool new_item_done(int button, const char *typed)
 {
     if (button != 0)
         return true;
@@ -884,15 +1103,24 @@ static bool new_folder_done(int button, const char *typed)
         dialog_set_error("That name makes the path too long.");
         return false;
     }
-    int err = dir_create(path);
+    int err;
+    struct file_info info;
+    if (new_file_is_folder) {
+        err = dir_create(path);
+    } else if (file_stat(path, &info) == 0) {
+        err = -EEXIST;
+    } else {
+        int h = file_open(path, FILE_WRITE | FILE_CREATE);
+        err = h < 0 ? h : handle_close(h);
+    }
     if (err == -EEXIST) {
         dialog_set_error("There is already a file or folder with that name.");
         return false;
     }
     if (err < 0) {
         char message[200];
-        snprintf(message, sizeof message, "The folder couldn't be created: %s.",
-                 error_name(err));
+        snprintf(message, sizeof message, "The %s couldn't be created: %s.",
+                 new_file_is_folder ? "folder" : "file", error_name(err));
         dialog_set_error(message);
         return false;
     }
@@ -901,16 +1129,23 @@ static bool new_folder_done(int button, const char *typed)
     return true;
 }
 
-static void new_folder(void)
+static void new_item(bool folder)
 {
     if (!can_change_here())
         return;
+    new_file_is_folder = folder;
+    const char *base = folder ? "New folder" : "New text file.txt";
     char path[FILE_PATH_MAX];
-    const char *initial = "New folder";
-    if (free_destination(ui.list.path, "New folder", true, false, path) == 0)
+    const char *initial = base;
+    if (free_destination(ui.list.path, base, folder, false, path) == 0)
         initial = path_name(path);
-    dialog_input("New folder", "Name of the new folder:", initial, strlen(initial),
-                 new_folder_done);
+    size_t select_to = strlen(initial);
+    const char *ext = folder ? "" : name_extension(initial);
+    if (ext[0] != '\0')
+        select_to = (size_t)(ext - initial) - 1;
+    dialog_input(folder ? "New folder" : "New text file",
+                 folder ? "Name of the new folder:" : "Name of the new file:", initial,
+                 select_to, new_item_done);
 }
 
 static bool rename_done(int button, const char *typed)
@@ -954,6 +1189,11 @@ static bool rename_done(int button, const char *typed)
         dialog_set_error(message);
         return false;
     }
+    /* A starred item keeps its star under the new name. */
+    if (is_starred(pending_path)) {
+        set_starred(pending_path, false);
+        set_starred(target, true);
+    }
     const char *names[1] = { name };
     reload(names, 1);
     return true;
@@ -962,17 +1202,17 @@ static bool rename_done(int button, const char *typed)
 static void rename_item(void)
 {
     long i = primary_item();
-    if (i < 0 || !can_change_here())
-        return;
-    const struct item *it = &ui.list.items[i];
-    const char *name = item_name(&ui.list, it);
-    if (path_join(ui.list.path, name, pending_path) < 0)
+    if (i < 0 || item_path(&ui.list, &ui.list.items[i], pending_path) < 0)
         return;
     if (path_is_top_level(pending_path)) {
         dialog_message("Rename", "The folders right under / are volumes: they can't be "
                        "renamed.");
         return;
     }
+    if (!can_change_parent_of(pending_path))
+        return;
+    const struct item *it = &ui.list.items[i];
+    const char *name = item_name(&ui.list, it);
     /* Select the name without its extension, like Explorer, so typing
      * replaces just the name. */
     size_t select_to = strlen(name);
@@ -982,45 +1222,66 @@ static void rename_item(void)
     dialog_input("Rename", "New name:", name, select_to, rename_done);
 }
 
-/* Delete: the paths are kept here between the question and the answer;
- * the work itself runs after the box has closed (run_pending). */
+/*
+ * DELETING
+ * Delete (the key, or "Move to Trash") moves the selection to the Trash:
+ * nothing is lost, so nothing is asked. Shift+Delete, "Delete
+ * permanently", and Delete inside the Trash remove things for good -
+ * after a question that says exactly what will go. Emptying the Trash
+ * asks too. The paths are kept here between the question and the answer;
+ * the work itself runs after the box has closed (run_pending).
+ */
+enum pending_kind { PENDING_NONE, PENDING_DELETE, PENDING_EMPTY_TRASH };
 static char (*delete_paths)[FILE_PATH_MAX];
 static size_t delete_count;
-static bool delete_confirmed;
+static enum pending_kind pending_work;
+static bool pending_confirmed;
 
 static void forget_delete(void)
 {
     free(delete_paths);
     delete_paths = NULL;
     delete_count = 0;
-    delete_confirmed = false;
+    pending_work = PENDING_NONE;
+    pending_confirmed = false;
 }
 
 static bool delete_answer(int button, const char *text)
 {
     (void)text;
     if (button == 0)
-        delete_confirmed = true;        /* done in run_pending, box closed */
+        pending_confirmed = true;       /* done in run_pending, box closed */
     else
         forget_delete();
     return true;
 }
 
+/* None of `paths` is a volume (they can't be deleted or trashed). */
+static bool none_is_volume(const char *verb)
+{
+    for (size_t i = 0; i < delete_count; i++)
+        if (path_is_root(delete_paths[i]) || path_is_top_level(delete_paths[i])) {
+            char message[200];
+            snprintf(message, sizeof message, "The folders right under / are volumes: they "
+                     "can't be %s.", verb);
+            dialog_message("Files", message);
+            return false;
+        }
+    return true;
+}
+
 static void delete_selected(void)
 {
-    if (ui.selected == 0 || !can_change_here())
+    if (ui.selected == 0)
         return;
     forget_delete();
     delete_paths = selected_paths(&delete_count);
     if (delete_paths == NULL)
         return;
-    for (size_t i = 0; i < delete_count; i++)
-        if (path_is_top_level(delete_paths[i])) {
-            dialog_message("Delete", "The folders right under / are volumes: they can't be "
-                           "deleted.");
-            forget_delete();
-            return;
-        }
+    if (!none_is_volume("deleted") || !can_change_parent_of(delete_paths[0])) {
+        forget_delete();
+        return;
+    }
 
     /* Count what will go, so the question says it plainly. */
     struct tree_count total = { 0, 0, 0 };
@@ -1047,20 +1308,33 @@ static void delete_selected(void)
     const char *name = path_name(delete_paths[0]);
     size_t n;
     if (delete_count == 1 && total.folders == 0)
-        n = (size_t)snprintf(message, sizeof message, "Delete the file \"%s\" (%s)?", name, size);
+        n = (size_t)snprintf(message, sizeof message, "Delete \"%s\" (%s) for good?", name,
+                             size);
     else if (delete_count == 1)
         n = (size_t)snprintf(message, sizeof message, "Delete the folder \"%s\" and everything "
-                             "in it?\n\nIn all: %s.", name, what);
+                             "in it for good?\n\nIn all: %s.", name, what);
     else
-        n = (size_t)snprintf(message, sizeof message, "Delete these %lu items?\n\nIn all: %s.",
-                             (unsigned long)delete_count, what);
+        n = (size_t)snprintf(message, sizeof message, "Delete these %lu items for good?\n\n"
+                             "In all: %s.", (unsigned long)delete_count, what);
     if (count_error < 0 && n < sizeof message)
         n += (size_t)snprintf(message + n, sizeof message - n, "\n\n(Not everything could be "
                               "counted: %s.)", error_name(count_error));
     if (n < sizeof message)
-        snprintf(message + n, sizeof message - n, "\n\n%s removed for good: LearnOS has "
-                 "no Recycle Bin.", delete_count == 1 ? "It is" : "They are");
-    dialog_ask("Delete", message, "Yes", "No", delete_answer);
+        snprintf(message + n, sizeof message - n, "\n\nThis can't be undone.");
+    pending_work = PENDING_DELETE;
+    dialog_ask_danger("Delete permanently", message, "Delete", "Cancel", delete_answer);
+}
+
+/* After a change to the selection's items: keep the focus about where
+ * it was, on the item that moved up into its place. */
+static void refocus_after_removal(long focus)
+{
+    if (ui.selected == 0 && ui.list.count > 0) {
+        if (focus >= (long)ui.list.count)
+            focus = (long)ui.list.count - 1;
+        set_focus(focus < 0 ? 0 : focus);
+        ui.anchor = ui.focus;
+    }
 }
 
 static void run_delete(void)
@@ -1068,21 +1342,23 @@ static void run_delete(void)
     struct op_report r;
     report_init(&r);
     struct op_context ctx = { on_progress, NULL, 0 };
-    for (size_t i = 0; i < delete_count && !r.cancelled; i++)
-        delete_tree(delete_paths[i], &r, &ctx);
+    for (size_t i = 0; i < delete_count && !r.cancelled; i++) {
+        /* In the Trash, its note goes too. */
+        char parent[FILE_PATH_MAX];
+        path_parent(delete_paths[i], parent);
+        if (ui.trash_files[0] != '\0' && strcmp(parent, ui.trash_files) == 0)
+            trash_erase(ui.trash, path_name(delete_paths[i]), &r, &ctx);
+        else
+            delete_tree(delete_paths[i], &r, &ctx);
+        if (is_starred(delete_paths[i]))
+            set_starred(delete_paths[i], false);
+    }
     size_t asked = delete_count;
     forget_delete();
     ui.status[0] = '\0';
     long focus = ui.focus;
     reload(NULL, 0);
-    /* What couldn't be deleted stays selected. Otherwise keep the focus
-     * about where it was: on the item that moved up into its place. */
-    if (ui.selected == 0 && ui.list.count > 0) {
-        if (focus >= (long)ui.list.count)
-            focus = (long)ui.list.count - 1;
-        set_focus(focus < 0 ? 0 : focus);
-        ui.anchor = ui.focus;
-    }
+    refocus_after_removal(focus);
     char text[DIALOG_TEXT_MAX], headline[300], counts[96];
     count_text(r.folders, r.files, counts, sizeof counts);
     if (r.failures == 0 && !r.cancelled) {
@@ -1096,6 +1372,148 @@ static void run_delete(void)
              (unsigned long)asked, counts);
     report_text(&r, headline, text, sizeof text);
     dialog_message(r.cancelled ? "Delete cancelled" : "Delete", text);
+}
+
+/* Why the selection can't go to the Trash (NULL: it can). */
+static const char *trash_problem(void)
+{
+    if (ui.trash[0] == '\0')
+        return "You have no home folder, so there is no Trash. Use Shift+Delete to delete "
+               "for good.";
+    return NULL;
+}
+
+static void trash_selected(void)
+{
+    if (ui.selected == 0)
+        return;
+    if (ui.in_trash) {
+        delete_selected();              /* already there: for good */
+        return;
+    }
+    const char *problem = trash_problem();
+    if (problem != NULL) {
+        dialog_message("Move to Trash", problem);
+        return;
+    }
+    forget_delete();
+    delete_paths = selected_paths(&delete_count);
+    if (delete_paths == NULL)
+        return;
+    if (!none_is_volume("moved to the Trash") || !can_change_parent_of(delete_paths[0])) {
+        forget_delete();
+        return;
+    }
+    struct op_report r;
+    report_init(&r);
+    struct op_context ctx = { on_progress, NULL, 0 };
+    unsigned moved = 0;
+    for (size_t i = 0; i < delete_count && !r.cancelled; i++) {
+        bool was_starred = is_starred(delete_paths[i]);
+        if (trash_put(ui.trash, delete_paths[i], NULL, 0, &r, &ctx) == 0) {
+            moved++;
+            if (was_starred)
+                set_starred(delete_paths[i], false);
+        }
+    }
+    size_t asked = delete_count;
+    char first[FILE_NAME_MAX];
+    strlcpy(first, path_name(delete_paths[0]), sizeof first);
+    forget_delete();
+    ui.status[0] = '\0';
+    long focus = ui.focus;
+    reload(NULL, 0);
+    refocus_after_removal(focus);
+    char text[DIALOG_TEXT_MAX], headline[300];
+    if (r.failures == 0 && !r.cancelled) {
+        if (moved == 1)
+            snprintf(headline, sizeof headline, "\"%s\" was moved to the Trash.", first);
+        else
+            snprintf(headline, sizeof headline, "%u items were moved to the Trash.", moved);
+        set_status(headline, false);
+        return;
+    }
+    snprintf(headline, sizeof headline, "%s %u of %lu items were moved to the Trash.",
+             r.cancelled ? "Cancelled." : "Not everything could be moved to the Trash.",
+             moved, (unsigned long)asked);
+    report_text(&r, headline, text, sizeof text);
+    dialog_message("Move to Trash", text);
+}
+
+static void restore_selected(void)
+{
+    if (!ui.in_trash || ui.selected == 0 || strcmp(ui.list.path, ui.trash_files) != 0)
+        return;
+    size_t count;
+    char (*paths)[FILE_PATH_MAX] = selected_paths(&count);
+    if (paths == NULL)
+        return;
+    struct op_report r;
+    report_init(&r);
+    struct op_context ctx = { on_progress, NULL, 0 };
+    unsigned restored = 0;
+    char where[FILE_PATH_MAX] = "";
+    for (size_t i = 0; i < count && !r.cancelled; i++)
+        if (trash_restore(ui.trash, path_name(paths[i]), where, &r, &ctx) == 0)
+            restored++;
+    free(paths);
+    ui.status[0] = '\0';
+    long focus = ui.focus;
+    reload(NULL, 0);
+    refocus_after_removal(focus);
+    char text[DIALOG_TEXT_MAX], headline[300], folder[FILE_PATH_MAX];
+    if (r.failures == 0 && !r.cancelled) {
+        path_parent(where, folder);
+        if (restored == 1)
+            snprintf(headline, sizeof headline, "Restored \"%s\" to %s.", path_name(where),
+                     folder);
+        else
+            snprintf(headline, sizeof headline, "Restored %u items.", restored);
+        set_status(headline, false);
+        return;
+    }
+    snprintf(headline, sizeof headline, "%s %u of %lu items were restored.",
+             r.cancelled ? "Cancelled." : "Not everything could be restored.", restored,
+             (unsigned long)count);
+    report_text(&r, headline, text, sizeof text);
+    dialog_message("Restore", text);
+}
+
+static void empty_trash(void)
+{
+    if (ui.trash[0] == '\0')
+        return;
+    size_t n = trash_count(ui.trash);
+    if (n == 0) {
+        set_status("The Trash is already empty.", false);
+        return;
+    }
+    char message[300];
+    snprintf(message, sizeof message, "Delete the %lu item%s in the Trash for good?\n\nThis "
+             "can't be undone.", (unsigned long)n, n == 1 ? "" : "s");
+    forget_delete();
+    pending_work = PENDING_EMPTY_TRASH;
+    dialog_ask_danger("Empty Trash", message, "Empty Trash", "Cancel", delete_answer);
+}
+
+static void run_empty_trash(void)
+{
+    struct op_report r;
+    report_init(&r);
+    struct op_context ctx = { on_progress, NULL, 0 };
+    trash_empty(ui.trash, &r, &ctx);
+    forget_delete();
+    ui.status[0] = '\0';
+    reload(NULL, 0);
+    if (r.failures == 0 && !r.cancelled) {
+        set_status("The Trash was emptied.", false);
+        return;
+    }
+    char text[DIALOG_TEXT_MAX];
+    report_text(&r, r.cancelled ? "Cancelled: the Trash was emptied only in part."
+                                : "Not everything in the Trash could be deleted.",
+                text, sizeof text);
+    dialog_message("Empty Trash", text);
 }
 
 /*
@@ -1135,6 +1553,43 @@ static void clipboard_set(bool cut)
                  "Ctrl+V (Paste).", (unsigned long)count, count == 1 ? "" : "s",
                  cut ? "to move" : "copied");
     set_status(text, err < 0);
+}
+
+/* Copy path: the paths of the selection (or of the folder) as text. */
+static void copy_path(void)
+{
+    size_t count = 0;
+    char (*paths)[FILE_PATH_MAX] = selected_paths(&count);
+    char *text = malloc(count > 0 ? count * FILE_PATH_MAX : FILE_PATH_MAX);
+    if (text == NULL) {
+        free(paths);
+        return;
+    }
+    text[0] = '\0';
+    if (count == 0)
+        strlcpy(text, ui.list.path, FILE_PATH_MAX);
+    size_t used = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (i > 0)
+            text[used++] = '\n';
+        size_t n = strlen(paths[i]);
+        memcpy(text + used, paths[i], n);
+        used += n;
+        text[used] = '\0';
+    }
+    if (count == 0)
+        used = strlen(text);
+    int err = clipboard_put_text(text, used);
+    char status[FILE_PATH_MAX + 32];
+    if (err < 0)
+        snprintf(status, sizeof status, "Could not copy the path (%s).", error_name(err));
+    else if (count <= 1)
+        snprintf(status, sizeof status, "Copied %s", text);
+    else
+        snprintf(status, sizeof status, "Copied %lu paths.", (unsigned long)count);
+    set_status(status, err < 0);
+    free(text);
+    free(paths);
 }
 
 /* Read the clipboard's files into clip_paths. false (with a message) if
@@ -1286,9 +1741,12 @@ static void run_paste(void)
  * left on screen during a long operation). */
 static void run_pending(void)
 {
-    if (delete_confirmed && !dialog_open()) {
-        delete_confirmed = false;
-        run_delete();
+    if (pending_confirmed && !dialog_open()) {
+        pending_confirmed = false;
+        if (pending_work == PENDING_DELETE)
+            run_delete();
+        else if (pending_work == PENDING_EMPTY_TRASH)
+            run_empty_trash();
     }
     if (pending_paste && !dialog_open()) {
         pending_paste = false;
@@ -1296,70 +1754,73 @@ static void run_pending(void)
     }
 }
 
-bool command_enabled(enum command c)
+/* Star the selection, or - when all of it is starred - unstar it. */
+static bool selection_all_starred(void)
 {
-    switch (c) {
-    case CMD_OPEN:       return ui.selected > 0;
-    case CMD_NEW_FOLDER: return !ui.read_only;
-    case CMD_CUT:        return ui.selected > 0 && !ui.read_only;
-    case CMD_COPY:       return ui.selected > 0;
-    case CMD_PASTE:      return clipboard_has(CLIPBOARD_FILES) && !ui.read_only;
-    case CMD_RENAME:     return ui.selected == 1 && !ui.read_only;
-    case CMD_DELETE:     return ui.selected > 0 && !ui.read_only;
-    case CMD_REFRESH:    return true;
-    case CMD_PROPERTIES: return ui.list.path[0] != '\0';
-    case CMD_COUNT:      break;
-    }
-    return false;
-}
-
-bool command_run(enum command c)
-{
-    switch (c) {
-    case CMD_OPEN:       open_item(primary_item()); break;
-    case CMD_NEW_FOLDER: new_folder(); break;
-    case CMD_CUT:        if (ui.selected > 0 && can_change_here()) clipboard_set(true); break;
-    case CMD_COPY:       if (ui.selected > 0) clipboard_set(false); break;
-    case CMD_PASTE:
-        if (!clipboard_has(CLIPBOARD_FILES))
-            set_status("The clipboard holds no files: select some and press Ctrl+C first.",
-                       false);
-        else
-            pending_paste = true;
-        break;
-    case CMD_RENAME:     rename_item(); break;
-    case CMD_DELETE:     delete_selected(); break;
-    case CMD_REFRESH:    reload(NULL, 0); set_status("Refreshed.", false); break;
-    case CMD_PROPERTIES: {
-        /* The selected item's (the focused one of several), else the
-         * folder's own. */
-        long i = primary_item();
+    if (ui.selected == 0)
+        return false;
+    for (size_t i = 0; i < ui.list.count; i++) {
         char path[FILE_PATH_MAX];
-        if (i < 0)
-            strlcpy(path, ui.list.path, sizeof path);
-        else if (path_join(ui.list.path, item_name(&ui.list, &ui.list.items[i]), path) < 0)
-            break;
-        show_properties(path);
-        break;
-    }
-    case CMD_COUNT:      return false;
+        if (ui.list.items[i].selected &&
+            (item_path(&ui.list, &ui.list.items[i], path) < 0 || !is_starred(path)))
+            return false;
     }
     return true;
 }
 
-/* ------------------------------------------------------ context menus -- */
+static void star_selected(void)
+{
+    if (ui.selected == 0 || ui.in_trash)
+        return;
+    bool on = !selection_all_starred();
+    size_t count;
+    char (*paths)[FILE_PATH_MAX] = selected_paths(&count);
+    if (paths == NULL)
+        return;
+    for (size_t i = count; i-- > 0;)    /* the first ends up first */
+        set_starred(paths[i], on);
+    char text[160];
+    if (count == 1)
+        snprintf(text, sizeof text, "\"%s\" was %s.", path_name(paths[0]),
+                 on ? "starred: find it under Starred" : "unstarred");
+    else
+        snprintf(text, sizeof text, "%lu items were %s.", (unsigned long)count,
+                 on ? "starred" : "unstarred");
+    free(paths);
+    set_status(text, false);
+    if (ui.mode == MODE_STARRED)
+        reload(NULL, 0);
+    else
+        load_places();                  /* starred folders are in the sidebar */
+    invalidate(DIRTY_LIST);
+}
 
-/* Menu actions: the commands, a few for the places pane, and the
- * terminal. */
-enum { ACTION_PLACE_OPEN = CMD_COUNT, ACTION_PLACE_PROPERTIES, ACTION_PLACE_TERMINAL,
-       ACTION_TERMINAL };
-static char menu_place[FILE_PATH_MAX];     /* the place right-clicked */
+static void set_view(bool icons)
+{
+    if (ui.icons == icons)
+        return;
+    ui.icons = icons;
+    ui.top = 0;
+    list_ensure_visible(ui.focus);
+    invalidate(DIRTY_ALL);
+}
+
+static void sort_by(enum sort_key key, bool flip_if_same)
+{
+    if (ui.mode == MODE_RECENT)
+        return;
+    ui.descending = ui.sort == key && flip_if_same ? !ui.descending : ui.sort == key && ui.descending;
+    if (ui.sort != key)
+        ui.descending = false;
+    ui.sort = key;
+    reload(NULL, 0);                    /* re-sorting moves items: keep them by name */
+}
 
 /* A Terminal window whose shell starts in `folder`. It needs the
  * desktop (standalone, the console is the terminal). */
 static bool terminal_possible(const char *folder)
 {
-    return folder[0] != '\0' && !wm_standalone();
+    return folder[0] == '/' && !wm_standalone();
 }
 
 static void open_terminal(const char *folder)
@@ -1368,53 +1829,281 @@ static void open_terminal(const char *folder)
         launch_with("terminal", NULL, folder, path_is_root(folder) ? "/" : path_name(folder));
 }
 
+/* The folder an item or the view stands for, for "Open terminal here". */
+static void terminal_folder(char *out)
+{
+    long i = primary_item();
+    if (i >= 0 && ui.list.items[i].kind == KIND_FOLDER &&
+        item_path(&ui.list, &ui.list.items[i], out) == 0)
+        return;
+    strlcpy(out, ui.mode == MODE_FOLDER ? ui.list.path : "", FILE_PATH_MAX);
+}
+
+bool command_enabled(enum command c)
+{
+    long i = primary_item();
+    enum item_kind kind = i >= 0 ? (enum item_kind)ui.list.items[i].kind : KIND_COUNT;
+    bool folder_view = ui.mode == MODE_FOLDER;
+    char path[FILE_PATH_MAX];
+    switch (c) {
+    case CMD_OPEN:          return ui.selected > 0;
+    case CMD_OPEN_NOTEPAD:  return ui.selected == 1 && kind != KIND_FOLDER && !ui.in_trash;
+    case CMD_OPEN_IMGVIEW:  return ui.selected == 1 && kind == KIND_IMAGE && !ui.in_trash;
+    case CMD_OPEN_WINDOW:   return ui.selected == 1 && kind == KIND_FOLDER && !wm_standalone();
+    case CMD_OPEN_LOCATION: return ui.selected == 1 && ui.list.virtual_view;
+    case CMD_NEW_FOLDER:
+    case CMD_NEW_FILE:      return folder_view && !ui.read_only && !ui.in_trash;
+    case CMD_CUT:           return ui.selected > 0 && !ui.in_trash &&
+                                   (!folder_view || !ui.read_only);
+    case CMD_COPY:          return ui.selected > 0;
+    case CMD_PASTE:         return clipboard_has(CLIPBOARD_FILES) && folder_view &&
+                                   !ui.read_only && !ui.in_trash;
+    case CMD_RENAME:        return ui.selected == 1 && !ui.in_trash &&
+                                   (!folder_view || !ui.read_only);
+    case CMD_TRASH:         return ui.selected > 0 && !ui.in_trash && ui.trash[0] != '\0' &&
+                                   (!folder_view || !ui.read_only);
+    case CMD_DELETE:        return ui.selected > 0 && (!folder_view || !ui.read_only);
+    case CMD_RESTORE:       return ui.selected > 0 && ui.in_trash &&
+                                   strcmp(ui.list.path, ui.trash_files) == 0;
+    case CMD_EMPTY_TRASH:   return ui.trash[0] != '\0' && ui.trash_full;
+    case CMD_STAR:          return ui.selected > 0 && !ui.in_trash;
+    case CMD_COPY_PATH:     return ui.selected > 0 || folder_view;
+    case CMD_SELECT_ALL:    return ui.list.count > 0;
+    case CMD_REFRESH:       return true;
+    case CMD_PROPERTIES:    return ui.selected > 0 || folder_view;
+    case CMD_TERMINAL:      terminal_folder(path); return terminal_possible(path);
+    case CMD_VIEW_LIST:
+    case CMD_VIEW_ICONS:    return ui.mode != MODE_COMPUTER;
+    case CMD_SORT_NAME: case CMD_SORT_DATE: case CMD_SORT_TYPE: case CMD_SORT_SIZE:
+    case CMD_SORT_DESCENDING:
+        return ui.mode != MODE_RECENT && ui.mode != MODE_COMPUTER;
+    case CMD_COUNT:         break;
+    }
+    return false;
+}
+
+bool command_run(enum command c)
+{
+    char path[FILE_PATH_MAX];
+    long i = primary_item();
+    switch (c) {
+    case CMD_OPEN:          open_item(i); break;
+    case CMD_OPEN_NOTEPAD:
+    case CMD_OPEN_IMGVIEW:
+        if (primary_path(path)) {
+            remember_recent(path);
+            launch(c == CMD_OPEN_NOTEPAD ? "notepad" : "imgview", path, path_name(path));
+        }
+        break;
+    case CMD_OPEN_WINDOW:
+        if (primary_path(path))
+            launch("files", path, path_name(path));
+        break;
+    case CMD_OPEN_LOCATION:
+        if (primary_path(path))
+            navigate(path, true);       /* a file: its folder, with it selected */
+        break;
+    case CMD_NEW_FOLDER:    new_item(true); break;
+    case CMD_NEW_FILE:      new_item(false); break;
+    case CMD_CUT:
+        if (ui.selected > 0 && (ui.mode != MODE_FOLDER || can_change_here()))
+            clipboard_set(true);
+        break;
+    case CMD_COPY:          if (ui.selected > 0) clipboard_set(false); break;
+    case CMD_PASTE:
+        if (!clipboard_has(CLIPBOARD_FILES))
+            set_status("The clipboard holds no files: select some and press Ctrl+C first.",
+                       false);
+        else
+            pending_paste = true;
+        break;
+    case CMD_RENAME:        rename_item(); break;
+    case CMD_TRASH:         trash_selected(); break;
+    case CMD_DELETE:        delete_selected(); break;
+    case CMD_RESTORE:       restore_selected(); break;
+    case CMD_EMPTY_TRASH:   empty_trash(); break;
+    case CMD_STAR:          star_selected(); break;
+    case CMD_COPY_PATH:     copy_path(); break;
+    case CMD_SELECT_ALL:
+        for (size_t k = 0; k < ui.list.count; k++)
+            set_selected((long)k, true);
+        break;
+    case CMD_REFRESH:       reload(NULL, 0); set_status("Refreshed.", false); break;
+    case CMD_PROPERTIES:
+        /* The selected item's (the focused one of several), else the
+         * folder's own. */
+        if (!primary_path(path))
+            strlcpy(path, ui.list.path, sizeof path);
+        if (path[0] == '/')
+            show_properties(path);
+        break;
+    case CMD_TERMINAL:      terminal_folder(path); open_terminal(path); break;
+    case CMD_VIEW_LIST:     set_view(false); break;
+    case CMD_VIEW_ICONS:    set_view(true); break;
+    case CMD_SORT_NAME:     sort_by(SORT_NAME, false); break;
+    case CMD_SORT_DATE:     sort_by(SORT_DATE, false); break;
+    case CMD_SORT_TYPE:     sort_by(SORT_TYPE, false); break;
+    case CMD_SORT_SIZE:     sort_by(SORT_SIZE, false); break;
+    case CMD_SORT_DESCENDING:
+        ui.descending = !ui.descending;
+        reload(NULL, 0);
+        break;
+    case CMD_COUNT:         return false;
+    }
+    return true;
+}
+
+/* ------------------------------------------------------ context menus -- */
+
+/* Menu actions: the commands, and a few for the sidebar's places. */
+enum {
+    ACTION_PLACE_OPEN = CMD_COUNT, ACTION_PLACE_WINDOW, ACTION_PLACE_PROPERTIES,
+    ACTION_PLACE_TERMINAL, ACTION_PLACE_UNSTAR, ACTION_PLACE_EMPTY_TRASH, ACTION_CARD_OPEN,
+};
+static char menu_place[FILE_PATH_MAX];     /* the place right-clicked */
+
 static void menu_action(int action)
 {
-    if (action == ACTION_PLACE_OPEN)
-        navigate(menu_place, true);
-    else if (action == ACTION_PLACE_PROPERTIES)
-        show_properties(menu_place);
-    else if (action == ACTION_PLACE_TERMINAL)
-        open_terminal(menu_place);
-    else if (action == ACTION_TERMINAL)
-        open_terminal(ui.list.path);
-    else if (action >= 0 && action < CMD_COUNT && command_enabled((enum command)action))
+    switch (action) {
+    case ACTION_PLACE_OPEN:
+    case ACTION_CARD_OPEN:       navigate(menu_place, true); return;
+    case ACTION_PLACE_WINDOW:    launch("files", menu_place, path_name(menu_place)); return;
+    case ACTION_PLACE_PROPERTIES: show_properties(menu_place); return;
+    case ACTION_PLACE_TERMINAL:  open_terminal(menu_place); return;
+    case ACTION_PLACE_UNSTAR:
+        set_starred(menu_place, false);
+        load_places();
+        if (ui.mode == MODE_STARRED)
+            reload(NULL, 0);
+        set_status("Unstarred.", false);
+        return;
+    case ACTION_PLACE_EMPTY_TRASH: empty_trash(); return;
+    default:
+        break;
+    }
+    if (action >= 0 && action < CMD_COUNT && command_enabled((enum command)action))
         command_run((enum command)action);
 }
 
-static struct menu_item command_item(enum command c, const char *shortcut, bool bold)
+static struct menu_item command_item(enum command c, const char *shortcut)
 {
-    struct menu_item it = { command_label(c), shortcut, (int)c, command_enabled(c), bold };
+    struct menu_item it = { command_label(c), shortcut, (int)c, command_enabled(c), false,
+                            false, false, NULL, 0 };
     return it;
 }
 
-static const struct menu_item separator = { NULL, NULL, -1, false, false };
+static const struct menu_item separator = { NULL, NULL, -1, false, false, false, false, NULL, 0 };
+
+/* Submenus must outlive menu_show(): they live here. */
+static struct menu_item open_with_items[2], sort_items[6], view_items[2];
+
+static int fill_sort_menu(void)
+{
+    static const enum command keys[4] = { CMD_SORT_NAME, CMD_SORT_DATE, CMD_SORT_TYPE,
+                                          CMD_SORT_SIZE };
+    for (int k = 0; k < 4; k++) {
+        sort_items[k] = command_item(keys[k], NULL);
+        sort_items[k].checked = ui.sort == (enum sort_key)k;
+    }
+    sort_items[4] = separator;
+    sort_items[5] = command_item(CMD_SORT_DESCENDING, NULL);
+    sort_items[5].checked = ui.descending;
+    return 6;
+}
+
+static void fill_view_menu(void)
+{
+    view_items[0] = command_item(CMD_VIEW_ICONS, NULL);
+    view_items[0].checked = ui.icons;
+    view_items[1] = command_item(CMD_VIEW_LIST, NULL);
+    view_items[1].checked = !ui.icons;
+}
 
 /* The menu for the selected item(s), or - nothing selected - for the
  * folder shown, at (x, y). */
 static void open_context_menu(int32_t x, int32_t y)
 {
-    struct menu_item items[12];
+    struct menu_item items[24];
     int n = 0;
-    if (ui.selected > 0) {
-        items[n++] = command_item(CMD_OPEN, "Enter", true);
+    if (ui.mode == MODE_COMPUTER)
+        return;
+    long i = primary_item();
+    if (ui.selected > 0 && ui.in_trash) {
+        items[n] = command_item(CMD_RESTORE, NULL);
+        items[n++].bold = true;
         items[n++] = separator;
-        items[n++] = command_item(CMD_CUT, "Ctrl+X", false);
-        items[n++] = command_item(CMD_COPY, "Ctrl+C", false);
+        items[n++] = command_item(CMD_COPY, "Ctrl+C");
+        items[n++] = command_item(CMD_COPY_PATH, NULL);
         items[n++] = separator;
-        items[n++] = command_item(CMD_DELETE, "Delete", false);
-        items[n++] = command_item(CMD_RENAME, "F2", false);
+        items[n] = command_item(CMD_DELETE, "Delete");
+        items[n++].danger = true;
+        items[n++] = separator;
+        items[n++] = command_item(CMD_PROPERTIES, "Alt+Enter");
+    } else if (ui.selected > 0) {
+        enum item_kind kind = (enum item_kind)ui.list.items[i].kind;
+        items[n] = command_item(CMD_OPEN, "Enter");
+        items[n++].bold = true;
+        if (kind == KIND_FOLDER) {
+            items[n++] = command_item(CMD_OPEN_WINDOW, NULL);
+            items[n++] = command_item(CMD_TERMINAL, NULL);
+        } else {
+            int k = 0;
+            open_with_items[k++] = command_item(CMD_OPEN_NOTEPAD, NULL);
+            if (kind == KIND_IMAGE)
+                open_with_items[k++] = command_item(CMD_OPEN_IMGVIEW, NULL);
+            items[n] = command_item(CMD_OPEN_NOTEPAD, NULL);
+            items[n].label = "Open with";
+            items[n].enabled = ui.selected == 1;
+            items[n].submenu = open_with_items;
+            items[n++].submenu_count = k;
+        }
+        if (ui.list.virtual_view)
+            items[n++] = command_item(CMD_OPEN_LOCATION, NULL);
+        items[n++] = separator;
+        items[n++] = command_item(CMD_CUT, "Ctrl+X");
+        items[n++] = command_item(CMD_COPY, "Ctrl+C");
+        items[n++] = separator;
+        items[n++] = command_item(CMD_RENAME, "F2");
+        items[n] = command_item(CMD_STAR, "Ctrl+D");
+        items[n++].label = selection_all_starred() ? "Unstar" : "Star";
+        items[n++] = command_item(CMD_COPY_PATH, NULL);
+        items[n++] = separator;
+        items[n++] = command_item(CMD_TRASH, "Delete");
+        items[n++] = separator;
+        items[n++] = command_item(CMD_PROPERTIES, "Alt+Enter");
     } else {
-        items[n++] = command_item(CMD_REFRESH, "F5", false);
+        if (!ui.list.virtual_view && !ui.in_trash) {
+            items[n++] = command_item(CMD_NEW_FOLDER, "Ctrl+Shift+N");
+            items[n++] = command_item(CMD_NEW_FILE, NULL);
+            items[n++] = separator;
+            items[n++] = command_item(CMD_PASTE, "Ctrl+V");
+        }
+        items[n++] = command_item(CMD_SELECT_ALL, "Ctrl+A");
         items[n++] = separator;
-        items[n++] = command_item(CMD_PASTE, "Ctrl+V", false);
-        items[n++] = command_item(CMD_NEW_FOLDER, "Ctrl+Shift+N", false);
-        items[n++] = separator;
-        items[n++] = (struct menu_item){ "Open terminal here", NULL, ACTION_TERMINAL,
-                                         terminal_possible(ui.list.path), false };
+        if (ui.mode != MODE_RECENT) {
+            int k = fill_sort_menu();
+            items[n] = command_item(CMD_SORT_NAME, NULL);
+            items[n].label = "Sort by";
+            items[n].submenu = sort_items;
+            items[n++].submenu_count = k;
+        }
+        fill_view_menu();
+        items[n] = command_item(CMD_VIEW_ICONS, NULL);
+        items[n].label = "View as";
+        items[n].submenu = view_items;
+        items[n++].submenu_count = 2;
+        items[n++] = command_item(CMD_REFRESH, "F5");
+        if (ui.in_trash) {
+            items[n++] = separator;
+            items[n] = command_item(CMD_EMPTY_TRASH, NULL);
+            items[n++].danger = true;
+        } else if (ui.mode == MODE_FOLDER) {
+            items[n++] = separator;
+            items[n++] = command_item(CMD_TERMINAL, NULL);
+            items[n++] = command_item(CMD_COPY_PATH, NULL);
+            items[n++] = command_item(CMD_PROPERTIES, "Alt+Enter");
+        }
     }
-    items[n++] = separator;
-    items[n++] = command_item(CMD_PROPERTIES, "Alt+Enter", false);
     menu_show(x, y, items, n, menu_action);
 }
 
@@ -1422,30 +2111,85 @@ static void open_place_menu(int place, int32_t x, int32_t y)
 {
     if (place < 0 || place >= ui.place_count)
         return;
-    strlcpy(menu_place, ui.places[place].path, sizeof menu_place);
-    const struct menu_item items[] = {
-        { "Open", NULL, ACTION_PLACE_OPEN, true, true },
-        { "Open terminal here", NULL, ACTION_PLACE_TERMINAL, terminal_possible(menu_place),
-          false },
-        separator,
-        { "Properties", NULL, ACTION_PLACE_PROPERTIES, true, false },
-    };
-    menu_show(x, y, items, 4, menu_action);
+    const struct place *p = &ui.places[place];
+    strlcpy(menu_place, p->path, sizeof menu_place);
+    bool real = p->path[0] == '/';
+    struct menu_item items[10];
+    int n = 0;
+    items[n++] = (struct menu_item){ "Open", NULL, ACTION_PLACE_OPEN, true, true, false, false,
+                                     NULL, 0 };
+    if (real) {
+        items[n++] = (struct menu_item){ "Open in new window", NULL, ACTION_PLACE_WINDOW,
+                                         !wm_standalone(), false, false, false, NULL, 0 };
+        items[n++] = (struct menu_item){ "Open terminal here", NULL, ACTION_PLACE_TERMINAL,
+                                         terminal_possible(menu_place), false, false, false,
+                                         NULL, 0 };
+    }
+    if (p->kind == PLACE_BOOKMARK) {
+        items[n++] = separator;
+        items[n++] = (struct menu_item){ "Unstar", NULL, ACTION_PLACE_UNSTAR, true, false,
+                                         false, false, NULL, 0 };
+    }
+    if (p->kind == PLACE_TRASH) {
+        items[n++] = separator;
+        items[n++] = (struct menu_item){ "Empty Trash", NULL, ACTION_PLACE_EMPTY_TRASH,
+                                         ui.trash_full, false, false, true, NULL, 0 };
+    }
+    if (real && p->kind != PLACE_TRASH) {
+        items[n++] = separator;
+        items[n++] = (struct menu_item){ "Properties", NULL, ACTION_PLACE_PROPERTIES, true,
+                                         false, false, false, NULL, 0 };
+    }
+    menu_show(x, y, items, n, menu_action);
 }
 
-/* The Menu key / Shift+F10: the menu at the focused row (or the top of
+static void open_card_menu(int card, int32_t x, int32_t y)
+{
+    if (card < 0 || card >= ui.volume_count)
+        return;
+    strlcpy(menu_place, ui.volumes[card].path, sizeof menu_place);
+    const struct menu_item items[] = {
+        { "Open", NULL, ACTION_CARD_OPEN, true, true, false, false, NULL, 0 },
+        { "Open in new window", NULL, ACTION_PLACE_WINDOW, !wm_standalone(), false, false,
+          false, NULL, 0 },
+        { "Open terminal here", NULL, ACTION_PLACE_TERMINAL, terminal_possible(menu_place),
+          false, false, false, NULL, 0 },
+        separator,
+        { "Properties", NULL, ACTION_PLACE_PROPERTIES, true, false, false, false, NULL, 0 },
+    };
+    menu_show(x, y, items, 5, menu_action);
+}
+
+/* The Menu key / Shift+F10: the menu at the focused item (or the top of
  * the list), as if it had been right-clicked there. */
 static void open_context_menu_at_focus(void)
 {
     struct gfx_surface *s = wm_window_surface(ui.window);
     struct layout l;
     layout_compute(&l, s->width, s->height);
+    if (ui.mode == MODE_COMPUTER) {
+        struct gfx_rect r = card_rect(&l, ui.card_focus);
+        open_card_menu(ui.card_focus, r.x + 40, r.y + r.h / 2);
+        return;
+    }
     int32_t x = l.rows.x + 40, y = l.rows.y + 4;
     if (ui.selected > 0 && ui.focus >= 0) {
         list_ensure_visible(ui.focus);
-        y = l.rows.y + (int32_t)(ui.focus - ui.top) * ROW_H + ROW_H;
+        struct gfx_rect r = item_rect(&l, ui.focus);
+        x = r.x + (l.columns > 1 ? r.w / 2 : 40);
+        y = r.y + r.h;
     }
     open_context_menu(x, y);
+}
+
+/* The toolbar's menu button: the menu of the folder itself. */
+static void open_folder_menu(void)
+{
+    struct gfx_surface *s = wm_window_surface(ui.window);
+    struct layout l;
+    layout_compute(&l, s->width, s->height);
+    clear_selection();
+    open_context_menu(l.menu_button.x + l.menu_button.w, l.menu_button.y + l.menu_button.h + 4);
 }
 
 /* ---------------------------------------------------------- keyboard -- */
@@ -1507,10 +2251,23 @@ static void focus_address(bool on)
     if (ui.address_focused == on)
         return;
     ui.address_focused = on;
-    if (on)
+    if (on) {
+        ui.search_focused = false;
+        field_set(&ui.address, ui.mode == MODE_FOLDER ? ui.list.path : "");
         field_select(&ui.address, 0, ui.address.length);
-    else
-        field_set(&ui.address, ui.list.path);
+    }
+    invalidate(DIRTY_NAV | DIRTY_LIST);
+}
+
+static void focus_search(bool on)
+{
+    if (ui.search_focused == on)
+        return;
+    ui.search_focused = on;
+    if (on) {
+        ui.address_focused = false;
+        field_select(&ui.search, 0, ui.search.length);
+    }
     invalidate(DIRTY_NAV | DIRTY_LIST);
 }
 
@@ -1536,14 +2293,89 @@ static void address_key(const struct input_event *e)
     }
 }
 
+/* The search filters as you type (re-reading the folder: cheap). */
+static void search_changed(void)
+{
+    reload(NULL, 0);
+    invalidate(DIRTY_ALL);
+}
+
+static void search_key(const struct input_event *e)
+{
+    switch (e->key) {
+    case KEY_ESCAPE:
+        if (ui.search.length > 0) {
+            field_set(&ui.search, "");
+            search_changed();
+        }
+        focus_search(false);
+        return;
+    case KEY_ENTER:
+    case KEY_KP_ENTER:
+    case KEY_TAB:
+    case KEY_DOWN:
+        /* To the results: the first one selected. */
+        focus_search(false);
+        if (ui.list.count > 0 && ui.selected == 0)
+            select_only(0);
+        return;
+    default:
+        break;
+    }
+    size_t before = ui.search.length;
+    char old[FIELD_MAX];
+    strlcpy(old, ui.search.text, sizeof old);
+    if (field_key(&ui.search, e)) {
+        invalidate(DIRTY_NAV);
+        if (ui.search.length != before || strcmp(old, ui.search.text) != 0)
+            search_changed();
+    }
+}
+
+/* Arrows on the Computer page move between the cards. */
+static void computer_key(const struct input_event *e)
+{
+    struct gfx_surface *s = wm_window_surface(ui.window);
+    struct layout l;
+    layout_compute(&l, s->width, s->height);
+    int per = 1;
+    if (ui.volume_count > 1)
+        per = card_rect(&l, 1).y == card_rect(&l, 0).y ?
+              (l.content.w - 40 + 16) / (card_rect(&l, 0).w + 16) : 1;
+    if (per < 1)
+        per = 1;
+    int to = ui.card_focus;
+    switch (e->key) {
+    case KEY_LEFT:  to--; break;
+    case KEY_RIGHT: to++; break;
+    case KEY_UP:    to -= per; break;
+    case KEY_DOWN:  to += per; break;
+    case KEY_HOME:  to = 0; break;
+    case KEY_END:   to = ui.volume_count - 1; break;
+    case KEY_ENTER:
+    case KEY_KP_ENTER:
+        if (ui.card_focus < ui.volume_count)
+            navigate(ui.volumes[ui.card_focus].path, true);
+        return;
+    default:
+        return;
+    }
+    if (to >= 0 && to < ui.volume_count && to != ui.card_focus) {
+        ui.card_focus = to;
+        invalidate(DIRTY_LIST);
+    }
+}
+
 static void list_key(const struct input_event *e)
 {
     uint16_t mods = e->modifiers;
     bool ctrl = (mods & MOD_CTRL) != 0, alt = (mods & MOD_LEFT_ALT) != 0;
+    bool shift = (mods & MOD_SHIFT) != 0;
     struct gfx_surface *s = wm_window_surface(ui.window);
     struct layout l;
     layout_compute(&l, s->width, s->height);
-    long page = visible_rows(&l) - 1 > 0 ? visible_rows(&l) - 1 : 1;
+    long per_line = l.columns;
+    long page = (visible_rows(&l) - 1 > 0 ? visible_rows(&l) - 1 : 1) * per_line;
     long focus = ui.focus;
 
     if (alt) {
@@ -1555,36 +2387,82 @@ static void list_key(const struct input_event *e)
             go_up();
         else if (e->key == KEY_D)
             focus_address(true);
+        else if (e->key == KEY_HOME && ui.home[0] != '\0')
+            navigate(ui.home, true);
         else if (e->key == KEY_ENTER || e->key == KEY_KP_ENTER)
             command_run(CMD_PROPERTIES);
         else if (e->key == KEY_F4)
             quit_requested = true;
         return;
     }
+    /* Shortcuts that work on every page. */
     switch (e->key) {
-    case KEY_UP:        move_focus(focus < 0 ? 0 : focus - 1, mods); return;
-    case KEY_DOWN:      move_focus(focus < 0 ? 0 : focus + 1, mods); return;
+    case KEY_BACKSPACE: go_up(); return;
+    case KEY_F5:        command_run(CMD_REFRESH); return;
+    case KEY_F4:
+    case KEY_TAB:       focus_address(true); return;
+    case KEY_MENU:      open_context_menu_at_focus(); return;
+    case KEY_F10:
+        if (shift) {
+            open_context_menu_at_focus();
+            return;
+        }
+        break;
+    default:
+        break;
+    }
+    if (ctrl) {
+        switch (e->key) {
+        case KEY_L: focus_address(true); return;
+        case KEY_F: focus_search(true); return;
+        case KEY_W: quit_requested = true; return;
+        case KEY_R: command_run(CMD_REFRESH); return;
+        case KEY_1: set_view(false); return;
+        case KEY_2: set_view(true); return;
+        default: break;
+        }
+    }
+    if (ui.mode == MODE_COMPUTER) {
+        computer_key(e);
+        return;
+    }
+    switch (e->key) {
+    case KEY_UP:        move_focus(focus < 0 ? 0 : focus - per_line, mods); return;
+    case KEY_DOWN:      move_focus(focus < 0 ? 0 : focus + per_line, mods); return;
+    case KEY_LEFT:
+        if (per_line > 1)
+            move_focus(focus < 0 ? 0 : focus - 1, mods);
+        return;
+    case KEY_RIGHT:
+        if (per_line > 1)
+            move_focus(focus < 0 ? 0 : focus + 1, mods);
+        return;
     case KEY_HOME:      move_focus(0, mods); return;
     case KEY_END:       move_focus((long)ui.list.count - 1, mods); return;
     case KEY_PAGE_UP:   move_focus(focus < 0 ? 0 : focus - page, mods); return;
     case KEY_PAGE_DOWN: move_focus(focus < 0 ? 0 : focus + page, mods); return;
     case KEY_ENTER:
     case KEY_KP_ENTER:  command_run(CMD_OPEN); return;
-    case KEY_BACKSPACE: go_up(); return;
-    case KEY_F5:        command_run(CMD_REFRESH); return;
-    case KEY_F2:        command_run(CMD_RENAME); return;
-    case KEY_MENU:      open_context_menu_at_focus(); return;
-    case KEY_F10:
-        if (mods & MOD_SHIFT) {
-            open_context_menu_at_focus();
-            return;
+    case KEY_F2:        if (command_enabled(CMD_RENAME)) command_run(CMD_RENAME); return;
+    case KEY_DELETE:
+        if (shift) {
+            if (command_enabled(CMD_DELETE))
+                command_run(CMD_DELETE);
+        } else if (ui.in_trash) {
+            if (command_enabled(CMD_DELETE))
+                command_run(CMD_DELETE);
+        } else if (command_enabled(CMD_TRASH)) {
+            command_run(CMD_TRASH);
+        } else if (ui.selected > 0 && ui.trash[0] == '\0') {
+            command_run(CMD_DELETE);    /* no Trash at all: ask, then for good */
         }
-        break;
-    case KEY_DELETE:    command_run(CMD_DELETE); return;
-    case KEY_F4:        focus_address(true); return;
-    case KEY_TAB:       focus_address(true); return;
+        return;
     case KEY_ESCAPE:
         find_length = 0;
+        if (ui.selected == 0 && ui.search.length > 0) {
+            field_set(&ui.search, "");
+            search_changed();
+        }
         clear_selection();
         return;
     case KEY_SPACE:
@@ -1599,18 +2477,13 @@ static void list_key(const struct input_event *e)
     }
     if (ctrl) {
         switch (e->key) {
-        case KEY_A:
-            for (size_t i = 0; i < ui.list.count; i++)
-                set_selected((long)i, true);
-            return;
+        case KEY_A: command_run(CMD_SELECT_ALL); return;
         case KEY_C: command_run(CMD_COPY); return;
-        case KEY_X: command_run(CMD_CUT); return;
+        case KEY_X: if (command_enabled(CMD_CUT)) command_run(CMD_CUT); return;
         case KEY_V: command_run(CMD_PASTE); return;
-        case KEY_R: command_run(CMD_REFRESH); return;
-        case KEY_L: focus_address(true); return;
-        case KEY_W: quit_requested = true; return;
+        case KEY_D: if (command_enabled(CMD_STAR)) command_run(CMD_STAR); return;
         case KEY_N:
-            if (mods & MOD_SHIFT)
+            if (shift)
                 command_run(CMD_NEW_FOLDER);
             return;
         default:
@@ -1635,6 +2508,8 @@ static void on_key(const struct input_event *e)
     }
     if (ui.address_focused)
         address_key(e);
+    else if (ui.search_focused)
+        search_key(e);
     else
         list_key(e);
 }
@@ -1649,14 +2524,15 @@ static int32_t last_click_x, last_click_y;
 static void invalidate_hit(struct hit h)
 {
     switch (h.kind) {
-    case HIT_BACK: case HIT_FORWARD: case HIT_UP: case HIT_ADDRESS: case HIT_CLOSE:
-    case HIT_COMMAND:
+    case HIT_BACK: case HIT_FORWARD: case HIT_UP: case HIT_CRUMB: case HIT_PATHBAR:
+    case HIT_SEARCH: case HIT_SEARCH_CLEAR: case HIT_VIEW_LIST: case HIT_VIEW_ICONS:
+    case HIT_MENU_BUTTON: case HIT_CLOSE:
         invalidate(DIRTY_NAV);
         break;
     case HIT_PLACE:
-        invalidate(DIRTY_PLACES);
+        invalidate(DIRTY_ALL);          /* a drive's tooltip lies over the list */
         break;
-    case HIT_HEADER: case HIT_SCROLL_THUMB:
+    case HIT_HEADER: case HIT_SCROLL_THUMB: case HIT_CARD:
         invalidate(DIRTY_LIST);
         break;
     case HIT_ROW:
@@ -1674,7 +2550,7 @@ static void drag_thumb(int32_t y)
     layout_compute(&l, s->width, s->height);
     struct gfx_rect thumb = scroll_thumb(&l);
     int32_t range = l.scrollbar.h - thumb.h;
-    long max_top = (long)ui.list.count - visible_rows(&l);
+    long max_top = total_lines(&l) - visible_rows(&l);
     if (range <= 0 || max_top <= 0)
         return;
     int64_t offset = (int64_t)y - ui.drag_offset - l.scrollbar.y;
@@ -1685,19 +2561,24 @@ static void drag_thumb(int32_t y)
     list_scroll_to((long)((offset * max_top + range / 2) / range));
 }
 
-static void click_row(long row, const struct input_event *e)
+/* Is this click the second of a double-click on the same thing? */
+static bool double_click(long target, const struct input_event *e)
 {
-    bool ctrl = (e->modifiers & MOD_CTRL) != 0, shift = (e->modifiers & MOD_SHIFT) != 0;
     uint64_t now = uptime_ms();
-    bool double_click = row == last_click_row && now - last_click_time < DOUBLE_CLICK_MS &&
-                        e->x - last_click_x < 5 && last_click_x - e->x < 5 &&
-                        e->y - last_click_y < 5 && last_click_y - e->y < 5;
-    last_click_row = row;
+    bool twice = target == last_click_row && now - last_click_time < DOUBLE_CLICK_MS &&
+                 e->x - last_click_x < 5 && last_click_x - e->x < 5 &&
+                 e->y - last_click_y < 5 && last_click_y - e->y < 5;
+    last_click_row = twice ? -1 : target;      /* a third click starts afresh */
     last_click_time = now;
     last_click_x = e->x;
     last_click_y = e->y;
-    if (double_click && !ctrl && !shift) {
-        last_click_row = -1;            /* a third click starts afresh */
+    return twice;
+}
+
+static void click_row(long row, const struct input_event *e)
+{
+    bool ctrl = (e->modifiers & MOD_CTRL) != 0, shift = (e->modifiers & MOD_SHIFT) != 0;
+    if (double_click(row, e) && !ctrl && !shift) {
         select_only(row);
         open_item(row);
         return;
@@ -1718,14 +2599,27 @@ static void press(struct hit h, const struct input_event *e)
     struct gfx_surface *s = wm_window_surface(ui.window);
     struct layout l;
     layout_compute(&l, s->width, s->height);
-    if (h.kind != HIT_ADDRESS)
+    if (h.kind != HIT_PATHBAR && h.kind != HIT_CRUMB)
         focus_address(false);
+    if (h.kind != HIT_SEARCH && h.kind != HIT_SEARCH_CLEAR)
+        focus_search(false);
     switch (h.kind) {
-    case HIT_ADDRESS:
+    case HIT_PATHBAR:
         if (!ui.address_focused)
-            focus_address(true);        /* first click selects it all */
+            focus_address(true);        /* beside the crumbs: type a path */
         else
-            field_click(&ui.address, l.address, e->x, (e->modifiers & MOD_SHIFT) != 0);
+            field_click(&ui.address, gfx_rect_make(l.pathbar.x + 12, l.pathbar.y,
+                                                   l.pathbar.w - 24, l.pathbar.h),
+                        e->x, (e->modifiers & MOD_SHIFT) != 0);
+        invalidate(DIRTY_NAV);
+        break;
+    case HIT_SEARCH:
+        if (!ui.search_focused)
+            focus_search(true);
+        else
+            field_click(&ui.search, gfx_rect_make(l.search.x + 30, l.search.y,
+                                                  l.search.w - 58, l.search.h),
+                        e->x, (e->modifiers & MOD_SHIFT) != 0);
         invalidate(DIRTY_NAV);
         break;
     case HIT_ROW:
@@ -1734,6 +2628,14 @@ static void press(struct hit h, const struct input_event *e)
     case HIT_LIST_EMPTY:
         if (!(e->modifiers & (MOD_CTRL | MOD_SHIFT)))
             clear_selection();
+        break;
+    case HIT_CARD:
+        if (ui.card_focus != h.index) {
+            ui.card_focus = h.index;
+            invalidate(DIRTY_LIST);
+        }
+        if (double_click(-2 - h.index, e))
+            navigate(ui.volumes[h.index].path, true);
         break;
     case HIT_SCROLL_THUMB:
         ui.dragging_thumb = true;
@@ -1756,22 +2658,32 @@ static void release(struct hit h)
     case HIT_FORWARD: go_history(1); break;
     case HIT_UP:      go_up(); break;
     case HIT_CLOSE:   quit_requested = true; break;
-    case HIT_COMMAND:
-        if (command_enabled((enum command)h.index))
-            command_run((enum command)h.index);
+    case HIT_CRUMB:
+        if (h.index < crumb_count) {
+            char target[FILE_PATH_MAX];
+            strlcpy(target, crumbs[h.index].target, sizeof target);
+            navigate(target, true);
+        }
         break;
+    case HIT_SEARCH_CLEAR:
+        field_set(&ui.search, "");
+        focus_search(false);
+        search_changed();
+        break;
+    case HIT_VIEW_LIST:   set_view(false); break;
+    case HIT_VIEW_ICONS:  set_view(true); break;
+    case HIT_MENU_BUTTON: open_folder_menu(); break;
     case HIT_PLACE:
-        if (h.index < ui.place_count)
-            navigate(ui.places[h.index].path, true);
+        if (h.index < ui.place_count) {
+            char target[FILE_PATH_MAX];
+            strlcpy(target, ui.places[h.index].path, sizeof target);
+            navigate(target, true);
+        }
         break;
     case HIT_HEADER: {
         static const enum sort_key keys[COL_COUNT] = { SORT_NAME, SORT_DATE, SORT_TYPE,
                                                        SORT_SIZE };
-        enum sort_key key = keys[h.index];
-        ui.descending = ui.sort == key ? !ui.descending : false;
-        ui.sort = key;
-        /* Re-sorting moves items: keep the focused one in view, by name. */
-        reload(NULL, 0);
+        sort_by(keys[h.index], true);
         break;
     }
     default:
@@ -1781,6 +2693,8 @@ static void release(struct hit h)
 
 static void on_pointer(const struct input_event *e)
 {
+    ui.pointer_x = e->x;
+    ui.pointer_y = e->y;
     if (dialog_open()) {
         dialog_pointer(e);
         return;
@@ -1814,40 +2728,57 @@ static void on_pointer(const struct input_event *e)
             release(h);
         }
     } else if (e->buttons & BUTTON_LEFT) {
-        if (ui.dragging_thumb)
+        struct gfx_surface *s = wm_window_surface(ui.window);
+        struct layout l;
+        layout_compute(&l, s->width, s->height);
+        if (ui.dragging_thumb) {
             drag_thumb(e->y);
-        else if (ui.pressed.kind == HIT_ADDRESS && ui.address_focused) {
-            struct gfx_surface *s = wm_window_surface(ui.window);
-            struct layout l;
-            layout_compute(&l, s->width, s->height);
-            field_click(&ui.address, l.address, e->x, true);    /* drag-select */
+        } else if (ui.pressed.kind == HIT_PATHBAR && ui.address_focused) {
+            field_click(&ui.address, gfx_rect_make(l.pathbar.x + 12, l.pathbar.y,
+                                                   l.pathbar.w - 24, l.pathbar.h),
+                        e->x, true);    /* drag-select */
+            invalidate(DIRTY_NAV);
+        } else if (ui.pressed.kind == HIT_SEARCH && ui.search_focused) {
+            field_click(&ui.search, gfx_rect_make(l.search.x + 30, l.search.y,
+                                                  l.search.w - 58, l.search.h),
+                        e->x, true);
             invalidate(DIRTY_NAV);
         }
     }
-    /* Right button: down selects what is under it (like Windows: a
-     * right-click on an unselected item selects only that one), up
-     * opens the menu for it. */
+    /* Right button: down selects what is under it (a right-click on an
+     * unselected item selects only that one), up opens the menu for it. */
     bool right_down = (e->changed & BUTTON_RIGHT) && (e->buttons & BUTTON_RIGHT);
     bool right_up = (e->changed & BUTTON_RIGHT) && !(e->buttons & BUTTON_RIGHT);
     if (right_down && !(e->buttons & BUTTON_LEFT)) {
         focus_address(false);
+        focus_search(false);
         if (h.kind == HIT_ROW && !ui.list.items[h.index].selected)
             select_only(h.index);
         else if (h.kind == HIT_ROW)
             set_focus(h.index);
         else if (h.kind == HIT_LIST_EMPTY && !(e->modifiers & (MOD_CTRL | MOD_SHIFT)))
             clear_selection();
+        else if (h.kind == HIT_CARD && ui.card_focus != h.index) {
+            ui.card_focus = h.index;
+            invalidate(DIRTY_LIST);
+        }
     } else if (right_up && !(e->buttons & BUTTON_LEFT)) {
-        if (h.kind == HIT_ROW || h.kind == HIT_LIST_EMPTY)
+        if (h.kind == HIT_ROW || h.kind == HIT_LIST_EMPTY || h.kind == HIT_HEADER)
             open_context_menu(e->x, e->y);
         else if (h.kind == HIT_PLACE)
             open_place_menu(h.index, e->x, e->y);
+        else if (h.kind == HIT_CARD)
+            open_card_menu(h.index, e->x, e->y);
         return;
     }
     if (e->wheel != 0 && (h.kind == HIT_ROW || h.kind == HIT_LIST_EMPTY ||
                           h.kind == HIT_HEADER || h.kind == HIT_SCROLL_THUMB ||
-                          h.kind == HIT_SCROLL_TRACK))
-        list_scroll_to(ui.top - (long)e->wheel * 3);
+                          h.kind == HIT_SCROLL_TRACK)) {
+        struct gfx_surface *s = wm_window_surface(ui.window);
+        struct layout l;
+        layout_compute(&l, s->width, s->height);
+        list_scroll_to(ui.top - (long)e->wheel * (l.columns > 1 ? 1 : 3));
+    }
     if ((e->changed & BUTTON_BACK) && (e->buttons & BUTTON_BACK))
         go_history(-1);
     if ((e->changed & BUTTON_FORWARD) && (e->buttons & BUTTON_FORWARD))
@@ -1864,14 +2795,16 @@ static void on_pointer(const struct input_event *e)
  *   start.last             that folder (written by Files when it closes)
  *   view.sort              name, date, type or size
  *   view.descending        largest / newest / Z first
+ *   view.icons             the icon view instead of the list
  *   window.width/height    the window's size, remembered on close
+ *   recent.files           files opened from Files lately (Recent)
+ *   starred.items          what you starred (Starred, and the sidebar)
  * A folder named on the command line (`files /res`) beats them all.
  */
-static struct settings *prefs;
 static const char *const sort_names[] = { "name", "date", "type", "size" };
 
-#define WINDOW_W_DEFAULT 860
-#define WINDOW_H_DEFAULT 560
+#define WINDOW_W_DEFAULT 900
+#define WINDOW_H_DEFAULT 580
 
 static enum sort_key sort_from_settings(void)
 {
@@ -1882,30 +2815,42 @@ static enum sort_key sort_from_settings(void)
     return SORT_NAME;
 }
 
-/* Where to start without a folder on the command line. */
+/* Where to start without a folder on the command line: the folder set,
+ * else the last one, else your home. */
 static void start_from_settings(char *out, size_t size)
 {
     const char *folder = settings_get_string(prefs, "start", "folder", "");
     if (folder[0] == '\0')
-        folder = settings_get_string(prefs, "start", "last", "/");
+        folder = settings_get_string(prefs, "start", "last", "");
     struct file_info info;
+    char home[FILE_PATH_MAX] = "/";
+    struct account_entry me;
+    if (identity(&me) == 0)
+        snprintf(home, sizeof home, "/home/%s", me.name);
+    if (mode_of(folder) != MODE_FOLDER && folder[0] != '\0') {
+        strlcpy(out, folder, size);     /* a page: Recent, Starred, Computer */
+        return;
+    }
     /* A folder that is gone (a disk taken out) is no reason not to open. */
     if (folder[0] != '/' || file_stat(folder, &info) < 0 || info.type != FILE_TYPE_DIR)
-        folder = "/";
+        folder = file_stat(home, &info) == 0 && info.type == FILE_TYPE_DIR ? home : "/";
     strlcpy(out, folder, size);
 }
 
-/* Remember what the user left: the folder, the sort, the window's size.
+/* Remember what the user left: the folder, the view, the window's size.
  * Only what changed is written; a failure only loses the memory of it. */
 static void remember_state(void)
 {
-    if (ui.list.path[0] == '/' &&
+    settings_refresh(prefs);
+    if (ui.list.path[0] != '\0' &&
         strcmp(ui.list.path, settings_get_string(prefs, "start", "last", "")) != 0)
         settings_set_string(prefs, "start", "last", ui.list.path);
     if (ui.sort != sort_from_settings())
         settings_set_string(prefs, "view", "sort", sort_names[ui.sort]);
     if (ui.descending != settings_get_bool(prefs, "view", "descending", false))
         settings_set_bool(prefs, "view", "descending", ui.descending);
+    if (ui.icons != settings_get_bool(prefs, "view", "icons", false))
+        settings_set_bool(prefs, "view", "icons", ui.icons);
     const struct gfx_surface *surface = ui.window ? wm_window_surface(ui.window) : NULL;
     if (surface != NULL) {
         if (surface->width != settings_get_int(prefs, "window", "width", WINDOW_W_DEFAULT))
@@ -1924,7 +2869,11 @@ static int run(const char *start)
     ui_init();
     ui.sort = sort_from_settings();
     ui.descending = settings_get_bool(prefs, "view", "descending", false);
+    ui.icons = settings_get_bool(prefs, "view", "icons", false);
     ui.focus = ui.anchor = -1;
+    ui.volume = -1;
+    ui.focused = true;
+    load_starred();
     int err = 0;
     int32_t width = (int32_t)settings_get_int_in(prefs, "window", "width", WINDOW_W_DEFAULT,
                                                  400, 4096);
@@ -1939,7 +2888,7 @@ static int run(const char *start)
         return 1;
     }
     ui.visible = true;
-    field_set(&ui.address, "/");
+    load_places();                      /* the home and the Trash, first */
     navigate(start, false);
     if (ui.list.path[0] == '\0') {
         /* The start folder couldn't be opened (the message is up): show
@@ -1947,7 +2896,7 @@ static int run(const char *start)
         struct listing fresh;
         if (listing_load(&fresh, "/") == 0)
             install_listing(&fresh);
-        load_places();
+        after_load();
     }
     invalidate(DIRTY_ALL);
     view_flush();
@@ -1991,13 +2940,23 @@ static int run(const char *start)
                     invalidate(DIRTY_ALL);
                 break;
             case WM_EVENT_FOCUS:
-                if (!e.on)
+                ui.focused = e.on;
+                if (!e.on) {
                     menu_close();           /* clicked elsewhere */
+                    if (ui.hover.kind != HIT_NONE) {
+                        invalidate_hit(ui.hover);
+                        ui.hover.kind = HIT_NONE;
+                    }
+                }
                 /* Coming back to the window: things may have changed
                  * meanwhile (a program saved a file, a folder was
-                 * deleted). Cheap to check, so check. */
-                if (e.on && !dialog_open() && uptime_ms() - last_load > REFRESH_ON_FOCUS_MS)
+                 * deleted, another window starred something). Cheap to
+                 * check, so check. */
+                if (e.on && !dialog_open() && uptime_ms() - last_load > REFRESH_ON_FOCUS_MS) {
+                    settings_refresh(prefs);
+                    load_starred();
                     reload(NULL, 0);
+                }
                 invalidate(DIRTY_LIST);
                 break;
             }
@@ -2044,7 +3003,7 @@ int main(int argc, char **argv)
         printf("usage: files [FOLDER]        a file explorer (try: files /res)\n"
                "       files --properties PATH  show (and change) what PATH is, its size,\n"
                "                             dates and permissions\n"
-               "       files --selftest      check the copy/move/delete code in /tmp\n");
+               "       files --selftest      check the copy/move/delete/Trash code in /tmp\n");
         return 2;
     }
     prefs = settings_open("files");     /* NULL: the built-in defaults */
