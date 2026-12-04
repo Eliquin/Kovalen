@@ -1003,3 +1003,117 @@ KTEST(disks_program_passes_its_selftest)
     KCHECK_EQ(run_disks_selftest(NULL, CRED_USER), 0);
     drop_disk(disk);
 }
+
+/* ------------------------------------ real SATA disks, checked by the host -- */
+
+/*
+ * tests/run-tests.sh attaches two blank SATA disks marked in sector 0
+ * ("LEARNOS-DISKMAN-GPT", "LEARNOS-DISKMAN-MBR"). The disk manager gives
+ * one a GPT and the other an MBR, through real AHCI writes; after the run
+ * the host's own tools judge the result: sgdisk -v (both GPT copies, the
+ * CRCs, the protective MBR), sfdisk (the MBR entries), fsck.fat and mtype
+ * (the FAT32 volumes and a file written into each).
+ */
+static struct block_device *marked_disk(const char *magic)
+{
+    struct block_device *list[16];
+    size_t count = block_list(list, 16);
+    uint8_t *sector = kmalloc(SECTOR_SIZE);
+    struct block_device *found = NULL;
+    for (size_t i = 0; sector != NULL && i < count && found == NULL; i++) {
+        struct block_device *d = list[i];
+        if (d->parent == NULL && strncmp(d->name, "sata", 4) == 0 &&
+            block_read(d, 0, 1, sector) == 0 && memcmp(sector, magic, strlen(magic)) == 0)
+            found = d;
+    }
+    kfree(sector);
+    return found;
+}
+
+/* Write `text` to `name` in the volume mounted at `dir`. */
+static int put_text(const char *dir, const char *name, const char *text)
+{
+    char path[FILE_PATH_MAX];
+    ksnprintf(path, sizeof path, "%s/%s", dir, name);
+    struct vfs_file *f;
+    int err = vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f);
+    if (err < 0)
+        return err;
+    long n = vfs_write(f, text, strlen(text));
+    vfs_close(f);
+    return n == (long)strlen(text) ? 0 : -EIO;
+}
+
+KTEST(diskman_partitions_sata_disks_for_the_host_to_check)
+{
+    struct block_device *gpt = marked_disk("LEARNOS-DISKMAN-GPT");
+    struct block_device *mbr = marked_disk("LEARNOS-DISKMAN-MBR");
+    if (gpt == NULL || mbr == NULL) {
+        kprintf("(no marked SATA disks: skipped) ");
+        return;
+    }
+    char gpt_name[BLOCK_NAME_MAX], mbr_name[BLOCK_NAME_MAX], path[FILE_PATH_MAX];
+    strlcpy(gpt_name, gpt->name, sizeof gpt_name);
+    strlcpy(mbr_name, mbr->name, sizeof mbr_name);
+
+    /* GPT: p1 200 MiB FAT32 with a file; p2 64 MiB, unformatted, named. */
+    struct disk_request r = request(DISK_OP_NEW_TABLE, gpt_name);
+    r.table = DISK_TABLE_GPT;
+    RUN_EQ(r, -EACCES);                         /* data on it: the name is needed */
+    strlcpy(r.confirm, gpt_name, sizeof r.confirm);
+    RUN_EQ(r, 0);
+    r = request(DISK_OP_CREATE, gpt_name);
+    r.start = MIB;
+    r.sectors = 200 * MIB;
+    r.flags = DISK_REQ_FORMAT | DISK_REQ_MOUNT;
+    strlcpy(r.label, "LEARNOSGPT", sizeof r.label);
+    strlcpy(r.name, "LearnOS data", sizeof r.name);
+    RUN_EQ(r, 0);
+    strlcpy(path, last.mount, sizeof path);
+    KCHECK_EQ(put_text(path, "HELLO.TXT", "written through the Disks manager (GPT)\n"), 0);
+    r = request(DISK_OP_CREATE, gpt_name);
+    r.start = 201 * MIB;
+    r.sectors = 64 * MIB;
+    static const uint8_t linux_data[16] = DISK_GUID_LINUX_DATA;
+    memcpy(r.type_guid, linux_data, 16);
+    strlcpy(r.name, "spare", sizeof r.name);
+    RUN_EQ(r, -EBUSY);                          /* p1 is mounted */
+    r.flags = DISK_REQ_UNMOUNT_FIRST;
+    RUN_EQ(r, 0);
+    struct disk_layout *l = describe(gpt_name);
+    KCHECK(l != NULL);
+    KCHECK_EQ(l->info.bus, DISK_BUS_SATA);
+    KCHECK_EQ(l->info.partition_count, 2);
+    KCHECK(part_of(l, 2)->flags & DPART_PROTECTED);         /* Linux: protected */
+    KCHECK_EQ(check_part(gpt_name, 1, false), 0);
+
+    /* MBR: p1 300 MiB FAT32 with a file, grown to 400 MiB; p2 50 MiB. */
+    r = request(DISK_OP_NEW_TABLE, mbr_name);
+    r.table = DISK_TABLE_MBR;
+    strlcpy(r.confirm, mbr_name, sizeof r.confirm);
+    RUN_EQ(r, 0);
+    r = request(DISK_OP_CREATE, mbr_name);
+    r.start = MIB;
+    r.sectors = 300 * MIB;
+    r.flags = DISK_REQ_FORMAT | DISK_REQ_MOUNT;
+    strlcpy(r.label, "LEARNOSMBR", sizeof r.label);
+    RUN_EQ(r, 0);
+    strlcpy(path, last.mount, sizeof path);
+    KCHECK_EQ(put_text(path, "HELLO.TXT", "written through the Disks manager (MBR)\n"), 0);
+    r = request(DISK_OP_RESIZE, mbr_name);
+    r.number = 1;
+    r.sectors = 400 * MIB;
+    r.flags = DISK_REQ_UNMOUNT_FIRST;
+    RUN_EQ(r, 0);
+    r = request(DISK_OP_CREATE, mbr_name);
+    r.start = 401 * MIB;
+    r.sectors = 50 * MIB;
+    RUN_EQ(r, 0);
+    KCHECK_EQ(diskman_describe(mbr_name, l), 0);
+    KCHECK_EQ(l->info.table, DISK_TABLE_MBR);
+    KCHECK_EQ(part_of(l, 1)->sectors, 400 * MIB);
+    KCHECK_EQ(part_of(l, 1)->fs_bytes, 400 * MIB * 512);
+    KCHECK_EQ(check_part(mbr_name, 1, false), 0);
+    kfree(l);
+    KCHECK_EQ(vfs_sync_all(), 0);
+}
