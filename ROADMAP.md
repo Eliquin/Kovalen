@@ -321,6 +321,16 @@ monolithic - see the kernel-types discussion in the project history.)
       each folder above it. Shell `users create|delete`, `passwd`,
       `logout`; `su` and `sudo` ask for passwords. Bypass tests in
       `src/session/homes_test.c`
+- [x] **Settings app** (`settings`), macOS System Preferences style: a
+      searchable sidebar (category and setting names), Appearance
+      (Pantheon / Classic, window-list titles or icons), Wallpaper (the
+      BMPs in `/res` and your home as thumbnails, Fill / Fit / Stretch),
+      Display and Storage (read-only facts from `display_info` and
+      `fs_info`), Keyboard & Mouse (layout via `keymap`), Users (change
+      password, add / remove accounts, log out - by driving `passwd` and
+      `users` in a hidden terminal, no new system calls), Date & Time (live
+      clock and calendar) and About; remembers the page and window size;
+      a `--selftest` run by the kernel tests
 
 ---
 

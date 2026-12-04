@@ -88,7 +88,11 @@ understand all of it.
   graph per processor), **Terminal** (the shell in a window - as many as
   you like, each with its own working directory, history, `su` and
   background jobs; programs started there print into it and read what is
-  typed there; scrollback, select and copy, paste)
+  typed there; scrollback, select and copy, paste), **Settings** (macOS
+  System Preferences style: a searchable sidebar; the desktop's layout and
+  wallpaper - three pictures come with LearnOS - with live previews; the
+  keyboard layout; your password and the accounts; the date, the screen,
+  the disks and the computer, all live)
 - **Settings** the Linux way, standardised the macOS way: every program
   keeps its settings in a small text file (`/config/notepad.conf`) that
   holds only what you changed, over LearnOS's defaults in
@@ -347,6 +351,7 @@ Read the files in the order the computer runs them:
 | 84 | `src/proc/terminal.h`, `terminal.c` | **Terminals:** a pseudo-terminal - two rings, a foreground of its own, hanging up when the window closes |
 | 85 | `src/shell/common.h` (`struct shell_session`), `shell.c` (`shell_terminal_main`) | Many shells at once: everything a shell remembers moved into a session; where `kprintf` goes (`src/lib/kprintf.c`) |
 | 86 | `user/programs/terminal/grid.c`, `main.c` | **The Terminal window:** the same escape codes as the console, scrollback in a ring of lines, selecting across wrapped lines |
+| 87 | `user/programs/settings/settingsapp.h`, `main.c`, `shell.c` | **The Settings app:** immediate-mode controls (one list for drawing, clicks and Tab); doing what a program has no system call for by driving the shell in a hidden terminal, like `expect` |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -397,7 +402,14 @@ Start button) to start Files, Notepad, the Calculator, the
 Terminal, the Task Manager, the Image Viewer or the Graphics Demo; in the
 launcher just type to search. The pill next to Applications lists the
 open windows: click one to switch to it. Right-click the panel to switch
-to the Classic layout (Windows 7 taskbar) and back. **The Terminal** is the same shell as the
+to the Classic layout (Windows 7 taskbar) and back - or do it in
+**Settings** (Applications, Settings, or `settings wallpaper` in the
+Terminal to open a page): pick a category on the left (Up/Down, or type
+in the search box - it finds setting names too, e.g. "password"), Tab
+moves between the controls and Space or Enter uses one. Changes apply at
+once; Users changes passwords and adds or removes accounts (as root, or
+with the administrator's password), and Settings remembers the page you
+were on. **The Terminal** is the same shell as the
 console, in a window: right-click the desktop for "Open terminal", or in
 Files right-click the empty list or a place for "Open terminal here".
 Select text by dragging; right-click copies it (or pastes when nothing is
