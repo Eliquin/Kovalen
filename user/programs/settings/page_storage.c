@@ -33,6 +33,10 @@ static int ticks;
 
 static bool same_volume(const struct fs_info *a, const struct fs_info *b)
 {
+    /* Every ramfs takes from the same RAM; their counts can differ by a
+       few blocks a moment apart, so the type alone says they are one. */
+    if (strcmp(a->type, "ramfs") == 0 && strcmp(b->type, "ramfs") == 0)
+        return true;
     return strcmp(a->type, b->type) == 0 && strcmp(a->label, b->label) == 0 &&
            a->total_bytes == b->total_bytes && a->free_bytes == b->free_bytes &&
            a->block_size == b->block_size && a->read_only == b->read_only;
