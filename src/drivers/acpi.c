@@ -216,6 +216,51 @@ static bool parse_s5(const struct acpi_header *dsdt, uint16_t *a, uint16_t *b)
     return false;
 }
 
+/*
+ * The ACPI power-management timer: a counter in the chipset that goes up
+ * 3,579,545 times per second, read from an I/O port. Every ACPI PC has
+ * one (the FADT says where), and it keeps counting when the old PIT and
+ * the HPET are switched off - so it is how we measure the local APIC
+ * timer on such machines (timer.c). Safe to call before acpi_init().
+ */
+bool acpi_pm_timer(uint16_t *port, bool *wide)
+{
+    uint64_t rsdp_physical = boot_info()->acpi_rsdp_physical;
+    if (rsdp_physical == 0)
+        return false;
+    struct acpi_rsdp *rsdp = vmm_map_physical(rsdp_physical, sizeof *rsdp, 0);
+    if (rsdp == NULL)
+        return false;
+    bool valid = memcmp(rsdp->signature, "RSD PTR ", 8) == 0 && checksum_ok(rsdp, 20) &&
+                 (rsdp->revision < 2 || checksum_ok(rsdp, sizeof *rsdp));
+    uint64_t fadt_physical = valid ? find_table(rsdp, "FACP") : 0;
+    vmm_unmap_physical(rsdp, sizeof *rsdp);
+    struct acpi_header *fadt = map_table(fadt_physical);
+    if (fadt == NULL)
+        return false;
+    bool found = false;
+    if (fadt->length >= FADT_MIN_LENGTH) {
+        const uint8_t *f = (const uint8_t *)fadt;
+        uint32_t block, flags;
+        memcpy(&block, f + 76, 4);                  /* PM_TMR_BLK */
+        memcpy(&flags, f + FADT_FLAGS, 4);
+        /* ACPI 2.0+: the "extended" address, if the old one is empty
+         * and the new one is in I/O space. */
+        if (block == 0 && fadt->length >= 220 && f[208] == 1) {
+            uint64_t x;
+            memcpy(&x, f + 212, 8);
+            block = x <= 0xFFFF ? (uint32_t)x : 0;
+        }
+        if (block != 0 && block <= 0xFFFF) {
+            *port = (uint16_t)block;
+            *wide = (flags & (1u << 8)) != 0;       /* TMR_VAL_EXT: 32 bits */
+            found = true;
+        }
+    }
+    unmap_table(fadt);
+    return found;
+}
+
 void acpi_init(void)
 {
     uint64_t rsdp_physical = boot_info()->acpi_rsdp_physical;

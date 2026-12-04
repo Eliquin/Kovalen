@@ -119,7 +119,9 @@ understand all of it.
   common terminal escape codes (cursor movement, erasing, 16 colours), and
   draws a mouse pointer; the shell's **line editor** has arrow keys,
   Home/End, Delete and a command history (Up/Down)
-- Drivers: PIT timer (1000 Hz), real-time clock (the date), PS/2 keyboard
+- Drivers: a 1000 Hz clock from the PIT, or from the local APIC timer
+  (measured against the ACPI PM timer) on laptops whose PIT is switched
+  off; real-time clock (the date), PS/2 keyboard
   and mouse, VMware pointer, PCI, AHCI, ACPI power-off
 - A little shell: `help`, `clear`, `echo` (also `> file`), `info`, `mem`,
   `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,

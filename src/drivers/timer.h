@@ -1,4 +1,4 @@
-/* timer.h - the PIT timer: counts time since boot. See timer.c. */
+/* timer.h - the clock: counts time since boot (PIT or local APIC). See timer.c. */
 #ifndef DRIVERS_TIMER_H
 #define DRIVERS_TIMER_H
 
@@ -6,7 +6,18 @@
 
 #define TIMER_HZ 1000   /* ticks per second (nominal; see timer.c) */
 
+#include <stdbool.h>
+
+/* Choose and start the tick source. Interrupts off, after pic_init(). */
 void     timer_init(void);
+
+/* What ticks, for the boot log: "PIT" or "local APIC, ... MHz, ...". */
+const char *timer_description(void);
+
+/* True if the boot CPU's local APIC timer is the tick source; its
+ * interrupt then calls timer_lapic_tick() (smp.c). */
+bool     timer_uses_lapic(void);
+void     timer_lapic_tick(void);
 
 /* Ticks since timer_init(). */
 uint64_t timer_ticks(void);

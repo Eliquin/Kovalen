@@ -150,7 +150,7 @@ static void cmd_cpus(const char *args)
                 c->running, c->busy_percent, c->timer_ticks, c->ipis, c->shootdowns);
     }
     if (count <= 1)
-        kprintf("One processor schedules threads (its timer ticks are counted by the PIT).\n");
+        kprintf("One processor schedules threads (clock: %s).\n", timer_description());
     else
         kprintf("%zu processors share one run queue; device interrupts go to processor 0.\n",
                 count);

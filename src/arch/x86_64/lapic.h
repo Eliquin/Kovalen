@@ -44,11 +44,14 @@ uint32_t lapic_id(void);
 bool     lapic_x2apic_mode(void);
 
 /*
- * Boot CPU, with interrupts on and the PIT running: measure how fast the
- * local timers count (against the PIT). Returns the counts per
- * millisecond, 0 if the measurement made no sense.
+ * Boot CPU: measure how fast the local timers count, against now_us (a
+ * clock in microseconds that the caller reads by polling - see timer.c).
+ * Returns the counts per millisecond, 0 if the measurement made no sense.
  */
-uint32_t lapic_timer_calibrate(void);
+uint32_t lapic_timer_calibrate(uint64_t (*now_us)(void));
+
+/* Or set the rate directly, when it is known from the CPU (CPUID). */
+void lapic_timer_set_rate(uint32_t counts_per_ms);
 
 /* This CPU: tick every millisecond on VECTOR_LAPIC_TIMER. */
 void lapic_timer_start(void);

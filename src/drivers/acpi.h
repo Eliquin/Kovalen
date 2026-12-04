@@ -15,6 +15,7 @@
 #define DRIVERS_ACPI_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 /* Find and check the tables. Prints what it found. Needs the heap and the
  * virtual memory manager. */
@@ -31,5 +32,9 @@ void acpi_power_off(void);
  * offers one in I/O space. Returns only if there is none or it did not
  * work; interrupts must be off. */
 void acpi_reset(void);
+
+/* The ACPI PM timer's I/O port, and whether it counts with 32 bits (else
+ * 24). False if the firmware names none. Works before acpi_init(). */
+bool acpi_pm_timer(uint16_t *port, bool *wide);
 
 #endif

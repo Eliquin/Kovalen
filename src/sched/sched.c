@@ -541,7 +541,8 @@ void sched_local_tick(void)
     }
 }
 
-/* The machine-wide part of a timer tick (the PIT, on the boot CPU). */
+/* The machine-wide part of a timer tick (the PIT or the boot CPU's local
+ * APIC timer, on the boot CPU - see timer.c). */
 void sched_tick(uint64_t now)
 {
     assert_irqs_off();

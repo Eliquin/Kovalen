@@ -527,7 +527,8 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     pic_init();
     klog_ok("Interrupt controller (8259 PIC): IRQ 0-15 on vectors 32-47");
     timer_init();
-    klog_ok("Timer (PIT): %d ticks per second", TIMER_HZ);
+    klog_ok("Timer: %d ticks per second", TIMER_HZ);
+    klog_detail("Ticks from the %s", timer_description());
 
     STEP(40, "Reading the real-time clock");
     rtc_init();

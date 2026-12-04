@@ -78,6 +78,9 @@ uint32_t lapic_timer_counts_per_ms(void)
 
 bool lapic_probe(const char **reason)
 {
+    static bool probed;
+    if (probed)
+        return true;
     uint32_t eax, ebx, ecx, edx;
     cpuid(1, &eax, &ebx, &ecx, &edx);
     if (!(edx & CPUID_1_EDX_APIC)) {
@@ -101,6 +104,7 @@ bool lapic_probe(const char **reason)
             return false;
         }
     }
+    probed = true;
     return true;
 }
 
@@ -153,44 +157,43 @@ void lapic_eoi(void)
     lapic_write(REG_EOI, 0);
 }
 
-uint32_t lapic_timer_calibrate(void)
+uint32_t lapic_timer_calibrate(uint64_t (*now_us)(void))
 {
     /*
      * Let the timer count down from the top for a known time and see how
-     * far it got. The known time comes from the PIT's ticks. Preemption is
-     * off so we aren't switched out in the middle (which would only make
-     * the window longer than measured), but interrupts must stay ON: the
-     * PIT's ticks arrive by interrupt.
+     * far it got. The known time comes from a clock we read ourselves
+     * (now_us: the PIT or the ACPI PM timer, see timer.c), so this works
+     * with interrupts on or off - and on machines whose PIT never
+     * interrupts. Called once, on the boot CPU, before the scheduler
+     * switches threads.
      */
-    const uint64_t window_ticks = timer_ms_to_ticks(50);
-    preempt_disable();
+    const uint64_t window_us = 50000;
     lapic_write(REG_TIMER_DIVIDE, TIMER_DIVIDE_BY_16);
     lapic_write(REG_LVT_TIMER, LVT_MASKED | VECTOR_LAPIC_TIMER);
 
-    /* Start right at a tick boundary, so the window is whole ticks. */
-    uint64_t start = timer_ticks();
-    uint64_t guard = 0;
-    while (timer_ticks() == start && ++guard < (1ull << 30))
-        cpu_relax();
-    start = timer_ticks();
+    uint64_t start = now_us();
     lapic_write(REG_TIMER_INITIAL, 0xFFFFFFFFu);
-    guard = 0;
-    while (timer_ticks() - start < window_ticks && ++guard < (1ull << 32))
+    uint64_t guard = 0, elapsed = 0;
+    while (elapsed < window_us && ++guard < (1ull << 28)) {
         cpu_relax();
+        elapsed = now_us() - start;
+    }
     uint32_t remaining = lapic_read(REG_TIMER_CURRENT);
-    uint64_t elapsed_ticks = timer_ticks() - start;
     lapic_write(REG_TIMER_INITIAL, 0);
-    preempt_enable();
 
-    uint64_t elapsed_ms = timer_ticks_to_ms(elapsed_ticks);
     uint64_t counted = 0xFFFFFFFFu - (uint64_t)remaining;
-    if (elapsed_ms == 0 || counted == 0 || remaining == 0)
-        return 0;                       /* no PIT, or the counter ran out */
-    uint64_t per_ms = counted / elapsed_ms;
+    if (elapsed < window_us || counted == 0 || remaining == 0)
+        return 0;                   /* the clock stood still, or the counter ran out */
+    uint64_t per_ms = counted * 1000 / elapsed;
     if (per_ms == 0 || per_ms > 0xFFFFFFFFu)
         return 0;
     counts_per_ms = (uint32_t)per_ms;
     return counts_per_ms;
+}
+
+void lapic_timer_set_rate(uint32_t per_ms)
+{
+    counts_per_ms = per_ms;
 }
 
 void lapic_timer_start(void)

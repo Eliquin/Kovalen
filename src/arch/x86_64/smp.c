@@ -210,17 +210,21 @@ uint32_t smp_start_others(const char **problem)
     }
     if (!lapic_probe(problem))
         return 1;
-    if (lapic_timer_calibrate() == 0) {
+    if (lapic_timer_counts_per_ms() == 0) {
         *problem = "the local APIC timer could not be measured";
         return 1;
     }
 
     /* The boot CPU joins first: its local APIC receives the IPIs, and its
-     * own timer takes over the time slices (sched.c: sched_local_tick). */
+     * own timer takes over the time slices (sched.c: sched_local_tick).
+     * If that timer is already the clock's tick source (timer.c), it is
+     * running: leave it alone. */
     uint64_t flags = irq_save();
-    lapic_enable(true);
+    if (!timer_uses_lapic()) {
+        lapic_enable(true);
+        lapic_timer_start();
+    }
     smp_running = true;
-    lapic_timer_start();
     irq_restore(flags);
 
     uint32_t online = 1;
@@ -278,6 +282,13 @@ void smp_timer_interrupt(void)
 {
     this_cpu()->timer_ticks++;
     lapic_eoi();
+    /* The boot CPU's timer may also be the clock (timer.c). That tick
+     * does the scheduler's local part itself while only one CPU runs. */
+    if (this_cpu_index() == 0 && timer_uses_lapic()) {
+        timer_lapic_tick();
+        if (!smp_active())
+            return;
+    }
     sched_local_tick();
 }
 
