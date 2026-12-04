@@ -40,6 +40,7 @@ const char *command_label(enum command c)
 {
     static const char *const labels[CMD_COUNT] = {
         "Open", "New folder", "Cut", "Copy", "Paste", "Rename", "Delete", "Refresh",
+        "Properties",
     };
     return c < CMD_COUNT ? labels[c] : "";
 }
@@ -513,13 +514,15 @@ void view_flush(void)
     layout_compute(&l, s->width, s->height);
     gfx_reset_clip(s);
 
-    /* A dialog dims everything: whatever changed, repaint it all (the
-     * window is a few hundred thousand pixels - a millisecond or two). */
-    if (dialog_open() || dirty == DIRTY_ALL) {
+    /* A dialog dims everything, a menu lies over everything: whatever
+     * changed, repaint it all (the window is a few hundred thousand
+     * pixels - a millisecond or two). */
+    if (dialog_open() || menu_is_open() || dirty == DIRTY_ALL) {
         draw_nav(s, &l);
         draw_places(s, &l);
         draw_list(s, &l);
         draw_status(s, &l);
+        menu_draw(s);
         dialog_draw(s);
         dirty = 0;
         dirty_row_count = 0;

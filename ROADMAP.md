@@ -236,6 +236,16 @@ monolithic - see the kernel-types discussion in the project history.)
 - [x] Desktop, in the style of Windows 7: wallpaper, desktop icons, glass
       taskbar with grouped program buttons and live thumbnails, clock and
       calendar, Start menu with search, Run / About / message windows
+- [x] Right-click menus: on the desktop (its icons and the empty
+      desktop) and in Files (items, the empty list, the places; Menu key,
+      Shift+F10); a **Properties** window (`files --properties PATH`,
+      Alt+Enter): type, location, size (a folder's counted live, without
+      freezing), dates, a volume's used / free space, and the permissions
+      as an owner / group / everyone grid of Read / Write / Run (a
+      folder's List / Change / Enter) plus the sticky bit; editable only
+      when the kernel would allow it (the owner or root, a writable
+      volume), FAT32 shown as its single Read-only mark, and what the
+      disk really kept read back after every change
 - [ ] Widget toolkit: buttons, labels, text boxes, lists, scrollbars, menus
       (the desktop has its own small set in `desktop/ui.c`; programs need
       a shared one)
@@ -279,6 +289,30 @@ monolithic - see the kernel-types discussion in the project history.)
 - Networking (Intel e1000 network card, IPv4, a tiny HTTP client)
 - Sound (Intel HD Audio or Sound Blaster 16)
 - A small game or two
+
+## What next: priorities (most important first)
+
+Decided together after LearnOS first ran on the real laptop. One at a
+time, each finished, tested and documented before the next.
+
+1. [x] **Right-click menus and Properties with permissions** (above)
+2. [ ] **The touchpad** (I2C-HID): today the laptop needs a USB mouse
+3. [ ] **USB hubs**: keyboards, mice and disks behind a hub or a dock
+4. [ ] **A terminal window** on the desktop: the shell (chmod, mount,
+       fsck...) without leaving the desktop
+5. [ ] **A shared widget toolkit** (menus, buttons, check boxes, text
+       fields, lists): every app has its own copy today
+6. [ ] **A Settings app**: wallpaper, mouse speed, date and time,
+       accounts - what the `config` tool does, with a window
+7. [ ] **Laptop power**: battery level, the lid, sleep (ACPI's AML
+       interpreter - a big one)
+8. [ ] **Networking** on the laptop's wired port (Realtek RTL8168), IPv4,
+       a small HTTP client (Wi-Fi is much harder)
+9. [ ] **Sound**: Intel HD Audio
+10. [ ] **Writing to USB disks formatted by Windows**: exFAT first, NTFS
+       last (the riskiest)
+11. [ ] The rest of the hardware list below: UAS-only disks, 4 KiB
+       sectors, CompactOS files, 16/24-bit screens
 
 ## Real hardware: a 2021 laptop (Lenovo Legion 5 15IMH6)
 

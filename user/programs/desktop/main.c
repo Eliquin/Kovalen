@@ -337,15 +337,37 @@ static void set_cursor(enum wm_cursor cursor, int32_t x, int32_t y)
     damage(wm_cursor_rect(cursor, x, y));
 }
 
+/* The menu of the empty desktop. Indexes into its items, below. */
+enum { DM_FILES, DM_TASKMGR, DM_RUN, DM_SEPARATOR1, DM_SHOW_DESKTOP, DM_REFRESH,
+       DM_SEPARATOR2, DM_PROPERTIES, DM_ABOUT, DM_COUNT };
+
+/* The catalog entry that starts `program`, or -1. */
+static int app_for_program(const char *program)
+{
+    for (int i = 0; i < app_count; i++)
+        if (apps[i].program != NULL && strcmp(apps[i].program, program) == 0 &&
+            apps[i].argument == NULL)
+            return i;
+    return -1;
+}
+
 static void desktop_menu_chosen(int index, void *context)
 {
     (void)context;
-    if (index == 0)
-        run_dialog_open();
-    else if (index == 1)
-        windows_show_desktop();
-    else if (index == 3)
-        about_open();
+    switch (index) {
+    case DM_FILES:        app_launch(app_for_program("files"), NULL); break;
+    case DM_TASKMGR:      app_launch(app_for_program("taskmgr"), NULL); break;
+    case DM_RUN:          run_dialog_open(); break;
+    case DM_SHOW_DESKTOP: windows_show_desktop(); break;
+    case DM_REFRESH:      damage_all(); break;
+    case DM_PROPERTIES:
+        /* "Computer": every volume, the root's permissions. */
+        if (program_launch("files --properties /") < 0)
+            message_box("Properties", "The Properties window couldn't be opened.", "info");
+        break;
+    case DM_ABOUT:        about_open(); break;
+    default:              break;
+    }
 }
 
 static void on_pointer(const struct input_event *e)
@@ -380,13 +402,18 @@ static void on_pointer(const struct input_event *e)
         } else if (!desktop_icons_pointer(e) && (e->changed & BUTTON_RIGHT) &&
                    !(e->buttons & BUTTON_RIGHT)) {
             /* Right-click on the empty desktop. */
-            static const struct menu_item items[] = {
-                { "Run...", false, false },
-                { "Show desktop", false, false },
-                { NULL, false, false },
-                { "About LearnOS", false, false },
+            static const struct menu_item items[DM_COUNT] = {
+                [DM_FILES]        = { "Open Files", false, true },
+                [DM_TASKMGR]      = { "Task Manager", false, false },
+                [DM_RUN]          = { "Run...", false, false },
+                [DM_SEPARATOR1]   = { NULL, false, false },
+                [DM_SHOW_DESKTOP] = { "Show desktop", false, false },
+                [DM_REFRESH]      = { "Refresh", false, false },
+                [DM_SEPARATOR2]   = { NULL, false, false },
+                [DM_PROPERTIES]   = { "Computer properties", false, false },
+                [DM_ABOUT]        = { "About LearnOS", false, false },
             };
-            menu_open(e->x, e->y, false, items, 4, desktop_menu_chosen, NULL);
+            menu_open(e->x, e->y, false, items, DM_COUNT, desktop_menu_chosen, NULL);
         }
     }
 cursor:;

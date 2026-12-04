@@ -10,7 +10,7 @@
  *
  * ICONS come from /res (folder.bmp, file.bmp, image.bmp, app.bmp,
  * disk.bmp), loaded once at start-up and shrunk to 16 x 16 by averaging
- * (see shrink()). If one is missing or broken the explorer still works:
+ * (see icon_shrink()). If one is missing or broken the explorer still works:
  * a simple drawn shape stands in.
  */
 #include "files.h"
@@ -33,7 +33,7 @@ static const char *const icon_files[ICON_COUNT] = {
  * premultiplied, so averaging them directly is correct, transparency
  * included. (The same method as the desktop's apps.c.)
  */
-static void shrink(struct gfx_surface *dst, const struct gfx_surface *src)
+void icon_shrink(struct gfx_surface *dst, const struct gfx_surface *src)
 {
     for (int32_t y = 0; y < dst->height; y++) {
         for (int32_t x = 0; x < dst->width; x++) {
@@ -94,7 +94,7 @@ static void load_icon(enum icon_id id)
         bool usable = image.width >= ICON_SIZE && image.height >= ICON_SIZE &&
                       image.width <= 512 && image.height <= 512;
         if (usable)
-            shrink(dst, &image);
+            icon_shrink(dst, &image);
         gfx_surface_free(&image);
         if (usable)
             return;
@@ -109,6 +109,11 @@ void ui_init(void)
     fonts.small = gfx_font_get(GFX_FONT_SANS, 11);
     for (int i = 0; i < ICON_COUNT; i++)
         load_icon((enum icon_id)i);
+}
+
+const char *icon_file(enum icon_id id)
+{
+    return icon_files[id < ICON_COUNT ? id : ICON_FILE];
 }
 
 const struct gfx_surface *icon(enum icon_id id)

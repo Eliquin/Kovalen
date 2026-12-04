@@ -259,6 +259,14 @@ static void test_listing(void)
     char text[32];
     item_type_text(&l, &l.items[2], text, sizeof text);
     CHECK(strcmp(text, "BMP image") == 0, "type text %s", text);
+    /* The same, without a listing (the Properties window's way). */
+    CHECK(kind_for("/bin", "notepad", FILE_TYPE_FILE) == KIND_PROGRAM, "kind of /bin/notepad");
+    CHECK(kind_for("/tmp", "a.BMP", FILE_TYPE_FILE) == KIND_IMAGE, "kind of a.BMP");
+    CHECK(kind_for("/tmp", "x", FILE_TYPE_DIR) == KIND_FOLDER, "kind of a folder");
+    type_text_for(KIND_FILE, "archive.zip", text, sizeof text);
+    CHECK(strcmp(text, "ZIP file") == 0, "type text of archive.zip: %s", text);
+    type_text_for(KIND_TEXT, "notes.txt", text, sizeof text);
+    CHECK(strcmp(text, "Text document") == 0, "type text of notes.txt: %s", text);
     listing_free(&l);
 
     CHECK(listing_load(&l, at("nothing-here")) == -ENOENT, "a missing folder");

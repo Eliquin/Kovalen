@@ -114,10 +114,69 @@ void desktop_icons_leave(void)
     set_icon_state(&icon_hover, -1);
 }
 
+/* The icon whose menu is open. */
+static int menu_icon = -1;
+
+/* What an icon's Properties show: the folder a shortcut opens (Pictures:
+ * /res), else the program file. Desktop windows (About) have none. */
+static bool icon_target(int i, char *out, size_t size)
+{
+    const struct app *a = &apps[desktop_apps[i]];
+    if (a->internal != NULL || a->program == NULL)
+        return false;
+    if (a->argument != NULL && a->argument[0] == '/')
+        strlcpy(out, a->argument, size);
+    else
+        snprintf(out, size, "/bin/%s", a->program);
+    return true;
+}
+
+static void icon_menu_chosen(int index, void *context)
+{
+    (void)context;
+    int i = menu_icon;
+    if (i < 0 || i >= DESKTOP_ICON_COUNT)
+        return;
+    char target[FILE_PATH_MAX], command[FILE_PATH_MAX + 32];
+    if (index == 0) {
+        app_launch(desktop_apps[i], NULL);
+    } else if (index == 2 && icon_target(i, target, sizeof target)) {
+        /* The Properties window is part of Files: `files --properties`. */
+        snprintf(command, sizeof command, "files --properties %s", target);
+        int err = program_launch(command);
+        if (err < 0) {
+            char text[160];
+            snprintf(text, sizeof text, "The Properties window couldn't be opened: %s.",
+                     error_name(err));
+            message_box("Properties", text, "info");
+        }
+    }
+}
+
+static void open_icon_menu(int i, int32_t x, int32_t y)
+{
+    char target[FILE_PATH_MAX];
+    menu_icon = i;
+    const struct menu_item items[] = {
+        { "Open", false, true },
+        { NULL, false, false },
+        { "Properties", !icon_target(i, target, sizeof target), false },
+    };
+    menu_open(x, y, false, items, 3, icon_menu_chosen, NULL);
+}
+
 bool desktop_icons_pointer(const struct input_event *e)
 {
     int hit = icon_at(e->x, e->y);
     set_icon_state(&icon_hover, hit);
+    /* Right button: down selects the icon, up shows its menu. */
+    if ((e->changed & BUTTON_RIGHT) && hit >= 0) {
+        if (e->buttons & BUTTON_RIGHT)
+            set_icon_state(&icon_selected, hit);
+        else
+            open_icon_menu(hit, e->x, e->y);
+        return true;
+    }
     bool left_down = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
     if (!left_down)
         return hit >= 0;

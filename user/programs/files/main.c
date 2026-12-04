@@ -627,10 +627,17 @@ static bool reopen_window(void)
  * Start `program` ("imgview", or a full path) with `argument` (or none).
  * `target` names what is opened, for messages.
  */
-static void launch(const char *program, const char *argument, const char *target)
+/* Run `program` [option] [argument] for `target` (a name, for messages).
+ * True if it was started. */
+static bool launch_with(const char *program, const char *option, const char *argument,
+                        const char *target)
 {
-    const char *argv[2] = { path_name(program), argument };
-    size_t argc = argument != NULL ? 2 : 1;
+    const char *argv[3] = { path_name(program), NULL, NULL };
+    size_t argc = 1;
+    if (option != NULL)
+        argv[argc++] = option;
+    if (argument != NULL)
+        argv[argc++] = argument;
     char message[DIALOG_TEXT_MAX];
 
     if (wm_standalone()) {
@@ -644,15 +651,15 @@ static void launch(const char *program, const char *argument, const char *target
         if (!reopen_window()) {
             quit_requested = true;
             screen_gone = true;
-            return;
+            return false;
         }
         if (pid < 0) {
             explain_spawn_error(program, target, (int)pid, message, sizeof message);
             dialog_message("Can't open", message);
-        } else {
-            report_child_end(path_name(program), target, code);
+            return false;
         }
-        return;
+        report_child_end(path_name(program), target, code);
+        return true;
     }
 
     if (child_count == MAX_CHILDREN)
@@ -660,13 +667,13 @@ static void launch(const char *program, const char *argument, const char *target
     if (child_count == MAX_CHILDREN) {
         dialog_message("Can't open", "Too many programs started from Files are still "
                        "running. Close some of them first.");
-        return;
+        return false;
     }
     int64_t pid = spawn(program, argv, argc);
     if (pid < 0) {
         explain_spawn_error(program, target, (int)pid, message, sizeof message);
         dialog_message("Can't open", message);
-        return;
+        return false;
     }
     struct child *c = &children[child_count++];
     c->pid = pid;
@@ -674,7 +681,27 @@ static void launch(const char *program, const char *argument, const char *target
     strlcpy(c->target, target, sizeof c->target);
     snprintf(message, sizeof message, "Opened %s with %s.", target, c->program);
     set_status(message, false);
+    return true;
 }
+
+static void launch(const char *program, const char *argument, const char *target)
+{
+    launch_with(program, NULL, argument, target);
+}
+
+/* The Properties window of `path` (a process of its own: Files keeps
+ * working meanwhile, and several can be open). */
+static void show_properties(const char *path)
+{
+    const char *name = path_is_root(path) ? "Computer" : path_name(path);
+    if (launch_with("files", "--properties", path, name) && !wm_standalone()) {
+        char message[FILE_NAME_MAX + 48];
+        snprintf(message, sizeof message, "Showing the properties of %s.", name);
+        set_status(message, false);
+    }
+}
+
+
 
 /* Does the file start like an ELF program? */
 static bool is_program_file(const char *path)
@@ -1267,6 +1294,7 @@ bool command_enabled(enum command c)
     case CMD_RENAME:     return ui.selected == 1 && !ui.read_only;
     case CMD_DELETE:     return ui.selected > 0 && !ui.read_only;
     case CMD_REFRESH:    return true;
+    case CMD_PROPERTIES: return ui.list.path[0] != '\0';
     case CMD_COUNT:      break;
     }
     return false;
@@ -1289,9 +1317,98 @@ bool command_run(enum command c)
     case CMD_RENAME:     rename_item(); break;
     case CMD_DELETE:     delete_selected(); break;
     case CMD_REFRESH:    reload(NULL, 0); set_status("Refreshed.", false); break;
+    case CMD_PROPERTIES: {
+        /* The selected item's (the focused one of several), else the
+         * folder's own. */
+        long i = primary_item();
+        char path[FILE_PATH_MAX];
+        if (i < 0)
+            strlcpy(path, ui.list.path, sizeof path);
+        else if (path_join(ui.list.path, item_name(&ui.list, &ui.list.items[i]), path) < 0)
+            break;
+        show_properties(path);
+        break;
+    }
     case CMD_COUNT:      return false;
     }
     return true;
+}
+
+/* ------------------------------------------------------ context menus -- */
+
+/* Menu actions: the commands, and two for the places pane. */
+enum { ACTION_PLACE_OPEN = CMD_COUNT, ACTION_PLACE_PROPERTIES };
+static char menu_place[FILE_PATH_MAX];     /* the place right-clicked */
+
+static void menu_action(int action)
+{
+    if (action == ACTION_PLACE_OPEN)
+        navigate(menu_place, true);
+    else if (action == ACTION_PLACE_PROPERTIES)
+        show_properties(menu_place);
+    else if (action >= 0 && action < CMD_COUNT && command_enabled((enum command)action))
+        command_run((enum command)action);
+}
+
+static struct menu_item command_item(enum command c, const char *shortcut, bool bold)
+{
+    struct menu_item it = { command_label(c), shortcut, (int)c, command_enabled(c), bold };
+    return it;
+}
+
+static const struct menu_item separator = { NULL, NULL, -1, false, false };
+
+/* The menu for the selected item(s), or - nothing selected - for the
+ * folder shown, at (x, y). */
+static void open_context_menu(int32_t x, int32_t y)
+{
+    struct menu_item items[12];
+    int n = 0;
+    if (ui.selected > 0) {
+        items[n++] = command_item(CMD_OPEN, "Enter", true);
+        items[n++] = separator;
+        items[n++] = command_item(CMD_CUT, "Ctrl+X", false);
+        items[n++] = command_item(CMD_COPY, "Ctrl+C", false);
+        items[n++] = separator;
+        items[n++] = command_item(CMD_DELETE, "Delete", false);
+        items[n++] = command_item(CMD_RENAME, "F2", false);
+    } else {
+        items[n++] = command_item(CMD_REFRESH, "F5", false);
+        items[n++] = separator;
+        items[n++] = command_item(CMD_PASTE, "Ctrl+V", false);
+        items[n++] = command_item(CMD_NEW_FOLDER, "Ctrl+Shift+N", false);
+    }
+    items[n++] = separator;
+    items[n++] = command_item(CMD_PROPERTIES, "Alt+Enter", false);
+    menu_show(x, y, items, n, menu_action);
+}
+
+static void open_place_menu(int place, int32_t x, int32_t y)
+{
+    if (place < 0 || place >= ui.place_count)
+        return;
+    strlcpy(menu_place, ui.places[place].path, sizeof menu_place);
+    const struct menu_item items[] = {
+        { "Open", NULL, ACTION_PLACE_OPEN, true, true },
+        separator,
+        { "Properties", NULL, ACTION_PLACE_PROPERTIES, true, false },
+    };
+    menu_show(x, y, items, 3, menu_action);
+}
+
+/* The Menu key / Shift+F10: the menu at the focused row (or the top of
+ * the list), as if it had been right-clicked there. */
+static void open_context_menu_at_focus(void)
+{
+    struct gfx_surface *s = wm_window_surface(ui.window);
+    struct layout l;
+    layout_compute(&l, s->width, s->height);
+    int32_t x = l.rows.x + 40, y = l.rows.y + 4;
+    if (ui.selected > 0 && ui.focus >= 0) {
+        list_ensure_visible(ui.focus);
+        y = l.rows.y + (int32_t)(ui.focus - ui.top) * ROW_H + ROW_H;
+    }
+    open_context_menu(x, y);
 }
 
 /* ---------------------------------------------------------- keyboard -- */
@@ -1401,6 +1518,8 @@ static void list_key(const struct input_event *e)
             go_up();
         else if (e->key == KEY_D)
             focus_address(true);
+        else if (e->key == KEY_ENTER || e->key == KEY_KP_ENTER)
+            command_run(CMD_PROPERTIES);
         else if (e->key == KEY_F4)
             quit_requested = true;
         return;
@@ -1417,6 +1536,13 @@ static void list_key(const struct input_event *e)
     case KEY_BACKSPACE: go_up(); return;
     case KEY_F5:        command_run(CMD_REFRESH); return;
     case KEY_F2:        command_run(CMD_RENAME); return;
+    case KEY_MENU:      open_context_menu_at_focus(); return;
+    case KEY_F10:
+        if (mods & MOD_SHIFT) {
+            open_context_menu_at_focus();
+            return;
+        }
+        break;
     case KEY_DELETE:    command_run(CMD_DELETE); return;
     case KEY_F4:        focus_address(true); return;
     case KEY_TAB:       focus_address(true); return;
@@ -1464,6 +1590,10 @@ static void on_key(const struct input_event *e)
         return;
     if (dialog_open()) {
         dialog_key(e);
+        return;
+    }
+    if (menu_is_open()) {
+        menu_key(e);
         return;
     }
     if (ui.address_focused)
@@ -1618,6 +1748,10 @@ static void on_pointer(const struct input_event *e)
         dialog_pointer(e);
         return;
     }
+    if (menu_is_open()) {
+        menu_pointer(e);
+        return;
+    }
     struct hit h = hit_test(e->x, e->y);
     if (h.kind != ui.hover.kind || h.index != ui.hover.index) {
         invalidate_hit(ui.hover);
@@ -1652,6 +1786,26 @@ static void on_pointer(const struct input_event *e)
             field_click(&ui.address, l.address, e->x, true);    /* drag-select */
             invalidate(DIRTY_NAV);
         }
+    }
+    /* Right button: down selects what is under it (like Windows: a
+     * right-click on an unselected item selects only that one), up
+     * opens the menu for it. */
+    bool right_down = (e->changed & BUTTON_RIGHT) && (e->buttons & BUTTON_RIGHT);
+    bool right_up = (e->changed & BUTTON_RIGHT) && !(e->buttons & BUTTON_RIGHT);
+    if (right_down && !(e->buttons & BUTTON_LEFT)) {
+        focus_address(false);
+        if (h.kind == HIT_ROW && !ui.list.items[h.index].selected)
+            select_only(h.index);
+        else if (h.kind == HIT_ROW)
+            set_focus(h.index);
+        else if (h.kind == HIT_LIST_EMPTY && !(e->modifiers & (MOD_CTRL | MOD_SHIFT)))
+            clear_selection();
+    } else if (right_up && !(e->buttons & BUTTON_LEFT)) {
+        if (h.kind == HIT_ROW || h.kind == HIT_LIST_EMPTY)
+            open_context_menu(e->x, e->y);
+        else if (h.kind == HIT_PLACE)
+            open_place_menu(h.index, e->x, e->y);
+        return;
     }
     if (e->wheel != 0 && (h.kind == HIT_ROW || h.kind == HIT_LIST_EMPTY ||
                           h.kind == HIT_HEADER || h.kind == HIT_SCROLL_THUMB ||
@@ -1790,6 +1944,7 @@ static int run(const char *start)
                 quit_requested = true;
                 break;
             case WM_EVENT_RESIZE:
+                menu_close();
                 list_scroll_to(ui.top);     /* clamp to the new height */
                 invalidate(DIRTY_ALL);
                 break;
@@ -1799,6 +1954,8 @@ static int run(const char *start)
                     invalidate(DIRTY_ALL);
                 break;
             case WM_EVENT_FOCUS:
+                if (!e.on)
+                    menu_close();           /* clicked elsewhere */
                 /* Coming back to the window: things may have changed
                  * meanwhile (a program saved a file, a folder was
                  * deleted). Cheap to check, so check. */
@@ -1836,8 +1993,20 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
         return files_selftest();
+    if (argc == 3 && strcmp(argv[1], "--properties") == 0) {
+        char cwd[FILE_PATH_MAX], target[FILE_PATH_MAX];
+        if (getcwd(cwd, sizeof cwd) < 0)
+            strlcpy(cwd, "/", sizeof cwd);
+        if (path_resolve(cwd, argv[2], target) < 0) {
+            printf("files: %s: not a valid path\n", argv[2]);
+            return 2;
+        }
+        return properties_main(target);
+    }
     if (argc > 2 || (argc == 2 && argv[1][0] == '-')) {
         printf("usage: files [FOLDER]        a file explorer (try: files /res)\n"
+               "       files --properties PATH  show (and change) what PATH is, its size,\n"
+               "                             dates and permissions\n"
                "       files --selftest      check the copy/move/delete code in /tmp\n");
         return 2;
     }

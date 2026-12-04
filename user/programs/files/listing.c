@@ -50,14 +50,14 @@ static bool is_text_extension(const char *ext)
     return false;
 }
 
-static enum item_kind kind_of(const char *folder, const struct file_entry *e)
+enum item_kind kind_for(const char *folder, const char *name, uint32_t type)
 {
-    if (e->type == FILE_TYPE_DIR)
+    if (type == FILE_TYPE_DIR)
         return KIND_FOLDER;
     /* Everything in /bin is a program the kernel can start by name. */
     if (strcmp(folder, "/bin") == 0)
         return KIND_PROGRAM;
-    const char *ext = name_extension(e->name);
+    const char *ext = name_extension(name);
     if ((ext[0] | 0x20) == 'b' && (ext[1] | 0x20) == 'm' && (ext[2] | 0x20) == 'p' &&
         ext[3] == '\0')
         return KIND_IMAGE;
@@ -120,7 +120,7 @@ int listing_load(struct listing *out, const char *path)
         it->name_length = (uint16_t)n;
         memcpy(out->names + out->names_used, entry.name, n + 1);
         out->names_used += n + 1;
-        it->kind = (uint8_t)kind_of(path, &entry);
+        it->kind = (uint8_t)kind_for(path, entry.name, entry.type);
         it->attributes = entry.attributes;
         it->modified = entry.modified;
         if (it->kind == KIND_FOLDER) {
@@ -234,8 +234,13 @@ void listing_sort(struct listing *l, enum sort_key key, bool descending)
 
 void item_type_text(const struct listing *l, const struct item *it, char *out, size_t size)
 {
-    const char *ext = name_extension(item_name(l, it));
-    switch ((enum item_kind)it->kind) {
+    type_text_for((enum item_kind)it->kind, item_name(l, it), out, size);
+}
+
+void type_text_for(enum item_kind kind, const char *name, char *out, size_t size)
+{
+    const char *ext = name_extension(name);
+    switch (kind) {
     case KIND_FOLDER:  strlcpy(out, "File folder", size); return;
     case KIND_PROGRAM: strlcpy(out, "Application", size); return;
     case KIND_IMAGE:   strlcpy(out, "BMP image", size); return;

@@ -3,6 +3,8 @@
  *
  *   files              open the root folder ("/")
  *   files PATH         open PATH (a folder; for a file, its folder)
+ *   files --properties PATH
+ *                      the Properties window of PATH (properties.c)
  *   files --selftest   check the non-drawing core in /tmp, print what
  *                      failed, exit 0 when everything passed
  *
@@ -14,7 +16,10 @@
  * status bar. Double-click or Enter opens: a folder is entered, a
  * picture goes to the Image Viewer, a program is run, anything else goes
  * to Notepad. Files and folders can be created, renamed, deleted, copied
- * and moved (Ctrl+C / Ctrl+X / Ctrl+V).
+ * and moved (Ctrl+C / Ctrl+X / Ctrl+V). A right-click (or the Menu key,
+ * or Shift+F10) shows what can be done with the item, the folder or the
+ * volume; Properties (Alt+Enter) shows its size, dates and permissions,
+ * and lets its owner change them.
  *
  * THE FILES, from the bottom up
  *   path.c       paths as text: join, parent, normalise, valid names.
@@ -30,6 +35,9 @@
  *   widgets.c    small drawing pieces: icons, buttons, the text field.
  *   dialog.c     the modal boxes drawn inside our own window: messages,
  *                "are you sure?", "type a name".
+ *   menu.c       the right-click menu, also drawn inside the window.
+ *   properties.c the Properties window (`files --properties PATH`): a
+ *                separate process with its own window.
  *   view.c       the layout of the window and how every part is drawn.
  *   main.c       start-up, the event loop, the keyboard and the mouse,
  *                and the commands (open, rename, paste...).
@@ -173,6 +181,11 @@ void listing_sort(struct listing *l, enum sort_key key, bool descending);
  * "Text document", "ZIP file", "File". */
 void item_type_text(const struct listing *l, const struct item *it, char *out, size_t size);
 
+/* The kind of `name` in `folder` (FILE_TYPE_* `type`), and the "Type"
+ * text for a name of that kind - what item_type_text uses. */
+enum item_kind kind_for(const char *folder, const char *name, uint32_t type);
+void type_text_for(enum item_kind kind, const char *name, char *out, size_t size);
+
 /* "0 bytes", "1 KB", "12 KB", "1.4 MB", "3.2 GB" (Explorer style: KB are
  * rounded UP, so a 1-byte file shows 1 KB, never "0 KB"). */
 void format_size(uint64_t bytes, char *out, size_t size);
@@ -265,6 +278,12 @@ const char *paste_problem(const char *source, const char *dir, bool cut, char *b
 int  free_destination(const char *dir, const char *name, bool is_folder, bool same_folder,
                       char *out);
 
+/* ========================================================== properties.c */
+
+/* `files --properties PATH`: the Properties window (its own window and
+ * event loop; returns the exit code). */
+int  properties_main(const char *path);
+
 /* ============================================================ selftest.c */
 
 int  files_selftest(void);
@@ -286,6 +305,10 @@ void ui_init(void);
  * if the file is missing. Never NULL. */
 const struct gfx_surface *icon(enum icon_id id);
 enum icon_id icon_for_kind(enum item_kind kind);
+/* Shrink a picture into a smaller surface, averaging (good for icons). */
+void icon_shrink(struct gfx_surface *dst, const struct gfx_surface *src);
+/* The picture behind an icon ("/res/folder.bmp"). */
+const char *icon_file(enum icon_id id);
 
 /* Windows 7 look. */
 #define COLOR_TEXT        gfx_rgb(0x1E, 0x1E, 0x1E)
@@ -353,6 +376,30 @@ void dialog_draw(struct gfx_surface *s);
  * under the field; the box stays open. */
 void dialog_set_error(const char *text);
 
+/* ================================================================= menu.c */
+
+/*
+ * The right-click menu, drawn inside the window over everything. Items
+ * are copied (labels must be string constants). `chosen` gets the item's
+ * `action` after the menu has closed. While it is open it takes all
+ * input: give it every key and pointer event.
+ */
+struct menu_item {
+    const char *label;          /* NULL: a separator line            */
+    const char *shortcut;       /* "Ctrl+C", shown on the right; NULL */
+    int         action;
+    bool        enabled;
+    bool        bold;           /* the default action (double-click) */
+};
+typedef void (*menu_chosen)(int action);
+void menu_show(int32_t x, int32_t y, const struct menu_item *items, int count,
+               menu_chosen chosen);
+bool menu_is_open(void);
+void menu_close(void);
+void menu_key(const struct input_event *e);
+void menu_pointer(const struct input_event *e);
+void menu_draw(struct gfx_surface *s);
+
 /* ================================================================= view.c */
 
 #define NAV_H        40     /* Back / Forward / Up / address bar       */
@@ -366,7 +413,7 @@ void dialog_set_error(const char *text);
 
 enum command {
     CMD_OPEN, CMD_NEW_FOLDER, CMD_CUT, CMD_COPY, CMD_PASTE, CMD_RENAME, CMD_DELETE,
-    CMD_REFRESH, CMD_COUNT
+    CMD_REFRESH, CMD_PROPERTIES, CMD_COUNT
 };
 
 /* Things on screen the pointer can be over (hover / press). */
