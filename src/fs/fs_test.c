@@ -549,6 +549,20 @@ KTEST(an_ejected_drive_stays_unmounted_until_mounted_again)
     KCHECK_EQ(vfs_stat(file, &info), 0);
 
     KCHECK_EQ(storage_unmount(where), 0);
+
+    /* An ordinary user (who may not write to /) ejects and mounts their
+     * USB drive: the kernel makes and removes the /diskN folder itself,
+     * as root, and nothing is left behind. */
+    struct cred old = cred_set_current(CRED_USER);
+    KCHECK_EQ(storage_mount_named("usbkt", true, where), 0);
+    struct file_info at;
+    KCHECK_EQ(vfs_stat(where, &at), 0);
+    KCHECK_EQ(at.uid, UID_ROOT);
+    KCHECK_EQ(storage_eject(where, true), 0);
+    KCHECK_EQ(vfs_stat(where, &at), -ENOENT);
+    KCHECK_EQ(cred_current().uid, UID_USER);           /* rights given back */
+    cred_set_current(old);
+
     KCHECK_EQ(block_unregister(disk), 0);
     ramdisk_destroy(disk);
 }

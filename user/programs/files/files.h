@@ -29,8 +29,10 @@
  * The sidebar lists places, not a tree: your home, Recent (files opened
  * lately here and in Notepad), Starred (what you starred), the Trash,
  * your starred folders, and then the drives under friendly names ("Local
- * disk", "DATA (USB drive)") with a slim bar of how full each is.
- * "Drives" itself opens the Computer page: a card per volume.
+ * disk", "DATA (USB drive)") with a slim bar of how full each is. A USB
+ * drive has an eject button (its menu says Eject; root may also Unmount
+ * other disks); an ejected drive stays listed, greyed, and a click mounts
+ * it again. "Drives" itself opens the Computer page: a card per volume.
  *
  * The folder shows as a list (sortable columns) or as icons. The path is
  * a row of buttons, one per folder ("breadcrumbs"); clicking beside them
@@ -56,7 +58,8 @@
  *                report, so the user is told exactly what was and wasn't
  *                done - nothing fails silently.
  *   trash.c      the Trash: move there, restore, empty (~/.Trash).
- *   volumes.c    the drives: finding them, their friendly names.
+ *   volumes.c    the drives: finding them, their friendly names, which
+ *                may be ejected or unmounted.
  *   selftest.c   `files --selftest`: exercises the five above in /tmp.
  *   widgets.c    the look: palette, fonts, icons and line-art glyphs,
  *                buttons, usage bars, the text field.
@@ -369,10 +372,19 @@ enum volume_kind {
 };
 
 struct volume {
-    char             path[FILE_PATH_MAX];   /* where to open it           */
+    char             path[FILE_PATH_MAX];   /* where to open it; "" when  */
+                                            /* offline                    */
     char             name[64];              /* "DATA (USB drive)"         */
     enum volume_kind kind;
-    struct fs_info   fs;
+    struct fs_info   fs;                    /* all 0 when offline         */
+    /* A drive with a file system that is NOT mounted (ejected, or never
+     * mounted): known only from volume_list(), shown greyed, and mounted
+     * again with volume_mount(device). */
+    bool             offline;
+    bool             ejected;               /* VOLUME_EJECTED             */
+    char             device[16];            /* "usb0p1" (offline only)    */
+    char             fs_kind[16];           /* "FAT32"  (offline only)    */
+    uint64_t         bytes;                 /* the device's size (offline)*/
 };
 #define MAX_VOLUMES 12
 
@@ -400,6 +412,34 @@ int  volumes_add(struct volume *list, int count, int max, const char *path,
 void volumes_finish(struct volume *list, int count);
 /* Which of `list` holds `path` (-1: none). */
 int  volume_holding(const struct volume *list, int count, const char *path);
+
+/* The drives volume_list() knows that are not mounted: appended to
+ * `list` (after volumes_finish), each once. A device already in the list
+ * (a mounted volume's fs.device) is left out, so nothing shows twice.
+ * Named from the disk's model, else its device ("SanDisk Cruzer (USB
+ * drive)", "usb0p1 (USB drive)"); a name already taken gets the device
+ * added. Returns the new count. Pure: the self-test feeds it made-up
+ * devices. */
+int  volumes_add_offline(struct volume *list, int count, int max,
+                         const struct volume_device *devices, int device_count);
+void offline_volume_name(const struct volume_device *d, char *out, size_t size);
+/* An offline drive that is in `before` (the previous scan) keeps the
+ * name it had there if that one was better: from the volume's label
+ * while it was mounted ("DATA (USB drive)"), or kept from earlier. */
+void volumes_keep_names(struct volume *list, int count, const struct volume *before,
+                        int before_count);
+
+/* What may be done to take a volume away: eject it (a USB drive - its
+ * owner may, as well as root), unmount it (another disk: root only), or
+ * nothing (memory, the boot files, a bind folder such as /home, an
+ * offline drive). Mirrors the kernel's rules (abi/volume.h), so the menu
+ * never offers what would only fail with -EPERM. */
+enum drive_action { DRIVE_KEEP, DRIVE_EJECT, DRIVE_UNMOUNT };
+enum drive_action drive_action_for(const struct volume *v, bool root);
+/* The message for a failed eject / unmount (`unmount`: say "unmount")
+ * or mount of the drive called `name`. */
+void eject_problem_text(int err, const char *name, bool unmount, char *out, size_t size);
+void mount_problem_text(int err, const char *name, char *out, size_t size);
 
 /* ========================================================== properties.c */
 
@@ -472,6 +512,7 @@ enum glyph {
     GLYPH_FOLDER, GLYPH_COMPUTER, GLYPH_MEMORY, GLYPH_DISK, GLYPH_USB, GLYPH_SYSTEM,
     GLYPH_SEARCH, GLYPH_LIST, GLYPH_GRID, GLYPH_MENU, GLYPH_BACK, GLYPH_FORWARD, GLYPH_UP,
     GLYPH_CLOSE, GLYPH_CHEVRON, GLYPH_CHECK, GLYPH_LOCK, GLYPH_SORT_UP, GLYPH_SORT_DOWN,
+    GLYPH_EJECT,
 };
 void draw_glyph(struct gfx_surface *s, enum glyph g, float cx, float cy, float size,
                 uint32_t color);
@@ -619,6 +660,7 @@ enum hit_kind {
     HIT_SEARCH_CLEAR, HIT_VIEW_LIST, HIT_VIEW_ICONS, HIT_MENU_BUTTON, HIT_CLOSE,
     HIT_PLACE, HIT_HEADER, HIT_ROW, HIT_LIST_EMPTY, HIT_SCROLL_THUMB, HIT_SCROLL_TRACK,
     HIT_CARD,
+    HIT_EJECT,              /* a drive's eject button (index: the place)  */
 };
 struct hit {
     enum hit_kind kind;
@@ -689,6 +731,8 @@ struct explorer {
     /* The volume shown (refreshed with the listing). */
     int               volume;           /* index in volumes, -1: none      */
     bool              read_only;        /* the folder can't be changed     */
+    bool              is_root;          /* running as root: may unmount    */
+                                        /* fixed disks too                 */
 };
 extern struct explorer ui;
 

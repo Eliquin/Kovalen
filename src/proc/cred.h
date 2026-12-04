@@ -53,6 +53,13 @@ struct cred cred_current(void);
 struct cred cred_set_current(struct cred c);
 /* May this thread use cred_set_current() - is it a kernel thread? */
 bool        cred_can_switch(void);
+/* For the kernel's OWN bookkeeping done inside a system call - making or
+ * removing the folder a disk is mounted on - act as root, whatever thread
+ * this is, and cred_end_system_work() puts the caller's back. Never
+ * around anything a program chose (a path it named, its data): the
+ * permission decision must already have been made. */
+struct cred cred_begin_system_work(void);
+void        cred_end_system_work(struct cred saved);
 
 /* What may be done (combine with |). */
 #define ACCESS_READ   4u

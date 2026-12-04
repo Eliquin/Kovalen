@@ -224,6 +224,145 @@ void volumes_finish(struct volume *list, int count)
             }
 }
 
+/* "SanDisk Cruzer " -> "SanDisk Cruzer": disk models are padded. */
+static void clean_model(const char *model, size_t model_size, char *out, size_t size)
+{
+    char raw[64];
+    size_t n = model_size < sizeof raw ? model_size : sizeof raw - 1;
+    memcpy(raw, model, n);
+    raw[n] = '\0';
+    clean_label(raw, out, size);
+}
+
+/* The kind of an offline drive: from its flags and device name, the way
+ * volume_kind_of() reads a mounted one's. */
+static enum volume_kind device_kind(const struct volume_device *d)
+{
+    if (d->flags & VOLUME_REMOVABLE)
+        return VOLUME_USB;
+    struct fs_info fs;
+    memset(&fs, 0, sizeof fs);
+    strlcpy(fs.type, "disk", sizeof fs.type);   /* not ramfs / bootfs */
+    size_t n = sizeof d->name < sizeof fs.device ? sizeof d->name : sizeof fs.device - 1;
+    memcpy(fs.device, d->name, n);
+    fs.device[sizeof fs.device - 1] = '\0';
+    return volume_kind_of(&fs);
+}
+
+void offline_volume_name(const struct volume_device *d, char *out, size_t size)
+{
+    enum volume_kind kind = device_kind(d);
+    const char *what = kind == VOLUME_MEMORY ? "Memory disk" : volume_kind_text(kind);
+    char model[64], device[sizeof d->name + 1];
+    clean_model(d->model, sizeof d->model, model, sizeof model);
+    memcpy(device, d->name, sizeof d->name);
+    device[sizeof d->name] = '\0';
+    snprintf(out, size, "%s (%s)", model[0] != '\0' ? model : device, what);
+}
+
+int volumes_add_offline(struct volume *list, int count, int max,
+                        const struct volume_device *devices, int device_count)
+{
+    for (int k = 0; k < device_count && count < max; k++) {
+        const struct volume_device *d = &devices[k];
+        char device[sizeof d->name + 1];
+        memcpy(device, d->name, sizeof d->name);
+        device[sizeof d->name] = '\0';
+        /* Mounted ones are already listed (found through their folder);
+         * the kernel may also be a moment ahead of statfs. */
+        if ((d->flags & VOLUME_MOUNTED) || device[0] == '\0')
+            continue;
+        bool listed = false;
+        for (int i = 0; i < count && !listed; i++)
+            listed = strcmp(list[i].offline ? list[i].device : list[i].fs.device, device) == 0;
+        if (listed)
+            continue;
+        struct volume *v = &list[count];
+        memset(v, 0, sizeof *v);
+        v->offline = true;
+        v->ejected = (d->flags & VOLUME_EJECTED) != 0;
+        v->kind = device_kind(d);
+        v->bytes = d->bytes;
+        strlcpy(v->device, device, sizeof v->device);
+        memcpy(v->fs_kind, d->kind, sizeof v->fs_kind);
+        v->fs_kind[sizeof v->fs_kind - 1] = '\0';
+        offline_volume_name(d, v->name, sizeof v->name);
+        /* Two sticks of the same model: tell them apart by device. */
+        for (int i = 0; i < count; i++)
+            if (strcmp(list[i].name, v->name) == 0) {
+                char longer[sizeof v->name];
+                snprintf(longer, sizeof longer, "%s (%s)", v->name, v->device);
+                strlcpy(v->name, longer, sizeof v->name);
+                break;
+            }
+        count++;
+    }
+    return count;
+}
+
+void volumes_keep_names(struct volume *list, int count, const struct volume *before,
+                        int before_count)
+{
+    for (int i = 0; i < count; i++) {
+        if (!list[i].offline)
+            continue;
+        for (int k = 0; k < before_count; k++) {
+            const struct volume *b = &before[k];
+            if (strcmp(b->offline ? b->device : b->fs.device, list[i].device) != 0)
+                continue;
+            /* A label says more than a model ("DATA" vs "QEMU HARDDISK");
+             * a plain "USB drive" says less. */
+            char label[sizeof b->fs.label + 1];
+            char raw[sizeof b->fs.label + 1];
+            memcpy(raw, b->fs.label, sizeof b->fs.label);
+            raw[sizeof b->fs.label] = '\0';
+            clean_label(raw, label, sizeof label);
+            if (b->offline || label[0] != '\0')
+                strlcpy(list[i].name, b->name, sizeof list[i].name);
+            break;
+        }
+    }
+}
+
+enum drive_action drive_action_for(const struct volume *v, bool root)
+{
+    if (v->offline || v->kind == VOLUME_MEMORY || v->kind == VOLUME_SYSTEM)
+        return DRIVE_KEEP;
+    /* Only a disk's own mount point can be unmounted: not /home (a bind
+     * folder of the system disk), not a volume with no disk under it. */
+    if (v->fs.device[0] == '\0' || !path_is_top_level(v->path) || is_bind_folder(v->path))
+        return DRIVE_KEEP;
+    if (v->kind == VOLUME_USB)
+        return DRIVE_EJECT;
+    return root ? DRIVE_UNMOUNT : DRIVE_KEEP;
+}
+
+void eject_problem_text(int err, const char *name, bool unmount, char *out, size_t size)
+{
+    if (err == -EBUSY)
+        snprintf(out, size, "%s is in use. Close the files and programs using it, then try "
+                 "again.", name);
+    else if (err == -EPERM)
+        strlcpy(out, "Only root can unmount this drive.", size);
+    else if (err == -EINVAL || err == -ENOENT)
+        snprintf(out, size, "%s isn't mounted any more.", name);
+    else
+        snprintf(out, size, "%s couldn't be %s: %s.", name, unmount ? "unmounted" : "ejected",
+                 error_name(err));
+}
+
+void mount_problem_text(int err, const char *name, char *out, size_t size)
+{
+    if (err == -EPERM)
+        strlcpy(out, "Only root can mount this drive.", size);
+    else if (err == -ENODEV || err == -ENOENT)
+        snprintf(out, size, "%s isn't plugged in any more.", name);
+    else if (err == -EBUSY)
+        snprintf(out, size, "%s is already mounted, or in use.", name);
+    else
+        snprintf(out, size, "%s couldn't be mounted: %s.", name, error_name(err));
+}
+
 int volumes_scan(struct volume *list, int max)
 {
     int count = 0;
@@ -245,6 +384,13 @@ int volumes_scan(struct volume *list, int max)
         handle_close(dir);
     }
     volumes_finish(list, count);
+    /* Then the drives that are not mounted: ejected sticks and the like. */
+    struct volume_device devices[MAX_VOLUMES];
+    long n = volume_list(devices, MAX_VOLUMES);
+    if (n > MAX_VOLUMES)
+        n = MAX_VOLUMES;
+    if (n > 0)
+        count = volumes_add_offline(list, count, max, devices, (int)n);
     return count;
 }
 
@@ -257,7 +403,7 @@ int volume_holding(const struct volume *list, int count, const char *path)
     fs.label[sizeof fs.label - 1] = '\0';
     fs.device[sizeof fs.device - 1] = '\0';
     for (int i = 0; i < count; i++)
-        if (volume_same(&list[i].fs, &fs))
+        if (!list[i].offline && volume_same(&list[i].fs, &fs))
             return i;
     return -1;
 }

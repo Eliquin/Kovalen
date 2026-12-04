@@ -111,6 +111,8 @@ static void make_crumbs(void)
         int best = -1;
         size_t best_length = 0;
         for (int i = 0; i < ui.volume_count; i++) {
+            if (ui.volumes[i].offline)
+                continue;                       /* no folder: path "" */
             size_t n = strlen(ui.volumes[i].path);
             if (path_is_within(path, ui.volumes[i].path) && (best < 0 || n > best_length)) {
                 best = i;
@@ -378,6 +380,22 @@ static struct gfx_rect place_rect(const struct layout *l, int i)
     return gfx_rect_make(l->sidebar.x + 8, l->place_y[i], l->sidebar.w - 16, l->place_h[i]);
 }
 
+/* Does sidebar place `i` get an eject button? Only USB drives do (like
+ * GNOME Files and Pear OS): a fixed disk is unmounted from its menu. */
+static bool has_eject_button(int i)
+{
+    const struct place *p = &ui.places[i];
+    return p->kind == PLACE_DRIVE && p->volume >= 0 && p->volume < ui.volume_count &&
+           drive_action_for(&ui.volumes[p->volume], ui.is_root) == DRIVE_EJECT;
+}
+
+/* The eject button: a small round button at the right end of the row. */
+static struct gfx_rect eject_rect(const struct layout *l, int i)
+{
+    struct gfx_rect row = place_rect(l, i);
+    return gfx_rect_make(row.x + row.w - 30, row.y + (row.h - 26) / 2, 26, 26);
+}
+
 struct hit hit_test(int32_t x, int32_t y)
 {
     struct layout l;
@@ -391,7 +409,8 @@ struct hit hit_test(int32_t x, int32_t y)
                 r.h -= 12;
             }
             if (gfx_rect_contains(r, x, y)) {
-                h.kind = HIT_PLACE;
+                h.kind = has_eject_button(i) && gfx_rect_contains(eject_rect(&l, i), x, y)
+                         ? HIT_EJECT : HIT_PLACE;
                 h.index = i;
             }
         }
@@ -658,7 +677,7 @@ static void draw_sidebar(struct gfx_surface *s, const struct layout *l)
         }
         if (i == here)
             gfx_fill_round_rect(s, row, 7, COLOR_PILL);
-        else if (hovering(HIT_PLACE, i))
+        else if (hovering(HIT_PLACE, i) || hovering(HIT_EJECT, i))
             gfx_fill_round_rect(s, row, 7, pressing(HIT_PLACE, i) ? COLOR_PRESSED
                                                                   : COLOR_HOVER);
         enum glyph g = GLYPH_FOLDER;
@@ -680,8 +699,24 @@ static void draw_sidebar(struct gfx_surface *s, const struct layout *l)
                               p->label, tw, i == here ? COLOR_TEXT : gfx_rgb(0xE6, 0xE6, 0xE6));
             continue;
         }
-        /* A drive: its name, and under it a slim bar of how full it is. */
+        /* A drive: its name, and under it a slim bar of how full it is -
+         * or, for one that is not mounted, greyed, and says so. */
         const struct volume *v = &ui.volumes[p->volume];
+        if (v->offline) {
+            draw_glyph(s, g, (float)row.x + 19.0f, (float)row.y + 17.0f, 18.0f, COLOR_DISABLED);
+            gfx_draw_text_fit(s, fonts.normal, tx, row.y + 6, p->label, tw, COLOR_FAINT_TEXT);
+            gfx_draw_text_fit(s, fonts.small, tx, row.y + 24,
+                              v->ejected ? "Ejected" : "Not mounted", tw, COLOR_DISABLED);
+            continue;
+        }
+        if (has_eject_button(i)) {
+            struct gfx_rect b = eject_rect(l, i);
+            bool hot = hovering(HIT_EJECT, i);
+            draw_flat_button(s, b, b.h / 2, hot, pressing(HIT_EJECT, i));
+            draw_glyph(s, GLYPH_EJECT, (float)b.x + (float)b.w / 2.0f,
+                       (float)b.y + (float)b.h / 2.0f, 14.0f, hot ? COLOR_TEXT : COLOR_GREY_TEXT);
+            tw = b.x - tx - 2;
+        }
         draw_glyph(s, g, (float)row.x + 19.0f, (float)row.y + 17.0f, 18.0f, ink);
         gfx_draw_text_fit(s, fonts.normal, tx, row.y + 8, p->label, tw,
                           i == here ? COLOR_TEXT : gfx_rgb(0xE6, 0xE6, 0xE6));
@@ -691,16 +726,37 @@ static void draw_sidebar(struct gfx_surface *s, const struct layout *l)
     s->clip = saved;
 }
 
-/* "12.3 GB free of 32 GB" beside the drive under the pointer. */
+/* An offline drive's second line: "usb0p1  ·  FAT32  ·  7.5 GB". */
+static void offline_detail(const struct volume *v, char *out, size_t size)
+{
+    char bytes[32] = "";
+    if (v->bytes > 0)
+        format_bytes_short(v->bytes, bytes, sizeof bytes);
+    snprintf(out, size, "%s  \xC2\xB7  %s%s%s", v->device, v->fs_kind,
+             bytes[0] != '\0' ? "  \xC2\xB7  " : "", bytes);
+}
+
+/* "12.3 GB free of 32 GB" beside the drive under the pointer; "Eject"
+ * over the eject button; how to mount a drive that is not mounted. */
 static void draw_drive_tooltip(struct gfx_surface *s, const struct layout *l)
 {
-    if (ui.hover.kind != HIT_PLACE || ui.hover.index >= ui.place_count ||
+    if ((ui.hover.kind != HIT_PLACE && ui.hover.kind != HIT_EJECT) ||
+        ui.hover.index >= ui.place_count ||
         ui.places[ui.hover.index].kind != PLACE_DRIVE || menu_is_open() || dialog_open())
         return;
     const struct volume *v = &ui.volumes[ui.places[ui.hover.index].volume];
     char line1[96], line2[96];
-    volume_usage_text(&v->fs, line1, sizeof line1);
-    snprintf(line2, sizeof line2, "%s  \xC2\xB7  %s", v->path, v->fs.type);
+    if (ui.hover.kind == HIT_EJECT) {
+        strlcpy(line1, "Eject", sizeof line1);
+        snprintf(line2, sizeof line2, "Safely remove %s", v->name);
+    } else if (v->offline) {
+        snprintf(line1, sizeof line1, "%s - click to mount", v->ejected ? "Ejected"
+                                                                        : "Not mounted");
+        offline_detail(v, line2, sizeof line2);
+    } else {
+        volume_usage_text(&v->fs, line1, sizeof line1);
+        snprintf(line2, sizeof line2, "%s  \xC2\xB7  %s", v->path, v->fs.type);
+    }
     int32_t w = gfx_text_width(fonts.bold, line1);
     int32_t w2 = gfx_text_width(fonts.small, line2);
     w = (w > w2 ? w : w2) + 24;
@@ -953,8 +1009,22 @@ static void draw_computer(struct gfx_surface *s, const struct layout *l)
                             focused ? COLOR_ACCENT : COLOR_CARD_BORDER);
         float gx = (float)r.x + 34.0f, gy = (float)r.y + 34.0f;
         gfx_fill_circle(s, gx, gy, 21.0f, gfx_rgba(0xFF, 0xFF, 0xFF, 0x12));
-        draw_glyph(s, volume_glyph(v->kind), gx, gy, 26.0f, COLOR_TEXT);
+        draw_glyph(s, volume_glyph(v->kind), gx, gy, 26.0f,
+                   v->offline ? COLOR_DISABLED : COLOR_TEXT);
         int32_t tx = r.x + 66, tw = r.w - 66 - 16;
+        if (v->offline) {
+            /* Not mounted: greyed, no bar; Enter / double-click mounts it. */
+            gfx_draw_text_fit(s, fonts.bold, tx, r.y + 16, v->name, tw, COLOR_FAINT_TEXT);
+            char detail[128];
+            offline_detail(v, detail, sizeof detail);
+            gfx_draw_text_fit(s, fonts.small, tx, r.y + 18 + fonts.bold->line_height, detail,
+                              tw, COLOR_DISABLED);
+            gfx_draw_text_fit(s, fonts.small, tx, r.y + 68,
+                              v->ejected ? "Ejected - open to mount it again"
+                                         : "Not mounted - open to mount it",
+                              tw, COLOR_GREY_TEXT);
+            continue;
+        }
         gfx_draw_text_fit(s, fonts.bold, tx, r.y + 16, v->name, tw, COLOR_TEXT);
         char detail[128];
         snprintf(detail, sizeof detail, "%s  \xC2\xB7  %s  \xC2\xB7  %s",

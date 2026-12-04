@@ -394,6 +394,17 @@ void draw_glyph(struct gfx_surface *s, enum glyph g, float cx, float cy, float s
         LINE(4, 10.5, 8, 14.5);
         LINE(8, 14.5, 16, 5.5);
         break;
+    case GLYPH_EJECT: {                 /* a triangle over a bar, filled */
+        float xs[3] = { PX(10), PX(16), PX(4) }, ys[3] = { PY(3.5), PY(11), PY(11) };
+        fill_polygon(s, xs, ys, 3, color);
+        for (int i = 0; i < 3; i++)     /* smooth edges over the filled body */
+            gfx_draw_line_smooth(s, xs[i], ys[i], xs[(i + 1) % 3], ys[(i + 1) % 3], 1.0f,
+                                 color);
+        gfx_fill_round_rect(s, gfx_rect_make((int32_t)(PX(4) + 0.5f), (int32_t)(PY(13.5) + 0.5f),
+                                             (int32_t)(U(12) + 0.5f), (int32_t)(U(2.6) + 0.5f)),
+                            1, color);
+        break;
+    }
     }
 }
 

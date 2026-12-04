@@ -280,8 +280,13 @@ monolithic - see the kernel-types discussion in the project history.)
       a Computer page of drive cards, breadcrumbs, search, icon view, a
       per-user Trash (`~/.Trash`, restore, empty, Shift+Delete), Recent
       (with Notepad's recent files), Starred
-- [ ] Files: eject a USB drive (needs an unmount system call), a network
-      place (needs networking), thumbnails in the icon view
+- [x] Files: eject a USB drive (SYS_VOLUME): an eject button on USB
+      drives in the sidebar, Eject / Unmount (root: other disks too) in
+      the drives' menus, a "Safe to remove" toast, views on the drive go
+      Home (in every Files window); ejected drives stay listed, greyed,
+      and mount again with a click
+- [ ] Files: a network place (needs networking), thumbnails in the icon
+      view
 - [x] Text editor (`notepad`): undo/redo, selection, safe save, line endings
       and UTF-8 kept as they were
 - [x] Calculator (`calc`): memory, history, exact decimals

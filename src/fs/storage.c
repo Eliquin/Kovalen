@@ -16,6 +16,7 @@
 #include "mm/kheap.h"
 #include "sync/mutex.h"
 #include "abi/volume.h"
+#include "proc/cred.h"
 
 #define MAX_DEVICES 64
 
@@ -115,7 +116,14 @@ static int mount_locked(struct block_device *dev, const char *path, char *path_o
     bool made = false;
     struct file_info info;
     if (vfs_stat(chosen, &info) == -ENOENT) {
+        /* A mount point the kernel chose (/diskN) is the kernel's, made as
+         * root: a person allowed to mount their USB drive (SYS_VOLUME)
+         * needn't be able to write to /, and the folder shouldn't be
+         * theirs. A path someone named is made with their own rights. */
+        struct cred saved = path == NULL ? cred_begin_system_work() : cred_current();
         err = vfs_mkdir(chosen);
+        if (path == NULL)
+            cred_end_system_work(saved);
         made = err == 0;
     }
     if (err == 0)
@@ -126,8 +134,12 @@ static int mount_locked(struct block_device *dev, const char *path, char *path_o
         fs->ops->unmount(fs);
         mutex_unlock(&fs->lock);
         kfree(fs);
-        if (made)
+        if (made) {
+            struct cred saved = path == NULL ? cred_begin_system_work() : cred_current();
             vfs_rmdir(chosen);
+            if (path == NULL)
+                cred_end_system_work(saved);
+        }
         return err;
     }
     if (path_out != NULL)
@@ -153,8 +165,11 @@ static int unmount_locked(const char *path)
             return err;
     }
     err = vfs_unmount(normal);
-    if (err == 0 && made_by_us(normal))
+    if (err == 0 && made_by_us(normal)) {
+        struct cred saved = cred_begin_system_work();
         vfs_rmdir(normal);                  /* just the empty mount point */
+        cred_end_system_work(saved);
+    }
     if (err < 0 && fs != NULL)
         homes_attach();                     /* still mounted: /home goes back */
     return err;

@@ -4,7 +4,7 @@
  * The kernel's test suite runs this (src/proc/files_test.c) and expects
  * exit code 0. It needs no screen: it exercises the parts that never
  * draw - paths, listing and sorting, copying, moving and deleting trees,
- * and the refusals - on real filesystems:
+ * the refusals, and which drives may be ejected - on real filesystems:
  *
  *   /tmp/files-selftest-PID/          everything happens in here
  *       src/  a.txt b.bmp file1.txt file2.txt File10.txt
@@ -562,6 +562,164 @@ static void test_volumes(void)
     CHECK(volume_holding(list, n, "/tmp") >= 0, "a volume holds /tmp");
 }
 
+/* ------------------------------------- drives: eject, unmount, mount -- */
+
+static struct volume_device fake_device(const char *name, const char *model, const char *path,
+                                        uint32_t flags)
+{
+    struct volume_device d;
+    memset(&d, 0, sizeof d);
+    strlcpy(d.name, name, sizeof d.name);
+    strlcpy(d.model, model, sizeof d.model);
+    strlcpy(d.kind, "FAT32", sizeof d.kind);
+    strlcpy(d.path, path, sizeof d.path);
+    d.flags = flags;
+    d.bytes = 8ull << 30;
+    return d;
+}
+
+/* Where the offline drive `device` is in `list` (0 if it isn't: the
+ * check then fails on the name). */
+static int offline_index(const struct volume *list, int n, const char *device)
+{
+    for (int i = 0; i < n; i++)
+        if (list[i].offline && strcmp(list[i].device, device) == 0)
+            return i;
+    return 0;
+}
+
+/* What the menus offer (Eject, Unmount or nothing) for each kind of
+ * volume and person, and the drives volume_list() adds that are not
+ * mounted: named from the model, each once, none twice. */
+static void test_drives(void)
+{
+    struct volume list[MAX_VOLUMES];
+    int n = 0;
+    struct fs_info ram = fake_fs("ramfs", "", "", 64u << 20, 32u << 20);
+    struct fs_info sata = fake_fs("fat32", "", "sata0p1", 1ull << 30, 1ull << 29);
+    struct fs_info usb = fake_fs("fat32", "DATA", "usb0p1", 8ull << 30, 1ull << 30);
+    struct fs_info boot = fake_fs("bootfs", "", "", 4u << 20, 0);
+    struct fs_info ramdisk = fake_fs("fat32", "", "ram0", 4u << 20, 1u << 20);
+    n = volumes_add(list, n, MAX_VOLUMES, "/", &ram);
+    n = volumes_add(list, n, MAX_VOLUMES, "/home", &sata);      /* only a bind folder... */
+    n = volumes_add(list, n, MAX_VOLUMES, "/usb0", &usb);
+    n = volumes_add(list, n, MAX_VOLUMES, "/bin", &boot);
+    n = volumes_add(list, n, MAX_VOLUMES, "/disk3", &ramdisk);
+    volumes_finish(list, n);
+    CHECK(n == 5, "drives: %d volumes", n);
+    for (int i = 0; i < n; i++) {
+        const struct volume *v = &list[i];
+        enum drive_action as_user = drive_action_for(v, false);
+        enum drive_action as_root = drive_action_for(v, true);
+        if (strcmp(v->path, "/usb0") == 0)
+            CHECK(as_user == DRIVE_EJECT && as_root == DRIVE_EJECT, "a USB drive is ejected: "
+                  "%d %d", as_user, as_root);
+        else
+            CHECK(as_user == DRIVE_KEEP && as_root == DRIVE_KEEP, "%s stays: %d %d", v->path,
+                  as_user, as_root);
+    }
+    /* The system disk at its own mount point: root may unmount it, nobody
+     * else; a USB drive seen only through a deeper folder can't be. */
+    n = volumes_add(list, n, MAX_VOLUMES, "/disk0", &sata);
+    volumes_finish(list, n);
+    int disk = -1;
+    for (int i = 0; i < n; i++)
+        if (strcmp(list[i].path, "/disk0") == 0)
+            disk = i;
+    CHECK(disk >= 0 && drive_action_for(&list[disk], true) == DRIVE_UNMOUNT &&
+          drive_action_for(&list[disk], false) == DRIVE_KEEP, "the system disk: root unmounts");
+    struct volume deep = list[0];
+    strlcpy(deep.path, "/usb0/photos", sizeof deep.path);
+    deep.fs = usb;
+    deep.kind = VOLUME_USB;
+    CHECK(drive_action_for(&deep, true) == DRIVE_KEEP, "not a mount point: kept");
+
+    /* What volume_list says: usb0p1 mounted (already listed), usb1p1
+     * ejected, sata1 never mounted, a second stick of the same model. */
+    struct volume_device devices[] = {
+        fake_device("usb0p1", "SanDisk Cruzer  ", "/usb0", VOLUME_MOUNTED | VOLUME_REMOVABLE),
+        fake_device("usb1p1", "  SanDisk Cruzer", "", VOLUME_REMOVABLE | VOLUME_EJECTED),
+        fake_device("sata1", "", "", 0),
+        fake_device("usb2p1", "SanDisk Cruzer", "", VOLUME_REMOVABLE),
+        fake_device("nvme0n1p2", "Samsung SSD", "", 0),
+        fake_device("usb1p1", "SanDisk Cruzer", "", VOLUME_REMOVABLE),   /* twice: once */
+    };
+    int before = n;
+    n = volumes_add_offline(list, n, MAX_VOLUMES, devices, 6);
+    CHECK(n == before + 4, "offline drives added: %d (was %d)", n, before);
+    static const struct {
+        const char      *device, *name;
+        enum volume_kind kind;
+        bool             ejected;
+    } want[] = {
+        { "usb1p1",    "SanDisk Cruzer (USB drive)",          VOLUME_USB,  true },
+        { "sata1",     "sata1 (Local disk)",                  VOLUME_DISK, false },
+        { "usb2p1",    "SanDisk Cruzer (USB drive) (usb2p1)", VOLUME_USB,  false },
+        { "nvme0n1p2", "Samsung SSD (NVMe drive)",            VOLUME_NVME, false },
+    };
+    for (int k = 0; k < 4 && before + k < n; k++) {
+        const struct volume *v = &list[before + k];
+        CHECK(v->offline && strcmp(v->device, want[k].device) == 0 &&
+              strcmp(v->name, want[k].name) == 0 && v->kind == want[k].kind &&
+              v->ejected == want[k].ejected && v->path[0] == '\0' &&
+              strcmp(v->fs_kind, "FAT32") == 0 && v->bytes == (8ull << 30),
+              "offline %d: %s \"%s\" (want %s \"%s\")", k, v->device, v->name,
+              want[k].device, want[k].name);
+        CHECK(drive_action_for(v, true) == DRIVE_KEEP, "offline: nothing to eject");
+    }
+    /* Ejected while we watched: the label's name stays ("STICK (USB
+     * drive)"); a drive without a label keeps the model's. */
+    struct volume earlier[2];
+    struct fs_info stick = fake_fs("fat32", "STICK      ", "usb1p1", 8ull << 30, 1ull << 30);
+    struct fs_info plain = fake_fs("fat32", "", "sata1", 1ull << 30, 1ull << 29);
+    int b = volumes_add(earlier, 0, 2, "/disk4", &stick);
+    b = volumes_add(earlier, b, 2, "/disk5", &plain);
+    volumes_finish(earlier, b);
+    volumes_keep_names(list, n, earlier, b);
+    CHECK(strcmp(list[offline_index(list, n, "usb1p1")].name, "STICK (USB drive)") == 0,
+          "kept the label's name: %s", list[offline_index(list, n, "usb1p1")].name);
+    CHECK(strcmp(list[offline_index(list, n, "sata1")].name, "sata1 (Local disk)") == 0,
+          "no label, the model's name: %s", list[offline_index(list, n, "sata1")].name);
+    struct volume again[MAX_VOLUMES];
+    memcpy(again, list, sizeof again);
+    strlcpy(again[offline_index(again, n, "usb1p1")].name, "SanDisk Cruzer (USB drive)",
+            sizeof again[0].name);
+    volumes_keep_names(again, n, list, n);      /* the next scan: still kept */
+    CHECK(strcmp(again[offline_index(again, n, "usb1p1")].name, "STICK (USB drive)") == 0,
+          "kept on the next scan too");
+    CHECK(volume_holding(list, n, "/tmp") < 0 || !list[volume_holding(list, n, "/tmp")].offline,
+          "an offline drive holds no folder");
+    /* A full list stays full. */
+    CHECK(volumes_add_offline(list, MAX_VOLUMES, MAX_VOLUMES, devices, 6) == MAX_VOLUMES,
+          "no room: nothing added");
+
+    char text[DIALOG_TEXT_MAX];
+    eject_problem_text(-EBUSY, "DATA (USB drive)", false, text, sizeof text);
+    CHECK(strcmp(text, "DATA (USB drive) is in use. Close the files and programs using it, "
+                 "then try again.") == 0, "busy: %s", text);
+    eject_problem_text(-EPERM, "Local disk", true, text, sizeof text);
+    CHECK(strcmp(text, "Only root can unmount this drive.") == 0, "not root: %s", text);
+    eject_problem_text(-EIO, "DATA (USB drive)", false, text, sizeof text);
+    CHECK(strstr(text, "couldn't be ejected") != NULL && strstr(text, error_name(-EIO)) != NULL,
+          "other error: %s", text);
+    mount_problem_text(-EPERM, "sata1 (Local disk)", text, sizeof text);
+    CHECK(strcmp(text, "Only root can mount this drive.") == 0, "mount, not root: %s", text);
+    mount_problem_text(-ENODEV, "X", text, sizeof text);
+    CHECK(strstr(text, "plugged in") != NULL, "mount, gone: %s", text);
+
+    /* The real list: whatever it says, each device shows up once. */
+    n = volumes_scan(list, MAX_VOLUMES);
+    bool once = true;
+    for (int i = 0; i < n; i++)
+        for (int j = i + 1; j < n; j++) {
+            const char *a = list[i].offline ? list[i].device : list[i].fs.device;
+            const char *b = list[j].offline ? list[j].device : list[j].fs.device;
+            if (a[0] != '\0' && strcmp(a, b) == 0)
+                once = false;
+        }
+    CHECK(once, "scan: each drive listed once");
+}
+
 /* -------------------------------------- search, Recent and Starred -- */
 
 static bool not_b(const struct listing *l, const struct item *it, const void *context)
@@ -710,6 +868,7 @@ int files_selftest(void)
         test_trash();
     }
     test_volumes();
+    test_drives();
 
     /* Clean up, whatever happened. */
     struct op_report r;

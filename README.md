@@ -79,8 +79,11 @@ understand all of it.
   **Files** (a dark, flat explorer in the Pantheon style: a sidebar of
   places - Home, Recent, Starred, Trash, your starred folders - and the
   drives by friendly name ("Local disk", "DATA (USB drive)", "System
-  (memory)") with a slim bar of how full each is; a Computer page of
-  drive cards; clickable breadcrumbs, search-as-you-type, list or icon
+  (memory)") with a slim bar of how full each is, and an **eject**
+  button on USB drives (a toast says when the stick can be pulled out;
+  the ejected drive stays listed, greyed, one click from mounting it
+  again; root can also unmount other disks from their menu); a Computer
+  page of drive cards; clickable breadcrumbs, search-as-you-type, list or icon
   view, sortable columns; cut / copy / paste / rename with progress and
   Esc to cancel; a real **Trash** in `~/.Trash` with Restore and Empty
   Trash (Shift+Delete deletes for good); right-click menus everywhere,

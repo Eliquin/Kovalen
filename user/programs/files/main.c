@@ -1,8 +1,8 @@
 /*
  * main.c - the explorer itself: start-up, the event loop, the keyboard
- * and the mouse, the sidebar's places, and the commands (open, new
- * folder, rename, star, move to Trash, cut / copy / paste, back /
- * forward / up).
+ * and the mouse, the sidebar's places, the commands (open, new folder,
+ * rename, star, move to Trash, cut / copy / paste, back / forward / up),
+ * and ejecting and mounting drives.
  *
  * See files.h for the big picture. In short: `ui` (struct explorer) is
  * everything on screen; every change to it also marks what must be
@@ -429,19 +429,28 @@ static struct place *add_place(enum place_kind kind, const char *path, const cha
 /*
  * The sidebar: Home, Recent, Starred, Trash, your starred folders, then
  * the drives. The kernel has no "list the mounts" call, but every mount
- * point is a folder of /, and fs_info describes each (volumes.c). Read
- * again with every folder change - a USB drive may have come or gone.
+ * point is a folder of /, and fs_info describes each (volumes.c); drives
+ * that are not mounted (ejected) come from volume_list. Read again with
+ * every folder change, and whenever the drives change (watch_drives) - a
+ * USB drive may have come or gone.
  */
 static void load_places(void)
 {
+    /* The last scan's names: an ejected drive keeps its label's name. */
+    static struct volume before[MAX_VOLUMES];
+    int before_count = ui.volume_count;
+    memcpy(before, ui.volumes, sizeof before);
     ui.volume_count = volumes_scan(ui.volumes, MAX_VOLUMES);
+    volumes_keep_names(ui.volumes, ui.volume_count, before, before_count);
     ui.place_count = 0;
 
     /* Your home: /home/NAME, which only you (and root) can see. */
     struct account_entry me;
     struct file_info info;
     ui.home[0] = '\0';
-    if (identity(&me) == 0 &&
+    bool known = identity(&me) == 0;
+    ui.is_root = known && me.uid == 0;      /* may unmount fixed disks too */
+    if (known &&
         snprintf(ui.home, sizeof ui.home, "/home/%s", me.name) < (int)sizeof ui.home &&
         file_stat(ui.home, &info) == 0 && info.type == FILE_TYPE_DIR)
         add_place(PLACE_HOME, ui.home, "Home");
@@ -478,7 +487,8 @@ static void load_places(void)
                                        : -1;
     if (ui.card_focus >= ui.volume_count)
         ui.card_focus = 0;
-    invalidate(DIRTY_PLACES | DIRTY_NAV | DIRTY_STATUS);
+    invalidate(DIRTY_PLACES | DIRTY_NAV | DIRTY_STATUS |
+               (ui.mode == MODE_COMPUTER ? DIRTY_LIST : 0));    /* the cards */
 }
 
 /* ----------------------------------------------------------- loading -- */
@@ -636,6 +646,33 @@ void navigate(const char *input, bool remember)
     }
 }
 
+/* Is the folder that `path` was on - its top-level folder, the mount
+ * point - gone? (Ejecting a drive removes its /diskN.) */
+static bool drive_gone(const char *path)
+{
+    if (path[0] != '/' || path_is_root(path))
+        return false;
+    char top[FILE_PATH_MAX];
+    strlcpy(top, path, sizeof top);
+    char *slash = strchr(top + 1, '/');
+    if (slash != NULL)
+        *slash = '\0';
+    struct file_info info;
+    return file_stat(top, &info) < 0;
+}
+
+/* The folder shown was on a drive that is gone (ejected here or in
+ * another window, or pulled out): show Home - or / when there is no
+ * home - and say why in the status bar, not in a box: the person
+ * ejecting it knows. Not remembered in the history (Back can't go
+ * there any more). */
+static void leave_drive(const char *why)
+{
+    navigate(ui.home[0] != '\0' ? ui.home : "/", false);
+    if (why != NULL)
+        set_status(why, false);
+}
+
 /*
  * Read the current folder again, keeping the selection, the focus and
  * the scroll position (by name: entries may have come or gone).
@@ -650,6 +687,10 @@ static void reload(const char *const *select, size_t select_count)
         char message[DIALOG_TEXT_MAX];
         explain_load_error(ui.list.path, err, message, sizeof message);
         dialog_message("Files", message);
+        return;
+    }
+    if (err < 0 && ui.mode == MODE_FOLDER && drive_gone(ui.list.path)) {
+        leave_drive("The drive that folder was on was ejected or removed.");
         return;
     }
     if (err < 0) {
@@ -1953,14 +1994,185 @@ bool command_run(enum command c)
     return true;
 }
 
+/* ------------------------------------------------ drives: eject, mount -- */
+
+/*
+ * Ejecting writes out what the drive still holds and unmounts it
+ * (SYS_VOLUME; the kernel refuses with -EBUSY while files are open
+ * there). Afterwards no view may stay inside it: this window goes Home
+ * at once, other Files windows notice on their next look at the drives
+ * (watch_drives). The toast says it is safe to pull the stick out; the
+ * drive stays in the sidebar, greyed, so it can be mounted again.
+ */
+static int volume_at(const char *path)
+{
+    for (int i = 0; i < ui.volume_count; i++)
+        if (!ui.volumes[i].offline && strcmp(ui.volumes[i].path, path) == 0)
+            return i;
+    return -1;
+}
+
+static void eject_drive(const char *path)
+{
+    int i = volume_at(path);
+    if (i < 0) {
+        load_places();                  /* gone already: just show that */
+        return;
+    }
+    char name[sizeof ui.volumes[i].name], mount[FILE_PATH_MAX];
+    strlcpy(name, ui.volumes[i].name, sizeof name);
+    strlcpy(mount, path, sizeof mount);
+    bool unmount = drive_action_for(&ui.volumes[i], ui.is_root) == DRIVE_UNMOUNT;
+    set_status(unmount ? "Unmounting..." : "Ejecting...", false);
+    view_flush();                       /* writing out the data takes a moment */
+    int err = volume_eject(mount);
+    char message[DIALOG_TEXT_MAX];
+    if (err < 0) {
+        ui.status[0] = '\0';
+        invalidate(DIRTY_STATUS);
+        eject_problem_text(err, name, unmount, message, sizeof message);
+        dialog_message(unmount ? "Unmount" : "Eject", message);
+        return;
+    }
+    char device[sizeof ui.volumes[i].fs.device];
+    strlcpy(device, ui.volumes[i].fs.device, sizeof device);
+    if (ui.mode == MODE_FOLDER && path_is_within(ui.list.path, mount))
+        leave_drive(NULL);
+    else
+        load_places();
+    /* On the Computer page the focus stays on the drive, now greyed:
+     * Enter mounts it again. */
+    for (int k = 0; k < ui.volume_count; k++)
+        if (ui.volumes[k].offline && strcmp(ui.volumes[k].device, device) == 0)
+            ui.card_focus = k;
+    if (unmount)
+        snprintf(message, sizeof message, "%s is no longer mounted.", name);
+    else
+        snprintf(message, sizeof message, "%s can be unplugged now.", name);
+    /* No desktop (standalone): the status bar says it instead. */
+    if (wm_notify(unmount ? "Drive unmounted" : "Safe to remove", message, "disk") < 0)
+        set_status(message, false);
+    else
+        set_status(unmount ? "Unmounted." : "Ejected.", false);
+}
+
+/* Mount a drive that is not mounted (ejected, say) and open it. */
+static void mount_drive(const char *device)
+{
+    char name[64] = "";
+    for (int i = 0; i < ui.volume_count; i++)
+        if (ui.volumes[i].offline && strcmp(ui.volumes[i].device, device) == 0)
+            strlcpy(name, ui.volumes[i].name, sizeof name);
+    if (name[0] == '\0')
+        strlcpy(name, device, sizeof name);
+    char path[FILE_PATH_MAX] = "";
+    int err = volume_mount(device, path);
+    if (err < 0) {
+        char message[DIALOG_TEXT_MAX];
+        mount_problem_text(err, name, message, sizeof message);
+        dialog_message("Mount", message);
+        load_places();                  /* it may have gone meanwhile */
+        return;
+    }
+    if (path[0] == '/') {
+        navigate(path, true);           /* reads the drives again, too */
+    } else {
+        load_places();
+    }
+    int i = volume_at(path);            /* its name now: from its label */
+    char message[160];
+    snprintf(message, sizeof message, "%s is mounted at %s.",
+             i >= 0 ? ui.volumes[i].name : name, path);
+    set_status(message, false);
+}
+
+/* Open volume `i`: its folder, or - not mounted - mount it first. */
+static void open_volume(int i)
+{
+    if (i < 0 || i >= ui.volume_count)
+        return;
+    char target[FILE_PATH_MAX];
+    if (ui.volumes[i].offline) {
+        strlcpy(target, ui.volumes[i].device, sizeof target);
+        mount_drive(target);
+    } else {
+        strlcpy(target, ui.volumes[i].path, sizeof target);
+        navigate(target, true);
+    }
+}
+
+/*
+ * Drives come and go without a word to us: a stick plugged in or pulled
+ * out, one ejected in another window or with the shell's `umount`. So
+ * now and then (the event loop wakes every DRIVES_CHECK_MS while the
+ * window is shown) the kernel's list is read - one cheap system call -
+ * and if anything about the drives changed, the sidebar is read again;
+ * a view left on a drive that is gone goes Home.
+ */
+#define DRIVES_CHECK_MS 2000
+
+static uint32_t drives_signature(void)
+{
+    struct volume_device devices[MAX_VOLUMES];
+    long n = volume_list(devices, MAX_VOLUMES);
+    if (n > MAX_VOLUMES)
+        n = MAX_VOLUMES;
+    uint32_t hash = 2166136261u ^ (uint32_t)(n < 0 ? 0 : n);    /* FNV-1a */
+    for (long i = 0; i < n; i++) {
+        devices[i].name[sizeof devices[i].name - 1] = '\0';
+        devices[i].path[sizeof devices[i].path - 1] = '\0';
+        const char *parts[2] = { devices[i].name, devices[i].path };
+        for (int k = 0; k < 2; k++)
+            for (const char *c = parts[k]; *c != '\0'; c++)
+                hash = (hash ^ (uint8_t)*c) * 16777619u;
+        hash = (hash ^ devices[i].flags) * 16777619u;
+    }
+    return hash;
+}
+
+static void watch_drives(bool force)
+{
+    static uint64_t last_check;
+    static uint32_t seen;
+    static bool have_seen;
+    uint64_t now = uptime_ms();
+    if (!force && now - last_check < DRIVES_CHECK_MS)
+        return;
+    last_check = now;
+    if (dialog_open() || menu_is_open())
+        return;                         /* not under the user's hands: later */
+    uint32_t signature = drives_signature();
+    if (have_seen && signature == seen)
+        return;
+    bool first = !have_seen;
+    seen = signature;
+    have_seen = true;
+    if (first)
+        return;                         /* the sidebar was read at start-up */
+    /* The disk the folder shown is on, before and after: if it is not
+     * there any more (the folder is gone, or only an empty folder of
+     * memory is left where the drive was mounted), go Home. */
+    char was[sizeof ui.volumes[0].fs.device] = "";
+    if (ui.mode == MODE_FOLDER && ui.volume >= 0 && ui.volume < ui.volume_count)
+        strlcpy(was, ui.volumes[ui.volume].fs.device, sizeof was);
+    load_places();
+    if (ui.mode == MODE_FOLDER &&
+        (drive_gone(ui.list.path) ||
+         (was[0] != '\0' && (ui.volume < 0 ||
+                             strcmp(ui.volumes[ui.volume].fs.device, was) != 0))))
+        leave_drive("The drive that folder was on was ejected or removed.");
+}
+
 /* ------------------------------------------------------ context menus -- */
 
 /* Menu actions: the commands, and a few for the sidebar's places. */
 enum {
     ACTION_PLACE_OPEN = CMD_COUNT, ACTION_PLACE_WINDOW, ACTION_PLACE_PROPERTIES,
     ACTION_PLACE_TERMINAL, ACTION_PLACE_UNSTAR, ACTION_PLACE_EMPTY_TRASH, ACTION_CARD_OPEN,
+    ACTION_EJECT, ACTION_MOUNT,
 };
 static char menu_place[FILE_PATH_MAX];     /* the place right-clicked */
+static char menu_device[16];               /* ...when it is not mounted */
 
 static void menu_action(int action)
 {
@@ -1978,6 +2190,8 @@ static void menu_action(int action)
         set_status("Unstarred.", false);
         return;
     case ACTION_PLACE_EMPTY_TRASH: empty_trash(); return;
+    case ACTION_EJECT:           eject_drive(menu_place); return;
+    case ACTION_MOUNT:           mount_drive(menu_device); return;
     default:
         break;
     }
@@ -2107,11 +2321,38 @@ static void open_context_menu(int32_t x, int32_t y)
     menu_show(x, y, items, n, menu_action);
 }
 
+/* A drive's "Eject" / "Unmount" item, if it may be taken away. */
+static bool add_eject_item(struct menu_item *items, int *n, const struct volume *v)
+{
+    enum drive_action a = drive_action_for(v, ui.is_root);
+    if (a == DRIVE_KEEP)
+        return false;
+    items[(*n)++] = (struct menu_item){ a == DRIVE_EJECT ? "Eject" : "Unmount", NULL,
+                                        ACTION_EJECT, true, false, false, false, NULL, 0 };
+    return true;
+}
+
+/* The menu of a drive that is not mounted: all it can do is mount. */
+static void open_offline_menu(const struct volume *v, int32_t x, int32_t y)
+{
+    strlcpy(menu_device, v->device, sizeof menu_device);
+    const struct menu_item items[] = {
+        { "Mount", NULL, ACTION_MOUNT, true, true, false, false, NULL, 0 },
+    };
+    menu_show(x, y, items, 1, menu_action);
+}
+
 static void open_place_menu(int place, int32_t x, int32_t y)
 {
     if (place < 0 || place >= ui.place_count)
         return;
     const struct place *p = &ui.places[place];
+    const struct volume *v = p->kind == PLACE_DRIVE && p->volume >= 0 &&
+                             p->volume < ui.volume_count ? &ui.volumes[p->volume] : NULL;
+    if (v != NULL && v->offline) {
+        open_offline_menu(v, x, y);
+        return;
+    }
     strlcpy(menu_place, p->path, sizeof menu_place);
     bool real = p->path[0] == '/';
     struct menu_item items[10];
@@ -2135,6 +2376,11 @@ static void open_place_menu(int place, int32_t x, int32_t y)
         items[n++] = (struct menu_item){ "Empty Trash", NULL, ACTION_PLACE_EMPTY_TRASH,
                                          ui.trash_full, false, false, true, NULL, 0 };
     }
+    if (v != NULL) {
+        items[n++] = separator;
+        if (!add_eject_item(items, &n, v))
+            n--;                        /* no separator for nothing */
+    }
     if (real && p->kind != PLACE_TRASH) {
         items[n++] = separator;
         items[n++] = (struct menu_item){ "Properties", NULL, ACTION_PLACE_PROPERTIES, true,
@@ -2147,17 +2393,26 @@ static void open_card_menu(int card, int32_t x, int32_t y)
 {
     if (card < 0 || card >= ui.volume_count)
         return;
-    strlcpy(menu_place, ui.volumes[card].path, sizeof menu_place);
-    const struct menu_item items[] = {
+    const struct volume *v = &ui.volumes[card];
+    if (v->offline) {
+        open_offline_menu(v, x, y);
+        return;
+    }
+    strlcpy(menu_place, v->path, sizeof menu_place);
+    struct menu_item items[8] = {
         { "Open", NULL, ACTION_CARD_OPEN, true, true, false, false, NULL, 0 },
         { "Open in new window", NULL, ACTION_PLACE_WINDOW, !wm_standalone(), false, false,
           false, NULL, 0 },
         { "Open terminal here", NULL, ACTION_PLACE_TERMINAL, terminal_possible(menu_place),
           false, false, false, NULL, 0 },
         separator,
-        { "Properties", NULL, ACTION_PLACE_PROPERTIES, true, false, false, false, NULL, 0 },
     };
-    menu_show(x, y, items, 5, menu_action);
+    int n = 4;
+    if (add_eject_item(items, &n, v))
+        items[n++] = separator;
+    items[n++] = (struct menu_item){ "Properties", NULL, ACTION_PLACE_PROPERTIES, true, false,
+                                     false, false, NULL, 0 };
+    menu_show(x, y, items, n, menu_action);
 }
 
 /* The Menu key / Shift+F10: the menu at the focused item (or the top of
@@ -2354,8 +2609,7 @@ static void computer_key(const struct input_event *e)
     case KEY_END:   to = ui.volume_count - 1; break;
     case KEY_ENTER:
     case KEY_KP_ENTER:
-        if (ui.card_focus < ui.volume_count)
-            navigate(ui.volumes[ui.card_focus].path, true);
+        open_volume(ui.card_focus);     /* mounts it first if it isn't */
         return;
     default:
         return;
@@ -2529,7 +2783,7 @@ static void invalidate_hit(struct hit h)
     case HIT_MENU_BUTTON: case HIT_CLOSE:
         invalidate(DIRTY_NAV);
         break;
-    case HIT_PLACE:
+    case HIT_PLACE: case HIT_EJECT:
         invalidate(DIRTY_ALL);          /* a drive's tooltip lies over the list */
         break;
     case HIT_HEADER: case HIT_SCROLL_THUMB: case HIT_CARD:
@@ -2635,7 +2889,7 @@ static void press(struct hit h, const struct input_event *e)
             invalidate(DIRTY_LIST);
         }
         if (double_click(-2 - h.index, e))
-            navigate(ui.volumes[h.index].path, true);
+            open_volume(h.index);
         break;
     case HIT_SCROLL_THUMB:
         ui.dragging_thumb = true;
@@ -2674,10 +2928,19 @@ static void release(struct hit h)
     case HIT_VIEW_ICONS:  set_view(true); break;
     case HIT_MENU_BUTTON: open_folder_menu(); break;
     case HIT_PLACE:
-        if (h.index < ui.place_count) {
+        if (h.index < ui.place_count && ui.places[h.index].kind == PLACE_DRIVE) {
+            open_volume(ui.places[h.index].volume);     /* mounts one that isn't */
+        } else if (h.index < ui.place_count) {
             char target[FILE_PATH_MAX];
             strlcpy(target, ui.places[h.index].path, sizeof target);
             navigate(target, true);
+        }
+        break;
+    case HIT_EJECT:
+        if (h.index < ui.place_count && ui.places[h.index].kind == PLACE_DRIVE) {
+            char target[FILE_PATH_MAX];
+            strlcpy(target, ui.places[h.index].path, sizeof target);
+            eject_drive(target);
         }
         break;
     case HIT_HEADER: {
@@ -2765,7 +3028,7 @@ static void on_pointer(const struct input_event *e)
     } else if (right_up && !(e->buttons & BUTTON_LEFT)) {
         if (h.kind == HIT_ROW || h.kind == HIT_LIST_EMPTY || h.kind == HIT_HEADER)
             open_context_menu(e->x, e->y);
-        else if (h.kind == HIT_PLACE)
+        else if (h.kind == HIT_PLACE || h.kind == HIT_EJECT)
             open_place_menu(h.index, e->x, e->y);
         else if (h.kind == HIT_CARD)
             open_card_menu(h.index, e->x, e->y);
@@ -2903,8 +3166,9 @@ static int run(const char *start)
 
     while (!quit_requested) {
         /* Wake up regularly while something time-based is pending:
-         * children to collect, a status message to clear. */
-        uint64_t timeout = TIMEOUT_FOREVER;
+         * children to collect, a status message to clear - and, while
+         * the window is shown, now and then to look at the drives. */
+        uint64_t timeout = ui.visible ? DRIVES_CHECK_MS : TIMEOUT_FOREVER;
         if (child_count > 0 || ui.status[0] != '\0')
             timeout = 500;
         struct wm_event e;
@@ -2968,6 +3232,8 @@ static int run(const char *start)
         reap_children();
         expire_status();
         watch_clipboard();
+        if (ui.window != NULL)
+            watch_drives(false);
         if (ui.window != NULL)
             view_flush();
     }

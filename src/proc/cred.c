@@ -25,6 +25,23 @@ struct cred cred_set_current(struct cred c)
     return old;
 }
 
+struct cred cred_begin_system_work(void)
+{
+    struct thread *t = thread_current();
+    if (t == NULL)
+        return CRED_ROOT;               /* before the scheduler: root anyway */
+    struct cred saved = t->cred;
+    t->cred = CRED_ROOT;
+    return saved;
+}
+
+void cred_end_system_work(struct cred saved)
+{
+    struct thread *t = thread_current();
+    if (t != NULL)
+        t->cred = saved;
+}
+
 bool cred_can_switch(void)
 {
     struct thread *t = thread_current();
