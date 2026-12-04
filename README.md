@@ -91,7 +91,10 @@ understand all of it.
   group / everyone permissions, editable by the file's owner),
   **Notepad** (undo, selection, Unix and Windows line endings kept as they
   were, a save that can't lose the old file), **Calculator** (memory,
-  history, exact decimal display), **Task Manager** (laid out like
+  history, exact decimal display), **Calendar** (month, week and day
+  views, an event editor with repeats, reminders, colours, place and
+  notes; drag an event to move it in the week view; search; reminders
+  pop up as desktop toasts even when the app is closed), **Task Manager** (laid out like
   Windows 11's: processes with CPU and memory, end task, a live graph per
   processor), **Terminal** (the shell in a window - as many as
   you like, each with its own working directory, history, `su` and
@@ -232,7 +235,10 @@ understand all of it.
   type, Enter runs a command when nothing matches), an **open-apps
   drop-down** (icons and titles or icons only; switch, minimize, close,
   right-click menu, pinned programs, keyboard), the date and time in the
-  middle with a calendar; on the right, in the style of Pear OS's menu bar,
+  middle with a **calendar** pop-up (big time and date, a month grid with
+  week numbers and event dots, zoom out to the year and the decade,
+  keyboard navigation, today's agenda and a "+ Add event" box that takes
+  `14:00 Lunch with Ana`); on the right, in the style of Pear OS's menu bar,
   a **volume** icon (slider, mute, the wheel) and a **network** icon (link,
   address, router; a toast when the cable comes or goes), a
   **notifications bell**, the keyboard layout, your name and search,
@@ -430,6 +436,9 @@ Read the files in the order the computer runs them:
 | 97 | `src/fs/diskman.h`, `diskman.c`, `src/abi/disk.h` | **The disk manager:** snapshots of every disk, one job at a time on a worker thread, claims, checks against a stale view, protected partitions, progress and cancel |
 | 98 | `src/proc/syscall_disk.c` | `SYS_DISK`: copying a request in and a reply out; only root may start a change |
 | 99 | `user/programs/disks/disks.h`, `model.c`, `main.c`, `ui.c` | **Disks:** a model without drawing (what is allowed and why, what will be lost, typed confirmations), a window that never waits for the disk |
+| 100 | `user/include/calendar.h`, `user/lib/calendar.c` | **Dates and events:** leap years, weekdays and ISO week numbers from day numbers; a documented one-line-per-event text file that survives damage (bad lines are kept, not lost) and is saved atomically under a lock; repeats and reminder times |
+| 101 | `user/programs/desktop/calendar.c` | The clock's calendar pop-up: month, year and decade views, an agenda and quick add; repainting only what changed; checking reminders once a minute without re-reading an unchanged file, and never showing one twice |
+| 102 | `user/programs/calendar/calapp.h`, `model.c`, `views.c`, `editor.c`, `main.c`, `selftest.c` | **Calendar:** month, week and day views drawn from one list of hit targets, dragging in a time grid, an editor that validates before it saves; `calendar --selftest` checks the whole library |
 
 ## Run it in VMware Workstation (Windows)
 

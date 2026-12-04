@@ -290,6 +290,14 @@ monolithic - see the kernel-types discussion in the project history.)
 - [x] Text editor (`notepad`): undo/redo, selection, safe save, line endings
       and UTF-8 kept as they were
 - [x] Calculator (`calc`): memory, history, exact decimals
+- [x] Calendar (`calendar`): month, week and day views, an event editor
+      (all-day or timed, repeats, reminders, colours, place, notes), drag
+      to move in the week view, search; events in `/config/calendar.events`
+      (documented text format, atomic save, damaged lines kept); the
+      clock's pop-up shows dots, an agenda, quick add, year and decade
+      views, and the desktop shows reminder toasts. Still missing: changing
+      or skipping one occurrence of a repeating event, events that span
+      several days
 - [x] Task Manager (`taskmgr`), laid out like Windows 11's: processes, CPU and memory
       use, per-CPU graphs, end task (system calls `process_list`,
       `cpu_stats`, `process_end`)
