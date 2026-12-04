@@ -44,6 +44,9 @@
 #define ENOTEMPTY 39    /* directory not empty                              */
 #define EPROTO   71     /* the other side broke the rules of a protocol    */
 #define EMSGSIZE 90     /* message too long                                 */
+#define ENETDOWN 100    /* the network is down (no cable, no link)          */
+#define ENETUNREACH 101 /* no route to that network (no address yet?)       */
 #define ETIMEDOUT 110   /* waited too long                                  */
+#define EHOSTUNREACH 113 /* nobody answers to that address                  */
 
 #endif

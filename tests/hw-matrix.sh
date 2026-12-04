@@ -8,7 +8,8 @@
 # little and lots of RAM, BIOS and UEFI, one or four CPUs, old and new CPU
 # models, no ACPI, no HPET, no PS/2 controller, no screen at all, other
 # graphics cards (among them VMware's own SVGA), no disk, an empty disk, a
-# disk full of garbage, a GPT disk, a different chipset.
+# disk full of garbage, a GPT disk, a different chipset, no network card,
+# an unsupported one, two.
 #
 # For each machine we read its serial log (the kernel's klog lines, with
 # time stamps) and check, in this order:
@@ -131,6 +132,10 @@ CASES=(
 "usb-disk-garbage   |$ISO          |desktop                   |-m 256M -M q35 -device qemu-xhci -drive id=us,if=none,format=raw,snapshot=on,file=$OUT/disk-garbage.img -device usb-storage,drive=us"
 "usb-only-bios      |$ISO          |desktop                   |-m 512M -M q35,i8042=off -device qemu-xhci -device usb-kbd,usb_version=1 -device usb-mouse,usb_version=1"
 "usb-nec-and-ps2    |$ISO          |desktop                   |-m 512M -device nec-usb-xhci -device usb-kbd -device usb-tablet"
+"nic-none           |$ISO          |desktop                   |-m 256M -nic none"
+"nic-rtl8139        |$ISO          |desktop                   |-m 256M -nic user,model=rtl8139"
+"nic-two-smp-4      |$ISO          |desktop                   |-m 256M -smp 4 -nic user,model=e1000-82545em -nic user,model=e1000e"
+"nic-e1000e-uefi    |$ISO          |desktop                   |-m 256M -nic user,model=e1000e -drive if=pflash,format=raw,readonly=on,file=$OVMF"
 "disk-empty         |$ISO          |desktop                   |-m 256M DISK:disk-empty.img"
 "disk-garbage       |$ISO          |desktop                   |-m 256M DISK:disk-garbage.img"
 "disk-gpt           |$ISO          |desktop                   |-m 256M DISK:disk-gpt.img"
@@ -198,6 +203,15 @@ run_case() {
             fi
         fi
     done
+    # DHCP can finish a second or two after a quick (console) boot was
+    # judged: give it up to 15 s before the machine is stopped.
+    if [ "$verdict" = PASS ] && [[ "$args" != *"-nic none"* && "$args" != *rtl8139* ]]; then
+        local dhcp_until=$((SECONDS + 15))
+        while ! grep -q "IPv4 address 10.0.2.15" "$log" && [ "$SECONDS" -lt "$dhcp_until" ] &&
+                kill -0 "$qemu" 2>/dev/null; do
+            sleep 1
+        done
+    fi
     kill "$qemu" 2>/dev/null
     wait "$qemu" 2>/dev/null
     # USB devices on the command line must have been found.
@@ -208,6 +222,19 @@ run_case() {
             verdict="FAIL: the USB mouse was not found"
         elif [[ "$args" == *usb-storage* ]] && ! grep -q "USB disk: " "$log"; then
             verdict="FAIL: the USB disk was not found"
+        fi
+        # The network card QEMU gives every machine (an e1000 on "pc", an
+        # e1000e on q35) must be found and get an address from QEMU's DHCP
+        # server; none, or an unsupported one, must be reported as such.
+        if [ "$verdict" = PASS ]; then
+            if [[ "$args" == *"-nic none"* || "$args" == *rtl8139* ]]; then
+                grep -q "No network adapter LearnOS can use" "$log" ||
+                    verdict="FAIL: no report that there is no usable network adapter"
+            elif ! grep -q "Network: Intel" "$log"; then
+                verdict="FAIL: the network card was not found"
+            elif ! grep -q "IPv4 address 10.0.2.15" "$log"; then
+                verdict="FAIL: no address from DHCP"
+            fi
         fi
         # The Windows-like disk: every partition mounted, wherever it is.
         if [ "$verdict" = PASS ] && [ "$HAVE_WINDISK" = 1 ] && [[ "$args" == *"$WINDISK"* ]]; then

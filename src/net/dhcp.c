@@ -1,0 +1,236 @@
+/*
+ * dhcp.c - asking the network for an address (DHCP, RFC 2131).
+ *
+ * A new machine on a network knows nothing - not even its own IPv4
+ * address. So it shouts (UDP broadcast, from address 0.0.0.0, port 68 to
+ * port 67), and a DHCP server - the home router, or QEMU's built-in one -
+ * answers. Four messages, all carrying a random transaction id (`xid`)
+ * so answers can be matched to questions:
+ *
+ *   DISCOVER  client -> everyone   "I'm 52:54:00:12:34:56, any address?"
+ *   OFFER     server -> client     "you could have 10.0.2.15"
+ *   REQUEST   client -> everyone   "I take 10.0.2.15 from server 10.0.2.2"
+ *                                  (broadcast: other servers see it too)
+ *   ACK       server -> client     "it's yours for 24 hours; your router
+ *                                  is 10.0.2.2, the name server 10.0.2.3"
+ *
+ * The address is LEASED: halfway through the lease (T1) we ask the server
+ * again to extend it; if the lease runs out without an answer, the address
+ * is given up and we start over. When the cable is pulled the address is
+ * given up at once (the next network may be a different one) and asked
+ * for again when the link comes back.
+ *
+ * Messages that go unanswered are sent again after 2, 4, 8, 16, 16, ...
+ * seconds (a few seconds of randomness would be kinder to a big network;
+ * ours are small). Everything here runs with the net lock held, on the
+ * "net" thread.
+ */
+#include "net/net.h"
+#include "lib/random.h"
+#include "lib/string.h"
+#include "lib/klog.h"
+
+#define PORT_SERVER     67
+#define PORT_CLIENT     68
+#define MAGIC_COOKIE    0x63825363u
+#define MESSAGE_SIZE    300             /* BOOTP's minimum; some servers insist */
+#define RENEW_RETRY_MS  10000
+#define MAX_BACKOFF_MS  16000
+
+#define DHCP_DISCOVER   1
+#define DHCP_OFFER      2
+#define DHCP_REQUEST    3
+#define DHCP_ACK        5
+#define DHCP_NAK        6
+
+#define OPT_PAD         0
+#define OPT_NETMASK     1
+#define OPT_ROUTER      3
+#define OPT_DNS         6
+#define OPT_HOSTNAME    12
+#define OPT_REQUESTED   50
+#define OPT_LEASE       51
+#define OPT_TYPE        53
+#define OPT_SERVER      54
+#define OPT_PARAMETERS  55
+#define OPT_RENEWAL     58
+#define OPT_END         255
+
+enum state { OFF, SELECTING, REQUESTING, BOUND, RENEWING };
+
+struct client {
+    enum state state;
+    uint32_t xid;
+    uint32_t offered, server;           /* from the OFFER                     */
+    uint32_t attempts;
+    uint64_t started_ms;                /* of this exchange ("secs" field)    */
+    uint64_t retry_ms;                  /* send again then                    */
+    uint64_t renew_ms, lease_end_ms;
+};
+static struct client clients[NET_ADAPTERS_MAX];
+
+static uint64_t backoff_ms(uint32_t attempts)
+{
+    uint64_t ms = 2000ull << (attempts < 4 ? attempts : 4);
+    return ms < MAX_BACKOFF_MS ? ms : MAX_BACKOFF_MS;
+}
+
+static void send_message(struct netdev *dev, struct client *c, uint8_t type, uint64_t now_ms)
+{
+    uint8_t m[MESSAGE_SIZE];
+    memset(m, 0, sizeof m);
+    m[0] = 1;                                   /* a request (BOOTP's "op")    */
+    m[1] = 1;                                   /* Ethernet                    */
+    m[2] = ETH_ALEN;
+    put_be32(m + 4, c->xid);
+    uint64_t seconds = (now_ms - c->started_ms) / 1000;
+    put_be16(m + 8, (uint16_t)(seconds > 0xFFFF ? 0xFFFF : seconds));
+    put_be16(m + 10, 0x8000);                   /* "broadcast your answer": we
+                                                 * can't receive unicast yet */
+    if (c->state == RENEWING)
+        put_be32(m + 12, dev->ip.address);      /* ciaddr: the address we have */
+    memcpy(m + 28, dev->mac, ETH_ALEN);         /* chaddr */
+    put_be32(m + 236, MAGIC_COOKIE);
+    uint8_t *o = m + 240;
+    *o++ = OPT_TYPE; *o++ = 1; *o++ = type;
+    if (type == DHCP_REQUEST && c->state == REQUESTING) {
+        *o++ = OPT_REQUESTED; *o++ = 4; put_be32(o, c->offered); o += 4;
+        *o++ = OPT_SERVER; *o++ = 4; put_be32(o, c->server); o += 4;
+    }
+    *o++ = OPT_PARAMETERS; *o++ = 4;
+    *o++ = OPT_NETMASK; *o++ = OPT_ROUTER; *o++ = OPT_DNS; *o++ = OPT_LEASE;
+    *o++ = OPT_HOSTNAME; *o++ = 7;
+    memcpy(o, "learnos", 7);
+    o += 7;
+    *o++ = OPT_END;
+    net_send_udp(dev, c->state == RENEWING ? dev->ip.address : 0, IPV4_BROADCAST,
+                 PORT_CLIENT, PORT_SERVER, m, sizeof m);
+}
+
+static void start_discover(struct netdev *dev, struct client *c, uint64_t now_ms)
+{
+    c->state = SELECTING;
+    random_bytes(&c->xid, sizeof c->xid);
+    c->attempts = 0;
+    c->started_ms = now_ms;
+    c->retry_ms = now_ms + backoff_ms(0);
+    send_message(dev, c, DHCP_DISCOVER, now_ms);
+}
+
+void dhcp_tick(struct netdev *dev, uint64_t now_ms)
+{
+    struct client *c = &clients[dev->index];
+    if (!dev->link_up) {
+        if (c->state != OFF) {
+            c->state = OFF;
+            if (dev->ip.from_dhcp)
+                net_set_address(dev, 0, 0, 0, 0, 0, false);
+        }
+        return;
+    }
+    switch (c->state) {
+    case OFF:
+        start_discover(dev, c, now_ms);
+        break;
+    case SELECTING:
+    case REQUESTING:
+        if (now_ms < c->retry_ms)
+            break;
+        if (++c->attempts > 4 && c->state == REQUESTING) {
+            start_discover(dev, c, now_ms);    /* the server went quiet */
+            break;
+        }
+        c->retry_ms = now_ms + backoff_ms(c->attempts);
+        send_message(dev, c, c->state == SELECTING ? DHCP_DISCOVER : DHCP_REQUEST, now_ms);
+        break;
+    case BOUND:
+        if (now_ms < c->renew_ms)
+            break;
+        c->state = RENEWING;
+        random_bytes(&c->xid, sizeof c->xid);
+        c->started_ms = now_ms;
+        c->retry_ms = now_ms + RENEW_RETRY_MS;
+        send_message(dev, c, DHCP_REQUEST, now_ms);
+        break;
+    case RENEWING:
+        if (c->lease_end_ms != 0 && now_ms >= c->lease_end_ms) {
+            klog_info("%s: the DHCP lease ran out", dev->ifname);
+            net_set_address(dev, 0, 0, 0, 0, 0, false);
+            start_discover(dev, c, now_ms);
+        } else if (now_ms >= c->retry_ms) {
+            c->retry_ms = now_ms + RENEW_RETRY_MS;
+            send_message(dev, c, DHCP_REQUEST, now_ms);
+        }
+        break;
+    }
+}
+
+/* An answer from a server (port 67 -> 68). Trust nothing in it. */
+void dhcp_receive(struct netdev *dev, const uint8_t *m, size_t length, uint64_t now_ms)
+{
+    struct client *c = &clients[dev->index];
+    if (length < 240 || m[0] != 2 || m[1] != 1 || m[2] != ETH_ALEN ||
+        be32(m + 4) != c->xid || memcmp(m + 28, dev->mac, ETH_ALEN) != 0 ||
+        be32(m + 236) != MAGIC_COOKIE || c->state == OFF || c->state == BOUND)
+        return;
+    uint8_t type = 0;
+    uint32_t server = 0, netmask = 0, router = 0, dns = 0, lease = 0, renewal = 0;
+    for (size_t i = 240; i < length;) {
+        uint8_t option = m[i++];
+        if (option == OPT_END)
+            break;
+        if (option == OPT_PAD)
+            continue;
+        if (i >= length || i + 1 + m[i] > length)
+            return;                             /* runs off the end: drop it all */
+        uint8_t size = m[i++];
+        const uint8_t *v = m + i;
+        i += size;
+        switch (option) {
+        case OPT_TYPE:    if (size == 1) type = v[0]; break;
+        case OPT_SERVER:  if (size == 4) server = be32(v); break;
+        case OPT_NETMASK: if (size == 4) netmask = be32(v); break;
+        case OPT_ROUTER:  if (size >= 4) router = be32(v); break;
+        case OPT_DNS:     if (size >= 4) dns = be32(v); break;
+        case OPT_LEASE:   if (size == 4) lease = be32(v); break;
+        case OPT_RENEWAL: if (size == 4) renewal = be32(v); break;
+        default: break;
+        }
+    }
+    uint32_t yours = be32(m + 16);              /* yiaddr */
+
+    if (type == DHCP_OFFER && c->state == SELECTING) {
+        if (yours == 0 || yours == IPV4_BROADCAST || (yours >> 28) >= 0xE || server == 0)
+            return;
+        c->offered = yours;
+        c->server = server;
+        c->state = REQUESTING;
+        c->attempts = 0;
+        c->retry_ms = now_ms + backoff_ms(0);
+        send_message(dev, c, DHCP_REQUEST, now_ms);
+    } else if (type == DHCP_ACK && (c->state == REQUESTING || c->state == RENEWING)) {
+        if (yours == 0 || yours == IPV4_BROADCAST || (yours >> 28) >= 0xE)
+            return;
+        /* A netmask must be ones then zeros; without one, assume a /24. */
+        if (netmask == 0 || (~netmask & (~netmask + 1)) != 0)
+            netmask = 0xFFFFFF00u;
+        if (router != 0 && ((router ^ yours) & netmask) != 0)
+            router = 0;                         /* a gateway we can't reach */
+        uint64_t lease_end = 0;                 /* 0xFFFFFFFF: forever */
+        if (lease == 0)
+            lease = 24 * 3600;
+        if (lease != 0xFFFFFFFFu)
+            lease_end = now_ms + (uint64_t)lease * 1000;
+        if (renewal == 0 || renewal >= lease)
+            renewal = lease / 2;
+        c->renew_ms = lease_end ? now_ms + (uint64_t)renewal * 1000 : UINT64_MAX;
+        c->lease_end_ms = lease_end;
+        c->state = BOUND;
+        net_set_address(dev, yours, netmask, router, dns, lease_end, true);
+    } else if (type == DHCP_NAK && (c->state == REQUESTING || c->state == RENEWING)) {
+        klog_info("%s: the DHCP server refused the address; asking again", dev->ifname);
+        if (dev->ip.from_dhcp)
+            net_set_address(dev, 0, 0, 0, 0, 0, false);
+        start_discover(dev, c, now_ms);
+    }
+}

@@ -24,6 +24,11 @@
 # Without mkfs.fat/mcopy (package dosfstools, mtools) the first disk is
 # left out and those checks are skipped.
 #
+# And a network card: an Intel e1000 with a fixed MAC address on QEMU's
+# "user mode" network (a DHCP server and a gateway at 10.0.2.2 that
+# answers pings, all inside QEMU - nothing leaves this machine). The
+# network tests (src/net/net_test.c) check the MAC, the link, DHCP, ping.
+#
 # Usage: tests/run-tests.sh path/to/learnos-test.iso
 # =============================================================================
 set -u
@@ -137,6 +142,7 @@ fi
 
 timeout "${TIMEOUT_SECONDS}" qemu-system-x86_64 \
     -M pc -m 256M "${ACCEL[@]}" "${EXTRA_QEMU_ARGS[@]}" \
+    -netdev user,id=net0 -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
     -cdrom "${ISO}" -boot d "${DISK_ARGS[@]}" \
     -display none \
     -serial "file:${LOG}" \

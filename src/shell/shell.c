@@ -32,6 +32,7 @@
 #include "shell/common.h"
 #include "shell/users.h"
 #include "shell/clip.h"
+#include "shell/net_cmds.h"           /* [net] */
 #include "proc/process.h"
 #include "proc/cred.h"
 #include "proc/accounts.h"
@@ -407,6 +408,9 @@ static const struct command commands[] = {
     { "sync",     cmd_sync,     "write all cached data to the disks now", false },
     { "disks",    cmd_disks,    "list disks and partitions", false },
     { "lspci",    cmd_lspci,    "list PCI devices", false },
+    { "ifconfig", cmd_ifconfig, "network adapters: link, MAC, IPv4 address, counters", false },
+    { "net",      cmd_ifconfig, "the same as ifconfig", false },
+    { "ping",     cmd_ping,     "is a machine there? 'ping 10.0.2.2', 'ping gateway 10'", false },
     { "mount",    cmd_mount,    "mount a FAT32 volume: 'mount sata1p1 [/data]'", ROOT },
     { "umount",   cmd_umount,   "unmount a volume: 'umount /disk'", ROOT },
     { "format",   cmd_format,   "erase a disk and make it FAT32: 'format sata1 [LABEL]'", ROOT },

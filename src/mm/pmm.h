@@ -58,7 +58,9 @@ void pmm_init(const struct pmm_region *regions, size_t region_count);
  * The cleaned-up region list ("layout"), as pmm_init builds it. Public so
  * the tests can feed it impossible memory maps: pmm_init itself runs once.
  * ------------------------------------------------------------------- */
-#define PMM_MAX_REGIONS 64
+/* Each file loaded with the kernel leaves a bootloader region beside it,
+ * waiting to be reclaimed: room for well over 100 of them. */
+#define PMM_MAX_REGIONS 128
 /* The highest physical address x86-64 can ever have: 52 bits. Anything
  * above it in a memory map is nonsense and is ignored (counted as lost). */
 #define PMM_PHYS_LIMIT  (1ull << 52)

@@ -339,7 +339,11 @@ monolithic - see the kernel-types discussion in the project history.)
 
 ## After the alpha (optional, small additions only)
 
-- Networking (Intel e1000 network card, IPv4, a tiny HTTP client)
+- [x] Networking: Intel e1000 / e1000e and Realtek RTL8111/8168 network
+      cards, the link (cable in or out, noticed within ~0.1 s), IPv4 with
+      ARP, ping both ways, a DHCP client; `ifconfig`, `ping`; one system
+      call (`SYS_NET`) for a panel icon. Still open: TCP, DNS, a tiny HTTP
+      client, Wi-Fi
 - Sound (Intel HD Audio or Sound Blaster 16)
 - A small game or two
 
@@ -360,7 +364,9 @@ time, each finished, tested and documented before the next.
 7. [ ] **Laptop power**: battery level, the lid, sleep (ACPI's AML
        interpreter - a big one)
 8. [ ] **Networking** on the laptop's wired port (Realtek RTL8168), IPv4,
-       a small HTTP client (Wi-Fi is much harder)
+       a small HTTP client (Wi-Fi is much harder). Partly done: the drivers
+       (RTL8168 written for the laptop, tested in QEMU only on the Intel
+       cards), link status, DHCP and ping; open: TCP, DNS, HTTP
 9. [ ] **Sound**: Intel HD Audio
 10. [ ] **Writing to USB disks formatted by Windows**: exFAT first, NTFS
        last (the riskiest)
@@ -380,6 +386,11 @@ Making LearnOS run on a real modern laptop, one blocker at a time.
       IOAPIC for its interrupt
 - [ ] USB hubs (keyboards and mice behind an external hub)
 - [x] NVMe disks (polled, one I/O queue; read-only unless `nvme=rw`)
+- [ ] The wired network port: a Realtek RTL8111/8168 driver (the chip
+      families by their XID, the RXDV gate and OCP PHY access of the
+      RTL8168G and later, the PHY powered up if Windows left it off); not
+      yet tried on the laptop itself, so not ticked. Its Intel Wi-Fi 6
+      AX201 is reported ("present, not supported")
 - [x] USB disks: bulk-only transport and SCSI, a thread per disk, hot-plug
       (unmounted when pulled out); read-only unless `usbdisk=rw`
 - [x] Windows' file systems, read-only: NTFS (attribute lists, B-tree

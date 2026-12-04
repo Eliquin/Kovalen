@@ -1,0 +1,521 @@
+/*
+ * e1000.c - Intel's gigabit Ethernet cards: the 8254x family ("e1000") and
+ * the 82574L ("e1000e"). The 82540EM is what QEMU (and VirtualBox, and
+ * VMware's "e1000" setting) emulates by default on a PC; the 82574L is
+ * QEMU's default on the newer q35 machine. Both are programmed the same
+ * way, in the way of the original 8254x (Intel's "PCI/PCI-X Family of
+ * Gigabit Ethernet Controllers Software Developer's Manual"):
+ *
+ * REGISTERS sit in memory (BAR 0, 128 KiB). The ones we use:
+ *   CTRL    reset the card; "set link up"
+ *   STATUS  link up? speed? full duplex?
+ *   ICR/IMS what happened (reading ICR clears it) / which of it interrupts
+ *   RCTL    receive on/off, which frames to accept, buffer size
+ *   TCTL    transmit on/off
+ *   RAL/RAH the card's own MAC address (filled in from its EEPROM)
+ *
+ * DESCRIPTOR RINGS. For each direction, an array of 16-byte descriptors
+ * in RAM, used round and round. A descriptor holds a buffer's physical
+ * address, a length and a status byte. Two registers say who owns what:
+ *
+ *        HEAD (the card moves it)          TAIL (we move it)
+ *   receive: next buffer the card fills     last buffer we gave it
+ *   send:    next frame the card sends      after the last frame we queued
+ *
+ * When the card is done with a descriptor it sets the DD ("descriptor
+ * done") bit in its status - so we never need to read HEAD: we look at
+ * the status bytes in RAM. Received: DD set = a frame is in that buffer;
+ * we pass it on, clear the status and give the descriptor back (TAIL).
+ * Sending: we copy the frame into the next buffer, set its length and
+ * "end of packet, add the CRC, report status", and move TAIL; the card
+ * sends it and sets DD - from then on that slot may be used again.
+ *
+ * THE LINK is negotiated by the card's PHY (the part that talks to the
+ * cable) by itself, once CTRL.SLU ("set link up") is set. STATUS.LU says
+ * whether it is up; a change raises the LSC interrupt - and the net thread
+ * also reads STATUS on every poll.
+ *
+ * Not used: checksum offloading, interrupt moderation, MSI/MSI-X, VLANs,
+ * jumbo frames, the 82574L's extended descriptors and several queues.
+ */
+#include "drivers/net/netdev.h"
+#include "drivers/pci.h"
+#include "drivers/timer.h"
+#include "arch/x86_64/idt.h"
+#include "arch/x86_64/cpu.h"
+#include "sched/thread.h"
+#include "sync/spinlock.h"
+#include "mm/pmm.h"
+#include "mm/vmm.h"
+#include "mm/memory.h"
+#include "mm/kheap.h"
+#include "lib/klog.h"
+#include "lib/kprintf.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+
+/* Registers. */
+#define REG_CTRL        0x0000
+#define REG_STATUS      0x0008
+#define REG_EECD        0x0010
+#define REG_EERD        0x0014
+#define REG_ICR         0x00C0
+#define REG_IMS         0x00D0
+#define REG_IMC         0x00D8
+#define REG_RCTL        0x0100
+#define REG_TCTL        0x0400
+#define REG_TIPG        0x0410
+#define REG_RDBAL       0x2800
+#define REG_RDBAH       0x2804
+#define REG_RDLEN       0x2808
+#define REG_RDH         0x2810
+#define REG_RDT         0x2818
+#define REG_TDBAL       0x3800
+#define REG_TDBAH       0x3804
+#define REG_TDLEN       0x3808
+#define REG_TDH         0x3810
+#define REG_TDT         0x3818
+#define REG_MTA         0x5200          /* 128 registers: the multicast filter */
+#define REG_RAL0        0x5400
+#define REG_RAH0        0x5404
+
+#define CTRL_FD         (1u << 0)
+#define CTRL_LRST       (1u << 3)
+#define CTRL_ASDE       (1u << 5)       /* detect the speed by itself          */
+#define CTRL_SLU        (1u << 6)       /* set link up                         */
+#define CTRL_ILOS       (1u << 7)
+#define CTRL_RST        (1u << 26)
+#define CTRL_VME        (1u << 30)
+#define CTRL_PHY_RST    (1u << 31)
+
+#define STATUS_FD       (1u << 0)
+#define STATUS_LU       (1u << 1)
+#define STATUS_SPEED(s) (((s) >> 6) & 3)    /* 0: 10, 1: 100, 2 or 3: 1000    */
+
+#define INT_TXDW        (1u << 0)
+#define INT_LSC         (1u << 2)       /* link status change                  */
+#define INT_RXDMT0      (1u << 4)       /* receive ring getting empty          */
+#define INT_RXO         (1u << 6)       /* receive overrun                     */
+#define INT_RXT0        (1u << 7)       /* a frame was received                */
+#define INT_WANTED      (INT_LSC | INT_RXDMT0 | INT_RXO | INT_RXT0)
+
+#define RCTL_EN         (1u << 1)
+#define RCTL_BAM        (1u << 15)      /* accept broadcast frames             */
+#define RCTL_BSIZE_2048 (0u << 16)
+#define RCTL_SECRC      (1u << 26)      /* strip the CRC                       */
+
+#define TCTL_EN         (1u << 1)
+#define TCTL_PSP        (1u << 3)       /* pad short frames                    */
+#define TCTL_CT         (0x10u << 4)    /* collision threshold (half duplex)   */
+#define TCTL_COLD       (0x40u << 12)   /* collision distance                  */
+
+#define TX_CMD_EOP      0x01            /* end of packet                       */
+#define TX_CMD_IFCS     0x02            /* insert the CRC                      */
+#define TX_CMD_RS       0x08            /* report status (set DD)              */
+#define DESC_DD         0x01            /* descriptor done                     */
+#define RX_EOP          0x02
+
+#define RX_COUNT        64
+#define TX_COUNT        32
+#define BUFFER_SIZE     2048
+#define RESET_TIMEOUT_MS 100
+
+struct rx_desc {
+    uint64_t address;
+    uint16_t length;
+    uint16_t checksum;
+    uint8_t  status, errors;
+    uint16_t special;
+};
+
+struct tx_desc {
+    uint64_t address;
+    uint16_t length;
+    uint8_t  cso, cmd, status, css;
+    uint16_t special;
+};
+_Static_assert(sizeof(struct rx_desc) == 16 && sizeof(struct tx_desc) == 16,
+               "e1000 descriptors are 16 bytes");
+
+struct model {
+    uint16_t device_id;
+    const char *chip;
+    bool e1000e;                        /* 82574: the newer EEPROM interface   */
+};
+
+static const struct model models[] = {
+    { 0x100E, "82540EM", false },       /* QEMU's -device e1000, VirtualBox, VMware */
+    { 0x100F, "82545EM", false },       /* VMware's e1000 on 64-bit guests     */
+    { 0x1011, "82545EM", false },       /* (fiber)                             */
+    { 0x100C, "82544GC", false },
+    { 0x1026, "82545GM", false },
+    { 0x10D3, "82574L",  true },        /* QEMU's -device e1000e (q35 default) */
+    { 0x10F6, "82574L",  true },
+};
+
+struct e1000 {
+    struct netdev dev;
+    const struct pci_device *pci;
+    volatile uint8_t *regs;
+    size_t regs_size;
+    bool e1000e;
+    bool dead;                          /* the card stopped answering          */
+    struct rx_desc *rx;
+    struct tx_desc *tx;
+    uint8_t *rx_buffers, *tx_buffers;
+    phys_addr_t rx_phys, tx_phys, rx_buffers_phys, tx_buffers_phys;
+    uint32_t rx_next;                   /* next descriptor to look at          */
+    uint32_t tx_tail;                   /* next free descriptor                */
+    struct spinlock tx_lock;
+    int irq;
+};
+
+static inline uint32_t rd(struct e1000 *e, uint32_t reg)
+{
+    return *(volatile uint32_t *)(e->regs + reg);
+}
+
+static inline void wr(struct e1000 *e, uint32_t reg, uint32_t value)
+{
+    *(volatile uint32_t *)(e->regs + reg) = value;
+}
+
+/* ----------------------------------------------------------- the EEPROM -- */
+
+/*
+ * Read one 16-bit word of the EEPROM, which holds the MAC address (words
+ * 0-2). Two layouts of the EERD register exist: the 8254x's ("start" bit
+ * 0, "done" bit 4, address from bit 8) and the 82574's (done bit 1,
+ * address from bit 2). Only needed if the card didn't load the address
+ * into RAL/RAH by itself, as it normally does after a reset.
+ */
+static bool eeprom_read(struct e1000 *e, uint32_t word, uint16_t *out)
+{
+    uint32_t done = e->e1000e ? 1u << 1 : 1u << 4;
+    uint32_t shift = e->e1000e ? 2 : 8;
+    wr(e, REG_EERD, 1u | word << shift);
+    uint64_t deadline = timer_deadline_ms(10);
+    for (;;) {
+        uint32_t value = rd(e, REG_EERD);
+        if (value != 0xFFFFFFFFu && (value & done)) {
+            *out = (uint16_t)(value >> 16);
+            return true;
+        }
+        if (value == 0xFFFFFFFFu || timer_ticks() >= deadline)
+            return false;
+        cpu_relax();
+    }
+}
+
+static bool mac_valid(const uint8_t mac[6])
+{
+    static const uint8_t zero[6], ones[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    return memcmp(mac, zero, 6) != 0 && memcmp(mac, ones, 6) != 0 && !(mac[0] & 1);
+}
+
+static bool read_mac(struct e1000 *e)
+{
+    uint32_t ral = rd(e, REG_RAL0), rah = rd(e, REG_RAH0);
+    uint8_t *mac = e->dev.mac;
+    for (int i = 0; i < 4; i++)
+        mac[i] = (uint8_t)(ral >> (8 * i));
+    mac[4] = (uint8_t)rah;
+    mac[5] = (uint8_t)(rah >> 8);
+    if ((rah & (1u << 31)) && mac_valid(mac))
+        return true;
+    for (uint32_t word = 0; word < 3; word++) {
+        uint16_t value;
+        if (!eeprom_read(e, word, &value))
+            return false;
+        mac[2 * word] = (uint8_t)value;
+        mac[2 * word + 1] = (uint8_t)(value >> 8);
+    }
+    if (!mac_valid(mac))
+        return false;
+    /* Tell the receive filter our address (AV: "address valid"). */
+    wr(e, REG_RAL0, (uint32_t)mac[0] | (uint32_t)mac[1] << 8 | (uint32_t)mac[2] << 16 |
+                    (uint32_t)mac[3] << 24);
+    wr(e, REG_RAH0, (uint32_t)mac[4] | (uint32_t)mac[5] << 8 | 1u << 31);
+    return true;
+}
+
+/* -------------------------------------------------------- send, receive -- */
+
+static int e1000_transmit(struct netdev *dev, const void *frame, size_t length)
+{
+    struct e1000 *e = dev->driver_data;
+    if (e->dead)
+        return -EIO;
+    if (!dev->link_up)
+        return -ENETDOWN;
+    uint64_t flags = spin_lock_irqsave(&e->tx_lock);
+    uint32_t i = e->tx_tail;
+    volatile struct tx_desc *d = &e->tx[i];
+    if (!(d->status & DESC_DD)) {
+        spin_unlock_irqrestore(&e->tx_lock, flags);
+        return -EAGAIN;                         /* all slots still being sent */
+    }
+    uint8_t *buffer = e->tx_buffers + (size_t)i * BUFFER_SIZE;
+    memcpy(buffer, frame, length);
+    if (length < ETH_FRAME_MIN) {
+        memset(buffer + length, 0, ETH_FRAME_MIN - length);
+        length = ETH_FRAME_MIN;
+    }
+    d->address = e->tx_buffers_phys + (uint64_t)i * BUFFER_SIZE;
+    d->length = (uint16_t)length;
+    d->cso = 0;
+    d->css = 0;
+    d->special = 0;
+    d->cmd = TX_CMD_EOP | TX_CMD_IFCS | TX_CMD_RS;
+    d->status = 0;
+    e->tx_tail = (i + 1) % TX_COUNT;
+    /* The descriptor must be complete in RAM before the card hears of it. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    wr(e, REG_TDT, e->tx_tail);
+    spin_unlock_irqrestore(&e->tx_lock, flags);
+    return 0;
+}
+
+static void update_link(struct e1000 *e)
+{
+    uint32_t status = rd(e, REG_STATUS);
+    if (status == 0xFFFFFFFFu) {
+        if (!e->dead)
+            klog_warn("%s: the network card stopped answering", e->dev.ifname);
+        e->dead = true;
+        netdev_set_link(&e->dev, false, 0, false);
+        return;
+    }
+    static const uint32_t speeds[4] = { 10, 100, 1000, 1000 };
+    netdev_set_link(&e->dev, (status & STATUS_LU) != 0, speeds[STATUS_SPEED(status)],
+                    (status & STATUS_FD) != 0);
+}
+
+static void e1000_poll(struct netdev *dev)
+{
+    struct e1000 *e = dev->driver_data;
+    if (e->dead)
+        return;
+    update_link(e);
+    if (e->dead)
+        return;
+    /* At most one lap of the ring per poll, so a flood can't keep the
+     * thread here forever. */
+    for (int n = 0; n < RX_COUNT; n++) {
+        uint32_t i = e->rx_next;
+        volatile struct rx_desc *d = &e->rx[i];
+        uint8_t status = d->status;
+        if (!(status & DESC_DD))
+            break;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);    /* status before the data */
+        uint16_t length = d->length;
+        if (d->errors != 0 || !(status & RX_EOP) || length > BUFFER_SIZE)
+            netdev_count_rx_error(dev);         /* bad CRC, or a frame in pieces */
+        else
+            netdev_receive(dev, e->rx_buffers + (size_t)i * BUFFER_SIZE, length);
+        d->status = 0;
+        d->errors = 0;
+        e->rx_next = (i + 1) % RX_COUNT;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        wr(e, REG_RDT, i);                      /* give the buffer back */
+    }
+}
+
+static const struct netdev_ops e1000_ops = {
+    .transmit = e1000_transmit,
+    .poll = e1000_poll,
+};
+
+/* The interrupt: reading ICR tells what happened AND quietens the card.
+ * The net thread does the rest. */
+static bool e1000_irq(void *context)
+{
+    struct e1000 *e = context;
+    uint32_t cause = rd(e, REG_ICR);
+    if (cause == 0 || cause == 0xFFFFFFFFu || !(cause & INT_WANTED))
+        return false;                           /* not us (a shared line) */
+    __atomic_fetch_add(&e->dev.interrupts, 1, __ATOMIC_RELAXED);
+    netdev_kick();
+    return true;
+}
+
+/* ----------------------------------------------------------- starting -- */
+
+/*
+ * Reset the card and bring it up. `e->regs` may be a fake page of RAM in
+ * the tests: whatever the "card" does, this returns within the time limits.
+ * Returns NULL, or what went wrong.
+ */
+static const char *e1000_start(struct e1000 *e)
+{
+    if (rd(e, REG_STATUS) == 0xFFFFFFFFu)
+        return "the card does not answer (registers read all ones)";
+    /* No interrupts during the reset; then the reset itself. Intel: wait
+     * at least a microsecond before touching the card again. */
+    wr(e, REG_IMC, 0xFFFFFFFFu);
+    wr(e, REG_CTRL, rd(e, REG_CTRL) | CTRL_RST);
+    thread_sleep_ms(2);
+    if (!netdev_wait_reg32(e->regs + REG_CTRL, CTRL_RST, 0, RESET_TIMEOUT_MS))
+        return "the card does not come out of reset";
+    wr(e, REG_IMC, 0xFFFFFFFFu);
+    (void)rd(e, REG_ICR);
+
+    /* Link: let the PHY negotiate the speed by itself. */
+    uint32_t ctrl = rd(e, REG_CTRL);
+    ctrl |= CTRL_SLU | CTRL_ASDE;
+    ctrl &= ~(CTRL_LRST | CTRL_PHY_RST | CTRL_ILOS | CTRL_VME);
+    wr(e, REG_CTRL, ctrl);
+
+    if (!read_mac(e))
+        return "no valid MAC address (EEPROM unreadable)";
+    for (int i = 0; i < 128; i++)
+        wr(e, REG_MTA + 4 * i, 0);              /* no multicast */
+
+    /* DMA memory: the two rings (one page each) and their buffers. */
+    e->rx_phys = pmm_alloc_page_zeroed();
+    e->tx_phys = pmm_alloc_page_zeroed();
+    e->rx_buffers_phys = pmm_alloc_pages(RX_COUNT * BUFFER_SIZE / PAGE_SIZE);
+    e->tx_buffers_phys = pmm_alloc_pages(TX_COUNT * BUFFER_SIZE / PAGE_SIZE);
+    if (!e->rx_phys || !e->tx_phys || !e->rx_buffers_phys || !e->tx_buffers_phys)
+        return "out of memory for the rings";
+    e->rx = phys_to_virt(e->rx_phys);
+    e->tx = phys_to_virt(e->tx_phys);
+    e->rx_buffers = phys_to_virt(e->rx_buffers_phys);
+    e->tx_buffers = phys_to_virt(e->tx_buffers_phys);
+
+    /* Receive: every buffer to the card (HEAD 0, TAIL at the last one -
+     * one slot always stays empty, so "full" and "empty" differ). */
+    for (uint32_t i = 0; i < RX_COUNT; i++)
+        e->rx[i].address = e->rx_buffers_phys + (uint64_t)i * BUFFER_SIZE;
+    wr(e, REG_RDBAL, (uint32_t)e->rx_phys);
+    wr(e, REG_RDBAH, (uint32_t)(e->rx_phys >> 32));
+    wr(e, REG_RDLEN, RX_COUNT * sizeof(struct rx_desc));
+    wr(e, REG_RDH, 0);
+    wr(e, REG_RDT, RX_COUNT - 1);
+    e->rx_next = 0;
+    wr(e, REG_RCTL, RCTL_EN | RCTL_BAM | RCTL_BSIZE_2048 | RCTL_SECRC);
+
+    /* Send: every slot free (DD set, as if already sent). */
+    for (uint32_t i = 0; i < TX_COUNT; i++)
+        e->tx[i].status = DESC_DD;
+    wr(e, REG_TDBAL, (uint32_t)e->tx_phys);
+    wr(e, REG_TDBAH, (uint32_t)(e->tx_phys >> 32));
+    wr(e, REG_TDLEN, TX_COUNT * sizeof(struct tx_desc));
+    wr(e, REG_TDH, 0);
+    wr(e, REG_TDT, 0);
+    e->tx_tail = 0;
+    wr(e, REG_TIPG, 0x0060200A);                /* Intel's gaps between frames */
+    wr(e, REG_TCTL, TCTL_EN | TCTL_PSP | TCTL_CT | TCTL_COLD);
+    return NULL;
+}
+
+/* Give the memory back after a failed start (the card is reset first, so
+ * it no longer reads or writes it). */
+static void e1000_cleanup(struct e1000 *e)
+{
+    if (e->regs != NULL && rd(e, REG_STATUS) != 0xFFFFFFFFu) {
+        wr(e, REG_IMC, 0xFFFFFFFFu);
+        wr(e, REG_RCTL, 0);
+        wr(e, REG_TCTL, 0);
+    }
+    if (e->rx_phys)
+        pmm_free_page(e->rx_phys);
+    if (e->tx_phys)
+        pmm_free_page(e->tx_phys);
+    if (e->rx_buffers_phys)
+        pmm_free_pages(e->rx_buffers_phys, RX_COUNT * BUFFER_SIZE / PAGE_SIZE);
+    if (e->tx_buffers_phys)
+        pmm_free_pages(e->tx_buffers_phys, TX_COUNT * BUFFER_SIZE / PAGE_SIZE);
+    e->rx_phys = e->tx_phys = e->rx_buffers_phys = e->tx_buffers_phys = 0;
+}
+
+/* For the tests: start a "card" whose registers are `regs` (RAM). */
+const char *e1000_test_start(volatile uint8_t *regs, bool e1000e)
+{
+    struct e1000 e;
+    memset(&e, 0, sizeof e);
+    e.regs = regs;
+    e.e1000e = e1000e;
+    const char *problem = e1000_start(&e);
+    e1000_cleanup(&e);
+    return problem;
+}
+
+int e1000_probe(const struct pci_device *pci)
+{
+    if (pci->vendor_id != 0x8086)
+        return 0;
+    const struct model *model = NULL;
+    for (size_t i = 0; i < sizeof models / sizeof models[0]; i++)
+        if (models[i].device_id == pci->device_id)
+            model = &models[i];
+    if (model == NULL)
+        return 0;
+
+    const struct pci_bar *bar = &pci->bars[0];
+    if (bar->is_io || bar->address == 0 || bar->size < 0x10000) {
+        klog_warn("Intel %s at %02x:%02x.%u: no usable register window (BAR 0)",
+                  model->chip, pci->bus, pci->slot, pci->function);
+        return -1;
+    }
+    struct e1000 *e = kzalloc(sizeof *e);
+    if (e == NULL)
+        return -1;
+    e->pci = pci;
+    e->e1000e = model->e1000e;
+    e->tx_lock = (struct spinlock)SPINLOCK_INIT("e1000 tx");
+    e->irq = -1;
+    e->regs_size = bar->size;
+    e->regs = vmm_map_physical(bar->address, bar->size, VMM_WRITE | VMM_UNCACHED);
+    if (e->regs == NULL) {
+        kfree(e);
+        return -1;
+    }
+    pci_enable(pci, true);
+
+    const char *problem = e1000_start(e);
+    if (problem != NULL) {
+        klog_warn("Intel %s at %02x:%02x.%u: %s; not used", model->chip, pci->bus, pci->slot,
+                  pci->function, problem);
+        e1000_cleanup(e);
+        vmm_unmap_physical((void *)e->regs, e->regs_size);
+        kfree(e);
+        return -1;
+    }
+
+    struct netdev *dev = &e->dev;
+    ksnprintf(dev->name, sizeof dev->name, "Intel %s (%s)", model->chip,
+              model->e1000e ? "e1000e" : "e1000");
+    strlcpy(dev->driver, model->e1000e ? "e1000e" : "e1000", sizeof dev->driver);
+    ksnprintf(dev->location, sizeof dev->location, "%02x:%02x.%u", pci->bus, pci->slot,
+              pci->function);
+    dev->ops = &e1000_ops;
+    dev->driver_data = e;
+    if (netdev_register(dev) < 0) {
+        klog_warn("%s: more than %d network adapters; not used", dev->name, NET_ADAPTERS_MAX);
+        e1000_cleanup(e);
+        vmm_unmap_physical((void *)e->regs, e->regs_size);
+        kfree(e);
+        return -1;
+    }
+
+    /* Interrupts: the legacy line, shared - and polling in any case. */
+    if (pci->irq_line < 16 && irq_register_shared(pci->irq_line, e1000_irq, e) == 0) {
+        e->irq = pci->irq_line;
+        dev->has_irq = true;
+        wr(e, REG_IMS, INT_WANTED);
+    }
+    const uint8_t *m = dev->mac;
+    klog_ok("Network: %s at %s, %s, MAC %02x:%02x:%02x:%02x:%02x:%02x", dev->name,
+            dev->location, dev->ifname, m[0], m[1], m[2], m[3], m[4], m[5]);
+    if (e->irq >= 0)
+        klog_detail("Interrupts on IRQ %d; %d receive and %d send buffers", e->irq,
+                    RX_COUNT, TX_COUNT);
+    else
+        klog_detail("No interrupt line: the driver polls; %d receive and %d send buffers",
+                    RX_COUNT, TX_COUNT);
+    update_link(e);
+    if (!dev->link_up)
+        klog_info("%s: no link yet (cable unplugged, or still negotiating)", dev->ifname);
+    return 1;
+}

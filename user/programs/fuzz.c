@@ -14,7 +14,8 @@
  *
  * Left out, because they would end the run rather than test anything:
  * exit, spawn (random programs might run forever), power, ending other
- * programs and logging out. Calls that can wait get a zero timeout.
+ * programs and logging out. Calls that can wait get a zero timeout
+ * (also SYS_NET's ping).
  *
  * Run it as an ordinary user: then it can damage nothing but its own
  * files in /tmp (fz*), which it deletes at the end. Exit code 0 = it got
@@ -122,6 +123,7 @@ int main(int argc, char **argv)
         case SYS_INPUT_READ:     a[3] = 0; break;
         case SYS_HANDLE_WAIT:    a[2] = 0; break;
         case SYS_LOGIN:          a[0] = a[0] == LOGIN_LOGOUT ? LOGIN_INFO : a[0]; break;
+        case SYS_NET:            a[2] = 0; break;    /* a ping: don't wait */
         default: break;
         }
         syscall5(n, a[0], a[1], a[2], a[3], a[4]);

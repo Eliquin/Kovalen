@@ -54,6 +54,8 @@
 #include "drivers/timer.h"
 #include "drivers/usb/xhci.h"
 #include "drivers/nvme.h"
+#include "drivers/net/netdev.h"      /* [net] */
+#include "net/net.h"                  /* [net] */
 #include "drivers/keyboard.h"
 #include "drivers/mouse.h"
 #include "drivers/ps2.h"
@@ -590,6 +592,12 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     size_t nvme = nvme_init();
     if (sata == 0 && nvme == 0)
         klog_info("No SATA (AHCI) or NVMe disk: only the RAM file systems are available");
+
+    /* [net] Network adapters, and the stack that asks for an address
+     * (DHCP) in the background: the boot doesn't wait for the network. */
+    STEP(84, "Starting the network adapters");
+    net_init();
+    netdev_init();
 
     /* Files: /, /bin and /tmp, then the FAT32 volumes on the disks. */
     STEP(88, "Setting up the file system");

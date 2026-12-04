@@ -1,0 +1,88 @@
+/*
+ * net.h - the network stack: what turns Ethernet frames into "ping" and an
+ * address from the DHCP server. Small on purpose: Ethernet, ARP, IPv4,
+ * ICMP echo (ping, both ways), UDP only for DHCP, and a DHCP client.
+ * No TCP, no DNS, no IP fragments, no routing between adapters.
+ *
+ * THE LAYERS, from the cable up (each wraps the next in its own header):
+ *
+ *   Ethernet  [dest MAC][source MAC][type]  type 0x0806 = ARP, 0x0800 = IPv4
+ *   ARP       "who has 10.0.2.2? tell 10.0.2.15" - finds the MAC address
+ *             that belongs to an IP address on the local network
+ *   IPv4      [version, length, TTL, protocol, checksum, source IP, dest IP]
+ *   ICMP      protocol 1: echo request / echo reply = ping
+ *   UDP       protocol 17: [source port][dest port][length][checksum]
+ *   DHCP      on UDP ports 67/68: "I'm new here, give me an address"
+ *
+ * Everything received runs on the "net" thread (drivers/net/netdev.c);
+ * pings are sent from the program's thread. One spinlock (net.c) keeps
+ * the ARP cache, the pending pings and the addresses consistent.
+ *
+ * Byte order: on the wire, numbers are big-endian ("network order"); here
+ * IPv4 addresses are plain numbers (abi/net.h: 10.0.2.15 = 0x0A00020F) and
+ * be16()/be32() read and write the wire's bytes.
+ */
+#ifndef NET_NET_H
+#define NET_NET_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "abi/net.h"
+#include "drivers/net/netdev.h"
+
+#define ETHERTYPE_IPV4  0x0800
+#define ETHERTYPE_ARP   0x0806
+#define IP_PROTO_ICMP   1
+#define IP_PROTO_UDP    17
+#define IPV4_BROADCAST  0xFFFFFFFFu
+
+/* Start the stack (before the adapters, so it sees their first frames):
+ * it receives from every adapter, and asks DHCP servers for addresses as
+ * links come up. */
+void net_init(void);
+
+/* Ping `address`, waiting at most `timeout_ms`. 0 and *out filled in, or
+ * the errors listed at NET_PING in abi/net.h. */
+int net_ping(uint32_t address, uint64_t timeout_ms, struct net_ping_result *out);
+
+/* The NET_STATUS / NET_INFO answers (abi/net.h). */
+void net_get_status(struct net_status *out);
+bool net_get_adapter(size_t index, struct net_adapter_info *out);
+
+/* The system call (proc/syscall.c's table points here). */
+int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
+
+/* --- inside the stack (net.c, dhcp.c) --- */
+
+/* Wire byte order. */
+static inline uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
+static inline uint32_t be32(const uint8_t *p)
+{
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+static inline void put_be16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static inline void put_be32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+
+/* The Internet checksum (RFC 1071) over `length` bytes, folded and
+ * inverted: put it into a header whose checksum field was 0. */
+uint16_t net_checksum(const void *data, size_t length);
+
+/* Send a UDP datagram from `dev` (net lock held). `source` may be 0
+ * (DHCP before there is an address); `destination` IPV4_BROADCAST goes to
+ * every machine on the network. */
+int net_send_udp(struct netdev *dev, uint32_t source, uint32_t destination,
+                 uint16_t source_port, uint16_t destination_port,
+                 const void *data, size_t length);
+
+/* DHCP (dhcp.c), called by net.c with the net lock held. */
+void dhcp_tick(struct netdev *dev, uint64_t now_ms);
+void dhcp_receive(struct netdev *dev, const uint8_t *data, size_t length, uint64_t now_ms);
+/* Set or clear an adapter's address (logs it, and NET_STATUS changes). */
+void net_set_address(struct netdev *dev, uint32_t address, uint32_t netmask,
+                     uint32_t gateway, uint32_t dns, uint64_t lease_end_ms, bool from_dhcp);
+
+#endif
