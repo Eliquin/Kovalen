@@ -101,6 +101,7 @@ struct block_device *ramdisk_create(const char *name, uint64_t sectors)
     strlcpy(r->device.model, "RAM disk", sizeof r->device.model);
     r->device.sectors = sectors;
     r->device.ops = &ramdisk_ops;
+    r->device.bus = BLOCK_BUS_MEMORY;
     r->device.driver_data = r;
     return &r->device;
 }

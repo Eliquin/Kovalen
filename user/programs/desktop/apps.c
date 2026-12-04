@@ -30,6 +30,8 @@ const struct app apps[] = {
       "terminal", NULL, true, NULL },
     { "taskmgr", "Task Manager", "See what is running and how busy each processor is; end a program",
       "taskmgr", NULL, false, NULL },
+    { "disks", "Disks", "See the disks and their partitions; partition, format, resize, check",
+      "disk", NULL, false, NULL },
     { "imgview", "Image Viewer", "Look at pictures: zoom, move around, see the next one",
       "image", NULL, true, NULL },
     { "gfxdemo", "Graphics Demo", "Shapes, text and animation drawn by the gfx library",

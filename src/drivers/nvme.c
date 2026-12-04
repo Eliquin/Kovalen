@@ -463,6 +463,10 @@ static bool setup(const struct pci_device *pci)
     strlcpy(d->model, model, sizeof d->model);
     d->sectors = blocks << (n->block_shift - 9);
     d->read_only = !boot_cmdline_has("nvme=rw");
+    if (d->read_only)
+        strlcpy(d->read_only_reason, "started without the boot option nvme=rw",
+                sizeof d->read_only_reason);
+    d->bus = BLOCK_BUS_NVME;
     d->ops = &nvme_ops;
     d->driver_data = n;
     if (block_register(d) < 0)

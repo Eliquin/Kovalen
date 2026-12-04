@@ -58,6 +58,8 @@ static inline const char *error_name(int err)
     case ENETUNREACH: return "network unreachable";
     case EHOSTUNREACH: return "host unreachable";
     case EPROTO: return "protocol error";
+    case ESTALE: return "changed meanwhile";
+    case ECANCELED: return "cancelled";
     default:     return "unknown error";
     }
 }

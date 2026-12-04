@@ -2241,7 +2241,8 @@ static void read_label(struct fat_volume *v, const struct fat_bpb *b)
         trim_label(b->volume_label, v->label);
 }
 
-int fat_mount(struct block_device *dev, struct filesystem **out)
+static int mount_internal(struct block_device *dev, bool force_read_only,
+                          struct filesystem **out)
 {
     uint8_t *boot = kmalloc(SECTOR);
     struct fat_volume *v = kzalloc(sizeof *v);
@@ -2265,7 +2266,7 @@ int fat_mount(struct block_device *dev, struct filesystem **out)
         return err;
     }
     v->dev = dev;
-    v->read_only = dev->read_only;
+    v->read_only = dev->read_only || force_read_only;
     list_init(&v->nodes);
     v->free_count = FREE_UNKNOWN;
     v->next_free = 2;
@@ -2309,6 +2310,25 @@ int fat_mount(struct block_device *dev, struct filesystem **out)
     return 0;
 }
 
+int fat_mount(struct block_device *dev, struct filesystem **out)
+{
+    return mount_internal(dev, false, out);
+}
+
+int fat_mount_private(struct block_device *dev, bool read_only, struct filesystem **out)
+{
+    return mount_internal(dev, read_only, out);
+}
+
+void fat_unmount_private(struct filesystem *fs)
+{
+    KASSERT(fat_is_fat(fs));
+    mutex_lock(&fs->lock);
+    fat_unmount(fs);
+    mutex_unlock(&fs->lock);
+    kfree(fs);
+}
+
 /* -------------------------------------------------------------- format -- */
 
 /* Cluster size for a volume size, from Microsoft's FAT32 table. */
@@ -2343,20 +2363,45 @@ static int zero_sectors(struct block_device *dev, uint64_t start, uint64_t count
     return 0;
 }
 
-int fat_format(struct block_device *dev, const char *label)
+/* The layout of a new volume of `total` sectors whose FAT has room to
+ * grow to `grow_limit` (see fat_format_ex). -ENOSPC if FAT32 can't be. */
+struct format_layout {
+    uint64_t total;
+    uint32_t spc, fat_size;
+    uint64_t data_start, clusters;
+};
+
+static int format_plan(uint64_t sectors, uint64_t grow_limit, struct format_layout *l)
 {
-    if (dev->read_only)
-        return -EROFS;
-    if (block_in_use(dev))
-        return -EBUSY;
-    uint64_t total = dev->sectors;
+    uint64_t total = sectors;
     if (total > 0xFFFFFFFFu)
         total = 0xFFFFFFFFu;                /* FAT32's limit: 2 TiB */
+    if (total <= FORMAT_RESERVED + 64)
+        return -ENOSPC;
     uint32_t spc = format_cluster_sectors(total);
     /* Microsoft's formula for the FAT size. */
     uint64_t tmp1 = total - FORMAT_RESERVED;
     uint64_t tmp2 = (256ull * spc + FORMAT_FATS) / 2;
     uint32_t fat_size = (uint32_t)((tmp1 + tmp2 - 1) / tmp2);
+    /* Room to grow: entries for the clusters of `grow_limit` sectors, at
+     * most 1/128 of the volume per copy, at most FAT32's cluster limit. */
+    if (grow_limit > 0xFFFFFFFFu)
+        grow_limit = 0xFFFFFFFFu;
+    if (grow_limit > total) {
+        uint64_t want = (grow_limit - FORMAT_RESERVED) / spc + 2;
+        if (want > (uint64_t)FAT_MAX_CLUSTERS + 2)
+            want = (uint64_t)FAT_MAX_CLUSTERS + 2;
+        uint64_t big = (want * 4 + SECTOR - 1) / SECTOR;
+        uint64_t cap = total / 128;
+        if (big > cap)
+            big = cap;
+        if (big > fat_size) {
+            uint64_t start = FORMAT_RESERVED + (uint64_t)FORMAT_FATS * big;
+            /* Only if it still leaves a proper FAT32 volume. */
+            if (total > start + spc && (total - start) / spc >= 65525)
+                fat_size = (uint32_t)big;
+        }
+    }
     uint64_t data_start = FORMAT_RESERVED + (uint64_t)FORMAT_FATS * fat_size;
     if (total <= data_start + spc)
         return -ENOSPC;
@@ -2364,6 +2409,44 @@ int fat_format(struct block_device *dev, const char *label)
     /* Below 65525 clusters, Windows would take it for FAT16. */
     if (clusters < 65525 || clusters > FAT_MAX_CLUSTERS)
         return -ENOSPC;
+    l->total = total;
+    l->spc = spc;
+    l->fat_size = fat_size;
+    l->data_start = data_start;
+    l->clusters = clusters;
+    return 0;
+}
+
+int fat_format_fits(uint64_t sectors)
+{
+    struct format_layout l;
+    return format_plan(sectors, 0, &l);
+}
+
+static void say_progress(const struct fat_progress *p, uint32_t permille, const char *phase)
+{
+    if (p != NULL && p->report != NULL)
+        p->report(p->context, permille > 1000 ? 1000 : permille, phase);
+}
+
+int fat_format(struct block_device *dev, const char *label)
+{
+    return fat_format_ex(dev, label, 0, NULL);
+}
+
+int fat_format_ex(struct block_device *dev, const char *label, uint64_t grow_limit,
+                  const struct fat_progress *progress)
+{
+    if (dev->read_only)
+        return -EROFS;
+    if (block_in_use(dev))
+        return -EBUSY;
+    struct format_layout plan;
+    int err = format_plan(dev->sectors, grow_limit, &plan);
+    if (err < 0)
+        return err;
+    uint64_t total = plan.total, data_start = plan.data_start, clusters = plan.clusters;
+    uint32_t spc = plan.spc, fat_size = plan.fat_size;
 
     uint8_t *zero = kzalloc(FORMAT_CHUNK * SECTOR);
     uint8_t *sector = kzalloc(SECTOR);
@@ -2374,8 +2457,16 @@ int fat_format(struct block_device *dev, const char *label)
     }
 
     /* 1. Clear the reserved area, both FATs and the root cluster, so no old
-     *    data can be mistaken for directory entries. */
-    int err = zero_sectors(dev, 0, data_start + spc, zero);
+     *    data can be mistaken for directory entries. (The bulk of the
+     *    work: progress is reported as it goes.) */
+    uint64_t to_zero = data_start + spc;
+    for (uint64_t done = 0; err == 0 && done < to_zero;) {
+        uint64_t n = to_zero - done < 16 * FORMAT_CHUNK ? to_zero - done : 16 * FORMAT_CHUNK;
+        err = zero_sectors(dev, done, n, zero);
+        done += n;
+        say_progress(progress, (uint32_t)(done * 900 / to_zero),
+                     "Clearing the file allocation tables");
+    }
 
     /* 2. The boot sector. */
     char raw_label[11];
@@ -2456,8 +2547,11 @@ int fat_format(struct block_device *dev, const char *label)
         touch_modified(d);
         err = block_write(dev, data_start, 1, sector);
     }
+    say_progress(progress, 950, "Writing everything to the disk");
     if (err == 0)
         err = block_sync(dev);
+    if (err == 0)
+        say_progress(progress, 1000, "Formatted");
     kfree(zero);
     kfree(sector);
     return err;
@@ -2470,7 +2564,16 @@ struct check_state {
     bool                     repair;
     uint8_t                 *seen;      /* one bit per cluster                */
     struct fat_check_report *report;
+    const struct fat_progress *progress;
+    uint32_t                 expected_used;  /* for the progress estimate  */
 };
+
+/* Stop? Only a check that changes nothing may stop half-way. */
+static bool check_cancelled(const struct check_state *c)
+{
+    const struct fat_progress *p = c->progress;
+    return !c->repair && p != NULL && p->cancelled != NULL && p->cancelled(p->context);
+}
 
 static bool seen(struct check_state *c, uint32_t cluster)
 {
@@ -2587,6 +2690,16 @@ static int check_directory_tree(struct check_state *c)
     while (err == 0 && depth > 0) {
         uint32_t dir = stack[--depth];
         c->report->directories++;
+        /* Walking the tree is the first 70%: estimated by the clusters
+         * seen against how many are in use (FSInfo's count). */
+        if (c->expected_used > 0)
+            say_progress(c->progress, (uint32_t)((uint64_t)c->report->used_clusters * 700 /
+                                                 c->expected_used),
+                         "Checking folders and files");
+        if (check_cancelled(c)) {
+            err = -ECANCELED;
+            break;
+        }
         struct dir_scan s;
         struct fat_entry e;
         scan_start(&s, v, dir, 0);
@@ -2640,6 +2753,12 @@ static int check_directory_tree(struct check_state *c)
 
 int fat_check(struct filesystem *fs, bool repair, struct fat_check_report *out)
 {
+    return fat_check_ex(fs, repair, out, NULL);
+}
+
+int fat_check_ex(struct filesystem *fs, bool repair, struct fat_check_report *out,
+                 const struct fat_progress *progress)
+{
     KASSERT(fat_is_fat(fs));
     struct fat_volume *v = volume_of(fs);
     memset(out, 0, sizeof *out);
@@ -2648,7 +2767,9 @@ int fat_check(struct filesystem *fs, bool repair, struct fat_check_report *out)
         return -EROFS;
     if (repair && !list_empty(&v->nodes))
         return -EBUSY;
-    struct check_state c = { .v = v, .repair = repair, .report = out };
+    struct check_state c = { .v = v, .repair = repair, .report = out, .progress = progress };
+    c.expected_used = v->free_count != FREE_UNKNOWN && v->free_count < v->cluster_count
+                      ? v->cluster_count - v->free_count : v->cluster_count;
     c.seen = kzalloc(v->max_cluster / 8 + 1);
     if (c.seen == NULL)
         return -ENOMEM;
@@ -2657,6 +2778,14 @@ int fat_check(struct filesystem *fs, bool repair, struct fat_check_report *out)
     /* Every used cluster in the FAT that no file owns is lost. */
     uint32_t free = 0;
     for (uint32_t cluster = 2; err == 0 && cluster <= v->max_cluster; cluster++) {
+        if (cluster % 8192 == 0) {
+            say_progress(progress, 700 + (uint32_t)((uint64_t)cluster * 300 / v->max_cluster),
+                         "Checking the allocation table");
+            if (check_cancelled(&c)) {
+                err = -ECANCELED;
+                break;
+            }
+        }
         uint32_t value;
         err = fat_get(v, cluster, &value);
         if (err < 0)
@@ -2688,5 +2817,315 @@ int fat_check(struct filesystem *fs, bool repair, struct fat_check_report *out)
         if (err == 0 && !out->bad_chains && !out->cross_links)
             v->was_dirty = false;           /* it is consistent again */
     }
+    return err;
+}
+
+/* ------------------------------- unmounted volumes: peek, resize, label -- */
+
+/*
+ * The functions below work on a volume that is NOT mounted (the disk
+ * manager makes sure; block_in_use is checked again here). They read its
+ * geometry straight from the boot sector into a private fat_volume, which
+ * lets them use the FAT window code above. No VFS, no nodes.
+ */
+static int open_raw(struct block_device *dev, uint8_t *boot, struct fat_volume **out)
+{
+    struct fat_volume *v = kzalloc(sizeof *v);
+    if (v == NULL)
+        return -ENOMEM;
+    int err = block_read(dev, 0, 1, boot);
+    if (err == 0)
+        err = parse_boot_sector(boot, dev->sectors, v);
+    if (err < 0) {
+        kfree(v);
+        return err == -EIO ? -EIO : -EINVAL;
+    }
+    v->dev = dev;
+    v->read_only = true;
+    list_init(&v->nodes);
+    v->free_count = FREE_UNKNOWN;
+    v->next_free = 2;
+    *out = v;
+    return 0;
+}
+
+/* The most clusters the volume's FAT can describe. */
+static uint64_t fat_capacity_clusters(const struct fat_volume *v)
+{
+    uint64_t entries = (uint64_t)v->fat_size * (SECTOR / 4);
+    uint64_t clusters = entries > 2 ? entries - 2 : 0;
+    return clusters > FAT_MAX_CLUSTERS ? FAT_MAX_CLUSTERS : clusters;
+}
+
+static uint64_t volume_total(const uint8_t *boot)
+{
+    const struct fat_bpb *b = (const struct fat_bpb *)boot;
+    return b->total_sectors16 ? b->total_sectors16 : b->total_sectors32;
+}
+
+int fat_peek(struct block_device *dev, struct fat_peek *out)
+{
+    memset(out, 0, sizeof *out);
+    uint8_t *boot = kmalloc(SECTOR);
+    if (boot == NULL)
+        return -ENOMEM;
+    struct fat_volume *v;
+    int err = open_raw(dev, boot, &v);
+    if (err < 0) {
+        kfree(boot);
+        return err;
+    }
+    out->total_sectors = volume_total(boot);
+    out->cluster_size = v->cluster_size;
+    uint64_t max = v->data_start + fat_capacity_clusters(v) * v->sectors_per_cluster;
+    out->max_sectors = max > 0xFFFFFFFFu ? 0xFFFFFFFFu : max;
+    out->min_sectors = v->data_start + 65525ull * v->sectors_per_cluster;
+    uint32_t fat1 = 0;
+    out->clean = fat_raw_get(v, 1, &fat1) == 0 && (fat1 & FAT1_CLEAN);
+    read_label(v, (const struct fat_bpb *)boot);
+    strlcpy(out->label, v->label, sizeof out->label);
+    free_volume(v);
+    kfree(boot);
+    return 0;
+}
+
+static void say_why(char *why, size_t size, const char *text)
+{
+    if (why != NULL && size > 0)
+        strlcpy(why, text, size);
+}
+
+/* Write boot sector `boot` at 0 and over its backup copy (if the volume
+ * has one where it says), then sync. */
+static int write_boot_copies(struct fat_volume *v, const uint8_t *boot)
+{
+    const struct fat_bpb *b = (const struct fat_bpb *)boot;
+    int err = block_write(v->dev, 0, 1, boot);
+    if (err == 0 && b->backup_boot_sector > 0 && b->backup_boot_sector < v->reserved_sectors &&
+        b->backup_boot_sector != v->fsinfo_sector)
+        err = block_write(v->dev, b->backup_boot_sector, 1, boot);
+    if (err == 0)
+        err = block_sync(v->dev);
+    return err;
+}
+
+int fat_resize(struct block_device *dev, uint64_t sectors, char *why, size_t size)
+{
+    say_why(why, size, "");
+    if (dev->read_only)
+        return -EROFS;
+    if (block_in_use(dev))
+        return -EBUSY;
+    uint8_t *boot = kmalloc(SECTOR);
+    char text[160];
+    if (boot == NULL)
+        return -ENOMEM;
+    struct fat_volume *v;
+    int err = open_raw(dev, boot, &v);
+    if (err < 0) {
+        kfree(boot);
+        say_why(why, size, "No FAT32 volume LearnOS can use was found there.");
+        return err;
+    }
+    v->read_only = false;
+    uint32_t spc = v->sectors_per_cluster;
+    uint64_t old_clusters = v->cluster_count;
+    uint64_t new_clusters = sectors > v->data_start ? (sectors - v->data_start) / spc : 0;
+    uint64_t capacity = fat_capacity_clusters(v);
+    uint32_t fat1 = 0;
+
+    if (sectors > dev->sectors) {
+        say_why(why, size, "The partition is smaller than the size asked for.");
+        err = -EINVAL;
+    } else if (sectors > 0xFFFFFFFFu) {
+        say_why(why, size, "A FAT32 volume can't be bigger than 2 TiB.");
+        err = -ENOSPC;
+    } else if (new_clusters < 65525) {
+        ksnprintf(text, sizeof text, "That would be too small for FAT32 (at least %lu MiB).",
+                  (unsigned long)((v->data_start + 65525ull * spc + 2047) / 2048));
+        say_why(why, size, text);
+        err = -ENOSPC;
+    } else if (new_clusters > capacity) {
+        uint64_t max = v->data_start + capacity * spc;
+        ksnprintf(text, sizeof text, "This volume's allocation table has room for %lu MiB at "
+                  "most: it was formatted without more room to grow.", max / 2048);
+        say_why(why, size, text);
+        err = -ENOSPC;
+    } else if ((err = fat_raw_get(v, 1, &fat1)) < 0) {
+        say_why(why, size, "The allocation table could not be read.");
+    } else if (!(fat1 & FAT1_CLEAN)) {
+        say_why(why, size, "The volume was not unmounted cleanly. Check and repair it first.");
+        err = -EINVAL;
+    }
+
+    /* SHRINK: every cluster past the new end must be free. */
+    if (err == 0 && new_clusters < old_clusters) {
+        uint64_t highest = 0;
+        for (uint64_t c = old_clusters + 1; err == 0 && c >= 2; c--) {
+            uint32_t value;
+            err = fat_raw_get(v, (uint32_t)c, &value);
+            value &= FAT_MASK;
+            if (err == 0 && value != 0 && value != FAT_BAD) {
+                highest = c;
+                break;
+            }
+        }
+        if (err == 0 && highest >= new_clusters + 2) {
+            uint64_t need = v->data_start + (highest - 1) * spc;
+            ksnprintf(text, sizeof text, "Files are stored up to %lu MiB into the volume; it "
+                      "can't be made smaller than that (nothing is ever moved).",
+                      (need + 2047) / 2048);
+            say_why(why, size, text);
+            err = -ENOSPC;
+        }
+    }
+    /* GROW: the entries of the new clusters must say "free". They are
+     * past the old end, so nothing uses them; an old format may have left
+     * something there, which is cleared (in every copy) and synced BEFORE
+     * the boot sector makes those clusters part of the volume. */
+    if (err == 0 && new_clusters > old_clusters) {
+        for (uint64_t c = old_clusters + 2; err == 0 && c < new_clusters + 2; c++) {
+            uint32_t value;
+            err = fat_raw_get(v, (uint32_t)c, &value);
+            if (err == 0 && (value & FAT_MASK) != 0)
+                err = fat_raw_set(v, (uint32_t)c, value & ~FAT_MASK);
+        }
+        if (err == 0)
+            err = window_flush(v);
+        if (err == 0)
+            err = block_sync(dev);
+        if (err < 0)
+            say_why(why, size, "Writing the allocation table failed; the volume is unchanged.");
+    }
+    /* The size, in the boot sector and its backup: one sector each. */
+    if (err == 0) {
+        struct fat_bpb *b = (struct fat_bpb *)boot;
+        b->total_sectors16 = 0;
+        b->total_sectors32 = (uint32_t)sectors;
+        err = write_boot_copies(v, boot);
+        if (err < 0)
+            say_why(why, size, "Writing the new size to the boot sector failed. Check the "
+                    "volume.");
+    }
+    /* FSInfo's free count is now wrong: say "unknown" (it is recounted). */
+    if (err == 0 && v->fsinfo_sector != 0 && block_read(dev, v->fsinfo_sector, 1, v->io) == 0) {
+        struct fat_fsinfo *info = (struct fat_fsinfo *)v->io;
+        if (info->lead_signature == FSINFO_LEAD && info->struct_signature == FSINFO_STRUCT) {
+            info->free_count = FREE_UNKNOWN;
+            if (info->next_free >= new_clusters + 2)
+                info->next_free = FREE_UNKNOWN;
+            if (block_write(dev, v->fsinfo_sector, 1, info) == 0)
+                block_sync(dev);
+        }
+    }
+    /* Read it back from the disk itself: does it say the new size? */
+    if (err == 0) {
+        struct block_device *disk = dev->parent != NULL ? dev->parent : dev;
+        uint64_t at = dev->parent != NULL ? dev->start : 0;
+        struct fat_volume *check = kzalloc(sizeof *check);
+        if (check == NULL) {
+            err = -ENOMEM;
+        } else {
+            err = block_read_device(disk, at, 1, boot);
+            if (err == 0)
+                err = parse_boot_sector(boot, dev->sectors, check);
+            if (err == 0 && check->cluster_count != new_clusters)
+                err = -EIO;
+            kfree(check);
+        }
+        if (err < 0)
+            say_why(why, size, "The new size did not read back from the disk correctly.");
+    }
+    free_volume(v);
+    kfree(boot);
+    return err;
+}
+
+int fat_set_label(struct block_device *dev, const char *label)
+{
+    /* Label characters: what a short name may hold, and spaces. */
+    char raw[11];
+    memset(raw, ' ', sizeof raw);
+    size_t length = strlen(label);
+    if (length > 11)
+        return -ENAMETOOLONG;
+    for (size_t i = 0; i < length; i++) {
+        char c = ascii_upper(label[i]);
+        if (!short_char_ok(c) && c != ' ')
+            return -EINVAL;
+        raw[i] = c;
+    }
+    bool remove = length == 0;
+    struct fat_peek peek;
+    int err = fat_peek(dev, &peek);
+    if (err < 0)
+        return err;
+    if (!peek.clean)
+        return -EINVAL;                 /* check it first */
+
+    struct filesystem *fs;
+    err = mount_internal(dev, false, &fs);
+    if (err < 0)
+        return err;
+    struct fat_volume *v = volume_of(fs);
+    if (v->read_only) {
+        fat_unmount_private(fs);
+        return -EROFS;
+    }
+    /* 1. The root directory's volume-label entry (what Windows shows). */
+    struct dir_scan s;
+    struct fat_dirent *d;
+    uint32_t slot, found = NO_SLOT;
+    scan_start(&s, v, v->root_cluster, 0);
+    int r;
+    while ((r = scan_raw(&s, &d, &slot)) > 0 && d->name[0] != SLOT_END) {
+        if (d->name[0] != SLOT_FREE && (d->attr & ATTR_LFN_MASK) != ATTR_LFN &&
+            (d->attr & (ATTR_VOLUME_ID | ATTR_DIRECTORY)) == ATTR_VOLUME_ID) {
+            found = slot;
+            break;
+        }
+    }
+    err = r < 0 ? r : 0;
+    if (err == 0 && found != NO_SLOT) {
+        if (remove) {
+            err = slot_mark_free(v, v->root_cluster, found);
+        } else {
+            struct fat_dirent entry;
+            err = slot_read(v, v->root_cluster, found, &entry);
+            if (err == 0) {
+                memcpy(entry.name, raw, 11);
+                touch_modified(&entry);
+                err = slot_write(v, v->root_cluster, found, &entry);
+            }
+        }
+    } else if (err == 0 && !remove) {
+        uint32_t free_slot;
+        err = find_free_slots(v, v->root_cluster, 1, &free_slot);
+        if (err == 0) {
+            struct fat_dirent entry;
+            memset(&entry, 0, sizeof entry);
+            memcpy(entry.name, raw, 11);
+            entry.attr = ATTR_VOLUME_ID;
+            touch_modified(&entry);
+            err = slot_write(v, v->root_cluster, free_slot, &entry);
+        }
+    }
+    /* 2. The boot sector's copy (and its backup), where older tools look. */
+    uint8_t *boot = kmalloc(SECTOR);
+    if (err == 0 && boot == NULL)
+        err = -ENOMEM;
+    if (err == 0)
+        err = block_read(dev, 0, 1, boot);
+    if (err == 0) {
+        struct fat_bpb *b = (struct fat_bpb *)boot;
+        if (b->boot_signature == 0x29) {
+            memcpy(b->volume_label, remove ? "NO NAME    " : raw, 11);
+            err = write_boot_copies(v, boot);
+        }
+    }
+    kfree(boot);
+    if (err == 0)
+        trim_label(raw, v->label);
+    fat_unmount_private(fs);            /* syncs and marks it clean again */
     return err;
 }

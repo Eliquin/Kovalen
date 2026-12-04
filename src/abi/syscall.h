@@ -152,6 +152,9 @@ enum syscall_number {
     SYS_NET             = 62, /* (uint32_t op = NET_*, ...)               -> see abi/net.h */
     /* Drives (abi/volume.h): list them, eject one, mount it again. */
     SYS_VOLUME          = 63, /* (uint32_t op, uint64_t a, uint64_t b)    -> see abi/volume.h */
+    /* Disks (abi/disk.h): describe them (anyone); partition and format
+     * them in the background (root only). */
+    SYS_DISK            = 64, /* (uint32_t op, uint64_t a, uint64_t b)    -> see abi/disk.h */
     SYS_COUNT
 };
 

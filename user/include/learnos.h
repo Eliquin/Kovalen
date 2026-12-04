@@ -34,6 +34,7 @@
 #include "abi/display.h"
 #include "abi/net.h"
 #include "abi/volume.h"
+#include "abi/disk.h"
 #include "abi/errno.h"
 #include "abi/exceptions.h"
 #include "lib/errno.h"         /* error_name() */
@@ -249,6 +250,23 @@ static inline int volume_eject(const char *path)
 { return (int)syscall3(SYS_VOLUME, VOLUME_EJECT, path, 0); }
 static inline int volume_mount(const char *device, char *path_out)
 { return (int)syscall3(SYS_VOLUME, VOLUME_MOUNT, device, path_out); }
+
+/* Disks (abi/disk.h): the description (anyone), jobs (root). */
+static inline int disk_status(struct disk_status *out)
+{ return (int)syscall3(SYS_DISK, DISK_STATUS, out, 0); }
+static inline long disk_list(struct disk_info *out, size_t max)
+{ return syscall3(SYS_DISK, DISK_LIST, out, max); }
+static inline int disk_layout(const char *disk, struct disk_layout *out)
+{ return (int)syscall3(SYS_DISK, DISK_LAYOUT, disk, out); }
+/* > 0: the job's id; < 0: refused, req->reply says why. */
+static inline long disk_start(struct disk_request *req)
+{ return syscall3(SYS_DISK, DISK_START, req, 0); }
+static inline int disk_job(uint64_t id, struct disk_job *out)
+{ return (int)syscall3(SYS_DISK, DISK_JOB, id, out); }
+static inline int disk_cancel(uint64_t id)
+{ return (int)syscall3(SYS_DISK, DISK_CANCEL, id, 0); }
+static inline int disk_refresh(void)
+{ return (int)syscall3(SYS_DISK, DISK_REFRESH, 0, 0); }
 
 /* ---------------------------------------------------------------------------
  * Networking (abi/net.h explains the structures and every error).

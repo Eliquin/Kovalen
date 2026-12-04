@@ -307,6 +307,13 @@ static bool probe(struct msc_disk *d, const char *what)
     d->dev.sectors = d->blocks * (d->block_size / SECTOR_SIZE);
     bool protected = write_protected(t);
     d->dev.read_only = protected || !boot_cmdline_has("usbdisk=rw");
+    if (protected)
+        strlcpy(d->dev.read_only_reason, "the drive is write-protected",
+                sizeof d->dev.read_only_reason);
+    else if (d->dev.read_only)
+        strlcpy(d->dev.read_only_reason, "started without the boot option usbdisk=rw",
+                sizeof d->dev.read_only_reason);
+    d->dev.bus = BLOCK_BUS_USB;
     d->dev.ops = &msc_ops;
     d->dev.driver_data = d;
     /* usb0, usb1, ...: the first name not in use. */

@@ -1,0 +1,122 @@
+/*
+ * syscall_disk.c - SYS_DISK: describe the disks, start and follow the
+ * jobs that change them (abi/disk.h). Only copying in and out happens
+ * here; fs/diskman.c keeps the description and runs the jobs.
+ *
+ * WHO MAY
+ * Looking (STATUS, LIST, LAYOUT, JOB, REFRESH) is open to every program:
+ * the description holds nothing private (no file names, only sizes and
+ * labels). Changing (START, CANCEL) is for root alone, checked by
+ * diskman_start / diskman_cancel with the caller's credentials - so the
+ * rule holds for any way into the disk manager, not only this one.
+ */
+#include "proc/syscall_disk.h"
+#include "proc/process.h"
+#include "proc/uaccess.h"
+#include "fs/diskman.h"
+#include "abi/disk.h"
+#include "lib/errno.h"
+#include "lib/string.h"
+#include "mm/kheap.h"
+
+static int64_t disk_list(uint64_t a, uint64_t b)
+{
+    if (b > DISK_MAX)
+        b = DISK_MAX;
+    if (b > 0 && !user_range_ok(a, b * sizeof(struct disk_info)))
+        return -EFAULT;
+    struct disk_info *list = kmalloc(DISK_MAX * sizeof *list);
+    if (list == NULL)
+        return -ENOMEM;
+    size_t total = diskman_list(list, DISK_MAX);
+    size_t filled = total < b ? total : b;
+    int err = filled > 0 ? copy_to_user((void *)a, list, filled * sizeof *list) : 0;
+    kfree(list);
+    return err < 0 ? -EFAULT : (int64_t)total;
+}
+
+static int64_t disk_layout(uint64_t a, uint64_t b)
+{
+    char name[DISK_NAME_MAX];
+    long got = copy_string_from_user(name, (const char *)a, sizeof name);
+    if (got < 0)
+        return got;
+    if (!user_range_ok(b, sizeof(struct disk_layout)))
+        return -EFAULT;
+    struct disk_layout *l = kmalloc(sizeof *l);
+    if (l == NULL)
+        return -ENOMEM;
+    int err = diskman_layout(name, l);
+    if (err == 0 && copy_to_user((void *)b, l, sizeof *l) < 0)
+        err = -EFAULT;
+    kfree(l);
+    return err;
+}
+
+static int64_t disk_start(uint64_t a, const struct cred *who)
+{
+    if (!user_range_ok(a, sizeof(struct disk_request)))
+        return -EFAULT;
+    struct disk_request *req = kmalloc(sizeof *req);
+    if (req == NULL)
+        return -ENOMEM;
+    int64_t result;
+    if (copy_from_user(req, (const void *)a, sizeof *req) < 0) {
+        result = -EFAULT;
+    } else {
+        uint64_t id = 0;
+        char reply[sizeof req->reply];
+        int err = diskman_start(req, who, &id, reply, sizeof reply);
+        result = err < 0 ? err : (int64_t)id;
+        /* Why it was refused, into the caller's request. */
+        struct disk_request *user = (struct disk_request *)a;
+        if (copy_to_user(user->reply, reply, sizeof reply) < 0)
+            result = -EFAULT;
+    }
+    kfree(req);
+    return result;
+}
+
+int64_t sys_disk(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5)
+{
+    if (a4 != 0 || a5 != 0)
+        return -EINVAL;
+    struct cred me = process_cred(process_current());
+    switch (op) {
+    case DISK_STATUS: {
+        if (b != 0)
+            return -EINVAL;
+        struct disk_status status;
+        diskman_status(&status);
+        return copy_to_user((void *)a, &status, sizeof status) < 0 ? -EFAULT : 0;
+    }
+    case DISK_LIST:
+        return disk_list(a, b);
+    case DISK_LAYOUT:
+        return disk_layout(a, b);
+    case DISK_START:
+        if (b != 0)
+            return -EINVAL;
+        return disk_start(a, &me);
+    case DISK_JOB: {
+        struct disk_job job;
+        if (!user_range_ok(b, sizeof job))
+            return -EFAULT;
+        int err = diskman_job(a, &job);
+        if (err == 0 && copy_to_user((void *)b, &job, sizeof job) < 0)
+            err = -EFAULT;
+        return err;
+    }
+    case DISK_CANCEL:
+        if (b != 0)
+            return -EINVAL;
+        return diskman_cancel(a, &me);
+    case DISK_REFRESH:
+        if (a != 0 || b != 0)
+            return -EINVAL;
+        diskman_refresh();
+        return 0;
+    default:
+        return -EINVAL;
+    }
+}

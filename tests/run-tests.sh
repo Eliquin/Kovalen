@@ -17,6 +17,8 @@
 #                           is what Windows and Linux expect.
 #   build/test-scratch.img  48 MiB, marked "LEARNOS-SCRATCH-DISK" in sector
 #                           0: the AHCI tests may overwrite it.
+# Two more blank SATA disks are given partition tables by the kernel's disk
+# manager and checked by the host afterwards (see "the disk manager" below).
 # And a disk shaped like a Windows laptop's (tests/make-test-disk.sh), as
 # an NVMe SSD and again as a USB disk:
 #   build/test-windows-disk.img  GPT with FAT32, NTFS and exFAT partitions
@@ -107,6 +109,21 @@ printf 'LEARNOS-SCRATCH-DISK' | dd of="${SCRATCH_DISK}" conv=notrunc status=none
 DISK_ARGS+=(-drive "file=${SCRATCH_DISK},if=none,id=scratch,format=raw"
             -device ide-hd,drive=scratch,bus=ahci.1,serial=SCRATCH)
 
+# Two blank disks for the disk manager (src/fs/diskman_test.c): it gives
+# the first a GPT, the second an MBR, with FAT32 volumes and a file in
+# each; afterwards the host's sgdisk / sfdisk / fsck.fat / mtype judge them.
+DISKMAN_GPT="build/test-diskman-gpt.img"
+DISKMAN_MBR="build/test-diskman-mbr.img"
+rm -f "${DISKMAN_GPT}" "${DISKMAN_MBR}"
+truncate -s 300M "${DISKMAN_GPT}"
+truncate -s 512M "${DISKMAN_MBR}"
+printf 'LEARNOS-DISKMAN-GPT' | dd of="${DISKMAN_GPT}" conv=notrunc status=none
+printf 'LEARNOS-DISKMAN-MBR' | dd of="${DISKMAN_MBR}" conv=notrunc status=none
+DISK_ARGS+=(-drive "file=${DISKMAN_GPT},if=none,id=dmgpt,format=raw"
+            -device ide-hd,drive=dmgpt,bus=ahci.2,serial=DISKMANGPT
+            -drive "file=${DISKMAN_MBR},if=none,id=dmmbr,format=raw"
+            -device ide-hd,drive=dmmbr,bus=ahci.3,serial=DISKMANMBR)
+
 # A laptop-like NVMe SSD with Windows' file systems (NTFS, exFAT), made by
 # tests/make-test-disk.sh; the kernel must read every file on it back. Made
 # once (it needs FUSE), and attached read-only: the kernel must not write.
@@ -196,6 +213,64 @@ sys.stdout.buffer.write(bytes((i * 7 + i // 251) & 255 for i in range(300000)))"
         exit 1
     fi
     echo "==> host check: the USB stick is clean and the kernel's 300 KB file reads back"
+fi
+
+# The host's verdict on the disks the Disks manager partitioned.
+diskman_volume_ok() {      # image, start sector, sectors, label, text
+    local part="${1}.part"
+    dd if="$1" of="${part}" bs=512 skip="$2" count="$3" status=none
+    if [ -n "${FSCK}" ] && ! "${FSCK}" -n "${part}" >build/test-fsck.log 2>&1; then
+        cat build/test-fsck.log
+        echo "==> THE HOST'S fsck.fat FOUND ERRORS on $1 (made by the disk manager)" >&2
+        return 1
+    fi
+    if command -v mlabel >/dev/null 2>&1 &&
+            ! MTOOLS_SKIP_CHECK=1 mlabel -i "${part}" -s :: 2>/dev/null | grep -q "$4"; then
+        echo "==> the volume label on $1 is not $4" >&2
+        return 1
+    fi
+    if command -v mtype >/dev/null 2>&1 &&
+            ! MTOOLS_SKIP_CHECK=1 mtype -i "${part}" ::/HELLO.TXT 2>/dev/null | grep -q "$5"; then
+        echo "==> the file written on $1 is missing or wrong on the host side" >&2
+        return 1
+    fi
+    rm -f "${part}"
+}
+if [ "${STATUS}" = 33 ]; then
+    if command -v sgdisk >/dev/null 2>&1; then
+        if ! sgdisk -v "${DISKMAN_GPT}" 2>&1 | grep -q "No problems found"; then
+            sgdisk -v "${DISKMAN_GPT}"
+            echo "==> sgdisk FOUND PROBLEMS in the GPT the disk manager wrote" >&2
+            exit 1
+        fi
+        # p1: 1 MiB, 200 MiB, basic data, named; p2: Linux data, 64 MiB.
+        sgdisk -i 1 "${DISKMAN_GPT}" > build/test-sgdisk.log 2>&1
+        sgdisk -i 2 "${DISKMAN_GPT}" >> build/test-sgdisk.log 2>&1
+        if ! grep -q "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" build/test-sgdisk.log ||
+           ! grep -q "0FC63DAF-8483-4772-8E79-3D69D8477DE4" build/test-sgdisk.log ||
+           ! grep -q "First sector: 2048 " build/test-sgdisk.log ||
+           ! grep -q "Partition size: 409600 sectors" build/test-sgdisk.log ||
+           ! grep -q "Partition name: 'LearnOS data'" build/test-sgdisk.log; then
+            cat build/test-sgdisk.log
+            echo "==> the GPT entries the disk manager wrote are not what sgdisk expects" >&2
+            exit 1
+        fi
+        echo "==> host check: sgdisk finds the disk manager's GPT valid (both copies, CRCs)"
+    fi
+    if command -v sfdisk >/dev/null 2>&1; then
+        LAYOUT="$(sfdisk -d "${DISKMAN_MBR}" 2>/dev/null)"
+        if ! echo "${LAYOUT}" | grep -q "label: dos" ||
+           ! echo "${LAYOUT}" | grep -Eq "start= *2048, size= *819200, type=c" ||
+           ! echo "${LAYOUT}" | grep -Eq "start= *821248, size= *102400, type=c"; then
+            echo "${LAYOUT}"
+            echo "==> the MBR the disk manager wrote is not what sfdisk expects" >&2
+            exit 1
+        fi
+        echo "==> host check: sfdisk reads the disk manager's MBR as written"
+    fi
+    diskman_volume_ok "${DISKMAN_GPT}" 2048 409600 LEARNOSGPT "Disks manager (GPT)" || exit 1
+    diskman_volume_ok "${DISKMAN_MBR}" 2048 819200 LEARNOSMBR "Disks manager (MBR)" || exit 1
+    echo "==> host check: fsck.fat finds both volumes clean (one grown); the files read back"
 fi
 
 case "${STATUS}" in

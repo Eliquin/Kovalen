@@ -387,6 +387,27 @@ monolithic - see the kernel-types discussion in the project history.)
       Left open: recording, HDMI/DisplayPort audio, mixing several
       programs' sound, remembering the volume across restarts, codec
       quirks (GPIO-switched speaker amplifiers on some laptops)
+- [x] **Disks**, a disk manager (`user/programs/disks/`, kernel side in
+      `src/fs/diskman.c`, `src/block/ptable.c`, one system call `SYS_DISK`
+      (64)). New GPT or MBR tables (both GPT copies, CRCs, protective MBR,
+      1 MiB alignment, everything read back), create, delete, format
+      FAT32, grow and shrink FAT32 (the FAT is made with room to grow),
+      merge with the free space after, check and repair, labels, names and
+      types, mount and unmount, repairing a GPT from its backup copy. Each
+      change is a job on one kernel worker thread with progress and cancel;
+      the app polls and never blocks. Safety: only root; read-only disks
+      say why and refuse every change (`-EROFS`); another system's
+      partitions (EFI, MSR, NTFS/BitLocker, Windows recovery, Linux) need
+      their name typed; the kernel re-reads the table and refuses a stale
+      view (`-ESTALE`), refuses mounted volumes unless asked to unmount
+      first, claims the disk for the job, and allows one job at a time.
+      KTESTs for every operation and refusal; Linux's `sgdisk`, `sfdisk`
+      and `fsck.fat` check the tables and volumes it writes; `disks
+      --selftest` runs from the tests. Left open on purpose: editing
+      logical (extended) MBR partitions, resizing NTFS/exFAT, moving data
+      when shrinking (a shrink only gives back free clusters at the end),
+      moving a partition's start, changing the disk that holds `/home`
+      while it is in use
 - A small game or two
 
 ## What next: priorities (most important first)

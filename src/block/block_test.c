@@ -255,9 +255,10 @@ KTEST(partitions_extended_mbr_chain)
     mbr_entry(s, 0, 0x83, 63, 6000);                    /* logical 2 at 30063 */
     KCHECK_EQ(block_write(dev, 30000, 1, s), 0);
 
+    /* Numbered like Linux: logical partitions from 5 on. */
     KCHECK_EQ(block_scan_partitions(dev), 3);
-    struct block_device *p1 = block_find("ktdisk1p1"), *p2 = block_find("ktdisk1p2"),
-                        *p3 = block_find("ktdisk1p3");
+    struct block_device *p1 = block_find("ktdisk1p1"), *p2 = block_find("ktdisk1p5"),
+                        *p3 = block_find("ktdisk1p6");
     KCHECK(p1 && p2 && p3);
     KCHECK_EQ(p1->start, 2048);
     KCHECK_EQ(p2->start, 20063);
