@@ -181,9 +181,10 @@ understand all of it.
   drop-down** (icons and titles or icons only; switch, minimize, close,
   right-click menu, pinned programs, keyboard), the date and time in the
   middle with a calendar; on the right, in the style of Pear OS's menu bar,
-  the keyboard layout, your name and search, then a **power button** whose
-  pop-over (after SliTaz's panel menu) has a **brightness** slider,
-  shortcuts and Log off / Restart / Shut down, and at the very edge a
+  a **notifications bell**, the keyboard layout, your name and search,
+  then a **power button** whose pop-over (after SliTaz's panel menu) has a
+  **brightness** slider, shortcuts and Lock / Log off / Restart / Shut
+  down, and at the very edge a
   Windows 7-style strip that **shows the desktop**. **Classic**, in the
   style of Windows 7: a dark glass
   taskbar with a round Start button, program buttons (pinned and running,
@@ -191,10 +192,15 @@ understand all of it.
   calendar, and "Show desktop" in the corner; a two-column **Start menu**
   with pinned and recent programs, All Programs, **search as you type**
   (programs and pictures), links, and Shut down / Restart / Exit to
-  console; desktop icons; glass **window frames** with minimize, maximize
+  console; a clean desktop (no icons); glass **window frames** with minimize, maximize
   and close, moving, resizing from every edge, double-click to maximize,
   **Aero Snap** (drag to the top or a side), Alt+Tab, Win+D, Win+R,
-  Win+Up/Down, Alt+F4; and its own Run, About and message windows.
+  Win+Up/Down, Alt+F4; a **lock screen** (Win+L, or Lock in the power
+  pop-over: a big clock over the darkened wallpaper, the windows hidden,
+  every key held until the kernel accepts your password); **notifications**
+  - toasts in the corner that programs post with `wm_notify()` or
+  `run notify TITLE TEXT`, kept in the bell's list; and its own Run, About
+  and message windows.
   The window manager is an ordinary **user program** - a "server": other
   programs talk to it through message ports (`user/wm/protocol.h`) and
   draw into shared memory it lends them; the `wm` library hides all that
@@ -430,7 +436,9 @@ the VM has one); `/bin` and `/res` are read-only. In the Task Manager, any
 program can be ended - the desktop too: it starts again by itself. Windows move by their title
 bar and resize from any edge; drag one to the top of the screen to
 maximize it, to the left or right edge to fill that half. Alt+Tab
-switches, Win+D shows the desktop, Win+R opens Run (try `imgview /res`).
+switches, Win+D shows the desktop, Win+R opens Run (try `imgview /res`),
+Win+L locks the screen. `run notify "Hello" "from the terminal"` pops up
+a notification; the bell at the top right lists the past ones.
 In the Classic layout, rest the pointer on a taskbar button to see its
 windows. **Shut down** (the power button at the right of the panel, or
 Start → Shut down) saves the disks and powers off; the arrow next to it has Restart

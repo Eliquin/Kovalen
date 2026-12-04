@@ -242,7 +242,7 @@ monolithic - see the kernel-types discussion in the project history.)
 - [ ] Screens with 16 or 24 bits per pixel (some old graphics cards, e.g.
       QEMU's Cirrus): today the kernel says why and uses the serial port
       only. VMware's SVGA always offers 32 bits, so this is low priority
-- [x] Desktop, in the style of Windows 7: wallpaper, desktop icons, glass
+- [x] Desktop, in the style of Windows 7: wallpaper, glass
       taskbar with grouped program buttons and live thumbnails, clock and
       calendar, Start menu with search, Run / About / message windows
 - [x] **Pantheon layout** (the default; after ByteShell's Pantheon layout):
@@ -255,8 +255,11 @@ monolithic - see the kernel-types discussion in the project history.)
 - [x] Panel right side: keyboard layout, user, search; a power button with
       a pop-over (software brightness, shortcuts, power) and a
       show-desktop strip at the edge
-- [x] Right-click menus: on the desktop (its icons and the empty
-      desktop) and in Files (items, the empty list, the places; Menu key,
+- [x] A lock screen (Win+L, Lock in the power pop-over; the kernel checks
+      the password: `LOGIN_UNLOCK`, only for the session's desktop) and
+      notifications (toasts, the panel's bell; `wm_notify`, `run notify`).
+      The desktop has no icons any more: apps start from the launcher
+- [x] Right-click menus: on the empty desktop and in Files (items, the empty list, the places; Menu key,
       Shift+F10); a **Properties** window (`files --properties PATH`,
       Alt+Enter): type, location, size (a folder's counted live, without
       freezing), dates, a volume's used / free space, and the permissions
