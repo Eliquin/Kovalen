@@ -145,6 +145,23 @@ understand all of it.
   volumes there.)
   Programs use files through system calls; `fsck` checks and repairs a
   volume; `shutdown` writes everything and powers off through ACPI
+- **Disks**, a disk manager (Applications > Disks, or `disks` in the
+  launcher): every disk with a map of its partitions and free space, and a
+  table of volumes (label, type, file system, size, use, mount point).
+  Root can make a new **GPT or MBR** partition table, **create**,
+  **delete**, **format** (FAT32), **grow and shrink** a FAT32 volume,
+  **merge** it with the free space after it, **check and repair** it,
+  rename it, change a partition's type, mount and unmount, and repair a
+  GPT whose first copy is damaged from its backup. Every change runs as a
+  kernel job with progress and **Cancel**; the window never waits for the
+  disk. **Safety first**: a read-only disk (an NVMe or USB disk without
+  `nvme=rw` / `usbdisk=rw`) shows why and offers no change; another
+  system's partitions - EFI, Microsoft reserved, NTFS/BitLocker, Windows
+  recovery, Linux - are marked with a shield and need their name typed
+  before they can be deleted or formatted; every dialog says what will be
+  lost; the kernel checks everything again (one job at a time, the disk
+  claimed, the table re-read and compared with what the window saw, both
+  GPT copies written and read back), and only root may change anything
 - **Sound**: an **Intel High Definition Audio** driver (the sound chip
   of practically every PC since 2005, and QEMU's `intel-hda`): it resets
   the controller, talks to the codecs through the CORB/RIRB command rings
@@ -406,6 +423,10 @@ Read the files in the order the computer runs them:
 | 93 | `src/net/dhcp.c`, `src/abi/net.h` | **DHCP:** four messages to get an address, leases and renewal; the one system call (`SYS_NET`) behind `ifconfig`, `ping` and a panel's network icon |
 | 94 | `src/drivers/audio/hda.h`, `hda.c`, `hda_codec.c` | **Sound:** HD Audio's controller (link reset, CORB/RIRB, stream descriptors and buffer descriptor lists) and its codecs (verbs, a graph of widgets, finding a path from a pin back to a DAC) |
 | 95 | `src/drivers/audio/audio.c`, `src/proc/syscall_audio.c`, `user/lib/audio.c` | Playing without interrupts: a ring the hardware loops over, silence behind it; the volume rule; making a chime from sine waves |
+| 96 | `src/block/ptable.h`, `ptable.c` | **Partition tables, written:** GPT's two copies, CRCs and protective MBR; MBR entries; 1 MiB alignment; reading back what was written |
+| 97 | `src/fs/diskman.h`, `diskman.c`, `src/abi/disk.h` | **The disk manager:** snapshots of every disk, one job at a time on a worker thread, claims, checks against a stale view, protected partitions, progress and cancel |
+| 98 | `src/proc/syscall_disk.c` | `SYS_DISK`: copying a request in and a reply out; only root may start a change |
+| 99 | `user/programs/disks/disks.h`, `model.c`, `main.c`, `ui.c` | **Disks:** a model without drawing (what is allowed and why, what will be lost, typed confirmations), a window that never waits for the disk |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -709,6 +730,17 @@ sparse and fragmented files and folders of thousands of names. It is
 attached twice, as an NVMe SSD and as a USB disk, and every file must read
 back exactly as Linux wrote it. Inside LearnOS, `run filetest /disk`
 tests the file system calls on the disk from a user program.
+
+The disk manager gets two more SATA disks of its own. Kernel tests make a
+GPT on one and an MBR on the other, create and format partitions on them,
+and afterwards Linux checks LearnOS's work: `sgdisk -v` must find no
+problem in the GPT (both copies, the CRCs, the protective MBR), `sgdisk -i`
+and `sfdisk --dump` must show the partitions where they were asked for, and
+`fsck.fat` and `mtype` must find clean volumes with the file written into
+them. Further tests grow and shrink volumes full of files, damage tables,
+try every refusal (read-only, mounted, protected, not root, out of place,
+a stale view, a second job) and cancel jobs; `disks --selftest` checks the
+app's own rules, and the fuzzer may call `SYS_DISK` only to read.
 
 The input tests feed made-up scancodes, mouse bytes and key events through
 the decoders, the layouts and the input hub, and check that QEMU's PS/2

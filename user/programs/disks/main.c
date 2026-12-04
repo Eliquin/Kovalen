@@ -1447,8 +1447,8 @@ static void draw_map(struct gfx_surface *s, const struct layout *l)
 
 /* The table's columns: header text and share of the width (in 1/100). */
 static const struct { const char *title; int share; } columns[] = {
-    { "Device", 13 }, { "Label / name", 19 }, { "Type", 20 }, { "File system", 11 },
-    { "Size", 10 }, { "Used", 10 }, { "Mounted at", 17 },
+    { "Device", 12 }, { "Label / name", 17 }, { "Type", 19 }, { "File system", 11 },
+    { "Size", 9 }, { "Used", 15 }, { "Mounted at", 17 },
 };
 #define COLUMN_COUNT (sizeof columns / sizeof columns[0])
 
