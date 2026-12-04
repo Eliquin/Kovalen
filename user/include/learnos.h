@@ -232,6 +232,9 @@ static inline long terminal_write(int handle, const void *data, size_t size, uns
 /* Logging in (only the login screen may LOGIN_TRY), and logging off. */
 static inline int login_info(struct login_info *info)
 { return (int)syscall4(SYS_LOGIN, LOGIN_INFO, 0, 0, info); }
+/* The desktop's lock screen: is this the logged-in user's password? */
+static inline int login_unlock(const char *password)
+{ return (int)syscall4(SYS_LOGIN, LOGIN_UNLOCK, 0, password, 0); }
 static inline int login_try(const char *name, const char *password)
 { return (int)syscall4(SYS_LOGIN, LOGIN_TRY, name, password, 0); }
 static inline int logout(void)

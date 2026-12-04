@@ -138,7 +138,10 @@ enum syscall_number {
      * (the program should exit now: the session takes over), -EACCES =
      * wrong name or password (after a delay), -EPERM = not the login
      * screen. LOGIN_LOGOUT: end the session of whoever is logged in -
-     * only they (or root) may. */
+     * only they (or root) may. LOGIN_UNLOCK: is `password` the logged-in
+     * user's? Only the session's desktop may ask (its lock screen):
+     * 0 = yes, -EACCES = no (after the same delay as a wrong login),
+     * -EPERM = not the desktop, -ENOENT = nobody logged in. */
     SYS_LOGIN           = 60, /* (uint32_t op, const char *name, const char *password,
                                *  struct login_info *info)                -> 0 */
     SYS_COUNT
@@ -148,6 +151,7 @@ enum syscall_number {
 #define LOGIN_INFO    0u
 #define LOGIN_TRY     1u
 #define LOGIN_LOGOUT  2u
+#define LOGIN_UNLOCK  3u
 #define LOGIN_FLAG_DEFAULT_ROOT 1u      /* root's password is still "toor"     */
 #define LOGIN_FLAG_IN_MEMORY    2u      /* no disk: accounts and homes are
                                          * forgotten at shutdown              */

@@ -377,12 +377,15 @@ static void on_pointer(const struct input_event *e)
     bool pressed = (e->changed & e->buttons) != 0;
     desktop.closed_by_press = POPUP_NONE;
 
+    if (lock_pointer(e)) {
+        set_cursor(WM_CURSOR_ARROW, e->x, e->y);
+        return;
+    }
     if (windows_dragging()) {
         windows_pointer(e);
     } else if (popup.kind != POPUP_NONE &&
                (popup.grabbed || gfx_rect_contains(popup.rect, e->x, e->y))) {
         windows_pointer_away(e);
-        desktop_icons_leave();
         if (popup.pointer != NULL)
             popup.pointer(e);
     } else {
@@ -400,10 +403,9 @@ static void on_pointer(const struct input_event *e)
         }
         if (bar_pointer(e)) {
             windows_pointer_away(e);
-            desktop_icons_leave();
         } else if (windows_pointer(e)) {
-            desktop_icons_leave();
-        } else if (!desktop_icons_pointer(e) && (e->changed & BUTTON_RIGHT) &&
+            /* used by a window */
+        } else if ((e->changed & BUTTON_RIGHT) &&
                    !(e->buttons & BUTTON_RIGHT)) {
             /* Right-click on the empty desktop. */
             static const struct menu_item items[DM_COUNT] = {
@@ -437,6 +439,10 @@ static void on_key(const struct input_event *e)
 {
     desktop.modifiers = e->modifiers;
     bool press = e->action != KEY_ACTION_RELEASE;   /* press or repeat */
+    if (lock_key(e)) {
+        super_alone = false;
+        return;
+    }
 
     /* The Windows key alone opens the Start menu (or the launcher) - on its RELEASE, so
      * that Win+D and friends don't. */
@@ -469,6 +475,9 @@ static void on_key(const struct input_event *e)
         case KEY_R:
             popup_close();
             run_dialog_open();
+            return;
+        case KEY_L:
+            lock_screen();
             return;
         case KEY_UP:
             if (w != NULL && !w->maximized && (w->flags & WM_FLAG_RESIZABLE))
@@ -691,6 +700,7 @@ int main(int argc, char **argv)
 
         /* Timed things: the clock, delayed pop-ups, "(Not Responding)",
          * finished programs. Each says when it next needs us. */
+        lock_tick();
         uint64_t timeout = bar_tick();
         uint64_t t = windows_tick();
         if (t < timeout)

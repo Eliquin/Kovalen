@@ -232,6 +232,30 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
             session_request_logout();
         return err;
     }
+    if (op == LOGIN_UNLOCK) {
+        /* The desktop's lock screen: only it may ask, and only about the
+         * user logged in (whose name it doesn't even pass). A wrong
+         * password costs the same delay as at the login screen, so this
+         * is no faster way to guess. */
+        char who_name[ACCOUNT_NAME_MAX], secret[ACCOUNT_PASSWORD_MAX + 1];
+        uint64_t f = spin_lock_irqsave(&state_lock);
+        bool is_desktop = me != NULL && desktop_pid != 0 && process_pid(me) == desktop_pid;
+        bool someone = logged_in;
+        strlcpy(who_name, user_name, sizeof who_name);
+        spin_unlock_irqrestore(&state_lock, f);
+        if (!is_desktop)
+            return -EPERM;
+        if (!someone)
+            return -ENOENT;
+        long got = copy_string_from_user(secret, password, sizeof secret);
+        if (got < 0) {
+            secure_zero(secret, sizeof secret);
+            return got == -ENAMETOOLONG ? -EACCES : got;
+        }
+        int verdict = account_check_password(who_name, secret, NULL);
+        secure_zero(secret, sizeof secret);
+        return verdict;
+    }
     if (op != LOGIN_TRY)
         return -EINVAL;
 

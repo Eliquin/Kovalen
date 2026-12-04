@@ -40,7 +40,7 @@ static int brightness = BRIGHT_MAX;     /* per cent */
 enum target {
     T_NONE, T_GEAR, T_SLIDER,
     T_TILE0, T_TILE1, T_TILE2, T_TILE3,
-    T_LOG_OFF, T_RESTART, T_SHUT_DOWN,
+    T_LOCK, T_LOG_OFF, T_RESTART, T_SHUT_DOWN,
 };
 
 static struct {
@@ -114,9 +114,9 @@ static struct gfx_rect tile_rect(int i)
     return gfx_rect_make(popup.rect.x + PAD + i * w, tiles_y() + 8, w, TILES_H - 16);
 }
 
-static struct gfx_rect power_tile(int i)            /* 0 log off, 1 restart, 2 shut down */
+static struct gfx_rect power_tile(int i)    /* 0 lock, 1 log off, 2 restart, 3 shut down */
 {
-    int32_t w = (popup.rect.w - 2 * PAD) / 3;
+    int32_t w = (popup.rect.w - 2 * PAD) / 4;
     return gfx_rect_make(popup.rect.x + PAD + i * w, power_y() + 8, w, POWER_H - 16);
 }
 
@@ -129,9 +129,9 @@ static enum target target_at(int32_t x, int32_t y)
     for (int i = 0; i < 4; i++)
         if (gfx_rect_contains(tile_rect(i), x, y))
             return (enum target)(T_TILE0 + i);
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < 4; i++)
         if (gfx_rect_contains(power_tile(i), x, y))
-            return (enum target)(T_LOG_OFF + i);
+            return (enum target)(T_LOCK + i);
     return T_NONE;
 }
 
@@ -206,6 +206,16 @@ static void draw_log_off(struct gfx_surface *s, float cx, float cy, uint32_t col
     gfx_draw_line_smooth(s, cx - 3.0f, cy, cx + 8.0f, cy, 1.9f, color);
     gfx_draw_line_smooth(s, cx + 8.0f, cy, cx + 4.0f, cy - 4.0f, 1.9f, color);
     gfx_draw_line_smooth(s, cx + 8.0f, cy, cx + 4.0f, cy + 4.0f, 1.9f, color);
+}
+
+static void draw_padlock(struct gfx_surface *s, float cx, float cy, uint32_t color)
+{
+    gfx_fill_round_rect(s, gfx_rect_make((int32_t)cx - 8, (int32_t)cy - 2, 16, 12), 2, color);
+    gfx_draw_line_smooth(s, cx - 5.0f, cy - 2.0f, cx - 5.0f, cy - 6.0f, 1.9f, color);
+    gfx_draw_line_smooth(s, cx + 5.0f, cy - 2.0f, cx + 5.0f, cy - 6.0f, 1.9f, color);
+    gfx_draw_line_smooth(s, cx - 5.0f, cy - 6.0f, cx - 3.0f, cy - 9.0f, 1.9f, color);
+    gfx_draw_line_smooth(s, cx + 5.0f, cy - 6.0f, cx + 3.0f, cy - 9.0f, 1.9f, color);
+    gfx_draw_line_smooth(s, cx - 3.0f, cy - 9.0f, cx + 3.0f, cy - 9.0f, 1.9f, color);
 }
 
 static int app_by_program(const char *program)
@@ -297,19 +307,21 @@ static void quick_draw(struct gfx_surface *s)
     separator(s, power_y());
 
     /* Power: big round buttons; Shut down turns red under the pointer. */
-    static const char *const names[3] = { "Log off", "Restart", "Shut down" };
-    for (int i = 0; i < 3; i++) {
+    static const char *const names[4] = { "Lock", "Log off", "Restart", "Shut down" };
+    for (int i = 0; i < 4; i++) {
         struct gfx_rect r = power_tile(i);
-        enum target me = (enum target)(T_LOG_OFF + i);
+        enum target me = (enum target)(T_LOCK + i);
         bool hot = q.hover == me, down = hot && q.pressed == me;
         float cx = (float)r.x + (float)r.w / 2.0f, cy = (float)r.y + 22.0f;
         uint32_t back = gfx_rgba(255, 255, 255, hot ? (down ? 0x3A : 0x26) : 0x12);
-        if (hot && i == 2)
+        if (hot && i == 3)
             back = down ? gfx_rgb(0xA0, 0x28, 0x1C) : gfx_rgb(0xD8, 0x3B, 0x2B);
         gfx_fill_circle(s, cx, cy, 20.0f, back);
         if (i == 0)
-            draw_log_off(s, cx, cy, FLAT_TEXT);
+            draw_padlock(s, cx, cy, FLAT_TEXT);
         else if (i == 1)
+            draw_log_off(s, cx, cy, FLAT_TEXT);
+        else if (i == 2)
             draw_restart(s, cx, cy, 8.0f, FLAT_TEXT);
         else
             draw_power(s, cx, cy + 1.0f, 8.0f, FLAT_TEXT);
@@ -334,7 +346,7 @@ static void slider_to(int32_t x)
 
 static void act(enum target t)
 {
-    if (t == T_GEAR || (t >= T_TILE0 && t <= T_TILE3) || t >= T_LOG_OFF)
+    if (t == T_GEAR || (t >= T_TILE0 && t <= T_TILE3) || t >= T_LOCK)
         popup_close();
     switch (t) {
     case T_GEAR:
@@ -348,6 +360,7 @@ static void act(enum target t)
             app_launch(app_by_program(program), NULL);
         break;
     }
+    case T_LOCK:      lock_screen(); break;
     case T_LOG_OFF:   log_off(); break;
     case T_RESTART:   power_action(POWER_RESTART); break;
     case T_SHUT_DOWN: power_action(POWER_OFF); break;

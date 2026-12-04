@@ -328,12 +328,6 @@ void compose(void);
 /* Where windows go: the screen less the panel or taskbar. */
 struct gfx_rect work_area(void);
 
-/* ------------------------------------------------------- desktop icons -- */
-
-void desktop_icons_draw(struct gfx_surface *s);
-bool desktop_icons_pointer(const struct input_event *e);
-void desktop_icons_leave(void);
-
 /* ------------------------------------------------------------ taskbar -- */
 
 struct gfx_rect taskbar_rect(void);
@@ -442,6 +436,15 @@ void about_open(void);
 void power_action(unsigned action);
 /* Log off: the session ends, the login screen comes back. */
 void log_off(void);
+
+/* The lock screen (lock.c): covers everything and takes all input until
+ * the user's password is typed. */
+void lock_screen(void);
+bool lock_active(void);
+void lock_draw(struct gfx_surface *s);
+bool lock_key(const struct input_event *e);
+bool lock_pointer(const struct input_event *e);
+void lock_tick(void);
 
 /* ------------------------------------------------------------- ui.c -- */
 

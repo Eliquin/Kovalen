@@ -171,4 +171,6 @@ KTEST(login_is_refused_to_anyone_but_the_login_screen)
      * user/programs/permtest.c). */
     KCHECK_EQ(session_sys_login(LOGIN_TRY, "root", "toor", NULL), -EPERM);
     KCHECK_EQ(session_sys_login(99, NULL, NULL, NULL), -EINVAL);
+    /* Nor the desktop: no unlocking (no password oracle for others). */
+    KCHECK_EQ(session_sys_login(LOGIN_UNLOCK, NULL, "toor", NULL), -EPERM);
 }
