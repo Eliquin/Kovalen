@@ -233,7 +233,10 @@ static void alice_writes(struct ktest_context *ktest_ctx)
     KCHECK_EQ(vfs_rmdir(HOMES "/ktbob/Private"), -ENOENT);
     KCHECK_EQ(vfs_rename(HOMES "/ktalice/a.txt", HOMES "/ktbob/a.txt"), -ENOENT);
     KCHECK_EQ(vfs_rename(HOMES "/ktbob/b.txt", HOMES "/ktalice/b.txt"), -ENOENT);
-    KCHECK_EQ(vfs_rename(HOMES "/ktbob", HOMES "/ktalice/bob"), -ENOENT);
+    /* Home itself isn't hers to change: refused before any name is
+     * looked at - the same answer as for a home that doesn't exist. */
+    KCHECK_EQ(vfs_rename(HOMES "/ktbob", HOMES "/ktalice/bob"), -EACCES);
+    KCHECK_EQ(vfs_rename(HOMES "/ktnobody", HOMES "/ktalice/bob"), -EACCES);
     KCHECK_EQ(vfs_chmod(HOMES "/ktbob", 0777), -ENOENT);
     KCHECK_EQ(vfs_chmod(HOMES "/ktbob/b.txt", 0777), -ENOENT);
 
