@@ -31,6 +31,7 @@
 #include "proc/syscall_input.h"
 #include "proc/syscall_display.h"
 #include "proc/syscall_wait.h"
+#include "proc/syscall_audio.h"     /* SYS_AUDIO */
 #include "proc/clipboard.h"
 #include "net/net.h"                 /* SYS_NET [net] */
 #include "abi/file.h"
@@ -771,6 +772,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_CLIPBOARD_GET]   = sys_clipboard_get,
     [SYS_CLIPBOARD_INFO]  = sys_clipboard_info,
     [SYS_CLIPBOARD_CLEAR] = sys_clipboard_clear,
+    [SYS_AUDIO]           = sys_audio,          /* proc/syscall_audio.c */
     [SYS_NET]             = net_syscall,         /* net/net.c [net] */
 };
 

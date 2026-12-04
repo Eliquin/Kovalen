@@ -140,6 +140,17 @@ understand all of it.
   volumes there.)
   Programs use files through system calls; `fsck` checks and repairs a
   volume; `shutdown` writes everything and powers off through ACPI
+- **Sound**: an **Intel High Definition Audio** driver (the sound chip
+  of practically every PC since 2005, and QEMU's `intel-hda`): it resets
+  the controller, talks to the codecs through the CORB/RIRB command rings
+  (or immediate commands), reads each codec's graph of widgets and picks
+  the outputs itself - built-in speakers, headphones, line out - by the
+  firmware's pin descriptions; switches the speakers off while headphones
+  are plugged in. 48 kHz 16-bit stereo through one DMA stream; volume
+  0-100 % on the codec's amplifier, and mute. Programs: `volume` (show,
+  `volume 70`, `volume +10`, `mute`, `unmute`), `beep` (a two-note chime,
+  or `beep 440`) and `play file.wav`; one system call, `SYS_AUDIO`
+  (`src/abi/audio.h`). No sound card is fine: the boot logs it and goes on
 - **Keyboard and mouse**: a PS/2 controller driver; every key (arrows,
   F-keys, keypad, Pause...), key releases and repeats, the lock LEDs, and
   keyboard layouts (US, UK, German, French, Spanish, with dead keys: ^ then
@@ -157,7 +168,7 @@ understand all of it.
   (measured against the ACPI PM timer) on laptops whose PIT is switched
   off; real-time clock (the date), PS/2 keyboard
   and mouse, USB keyboards, mice and disks (xHCI controllers), VMware
-  pointer, PCI, AHCI (SATA), NVMe, network cards (Intel e1000/e1000e,
+  pointer, PCI, AHCI (SATA), NVMe, HD Audio, network cards (Intel e1000/e1000e,
   Realtek RTL8111/8168), ACPI power-off
 - **Networking**: drivers for the Intel e1000 and e1000e (what QEMU,
   VirtualBox and VMware emulate) and the Realtek RTL8111/8168 (the wired
@@ -386,6 +397,8 @@ Read the files in the order the computer runs them:
 | 91 | `src/drivers/net/rtl8168.c` | The same idea with an OWN bit; one PCI id, dozens of chip versions; a driver written for hardware it was never tested on, so it gives up instead of guessing |
 | 92 | `src/net/net.h`, `net.c` | **The network stack:** Ethernet, ARP, IPv4 and ICMP; checksums; routing to the gateway; how `ping` waits for its answer |
 | 93 | `src/net/dhcp.c`, `src/abi/net.h` | **DHCP:** four messages to get an address, leases and renewal; the one system call (`SYS_NET`) behind `ifconfig`, `ping` and a panel's network icon |
+| 94 | `src/drivers/audio/hda.h`, `hda.c`, `hda_codec.c` | **Sound:** HD Audio's controller (link reset, CORB/RIRB, stream descriptors and buffer descriptor lists) and its codecs (verbs, a graph of widgets, finding a path from a pin back to a DAC) |
+| 95 | `src/drivers/audio/audio.c`, `src/proc/syscall_audio.c`, `user/lib/audio.c` | Playing without interrupts: a ring the hardware loops over, silence behind it; the volume rule; making a chime from sine waves |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -647,7 +660,8 @@ make hw-matrix
 It boots the normal system (no test mode) on 42 virtual machines - 64 MB
 and 4 GB of RAM, BIOS and UEFI, 2, 4 and 8 CPUs, old and new CPU models, no ACPI,
 no HPET, no PS/2 controller, no screen, VMware's and other graphics cards,
-a Full HD screen, another chipset (q35), no disk, an empty disk, a disk of
+a Full HD screen, another chipset (q35), sound cards (one, two, one
+without a codec), no disk, an empty disk, a disk of
 random bytes, a GPT disk, a broken partition table, no network card, an
 unsupported one (RTL8139) and two, the *console only*
 menu entry, a boot disk without the desktop - and checks from each
@@ -657,6 +671,15 @@ a few seconds later), or the console for the expected reason; and that
 the network card QEMU gives each machine got an address by DHCP. The logs
 stay in `build/hw-matrix/`; `tests/hw-matrix.sh no-acpi q35` runs just
 those machines.
+
+The test machine also has a sound card (QEMU's `intel-hda` with an
+`hda-duplex` codec, playing into nothing): the tests check the driver
+finds the codec and its line out, that the volume reaches the codec's
+amplifier, that samples are played to the end, and run `audiotest`,
+`volume`, `beep` and `play`. Without the device the same tests check
+that everything answers "no sound device". To *hear* it, boot with
+`-audiodev wav,id=a,path=out.wav -device intel-hda -device
+hda-output,audiodev=a` and run `beep`: `out.wav` holds the chime.
 
 Many tests start real programs from `user/programs/`; `syscalltest`,
 `memtest`, `ipctest` and `fputest` test the kernel from the inside, from user
@@ -762,13 +785,14 @@ accounts and file permissions, and a clipboard shared by every program.
 In numbers: about 44,000 lines in the kernel and 52,000 in the programs
 and their libraries (both counting the many comments), 25 programs, 198
 kernel tests run in six machine setups (BIOS, UEFI, a modern CPU, each
-with 1 and 4 processors), and a boot test on 38 virtual machines with
+with 1 and 4 processors), and a boot test on 42 virtual machines with
 missing or unusual hardware (among them laptop-like ones: no PIT, no
 PS/2, only USB input, NVMe and USB disks).
 
 **What it never got** - each a big project of its own, and the reason
 LearnOS stays a learning system rather than one to use every day:
-networking beyond ping and DHCP (TCP, DNS) and Wi-Fi, USB hubs, writing to NTFS and exFAT, sound, real-hardware graphics drivers,
+networking beyond ping and DHCP (TCP, DNS) and Wi-Fi, USB hubs, writing to NTFS and exFAT, recording sound (and
+HDMI audio), real-hardware graphics drivers,
 demand paging and copy-on-write memory, a page cache, POSIX
 compatibility (so no existing Linux or Unix programs run on it), a
 shared widget toolkit and a terminal window on the desktop.

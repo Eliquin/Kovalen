@@ -56,6 +56,7 @@
 #include "drivers/nvme.h"
 #include "drivers/net/netdev.h"      /* [net] */
 #include "net/net.h"                  /* [net] */
+#include "drivers/audio/audio.h"
 #include "drivers/keyboard.h"
 #include "drivers/mouse.h"
 #include "drivers/ps2.h"
@@ -585,6 +586,11 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     STEP(74, "Starting the USB controllers");
     if (xhci_init() == 0)
         klog_info("No USB 3 (xHCI) controller: USB keyboards and mice won't work");
+
+    /* Sound (drivers/audio/): its own thread finds the HD Audio
+     * controller and codec, so the boot doesn't wait for them either. */
+    STEP(76, "Starting the sound card");
+    audio_init();
 
     STEP(78, "Starting the disk controllers");
     block_init();

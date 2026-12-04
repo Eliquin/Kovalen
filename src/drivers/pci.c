@@ -239,7 +239,12 @@ const char *pci_class_name(const struct pci_device *d)
         }
     case 0x02: return "Network controller";
     case 0x03: return "Display controller";
-    case 0x04: return "Multimedia controller";
+    case 0x04:
+        switch (d->subclass) {
+        case 0x01: return "Audio controller";
+        case 0x03: return "Audio controller (HD Audio)";
+        default:   return "Multimedia controller";
+        }
     case 0x05: return "Memory controller";
     case 0x06:
         switch (d->subclass) {
