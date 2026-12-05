@@ -20,6 +20,17 @@
  *
  * Started by hand (`run securityd`) it is not the protected service: the
  * kernel refuses it every request, and it says so and stops.
+ *
+ * TEST MODES (debt K58). The kernel's tests must see what happens when the
+ * service misbehaves, so it can be told to on its command line:
+ *   --test-stall  take the first request and never answer it (the
+ *                 kernel's 5 s deadline, stopping the service, writing
+ *                 the file itself, starting the service again);
+ *   --test-crash  crash at once (restarting after a crash, and giving up
+ *                 after three in a minute).
+ * Only the kernel chooses the protected copy's command line, and only its
+ * tests (security_test.c, through security_service_test_keep) pass
+ * these; a copy started by hand in a test mode harms nobody but itself.
  */
 #include "learnos.h"
 #include "security.h"
@@ -86,7 +97,9 @@ static int append(const char *path, const void *data, size_t size)
 
 int main(int argc, char **argv)
 {
-    (void)argc; (void)argv;
+    bool stall = argc > 1 && strcmp(argv[1], "--test-stall") == 0;
+    if (argc > 1 && strcmp(argv[1], "--test-crash") == 0)
+        __builtin_trap();               /* an invalid instruction: a crash */
     for (;;) {
         long r = security_service_wait(&request, 60000);
         if (r == -EPERM) {
@@ -101,6 +114,11 @@ int main(int argc, char **argv)
         if (r < 0) {
             sleep_ms(100);              /* out of memory, say: don't spin */
             continue;
+        }
+        if (stall) {
+            /* Never answer: wait until the kernel stops us. */
+            for (;;)
+                sleep_ms(1000);
         }
         if (request.size > sizeof request.data) {
             security_service_done(request.id, -EINVAL);

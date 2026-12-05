@@ -382,19 +382,32 @@ static bool too_many(uint64_t *times, int *count, uint64_t now)
     return *count >= SECURITY_SERVICE_MAX_CRASHES;
 }
 
-static int keeper(void *argument)
+/* How keep() ended. */
+enum keeper_end {
+    KEEPER_GAVE_UP = 1,         /* too many failures in a minute */
+    KEEPER_STOPPED,             /* the kernel stopped the service (shutdown) */
+};
+
+/*
+ * Keep the service running: start it, wait for it, start it again - the
+ * keeper's whole job, until it gives up or the kernel stops the service.
+ * `modes` is NULL for the real keeper. A test (security_service_test_keep)
+ * passes one test mode per start instead, the argument securityd gets
+ * ("--test-stall", "--test-crash", or NULL for none): that is how the
+ * tests make the service hang or crash on purpose (debt K58) while the
+ * code that copes with it is exactly this one.
+ */
+static enum keeper_end keep(const char *const *modes, unsigned mode_count)
 {
-    cred_set_current(CRED_ROOT);
-    if (argument != NULL)
-        fallback_forever();             /* securityd=off: only the log */
     uint64_t times[SECURITY_SERVICE_MAX_CRASHES];
     int count = 0;
     for (unsigned attempt = 1;; attempt++) {
-        const char *argv[] = { SECURITY_SERVICE_PROGRAM };
+        const char *mode = modes != NULL && attempt <= mode_count ? modes[attempt - 1] : NULL;
+        const char *argv[] = { SECURITY_SERVICE_PROGRAM, mode };
         struct process *p;
         struct cred root = CRED_ROOT;
-        int err = process_spawn_as(SECURITY_SERVICE_PROGRAM, argv, 1, NULL, "/",
-                                   SPAWN_PROTECTED, &root, &p);
+        int err = process_spawn_as(SECURITY_SERVICE_PROGRAM, argv, mode != NULL ? 2 : 1, NULL,
+                                   "/", SPAWN_PROTECTED, &root, &p);
         const char *why;
         char reason[64];
         if (err < 0) {
@@ -428,7 +441,7 @@ static int keeper(void *argument)
             if (code == EXIT_KILLED && !ours) {
                 /* The kernel stopped it: shutdown stops every program. */
                 klog_info("Security: the security service was stopped by the kernel");
-                fallback_forever();
+                return KEEPER_STOPPED;
             }
             if (EXIT_IS_CRASH(code))
                 ksnprintf(reason, sizeof reason, "crashed: %s",
@@ -449,18 +462,30 @@ static int keeper(void *argument)
             security_event(SECURITY_EVENT_SERVICE, UID_ROOT, 0, SECURITY_SERVICE_PROGRAM,
                            "gave up after %d failures; the kernel does its work",
                            SECURITY_SERVICE_MAX_CRASHES);
-            fallback_forever();
+            return KEEPER_GAVE_UP;
         }
         thread_sleep_ms(RESTART_DELAY_MS);
     }
 }
 
+static int keeper(void *argument)
+{
+    cred_set_current(CRED_ROOT);
+    if (argument == NULL)
+        keep(NULL, 0);
+    /* securityd=off, gave up, or stopped by the kernel: from now on the
+     * kernel writes the log itself. */
+    fallback_forever();
+}
+
+/* The real keeper runs once a boot; while it does, the tests may not
+ * start a keeper of their own. */
+static bool keeper_started;
+
 void security_service_start(void)
 {
-    static bool started;
-    if (started)
+    if (__atomic_exchange_n(&keeper_started, true, __ATOMIC_ACQ_REL))
         return;
-    started = true;
     bool off = boot_cmdline_has("securityd=off");
     if (off) {
         __atomic_store_n(&gave_up, true, __ATOMIC_RELEASE);
@@ -481,6 +506,46 @@ void security_service_start(void)
 }
 
 /* ---------------------------------------------------------------- tests -- */
+
+struct test_keeper {
+    const char *const *modes;
+    unsigned count;
+};
+
+static int test_keeper(void *argument)
+{
+    cred_set_current(CRED_ROOT);
+    struct test_keeper *k = argument;
+    enum keeper_end end = keep(k->modes, k->count);
+    kfree(k);
+    return (int)end;
+}
+
+struct thread *security_service_test_keep(const char *const *modes, unsigned count)
+{
+    /* Never beside the real keeper (a normal boot), never twice at once. */
+    uint64_t flags = spin_lock_irqsave(&service_lock);
+    bool free = !__atomic_load_n(&keeper_started, __ATOMIC_ACQUIRE) && !running &&
+                __atomic_load_n(&protected_process, __ATOMIC_ACQUIRE) == NULL;
+    spin_unlock_irqrestore(&service_lock, flags);
+    if (!free)
+        return NULL;
+    struct test_keeper *k = kmalloc(sizeof *k);
+    if (k == NULL)
+        return NULL;
+    k->modes = modes;
+    k->count = count;
+    struct thread *t = thread_create("securityd-test-keeper", test_keeper, k);
+    if (t == NULL)
+        kfree(k);
+    return t;
+}
+
+void security_service_test_restore(bool failed, uint32_t restart_count)
+{
+    __atomic_store_n(&gave_up, failed, __ATOMIC_RELEASE);
+    __atomic_store_n(&restarts, restart_count, __ATOMIC_RELAXED);
+}
 
 int security_service_test_adopt(struct process *p)
 {

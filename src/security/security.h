@@ -191,6 +191,16 @@ void security_service_kick(void);
  * so the tests can't use it.) */
 int  security_service_test_adopt(struct process *p);
 void security_service_test_release(struct process *p);
+/* For tests only (debt K58): run the keeper's own loop in a new kernel
+ * thread (joinable), starting securityd with modes[i] as its argument at
+ * the i-th start ("--test-stall": takes a request and never answers;
+ * "--test-crash": crashes at once; NULL: normal). The thread ends when
+ * the keeper gives up (exit code 1) or the kernel stops the service (2).
+ * NULL if the real keeper runs (a normal boot) or a service is up. The
+ * modes array must outlive the thread. Afterwards, restore what
+ * security_service_failed() and _restarts() said before. */
+struct thread *security_service_test_keep(const char *const *modes, unsigned count);
+void security_service_test_restore(bool failed, uint32_t restart_count);
 
 /* SYS_SECURITY's service operations. */
 int64_t security_service_wait(struct security_request *user_out, uint64_t timeout_ms);

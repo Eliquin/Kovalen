@@ -130,6 +130,7 @@ static void empty_and_unmount(const char *mount)
 {
     static const char *const names[] = {
         SECURITY_STORE_MARKER, "ktfile", "ktfile.new", "ktlog", "ktsvc", "ktsvc.new",
+        "ktkeep", "ktkeep.new",
         SECURITY_LOG_FILE, SECURITY_LOG_FILE ".old", EXEC_POLICY_FILE,
     };
     char path[FILE_PATH_MAX];
@@ -697,4 +698,157 @@ KTEST(security_service_is_protected_and_writes_the_store)
     KCHECK_EQ(security_service_request(SECURITY_REQUEST_REPLACE, "/x", "x", 1), -ENOENT);
     if (fs != NULL)
         empty_and_unmount("/tmp/ktsvc");
+}
+
+/* ------------------------------------- a service that misbehaves (K58) -- */
+
+static bool service_up(void)
+{
+    return security_service_running(NULL);
+}
+
+static bool service_given_up(void)
+{
+    return security_service_failed();
+}
+
+/* Poll `condition` every 20 ms for up to `timeout_ms`. */
+static bool wait_for(bool (*condition)(void), uint64_t timeout_ms)
+{
+    uint64_t end = timer_uptime_ms() + timeout_ms;
+    while (!condition()) {
+        if (timer_uptime_ms() > end)
+            return false;
+        thread_sleep_ms(20);
+    }
+    return true;
+}
+
+/* Stop the service the way the kernel does at shutdown (the keeper then
+ * ends) and wait for the keeper. Tries for a while: the keeper may be
+ * between two starts. Returns the keeper's exit code. */
+static int stop_keeper(struct thread *keeper, bool already_ending)
+{
+    for (int i = 0; i < 40 && !already_ending; i++) {
+        int64_t pid = 0;
+        if (security_service_running(&pid) && pid != 0) {
+            struct process *service = process_find(pid);
+            if (service != NULL) {
+                process_kill(service);
+                process_put(service);
+                break;
+            }
+        }
+        thread_sleep_ms(250);
+    }
+    return thread_join(keeper);
+}
+
+/* Is the store file `name` exactly `text`? */
+static bool store_holds(const char *name, const char *text)
+{
+    void *data = NULL;
+    size_t size = 0;
+    if (security_store_read(name, 64, &data, &size) != 0)
+        return false;
+    bool same = size == strlen(text) && memcmp(data, text, size) == 0;
+    kfree(data);
+    return same;
+}
+
+/*
+ * The keeper's own loop (service.c: keep), with securityd told to
+ * misbehave: first it takes a request and never answers, then it crashes
+ * at start, twice. What must happen: the kernel waits 5 s for the answer,
+ * stops the service and writes the file itself; the keeper starts the
+ * service again after each failure; after the third failure within a
+ * minute it gives up and the kernel writes alone. Then a healthy service
+ * is started the same way, answers, and is stopped as at shutdown - so
+ * the test leaves the service state exactly as it found it.
+ */
+KTEST(security_service_that_hangs_or_crashes_is_replaced_then_given_up)
+{
+    static const char *const misbehave[] = { "--test-stall", "--test-crash", "--test-crash" };
+    static const char *const healthy[] = { NULL };
+    bool failed_before = security_service_failed();
+    uint32_t restarts_before = security_service_restarts();
+
+    struct saved_store saved;
+    save_store(&saved);
+    struct filesystem *fs = ramfs_create(UID_ROOT, GID_ROOT, 0755);
+    KCHECK(fs != NULL);
+    bool mounted = vfs_mkdir("/tmp/ktkeep") == 0 && vfs_mount("/tmp/ktkeep", fs) == 0;
+    KCHECK(mounted);
+    vfs_mkdir("/tmp/ktkeep/LearnOS");
+    vfs_mkdir("/tmp/ktkeep/LearnOS/System");
+    vfs_chmod("/tmp/ktkeep/LearnOS/System", 0700);
+    security_store_attach(fs, "/tmp/ktkeep", "LearnOS/System");
+    uint64_t after = security_events_last();
+    security_service_test_restore(false, restarts_before);
+
+    /* Every result is noted first and checked after the clean-up: a
+     * failed check must not leave a keeper running or the store moved. */
+
+    /* 1. It takes the request and never answers. */
+    struct thread *keeper = security_service_test_keep(misbehave, 3);
+    bool started = keeper != NULL && wait_for(service_up, 5000);
+    uint64_t t0 = timer_uptime_ms();
+    int wrote = started ? security_store_replace("ktkeep", "by the kernel", 13) : -1;
+    uint64_t waited = timer_uptime_ms() - t0;
+    bool kernel_wrote = store_holds("ktkeep", "by the kernel");
+    bool stop_logged = logged(SECURITY_EVENT_SERVICE, after, "did not answer");
+
+    /* 2. Started again, it crashes at once - twice: the third failure in
+     * a minute, and the keeper gives up. */
+    bool gave_up = keeper != NULL && wait_for(service_given_up, 15000);
+    int keeper_end = keeper != NULL ? stop_keeper(keeper, gave_up) : 0;
+    uint32_t restarted = security_service_restarts() - restarts_before;
+    bool crash_logged = logged(SECURITY_EVENT_SERVICE, after, "crashed");
+    bool give_up_logged = logged(SECURITY_EVENT_SERVICE, after, "gave up");
+    bool none_left = !security_service_running(NULL);
+
+    /* 3. No service: the kernel writes at once, without waiting. */
+    t0 = timer_uptime_ms();
+    int wrote_alone = security_store_replace("ktkeep", "no service", 10);
+    uint64_t alone_ms = timer_uptime_ms() - t0;
+    bool alone_wrote = store_holds("ktkeep", "no service");
+
+    /* 4. A healthy service, started by the same keeper code, answers in
+     * time; the kernel's stop (as at shutdown) ends the keeper. */
+    security_service_test_restore(false, restarts_before);
+    struct thread *again = security_service_test_keep(healthy, 1);
+    bool up_again = again != NULL && wait_for(service_up, 5000);
+    t0 = timer_uptime_ms();
+    int answered = up_again ? security_store_replace("ktkeep", "by the service", 14) : -1;
+    uint64_t answer_ms = timer_uptime_ms() - t0;
+    bool service_wrote = store_holds("ktkeep", "by the service");
+    int again_end = again != NULL ? stop_keeper(again, false) : 0;
+    bool none_at_end = !security_service_running(NULL);
+
+    /* Clean-up, then the checks. */
+    security_service_test_restore(failed_before, restarts_before);
+    restore_store(&saved);
+    empty_and_unmount("/tmp/ktkeep");
+
+    KCHECK(keeper != NULL && started);
+    KCHECK_EQ(wrote, 0);                        /* the kernel wrote in its place */
+    KCHECK(waited >= 5000 && waited < 8000);    /* after the 5 s deadline */
+    KCHECK(kernel_wrote);
+    KCHECK(stop_logged);
+    KCHECK(gave_up);
+    KCHECK_EQ(keeper_end, 1);                   /* KEEPER_GAVE_UP */
+    KCHECK_EQ(restarted, 2);                    /* after the stop, after a crash */
+    KCHECK(crash_logged);
+    KCHECK(give_up_logged);
+    KCHECK(none_left);
+    KCHECK_EQ(wrote_alone, 0);
+    KCHECK(alone_ms < 2000);
+    KCHECK(alone_wrote);
+    KCHECK(again != NULL && up_again);
+    KCHECK_EQ(answered, 0);
+    KCHECK(answer_ms < 4000);
+    KCHECK(service_wrote);
+    KCHECK_EQ(again_end, 2);                    /* KEEPER_STOPPED */
+    KCHECK(none_at_end);
+    KCHECK_EQ(security_service_failed(), failed_before);
 }
