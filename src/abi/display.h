@@ -30,10 +30,19 @@
  * ignored by the screen - a gfx surface's alpha can stay in it). */
 #define DISPLAY_FORMAT_XRGB8888  1
 
+/*
+ * refresh_mhz: how many pictures a second the screen shows, in 1/1000 Hz
+ * (60000 = 60 Hz), read from the monitor's EDID: the timing it prefers
+ * for exactly this resolution (the firmware is trusted to have set that
+ * timing - there is no driver to ask the graphics card). 0 when unknown
+ * (no EDID, or no timing for this size): assume 60 Hz. There is no
+ * "vertical blank" interrupt with a firmware framebuffer, so this is the
+ * rate to pace frames by, not a signal to sync to.
+ */
 struct display_info {
     uint32_t width, height;     /* in pixels                         */
     uint32_t format;            /* DISPLAY_FORMAT_*                  */
-    uint32_t reserved;          /* 0                                 */
+    uint32_t refresh_mhz;       /* 0 = unknown (was "reserved", 0)   */
 };
 
 /* A rectangle of the screen (and of the frame: they're the same size). */

@@ -1163,6 +1163,9 @@ static void on_event(const struct wm_event *e)
         if (app.dialog.kind == DIALOG_NONE)
             request(ACTION_EXIT);
         break;
+    case WM_EVENT_FRAME:        /* never asks for frames */
+    case WM_EVENT_WINDOW_LIST:  /* nor watches the windows */
+        break;
     case WM_EVENT_TRAY:     /* no tray icons */
         break;
     case WM_EVENT_GONE:

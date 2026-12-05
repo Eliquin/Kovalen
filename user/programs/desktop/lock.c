@@ -247,7 +247,7 @@ static void try_unlock(void)
     lk.checking = true;
     lk.message[0] = '\0';
     damage_field();
-    compose();
+    compose_frame();                    /* now: the check below takes a while */
     int r = login_unlock(lk.password.text);
     forget_password();
     lk.checking = false;

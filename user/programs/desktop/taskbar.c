@@ -127,17 +127,10 @@ static void build_groups(void)
         groups[group_count].app = a;
         group_count++;
     }
-    /* Windows in the order they were created (ids grow). */
+    /* Windows in the order they were created: the window list's order
+     * (winlist.c). */
     struct window *sorted[MAX_WINDOWS];
-    int n = 0;
-    for (int i = 0; i < stack_count; i++)
-        sorted[n++] = stack[i];
-    for (int i = 1; i < n; i++)
-        for (int j = i; j > 0 && sorted[j - 1]->id > sorted[j]->id; j--) {
-            struct window *t = sorted[j];
-            sorted[j] = sorted[j - 1];
-            sorted[j - 1] = t;
-        }
+    int n = winlist_by_age(sorted, MAX_WINDOWS);
     for (int i = 0; i < n; i++) {
         struct window *w = sorted[i];
         int64_t pid = w->client != NULL ? w->client->pid : 0;
@@ -597,21 +590,39 @@ static int switch_count, switch_index;
 
 static void switcher_draw(struct gfx_surface *s)
 {
-    draw_popup_shadow(s, popup.rect, 6);
-    draw_dark_glass(s, popup.rect, 6);
+    /* The look follows the layout: dark glass with the taskbar, the flat
+     * dark flyout of the launcher and lists with the Pantheon panel. */
+    bool flat = desktop.layout == LAYOUT_PANTHEON;
+    if (flat) {
+        draw_popup_shadow(s, popup.rect, 10);
+        draw_flyout(s, popup.rect, 10);
+    } else {
+        draw_popup_shadow(s, popup.rect, 6);
+        draw_dark_glass(s, popup.rect, 6);
+    }
     int32_t x0 = popup.rect.x + 14, y0 = popup.rect.y + 40;
     for (int i = 0; i < switch_count; i++) {
         struct gfx_rect cell = gfx_rect_make(x0 + i * SWITCH_CELL, y0, SWITCH_CELL - 6, 78);
-        if (i == switch_index)
-            draw_glass_hover(s, cell, false);
+        if (i == switch_index) {
+            if (flat)
+                draw_flat_hover(s, cell, 8, false);
+            else
+                draw_glass_hover(s, cell, false);
+        }
         const struct icon *icon = switch_list[i]->icon;
         gfx_blend(s, cell.x + (cell.w - 48) / 2, cell.y + 15, &icon->large,
-                  gfx_surface_rect(&icon->large), 255);
+                  gfx_surface_rect(&icon->large), switch_list[i]->minimized ? 0x99 : 255);
     }
-    if (switch_index < switch_count)
-        draw_text_glow(s, desktop.font_bold,
-                       gfx_rect_make(popup.rect.x + 10, popup.rect.y + 10, popup.rect.w - 20, 22),
-                       switch_list[switch_index]->title, GFX_ALIGN_CENTER, TEXT_DARK);
+    if (switch_index < switch_count) {
+        struct gfx_rect title = gfx_rect_make(popup.rect.x + 10, popup.rect.y + 10,
+                                              popup.rect.w - 20, 22);
+        if (flat)
+            gfx_draw_text_in(s, desktop.font_bold, title, switch_list[switch_index]->title,
+                             GFX_ALIGN_CENTER, FLAT_TEXT);
+        else
+            draw_text_glow(s, desktop.font_bold, title, switch_list[switch_index]->title,
+                           GFX_ALIGN_CENTER, TEXT_DARK);
+    }
 }
 
 static void switcher_finish(bool choose)
@@ -662,22 +673,10 @@ void switcher_key(const struct input_event *e)
     if (popup.kind != POPUP_SWITCHER) {
         if (!tab_press)
             return;
-        switch_count = 0;
-        for (int i = stack_count - 1; i >= 0; i--)
-            switch_list[switch_count++] = stack[i];
+        /* Most recently used first, minimized ones last (winlist.c). */
+        switch_count = winlist_by_use(switch_list, MAX_WINDOWS);
         if (switch_count == 0)
             return;
-        /* Minimized windows go after the visible ones, like Windows. */
-        int visible = 0;
-        struct window *ordered[MAX_WINDOWS];
-        for (int i = 0; i < switch_count; i++)
-            if (!switch_list[i]->minimized)
-                ordered[visible++] = switch_list[i];
-        int n = visible;
-        for (int i = 0; i < switch_count; i++)
-            if (switch_list[i]->minimized)
-                ordered[n++] = switch_list[i];
-        memcpy(switch_list, ordered, (size_t)switch_count * sizeof ordered[0]);
         int fit = (desktop.width - 60) / SWITCH_CELL;
         if (switch_count > fit)
             switch_count = fit;

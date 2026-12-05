@@ -200,6 +200,13 @@ const char *boot_info_collect(void)
             info.framebuffer_width = fb->width;
             info.framebuffer_height = fb->height;
             info.framebuffer_pitch = fb->pitch;
+            /* The EDID lives in bootloader memory that is given back
+             * later: copy its 128-byte base block now. */
+            if (fb->edid != NULL && fb->edid_size >= sizeof info.framebuffer_edid &&
+                (uint64_t)fb->edid >= info.hhdm_offset) {
+                memcpy(info.framebuffer_edid, fb->edid, sizeof info.framebuffer_edid);
+                info.framebuffer_edid_present = true;
+            }
         }
     }
 

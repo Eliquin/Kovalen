@@ -97,6 +97,11 @@ struct boot_info {
     uint64_t framebuffer_pitch;     /* bytes per row           */
     /* If there is no usable screen: why, in words (for the log). */
     char     framebuffer_problem[128];
+    /* The screen's EDID base block (what the monitor says about itself:
+     * its timings, so its refresh rate), if the bootloader had one. Only
+     * copied here; proc/syscall_display.c reads it. */
+    bool     framebuffer_edid_present;
+    uint8_t  framebuffer_edid[128];
 
     /* The text after "cmdline:" in limine.conf. */
     char cmdline[BOOT_CMDLINE_MAX];

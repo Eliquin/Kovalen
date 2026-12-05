@@ -863,8 +863,8 @@ static uint64_t next_timeout(void)
 {
     uint64_t now = uptime_ms(), t = loader_tick();
     t = earliest(t, anim_wait(&app.anim, now));
-    if (app.zoom_anim)
-        t = earliest(t, 15);
+    /* A zoom in progress needs no timer: it moves on the desktop's frame
+     * callbacks (run()), once per refresh of the screen. */
     if (app.rough)
         t = earliest(t, app.refine_at > now ? app.refine_at - now : 0);
     if (app.chrome_until > now)
@@ -958,12 +958,20 @@ static int run(void)
 {
     struct shown before = shown_now();
     dirty = true;
+    bool animating = false;
     while (!app.quit) {
         if (dirty) {
             maybe_animate();
             sync_view();
             ui_draw();
             dirty = false;
+        }
+        /* The zoom animation draws on frame callbacks (WM_EVENT_FRAME):
+         * one step per frame the screen shows, placed by the time - smooth
+         * at any refresh rate, and nothing while the window is hidden. */
+        if (app.zoom_anim != animating) {
+            animating = app.zoom_anim;
+            wm_window_animate(app.window, animating);
         }
         int handles[WM_WAIT_EXTRA_MAX];
         size_t n = loader_wait_handles(handles, WM_WAIT_EXTRA_MAX);
@@ -983,6 +991,8 @@ static int run(void)
             else if (e.type == WM_EVENT_RESIZE || e.type == WM_EVENT_VISIBLE ||
                      e.type == WM_EVENT_FOCUS)
                 invalidate();
+            else if (e.type == WM_EVENT_FRAME)
+                dirty = true;           /* the next zoom step */
             r = wm_wait_event_any(&e, 0, handles, n, ready);
         }
         if (r < 0 && r != -EAGAIN && r != -ETIMEDOUT)

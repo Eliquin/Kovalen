@@ -396,8 +396,9 @@ monolithic - see the kernel-types discussion in the project history.)
 - [x] Task Manager: a Priority column, Set priority (idle, low, normal,
       high - only root raises above normal) and Suspend / Resume in the
       right-click menu; the Threads column counts real threads (v0.2)
-- [ ] Task Manager: Switch to / a polite End task (the window manager has
-      no window list), disk and network use per process (the kernel
+- [ ] Task Manager: Switch to / a polite End task (the window list is
+      there since v0.3 Foundation - `wm_list_windows`, `wm_window_control`;
+      PLAN debt K121), disk and network use per process (the kernel
       doesn't count them)
 - [x] **Threads inside programs** (v0.2): `SYS_THREAD`, `SYS_FUTEX`,
       thread-local storage, and in the user library threads, mutexes,
@@ -882,3 +883,38 @@ Open (PLAN debt K90-K94): program images are not mapped from the page
 cache, files have a cache only while in use, no executable mappings,
 `MEMORY_NONE` memory is still reachable through system calls, no page
 cache figures in the Task Manager.
+
+**Frame pacing and the window list (K9)**
+- [x] The desktop composes on a steady clock at the screen's refresh rate
+      (from the monitor's EDID: `display_info.refresh_mhz`; 60 Hz when
+      unknown; `[display] refresh_hz` overrides): at most one frame per
+      refresh slot, at once when the screen was idle, precise absolute
+      sleeps (`SYS_CLOCK`) to the slot start, no wake-ups at all when
+      nothing changes
+- [x] Frame callbacks (`WM_FRAME` / `WM_EV_FRAME`): "frame N reached the
+      screen at T; the next is at T'", once per composed frame, only to
+      windows that asked, never to a minimized, covered or locked one; a
+      fast program is paced, a stalled one holds nobody up. SDK:
+      `wm_window_animate`, `wm_window_request_frame`, `WM_EVENT_FRAME`
+      (standalone programs get the same events from the library's own
+      clock); Graphics Demo and Photos' zoom draw on them
+- [x] Only damaged rectangles are repainted and copied, sent top to
+      bottom; the kernel copies up to 32 rectangles as one downward sweep
+      so a frame tears at most once (there is no vertical blank to sync
+      to - K120)
+- [x] Frame statistics: Super+F (or `desktop --stats`) shows frame time,
+      copy time, wake-up lateness, pixels per frame, missed slots and
+      callbacks a second; `WM_GET_STATS` gives them to programs
+- [x] The window list: `WM_LIST_WINDOWS` (id, title, program, app name,
+      icon, pid, user, state, workspace), `WM_WATCH_WINDOWS` change
+      events, `WM_WINDOW_ACTION` activate / minimize / restore / polite
+      close; same user or root only. The panel's open-apps list, the
+      taskbar and Alt+Tab (now flat in the Pantheon layout) read the same
+      list. SDK: `wm_list_windows`, `wm_watch_windows`,
+      `wm_window_control`, `wm_window_id`
+- [x] KTESTs (`src/proc/frames_test.c`: the EDID, the copy's order, a
+      real desktop with `wmtest frames`, `list`, `perm-target` /
+      `perm-other`, no kernel memory lost); `wmtest raw` checks pacing,
+      callbacks and the list by hand
+- [ ] The Task Manager's Switch to / polite End task on the window list
+      (K121); workspaces (K122)

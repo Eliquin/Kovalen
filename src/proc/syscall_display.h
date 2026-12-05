@@ -7,6 +7,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 #define DISPLAY_SYSCALL(name) \
     int64_t name(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
@@ -17,6 +18,29 @@ void display_init(void);
 
 /* True if graphical programs can have the screen (display_init worked). */
 bool display_available(void);
+
+/*
+ * The refresh rate the monitor's EDID gives for a width x height mode, in
+ * millihertz (60000 = 60 Hz), or 0 if it says nothing usable: a bad
+ * header or checksum, no detailed timing of exactly that size (an
+ * interlaced one doesn't count), or a rate outside 20-500 Hz. The first
+ * matching timing wins: the EDID lists the preferred one first. Pure;
+ * KTESTed with made-up EDIDs.
+ */
+uint32_t display_edid_refresh_mhz(const uint8_t edid[128], uint32_t width, uint32_t height);
+
+/*
+ * The present copy's order (pure, KTESTed): call copy_row(context, y, x,
+ * w) for every row piece of the `count` rectangles (already cut to the
+ * screen, w and h > 0), in ONE pass from the top row to the bottom one -
+ * on each row, the pieces left to right. Stops at the first non-zero
+ * return and returns it; 0 when all were copied. `check(context)` runs
+ * every 64 rows (a revoked handle, a killed caller): non-zero stops too.
+ */
+struct display_rect;
+int display_sweep(const struct display_rect *rects, size_t count,
+                  int (*copy_row)(void *context, int32_t y, int32_t x, int32_t w),
+                  int (*check)(void *context), void *context);
 
 DISPLAY_SYSCALL(sys_display_open);
 DISPLAY_SYSCALL(sys_display_info);

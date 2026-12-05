@@ -17,7 +17,13 @@
  *   windows.c    windows: create, move, resize, minimize, maximize, snap,
  *                focus, stacking order, close; drawing their frames
  *   compose.c    building each screen picture from the parts that
- *                changed ("damage"), then presenting it
+ *                changed ("damage"), then presenting it - on a steady
+ *                clock at the screen's refresh rate, with frame callbacks
+ *                and the statistics overlay (Super+F)
+ *   winlist.c    the window list: the one ordered list the panel, the
+ *                taskbar, Alt+Tab and other programs (WM_LIST_WINDOWS)
+ *                all read; change events; actions on other programs'
+ *                windows and who may ask for them
  *   layout.c     the two layouts: which bar, the work area, switching
  *   panel.c      Pantheon: the top panel, the open-apps drop-down, the
  *                power menu
@@ -82,7 +88,7 @@
 #define MAX_CHILDREN        32      /* programs started from the desktop   */
 #define BACKLOG             32      /* messages waiting for a busy program */
 #define CLIENT_HUNG_MS      15000   /* reads nothing this long: cut off    */
-#define COMPOSE_MIN_MS      8       /* frame pacing: at most ~120 per second */
+#define REFRESH_DEFAULT_MHZ 60000   /* 60 Hz, when the mode doesn't say    */
 #define CLOSE_GRACE_MS      4000    /* then a second click on X ends it    */
 
 /* Shown in About Kovalen (the kernel says the same at boot). */
@@ -160,7 +166,15 @@ struct client {
     uint64_t dropped;                   /* messages it lost (too slow)     */
     uint64_t stalled_since;             /* when its backlog last went from
                                            empty to non-empty, or 0       */
+    uint32_t uid;                       /* the user it runs as (SYS_STATS) */
+    char     program[WM_PROGRAM_MAX];   /* its program's name              */
+    bool     watching;                  /* WM_WATCH_WINDOWS is on          */
 };
+
+/* Every connected program (main.c); unused slots have used = false. */
+extern struct client clients[MAX_CLIENTS];
+/* The connected program with this pid, or NULL. */
+struct client *client_of(int64_t pid);
 
 /* Send a message to a program. Pointer movements are dropped if it is
  * busy; anything else waits in its backlog. `handle` (or -1) is attached
@@ -208,6 +222,8 @@ struct window {
 
     bool                ack_due;        /* send WM_EV_PRESENTED after compose */
     uint32_t            ack_serial;
+    bool                frame_wanted;   /* WM_FRAME: a callback after the next
+                                           frame in which it can be seen   */
     uint64_t            close_asked_at; /* 0, or when we sent WM_EV_CLOSE  */
     bool                hung_drawn;     /* "(Not Responding)" is on screen  */
 };
@@ -235,6 +251,11 @@ void window_activate(struct window *w);         /* raise, focus, restore   */
 void window_minimize(struct window *w);
 void window_toggle_maximize(struct window *w);
 void window_ask_close(struct window *w);        /* like clicking X         */
+/* Only the polite part of X: WM_EV_CLOSE, no clock towards ending it
+ * (another program asked, WM_ACTION_CLOSE). */
+void window_request_close(struct window *w);
+/* Un-minimize without raising or focusing it. */
+void window_restore(struct window *w);
 /* Move/resize to `frame` (outer). Program windows get a new buffer. */
 void window_set_frame(struct window *w, struct gfx_rect frame);
 void window_set_title(struct window *w, const char *title);
@@ -321,6 +342,11 @@ struct desktop {
     uint32_t           dim;             /* software brightness: 0 = full, else
                                            black of this alpha over everything */
     uint64_t           now;             /* uptime at the top of the loop   */
+    uint64_t           now_ns;          /* the same, monotonic nanoseconds  */
+    uint32_t           uid;             /* the user the desktop runs as    */
+    int64_t            pid;
+    uint32_t           refresh_mhz;     /* the screen's refresh rate       */
+    bool               stats_overlay;   /* Super+F: frame times on screen  */
 };
 
 extern struct desktop desktop;
@@ -328,10 +354,52 @@ extern struct desktop desktop;
 /* Repaint this part of the screen (soon: in the next compose). */
 void damage(struct gfx_rect r);
 void damage_all(void);
-/* Repaint everything damaged and show it. */
-void compose(void);
+/*
+ * THE FRAME CLOCK (compose.c). Time is cut into slots of one refresh
+ * period; at most one frame is composed per slot. compose_pending():
+ * something to show (damage, or a window waiting for a frame callback).
+ * compose_due(now): the moment the next frame may be composed (now, if
+ * this slot has had none). compose_frame(): repaint, present, answer
+ * presents and frame callbacks.
+ */
+bool     compose_pending(void);
+uint64_t compose_due(uint64_t now_ns);
+void     compose_frame(void);
+/* Read the refresh rate and start the clock (start-up). */
+void     compose_init(void);
+/* The overlay of frame statistics (Super+F, desktop --stats). */
+void     stats_overlay_toggle(void);
+/* The overlay's twice-a-second refresh: ms until it is due again. */
+uint64_t stats_tick(void);
+/* WM_GET_STATS: fill in the answer. */
+void     compose_stats(struct wm_ev_stats *out);
+/* A window asked for a frame callback (WM_FRAME). */
+void     compose_frame_wanted(struct window *w);
 /* Where windows go: the screen less the panel or taskbar. */
 struct gfx_rect work_area(void);
+
+/* ----------------------------------------------------------- winlist.c -- */
+
+/* Every window, oldest first (the open-apps list, the taskbar, and
+ * WM_LIST_WINDOWS all show this order). Returns how many (<= max). */
+int  winlist_by_age(struct window **out, int max);
+/* Every window, most recently used first, the minimized ones last (the
+ * Alt+Tab order). */
+int  winlist_by_use(struct window **out, int max);
+/* What the window list says about w. */
+void winlist_entry(const struct window *w, struct wm_window_entry *out);
+/* May program c see and control window w? (The rule: protocol.h.) */
+bool winlist_may_control(const struct client *c, const struct window *w);
+/* Something about w changed (WM_CHANGE_*): tell the watchers, update the
+ * bar. windows.c calls it; nothing else needs to. */
+void winlist_changed(struct window *w, uint32_t change);
+/* The protocol requests. */
+void winlist_list(struct client *c, const struct wm_list_windows *m);
+void winlist_watch(struct client *c, const struct wm_watch_windows *m);
+void winlist_action(struct client *c, const struct wm_window_action *m);
+/* Can anybody see w right now? (Not minimized, not entirely covered by
+ * windows above it, not behind the lock screen.) */
+bool window_visible(const struct window *w);
 
 /* ------------------------------------------------------------ taskbar -- */
 
