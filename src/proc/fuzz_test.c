@@ -36,6 +36,20 @@ static int fuzz(const char *seed, const char *calls)
     return code;
 }
 
+/* How many entries /tmp has (-1: it can't be listed). */
+static int tmp_entries(void)
+{
+    struct vfs_file *dir;
+    if (vfs_open("/tmp", FILE_READ | FILE_DIRECTORY, &dir) < 0)
+        return -1;
+    int count = 0;
+    struct file_entry entry;
+    while (vfs_readdir(dir, &entry) == 1)
+        count++;
+    vfs_close(dir);
+    return count;
+}
+
 KTEST(random_system_calls_leave_the_kernel_standing)
 {
     /* A warm-up run with the same calls: the kernel heap's caches, the
@@ -58,6 +72,12 @@ KTEST(random_system_calls_leave_the_kernel_standing)
      * description: let it finish now, or it lands in the measurement. */
     diskman_settle(5000);
     KCHECK(mem_settle(idle.threads, 10000, &before));
+    /* What the runs may make in /tmp includes names nobody chose: a path
+     * argument pointing into the fuzzer's buffer, while its working
+     * folder is /tmp. The fuzzer removes all it made, by listing /tmp;
+     * a leftover would otherwise only show as a heap object or two
+     * (its ramfs node) below. */
+    int tmp_before = tmp_entries();
 
     static const char *const seeds[] = { "1", "2", "3", "4", "5", "6" };
     for (size_t i = 0; i < sizeof seeds / sizeof seeds[0]; i++) {
@@ -71,6 +91,7 @@ KTEST(random_system_calls_leave_the_kernel_standing)
     struct mem_snapshot after;
     KCHECK(mem_settle_like(&before, 10000, &after));
     KCHECK_EQ(after.threads, before.threads);
+    KCHECK_EQ(tmp_entries(), tmp_before);
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);
     KCHECK_EQ(after.comparable_pages, before.comparable_pages);
     KCHECK_EQ(after.empty_kernel_tables, 0);

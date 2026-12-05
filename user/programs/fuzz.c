@@ -51,7 +51,8 @@
  * AUDIO_PLAY gets real samples only while the program volume is 0.
  *
  * Run it as an ordinary user: then it can damage nothing but its own
- * files in /tmp (fz*), which it deletes at the end. Exit code 0 = it got
+ * files in /tmp - the fz* ones, and any with a random name (see
+ * remember_tmp) - which it deletes at the end. Exit code 0 = it got
  * through every call (the kernel test also checks the kernel is fine).
  * The seed is printed: the same seed makes the same calls again.
  */
@@ -326,6 +327,83 @@ static void remove_tree(const char *path, int depth)
     }
 }
 
+/*
+ * What /tmp held before the run. A path argument may point into
+ * `buffer`, and a call that creates something (FILE_CREATE, DIR_CREATE,
+ * a rename) while the working folder is /tmp then makes /tmp/<whatever
+ * the bytes there said>. The buffer's bytes are not only the random ones
+ * stir_buffer puts there: earlier calls write their answers into it -
+ * clock readings, counters, sensor values - which differ from run to
+ * run, so even the same seed may or may not leave such a name behind.
+ * The fixed names above can't catch it; everything in /tmp at the end
+ * that was not there at the start is the run's, and goes too.
+ */
+#define TMP_KEPT_MAX 128
+static char tmp_kept[TMP_KEPT_MAX][FILE_NAME_MAX];
+static int tmp_kept_count;
+static bool tmp_kept_known;         /* all of /tmp fitted in tmp_kept */
+
+static bool dot_or_dotdot(const char *name)
+{
+    return strcmp(name, ".") == 0 || strcmp(name, "..") == 0;
+}
+
+static void remember_tmp(void)
+{
+    int dir = file_open("/tmp", FILE_READ | FILE_DIRECTORY);
+    if (dir < 0)
+        return;
+    struct file_entry entry;
+    tmp_kept_known = true;
+    while (dir_read(dir, &entry) == 1) {
+        if (dot_or_dotdot(entry.name))
+            continue;
+        if (tmp_kept_count == TMP_KEPT_MAX) {
+            tmp_kept_known = false;     /* then only the fixed names go */
+            break;
+        }
+        strlcpy(tmp_kept[tmp_kept_count++], entry.name, FILE_NAME_MAX);
+    }
+    handle_close(dir);
+}
+
+static bool kept_in_tmp(const char *name)
+{
+    for (int i = 0; i < tmp_kept_count; i++)
+        if (strcmp(tmp_kept[i], name) == 0)
+            return true;
+    return false;
+}
+
+/* Delete whatever the run left in /tmp (as itself: only its own). */
+static void remove_new_in_tmp(void)
+{
+    if (!tmp_kept_known) {
+        printf("fuzz: /tmp was too full to remember; only the fixed names were removed\n");
+        return;
+    }
+    static char found[16][FILE_NAME_MAX];
+    static char path[FILE_PATH_MAX + 8];
+    for (int pass = 0; pass < 8; pass++) {
+        /* Collect first, delete after: deleting while listing may skip. */
+        int dir = file_open("/tmp", FILE_READ | FILE_DIRECTORY);
+        if (dir < 0)
+            return;
+        int count = 0;
+        struct file_entry entry;
+        while (count < 16 && dir_read(dir, &entry) == 1)
+            if (!dot_or_dotdot(entry.name) && !kept_in_tmp(entry.name))
+                strlcpy(found[count++], entry.name, FILE_NAME_MAX);
+        handle_close(dir);
+        if (count == 0)
+            return;
+        for (int i = 0; i < count; i++) {
+            snprintf(path, sizeof path, "/tmp/%s", found[i]);
+            remove_tree(path, 0);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     uint64_t seed = argc > 1 ? number(argv[1]) : uptime_ms() * 2654435761u;
@@ -338,6 +416,7 @@ int main(int argc, char **argv)
     __asm__ volatile ("mov %%fs:0, %0" : "=r"(my_tls));
     signal_ignore(SIGPIPE);
     file_delete("/tmp/fz");
+    remember_tmp();
     int scratch_error;
     scratch = memory_map_ex(NULL, SCRATCH_PAGES * 4096, MEMORY_READ | MEMORY_WRITE,
                             MEMORY_PRIVATE | MEMORY_ANONYMOUS, -1, 0, &scratch_error);
@@ -483,6 +562,7 @@ int main(int argc, char **argv)
     };
     for (size_t i = 0; i < sizeof made / sizeof made[0]; i++)
         remove_tree(made[i], 0);
+    remove_new_in_tmp();
     printf("fuzz: survived %lu calls\n", (unsigned long)calls);
     return 0;
 }
