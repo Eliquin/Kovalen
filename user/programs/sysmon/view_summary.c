@@ -187,6 +187,9 @@ static size_t identity_rows(struct kv *rows, size_t max)
         if (sy->kernel_name[0] != '\0') {
             ROW("Kernel", "Kovalen %s, built %s", sy->kernel_name, sy->build_date);
             ROW("Started by", "%s %s", sy->bootloader, sy->bootloader_version);
+            char boot_value[96], boot_detail[320];
+            boot_security(sy, boot_value, sizeof boot_value, boot_detail, sizeof boot_detail);
+            ROW("Boot security", "%s", boot_value);
         } else {
             ROW("Kernel", "unavailable (%s)", inv->system_error[0] ? inv->system_error : "not read");
         }

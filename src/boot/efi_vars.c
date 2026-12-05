@@ -1,0 +1,301 @@
+/*
+ * efi_vars.c - ask the UEFI firmware, once at boot, whether Secure Boot
+ * is on. READ ONLY: the only firmware function ever called is
+ * GetVariable. SetVariable is never looked up, let alone called, and
+ * nothing in Kovalen writes a firmware variable.
+ *
+ * WHY THIS IS NOT SIMPLE
+ * The answer is in the firmware variable "SecureBoot" (UEFI spec 3.3:
+ * 1 = on, 0 = off). Before the boot an EFI program just calls
+ * GetVariable; but Limine has left the firmware's boot services long
+ * before the kernel starts, and only the small "runtime services" remain.
+ * They are firmware code at PHYSICAL addresses (Limine never moves them
+ * with SetVirtualAddressMap), and our page tables map no such addresses.
+ * So, for the moment of the call:
+ *   1. a temporary top-level page table is made: the kernel's half copied
+ *      (so this code, its stack and the exception handlers stay where they
+ *      are), and in the lower half exactly the regions the firmware's
+ *      memory map marks EFI_MEMORY_RUNTIME, at their own addresses
+ *      (supervisor only, device registers uncached);
+ *   2. with interrupts off, CR3 is switched to it, GetVariable is called
+ *      through efi_call.asm (the firmware's calling convention), and CR3
+ *      is switched back at once;
+ *   3. the temporary tables are freed. Nothing of it remains.
+ * The system table and the runtime services table are read through
+ * probe_read_u64 and checked by signature first; a function pointer must
+ * point into the firmware's runtime code. If the firmware faults anyway,
+ * the exception handler returns here (efi_call_recover) and the answer is
+ * "unknown" - the boot goes on.
+ *
+ * Runs once, on the boot processor, before the other processors start
+ * and before any program: the firmware may use SSE registers, which then
+ * belong to nobody. The boot option `efivars=off` skips it entirely.
+ */
+#include "boot/efi_vars.h"
+#include "boot/boot_info.h"
+#include "arch/x86_64/efi_call.h"
+#include "arch/x86_64/cpu.h"
+#include "arch/x86_64/paging.h"
+#include "arch/x86_64/probe.h"
+#include "arch/x86_64/idt.h"
+#include "mm/memory.h"
+#include "mm/pmm.h"
+#include "lib/string.h"
+#include "lib/kprintf.h"
+
+volatile bool efi_call_active;
+volatile uint64_t efi_call_fault_vector, efi_call_fault_rip, efi_call_fault_address;
+extern uint64_t efi_call_saved_rsp;
+extern char efi_call_recover_point[];
+
+bool efi_call_recover(struct interrupt_frame *frame, uint64_t vector, uint64_t cr2)
+{
+    /* NMI and machine checks are not the firmware's doing; a double fault
+     * has no usable state to return to. */
+    if (!efi_call_active || vector == 2 || vector == 8 || vector == 18 || (frame->cs & 3) != 0)
+        return false;
+    efi_call_active = false;
+    efi_call_fault_vector = vector;
+    efi_call_fault_rip = frame->rip;
+    efi_call_fault_address = cr2;
+    frame->rip = (uint64_t)efi_call_recover_point;
+    frame->rsp = efi_call_saved_rsp;
+    frame->rflags &= ~((1ull << 9) | (1ull << 10));     /* interrupts stay off, DF clear */
+    return true;
+}
+
+/* ---------------------------------------------------------------- UEFI -- */
+
+#define EFI_SYSTEM_TABLE_SIGNATURE   0x5453595320494249ull      /* "IBI SYST" */
+#define EFI_RUNTIME_SERVICES_SIGNATURE 0x56524553544e5552ull    /* "RUNTSERV" */
+#define EFI_ST_RUNTIME_SERVICES      88     /* offset of RuntimeServices in the system table */
+#define EFI_ST_SIZE                  120
+#define EFI_RT_GET_VARIABLE          72     /* offset of GetVariable: the only one used */
+#define EFI_RT_SIZE                  136
+
+#define EFI_SUCCESS                  0ull
+#define EFI_NOT_FOUND                0x800000000000000Eull
+
+#define EFI_RUNTIME_SERVICES_CODE    5
+#define EFI_MEMORY_MAPPED_IO         11
+#define EFI_MEMORY_MAPPED_IO_PORT    12
+#define EFI_MEMORY_UC                0x1ull
+
+/* At most this much firmware memory is mapped (it is usually a few MiB,
+ * plus the flash chip's registers): 256 MiB in 4 KiB pages. */
+#define MAX_PAGES        65536ull
+#define MAX_TABLES       160
+#define LOWER_HALF_LIMIT (1ull << 47)
+
+struct efi_guid {
+    uint32_t a;
+    uint16_t b, c;
+    uint8_t  d[8];
+};
+
+static const struct efi_guid global_variable = {
+    0x8be4df61, 0x93ca, 0x11d2, { 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c } };
+static const struct efi_guid shim_lock = {
+    0x605dab50, 0xe046, 0x4300, { 0xab, 0xb6, 0x3d, 0xd8, 0x10, 0xdd, 0x8b, 0x23 } };
+
+/* The temporary page tables. */
+static phys_addr_t tables[MAX_TABLES];
+static size_t table_count;
+
+static uint64_t *new_table(void)
+{
+    if (table_count == MAX_TABLES)
+        return NULL;
+    phys_addr_t page = pmm_alloc_page_zeroed();
+    if (page == PHYS_NULL)
+        return NULL;
+    tables[table_count++] = page;
+    return phys_to_virt(page);
+}
+
+static void free_tables(void)
+{
+    for (size_t i = 0; i < table_count; i++)
+        pmm_free_page(tables[i]);
+    table_count = 0;
+}
+
+/* The next-level table under entry `e` of `table`, made if missing. */
+static uint64_t *descend(uint64_t *table, unsigned e)
+{
+    if (!(table[e] & PTE_PRESENT)) {
+        uint64_t *next = new_table();
+        if (next == NULL)
+            return NULL;
+        table[e] = virt_to_phys(next) | PTE_PRESENT | PTE_WRITABLE;
+    }
+    return phys_to_virt(table[e] & PTE_ADDRESS_MASK);
+}
+
+/* Map physical page `pa` at the same virtual address. */
+static bool map_identity(uint64_t *pml4, uint64_t pa, uint64_t flags)
+{
+    uint64_t *pdpt = descend(pml4, pml4_index(pa));
+    uint64_t *pd = pdpt != NULL ? descend(pdpt, pdpt_index(pa)) : NULL;
+    uint64_t *pt = pd != NULL ? descend(pd, pd_index(pa)) : NULL;
+    if (pt == NULL)
+        return false;
+    pt[pt_index(pa)] = pa | flags;
+    return true;
+}
+
+/* Is [address, address + size) inside one runtime region (of `type`, or
+ * of any type if type < 0)? */
+static bool in_runtime(const struct boot_info *boot, uint64_t address, uint64_t size, int type)
+{
+    for (size_t i = 0; i < boot->efi_runtime_count; i++) {
+        const struct boot_efi_region *r = &boot->efi_runtime[i];
+        if (type >= 0 && r->type != (uint32_t)type)
+            continue;
+        uint64_t end = r->physical + r->pages * PAGE_SIZE;
+        if (address >= r->physical && address < end && size <= end - address)
+            return true;
+    }
+    return false;
+}
+
+/* One GetVariable: 0 and the bytes, or the EFI status / EFI_CALL_FAULTED. */
+static uint64_t get_variable(uint64_t function, const uint16_t *name, const struct efi_guid *guid,
+                             uint8_t *data, uint64_t *size)
+{
+    uint32_t attributes = 0;
+    efi_call_active = true;
+    uint64_t status = efi_call_guarded(function, (uint64_t)name, (uint64_t)guid,
+                                       (uint64_t)&attributes, (uint64_t)size, (uint64_t)data);
+    efi_call_active = false;
+    return status;
+}
+
+enum secure_boot_state efi_read_secure_boot(struct efi_secure_boot *out)
+{
+    memset(out, 0, sizeof *out);
+    out->setup_mode = -1;
+    out->shim_validation = -1;
+    const struct boot_info *boot = boot_info();
+    if (boot->firmware != BOOT_FIRMWARE_UEFI64) {
+        strlcpy(out->problem, "not started by UEFI firmware", sizeof out->problem);
+        return out->state = SECURE_BOOT_NOT_UEFI;
+    }
+    out->state = SECURE_BOOT_UNKNOWN;
+    if (boot_cmdline_has("efivars=off")) {
+        strlcpy(out->problem, "not asked (boot option efivars=off)", sizeof out->problem);
+        return out->state;
+    }
+    if (boot->efi_system_table_physical == 0 || boot->efi_runtime_count == 0) {
+        strlcpy(out->problem, "the bootloader passed no UEFI runtime services", sizeof out->problem);
+        return out->state;
+    }
+    if (!in_runtime(boot, boot->efi_system_table_physical, EFI_ST_SIZE, -1)) {
+        strlcpy(out->problem, "the UEFI system table is outside the firmware's memory",
+                sizeof out->problem);
+        return out->state;
+    }
+
+    /* The temporary page tables. */
+    uint64_t pages = 0;
+    for (size_t i = 0; i < boot->efi_runtime_count; i++)
+        pages += boot->efi_runtime[i].pages;
+    uint64_t *pml4 = pages <= MAX_PAGES ? new_table() : NULL;
+    if (pml4 == NULL) {
+        strlcpy(out->problem, "the firmware's memory is too large to map", sizeof out->problem);
+        return out->state;
+    }
+    const uint64_t *kernel_pml4 = phys_to_virt(read_cr3() & PTE_ADDRESS_MASK);
+    for (unsigned e = PAGE_TABLE_ENTRIES / 2; e < PAGE_TABLE_ENTRIES; e++)
+        pml4[e] = kernel_pml4[e];
+    bool mapped = true;
+    for (size_t i = 0; i < boot->efi_runtime_count && mapped; i++) {
+        const struct boot_efi_region *r = &boot->efi_runtime[i];
+        if (r->physical % PAGE_SIZE != 0 || r->physical >= LOWER_HALF_LIMIT ||
+            r->pages > (LOWER_HALF_LIMIT - r->physical) / PAGE_SIZE)
+            continue;                   /* can't be at its own address: left out */
+        uint64_t flags = PTE_PRESENT | PTE_WRITABLE;
+        if (r->type == EFI_MEMORY_MAPPED_IO || r->type == EFI_MEMORY_MAPPED_IO_PORT ||
+            (r->attribute & EFI_MEMORY_UC))
+            flags |= PTE_PCD | PTE_PWT;         /* PAT index 3: uncached */
+        for (uint64_t p = 0; p < r->pages && mapped; p++)
+            mapped = map_identity(pml4, r->physical + p * PAGE_SIZE, flags);
+    }
+    if (!mapped) {
+        free_tables();
+        strlcpy(out->problem, "no memory for the firmware's page tables", sizeof out->problem);
+        return out->state;
+    }
+
+    static const uint16_t secure_boot_name[] = u"SecureBoot";
+    static const uint16_t setup_mode_name[] = u"SetupMode";
+    static const uint16_t mok_state_name[] = u"MokSBStateRT";
+    uint8_t secure_boot[8] = { 0 }, setup_mode[8] = { 0 }, mok_state[8] = { 0 };
+    uint64_t secure_boot_size = sizeof secure_boot, setup_mode_size = sizeof setup_mode;
+    uint64_t mok_state_size = sizeof mok_state;
+    uint64_t status = EFI_CALL_FAULTED, setup_status = EFI_CALL_FAULTED;
+    uint64_t mok_status = EFI_CALL_FAULTED;
+    const char *problem = NULL;
+
+    uint64_t flags = irq_save();
+    uint64_t old_cr3 = read_cr3();
+    write_cr3(virt_to_phys(pml4));
+    uint64_t st = boot->efi_system_table_physical, rt = 0, get_variable_fn = 0, signature = 0;
+    if (probe_read_u64((const void *)st, &signature) != 0 ||
+        signature != EFI_SYSTEM_TABLE_SIGNATURE)
+        problem = "the UEFI system table's signature is wrong";
+    else if (probe_read_u64((const void *)(st + EFI_ST_RUNTIME_SERVICES), &rt) != 0 ||
+             !in_runtime(boot, rt, EFI_RT_SIZE, -1))
+        problem = "the runtime services table is outside the firmware's memory";
+    else if (probe_read_u64((const void *)rt, &signature) != 0 ||
+             signature != EFI_RUNTIME_SERVICES_SIGNATURE)
+        problem = "the runtime services table's signature is wrong";
+    else if (probe_read_u64((const void *)(rt + EFI_RT_GET_VARIABLE), &get_variable_fn) != 0 ||
+             !in_runtime(boot, get_variable_fn, 1, EFI_RUNTIME_SERVICES_CODE))
+        problem = "GetVariable is not in the firmware's runtime code";
+    else {
+        status = get_variable(get_variable_fn, secure_boot_name, &global_variable, secure_boot,
+                              &secure_boot_size);
+        if (status != EFI_CALL_FAULTED)
+            setup_status = get_variable(get_variable_fn, setup_mode_name, &global_variable,
+                                        setup_mode, &setup_mode_size);
+        if (setup_status != EFI_CALL_FAULTED)
+            mok_status = get_variable(get_variable_fn, mok_state_name, &shim_lock, mok_state,
+                                      &mok_state_size);
+    }
+    write_cr3(old_cr3);
+    irq_restore(flags);
+    free_tables();
+
+    if (problem != NULL) {
+        strlcpy(out->problem, problem, sizeof out->problem);
+        return out->state;
+    }
+    if (status == EFI_CALL_FAULTED || setup_status == EFI_CALL_FAULTED ||
+        mok_status == EFI_CALL_FAULTED) {
+        out->firmware_faulted = true;
+        ksnprintf(out->problem, sizeof out->problem,
+                  "the firmware crashed (exception %lu at %lx)", efi_call_fault_vector,
+                  efi_call_fault_rip);
+        if (status == EFI_CALL_FAULTED)
+            return out->state;
+    }
+    if (setup_status == EFI_SUCCESS && setup_mode_size == 1)
+        out->setup_mode = setup_mode[0] == 1;
+    /* shim publishes MokSBStateRT = 1 when its own checks were switched
+     * off with `mokutil --disable-validation`; absent, nothing is known
+     * (no shim, or one that left them on). */
+    if (mok_status == EFI_SUCCESS && mok_state_size >= 1)
+        out->shim_validation = mok_state[0] == 1 ? 0 : 1;
+    if (status == EFI_SUCCESS && secure_boot_size == 1) {
+        if (secure_boot[0] == 1)
+            return out->state = SECURE_BOOT_ON;
+        return out->state = out->setup_mode == 1 ? SECURE_BOOT_SETUP_MODE : SECURE_BOOT_OFF;
+    }
+    if (status == EFI_NOT_FOUND) {
+        strlcpy(out->problem, "this firmware has no Secure Boot", sizeof out->problem);
+        return out->state = SECURE_BOOT_OFF;
+    }
+    ksnprintf(out->problem, sizeof out->problem, "GetVariable answered 0x%lx", status);
+    return out->state;
+}

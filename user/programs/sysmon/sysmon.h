@@ -418,6 +418,12 @@ struct diag_input {
 };
 /* Fill snap->findings and snap->verdict. */
 void diagnose(const struct diag_input *in, struct snapshot *snap);
+/* How this boot was checked (HWINFO_SYSTEM version 2): a severity, a
+ * short value for the Summary ("Verified (Secure Boot on, 92 files)") and
+ * a sentence for Diagnostics. An older kernel (version 1) gives
+ * SEV_UNCHECKED and "not reported by this kernel". */
+enum severity boot_security(const struct hwinfo_system *sy, char *value, size_t value_size,
+                            char *detail, size_t detail_size);
 const char *verdict_name(enum verdict v);
 const char *severity_name(enum severity s);
 /* Counts in a kernel log text: lines with [ WARN ], [FAILED]/[ERROR],

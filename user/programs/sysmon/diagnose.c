@@ -389,6 +389,10 @@ static void check_system(const struct diag_input *in, struct snapshot *s)
         else if (sy->iommu_active)
             add(s, SEV_OK, "Devices", "No IOMMU faults",
                 "DMA isolation is on and no device touched memory it may not.");
+        /* How the boot was checked (Secure Boot, the files' hashes). */
+        char value[96], detail[320];
+        enum severity sev = boot_security(sy, value, sizeof value, detail, sizeof detail);
+        add(s, sev, "Boot", sev == SEV_OK ? "Verified boot" : value, "%s", detail);
     }
     /* The kernel log. */
     if (in->log != NULL) {

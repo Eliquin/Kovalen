@@ -545,3 +545,54 @@ unsigned bit_count(uint64_t v)
         n++;
     return n;
 }
+
+/* ------------------------------------------------------- boot security -- */
+
+enum severity boot_security(const struct hwinfo_system *sy, char *value, size_t value_size,
+                            char *detail, size_t detail_size)
+{
+    if (sy->h.size < sizeof *sy) {
+        snprintf(value, value_size, "not reported by this kernel");
+        snprintf(detail, detail_size, "This kernel is older than the Secure Boot report.");
+        return SEV_UNCHECKED;
+    }
+    const char *sb = sy->secure_boot == HWINFO_SECURE_BOOT_ON         ? "Secure Boot on"
+                   : sy->secure_boot == HWINFO_SECURE_BOOT_OFF        ? "Secure Boot off"
+                   : sy->secure_boot == HWINFO_SECURE_BOOT_SETUP_MODE ? "Secure Boot in setup mode"
+                   : sy->secure_boot == HWINFO_SECURE_BOOT_NOT_UEFI   ? "BIOS start, no Secure Boot"
+                                                                      : "Secure Boot unknown";
+    bool signed_chain = sy->secure_boot == HWINFO_SECURE_BOOT_ON && sy->shim_validation != 0;
+    if (sy->boot_hashes == HWINFO_BOOT_HASH_FAILED) {
+        snprintf(value, value_size, "CHANGED FILES (%s)", sb);
+        snprintf(detail, detail_size,
+                 "%u boot files did not match their hash and %u were not listed; the kernel "
+                 "left them out (first: %s). Someone or something changed the boot stick: "
+                 "write it again from a good copy.", sy->boot_files_mismatched,
+                 sy->boot_files_unlisted, sy->boot_first_problem);
+        return SEV_PROBLEM;
+    }
+    if (sy->boot_hashes == HWINFO_BOOT_HASH_OK && signed_chain) {
+        snprintf(value, value_size, "Verified (%s, %u files)", sb, sy->boot_files_checked);
+        snprintf(detail, detail_size,
+                 "The firmware checked the boot loader's signature, the boot loader checked "
+                 "its settings, and all %u boot files matched their hashes.",
+                 sy->boot_files_checked);
+        return SEV_OK;
+    }
+    if (sy->boot_hashes == HWINFO_BOOT_HASH_OK) {
+        snprintf(value, value_size, "Files checked (%s)", sb);
+        snprintf(detail, detail_size,
+                 "All %u boot files matched their hashes, but %s%s%s: a changed boot loader "
+                 "or boot menu would not be noticed. docs/SECURE_BOOT.md says how to turn it "
+                 "on.", sy->boot_files_checked,
+                 sy->secure_boot == HWINFO_SECURE_BOOT_ON ? "shim's checks are switched off"
+                                                          : sb,
+                 sy->secure_boot_note[0] ? " - " : "", sy->secure_boot_note);
+        return SEV_INFO;
+    }
+    snprintf(value, value_size, "Not verified (%s)", sb);
+    snprintf(detail, detail_size,
+             "The boot stick has no list of hashes, so nothing checked the kernel and its "
+             "files (%s).", sb);
+    return SEV_INFO;
+}

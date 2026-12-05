@@ -528,6 +528,18 @@ KTEST(hwinfo_inventory_of_the_test_machine)
     KCHECK(sys->build_date[0] != '\0');
     KCHECK(sys->tsc_count >= 1);
     KCHECK(sys->memory_reported > 0);
+    /* Version 2: the boot's checks (boot/verified_boot.h). The test ISO
+     * lists every file's hash; plain QEMU starts by BIOS or by UEFI. */
+    KCHECK_EQ(sys->h.version, 2u);
+    KCHECK_EQ(sys->boot_hashes, HWINFO_BOOT_HASH_OK);
+    KCHECK(sys->boot_files_checked > 0 && sys->boot_kernel_checked == 1);
+    KCHECK_EQ(sys->boot_files_mismatched, 0u);
+    if (sys->firmware == HWINFO_FIRMWARE_BIOS)
+        KCHECK_EQ(sys->secure_boot, HWINFO_SECURE_BOOT_NOT_UEFI);
+    KCHECK(sys->secure_boot <= HWINFO_SECURE_BOOT_SETUP_MODE);
+    /* An older program asking with the version 1 size gets version 1. */
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_SYSTEM, HWINFO_SYSTEM_V1_SIZE), 1u);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_SYSTEM, sizeof *sys), 2u);
     kfree(sys);
 
     struct hwinfo_acpi *acpi = kzalloc(sizeof *acpi);

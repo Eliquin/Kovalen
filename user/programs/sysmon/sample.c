@@ -378,9 +378,15 @@ static void read_raw(uint64_t now)
     /* Slower: the kernel's facts every 5 s, its log every 10 s. */
     if (!system_valid || now - system_ms >= 5000) {
         rc = hwinfo(HWINFO_SYSTEM, &system, sizeof system, 0);
-        system_valid = answer_ok(rc, &system, sizeof system, why, sizeof why);
+        /* Version 2 adds Secure Boot and the boot files' check; an older
+         * kernel's version 1 leaves them zero (sy->h.size tells). */
+        system_valid = answer_ok_version(rc, &system, sizeof system, 2, why, sizeof why);
         if (system_valid && system.tsc_count > HWINFO_CPUS_MAX)
             system.tsc_count = HWINFO_CPUS_MAX;
+        if (system_valid) {
+            TERMINATE(system.secure_boot_note);
+            TERMINATE(system.boot_first_problem);
+        }
         system_ms = now;
     }
     if (am_root && (!log_valid || now - log_ms >= 10000)) {
@@ -1263,16 +1269,17 @@ static void read_inventory(void)
     inv->read_ms = uptime_ms();
     inv->root = am_root;
     long rc;
-#define READ(op, field, error) \
+#define READ(op, field, error, newest) \
     rc = hwinfo((op), &inv->field, sizeof inv->field, 0); \
-    if (!answer_ok(rc, &inv->field, sizeof inv->field, inv->error, sizeof inv->error)) \
+    if (!answer_ok_version(rc, &inv->field, sizeof inv->field, (newest), inv->error, \
+                           sizeof inv->error)) \
         memset(&inv->field, 0, sizeof inv->field);
-    READ(HWINFO_SMBIOS, smbios, smbios_error);
-    READ(HWINFO_ACPI, acpi, acpi_error);
-    READ(HWINFO_PCI, pci, pci_error);
-    READ(HWINFO_USB, usb, usb_error);
-    READ(HWINFO_SYSTEM, system, system_error);
-    READ(HWINFO_CPU, cpu, cpu_error);
+    READ(HWINFO_SMBIOS, smbios, smbios_error, 1);
+    READ(HWINFO_ACPI, acpi, acpi_error, 1);
+    READ(HWINFO_PCI, pci, pci_error, 1);
+    READ(HWINFO_USB, usb, usb_error, 1);
+    READ(HWINFO_SYSTEM, system, system_error, 2);
+    READ(HWINFO_CPU, cpu, cpu_error, 1);
 #undef READ
     /* Every string the kernel gave must end inside its field; counts
      * must stay inside their arrays. */
@@ -1323,6 +1330,7 @@ static void read_inventory(void)
     TERMINATE(sy->kernel_name); TERMINATE(sy->build_date); TERMINATE(sy->bootloader);
     TERMINATE(sy->bootloader_version); TERMINATE(sy->clock); TERMINATE(sy->tsc_source);
     TERMINATE(sy->iommu_last_fault_text);
+    TERMINATE(sy->secure_boot_note); TERMINATE(sy->boot_first_problem);
     if (sy->tsc_count > HWINFO_CPUS_MAX)
         sy->tsc_count = HWINFO_CPUS_MAX;
     cpu_answer_fix(&inv->cpu);

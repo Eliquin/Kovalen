@@ -2,3 +2,5 @@ build/
 limine/
 kovalen.iso
 firmware/
+shim/
+keys/
