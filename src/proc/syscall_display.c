@@ -27,6 +27,24 @@
  * copy_from_user, which checks every address: a bad pointer gives
  * -EFAULT, never a kernel crash. The frame must be exactly the screen's
  * size, so coordinates in it and on the screen are the same.
+ *
+ * TEARING AND THE ORDER OF THE COPY
+ * The screen reads the framebuffer out from top to bottom, refresh after
+ * refresh, and a firmware framebuffer gives no signal of where it is (no
+ * "vertical blank" interrupt). If the copy of a frame and the read-out
+ * cross, the screen shows part old, part new picture: a tear. Copying
+ * rectangle after rectangle, each from its top to its bottom, sweeps down
+ * the screen once per rectangle - one chance to cross per rectangle. So
+ * up to RECT_CHUNK rectangles (what the desktop sends) are copied as ONE
+ * downward sweep: row by row, every rectangle's piece of that row
+ * (display_sweep). The copy is far faster than the read-out, so the two
+ * can cross at most once: a frame tears at most once, never into bands.
+ *
+ * THE REFRESH RATE
+ * Read once at start from the monitor's EDID (boot_info copies it from
+ * Limine): the detailed timing of exactly the mode's size gives pixels
+ * per second over pixels per picture. Reported in display_info so the
+ * desktop can compose once per refresh.
  */
 #include "proc/syscall_display.h"
 #include "proc/process.h"
@@ -45,6 +63,7 @@
 #include "lib/klog.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "boot/boot_info.h"
 
 /* Rectangles copied in from the program per batch (on the kernel stack). */
 #define RECT_CHUNK 32
@@ -61,6 +80,7 @@ static struct mutex display_lock;
 static struct display_handle *owner;    /* no reference: cleared on release */
 static struct semaphore revoke_request;
 static bool ready;
+static uint32_t refresh_mhz;            /* from the EDID; 0 = unknown */
 
 /* --------------------------------------------------- console switching -- */
 
@@ -132,6 +152,86 @@ bool display_available(void)
     return ready;
 }
 
+/* -------------------------------------------------------- the EDID -- */
+
+uint32_t display_edid_refresh_mhz(const uint8_t edid[128], uint32_t width, uint32_t height)
+{
+    static const uint8_t header[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
+    if (edid == NULL || memcmp(edid, header, sizeof header) != 0)
+        return 0;
+    uint8_t sum = 0;
+    for (int i = 0; i < 128; i++)
+        sum = (uint8_t)(sum + edid[i]);
+    if (sum != 0)
+        return 0;                       /* damaged: trust nothing in it */
+    /* Four 18-byte descriptors at 54; a detailed timing has a non-zero
+     * pixel clock (in 10 kHz units) in its first two bytes. */
+    for (int d = 0; d < 4; d++) {
+        const uint8_t *t = edid + 54 + d * 18;
+        uint64_t clock = (uint64_t)(t[0] | (t[1] << 8)) * 10000;
+        if (clock == 0)
+            continue;                   /* a text or range descriptor */
+        uint32_t h_active = t[2] | ((uint32_t)(t[4] & 0xF0) << 4);
+        uint32_t h_blank = t[3] | ((uint32_t)(t[4] & 0x0F) << 8);
+        uint32_t v_active = t[5] | ((uint32_t)(t[7] & 0xF0) << 4);
+        uint32_t v_blank = t[6] | ((uint32_t)(t[7] & 0x0F) << 8);
+        bool interlaced = (t[17] & 0x80) != 0;
+        if (interlaced || h_active != width || v_active != height)
+            continue;
+        uint64_t total = (uint64_t)(h_active + h_blank) * (v_active + v_blank);
+        if (total == 0)
+            continue;
+        uint64_t mhz = (clock * 1000 + total / 2) / total;
+        if (mhz < 20000 || mhz > 500000)
+            continue;
+        return (uint32_t)mhz;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------- the copy's order -- */
+
+int display_sweep(const struct display_rect *rects, size_t count,
+                  int (*copy_row)(void *context, int32_t y, int32_t x, int32_t w),
+                  int (*check)(void *context), void *context)
+{
+    if (count == 0)
+        return 0;
+    int32_t top = rects[0].y, bottom = rects[0].y + rects[0].h;
+    for (size_t i = 1; i < count; i++) {
+        if (rects[i].y < top)
+            top = rects[i].y;
+        if (rects[i].y + rects[i].h > bottom)
+            bottom = rects[i].y + rects[i].h;
+    }
+    /* Left to right on each row: the order of the rectangles by x. A
+     * small insertion sort of indexes (count <= RECT_CHUNK). */
+    size_t order[RECT_CHUNK];
+    size_t n = count < RECT_CHUNK ? count : RECT_CHUNK;
+    for (size_t i = 0; i < n; i++) {
+        size_t j = i;
+        for (; j > 0 && rects[order[j - 1]].x > rects[i].x; j--)
+            order[j] = order[j - 1];
+        order[j] = i;
+    }
+    for (int32_t y = top; y < bottom; y++) {
+        if (check != NULL && ((y - top) & 63) == 0) {
+            int stop = check(context);
+            if (stop != 0)
+                return stop;
+        }
+        for (size_t k = 0; k < n; k++) {
+            const struct display_rect *r = &rects[order[k]];
+            if (y < r->y || y >= r->y + r->h)
+                continue;
+            int err = copy_row(context, y, r->x, r->w);
+            if (err != 0)
+                return err;
+        }
+    }
+    return 0;
+}
+
 void display_init(void)
 {
     mutex_init(&display_lock, "display");
@@ -154,9 +254,21 @@ void display_init(void)
     }
     thread_detach(t);
     input_set_emergency_handler(emergency);
+    const struct boot_info *boot = boot_info();
+    if (boot->framebuffer_edid_present)
+        refresh_mhz = display_edid_refresh_mhz(boot->framebuffer_edid,
+                                               (uint32_t)screen_width(),
+                                               (uint32_t)screen_height());
     ready = true;
     klog_ok("Graphics: programs can take over the %lux%lu screen", screen_width(),
             screen_height());
+    if (refresh_mhz != 0)
+        klog_detail("It shows %u.%02u pictures a second (the monitor's EDID)",
+                    refresh_mhz / 1000, refresh_mhz % 1000 / 10);
+    else
+        klog_detail("Its refresh rate is unknown (%s): programs pace frames at 60 Hz",
+                    boot->framebuffer_edid_present ? "no EDID timing for this mode"
+                                                   : "no EDID");
     klog_detail("Ctrl+Alt+Backspace takes the screen back from a stuck program");
 }
 
@@ -199,6 +311,7 @@ static int fill_info(struct display_info *info)
     info->width = (uint32_t)screen_width();
     info->height = (uint32_t)screen_height();
     info->format = DISPLAY_FORMAT_XRGB8888;
+    info->refresh_mhz = refresh_mhz;
     return 0;
 }
 
@@ -278,6 +391,33 @@ static int copy_rect(const struct display_frame *frame, struct display_rect r)
     return 0;
 }
 
+/* display_sweep's helpers for a present: one row piece, and "should we
+ * stop" (the handle was revoked, or the caller is being killed). */
+struct sweep_context {
+    const struct display_frame *frame;
+    struct display_handle *handle;
+};
+
+static int sweep_copy_row(void *context, int32_t y, int32_t x, int32_t w)
+{
+    const struct sweep_context *c = context;
+    uint32_t *to = screen_framebuffer_row((uint64_t)y);
+    const uint32_t *from = c->frame->pixels + (size_t)y * c->frame->stride + (size_t)x;
+    if (to == NULL || copy_from_user(to + x, from, (size_t)w * 4) < 0)
+        return -EFAULT;
+    return 0;
+}
+
+static int sweep_check(void *context)
+{
+    const struct sweep_context *c = context;
+    if (c->handle->revoked || owner != c->handle)
+        return -EPIPE;
+    if (thread_current()->stop_requested)
+        return -EINTR;
+    return 0;
+}
+
 /* r cut to the screen (w = 0 if nothing is left). 64-bit: no overflow. */
 static struct display_rect clip_rect(struct display_rect r, uint32_t width, uint32_t height)
 {
@@ -335,6 +475,30 @@ DISPLAY_SYSCALL(sys_display_present)
     } else if (count == 0) {
         struct display_rect all = { 0, 0, (int32_t)width, (int32_t)height };
         result = copy_rect(&frame, all);
+    } else if (count <= RECT_CHUNK) {
+        /* The desktop's case: one downward sweep over all of them (see
+         * TEARING above). Over a screen's worth of area: one full copy,
+         * as below. */
+        size_t kept = 0;
+        uint64_t area = 0, screen_area = (uint64_t)width * height;
+        if (copy_from_user(rects, user_rects, count * sizeof rects[0]) < 0) {
+            result = -EFAULT;
+        } else {
+            for (size_t i = 0; i < count; i++) {
+                struct display_rect r = clip_rect(rects[i], width, height);
+                if (r.w <= 0)
+                    continue;
+                area += (uint64_t)r.w * (uint64_t)r.h;
+                rects[kept++] = r;
+            }
+            if (area > screen_area) {
+                struct display_rect all = { 0, 0, (int32_t)width, (int32_t)height };
+                result = copy_rect(&frame, all);
+            } else {
+                struct sweep_context context = { &frame, handle };
+                result = display_sweep(rects, kept, sweep_copy_row, sweep_check, &context);
+            }
+        }
     } else {
         /*
          * Bounded work under the lock: 256 rectangles could each cover the

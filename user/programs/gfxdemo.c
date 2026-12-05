@@ -18,16 +18,25 @@
  * On the desktop it is an ordinary resizable window; from the console it
  * takes the whole screen (the wm library does that, not this program).
  *
- * HOW IT DRAWS: ONLY WHAT CHANGED
- * The animation changes a small square about 30 times a second. Redrawing
- * and sending the whole window each time would be wasteful, so the
- * program redraws only that square and presents only that rectangle
- * (wm_window_present with one rectangle). The desktop then copies just
- * that square to the screen. The Drawing page shows the numbers: most
- * presents cover a few percent of the window.
+ * HOW IT ANIMATES: ONE PICTURE PER REFRESH
+ * The clock is drawn on the desktop's FRAME CALLBACK (wm_window_animate,
+ * WM_EVENT_FRAME): once for every frame the screen shows, no more and no
+ * less, and placed by the TIME that frame will be on the screen
+ * (e.frame.next_ns) rather than by counting steps - so the hand turns at
+ * the same speed at 60 Hz, at 75 or at 144, and a frame that came late
+ * doesn't slow it down.
  *
- * And it STOPS animating when nobody can see it (minimized: the
- * WM_EVENT_VISIBLE event) - a hidden window shouldn't cost anything.
+ * HOW IT DRAWS: ONLY WHAT CHANGED
+ * The animation changes a small square. Redrawing and sending the whole
+ * window each time would be wasteful, so the program redraws only that
+ * square and presents only that rectangle (wm_window_present with one
+ * rectangle). The desktop then copies just that square to the screen.
+ * The Drawing page shows the numbers: most presents cover a few percent
+ * of the window, and how many frames a second arrive.
+ *
+ * And it STOPS animating when nobody can see it: on another page, or
+ * minimized or covered (the desktop then sends no frame callbacks at
+ * all) - a hidden window costs nothing.
  */
 #include "kovalen.h"
 #include "gfx/gfx.h"
@@ -35,7 +44,8 @@
 #include "gfx/system.h"
 #include "wm/wm.h"
 
-#define ANIMATION_MS   33       /* about 30 animation steps per second */
+#define HAND_SPEED     1.8f     /* radians per second                  */
+#define DOT_SPEED      -3.3f
 #define TABS_HEIGHT    38
 #define TAB_W          104
 #define CLOCK_SIZE     150
@@ -57,8 +67,15 @@ static bool visible = true;
 static const struct gfx_font *font_body, *font_small, *font_bold, *font_big, *font_huge,
                              *font_mono;
 
+/* Where the animation is: seconds since it started (from the frame
+ * callbacks' times). */
+static float animation_seconds;
+static uint64_t animation_origin_ns;
+
 /* For the Drawing page. */
-static uint32_t animation_step;
+static uint64_t frames_seen, frames_window_start, frames_window_count;
+static uint32_t frames_per_second;
+static uint64_t frame_period_ns;
 static uint64_t presents, presented_pixels, full_presents, last_draw_us;
 static char message[96];
 static uint64_t message_until;
@@ -135,12 +152,12 @@ static void draw_clock(struct gfx_surface *s, struct gfx_rect r)
                              i % 3 == 0 ? 2.5f : 1.2f, gfx_rgb(110, 118, 134));
     }
     /* A sweeping hand and an orbiting dot. */
-    float a = (float)animation_step * 0.06f;
+    float a = animation_seconds * HAND_SPEED;
     float hx = gfx_sin(a), hy = -gfx_cos(a);
     gfx_draw_line_smooth(s, cx, cy, cx + hx * (radius - 14), cy + hy * (radius - 14), 3,
                          COLOR_ACCENT);
     gfx_fill_circle(s, cx, cy, 5, COLOR_ACCENT);
-    float b = -(float)animation_step * 0.11f;
+    float b = animation_seconds * DOT_SPEED;
     gfx_fill_circle(s, cx + gfx_cos(b) * (radius - 26), cy + gfx_sin(b) * (radius - 26), 6,
                     gfx_rgba(240, 70, 90, 220));
 }
@@ -249,14 +266,20 @@ static void draw_drawing_page(struct gfx_surface *s, struct gfx_rect p)
              ? "alone (no desktop): the window is the screen"
              : "on the desktop");
     gfx_draw_text(s, font_body, x, y, line, COLOR_TEXT);
+    y += font_body->line_height + 6;
+    uint64_t period_us = frame_period_ns / 1000;
+    snprintf(line, sizeof line, "Frame callbacks: %lu, %u a second (the screen: one every "
+             "%lu.%02lu ms)", (unsigned long)frames_seen, frames_per_second,
+             (unsigned long)(period_us / 1000), (unsigned long)(period_us % 1000 / 10));
+    gfx_draw_text_fit(s, font_body, x, y, line, w, COLOR_TEXT);
     y += font_body->line_height + 14;
     gfx_draw_hline(s, x, y, w, COLOR_LINE);
     y += 12;
     gfx_draw_text_wrapped(s, font_body, gfx_rect_make(x, y, w, 120),
-                          "The clock on the Shapes page is redrawn about 30 times a second, "
-                          "but only its square is sent to the desktop - so most presents are "
-                          "a small part of the window. While the window is minimized nothing "
-                          "is drawn at all.",
+                          "The clock on the Shapes page is redrawn once per frame of the "
+                          "screen, on the desktop's frame callback, but only its square is "
+                          "sent to the desktop - so most presents are a small part of the "
+                          "window. On this page, or minimized, nothing is drawn at all.",
                           GFX_ALIGN_LEFT, COLOR_TEXT_DIM);
     y += 96;
     static const char *const help[] = {
@@ -309,10 +332,30 @@ static void redraw_all(void)
     present(NULL, 0);
 }
 
-/* One animation step: only the clock's square. */
-static void animate(void)
+/* Animate only while there is something to see move. */
+static void update_animation(void)
 {
-    animation_step++;
+    wm_window_animate(window, visible && page == PAGE_SHAPES);
+}
+
+/* A frame callback: the clock as it will be at the next frame (only its
+ * square). */
+static void animate(const struct wm_frame_info *f)
+{
+    frames_seen++;
+    frame_period_ns = f->period_ns;
+    /* Frames a second, counted over each whole second. */
+    if (f->time_ns - frames_window_start >= 1000000000ull) {
+        frames_per_second = (uint32_t)(frames_seen - frames_window_count);
+        frames_window_start = f->time_ns;
+        frames_window_count = frames_seen;
+    }
+    if (animation_origin_ns == 0)
+        animation_origin_ns = f->next_ns;
+    /* A float of seconds loses precision after hours; wrap at a whole
+     * number of turns of both hands (about 10 minutes). */
+    uint64_t ns = (f->next_ns - animation_origin_ns) % 600000000000ull;
+    animation_seconds = (float)(ns / 1000) / 1000000.0f;
     if (page != PAGE_SHAPES)
         return;
     struct gfx_surface *s = surface();
@@ -334,6 +377,7 @@ static void set_page(int p)
         return;
     page = (enum page)p;
     redraw_all();
+    update_animation();
 }
 
 static void save_picture(void)
@@ -415,23 +459,14 @@ int main(int argc, char **argv)
         printf("gfxdemo: can't open a window: %s\n", error_name(err));
         return 1;
     }
+    frame_period_ns = wm_frame_period_ns();
     redraw_all();
+    update_animation();
 
-    uint64_t next_step = uptime_ms() + ANIMATION_MS;
     int status = 0;
     for (;;) {
-        uint64_t now = uptime_ms();
-        if (visible && now >= next_step) {
-            animate();
-            /* Keep the rhythm, but don't try to catch up after a stall. */
-            next_step += ANIMATION_MS;
-            if (next_step <= now)
-                next_step = now + ANIMATION_MS;
-        }
-        uint64_t timeout = visible ? next_step - (now < next_step ? now : next_step)
-                                   : TIMEOUT_FOREVER;
         struct wm_event e;
-        int r = wm_wait_event(&e, timeout);
+        int r = wm_wait_event(&e, TIMEOUT_FOREVER);
         if (r < 0) {
             status = r;
             break;
@@ -456,12 +491,14 @@ int main(int argc, char **argv)
         case WM_EVENT_RESIZE:
             redraw_all();
             break;
+        case WM_EVENT_FRAME:
+            animate(&e.frame);
+            break;
         case WM_EVENT_VISIBLE:
             visible = e.on;
-            if (visible) {
-                next_step = uptime_ms() + ANIMATION_MS;
+            if (visible)
                 redraw_all();           /* the Drawing numbers moved on */
-            }
+            update_animation();
             break;
         default:
             break;

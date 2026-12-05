@@ -10,6 +10,23 @@
  *                program draws into its own surface; on present we copy
  *                the changed parts into the display frame and draw the
  *                mouse pointer on top, so programs never handle pointers.
+ *
+ * FRAME CALLBACKS
+ * On the desktop, wm_window_request_frame sends WM_FRAME and the answer
+ * (WM_EV_FRAME) becomes WM_EVENT_FRAME. Standalone, there is nobody to
+ * ask: the library keeps the same clock itself - slots of one refresh
+ * period, at most one frame event per slot, given at the slot's start.
+ * wm_window_animate asks again each time the program comes back to
+ * wm_wait_event after taking a frame event, i.e. after it has drawn: a
+ * program slower than the screen gets every other frame, never a queue
+ * of them.
+ *
+ * THE WINDOW LIST
+ * wm_list_windows / wm_window_control / wm_desktop_stats send a request
+ * and wait for its answer (matched by a request number), queueing other
+ * events meanwhile, like wm_window_open does. They connect to the desktop
+ * if no window is open (as the tray does) and disconnect again after,
+ * unless something still needs the connection.
  */
 #include "kovalen.h"
 #include "wm/wm.h"
@@ -36,6 +53,10 @@ struct wm_window {
     struct gfx_damage  pending;         /* changed, not yet sent            */
     bool               in_flight;       /* a present awaits confirmation    */
     uint64_t           sent_at;         /* uptime of that present           */
+    bool               frame_asked;     /* WM_FRAME sent, no answer yet     */
+    bool               animating;       /* wm_window_animate(true)          */
+    bool               rearm;           /* ask for the next frame on the
+                                           next wm_wait_event              */
 };
 
 enum mode { NOT_CONNECTED, ON_DESKTOP, STANDALONE };
@@ -55,12 +76,18 @@ static struct {
     int64_t          desktop_pid;       /* only it may send us events       */
     uint32_t         next_request;
     uint32_t         tray;              /* bit i: tray icon i is shown      */
+    bool             watching;          /* wm_watch_windows(true)           */
+    uint64_t         period_ns;         /* one refresh of the screen        */
 
     /* STANDALONE */
     struct gfx_display display;
     int              input;
     int32_t          pointer_x, pointer_y;
-} wm = { .server = -1, .events = -1, .input = -1 };
+    uint64_t         anchor;            /* the frame clock's slot 0          */
+    uint64_t         last_slot;         /* the slot of the last frame event  */
+    bool             slots_started;
+    uint64_t         frames;            /* frame events made                 */
+} wm = { .server = -1, .events = -1, .input = -1, .period_ns = 16666666 };
 
 /* ------------------------------------------------------------ helpers -- */
 
@@ -101,10 +128,18 @@ static struct wm_window *find_window(uint32_t id)
 
 static bool any_window_open(void);
 
-/* Still needed: a window, or an icon in the tray. */
+/* Still needed: a window, an icon in the tray, or watching the windows. */
 static bool in_use(void)
 {
-    return any_window_open() || wm.tray != 0;
+    return any_window_open() || wm.tray != 0 || wm.watching;
+}
+
+/* The refresh period for a rate in millihertz (0: unknown, 60 Hz). */
+static uint64_t period_for(uint32_t mhz)
+{
+    if (mhz < 20000 || mhz > 500000)
+        mhz = 60000;
+    return 1000000000000ull / mhz;
 }
 
 static bool any_window_open(void)
@@ -210,6 +245,9 @@ static int standalone_start(void)
     wm.screen_width = wm.display.frame.width;
     wm.screen_height = wm.display.frame.height;
     wm.work_height = wm.screen_height;
+    struct display_info info;
+    wm.period_ns = period_for(display_info(&info) == 0 ? info.refresh_mhz : 0);
+    wm.slots_started = false;
     wm.mode = STANDALONE;
     return 0;
 }
@@ -261,6 +299,50 @@ static int standalone_poll(uint64_t timeout_ms)
     if (w->used && !gfx_damage_empty(&wm.display.damage))
         standalone_present();
     return 0;
+}
+
+/*
+ * Standalone frame events: the earliest moment the next may be given -
+ * now, if this refresh slot has had none, else the next slot's start.
+ */
+static uint64_t standalone_frame_due(uint64_t now)
+{
+    if (!wm.slots_started)
+        return now;
+    uint64_t slot = (now - wm.anchor) / wm.period_ns;
+    return slot > wm.last_slot ? now : wm.anchor + (wm.last_slot + 1) * wm.period_ns;
+}
+
+/* Give the waiting frame event if it is due; else lower *wait_ms to when
+ * it will be. */
+static void standalone_frames(uint64_t *wait_ms)
+{
+    struct wm_window *w = &wm.windows[0];
+    if (!w->used || !w->frame_asked)
+        return;
+    uint64_t now = uptime_ns();
+    uint64_t due = standalone_frame_due(now);
+    if (due > now) {
+        uint64_t ms = (due - now + 999999) / 1000000;
+        if (*wait_ms > ms)
+            *wait_ms = ms;
+        return;
+    }
+    if (!wm.slots_started) {
+        wm.slots_started = true;
+        wm.anchor = now;
+    }
+    wm.last_slot = (now - wm.anchor) / wm.period_ns;
+    w->frame_asked = false;
+    struct wm_event e;
+    memset(&e, 0, sizeof e);
+    e.type = WM_EVENT_FRAME;
+    e.window = w;
+    e.frame.frame = ++wm.frames;
+    e.frame.time_ns = now;
+    e.frame.period_ns = wm.period_ns;
+    e.frame.next_ns = wm.anchor + (wm.last_slot + 1) * wm.period_ns;
+    push_event(&e);
 }
 
 /* --------------------------------------------------------- on the desktop -- */
@@ -401,6 +483,34 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
             flush(w);                   /* anything new since? send it now */
         }
         break;
+    case WM_EV_FRAME: {
+        const struct wm_ev_frame *f = (const struct wm_ev_frame *)data;
+        if (w == NULL || size < (long)sizeof *f || !w->frame_asked)
+            break;
+        w->frame_asked = false;
+        e.type = WM_EVENT_FRAME;
+        e.frame.frame = f->frame;
+        e.frame.time_ns = f->time_ns;
+        e.frame.period_ns = f->period_ns;
+        e.frame.next_ns = f->next_ns;
+        push_event(&e);
+        break;
+    }
+    case WM_EV_WINDOW_CHANGED: {
+        const struct wm_ev_window *m = (const struct wm_ev_window *)data;
+        if (!wm.watching || size < (long)sizeof *m)
+            break;
+        e.type = WM_EVENT_WINDOW_LIST;
+        e.window = NULL;
+        e.change = m->change;
+        e.entry = m->entry;
+        e.entry.title[WM_TITLE_MAX - 1] = '\0';
+        e.entry.program[WM_PROGRAM_MAX - 1] = '\0';
+        e.entry.app[WM_APP_NAME_MAX - 1] = '\0';
+        e.entry.icon[WM_ICON_MAX - 1] = '\0';
+        push_event(&e);
+        break;
+    }
     default:
         break;                          /* unknown or unexpected: ignore */
     }
@@ -485,6 +595,7 @@ static int connect_to_desktop(int server)
             return -EPROTO;
         }
         wm.desktop_pid = info.sender_pid;
+        wm.period_ns = period_for(w->refresh_mhz);
         wm.screen_width = w->screen_width;
         wm.screen_height = w->screen_height;
         wm.work_height = w->work_height;
@@ -665,6 +776,11 @@ void wm_window_close(struct wm_window *w)
     }
 }
 
+uint32_t wm_window_id(struct wm_window *w)
+{
+    return w != NULL && w->used ? w->id : 0;
+}
+
 struct gfx_surface *wm_window_surface(struct wm_window *w)
 {
     return &w->surface;
@@ -726,14 +842,14 @@ int wm_notify(const char *title, const char *body, const char *icon)
     return err;
 }
 
-int wm_tray_set(uint32_t id, const char *icon, const char *tooltip)
+/* Make sure we are connected to the desktop, without opening a window
+ * (the tray, the window list): never standalone. 0, -ENOENT (no
+ * desktop), -EPIPE (it went away). */
+static int connect_only(void)
 {
-    if (id >= WM_TRAY_PER_PROGRAM)
-        return -EINVAL;
     if (wm.mode == STANDALONE)
-        return -ENOENT;                 /* the whole screen is ours: no tray */
+        return -ENOENT;                 /* the whole screen is ours */
     if (wm.mode == NOT_CONNECTED) {
-        /* Like start(), but a tray needs a desktop: never standalone. */
         wm.gone = false;
         wm.head = wm.count = 0;
         int server = port_lookup(WM_PORT_NAME);
@@ -743,20 +859,35 @@ int wm_tray_set(uint32_t id, const char *icon, const char *tooltip)
         if (err < 0)
             return err;
     }
-    if (wm.gone)
-        return -EPIPE;
+    return wm.gone ? -EPIPE : 0;
+}
+
+/* Connected only for one request: let go again. */
+static void disconnect_if_unused(void)
+{
+    if (wm.mode == ON_DESKTOP && !in_use()) {
+        disconnect();
+        wm.mode = NOT_CONNECTED;
+        wm.head = wm.count = 0;
+    }
+}
+
+int wm_tray_set(uint32_t id, const char *icon, const char *tooltip)
+{
+    if (id >= WM_TRAY_PER_PROGRAM)
+        return -EINVAL;
+    int err = connect_only();
+    if (err < 0)
+        return err;
     struct wm_tray_set t;
     memset(&t, 0, sizeof t);
     t.header.type = WM_TRAY_SET;
     t.id = id;
     copy_text(t.icon, icon != NULL ? icon : "", sizeof t.icon);
     copy_text(t.tooltip, tooltip != NULL ? tooltip : "", sizeof t.tooltip);
-    int err = port_send(wm.server, &t, sizeof t, NO_HANDLE, 0);
+    err = port_send(wm.server, &t, sizeof t, NO_HANDLE, 0);
     if (err < 0) {
-        if (!in_use()) {
-            disconnect();
-            wm.mode = NOT_CONNECTED;
-        }
+        disconnect_if_unused();
         return err;
     }
     wm.tray |= 1u << id;
@@ -816,6 +947,10 @@ static void take_event(struct wm_event *out)
     *out = wm.queue[wm.head];
     wm.head = (wm.head + 1) % EVENT_QUEUE;
     wm.count--;
+    /* Animating: the next frame is asked for when the program comes back
+     * for more events - after it has drawn this one. */
+    if (out->type == WM_EVENT_FRAME && out->window != NULL && out->window->animating)
+        out->window->rearm = true;
     while (wm.count > 0 && is_plain_move(out)) {
         const struct wm_event *next = &wm.queue[wm.head];
         if (!is_plain_move(next) || next->window != out->window ||
@@ -854,6 +989,14 @@ int wm_wait_event_any(struct wm_event *out, uint64_t timeout_ms, const int *extr
     for (size_t i = 0; i < count; i++)
         if (extra_ready != NULL)
             extra_ready[i] = 0;
+    for (int i = 0; i < WM_WINDOWS_PER_PROGRAM; i++) {
+        struct wm_window *w = &wm.windows[i];
+        if (w->used && w->rearm) {
+            w->rearm = false;
+            if (w->animating)
+                wm_window_request_frame(w);
+        }
+    }
     uint64_t start = uptime_ms();
     for (;;) {
         if (wm.count > 0) {
@@ -870,9 +1013,13 @@ int wm_wait_event_any(struct wm_event *out, uint64_t timeout_ms, const int *extr
                       : timeout_ms == 0 ? 0 : timeout_ms - elapsed;
 
         if (wm.mode == STANDALONE) {
+            standalone_frames(&wait);
+            if (wm.count > 0)
+                continue;               /* a frame event is due now */
             int err = standalone_poll(wait);
             if (err < 0)
                 return err;
+            standalone_frames(&wait);
         } else {
             /* Send what is waiting; if a send must be retried, don't
              * sleep long. */
@@ -934,4 +1081,203 @@ void wm_screen_size(int32_t *width, int32_t *height, int32_t *work_height)
         *height = wm.screen_height;
     if (work_height != NULL)
         *work_height = wm.work_height;
+}
+
+/* ------------------------------------------------- frame callbacks -- */
+
+int wm_window_request_frame(struct wm_window *w)
+{
+    if (w == NULL || !w->used)
+        return -EINVAL;
+    if (wm.gone)
+        return -EPIPE;
+    if (w->frame_asked)
+        return 0;                       /* one answer is on its way */
+    if (wm.mode == ON_DESKTOP) {
+        struct wm_header h = { WM_FRAME, w->id };
+        int err = port_send(wm.server, &h, sizeof h, NO_HANDLE, 0);
+        if (err == -EAGAIN) {
+            w->rearm = true;            /* the desktop is busy: next time */
+            return 0;
+        }
+        if (err < 0) {
+            push_gone();
+            return err;
+        }
+    }
+    w->frame_asked = true;              /* standalone: standalone_frames() */
+    return 0;
+}
+
+int wm_window_animate(struct wm_window *w, bool on)
+{
+    if (w == NULL || !w->used)
+        return -EINVAL;
+    w->animating = on;
+    w->rearm = false;
+    return on ? wm_window_request_frame(w) : 0;
+}
+
+uint64_t wm_frame_period_ns(void)
+{
+    return wm.period_ns;
+}
+
+/* ------------------------------------------------- the window list -- */
+
+/*
+ * Wait for the desktop's answer of `type` to request `request` (every
+ * answer has its request number right after the header). WM_EV_WINDOW
+ * messages of the same request are copied into collect[] on the way (up
+ * to `max`; *collected counts them). Everything else is dispatched as
+ * usual. The answer's size, or a negative error.
+ */
+static long await_answer(uint32_t type, uint32_t request, void *answer, size_t answer_size,
+                         struct wm_window_entry *collect, size_t max, size_t *collected)
+{
+    uint64_t deadline = uptime_ms() + ANSWER_TIMEOUT_MS;
+    for (;;) {
+        uint64_t now = uptime_ms();
+        if (now >= deadline)
+            return -ETIMEDOUT;
+        _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
+        struct port_message_info info;
+        long got = receive_one(data, &info, deadline - now);
+        if (got < 0) {
+            push_gone();
+            return got;
+        }
+        if (got == 0)
+            continue;
+        const struct wm_header *h = (const struct wm_header *)data;
+        bool ours = info.sender_pid == wm.desktop_pid && info.size >= sizeof *h + 4 &&
+                    *(const uint32_t *)(data + sizeof *h) == request;
+        if (ours && h->type == WM_EV_WINDOW && info.size >= sizeof(struct wm_ev_window)) {
+            if (info.handle >= 0)
+                handle_close(info.handle);
+            if (collect != NULL && *collected < max) {
+                struct wm_window_entry *e = &collect[(*collected)++];
+                *e = ((const struct wm_ev_window *)data)->entry;
+                e->title[WM_TITLE_MAX - 1] = '\0';
+                e->program[WM_PROGRAM_MAX - 1] = '\0';
+                e->app[WM_APP_NAME_MAX - 1] = '\0';
+                e->icon[WM_ICON_MAX - 1] = '\0';
+            }
+            continue;
+        }
+        if (ours && h->type == type && info.size >= answer_size) {
+            if (info.handle >= 0)
+                handle_close(info.handle);
+            memcpy(answer, data, answer_size);
+            return (long)info.size;
+        }
+        dispatch(data, (long)info.size, &info);
+    }
+}
+
+long wm_list_windows(struct wm_window_entry *out, size_t max)
+{
+    if (out == NULL && max > 0)
+        return -EINVAL;
+    int err = connect_only();
+    if (err < 0)
+        return err;
+    size_t collected = 0;
+    uint32_t after = 0;
+    long result = 0;
+    for (int page = 0; page < 64; page++) {
+        struct wm_list_windows m;
+        memset(&m, 0, sizeof m);
+        m.header.type = WM_LIST_WINDOWS;
+        m.request = ++wm.next_request;
+        m.after = after;
+        err = port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+        if (err < 0) {
+            result = err;
+            break;
+        }
+        size_t before = collected;
+        struct wm_ev_window_list_end end;
+        long got = await_answer(WM_EV_WINDOW_LIST_END, m.request, &end, sizeof end, out, max,
+                                &collected);
+        if (got < 0) {
+            result = got;
+            break;
+        }
+        result = (long)collected;
+        if (!end.more || collected == before || collected >= max)
+            break;
+        after = out[collected - 1].id;
+    }
+    disconnect_if_unused();
+    return result;
+}
+
+int wm_watch_windows(bool on)
+{
+    if (!on && !wm.watching)
+        return 0;
+    int err = connect_only();
+    if (err < 0)
+        return err;
+    struct wm_watch_windows m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_WATCH_WINDOWS;
+    m.on = on ? 1 : 0;
+    err = port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+    if (err == 0)
+        wm.watching = on;
+    if (!on) {
+        /* Forget change events still queued: nobody wants them now. */
+        unsigned kept = 0;
+        for (unsigned i = 0; i < wm.count; i++) {
+            struct wm_event e = wm.queue[(wm.head + i) % EVENT_QUEUE];
+            if (e.type != WM_EVENT_WINDOW_LIST)
+                wm.queue[(wm.head + kept++) % EVENT_QUEUE] = e;
+        }
+        wm.count = kept;
+    }
+    disconnect_if_unused();
+    return err;
+}
+
+int wm_window_control(uint32_t id, uint32_t action)
+{
+    int err = connect_only();
+    if (err < 0)
+        return err;
+    struct wm_window_action m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_WINDOW_ACTION;
+    m.header.window = id;
+    m.action = action;
+    m.request = ++wm.next_request;
+    err = port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+    if (err == 0) {
+        struct wm_ev_action_done done;
+        long got = await_answer(WM_EV_ACTION_DONE, m.request, &done, sizeof done, NULL, 0, NULL);
+        err = got < 0 ? (int)got : done.error;
+    }
+    disconnect_if_unused();
+    return err;
+}
+
+int wm_desktop_stats(struct wm_ev_stats *out)
+{
+    if (out == NULL)
+        return -EINVAL;
+    int err = connect_only();
+    if (err < 0)
+        return err;
+    struct wm_get_stats m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_GET_STATS;
+    m.request = ++wm.next_request;
+    err = port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+    if (err == 0) {
+        long got = await_answer(WM_EV_STATS, m.request, out, sizeof *out, NULL, 0, NULL);
+        err = got < 0 ? (int)got : 0;
+    }
+    disconnect_if_unused();
+    return err;
 }

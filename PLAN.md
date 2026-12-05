@@ -174,7 +174,7 @@ never reused, even if its call is removed.
 | 76 | `SYS_SIGNAL` - signals: handlers, masks, sending, suspend, return from a handler (`src/abi/signal.h`; v0.3 Foundation, K3) | in use |
 | 77 | `SYS_CLOCK` - nanosecond clocks, CPU-time clocks, precise sleep (v0.3 Foundation, K80; `src/abi/clock.h`, `src/sched/clock.c`) | in use |
 | 78 | `SYS_MEMORY` - map (anonymous or a file, private or shared, hint or fixed), partial unmap, protection changes, sync and advice: what mmap, munmap, mprotect, msync and madvise are built on (operations in `src/abi/memory.h`; v0.3 Foundation, K5) | in use |
-| 79 | held for the second foundation wave's frame pacing and window list, if it needs a call of its own | reserved |
+| 79 | was held for frame pacing and the window list, not needed (they are window protocol messages, and `display_info.refresh_mhz` in `SYS_DISPLAY_INFO`): released, never used | free |
 | 80 | held for the second foundation wave's sound mixer, if it needs a call of its own | reserved |
 | 81 | `SYS_HWINFO` - read-only hardware inventory and sensors for the System Monitor: processor temperatures, clocks, voltage, power, throttling; SMBIOS; PCI and USB devices; disk health (owner's request, December 2026). Versioned answers (header with size and version), only reads; serials, UUIDs and the kernel log for root only (`src/abi/hwinfo.h`, `src/proc/syscall_hwinfo.c`) | in use |
 | 82+ | free - reserve here first | |
@@ -194,7 +194,9 @@ cannot end the test run), a KTEST, and a line in this table.
 
 The same rule applies to anything two pieces of work could both invent:
 kernel object types (`src/proc/object.h`), `SYS_NET` operations
-(`src/abi/net.h`), window protocol message numbers (`user/wm/protocol.h`), clipboard formats
+(`src/abi/net.h`), window protocol message numbers (`user/wm/protocol.h`; taken so far:
+requests 1-14 and events 101-116 - v0.3 Foundation's frame pacing and
+window list took requests 10-14 and events 111-116), clipboard formats
 (`src/abi/clipboard.h`), settings domains and file names in `/config`,
 panel parts and popup kinds in the desktop, tray ids (each program's own,
 0 to `WM_TRAY_PER_PROGRAM` - 1). Before adding one, look in
@@ -275,7 +277,7 @@ work, the kernel gets:
 5. **A sound mixer** (K8): several programs at once, volume per program,
    resampling, and a clock of what has been played (for video sync).
 6. **Frame pacing and a window list** (K9): an event when a frame is on
-   the screen, so programs draw at the screen's rate.
+   the screen, so programs draw at the screen's rate. ✅ (debt K120-K123)
 
 7. **The System Monitor and a health watchdog** (owner's request): the
    `sysmon` app (sensors with expected ranges, devices, diagnostics, a
@@ -363,7 +365,7 @@ confirming.
 | K6 | ~~The kernel half never frees page tables~~ Confirmed, **fixed in v0.2:** empty level-1 tables of the kernel area are freed (the upper levels stay: every address space shares them); a KTEST ends many processes and threads and checks every page and heap object comes back | Terminal | done (v0.2) |
 | K7 | ~~A program can start only about 64 children~~ Confirmed (`PROCESS_MAX_CHILDREN` 64), **raised in v0.2** to all but 16 of the 256 processes the system allows (the total is bounded by `PROCESS_LIST_MAX`, so a task manager always gets the whole list) | Task Manager | done (v0.2) |
 | K8 | Sound from several programs is not mixed | Sound, Music | v0.3 |
-| K9 | The window protocol has no window list or "activate window" | Task Manager | v0.3 |
+| K9 | ~~The window protocol has no window list or "activate window"~~ **Done in v0.3 Foundation:** the window protocol (`user/wm/protocol.h`) gained FRAME PACING - the desktop composes on a steady clock, at most one frame per refresh slot (the rate from the monitor's EDID, read by the kernel and reported in `display_info.refresh_mhz`; 60 Hz when unknown; `[display] refresh_hz` overrides), and a program that asks (`WM_FRAME`, `wm_window_animate`) gets one `WM_EV_FRAME` per composed frame with the frame number, the moment it reached the framebuffer, the period and the next frame's time; never while minimized, covered or locked - and a WINDOW LIST: `WM_LIST_WINDOWS` (id, title, program, app name, icon, pid, user, state, workspace; paged), `WM_WATCH_WINDOWS` change events (created, closed, title, activated, minimized, restored, maximized, unmaximized), `WM_WINDOW_ACTION` activate / minimize / restore / polite close. Rule: a program may see and act on a window of its own user, or anything as root. The panel's open-apps list, the taskbar and Alt+Tab read the same list (`desktop/winlist.c`). The kernel copies up to 32 rectangles as one downward sweep (a frame tears at most once). Statistics: Super+F, `desktop --stats`, `WM_GET_STATS`. KTESTs `src/proc/frames_test.c`, `wmtest frames / list / perm-*` | Task Manager | done (v0.3) |
 | K10 | ~~`memcpy` is a bare `rep movsb`~~ Confirmed (kernel too), **fixed in v0.2:** 16-byte SSE moves in programs, `rep movsq` in the kernel, overlapping word moves for short sizes; a host test checks both against byte loops | Terminal | done (v0.2) |
 | K11 | ~~The fuzz test's free-page check fails now and then~~ Root cause, **fixed in v0.2:** clean-up after a run is asynchronous (a fixed sleep raced it), the heap caches one empty slab per size, and kernel page tables were never freed (K6). `mm/leakcheck` waits for the threads to be gone, trims the caches and compares exactly | Terminal, several runs | done (v0.2) |
 | K12 | The shell and the session manager live inside the kernel | design | **Decided (v0.2 audit): both move to user space, in v0.3** - the shell first, at the start of v0.3 once pipes (K2) and stop requests (K3) exist; the session manager after the security service (S4) can hold the password hashes. Until then: no new shell commands that reach kernel data except through the locked interfaces programs use. See "K12: the decision" below |
@@ -439,6 +441,10 @@ confirming.
 | K107 | AMD processors get no sensors yet (SMN/`Tctl` through the data fabric, AMD RAPL MSRs `0xC001029x`): SYS_HWINFO's plan reads Intel registers only and says "not supported on this processor yet (Intel only)" | System Monitor | when an AMD machine is tested |
 | K108 | Per-core rows are per logical processor: the two hyper-threads of a core repeat the same core temperature and C-state counters (the core MSRs are shared), and hybrid (P/E core) parts are not told apart. Needs the CPUID 0x1F/0x0B topology walk in the kernel | System Monitor | v0.3 |
 | K109 | `SYS_NET` (net info) gives MAC addresses to every user; the System Monitor masks them itself for non-root, but the kernel should (as SYS_HWINFO does for serials). Also there is no light theme in the look library, so the System Monitor is dark only | System Monitor | v0.3 |
+| K120 | No vertical-blank signal with a firmware framebuffer: frames are paced at the refresh rate but not synchronised to it, so a copy that meets the screen's read-out can still tear (once per frame at most, thanks to the downward sweep; rare for small changes, possible when a maximized window is dragged). The rate is the monitor's preferred EDID timing for the mode's size, trusting that the firmware set that timing; EDID extension blocks (DisplayID, where high-refresh panels put their fast modes) are not read. No page flipping either: the CPU copies each frame into the framebuffer in the present call | K9 | with a GPU driver (K64) |
+| K121 | The Task Manager doesn't use the window list yet: no "Switch to" or polite "End task" through `WM_WINDOW_ACTION` (`wm_list_windows`, `wm_window_control` are ready in the SDK) | K9 | the Task Manager's next change |
+| K122 | The window list has no workspaces (`workspace` is always 0: Kovalen has one) and no icon pixels - only the icon's name in `/res` | K9 | with workspaces / app packages |
+| K123 | Window-list change events wait in the desktop's per-program backlog like every message; a watcher that reads nothing for long enough to fill it loses some, with no "you missed events" marker (it should list again after being busy) | K9 | when a program needs it |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than

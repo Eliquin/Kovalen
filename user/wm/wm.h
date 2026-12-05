@@ -33,6 +33,34 @@
  * wm_window_present remembers what changed and sends it when the desktop
  * is ready (while you wait for events). Just keep calling wm_wait_event.
  *
+ * ANIMATING: DRAW ON THE FRAME CALLBACK
+ * The desktop shows at most one frame per refresh of the screen (60 a
+ * second, usually). A program that animates or scrolls should draw once
+ * per refresh - no more (wasted), no less (stutter) - and move things by
+ * the TIME that passed, not by a fixed step:
+ *
+ *     wm_window_animate(w, true);                 // frames, please
+ *     ...
+ *         case WM_EVENT_FRAME:                    // a refresh is coming
+ *             step(e.frame.next_ns);              // where things are then
+ *             draw(s);  wm_window_present(w, &changed, 1);
+ *             break;
+ *         case WM_EVENT_VISIBLE: ...              // no frames while hidden
+ *     ...
+ *     wm_window_animate(w, false);                // still again: no cost
+ *
+ * WM_EVENT_FRAME comes once per frame the desktop composes while the
+ * window can be seen (never while minimized or covered), and a program
+ * that draws slower than the screen simply gets the next one when it is
+ * ready - the frames never pile up. One frame on its own:
+ * wm_window_request_frame(). Standalone, the library makes the frames
+ * itself at the screen's rate.
+ *
+ * THE WINDOW LIST
+ * wm_list_windows, wm_watch_windows and wm_window_control see and steer
+ * every top-level window of the session (a task manager, a dock): the
+ * rules are in protocol.h. They need the desktop (-ENOENT standalone).
+ *
  * Not thread-safe (Kovalen programs have one thread).
  */
 #ifndef WM_WM_H
@@ -56,6 +84,17 @@ enum wm_event_type {
     WM_EVENT_GONE,          /* the desktop is gone, or the user took the
                                screen back: nothing more will work; exit */
     WM_EVENT_TRAY,          /* a tray icon was clicked: tray_id, button     */
+    WM_EVENT_FRAME,         /* a frame callback: draw now (frame)           */
+    WM_EVENT_WINDOW_LIST,   /* a watched window changed: change, entry      */
+};
+
+/* WM_EVENT_FRAME: see WM_EV_FRAME in protocol.h. Monotonic nanoseconds. */
+struct wm_frame_info {
+    uint64_t frame;                 /* the desktop's frame number           */
+    uint64_t time_ns;               /* when that frame reached the screen   */
+    uint64_t period_ns;             /* one refresh                          */
+    uint64_t next_ns;               /* when the next frame is composed: draw
+                                       for this moment                     */
 };
 
 struct wm_event {
@@ -68,6 +107,9 @@ struct wm_event {
     int32_t            width, height;   /* RESIZE                           */
     uint32_t           tray_id;         /* TRAY: which of our icons          */
     uint32_t           button;          /* TRAY: BUTTON_LEFT / RIGHT / MIDDLE */
+    struct wm_frame_info frame;         /* FRAME                             */
+    uint32_t           change;          /* WINDOW_LIST: WM_CHANGE_*          */
+    struct wm_window_entry entry;       /* WINDOW_LIST: the window, now      */
 };
 
 /*
@@ -83,6 +125,9 @@ struct wm_window *wm_window_open(const char *title, int32_t width, int32_t heigh
 /* Close it (its buffer is freed; the surface pointer becomes invalid).
  * Closing the last window also disconnects from the desktop. */
 void wm_window_close(struct wm_window *window);
+
+/* The desktop's id for the window (as in the window list); 0 standalone. */
+uint32_t wm_window_id(struct wm_window *window);
 
 /* Where to draw. Changes after WM_EVENT_RESIZE: ask again then. */
 struct gfx_surface *wm_window_surface(struct wm_window *window);
@@ -131,6 +176,34 @@ int wm_lock_screen(void);
  */
 int wm_tray_set(uint32_t id, const char *icon, const char *tooltip);
 int wm_tray_remove(uint32_t id);
+
+/*
+ * Frame callbacks. wm_window_request_frame: one WM_EVENT_FRAME after the
+ * next frame in which the window can be seen. wm_window_animate(w, true):
+ * keep them coming - the next is asked for each time the program comes
+ * back to wm_wait_event after handling one (so it never gets frames
+ * faster than it draws them); false stops. 0 or -EINVAL / -EPIPE.
+ */
+int wm_window_request_frame(struct wm_window *window);
+int wm_window_animate(struct wm_window *window, bool on);
+/* The screen's refresh period in ns (16 666 666 at 60 Hz). Valid once a
+ * window is open; a guess of 60 Hz before. */
+uint64_t wm_frame_period_ns(void);
+
+/*
+ * The window list (protocol.h has the rules: same user, or root).
+ * wm_list_windows: up to `max` windows, oldest first; the count, or a
+ * negative error. wm_watch_windows(true): WM_EVENT_WINDOW_LIST events
+ * (window NULL) for every change from now on; the program stays
+ * connected while watching. wm_window_control: WM_ACTION_ACTIVATE /
+ * MINIMIZE / RESTORE / CLOSE (polite) on window `id`; 0, -ENOENT,
+ * -EPERM, -EINVAL. All: -ENOENT without a desktop.
+ */
+long wm_list_windows(struct wm_window_entry *out, size_t max);
+int  wm_watch_windows(bool on);
+int  wm_window_control(uint32_t id, uint32_t action);
+/* The desktop's frame statistics (protocol.h, struct wm_ev_stats). */
+int  wm_desktop_stats(struct wm_ev_stats *out);
 
 /* True if running without the desktop (the window is the screen). */
 bool wm_standalone(void);

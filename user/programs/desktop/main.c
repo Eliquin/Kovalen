@@ -13,8 +13,12 @@
  *     a timeout              the clock, delayed things,  -> tick
  *                            locking an idle screen
  *
- * then does all the work that came in, and finally compose()s the screen
- * ONCE - however many things changed, there is one repaint per pass.
+ * then does all the work that came in. When something is to be shown, the
+ * frame clock (compose.c) says when: at once if this refresh slot has had
+ * no frame yet, else at the start of the next slot. The wait is cut short
+ * for that, and the last fraction of a millisecond is slept precisely
+ * (an absolute SYS_CLOCK sleep), so frames start on time - however many
+ * things changed, there is at most one repaint per refresh.
  *
  * TRUST
  * The desktop must survive any program. So:
@@ -31,7 +35,7 @@
 
 struct desktop desktop;
 
-static struct client clients[MAX_CLIENTS];
+struct client clients[MAX_CLIENTS];
 
 #define INPUT_BATCH     64      /* input events read per pass             */
 #define MESSAGE_BATCH   128     /* program messages handled per pass      */
@@ -42,7 +46,7 @@ static struct client clients[MAX_CLIENTS];
 
 /* ============================================================ clients == */
 
-static struct client *client_of(int64_t pid)
+struct client *client_of(int64_t pid)
 {
     for (int i = 0; i < MAX_CLIENTS; i++)
         if (clients[i].used && clients[i].pid == pid)
@@ -202,14 +206,28 @@ static void on_hello(int64_t pid, const struct wm_hello *m, int handle)
         handle_close(handle);           /* too many programs */
         return;
     }
+    /* Who it is, from the kernel: the window list's permission rule
+     * needs its user (protocol.h), the list shows its program's name. A
+     * program we can't look up (gone already) gets no connection. */
+    struct process_details details;
+    if (process_details(pid, &details) < 0) {
+        handle_close(handle);
+        return;
+    }
     memset(c, 0, sizeof *c);
     c->used = true;
     c->pid = pid;
     c->port = handle;
+    c->uid = details.uid;
+    const char *name = details.path;
+    for (const char *p = details.path; *p != '\0'; p++)
+        if (*p == '/')
+            name = p + 1;
+    strlcpy(c->program, name, sizeof c->program);
     for (int i = 0; i < BACKLOG; i++)
         c->backlog[i].handle = -1;
     struct wm_ev_welcome w = { { WM_EV_WELCOME, 0 }, WM_PROTOCOL_VERSION, desktop.width,
-                               desktop.height, desktop.work.h };
+                               desktop.height, desktop.work.h, desktop.refresh_mhz };
     client_send(c, &w, sizeof w, -1);
 }
 
@@ -338,6 +356,34 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         const struct wm_tray_remove *m = data;
         if (size == sizeof *m)
             tray_remove(c, m->id);
+        break;
+    }
+    case WM_FRAME: {
+        struct window *w = owned(c, h->window);
+        if (size == sizeof *h && w != NULL)
+            compose_frame_wanted(w);
+        break;
+    }
+    case WM_LIST_WINDOWS:
+        if (size == sizeof(struct wm_list_windows))
+            winlist_list(c, data);
+        break;
+    case WM_WATCH_WINDOWS:
+        if (size == sizeof(struct wm_watch_windows))
+            winlist_watch(c, data);
+        break;
+    case WM_WINDOW_ACTION:
+        if (size == sizeof(struct wm_window_action))
+            winlist_action(c, data);
+        break;
+    case WM_GET_STATS: {
+        const struct wm_get_stats *m = data;
+        if (size == sizeof *m) {
+            struct wm_ev_stats answer;
+            compose_stats(&answer);
+            answer.request = m->request;
+            client_send(c, &answer, sizeof answer, -1);
+        }
         break;
     }
     default:
@@ -517,6 +563,9 @@ static void on_key(const struct input_event *e)
         case KEY_L:
             lock_screen();
             return;
+        case KEY_F:
+            stats_overlay_toggle();     /* frame times in the corner */
+            return;
         case KEY_UP:
             if (w != NULL && !w->maximized && (w->flags & WM_FLAG_RESIZABLE))
                 window_toggle_maximize(w);
@@ -616,6 +665,7 @@ static bool read_input(void)
         for (long i = 0; i < n; i++) {
             const struct input_event *e = &events[i];
             desktop.now = uptime_ms();
+            desktop.now_ns = uptime_ns();
             if (e->type == INPUT_EVENT_POINTER)
                 on_pointer(e);
             else if (e->type == INPUT_EVENT_KEY)
@@ -758,6 +808,11 @@ static int start_up(void)
     }
     desktop.cursor = WM_CURSOR_ARROW;
     desktop.now = uptime_ms();
+    desktop.now_ns = uptime_ns();
+    desktop.pid = getpid();
+    struct account_entry me;
+    desktop.uid = identity(&me) == 0 ? me.uid : 0;
+    compose_init();
     layout_load();
     brightness_load();
     idle.last_input = desktop.now;
@@ -786,16 +841,26 @@ static void shut_down(void)
 
 int main(int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
+    bool stats = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--stats") == 0) {
+            stats = true;
+        } else {
+            printf("usage: desktop [--stats]   (--stats: show frame times, as Super+F)\n");
+            return 2;
+        }
+    }
     int err = start_up();
     if (err < 0)
         return 1;
+    if (stats)
+        stats_overlay_toggle();
 
     uint64_t next_reap = desktop.now + REAP_MS;
     uint64_t next_settings = desktop.now + SETTINGS_MS;
     while (!desktop.quit) {
         desktop.now = uptime_ms();
+        desktop.now_ns = uptime_ns();
 
         /* Timed things: the clock, delayed pop-ups, "(Not Responding)",
          * finished programs. Each says when it next needs us. */
@@ -816,6 +881,9 @@ int main(int argc, char **argv)
         if (t < timeout)
             timeout = t;
         t = idle_tick();
+        if (t < timeout)
+            timeout = t;
+        t = stats_tick();
         if (t < timeout)
             timeout = t;
         if (desktop.now >= next_reap) {
@@ -849,22 +917,38 @@ int main(int argc, char **argv)
         remove_doomed();
 
         /*
-         * Pace the composing: at most one frame per COMPOSE_MIN_MS (about
-         * 120 per second, beyond what the eye or a VM's display updates
-         * show). A program presenting as fast as it can - or a stream of
-         * pointer events - would otherwise have the desktop recompose and
-         * copy to the screen for each one, eating the CPU those programs
-         * need. Damage collected meanwhile is drawn in one go.
+         * The frame clock (compose.c): at most one frame per refresh slot.
+         * A program presenting as fast as it can - or a stream of pointer
+         * events - would otherwise have the desktop recompose and copy to
+         * the screen for each one, eating the CPU those programs need and
+         * showing frames the screen never displays. Damage collected
+         * meanwhile is drawn in one go. Waiting: handle_wait counts in
+         * milliseconds, so it is asked to wake a little early, and the
+         * rest (under 1.5 ms) is slept to the nanosecond.
          */
-        static uint64_t last_compose;
-        if (!gfx_damage_empty(&desktop.display.damage) &&
-            desktop.now - last_compose < COMPOSE_MIN_MS) {
-            uint64_t wait = COMPOSE_MIN_MS - (desktop.now - last_compose);
-            if (wait < timeout)
-                timeout = wait;
-        } else {
-            compose();
-            last_compose = desktop.now;
+        if (compose_pending()) {
+            uint64_t now_ns = uptime_ns();
+            uint64_t due = compose_due(now_ns);
+            if (due > now_ns + 1500000) {
+                uint64_t wait = (due - now_ns - 1000000) / 1000000;
+                if (wait < timeout)
+                    timeout = wait;
+            } else {
+                if (due > now_ns)
+                    clock_sleep_ns(CLOCK_ID_MONOTONIC, CLOCK_SLEEP_ABSOLUTE, due, NULL);
+                desktop.now = uptime_ms();
+                desktop.now_ns = uptime_ns();
+                compose_frame();
+                /* A frame may have queued messages (acknowledgements,
+                 * frame callbacks): send what the programs will take now. */
+                for (int i = 0; i < MAX_CLIENTS; i++)
+                    if (clients[i].used)
+                        flush_backlog(&clients[i]);
+                remove_doomed();
+                if (desktop.quit)
+                    break;
+                continue;               /* look again at what is due */
+            }
         }
         if (desktop.quit)
             break;
@@ -891,6 +975,7 @@ int main(int argc, char **argv)
             continue;
         }
         desktop.now = uptime_ms();
+        desktop.now_ns = uptime_ns();
         if (items[1].ready & (HANDLE_HUNG_UP | HANDLE_INVALID))
             break;                      /* Ctrl+Alt+Backspace took the screen */
         if (!read_input())

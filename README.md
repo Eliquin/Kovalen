@@ -396,7 +396,16 @@ understand all of it.
   is cut off, a crashed program's windows just go away (with a "has
   stopped working" message), a hung one gets "(Not Responding)" and can be
   ended with a second click on X. And if the desktop itself crashes, the
-  kernel starts it again; its programs are told and close
+  kernel starts it again; its programs are told and close. It composes on
+  a **steady clock at the screen's refresh rate** (read from the
+  monitor's EDID; 60 Hz when unknown, `[display] refresh_hz` to
+  override), repainting and copying only what changed; programs that
+  animate get a **frame callback** once per frame ("your frame reached
+  the screen at T, the next is at T'") and draw exactly at the screen's
+  rate - none while minimized or covered. **Super+F** shows frame times,
+  missed frames and pixels per frame in the corner. Other programs can
+  read the **window list** (titles, programs, states), follow its changes
+  and activate, minimize or politely close windows of their own user
 - **A clear line between the console and the desktop**
   (`src/session/session.h`): the kernel decides once, at the end of the
   boot, and logs why - the desktop, or the text console with the shell
@@ -517,11 +526,11 @@ Read the files in the order the computer runs them:
 | 51 | `user/gfx/shapes.c`, `blit.c` | Anti-aliasing by distance; shadows; copying and scaling images (fixed point, bilinear) |
 | 52 | `user/gfx/font.h`, `font.c`, `tools/make_font.py` | Fonts as coverage masks; UTF-8; measuring, wrapping, "…" |
 | 53 | `user/gfx/bmp.c` | Reading a file format safely: trust nothing, check every size |
-| 54 | `src/abi/display.h`, `src/proc/syscall_display.c`, `user/gfx/damage.c`, `user/gfx/system.c` | Lending the screen to a program; dirty rectangles; Ctrl+Alt+Backspace |
+| 54 | `src/abi/display.h`, `src/proc/syscall_display.c`, `user/gfx/damage.c`, `user/gfx/system.c` | Lending the screen to a program; dirty rectangles; Ctrl+Alt+Backspace; the refresh rate from the EDID; copying a frame in one downward sweep |
 | 55 | `src/sched/poll.c`, `src/proc/syscall_wait.c` | Waiting for many things at once (`handle_wait`), without missing any |
-| 56 | `user/wm/protocol.h`, `user/wm/wm.c` | **Windows:** a protocol of messages and shared memory; paced presenting; one library for desktop and full screen |
+| 56 | `user/wm/protocol.h`, `user/wm/wm.c` | **Windows:** a protocol of messages and shared memory; paced presenting; frame callbacks; the window list; one library for desktop and full screen |
 | 57 | `user/programs/desktop/desktop.h`, `main.c` | **The window manager:** a server that trusts no one; one wait for everything |
-| 58 | `user/programs/desktop/compose.c`, `windows.c` | Compositing from damage; window frames, dragging, snapping, focus |
+| 58 | `user/programs/desktop/compose.c`, `windows.c`, `winlist.c` | Compositing from damage on a frame clock (one frame per refresh, precise sleeps, honest about tearing); window frames, dragging, snapping, focus; one window list for the panel, Alt+Tab and other programs, and who may control whose windows |
 | 59 | `user/programs/desktop/layout.c`, `panel.c`, `launcher.c`, `taskbar.c`, `startmenu.c`, `ui.c` | A shell's look, two ways: a top panel and launcher, or glass, a Start menu and thumbnails |
 | 60 | `src/arch/x86_64/percpu.h`, `lapic.c`, `smp.h`, `smp.c`, `ap_entry.asm` | **Several processors:** each CPU's own data, starting the others, messages between CPUs, TLB shootdowns |
 | 61 | `src/sched/sched.c` (top), `src/sync/spinlock.c` | A run queue per CPU: the lock order, the lock handed across the switch, waking a thread that is still leaving its CPU; spinlocks that wait safely |

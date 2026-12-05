@@ -22,7 +22,8 @@
  * anywhere on it for the Layout menu (layout.c).
  *
  * THE OPEN-APPS DROP-DOWN
- * Every window, in the order they opened, then the pinned programs that
+ * Every window, in the order they opened (the window list, winlist.c -
+ * the same list other programs get with WM_LIST_WINDOWS), then the pinned programs that
  * aren't running. Two looks, picked in its header and kept in the
  * settings (layout.window_list): icons and titles, or icons only.
  *   click         switch to it - or minimize it if it is the active one
@@ -78,21 +79,6 @@ static struct gfx_rect pill(struct gfx_rect r)
 static int window_count(void)
 {
     return stack_count;
-}
-
-/* The windows in the order they opened (ids grow), at most `max`. */
-static int windows_in_order(struct window **out, int max)
-{
-    int n = 0;
-    for (int i = 0; i < stack_count && n < max; i++)
-        out[n++] = stack[i];
-    for (int i = 1; i < n; i++)
-        for (int j = i; j > 0 && out[j - 1]->id > out[j]->id; j--) {
-            struct window *t = out[j];
-            out[j] = out[j - 1];
-            out[j - 1] = t;
-        }
-    return n;
 }
 
 static void clock_text(char *out, size_t size)
@@ -334,7 +320,7 @@ void panel_draw(struct gfx_surface *s)
         x += tw + 8;
     } else {
         struct window *list[MAX_WINDOWS];
-        int count = windows_in_order(list, MAX_WINDOWS);
+        int count = winlist_by_age(list, MAX_WINDOWS);
         int icons = count < ICONS_SHOWN ? count : ICONS_SHOWN;
         /* The newest on top, at the right. */
         for (int i = 0; i < icons; i++) {
@@ -477,8 +463,10 @@ static int32_t wl_layout(int32_t x, int32_t y)
  * the pop-up to them. */
 static struct gfx_rect wl_build(void)
 {
+    /* The window list's own order (winlist.c): what WM_LIST_WINDOWS
+     * gives other programs, so a dock or task manager agrees with us. */
     struct window *list[MAX_WINDOWS];
-    int n = windows_in_order(list, MAX_WINDOWS);
+    int n = winlist_by_age(list, MAX_WINDOWS);
     wl.count = 0;
     for (int i = 0; i < n; i++)
         wl.entries[wl.count++] = (struct wl_entry){ list[i], list[i]->app, { 0, 0, 0, 0 } };

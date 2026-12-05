@@ -465,6 +465,7 @@ int window_show_new(struct window *w, uint32_t request)
         client_send(w->client, &m, sizeof m, handle);
     }
     stack[stack_count++] = w;
+    winlist_changed(w, WM_CHANGE_CREATED);
     window_activate(w);
     window_damage(w);
     bar_changed();
@@ -476,6 +477,7 @@ void window_destroy(struct window *w)
     if (w == NULL || !w->used)
         return;
     window_damage(w);
+    winlist_changed(w, WM_CHANGE_CLOSED);   /* while its entry can still be read */
     int at = -1;
     for (int i = 0; i < stack_count; i++)
         if (stack[i] == w)
@@ -532,6 +534,7 @@ static void set_focus(struct window *w)
     if (w != NULL) {
         send_state(w, WM_EV_FOCUS, true);
         window_damage(w);
+        winlist_changed(w, WM_CHANGE_ACTIVATED);
     }
 }
 
@@ -542,11 +545,14 @@ void window_activate(struct window *w)
      * nothing - the taskbar especially - needs repainting. */
     if (!w->minimized && focused == w && stack_count > 0 && stack[stack_count - 1] == w)
         return;
+    bool restored = w->minimized;
     if (w->minimized) {
         w->minimized = false;
         send_state(w, WM_EV_VISIBLE, true);
         window_damage(w);
     }
+    if (restored)
+        winlist_changed(w, WM_CHANGE_RESTORED);
     /* To the top of the stack. */
     int at = -1;
     for (int i = 0; i < stack_count; i++)
@@ -569,6 +575,7 @@ void window_minimize(struct window *w)
     window_damage(w);
     w->minimized = true;
     send_state(w, WM_EV_VISIBLE, false);
+    winlist_changed(w, WM_CHANGE_MINIMIZED);
     if (focused == w) {
         struct window *next = NULL;
         for (int i = stack_count - 1; i >= 0 && next == NULL; i--)
@@ -637,6 +644,7 @@ void window_toggle_maximize(struct window *w)
         window_set_frame(w, work_area());
     }
     window_damage(w);           /* the decorations changed even if the size didn't */
+    winlist_changed(w, w->maximized ? WM_CHANGE_MAXIMIZED : WM_CHANGE_UNMAXIMIZED);
     window_activate(w);
 }
 
@@ -673,10 +681,35 @@ void window_ask_close(struct window *w)
     client_send(w->client, &m, sizeof m, -1);
 }
 
+void window_request_close(struct window *w)
+{
+    if (w->client == NULL) {
+        window_ask_close(w);    /* our own dialog: closing it is all there is */
+        return;
+    }
+    struct wm_header m = { WM_EV_CLOSE, w->id };
+    client_send(w->client, &m, sizeof m, -1);
+}
+
+void window_restore(struct window *w)
+{
+    if (!w->minimized)
+        return;
+    w->minimized = false;
+    send_state(w, WM_EV_VISIBLE, true);
+    window_damage(w);
+    winlist_changed(w, WM_CHANGE_RESTORED);
+    /* Nothing had the focus (everything was minimized): it takes it. */
+    if (window_active() == NULL)
+        set_focus(w);
+    bar_changed();
+}
+
 void window_set_title(struct window *w, const char *title)
 {
     copy_title(w->title, title);
     damage(gfx_rect_make(w->frame.x, w->frame.y, w->frame.w, top_size(w)));
+    winlist_changed(w, WM_CHANGE_TITLE);
     bar_changed();
 }
 

@@ -1694,6 +1694,9 @@ int main(int argc, char **argv)
         case WM_EVENT_GONE:
             app.quit = true;
             break;
+        case WM_EVENT_FRAME:        /* never asks for frames */
+        case WM_EVENT_WINDOW_LIST:  /* nor watches the windows */
+            break;
         case WM_EVENT_TRAY:
             if (e.button == BUTTON_RIGHT)
                 cmd_next();

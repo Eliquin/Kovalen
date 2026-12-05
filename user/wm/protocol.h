@@ -19,6 +19,18 @@
  *     rectangles that changed. The desktop puts them on the screen and
  *     answers WM_EV_PRESENTED; the library sends nothing new until then,
  *     so a fast program can never flood the desktop (FRAME PACING).
+ *   - The desktop composes on a steady clock: at most one frame per
+ *     refresh of the screen (60 Hz unless the display mode says otherwise:
+ *     wm_ev_welcome.refresh_mhz). A program that animates asks for a
+ *     FRAME CALLBACK (WM_FRAME) and draws when WM_EV_FRAME comes: "your
+ *     frame N went to the screen at time T; the next one is at about
+ *     T + period". One callback per request, only for windows that asked,
+ *     never for a minimized or covered window - so an idle program costs
+ *     nothing and an animating one draws exactly at the screen's rate.
+ *   - The WINDOW LIST (WM_LIST_WINDOWS, WM_WATCH_WINDOWS,
+ *     WM_WINDOW_ACTION) lets a task manager, a dock or a switcher see
+ *     every top-level window and ask for one to be activated, minimized
+ *     or (politely) closed. The permission rule is below, at the messages.
  *
  * WHO IS WHO
  * Every message carries its sender's process id, filled in by the kernel
@@ -44,6 +56,12 @@
 
 #define WM_PORT_NAME        "desktop"
 #define WM_PROTOCOL_VERSION 1
+
+/*
+ * MESSAGE NUMBERS are a shared name (PLAN.md section 2): requests count
+ * up from 1, events from 101. Taken so far: requests 1-14, events
+ * 101-116. Add new ones at the end of each list, never reuse a number.
+ */
 
 #define WM_TITLE_MAX        64      /* bytes, UTF-8, including the '\0'      */
 #define WM_ICON_MAX         48      /* an icon's name: "image" = /res/image.bmp */
@@ -77,6 +95,12 @@ enum wm_request {
     WM_LOCK,            /* lock the screen now (a bare header; no hello) */
     WM_TRAY_SET,        /* put an icon in the panel's tray, or change it  */
     WM_TRAY_REMOVE,     /* take one of our tray icons away                */
+    /* v0.3 Foundation (K9): frame pacing and the window list. */
+    WM_FRAME = 10,      /* one WM_EV_FRAME after the next frame (a bare header) */
+    WM_LIST_WINDOWS,    /* 11: every window we may see: WM_EV_WINDOW... END */
+    WM_WATCH_WINDOWS,   /* 12: tell us (or stop telling us) of changes      */
+    WM_WINDOW_ACTION,   /* 13: activate / minimize / close another window   */
+    WM_GET_STATS,       /* 14: the compositor's frame statistics            */
 };
 
 struct wm_hello {
@@ -140,6 +164,113 @@ struct wm_tray_remove {
 };
 _Static_assert(sizeof(struct wm_tray_set) <= 256, "a tray icon is one port message");
 
+/*
+ * WM_FRAME (a bare wm_header naming one of our windows): "tell me when
+ * my next frame is on the screen". The desktop answers with exactly one
+ * WM_EV_FRAME, after the next frame it composes in which the window can
+ * be seen - whether or not the window presented anything for it. Asking
+ * again before the answer changes nothing (still one answer). A window
+ * that is minimized, entirely covered by another window, or behind the
+ * lock screen gets its answer only once it can be seen again: hidden
+ * windows don't animate.
+ *
+ * The usual loop ("draw on frame callback"): ask, draw when the answer
+ * comes, present, ask again. wm.h's wm_window_animate() does the asking.
+ */
+
+/*
+ * THE WINDOW LIST
+ *
+ * WM_LIST_WINDOWS: the desktop answers with one WM_EV_WINDOW per window
+ * the asker may see whose id is above `after`, oldest first, at most
+ * WM_LIST_PAGE of them, then WM_EV_WINDOW_LIST_END with the same
+ * `request`, the count and `more` = 1 if there are others: ask again
+ * with `after` = the last id received. (Pages keep an answer well inside
+ * a program's message queue.)
+ *
+ * WM_WATCH_WINDOWS (on = 1): from now on, a WM_EV_WINDOW_CHANGED for each
+ * change to a window the asker may see: created, closed, title, active,
+ * minimized, restored, maximized, unmaximized. (on = 0 stops it.) Like
+ * every message from the desktop, they wait for a busy program (main.c's
+ * backlog); a program that reads nothing for long can lose some, so a
+ * watcher that was busy for seconds lists the windows again.
+ *
+ * WM_WINDOW_ACTION: activate (raise, restore, focus), minimize, restore
+ * or close another window. CLOSE is the polite kind: the window's program
+ * gets WM_EV_CLOSE, exactly as if the user had clicked X, and may ask to
+ * save, or say no. (Ending a program by force is the Task Manager's job,
+ * through SYS_PROCESS_END, not the window protocol's.) The answer is
+ * WM_EV_ACTION_DONE with 0 or an error: -ENOENT (no such window), -EPERM
+ * (see below), -EINVAL (unknown action, or one the window can't do: the
+ * desktop's own dialogs can't be minimized).
+ *
+ * WHO MAY SEE AND CONTROL WHICH WINDOWS
+ * A program may list, watch and act on a window if it runs as the SAME
+ * USER as the window's program - or as root (the system's own services:
+ * the session's desktop, a shell started by root). The desktop's own
+ * windows (Run, About, messages) belong to the user the desktop runs as.
+ * The kernel tells the desktop who each program is (the sender's pid in
+ * every message, its user from SYS_STATS), so the rule cannot be lied
+ * around. Everyone else's windows are simply not in the list.
+ * Asking needs a connection (WM_HELLO), because the answers go to the
+ * program's event port.
+ */
+#define WM_PROGRAM_MAX      32      /* a program's name: "files"             */
+#define WM_LIST_PAGE        16      /* windows per WM_LIST_WINDOWS answer     */
+#define WM_APP_NAME_MAX     32      /* the catalog's name for it: "Files"    */
+
+/* wm_window_entry.state */
+#define WM_STATE_ACTIVE     (1u << 0)   /* has the keyboard focus            */
+#define WM_STATE_MINIMIZED  (1u << 1)
+#define WM_STATE_MAXIMIZED  (1u << 2)
+#define WM_STATE_RESIZABLE  (1u << 3)
+#define WM_STATE_DESKTOP    (1u << 4)   /* one of the desktop's own windows  */
+#define WM_STATE_HIDDEN     (1u << 5)   /* can't be seen now: minimized,
+                                           covered, or behind the lock     */
+
+struct wm_window_entry {
+    uint32_t id;                    /* the window (as in wm_header.window)   */
+    uint32_t state;                 /* WM_STATE_*                            */
+    int64_t  pid;                   /* its program                           */
+    uint32_t uid;                   /* ... and the user that runs as         */
+    uint32_t workspace;             /* 0: Kovalen has one workspace so far   */
+    char     title[WM_TITLE_MAX];
+    char     program[WM_PROGRAM_MAX];   /* "files"; "desktop" for its own    */
+    char     app[WM_APP_NAME_MAX];  /* "Files" if it is in the app list, or "" */
+    char     icon[WM_ICON_MAX];     /* its icon's name in /res               */
+};
+
+struct wm_list_windows {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t request;               /* echoed in the answers                 */
+    uint32_t after;                 /* only windows with a larger id (0: all) */
+};
+
+struct wm_watch_windows {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t on;
+    uint32_t reserved;
+};
+
+enum wm_window_action_kind {
+    WM_ACTION_ACTIVATE = 1,
+    WM_ACTION_MINIMIZE = 2,
+    WM_ACTION_RESTORE  = 3,         /* un-minimize without taking the focus  */
+    WM_ACTION_CLOSE    = 4,         /* polite: the program gets WM_EV_CLOSE  */
+};
+
+struct wm_window_action {
+    struct wm_header header;        /* window = the window to act on         */
+    uint32_t action;                /* enum wm_window_action_kind            */
+    uint32_t request;               /* echoed in WM_EV_ACTION_DONE           */
+};
+
+struct wm_get_stats {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t request;
+    uint32_t reserved;
+};
+
 /* ------------------------------------------- desktop -> program -- */
 
 enum wm_event_kind {
@@ -153,6 +284,13 @@ enum wm_event_kind {
     WM_EV_VISIBLE,          /* minimized or shown again                    */
     WM_EV_PRESENTED,        /* your WM_PRESENT is on the screen            */
     WM_EV_TRAY,             /* one of your tray icons was clicked          */
+    /* v0.3 Foundation (K9). */
+    WM_EV_FRAME = 111,      /* your frame is on the screen (WM_FRAME)      */
+    WM_EV_WINDOW,           /* 112: one window of a WM_LIST_WINDOWS answer */
+    WM_EV_WINDOW_LIST_END,  /* 113: ... and the end of it                  */
+    WM_EV_WINDOW_CHANGED,   /* 114: a window we watch changed              */
+    WM_EV_ACTION_DONE,      /* 115: the answer to WM_WINDOW_ACTION         */
+    WM_EV_STATS,            /* 116: the answer to WM_GET_STATS             */
 };
 
 struct wm_ev_welcome {
@@ -160,6 +298,9 @@ struct wm_ev_welcome {
     uint32_t version;
     int32_t  screen_width, screen_height;
     int32_t  work_height;           /* the screen above the taskbar          */
+    uint32_t refresh_mhz;           /* the screen's refresh rate, in 1/1000 Hz
+                                       (60000 = 60 Hz): the desktop composes
+                                       at most this often                  */
 };
 
 struct wm_ev_created {
@@ -213,7 +354,93 @@ struct wm_ev_tray {
     uint32_t button;
 };
 
+/*
+ * WM_EV_FRAME: the answer to WM_FRAME. All times are CLOCK_ID_MONOTONIC
+ * nanoseconds (clock_get_ns), the clock a sound player's position can be
+ * compared with.
+ *   frame      the desktop's frame counter (grows by one per frame
+ *              composed; a gap means frames in which the window was not
+ *              due a callback)
+ *   time_ns    when that frame was put on the screen: the moment the
+ *              copy to the framebuffer finished. There is no "vertical
+ *              blank" signal from a firmware framebuffer, so the picture
+ *              actually lights up during the screen's next refresh - at
+ *              most one period later.
+ *   period_ns  the time between frames (16 666 667 at 60 Hz)
+ *   next_ns    when the desktop will compose its next frame: a program
+ *              that presents before then is shown in it. A video player
+ *              picks the picture that is due at next_ns + period_ns / 2.
+ */
+struct wm_ev_frame {
+    struct wm_header header;
+    uint64_t frame;
+    uint64_t time_ns;
+    uint64_t period_ns;
+    uint64_t next_ns;
+};
+
+struct wm_ev_window {               /* WM_EV_WINDOW and WM_EV_WINDOW_CHANGED */
+    struct wm_header header;        /* window = entry.id                     */
+    uint32_t request;               /* WM_EV_WINDOW: the list's request      */
+    uint32_t change;                /* WM_EV_WINDOW_CHANGED: WM_CHANGE_*     */
+    struct wm_window_entry entry;   /* as it is now (CLOSED: as it was)      */
+};
+
+enum wm_window_change {
+    WM_CHANGE_CREATED = 1,
+    WM_CHANGE_CLOSED,
+    WM_CHANGE_TITLE,
+    WM_CHANGE_ACTIVATED,            /* became the active window              */
+    WM_CHANGE_MINIMIZED,
+    WM_CHANGE_RESTORED,             /* shown again after being minimized     */
+    WM_CHANGE_MAXIMIZED,
+    WM_CHANGE_UNMAXIMIZED,
+};
+
+struct wm_ev_window_list_end {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t request;
+    uint32_t count;                 /* WM_EV_WINDOW messages sent before it  */
+    uint32_t more;                  /* 1: ask again with `after` = last id   */
+    uint32_t reserved;
+};
+
+struct wm_ev_action_done {
+    struct wm_header header;        /* window = the window acted on          */
+    uint32_t request;
+    int32_t  error;                 /* 0, -ENOENT, -EPERM, -EINVAL           */
+};
+
+/*
+ * WM_EV_STATS: how smoothly the desktop composes (also shown on the
+ * screen by Super+F, or `desktop --stats`). Anyone connected may ask.
+ * Frame times are nanoseconds; "missed" counts refresh slots in which a
+ * frame was due but none was made (the desktop was late).
+ */
+struct wm_ev_stats {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t request;
+    uint32_t refresh_mhz;
+    uint64_t period_ns;
+    uint64_t frames;                /* composed since the desktop started    */
+    uint64_t missed;                /* refresh slots missed                  */
+    uint64_t last_frame;            /* the number of the last frame...       */
+    uint64_t last_time_ns;          /* ... when it reached the screen        */
+    uint64_t last_pixels;           /* ... and how many pixels it repainted
+                                       and copied to the screen            */
+    uint64_t pixels;                /* all frames together                   */
+    uint64_t screen_pixels;         /* width x height                        */
+    uint64_t compose_ns_avg;        /* drawing + copying a frame, recent ones */
+    uint64_t compose_ns_max;        /* ... the slowest of the recent ones    */
+    uint64_t copy_ns_avg;           /* of which copying to the framebuffer   */
+    uint64_t late_ns_max;           /* how late after its slot a recent frame
+                                       started (the wake-up's precision)   */
+    uint64_t callbacks;             /* WM_EV_FRAME sent, all windows         */
+};
+
 _Static_assert(sizeof(struct wm_create) <= PORT_MESSAGE_MAX, "message too big");
+_Static_assert(sizeof(struct wm_ev_window) <= PORT_MESSAGE_MAX, "message too big");
+_Static_assert(sizeof(struct wm_ev_stats) <= PORT_MESSAGE_MAX, "message too big");
 _Static_assert(sizeof(struct wm_present) <= PORT_MESSAGE_MAX, "message too big");
 _Static_assert(sizeof(struct wm_ev_input) <= PORT_MESSAGE_MAX, "message too big");
 
