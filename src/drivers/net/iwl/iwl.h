@@ -169,6 +169,24 @@ struct iwl_txq {
 /* One answer to a host command, copied out of the RX buffer. */
 #define IWL_RESP_MAX 2048
 
+/* ---- firmware restarts ------------------------------------------------ */
+
+/*
+ * After a firmware error the driver stops the card, resets it, loads the
+ * firmware again and redoes the start-up conversation (iwl_restart_device)
+ * - but at most IWL_RESTART_MAX times within IWL_RESTART_WINDOW_MS. One
+ * more error inside that window and the card stays off, said in the log
+ * and the network flyout, until Wi-Fi is switched off and on.
+ */
+#define IWL_RESTART_MAX         3
+#define IWL_RESTART_WINDOW_MS   (5u * 60u * 1000u)
+
+struct iwl_restart_log {
+    uint64_t at[IWL_RESTART_MAX];   /* uptime (ms) of the restarts in the window, oldest first */
+    unsigned count;
+    bool     given_up;              /* sticky until iwl_restart_log_clear()                   */
+};
+
 /* ---- the device ------------------------------------------------------- */
 
 struct iwl {
@@ -221,6 +239,9 @@ struct iwl {
     /* state */
     bool        alive;
     bool        dead;           /* a firmware error: needs a restart     */
+    bool        fw_error;       /* ... asked for; done on the next poll  */
+    struct iwl_restart_log restarts;
+    unsigned    restarts_total; /* since boot, for the log               */
     uint32_t    lmac_error_table, umac_error_table;
     uint32_t    ucode_major, ucode_minor;
 
@@ -264,9 +285,17 @@ bool     iwl_dma_check(const struct iwl *d, phys_addr_t phys, size_t length);
 int      iwl_trans_wake(struct iwl *d, char *why, size_t why_size);
 void     iwl_trans_identify(struct iwl *d);
 int      iwl_trans_start_fw(struct iwl *d, char *why, size_t why_size);
-void     iwl_trans_stop(struct iwl *d);
+/* Stop the card's DMA and give back its memory. False when the card did
+ * not confirm its DMA stopped: then the memory is kept, never reused, and
+ * bus mastering is off (see abandon_dma). */
+bool     iwl_trans_stop(struct iwl *d);
 void     iwl_trans_free(struct iwl *d);
 void     iwl_trans_dump_error(struct iwl *d);
+/* A firmware error seen in CSR_INT (`during` says where): dump the error
+ * logs, mark the device dead, ask for a restart. Only marks: the restart
+ * runs from the wifi thread's next poll (iwl_restart_device), never inside
+ * the command or wait that saw the error. */
+void     iwl_trans_fw_error(struct iwl *d, uint32_t inta, const char *during);
 
 /* Send a host command; with `answer`, wait for its answer (up to
  * `timeout_ms`) and leave it in d->answer. 0 or an error. */
@@ -286,6 +315,17 @@ int      iwl_tx_frame(struct iwl *d, struct iwl_txq *q, const uint8_t *frame, si
 void     iwl_rx_packet(struct iwl *d, const uint8_t *pkt, size_t length);
 int      iwl_mvm_init(struct iwl *d, char *why, size_t why_size);
 extern const struct wifi_hw_ops iwl_wifi_ops;
+
+/* iwl_pcie.c: the whole device. Start: wake, firmware, start-up
+ * conversation (0 or an error, the reason given to the station layer).
+ * Stop: DMA stopped, memory back, firmware contexts forgotten; false as
+ * iwl_trans_stop. Restart (after iwl_trans_fw_error, on the wifi thread):
+ * 0 when the card runs again; -EBUSY when the limit is reached or the
+ * card could not be stopped cleanly, -errno when the new start failed -
+ * in every case the station layer is told the connection was lost. */
+int      iwl_start_device(struct iwl *d);
+bool     iwl_stop_device(struct iwl *d);
+int      iwl_restart_device(struct iwl *d);
 
 /* Pure helpers (tested in iwl_test.c). */
 void     iwl_build_tfd(uint8_t *tfd, const phys_addr_t *addr, const uint16_t *len, unsigned n);
@@ -310,6 +350,14 @@ size_t   iwl_build_link_config(uint8_t *out, uint32_t action, uint32_t modify, b
 struct iwl_link_step { uint32_t modify; bool active; };
 #define IWL_JOIN_LINK_STEPS 3
 extern const struct iwl_link_step iwl_join_link_steps[IWL_JOIN_LINK_STEPS];
+/* Restart limit (iwl_pcie.c): may the firmware be restarted at `now_ms`?
+ * True records the restart; false (IWL_RESTART_MAX restarts already in
+ * the window, or given up before) sets given_up. */
+bool     iwl_restart_allowed(struct iwl_restart_log *log, uint64_t now_ms);
+void     iwl_restart_log_clear(struct iwl_restart_log *log);
+/* Forget everything the firmware knew (MAC, link, PHY, station, scan,
+ * waits): after a stop the new firmware knows none of it. */
+void     iwl_forget_contexts(struct iwl *d);
 /* Tests (iwl_pcie.c): the firmware load on RAM "registers". */
 const char *iwl_test_boot(volatile uint8_t *regs, const struct iwl_fw *fw, size_t *pages_used,
                           bool *ctxt_ok);

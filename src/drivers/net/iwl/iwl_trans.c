@@ -609,11 +609,9 @@ int iwl_send_cmd(struct iwl *d, uint8_t group, uint8_t id, uint8_t version,
         }
         if (inta & (CSR_INT_SW_ERR | CSR_INT_HW_ERR)) {
             d->waiting = false;
-            iwl_write32(d, CSR_INT, inta);
-            wifi_log(KLOG_FAIL, "iwl: firmware error during command %02x.%02x (CSR_INT %08x)",
-                     group, id, inta);
-            iwl_trans_dump_error(d);
-            d->dead = true;
+            char during[32];
+            ksnprintf(during, sizeof during, "during command %02x.%02x", group, id);
+            iwl_trans_fw_error(d, inta, during);
             return -EIO;
         }
         if (timer_uptime_ms() >= deadline) {
@@ -648,12 +646,10 @@ int iwl_wait_notif(struct iwl *d, uint8_t group, uint8_t id, uint32_t timeout_ms
             return -ENODEV;
         }
         if (inta & (CSR_INT_SW_ERR | CSR_INT_HW_ERR)) {
-            iwl_write32(d, CSR_INT, inta);
             d->wait_notif = 0;
-            wifi_log(KLOG_FAIL, "iwl: firmware error while waiting for %02x.%02x (CSR_INT %08x)",
-                     group, id, inta);
-            iwl_trans_dump_error(d);
-            d->dead = true;
+            char during[40];
+            ksnprintf(during, sizeof during, "while waiting for %02x.%02x", group, id);
+            iwl_trans_fw_error(d, inta, during);
             return -EIO;
         }
         if (timer_uptime_ms() >= deadline) {
@@ -967,7 +963,7 @@ static void abandon_dma(struct iwl *d)
     d->dead = false;
 }
 
-void iwl_trans_stop(struct iwl *d)
+bool iwl_trans_stop(struct iwl *d)
 {
     d->alive = false;
     iwl_write32(d, CSR_INT_MASK, 0);
@@ -988,9 +984,10 @@ void iwl_trans_stop(struct iwl *d)
     }
     if (!quiet && d->pci != NULL && d->dma_pages > 0) {
         abandon_dma(d);
-        return;
+        return false;
     }
     iwl_trans_free(d);
+    return true;
 }
 
 /* Everything the card could touch goes back. Only after the card was
@@ -1037,4 +1034,15 @@ void iwl_trans_dump_error(struct iwl *d)
              iwl_read32(d, CSR_HW_IF_CONFIG), iwl_read32(d, CSR_RESET));
     dump_table(d, "LMAC", d->lmac_error_table, 32);
     dump_table(d, "UMAC", d->umac_error_table, 16);
+}
+
+void iwl_trans_fw_error(struct iwl *d, uint32_t inta, const char *during)
+{
+    iwl_write32(d, CSR_INT, inta);
+    wifi_log(KLOG_FAIL, "iwl: firmware error %s (CSR_INT %08x)", during, inta);
+    iwl_trans_dump_error(d);
+    d->waiting = false;
+    d->wait_notif = 0;
+    d->dead = true;
+    d->fw_error = true;
 }

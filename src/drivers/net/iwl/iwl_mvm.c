@@ -790,8 +790,13 @@ static void remove_queue(struct iwl *d, struct iwl_txq *q, unsigned tid)
     le32_put(c + 0, 1);                         /* remove */
     le32_put(c + 4, 1u << STA_ID);
     le32_put(c + 8, tid);
-    if (!d->dead)
-        (void)cmd(d, GRP_DATA_PATH, CMD_SCD_QUEUE_CONFIG, 0, c, sizeof c, "SCD_QUEUE_CONFIG");
+    if (d->dead) {
+        /* The firmware stopped: its DMA engines were not told to let go of
+         * this ring. It stays until the card is stopped (iwl_trans_stop
+         * frees it, or keeps it if the card's DMA won't confirm stopping). */
+        return;
+    }
+    (void)cmd(d, GRP_DATA_PATH, CMD_SCD_QUEUE_CONFIG, 0, c, sizeof c, "SCD_QUEUE_CONFIG");
     iwl_txq_free(d, q);
 }
 
@@ -917,23 +922,24 @@ static void check_errors(struct iwl *d)
     uint32_t inta = iwl_read32(d, CSR_INT);
     if (inta == 0 || d->dead)
         return;
-    if (inta == 0xFFFFFFFFu) {
-        d->dead = true;
-        wifi_log(KLOG_FAIL, "iwl: the card no longer answers");
-    } else {
+    if (inta != 0xFFFFFFFFu) {
+        if (inta & (CSR_INT_SW_ERR | CSR_INT_HW_ERR)) {
+            /* The firmware crashed: restarted on the next poll. */
+            iwl_trans_fw_error(d, inta, "while running");
+            return;
+        }
         iwl_write32(d, CSR_INT, inta);
         if (inta & CSR_INT_RF_KILL) {
             bool off = !(iwl_read32(d, CSR_GP_CNTRL) & GP_CNTRL_HW_RF_KILL_SW);
             wifi_log(KLOG_WARN, "iwl: radio switch: %s", off ? "off" : "on");
         }
-        if (!(inta & (CSR_INT_SW_ERR | CSR_INT_HW_ERR)))
-            return;
-        wifi_log(KLOG_FAIL, "iwl: the firmware crashed (CSR_INT %08x)", inta);
-        iwl_trans_dump_error(d);
-        d->dead = true;
+        return;
     }
+    /* Off the bus: no restart can help. */
+    d->dead = true;
+    wifi_log(KLOG_FAIL, "iwl: the card no longer answers");
     wifi_hw_status(&d->hw, true, false,
-                   "The Wi-Fi firmware stopped; switch Wi-Fi off and on to restart it");
+                   "The Wi-Fi card no longer answers; switch Wi-Fi off and on to try again");
     if (d->scanning) {
         d->scanning = false;
         wifi_hw_scan_done(&d->hw, true);
@@ -944,6 +950,13 @@ static void check_errors(struct iwl *d)
 static void op_poll(struct wifi_hw *hw)
 {
     struct iwl *d = dev_of(hw);
+    if (d->fw_error) {
+        /* Here, on the wifi thread between two rounds of its loop, with
+         * no command waiting and no lock held - not inside the command
+         * that saw the error. */
+        (void)iwl_restart_device(d);
+        return;
+    }
     if (!d->alive || d->dead)
         return;
     iwl_rx_poll(d);
@@ -952,12 +965,12 @@ static void op_poll(struct wifi_hw *hw)
 
 /* --------------------------------------------------------- start / stop -- */
 
-int iwl_start_device(struct iwl *d);    /* iwl_pcie.c */
-void iwl_stop_device(struct iwl *d);
-
 static int op_start(struct wifi_hw *hw)
 {
-    return iwl_start_device(dev_of(hw));
+    /* Switched on by hand: a fresh allowance of firmware restarts. */
+    struct iwl *d = dev_of(hw);
+    iwl_restart_log_clear(&d->restarts);
+    return iwl_start_device(d);
 }
 
 static void op_stop(struct wifi_hw *hw)
@@ -966,7 +979,7 @@ static void op_stop(struct wifi_hw *hw)
     if (d->scanning)
         op_scan_abort(hw);
     op_leave(hw);
-    iwl_stop_device(d);
+    (void)iwl_stop_device(d);
 }
 
 const struct wifi_hw_ops iwl_wifi_ops = {

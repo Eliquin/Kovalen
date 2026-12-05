@@ -12,6 +12,13 @@
  * networking, the desktop, everything. The reason is shown in the network
  * flyout and the full story is in `wifi log`.
  *
+ * WHEN THE FIRMWARE STOPS (an error in CSR_INT) the transport only marks
+ * the device (iwl_trans_fw_error); the wifi thread's next poll restarts
+ * it (iwl_restart_device): a stop as clean as any other, then the whole
+ * start again, and the station layer hears "connection lost" and joins
+ * the network again. At most 3 restarts in 5 minutes; then the card
+ * stays off until Wi-Fi is switched off and on.
+ *
  * THE FIRMWARE FILE is a boot module (/boot/firmware/, put on the ISO by
  * the GNUmakefile when tools/fetch_firmware.sh has downloaded it). Its
  * name is built from the ids the card reports (iwl_fw_name_prefix); when
@@ -50,12 +57,26 @@ static const char *firmware_find(struct iwl *d, const char *prefix)
     return NULL;
 }
 
+void iwl_forget_contexts(struct iwl *d)
+{
+    d->mac_added = d->link_added = d->phy_added = d->sta_added = false;
+    d->link_active = false;
+    d->phy_channel = 0;
+    d->scanning = false;
+    d->missed_beacons = 0;
+    memset(&d->bss, 0, sizeof d->bss);
+    d->waiting = d->got_answer = false;
+    d->wait_notif = 0;
+    d->got_notif = false;
+}
+
 static int fail(struct iwl *d, int err, bool firmware_missing, const char *why)
 {
     wifi_log(KLOG_FAIL, "iwl: %s", why);
     wifi_hw_status(&d->hw, true, firmware_missing, "%s", why);
-    iwl_trans_stop(d);
-    d->mac_added = d->link_added = d->phy_added = d->sta_added = false;
+    (void)iwl_trans_stop(d);
+    iwl_forget_contexts(d);
+    d->fw_error = false;        /* a start that failed is not restarted */
     return err;
 }
 
@@ -118,13 +139,104 @@ int iwl_start_device(struct iwl *d)
     return 0;
 }
 
-void iwl_stop_device(struct iwl *d)
+bool iwl_stop_device(struct iwl *d)
 {
-    iwl_trans_stop(d);
-    d->mac_added = d->link_added = d->phy_added = d->sta_added = false;
-    d->link_active = false;
-    d->scanning = false;
+    bool clean = iwl_trans_stop(d);
+    iwl_forget_contexts(d);
+    d->fw_error = false;
     wifi_trace("iwl: stopped; %zu pages of DMA memory still held", d->dma_pages);
+    return clean;
+}
+
+/* ------------------------------------------------- firmware restarts -- */
+
+void iwl_restart_log_clear(struct iwl_restart_log *log)
+{
+    memset(log, 0, sizeof *log);
+}
+
+bool iwl_restart_allowed(struct iwl_restart_log *log, uint64_t now_ms)
+{
+    if (log->given_up)
+        return false;
+    /* Forget the restarts that left the window (at[] is oldest first). */
+    unsigned keep = 0;
+    for (unsigned i = 0; i < log->count && i < IWL_RESTART_MAX; i++)
+        if (now_ms < log->at[i] || now_ms - log->at[i] < IWL_RESTART_WINDOW_MS)
+            log->at[keep++] = log->at[i];
+    log->count = keep;
+    if (log->count >= IWL_RESTART_MAX) {
+        log->given_up = true;
+        return false;
+    }
+    log->at[log->count++] = now_ms;
+    return true;
+}
+
+/* Tell the station layer: a scan in progress ended, and the network -
+ * if one was joined or being joined - is gone. It then reconnects to the
+ * network it wanted, as after a deauthentication. */
+static void tell_station(struct iwl *d, bool was_scanning)
+{
+    if (was_scanning)
+        wifi_hw_scan_done(&d->hw, true);
+    wifi_hw_lost(&d->hw);
+}
+
+/*
+ * The firmware stopped (iwl_trans_fw_error). Like Linux's iwlwifi does
+ * after a firmware error: stop the device the same way a stop or a failed
+ * start does (the card's DMA stopped before any of its memory goes back),
+ * then the whole start again - wake and reset, the firmware load, the
+ * start-up conversation (INIT, NVM, regulatory, MAC and link). The new
+ * firmware knows nothing of the network that was joined, so the station
+ * layer is told the connection was lost, and reconnects.
+ */
+int iwl_restart_device(struct iwl *d)
+{
+    bool was_scanning = d->scanning;
+    bool was_joined = d->sta_added || d->phy_added;
+    d->fw_error = false;
+    uint64_t now = timer_uptime_ms();
+    if (!iwl_restart_allowed(&d->restarts, now)) {
+        wifi_log(KLOG_FAIL, "iwl: the firmware stopped again: %u restarts within %u minutes is "
+                 "the limit. Wi-Fi stays off until it is switched off and on.",
+                 IWL_RESTART_MAX, IWL_RESTART_WINDOW_MS / 60000);
+        (void)iwl_stop_device(d);
+        wifi_hw_status(&d->hw, true, false,
+                       "The Wi-Fi firmware keeps stopping; switch Wi-Fi off and on to try again");
+        tell_station(d, was_scanning);
+        return -EBUSY;
+    }
+    d->restarts_total++;
+    wifi_log(KLOG_WARN, "iwl: restarting the firmware (restart %u of %u allowed within %u "
+             "minutes; %u since boot)%s", d->restarts.count, IWL_RESTART_MAX,
+             IWL_RESTART_WINDOW_MS / 60000, d->restarts_total,
+             was_joined ? "; the network will be joined again" : "");
+    if (!iwl_stop_device(d)) {
+        /* Its DMA did not confirm stopping: its memory is kept and bus
+         * mastering is off. Starting it again by ourselves (and again,
+         * each time keeping more memory) is not worth the risk. */
+        wifi_log(KLOG_FAIL, "iwl: the card could not be stopped cleanly: not restarting it. "
+                 "Wi-Fi stays off until it is switched off and on.");
+        wifi_hw_status(&d->hw, true, false,
+                       "The Wi-Fi card did not stop cleanly; switch Wi-Fi off and on to try again");
+        tell_station(d, was_scanning);
+        return -EBUSY;
+    }
+    uint64_t start = timer_uptime_ms();
+    int err = iwl_start_device(d);
+    if (err < 0) {
+        /* fail() said why and stopped the card again. */
+        wifi_log(KLOG_FAIL, "iwl: the firmware restart failed; Wi-Fi stays off until it is "
+                 "switched off and on");
+    } else {
+        wifi_hw_status(&d->hw, false, false, "%s", "Wi-Fi restarted");
+        wifi_log(KLOG_OK, "iwl: firmware restarted in %lu ms",
+                 (unsigned long)(timer_uptime_ms() - start));
+    }
+    tell_station(d, was_scanning);
+    return err;
 }
 
 /* --------------------------------------------------------------- tests -- */
