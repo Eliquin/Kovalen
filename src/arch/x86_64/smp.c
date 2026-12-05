@@ -129,8 +129,7 @@ void ap_main(struct cpu *c)
      * protected. */
     user_mode_init_cpu();
 
-    lapic_enable(false);
-    lapic_timer_start();
+    timer_lapic_cpu_start(true);    /* its local APIC, tick and events */
     sched_enter_cpu(c);             /* never returns */
 }
 
@@ -232,10 +231,8 @@ uint32_t smp_start_others(const char **problem)
      * If that timer is already the clock's tick source (timer.c), it is
      * running: leave it alone. */
     uint64_t flags = irq_save();
-    if (!timer_uses_lapic()) {
-        lapic_enable(true);
-        lapic_timer_start();
-    }
+    if (!timer_uses_lapic())
+        timer_lapic_cpu_start(true);
     smp_running = true;
     irq_restore(flags);
 
@@ -260,8 +257,10 @@ uint32_t smp_start_others(const char **problem)
         uint64_t deadline = timer_uptime_ms() + ONLINE_TIMEOUT_MS;
         while (!__atomic_load_n(&c->online, __ATOMIC_ACQUIRE) && timer_uptime_ms() < deadline)
             thread_sleep_ms(1);
-        if (c->online)
+        if (c->online) {
             online++;
+            timer_cpu_events_log(c->index);
+        }
         else
             *problem = "a processor did not come online in time";
     }
@@ -300,8 +299,13 @@ void smp_kick(uint32_t index)
 
 void smp_timer_interrupt(void)
 {
-    this_cpu()->timer_ticks++;
     lapic_eoi();
+    /* In one-shot mode the timer also fires for sleepers' deadlines
+     * (drivers/timer.c, PRECISE EVENTS): those are handled there, and only
+     * an interrupt that is also this CPU's tick goes on. */
+    if (!timer_lapic_event())
+        return;
+    this_cpu()->timer_ticks++;
     /* The boot CPU's timer may also be the clock (timer.c). That tick
      * does the scheduler's local part itself while only one CPU runs. */
     if (this_cpu_index() == 0 && timer_uses_lapic()) {
@@ -314,10 +318,14 @@ void smp_timer_interrupt(void)
          * virtual CPU for milliseconds, and its sleepers would wait for it.
          * The clock is read, not counted, so it is the same time whichever
          * CPU asks (timer.c), and an early peek keeps this cheap. */
-        sched_tick(timer_ticks());
+        sched_tick();
     }
     sched_local_tick();
+    timer_events_watchdog();                /* looks at the others' timers now and then */
+    uint64_t repairs = this_cpu()->tsc_adjust_repairs;
     tsc_adjust_check(timer_ticks());        /* does something once a minute */
+    if (this_cpu()->tsc_adjust_repairs != repairs)
+        timer_lapic_rearm();                /* a TSC deadline was armed on the old TSC */
 }
 
 static void pause_if_asked(void);
@@ -329,6 +337,7 @@ void smp_reschedule_interrupt(void)
      * same IPI also carries "pause" requests (see the top). */
     this_cpu()->ipis_received++;
     lapic_eoi();
+    timer_lapic_check();                    /* the timer watchdog's kick (timer.c) */
     pause_if_asked();
 }
 

@@ -59,7 +59,7 @@ struct wait_queue {
 #define WAIT_QUEUE_INIT(var, queue_name) \
     { .waiters = LIST_INIT((var).waiters), .name = (queue_name) }
 
-/* A deadline that never comes. */
+/* A deadline that never comes (for both kinds of deadline below). */
 #define WAIT_FOREVER UINT64_MAX
 
 void wait_queue_init(struct wait_queue *queue, const char *name);
@@ -83,6 +83,18 @@ int wait_queue_wait(struct wait_queue *queue, struct spinlock *lock, uint64_t de
  */
 int wait_queue_wait_interruptible(struct wait_queue *queue, struct spinlock *lock,
                                   uint64_t deadline);
+
+/*
+ * The same two with a deadline in NANOSECONDS of the clock
+ * (timer_uptime_ns; timer_deadline_ns() makes one), for waits that need
+ * better than the millisecond: the thread is woken at the deadline by a
+ * one-shot timer event (drivers/timer.c, PRECISE EVENTS), not at the next
+ * tick. The millisecond versions above are these with the tick deadline
+ * converted (timer_tick_deadline_to_ns), so both kinds share one timer.
+ */
+int wait_queue_wait_ns(struct wait_queue *queue, struct spinlock *lock, uint64_t deadline_ns);
+int wait_queue_wait_interruptible_ns(struct wait_queue *queue, struct spinlock *lock,
+                                     uint64_t deadline_ns);
 
 /* Wake the thread that has waited longest. Returns it, or NULL if the
  * queue was empty. Interrupts must be off. */

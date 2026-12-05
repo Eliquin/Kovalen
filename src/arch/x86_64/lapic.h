@@ -53,8 +53,40 @@ uint32_t lapic_timer_calibrate(uint64_t (*now_us)(void));
 /* Or set the rate directly, when it is known from the CPU (CPUID). */
 void lapic_timer_set_rate(uint32_t counts_per_ms);
 
-/* This CPU: tick every millisecond on VECTOR_LAPIC_TIMER. */
+/* This CPU: tick every millisecond on VECTOR_LAPIC_TIMER ("periodic"
+ * mode, the fallback when one-shot events don't work - drivers/timer.c). */
 void lapic_timer_start(void);
+
+/*
+ * ONE-SHOT EVENTS (drivers/timer.c, "PRECISE EVENTS"). Instead of firing
+ * at a fixed rate, the timer can be told "interrupt me once, at this
+ * moment", which is how a 500 us sleep can end after 500 us instead of at
+ * the next millisecond tick. Two ways:
+ *   LAPIC_TIMER_ONE_SHOT      count down from a number once (every local
+ *                             APIC has it): lapic_timer_arm_counts()
+ *   LAPIC_TIMER_TSC_DEADLINE  interrupt when this CPU's time-stamp counter
+ *                             reaches a value (CPUID 1:ECX bit 24, newer
+ *                             CPUs): lapic_timer_arm_tsc(). No conversion
+ *                             through the APIC's own measured rate.
+ * Arming again replaces the previous event; 0 cancels it.
+ */
+enum lapic_timer_mode {
+    LAPIC_TIMER_PERIODIC,
+    LAPIC_TIMER_ONE_SHOT,
+    LAPIC_TIMER_TSC_DEADLINE,
+};
+bool lapic_timer_has_tsc_deadline(void);
+/* This CPU: switch the timer into `mode` (unmasked, nothing armed yet;
+ * PERIODIC means lapic_timer_start()). */
+void lapic_timer_set_mode(enum lapic_timer_mode mode);
+void lapic_timer_arm_counts(uint32_t counts);
+void lapic_timer_arm_tsc(uint64_t tsc);
+/* This CPU: mask the timer and cancel whatever is armed. */
+void lapic_timer_stop(void);
+/* Is a timer interrupt waiting to be taken on this CPU (its bit in the
+ * Interrupt Request Register)? Used with interrupts off, to check that a
+ * mode really fires before trusting it. */
+bool lapic_timer_pending(void);
 
 /* Tell this CPU's local APIC that the current interrupt is handled. */
 void lapic_eoi(void);

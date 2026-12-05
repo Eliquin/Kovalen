@@ -13,7 +13,8 @@
  *      work: every CPU switches its local APIC and timer on and starts
  *      running threads.
  *
- * From then on all CPUs take threads from the same run queue (sched.c).
+ * From then on every CPU runs threads from its own run queue; idle ones
+ * steal and busy ones balance (sched.c).
  * Device interrupts (the 8259 PIC: keyboard, mouse, timer, disks) keep
  * going to the boot CPU only; the others get their local timer ticks and
  * the messages CPUs send each other.

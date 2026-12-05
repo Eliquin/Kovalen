@@ -13,6 +13,7 @@
 #include "mm/pmm.h"
 #include "mm/kheap.h"
 #include "mm/memory.h"
+#include "mm/leakcheck.h"
 #include "lib/errno.h"
 #include "lib/string.h"
 #include "test/ktest.h"
@@ -65,8 +66,11 @@ KTEST(threads_give_back_all_their_memory)
     /* Warm up once, so caches inside the heap are already filled and
      * don't count as a "leak". */
     thread_join(thread_create("warmup", return_double, NULL));
-    uint64_t pages_before = free_pages();
-    uint64_t allocations_before = live_allocations();
+    /* Measured with mm/leakcheck.h: the number of free pages alone also
+     * moves with how many kernel page tables the stacks' addresses happen
+     * to need, which depends on what earlier tests left where. */
+    struct mem_snapshot mem_before, mem_after;
+    mem_snapshot_now(&mem_before);
     struct sched_stats stats_before;
     sched_get_stats(&stats_before);
 
@@ -86,15 +90,17 @@ KTEST(threads_give_back_all_their_memory)
         if (t != NULL)
             thread_detach(t);
     }
-    thread_sleep_ms(50);              /* let them run and exit */
+    bool settled = mem_settle_like(&mem_before, 5000, &mem_after);   /* they run and exit */
 
     struct sched_stats stats_after;
     sched_get_stats(&stats_after);
     KCHECK_EQ(sum, ROUNDS * (BATCH * (BATCH - 1)));   /* 2 * (0+1+...+19) per round */
     KCHECK_EQ(stats_after.threads, stats_before.threads);
     KCHECK(stats_after.context_switches > stats_before.context_switches);
-    KCHECK_EQ(live_allocations(), allocations_before);
-    KCHECK_EQ(free_pages(), pages_before);
+    KCHECK(settled);
+    KCHECK_EQ(mem_after.heap_allocations, mem_before.heap_allocations);
+    KCHECK_EQ(mem_after.comparable_pages, mem_before.comparable_pages);
+    KCHECK_EQ(mem_after.empty_kernel_tables, 0);
 }
 
 /* --- preemption: a thread that never gives up the CPU voluntarily --- */

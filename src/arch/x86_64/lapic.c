@@ -36,10 +36,14 @@
 #define REG_TIMER_INITIAL    0x380
 #define REG_TIMER_CURRENT    0x390
 #define REG_TIMER_DIVIDE     0x3E0
+#define REG_IRR              0x200           /* 8 registers, 32 vectors each */
+#define MSR_TSC_DEADLINE     0x6E0
+#define CPUID_1_ECX_TSC_DEADLINE (1u << 24)
 
 #define SVR_ENABLE           (1u << 8)
 #define LVT_MASKED           (1u << 16)
 #define LVT_TIMER_PERIODIC   (1u << 17)
+#define LVT_TIMER_TSC_DEADLINE (2u << 17)
 #define LVT_DELIVERY_NMI     (4u << 8)
 #define LVT_DELIVERY_EXTINT  (7u << 8)
 #define ICR_DELIVERY_NMI     (4u << 8)
@@ -205,6 +209,62 @@ void lapic_timer_start(void)
     lapic_write(REG_TIMER_DIVIDE, TIMER_DIVIDE_BY_16);
     lapic_write(REG_LVT_TIMER, LVT_TIMER_PERIODIC | VECTOR_LAPIC_TIMER);
     lapic_write(REG_TIMER_INITIAL, period);
+}
+
+bool lapic_timer_has_tsc_deadline(void)
+{
+    uint32_t eax, ebx, ecx, edx;
+    cpuid(1, &eax, &ebx, &ecx, &edx);
+    return (ecx & CPUID_1_ECX_TSC_DEADLINE) != 0;
+}
+
+void lapic_timer_set_mode(enum lapic_timer_mode mode)
+{
+    switch (mode) {
+    case LAPIC_TIMER_PERIODIC:
+        lapic_timer_start();
+        return;
+    case LAPIC_TIMER_ONE_SHOT:
+        lapic_write(REG_TIMER_INITIAL, 0);
+        lapic_write(REG_TIMER_DIVIDE, TIMER_DIVIDE_BY_16);
+        lapic_write(REG_LVT_TIMER, VECTOR_LAPIC_TIMER);        /* mode bits 00 */
+        return;
+    case LAPIC_TIMER_TSC_DEADLINE:
+        lapic_write(REG_TIMER_INITIAL, 0);
+        lapic_write(REG_LVT_TIMER, LVT_TIMER_TSC_DEADLINE | VECTOR_LAPIC_TIMER);
+        /* Intel SDM 10.5.4.1: the LVT write (memory-mapped in xAPIC mode)
+         * must be ordered before the first write of IA32_TSC_DEADLINE, or
+         * the deadline may be taken in the old mode and dropped. */
+        __asm__ volatile ("mfence" ::: "memory");
+        wrmsr(MSR_TSC_DEADLINE, 0);
+        return;
+    }
+}
+
+void lapic_timer_arm_counts(uint32_t counts)
+{
+    lapic_write(REG_TIMER_INITIAL, counts);
+}
+
+void lapic_timer_arm_tsc(uint64_t tsc)
+{
+    wrmsr(MSR_TSC_DEADLINE, tsc);
+}
+
+void lapic_timer_stop(void)
+{
+    /* Cancel first, in whatever mode it is (leaving TSC-deadline mode
+     * disarms too, but say it), then mask. */
+    if ((lapic_read(REG_LVT_TIMER) & (3u << 17)) == LVT_TIMER_TSC_DEADLINE)
+        wrmsr(MSR_TSC_DEADLINE, 0);
+    lapic_write(REG_TIMER_INITIAL, 0);
+    lapic_write(REG_LVT_TIMER, LVT_MASKED | VECTOR_LAPIC_TIMER);
+}
+
+bool lapic_timer_pending(void)
+{
+    uint32_t reg = REG_IRR + (VECTOR_LAPIC_TIMER / 32) * 0x10;
+    return (lapic_read(reg) & (1u << (VECTOR_LAPIC_TIMER % 32))) != 0;
 }
 
 /*
