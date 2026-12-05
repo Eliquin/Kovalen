@@ -243,7 +243,8 @@ v0.2 is done.*
    raising the child limit (K7), a fast `memcpy`/`memset` in the user
    library (K10), the flaky fuzz check (K11). *Done: all six closed;
    the audit of `src/proc`, `sched`, `sync`, `mm` and `arch` added
-   K40-K45.*
+   K40-K45.* The clock that lost time with lost interrupts (K46) now
+   reads the TSC, HPET or PM timer (debt K80-K83).
 6. **Exit check**: the debt register's "must fix in v0.2" items are
    closed; `make test` passes twice in a row with no flaky checks; the
    threat model has an answer for every item; it boots and works on the
@@ -326,7 +327,7 @@ confirming.
 | K43 | `printf` and the console buffer are not locked: lines from several threads of one program can mix | K1 | when an app needs it |
 | K44 | A thread created by `SYS_THREAD` starts with no frame pointer chain, so a crash in it lists only the faulting function, not its callers | K1 | small; with the crash report work |
 | K45 | Suspend stops a program's threads only when they would next run program code: one blocked in a long kernel wait (a disk read) finishes that first | K4 design | acceptable; documented in abi/thread.h |
-| K46 | The clock counts timer interrupts (`drivers/timer.c`), so every lost interrupt is lost time. Under emulation with 4 CPUs on a busy host (`TEST_SMP=4`), the CPU-heavy thread and priority KTESTs cost enough interrupts that `rtc_gives_a_plausible_date` now and then sees the clock 3+ s behind the RTC (one run: RTC +14 s, timer +7.2 s). Not seen with the default 2 CPUs or on hardware; the v0.1 tests alone stayed within 2 s. Interrupts are off while waiting for `sched_lock`, which makes it worse when a lock holder's virtual CPU is paused by the host | core (v0.2 tests) | timer owner: keep time from the TSC or HPET and use interrupts only to wake |
+| K46 | ~~The clock counts timer interrupts, so every lost interrupt is lost time~~ (under emulation with 4 CPUs one run saw the RTC gain 14 s while the clock gained 7.2). **Fixed in v0.2:** uptime, deadlines and the wall clock are read from a counter: the invariant TSC (rate from CPUID 0x15 or the hypervisor, checked against a measurement, or measured against the HPET, PM timer or PIT with bracketed readings and a median; each CPU's TSC compared with the boot CPU's at start-up, a CPU that can't be compared moves the clock to a shared counter), else the HPET, else the PM timer, else counted ticks. The tick only wakes threads (now from every CPU) and ends slices. KTESTs in `drivers/timer_test.c` and `lib/time_test.c`; with interrupts held off on every CPU the clock keeps pace with the RTC (a tick count showed 705 ms of 4000) | core (v0.2 tests) | done (v0.2) |
 | K50 | ~~The security store's guard was not called by the VFS~~ - **fixed in v0.2**: `vfs_open` (for writing), every name operation that changes something, and both sides of `vfs_rename` ask `security_store_guard`, root included; KTEST `security_store_guard_keeps_roots_programs_out` checks it through the VFS | S4 | done |
 | K51 | Password checks, the waits and `SYS_LOGIN` stay in the kernel; the security service only writes the store. Moving the checks into the service (the kernel's check as the fallback) | S4 | v0.3 |
 | K52 | An allowed place is tied to its disk by the disk's NAME (`sata0p1`, `usb0`): another disk that gets the same name in the same slot counts as the same disk. Pin places to the volume's serial number or GPT partition GUID | S3 | v0.3 |
@@ -334,8 +335,8 @@ confirming.
 | K54 | ~~`SYS_SCHED` must refuse the protected process~~ - **fixed in v0.2**: changing its priority or suspending it is refused for everyone, root included (KTEST `security_service_is_protected_and_writes_the_store`) | S4 | done |
 | K55 | Without a writable FAT32 system disk (the Legion: the NVMe holds Windows) the accounts live in memory, so root's forced password change happens at every boot | S10 | with installation (v0.3) |
 | K56 | The waits after wrong passwords are kept in 64 buckets by a hash keyed at boot: two names in one bucket share a wait, and a right password for one clears the other's count. Nobody can choose a colliding name without the key, but a bigger table would make it rarer | S10 | v0.3 |
-| K57 | The desktop's lock screen does not show the countdown after wrong passwords yet (`LOGIN_WAIT` already allows the desktop to ask) | S10 | v0.2, by the desktop's owner |
-| K58 | Not covered by an automated test: a security service that stops answering (the 5 s deadline, stopping it, the kernel writing in its place) and the keeper's restarts - they need a way to make `securityd` hang or crash on purpose | S4 | v0.2 audit |
+| K57 | ~~The desktop's lock screen does not show the countdown after wrong passwords~~ **Done in v0.2:** it asks `LOGIN_WAIT` after each wrong password and counts down "Wrong password - try again in 8 s", the arrow greyed and Enter ignored until then (checked live in QEMU) | S10 | done (v0.2) |
+| K58 | ~~No automated test of a security service that stops answering~~ **Done in v0.2:** securityd's test modes `--test-stall` and `--test-crash` (only the kernel picks the protected copy's command line); KTEST `security_service_that_hangs_or_crashes_is_replaced_then_given_up` runs the keeper's own loop (`keep`) and checks the 5 s deadline, the stop, the kernel writing in its place, the restarts, giving up after three failures in a minute, then a healthy service again, stopped as at shutdown | S4 | done (v0.2) |
 | K59 | A program in an allowed place is checked when it starts: one already running from a place that is disallowed later keeps running, and a file root makes writable for others later is checked only at its next start | S3 | v0.3 |
 | K60 | IOMMU interrupt remapping is off: a device could still forge an interrupt message (nothing uses MSI yet, so nothing breaks) | S5 IOMMU | with MSI |
 | K61 | A device address is the physical address (identity mapping of each given buffer): a 32-bit-only device still needs memory below 4 GiB, and the device learns where its buffers are | S5 IOMMU | when a device needs it |
@@ -345,6 +346,10 @@ confirming.
 | K65 | IOMMU faults are found by a kernel thread polling every 100 ms (the fault interrupt needs MSI), so a fault is reported up to 0.1 s late | S5 IOMMU | with MSI |
 | K66 | (*reported*) The NVMe driver polls but `pci_enable` clears INTx-disable, so its interrupt line stays live; when the line is shared (seen in QEMU with another device order) the unclaimed interrupt masks the line for AHCI too | S5 IOMMU | owner of nvme.c / pci.c |
 | K67 | (*reported*) AHCI's `free_port` frees port memory after "port won't stop"; the IOMMU now blocks that port, but without an IOMMU the port may still write into freed memory | S5 IOMMU | owner of ahci.c |
+| K80 | CPU time is still counted in tick interrupts (`sched_local_tick`: each thread's `cpu_ticks`, each CPU's `ticks_charged`), so a virtual CPU that loses interrupts under-reports CPU time, and `sched_cpu_snapshot`'s busy % compares clock time with counted ticks | K46 work | v0.3: charge clock time (`timer_uptime_ns`) at each thread switch, owner of sched.c |
+| K81 | With no TSC and no HPET the clock is the ACPI PM timer: read under one lock and slow (about a microsecond, a VM exit under virtualization), and a 24-bit one loses whole 4.7 s laps if every CPU keeps interrupts off that long. (QEMU and KVM don't advertise an invariant TSC, so in virtual machines the clock is the HPET: one MMIO read per reading) | K46 work | acceptable; kvmclock or `+invtsc` would let VMs use the TSC |
+| K82 | Not yet checked on the Legion: the TSC as the clock, its rate from "the known 24 MHz crystal and ratio from CPUID" agreeing with the measurement, all 12 threads' TSCs "in step" (the boot log says each) | K46 work | the v0.2 hardware report |
+| K83 | Each CPU's TSC is compared with the boot CPU's once, at start-up: a counter that firmware (SMM) changes later is not noticed; the clock only refuses to go backwards (it would stand still on that CPU) | K46 work | a periodic check if hardware ever needs it |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than
@@ -420,13 +425,13 @@ In order of importance for one person's laptop:
 | S1 | CPU protections: SMEP, SMAP, UMIP, no-execute, stack protector, guard pages, a read-only kernel | ✅ |
 | S2 | A system call fuzzer, permission checks on power, input, display; address space randomisation | ✅ |
 | S3 | Execution control: only trusted places may hold runnable programs | ✅ v0.2: `/bin` and places root allows, tied to their disk, files there root's (src/security/policy.c); debts K52, K59 |
-| S4 | A protected security service | ✅ v0.2: `securityd` is protected and the only writer of the store, enforced in the VFS for root too; still open: K51, K53, K58 |
+| S4 | A protected security service | ✅ v0.2: `securityd` is protected and the only writer of the store, enforced in the VFS for root too; a hanging or crashing service is tested (K58); still open: K51, K53 |
 | S5 | IOMMU (VT-d): each device reaches only its own memory | ✅ in QEMU (q35 + intel-iommu, `make test`); on the Legion: to check. Debt K60-K65 |
 | S6 | Network: default-deny firewall, bounded tables, host-side fuzzing of every parser of outside data (packets, file systems, USB descriptors) | ✅ v0.2. Network part: the default-deny firewall, limits on every table, `tools/fuzz/net` (K30-K38). Files and USB part: `tools/fuzz/storage` fuzzes FAT32 (and the FAT12/16 refusal), exFAT, NTFS, MBR/GPT, the HID descriptor parser, USB configuration descriptors with SCSI replies, and the ELF loader. It runs for a few seconds per target in `make test` and longer with `make fuzz`. Open: the xHCI transport (K18) |
 | S7 | App rights from the manifest (network, sound, files outside home) enforced by the kernel - a sandbox | after v0.3 |
 | S8 | Disk encryption for `/home` and `/config` | later |
 | S9 | A verified boot chain (Secure Boot) | later |
-| S10 | A forced change of root's default password, and a delay after wrong passwords | ✅ v0.2: enforced in the kernel (src/security/throttle.c, src/session/session.c); debts K55, K56, K57 |
+| S10 | A forced change of root's default password, and a delay after wrong passwords | ✅ v0.2: enforced in the kernel (src/security/throttle.c, src/session/session.c), the login and lock screens count the wait down (K57); debts K55, K56 |
 
 Every change that adds kernel code reading outside data (a file system,
 a packet, a device) states in its report which threat it is exposed to

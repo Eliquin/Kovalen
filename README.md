@@ -248,9 +248,12 @@ understand all of it.
   completion** (commands, programs after `run`, files and folders; a
   second Tab lists the choices), **Ctrl+R** to search the history
   backwards, Ctrl+L to clear the screen, and Ctrl+A / E / K / U / W
-- Drivers: a 1000 Hz clock from the PIT, or from the local APIC timer
-  (measured against the ACPI PM timer) on laptops whose PIT is switched
-  off; real-time clock (the date), PS/2 keyboard
+- Drivers: a clock read from a counter that can't miss anything (the
+  CPU's invariant TSC, calibrated against the HPET, the ACPI PM timer or
+  the PIT and kept in step across CPUs, or the HPET or PM timer itself),
+  with a 1000 Hz tick from the PIT, or from the local APIC timer on
+  laptops whose PIT is switched off, only to wake threads; real-time
+  clock (the date), PS/2 keyboard
   and mouse, USB keyboards, mice and disks (xHCI controllers), VMware
   pointer, PCI, AHCI (SATA), NVMe, HD Audio, network cards (Intel e1000/e1000e,
   Realtek RTL8111/8168, Intel Wi-Fi 6 AX201), ACPI power-off
@@ -371,7 +374,8 @@ understand all of it.
   **Aero Snap** (drag to the top or a side), Alt+Tab, Win+D, Win+R,
   Win+Up/Down, Alt+F4; a **lock screen** (Win+L, or Lock in the power
   pop-over: a big clock over the darkened wallpaper, the windows hidden,
-  every key held until the kernel accepts your password); **notifications**
+  every key held until the kernel accepts your password, and a countdown
+  after wrong ones: "Wrong password - try again in 8 s"); **notifications**
   - toasts in the corner that programs post with `wm_notify()` or
   `run notify TITLE TEXT`, kept in the bell's list; and its own Run, About
   and message windows.
@@ -610,6 +614,9 @@ Read the files in the order the computer runs them:
 | 154 | `src/net/firewall.h`, `firewall.c`, `src/abi/net.h` (THE FIREWALL), `user/programs/firewall.c` | **A firewall:** default deny, and why replies still get in; a leaf lock any layer may take; rules kept in a file written atomically and read back safely; silent drops; root-only changes checked before a pointer is touched |
 | 155 | `src/net/udp.c`, `tcp.c` (half-open eviction, out-of-window ACKs), `tcp_out.c` (reset limit), `socket.c` (per-account limit) | **Limits against strangers:** every queue counted in bytes and in entries, rate limits that keep us from flooding others, evicting the oldest half-open connection instead of refusing everyone |
 | 156 | `tools/fuzz/net/driver.c`, `shim.c`, `fuzz_tcp.c`, `fuzz.mk` | **Fuzzing the kernel on the host:** a coverage-guided mutation fuzzer in under 400 lines; the kernel's network code compiled unchanged with the sanitizers around a small fake kernel; following sequence numbers so random input gets past a TCP handshake |
+| 157 | `src/drivers/timer.c`, `timer_test.c`, `src/lib/time_test.c` (the RTC test) | **A clock that can't lose time:** reading a counter instead of counting interrupts; widening narrow counters; a seqlock so other CPUs never see half a change; never going backwards on any CPU; measuring a rate under emulation's noise with bracketed readings and a median; a test that holds interrupts off on every CPU and compares with the RTC |
+| 158 | `src/arch/x86_64/tsc.h`, `tsc.c` | **The time-stamp counter:** what "invariant" promises, where CPUID and hypervisors state its rate, and a two-CPU hand-shake that measures how far apart two cores' counters are |
+| 159 | `src/security/service.c` (`keep`), `user/programs/securityd.c` (test modes), `src/security/security_test.c` (the last test) | **Testing failure on purpose:** a service told to hang or crash by the one party that chooses its command line; the real recovery code run by the test, and the system left as it was found |
 
 ## Run it in VMware Workstation (Windows)
 

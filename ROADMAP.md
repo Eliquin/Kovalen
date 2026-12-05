@@ -80,6 +80,11 @@ Things every later stage depends on.
 
 - [x] Real-time clock (CMOS): the current date and time, for file
       timestamps and the desktop clock
+- [x] **A clock that can't lose time** (v0.2, K46): uptime and the wall
+      clock are read from the invariant TSC (rate from CPUID or measured
+      against the HPET, PM timer or PIT; each CPU's TSC compared with the
+      boot CPU's), else the HPET or the PM timer; the timer interrupt only
+      wakes threads and ends time slices
 - [x] Kernel threads: each with its own stack (with guard page)
 - [x] Preemptive scheduler driven by the timer interrupt
 - [x] Sleeping, wait queues, mutexes, semaphores
@@ -267,7 +272,8 @@ monolithic - see the kernel-types discussion in the project history.)
       a pop-over (software brightness, shortcuts, power) and a
       show-desktop strip at the edge
 - [x] A lock screen (Win+L, Lock in the power pop-over; the kernel checks
-      the password: `LOGIN_UNLOCK`, only for the session's desktop) and
+      the password: `LOGIN_UNLOCK`, only for the session's desktop; after
+      wrong passwords it counts down "try again in 8 s", v0.2) and
       notifications (toasts, the panel's bell; `wm_notify`, `run notify`).
       The desktop has no icons any more: apps start from the launcher
 - [x] Right-click menus: on the empty desktop and in Files (items, the empty list, the places; Menu key,
@@ -750,6 +756,29 @@ drivers, input, lib, boot, shell; S6's file-system and USB part)**
       down "Try again in 8 s"
 - [x] Recovery boot options: `reset-root-password`, `execpolicy=off`,
       `securityd=off`
+- [x] The desktop's lock screen counts down the wait too, from
+      `LOGIN_WAIT` (K57)
+- [x] A test of a service that hangs or crashes (K58): securityd's test
+      modes `--test-stall` and `--test-crash`, run by the keeper's own loop;
+      checks the 5 s deadline, the stop, the kernel writing in its place,
+      the restarts and giving up after three failures in a minute
+
+**The clock (K46)**
+- [x] Time is read from a counter, not counted in interrupts: the
+      invariant TSC (rate stated by CPUID or the hypervisor and checked,
+      or measured with bracketed readings and a median, robust under QEMU
+      without KVM; each CPU's TSC compared with the boot CPU's at start-up,
+      a CPU that can't be compared moves the clock to a shared counter),
+      else the HPET, else the ACPI PM timer, else counted ticks. Never
+      backwards on any CPU; every CPU's tick may wake sleepers. The boot
+      log says what was chosen; `clock=tsc|hpet|pm|ticks` forces one
+- [x] KTESTs: the counters agree, time passes with interrupts off, the
+      clock keeps pace with the RTC while every CPU holds interrupts off
+      (a tick count showed 705 ms of 4000 there), calibration under
+      noise, switching counters without a jump. `rtc_gives_a_plausible_date`
+      stays green with `TEST_SMP=4`, plain and behind the IOMMU
+- [ ] On the Legion: check the boot log says "Clock: the TSC", 2496 MHz
+      from the CPU's crystal, every processor "in step" (K82)
 
 **Network security (S6)**
 Someone on the same network is the first threat in PLAN section 5. Done
