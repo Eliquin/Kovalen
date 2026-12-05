@@ -562,6 +562,9 @@ Read the files in the order the computer runs them:
 | 136 | `src/drivers/net/iwl/iwl.h`, `iwl_trans.c` | **Talking to a Wi-Fi card:** waking it, DMA memory the card may only reach where the driver allows, the context info that starts the firmware, command/TX/RX rings, a time limit on every wait |
 | 137 | `src/drivers/net/iwl/iwl_mvm.c`, `iwl_pcie.c` | **The firmware's commands:** NVM, regulatory domain, MAC/link/station contexts, a scan request, sending and receiving frames; failing cleanly at any step |
 | 138 | `user/programs/wifi.c`, `user/programs/desktop/netstatus.c` | **Wi-Fi for people:** a password read without echo, a flyout laid out by one function that also hit-tests, wiping a password as soon as it is handed over |
+| 139 | `tools/fuzz/driver.c` | **A fuzzer in 500 lines:** coverage from the compiler's edge callbacks, mutations that write "interesting" numbers, saving the input that crashed |
+| 140 | `tools/fuzz/storage/shim.c`, `fuzz_fs.c`, `make_seeds.py` | **Fuzzing a kernel file system on the host:** the few kernel services it needs, sparse disk images, seeds built byte by byte, and the regression inputs for bugs found |
+| 141 | `tools/fuzz/storage/fuzz_usb.c`, `src/drivers/usb/xhci.c` (`dci_usable`), `hid.c` (`hid_parse`) | **A USB device that lies:** scripted SCSI replies, endpoint 0 named as a data endpoint, a HID report count of four billion |
 
 ## Run it in VMware Workstation (Windows)
 

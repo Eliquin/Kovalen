@@ -295,10 +295,39 @@ confirming.
 | K9 | The window protocol has no window list or "activate window" | Task Manager | v0.3 |
 | K10 | The user library's `memcpy` is a bare `rep movsb`, slow under emulation (*reported*) | Terminal | v0.2 |
 | K11 | The fuzz test's free-page check fails now and then, sensitive to memory layout | Terminal, several runs | v0.2 |
-| K12 | The shell and the session manager live inside the kernel | design | decide in the v0.2 audit: move the shell to user space |
+| K12 | The shell and the session manager live inside the kernel | design | **Decided (v0.2 audit): both move to user space, in v0.3** - the shell first, at the start of v0.3 once pipes (K2) and stop requests (K3) exist; the session manager after the security service (S4) can hold the password hashes. Until then: no new shell commands that reach kernel data except through the locked interfaces programs use. See "K12: the decision" below |
 | K13 | Programs are boot modules: nothing can be installed or removed; the app list is fixed in `apps.c` | design | v0.3 |
 | K14 | No per-program disk and network accounting | Task Manager | after K1 |
 | K15 | Every app had its own controls; `user/look` is only a start of a toolkit | ROADMAP priority 5 | v0.3 |
+| K16 | Block devices have no reference count: `block_find`/`block_list` hand out bare pointers, safe only while the caller holds the storage lock or a claim (the shell and `storage_mount_named` were fixed to do so in the v0.2 audit; the rule is a convention, nothing enforces it) | v0.2 audit (storage) | v0.3: `block_get`/`block_put` with a count, unregister waits for zero |
+| K17 | FAT12 and FAT16 are refused (small USB sticks, camera cards); only FAT32, exFAT and NTFS are read | v0.2 audit (storage) | later; the FAT fuzzer covers it automatically once added |
+| K18 | The xHCI transport itself (TRB rings, event lengths, port status changes) is not fuzzed: only the descriptors and the SCSI layer above it are. A malicious device controls the transfer lengths the controller reports | v0.2 audit (USB) | v0.3: a fake controller for the host harness |
+| K19 | xHCI `start()` failing (controller stuck in reset) leaks its register mapping and rings; the thread just ends | v0.2 audit (USB) | with the IOMMU work on DMA buffers (S5), which owns those allocations |
+| K20 | A FAT or exFAT chain walk is bounded by the volume's cluster count, not by time: a crafted large stick with looping chains can keep a kernel thread busy for seconds per read (a slowdown, never corruption) | v0.2 audit (fuzzing) | v0.3: check a file's chain length once, at open |
+| K21 | Host fuzzing uses gcc's `trace-pc` coverage (hashed addresses, coarse) and a home-made driver: no corpus minimisation, no structure-aware mutation of directory entries, images capped at 8 MiB | v0.2 audit (fuzzing) | when clang's sanitizer runtime is installed: `make fuzz FUZZ_CC=clang`; larger sparse images |
+| K22 | Not read line by line in the v0.2 storage audit (fuzzed or tested, but not reviewed): `src/input/*`, `src/lib/*` except unicode/crc32, `src/boot/*`, `src/shell/*` except `files.c`, the PS/2, mouse, vmmouse, serial, RTC, timer, PCI, screen and HD Audio drivers, `ramdisk.c`, `bootfs.c`, `ramfs.c`, `vfs.c`, the write paths of `fat.c` (fuzzed), ACPI only skimmed | v0.2 audit (storage) | before the v0.2 exit check |
+
+**K12: the decision.** The shell and the session manager will move to
+user space, in v0.3, the shell first. The reason is threat 3 more than
+tidiness. Since the Terminal window (`SYS_TERMINAL_WRITE`), any program can
+type into a kernel shell running as its user, so every parsing bug in
+`src/shell` is a way from ring 3 into ring 0. The shell's commands also reach
+kernel objects directly. The v0.2 audit found `format`, `mount` and `disks`
+holding block-device pointers across a prompt and outside the storage lock,
+which is exactly what a system call is never allowed to do. In user space
+the shell would get the same checks as every program, and a crash would
+cost one window. It does not move in v0.2 because it needs three things
+first, each a sizeable piece of work: pipes (K2) and stop requests (K3) for
+job control; system calls with permission checks for everything its
+built-ins do today (disks, format, users, power, network); and, for the
+session manager, the protected security service (S4), which keeps password
+hashes out of an ordinary process. Moving it sooner would mean writing
+those calls in a hurry, or opening wide ones. The order inside v0.3: the
+shell first, as a normal program run by the Terminal and the console,
+with its built-ins becoming system calls one by one. The kernel keeps a
+small root-only rescue console on the serial line. The session manager
+(login loop, logout cleanup) follows once S4 is in place; `user/programs/login.c`
+is the start of it. Until then the rule in the K12 row applies.
 
 ---
 
@@ -343,7 +372,7 @@ In order of importance for one person's laptop:
 | S3 | Execution control: only trusted places may hold runnable programs | v0.2 |
 | S4 | A protected security service | v0.2 |
 | S5 | IOMMU (VT-d): each device reaches only its own memory | v0.2 |
-| S6 | Network: default-deny firewall, bounded tables, host-side fuzzing of every parser of outside data (packets, file systems, USB descriptors) | v0.2 |
+| S6 | Network: default-deny firewall, bounded tables, host-side fuzzing of every parser of outside data (packets, file systems, USB descriptors) | v0.2. Files and USB part ✅: `tools/fuzz/storage` fuzzes FAT32 (and the FAT12/16 refusal), exFAT, NTFS, MBR/GPT, the HID descriptor parser, USB configuration descriptors with SCSI replies, and the ELF loader. It runs for a few seconds per target in `make test` and longer with `make fuzz`. Open: the xHCI transport (K18) |
 | S7 | App rights from the manifest (network, sound, files outside home) enforced by the kernel - a sandbox | after v0.3 |
 | S8 | Disk encryption for `/home` and `/config` | later |
 | S9 | A verified boot chain (Secure Boot) | later |

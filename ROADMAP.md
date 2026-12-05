@@ -662,3 +662,22 @@ test guide is WIFI_TESTING.md.
 - [ ] 802.11n/ac/ax rates and aggregation (fixed 12 Mbit/s OFDM today),
       encryption by the card (CCMP is done by the CPU)
 - [ ] Power saving, roaming between access points, 6 GHz, other cards
+
+## v0.2 - Foundations and security (in progress; order and exit check in PLAN.md)
+
+**Storage, USB and parser audit (v0.2 item 1 for `src/fs`, `src/block`, the
+drivers, input, lib, boot, shell; S6's file-system and USB part)**
+- [x] Read the storage and USB code for bugs. Fixed: an NTFS division by
+      zero and an out-of-bounds read; overflow in the NTFS and USB size
+      checks; exFAT/NTFS mounts not marking their device in use; an exFAT
+      chain loop that hung; endpoint 0 accepted as a data endpoint; a HID
+      descriptor that hung the USB thread; unsafe names ("..", "a/b") from
+      NTFS and exFAT; hot-unplug races in the shell and in mounting by name.
+      Defence in depth: the NVMe and USB drivers refuse writes to a
+      read-only disk themselves
+- [x] Host-side fuzzing (`tools/fuzz/storage`, `make fuzz`): FAT, exFAT, NTFS,
+      MBR/GPT, USB descriptors with SCSI replies, HID, ELF; a few seconds
+      of each in `make test`
+- [x] K12 decided: the shell and the session manager move to user space in
+      v0.3 (PLAN.md)
+- [ ] The files listed in K22 still to read; K16-K21 recorded
