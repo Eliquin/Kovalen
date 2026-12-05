@@ -828,6 +828,127 @@ static void test_pipes_and_signals(void)
     EXPECT(syscall2(SYS_SIGNAL, SIGNAL_RETURN, 0), -EINVAL);
 }
 
+/* SYS_MEMORY (abi/memory.h): every bad argument gets its own answer, and
+ * a refused call changes nothing. */
+static int64_t map_request(uint64_t address, uint64_t length, uint32_t prot, uint32_t flags,
+                           int64_t handle, uint64_t offset)
+{
+    struct memory_map_request r = { address, length, prot, flags, handle, offset };
+    return syscall2(SYS_MEMORY, MEMORY_MAP, &r);
+}
+
+static void test_memory(void)
+{
+    const uint32_t RW = MEMORY_READ | MEMORY_WRITE;
+    const uint32_t ANON = MEMORY_PRIVATE | MEMORY_ANONYMOUS;
+    EXPECT(syscall2(SYS_MEMORY, 99, 0), -EINVAL);
+    EXPECT(syscall2(SYS_MEMORY, (uint64_t)-1, 0), -EINVAL);
+    /* MEMORY_MAP (struct memory_map_request *) */
+    EXPECT(syscall2(SYS_MEMORY, MEMORY_MAP, KERNEL_ADDRESS), -EFAULT);
+    EXPECT(syscall2(SYS_MEMORY, MEMORY_MAP, UNMAPPED), -EFAULT);
+    EXPECT(syscall2(SYS_MEMORY, MEMORY_MAP, NONCANONICAL), -EFAULT);
+    EXPECT(map_request(0, 4096, RW, MEMORY_ANONYMOUS, -1, 0), -EINVAL);   /* neither */
+    EXPECT(map_request(0, 4096, RW, ANON | MEMORY_SHARED, -1, 0), -EINVAL); /* both */
+    EXPECT(map_request(0, 4096, RW, ANON | 1u << 20, -1, 0), -EINVAL);    /* unknown flag */
+    EXPECT(map_request(0x40000000, 4096, RW, ANON | MEMORY_FIXED | MEMORY_FIXED_NOREPLACE,
+                       -1, 0), -EINVAL);
+    EXPECT(map_request(0, 4096, 1u << 8, ANON, -1, 0), -EINVAL);          /* unknown prot */
+    EXPECT(map_request(0, 4096, MEMORY_READ | MEMORY_EXEC, ANON, -1, 0), -EPERM);
+    EXPECT(map_request(0, 0, RW, ANON, -1, 0), -EINVAL);
+    EXPECT(map_request(0, MEMORY_MAP_MAX_BYTES + 1, RW, ANON, -1, 0), -EINVAL);
+    EXPECT(map_request(0, (uint64_t)-4096, RW, ANON, -1, 0), -EINVAL);
+    EXPECT(map_request(0x40000001, 4096, RW, ANON | MEMORY_FIXED, -1, 0), -EINVAL);
+    EXPECT(map_request(KERNEL_ADDRESS, 4096, RW, ANON | MEMORY_FIXED, -1, 0), -EINVAL);
+    EXPECT(map_request(NONCANONICAL, 4096, RW, ANON | MEMORY_FIXED, -1, 0), -EINVAL);
+    EXPECT(map_request(0x0000800000000000ull - 4096, 8192, RW, ANON | MEMORY_FIXED, -1, 0),
+           -EINVAL);                                                      /* past the top */
+    EXPECT(map_request(0x400000, 4096, RW, ANON | MEMORY_FIXED, -1, 0), -EINVAL); /* our code */
+    EXPECT(map_request(0, (uint64_t)3 << 30, RW, ANON, -1, 0), -ENOMEM);  /* more than allowed */
+    /* File mappings: the handle. */
+    EXPECT(map_request(0, 4096, MEMORY_READ, MEMORY_PRIVATE, -1, 0), -EBADF);
+    EXPECT(map_request(0, 4096, MEMORY_READ, MEMORY_PRIVATE, 63, 0), -EBADF);
+    EXPECT(map_request(0, 4096, MEMORY_READ, MEMORY_PRIVATE, 0x100000000ll, 0), -EBADF);
+    int shm = shm_create(4096);
+    EXPECT(map_request(0, 4096, MEMORY_READ, MEMORY_PRIVATE, shm, 0), -EBADF);  /* not a file */
+    handle_close(shm);
+    int dir = file_open("/", FILE_READ | FILE_DIRECTORY);
+    EXPECT(dir >= 0, 1);
+    EXPECT(map_request(0, 4096, MEMORY_READ, MEMORY_PRIVATE, dir, 0), -EINVAL);
+    handle_close(dir);
+    int ro = file_open("/bin/syscalltest", FILE_READ);
+    EXPECT(ro >= 0, 1);
+    EXPECT(map_request(0, 4096, MEMORY_READ, MEMORY_PRIVATE, ro, 100), -EINVAL); /* offset */
+    EXPECT(map_request(0, 4096, MEMORY_READ, MEMORY_PRIVATE, ro, (uint64_t)-4096), -EINVAL);
+    EXPECT(map_request(0, 4096, RW, MEMORY_SHARED, ro, 0), -EACCES);    /* read-only open */
+    int64_t shared_ro = map_request(0, 4096, MEMORY_READ, MEMORY_SHARED, ro, 0);
+    EXPECT(shared_ro > 0, 1);
+    if (shared_ro > 0) {
+        EXPECT(memory_protect((void *)shared_ro, 4096, RW), -EACCES);
+        EXPECT(memory_unmap_range((void *)shared_ro, 4096), 0);
+    }
+    int wo = file_open("/tmp/syscalltest-map", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    EXPECT(wo >= 0, 1);
+    EXPECT(map_request(0, 4096, MEMORY_READ, MEMORY_PRIVATE, wo, 0), -EACCES);   /* no read */
+    handle_close(wo);
+    file_delete("/tmp/syscalltest-map");
+    /* A handle passed on without RIGHT_WRITE can't map shared-writable,
+     * even though the file was opened for writing. */
+    int port = port_create();
+    int rw = file_open("/tmp/syscalltest-map", FILE_READ | FILE_WRITE | FILE_CREATE);
+    EXPECT(port_send(port, "f", 1, rw, RIGHT_READ), 0);
+    struct port_message_info info;
+    char c;
+    EXPECT(port_receive(port, &c, 1, &info, 0), 1);
+    EXPECT(map_request(0, 4096, RW, MEMORY_SHARED, info.handle, 0), -EACCES);
+    handle_close(info.handle);
+    handle_close(rw);
+    handle_close(port);
+    file_delete("/tmp/syscalltest-map");
+
+    /* A mapping to try the other operations on. */
+    int64_t m = map_request(0, 4 * 4096, RW, ANON, -1, 0);
+    EXPECT(m > 0, 1);
+    uint64_t code = 0x400000;
+    /* MEMORY_UNMAP (address, length) */
+    EXPECT(syscall3(SYS_MEMORY, MEMORY_UNMAP, m + 1, 4096), -EINVAL);
+    EXPECT(syscall3(SYS_MEMORY, MEMORY_UNMAP, m, 0), -EINVAL);
+    EXPECT(syscall3(SYS_MEMORY, MEMORY_UNMAP, m, (uint64_t)-1), -EINVAL);
+    EXPECT(syscall3(SYS_MEMORY, MEMORY_UNMAP, KERNEL_ADDRESS, 4096), -EINVAL);
+    EXPECT(syscall3(SYS_MEMORY, MEMORY_UNMAP, NONCANONICAL, 4096), -EINVAL);
+    EXPECT(syscall3(SYS_MEMORY, MEMORY_UNMAP, code, 4096), -EINVAL);
+    EXPECT(syscall3(SYS_MEMORY, MEMORY_UNMAP, 0x7f0000000000ull, 4096), 0);  /* nothing there */
+    /* MEMORY_PROTECT (address, length, protection) */
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_PROTECT, m + 1, 4096, MEMORY_READ), -EINVAL);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_PROTECT, m, 0, MEMORY_READ), -EINVAL);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_PROTECT, m, 4096, 1u << 8), -EINVAL);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_PROTECT, m, 4096, 0x100000001ull), -EINVAL);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_PROTECT, m, 4096, MEMORY_READ | MEMORY_EXEC), -EPERM);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_PROTECT, m, 5 * 4096, MEMORY_READ), -ENOMEM);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_PROTECT, code, 4096, RW), -EINVAL);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_PROTECT, KERNEL_ADDRESS, 4096, MEMORY_READ), -EINVAL);
+    /* MEMORY_SYNC (address, length, flags) */
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_SYNC, m, 4096, 1u << 9), -EINVAL);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_SYNC, m + 1, 4096, 0), -EINVAL);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_SYNC, m, 5 * 4096, 0), -ENOMEM);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_SYNC, m, 4096, MEMORY_SYNC_NOW), 0);  /* not a file: fine */
+    /* MEMORY_ADVISE (address, length, advice) */
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_ADVISE, m, 4096, 99), -EINVAL);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_ADVISE, m, 4096, (uint64_t)-1), -EINVAL);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_ADVISE, m + 1, 4096, MEMORY_ADVICE_DONT_NEED), -EINVAL);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_ADVISE, m, 5 * 4096, MEMORY_ADVICE_DONT_NEED), -ENOMEM);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_ADVISE, code, 4096, MEMORY_ADVICE_DONT_NEED), -EINVAL);
+    EXPECT(syscall4(SYS_MEMORY, MEMORY_ADVISE, m, 4096, MEMORY_ADVICE_WILL_NEED), 0);
+    /* Nothing refused above changed the mapping. */
+    if (m > 0) {
+        volatile uint8_t *bytes = (volatile uint8_t *)m;
+        bytes[0] = 1;
+        bytes[3 * 4096] = 2;
+        EXPECT(bytes[0] + bytes[3 * 4096], 3);
+        EXPECT(memory_unmap_range((void *)m, 4 * 4096), 0);
+    }
+    handle_close(ro);
+}
+
 int main(int argc, char **argv)
 {
     /* `syscalltest end PID`: end that program with SYS_PROCESS_END and
@@ -887,6 +1008,7 @@ int main(int argc, char **argv)
     test_threads();
     test_clock();
     test_pipes_and_signals();
+    test_memory();
     printf("syscalltest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures;
 }

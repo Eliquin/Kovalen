@@ -191,6 +191,8 @@ enum syscall_number {
     SYS_SIGNAL          = 76, /* (uint32_t op = SIGNAL_*, a, b, c)       -> see abi/signal.h */
     /* Clocks in nanoseconds, CPU-time clocks, precise sleeps (abi/clock.h). */
     SYS_CLOCK           = 77, /* (uint32_t op = CLOCK_OP_*, a, b, c)     -> see abi/clock.h */
+    /* File mappings, protection, sync and advice on memory (abi/memory.h). */
+    SYS_MEMORY          = 78, /* (uint32_t op = MEMORY_*, a, b, c)       -> see abi/memory.h */
     SYS_COUNT
 };
 

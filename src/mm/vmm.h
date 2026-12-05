@@ -172,6 +172,51 @@ struct address_space *vmm_active_space(void);
 int64_t vmm_unmap_range(struct address_space *space, uintptr_t va, size_t pages,
                         void (*release)(phys_addr_t pa, void *context), void *context);
 
+/*
+ * PROGRAM MEMORY ON DEMAND (proc/process_memory.c, mm/page_cache.c)
+ * The calls below change the pages of one PROCESS address space (lower
+ * half only) that are already mapped, for the page-fault handler and the
+ * page cache: report what each page was, replace a page for copy-on-write,
+ * change permissions, collect the dirty bits the CPU set. Each changes an
+ * entry atomically (the CPU may be setting its dirty bit at that moment
+ * on another processor) and invalidates the TLB of every CPU that may
+ * cache it before returning or reporting, so a reported frame is no
+ * longer reachable through this space and may be freed.
+ */
+struct vmm_page_info {
+    uintptr_t   va;
+    phys_addr_t pa;
+    unsigned    flags;          /* VMM_ flags the entry had                 */
+    bool        dirty;          /* the CPU had marked it written            */
+};
+typedef void (*vmm_page_fn)(const struct vmm_page_info *page, void *context);
+
+/* vmm_unmap_range, telling `each` everything about every page unmapped
+ * (after the invalidation, outside the lock). */
+int64_t vmm_unmap_range_each(struct address_space *space, uintptr_t va, size_t pages,
+                             vmm_page_fn each, void *context);
+/* Unmap user page `va` only if it maps frame `expected`: 0 (and whether
+ * it was dirty), -ENOENT (not mapped, or another frame), -EINVAL. */
+int vmm_unmap_if(struct address_space *space, uintptr_t va, phys_addr_t expected,
+                 bool *dirty_out);
+/* Make user page `va`, which must map `expected`, map `pa` with `flags`
+ * instead (copy-on-write): 0, -ENOENT (it no longer maps `expected`),
+ * -EINVAL. */
+int vmm_replace_page(struct address_space *space, uintptr_t va, phys_addr_t expected,
+                     phys_addr_t pa, unsigned flags, bool *dirty_out);
+/* Set the permissions (VMM_WRITE, VMM_EXEC, VMM_USER only) of every
+ * mapped user page in the range: `shared_flags` for VMM_SHARED pages
+ * (frames owned by shared memory or the page cache), `flags` for the
+ * others. Without VMM_USER a page stays mapped (its contents kept) but no
+ * program access is allowed. Returns how many pages changed, or -EINVAL. */
+int64_t vmm_protect_range(struct address_space *space, uintptr_t va, size_t pages,
+                          unsigned flags, unsigned shared_flags);
+/* Clear the dirty bit of every mapped user page in the range that has it,
+ * and report those pages to `each` (after the invalidation). Returns how
+ * many, or -EINVAL. */
+int64_t vmm_harvest_dirty(struct address_space *space, uintptr_t va, size_t pages,
+                          vmm_page_fn each, void *context);
+
 /* ----------------------------------------------------------- several CPUs -- */
 
 /* For starting the other CPUs (smp.c): the kernel's top-level table, and

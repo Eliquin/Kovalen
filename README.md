@@ -625,6 +625,7 @@ Read the files in the order the computer runs them:
 | 165 | `src/abi/pipe.h`, `src/proc/pipe.h`, `pipe.c` | **Pipes:** a ring buffer shared by two kernel objects; copying to and from a program without holding a spinlock (turns instead of locks); why writes of up to 4096 bytes are atomic; the end of the stream as "no write end left"; handing a child its standard input and output |
 | 166 | `src/abi/signal.h`, `src/proc/signal.h`, `signal.c`, `user/lib/signal.c`, `user/programs/signaltest.c` | **Signals:** running a program's function in the middle of its own code - the saved registers and FPU state on its stack, the return through the kernel that puts them back, making an interrupted system call again; a polite stop that becomes a kill |
 | 167 | `user/lib/stdio.c` (THREADS) | **A lock a signal handler can't deadlock on:** a futex lock owned by a thread, recursive through a counter raised before taking it; what "async-signal-safe" means |
+| 168 | `src/abi/memory.h`, `src/mm/fault.c`, `src/mm/user_memory.c`, `src/mm/page_cache.c`, `src/proc/process_memory.c`, `src/sync/futex.c` (keys), `src/proc/memory_test.c` | **Memory on demand:** a mapping that only reserves, a page given at the first touch; promising RAM when mapping so a program is told "no" while it still can be; a fault the kernel takes under a spinlock refused, not slept in; one page cache per file shared by every mapping and by `read`; copy-on-write; writing back through the file system's own write path; futexes keyed by the shared object, not the address |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -1134,10 +1135,11 @@ PS/2, only USB input, NVMe and USB disks).
 **What it never got** - each a big project of its own, and the reason
 Kovalen stays a learning system rather than one to use every day:
 IPv6, TLS (so no https), Wi-Fi beyond one card (and WPA3), USB hubs, writing to NTFS and exFAT, recording sound (and
-HDMI audio), real-hardware graphics drivers,
-demand paging and copy-on-write memory, a page cache, POSIX
+HDMI audio), real-hardware graphics drivers, POSIX
 compatibility (so no existing Linux or Unix programs run on it), a
-shared widget toolkit and a terminal window on the desktop.
+shared widget toolkit and a terminal window on the desktop. (Demand
+paging, copy-on-write and a page cache came later, in v0.3 Foundation:
+reading order 164.)
 [ROADMAP.md](ROADMAP.md) lists what was done and what was left open.
 
 **Reading it.** The [reading order](#reading-order) above goes from the

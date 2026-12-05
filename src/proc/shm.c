@@ -4,6 +4,7 @@
 #include "proc/shm.h"
 #include "proc/process.h"     /* USER_MEMORY_RESERVE_PAGES */
 #include "mm/pmm.h"
+#include "mm/user_memory.h"
 #include "mm/kheap.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
@@ -49,11 +50,12 @@ struct shm *shm_create(size_t bytes, int *error)
     size_t pages = ALIGN_UP(bytes, PAGE_SIZE) / PAGE_SIZE;
 
     /* Like private memory, shared memory may never eat into the RAM the
-     * kernel keeps for itself. (A rough check - another allocation may
-     * race with it - but the allocations below fail cleanly anyway.) */
+     * kernel keeps for itself, nor into what programs were promised
+     * (mm/user_memory.h). (A rough check - another allocation may race
+     * with it - but the allocations below fail cleanly anyway.) */
     struct pmm_stats stats;
     pmm_get_stats(&stats);
-    if (stats.free_pages < USER_MEMORY_RESERVE_PAGES + pages) {
+    if (!user_memory_can_take(pages)) {
         *error = -ENOMEM;
         return NULL;
     }

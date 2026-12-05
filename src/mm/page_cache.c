@@ -1,0 +1,816 @@
+/*
+ * page_cache.c - see page_cache.h.
+ *
+ * THE PIECES
+ *   struct page_cache   one per file in use: its pages (a small hash
+ *                       table by page index, and an LRU list, oldest
+ *                       first), the regions mapping it, the opens of the
+ *                       file it reads from and writes back through.
+ *   struct cache_page   one page of the file: the physical frame, how many
+ *                       page-table entries point at it (`mapcount`), and
+ *                       whether it holds changes the file doesn't have yet.
+ *   the registry        every cache, found by (file system, node); one
+ *                       mutex for it and for the counts.
+ *
+ * DIRTY PAGES
+ * A shared writable mapping maps a cache page writable. The program then
+ * writes with no kernel involvement at all; the CPU sets the DIRTY bit of
+ * the page-table entry. Whenever the cache must know what changed (a
+ * sync, an unmap, an eviction), it HARVESTS those bits - clears them
+ * (atomically, then invalidating every CPU's TLB, so the next write sets
+ * them again) - and marks the cache page dirty. Writing back is the file
+ * system's normal write of that range (never past the end of the file).
+ *
+ * EVICTING A PAGE
+ * A page that is mapped can still be evicted: walk the regions in
+ * `mappings`, remove each entry that points at this frame (collecting its
+ * dirty bit), and the page is no longer reachable - a later access just
+ * faults it in again. Only a page that turned out dirty needs writing
+ * first; reclaiming for RAM skips those (it must not wait for a disk).
+ */
+#include "mm/page_cache.h"
+#include "mm/user_memory.h"
+#include "mm/pmm.h"
+#include "mm/vmm.h"
+#include "mm/kheap.h"
+#include "mm/memory.h"
+#include "fs/vfs.h"
+#include "proc/process.h"
+#include "abi/memory.h"
+#include "sync/mutex.h"
+#include "lib/list.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+#include "lib/kprintf.h"
+#include "lib/panic.h"
+
+#define CACHE_BUCKETS 256           /* per cache: pages by index         */
+#define REGISTRY_BUCKETS 64         /* caches by file                    */
+
+struct cache_page {
+    struct cache_page *hash_next;
+    struct list_node   lru_node;    /* in pc->lru, oldest first          */
+    uint64_t           index;       /* page number in the file           */
+    phys_addr_t        frame;
+    uint32_t           mapcount;    /* page-table entries pointing at it */
+    bool               dirty;       /* changes the file doesn't have yet */
+};
+
+struct page_cache {
+    struct list_node   registry_node;
+    struct filesystem *fs;          /* the identity: (fs, node)          */
+    void              *node;
+    uint32_t           references;  /* under registry_lock               */
+    struct mutex       lock;        /* everything below                  */
+    struct vfs_file   *reader;      /* a reference: fills come from it   */
+    struct vfs_file   *writer;      /* a reference, or NULL              */
+    uint64_t           size;        /* the file's size in bytes          */
+    struct cache_page *buckets[CACHE_BUCKETS];
+    struct list_node   lru;
+    size_t             pages;
+    size_t             dirty_pages;
+    struct list_node   mappings;    /* struct vm_region, cache_node      */
+};
+
+static struct mutex registry_lock = MUTEX_INIT(registry_lock, "page caches");
+static struct list_node registry[REGISTRY_BUCKETS];
+static bool registry_ready;
+static size_t cache_count;                  /* under registry_lock */
+/* All caches together; atomics (read by user_memory.c without a lock). */
+static size_t total_pages;
+static size_t total_dirty;
+static size_t file_limit = PAGE_CACHE_FILE_MAX_PAGES;
+
+static void registry_init_locked(void)
+{
+    if (registry_ready)
+        return;
+    for (int i = 0; i < REGISTRY_BUCKETS; i++)
+        list_init(&registry[i]);
+    registry_ready = true;
+}
+
+static struct list_node *registry_bucket(const struct filesystem *fs, const void *node)
+{
+    uint64_t h = ((uintptr_t)fs >> 4) ^ ((uintptr_t)node * 0x9e3779b97f4a7c15ull);
+    return &registry[(h >> 32) % REGISTRY_BUCKETS];
+}
+
+static struct page_cache *registry_find_locked(const struct filesystem *fs, const void *node)
+{
+    struct list_node *bucket = registry_bucket(fs, node);
+    list_for_each(link, bucket) {
+        struct page_cache *pc = list_entry(link, struct page_cache, registry_node);
+        if (pc->fs == fs && pc->node == node)
+            return pc;
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------- pages -- */
+
+static struct cache_page **slot_of(struct page_cache *pc, uint64_t index)
+{
+    return &pc->buckets[(index * 0x9e3779b97f4a7c15ull) >> 56];
+}
+
+static struct cache_page *page_find(struct page_cache *pc, uint64_t index)
+{
+    for (struct cache_page *cp = *slot_of(pc, index); cp != NULL; cp = cp->hash_next)
+        if (cp->index == index)
+            return cp;
+    return NULL;
+}
+
+static void set_dirty(struct page_cache *pc, struct cache_page *cp, bool dirty)
+{
+    if (cp->dirty == dirty)
+        return;
+    cp->dirty = dirty;
+    if (dirty) {
+        pc->dirty_pages++;
+        __atomic_add_fetch(&total_dirty, 1, __ATOMIC_RELAXED);
+    } else {
+        pc->dirty_pages--;
+        __atomic_sub_fetch(&total_dirty, 1, __ATOMIC_RELAXED);
+    }
+}
+
+/* Take a page out of the cache and free it (no mappings left). */
+static void page_free(struct page_cache *pc, struct cache_page *cp)
+{
+    KASSERT(cp->mapcount == 0);
+    set_dirty(pc, cp, false);
+    struct cache_page **link = slot_of(pc, cp->index);
+    while (*link != cp)
+        link = &(*link)->hash_next;
+    *link = cp->hash_next;
+    list_remove(&cp->lru_node);
+    pc->pages--;
+    __atomic_sub_fetch(&total_pages, 1, __ATOMIC_RELAXED);
+    pmm_free_page(cp->frame);
+    kfree(cp);
+}
+
+static void lru_touch(struct page_cache *pc, struct cache_page *cp)
+{
+    list_remove(&cp->lru_node);
+    list_push_back(&pc->lru, &cp->lru_node);
+}
+
+/* Where page `index` lies in region r (r must cover it). */
+static uintptr_t region_va(const struct vm_region *r, uint64_t index)
+{
+    return r->start + (index - r->offset) * PAGE_SIZE;
+}
+
+static bool region_covers(const struct vm_region *r, uint64_t index)
+{
+    return index >= r->offset && index - r->offset < r->pages;
+}
+
+/* Remove every page-table entry pointing at cp, noting dirty bits. */
+static void unmap_everywhere(struct page_cache *pc, struct cache_page *cp)
+{
+    list_for_each(link, &pc->mappings) {
+        if (cp->mapcount == 0)
+            break;
+        struct vm_region *r = list_entry(link, struct vm_region, cache_node);
+        if (!region_covers(r, cp->index))
+            continue;
+        bool dirty = false;
+        if (vmm_unmap_if(r->space, region_va(r, cp->index), cp->frame, &dirty) == 0) {
+            cp->mapcount--;
+            process_memory_account(r->owner, 0, -1);
+            if (dirty && r->shared)
+                set_dirty(pc, cp, true);
+        }
+    }
+    KASSERT(cp->mapcount == 0);
+}
+
+/* Write a dirty page to the file: 0 or -EIO (it stays dirty). */
+static int write_back(struct page_cache *pc, struct cache_page *cp)
+{
+    if (!cp->dirty)
+        return 0;
+    uint64_t at = cp->index * PAGE_SIZE;
+    if (at >= pc->size) {               /* all past the end now: nothing */
+        set_dirty(pc, cp, false);
+        return 0;
+    }
+    if (pc->writer == NULL) {
+        /* Can't happen: only writable shared mappings make pages dirty,
+         * and attaching one sets the writer. */
+        kprintf("page cache: a changed page with no file to write it to - dropped\n");
+        set_dirty(pc, cp, false);
+        return -EIO;
+    }
+    size_t length = pc->size - at < PAGE_SIZE ? (size_t)(pc->size - at) : PAGE_SIZE;
+    long n = vfs_pwrite_direct(pc->writer, at, phys_to_virt(cp->frame), length);
+    if (n != (long)length) {
+        kprintf("page cache: writing back %lu bytes at %lu failed (%ld)\n",
+                (unsigned long)length, (unsigned long)at, n);
+        return -EIO;
+    }
+    set_dirty(pc, cp, false);
+    return 0;
+}
+
+/*
+ * Evict one page: unmap it everywhere, write it if it turned out dirty
+ * (only if `may_write`), free it. 0, -EBUSY (dirty and may not write: it
+ * stays, unmapped), -EIO.
+ */
+static int evict(struct page_cache *pc, struct cache_page *cp, bool may_write)
+{
+    unmap_everywhere(pc, cp);
+    if (cp->dirty) {
+        if (!may_write)
+            return -EBUSY;
+        int err = write_back(pc, cp);
+        if (err < 0)
+            return err;
+    }
+    page_free(pc, cp);
+    return 0;
+}
+
+/* Make room for one more page in pc (its own limit): evict the oldest
+ * clean page, else write back and evict the oldest dirty one. */
+static int make_room(struct page_cache *pc)
+{
+    list_for_each(link, &pc->lru) {
+        struct cache_page *cp = list_entry(link, struct cache_page, lru_node);
+        if (!cp->dirty && evict(pc, cp, false) == 0)
+            return 0;
+    }
+    if (list_empty(&pc->lru))
+        return -ENOMEM;
+    struct cache_page *oldest = list_entry(pc->lru.next, struct cache_page, lru_node);
+    return evict(pc, oldest, true);
+}
+
+/* A frame for a new page: RAM for programs (above the reserve), else give
+ * up one of our own pages (other caches are tried by user_page_alloc). */
+static phys_addr_t take_frame(struct page_cache *pc)
+{
+    phys_addr_t frame = user_page_alloc();
+    if (frame == PHYS_NULL && make_room(pc) == 0)
+        frame = user_page_alloc();
+    return frame;
+}
+
+/* Page `index` of the file, read from the file system if it isn't here
+ * yet. NULL with *error set (-ENOMEM, -EIO, a file system error). */
+static struct cache_page *page_get(struct page_cache *pc, uint64_t index, int *error)
+{
+    struct cache_page *cp = page_find(pc, index);
+    if (cp != NULL) {
+        lru_touch(pc, cp);
+        return cp;
+    }
+    if (pc->pages >= file_limit && make_room(pc) < 0) {
+        *error = -ENOMEM;
+        return NULL;
+    }
+    size_t share = 0;
+    {
+        struct pmm_stats stats;
+        pmm_get_stats(&stats);
+        share = stats.total_pages / 4;
+    }
+    if (__atomic_load_n(&total_pages, __ATOMIC_RELAXED) >= share &&
+        page_cache_reclaim(8) == 0 && make_room(pc) < 0) {
+        *error = -ENOMEM;
+        return NULL;
+    }
+    cp = kzalloc(sizeof *cp);
+    phys_addr_t frame = cp != NULL ? take_frame(pc) : PHYS_NULL;
+    if (frame == PHYS_NULL) {
+        kfree(cp);
+        *error = -ENOMEM;
+        return NULL;
+    }
+    /* The frame is zeroed: a short read near the end of the file leaves
+     * the rest of the page zero, as mappings must see it. */
+    uint64_t at = index * PAGE_SIZE;
+    if (at < pc->size) {
+        size_t want = pc->size - at < PAGE_SIZE ? (size_t)(pc->size - at) : PAGE_SIZE;
+        long n = vfs_pread_direct(pc->reader, at, phys_to_virt(frame), want);
+        if (n < 0) {
+            pmm_free_page(frame);
+            kfree(cp);
+            *error = n == -ENOMEM ? -ENOMEM : -EIO;
+            return NULL;
+        }
+    }
+    cp->index = index;
+    cp->frame = frame;
+    struct cache_page **slot = slot_of(pc, index);
+    cp->hash_next = *slot;
+    *slot = cp;
+    list_push_back(&pc->lru, &cp->lru_node);
+    pc->pages++;
+    __atomic_add_fetch(&total_pages, 1, __ATOMIC_RELAXED);
+    return cp;
+}
+
+/* ---------------------------------------------------------- lifetime -- */
+
+int page_cache_get(struct vfs_file *file, struct page_cache **out)
+{
+    if (file->type != FILE_TYPE_FILE)
+        return -EINVAL;
+    struct page_cache *pc = page_cache_find(file);
+    if (pc != NULL) {
+        *out = pc;
+        return 0;
+    }
+    /* Make one outside the registry lock (the size needs the file
+     * system), then insert it - unless another thread was quicker. */
+    struct page_cache *fresh = kzalloc(sizeof *fresh);
+    if (fresh == NULL)
+        return -ENOMEM;
+    struct file_info info;
+    int err = vfs_fstat(file, &info);
+    if (err < 0) {
+        kfree(fresh);
+        return err;
+    }
+    fresh->fs = file->fs;
+    fresh->node = file->node;
+    fresh->references = 1;
+    fresh->size = info.size;
+    mutex_init(&fresh->lock, "page cache");
+    list_init(&fresh->lru);
+    list_init(&fresh->mappings);
+    list_node_init(&fresh->registry_node);
+    kobject_get(&file->object);
+    fresh->reader = file;
+
+    mutex_lock(&registry_lock);
+    registry_init_locked();
+    pc = registry_find_locked(file->fs, file->node);
+    if (pc != NULL) {
+        pc->references++;
+    } else {
+        list_push_back(registry_bucket(file->fs, file->node), &fresh->registry_node);
+        cache_count++;
+    }
+    mutex_unlock(&registry_lock);
+    if (pc != NULL) {
+        vfs_close(fresh->reader);
+        kfree(fresh);
+        *out = pc;
+        return 0;
+    }
+    *out = fresh;
+    return 0;
+}
+
+struct page_cache *page_cache_find(struct vfs_file *file)
+{
+    /* Most reads of most files: no cache at all. A racy peek is fine - a
+     * cache made a moment from now has no pages that differ from the
+     * file yet. */
+    if (__atomic_load_n(&cache_count, __ATOMIC_RELAXED) == 0)
+        return NULL;
+    mutex_lock(&registry_lock);
+    struct page_cache *pc = NULL;
+    if (registry_ready) {
+        pc = registry_find_locked(file->fs, file->node);
+        if (pc != NULL)
+            pc->references++;
+    }
+    mutex_unlock(&registry_lock);
+    return pc;
+}
+
+void page_cache_hold(struct page_cache *pc)
+{
+    mutex_lock(&registry_lock);
+    KASSERT(pc->references > 0);
+    pc->references++;
+    mutex_unlock(&registry_lock);
+}
+
+static void destroy(struct page_cache *pc)
+{
+    mutex_lock(&pc->lock);
+    KASSERT(list_empty(&pc->mappings));
+    size_t lost = 0;
+    while (!list_empty(&pc->lru)) {
+        struct cache_page *cp = list_entry(pc->lru.next, struct cache_page, lru_node);
+        if (write_back(pc, cp) < 0)
+            lost++;
+        page_free(pc, cp);
+    }
+    mutex_unlock(&pc->lock);
+    if (lost > 0)
+        kprintf("page cache: %lu changed page(s) of a file could not be written: lost\n",
+                (unsigned long)lost);
+    vfs_close(pc->reader);
+    if (pc->writer != NULL)
+        vfs_close(pc->writer);
+    kfree(pc);
+}
+
+void page_cache_put(struct page_cache *pc)
+{
+    mutex_lock(&registry_lock);
+    KASSERT(pc->references > 0);
+    bool last = --pc->references == 0;
+    if (last) {
+        list_remove(&pc->registry_node);
+        cache_count--;
+    }
+    mutex_unlock(&registry_lock);
+    /* Off the registry: nobody can find it any more (reclaim walks the
+     * registry under its lock), so it is ours alone. */
+    if (last)
+        destroy(pc);
+}
+
+/* ---------------------------------------------------------------- VFS -- */
+
+long page_cache_read(struct page_cache *pc, uint64_t offset, void *buffer, size_t size)
+{
+    mutex_lock(&pc->lock);
+    long done = 0;
+    int err = 0;
+    while ((size_t)done < size && offset + (uint64_t)done < pc->size) {
+        uint64_t at = offset + (uint64_t)done;
+        struct cache_page *cp = page_get(pc, at / PAGE_SIZE, &err);
+        if (cp == NULL)
+            break;
+        size_t in_page = PAGE_SIZE - (size_t)(at % PAGE_SIZE);
+        size_t n = size - (size_t)done;
+        if (n > in_page)
+            n = in_page;
+        if (n > pc->size - at)
+            n = (size_t)(pc->size - at);
+        memcpy((uint8_t *)buffer + done, (const uint8_t *)phys_to_virt(cp->frame) +
+               at % PAGE_SIZE, n);
+        done += (long)n;
+    }
+    mutex_unlock(&pc->lock);
+    return done > 0 || err == 0 ? done : err;
+}
+
+void page_cache_lock(struct page_cache *pc)
+{
+    mutex_lock(&pc->lock);
+}
+
+void page_cache_unlock(struct page_cache *pc)
+{
+    mutex_unlock(&pc->lock);
+}
+
+void page_cache_wrote_locked(struct page_cache *pc, uint64_t offset, const void *data,
+                             size_t size)
+{
+    KASSERT(mutex_is_held_by_me(&pc->lock));
+    /* The file system has the bytes; the pages we hold must too. Pages we
+     * don't hold will be read from the file when needed. */
+    for (size_t done = 0; done < size;) {
+        uint64_t at = offset + done;
+        size_t n = PAGE_SIZE - (size_t)(at % PAGE_SIZE);
+        if (n > size - done)
+            n = size - done;
+        struct cache_page *cp = page_find(pc, at / PAGE_SIZE);
+        if (cp != NULL)
+            memcpy((uint8_t *)phys_to_virt(cp->frame) + at % PAGE_SIZE,
+                   (const uint8_t *)data + done, n);
+        done += n;
+    }
+    if (offset + size > pc->size)
+        pc->size = offset + size;
+}
+
+void page_cache_truncated_locked(struct page_cache *pc, uint64_t size)
+{
+    KASSERT(mutex_is_held_by_me(&pc->lock));
+    uint64_t first_gone = ALIGN_UP(size, PAGE_SIZE) / PAGE_SIZE;
+    list_for_each_safe(link, &pc->lru) {
+        struct cache_page *cp = list_entry(link, struct cache_page, lru_node);
+        if (cp->index >= first_gone) {
+            /* Past the new end: its mappings go (a later touch there
+             * finds no file and fails), its changes with it. */
+            unmap_everywhere(pc, cp);
+            set_dirty(pc, cp, false);
+            page_free(pc, cp);
+        } else if (cp->index == size / PAGE_SIZE && size % PAGE_SIZE != 0) {
+            /* The last page: what lies beyond the end reads as zeroes. */
+            memset((uint8_t *)phys_to_virt(cp->frame) + size % PAGE_SIZE, 0,
+                   PAGE_SIZE - size % PAGE_SIZE);
+        }
+    }
+    pc->size = size;
+}
+
+/* For harvest callbacks: mark the cache page behind a dirty entry. */
+struct harvest {
+    struct page_cache *pc;
+    struct vm_region  *r;
+};
+
+static void note_dirty(const struct vmm_page_info *info, void *context)
+{
+    struct harvest *h = context;
+    if (!(info->flags & VMM_SHARED))
+        return;                         /* (a shared region has no others) */
+    uint64_t index = h->r->offset + (info->va - h->r->start) / PAGE_SIZE;
+    struct cache_page *cp = page_find(h->pc, index);
+    if (cp != NULL && cp->frame == info->pa)
+        set_dirty(h->pc, cp, true);
+}
+
+/* Collect the dirty bits of r's pages in [va, va + pages). */
+static void harvest_region(struct page_cache *pc, struct vm_region *r, uintptr_t va,
+                           size_t pages)
+{
+    if (!r->shared)
+        return;
+    struct harvest h = { pc, r };
+    vmm_harvest_dirty(r->space, va, pages, note_dirty, &h);
+}
+
+/* Write back the dirty pages with index in [first, first + count). */
+static int write_back_range(struct page_cache *pc, uint64_t first, uint64_t count)
+{
+    int result = 0;
+    if (pc->dirty_pages == 0)
+        return 0;
+    list_for_each(link, &pc->lru) {
+        struct cache_page *cp = list_entry(link, struct cache_page, lru_node);
+        if (cp->dirty && cp->index >= first && cp->index - first < count &&
+            write_back(pc, cp) < 0)
+            result = -EIO;
+    }
+    return result;
+}
+
+int page_cache_sync(struct page_cache *pc)
+{
+    mutex_lock(&pc->lock);
+    list_for_each(link, &pc->mappings) {
+        struct vm_region *r = list_entry(link, struct vm_region, cache_node);
+        harvest_region(pc, r, r->start, r->pages);
+    }
+    int result = write_back_range(pc, 0, UINT64_MAX);
+    mutex_unlock(&pc->lock);
+    return result;
+}
+
+int page_cache_sync_all(void)
+{
+    /* Hold a reference to every cache (under the registry lock), then
+     * sync each without it: a sync waits for disks and for cache locks,
+     * which a fault holding a cache lock may need the registry for. */
+    mutex_lock(&registry_lock);
+    size_t count = registry_ready ? cache_count : 0;
+    struct page_cache **all = count > 0 ? kcalloc(count, sizeof *all) : NULL;
+    size_t taken = 0;
+    if (all != NULL) {
+        for (int b = 0; b < REGISTRY_BUCKETS; b++) {
+            list_for_each(link, &registry[b]) {
+                struct page_cache *pc = list_entry(link, struct page_cache, registry_node);
+                pc->references++;
+                all[taken++] = pc;
+            }
+        }
+    }
+    mutex_unlock(&registry_lock);
+    if (count > 0 && all == NULL)
+        return -ENOMEM;
+    int result = 0;
+    for (size_t i = 0; i < taken; i++) {
+        if (page_cache_sync(all[i]) < 0)
+            result = -EIO;
+        page_cache_put(all[i]);
+    }
+    kfree(all);
+    return result;
+}
+
+/* ----------------------------------------------------------- mappings -- */
+
+void page_cache_attach(struct page_cache *pc, struct vm_region *r, struct vfs_file *writer)
+{
+    mutex_lock(&pc->lock);
+    list_push_back(&pc->mappings, &r->cache_node);
+    if (writer != NULL && pc->writer == NULL) {
+        kobject_get(&writer->object);
+        pc->writer = writer;
+    }
+    mutex_unlock(&pc->lock);
+}
+
+void page_cache_attach_piece(struct page_cache *pc, struct vm_region *piece)
+{
+    mutex_lock(&pc->lock);
+    list_push_back(&pc->mappings, &piece->cache_node);
+    mutex_unlock(&pc->lock);
+}
+
+void page_cache_detach(struct page_cache *pc, struct vm_region *r)
+{
+    mutex_lock(&pc->lock);
+    list_remove(&r->cache_node);
+    mutex_unlock(&pc->lock);
+}
+
+/* Map a fresh private copy of cp at va (not mapped there now). */
+static int map_private_copy(struct page_cache *pc, struct vm_region *r, uintptr_t va,
+                            struct cache_page *cp)
+{
+    phys_addr_t frame = take_frame(pc);
+    if (frame == PHYS_NULL)
+        return -ENOMEM;
+    memcpy(phys_to_virt(frame), phys_to_virt(cp->frame), PAGE_SIZE);
+    int err = vmm_map_page(r->space, va, frame, VMM_USER | VMM_WRITE);
+    if (err < 0) {
+        pmm_free_page(frame);
+        return err;
+    }
+    process_memory_account(r->owner, 1, 1);
+    user_memory_backed(1);
+    user_memory_count_copy();
+    return 0;
+}
+
+int page_cache_fault(struct page_cache *pc, struct vm_region *r, uintptr_t va, bool write)
+{
+    uint64_t index = r->offset + (va - r->start) / PAGE_SIZE;
+    mutex_lock(&pc->lock);
+    int err = 0;
+    phys_addr_t present;
+    unsigned flags;
+    if (vmm_query(r->space, va, &present, &flags)) {
+        /* Mapped already. Allowed now (another thread got here first, or
+         * the TLB was out of date)? Then just retry. */
+        if (!write || (flags & VMM_WRITE)) {
+            mutex_unlock(&pc->lock);
+            return 0;
+        }
+        /* A write to a cache page in a private mapping: copy-on-write. */
+        struct cache_page *cp = page_find(pc, index);
+        if (r->shared || !(flags & VMM_SHARED) || cp == NULL || cp->frame != present) {
+            mutex_unlock(&pc->lock);
+            return -EFAULT;
+        }
+        phys_addr_t frame = take_frame(pc);
+        if (frame == PHYS_NULL) {
+            mutex_unlock(&pc->lock);
+            return -ENOMEM;
+        }
+        memcpy(phys_to_virt(frame), phys_to_virt(cp->frame), PAGE_SIZE);
+        if (vmm_replace_page(r->space, va, cp->frame, frame, VMM_USER | VMM_WRITE, NULL) == 0) {
+            cp->mapcount--;
+            process_memory_account(r->owner, 1, 0);
+            user_memory_backed(1);
+            user_memory_count_copy();
+        } else {
+            pmm_free_page(frame);       /* (can't happen under our lock) */
+        }
+        mutex_unlock(&pc->lock);
+        return 0;
+    }
+
+    if (index * PAGE_SIZE >= ALIGN_UP(pc->size, PAGE_SIZE)) {
+        mutex_unlock(&pc->lock);
+        return -EFAULT;                 /* wholly past the end of the file */
+    }
+    struct cache_page *cp = page_get(pc, index, &err);
+    if (cp == NULL) {
+        mutex_unlock(&pc->lock);
+        return err;
+    }
+    if (write && !r->shared) {
+        err = map_private_copy(pc, r, va, cp);
+    } else {
+        unsigned map_flags = VMM_USER | VMM_SHARED |
+                             (r->shared && (r->prot & MEMORY_WRITE) ? VMM_WRITE : 0);
+        err = vmm_map_page(r->space, va, cp->frame, map_flags);
+        if (err == 0) {
+            cp->mapcount++;
+            process_memory_account(r->owner, 0, 1);
+        }
+    }
+    if (err == 0)
+        user_memory_count_fault();
+    mutex_unlock(&pc->lock);
+    return err;
+}
+
+struct unmapping {
+    struct page_cache *pc;
+    struct vm_region  *r;
+    int64_t            private_freed;
+    int64_t            mapped_gone;
+};
+
+static void unmapped_page(const struct vmm_page_info *info, void *context)
+{
+    struct unmapping *u = context;
+    u->mapped_gone++;
+    if (!(info->flags & VMM_SHARED)) {
+        pmm_free_page(info->pa);        /* a private copy */
+        u->private_freed++;
+        return;
+    }
+    uint64_t index = u->r->offset + (info->va - u->r->start) / PAGE_SIZE;
+    struct cache_page *cp = page_find(u->pc, index);
+    KASSERT(cp != NULL && cp->frame == info->pa && cp->mapcount > 0);
+    cp->mapcount--;
+    if (info->dirty && u->r->shared)
+        set_dirty(u->pc, cp, true);
+}
+
+int page_cache_unmap_range(struct page_cache *pc, struct vm_region *r, uintptr_t va,
+                           size_t pages)
+{
+    struct unmapping u = { pc, r, 0, 0 };
+    mutex_lock(&pc->lock);
+    vmm_unmap_range_each(r->space, va, pages, unmapped_page, &u);
+    int result = 0;
+    if (r->shared)
+        result = write_back_range(pc, r->offset + (va - r->start) / PAGE_SIZE, pages);
+    mutex_unlock(&pc->lock);
+    process_memory_account(r->owner, -u.private_freed, -u.mapped_gone);
+    user_memory_backed(-u.private_freed);
+    return result;
+}
+
+int page_cache_sync_range(struct page_cache *pc, struct vm_region *r, uintptr_t va,
+                          size_t pages)
+{
+    if (!r->shared)
+        return 0;
+    mutex_lock(&pc->lock);
+    harvest_region(pc, r, va, pages);
+    int result = write_back_range(pc, r->offset + (va - r->start) / PAGE_SIZE, pages);
+    mutex_unlock(&pc->lock);
+    return result;
+}
+
+/* ----------------------------------------------------- memory pressure -- */
+
+size_t page_cache_reclaim(size_t want)
+{
+    size_t freed = 0;
+    mutex_lock(&registry_lock);
+    for (int b = 0; b < REGISTRY_BUCKETS && registry_ready && freed < want; b++) {
+        list_for_each(link, &registry[b]) {
+            if (freed >= want)
+                break;
+            struct page_cache *pc = list_entry(link, struct page_cache, registry_node);
+            /* Only TRY: its owner may be filling a page and be the one
+             * who asked us for RAM - or be waiting for a disk. */
+            if (!mutex_trylock(&pc->lock))
+                continue;
+            list_for_each_safe(page_link, &pc->lru) {
+                if (freed >= want)
+                    break;
+                struct cache_page *cp = list_entry(page_link, struct cache_page, lru_node);
+                if (!cp->dirty && evict(pc, cp, false) == 0)
+                    freed++;
+            }
+            mutex_unlock(&pc->lock);
+        }
+    }
+    mutex_unlock(&registry_lock);
+    return freed;
+}
+
+size_t page_cache_pages(void)
+{
+    return __atomic_load_n(&total_pages, __ATOMIC_RELAXED);
+}
+
+size_t page_cache_clean_pages(void)
+{
+    size_t all = __atomic_load_n(&total_pages, __ATOMIC_RELAXED);
+    size_t dirty = __atomic_load_n(&total_dirty, __ATOMIC_RELAXED);
+    return all > dirty ? all - dirty : 0;
+}
+
+size_t page_cache_resident(struct page_cache *pc)
+{
+    mutex_lock(&pc->lock);
+    size_t pages = pc->pages;
+    mutex_unlock(&pc->lock);
+    return pages;
+}
+
+size_t page_cache_count(void)
+{
+    return __atomic_load_n(&cache_count, __ATOMIC_RELAXED);
+}
+
+void page_cache_set_file_limit_for_tests(size_t pages)
+{
+    file_limit = pages == 0 ? PAGE_CACHE_FILE_MAX_PAGES : pages;
+}

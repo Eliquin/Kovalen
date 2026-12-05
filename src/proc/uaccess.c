@@ -5,10 +5,41 @@
 #include "arch/x86_64/user_mode.h"
 #include "mm/vmm.h"
 #include "lib/errno.h"
+#include "lib/kprintf.h"
+#include "lib/elf_symbols.h"
+#include "arch/x86_64/cpu.h"
+#include "arch/x86_64/percpu.h"
 
 /* In user_entry.asm: the copies that may fault. */
 long user_copy_raw(void *destination, const void *source, size_t count);
 long user_strnlen_raw(const char *string, size_t max);
+
+/*
+ * A copy that may sleep, called where sleeping is not allowed (see
+ * uaccess.h): say so once per calling place, so the bug is found the
+ * first time the code runs rather than when a page happens to be missing.
+ */
+#define WARNED_PLACES 16
+static uintptr_t warned[WARNED_PLACES];
+
+static void check_may_sleep(const char *what, uintptr_t caller)
+{
+    if (this_cpu_preempt_count() == 0 && interrupts_enabled())
+        return;
+    for (int i = 0; i < WARNED_PLACES; i++) {
+        uintptr_t seen = __atomic_load_n(&warned[i], __ATOMIC_RELAXED);
+        if (seen == caller)
+            return;
+        if (seen == 0 && __atomic_compare_exchange_n(&warned[i], &seen, caller, false,
+                                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            char name[96];
+            elf_symbol_format(NULL, 0, caller, name, sizeof name);
+            kprintf("uaccess: %s called with a spinlock held or interrupts off, "
+                    "from %s: it fails for pages not yet in RAM\n", what, name);
+            return;
+        }
+    }
+}
 
 bool user_range_ok(uintptr_t address, size_t size)
 {
@@ -17,8 +48,19 @@ bool user_range_ok(uintptr_t address, size_t size)
     return address < USER_SPACE_END && size <= USER_SPACE_END - address;
 }
 
+int copy_from_user_atomic(void *kernel_destination, const void *user_source, size_t size)
+{
+    if (!user_range_ok((uintptr_t)user_source, size))
+        return -EFAULT;
+    user_access_begin();
+    long result = user_copy_raw(kernel_destination, user_source, size);
+    user_access_end();
+    return (int)result;
+}
+
 int copy_from_user(void *kernel_destination, const void *user_source, size_t size)
 {
+    check_may_sleep("copy_from_user", (uintptr_t)__builtin_return_address(0));
     if (!user_range_ok((uintptr_t)user_source, size))
         return -EFAULT;
     user_access_begin();
@@ -29,6 +71,7 @@ int copy_from_user(void *kernel_destination, const void *user_source, size_t siz
 
 int copy_to_user(void *user_destination, const void *kernel_source, size_t size)
 {
+    check_may_sleep("copy_to_user", (uintptr_t)__builtin_return_address(0));
     if (!user_range_ok((uintptr_t)user_destination, size))
         return -EFAULT;
     user_access_begin();
@@ -40,6 +83,7 @@ int copy_to_user(void *user_destination, const void *kernel_source, size_t size)
 long copy_string_from_user(char *kernel_destination, const char *user_source,
                            size_t capacity)
 {
+    check_may_sleep("copy_string_from_user", (uintptr_t)__builtin_return_address(0));
     if (capacity == 0)
         return -ENAMETOOLONG;
     uintptr_t address = (uintptr_t)user_source;

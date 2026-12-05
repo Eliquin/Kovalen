@@ -1,0 +1,84 @@
+/*
+ * user_memory.h - RAM for programs: given on first touch, counted when
+ * promised.
+ *
+ * MEMORY ON DEMAND
+ * A program's mapping only reserves addresses (proc/process_memory.c).
+ * The page-fault handler (mm/fault.c) gives a page RAM the first time it
+ * is touched. That makes big, mostly empty heaps, thread stacks and file
+ * mappings cheap - but it means RAM is handed out at a moment when the
+ * program can no longer be told "no" by a return value.
+ *
+ * COMMITTING
+ * So memory that may need RAM later is counted when it is MAPPED: private
+ * anonymous memory, the stack, the program image and private writable
+ * file mappings. A mapping is refused (-ENOMEM) if
+ *
+ *     promised but not yet given  +  the new pages
+ *         >  free pages  +  clean page-cache pages  -  the kernel's reserve
+ *
+ * i.e. if every page already promised, and this one, could not all be
+ * given RAM from what is free (or quickly freed) now. Per program, the
+ * promise is also capped at PROCESS_MEMORY_LIMIT_PAGES (proc/process.h).
+ * Shared memory and the page cache are not promised to anyone: they take
+ * their RAM at once (shared memory) or can give it back (clean cache).
+ *
+ * The kernel can still use RAM meanwhile (its heap, the block cache), so
+ * a first touch may find none left even so. Then only that program is
+ * ended (exit code EXIT_OUT_OF_MEMORY, a line in the log): the machine
+ * never panics for a program's memory, and the kernel's own reserve
+ * (USER_MEMORY_RESERVE_PAGES) is never given to programs.
+ */
+#ifndef MM_USER_MEMORY_H
+#define MM_USER_MEMORY_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "mm/memory.h"
+
+/*
+ * Promise `pages` more to a program whose promise so far is *committed
+ * (at most `limit` in all). 0, or -ENOMEM (nothing changed).
+ */
+int  user_memory_commit(size_t *committed, size_t limit, size_t pages);
+/* Take back a promise of `pages` (the mapping is gone or got smaller). */
+void user_memory_uncommit(size_t *committed, size_t pages);
+/* Promised pages that got RAM (+n) or gave it back (-n): every private
+ * frame of a program, as it comes and goes. */
+void user_memory_backed(int64_t delta);
+
+/* Could `pages` be taken right now without the promises above going
+ * unbacked and without touching the kernel's reserve? (Shared memory.) */
+bool user_memory_can_take(size_t pages);
+
+/*
+ * One zeroed page for a program (or for the page cache): from free RAM
+ * above the kernel's reserve, after evicting clean page-cache pages if
+ * RAM is short. PHYS_NULL if there is none. Never sleeps on I/O, but may
+ * take page cache locks (try-locks only).
+ */
+phys_addr_t user_page_alloc(void);
+
+/* What happened, for tests and statistics. */
+struct user_memory_stats {
+    uint64_t committed;             /* pages promised to programs          */
+    uint64_t backed;                /* of those, given RAM                 */
+    uint64_t faults;                /* pages given at first touch           */
+    uint64_t copy_on_write;         /* private copies made on a write       */
+    uint64_t refused_atomic;        /* faults on program memory refused
+                                       because the kernel could not sleep
+                                       (a spinlock held, interrupts off):
+                                       the access failed with -EFAULT and
+                                       the caller retried without the lock */
+    uint64_t out_of_memory;         /* programs ended: no RAM for a page    */
+};
+void user_memory_get_stats(struct user_memory_stats *out);
+
+/* For the fault handler and process_memory.c: count events. */
+void user_memory_count_fault(void);
+void user_memory_count_copy(void);
+void user_memory_count_refused_atomic(void);
+void user_memory_count_out_of_memory(void);
+
+#endif

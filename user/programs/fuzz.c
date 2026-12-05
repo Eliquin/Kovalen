@@ -38,6 +38,12 @@
  * or SIGCHLD, SIGNAL_SEND / SEND_THREAD send only signal 0 or go to an
  * id that does not exist, and SIGNAL_SUSPEND (waits) and SIGNAL_RETURN
  * (no handler is running) are left out.
+ * suspending itself is refused). SYS_MEMORY (shape_memory) may only
+ * change a scratch mapping made at the start, or name addresses that
+ * are bad anyway (the kernel's, non-canonical, the program's own code,
+ * which can't be changed): a random unmap or protect of the heap or the
+ * stack would crash the run, not test the kernel. Its maps never replace
+ * anything outside the scratch area, and are unmapped again at once.
  *
  * Run it as an ordinary user: then it can damage nothing but its own
  * files in /tmp (fz*), which it deletes at the end. Exit code 0 = it got
@@ -133,6 +139,81 @@ static void shape_thread(uint64_t n, uint64_t *a)
     }
 }
 
+/* SYS_MEMORY: see the top. */
+#define SCRATCH_PAGES 16
+static uint8_t *scratch;
+static struct memory_map_request request;
+
+/* An address the kernel must refuse or that can't hurt this program. */
+static uint64_t bad_address(void)
+{
+    static const uint64_t bad[] = {
+        0, 1, 0x1000, 0xffffffff80000000ull, 0xffff800000000000ull,
+        0x0000800000000000ull - 4096, 0x0000900000000000ull, (uint64_t)-4096,
+    };
+    switch (below(3)) {
+    case 0:  return bad[below(sizeof bad / sizeof bad[0])];
+    case 1:  return (uint64_t)&next;                /* code: never changed */
+    default: return (uint64_t)buffer + below(4) * 4096;   /* the image too */
+    }
+}
+
+/* Somewhere in the scratch area, and a length that stays inside it. */
+static void scratch_range(uint64_t *address, uint64_t *length)
+{
+    uint64_t page = below(SCRATCH_PAGES);
+    *address = (uint64_t)scratch + page * 4096 + (below(8) == 0 ? below(4096) : 0);
+    uint64_t room = (SCRATCH_PAGES - page) * 4096;
+    *length = below(8) == 0 ? argument() : 1 + below(room);
+    if (*length > room && below(2))
+        *length = room;                             /* sometimes too long: refused */
+}
+
+static void shape_memory(uint64_t *a)
+{
+    if (below(8) != 0)
+        a[0] = below(MEMORY_ADVISE + 2);            /* mostly real operations */
+    bool in_scratch = scratch != NULL && below(4) != 0;
+    if (a[0] == MEMORY_MAP) {
+        if (below(4) == 0) {
+            a[1] = bad_address();                   /* the request can't be read */
+            if (a[1] == (uint64_t)&next || a[1] >= (uint64_t)buffer)
+                a[1] = 0x1000;                      /* (readable: no garbage FIXED) */
+            return;
+        }
+        request.protection = (uint32_t)(below(4) ? below(8) : argument());
+        request.flags = (uint32_t)(below(4) ? below(MEMORY_MAP_FLAGS + 1) : argument());
+        request.handle = (int64_t)(below(2) ? below(16) : argument());
+        request.offset = below(2) ? below(4) * 4096 : argument();
+        request.length = below(4) ? 1 + below(1u << 20) : argument();
+        request.address = below(2) ? 0 : bad_address();
+        if (request.flags & (MEMORY_FIXED | MEMORY_FIXED_NOREPLACE)) {
+            if (in_scratch)
+                scratch_range(&request.address, &request.length);
+            else if (request.address == 0)
+                request.address = bad_address();
+            /* Never a fixed map over this program's own memory: only the
+             * scratch area or addresses that are refused. */
+            if (request.address >= (uint64_t)scratch &&
+                request.address < (uint64_t)scratch + SCRATCH_PAGES * 4096) {
+                uint64_t room = (uint64_t)scratch + SCRATCH_PAGES * 4096 - request.address;
+                if (request.length > room)
+                    request.length = room;
+            }
+        }
+        a[1] = (uint64_t)&request;
+        return;
+    }
+    if (in_scratch)
+        scratch_range(&a[1], &a[2]);
+    else
+        a[1] = bad_address();
+    if (a[0] == MEMORY_PROTECT && below(2))
+        a[3] = below(8);
+    if (a[0] == MEMORY_ADVISE && below(2))
+        a[3] = below(MEMORY_ADVICE_DONT_NEED + 2);
+}
+
 static void stir_buffer(void)
 {
     size_t at = below(sizeof buffer - 256);
@@ -171,6 +252,29 @@ static void shape_socket(uint64_t *a)
     }
 }
 
+/* Delete `path` and, if it is a folder, everything in it. */
+static void remove_tree(const char *path, int depth)
+{
+    file_chmod(path, 0700);
+    if (file_delete(path) == 0 || depth > 16)
+        return;
+    static char child[18][256];
+    for (int pass = 0; pass < 4 && dir_delete(path) < 0; pass++) {
+        /* (Listed again after each pass: deleting while listing may skip.) */
+        int dir = file_open(path, FILE_READ | FILE_DIRECTORY);
+        if (dir < 0)
+            return;
+        struct file_entry entry;
+        while (dir_read(dir, &entry) == 1) {
+            if (strcmp(entry.name, ".") == 0 || strcmp(entry.name, "..") == 0)
+                continue;
+            snprintf(child[depth], sizeof child[depth], "%s/%s", path, entry.name);
+            remove_tree(child[depth], depth + 1);
+        }
+        handle_close(dir);
+    }
+}
+
 int main(int argc, char **argv)
 {
     uint64_t seed = argc > 1 ? number(argv[1]) : uptime_ms() * 2654435761u;
@@ -183,6 +287,9 @@ int main(int argc, char **argv)
     __asm__ volatile ("mov %%fs:0, %0" : "=r"(my_tls));
     signal_ignore(SIGPIPE);
     file_delete("/tmp/fz");
+    int scratch_error;
+    scratch = memory_map_ex(NULL, SCRATCH_PAGES * 4096, MEMORY_READ | MEMORY_WRITE,
+                            MEMORY_PRIVATE | MEMORY_ANONYMOUS, -1, 0, &scratch_error);
 
     for (uint64_t i = 0; i < calls; i++) {
         if (below(8) == 0)
@@ -269,6 +376,11 @@ int main(int argc, char **argv)
                     a[1] = (1ull << 40) + below(1000);  /* nobody has this id */
             }
             break;
+        case SYS_MEMORY:         shape_memory(a); break;
+        case SYS_MEMORY_UNMAP:                       /* the old call: same rule */
+            a[0] = below(2) && scratch ? (uint64_t)scratch + below(SCRATCH_PAGES) * 4096
+                                       : bad_address();
+            break;
         case SYS_THREAD: case SYS_FUTEX: case SYS_SCHED:
             if (below(2) == 0)
                 a[0] = below(8);                    /* mostly real operations */
@@ -284,24 +396,29 @@ int main(int argc, char **argv)
         /* Our own thread-local storage back (printf uses it). */
         if (n == SYS_THREAD && a[0] == THREAD_SET_TLS)
             syscall2(SYS_THREAD, THREAD_SET_TLS, my_tls);
+        /* A new mapping outside the scratch area: give it back at once
+         * (it would hold its promise of RAM, or a file open). */
+        if ((n == SYS_MEMORY && a[0] == MEMORY_MAP) || n == SYS_MEMORY_MAP) {
+            /* (A map that worked had its request read: ours.) */
+            uint64_t length = n == SYS_MEMORY_MAP ? a[0] : request.length;
+            bool scratch_map = result >= (int64_t)(uint64_t)scratch &&
+                               result < (int64_t)((uint64_t)scratch + SCRATCH_PAGES * 4096);
+            if (result > 0 && !scratch_map)
+                syscall3(SYS_MEMORY, MEMORY_UNMAP, result, length);
+        }
     }
 
     /* Tidy up what it may have made (as itself: only its own). */
     chdir("/");
     for (int h = 0; h < 256; h++)
         syscall1(SYS_HANDLE_CLOSE, h);
-    /* Files or folders, perhaps chmod'ed to nothing: deepest first. */
+    /* Files or folders, perhaps chmod'ed to nothing, perhaps nested (a
+     * relative mkdir after a chdir into one of them): whole trees. */
     static const char *const made[] = {
-        "/tmp/fzdir/inner/fz_relative", "/tmp/fzdir/fz_relative", "/tmp/fzdir/inner",
         "/tmp/fzdir", "/tmp/fz", "/tmp/fz1", "/tmp/fz_relative",
     };
-    size_t count = sizeof made / sizeof made[0];
-    for (size_t i = count; i-- > 0;)                /* open up: outermost first */
-        file_chmod(made[i], 0700);
-    for (size_t i = 0; i < count; i++) {            /* remove: deepest first */
-        file_delete(made[i]);
-        dir_delete(made[i]);
-    }
+    for (size_t i = 0; i < sizeof made / sizeof made[0]; i++)
+        remove_tree(made[i], 0);
     printf("fuzz: survived %lu calls\n", (unsigned long)calls);
     return 0;
 }
