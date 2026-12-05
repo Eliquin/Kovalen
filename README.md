@@ -163,11 +163,19 @@ understand all of it.
   Notepad. It is kept by the kernel, so it survives the program that
   copied quitting and the desktop restarting
 - **A login screen, accounts and private homes**: you log in with a name
-  and a password (root / toor the first time); root makes more accounts
+  and a password (root / toor the very first time - and then LearnOS
+  makes you choose your own before going on); root makes more accounts
   (`users create alice`). Each account has its own home folder, which the
   kernel hides from everyone else - another user's home isn't "locked",
   it doesn't exist for you, by any name or path. Passwords are kept only
-  as salted PBKDF2-SHA-256 hashes
+  as salted PBKDF2-SHA-256 hashes; wrong ones make the name wait, longer
+  each time (the login screen counts down: "Try again in 8 s")
+- **Execution control and a protected security service**: programs run
+  only from the boot image's `/bin` or from places root allowed
+  (`security allow`) - not from `/tmp`, a home folder or a USB stick that
+  somebody dropped a program on. The security store (accounts, the
+  execution policy, the security log) is written by `securityd`, a
+  service that not even root's programs can end
 - **File permissions**, the Unix way: every file has an
   owner, a group and `rwx` bits for the owner, the group and everyone
   else; `/tmp` is sticky (only a file's owner may delete it). The desktop
@@ -565,6 +573,9 @@ Read the files in the order the computer runs them:
 | 139 | `tools/fuzz/driver.c` | **A fuzzer in 500 lines:** coverage from the compiler's edge callbacks, mutations that write "interesting" numbers, saving the input that crashed |
 | 140 | `tools/fuzz/storage/shim.c`, `fuzz_fs.c`, `make_seeds.py` | **Fuzzing a kernel file system on the host:** the few kernel services it needs, sparse disk images, seeds built byte by byte, and the regression inputs for bugs found |
 | 141 | `tools/fuzz/storage/fuzz_usb.c`, `src/drivers/usb/xhci.c` (`dci_usable`), `hid.c` (`hid_parse`) | **A USB device that lies:** scripted SCSI replies, endpoint 0 named as a data endpoint, a HID report count of four billion |
+| 142 | `src/security/security.h`, `policy.c`, `src/abi/security.h` | **Execution control:** one choke point for every program start, the check made on the open file the bytes are then read from, places tied to their disk, a spelling that can only lose trust, refusals logged at a bounded rate |
+| 143 | `src/security/store.c`, `service.c`, `user/programs/securityd.c` | **A protected service:** a store guarded by a marker the file system finds under any spelling, one request slot with a deadline, stopping a service that does not answer before writing in its place, a keeper that gives up loudly |
+| 144 | `src/security/throttle.c`, `events.c`, `user/programs/login.c` | **Waiting after wrong passwords:** keyed buckets nobody can flush, one check of a name at a time, a countdown on the login screen, a forced change of a well-known password; a security log that a program can add to but never forge |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -707,8 +718,12 @@ clip clear                    empty it
 ```
 
 **Logging in.** LearnOS starts at a login screen. The first time there is
-one account, the administrator: name **root**, password **toor** (the
-screen reminds you to change it, with `passwd`). Root makes the others:
+one account, the administrator: name **root**, password **toor**. Logging
+in with it, the screen asks at once for a new password of your own (at
+least 4 characters, not `toor`), twice, and only then goes on to the
+desktop - at the console, the same questions. Until root has a password
+of its own this happens at every login. (Without a FAT32 disk the
+accounts live in memory, so that is every boot.) Root makes the others:
 
 ```
 users                         the accounts
@@ -747,14 +762,64 @@ sudo chown root notes.txt     give a file away (only root may)
 kill 4                        your own programs; 'sudo kill' for anyone's
 ```
 
-A wrong password costs a wait that grows (1, 2, 4, 8, then 10 seconds), and
-an unknown name takes as long as a wrong password, so neither tells a
-guesser anything. FAT32 has no owners of its own: on the system disk the
+A wrong password makes that name wait before the next try: 1, 2, 4, 8, 16,
+then 30 seconds at most, and after 15 quiet minutes it is forgotten. The
+kernel keeps the count, so it holds for the login screen, `su`, `sudo`
+and `passwd` alike, and a try that comes too early is not even looked at
+(the login screen shows "Try again in 8 s" and counts down). An unknown
+name waits and takes as long as a wrong password, so neither tells a
+guesser anything. Every wrong password is in the security log. FAT32 has no owners of its own: on the system disk the
 owner comes from where a file is (in `LearnOS/Home/alice`: alice's), on any
 other FAT32 disk - a USB stick - everything belongs to whoever is logged
 in. `chmod` there sets or clears the read-only attribute, which Windows
 sees too. What this does not protect against: someone who takes the disk
 to another computer - the files are not encrypted.
+
+**Where programs may come from.** A program starts only from `/bin` (the
+boot image, which nothing can change while LearnOS runs) or from a place
+root allowed. A program copied to `/tmp`, into a home or onto a USB
+stick is refused with "programs may not run from this place", for root
+too - so a program someone tricks you into downloading can't simply be
+started, and a buggy one can't drop another one and run it. Code a
+program writes into its own memory never runs either (W^X). Root
+decides:
+
+```
+run security                  the service, the store, the allowed places
+run security check /disk/tools/x       would a program there run?
+sudo run security allow /disk/tools    let programs in that folder (on that disk) run
+sudo run security allow /disk1/apps --removable    ...a USB stick only when said so
+sudo run security disallow /disk/tools no longer
+sudo run security log 20      the last 20 security events
+```
+
+An allowed place is tied to the disk it was on: a stick mounted at the
+same path later is not trusted. The list is kept in
+`LearnOS/System/exec-policy`.
+
+**The security service.** `securityd` is started by the kernel at boot,
+as root, and marked protected: no program can end it, not even root's
+from the Task Manager. It is the program that writes the security store
+- the accounts, the execution policy and `security.log` (each change of
+password, account or policy, every refused program, every wrong
+password). If it crashes it is started again; after three crashes in a
+minute the kernel does its work itself and says so. Logging in never
+depends on it: the kernel checks passwords.
+
+**If you lock yourself out.** Each safety has a way back, for whoever
+sits at the keyboard before LearnOS starts: in the boot menu press `e`
+on the entry and add to the `cmdline:` line -
+
+```
+reset-root-password   root's password is toor again (saved); logging in
+                      as root then asks for a new one (logged as a recovery)
+execpolicy=off        programs run from anywhere this boot (logged)
+securityd=off         don't start the security service; the kernel
+                      writes the store and the log itself
+```
+
+They are never in the menu by default, and a program can't set them: only
+the bootloader at the keyboard can.
 
 **The console instead.** The boot menu (3 seconds) has a second entry,
 *LearnOS (console only)*: the same system, but it stays at the text

@@ -116,6 +116,13 @@ static int words_of(const char *args, char *line, const char **words, const char
 /* Ask for `name`'s password and check it. True if right. */
 static bool ask_password(const char *prompt, const char *name)
 {
+    /* After wrong passwords the kernel makes the name wait (S10): say so
+     * before asking, rather than take a password it won't look at. */
+    uint64_t wait = account_wait_ms(name);
+    if (wait > 0) {
+        kprintf("Too many wrong passwords. Try again in %lu s.\n", (wait + 999) / 1000);
+        return false;
+    }
     char secret[ACCOUNT_PASSWORD_MAX + 1];
     kprintf("%s", prompt);
     if (!shell_read_secret(secret, sizeof secret)) {
@@ -124,8 +131,17 @@ static bool ask_password(const char *prompt, const char *name)
     }
     int err = account_check_password(name, secret, NULL);
     secure_zero(secret, sizeof secret);
-    if (err < 0)
-        kprintf("Wrong password.\n");
+    if (err == -EAGAIN) {               /* another try came first */
+        wait = account_wait_ms(name);
+        kprintf("Too many wrong passwords. Try again in %lu s.\n",
+                wait > 0 ? (wait + 999) / 1000 : 1);
+    } else if (err < 0) {
+        wait = account_wait_ms(name);
+        kprintf("Wrong password.");
+        if (wait > 0)
+            kprintf(" The next try is possible in %lu s.", (wait + 999) / 1000);
+        kprintf("\n");
+    }
     return err == 0;
 }
 

@@ -16,6 +16,7 @@
  * exit, spawn (random programs might run forever), power, ending other
  * programs and logging out. SYS_DISK only looks (status, list, layout,
  * job, io): starting jobs is root's and refused anyway, but never risked.
+ * SYS_SECURITY never allows or disallows a place (made a CHECK_EXEC).
  * Of SYS_NET's Wi-Fi operations only the read-only ones are made (status,
  * results, known networks, log): never a scan, a connection, a
  * disconnection, forgetting a network or switching the radio. Calls that
@@ -29,6 +30,7 @@
  * The seed is printed: the same seed makes the same calls again.
  */
 #include "learnos.h"
+#include "abi/security.h"
 
 static uint64_t state;
 
@@ -171,6 +173,16 @@ int main(int argc, char **argv)
             break;
         }
         case SYS_SOCKET:         shape_socket(a); break;
+        case SYS_SECURITY:                           /* never change the policy */
+            /* ALLOW/DISALLOW are root's and refused anyway, but a run as
+             * root must not leave /tmp allowed. The service's own calls
+             * are refused to anyone but securityd; a zero timeout all
+             * the same, in case. */
+            if (a[0] == SECURITY_ALLOW || a[0] == SECURITY_DISALLOW)
+                a[0] = SECURITY_CHECK_EXEC;
+            if (a[0] == SECURITY_SERVICE_WAIT)
+                a[2] = 0;
+            break;
         default: break;
         }
         syscall5(n, a[0], a[1], a[2], a[3], a[4]);

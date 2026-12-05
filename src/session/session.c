@@ -29,6 +29,7 @@
 #include "shell/common.h"
 #include "sync/spinlock.h"
 #include "fs/vfs.h"
+#include "security/security.h"
 
 #define DESKTOP_PROGRAM "desktop"
 #define LOGIN_PROGRAM   "login"
@@ -52,9 +53,12 @@ static char        last_name[ACCOUNT_NAME_MAX];
 static int64_t     login_pid;               /* the login screen; 0: none   */
 static bool        pending;                 /* it logged someone in        */
 static struct cred pending_cred;
+static bool        pending_unsaved;         /* ...after a change not saved */
 static char        pending_name[ACCOUNT_NAME_MAX];
 static int64_t     desktop_pid;             /* the session's desktop, or 0 */
 static bool        logout_requested;
+
+static bool unsaved_change(int err);        /* the forced change, below */
 
 struct cred session_cred(void)
 {
@@ -215,7 +219,8 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
         struct login_info out;
         memset(&out, 0, sizeof out);
         out.flags = (account_root_password_is_default() ? LOGIN_FLAG_DEFAULT_ROOT : 0) |
-                    (accounts_persistent() ? 0 : LOGIN_FLAG_IN_MEMORY);
+                    (accounts_persistent() ? 0 : LOGIN_FLAG_IN_MEMORY) |
+                    (account_must_change_password("root") ? LOGIN_FLAG_MUST_CHANGE : 0);
         out.accounts = (uint32_t)account_count();
         uint64_t flags = spin_lock_irqsave(&state_lock);
         strlcpy(out.last_name, last_name, sizeof out.last_name);
@@ -256,7 +261,23 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
         secure_zero(secret, sizeof secret);
         return verdict;
     }
-    if (op != LOGIN_TRY)
+    if (op == LOGIN_WAIT) {
+        /* How long a name must wait after wrong passwords: for the login
+         * screen's and the lock screen's "Try again in 8 s" - only them,
+         * so other programs can't watch someone's tries. */
+        uint64_t f = spin_lock_irqsave(&state_lock);
+        bool asker = me != NULL && ((login_pid != 0 && process_pid(me) == login_pid) ||
+                                    (desktop_pid != 0 && process_pid(me) == desktop_pid));
+        spin_unlock_irqrestore(&state_lock, f);
+        if (!asker)
+            return -EPERM;
+        char who_name[ACCOUNT_NAME_MAX];
+        long got = copy_string_from_user(who_name, name, sizeof who_name);
+        if (got < 0)
+            return got == -ENAMETOOLONG ? 0 : got;      /* no such account: no wait */
+        return (int64_t)account_wait_ms(who_name);
+    }
+    if (op != LOGIN_TRY && op != LOGIN_CHANGE)
         return -EINVAL;
 
     /* Only the login screen the session is waiting for. */
@@ -276,12 +297,44 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
         return n == -ENAMETOOLONG ? -EACCES : n;
     }
     struct cred who;
-    int err = account_check_password(user, secret, &who);
+    int err;
+    bool unsaved = false;
+    if (op == LOGIN_CHANGE) {
+        /* The forced change (S10): the old password again, and the new
+         * one in the 4th argument. Right: logged in, like LOGIN_TRY. */
+        if (!account_must_change_password(user)) {
+            secure_zero(secret, sizeof secret);
+            return -EINVAL;             /* only for a forced change */
+        }
+        char fresh[ACCOUNT_PASSWORD_MAX + 1];
+        n = copy_string_from_user(fresh, (const char *)(void *)info, sizeof fresh);
+        if (n < 0) {
+            secure_zero(secret, sizeof secret);
+            secure_zero(fresh, sizeof fresh);
+            return n == -ENAMETOOLONG ? -EINVAL : n;
+        }
+        err = account_change_password(user, secret, fresh);
+        secure_zero(fresh, sizeof fresh);
+        unsaved = unsaved_change(err);
+        if (unsaved)
+            err = 0;                    /* the owner must never be locked out */
+        struct account_entry a;
+        if (err == 0 && account_by_name(user, &a))
+            who = (struct cred){ a.uid, a.gid };
+        else if (err == 0)
+            err = -ENOENT;
+    } else {
+        err = account_check_password(user, secret, &who);
+        /* Right, but root still has its built-in password: not yet. */
+        if (err == 0 && account_must_change_password(user))
+            err = LOGIN_CHANGE_REQUIRED;
+    }
     secure_zero(secret, sizeof secret);
-    if (err < 0)
+    if (err != 0)
         return err;
     flags = spin_lock_irqsave(&state_lock);
     pending = true;
+    pending_unsaved = unsaved;
     pending_cred = who;
     strlcpy(pending_name, user, sizeof pending_name);
     spin_unlock_irqrestore(&state_lock, flags);
@@ -332,7 +385,21 @@ static enum login_result login_graphical(void)
     flags = spin_lock_irqsave(&state_lock);
     login_pid = 0;
     bool done = pending;
-    pending = false;
+    bool unsaved = pending_unsaved;
+    pending = pending_unsaved = false;
+    spin_unlock_irqrestore(&state_lock, flags);
+    /* S10, enforced here and not only in the login screen: root with the
+     * built-in password gets no session, whatever the screen said. (The
+     * kernel never sets `pending` for it; this is the second lock.) The
+     * exception: the new password was given but could not be saved
+     * (unsaved_change) - then root is let in this once. */
+    if (done && !unsaved && account_must_change_password(pending_name)) {
+        klog_fail("Session: refused a login as '%s' with the built-in password", pending_name);
+        security_event(SECURITY_EVENT_LOGIN_FAILED, UID_NOBODY, process_pid(p), pending_name,
+                       "refused: the built-in password must be changed first");
+        done = false;
+    }
+    flags = spin_lock_irqsave(&state_lock);
     if (done) {
         logged_in = true;
         logout_requested = false;
@@ -341,8 +408,11 @@ static enum login_result login_graphical(void)
         strlcpy(last_name, pending_name, sizeof last_name);
     }
     spin_unlock_irqrestore(&state_lock, flags);
-    if (done)
+    if (done) {
+        security_event(SECURITY_EVENT_LOGIN_OK, pending_cred.uid, 0, pending_name,
+                       "logged in at the login screen");
         return LOGIN_DONE;
+    }
     if (EXIT_IS_CRASH(code)) {
         klog_warn("Session: the login screen crashed: %s",
                   exception_name_of(EXIT_CRASH_VECTOR(code)));
@@ -352,13 +422,84 @@ static enum login_result login_graphical(void)
     return LOGIN_NONE;
 }
 
+/*
+ * The forced change was refused AFTER the old password was found right:
+ * the new one could not be saved (a full or read-only disk, out of
+ * memory). Refusing the login then would lock the owner out of their own
+ * machine for as long as the disk stays that way - so they are let in
+ * with the built-in password this once, and it is said loudly. True in
+ * that case.
+ */
+static bool unsaved_change(int err)
+{
+    if (err == 0 || err == -EACCES || err == -EINVAL || err == -EAGAIN)
+        return false;
+    klog_fail("Session: root's new password could not be saved (%s): logged in with the "
+              "built-in one this time; change it with 'passwd'", error_name(err));
+    security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "root",
+                   "new password not saved (%s): logged in with the built-in one",
+                   error_name(err));
+    return true;
+}
+
+/* At the console: wait out a name's wait after wrong passwords, saying
+ * how long (S10). */
+static void console_wait(const char *name)
+{
+    uint64_t ms = account_wait_ms(name);
+    if (ms == 0)
+        return;
+    kprintf("Too many wrong passwords. Try again in %lu s...\n", (ms + 999) / 1000);
+    thread_sleep_ms(ms);
+}
+
+/* At the console: root still has "toor" - choose a new password before
+ * anything else (S10). True once it is changed. */
+static bool console_forced_change(const char *name, const char *old_password)
+{
+    char fresh[ACCOUNT_PASSWORD_MAX + 1], again[ACCOUNT_PASSWORD_MAX + 1];
+    kprintf("\n%s still has the built-in password. Choose a new one now\n"
+            "(at least %d characters, not the built-in one).\n", name, LOGIN_NEW_PASSWORD_MIN);
+    for (int tries = 0; tries < 5; tries++) {
+        kprintf("New password: ");
+        shell_read_secret(fresh, sizeof fresh);
+        kprintf("The same again: ");
+        shell_read_secret(again, sizeof again);
+        bool same = strcmp(fresh, again) == 0;
+        secure_zero(again, sizeof again);
+        if (!same) {
+            kprintf("The two don't match.\n");
+        } else if (!account_new_password_acceptable(fresh)) {
+            kprintf("Not that one: at least %d characters, no control characters, and not "
+                    "the built-in password.\n", LOGIN_NEW_PASSWORD_MIN);
+        } else {
+            int err = account_change_password(name, old_password, fresh);
+            secure_zero(fresh, sizeof fresh);
+            if (err == 0) {
+                kprintf("Password changed%s.\n", accounts_persistent() ? ""
+                        : " (kept in memory only: no system disk)");
+                return true;
+            }
+            kprintf("Can't save the new password: %s\n", error_name(err));
+            if (unsaved_change(err)) {
+                kprintf("Logged in with the built-in password this time.\n");
+                return true;
+            }
+            return false;
+        }
+        secure_zero(fresh, sizeof fresh);
+    }
+    return false;
+}
+
 /* At the console: "login:", "Password:". */
 static void login_console(void)
 {
     char name[SHELL_LINE_MAX], secret[ACCOUNT_PASSWORD_MAX + 1];
     kprintf("\n");
-    if (account_root_password_is_default())
-        kprintf("(root's password is still the built-in one; change it with 'passwd')\n");
+    if (account_must_change_password("root"))
+        kprintf("(root's password is still the built-in one: logging in as root asks for "
+                "a new one)\n");
     for (;;) {
         shell_color(SHELL_WHITE);
         kprintf("LearnOS login: ");
@@ -367,10 +508,19 @@ static void login_console(void)
         shell_color(SHELL_GRAY);
         if (name[0] == '\0')
             continue;
+        console_wait(name);
         kprintf("Password: ");
         shell_read_secret(secret, sizeof secret);
         struct cred who;
         int err = account_check_password(name, secret, &who);
+        if (err == -EAGAIN) {
+            /* Someone else tried this name meanwhile: wait, then once more. */
+            console_wait(name);
+            err = account_check_password(name, secret, &who);
+        }
+        if (err == 0 && account_must_change_password(name) &&
+            !console_forced_change(name, secret))
+            err = -EACCES;
         secure_zero(secret, sizeof secret);
         if (err == 0) {
             uint64_t flags = spin_lock_irqsave(&state_lock);
@@ -380,9 +530,14 @@ static void login_console(void)
             strlcpy(user_name, name, sizeof user_name);
             strlcpy(last_name, name, sizeof last_name);
             spin_unlock_irqrestore(&state_lock, flags);
+            security_event(SECURITY_EVENT_LOGIN_OK, who.uid, 0, name,
+                           "logged in at the console");
             return;
         }
-        kprintf("Wrong name or password.\n\n");
+        if (err == -EAGAIN)
+            kprintf("Too many wrong passwords; wait and try again.\n\n");
+        else
+            kprintf("Wrong name or password.\n\n");
     }
 }
 
@@ -402,12 +557,16 @@ static void end_all_programs(void)
         for (size_t i = 0; i < count; i++) {
             if (list[i].state != PROCESS_ENTRY_RUNNING)
                 continue;
-            running++;
             struct process *p = process_find(list[i].pid);
-            if (p != NULL) {
+            if (p == NULL)
+                continue;
+            /* The security service is the system's, not the user's: it
+             * stays (S4). */
+            if (!security_process_protected(p)) {
+                running++;
                 process_kill(p);
-                process_put(p);
             }
+            process_put(p);
         }
         if (running == 0 || timer_uptime_ms() - start > END_WAIT_MS)
             break;
@@ -513,6 +672,11 @@ void session_start(void)
     /* The session itself acts as root: it arranges the homes and starts
      * the login screen. Whoever logs in gets their own credentials. */
     cred_set_current(CRED_ROOT);
+    /* The protected security service, before anyone can log in (S4). */
+    security_service_start();
+    if (boot_cmdline_has("test-keep-default-password"))
+        klog_warn("Session: TEST BOOT (test-keep-default-password): root may log in with the "
+                  "built-in password without changing it");
     const char *reason = console_reason();
     bool graphical = reason == NULL;
     if (graphical)

@@ -681,3 +681,29 @@ drivers, input, lib, boot, shell; S6's file-system and USB part)**
 - [x] K12 decided: the shell and the session manager move to user space in
       v0.3 (PLAN.md)
 - [ ] The files listed in K22 still to read; K16-K21 recorded
+
+**Security (S3, S4, S10)**
+- [x] **Execution control** (S3): a program starts only from the boot
+      image's `/bin` or from a place root allowed (`security allow`, a
+      USB stick only with `--removable`), checked on the open file the
+      program is read from, tied to the disk it was on; in an allowed
+      place the file must be root's and writable by nobody else. Refusals
+      ("programs may not run from this place") are logged at a bounded
+      rate. `security check`, `security disallow`; KTESTs, `sectest`
+- [x] **The security service** (S4): `securityd`, started by the kernel
+      at boot and marked protected - no program, root's included, can
+      end it; the only writer of `LearnOS/System` (accounts, execution
+      policy, `security.log`, rotated at 256 KiB); restarted after a
+      crash, given up after three in a minute (the kernel then writes
+      the store itself). The security log in memory and on disk
+      (`security log`), with lines programs may add but not forge
+- [x] The store guard in the VFS (K50): writing, creating, deleting,
+      renaming or changing the rights of anything in the store is refused
+      for every program but the service, root's included
+- [x] **Passwords** (S10): root's built-in password must be replaced at
+      the first login (the login screen asks twice; the console too);
+      wrong passwords make the name wait 1, 2, 4, 8, 16, then 30 s,
+      enforced by the kernel for every way in; the login screen counts
+      down "Try again in 8 s"
+- [x] Recovery boot options: `reset-root-password`, `execpolicy=off`,
+      `securityd=off`

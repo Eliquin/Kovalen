@@ -23,11 +23,13 @@
 #include "lib/format.h"
 #include "lib/errno.h"
 #include "lib/klog.h"
+#include "security/security.h"
+#include "proc/process.h"
+#include "boot/boot_info.h"
 
 #define SALT_SIZE        16
 #define HASH_SIZE        SHA256_SIZE
 #define FILE_MAX         8192
-#define MAX_DELAY_MS     10000
 #define MIN_ITERATIONS   1
 #define MAX_ITERATIONS   10000000u
 
@@ -44,8 +46,8 @@ struct account {
 static struct spinlock accounts_lock = SPINLOCK_INIT("accounts");
 static struct account  table[ACCOUNT_LIST_MAX];
 static uint32_t        session_uid;             /* UID_ROOT: nobody in  */
-static uint32_t        failures;                /* wrong passwords in a row */
 static bool            test_mode;
+static bool            reset_done;              /* reset-root-password used */
 
 static struct mutex    store_lock = MUTEX_INIT(store_lock, "accounts store");
 static char            store_folder[FILE_PATH_MAX];    /* "": memory only */
@@ -302,8 +304,13 @@ static struct cred as_root(bool *switched)
     return *switched ? cred_set_current(CRED_ROOT) : CRED_ROOT;
 }
 
-/* store_lock held. Write `accounts` to the store: the whole file to
- * "accounts.new", then rename it over "accounts". */
+/*
+ * store_lock held. Write `accounts` to the store. The security service
+ * writes it (the whole file to "accounts.new", then renamed over
+ * "accounts"); if the service is not running, the kernel does the same
+ * itself (security/store.c) - and while LearnOS runs, nobody else may
+ * change the file at all, root's programs included.
+ */
 static int save_locked(const struct account *accounts)
 {
     if (store_folder[0] == '\0')
@@ -312,39 +319,7 @@ static int save_locked(const struct account *accounts)
     if (text == NULL)
         return -ENOMEM;
     size_t length = format_store(accounts, text, FILE_MAX);
-    char path[FILE_PATH_MAX], temporary[FILE_PATH_MAX];
-    int err = 0;
-    if ((size_t)ksnprintf(path, sizeof path, "%s/" ACCOUNTS_FILE, store_folder) >= sizeof path ||
-        (size_t)ksnprintf(temporary, sizeof temporary, "%s/" ACCOUNTS_FILE ".new",
-                          store_folder) >= sizeof temporary)
-        err = -ENAMETOOLONG;
-    bool switched;
-    struct cred old = as_root(&switched);
-    struct vfs_file *file = NULL;
-    if (err == 0)
-        err = vfs_open(temporary, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file);
-    if (err == 0) {
-        long n = vfs_write(file, text, length);
-        if (n < 0)
-            err = (int)n;
-        else if ((size_t)n != length)
-            err = -ENOSPC;
-        vfs_close(file);
-    }
-    if (err == 0) {
-        /* FAT can't rename over a file: remove the old one first. A crash
-         * right here leaves "accounts.new", which load_locked takes. */
-        int gone = vfs_unlink(path);
-        if (gone < 0 && gone != -ENOENT)
-            err = gone;
-    }
-    if (err == 0)
-        err = vfs_rename(temporary, path);
-    if (err < 0 && file != NULL)
-        vfs_unlink(temporary);
-    vfs_sync_all();
-    if (switched)
-        cred_set_current(old);
+    int err = security_store_replace(ACCOUNTS_FILE, text, length);
     secure_zero(text, FILE_MAX);
     kfree(text);
     if (err < 0)
@@ -432,6 +407,42 @@ void accounts_init(void)
     spin_unlock_irqrestore(&accounts_lock, flags);
 }
 
+/*
+ * store_lock held. The recovery for a forgotten root password (security.h):
+ * the boot option "reset-root-password", which only someone at the
+ * keyboard can give (in the boot menu, before the kernel starts), puts
+ * root's built-in password back - to be changed at the next login. Once
+ * per boot.
+ */
+static void reset_root_if_asked_locked(void)
+{
+    if (reset_done || !boot_cmdline_has("reset-root-password"))
+        return;
+    reset_done = true;
+    struct account copy[ACCOUNT_LIST_MAX];
+    snapshot(copy);
+    int err = -ENOENT;
+    for (size_t i = 0; i < ACCOUNT_LIST_MAX; i++)
+        if (copy[i].used && copy[i].uid == UID_ROOT) {
+            if (copy[i].default_password) {
+                err = 0;
+                break;
+            }
+            make_root(&copy[i]);
+            err = commit_locked(copy);
+            break;
+        }
+    secure_zero(copy, sizeof copy);
+    if (err == 0) {
+        klog_warn("Accounts: root's password was reset to the built-in one by the boot "
+                  "option reset-root-password; it must be changed at the next login");
+        security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "boot",
+                       "reset-root-password: root has the built-in password again");
+    } else {
+        klog_fail("Accounts: reset-root-password: can't save the change (%s)", error_name(err));
+    }
+}
+
 int accounts_set_store(const char *folder)
 {
     mutex_lock(&store_lock);
@@ -441,6 +452,7 @@ int accounts_set_store(const char *folder)
         err = load_locked();
         if (err == 0) {
             klog_ok("Accounts: read from %s", folder);
+            reset_root_if_asked_locked();
         } else if (err == -ENOENT) {
             struct account copy[ACCOUNT_LIST_MAX];
             snapshot(copy);
@@ -472,17 +484,26 @@ bool accounts_persistent(void)
 
 /* ---------------------------------------------------------- passwords -- */
 
-/* The delay after the n-th wrong password in a row: 1, 2, 4, 8, 10 s. */
-static uint64_t delay_ms(uint32_t n)
+/* Who is asking, for the security log. */
+static void caller(uint32_t *uid, int64_t *pid)
 {
-    if (n == 0)
-        return 0;
-    uint64_t ms = 1000ull << (n - 1 < 4 ? n - 1 : 4);
-    return ms > MAX_DELAY_MS ? MAX_DELAY_MS : ms;
+    struct process *me = process_current();
+    struct cred c = me != NULL ? process_cred(me) : cred_current();
+    *uid = c.uid;
+    *pid = me != NULL ? process_pid(me) : 0;
+}
+
+uint64_t account_wait_ms(const char *name)
+{
+    return throttle_wait_ms(name);
 }
 
 int account_check_password(const char *name, const char *password, struct cred *out)
 {
+    /* The wait after wrong passwords (S10, security/throttle.c): a try
+     * that comes too early is not even looked at. */
+    if (throttle_begin(name) > 0)
+        return -EAGAIN;     /* (from here on, every way out reports back) */
     struct account a;
     uint64_t flags = spin_lock_irqsave(&accounts_lock);
     struct account *found = find_locked(name);
@@ -513,17 +534,26 @@ int account_check_password(const char *name, const char *password, struct cred *
         secure_zero(hash, sizeof hash);
     }
     if (ok) {
-        __atomic_store_n(&failures, 0, __ATOMIC_RELAXED);
+        throttle_succeeded(name);
         if (out != NULL)
             *out = (struct cred){ a.uid, a.gid };
     }
     secure_zero(&a, sizeof a);
     if (ok)
         return 0;
-    uint32_t n = __atomic_add_fetch(&failures, 1, __ATOMIC_RELAXED);
-    klog_warn("Accounts: wrong password for '%s'", exists ? name : "(unknown name)");
-    if (!test_mode)
-        thread_sleep_ms(delay_ms(n));
+    uint64_t wait = throttle_failed(name);
+    uint32_t uid;
+    int64_t pid;
+    caller(&uid, &pid);
+    /* An unknown name is not written down: it is often a password typed
+     * into the name field. */
+    if (wait == 0)                      /* the waits are off (test mode) */
+        security_event(SECURITY_EVENT_LOGIN_FAILED, uid, pid,
+                       exists ? name : "(unknown name)", "wrong password");
+    else
+        security_event(SECURITY_EVENT_LOGIN_FAILED, uid, pid,
+                       exists ? name : "(unknown name)", "wrong password; next try in %lu s%s",
+                       wait / 1000, wait >= SECURITY_THROTTLE_MAX_MS ? " (the longest wait)" : "");
     return -EACCES;
 }
 
@@ -564,7 +594,10 @@ int account_create(const char *name, const char *password, uint32_t *uid_out)
     secure_zero(copy, sizeof copy);
     mutex_unlock(&store_lock);
     if (err == 0) {
-        klog_info("Accounts: '%s' created (uid %u)", name, uid);
+        uint32_t who;
+        int64_t pid;
+        caller(&who, &pid);
+        security_event(SECURITY_EVENT_ACCOUNT, who, pid, name, "account created (uid %u)", uid);
         if (uid_out != NULL)
             *uid_out = uid;
     }
@@ -587,8 +620,12 @@ int account_delete(const char *name)
         }
     secure_zero(copy, sizeof copy);
     mutex_unlock(&store_lock);
-    if (err == 0)
-        klog_info("Accounts: '%s' deleted", name);
+    if (err == 0) {
+        uint32_t who;
+        int64_t pid;
+        caller(&who, &pid);
+        security_event(SECURITY_EVENT_ACCOUNT, who, pid, name, "account deleted");
+    }
     return err;
 }
 
@@ -608,9 +645,41 @@ int account_set_password(const char *name, const char *password)
         }
     secure_zero(copy, sizeof copy);
     mutex_unlock(&store_lock);
-    if (err == 0)
-        klog_info("Accounts: the password of '%s' was changed", name);
+    if (err == 0) {
+        uint32_t who;
+        int64_t pid;
+        caller(&who, &pid);
+        security_event(SECURITY_EVENT_PASSWORD_CHANGED, who, pid, name, "password changed");
+    }
     return err;
+}
+
+bool account_new_password_acceptable(const char *password)
+{
+    size_t n = strlen(password);
+    size_t d = sizeof ACCOUNT_DEFAULT_ROOT_PASSWORD - 1;
+    return password_valid(password) && n >= LOGIN_NEW_PASSWORD_MIN &&
+           !(n == d && memcmp(password, ACCOUNT_DEFAULT_ROOT_PASSWORD, d) == 0);
+}
+
+bool account_must_change_password(const char *name)
+{
+    if (strcmp(name, "root") != 0 || !account_root_password_is_default())
+        return false;
+    /* Scripted tests' boot entries only; never in the ISO people boot.
+     * See accounts.h. */
+    return !boot_cmdline_has("test-keep-default-password");
+}
+
+int account_change_password(const char *name, const char *old_password,
+                            const char *new_password)
+{
+    int err = account_check_password(name, old_password, NULL);
+    if (err < 0)
+        return err;
+    if (!account_new_password_acceptable(new_password))
+        return -EINVAL;
+    return account_set_password(name, new_password);
 }
 
 bool account_root_password_is_default(void)
@@ -625,8 +694,9 @@ bool account_root_password_is_default(void)
 void accounts_test_mode(bool on)
 {
     test_mode = on;
+    throttle_test_enable(!on);
     if (on)
-        __atomic_store_n(&failures, 0, __ATOMIC_RELAXED);
+        throttle_test_reset();
 }
 
 /* ------------------------------------------------------------- lookup -- */

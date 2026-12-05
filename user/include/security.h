@@ -1,0 +1,53 @@
+/*
+ * security.h - the user library's side of SYS_SECURITY (abi/security.h)
+ * and of the login operations added with it (S3, S4, S10).
+ *
+ *   security_status(&s)               the security service, the store,
+ *                                     execution control (anyone)
+ *   security_places(list, max)        the places programs may run from
+ *                                     besides /bin (anyone)
+ *   security_allow(path, flags)       root: let programs run from there
+ *   security_disallow(path)           root: not any more
+ *   security_check_exec(path)         would a program there run? 0 or
+ *                                     -EUNTRUSTED (anyone)
+ *   security_events(list, max, after) root: the security log
+ *   security_report(text)             add a line to the security log
+ *
+ *   login_change(name, old, new)      the login screen: root's forced
+ *                                     password change (S10)
+ *   login_wait(name)                  the login and lock screens: ms to
+ *                                     wait before `name` may be tried
+ */
+#ifndef USER_SECURITY_H
+#define USER_SECURITY_H
+
+#include "learnos.h"
+#include "abi/security.h"
+
+static inline int security_status(struct security_status *out)
+{ return (int)syscall2(SYS_SECURITY, SECURITY_STATUS, out); }
+static inline long security_places(struct security_place *out, size_t max)
+{ return (long)syscall3(SYS_SECURITY, SECURITY_PLACES, out, max); }
+static inline int security_allow(const char *path, uint32_t flags)
+{ return (int)syscall3(SYS_SECURITY, SECURITY_ALLOW, path, flags); }
+static inline int security_disallow(const char *path)
+{ return (int)syscall2(SYS_SECURITY, SECURITY_DISALLOW, path); }
+static inline int security_check_exec(const char *path)
+{ return (int)syscall2(SYS_SECURITY, SECURITY_CHECK_EXEC, path); }
+static inline long security_events(struct security_event *out, size_t max, uint64_t after)
+{ return (long)syscall4(SYS_SECURITY, SECURITY_EVENTS, out, max, after); }
+static inline int security_report(const char *text)
+{ return (int)syscall2(SYS_SECURITY, SECURITY_REPORT, text); }
+/* The protected service only (user/programs/securityd.c). */
+static inline long security_service_wait(struct security_request *out, uint64_t timeout_ms)
+{ return (long)syscall3(SYS_SECURITY, SECURITY_SERVICE_WAIT, out, timeout_ms); }
+static inline int security_service_done(uint64_t id, int64_t result)
+{ return (int)syscall3(SYS_SECURITY, SECURITY_SERVICE_DONE, id, result); }
+
+static inline int login_change(const char *name, const char *old_password,
+                               const char *new_password)
+{ return (int)syscall4(SYS_LOGIN, LOGIN_CHANGE, name, old_password, new_password); }
+static inline int64_t login_wait(const char *name)
+{ return syscall4(SYS_LOGIN, LOGIN_WAIT, name, 0, 0); }
+
+#endif

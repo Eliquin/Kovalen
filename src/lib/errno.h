@@ -72,6 +72,7 @@ static inline const char *error_name(int err)
     case EPROTO: return "protocol error";
     case ESTALE: return "changed meanwhile";
     case ECANCELED: return "cancelled";
+    case EUNTRUSTED: return "programs may not run from this place (execution control)";
     default:     return "unknown error";
     }
 }

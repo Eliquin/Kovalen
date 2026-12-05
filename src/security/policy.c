@@ -1,0 +1,488 @@
+/*
+ * policy.c - execution control (S3). See security.h and abi/security.h.
+ *
+ * WHERE PROGRAMS MAY COME FROM
+ *   /bin               the boot image: read-only, put there by whoever
+ *                      made the ISO. Always trusted.
+ *   an allowed place   a folder or a file root allowed (`security allow`),
+ *                      on the disk it was on at that moment - and the
+ *                      program file there must be root's, writable by
+ *                      nobody else (owner_ok; a USB stick allowed with
+ *                      --removable excepted).
+ * Nothing else: not /tmp, not a home folder, not a USB stick, not another
+ * disk, not the system disk outside an allowed place. (Programs are boot
+ * modules today, debt K13; when installation comes in v0.3, its folder
+ * becomes a built-in trusted place that only root can write.)
+ *
+ * WHY THE CHECK IS ON THE OPEN FILE
+ * exec_policy_load() opens the program once and asks THAT open file which
+ * file system it is on - its type ("bootfs") and its disk ("sata0p1",
+ * "usb0"). The bytes are then read from the same open file. Checking a
+ * path and reading it again later would leave a moment in which someone
+ * could unmount a trusted disk and mount their own stick at the same
+ * place. The text of the path is matched against the allowed places as
+ * it is: a different spelling of an allowed folder (FAT ignores case) is
+ * refused, never the other way round - a spelling can only lose trust.
+ *
+ * WHY THERE IS NO OTHER WAY IN
+ * This is the only way a program's code gets into memory: process.c's
+ * spawn is the only caller of elf_load(). A program can't make memory
+ * executable itself: SYS_MEMORY_MAP and shared memory are always
+ * non-executable (W^X, NX) - the KTESTs check both.
+ *
+ * REFUSALS are logged (a SECURITY_EVENT_EXEC_REFUSED event, a kernel log
+ * warning), at most REFUSALS_LOGGED_PER_SECOND a second so a program
+ * trying in a loop can't drown the log; the rest are counted.
+ */
+#include "security/security.h"
+#include "fs/vfs.h"
+#include "block/block.h"
+#include "proc/process.h"
+#include "sched/thread.h"
+#include "boot/boot_info.h"
+#include "sync/spinlock.h"
+#include "sync/mutex.h"
+#include "drivers/timer.h"
+#include "mm/kheap.h"
+#include "lib/string.h"
+#include "lib/format.h"
+#include "lib/errno.h"
+#include "lib/klog.h"
+
+#define REFUSALS_LOGGED_PER_SECOND 5
+#define POLICY_FILE_MAX            8192
+
+static struct spinlock policy_lock = SPINLOCK_INIT("exec policy");
+static struct security_place places[SECURITY_PLACES_MAX];
+static size_t   place_count;
+static uint32_t refused_total;
+static uint64_t refusal_second;
+static uint32_t refusal_count;
+/* execpolicy=off (or a test): everything may run. -1: not looked yet. */
+static int      open_override = -1;
+/* One change (and its save) at a time. */
+static struct mutex change_mutex = MUTEX_INIT(change_mutex, "exec policy change");
+
+bool exec_policy_open(void)
+{
+    int open = __atomic_load_n(&open_override, __ATOMIC_ACQUIRE);
+    if (open < 0) {
+        open = boot_cmdline_has("execpolicy=off") ? 1 : 0;
+        __atomic_store_n(&open_override, open, __ATOMIC_RELEASE);
+        if (open) {
+            klog_warn("Security: execution control is OFF for this boot (execpolicy=off)");
+            security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "boot",
+                           "execpolicy=off: execution control is off for this boot");
+        }
+    }
+    return open != 0;
+}
+
+uint32_t exec_policy_refused(void)
+{
+    return __atomic_load_n(&refused_total, __ATOMIC_RELAXED);
+}
+
+/* Is `prefix` `path`, or a folder above it? ("/a/b" is above "/a/b/c",
+ * not above "/a/bc".) */
+static bool is_under(const char *path, const char *prefix)
+{
+    size_t n = strlen(prefix);
+    if (strncmp(path, prefix, n) != 0)
+        return false;
+    return path[n] == '\0' || path[n] == '/' || (n > 0 && prefix[n - 1] == '/');
+}
+
+static void device_of(const struct filesystem *fs, char out[16])
+{
+    memset(out, 0, 16);
+    if (fs->device != NULL)
+        strlcpy(out, fs->device->name, 16);
+}
+
+static bool removable_device(const char *device)
+{
+    return strncmp(device, "usb", 3) == 0;
+}
+
+enum trust {
+    TRUST_NONE,         /* refused                                       */
+    TRUST_BIN,          /* the boot image                                */
+    TRUST_PLACE,        /* an allowed place: the file must also be root's */
+    TRUST_REMOVABLE,    /* an allowed USB stick (root accepted the risk) */
+};
+
+/* The verdict for a program at `path` (normalised) on file system `fs`. */
+static enum trust trusted(const char *path, const struct filesystem *fs)
+{
+    if (strcmp(fs->type, "bootfs") == 0 && fs->read_only && is_under(path, "/bin"))
+        return TRUST_BIN;
+    char device[16];
+    device_of(fs, device);
+    enum trust verdict = TRUST_NONE;
+    uint64_t flags = spin_lock_irqsave(&policy_lock);
+    for (size_t i = 0; i < place_count && verdict == TRUST_NONE; i++) {
+        const struct security_place *p = &places[i];
+        if (!is_under(path, p->path) || strcmp(p->device, device) != 0)
+            continue;
+        if (!removable_device(device))
+            verdict = TRUST_PLACE;
+        else if (p->flags & SECURITY_ALLOW_REMOVABLE)
+            verdict = TRUST_REMOVABLE;
+    }
+    spin_unlock_irqrestore(&policy_lock, flags);
+    return verdict;
+}
+
+/*
+ * In an allowed place (not a USB stick), the program file itself must be
+ * root's, and nobody else may write it. An allowed folder that an
+ * ordinary account can write - a FAT disk belongs to whoever is logged
+ * in, /tmp is everyone's - would otherwise let that account put any
+ * program there and run it: a file they make is THEIRS, so it is refused.
+ * (On a USB stick everything is the logged-in person's; allowing one with
+ * --removable is root accepting exactly that.)
+ */
+static bool owner_ok(enum trust verdict, const struct file_info *info)
+{
+    if (verdict != TRUST_PLACE)
+        return verdict != TRUST_NONE;
+    return info->uid == UID_ROOT && (info->mode & 022) == 0;
+}
+
+static void log_refusal(const char *path, const struct filesystem *fs)
+{
+    __atomic_add_fetch(&refused_total, 1, __ATOMIC_RELAXED);
+    uint64_t second = timer_uptime_ms() / 1000;
+    uint64_t flags = spin_lock_irqsave(&policy_lock);
+    if (second != refusal_second) {
+        refusal_second = second;
+        refusal_count = 0;
+    }
+    bool log = refusal_count++ < REFUSALS_LOGGED_PER_SECOND;
+    spin_unlock_irqrestore(&policy_lock, flags);
+    if (!log)
+        return;
+    char device[16];
+    device_of(fs, device);
+    struct process *me = process_current();
+    struct cred who = cred_current();
+    security_event(SECURITY_EVENT_EXEC_REFUSED, who.uid, me != NULL ? process_pid(me) : 0,
+                   me != NULL ? me->name : thread_current_name(), "%s (%s%s%s) is not in a "
+                   "trusted place", path, fs->type, device[0] ? " on " : "", device);
+}
+
+int exec_policy_load(const char *path, size_t max_size, void **image_out, size_t *size_out)
+{
+    struct vfs_file *file;
+    int err = vfs_open(path, FILE_READ, &file);
+    if (err < 0)
+        return err;
+    bool open = exec_policy_open();
+    enum trust verdict = open ? TRUST_BIN : trusted(path, file->fs);
+    if (verdict == TRUST_NONE) {
+        log_refusal(path, file->fs);
+        vfs_close(file);
+        return -EUNTRUSTED;
+    }
+    struct file_info info;
+    err = vfs_fstat(file, &info);
+    if (err == 0 && !owner_ok(verdict, &info)) {
+        log_refusal(path, file->fs);
+        vfs_close(file);
+        return -EUNTRUSTED;
+    }
+    if (err == 0 && info.type != FILE_TYPE_FILE)
+        err = -EISDIR;
+    if (err == 0 && info.size > max_size)
+        err = -EFBIG;
+    uint8_t *data = NULL;
+    size_t size = (size_t)info.size;
+    if (err == 0) {
+        data = kmalloc(size > 0 ? size : 1);
+        if (data == NULL)
+            err = -ENOMEM;
+    }
+    size_t got = 0;
+    while (err == 0 && got < size) {
+        long n = vfs_read(file, data + got, size - got);
+        if (n < 0)
+            err = (int)n;
+        else if (n == 0)
+            break;                      /* it became shorter meanwhile */
+        else
+            got += (size_t)n;
+    }
+    vfs_close(file);
+    if (err < 0) {
+        kfree(data);
+        return err;
+    }
+    *image_out = data;
+    *size_out = got;
+    return 0;
+}
+
+int exec_policy_check(const char *path)
+{
+    char normal[FILE_PATH_MAX];
+    int err = vfs_normalize(path, normal);
+    if (err < 0)
+        return err;
+    struct vfs_file *file;
+    err = vfs_open(normal, FILE_READ, &file);
+    if (err < 0)
+        return err;
+    if (!exec_policy_open()) {
+        enum trust verdict = trusted(normal, file->fs);
+        struct file_info info;
+        if (verdict == TRUST_NONE)
+            err = -EUNTRUSTED;
+        else if ((err = vfs_fstat(file, &info)) == 0 && !owner_ok(verdict, &info))
+            err = -EUNTRUSTED;
+    }
+    vfs_close(file);
+    return err;
+}
+
+/* ------------------------------------------------- the policy file -- */
+
+/*
+ * The file, in the security store:
+ *   # comments
+ *   allow<TAB>DEVICE<TAB>FLAGS<TAB>PATH       (DEVICE "-" for memory)
+ * The path is last, so it may hold spaces. A damaged file is ignored as
+ * a whole: no place is trusted then but /bin - which can't lock anyone
+ * out, because everything LearnOS needs is in /bin.
+ */
+static size_t format_policy(char *out, size_t size)
+{
+    size_t n = ksnprintf(out, size, "# LearnOS execution control: the places programs may "
+                         "run from besides /bin.\n# Written by the security service; change "
+                         "it with 'security allow' / 'security disallow'.\n");
+    uint64_t flags = spin_lock_irqsave(&policy_lock);
+    for (size_t i = 0; i < place_count && n < size; i++)
+        n += ksnprintf(out + n, size - n, "allow\t%s\t%u\t%s\n",
+                       places[i].device[0] ? places[i].device : "-", places[i].flags,
+                       places[i].path);
+    spin_unlock_irqrestore(&policy_lock, flags);
+    return n < size ? n : size;
+}
+
+static int parse_policy(const char *text, size_t size, struct security_place *out,
+                        size_t *count_out)
+{
+    size_t count = 0, i = 0;
+    while (i < size) {
+        size_t end = i;
+        while (end < size && text[end] != '\n')
+            end++;
+        const char *line = text + i;
+        size_t length = end - i;
+        i = end + 1;
+        if (length > 0 && line[length - 1] == '\r')
+            length--;
+        if (length == 0 || line[0] == '#')
+            continue;
+        char copy[FILE_PATH_MAX + 64];
+        if (length >= sizeof copy || count == SECURITY_PLACES_MAX)
+            return -EINVAL;
+        memcpy(copy, line, length);
+        copy[length] = '\0';
+        char *field[4];
+        char *p = copy;
+        for (int f = 0; f < 4; f++) {
+            field[f] = p;
+            if (f < 3) {
+                p = strchr(p, '\t');
+                if (p == NULL)
+                    return -EINVAL;
+                *p++ = '\0';
+            }
+        }
+        if (strcmp(field[0], "allow") != 0 || strlen(field[1]) >= 16 ||
+            field[3][0] != '/' || strcmp(field[3], "/") == 0)
+            return -EINVAL;
+        uint32_t flags = 0;
+        for (const char *d = field[2]; *d; d++) {
+            if (*d < '0' || *d > '9' || flags > 1000)
+                return -EINVAL;
+            flags = flags * 10 + (uint32_t)(*d - '0');
+        }
+        if (flags & ~SECURITY_ALLOW_FLAGS)
+            return -EINVAL;
+        char normal[FILE_PATH_MAX];
+        if (vfs_normalize(field[3], normal) < 0 || strcmp(normal, field[3]) != 0)
+            return -EINVAL;
+        struct security_place *place = &out[count++];
+        memset(place, 0, sizeof *place);
+        strlcpy(place->path, normal, sizeof place->path);
+        if (strcmp(field[1], "-") != 0)
+            strlcpy(place->device, field[1], sizeof place->device);
+        place->flags = flags;
+    }
+    *count_out = count;
+    return 0;
+}
+
+void exec_policy_load_store(void)
+{
+    void *data;
+    size_t size;
+    int err = security_store_read(EXEC_POLICY_FILE, POLICY_FILE_MAX, &data, &size);
+    if (err == -ENOENT) {
+        klog_info("Security: no execution policy saved: programs run from /bin only");
+        return;
+    }
+    if (err < 0) {
+        klog_fail("Security: can't read the execution policy (%s): programs run from "
+                  "/bin only", error_name(err));
+        return;
+    }
+    struct security_place *parsed = kmalloc(sizeof places);
+    size_t count = 0;
+    err = parsed == NULL ? -ENOMEM : parse_policy(data, size, parsed, &count);
+    kfree(data);
+    if (err == 0) {
+        uint64_t flags = spin_lock_irqsave(&policy_lock);
+        memcpy(places, parsed, sizeof places);
+        place_count = count;
+        spin_unlock_irqrestore(&policy_lock, flags);
+        klog_ok("Security: execution policy read: /bin and %lu allowed place(s)",
+                (uint64_t)count);
+    } else {
+        klog_fail("Security: the execution policy file is damaged (%s): programs run "
+                  "from /bin only", error_name(err));
+    }
+    kfree(parsed);
+}
+
+/* change_mutex held: save the places (if there is a store). */
+static int save_locked(void)
+{
+    char *text = kmalloc(POLICY_FILE_MAX);
+    if (text == NULL)
+        return -ENOMEM;
+    size_t n = format_policy(text, POLICY_FILE_MAX);
+    int err = security_store_replace(EXEC_POLICY_FILE, text, n);
+    kfree(text);
+    return err == -ENOENT ? 0 : err;     /* no store: kept in memory only */
+}
+
+int exec_policy_allow(const char *path, uint32_t flags)
+{
+    if (flags & ~SECURITY_ALLOW_FLAGS)
+        return -EINVAL;
+    char normal[FILE_PATH_MAX];
+    int err = vfs_normalize(path, normal);
+    if (err < 0)
+        return err;
+    if (strcmp(normal, "/") == 0)
+        return -EINVAL;             /* everything: that is execpolicy=off */
+    struct fs_info fs;
+    struct file_info info;
+    err = vfs_stat(normal, &info);
+    if (err == 0)
+        err = vfs_statfs(normal, &fs);
+    if (err < 0)
+        return err;
+    if (removable_device(fs.device) && !(flags & SECURITY_ALLOW_REMOVABLE))
+        return -EPERM;              /* a USB stick: only when said so */
+    if (!removable_device(fs.device))
+        flags &= ~SECURITY_ALLOW_REMOVABLE;
+
+    mutex_lock(&change_mutex);
+    uint64_t lock_flags = spin_lock_irqsave(&policy_lock);
+    err = place_count == SECURITY_PLACES_MAX ? -ENOSPC : 0;
+    for (size_t i = 0; i < place_count && err == 0; i++)
+        if (strcmp(places[i].path, normal) == 0 && strcmp(places[i].device, fs.device) == 0)
+            err = -EEXIST;
+    if (err == 0) {
+        struct security_place *p = &places[place_count++];
+        memset(p, 0, sizeof *p);
+        strlcpy(p->path, normal, sizeof p->path);
+        strlcpy(p->device, fs.device, sizeof p->device);
+        p->flags = flags;
+    }
+    spin_unlock_irqrestore(&policy_lock, lock_flags);
+    if (err == 0) {
+        err = save_locked();
+        if (err < 0) {                  /* not kept: not done either */
+            lock_flags = spin_lock_irqsave(&policy_lock);
+            place_count--;
+            spin_unlock_irqrestore(&policy_lock, lock_flags);
+        }
+    }
+    mutex_unlock(&change_mutex);
+    if (err == 0) {
+        struct process *me = process_current();
+        struct cred who = cred_current();
+        security_event(SECURITY_EVENT_POLICY_CHANGED, who.uid, me ? process_pid(me) : 0,
+                       me ? me->name : thread_current_name(), "allowed programs in %s (%s%s)",
+                       normal, fs.device[0] ? fs.device : "memory",
+                       (flags & SECURITY_ALLOW_REMOVABLE) ? ", removable" : "");
+    }
+    return err;
+}
+
+int exec_policy_disallow(const char *path)
+{
+    char normal[FILE_PATH_MAX];
+    int err = vfs_normalize(path, normal);
+    if (err < 0)
+        return err;
+    mutex_lock(&change_mutex);
+    struct security_place removed;
+    size_t removed_at = SECURITY_PLACES_MAX;
+    uint64_t flags = spin_lock_irqsave(&policy_lock);
+    for (size_t i = 0; i < place_count; i++)
+        if (strcmp(places[i].path, normal) == 0) {
+            removed = places[i];
+            removed_at = i;
+            memmove(&places[i], &places[i + 1], (place_count - i - 1) * sizeof places[0]);
+            place_count--;
+            break;
+        }
+    spin_unlock_irqrestore(&policy_lock, flags);
+    err = removed_at == SECURITY_PLACES_MAX ? -ENOENT : save_locked();
+    if (err < 0 && removed_at != SECURITY_PLACES_MAX) {
+        flags = spin_lock_irqsave(&policy_lock);       /* put it back */
+        memmove(&places[removed_at + 1], &places[removed_at],
+                (place_count - removed_at) * sizeof places[0]);
+        places[removed_at] = removed;
+        place_count++;
+        spin_unlock_irqrestore(&policy_lock, flags);
+    }
+    mutex_unlock(&change_mutex);
+    if (err == 0) {
+        struct process *me = process_current();
+        struct cred who = cred_current();
+        security_event(SECURITY_EVENT_POLICY_CHANGED, who.uid, me ? process_pid(me) : 0,
+                       me ? me->name : thread_current_name(), "no programs from %s any more",
+                       normal);
+    }
+    return err;
+}
+
+size_t exec_policy_places(struct security_place *out, size_t max)
+{
+    uint64_t flags = spin_lock_irqsave(&policy_lock);
+    size_t n = place_count;
+    for (size_t i = 0; i < n && i < max; i++)
+        out[i] = places[i];
+    spin_unlock_irqrestore(&policy_lock, flags);
+    return n;
+}
+
+void exec_policy_test_reset(void)
+{
+    uint64_t flags = spin_lock_irqsave(&policy_lock);
+    place_count = 0;
+    memset(places, 0, sizeof places);
+    spin_unlock_irqrestore(&policy_lock, flags);
+}
+
+void exec_policy_test_open(bool open)
+{
+    __atomic_store_n(&open_override, open ? 1 : 0, __ATOMIC_RELEASE);
+}

@@ -136,10 +136,10 @@ programs whose job is to crash.
 | Layer | Programs |
 |---|---|
 | 1 (inside the kernel, but logically services) | drivers (including the Intel Wi-Fi driver `src/drivers/net/iwl` and the 802.11/WPA2 station `src/net/wifi`); the shell (`src/shell`), the session manager and login check (`src/session`) - see debt K12 |
-| 2 System services | `desktop`, `login` |
-| 3 System apps | `files`, `settings`, `terminal`, `disks`, `taskmgr`; command-line tools `config`, `ifconfig`, `ping`, `volume`, `notify`, `nslookup`, `fetch`, `nc`, `netstat`, `httpd`, `wifi` |
+| 2 System services | `desktop`, `login`, `securityd` (the protected security service, S4) |
+| 3 System apps | `files`, `settings`, `terminal`, `disks`, `taskmgr`; command-line tools `config`, `ifconfig`, `ping`, `volume`, `notify`, `nslookup`, `fetch`, `nc`, `netstat`, `httpd`, `wifi`, `security` |
 | 4 User apps | `paint`, `imgview` (Photos), `calendar`, `notepad`, `calc`, `play`, `beep`, `music` |
-| Developer and test tools | `syscalltest`, `fuzz`, `crashme`, `spin`, `memtest`, `filetest`, `fputest`, `gfxtest`, `cliptest`, `inputtest`, `ipctest`, `ipcchild`, `nettest`, `permtest`, `settingstest`, `termtest`, `wmtest`, `sockettest`, `traydemo`, `audiotest`, `gfxdemo`, `hello`, `greet`, `args` |
+| Developer and test tools | `syscalltest`, `fuzz`, `sectest`, `crashme`, `spin`, `memtest`, `filetest`, `fputest`, `gfxtest`, `cliptest`, `inputtest`, `ipctest`, `ipcchild`, `nettest`, `permtest`, `settingstest`, `termtest`, `wmtest`, `sockettest`, `traydemo`, `audiotest`, `gfxdemo`, `hello`, `greet`, `args` |
 
 A new program is placed in this table by the same change that adds it.
 
@@ -168,12 +168,15 @@ never reused, even if its call is removed.
 | 70 | `SYS_SOCKET` (TCP, UDP; sockets are handles) | in use |
 | 71 | reserved: `SYS_THREAD` - threads inside a program (v0.2, K1) | in progress |
 | 72 | reserved: `SYS_FUTEX` - waiting on a word in memory (v0.2, K1) | in progress |
-| 73 | reserved: `SYS_SECURITY` - execution policy and the security service (v0.2, S3/S4/S10) | in progress |
+| 73 | `SYS_SECURITY` - execution control, the security log, the security service's own calls (operations in `src/abi/security.h`) | in use |
 | 74 | reserved: `SYS_SCHED` - priorities, suspend and resume (v0.2, K4) | in progress |
 | 75+ | free - reserve here first | |
 
 v0.2 also reserves: `SYS_NET` operations 48-63 for the firewall (S6);
-kernel object type 8 for threads (K1), 9 for the security service (S4).
+kernel object type 8 for threads (K1). (Type 9 was reserved for the
+security service, S4: not needed - the service is a process the kernel
+marks as protected. Released, never used.) `SYS_LOGIN` gained
+`LOGIN_CHANGE` (4) and `LOGIN_WAIT` (5) for S10.
 
 Every new system call comes with, in the same change: permission checks,
 a `syscalltest` case for each bad argument, a `fuzz` entry (shaped so it
@@ -306,6 +309,16 @@ confirming.
 | K20 | A FAT or exFAT chain walk is bounded by the volume's cluster count, not by time: a crafted large stick with looping chains can keep a kernel thread busy for seconds per read (a slowdown, never corruption) | v0.2 audit (fuzzing) | v0.3: check a file's chain length once, at open |
 | K21 | Host fuzzing uses gcc's `trace-pc` coverage (hashed addresses, coarse) and a home-made driver: no corpus minimisation, no structure-aware mutation of directory entries, images capped at 8 MiB | v0.2 audit (fuzzing) | when clang's sanitizer runtime is installed: `make fuzz FUZZ_CC=clang`; larger sparse images |
 | K22 | Not read line by line in the v0.2 storage audit (fuzzed or tested, but not reviewed): `src/input/*`, `src/lib/*` except unicode/crc32, `src/boot/*`, `src/shell/*` except `files.c`, the PS/2, mouse, vmmouse, serial, RTC, timer, PCI, screen and HD Audio drivers, `ramdisk.c`, `bootfs.c`, `ramfs.c`, `vfs.c`, the write paths of `fat.c` (fuzzed), ACPI only skimmed | v0.2 audit (storage) | before the v0.2 exit check |
+| K50 | ~~The security store's guard was not called by the VFS~~ - **fixed in v0.2**: `vfs_open` (for writing), every name operation that changes something, and both sides of `vfs_rename` ask `security_store_guard`, root included; KTEST `security_store_guard_keeps_roots_programs_out` checks it through the VFS | S4 | done |
+| K51 | Password checks, the waits and `SYS_LOGIN` stay in the kernel; the security service only writes the store. Moving the checks into the service (the kernel's check as the fallback) | S4 | v0.3 |
+| K52 | An allowed place is tied to its disk by the disk's NAME (`sata0p1`, `usb0`): another disk that gets the same name in the same slot counts as the same disk. Pin places to the volume's serial number or GPT partition GUID | S3 | v0.3 |
+| K53 | What the guard can't stop: root formatting or re-partitioning the system disk with the disk tools, and anyone with the disk in another computer (needs S8/S9) | S4 | later |
+| K54 | `SYS_SCHED` (K4: priorities, suspend) must refuse the protected process: `security_process_protected()` | S4 | with K4 |
+| K55 | Without a writable FAT32 system disk (the Legion: the NVMe holds Windows) the accounts live in memory, so root's forced password change happens at every boot | S10 | with installation (v0.3) |
+| K56 | The waits after wrong passwords are kept in 64 buckets by a hash keyed at boot: two names in one bucket share a wait, and a right password for one clears the other's count. Nobody can choose a colliding name without the key, but a bigger table would make it rarer | S10 | v0.3 |
+| K57 | The desktop's lock screen does not show the countdown after wrong passwords yet (`LOGIN_WAIT` already allows the desktop to ask) | S10 | v0.2, by the desktop's owner |
+| K58 | Not covered by an automated test: a security service that stops answering (the 5 s deadline, stopping it, the kernel writing in its place) and the keeper's restarts - they need a way to make `securityd` hang or crash on purpose | S4 | v0.2 audit |
+| K59 | A program in an allowed place is checked when it starts: one already running from a place that is disallowed later keeps running, and a file root makes writable for others later is checked only at its next start | S3 | v0.3 |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than
@@ -369,18 +382,40 @@ In order of importance for one person's laptop:
 |---|---|---|
 | S1 | CPU protections: SMEP, SMAP, UMIP, no-execute, stack protector, guard pages, a read-only kernel | ✅ |
 | S2 | A system call fuzzer, permission checks on power, input, display; address space randomisation | ✅ |
-| S3 | Execution control: only trusted places may hold runnable programs | v0.2 |
-| S4 | A protected security service | v0.2 |
+| S3 | Execution control: only trusted places may hold runnable programs | ✅ v0.2: `/bin` and places root allows, tied to their disk, files there root's (src/security/policy.c); debts K52, K59 |
+| S4 | A protected security service | ✅ v0.2: `securityd` is protected and the only writer of the store, enforced in the VFS for root too; still open: K51, K53, K54, K58 |
 | S5 | IOMMU (VT-d): each device reaches only its own memory | v0.2 |
 | S6 | Network: default-deny firewall, bounded tables, host-side fuzzing of every parser of outside data (packets, file systems, USB descriptors) | v0.2. Files and USB part ✅: `tools/fuzz/storage` fuzzes FAT32 (and the FAT12/16 refusal), exFAT, NTFS, MBR/GPT, the HID descriptor parser, USB configuration descriptors with SCSI replies, and the ELF loader. It runs for a few seconds per target in `make test` and longer with `make fuzz`. Open: the xHCI transport (K18) |
 | S7 | App rights from the manifest (network, sound, files outside home) enforced by the kernel - a sandbox | after v0.3 |
 | S8 | Disk encryption for `/home` and `/config` | later |
 | S9 | A verified boot chain (Secure Boot) | later |
-| S10 | A forced change of root's default password, and a delay after wrong passwords | v0.2 |
+| S10 | A forced change of root's default password, and a delay after wrong passwords | ✅ v0.2: enforced in the kernel (src/security/throttle.c, src/session/session.c); debts K55, K56, K57 |
 
 Every change that adds kernel code reading outside data (a file system,
 a packet, a device) states in its report which threat it is exposed to
 and how it is tested.
+
+**How S3, S4 and S10 answer threats 3 and 4.** Threat 3 (a malicious or
+buggy program): it can't start a program it dropped in `/tmp`, a home or
+on a stick (S3: checked on the open file, so a disk swapped in at an
+allowed path is not trusted; a file an ordinary account made in an
+allowed folder is refused too); code it writes into memory never runs
+(W^X); it can't end the security service, even as root (S4); every
+refusal is in the security log, which a program can add to but not
+forge. Threat 4 (someone at the keyboard guessing): every wrong password
+makes that name wait 1, 2, 4, 8, 16, then 30 s, enforced by the kernel
+for every way in (login screen, console, `su`, `sudo`, `passwd`, the lock
+screen), one check of a name at a time; root's well-known password must
+be replaced at the first login. Tested by `src/security/security_test.c`,
+`sectest` (as an ordinary account and as root) and `syscalltest`.
+
+**Recovery (the owner is never locked out).** Boot options, typed at the
+boot menu (`e`) before the kernel starts, never set by a program:
+`reset-root-password` (root's password is `toor` again, to be changed at
+the next login), `execpolicy=off` (programs run from anywhere this boot),
+`securityd=off` (the kernel writes the store itself). Each is logged as a
+recovery event. If root's new password can't be saved at the forced
+change, root is let in with the old one that once, loudly.
 
 ---
 

@@ -20,9 +20,23 @@
  * the one exception: until it is changed it is marked "default" and
  * compared with "toor" directly (still in constant time).
  *
- * A wrong password costs a growing delay (1 s, 2 s, 4 s ... at most 10 s),
- * and an unknown name takes exactly as long as a wrong password, so
- * trying names doesn't tell which ones exist.
+ * A wrong password makes THAT ACCOUNT wait (1, 2, 4, 8, 16, then 30 s)
+ * before the next try is even looked at (security/throttle.c, S10): a
+ * try during the wait gets -EAGAIN at once, however many programs try at
+ * the same time. An unknown name is checked and made to wait exactly
+ * like a known one, so trying names doesn't tell which ones exist.
+ *
+ * ROOT'S BUILT-IN PASSWORD MUST BE CHANGED (S10)
+ * While root still has "toor", logging in as root first asks for a new
+ * password (the login screen, the console login); the session refuses to
+ * start root's desktop or shell before that (session.c). The one
+ * exception is the boot option "test-keep-default-password", for scripted
+ * tests that drive the login screen with root / toor: their ISO's
+ * limine.conf adds it to the cmdline (or it is typed at the boot menu
+ * with `e`). The ISO people boot never has it, and it gives nobody
+ * anything: it only spares changing a password everyone knows. A
+ * forgotten root password is recovered
+ * with the boot option "reset-root-password" (security/security.h).
  *
  * WHERE THEY ARE KEPT
  * In memory, always; on the disk too once there is a system disk
@@ -34,7 +48,9 @@
  *     root:0:0:default::                         (password still "toor")
  *
  * It is written whole to a temporary file, then renamed over the old one,
- * so a crash in the middle leaves the old file, never half of one.
+ * so a crash in the middle leaves the old file, never half of one - by
+ * the security service, the only program allowed to change it (S4,
+ * security/store.c), or by the kernel itself when the service is down.
  */
 #ifndef PROC_ACCOUNTS_H
 #define PROC_ACCOUNTS_H
@@ -76,10 +92,24 @@ bool account_name_valid(const char *name);
 /*
  * Is `password` the password of `name`? 0 with the account's credentials
  * in *out, or -EACCES (wrong password, or no such account: the same
- * answer, after the same time). Wrong answers are slowed down (see the
- * top). `out` may be NULL.
+ * answer, after the same time), or -EAGAIN (that name must wait after
+ * wrong passwords; see the top - account_wait_ms says how long). Every
+ * wrong one is in the security log. `out` may be NULL.
  */
 int  account_check_password(const char *name, const char *password, struct cred *out);
+/* Milliseconds `name` must still wait before it may be tried (0: now). */
+uint64_t account_wait_ms(const char *name);
+
+/* Must `name` choose a new password before logging in (root with the
+ * built-in one; see the top)? */
+bool account_must_change_password(const char *name);
+/* May `password` be someone's new password at a forced change: valid, at
+ * least LOGIN_NEW_PASSWORD_MIN characters, not the built-in one? */
+bool account_new_password_acceptable(const char *password);
+/* The forced change: check `old_password` (like account_check_password,
+ * same errors), then set `new_password` (-EINVAL if not acceptable). */
+int  account_change_password(const char *name, const char *old_password,
+                             const char *new_password);
 
 /* Root only (the callers check). 0 or -EINVAL (bad name or password),
  * -EEXIST, -ENOSPC (ACCOUNT_LIST_MAX accounts), -ENOMEM; the store's
@@ -100,8 +130,8 @@ uint32_t account_home_owner(const char *name, size_t length);
 void     account_session_set(uint32_t uid);
 uint32_t account_session_uid(void);
 
-/* For tests: fewer PBKDF2 rounds for new passwords, and no delays after
- * wrong ones. */
+/* For tests: fewer PBKDF2 rounds for new passwords, and no waits after
+ * wrong ones (a test of the waits turns them on: throttle_test_enable). */
 void accounts_test_mode(bool on);
 
 #endif

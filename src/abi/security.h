@@ -1,0 +1,155 @@
+/*
+ * abi/security.h - SYS_SECURITY (73): execution control, the security
+ * event log and the protected security service. Shared by the kernel
+ * (src/security/) and programs (the `security` tool, the `securityd`
+ * service, the Settings app).
+ *
+ *     int64_t SYS_SECURITY(uint32_t op, uint64_t a, uint64_t b, uint64_t c)
+ *
+ * EXECUTION CONTROL (S3)
+ * A program may only be started from a TRUSTED PLACE:
+ *   - /bin, the read-only boot image - always;
+ *   - a place root has allowed (SECURITY_ALLOW). An allowed place is a
+ *     folder (or a file) AND the disk it was on when root allowed it, so
+ *     another disk mounted at the same path later is not trusted.
+ * Anything else - /tmp, a home folder, a USB stick, another disk - is
+ * refused at exec time by the kernel with -EUNTRUSTED. A removable disk
+ * (USB) can only be allowed with SECURITY_ALLOW_REMOVABLE: it is noexec
+ * unless root says, in so many words, that this stick is trusted.
+ *
+ * THE OPERATIONS
+ *   SECURITY_STATUS      (struct security_status *out)          anyone
+ *   SECURITY_PLACES      (struct security_place *out, size_t max) anyone
+ *                        -> how many places there are (all of them,
+ *                        even when more than max)
+ *   SECURITY_ALLOW       (const char *path, uint32_t flags)     root
+ *   SECURITY_DISALLOW    (const char *path)                     root
+ *   SECURITY_CHECK_EXEC  (const char *path)                     anyone
+ *                        -> 0 if a program there may run, -EUNTRUSTED
+ *                        if not (or the error finding it); for
+ *                        programs that want to explain before trying
+ *   SECURITY_EVENTS      (struct security_event *out, size_t max,
+ *                         uint64_t after_seq)                   root
+ *                        -> events with seq > after_seq still in the
+ *                        kernel's memory, oldest first
+ *   SECURITY_REPORT      (const char *text)                     anyone
+ *                        append one line to the security log. The
+ *                        kernel records WHO wrote it (account, program,
+ *                        pid), so nobody can pass for the kernel; at
+ *                        most SECURITY_REPORTS_PER_SECOND in all
+ *   SECURITY_SERVICE_WAIT (struct security_request *out,
+ *                          uint64_t timeout_ms)   the protected service only
+ *                        -> 1 with a request in *out, 0 = timed out
+ *   SECURITY_SERVICE_DONE (uint64_t request_id, int64_t result)  the service only
+ *
+ * Errors: -EINVAL (unknown op, bad flags, bad path), -EFAULT, -EPERM
+ * (not root / not the service), -ENOENT (no such place or file),
+ * -ENOSPC (SECURITY_PLACES_MAX places already), -EEXIST (already
+ * allowed), -EAGAIN (SECURITY_REPORT: too many reports this second).
+ */
+#ifndef ABI_SECURITY_H
+#define ABI_SECURITY_H
+
+#include <stdint.h>
+#include "abi/file.h"
+
+#define SECURITY_STATUS         0u
+#define SECURITY_PLACES         1u
+#define SECURITY_ALLOW          2u
+#define SECURITY_DISALLOW       3u
+#define SECURITY_CHECK_EXEC     4u
+#define SECURITY_EVENTS         5u
+#define SECURITY_REPORT         6u
+#define SECURITY_SERVICE_WAIT   16u
+#define SECURITY_SERVICE_DONE   17u
+
+/* SECURITY_ALLOW flags. */
+#define SECURITY_ALLOW_REMOVABLE  (1u << 0)     /* yes, it is a USB stick   */
+#define SECURITY_ALLOW_FLAGS      SECURITY_ALLOW_REMOVABLE
+
+#define SECURITY_PLACES_MAX       16
+#define SECURITY_REPORTS_PER_SECOND 10
+#define SECURITY_REPORT_MAX       96             /* bytes, with the '\0'    */
+
+/* One allowed place. /bin is not in the list: it is always trusted. */
+struct security_place {
+    char     path[FILE_PATH_MAX];
+    char     device[16];            /* the disk ("sata0p1", "usb0"); ""
+                                     * for a file system in memory      */
+    uint32_t flags;                 /* SECURITY_ALLOW_*                 */
+    uint32_t reserved;
+};
+_Static_assert(sizeof(struct security_place) == 280, "struct security_place is ABI");
+
+/* SECURITY_STATUS. */
+#define SECURITY_STATUS_SERVICE_RUNNING  (1u << 0)  /* securityd is up       */
+#define SECURITY_STATUS_SERVICE_FAILED   (1u << 1)  /* it crashed too often:
+                                                     * the kernel does its
+                                                     * work (fail-safe)    */
+#define SECURITY_STATUS_EXEC_OPEN        (1u << 2)  /* booted with
+                                                     * execpolicy=off      */
+#define SECURITY_STATUS_STORE            (1u << 3)  /* a system disk keeps the
+                                                     * accounts, policy, log */
+#define SECURITY_STATUS_DEFAULT_ROOT     (1u << 4)  /* root's password is the
+                                                     * built-in one         */
+struct security_status {
+    uint32_t flags;
+    uint32_t places;                /* allowed places (besides /bin)    */
+    int64_t  service_pid;           /* 0: not running                   */
+    uint32_t service_restarts;      /* since boot                       */
+    uint32_t exec_refused;          /* programs refused since boot      */
+    uint64_t last_event;            /* seq of the newest event          */
+    char     store[FILE_PATH_MAX];  /* "/disk/LearnOS/System", or ""    */
+};
+_Static_assert(sizeof(struct security_status) == 288, "struct security_status is ABI");
+
+/* The security log (SECURITY_EVENTS; /disk/LearnOS/System/security.log). */
+enum security_event_kind {
+    SECURITY_EVENT_LOGIN_OK = 1,        /* someone logged in               */
+    SECURITY_EVENT_LOGIN_FAILED,        /* a wrong password                */
+    SECURITY_EVENT_LOGIN_DELAYED,       /* a try during the wait after one */
+    SECURITY_EVENT_PASSWORD_CHANGED,
+    SECURITY_EVENT_EXEC_REFUSED,        /* execution control said no       */
+    SECURITY_EVENT_POLICY_CHANGED,      /* a place allowed or disallowed   */
+    SECURITY_EVENT_STORE_REFUSED,       /* someone tried to change the
+                                         * account store or the policy     */
+    SECURITY_EVENT_SERVICE,             /* securityd started, crashed...   */
+    SECURITY_EVENT_RECOVERY,            /* a recovery boot option was used */
+    SECURITY_EVENT_REPORTED,            /* SECURITY_REPORT from a program  */
+    SECURITY_EVENT_ACCOUNT,             /* an account created or deleted   */
+};
+
+struct security_event {
+    uint64_t seq;                   /* 1, 2, 3 ... since boot           */
+    int64_t  time;                  /* unix seconds (0: clock unknown)  */
+    uint32_t kind;                  /* enum security_event_kind         */
+    uint32_t uid;                   /* who did it (or tried)            */
+    int64_t  pid;                   /* the program, 0 for the kernel    */
+    char     subject[32];           /* account or program name          */
+    char     detail[96];            /* what happened                    */
+};
+_Static_assert(sizeof(struct security_event) == 160, "struct security_event is ABI");
+
+/*
+ * What the kernel asks the security service to do (SECURITY_SERVICE_WAIT).
+ * The service writes the file and answers with SECURITY_SERVICE_DONE:
+ * 0, or the negative error.
+ *   REPLACE  write `data` to `path` atomically: all of it to path.new,
+ *            then that renamed over path - never half a file
+ *   APPEND   add `data` to the end of `path` (the log); when the file
+ *            has grown past SECURITY_LOG_ROTATE bytes, it is first
+ *            renamed to path.old (replacing an older one)
+ */
+#define SECURITY_REQUEST_REPLACE   1u
+#define SECURITY_REQUEST_APPEND    2u
+#define SECURITY_REQUEST_DATA_MAX  8192
+#define SECURITY_LOG_ROTATE        (256u * 1024u)
+struct security_request {
+    uint64_t id;
+    uint32_t kind;                  /* SECURITY_REQUEST_*               */
+    uint32_t size;                  /* bytes of data                    */
+    char     path[FILE_PATH_MAX];
+    uint8_t  data[SECURITY_REQUEST_DATA_MAX];
+};
+
+#endif

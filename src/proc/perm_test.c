@@ -21,6 +21,7 @@
  * (ktest.c also checks that after every test.)
  */
 #include "test/ktest.h"
+#include "security/security.h"
 #include "proc/cred.h"
 #include "proc/process.h"
 #include "fs/vfs.h"
@@ -409,12 +410,20 @@ KTEST(running_a_program_needs_read_and_exec)
     KCHECK_EQ(spawn_as("/tmp/px", CRED_ROOT, 0, &p), -EACCES);    /* no x at all */
     KCHECK_EQ(vfs_chmod("/tmp/px", 0700), 0);
     KCHECK_EQ(spawn_as("/tmp/px", CRED_USER, 0, &p), -EACCES);    /* root's only */
+    /* r and x are not enough: /tmp is not a place programs may run from
+     * (execution control, security/policy.c) - not even for root. */
+    KCHECK_EQ(spawn_as("/tmp/px", CRED_ROOT, 0, &p), -EUNTRUSTED);
+    /* The rest is about permissions alone, so execution control is off
+     * for it, as with the execpolicy=off boot option. */
+    exec_policy_test_open(true);
     KCHECK_EQ(spawn_as("/tmp/px", CRED_ROOT, 0, &p), 0);
     finish(p);
     KCHECK_EQ(vfs_chmod("/tmp/px", 0755), 0);
     KCHECK_EQ(spawn_as("/tmp/px", CRED_USER, 0, &p), 0);
     KCHECK_EQ(process_cred(p).uid, 1000);
     finish(p);
+    exec_policy_test_open(false);
+    KCHECK_EQ(spawn_as("/tmp/px", CRED_USER, 0, &p), -EUNTRUSTED);
     KCHECK_EQ(vfs_unlink("/tmp/px"), 0);
 }
 

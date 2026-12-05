@@ -13,6 +13,7 @@
 #include "proc/cred.h"
 #include "sched/thread.h"
 #include "proc/programs.h"
+#include "security/security.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -664,6 +665,8 @@ int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
     struct cred cred = cred_current();
     mutex_lock(&fs->lock);
     err = cred_is_root(&cred) ? 0 : check_open(fs, relative, flags, &cred);
+    if (err == 0 && (flags & (FILE_WRITE | FILE_CREATE | FILE_TRUNCATE)))
+        err = security_store_guard(fs, relative);   /* root included (S4) */
     if (err == 0)
         err = fs->ops->open(fs, relative, flags, file);
     if (err == 0) {
@@ -861,7 +864,11 @@ int vfs_fstat(struct vfs_file *file, struct file_info *out)
                 err_ = -EROFS;                                               \
             } else {                                                         \
                 mutex_lock(&fs->lock);                                       \
-                err_ = (call);                                               \
+                /* Root skips the permission checks, but not this one:    \
+                 * only the security service changes its store (S4). */ \
+                err_ = (is_write) ? security_store_guard(fs, relative) : 0;  \
+                if (err_ == 0)                                               \
+                    err_ = (call);                                           \
                 mutex_unlock(&fs->lock);                                     \
             }                                                                \
             release(fs);                                                     \
@@ -1006,6 +1013,10 @@ int vfs_rename(const char *from, const char *to)
             if (err == 0)
                 err = check_create(fa, rel_b, &cred);       /* put there       */
         }
+        if (err == 0)                       /* neither side in the store (S4) */
+            err = security_store_guard(fa, rel_a);
+        if (err == 0)
+            err = security_store_guard(fa, rel_b);
         if (err == 0)
             err = fa->ops->rename(fa, rel_a, rel_b);
         mutex_unlock(&fa->lock);
