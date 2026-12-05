@@ -356,7 +356,8 @@ KTEST(audio_fade_out_gives_back_what_it_drops)
     KCHECK(dropped > 0 && dropped % AUDIO_FRAME_BYTES == 0);
     KCHECK(dropped <= taken);
     KCHECK(after.queued_bytes + (uint64_t)dropped <= before.queued_bytes);
-    KCHECK(after.queued_bytes <= 8192 + 10 * 48 * AUDIO_FRAME_BYTES);    /* margin + fade */
+    /* (What the mixer already gave the device: its lead and FIFO.) */
+    KCHECK(after.queued_bytes <= (AUDIO_LEAD_MAX_MS * 48 + 2048 + 10 * 48) * AUDIO_FRAME_BYTES);
     /* It plays out by itself, and new sound queues behind it normally. */
     uint64_t deadline = timer_deadline_ms(2000);
     while (after.queued_bytes > 0 && timer_ticks() < deadline) {

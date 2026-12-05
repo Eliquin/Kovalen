@@ -24,28 +24,67 @@
 
 /* ------------------------------------------------- the real sound card -- */
 
-static int sys_info(void *context, uint32_t *queued, uint32_t *capacity)
+/*
+ * Music plays through a sound stream of its own (abi/audio.h, STREAMS):
+ * 48 kHz stereo, as the resampler makes it, with a buffer of the same
+ * 0.64 s the old AUDIO_PLAY had - so the engine below is unchanged, and
+ * the mixer lists Music by name with a volume of its own. The stream is
+ * opened at the first sound and kept until Music ends. Without a sound
+ * device a stream would play into nothing; Music says "no sound device"
+ * instead, as before.
+ */
+static int music_stream = -1;
+
+static int stream(void)
 {
-    (void)context;
+    if (music_stream >= 0)
+        return music_stream;
     struct audio_info info;
     int err = audio_info(&info);
     if (err < 0)
+        return err;                         /* -ENODEV: no sound device */
+    struct audio_stream_config config = {
+        .format = AUDIO_FORMAT_S16,
+        .channels = AUDIO_CHANNELS,
+        .rate = AUDIO_SAMPLE_RATE,
+        .buffer_ms = AUDIO_DEFAULT_BUFFER_BYTES / AUDIO_FRAME_BYTES / (AUDIO_SAMPLE_RATE / 1000),
+        .volume = AUDIO_VOLUME_MAX,
+    };
+    int h = audio_stream_open(&config);
+    if (h >= 0)
+        music_stream = h;
+    return h;
+}
+
+static int sys_info(void *context, uint32_t *queued, uint32_t *capacity)
+{
+    (void)context;
+    int h = stream();
+    if (h < 0)
+        return h;
+    struct audio_stream_status status;
+    int err = audio_stream_status(h, &status);
+    if (err < 0)
         return err;
-    *queued = info.queued_bytes;
-    *capacity = info.buffer_bytes;
+    if (status.flags & AUDIO_STREAM_FLAG_NO_DEVICE)
+        return -ENODEV;                     /* (the device broke meanwhile) */
+    *queued = status.queued_frames * AUDIO_FRAME_BYTES;
+    *capacity = status.buffer_frames * AUDIO_FRAME_BYTES;
     return 0;
 }
 
 static long sys_play(void *context, const void *samples, size_t bytes)
 {
     (void)context;
-    return audio_play(samples, bytes);
+    int h = stream();
+    return h < 0 ? h : audio_stream_write(h, samples, bytes, 0);
 }
 
 static long sys_fade(void *context, uint32_t ms)
 {
     (void)context;
-    return audio_fade_out(ms);
+    int h = stream();
+    return h < 0 ? h : audio_stream_flush(h, ms);
 }
 
 const struct audio_out system_audio_out = { NULL, sys_info, sys_play, sys_fade };

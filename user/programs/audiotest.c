@@ -2,8 +2,16 @@
  * audiotest - checks SYS_AUDIO from a program (abi/audio.h): every bad
  * argument is refused the same way with or without a sound device, and -
  * when there is one - volume and mute round-trip and samples get played.
+ * Streams are checked either way (they work without a device): writing,
+ * the limits, pause, flush, drain, the clock, SYS_HANDLE_WAIT, the list
+ * of programs and a program's volume. Its streams play at volume 0.
  * Run by the kernel tests (drivers/audio/hda_test.c). Exit code: the number
  * of failed checks (details are printed).
+ *
+ *   audiotest exit-playing   opens streams, starts them, plays through
+ *                            AUDIO_PLAY too, and ends without closing
+ *                            anything (audio_test.c checks that every
+ *                            byte comes back)
  *
  * It leaves the volume and mute as it found them.
  */
@@ -31,7 +39,7 @@ static int16_t tone[4800 * 2];          /* 100 ms */
 static void test_arguments(void)
 {
     struct audio_info info;
-    EXPECT(syscall3(SYS_AUDIO, 6, 0, 0), -EINVAL);                 /* no such op */
+    EXPECT(syscall3(SYS_AUDIO, AUDIO_OP_COUNT, 0, 0), -EINVAL);    /* no such op */
     EXPECT(syscall3(SYS_AUDIO, 1ull << 32, 0, 0), -EINVAL);
     EXPECT(syscall3(SYS_AUDIO, UINT64_MAX, &info, 0), -EINVAL);
     EXPECT(syscall5(SYS_AUDIO, AUDIO_INFO, (uint64_t)&info, 0, 1, 0), -EINVAL);
@@ -131,10 +139,147 @@ static void test_with_device(const struct audio_info *before)
     EXPECT(audio_set_mute(before->flags & AUDIO_FLAG_MUTED), 0);
 }
 
+/* A stream at volume 0 (nobody hears the tests). */
+static int open_quiet(uint32_t format, uint32_t channels, uint32_t rate, uint32_t buffer_ms)
+{
+    struct audio_stream_config c = {
+        .format = format, .channels = channels, .rate = rate, .buffer_ms = buffer_ms,
+    };
+    return audio_stream_open(&c);
+}
+
+static bool listed(int64_t pid, struct audio_program *out)
+{
+    struct audio_program all[AUDIO_PROGRAMS_MAX];
+    long n = audio_programs(all, AUDIO_PROGRAMS_MAX);
+    for (long i = 0; i < n && i < (long)AUDIO_PROGRAMS_MAX; i++) {
+        if (all[i].pid == pid) {
+            if (out != NULL)
+                *out = all[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Streams: the same with or without a device. */
+static void test_streams(void)
+{
+    static int16_t silence[22050];                  /* 0.5 s of 22050 Hz mono */
+    int s = open_quiet(AUDIO_FORMAT_S16, 1, 22050, 500);
+    EXPECT(s >= 0, 1);
+    if (s < 0)
+        return;
+    struct audio_stream_status st;
+    EXPECT(audio_stream_status(s, &st), 0);
+    EXPECT(st.buffer_frames, 11025);
+    EXPECT(st.rate, 22050);
+    EXPECT(st.flags & AUDIO_STREAM_FLAG_DRAINED, AUDIO_STREAM_FLAG_DRAINED);
+
+    /* Writable while there is room; a write takes what fits, never more. */
+    struct handle_wait w = { s, HANDLE_WRITABLE, 0, 0 };
+    EXPECT(handle_wait(&w, 1, 0), 1);
+    EXPECT(w.ready, HANDLE_WRITABLE);
+    long taken = audio_stream_write(s, silence, sizeof silence, 0);
+    EXPECT(taken > 0 && taken <= 11025 * 2, 1);
+    EXPECT(taken % 2, 0);
+    EXPECT(audio_stream_status(s, &st), 0);
+    EXPECT(st.written_frames, (uint64_t)taken / 2);
+    EXPECT(st.queued_frames >= st.buffer_frames - st.room_frames, 1);
+
+    /* Waiting for room: all of it goes in. */
+    EXPECT(audio_stream_write(s, silence, 4410 * 2, AUDIO_WRITE_WAIT), 4410 * 2);
+
+    /* The program is listed, with its streams; its volume can change. */
+    struct audio_program me;
+    EXPECT(listed(getpid(), &me), 1);
+    EXPECT(me.streams >= 1, 1);
+    EXPECT(me.volume, 100);
+    EXPECT(strcmp(me.name, "audiotest"), 0);
+    EXPECT(audio_program_volume(getpid(), 40, false), 0);
+    EXPECT(listed(getpid(), &me), 1);
+    EXPECT(me.volume, 40);
+    EXPECT(audio_program_volume(getpid(), 100, false), 0);
+    EXPECT(audio_program_volume(999999999, 50, false), -ESRCH);
+
+    /* Pause holds the clock; flush gives back; drain hears the end. */
+    EXPECT(audio_stream_pause(s, true), 0);
+    sleep_ms(150);
+    struct audio_stream_status a, b;
+    EXPECT(audio_stream_status(s, &a), 0);
+    sleep_ms(100);
+    EXPECT(audio_stream_status(s, &b), 0);
+    EXPECT(b.played_frames, a.played_frames);
+    EXPECT(b.flags & AUDIO_STREAM_FLAG_PAUSED, AUDIO_STREAM_FLAG_PAUSED);
+    EXPECT(audio_stream_pause(s, false), 0);
+    long dropped = audio_stream_flush(s, 0);
+    EXPECT(dropped >= 0 && dropped % 2 == 0, 1);
+    EXPECT(audio_stream_drain(s, 3000), 0);
+    EXPECT(audio_stream_status(s, &st), 0);
+    EXPECT(st.queued_frames, 0);
+    EXPECT(st.played_frames + st.dropped_frames, st.written_frames);
+    EXPECT(st.time_ns > 0, 1);
+    EXPECT(audio_stream_volume(s, 0, true), 0);
+    EXPECT(audio_stream_status(s, &st), 0);
+    EXPECT(st.flags & AUDIO_STREAM_FLAG_MUTED, AUDIO_STREAM_FLAG_MUTED);
+
+    /* A float stereo stream at 8 kHz plays to the end too. */
+    static float floats[800 * 2];
+    int f = open_quiet(AUDIO_FORMAT_F32, 2, 8000, 0);
+    EXPECT(f >= 0, 1);
+    EXPECT(audio_stream_write(f, floats, sizeof floats, 0), (long)sizeof floats);
+    EXPECT(audio_stream_drain(f, 3000), 0);
+    EXPECT(audio_stream_status(f, &st), 0);
+    EXPECT(st.played_frames, 800);
+    EXPECT(handle_close(f), 0);
+
+    /* At most AUDIO_STREAMS_PER_PROGRAM each. */
+    int more[AUDIO_STREAMS_PER_PROGRAM];
+    int opened = 0;
+    for (unsigned i = 0; i + 1 < AUDIO_STREAMS_PER_PROGRAM; i++)
+        if ((more[i] = open_quiet(AUDIO_FORMAT_S16, 2, 48000, 10)) >= 0)
+            opened++;
+    EXPECT(opened, AUDIO_STREAMS_PER_PROGRAM - 1);
+    EXPECT(open_quiet(AUDIO_FORMAT_S16, 2, 48000, 10), -EMFILE);
+    for (int i = 0; i < opened; i++)
+        handle_close(more[i]);
+    EXPECT(handle_close(s), 0);
+    int again = open_quiet(AUDIO_FORMAT_S16, 2, 48000, 10);
+    EXPECT(again >= 0, 1);
+    handle_close(again);
+}
+
+/* Start sounds and end without tidying up (see the top). */
+static int exit_playing(void)
+{
+    static int16_t silence[48000];
+    for (int i = 0; i < 3; i++) {
+        int s = open_quiet(AUDIO_FORMAT_S16, 2, 44100 - i * 11025, 500);
+        if (s < 0)
+            return 1;
+        audio_stream_write(s, silence, sizeof silence, 0);
+    }
+    int paused = open_quiet(AUDIO_FORMAT_F32, 1, 16000, 200);
+    if (paused < 0)
+        return 1;
+    audio_stream_write(paused, silence, 3200 * 4, 0);
+    audio_stream_pause(paused, true);
+    struct audio_info info;
+    if (audio_info(&info) == 0) {
+        /* The program's AUDIO_PLAY stream: quiet (the program at volume 0). */
+        audio_program_volume(getpid(), 0, false);
+        audio_play(silence, sizeof silence);
+    }
+    sleep_ms(30);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    (void)argc; (void)argv;
+    if (argc > 1 && strcmp(argv[1], "exit-playing") == 0)
+        return exit_playing();
     test_arguments();
+    test_streams();
     struct audio_info info;
     int err = audio_info(&info);
     if (err == -ENODEV) {

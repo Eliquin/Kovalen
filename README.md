@@ -231,7 +231,11 @@ understand all of it.
   0-100 % on the codec's amplifier, and mute. Programs: `volume` (show,
   `volume 70`, `volume +10`, `mute`, `unmute`), `beep` (a two-note chime,
   or `beep 440`) and `play file.wav`; one system call, `SYS_AUDIO`
-  (`src/abi/audio.h`). No sound card is fine: the boot logs it and goes on
+  (`src/abi/audio.h`). A **mixer** in the kernel lets several programs
+  play at once: each opens sound streams (any rate from 8 to 48 kHz,
+  16-bit or float, mono or stereo) with its own volume, pause, drain and
+  a clock of what has been heard; the panel's sound popup has a slider
+  per program. No sound card is fine: the boot logs it and goes on
 - **Keyboard and mouse**: a PS/2 controller driver; every key (arrows,
   F-keys, keypad, Pause...), key releases and repeats, the lock LEDs, and
   keyboard layouts (US, UK, German, French, Spanish, with dead keys: ^ then
@@ -626,6 +630,7 @@ Read the files in the order the computer runs them:
 | 166 | `src/abi/signal.h`, `src/proc/signal.h`, `signal.c`, `user/lib/signal.c`, `user/programs/signaltest.c` | **Signals:** running a program's function in the middle of its own code - the saved registers and FPU state on its stack, the return through the kernel that puts them back, making an interrupted system call again; a polite stop that becomes a kill |
 | 167 | `user/lib/stdio.c` (THREADS) | **A lock a signal handler can't deadlock on:** a futex lock owned by a thread, recursive through a counter raised before taking it; what "async-signal-safe" means |
 | 168 | `src/abi/memory.h`, `src/mm/fault.c`, `src/mm/user_memory.c`, `src/mm/page_cache.c`, `src/proc/process_memory.c`, `src/sync/futex.c` (keys), `src/proc/memory_test.c` | **Memory on demand:** a mapping that only reserves, a page given at the first touch; promising RAM when mapping so a program is told "no" while it still can be; a fault the kernel takes under a spinlock refused, not slept in; one page cache per file shared by every mapping and by `read`; copy-on-write; writing back through the file system's own write path; futexes keyed by the shared object, not the address |
+| 169 | `src/drivers/audio/mixer.h`, `mixer.c`, `audio.c`, `src/abi/audio.h` (STREAMS) | **A sound mixer:** a ring per stream with one writer and one reader, resampling with an integer phase so 44.1 kHz never drifts, volume curves and glides, a saturating sum; staying a few ms ahead of the hardware, underruns that play silence, a clock from the device's position, a null output when there is no card |
 
 ## Run it in VMware Workstation (Windows)
 

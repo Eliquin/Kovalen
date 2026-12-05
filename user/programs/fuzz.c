@@ -44,6 +44,11 @@
  * which can't be changed): a random unmap or protect of the heap or the
  * stack would crash the run, not test the kernel. Its maps never replace
  * anything outside the scratch area, and are unmapped again at once.
+ * Sound (shape_audio) is never loud and never touches the person's
+ * volume: the master volume and mute are only read; the fuzzer's own
+ * program volume is set to 0 at the start and only ever set to 0 again;
+ * streams open and are set at volume 0; writes and drains never wait;
+ * AUDIO_PLAY gets real samples only while the program volume is 0.
  *
  * Run it as an ordinary user: then it can damage nothing but its own
  * files in /tmp (fz*), which it deletes at the end. Exit code 0 = it got
@@ -252,6 +257,52 @@ static void shape_socket(uint64_t *a)
     }
 }
 
+/* Sound: see the top. `quiet`: this program's volume is 0. */
+static bool quiet;
+
+static void shape_audio(uint64_t *a)
+{
+    static struct audio_stream_config config;
+    if (below(2) == 0)
+        a[0] = below(AUDIO_OP_COUNT + 1);           /* mostly real operations */
+    switch (a[0]) {
+    case AUDIO_SET_VOLUME: case AUDIO_SET_MUTE:
+        a[0] = AUDIO_INFO;
+        break;
+    case AUDIO_PLAY:
+        if (!quiet)
+            a[2] = 0;
+        break;
+    case AUDIO_STREAM_OPEN:
+        if (quiet && below(4) == 0)
+            break;                                  /* random: refused, or silent */
+        config.format = (uint32_t)(below(4) ? 1 + below(2) : argument());
+        config.channels = (uint32_t)(below(4) ? 1 + below(2) : argument());
+        config.rate = (uint32_t)(below(4) ? 8000 + below(40001) : argument());
+        config.buffer_ms = (uint32_t)(below(2) ? 0 : below(2100));
+        config.volume = 0;
+        config.flags = (uint32_t)below(8);
+        config.reserved[0] = below(16) == 0 ? 1 : 0;
+        a[1] = (uint64_t)&config;
+        break;
+    case AUDIO_STREAM_WRITE:
+        a[4] &= ~(uint64_t)AUDIO_WRITE_WAIT;
+        break;
+    case AUDIO_STREAM_DRAIN:
+        a[2] = below(2);                            /* 0 or 1 ms */
+        break;
+    case AUDIO_STREAM_VOLUME:
+        a[2] = 0;
+        break;
+    case AUDIO_PROGRAM_VOLUME:
+        a[1] = below(2) ? (uint64_t)getpid() : (1ull << 40) + below(1000);
+        a[2] = 0;
+        break;
+    default:
+        break;
+    }
+}
+
 /* Delete `path` and, if it is a folder, everything in it. */
 static void remove_tree(const char *path, int depth)
 {
@@ -290,6 +341,11 @@ int main(int argc, char **argv)
     int scratch_error;
     scratch = memory_map_ex(NULL, SCRATCH_PAGES * 4096, MEMORY_READ | MEMORY_WRITE,
                             MEMORY_PRIVATE | MEMORY_ANONYMOUS, -1, 0, &scratch_error);
+    /* A silent stream makes this program known to the mixer; then its
+     * volume can be set to 0 for the whole run (see shape_audio). */
+    struct audio_stream_config silent = { AUDIO_FORMAT_S16, 2, 48000, 0, 0, 0, { 0, 0 } };
+    int silent_stream = audio_stream_open(&silent);
+    quiet = silent_stream >= 0 && audio_program_volume(getpid(), 0, false) == 0;
 
     for (uint64_t i = 0; i < calls; i++) {
         if (below(8) == 0)
@@ -377,6 +433,7 @@ int main(int argc, char **argv)
             }
             break;
         case SYS_MEMORY:         shape_memory(a); break;
+        case SYS_AUDIO:          shape_audio(a); break;
         case SYS_MEMORY_UNMAP:                       /* the old call: same rule */
             a[0] = below(2) && scratch ? (uint64_t)scratch + below(SCRATCH_PAGES) * 4096
                                        : bad_address();

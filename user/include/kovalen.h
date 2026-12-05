@@ -541,6 +541,43 @@ size_t audio_make_chime(int16_t *out, size_t max_frames);
  * fades at both ends (no click). Returns the frames written. */
 size_t audio_make_tone(int16_t *out, size_t frames, unsigned frequency, unsigned amplitude);
 
+/* Streams (abi/audio.h, STREAMS): mixed with every other program's, any
+ * rate 8000-48000, 16-bit or float, mono or stereo, a volume of their
+ * own and a playback clock. They work without a sound device too (into
+ * nothing, the clock still runs). Close one with handle_close(). */
+/* A handle, or -EINVAL (configuration), -EMFILE, -ENFILE, -ENOMEM. */
+static inline int audio_stream_open(const struct audio_stream_config *config)
+{ return (int)syscall3(SYS_AUDIO, AUDIO_STREAM_OPEN, config, 0); }
+/* The usual one: 16-bit, `channels` 1 or 2, `rate`, the default buffer,
+ * volume 100. */
+int audio_stream_open_simple(unsigned channels, unsigned rate);
+/* Whole frames; returns the bytes taken (0: full). AUDIO_WRITE_WAIT in
+ * `flags`: wait until all are in. */
+static inline long audio_stream_write(int stream, const void *data, size_t bytes, unsigned flags)
+{ return syscall5(SYS_AUDIO, AUDIO_STREAM_WRITE, (uint64_t)stream, (uint64_t)(uintptr_t)data, bytes, flags); }
+static inline int audio_stream_pause(int stream, bool pause)
+{ return (int)syscall3(SYS_AUDIO, AUDIO_STREAM_PAUSE, stream, pause ? 1 : 0); }
+/* Fade out over `fade_ms` (0: just enough not to click), drop the rest:
+ * returns the bytes dropped. */
+static inline long audio_stream_flush(int stream, unsigned fade_ms)
+{ return syscall3(SYS_AUDIO, AUDIO_STREAM_FLUSH, stream, fade_ms); }
+/* Wait (at most timeout_ms) until all that was written has been heard:
+ * 0, -ETIMEDOUT, -EINTR. */
+static inline int audio_stream_drain(int stream, unsigned timeout_ms)
+{ return (int)syscall3(SYS_AUDIO, AUDIO_STREAM_DRAIN, stream, timeout_ms); }
+static inline int audio_stream_volume(int stream, unsigned volume, bool muted)
+{ return (int)syscall4(SYS_AUDIO, AUDIO_STREAM_VOLUME, stream, volume, muted ? 1 : 0); }
+/* The playback clock and the buffer's state. */
+static inline int audio_stream_status(int stream, struct audio_stream_status *out)
+{ return (int)syscall3(SYS_AUDIO, AUDIO_STREAM_STATUS, stream, out); }
+/* The programs that have sound streams: fills up to `max`, returns how
+ * many there are. */
+static inline long audio_programs(struct audio_program *out, size_t max)
+{ return syscall3(SYS_AUDIO, AUDIO_PROGRAMS, out, max); }
+/* One program's volume and mute (the master volume's rule: -EPERM). */
+static inline int audio_program_volume(int64_t pid, unsigned volume, bool muted)
+{ return (int)syscall4(SYS_AUDIO, AUDIO_PROGRAM_VOLUME, pid, volume, muted ? 1 : 0); }
+
 /* ---------------------------------------------------------------------------
  * Output and input (stdio.c)
  * ------------------------------------------------------------------------- */

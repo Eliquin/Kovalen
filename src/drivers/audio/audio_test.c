@@ -1,0 +1,311 @@
+/*
+ * audio_test.c - tests for the mixer as the system runs it (audio.c):
+ * streams through the real device (QEMU's intel-hda + hda-duplex in
+ * `make test`) and through the null output, the playback clock against
+ * the real clock, underruns, pause / flush / drain, several streams at
+ * once, and a program that ends in the middle of its sound giving back
+ * every byte. The exact sample arithmetic is checked in mixer_test.c.
+ *
+ * The streams here play at volume 0 (or quietly): the mixer works the
+ * same, nobody near the test machine hears it.
+ */
+#include "test/ktest.h"
+#include "drivers/audio/audio.h"
+#include "drivers/timer.h"
+#include "proc/object.h"
+#include "proc/process.h"
+#include "sched/thread.h"
+#include "mm/kheap.h"
+#include "mm/leakcheck.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+
+static struct kobject *open_stream(uint32_t format, uint32_t channels, uint32_t rate,
+                                   uint32_t buffer_ms, uint32_t volume)
+{
+    struct audio_stream_config c = {
+        .format = format, .channels = channels, .rate = rate,
+        .buffer_ms = buffer_ms, .volume = volume,
+    };
+    struct kobject *s = NULL;
+    return audio_stream_open(&c, &s) == 0 ? s : NULL;
+}
+
+static struct audio_stream_status status_of(struct kobject *s)
+{
+    struct audio_stream_status st;
+    audio_stream_status(s, &st);
+    return st;
+}
+
+/* Write what fits of `frames` frames of `data` (repeated as needed). */
+static void top_up(struct kobject *s, const void *data, size_t bytes)
+{
+    while (audio_stream_write(s, data, bytes, 0, false) == (int64_t)bytes)
+        ;
+}
+
+KTEST(audio_stream_configuration_is_checked)
+{
+    struct audio_stream_config good = {
+        .format = AUDIO_FORMAT_S16, .channels = 2, .rate = 44100, .volume = 0,
+    };
+    struct kobject *s;
+    struct audio_stream_config c;
+#define BAD(field, value) \
+    do { c = good; c.field = value; KCHECK_EQ(audio_stream_open(&c, &s), -EINVAL); } while (0)
+    BAD(format, 0);
+    BAD(format, 3);
+    BAD(channels, 0);
+    BAD(channels, 3);
+    BAD(rate, 7999);
+    BAD(rate, 48001);
+    BAD(buffer_ms, 9);
+    BAD(buffer_ms, 2001);
+    BAD(volume, 101);
+    BAD(flags, 4);
+    BAD(reserved[1], 1);
+#undef BAD
+    KCHECK_EQ(audio_stream_open(&good, &s), 0);
+    struct audio_stream_status st = status_of(s);
+    KCHECK_EQ(st.rate, 44100);
+    KCHECK_EQ(st.buffer_frames, 44100 * AUDIO_STREAM_BUFFER_MS_DEFAULT / 1000);
+    KCHECK(st.flags & AUDIO_STREAM_FLAG_DRAINED);
+    KCHECK_EQ(audio_stream_write(s, "abc", 3, 0, false), -EINVAL);   /* not a frame */
+    KCHECK_EQ(audio_stream_write(s, "abcd", 4, 2, false), -EINVAL);  /* unknown flag */
+    KCHECK_EQ(audio_stream_flush(s, AUDIO_FADE_MAX_MS + 1), -EINVAL);
+    KCHECK_EQ(audio_stream_set_volume(s, 101, false), -EINVAL);
+    kobject_put(s);
+    /* The biggest buffer is cut to AUDIO_STREAM_BUFFER_BYTES_MAX. */
+    c = good;
+    c.format = AUDIO_FORMAT_F32;
+    c.buffer_ms = AUDIO_STREAM_BUFFER_MS_MAX;
+    KCHECK_EQ(audio_stream_open(&c, &s), 0);
+    KCHECK_EQ(status_of(s).buffer_frames, AUDIO_STREAM_BUFFER_BYTES_MAX / 8);
+    kobject_put(s);
+}
+
+/* Play 44.1 kHz silence for ~2.5 s on the current output and measure the
+ * clock's rate against the monotonic clock. Returns it in frames per
+ * second (0: something failed), counting frames an underrun skipped as
+ * played (the clock rightly holds still there; the device did not). */
+static uint64_t measured_clock_rate(bool *no_device)
+{
+    enum { RATE = 44100, PIECE = 4410 };
+    struct kobject *s = open_stream(AUDIO_FORMAT_S16, 2, RATE, 1000, 0);
+    int16_t *silence = kzalloc(PIECE * 4);
+    uint64_t rate = 0;
+    if (s == NULL || silence == NULL)
+        goto done;
+    top_up(s, silence, PIECE * 4);
+    for (int i = 0; i < 8; i++) {                   /* let it settle */
+        thread_sleep_ms(50);
+        top_up(s, silence, PIECE * 4);
+    }
+    uint64_t skipped_a, skipped_b;
+    audio_device_underruns(&skipped_a);
+    struct audio_stream_status a = status_of(s);
+    for (int i = 0; i < 40; i++) {
+        thread_sleep_ms(50);
+        top_up(s, silence, PIECE * 4);
+    }
+    struct audio_stream_status b = status_of(s);
+    audio_device_underruns(&skipped_b);
+    *no_device = (b.flags & AUDIO_STREAM_FLAG_NO_DEVICE) != 0;
+    if (b.time_ns <= a.time_ns || b.played_frames <= a.played_frames || b.underruns != 0)
+        goto done;
+    uint64_t played = b.played_frames - a.played_frames + (skipped_b - skipped_a) * RATE / 48000;
+    rate = played * 1000000000ull / (b.time_ns - a.time_ns);
+done:
+    if (s != NULL)
+        kobject_put(s);
+    kfree(silence);
+    return rate;
+}
+
+KTEST(audio_stream_clock_runs_at_the_real_rate)
+{
+    /* The device (QEMU's HD Audio here), then the null output. Within
+     * 10 %: QEMU moves the DMA position in steps of a few ms, and a busy
+     * host makes both sides of the measurement late. */
+    bool no_device = false;
+    uint64_t rate = measured_clock_rate(&no_device);
+    KCHECK(rate > 44100 * 9 / 10 && rate < 44100 * 11 / 10);
+    if (rate == 0 || rate <= 44100 * 9 / 10 || rate >= 44100 * 11 / 10)
+        KCHECK_EQ(rate, 44100);                     /* (shows the number) */
+    KCHECK_EQ(no_device, audio_uses_null_output());
+
+    audio_force_null_output(true);
+    KCHECK(audio_uses_null_output());
+    rate = measured_clock_rate(&no_device);
+    audio_force_null_output(false);
+    KCHECK(no_device);
+    KCHECK(rate > 44100 * 9 / 10 && rate < 44100 * 11 / 10);
+    if (rate == 0 || rate <= 44100 * 9 / 10 || rate >= 44100 * 11 / 10)
+        KCHECK_EQ(rate, 44100);
+}
+
+KTEST(audio_streams_play_together_and_drain)
+{
+    enum { A_FRAMES = 48000 * 3 / 10, B_FRAMES = 22050 * 3 / 10 };
+    struct kobject *a = open_stream(AUDIO_FORMAT_S16, 2, 48000, 500, 0);
+    struct kobject *b = open_stream(AUDIO_FORMAT_S16, 1, 22050, 500, 0);
+    int16_t *sa = kzalloc(A_FRAMES * 4), *sb = kzalloc(B_FRAMES * 2);
+    KCHECK(a && b && sa && sb);
+    if (!a || !b || !sa || !sb)
+        goto done;
+    KCHECK_EQ(audio_stream_write(a, sa, A_FRAMES * 4, AUDIO_WRITE_WAIT, false), A_FRAMES * 4);
+    KCHECK_EQ(audio_stream_write(b, sb, B_FRAMES * 2, AUDIO_WRITE_WAIT, false), B_FRAMES * 2);
+    /* Both at the same time (the old driver played one after the other). */
+    bool together = false;
+    uint64_t deadline = timer_deadline_ms(1000);
+    while (!together && timer_ticks() < deadline) {
+        struct audio_stream_status x = status_of(a), y = status_of(b);
+        together = x.played_frames > 0 && y.played_frames > 0 &&
+                   x.played_frames < A_FRAMES && y.played_frames < B_FRAMES;
+        thread_sleep_ms(5);
+    }
+    KCHECK(together);
+    /* Both are draining from now on (b ends while we wait for a): running
+     * dry is their end, not an underrun. */
+    KCHECK_EQ(audio_stream_drain(b, 0), -ETIMEDOUT);
+    KCHECK_EQ(audio_stream_drain(a, 5000), 0);
+    KCHECK_EQ(audio_stream_drain(b, 5000), 0);
+    struct audio_stream_status x = status_of(a), y = status_of(b);
+    /* Every frame written was heard, exactly. */
+    KCHECK_EQ(x.played_frames, A_FRAMES);
+    KCHECK_EQ(y.played_frames, B_FRAMES);
+    KCHECK_EQ(x.written_frames, A_FRAMES);
+    KCHECK_EQ(x.queued_frames, 0);
+    KCHECK(x.flags & AUDIO_STREAM_FLAG_DRAINED);
+    KCHECK(!(x.flags & AUDIO_STREAM_FLAG_PLAYING));
+    KCHECK_EQ(x.underruns, 0);
+    KCHECK_EQ(y.underruns, 0);
+    KCHECK_EQ(audio_stream_drain(a, 0), 0);         /* (asking again) */
+done:
+    if (a) kobject_put(a);
+    if (b) kobject_put(b);
+    kfree(sa);
+    kfree(sb);
+}
+
+KTEST(audio_stream_pause_flush_and_drain)
+{
+    struct kobject *s = open_stream(AUDIO_FORMAT_S16, 2, 48000, 1000, 0);
+    int16_t *data = kzalloc(38400 * 4);
+    KCHECK(s && data);
+    if (!s || !data)
+        goto done;
+    KCHECK_EQ(audio_stream_write(s, data, 38400 * 4, 0, false), 38400 * 4);  /* 0.8 s */
+    KCHECK(!(s->ops->poll(s, RIGHT_WRITE) & HANDLE_WRITABLE));    /* 80 % full */
+    thread_sleep_ms(100);
+    KCHECK_EQ(audio_stream_pause(s, true), 0);
+    thread_sleep_ms(120);                           /* the fade and the lead play out */
+    struct audio_stream_status p1 = status_of(s);
+    KCHECK(p1.flags & AUDIO_STREAM_FLAG_PAUSED);
+    KCHECK(!(p1.flags & AUDIO_STREAM_FLAG_PLAYING));
+    thread_sleep_ms(150);
+    struct audio_stream_status p2 = status_of(s);
+    KCHECK_EQ(p2.played_frames, p1.played_frames);  /* the clock stands still */
+    KCHECK(p2.played_frames > 0);
+    KCHECK_EQ(audio_stream_drain(s, 0), -ETIMEDOUT);
+    KCHECK_EQ(audio_stream_pause(s, false), 0);
+    thread_sleep_ms(100);
+    struct audio_stream_status p3 = status_of(s);
+    KCHECK(p3.played_frames > p2.played_frames);
+    KCHECK(p3.flags & AUDIO_STREAM_FLAG_PLAYING);
+    /* Flush: most of it comes back; what stays is the fade and what the
+     * device already has. */
+    int64_t dropped = audio_stream_flush(s, 5);
+    KCHECK(dropped > 0 && dropped % 4 == 0);
+    struct audio_stream_status f = status_of(s);
+    KCHECK(f.queued_frames <= (AUDIO_LEAD_MAX_MS + 40) * 48);
+    KCHECK_EQ(f.dropped_frames, (uint64_t)dropped / 4);
+    KCHECK(s->ops->poll(s, RIGHT_WRITE) & HANDLE_WRITABLE);
+    KCHECK_EQ(audio_stream_drain(s, 3000), 0);
+    f = status_of(s);
+    KCHECK(f.flags & AUDIO_STREAM_FLAG_DRAINED);
+    KCHECK_EQ(f.queued_frames, 0);
+    /* written = heard + thrown away, to the frame. */
+    KCHECK_EQ(f.played_frames + f.dropped_frames, f.written_frames);
+    /* A short wait that ends before the sound does. */
+    KCHECK_EQ(audio_stream_write(s, data, 14400 * 4, 0, false), 14400 * 4);
+    KCHECK_EQ(audio_stream_drain(s, 20), -ETIMEDOUT);
+    KCHECK_EQ(audio_stream_drain(s, 3000), 0);
+done:
+    if (s) kobject_put(s);
+    kfree(data);
+}
+
+KTEST(audio_device_underrun_is_silence_and_counted)
+{
+    struct kobject *s = open_stream(AUDIO_FORMAT_S16, 1, 48000, 1000, 100);
+    int16_t *tone = kmalloc(38400 * 2);
+    KCHECK(s && tone);
+    if (!s || !tone)
+        goto done;
+    for (int i = 0; i < 38400; i++)
+        tone[i] = (i / 48) % 2 ? 200 : -200;        /* 500 Hz, very quiet */
+    KCHECK_EQ(audio_stream_write(s, tone, 38400 * 2, 0, false), 38400 * 2);
+    thread_sleep_ms(100);
+    KCHECK(audio_buffer_is_clean());
+    uint64_t before = audio_device_underruns(NULL);
+    audio_hold_mixer_ms(AUDIO_LEAD_MAX_MS * 3);     /* late, on purpose */
+    thread_sleep_ms(30);
+    KCHECK(audio_device_underruns(NULL) > before);
+    /* What the device played meanwhile, and will play if late again, is
+     * silence - never the sound of a lap ago. */
+    KCHECK(audio_buffer_is_clean());
+    struct audio_stream_status st = status_of(s);
+    KCHECK(st.flags & AUDIO_STREAM_FLAG_PLAYING);
+    KCHECK_EQ(st.underruns, 0);                     /* the stream lost nothing */
+    audio_stream_flush(s, 0);
+done:
+    if (s) kobject_put(s);
+    kfree(tone);
+}
+
+static int run(const char *program, const char *const *argv, size_t argc)
+{
+    struct process *p;
+    int err = process_spawn(program, argv, argc, NULL, &p);
+    if (err < 0)
+        return err;
+    int code;
+    process_wait(p, &code, false, timer_deadline_ms(30000));
+    process_release(p);
+    return code;
+}
+
+/* Wait until only `streams` streams and `programs` programs are left. */
+static bool settled(unsigned streams, size_t programs)
+{
+    uint64_t deadline = timer_deadline_ms(5000);
+    while (timer_ticks() < deadline) {
+        if (audio_stream_count() == streams && audio_list_programs(NULL, 0) == programs)
+            return true;
+        thread_sleep_ms(10);
+    }
+    return false;
+}
+
+KTEST(audio_program_ending_mid_stream_frees_everything)
+{
+    const char *argv[] = { "audiotest", "exit-playing" };
+    unsigned streams = audio_stream_count();
+    size_t programs = audio_list_programs(NULL, 0);
+    struct mem_snapshot idle, before, after;
+    mem_snapshot_now(&idle);
+    KCHECK_EQ(run("audiotest", argv, 2), 0);        /* warm-up */
+    KCHECK(settled(streams, programs));
+    KCHECK(mem_settle(idle.threads, 10000, &before));
+    for (int round = 0; round < 2; round++) {
+        KCHECK_EQ(run("audiotest", argv, 2), 0);
+        KCHECK(settled(streams, programs));
+    }
+    KCHECK(mem_settle_like(&before, 10000, &after));
+    KCHECK_EQ(after.threads, before.threads);
+    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+    KCHECK_EQ(after.empty_kernel_tables, 0);
+}

@@ -156,7 +156,7 @@ never reused, even if its call is removed.
 | Number | Name | Status |
 |---|---|---|
 | 0-60 | the original calls (see `src/abi/syscall.h`) | in use |
-| 61 | `SYS_AUDIO` | in use |
+| 61 | `SYS_AUDIO` | in use (v0.3 mixer, K8: operations 6-14 - sound streams, the program list and per-program volume; `src/abi/audio.h`) |
 | 62 | `SYS_NET` | in use (Wi-Fi: operations 32-40) |
 | 63 | `SYS_VOLUME` | in use |
 | 64 | `SYS_DISK` | in use |
@@ -175,7 +175,7 @@ never reused, even if its call is removed.
 | 77 | `SYS_CLOCK` - nanosecond clocks, CPU-time clocks, precise sleep (v0.3 Foundation, K80; `src/abi/clock.h`, `src/sched/clock.c`) | in use |
 | 78 | `SYS_MEMORY` - map (anonymous or a file, private or shared, hint or fixed), partial unmap, protection changes, sync and advice: what mmap, munmap, mprotect, msync and madvise are built on (operations in `src/abi/memory.h`; v0.3 Foundation, K5) | in use |
 | 79 | held for the second foundation wave's frame pacing and window list, if it needs a call of its own | reserved |
-| 80 | held for the second foundation wave's sound mixer, if it needs a call of its own | reserved |
+| 80 | was held for the second foundation wave's sound mixer, not needed (the mixer is operations 6-14 of `SYS_AUDIO`): released, never used | free |
 | 81 | `SYS_HWINFO` - read-only hardware inventory and sensors for the System Monitor: processor temperatures, clocks, voltage, power, throttling; SMBIOS; PCI and USB devices; disk health (owner's request, December 2026) | reserved |
 | 82+ | free - reserve here first | |
 
@@ -183,7 +183,7 @@ v0.2 also reserves: `SYS_NET` operations 48-63 for the firewall (S6).
 Kernel object type 8 is threads (K1, in use: `KOBJECT_THREAD`). (Type 9 was reserved for the
 security service, S4: not needed - the service is a process the kernel
 marks as protected. Released, never used; v0.3 took it for pipe ends,
-`KOBJECT_PIPE`, K2.) `SYS_LOGIN` gained
+`KOBJECT_PIPE`, K2.) Type 10 is a sound stream (`KOBJECT_AUDIO_STREAM`, v0.3, K8). `SYS_LOGIN` gained
 `LOGIN_CHANGE` (4) and `LOGIN_WAIT` (5) for S10.
 
 Every new system call comes with, in the same change: permission checks,
@@ -356,7 +356,7 @@ confirming.
 | K5 | ~~No demand paging, copy-on-write or page cache~~ **Done in v0.3 Foundation:** every program region only reserves addresses; a zeroed page is given at first touch (`mm/fault.c`). Memory that may need RAM later is promised when mapped and a map is refused (-ENOMEM) if all promises could not be kept (`mm/user_memory.c`); if RAM is gone at a first touch anyway, only that program is ended (`EXIT_OUT_OF_MEMORY`, a log line). A fault the kernel takes with a spinlock held, interrupts off or preemption off is refused and the copy fails with -EFAULT (futex.c reads under its lock with `copy_from_user_atomic` and retries). `SYS_MEMORY` (78) maps files read-only, private (copy-on-write) or shared-writable through one bounded page cache per file (`mm/page_cache.c`) that `read`/`write` share while it exists; shared pages are written back through the file system's ordinary write path on sync, unmap, close and `vfs_sync_all`; clean pages are evicted under pressure. Partial unmap, protection changes, `DONT_NEED`. KTESTs in `src/proc/memory_test.c`, `maptest`. What is left: K90-K94 | README "never got" | done (v0.3) |
 | K6 | ~~The kernel half never frees page tables~~ Confirmed, **fixed in v0.2:** empty level-1 tables of the kernel area are freed (the upper levels stay: every address space shares them); a KTEST ends many processes and threads and checks every page and heap object comes back | Terminal | done (v0.2) |
 | K7 | ~~A program can start only about 64 children~~ Confirmed (`PROCESS_MAX_CHILDREN` 64), **raised in v0.2** to all but 16 of the 256 processes the system allows (the total is bounded by `PROCESS_LIST_MAX`, so a task manager always gets the whole list) | Task Manager | done (v0.2) |
-| K8 | Sound from several programs is not mixed | Sound, Music | v0.3 |
+| K8 | ~~Sound from several programs is not mixed~~ **Done in v0.3:** a mixer in the kernel (`src/drivers/audio/mixer.c`, driven by `audio.c`). Programs open sound streams (handles, kernel object type 10; `SYS_AUDIO` operations 6-14): S16 or F32, mono or stereo, 8000-48000 Hz, a bounded ring of 10-2000 ms, volume 0-100 and mute, pause/resume, drain, flush with a fade, non-blocking writes (or `AUDIO_WRITE_WAIT`), `SYS_HANDLE_WAIT` reports writable; closing or ending fades out over 5 ms. Mixing is at 48 kHz: exact integer resampling with no drift (linear interpolation), per-stream x per-program x master gain on the volume-squared curve with a 5 ms glide, saturating sum. The mixer stays 15 ms ahead of the device (up to 60 ms after an underrun); underruns are counted and play silence, the played part of the device's buffer is silenced at once (never old sound). A per-stream clock (frames played, the time they were heard, latency) from the device's position (LPIB); a null output on the timer when there is no device. `AUDIO_PLAY`/`STOP`/`FADE_OUT`/`INFO` go through a default stream per program; Music plays through a stream of its own; the desktop's sound popup has a slider and mute per program. The refill trigger is `audio_refill_now()` (for an interrupt). KTESTs in `mixer_test.c` and `audio_test.c` (exact mixing at two rates, saturation, 60 s at 44.1 kHz without drift, the clock at the real rate on the device and the null output, underrun silence, a program ending mid-stream frees everything); `audiotest`, `syscalltest`, `fuzz` (silent streams only) | Sound, Music | done (v0.3) |
 | K9 | The window protocol has no window list or "activate window" | Task Manager | v0.3 |
 | K10 | ~~`memcpy` is a bare `rep movsb`~~ Confirmed (kernel too), **fixed in v0.2:** 16-byte SSE moves in programs, `rep movsq` in the kernel, overlapping word moves for short sizes; a host test checks both against byte loops | Terminal | done (v0.2) |
 | K11 | ~~The fuzz test's free-page check fails now and then~~ Root cause, **fixed in v0.2:** clean-up after a run is asynchronous (a fixed sleep raced it), the heap caches one empty slab per size, and kernel page tables were never freed (K6). `mm/leakcheck` waits for the threads to be gone, trims the caches and compares exactly | Terminal, several runs | done (v0.2) |
@@ -428,6 +428,11 @@ confirming.
 | K101 | The stride shares 1:4:16:32 are exact among threads on one CPU; across CPUs the balancer evens weighted load, so shares are approximate (KTEST tolerance: high/normal 1.4-2.8, normal/low 2.5-6.5, low/idle 2-8). No CPU affinity yet | K4 (v0.3) | acceptable |
 | K102 | Precise wake-ups use the local APIC timer in TSC-deadline mode where CPUID shows it (invariant TSC or a hypervisor), else one-shot; each mode is tested at start (it must fire within 50 ms) and a mode that loses events falls back to one-shot, then to the 1 ms tick (boot options `timer=nodeadline`, `timer=periodic`). QEMU (TCG) shows one-shot only. Legion check pending: expect "Wake-ups at their deadline on processor N (TSC deadline events)" for N = 0..11 and no "did not fire" warning | K80 work | Legion confirmation pending |
 | K103 | Every CPU keeps its 1 ms tick, idle ones too (preemption, CPU time sums, balancing and a safety net for lost events): no tickless idle, so an idle laptop wakes 12 000 times a second | K80 work | with power management |
+| K115 | The mixer resamples by linear interpolation: exact in time (no drift) but with some aliasing and treble loss for 8-22 kHz sources; a short polyphase filter would sound cleaner | K8 work | acceptable; with a better resampler |
+| K116 | Per-program volume is in the desktop's sound popup only, not on the Settings sound page; and a program's volume is forgotten when it ends (not remembered by program name) | K8 work | with remembering the volume (v0.4) |
+| K117 | The stream clock reads the HD Audio position register (LPIB), which some controllers update in FIFO-sized steps; the DMA position buffer would be finer. Legion check pending: Music's time display and `audiotest` clock checks on the real codec | K8 work | Legion confirmation pending |
+| K118 | The mixer wakes on a 5 ms precise timer; the controller's buffer-complete interrupt (by MSI) is not wired to `audio_refill_now()` yet, so a heavily loaded system relies on the 15-60 ms lead | K8 work | with the MSI work (K60) |
+| K119 | At most 32 programs with sound and 32 streams at once (8 per program); all mixing is in the kernel at 48 kHz stereo 16-bit (no 24-bit output, no surround) | K8 work | acceptable |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than
