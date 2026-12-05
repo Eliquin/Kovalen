@@ -39,6 +39,7 @@
  */
 #include "drivers/net/iwl/iwl.h"
 #include "drivers/net/netdev.h"
+#include "drivers/pci.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
 #include "mm/pmm.h"
@@ -938,14 +939,42 @@ int iwl_trans_start_fw(struct iwl *d, char *why, size_t why_size)
 
 /* ------------------------------------------------------- stop / errors -- */
 
+/* The card could not confirm that its DMA stopped. Take away its right
+ * to reach memory at all (PCI bus mastering), and keep its pages: memory
+ * the card might still write into never goes back to the system. A
+ * start switches bus mastering on again (iwl_start_device). */
+static void abandon_dma(struct iwl *d)
+{
+    pci_write16(d->pci, 0x04, (uint16_t)(pci_read16(d->pci, 0x04) & ~0x0004));
+    wifi_log(KLOG_WARN, "iwl: the card did not confirm its DMA stopped: bus mastering off, "
+             "its %zu pages kept, never reused", d->dma_pages);
+    memset(d->dma_records, 0, sizeof d->dma_records);
+    memset(&d->ctxt_info, 0, sizeof d->ctxt_info);
+    memset(d->fw_sections, 0, sizeof d->fw_sections);
+    d->fw_section_count = 0;
+    memset(&d->rx_free, 0, sizeof d->rx_free);
+    memset(&d->rx_used, 0, sizeof d->rx_used);
+    memset(&d->rx_status, 0, sizeof d->rx_status);
+    memset(&d->rx_buffers, 0, sizeof d->rx_buffers);
+    memset(&d->cmdq, 0, sizeof d->cmdq);
+    memset(&d->mgmtq, 0, sizeof d->mgmtq);
+    memset(&d->dataq, 0, sizeof d->dataq);
+    d->dma_pages = 0;
+    d->rx_read = d->rx_write = 0;
+    d->dead = false;
+}
+
 void iwl_trans_stop(struct iwl *d)
 {
     d->alive = false;
     iwl_write32(d, CSR_INT_MASK, 0);
+    bool quiet = false;
     if (!card_gone(d)) {
         /* Stop the card's DMA before any of its memory is freed. */
         iwl_set_bits(d, CSR_RESET, CSR_RESET_STOP_MASTER);
-        if (!iwl_poll(d, CSR_RESET, CSR_RESET_MASTER_DISABLED, CSR_RESET_MASTER_DISABLED, 2000))
+        quiet = iwl_poll(d, CSR_RESET, CSR_RESET_MASTER_DISABLED, CSR_RESET_MASTER_DISABLED,
+                         2000);
+        if (!quiet)
             wifi_trace("iwl: DMA did not report stopped (RESET %08x)", iwl_read32(d, CSR_RESET));
         iwl_set_bits(d, CSR_RESET, CSR_RESET_SW_RESET);
         thread_sleep_ms(6);
@@ -953,6 +982,10 @@ void iwl_trans_stop(struct iwl *d)
         iwl_write32(d, CSR_CTXT_INFO_BA, 0);
         iwl_write32(d, CSR_CTXT_INFO_BA + 4, 0);
         iwl_write32(d, CSR_INT, 0xFFFFFFFFu);
+    }
+    if (!quiet && d->pci != NULL && d->dma_pages > 0) {
+        abandon_dma(d);
+        return;
     }
     iwl_trans_free(d);
 }

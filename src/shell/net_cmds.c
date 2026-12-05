@@ -1,7 +1,7 @@
 /*
  * net_cmds.c - the network commands at the shell: `ifconfig` (also
  * `net`), `ping`, `nslookup` (also `host`), `nc` (also `netcat`), `fetch`
- * (also `wget`), `netstat` and `httpd`. Each is a program in
+ * (also `wget`), `netstat`, `httpd` and `wifi`. Each is a program in
  * user/programs/ that uses the SYS_NET and SYS_SOCKET system calls, as
  * any program could; these commands only save typing `run`.
  */
@@ -53,4 +53,9 @@ void cmd_netstat(const char *args)
 void cmd_httpd(const char *args)
 {
     run_program("httpd", args);
+}
+
+void cmd_wifi(const char *args)
+{
+    run_program("wifi", args);
 }

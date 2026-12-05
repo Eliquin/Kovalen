@@ -67,6 +67,8 @@ int iwl_start_device(struct iwl *d)
     d->alive = false;
     d->scanning = false;
 
+    if (d->pci != NULL)                 /* back on if a stop took it away */
+        pci_write16(d->pci, 0x04, (uint16_t)(pci_read16(d->pci, 0x04) | 0x0004));
     wifi_hw_status(&d->hw, false, false, "Waking the Wi-Fi card");
     int err = iwl_trans_wake(d, why, sizeof why);
     if (err < 0) {
