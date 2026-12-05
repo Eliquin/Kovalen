@@ -135,6 +135,10 @@ stick you can erase, and about 20 minutes.
 
 ### 1. BitLocker: save the recovery key first
 
+> **The owner's Legion (checked December 2026):** Windows 10 Home 22H2,
+> no BitLocker, no Device encryption, no padlock on C:. Nothing to save:
+> this step can be skipped there.
+
 Changing the Secure Boot setting can make Windows ask for its **BitLocker
 recovery key** at the next start. That is a 48-digit number, and without
 it Windows' files can't be read. So, first:
