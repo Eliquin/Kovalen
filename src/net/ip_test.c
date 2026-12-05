@@ -76,6 +76,15 @@ static uint8_t *feed(uint16_t id, const uint8_t *data, size_t offset, size_t siz
     return whole;
 }
 
+/* The time a piece arrives: the real uptime. The network thread runs
+ * ip_reassembly_expire(real uptime) on another CPU whenever it likes, so
+ * a piece stamped "0" looks minutes old to it and its half-built
+ * datagram can vanish between two pieces of a test (K85). */
+static uint64_t now_ms(void)
+{
+    return timer_uptime_ms();
+}
+
 static uint8_t data[4000];
 
 static void fill(void)
@@ -112,9 +121,9 @@ KTEST(ip_reassembles_fragments_in_any_order)
     ip_reassembly_flush();
     size_t length;
     /* In order: 3 pieces. */
-    KCHECK(feed(1, data, 0, 1480, true, 0, &length) == NULL);
-    KCHECK(feed(1, data, 1480, 1480, true, 0, &length) == NULL);
-    uint8_t *whole = feed(1, data, 2960, 1000, false, 0, &length);
+    KCHECK(feed(1, data, 0, 1480, true, now_ms(), &length) == NULL);
+    KCHECK(feed(1, data, 1480, 1480, true, now_ms(), &length) == NULL);
+    uint8_t *whole = feed(1, data, 2960, 1000, false, now_ms(), &length);
     KCHECK(whole != NULL);
     KCHECK_EQ(length, IP_HEADER + 3960);
     KCHECK_EQ(be16(whole + 6), 0);              /* no fragment fields left */
@@ -123,20 +132,20 @@ KTEST(ip_reassembles_fragments_in_any_order)
     kfree(whole);
     KCHECK_EQ(ip_reassembly_pending(), 0);
     /* Backwards, with an identical repeat in the middle (harmless). */
-    KCHECK(feed(2, data, 2960, 1000, false, 0, &length) == NULL);
-    KCHECK(feed(2, data, 1480, 1480, true, 0, &length) == NULL);
-    KCHECK(feed(2, data, 1480, 1480, true, 0, &length) == NULL);
-    whole = feed(2, data, 0, 1480, true, 0, &length);
+    KCHECK(feed(2, data, 2960, 1000, false, now_ms(), &length) == NULL);
+    KCHECK(feed(2, data, 1480, 1480, true, now_ms(), &length) == NULL);
+    KCHECK(feed(2, data, 1480, 1480, true, now_ms(), &length) == NULL);
+    whole = feed(2, data, 0, 1480, true, now_ms(), &length);
     KCHECK(whole != NULL);
     KCHECK_EQ(memcmp(whole + IP_HEADER, data, 3960), 0);
     kfree(whole);
     /* Two datagrams interleaved, told apart by their ID. */
-    KCHECK(feed(3, data, 0, 8, true, 0, &length) == NULL);
-    KCHECK(feed(4, data, 8, 8, false, 0, &length) == NULL);
-    whole = feed(4, data, 0, 8, true, 0, &length);
+    KCHECK(feed(3, data, 0, 8, true, now_ms(), &length) == NULL);
+    KCHECK(feed(4, data, 8, 8, false, now_ms(), &length) == NULL);
+    whole = feed(4, data, 0, 8, true, now_ms(), &length);
     KCHECK(whole != NULL);
     kfree(whole);
-    whole = feed(3, data, 8, 16, false, 0, &length);
+    whole = feed(3, data, 8, 16, false, now_ms(), &length);
     KCHECK(whole != NULL);
     KCHECK_EQ(length, IP_HEADER + 24);
     kfree(whole);
@@ -155,23 +164,23 @@ KTEST(ip_reassembly_refuses_overlaps_and_impossible_pieces)
     static uint8_t other[4000];
     memcpy(other, data, sizeof other);
     other[100] ^= 1;
-    KCHECK(feed(10, data, 0, 800, true, 0, &length) == NULL);
-    KCHECK(feed(10, other, 0, 800, true, 0, &length) == NULL);
+    KCHECK(feed(10, data, 0, 800, true, now_ms(), &length) == NULL);
+    KCHECK(feed(10, other, 0, 800, true, now_ms(), &length) == NULL);
     KCHECK_EQ(ip_reassembly_pending(), 0);
     /* A partial overlap. */
-    KCHECK(feed(11, data, 0, 800, true, 0, &length) == NULL);
-    KCHECK(feed(11, data, 400, 800, false, 0, &length) == NULL);
+    KCHECK(feed(11, data, 0, 800, true, now_ms(), &length) == NULL);
+    KCHECK(feed(11, data, 400, 800, false, now_ms(), &length) == NULL);
     KCHECK_EQ(ip_reassembly_pending(), 0);
     /* Two different ends. */
-    KCHECK(feed(12, data, 800, 100, false, 0, &length) == NULL);
-    KCHECK(feed(12, data, 800, 200, false, 0, &length) == NULL);
+    KCHECK(feed(12, data, 800, 100, false, now_ms(), &length) == NULL);
+    KCHECK(feed(12, data, 800, 200, false, now_ms(), &length) == NULL);
     KCHECK_EQ(ip_reassembly_pending(), 0);
     /* Data after the end. */
-    KCHECK(feed(13, data, 1600, 800, true, 0, &length) == NULL);
-    KCHECK(feed(13, data, 0, 800, false, 0, &length) == NULL);
+    KCHECK(feed(13, data, 1600, 800, true, now_ms(), &length) == NULL);
+    KCHECK(feed(13, data, 0, 800, false, now_ms(), &length) == NULL);
     KCHECK_EQ(ip_reassembly_pending(), 0);
     /* A middle piece that isn't whole 8-byte blocks: ignored. */
-    KCHECK(feed(14, data, 0, 801, true, 0, &length) == NULL);
+    KCHECK(feed(14, data, 0, 801, true, now_ms(), &length) == NULL);
     KCHECK_EQ(ip_reassembly_pending(), 0);
     /* Reaching past 65535 bytes (the "ping of death"): ignored. */
     size_t plength;
@@ -179,12 +188,12 @@ KTEST(ip_reassembly_refuses_overlaps_and_impossible_pieces)
     put_be16(p + 6, (uint16_t)(65000 / 8));
     put_be16(p + 10, 0);
     put_be16(p + 10, net_checksum(p, IP_HEADER));
-    KCHECK(ip_reassemble(p, plength, 0, &length) == NULL);
+    KCHECK(ip_reassemble(p, plength, now_ms(), &length) == NULL);
     kfree(p);
     KCHECK_EQ(ip_reassembly_pending(), 0);
     /* A total length bigger than what arrived. */
     p = fragment(16, data, 0, 600, true, &plength);
-    KCHECK(ip_reassemble(p, plength - 1, 0, &length) == NULL);
+    KCHECK(ip_reassemble(p, plength - 1, now_ms(), &length) == NULL);
     kfree(p);
     ip_get_stats(&after);
     KCHECK(after.reassembly_failed >= before.reassembly_failed + 4);
