@@ -201,6 +201,7 @@ static inline void cpuid(uint32_t leaf, uint32_t *eax, uint32_t *ebx,
 #define MSR_STAR   0xC0000081   /* segment selectors for syscall           */
 #define MSR_LSTAR  0xC0000082   /* address of the syscall entry point      */
 #define MSR_FMASK  0xC0000084   /* RFLAGS bits cleared on syscall          */
+#define MSR_FS_BASE 0xC0000100  /* FS base: a program thread's TLS pointer */
 
 static inline uint64_t rdmsr(uint32_t msr)
 {

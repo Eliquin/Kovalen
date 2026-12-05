@@ -86,4 +86,9 @@ struct kheap_stats {
 };
 void kheap_get_stats(struct kheap_stats *stats);
 
+/* Release the empty slabs the size classes keep cached for reuse (one per
+ * class at most); returns how many pages went back. For leak tests that
+ * compare free pages exactly (kheap.c explains why). */
+size_t kheap_trim(void);
+
 #endif

@@ -585,6 +585,11 @@ Read the files in the order the computer runs them:
 | 146 | `src/drivers/iommu/dmar.h`, `dmar.c` | **Finding the IOMMU:** the ACPI DMAR table read without trusting a length, device scopes walked through PCI bridges, the firmware's reserved regions (RMRR) |
 | 147 | `src/drivers/iommu/iommu_pt.h`, `iommu_pt.c` | **A device's page tables:** the same idea as the CPU's, read by the IOMMU; read/write bits, large pages, all-or-nothing mapping, flushing the CPU cache when the IOMMU can't see it |
 | 148 | `src/drivers/iommu/iommu.h`, `iommu.c`, `iommu_test.c` | **DMA isolation (Intel VT-d):** root and context tables, one domain per device, pass-through while firmware's devices are taken over, invalidation with time limits, reading faults; a test where a device tries to write outside its memory and is stopped |
+| 149 | `src/abi/thread.h`, `src/proc/process.c` (threads, the exit group), `src/proc/syscall_thread.c` | **Threads in a program:** one address space, many stacks; why ending a program needs every thread to leave first; checking every address before it goes into rip, rsp or FS base |
+| 150 | `src/sync/futex.c`, `user/lib/thread.c` | **Futexes and the locks on them:** why the value check and going to sleep must be one step; a mutex that costs no system call when free; thread-local storage (variant II, the TCB at FS:0) |
+| 151 | `src/sched/sched.c` (run queues), `src/proc/thread_test.c` | **Priorities without starvation:** stride scheduling across four levels; measuring the shares in a test |
+| 152 | `src/mm/leakcheck.c`, `src/mm/vmm.c` (`unlink_empty_tables`) | **Proving nothing leaks:** waiting for asynchronous clean-up, caches that look like leaks, freeing kernel page tables safely |
+| 153 | `src/lib/string.c`, `tests/host/string_test.c` | **A fast memcpy:** why `rep movsb` is slow under emulation, overlapping moves for short sizes, memmove in both directions, testing against a reference on the build machine |
 
 ## Run it in VMware Workstation (Windows)
 

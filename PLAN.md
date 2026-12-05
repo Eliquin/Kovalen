@@ -166,14 +166,14 @@ never reused, even if its call is removed.
 | 68 | free (was reserved for Photos: not needed, it uses shared memory and files) | - |
 | 69 | was reserved for Wi-Fi, not needed (Wi-Fi is ops 32-40 of `SYS_NET`): released, never used | free |
 | 70 | `SYS_SOCKET` (TCP, UDP; sockets are handles) | in use |
-| 71 | reserved: `SYS_THREAD` - threads inside a program (v0.2, K1) | in progress |
-| 72 | reserved: `SYS_FUTEX` - waiting on a word in memory (v0.2, K1) | in progress |
+| 71 | `SYS_THREAD` - threads inside a program: create, exit, join, detach, self, TLS (abi/thread.h) | in use |
+| 72 | `SYS_FUTEX` - waiting on a word in memory, with timeout (abi/thread.h) | in use |
 | 73 | `SYS_SECURITY` - execution control, the security log, the security service's own calls (operations in `src/abi/security.h`) | in use |
-| 74 | reserved: `SYS_SCHED` - priorities, suspend and resume (v0.2, K4) | in progress |
+| 74 | `SYS_SCHED` - priorities, suspend and resume (abi/thread.h) | in use |
 | 75+ | free - reserve here first | |
 
-v0.2 also reserves: `SYS_NET` operations 48-63 for the firewall (S6);
-kernel object type 8 for threads (K1). (Type 9 was reserved for the
+v0.2 also reserves: `SYS_NET` operations 48-63 for the firewall (S6).
+Kernel object type 8 is threads (K1, in use: `KOBJECT_THREAD`). (Type 9 was reserved for the
 security service, S4: not needed - the service is a process the kernel
 marks as protected. Released, never used.) `SYS_LOGIN` gained
 `LOGIN_CHANGE` (4) and `LOGIN_WAIT` (5) for S10.
@@ -241,7 +241,9 @@ v0.2 is done.*
 5. **Kernel core debt**: threads inside a program (K1), scheduler
    priorities (K4), cleanup of all kernel memory a process used (K6),
    raising the child limit (K7), a fast `memcpy`/`memset` in the user
-   library (K10), the flaky fuzz check (K11).
+   library (K10), the flaky fuzz check (K11). *Done: all six closed;
+   the audit of `src/proc`, `sched`, `sync`, `mm` and `arch` added
+   K40-K45.*
 6. **Exit check**: the debt register's "must fix in v0.2" items are
    closed; `make test` passes twice in a row with no flaky checks; the
    threat model has an answer for every item; it boots and works on the
@@ -287,17 +289,17 @@ confirming.
 
 | Id | Debt | Found by | Plan |
 |---|---|---|---|
-| K1 | No threads inside a user program: apps decode music and images in their event loop | Music, Photos, Disks | v0.2 |
+| K1 | ~~No threads inside a user program~~ **Done in v0.2:** `SYS_THREAD`, `SYS_FUTEX`; per-thread FS base (TLS) and FPU state; an exit group ends every thread on exit, kill or crash (the crash report names the thread); thread handles for join and `SYS_HANDLE_WAIT`; limits 256 per program, 2048 in all; the user library has threads, TLS, mutex, condition variable and once, and a locked malloc. Apps still have to be changed to use them | Music, Photos, Disks | done (v0.2) |
 | K2 | No pipes (`a \| b` in the shell) | design | v0.3 |
 | K3 | No way to ask a program to stop politely (signals or a message) | Task Manager | v0.3 |
-| K4 | Scheduler: no priorities, no suspend; one run queue and one lock for all CPUs | Task Manager, ROADMAP limits | priorities v0.2; finer locking later |
+| K4 | Scheduler: ~~no priorities, no suspend~~ (**done in v0.2:** four levels with stride scheduling 1:4:16:32 so none starves, `SYS_SCHED`, Task Manager column and menu); still one run queue set and one lock for all CPUs | Task Manager, ROADMAP limits | finer locking later |
 | K5 | No demand paging, copy-on-write or page cache | README "never got" | later stage |
-| K6 | The kernel half never frees page tables (*reported*) | Terminal | v0.2 |
-| K7 | A program can start only about 64 children (*reported*) | Task Manager | v0.2 |
+| K6 | ~~The kernel half never frees page tables~~ Confirmed, **fixed in v0.2:** empty level-1 tables of the kernel area are freed (the upper levels stay: every address space shares them); a KTEST ends many processes and threads and checks every page and heap object comes back | Terminal | done (v0.2) |
+| K7 | ~~A program can start only about 64 children~~ Confirmed (`PROCESS_MAX_CHILDREN` 64), **raised in v0.2** to all but 16 of the 256 processes the system allows (the total is bounded by `PROCESS_LIST_MAX`, so a task manager always gets the whole list) | Task Manager | done (v0.2) |
 | K8 | Sound from several programs is not mixed | Sound, Music | v0.3 |
 | K9 | The window protocol has no window list or "activate window" | Task Manager | v0.3 |
-| K10 | The user library's `memcpy` is a bare `rep movsb`, slow under emulation (*reported*) | Terminal | v0.2 |
-| K11 | The fuzz test's free-page check fails now and then, sensitive to memory layout | Terminal, several runs | v0.2 |
+| K10 | ~~`memcpy` is a bare `rep movsb`~~ Confirmed (kernel too), **fixed in v0.2:** 16-byte SSE moves in programs, `rep movsq` in the kernel, overlapping word moves for short sizes; a host test checks both against byte loops | Terminal | done (v0.2) |
+| K11 | ~~The fuzz test's free-page check fails now and then~~ Root cause, **fixed in v0.2:** clean-up after a run is asynchronous (a fixed sleep raced it), the heap caches one empty slab per size, and kernel page tables were never freed (K6). `mm/leakcheck` waits for the threads to be gone, trims the caches and compares exactly | Terminal, several runs | done (v0.2) |
 | K12 | The shell and the session manager live inside the kernel | design | **Decided (v0.2 audit): both move to user space, in v0.3** - the shell first, at the start of v0.3 once pipes (K2) and stop requests (K3) exist; the session manager after the security service (S4) can hold the password hashes. Until then: no new shell commands that reach kernel data except through the locked interfaces programs use. See "K12: the decision" below |
 | K13 | Programs are boot modules: nothing can be installed or removed; the app list is fixed in `apps.c` | design | v0.3 |
 | K14 | No per-program disk and network accounting | Task Manager | after K1 |
@@ -309,11 +311,18 @@ confirming.
 | K20 | A FAT or exFAT chain walk is bounded by the volume's cluster count, not by time: a crafted large stick with looping chains can keep a kernel thread busy for seconds per read (a slowdown, never corruption) | v0.2 audit (fuzzing) | v0.3: check a file's chain length once, at open |
 | K21 | Host fuzzing uses gcc's `trace-pc` coverage (hashed addresses, coarse) and a home-made driver: no corpus minimisation, no structure-aware mutation of directory entries, images capped at 8 MiB | v0.2 audit (fuzzing) | when clang's sanitizer runtime is installed: `make fuzz FUZZ_CC=clang`; larger sparse images |
 | K22 | Not read line by line in the v0.2 storage audit (fuzzed or tested, but not reviewed): `src/input/*`, `src/lib/*` except unicode/crc32, `src/boot/*`, `src/shell/*` except `files.c`, the PS/2, mouse, vmmouse, serial, RTC, timer, PCI, screen and HD Audio drivers, `ramdisk.c`, `bootfs.c`, `ramfs.c`, `vfs.c`, the write paths of `fat.c` (fuzzed), ACPI only skimmed | v0.2 audit (storage) | before the v0.2 exit check |
+| K40 | Audit (v0.2): handle numbers from system calls were cut to 32 bits, so `0x100000003` named handle 3. Fixed in `src/proc` (`handle_from_user`); `src/net/socket.c` still casts with `(int)` | core audit | net owner: use `handle_from_user` |
+| K41 | Audit (v0.2): with threads, `SYS_CHDIR` in one thread could tear the working directory another thread was reading. Fixed: `cwd_lock`, `process_get_cwd`/`process_set_cwd`, tested by threadtest | core audit | done (v0.2) |
+| K42 | Futexes are private to a program: the same shared memory in two programs gives two futexes, so no cross-process locks in shared memory | K1 design | when a program needs it |
+| K43 | `printf` and the console buffer are not locked: lines from several threads of one program can mix | K1 | when an app needs it |
+| K44 | A thread created by `SYS_THREAD` starts with no frame pointer chain, so a crash in it lists only the faulting function, not its callers | K1 | small; with the crash report work |
+| K45 | Suspend stops a program's threads only when they would next run program code: one blocked in a long kernel wait (a disk read) finishes that first | K4 design | acceptable; documented in abi/thread.h |
+| K46 | The clock counts timer interrupts (`drivers/timer.c`), so every lost interrupt is lost time. Under emulation with 4 CPUs on a busy host (`TEST_SMP=4`), the CPU-heavy thread and priority KTESTs cost enough interrupts that `rtc_gives_a_plausible_date` now and then sees the clock 3+ s behind the RTC (one run: RTC +14 s, timer +7.2 s). Not seen with the default 2 CPUs or on hardware; the v0.1 tests alone stayed within 2 s. Interrupts are off while waiting for `sched_lock`, which makes it worse when a lock holder's virtual CPU is paused by the host | core (v0.2 tests) | timer owner: keep time from the TSC or HPET and use interrupts only to wake |
 | K50 | ~~The security store's guard was not called by the VFS~~ - **fixed in v0.2**: `vfs_open` (for writing), every name operation that changes something, and both sides of `vfs_rename` ask `security_store_guard`, root included; KTEST `security_store_guard_keeps_roots_programs_out` checks it through the VFS | S4 | done |
 | K51 | Password checks, the waits and `SYS_LOGIN` stay in the kernel; the security service only writes the store. Moving the checks into the service (the kernel's check as the fallback) | S4 | v0.3 |
 | K52 | An allowed place is tied to its disk by the disk's NAME (`sata0p1`, `usb0`): another disk that gets the same name in the same slot counts as the same disk. Pin places to the volume's serial number or GPT partition GUID | S3 | v0.3 |
 | K53 | What the guard can't stop: root formatting or re-partitioning the system disk with the disk tools, and anyone with the disk in another computer (needs S8/S9) | S4 | later |
-| K54 | `SYS_SCHED` (K4: priorities, suspend) must refuse the protected process: `security_process_protected()` | S4 | with K4 |
+| K54 | ~~`SYS_SCHED` must refuse the protected process~~ - **fixed in v0.2**: changing its priority or suspending it is refused for everyone, root included (KTEST `security_service_is_protected_and_writes_the_store`) | S4 | done |
 | K55 | Without a writable FAT32 system disk (the Legion: the NVMe holds Windows) the accounts live in memory, so root's forced password change happens at every boot | S10 | with installation (v0.3) |
 | K56 | The waits after wrong passwords are kept in 64 buckets by a hash keyed at boot: two names in one bucket share a wait, and a right password for one clears the other's count. Nobody can choose a colliding name without the key, but a bigger table would make it rarer | S10 | v0.3 |
 | K57 | The desktop's lock screen does not show the countdown after wrong passwords yet (`LOGIN_WAIT` already allows the desktop to ask) | S10 | v0.2, by the desktop's owner |
@@ -327,7 +336,6 @@ confirming.
 | K65 | IOMMU faults are found by a kernel thread polling every 100 ms (the fault interrupt needs MSI), so a fault is reported up to 0.1 s late | S5 IOMMU | with MSI |
 | K66 | (*reported*) The NVMe driver polls but `pci_enable` clears INTx-disable, so its interrupt line stays live; when the line is shared (seen in QEMU with another device order) the unclaimed interrupt masks the line for AHCI too | S5 IOMMU | owner of nvme.c / pci.c |
 | K67 | (*reported*) AHCI's `free_port` frees port memory after "port won't stop"; the IOMMU now blocks that port, but without an IOMMU the port may still write into freed memory | S5 IOMMU | owner of ahci.c |
-
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than
 tidiness. Since the Terminal window (`SYS_TERMINAL_WRITE`), any program can
@@ -402,7 +410,7 @@ In order of importance for one person's laptop:
 | S1 | CPU protections: SMEP, SMAP, UMIP, no-execute, stack protector, guard pages, a read-only kernel | ✅ |
 | S2 | A system call fuzzer, permission checks on power, input, display; address space randomisation | ✅ |
 | S3 | Execution control: only trusted places may hold runnable programs | ✅ v0.2: `/bin` and places root allows, tied to their disk, files there root's (src/security/policy.c); debts K52, K59 |
-| S4 | A protected security service | ✅ v0.2: `securityd` is protected and the only writer of the store, enforced in the VFS for root too; still open: K51, K53, K54, K58 |
+| S4 | A protected security service | ✅ v0.2: `securityd` is protected and the only writer of the store, enforced in the VFS for root too; still open: K51, K53, K58 |
 | S5 | IOMMU (VT-d): each device reaches only its own memory | ✅ in QEMU (q35 + intel-iommu, `make test`); on the Legion: to check. Debt K60-K65 |
 | S6 | Network: default-deny firewall, bounded tables, host-side fuzzing of every parser of outside data (packets, file systems, USB descriptors) | v0.2. Files and USB part ✅: `tools/fuzz/storage` fuzzes FAT32 (and the FAT12/16 refusal), exFAT, NTFS, MBR/GPT, the HID descriptor parser, USB configuration descriptors with SCSI replies, and the ELF loader. It runs for a few seconds per target in `make test` and longer with `make fuzz`. Open: the xHCI transport (K18) |
 | S7 | App rights from the manifest (network, sound, files outside home) enforced by the kernel - a sandbox | after v0.3 |

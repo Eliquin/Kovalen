@@ -33,6 +33,7 @@
 #include "abi/input.h"
 #include "abi/display.h"
 #include "abi/net.h"
+#include "abi/thread.h"
 #include "abi/socket.h"
 #include "abi/volume.h"
 #include "abi/disk.h"
@@ -539,6 +540,81 @@ void   malloc_get_stats(struct malloc_stats *out);
 /* Walk every block and verify all the checks; stops the program if the
  * heap is damaged. Returns the number of blocks checked. */
 size_t malloc_check(void);
+
+/* ---------------------------------------------------------------------------
+ * Threads and locks (thread.c; the system calls are in abi/thread.h).
+ *
+ * A thread runs function(argument) with its own stack and its own copy of
+ * every `__thread` variable, and shares everything else with the rest of
+ * the program. Its return value (or thread_exit's argument) is its exit
+ * code, for thread_join. Every thread must be joined or detached, or its
+ * handle stays open until the program ends (it has 128 handles).
+ * malloc and free may be used from any thread; printf may, but lines
+ * from different threads can mix.
+ *
+ * A crash in any thread, or exit() from any thread, ends the whole
+ * program. Returning from main does too.
+ * ------------------------------------------------------------------------- */
+typedef int thread_t;                   /* a thread handle */
+#define THREAD_STACK_DEFAULT  (64u * 1024)
+#define THREAD_STACK_MIN      (16u * 1024)
+#define THREAD_STACK_MAX      (16u * 1024 * 1024)
+
+/* 0 and *out, or a negative error (-EAGAIN: too many threads). */
+int     thread_create(thread_t *out, int (*function)(void *), void *argument);
+int     thread_create_sized(thread_t *out, int (*function)(void *), void *argument,
+                            size_t stack_bytes);
+/* Wait for the thread to end; its exit code in *exit_code (may be NULL).
+ * The handle is closed. -EINTR if this program is being ended. */
+int     thread_join(thread_t thread, int *exit_code);
+/* The same, giving up after timeout_ms: -ETIMEDOUT (the handle stays). */
+int     thread_join_timeout(thread_t thread, int *exit_code, uint64_t timeout_ms);
+/* Nobody will join it: it cleans up after itself when it ends. */
+int     thread_detach(thread_t thread);
+/* The calling thread's id: unique system-wide, > 0. */
+int64_t thread_self(void);
+/* End the calling thread (the program, if it is the last thread). */
+__attribute__((noreturn)) void thread_exit(int code);
+/* Called by crt0 before main: the main thread's thread-local storage. */
+void    tls_init(void);
+
+/* The raw futex calls, for building other kinds of lock. */
+int futex_wait(volatile uint32_t *address, uint32_t expected, uint64_t timeout_ms);
+int futex_wake(volatile uint32_t *address, uint32_t count);
+
+/* A mutex. MUTEX_INIT, or all zero, is an unlocked one. Not recursive:
+ * locking it twice from the same thread waits forever. */
+typedef struct { volatile uint32_t state; } mutex_t;
+#define MUTEX_INIT { 0 }
+void mutex_lock(mutex_t *m);
+bool mutex_try_lock(mutex_t *m);
+void mutex_unlock(mutex_t *m);
+
+/* A condition variable, used with a mutex the caller holds. Wake-ups may
+ * be spurious: wait in a loop that checks the condition. */
+typedef struct { volatile uint32_t sequence; } cond_t;
+#define COND_INIT { 0 }
+void cond_wait(cond_t *c, mutex_t *m);
+/* 0, or -ETIMEDOUT; the mutex is held again either way. */
+int  cond_wait_timeout(cond_t *c, mutex_t *m, uint64_t timeout_ms);
+void cond_signal(cond_t *c);
+void cond_broadcast(cond_t *c);
+
+/* Run function() exactly once, however many threads call this at the
+ * same time; all of them return only after it has finished. */
+typedef struct { volatile uint32_t state; } once_t;
+#define ONCE_INIT { 0 }
+void once(once_t *o, void (*function)(void));
+
+/* Priorities and suspending (SYS_SCHED, abi/thread.h). pid 0 = this program. */
+static inline int sched_get_priority(int64_t pid)
+{ return (int)syscall2(SYS_SCHED, SCHED_GET_PRIORITY, pid); }
+static inline int sched_set_priority(int64_t pid, unsigned priority)
+{ return (int)syscall3(SYS_SCHED, SCHED_SET_PRIORITY, pid, priority); }
+static inline int process_suspend(int64_t pid)
+{ return (int)syscall2(SYS_SCHED, SCHED_SUSPEND, pid); }
+static inline int process_resume(int64_t pid)
+{ return (int)syscall2(SYS_SCHED, SCHED_RESUME, pid); }
 
 /* ---------------------------------------------------------------------------
  * Small helpers (util.c)

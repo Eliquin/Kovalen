@@ -32,6 +32,7 @@
 #include "lib/kprintf.h"
 #include "lib/random.h"
 #include "security/security.h"     /* S3/S4 hooks: exec policy, protection */
+#include "sched/poll.h"
 
 #define PROCESS_MAGIC 0x50524f4345535321ull     /* "PROCESS!" */
 
@@ -39,6 +40,8 @@ static struct spinlock process_lock = SPINLOCK_INIT("processes");
 static struct list_node all_processes = LIST_INIT(all_processes);
 static size_t           total_processes;     /* entries in all_processes */
 static int64_t next_pid = 1;
+/* Program threads in all processes (THREADS_MAX_TOTAL), under process_lock. */
+static uint32_t         total_threads;
 
 /* The program that owns the keyboard (see process_set_foreground). */
 static int64_t foreground_pid;
@@ -145,6 +148,7 @@ static struct process *process_allocate(const char *name)
     p->magic = PROCESS_MAGIC;
     strlcpy(p->name, name, sizeof p->name);
     strlcpy(p->cwd, "/", sizeof p->cwd);
+    p->cwd_lock = (struct spinlock)SPINLOCK_INIT("process cwd");
     mutex_init(&p->memory_lock, "process memory");
     list_init(&p->regions);
     handle_table_init(&p->handles);
@@ -152,6 +156,10 @@ static struct process *process_allocate(const char *name)
     list_node_init(&p->sibling_node);
     list_node_init(&p->all_node);
     wait_queue_init(&p->exit_waiters, "process exit");
+    list_init(&p->threads);
+    wait_queue_init(&p->threads_changed, "process threads");
+    wait_queue_init(&p->resume_waiters, "process suspended");
+    p->priority = SCHED_PRIORITY_NORMAL;
     p->state = PROCESS_ALIVE;
     p->references = 1;              /* the creator's */
     return p;
@@ -221,7 +229,18 @@ static int process_thread_main(void *argument)
     struct process *p = argument;
     /* Killed before it even started? Then don't. */
     process_return_to_user_check();
-    user_enter(p->start_entry, p->start_stack, p->start_argc, p->start_argv);
+    user_enter(p->start_entry, p->start_stack, p->start_argc, p->start_argv,
+               thread_current()->fs_base);
+}
+
+/* The first code of a thread made with THREAD_CREATE (still in the
+ * kernel): its start fields were filled in by process_thread_create. */
+static int process_user_thread_main(void *argument)
+{
+    (void)argument;
+    struct thread *t = thread_current();
+    process_return_to_user_check();     /* killed or suspended already? */
+    user_enter(t->user_entry, t->user_stack, t->user_argument, 0, t->fs_base);
 }
 
 /*
@@ -249,7 +268,25 @@ static bool join_command_line(const char *const *argv, size_t argc, char *out, s
 int process_spawn(const char *program, const char *const *argv, size_t argc,
                   struct process *parent, struct process **out)
 {
-    return process_spawn_in(program, argv, argc, parent, parent ? parent->cwd : "/", out);
+    char cwd[FILE_PATH_MAX] = "/";
+    if (parent != NULL)
+        process_get_cwd(parent, cwd);
+    return process_spawn_in(program, argv, argc, parent, cwd, out);
+}
+
+void process_get_cwd(struct process *p, char out[FILE_PATH_MAX])
+{
+    uint64_t flags = spin_lock_irqsave(&p->cwd_lock);
+    memcpy(out, p->cwd, FILE_PATH_MAX);
+    spin_unlock_irqrestore(&p->cwd_lock, flags);
+    out[FILE_PATH_MAX - 1] = '\0';
+}
+
+void process_set_cwd(struct process *p, const char *path)
+{
+    uint64_t flags = spin_lock_irqsave(&p->cwd_lock);
+    strlcpy(p->cwd, path, sizeof p->cwd);
+    spin_unlock_irqrestore(&p->cwd_lock, flags);
 }
 
 int process_spawn_in(const char *program, const char *const *argv, size_t argc,
@@ -343,20 +380,32 @@ int process_spawn_as(const char *program, const char *const *argv, size_t argc,
         return err;
     }
 
-    /* Make it known, then start its thread. Interrupts stay off from
-     * here until p->thread is set, so the new thread can't run (or be
-     * killed) before that. */
-    uint64_t flags = spin_lock_irqsave(&process_lock);
-    if (parent != NULL && parent->state != PROCESS_ALIVE) {
-        spin_unlock_irqrestore(&process_lock, flags);
+    /*
+     * Its first thread is made now but started only after the process is
+     * complete and known (thread_prepare_for_process). Starting it inside
+     * the critical section below and relying on "interrupts are off" - as
+     * this code once did - is not enough with several CPUs: another CPU
+     * could pick the new thread up before p->thread and the thread list
+     * were filled in.
+     */
+    p->priority = parent != NULL ? process_priority(parent) : SCHED_PRIORITY_NORMAL;
+    struct thread *t = thread_prepare_for_process(name, process_thread_main, p, p, p->priority);
+    if (t == NULL) {
         process_discard(p);
-        return -ESRCH;
+        return -ENOMEM;
     }
-    if (total_processes >= PROCESS_MAX_TOTAL ||
-        (parent != NULL && parent->child_count >= PROCESS_MAX_CHILDREN)) {
+
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    if (parent != NULL && (parent->state != PROCESS_ALIVE || parent->exiting))
+        err = -ESRCH;
+    else if (total_processes >= PROCESS_MAX_TOTAL || total_threads >= THREADS_MAX_TOTAL ||
+             (parent != NULL && parent->child_count >= PROCESS_MAX_CHILDREN))
+        err = -EAGAIN;
+    if (err < 0) {
         spin_unlock_irqrestore(&process_lock, flags);
+        thread_discard_prepared(t);     /* drops its reference to p */
         process_discard(p);
-        return -EAGAIN;
+        return err;
     }
     /* Pids are handed out and the process appended to all_processes in
      * the same critical section, so that list is always sorted by pid -
@@ -374,29 +423,17 @@ int process_spawn_as(const char *program, const char *const *argv, size_t argc,
      * Setting it after the spawn would be a race: a program that opens
      * the screen at once (the desktop) could ask before it was allowed,
      * and be refused. */
-    int64_t old_foreground = foreground_pid;
     if (flags_in & SPAWN_FOREGROUND) {
         foreground_pid = p->pid;
         wait_queue_wake_all(&foreground_waiters);
     }
-    spin_unlock(&process_lock);         /* interrupts remain off */
-
-    struct thread *t = thread_create_for_process(name, process_thread_main, p, p);
-    if (t == NULL) {
-        spin_lock(&process_lock);
-        if (flags_in & SPAWN_FOREGROUND)
-            foreground_pid = old_foreground;
-        list_remove(&p->sibling_node);
-        if (parent != NULL)
-            parent->child_count--;
-        list_remove(&p->all_node);
-        total_processes--;
-        spin_unlock_irqrestore(&process_lock, flags);
-        process_discard(p);
-        return -ENOMEM;
-    }
     p->thread = t;
-    irq_restore(flags);
+    list_push_back(&p->threads, &t->process_node);
+    p->thread_count = 1;
+    total_threads++;
+    spin_unlock_irqrestore(&process_lock, flags);
+
+    thread_start_prepared(t);
 
     *out = p;
     return 0;
@@ -467,8 +504,10 @@ int process_kill(struct process *p)
     check_process(p);
     uint64_t flags = spin_lock_irqsave(&process_lock);
     int result = -ESRCH;
-    if (p->state == PROCESS_ALIVE && p->thread != NULL) {
-        thread_interrupt(p->thread);
+    if (p->state == PROCESS_ALIVE && p->thread_count > 0) {
+        /* Every thread: the first to notice becomes the exiter (process.h). */
+        list_for_each(node, &p->threads)
+            thread_interrupt(list_entry(node, struct thread, process_node));
         result = 0;
     }
     spin_unlock_irqrestore(&process_lock, flags);
@@ -526,12 +565,55 @@ int64_t process_ended_by(struct process *p)
 
 /* ------------------------------------------------------------- ending -- */
 
+/*
+ * Thread `t` leaves `p` for good (process_lock held): it will never run
+ * program code again. Joiners (THREAD_JOIN, SYS_HANDLE_WAIT on its
+ * handle) and an exiter waiting for the others are told.
+ */
+static void leave_locked(struct process *p, struct thread *t, int exit_code)
+{
+    KASSERT(t->process == p && list_node_linked(&t->process_node));
+    list_remove(&t->process_node);
+    p->thread_count--;
+    total_threads--;
+    p->ended_threads_ticks += __atomic_load_n(&t->cpu_ticks, __ATOMIC_RELAXED);
+    t->exit_code = exit_code;
+    __atomic_store_n(&t->left_process, true, __ATOMIC_RELEASE);
+    wait_queue_wake_all(&p->threads_changed);
+    poll_notify(t);                     /* the thread handle's poll key */
+}
+
 void process_exit(int exit_code)
 {
     struct process *p = process_current();
+    struct thread *self = thread_current();
     KASSERT(p != NULL);
     check_process(p);
     sched_assert_may_block();
+
+    /*
+     * 0. The exit group (process.h). If another thread is already ending
+     *    the program, this one only leaves. Otherwise this thread is the
+     *    exiter: it tells every other thread to stop and waits until they
+     *    have all left - each passes through process_return_to_user_check
+     *    and comes back here. The wait is not interruptible: a kill while
+     *    we wait changes nothing, the program is ending already.
+     */
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    if (p->exiting) {
+        leave_locked(p, self, EXIT_KILLED);
+        spin_unlock_irqrestore(&process_lock, flags);
+        thread_exit(EXIT_KILLED);
+    }
+    p->exiting = true;
+    list_for_each(node, &p->threads) {
+        struct thread *t = list_entry(node, struct thread, process_node);
+        if (t != self)
+            thread_interrupt(t);
+    }
+    while (p->thread_count > 1)
+        wait_queue_wait(&p->threads_changed, &process_lock, WAIT_FOREVER);
+    spin_unlock_irqrestore(&process_lock, flags);
 
     /* 1. Close every handle: ports it receives on die, objects it was the
      *    last user of are freed. */
@@ -540,7 +622,7 @@ void process_exit(int exit_code)
     /* 2. Its memory. First leave its address space (we are running on
      *    it!), so that from now on the scheduler gives this thread the
      *    kernel's page tables. */
-    uint64_t flags = irq_save();
+    flags = irq_save();
     struct address_space *space = p->space;
     p->space = NULL;
     vmm_activate(NULL);
@@ -563,6 +645,7 @@ void process_exit(int exit_code)
 
     /* 4. Become a zombie: record the exit code and tell anyone waiting. */
     flags = spin_lock_irqsave(&process_lock);
+    leave_locked(p, self, exit_code);
     p->exit_code = exit_code;
     p->state = PROCESS_ZOMBIE;
     wait_queue_wake_all(&p->exit_waiters);
@@ -625,7 +708,14 @@ void process_crash(const struct interrupt_frame *frame, uint64_t fault_address)
 
     char where[96];
     user_symbol(p, frame->rip, where, sizeof where);
-    kprintf("\n[process %ld '%s' crashed: %s", p->pid, p->name, exception_name(frame->vector));
+    /* With several threads, say which one: its id (THREAD_SELF). */
+    char thread_text[48] = "";
+    struct thread *self = thread_current();
+    uint32_t threads = __atomic_load_n(&p->thread_count, __ATOMIC_RELAXED);
+    if (threads > 1 || self != p->thread)
+        ksnprintf(thread_text, sizeof thread_text, " in thread %lu (of %u)", self->id, threads);
+    kprintf("\n[process %ld '%s' crashed%s: %s", p->pid, p->name, thread_text,
+            exception_name(frame->vector));
 
     char cause[192] = "";
     if (frame->vector == 14) {
@@ -667,8 +757,8 @@ void process_crash(const struct interrupt_frame *frame, uint64_t fault_address)
     }
     kprintf("\n  only this program was ended]\n");
 
-    klog_warn("Program '%s' (process %ld) crashed: %s at %s%s%s", p->name, p->pid,
-              exception_name(frame->vector), where, cause[0] ? "; " : "", cause);
+    klog_warn("Program '%s' (process %ld) crashed%s: %s at %s%s%s", p->name, p->pid,
+              thread_text, exception_name(frame->vector), where, cause[0] ? "; " : "", cause);
 
     process_exit(EXIT_CRASHED(frame->vector));
 }
@@ -676,10 +766,186 @@ void process_crash(const struct interrupt_frame *frame, uint64_t fault_address)
 void process_return_to_user_check(void)
 {
     struct thread *t = thread_current();
-    if (t->process != NULL && t->stop_requested) {
-        interrupts_enable();
-        process_exit(EXIT_KILLED);
+    struct process *p = t->process;
+    if (p == NULL)
+        return;
+    if (!t->stop_requested && !__atomic_load_n(&p->suspended, __ATOMIC_ACQUIRE))
+        return;
+    /* Both cases may sleep. The interrupt-return path calls us with
+     * interrupts off (the interrupt itself is over by now); put them back
+     * the way they were before going on to the program. */
+    bool were_enabled = interrupts_enabled();
+    interrupts_enable();
+    if (!t->stop_requested) {
+        /* Suspended (SCHED_SUSPEND): wait for SCHED_RESUME - or a kill,
+         * which interrupts this wait. */
+        uint64_t flags = spin_lock_irqsave(&process_lock);
+        while (p->suspended && !t->stop_requested)
+            wait_queue_wait_interruptible(&p->resume_waiters, &process_lock, WAIT_FOREVER);
+        spin_unlock_irqrestore(&process_lock, flags);
     }
+    if (t->stop_requested)
+        process_exit(EXIT_KILLED);
+    if (!were_enabled)
+        interrupts_disable();
+}
+
+/* ------------------------------------------------------------- threads -- */
+
+int process_thread_add(struct process *p, uint64_t entry, uint64_t argument,
+                       uint64_t stack_top, uint64_t tls, struct thread **out)
+{
+    check_process(p);
+    struct thread *t = thread_prepare_for_process(p->name, process_user_thread_main, NULL, p,
+                                                  process_priority(p));
+    if (t == NULL)
+        return -ENOMEM;
+    t->user_entry = entry;
+    t->user_stack = stack_top;
+    t->user_argument = argument;
+    t->fs_base = tls;
+
+    int err = 0;
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    if (p->state != PROCESS_ALIVE || p->exiting)
+        err = -ESRCH;
+    else if (p->thread_count >= PROCESS_MAX_THREADS || total_threads >= THREADS_MAX_TOTAL)
+        err = -EAGAIN;
+    if (err == 0) {
+        /* The priority is read again under the lock: process_set_priority
+         * walks the thread list under it, so either it saw this thread or
+         * this thread sees its new value. */
+        t->priority = p->priority;
+        list_push_back(&p->threads, &t->process_node);
+        p->thread_count++;
+        total_threads++;
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    if (err < 0) {
+        thread_discard_prepared(t);
+        return err;
+    }
+    *out = t;
+    return 0;
+}
+
+void process_thread_start(struct thread *t)
+{
+    /* An exiter may already have interrupted it: then its first act
+     * (process_user_thread_main) is to leave. */
+    thread_start_prepared(t);
+}
+
+void process_thread_abandon(struct process *p, struct thread *t)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    list_remove(&t->process_node);
+    p->thread_count--;
+    total_threads--;
+    wait_queue_wake_all(&p->threads_changed);   /* an exiter may be counting */
+    spin_unlock_irqrestore(&process_lock, flags);
+    thread_discard_prepared(t);
+}
+
+void process_thread_exit(int exit_code)
+{
+    struct process *p = process_current();
+    struct thread *self = thread_current();
+    KASSERT(p != NULL);
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    if (!p->exiting && p->thread_count == 1) {
+        /* The last thread: the program ends with this exit code. */
+        spin_unlock_irqrestore(&process_lock, flags);
+        process_exit(exit_code);
+    }
+    leave_locked(p, self, exit_code);
+    spin_unlock_irqrestore(&process_lock, flags);
+    thread_exit(exit_code);
+}
+
+int process_thread_join(struct process *p, struct thread *t, int *exit_code, uint64_t deadline)
+{
+    check_process(p);
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    int result = 0;
+    while (!t->left_process) {
+        if (deadline != WAIT_FOREVER && timer_ticks() >= deadline) {
+            result = -ETIMEDOUT;
+            break;
+        }
+        result = wait_queue_wait_interruptible(&p->threads_changed, &process_lock, deadline);
+        if (result == -EINTR)
+            break;
+        result = 0;                     /* some thread left: look again */
+    }
+    if (result == 0 && exit_code != NULL)
+        *exit_code = t->exit_code;
+    spin_unlock_irqrestore(&process_lock, flags);
+    return result;
+}
+
+uint32_t process_thread_count(struct process *p)
+{
+    check_process(p);
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    uint32_t count = p->state == PROCESS_ALIVE ? p->thread_count : 0;
+    spin_unlock_irqrestore(&process_lock, flags);
+    return count;
+}
+
+/* ---------------------------------------------- priorities, suspending -- */
+
+uint8_t process_priority(struct process *p)
+{
+    check_process(p);
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    uint8_t priority = p->priority;
+    spin_unlock_irqrestore(&process_lock, flags);
+    return priority;
+}
+
+int process_set_priority(struct process *p, uint8_t priority)
+{
+    check_process(p);
+    KASSERT(priority < SCHED_PRIORITY_LEVELS);
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    int result = -ESRCH;
+    if (p->state == PROCESS_ALIVE) {
+        p->priority = priority;
+        list_for_each(node, &p->threads)
+            thread_set_priority(list_entry(node, struct thread, process_node), priority);
+        result = 0;
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return result;
+}
+
+int process_set_suspended(struct process *p, bool suspended)
+{
+    check_process(p);
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    int result = -ESRCH;
+    if (p->state == PROCESS_ALIVE) {
+        __atomic_store_n(&p->suspended, suspended, __ATOMIC_RELEASE);
+        if (suspended) {
+            /* Threads running on other CPUs right now stop at once (the
+             * kick's interrupt returns through process_return_to_user_check);
+             * the others stop the next time they would run program code. */
+            list_for_each(node, &p->threads)
+                thread_kick(list_entry(node, struct thread, process_node));
+        } else {
+            wait_queue_wake_all(&p->resume_waiters);
+        }
+        result = 0;
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return result;
+}
+
+bool process_is_suspended(struct process *p)
+{
+    check_process(p);
+    return __atomic_load_n(&p->suspended, __ATOMIC_ACQUIRE);
 }
 
 /* ---------------------------------------------------------- statistics -- */
@@ -745,21 +1011,24 @@ size_t process_list(struct process_entry *out, size_t max, int64_t after_pid)
                           * PAGE_SIZE;
         e->handles = (uint32_t)handle_count((struct handle_table *)&p->handles);
         /*
-         * CPU time: the ticks charged to its thread. The thread descriptor
-         * stays valid while the process is in all_processes - the process
-         * holds the thread's handle until free_process(), which runs only
-         * after the process has left the list (under this lock). So even a
-         * finished program still reports the CPU time it used. The pointer
-         * itself is NULL for a moment during process_spawn.
-         * LearnOS runs exactly one thread per program.
+         * CPU time: the ticks of the threads that have left (added up as
+         * each left) plus those of the threads still in the list. A thread
+         * in the list has not left yet, so its descriptor is valid while
+         * we hold the lock (it leaves under it). A finished program still
+         * reports the CPU time it used.
          */
-        const struct thread *t = __atomic_load_n(&p->thread, __ATOMIC_ACQUIRE);
-        e->threads = alive && t != NULL ? 1 : 0;
-        e->cpu_time_ms = t != NULL
-            ? timer_ticks_to_ms(__atomic_load_n(&t->cpu_ticks, __ATOMIC_RELAXED)) : 0;
+        uint64_t ticks = p->ended_threads_ticks;
+        list_for_each(tnode, &p->threads) {
+            const struct thread *t = list_entry(tnode, struct thread, process_node);
+            ticks += __atomic_load_n(&t->cpu_ticks, __ATOMIC_RELAXED);
+        }
+        e->threads = alive ? p->thread_count : 0;
+        e->cpu_time_ms = timer_ticks_to_ms(ticks);
         e->start_ms = p->start_ms;
         e->flags = (p->system_program ? PROCESS_ENTRY_SYSTEM : 0) |
-                   (in_foreground_locked(p) ? PROCESS_ENTRY_FOREGROUND : 0);
+                   (in_foreground_locked(p) ? PROCESS_ENTRY_FOREGROUND : 0) |
+                   (alive && p->suspended ? PROCESS_ENTRY_SUSPENDED : 0) |
+                   ((uint32_t)p->priority << PROCESS_ENTRY_PRIORITY_SHIFT);
         e->uid = p->cred.uid;
     }
     spin_unlock_irqrestore(&process_lock, flags);
@@ -780,13 +1049,11 @@ int process_get_details(int64_t pid, const struct cred *asker, struct process_de
         /* path and command_line never change after the spawn. */
         strlcpy(out->path, p->path, sizeof out->path);
         strlcpy(out->command_line, p->command_line, sizeof out->command_line);
-        /* The cwd only for its own account (or root). Only the process
-         * itself changes it (SYS_CHDIR), without this lock: the copy may
-         * catch it half-way, but it is always within the array and ends in
-         * a '\0' - at worst a mix of the old and the new folder's name. */
+        /* The cwd only for its own account (or root); copied under its
+         * own lock (a leaf lock: nothing is taken inside it). */
         if (asker->uid == UID_ROOT || asker->uid == p->cred.uid) {
-            memcpy(out->cwd, p->cwd, sizeof out->cwd);
-            out->cwd[sizeof out->cwd - 1] = '\0';
+            STATIC_ASSERT(sizeof out->cwd == FILE_PATH_MAX, "process_get_cwd copies a path");
+            process_get_cwd((struct process *)p, out->cwd);
         } else {
             out->flags |= PROCESS_DETAIL_CWD_HIDDEN;
         }

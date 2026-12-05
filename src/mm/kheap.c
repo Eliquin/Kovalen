@@ -927,6 +927,36 @@ out:
 }
 #undef FAIL
 
+/*
+ * Give back the one empty slab each class keeps for quick reuse (see
+ * kfree). Nothing is lost: the next allocation of that class just takes a
+ * fresh page. Used where the exact number of free pages matters - a
+ * memory-leak test compares it before and after some work, and whether a
+ * class happens to hold a cached empty slab at that moment depends on the
+ * order of the last few frees, not on whether anything leaked.
+ */
+size_t kheap_trim(void)
+{
+    size_t released = 0;
+    uint64_t flags = spin_lock_irqsave(&heap_lock);
+    for (int i = 0; i < CLASS_COUNT; i++) {
+        struct slab *s = classes[i].empty_cache;
+        if (s == NULL)
+            continue;
+        classes[i].empty_cache = NULL;
+        const char *why = slab_problem(s);
+        if (why != NULL || s->free_count != s->capacity) {
+            spin_unlock_irqrestore(&heap_lock, flags);
+            panic("kheap_trim: cached empty slab %p is damaged: %s", (void *)s,
+                  why != NULL ? why : "it is not empty");
+        }
+        slab_destroy(s);
+        released++;
+    }
+    spin_unlock_irqrestore(&heap_lock, flags);
+    return released;
+}
+
 void kheap_get_stats(struct kheap_stats *stats)
 {
     /* During a panic, read without the lock: the crash may have happened

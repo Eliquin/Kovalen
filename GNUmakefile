@@ -346,7 +346,7 @@ build/learnos-test.iso: build/kernel.elf build/limine-test.conf $(PROGRAM_ELFS) 
 # then on a q35 machine behind an Intel VT-d IOMMU (TEST_IOMMU=1), where
 # every driver must work with DMA isolation on. `make test-plain` and
 # `make test-iommu` run one of them.
-test: test-plain test-iommu
+test: test-plain test-iommu host-tests
 
 test-plain: build/learnos-test.iso
 	tests/run-tests.sh build/learnos-test.iso
@@ -358,6 +358,26 @@ test-iommu: build/learnos-test.iso | $(if $(filter test,$(MAKECMDGOALS)),test-pl
 # Host-side fuzzing of the disk, partition, USB and ELF parsers; adds
 # fuzz-check-storage to `make test` and the `make fuzz` target.
 include tools/fuzz/storage/fuzz.mk
+
+# --- host tests: kernel library code checked on the build machine ---------
+# tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)
+# against byte loops, for both of string.c's paths: with SSE2 (as user
+# programs get it) and without (as the kernel does). Every symbol of the
+# library copy gets an lo_ prefix, so it can't clash with the host's libc.
+HOST_STRING_VARIANTS := sse2 nosse
+build/host/string-%.o: src/lib/string.c src/lib/string.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@gcc -std=gnu11 -O2 -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns \
+	    -fno-stack-protector -fno-PIC -Isrc \
+	    $(if $(filter nosse,$*),-mno-sse -mno-sse2,-msse2) -c $< -o $@.tmp
+	@objcopy --prefix-symbols=lo_ $@.tmp $@ && rm -f $@.tmp
+build/host/string_test-%: tests/host/string_test.c build/host/string-%.o
+	@gcc -std=gnu11 -O2 -Wall -Wextra -Werror -no-pie $^ -o $@
+
+.PHONY: host-tests
+host-tests: $(addprefix build/host/string_test-,$(HOST_STRING_VARIANTS))
+	@for v in $(HOST_STRING_VARIANTS); do \
+	    printf '==> host check (%s): ' $$v; build/host/string_test-$$v || exit 1; done
 
 # --- the hardware matrix -----------------------------------------------------
 # Boots the NORMAL kernel (desktop session and all) on many virtual machines

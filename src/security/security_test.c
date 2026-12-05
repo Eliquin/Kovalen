@@ -649,6 +649,12 @@ KTEST(security_service_is_protected_and_writes_the_store)
     char victim_text[24];
     ksnprintf(victim_text, sizeof victim_text, "%ld", process_pid(victim));
     const char *control_argv[] = { "syscalltest", "end", victim_text };
+    /* Nor slow it down or suspend it (K54) - while the same calls work
+     * on an ordinary program. */
+    const char *sched_argv[] = { "syscalltest", "sched", pid_text };
+    KCHECK_EQ(run_as(CRED_ROOT, sched_argv, 3, 0), EPERM);
+    const char *sched_control_argv[] = { "syscalltest", "sched", victim_text };
+    KCHECK_EQ(run_as(CRED_ROOT, sched_control_argv, 3, 0), 0);
     KCHECK_EQ(run_as(CRED_ROOT, control_argv, 3, SPAWN_FOREGROUND), 0);
     process_wait(victim, NULL, false, timer_deadline_ms(2000));
     process_release(victim);

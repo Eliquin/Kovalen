@@ -583,6 +583,36 @@ static void test_actions(void)
     CHECK(!action_allowed(ACT_COPY_PATH, &c, tiny, sizeof tiny));
     CHECK_EQ(strlen(tiny), 3);
     CHECK(!action_allowed(ACT_COUNT, &c, why, sizeof why));
+
+    /* Suspend, resume, priorities: the kernel's rules (sys_sched). */
+    memset(&c, 0, sizeof c);
+    c.has_row = true;
+    c.priority = PRIORITY_NORMAL;
+    CHECK(action_allowed(ACT_SUSPEND, &c, why, sizeof why));
+    CHECK(!action_allowed(ACT_RESUME, &c, why, sizeof why));
+    CHECK(action_allowed(ACT_PRIORITY_LOW, &c, why, sizeof why));
+    CHECK(!action_allowed(ACT_PRIORITY_HIGH, &c, why, sizeof why));    /* not root */
+    c.we_are_root = true;
+    CHECK(action_allowed(ACT_PRIORITY_HIGH, &c, why, sizeof why));
+    c.suspended = true;
+    CHECK(!action_allowed(ACT_SUSPEND, &c, why, sizeof why));
+    CHECK(action_allowed(ACT_RESUME, &c, why, sizeof why));
+    c.suspended = false;
+    c.is_self = true;
+    CHECK(!action_allowed(ACT_SUSPEND, &c, why, sizeof why));
+    c.is_self = false;
+    c.is_ancestor = true;
+    CHECK(!action_allowed(ACT_SUSPEND, &c, why, sizeof why));
+    CHECK(action_allowed(ACT_PRIORITY_IDLE, &c, why, sizeof why));
+    c.is_ancestor = false;
+    c.not_ours = true;
+    CHECK(!action_allowed(ACT_PRIORITY_LOW, &c, why, sizeof why));
+    CHECK(!action_allowed(ACT_SUSPEND, &c, why, sizeof why));
+    c.not_ours = false;
+    c.finished = true;
+    CHECK(!action_allowed(ACT_PRIORITY_NORMAL, &c, why, sizeof why));
+    CHECK_STR(priority_name(PRIORITY_IDLE), "Idle");
+    CHECK_STR(priority_name(9), "?");
 }
 
 /* ------------------------------------------------- memory composition -- */

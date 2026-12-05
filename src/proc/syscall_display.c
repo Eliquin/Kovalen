@@ -320,7 +320,7 @@ DISPLAY_SYSCALL(sys_display_present)
         return -EFAULT;
 
     struct kobject *object;
-    int err = handle_get(&process_current()->handles, (int)a1, KOBJECT_DISPLAY,
+    int err = handle_get(&process_current()->handles, handle_from_user(a1), KOBJECT_DISPLAY,
                          RIGHT_WRITE, &object, NULL);
     if (err < 0)
         return err;

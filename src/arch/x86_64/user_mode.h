@@ -25,7 +25,8 @@ void user_mode_set_kernel_stack(uint64_t stack_top);
 /* Jump into ring 3: run `entry` on `user_stack` with two arguments.
  * Never returns (the program comes back only via syscalls/interrupts). */
 __attribute__((noreturn))
-void user_enter(uint64_t entry, uint64_t user_stack, uint64_t arg0, uint64_t arg1);
+void user_enter(uint64_t entry, uint64_t user_stack, uint64_t arg0, uint64_t arg1,
+                uint64_t fs_base);
 
 /*
  * SMAP ("Supervisor Mode Access Prevention") makes the CPU refuse kernel

@@ -1,0 +1,676 @@
+/*
+ * threadtest - checks threads, thread-local storage, futexes and the
+ * locks built on them (user/lib/thread.c, SYS_THREAD, SYS_FUTEX), and
+ * SYS_SCHED. The kernel tests run it (src/proc/thread_test.c); it can
+ * also be run by hand. Exit code 0 = every check passed.
+ *
+ *   threadtest           all the checks below, then "threadtest: ok"
+ *   threadtest many N    create and join N threads, 32 at a time
+ *
+ * Helper modes, started by the checks themselves as child programs:
+ *   blocked    threads blocked in every kind of wait; the parent kills it
+ *   exitrace   threads spinning while one of them calls exit(42)
+ *   crash      a thread dereferences NULL while the others spin
+ *   lastexit   the main thread leaves first; the last thread's code wins
+ *   spin       four threads burning CPU forever (suspend, priorities)
+ *   suspendparent  try to suspend its own parent: must be refused
+ */
+#include "learnos.h"
+
+static int failures;
+
+#define CHECK(condition)                                                    \
+    do {                                                                    \
+        if (!(condition)) {                                                 \
+            printf("threadtest: FAILED line %d: %s\n", __LINE__, #condition); \
+            failures++;                                                     \
+        }                                                                   \
+    } while (0)
+
+static int64_t parse_or(const char *text, int64_t fallback)
+{
+    int64_t value;
+    return text != NULL && parse_int(text, &value) ? value : fallback;
+}
+
+/* ------------------------------------------------- basics and TLS -- */
+
+static __thread int tls_counter = 7;            /* .tdata: starts at 7 */
+static __thread uint64_t tls_zeros[16];         /* .tbss: starts zero  */
+static __thread char tls_aligned[64] __attribute__((aligned(64)));
+
+static int tls_worker(void *argument)
+{
+    int id = (int)(intptr_t)argument;
+    uintptr_t aligned = (uintptr_t)tls_aligned;
+    __asm__ ("" : "+r"(aligned));       /* really look: not folded away */
+    if (tls_counter != 7 || (aligned & 63) != 0)
+        return -1;
+    tls_aligned[0] = (char)id;
+    for (int i = 0; i < 16; i++)
+        if (tls_zeros[i] != 0)
+            return -2;
+    for (int i = 0; i < 1000; i++) {
+        tls_counter++;
+        tls_zeros[i % 16] += (uint64_t)id;
+        if (i % 100 == 0)
+            yield();            /* let the others run in between */
+    }
+    if (tls_counter != 1007 || tls_zeros[3] != (uint64_t)id * 63)
+        return -3;
+    return 100 + id;
+}
+
+static void check_basics_and_tls(void)
+{
+    thread_t threads[8];
+    for (int i = 0; i < 8; i++)
+        CHECK(thread_create(&threads[i], tls_worker, (void *)(intptr_t)i) == 0);
+    tls_counter = 50;           /* the main thread's copy only */
+    for (int i = 0; i < 8; i++) {
+        int code = -99;
+        CHECK(thread_join(threads[i], &code) == 0);
+        CHECK(code == 100 + i);
+    }
+    CHECK(tls_counter == 50);
+    CHECK(thread_self() > 0);
+    /* A joined handle is closed. */
+    CHECK(thread_join(threads[0], NULL) == -EBADF);
+}
+
+/* ---------------------------------------------------- the locks -- */
+
+#define WORKERS     8
+#define INCREMENTS  20000
+
+static mutex_t counter_lock = MUTEX_INIT;
+static uint64_t counter;
+
+static int increment_worker(void *argument)
+{
+    (void)argument;
+    for (int i = 0; i < INCREMENTS; i++) {
+        mutex_lock(&counter_lock);
+        uint64_t v = counter;
+        if (i % 1000 == 0)
+            yield();            /* hold it across a switch: real contention */
+        counter = v + 1;
+        mutex_unlock(&counter_lock);
+    }
+    return 0;
+}
+
+static void check_mutex(void)
+{
+    thread_t t[WORKERS];
+    counter = 0;
+    for (int i = 0; i < WORKERS; i++)
+        CHECK(thread_create(&t[i], increment_worker, NULL) == 0);
+    for (int i = 0; i < WORKERS; i++)
+        CHECK(thread_join(t[i], NULL) == 0);
+    CHECK(counter == (uint64_t)WORKERS * INCREMENTS);
+    CHECK(counter_lock.state == 0);
+    CHECK(mutex_try_lock(&counter_lock));
+    CHECK(!mutex_try_lock(&counter_lock));
+    mutex_unlock(&counter_lock);
+}
+
+/* A queue of numbers between producers and consumers. */
+#define QUEUE_SIZE 16
+static mutex_t queue_lock = MUTEX_INIT;
+static cond_t queue_not_empty = COND_INIT, queue_not_full = COND_INIT;
+static int queue[QUEUE_SIZE], queue_head, queue_count;
+static int64_t consumed_sum;
+
+static int producer(void *argument)
+{
+    int base = (int)(intptr_t)argument;
+    for (int i = 1; i <= 2000; i++) {
+        mutex_lock(&queue_lock);
+        while (queue_count == QUEUE_SIZE)
+            cond_wait(&queue_not_full, &queue_lock);
+        queue[(queue_head + queue_count++) % QUEUE_SIZE] = base + i;
+        cond_signal(&queue_not_empty);
+        mutex_unlock(&queue_lock);
+    }
+    return 0;
+}
+
+static int consumer(void *argument)
+{
+    int items = (int)(intptr_t)argument;
+    int64_t sum = 0;
+    for (int i = 0; i < items; i++) {
+        mutex_lock(&queue_lock);
+        while (queue_count == 0)
+            cond_wait(&queue_not_empty, &queue_lock);
+        sum += queue[queue_head];
+        queue_head = (queue_head + 1) % QUEUE_SIZE;
+        queue_count--;
+        cond_signal(&queue_not_full);
+        mutex_unlock(&queue_lock);
+    }
+    mutex_lock(&queue_lock);
+    consumed_sum += sum;
+    mutex_unlock(&queue_lock);
+    return 0;
+}
+
+static void check_condvar(void)
+{
+    thread_t p[3], c[2];
+    consumed_sum = 0;
+    for (int i = 0; i < 2; i++)
+        CHECK(thread_create(&c[i], consumer, (void *)(intptr_t)3000) == 0);
+    for (int i = 0; i < 3; i++)
+        CHECK(thread_create(&p[i], producer, (void *)(intptr_t)(i * 10000)) == 0);
+    for (int i = 0; i < 3; i++)
+        CHECK(thread_join(p[i], NULL) == 0);
+    for (int i = 0; i < 2; i++)
+        CHECK(thread_join(c[i], NULL) == 0);
+    /* Sum of base + 1..2000 for bases 0, 10000, 20000. */
+    int64_t expected = 3 * (2000 * 2001 / 2) + 2000LL * (0 + 10000 + 20000);
+    CHECK(consumed_sum == expected);
+
+    /* A timed wait nobody signals times out, holding the mutex again. */
+    cond_t lonely = COND_INIT;
+    mutex_lock(&queue_lock);
+    CHECK(cond_wait_timeout(&lonely, &queue_lock, 20) == -ETIMEDOUT);
+    CHECK(queue_lock.state != 0);
+    mutex_unlock(&queue_lock);
+}
+
+static once_t once_control = ONCE_INIT;
+static volatile uint32_t once_runs;
+
+static void once_function(void)
+{
+    __atomic_add_fetch(&once_runs, 1, __ATOMIC_RELAXED);
+    sleep_ms(5);                /* others arrive while it runs */
+}
+
+static int once_worker(void *argument)
+{
+    (void)argument;
+    once(&once_control, once_function);
+    return (int)once_runs;      /* it must be done when once() returns */
+}
+
+static void check_once(void)
+{
+    thread_t t[8];
+    for (int i = 0; i < 8; i++)
+        CHECK(thread_create(&t[i], once_worker, NULL) == 0);
+    for (int i = 0; i < 8; i++) {
+        int code = 0;
+        CHECK(thread_join(t[i], &code) == 0);
+        CHECK(code == 1);
+    }
+    CHECK(once_runs == 1);
+}
+
+static void check_futex_calls(void)
+{
+    static volatile uint32_t word = 5;
+    CHECK(futex_wait(&word, 6, 1000) == -EAGAIN);
+    CHECK(futex_wait(&word, 5, 10) == -ETIMEDOUT);
+    CHECK(futex_wake(&word, 10) == 0);
+    CHECK(futex_wait((volatile uint32_t *)((uintptr_t)&word + 1), 5, 0) == -EINVAL);
+    CHECK(futex_wait((volatile uint32_t *)0x1000, 0, 0) == -EFAULT);
+}
+
+/* -------------------------------------------- many threads, limits -- */
+
+static volatile uint32_t detached_left;
+
+static int quick_worker(void *argument)
+{
+    return (int)(intptr_t)argument & 0xff;
+}
+
+static int detached_worker(void *argument)
+{
+    (void)argument;
+    if (__atomic_sub_fetch(&detached_left, 1, __ATOMIC_RELEASE) == 0)
+        futex_wake(&detached_left, 1);
+    return 0;
+}
+
+/* Create and join `total` threads, `batch` at a time; false on a failure. */
+static bool many_threads(int total, int batch)
+{
+    thread_t t[64];
+    if (batch > 64)
+        batch = 64;
+    for (int done = 0; done < total; done += batch) {
+        int n = total - done < batch ? total - done : batch;
+        for (int i = 0; i < n; i++)
+            if (thread_create_sized(&t[i], quick_worker, (void *)(intptr_t)(done + i),
+                                    THREAD_STACK_MIN) != 0)
+                return false;
+        for (int i = 0; i < n; i++) {
+            int code = -1;
+            if (thread_join(t[i], &code) != 0 || code != ((done + i) & 0xff))
+                return false;
+        }
+    }
+    return true;
+}
+
+static void check_many_threads(void)
+{
+    CHECK(many_threads(2000, 32));
+
+    /* Detached threads clean up after themselves. */
+    detached_left = 500;
+    for (int i = 0; i < 500; i++) {
+        thread_t t;
+        int err;
+        while ((err = thread_create_sized(&t, detached_worker, NULL, THREAD_STACK_MIN)) == -EAGAIN)
+            yield();            /* the limit: wait for some to finish */
+        CHECK(err == 0);
+        if (err != 0)
+            return;
+        CHECK(thread_detach(t) == 0);
+    }
+    uint32_t left;
+    while ((left = __atomic_load_n(&detached_left, __ATOMIC_ACQUIRE)) != 0)
+        futex_wait(&detached_left, left, 1000);
+}
+
+static volatile uint32_t gate;
+
+static int gated_worker(void *argument)
+{
+    (void)argument;
+    while (__atomic_load_n(&gate, __ATOMIC_ACQUIRE) == 0)
+        futex_wait(&gate, 0, TIMEOUT_FOREVER);
+    return 3;
+}
+
+static bool find_entry(int64_t pid, struct process_entry *out);
+#define HANDLE_TABLE_ENTRIES 128        /* proc/object.h: per program */
+
+static volatile uint32_t gated_left;
+
+static int gated_worker_counted(void *argument)
+{
+    gated_worker(argument);
+    if (__atomic_sub_fetch(&gated_left, 1, __ATOMIC_RELEASE) == 0)
+        futex_wake(&gated_left, 1);
+    return 0;
+}
+
+static void check_thread_limit(void)
+{
+    /* 100 joinable threads (each holds a handle; the table has 128)... */
+    static thread_t t[100];
+    int joinable = 0, err = 0;
+    gate = 0;
+    while (joinable < 100 &&
+           (err = thread_create_sized(&t[joinable], gated_worker, NULL, THREAD_STACK_MIN)) == 0)
+        joinable++;
+    CHECK(joinable == 100);
+    /* Then detached ones up to the thread limit: 256 per program, the
+     * main thread included (proc/process.h). */
+    int detached = 0;
+    gated_left = 0;
+    for (;;) {
+        thread_t d;
+        __atomic_add_fetch(&gated_left, 1, __ATOMIC_RELAXED);
+        err = thread_create_sized(&d, gated_worker_counted, NULL, THREAD_STACK_MIN);
+        if (err != 0) {
+            __atomic_sub_fetch(&gated_left, 1, __ATOMIC_RELAXED);
+            break;
+        }
+        thread_detach(d);
+        detached++;
+    }
+    CHECK(err == -EAGAIN);
+    CHECK(1 + joinable + detached == 256);
+    __atomic_store_n(&gate, 1, __ATOMIC_RELEASE);
+    futex_wake(&gate, UINT32_MAX);
+    for (int i = 0; i < joinable; i++) {
+        int code = 0;
+        CHECK(thread_join(t[i], &code) == 0 && code == 3);
+    }
+    uint32_t left;
+    while ((left = __atomic_load_n(&gated_left, __ATOMIC_ACQUIRE)) != 0)
+        futex_wait(&gated_left, left, 1000);
+
+    /* No free handle: THREAD_CREATE fails as a whole - no thread starts
+     * (the count of this program's threads stays at 1). */
+    int shm[HANDLE_TABLE_ENTRIES];
+    int filled = 0;
+    while (filled < HANDLE_TABLE_ENTRIES && (shm[filled] = shm_create(4096)) >= 0)
+        filled++;
+    thread_t extra;
+    CHECK(thread_create(&extra, quick_worker, NULL) == -EMFILE);
+    struct process_entry e;
+    CHECK(find_entry(getpid(), &e) && e.threads == 1);
+    for (int i = 0; i < filled; i++)
+        handle_close(shm[i]);
+}
+
+/* Join with a timeout, and SYS_HANDLE_WAIT on a thread handle. */
+static int sleeper(void *argument)
+{
+    sleep_ms((uint64_t)(intptr_t)argument);
+    return 9;
+}
+
+static void check_join_timeout_and_wait(void)
+{
+    thread_t t;
+    CHECK(thread_create(&t, sleeper, (void *)(intptr_t)200) == 0);
+    CHECK(thread_join_timeout(t, NULL, 10) == -ETIMEDOUT);
+    struct handle_wait w = { .handle = t, .wanted = HANDLE_READABLE };
+    CHECK(handle_wait(&w, 1, 0) == 0);              /* not ended yet */
+    CHECK(handle_wait(&w, 1, 5000) == 1 && (w.ready & HANDLE_READABLE));
+    int code = 0;
+    CHECK(thread_join(t, &code) == 0 && code == 9);
+}
+
+/* Many threads using malloc at once. */
+static int malloc_worker(void *argument)
+{
+    unsigned seed = (unsigned)(uintptr_t)argument * 2654435761u;
+    void *blocks[32] = { 0 };
+    for (int i = 0; i < 3000; i++) {
+        seed = seed * 1103515245u + 12345u;
+        int slot = (int)(seed >> 16) % 32;
+        free(blocks[slot]);
+        size_t size = (seed >> 8) % 3000 + 1;
+        blocks[slot] = malloc(size);
+        if (blocks[slot] == NULL)
+            return 1;
+        memset(blocks[slot], slot, size);
+    }
+    for (int i = 0; i < 32; i++)
+        free(blocks[i]);
+    return 0;
+}
+
+static void check_malloc_threads(void)
+{
+    thread_t t[6];
+    for (int i = 0; i < 6; i++)
+        CHECK(thread_create(&t[i], malloc_worker, (void *)(intptr_t)(i + 1)) == 0);
+    for (int i = 0; i < 6; i++) {
+        int code = 1;
+        CHECK(thread_join(t[i], &code) == 0 && code == 0);
+    }
+    malloc_check();             /* stops the program if the heap is damaged */
+}
+
+/* One thread changes the working directory while another reads it: the
+ * reader must always see one whole name, never a mix of the two (the
+ * kernel copies it under a lock). */
+static volatile uint32_t cwd_stop;
+
+static int cwd_changer(void *argument)
+{
+    (void)argument;
+    for (int i = 0; !cwd_stop; i++)
+        chdir(i % 2 ? "/bin" : "/res/defaults");
+    return 0;
+}
+
+static void check_cwd_race(void)
+{
+    thread_t t;
+    cwd_stop = 0;
+    CHECK(thread_create(&t, cwd_changer, NULL) == 0);
+    int bad = 0;
+    for (int i = 0; i < 5000; i++) {
+        char cwd[FILE_PATH_MAX];
+        if (getcwd(cwd, sizeof cwd) < 0 ||
+            (strcmp(cwd, "/bin") != 0 && strcmp(cwd, "/res/defaults") != 0 &&
+             strcmp(cwd, "/") != 0))
+            bad++;
+    }
+    cwd_stop = 1;
+    CHECK(thread_join(t, NULL) == 0);
+    CHECK(bad == 0);
+    chdir("/");
+}
+
+/* ------------------------------------------- whole-program endings -- */
+
+static int run_child(const char *mode, int64_t kill_after_ms)
+{
+    const char *argv[] = { "threadtest", mode };
+    int64_t pid = spawn("threadtest", argv, 2);
+    if (pid < 0)
+        return (int)pid;
+    if (kill_after_ms >= 0) {
+        sleep_ms((uint64_t)kill_after_ms);
+        if (kill(pid) != 0)
+            return -12345;
+    }
+    int code = 0;
+    if (wait_child(pid, &code) < 0)
+        return -23456;
+    return code;
+}
+
+static void check_program_endings(void)
+{
+    CHECK(run_child("blocked", 100) == EXIT_KILLED);
+    CHECK(run_child("spin", 50) == EXIT_KILLED);
+    CHECK(run_child("exitrace", -1) == 42);
+    CHECK(run_child("crash", -1) == EXIT_CRASHED(14));
+    CHECK(run_child("lastexit", -1) == 7);
+    CHECK(run_child("suspendparent", -1) == 0);
+}
+
+/* Find a program in the process list; false if it is not there. */
+static bool find_entry(int64_t pid, struct process_entry *out)
+{
+    static struct process_entry list[PROCESS_LIST_MAX];
+    long n = process_list(list, PROCESS_LIST_MAX);
+    for (long i = 0; i < n; i++)
+        if (list[i].pid == pid) {
+            *out = list[i];
+            return true;
+        }
+    return false;
+}
+
+static void check_sched(void)
+{
+    CHECK(sched_get_priority(0) == PRIORITY_NORMAL);
+    CHECK(sched_set_priority(0, PRIORITY_LOW) == 0);
+    CHECK(sched_get_priority(0) == PRIORITY_LOW);
+    CHECK(sched_set_priority(0, PRIORITY_NORMAL) == 0);
+    CHECK(sched_set_priority(0, 4) == -EINVAL);
+    CHECK(process_suspend(0) == -EINVAL);
+    CHECK(process_suspend(999999) == -ESRCH);
+
+    struct account_entry me;
+    bool root = identity(&me) == 0 && me.uid == 0;
+    CHECK(sched_set_priority(0, PRIORITY_HIGH) == (root ? 0 : -EPERM));
+    CHECK(sched_set_priority(0, PRIORITY_NORMAL) == 0);
+
+    /* A child with four spinning threads: suspend it, see it stop using
+     * CPU time, resume it, see it go on; its priority follows. */
+    const char *argv[] = { "threadtest", "spin" };
+    int64_t pid = spawn("threadtest", argv, 2);
+    CHECK(pid > 0);
+    if (pid <= 0)
+        return;
+    sleep_ms(50);
+    struct process_entry e;
+    CHECK(find_entry(pid, &e) && e.threads == 5);
+    CHECK(sched_set_priority(pid, PRIORITY_IDLE) == 0);
+    CHECK(find_entry(pid, &e) && PROCESS_ENTRY_PRIORITY(e.flags) == PRIORITY_IDLE);
+    CHECK(process_suspend(pid) == 0);
+    sleep_ms(30);               /* everything that was running has stopped */
+    CHECK(find_entry(pid, &e) && (e.flags & PROCESS_ENTRY_SUSPENDED));
+    uint64_t before = e.cpu_time_ms;
+    sleep_ms(200);
+    CHECK(find_entry(pid, &e) && e.cpu_time_ms <= before + 2);
+    CHECK(process_resume(pid) == 0);
+    sleep_ms(200);
+    CHECK(find_entry(pid, &e) && !(e.flags & PROCESS_ENTRY_SUSPENDED));
+    /* Suspend again and kill it while suspended: the kill must win. */
+    CHECK(process_suspend(pid) == 0);
+    CHECK(kill(pid) == 0);
+    int code = 0;
+    CHECK(wait_child(pid, &code) >= 0 && code == EXIT_KILLED);
+}
+
+/* ------------------------------------------------- helper modes -- */
+
+static volatile uint32_t never;         /* nobody ever changes it */
+static mutex_t held = MUTEX_INIT;
+static cond_t never_signalled = COND_INIT;
+
+static int block_futex(void *a)
+{
+    (void)a;
+    while (never == 0)
+        futex_wait(&never, 0, TIMEOUT_FOREVER);
+    return 0;
+}
+static int block_mutex(void *a) { (void)a; mutex_lock(&held); return 0; }
+static int block_cond(void *a)
+{
+    (void)a;
+    mutex_t m = MUTEX_INIT;
+    mutex_lock(&m);
+    while (never == 0)
+        cond_wait(&never_signalled, &m);
+    return 0;
+}
+static int block_sleep(void *a)
+{
+    (void)a;
+    while (never == 0)
+        sleep_ms(100000);
+    return 0;
+}
+static int block_join(void *a)
+{
+    thread_t other;
+    (void)a;
+    if (thread_create(&other, block_futex, NULL) == 0)
+        thread_join(other, NULL);
+    return 0;
+}
+static int spin_forever(void *a)
+{
+    (void)a;
+    for (volatile uint64_t i = 0; never == 0; i++)
+        ;
+    return 0;
+}
+
+static int mode_blocked(void)
+{
+    thread_t t;
+    mutex_lock(&held);          /* block_mutex waits on it forever */
+    int (*kinds[])(void *) = { block_futex, block_mutex, block_cond, block_sleep, block_join };
+    for (int i = 0; i < 10; i++)
+        if (thread_create(&t, kinds[i % 5], NULL) != 0)
+            return 1;
+    for (;;)
+        futex_wait(&never, 0, TIMEOUT_FOREVER);
+}
+
+static int exit_soon(void *a) { (void)a; sleep_ms(20); exit(42); }
+
+static int mode_exitrace(void)
+{
+    thread_t t;
+    for (int i = 0; i < 4; i++)
+        if (thread_create(&t, spin_forever, NULL) != 0)
+            return 1;
+    if (thread_create(&t, exit_soon, NULL) != 0)
+        return 1;
+    for (;;)
+        yield();
+}
+
+static int crash_soon(void *a)
+{
+    (void)a;
+    sleep_ms(20);
+    *(volatile int *)0 = 1;     /* page fault: ends the whole program */
+    return 0;
+}
+
+static int mode_crash(void)
+{
+    thread_t t;
+    for (int i = 0; i < 3; i++)
+        if (thread_create(&t, spin_forever, NULL) != 0)
+            return 1;
+    if (thread_create(&t, crash_soon, NULL) != 0)
+        return 1;
+    for (;;)
+        sleep_ms(1000);
+}
+
+static int last_one(void *a) { (void)a; sleep_ms(30); thread_exit(7); }
+
+static int mode_lastexit(void)
+{
+    thread_t t;
+    if (thread_create(&t, last_one, NULL) != 0)
+        return 1;
+    thread_detach(t);
+    thread_exit(1);             /* not the last: the program goes on */
+}
+
+static int mode_spin(void)
+{
+    thread_t t;
+    for (int i = 0; i < 4; i++)
+        if (thread_create(&t, spin_forever, NULL) != 0)
+            return 1;
+    for (;;)
+        sleep_ms(1000);
+}
+
+int main(int argc, char **argv)
+{
+    const char *mode = argc > 1 ? argv[1] : "all";
+    if (strcmp(mode, "blocked") == 0)
+        return mode_blocked();
+    if (strcmp(mode, "exitrace") == 0)
+        return mode_exitrace();
+    if (strcmp(mode, "crash") == 0)
+        return mode_crash();
+    if (strcmp(mode, "lastexit") == 0)
+        return mode_lastexit();
+    if (strcmp(mode, "spin") == 0)
+        return mode_spin();
+    if (strcmp(mode, "suspendparent") == 0) {
+        struct process_entry e;
+        if (!find_entry(getpid(), &e) || e.parent_pid <= 0)
+            return 2;
+        return process_suspend(e.parent_pid) == -EPERM ? 0 : 1;
+    }
+    if (strcmp(mode, "many") == 0)
+        return many_threads((int)parse_or(argc > 2 ? argv[2] : NULL, 100), 32) ? 0 : 1;
+
+    check_basics_and_tls();
+    check_futex_calls();
+    check_mutex();
+    check_condvar();
+    check_once();
+    check_join_timeout_and_wait();
+    check_malloc_threads();
+    check_cwd_race();
+    check_many_threads();
+    check_thread_limit();
+    check_program_endings();
+    check_sched();
+    if (failures != 0) {
+        printf("threadtest: %d check(s) failed\n", failures);
+        return 1;
+    }
+    printf("threadtest: ok\n");
+    return 0;
+}

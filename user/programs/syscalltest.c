@@ -548,6 +548,78 @@ static void test_security(void)
     EXPECT(login_change((const char *)KERNEL_ADDRESS, NULL, NULL), -EPERM);
 }
 
+/* SYS_THREAD, SYS_FUTEX, SYS_SCHED (abi/thread.h): every bad argument
+ * gets its own answer, and nothing is started by a refused call. */
+static void test_threads(void)
+{
+    static _Alignas(16) uint8_t stack[4096];
+    uint64_t top = (uint64_t)(uintptr_t)(stack + sizeof stack);
+    uint64_t entry = (uint64_t)(uintptr_t)&test_basic;  /* never runs: every call fails */
+
+    EXPECT(syscall1(SYS_THREAD, 99), -EINVAL);
+    /* THREAD_CREATE (entry, argument, stack_top, tls) */
+    EXPECT(syscall5(SYS_THREAD, THREAD_CREATE, 0, 0, top, 0), -EINVAL);
+    EXPECT(syscall5(SYS_THREAD, THREAD_CREATE, KERNEL_ADDRESS, 0, top, 0), -EINVAL);
+    EXPECT(syscall5(SYS_THREAD, THREAD_CREATE, NONCANONICAL, 0, top, 0), -EINVAL);
+    EXPECT(syscall5(SYS_THREAD, THREAD_CREATE, entry, 0, 0, 0), -EINVAL);
+    EXPECT(syscall5(SYS_THREAD, THREAD_CREATE, entry, 0, top - 8, 0), -EINVAL);  /* misaligned */
+    EXPECT(syscall5(SYS_THREAD, THREAD_CREATE, entry, 0, KERNEL_ADDRESS, 0), -EINVAL);
+    EXPECT(syscall5(SYS_THREAD, THREAD_CREATE, entry, 0, NONCANONICAL, 0), -EINVAL);
+    EXPECT(syscall5(SYS_THREAD, THREAD_CREATE, entry, 0, top, KERNEL_ADDRESS), -EINVAL);
+    EXPECT(syscall5(SYS_THREAD, THREAD_CREATE, entry, 0, top, NONCANONICAL), -EINVAL);
+    EXPECT(syscall5(SYS_THREAD, THREAD_CREATE, entry, 0, 0x2000, 0), -EFAULT);   /* unmapped */
+    EXPECT(syscall5(SYS_THREAD, THREAD_CREATE, entry, 0, 0x401000, 0), -EFAULT); /* code: read-only */
+    /* THREAD_JOIN (handle, int *code, timeout) */
+    EXPECT(syscall4(SYS_THREAD, THREAD_JOIN, 99, 0, 0), -EBADF);
+    EXPECT(syscall4(SYS_THREAD, THREAD_JOIN, -1, 0, 0), -EBADF);
+    EXPECT(syscall4(SYS_THREAD, THREAD_JOIN, 0x100000000ull, 0, 0), -EBADF);
+    EXPECT(syscall4(SYS_THREAD, THREAD_JOIN, 0, KERNEL_ADDRESS, 0), -EFAULT);
+    int shm = shm_create(4096);
+    EXPECT(shm >= 0, 1);
+    EXPECT(syscall4(SYS_THREAD, THREAD_JOIN, shm, 0, 0), -EBADF);   /* not a thread */
+    EXPECT(syscall2(SYS_THREAD, THREAD_DETACH, shm), -EBADF);
+    EXPECT(handle_close(shm), 0);
+    EXPECT(syscall2(SYS_THREAD, THREAD_DETACH, 99), -EBADF);
+    EXPECT(syscall1(SYS_THREAD, THREAD_SELF) > 0, 1);
+    EXPECT(syscall2(SYS_THREAD, THREAD_SET_TLS, KERNEL_ADDRESS), -EINVAL);
+    EXPECT(syscall2(SYS_THREAD, THREAD_SET_TLS, NONCANONICAL), -EINVAL);
+    /* THREAD_EXIT with a bad unmap address: refused, the thread goes on. */
+    EXPECT(syscall3(SYS_THREAD, THREAD_EXIT, 0, 0x1000), -EINVAL);
+
+    /* SYS_FUTEX (op, address, a, b) */
+    static volatile uint32_t word = 1;
+    EXPECT(syscall4(SYS_FUTEX, 9, &word, 1, 0), -EINVAL);
+    EXPECT(syscall4(SYS_FUTEX, FUTEX_WAIT, (uintptr_t)&word + 2, 1, 0), -EINVAL);
+    EXPECT(syscall4(SYS_FUTEX, FUTEX_WAIT, KERNEL_ADDRESS, 1, 0), -EINVAL);
+    EXPECT(syscall4(SYS_FUTEX, FUTEX_WAIT, 0x0000800000000000ull - 2, 1, 0), -EINVAL);
+    EXPECT(syscall4(SYS_FUTEX, FUTEX_WAIT, 0x1000, 1, 0), -EFAULT);
+    EXPECT(syscall4(SYS_FUTEX, FUTEX_WAIT, &word, 0x100000001ull, 0), -EINVAL);
+    EXPECT(syscall4(SYS_FUTEX, FUTEX_WAIT, &word, 2, 0), -EAGAIN);
+    EXPECT(syscall4(SYS_FUTEX, FUTEX_WAIT, &word, 1, 0), -ETIMEDOUT);
+    EXPECT(syscall4(SYS_FUTEX, FUTEX_WAIT, entry & ~3ull, 0, 0) == -EAGAIN ||
+           syscall4(SYS_FUTEX, FUTEX_WAIT, entry & ~3ull, 0, 0) == -ETIMEDOUT, 1); /* reading code is fine */
+    EXPECT(syscall3(SYS_FUTEX, FUTEX_WAKE, (uintptr_t)&word + 1, 1), -EINVAL);
+    EXPECT(syscall3(SYS_FUTEX, FUTEX_WAKE, KERNEL_ADDRESS, 1), -EINVAL);
+    EXPECT(syscall3(SYS_FUTEX, FUTEX_WAKE, &word, 0), 0);
+    EXPECT(syscall3(SYS_FUTEX, FUTEX_WAKE, 0x1000, 5), 0);      /* never read: nobody there */
+
+    /* SYS_SCHED (op, pid, a) */
+    EXPECT(syscall2(SYS_SCHED, 9, 0), -EINVAL);
+    EXPECT(syscall2(SYS_SCHED, SCHED_GET_PRIORITY, 0), PRIORITY_NORMAL);
+    EXPECT(syscall2(SYS_SCHED, SCHED_GET_PRIORITY, getpid()), PRIORITY_NORMAL);
+    EXPECT(syscall2(SYS_SCHED, SCHED_GET_PRIORITY, 999999), -ESRCH);
+    EXPECT(syscall2(SYS_SCHED, SCHED_GET_PRIORITY, -5), -ESRCH);
+    EXPECT(syscall3(SYS_SCHED, SCHED_SET_PRIORITY, 0, 4), -EINVAL);
+    EXPECT(syscall3(SYS_SCHED, SCHED_SET_PRIORITY, 0, (uint64_t)-1), -EINVAL);
+    EXPECT(syscall3(SYS_SCHED, SCHED_SET_PRIORITY, 999999, PRIORITY_LOW), -ESRCH);
+    EXPECT(syscall3(SYS_SCHED, SCHED_SET_PRIORITY, 0, PRIORITY_NORMAL), 0);
+    EXPECT(syscall2(SYS_SCHED, SCHED_SUSPEND, 0), -EINVAL);
+    EXPECT(syscall2(SYS_SCHED, SCHED_SUSPEND, getpid()), -EINVAL);
+    EXPECT(syscall2(SYS_SCHED, SCHED_SUSPEND, 999999), -ESRCH);
+    EXPECT(syscall2(SYS_SCHED, SCHED_RESUME, 999999), -ESRCH);
+    EXPECT(syscall2(SYS_SCHED, SCHED_RESUME, getpid()), -EINVAL);
+}
+
 int main(int argc, char **argv)
 {
     /* `syscalltest end PID`: end that program with SYS_PROCESS_END and
@@ -559,6 +631,23 @@ int main(int argc, char **argv)
             return 255;
         int result = process_end(pid);
         return result < 0 ? -result : 0;
+    }
+    /* `syscalltest sched PID`: try to lower that program's priority, then
+     * to suspend it (SYS_SCHED); the exit code is 0 if both worked, else
+     * the first error number. Resumes it again if it was suspended. The
+     * kernel's security test points this at the protected service. */
+    if (argc == 3 && strcmp(argv[1], "sched") == 0) {
+        int64_t pid;
+        if (!parse_int(argv[2], &pid))
+            return 255;
+        int64_t r = syscall3(SYS_SCHED, SCHED_SET_PRIORITY, (uint64_t)pid, PRIORITY_LOW);
+        if (r < 0)
+            return (int)-r;
+        r = syscall2(SYS_SCHED, SCHED_SUSPEND, (uint64_t)pid);
+        if (r < 0)
+            return (int)-r;
+        syscall2(SYS_SCHED, SCHED_RESUME, (uint64_t)pid);
+        return 0;
     }
     /* `syscalltest taskman`: only the task manager's calls (the kernel's
      * task manager tests run this; the full run covers everything). */
@@ -577,6 +666,7 @@ int main(int argc, char **argv)
     test_system_info();
     test_task_manager();
     test_security();
+    test_threads();
     printf("syscalltest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures;
 }

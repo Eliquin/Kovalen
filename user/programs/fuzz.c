@@ -22,7 +22,14 @@
  * disconnection, forgetting a network or switching the radio. Calls that
  * can wait get a zero timeout
  * (also SYS_NET's ping); sockets are all non-blocking and only reach
- * closed ports of this machine (shape_socket).
+ * closed ports of this machine (shape_socket). Threads (shape_thread):
+ * THREAD_EXIT is never made (it could end the run, or unmap the buffer),
+ * and every new thread starts at fuzz_thread_entry, which only ends
+ * itself - a random entry point would crash the whole program - while
+ * its stack and FS base stay random, to test the kernel's checks. Futex
+ * waits and joins get a zero timeout. SYS_SCHED suspends, resumes and
+ * changes the priority only of this program (others' would be disturbed;
+ * suspending itself is refused).
  *
  * Run it as an ordinary user: then it can damage nothing but its own
  * files in /tmp (fz*), which it deletes at the end. Exit code 0 = it got
@@ -33,6 +40,20 @@
 #include "abi/security.h"
 
 static uint64_t state;
+
+/* Where fuzzed threads start: end at once, touching neither the stack
+ * nor FS (both are random values that the kernel merely checked). */
+void fuzz_thread_entry(void);
+__asm__(".text\n"
+        ".global fuzz_thread_entry\n"
+        "fuzz_thread_entry:\n"
+        "    mov $71, %eax\n"          /* SYS_THREAD */
+        "    mov $1, %edi\n"           /* THREAD_EXIT */
+        "    xor %esi, %esi\n"         /* code 0 */
+        "    xor %edx, %edx\n"         /* unmap nothing */
+        "    syscall\n"
+        "    ud2\n");
+_Static_assert(SYS_THREAD == 71 && THREAD_EXIT == 1, "fuzz_thread_entry's numbers");
 
 static uint64_t next(void)                  /* xorshift64* */
 {
@@ -84,6 +105,26 @@ static uint64_t argument(void)
 }
 
 /* Sometimes fill the buffer with garbage: it is passed as a struct. */
+static void shape_thread(uint64_t n, uint64_t *a)
+{
+    if (n == SYS_THREAD) {
+        if (a[0] == THREAD_EXIT)
+            a[0] = THREAD_SELF;
+        if (a[0] == THREAD_CREATE)
+            a[1] = (uint64_t)(uintptr_t)fuzz_thread_entry;
+        if (a[0] == THREAD_JOIN)
+            a[3] = 0;                               /* never wait */
+    } else if (n == SYS_FUTEX) {
+        if (a[0] == FUTEX_WAIT)
+            a[3] = below(2);                        /* 0 or 1 ms */
+    } else {                                        /* SYS_SCHED */
+        if (a[0] != SCHED_GET_PRIORITY)
+            a[1] = below(2) ? 0 : (uint64_t)getpid();
+        if (a[0] == SCHED_SET_PRIORITY && a[2] < PRIORITY_NORMAL)
+            a[2] = PRIORITY_NORMAL;                 /* don't slow the run down */
+    }
+}
+
 static void stir_buffer(void)
 {
     size_t at = below(sizeof buffer - 256);
@@ -183,9 +224,18 @@ int main(int argc, char **argv)
             if (a[0] == SECURITY_SERVICE_WAIT)
                 a[2] = 0;
             break;
+        case SYS_THREAD: case SYS_FUTEX: case SYS_SCHED:
+            if (below(2) == 0)
+                a[0] = below(8);                    /* mostly real operations */
+            shape_thread(n, a);
+            break;
         default: break;
         }
-        syscall5(n, a[0], a[1], a[2], a[3], a[4]);
+        int64_t result = syscall5(n, a[0], a[1], a[2], a[3], a[4]);
+        /* A thread made: let its handle go, or the table fills up with
+         * them and every later call that needs a handle just fails. */
+        if (n == SYS_THREAD && a[0] == THREAD_CREATE && result >= 0)
+            syscall2(SYS_THREAD, THREAD_DETACH, result);
     }
 
     /* Tidy up what it may have made (as itself: only its own). */

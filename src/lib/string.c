@@ -2,43 +2,140 @@
  * string.c - our own versions of the classic C memory/text functions.
  *
  * PERFORMANCE NOTE
- * memcpy and memset are called constantly (copying buffers, clearing pages,
- * scrolling the screen), so they are worth making fast. Modern x86 CPUs have
- * a feature called "ERMS" (Enhanced REP MOVSB/STOSB): the single instructions
- * "rep movsb" (copy RCX bytes from [RSI] to [RDI]) and "rep stosb" (fill RCX
- * bytes at [RDI] with AL) are implemented in the CPU's microcode and copy
- * whole cache lines at a time. For most sizes they are as fast as a
- * hand-written SIMD loop, and they are tiny and easy to read.
+ * memcpy, memset and memmove are called constantly (copying buffers,
+ * clearing pages, scrolling the screen), so they are worth making fast -
+ * on real CPUs AND under emulation, where LearnOS spends most of its life
+ * (QEMU without hardware virtualisation, and every test run).
+ *
+ * The obvious tiny version is `rep movsb` / `rep stosb`: on modern CPUs
+ * ("ERMS") the microcode moves whole cache lines at a time. But an
+ * emulator executes a `rep movsb` one BYTE per step, about ten times
+ * slower than a loop of 8-byte moves, and slower still than 16-byte SSE
+ * moves, which it translates into the host's own vector instructions.
+ * (Debt K10: a terminal scrolling a full screen spent most of its time
+ * here.) So this file copies in big pieces:
+ *
+ *   user programs   16-byte SSE loads and stores, four per loop turn
+ *                   (programs may use SSE: the kernel saves those registers
+ *                   for every thread; the compiler defines __SSE2__)
+ *   the kernel      `rep movsq` / `rep stosq` for the 8-byte words, then
+ *                   the few bytes left (the kernel is built without SSE:
+ *                   its interrupt handlers don't save those registers)
+ *
+ * Short copies (under 16 bytes) use a few overlapping word moves instead
+ * of a loop. Every piece is read with an unaligned, "may_alias" type, so
+ * any address works and the compiler can't assume anything about what
+ * the bytes are; -fno-tree-loop-distribute-patterns (in the GNUmakefile)
+ * keeps it from turning these very loops back into calls to memcpy.
+ * tests/host/string_test.c checks all three against simple byte loops
+ * for every size and alignment up to a few hundred bytes, and overlaps
+ * in both directions.
  */
 #define LIB_STRING_IMPL     /* define the real functions, not the builtin aliases */
 #include "lib/string.h"
 #include <stdint.h>
 
+typedef uint64_t u64_any __attribute__((may_alias, aligned(1)));
+typedef uint32_t u32_any __attribute__((may_alias, aligned(1)));
+typedef uint16_t u16_any __attribute__((may_alias, aligned(1)));
+#if defined(__SSE2__)
+typedef char v16_any __attribute__((vector_size(16), may_alias, aligned(1)));
+#endif
+
+/*
+ * Copy n <= 16 bytes with at most two (possibly overlapping) loads per
+ * size class, all loads before all stores - so it is also correct when
+ * the areas overlap, which memmove relies on.
+ */
+static inline void copy_small(uint8_t *d, const uint8_t *s, size_t n)
+{
+    if (n >= 8) {
+        uint64_t a = *(const u64_any *)s, b = *(const u64_any *)(s + n - 8);
+        *(u64_any *)d = a;
+        *(u64_any *)(d + n - 8) = b;
+    } else if (n >= 4) {
+        uint32_t a = *(const u32_any *)s, b = *(const u32_any *)(s + n - 4);
+        *(u32_any *)d = a;
+        *(u32_any *)(d + n - 4) = b;
+    } else if (n >= 2) {
+        uint16_t a = *(const u16_any *)s, b = *(const u16_any *)(s + n - 2);
+        *(u16_any *)d = a;
+        *(u16_any *)(d + n - 2) = b;
+    } else if (n == 1) {
+        *d = *s;
+    }
+}
+
+/* Copy n > 16 bytes FORWARDS: safe when dest is below src even if they
+ * overlap (each piece is loaded before it is stored, and later pieces
+ * lie higher). */
+static void copy_forward(uint8_t *d, const uint8_t *s, size_t n)
+{
+#if defined(__SSE2__)
+    const uint8_t *s_end = s + n;
+    uint8_t *d_end = d + n;
+    v16_any tail = *(const v16_any *)(s_end - 16);  /* the last 16, saved first */
+    while (n >= 64) {
+        v16_any a = *(const v16_any *)s, b = *(const v16_any *)(s + 16);
+        v16_any c = *(const v16_any *)(s + 32), e = *(const v16_any *)(s + 48);
+        *(v16_any *)d = a;
+        *(v16_any *)(d + 16) = b;
+        *(v16_any *)(d + 32) = c;
+        *(v16_any *)(d + 48) = e;
+        s += 64;
+        d += 64;
+        n -= 64;
+    }
+    while (n > 16) {
+        *(v16_any *)d = *(const v16_any *)s;
+        s += 16;
+        d += 16;
+        n -= 16;
+    }
+    *(v16_any *)(d_end - 16) = tail;                /* 1..16 bytes, overlapping */
+#else
+    size_t words = n / 8;
+    __asm__ volatile ("rep movsq"
+                      : "+D"(d), "+S"(s), "+c"(words)
+                      :
+                      : "memory");
+    /* rep movsq left d and s just after the last word. */
+    for (size_t left = n % 8; left > 0; left--)
+        *d++ = *s++;
+#endif
+}
+
+/* Copy n > 16 bytes BACKWARDS, last piece first: safe when dest is above
+ * src even if they overlap (the mirror image of copy_forward). */
+static void copy_backward(uint8_t *d, const uint8_t *s, size_t n)
+{
+#if defined(__SSE2__)
+    v16_any head = *(const v16_any *)s;             /* the first 16, saved first */
+    uint8_t *d_start = d;
+    while (n > 16) {
+        n -= 16;
+        *(v16_any *)(d + n) = *(const v16_any *)(s + n);
+    }
+    *(v16_any *)d_start = head;
+#else
+    uint64_t head = *(const u64_any *)s;
+    uint8_t *d_start = d;
+    while (n > 8) {
+        n -= 8;
+        *(u64_any *)(d + n) = *(const u64_any *)(s + n);
+    }
+    *(u64_any *)d_start = head;                     /* covers the first 1..8 */
+#endif
+}
+
 /* Copy n bytes from src to dest. The two areas must not overlap. */
 void *memcpy(void *dest, const void *src, size_t n)
 {
-    void *original_dest = dest;
-    /*
-     * "+D", "+S", "+c": the instruction reads AND changes RDI, RSI and RCX,
-     * so we tell the compiler those variables are both input and output.
-     * "memory": the instruction writes memory the compiler can't see.
-     */
-    __asm__ volatile ("rep movsb"
-                      : "+D"(dest), "+S"(src), "+c"(n)
-                      :
-                      : "memory");
-    return original_dest;
-}
-
-/* Fill n bytes at dest with the same byte value. */
-void *memset(void *dest, int value, size_t n)
-{
-    void *original_dest = dest;
-    __asm__ volatile ("rep stosb"
-                      : "+D"(dest), "+c"(n)
-                      : "a"(value)
-                      : "memory");
-    return original_dest;
+    if (n <= 16)
+        copy_small(dest, src, n);
+    else
+        copy_forward(dest, src, n);
+    return dest;
 }
 
 /* Like memcpy, but safe even if the two areas overlap. */
@@ -46,51 +143,63 @@ void *memmove(void *dest, const void *src, size_t n)
 {
     uint8_t *d = dest;
     const uint8_t *s = src;
-
     if (d == s || n == 0)
         return dest;
+    if (n <= 16)
+        copy_small(d, s, n);            /* loads all before storing */
+    else if (d < s || d >= s + n)
+        copy_forward(d, s, n);          /* dest below (or apart): front first */
+    else
+        copy_backward(d, s, n);         /* dest inside src: back first */
+    return dest;
+}
 
-    if (d < s || d >= s + n) {
-        /* No harmful overlap: copying front to back is safe. */
-        return memcpy(dest, src, n);
-    }
-
-    /*
-     * dest is inside [src, src+n): copying forwards would overwrite bytes
-     * we haven't read yet. The work must go from the END backwards.
-     *
-     * Fast way: copy the area in blocks of `gap` = dest - src bytes, last
-     * block first. A block of at most `gap` bytes never overlaps its own
-     * destination, so each one is an ordinary (fast, forward) memcpy; and
-     * going from the end, no block overwrites source bytes still to be
-     * read. Worth it once blocks are big enough for rep movsb to stream
-     * (the CPU's fast-string microcode works FORWARDS only).
-     */
-    size_t gap = (size_t)(d - s);
-    if (gap >= 64) {
-        size_t left = n;
-        while (left > 0) {
-            size_t block = left < gap ? left : gap;
-            left -= block;
-            memcpy(d + left, s + left, block);
+/* Fill n bytes with `value`. */
+void *memset(void *dest, int value, size_t n)
+{
+    uint8_t *d = dest;
+    uint64_t pattern = 0x0101010101010101ull * (uint8_t)value;
+    if (n < 16) {
+        if (n >= 8) {
+            *(u64_any *)d = pattern;
+            *(u64_any *)(d + n - 8) = pattern;
+        } else if (n >= 4) {
+            *(u32_any *)d = (uint32_t)pattern;
+            *(u32_any *)(d + n - 4) = (uint32_t)pattern;
+        } else {
+            for (size_t i = 0; i < n; i++)
+                d[i] = (uint8_t)value;
         }
         return dest;
     }
-
-    /*
-     * Small gap (e.g. inserting one character in a line): set the
-     * "direction flag" (std) so rep movsb walks DOWN through memory,
-     * starting at the last byte. Always clear it again (cld): the C
-     * compiler assumes it is 0.
-     */
-    const uint8_t *s_last = s + n - 1;
-    uint8_t *d_last = d + n - 1;
-    __asm__ volatile ("std\n"
-                      "rep movsb\n"
-                      "cld"
-                      : "+D"(d_last), "+S"(s_last), "+c"(n)
-                      :
+#if defined(__SSE2__)
+    v16_any v;
+    for (int i = 0; i < 16; i++)
+        v[i] = (char)value;
+    uint8_t *end = d + n;
+    while (n >= 64) {
+        *(v16_any *)d = v;
+        *(v16_any *)(d + 16) = v;
+        *(v16_any *)(d + 32) = v;
+        *(v16_any *)(d + 48) = v;
+        d += 64;
+        n -= 64;
+    }
+    while (n > 16) {
+        *(v16_any *)d = v;
+        d += 16;
+        n -= 16;
+    }
+    *(v16_any *)(end - 16) = v;
+#else
+    uint8_t *end = d + n;
+    size_t words = n / 8;
+    __asm__ volatile ("rep stosq"
+                      : "+D"(d), "+c"(words)
+                      : "a"(pattern)
                       : "memory");
+    *(u64_any *)(end - 8) = pattern;    /* the last 0..7 bytes, overlapping */
+#endif
     return dest;
 }
 

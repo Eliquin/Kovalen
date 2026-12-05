@@ -374,7 +374,9 @@ int64_t sys_terminal_open(uint64_t cwd_address, uint64_t a2, uint64_t a3, uint64
         return -ENOMEM;
     /* By default the caller's own folder (a terminal opened from the
      * desktop starts in the person's home). */
-    strlcpy(start->cwd, self->cwd[0] == '/' ? self->cwd : "/", sizeof start->cwd);
+    char self_cwd[FILE_PATH_MAX];
+    process_get_cwd(self, self_cwd);
+    strlcpy(start->cwd, self_cwd[0] == '/' ? self_cwd : "/", sizeof start->cwd);
     if (cwd_address != 0) {
         char typed[FILE_PATH_MAX];
         long n = copy_string_from_user(typed, (const char *)cwd_address, sizeof typed);
@@ -382,7 +384,7 @@ int64_t sys_terminal_open(uint64_t cwd_address, uint64_t a2, uint64_t a3, uint64
             kfree(start);
             return n;
         }
-        if (typed[0] != '\0' && vfs_join(self->cwd, typed, start->cwd) < 0)
+        if (typed[0] != '\0' && vfs_join(self_cwd, typed, start->cwd) < 0)
             strlcpy(start->cwd, "/", sizeof start->cwd);
     }
 
@@ -444,7 +446,7 @@ int64_t sys_terminal_read(uint64_t h, uint64_t buffer, uint64_t capacity, uint64
     if (!user_range_ok(buffer, capacity))
         return -EFAULT;
     struct kobject *object;
-    int err = handle_get(&process_current()->handles, (int)h, KOBJECT_TERMINAL, RIGHT_READ,
+    int err = handle_get(&process_current()->handles, handle_from_user(h), KOBJECT_TERMINAL, RIGHT_READ,
                          &object, NULL);
     if (err < 0)
         return err;
@@ -498,7 +500,7 @@ int64_t sys_terminal_write(uint64_t h, uint64_t data, uint64_t size, uint64_t ki
         size = WRITE_CHUNK - WRITE_CHUNK % (kind == TERMINAL_INPUT_KEYS
                                             ? sizeof(struct input_event) : 1);
     struct kobject *object;
-    int err = handle_get(&process_current()->handles, (int)h, KOBJECT_TERMINAL, RIGHT_WRITE,
+    int err = handle_get(&process_current()->handles, handle_from_user(h), KOBJECT_TERMINAL, RIGHT_WRITE,
                          &object, NULL);
     if (err < 0)
         return err;
