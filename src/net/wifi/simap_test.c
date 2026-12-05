@@ -1,0 +1,991 @@
+/*
+ * simap_test.c - a simulated Wi-Fi access point, and the tests that connect
+ * LearnOS's station layer to it.
+ *
+ * WHY
+ * QEMU cannot emulate a Wi-Fi card, but everything above the driver -
+ * scanning, authentication, association, the WPA2 4-way handshake, CCMP,
+ * 802.11 <-> Ethernet, DHCP and ping over the air - can be tested against
+ * a pretend card whose "air" is this file. The fake device implements
+ * struct wifi_hw_ops (wifi.h) like a real driver; behind it sit three
+ * access points:
+ *
+ *   "LearnOS-Test"   WPA2-Personal (CCMP), passphrase "correct horse battery",
+ *                    channel 6, with a router at 192.168.77.1 that runs a
+ *                    DHCP server and answers ARP and ping
+ *   "LearnOS-Open"   an open network, channel 36 (5 GHz)
+ *   "LearnOS-WPA3"   WPA3-only (SAE): LearnOS must refuse it, clearly
+ *
+ * The access point's side of the handshake is written here independently
+ * of the station's code (eapol.c): the frames are built byte by byte from
+ * the standard's layout, so a mistake in the station's frame code can't
+ * hide behind the same mistake on the other side. Only the vector-tested
+ * primitives (PRF, HMAC-SHA-1, AES key wrap, CCMP) are shared.
+ *
+ * At the end the device is detached; the netdev "wlan0" stays (netdevs
+ * can't be removed) with its link down, so the other network tests see
+ * the machine as before.
+ */
+#include "test/ktest.h"
+#include "net/wifi/wifi.h"
+#include "net/wifi/wifi_log.h"
+#include "net/wifi/ieee80211.h"
+#include "net/wifi/wpa_crypto.h"
+#include "net/net.h"
+#include "drivers/net/netdev.h"
+#include "drivers/timer.h"
+#include "fs/vfs.h"
+#include "proc/process.h"
+#include "proc/cred.h"
+#include "sched/thread.h"
+#include "sync/spinlock.h"
+#include "mm/kheap.h"
+#include "lib/aes.h"
+#include "lib/sha1.h"
+#include "lib/sha256.h"
+#include "lib/kprintf.h"
+#include "lib/random.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+
+#define SIM_PASSPHRASE  "correct horse battery"
+#define SIM_GATEWAY     NET_IPV4(192, 168, 77, 1)
+#define SIM_CLIENT      NET_IPV4(192, 168, 77, 50)
+#define SIM_STORE       "/tmp/wifi-test-networks"
+#define QUEUE_MAX       48
+
+static const uint8_t ap_bssid[3][6] = {
+    { 0x02, 0x11, 0x22, 0x33, 0x44, 0x01 },
+    { 0x02, 0x11, 0x22, 0x33, 0x44, 0x02 },
+    { 0x02, 0x11, 0x22, 0x33, 0x44, 0x03 },
+};
+static const char *const ap_ssid[3] = { "LearnOS-Test", "LearnOS-Open", "LearnOS-WPA3" };
+static const uint8_t ap_channel[3] = { 6, 36, 11 };
+static const int ap_signal[3] = { -48, -63, -70 };
+static const uint8_t router_mac[6] = { 0x02, 0x77, 0x77, 0x77, 0x77, 0x01 };
+
+/* The AP's RSN element: CCMP/CCMP/PSK (and for the WPA3 one: SAE, MFPR). */
+static const uint8_t rsn_psk[] = { 48, 20, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC, 4,
+                                   1, 0, 0x00, 0x0F, 0xAC, 2, 0x00, 0x00 };
+static const uint8_t rsn_sae[] = { 48, 20, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC, 4,
+                                   1, 0, 0x00, 0x0F, 0xAC, 8, 0xC0, 0x00 };
+
+struct queued {
+    uint64_t at_ms;
+    size_t length;
+    uint8_t channel;
+    int8_t signal;
+    uint8_t frame[1600];
+};
+
+static struct sim {
+    struct wifi_hw hw;
+    struct spinlock lock;
+    struct queued *queue;               /* frames "in the air" toward the station */
+    size_t queued;
+    bool fail_start, beacons_off, wrong_mic_seen, started;
+    int joined;                         /* which AP, -1 none */
+    bool associated, keys_ready;
+    uint8_t sta_mac[6];
+    uint8_t pmk[WPA_PMK_LEN], anonce[32];
+    struct wpa_ptk ptk;
+    uint8_t gtk[16];
+    unsigned gtk_id;
+    uint64_t replay, tx_pn, group_pn, rx_pn;
+    uint16_t sequence;
+    uint64_t next_beacon_ms, scan_done_at;
+    bool scanning;
+    unsigned msg1_sent, eapol_tx, auth_rx, assoc_rx, deauth_rx, data_rx, mic_failures;
+    unsigned dhcp_acks, pings, group_msg2_rx, arp_replies_seen;
+    uint8_t assoc_rsn[64];
+    size_t assoc_rsn_len;
+    uint32_t sta_ip;
+} sim = { .lock = SPINLOCK_INIT("simap") };
+
+/* ------------------------------------------------------- the pretend air -- */
+
+static void air(const uint8_t *frame, size_t length, unsigned delay_ms)
+{
+    if (sim.queued == QUEUE_MAX || length > sizeof sim.queue[0].frame)
+        return;
+    struct queued *q = &sim.queue[sim.queued++];
+    q->at_ms = timer_uptime_ms() + delay_ms;
+    q->length = length;
+    memcpy(q->frame, frame, length);
+    int which = sim.joined >= 0 ? sim.joined : 0;
+    for (int i = 0; i < 3; i++)
+        if (memcmp(frame + 10, ap_bssid[i], 6) == 0)
+            which = i;
+    q->channel = ap_channel[which];
+    q->signal = (int8_t)ap_signal[which];
+}
+
+static void header(uint8_t *f, uint8_t fc0, uint8_t fc1, const uint8_t *a1, const uint8_t *a2,
+                   const uint8_t *a3)
+{
+    memset(f, 0, WLAN_HDR_LEN);
+    f[0] = fc0;
+    f[1] = fc1;
+    memcpy(f + 4, a1, 6);
+    memcpy(f + 10, a2, 6);
+    memcpy(f + 16, a3, 6);
+    le16_put(f + 22, (uint16_t)(sim.sequence++ << 4));
+}
+
+static size_t beacon(int ap, uint8_t subtype, const uint8_t *to, uint8_t *f)
+{
+    static const uint8_t broadcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    header(f, subtype, 0, to ? to : broadcast, ap_bssid[ap], ap_bssid[ap]);
+    size_t n = WLAN_HDR_LEN;
+    le64_put(f + n, timer_uptime_ms() * 1000);
+    le16_put(f + n + 8, 100);
+    le16_put(f + n + 10, WLAN_CAP_ESS | (ap != 1 ? WLAN_CAP_PRIVACY : 0));
+    n += 12;
+    size_t len = strlen(ap_ssid[ap]);
+    f[n++] = WLAN_EID_SSID;
+    f[n++] = (uint8_t)len;
+    memcpy(f + n, ap_ssid[ap], len);
+    n += len;
+    static const uint8_t rates_g[] = { WLAN_EID_RATES, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12,
+                                       0x18, 0x24, WLAN_EID_EXT_RATES, 4, 0x30, 0x48, 0x60, 0x6c };
+    static const uint8_t rates_a[] = { WLAN_EID_RATES, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48,
+                                       0x60, 0x6c };
+    if (ap_channel[ap] <= 14) {
+        memcpy(f + n, rates_g, sizeof rates_g);
+        n += sizeof rates_g;
+        f[n++] = WLAN_EID_DS_PARAMS;
+        f[n++] = 1;
+        f[n++] = ap_channel[ap];
+    } else {
+        memcpy(f + n, rates_a, sizeof rates_a);
+        n += sizeof rates_a;
+    }
+    f[n++] = WLAN_EID_TIM;
+    f[n++] = 4;
+    f[n++] = 0;
+    f[n++] = 2;                         /* DTIM period */
+    f[n++] = 0;
+    f[n++] = 0;
+    if (ap == 0) {
+        memcpy(f + n, rsn_psk, sizeof rsn_psk);
+        n += sizeof rsn_psk;
+    } else if (ap == 2) {
+        memcpy(f + n, rsn_sae, sizeof rsn_sae);
+        n += sizeof rsn_sae;
+    }
+    return n;
+}
+
+/* ------------------------------------------------ the AP's 4-way handshake -- */
+
+static void ap_data(const uint8_t *dest, const uint8_t *source, uint16_t type,
+                    const uint8_t *payload, size_t length, bool qos)
+{
+    uint8_t f[1600], plain[1600];
+    bool group = dest[0] & 1;
+    bool protect = sim.keys_ready;
+    header(f, qos ? WLAN_QOS_DATA : WLAN_DATA, WLAN_FC1_FROM_DS | (protect ? WLAN_FC1_PROTECTED : 0),
+           dest, ap_bssid[0], source);
+    size_t h = WLAN_HDR_LEN;
+    if (qos) {
+        f[24] = 0;                      /* TID 0 */
+        f[25] = 0;
+        h += 2;
+    }
+    static const uint8_t snap[6] = { 0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00 };
+    memcpy(plain, snap, 6);
+    plain[6] = (uint8_t)(type >> 8);
+    plain[7] = (uint8_t)type;
+    memcpy(plain + 8, payload, length);
+    size_t body = length + 8;
+    if (protect) {
+        if (group)
+            ccmp_encrypt(sim.gtk, ++sim.group_pn, sim.gtk_id, f, h, plain, body, f + h);
+        else
+            ccmp_encrypt(sim.ptk.tk, ++sim.tx_pn, 0, f, h, plain, body, f + h);
+        body += 16;
+    } else {
+        memcpy(f + h, plain, body);
+    }
+    air(f, h + body, 1);
+}
+
+/* An EAPOL-Key frame, laid out by hand (IEEE 802.11 12.7.2). */
+static size_t ap_eapol(uint8_t *e, uint16_t info, uint64_t replay, const uint8_t *nonce,
+                       const uint8_t *data, size_t data_length)
+{
+    memset(e, 0, 99);
+    e[0] = 2;                           /* version */
+    e[1] = 3;                           /* key */
+    e[2] = (uint8_t)((95 + data_length) >> 8);
+    e[3] = (uint8_t)(95 + data_length);
+    e[4] = 2;                           /* RSN */
+    e[5] = (uint8_t)(info >> 8);
+    e[6] = (uint8_t)info;
+    e[8] = 16;                          /* key length: CCMP */
+    for (int i = 0; i < 8; i++)
+        e[9 + i] = (uint8_t)(replay >> (56 - 8 * i));
+    if (nonce)
+        memcpy(e + 17, nonce, 32);
+    e[97] = (uint8_t)(data_length >> 8);
+    e[98] = (uint8_t)data_length;
+    memcpy(e + 99, data, data_length);
+    if (info & 0x0100) {
+        uint8_t mic[SHA1_SIZE];
+        hmac_sha1(sim.ptk.kck, 16, e, 99 + data_length, mic);
+        memcpy(e + 81, mic, 16);
+    }
+    return 99 + data_length;
+}
+
+static void send_msg1(void)
+{
+    uint8_t e[128];
+    random_bytes(sim.anonce, 32);
+    size_t n = ap_eapol(e, 0x008A, ++sim.replay, sim.anonce, NULL, 0);
+    ap_data(sim.sta_mac, ap_bssid[0], ETHERTYPE_EAPOL, e, n, false);
+    sim.msg1_sent++;
+}
+
+static void deauth(uint16_t reason)
+{
+    uint8_t f[WLAN_HDR_LEN + 2];
+    header(f, WLAN_MGMT_DEAUTH, 0, sim.sta_mac, ap_bssid[sim.joined], ap_bssid[sim.joined]);
+    le16_put(f + WLAN_HDR_LEN, reason);
+    air(f, sizeof f, 1);
+    sim.associated = false;
+    sim.keys_ready = false;
+}
+
+static bool check_mic(const uint8_t *e, size_t length, const uint8_t *kck)
+{
+    uint8_t copy[512], mic[SHA1_SIZE];
+    if (length > sizeof copy || length < 99)
+        return false;
+    memcpy(copy, e, length);
+    memset(copy + 81, 0, 16);
+    hmac_sha1(kck, 16, copy, length, mic);
+    return memcmp(mic, e + 81, 16) == 0;
+}
+
+static void ap_eapol_rx(const uint8_t *e, size_t length)
+{
+    sim.eapol_tx++;
+    if (length < 99 || e[1] != 3 || e[4] != 2)
+        return;
+    uint16_t info = (uint16_t)(e[5] << 8 | e[6]);
+    size_t data_length = (size_t)(e[97] << 8 | e[98]);
+    if (99 + data_length > length)
+        return;
+    if ((info & 0x0008) && !(info & 0x0200)) {
+        /* Message 2: derive the PTK from the station's nonce, check the MIC. */
+        wpa_derive_ptk(sim.pmk, ap_bssid[0], sim.sta_mac, sim.anonce, e + 17, &sim.ptk);
+        if (!check_mic(e, 99 + data_length, sim.ptk.kck)) {
+            /* Wrong password. A real AP tries message 1 again, then gives up. */
+            sim.mic_failures++;
+            if (sim.mic_failures == 1)
+                send_msg1();
+            else
+                deauth(WLAN_REASON_4WAY_TIMEOUT);
+            return;
+        }
+        if (data_length != sim.assoc_rsn_len || memcmp(e + 99, sim.assoc_rsn, data_length) != 0) {
+            deauth(WLAN_REASON_IE_MISMATCH);
+            return;
+        }
+        /* Message 3: our RSN element and the GTK, wrapped with the KEK. */
+        uint8_t data[64], wrapped[72];
+        size_t n = 0;
+        memcpy(data, rsn_psk, sizeof rsn_psk);
+        n += sizeof rsn_psk;
+        static const uint8_t kde[8] = { 0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 0x01, 0x00 };
+        memcpy(data + n, kde, sizeof kde);
+        data[n + 6] = (uint8_t)sim.gtk_id;
+        n += sizeof kde;
+        memcpy(data + n, sim.gtk, 16);
+        n += 16;
+        /* 46 bytes: padded to a multiple of 8 with DD 00 (802.11 12.7.2). */
+        data[n++] = 0xDD;
+        while (n % 8 != 0)
+            data[n++] = 0;
+        aes_key_wrap(sim.ptk.kek, data, n, wrapped);
+        uint8_t m3[200];
+        size_t len = ap_eapol(m3, 0x13CA, ++sim.replay, sim.anonce, wrapped, n + 8);
+        ap_data(sim.sta_mac, ap_bssid[0], ETHERTYPE_EAPOL, m3, len, false);
+        return;
+    }
+    if ((info & 0x0008) && (info & 0x0200)) {
+        /* Message 4: the keys are in use from now on. */
+        if (check_mic(e, 99 + data_length, sim.ptk.kck)) {
+            sim.keys_ready = true;
+            sim.rx_pn = 0;
+        }
+        return;
+    }
+    if (!(info & 0x0008) && (info & 0x0200) && check_mic(e, 99 + data_length, sim.ptk.kck))
+        sim.group_msg2_rx++;
+}
+
+/* A new group key (the group key handshake, message 1). */
+static void ap_rekey(void)
+{
+    sim.gtk_id = sim.gtk_id == 1 ? 2 : 1;
+    random_bytes(sim.gtk, 16);
+    uint8_t data[32] = { 0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 0x00, 0x00 }, wrapped[40];
+    data[6] = (uint8_t)sim.gtk_id;
+    memcpy(data + 8, sim.gtk, 16);
+    data[24] = 0xDD;                    /* padding to a multiple of 8 */
+    aes_key_wrap(sim.ptk.kek, data, 32, wrapped);
+    uint8_t e[160];
+    size_t n = ap_eapol(e, 0x1382, ++sim.replay, NULL, wrapped, 40);
+    sim.group_pn = 0;
+    ap_data(sim.sta_mac, ap_bssid[0], ETHERTYPE_EAPOL, e, n, false);
+}
+
+/* ------------------------------------------- the router behind the AP -- */
+
+static void router_ipv4(const uint8_t *dest_mac, uint32_t source, uint32_t dest, uint8_t protocol,
+                        const uint8_t *payload, size_t length)
+{
+    uint8_t p[1500];
+    p[0] = 0x45;
+    p[1] = 0;
+    put_be16(p + 2, (uint16_t)(20 + length));
+    put_be16(p + 4, 0x1234);
+    put_be16(p + 6, 0);
+    p[8] = 64;
+    p[9] = protocol;
+    put_be16(p + 10, 0);
+    put_be32(p + 12, source);
+    put_be32(p + 16, dest);
+    put_be16(p + 10, net_checksum(p, 20));
+    memcpy(p + 20, payload, length);
+    ap_data(dest_mac, router_mac, ETHERTYPE_IPV4, p, 20 + length, true);
+}
+
+static void router_dhcp(const uint8_t *m, size_t length)
+{
+    if (length < 240 || m[0] != 1)
+        return;
+    uint8_t type = 0;
+    for (size_t i = 240; i + 1 < length && m[i] != 255;) {
+        if (m[i] == 0) {
+            i++;
+            continue;
+        }
+        if (m[i] == 53 && m[i + 1] == 1)
+            type = m[i + 2];
+        i += 2 + m[i + 1];
+    }
+    if (type != 1 && type != 3)
+        return;
+    uint8_t udp[8 + 300];
+    uint8_t *r = udp + 8;
+    memset(r, 0, 300);
+    r[0] = 2;
+    r[1] = 1;
+    r[2] = 6;
+    memcpy(r + 4, m + 4, 4);            /* xid */
+    put_be32(r + 16, SIM_CLIENT);       /* yiaddr */
+    put_be32(r + 20, SIM_GATEWAY);
+    memcpy(r + 28, m + 28, 16);         /* chaddr */
+    put_be32(r + 236, 0x63825363);
+    size_t o = 240;
+    r[o++] = 53; r[o++] = 1; r[o++] = type == 1 ? 2 : 5;        /* offer / ack */
+    r[o++] = 54; r[o++] = 4; put_be32(r + o, SIM_GATEWAY); o += 4;
+    r[o++] = 1;  r[o++] = 4; put_be32(r + o, NET_IPV4(255, 255, 255, 0)); o += 4;
+    r[o++] = 3;  r[o++] = 4; put_be32(r + o, SIM_GATEWAY); o += 4;
+    r[o++] = 6;  r[o++] = 4; put_be32(r + o, SIM_GATEWAY); o += 4;
+    r[o++] = 51; r[o++] = 4; put_be32(r + o, 3600); o += 4;
+    r[o++] = 255;
+    put_be16(udp, 67);
+    put_be16(udp + 2, 68);
+    put_be16(udp + 4, (uint16_t)(8 + o));
+    put_be16(udp + 6, 0);
+    static const uint8_t broadcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    router_ipv4(broadcast, SIM_GATEWAY, 0xFFFFFFFFu, IP_PROTO_UDP, udp, 8 + o);
+    if (type == 3) {
+        sim.dhcp_acks++;
+        sim.sta_ip = SIM_CLIENT;
+    }
+}
+
+static void router_rx(const uint8_t *dest, uint16_t type, const uint8_t *p, size_t length)
+{
+    if (type == ETHERTYPE_ARP && length >= 28) {
+        if (be16(p + 6) == 1 && be32(p + 24) == SIM_GATEWAY) {
+            uint8_t a[28];
+            memcpy(a, p, 8);
+            put_be16(a + 6, 2);
+            memcpy(a + 8, router_mac, 6);
+            put_be32(a + 14, SIM_GATEWAY);
+            memcpy(a + 18, p + 8, 10);
+            ap_data(p + 8, router_mac, ETHERTYPE_ARP, a, 28, false);
+        } else if (be16(p + 6) == 2 && be32(p + 24) == SIM_GATEWAY) {
+            sim.arp_replies_seen++;     /* the station answered our broadcast */
+        }
+        return;
+    }
+    if (type != ETHERTYPE_IPV4 || length < 20)
+        return;
+    size_t ihl = (size_t)(p[0] & 15) * 4;
+    uint32_t source = be32(p + 12), destination = be32(p + 16);
+    if (p[9] == IP_PROTO_UDP && length >= ihl + 8 && be16(p + ihl + 2) == 67) {
+        router_dhcp(p + ihl + 8, length - ihl - 8);
+    } else if (p[9] == IP_PROTO_ICMP && destination == SIM_GATEWAY && length >= ihl + 8 &&
+               p[ihl] == 8 && memcmp(dest, router_mac, 6) == 0) {
+        uint8_t icmp[1500];
+        size_t n = length - ihl;
+        memcpy(icmp, p + ihl, n);
+        icmp[0] = 0;
+        put_be16(icmp + 2, 0);
+        put_be16(icmp + 2, net_checksum(icmp, n));
+        router_ipv4(sim.sta_mac, SIM_GATEWAY, source, IP_PROTO_ICMP, icmp, n);
+        sim.pings++;
+    }
+}
+
+/* ------------------------------------------------------ the device ops -- */
+
+static int sim_start(struct wifi_hw *hw)
+{
+    if (sim.fail_start) {
+        wifi_hw_status(hw, true, true, "Firmware missing: simulated-firmware.ucode");
+        return -ENOENT;
+    }
+    sim.started = true;
+    return 0;
+}
+
+static void sim_stop(struct wifi_hw *hw)
+{
+    (void)hw;
+    sim.started = false;
+}
+
+static int sim_scan(struct wifi_hw *hw, const uint8_t *ssid, size_t ssid_len)
+{
+    (void)hw;
+    uint64_t flags = spin_lock_irqsave(&sim.lock);
+    uint8_t f[300];
+    for (int ap = 0; ap < 3; ap++) {
+        size_t n = beacon(ap, WLAN_MGMT_BEACON, NULL, f);
+        air(f, n, 5 + 3 * (unsigned)ap);
+        if (ssid_len == 0 || (ssid_len == strlen(ap_ssid[ap]) &&
+                              memcmp(ssid, ap_ssid[ap], ssid_len) == 0)) {
+            n = beacon(ap, WLAN_MGMT_PROBE_RESP, sim.hw.mac, f);
+            air(f, n, 10 + 3 * (unsigned)ap);
+        }
+    }
+    sim.scanning = true;
+    sim.scan_done_at = timer_uptime_ms() + 60;
+    spin_unlock_irqrestore(&sim.lock, flags);
+    return 0;
+}
+
+static void sim_scan_abort(struct wifi_hw *hw)
+{
+    (void)hw;
+    sim.scanning = false;
+}
+
+static int sim_join(struct wifi_hw *hw, const struct wifi_bss *bss)
+{
+    (void)hw;
+    sim.joined = -1;
+    for (int i = 0; i < 3; i++)
+        if (memcmp(bss->bssid, ap_bssid[i], 6) == 0)
+            sim.joined = i;
+    return sim.joined >= 0 ? 0 : -EIO;
+}
+
+static int sim_associated(struct wifi_hw *hw, const struct wifi_bss *bss, uint16_t aid)
+{
+    (void)hw;
+    (void)bss;
+    return aid == 1 ? 0 : -EIO;
+}
+
+static void sim_leave(struct wifi_hw *hw)
+{
+    (void)hw;
+    sim.joined = -1;
+    sim.associated = false;
+    sim.keys_ready = false;
+}
+
+static int sim_tx(struct wifi_hw *hw, const uint8_t *f, size_t length)
+{
+    (void)hw;
+    if (length < WLAN_HDR_LEN || sim.joined < 0)
+        return 0;
+    int ap = sim.joined;
+    if (memcmp(f + 4, ap_bssid[ap], 6) != 0)
+        return 0;
+    memcpy(sim.sta_mac, f + 10, 6);
+    uint8_t type = f[0] & 0x0C, subtype = f[0] & 0xF0;
+    uint8_t r[300];
+    if (type == WLAN_FC_TYPE_MGMT && subtype == WLAN_MGMT_AUTH) {
+        sim.auth_rx++;
+        header(r, WLAN_MGMT_AUTH, 0, sim.sta_mac, ap_bssid[ap], ap_bssid[ap]);
+        le16_put(r + 24, 0);
+        le16_put(r + 26, 2);
+        le16_put(r + 28, ap == 2 ? 13 : 0);     /* WPA3 AP: "algorithm not supported" */
+        air(r, 30, 2);
+    } else if (type == WLAN_FC_TYPE_MGMT && subtype == WLAN_MGMT_ASSOC_REQ) {
+        sim.assoc_rx++;
+        const uint8_t *ies = f + WLAN_HDR_LEN + 4;
+        size_t ies_length = length - WLAN_HDR_LEN - 4;
+        const uint8_t *ssid = wifi_find_ie(ies, ies_length, WLAN_EID_SSID);
+        const uint8_t *rsn = wifi_find_ie(ies, ies_length, WLAN_EID_RSN);
+        uint16_t status = 0;
+        if (ssid == NULL || ssid[1] != strlen(ap_ssid[ap]) ||
+            memcmp(ssid + 2, ap_ssid[ap], ssid[1]) != 0)
+            status = 1;
+        if (ap == 0 && (rsn == NULL || rsn[1] + 2u > sizeof sim.assoc_rsn))
+            status = 43;                /* invalid RSN element */
+        if (ap == 0 && rsn != NULL && rsn[1] + 2u <= sizeof sim.assoc_rsn) {
+            sim.assoc_rsn_len = rsn[1] + 2u;
+            memcpy(sim.assoc_rsn, rsn, sim.assoc_rsn_len);
+        }
+        header(r, WLAN_MGMT_ASSOC_RESP, 0, sim.sta_mac, ap_bssid[ap], ap_bssid[ap]);
+        le16_put(r + 24, WLAN_CAP_ESS);
+        le16_put(r + 26, status);
+        le16_put(r + 28, 0xC001);       /* AID 1, with the two top bits set */
+        r[30] = WLAN_EID_RATES;
+        r[31] = 1;
+        r[32] = 0x8c;
+        air(r, 33, 2);
+        if (status == 0) {
+            sim.associated = true;
+            sim.keys_ready = false;
+            sim.mic_failures = 0;
+            sim.replay = 0;
+            sim.tx_pn = 0;
+            if (ap == 0)
+                send_msg1();
+        }
+    } else if (type == WLAN_FC_TYPE_MGMT && (subtype == WLAN_MGMT_DEAUTH ||
+                                             subtype == WLAN_MGMT_DISASSOC)) {
+        sim.deauth_rx++;
+        sim.associated = false;
+        sim.keys_ready = false;
+    } else if (type == WLAN_FC_TYPE_DATA && sim.associated) {
+        if ((f[1] & 3) != WLAN_FC1_TO_DS)
+            return 0;
+        size_t h = wlan_header_length(f);
+        uint8_t plain[1600];
+        const uint8_t *body = f + h;
+        size_t body_length = length - h;
+        if (f[1] & WLAN_FC1_PROTECTED) {
+            uint64_t pn;
+            if (!sim.keys_ready || length < h + 16 ||
+                !ccmp_decrypt(sim.ptk.tk, f, h, f + h, length - h, plain, &pn) || pn <= sim.rx_pn)
+                return 0;
+            sim.rx_pn = pn;
+            body = plain;
+            body_length = length - h - 16;
+        } else if (sim.keys_ready) {
+            return 0;
+        }
+        if (body_length < 8)
+            return 0;
+        sim.data_rx++;
+        uint16_t ethertype = (uint16_t)(body[6] << 8 | body[7]);
+        if (ethertype == ETHERTYPE_EAPOL)
+            ap_eapol_rx(body + 8, body_length - 8);
+        else
+            router_rx(f + 16, ethertype, body + 8, body_length - 8);
+    }
+    return 0;
+}
+
+static void sim_poll(struct wifi_hw *hw)
+{
+    uint64_t now = timer_uptime_ms();
+    uint64_t flags = spin_lock_irqsave(&sim.lock);
+    if (sim.associated && !sim.beacons_off && now >= sim.next_beacon_ms) {
+        uint8_t f[300];
+        size_t n = beacon(sim.joined, WLAN_MGMT_BEACON, NULL, f);
+        air(f, n, 0);
+        sim.next_beacon_ms = now + 100;
+    }
+    for (size_t i = 0; i < sim.queued;) {
+        if (sim.queue[i].at_ms > now) {
+            i++;
+            continue;
+        }
+        struct queued q = sim.queue[i];
+        memmove(&sim.queue[i], &sim.queue[i + 1], (sim.queued - i - 1) * sizeof sim.queue[0]);
+        sim.queued--;
+        spin_unlock_irqrestore(&sim.lock, flags);
+        wifi_hw_rx(hw, q.frame, q.length, q.signal, q.channel);
+        flags = spin_lock_irqsave(&sim.lock);
+    }
+    bool done = sim.scanning && now >= sim.scan_done_at;
+    if (done)
+        sim.scanning = false;
+    spin_unlock_irqrestore(&sim.lock, flags);
+    if (done)
+        wifi_hw_scan_done(hw, false);
+}
+
+static const struct wifi_hw_ops sim_ops = {
+    .start = sim_start, .stop = sim_stop, .scan = sim_scan, .scan_abort = sim_scan_abort,
+    .join = sim_join, .associated = sim_associated, .leave = sim_leave, .tx = sim_tx,
+    .poll = sim_poll,
+};
+
+/* ------------------------------------------------------------- helpers -- */
+
+#define WAIT_UNTIL(condition, ms) ({                                         \
+    uint64_t wait_end_ = timer_uptime_ms() + (ms);                           \
+    while (!(condition) && timer_uptime_ms() < wait_end_)                    \
+        thread_sleep_ms(10);                                                 \
+    (condition);                                                             \
+})
+
+static struct net_wifi_status status_now(void)
+{
+    struct net_wifi_status s;
+    wifi_get_status(&s);
+    return s;
+}
+
+static bool sim_attach(bool fail_start)
+{
+    if (sim.queue == NULL)
+        sim.queue = kcalloc(QUEUE_MAX, sizeof *sim.queue);
+    if (sim.queue == NULL)
+        return false;
+    sim.queued = 0;
+    sim.joined = -1;
+    sim.fail_start = fail_start;
+    sim.beacons_off = false;
+    sim.associated = sim.keys_ready = false;
+    memset(&sim.hw, 0, sizeof sim.hw);
+    strlcpy(sim.hw.name, "Simulated Wi-Fi (tests)", sizeof sim.hw.name);
+    strlcpy(sim.hw.driver, "simap", sizeof sim.hw.driver);
+    strlcpy(sim.hw.location, "virtual", sizeof sim.hw.location);
+    static const uint8_t mac[6] = { 0x02, 0x4C, 0x4F, 0x53, 0x00, 0x01 };
+    memcpy(sim.hw.mac, mac, 6);
+    sim.hw.reports_beacons = true;
+    sim.hw.ops = &sim_ops;
+    wpa_passphrase_to_pmk(SIM_PASSPHRASE, (const uint8_t *)ap_ssid[0], strlen(ap_ssid[0]),
+                          sim.pmk);
+    random_bytes(sim.gtk, 16);
+    sim.gtk_id = 1;
+    return wifi_attach(&sim.hw) == 0;
+}
+
+static bool connect_by_name(const char *ssid, const char *passphrase, bool save)
+{
+    return wifi_connect((const uint8_t *)ssid, strlen(ssid), passphrase, save) == 0;
+}
+
+/* Does the saved-networks file have a line for a network? */
+static bool store_has_a_network(void)
+{
+    void *data = NULL;
+    size_t size = 0;
+    if (vfs_read_whole(SIM_STORE, 8192, &data, &size) < 0)
+        return false;
+    bool found = false;
+    const char *t = data;
+    for (size_t i = 0; i + 4 <= size; i++)
+        if ((i == 0 || t[i - 1] == '\n') && (memcmp(t + i, "psk ", 4) == 0 ||
+                                              memcmp(t + i, "open", 4) == 0))
+            found = true;
+    kfree(data);
+    return found;
+}
+
+/* -------------------------------------------------------------- the tests -- */
+
+KTEST(wifi_bss_parser_reads_security)
+{
+    uint8_t f[300];
+    struct wifi_bss b;
+    sim.sequence = 0;
+    size_t n = beacon(0, WLAN_MGMT_BEACON, NULL, f);
+    KCHECK(wifi_parse_bss(f, n, -50, 1, &b));
+    KCHECK_EQ(b.ssid_len, 12);
+    KCHECK(memcmp(b.ssid, "LearnOS-Test", 12) == 0);
+    KCHECK_EQ(b.channel, 6);                        /* the DS element wins */
+    KCHECK_EQ(b.security, NET_WIFI_SEC_WPA2_PSK);
+    KCHECK(b.supported);
+    KCHECK_EQ(b.rsn_ie_len, sizeof rsn_psk);
+    KCHECK_EQ(b.rate_count, 12);
+    KCHECK_EQ(b.dtim_period, 2);
+    KCHECK_EQ(b.beacon_interval, 100);
+
+    n = beacon(1, WLAN_MGMT_BEACON, NULL, f);
+    KCHECK(wifi_parse_bss(f, n, -60, 36, &b));
+    KCHECK_EQ(b.security, NET_WIFI_SEC_OPEN);
+    KCHECK(b.supported);
+
+    n = beacon(2, WLAN_MGMT_BEACON, NULL, f);
+    KCHECK(wifi_parse_bss(f, n, -60, 11, &b));
+    KCHECK_EQ(b.security, NET_WIFI_SEC_WPA3_SAE);
+    KCHECK(!b.supported);
+    KCHECK(wifi_unsupported_reason(&b) != NULL);
+
+    /* Damaged frames are refused whole: an element running off the end,
+     * an SSID longer than 32 bytes, a frame too short to have the fields. */
+    n = beacon(0, WLAN_MGMT_BEACON, NULL, f);
+    KCHECK(!wifi_parse_bss(f, n - 1, -50, 1, &b));
+    f[WLAN_HDR_LEN + 12 + 1] = 33;
+    KCHECK(!wifi_parse_bss(f, n, -50, 1, &b));
+    KCHECK(!wifi_parse_bss(f, WLAN_HDR_LEN + 5, -50, 1, &b));
+    /* Not a beacon at all. */
+    n = beacon(0, WLAN_MGMT_BEACON, NULL, f);
+    f[0] = WLAN_MGMT_AUTH;
+    KCHECK(!wifi_parse_bss(f, n, -50, 1, &b));
+
+    /* TKIP for broadcasts (WPA2 "mixed mode"), and required 802.11w. */
+    n = beacon(0, WLAN_MGMT_BEACON, NULL, f);
+    for (size_t i = 0; i + sizeof rsn_psk <= n; i++)
+        if (memcmp(f + i, rsn_psk, sizeof rsn_psk) == 0) {
+            f[i + 7] = 2;                           /* group: TKIP */
+            KCHECK(wifi_parse_bss(f, n, -50, 1, &b));
+            KCHECK(!b.supported);
+            f[i + 7] = 4;
+            f[i + 20] = 0x40;                       /* MFPR */
+            KCHECK(wifi_parse_bss(f, n, -50, 1, &b));
+            KCHECK(!b.supported);
+            break;
+        }
+    KCHECK_EQ(wifi_signal_quality(-30), 100);
+    KCHECK_EQ(wifi_signal_quality(-95), 0);
+    KCHECK_EQ(wifi_signal_quality(-65), 50);
+}
+
+KTEST(wifi_without_a_device_says_so)
+{
+    if (wifi_present()) {
+        kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
+        return;
+    }
+    struct net_wifi_status s = status_now();
+    KCHECK_EQ(s.state, NET_WIFI_NO_DEVICE);
+    KCHECK(s.generation != 0);
+    KCHECK_EQ(wifi_scan(), -ENODEV);
+    KCHECK_EQ(wifi_connect((const uint8_t *)"x", 1, "password", false), -ENODEV);
+    KCHECK_EQ(wifi_disconnect(), -ENODEV);
+}
+
+KTEST(wifi_device_that_fails_to_start_leaves_the_system_working)
+{
+    if (wifi_present()) {
+        kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
+        return;
+    }
+    KCHECK(sim_attach(true));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_UNAVAILABLE, 3000));
+    struct net_wifi_status s = status_now();
+    KCHECK(s.flags & NET_WIFI_FLAG_FIRMWARE_MISSING);
+    KCHECK(strstr(s.message, "Firmware missing") != NULL);
+    KCHECK_STR_EQ(s.device, "Simulated Wi-Fi (tests)");
+    KCHECK_EQ(wifi_scan(), -ENODEV);
+    /* The adapter is listed, with its link down; nothing else changed. */
+    int index = wifi_netdev_index();
+    KCHECK(index >= 0);
+    struct netdev *dev = netdev_at((size_t)index);
+    KCHECK(dev != NULL && dev->wireless && !dev->link_up);
+    KCHECK(strncmp(dev->ifname, "wlan", 4) == 0);
+    wifi_detach(&sim.hw);
+    KCHECK(!wifi_present());
+}
+
+KTEST(wifi_sim_ap_scan_wpa2_connect_dhcp_ping)
+{
+    if (wifi_present()) {
+        kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
+        return;
+    }
+    struct cred old = cred_set_current(CRED_ROOT);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(SIM_STORE);
+    KCHECK(sim_attach(false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    int index = wifi_netdev_index();
+    KCHECK(index >= 0);
+    struct netdev *dev = netdev_at((size_t)index);
+    KCHECK(memcmp(dev->mac, sim.hw.mac, 6) == 0);
+
+    /* Scan: all three networks, strongest first, with their security. */
+    KCHECK_EQ(wifi_scan(), 0);
+    KCHECK(WAIT_UNTIL(!(status_now().flags & NET_WIFI_FLAG_SCANNING) &&
+                      status_now().results >= 3, 3000));
+    struct net_wifi_bss list[8];
+    size_t n = wifi_results(list, 8);
+    KCHECK_EQ(n, 3);
+    KCHECK_STR_EQ(list[0].ssid, "LearnOS-Test");
+    KCHECK_EQ(list[0].channel, 6);
+    KCHECK_EQ(list[0].frequency_mhz, 2437);
+    KCHECK_EQ(list[0].security, NET_WIFI_SEC_WPA2_PSK);
+    KCHECK(list[0].flags & NET_WIFI_BSS_SUPPORTED);
+    KCHECK_STR_EQ(list[1].ssid, "LearnOS-Open");
+    KCHECK_EQ(list[1].frequency_mhz, 5180);
+    KCHECK_EQ(list[2].security, NET_WIFI_SEC_WPA3_SAE);
+    KCHECK(!(list[2].flags & NET_WIFI_BSS_SUPPORTED));
+
+    /* WPA3 only: refused with a clear reason, nothing sent to the AP. */
+    unsigned auths = sim.auth_rx;
+    KCHECK(connect_by_name("LearnOS-WPA3", "whatever-password", false));
+    KCHECK(WAIT_UNTIL(status_now().flags & NET_WIFI_FLAG_FAILED, 3000));
+    KCHECK_EQ(status_now().reason, NET_WIFI_FAIL_UNSUPPORTED);
+    KCHECK(strstr(status_now().message, "WPA3") != NULL);
+    KCHECK_EQ(sim.auth_rx, auths);
+
+    /* A network that isn't there. */
+    KCHECK(connect_by_name("Nobody-Here", "", false));
+    KCHECK(WAIT_UNTIL(status_now().reason == NET_WIFI_FAIL_NOT_FOUND, 3000));
+
+    /* The wrong password: the AP rejects message 2's MIC and gives up. */
+    KCHECK(connect_by_name("LearnOS-Test", "not the password", false));
+    KCHECK(WAIT_UNTIL(status_now().reason == NET_WIFI_FAIL_PASSWORD, 8000));
+    KCHECK(sim.mic_failures >= 1);
+    KCHECK(!dev->link_up);
+    /* ...and the passphrase is in no log. */
+    char *text = kmalloc(WIFI_LOG_SIZE + 1);
+    KCHECK(text != NULL);
+    wifi_log_text(text, WIFI_LOG_SIZE + 1);
+    KCHECK(strstr(text, "not the password") == NULL);
+    KCHECK(strstr(text, SIM_PASSPHRASE) == NULL);
+    KCHECK(strstr(text, "message 1 of 4") != NULL);
+
+    /* The right password, saved: the handshake, keys, DHCP over CCMP. */
+    KCHECK(connect_by_name("LearnOS-Test", SIM_PASSPHRASE, true));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 5000));
+    struct net_wifi_status s = status_now();
+    KCHECK_STR_EQ(s.ssid, "LearnOS-Test");
+    KCHECK(memcmp(s.bssid, ap_bssid[0], 6) == 0);
+    KCHECK_EQ(s.channel, 6);
+    KCHECK_EQ(s.security, NET_WIFI_SEC_WPA2_PSK);
+    KCHECK(s.signal_dbm <= -40 && s.signal_dbm >= -60);
+    KCHECK(sim.keys_ready);
+    KCHECK(WAIT_UNTIL(dev->link_up, 2000));
+    KCHECK(WAIT_UNTIL(dev->ip.address == SIM_CLIENT, 10000));
+    KCHECK_EQ(dev->ip.gateway, SIM_GATEWAY);
+    KCHECK(sim.dhcp_acks >= 1);
+    KCHECK(WAIT_UNTIL(status_now().flags & NET_WIFI_FLAG_ONLINE, 1000));
+    KCHECK(status_now().flags & NET_WIFI_FLAG_SAVED);
+
+    /* Ping the router behind the AP: ARP, then ICMP, both ways encrypted. */
+    struct net_ping_result r;
+    KCHECK_EQ(net_ping(SIM_GATEWAY, 3000, &r), 0);
+    KCHECK_EQ(r.address, SIM_GATEWAY);
+    KCHECK_EQ(r.bytes, NET_PING_PAYLOAD);
+    KCHECK(sim.pings >= 1);
+
+    /* A new group key; then a broadcast under it must reach the stack:
+     * the router asks "who has 192.168.77.50?" and the station answers. */
+    unsigned group = sim.group_msg2_rx;
+    uint64_t flags = spin_lock_irqsave(&sim.lock);
+    ap_rekey();
+    spin_unlock_irqrestore(&sim.lock, flags);
+    KCHECK(WAIT_UNTIL(sim.group_msg2_rx > group, 2000));
+    uint8_t arp[28];
+    put_be16(arp, 1);
+    put_be16(arp + 2, ETHERTYPE_IPV4);
+    arp[4] = 6;
+    arp[5] = 4;
+    put_be16(arp + 6, 1);
+    memcpy(arp + 8, router_mac, 6);
+    put_be32(arp + 14, SIM_GATEWAY);
+    memset(arp + 18, 0, 6);
+    put_be32(arp + 24, SIM_CLIENT);
+    static const uint8_t broadcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    unsigned replies = sim.arp_replies_seen;
+    flags = spin_lock_irqsave(&sim.lock);
+    ap_data(broadcast, router_mac, ETHERTYPE_ARP, arp, 28, false);
+    spin_unlock_irqrestore(&sim.lock, flags);
+    KCHECK(WAIT_UNTIL(sim.arp_replies_seen > replies, 2000));
+
+    /* A replayed frame (the same packet number again) is dropped. */
+    uint64_t dropped = dev->rx_packets;
+    flags = spin_lock_irqsave(&sim.lock);
+    sim.group_pn--;                     /* the next broadcast repeats a PN */
+    ap_data(broadcast, router_mac, ETHERTYPE_ARP, arp, 28, false);
+    spin_unlock_irqrestore(&sim.lock, flags);
+    thread_sleep_ms(100);
+    KCHECK_EQ(dev->rx_packets, dropped);
+
+    /* The network is saved: only its key, in a file only root can read. */
+    struct net_wifi_known known[4];
+    KCHECK_EQ(wifi_known(known, 4), 1);
+    KCHECK_STR_EQ(known[0].ssid, "LearnOS-Test");
+    KCHECK(WAIT_UNTIL(vfs_stat(SIM_STORE, &(struct file_info){ 0 }) == 0, 7000));
+    void *data = NULL;
+    size_t size = 0;
+    KCHECK_EQ(vfs_read_whole(SIM_STORE, 8192, &data, &size), 0);
+    memcpy(text, data, size < WIFI_LOG_SIZE ? size : WIFI_LOG_SIZE);
+    text[size < WIFI_LOG_SIZE ? size : WIFI_LOG_SIZE] = '\0';
+    kfree(data);
+    KCHECK(strstr(text, SIM_PASSPHRASE) == NULL);
+    KCHECK(strstr(text, "psk 4c6561726e4f532d54657374 ") != NULL);     /* "LearnOS-Test" */
+    struct file_info info;
+    KCHECK_EQ(vfs_stat(SIM_STORE, &info), 0);
+    KCHECK_EQ(info.mode & 077, 0);
+
+    /* The AP sends us away: the station reconnects by itself (saved key). */
+    unsigned assocs = sim.assoc_rx;
+    flags = spin_lock_irqsave(&sim.lock);
+    deauth(WLAN_REASON_INACTIVITY);
+    spin_unlock_irqrestore(&sim.lock, flags);
+    KCHECK(WAIT_UNTIL(status_now().state != NET_WIFI_CONNECTED, 2000));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED && sim.assoc_rx > assocs, 8000));
+    KCHECK(WAIT_UNTIL(dev->ip.address == SIM_CLIENT, 10000));
+    KCHECK_EQ(net_ping(SIM_GATEWAY, 3000, &r), 0);
+
+    /* The AP goes silent (no beacons): "lost", then reconnects when back. */
+    sim.beacons_off = true;
+    KCHECK(WAIT_UNTIL(status_now().reason == NET_WIFI_FAIL_LOST, 15000));
+    sim.beacons_off = false;
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 10000));
+
+    /* Disconnect: deauthentication sent, link down, address gone. */
+    unsigned deauths = sim.deauth_rx;
+    KCHECK_EQ(wifi_disconnect(), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    KCHECK(sim.deauth_rx > deauths);
+    KCHECK(WAIT_UNTIL(!dev->link_up && dev->ip.address == 0, 3000));
+
+    /* Connect again without a passphrase: the saved key is used. */
+    KCHECK(connect_by_name("LearnOS-Test", "", false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 5000));
+    KCHECK_EQ(wifi_disconnect(), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+
+    /* An open network. */
+    KCHECK(connect_by_name("LearnOS-Open", "", false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 5000));
+    KCHECK_EQ(status_now().security, NET_WIFI_SEC_OPEN);
+    KCHECK_EQ(wifi_disconnect(), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+
+    /* Forget: gone from the list and the file. */
+    KCHECK_EQ(wifi_forget((const uint8_t *)"LearnOS-Test", 12), 0);
+    KCHECK_EQ(wifi_forget((const uint8_t *)"LearnOS-Test", 12), -ENOENT);
+    KCHECK_EQ(wifi_known(known, 4), 0);
+    KCHECK(WAIT_UNTIL(!store_has_a_network(), 8000));
+
+    /* The user-mode side: the system call's checks, the programs. */
+    const char *argv[] = { "nettest", "wifi" };
+    struct cred user = CRED_USER;
+    struct process *p;
+    KCHECK_EQ(process_spawn_as("nettest", argv, 2, NULL, "/", 0, &user, &p), 0);
+    int code = -1;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    KCHECK_EQ(code, 0);
+
+    kfree(text);
+    wifi_detach(&sim.hw);
+    KCHECK(!wifi_present());
+    KCHECK(!dev->link_up);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(WIFI_STORE_PATH);
+    cred_set_current(old);
+}

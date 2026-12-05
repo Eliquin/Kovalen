@@ -24,6 +24,37 @@
  *       has that address (ARP got no answer), -ETIMEDOUT no reply in
  *       time, -EINVAL a bad address, -EFAULT a bad `out`, -EINTR killed.
  *
+ * WI-FI (numbers from 16 on; one Wi-Fi adapter at most):
+ *
+ *   SYS_NET(NET_WIFI_STATUS, struct net_wifi_status *out)        -> 0
+ *       Is there a Wi-Fi adapter, is it working (firmware, radio), what
+ *       is it doing: scanning, connecting, connected to which network,
+ *       how strong the signal is, and why the last attempt failed.
+ *       Works without an adapter too (state NET_WIFI_NO_DEVICE).
+ *   SYS_NET(NET_WIFI_SCAN)                                       -> 0
+ *       Start looking for networks (a few seconds); the results come in
+ *       as they are heard. -ENODEV no usable adapter, -EBUSY connecting.
+ *   SYS_NET(NET_WIFI_RESULTS, struct net_wifi_bss *out, size_t max) -> n
+ *       The networks heard recently, strongest first (up to `max`
+ *       written; returns how many there are).
+ *   SYS_NET(NET_WIFI_CONNECT, const struct net_wifi_connect *request) -> 0
+ *       Connect to a network by name, with its passphrase (or none for an
+ *       open network or one already saved). Returns at once; the status
+ *       shows the progress. The passphrase is turned into the key and
+ *       forgotten: never logged, never stored. Only root or the person
+ *       logged in may connect (-EPERM).
+ *   SYS_NET(NET_WIFI_DISCONNECT)                                 -> 0
+ *       Leave the network (and don't reconnect by itself). -EPERM as above.
+ *   SYS_NET(NET_WIFI_FORGET, const char *ssid, size_t length)    -> 0
+ *       Delete a saved network. -ENOENT if not saved; -EPERM as above.
+ *   SYS_NET(NET_WIFI_KNOWN, struct net_wifi_known *out, size_t max) -> n
+ *       The saved networks (names only - never the keys).
+ *   SYS_NET(NET_WIFI_ENABLE, uint64_t on)                        -> 0
+ *       Switch the Wi-Fi radio on or off. -EPERM as above.
+ *   SYS_NET(NET_WIFI_LOG, char *buffer, size_t size)             -> bytes
+ *       The Wi-Fi driver's detailed log, as text ('\0'-terminated if it
+ *       fits). For bug reports: `wifi log save FILE` writes it to a file.
+ *
  * Errors common to all: -EINVAL for an unknown operation.
  *
  * IPv4 ADDRESSES are plain numbers in the usual reading order: 10.0.2.15
@@ -40,6 +71,15 @@
 #define NET_STATUS      0u
 #define NET_INFO        1u
 #define NET_PING        2u
+#define NET_WIFI_STATUS     16u
+#define NET_WIFI_SCAN       17u
+#define NET_WIFI_RESULTS    18u
+#define NET_WIFI_CONNECT    19u
+#define NET_WIFI_DISCONNECT 20u
+#define NET_WIFI_FORGET     21u
+#define NET_WIFI_KNOWN      22u
+#define NET_WIFI_ENABLE     23u
+#define NET_WIFI_LOG        24u
 
 #define NET_ADAPTERS_MAX        4       /* adapters the kernel drives, at most */
 #define NET_NAME_MAX            48      /* "Intel 82540EM (e1000)" + '\0'     */
@@ -69,7 +109,8 @@
 #define NET_STATE_LINK_UP       2u
 #define NET_STATE_ONLINE        3u
 
-#define NET_STATUS_WIFI_PRESENT (1u << 0)   /* a Wi-Fi adapter, not supported */
+#define NET_STATUS_WIFI_PRESENT (1u << 0)   /* a Wi-Fi adapter (driven or not) */
+#define NET_STATUS_WIFI_PRIMARY (1u << 1)   /* `primary` is the Wi-Fi adapter  */
 
 struct net_status {
     uint32_t state;             /* NET_STATE_*                                */
@@ -93,6 +134,7 @@ _Static_assert(sizeof(struct net_status) == 96, "struct net_status is ABI");
 #define NET_ADAPTER_IPV4        (1u << 2)   /* it has an IPv4 address          */
 #define NET_ADAPTER_DHCP        (1u << 3)   /* ...given by a DHCP server       */
 #define NET_ADAPTER_INTERRUPTS  (1u << 4)   /* the driver gets interrupts (else it polls) */
+#define NET_ADAPTER_WIRELESS    (1u << 5)   /* Wi-Fi ("wlanN"); link = associated */
 
 struct net_adapter_info {
     uint32_t index;             /* 0, 1, ... (the N of "ethN")                 */
@@ -128,6 +170,111 @@ struct net_ping_result {
     uint32_t reserved[3];       /* 0                                          */
 };
 _Static_assert(sizeof(struct net_ping_result) == 32, "struct net_ping_result is ABI");
+
+/* ---- Wi-Fi ------------------------------------------------------------------ */
+
+#define NET_WIFI_SSID_MAX       32      /* bytes in a network name (any bytes) */
+#define NET_WIFI_PASSPHRASE_MAX 64      /* 8..63 characters, or 64 hex digits  */
+
+/* NET_WIFI_STATUS `state`: what the Wi-Fi adapter is doing. */
+#define NET_WIFI_NO_DEVICE      0u      /* no Wi-Fi adapter LearnOS drives     */
+#define NET_WIFI_UNAVAILABLE    1u      /* there is one, but it can't be used: */
+                                        /* `message` says why (firmware ...)   */
+#define NET_WIFI_STARTING       2u      /* loading its firmware                */
+#define NET_WIFI_OFF            3u      /* switched off (NET_WIFI_ENABLE)      */
+#define NET_WIFI_DISCONNECTED   4u      /* ready, not connected                */
+#define NET_WIFI_CONNECTING     5u      /* authenticating / associating        */
+#define NET_WIFI_HANDSHAKE      6u      /* checking the password (WPA2)        */
+#define NET_WIFI_CONNECTED      7u      /* connected: the link is up           */
+
+#define NET_WIFI_FLAG_SCANNING  (1u << 0)
+#define NET_WIFI_FLAG_FAILED    (1u << 1)   /* the last attempt failed: `message` */
+#define NET_WIFI_FLAG_SAVED     (1u << 2)   /* the current network is saved     */
+#define NET_WIFI_FLAG_ONLINE    (1u << 3)   /* connected and has an IPv4 address */
+#define NET_WIFI_FLAG_FIRMWARE_MISSING (1u << 4)
+#define NET_WIFI_FLAG_RFKILL    (1u << 5)   /* the radio is off by switch/key   */
+
+/* Why the last attempt failed (`reason`), for programs; `message` says
+ * it in words. */
+#define NET_WIFI_FAIL_NONE          0u
+#define NET_WIFI_FAIL_NOT_FOUND     1u      /* the network isn't there         */
+#define NET_WIFI_FAIL_UNSUPPORTED   2u      /* WPA3, enterprise, WEP ...       */
+#define NET_WIFI_FAIL_AUTH          3u      /* the AP refused us               */
+#define NET_WIFI_FAIL_ASSOC         4u
+#define NET_WIFI_FAIL_PASSWORD      5u      /* the handshake failed: wrong password */
+#define NET_WIFI_FAIL_TIMEOUT       6u      /* the AP stopped answering        */
+#define NET_WIFI_FAIL_DEVICE        7u      /* the adapter failed              */
+#define NET_WIFI_FAIL_LOST          8u      /* connected, then the AP was gone */
+#define NET_WIFI_FAIL_KICKED        9u      /* the AP disconnected us          */
+
+/* Security of a network. */
+#define NET_WIFI_SEC_OPEN           0u
+#define NET_WIFI_SEC_WPA2_PSK       1u      /* WPA2-Personal (CCMP): supported */
+#define NET_WIFI_SEC_WPA3_SAE       2u      /* WPA3-Personal: not supported    */
+#define NET_WIFI_SEC_ENTERPRISE     3u      /* 802.1X: not supported           */
+#define NET_WIFI_SEC_WEP            4u      /* not supported (broken)          */
+#define NET_WIFI_SEC_WPA1           5u      /* the old WPA/TKIP: not supported */
+#define NET_WIFI_SEC_OTHER          6u      /* anything else: not supported    */
+
+struct net_wifi_status {
+    uint32_t state;             /* NET_WIFI_*                                 */
+    uint32_t flags;             /* NET_WIFI_FLAG_*                            */
+    uint32_t reason;            /* NET_WIFI_FAIL_* of the last failure        */
+    uint32_t adapter;           /* its index in NET_INFO, NET_NONE if none    */
+    uint32_t channel;           /* connected (or connecting): the channel     */
+    uint32_t security;          /* ... and its NET_WIFI_SEC_*                 */
+    int32_t  signal_dbm;        /* ... the signal (-30 great, -90 hopeless)   */
+    uint32_t results;           /* networks in the scan list                  */
+    uint64_t generation;        /* changes whenever anything here changes     */
+    uint8_t  bssid[6];          /* the access point                           */
+    uint8_t  ssid_len;
+    uint8_t  quality;           /* 0..100, from the signal                    */
+    char     ssid[48];          /* the network's name, '\0'-terminated        */
+    char     device[48];        /* "Intel Wi-Fi 6 AX201"                       */
+    char     message[80];       /* the state or the failure, in words         */
+    uint8_t  reserved[32];      /* 0                                          */
+};
+_Static_assert(sizeof(struct net_wifi_status) == 256, "struct net_wifi_status is ABI");
+
+#define NET_WIFI_BSS_SUPPORTED  (1u << 0)   /* LearnOS can connect to it       */
+#define NET_WIFI_BSS_SAVED      (1u << 1)   /* a saved network                 */
+#define NET_WIFI_BSS_CURRENT    (1u << 2)   /* the one we are connected to     */
+
+struct net_wifi_bss {
+    uint8_t  bssid[6];
+    uint8_t  ssid_len;          /* 0: a hidden network                        */
+    uint8_t  flags;             /* NET_WIFI_BSS_*                             */
+    int16_t  signal_dbm;
+    uint16_t channel;
+    uint32_t security;          /* NET_WIFI_SEC_*                             */
+    uint32_t frequency_mhz;     /* 2412 ... 5825                              */
+    uint32_t age_ms;            /* since it was last heard                    */
+    char     ssid[40];          /* '\0'-terminated                            */
+};
+_Static_assert(sizeof(struct net_wifi_bss) == 64, "struct net_wifi_bss is ABI");
+
+#define NET_WIFI_CONNECT_SAVE   (1u << 0)   /* remember it (and connect at boot) */
+
+struct net_wifi_connect {
+    char     ssid[40];          /* the name (ssid_len bytes; need not end in '\0') */
+    uint32_t ssid_len;          /* 1..32                                      */
+    uint32_t flags;             /* NET_WIFI_CONNECT_*                         */
+    char     passphrase[72];    /* '\0'-terminated; "" = open or saved        */
+    uint8_t  reserved[8];       /* 0                                          */
+};
+_Static_assert(sizeof(struct net_wifi_connect) == 128, "struct net_wifi_connect is ABI");
+
+#define NET_WIFI_KNOWN_OPEN     (1u << 0)   /* no password                     */
+
+struct net_wifi_known {
+    char     ssid[40];          /* '\0'-terminated                            */
+    uint32_t ssid_len;
+    uint32_t flags;             /* NET_WIFI_KNOWN_*                           */
+};
+_Static_assert(sizeof(struct net_wifi_known) == 48, "struct net_wifi_known is ABI");
+
+#define NET_WIFI_KNOWN_MAX      16      /* saved networks, at most            */
+#define NET_WIFI_RESULTS_MAX    48      /* networks in the scan list, at most */
 
 /* "10.0.2.15" -> 0x0A00020F. False if it isn't four numbers 0-255. */
 static inline bool net_parse_ipv4(const char *text, uint32_t *out)

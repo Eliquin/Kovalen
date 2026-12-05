@@ -72,6 +72,7 @@ struct netdev {
     char     location[16];              /* "00:03.0"                          */
     uint8_t  mac[ETH_ALEN];
     bool     has_irq;                   /* an interrupt handler is installed  */
+    bool     wireless;                  /* Wi-Fi: named "wlanN", not "ethN"   */
     const struct netdev_ops *ops;
     void    *driver_data;
 
@@ -127,12 +128,17 @@ bool        netdev_wifi_present(void);
 struct pci_device;
 int e1000_probe(const struct pci_device *pci);
 int rtl8168_probe(const struct pci_device *pci);
+int iwl_probe(const struct pci_device *pci);       /* drivers/net/iwl/ (Wi-Fi) */
+
+/* Intel's Wi-Fi 6 AX201 family (CNVi): its PCI device ids. */
+bool netdev_is_ax201(uint16_t device_id);
 
 /* For the tests: run a driver's start-up on registers that are plain RAM
  * (a card that never answers properly). Returns what went wrong, or NULL.
  * Must never hang, whatever the RAM holds. */
 const char *e1000_test_start(volatile uint8_t *regs, bool e1000e);
 const char *rtl8168_test_start(volatile uint8_t *regs);
+const char *iwl_test_start(volatile uint8_t *regs);
 
 /* Wait for a 32-bit register to show `value` under `mask`, up to
  * `timeout_ms`. False on a timeout, or when the register reads all ones

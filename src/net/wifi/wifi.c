@@ -1,0 +1,2038 @@
+/*
+ * wifi.c - the station: scanning, connecting, the WPA2 handshake, and
+ * 802.11 <-> Ethernet for the network stack. See wifi.h for the design.
+ *
+ * THE CONNECTION, step by step (the `state` below):
+ *
+ *   IDLE        ready, not connected
+ *   SEARCH      the network asked for wasn't in the scan list: scanning
+ *               for it by name (it may be hidden)
+ *   AUTH        sent an Authentication frame (Open System: a formality
+ *               that WPA2 keeps), waiting for the AP's answer
+ *   ASSOC       sent an Association Request (our capabilities, rates and
+ *               security choice), waiting for the response and our
+ *               association id
+ *   HANDSHAKE   WPA2: the 4-way handshake (eapol.h) proves both sides
+ *               know the password and makes the keys
+ *   CONNECTED   data flows; the netdev's link is up, so DHCP starts
+ *
+ * Every step has a deadline and a few retries; whatever fails, the
+ * station goes back to IDLE, tells the AP it left (Deauthentication),
+ * undoes the driver's state, and says why in the status (`message`),
+ * which the network flyout shows. A connection that was up and is lost -
+ * the AP went away, or sent us away - is retried by itself, with growing
+ * pauses, until the person disconnects.
+ *
+ * DATA, once connected:
+ *   to the AP     Ethernet [dst][src][type][payload] becomes
+ *                 802.11 data, to-DS: A1 = BSSID, A2 = us, A3 = dst,
+ *                 body = LLC/SNAP AA AA 03 00 00 00 [type] [payload],
+ *                 encrypted with CCMP (the TK) on a WPA2 network
+ *   from the AP   from-DS: A1 = us (or a group address), A2 = BSSID,
+ *                 A3 = the source; decrypted (TK for us, the GTK for
+ *                 group frames), the packet number checked against
+ *                 replays, and turned back into Ethernet
+ * EAPOL frames (EtherType 0x888E) go to the handshake, never to the stack.
+ */
+#include <stdarg.h>
+#include "net/wifi/wifi.h"
+#include "net/wifi/wifi_log.h"
+#include "net/wifi/ieee80211.h"
+#include "net/wifi/eapol.h"
+#include "net/wifi/wpa_crypto.h"
+#include "net/net.h"
+#include "drivers/net/netdev.h"
+#include "drivers/timer.h"
+#include "fs/vfs.h"
+#include "mm/kheap.h"
+#include "proc/cred.h"
+#include "sched/thread.h"
+#include "sched/wait.h"
+#include "sync/spinlock.h"
+#include "lib/aes.h"
+#include "lib/format.h"
+#include "lib/random.h"
+#include "lib/sha256.h"                 /* secure_zero, constant_time_equal */
+#include "lib/string.h"
+#include "lib/errno.h"
+
+#define RX_SLOTS            64          /* frames from the driver        */
+#define RX_SLOT_SIZE        WLAN_FRAME_MAX
+#define ETH_SLOTS           32          /* Ethernet frames each way      */
+
+#define AUTH_TIMEOUT_MS     400
+#define ASSOC_TIMEOUT_MS    600
+#define MGMT_TRIES          4
+#define HANDSHAKE_MS        6000        /* from association to message 3 */
+#define SCAN_TIMEOUT_MS     20000
+#define BSS_FRESH_MS        30000       /* a scan entry good enough to join */
+#define BSS_EXPIRE_MS       120000      /* older entries leave the list  */
+#define BEACON_LOSS_MS      10000
+#define AUTO_SCAN_MS        60000       /* look for saved networks       */
+#define STORE_RETRY_MS      5000
+#define POLL_BUSY_MS        2           /* while connecting / traffic    */
+#define POLL_CONNECTED_MS   5
+#define POLL_IDLE_MS        50
+#define LINK_MBPS           54          /* legacy OFDM rates only        */
+
+enum sta_state { ST_IDLE, ST_SEARCH, ST_AUTH, ST_ASSOC, ST_HANDSHAKE, ST_CONNECTED };
+static const char *const state_names[] = { "idle", "searching", "authenticating",
+                                           "associating", "handshake", "connected" };
+
+/* Requests from other threads (bits of `requests`). */
+#define REQ_START       (1u << 0)
+#define REQ_SCAN        (1u << 1)
+#define REQ_CONNECT     (1u << 2)
+#define REQ_DISCONNECT  (1u << 3)
+#define REQ_RADIO_OFF   (1u << 4)
+#define REQ_RADIO_ON    (1u << 5)
+#define REQ_STORE       (1u << 6)
+#define REQ_DETACH      (1u << 7)
+
+struct saved_network {
+    uint8_t ssid[NET_WIFI_SSID_MAX];
+    uint8_t ssid_len;
+    bool    open;
+    uint8_t pmk[WPA_PMK_LEN];
+};
+
+/* A queue of frames: fixed slots, copied in and out under the lock. */
+struct ring {
+    uint8_t  *memory;
+    uint16_t *lengths;
+    int8_t   *signals;
+    uint8_t  *channels;
+    size_t    slots, slot_size, head, count;
+};
+
+static struct {
+    /* --- under `lock` --- */
+    struct spinlock lock;
+    struct wait_queue wake;
+    bool kicked;
+    unsigned requests;
+    struct wifi_hw *hw, *hw_detaching;
+    struct {
+        uint8_t ssid[NET_WIFI_SSID_MAX];
+        size_t  ssid_len;
+        uint8_t pmk[WPA_PMK_LEN];
+        bool    has_pmk, save;
+    } req;
+    struct net_wifi_status status;
+    struct wifi_bss bss[NET_WIFI_RESULTS_MAX];
+    size_t bss_count;
+    struct saved_network saved[NET_WIFI_KNOWN_MAX];
+    size_t saved_count;
+    bool saved_loaded, saved_dirty;
+    struct ring rx, to_air, to_stack;
+    bool link_wanted;
+    uint64_t rx_dropped;
+
+    /* --- set once --- */
+    bool created;
+    struct netdev dev;
+
+    /* --- the wifi thread's own --- */
+    enum sta_state state;
+    bool device_ok, radio_on, scanning, scan_for_search, scan_for_auto;
+    uint64_t scan_deadline;
+    struct wifi_bss ap;
+    uint8_t target_ssid[NET_WIFI_SSID_MAX];
+    size_t target_ssid_len;
+    uint8_t pmk[WPA_PMK_LEN];
+    bool has_pmk, save_on_success, want_connected, was_connected;
+    unsigned reconnects;
+    uint64_t reconnect_at, next_auto_scan, next_store_try;
+    uint64_t deadline;
+    unsigned tries;
+    uint16_t aid, sequence;
+    uint64_t last_beacon_ms, last_traffic_ms;
+    /* WPA2 */
+    bool secure, msg2_sent, ptk_ready, ptk_installed, gtk_installed;
+    uint8_t anonce[WPA_NONCE_LEN], snonce[WPA_NONCE_LEN];
+    uint8_t own_rsn_ie[24];
+    size_t own_rsn_ie_len;
+    struct wpa_ptk ptk;
+    uint8_t gtk[WPA_GTK_MAX];
+    size_t gtk_len;
+    unsigned gtk_id;
+    uint64_t replay, tx_pn;
+    bool replay_valid;
+    uint64_t rx_pn[17];                 /* per TID; [16] = non-QoS       */
+    uint64_t rx_pn_group[4];
+    /* status the thread publishes */
+    uint32_t fail_reason;
+    char message[80];
+    bool failed;
+    char device_message[80];
+    bool device_problem, firmware_missing, starting;
+} sta = {
+    .lock = SPINLOCK_INIT("wifi"),
+    .wake = WAIT_QUEUE_INIT(sta.wake, "wifi"),
+};
+
+static char store_path[FILE_PATH_MAX] = WIFI_STORE_PATH;
+
+/* ------------------------------------------------------------- helpers -- */
+
+static void request(unsigned what)
+{
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    sta.requests |= what;
+    sta.kicked = true;
+    wait_queue_wake_all(&sta.wake);
+    spin_unlock_irqrestore(&sta.lock, flags);
+}
+
+static bool ring_init(struct ring *r, size_t slots, size_t slot_size)
+{
+    r->memory = kmalloc(slots * slot_size);
+    r->lengths = kcalloc(slots, sizeof *r->lengths);
+    r->signals = kcalloc(slots, 1);
+    r->channels = kcalloc(slots, 1);
+    r->slots = slots;
+    r->slot_size = slot_size;
+    r->head = r->count = 0;
+    return r->memory && r->lengths && r->signals && r->channels;
+}
+
+/* Lock held. False if full or too big. */
+static bool ring_put(struct ring *r, const uint8_t *data, size_t length, int signal,
+                     unsigned channel)
+{
+    if (r->count == r->slots || length > r->slot_size || length == 0)
+        return false;
+    size_t slot = (r->head + r->count) % r->slots;
+    memcpy(r->memory + slot * r->slot_size, data, length);
+    r->lengths[slot] = (uint16_t)length;
+    r->signals[slot] = (int8_t)signal;
+    r->channels[slot] = (uint8_t)channel;
+    r->count++;
+    return true;
+}
+
+/* Lock held. The length, or 0 if empty. */
+static size_t ring_get(struct ring *r, uint8_t *out, int *signal, unsigned *channel)
+{
+    if (r->count == 0)
+        return 0;
+    size_t slot = r->head;
+    size_t length = r->lengths[slot];
+    memcpy(out, r->memory + slot * r->slot_size, length);
+    if (signal)
+        *signal = r->signals[slot];
+    if (channel)
+        *channel = r->channels[slot];
+    r->head = (r->head + 1) % r->slots;
+    r->count--;
+    return length;
+}
+
+static void ring_clear(struct ring *r)
+{
+    r->head = r->count = 0;
+}
+
+static void ssid_text(const uint8_t *ssid, size_t length, char *out, size_t size)
+{
+    /* SSIDs are bytes: show the printable ones, '?' for the rest. */
+    size_t n = 0;
+    for (size_t i = 0; i < length && n + 1 < size; i++)
+        out[n++] = ssid[i] >= 32 && ssid[i] < 127 ? (char)ssid[i] : '?';
+    out[n] = '\0';
+}
+
+#define MAC_FMT "%02x:%02x:%02x:%02x:%02x:%02x"
+#define MAC_ARGS(m) (m)[0], (m)[1], (m)[2], (m)[3], (m)[4], (m)[5]
+
+static const char *target_name(void)
+{
+    static char name[NET_WIFI_SSID_MAX + 1];
+    ssid_text(sta.target_ssid, sta.target_ssid_len, name, sizeof name);
+    return name;
+}
+
+/* --------------------------------------------------------------- status -- */
+
+/* Build the status the system call shows from the thread's state. */
+static void publish(void)
+{
+    struct net_wifi_status s;
+    memset(&s, 0, sizeof s);
+    struct wifi_hw *hw = sta.hw;
+    s.adapter = sta.created ? sta.dev.index : NET_NONE;
+    if (hw == NULL) {
+        s.state = NET_WIFI_NO_DEVICE;
+        strlcpy(s.message, "No Wi-Fi adapter", sizeof s.message);
+    } else if (sta.device_problem) {
+        s.state = NET_WIFI_UNAVAILABLE;
+        strlcpy(s.message, sta.device_message, sizeof s.message);
+    } else if (sta.starting || !sta.device_ok) {
+        s.state = NET_WIFI_STARTING;
+        strlcpy(s.message, sta.device_message[0] ? sta.device_message : "Starting",
+                sizeof s.message);
+    } else if (!sta.radio_on) {
+        s.state = NET_WIFI_OFF;
+        strlcpy(s.message, "Wi-Fi is off", sizeof s.message);
+    } else {
+        static const uint32_t map[] = { NET_WIFI_DISCONNECTED, NET_WIFI_CONNECTING,
+                                        NET_WIFI_CONNECTING, NET_WIFI_CONNECTING,
+                                        NET_WIFI_HANDSHAKE, NET_WIFI_CONNECTED };
+        s.state = map[sta.state];
+        const char *name = target_name();
+        switch (sta.state) {
+        case ST_IDLE:
+            if (sta.failed)
+                strlcpy(s.message, sta.message, sizeof s.message);
+            else if (sta.want_connected)
+                ksnprintf(s.message, sizeof s.message, "Waiting to reconnect to %s", name);
+            else
+                strlcpy(s.message, "Not connected", sizeof s.message);
+            break;
+        case ST_SEARCH:
+            ksnprintf(s.message, sizeof s.message, "Looking for %s", name);
+            break;
+        case ST_AUTH:
+        case ST_ASSOC:
+            ksnprintf(s.message, sizeof s.message, "Connecting to %s", name);
+            break;
+        case ST_HANDSHAKE:
+            ksnprintf(s.message, sizeof s.message, "Checking the password for %s", name);
+            break;
+        case ST_CONNECTED:
+            ksnprintf(s.message, sizeof s.message, "Connected to %s", name);
+            break;
+        }
+        if (sta.state != ST_IDLE || sta.want_connected) {
+            memcpy(s.ssid, sta.target_ssid, sta.target_ssid_len);
+            s.ssid_len = (uint8_t)sta.target_ssid_len;
+        }
+        if (sta.state >= ST_AUTH) {
+            memcpy(s.bssid, sta.ap.bssid, 6);
+            s.channel = sta.ap.channel;
+            s.security = sta.ap.security;
+            s.signal_dbm = sta.ap.signal_dbm;
+            s.quality = (uint8_t)wifi_signal_quality(sta.ap.signal_dbm);
+        }
+    }
+    if (sta.scanning)
+        s.flags |= NET_WIFI_FLAG_SCANNING;
+    if (sta.failed && sta.state == ST_IDLE)
+        s.flags |= NET_WIFI_FLAG_FAILED;
+    if (sta.firmware_missing)
+        s.flags |= NET_WIFI_FLAG_FIRMWARE_MISSING;
+    s.reason = sta.fail_reason;
+    if (hw != NULL)
+        strlcpy(s.device, hw->name, sizeof s.device);
+
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    for (size_t i = 0; i < sta.saved_count; i++)
+        if (sta.saved[i].ssid_len == s.ssid_len && s.ssid_len > 0 &&
+            memcmp(sta.saved[i].ssid, s.ssid, s.ssid_len) == 0)
+            s.flags |= NET_WIFI_FLAG_SAVED;
+    s.generation = sta.status.generation;
+    if (memcmp(&s, &sta.status, sizeof s) != 0) {
+        s.generation++;
+        sta.status = s;
+    }
+    spin_unlock_irqrestore(&sta.lock, flags);
+    netdev_changed();
+}
+
+static void set_link(bool up)
+{
+    __atomic_store_n(&sta.link_wanted, up, __ATOMIC_RELEASE);
+    netdev_kick();
+}
+
+/* ------------------------------------------------------------ the store -- */
+
+/*
+ * Saved networks: one line each, in root's settings folder,
+ *   psk <ssid in hex> <PMK in hex>
+ *   open <ssid in hex>
+ * The PMK is what the passphrase turns into (PBKDF2): enough to connect,
+ * but not the passphrase itself. The file is root's alone (mode 0600, in
+ * a folder only root can see). All file work happens on the wifi thread,
+ * as root.
+ */
+static int hex_digit(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    return -1;
+}
+
+static size_t read_hex(const char *text, uint8_t *out, size_t max, const char **end)
+{
+    size_t n = 0;
+    while (n < max) {
+        int hi = hex_digit(text[0]);
+        if (hi < 0)
+            break;
+        int lo = hex_digit(text[1]);
+        if (lo < 0)
+            break;
+        out[n++] = (uint8_t)(hi << 4 | lo);
+        text += 2;
+    }
+    *end = text;
+    return n;
+}
+
+static void write_hex(char *out, const uint8_t *data, size_t length)
+{
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < length; i++) {
+        out[2 * i] = digits[data[i] >> 4];
+        out[2 * i + 1] = digits[data[i] & 15];
+    }
+    out[2 * length] = '\0';
+}
+
+static struct cred become_root(bool *switched)
+{
+    *switched = cred_can_switch();
+    return *switched ? cred_set_current(CRED_ROOT) : CRED_ROOT;
+}
+
+/* The folder the file lives in exists (else /home isn't ready yet). */
+static bool store_folder_exists(void)
+{
+    char folder[FILE_PATH_MAX];
+    strlcpy(folder, store_path, sizeof folder);
+    char *slash = strrchr(folder, '/');
+    if (slash == NULL || slash == folder)
+        return true;
+    *slash = '\0';
+    struct file_info info;
+    if (vfs_stat(folder, &info) == 0)
+        return true;
+    /* Root's Settings folder may not exist yet: its parent will do. */
+    slash = strrchr(folder, '/');
+    if (slash == NULL || slash == folder)
+        return false;
+    *slash = '\0';
+    if (vfs_stat(folder, &info) != 0)
+        return false;
+    *slash = '/';
+    return vfs_mkdir(folder) == 0;
+}
+
+static void store_load(void)
+{
+    bool switched;
+    struct cred old = become_root(&switched);
+    void *data = NULL;
+    size_t size = 0;
+    int err = -ENOENT;
+    bool folder = store_folder_exists();
+    if (folder)
+        err = vfs_read_whole(store_path, 16 * 1024, &data, &size);
+    if (switched)
+        cred_set_current(old);
+    if (!folder || (err < 0 && err != -ENOENT)) {
+        if (data)
+            kfree(data);
+        return;                         /* try again later */
+    }
+    struct saved_network list[NET_WIFI_KNOWN_MAX];
+    size_t count = 0;
+    const char *p = data, *end = (const char *)data + size;
+    while (p != NULL && p < end && count < NET_WIFI_KNOWN_MAX) {
+        char line[256];
+        size_t n = 0;
+        while (p < end && *p != '\n' && n + 1 < sizeof line)
+            line[n++] = *p++;
+        while (p < end && *p != '\n')
+            p++;
+        p++;
+        line[n] = '\0';
+        struct saved_network s;
+        memset(&s, 0, sizeof s);
+        const char *q;
+        if (strncmp(line, "psk ", 4) == 0) {
+            s.ssid_len = (uint8_t)read_hex(line + 4, s.ssid, NET_WIFI_SSID_MAX, &q);
+            if (*q != ' ' || read_hex(q + 1, s.pmk, WPA_PMK_LEN, &q) != WPA_PMK_LEN)
+                continue;
+        } else if (strncmp(line, "open ", 5) == 0) {
+            s.ssid_len = (uint8_t)read_hex(line + 5, s.ssid, NET_WIFI_SSID_MAX, &q);
+            s.open = true;
+        } else {
+            continue;
+        }
+        if (s.ssid_len > 0)
+            list[count++] = s;
+        secure_zero(&s, sizeof s);
+    }
+    if (data) {
+        secure_zero(data, size);
+        kfree(data);
+    }
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    if (!sta.saved_loaded) {
+        /* Networks saved before the file could be read stay too. */
+        for (size_t i = 0; i < count; i++) {
+            bool have = false;
+            for (size_t j = 0; j < sta.saved_count; j++)
+                have |= sta.saved[j].ssid_len == list[i].ssid_len &&
+                        memcmp(sta.saved[j].ssid, list[i].ssid, list[i].ssid_len) == 0;
+            if (!have && sta.saved_count < NET_WIFI_KNOWN_MAX)
+                sta.saved[sta.saved_count++] = list[i];
+        }
+        sta.saved_loaded = true;
+    }
+    size_t total = sta.saved_count;
+    spin_unlock_irqrestore(&sta.lock, flags);
+    secure_zero(list, sizeof list);
+    wifi_log(KLOG_INFO, "%lu saved network(s)", (uint64_t)total);
+}
+
+static void store_save(void)
+{
+    char *text = kmalloc(8 * 1024);
+    if (text == NULL)
+        return;
+    size_t n = (size_t)ksnprintf(text, 8 * 1024,
+                                 "# LearnOS saved Wi-Fi networks (root only). Per line:\n"
+                                 "# psk <network name in hex> <WPA2 key in hex> | "
+                                 "open <network name in hex>\n");
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    for (size_t i = 0; i < sta.saved_count; i++) {
+        char ssid[2 * NET_WIFI_SSID_MAX + 1], pmk[2 * WPA_PMK_LEN + 1];
+        write_hex(ssid, sta.saved[i].ssid, sta.saved[i].ssid_len);
+        if (sta.saved[i].open) {
+            n += (size_t)ksnprintf(text + n, 8 * 1024 - n, "open %s\n", ssid);
+        } else {
+            write_hex(pmk, sta.saved[i].pmk, WPA_PMK_LEN);
+            n += (size_t)ksnprintf(text + n, 8 * 1024 - n, "psk %s %s\n", ssid, pmk);
+            secure_zero(pmk, sizeof pmk);
+        }
+    }
+    sta.saved_dirty = false;
+    spin_unlock_irqrestore(&sta.lock, flags);
+
+    bool switched;
+    struct cred old = become_root(&switched);
+    int err = store_folder_exists() ? 0 : -ENOENT;
+    struct vfs_file *file = NULL;
+    if (err == 0)
+        err = vfs_open(store_path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file);
+    if (err == 0) {
+        long written = vfs_write(file, text, n);
+        err = written < 0 ? (int)written : (size_t)written != n ? -ENOSPC : 0;
+        vfs_close(file);
+        vfs_chmod(store_path, FILE_MODE_OWNER_R | FILE_MODE_OWNER_W);
+        vfs_sync_all();
+    }
+    if (switched)
+        cred_set_current(old);
+    secure_zero(text, 8 * 1024);
+    kfree(text);
+    if (err < 0) {
+        flags = spin_lock_irqsave(&sta.lock);
+        sta.saved_dirty = true;
+        spin_unlock_irqrestore(&sta.lock, flags);
+        wifi_log(KLOG_WARN, "can't save the networks to %s yet (%s); will retry", store_path,
+                 error_name(err));
+    } else {
+        wifi_trace("saved networks written to %s", store_path);
+    }
+}
+
+/* Lock held. The saved entry for an SSID, or NULL. */
+static struct saved_network *saved_find(const uint8_t *ssid, size_t length)
+{
+    for (size_t i = 0; i < sta.saved_count; i++)
+        if (sta.saved[i].ssid_len == length && memcmp(sta.saved[i].ssid, ssid, length) == 0)
+            return &sta.saved[i];
+    return NULL;
+}
+
+static void remember_network(void)
+{
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    struct saved_network *s = saved_find(sta.target_ssid, sta.target_ssid_len);
+    if (s == NULL && sta.saved_count < NET_WIFI_KNOWN_MAX)
+        s = &sta.saved[sta.saved_count++];
+    if (s != NULL) {
+        memset(s, 0, sizeof *s);
+        memcpy(s->ssid, sta.target_ssid, sta.target_ssid_len);
+        s->ssid_len = (uint8_t)sta.target_ssid_len;
+        s->open = !sta.secure;
+        if (sta.secure)
+            memcpy(s->pmk, sta.pmk, WPA_PMK_LEN);
+        sta.saved_dirty = true;
+    }
+    spin_unlock_irqrestore(&sta.lock, flags);
+    if (s != NULL)
+        wifi_log(KLOG_INFO, "network %s saved (its key, not its passphrase)", target_name());
+}
+
+/* ------------------------------------------------------- the scan list -- */
+
+static void bss_update(const struct wifi_bss *b)
+{
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    struct wifi_bss *slot = NULL;
+    for (size_t i = 0; i < sta.bss_count; i++)
+        if (memcmp(sta.bss[i].bssid, b->bssid, 6) == 0)
+            slot = &sta.bss[i];
+    bool fresh = slot == NULL;
+    if (slot == NULL && sta.bss_count < NET_WIFI_RESULTS_MAX)
+        slot = &sta.bss[sta.bss_count++];
+    if (slot == NULL) {
+        /* Full: replace the oldest, or the weakest if it is quieter. */
+        slot = &sta.bss[0];
+        for (size_t i = 1; i < sta.bss_count; i++)
+            if (sta.bss[i].seen_ms < slot->seen_ms ||
+                (sta.bss[i].seen_ms == slot->seen_ms && sta.bss[i].signal_dbm < slot->signal_dbm))
+                slot = &sta.bss[i];
+        if (slot->signal_dbm > b->signal_dbm &&
+            timer_uptime_ms() - slot->seen_ms < BSS_FRESH_MS)
+            slot = NULL;
+    }
+    if (slot != NULL) {
+        uint8_t ssid[NET_WIFI_SSID_MAX];
+        uint8_t ssid_len = slot->ssid_len;
+        memcpy(ssid, slot->ssid, sizeof ssid);
+        *slot = *b;
+        slot->seen_ms = timer_uptime_ms();
+        if (b->ssid_len == 0 && !fresh) {
+            /* A hidden network's beacon: keep the name a probe response told. */
+            memcpy(slot->ssid, ssid, sizeof ssid);
+            slot->ssid_len = ssid_len;
+        }
+    }
+    spin_unlock_irqrestore(&sta.lock, flags);
+    if (fresh && slot != NULL) {
+        char name[NET_WIFI_SSID_MAX + 1];
+        ssid_text(b->ssid, b->ssid_len, name, sizeof name);
+        wifi_trace("bss " MAC_FMT " \"%s\" ch %u %d dBm %s%s", MAC_ARGS(b->bssid),
+                   b->ssid_len ? name : "(hidden)", b->channel, b->signal_dbm,
+                   wifi_security_name(b->security), b->supported ? "" : " (unsupported)");
+    }
+}
+
+static void bss_expire(void)
+{
+    uint64_t now = timer_uptime_ms();
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    for (size_t i = 0; i < sta.bss_count;) {
+        if (now - sta.bss[i].seen_ms > BSS_EXPIRE_MS)
+            sta.bss[i] = sta.bss[--sta.bss_count];
+        else
+            i++;
+    }
+    spin_unlock_irqrestore(&sta.lock, flags);
+}
+
+/* The strongest recently heard AP of this network, preferring ones we
+ * can connect to. False if none. */
+static bool bss_best(const uint8_t *ssid, size_t length, struct wifi_bss *out)
+{
+    uint64_t now = timer_uptime_ms();
+    bool found = false;
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    for (size_t i = 0; i < sta.bss_count; i++) {
+        const struct wifi_bss *b = &sta.bss[i];
+        if (b->ssid_len != length || memcmp(b->ssid, ssid, length) != 0 ||
+            now - b->seen_ms > BSS_FRESH_MS)
+            continue;
+        if (!found || (b->supported && !out->supported) ||
+            (b->supported == out->supported && b->signal_dbm > out->signal_dbm)) {
+            *out = *b;
+            found = true;
+        }
+    }
+    spin_unlock_irqrestore(&sta.lock, flags);
+    return found;
+}
+
+/* ------------------------------------------------------- sending frames -- */
+
+static int send_frame(const uint8_t *frame, size_t length)
+{
+    if (sta.hw == NULL || !sta.device_ok)
+        return -ENODEV;
+    int err = sta.hw->ops->tx(sta.hw, frame, length);
+    if (err < 0)
+        wifi_trace("tx of a %lu-byte frame failed: %s", (uint64_t)length, error_name(err));
+    return err;
+}
+
+static void mgmt_header(uint8_t *f, uint8_t subtype, const uint8_t *da)
+{
+    memset(f, 0, WLAN_HDR_LEN);
+    f[0] = subtype;
+    memcpy(f + 4, da, 6);
+    memcpy(f + 10, sta.hw->mac, 6);
+    memcpy(f + 16, sta.ap.bssid, 6);
+    le16_put(f + 22, (uint16_t)(sta.sequence++ << 4));
+}
+
+static void send_deauth(uint16_t reason)
+{
+    uint8_t f[WLAN_HDR_LEN + 2];
+    mgmt_header(f, WLAN_MGMT_DEAUTH, sta.ap.bssid);
+    le16_put(f + WLAN_HDR_LEN, reason);
+    wifi_trace("tx deauthentication, reason %u", reason);
+    send_frame(f, sizeof f);
+}
+
+static void send_auth(void)
+{
+    uint8_t f[WLAN_HDR_LEN + 6];
+    mgmt_header(f, WLAN_MGMT_AUTH, sta.ap.bssid);
+    le16_put(f + WLAN_HDR_LEN, WLAN_AUTH_OPEN);
+    le16_put(f + WLAN_HDR_LEN + 2, 1);          /* transaction 1 */
+    le16_put(f + WLAN_HDR_LEN + 4, 0);
+    wifi_trace("tx authentication (open system), try %u", sta.tries);
+    send_frame(f, sizeof f);
+}
+
+/* Our RSN element: CCMP for both, PSK, no capabilities. */
+static void build_own_rsn(void)
+{
+    uint8_t *e = sta.own_rsn_ie;
+    static const uint8_t ie[] = {
+        WLAN_EID_RSN, 20, 1, 0,             /* version 1 */
+        0x00, 0x0F, 0xAC, 4,                /* group: CCMP */
+        1, 0, 0x00, 0x0F, 0xAC, 4,          /* one pairwise: CCMP */
+        1, 0, 0x00, 0x0F, 0xAC, 2,          /* one AKM: PSK */
+        0, 0,                               /* capabilities */
+    };
+    memcpy(e, ie, sizeof ie);
+    sta.own_rsn_ie_len = sizeof ie;
+}
+
+static void send_assoc(void)
+{
+    uint8_t f[256];
+    mgmt_header(f, WLAN_MGMT_ASSOC_REQ, sta.ap.bssid);
+    size_t n = WLAN_HDR_LEN;
+    uint16_t cap = WLAN_CAP_ESS | (sta.secure ? WLAN_CAP_PRIVACY : 0) |
+                   (sta.ap.capability & (WLAN_CAP_SHORT_PREAMBLE | WLAN_CAP_SHORT_SLOT));
+    le16_put(f + n, cap);
+    le16_put(f + n + 2, 10);                    /* listen interval, in beacons */
+    n += 4;
+    f[n++] = WLAN_EID_SSID;
+    f[n++] = (uint8_t)sta.target_ssid_len;
+    memcpy(f + n, sta.target_ssid, sta.target_ssid_len);
+    n += sta.target_ssid_len;
+    /* The AP's legacy rates (bit 7 marks its "basic" ones): we can do all
+     * of them. Membership selectors (HT/VHT/...-only: 0xFA-0xFF) are not
+     * rates and are left out. */
+    uint8_t rates[WIFI_RATES_MAX];
+    size_t count = 0;
+    for (size_t i = 0; i < sta.ap.rate_count; i++)
+        if (sta.ap.rates[i] < 0xFA)
+            rates[count++] = sta.ap.rates[i];
+    if (count == 0) {
+        static const uint8_t g[] = { 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
+        memcpy(rates, g, sizeof g);
+        count = sizeof g;
+    }
+    f[n++] = WLAN_EID_RATES;
+    f[n++] = (uint8_t)(count < 8 ? count : 8);
+    for (size_t i = 0; i < count && i < 8; i++)
+        f[n++] = rates[i];
+    if (count > 8) {
+        f[n++] = WLAN_EID_EXT_RATES;
+        f[n++] = (uint8_t)(count - 8);
+        for (size_t i = 8; i < count; i++)
+            f[n++] = rates[i];
+    }
+    if (sta.secure) {
+        memcpy(f + n, sta.own_rsn_ie, sta.own_rsn_ie_len);
+        n += sta.own_rsn_ie_len;
+    }
+    wifi_trace("tx association request (%lu bytes, %lu rates%s), try %u", (uint64_t)n,
+               (uint64_t)count, sta.secure ? ", RSN: CCMP/PSK" : "", sta.tries);
+    send_frame(f, n);
+}
+
+/* A data frame to the AP. `payload` starts with nothing: the LLC/SNAP
+ * header and the type are added here. Encrypted once the PTK is in use. */
+static int send_data(const uint8_t *dest, uint16_t type, const uint8_t *payload, size_t length)
+{
+    static uint8_t plain[WLAN_FRAME_MAX], frame[WLAN_FRAME_MAX];
+    if (length + 8 + WLAN_HDR_LEN + CCMP_HDR_LEN + CCMP_MIC_LEN > sizeof frame)
+        return -EMSGSIZE;
+    uint8_t *h = frame;
+    memset(h, 0, WLAN_HDR_LEN);
+    h[0] = WLAN_DATA;
+    h[1] = WLAN_FC1_TO_DS | (sta.ptk_installed ? WLAN_FC1_PROTECTED : 0);
+    memcpy(h + 4, sta.ap.bssid, 6);
+    memcpy(h + 10, sta.hw->mac, 6);
+    memcpy(h + 16, dest, 6);
+    le16_put(h + 22, (uint16_t)(sta.sequence++ << 4));
+    static const uint8_t snap[6] = { 0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00 };
+    memcpy(plain, snap, 6);
+    plain[6] = (uint8_t)(type >> 8);
+    plain[7] = (uint8_t)type;
+    memcpy(plain + 8, payload, length);
+    size_t body = length + 8;
+    if (sta.ptk_installed) {
+        ccmp_encrypt(sta.ptk.tk, ++sta.tx_pn, 0, h, WLAN_HDR_LEN, plain, body,
+                     frame + WLAN_HDR_LEN);
+        body += CCMP_HDR_LEN + CCMP_MIC_LEN;
+    } else {
+        memcpy(frame + WLAN_HDR_LEN, plain, body);
+    }
+    sta.last_traffic_ms = timer_uptime_ms();
+    return send_frame(frame, WLAN_HDR_LEN + body);
+}
+
+static void send_eapol(const uint8_t *eapol, size_t length, const char *what)
+{
+    wifi_trace("tx EAPOL-Key %s (%lu bytes%s)", what, (uint64_t)length,
+               sta.ptk_installed ? ", encrypted" : "");
+    send_data(sta.ap.bssid, ETHERTYPE_EAPOL, eapol, length);
+}
+
+/* ------------------------------------------------- the connection steps -- */
+
+static void forget_keys(void)
+{
+    secure_zero(&sta.ptk, sizeof sta.ptk);
+    secure_zero(sta.gtk, sizeof sta.gtk);
+    secure_zero(sta.anonce, sizeof sta.anonce);
+    secure_zero(sta.snonce, sizeof sta.snonce);
+    sta.ptk_ready = sta.ptk_installed = sta.gtk_installed = sta.msg2_sent = false;
+    sta.replay_valid = false;
+    sta.tx_pn = 0;
+    memset(sta.rx_pn, 0, sizeof sta.rx_pn);
+    memset(sta.rx_pn_group, 0, sizeof sta.rx_pn_group);
+}
+
+/* Leave the AP: tell it (if it knows us), undo the driver's state. */
+static void leave(uint16_t reason, bool tell_ap)
+{
+    if (sta.state >= ST_AUTH && sta.hw != NULL && sta.device_ok) {
+        if (tell_ap)
+            send_deauth(reason);
+        sta.hw->ops->leave(sta.hw);
+    }
+    bool was_up = sta.state == ST_CONNECTED;
+    sta.state = ST_IDLE;
+    forget_keys();
+    set_link(false);
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    ring_clear(&sta.to_air);
+    ring_clear(&sta.to_stack);
+    spin_unlock_irqrestore(&sta.lock, flags);
+    if (was_up)
+        wifi_log(KLOG_INFO, "disconnected from %s", target_name());
+}
+
+/* Reasons worth trying again by ourselves. */
+static bool transient(uint32_t reason)
+{
+    return reason == NET_WIFI_FAIL_TIMEOUT || reason == NET_WIFI_FAIL_LOST ||
+           reason == NET_WIFI_FAIL_KICKED || reason == NET_WIFI_FAIL_NOT_FOUND ||
+           reason == NET_WIFI_FAIL_DEVICE;
+}
+
+static void fail(uint32_t reason, uint16_t deauth_reason, const char *format, ...)
+    __attribute__((format(printf, 3, 4)));
+
+static void fail(uint32_t reason, uint16_t deauth_reason, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    kvsnprintf(sta.message, sizeof sta.message, format, args);
+    va_end(args);
+    bool tell = deauth_reason != 0 && sta.state >= ST_ASSOC;
+    wifi_log(KLOG_WARN, "%s (in step: %s)", sta.message, state_names[sta.state]);
+    leave(deauth_reason ? deauth_reason : WLAN_REASON_DEAUTH_LEAVING, tell);
+    sta.failed = true;
+    sta.fail_reason = reason;
+    /* Retry by ourselves: lost connections always (until the person
+     * disconnects); a first attempt only for passing trouble. */
+    if (sta.want_connected && (sta.was_connected ? reason != NET_WIFI_FAIL_PASSWORD &&
+                                                   reason != NET_WIFI_FAIL_UNSUPPORTED
+                                                 : transient(reason) && sta.reconnects < 2)) {
+        static const uint32_t pauses[] = { 1000, 3000, 5000, 10000, 20000, 30000 };
+        uint32_t pause = pauses[sta.reconnects < 6 ? sta.reconnects : 5];
+        sta.reconnects++;
+        sta.reconnect_at = timer_uptime_ms() + pause;
+        wifi_log(KLOG_INFO, "will try %s again in %u s (attempt %u)", target_name(),
+                 pause / 1000, sta.reconnects + 1);
+    } else {
+        sta.want_connected = false;
+    }
+    publish();
+}
+
+static void start_scan(const uint8_t *ssid, size_t ssid_len)
+{
+    if (sta.scanning || sta.hw == NULL || !sta.device_ok || !sta.radio_on)
+        return;
+    int err = sta.hw->ops->scan(sta.hw, ssid, ssid_len);
+    if (err < 0) {
+        wifi_log(KLOG_WARN, "the scan could not start: %s", error_name(err));
+        if (sta.state == ST_SEARCH)
+            fail(NET_WIFI_FAIL_DEVICE, 0, "The Wi-Fi adapter could not scan (%s)",
+                 error_name(err));
+        return;
+    }
+    sta.scanning = true;
+    sta.scan_deadline = timer_uptime_ms() + SCAN_TIMEOUT_MS;
+    char name[NET_WIFI_SSID_MAX + 1];
+    ssid_text(ssid, ssid_len, name, sizeof name);
+    wifi_log(KLOG_INFO, "scan started (%s)", ssid_len ? name : "all networks");
+    publish();
+}
+
+static void connected(void)
+{
+    sta.state = ST_CONNECTED;
+    sta.failed = false;
+    sta.fail_reason = NET_WIFI_FAIL_NONE;
+    sta.was_connected = true;
+    sta.reconnects = 0;
+    sta.last_beacon_ms = timer_uptime_ms();
+    if (sta.save_on_success) {
+        remember_network();
+        sta.save_on_success = false;
+    }
+    wifi_log(KLOG_OK, "connected to %s (" MAC_FMT ", channel %u, %d dBm, %s)", target_name(),
+             MAC_ARGS(sta.ap.bssid), sta.ap.channel, sta.ap.signal_dbm,
+             wifi_security_name(sta.ap.security));
+    set_link(true);
+    publish();
+}
+
+/* Start talking to this AP. */
+static void join(const struct wifi_bss *bss)
+{
+    const char *why = wifi_unsupported_reason(bss);
+    if (why != NULL) {
+        fail(NET_WIFI_FAIL_UNSUPPORTED, 0, "%s: %s", target_name(), why);
+        return;
+    }
+    sta.secure = bss->security != NET_WIFI_SEC_OPEN;
+    if (sta.secure && !sta.has_pmk) {
+        sta.want_connected = false;
+        fail(NET_WIFI_FAIL_PASSWORD, 0, "%s needs a password", target_name());
+        return;
+    }
+    if (!sta.secure && sta.has_pmk)
+        wifi_log(KLOG_INFO, "%s is an open network: the password is not needed", target_name());
+    sta.ap = *bss;
+    forget_keys();
+    if (sta.secure)
+        build_own_rsn();
+    wifi_log(KLOG_INFO, "joining %s: " MAC_FMT ", channel %u, %d dBm, %s, beacon %u TU",
+             target_name(), MAC_ARGS(bss->bssid), bss->channel, bss->signal_dbm,
+             wifi_security_name(bss->security), bss->beacon_interval);
+    int err = sta.hw->ops->join(sta.hw, bss);
+    if (err < 0) {
+        fail(NET_WIFI_FAIL_DEVICE, 0, "The Wi-Fi adapter could not tune to %s (%s)",
+             target_name(), error_name(err));
+        return;
+    }
+    sta.state = ST_AUTH;
+    sta.tries = 1;
+    sta.deadline = timer_uptime_ms() + AUTH_TIMEOUT_MS;
+    send_auth();
+    publish();
+}
+
+/* Connect to the target network: from the scan list, or scan for it. */
+static void begin_connect(void)
+{
+    struct wifi_bss bss;
+    sta.failed = false;
+    if (bss_best(sta.target_ssid, sta.target_ssid_len, &bss)) {
+        join(&bss);
+        return;
+    }
+    sta.state = ST_SEARCH;
+    sta.scan_for_search = true;
+    if (!sta.scanning)
+        start_scan(sta.target_ssid, sta.target_ssid_len);
+    publish();
+}
+
+static void scan_finished(bool aborted)
+{
+    sta.scanning = false;
+    bss_expire();
+    size_t count;
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    count = sta.bss_count;
+    spin_unlock_irqrestore(&sta.lock, flags);
+    wifi_log(KLOG_INFO, "scan %s: %lu network(s) in the list", aborted ? "stopped" : "done",
+             (uint64_t)count);
+    if (sta.state == ST_SEARCH && sta.scan_for_search) {
+        sta.scan_for_search = false;
+        struct wifi_bss bss;
+        if (bss_best(sta.target_ssid, sta.target_ssid_len, &bss))
+            join(&bss);
+        else
+            fail(NET_WIFI_FAIL_NOT_FOUND, 0, "%s was not found", target_name());
+    } else if (sta.scan_for_auto && sta.state == ST_IDLE && !sta.want_connected) {
+        sta.scan_for_auto = false;
+        /* Connect to the strongest saved network in range. */
+        static struct saved_network list[NET_WIFI_KNOWN_MAX];
+        struct wifi_bss best = { 0 }, b;
+        bool found = false;
+        struct saved_network chosen = { 0 };
+        flags = spin_lock_irqsave(&sta.lock);
+        size_t saved = sta.saved_count;
+        memcpy(list, sta.saved, saved * sizeof list[0]);
+        spin_unlock_irqrestore(&sta.lock, flags);
+        for (size_t i = 0; i < saved; i++) {
+            bool have = bss_best(list[i].ssid, list[i].ssid_len, &b);
+            if (have && b.supported && (!found || b.signal_dbm > best.signal_dbm)) {
+                best = b;
+                chosen = list[i];
+                found = true;
+            }
+        }
+        secure_zero(list, sizeof list);
+        if (found) {
+            memcpy(sta.target_ssid, chosen.ssid, chosen.ssid_len);
+            sta.target_ssid_len = chosen.ssid_len;
+            memcpy(sta.pmk, chosen.pmk, WPA_PMK_LEN);
+            sta.has_pmk = !chosen.open;
+            sta.want_connected = true;
+            sta.was_connected = false;
+            sta.reconnects = 0;
+            sta.save_on_success = false;
+            wifi_log(KLOG_INFO, "saved network %s is in range: connecting", target_name());
+            join(&best);
+            secure_zero(&chosen, sizeof chosen);
+        }
+    }
+    publish();
+}
+
+/* ----------------------------------------------------- the 4-way handshake -- */
+
+static void handle_eapol(const uint8_t *payload, size_t length)
+{
+    static uint8_t frame[EAPOL_FRAME_MAX];
+    if (length > sizeof frame) {
+        wifi_trace("rx EAPOL frame too long (%lu bytes): ignored", (uint64_t)length);
+        return;
+    }
+    memcpy(frame, payload, length);
+    struct eapol_key k;
+    if (!eapol_parse_key(frame, length, &k)) {
+        wifi_trace("rx EAPOL frame that is not an RSN EAPOL-Key frame: ignored");
+        return;
+    }
+    if ((k.info & EAPOL_KEY_INFO_VERSION_MASK) != EAPOL_KEY_INFO_VERSION_AES) {
+        wifi_log(KLOG_WARN, "the AP uses key descriptor version %u (only 2, AES, is supported)",
+                 k.info & EAPOL_KEY_INFO_VERSION_MASK);
+        return;
+    }
+    bool pairwise = k.info & EAPOL_KEY_INFO_PAIRWISE;
+    bool ack = k.info & EAPOL_KEY_INFO_ACK, mic = k.info & EAPOL_KEY_INFO_MIC;
+    if (!ack || (sta.state != ST_HANDSHAKE && sta.state != ST_CONNECTED))
+        return;
+    if (sta.replay_valid && k.replay <= sta.replay) {
+        wifi_trace("rx EAPOL-Key with an old replay counter %lu (last %lu): ignored", k.replay,
+                   sta.replay);
+        return;
+    }
+
+    if (pairwise && !mic) {
+        /* Message 1: the AP's nonce. */
+        wifi_log(KLOG_INFO, "handshake: message 1 of 4 received (replay counter %lu)", k.replay);
+        memcpy(sta.anonce, k.nonce, WPA_NONCE_LEN);
+        random_bytes(sta.snonce, WPA_NONCE_LEN);
+        wpa_derive_ptk(sta.pmk, sta.ap.bssid, sta.hw->mac, sta.anonce, sta.snonce, &sta.ptk);
+        sta.ptk_ready = true;
+        uint8_t out[EAPOL_FRAME_MAX];
+        size_t n = eapol_build_key(out, EAPOL_KEY_INFO_VERSION_AES | EAPOL_KEY_INFO_PAIRWISE |
+                                       EAPOL_KEY_INFO_MIC, 0, k.replay, sta.snonce,
+                                   sta.own_rsn_ie, sta.own_rsn_ie_len, sta.ptk.kck);
+        sta.replay = k.replay;
+        sta.replay_valid = true;
+        send_eapol(out, n, "message 2 of 4");
+        sta.msg2_sent = true;
+        if (sta.state == ST_HANDSHAKE)
+            sta.deadline = timer_uptime_ms() + HANDSHAKE_MS;
+        return;
+    }
+
+    if (pairwise && mic && (k.info & EAPOL_KEY_INFO_INSTALL)) {
+        /* Message 3: the AP proves it knows the PMK and sends the GTK. */
+        if (!sta.ptk_ready) {
+            wifi_trace("rx message 3 before message 1: ignored");
+            return;
+        }
+        if (!eapol_check_mic(frame, length, sta.ptk.kck)) {
+            wifi_log(KLOG_WARN, "handshake: message 3 has a wrong MIC: ignored");
+            return;
+        }
+        if (!constant_time_equal(k.nonce, sta.anonce, WPA_NONCE_LEN)) {
+            wifi_log(KLOG_WARN, "handshake: message 3 has a different ANonce: ignored");
+            return;
+        }
+        if (!(k.info & EAPOL_KEY_INFO_ENCRYPTED) || k.data_length < 24 ||
+            k.data_length % 8 != 0) {
+            fail(NET_WIFI_FAIL_AUTH, WLAN_REASON_UNSPECIFIED,
+                 "The handshake with %s failed (message 3 has no wrapped key)", target_name());
+            return;
+        }
+        uint8_t data[EAPOL_FRAME_MAX];
+        if (!aes_key_unwrap(sta.ptk.kek, k.data, k.data_length, data)) {
+            fail(NET_WIFI_FAIL_AUTH, WLAN_REASON_UNSPECIFIED,
+                 "The handshake with %s failed (the group key did not unwrap)", target_name());
+            return;
+        }
+        size_t data_length = k.data_length - 8;
+        const uint8_t *rsn;
+        size_t gtk_len = 0;
+        unsigned gtk_id = 0;
+        uint8_t gtk[WPA_GTK_MAX];
+        bool ok = eapol_parse_key_data(data, data_length, gtk, &gtk_len, &gtk_id, &rsn);
+        if (!ok || rsn == NULL || rsn[1] + 2u != sta.ap.rsn_ie_len ||
+            memcmp(rsn, sta.ap.rsn_ie, sta.ap.rsn_ie_len) != 0) {
+            secure_zero(data, sizeof data);
+            fail(NET_WIFI_FAIL_AUTH, WLAN_REASON_IE_MISMATCH,
+                 "The handshake with %s failed (its security settings changed: an attack?)",
+                 target_name());
+            return;
+        }
+        if (gtk_len != WPA_TK_LEN) {
+            secure_zero(data, sizeof data);
+            fail(NET_WIFI_FAIL_AUTH, WLAN_REASON_UNSPECIFIED,
+                 "The handshake with %s failed (no usable group key)", target_name());
+            return;
+        }
+        wifi_log(KLOG_INFO, "handshake: message 3 of 4 checks out (group key %u)", gtk_id);
+        sta.replay = k.replay;
+        uint8_t out[EAPOL_FRAME_MAX];
+        size_t n = eapol_build_key(out, EAPOL_KEY_INFO_VERSION_AES | EAPOL_KEY_INFO_PAIRWISE |
+                                       EAPOL_KEY_INFO_MIC | EAPOL_KEY_INFO_SECURE, 0, k.replay,
+                                   NULL, NULL, 0, sta.ptk.kck);
+        send_eapol(out, n, "message 4 of 4");
+        /* The keys are in use from now on (message 4 itself went out plain). */
+        sta.ptk_installed = true;
+        sta.tx_pn = 0;
+        memset(sta.rx_pn, 0, sizeof sta.rx_pn);
+        memcpy(sta.gtk, gtk, gtk_len);
+        sta.gtk_len = gtk_len;
+        sta.gtk_id = gtk_id;
+        sta.gtk_installed = true;
+        /* The RSC tells the group key's current packet number. */
+        uint64_t rsc = 0;
+        for (int i = 5; i >= 0; i--)
+            rsc = rsc << 8 | k.rsc[i];
+        memset(sta.rx_pn_group, 0, sizeof sta.rx_pn_group);
+        sta.rx_pn_group[gtk_id] = rsc ? rsc - 1 : 0;
+        secure_zero(gtk, sizeof gtk);
+        secure_zero(data, sizeof data);
+        wifi_log(KLOG_OK, "handshake complete: keys installed (CCMP, in software)");
+        if (sta.state == ST_HANDSHAKE)
+            connected();
+        return;
+    }
+
+    if (!pairwise && mic && (k.info & EAPOL_KEY_INFO_SECURE) && sta.ptk_installed) {
+        /* The group key handshake: a new GTK. */
+        if (!eapol_check_mic(frame, length, sta.ptk.kck)) {
+            wifi_log(KLOG_WARN, "group key message has a wrong MIC: ignored");
+            return;
+        }
+        uint8_t data[EAPOL_FRAME_MAX];
+        if (k.data_length < 24 || k.data_length % 8 != 0 ||
+            !aes_key_unwrap(sta.ptk.kek, k.data, k.data_length, data)) {
+            wifi_log(KLOG_WARN, "group key message: the key did not unwrap");
+            return;
+        }
+        uint8_t gtk[WPA_GTK_MAX];
+        size_t gtk_len = 0;
+        unsigned gtk_id = 0;
+        if (!eapol_parse_key_data(data, k.data_length - 8, gtk, &gtk_len, &gtk_id, NULL) ||
+            gtk_len != WPA_TK_LEN) {
+            secure_zero(data, sizeof data);
+            wifi_log(KLOG_WARN, "group key message without a usable key");
+            return;
+        }
+        sta.replay = k.replay;
+        memcpy(sta.gtk, gtk, gtk_len);
+        sta.gtk_id = gtk_id;
+        sta.rx_pn_group[gtk_id] = 0;
+        sta.gtk_installed = true;
+        secure_zero(gtk, sizeof gtk);
+        secure_zero(data, sizeof data);
+        uint8_t out[EAPOL_FRAME_MAX];
+        size_t n = eapol_build_key(out, EAPOL_KEY_INFO_VERSION_AES | EAPOL_KEY_INFO_MIC |
+                                       EAPOL_KEY_INFO_SECURE, 0, k.replay, NULL, NULL, 0,
+                                   sta.ptk.kck);
+        send_eapol(out, n, "group message 2 of 2");
+        wifi_log(KLOG_INFO, "new group key %u installed", gtk_id);
+        return;
+    }
+    wifi_trace("rx EAPOL-Key with key info 0x%04x: not expected now, ignored", k.info);
+}
+
+/* -------------------------------------------------- frames from the air -- */
+
+static bool for_me(const uint8_t *a1)
+{
+    return memcmp(a1, sta.hw->mac, 6) == 0;
+}
+
+static void handle_mgmt(const uint8_t *f, size_t length, int signal, unsigned channel)
+{
+    uint8_t subtype = f[0] & WLAN_FC_SUBTYPE_MASK;
+    if (subtype == WLAN_MGMT_BEACON || subtype == WLAN_MGMT_PROBE_RESP) {
+        struct wifi_bss b;
+        if (!wifi_parse_bss(f, length, signal, channel, &b))
+            return;
+        bss_update(&b);
+        if (sta.state >= ST_AUTH && memcmp(b.bssid, sta.ap.bssid, 6) == 0) {
+            sta.last_beacon_ms = timer_uptime_ms();
+            if (sta.ap.signal_dbm != b.signal_dbm) {
+                sta.ap.signal_dbm = b.signal_dbm;
+                publish();
+            }
+        }
+        return;
+    }
+    /* Everything else must be from our AP, to us. */
+    if (sta.state < ST_AUTH || length < WLAN_HDR_LEN || !for_me(f + 4) ||
+        memcmp(f + 10, sta.ap.bssid, 6) != 0)
+        return;
+    const uint8_t *body = f + WLAN_HDR_LEN;
+    size_t body_length = length - WLAN_HDR_LEN;
+    switch (subtype) {
+    case WLAN_MGMT_AUTH: {
+        if (sta.state != ST_AUTH || body_length < 6)
+            return;
+        uint16_t algorithm = le16_get(body), transaction = le16_get(body + 2);
+        uint16_t status = le16_get(body + 4);
+        wifi_trace("rx authentication: algorithm %u, transaction %u, status %u", algorithm,
+                   transaction, status);
+        if (algorithm != WLAN_AUTH_OPEN || transaction != 2)
+            return;
+        if (status != WLAN_STATUS_SUCCESS) {
+            fail(NET_WIFI_FAIL_AUTH, 0, "%s refused the authentication (status %u)",
+                 target_name(), status);
+            return;
+        }
+        wifi_log(KLOG_INFO, "authenticated with " MAC_FMT, MAC_ARGS(sta.ap.bssid));
+        sta.state = ST_ASSOC;
+        sta.tries = 1;
+        sta.deadline = timer_uptime_ms() + ASSOC_TIMEOUT_MS;
+        send_assoc();
+        publish();
+        return;
+    }
+    case WLAN_MGMT_ASSOC_RESP:
+    case WLAN_MGMT_REASSOC_RESP: {
+        if (sta.state != ST_ASSOC || body_length < 6)
+            return;
+        uint16_t status = le16_get(body + 2);
+        uint16_t aid = le16_get(body + 4) & 0x3FFF;
+        wifi_trace("rx association response: capabilities 0x%04x, status %u, AID %u",
+                   le16_get(body), status, aid);
+        if (status != WLAN_STATUS_SUCCESS) {
+            fail(NET_WIFI_FAIL_ASSOC, 0, "%s refused the association (status %u)%s",
+                 target_name(), status,
+                 status == 27 || status == 18 ? ": it may require 802.11n/ac" : "");
+            return;
+        }
+        sta.aid = aid;
+        int err = sta.hw->ops->associated(sta.hw, &sta.ap, aid);
+        if (err < 0) {
+            fail(NET_WIFI_FAIL_DEVICE, WLAN_REASON_UNSPECIFIED,
+                 "The Wi-Fi adapter failed after the association (%s)", error_name(err));
+            return;
+        }
+        wifi_log(KLOG_INFO, "associated with %s, association id %u", target_name(), aid);
+        if (!sta.secure) {
+            connected();
+            return;
+        }
+        sta.state = ST_HANDSHAKE;
+        sta.deadline = timer_uptime_ms() + HANDSHAKE_MS;
+        publish();
+        return;
+    }
+    case WLAN_MGMT_DEAUTH:
+    case WLAN_MGMT_DISASSOC: {
+        uint16_t reason = body_length >= 2 ? le16_get(body) : 0;
+        const char *kind = subtype == WLAN_MGMT_DEAUTH ? "deauthenticated" : "disassociated";
+        wifi_log(KLOG_WARN, "the AP %s us (reason %u) in step %s", kind, reason,
+                 state_names[sta.state]);
+        if (sta.state == ST_HANDSHAKE && sta.msg2_sent)
+            fail(NET_WIFI_FAIL_PASSWORD, 0,
+                 "%s did not accept the password (check it and try again)", target_name());
+        else if (sta.state == ST_CONNECTED)
+            fail(NET_WIFI_FAIL_KICKED, 0, "%s ended the connection (reason %u)",
+                 target_name(), reason);
+        else
+            fail(NET_WIFI_FAIL_AUTH, 0, "%s refused the connection (reason %u)",
+                 target_name(), reason);
+        return;
+    }
+    default:
+        return;
+    }
+}
+
+/* A unicast/group packet number must grow (replays are dropped). */
+static bool pn_ok(uint64_t *last, uint64_t pn)
+{
+    if (pn <= *last)
+        return false;
+    *last = pn;
+    return true;
+}
+
+static void handle_data(const uint8_t *f, size_t length)
+{
+    static uint8_t plain[WLAN_FRAME_MAX];
+    if (sta.state < ST_HANDSHAKE)
+        return;
+    uint8_t fc1 = f[1];
+    if ((fc1 & (WLAN_FC1_TO_DS | WLAN_FC1_FROM_DS)) != WLAN_FC1_FROM_DS)
+        return;
+    if (f[0] & WLAN_SUBTYPE_NODATA)
+        return;                                     /* null frames */
+    size_t header = wlan_header_length(f);
+    if (length < header + 8)
+        return;
+    const uint8_t *a1 = f + 4, *a2 = f + 10, *a3 = f + 16;
+    bool group = a1[0] & 1;
+    if (memcmp(a2, sta.ap.bssid, 6) != 0 || (!group && !for_me(a1)))
+        return;
+    if (group && memcmp(a3, sta.hw->mac, 6) == 0)
+        return;                                     /* our own broadcast, echoed */
+    if ((fc1 & WLAN_FC1_MORE_FRAG) || (le16_get(f + 22) & 0x0F)) {
+        __atomic_fetch_add(&sta.rx_dropped, 1, __ATOMIC_RELAXED);
+        return;                                     /* fragments: not supported */
+    }
+    unsigned tid = (f[0] & WLAN_SUBTYPE_QOS) ? (f[header - 2] & 0x0F) : 16;
+    const uint8_t *body;
+    size_t body_length;
+    if (fc1 & WLAN_FC1_PROTECTED) {
+        if (length < header + CCMP_HDR_LEN + CCMP_MIC_LEN)
+            return;
+        unsigned key_id = f[header + 3] >> 6;
+        const uint8_t *key;
+        uint64_t *last;
+        if (!group) {
+            if (!sta.ptk_installed)
+                return;
+            key = sta.ptk.tk;
+            last = &sta.rx_pn[tid];
+        } else {
+            if (!sta.gtk_installed || key_id != sta.gtk_id)
+                return;
+            key = sta.gtk;
+            last = &sta.rx_pn_group[key_id];
+        }
+        uint64_t pn;
+        if (!ccmp_decrypt(key, f, header, f + header, length - header, plain, &pn)) {
+            netdev_count_rx_error(&sta.dev);
+            wifi_trace("rx data frame failed the CCMP check (%s key)", group ? "group" : "pairwise");
+            return;
+        }
+        if (!pn_ok(last, pn)) {
+            __atomic_fetch_add(&sta.rx_dropped, 1, __ATOMIC_RELAXED);
+            return;
+        }
+        body = plain;
+        body_length = length - header - CCMP_HDR_LEN - CCMP_MIC_LEN;
+    } else {
+        if (sta.ptk_installed)
+            return;                                 /* unprotected after the keys: refused */
+        body = f + header;
+        body_length = length - header;
+    }
+    /* LLC/SNAP (RFC 1042) or the bridge-tunnel variant. */
+    if (body_length < 8 || body[0] != 0xAA || body[1] != 0xAA || body[2] != 0x03 ||
+        body[3] != 0 || body[4] != 0 || (body[5] != 0 && body[5] != 0xF8))
+        return;
+    uint16_t type = (uint16_t)(body[6] << 8 | body[7]);
+    if (type == ETHERTYPE_EAPOL) {
+        handle_eapol(body + 8, body_length - 8);
+        return;
+    }
+    if (sta.state != ST_CONNECTED)
+        return;
+    sta.last_traffic_ms = timer_uptime_ms();
+    sta.last_beacon_ms = sta.last_traffic_ms;       /* the AP is clearly there */
+    uint8_t eth[ETH_FRAME_MAX];
+    size_t payload = body_length - 8;
+    if (payload + ETH_HEADER > sizeof eth)
+        return;
+    memcpy(eth, a1, 6);
+    memcpy(eth + 6, a3, 6);
+    eth[12] = (uint8_t)(type >> 8);
+    eth[13] = (uint8_t)type;
+    memcpy(eth + ETH_HEADER, body + 8, payload);
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    bool queued = ring_put(&sta.to_stack, eth, payload + ETH_HEADER, 0, 0);
+    spin_unlock_irqrestore(&sta.lock, flags);
+    if (!queued)
+        __atomic_fetch_add(&sta.dev.rx_dropped, 1, __ATOMIC_RELAXED);
+    netdev_kick();
+}
+
+static void handle_frame(const uint8_t *f, size_t length, int signal, unsigned channel)
+{
+    if (length < WLAN_HDR_LEN)
+        return;
+    switch (f[0] & WLAN_FC_TYPE_MASK) {
+    case WLAN_FC_TYPE_MGMT:
+        handle_mgmt(f, length, signal, channel);
+        break;
+    case WLAN_FC_TYPE_DATA:
+        handle_data(f, length);
+        break;
+    default:
+        break;
+    }
+}
+
+/* ------------------------------------------------------- driver callbacks -- */
+
+void wifi_hw_rx(struct wifi_hw *hw, const uint8_t *frame, size_t length, int signal_dbm,
+                unsigned channel)
+{
+    if (hw != sta.hw)
+        return;
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    bool ok = ring_put(&sta.rx, frame, length, signal_dbm, channel);
+    spin_unlock_irqrestore(&sta.lock, flags);
+    if (!ok)
+        __atomic_fetch_add(&sta.rx_dropped, 1, __ATOMIC_RELAXED);
+}
+
+/* Scan ends and losses are flags the thread looks at after the poll. */
+static bool scan_done_flag, scan_aborted_flag, lost_flag;
+
+void wifi_hw_scan_done(struct wifi_hw *hw, bool aborted)
+{
+    if (hw != sta.hw)
+        return;
+    scan_done_flag = true;
+    scan_aborted_flag = aborted;
+}
+
+void wifi_hw_lost(struct wifi_hw *hw)
+{
+    if (hw == sta.hw)
+        lost_flag = true;
+}
+
+void wifi_hw_set_mac(struct wifi_hw *hw, const uint8_t mac[6])
+{
+    memcpy(hw->mac, mac, 6);
+    if (hw == sta.hw && sta.created) {
+        memcpy(sta.dev.mac, mac, 6);
+        netdev_changed();
+    }
+}
+
+void wifi_hw_status(struct wifi_hw *hw, bool problem, bool firmware_missing,
+                    const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    kvsnprintf(sta.device_message, sizeof sta.device_message, format, args);
+    va_end(args);
+    (void)hw;
+    sta.device_problem = problem;
+    sta.firmware_missing = firmware_missing;
+    publish();
+}
+
+/* ------------------------------------------------------------ the netdev -- */
+
+static int wlan_transmit(struct netdev *dev, const void *frame, size_t length)
+{
+    (void)dev;
+    if (!__atomic_load_n(&sta.link_wanted, __ATOMIC_ACQUIRE))
+        return -ENETDOWN;
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    bool ok = ring_put(&sta.to_air, frame, length, 0, 0);
+    sta.kicked = true;
+    wait_queue_wake_all(&sta.wake);
+    spin_unlock_irqrestore(&sta.lock, flags);
+    return ok ? 0 : -EAGAIN;
+}
+
+static void wlan_poll(struct netdev *dev)
+{
+    static uint8_t frame[ETH_FRAME_MAX];
+    netdev_set_link(dev, __atomic_load_n(&sta.link_wanted, __ATOMIC_ACQUIRE), LINK_MBPS, false);
+    for (;;) {
+        uint64_t flags = spin_lock_irqsave(&sta.lock);
+        size_t length = ring_get(&sta.to_stack, frame, NULL, NULL);
+        spin_unlock_irqrestore(&sta.lock, flags);
+        if (length == 0)
+            break;
+        netdev_receive(dev, frame, length);
+    }
+}
+
+static const struct netdev_ops wlan_ops = { .transmit = wlan_transmit, .poll = wlan_poll };
+
+/* ------------------------------------------------------------ the thread -- */
+
+static void start_device(void)
+{
+    struct wifi_hw *hw = sta.hw;
+    sta.device_ok = false;
+    sta.starting = true;
+    sta.device_problem = false;
+    publish();
+    wifi_log(KLOG_INFO, "starting %s (%s at %s)", hw->name, hw->driver, hw->location);
+    int err = hw->ops->start(hw);
+    sta.starting = false;
+    if (err < 0) {
+        if (!sta.device_problem) {
+            sta.device_problem = true;
+            ksnprintf(sta.device_message, sizeof sta.device_message, "%s failed to start (%s)",
+                      hw->name, error_name(err));
+        }
+        wifi_log(KLOG_FAIL, "%s is not usable: %s. The rest of the system is not affected.",
+                 hw->name, sta.device_message);
+        publish();
+        return;
+    }
+    sta.device_ok = true;
+    sta.radio_on = true;
+    sta.device_message[0] = '\0';
+    wifi_log(KLOG_OK, "%s is ready (MAC " MAC_FMT ")", hw->name, MAC_ARGS(hw->mac));
+    memcpy(sta.dev.mac, hw->mac, 6);
+    sta.next_auto_scan = timer_uptime_ms() + 500;
+    if (sta.next_store_try < timer_uptime_ms() + 1000)
+        sta.next_store_try = timer_uptime_ms() + 1000;
+    publish();
+}
+
+static void handle_requests(void)
+{
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    unsigned r = sta.requests;
+    sta.requests = 0;
+    bool have_connect = r & REQ_CONNECT;
+    uint8_t ssid[NET_WIFI_SSID_MAX];
+    size_t ssid_len = 0;
+    uint8_t pmk[WPA_PMK_LEN];
+    bool has_pmk = false, save = false;
+    if (have_connect) {
+        memcpy(ssid, sta.req.ssid, sizeof ssid);
+        ssid_len = sta.req.ssid_len;
+        memcpy(pmk, sta.req.pmk, sizeof pmk);
+        has_pmk = sta.req.has_pmk;
+        save = sta.req.save;
+        secure_zero(sta.req.pmk, sizeof sta.req.pmk);
+    }
+    spin_unlock_irqrestore(&sta.lock, flags);
+
+    if (r & REQ_START)
+        start_device();
+    if (!sta.device_ok) {
+        secure_zero(pmk, sizeof pmk);
+        return;
+    }
+    if (r & REQ_RADIO_OFF && sta.radio_on) {
+        leave(WLAN_REASON_DEAUTH_LEAVING, true);
+        if (sta.scanning)
+            sta.hw->ops->scan_abort(sta.hw);
+        sta.scanning = false;
+        sta.want_connected = false;
+        sta.hw->ops->stop(sta.hw);
+        sta.radio_on = false;
+        wifi_log(KLOG_INFO, "radio switched off");
+        publish();
+    }
+    if (r & REQ_RADIO_ON && !sta.radio_on) {
+        wifi_log(KLOG_INFO, "radio switching on");
+        int err = sta.hw->ops->start(sta.hw);
+        if (err < 0) {
+            sta.device_ok = false;
+            sta.device_problem = true;
+            wifi_log(KLOG_FAIL, "the radio did not come back on (%s)", error_name(err));
+        } else {
+            sta.radio_on = true;
+            sta.next_auto_scan = timer_uptime_ms() + 200;
+        }
+        publish();
+    }
+    if (!sta.radio_on) {
+        secure_zero(pmk, sizeof pmk);
+        return;
+    }
+    if (r & REQ_DISCONNECT) {
+        sta.want_connected = false;
+        sta.failed = false;
+        if (sta.state != ST_IDLE) {
+            wifi_log(KLOG_INFO, "disconnecting from %s (asked to)", target_name());
+            leave(WLAN_REASON_DEAUTH_LEAVING, sta.state >= ST_ASSOC);
+        }
+        sta.scan_for_search = false;
+        publish();
+    }
+    if (have_connect) {
+        if (sta.state != ST_IDLE)
+            leave(WLAN_REASON_DEAUTH_LEAVING, sta.state >= ST_ASSOC);
+        memcpy(sta.target_ssid, ssid, ssid_len);
+        sta.target_ssid_len = ssid_len;
+        memcpy(sta.pmk, pmk, sizeof pmk);
+        sta.has_pmk = has_pmk;
+        sta.save_on_success = save;
+        sta.want_connected = true;
+        sta.was_connected = false;
+        sta.reconnects = 0;
+        sta.scan_for_auto = false;
+        wifi_log(KLOG_INFO, "connecting to %s (asked to%s)", target_name(),
+                 has_pmk ? ", with a key" : "");
+        begin_connect();
+    }
+    secure_zero(pmk, sizeof pmk);
+    if (r & REQ_SCAN)
+        start_scan(NULL, 0);
+}
+
+static void handle_timers(uint64_t now)
+{
+    if (sta.scanning && now >= sta.scan_deadline) {
+        wifi_log(KLOG_WARN, "the scan did not finish in %u s: stopping it", SCAN_TIMEOUT_MS / 1000);
+        sta.hw->ops->scan_abort(sta.hw);
+        scan_finished(true);
+    }
+    switch (sta.state) {
+    case ST_AUTH:
+    case ST_ASSOC:
+        if (now < sta.deadline)
+            break;
+        if (sta.tries >= MGMT_TRIES) {
+            fail(NET_WIFI_FAIL_TIMEOUT, 0, "%s did not answer (%s)", target_name(),
+                 sta.state == ST_AUTH ? "authentication" : "association");
+            break;
+        }
+        sta.tries++;
+        if (sta.state == ST_AUTH) {
+            sta.deadline = now + AUTH_TIMEOUT_MS;
+            send_auth();
+        } else {
+            sta.deadline = now + ASSOC_TIMEOUT_MS;
+            send_assoc();
+        }
+        break;
+    case ST_HANDSHAKE:
+        if (now < sta.deadline)
+            break;
+        if (sta.msg2_sent)
+            fail(NET_WIFI_FAIL_PASSWORD, WLAN_REASON_4WAY_TIMEOUT,
+                 "%s did not accept the password (check it and try again)", target_name());
+        else
+            fail(NET_WIFI_FAIL_TIMEOUT, WLAN_REASON_4WAY_TIMEOUT,
+                 "%s did not start the key handshake", target_name());
+        break;
+    case ST_CONNECTED:
+        if (lost_flag || (sta.hw->reports_beacons && now - sta.last_beacon_ms > BEACON_LOSS_MS)) {
+            lost_flag = false;
+            fail(NET_WIFI_FAIL_LOST, WLAN_REASON_INACTIVITY, "Lost the connection to %s",
+                 target_name());
+        }
+        break;
+    case ST_IDLE:
+        if (sta.want_connected && now >= sta.reconnect_at) {
+            wifi_log(KLOG_INFO, "trying %s again", target_name());
+            begin_connect();
+        } else if (!sta.want_connected && now >= sta.next_auto_scan && !sta.scanning) {
+            sta.next_auto_scan = now + AUTO_SCAN_MS;
+            uint64_t flags = spin_lock_irqsave(&sta.lock);
+            size_t saved = sta.saved_count;
+            spin_unlock_irqrestore(&sta.lock, flags);
+            if (saved > 0) {
+                sta.scan_for_auto = true;
+                start_scan(NULL, 0);
+            }
+        }
+        break;
+    default:
+        break;
+    }
+    lost_flag = false;
+    /* The saved networks: read once /home is there; written when changed. */
+    if (now >= sta.next_store_try && vfs_mounted_at("/") != NULL) {
+        sta.next_store_try = now + STORE_RETRY_MS;
+        uint64_t flags = spin_lock_irqsave(&sta.lock);
+        bool loaded = sta.saved_loaded, dirty = sta.saved_dirty;
+        spin_unlock_irqrestore(&sta.lock, flags);
+        if (!loaded) {
+            store_load();
+            flags = spin_lock_irqsave(&sta.lock);
+            bool now_loaded = sta.saved_loaded;
+            spin_unlock_irqrestore(&sta.lock, flags);
+            if (now_loaded)
+                sta.next_auto_scan = now;   /* look for them right away */
+            loaded = now_loaded;
+        }
+        if (loaded && dirty)
+            store_save();
+    }
+}
+
+static int wifi_thread(void *unused)
+{
+    (void)unused;
+    static uint8_t frame[RX_SLOT_SIZE];
+    for (;;) {
+        /* A device going away (tests). */
+        uint64_t flags = spin_lock_irqsave(&sta.lock);
+        struct wifi_hw *detaching = sta.hw_detaching;
+        spin_unlock_irqrestore(&sta.lock, flags);
+        if (detaching != NULL) {
+            if (sta.device_ok && sta.radio_on) {
+                leave(WLAN_REASON_DEAUTH_LEAVING, sta.state >= ST_ASSOC);
+                if (sta.scanning)
+                    detaching->ops->scan_abort(detaching);
+                detaching->ops->stop(detaching);
+            }
+            sta.scanning = sta.device_ok = sta.radio_on = false;
+            sta.want_connected = false;
+            sta.state = ST_IDLE;
+            sta.failed = false;
+            set_link(false);
+            flags = spin_lock_irqsave(&sta.lock);
+            sta.hw = NULL;
+            sta.hw_detaching = NULL;
+            sta.bss_count = 0;
+            ring_clear(&sta.rx);
+            spin_unlock_irqrestore(&sta.lock, flags);
+            publish();
+            continue;
+        }
+
+        handle_requests();
+        if (sta.hw != NULL && sta.device_ok && sta.radio_on) {
+            sta.hw->ops->poll(sta.hw);
+            for (;;) {
+                int signal;
+                unsigned channel;
+                flags = spin_lock_irqsave(&sta.lock);
+                size_t length = ring_get(&sta.rx, frame, &signal, &channel);
+                spin_unlock_irqrestore(&sta.lock, flags);
+                if (length == 0)
+                    break;
+                handle_frame(frame, length, signal, channel);
+            }
+            if (scan_done_flag) {
+                scan_done_flag = false;
+                if (sta.scanning)
+                    scan_finished(scan_aborted_flag);
+            }
+            /* Ethernet frames from the stack. */
+            for (;;) {
+                flags = spin_lock_irqsave(&sta.lock);
+                size_t length = ring_get(&sta.to_air, frame, NULL, NULL);
+                spin_unlock_irqrestore(&sta.lock, flags);
+                if (length == 0)
+                    break;
+                if (sta.state != ST_CONNECTED || length < ETH_HEADER ||
+                    memcmp(frame + 6, sta.hw->mac, 6) != 0) {
+                    __atomic_fetch_add(&sta.dev.tx_dropped, 1, __ATOMIC_RELAXED);
+                    continue;
+                }
+                send_data(frame, (uint16_t)(frame[12] << 8 | frame[13]), frame + ETH_HEADER,
+                          length - ETH_HEADER);
+            }
+            handle_timers(timer_uptime_ms());
+        }
+
+        uint64_t now = timer_uptime_ms();
+        uint32_t interval = POLL_IDLE_MS;
+        if (sta.hw != NULL && sta.device_ok && sta.radio_on) {
+            if (sta.state != ST_IDLE && sta.state != ST_CONNECTED)
+                interval = POLL_BUSY_MS;
+            else if (sta.state == ST_CONNECTED)
+                interval = now - sta.last_traffic_ms < 1000 ? POLL_BUSY_MS : POLL_CONNECTED_MS;
+            else if (sta.scanning)
+                interval = POLL_CONNECTED_MS;
+        }
+        flags = spin_lock_irqsave(&sta.lock);
+        if (!sta.kicked && sta.requests == 0)
+            wait_queue_wait(&sta.wake, &sta.lock, timer_deadline_ms(interval));
+        sta.kicked = false;
+        spin_unlock_irqrestore(&sta.lock, flags);
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------ attach / detach -- */
+
+int wifi_attach(struct wifi_hw *hw)
+{
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    bool busy = sta.hw != NULL || sta.hw_detaching != NULL;
+    spin_unlock_irqrestore(&sta.lock, flags);
+    if (busy)
+        return -EBUSY;
+    if (!sta.created) {
+        if (!ring_init(&sta.rx, RX_SLOTS, RX_SLOT_SIZE) ||
+            !ring_init(&sta.to_air, ETH_SLOTS, ETH_FRAME_MAX) ||
+            !ring_init(&sta.to_stack, ETH_SLOTS, ETH_FRAME_MAX))
+            return -ENOMEM;
+        struct netdev *dev = &sta.dev;
+        strlcpy(dev->name, hw->name, sizeof dev->name);
+        strlcpy(dev->driver, hw->driver, sizeof dev->driver);
+        strlcpy(dev->location, hw->location, sizeof dev->location);
+        memcpy(dev->mac, hw->mac, 6);
+        dev->ops = &wlan_ops;
+        dev->wireless = true;
+        dev->has_irq = false;
+        int err = netdev_register(dev);
+        if (err < 0)
+            return err;
+        struct thread *t = thread_create("wifi", wifi_thread, NULL);
+        if (t == NULL)
+            return -ENOMEM;
+        thread_detach(t);
+        sta.created = true;
+    } else {
+        strlcpy(sta.dev.name, hw->name, sizeof sta.dev.name);
+        strlcpy(sta.dev.driver, hw->driver, sizeof sta.dev.driver);
+        strlcpy(sta.dev.location, hw->location, sizeof sta.dev.location);
+        memcpy(sta.dev.mac, hw->mac, 6);
+    }
+    hw->sta = NULL;
+    flags = spin_lock_irqsave(&sta.lock);
+    sta.hw = hw;
+    sta.device_ok = false;
+    sta.starting = true;
+    sta.device_problem = false;
+    sta.firmware_missing = false;
+    sta.device_message[0] = '\0';
+    spin_unlock_irqrestore(&sta.lock, flags);
+    request(REQ_START);
+    return 0;
+}
+
+void wifi_detach(struct wifi_hw *hw)
+{
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    if (sta.hw == hw)
+        sta.hw_detaching = hw;
+    sta.kicked = true;
+    wait_queue_wake_all(&sta.wake);
+    spin_unlock_irqrestore(&sta.lock, flags);
+    /* Wait for the thread to let go (it never touches hw afterwards). */
+    for (int i = 0; i < 500; i++) {
+        flags = spin_lock_irqsave(&sta.lock);
+        bool gone = sta.hw != hw;
+        spin_unlock_irqrestore(&sta.lock, flags);
+        if (gone)
+            return;
+        thread_sleep_ms(10);
+    }
+    wifi_log(KLOG_WARN, "the wifi thread did not release %s in time", hw->name);
+}
+
+/* ------------------------------------------------------- the public side -- */
+
+bool wifi_present(void)
+{
+    return __atomic_load_n(&sta.hw, __ATOMIC_ACQUIRE) != NULL;
+}
+
+int wifi_netdev_index(void)
+{
+    return sta.created ? (int)sta.dev.index : -1;
+}
+
+void wifi_get_status(struct net_wifi_status *out)
+{
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    *out = sta.status;
+    out->results = (uint32_t)sta.bss_count;
+    bool created = sta.created;
+    spin_unlock_irqrestore(&sta.lock, flags);
+    if (out->generation == 0) {
+        out->generation = 1;
+        out->adapter = created ? sta.dev.index : NET_NONE;
+        if (!wifi_present())
+            strlcpy(out->message, "No Wi-Fi adapter", sizeof out->message);
+    }
+    if (out->state == NET_WIFI_CONNECTED && created && sta.dev.ip.address != 0)
+        out->flags |= NET_WIFI_FLAG_ONLINE;
+}
+
+static bool usable(void)
+{
+    return wifi_present() && sta.device_ok;
+}
+
+int wifi_scan(void)
+{
+    if (!usable())
+        return -ENODEV;
+    if (!sta.radio_on)
+        return -ENETDOWN;
+    if (sta.state == ST_AUTH || sta.state == ST_ASSOC || sta.state == ST_HANDSHAKE)
+        return -EBUSY;
+    request(REQ_SCAN);
+    return 0;
+}
+
+size_t wifi_results(struct net_wifi_bss *out, size_t max)
+{
+    uint64_t now = timer_uptime_ms();
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    size_t total = 0;
+    struct net_wifi_status status = sta.status;
+    /* Strongest first: a selection sort over what is fresh. */
+    bool taken[NET_WIFI_RESULTS_MAX] = { false };
+    for (size_t i = 0; i < sta.bss_count; i++)
+        if (now - sta.bss[i].seen_ms <= BSS_EXPIRE_MS)
+            total++;
+    for (size_t n = 0; n < max && n < total; n++) {
+        size_t best = SIZE_MAX;
+        for (size_t i = 0; i < sta.bss_count; i++)
+            if (!taken[i] && now - sta.bss[i].seen_ms <= BSS_EXPIRE_MS &&
+                (best == SIZE_MAX || sta.bss[i].signal_dbm > sta.bss[best].signal_dbm))
+                best = i;
+        if (best == SIZE_MAX)
+            break;
+        taken[best] = true;
+        const struct wifi_bss *b = &sta.bss[best];
+        struct net_wifi_bss *o = &out[n];
+        memset(o, 0, sizeof *o);
+        memcpy(o->bssid, b->bssid, 6);
+        o->ssid_len = b->ssid_len;
+        memcpy(o->ssid, b->ssid, b->ssid_len);
+        o->signal_dbm = b->signal_dbm;
+        o->channel = b->channel;
+        o->security = b->security;
+        o->frequency_mhz = wlan_channel_mhz(b->channel);
+        o->age_ms = (uint32_t)(now - b->seen_ms);
+        o->flags = (b->supported ? NET_WIFI_BSS_SUPPORTED : 0) |
+                   (saved_find(b->ssid, b->ssid_len) ? NET_WIFI_BSS_SAVED : 0);
+        if (status.state >= NET_WIFI_CONNECTING && memcmp(status.bssid, b->bssid, 6) == 0)
+            o->flags |= NET_WIFI_BSS_CURRENT;
+    }
+    spin_unlock_irqrestore(&sta.lock, flags);
+    return total;
+}
+
+int wifi_connect(const uint8_t *ssid, size_t ssid_len, const char *passphrase, bool save)
+{
+    if (ssid_len == 0 || ssid_len > NET_WIFI_SSID_MAX)
+        return -EINVAL;
+    if (!usable())
+        return -ENODEV;
+    if (!sta.radio_on)
+        return -ENETDOWN;
+    uint8_t pmk[WPA_PMK_LEN];
+    bool has_pmk = false;
+    if (passphrase != NULL && passphrase[0] != '\0') {
+        /* PBKDF2, 4096 rounds: a fraction of a second, on the caller. */
+        if (!wpa_passphrase_to_pmk(passphrase, ssid, ssid_len, pmk))
+            return -EINVAL;
+        has_pmk = true;
+    }
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    if (!has_pmk) {
+        struct saved_network *s = saved_find(ssid, ssid_len);
+        if (s != NULL && !s->open) {
+            memcpy(pmk, s->pmk, WPA_PMK_LEN);
+            has_pmk = true;
+        }
+    }
+    memcpy(sta.req.ssid, ssid, ssid_len);
+    sta.req.ssid_len = ssid_len;
+    memcpy(sta.req.pmk, pmk, WPA_PMK_LEN);
+    sta.req.has_pmk = has_pmk;
+    sta.req.save = save;
+    sta.requests |= REQ_CONNECT;
+    sta.requests &= ~REQ_DISCONNECT;
+    sta.kicked = true;
+    wait_queue_wake_all(&sta.wake);
+    spin_unlock_irqrestore(&sta.lock, flags);
+    secure_zero(pmk, sizeof pmk);
+    return 0;
+}
+
+int wifi_disconnect(void)
+{
+    if (!usable())
+        return -ENODEV;
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    sta.requests &= ~REQ_CONNECT;
+    secure_zero(sta.req.pmk, sizeof sta.req.pmk);
+    sta.requests |= REQ_DISCONNECT;
+    sta.kicked = true;
+    wait_queue_wake_all(&sta.wake);
+    spin_unlock_irqrestore(&sta.lock, flags);
+    return 0;
+}
+
+int wifi_forget(const uint8_t *ssid, size_t ssid_len)
+{
+    if (ssid_len == 0 || ssid_len > NET_WIFI_SSID_MAX)
+        return -EINVAL;
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    struct saved_network *s = saved_find(ssid, ssid_len);
+    int err = -ENOENT;
+    if (s != NULL) {
+        secure_zero(s, sizeof *s);
+        *s = sta.saved[--sta.saved_count];
+        secure_zero(&sta.saved[sta.saved_count], sizeof sta.saved[0]);
+        sta.saved_dirty = true;
+        sta.requests |= REQ_STORE;
+        sta.kicked = true;
+        wait_queue_wake_all(&sta.wake);
+        err = 0;
+    }
+    spin_unlock_irqrestore(&sta.lock, flags);
+    if (err == 0) {
+        sta.next_store_try = 0;
+        char name[NET_WIFI_SSID_MAX + 1];
+        ssid_text(ssid, ssid_len, name, sizeof name);
+        wifi_log(KLOG_INFO, "saved network %s forgotten", name);
+    }
+    return err;
+}
+
+size_t wifi_known(struct net_wifi_known *out, size_t max)
+{
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    size_t total = sta.saved_count;
+    for (size_t i = 0; i < total && i < max; i++) {
+        memset(&out[i], 0, sizeof out[i]);
+        memcpy(out[i].ssid, sta.saved[i].ssid, sta.saved[i].ssid_len);
+        out[i].ssid_len = sta.saved[i].ssid_len;
+        out[i].flags = sta.saved[i].open ? NET_WIFI_KNOWN_OPEN : 0;
+    }
+    spin_unlock_irqrestore(&sta.lock, flags);
+    return total;
+}
+
+int wifi_enable(bool on)
+{
+    if (!usable() && !(on && wifi_present()))
+        return -ENODEV;
+    request(on ? REQ_RADIO_ON : REQ_RADIO_OFF);
+    return 0;
+}
+
+void wifi_set_store_path(const char *path)
+{
+    strlcpy(store_path, path, sizeof store_path);
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    secure_zero(sta.saved, sizeof sta.saved);
+    sta.saved_count = 0;
+    sta.saved_loaded = false;
+    sta.saved_dirty = false;
+    spin_unlock_irqrestore(&sta.lock, flags);
+    sta.next_store_try = 0;
+}
