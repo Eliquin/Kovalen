@@ -96,7 +96,17 @@ understand all of it.
   until you click away, text, fill, colour picker and magnifier; a
   selection to move, copy, resize, rotate, flip, crop and paste; zoom
   from 12.5% to 800% with a pixel grid; undo that keeps only the 64x64
-  tiles a change touched; BMP files saved safely), **Calendar** (month, week and day
+  tiles a change touched; BMP files saved safely), **Music** (MP3, FLAC
+  and WAV with decoders written from scratch - MPEG-1/2/2.5 Layer III with
+  LAME/Xing gapless trimming, every FLAC subframe type, PCM up to 32-bit
+  and float; songs resampled to 48 kHz and played gaplessly from seconds
+  of decoded sound, so the window never stutters the music; a library of
+  your home's Music folder and any disk you add, scanned a little at a
+  time and cached; ID3v1/v2, Vorbis comment and WAV tags, BMP covers;
+  Songs, Albums, Artists, Folders and Queue views with search and sorted
+  columns; shuffle, repeat, play next, a queue you reorder by dragging; a
+  seek bar, the system volume, a small spectrum; Files opens songs in it),
+  **Calendar** (month, week and day
   views, an event editor with repeats, reminders, colours, place and
   notes; drag an event to move it in the week view; search; reminders
   pop up as desktop toasts even when the app is closed), **Task Manager** (laid out like
@@ -472,6 +482,11 @@ Read the files in the order the computer runs them:
 | 112 | `user/programs/paint/paint.h`, `history.c`, `image.c` | **Paint:** a picture core without a window; undo that saves 64x64 tiles and swaps them back, bounded in steps and bytes; what to do when undo memory runs out |
 | 113 | `user/programs/paint/raster.c`, `select.c` | Drawing every pixel through one span function; Bresenham lines, shapes sampled at pixel centres, a scanline flood fill in bounded memory; floating selections |
 | 114 | `user/programs/paint/view.c`, `tools.c`, `main.c` | Zoom as eighths and coordinate maps that round-trip; repainting only damaged rectangles; coalescing pointer moves; shapes that stay adjustable |
+| 115 | `user/programs/music/core.h`, `io.c`, `wav.c`, `flac.c`, `md5.c` | **Music's decoders:** one interface for every format, a buffered reader that treats files as hostile; FLAC's frames, rice codes, LPC and stereo decorrelation, checked against the stream's MD5 |
+| 116 | `user/programs/music/mp3.c`, `mp3_tables.c` | **MP3 in fixed point:** frame sync, the bit reservoir, Huffman tables, requantising, joint stereo, the hybrid filter bank (IMDCT and polyphase); gapless trimming from the LAME tag; exact seeking with a frame index and a byte-sized pre-roll |
+| 117 | `user/programs/music/resample.c`, `tags.c` | A polyphase windowed-sinc resampler to 48 kHz that keeps its history across tracks (gapless); ID3v2 (unsynchronisation, UTF-16), ID3v1, Vorbis comments, RIFF INFO, BMP covers |
+| 118 | `user/programs/music/player.c`, `queue.c`, `src/drivers/audio/audio.c` (`audio_fade_out`) | **Never a gap:** a ring of seconds ahead of the driver, segments that say which song is heard now, decoding one song ahead, taking it back when the queue changes; pausing and skipping with a fade the driver does (`AUDIO_FADE_OUT`) |
+| 119 | `user/programs/music/library.c`, `main.c`, `view.c`, `selftest.c` | An incremental library scan under a time budget, a cache saved atomically; one thread that feeds sound, scans and draws in slices; a self-test against ffmpeg's decoding, damaged files and a pretend sound card |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -550,7 +565,8 @@ Dark, Solarized Dark), cursor, scrollback, bell and the window's size
 are remembered in `terminal.conf`. The wheel and Shift+Page Up/Down
 scroll back; `exit` closes the tab. In Files, double-click a text file to open it in
 Notepad, a picture to open it in the Image Viewer (or right-click, Open
-with: Image Viewer or Paint). Delete moves to the Trash (restore from there with right-click,
+with: Image Viewer or Paint); a song (MP3, FLAC, WAV) opens in Music.
+Delete moves to the Trash (restore from there with right-click,
 Restore); Shift+Delete deletes for good after asking. Ctrl+D stars an
 item (Starred; a starred folder also gets a place in the sidebar),
 Ctrl+F searches the folder, Ctrl+1 / Ctrl+2 switch between the list and

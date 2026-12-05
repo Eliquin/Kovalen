@@ -981,7 +981,7 @@ static void open_file(const char *path, enum item_kind kind)
         return;
     }
     remember_recent(path);
-    launch(kind == KIND_IMAGE ? "imgview" : "notepad", path, name);
+    launch(kind == KIND_IMAGE ? "imgview" : kind == KIND_AUDIO ? "music" : "notepad", path, name);
 }
 
 static void open_item(long index)
@@ -1891,6 +1891,7 @@ bool command_enabled(enum command c)
     case CMD_OPEN_NOTEPAD:  return ui.selected == 1 && kind != KIND_FOLDER && !ui.in_trash;
     case CMD_OPEN_IMGVIEW:
     case CMD_OPEN_PAINT:    return ui.selected == 1 && kind == KIND_IMAGE && !ui.in_trash;
+    case CMD_OPEN_MUSIC:    return ui.selected == 1 && kind == KIND_AUDIO && !ui.in_trash;
     case CMD_OPEN_WINDOW:   return ui.selected == 1 && kind == KIND_FOLDER && !wm_standalone();
     case CMD_OPEN_LOCATION: return ui.selected == 1 && ui.list.virtual_view;
     case CMD_NEW_FOLDER:
@@ -1933,10 +1934,11 @@ bool command_run(enum command c)
     case CMD_OPEN_NOTEPAD:
     case CMD_OPEN_IMGVIEW:
     case CMD_OPEN_PAINT:
+    case CMD_OPEN_MUSIC:
         if (primary_path(path)) {
             remember_recent(path);
-            launch(c == CMD_OPEN_NOTEPAD ? "notepad" : c == CMD_OPEN_PAINT ? "paint" : "imgview",
-                   path, path_name(path));
+            launch(c == CMD_OPEN_NOTEPAD ? "notepad" : c == CMD_OPEN_PAINT ? "paint"
+                   : c == CMD_OPEN_MUSIC ? "music" : "imgview", path, path_name(path));
         }
         break;
     case CMD_OPEN_WINDOW:
@@ -2270,6 +2272,8 @@ static void open_context_menu(int32_t x, int32_t y)
                 open_with_items[k++] = command_item(CMD_OPEN_IMGVIEW, NULL);
                 open_with_items[k++] = command_item(CMD_OPEN_PAINT, NULL);
             }
+            if (kind == KIND_AUDIO)
+                open_with_items[k++] = command_item(CMD_OPEN_MUSIC, NULL);
             items[n] = command_item(CMD_OPEN_NOTEPAD, NULL);
             items[n].label = "Open with";
             items[n].enabled = ui.selected == 1;

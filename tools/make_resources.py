@@ -307,6 +307,29 @@ def paint(path):
     finish(img, path)
 
 
+def music(path):
+    """Music: a beamed pair of notes, white on a warm rounded square."""
+    img = canvas()
+    shape = Image.new("L", img.size, 0)
+    ImageDraw.Draw(shape).rounded_rectangle([s(5), s(5), s(43), s(43)], radius=s(9), fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (255, 120, 92, 255),
+                                                 (214, 46, 110, 255)), shape))
+    d = ImageDraw.Draw(img)
+    white = (255, 255, 255, 255)
+    # Two stems joined by a thick beam that rises to the right.
+    d.rectangle([s(19), s(14), s(21.5), s(32)], fill=white)
+    d.rectangle([s(33), s(11), s(35.5), s(29)], fill=white)
+    d.polygon([(s(19), s(14)), (s(35.5), s(9.5)), (s(35.5), s(14.5)), (s(19), s(19))],
+              fill=white)
+    # The heads: tilted ovals, each drawn level and turned.
+    for x, y in ((16.2, 32.5), (30.2, 29.5)):
+        head = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        ImageDraw.Draw(head).ellipse([s(x - 5), s(y - 3.6), s(x + 5), s(y + 3.6)], fill=white)
+        head = head.rotate(22, resample=Image.BICUBIC, center=(s(x), s(y)))
+        img.alpha_composite(head)
+    finish(img, path)
+
+
 def task_manager(path):
     """Task Manager: a dark monitor showing a busy-processor graph."""
     img = canvas()
@@ -539,6 +562,7 @@ def main():
     notepad(f"{out}/notepad.bmp")
     paint(f"{out}/paint.bmp")
     task_manager(f"{out}/taskmgr.bmp")
+    music(f"{out}/music.bmp")
     calculator(f"{out}/calc.bmp")
     terminal(f"{out}/terminal.bmp")
     settings(f"{out}/settings.bmp")
