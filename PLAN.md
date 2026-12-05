@@ -275,7 +275,22 @@ work, the kernel gets:
 6. **Frame pacing and a window list** (K9): an event when a frame is on
    the screen, so programs draw at the screen's rate.
 
-Parts 1-3 are the first wave, 4-6 the second; each is its own branch
+7. **The System Monitor and a health watchdog** (owner's request): the
+   `sysmon` app (sensors with expected ranges, devices, diagnostics, a
+   saved text report) and, after it, a watchdog in the kernel that is
+   always on, modelled on what Linux, Windows and macOS do (hardware
+   protects itself; the kernel notices and records): a log line and a
+   counter when the processor's thermal or power-limit throttling flags
+   change; corrected machine-check errors (memory, cache) read from the
+   processor's error banks; a CPU that has not scheduled for seconds and
+   a thread blocked far too long (soft lockup, hung thread); interrupt
+   storms; NVMe critical warnings. It logs and warns - it never stops the
+   system on purpose until its detectors have earned trust - and its
+   events go into crash reports and the System Monitor. Read-only
+   hardware access only (no MSR or EC writes) until v0.4's ACPI and power
+   management.
+
+Parts 1-3 are the first wave, 4-6 the second, 7 runs beside them; each is its own branch
 with its own tests, merged after `make test` passes twice. **Exit
 check:** one stress program maps a 1 GB file, runs 8 threads in two
 programs that share a frame ring guarded by a futex across them, passes
@@ -597,6 +612,10 @@ stops them:
   to the next stage.
 - The full test run twice, a live boot, the ISO to the owner, the
   real-hardware report.
+- On the Legion, a System Monitor report (`sysmon --report`, or Save
+  report) saved at idle after a few minutes, compared with the previous
+  stage's: idle temperature, clocks, power, interrupt rates, throttling
+  and log errors must not get worse without a reason we understand.
 - This plan updated if the stage taught something.
 
 ---
