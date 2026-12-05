@@ -174,7 +174,8 @@ never reused, even if its call is removed.
 | 76 | `SYS_SIGNAL` - signals: handlers, masks, sending, suspend, return from a handler (`src/abi/signal.h`; v0.3 Foundation, K3) | in use |
 | 77 | `SYS_CLOCK` - nanosecond clocks, CPU-time clocks, precise sleep (v0.3 Foundation, K80; `src/abi/clock.h`, `src/sched/clock.c`) | in use |
 | 78 | `SYS_MEMORY` - map (anonymous or a file, private or shared, hint or fixed), partial unmap, protection changes, sync and advice: what mmap, munmap, mprotect, msync and madvise are built on (operations in `src/abi/memory.h`; v0.3 Foundation, K5) | in use |
-| 79-80 | held for the second foundation wave (MSI, mixer, frame pacing), if they need a call of their own | reserved |
+| 79 | held for the second foundation wave's frame pacing and window list, if it needs a call of its own | reserved |
+| 80 | held for the second foundation wave's sound mixer, if it needs a call of its own | reserved |
 | 81 | `SYS_HWINFO` - read-only hardware inventory and sensors for the System Monitor: processor temperatures, clocks, voltage, power, throttling; SMBIOS; PCI and USB devices; disk health (owner's request, December 2026) | reserved |
 | 82+ | free - reserve here first | |
 
