@@ -1,0 +1,588 @@
+# The Big Picture
+
+What a complete operating system needs, layer by layer, and where Kovalen
+stands on each item. The list started from an outline the owner brought
+in (December 2026); items marked *(added)* were added for Kovalen.
+
+Status marks, after each item in small text:
+
+- ✅ done, with where it lives
+- 🟡 partly done: what is missing, with its debt number in [PLAN.md](PLAN.md)
+- ⬜ not started, and when it is planned
+- ➖ not planned on purpose, and why
+
+Update this file whenever a feature lands. The details live in
+[PLAN.md](PLAN.md) (order, debt K-numbers) and [ROADMAP.md](ROADMAP.md)
+(what was built in each stage).
+
+<sub>Last updated: Helium-196 (v0.3 Foundation, waves 1 and 2 merged; the watchdog and verified boot are next).</sub>
+
+---
+
+## The layers
+
+**Layer 0: Hardware and firmware**
+CPU · RAM · PCIe · USB · Storage · GPU · ACPI · Network devices
+
+<sub>Target hardware: Lenovo Legion 5 15IMH6 (i7-10750H), QEMU q35 and VMware. The firmware is used through Limine (BIOS and UEFI). ACPI tables are read; ACPI's AML methods are not run yet.</sub>
+
+**Layer 1: Kernel**
+Processes · Memory · Scheduler · IPC · Security · VFS · Drivers
+
+<sub>🟡 All seven exist. The v0.3 Foundation stage is hardening them for heavy programs (media player, browser).</sub>
+
+**Layer 2: System libraries and APIs**
+C library · File API · Process API · Graphics API · Networking API
+
+<sub>🟡 The SDK (`user/lib`, `user/gfx`, `user/wm`, `user/look`) covers files, processes, threads, graphics, windows, sockets, settings and sound. It is Kovalen's own small C library, not a full standard one; musl is planned after the Foundation stage.</sub>
+
+**Layer 3: System services and user applications**
+Login · Service manager · Network manager · Audio · Printing
+
+<sub>🟡 Login, the session manager, the security service (`securityd`), Wi-Fi/network setup and the sound mixer exist. There is no general service manager, and no printing.</sub>
+
+**Layer 4: Desktop environment / User interface**
+Window manager · Desktop · Terminal · Settings
+
+<sub>✅ The Pantheon-style desktop with a compositing window manager, the Terminal, Settings, Files, the System Monitor and about 15 more apps.</sub>
+
+---
+
+## A. Boot process and hardware discovery
+
+An OS must start reliably on a machine and discover what hardware is
+available.
+
+- BIOS/UEFI boot support.
+  <sub>✅ Through the Limine bootloader, both BIOS and UEFI, from a USB stick or an ISO.</sub>
+- CPU identification and feature detection.
+  <sub>✅ CPUID: vendor, model, features (SMEP, SMAP, UMIP, x2APIC, invariant TSC, ...); shown in the System Monitor.</sub>
+- RAM detection and memory-map interpretation.
+  <sub>✅ From the bootloader's memory map; SMBIOS memory modules in the System Monitor.</sub>
+- PCI/PCIe device enumeration.
+  <sub>✅ `src/drivers/pci.c`; capabilities, MSI/MSI-X.</sub>
+- USB controller and device enumeration.
+  <sub>🟡 xHCI (USB 3) with keyboards, mice and disks. No USB hubs yet, so a device behind a dock or hub isn't seen. EHCI/UHCI (old USB 2/1 controllers) aren't supported.</sub>
+- ACPI table discovery and interpretation.
+  <sub>🟡 Tables are found and read (MADT, FADT, DMAR, HPET, MCFG, ...); clean power-off works. No AML interpreter, so battery, lid, fans and sleep are not reachable yet (debt K105; planned for v0.4).</sub>
+- Interrupt controller initialization (PIC/APIC).
+  <sub>✅ Local APIC on every CPU (xAPIC or x2APIC), the PIC for the old lines, MSI/MSI-X for devices, IOMMU interrupt remapping. 🟡 No I/O APIC driver (debt K110).</sub>
+- Timer discovery and initialization.
+  <sub>✅ TSC (calibrated from CPUID or against the HPET / PM timer), HPET, ACPI PM timer, LAPIC timer with TSC-deadline wake-ups. Boot option `clock=` forces one.</sub>
+- Storage controller discovery.
+  <sub>✅ AHCI (SATA), NVMe, USB mass storage.</sub>
+- Device identification and resource allocation.
+  <sub>🟡 Each driver claims its own PCI device; MSI vectors come from a shared pool. There is no general driver registry yet (see E).</sub>
+
+> Discovering a device is not the same as supporting it. Kovalen lists
+> every PCI and USB device in the System Monitor and says which have a
+> driver ("needs a driver" for the rest).
+
+## B. CPU and multiprocessor management
+
+- Single-core operation.
+  <sub>✅ Tested with 1 CPU in QEMU.</sub>
+- SMP support (multiple logical processors).
+  <sub>✅ All 12 threads of the Legion's i7-10750H; `TEST_SMP=4` in the tests.</sub>
+- CPU topology detection.
+  <sub>🟡 Logical processors only; which threads share a core is not worked out (debt K108).</sub>
+- Per-CPU data structures.
+  <sub>✅ Through the GS register (`swapgs`), per-CPU GDT/TSS.</sub>
+- Per-CPU scheduling.
+  <sub>✅ v0.3: one run queue and lock per CPU.</sub>
+- Thread migration and work stealing.
+  <sub>✅ v0.3: idle CPUs steal work, plus periodic load balancing.</sub>
+- Inter-processor interrupts (IPIs).
+  <sub>✅ Wake-ups, TLB shootdowns, panic stop.</sub>
+- CPU synchronization.
+  <sub>✅ Spinlocks (interrupt-safe), mutexes, wait queues, futexes.</sub>
+- TLB shootdowns.
+  <sub>✅</sub>
+- CPU startup and shutdown.
+  <sub>🟡 Startup via Limine's MP protocol. CPUs are never taken offline.</sub>
+- CPU affinity.
+  <sub>⬜ Not yet (debt K101).</sub>
+- Idle CPU handling.
+  <sub>🟡 Idle CPUs halt (`hlt`) and TSC-deadline timers mean no needless ticks; deep C-states via `mwait` are not used yet.</sub>
+- CPU frequency and power-state management.
+  <sub>⬜ The firmware's defaults run the show; Kovalen reads the clock and power (RAPL) but sets nothing. Planned with laptop power (K).</sub>
+- Processor hotplugging.
+  <sub>➖ Not needed on a laptop.</sub>
+
+## C. Memory management
+
+- Physical memory manager.
+  <sub>✅ `src/mm/pmm.c`.</sub>
+- Virtual memory manager.
+  <sub>✅ `src/mm/vmm.c`, 4-level paging.</sub>
+- Kernel heap.
+  <sub>✅ Slab heap (`src/mm/kheap.c`) with exact leak checks in the tests.</sub>
+- User-space address spaces.
+  <sub>✅ One per process, with ASLR.</sub>
+- Memory protection.
+  <sub>✅ NX, read-only kernel, SMEP/SMAP/UMIP, guard pages, a stack protector.</sub>
+- Demand paging.
+  <sub>✅ v0.3: a page is given at first touch (`src/mm/fault.c`).</sub>
+- Copy-on-write.
+  <sub>✅ v0.3, for private mappings.</sub>
+- Page-fault handling.
+  <sub>✅ Lazy pages, copy-on-write, file pages, and crash reports for real faults.</sub>
+- Memory mapping.
+  <sub>✅ `SYS_MEMORY` (78): map, unmap, protect, sync, "don't need", fixed addresses.</sub>
+- Shared memory.
+  <sub>✅ Shared memory objects (`src/proc/shm.c`) and shared mappings.</sub>
+- Memory reclamation.
+  <sub>🟡 Clean file pages can be dropped; there is no swap, so anonymous memory stays.</sub>
+- Memory-mapped files.
+  <sub>✅ v0.3, through a page cache. 🟡 Program images are still copied, not mapped (debt K90).</sub>
+- Swap/pagefile support.
+  <sub>⬜ Not planned before v1.</sub>
+- Memory pressure management.
+  <sub>🟡 Memory is promised at map time (commit accounting), so a program gets an error instead of the system running out later.</sub>
+- Out-of-memory handling.
+  <sub>🟡 Refused maps and allocation errors; no OOM killer is needed because nothing is over-promised.</sub>
+- Memory accounting per process.
+  <sub>✅ Shown in the Task Manager and System Monitor.</sub>
+- Shared libraries and their mappings.
+  <sub>⬜ Programs are linked statically; dynamic linking is planned with the musl work.</sub>
+- More comprehensive memory protection tests.
+  <sub>✅ Bypass tests, a syscall fuzzer, leak checks in every round. The exit-check stress program (1 GB maps, 8 threads in 2 processes) is still to come.</sub>
+
+## D. Processes, threads and execution
+
+- Process creation and termination.
+  <sub>✅</sub>
+- Thread creation and termination.
+  <sub>✅ `SYS_THREAD` (v0.2): join, detach, thread-local storage.</sub>
+- Context switching.
+  <sub>✅ With lazy-safe FPU/SSE state.</sub>
+- Scheduling and priorities.
+  <sub>✅ Four priority levels with stride scheduling (none starves); precise sleeps with deadlines.</sub>
+- Process isolation.
+  <sub>✅ Own address space, own handles, private homes enforced by the kernel.</sub>
+- User-mode execution.
+  <sub>✅ Ring 3 with `syscall`/`sysret`.</sub>
+- System calls.
+  <sub>✅ About 80, checked and fuzzed; the table is in PLAN.md.</sub>
+- Signals or equivalent asynchronous notifications.
+  <sub>✅ v0.3 (`SYS_SIGNAL`): handlers, masks, restart. 🟡 CPU exceptions don't become signals yet (debt K95).</sub>
+- Process waiting and exit codes.
+  <sub>✅</sub>
+- Thread synchronization.
+  <sub>✅ Futexes, also between processes in shared memory.</sub>
+- IPC (inter-process communication).
+  <sub>✅ v0.3 made it a subsystem of its own (wave 1).</sub>
+
+IPC mechanisms:
+
+- Pipes.
+  <sub>✅ v0.3 (`SYS_PIPE`).</sub>
+- Named pipes.
+  <sub>⬜</sub>
+- Shared memory.
+  <sub>✅</sub>
+- Message queues.
+  <sub>✅ Message ports (`src/proc/port.c`); the window protocol runs on them.</sub>
+- Signals.
+  <sub>✅</sub>
+- Sockets.
+  <sub>🟡 Network sockets (TCP, UDP). No local (Unix-domain) sockets.</sub>
+- Events and synchronization objects.
+  <sub>✅ Handles you can wait on (several at once, with a timeout).</sub>
+
+## E. Device drivers and hardware abstraction
+
+| Device category | Examples | Kovalen |
+|---|---|---|
+| Storage | SATA, NVMe, USB storage | ✅ AHCI, NVMe (read-only unless `nvme=rw`), USB mass storage (read-only unless `usbdisk=rw`) |
+| Input | USB keyboard, mouse, touchpad | 🟡 PS/2 and USB keyboard and mouse; ⬜ the Legion's touchpad (I2C-HID) |
+| Graphics | Framebuffer, GPU | 🟡 Framebuffer only; no GPU driver |
+| Network | Ethernet, Wi-Fi | 🟡 e1000, e1000e, RTL8168; Intel Wi-Fi (iwl, AX201) in progress |
+| Audio | HDA, USB audio | 🟡 HD Audio with a mixer; ⬜ USB audio |
+| System | ACPI, thermal sensors, battery | 🟡 CPU temperature, power, clocks, SMBIOS, NVMe health; ⬜ battery and fans (need AML) |
+| Buses | PCIe, USB, I²C, SPI | 🟡 PCIe and USB (no hubs); ⬜ I²C, SPI |
+| Other | Bluetooth, cameras, printers | ⬜ none |
+
+A good driver architecture should provide:
+
+- Device enumeration.
+  <sub>✅ PCI and USB.</sub>
+- Device identification.
+  <sub>✅ With names for known vendors and classes.</sub>
+- Driver matching.
+  <sub>🟡 Each driver scans for its devices at boot; there is no common table or device tree.</sub>
+- Resource allocation.
+  <sub>🟡 BARs as the firmware set them; vectors from the pool.</sub>
+- Interrupt registration.
+  <sub>✅ v0.3: a vector pool, MSI/MSI-X with a proof that it works and a fallback.</sub>
+- DMA management.
+  <sub>✅ `src/mm/dma.c`, with IOMMU isolation: each device reaches only its own buffers.</sub>
+- Device lifecycle management.
+  <sub>🟡 USB devices come and go; PCI devices are fixed at boot. No hot-plug of PCI, no driver unloading.</sub>
+- Error recovery.
+  <sub>🟡 Controller resets and timeouts in AHCI, xHCI and NVMe; a dead device is set aside, never a crash.</sub>
+- Driver logging and diagnostics.
+  <sub>✅ One clear boot-log line per device; counts per interrupt; the System Monitor.</sub>
+
+Hardware compatibility target: the Legion 5 15IMH6, QEMU q35 and VMware.
+<sub>✅ Set in README and PLAN.md; `tests/hw-matrix.sh` boots many configurations, with missing devices too.</sub>
+
+## F. Storage and filesystem management
+
+The four layers:
+
+1. Block-device layer.
+   <sub>✅ `src/block/` with a block cache.</sub>
+2. Partition manager (GPT and MBR).
+   <sub>✅ Reads, creates, resizes FAT32 partitions (Disks app).</sub>
+3. VFS.
+   <sub>✅ `src/fs/vfs.c`, with mounts and permissions.</sub>
+4. Filesystem implementations.
+   <sub>See the table.</sub>
+
+| Filesystem | Priority | Kovalen |
+|---|---|---|
+| FAT32 | High | ✅ Read and write, format, fsck, grow and shrink; checked against Linux's `mkfs.fat` / `fsck.fat` |
+| FAT16 | Medium | ✅ With the FAT driver |
+| ISO 9660 | Medium | ➖ Limine reads the ISO; Kovalen itself doesn't need to |
+| ext2 | High | ⬜ Not planned; a native file system of our own is the plan instead |
+| ext4 | Later | ⬜ |
+| NTFS | Later | 🟡 Read-only (compression, sparse files); writing is planned |
+| exFAT | Later | 🟡 Read-only; writing is planned before NTFS writing |
+| Kovalen's own native file system *(added)* | High | ⬜ With journaling and Unix permissions; needed before Kovalen can be installed to a disk |
+
+Features:
+
+- File and directory creation, reading and writing, deletion and renaming.
+  <sub>✅ On FAT and the RAM file system.</sub>
+- Directory traversal.
+  <sub>✅</sub>
+- File metadata.
+  <sub>✅ Owner, permissions, sizes, times (owner and permissions kept in a side store on FAT).</sub>
+- File locking.
+  <sub>⬜</sub>
+- Symbolic links.
+  <sub>⬜ FAT has none; with the native file system.</sub>
+- Mount and unmount operations.
+  <sub>✅ Root-only `mount` / `umount`, the disk manager.</sub>
+- Disk caching.
+  <sub>✅ Block cache and page cache.</sub>
+- Filesystem consistency checking.
+  <sub>✅ `fsck` for FAT.</sub>
+- Crash recovery or journaling for the native writable filesystem.
+  <sub>⬜ With the native file system. 🟡 FAT writes are ordered so a crash loses as little as possible.</sub>
+
+## G. Security, users and permissions
+
+User management:
+
+- Root/administrator account.
+  <sub>✅</sub>
+- Normal user accounts.
+  <sub>✅</sub>
+- Guest or restricted accounts.
+  <sub>⬜</sub>
+- User IDs (UID).
+  <sub>✅</sub>
+- Group IDs (GID).
+  <sub>🟡 Credentials carry a group; group management is minimal.</sub>
+- Authentication.
+  <sub>✅ PBKDF2-SHA-256 password hashes, throttled guessing.</sub>
+- Password management.
+  <sub>✅ Forced change on first login; `reset-root-password` recovery option.</sub>
+- Login and logout.
+  <sub>✅</sub>
+- Session management.
+  <sub>✅ `src/session/`.</sub>
+
+File permissions:
+
+- Read, write, execute; owner, group, others; directory permissions.
+  <sub>✅ Unix-style, enforced by the kernel; private homes.</sub>
+- Permission inheritance or default ACLs.
+  <sub>⬜</sub>
+
+Eventually:
+
+- ACLs.
+  <sub>⬜</sub>
+- Privilege elevation.
+  <sub>🟡 Log in as root; no `sudo`-style elevation for one task.</sub>
+- Capabilities.
+  <sub>🟡 Handles act as capabilities for kernel objects; no fine-grained privileges for root.</sub>
+- Process credentials.
+  <sub>✅ `src/proc/cred.c`.</sub>
+- Secure credential storage.
+  <sub>🟡 The account store is root-only and hashed; ⬜ encryption on the stick (S8, wave 3).</sub>
+- Sandboxing.
+  <sub>⬜</sub>
+- Resource limits.
+  <sub>⬜</sub>
+
+Kernel hardening and platform security *(added)*:
+
+- Exploit mitigations: SMEP, SMAP, UMIP, NX, ASLR, stack protector, guard pages, read-only kernel.
+  <sub>✅ v0.2.</sub>
+- IOMMU (VT-d) DMA isolation and interrupt remapping.
+  <sub>✅ v0.2 / v0.3; checked on the Legion.</sub>
+- A protected security service with an event log.
+  <sub>✅ `securityd`, kept safe from root.</sub>
+- Execution control (only approved programs run).
+  <sub>🟡 Exists; boot option `execpolicy=off` turns it off.</sub>
+- Verified boot (Secure Boot with the owner's own key, hash-checked boot files).
+  <sub>⬜ S9, v0.3 Foundation wave 3.</sub>
+- Encryption of homes and settings on the stick.
+  <sub>⬜ S8, wave 3.</sub>
+- Never run foreign (Windows, Linux) programs as they are.
+  <sub>✅ A principle in PLAN.md: Linux programs only ever get rebuilt from source.</sub>
+
+> User accounts and login live in user space (`login`, the session
+> manager); the kernel enforces identities, permissions and private
+> homes.
+
+## H. Networking
+
+1. Ethernet driver.
+   <sub>✅ e1000, e1000e, RTL8168.</sub>
+2. Network interface abstraction.
+   <sub>✅ `src/drivers/net/netdev.c`.</sub>
+3. ARP.
+   <sub>✅</sub>
+4. IPv4.
+   <sub>✅</sub>
+5. ICMP.
+   <sub>✅ `ping`.</sub>
+6. DHCP.
+   <sub>✅</sub>
+7. UDP.
+   <sub>✅</sub>
+8. TCP.
+   <sub>✅ Tested end to end; `httpd`, `fetch`, `nc`.</sub>
+9. DNS.
+   <sub>✅ `nslookup`, A and AAAA records.</sub>
+10. IPv6.
+    <sub>⬜ Planned.</sub>
+11. TLS support through a suitable library.
+    <sub>⬜ mbedTLS, after musl, so `fetch` and the browser can use https.</sub>
+
+Eventually:
+
+- Wi-Fi.
+  <sub>🟡 The Intel AX201 driver and WPA2 (CCMP, 4-way handshake) are written and tested in the emulator; not yet confirmed on the Legion's card.</sub>
+- Network configuration.
+  <sub>✅ `ifconfig`, Settings.</sub>
+- Routing.
+  <sub>🟡 A default gateway; no routing table beyond that.</sub>
+- Firewall.
+  <sub>✅ `src/net/firewall.c` and the `firewall` tool.</sub>
+- Network interface management.
+  <sub>✅</sub>
+- VPN support.
+  <sub>⬜</sub>
+
+## I. System services and service management
+
+| Service | Responsibility | Kovalen |
+|---|---|---|
+| Init / service manager | Starts and supervises services | 🟡 The kernel starts the session manager and `securityd`; no general service manager |
+| Login manager | Authentication and sessions | ✅ `login`, the session manager |
+| Device manager | Device discovery and events | 🟡 The disk manager (`diskman`) for disks; nothing general |
+| Network manager | Configures connections | 🟡 In the kernel (DHCP) plus `wifi`; no separate service |
+| Time service | System time | 🟡 RTC and a precise clock; no network time (NTP) |
+| Logging service | Collects system logs | 🟡 Kernel log, serial log, security events; no log kept on disk across boots |
+| Watchdog service | Monitors health | 🟡 Kernel watchdog in progress (v0.3 item 7); no user-space supervisor |
+| Power manager | Sleep, shutdown, power policy | 🟡 Shutdown and restart; ⬜ sleep and policy |
+| Filesystem manager | Mounts and monitors file systems | ✅ The disk manager |
+
+> A kernel watchdog and a user-space watchdog service are not the same
+> thing. Kovalen's v0.3 watchdog is the kernel kind: it detects and logs
+> (throttling, machine-check errors, stuck CPUs or threads, interrupt
+> storms, SSD warnings). A user-space supervisor that restarts services
+> comes with the service manager.
+
+- A proper init system / service manager.
+  <sub>⬜ Should come soon after the Foundation stage, before more services are added.</sub>
+
+## J. Graphics, input and desktop environment
+
+Graphics:
+
+- Framebuffer support.
+  <sub>✅</sub>
+- Graphics abstraction.
+  <sub>✅ `user/gfx` (surfaces, blending, anti-aliased lines and fonts, images).</sub>
+- 2D drawing.
+  <sub>✅</sub>
+- Window management.
+  <sub>✅</sub>
+- Window composition.
+  <sub>✅ A compositor with frame pacing at the screen's refresh rate (v0.3).</sub>
+- Display resolution management.
+  <sub>🟡 The resolution the firmware set; it can't be changed without a GPU driver.</sub>
+- Multiple monitor support.
+  <sub>⬜ Needs a GPU driver.</sub>
+- Hardware acceleration.
+  <sub>⬜ Later; the framebuffer desktop is the milestone for now.</sub>
+
+Input:
+
+- Keyboard.
+  <sub>✅ PS/2 and USB, keyboard layouts.</sub>
+- Mouse.
+  <sub>✅ PS/2, USB, the VMware/QEMU absolute pointer.</sub>
+- Touchpad.
+  <sub>⬜ I2C-HID; on the to-do list because the Legion needs a USB mouse today.</sub>
+- Touchscreen.
+  <sub>➖ The Legion has none.</sub>
+- Input event system.
+  <sub>✅</sub>
+
+Desktop:
+
+- Window manager.
+  <sub>✅ Snapping, Alt+Tab, Super+F, window list.</sub>
+- Desktop shell.
+  <sub>✅</sub>
+- Taskbar or panel.
+  <sub>✅ The top panel (Pantheon style).</sub>
+- Application launcher.
+  <sub>✅</sub>
+- Window decorations.
+  <sub>✅</sub>
+- Desktop settings.
+  <sub>✅ The Settings app.</sub>
+- Login screen.
+  <sub>✅</sub>
+- Notifications *(added)*.
+  <sub>✅ Toasts, the panel's bell, Do Not Disturb.</sub>
+- Accessibility *(added)* (screen reader, high contrast, larger text).
+  <sub>🟡 ⬜ Not started.</sub>
+- Languages and translations *(added)*.
+  <sub>⬜ English only.</sub>
+
+## K. Power management and hardware monitoring
+
+- ACPI support.
+  <sub>🟡 Tables yes, AML no (needed for most of this list; v0.4).</sub>
+- Battery monitoring.
+  <sub>⬜ Needs AML.</sub>
+- AC adapter detection.
+  <sub>⬜ Needs AML.</sub>
+- CPU frequency scaling.
+  <sub>⬜ The firmware's settings; Kovalen only reads the clock.</sub>
+- CPU idle states.
+  <sub>🟡 `hlt` only.</sub>
+- Thermal monitoring.
+  <sub>✅ CPU package and per-core temperatures, throttle flags, NVMe temperatures (System Monitor).</sub>
+- Fan management where supported.
+  <sub>⬜ Fans stay under the firmware's control (the safe choice); reading their speed needs AML.</sub>
+- Sleep/suspend.
+  <sub>⬜</sub>
+- Resume.
+  <sub>⬜</sub>
+- Shutdown and reboot.
+  <sub>✅ Clean ACPI power-off and restart, writing every disk first.</sub>
+- Power profiles.
+  <sub>⬜</sub>
+- Screen brightness *(added)*.
+  <sub>🟡 A software brightness slider; the real backlight needs ACPI or a GPU driver.</sub>
+- The lid *(added)*.
+  <sub>⬜ Needs AML.</sub>
+
+> This is the next big area after the Foundation stage: a laptop OS that
+> only works while plugged in isn't finished.
+
+## L. System diagnostics and reliability
+
+- Kernel panic handling.
+  <sub>✅ Every CPU stops; a report with function names.</sub>
+- Crash dumps.
+  <sub>🟡 Crash reports (registers, call stack with names, the thread) on screen and in the log; no full memory dump.</sub>
+- Persistent logging.
+  <sub>⬜ The log is lost at power-off unless saved.</sub>
+- System event logs.
+  <sub>✅ Security events (`securityd`); the watchdog's events are coming.</sub>
+- Hardware health reporting.
+  <sub>✅ The System Monitor, with a Healthy / Attention / Problem verdict.</sub>
+- Memory diagnostics.
+  <sub>🟡 `memtest`, and the kernel's own leak checks in the tests.</sub>
+- Disk health monitoring where available.
+  <sub>✅ NVMe SMART / health in the System Monitor. ⬜ SATA SMART.</sub>
+- Process monitoring.
+  <sub>✅ The Task Manager.</sub>
+- Resource usage reporting.
+  <sub>✅ Task Manager and System Monitor; saved text reports.</sub>
+- Service supervision.
+  <sub>⬜ With the service manager.</sub>
+- Recovery mode.
+  <sub>🟡 Recovery boot options (`reset-root-password`, `execpolicy=off`, and others) typed at the boot menu; no separate recovery system.</sub>
+- Safe boot mode.
+  <sub>🟡 Boot options switch off newer features one by one (`msi=off`, `intremap=off`, `timer=periodic`, `clock=...`).</sub>
+- Filesystem checking.
+  <sub>✅ `fsck` for FAT.</sub>
+- Kernel and service watchdogs.
+  <sub>🟡 Kernel watchdog in progress; ⬜ service watchdog.</sub>
+
+## M. Testing and quality *(added)*
+
+- Automated kernel tests on every change.
+  <sub>✅ About 490 KTESTs run in QEMU, plain and with the IOMMU, twice in a row before a merge.</sub>
+- Fuzzing.
+  <sub>✅ A system-call fuzzer, host fuzzers for the parsers (FAT, NTFS, exFAT, SMBIOS, USB, ...).</sub>
+- A hardware matrix.
+  <sub>✅ `tests/hw-matrix.sh`: BIOS/UEFI, 1-4 CPUs, missing devices, IOMMU setups.</sub>
+- Exact leak checks.
+  <sub>✅ Heap objects, pages and threads compared after each round.</sub>
+- Tests on the real laptop.
+  <sub>🟡 By hand, with boot-log lines to check after each stage and System Monitor reports.</sub>
+- A stress test for the whole Foundation.
+  <sub>⬜ The v0.3 exit check.</sub>
+
+## N. Developer and application environment
+
+- Stable system-call ABI.
+  <sub>🟡 Numbered and versioned (PLAN.md), with versioned answers; not frozen yet.</sub>
+- User-space runtime.
+  <sub>✅ `crt0`, threads, signals, `malloc`.</sub>
+- Standard library.
+  <sub>🟡 Kovalen's own small one; ⬜ musl (a full C library) planned after the Foundation stage.</sub>
+- Executable loader.
+  <sub>✅ ELF64, static.</sub>
+- Dynamic linker.
+  <sub>⬜ With musl.</sub>
+- Development headers.
+  <sub>✅ The SDK headers (`user/include`, `user/gfx`, `user/wm`, `user/look`).</sub>
+- Compiler/toolchain.
+  <sub>🟡 Programs are built on Linux with GCC; ⬜ no compiler running on Kovalen itself.</sub>
+- Debugging tools.
+  <sub>🟡 Crash reports with names, the serial log; ⬜ no debugger.</sub>
+- Basic command-line utilities.
+  <sub>✅ The shell with `ls`, `cp`, `mv`, `rm`, `chmod`, `chown`, `mount`, `fsck`, `ping`, `ifconfig`, ...</sub>
+- Application packaging format.
+  <sub>⬜ Planned (app packages with the widget toolkit).</sub>
+
+> Kovalen's API is POSIX-inspired but not POSIX. musl will translate
+> POSIX calls into Kovalen's own inside each rebuilt program, never in
+> the kernel.
+
+## O. Applications *(added)*
+
+- Everyday apps.
+  <sub>✅ Files, Terminal, Notepad, Calculator, Calendar, Paint, Photos, Music, Settings, Task Manager, System Monitor, Disks.</sub>
+- Media player (video).
+  <sub>⬜ After the Foundation stage; the reason for v0.3's threading, mixer and frame-pacing work.</sub>
+- Web browser.
+  <sub>⬜ Needs musl, TLS and the Foundation.</sub>
+- A widget toolkit shared by every app.
+  <sub>🟡 `user/look` exists; a full toolkit is planned.</sub>
+
+## P. Installation and updates *(added)*
+
+- Runs from a USB stick without touching the internal disk.
+  <sub>✅ The Windows NVMe is read-only unless `nvme=rw` is given.</sub>
+- Installing to a disk.
+  <sub>⬜ Needs the native file system.</sub>
+- Updating the system.
+  <sub>⬜ Today: write a new ISO to the stick.</sub>
+- Signed updates.
+  <sub>⬜ With verified boot.</sub>

@@ -1148,6 +1148,10 @@ the source line, use `addr2line -e build/user/bin/<program> <address>`.
 
 ## Where it stands
 
+For the whole map - every part a complete operating system needs, and
+which of them Kovalen has, partly has or still lacks - see
+[THE_BIG_PICTURE.md](THE_BIG_PICTURE.md).
+
 Kovalen reached **v0.1 alpha** and is still growing; [PLAN.md](PLAN.md)
 says how - which layer each part belongs to (kernel core, drivers,
 system services, system apps, user apps), the stages after the alpha
