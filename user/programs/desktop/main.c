@@ -162,6 +162,7 @@ static void client_remove(struct client *c)
         c->backlog_head = (c->backlog_head + 1) % BACKLOG;
         c->backlog_count--;
     }
+    tray_client_gone(c);
     handle_close(c->port);
     doomed[c - clients] = false;
     memset(c, 0, sizeof *c);
@@ -322,6 +323,21 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
             terminate(m->title, sizeof m->title);
             window_set_title(w, m->title);
         }
+        break;
+    }
+    case WM_TRAY_SET: {
+        struct wm_tray_set *m = data;
+        if (size == sizeof *m) {
+            terminate(m->icon, sizeof m->icon);
+            terminate(m->tooltip, sizeof m->tooltip);
+            tray_set(c, m);
+        }
+        break;
+    }
+    case WM_TRAY_REMOVE: {
+        const struct wm_tray_remove *m = data;
+        if (size == sizeof *m)
+            tray_remove(c, m->id);
         break;
     }
     default:

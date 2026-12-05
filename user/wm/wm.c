@@ -54,6 +54,7 @@ static struct {
     int              events;            /* our event port (RECEIVE)         */
     int64_t          desktop_pid;       /* only it may send us events       */
     uint32_t         next_request;
+    uint32_t         tray;              /* bit i: tray icon i is shown      */
 
     /* STANDALONE */
     struct gfx_display display;
@@ -98,6 +99,14 @@ static struct wm_window *find_window(uint32_t id)
     return NULL;
 }
 
+static bool any_window_open(void);
+
+/* Still needed: a window, or an icon in the tray. */
+static bool in_use(void)
+{
+    return any_window_open() || wm.tray != 0;
+}
+
 static bool any_window_open(void)
 {
     for (int i = 0; i < WM_WINDOWS_PER_PROGRAM; i++)
@@ -129,6 +138,7 @@ static void push_gone(void)
     if (wm.gone)
         return;
     wm.gone = true;
+    wm.tray = 0;                        /* the tray went with the desktop */
     struct wm_event e;
     memset(&e, 0, sizeof e);
     e.type = WM_EVENT_GONE;
@@ -373,6 +383,18 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         handle_resize((const struct wm_ev_resize *)data, handle);
         handle_used = true;
         break;
+    case WM_EV_TRAY: {
+        const struct wm_ev_tray *t = (const struct wm_ev_tray *)data;
+        if (size < (long)sizeof *t || t->id >= WM_TRAY_PER_PROGRAM ||
+            !(wm.tray & (1u << t->id)))
+            break;
+        e.type = WM_EVENT_TRAY;
+        e.window = NULL;
+        e.tray_id = t->id;
+        e.button = t->button;
+        push_event(&e);
+        break;
+    }
     case WM_EV_PRESENTED:
         if (w != NULL) {
             w->in_flight = false;
@@ -601,7 +623,7 @@ struct wm_window *wm_window_open(const char *title, int32_t width, int32_t heigh
     int err = create_on_desktop(w, title, width, height, flags, icon);
     if (err < 0) {
         *error = err;
-        if (!any_window_open()) {
+        if (!in_use()) {
             disconnect();
             wm.mode = NOT_CONNECTED;
         }
@@ -633,7 +655,7 @@ void wm_window_close(struct wm_window *w)
     wm.count = kept;
     memset(w, 0, sizeof *w);
 
-    if (!any_window_open()) {
+    if (!in_use()) {
         if (wm.mode == STANDALONE)
             standalone_stop();
         else if (wm.mode == ON_DESKTOP)
@@ -701,6 +723,63 @@ int wm_notify(const char *title, const char *body, const char *icon)
         return server;
     int err = port_send(server, &n, sizeof n, NO_HANDLE, 0);
     handle_close(server);
+    return err;
+}
+
+int wm_tray_set(uint32_t id, const char *icon, const char *tooltip)
+{
+    if (id >= WM_TRAY_PER_PROGRAM)
+        return -EINVAL;
+    if (wm.mode == STANDALONE)
+        return -ENOENT;                 /* the whole screen is ours: no tray */
+    if (wm.mode == NOT_CONNECTED) {
+        /* Like start(), but a tray needs a desktop: never standalone. */
+        wm.gone = false;
+        wm.head = wm.count = 0;
+        int server = port_lookup(WM_PORT_NAME);
+        if (server < 0)
+            return server;
+        int err = connect_to_desktop(server);
+        if (err < 0)
+            return err;
+    }
+    if (wm.gone)
+        return -EPIPE;
+    struct wm_tray_set t;
+    memset(&t, 0, sizeof t);
+    t.header.type = WM_TRAY_SET;
+    t.id = id;
+    copy_text(t.icon, icon != NULL ? icon : "", sizeof t.icon);
+    copy_text(t.tooltip, tooltip != NULL ? tooltip : "", sizeof t.tooltip);
+    int err = port_send(wm.server, &t, sizeof t, NO_HANDLE, 0);
+    if (err < 0) {
+        if (!in_use()) {
+            disconnect();
+            wm.mode = NOT_CONNECTED;
+        }
+        return err;
+    }
+    wm.tray |= 1u << id;
+    return 0;
+}
+
+int wm_tray_remove(uint32_t id)
+{
+    if (id >= WM_TRAY_PER_PROGRAM)
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP || !(wm.tray & (1u << id)))
+        return 0;
+    struct wm_tray_remove t;
+    memset(&t, 0, sizeof t);
+    t.header.type = WM_TRAY_REMOVE;
+    t.id = id;
+    int err = port_send(wm.server, &t, sizeof t, NO_HANDLE, 0);
+    wm.tray &= ~(1u << id);
+    if (!in_use()) {
+        disconnect();
+        wm.mode = NOT_CONNECTED;
+        wm.head = wm.count = 0;
+    }
     return err;
 }
 

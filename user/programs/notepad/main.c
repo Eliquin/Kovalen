@@ -1163,6 +1163,8 @@ static void on_event(const struct wm_event *e)
         if (app.dialog.kind == DIALOG_NONE)
             request(ACTION_EXIT);
         break;
+    case WM_EVENT_TRAY:     /* no tray icons */
+        break;
     case WM_EVENT_GONE:
         break;                              /* handled by the loop */
     }

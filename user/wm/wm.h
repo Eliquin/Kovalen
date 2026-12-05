@@ -55,6 +55,7 @@ enum wm_event_type {
     WM_EVENT_VISIBLE,       /* on: shown; off: minimized (stop animating)  */
     WM_EVENT_GONE,          /* the desktop is gone, or the user took the
                                screen back: nothing more will work; exit */
+    WM_EVENT_TRAY,          /* a tray icon was clicked: tray_id, button     */
 };
 
 struct wm_event {
@@ -65,6 +66,8 @@ struct wm_event {
     struct input_event input;
     bool               on;          /* FOCUS, VISIBLE                       */
     int32_t            width, height;   /* RESIZE                           */
+    uint32_t           tray_id;         /* TRAY: which of our icons          */
+    uint32_t           button;          /* TRAY: BUTTON_LEFT / RIGHT / MIDDLE */
 };
 
 /*
@@ -116,6 +119,18 @@ int wm_notify(const char *title, const char *body, const char *icon);
 /* Lock the screen now, as Super+L does (Settings' "Lock Now"). Needs no
  * window. 0, or -ENOENT when there is no desktop. */
 int wm_lock_screen(void);
+
+/*
+ * The panel's tray: a small icon for a program that keeps running in the
+ * background. `id` is the program's own number for it (0 ..
+ * WM_TRAY_PER_PROGRAM - 1); setting it again changes the icon or the
+ * tooltip. `icon` names a picture in /res like wm_window_open's. Clicks
+ * arrive as WM_EVENT_TRAY (window NULL). A program with tray icons stays
+ * connected to the desktop even with no window open, so it can wait for
+ * them with wm_wait_event. -ENOENT: there is no desktop (no tray).
+ */
+int wm_tray_set(uint32_t id, const char *icon, const char *tooltip);
+int wm_tray_remove(uint32_t id);
 
 /* True if running without the desktop (the window is the screen). */
 bool wm_standalone(void);

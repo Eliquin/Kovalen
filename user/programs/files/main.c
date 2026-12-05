@@ -3194,6 +3194,8 @@ static int run(const char *start)
             case WM_EVENT_CLOSE:
                 quit_requested = true;
                 break;
+            case WM_EVENT_TRAY:         /* no tray icons */
+                break;
             case WM_EVENT_GONE:
                 screen_gone = true;
                 quit_requested = true;

@@ -1101,6 +1101,8 @@ int main(int argc, char **argv)
         case WM_EVENT_CLOSE:
             app.quit = true;
             break;
+        case WM_EVENT_TRAY:     /* no tray icons */
+            break;
         case WM_EVENT_GONE:
             status = -EPIPE;
             app.quit = true;

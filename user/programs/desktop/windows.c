@@ -18,8 +18,8 @@
  * Classic (the Windows 7 layout): glass frames as above, the icon and
  * title on the left, three caption buttons on the right. Pantheon (the
  * default; after elementary OS): a flat dark header bar with the title
- * centred, close on the LEFT and minimize / maximize (diagonal arrows) on
- * the right, round highlights under the pointer; a 1-pixel edge instead of
+ * centred and minimize / maximize (diagonal arrows) / close on the right
+ * as on Windows, round highlights under the pointer; a 1-pixel edge instead of
  * a border, with an invisible band just outside it to resize by. The
  * look follows desktop.layout; switching keeps each window's contents
  * the same size (windows_refit).
@@ -131,17 +131,18 @@ static bool has_maximize(const struct window *w) { return w->ops == NULL && resi
 static struct gfx_rect button_rect(const struct window *w, enum frame_part part)
 {
     if (flat()) {
-        /* Close on the left; minimize and maximize on the right. */
+        /* All three on the right, as on Windows: minimize, maximize,
+         * close at the edge. */
         int32_t y = w->frame.y + (top_size(w) - FLAT_BUTTON) / 2;
         int32_t right = w->frame.x + w->frame.w - 6;
+        struct gfx_rect close = gfx_rect_make(right - FLAT_BUTTON, y, FLAT_BUTTON, FLAT_BUTTON);
         if (part == PART_CLOSE)
-            return gfx_rect_make(w->frame.x + 6, y, FLAT_BUTTON, FLAT_BUTTON);
+            return close;
+        struct gfx_rect max = gfx_rect_make(close.x - FLAT_BUTTON, y, FLAT_BUTTON, FLAT_BUTTON);
         if (part == PART_MAXIMIZE)
-            return has_maximize(w) ? gfx_rect_make(right - FLAT_BUTTON, y, FLAT_BUTTON,
-                                                   FLAT_BUTTON)
-                                   : gfx_rect_make(0, 0, 0, 0);
+            return has_maximize(w) ? max : gfx_rect_make(0, 0, 0, 0);
         if (part == PART_MINIMIZE && has_minimize(w))
-            return gfx_rect_make(right - (has_maximize(w) ? 2 : 1) * FLAT_BUTTON, y,
+            return gfx_rect_make((has_maximize(w) ? max.x : close.x) - FLAT_BUTTON, y,
                                  FLAT_BUTTON, FLAT_BUTTON);
         return gfx_rect_make(0, 0, 0, 0);
     }
@@ -889,9 +890,7 @@ static void draw_flat_frame(struct gfx_surface *s, const struct window *w, bool 
         struct gfx_rect b = button_rect(w, parts[i]);
         if (gfx_rect_empty(b))
             continue;
-        if (parts[i] == PART_CLOSE)
-            lo = b.x + b.w + 8;
-        else if (b.x - 8 < hi)
+        if (b.x - 8 < hi)
             hi = b.x - 8;
     }
     char title[WM_TITLE_MAX + 20];

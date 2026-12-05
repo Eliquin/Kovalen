@@ -21,6 +21,8 @@
  *   layout.c     the two layouts: which bar, the work area, switching
  *   panel.c      Pantheon: the top panel, the open-apps drop-down, the
  *                power menu
+ *   tray.c       Pantheon: the tray - icons of programs running in the
+ *                background (WM_TRAY_SET), clicks sent back to them
  *   launcher.c   Pantheon: the Applications launcher
  *   quick.c      Pantheon: the power button's pop-over (brightness,
  *                shortcuts, power)
@@ -285,7 +287,7 @@ void window_send_pointer(struct window *w, const struct input_event *e);
 /* The pop-ups (see below). */
 enum popup_kind { POPUP_NONE, POPUP_START, POPUP_CALENDAR, POPUP_THUMBNAILS, POPUP_MENU,
                   POPUP_SWITCHER, POPUP_LAUNCHER, POPUP_WINDOWLIST, POPUP_QUICK,
-                  POPUP_NOTIFY, POPUP_NETWORK, POPUP_VOLUME };
+                  POPUP_NOTIFY, POPUP_NETWORK, POPUP_VOLUME, POPUP_TRAY };
 
 /* The two looks (layout.c): the panel along the top, or the taskbar. */
 enum desktop_layout { LAYOUT_PANTHEON, LAYOUT_CLASSIC };
@@ -462,6 +464,13 @@ bool volume_icon_shown(void);
 void draw_speaker(struct gfx_surface *s, float cx, float cy, uint32_t color);
 void volume_wheel(int steps);
 void volume_flyout_toggle(struct gfx_rect anchor);
+
+/* The tray (tray.c): icons of programs running in the background. */
+int  tray_count(void);
+void tray_toggle(struct gfx_rect anchor);
+void tray_set(struct client *c, const struct wm_tray_set *m);
+void tray_remove(struct client *c, uint32_t id);
+void tray_client_gone(struct client *c);
 
 /* The lock screen (lock.c): covers everything and takes all input until
  * the user's password is typed. */

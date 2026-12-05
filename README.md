@@ -272,14 +272,17 @@ understand all of it.
   middle with a **calendar** pop-up (big time and date, a month grid with
   week numbers and event dots, zoom out to the year and the decade,
   keyboard navigation, today's agenda and a "+ Add event" box that takes
-  `14:00 Lunch with Ana`); on the right, in the style of Pear OS's menu bar,
-  a **volume** icon (slider, mute, the wheel) and a **network** icon (link,
-  address, router; a toast when the cable comes or goes), a
-  **notifications bell**, the keyboard layout, your name and search,
-  then a **power button** whose pop-over (after SliTaz's panel menu) has a
-  **brightness** slider, shortcuts and Lock / Log off / Restart / Shut
-  down, and at the very edge a
-  Windows 7-style strip that **shows the desktop**. **Classic**, in the
+  `14:00 Lunch with Ana`); on the right, ordered like Windows 10's corner
+  from the edge inwards: a strip that **shows the desktop**, the
+  **notifications bell**, a **volume** icon (slider, mute, the wheel), a
+  **network** icon (link, address, router; a toast when the cable comes
+  or goes), a **power button** whose pop-over (after SliTaz's panel menu)
+  has a **brightness** slider, shortcuts and Lock / Log off / Restart /
+  Shut down, the keyboard layout, and the **tray**: a chevron whose
+  flyout holds the icons of programs running in the background (the
+  window protocol's `WM_TRAY_SET`; `run traydemo &` tries it). Window
+  title bars have minimize, maximize and close on the right, as on
+  Windows. **Classic**, in the
   style of Windows 7: a dark glass
   taskbar with a round Start button, program buttons (pinned and running,
   grouped per program) with **live thumbnails**, a two-line clock with a

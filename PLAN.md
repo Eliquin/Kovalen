@@ -139,7 +139,7 @@ programs whose job is to crash.
 | 2 System services | `desktop`, `login` |
 | 3 System apps | `files`, `settings`, `terminal`, `disks`, `taskmgr`; command-line tools `config`, `ifconfig`, `ping`, `volume`, `notify`, `nslookup`, `fetch`, `nc`, `netstat`, `httpd` |
 | 4 User apps | `paint`, `imgview` (Photos), `calendar`, `notepad`, `calc`, `play`, `beep`, (coming) `music` |
-| Developer and test tools | `syscalltest`, `fuzz`, `crashme`, `spin`, `memtest`, `filetest`, `fputest`, `gfxtest`, `cliptest`, `inputtest`, `ipctest`, `ipcchild`, `nettest`, `permtest`, `settingstest`, `termtest`, `wmtest`, `sockettest`, `audiotest`, `gfxdemo`, `hello`, `greet`, `args` |
+| Developer and test tools | `syscalltest`, `fuzz`, `crashme`, `spin`, `memtest`, `filetest`, `fputest`, `gfxtest`, `cliptest`, `inputtest`, `ipctest`, `ipcchild`, `nettest`, `permtest`, `settingstest`, `termtest`, `wmtest`, `sockettest`, `traydemo`, `audiotest`, `gfxdemo`, `hello`, `greet`, `args` |
 
 A new program is placed in this table by the same change that adds it.
 
@@ -178,7 +178,8 @@ The same rule applies to anything two pieces of work could both invent:
 kernel object types (`src/proc/object.h`), `SYS_NET` operations
 (`src/abi/net.h`), window protocol message numbers (`user/wm/protocol.h`), clipboard formats
 (`src/abi/clipboard.h`), settings domains and file names in `/config`,
-panel parts and popup kinds in the desktop. Before adding one, look in
+panel parts and popup kinds in the desktop, tray ids (each program's own,
+0 to `WM_TRAY_PER_PROGRAM` - 1). Before adding one, look in
 the file that defines them; when several agents work at once, the brief
 for each says which numbers it may take.
 

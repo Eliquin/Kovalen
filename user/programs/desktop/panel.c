@@ -2,17 +2,19 @@
  * panel.c - the Pantheon layout's panel along the top of the screen, as in
  * ByteShell's Pantheon layout.
  *
- *  ( Applications ) ( [o][o][o] 3 v )    ( Fri 4 Dec  15:42 )    [us] root  Q  (|) |
- *    ^ launcher       ^ open apps: drop-down  ^ calendar    keyboard ^  ^  ^   ^   ^ show
- *                                                           layout   you search  power  desktop
+ *  ( Applications ) ( [o][o][o] 3 v )   ( Fri 4 Dec  15:42 )   v [us] (|) <=> (<) (B) |
+ *    ^ launcher       ^ open apps: drop-down ^ calendar         ^  ^   ^    ^   ^   ^  ^ show
+ *                                                         tray  |  power  |  sound |   desktop
+ *                                                      keyboard layout  network   notifications
  *
- * The right side follows Pear OS's menu bar: plain white glyphs and
- * words, each with a pill under the pointer - the keyboard layout (opens
- * Settings > Keyboard), your name (Settings > Users), search (the
- * launcher). Then the power button, whose pop-over (quick.c) has the
- * brightness, shortcuts and power choices, as SliTaz's panel menu does;
- * and at the very edge a thin strip, as on Windows 7, that shows the
- * desktop.
+ * The right side reads like Windows 10's corner, from the edge inwards:
+ * a thin strip that shows the desktop, the notifications bell, the
+ * sound, the network, the power button (its pop-over, quick.c, has the
+ * brightness, shortcuts and power choices), the keyboard layout (opens
+ * Settings > Keyboard) and the tray (tray.c), a chevron whose flyout
+ * holds the icons of programs running in the background. Plain white
+ * glyphs, each with a pill under the pointer. The sound and network
+ * icons are left out when there is no such device.
  *
  * The panel is dark and a little see-through, with a faint line along its
  * bottom. Its buttons have no frame: a rounded "pill" shows under the
@@ -49,12 +51,12 @@
 #define PANEL_EDGE          gfx_rgba(0, 0, 0, 0x50)
 #define PILL_BACKGROUND     gfx_rgba(255, 255, 255, 0x22)
 
-enum part { PART_NOTHING, PART_APPS, PART_WINDOWS, PART_CLOCK, PART_VOLUME, PART_NETWORK, PART_BELL, PART_KEYBOARD, PART_USER,
-            PART_SEARCH, PART_POWER, PART_DESKTOP };
+enum part { PART_NOTHING, PART_APPS, PART_WINDOWS, PART_CLOCK, PART_TRAY, PART_KEYBOARD,
+            PART_POWER, PART_NETWORK, PART_VOLUME, PART_BELL, PART_DESKTOP };
 #define PART_FIRST  PART_APPS
 #define PART_LAST   PART_DESKTOP
 #define DESKTOP_W   12          /* the show-desktop strip              */
-#define GLYPH_W     30          /* search and power buttons            */
+#define GLYPH_W     30          /* the glyph buttons on the right      */
 
 static enum part hover, pressed;
 /* The press closed this part's own pop-up: its release must not open it
@@ -91,14 +93,6 @@ static int windows_in_order(struct window **out, int max)
             out[j - 1] = t;
         }
     return n;
-}
-
-static const char *user_name(void)
-{
-    static struct account_entry me;
-    if (me.name[0] == '\0' && identity(&me) < 0)
-        strlcpy(me.name, "LearnOS", sizeof me.name);
-    return me.name;
 }
 
 static void clock_text(char *out, size_t size)
@@ -165,51 +159,44 @@ static struct gfx_rect desktop_strip_rect(void)
     return gfx_rect_make(desktop.width - DESKTOP_W, 0, DESKTOP_W, PANEL_HEIGHT);
 }
 
-static struct gfx_rect power_rect(void)
+/* From the edge inwards: bell, sound, network, power, keyboard, tray. A
+ * part that isn't shown has no width and takes no room. */
+static struct gfx_rect left_of(struct gfx_rect r, int32_t width, int32_t gap)
 {
-    return gfx_rect_make(desktop.width - DESKTOP_W - 4 - GLYPH_W, 0, GLYPH_W, PANEL_HEIGHT);
-}
-
-static struct gfx_rect search_rect(void)
-{
-    struct gfx_rect p = power_rect();
-    return gfx_rect_make(p.x - 2 - GLYPH_W, 0, GLYPH_W, PANEL_HEIGHT);
-}
-
-static struct gfx_rect user_rect(void)
-{
-    struct gfx_rect q = search_rect();
-    int32_t w = gfx_text_width(desktop.font, user_name()) + 22;
-    return gfx_rect_make(q.x - 2 - w, 0, w, PANEL_HEIGHT);
-}
-
-static struct gfx_rect keyboard_rect(void)
-{
-    struct gfx_rect u = user_rect();
-    int32_t w = gfx_text_width(desktop.font_small, layout_code()) + 12 + 18;
-    return gfx_rect_make(u.x - 2 - w, 0, w, PANEL_HEIGHT);
+    if (width == 0)
+        return gfx_rect_make(r.x, 0, 0, PANEL_HEIGHT);
+    return gfx_rect_make(r.x - gap - width, 0, width, PANEL_HEIGHT);
 }
 
 static struct gfx_rect bell_rect(void)
 {
-    struct gfx_rect k = keyboard_rect();
-    return gfx_rect_make(k.x - 2 - GLYPH_W, 0, GLYPH_W, PANEL_HEIGHT);
-}
-
-static struct gfx_rect network_rect(void)
-{
-    struct gfx_rect b = bell_rect();
-    if (!net_icon_shown())
-        return gfx_rect_make(b.x, 0, 0, PANEL_HEIGHT);
-    return gfx_rect_make(b.x - 2 - GLYPH_W, 0, GLYPH_W, PANEL_HEIGHT);
+    return left_of(desktop_strip_rect(), GLYPH_W, 4);
 }
 
 static struct gfx_rect volume_rect(void)
 {
-    struct gfx_rect n = network_rect();
-    if (!volume_icon_shown())
-        return gfx_rect_make(n.x, 0, 0, PANEL_HEIGHT);
-    return gfx_rect_make(n.x - 2 - GLYPH_W, 0, GLYPH_W, PANEL_HEIGHT);
+    return left_of(bell_rect(), volume_icon_shown() ? GLYPH_W : 0, 2);
+}
+
+static struct gfx_rect network_rect(void)
+{
+    return left_of(volume_rect(), net_icon_shown() ? GLYPH_W : 0, 2);
+}
+
+static struct gfx_rect power_rect(void)
+{
+    return left_of(network_rect(), GLYPH_W, 2);
+}
+
+static struct gfx_rect keyboard_rect(void)
+{
+    int32_t w = gfx_text_width(desktop.font_small, layout_code()) + 12 + 18;
+    return left_of(power_rect(), w, 2);
+}
+
+static struct gfx_rect tray_rect(void)
+{
+    return left_of(keyboard_rect(), 26, 2);
 }
 
 static struct gfx_rect part_rect(enum part p)
@@ -222,8 +209,7 @@ static struct gfx_rect part_rect(enum part p)
     case PART_NETWORK: return network_rect();
     case PART_VOLUME:  return volume_rect();
     case PART_KEYBOARD: return keyboard_rect();
-    case PART_USER:    return user_rect();
-    case PART_SEARCH:  return search_rect();
+    case PART_TRAY:    return tray_rect();
     case PART_POWER:   return power_rect();
     case PART_DESKTOP: return desktop_strip_rect();
     default:           return gfx_rect_make(0, 0, 0, 0);
@@ -249,6 +235,7 @@ static enum popup_kind part_popup(enum part p)
     case PART_BELL:    return POPUP_NOTIFY;
     case PART_NETWORK: return POPUP_NETWORK;
     case PART_VOLUME:  return POPUP_VOLUME;
+    case PART_TRAY:    return POPUP_TRAY;
     default:           return POPUP_NONE;
     }
 }
@@ -301,13 +288,6 @@ static void draw_power_glyph(struct gfx_surface *s, float cx, float cy, uint32_t
         py = y;
     }
     gfx_draw_line_smooth(s, cx, cy - 7.0f, cx, cy - 1.0f, 1.6f, color);
-}
-
-/* A magnifying glass. */
-static void draw_search_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
-{
-    gfx_draw_circle(s, cx - 1.5f, cy - 1.5f, 5.0f, 1.6f, color);
-    gfx_draw_line_smooth(s, cx + 2.2f, cy + 2.2f, cx + 5.5f, cy + 5.5f, 1.8f, color);
 }
 
 static void draw_part_background(struct gfx_surface *s, enum part p)
@@ -377,8 +357,13 @@ void panel_draw(struct gfx_surface *s)
     gfx_draw_text_in(s, desktop.font_bold, panel_clock_rect(), clock, GFX_ALIGN_CENTER,
                      FLAT_TEXT);
 
-    /* The right side: the layout in a little outlined box, your name,
-     * search, power. */
+    /* The right side: the tray's chevron, the layout in a little
+     * outlined box, power, network, sound, the bell. */
+    struct gfx_rect tr = tray_rect();
+    draw_chevron(s, (float)tr.x + (float)tr.w / 2.0f, (float)mid + 0.5f,
+                 popup.kind == POPUP_TRAY, FLAT_TEXT);
+    if (tray_count() > 0)
+        gfx_fill_circle(s, (float)tr.x + (float)tr.w / 2.0f, (float)mid + 7.5f, 1.5f, FLAT_TEXT);
     if (volume_icon_shown()) {
         struct gfx_rect vr = volume_rect();
         draw_speaker(s, (float)vr.x + (float)vr.w / 2.0f + 1.0f, (float)mid, FLAT_TEXT);
@@ -397,9 +382,7 @@ void panel_draw(struct gfx_surface *s)
     struct gfx_rect box = gfx_rect_make(kr.x + 9, mid - 8, kr.w - 18, 16);
     gfx_draw_round_rect(s, box, 4, 1, gfx_rgba(255, 255, 255, 0xB0));
     gfx_draw_text_in(s, desktop.font_small, box, layout_code(), GFX_ALIGN_CENTER, FLAT_TEXT);
-    gfx_draw_text_in(s, desktop.font, user_rect(), user_name(), GFX_ALIGN_CENTER, FLAT_TEXT);
-    struct gfx_rect sr = search_rect(), pr = power_rect();
-    draw_search_glyph(s, (float)sr.x + (float)sr.w / 2.0f, (float)mid + 0.5f, FLAT_TEXT);
+    struct gfx_rect pr = power_rect();
     draw_power_glyph(s, (float)pr.x + (float)pr.w / 2.0f, (float)mid + 1.0f, FLAT_TEXT);
 }
 
@@ -826,11 +809,7 @@ static void activate_part(enum part p)
     case PART_WINDOWS: window_list_toggle(); break;
     case PART_CLOCK:   calendar_toggle(); break;
     case PART_KEYBOARD: open_settings("keyboard"); break;
-    case PART_USER:    open_settings("users"); break;
-    case PART_SEARCH:
-        if (popup.kind != POPUP_LAUNCHER)
-            main_menu_toggle();
-        break;
+    case PART_TRAY:    tray_toggle(tray_rect()); break;
     case PART_POWER:   quick_toggle(power_rect()); break;
     case PART_BELL:    notify_center_toggle(bell_rect()); break;
     case PART_NETWORK: net_flyout_toggle(network_rect()); break;

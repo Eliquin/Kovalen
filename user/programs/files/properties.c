@@ -695,6 +695,7 @@ static void pump(uint64_t timeout)
         case WM_EVENT_POINTER: on_pointer(&e.input); break;
         case WM_EVENT_CLOSE:   p.quit = true; break;
         case WM_EVENT_GONE:    p.quit = p.gone = true; break;
+        case WM_EVENT_TRAY:    break;          /* no tray icons */
         case WM_EVENT_FOCUS:   p.focused = e.on; p.dirty = true; break;
         case WM_EVENT_RESIZE:
         case WM_EVENT_VISIBLE: p.dirty = true; break;

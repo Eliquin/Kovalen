@@ -75,6 +75,8 @@ enum wm_request {
     WM_SET_TITLE,
     WM_NOTIFY,          /* show a notification (needs no window or hello) */
     WM_LOCK,            /* lock the screen now (a bare header; no hello) */
+    WM_TRAY_SET,        /* put an icon in the panel's tray, or change it  */
+    WM_TRAY_REMOVE,     /* take one of our tray icons away                */
 };
 
 struct wm_hello {
@@ -117,6 +119,27 @@ struct wm_notify {
 };
 _Static_assert(sizeof(struct wm_notify) <= 256, "a notification is one port message");
 
+/* WM_TRAY_SET / WM_TRAY_REMOVE: the tray (the "^" on the panel) holds
+ * small icons of programs that keep running in the background - a music
+ * player, a download. Only a program that said hello may have them (the
+ * clicks come back on its event port), at most WM_TRAY_PER_PROGRAM, each
+ * named by the program's own `id`. Setting an id it already has changes
+ * the icon and tooltip in place. Its icons go when it closes the
+ * connection or dies. A click on one is sent back as WM_EV_TRAY. */
+#define WM_TRAY_PER_PROGRAM 4
+#define WM_TRAY_TIP_MAX     96
+struct wm_tray_set {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t id;                    /* 0 .. WM_TRAY_PER_PROGRAM - 1          */
+    char icon[WM_ICON_MAX];         /* a picture in /res ("" = the app icon) */
+    char tooltip[WM_TRAY_TIP_MAX];  /* shown under the pointer               */
+};
+struct wm_tray_remove {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t id;
+};
+_Static_assert(sizeof(struct wm_tray_set) <= 256, "a tray icon is one port message");
+
 /* ------------------------------------------- desktop -> program -- */
 
 enum wm_event_kind {
@@ -129,6 +152,7 @@ enum wm_event_kind {
     WM_EV_RESIZE,           /* attach: the new buffer (shm, READ|WRITE)    */
     WM_EV_VISIBLE,          /* minimized or shown again                    */
     WM_EV_PRESENTED,        /* your WM_PRESENT is on the screen            */
+    WM_EV_TRAY,             /* one of your tray icons was clicked          */
 };
 
 struct wm_ev_welcome {
@@ -179,6 +203,14 @@ struct wm_ev_presented {
     struct wm_header header;
     uint32_t serial;
     uint32_t reserved;
+};
+
+/* WM_EV_TRAY: `button` is BUTTON_LEFT, BUTTON_RIGHT or BUTTON_MIDDLE (abi/input.h);
+ * a left click usually means "show your window". */
+struct wm_ev_tray {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t id;                    /* the program's tray id                 */
+    uint32_t button;
 };
 
 _Static_assert(sizeof(struct wm_create) <= PORT_MESSAGE_MAX, "message too big");
