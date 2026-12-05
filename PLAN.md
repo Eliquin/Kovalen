@@ -251,7 +251,11 @@ v0.2 is done.*
    Legion.
 
 **v0.3 - The platform** (tracks K and A)
-Pipes and a way to tell a program to stop (K2, K3); a sound mixer
+**First: the base for reusing existing code** (section 7): a C library
+(musl, with a layer that turns its Linux system calls into ours), then a
+C++ runtime (libc++), each with its own tests; the base libraries next
+(zlib, libpng, libjpeg-turbo, FreeType with HarfBuzz). Then:
+pipes and a way to tell a program to stop (K2, K3); a sound mixer
 service (K8); a window list in the window protocol (K9); one shared
 widget toolkit in the SDK, used by every system app; **app packages and
 installation**: user apps move to `/apps/<name>/` with a manifest (name,
@@ -266,8 +270,13 @@ power - battery, the lid, sleep (ACPI's AML interpreter); remembering the
 volume; HDMI audio.
 
 **v0.5 - The internet** (tracks K, S, A)
-TLS (so HTTPS), certificate checks, a real HTTP client library in the
-SDK, then the apps that need it.
+TLS (so HTTPS) and certificate checks with a ported library (mbedTLS or
+BearSSL, plus a certificate list and good random numbers), libcurl as
+the HTTP, IMAP and SMTP client, SQLite; then the apps that need them,
+each reusing existing code (section 7): video (pl_mpeg as a first
+proof, then FFmpeg with only the decoders we need), a web browser
+(NetSurf first; Ladybird once the C++ runtime is solid), a mail client
+(our window on libcurl, mbedTLS and SQLite).
 
 Later, each its own stage: memory loaded on demand and shared until
 written, a page cache (K5), finer scheduler locking (K4), disk
@@ -542,3 +551,38 @@ stops them:
 - The full test run twice, a live boot, the ISO to the owner, the
   real-hardware report.
 - This plan updated if the stage taught something.
+
+---
+
+## 7. Reusing existing code
+
+LearnOS writes its own **layers 0-2**: the kernel, the drivers, the
+window system and desktop, the security service. That is the operating
+system, and the part worth learning from. **Above that, reuse is the
+default.** Codecs, picture formats, compression, cryptography, text
+shaping, HTML and CSS, databases and mail protocols took others years
+and are better tested than a fresh rewrite would be. Our apps still own
+their windows and controls, so they look and behave like LearnOS; what
+they reuse is the work behind the window.
+
+Rules for every reused library:
+
+1. **Licence.** LearnOS is MIT ([LICENSE](LICENSE)). Prefer MIT, BSD,
+   ISC, zlib or Apache 2.0. LGPL only as a library that can be replaced
+   (and our changes to it published). No GPL code linked into what we
+   ship. Each library's licence goes into the README's credits.
+2. **Fetched, not copied in.** Sources are downloaded at build time at a
+   fixed version and checked by SHA-256, like the Wi-Fi firmware
+   (`tools/fetch_firmware.sh`); the repository keeps only our patches
+   and build files. Versions are updated when security fixes come out.
+3. **Sandboxed when it reads outside data.** A decoder, a web engine, a
+   mail parser runs in a helper process, the way Photos decodes
+   pictures: a bug in someone else's code costs that helper, not the
+   program and not the system (threats 1 and 2).
+4. **Tested here.** Each port gets tests in `make test`; anything that
+   parses outside data is also run under our host fuzzers.
+5. **Ported once, through the platform.** Libraries reach the kernel
+   only through the C library and our system calls, never around them.
+   What a port needs that the kernel lacks (pipes, files mapped into
+   memory, a BSD socket API, `posix_spawn`) becomes a kernel item or a
+   debt row first (section 6), not a private workaround.

@@ -1172,3 +1172,11 @@ The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
   [Inter](https://github.com/rsms/inter) (SIL Open Font License 1.1) and
   [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) (Apache License 2.0);
   see `fonts/`.
+
+## License
+
+LearnOS is released under the [MIT License](LICENSE). The parts listed
+under Credits keep their own licenses: the Limine bootloader (BSD), the
+fonts (public domain, SIL OFL 1.1, Apache 2.0). Intel's Wi-Fi firmware is
+not part of this repository: `tools/fetch_firmware.sh` downloads it, with
+Intel's own redistribution licence, when you build.
