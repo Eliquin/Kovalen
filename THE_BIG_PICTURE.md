@@ -15,7 +15,7 @@ Update this file whenever a feature lands. The details live in
 [PLAN.md](PLAN.md) (order, debt K-numbers) and [ROADMAP.md](ROADMAP.md)
 (what was built in each stage).
 
-<sub>Last updated: v0.3 Foundation, waves 1 and 2 and the kernel watchdog merged; verified boot (wave 3) is next.</sub>
+<sub>Last updated: v0.3 Foundation, waves 1 and 2 and the kernel watchdog merged; verified boot (wave 3) is next, then Foundation 2 (services out of the kernel, kernel gardening). Big apps such as the video player wait until both are done.</sub>
 
 ---
 
@@ -287,7 +287,7 @@ User management:
 - Group IDs (GID).
   <sub>🟡 Credentials carry a group; group management is minimal.</sub>
 - Authentication.
-  <sub>✅ PBKDF2-SHA-256 password hashes, throttled guessing.</sub>
+  <sub>✅ PBKDF2-SHA-256 password hashes, throttled guessing. The checks move from the kernel to an account service in Foundation 2.</sub>
 - Password management.
   <sub>✅ Forced change on first login; `reset-root-password` recovery option.</sub>
 - Login and logout.
@@ -336,9 +336,10 @@ Kernel hardening and platform security *(added)*:
 - Never run foreign (Windows, Linux) programs as they are.
   <sub>✅ A principle in PLAN.md: Linux programs only ever get rebuilt from source.</sub>
 
-> User accounts and login live in user space (`login`, the session
-> manager); the kernel enforces identities, permissions and private
-> homes.
+> Login and sessions live in user space (`login`, the session manager);
+> the kernel enforces identities, permissions and private homes. The
+> account store itself (`src/proc/accounts.c`) is still in the kernel;
+> Foundation 2 moves it to an account service.
 
 ## H. Networking
 
@@ -353,7 +354,7 @@ Kernel hardening and platform security *(added)*:
 5. ICMP.
    <sub>✅ `ping`.</sub>
 6. DHCP.
-   <sub>✅</sub>
+   <sub>✅ Works, but in the kernel; it moves to the network service in Foundation 2.</sub>
 7. UDP.
    <sub>✅</sub>
 8. TCP.
@@ -384,15 +385,15 @@ Eventually:
 
 | Service | Responsibility | Kovalen |
 |---|---|---|
-| Init / service manager | Starts and supervises services | 🟡 The kernel starts the session manager and `securityd`; no general service manager |
+| Init / service manager | Starts and supervises services | 🟡 The kernel starts the session manager and `securityd`; ⬜ init and a service manager are Foundation 2, item 1 |
 | Login manager | Authentication and sessions | ✅ `login`, the session manager |
 | Device manager | Device discovery and events | 🟡 The disk manager (`diskman`) for disks; nothing general |
-| Network manager | Configures connections | 🟡 In the kernel (DHCP) plus `wifi`; no separate service |
+| Network manager | Configures connections | 🟡 DHCP and the WPA handshake still run in the kernel; ⬜ a network service is Foundation 2, item 2 |
 | Time service | System time | 🟡 RTC and a precise clock; no network time (NTP) |
 | Logging service | Collects system logs | 🟡 Kernel log, serial log, security events; no log kept on disk across boots |
 | Watchdog service | Monitors health | 🟡 Kernel watchdog done (v0.3 item 7); no user-space supervisor yet |
 | Power manager | Sleep, shutdown, power policy | 🟡 Shutdown and restart; ⬜ sleep and policy |
-| Filesystem manager | Mounts and monitors file systems | ✅ The disk manager |
+| Filesystem manager | Mounts and monitors file systems | 🟡 The disk manager, still inside the kernel; ⬜ moves to a service in Foundation 2, item 4 |
 
 > A kernel watchdog and a user-space watchdog service are not the same
 > thing. Kovalen's v0.3 watchdog is the kernel kind: it detects and logs
@@ -401,7 +402,9 @@ Eventually:
 > comes with the service manager.
 
 - A proper init system / service manager.
-  <sub>⬜ Should come soon after the Foundation stage, before more services are added.</sub>
+  <sub>⬜ Foundation 2, right after the Foundation stage, before more services are added.</sub>
+- The kernel provides mechanisms; services provide policy.
+  <sub>✅ A rule in PLAN.md (layer rule 7). 🟡 Not yet true everywhere: DHCP, the WPA handshake, the account store and the disk manager move out in Foundation 2.</sub>
 
 ## J. Graphics, input and desktop environment
 
@@ -499,7 +502,7 @@ Desktop:
 - Crash dumps.
   <sub>🟡 Crash reports (registers, call stack with names, the thread) on screen and in the log; no full memory dump.</sub>
 - Persistent logging.
-  <sub>⬜ The log is lost at power-off unless saved.</sub>
+  <sub>⬜ The log is lost at power-off unless saved; a log kept on the stick is in Foundation 2.</sub>
 - System event logs.
   <sub>✅ Security events (`securityd`) and the watchdog's events (System Monitor, crash reports); not kept across reboots.</sub>
 - Hardware health reporting.
@@ -521,7 +524,7 @@ Desktop:
 - Filesystem checking.
   <sub>✅ `fsck` for FAT.</sub>
 - Kernel and service watchdogs.
-  <sub>🟡 ✅ Kernel watchdog (v0.3): throttling, corrected machine checks, soft lockups, hung threads, interrupt storms, SSD warnings; read-only, log only (debt K125-K129). ⬜ No hard-lockup (NMI) detection, no service watchdog.</sub>
+  <sub>🟡 Kernel watchdog ✅ (v0.3): throttling, corrected machine checks, soft lockups, hung threads, interrupt storms, SSD warnings; read-only, log only (debt K125-K129). ⬜ No hard-lockup (NMI) detection, no service watchdog.</sub>
 
 ## M. Testing and quality *(added)*
 

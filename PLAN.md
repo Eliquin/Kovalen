@@ -130,6 +130,17 @@ programs whose job is to crash.
      in a minute, then stop and say so).
    - Layers 3-4: the app dies, its windows and handles are cleaned up,
      nothing else notices.
+7. **The kernel provides mechanisms; services provide policy.** The
+   kernel gives what only it can: drivers, network interfaces and
+   sockets, address spaces, credentials and the checks that enforce
+   them, mounts. Decisions about *how* to use them - which address to
+   ask DHCP for, which Wi-Fi to join and the WPA handshake, who may log
+   in and the account files, which disk to mount - belong to services in
+   layer 2. A service that crashes is restarted; a kernel that crashes
+   takes everything with it, and every line in it is a line an attacker
+   can aim at. Today DHCP, the WPA handshake (`eapol.c`), the account
+   store (`accounts.c`) and the disk manager still live in the kernel;
+   v0.3 Foundation 2 moves them out. (Owner's decision, December 2026.)
 
 ### Where every program belongs today
 
@@ -306,8 +317,43 @@ with its own tests, merged after `make test` passes twice. **Exit
 check:** one stress program maps a 1 GB file, runs 8 threads in two
 programs that share a frame ring guarded by a futex across them, passes
 data through a pipe, plays two sounds at once and draws at the screen's
-rate, with no memory lost; it passes in QEMU and on the Legion. Then the
-musl layer (below) is built on top.
+rate, with no memory lost; it passes in QEMU and on the Legion. Then
+Foundation 2 (below), and only then the musl layer and the platform.
+
+**v0.3 Foundation 2 - services out of the kernel, and kernel gardening**
+(track K; owner's decision, December 2026: *the meat and potatoes first,
+done right from the start; the video player and other big apps wait
+until the kernel is hardened and fast*). After the Foundation:
+1. **Init and a service manager**: one program started by the kernel
+   starts every service from a description file (what, in which order,
+   as which user), watches them, restarts one that crashes with a limit
+   (the layer 2 rule, which the session manager carries today), keeps
+   each service's output in the log, and stops them in order at shutdown.
+   The kernel then starts exactly one program.
+2. **A network service**: DHCP and the Wi-Fi WPA handshake (EAPOL) move
+   to a user-space service. The kernel keeps the drivers, interfaces,
+   sockets, the firewall, a channel for handshake frames and installing
+   the keys the handshake produced; a malformed frame from the air then
+   crashes a service, not the kernel.
+3. **An account service**: the account store, password checks and their
+   throttling move to a service; the kernel keeps credentials, private
+   homes and permission checks, and only lets a process change identity
+   through that service.
+4. **The disk manager**: mount policy (which stick to mount where, the
+   "in use" bookkeeping the Files app shows) moves to a service; the
+   kernel keeps the mount mechanism and the file systems.
+5. **Kernel gardening**: a second full audit of `src/` after the v0.3
+   changes; the kernel debt that is cheap now and expensive later
+   (program images mapped instead of copied K90, CPU exceptions as
+   signals K95, CPU topology K108, idle waits marked as such K126, the
+   rare futex leak-check failure); a log kept across reboots on the
+   stick; and **measuring before optimising**: a sampling profiler (where
+   the processors spend their time), boot time, the cost of a system
+   call, a context switch and a page fault, each with a number to beat.
+6. **Exit check**: no DHCP, EAPOL or account-file code left in `src/`;
+   killing any service makes init restart it and the desktop keeps
+   working; boot to the desktop is no slower than before; the Foundation
+   stress program still passes; `make test` twice; checked on the Legion.
 
 **v0.3 - The platform** (tracks K and A)
 **First: the base for reusing existing code** (section 7): a C library
