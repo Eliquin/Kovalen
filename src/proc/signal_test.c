@@ -1,0 +1,336 @@
+/*
+ * signal_test.c - signals (proc/signal.h, debt K3) and pipes
+ * (proc/pipe.h, debt K2).
+ *
+ * Most checks run inside user/programs/signaltest.c and pipetest.c, the
+ * way a program uses them (registers and FPU kept across a handler, the
+ * mask, EINTR and restarting, SIGCHLD; pipe ends, atomic writes,
+ * HANDLE_WAIT, two programs piped together, threads printing). The tests
+ * here run them and check from the kernel side what a program can't see:
+ * the grace period of a polite stop, kernel memory, pipes left behind.
+ */
+#include "test/ktest.h"
+#include "proc/process.h"
+#include "proc/cred.h"
+#include "proc/signal.h"
+#include "proc/pipe.h"
+#include "proc/object.h"
+#include "sync/futex.h"
+#include "sched/thread.h"
+#include "mm/leakcheck.h"
+#include "net/inet.h"
+#include "drivers/timer.h"
+#include "lib/errno.h"
+#include "lib/kprintf.h"
+#include "lib/string.h"
+#include "security/security.h"
+
+static struct process *start(const char *const *argv, size_t argc)
+{
+    struct cred user = CRED_USER;
+    struct process *p;
+    if (process_spawn_as(argv[0], argv, argc, NULL, "/", 0, &user, &p) < 0)
+        return NULL;
+    return p;
+}
+
+/* Wait (at most `ms`) for p to finish; its exit code, or -99999 if it hung
+ * (then it is killed). Releases p. */
+static int finish(struct process *p, uint64_t ms)
+{
+    int code = -99999;
+    if (process_wait(p, &code, false, timer_deadline_ms(ms)) < 0) {
+        process_kill(p);
+        process_wait(p, &code, false, WAIT_FOREVER);
+        code = -99999;
+    }
+    process_release(p);
+    return code;
+}
+
+static int run(const char *const *argv, size_t argc)
+{
+    struct process *p = start(argv, argc);
+    return p != NULL ? finish(p, 120000) : -1;
+}
+
+/* Has `p` installed a handler for `sig` yet (it is ready to be tested)? */
+static bool wait_for_handler(struct process *p, int sig)
+{
+    uint64_t deadline = timer_deadline_ms(10000);
+    while (timer_ticks() < deadline) {
+        if (__atomic_load_n(&p->signals.actions[sig].handler, __ATOMIC_ACQUIRE) > SIGNAL_IGNORE)
+            return true;
+        thread_sleep_ms(5);
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------ signals -- */
+
+KTEST(signaltest_passes)
+{
+    const char *argv[] = { "signaltest" };
+    KCHECK_EQ(run(argv, 1), 0);
+    KCHECK_EQ(futex_waiters(), 0);
+}
+
+/* A program without a SIGTERM handler ends at once, as before signals. */
+KTEST(a_polite_stop_ends_a_program_without_a_handler_at_once)
+{
+    const char *argv[] = { "spin" };
+    struct process *p = start(argv, 1);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    thread_sleep_ms(50);
+    uint64_t begun = timer_uptime_ms();
+    KCHECK_EQ(process_end(NULL, p->pid), 0);
+    KCHECK_EQ(finish(p, 3000), EXIT_KILLED);
+    KCHECK(timer_uptime_ms() - begun < 2000);
+}
+
+/* One that handles SIGTERM may finish as it likes... */
+KTEST(a_polite_stop_lets_a_program_finish_by_itself)
+{
+    const char *argv[] = { "signaltest", "termclean" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    KCHECK(wait_for_handler(p, SIGTERM));
+    KCHECK_EQ(process_end(NULL, p->pid), 0);
+    KCHECK(signal_stop_pending(p));
+    process_get(p);                     /* look at it after finish() */
+    KCHECK_EQ(finish(p, 4000), 42);     /* well before the grace period */
+    KCHECK(!signal_stop_pending(p));    /* the kill was called off */
+    process_put(p);
+}
+
+/* ... but one that ignores it is killed when the grace period is over. */
+KTEST(a_polite_stop_kills_after_the_grace_period)
+{
+    const char *argv[] = { "signaltest", "termignore" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    KCHECK(wait_for_handler(p, SIGTERM));
+    uint64_t begun = timer_uptime_ms();
+    KCHECK_EQ(process_end(NULL, p->pid), 0);
+    /* Still there a second later: it was asked, not killed. */
+    int code = 0;
+    KCHECK_EQ(process_wait(p, &code, false, timer_deadline_ms(1000)), -ETIMEDOUT);
+    KCHECK(signal_stop_pending(p));
+    KCHECK_EQ(finish(p, SIGNAL_GRACE_MS + 5000), EXIT_KILLED);
+    uint64_t took = timer_uptime_ms() - begun;
+    if (took < SIGNAL_GRACE_MS - 100 || took > SIGNAL_GRACE_MS + 3000)
+        kprintf("  killed %lu ms after the polite stop\n", (unsigned long)took);
+    KCHECK(took >= SIGNAL_GRACE_MS - 100);
+    KCHECK(took <= SIGNAL_GRACE_MS + 3000);
+}
+
+/* The kernel's own signals: SIGTERM is caught, SIGKILL is not. */
+KTEST(the_kernel_sends_signals_and_sigkill_cannot_be_caught)
+{
+    const char *clean[] = { "signaltest", "termclean" };
+    struct process *p = start(clean, 2);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    KCHECK(wait_for_handler(p, SIGTERM));
+    KCHECK_EQ(signal_send_kernel(p, SIGTERM, 0), 0);
+    KCHECK_EQ(finish(p, 4000), 42);
+
+    p = start(clean, 2);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    KCHECK(wait_for_handler(p, SIGTERM));
+    KCHECK_EQ(signal_send_kernel(p, SIGKILL, 0), 0);
+    KCHECK_EQ(finish(p, 4000), EXIT_KILLED);
+}
+
+/* Ctrl+C reaches every program of the job, not just the first. */
+KTEST(a_signal_to_a_job_reaches_its_children)
+{
+    const char *argv[] = { "signaltest", "termclean" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    KCHECK(wait_for_handler(p, SIGTERM));
+    signal_send_tree(p, SIGTERM);
+    KCHECK_EQ(finish(p, 4000), 42);
+}
+
+KTEST(signals_give_back_all_kernel_memory)
+{
+    const char *argv[] = { "signaltest" };
+    const char *grace[] = { "signaltest", "termclean" };
+    struct mem_snapshot idle, before, after;
+    tcp_end_time_wait_for_tests();
+    mem_snapshot_now(&idle);
+    KCHECK_EQ(run(argv, 1), 0);         /* warm-up: caches grow once */
+    KCHECK(mem_settle(idle.threads, 10000, &before));
+    for (int round = 0; round < 2; round++) {
+        KCHECK_EQ(run(argv, 1), 0);
+        struct process *p = start(grace, 2);
+        KCHECK(p != NULL);
+        if (p != NULL) {
+            KCHECK(wait_for_handler(p, SIGTERM));
+            KCHECK_EQ(process_end(NULL, p->pid), 0);
+            KCHECK_EQ(finish(p, 4000), 42);
+        }
+    }
+    tcp_end_time_wait_for_tests();
+    KCHECK(mem_settle_like(&before, 10000, &after));
+    KCHECK_EQ(after.threads, before.threads);
+    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+    KCHECK_EQ(after.empty_kernel_tables, 0);
+}
+
+/* -------------------------------------------------------------- pipes -- */
+
+KTEST(a_pipe_moves_bytes_in_order_and_ends)
+{
+    struct kobject *r, *w;
+    KCHECK_EQ(pipe_count(), 0);
+    KCHECK_EQ(pipe_create(0, &r, &w), 0);
+    KCHECK_EQ(pipe_count(), 1);
+    KCHECK(pipe_is_end(r) && pipe_is_end(w));
+    KCHECK(!pipe_is_write_end(r) && pipe_is_write_end(w));
+    KCHECK_EQ(pipe_write(w, "abcdef", 6, false), 6);
+    char buffer[8] = { 0 };
+    KCHECK_EQ(pipe_read(r, buffer, 4, false, WAIT_FOREVER), 4);
+    KCHECK(memcmp(buffer, "abcd", 4) == 0);
+    /* The wrong end. */
+    KCHECK_EQ(pipe_read(w, buffer, 1, false, WAIT_FOREVER), -EBADF);
+    KCHECK_EQ(pipe_write(r, "x", 1, false), -EBADF);
+    /* Nothing more coming: a timed read ends with -ETIMEDOUT... */
+    KCHECK_EQ(pipe_read(r, buffer, 8, false, WAIT_FOREVER), 2);
+    KCHECK_EQ(pipe_read(r, buffer, 8, false, timer_deadline_ms(30)), -ETIMEDOUT);
+    /* ... and once the write end is gone, with the end of the stream. */
+    kobject_put(w);
+    KCHECK_EQ(pipe_read(r, buffer, 8, false, WAIT_FOREVER), 0);
+    kobject_put(r);
+    KCHECK_EQ(pipe_count(), 0);
+}
+
+KTEST(a_pipe_without_a_reader_refuses_writes)
+{
+    struct kobject *r, *w;
+    KCHECK_EQ(pipe_create(PIPE_NONBLOCK, &r, &w), 0);
+    /* Non-blocking: fills up, then -EAGAIN; small writes go in whole. */
+    static char block[PIPE_ATOMIC_MAX];
+    long total = 0, n;
+    while ((n = pipe_write(w, block, sizeof block, false)) > 0) {
+        KCHECK_EQ(n, (long)sizeof block);
+        total += n;
+    }
+    KCHECK_EQ(n, -EAGAIN);
+    KCHECK_EQ(total, PIPE_BUFFER_SIZE);
+    KCHECK_EQ(pipe_read(r, block, 1, false, WAIT_FOREVER), 1);
+    KCHECK_EQ(pipe_write(w, block, 2, false), -EAGAIN);   /* 2 don't fit: none go */
+    KCHECK_EQ(pipe_write(w, block, 1, false), 1);
+    kobject_put(r);
+    KCHECK_EQ(pipe_write(w, block, 1, false), -EPIPE);    /* (no SIGPIPE: not a program) */
+    kobject_put(w);
+    KCHECK_EQ(pipe_create(99, &r, &w), -EINVAL);
+    KCHECK_EQ(pipe_count(), 0);
+}
+
+KTEST(pipetest_passes)
+{
+    const char *argv[] = { "pipetest" };
+    KCHECK_EQ(run(argv, 1), 0);
+    KCHECK_EQ(pipe_count(), 0);
+    KCHECK_EQ(futex_waiters(), 0);
+}
+
+KTEST(pipes_give_back_all_kernel_memory)
+{
+    const char *argv[] = { "pipetest" };
+    struct mem_snapshot idle, before, after;
+    tcp_end_time_wait_for_tests();
+    mem_snapshot_now(&idle);
+    KCHECK_EQ(run(argv, 1), 0);         /* warm-up */
+    KCHECK(mem_settle(idle.threads, 10000, &before));
+    KCHECK_EQ(run(argv, 1), 0);
+    tcp_end_time_wait_for_tests();
+    KCHECK(mem_settle_like(&before, 10000, &after));
+    KCHECK_EQ(after.threads, before.threads);
+    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+    KCHECK_EQ(after.empty_kernel_tables, 0);
+    KCHECK_EQ(pipe_count(), 0);
+}
+
+/* ------------------------------------------------- who may signal whom -- */
+
+/* `syscalltest signal PID SIG` as `cred`: the error number it got (0 = sent). */
+static int signal_from(struct cred cred, int64_t pid, int sig, bool foreground)
+{
+    char pid_text[24], sig_text[8];
+    ksnprintf(pid_text, sizeof pid_text, "%ld", (long)pid);
+    ksnprintf(sig_text, sizeof sig_text, "%d", sig);
+    const char *argv[] = { "syscalltest", "signal", pid_text, sig_text };
+    struct process *p;
+    int err = process_spawn_as(argv[0], argv, 4, NULL, "/", foreground ? SPAWN_FOREGROUND : 0,
+                               &cred, &p);
+    if (err < 0)
+        return err;
+    int code = finish(p, 30000);
+    if (foreground)
+        process_set_foreground(0);      /* the tests own the console again */
+    return code;
+}
+
+KTEST(only_the_same_user_or_root_may_signal_a_program)
+{
+    const char *argv[] = { "spin", "sleep" };
+    struct process *target = start(argv, 2);        /* an ordinary user's */
+    KCHECK(target != NULL);
+    if (target == NULL)
+        return;
+    int64_t pid = process_pid(target);
+    struct cred other = { UID_USER + 1, GID_USERS };
+    /* Another user: not even "may I" (signal 0). */
+    KCHECK_EQ(signal_from(other, pid, 0, true), EPERM);
+    KCHECK_EQ(signal_from(other, pid, SIGUSR1, true), EPERM);
+    /* The same user, from the background, not its parent: only asking. */
+    KCHECK_EQ(signal_from(CRED_USER, pid, 0, false), 0);
+    KCHECK_EQ(signal_from(CRED_USER, pid, SIGUSR1, false), EPERM);
+    /* Root may ask too; nobody may send nonsense. */
+    KCHECK_EQ(signal_from(CRED_ROOT, pid, 0, false), 0);
+    KCHECK_EQ(signal_from(CRED_USER, pid, 65, true), EINVAL);
+    int code = 0;
+    KCHECK_EQ(process_wait(target, &code, false, timer_ticks()), -ETIMEDOUT);   /* untouched */
+    /* The same user from the foreground: sent (no handler: it ends). */
+    KCHECK_EQ(signal_from(CRED_USER, pid, SIGUSR1, true), 0);
+    KCHECK_EQ(finish(target, 5000), EXIT_SIGNALED(SIGUSR1));
+}
+
+KTEST(nobody_may_signal_the_protected_security_service)
+{
+    struct cred root = CRED_ROOT;
+    struct process *service;
+    const char *argv[] = { SECURITY_SERVICE_PROGRAM };
+    int err = process_spawn_as(SECURITY_SERVICE_PROGRAM, argv, 1, NULL, "/", SPAWN_PROTECTED,
+                               &root, &service);
+    KCHECK_EQ(err, 0);                  /* (-EBUSY: one runs already) */
+    if (err < 0)
+        return;
+    int64_t pid = process_pid(service);
+    /* Not root, not from the foreground, not even asking. */
+    KCHECK_EQ(signal_from(CRED_ROOT, pid, SIGTERM, true), EPERM);
+    KCHECK_EQ(signal_from(CRED_ROOT, pid, SIGKILL, true), EPERM);
+    KCHECK_EQ(signal_from(CRED_ROOT, pid, 0, true), EPERM);
+    int code = 0;
+    KCHECK_EQ(process_wait(service, &code, false, timer_ticks()), -ETIMEDOUT);  /* untouched */
+    /* The kernel may (shutdown does). */
+    process_kill(service);
+    KCHECK_EQ(process_wait(service, &code, false, timer_deadline_ms(5000)), 0);
+    process_release(service);
+}

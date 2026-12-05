@@ -15,7 +15,7 @@
 #define EPERM     1     /* not allowed                                      */
 #define ENOENT    2     /* no such file or entry                            */
 #define ESRCH     3     /* no such process                                  */
-#define EINTR     4     /* interrupted (the process is being killed)        */
+#define EINTR     4     /* interrupted (a signal, or the process is ending) */
 #define EIO       5     /* input/output error (e.g. the disk failed)        */
 #define E2BIG     7     /* argument list too long                           */
 #define ENOEXEC   8     /* not a valid program file                         */
@@ -32,6 +32,7 @@
 #define EISDIR   21     /* is a directory                                   */
 #define ENODEV   19     /* no such device                                   */
 #define EINVAL   22     /* invalid argument                                 */
+#define ENFILE   23     /* too many of that object in the whole system       */
 #define EMFILE   24     /* too many open handles                            */
 #define EFBIG    27     /* file too large                                   */
 #define ENOSPC   28     /* no space left (e.g. disk full)                   */

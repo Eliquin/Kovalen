@@ -93,6 +93,7 @@
 #include "session/homes.h"
 #include "proc/accounts.h"
 #include "fs/diskman.h"
+#include "proc/signal.h"
 #include "test/ktest.h"
 #include "arch/x86_64/percpu.h"
 #include "arch/x86_64/smp.h"
@@ -615,6 +616,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     /* Files: /, /bin and /tmp, then the FAT32 volumes on the disks. */
     STEP(88, "Setting up the file system");
     accounts_init();                    /* root, until the disk has more */
+    signal_init();                      /* polite stops that turn into kills */
     vfs_init();
     /* From now on the disk flusher also syncs the filesystems (FAT keeps
      * state of its own in memory; see block_set_sync_hook). */

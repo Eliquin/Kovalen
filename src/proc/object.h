@@ -31,6 +31,7 @@ enum kobject_type {
     KOBJECT_TERMINAL = 6,   /* a terminal window's shell (proc/terminal.h) */
     KOBJECT_SOCKET = 7,     /* a TCP or UDP socket (net/inet.h)        */
     KOBJECT_THREAD = 8,     /* a thread of the program (proc/syscall_thread.c) */
+    KOBJECT_PIPE = 9,       /* one end of a pipe (proc/pipe.h)          */
     KOBJECT_ANY  = 0,       /* handle_get only: "whatever type it is" */
 };
 
@@ -86,6 +87,11 @@ void handle_table_init(struct handle_table *table);
 /* Put `object` in a free slot (taking a new reference). Returns the
  * handle, or -EMFILE if the table is full. */
 int  handle_install(struct handle_table *table, struct kobject *object, uint32_t rights);
+
+/* The same at exactly handle `h` (a program's standard handles 0-2,
+ * abi/pipe.h). Returns h, -EBADF (no such slot) or -EBUSY (taken). */
+int  handle_install_at(struct handle_table *table, int h, struct kobject *object,
+                       uint32_t rights);
 
 /*
  * Look up handle `h`: it must be of `type` (or anything, for KOBJECT_ANY)

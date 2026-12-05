@@ -713,15 +713,21 @@ static void add_to_sleep_list(struct thread *t, uint64_t deadline)
  * when woken, timed out or interrupted (or at once, if there's no need to
  * wait at all).
  */
+/* block_locked's `interruptible`: what may end the wait early. */
+#define WAIT_UNINTERRUPTIBLE  0
+#define WAIT_KILLABLE         1         /* a stop request                    */
+#define WAIT_SIGNALS          2         /* a stop request or a signal        */
+
 static int block_locked(struct wait_queue *queue, struct spinlock *lock, uint64_t deadline,
-                        bool interruptible)
+                        uint8_t interruptible)
 {
     assert_sched_locked();
     struct thread *self = this_cpu_current();
     KASSERT(self != this_cpu()->idle);  /* the idle thread must never block */
 
     int early = 0;
-    if (interruptible && self->stop_requested)
+    if ((interruptible != WAIT_UNINTERRUPTIBLE && self->stop_requested) ||
+        (interruptible == WAIT_SIGNALS && self->signal_pending))
         early = -EINTR;                 /* asked to stop: don't start waiting */
     else if (deadline != WAIT_FOREVER && deadline <= timer_ticks())
         early = -ETIMEDOUT;             /* already too late: don't sleep */
@@ -749,12 +755,12 @@ static int block_locked(struct wait_queue *queue, struct spinlock *lock, uint64_
     if (lock != NULL)
         spin_unlock(lock);
     schedule_locked();
-    self->interruptible = false;
+    self->interruptible = WAIT_UNINTERRUPTIBLE;
     return self->wait_result;
 }
 
 static int block_current(struct wait_queue *queue, struct spinlock *lock, uint64_t deadline,
-                         bool interruptible)
+                         uint8_t interruptible)
 {
     assert_irqs_off();
     if (!running)
@@ -777,13 +783,19 @@ static int block_current(struct wait_queue *queue, struct spinlock *lock, uint64
 
 int wait_queue_wait(struct wait_queue *queue, struct spinlock *lock, uint64_t deadline)
 {
-    return block_current(queue, lock, deadline, false);
+    return block_current(queue, lock, deadline, WAIT_UNINTERRUPTIBLE);
 }
 
 int wait_queue_wait_interruptible(struct wait_queue *queue, struct spinlock *lock,
                                   uint64_t deadline)
 {
-    return block_current(queue, lock, deadline, true);
+    return block_current(queue, lock, deadline, WAIT_SIGNALS);
+}
+
+int wait_queue_wait_killable(struct wait_queue *queue, struct spinlock *lock,
+                             uint64_t deadline)
+{
+    return block_current(queue, lock, deadline, WAIT_KILLABLE);
 }
 
 static struct thread *wake_one_locked(struct wait_queue *queue)
@@ -1070,7 +1082,23 @@ void thread_interrupt(struct thread *t)
      * that is just about to wait either sees the request, or is already
      * queued and gets woken here. */
     t->stop_requested = true;
-    if (t->state == THREAD_BLOCKED && t->interruptible)
+    if (t->state == THREAD_BLOCKED && t->interruptible != WAIT_UNINTERRUPTIBLE)
+        make_ready(t, -EINTR);
+    else
+        kick_locked(t);
+    raw_spin_unlock(&sched_lock);
+    irq_restore(flags);
+}
+
+void thread_signal(struct thread *t)
+{
+    uint64_t flags = irq_save();
+    raw_spin_lock(&sched_lock);
+    check_thread(t);
+    /* As thread_interrupt, for a signal: only waits that accept signals
+     * end (block_locked checks the flag under this lock). */
+    t->signal_pending = true;
+    if (t->state == THREAD_BLOCKED && t->interruptible == WAIT_SIGNALS)
         make_ready(t, -EINTR);
     else
         kick_locked(t);

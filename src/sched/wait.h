@@ -76,13 +76,23 @@ int wait_queue_wait(struct wait_queue *queue, struct spinlock *lock, uint64_t de
 
 /*
  * The same, but the wait also ends - with -EINTR - when the thread is
- * asked to stop (thread_interrupt, used to kill processes). Use it for
+ * asked to stop (thread_interrupt, used to kill processes) or a signal
+ * arrives for it (thread_signal; the system call then returns -EINTR and
+ * the program's handler runs, proc/signal.h). Use it for
  * waits that can last indefinitely on behalf of a user program: waiting
  * for a message, for a key, for a child process. Short internal waits
  * (a mutex) use the normal one.
  */
 int wait_queue_wait_interruptible(struct wait_queue *queue, struct spinlock *lock,
                                   uint64_t deadline);
+
+/*
+ * The same, but only a stop request ends it early, not a signal
+ * (proc/signal.h): for waits a signal must not cut short, such as a
+ * suspended program waiting to be resumed.
+ */
+int wait_queue_wait_killable(struct wait_queue *queue, struct spinlock *lock,
+                             uint64_t deadline);
 
 /* Wake the thread that has waited longest. Returns it, or NULL if the
  * queue was empty. Interrupts must be off. */

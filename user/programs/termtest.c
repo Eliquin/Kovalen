@@ -10,7 +10,8 @@
  *   - a running program's name becomes the title (ESC ] 0)
  *   - a program started from it prints into it, and reads what is typed
  *     there (it is the terminal's foreground)
- *   - Ctrl+C (a key event) stops the program
+ *   - Ctrl+C (a key event) stops the program; one that handles SIGINT
+ *     gets the signal instead, each time
  *   - a window whose program is in the background (termtest is: the
  *     kernel tests start it so) can't switch the machine off, restart it
  *     or end other programs through its shell - only its own jobs
@@ -144,6 +145,20 @@ int main(int argc, char **argv)
         fail("Ctrl+C was not noticed");
     if (!expect(h, "kovalen"))
         fail("the prompt after Ctrl+C");
+
+    /* Ctrl+C is SIGINT (K3): a program that handles it gets it each time
+     * and decides for itself - this one goes on until the second. */
+    type(h, "run signaltest ctrlc\n");
+    if (!expect(h, "signaltest: press Ctrl+C"))
+        fail("signaltest ctrlc did not start");
+    press_ctrl_c(h);
+    if (!expect(h, "signaltest: caught SIGINT 1"))
+        fail("the first Ctrl+C did not reach the handler");
+    press_ctrl_c(h);
+    if (!expect(h, "signaltest: caught SIGINT 2, done"))
+        fail("the second Ctrl+C did not reach the handler");
+    if (!expect(h, "kovalen"))
+        fail("the prompt after a program that handled Ctrl+C");
 
     /* From the background, the shell refuses what SYS_POWER and ending
      * another program would refuse (threat 3). Should the check ever

@@ -47,6 +47,7 @@
 #include "lib/list.h"
 #include "sched/wait.h"
 #include "proc/cred.h"
+#include "proc/signal_state.h"
 
 #define THREAD_NAME_MAX     32
 #define THREAD_STACK_PAGES  4       /* 16 KiB, plus a guard page below   */
@@ -132,8 +133,16 @@ struct thread {
      * thread; its creator's for a kernel thread (root at boot). */
     struct cred        cred;
     void              *fpu_state;       /* its saved FPU/SSE registers       */
-    bool               interruptible;   /* in an interruptible wait?         */
+    /* In which kind of wait: 0 = not interruptible, 1 = only a stop request
+     * ends it (wait_queue_wait_killable), 2 = a stop request or a signal
+     * (wait_queue_wait_interruptible). */
+    uint8_t            interruptible;
     volatile bool      stop_requested;  /* thread_interrupt() was called     */
+    /* A signal this thread does not block is pending (proc/signal.c, which
+     * writes it under its process's signal lock; thread_signal() sets it
+     * and ends a wait of kind 2 with -EINTR). */
+    volatile bool      signal_pending;
+    struct thread_signals signals;      /* masks and pending signals          */
     /* A kernel thread's terminal (proc/terminal.h): where its console
      * output goes and its input comes from; NULL = the real console. A
      * program's threads use their process's instead. The thread holds a
@@ -212,6 +221,14 @@ bool thread_finished(struct thread *t);
  * on the request (user threads: before returning to the program).
  */
 void thread_interrupt(struct thread *t);
+
+/*
+ * A signal is pending for `t` (proc/signal.c, holding its process's
+ * signal lock): sets signal_pending and, if `t` is in a wait that signals
+ * may end (wait_queue_wait_interruptible), ends it with -EINTR; if it runs
+ * on another CPU, that CPU is interrupted so the signal is delivered soon.
+ */
+void thread_signal(struct thread *t);
 
 /* Wait until `t` has finished; return its exit code; release the handle. */
 int  thread_join(struct thread *t);

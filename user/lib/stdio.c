@@ -10,10 +10,130 @@
  * The formatting itself (%d, %s, %x, ...) is the kernel's own code
  * (src/lib/format.c), compiled again for user mode: one implementation,
  * tested once.
+ *
+ * THREADS (debt K43)
+ * A printf longer than the buffer takes several calls, and two threads
+ * printing at once could interleave them. So output takes the OUTPUT
+ * LOCK for a whole printf (and the keyboard buffer has an INPUT LOCK).
+ * The lock is a 32-bit futex word holding its owner's token (a small
+ * number each thread gets on first use) - taking a free one is one
+ * atomic compare-and-swap, no system call; only contention sleeps in the
+ * kernel (SYS_FUTEX). It is RECURSIVE per thread, counted in a
+ * thread-local depth that goes up BEFORE the lock is taken (why: below).
+ * A program that builds one line from several calls holds it around
+ * them with stdio_lock / stdio_unlock (kovalen.h), like C's flockfile.
+ *
+ * SIGNAL HANDLERS (abi/signal.h) may call printf, puts and putchar - they
+ * are async-signal-safe in the sense that they never deadlock: a handler
+ * that interrupts its thread inside printf finds the depth already above
+ * zero and goes on without waiting (it may land in the middle of the line
+ * the interrupted printf was writing, or, if the thread had not got the
+ * lock yet, between another thread's pieces). Nothing in stdio keeps
+ * shared state that a handler could damage (each printf formats into its
+ * own buffer on the stack). getchar and readline are NOT safe in a
+ * handler (they share the keyboard buffer); neither are malloc and the
+ * mutexes.
  */
 #include "kovalen.h"
 #include "lib/line_edit.h"
 #include "lib/format.h"
+
+/* ------------------------------------------------------------- locks -- */
+
+struct recursive_lock {
+    volatile uint32_t state;    /* 0 free; else owner token | LOCK_WAITERS */
+};
+#define LOCK_WAITERS  0x80000000u
+
+static struct recursive_lock output_lock, input_lock;
+static uint32_t next_token;                 /* tokens handed out so far */
+static __thread uint32_t my_token;
+static __thread uint32_t output_depth, input_depth;
+
+/* This thread's token: 1, 2, 3, ... (wraps after 2^31 threads, by when
+ * the first ones are long gone). */
+static uint32_t token(void)
+{
+    if (my_token == 0) {
+        uint32_t t = __atomic_add_fetch(&next_token, 1, __ATOMIC_RELAXED) & ~LOCK_WAITERS;
+        my_token = t != 0 ? t : 1;
+    }
+    return my_token;
+}
+
+static void lock_take(struct recursive_lock *l)
+{
+    uint32_t me = token();
+    uint32_t c = 0;
+    if (__atomic_compare_exchange_n(&l->state, &c, me, false, __ATOMIC_ACQUIRE,
+                                    __ATOMIC_RELAXED))
+        return;                             /* it was free: ours */
+    /* Taken. Say "someone waits", sleep while it stays taken, and take it
+     * marked as waited-for (others may still sleep: the unlock wakes one). */
+    for (;;) {
+        if (c == 0) {
+            if (__atomic_compare_exchange_n(&l->state, &c, me | LOCK_WAITERS, false,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                return;
+            continue;                       /* c is the new value */
+        }
+        if (!(c & LOCK_WAITERS) &&
+            !__atomic_compare_exchange_n(&l->state, &c, c | LOCK_WAITERS, false,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            continue;                       /* changed meanwhile: look again */
+        futex_wait(&l->state, c | LOCK_WAITERS, TIMEOUT_FOREVER);
+        c = 0;
+        if (__atomic_compare_exchange_n(&l->state, &c, me | LOCK_WAITERS, false,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return;
+    }
+}
+
+static void lock_give(struct recursive_lock *l)
+{
+    if (__atomic_exchange_n(&l->state, 0, __ATOMIC_RELEASE) & LOCK_WAITERS)
+        futex_wake(&l->state, 1);
+}
+
+/* Before main's thread-local storage exists (tls_init failing and
+ * printing why) there are no other threads: no lock needed. */
+extern bool tls_ready;
+
+static void output_begin(void)
+{
+    if (tls_ready && output_depth++ == 0)
+        lock_take(&output_lock);
+}
+
+static void output_end(void)
+{
+    if (tls_ready && --output_depth == 0)
+        lock_give(&output_lock);
+}
+
+static void keyboard_begin(void)
+{
+    if (tls_ready && input_depth++ == 0)
+        lock_take(&input_lock);
+}
+
+static void keyboard_end(void)
+{
+    if (tls_ready && --input_depth == 0)
+        lock_give(&input_lock);
+}
+
+void stdio_lock(void)
+{
+    output_begin();
+}
+
+void stdio_unlock(void)
+{
+    output_end();
+}
+
+/* ------------------------------------------------------------ output -- */
 
 /* Collects output; flushes to the console when full or at the end. */
 struct output_buffer {
@@ -46,8 +166,10 @@ static void emit(char c, void *context)
 int vprintf(const char *format, va_list args)
 {
     struct output_buffer out = { .used = 0, .total = 0 };
+    output_begin();                     /* the whole text in one piece */
     kvformat(emit, &out, format, args);
     flush(&out);
+    output_end();
     return (int)out.total;
 }
 
@@ -77,7 +199,10 @@ size_t snprintf(char *buffer, size_t size, const char *format, ...)
 int putchar(int c)
 {
     char ch = (char)c;
-    return console_write(&ch, 1) == 1 ? (unsigned char)ch : -EIO;
+    output_begin();
+    long written = console_write(&ch, 1);
+    output_end();
+    return written == 1 ? (unsigned char)ch : -EIO;
 }
 
 int puts(const char *text)
@@ -94,18 +219,28 @@ static size_t input_start, input_end;
 
 int getchar(void)
 {
+    keyboard_begin();
+    int c;
     if (input_start == input_end) {
         long n = console_read(input, sizeof input);
-        if (n <= 0)                 /* 0 would leave start > end: stop here */
-            return n < 0 ? (int)n : -EIO;
+        if (n <= 0) {
+            /* 0 would leave start > end: stop here. It means the end of
+             * a redirected input (abi/pipe.h): like Ctrl+D, -EPIPE. */
+            keyboard_end();
+            return n < 0 ? (int)n : -EPIPE;
+        }
         input_start = 0;
         input_end = (size_t)n;
     }
-    return (unsigned char)input[input_start++];
+    c = (unsigned char)input[input_start++];
+    keyboard_end();
+    return c;
 }
 
 /* The program's history of entered lines (Up/Down bring them back). */
 static struct line_history history;
+
+static long readline_locked(char *buffer, size_t capacity);
 
 static void echo(const char *text, size_t length, void *context)
 {
@@ -117,6 +252,14 @@ long readline(char *buffer, size_t capacity)
 {
     if (capacity == 0)
         return -EINVAL;
+    keyboard_begin();                   /* the history and the line are ours */
+    long result = readline_locked(buffer, capacity);
+    keyboard_end();
+    return result;
+}
+
+static long readline_locked(char *buffer, size_t capacity)
+{
     static const struct line_edit_io io = { .write = echo, .context = NULL };
     struct line_editor editor;
     line_edit_start(&editor, buffer, capacity, &history, &io);

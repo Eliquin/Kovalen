@@ -46,6 +46,8 @@ void describe_exit_code(int code, char *buffer, size_t size)
         snprintf(buffer, size, "killed");
     else if (EXIT_IS_CRASH(code))
         snprintf(buffer, size, "crashed: %s", exception_name_of(EXIT_CRASH_VECTOR(code)));
+    else if (EXIT_IS_SIGNAL(code))
+        snprintf(buffer, size, "ended by signal %d", EXIT_SIGNAL_NUMBER(code));
     else if (code == ABORT_EXIT_CODE)
         snprintf(buffer, size, "aborted (exit code %d)", code);
     else

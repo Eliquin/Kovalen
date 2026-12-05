@@ -29,7 +29,15 @@
  * its stack and FS base stay random, to test the kernel's checks. Futex
  * waits and joins get a zero timeout. SYS_SCHED suspends, resumes and
  * changes the priority only of this program (others' would be disturbed;
- * suspending itself is refused).
+ * suspending itself is refused). THREAD_SET_TLS may get a random
+ * address, but the fuzzer's own one is put back right after (printf
+ * uses thread-local storage). Pipes are made non-blocking only, so no
+ * read or write on one can wait; PIPE_SPAWN is left out (as spawn).
+ * Signals: SIGPIPE is ignored for the whole run (a write to a pipe
+ * whose reader is gone sends it), SIGNAL_ACTION never touches SIGPIPE
+ * or SIGCHLD, SIGNAL_SEND / SEND_THREAD send only signal 0 or go to an
+ * id that does not exist, and SIGNAL_SUSPEND (waits) and SIGNAL_RETURN
+ * (no handler is running) are left out.
  *
  * Run it as an ordinary user: then it can damage nothing but its own
  * files in /tmp (fz*), which it deletes at the end. Exit code 0 = it got
@@ -171,6 +179,9 @@ int main(int argc, char **argv)
         seed = 1;
     state = seed;
     printf("fuzz: seed %lu, %lu calls\n", (unsigned long)seed, (unsigned long)calls);
+    uint64_t my_tls;
+    __asm__ volatile ("mov %%fs:0, %0" : "=r"(my_tls));
+    signal_ignore(SIGPIPE);
     file_delete("/tmp/fz");
 
     for (uint64_t i = 0; i < calls; i++) {
@@ -224,6 +235,28 @@ int main(int argc, char **argv)
             if (a[0] == SECURITY_SERVICE_WAIT)
                 a[2] = 0;
             break;
+        case SYS_PIPE:
+            if (below(2) == 0)
+                a[0] = below(5);                    /* mostly real operations */
+            if (a[0] == PIPE_SPAWN)
+                a[0] = PIPE_AVAILABLE;
+            if (a[0] == PIPE_CREATE || a[0] == PIPE_SET_FLAGS)
+                a[2] |= PIPE_NONBLOCK;              /* never waits */
+            break;
+        case SYS_SIGNAL:
+            if (below(2) == 0)
+                a[0] = below(7);
+            if (a[0] == SIGNAL_SUSPEND || a[0] == SIGNAL_RETURN)
+                a[0] = SIGNAL_PENDING;
+            if (a[0] == SIGNAL_ACTION && (a[1] == SIGPIPE || a[1] == SIGCHLD))
+                a[1] = SIGUSR1;
+            if (a[0] == SIGNAL_SEND || a[0] == SIGNAL_SEND_THREAD) {
+                if (below(2) == 0)
+                    a[2] = 0;                       /* "may I": sends nothing */
+                else
+                    a[1] = (1ull << 40) + below(1000);  /* nobody has this id */
+            }
+            break;
         case SYS_THREAD: case SYS_FUTEX: case SYS_SCHED:
             if (below(2) == 0)
                 a[0] = below(8);                    /* mostly real operations */
@@ -236,6 +269,9 @@ int main(int argc, char **argv)
          * them and every later call that needs a handle just fails. */
         if (n == SYS_THREAD && a[0] == THREAD_CREATE && result >= 0)
             syscall2(SYS_THREAD, THREAD_DETACH, result);
+        /* Our own thread-local storage back (printf uses it). */
+        if (n == SYS_THREAD && a[0] == THREAD_SET_TLS)
+            syscall2(SYS_THREAD, THREAD_SET_TLS, my_tls);
     }
 
     /* Tidy up what it may have made (as itself: only its own). */
