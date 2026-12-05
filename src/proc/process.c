@@ -675,6 +675,21 @@ bool process_describe_current(char *out, size_t size)
 /* How many of a crashed program's callers its report lists. */
 #define USER_TRACE_FRAMES 8
 
+/* The last crash's place and callers, for the tests. */
+static struct spinlock last_crash_lock = SPINLOCK_INIT("last crash");
+static int64_t last_crash_pid;
+static char    last_crash_trace[PROCESS_CRASH_TRACE_MAX];
+
+bool process_last_crash(int64_t pid, char *trace, size_t size)
+{
+    uint64_t flags = spin_lock_irqsave(&last_crash_lock);
+    bool found = pid == last_crash_pid && size > 0;
+    if (found)
+        ksnprintf(trace, size, "%s", last_crash_trace);
+    spin_unlock_irqrestore(&last_crash_lock, flags);
+    return found;
+}
+
 /* "main+0x1a" for an address in the program, from its file's symbol
  * table (the boot module it was loaded from; lib/elf_symbols.h). */
 static void user_symbol(const struct process *p, uint64_t address, char *out, size_t size)
@@ -685,6 +700,91 @@ static void user_symbol(const struct process *p, uint64_t address, char *out, si
         elf_symbol_format(image, image_size, address, out, size);
     else
         ksnprintf(out, size, "?");
+}
+
+/*
+ * The caller of a function that has no frame of its own (K44).
+ *
+ * The frame-pointer chain only has the functions that ran "push rbp;
+ * mov rbp, rsp". The compiler leaves that out of LEAF functions (ones
+ * that call nothing - and GCC does so even with -fno-omit-frame-pointer),
+ * and with shrink-wrapping it runs it only on the paths that make a
+ * call. A crash is often in exactly such a function: then rbp still
+ * describes its CALLER's frame, and the walk below would start with the
+ * caller's caller - a thread crashing in the function given to
+ * thread_create() listed nobody at all, since its caller is the start
+ * function, whose frame ends the chain.
+ *
+ * In such a function nothing has been pushed (it has no frame to need),
+ * so the word at rsp is its return address. It is believed only if it
+ * really looks like one: an address inside the program, right after a
+ * call instruction - a direct call to this very function, or an
+ * indirect one (through a register or memory: function pointers). And
+ * not when the function's first bytes are the frame set-up and it is
+ * past them: then the chain already has it.
+ */
+static bool frameless_return_address(const struct process *p, const struct interrupt_frame *frame,
+                                     uint64_t *out)
+{
+    const void *image;
+    size_t image_size;
+    struct elf_symbol here, there;     /* the crashed function, the caller */
+    if (!program_find(p->name, &image, &image_size) ||
+        !elf_symbol_lookup(image, image_size, frame->rip, &here))
+        return false;
+    uint8_t prologue[4];
+    static const uint8_t frame_setup[4] = { 0x55, 0x48, 0x89, 0xe5 };  /* push rbp; mov rbp, rsp */
+    if (here.offset >= 1 && copy_from_user(prologue, (const void *)here.start, 4) == 0 &&
+        memcmp(prologue, frame_setup, 4) == 0)
+        return false;
+
+    uint64_t ret;
+    if ((frame->rsp & 7) != 0 || frame->rsp >= USER_SPACE_END - 8 ||
+        copy_from_user(&ret, (const void *)frame->rsp, sizeof ret) != 0 ||
+        ret < 8 || ret >= USER_SPACE_END || !elf_symbol_lookup(image, image_size, ret, &there))
+        return false;
+    uint8_t before[7];                  /* the bytes just before it */
+    if (copy_from_user(before, (const void *)(ret - 7), sizeof before) != 0)
+        return false;
+    /* call rel32: E8 and the distance from `ret` to the callee. */
+    if (before[2] == 0xE8) {
+        int32_t distance;
+        memcpy(&distance, &before[3], sizeof distance);
+        if (ret + (uint64_t)(int64_t)distance == here.start) {
+            *out = ret;
+            return true;
+        }
+    }
+    /* call r/m64 (function pointers): FF, a ModRM byte with reg = 2, and
+     * whatever address bytes the ModRM asks for. Where the FF would be
+     * for each possible length, see if the bytes there make a call of
+     * exactly that length. */
+    for (int at = 5; at >= 0; at--) {
+        if (before[at] != 0xFF)
+            continue;
+        uint8_t modrm = before[at + 1];
+        uint8_t mod = modrm >> 6, rm = modrm & 7;
+        if (((modrm >> 3) & 7) != 2)
+            continue;
+        int length;
+        if (mod == 3)
+            length = 2;                                 /* call reg            */
+        else if (mod == 0 && rm == 5)
+            length = 6;                                 /* call [rip+disp32]   */
+        else if (rm == 4 && at + 2 > 6)
+            continue;                                   /* SIB byte not here   */
+        else if (mod == 0)
+            length = rm == 4 ? ((before[at + 2] & 7) == 5 ? 7 : 3) : 2;
+        else if (mod == 1)
+            length = rm == 4 ? 4 : 3;                   /* + disp8             */
+        else
+            length = rm == 4 ? 7 : 6;                   /* + disp32            */
+        if (at + length == 7) {
+            *out = ret;
+            return true;
+        }
+    }
+    return false;
 }
 
 /*
@@ -742,15 +842,38 @@ void process_crash(const struct interrupt_frame *frame, uint64_t fault_address)
     /* Its callers: the frame-pointer chain (user programs are compiled
      * with frame pointers, like the kernel), read with copy_from_user, so
      * a smashed stack ends the list instead of causing a second fault. */
+    /* The chain ends where the program's first frame saved rbp = 0 with
+     * a return address of 0: crt0 clears rbp before calling main, and
+     * the kernel starts a SYS_THREAD thread with rbp = 0 and a zero
+     * return address under its stack (syscall_thread.c), so a thread's
+     * list ends with its start function, cleanly. */
+    char trace[PROCESS_CRASH_TRACE_MAX];
+    size_t used = (size_t)ksnprintf(trace, sizeof trace, "%s", where);
     uint64_t rbp = frame->rbp;
+    uint64_t leaf_return = 0;
+    frameless_return_address(p, frame, &leaf_return);
     for (int i = 0; i < USER_TRACE_FRAMES; i++) {
         uint64_t pair[2];               /* saved rbp, return address */
+        if (leaf_return != 0) {
+            /* The frameless function's caller first; rbp is that
+             * caller's frame, walked next. */
+            pair[1] = leaf_return;
+            leaf_return = 0;
+            char caller[96];
+            user_symbol(p, pair[1] - 1, caller, sizeof caller);
+            kprintf("\n  called from %p in %s", (void *)(pair[1] - 1), caller);
+            if (used < sizeof trace)
+                used += (size_t)ksnprintf(trace + used, sizeof trace - used, " < %s", caller);
+            continue;
+        }
         if (rbp == 0 || (rbp & 7) != 0 || rbp >= USER_SPACE_END ||
             copy_from_user(pair, (const void *)rbp, sizeof pair) != 0 || pair[1] == 0)
             break;
         char caller[96];
         user_symbol(p, pair[1] - 1, caller, sizeof caller);
         kprintf("\n  called from %p in %s", (void *)(pair[1] - 1), caller);
+        if (used < sizeof trace)
+            used += (size_t)ksnprintf(trace + used, sizeof trace - used, " < %s", caller);
         if (pair[0] <= rbp)
             break;                      /* not going up the stack: corrupted */
         rbp = pair[0];
@@ -759,6 +882,12 @@ void process_crash(const struct interrupt_frame *frame, uint64_t fault_address)
 
     klog_warn("Program '%s' (process %ld) crashed%s: %s at %s%s%s", p->name, p->pid,
               thread_text, exception_name(frame->vector), where, cause[0] ? "; " : "", cause);
+    if (strchr(trace, '<') != NULL)
+        klog_detail("Called from: %s", strchr(trace, '<') + 2);
+    uint64_t flags = spin_lock_irqsave(&last_crash_lock);
+    last_crash_pid = p->pid;
+    memcpy(last_crash_trace, trace, sizeof trace);
+    spin_unlock_irqrestore(&last_crash_lock, flags);
 
     process_exit(EXIT_CRASHED(frame->vector));
 }

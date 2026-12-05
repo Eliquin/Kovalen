@@ -334,6 +334,12 @@ __attribute__((noreturn)) void process_exit(int exit_code);
 __attribute__((noreturn)) void process_crash(const struct interrupt_frame *frame,
                                              uint64_t fault_address);
 
+/* The last crash report's place and callers, "f+0x3 < g+0x10 < main+0x5"
+ * (innermost first), if the last program to crash was process `pid`. For
+ * the tests. */
+#define PROCESS_CRASH_TRACE_MAX 512
+bool process_last_crash(int64_t pid, char *trace, size_t size);
+
 /* Called on every return to user mode: acts on a pending kill (the
  * thread leaves, or the whole program ends) and waits while the program
  * is suspended. */
