@@ -877,9 +877,13 @@ program, logs it (`log problems`), and carries on. Try `run crashme null`,
 `run crashme cli` or `run crashme stack`, then keep using the shell. For
 the source line, use `addr2line -e build/user/bin/<program> <address>`.
 
-## Where it ended
+## Where it stands
 
-LearnOS stops at **v0.1 alpha**, with the alpha's goal reached: it boots in
+LearnOS reached **v0.1 alpha** and is still growing; [PLAN.md](PLAN.md)
+says how - which layer each part belongs to (kernel core, drivers,
+system services, system apps, user apps), the stages after the alpha
+(v0.2 foundations and security first), the kernel debt still owed and
+the security plan. At the alpha, the goal was reached: it boots in
 VMware into a graphical desktop, windows move with the mouse, and a file
 manager creates, opens, saves, renames and deletes files on a virtual hard
 disk that keeps them across restarts. On the way it got more than planned:

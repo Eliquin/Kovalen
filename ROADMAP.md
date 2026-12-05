@@ -1,10 +1,11 @@
 # LearnOS Roadmap
 
-> **Final status (December 2026): LearnOS is complete at v0.1 alpha and no
-> longer developed.** Stages 0-8 reached the alpha's goal below. The boxes
-> still open in Stage 8 and the "after the alpha" list were left undone on
-> purpose: they stay here as a map for anyone who wants to continue from
-> where it ended.
+> **Status (December 2026): v0.1 alpha reached, development continues.**
+> How the work is ordered from here - the layers (kernel, drivers, system
+> services, system apps, user apps), the system call reservations, the
+> stages v0.2-v0.5, the kernel debt register and the security plan - is
+> in [PLAN.md](PLAN.md). This file is the list of work; PLAN.md decides
+> its order and how each item is built.
 
 **Goal of the alpha (v0.1):** boot in VMware, log in to a simple graphical
 desktop, move windows with the mouse, and use a file manager to create, open,
