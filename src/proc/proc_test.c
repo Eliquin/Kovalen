@@ -16,6 +16,7 @@
 #include "drivers/timer.h"
 #include "mm/pmm.h"
 #include "mm/kheap.h"
+#include "mm/leakcheck.h"
 #include "lib/errno.h"
 #include "lib/string.h"
 #include "abi/exceptions.h"
@@ -43,27 +44,6 @@ static int run(const char *program, const char *const *argv, size_t argc)
     const char *run_argv_[] = { __VA_ARGS__ };                               \
     run(run_argv_[0], run_argv_, sizeof run_argv_ / sizeof run_argv_[0]);    \
 })
-
-static uint64_t free_pages(void)
-{
-    struct pmm_stats s;
-    pmm_get_stats(&s);
-    return s.free_pages;
-}
-
-static uint64_t live_allocations(void)
-{
-    struct kheap_stats s;
-    kheap_get_stats(&s);
-    return s.live_allocations;
-}
-
-static uint64_t thread_count(void)
-{
-    struct sched_stats s;
-    sched_get_stats(&s);
-    return s.threads;
-}
 
 /* ------------------------------------------------------------ basics -- */
 
@@ -506,19 +486,22 @@ static void workload(void)
 
 KTEST(finished_processes_give_back_all_their_memory)
 {
+    /* Measured the way fuzz_test does (mm/leakcheck.h): a fixed sleep
+     * after the warm-up let a dying thread's pages land in the "before"
+     * now and then, so the check failed with one page too many free. */
+    struct mem_snapshot idle, before, after;
+    mem_snapshot_now(&idle);
     workload();                       /* warm up the kernel heap's caches */
-    thread_sleep_ms(20);              /* let the last threads finish dying */
-    uint64_t pages = free_pages();
-    uint64_t allocations = live_allocations();
-    uint64_t threads = thread_count();
+    KCHECK(mem_settle(idle.threads, 10000, &before));
 
     for (int i = 0; i < 3; i++)
         workload();
-    thread_sleep_ms(20);
 
-    KCHECK_EQ(thread_count(), threads);
-    KCHECK_EQ(live_allocations(), allocations);
-    KCHECK_EQ(free_pages(), pages);
+    KCHECK(mem_settle_like(&before, 10000, &after));
+    KCHECK_EQ(after.threads, before.threads);
+    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+    KCHECK_EQ(after.empty_kernel_tables, 0);
     struct process_info info[4];
     KCHECK_EQ(process_snapshot(info, 4), 0);    /* no leftover processes */
 }
