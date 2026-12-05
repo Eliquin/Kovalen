@@ -374,7 +374,9 @@ int64_t sys_terminal_open(uint64_t cwd_address, uint64_t a2, uint64_t a3, uint64
         return -ENOMEM;
     /* By default the caller's own folder (a terminal opened from the
      * desktop starts in the person's home). */
-    strlcpy(start->cwd, self->cwd[0] == '/' ? self->cwd : "/", sizeof start->cwd);
+    char self_cwd[FILE_PATH_MAX];
+    process_get_cwd(self, self_cwd);
+    strlcpy(start->cwd, self_cwd[0] == '/' ? self_cwd : "/", sizeof start->cwd);
     if (cwd_address != 0) {
         char typed[FILE_PATH_MAX];
         long n = copy_string_from_user(typed, (const char *)cwd_address, sizeof typed);
@@ -382,7 +384,7 @@ int64_t sys_terminal_open(uint64_t cwd_address, uint64_t a2, uint64_t a3, uint64
             kfree(start);
             return n;
         }
-        if (typed[0] != '\0' && vfs_join(self->cwd, typed, start->cwd) < 0)
+        if (typed[0] != '\0' && vfs_join(self_cwd, typed, start->cwd) < 0)
             strlcpy(start->cwd, "/", sizeof start->cwd);
     }
 

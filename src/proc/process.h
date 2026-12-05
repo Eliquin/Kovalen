@@ -151,8 +151,13 @@ struct process {
     int64_t            pid;
     char               name[PROGRAM_NAME_MAX];
     /* The working directory: relative paths in file system calls start
-     * here. Only the process itself changes it (SYS_CHDIR). */
+     * here. Only the process itself changes it (SYS_CHDIR) - but with
+     * threads, one thread may change it while another reads it, so it is
+     * only read and written under cwd_lock, through process_get_cwd and
+     * process_set_cwd (a torn copy would name a directory that never
+     * was). */
     char               cwd[FILE_PATH_MAX];
+    struct spinlock    cwd_lock;
     /* Where it was loaded from ("/bin/spin") and how it was started
      * ("spin busy": its arguments joined by spaces, cut to fit - see
      * command_line_cut). Set at spawn, never changed: shown by a task
@@ -257,6 +262,10 @@ int  process_spawn_as(const char *program, const char *const *argv, size_t argc,
                       const struct cred *cred, struct process **out);
 /* Who `p` runs as. */
 struct cred process_cred(const struct process *p);
+/* A consistent copy of p's working directory, and changing it (see
+ * struct process: cwd). */
+void process_get_cwd(struct process *p, char out[FILE_PATH_MAX]);
+void process_set_cwd(struct process *p, const char *path);
 
 /* Wait for `p` to finish, until `deadline` (in timer ticks; WAIT_FOREVER:
  * no limit; timer_ticks(): just check), interruptibly if asked.

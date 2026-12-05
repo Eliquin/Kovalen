@@ -75,11 +75,16 @@ static struct process *self(void)
  * directory) and canonical. */
 static int user_path(uint64_t user_pointer, char *out)
 {
-    char *raw = kmalloc(FILE_PATH_MAX);
+    char *raw = kmalloc(2 * FILE_PATH_MAX);     /* the path, then the cwd */
     if (raw == NULL)
         return -ENOMEM;
+    char *cwd = raw + FILE_PATH_MAX;
     long length = copy_string_from_user(raw, (const char *)user_pointer, FILE_PATH_MAX);
-    int err = length < 0 ? (int)length : vfs_join(self()->cwd, raw, out);
+    int err = (int)length;
+    if (length >= 0) {
+        process_get_cwd(self(), cwd);
+        err = vfs_join(cwd, raw, out);
+    }
     kfree(raw);
     return err;
 }
@@ -338,7 +343,7 @@ FILE_SYSCALL(sys_chdir)
         err = cred_check(&cred, &info, ACCESS_EXEC);
     }
     if (err == 0)
-        strlcpy(self()->cwd, path, sizeof self()->cwd);
+        process_set_cwd(self(), path);
     return err;
 }
 
@@ -365,10 +370,12 @@ FILE_SYSCALL(sys_chown)
 FILE_SYSCALL(sys_getcwd)
 {
     UNUSED3(a3, a4, a5);
-    size_t length = strlen(self()->cwd);
+    char cwd[FILE_PATH_MAX];
+    process_get_cwd(self(), cwd);
+    size_t length = strlen(cwd);
     if (a2 < length + 1)
         return -ERANGE;
-    if (copy_to_user((void *)a1, self()->cwd, length + 1) < 0)
+    if (copy_to_user((void *)a1, cwd, length + 1) < 0)
         return -EFAULT;
     return (int64_t)length;
 }

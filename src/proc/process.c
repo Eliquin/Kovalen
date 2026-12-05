@@ -146,6 +146,7 @@ static struct process *process_allocate(const char *name)
     p->magic = PROCESS_MAGIC;
     strlcpy(p->name, name, sizeof p->name);
     strlcpy(p->cwd, "/", sizeof p->cwd);
+    p->cwd_lock = (struct spinlock)SPINLOCK_INIT("process cwd");
     mutex_init(&p->memory_lock, "process memory");
     list_init(&p->regions);
     handle_table_init(&p->handles);
@@ -264,7 +265,25 @@ static bool join_command_line(const char *const *argv, size_t argc, char *out, s
 int process_spawn(const char *program, const char *const *argv, size_t argc,
                   struct process *parent, struct process **out)
 {
-    return process_spawn_in(program, argv, argc, parent, parent ? parent->cwd : "/", out);
+    char cwd[FILE_PATH_MAX] = "/";
+    if (parent != NULL)
+        process_get_cwd(parent, cwd);
+    return process_spawn_in(program, argv, argc, parent, cwd, out);
+}
+
+void process_get_cwd(struct process *p, char out[FILE_PATH_MAX])
+{
+    uint64_t flags = spin_lock_irqsave(&p->cwd_lock);
+    memcpy(out, p->cwd, FILE_PATH_MAX);
+    spin_unlock_irqrestore(&p->cwd_lock, flags);
+    out[FILE_PATH_MAX - 1] = '\0';
+}
+
+void process_set_cwd(struct process *p, const char *path)
+{
+    uint64_t flags = spin_lock_irqsave(&p->cwd_lock);
+    strlcpy(p->cwd, path, sizeof p->cwd);
+    spin_unlock_irqrestore(&p->cwd_lock, flags);
 }
 
 int process_spawn_in(const char *program, const char *const *argv, size_t argc,
@@ -1021,13 +1040,11 @@ int process_get_details(int64_t pid, const struct cred *asker, struct process_de
         /* path and command_line never change after the spawn. */
         strlcpy(out->path, p->path, sizeof out->path);
         strlcpy(out->command_line, p->command_line, sizeof out->command_line);
-        /* The cwd only for its own account (or root). Only the process
-         * itself changes it (SYS_CHDIR), without this lock: the copy may
-         * catch it half-way, but it is always within the array and ends in
-         * a '\0' - at worst a mix of the old and the new folder's name. */
+        /* The cwd only for its own account (or root); copied under its
+         * own lock (a leaf lock: nothing is taken inside it). */
         if (asker->uid == UID_ROOT || asker->uid == p->cred.uid) {
-            memcpy(out->cwd, p->cwd, sizeof out->cwd);
-            out->cwd[sizeof out->cwd - 1] = '\0';
+            STATIC_ASSERT(sizeof out->cwd == FILE_PATH_MAX, "process_get_cwd copies a path");
+            process_get_cwd((struct process *)p, out->cwd);
         } else {
             out->flags |= PROCESS_DETAIL_CWD_HIDDEN;
         }

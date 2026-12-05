@@ -403,6 +403,38 @@ static void check_malloc_threads(void)
     malloc_check();             /* stops the program if the heap is damaged */
 }
 
+/* One thread changes the working directory while another reads it: the
+ * reader must always see one whole name, never a mix of the two (the
+ * kernel copies it under a lock). */
+static volatile uint32_t cwd_stop;
+
+static int cwd_changer(void *argument)
+{
+    (void)argument;
+    for (int i = 0; !cwd_stop; i++)
+        chdir(i % 2 ? "/bin" : "/res/defaults");
+    return 0;
+}
+
+static void check_cwd_race(void)
+{
+    thread_t t;
+    cwd_stop = 0;
+    CHECK(thread_create(&t, cwd_changer, NULL) == 0);
+    int bad = 0;
+    for (int i = 0; i < 5000; i++) {
+        char cwd[FILE_PATH_MAX];
+        if (getcwd(cwd, sizeof cwd) < 0 ||
+            (strcmp(cwd, "/bin") != 0 && strcmp(cwd, "/res/defaults") != 0 &&
+             strcmp(cwd, "/") != 0))
+            bad++;
+    }
+    cwd_stop = 1;
+    CHECK(thread_join(t, NULL) == 0);
+    CHECK(bad == 0);
+    chdir("/");
+}
+
 /* ------------------------------------------- whole-program endings -- */
 
 static int run_child(const char *mode, int64_t kill_after_ms)
@@ -630,6 +662,7 @@ int main(int argc, char **argv)
     check_once();
     check_join_timeout_and_wait();
     check_malloc_threads();
+    check_cwd_race();
     check_many_threads();
     check_thread_limit();
     check_program_endings();
