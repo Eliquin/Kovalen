@@ -137,7 +137,7 @@ programs whose job is to crash.
 |---|---|
 | 1 (inside the kernel, but logically services) | drivers (including the Intel Wi-Fi driver `src/drivers/net/iwl` and the 802.11/WPA2 station `src/net/wifi`); the shell (`src/shell`), the session manager and login check (`src/session`) - see debt K12 |
 | 2 System services | `desktop`, `login`, `securityd` (the protected security service, S4) |
-| 3 System apps | `files`, `settings`, `terminal`, `disks`, `taskmgr`; command-line tools `config`, `ifconfig`, `ping`, `volume`, `notify`, `nslookup`, `fetch`, `nc`, `netstat`, `httpd`, `wifi`, `security`, `firewall` |
+| 3 System apps | `files`, `settings`, `terminal`, `disks`, `taskmgr`, `sysmon` (System Monitor); command-line tools `config`, `ifconfig`, `ping`, `volume`, `notify`, `nslookup`, `fetch`, `nc`, `netstat`, `httpd`, `wifi`, `security`, `firewall` |
 | 4 User apps | `paint`, `imgview` (Photos), `calendar`, `notepad`, `calc`, `play`, `beep`, `music` |
 | Developer and test tools | `syscalltest`, `fuzz`, `sectest`, `crashme`, `spin`, `memtest`, `filetest`, `fputest`, `gfxtest`, `cliptest`, `inputtest`, `ipctest`, `ipcchild`, `nettest`, `permtest`, `settingstest`, `termtest`, `wmtest`, `sockettest`, `traydemo`, `audiotest`, `gfxdemo`, `hello`, `greet`, `args` |
 
@@ -175,7 +175,7 @@ never reused, even if its call is removed.
 | 77 | `SYS_CLOCK` - nanosecond clocks, CPU-time clocks, precise sleep (v0.3 Foundation, K80) | reserved |
 | 78 | `SYS_MEMORY` - file mappings, protection changes, sync and advice (v0.3 Foundation, K5) | reserved |
 | 79-80 | held for the second foundation wave (MSI, mixer, frame pacing), if they need a call of their own | reserved |
-| 81 | `SYS_HWINFO` - read-only hardware inventory and sensors for the System Monitor: processor temperatures, clocks, voltage, power, throttling; SMBIOS; PCI and USB devices; disk health (owner's request, December 2026) | reserved |
+| 81 | `SYS_HWINFO` - read-only hardware inventory and sensors for the System Monitor: processor temperatures, clocks, voltage, power, throttling; SMBIOS; PCI and USB devices; disk health (owner's request, December 2026). Versioned answers (header with size and version), only reads; serials, UUIDs and the kernel log for root only (`src/abi/hwinfo.h`, `src/proc/syscall_hwinfo.c`) | in use |
 | 82+ | free - reserve here first | |
 
 v0.2 also reserves: `SYS_NET` operations 48-63 for the firewall (S6).
@@ -397,6 +397,11 @@ confirming.
 | K84 | ~~`many_processes_and_threads_give_back_all_kernel_memory` lost heap objects between snapshots~~ - **fixed in v0.2**: the cause was TCP sockets left in TIME_WAIT by earlier tests ending (and freeing memory) in the middle of the measurement. `tcp_end_time_wait_for_tests()` (src/net/tcp.c) ends them before both snapshots, the way tcp_test.c's `abort_leftovers` does; the leak checks also count the heap's large-block register (audit II). Full `make test` passes with the IOMMU run | K46 test runs | done |
 | K85 | ~~`ip_reassembly_is_bounded_and_times_out` raced the net thread~~ - **fixed in v0.2**: the test stamps its pieces relative to `timer_uptime_ms()`, so the net thread's `net_tick` no longer sees them as old; `ip_reassembly_expire` also never expires a slot stamped in the future | K46 test runs | done |
 | K86 | ~~Wi-Fi (AX201): joining crashed the firmware in LINK_CONFIG; after a firmware error the card stays dead until reboot~~ LINK_CONFIG order fixed in v0.2 (confirmed on the Legion: it connects). **Fixed in v0.2.1:** a firmware error only marks the device; the wifi thread's next poll restarts it (the usual clean stop, contexts forgotten, wake, firmware load, start-up conversation) and the station reconnects; at most 3 restarts in 5 minutes, then off with a clear log line until Wi-Fi is switched off and on (KTESTs `iwl_restart_limit_is_three_in_five_minutes`, `iwl_firmware_restart_stops_cleanly_and_forgets_state`, `wifi_sim_ap_driver_restart_mid_handshake_reconnects`). The restart is not yet seen on the real card | v0.2 Legion boot | done (v0.2.1); confirm on the Legion |
+| K105 | Fans, the battery (charge, wear, rate) and the AC adapter are read through ACPI methods (`_BST`, `_BIF`/`_BIX`, `_PSR`, the EC's fan fields), and there is no AML interpreter: the System Monitor shows them as "needs ACPI (planned for v0.4)" and its Diagnostics as "cannot be checked yet". The embedded controller is never touched (no guessed EC offsets) | System Monitor | v0.4 (AML) |
+| K106 | The chipset (PCH) temperature is not read: on Comet Lake-H its thermal sensor sits behind a PCI function / MMIO BAR whose layout is chipset-specific and normally reached through ACPI; nothing is guessed | System Monitor | with K105 |
+| K107 | AMD processors get no sensors yet (SMN/`Tctl` through the data fabric, AMD RAPL MSRs `0xC001029x`): SYS_HWINFO's plan reads Intel registers only and says "not supported on this processor yet (Intel only)" | System Monitor | when an AMD machine is tested |
+| K108 | Per-core rows are per logical processor: the two hyper-threads of a core repeat the same core temperature and C-state counters (the core MSRs are shared), and hybrid (P/E core) parts are not told apart. Needs the CPUID 0x1F/0x0B topology walk in the kernel | System Monitor | v0.3 |
+| K109 | `SYS_NET` (net info) gives MAC addresses to every user; the System Monitor masks them itself for non-root, but the kernel should (as SYS_HWINFO does for serials). Also there is no light theme in the look library, so the System Monitor is dark only | System Monitor | v0.3 |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than

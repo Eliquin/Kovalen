@@ -36,6 +36,8 @@ const struct app apps[] = {
       "calendar", NULL, false, NULL },
     { "taskmgr", "Task Manager", "See what is running and how busy each processor is; end a program",
       "taskmgr", NULL, false, NULL },
+    { "sysmon", "System Monitor", "Every sensor with min, max and average; hardware, diagnostics, a report",
+      "sysmon", NULL, false, NULL },
     { "disks", "Disks", "See the disks and their partitions; partition, format, resize, check",
       "disk", NULL, false, NULL },
     { "imgview", "Photos", "Look at photos and pictures: zoom, rotate, slideshow, animated GIFs",

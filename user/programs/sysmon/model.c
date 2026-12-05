@@ -1,0 +1,541 @@
+/*
+ * model.c - the System Monitor's arithmetic. See sysmon.h.
+ *
+ * Nothing here calls the kernel or draws: every function takes numbers
+ * and gives numbers or text, so `sysmon --selftest` can check them all.
+ *
+ * WHERE THE FORMULAS COME FROM
+ * Intel's Software Developer's Manual, volume 4 (model-specific
+ * registers) and volume 3 chapter 15 (power and thermal management):
+ *   IA32_THERM_STATUS (0x19C), IA32_PACKAGE_THERM_STATUS (0x1B1):
+ *       bit 31 "reading valid", bits 22:16 the digital readout - how
+ *       many degrees BELOW TjMax the sensor is. So temperature =
+ *       TjMax - readout, and without TjMax there is no temperature.
+ *   MSR_TEMPERATURE_TARGET (0x1A2): bits 23:16 TjMax, bits 29:24 the
+ *       TCC activation offset (throttling starts that much below TjMax).
+ *   IA32_PERF_STATUS (0x198): bits 15:8 the current ratio (x 100 MHz
+ *       bus clock on every Core processor since Sandy Bridge), bits 47:32
+ *       the core voltage in 1/8192 V.
+ *   IA32_MPERF (0xE7) counts at the TSC rate while the core is awake,
+ *   IA32_APERF (0xE8) at its actual clock: APERF/MPERF x TSC rate is the
+ *       average clock while awake; APERF per second is the effective
+ *       clock, sleep included.
+ *   MSR_RAPL_POWER_UNIT (0x606): power in 1/2^(bits 3:0) W, energy in
+ *       1/2^(bits 12:8) J. The energy counters are 32 bits and wrap.
+ *   MSR_PKG_POWER_LIMIT (0x610): PL1 bits 14:0 (enabled bit 15), PL2
+ *       bits 46:32 (enabled bit 47), in power units.
+ *   MSR_PLATFORM_INFO (0xCE): bits 15:8 base ratio, 47:40 lowest ratio.
+ *   MSR_TURBO_RATIO_LIMIT (0x1AD): byte 0 = the 1-core turbo ratio.
+ */
+#include "sysmon.h"
+
+/* ------------------------------------------------------------- units -- */
+
+const char *unit_symbol(enum unit u)
+{
+    switch (u) {
+    case UNIT_CELSIUS:          return "\xC2\xB0" "C";
+    case UNIT_MHZ:              return "MHz";
+    case UNIT_VOLT:             return "V";
+    case UNIT_WATT:             return "W";
+    case UNIT_PERCENT:          return "%";
+    case UNIT_PER_SECOND:       return "/s";
+    case UNIT_HOURS:            return "h";
+    case UNIT_MINUTES:          return "min";
+    case UNIT_BYTES:            return "B";
+    case UNIT_BYTES_PER_SECOND: return "B/s";
+    case UNIT_DBM:              return "dBm";
+    default:                    return "";
+    }
+}
+
+/* milli -> "123.4" with `decimals` (0-3) digits, rounded half away. */
+static void fixed(int64_t milli, int decimals, char *out, size_t size)
+{
+    static const int64_t div[4] = { 1000, 100, 10, 1 };
+    bool negative = milli < 0;
+    uint64_t m = negative ? (uint64_t)0 - (uint64_t)milli : (uint64_t)milli;
+    uint64_t step = (uint64_t)div[decimals];
+    uint64_t scaled = (m + step / 2) / step;            /* in 10^-decimals */
+    uint64_t pow = 1;
+    for (int i = 0; i < decimals; i++)
+        pow *= 10;
+    uint64_t whole = scaled / pow, frac = scaled % pow;
+    if (scaled == 0)
+        negative = false;               /* no "-0.0" */
+    if (decimals == 0)
+        snprintf(out, size, "%s%lu", negative ? "-" : "", whole);
+    else
+        snprintf(out, size, "%s%lu.%0*lu", negative ? "-" : "", whole, decimals, frac);
+}
+
+/* 1234567 -> "1,234,567". */
+static void grouped(uint64_t v, char *out, size_t size)
+{
+    char digits[32];
+    snprintf(digits, sizeof digits, "%lu", v);
+    size_t n = strlen(digits), o = 0;
+    for (size_t i = 0; i < n && o + 2 < size; i++) {
+        out[o++] = digits[i];
+        size_t left = n - 1 - i;
+        if (left > 0 && left % 3 == 0)
+            out[o++] = ',';
+    }
+    out[o < size ? o : size - 1] = '\0';
+}
+
+void format_bytes(uint64_t bytes, char *out, size_t size)
+{
+    static const char *const names[] = { "B", "KiB", "MiB", "GiB", "TiB", "PiB" };
+    if (bytes < 1024) {
+        snprintf(out, size, "%lu B", bytes);
+        return;
+    }
+    int k = 0;
+    uint64_t unit = 1;
+    while (k < 5 && bytes / unit >= 1024) {
+        unit *= 1024;
+        k++;
+    }
+    /* One decimal: tenths of the unit, rounded. */
+    uint64_t tenths = (bytes * 10 + unit / 2) / unit;
+    if (bytes > UINT64_MAX / 10)
+        tenths = bytes / (unit / 10);
+    snprintf(out, size, "%lu.%lu %s", tenths / 10, tenths % 10, names[k]);
+}
+
+void format_value(enum unit u, int64_t milli, char *out, size_t size)
+{
+    char number[40];
+    switch (u) {
+    case UNIT_CELSIUS:
+    case UNIT_PERCENT:
+        fixed(milli, 1, number, sizeof number);
+        snprintf(out, size, "%s %s", number, unit_symbol(u));
+        return;
+    case UNIT_VOLT:
+        fixed(milli, 3, number, sizeof number);
+        snprintf(out, size, "%s V", number);
+        return;
+    case UNIT_WATT:
+        fixed(milli, 2, number, sizeof number);
+        snprintf(out, size, "%s W", number);
+        return;
+    case UNIT_MHZ:
+    case UNIT_HOURS:
+    case UNIT_MINUTES:
+    case UNIT_DBM:
+        fixed(milli, 0, number, sizeof number);
+        snprintf(out, size, "%s %s", number, unit_symbol(u));
+        return;
+    case UNIT_PER_SECOND:
+        grouped((uint64_t)(milli < 0 ? 0 : (milli + 500) / 1000), number, sizeof number);
+        snprintf(out, size, "%s /s", number);
+        return;
+    case UNIT_BYTES:
+        format_bytes((uint64_t)(milli < 0 ? 0 : milli / 1000), out, size);
+        return;
+    case UNIT_BYTES_PER_SECOND:
+        format_bytes((uint64_t)(milli < 0 ? 0 : milli / 1000), number, sizeof number);
+        snprintf(out, size, "%s/s", number);
+        return;
+    case UNIT_FLAG:
+        snprintf(out, size, "%s", milli >= 2000 ? "Yes, now" : milli >= 1000 ? "Earlier" : "No");
+        return;
+    case UNIT_COUNT:
+    case UNIT_NONE:
+    default:
+        grouped((uint64_t)(milli < 0 ? 0 : (milli + 500) / 1000), out, size);
+        return;
+    }
+}
+
+const char *status_name(enum status s)
+{
+    switch (s) {
+    case STATUS_OK:   return "OK";
+    case STATUS_WARN: return "Near limit";
+    case STATUS_BAD:  return "Out of range";
+    default:          return "No limit";
+    }
+}
+
+/* -------------------------------------------------------------- ranges -- */
+
+void range_set(struct range *r, uint32_t flags, int64_t low, int64_t high, const char *source)
+{
+    r->flags = flags;
+    r->low = low;
+    r->high = high;
+    strlcpy(r->source, source != NULL ? source : "", sizeof r->source);
+}
+
+void format_range(const struct range *r, enum unit u, char *out, size_t size)
+{
+    char a[40], b[40];
+    if (u == UNIT_FLAG) {
+        snprintf(out, size, "%s", r->flags ? "No" : "");
+        return;
+    }
+    if ((r->flags & RANGE_LOW) && (r->flags & RANGE_HIGH)) {
+        format_value(u, r->low, a, sizeof a);
+        format_value(u, r->high, b, sizeof b);
+        /* "0.500 - 1.520 V": the unit once, at the end. */
+        const char *sym = unit_symbol(u);
+        size_t al = strlen(a), sl = strlen(sym);
+        if (sl > 0 && al > sl + 1 && strcmp(a + al - sl, sym) == 0)
+            a[al - sl - 1] = '\0';
+        snprintf(out, size, "%s - %s", a, b);
+    } else if (r->flags & RANGE_HIGH) {
+        format_value(u, r->high, b, sizeof b);
+        snprintf(out, size, r->high == 0 && u != UNIT_CELSIUS ? "%s" : "up to %s", b);
+    } else if (r->flags & RANGE_LOW) {
+        format_value(u, r->low, a, sizeof a);
+        snprintf(out, size, "at least %s", a);
+    } else if (size > 0) {
+        out[0] = '\0';
+    }
+}
+
+static int64_t abs64(int64_t v)
+{
+    return v < 0 ? -v : v;
+}
+
+enum status classify(const struct range *r, enum unit u, bool valid, int64_t value,
+                     unsigned margin_percent)
+{
+    if (!valid)
+        return STATUS_NONE;
+    if (u == UNIT_FLAG)                 /* "expected: no" */
+        return value >= 2000 ? STATUS_BAD : value >= 1000 ? STATUS_WARN : STATUS_OK;
+    if (!(r->flags & (RANGE_LOW | RANGE_HIGH)))
+        return STATUS_NONE;
+    if ((r->flags & RANGE_HIGH) && value > r->high)
+        return STATUS_BAD;
+    if ((r->flags & RANGE_LOW) && value < r->low)
+        return STATUS_BAD;
+    /* The amber band: margin % of the range's width, or of the bound's
+     * own size when only one bound is known. */
+    int64_t width = (r->flags & RANGE_LOW) && (r->flags & RANGE_HIGH) ? r->high - r->low : 0;
+    if ((r->flags & RANGE_WARN_HIGH) && (r->flags & RANGE_HIGH)) {
+        int64_t m = (width > 0 ? width : abs64(r->high)) / 100 * (int64_t)margin_percent;
+        if (m > 0 && value >= r->high - m)
+            return STATUS_WARN;
+    }
+    if ((r->flags & RANGE_WARN_LOW) && (r->flags & RANGE_LOW)) {
+        int64_t m = (width > 0 ? width : abs64(r->low)) / 100 * (int64_t)margin_percent;
+        if (m > 0 && value <= r->low + m)
+            return STATUS_WARN;
+    }
+    return STATUS_OK;
+}
+
+/* ---------------------------------------------------------- statistics -- */
+
+void stats_reset(struct stats *s)
+{
+    s->min = INT64_MAX;
+    s->max = INT64_MIN;
+    s->sum = 0.0;
+    s->count = 0;
+}
+
+void stats_add(struct stats *s, int64_t value)
+{
+    if (value < s->min)
+        s->min = value;
+    if (value > s->max)
+        s->max = value;
+    s->sum += (double)value;
+    s->count++;
+}
+
+int64_t stats_average(const struct stats *s)
+{
+    if (s->count == 0)
+        return 0;
+    double avg = s->sum / (double)s->count;
+    return (int64_t)(avg < 0 ? avg - 0.5 : avg + 0.5);
+}
+
+/* --------------------------------------------------------------- rings -- */
+
+void ring_clear(struct ring *r)
+{
+    r->next = 0;
+    r->count = 0;
+}
+
+void ring_push(struct ring *r, int64_t value)
+{
+    r->values[r->next] = value;
+    r->next = (r->next + 1) % RING_LENGTH;
+    if (r->count < RING_LENGTH)
+        r->count++;
+}
+
+int64_t ring_get(const struct ring *r, uint32_t i)
+{
+    if (i >= r->count)
+        return VALUE_INVALID;
+    uint32_t oldest = (r->next + RING_LENGTH - r->count) % RING_LENGTH;
+    return r->values[(oldest + i) % RING_LENGTH];
+}
+
+uint32_t ring_tail(const struct ring *r, int64_t *out, uint32_t max)
+{
+    uint32_t n = r->count < max ? r->count : max;
+    for (uint32_t i = 0; i < n; i++)
+        out[i] = ring_get(r, r->count - n + i);
+    return n;
+}
+
+/* -------------------------------------------------------- the registers -- */
+
+bool cpu_tjmax(const struct hwinfo_cpu *c, int *tjmax, int *offset)
+{
+    if (!(c->msr_valid & HWINFO_MSR_TEMP_TARGET))
+        return false;
+    int t = (int)((c->temperature_target >> 16) & 0xFF);
+    if (t < 50 || t > 130)
+        return false;                   /* not a believable TjMax */
+    *tjmax = t;
+    *offset = (int)((c->temperature_target >> 24) & 0x3F);
+    return true;
+}
+
+bool therm_celsius_milli(uint64_t therm, int tjmax, int64_t *out)
+{
+    if (!(therm & (1ull << 31)) || tjmax <= 0)
+        return false;
+    int readout = (int)((therm >> 16) & 0x7F);
+    *out = (int64_t)(tjmax - readout) * 1000;
+    return true;
+}
+
+int64_t perf_status_millivolts(uint64_t perf_status)
+{
+    uint64_t raw = (perf_status >> 32) & 0xFFFF;
+    return (int64_t)((raw * 1000 + 4096) / 8192);
+}
+
+int64_t perf_status_mhz_milli(uint64_t perf_status)
+{
+    return (int64_t)((perf_status >> 8) & 0xFF) * 100 * 1000;
+}
+
+bool clock_effective_milli(uint64_t aperf0, uint64_t aperf1, uint64_t tsc0, uint64_t tsc1,
+                           uint64_t tsc_hz, int64_t *out)
+{
+    if (aperf1 < aperf0 || tsc1 <= tsc0 || tsc_hz == 0)
+        return false;
+    /* cycles / seconds = d_aperf / (d_tsc / tsc_hz); in kHz (= milli-MHz)
+     * = d_aperf * (tsc_hz / 1000) / d_tsc, which stays inside 64 bits for
+     * any interval the sampler uses. */
+    uint64_t da = aperf1 - aperf0, dt = tsc1 - tsc0;
+    uint64_t khz_rate = tsc_hz / 1000;
+    if (da > UINT64_MAX / (khz_rate ? khz_rate : 1))
+        return false;
+    *out = (int64_t)(da * khz_rate / dt);
+    return true;
+}
+
+bool clock_active_milli(uint64_t aperf0, uint64_t aperf1, uint64_t mperf0, uint64_t mperf1,
+                        uint64_t tsc_hz, int64_t *out)
+{
+    if (aperf1 < aperf0 || mperf1 <= mperf0 || tsc_hz == 0)
+        return false;
+    uint64_t da = aperf1 - aperf0, dm = mperf1 - mperf0;
+    uint64_t khz_rate = tsc_hz / 1000;
+    if (da > UINT64_MAX / (khz_rate ? khz_rate : 1))
+        return false;
+    *out = (int64_t)(da * khz_rate / dm);
+    return true;
+}
+
+bool rapl_milliwatts(uint64_t rapl_unit, uint64_t energy0, uint64_t energy1,
+                     uint64_t tsc0, uint64_t tsc1, uint64_t tsc_hz, int64_t *out)
+{
+    if (tsc1 <= tsc0 || tsc_hz == 0)
+        return false;
+    unsigned esu = (unsigned)((rapl_unit >> 8) & 0x1F);
+    uint64_t de = (uint32_t)((uint32_t)energy1 - (uint32_t)energy0);    /* wraps */
+    uint64_t dt = tsc1 - tsc0;
+    if (dt > UINT64_MAX / 1000000)
+        return false;
+    uint64_t us = dt * 1000000 / tsc_hz;
+    if (us == 0)
+        return false;
+    /* mW = (de / 2^esu J) / (us / 1e6 s) * 1000 = (de * 1e6 >> esu) * 1000 / us */
+    uint64_t microjoules = (de * 1000000ull) >> esu;
+    *out = (int64_t)(microjoules * 1000 / us);
+    return true;
+}
+
+static int64_t power_units_mw(uint64_t rapl_unit, uint64_t raw)
+{
+    unsigned pu = (unsigned)(rapl_unit & 0xF);
+    return (int64_t)((raw * 1000) >> pu);
+}
+
+void rapl_limits(uint64_t rapl_unit, uint64_t limit, int64_t *pl1, bool *pl1_on,
+                 int64_t *pl2, bool *pl2_on)
+{
+    *pl1 = power_units_mw(rapl_unit, limit & 0x7FFF);
+    *pl1_on = (limit >> 15) & 1;
+    *pl2 = power_units_mw(rapl_unit, (limit >> 32) & 0x7FFF);
+    *pl2_on = (limit >> 47) & 1;
+}
+
+int64_t rapl_tdp(uint64_t rapl_unit, uint64_t power_info)
+{
+    return power_units_mw(rapl_unit, power_info & 0x7FFF);
+}
+
+unsigned ratio_base(uint64_t platform_info)
+{
+    return (unsigned)((platform_info >> 8) & 0xFF);
+}
+
+unsigned ratio_min(uint64_t platform_info)
+{
+    return (unsigned)((platform_info >> 40) & 0xFF);
+}
+
+unsigned ratio_turbo_1core(uint64_t turbo_ratio_limit)
+{
+    return (unsigned)(turbo_ratio_limit & 0xFF);
+}
+
+int64_t load_percent_milli(uint64_t total0, uint64_t idle0, uint64_t total1, uint64_t idle1)
+{
+    if (total1 <= total0)
+        return 0;
+    uint64_t total = total1 - total0;
+    uint64_t idle = idle1 >= idle0 ? idle1 - idle0 : 0;
+    if (idle > total)
+        idle = total;
+    return (int64_t)((total - idle) * 100000 / total);
+}
+
+int flag_state(uint64_t reg, unsigned status_bit)
+{
+    if (reg & (1ull << status_bit))
+        return 2;
+    if (reg & (1ull << (status_bit + 1)))
+        return 1;                       /* the sticky log bit */
+    return 0;
+}
+
+void perf_limit_names(uint64_t reasons, bool logged, char *out, size_t size)
+{
+    static const struct { unsigned bit; const char *name; } names[] = {
+        { 0, "PROCHOT" }, { 1, "thermal" }, { 4, "residency regulation" },
+        { 5, "average thermal limit" }, { 6, "VR thermal alert" },
+        { 7, "VR current (TDC)" }, { 8, "other (EDP)" }, { 10, "PL1 power limit" },
+        { 11, "PL2 power limit" }, { 12, "multi-core turbo limit" },
+        { 13, "turbo transition" },
+    };
+    size_t o = 0;
+    if (size == 0)
+        return;
+    out[0] = '\0';
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        unsigned bit = names[i].bit + (logged ? 16 : 0);
+        if (!(reasons & (1ull << bit)))
+            continue;
+        o += snprintf(out + o, o < size ? size - o : 0, "%s%s", o > 0 ? ", " : "",
+                      names[i].name);
+        if (o >= size)
+            break;
+    }
+}
+
+/* ------------------------------------------------- the kernel's answers -- */
+
+void terminate(char *field, size_t size)
+{
+    if (size == 0)
+        return;
+    if (memchr(field, 0, size) == NULL)
+        field[size - 1] = '\0';
+}
+
+bool answer_ok(long rc, void *answer, size_t size, char *why, size_t why_size)
+{
+    struct hwinfo_header *h = answer;
+    if (rc < 0) {
+        snprintf(why, why_size, "%s", error_name((int)-rc));
+        return false;
+    }
+    if ((size_t)rc < sizeof *h || (size_t)rc > size) {
+        snprintf(why, why_size, "the kernel answered %ld bytes", rc);
+        return false;
+    }
+    if (h->version != 1) {
+        snprintf(why, why_size, "an unknown layout (version %u)", h->version);
+        return false;
+    }
+    if (h->size < (uint32_t)rc) {
+        snprintf(why, why_size, "the kernel's size %u is below what it wrote", h->size);
+        return false;
+    }
+    /* An older kernel's shorter answer: what it did not write is zero. */
+    if ((size_t)rc < size)
+        memset((uint8_t *)answer + rc, 0, size - (size_t)rc);
+    if (why_size > 0)
+        why[0] = '\0';
+    return true;
+}
+
+void cpu_answer_fix(struct hwinfo_cpu *c)
+{
+    TERMINATE(c->vendor);
+    TERMINATE(c->brand);
+    TERMINATE(c->hypervisor);
+    if (c->core_count > HWINFO_CPUS_MAX)
+        c->core_count = HWINFO_CPUS_MAX;
+    if (c->answered > c->core_count)
+        c->answered = c->core_count;
+    c->msr_valid &= c->msr_tried;
+}
+
+void format_duration(uint64_t ms, char *out, size_t size)
+{
+    uint64_t s = ms / 1000;
+    if (s < 60)
+        snprintf(out, size, "%lu s", s);
+    else if (s < 3600)
+        snprintf(out, size, "%lu min %02lu s", s / 60, s % 60);
+    else if (s < 86400)
+        snprintf(out, size, "%lu h %02lu min", s / 3600, (s / 60) % 60);
+    else
+        snprintf(out, size, "%lu d %lu h", s / 86400, (s / 3600) % 24);
+}
+
+void format_mac(const uint8_t mac[6], bool masked, char *out, size_t size)
+{
+    bool zero = true;
+    for (int i = 0; i < 6; i++)
+        if (mac[i] != 0)
+            zero = false;
+    if (masked) {
+        snprintf(out, size, "(root only)");
+        return;
+    }
+    if (zero) {
+        snprintf(out, size, "unknown");
+        return;
+    }
+    snprintf(out, size, "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3],
+             mac[4], mac[5]);
+}
+
+unsigned bit_count(uint64_t v)
+{
+    unsigned n = 0;
+    for (; v != 0; v &= v - 1)          /* no libgcc here for __builtin_popcount */
+        n++;
+    return n;
+}

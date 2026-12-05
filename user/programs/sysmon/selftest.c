@@ -1,0 +1,501 @@
+/*
+ * selftest.c - `sysmon --selftest`: the System Monitor checks its own
+ * arithmetic with made-up values, without a window and without trusting
+ * the hardware. The exit code is the number of failed checks.
+ *
+ *   ranges      every status colour, both bounds, the amber margin,
+ *               yes/no flags, a missing reading
+ *   statistics  min/max/average, negative values, reset
+ *   rings       filling, wrapping, the newest-N tail, missing readings
+ *   formatting  every unit, rounding, negative numbers, bytes, durations,
+ *               MAC masking, range text
+ *   registers   temperatures from TjMax, voltage, clocks, RAPL power
+ *               (with the 32-bit wrap), limits, ratios, load
+ *   answers     malformed kernel answers: short, too long, wrong
+ *               version, inconsistent size, unterminated strings,
+ *               counts past their arrays
+ *   report      a snapshot made by hand turned into text
+ *   diagnose    a red sensor makes the verdict "Problem"
+ *   snapshots   a writer thread publishing while this thread reads:
+ *               every snapshot read must be whole (never half old, half
+ *               new) and the sequence must only go up
+ */
+#include "sysmon.h"
+
+static int failures, checks;
+
+#define CHECK(cond, ...) check_((cond), __LINE__, __VA_ARGS__)
+
+static void PRINTF_FORMAT(3, 4) check_(bool ok, int line, const char *format, ...)
+{
+    checks++;
+    if (ok)
+        return;
+    failures++;
+    char text[200];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    printf("  FAIL (line %d): %s\n", line, text);
+}
+
+static void expect_text(const char *got, const char *want, int line)
+{
+    check_(strcmp(got, want) == 0, line, "got \"%s\", want \"%s\"", got, want);
+}
+#define EXPECT_TEXT(got, want) expect_text((got), (want), __LINE__)
+
+/* -------------------------------------------------------------- tests -- */
+
+static void test_ranges(void)
+{
+    struct range r;
+    /* A temperature: up to 100 °C, amber in the last 10 %. */
+    range_set(&r, RANGE_HIGH | RANGE_WARN_HIGH, 0, 100000, "TjMax");
+    CHECK(classify(&r, UNIT_CELSIUS, true, 50000, 10) == STATUS_OK, "50 C is OK");
+    CHECK(classify(&r, UNIT_CELSIUS, true, 89999, 10) == STATUS_OK, "89.999 C is OK");
+    CHECK(classify(&r, UNIT_CELSIUS, true, 90000, 10) == STATUS_WARN, "90 C is near");
+    CHECK(classify(&r, UNIT_CELSIUS, true, 100000, 10) == STATUS_WARN, "100 C (the limit) is near");
+    CHECK(classify(&r, UNIT_CELSIUS, true, 100001, 10) == STATUS_BAD, "100.001 C is out");
+    CHECK(classify(&r, UNIT_CELSIUS, true, 95000, 4) == STATUS_OK, "95 C with a 4 %% margin");
+    CHECK(classify(&r, UNIT_CELSIUS, false, 150000, 10) == STATUS_NONE, "no reading: grey");
+    /* Both bounds with a width: 0.5 - 1.5 V, amber 10 % of 1 V = 0.1 V. */
+    range_set(&r, RANGE_LOW | RANGE_HIGH | RANGE_WARN_LOW | RANGE_WARN_HIGH, 500, 1500, "table");
+    CHECK(classify(&r, UNIT_VOLT, true, 1000, 10) == STATUS_OK, "1.0 V OK");
+    CHECK(classify(&r, UNIT_VOLT, true, 1400, 10) == STATUS_WARN, "1.4 V near the top");
+    CHECK(classify(&r, UNIT_VOLT, true, 600, 10) == STATUS_WARN, "0.6 V near the bottom");
+    CHECK(classify(&r, UNIT_VOLT, true, 499, 10) == STATUS_BAD, "0.499 V below");
+    CHECK(classify(&r, UNIT_VOLT, true, 1501, 10) == STATUS_BAD, "1.501 V above");
+    /* Without the WARN flags only leaving the range counts. */
+    range_set(&r, RANGE_LOW | RANGE_HIGH, 800000, 5000000, "MSR 0xCE");
+    CHECK(classify(&r, UNIT_MHZ, true, 5000000, 10) == STATUS_OK, "a clock at its maximum");
+    /* A lower bound only: spare at least 10 %, amber within 10 % of 10. */
+    range_set(&r, RANGE_LOW | RANGE_WARN_LOW, 10000, 0, "spare threshold");
+    CHECK(classify(&r, UNIT_PERCENT, true, 100000, 10) == STATUS_OK, "100 %% spare");
+    CHECK(classify(&r, UNIT_PERCENT, true, 10500, 10) == STATUS_WARN, "10.5 %% spare is near");
+    CHECK(classify(&r, UNIT_PERCENT, true, 9000, 10) == STATUS_BAD, "9 %% spare is out");
+    /* No range: no colour. */
+    range_set(&r, 0, 0, 0, "");
+    CHECK(classify(&r, UNIT_COUNT, true, 12345, 10) == STATUS_NONE, "no range: grey");
+    /* Flags: no / earlier / now. */
+    CHECK(classify(&r, UNIT_FLAG, true, 0, 10) == STATUS_OK, "flag no");
+    CHECK(classify(&r, UNIT_FLAG, true, 1000, 10) == STATUS_WARN, "flag earlier");
+    CHECK(classify(&r, UNIT_FLAG, true, 2000, 10) == STATUS_BAD, "flag now");
+    /* Range text. */
+    char text[64];
+    range_set(&r, RANGE_HIGH, 0, 100000, "x");
+    format_range(&r, UNIT_CELSIUS, text, sizeof text);
+    EXPECT_TEXT(text, "up to 100.0 \xC2\xB0""C");
+    range_set(&r, RANGE_LOW | RANGE_HIGH, 500, 1520, "x");
+    format_range(&r, UNIT_VOLT, text, sizeof text);
+    EXPECT_TEXT(text, "0.500 - 1.520 V");
+    range_set(&r, RANGE_LOW, 10000, 0, "x");
+    format_range(&r, UNIT_PERCENT, text, sizeof text);
+    EXPECT_TEXT(text, "at least 10.0 %");
+    range_set(&r, RANGE_HIGH, 0, 0, "x");
+    format_range(&r, UNIT_COUNT, text, sizeof text);
+    EXPECT_TEXT(text, "0");
+    range_set(&r, 0, 0, 0, "");
+    format_range(&r, UNIT_WATT, text, sizeof text);
+    EXPECT_TEXT(text, "");
+}
+
+static void test_stats(void)
+{
+    struct stats s;
+    stats_reset(&s);
+    CHECK(stats_average(&s) == 0, "empty average is 0");
+    int64_t values[] = { 40000, 55000, 47500, 61000, 52500 };
+    for (size_t i = 0; i < 5; i++)
+        stats_add(&s, values[i]);
+    CHECK(s.min == 40000 && s.max == 61000, "min %ld max %ld", (long)s.min, (long)s.max);
+    CHECK(stats_average(&s) == 51200, "average %ld", (long)stats_average(&s));
+    CHECK(s.count == 5, "count");
+    stats_reset(&s);
+    stats_add(&s, -3);
+    stats_add(&s, -4);
+    CHECK(stats_average(&s) == -4, "rounds -3.5 away from zero: %ld", (long)stats_average(&s));
+    CHECK(s.min == -4 && s.max == -3, "negative min/max");
+    /* A long run stays exact enough: 100000 samples of 1, 2, 3. */
+    stats_reset(&s);
+    for (int i = 0; i < 100000; i++)
+        stats_add(&s, 1 + i % 3);
+    CHECK(stats_average(&s) == 2, "long average %ld", (long)stats_average(&s));
+}
+
+static void test_rings(void)
+{
+    static struct ring r;
+    ring_clear(&r);
+    CHECK(r.count == 0 && ring_get(&r, 0) == VALUE_INVALID, "empty ring");
+    for (int i = 0; i < 10; i++)
+        ring_push(&r, i * 1000);
+    CHECK(r.count == 10 && ring_get(&r, 0) == 0 && ring_get(&r, 9) == 9000, "ten values");
+    CHECK(ring_get(&r, 10) == VALUE_INVALID, "past the end");
+    for (int i = 10; i < RING_LENGTH + 25; i++)
+        ring_push(&r, i * 1000);
+    CHECK(r.count == RING_LENGTH, "full at %u", r.count);
+    CHECK(ring_get(&r, 0) == 25000, "oldest after wrapping: %ld", (long)ring_get(&r, 0));
+    CHECK(ring_get(&r, RING_LENGTH - 1) == (int64_t)(RING_LENGTH + 24) * 1000, "newest");
+    int64_t tail[SPARK_LENGTH];
+    uint32_t n = ring_tail(&r, tail, SPARK_LENGTH);
+    CHECK(n == SPARK_LENGTH && tail[SPARK_LENGTH - 1] == (int64_t)(RING_LENGTH + 24) * 1000 &&
+          tail[0] == (int64_t)(RING_LENGTH + 25 - SPARK_LENGTH) * 1000, "tail");
+    ring_clear(&r);
+    ring_push(&r, 5);
+    ring_push(&r, VALUE_INVALID);
+    ring_push(&r, 7);
+    n = ring_tail(&r, tail, SPARK_LENGTH);
+    CHECK(n == 3 && tail[0] == 5 && tail[1] == VALUE_INVALID && tail[2] == 7, "gap kept");
+}
+
+static void test_formatting(void)
+{
+    char t[64];
+    format_value(UNIT_CELSIUS, 54500, t, sizeof t);  EXPECT_TEXT(t, "54.5 \xC2\xB0""C");
+    format_value(UNIT_CELSIUS, 54449, t, sizeof t);  EXPECT_TEXT(t, "54.4 \xC2\xB0""C");
+    format_value(UNIT_CELSIUS, 54450, t, sizeof t);  EXPECT_TEXT(t, "54.5 \xC2\xB0""C");
+    format_value(UNIT_CELSIUS, -5250, t, sizeof t);  EXPECT_TEXT(t, "-5.3 \xC2\xB0""C");
+    format_value(UNIT_CELSIUS, -40, t, sizeof t);    EXPECT_TEXT(t, "0.0 \xC2\xB0""C");
+    format_value(UNIT_VOLT, 1234, t, sizeof t);      EXPECT_TEXT(t, "1.234 V");
+    format_value(UNIT_WATT, 45000, t, sizeof t);     EXPECT_TEXT(t, "45.00 W");
+    format_value(UNIT_WATT, 12345, t, sizeof t);     EXPECT_TEXT(t, "12.35 W");
+    format_value(UNIT_MHZ, 2600000, t, sizeof t);    EXPECT_TEXT(t, "2600 MHz");
+    format_value(UNIT_MHZ, 4499600, t, sizeof t);    EXPECT_TEXT(t, "4500 MHz");
+    format_value(UNIT_PERCENT, 100000, t, sizeof t); EXPECT_TEXT(t, "100.0 %");
+    format_value(UNIT_COUNT, 1234567000, t, sizeof t); EXPECT_TEXT(t, "1,234,567");
+    format_value(UNIT_COUNT, 0, t, sizeof t);        EXPECT_TEXT(t, "0");
+    format_value(UNIT_PER_SECOND, 999000, t, sizeof t); EXPECT_TEXT(t, "999 /s");
+    format_value(UNIT_HOURS, 1234000, t, sizeof t);  EXPECT_TEXT(t, "1234 h");
+    format_value(UNIT_DBM, -61000, t, sizeof t);     EXPECT_TEXT(t, "-61 dBm");
+    format_value(UNIT_BYTES, 1536000, t, sizeof t);  EXPECT_TEXT(t, "1.5 KiB");
+    format_value(UNIT_BYTES_PER_SECOND, (int64_t)12900000 * 1000, t, sizeof t);
+    EXPECT_TEXT(t, "12.3 MiB/s");
+    format_value(UNIT_FLAG, 0, t, sizeof t);         EXPECT_TEXT(t, "No");
+    format_value(UNIT_FLAG, 1000, t, sizeof t);      EXPECT_TEXT(t, "Earlier");
+    format_value(UNIT_FLAG, 2000, t, sizeof t);      EXPECT_TEXT(t, "Yes, now");
+    format_bytes(512, t, sizeof t);                  EXPECT_TEXT(t, "512 B");
+    format_bytes(16ull << 30, t, sizeof t);          EXPECT_TEXT(t, "16.0 GiB");
+    format_bytes(512110190592ull, t, sizeof t);      EXPECT_TEXT(t, "476.9 GiB");
+    format_bytes(UINT64_MAX, t, sizeof t);
+    CHECK(strstr(t, "PiB") != NULL || strstr(t, "EiB") != NULL || t[0] != '\0',
+          "the largest size formats: %s", t);
+    format_duration(59999, t, sizeof t);             EXPECT_TEXT(t, "59 s");
+    format_duration(125000, t, sizeof t);            EXPECT_TEXT(t, "2 min 05 s");
+    format_duration(7500000, t, sizeof t);           EXPECT_TEXT(t, "2 h 05 min");
+    format_duration(90000000, t, sizeof t);          EXPECT_TEXT(t, "1 d 1 h");
+    uint8_t mac[6] = { 0xA1, 0xB2, 0xC3, 0x04, 0x05, 0x06 }, zero[6] = { 0 };
+    format_mac(mac, false, t, sizeof t);             EXPECT_TEXT(t, "a1:b2:c3:04:05:06");
+    format_mac(mac, true, t, sizeof t);              EXPECT_TEXT(t, "(root only)");
+    format_mac(zero, false, t, sizeof t);            EXPECT_TEXT(t, "unknown");
+    /* Small buffers never overflow and stay terminated. */
+    char tiny[4];
+    format_value(UNIT_COUNT, 1234567000, tiny, sizeof tiny);
+    CHECK(memchr(tiny, 0, sizeof tiny) != NULL, "tiny buffer terminated");
+    char names[24];
+    perf_limit_names((1u << 1) | (1u << 10) | (1u << 11), false, names, sizeof names);
+    CHECK(memchr(names, 0, sizeof names) != NULL && strncmp(names, "thermal", 7) == 0,
+          "perf limit names cut: %s", names);
+    perf_limit_names(1ull << 17, true, names, sizeof names);
+    EXPECT_TEXT(names, "thermal");
+}
+
+static void test_registers(void)
+{
+    struct hwinfo_cpu *c = calloc(1, sizeof *c);
+    if (c == NULL) {
+        CHECK(false, "out of memory");
+        return;
+    }
+    int tj = 0, off = 0;
+    CHECK(!cpu_tjmax(c, &tj, &off), "no TjMax without the register");
+    c->msr_valid = HWINFO_MSR_TEMP_TARGET;
+    c->temperature_target = (100ull << 16) | (5ull << 24);
+    CHECK(cpu_tjmax(c, &tj, &off) && tj == 100 && off == 5, "TjMax 100, offset 5");
+    c->temperature_target = 0;          /* QEMU: reads as 0 */
+    CHECK(!cpu_tjmax(c, &tj, &off), "TjMax 0 is not believed");
+    c->temperature_target = 200ull << 16;
+    CHECK(!cpu_tjmax(c, &tj, &off), "TjMax 200 is not believed");
+    free(c);
+
+    int64_t v = 0;
+    CHECK(therm_celsius_milli((1ull << 31) | (45ull << 16), 100, &v) && v == 55000,
+          "100 - 45 = 55 C: %ld", (long)v);
+    CHECK(!therm_celsius_milli(45ull << 16, 100, &v), "not valid without bit 31");
+    CHECK(!therm_celsius_milli((1ull << 31), 0, &v), "no temperature without TjMax");
+    CHECK(perf_status_millivolts(8192ull << 32) == 1000, "8192/8192 V = 1 V");
+    CHECK(perf_status_millivolts(0x1C00ull << 32) == 875, "0x1C00 = 0.875 V");
+    CHECK(perf_status_mhz_milli(26ull << 8) == 2600000, "ratio 26 = 2600 MHz");
+    /* 2.6 GHz TSC; 1 s; APERF advanced 3.9e9 cycles, MPERF 2.6e9. */
+    uint64_t hz = 2600000000ull;
+    CHECK(clock_effective_milli(0, 1300000000ull, 0, hz, hz, &v) && v == 1300000,
+          "effective 1300 MHz: %ld", (long)v);
+    CHECK(clock_active_milli(0, 3900000000ull, 0, 2600000000ull, hz, &v) && v == 3900000,
+          "active 3900 MHz: %ld", (long)v);
+    CHECK(!clock_active_milli(5, 4, 0, 1, hz, &v), "counter went back");
+    CHECK(!clock_effective_milli(0, 1, 7, 7, hz, &v), "no time passed");
+    CHECK(!clock_effective_milli(0, 1, 0, 1, 0, &v), "TSC rate unknown");
+    /* RAPL: energy unit 2^-14 J (Intel's usual 0xA0E03: power 1/8 W,
+     * energy 1/16384 J). 45 W for 1 s = 45 * 16384 units. */
+    uint64_t unit = 0xA0E03;
+    uint64_t e = 45ull * 16384;
+    CHECK(rapl_milliwatts(unit, 1000, 1000 + e, 0, hz, hz, &v) && v == 45000,
+          "45 W: %ld", (long)v);
+    CHECK(rapl_milliwatts(unit, 0xFFFFFFF0ull, (0xFFFFFFF0ull + e) & 0xFFFFFFFF, 0, hz, hz, &v) &&
+          v == 45000, "45 W across the 32-bit wrap: %ld", (long)v);
+    CHECK(!rapl_milliwatts(unit, 0, e, 10, 10, hz, &v), "no time passed (RAPL)");
+    int64_t pl1, pl2;
+    bool on1, on2;
+    /* PL1 45 W = 360 units enabled, PL2 107 W = 856 units enabled. */
+    uint64_t limit = 360 | (1ull << 15) | (856ull << 32) | (1ull << 47);
+    rapl_limits(unit, limit, &pl1, &on1, &pl2, &on2);
+    CHECK(pl1 == 45000 && on1 && pl2 == 107000 && on2, "PL1 %ld PL2 %ld", (long)pl1, (long)pl2);
+    rapl_limits(unit, 360, &pl1, &on1, &pl2, &on2);
+    CHECK(!on1 && !on2, "limits off");
+    CHECK(rapl_tdp(unit, 360) == 45000, "TDP 45 W");
+    uint64_t platform = (26ull << 8) | (8ull << 40);
+    CHECK(ratio_base(platform) == 26 && ratio_min(platform) == 8, "ratios");
+    CHECK(ratio_turbo_1core(0x2D2D2D2D2D2D2E2Full) == 0x2F, "turbo ratio 47");
+    CHECK(load_percent_milli(100, 50, 200, 75) == 75000, "75 %% busy");
+    CHECK(load_percent_milli(100, 50, 100, 50) == 0, "no time: 0");
+    CHECK(load_percent_milli(100, 90, 200, 300) == 0, "idle beyond total: 0 %%");
+    CHECK(flag_state(1u << 0, 0) == 2 && flag_state(1u << 1, 0) == 1 && flag_state(0, 0) == 0,
+          "flag states");
+}
+
+static void test_answers(void)
+{
+    struct hwinfo_cpu *c = malloc(sizeof *c);
+    if (c == NULL) {
+        CHECK(false, "out of memory");
+        return;
+    }
+    char why[96];
+    memset(c, 0xAB, sizeof *c);
+    c->h.size = sizeof *c;
+    c->h.version = 1;
+    CHECK(answer_ok((long)sizeof *c, c, sizeof *c, why, sizeof why), "a full answer: %s", why);
+    CHECK(!answer_ok(-ENODEV, c, sizeof *c, why, sizeof why) && why[0] != '\0',
+          "an error is not an answer");
+    CHECK(!answer_ok(8, c, sizeof *c, why, sizeof why), "8 bytes is too short");
+    CHECK(!answer_ok((long)sizeof *c + 1, c, sizeof *c, why, sizeof why), "more than asked");
+    c->h.version = 7;
+    CHECK(!answer_ok((long)sizeof *c, c, sizeof *c, why, sizeof why) && strstr(why, "7") != NULL,
+          "version 7 refused: %s", why);
+    c->h.version = 1;
+    c->h.size = 100;
+    CHECK(!answer_ok(200, c, sizeof *c, why, sizeof why), "size below what was written");
+    /* An older, shorter answer: the rest is zeroed. */
+    memset(c, 0xAB, sizeof *c);
+    c->h.size = 200;
+    c->h.version = 1;
+    CHECK(answer_ok(200, c, sizeof *c, why, sizeof why), "a shorter answer");
+    CHECK(c->core_count == 0 && c->cores[5].aperf == 0 && ((uint8_t *)c)[199] == 0xAB,
+          "the unwritten tail is zero");
+    /* Unterminated strings and impossible counts. */
+    memset(c, 'x', sizeof *c);
+    c->core_count = 1000;
+    c->answered = 2000;
+    c->msr_tried = 1;
+    c->msr_valid = 3;
+    cpu_answer_fix(c);
+    CHECK(strlen(c->brand) == sizeof c->brand - 1 && strlen(c->vendor) == sizeof c->vendor - 1 &&
+          strlen(c->hypervisor) == sizeof c->hypervisor - 1, "strings terminated");
+    CHECK(c->core_count == HWINFO_CPUS_MAX && c->answered == HWINFO_CPUS_MAX, "counts capped");
+    CHECK(c->msr_valid == 1, "valid only what was tried");
+    free(c);
+    char field[4] = { 'a', 'b', 'c', 'd' };
+    terminate(field, sizeof field);
+    EXPECT_TEXT(field, "abc");
+}
+
+/* A snapshot made by hand, for the report and the verdict. */
+static struct snapshot hand;
+
+static void make_snapshot(struct snapshot *s)
+{
+    memset(s, 0, sizeof *s);
+    s->seq = 1;
+    s->uptime_ms = 65000;
+    s->unix_time = 1796428800;          /* 2026-12-05 00:00:00 UTC */
+    s->interval_ms = 1000;
+    s->group_count = 2;
+    strlcpy(s->groups[0].name, "Processor", sizeof s->groups[0].name);
+    strlcpy(s->groups[0].detail, "Test CPU", sizeof s->groups[0].detail);
+    strlcpy(s->groups[1].name, "Cooling and power", sizeof s->groups[1].name);
+    s->sensor_count = 3;
+    struct sensor *a = &s->sensors[0];
+    strlcpy(a->key, "cpu.pkg.temp", sizeof a->key);
+    strlcpy(a->name, "Package temperature", sizeof a->name);
+    a->unit = UNIT_CELSIUS;
+    a->valid = a->has_stats = true;
+    a->value = 54500; a->min = 41000; a->max = 71250; a->avg = 50120;
+    range_set(&a->range, RANGE_HIGH | RANGE_WARN_HIGH, 0, 100000, "TjMax 100 C (MSR 0x1A2)");
+    a->status = (uint8_t)classify(&a->range, UNIT_CELSIUS, true, a->value, 10);
+    struct sensor *b = &s->sensors[1];
+    strlcpy(b->key, "cpu.vid", sizeof b->key);
+    strlcpy(b->name, "Core voltage (VID)", sizeof b->name);
+    b->unit = UNIT_VOLT;
+    b->valid = b->has_stats = true;
+    b->value = b->min = b->max = b->avg = 1012;
+    range_set(&b->range, RANGE_LOW | RANGE_HIGH, 500, 1520, "table: Intel datasheet");
+    b->status = (uint8_t)classify(&b->range, UNIT_VOLT, true, b->value, 10);
+    struct sensor *f = &s->sensors[2];
+    strlcpy(f->key, "acpi.fan", sizeof f->key);
+    strlcpy(f->name, "Fan speeds", sizeof f->name);
+    f->group = 1;
+    f->unit = UNIT_COUNT;
+    strlcpy(f->reason, "needs ACPI (planned for v0.4)", sizeof f->reason);
+    strlcpy(s->cpu_brand, "Test CPU", sizeof s->cpu_brand);
+    s->cpus = 4;
+}
+
+static void test_report(void)
+{
+    make_snapshot(&hand);
+    struct diag_input in = { .snap = &hand, .irq_storm_line = 0xFF };
+    diagnose(&in, &hand);
+    CHECK(hand.verdict == VERDICT_HEALTHY, "a healthy snapshot: %s",
+          verdict_name((enum verdict)hand.verdict));
+    bool fans = false;
+    for (uint32_t i = 0; i < hand.finding_count; i++)
+        if (hand.findings[i].severity == SEV_UNCHECKED && strcmp(hand.findings[i].title, "Fans") == 0)
+            fans = true;
+    CHECK(fans, "fans are listed as cannot-be-checked");
+    static char text[64 * 1024];
+    size_t n = report_build(&hand, NULL, "test", text, sizeof text);
+    CHECK(n == strlen(text) && n > 200, "report length %zu", n);
+    CHECK(strstr(text, "Kovalen System Monitor report") != NULL, "report title");
+    CHECK(strstr(text, "2026-12-05 00:00:00") != NULL, "report date");
+    CHECK(strstr(text, "Package temperature") != NULL && strstr(text, "54.5 \xC2\xB0""C") != NULL &&
+          strstr(text, "71.3 \xC2\xB0""C") != NULL, "temperature row");
+    CHECK(strstr(text, "TjMax 100 C (MSR 0x1A2)") != NULL, "range source in the report");
+    CHECK(strstr(text, "0.500 - 1.520 V") != NULL, "voltage range");
+    CHECK(strstr(text, "unavailable (needs ACPI (planned for v0.4))") != NULL, "fan row");
+    CHECK(strstr(text, "Healthy") != NULL, "verdict in the report");
+    CHECK(strstr(text, "Not read.") != NULL, "no inventory said");
+    CHECK(strstr(text, "serial numbers left out") != NULL, "masking said");
+    /* Cut short: still terminated, never past the buffer. */
+    char small[100];
+    memset(small, 'Z', sizeof small);
+    n = report_build(&hand, NULL, "test", small, 64);
+    CHECK(n <= 63 && small[n] == '\0' && small[64] == 'Z', "a short buffer: %zu", n);
+    n = report_build(NULL, NULL, "test", text, sizeof text);
+    CHECK(strstr(text, "No sample was taken") != NULL, "no snapshot");
+    /* A red sensor makes it a problem. */
+    hand.sensors[0].value = 104000;
+    hand.sensors[0].status = (uint8_t)classify(&hand.sensors[0].range, UNIT_CELSIUS, true,
+                                               104000, 10);
+    diagnose(&in, &hand);
+    CHECK(hand.verdict == VERDICT_PROBLEM, "a red sensor: %s",
+          verdict_name((enum verdict)hand.verdict));
+    struct log_counts lc;
+    log_scan("[  OK  ] Kernel symbols: 9 functions, so crash reports show names\n"
+             "[ WARN ] b\n[FAILED] disk c\n"
+             "[ WARN ] Program 'crashme' (process 7) crashed: page fault at 0x0\n"
+             "*** KERNEL CRASH *** KERNEL PANIC\n", &lc);
+    CHECK(lc.warnings == 2 && lc.errors == 1 && lc.panics == 1 && lc.crashes == 1 &&
+          lc.program_crashes == 1, "log counts %u %u %u %u %u", lc.warnings, lc.errors,
+          lc.panics, lc.crashes, lc.program_crashes);
+    EXPECT_TEXT(lc.last_error, "[FAILED] disk c");
+    log_scan(NULL, &lc);
+    CHECK(lc.warnings == 0 && lc.errors == 0, "no log");
+}
+
+/* ---------------------------------------- the snapshot swap, threaded -- */
+
+#define SWAP_ROUNDS 400
+
+static volatile bool writer_done;
+
+static void fill(struct snapshot *s, uint64_t round)
+{
+    /* Everything derived from `round`, so a reader can tell a whole
+     * snapshot from a torn one. */
+    s->uptime_ms = round;
+    s->sensor_count = SENSORS_MAX;
+    for (uint32_t i = 0; i < SENSORS_MAX; i++) {
+        s->sensors[i].value = (int64_t)round;
+        s->sensors[i].min = (int64_t)round * 2;
+        if (i % 16 == 0)
+            yield();                    /* invite the reader in mid-write */
+    }
+    s->events_total = round * 3;
+}
+
+static int writer_main(void *argument)
+{
+    (void)argument;
+    for (uint64_t round = 1; round <= SWAP_ROUNDS; round++) {
+        struct snapshot *s = snapshot_begin_write();
+        fill(s, round);
+        snapshot_publish(s);
+    }
+    writer_done = true;
+    return 0;
+}
+
+static void test_snapshots(void)
+{
+    writer_done = false;
+    thread_t thread;
+    int err = thread_create_sized(&thread, writer_main, NULL, 64 * 1024);
+    CHECK(err == 0, "writer thread: %d", err);
+    if (err != 0)
+        return;
+    uint64_t last_seq = 0, reads = 0, torn = 0, backwards = 0;
+    uint64_t deadline = uptime_ms() + 20000;
+    while (uptime_ms() < deadline) {
+        bool done = writer_done;
+        const struct snapshot *s = snapshot_acquire();
+        if (s != NULL) {
+            reads++;
+            if (s->seq < last_seq)
+                backwards++;
+            last_seq = s->seq;
+            uint64_t round = s->uptime_ms;
+            bool whole = s->events_total == round * 3 && s->sensor_count == SENSORS_MAX;
+            for (uint32_t i = 0; whole && i < SENSORS_MAX; i++) {
+                if (s->sensors[i].value != (int64_t)round || s->sensors[i].min != (int64_t)round * 2)
+                    whole = false;
+                if (i % 32 == 0)
+                    yield();            /* let the writer run while we hold it */
+            }
+            torn += !whole;
+            snapshot_release(s);
+        }
+        if (done)
+            break;
+        yield();
+    }
+    int code = -1;
+    err = thread_join(thread, &code);
+    CHECK(err == 0 && code == 0, "writer joined");
+    CHECK(writer_done, "the writer finished");
+    CHECK(reads > 0, "read some snapshots");
+    CHECK(torn == 0, "%lu of %lu snapshots were torn", (unsigned long)torn, (unsigned long)reads);
+    CHECK(backwards == 0, "the sequence went back %lu times", (unsigned long)backwards);
+    const struct snapshot *s = snapshot_acquire();
+    CHECK(s != NULL && s->uptime_ms == SWAP_ROUNDS, "the newest is the last written");
+    if (s != NULL)
+        snapshot_release(s);
+}
+
+int selftest_run(void)
+{
+    static const struct { const char *name; void (*run)(void); } tests[] = {
+        { "ranges", test_ranges }, { "statistics", test_stats }, { "rings", test_rings },
+        { "formatting", test_formatting }, { "registers", test_registers },
+        { "answers", test_answers }, { "report", test_report }, { "snapshots", test_snapshots },
+    };
+    printf("sysmon self-test\n");
+    for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
+        int before = failures, before_checks = checks;
+        tests[i].run();
+        printf("  %-12s %3d checks  %s\n", tests[i].name, checks - before_checks,
+               failures == before ? "ok" : "FAILED");
+    }
+    printf("sysmon self-test: %d checks, %d failed\n", checks, failures);
+    return failures;
+}

@@ -1,0 +1,538 @@
+/*
+ * sysmon.h - the System Monitor: what its parts share.
+ *
+ * The System Monitor shows everything the machine says about itself:
+ * every sensor (temperatures, clocks, voltage, power, disk health, ...)
+ * with its current, lowest, highest and average value, the range it is
+ * expected to stay in and a colour for how it is doing; an inventory of
+ * the hardware; a list of diagnostics; and a text report to save or copy.
+ *
+ *   model.c      pure arithmetic: units and formatting, ranges and the
+ *                status colours, statistics, ring buffers, turning the
+ *                kernel's raw register values into degrees, volts,
+ *                megahertz and watts, checking the kernel's answers.
+ *                No system calls, no drawing: `sysmon --selftest`
+ *                (selftest.c) feeds it made-up values.
+ *   sample.c     the SAMPLER THREAD: asks the kernel (SYS_HWINFO and the
+ *                ordinary statistics calls) at the refresh rate, keeps
+ *                the statistics and the 10-minute histories, and
+ *                PUBLISHES a finished, immutable snapshot for the window
+ *                to draw (three buffers: one being written, the latest,
+ *                and the one the window is reading - never the same).
+ *                Also the inventory (read once, on demand).
+ *   diagnose.c   the diagnostics and the verdict, from a sample.
+ *   report.c     the text report (Save, Copy, `sysmon --report PATH`).
+ *   ui.c         drawing pieces: icons, status dots, sparklines, graphs.
+ *   main.c       the window, the navigation rail, the top bar, settings,
+ *                and the event loop of the UI THREAD, which only draws.
+ *   view_*.c     the pages: Summary, Sensors, Devices, Diagnostics, Events.
+ *
+ * VALUES
+ * Every value is an int64_t in thousandths of its unit ("milli"): 54.5
+ * degrees is 54500, 1.234 V is 1234, 2600 MHz is 2600000. No floating
+ * point in the arithmetic, so the self-test's answers are exact.
+ *
+ * WHAT IS NOT HERE, AND WHY
+ * Fan speeds, the battery and the AC adapter are read through ACPI
+ * methods (AML), and Kovalen has no AML interpreter yet: they are shown
+ * as "needs ACPI (planned for v0.4)", never guessed (debt K105). The
+ * chipset's (PCH) temperature has no register that is reliable without
+ * ACPI either (K106).
+ */
+#ifndef SYSMON_H
+#define SYSMON_H
+
+#include "kovalen.h"
+#include "clipboard.h"
+#include "gfx/gfx.h"
+#include "gfx/font.h"
+#include "wm/wm.h"
+#include "settings.h"
+#include "look/look.h"
+#include "lib/time.h"
+
+/* ------------------------------------------------------------- model.c -- */
+
+#define RING_LENGTH     600         /* history per sensor: 10 min at 1 s     */
+#define SPARK_LENGTH    48          /* the newest samples, for a sparkline   */
+#define SENSORS_MAX     192
+#define GROUPS_MAX      24
+#define VALUE_INVALID   INT64_MIN   /* "no reading" in a ring                */
+
+enum unit {
+    UNIT_NONE,
+    UNIT_CELSIUS,
+    UNIT_MHZ,
+    UNIT_VOLT,
+    UNIT_WATT,
+    UNIT_PERCENT,
+    UNIT_COUNT,
+    UNIT_PER_SECOND,
+    UNIT_HOURS,
+    UNIT_MINUTES,
+    UNIT_BYTES,
+    UNIT_BYTES_PER_SECOND,
+    UNIT_DBM,
+    UNIT_FLAG,                      /* 0 no, 1 earlier (logged), 2 now      */
+    UNIT_COUNT_
+};
+/* The unit's symbol ("°C"), "" for counts. */
+const char *unit_symbol(enum unit u);
+/* "54.5 °C", "1.234 V", "2600 MHz", "12.3 MB/s"; always with its unit. */
+void format_value(enum unit u, int64_t milli, char *out, size_t size);
+
+/* The status colours. */
+enum status { STATUS_NONE, STATUS_OK, STATUS_WARN, STATUS_BAD };
+const char *status_name(enum status s);     /* "OK", "Near limit", ... */
+
+/*
+ * Where a value is expected to be. low/high are present only with their
+ * flag; WARN_LOW/WARN_HIGH make the last `margin` per cent of the range
+ * before that bound amber (a temperature near its limit), without them
+ * only leaving the range counts (a clock at its maximum is fine). The
+ * source says where the numbers come from: the hardware itself (TjMax,
+ * PL2, WCTEMP...) or a commented table.
+ */
+#define RANGE_LOW       (1u << 0)
+#define RANGE_HIGH      (1u << 1)
+#define RANGE_WARN_LOW  (1u << 2)
+#define RANGE_WARN_HIGH (1u << 3)
+struct range {
+    int64_t  low, high;
+    uint32_t flags;
+    char     source[80];
+};
+void range_set(struct range *r, uint32_t flags, int64_t low, int64_t high, const char *source);
+/* "up to 100.0 °C", "0.500 - 1.520 V", "at least 10.0 %", "" if none. */
+void format_range(const struct range *r, enum unit u, char *out, size_t size);
+enum status classify(const struct range *r, enum unit u, bool valid, int64_t value,
+                     unsigned margin_percent);
+
+/* Statistics since the start or the last reset. */
+struct stats {
+    int64_t  min, max;
+    double   sum;
+    uint64_t count;
+};
+void    stats_reset(struct stats *s);
+void    stats_add(struct stats *s, int64_t value);
+int64_t stats_average(const struct stats *s);
+
+/* A sensor's history: the last RING_LENGTH values, VALUE_INVALID for a
+ * sample without a reading. */
+struct ring {
+    int64_t  values[RING_LENGTH];
+    uint32_t next, count;
+};
+void     ring_clear(struct ring *r);
+void     ring_push(struct ring *r, int64_t value);
+/* Value i, 0 = the oldest kept. */
+int64_t  ring_get(const struct ring *r, uint32_t i);
+/* The newest `max` values into out (oldest first); returns how many. */
+uint32_t ring_tail(const struct ring *r, int64_t *out, uint32_t max);
+
+/* ---- the processor's registers, in units (all pure) ---- */
+
+/* TjMax and the TCC offset (MSR 0x1A2) in degrees; false if unknown. */
+bool cpu_tjmax(const struct hwinfo_cpu *c, int *tjmax, int *offset);
+/* A thermal status register (0x19C / 0x1B1): the temperature, from TjMax
+ * minus its digital readout; false if the reading is not valid. */
+bool therm_celsius_milli(uint64_t therm, int tjmax, int64_t *out);
+/* IA32_PERF_STATUS: the core voltage (bits 47:32 / 8192 V), in mV. */
+int64_t perf_status_millivolts(uint64_t perf_status);
+/* ...and the current ratio (bits 15:8) x 100 MHz, in milli-MHz. */
+int64_t perf_status_mhz_milli(uint64_t perf_status);
+/* Clocks from two readings of one processor: the EFFECTIVE clock (cycles
+ * per second, idle time included) and the ACTIVE clock (while not
+ * halted: APERF/MPERF x TSC rate); false without progress. */
+bool clock_effective_milli(uint64_t aperf0, uint64_t aperf1, uint64_t tsc0, uint64_t tsc1,
+                           uint64_t tsc_hz, int64_t *out);
+bool clock_active_milli(uint64_t aperf0, uint64_t aperf1, uint64_t mperf0, uint64_t mperf1,
+                        uint64_t tsc_hz, int64_t *out);
+/* RAPL: power from two readings of a 32-bit energy counter (wraps). */
+bool rapl_milliwatts(uint64_t rapl_unit, uint64_t energy0, uint64_t energy1,
+                     uint64_t tsc0, uint64_t tsc1, uint64_t tsc_hz, int64_t *out);
+/* MSR_PKG_POWER_LIMIT: PL1/PL2 in mW and whether each is enabled. */
+void rapl_limits(uint64_t rapl_unit, uint64_t limit, int64_t *pl1, bool *pl1_on,
+                 int64_t *pl2, bool *pl2_on);
+/* MSR_PKG_POWER_INFO: the thermal design power in mW. */
+int64_t rapl_tdp(uint64_t rapl_unit, uint64_t power_info);
+/* Ratios from MSR_PLATFORM_INFO / MSR_TURBO_RATIO_LIMIT. */
+unsigned ratio_base(uint64_t platform_info);
+unsigned ratio_min(uint64_t platform_info);
+unsigned ratio_turbo_1core(uint64_t turbo_ratio_limit);
+/* Busy-percent from two tick counts. */
+int64_t load_percent_milli(uint64_t total0, uint64_t idle0, uint64_t total1, uint64_t idle1);
+/* Thermal status bits: 0 no, 1 logged earlier, 2 active now. */
+int flag_state(uint64_t reg, unsigned status_bit);
+/* The names of the throttling reasons set in perf_limit_reasons (bits
+ * 15:0 now, 31:16 logged): "PL1, thermal", "" if none. */
+void perf_limit_names(uint64_t reasons, bool logged, char *out, size_t size);
+
+/* ---- checking the kernel's answers ---- */
+
+/*
+ * A SYS_HWINFO answer: `rc` bytes into a structure of `size` bytes whose
+ * header is at `h`. True if it can be used; otherwise *why says why
+ * ("the kernel answered 8 bytes", "an unknown layout version 7"). Fields
+ * past the bytes written are zeroed, every string field must be fixed up
+ * by the caller with terminate().
+ */
+bool answer_ok(long rc, void *answer, size_t size, char *why, size_t why_size);
+/* Make sure a fixed-size string field ends inside itself. */
+void terminate(char *field, size_t size);
+#define TERMINATE(f) terminate((f), sizeof (f))
+/* Repair the counts in a CPU answer that would read past its arrays. */
+void cpu_answer_fix(struct hwinfo_cpu *c);
+
+/* How many bits are set. */
+unsigned bit_count(uint64_t v);
+
+/* Format helpers. */
+void format_bytes(uint64_t bytes, char *out, size_t size);     /* "15.8 GiB" */
+void format_duration(uint64_t ms, char *out, size_t size);     /* "2 h 05 min" */
+/* "a1:b2:..." or "(root only)" when every byte is 0 and it was masked. */
+void format_mac(const uint8_t mac[6], bool masked, char *out, size_t size);
+
+/* ----------------------------------------------------- sensors and data -- */
+
+/* One sensor as the window sees it (sample.c fills these). */
+struct sensor {
+    char     key[32];               /* stable: "cpu.core3.temp"              */
+    char     name[48];              /* "Core 3"                              */
+    char     reason[80];            /* why not available ("" if it is)       */
+    uint8_t  group;                 /* index into snapshot.groups            */
+    uint8_t  unit;                  /* enum unit                             */
+    uint8_t  status;                /* enum status                           */
+    bool     valid;                 /* a current reading                     */
+    bool     has_stats;             /* min/max/avg mean something            */
+    int64_t  value, min, max, avg;
+    struct range range;
+    uint16_t spark_count;
+    int64_t  spark[SPARK_LENGTH];
+};
+
+struct group {
+    char    name[48];               /* "Processor"                           */
+    char    detail[80];             /* "Intel(R) Core(TM) i7-10750H"         */
+};
+
+/* A diagnostic finding. */
+enum severity { SEV_OK, SEV_INFO, SEV_ATTENTION, SEV_PROBLEM, SEV_UNCHECKED };
+#define FINDINGS_MAX 48
+struct finding {
+    uint8_t severity;
+    char    area[24];               /* "Processor", "Storage", ...           */
+    char    title[96];
+    char    detail[240];
+};
+
+/* An event: a sensor that left (or came back into) its range. */
+#define EVENTS_MAX 128
+struct event {
+    uint64_t uptime_ms;
+    int64_t  unix_time;
+    uint8_t  from, to;              /* enum status                           */
+    uint8_t  unit;
+    int64_t  value;
+    char     name[64];              /* "Processor: Core 3"                   */
+};
+
+enum verdict { VERDICT_HEALTHY, VERDICT_ATTENTION, VERDICT_PROBLEM };
+
+/* Everything the window draws, finished and never changed once
+ * published. */
+struct snapshot {
+    uint64_t seq;                   /* 1, 2, ... (0: none yet)              */
+    uint64_t uptime_ms;
+    int64_t  unix_time;
+    uint32_t interval_ms;           /* the refresh rate it was taken at     */
+    uint32_t sample_cost_us;        /* how long the sample took             */
+    bool     root;                  /* run by root: serials, the kernel log */
+    uint32_t group_count;
+    struct group groups[GROUPS_MAX];
+    uint32_t sensor_count;
+    struct sensor sensors[SENSORS_MAX];
+    uint32_t finding_count;
+    struct finding findings[FINDINGS_MAX];
+    uint8_t  verdict;
+    uint32_t event_count;           /* newest last                          */
+    struct event events[EVENTS_MAX];
+    uint64_t events_total;
+    /* Identity, for the Summary. */
+    char     cpu_brand[64];
+    char     cpu_vendor[16];
+    char     hypervisor[16];
+    char     cpu_error[96];         /* why the processor could not be read  */
+    uint32_t cpus;
+    uint64_t microcode;
+    bool     microcode_valid;
+    unsigned ratio_base, ratio_min, ratio_turbo;    /* 0 unknown            */
+    int      tjmax;                 /* 0 unknown                            */
+    int64_t  pl1_mw, pl2_mw, tdp_mw; /* 0 unknown                           */
+    uint64_t ram_total, ram_available;
+    uint64_t uptime_system_ms;
+};
+
+/* The hardware inventory: read once (and on "Refresh"), slow data. */
+#define NVME_MAX 8
+struct inventory {
+    uint64_t generation;            /* 1, 2, ... (0: not read yet)          */
+    uint64_t read_ms;
+    bool     root;
+    char     smbios_error[96], acpi_error[96], pci_error[96], usb_error[96];
+    char     system_error[96], disks_error[96], net_error[96], audio_error[96];
+    char     display_error[96], wifi_error[96], cpu_error[96];
+    struct hwinfo_smbios smbios;
+    struct hwinfo_acpi   acpi;
+    struct hwinfo_pci    pci;
+    struct hwinfo_usb    usb;
+    struct hwinfo_system system;
+    struct hwinfo_cpu    cpu;
+    uint32_t nvme_count;
+    struct hwinfo_nvme   nvme[NVME_MAX];
+    uint32_t disk_count;
+    struct disk_io       disks[DISK_MAX];
+    uint32_t net_count;
+    struct net_adapter_info net[NET_ADAPTERS_MAX];
+    struct audio_info    audio;
+    bool                 audio_present;
+    struct display_info  display;
+    struct net_wifi_status wifi;
+};
+
+/* ------------------------------------------------------------ sample.c -- */
+
+/* Refresh rates the window offers. */
+#define RATE_COUNT 5
+extern const uint32_t rate_ms[RATE_COUNT];          /* 250 ... 5000 */
+extern const char *const rate_names[RATE_COUNT];    /* "250 ms" ... */
+
+/* Start the sampler thread (0 or a negative error) and stop it. */
+int  sampler_start(uint32_t interval_ms, unsigned margin_percent);
+void sampler_stop(void);
+/* Settings, applied on the next sample (at once: the sampler is woken). */
+void sampler_set_interval(uint32_t interval_ms);
+void sampler_set_margin(unsigned margin_percent);
+void sampler_reset_stats(void);         /* min/max/avg and the event log */
+void sampler_refresh_inventory(void);   /* read the inventory again */
+
+/* The newest snapshot (NULL before the first); keep it until released.
+ * Only one may be held at a time (the UI thread's). */
+const struct snapshot *snapshot_acquire(void);
+void snapshot_release(const struct snapshot *s);
+uint64_t snapshot_latest_seq(void);     /* cheap: has anything changed? */
+
+/* The inventory, the same way (NULL until first read). */
+const struct inventory *inventory_acquire(void);
+void inventory_release(const struct inventory *inv);
+uint64_t inventory_latest_generation(void);
+
+/* A sensor's full history (copied under the sampler's lock): up to
+ * RING_LENGTH values, oldest first; returns how many. */
+uint32_t sensor_history(const char *key, int64_t *out, uint32_t max);
+
+/* For `--report` and the self-test: take samples on this thread. */
+void sampler_run_once(void);            /* one sample, published */
+void sampler_read_inventory_now(void);  /* the inventory, published */
+
+/* The kernel log (root only), its last read; "" otherwise. */
+size_t sampler_log_copy(char *out, size_t size);
+
+/* The self-test's view of the triple buffer (selftest.c). */
+struct snapshot *snapshot_begin_write(void);
+void snapshot_publish(struct snapshot *s);
+
+/* ---------------------------------------------------------- diagnose.c -- */
+
+/*
+ * Inputs the diagnostics look at beyond the sensors (sample.c fills it).
+ */
+struct diag_input {
+    const struct snapshot *snap;            /* sensors, events             */
+    const struct hwinfo_cpu *cpu;           /* raw: the throttling bits    */
+    bool     cpu_valid;
+    const struct hwinfo_system *system;
+    bool     system_valid;
+    const struct hwinfo_nvme *nvme;
+    uint32_t nvme_count;
+    const struct disk_io *disks;
+    uint32_t disk_count;
+    const struct net_adapter_info *net;
+    uint32_t net_count;
+    const char *log;                        /* kernel log text, NULL: not root */
+    uint32_t log_warnings, log_failures;    /* SYS_SYSTEM_INFO counts      */
+    uint64_t ram_total, ram_available;
+    uint64_t failed_allocations;
+    /* Program trends (sample.c): the busiest program over the last
+     * minute and the fastest-growing one over ten. */
+    char     hog_name[64];
+    int64_t  hog_pid;
+    int64_t  hog_permille;                  /* of one processor            */
+    uint64_t hog_seconds;                   /* how long above 90 %         */
+    char     grow_name[64];
+    int64_t  grow_pid;
+    uint64_t grow_from, grow_to;            /* bytes, over grow_minutes    */
+    uint64_t grow_minutes;
+    uint64_t irq_storm_line;                /* 0xFF none                   */
+    uint64_t irq_storm_rate;
+};
+/* Fill snap->findings and snap->verdict. */
+void diagnose(const struct diag_input *in, struct snapshot *snap);
+const char *verdict_name(enum verdict v);
+const char *severity_name(enum severity s);
+/* Counts in a kernel log text: lines with [ WARN ], [FAILED]/[ERROR],
+ * the kernel's crash marker ("*** KERNEL CRASH ***", "KERNEL PANIC"),
+ * programs that crashed, Wi-Fi firmware restarts. */
+struct log_counts {
+    uint32_t warnings, errors, panics, crashes, program_crashes, wifi_restarts;
+    char     last_error[120];
+};
+void log_scan(const char *log, struct log_counts *out);
+
+/* ------------------------------------------------------------ report.c -- */
+
+/* The whole report as text; returns its length (cut to size - 1). */
+size_t report_build(const struct snapshot *snap, const struct inventory *inv,
+                    const char *program_version, char *out, size_t size);
+/* Write it to `path` (creating ~/Documents when it is the default
+ * place). 0 or a negative error. */
+int report_save(const char *path, const char *text, size_t length);
+/* The default name: ~/Documents/sysmon-YYYYMMDD-HHMMSS.txt. */
+int report_default_path(char *out, size_t size, int64_t unix_time);
+/* Names for PCI classes, NVMe warnings, ... shared with the views. */
+const char *chassis_name(uint8_t type);
+const char *memory_type_name(uint8_t type);
+const char *usb_speed_name(uint8_t speed);
+const char *iommu_state_name(uint8_t code);
+void nvme_warning_names(uint8_t bits, char *out, size_t size);
+
+/* ------------------------------------------------------------ selftest.c */
+
+int selftest_run(void);
+
+/* ---------------------------------------------------------------- ui ---- */
+
+enum page { PAGE_SUMMARY, PAGE_SENSORS, PAGE_DEVICES, PAGE_DIAGNOSTICS, PAGE_EVENTS,
+            PAGE_COUNT };
+
+struct fonts {
+    const struct gfx_font *small, *normal, *bold, *medium, *title, *mono;
+};
+extern struct fonts fonts;
+void ui_init(void);
+
+#define COLOR_BACKGROUND    LOOK_SIDEBAR
+#define COLOR_PANEL         LOOK_WINDOW
+#define COLOR_GRAPH         gfx_rgb(0x1E, 0x1E, 0x1E)
+#define COLOR_SELECTED      gfx_rgba(0x2D, 0x7D, 0xD2, 0x70)
+#define COLOR_NONE          gfx_rgb(0x80, 0x80, 0x80)
+
+uint32_t status_color(enum status s);
+uint32_t severity_color(enum severity s);
+void draw_status_dot(struct gfx_surface *s, int32_t cx, int32_t cy, enum status st);
+void draw_sparkline(struct gfx_surface *s, struct gfx_rect r, const int64_t *values,
+                    uint32_t count, uint32_t color);
+/* A history graph with its range drawn as bands; values oldest first. */
+void draw_history(struct gfx_surface *s, struct gfx_rect r, const int64_t *values,
+                  uint32_t count, const struct range *range, enum unit u, uint32_t color);
+void icon_page(struct gfx_surface *s, enum page p, int32_t x, int32_t y, int32_t size,
+               uint32_t color);
+void icon_menu(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
+void icon_search(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
+void icon_chevron_right(struct gfx_surface *s, int32_t x, int32_t y, bool open, uint32_t color);
+void fill_top_left_rounded(struct gfx_surface *s, struct gfx_rect r, int32_t radius,
+                           uint32_t fill, uint32_t stroke);
+
+/* The window's layout (main.c). */
+#define TOP_HEIGHT  48
+struct layout {
+    struct gfx_rect all, top, nav, content, header, body;
+    struct gfx_rect close;                          /* standalone only    */
+    struct gfx_rect nav_items[PAGE_COUNT];
+    bool nav_labels;
+    struct gfx_rect rates[RATE_COUNT];              /* the refresh choice */
+    struct gfx_rect reset, save, copy;              /* top bar buttons    */
+    struct gfx_rect message;
+};
+void layout_compute(const struct gfx_surface *s, struct layout *l);
+
+#define DIRTY_TOP      (1u << 0)
+#define DIRTY_NAV      (1u << 1)
+#define DIRTY_CONTENT  (1u << 2)
+#define DIRTY_ALL      (DIRTY_TOP | DIRTY_NAV | DIRTY_CONTENT)
+
+/* What the UI thread keeps (main.c). */
+struct app {
+    struct wm_window *window;
+    bool     quit, visible;
+    enum page page;
+    unsigned rate;                  /* index into rate_ms                    */
+    unsigned margin;                /* amber within this many per cent       */
+    const struct snapshot *snap;    /* the one being drawn (held)            */
+    const struct inventory *inv;    /* held                                  */
+    int      hover_nav, hover_rate, hover_button;
+    char     message[160];
+    bool     message_error;
+    uint64_t message_until;
+    uint64_t draw_cost_us;
+    /* Sensors page. */
+    int64_t  sensor_scroll;         /* pixels                                */
+    char     sensor_selected[32];   /* key of the selected sensor, "" none   */
+    uint32_t collapsed;             /* bit = group index folded              */
+    int      sensor_hover;          /* visible row index, -1                 */
+    bool     dragging;
+    int32_t  drag_offset;
+    struct look_scrollbar scrollbar;
+    int      hover_margin;
+    /* Devices page. */
+    char     search[48];
+    bool     search_focused;
+    int64_t  device_scroll;
+    int      device_selected;       /* row index in the filtered list, -1    */
+    int      device_hover;
+    /* Diagnostics / Events / Summary pages. */
+    int64_t  diag_scroll, events_scroll, summary_scroll;
+};
+extern struct app app;
+void app_invalidate(unsigned what);
+void app_message(bool error, const char *format, ...) PRINTF_FORMAT(2, 3);
+
+/* The pages. Each draws into l->body and takes the pointer and keys;
+ * pointer/key return true when the page changed (redraw). */
+void summary_draw(struct gfx_surface *s, const struct layout *l);
+bool summary_pointer(const struct layout *l, const struct input_event *e);
+void sensors_draw(struct gfx_surface *s, const struct layout *l);
+bool sensors_pointer(const struct layout *l, const struct input_event *e);
+bool sensors_key(const struct layout *l, const struct input_event *e);
+void devices_draw(struct gfx_surface *s, const struct layout *l);
+bool devices_pointer(const struct layout *l, const struct input_event *e);
+bool devices_key(const struct layout *l, const struct input_event *e);
+void diagnostics_draw(struct gfx_surface *s, const struct layout *l);
+bool diagnostics_pointer(const struct layout *l, const struct input_event *e);
+void events_draw(struct gfx_surface *s, const struct layout *l);
+bool events_pointer(const struct layout *l, const struct input_event *e);
+/* Scroll helper the list pages share: wheel and keys on a pixel offset. */
+bool scroll_by(int64_t *scroll, int64_t delta, int64_t total, int64_t visible);
+/* The height a wrapped paragraph needs at this width. */
+int32_t text_height(const struct gfx_font *font, int32_t width, const char *text);
+/* "Label      value" on one line: the label grey in label_w pixels. */
+void draw_key_value(struct gfx_surface *s, int32_t x, int32_t y, int32_t label_w, int32_t w,
+                    const char *label, const char *value, uint32_t value_color);
+/* The wheel and the keys on a page that only scrolls (Summary,
+ * Diagnostics, Events); `total` is what the page measured last time. */
+bool page_scroll_pointer(int64_t *scroll, int64_t total, const struct layout *l,
+                         const struct input_event *e);
+
+/* The device list (view_devices.c builds it from the inventory; also
+ * the report's inventory section). */
+struct device_row {
+    char category[16];              /* "PCI", "USB", "Storage", ...         */
+    char name[72];
+    char detail[96];
+    char extra[512];                /* "Label: value" lines for the details  */
+};
+/* All rows for the inventory (rows up to max); returns how many there are. */
+size_t devices_build(const struct inventory *inv, struct device_row *rows, size_t max);
+
+#endif

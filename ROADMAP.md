@@ -825,3 +825,31 @@ and tested (KTESTs, `nettest`, host fuzzers - `make test`):
 Open (PLAN debt K30-K38): ARP and DHCP can't be authenticated on a LAN,
 no protected management frames (deauthentication attacks), no SYN
 cookies, the Wi-Fi state machine isn't host-fuzzed yet.
+
+**System Monitor (owner's request; `sysmon`, SYS_HWINFO 81)**
+- [x] `SYS_HWINFO`: read-only sensors and inventory. Processor registers
+      read only when CPUID (and family/model) says they exist, through a
+      fault-safe `rdmsr` (an exception-table entry: a #GP becomes an error,
+      never a crash); per-CPU registers read by each CPU in its own timer
+      tick, no IPIs, at most at the refresh rate asked. SMBIOS (bounded
+      parser, host fuzzer `smbios`), ACPI table list, PCI, USB, NVMe
+      Identify + SMART/Health (log 0x02) + Error Information (log 0x01)
+      only, interrupt counts, the kernel log (root). Serials, UUIDs and
+      the log are root only. Nothing is ever written to an MSR, the EC,
+      SMBus, PCI configuration space or a device
+- [x] The app: a sampler thread publishes finished snapshots (three
+      buffers), the window only draws. Sensors (tree by device, current /
+      min / max / average / expected range with its source / status,
+      sparklines, a 10-minute graph per sensor, an amber margin to set),
+      Summary (identity, kernel, the verdict Healthy / Attention / Problem
+      with reasons), Devices (searchable inventory with details),
+      Diagnostics (every check, and "cannot be checked yet" for fans,
+      battery, AC adapter, chipset), Events; refresh 250 ms - 5 s; Save
+      (`~/Documents/sysmon-YYYYMMDD-HHMMSS.txt`), Copy, Reset
+- [x] `sysmon --selftest` (139 checks) and `sysmon --report PATH`, both run
+      by KTESTs; KTESTs for the register plans (Legion, VM, AMD, unknown
+      model), the fault path, damaged SMBIOS tables and the masking
+- [ ] On the Legion: temperatures against TjMax 100 °C, PL1 45 W / PL2 from
+      the firmware, the NVMe's SMART, the AX201 in Devices
+- [ ] Fans, battery and the AC adapter after the AML interpreter (v0.4,
+      K105); chipset temperature (K106); AMD sensors (K107)

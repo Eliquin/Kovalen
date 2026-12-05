@@ -354,6 +354,29 @@ def task_manager(path):
     finish(img, path)
 
 
+def system_monitor(path):
+    """System Monitor: a dark tile with a gauge (green, amber, red) and a pulse line."""
+    img = canvas()
+    shape = Image.new("L", img.size, 0)
+    ImageDraw.Draw(shape).rounded_rectangle([s(5), s(5), s(43), s(43)], radius=s(8), fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (52, 64, 84, 255),
+                                                 (24, 30, 42, 255)), shape))
+    d = ImageDraw.Draw(img)
+    box = [s(11), s(11), s(37), s(37)]
+    d.arc(box, 180, 250, fill=(76, 195, 110, 255), width=s(3.5))       # in range
+    d.arc(box, 254, 310, fill=(240, 180, 60, 255), width=s(3.5))       # near a limit
+    d.arc(box, 314, 360, fill=(229, 75, 75, 255), width=s(3.5))        # out of range
+    cx, cy = 24, 24
+    angle = math.radians(235)
+    d.line([(s(cx), s(cy)), (s(cx + 10 * math.cos(angle)), s(cy + 10 * math.sin(angle)))],
+           fill=(240, 244, 250, 255), width=s(2))
+    d.ellipse([s(cx - 2.5), s(cy - 2.5), s(cx + 2.5), s(cy + 2.5)], fill=(240, 244, 250, 255))
+    pulse = [(11, 33), (18, 33), (21, 28), (24, 38), (27, 31), (29, 33), (37, 33)]
+    d.line([(s(x), s(y)) for x, y in pulse], fill=(120, 190, 255, 255), width=s(1.6),
+           joint="curve")
+    finish(img, path)
+
+
 def calculator(path):
     """Calculator: a dark body, a display and a grid of keys."""
     img = canvas()
@@ -562,6 +585,7 @@ def main():
     notepad(f"{out}/notepad.bmp")
     paint(f"{out}/paint.bmp")
     task_manager(f"{out}/taskmgr.bmp")
+    system_monitor(f"{out}/sysmon.bmp")
     music(f"{out}/music.bmp")
     calculator(f"{out}/calc.bmp")
     terminal(f"{out}/terminal.bmp")

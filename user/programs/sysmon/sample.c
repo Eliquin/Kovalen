@@ -1,0 +1,1396 @@
+/*
+ * sample.c - the sampler thread: asks the kernel, keeps the statistics
+ * and histories, and publishes finished snapshots. See sysmon.h.
+ *
+ * TWO THREADS, NO SHARED HALF-WRITTEN DATA
+ * The sampler thread does every system call. It builds a whole snapshot
+ * (every sensor's value, minimum, maximum, average, status, sparkline;
+ * the diagnostics; the event log) in a buffer nobody else looks at, and
+ * then publishes it with one assignment under the lock. There are three
+ * buffers: the one being written, the latest published one, and the one
+ * the window is reading (held from snapshot_acquire to _release). The
+ * writer always takes a buffer that is neither of the other two, so the
+ * window never sees a snapshot change under it and the sampler never
+ * waits for the window to finish drawing. The inventory (slow, read once
+ * and on demand) is published the same way with two buffers.
+ *
+ * The statistics and the 10-minute rings belong to this thread; the lock
+ * is held only while they change (microseconds) so the window can copy
+ * one sensor's history for its graph (sensor_history).
+ *
+ * COST
+ * One sample is a handful of system calls: SYS_HWINFO for the processor
+ * (each processor reads its own registers on its next timer tick), the
+ * NVMe health (the kernel answers from its own copy unless a second has
+ * passed), interrupts; the ordinary statistics calls. At most once per
+ * refresh interval (default 1 s); the system information every 5 s and
+ * the kernel log every 10 s.
+ */
+#include "sysmon.h"
+
+const uint32_t rate_ms[RATE_COUNT] = { 250, 500, 1000, 2000, 5000 };
+const char *const rate_names[RATE_COUNT] = { "250 ms", "500 ms", "1 s", "2 s", "5 s" };
+
+/* ------------------------------------------------------- shared state -- */
+
+static mutex_t lock = MUTEX_INIT;
+static cond_t wake = COND_INIT;
+static struct snapshot buffers[3];
+static int latest = -1, reading = -1;
+static volatile uint64_t published_seq;
+static struct inventory inventories[2];
+static int inv_latest = -1, inv_reading = -1;
+static volatile uint64_t inv_generation;
+
+static uint32_t interval_ms = 1000;
+static unsigned margin = 10;
+static bool reset_wanted, inventory_wanted, stop_wanted, poke;
+static thread_t thread;
+static bool running;
+
+/* ----------------------------------------------- sensor bookkeeping -- */
+
+/* What the sampler remembers about a sensor between samples (by key). */
+struct tracked {
+    char     key[32];
+    struct stats stats;
+    struct ring ring;
+    uint8_t  status;                /* last sample's                         */
+    bool     seen_status;
+};
+static struct tracked tracked[SENSORS_MAX];
+static uint32_t tracked_count;
+static struct event events[EVENTS_MAX];
+static uint32_t event_count;
+static uint64_t events_total;
+
+static struct tracked *track(const char *key, uint32_t hint)
+{
+    if (hint < tracked_count && strcmp(tracked[hint].key, key) == 0)
+        return &tracked[hint];
+    for (uint32_t i = 0; i < tracked_count; i++)
+        if (strcmp(tracked[i].key, key) == 0)
+            return &tracked[i];
+    if (tracked_count == SENSORS_MAX)
+        return NULL;
+    struct tracked *t = &tracked[tracked_count++];
+    memset(t, 0, sizeof *t);
+    strlcpy(t->key, key, sizeof t->key);
+    stats_reset(&t->stats);
+    ring_clear(&t->ring);
+    return t;
+}
+
+static void event_add(const struct sensor *sen, const struct snapshot *snap, uint8_t from,
+                      uint8_t to)
+{
+    if (event_count == EVENTS_MAX) {
+        memmove(events, events + 1, sizeof events[0] * (EVENTS_MAX - 1));
+        event_count--;
+    }
+    struct event *e = &events[event_count++];
+    events_total++;
+    e->uptime_ms = snap->uptime_ms;
+    e->unix_time = snap->unix_time;
+    e->from = from;
+    e->to = to;
+    e->unit = sen->unit;
+    e->value = sen->value;
+    snprintf(e->name, sizeof e->name, "%s: %s", snap->groups[sen->group].name, sen->name);
+}
+
+/* ------------------------------------------------- building a sample -- */
+
+static int group_add(struct snapshot *s, const char *name, const char *detail)
+{
+    if (s->group_count == GROUPS_MAX)
+        return GROUPS_MAX - 1;
+    struct group *g = &s->groups[s->group_count];
+    strlcpy(g->name, name, sizeof g->name);
+    strlcpy(g->detail, detail != NULL ? detail : "", sizeof g->detail);
+    return (int)s->group_count++;
+}
+
+static struct sensor scratch_sensor;     /* where an overflowing sensor goes */
+
+static struct sensor *sensor_add(struct snapshot *s, int group, const char *key,
+                                 const char *name, enum unit u)
+{
+    if (s->sensor_count == SENSORS_MAX) {
+        memset(&scratch_sensor, 0, sizeof scratch_sensor);
+        return &scratch_sensor;
+    }
+    struct sensor *sen = &s->sensors[s->sensor_count++];
+    memset(sen, 0, sizeof *sen);
+    strlcpy(sen->key, key, sizeof sen->key);
+    strlcpy(sen->name, name, sizeof sen->name);
+    sen->group = (uint8_t)group;
+    sen->unit = (uint8_t)u;
+    return sen;
+}
+
+static void sensor_set(struct sensor *sen, int64_t value)
+{
+    sen->valid = true;
+    sen->value = value;
+}
+
+static void sensor_na(struct sensor *sen, const char *reason)
+{
+    sen->valid = false;
+    strlcpy(sen->reason, reason, sizeof sen->reason);
+}
+
+/* After all sensors: statistics, rings, status, events, sparklines. */
+static void finalize(struct snapshot *s, bool reset)
+{
+    mutex_lock(&lock);
+    if (reset) {
+        for (uint32_t i = 0; i < tracked_count; i++) {
+            stats_reset(&tracked[i].stats);
+            ring_clear(&tracked[i].ring);
+            tracked[i].seen_status = false;
+        }
+        event_count = 0;
+        events_total = 0;
+    }
+    for (uint32_t i = 0; i < s->sensor_count; i++) {
+        struct sensor *sen = &s->sensors[i];
+        struct tracked *t = track(sen->key, i);
+        sen->status = (uint8_t)classify(&sen->range, (enum unit)sen->unit, sen->valid,
+                                        sen->value, margin);
+        if (t == NULL)
+            continue;
+        if (sen->valid)
+            stats_add(&t->stats, sen->value);
+        ring_push(&t->ring, sen->valid ? sen->value : VALUE_INVALID);
+        sen->has_stats = t->stats.count > 0;
+        if (sen->has_stats) {
+            sen->min = t->stats.min;
+            sen->max = t->stats.max;
+            sen->avg = stats_average(&t->stats);
+        }
+        sen->spark_count = (uint16_t)ring_tail(&t->ring, sen->spark, SPARK_LENGTH);
+        /* Events: entering amber or red, and coming back. */
+        if (sen->valid && sen->status != STATUS_NONE) {
+            uint8_t before = t->seen_status ? t->status : STATUS_OK;
+            if (sen->status != before && (sen->status >= STATUS_WARN || before >= STATUS_WARN))
+                event_add(sen, s, before, sen->status);
+            t->status = sen->status;
+            t->seen_status = true;
+        }
+    }
+    s->event_count = event_count;
+    memcpy(s->events, events, sizeof events[0] * event_count);
+    s->events_total = events_total;
+    mutex_unlock(&lock);
+}
+
+/* ----------------------------------------------------- the raw state -- */
+
+static struct hwinfo_cpu cpu_now, cpu_prev;
+static bool cpu_valid, cpu_prev_valid;
+static char cpu_why[96];
+static struct cpu_stats cs_now[CPU_STATS_MAX], cs_prev[CPU_STATS_MAX];
+static long cs_count, cs_prev_count;
+static struct hwinfo_interrupts irq_now, irq_prev;
+static bool irq_valid, irq_prev_valid;
+static uint64_t irq_ms, irq_prev_ms;
+static struct hwinfo_nvme nvme[NVME_MAX];
+static char nvme_why[NVME_MAX][96];
+static uint32_t nvme_count;
+static struct disk_io disks_now[DISK_MAX], disks_prev[DISK_MAX];
+static long disk_count, disk_prev_count;
+static struct net_adapter_info net_now[NET_ADAPTERS_MAX], net_prev[NET_ADAPTERS_MAX];
+static long net_count, net_prev_count;
+static uint64_t io_ms, io_prev_ms;
+static struct net_wifi_status wifi;
+static bool wifi_valid;
+static struct hwinfo_system system;
+static bool system_valid;
+static uint64_t system_ms;
+static char log_text[HWINFO_LOG_MAX];
+static bool log_valid;
+static uint64_t log_ms;
+static struct system_info sysinfo;
+static struct memory_stats memory;
+static bool memory_valid;
+static bool am_root, identity_known;
+static uint64_t sample_count;
+
+/* Program trends. */
+#define TRACK_PROCS 64
+#define GROW_POINTS 11              /* one a minute: ten minutes of growth */
+struct proc_track {
+    int64_t  pid;
+    char     name[64];
+    uint64_t cpu_ms, seen_ms;
+    uint64_t busy_ms;               /* continuously above 90 % of a CPU      */
+    int64_t  permille;
+    uint64_t mem[GROW_POINTS];
+    uint32_t mem_count;
+    uint64_t next_mem_ms;
+    bool     alive;
+};
+static struct proc_track procs[TRACK_PROCS];
+static struct process_entry plist[PROCESS_LIST_MAX];
+
+static void read_processes(uint64_t now)
+{
+    long n = process_list(plist, PROCESS_LIST_MAX);
+    if (n < 0)
+        return;
+    if (n > PROCESS_LIST_MAX)
+        n = PROCESS_LIST_MAX;
+    for (int k = 0; k < TRACK_PROCS; k++)
+        procs[k].alive = false;
+    for (long i = 0; i < n; i++) {
+        const struct process_entry *p = &plist[i];
+        if (p->state != PROCESS_ENTRY_RUNNING)
+            continue;
+        struct proc_track *t = NULL, *free_slot = NULL;
+        for (int k = 0; k < TRACK_PROCS; k++) {
+            if (procs[k].pid == p->pid)
+                t = &procs[k];
+            else if (procs[k].pid == 0 && free_slot == NULL)
+                free_slot = &procs[k];
+        }
+        if (t == NULL) {
+            if (free_slot == NULL)
+                continue;
+            t = free_slot;
+            memset(t, 0, sizeof *t);
+            t->pid = p->pid;
+            t->cpu_ms = p->cpu_time_ms;
+            t->seen_ms = now;
+            t->next_mem_ms = now;
+        }
+        memcpy(t->name, p->name, sizeof t->name);
+        TERMINATE(t->name);
+        t->alive = true;
+        uint64_t dt = now - t->seen_ms;
+        if (dt > 0) {
+            uint64_t dcpu = p->cpu_time_ms >= t->cpu_ms ? p->cpu_time_ms - t->cpu_ms : 0;
+            t->permille = (int64_t)(dcpu * 1000 / dt);
+            t->busy_ms = t->permille >= 900 ? t->busy_ms + dt : 0;
+        }
+        t->cpu_ms = p->cpu_time_ms;
+        t->seen_ms = now;
+        if (now >= t->next_mem_ms) {
+            if (t->mem_count == GROW_POINTS) {
+                memmove(t->mem, t->mem + 1, sizeof t->mem[0] * (GROW_POINTS - 1));
+                t->mem_count--;
+            }
+            t->mem[t->mem_count++] = p->memory_bytes;
+            t->next_mem_ms = now + 60000;
+        }
+    }
+    for (int k = 0; k < TRACK_PROCS; k++)
+        if (!procs[k].alive)
+            procs[k].pid = 0;
+}
+
+static void read_raw(uint64_t now)
+{
+    if (!identity_known) {
+        struct account_entry me;
+        if (identity(&me) == 0) {
+            am_root = me.uid == 0;
+            identity_known = true;
+        }
+    }
+    /* The processor. */
+    cpu_prev = cpu_now;
+    cpu_prev_valid = cpu_valid;
+    long rc = hwinfo(HWINFO_CPU, &cpu_now, sizeof cpu_now, 0);
+    cpu_valid = answer_ok(rc, &cpu_now, sizeof cpu_now, cpu_why, sizeof cpu_why);
+    if (cpu_valid)
+        cpu_answer_fix(&cpu_now);
+    /* Load. */
+    memcpy(cs_prev, cs_now, sizeof cs_now);
+    cs_prev_count = cs_count;
+    cs_count = cpu_stats(cs_now, CPU_STATS_MAX);
+    if (cs_count > CPU_STATS_MAX)
+        cs_count = CPU_STATS_MAX;
+    /* Interrupts. */
+    irq_prev = irq_now;
+    irq_prev_valid = irq_valid;
+    irq_prev_ms = irq_ms;
+    char why[96];
+    rc = hwinfo(HWINFO_INTERRUPTS, &irq_now, sizeof irq_now, 0);
+    irq_valid = answer_ok(rc, &irq_now, sizeof irq_now, why, sizeof why);
+    if (irq_valid && irq_now.cpu_count > HWINFO_CPUS_MAX)
+        irq_now.cpu_count = HWINFO_CPUS_MAX;
+    irq_ms = now;
+    /* NVMe health, every disk until -ENODEV. */
+    nvme_count = 0;
+    for (uint32_t i = 0; i < NVME_MAX; i++) {
+        rc = hwinfo(HWINFO_NVME, &nvme[i], sizeof nvme[i], i);
+        if (rc == -ENODEV)
+            break;
+        if (!answer_ok(rc, &nvme[i], sizeof nvme[i], nvme_why[i], sizeof nvme_why[i]))
+            memset(&nvme[i], 0, sizeof nvme[i]);
+        TERMINATE(nvme[i].name);
+        TERMINATE(nvme[i].model);
+        TERMINATE(nvme[i].serial);
+        TERMINATE(nvme[i].firmware);
+        TERMINATE(nvme[i].pci);
+        nvme_count++;
+    }
+    /* Disks and the network. */
+    memcpy(disks_prev, disks_now, sizeof disks_now);
+    disk_prev_count = disk_count;
+    disk_count = disk_io(disks_now, DISK_MAX);
+    if (disk_count > DISK_MAX)
+        disk_count = DISK_MAX;
+    memcpy(net_prev, net_now, sizeof net_now);
+    net_prev_count = net_count;
+    net_count = net_info(net_now, NET_ADAPTERS_MAX);
+    if (net_count > NET_ADAPTERS_MAX)
+        net_count = NET_ADAPTERS_MAX;
+    io_prev_ms = io_ms;
+    io_ms = now;
+    wifi_valid = wifi_status(&wifi) == 0;
+    if (wifi_valid) {
+        TERMINATE(wifi.ssid);
+        TERMINATE(wifi.device);
+        TERMINATE(wifi.message);
+    }
+    /* Memory and the log counters. */
+    memory_valid = stats_memory(&memory) == 0;
+    if (system_info(&sysinfo) != 0)
+        memset(&sysinfo, 0, sizeof sysinfo);
+    /* Slower: the kernel's facts every 5 s, its log every 10 s. */
+    if (!system_valid || now - system_ms >= 5000) {
+        rc = hwinfo(HWINFO_SYSTEM, &system, sizeof system, 0);
+        system_valid = answer_ok(rc, &system, sizeof system, why, sizeof why);
+        if (system_valid && system.tsc_count > HWINFO_CPUS_MAX)
+            system.tsc_count = HWINFO_CPUS_MAX;
+        system_ms = now;
+    }
+    if (am_root && (!log_valid || now - log_ms >= 10000)) {
+        rc = hwinfo(HWINFO_LOG, log_text, sizeof log_text, 0);
+        log_valid = rc > 0;
+        if (log_valid)
+            log_text[sizeof log_text - 1] = '\0';
+        log_ms = now;
+    }
+    read_processes(now);
+}
+
+/* Why a processor register gives no value, in words. */
+static void msr_reason(uint64_t bit, unsigned msr, char *out, size_t size)
+{
+    if (!cpu_valid) {
+        snprintf(out, size, "the processor could not be read: %s", cpu_why);
+    } else if (cpu_now.msr_tried & bit) {
+        snprintf(out, size, "the processor refused MSR 0x%X", msr);
+    } else if (strcmp(cpu_now.vendor, "GenuineIntel") != 0) {
+        snprintf(out, size, "not supported on this processor yet (Intel only)");
+    } else if (cpu_now.hypervisor[0] != '\0' &&
+               (bit & (HWINFO_MSR_PLATFORM_INFO | HWINFO_MSR_TURBO_RATIOS |
+                       HWINFO_MSR_TEMP_TARGET | HWINFO_MSR_RAPL_UNIT | HWINFO_MSR_PKG_ENERGY |
+                       HWINFO_MSR_PP0_ENERGY | HWINFO_MSR_PP1_ENERGY | HWINFO_MSR_DRAM_ENERGY |
+                       HWINFO_MSR_PKG_POWER_LIMIT | HWINFO_MSR_PKG_POWER_INFO |
+                       HWINFO_MSR_PKG_CSTATES | HWINFO_MSR_PERF_LIMITS))) {
+        snprintf(out, size, "virtual machine (%s): not read", cpu_now.hypervisor);
+    } else {
+        snprintf(out, size, "the processor does not report it (CPUID)");
+    }
+}
+
+/* -------------------------------------------------------- the sensors -- */
+
+static void build_cpu(struct snapshot *s, uint64_t now)
+{
+    (void)now;
+    int g = group_add(s, "Processor", cpu_valid ? cpu_now.brand : "");
+    char reason[96], text[96];
+    if (!cpu_valid) {
+        struct sensor *sen = sensor_add(s, g, "cpu.all", "Processor sensors", UNIT_NONE);
+        snprintf(reason, sizeof reason, "unavailable: %s", cpu_why);
+        sensor_na(sen, reason);
+        return;
+    }
+    const struct hwinfo_cpu *c = &cpu_now, *p = &cpu_prev;
+    int tjmax = 0, offset = 0;
+    bool have_tjmax = cpu_tjmax(c, &tjmax, &offset);
+    struct range temp_range;
+    memset(&temp_range, 0, sizeof temp_range);
+    if (have_tjmax) {
+        snprintf(text, sizeof text, offset > 0 ? "TjMax %d \xC2\xB0" "C - TCC offset %d (MSR 0x1A2)"
+                                               : "TjMax %d \xC2\xB0" "C (MSR 0x1A2)%.0d",
+                 tjmax, offset);
+        range_set(&temp_range, RANGE_HIGH | RANGE_WARN_HIGH, 0,
+                  (int64_t)(tjmax - offset) * 1000, text);
+    }
+
+    /* Package temperature. */
+    struct sensor *sen = sensor_add(s, g, "cpu.pkg.temp", "Package temperature", UNIT_CELSIUS);
+    int64_t v;
+    if (!(c->msr_valid & HWINFO_MSR_PKG_THERM)) {
+        msr_reason(HWINFO_MSR_PKG_THERM, 0x1B1, reason, sizeof reason);
+        sensor_na(sen, reason);
+    } else if (!have_tjmax) {
+        msr_reason(HWINFO_MSR_TEMP_TARGET, 0x1A2, text, sizeof text);
+        snprintf(reason, sizeof reason, "TjMax unknown (%s)", text);
+        sensor_na(sen, reason);
+    } else if (!therm_celsius_milli(c->package_therm, tjmax, &v)) {
+        sensor_na(sen, "the sensor's reading is not valid right now");
+    } else {
+        sensor_set(sen, v);
+    }
+    sen->range = temp_range;
+
+    /* Per processor: temperature, clock, (voltage on the first). */
+    bool any_temp = false, any_clock = false;
+    for (uint32_t i = 0; i < c->core_count; i++)
+        if ((c->cores[i].valid & HWINFO_CORE_THERM) && have_tjmax)
+            any_temp = true;
+    for (uint32_t i = 0; i < c->core_count; i++)
+        if (c->cores[i].valid & HWINFO_CORE_APERF_MPERF)
+            any_clock = true;
+    int64_t hottest = INT64_MIN;
+    if (any_temp) {
+        for (uint32_t i = 0; i < c->core_count; i++) {
+            const struct hwinfo_core *core = &c->cores[i];
+            char key[32], name[48];
+            snprintf(key, sizeof key, "cpu.%u.temp", core->index);
+            snprintf(name, sizeof name, "CPU %u temperature", core->index);
+            sen = sensor_add(s, g, key, name, UNIT_CELSIUS);
+            sen->range = temp_range;
+            if (!(core->valid & HWINFO_CORE_ANSWERED))
+                sensor_na(sen, "it did not answer in time (busy with interrupts off?)");
+            else if (!therm_celsius_milli(core->therm_status, tjmax, &v))
+                sensor_na(sen, "the sensor's reading is not valid right now");
+            else {
+                sensor_set(sen, v);
+                if (v > hottest)
+                    hottest = v;
+            }
+        }
+        sen = sensor_add(s, g, "cpu.max.temp", "Hottest processor", UNIT_CELSIUS);
+        sen->range = temp_range;
+        if (hottest != INT64_MIN)
+            sensor_set(sen, hottest);
+        else
+            sensor_na(sen, "no processor answered");
+    } else {
+        sen = sensor_add(s, g, "cpu.cores.temp", "Core temperatures", UNIT_CELSIUS);
+        if (!(c->msr_tried & HWINFO_MSR_THERM_STATUS) || !(c->msr_valid & HWINFO_MSR_THERM_STATUS))
+            msr_reason(HWINFO_MSR_THERM_STATUS, 0x19C, reason, sizeof reason);
+        else {
+            msr_reason(HWINFO_MSR_TEMP_TARGET, 0x1A2, text, sizeof text);
+            snprintf(reason, sizeof reason, "TjMax unknown (%s)", text);
+        }
+        sensor_na(sen, reason);
+    }
+
+    /* Clocks: the active clock of each processor (APERF/MPERF x TSC). */
+    unsigned rbase = (c->msr_valid & HWINFO_MSR_PLATFORM_INFO) ? ratio_base(c->platform_info) : 0;
+    unsigned rmin = (c->msr_valid & HWINFO_MSR_PLATFORM_INFO) ? ratio_min(c->platform_info) : 0;
+    unsigned rturbo = (c->msr_valid & HWINFO_MSR_TURBO_RATIOS)
+                    ? ratio_turbo_1core(c->turbo_ratio_limit) : 0;
+    bool turbo_off = (c->msr_valid & HWINFO_MSR_MISC_ENABLE) && (c->misc_enable >> 38) & 1;
+    if (turbo_off && rbase > 0)
+        rturbo = rbase;
+    struct range clock_range;
+    memset(&clock_range, 0, sizeof clock_range);
+    if (rmin > 0 && rturbo >= rmin) {
+        snprintf(text, sizeof text, "ratios %u-%u x 100 MHz (MSR 0xCE, 0x1AD%s)", rmin, rturbo,
+                 turbo_off ? "; turbo off" : "");
+        range_set(&clock_range, RANGE_LOW | RANGE_HIGH, (int64_t)rmin * 100000,
+                  (int64_t)rturbo * 100000 + 50000, text);
+    }
+    if (any_clock && cpu_prev_valid) {
+        int64_t sum = 0;
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < c->core_count; i++) {
+            const struct hwinfo_core *core = &c->cores[i], *old = NULL;
+            for (uint32_t k = 0; k < p->core_count; k++)
+                if (p->cores[k].index == core->index)
+                    old = &p->cores[k];
+            char key[32], name[48];
+            snprintf(key, sizeof key, "cpu.%u.clock", core->index);
+            snprintf(name, sizeof name, "CPU %u clock (active)", core->index);
+            sen = sensor_add(s, g, key, name, UNIT_MHZ);
+            sen->range = clock_range;
+            int64_t eff;
+            if (!(core->valid & HWINFO_CORE_ANSWERED) || old == NULL ||
+                !(old->valid & HWINFO_CORE_APERF_MPERF)) {
+                sensor_na(sen, "needs two answers in a row");
+            } else if (!clock_active_milli(old->aperf, core->aperf, old->mperf, core->mperf,
+                                           c->tsc_hz, &v)) {
+                sensor_na(sen, "the processor slept the whole interval");
+            } else {
+                sensor_set(sen, v);
+            }
+            if (old != NULL && (core->valid & HWINFO_CORE_ANSWERED) &&
+                clock_effective_milli(old->aperf, core->aperf, old->tsc, core->tsc, c->tsc_hz,
+                                      &eff)) {
+                sum += eff;
+                n++;
+            }
+        }
+        sen = sensor_add(s, g, "cpu.clock.effective", "Average effective clock", UNIT_MHZ);
+        if (n > 0) {
+            sensor_set(sen, sum / n);
+            if (rturbo > 0)
+                range_set(&sen->range, RANGE_HIGH, 0, (int64_t)rturbo * 100000 + 50000,
+                          "up to the turbo ratio; sleep counts as 0 MHz");
+        } else {
+            sensor_na(sen, "needs two answers in a row");
+        }
+    } else {
+        sen = sensor_add(s, g, "cpu.clocks", "Processor clocks", UNIT_MHZ);
+        if (!(c->msr_valid & HWINFO_MSR_APERF_MPERF) && cpu_prev_valid) {
+            msr_reason(HWINFO_MSR_APERF_MPERF, 0xE8, reason, sizeof reason);
+            sensor_na(sen, reason);
+        } else {
+            sensor_na(sen, "waiting for the second sample");
+        }
+    }
+
+    /* Core voltage (the boot processor's IA32_PERF_STATUS). */
+    sen = sensor_add(s, g, "cpu.vid", "Core voltage (VID)", UNIT_VOLT);
+    range_set(&sen->range, RANGE_LOW | RANGE_HIGH | RANGE_WARN_HIGH, 500, 1520,
+              "table: Intel Core VID range 0.50-1.52 V (datasheet)");
+    if (c->core_count > 0 && (c->cores[0].valid & HWINFO_CORE_PERF_STATUS)) {
+        int64_t mv = perf_status_millivolts(c->cores[0].perf_status);
+        if (mv > 0)
+            sensor_set(sen, mv);
+        else
+            sensor_na(sen, "this processor does not report its voltage there (0)");
+    } else {
+        msr_reason(HWINFO_MSR_PERF_STATUS, 0x198, reason, sizeof reason);
+        sensor_na(sen, reason);
+    }
+
+    /* Power (RAPL) and the limits. */
+    int64_t pl1 = 0, pl2 = 0, tdp = 0;
+    bool pl1_on = false, pl2_on = false;
+    bool have_unit = (c->msr_valid & HWINFO_MSR_RAPL_UNIT) != 0;
+    if (have_unit && (c->msr_valid & HWINFO_MSR_PKG_POWER_LIMIT))
+        rapl_limits(c->rapl_unit, c->pkg_power_limit, &pl1, &pl1_on, &pl2, &pl2_on);
+    if (have_unit && (c->msr_valid & HWINFO_MSR_PKG_POWER_INFO))
+        tdp = rapl_tdp(c->rapl_unit, c->pkg_power_info);
+    s->pl1_mw = pl1_on ? pl1 : 0;
+    s->pl2_mw = pl2_on ? pl2 : 0;
+    s->tdp_mw = tdp;
+    static const struct { const char *key, *name; uint64_t bit; unsigned msr; size_t off; } rapl[] = {
+        { "cpu.power.pkg", "Package power", HWINFO_MSR_PKG_ENERGY, 0x611,
+          __builtin_offsetof(struct hwinfo_cpu, pkg_energy) },
+        { "cpu.power.cores", "Cores power", HWINFO_MSR_PP0_ENERGY, 0x639,
+          __builtin_offsetof(struct hwinfo_cpu, pp0_energy) },
+        { "cpu.power.gfx", "Graphics power", HWINFO_MSR_PP1_ENERGY, 0x641,
+          __builtin_offsetof(struct hwinfo_cpu, pp1_energy) },
+        { "cpu.power.dram", "Memory power (DRAM)", HWINFO_MSR_DRAM_ENERGY, 0x619,
+          __builtin_offsetof(struct hwinfo_cpu, dram_energy) },
+    };
+    for (size_t k = 0; k < sizeof rapl / sizeof rapl[0]; k++) {
+        bool valid = have_unit && (c->msr_valid & rapl[k].bit);
+        if (!valid && k >= 2 && (c->msr_tried & rapl[k].bit))
+            continue;                   /* graphics/DRAM: often absent; no row */
+        sen = sensor_add(s, g, rapl[k].key, rapl[k].name, UNIT_WATT);
+        if (k == 0 && pl2_on && pl2 > 0) {
+            snprintf(text, sizeof text, "PL2 %ld W (MSR 0x610)", (long)(pl2 / 1000));
+            range_set(&sen->range, RANGE_HIGH | RANGE_WARN_HIGH, 0, pl2, text);
+        }
+        uint64_t e1 = *(const uint64_t *)((const uint8_t *)c + rapl[k].off);
+        uint64_t e0 = *(const uint64_t *)((const uint8_t *)p + rapl[k].off);
+        if (!valid) {
+            msr_reason(have_unit ? rapl[k].bit : HWINFO_MSR_RAPL_UNIT,
+                       have_unit ? rapl[k].msr : 0x606, reason, sizeof reason);
+            sensor_na(sen, reason);
+        } else if (!cpu_prev_valid || !(p->msr_valid & rapl[k].bit)) {
+            sensor_na(sen, "waiting for the second sample");
+        } else if (!rapl_milliwatts(c->rapl_unit, e0, e1, p->package_tsc, c->package_tsc,
+                                    c->tsc_hz, &v)) {
+            sensor_na(sen, "no time passed between the samples");
+        } else {
+            sensor_set(sen, v);
+        }
+    }
+    if (pl1 > 0 || pl2 > 0) {
+        sen = sensor_add(s, g, "cpu.pl1", "Power limit 1 (long term)", UNIT_WATT);
+        if (pl1_on) sensor_set(sen, pl1); else sensor_na(sen, "not enabled");
+        sen = sensor_add(s, g, "cpu.pl2", "Power limit 2 (short term)", UNIT_WATT);
+        if (pl2_on) sensor_set(sen, pl2); else sensor_na(sen, "not enabled");
+    }
+
+    /* Throttling (the package's thermal status). */
+    static const struct { const char *key, *name; unsigned bit; } flags[] = {
+        { "cpu.thr.thermal", "Thermal throttling", 0 },
+        { "cpu.thr.prochot", "PROCHOT (external throttle)", 2 },
+        { "cpu.thr.critical", "Critical temperature", 4 },
+        { "cpu.thr.power", "Power limit throttling", 10 },
+    };
+    for (size_t k = 0; k < sizeof flags / sizeof flags[0]; k++) {
+        sen = sensor_add(s, g, flags[k].key, flags[k].name, UNIT_FLAG);
+        range_set(&sen->range, RANGE_HIGH, 0, 0, "expected: no (sticky bits show 'earlier')");
+        if (c->msr_valid & HWINFO_MSR_PKG_THERM) {
+            sensor_set(sen, (int64_t)flag_state(c->package_therm, flags[k].bit) * 1000);
+        } else {
+            msr_reason(HWINFO_MSR_PKG_THERM, 0x1B1, reason, sizeof reason);
+            sensor_na(sen, reason);
+        }
+    }
+
+    /* Package C-states: residency as a share of the time between samples. */
+    if ((c->msr_valid & HWINFO_MSR_PKG_CSTATES) && cpu_prev_valid &&
+        (p->msr_valid & HWINFO_MSR_PKG_CSTATES) && c->package_tsc > p->package_tsc) {
+        static const struct { const char *key, *name; size_t off; } cs[] = {
+            { "cpu.pc2", "Package C2 residency", __builtin_offsetof(struct hwinfo_cpu, pkg_c2) },
+            { "cpu.pc3", "Package C3 residency", __builtin_offsetof(struct hwinfo_cpu, pkg_c3) },
+            { "cpu.pc6", "Package C6 residency", __builtin_offsetof(struct hwinfo_cpu, pkg_c6) },
+            { "cpu.pc7", "Package C7 residency", __builtin_offsetof(struct hwinfo_cpu, pkg_c7) },
+            { "cpu.pc8", "Package C8 residency", __builtin_offsetof(struct hwinfo_cpu, pkg_c8) },
+            { "cpu.pc9", "Package C9 residency", __builtin_offsetof(struct hwinfo_cpu, pkg_c9) },
+            { "cpu.pc10", "Package C10 residency", __builtin_offsetof(struct hwinfo_cpu, pkg_c10) },
+        };
+        uint64_t dt = c->package_tsc - p->package_tsc;
+        for (size_t k = 0; k < sizeof cs / sizeof cs[0]; k++) {
+            uint64_t a = *(const uint64_t *)((const uint8_t *)p + cs[k].off);
+            uint64_t b = *(const uint64_t *)((const uint8_t *)c + cs[k].off);
+            if (b == 0 && a == 0)
+                continue;               /* that state's counter is not there */
+            sen = sensor_add(s, g, cs[k].key, cs[k].name, UNIT_PERCENT);
+            range_set(&sen->range, RANGE_LOW | RANGE_HIGH, 0, 100000, "by definition");
+            uint64_t d = b >= a ? b - a : 0;
+            if (d > dt)
+                d = dt;
+            sensor_set(sen, (int64_t)(d * 100000 / dt));
+        }
+    }
+
+    /* For the Summary. */
+    s->ratio_base = rbase;
+    s->ratio_min = rmin;
+    s->ratio_turbo = rturbo;
+    s->tjmax = have_tjmax ? tjmax : 0;
+}
+
+static void build_load(struct snapshot *s)
+{
+    int g = group_add(s, "Processor load", "share of the time each processor was busy");
+    char key[32], name[48];
+    if (cs_count <= 0) {
+        struct sensor *sen = sensor_add(s, g, "load.all", "Processor load", UNIT_PERCENT);
+        sensor_na(sen, cs_count < 0 ? error_name((int)-cs_count) : "no processors listed");
+        return;
+    }
+    uint64_t t0 = 0, i0 = 0, t1 = 0, i1 = 0;
+    struct sensor *total = sensor_add(s, g, "load.total", "All processors", UNIT_PERCENT);
+    range_set(&total->range, RANGE_LOW | RANGE_HIGH, 0, 100000, "by definition");
+    for (long i = 0; i < cs_count; i++) {
+        snprintf(key, sizeof key, "load.%u", cs_now[i].index);
+        snprintf(name, sizeof name, "CPU %u", cs_now[i].index);
+        struct sensor *sen = sensor_add(s, g, key, name, UNIT_PERCENT);
+        range_set(&sen->range, RANGE_LOW | RANGE_HIGH, 0, 100000, "by definition");
+        const struct cpu_stats *old = NULL;
+        for (long k = 0; k < cs_prev_count; k++)
+            if (cs_prev[k].index == cs_now[i].index)
+                old = &cs_prev[k];
+        if (old == NULL || cs_now[i].total_ticks <= old->total_ticks) {
+            sensor_na(sen, "waiting for the second sample");
+            continue;
+        }
+        sensor_set(sen, load_percent_milli(old->total_ticks, old->idle_ticks,
+                                           cs_now[i].total_ticks, cs_now[i].idle_ticks));
+        t0 += old->total_ticks; i0 += old->idle_ticks;
+        t1 += cs_now[i].total_ticks; i1 += cs_now[i].idle_ticks;
+    }
+    if (t1 > t0)
+        sensor_set(total, load_percent_milli(t0, i0, t1, i1));
+    else
+        sensor_na(total, "waiting for the second sample");
+}
+
+static void build_memory(struct snapshot *s)
+{
+    char detail[80], size_text[32];
+    format_bytes(memory_valid ? memory.managed : 0, size_text, sizeof size_text);
+    snprintf(detail, sizeof detail, "%s usable by Kovalen", size_text);
+    int g = group_add(s, "Memory", memory_valid ? detail : "");
+    struct sensor *used = sensor_add(s, g, "mem.used", "RAM in use", UNIT_PERCENT);
+    range_set(&used->range, RANGE_HIGH | RANGE_WARN_HIGH, 0, 100000,
+              "by definition; amber within the margin of full");
+    struct sensor *avail = sensor_add(s, g, "mem.available", "RAM available", UNIT_BYTES);
+    struct sensor *failed = sensor_add(s, g, "mem.failed", "Refused allocations", UNIT_COUNT);
+    /* A count since boot, not a level: no colour here (it would stay red
+     * until the next boot); Diagnostics reports it as needing attention. */
+    range_set(&failed->range, 0, 0, 0, "none: a count since boot (see Diagnostics)");
+    if (!memory_valid || memory.managed == 0) {
+        sensor_na(used, "SYS_STATS failed");
+        sensor_na(avail, "SYS_STATS failed");
+        sensor_na(failed, "SYS_STATS failed");
+        return;
+    }
+    uint64_t in_use = memory.managed - (memory.available <= memory.managed ? memory.available : 0);
+    sensor_set(used, (int64_t)(in_use * 100000 / memory.managed));
+    sensor_set(avail, (int64_t)memory.available * 1000);
+    sensor_set(failed, (int64_t)memory.failed_allocations * 1000);
+    s->ram_total = memory.managed;
+    s->ram_available = memory.available;
+}
+
+static void build_nvme(struct snapshot *s)
+{
+    for (uint32_t d = 0; d < nvme_count; d++) {
+        const struct hwinfo_nvme *n = &nvme[d];
+        char gname[48], key[32], name[48], text[96];
+        snprintf(gname, sizeof gname, "NVMe %s", n->name[0] ? n->name : "disk");
+        int g = group_add(s, gname, n->model);
+        struct sensor *sen;
+#define NKEY(suffix) (snprintf(key, sizeof key, "nvme%u." suffix, d), key)
+        if (!(n->flags & HWINFO_NVME_HEALTH)) {
+            sen = sensor_add(s, g, NKEY("health"), "Health (SMART)", UNIT_NONE);
+            if (nvme_why[d][0] != '\0')
+                snprintf(text, sizeof text, "unavailable: %s", nvme_why[d]);
+            else if (n->flags & HWINFO_NVME_DEAD)
+                snprintf(text, sizeof text, "the disk stopped answering");
+            else
+                snprintf(text, sizeof text, "the disk did not give its health page (status %d)",
+                         (int)n->health_status);
+            sensor_na(sen, text);
+            continue;
+        }
+        sen = sensor_add(s, g, NKEY("temp"), "Composite temperature", UNIT_CELSIUS);
+        if (n->warning_temp_k > 273) {
+            snprintf(text, sizeof text, "WCTEMP %d \xC2\xB0" "C%s (NVMe Identify)",
+                     n->warning_temp_k - 273, n->critical_temp_k > 273 ? ", CCTEMP shown in details" : "");
+            if (n->critical_temp_k > 273)
+                snprintf(text, sizeof text, "WCTEMP %d, CCTEMP %d \xC2\xB0" "C (NVMe Identify)",
+                         n->warning_temp_k - 273, n->critical_temp_k - 273);
+            range_set(&sen->range, RANGE_HIGH | RANGE_WARN_HIGH, 0,
+                      (int64_t)(n->warning_temp_k - 273) * 1000, text);
+        } else {
+            range_set(&sen->range, RANGE_HIGH | RANGE_WARN_HIGH, 0, 70000,
+                      "table: 70 \xC2\xB0" "C, typical SSD warning (the disk gives none)");
+        }
+        if (n->composite_temp_k > 0)
+            sensor_set(sen, ((int64_t)n->composite_temp_k - 273) * 1000);
+        else
+            sensor_na(sen, "not reported");
+        for (int k = 0; k < 8; k++) {
+            if (n->temp_sensor_k[k] == 0)
+                continue;
+            snprintf(key, sizeof key, "nvme%u.t%d", d, k + 1);
+            snprintf(name, sizeof name, "Temperature sensor %d", k + 1);
+            sen = sensor_add(s, g, key, name, UNIT_CELSIUS);
+            sen->range = s->sensors[s->sensor_count >= 2 ? s->sensor_count - 2 - 0 : 0].range;
+            sensor_set(sen, ((int64_t)n->temp_sensor_k[k] - 273) * 1000);
+        }
+        sen = sensor_add(s, g, NKEY("spare"), "Available spare", UNIT_PERCENT);
+        /* A drive that sets no threshold (QEMU's: 0 %) gets no amber band:
+         * 0 % spare is then only "at least 0". */
+        if (n->spare_threshold > 0)
+            snprintf(text, sizeof text, "at least the spare threshold %u %% (SMART)",
+                     n->spare_threshold);
+        else
+            snprintf(text, sizeof text, "the drive sets no spare threshold (SMART: 0 %%)");
+        range_set(&sen->range, RANGE_LOW | RANGE_HIGH |
+                  (n->spare_threshold > 0 ? RANGE_WARN_LOW : 0),
+                  (int64_t)n->spare_threshold * 1000, 100000, text);
+        sensor_set(sen, (int64_t)n->available_spare * 1000);
+        sen = sensor_add(s, g, NKEY("used"), "Rated life used", UNIT_PERCENT);
+        range_set(&sen->range, RANGE_HIGH | RANGE_WARN_HIGH, 0, 100000,
+                  "SMART percentage used: 100 % = rated endurance");
+        sensor_set(sen, (int64_t)n->percentage_used * 1000);
+        sen = sensor_add(s, g, NKEY("warn"), "Critical warnings", UNIT_COUNT);
+        range_set(&sen->range, RANGE_HIGH, 0, 0, "SMART critical warning: expected none");
+        sensor_set(sen, (int64_t)bit_count(n->critical_warning) * 1000);
+        sen = sensor_add(s, g, NKEY("media"), "Media errors", UNIT_COUNT);
+        range_set(&sen->range, RANGE_HIGH, 0, 0, "SMART: expected none");
+        sensor_set(sen, n->media_errors > INT64_MAX / 1000 ? INT64_MAX : (int64_t)n->media_errors * 1000);
+        sen = sensor_add(s, g, NKEY("errlog"), "Error log entries", UNIT_COUNT);
+        sensor_set(sen, n->error_log_entries > INT64_MAX / 1000 ? INT64_MAX
+                                                                : (int64_t)n->error_log_entries * 1000);
+        sen = sensor_add(s, g, NKEY("wtime"), "Time above warning temp.", UNIT_MINUTES);
+        range_set(&sen->range, RANGE_HIGH, 0, 0, "SMART: expected none");
+        sensor_set(sen, (int64_t)n->warning_temp_minutes * 1000);
+        sen = sensor_add(s, g, NKEY("ctime"), "Time above critical temp.", UNIT_MINUTES);
+        range_set(&sen->range, RANGE_HIGH, 0, 0, "SMART: expected none");
+        sensor_set(sen, (int64_t)n->critical_temp_minutes * 1000);
+        sen = sensor_add(s, g, NKEY("unsafe"), "Unsafe shutdowns", UNIT_COUNT);
+        sensor_set(sen, (int64_t)(n->unsafe_shutdowns > 1000000000ull ? 1000000000ull
+                                                                      : n->unsafe_shutdowns) * 1000);
+        sen = sensor_add(s, g, NKEY("hours"), "Power-on time", UNIT_HOURS);
+        sensor_set(sen, (int64_t)(n->power_on_hours > 1000000000ull ? 1000000000ull
+                                                                    : n->power_on_hours) * 1000);
+        sen = sensor_add(s, g, NKEY("read"), "Data read", UNIT_BYTES);
+        uint64_t bytes = n->data_units_read > UINT64_MAX / 512000 / 1000 ? UINT64_MAX / 1000
+                                                                         : n->data_units_read * 512000;
+        sensor_set(sen, (int64_t)(bytes > INT64_MAX / 1000 ? INT64_MAX / 1000 : bytes) * 1000);
+        sen = sensor_add(s, g, NKEY("written"), "Data written", UNIT_BYTES);
+        bytes = n->data_units_written > UINT64_MAX / 512000 / 1000 ? UINT64_MAX / 1000
+                                                                   : n->data_units_written * 512000;
+        sensor_set(sen, (int64_t)(bytes > INT64_MAX / 1000 ? INT64_MAX / 1000 : bytes) * 1000);
+#undef NKEY
+    }
+}
+
+static int64_t rate_per_second(uint64_t a, uint64_t b, uint64_t ms)
+{
+    if (ms == 0 || b < a)
+        return 0;
+    uint64_t d = b - a;
+    if (d > UINT64_MAX / 1000000)
+        return INT64_MAX;
+    return (int64_t)(d * 1000000 / ms);     /* milli-units per second */
+}
+
+static void build_io(struct snapshot *s)
+{
+    uint64_t ms = io_ms - io_prev_ms;
+    char key[32], name[48];
+    if (disk_count > 0) {
+        int g = group_add(s, "Disks", "traffic and errors per disk");
+        for (long i = 0; i < disk_count; i++) {
+            const struct disk_io *d = &disks_now[i], *old = NULL;
+            for (long k = 0; k < disk_prev_count; k++)
+                if (strcmp(disks_prev[k].name, d->name) == 0)
+                    old = &disks_prev[k];
+            char dname[DISK_NAME_MAX + 1];
+            memcpy(dname, d->name, DISK_NAME_MAX);
+            dname[DISK_NAME_MAX] = '\0';
+            snprintf(key, sizeof key, "disk.%s.read", dname);
+            snprintf(name, sizeof name, "%s read", dname);
+            struct sensor *r = sensor_add(s, g, key, name, UNIT_BYTES_PER_SECOND);
+            snprintf(key, sizeof key, "disk.%s.write", dname);
+            snprintf(name, sizeof name, "%s write", dname);
+            struct sensor *w = sensor_add(s, g, key, name, UNIT_BYTES_PER_SECOND);
+            snprintf(key, sizeof key, "disk.%s.err", dname);
+            snprintf(name, sizeof name, "%s I/O errors", dname);
+            struct sensor *e = sensor_add(s, g, key, name, UNIT_COUNT);
+            range_set(&e->range, RANGE_HIGH, 0, 0, "expected: none");
+            sensor_set(e, (int64_t)d->io_errors * 1000);
+            if (old == NULL || ms == 0) {
+                sensor_na(r, "waiting for the second sample");
+                sensor_na(w, "waiting for the second sample");
+            } else {
+                sensor_set(r, rate_per_second(old->sectors_read * 512, d->sectors_read * 512, ms));
+                sensor_set(w, rate_per_second(old->sectors_written * 512,
+                                              d->sectors_written * 512, ms));
+            }
+        }
+    }
+    if (net_count > 0 || wifi_valid) {
+        int g = group_add(s, "Network", "traffic and errors per adapter");
+        for (long i = 0; i < net_count; i++) {
+            const struct net_adapter_info *a = &net_now[i], *old = NULL;
+            for (long k = 0; k < net_prev_count; k++)
+                if (net_prev[k].index == a->index)
+                    old = &net_prev[k];
+            char ifname[9];
+            memcpy(ifname, a->ifname, 8);
+            ifname[8] = '\0';
+            snprintf(key, sizeof key, "net.%s.rx", ifname);
+            snprintf(name, sizeof name, "%s received", ifname);
+            struct sensor *rx = sensor_add(s, g, key, name, UNIT_BYTES_PER_SECOND);
+            snprintf(key, sizeof key, "net.%s.tx", ifname);
+            snprintf(name, sizeof name, "%s sent", ifname);
+            struct sensor *tx = sensor_add(s, g, key, name, UNIT_BYTES_PER_SECOND);
+            snprintf(key, sizeof key, "net.%s.err", ifname);
+            snprintf(name, sizeof name, "%s receive errors", ifname);
+            struct sensor *e = sensor_add(s, g, key, name, UNIT_COUNT);
+            range_set(&e->range, RANGE_HIGH, 0, 0, "expected: none (bad frames)");
+            sensor_set(e, (int64_t)a->rx_errors * 1000);
+            if (old == NULL || ms == 0) {
+                sensor_na(rx, "waiting for the second sample");
+                sensor_na(tx, "waiting for the second sample");
+            } else {
+                sensor_set(rx, rate_per_second(old->rx_bytes, a->rx_bytes, ms));
+                sensor_set(tx, rate_per_second(old->tx_bytes, a->tx_bytes, ms));
+            }
+        }
+        if (wifi_valid && wifi.state != NET_WIFI_NO_DEVICE) {
+            struct sensor *sig = sensor_add(s, g, "wifi.signal", "Wi-Fi signal", UNIT_DBM);
+            range_set(&sig->range, RANGE_LOW | RANGE_WARN_LOW, -85000, 0,
+                      "table: below -85 dBm a link is barely usable");
+            if (wifi.state == NET_WIFI_CONNECTED)
+                sensor_set(sig, (int64_t)wifi.signal_dbm * 1000);
+            else
+                sensor_na(sig, wifi.message[0] ? wifi.message : "not connected");
+        }
+    }
+}
+
+static void build_interrupts(struct snapshot *s, uint64_t *storm_line, uint64_t *storm_rate)
+{
+    *storm_line = 0xFF;
+    *storm_rate = 0;
+    int g = group_add(s, "Interrupts", "legacy lines (8259 PIC) and messages between processors");
+    char key[32], name[48];
+    if (!irq_valid) {
+        struct sensor *sen = sensor_add(s, g, "irq.all", "Interrupt counters", UNIT_PER_SECOND);
+        sensor_na(sen, "SYS_HWINFO interrupts failed");
+        return;
+    }
+    uint64_t ms = irq_ms - irq_prev_ms;
+    for (int line = 0; line < 16; line++) {
+        if (!(irq_now.handled_mask & (1u << line)) && irq_now.irq[line] == 0)
+            continue;
+        snprintf(key, sizeof key, "irq.%d", line);
+        snprintf(name, sizeof name, "IRQ %d", line);
+        struct sensor *sen = sensor_add(s, g, key, name, UNIT_PER_SECOND);
+        range_set(&sen->range, RANGE_HIGH | RANGE_WARN_HIGH, 0, 10000000,
+                  "table: above 10,000/s suggests an interrupt storm");
+        if (!irq_prev_valid || ms == 0) {
+            sensor_na(sen, "waiting for the second sample");
+            continue;
+        }
+        int64_t r = rate_per_second(irq_prev.irq[line], irq_now.irq[line], ms);
+        sensor_set(sen, r);
+        if (r > 10000000 && (uint64_t)r / 1000 > *storm_rate) {
+            *storm_line = (uint64_t)line;
+            *storm_rate = (uint64_t)r / 1000;
+        }
+    }
+    uint64_t ipi0 = 0, ipi1 = 0, sd0 = 0, sd1 = 0;
+    for (uint32_t i = 0; i < irq_now.cpu_count; i++) {
+        ipi1 += irq_now.cpus[i].ipis;
+        sd1 += irq_now.cpus[i].shootdowns;
+    }
+    for (uint32_t i = 0; i < irq_prev.cpu_count && i < HWINFO_CPUS_MAX; i++) {
+        ipi0 += irq_prev.cpus[i].ipis;
+        sd0 += irq_prev.cpus[i].shootdowns;
+    }
+    struct sensor *ipi = sensor_add(s, g, "irq.ipi", "Inter-processor interrupts",
+                                    UNIT_PER_SECOND);
+    struct sensor *sd = sensor_add(s, g, "irq.shootdown", "TLB shootdowns", UNIT_PER_SECOND);
+    if (irq_prev_valid && ms > 0) {
+        sensor_set(ipi, rate_per_second(ipi0, ipi1, ms));
+        sensor_set(sd, rate_per_second(sd0, sd1, ms));
+    } else {
+        sensor_na(ipi, "waiting for the second sample");
+        sensor_na(sd, "waiting for the second sample");
+    }
+    struct sensor *sp = sensor_add(s, g, "irq.spurious", "Spurious interrupts", UNIT_COUNT);
+    sensor_set(sp, (int64_t)irq_now.spurious * 1000);
+}
+
+static void build_unreadable(struct snapshot *s)
+{
+    int g = group_add(s, "Cooling and power", "fans, battery, charger");
+    static const char *const acpi = "needs ACPI (planned for v0.4)";
+    sensor_na(sensor_add(s, g, "acpi.fan", "Fan speed", UNIT_NONE), acpi);
+    sensor_na(sensor_add(s, g, "acpi.battery", "Battery charge", UNIT_PERCENT), acpi);
+    sensor_na(sensor_add(s, g, "acpi.ac", "AC adapter", UNIT_NONE), acpi);
+    g = group_add(s, "Chipset", "the platform controller hub (PCH)");
+    sensor_na(sensor_add(s, g, "pch.temp", "PCH temperature", UNIT_CELSIUS),
+              "not read: no register reliable without ACPI");
+}
+
+/* ------------------------------------------------- publish and sample -- */
+
+struct snapshot *snapshot_begin_write(void)
+{
+    mutex_lock(&lock);
+    int w = 0;
+    while (w == latest || w == reading)
+        w++;
+    mutex_unlock(&lock);
+    return &buffers[w];
+}
+
+void snapshot_publish(struct snapshot *s)
+{
+    mutex_lock(&lock);
+    latest = (int)(s - buffers);
+    s->seq = published_seq + 1;
+    published_seq = s->seq;
+    mutex_unlock(&lock);
+}
+
+const struct snapshot *snapshot_acquire(void)
+{
+    mutex_lock(&lock);
+    reading = latest;
+    const struct snapshot *s = latest >= 0 ? &buffers[latest] : NULL;
+    mutex_unlock(&lock);
+    return s;
+}
+
+void snapshot_release(const struct snapshot *s)
+{
+    (void)s;
+    mutex_lock(&lock);
+    reading = -1;
+    mutex_unlock(&lock);
+}
+
+uint64_t snapshot_latest_seq(void)
+{
+    return published_seq;
+}
+
+uint32_t sensor_history(const char *key, int64_t *out, uint32_t max)
+{
+    uint32_t n = 0;
+    mutex_lock(&lock);
+    for (uint32_t i = 0; i < tracked_count; i++)
+        if (strcmp(tracked[i].key, key) == 0) {
+            n = ring_tail(&tracked[i].ring, out, max);
+            break;
+        }
+    mutex_unlock(&lock);
+    return n;
+}
+
+size_t sampler_log_copy(char *out, size_t size)
+{
+    if (size == 0)
+        return 0;
+    out[0] = '\0';
+    if (!log_valid)
+        return 0;
+    return strlcpy(out, log_text, size);
+}
+
+static void take_sample(bool reset)
+{
+    uint64_t start = uptime_ms();
+    read_raw(start);
+    sample_count++;
+    struct snapshot *s = snapshot_begin_write();
+    /* Everything but the per-sensor arrays is rewritten; the arrays are
+     * written up to their counts. */
+    s->group_count = 0;
+    s->sensor_count = 0;
+    s->finding_count = 0;
+    s->uptime_ms = start;
+    if (unix_time(&s->unix_time) != 0)
+        s->unix_time = 0;
+    s->interval_ms = interval_ms;
+    s->root = am_root;
+    memset(s->cpu_brand, 0, sizeof s->cpu_brand);
+    strlcpy(s->cpu_brand, cpu_valid ? cpu_now.brand : "", sizeof s->cpu_brand);
+    strlcpy(s->cpu_vendor, cpu_valid ? cpu_now.vendor : "", sizeof s->cpu_vendor);
+    strlcpy(s->hypervisor, cpu_valid ? cpu_now.hypervisor : "", sizeof s->hypervisor);
+    strlcpy(s->cpu_error, cpu_valid ? "" : cpu_why, sizeof s->cpu_error);
+    s->cpus = cpu_valid ? cpu_now.cpus : (uint32_t)(cs_count > 0 ? cs_count : 0);
+    s->microcode_valid = cpu_valid && (cpu_now.msr_valid & HWINFO_MSR_MICROCODE);
+    s->microcode = s->microcode_valid ? cpu_now.microcode >> 32 : 0;
+    s->ram_total = s->ram_available = 0;
+    s->uptime_system_ms = sysinfo.uptime_ms;
+    s->ratio_base = s->ratio_min = s->ratio_turbo = 0;
+    s->tjmax = 0;
+    s->pl1_mw = s->pl2_mw = s->tdp_mw = 0;
+
+    build_cpu(s, start);
+    build_load(s);
+    build_memory(s);
+    build_nvme(s);
+    build_io(s);
+    uint64_t storm_line, storm_rate;
+    build_interrupts(s, &storm_line, &storm_rate);
+    build_unreadable(s);
+    finalize(s, reset);
+
+    /* Diagnostics. */
+    static struct diag_input in;
+    memset(&in, 0, sizeof in);
+    in.snap = s;
+    in.cpu = &cpu_now;
+    in.cpu_valid = cpu_valid;
+    in.system = &system;
+    in.system_valid = system_valid;
+    in.nvme = nvme;
+    in.nvme_count = nvme_count;
+    in.disks = disks_now;
+    in.disk_count = disk_count > 0 ? (uint32_t)disk_count : 0;
+    in.net = net_now;
+    in.net_count = net_count > 0 ? (uint32_t)net_count : 0;
+    in.log = am_root && log_valid ? log_text : NULL;
+    in.log_warnings = sysinfo.log_warnings;
+    in.log_failures = sysinfo.log_failures;
+    in.ram_total = memory_valid ? memory.managed : 0;
+    in.ram_available = memory_valid ? memory.available : 0;
+    in.failed_allocations = memory_valid ? memory.failed_allocations : 0;
+    in.irq_storm_line = storm_line;
+    in.irq_storm_rate = storm_rate;
+    in.hog_pid = 0;
+    in.grow_pid = 0;
+    for (int k = 0; k < TRACK_PROCS; k++) {
+        const struct proc_track *t = &procs[k];
+        if (t->pid == 0)
+            continue;
+        if (t->busy_ms >= 60000 && t->busy_ms / 1000 > in.hog_seconds && t->pid != getpid()) {
+            in.hog_seconds = t->busy_ms / 1000;
+            in.hog_pid = t->pid;
+            in.hog_permille = t->permille;
+            strlcpy(in.hog_name, t->name, sizeof in.hog_name);
+        }
+        if (t->mem_count == GROW_POINTS) {
+            bool rising = true;
+            for (uint32_t m = 1; m < t->mem_count; m++)
+                if (t->mem[m] < t->mem[m - 1])
+                    rising = false;
+            uint64_t first = t->mem[0], last = t->mem[t->mem_count - 1];
+            if (rising && last >= first + first / 2 && last - first >= 8u * 1024 * 1024 &&
+                last - first > in.grow_to - in.grow_from) {
+                in.grow_pid = t->pid;
+                in.grow_from = first;
+                in.grow_to = last;
+                in.grow_minutes = GROW_POINTS - 1;
+                strlcpy(in.grow_name, t->name, sizeof in.grow_name);
+            }
+        }
+    }
+    diagnose(&in, s);
+    uint64_t end = uptime_ms();
+    s->sample_cost_us = (uint32_t)((end - start) * 1000);
+    snapshot_publish(s);
+}
+
+/* ------------------------------------------------------- the inventory -- */
+
+static void read_inventory(void)
+{
+    mutex_lock(&lock);
+    int w = (inv_latest == 0 || inv_reading == 0) ? 1 : 0;
+    if (w == inv_reading)
+        w = 1 - w;
+    mutex_unlock(&lock);
+    struct inventory *inv = &inventories[w];
+    memset(inv, 0, sizeof *inv);
+    inv->read_ms = uptime_ms();
+    inv->root = am_root;
+    long rc;
+#define READ(op, field, error) \
+    rc = hwinfo((op), &inv->field, sizeof inv->field, 0); \
+    if (!answer_ok(rc, &inv->field, sizeof inv->field, inv->error, sizeof inv->error)) \
+        memset(&inv->field, 0, sizeof inv->field);
+    READ(HWINFO_SMBIOS, smbios, smbios_error);
+    READ(HWINFO_ACPI, acpi, acpi_error);
+    READ(HWINFO_PCI, pci, pci_error);
+    READ(HWINFO_USB, usb, usb_error);
+    READ(HWINFO_SYSTEM, system, system_error);
+    READ(HWINFO_CPU, cpu, cpu_error);
+#undef READ
+    /* Every string the kernel gave must end inside its field; counts
+     * must stay inside their arrays. */
+    struct hwinfo_smbios *sm = &inv->smbios;
+    char *strings[] = {
+        sm->problem, sm->bios_vendor, sm->bios_version, sm->bios_date, sm->system_manufacturer,
+        sm->system_product, sm->system_version, sm->system_serial, sm->system_sku,
+        sm->system_family, sm->board_manufacturer, sm->board_product, sm->board_version,
+        sm->board_serial, sm->chassis_manufacturer, sm->chassis_serial, sm->cpu_socket,
+        sm->cpu_manufacturer, sm->cpu_version, sm->battery_name, sm->battery_manufacturer,
+        sm->battery_chemistry,
+    };
+    size_t sizes[] = {
+        sizeof sm->problem, sizeof sm->bios_vendor, sizeof sm->bios_version, sizeof sm->bios_date,
+        sizeof sm->system_manufacturer, sizeof sm->system_product, sizeof sm->system_version,
+        sizeof sm->system_serial, sizeof sm->system_sku, sizeof sm->system_family,
+        sizeof sm->board_manufacturer, sizeof sm->board_product, sizeof sm->board_version,
+        sizeof sm->board_serial, sizeof sm->chassis_manufacturer, sizeof sm->chassis_serial,
+        sizeof sm->cpu_socket, sizeof sm->cpu_manufacturer, sizeof sm->cpu_version,
+        sizeof sm->battery_name, sizeof sm->battery_manufacturer, sizeof sm->battery_chemistry,
+    };
+    for (size_t i = 0; i < sizeof strings / sizeof strings[0]; i++)
+        terminate(strings[i], sizes[i]);
+    if (sm->memory_count > HWINFO_MEMORY_MAX)
+        sm->memory_count = HWINFO_MEMORY_MAX;
+    for (uint32_t i = 0; i < HWINFO_MEMORY_MAX; i++) {
+        struct hwinfo_memory_device *m = &sm->memory[i];
+        TERMINATE(m->locator); TERMINATE(m->bank); TERMINATE(m->manufacturer);
+        TERMINATE(m->part_number); TERMINATE(m->serial);
+    }
+    if (inv->acpi.count > HWINFO_ACPI_TABLES_MAX)
+        inv->acpi.count = HWINFO_ACPI_TABLES_MAX;
+    TERMINATE(inv->acpi.rsdp_oem);
+    if (inv->pci.count > HWINFO_PCI_MAX)
+        inv->pci.count = HWINFO_PCI_MAX;
+    for (uint32_t i = 0; i < HWINFO_PCI_MAX; i++) {
+        struct hwinfo_pci_device *p = &inv->pci.devices[i];
+        TERMINATE(p->class_name); TERMINATE(p->vendor_name); TERMINATE(p->driver);
+        TERMINATE(p->enabled_by);
+    }
+    if (inv->usb.count > HWINFO_USB_MAX)
+        inv->usb.count = HWINFO_USB_MAX;
+    for (uint32_t i = 0; i < HWINFO_USB_MAX; i++) {
+        TERMINATE(inv->usb.devices[i].disk);
+        TERMINATE(inv->usb.devices[i].controller_pci);
+    }
+    struct hwinfo_system *sy = &inv->system;
+    TERMINATE(sy->kernel_name); TERMINATE(sy->build_date); TERMINATE(sy->bootloader);
+    TERMINATE(sy->bootloader_version); TERMINATE(sy->clock); TERMINATE(sy->tsc_source);
+    TERMINATE(sy->iommu_last_fault_text);
+    if (sy->tsc_count > HWINFO_CPUS_MAX)
+        sy->tsc_count = HWINFO_CPUS_MAX;
+    cpu_answer_fix(&inv->cpu);
+    for (uint32_t i = 0; i < NVME_MAX; i++) {
+        char why[96];
+        rc = hwinfo(HWINFO_NVME, &inv->nvme[i], sizeof inv->nvme[i], i);
+        if (rc == -ENODEV)
+            break;
+        if (!answer_ok(rc, &inv->nvme[i], sizeof inv->nvme[i], why, sizeof why))
+            memset(&inv->nvme[i], 0, sizeof inv->nvme[i]);
+        TERMINATE(inv->nvme[i].name); TERMINATE(inv->nvme[i].model);
+        TERMINATE(inv->nvme[i].serial); TERMINATE(inv->nvme[i].firmware);
+        TERMINATE(inv->nvme[i].pci);
+        inv->nvme_count++;
+    }
+    long n = disk_io(inv->disks, DISK_MAX);
+    if (n < 0)
+        snprintf(inv->disks_error, sizeof inv->disks_error, "%s", error_name((int)-n));
+    inv->disk_count = n < 0 ? 0 : n > DISK_MAX ? DISK_MAX : (uint32_t)n;
+    n = net_info(inv->net, NET_ADAPTERS_MAX);
+    if (n < 0)
+        snprintf(inv->net_error, sizeof inv->net_error, "%s", error_name((int)-n));
+    inv->net_count = n < 0 ? 0 : n > NET_ADAPTERS_MAX ? NET_ADAPTERS_MAX : (uint32_t)n;
+    for (uint32_t i = 0; i < inv->net_count; i++) {
+        TERMINATE(inv->net[i].ifname); TERMINATE(inv->net[i].name);
+        TERMINATE(inv->net[i].driver); TERMINATE(inv->net[i].location);
+        if (!am_root)
+            memset(inv->net[i].mac, 0, sizeof inv->net[i].mac);    /* root only */
+    }
+    int err = audio_info(&inv->audio);
+    inv->audio_present = err == 0;
+    if (err < 0)
+        snprintf(inv->audio_error, sizeof inv->audio_error, "%s", error_name(-err));
+    TERMINATE(inv->audio.name);
+    TERMINATE(inv->audio.output);
+    err = display_info(&inv->display);
+    if (err < 0)
+        snprintf(inv->display_error, sizeof inv->display_error, "%s", error_name(-err));
+    err = wifi_status(&inv->wifi);
+    if (err < 0)
+        snprintf(inv->wifi_error, sizeof inv->wifi_error, "%s", error_name(-err));
+    TERMINATE(inv->wifi.ssid); TERMINATE(inv->wifi.device); TERMINATE(inv->wifi.message);
+    if (!am_root)
+        memset(inv->wifi.bssid, 0, sizeof inv->wifi.bssid);
+    mutex_lock(&lock);
+    inv->generation = inv_generation + 1;
+    inv_generation = inv->generation;
+    inv_latest = w;
+    mutex_unlock(&lock);
+}
+
+const struct inventory *inventory_acquire(void)
+{
+    mutex_lock(&lock);
+    inv_reading = inv_latest;
+    const struct inventory *inv = inv_latest >= 0 ? &inventories[inv_latest] : NULL;
+    mutex_unlock(&lock);
+    return inv;
+}
+
+void inventory_release(const struct inventory *inv)
+{
+    (void)inv;
+    mutex_lock(&lock);
+    inv_reading = -1;
+    mutex_unlock(&lock);
+}
+
+uint64_t inventory_latest_generation(void)
+{
+    return inv_generation;
+}
+
+/* --------------------------------------------------------- the thread -- */
+
+static int sampler_main(void *argument)
+{
+    (void)argument;
+    bool first = true;
+    while (true) {
+        mutex_lock(&lock);
+        bool stop = stop_wanted, reset = reset_wanted, inv = inventory_wanted;
+        reset_wanted = inventory_wanted = false;
+        poke = false;
+        mutex_unlock(&lock);
+        if (stop)
+            break;
+        uint64_t start = uptime_ms();
+        take_sample(reset);
+        if (inv || first)
+            read_inventory();
+        first = false;
+        /* Sleep until the next sample, or until woken (a new rate, reset,
+         * refresh, quit). */
+        mutex_lock(&lock);
+        uint64_t due = start + interval_ms;
+        while (!poke && !stop_wanted) {
+            uint64_t now = uptime_ms();
+            if (now >= due)
+                break;
+            cond_wait_timeout(&wake, &lock, due - now);
+        }
+        mutex_unlock(&lock);
+    }
+    return 0;
+}
+
+static void poke_sampler(void)
+{
+    poke = true;
+    cond_signal(&wake);
+}
+
+int sampler_start(uint32_t interval, unsigned margin_percent)
+{
+    interval_ms = interval;
+    margin = margin_percent;
+    stop_wanted = false;
+    int err = thread_create_sized(&thread, sampler_main, NULL, 256 * 1024);
+    running = err == 0;
+    return err;
+}
+
+void sampler_stop(void)
+{
+    if (!running)
+        return;
+    mutex_lock(&lock);
+    stop_wanted = true;
+    poke_sampler();
+    mutex_unlock(&lock);
+    thread_join(thread, NULL);
+    running = false;
+}
+
+void sampler_set_interval(uint32_t interval)
+{
+    mutex_lock(&lock);
+    interval_ms = interval;
+    poke_sampler();
+    mutex_unlock(&lock);
+}
+
+void sampler_set_margin(unsigned margin_percent)
+{
+    mutex_lock(&lock);
+    margin = margin_percent;
+    poke_sampler();
+    mutex_unlock(&lock);
+}
+
+void sampler_reset_stats(void)
+{
+    mutex_lock(&lock);
+    reset_wanted = true;
+    poke_sampler();
+    mutex_unlock(&lock);
+}
+
+void sampler_refresh_inventory(void)
+{
+    mutex_lock(&lock);
+    inventory_wanted = true;
+    poke_sampler();
+    mutex_unlock(&lock);
+}
+
+void sampler_run_once(void)
+{
+    take_sample(false);
+}
+
+void sampler_read_inventory_now(void)
+{
+    read_inventory();
+}
