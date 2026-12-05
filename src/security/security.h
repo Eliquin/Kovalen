@@ -213,9 +213,11 @@ int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
 
 /*
  * The wait after wrong passwords, per account name (unknown names too,
- * the same way, so it doesn't tell which names exist). Names are hashed
- * with a key chosen at boot into SECURITY_THROTTLE_BUCKETS records that
- * are never evicted: no amount of tries on other names resets one.
+ * the same way, so it doesn't tell which names exist). Each name has its
+ * own record in a table of SECURITY_THROTTLE_ENTRIES; when it is full, no
+ * amount of tries on other names resets a name's wait (throttle.c says
+ * how: counts of evicted names go to SECURITY_THROTTLE_BUCKETS keyed
+ * buckets, never away).
  *
  *   throttle_wait_ms   ms left before `name` may be tried again (0: now)
  *   throttle_failed    a wrong password: the next wait is 1, 2, 4, 8,
@@ -240,7 +242,12 @@ void     throttle_succeeded(const char *name);
 void     throttle_test_enable(bool on);
 void     throttle_test_clock(uint64_t now_ms);
 void     throttle_test_reset(void);
+/* For tests: the bucket a name falls into when it has no entry of its
+ * own, and whether it has one. */
+uint32_t throttle_test_bucket(const char *name);
+bool     throttle_test_has_entry(const char *name);
 
+#define SECURITY_THROTTLE_ENTRIES   128
 #define SECURITY_THROTTLE_BUCKETS   64
 #define SECURITY_THROTTLE_MAX_MS    30000
 #define SECURITY_THROTTLE_FORGET_MS (15 * 60 * 1000)

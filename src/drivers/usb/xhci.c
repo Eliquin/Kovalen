@@ -218,9 +218,16 @@ struct xhci {
     bool     addr64;
     uint64_t *dcbaa;                    /* device context base address array */
     phys_addr_t dcbaa_phys;
+    uint64_t *scratch_array;            /* the scratchpad pages' addresses */
+    phys_addr_t scratch_array_phys;
+    void   **scratch_pages;             /* ours (kmalloc): their pointers  */
+    uint32_t scratch_count;             /* how many of them were allocated */
+    uint64_t *erst;                     /* event ring segment table        */
+    phys_addr_t erst_phys;
     struct ring cmd;
     volatile struct trb *events;
     phys_addr_t events_phys;
+    bool     mapped;                    /* cap is our mapping of BAR 0     */
     uint32_t ev_dequeue, ev_cycle;
     uint8_t  port_major[MAX_PORTS + 1]; /* 2 or 3 (USB version), 0 = unknown */
     struct usb_device *port_device[MAX_PORTS + 1];
@@ -1205,30 +1212,63 @@ static void take_from_bios(struct xhci *x)
     }
 }
 
-static bool start(struct xhci *x)
+/*
+ * WHEN SETTING UP FAILS (K19)
+ * A controller that won't come out of reset, or won't run, is given up.
+ * What it may still write decides what is given back:
+ *  - Before its registers were told where the rings are (DCBAAP, CRCR,
+ *    ERSTBA), it knows none of our pages: they all go back, and so does
+ *    the mapping of its registers.
+ *  - From then on (we also tried to make it run) it may write to any of
+ *    them at any moment - a controller that "failed" may just be slow -
+ *    so the pages are kept for good, as the disk drivers do with a port
+ *    that won't stop (K67). We still ask it to stop and drop our mapping
+ *    of its registers: nothing here touches them again.
+ * Either way it is a few pages, once per boot, on a broken controller.
+ */
+enum bring_up {
+    BRING_UP_RUNNING,
+    BRING_UP_FAILED,                    /* it knows none of our pages     */
+    BRING_UP_FAILED_PROGRAMMED,         /* it has their addresses: kept   */
+};
+
+static uint64_t controllers_leaked;     /* given up with their pages kept */
+
+/* Every page set up for the controller itself (not for devices). Only
+ * when it never had their addresses, or for pretend hardware. */
+static void free_controller_pages(struct xhci *x)
 {
-    const struct pci_bar *bar = &x->pci->bars[0];
-    if (bar->address == 0 || bar->is_io) {
-        klog_warn("USB: controller without registers (BAR 0)");
-        return false;
-    }
-    pci_enable(x->pci, true);
-    x->cap = vmm_map_physical(bar->address, bar->size, VMM_WRITE | VMM_UNCACHED);
-    if (x->cap == NULL)
-        return false;
-    x->cap_size = bar->size;
+    for (uint32_t i = 0; i < x->scratch_count; i++)
+        dma_free(x->scratch_pages[i], 0);
+    kfree(x->scratch_pages);
+    x->scratch_pages = NULL;
+    x->scratch_count = 0;
+    dma_free(x->scratch_array, x->scratch_array_phys);
+    x->scratch_array = NULL;
+    dma_free(x->dcbaa, x->dcbaa_phys);
+    x->dcbaa = NULL;
+    dma_free(x->erst, x->erst_phys);
+    x->erst = NULL;
+    dma_free((void *)x->events, x->events_phys);
+    x->events = NULL;
+    ring_free(&x->cmd);
+}
+
+/* Reset the controller, give it its rings and make it run. x->cap and
+ * x->cap_size are set (a mapping of BAR 0, or pretend registers). */
+static enum bring_up bring_up(struct xhci *x)
+{
     /* The register blocks must lie inside the mapping (a BAR of a few KiB
      * and offsets pointing past it would be stray accesses). */
     uint32_t rts = rd32(x->cap, CAP_RTSOFF) & ~0x1Fu, dbs = rd32(x->cap, CAP_DBOFF) & ~0x3u;
-    if (bar->size < 0x1000 || rts >= bar->size - 0x40 || dbs >= bar->size - 4) {
+    uint32_t oplen = rd32(x->cap, CAP_LENGTH) & 0xFF;
+    if (x->cap_size < 0x1000 || rts >= x->cap_size - 0x40 || dbs >= x->cap_size - 4) {
         klog_warn("USB: controller registers outside BAR 0; not used");
-        vmm_unmap_physical((void *)x->cap, bar->size);
-        x->cap = NULL;
-        return false;
+        return BRING_UP_FAILED;
     }
-    x->op = x->cap + (rd32(x->cap, CAP_LENGTH) & 0xFF);
-    x->rt = x->cap + (rd32(x->cap, CAP_RTSOFF) & ~0x1Fu);
-    x->doorbells = (volatile uint32_t *)(x->cap + (rd32(x->cap, CAP_DBOFF) & ~0x3u));
+    x->op = x->cap + oplen;
+    x->rt = x->cap + rts;
+    x->doorbells = (volatile uint32_t *)(x->cap + dbs);
     uint32_t hcs1 = rd32(x->cap, CAP_HCSPARAMS1);
     uint32_t hcs2 = rd32(x->cap, CAP_HCSPARAMS2);
     uint32_t hcc1 = rd32(x->cap, CAP_HCCPARAMS1);
@@ -1253,52 +1293,105 @@ static bool start(struct xhci *x)
     if (!wait_reg(x->op, OP_USBCMD, CMD_RESET, 0, 1000) ||
         !wait_reg(x->op, OP_USBSTS, STS_NOT_READY, 0, 1000)) {
         klog_warn("USB: the controller didn't come out of reset");
-        return false;
+        return BRING_UP_FAILED;
     }
     if (!(rd32(x->op, OP_PAGESIZE) & 1)) {
         klog_warn("USB: the controller doesn't do 4 KiB pages");
-        return false;
+        return BRING_UP_FAILED;
     }
 
     /* Device context array, with the scratchpad pages in entry 0. */
     x->dcbaa = dma_page(x, &x->dcbaa_phys);
     if (x->dcbaa == NULL)
-        return false;
+        return BRING_UP_FAILED;
     uint32_t scratchpads = ((hcs2 >> 27) & 0x1F) | ((hcs2 >> 21) & 0x1F) << 5;
+    if (scratchpads > PAGE_SIZE / 8) {
+        klog_warn("USB: the controller wants %u scratchpad pages; not used", scratchpads);
+        return BRING_UP_FAILED;
+    }
     if (scratchpads > 0) {
-        phys_addr_t array_phys;
-        uint64_t *array = dma_page(x, &array_phys);
-        if (array == NULL || scratchpads > PAGE_SIZE / 8)
-            return false;
+        x->scratch_array = dma_page(x, &x->scratch_array_phys);
+        x->scratch_pages = kmalloc(scratchpads * sizeof *x->scratch_pages);
+        if (x->scratch_array == NULL || x->scratch_pages == NULL)
+            return BRING_UP_FAILED;
         for (uint32_t i = 0; i < scratchpads; i++) {
             phys_addr_t page;
-            if (dma_page(x, &page) == NULL)
-                return false;
-            array[i] = page;
+            void *virt = dma_page(x, &page);
+            if (virt == NULL)
+                return BRING_UP_FAILED;
+            x->scratch_pages[x->scratch_count++] = virt;
+            x->scratch_array[i] = page;
         }
-        x->dcbaa[0] = array_phys;
+        x->dcbaa[0] = x->scratch_array_phys;
     }
 
     /* Command ring and event ring. */
-    phys_addr_t erst_phys = 0;
-    uint64_t *erst = dma_page(x, &erst_phys);
+    x->erst = dma_page(x, &x->erst_phys);
     x->events = dma_page(x, &x->events_phys);
-    if (!ring_init(x, &x->cmd) || erst == NULL || x->events == NULL)
-        return false;
-    erst[0] = x->events_phys;
-    erst[1] = RING_TRBS;                /* segment size, in TRBs */
+    if (!ring_init(x, &x->cmd) || x->erst == NULL || x->events == NULL)
+        return BRING_UP_FAILED;
+    x->erst[0] = x->events_phys;
+    x->erst[1] = RING_TRBS;             /* segment size, in TRBs */
     x->ev_dequeue = 0;
     x->ev_cycle = 1;
 
+    /* From here on the controller has our pages' addresses. */
     wr32(x->op, OP_CONFIG, x->max_slots);
     wr64(x->op, OP_DCBAAP, x->dcbaa_phys);
     wr64(x->op, OP_CRCR, x->cmd.phys | 1);
     wr32(x->rt, IR0_ERSTSZ, 1);
     wr64(x->rt, IR0_ERDP, x->events_phys);
-    wr64(x->rt, IR0_ERSTBA, erst_phys);
+    wr64(x->rt, IR0_ERSTBA, x->erst_phys);
     wr32(x->op, OP_USBCMD, CMD_RUN);
     if (!wait_reg(x->op, OP_USBSTS, STS_HALTED, 0, 100)) {
         klog_warn("USB: the controller didn't start");
+        return BRING_UP_FAILED_PROGRAMMED;
+    }
+    return BRING_UP_RUNNING;
+}
+
+/* After a failed bring_up(): give back what is safe (above), and leave
+ * no pointer into the registers or the controller's pages in x. */
+static void give_up(struct xhci *x, enum bring_up how)
+{
+    if (how == BRING_UP_FAILED) {
+        free_controller_pages(x);
+    } else {
+        /* Ask it to stop; whether it does or not, the pages stay. */
+        wr32(x->op, OP_USBCMD, rd32(x->op, OP_USBCMD) & ~CMD_RUN);
+        __atomic_add_fetch(&controllers_leaked, 1, __ATOMIC_RELAXED);
+        kfree(x->scratch_pages);        /* our list of them, not the pages */
+        x->scratch_pages = NULL;
+        x->scratch_count = 0;
+        x->scratch_array = NULL;
+        x->dcbaa = NULL;
+        x->erst = NULL;
+        x->events = NULL;
+        x->cmd.trbs = NULL;
+    }
+    if (x->mapped)
+        vmm_unmap_physical((void *)x->cap, x->cap_size);
+    x->mapped = false;
+    x->cap = x->op = x->rt = NULL;
+    x->doorbells = NULL;
+}
+
+static bool start(struct xhci *x)
+{
+    const struct pci_bar *bar = &x->pci->bars[0];
+    if (bar->address == 0 || bar->is_io) {
+        klog_warn("USB: controller without registers (BAR 0)");
+        return false;
+    }
+    pci_enable(x->pci, true);
+    x->cap = vmm_map_physical(bar->address, bar->size, VMM_WRITE | VMM_UNCACHED);
+    if (x->cap == NULL)
+        return false;
+    x->cap_size = bar->size;
+    x->mapped = true;
+    enum bring_up how = bring_up(x);
+    if (how != BRING_UP_RUNNING) {
+        give_up(x, how);
         return false;
     }
 
@@ -1319,12 +1412,54 @@ static bool start(struct xhci *x)
     return true;
 }
 
+uint64_t xhci_controllers_leaked(void)
+{
+    return __atomic_load_n(&controllers_leaked, __ATOMIC_RELAXED);
+}
+
+int xhci_start_fake(volatile uint8_t *regs, size_t size, struct xhci_fake_pages *kept)
+{
+    memset(kept, 0, sizeof *kept);
+    struct xhci *x = kzalloc(sizeof *x);
+    if (x == NULL)
+        return -ENOMEM;
+    mutex_init(&x->lock, "usb test");
+    x->cap = regs;
+    x->cap_size = size;
+    enum bring_up how = bring_up(x);
+    if (how == BRING_UP_FAILED_PROGRAMMED) {
+        /* Kept by give_up(): pretend hardware never writes them, so the
+         * caller frees them. */
+        kept->dcbaa = x->dcbaa;
+        kept->erst = x->erst;
+        kept->events = (void *)x->events;
+        kept->cmd = (void *)x->cmd.trbs;
+        kept->scratch_array = x->scratch_array;
+        kept->scratch_count = x->scratch_count;
+        for (uint32_t i = 0; i < x->scratch_count && i < XHCI_FAKE_SCRATCH; i++)
+            kept->scratch_pages[i] = x->scratch_pages[i];
+    }
+    int result;
+    if (how == BRING_UP_RUNNING) {
+        free_controller_pages(x);
+        result = XHCI_FAKE_RUNNING;
+    } else {
+        give_up(x, how);
+        result = how == BRING_UP_FAILED ? XHCI_FAKE_FAILED : XHCI_FAKE_FAILED_PROGRAMMED;
+    }
+    kfree(x);
+    return result;
+}
+
 static int xhci_thread(void *argument)
 {
     struct xhci *x = argument;
     mutex_lock(&x->lock);
     if (!start(x)) {
+        /* start() gave back what was safe. Nothing else knows x (no
+         * device was attached, so no disk thread holds it). */
         mutex_unlock(&x->lock);
+        kfree(x);
         return 1;
     }
     scan_ports(x);

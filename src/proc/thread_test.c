@@ -20,6 +20,7 @@
 #include "drivers/timer.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
+#include "lib/string.h"
 
 /* Start `argv[0]` as `cred` (kernel parent); the new process, or NULL. */
 static struct process *start_as(const char *const *argv, size_t argc, const struct cred *cred)
@@ -57,6 +58,38 @@ KTEST(threadtest_passes_as_an_ordinary_user_and_as_root)
     KCHECK_EQ(run_as(argv, 1, &user), 0);
     KCHECK_EQ(run_as(argv, 1, &root), 0);
     KCHECK_EQ(futex_waiters(), 0);      /* nobody left asleep */
+}
+
+/*
+ * K44: a crash in a thread made by SYS_THREAD lists the thread's callers
+ * up to its start function, and the list ends there cleanly (the start
+ * function's frame has rbp = 0 and a zero return address).
+ */
+KTEST(a_crash_in_a_thread_lists_its_callers)
+{
+    const char *argv[] = { "threadtest", "deepcrash" };
+    struct cred user = CRED_USER;
+    struct process *p = start_as(argv, 2, &user);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    int64_t pid = p->pid;
+    KCHECK_EQ(finish(p, 10000), EXIT_CRASHED(14));
+    char trace[PROCESS_CRASH_TRACE_MAX];
+    KCHECK(process_last_crash(pid, trace, sizeof trace));
+    /* Innermost first: where it crashed, then each caller. */
+    const char *deepest = strstr(trace, "crash_deepest");
+    const char *deeper = strstr(trace, "< crash_deeper");
+    const char *start = strstr(trace, "< crash_deep+");
+    const char *runtime = strstr(trace, "< thread_start");
+    bool order = deepest == trace && deeper != NULL && start != NULL && runtime != NULL &&
+                 deeper < start && start < runtime;
+    /* ... and nothing after the thread's start function. */
+    bool ends = runtime != NULL && strchr(runtime + 1, '<') == NULL;
+    if (!order || !ends)
+        kprintf("  crash trace: %s\n", trace);
+    KCHECK(order);
+    KCHECK(ends);
 }
 
 KTEST(killing_a_program_ends_every_thread_even_blocked_ones)

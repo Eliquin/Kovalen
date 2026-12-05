@@ -61,4 +61,33 @@ int64_t tsc_offset_estimate(uint64_t t0, uint64_t master, uint64_t t1);
 
 const char *tsc_sync_state_name(enum tsc_sync_state state);
 
+/*
+ * IA32_TSC_ADJUST (MSR 0x3B, CPUID 7.0:EBX bit 1): writing it moves this
+ * CPU's counter by the change. tsc_sync_ap() adds the measured offset to
+ * it, so the counters themselves agree, and keeps the software offset
+ * only for what remains. The decision and the arithmetic, separate so
+ * they can be tested:
+ *   tsc_adjust_choose       whether to write it, or why not
+ *   tsc_adjust_target       the value that moves the counter by `offset`
+ *   tsc_adjust_took_effect  measured again: did the write move it?
+ */
+enum tsc_adjust_choice {
+    TSC_ADJUST_NOT_NEEDED = 0,  /* in step already (or not measured)      */
+    TSC_ADJUST_NO_MSR,          /* the CPU has no TSC_ADJUST              */
+    TSC_ADJUST_VIRTUAL,         /* under a hypervisor: software only      */
+    TSC_ADJUST_WRITE,           /* written: the counter was moved         */
+    TSC_ADJUST_NO_EFFECT,       /* written, nothing moved: undone         */
+};
+bool tsc_has_adjust_msr(void);
+enum tsc_adjust_choice tsc_adjust_choose(bool needed, bool has_msr, bool hypervisor);
+uint64_t tsc_adjust_target(uint64_t current, int64_t offset);
+bool tsc_adjust_took_effect(int64_t before, int64_t after);
+/* Why the software correction is used ("" when nothing needs saying). */
+const char *tsc_adjust_reason(enum tsc_adjust_choice choice);
+
+/* On each CPU's timer interrupt: once a minute, compare its TSC_ADJUST
+ * with what was left there at start-up; if firmware changed it (which
+ * moves the counter), log it and put it back. Cheap otherwise. */
+void tsc_adjust_check(uint64_t now_ms);
+
 #endif

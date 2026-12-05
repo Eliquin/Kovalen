@@ -11,6 +11,8 @@
  *   blocked    threads blocked in every kind of wait; the parent kills it
  *   exitrace   threads spinning while one of them calls exit(42)
  *   crash      a thread dereferences NULL while the others spin
+ *   deepcrash  a thread dereferences NULL two calls deep (the crash
+ *              report lists its callers: src/proc/thread_test.c)
  *   lastexit   the main thread leaves first; the last thread's code wins
  *   spin       four threads burning CPU forever (suspend, priorities)
  *   suspendparent  try to suspend its own parent: must be refused
@@ -600,6 +602,38 @@ static int crash_soon(void *a)
     return 0;
 }
 
+/* For the crash report's list of callers (K44): a thread that crashes
+ * two calls deep, in functions that keep their frames (not inlined, not
+ * tail calls: each uses the result of its call). */
+static volatile int deep_depth;
+
+static __attribute__((noinline)) int crash_deepest(int n)
+{
+    deep_depth = n;
+    *(volatile int *)(uintptr_t)deep_depth = n;     /* NULL: a page fault */
+    return deep_depth + 1;
+}
+
+static __attribute__((noinline)) int crash_deeper(int n)
+{
+    return crash_deepest(n - 1) + deep_depth;
+}
+
+static int crash_deep(void *a)
+{
+    (void)a;
+    return crash_deeper(1) + deep_depth;
+}
+
+static int mode_deepcrash(void)
+{
+    thread_t t;
+    if (thread_create(&t, crash_deep, NULL) != 0)
+        return 1;
+    thread_join(t, NULL);
+    return 2;                   /* not reached: the crash ends the program */
+}
+
 static int mode_crash(void)
 {
     thread_t t;
@@ -644,6 +678,8 @@ int main(int argc, char **argv)
         return mode_crash();
     if (strcmp(mode, "lastexit") == 0)
         return mode_lastexit();
+    if (strcmp(mode, "deepcrash") == 0)
+        return mode_deepcrash();
     if (strcmp(mode, "spin") == 0)
         return mode_spin();
     if (strcmp(mode, "suspendparent") == 0) {
