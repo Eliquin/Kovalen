@@ -105,6 +105,14 @@ struct ring {
     size_t    slots, slot_size, head, count;
 };
 
+/* What one message 1 led to: its ANonce, our SNonce and the keys from
+ * both (the TPTK of IEEE 802.11 12.7.6), waiting for message 3. */
+struct pending_keys {
+    bool ready;
+    uint8_t anonce[WPA_NONCE_LEN], snonce[WPA_NONCE_LEN];
+    struct wpa_ptk tptk;
+};
+
 static struct {
     /* --- under `lock` --- */
     struct spinlock lock;
@@ -148,14 +156,17 @@ static struct {
     uint16_t aid, sequence;
     uint64_t last_beacon_ms, last_traffic_ms;
     /* WPA2 */
-    bool secure, msg2_sent, tptk_ready, ptk_installed, gtk_installed;
-    uint8_t anonce[WPA_NONCE_LEN], snonce[WPA_NONCE_LEN];
+    bool secure, msg2_sent, ptk_installed, gtk_installed;
     uint8_t own_rsn_ie[24];
     size_t own_rsn_ie_len;
-    /* The keys in use (ptk), and the ones a message 1 made (tptk): those
-     * replace the others only once a message 3 proves them - so a forged
-     * message 1 can't change the keys of a working connection. */
-    struct wpa_ptk ptk, tptk;
+    /* The keys in use (ptk), and the ones the last two messages 1 made
+     * (pending[0] the newer): those replace the others only once a
+     * message 3 proves them - so a forged message 1 can't change the keys
+     * of a working connection. Two, not one: message 1 has no MIC, so a
+     * forged one arriving between the real message 1 and message 3 must
+     * not push out the keys the real message 3 is for (K35). */
+    struct wpa_ptk ptk;
+    struct pending_keys pending[2];
     uint8_t gtk[WPA_GTK_MAX];
     size_t gtk_len;
     unsigned gtk_id;
@@ -808,11 +819,9 @@ static void send_eapol(const uint8_t *eapol, size_t length, const char *what)
 static void forget_keys(void)
 {
     secure_zero(&sta.ptk, sizeof sta.ptk);
-    secure_zero(&sta.tptk, sizeof sta.tptk);
+    secure_zero(sta.pending, sizeof sta.pending);
     secure_zero(sta.gtk, sizeof sta.gtk);
-    secure_zero(sta.anonce, sizeof sta.anonce);
-    secure_zero(sta.snonce, sizeof sta.snonce);
-    sta.tptk_ready = sta.ptk_installed = sta.gtk_installed = sta.msg2_sent = false;
+    sta.ptk_installed = sta.gtk_installed = sta.msg2_sent = false;
     sta.replay_valid = false;
     sta.tx_pn = 0;
     memset(sta.rx_pn, 0, sizeof sta.rx_pn);
@@ -862,8 +871,10 @@ static void fail(uint32_t reason, uint16_t deauth_reason, const char *format, ..
     sta.failed = true;
     sta.fail_reason = reason;
     /* Retry by ourselves: lost connections always (until the person
-     * disconnects); a first attempt only for passing trouble. */
-    if (sta.want_connected && (sta.was_connected ? reason != NET_WIFI_FAIL_PASSWORD &&
+     * disconnects); a first attempt only for passing trouble. Never while
+     * the driver says the device is unusable (it gave up restarting its
+     * firmware): switching Wi-Fi off and on is the way back. */
+    if (sta.want_connected && !sta.device_problem && (sta.was_connected ? reason != NET_WIFI_FAIL_PASSWORD &&
                                                    reason != NET_WIFI_FAIL_UNSUPPORTED
                                                  : transient(reason) && sta.reconnects < 2)) {
         static const uint32_t pauses[] = { 1000, 3000, 5000, 10000, 20000, 30000 };
@@ -882,6 +893,11 @@ static void start_scan(const uint8_t *ssid, size_t ssid_len)
 {
     if (sta.scanning || sta.hw == NULL || !sta.device_ok || !sta.radio_on)
         return;
+    if (sta.device_problem) {
+        if (sta.state == ST_SEARCH)
+            fail(NET_WIFI_FAIL_DEVICE, 0, "%s", sta.device_message);
+        return;
+    }
     int err = sta.hw->ops->scan(sta.hw, ssid, ssid_len);
     if (err < 0) {
         wifi_log(KLOG_WARN, "the scan could not start: %s", error_name(err));
@@ -1087,17 +1103,22 @@ static void handle_eapol(const uint8_t *payload, size_t length)
     }
 
     if (pairwise && !mic) {
-        /* Message 1: the AP's nonce. The keys it leads to wait in tptk
-         * until message 3 proves them (the TPTK of IEEE 802.11 12.7.6). */
+        /* Message 1: the AP's nonce. The keys it leads to wait in
+         * pending[0] until a message 3 proves them; the previous message
+         * 1's keys move to pending[1] and stay usable (K35: anyone can
+         * send a message 1, so a newer one is not proof the older one is
+         * stale). */
         wifi_log(KLOG_INFO, "handshake: message 1 of 4 received (replay counter %lu)", k.replay);
-        memcpy(sta.anonce, k.nonce, WPA_NONCE_LEN);
-        random_bytes(sta.snonce, WPA_NONCE_LEN);
-        wpa_derive_ptk(sta.pmk, sta.ap.bssid, sta.hw->mac, sta.anonce, sta.snonce, &sta.tptk);
-        sta.tptk_ready = true;
+        sta.pending[1] = sta.pending[0];
+        struct pending_keys *p = &sta.pending[0];
+        memcpy(p->anonce, k.nonce, WPA_NONCE_LEN);
+        random_bytes(p->snonce, WPA_NONCE_LEN);
+        wpa_derive_ptk(sta.pmk, sta.ap.bssid, sta.hw->mac, p->anonce, p->snonce, &p->tptk);
+        p->ready = true;
         uint8_t out[EAPOL_FRAME_MAX];
         size_t n = eapol_build_key(out, EAPOL_KEY_INFO_VERSION_AES | EAPOL_KEY_INFO_PAIRWISE |
-                                       EAPOL_KEY_INFO_MIC, 0, k.replay, sta.snonce,
-                                   sta.own_rsn_ie, sta.own_rsn_ie_len, sta.tptk.kck);
+                                       EAPOL_KEY_INFO_MIC, 0, k.replay, p->snonce,
+                                   sta.own_rsn_ie, sta.own_rsn_ie_len, p->tptk.kck);
         send_eapol(out, n, "message 2 of 4");
         sta.msg2_sent = true;
         if (sta.state == ST_HANDSHAKE)
@@ -1107,28 +1128,38 @@ static void handle_eapol(const uint8_t *payload, size_t length)
 
     if (pairwise && mic && (k.info & EAPOL_KEY_INFO_INSTALL)) {
         /* Message 3: the AP proves it knows the PMK and sends the GTK.
-         * Either for the keys message 1 just made (tptk), or - when our
-         * message 4 got lost and the AP sends message 3 again - for the
-         * keys already in use. That repeat is answered, but the keys are
+         * Either for the keys one of the last two messages 1 made
+         * (pending: the MIC says which, and its ANonce must match), or -
+         * when our message 4 got lost and the AP sends message 3 again -
+         * for the keys already in use. That repeat is answered, but the keys are
          * NOT installed again: installing resets the packet numbers, and
          * reusing a packet number with the same key is the KRACK attack
          * (CVE-2017-13077) that lets a man in the middle decrypt. */
         const struct wpa_ptk *keys = NULL;
+        struct pending_keys *used = NULL;
         bool repeat = false;
-        if (sta.tptk_ready && eapol_check_mic(frame, length, sta.tptk.kck)) {
-            keys = &sta.tptk;
-        } else if (sta.ptk_installed && eapol_check_mic(frame, length, sta.ptk.kck)) {
+        for (int i = 0; i < 2 && keys == NULL; i++) {
+            struct pending_keys *p = &sta.pending[i];
+            if (p->ready && eapol_check_mic(frame, length, p->tptk.kck)) {
+                if (!constant_time_equal(k.nonce, p->anonce, WPA_NONCE_LEN)) {
+                    wifi_log(KLOG_WARN, "handshake: message 3 has a different ANonce: ignored");
+                    return;
+                }
+                keys = &p->tptk;
+                used = p;
+                if (i == 1)
+                    wifi_log(KLOG_INFO, "handshake: message 3 is for the earlier message 1 "
+                             "(a newer message 1 came between: forged or repeated)");
+            }
+        }
+        if (keys == NULL && sta.ptk_installed && eapol_check_mic(frame, length, sta.ptk.kck)) {
             keys = &sta.ptk;
             repeat = true;
-        } else if (!sta.tptk_ready && !sta.ptk_installed) {
+        } else if (keys == NULL && !sta.pending[0].ready && !sta.ptk_installed) {
             wifi_trace("rx message 3 before message 1: ignored");
             return;
-        } else {
+        } else if (keys == NULL) {
             wifi_log(KLOG_WARN, "handshake: message 3 has a wrong MIC: ignored");
-            return;
-        }
-        if (!constant_time_equal(k.nonce, sta.anonce, WPA_NONCE_LEN)) {
-            wifi_log(KLOG_WARN, "handshake: message 3 has a different ANonce: ignored");
             return;
         }
         if (!(k.info & EAPOL_KEY_INFO_ENCRYPTED) || k.data_length < 24 ||
@@ -1175,9 +1206,8 @@ static void handle_eapol(const uint8_t *payload, size_t length)
         if (!repeat) {
             /* New keys in use from now on (message 4 itself went out as
              * the old keys - or none - protect it): fresh packet numbers. */
-            sta.ptk = sta.tptk;
-            secure_zero(&sta.tptk, sizeof sta.tptk);
-            sta.tptk_ready = false;
+            sta.ptk = used->tptk;
+            secure_zero(sta.pending, sizeof sta.pending);
             sta.ptk_installed = true;
             sta.tx_pn = 0;
             memset(sta.rx_pn, 0, sizeof sta.rx_pn);
@@ -1505,11 +1535,12 @@ void wifi_hw_set_mac(struct wifi_hw *hw, const uint8_t mac[6])
 void wifi_hw_status(struct wifi_hw *hw, bool problem, bool firmware_missing,
                     const char *format, ...)
 {
+    if (hw != sta.hw)
+        return;                         /* (a driver's tests: no station) */
     va_list args;
     va_start(args, format);
     kvsnprintf(sta.device_message, sizeof sta.device_message, format, args);
     va_end(args);
-    (void)hw;
     sta.device_problem = problem;
     sta.firmware_missing = firmware_missing;
     publish();
@@ -1671,6 +1702,13 @@ static void handle_timers(uint64_t now)
         wifi_log(KLOG_WARN, "the scan did not finish in %u s: stopping it", SCAN_TIMEOUT_MS / 1000);
         sta.hw->ops->scan_abort(sta.hw);
         scan_finished(true);
+    }
+    /* The driver lost the network while we were still joining it (its
+     * firmware restarted): start over now rather than wait for a time
+     * limit - in the handshake that would even read as a wrong password. */
+    if (lost_flag && sta.state >= ST_AUTH && sta.state < ST_CONNECTED) {
+        lost_flag = false;
+        fail(NET_WIFI_FAIL_LOST, 0, "Lost %s while connecting", target_name());
     }
     switch (sta.state) {
     case ST_AUTH:
@@ -1938,7 +1976,7 @@ static bool usable(void)
 
 int wifi_scan(void)
 {
-    if (!usable())
+    if (!usable() || sta.device_problem)
         return -ENODEV;
     if (!sta.radio_on)
         return -ENETDOWN;

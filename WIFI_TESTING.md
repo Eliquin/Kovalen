@@ -89,12 +89,22 @@ If it stops early, the last lines say why. Some likely failures:
 - **`no ALIVE: CSR_INT ...`**: the firmware didn't start. This is the
   most likely place for a mistake in the driver, and the register
   values in that line are exactly what is needed to fix it.
-- **`the firmware crashed`** or **`firmware error during command ...`**:
-  the firmware disliked a command. The error-log lines that follow say
-  which one.
+- **`firmware error during command ...`**, **`... while waiting for ...`**
+  or **`... while running`**: the firmware stopped. The error-log lines
+  that follow (`LMAC error log ...`, `UMAC error log ...`) say where.
+  LearnOS then restarts it by itself: `restarting the firmware (restart 1
+  of 3 allowed within 5 minutes ...)`, the usual start-up lines (ALIVE,
+  NVM, regulatory domain), `firmware restarted in N ms`, and the station
+  reconnects (`Lost the connection to ...`, `trying ... again`,
+  `connected to ...`). Please send the log whenever this happens: the
+  restart itself has only been tested without the card.
+- **`3 restarts within 5 minutes is the limit`**: the firmware kept
+  stopping, so Wi-Fi stays off (the flyout says so). Likewise
+  **`the card could not be stopped cleanly`** or **`the firmware restart
+  failed`**.
 
 `wifi off` and then `wifi on` restarts the card from scratch, as often
-as you like.
+as you like (and allows three automatic restarts again).
 
 ## 4. Scan
 

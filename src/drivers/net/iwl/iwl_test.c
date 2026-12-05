@@ -20,6 +20,7 @@
 #include "mm/kheap.h"
 #include "lib/klog.h"
 #include "lib/string.h"
+#include "lib/errno.h"
 
 static uint64_t free_pages(void)
 {
@@ -455,5 +456,132 @@ KTEST(iwl_firmware_load_without_alive_frees_everything)
     KCHECK(problem != NULL && strstr(problem, "switched off") != NULL);
     KCHECK_EQ(used, 0);
     KCHECK_EQ(free_pages(), pages);
+    kfree(regs);
+}
+
+/* ------------------------------------------------- firmware restarts -- */
+
+/* K86: at most three restarts within five minutes; the fourth error in
+ * the window leaves the card off for good (until switched off and on). */
+KTEST(iwl_restart_limit_is_three_in_five_minutes)
+{
+    struct iwl_restart_log log;
+    iwl_restart_log_clear(&log);
+    const uint64_t t = 10u * 60u * 1000u;
+    KCHECK(iwl_restart_allowed(&log, t));
+    KCHECK(iwl_restart_allowed(&log, t + 1000));
+    KCHECK(iwl_restart_allowed(&log, t + 2000));
+    KCHECK_EQ(log.count, 3u);
+    KCHECK(!log.given_up);
+    KCHECK(!iwl_restart_allowed(&log, t + 3000));
+    KCHECK(log.given_up);
+    KCHECK(!iwl_restart_allowed(&log, t + 10 * IWL_RESTART_WINDOW_MS));     /* sticky */
+    iwl_restart_log_clear(&log);                    /* switched off and on */
+    KCHECK(iwl_restart_allowed(&log, t + 10 * IWL_RESTART_WINDOW_MS));
+
+    /* The window slides: a restart exactly five minutes old no longer
+     * counts, one a millisecond younger still does. */
+    iwl_restart_log_clear(&log);
+    KCHECK(iwl_restart_allowed(&log, t));
+    KCHECK(iwl_restart_allowed(&log, t + 60000));
+    KCHECK(iwl_restart_allowed(&log, t + 120000));
+    KCHECK(iwl_restart_allowed(&log, t + IWL_RESTART_WINDOW_MS));
+    KCHECK_EQ(log.count, 3u);
+    KCHECK_EQ(log.at[0], t + 60000);                /* oldest first */
+    KCHECK_EQ(log.at[2], t + IWL_RESTART_WINDOW_MS);
+    KCHECK(!iwl_restart_allowed(&log, t + 60000 + IWL_RESTART_WINDOW_MS - 1));
+    KCHECK(log.given_up);
+
+    /* Spread out (one every two minutes and a half) it never gives up. */
+    iwl_restart_log_clear(&log);
+    for (unsigned i = 0; i < 20; i++)
+        KCHECK(iwl_restart_allowed(&log, t + i * (IWL_RESTART_WINDOW_MS / 2)));
+    KCHECK(!log.given_up);
+}
+
+/*
+ * K86 on RAM "registers": a firmware error during a command only marks
+ * the device; leaving the network meanwhile frees no ring the card may
+ * still use; the next poll does the restart - stop (every page back),
+ * every firmware context forgotten, start again (which fails here: RAM
+ * has no MAC clock) - and the fourth error within five minutes is not
+ * restarted at all: the card is not even woken.
+ */
+KTEST(iwl_firmware_restart_stops_cleanly_and_forgets_state)
+{
+    uint8_t *regs = kmalloc(FAKE_SIZE);
+    struct iwl *d = kzalloc(sizeof *d);
+    KCHECK(regs != NULL && d != NULL);
+    if (regs == NULL || d == NULL) {
+        kfree(regs);
+        kfree(d);
+        return;
+    }
+    memset(regs, 0, FAKE_SIZE);
+    uint64_t pages = free_pages();
+    d->regs = regs;
+    d->regs_size = FAKE_SIZE;
+    d->test = true;
+    d->hw.priv = d;
+    d->hw.ops = &iwl_wifi_ops;
+    KCHECK_EQ(iwl_txq_alloc(d, &d->cmdq, IWL_CMD_SLOTS, "test command queue"), 0);
+    KCHECK_EQ(iwl_txq_alloc(d, &d->mgmtq, IWL_DATA_SLOTS, "test TX queue"), 0);
+    size_t held = d->dma_pages;
+    KCHECK(held > 0);
+    d->alive = true;
+    d->mac_added = d->link_added = d->phy_added = d->sta_added = d->link_active = true;
+    d->scanning = true;
+    d->phy_channel = 6;
+    d->bss.channel = 6;
+    d->missed_beacons = 7;
+
+    /* The error, as iwl_send_cmd sees it: marked, nothing freed. */
+    le32_put(regs + CSR_INT, CSR_INT_SW_ERR);
+    iwl_trans_fw_error(d, CSR_INT_SW_ERR, "during command 00.00 (test)");
+    KCHECK(d->dead && d->fw_error);
+    KCHECK_EQ(iwl_send_cmd(d, 0, 0, 0, NULL, 0, true, 10), -EIO);   /* refused at once */
+    KCHECK_EQ(d->dma_pages, held);
+
+    /* The station layer leaves the network meanwhile: no commands to a
+     * dead firmware, and the TX ring stays until the card is stopped. */
+    iwl_wifi_ops.leave(&d->hw);
+    KCHECK(!d->sta_added && !d->phy_added && !d->link_active);
+    KCHECK(d->mgmtq.used);
+    KCHECK_EQ(d->dma_pages, held);
+
+    /* The next poll restarts. */
+    uint64_t start = timer_uptime_ms();
+    iwl_wifi_ops.poll(&d->hw);
+    KCHECK(timer_uptime_ms() - start < 2000);
+    KCHECK_EQ(d->restarts.count, 1u);
+    KCHECK_EQ(d->restarts_total, 1u);
+    KCHECK(!d->fw_error);
+    KCHECK(!d->alive);                              /* no clock: the start failed */
+    KCHECK_EQ(d->dma_pages, 0);
+    KCHECK(!d->cmdq.used && !d->mgmtq.used);
+    KCHECK(!d->mac_added && !d->link_added && !d->scanning);
+    KCHECK_EQ(d->phy_channel, 0u);
+    KCHECK_EQ(d->bss.channel, 0);
+    KCHECK_EQ(d->missed_beacons, 0u);
+    KCHECK_EQ(free_pages(), pages);
+    iwl_wifi_ops.poll(&d->hw);                      /* nothing more to do */
+    KCHECK_EQ(d->restarts.count, 1u);
+
+    /* Two more errors are restarted; the fourth is not. */
+    for (unsigned i = 2; i <= IWL_RESTART_MAX; i++) {
+        d->fw_error = true;
+        KCHECK(iwl_restart_device(d) < 0);
+        KCHECK_EQ(d->restarts.count, i);
+    }
+    memset(regs, 0, FAKE_SIZE);
+    d->fw_error = true;
+    KCHECK_EQ(iwl_restart_device(d), -EBUSY);
+    KCHECK(d->restarts.given_up);
+    KCHECK_EQ(d->restarts_total, (unsigned)IWL_RESTART_MAX);
+    KCHECK_EQ(le32_get(regs + CSR_HW_IF_CONFIG) & HW_IF_CONFIG_NIC_READY, 0u);  /* not woken */
+    KCHECK(!d->fw_error && !d->alive);
+    KCHECK_EQ(d->dma_pages, 0);
+    KCHECK_EQ(free_pages(), pages);
+    kfree(d);
     kfree(regs);
 }

@@ -94,6 +94,10 @@ static struct sim {
     uint64_t replay, tx_pn, group_pn, rx_pn;
     uint64_t last_sta_pn;               /* of the station's latest protected frame */
     bool ignore_eapol;                  /* a test plays the attacker: the AP doesn't hear */
+    bool forge_before_msg3;             /* an attacker's message 1 just before message 3 */
+    unsigned ignore_eapol_count;        /* ... and the AP doesn't hear the answer to it */
+    unsigned forged_msg1_sent;
+    bool lose_now;                      /* the driver says "network lost" (firmware restart) */
     uint16_t sequence;
     uint64_t next_beacon_ms, scan_done_at;
     bool scanning;
@@ -300,6 +304,10 @@ static void ap_eapol_rx(const uint8_t *e, size_t length)
     sim.eapol_tx++;
     if (sim.ignore_eapol)
         return;
+    if (sim.ignore_eapol_count > 0) {
+        sim.ignore_eapol_count--;
+        return;
+    }
     if (length < 99 || e[1] != 3 || e[4] != 2)
         return;
     uint16_t info = (uint16_t)(e[5] << 8 | e[6]);
@@ -321,6 +329,18 @@ static void ap_eapol_rx(const uint8_t *e, size_t length)
         if (data_length != sim.assoc_rsn_len || memcmp(e + 99, sim.assoc_rsn, data_length) != 0) {
             deauth(WLAN_REASON_IE_MISMATCH);
             return;
+        }
+        if (sim.forge_before_msg3) {
+            /* K35: someone else's message 1 (no MIC, a different ANonce, a
+             * replay counter far ahead) reaches the station just before
+             * the real message 3; its message 2 goes to the attacker. */
+            sim.forge_before_msg3 = false;
+            uint8_t forged[128], nonce[32];
+            memset(nonce, 0xA5, sizeof nonce);
+            size_t fn = ap_eapol(forged, 0x008A, sim.replay + 1000, nonce, NULL, 0);
+            ap_data(sim.sta_mac, ap_bssid[0], ETHERTYPE_EAPOL, forged, fn, false);
+            sim.ignore_eapol_count = 1;
+            sim.forged_msg1_sent++;
         }
         send_msg3();
         return;
@@ -651,9 +671,17 @@ static void sim_poll(struct wifi_hw *hw)
     bool done = sim.scanning && now >= sim.scan_done_at;
     if (done)
         sim.scanning = false;
+    bool lose = sim.lose_now;
+    sim.lose_now = false;
     spin_unlock_irqrestore(&sim.lock, flags);
     if (done)
         wifi_hw_scan_done(hw, false);
+    if (lose) {
+        /* As the Intel driver does after restarting its firmware: the
+         * new firmware knows no AP, so neither does the simulated one. */
+        sim.associated = sim.keys_ready = false;
+        wifi_hw_lost(hw);
+    }
 }
 
 static const struct wifi_hw_ops sim_ops = {
@@ -1089,6 +1117,114 @@ KTEST(wifi_sim_ap_scan_wpa2_connect_dhcp_ping)
     wifi_detach(&sim.hw);
     KCHECK(!wifi_present());
     KCHECK(!dev->link_up);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(WIFI_STORE_PATH);
+    cred_set_current(old);
+}
+
+/* K35: a forged message 1 between the real message 1 and message 3 used
+ * to replace the ANonce (and keys) the station remembered, so the real
+ * message 3 was "wrong" and the handshake stalled until it timed out.
+ * The station keeps the last two; the real message 3 completes it, on
+ * the first association. */
+KTEST(wifi_sim_ap_forged_msg1_mid_handshake_still_connects)
+{
+    if (wifi_present()) {
+        kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
+        return;
+    }
+    struct cred old = cred_set_current(CRED_ROOT);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(SIM_STORE);
+    KCHECK(sim_attach(false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    KCHECK_EQ(wifi_scan(), 0);
+    KCHECK(WAIT_UNTIL(!(status_now().flags & NET_WIFI_FLAG_SCANNING) &&
+                      status_now().results >= 3, 3000));
+
+    unsigned assocs = sim.assoc_rx, forged = sim.forged_msg1_sent, msg1s = sim.msg1_sent;
+    sim.ignore_eapol = false;
+    sim.ignore_eapol_count = 0;
+    sim.forge_before_msg3 = true;
+    KCHECK(connect_by_name("LearnOS-Test", SIM_PASSPHRASE, false));
+    /* Well inside the handshake's time limit: no second try needed. */
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 3000));
+    KCHECK_EQ(sim.forged_msg1_sent, forged + 1);
+    KCHECK_EQ(sim.assoc_rx, assocs + 1);        /* one association */
+    KCHECK_EQ(sim.msg1_sent, msg1s + 1);        /* the AP never had to start over */
+    KCHECK(WAIT_UNTIL(sim.keys_ready, 1000));   /* the AP took message 4 */
+    KCHECK_EQ(sim.ignore_eapol_count, 0u);      /* the forged one was answered */
+    char *text = kmalloc(WIFI_LOG_SIZE + 1);
+    KCHECK(text != NULL);
+    if (text != NULL) {
+        wifi_log_text(text, WIFI_LOG_SIZE + 1);
+        KCHECK(strstr(text, "is for the earlier message 1") != NULL);
+        kfree(text);
+    }
+
+    /* Traffic flows under the keys of the real handshake. */
+    int index = wifi_netdev_index();
+    KCHECK(index >= 0);
+    struct netdev *dev = netdev_at((size_t)index);
+    KCHECK(WAIT_UNTIL(dev->ip.address == SIM_CLIENT, 10000));
+    struct net_ping_result r;
+    KCHECK_EQ(net_ping(SIM_GATEWAY, 3000, &r), 0);
+
+    sim.forge_before_msg3 = false;
+    KCHECK_EQ(wifi_disconnect(), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    wifi_detach(&sim.hw);
+    KCHECK(!wifi_present());
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(WIFI_STORE_PATH);
+    cred_set_current(old);
+}
+
+/* K86, the station's side: when the driver restarts its firmware it says
+ * the network was lost (wifi_hw_lost). In the middle of the handshake that
+ * must start over at once - not wait six seconds and then blame the
+ * password - and when connected, reconnect as after a deauthentication. */
+KTEST(wifi_sim_ap_driver_restart_mid_handshake_reconnects)
+{
+    if (wifi_present()) {
+        kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
+        return;
+    }
+    struct cred old = cred_set_current(CRED_ROOT);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(SIM_STORE);
+    KCHECK(sim_attach(false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    KCHECK_EQ(wifi_scan(), 0);
+    KCHECK(WAIT_UNTIL(!(status_now().flags & NET_WIFI_FLAG_SCANNING) &&
+                      status_now().results >= 3, 3000));
+
+    /* The AP doesn't hear message 2: the handshake waits... */
+    sim.ignore_eapol = true;
+    sim.forge_before_msg3 = false;
+    KCHECK(connect_by_name("LearnOS-Test", SIM_PASSPHRASE, false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_HANDSHAKE, 3000));
+    /* ... the firmware restarts: lost at once, not "wrong password". */
+    uint64_t start = timer_uptime_ms();
+    sim.lose_now = true;
+    KCHECK(WAIT_UNTIL(status_now().reason == NET_WIFI_FAIL_LOST, 2000));
+    KCHECK(timer_uptime_ms() - start < 2000);
+    KCHECK(status_now().reason != NET_WIFI_FAIL_PASSWORD);
+    /* ... and it tries again by itself, and gets in. */
+    sim.ignore_eapol = false;
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 8000));
+    KCHECK(sim.keys_ready);
+
+    /* Connected: lost, then connected again without being asked. */
+    unsigned assocs = sim.assoc_rx;
+    sim.lose_now = true;
+    KCHECK(WAIT_UNTIL(status_now().state != NET_WIFI_CONNECTED, 2000));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED && sim.assoc_rx > assocs, 8000));
+
+    KCHECK_EQ(wifi_disconnect(), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    wifi_detach(&sim.hw);
+    KCHECK(!wifi_present());
     vfs_unlink(SIM_STORE);
     wifi_set_store_path(WIFI_STORE_PATH);
     cred_set_current(old);
