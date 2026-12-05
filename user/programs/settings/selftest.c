@@ -458,8 +458,8 @@ static void test_shell_text(void)
     CHECK_STR(text, "ab");
     strlcpy(text, "a\x1b]7;file://lea", sizeof text);   /* cut off by a read */
     n = transcript_clean(text, strlen(text), &pending);
-    CHECK_EQ(n, 1 + 15);
-    CHECK_EQ(pending, 15);
+    CHECK_EQ(n, 15);                            /* "a" + 14 bytes kept */
+    CHECK_EQ(pending, 14);
     /* Backspaces of the line editor take the character back. */
     strlcpy(text, "keymapx\b \b\n", sizeof text);
     n = transcript_clean(text, strlen(text), &pending);

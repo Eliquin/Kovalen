@@ -10,6 +10,7 @@
  *   - the start-up on registers that are plain RAM: it must fail within
  *     its time limits and give back every page of DMA memory.
  */
+#include "mm/leakcheck.h"
 #include "test/ktest.h"
 #include "drivers/net/iwl/iwl.h"
 #include "drivers/net/netdev.h"
@@ -22,12 +23,6 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 
-static uint64_t free_pages(void)
-{
-    struct pmm_stats s;
-    pmm_get_stats(&s);
-    return s.free_pages;
-}
 
 /* ------------------------------------------------- the real firmware -- */
 
@@ -77,6 +72,17 @@ static void check_real(struct ktest_context *ktest_ctx, const char *name, bool *
         total += fw.paging[i].size;
     KCHECK_EQ(total, fw.image_bytes);
     KCHECK(total > 1000000 && total < size);
+}
+
+/* Free pages, made comparable (mm/leakcheck.h): the heap's cached empty
+ * slabs, kernel page tables and its block register don't count as lost.
+ * A raw free-page count is one page off whenever a cache happens to keep
+ * a slab - first seen when struct iwl grew into a size class of its own. */
+static uint64_t comparable_pages_now(const struct mem_snapshot *before)
+{
+    struct mem_snapshot now;
+    mem_settle_like(before, 2000, &now);
+    return now.comparable_pages;
 }
 
 KTEST(iwl_firmware_files_parse)
@@ -409,7 +415,8 @@ KTEST(iwl_start_gives_up_on_a_card_that_doesnt_answer)
 {
     uint8_t *regs = kmalloc(FAKE_SIZE);
     KCHECK(regs != NULL);
-    uint64_t pages = free_pages();
+    struct mem_snapshot pages;
+    mem_snapshot_now(&pages);
     for (int fill = 0; fill < 2; fill++) {
         memset(regs, fill ? 0xFF : 0x00, FAKE_SIZE);
         uint64_t start = timer_uptime_ms();
@@ -418,7 +425,7 @@ KTEST(iwl_start_gives_up_on_a_card_that_doesnt_answer)
         KCHECK(strstr(problem, fill ? "does not answer" : "clock") != NULL);
         KCHECK(timer_uptime_ms() - start < 1000);
     }
-    KCHECK_EQ(free_pages(), pages);
+    KCHECK_EQ(comparable_pages_now(&pages), pages.comparable_pages);
     kfree(regs);
 }
 
@@ -436,7 +443,8 @@ KTEST(iwl_firmware_load_without_alive_frees_everything)
 
     uint8_t *regs = kmalloc(FAKE_SIZE);
     KCHECK(regs != NULL);
-    uint64_t pages = free_pages();
+    struct mem_snapshot pages;
+    mem_snapshot_now(&pages);
     /* Owned (RAM keeps NIC_READY), radio allowed, MAC clock "ready". */
     memset(regs, 0, FAKE_SIZE);
     le32_put(regs + CSR_GP_CNTRL, GP_CNTRL_HW_RF_KILL_SW | GP_CNTRL_MAC_CLOCK_READY);
@@ -447,7 +455,7 @@ KTEST(iwl_firmware_load_without_alive_frees_everything)
     KCHECK(problem != NULL);
     KCHECK(timer_uptime_ms() - start < 1500);
     KCHECK(used > IWL_RX_BUFFERS);                  /* the queues were made ... */
-    KCHECK_EQ(free_pages(), pages);                 /* ... and all given back */
+    KCHECK_EQ(comparable_pages_now(&pages), pages.comparable_pages);                 /* ... and all given back */
 
     /* Radio switched off: refused before any memory is taken. */
     memset(regs, 0, FAKE_SIZE);
@@ -455,7 +463,7 @@ KTEST(iwl_firmware_load_without_alive_frees_everything)
     problem = iwl_test_boot(regs, &fw, &used, &built);
     KCHECK(problem != NULL && strstr(problem, "switched off") != NULL);
     KCHECK_EQ(used, 0);
-    KCHECK_EQ(free_pages(), pages);
+    KCHECK_EQ(comparable_pages_now(&pages), pages.comparable_pages);
     kfree(regs);
 }
 
@@ -518,7 +526,8 @@ KTEST(iwl_firmware_restart_stops_cleanly_and_forgets_state)
         return;
     }
     memset(regs, 0, FAKE_SIZE);
-    uint64_t pages = free_pages();
+    struct mem_snapshot pages;
+    mem_snapshot_now(&pages);
     d->regs = regs;
     d->regs_size = FAKE_SIZE;
     d->test = true;
@@ -563,7 +572,7 @@ KTEST(iwl_firmware_restart_stops_cleanly_and_forgets_state)
     KCHECK_EQ(d->phy_channel, 0u);
     KCHECK_EQ(d->bss.channel, 0);
     KCHECK_EQ(d->missed_beacons, 0u);
-    KCHECK_EQ(free_pages(), pages);
+    KCHECK_EQ(comparable_pages_now(&pages), pages.comparable_pages);
     iwl_wifi_ops.poll(&d->hw);                      /* nothing more to do */
     KCHECK_EQ(d->restarts.count, 1u);
 
@@ -581,7 +590,7 @@ KTEST(iwl_firmware_restart_stops_cleanly_and_forgets_state)
     KCHECK_EQ(le32_get(regs + CSR_HW_IF_CONFIG) & HW_IF_CONFIG_NIC_READY, 0u);  /* not woken */
     KCHECK(!d->fw_error && !d->alive);
     KCHECK_EQ(d->dma_pages, 0);
-    KCHECK_EQ(free_pages(), pages);
+    KCHECK_EQ(comparable_pages_now(&pages), pages.comparable_pages);
     kfree(d);
     kfree(regs);
 }
