@@ -1291,10 +1291,13 @@ int ntfs_mount(struct block_device *dev, struct filesystem **out)
     /* The root must be a readable directory. */
     if (err == 0) {
         err = node_load(v, RECORD_ROOT, &n);
-        if (err == 0 && !n->dir)
-            err = -EIO;
-        if (err == 0)
+        if (err == 0) {
+            /* Freed either way: a root that is not a directory leaked its
+             * node here, on every mount attempt (found by the fuzzer). */
+            if (!n->dir)
+                err = -EIO;
             node_free(n);
+        }
     }
     if (err < 0) {
         volume_free(v);
