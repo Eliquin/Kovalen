@@ -36,6 +36,7 @@
 #include "sched/poll.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
+#include "mm/memory.h"
 #include "lib/random.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -973,6 +974,21 @@ static int64_t sys_send(struct sock *s, uint64_t data, uint64_t size, uint32_t a
     return done > 0 ? (int64_t)done : result;
 }
 
+/* Can the program's buffer really be written? Each page is read and its
+ * byte written back unchanged - so data taken from the socket is not
+ * then lost for a bad pointer (a read-only or unmapped page). */
+static bool buffer_writable(uint64_t buffer, size_t size)
+{
+    for (uint64_t at = buffer; size > 0 && at < buffer + size;
+         at = (at & ~(uint64_t)(PAGE_SIZE - 1)) + PAGE_SIZE) {
+        uint8_t byte;
+        if (copy_from_user(&byte, (const void *)at, 1) < 0 ||
+            copy_to_user((void *)at, &byte, 1) < 0)
+            return false;
+    }
+    return true;
+}
+
 static int64_t sys_recv(struct sock *s, uint64_t buffer, uint64_t size, uint64_t from)
 {
     if (!user_range_ok(buffer, size))
@@ -982,6 +998,8 @@ static int64_t sys_recv(struct sock *s, uint64_t buffer, uint64_t size, uint64_t
     size_t n = size < COPY_CHUNK ? (size_t)size : COPY_CHUNK;
     if (s->type == SOCKET_DATAGRAM && size > IP_DATAGRAM_MAX)
         n = IP_DATAGRAM_MAX;
+    if (!buffer_writable(buffer, n))
+        return -EFAULT;
     uint8_t *bounce = kmalloc(n > 0 ? n : 1);
     if (bounce == NULL)
         return -ENOMEM;
@@ -1020,6 +1038,15 @@ static int64_t sys_list(uint64_t out, uint64_t max)
         result = -EFAULT;
     kfree(infos);
     return result;
+}
+
+static int64_t sys_random(uint64_t out, uint64_t size)
+{
+    if (size > SOCKET_RANDOM_MAX)
+        return -EINVAL;
+    uint8_t bytes[SOCKET_RANDOM_MAX];
+    random_bytes(bytes, size);
+    return copy_to_user((void *)out, bytes, size) < 0 ? -EFAULT : 0;
 }
 
 /* One operation on a socket the caller holds. */
@@ -1097,7 +1124,9 @@ int64_t socket_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint6
         return sys_create(a1, a2);
     if (op == SOCKET_LIST)
         return sys_list(a1, a2);
-    if (op > SOCKET_LIST)
+    if (op == SOCKET_RANDOM)
+        return sys_random(a1, a2);
+    if (op > SOCKET_RANDOM)
         return -EINVAL;
     struct sock *s = NULL;
     int err = get_sock(a1, &s);

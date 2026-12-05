@@ -43,6 +43,7 @@
 #define ENOSYS   38     /* function not implemented / unsupported           */
 #define ENOTEMPTY 39    /* directory not empty                              */
 #define ENOTSOCK 88     /* not a socket                                     */
+#define ENODATA  61     /* it exists, but has no data of that kind (DNS)    */
 #define EPROTO   71     /* the other side broke the rules of a protocol    */
 #define EMSGSIZE 90     /* message too long                                 */
 #define EADDRINUSE 98   /* that address and port are taken                 */

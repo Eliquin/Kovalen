@@ -117,7 +117,7 @@ USER_CRT0        := build/user/lib/crt0.asm.o
 USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/lib/*.c)) \
                     build/user/lib/string.o build/user/lib/format.o \
                     build/user/lib/line_edit.o build/user/lib/key_names.o \
-                    build/user/lib/time.o \
+                    build/user/lib/time.o build/user/lib/dns.o \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/wm/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/look/*.c))

@@ -432,12 +432,15 @@ void icmp_send_unreachable(const uint8_t *ip, size_t length, uint8_t code)
         destination == IPV4_BROADCAST || (destination >> 28) >= 0xE ||
         (be16(ip + 6) & 0x1FFF) != 0)
         return;
+    /* At most ICMP_ERRORS_PER_S a second onto the network; our own
+     * programs talking over loopback always hear why. */
     uint64_t now = timer_uptime_ms();
     if (now - __atomic_load_n(&icmp_window_start, __ATOMIC_RELAXED) >= 1000) {
         __atomic_store_n(&icmp_window_start, now, __ATOMIC_RELAXED);
         __atomic_store_n(&icmp_window_count, 0, __ATOMIC_RELAXED);
     }
-    if (__atomic_add_fetch(&icmp_window_count, 1, __ATOMIC_RELAXED) > ICMP_ERRORS_PER_S)
+    if (!ip_is_local(source) &&
+        __atomic_add_fetch(&icmp_window_count, 1, __ATOMIC_RELAXED) > ICMP_ERRORS_PER_S)
         return;
     uint8_t message[8 + 60 + 8];
     size_t quoted = header + 8 < length ? header + 8 : length;

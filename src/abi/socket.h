@@ -47,6 +47,10 @@
  *   SOCKET_POLL      (h)                                 -> HANDLE_* bits now
  *   SOCKET_LIST      (struct socket_info *out, max)      -> sockets in all
  *                    every socket in the system (netstat); max 0 counts.
+ *   SOCKET_RANDOM    (void *out, size)                   -> 0
+ *                    up to SOCKET_RANDOM_MAX unpredictable bytes from the
+ *                    kernel's generator: network protocols need numbers
+ *                    an attacker can't guess (a DNS query's ID).
  *
  * TIMEOUTS are options (SOCKET_OPT_RECV_TIMEOUT, _SEND_TIMEOUT, in ms,
  * default TIMEOUT_FOREVER); in non-blocking mode nothing waits and
@@ -88,6 +92,8 @@
 #define SOCKET_GETOPT       12u
 #define SOCKET_POLL         13u
 #define SOCKET_LIST         14u
+#define SOCKET_RANDOM       15u
+#define SOCKET_RANDOM_MAX   256u
 
 /* Types and creation flags. */
 #define SOCKET_STREAM       1u      /* TCP */

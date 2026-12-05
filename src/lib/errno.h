@@ -68,6 +68,7 @@ static inline const char *error_name(int err)
     case EALREADY: return "already in progress";
     case EINPROGRESS: return "in progress";
     case ENOTSOCK: return "not a socket";
+    case ENODATA: return "no data of that kind";
     case EPROTO: return "protocol error";
     case ESTALE: return "changed meanwhile";
     case ECANCELED: return "cancelled";
