@@ -20,7 +20,7 @@
  *     gapless length, and a window of ffmpeg's decode matched to better
  *     than 70 dB; seeking is sample exact;
  *   - tags: ID3v2.2/2.3/2.4 (Latin-1, UTF-16 both ways, UTF-8,
- *     unsynchronisation, extended headers, BMP pictures), ID3v1, Vorbis
+ *     unsynchronisation, extended headers, BMP/PNG pictures, WebP refused), ID3v1, Vorbis
  *     comments and FLAC pictures, RIFF INFO; text conversion;
  *   - the resampler: tones at many rates (> 85 dB), exact lengths, DC,
  *     aliasing when going down, channel folding, chunk independence;
@@ -655,8 +655,8 @@ static bool test_tags(void)
     CHECK(tg.cover_offset == pic_at + 14 && tg.cover_size == 10);
 
     /* ID3v2.4: syncsafe sizes, UTF-8, a date, per-frame
-     * unsynchronisation with a data length indicator, a PNG picture
-     * (not shown: no cover). */
+     * unsynchronisation with a data length indicator, a WebP picture
+     * (not shown: no cover) and then a PNG one (shown). */
     t->n = 0;
     tb_header(t, 4, 0);
     tb_frame(t, 4, "TIT2", "\003\xE6\x97\xA5\xE6\x9C\xAC", 7, 0);
@@ -664,8 +664,11 @@ static bool test_tags(void)
     static const uint8_t unsynced[] = { 0, 0, 0, 5, 0, 'A', 0xFF, 0x00, 'B' };
     tb_frame(t, 4, "TPE2", unsynced, sizeof unsynced, 0x0003);
     tb_frame(t, 4, "TCON", "\0Trip-Hop\0Jazz", 14, 0);
+    static const uint8_t webp[] = { 0, 'i', 'm', 'a', 'g', 'e', '/', 'p', 'n', 'g', 0, 3, 0,
+                                    'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'E', 'B', 'P' };
+    tb_frame(t, 4, "APIC", webp, sizeof webp, 0);
     static const uint8_t png[] = { 0, 'i', 'm', 'a', 'g', 'e', '/', 'p', 'n', 'g', 0, 3, 0,
-                                   0x89, 'P', 'N', 'G' };
+                                   0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0 };
     tb_frame(t, 4, "APIC", png, sizeof png, 0);
     tb_finish(t, 0);
     CHECK(parse_tag(t, &tg));
@@ -673,7 +676,7 @@ static bool test_tags(void)
     CHECK(tg.year == 2004);
     CHECK(strcmp(tg.album_artist, "A\xC3\xBF" "B") == 0);  /* FF 00 -> FF (Latin-1 y-umlaut) */
     CHECK(strcmp(tg.genre, "Trip-Hop") == 0);
-    CHECK(tg.cover_size == 0);
+    CHECK(tg.cover_size == 10);             /* the PNG's 10 bytes, not the WebP */
 
     /* ID3v2.2: three-letter names, a BMP "PIC". */
     t->n = 0;

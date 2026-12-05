@@ -20,11 +20,13 @@
  * own PICTURE block; WAV a LIST/INFO chunk (INAM, IART...) or an "id3 "
  * chunk with an ID3v2 tag inside.
  *
- * COVERS: Music can show a picture only if it is a BMP (the one image
- * format LearnOS decodes). We remember where it is in the file and load
- * it when it is needed; any other picture gets a tile with initials.
+ * COVERS: a picture the gfx library can decode - BMP, PNG, JPEG or GIF,
+ * told by its first bytes, not by the type the tag claims. We remember
+ * where it is in the file and load it when it is needed; anything else
+ * (WebP, a URL "-->") gets a tile with initials.
  */
 #include "core.h"
+#include "gfx/image.h"
 
 /* ------------------------------------------------------------- text -- */
 
@@ -341,7 +343,7 @@ static size_t unsync(uint8_t *p, size_t n)
     return o;
 }
 
-/* An attached picture (APIC, v2.2 PIC): remember it if it is a BMP.
+/* An attached picture (APIC, v2.2 PIC): remember it if we can show it.
  * `head` is the start of the frame's data (at least what is there of
  * the first 256 bytes), at file offset `offset`, `size` bytes in all. */
 static void id3_picture(struct tags *t, const uint8_t *head, size_t have, size_t size,
@@ -351,18 +353,13 @@ static void id3_picture(struct tags *t, const uint8_t *head, size_t have, size_t
         return;
     int encoding = head[0];
     size_t i = 1;
-    bool bmp;
     if (v22) {
-        bmp = (head[1] == 'B' || head[1] == 'b') && (head[2] == 'M' || head[2] == 'm') &&
-              (head[3] == 'P' || head[3] == 'p');
-        i = 4;
+        i = 4;                              /* a three-letter format, "JPG" */
     } else {
         const char *mime = (const char *)head + 1;
         size_t len = strnlen(mime, have - 1);
         if (len == have - 1)
             return;
-        bmp = len == 9 && (memcmp(mime, "image/bmp", 9) == 0 || memcmp(mime, "image/BMP", 9) == 0);
-        bmp = bmp || (len == 3 && memcmp(mime, "BMP", 3) == 0);
         i = 1 + len + 1;
     }
     i++;                                    /* the picture type */
@@ -378,11 +375,8 @@ static void id3_picture(struct tags *t, const uint8_t *head, size_t have, size_t
     }
     if (i + 2 > have || i >= size)
         return;
-    if (head[i] == 'B' && head[i + 1] == 'M')
-        bmp = true;                         /* trust the bytes over the type */
-    else
-        bmp = false;
-    if (bmp && size - i < 64 * 1024 * 1024) {
+    /* Trust the bytes over the type: taggers often write the wrong one. */
+    if (gfx_image_sniff(head + i, have - i) != GFX_FORMAT_UNKNOWN && size - i < 64 * 1024 * 1024) {
         t->cover_offset = offset + i;
         t->cover_size = (uint32_t)(size - i);
     }
@@ -671,7 +665,7 @@ void tags_parse_riff_info(const uint8_t *data, size_t size, struct tags *t)
 
 #define BLOCK_READ_MAX  (1u << 20)      /* a comment block we read whole   */
 
-/* A FLAC PICTURE block (at file offset `offset`): a BMP cover? */
+/* A FLAC PICTURE block (at file offset `offset`): a cover we can show? */
 static void flac_picture(struct mreader *r, uint64_t offset, uint32_t size, struct tags *t)
 {
     if (t->cover_size != 0 || size < 32)
@@ -692,9 +686,10 @@ static void flac_picture(struct mreader *r, uint64_t offset, uint32_t size, stru
         return;
     uint32_t len = be32(b);
     uint64_t at = mr_tell(r);
-    if (len < 2 || at + len > offset + size)
+    if (len < 12 || at + len > offset + size)
         return;
-    if (mr_read(r, b, 2) == 2 && b[0] == 'B' && b[1] == 'M') {
+    uint8_t head[12];
+    if (mr_read(r, head, 12) == 12 && gfx_image_sniff(head, 12) != GFX_FORMAT_UNKNOWN) {
         t->cover_offset = at;
         t->cover_size = len;
     }

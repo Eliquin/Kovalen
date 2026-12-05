@@ -327,7 +327,7 @@ void dialog_properties(long row)
     prop("File size", "%s", size);
     prop("File", "%s", s->path);
     if (s->cover_size > 0)
-        prop("Cover", "BMP picture, %s", (size_text(s->cover_size, size, sizeof size), size));
+        prop("Cover", "Picture, %s", (size_text(s->cover_size, size, sizeof size), size));
     app_invalidate(DIRTY_ALL);
 }
 

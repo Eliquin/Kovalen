@@ -353,13 +353,23 @@ static bool load_cover(const struct song *song, struct gfx_surface *out)
              mr_read(&r, data, song->cover_size) == song->cover_size;
         mr_close(&r);
     }
-    struct gfx_bmp_info info;
+    /* Any format the gfx library reads. A big JPEG is decoded at 1/2, 1/4
+     * or 1/8 size while that still leaves the square at least COVER_SIZE:
+     * far quicker, and the result is shrunk to COVER_SIZE anyway. */
+    struct gfx_image_info info;
     struct gfx_surface full = { 0 };
     if (ok)
-        ok = gfx_bmp_info(data, song->cover_size, &info) == 0 && info.width <= 4096 &&
-             info.height <= 4096 && gfx_surface_alloc(&full, info.width, info.height) == 0;
-    if (ok)
-        ok = gfx_bmp_decode(data, song->cover_size, &full) == 0;
+        ok = gfx_image_info(data, song->cover_size, &info) == 0 &&
+             (info.format == GFX_FORMAT_JPEG ||     /* decoded smaller: see below */
+              (info.width <= 4096 && info.height <= 4096));
+    if (ok) {
+        struct gfx_decode_options options = { 0 };
+        int32_t side = info.width < info.height ? info.width : info.height;
+        while (options.scale_shift < 3 && (side >> (options.scale_shift + 1)) >= COVER_SIZE)
+            options.scale_shift++;
+        ok = gfx_image_decode(data, song->cover_size, &options, &full, NULL) == 0 &&
+             full.width > 0 && full.height > 0;
+    }
     free(data);
     if (ok)
         ok = gfx_surface_alloc(out, COVER_SIZE, COVER_SIZE) == 0;
@@ -373,7 +383,7 @@ static bool load_cover(const struct song *song, struct gfx_surface *out)
                         GFX_SCALE_SMOOTH);
     }
     if (full.pixels != NULL)
-        gfx_surface_free(&full);
+        gfx_image_free(&full);
     return ok;
 }
 

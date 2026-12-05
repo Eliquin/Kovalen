@@ -21,7 +21,7 @@
  */
 #include "core.h"
 
-#define CACHE_MAGIC     "learnos-music-library 1"
+#define CACHE_MAGIC     "learnos-music-library 2"   /* 2: PNG/JPEG/GIF covers */
 #define CACHE_MAX       (32u << 20)
 #define SONG_FIELDS     20
 

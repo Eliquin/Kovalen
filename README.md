@@ -113,7 +113,7 @@ understand all of it.
   and float; songs resampled to 48 kHz and played gaplessly from seconds
   of decoded sound, so the window never stutters the music; a library of
   your home's Music folder and any disk you add, scanned a little at a
-  time and cached; ID3v1/v2, Vorbis comment and WAV tags, BMP covers;
+  time and cached; ID3v1/v2, Vorbis comment and WAV tags, BMP, PNG, JPEG and GIF covers;
   Songs, Albums, Artists, Folders and Queue views with search and sorted
   columns; shuffle, repeat, play next, a queue you reorder by dragging; a
   seek bar, the system volume, a small spectrum; a tray icon - left click
@@ -547,7 +547,7 @@ Read the files in the order the computer runs them:
 | 121 | `user/include/sockets.h`, `user/programs/fetch.c`, `nc.c`, `httpd.c` | **Network programs:** HTTP/1.1 by hand (lengths, chunks, redirects, bounded headers), watching the keyboard and a socket in one loop, a server that a silent client can't stop |
 | 122 | `user/programs/music/core.h`, `io.c`, `wav.c`, `flac.c`, `md5.c` | **Music's decoders:** one interface for every format, a buffered reader that treats files as hostile; FLAC's frames, rice codes, LPC and stereo decorrelation, checked against the stream's MD5 |
 | 123 | `user/programs/music/mp3.c`, `mp3_tables.c` | **MP3 in fixed point:** frame sync, the bit reservoir, Huffman tables, requantising, joint stereo, the hybrid filter bank (IMDCT and polyphase); gapless trimming from the LAME tag; exact seeking with a frame index and a byte-sized pre-roll |
-| 124 | `user/programs/music/resample.c`, `tags.c` | A polyphase windowed-sinc resampler to 48 kHz that keeps its history across tracks (gapless); ID3v2 (unsynchronisation, UTF-16), ID3v1, Vorbis comments, RIFF INFO, BMP covers |
+| 124 | `user/programs/music/resample.c`, `tags.c` | A polyphase windowed-sinc resampler to 48 kHz that keeps its history across tracks (gapless); ID3v2 (unsynchronisation, UTF-16), ID3v1, Vorbis comments, RIFF INFO, covers in any format the gfx library reads, told by their bytes |
 | 125 | `user/programs/music/player.c`, `queue.c`, `src/drivers/audio/audio.c` (`audio_fade_out`) | **Never a gap:** a ring of seconds ahead of the driver, segments that say which song is heard now, decoding one song ahead, taking it back when the queue changes; pausing and skipping with a fade the driver does (`AUDIO_FADE_OUT`) |
 | 126 | `user/programs/music/library.c`, `main.c`, `view.c`, `selftest.c` | An incremental library scan under a time budget, a cache saved atomically; one thread that feeds sound, scans and draws in slices; a self-test against ffmpeg's decoding, damaged files and a pretend sound card |
 | 127 | `user/gfx/image.h`, `image.c`, `inflate.c`, `png.c` | **Picture formats:** one entry point that sniffs the format; DEFLATE with table-driven Huffman codes; PNG's filters, Adam7 and checksums; limits and out-of-memory handled everywhere |

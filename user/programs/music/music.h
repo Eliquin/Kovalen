@@ -28,6 +28,7 @@
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "gfx/bmp.h"
+#include "gfx/image.h"
 #include "gfx/system.h"
 #include "wm/wm.h"
 #include "settings.h"
