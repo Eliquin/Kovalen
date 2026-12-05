@@ -46,6 +46,63 @@ uint64_t timer_uptime_ns(void);
  */
 uint64_t timer_deadline_ms(uint64_t milliseconds);
 
+/* ------------------------------------------- nanosecond deadlines -- */
+
+#define TIMER_TICK_NS 1000000ull        /* one tick of the periodic tick */
+
+/* The moment (timer_uptime_ns) `nanoseconds` from now, for the _ns waits
+ * (wait.h). Saturates below UINT64_MAX, which means "never". */
+uint64_t timer_deadline_ns(uint64_t nanoseconds);
+
+/* A deadline in ticks (timer_deadline_ms) as a nanosecond deadline: the
+ * start of that millisecond. UINT64_MAX ("never") stays UINT64_MAX. */
+uint64_t timer_tick_deadline_to_ns(uint64_t tick_deadline);
+
+/* How fine the clock is: the length of one count of its counter, rounded
+ * up to whole nanoseconds (1 for the TSC, 10 for a 100 MHz HPET, 280 for
+ * the PM timer, a millisecond for counted ticks). */
+uint64_t timer_resolution_ns(void);
+
+/* ------------------------------------------------- precise events -- */
+
+/*
+ * Each CPU's local APIC timer, in one-shot mode where it works, is armed
+ * for whichever comes first: this CPU's next periodic tick (if it ticks)
+ * or the earliest deadline of the threads asleep on it (sched.c). See
+ * "PRECISE EVENTS" in timer.c.
+ */
+
+/* This CPU, interrupts off: start its local APIC timer. `ticks`: it also
+ * gives this CPU its 1 ms tick (false only for the boot CPU while the PIT
+ * ticks). Calling it again just changes `ticks`. */
+void timer_lapic_cpu_start(bool ticks);
+
+/* The local APIC timer's interrupt (smp.c), after the EOI: wakes the
+ * threads whose deadline has come, re-arms, and returns whether a
+ * periodic tick is due on this CPU now. */
+bool timer_lapic_event(void);
+
+/* Interrupts off, on this CPU. rearm: arm again now (after this CPU's TSC
+ * was changed). check: the reschedule IPI's look at a timer the watchdog
+ * found silent (re-arms a lost event). watchdog: every CPU's tick, looks
+ * at the other CPUs' timers now and then. See timer.c. */
+void timer_lapic_rearm(void);
+void timer_lapic_check(void);
+void timer_events_watchdog(void);
+
+/* sched.c, interrupts off: a thread on this CPU sleeps until `deadline_ns`;
+ * make sure the timer fires by then. */
+void timer_event_request(uint64_t deadline_ns);
+
+/* Does CPU `index` wake sleepers at their deadline (one-shot events), or
+ * only at its next tick? */
+bool timer_events_precise(uint32_t index);
+/* "TSC deadline", "one-shot", "periodic" or "none" (for logs and tests). */
+const char *timer_event_mode_name(uint32_t index);
+/* smp.c, once CPU `index` is online: log how its timer works if it is
+ * different from the boot CPU's (a CPU can't log while it starts). */
+void timer_cpu_events_log(uint32_t index);
+
 /* --------------------------------------------------------- the clock -- */
 
 /* The counters the clock can be built on, best first (timer.c). */

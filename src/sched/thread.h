@@ -23,11 +23,13 @@
  *          +------- woken up / timeout ---- BLOCKED
  *
  * Each CPU runs one thread at a time: one RUNNING thread per CPU. READY
- * threads wait in the "run queue" and get a CPU in turn ("round robin"),
- * each for a time slice of 10 ms - whichever CPU is free first, so a
- * thread may continue on a different CPU every time. When a CPU has
- * nothing to do, its own "idle" thread runs: it halts the CPU until the
- * next interrupt, saving power.
+ * threads wait in a "run queue" - each CPU has its own - and get their
+ * CPU in turn ("round robin"), each for a time slice of 10 ms. Threads
+ * move between CPUs: a woken thread goes where there is room, an idle CPU
+ * takes ("steals") waiting threads from a busy one, and every few
+ * milliseconds a CPU with less work pulls some over (sched.c). When a CPU
+ * has nothing to do, its own "idle" thread runs: it halts the CPU until
+ * the next interrupt, saving power.
  *
  * WHO FREES A THREAD?
  * thread_create() returns a handle. The creator must give it back exactly
@@ -57,8 +59,8 @@
  * Each thread has one of four levels. READY threads wait in one queue per
  * level, and the scheduler shares the CPUs between the levels by WEIGHT
  * (sched.c, "SHARING BETWEEN THE LEVELS"): when threads of several levels
- * all want to run, a high thread gets twice the turns of a normal one, a
- * normal one four times those of a low one and sixteen times those of an
+ * all want to run, a high thread gets twice the CPU time of a normal one,
+ * a normal one four times that of a low one and sixteen times that of an
  * idle one. Nobody starves: even an idle thread gets a turn now and then
  * under full load, and a busy high-priority program leaves normal work a
  * third of the CPU. Kernel threads are normal.
@@ -111,11 +113,16 @@ struct thread {
     struct list_node   sleep_node;      /* in the timeout list, if any       */
     struct list_node   all_node;        /* in the list of all threads        */
     struct wait_queue *waiting_on;      /* the wait queue it's on, or NULL   */
-    uint64_t           wake_tick;       /* deadline, if in the timeout list  */
+    uint64_t           wake_ns;         /* deadline (clock ns), if it has one */
     int                wait_result;     /* 0 = woken, -ETIMEDOUT             */
     uint32_t           slice_left;      /* timer ticks left in its turn      */
-    uint64_t           cpu_ticks;       /* total CPU time used, in ticks     */
-    int32_t            cpu;             /* CPU it runs / last ran on, or -1  */
+    /* CPU time used, in nanoseconds of the clock, charged at every switch
+     * (sched.c, "CPU TIME"); thread_cpu_time_ns() adds the running part. */
+    uint64_t           cpu_ns;
+    /* READY: the CPU whose run queue holds it. RUNNING: the CPU it runs
+     * on. BLOCKED, DEAD: the CPU it last ran on (whose timer list holds
+     * its deadline). -1 before it was first queued. */
+    int32_t            cpu;
     bool               on_cpu;          /* its registers are in a CPU, not yet
                                            saved: it must not be picked     */
     int32_t            fpu_cpu;         /* CPU its FPU registers were last
@@ -123,8 +130,8 @@ struct thread {
                                            switch_hardware)                  */
 
     struct wait_queue  exit_waiters;    /* threads in thread_join()          */
-    uint8_t            priority;        /* SCHED_PRIORITY_*; changed only
-                                           under the scheduler lock         */
+    uint8_t            priority;        /* SCHED_PRIORITY_*; changed under the
+                                           wait lock and its run queue's lock */
 
     /* User programs (Stage 4). For kernel threads these are NULL/false. */
     struct process    *process;         /* the program this thread runs      */
@@ -169,6 +176,11 @@ struct thread {
  * Returns NULL if there isn't enough memory.
  */
 struct thread *thread_create(const char *name, thread_entry_t entry, void *argument);
+
+/* The same at another priority (SCHED_PRIORITY_*): background kernel
+ * work, and the scheduler's tests. */
+struct thread *thread_create_at(const char *name, thread_entry_t entry, void *argument,
+                                uint8_t priority);
 
 /*
  * Like thread_create, but the thread belongs to a user process: the
@@ -229,6 +241,15 @@ void thread_yield(void);
 /* Sleep for at least `milliseconds`. Other threads run meanwhile. */
 void thread_sleep_ms(uint64_t milliseconds);
 
+/* Sleep for at least `nanoseconds`; woken by a one-shot timer event at the
+ * deadline where the CPU has them (else at the next tick after it). */
+void thread_sleep_ns(uint64_t nanoseconds);
+
+/* CPU time `t` has used, in ns, including the part of its current turn
+ * if it is running right now. `t` must stay valid (a reference, or the
+ * lock that keeps it in a list). */
+uint64_t thread_cpu_time_ns(const struct thread *t);
+
 struct thread *thread_current(void);
 
 /* Name of the running thread, safe to call at any time (even in a crash,
@@ -254,9 +275,16 @@ bool sched_may_block(void);
 void sched_init(uint8_t *boot_stack, size_t boot_stack_pages);
 bool sched_started(void);
 
-/* Called by the PIT's interrupt on every tick: wakes threads whose
- * deadline came (and, with one CPU, does sched_local_tick too). */
-void sched_tick(uint64_t now);
+/* Called by the PIT's interrupt on every tick (and by every CPU's tick
+ * with several): wakes threads whose deadline came (and, with one CPU,
+ * does sched_local_tick too). */
+void sched_tick(void);
+
+/* The precise timer events (drivers/timer.c): the earliest deadline of
+ * the threads asleep on CPU `index` (UINT64_MAX: none), read without a
+ * lock; and "wake everyone whose deadline is <= now_ns", on any CPU. */
+uint64_t sched_next_wake_ns(uint32_t index);
+void sched_wake_due(uint64_t now_ns);
 
 /* Called by each CPU's own timer on every tick: time slices. */
 void sched_local_tick(void);
@@ -280,6 +308,7 @@ struct thread_info {
     enum thread_state state;
     int32_t           cpu;              /* where it runs now, -1 if not running */
     uint64_t          cpu_ms;
+    uint64_t          cpu_ns;           /* the same, in ns */
     size_t            stack_size;
     size_t            stack_used;       /* deepest the stack has ever been */
 };
@@ -313,10 +342,21 @@ struct cpu_sched_info {
     uint64_t ipis;                      /* messages from other CPUs      */
     uint64_t shootdowns;                /* TLB requests it served        */
     /* Cumulative counters, for SYS_CPU_STATS (a task manager computes
-     * "busy now" from the difference between two samples): */
-    uint64_t total_ticks;               /* scheduler ticks since it started */
-    uint64_t idle_ticks;                /* ...of which its idle thread's    */
+     * "busy now" from the difference between two samples). Clock time
+     * (K80): total = the time since it started scheduling, idle = the part
+     * its idle thread ran; in ns, and in ms for the ABI's "ticks" (1 ms). */
+    uint64_t total_ns;
+    uint64_t idle_ns;
+    uint64_t total_ticks;               /* total_ns in ms                */
+    uint64_t idle_ticks;                /* idle_ns in ms (<= total_ticks) */
     uint64_t online_ms;                 /* uptime when it started           */
+    /* The run queue (sched.c): threads waiting there now, their weight
+     * plus the running one's, and threads taken by other CPUs from it
+     * (steal: by an idle CPU; pull: by the periodic balancing). */
+    uint32_t ready;
+    uint32_t load;
+    uint64_t stolen;
+    uint64_t pulled;
 };
 /* Copy information about up to `max` scheduling CPUs; returns how many. */
 size_t sched_cpu_snapshot(struct cpu_sched_info *out, size_t max);

@@ -173,9 +173,9 @@ struct process {
      * yet, the first one included. Protected by the process lock. */
     struct list_node   threads;
     uint32_t           thread_count;    /* entries in `threads`             */
-    /* CPU time of threads that have left (process_list adds the live
-     * ones' own counters). */
-    uint64_t           ended_threads_ticks;
+    /* CPU time of threads that have left, in ns (process_cpu_time_ns adds
+     * the live ones'). */
+    uint64_t           ended_threads_ns;
     /* The exit group (above): set by the first thread in process_exit. */
     bool               exiting;
     /* A thread left: THREAD_JOIN and the exiter wait here. */
@@ -325,6 +325,10 @@ void process_put(struct process *p);
 
 /* The calling thread's process (NULL for kernel threads). */
 struct process *process_current(void);
+
+/* The CPU time all of `p`'s threads have used, in ns of the clock, those
+ * that have left included (SYS_CLOCK's process CPU-time clock). */
+uint64_t process_cpu_time_ns(struct process *p);
 
 /* End the calling process. Never returns. */
 __attribute__((noreturn)) void process_exit(int exit_code);

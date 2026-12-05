@@ -88,6 +88,41 @@
  *  "timer=lapic" force one. With several CPUs every CPU's own local APIC
  *  timer also ticks (smp.c), and each of them may wake threads.
  *
+ * PRECISE EVENTS (v0.3)
+ * A periodic tick alone rounds every wake-up up to the next millisecond:
+ * a 500 us sleep took 1-2 ms. So each CPU's local APIC timer now runs in
+ * ONE-SHOT mode: "interrupt me once, at this moment". It is armed for the
+ * earlier of two things, and re-armed at every interrupt:
+ *   - this CPU's next periodic tick (1 ms after the last one), if the CPU
+ *     ticks - the tick stays, it ends time slices and runs the CPU's
+ *     periodic chores (sched_local_tick, balancing, TSC_ADJUST checks);
+ *   - the earliest deadline of the threads asleep on this CPU (sched.c
+ *     keeps one sorted list per CPU and calls timer_event_request when a
+ *     new earliest one appears).
+ * Keeping the tick was a choice: going "tickless" would save power on an
+ * idle CPU, but every part of the scheduler that counts in ticks (slices,
+ * balancing, the safety net that wakes another CPU's overdue sleepers)
+ * would need another driver, for a laptop that is plugged in during
+ * development. The precision comes from the extra one-shot events alone.
+ *
+ * Two one-shot modes, best first:
+ *   TSC DEADLINE  the timer fires when this CPU's TSC reaches a value. Used
+ *                 when the CPU has it, the TSC's rate is known and steady
+ *                 (invariant, or a hypervisor's). No rounding through the
+ *                 APIC timer's own measured rate.
+ *   ONE-SHOT      the APIC timer counts down once from a number of its
+ *                 counts (rate measured at boot, rounded up).
+ * Both deadlines are given RELATIVE to now (delta * rate), so the per-CPU
+ * TSC offsets (tsc.c) don't matter. Before a CPU trusts a mode it tests
+ * it, with interrupts off: arm 100 us ahead and watch the interrupt
+ * appear in the APIC's request register within 50 ms. A mode that doesn't
+ * fire is logged once and the next is tried; the last resort is today's
+ * periodic mode (every interrupt a tick, wake-ups rounded to the tick).
+ * Boot options: "timer=nodeadline" skips TSC deadline, "timer=periodic"
+ * keeps the old periodic mode. Without a usable local APIC (one CPU, or
+ * the firmware turned it off) the PIT ticks and wake-ups are rounded to
+ * the tick, as before.
+ *
  * CALIBRATION (finding the TSC's rate, or the local APIC timer's)
  * Measured against the first reference that counts: the HPET, the PM
  * timer, or the PIT's channel 2 (free: it only drives the speaker). The
@@ -111,6 +146,8 @@
 #include "arch/x86_64/pic.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/tsc.h"
+#include "arch/x86_64/percpu.h"
+#include "arch/x86_64/smp.h"
 #include "boot/boot_info.h"
 #include "drivers/acpi.h"
 #include "drivers/timer.h"
@@ -711,13 +748,309 @@ static uint64_t find_tsc_rate(bool have_hpet, bool have_pm, bool have_pit2)
     return 0;
 }
 
+
+/* ------------------------------------------------------ precise events -- */
+
+enum event_mode {
+    EVENT_NONE,             /* this CPU's local APIC timer is not used      */
+    EVENT_PERIODIC,         /* the old way: every interrupt is a tick        */
+    EVENT_ONE_SHOT,
+    EVENT_TSC_DEADLINE,
+};
+
+static const char *const event_mode_names[] = {
+    [EVENT_NONE] = "none", [EVENT_PERIODIC] = "periodic",
+    [EVENT_ONE_SHOT] = "one-shot", [EVENT_TSC_DEADLINE] = "TSC deadline",
+};
+
+/* Each CPU's own; touched only by that CPU, with interrupts off (other
+ * CPUs only read `mode` for logs and tests). */
+struct cpu_events {
+    uint8_t  mode;              /* enum event_mode                          */
+    bool     started;
+    bool     ticks;             /* this timer gives the CPU its tick         */
+    bool     deadline_failed;   /* TSC deadline was tried and didn't fire    */
+    bool     one_shot_failed;
+    bool     deadline_lost;     /* TSC deadline stopped firing later on     */
+    uint32_t watchdog_countdown;
+    uint64_t next_tick_ns;      /* when the next tick is due                 */
+    uint64_t armed_ns;          /* what the timer is armed for, or UINT64_MAX */
+    volatile uint64_t last_event_ns;   /* its last interrupt (the watchdog) */
+    uint32_t lost;              /* events found lost (timer_lapic_check)     */
+};
+static struct cpu_events events[MAX_CPUS];
+
+/* The longest one arming covers: a farther deadline is re-armed when this
+ * runs out (it must fit the one-shot counter's 32 bits at any rate). */
+#define EVENT_MAX_DELTA_NS  (1000ull * NS_PER_MS)
+#define EVENT_TEST_DELAY_NS 100000ull           /* the self-test's event   */
+#define EVENT_TEST_WAIT_NS  (50ull * NS_PER_MS) /* ...must fire within this */
+/* THE WATCHDOG: a CPU whose timer stays silent this long is asked (by
+ * another CPU's tick, with a reschedule IPI) to look at it; an event this
+ * overdue that is not even pending was lost. */
+#define EVENT_WATCHDOG_NS   (100ull * NS_PER_MS)
+#define EVENT_LATE_NS       (50ull * NS_PER_MS)
+#define EVENT_WATCHDOG_TICKS 64
+
+static bool cpu_has_hypervisor(void)
+{
+    uint32_t eax, ebx, ecx, edx;
+    cpuid(1, &eax, &ebx, &ecx, &edx);
+    return (ecx & (1u << 31)) != 0;
+}
+
+/* Arm this CPU's timer for `target` (clock ns), `now` being the time. */
+static void event_program(struct cpu_events *e, uint64_t target, uint64_t now)
+{
+    uint64_t delta = target > now ? target - now : 0;
+    if (delta > EVENT_MAX_DELTA_NS) {
+        delta = EVENT_MAX_DELTA_NS;
+        target = now + delta;
+    }
+    if (e->mode == EVENT_TSC_DEADLINE) {
+        /* Rounded up: firing a hair early would only mean one more event. */
+        uint64_t counts = timer_muldiv(delta, tsc_hz, NS_PER_SECOND) + 1;
+        lapic_timer_arm_tsc(tsc_read_raw() + counts);
+    } else {
+        uint64_t per_ms = lapic_timer_counts_per_ms();
+        uint64_t counts = timer_muldiv(delta, per_ms, NS_PER_MS) + 1;
+        if (counts > 0xFFFFFFFFu)
+            counts = 0xFFFFFFFFu;
+        lapic_timer_arm_counts((uint32_t)counts);
+    }
+    e->armed_ns = target;
+}
+
+static void event_disarm(struct cpu_events *e)
+{
+    if (e->mode == EVENT_TSC_DEADLINE)
+        lapic_timer_arm_tsc(0);
+    else
+        lapic_timer_arm_counts(0);
+    e->armed_ns = UINT64_MAX;
+}
+
+/* Arm for the earlier of the next tick and the earliest sleeper here. */
+static void event_rearm(struct cpu_events *e, uint32_t index, uint64_t now)
+{
+    uint64_t target = e->ticks ? e->next_tick_ns : UINT64_MAX;
+    uint64_t wake = sched_next_wake_ns(index);
+    if (wake < target)
+        target = wake;
+    if (target == UINT64_MAX)
+        event_disarm(e);
+    else
+        event_program(e, target, now);
+}
+
+/* Does `mode` fire on this CPU? Interrupts are off: the interrupt stays
+ * pending in the request register, where we look for it. If it fires it
+ * is left pending (it arrives as an early event once interrupts are on,
+ * which is harmless); if not, the mode is switched off again. */
+static bool event_mode_works(struct cpu_events *e, enum event_mode mode)
+{
+    e->mode = (uint8_t)mode;
+    lapic_timer_set_mode(mode == EVENT_TSC_DEADLINE ? LAPIC_TIMER_TSC_DEADLINE
+                                                    : LAPIC_TIMER_ONE_SHOT);
+    uint64_t start = timer_uptime_ns();
+    event_program(e, start + EVENT_TEST_DELAY_NS, start);
+    uint64_t guard = 0;
+    while (!lapic_timer_pending()) {
+        if (timer_uptime_ns() - start > EVENT_TEST_WAIT_NS || ++guard > (1ull << 30)) {
+            lapic_timer_stop();
+            e->mode = EVENT_NONE;
+            e->armed_ns = UINT64_MAX;
+            return false;
+        }
+        cpu_relax();
+    }
+    e->armed_ns = UINT64_MAX;           /* fired */
+    return true;
+}
+
+void timer_lapic_cpu_start(bool ticks)
+{
+    KASSERT(!interrupts_enabled());
+    uint32_t index = this_cpu_index();
+    KASSERT(index < MAX_CPUS);
+    struct cpu_events *e = &events[index];
+    e->ticks = ticks;
+    if (!e->started) {
+        e->started = true;
+        e->armed_ns = UINT64_MAX;
+        lapic_enable(index == 0);
+        bool steady_tsc = tsc_hz != 0 && (tsc_is_invariant() || cpu_has_hypervisor());
+        bool precise = !boot_cmdline_has("timer=periodic") && lapic_timer_counts_per_ms() != 0;
+        if (precise && steady_tsc && lapic_timer_has_tsc_deadline() &&
+            !boot_cmdline_has("timer=nodeadline")) {
+            if (!event_mode_works(e, EVENT_TSC_DEADLINE))
+                e->deadline_failed = true;
+        }
+        if (precise && e->mode == EVENT_NONE && !event_mode_works(e, EVENT_ONE_SHOT))
+            e->one_shot_failed = true;
+        if (e->mode == EVENT_NONE)
+            e->mode = EVENT_PERIODIC;
+    }
+    if (e->mode == EVENT_PERIODIC) {
+        /* The fallback: ticking (if wanted) as before, no events. */
+        if (ticks)
+            lapic_timer_start();
+        else
+            lapic_timer_stop();
+        return;
+    }
+    uint64_t now = timer_uptime_ns();
+    e->next_tick_ns = now + TIMER_TICK_NS;
+    e->last_event_ns = now;
+    e->watchdog_countdown = EVENT_WATCHDOG_TICKS;
+    event_rearm(e, index, now);
+}
+
+/*
+ * A one-shot timer that is never re-armed, or whose TSC deadline is
+ * pushed far away (firmware moving the TSC back, or TSC_ADJUST put back
+ * by tsc_adjust_check), would leave its CPU without ticks: no time
+ * slices, no balancing. Two defences:
+ *   - timer_lapic_rearm() after this CPU changed its own TSC;
+ *   - THE WATCHDOG: every EVENT_WATCHDOG_TICKS ticks each CPU looks at
+ *     the others' last event; one silent for EVENT_WATCHDOG_NS gets a
+ *     reschedule IPI, whose handler calls timer_lapic_check(). That
+ *     re-arms an event overdue by EVENT_LATE_NS that is not pending (a
+ *     CPU that merely had interrupts off has it pending, and is left
+ *     alone). A TSC deadline lost twice is given up for one-shot mode.
+ */
+void timer_lapic_rearm(void)
+{
+    uint32_t index = this_cpu_index();
+    struct cpu_events *e = &events[index];
+    if (e->mode != EVENT_ONE_SHOT && e->mode != EVENT_TSC_DEADLINE)
+        return;
+    event_rearm(e, index, timer_uptime_ns());
+}
+
+void timer_lapic_check(void)
+{
+    uint32_t index = this_cpu_index();
+    struct cpu_events *e = &events[index];
+    if (e->mode != EVENT_ONE_SHOT && e->mode != EVENT_TSC_DEADLINE)
+        return;
+    uint64_t now = timer_uptime_ns();
+    bool overdue = e->armed_ns != UINT64_MAX ? e->armed_ns + EVENT_LATE_NS < now
+                                             : e->ticks;     /* a ticking CPU is always armed */
+    if (!overdue || lapic_timer_pending())
+        return;
+    e->lost++;
+    if (e->mode == EVENT_TSC_DEADLINE && e->lost >= 2) {
+        e->mode = EVENT_ONE_SHOT;
+        e->deadline_lost = true;
+        lapic_timer_set_mode(LAPIC_TIMER_ONE_SHOT);
+        klog_warn("Timer: processor %u: TSC-deadline events were lost; using one-shot mode",
+                  index);
+    }
+    e->next_tick_ns = now + TIMER_TICK_NS;
+    e->last_event_ns = now;
+    event_rearm(e, index, now);
+}
+
+void timer_events_watchdog(void)
+{
+    uint32_t index = this_cpu_index();
+    struct cpu_events *mine = &events[index];
+    if (mine->watchdog_countdown == 0 || --mine->watchdog_countdown != 0)
+        return;
+    mine->watchdog_countdown = EVENT_WATCHDOG_TICKS;
+    uint64_t now = timer_uptime_ns();
+    uint64_t online = smp_online_cpus();
+    for (uint32_t i = 0; i < MAX_CPUS; i++) {
+        struct cpu_events *e = &events[i];
+        if (i == index || !(online & (1ull << i)) || !e->ticks ||
+            (e->mode != EVENT_ONE_SHOT && e->mode != EVENT_TSC_DEADLINE))
+            continue;
+        uint64_t last = __atomic_load_n(&e->last_event_ns, __ATOMIC_RELAXED);
+        if (last + EVENT_WATCHDOG_NS < now)
+            smp_kick(i);
+    }
+}
+
+bool timer_lapic_event(void)
+{
+    uint32_t index = this_cpu_index();
+    struct cpu_events *e = &events[index];
+    if (e->mode == EVENT_PERIODIC || e->mode == EVENT_NONE)
+        return true;                    /* every interrupt is a tick */
+    uint64_t now = timer_uptime_ns();
+    e->armed_ns = UINT64_MAX;
+    e->last_event_ns = now;
+    bool tick = false;
+    if (e->ticks && now >= e->next_tick_ns) {
+        tick = true;
+        /* The next one a period later; after a long stop (a virtual CPU
+         * the host didn't run) one tick, not a burst to catch up. */
+        e->next_tick_ns += TIMER_TICK_NS;
+        if (e->next_tick_ns <= now)
+            e->next_tick_ns = now + TIMER_TICK_NS;
+    }
+    if (sched_next_wake_ns(index) <= now)
+        sched_wake_due(now);
+    event_rearm(e, index, now);
+    return tick;
+}
+
+void timer_event_request(uint64_t deadline_ns)
+{
+    uint32_t index = this_cpu_index();
+    struct cpu_events *e = &events[index];
+    if (e->mode != EVENT_ONE_SHOT && e->mode != EVENT_TSC_DEADLINE)
+        return;                         /* the tick will do (rounded up) */
+    if (deadline_ns >= e->armed_ns)
+        return;                         /* already armed for earlier */
+    event_program(e, deadline_ns, timer_uptime_ns());
+}
+
+bool timer_events_precise(uint32_t index)
+{
+    return index < MAX_CPUS &&
+           (events[index].mode == EVENT_ONE_SHOT || events[index].mode == EVENT_TSC_DEADLINE);
+}
+
+const char *timer_event_mode_name(uint32_t index)
+{
+    return index < MAX_CPUS ? event_mode_names[events[index].mode] : "?";
+}
+
+/* The boot log line about one CPU's events. */
+static void log_events(uint32_t index, bool always)
+{
+    struct cpu_events *e = &events[index];
+    if (e->deadline_failed)
+        klog_warn("Timer: processor %u: TSC-deadline mode did not fire; using %s mode",
+                  index, event_mode_names[e->mode]);
+    if (e->one_shot_failed)
+        klog_warn("Timer: processor %u: one-shot mode did not fire; wake-ups are "
+                  "rounded to the tick", index);
+    if (!always && !e->deadline_failed && !e->one_shot_failed && e->mode == events[0].mode)
+        return;
+    if (e->mode == EVENT_ONE_SHOT || e->mode == EVENT_TSC_DEADLINE)
+        klog_detail("Wake-ups at their deadline on processor %u (%s events)", index,
+                    event_mode_names[e->mode]);
+    else
+        klog_info("Timer: processor %u wakes sleepers only at its tick (no one-shot events)",
+                  index);
+}
+
+void timer_cpu_events_log(uint32_t index)
+{
+    if (index < MAX_CPUS && events[index].started)
+        log_events(index, false);
+}
+
 /* ------------------------------------------------------------ the tick -- */
 
 /* One tick: count it, tell the scheduler what time it is. Interrupts off. */
 static void tick(void)
 {
     ticks = ticks + 1;
-    sched_tick(timer_ticks());
+    sched_tick();
 }
 
 /* IRQ 0, from interrupt_handler() in idt.c. */
@@ -873,10 +1206,6 @@ void timer_init(void)
         ksnprintf(description, sizeof description,
                   "local APIC, %lu.%lu MHz, %s%s", per_ms / 1000, per_ms % 1000 / 100,
                   how, pit_alive ? "" : "; no PIT");
-        uint64_t flags = irq_save();
-        lapic_enable(true);
-        lapic_timer_start();
-        irq_restore(flags);
     } else {
         if (!pit_alive && !force_pit)
             panic("no working timer: the PIT doesn't count and the local APIC "
@@ -918,6 +1247,23 @@ void timer_init(void)
     if (clock == TIMER_CLOCK_TICKS)
         klog_warn("Clock: no counter to read, so time is counted in tick interrupts "
                   "and runs slow when interrupts are late");
+
+    /* 5. The boot CPU's local APIC timer: its tick (if it is the tick
+     * source) and its one-shot events (PRECISE EVENTS). Without a counter
+     * there is no "moment" to arm for: the tick alone, as before. */
+    if (how != NULL && (use_lapic || clock != TIMER_CLOCK_TICKS)) {
+        uint64_t flags = irq_save();
+        if (clock == TIMER_CLOCK_TICKS) {
+            events[0].started = true;
+            events[0].mode = EVENT_PERIODIC;
+            lapic_enable(true);
+        }
+        timer_lapic_cpu_start(use_lapic);
+        irq_restore(flags);
+        log_events(0, true);
+    } else {
+        klog_info("Timer: no local APIC timer, so wake-ups are rounded to the PIT's tick");
+    }
 }
 
 void timer_cpu_clock_checked(uint32_t index, int sync_state, int64_t offset, uint64_t error,
@@ -990,4 +1336,27 @@ uint64_t timer_uptime_ms(void)
 uint64_t timer_deadline_ms(uint64_t milliseconds)
 {
     return timer_ticks() + timer_ms_to_ticks(milliseconds) + 1;
+}
+
+uint64_t timer_deadline_ns(uint64_t nanoseconds)
+{
+    uint64_t now = timer_uptime_ns();
+    return nanoseconds >= UINT64_MAX - 1 - now ? UINT64_MAX - 1 : now + nanoseconds;
+}
+
+uint64_t timer_tick_deadline_to_ns(uint64_t tick_deadline)
+{
+    if (tick_deadline == UINT64_MAX)
+        return UINT64_MAX;
+    if (tick_deadline >= (UINT64_MAX - 1) / NS_PER_MS)
+        return UINT64_MAX - 1;
+    return tick_deadline * NS_PER_MS;
+}
+
+uint64_t timer_resolution_ns(void)
+{
+    uint64_t factor = __atomic_load_n(&clock_factor, __ATOMIC_RELAXED);
+    /* ns per count with 32 fraction bits: round up to whole ns. */
+    uint64_t ns = (factor >> 32) + ((factor & 0xFFFFFFFFu) != 0);
+    return ns == 0 ? 1 : ns;
 }

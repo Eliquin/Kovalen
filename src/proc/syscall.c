@@ -42,6 +42,7 @@
 #include "security/security.h"       /* SYS_SECURITY */
 #include "abi/file.h"
 #include "sched/thread.h"
+#include "sched/clock.h"               /* SYS_CLOCK */
 #include "drivers/timer.h"
 #include "input/tty.h"
 #include "lib/time.h"
@@ -793,6 +794,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_FUTEX]           = sys_futex,           /* proc/syscall_thread.c */
     [SYS_SECURITY]        = security_syscall,    /* security/service.c */
     [SYS_SCHED]           = sys_sched,           /* proc/syscall_thread.c */
+    [SYS_CLOCK]           = sys_clock,           /* sched/clock.c */
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

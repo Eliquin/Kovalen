@@ -620,6 +620,84 @@ static void test_threads(void)
     EXPECT(syscall2(SYS_SCHED, SCHED_RESUME, getpid()), -EINVAL);
 }
 
+/* SYS_CLOCK (abi/clock.h): every bad argument, then the good ones. */
+static void test_clock(void)
+{
+    uint64_t v = 0;
+    /* (op, clock, out) */
+    EXPECT(syscall3(SYS_CLOCK, 9, CLOCK_ID_MONOTONIC, &v), -EINVAL);
+    EXPECT(syscall3(SYS_CLOCK, 0x100000000ull, CLOCK_ID_MONOTONIC, &v), -EINVAL);
+    EXPECT(clock_get_ns(CLOCK_ID_COUNT, &v), -EINVAL);
+    EXPECT(syscall3(SYS_CLOCK, CLOCK_OP_GET, (uint64_t)-1, &v), -EINVAL);
+    EXPECT(syscall3(SYS_CLOCK, CLOCK_OP_GET, 0x100000001ull, &v), -EINVAL);
+    EXPECT(clock_get_ns(CLOCK_ID_MONOTONIC, NULL), -EFAULT);
+    EXPECT(clock_get_ns(CLOCK_ID_MONOTONIC, (uint64_t *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(clock_get_ns(CLOCK_ID_REALTIME, (uint64_t *)UNMAPPED), -EFAULT);
+    EXPECT(clock_get_ns(CLOCK_ID_THREAD_CPU, (uint64_t *)NONCANONICAL), -EFAULT);
+    EXPECT(clock_get_ns(CLOCK_ID_PROCESS_CPU, (uint64_t *)0x400000), -EFAULT);  /* our code */
+    EXPECT(clock_resolution_ns(CLOCK_ID_COUNT, &v), -EINVAL);
+    EXPECT(clock_resolution_ns(CLOCK_ID_MONOTONIC, (uint64_t *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(clock_resolution_ns(CLOCK_ID_MONOTONIC, (uint64_t *)0x400000), -EFAULT);
+    /* (op, clock, flags, ns, remaining) */
+    EXPECT(clock_sleep_ns(CLOCK_ID_PROCESS_CPU, 0, 1000, NULL), -EINVAL);
+    EXPECT(clock_sleep_ns(CLOCK_ID_THREAD_CPU, 0, 1000, NULL), -EINVAL);
+    EXPECT(clock_sleep_ns(CLOCK_ID_COUNT, 0, 1000, NULL), -EINVAL);
+    EXPECT(syscall5(SYS_CLOCK, CLOCK_OP_SLEEP, (uint64_t)-1, 0, 1000, 0), -EINVAL);
+    EXPECT(clock_sleep_ns(CLOCK_ID_MONOTONIC, 2, 1000, NULL), -EINVAL);
+    EXPECT(syscall5(SYS_CLOCK, CLOCK_OP_SLEEP, CLOCK_ID_MONOTONIC, 1ull << 40, 1000, 0), -EINVAL);
+    EXPECT(clock_sleep_ns(CLOCK_ID_MONOTONIC, 0, 1000, (uint64_t *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(clock_sleep_ns(CLOCK_ID_MONOTONIC, 0, 1000, (uint64_t *)UNMAPPED), -EFAULT);
+    EXPECT(clock_sleep_ns(CLOCK_ID_MONOTONIC, 0, 1000, (uint64_t *)0x400000), -EFAULT);
+    EXPECT(clock_sleep_ns(CLOCK_ID_MONOTONIC, 0, 1000, (uint64_t *)NONCANONICAL), -EFAULT);
+
+    /* The clocks themselves. */
+    uint64_t a = 0, b = 0, res = 0;
+    EXPECT(clock_get_ns(CLOCK_ID_MONOTONIC, &a), 0);
+    EXPECT(clock_get_ns(CLOCK_ID_MONOTONIC, &b), 0);
+    EXPECT(b >= a && a > 0, 1);
+    EXPECT(a / 1000000 <= uptime_ms() && uptime_ms() - a / 1000000 < 1000, 1);
+    for (uint32_t clock = 0; clock < CLOCK_ID_COUNT; clock++) {
+        EXPECT(clock_resolution_ns(clock, &res), 0);
+        EXPECT(res >= 1 && res <= 1000000, 1);
+    }
+    uint64_t real = 0;
+    int64_t seconds = 0;
+    EXPECT(clock_get_ns(CLOCK_ID_REALTIME, &real), 0);
+    EXPECT(unix_time(&seconds), 0);
+    EXPECT(real > 1600000000ull * CLOCK_NS_PER_SECOND, 1);
+    EXPECT((int64_t)(real / CLOCK_NS_PER_SECOND) <= seconds &&
+           seconds - (int64_t)(real / CLOCK_NS_PER_SECOND) <= 1, 1);
+    uint64_t thread_cpu = 0, process_cpu = 0;
+    EXPECT(clock_get_ns(CLOCK_ID_THREAD_CPU, &thread_cpu), 0);
+    EXPECT(clock_get_ns(CLOCK_ID_PROCESS_CPU, &process_cpu), 0);
+    EXPECT(thread_cpu > 0 && process_cpu >= thread_cpu, 1);
+    /* CPU time can't grow faster than the wall clock (one thread). */
+    uint64_t wall0 = uptime_ns(), cpu0 = 0, cpu1 = 0;
+    clock_get_ns(CLOCK_ID_THREAD_CPU, &cpu0);
+    while (uptime_ns() - wall0 < 20000000ull)
+        ;
+    clock_get_ns(CLOCK_ID_THREAD_CPU, &cpu1);
+    uint64_t wall = uptime_ns() - wall0;
+    EXPECT(cpu1 > cpu0 && cpu1 - cpu0 <= wall + 1000000, 1);
+
+    /* Sleeps: never shorter than asked; a past moment returns at once. */
+    uint64_t left = 12345;
+    uint64_t start = uptime_ns();
+    EXPECT(clock_sleep_ns(CLOCK_ID_MONOTONIC, 0, 300000, &left), 0);
+    EXPECT(uptime_ns() - start >= 300000, 1);
+    EXPECT(left, 12345);                    /* only written on -EINTR */
+    EXPECT(clock_sleep_ns(CLOCK_ID_MONOTONIC, 0, 0, NULL), 0);
+    EXPECT(clock_sleep_ns(CLOCK_ID_MONOTONIC, CLOCK_SLEEP_ABSOLUTE, 5, NULL), 0);
+    EXPECT(clock_sleep_ns(CLOCK_ID_REALTIME, CLOCK_SLEEP_ABSOLUTE, 5, NULL), 0);
+    uint64_t until = uptime_ns() + 2000000;
+    EXPECT(clock_sleep_ns(CLOCK_ID_MONOTONIC, CLOCK_SLEEP_ABSOLUTE, until, NULL), 0);
+    EXPECT(uptime_ns() >= until, 1);
+    EXPECT(clock_get_ns(CLOCK_ID_REALTIME, &real), 0);
+    start = uptime_ns();
+    EXPECT(clock_sleep_ns(CLOCK_ID_REALTIME, CLOCK_SLEEP_ABSOLUTE, real + 2000000, NULL), 0);
+    EXPECT(uptime_ns() - start >= 1000000, 1);  /* the wall clock may step a little */
+}
+
 int main(int argc, char **argv)
 {
     /* `syscalltest end PID`: end that program with SYS_PROCESS_END and
@@ -667,6 +745,7 @@ int main(int argc, char **argv)
     test_task_manager();
     test_security();
     test_threads();
+    test_clock();
     printf("syscalltest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures;
 }

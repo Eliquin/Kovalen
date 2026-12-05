@@ -576,7 +576,7 @@ static void leave_locked(struct process *p, struct thread *t, int exit_code)
     list_remove(&t->process_node);
     p->thread_count--;
     total_threads--;
-    p->ended_threads_ticks += __atomic_load_n(&t->cpu_ticks, __ATOMIC_RELAXED);
+    p->ended_threads_ns += thread_cpu_time_ns(t);
     t->exit_code = exit_code;
     __atomic_store_n(&t->left_process, true, __ATOMIC_RELEASE);
     wait_queue_wake_all(&p->threads_changed);
@@ -1116,6 +1116,27 @@ size_t process_snapshot(struct process_info *out, size_t max)
     return count;
 }
 
+/* The CPU time of `p` in ns (process lock held): that of the threads that
+ * have left (added up as each left) plus that of the threads still in the
+ * list, including a running one's current turn (sched.c). A thread in the
+ * list has not left yet, so its descriptor is valid while we hold the
+ * lock (it leaves under it). */
+static uint64_t process_cpu_time_locked(const struct process *p)
+{
+    uint64_t ns = p->ended_threads_ns;
+    list_for_each(tnode, &p->threads)
+        ns += thread_cpu_time_ns(list_entry(tnode, struct thread, process_node));
+    return ns;
+}
+
+uint64_t process_cpu_time_ns(struct process *p)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    uint64_t ns = process_cpu_time_locked(p);
+    spin_unlock_irqrestore(&process_lock, flags);
+    return ns;
+}
+
 size_t process_list(struct process_entry *out, size_t max, int64_t after_pid)
 {
     size_t count = 0;
@@ -1140,19 +1161,11 @@ size_t process_list(struct process_entry *out, size_t max, int64_t after_pid)
                           * PAGE_SIZE;
         e->handles = (uint32_t)handle_count((struct handle_table *)&p->handles);
         /*
-         * CPU time: the ticks of the threads that have left (added up as
-         * each left) plus those of the threads still in the list. A thread
-         * in the list has not left yet, so its descriptor is valid while
-         * we hold the lock (it leaves under it). A finished program still
+         * CPU time: see process_cpu_time_locked. A finished program still
          * reports the CPU time it used.
          */
-        uint64_t ticks = p->ended_threads_ticks;
-        list_for_each(tnode, &p->threads) {
-            const struct thread *t = list_entry(tnode, struct thread, process_node);
-            ticks += __atomic_load_n(&t->cpu_ticks, __ATOMIC_RELAXED);
-        }
         e->threads = alive ? p->thread_count : 0;
-        e->cpu_time_ms = timer_ticks_to_ms(ticks);
+        e->cpu_time_ms = process_cpu_time_locked(p) / 1000000;
         e->start_ms = p->start_ms;
         e->flags = (p->system_program ? PROCESS_ENTRY_SYSTEM : 0) |
                    (in_foreground_locked(p) ? PROCESS_ENTRY_FOREGROUND : 0) |

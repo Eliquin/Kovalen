@@ -34,6 +34,7 @@
 #include "abi/display.h"
 #include "abi/net.h"
 #include "abi/thread.h"
+#include "abi/clock.h"
 #include "abi/socket.h"
 #include "abi/volume.h"
 #include "abi/disk.h"
@@ -84,6 +85,19 @@ static inline long console_read_timeout(char *buffer, size_t capacity, uint64_t 
 { return syscall4(SYS_CONSOLE_READ, buffer, capacity, CONSOLE_READ_TIMEOUT, timeout_ms); }
 static inline int sleep_ms(uint64_t milliseconds)
 { return (int)syscall1(SYS_SLEEP, milliseconds); }
+/* SYS_CLOCK (abi/clock.h): clocks in ns and precise sleeps. clock is a
+ * CLOCK_ID_*; 0 or a negative error. clock_sleep_ns: flags 0 = sleep for
+ * `ns`, CLOCK_SLEEP_ABSOLUTE = until that moment on the clock; on -EINTR a
+ * relative sleep leaves the rest in *remaining (if not NULL). */
+static inline int clock_get_ns(uint32_t clock, uint64_t *now)
+{ return (int)syscall3(SYS_CLOCK, CLOCK_OP_GET, clock, now); }
+static inline int clock_resolution_ns(uint32_t clock, uint64_t *resolution)
+{ return (int)syscall3(SYS_CLOCK, CLOCK_OP_RESOLUTION, clock, resolution); }
+static inline int clock_sleep_ns(uint32_t clock, uint32_t flags, uint64_t ns, uint64_t *remaining)
+{ return (int)syscall5(SYS_CLOCK, CLOCK_OP_SLEEP, clock, flags, ns, (uint64_t)remaining); }
+/* The monotonic clock in ns (0 cannot happen after boot). */
+static inline uint64_t uptime_ns(void)
+{ uint64_t now = 0; clock_get_ns(CLOCK_ID_MONOTONIC, &now); return now; }
 static inline uint64_t uptime_ms(void)
 { return (uint64_t)syscall0(SYS_UPTIME); }
 static inline int unix_time(int64_t *seconds)

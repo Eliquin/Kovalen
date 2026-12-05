@@ -1,0 +1,31 @@
+/*
+ * clock.h - the clocks of SYS_CLOCK (abi/clock.h) for the kernel: reading
+ * them, their resolution, and sleeping on them. See clock.c.
+ */
+#ifndef SCHED_CLOCK_H
+#define SCHED_CLOCK_H
+
+#include <stdint.h>
+#include <stdbool.h>
+
+/* Read clock `id` (CLOCK_ID_*) for the calling thread: 0, -EINVAL (no such
+ * clock, or a program's CPU time asked by a kernel thread), -EIO (the date
+ * is unknown). */
+int clock_read(uint64_t id, uint64_t *now);
+
+/* The wall clock in ns since 1970 (false: the date is unknown). */
+bool clock_realtime_ns(uint64_t *now);
+
+/*
+ * Sleep on clock `id` (REALTIME or MONOTONIC) for `ns`, or until the moment
+ * `ns` with CLOCK_SLEEP_ABSOLUTE in `flags`. Interruptible: -EINTR when the
+ * thread is asked to stop, with what was left of a relative sleep in
+ * *remaining (if not NULL). 0 when the time has come; -EINVAL for a bad
+ * clock or flag; -EIO for REALTIME while the date is unknown.
+ */
+int clock_sleep(uint64_t id, uint64_t flags, uint64_t ns, uint64_t *remaining);
+
+/* SYS_CLOCK's handler (syscall.c's table). */
+int64_t sys_clock(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
+
+#endif
