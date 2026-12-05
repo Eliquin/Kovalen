@@ -64,6 +64,7 @@
 #include "mm/memory.h"
 #include "lib/panic.h"
 #include "lib/string.h"
+#include "drivers/sensors/sensors.h"   /* cpu_sensors_tick */
 
 /* "Start the other CPUs for us" - Limine fills in the response. No flags:
  * we don't ask for x2APIC mode, but cope if the firmware chose it. */
@@ -326,6 +327,7 @@ void smp_timer_interrupt(void)
     tsc_adjust_check(timer_ticks());        /* does something once a minute */
     if (this_cpu()->tsc_adjust_repairs != repairs)
         timer_lapic_rearm();                /* a TSC deadline was armed on the old TSC */
+    cpu_sensors_tick();                     /* the System Monitor asked? (one compare) */
 }
 
 static void pause_if_asked(void);

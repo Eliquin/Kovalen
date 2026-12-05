@@ -59,6 +59,7 @@
 #include "lib/klog.h"
 #include "boot/boot_info.h"
 #include "lib/string.h"
+#include "abi/hwinfo.h"
 
 /* ------------------------------------------------------- registers -- */
 
@@ -198,6 +199,9 @@ struct usb_device {
     uint8_t    *buf;                    /* one page for control transfers */
     phys_addr_t buf_phys;
     uint16_t    vendor, product;
+    /* From its device descriptor, for the System Monitor. */
+    uint8_t     device_class, device_subclass, device_protocol;
+    uint16_t    bcd_usb, bcd_device;
     struct hid_endpoint hid[MAX_HID];
     size_t      hid_count;
     /* A disk ("mass storage", bulk-only transport): */
@@ -1015,6 +1019,11 @@ static bool attach(struct xhci *x, uint32_t port)
         goto fail;
     d->vendor = (uint16_t)(d->buf[8] | d->buf[9] << 8);
     d->product = (uint16_t)(d->buf[10] | d->buf[11] << 8);
+    d->bcd_usb = (uint16_t)(d->buf[2] | d->buf[3] << 8);
+    d->device_class = d->buf[4];
+    d->device_subclass = d->buf[5];
+    d->device_protocol = d->buf[6];
+    d->bcd_device = (uint16_t)(d->buf[12] | d->buf[13] << 8);
 
     /* The configuration: its 9-byte header says the total length. */
     if (get_descriptor(x, d, 2, 0, 0, 9) != CC_SUCCESS)
@@ -1451,6 +1460,12 @@ int xhci_start_fake(volatile uint8_t *regs, size_t size, struct xhci_fake_pages 
     return result;
 }
 
+/* The running controllers, for xhci_describe (a running controller is
+ * never freed: its thread serves it for good). */
+#define CONTROLLERS_MAX 8
+static struct xhci *running[CONTROLLERS_MAX];
+static volatile uint32_t running_count;
+
 static int xhci_thread(void *argument)
 {
     struct xhci *x = argument;
@@ -1462,6 +1477,9 @@ static int xhci_thread(void *argument)
         kfree(x);
         return 1;
     }
+    uint32_t slot = __atomic_fetch_add(&running_count, 1, __ATOMIC_ACQ_REL);
+    if (slot < CONTROLLERS_MAX)
+        __atomic_store_n(&running[slot], x, __ATOMIC_RELEASE);
     scan_ports(x);
     mutex_unlock(&x->lock);
     uint64_t next_scan = timer_deadline_ms(250);
@@ -1503,4 +1521,76 @@ size_t xhci_init(void)
         started++;
     }
     return started;
+}
+
+static void hex2(char *out, uint8_t v)
+{
+    static const char digits[] = "0123456789abcdef";
+    out[0] = digits[v >> 4];
+    out[1] = digits[v & 15];
+}
+
+/*
+ * For the System Monitor (SYS_HWINFO): every device the controllers set
+ * up, from what attach() already learned - no request goes to a device.
+ * Each controller's lock is taken briefly (its thread lets go of it
+ * between polls, every 2 ms).
+ */
+void xhci_describe(struct hwinfo_usb *out)
+{
+    out->count = 0;
+    uint32_t controllers = __atomic_load_n(&running_count, __ATOMIC_ACQUIRE);
+    if (controllers > CONTROLLERS_MAX)
+        controllers = CONTROLLERS_MAX;
+    out->controllers = controllers;
+    for (uint32_t c = 0; c < controllers; c++) {
+        struct xhci *x = __atomic_load_n(&running[c], __ATOMIC_ACQUIRE);
+        if (x == NULL)
+            continue;
+        mutex_lock(&x->lock);
+        for (size_t i = 0; i < MAX_DEVICES; i++) {
+            const struct usb_device *d = &x->devices[i];
+            if (!d->used || d->slot == 0)
+                continue;
+            if (out->count >= HWINFO_USB_MAX) {
+                out->h.flags |= HWINFO_FLAG_TRUNCATED;
+                break;
+            }
+            struct hwinfo_usb_device *u = &out->devices[out->count++];
+            memset(u, 0, sizeof *u);
+            u->controller = (uint8_t)c;
+            u->port = d->port;
+            u->speed = d->speed;
+            u->slot = d->slot;
+            u->device_class = d->device_class;
+            u->device_subclass = d->device_subclass;
+            u->device_protocol = d->device_protocol;
+            u->vendor = d->vendor;
+            u->product = d->product;
+            u->usb_version = d->bcd_usb;
+            u->device_version = d->bcd_device;
+            for (size_t h = 0; h < d->hid_count; h++) {
+                if (!d->hid[h].active)
+                    continue;
+                if (d->hid[h].layout.keyboard)
+                    u->kinds |= HWINFO_USB_KEYBOARD;
+                if (d->hid[h].layout.mouse)
+                    u->kinds |= HWINFO_USB_MOUSE;
+                if (!d->hid[h].layout.keyboard && !d->hid[h].layout.mouse)
+                    u->kinds |= HWINFO_USB_HID_OTHER;
+            }
+            if (d->msc)
+                u->kinds |= HWINFO_USB_STORAGE;
+            if (x->pci != NULL) {
+                char *p = u->controller_pci;            /* "00:14.0" */
+                hex2(p, x->pci->bus);
+                p[2] = ':';
+                hex2(p + 3, x->pci->slot);
+                p[5] = '.';
+                p[6] = (char)('0' + (x->pci->function & 7));
+                p[7] = '\0';
+            }
+        }
+        mutex_unlock(&x->lock);
+    }
 }

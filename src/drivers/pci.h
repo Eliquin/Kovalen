@@ -89,6 +89,10 @@ enum pci_intx_state {
 };
 enum pci_intx_state pci_intx_state(const struct pci_device *d);
 
+/* The address pci_enable was first called from for this device (0: never
+ * enabled): the System Monitor turns it into the driver function's name. */
+uintptr_t pci_enabled_by(const struct pci_device *d);
+
 /* What the command register says right now. */
 bool pci_intx_disabled(const struct pci_device *d);
 bool pci_bus_master(const struct pci_device *d);

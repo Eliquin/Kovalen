@@ -32,6 +32,7 @@
 #include <stdbool.h>
 #include "drivers/nvme.h"
 #include "drivers/pci.h"
+#include "abi/hwinfo.h"
 #include "drivers/timer.h"
 #include "block/block.h"
 #include "boot/boot_info.h"
@@ -65,6 +66,7 @@
 /* Commands. */
 #define ADMIN_CREATE_SQ   0x01
 #define ADMIN_CREATE_CQ   0x05
+#define ADMIN_GET_LOG     0x02              /* read-only: SMART, error log */
 #define ADMIN_IDENTIFY    0x06
 #define IO_FLUSH          0x00
 #define IO_WRITE          0x01
@@ -117,9 +119,26 @@ struct nvme {
     uint32_t block_shift;                   /* 9 (512) or 12 (4096) */
     uint32_t max_blocks;                    /* per command */
     struct block_device device;
+    /* What Identify said, kept for the System Monitor (nvme_describe). */
+    char     serial[21];
+    char     firmware[9];
+    uint16_t vendor, subsystem_vendor;
+    uint16_t warning_temp_k, critical_temp_k;
+    uint32_t version;
+    /* The last health reading (log pages 0x02 and 0x01), under `lock`. */
+    uint8_t  smart[512];
+    uint64_t error_count;
+    bool     smart_valid, errlog_valid;
+    int32_t  health_status;
+    uint64_t health_ms;                     /* uptime of the last try; 0 never */
 };
 
 static size_t disk_count;
+
+/* The disks that were set up, in order (nvme_describe's index). */
+#define NVME_DISKS_MAX 8
+static struct nvme *disks[NVME_DISKS_MAX];
+static size_t disks_listed;
 
 static inline uint32_t rd32(struct nvme *n, uint32_t offset)
 {
@@ -448,6 +467,15 @@ static bool setup(const struct pci_device *pci)
         goto fail;
     char model[BLOCK_MODEL_MAX];
     copy_trimmed(model, sizeof model, n->bounce + 24, 40);
+    /* For the System Monitor: serial number, firmware revision, PCI ids,
+     * the warning and critical temperatures (WCTEMP, CCTEMP, in kelvin;
+     * 0 = the controller names none). */
+    copy_trimmed(n->serial, sizeof n->serial, n->bounce + 4, 20);
+    copy_trimmed(n->firmware, sizeof n->firmware, n->bounce + 64, 8);
+    memcpy(&n->vendor, n->bounce + 0, 2);
+    memcpy(&n->subsystem_vendor, n->bounce + 2, 2);
+    memcpy(&n->warning_temp_k, n->bounce + 266, 2);
+    memcpy(&n->critical_temp_k, n->bounce + 268, 2);
     uint8_t mdts = n->bounce[77];
     uint32_t max_bytes = BOUNCE_BYTES;
     if (mdts != 0 && mdts < 20 && (PAGE_SIZE << mdts) < max_bytes)
@@ -507,6 +535,9 @@ static bool setup(const struct pci_device *pci)
         goto fail;
     disk_count++;
     uint32_t version = rd32(n, REG_VS);
+    n->version = version;
+    if (disks_listed < NVME_DISKS_MAX)
+        disks[disks_listed++] = n;
     char size[16];
     format_size(d->sectors * SECTOR_SIZE, size, sizeof size);
     klog_ok("NVMe %u.%u SSD at %02x:%02x.%u: %s \"%s\", %s%s", version >> 16,
@@ -523,6 +554,136 @@ fail:
     if (n->regs != NULL)
         wr32(n, REG_CC, rd32(n, REG_CC) & ~CC_ENABLE);
     return false;
+}
+
+/* ----------------------------------------------------- health (read) -- */
+
+static uint64_t le64_saturated(const uint8_t *p)
+{
+    /* A 128-bit little-endian counter: the low half, or "very many" if
+     * the high half is in use (no laptop disk gets there). */
+    uint64_t low, high;
+    memcpy(&low, p, 8);
+    memcpy(&high, p + 8, 8);
+    return high != 0 ? UINT64_MAX : low;
+}
+
+void nvme_parse_smart(const uint8_t page[512], struct hwinfo_nvme *out)
+{
+    out->critical_warning = page[0];
+    memcpy(&out->composite_temp_k, page + 1, 2);
+    out->available_spare = page[3];
+    out->spare_threshold = page[4];
+    out->percentage_used = page[5];
+    out->data_units_read = le64_saturated(page + 32);
+    out->data_units_written = le64_saturated(page + 48);
+    out->host_reads = le64_saturated(page + 64);
+    out->host_writes = le64_saturated(page + 80);
+    out->busy_minutes = le64_saturated(page + 96);
+    out->power_cycles = le64_saturated(page + 112);
+    out->power_on_hours = le64_saturated(page + 128);
+    out->unsafe_shutdowns = le64_saturated(page + 144);
+    out->media_errors = le64_saturated(page + 160);
+    out->error_log_entries = le64_saturated(page + 176);
+    memcpy(&out->warning_temp_minutes, page + 192, 4);
+    memcpy(&out->critical_temp_minutes, page + 196, 4);
+    for (int i = 0; i < 8; i++)
+        memcpy(&out->temp_sensor_k[i], page + 200 + 2 * i, 2);
+}
+
+/*
+ * GET LOG PAGE (admin opcode 0x02): read-only by definition - it changes
+ * nothing on the disk (the "retain asynchronous event" bit is left 0,
+ * which only matters for event logs we never read). `dwords` - 1 goes in
+ * NUMDL. Lock held. Returns 0, an NVMe status, or -1 for no answer.
+ */
+static int admin_get_log(struct nvme *n, uint8_t page, uint32_t bytes)
+{
+    struct command c;
+    memset(&c, 0, sizeof c);
+    c.opcode = ADMIN_GET_LOG;
+    c.nsid = 0xFFFFFFFFu;                   /* the whole controller */
+    c.cdw10 = ((bytes / 4 - 1) & 0xFFFF) << 16 | page;
+    set_data(n, &c, bytes);
+    return submit(n, &n->admin, &c, NULL);
+}
+
+/* Read the two health pages, at most once a second. Lock held. */
+static void refresh_health(struct nvme *n)
+{
+    uint64_t now = timer_uptime_ms();
+    if (n->health_ms != 0 && now - n->health_ms < 1000)
+        return;
+    n->health_ms = now ? now : 1;
+    if (n->dead) {
+        n->health_status = -EIO;
+        return;
+    }
+    int status = admin_get_log(n, 0x02, 512);
+    if (status < 0) {
+        /* As in io_blocks: the command may still finish later and write
+         * into the bounce buffer during another command. */
+        n->dead = true;
+        n->smart_valid = n->errlog_valid = false;
+        n->health_status = -ETIMEDOUT;
+        klog_warn("%s: the SSD did not answer a health query; it is no longer used",
+                  n->device.name);
+        return;
+    }
+    n->health_status = status;
+    n->smart_valid = status == 0;
+    if (status == 0)
+        memcpy(n->smart, n->bounce, sizeof n->smart);
+    /* The newest error log entry: its first 8 bytes are the error count. */
+    status = admin_get_log(n, 0x01, 64);
+    if (status < 0) {
+        n->dead = true;
+        n->errlog_valid = false;
+        klog_warn("%s: the SSD did not answer a health query; it is no longer used",
+                  n->device.name);
+        return;
+    }
+    n->errlog_valid = status == 0;
+    if (status == 0)
+        memcpy(&n->error_count, n->bounce, 8);
+}
+
+int nvme_describe(size_t index, struct hwinfo_nvme *out)
+{
+    if (index >= disks_listed)
+        return -ENODEV;
+    struct nvme *n = disks[index];
+    mutex_lock(&n->lock);
+    refresh_health(n);
+    strlcpy(out->name, n->device.name, sizeof out->name);
+    strlcpy(out->model, n->device.model, sizeof out->model);
+    strlcpy(out->serial, n->serial, sizeof out->serial);
+    strlcpy(out->firmware, n->firmware, sizeof out->firmware);
+    ksnprintf(out->pci, sizeof out->pci, "%02x:%02x.%u", n->pci->bus, n->pci->slot,
+              n->pci->function);
+    out->pci_vendor = n->vendor;
+    out->subsystem_vendor = n->subsystem_vendor;
+    out->version = n->version;
+    out->size_bytes = n->device.sectors * SECTOR_SIZE;
+    out->warning_temp_k = n->warning_temp_k;
+    out->critical_temp_k = n->critical_temp_k;
+    out->flags = 0;
+    if (n->device.read_only)
+        out->flags |= HWINFO_NVME_READ_ONLY;
+    if (n->dead)
+        out->flags |= HWINFO_NVME_DEAD;
+    if (n->smart_valid) {
+        out->flags |= HWINFO_NVME_HEALTH;
+        nvme_parse_smart(n->smart, out);
+    }
+    if (n->errlog_valid) {
+        out->flags |= HWINFO_NVME_ERRLOG;
+        out->error_count_latest = n->error_count;
+    }
+    out->health_ms = n->health_ms;
+    out->health_status = n->health_status;
+    mutex_unlock(&n->lock);
+    return 0;
 }
 
 size_t nvme_init(void)

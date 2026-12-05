@@ -193,6 +193,9 @@ enum syscall_number {
     SYS_CLOCK           = 77, /* (uint32_t op = CLOCK_OP_*, a, b, c)     -> see abi/clock.h */
     /* File mappings, protection, sync and advice on memory (abi/memory.h). */
     SYS_MEMORY          = 78, /* (uint32_t op = MEMORY_*, a, b, c)       -> see abi/memory.h */
+    /* Hardware inventory and sensors, read-only, for the System Monitor
+     * (abi/hwinfo.h). Anyone reads; serials and the kernel log: root. */
+    SYS_HWINFO          = 81, /* (uint32_t op = HWINFO_*, void *out, size_t size, uint64_t index) -> see abi/hwinfo.h */
     SYS_COUNT
 };
 

@@ -7,6 +7,7 @@
  * isn't ours, so each is mapped (read-only) just while we read it.
  */
 #include "drivers/acpi.h"
+#include "abi/hwinfo.h"
 #include "boot/boot_info.h"
 #include "mm/vmm.h"
 #include "drivers/timer.h"
@@ -336,6 +337,97 @@ const void *acpi_table_map(const char *signature, uint32_t *length)
 void acpi_table_unmap(const void *table, uint32_t length)
 {
     unmap_table((struct acpi_header *)table, length);
+}
+
+/*
+ * The System Monitor's list of tables (abi/hwinfo.h): one entry per table
+ * in the root table, plus the DSDT the FADT points to. Each header is
+ * mapped on its own; the whole table only to check its sum, and only if
+ * its length is believable. Read-only, nothing kept mapped.
+ */
+static void describe_table(uint64_t address, struct hwinfo_acpi_table *t)
+{
+    memset(t, 0, sizeof *t);
+    t->address = address;
+    struct acpi_header *h = vmm_map_physical(address, sizeof *h, 0);
+    if (h == NULL)
+        return;
+    memcpy(t->signature, h->signature, 4);
+    memcpy(t->oem_id, h->oem_id, 6);
+    memcpy(t->oem_table_id, h->oem_table_id, 8);
+    memcpy(t->creator, &h->creator_id, 4);
+    t->length = h->length;
+    t->revision = h->revision;
+    t->oem_revision = h->oem_revision;
+    t->creator_revision = h->creator_revision;
+    vmm_unmap_physical(h, sizeof *h);
+    /* The sum over the whole table, if its length is believable (mapped
+     * here directly: map_table would warn about a bad sum every time). */
+    if (t->length >= sizeof *h && t->length <= MAX_TABLE_SIZE &&
+        address <= UINT64_MAX - MAX_TABLE_SIZE) {
+        struct acpi_header *whole = vmm_map_physical(address, t->length, 0);
+        if (whole != NULL) {
+            uint32_t length = t->length;
+            t->checksum_ok = whole->length == length && checksum_ok(whole, length);
+            vmm_unmap_physical(whole, length);
+        }
+    }
+}
+
+void acpi_describe_tables(struct hwinfo_acpi *out)
+{
+    out->count = 0;
+    uint64_t rsdp_physical = boot_info()->acpi_rsdp_physical;
+    if (rsdp_physical == 0)
+        return;
+    struct acpi_rsdp *rsdp = vmm_map_physical(rsdp_physical, sizeof *rsdp, 0);
+    if (rsdp == NULL)
+        return;
+    bool valid = memcmp(rsdp->signature, "RSD PTR ", 8) == 0 && checksum_ok(rsdp, 20) &&
+                 (rsdp->revision < 2 || checksum_ok(rsdp, sizeof *rsdp));
+    if (!valid) {
+        vmm_unmap_physical(rsdp, sizeof *rsdp);
+        return;
+    }
+    out->rsdp_revision = rsdp->revision;
+    memcpy(out->rsdp_oem, rsdp->oem_id, 6);
+    out->rsdp_oem[6] = '\0';
+    size_t entry_size;
+    uint32_t root_length;
+    struct acpi_header *root = map_root(rsdp, &entry_size, &root_length);
+    vmm_unmap_physical(rsdp, sizeof *rsdp);
+    if (root == NULL)
+        return;
+    size_t count = (root_length - sizeof *root) / entry_size;
+    uint64_t dsdt = 0;
+    for (size_t i = 0; i < count && out->count < HWINFO_ACPI_TABLES_MAX; i++) {
+        uint64_t address = root_entry(root, entry_size, i);
+        if (address == 0)
+            continue;
+        struct hwinfo_acpi_table *t = &out->tables[out->count++];
+        describe_table(address, t);
+        if (memcmp(t->signature, "FACP", 4) == 0 && t->checksum_ok && dsdt == 0) {
+            uint32_t fadt_length;
+            struct acpi_header *fadt = map_table(address, &fadt_length);
+            if (fadt != NULL) {
+                const uint8_t *f = (const uint8_t *)fadt;
+                uint32_t dsdt32 = 0;
+                if (fadt_length >= 44)
+                    memcpy(&dsdt32, f + 40, 4);
+                dsdt = dsdt32;
+                if (fadt_length >= 148) {           /* ACPI 2.0+: X_DSDT */
+                    uint64_t x;
+                    memcpy(&x, f + 140, 8);
+                    if (x != 0)
+                        dsdt = x;
+                }
+                unmap_table(fadt, fadt_length);
+            }
+        }
+    }
+    unmap_table(root, root_length);
+    if (dsdt != 0 && out->count < HWINFO_ACPI_TABLES_MAX)
+        describe_table(dsdt, &out->tables[out->count++]);
 }
 
 void acpi_init(void)

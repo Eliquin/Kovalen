@@ -112,6 +112,11 @@ struct boot_info {
      * none. */
     uint64_t acpi_rsdp_physical;
 
+    /* Physical addresses of the SMBIOS entry points (32-bit "_SM_" and
+     * 64-bit "_SM3_"); 0 if the bootloader found none. */
+    uint64_t smbios_entry32_physical;
+    uint64_t smbios_entry64_physical;
+
     /* Who started us: for the boot log only, never needed to run. */
     char bootloader_name[32];           /* "Limine"                         */
     char bootloader_version[32];        /* "9.3.4", or "" if not reported    */

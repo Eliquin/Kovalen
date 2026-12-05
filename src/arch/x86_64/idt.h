@@ -65,6 +65,10 @@ void irq_unregister_shared(int irq, shared_irq_handler_t handler, void *context)
  */
 bool in_interrupt(void);
 
+/* Interrupts delivered on each legacy line (IRQ 0-15) since boot, spurious
+ * ones, and which lines have a handler (bit = line). Read-only. */
+void idt_irq_counts(uint64_t counts[16], uint64_t *spurious, uint32_t *handled_mask);
+
 /* "Page fault", "Divide by zero", ... for a CPU exception number. */
 const char *exception_name(uint64_t vector);
 

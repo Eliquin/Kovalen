@@ -138,6 +138,28 @@ void idt_init(void)
     idt_load();
 }
 
+/* How many interrupts each legacy line delivered, and how many spurious
+ * ones the PIC reported (the System Monitor's interrupt view). */
+static uint64_t irq_counts[16];
+static uint64_t spurious_irqs;
+
+void idt_irq_counts(uint64_t counts[16], uint64_t *spurious, uint32_t *handled_mask)
+{
+    uint32_t mask = 0;
+    uint64_t flags = spin_lock_irqsave(&handlers_lock);
+    for (int i = 0; i < 16; i++) {
+        counts[i] = __atomic_load_n(&irq_counts[i], __ATOMIC_RELAXED);
+        bool handled = irq_handlers[i] != NULL;
+        for (int k = 0; k < SHARED_PER_LINE; k++)
+            handled |= shared_handlers[i][k].handler != NULL;
+        if (handled)
+            mask |= 1u << i;
+    }
+    spin_unlock_irqrestore(&handlers_lock, flags);
+    *spurious = __atomic_load_n(&spurious_irqs, __ATOMIC_RELAXED);
+    *handled_mask = mask;
+}
+
 void irq_register(int irq, irq_handler_t handler)
 {
     KASSERT(irq >= 0 && irq < 16);
@@ -412,8 +434,11 @@ void interrupt_handler(struct interrupt_frame *frame)
 
         /* An electrical glitch can make the PIC signal an IRQ that isn't
          * real. pic.c recognises those; they must be ignored. */
-        if (pic_is_spurious(irq))
+        if (pic_is_spurious(irq)) {
+            __atomic_fetch_add(&spurious_irqs, 1, __ATOMIC_RELAXED);
             return;
+        }
+        __atomic_fetch_add(&irq_counts[irq], 1, __ATOMIC_RELAXED);
 
         this_cpu_irq_enter();
         raw_spin_lock(&handlers_lock);      /* interrupts are off here */

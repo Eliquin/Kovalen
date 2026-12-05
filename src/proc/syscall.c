@@ -40,6 +40,7 @@
 #include "proc/pipe.h"              /* SYS_PIPE */
 #include "proc/signal.h"            /* SYS_SIGNAL */
 #include "proc/syscall_memory.h"    /* SYS_MEMORY */
+#include "proc/syscall_hwinfo.h"    /* SYS_HWINFO */
 #include "proc/clipboard.h"
 #include "net/net.h"                 /* SYS_NET [net] */
 #include "net/inet.h"                /* SYS_SOCKET */
@@ -771,6 +772,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_SIGNAL]          = sys_signal,          /* proc/signal.c */
     [SYS_CLOCK]           = sys_clock,           /* sched/clock.c */
     [SYS_MEMORY]          = sys_memory,          /* proc/syscall_memory.c */
+    [SYS_HWINFO]          = sys_hwinfo,          /* proc/syscall_hwinfo.c */
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

@@ -1,0 +1,77 @@
+/*
+ * sysmon_app_test.c - runs the System Monitor's own tests and its report.
+ *
+ * The System Monitor (user/programs/sysmon/) keeps its arithmetic in
+ * model.c, apart from its window: `sysmon --selftest` checks range
+ * classification, statistics, ring buffers, value and report formatting,
+ * malformed kernel answers and the snapshot hand-over between its two
+ * threads; the exit code is the number of failed checks. `sysmon --report
+ * PATH` takes two real samples through SYS_HWINFO and writes the whole
+ * report, which is then read back here: it must name the kernel, the
+ * verdict, the processor and the honest "needs ACPI" for the fans.
+ */
+#include <stdint.h>
+#include "proc/process.h"
+#include "proc/programs.h"
+#include "fs/vfs.h"
+#include "lib/string.h"
+#include "mm/kheap.h"
+#include "test/ktest.h"
+
+static int run(const char *program, const char *const *argv, size_t argc)
+{
+    struct process *p;
+    int err = process_spawn(program, argv, argc, NULL, &p);
+    if (err < 0)
+        return err;
+    int code;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    return code;
+}
+
+#define RUN(...) ({                                                          \
+    const char *run_argv_[] = { __VA_ARGS__ };                               \
+    run(run_argv_[0], run_argv_, sizeof run_argv_ / sizeof run_argv_[0]);    \
+})
+
+KTEST(the_sysmon_app_passes_its_selftest)
+{
+    const void *image;
+    size_t size;
+    KCHECK(program_find("sysmon", &image, &size));
+    KCHECK_EQ(RUN("sysmon", "--selftest"), 0);
+}
+
+KTEST(the_sysmon_app_refuses_unknown_arguments)
+{
+    KCHECK_EQ(RUN("sysmon", "--no-such-option"), 2);
+    KCHECK_EQ(RUN("sysmon", "--report", "/tmp/a", "extra"), 2);
+}
+
+KTEST(the_sysmon_app_writes_a_report)
+{
+    static const char path[] = "/tmp/sysmon-test-report.txt";
+    KCHECK_EQ(RUN("sysmon", "--report", path), 0);
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open(path, FILE_READ, &f), 0);
+    size_t cap = 256 * 1024;
+    char *text = kmalloc(cap);
+    KCHECK(text != NULL);
+    if (text == NULL) {
+        vfs_close(f);
+        return;
+    }
+    long n = vfs_read(f, text, cap - 1);
+    vfs_close(f);
+    KCHECK(n > 1000);
+    text[n > 0 ? n : 0] = '\0';
+    KCHECK(strstr(text, "Kovalen System Monitor report") != NULL);
+    KCHECK(strstr(text, "Kernel:       Helium-") != NULL);
+    KCHECK(strstr(text, "Verdict") != NULL);
+    KCHECK(strstr(text, "Processor") != NULL);
+    KCHECK(strstr(text, "needs ACPI (planned for v0.4)") != NULL);
+    KCHECK(strstr(text, "Devices") != NULL);
+    kfree(text);
+    vfs_unlink(path);
+}

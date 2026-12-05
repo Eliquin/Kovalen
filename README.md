@@ -129,7 +129,15 @@ understand all of it.
   spent on: programs, shared, kernel heap, file cache, free), every disk
   (read and write speed, each volume's free space), the network adapter
   (receive and send, address, link, packets) and the sound card; a
-  Settings page with the update speed and its own measuring cost), **Terminal** (the shell in a window - as many as
+  Settings page with the update speed and its own measuring cost), **System
+  Monitor** (every sensor the machine has, like HWiNFO: processor
+  temperatures, clocks, voltage, power and throttling, memory, disk health
+  (NVMe SMART), traffic and errors, interrupts - each with its current,
+  lowest, highest and average value, the range it should stay in and where
+  that range comes from, coloured green, amber or red, with a sparkline and
+  a 10-minute graph; a Summary with a verdict, a searchable inventory,
+  diagnostics, an event log, and a text report to save or copy; only
+  reads the hardware, never writes it), **Terminal** (the shell in a window - as many as
   you like, each with its own working directory, history, `su` and
   background jobs; programs started there print into it and read what is
   typed there; tabs, find in the scrollback, four colour schemes, a
@@ -626,6 +634,8 @@ Read the files in the order the computer runs them:
 | 166 | `src/abi/signal.h`, `src/proc/signal.h`, `signal.c`, `user/lib/signal.c`, `user/programs/signaltest.c` | **Signals:** running a program's function in the middle of its own code - the saved registers and FPU state on its stack, the return through the kernel that puts them back, making an interrupted system call again; a polite stop that becomes a kill |
 | 167 | `user/lib/stdio.c` (THREADS) | **A lock a signal handler can't deadlock on:** a futex lock owned by a thread, recursive through a counter raised before taking it; what "async-signal-safe" means |
 | 168 | `src/abi/memory.h`, `src/mm/fault.c`, `src/mm/user_memory.c`, `src/mm/page_cache.c`, `src/proc/process_memory.c`, `src/sync/futex.c` (keys), `src/proc/memory_test.c` | **Memory on demand:** a mapping that only reserves, a page given at the first touch; promising RAM when mapping so a program is told "no" while it still can be; a fault the kernel takes under a spinlock refused, not slept in; one page cache per file shared by every mapping and by `read`; copy-on-write; writing back through the file system's own write path; futexes keyed by the shared object, not the address |
+| 169 | `src/abi/hwinfo.h`, `src/proc/syscall_hwinfo.c`, `src/drivers/sensors/` (`msr_safe.asm`, `cpu_sensors.c`, `smbios.c`) | **Reading hardware without trusting it:** an `rdmsr` that turns a #GP into an error through the exception table; deciding from CPUID and the model which registers exist; per-CPU registers read by each CPU in its own tick; a versioned answer an older program can still read; SMBIOS parsed with every length checked (and fuzzed); serials for root only |
+| 170 | `user/programs/sysmon/` (`model.c`, `sample.c`, `diagnose.c`, `view_sensors.c`, `selftest.c`) | **The System Monitor:** raw registers into degrees, volts, MHz and watts (TjMax minus the readout, APERF/MPERF, RAPL with its 32-bit wrap); ranges with a source and an amber band; statistics and 10-minute rings; a sampler thread handing finished snapshots to the window through three buffers; testing that hand-over for torn reads |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -730,7 +740,8 @@ at the console, `desktop` starts it again.
 
 **Settings.** Programs remember things: the desktop its wallpaper,
 Notepad its recent files (File menu) and window size, Files the folder
-and sort order you left, Task Manager its page, columns, sorting and update speed. Each program
+and sort order you left, Task Manager its page, columns, sorting and update speed,
+the System Monitor its page, refresh rate and amber margin. Each program
 has a text file of settings; at the console:
 
 ```

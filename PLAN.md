@@ -137,7 +137,7 @@ programs whose job is to crash.
 |---|---|
 | 1 (inside the kernel, but logically services) | drivers (including the Intel Wi-Fi driver `src/drivers/net/iwl` and the 802.11/WPA2 station `src/net/wifi`); the shell (`src/shell`), the session manager and login check (`src/session`) - see debt K12 |
 | 2 System services | `desktop`, `login`, `securityd` (the protected security service, S4) |
-| 3 System apps | `files`, `settings`, `terminal`, `disks`, `taskmgr`; command-line tools `config`, `ifconfig`, `ping`, `volume`, `notify`, `nslookup`, `fetch`, `nc`, `netstat`, `httpd`, `wifi`, `security`, `firewall` |
+| 3 System apps | `files`, `settings`, `terminal`, `disks`, `taskmgr`, `sysmon` (System Monitor); command-line tools `config`, `ifconfig`, `ping`, `volume`, `notify`, `nslookup`, `fetch`, `nc`, `netstat`, `httpd`, `wifi`, `security`, `firewall` |
 | 4 User apps | `paint`, `imgview` (Photos), `calendar`, `notepad`, `calc`, `play`, `beep`, `music` |
 | Developer and test tools | `syscalltest`, `fuzz`, `sectest`, `signaltest`, `pipetest`, `crashme`, `spin`, `memtest`, `filetest`, `fputest`, `gfxtest`, `cliptest`, `inputtest`, `ipctest`, `ipcchild`, `maptest`, `nettest`, `permtest`, `settingstest`, `termtest`, `wmtest`, `sockettest`, `traydemo`, `audiotest`, `gfxdemo`, `hello`, `greet`, `args` |
 
@@ -176,7 +176,7 @@ never reused, even if its call is removed.
 | 78 | `SYS_MEMORY` - map (anonymous or a file, private or shared, hint or fixed), partial unmap, protection changes, sync and advice: what mmap, munmap, mprotect, msync and madvise are built on (operations in `src/abi/memory.h`; v0.3 Foundation, K5) | in use |
 | 79 | held for the second foundation wave's frame pacing and window list, if it needs a call of its own | reserved |
 | 80 | held for the second foundation wave's sound mixer, if it needs a call of its own | reserved |
-| 81 | `SYS_HWINFO` - read-only hardware inventory and sensors for the System Monitor: processor temperatures, clocks, voltage, power, throttling; SMBIOS; PCI and USB devices; disk health (owner's request, December 2026) | reserved |
+| 81 | `SYS_HWINFO` - read-only hardware inventory and sensors for the System Monitor: processor temperatures, clocks, voltage, power, throttling; SMBIOS; PCI and USB devices; disk health (owner's request, December 2026). Versioned answers (header with size and version), only reads; serials, UUIDs and the kernel log for root only (`src/abi/hwinfo.h`, `src/proc/syscall_hwinfo.c`) | in use |
 | 82+ | free - reserve here first | |
 
 v0.2 also reserves: `SYS_NET` operations 48-63 for the firewall (S6).
@@ -434,6 +434,11 @@ confirming.
 | K101 | The stride shares 1:4:16:32 are exact among threads on one CPU; across CPUs the balancer evens weighted load, so shares are approximate (KTEST tolerance: high/normal 1.4-2.8, normal/low 2.5-6.5, low/idle 2-8). No CPU affinity yet | K4 (v0.3) | acceptable |
 | K102 | Precise wake-ups use the local APIC timer in TSC-deadline mode where CPUID shows it (invariant TSC or a hypervisor), else one-shot; each mode is tested at start (it must fire within 50 ms) and a mode that loses events falls back to one-shot, then to the 1 ms tick (boot options `timer=nodeadline`, `timer=periodic`). QEMU (TCG) shows one-shot only. Legion check pending: expect "Wake-ups at their deadline on processor N (TSC deadline events)" for N = 0..11 and no "did not fire" warning | K80 work | Legion confirmation pending |
 | K103 | Every CPU keeps its 1 ms tick, idle ones too (preemption, CPU time sums, balancing and a safety net for lost events): no tickless idle, so an idle laptop wakes 12 000 times a second | K80 work | with power management |
+| K105 | Fans, the battery (charge, wear, rate) and the AC adapter are read through ACPI methods (`_BST`, `_BIF`/`_BIX`, `_PSR`, the EC's fan fields), and there is no AML interpreter: the System Monitor shows them as "needs ACPI (planned for v0.4)" and its Diagnostics as "cannot be checked yet". The embedded controller is never touched (no guessed EC offsets) | System Monitor | v0.4 (AML) |
+| K106 | The chipset (PCH) temperature is not read: on Comet Lake-H its thermal sensor sits behind a PCI function / MMIO BAR whose layout is chipset-specific and normally reached through ACPI; nothing is guessed | System Monitor | with K105 |
+| K107 | AMD processors get no sensors yet (SMN/`Tctl` through the data fabric, AMD RAPL MSRs `0xC001029x`): SYS_HWINFO's plan reads Intel registers only and says "not supported on this processor yet (Intel only)" | System Monitor | when an AMD machine is tested |
+| K108 | Per-core rows are per logical processor: the two hyper-threads of a core repeat the same core temperature and C-state counters (the core MSRs are shared), and hybrid (P/E core) parts are not told apart. Needs the CPUID 0x1F/0x0B topology walk in the kernel | System Monitor | v0.3 |
+| K109 | `SYS_NET` (net info) gives MAC addresses to every user; the System Monitor masks them itself for non-root, but the kernel should (as SYS_HWINFO does for serials). Also there is no light theme in the look library, so the System Monitor is dark only | System Monitor | v0.3 |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than

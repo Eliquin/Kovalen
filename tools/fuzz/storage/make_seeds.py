@@ -5,7 +5,7 @@ time (nothing binary is kept in git).
 
     make_seeds.py OUTPUT_DIR
 
-writes OUTPUT_DIR/{fat,exfat,ntfs,ptable,hid,usb,elf,acpi,line_edit}/seed-*.
+writes OUTPUT_DIR/{fat,exfat,ntfs,ptable,hid,usb,elf,acpi,line_edit,smbios}/seed-*.
 
 A fuzzer starts from these and mutates them, so each seed should be a
 small but complete example of what the parser reads: FAT32 and exFAT
@@ -735,6 +735,82 @@ def line_edit_seeds(out):
     write(out, "seed-long-word", bytes([255]) + b"x " + b"a" * 400 + b"\t\t\n")
 
 
+# ---------------------------------------------------------------- SMBIOS --
+# Input: u8 mode (even: an entry point, odd: a structure table), u16
+# max_structures, then the bytes.
+
+def smbios_structure(kind, fields, strings):
+    body = bytes([kind, 4 + len(fields), 0, 0]) + bytes(fields)
+    text = b"".join(s.encode() + b"\0" for s in strings)
+    return body + (text if text else b"\0") + b"\0"
+
+
+def smbios_fields(length, values):
+    fields = bytearray(length - 4)
+    for offset, value in values.items():
+        if isinstance(value, bytes):
+            fields[offset - 4:offset - 4 + len(value)] = value
+        else:
+            fields[offset - 4] = value
+    return fields
+
+
+def smbios_laptop():
+    t = smbios_structure(0, smbios_fields(0x1A, {4: 1, 5: 2, 8: 3, 9: 0xFF,
+                                                 0x14: 1, 0x15: 47, 0x16: 1, 0x17: 40,
+                                                 0x18: struct.pack("<H", 32)}),
+                         ["LENOVO", "FSCN30WW", "03/15/2021"])
+    t += smbios_structure(1, smbios_fields(0x1B, {4: 1, 5: 2, 6: 3, 7: 4,
+                                                  8: bytes(range(16)), 0x19: 5, 0x1A: 6}),
+                          ["LENOVO", "82JW", "Legion 5 15IMH6", "SERIAL", "SKU", "Legion"])
+    t += smbios_structure(2, smbios_fields(8, {4: 1, 5: 2, 6: 3, 7: 4}),
+                          ["LENOVO", "LNVNB161216", "SDK0R32862 WIN", "BOARD"])
+    t += smbios_structure(3, smbios_fields(9, {4: 1, 5: 0x0A, 7: 2}), ["LENOVO", "CHASSIS"])
+    t += smbios_structure(4, smbios_fields(0x28, {4: 1, 7: 2, 0x10: 3,
+                                                  0x12: struct.pack("<HHH", 100, 5040, 2600),
+                                                  0x23: 6, 0x24: 6, 0x25: 12}),
+                          ["U3E1", "Intel(R) Corporation", "Intel(R) Core(TM) i7-10750H"])
+    for slot, size in ((0, 16384), (1, 0x7FFF)):
+        t += smbios_structure(17, smbios_fields(0x28, {
+            8: struct.pack("<HHH", 64, 64, size), 0x0E: 0x0D, 0x10: 1, 0x11: 2, 0x12: 0x1A,
+            0x15: struct.pack("<H", 3200), 0x17: 3, 0x18: 4, 0x1A: 5,
+            0x1C: struct.pack("<I", 32768), 0x20: struct.pack("<HHHH", 2933, 1200, 1200, 1200)}),
+            ["DIMM %d" % slot, "BANK 0", "Samsung", "SER", "M471A2K43DB1-CWE"])
+    t += smbios_structure(22, smbios_fields(0x1A, {4: 1, 5: 2, 8: 3, 9: 2, 0x0A: struct.pack("<HH", 8000, 15360),
+                                                   0x14: 4, 0x15: 10}),
+                          ["Front", "SMP", "L20M4PC1", "LiP"])
+    t += smbios_structure(127, b"", [])
+    return t
+
+
+def smbios_entry64(length, address):
+    e = bytearray(24)
+    e[0:5] = b"_SM3_"
+    e[6], e[7], e[8], e[10] = 24, 3, 2, 1
+    struct.pack_into("<IQ", e, 12, length, address)
+    e[5] = (-sum(e)) & 0xFF
+    return bytes(e)
+
+
+def smbios_entry32(length, address, count):
+    e = bytearray(31)
+    e[0:4] = b"_SM_"
+    e[5], e[6], e[7] = 31, 2, 8
+    e[16:21] = b"_DMI_"
+    struct.pack_into("<HIH", e, 22, length, address, count)
+    e[21] = (-sum(e[16:31])) & 0xFF
+    e[4] = (-sum(e)) & 0xFF
+    return bytes(e)
+
+
+def smbios_seeds(out):
+    table = smbios_laptop()
+    write(out, "seed-laptop", bytes([1, 0, 0]) + table)
+    write(out, "seed-limited", bytes([1, 3, 0]) + table)
+    write(out, "seed-entry64", bytes([0, 0, 0]) + smbios_entry64(len(table), 0x7A000000))
+    write(out, "seed-entry32", bytes([2, 0, 0]) + smbios_entry32(len(table), 0xF0000, 10))
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: make_seeds.py OUTPUT_DIR", file=sys.stderr)
@@ -749,6 +825,7 @@ def main():
     elf_seeds(os.path.join(out, "elf"))
     acpi_seeds(os.path.join(out, "acpi"))
     line_edit_seeds(os.path.join(out, "line_edit"))
+    smbios_seeds(os.path.join(out, "smbios"))
     return 0
 
 
