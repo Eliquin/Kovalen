@@ -352,7 +352,11 @@ static void check_system(const struct diag_input *in, struct snapshot *s)
             in->grow_minutes);
     }
     /* Interrupts. */
-    if (in->irq_storm_line != 0xFF)
+    if (in->irq_storm_name[0] != '\0')
+        add(s, SEV_PROBLEM, "Interrupts", "Interrupt storm",
+            "'%s' fires %lu times a second: a device keeps interrupting without being "
+            "served.", in->irq_storm_name, in->irq_storm_rate);
+    else if (in->irq_storm_line != 0xFF)
         add(s, SEV_PROBLEM, "Interrupts", "Interrupt storm",
             "IRQ %lu fires %lu times a second: a device keeps interrupting without being "
             "served.", in->irq_storm_line, in->irq_storm_rate);
@@ -422,6 +426,68 @@ static void check_system(const struct diag_input *in, struct snapshot *s)
     }
 }
 
+/* The newest watchdog event of `kind` in the snapshot, or NULL. */
+static const struct wd_event *last_wd(const struct snapshot *s, uint32_t kind)
+{
+    for (uint32_t i = s->wd_count; i-- > 0;)
+        if (s->wd_events[i].kind == kind)
+            return &s->wd_events[i];
+    return NULL;
+}
+
+/* One finding per kind of thing the kernel watchdog noticed since the
+ * start (src/drivers/sensors/watchdog.c), or one "nothing noticed". */
+static void check_watchdog(struct snapshot *s)
+{
+    if (!s->wd_valid) {
+        add(s, SEV_UNCHECKED, "Kernel", "Kernel watchdog", "This kernel does not answer "
+            "HWINFO_WATCHDOG: lockups, hung threads and machine checks are not watched.");
+        return;
+    }
+    static const struct {
+        uint32_t kind;
+        uint8_t  severity;
+        const char *area, *title, *meaning;
+    } kinds[] = {
+        { HWINFO_WD_LOCKUP, SEV_PROBLEM, "Kernel", "Soft lockups",
+          "a processor kept one thread without switching while others waited" },
+        { HWINFO_WD_HUNG, SEV_PROBLEM, "Kernel", "Hung threads",
+          "a thread waited uninterruptibly for something that did not come" },
+        { HWINFO_WD_MCE, SEV_ATTENTION, "Processor", "Machine-check errors",
+          "the processor reported errors it found (corrected ones are harmless once)" },
+        { HWINFO_WD_STORM, SEV_ATTENTION, "Interrupts", "Interrupt storms seen",
+          "a device interrupted far more often than any should" },
+        { HWINFO_WD_NVME, SEV_ATTENTION, "Storage", "NVMe warning changed",
+          "an SSD changed its critical warning" },
+        { HWINFO_WD_THROTTLE, SEV_INFO, "Processor", "Throttling changes",
+          "the thermal or power-limit throttle came on or went off" },
+    };
+    bool any = false;
+    for (size_t k = 0; k < sizeof kinds / sizeof kinds[0]; k++) {
+        uint64_t n = s->wd_counts[kinds[k].kind];
+        if (n == 0)
+            continue;
+        any = true;
+        const struct wd_event *e = last_wd(s, kinds[k].kind);
+        uint8_t sev = kinds[k].severity;
+        if (kinds[k].kind == HWINFO_WD_MCE && s->wd_mca_corrected == n)
+            sev = n >= 10 ? SEV_ATTENTION : SEV_INFO;   /* only corrected ones */
+        add(s, (enum severity)sev, kinds[k].area, kinds[k].title,
+            "%lu since the start: %s. The last: %s", (unsigned long)n, kinds[k].meaning,
+            e != NULL ? e->text : "(no longer in the watchdog's list)");
+    }
+    if (!any) {
+        char throttle[40] = "throttling";
+        if (!(s->wd_active & HWINFO_WD_ACTIVE(HWINFO_WD_THROTTLE)))
+            strlcpy(throttle, "throttling (not readable here)", sizeof throttle);
+        add(s, SEV_OK, "Kernel", "Kernel watchdog: nothing noticed",
+            "%lu looks at %s, machine checks (%u banks), soft lockups (%u s), hung threads "
+            "(%u s), interrupt storms (over %u a second) and NVMe warnings.",
+            (unsigned long)s->wd_rounds, throttle, s->wd_mca_banks, s->wd_lockup_s,
+            s->wd_hung_s, s->wd_storm_per_s);
+    }
+}
+
 void diagnose(const struct diag_input *in, struct snapshot *s)
 {
     s->finding_count = 0;
@@ -430,6 +496,7 @@ void diagnose(const struct diag_input *in, struct snapshot *s)
     check_clocks_and_power(in, s);
     check_nvme(in, s);
     check_system(in, s);
+    check_watchdog(s);
     /* What Kovalen cannot see yet. */
     add(s, SEV_UNCHECKED, "Cooling", "Fans", "Fan speeds are read through ACPI, which needs "
         "an AML interpreter (planned for v0.4).");

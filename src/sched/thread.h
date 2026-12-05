@@ -333,6 +333,23 @@ struct thread_info {
 /* Copy information about up to `max` threads; returns how many. */
 size_t thread_snapshot(struct thread_info *out, size_t max);
 
+/* The threads that wait right now, for the kernel watchdog
+ * (drivers/sensors/watchdog.c): which wait, of which kind. Cheap enough
+ * for once a second - no stack scan. */
+struct thread_wait_info {
+    uint64_t  id;
+    char      name[THREAD_NAME_MAX];
+    char      wait[32];                 /* the wait queue's name, or ""   */
+    uintptr_t queue;                    /* which wait queue (0: none)     */
+    uint64_t  cpu_ns;                   /* CPU time charged so far        */
+    uint8_t   interruptible;            /* 0: nothing ends it but a wake  */
+    bool      has_deadline;             /* it times out by itself         */
+    bool      kernel;                   /* a kernel thread (no program)   */
+};
+
+/* Copy up to `max` BLOCKED threads; returns how many. */
+size_t thread_wait_snapshot(struct thread_wait_info *out, size_t max);
+
 struct sched_stats {
     uint64_t threads;
     uint64_t context_switches;

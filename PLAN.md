@@ -176,7 +176,7 @@ never reused, even if its call is removed.
 | 78 | `SYS_MEMORY` - map (anonymous or a file, private or shared, hint or fixed), partial unmap, protection changes, sync and advice: what mmap, munmap, mprotect, msync and madvise are built on (operations in `src/abi/memory.h`; v0.3 Foundation, K5) | in use |
 | 79 | was held for frame pacing and the window list, not needed (they are window protocol messages, and `display_info.refresh_mhz` in `SYS_DISPLAY_INFO`): released, never used | free |
 | 80 | was held for the second foundation wave's sound mixer, not needed (the mixer is operations 6-14 of `SYS_AUDIO`): released, never used | free |
-| 81 | `SYS_HWINFO` - read-only hardware inventory and sensors for the System Monitor: processor temperatures, clocks, voltage, power, throttling; SMBIOS; PCI and USB devices; disk health (owner's request, December 2026). Versioned answers (header with size and version), only reads; serials, UUIDs and the kernel log for root only (`src/abi/hwinfo.h`, `src/proc/syscall_hwinfo.c`) | in use |
+| 81 | `SYS_HWINFO` - read-only hardware inventory and sensors for the System Monitor: processor temperatures, clocks, voltage, power, throttling; SMBIOS; PCI and USB devices; disk health; every interrupt source (`HWINFO_INTERRUPTS` version 2: name, kind, vector, CPU, count); the kernel watchdog's counts and events (`HWINFO_WATCHDOG`) (owner's request, December 2026). Versioned answers (header with size and version; a program asking with an older, shorter structure gets the older version number), only reads; serials, UUIDs and the kernel log for root only (`src/abi/hwinfo.h`, `src/proc/syscall_hwinfo.c`) | in use |
 | 82+ | free - reserve here first | |
 
 v0.2 also reserves: `SYS_NET` operations 48-63 for the firewall (S6).
@@ -292,7 +292,8 @@ work, the kernel gets:
    system on purpose until its detectors have earned trust - and its
    events go into crash reports and the System Monitor. Read-only
    hardware access only (no MSR or EC writes) until v0.4's ACPI and power
-   management.
+   management. ✅ (`src/drivers/sensors/watchdog.c`, `HWINFO_WATCHDOG`;
+   the System Monitor's Events and Diagnostics; debt K125-K129)
 
 8. **The stick protected from the other system** (S9, then S8; moved
    earlier by the owner because the stick also goes into Windows):
@@ -454,6 +455,11 @@ confirming.
 | K120 | No vertical-blank signal with a firmware framebuffer: frames are paced at the refresh rate but not synchronised to it, so a copy that meets the screen's read-out can still tear (once per frame at most, thanks to the downward sweep; rare for small changes, possible when a maximized window is dragged). The rate is the monitor's preferred EDID timing for the mode's size, trusting that the firmware set that timing; EDID extension blocks (DisplayID, where high-refresh panels put their fast modes) are not read. No page flipping either: the CPU copies each frame into the framebuffer in the present call | K9 | with a GPU driver (K64) |
 | K121 | The Task Manager doesn't use the window list yet: no "Switch to" or polite "End task" through `WM_WINDOW_ACTION` (`wm_list_windows`, `wm_window_control` are ready in the SDK) | K9 | the Task Manager's next change |
 | K122 | The window list has no workspaces (`workspace` is always 0: Kovalen has one) and no icon pixels - only the icon's name in `/res` | K9 | with workspaces / app packages |
+| K125 | The watchdog polls once a second: a throttle shorter than that is seen only through its sticky log bit, and only the first time (the bit is never cleared - that would be an MSR write); machine-check banks are polled without CMCI, so two corrected errors in one bank within a second are one report (with OVER set), and a bank's last 4 reported STATUS values are remembered to report each once (a package bank read by every CPU is reported by the first). Thermal registers are Intel only (K107) | Watchdog | with MSR writes allowed (v0.4) |
+| K126 | Hung threads: an uninterruptible wait without a deadline for 120 s - but kernel threads that sleep until there is work, and waits for a person or another program, wait exactly so; they are left out by their wait queue's NAME (`idle_waits` in watchdog.c). A wait should say itself that it is idle (like Linux's TASK_IDLE: a `wait_queue_wait_idle`); a hang in a loop of timed waits is never seen | Watchdog | with the next wait-queue change |
+| K127 | No hard-lockup detection: a CPU stuck with interrupts off has no tick, so the soft-lockup check (in each CPU's own tick) cannot see it. That needs an NMI watchdog (a performance counter or the HPET programmed to send NMIs), which writes registers - not before v0.4 | Watchdog | v0.4 |
+| K128 | The watchdog only tells: no panic on a lockup (not until the detectors have earned trust), thresholds fixed in one table at build time (no boot option or setting), a ring of the last 64 events, at most 10 logged per kind and minute (the rest counted, with one "not logged" event); a storm is reported, the source never masked | Watchdog | when the Legion's logs show the thresholds are right |
+| K129 | NVMe critical warnings are polled every 60 s through the health read (`nvme_describe`), whose admin command, if it ever times out, retires the disk (nvme.c); no Asynchronous Event Request for SMART changes. HWINFO_INTERRUPTS lists at most 64 sources, and the System Monitor's own storm check uses the watchdog's threshold for message vectors but its older 10,000/s for legacy lines | Watchdog | with NVMe AER / when a machine has more sources |
 | K123 | Window-list change events wait in the desktop's per-program backlog like every message; a watcher that reads nothing for long enough to fill it loses some, with no "you missed events" marker (it should list again after being busy) | K9 | when a program needs it |
 
 **K12: the decision.** The shell and the session manager will move to

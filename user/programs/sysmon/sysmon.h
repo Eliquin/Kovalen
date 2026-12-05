@@ -179,6 +179,11 @@ void perf_limit_names(uint64_t reasons, bool logged, char *out, size_t size);
  * by the caller with terminate().
  */
 bool answer_ok(long rc, void *answer, size_t size, char *why, size_t why_size);
+/* The same for an answer whose layout grew: versions 1 to `newest` are
+ * all understood (abi/hwinfo.h, VERSIONS; fields past header.size are
+ * zero). answer_ok is this with newest = 1. */
+bool answer_ok_version(long rc, void *answer, size_t size, uint32_t newest, char *why,
+                       size_t why_size);
 /* Make sure a fixed-size string field ends inside itself. */
 void terminate(char *field, size_t size);
 #define TERMINATE(f) terminate((f), sizeof (f))
@@ -238,6 +243,26 @@ struct event {
     char     name[64];              /* "Processor: Core 3"                   */
 };
 
+/* An event the kernel watchdog recorded (HWINFO_WATCHDOG). */
+#define WD_EVENTS_MAX 32
+struct wd_event {
+    uint64_t uptime_ms;
+    uint64_t value;
+    uint32_t kind;                  /* HWINFO_WD_*                           */
+    uint32_t cpu;
+    char     text[96];
+};
+
+/* One interrupt source (HWINFO_INTERRUPTS version 2), with its rate. */
+struct irq_source {
+    char     name[32];
+    uint8_t  kind;                  /* HWINFO_IRQ_*                          */
+    uint8_t  vector;
+    uint32_t cpu;
+    uint64_t count;
+    int64_t  rate;                  /* milli per second, -1 unknown          */
+};
+
 enum verdict { VERDICT_HEALTHY, VERDICT_ATTENTION, VERDICT_PROBLEM };
 
 /* Everything the window draws, finished and never changed once
@@ -259,6 +284,19 @@ struct snapshot {
     uint32_t event_count;           /* newest last                          */
     struct event events[EVENTS_MAX];
     uint64_t events_total;
+    /* The kernel watchdog: valid false on a kernel without it. */
+    bool     wd_valid;
+    uint32_t wd_active;             /* HWINFO_WD_ACTIVE bits                 */
+    uint64_t wd_total, wd_rounds;
+    uint64_t wd_counts[HWINFO_WD_KINDS];
+    uint32_t wd_mca_banks;
+    uint64_t wd_mca_corrected;      /* all banks                             */
+    uint32_t wd_lockup_s, wd_hung_s, wd_storm_per_s;
+    uint32_t wd_count;              /* newest last                           */
+    struct wd_event wd_events[WD_EVENTS_MAX];
+    /* Interrupts by source (0 on a kernel with only version 1). */
+    uint32_t irq_source_count, irq_source_total;
+    struct irq_source irq_sources[HWINFO_IRQ_SOURCES_MAX];
     /* Identity, for the Summary. */
     char     cpu_brand[64];
     char     cpu_vendor[16];
@@ -376,6 +414,7 @@ struct diag_input {
     uint64_t grow_minutes;
     uint64_t irq_storm_line;                /* 0xFF none                   */
     uint64_t irq_storm_rate;
+    char     irq_storm_name[32];            /* a message source, "" none   */
 };
 /* Fill snap->findings and snap->verdict. */
 void diagnose(const struct diag_input *in, struct snapshot *snap);
@@ -406,6 +445,8 @@ const char *memory_type_name(uint8_t type);
 const char *usb_speed_name(uint8_t speed);
 const char *iommu_state_name(uint8_t code);
 void nvme_warning_names(uint8_t bits, char *out, size_t size);
+const char *wd_kind_name(uint32_t kind);        /* "Hung thread", ...      */
+const char *irq_kind_name(uint8_t kind);        /* "MSI-X", ...            */
 
 /* ------------------------------------------------------------ selftest.c */
 

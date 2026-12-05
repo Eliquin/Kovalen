@@ -906,13 +906,37 @@ cache figures in the Task Manager.
       Diagnostics (every check, and "cannot be checked yet" for fans,
       battery, AC adapter, chipset), Events; refresh 250 ms - 5 s; Save
       (`~/Documents/sysmon-YYYYMMDD-HHMMSS.txt`), Copy, Reset
-- [x] `sysmon --selftest` (139 checks) and `sysmon --report PATH`, both run
+- [x] `sysmon --selftest` (162 checks) and `sysmon --report PATH`, both run
       by KTESTs; KTESTs for the register plans (Legion, VM, AMD, unknown
       model), the fault path, damaged SMBIOS tables and the masking
 - [ ] On the Legion: temperatures against TjMax 100 °C, PL1 45 W / PL2 from
       the firmware, the NVMe's SMART, the AX201 in Devices
 - [ ] Fans, battery and the AC adapter after the AML interpreter (v0.4,
       K105); chipset temperature (K106); AMD sensors (K107)
+- [x] The kernel watchdog (`src/drivers/sensors/watchdog.c`), read-only
+      and log-only, one table of thresholds, one round a second on its own
+      thread: throttle flag edges (IA32_THERM_STATUS / PACKAGE_THERM_STATUS
+      live bits, log bits never cleared), corrected machine-check errors
+      (MCA bank STATUS polled, VAL without UC, each reported once, counted
+      per bank; no CMCI), soft lockups (sampled by each CPU's own tick: no
+      switch for 20 s while one was due), hung threads (uninterruptible,
+      no deadline, 120 s; idle waits left out by name), interrupt storms
+      (over 100,000/s from `irq_stats_snapshot()`), NVMe critical-warning
+      changes (every 60 s). Each finding: one "Watchdog:" log line, a
+      count, an entry in a 64-event ring printed in crash reports and
+      answered by `HWINFO_WATCHDOG`. Never panics. KTESTs: a storm of
+      self-IPIs on a pool vector, a hung kernel thread, a soft lockup, the
+      ring wrapping, the answers. Debt K125-K129
+- [x] `HWINFO_INTERRUPTS` version 2: every source (legacy lines and the
+      MSI / MSI-X vectors of the NVMe SSD, xHCI, HD Audio, ...) with name,
+      kind, vector, CPU and count; programs asking with the version-1
+      size still get version 1
+- [x] The app: the watchdog's events among the Events (by time), a
+      Diagnostics finding per kind (or "nothing noticed"), rates per
+      message source in Sensors, "Kernel watchdog" and "Interrupts by
+      source" in the report; self-test checks for both
+- [ ] On the Legion: the "Watchdog:" lines of a normal day (throttling
+      under load, no lockups or hung threads), the MSI sources' rates
 
 **Frame pacing and the window list (K9)**
 - [x] The desktop composes on a steady clock at the screen's refresh rate

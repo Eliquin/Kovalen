@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include "abi/hwinfo.h"
 
 int64_t sys_hwinfo(uint64_t op, uint64_t out, uint64_t size, uint64_t index, uint64_t a5);
@@ -17,5 +18,10 @@ int64_t sys_hwinfo(uint64_t op, uint64_t out, uint64_t size, uint64_t index, uin
  * such NVMe disk). For the kernel tests and the system call.
  */
 int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer);
+
+/* The layout version to report when `written` bytes of answer `op` go
+ * out (abi/hwinfo.h, VERSIONS): an old program's shorter structure gets
+ * the old version. */
+uint32_t hwinfo_answer_version(uint64_t op, size_t written);
 
 #endif

@@ -16,6 +16,10 @@
  *               counts past their arrays
  *   report      a snapshot made by hand turned into text
  *   diagnose    a red sensor makes the verdict "Problem"
+ *   watchdog    layout versions 1 and 2 of the interrupts answer; the
+ *               kernel watchdog's findings (quiet, a corrected machine
+ *               check, a hung thread) and its report section; the
+ *               interrupts by source
  *   snapshots   a writer thread publishing while this thread reads:
  *               every snapshot read must be whole (never half old, half
  *               new) and the sequence must only go up
@@ -403,6 +407,114 @@ static void test_report(void)
     CHECK(lc.warnings == 0 && lc.errors == 0, "no log");
 }
 
+/* -------------------------------------- the watchdog and the sources -- */
+
+static bool has_finding(const struct snapshot *s, uint8_t severity, const char *title,
+                        const char *detail_part)
+{
+    for (uint32_t i = 0; i < s->finding_count; i++)
+        if (s->findings[i].severity == severity && strcmp(s->findings[i].title, title) == 0 &&
+            (detail_part == NULL || strstr(s->findings[i].detail, detail_part) != NULL))
+            return true;
+    return false;
+}
+
+static void test_watchdog(void)
+{
+    /* The layout versions: interrupts may be 1 or 2, nothing else. */
+    static struct hwinfo_interrupts irq;
+    char why[96];
+    memset(&irq, 0, sizeof irq);
+    irq.h.size = sizeof irq;
+    irq.h.version = 2;
+    CHECK(answer_ok_version((long)sizeof irq, &irq, sizeof irq, 2, why, sizeof why),
+          "interrupts version 2: %s", why);
+    CHECK(!answer_ok((long)sizeof irq, &irq, sizeof irq, why, sizeof why) &&
+          strstr(why, "2") != NULL, "version 2 where only 1 is known: %s", why);
+    irq.h.version = 3;
+    CHECK(!answer_ok_version((long)sizeof irq, &irq, sizeof irq, 2, why, sizeof why),
+          "version 3 refused");
+    irq.h.version = 0;
+    CHECK(!answer_ok_version((long)sizeof irq, &irq, sizeof irq, 2, why, sizeof why),
+          "version 0 refused");
+    /* An older kernel: version 1, only the first part; the sources read 0. */
+    memset(&irq, 0xAB, sizeof irq);
+    irq.h.size = HWINFO_INTERRUPTS_V1_SIZE;
+    irq.h.version = 1;
+    CHECK(answer_ok_version(HWINFO_INTERRUPTS_V1_SIZE, &irq, sizeof irq, 2, why, sizeof why) &&
+          irq.source_count == 0 && irq.source_total == 0, "a version 1 answer: %s", why);
+
+    /* Nothing noticed: one OK finding, still healthy. */
+    make_snapshot(&hand);
+    struct diag_input in = { .snap = &hand, .irq_storm_line = 0xFF };
+    diagnose(&in, &hand);
+    CHECK(has_finding(&hand, SEV_UNCHECKED, "Kernel watchdog", NULL),
+          "no watchdog answer: cannot check");
+    hand.wd_valid = true;
+    hand.wd_rounds = 600;
+    hand.wd_mca_banks = 10;
+    hand.wd_lockup_s = 20;
+    hand.wd_hung_s = 120;
+    hand.wd_storm_per_s = 100000;
+    hand.wd_active = HWINFO_WD_ACTIVE(HWINFO_WD_LOCKUP) | HWINFO_WD_ACTIVE(HWINFO_WD_HUNG);
+    diagnose(&in, &hand);
+    CHECK(has_finding(&hand, SEV_OK, "Kernel watchdog: nothing noticed", "10 banks"),
+          "nothing noticed");
+    CHECK(has_finding(&hand, SEV_OK, "Kernel watchdog: nothing noticed", "not readable here"),
+          "throttling not readable said");
+    CHECK(hand.verdict == VERDICT_HEALTHY, "healthy with a quiet watchdog");
+
+    /* One corrected machine check: worth knowing, not a problem. */
+    hand.wd_counts[HWINFO_WD_MCE] = 1;
+    hand.wd_mca_corrected = 1;
+    hand.wd_total = 1;
+    hand.wd_count = 1;
+    hand.wd_events[0] = (struct wd_event){ .uptime_ms = 30000, .kind = HWINFO_WD_MCE,
+                                           .text = "corrected machine-check error: bank 3" };
+    diagnose(&in, &hand);
+    CHECK(has_finding(&hand, SEV_INFO, "Machine-check errors", "bank 3"), "corrected MCE");
+    CHECK(hand.verdict == VERDICT_HEALTHY, "a corrected error alone stays healthy");
+
+    /* A hung thread: a problem, with the thread and its wait. */
+    hand.wd_counts[HWINFO_WD_HUNG] = 1;
+    hand.wd_total = 2;
+    hand.wd_count = 2;
+    hand.wd_events[1] = (struct wd_event){ .uptime_ms = 61000, .kind = HWINFO_WD_HUNG,
+        .text = "hung thread: 'nvme0' (id 41, kernel) waits for 'nvme queue' for 120s" };
+    diagnose(&in, &hand);
+    CHECK(has_finding(&hand, SEV_PROBLEM, "Hung threads", "'nvme queue'"), "hung finding");
+    CHECK(hand.verdict == VERDICT_PROBLEM, "a hung thread is a problem");
+
+    /* The report: the watchdog section and the sources. */
+    hand.irq_source_count = 2;
+    hand.irq_source_total = 3;
+    hand.irq_sources[0] = (struct irq_source){ .name = "IRQ 1", .kind = HWINFO_IRQ_LEGACY,
+                                               .vector = 33, .cpu = 0, .count = 812, .rate = -1 };
+    hand.irq_sources[1] = (struct irq_source){ .name = "nvme0 queue 1 (01:00.0)",
+                                               .kind = HWINFO_IRQ_MSIX, .vector = 66, .cpu = 3,
+                                               .count = 123456, .rate = 2500000 };
+    static char text[64 * 1024];
+    size_t n = report_build(&hand, NULL, "test", text, sizeof text);
+    CHECK(n > 200, "report length %zu", n);
+    CHECK(strstr(text, "Kernel watchdog") != NULL && strstr(text, "Looked 600 times") != NULL,
+          "watchdog heading");
+    CHECK(strstr(text, "hung threads 1") != NULL, "watchdog counts");
+    const char *ev = strstr(text, "Hung thread ");
+    CHECK(ev != NULL && strstr(ev, "hung thread: 'nvme0'") != NULL, "watchdog event row");
+    CHECK(strstr(text, "Interrupts by source") != NULL, "sources heading");
+    const char *row = strstr(text, "nvme0 queue 1 (01:00.0)");
+    CHECK(row != NULL && strstr(row, "MSI-X") != NULL && strstr(row, "2500") != NULL,
+          "an MSI-X row with its rate");
+    CHECK(strstr(text, "(1 more not listed)") != NULL, "truncation said");
+    hand.wd_valid = false;
+    hand.irq_source_count = 0;
+    report_build(&hand, NULL, "test", text, sizeof text);
+    CHECK(strstr(text, "does not answer HWINFO_WATCHDOG") != NULL, "an older kernel said");
+    CHECK(strstr(text, "lists only the legacy lines") != NULL, "no sources said");
+    CHECK(strcmp(wd_kind_name(HWINFO_WD_STORM), "Interrupt storm") == 0 &&
+          strcmp(irq_kind_name(HWINFO_IRQ_MSI), "MSI") == 0, "kind names");
+}
+
 /* ---------------------------------------- the snapshot swap, threaded -- */
 
 #define SWAP_ROUNDS 400
@@ -487,7 +599,8 @@ int selftest_run(void)
     static const struct { const char *name; void (*run)(void); } tests[] = {
         { "ranges", test_ranges }, { "statistics", test_stats }, { "rings", test_rings },
         { "formatting", test_formatting }, { "registers", test_registers },
-        { "answers", test_answers }, { "report", test_report }, { "snapshots", test_snapshots },
+        { "answers", test_answers }, { "report", test_report }, { "watchdog", test_watchdog },
+        { "snapshots", test_snapshots },
     };
     printf("sysmon self-test\n");
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {

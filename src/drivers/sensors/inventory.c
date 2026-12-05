@@ -20,6 +20,8 @@
 #include "arch/x86_64/percpu.h"
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/tsc.h"
+#include "arch/x86_64/irq_vector.h"
+#include "sync/mutex.h"
 #include "boot/boot_info.h"
 #include "boot/build_info.h"
 #include "mm/mem_stats.h"
@@ -170,6 +172,29 @@ void inventory_interrupts(struct hwinfo_interrupts *out)
         n++;
     }
     out->cpu_count = n;
+
+    /* Version 2: every source, message vectors included (an NVMe SSD, the
+     * USB controller and the sound card interrupt by message now, so the
+     * legacy lines above miss them). */
+    static struct irq_stat stats[HWINFO_IRQ_SOURCES_MAX];     /* under stats_lock */
+    static struct mutex stats_lock = MUTEX_INIT(stats_lock, "hwinfo interrupts");
+    mutex_lock(&stats_lock);
+    size_t total = irq_stats_snapshot(stats, HWINFO_IRQ_SOURCES_MAX);
+    size_t count = total < HWINFO_IRQ_SOURCES_MAX ? total : HWINFO_IRQ_SOURCES_MAX;
+    for (size_t i = 0; i < count; i++) {
+        struct hwinfo_irq_source *s = &out->sources[i];
+        strlcpy(s->name, stats[i].name, sizeof s->name);
+        s->kind = (uint8_t)stats[i].kind;
+        s->vector = stats[i].vector;
+        s->line = stats[i].line;
+        s->cpu = stats[i].cpu;
+        s->count = stats[i].count;
+    }
+    mutex_unlock(&stats_lock);
+    out->source_count = (uint32_t)count;
+    out->source_total = (uint32_t)total;
+    if (total > count)
+        out->h.flags |= HWINFO_FLAG_TRUNCATED;
 }
 
 /* --------------------------------------------------------------- system -- */

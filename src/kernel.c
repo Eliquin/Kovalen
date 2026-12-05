@@ -54,6 +54,7 @@
 #include "drivers/timer.h"
 #include "drivers/usb/xhci.h"
 #include "drivers/nvme.h"
+#include "drivers/sensors/watchdog.h"
 #include "drivers/net/netdev.h"      /* [net] */
 #include "net/net.h"                  /* [net] */
 #include "drivers/audio/audio.h"
@@ -634,6 +635,10 @@ __attribute__((noreturn)) static void kmain_phase2(void)
      * nobody claimed lose their access to memory. */
     STEP(98, "Locking down DMA");
     iommu_lockdown();
+
+    /* The watchdog: throttling, machine checks, lockups, hung threads,
+     * interrupt storms, NVMe warnings - logged, never acted on. */
+    watchdog_start();
 
     klog_ok("Boot complete in %lu ms", timer_uptime_ms());
 

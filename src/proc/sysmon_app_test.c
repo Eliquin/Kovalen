@@ -72,6 +72,11 @@ KTEST(the_sysmon_app_writes_a_report)
     KCHECK(strstr(text, "Processor") != NULL);
     KCHECK(strstr(text, "needs ACPI (planned for v0.4)") != NULL);
     KCHECK(strstr(text, "Devices") != NULL);
+    /* The kernel watchdog and every interrupt source (abi/hwinfo.h). */
+    KCHECK(strstr(text, "Kernel watchdog") != NULL);
+    KCHECK(strstr(text, "Looked ") != NULL);
+    KCHECK(strstr(text, "Interrupts by source") != NULL);
+    KCHECK(strstr(text, "lists only the legacy lines") == NULL);
     kfree(text);
     vfs_unlink(path);
 }

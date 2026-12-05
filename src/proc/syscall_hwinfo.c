@@ -14,6 +14,7 @@
 #include "proc/cred.h"
 #include "proc/uaccess.h"
 #include "drivers/sensors/sensors.h"
+#include "drivers/sensors/watchdog.h"
 #include "mm/kheap.h"
 #include "lib/klog.h"
 #include "lib/errno.h"
@@ -31,8 +32,17 @@ static size_t answer_size(uint64_t op)
     case HWINFO_NVME:       return sizeof(struct hwinfo_nvme);
     case HWINFO_INTERRUPTS: return sizeof(struct hwinfo_interrupts);
     case HWINFO_SYSTEM:     return sizeof(struct hwinfo_system);
+    case HWINFO_WATCHDOG:   return sizeof(struct hwinfo_watchdog);
     }
     return 0;
+}
+
+uint32_t hwinfo_answer_version(uint64_t op, size_t written)
+{
+    /* abi/hwinfo.h, VERSIONS: the version the caller's size covers. */
+    if (op == HWINFO_INTERRUPTS)
+        return written >= sizeof(struct hwinfo_interrupts) ? 2 : 1;
+    return 1;
 }
 
 /* HWINFO_LOG: the kernel log's text, root only. */
@@ -83,12 +93,13 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
     }
     case HWINFO_INTERRUPTS: inventory_interrupts(answer); break;
     case HWINFO_SYSTEM:     inventory_system(answer); break;
+    case HWINFO_WATCHDOG:   watchdog_read(answer); break;
     }
     if (rc < 0)
         return rc;
     struct hwinfo_header *h = answer;
     h->size = (uint32_t)full;
-    h->version = 1;
+    h->version = hwinfo_answer_version(op, full);
     h->reserved = 0;
     return 0;
 }
@@ -119,6 +130,8 @@ int64_t sys_hwinfo(uint64_t op, uint64_t out, uint64_t size, uint64_t index, uin
         return -ENOMEM;
     struct cred me = cred_current();
     int rc = hwinfo_fill(op, index, cred_is_root(&me), answer);
+    if (rc == 0)
+        ((struct hwinfo_header *)answer)->version = hwinfo_answer_version(op, n);
     if (rc == 0)
         rc = copy_to_user((void *)(uintptr_t)out, answer, n);
     kfree(answer);

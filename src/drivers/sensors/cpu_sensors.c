@@ -282,6 +282,12 @@ static void prepare(void)
     __atomic_store_n(&plan_ready, true, __ATOMIC_RELEASE);
 }
 
+uint64_t cpu_sensors_current_plan(void)
+{
+    prepare();
+    return plan;
+}
+
 /* The registers of the whole package, read on whichever processor we are. */
 static void read_package(struct hwinfo_cpu *out)
 {

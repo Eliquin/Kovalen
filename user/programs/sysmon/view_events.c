@@ -1,7 +1,10 @@
 /*
- * view_events.c - the Events page: each time a sensor left its range
- * (or came back), newest first: when, which sensor, from which status to
- * which, and the value then. Reset (top bar) starts the log again.
+ * view_events.c - the Events page, newest first: each time a sensor left
+ * its range (or came back) - when, which sensor, from which status to
+ * which, and the value then - and, among them by time, what the kernel
+ * watchdog noticed (throttling, machine checks, lockups, hung threads,
+ * interrupt storms, NVMe warnings: its own line of text). Reset (top
+ * bar) starts the sensor log again; the watchdog's are since boot.
  */
 #include "sysmon.h"
 
@@ -9,6 +12,43 @@
 #define HEAD_H 28
 
 static int64_t events_total;
+
+/* Row k (newest first) of the merged list: a sensor event (*wd = NULL)
+ * or a watchdog one. Both lists are oldest first; merge by uptime. */
+static const struct event *row_at(const struct snapshot *snap, uint32_t k,
+                                  const struct wd_event **wd)
+{
+    int64_t i = (int64_t)snap->event_count - 1, j = (int64_t)snap->wd_count - 1;
+    for (uint32_t n = 0;; n++) {
+        bool take_wd;
+        if (i < 0)
+            take_wd = true;
+        else if (j < 0)
+            take_wd = false;
+        else
+            take_wd = snap->wd_events[j].uptime_ms > snap->events[i].uptime_ms;
+        if (n == k) {
+            *wd = take_wd ? &snap->wd_events[j] : NULL;
+            return take_wd ? NULL : &snap->events[i];
+        }
+        if (take_wd)
+            j--;
+        else
+            i--;
+    }
+}
+
+static uint32_t wd_color(uint32_t kind)
+{
+    switch (kind) {
+    case HWINFO_WD_LOCKUP: case HWINFO_WD_HUNG:
+        return status_color(STATUS_BAD);
+    case HWINFO_WD_MCE: case HWINFO_WD_STORM: case HWINFO_WD_NVME:
+        return status_color(STATUS_WARN);
+    default:
+        return LOOK_TEXT_2;
+    }
+}
 
 void events_draw(struct gfx_surface *s, const struct layout *l)
 {
@@ -19,7 +59,12 @@ void events_draw(struct gfx_surface *s, const struct layout *l)
     const struct snapshot *snap = app.snap;
     struct gfx_rect b = l->body;
     char text[160];
-    if (snap->events_total > snap->event_count)
+    uint32_t rows = snap->event_count + snap->wd_count;
+    if (snap->wd_count > 0)
+        snprintf(text, sizeof text, "%u sensor event%s since the start or the last reset; "
+                 "%u from the kernel watchdog since boot.", snap->event_count,
+                 snap->event_count == 1 ? "" : "s", snap->wd_count);
+    else if (snap->events_total > snap->event_count)
         snprintf(text, sizeof text, "The newest %u of %lu events since the start or the last reset.",
                  snap->event_count, (unsigned long)snap->events_total);
     else
@@ -39,33 +84,53 @@ void events_draw(struct gfx_surface *s, const struct layout *l)
     gfx_draw_text(s, fonts.small, x_time, head.y + 6, "Time", LOOK_TEXT_3);
     if (x_up >= 0)
         gfx_draw_text(s, fonts.small, x_up, head.y + 6, "Since start", LOOK_TEXT_3);
-    gfx_draw_text(s, fonts.small, x_name, head.y + 6, "Sensor", LOOK_TEXT_3);
+    gfx_draw_text(s, fonts.small, x_name, head.y + 6, "Sensor or watchdog", LOOK_TEXT_3);
     gfx_draw_text(s, fonts.small, x_change, head.y + 6, "Change", LOOK_TEXT_3);
     gfx_draw_text(s, fonts.small, x_value, head.y + 6, "Value", LOOK_TEXT_3);
     look_separator(s, head.x + 8, head.y + HEAD_H - 1, head.w - 16);
 
-    events_total = (int64_t)snap->event_count * ROW_H + (list.y - b.y) + 8;
-    int64_t list_total = (int64_t)snap->event_count * ROW_H;
+    events_total = (int64_t)rows * ROW_H + (list.y - b.y) + 8;
+    int64_t list_total = (int64_t)rows * ROW_H;
     scroll_by(&app.events_scroll, 0, list_total, list.h);
-    if (snap->event_count == 0) {
+    if (rows == 0) {
         gfx_draw_text_in(s, fonts.normal, gfx_rect_make(list.x, list.y, list.w, 80),
-                         "No sensor has left its range.", GFX_ALIGN_CENTER, LOOK_TEXT_3);
+                         snap->wd_valid ? "No sensor has left its range; the kernel watchdog "
+                         "has noticed nothing." : "No sensor has left its range.",
+                         GFX_ALIGN_CENTER, LOOK_TEXT_3);
         return;
     }
     struct gfx_rect saved = s->clip;
     s->clip = gfx_rect_intersect(saved, list);
-    for (uint32_t k = 0; k < snap->event_count; k++) {
+    for (uint32_t k = 0; k < rows; k++) {
         int32_t y = list.y + (int32_t)((int64_t)k * ROW_H - app.events_scroll);
         if (y + ROW_H < list.y)
             continue;
         if (y >= list.y + list.h)
             break;
-        const struct event *ev = &snap->events[snap->event_count - 1 - k];   /* newest first */
+        const struct wd_event *wd;
+        const struct event *ev = row_at(snap, k, &wd);
         int32_t ty = y + (ROW_H - fonts.normal->line_height) / 2;
         if (k % 2 == 1)
             gfx_fill_rect(s, gfx_rect_make(b.x + 6, y, b.w - 12, ROW_H),
                           gfx_rgba(0xFF, 0xFF, 0xFF, 0x06));
         struct date_time dt;
+        if (wd != NULL) {
+            /* Its clock time from the snapshot's: uptimes are the same clock. */
+            int64_t ago = snap->uptime_ms > wd->uptime_ms
+                ? (int64_t)((snap->uptime_ms - wd->uptime_ms) / 1000) : 0;
+            time_from_unix(snap->unix_time > ago ? snap->unix_time - ago : 0, &dt);
+            snprintf(text, sizeof text, "%02u:%02u:%02u", dt.hour, dt.minute, dt.second);
+            gfx_draw_text(s, fonts.mono, x_time, ty, text, LOOK_TEXT_2);
+            if (x_up >= 0) {
+                format_duration(wd->uptime_ms, text, sizeof text);
+                gfx_draw_text_fit(s, fonts.normal, x_up, ty, text, x_name - x_up - 8, LOOK_TEXT_3);
+            }
+            int32_t cx = gfx_draw_text(s, fonts.bold, x_name, ty, wd_kind_name(wd->kind),
+                                       wd_color(wd->kind));
+            gfx_draw_text_fit(s, fonts.normal, cx + 10, ty, wd->text, b.x + b.w - cx - 22,
+                              LOOK_TEXT);
+            continue;
+        }
         time_from_unix(ev->unix_time > 0 ? ev->unix_time : 0, &dt);
         snprintf(text, sizeof text, "%02u:%02u:%02u", dt.hour, dt.minute, dt.second);
         gfx_draw_text(s, fonts.mono, x_time, ty, text, LOOK_TEXT_2);
