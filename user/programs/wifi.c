@@ -1,0 +1,348 @@
+/*
+ * wifi - Wi-Fi from the shell.
+ *
+ *   wifi                    what the Wi-Fi adapter is doing (= wifi status)
+ *   wifi scan               look for networks (a few seconds) and list them
+ *   wifi list               the networks heard recently, strongest first
+ *   wifi connect NAME       connect; asks for the password (not shown as
+ *                           it is typed) when the network needs one
+ *   wifi connect NAME PASSWORD   the same, password given (then it is in
+ *                           the shell history: prefer being asked)
+ *        --once             ... and don't save it (no auto-connect at boot)
+ *   wifi disconnect         leave the network (stays off until connect)
+ *   wifi known              the saved networks
+ *   wifi forget NAME        delete a saved network
+ *   wifi on | off           switch the radio on or off
+ *   wifi log                the driver's detailed log
+ *   wifi log save FILE      write it, followed by the kernel log, to FILE
+ *                           (e.g. /usb/wifi-log.txt - mount the stick with
+ *                           `usbdisk=rw` to write to it) to send it back
+ *
+ * Connecting, disconnecting, forgetting and on/off are for root and the
+ * person logged in at the screen; anyone may look. Everything goes
+ * through SYS_NET's Wi-Fi operations (abi/net.h). The password is handed
+ * to the kernel, which turns it into the key and forgets it; this
+ * program wipes its copy straight after.
+ */
+#include "learnos.h"
+
+static const char *security_name(uint32_t s)
+{
+    static const char *const names[] = { "open", "WPA2", "WPA3", "Enterprise", "WEP",
+                                         "WPA (TKIP)", "other" };
+    return s < sizeof names / sizeof names[0] ? names[s] : "other";
+}
+
+static const char *state_name(uint32_t s)
+{
+    static const char *const names[] = { "no Wi-Fi adapter", "unavailable", "starting",
+                                         "off", "not connected", "connecting",
+                                         "checking the password", "connected" };
+    return s < sizeof names / sizeof names[0] ? names[s] : "?";
+}
+
+static const char *bars(int dbm)
+{
+    if (dbm >= -55) return "[####]";
+    if (dbm >= -65) return "[### ]";
+    if (dbm >= -75) return "[##  ]";
+    if (dbm >= -85) return "[#   ]";
+    return "[    ]";
+}
+
+static const char *error_text(int err)
+{
+    switch (err) {
+    case -EPERM:     return "only root or the person logged in may do that";
+    case -ENODEV:    return "no usable Wi-Fi adapter";
+    case -ENOENT:    return "no such network (saved or heard)";
+    case -EBUSY:     return "busy (connecting); try again in a moment";
+    case -EINVAL:    return "invalid name or password (8-63 characters, or 64 hex digits)";
+    case -ENETDOWN:  return "Wi-Fi is switched off (wifi on)";
+    default:         return "failed";
+    }
+}
+
+static int show_status(void)
+{
+    struct net_wifi_status s;
+    int err = wifi_status(&s);
+    if (err < 0) {
+        printf("wifi: %s\n", error_text(err));
+        return 1;
+    }
+    if (s.state == NET_WIFI_NO_DEVICE) {
+        printf("No Wi-Fi adapter LearnOS can use.\n");
+        return 0;
+    }
+    printf("%s: %s\n", s.device, state_name(s.state));
+    if (s.state >= NET_WIFI_CONNECTING) {
+        printf("  network  %s (%s), channel %u\n", s.ssid, security_name(s.security), s.channel);
+        printf("  AP       %02x:%02x:%02x:%02x:%02x:%02x  signal %d dBm %s\n", s.bssid[0],
+               s.bssid[1], s.bssid[2], s.bssid[3], s.bssid[4], s.bssid[5], s.signal_dbm,
+               bars(s.signal_dbm));
+        if (s.state == NET_WIFI_CONNECTED)
+            printf("  address  %s\n", (s.flags & NET_WIFI_FLAG_ONLINE) ? "yes (DHCP)"
+                                                                      : "waiting for DHCP");
+    }
+    if (s.flags & NET_WIFI_FLAG_SCANNING)
+        printf("  scanning...\n");
+    if (s.message[0])
+        printf("  %s%s\n", (s.flags & NET_WIFI_FLAG_FAILED) ? "last attempt: " : "",
+               s.message);
+    if (s.flags & NET_WIFI_FLAG_FIRMWARE_MISSING)
+        printf("  The firmware file is not on the boot medium: run tools/fetch_firmware.sh\n"
+               "  on the build machine and rebuild the ISO.\n");
+    printf("  %u network%s in the list (wifi list)\n", s.results, s.results == 1 ? "" : "s");
+    return 0;
+}
+
+static int show_list(void)
+{
+    static struct net_wifi_bss list[NET_WIFI_RESULTS_MAX];
+    int n = wifi_results(list, NET_WIFI_RESULTS_MAX);
+    if (n < 0) {
+        printf("wifi: %s\n", error_text(n));
+        return 1;
+    }
+    if (n == 0) {
+        printf("No networks heard (wifi scan).\n");
+        return 0;
+    }
+    printf("  %-32s  %-6s %4s  %-10s %s\n", "NETWORK", "SIGNAL", "CH", "SECURITY", "");
+    for (int i = 0; i < n && i < NET_WIFI_RESULTS_MAX; i++) {
+        const struct net_wifi_bss *b = &list[i];
+        printf("%c %-32s  %s %4u  %-10s %s%s\n",
+               (b->flags & NET_WIFI_BSS_CURRENT) ? '*' : ' ',
+               b->ssid_len ? b->ssid : "(hidden)", bars(b->signal_dbm), b->channel,
+               security_name(b->security), (b->flags & NET_WIFI_BSS_SAVED) ? "saved " : "",
+               (b->flags & NET_WIFI_BSS_SUPPORTED) ? "" : "(not supported)");
+    }
+    return 0;
+}
+
+static int do_scan(void)
+{
+    int err = wifi_scan();
+    if (err < 0) {
+        printf("wifi: %s\n", error_text(err));
+        return 1;
+    }
+    printf("Scanning");
+    for (int i = 0; i < 100; i++) {         /* up to 10 s */
+        sleep_ms(100);
+        struct net_wifi_status s;
+        if (wifi_status(&s) == 0 && !(s.flags & NET_WIFI_FLAG_SCANNING) && i >= 5)
+            break;
+        if (i % 5 == 0)
+            putchar('.');
+    }
+    printf("\n");
+    return show_list();
+}
+
+/* Read a password without showing it (one '*' per character). */
+static long read_secret(char *out, size_t size)
+{
+    size_t n = 0;
+    for (;;) {
+        int c = getchar();
+        if (c < 0)
+            return c;
+        if (c == '\n' || c == '\r')
+            break;
+        if (c == 8 || c == 127) {
+            if (n > 0) {
+                n--;
+                printf("\b \b");
+            }
+            continue;
+        }
+        if (c == 3 || c == 27) {            /* Ctrl+C, Esc: give up */
+            memset(out, 0, size);
+            return -EINTR;
+        }
+        if (c >= 32 && c < 127 && n + 1 < size) {
+            out[n++] = (char)c;
+            putchar('*');
+        }
+    }
+    out[n] = '\0';
+    printf("\n");
+    return (long)n;
+}
+
+static bool network_needs_password(const char *ssid, bool *known)
+{
+    static struct net_wifi_bss list[NET_WIFI_RESULTS_MAX];
+    int n = wifi_results(list, NET_WIFI_RESULTS_MAX);
+    *known = false;
+    for (int i = 0; i < n && i < NET_WIFI_RESULTS_MAX; i++)
+        if (strcmp(list[i].ssid, ssid) == 0) {
+            *known = true;
+            if (list[i].flags & NET_WIFI_BSS_SAVED)
+                return false;
+            return list[i].security != NET_WIFI_SEC_OPEN;
+        }
+    return true;
+}
+
+static int do_connect(int argc, char **argv)
+{
+    bool once = false;
+    const char *ssid = NULL, *password = NULL;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--once") == 0)
+            once = true;
+        else if (ssid == NULL)
+            ssid = argv[i];
+        else if (password == NULL)
+            password = argv[i];
+    }
+    if (ssid == NULL || strlen(ssid) == 0 || strlen(ssid) > NET_WIFI_SSID_MAX) {
+        printf("usage: wifi connect NAME [PASSWORD] [--once]\n");
+        return 2;
+    }
+    static struct net_wifi_connect request;
+    memset(&request, 0, sizeof request);
+    memcpy(request.ssid, ssid, strlen(ssid));
+    request.ssid_len = (uint32_t)strlen(ssid);
+    request.flags = once ? 0 : NET_WIFI_CONNECT_SAVE;
+    if (password != NULL) {
+        if (strlen(password) >= sizeof request.passphrase) {
+            printf("wifi: the password is too long\n");
+            return 2;
+        }
+        memcpy(request.passphrase, password, strlen(password));
+    } else {
+        bool heard;
+        if (network_needs_password(ssid, &heard)) {
+            printf("Password for %s%s: ", ssid, heard ? "" : " (if it has one)");
+            long n = read_secret(request.passphrase, sizeof request.passphrase);
+            if (n < 0) {
+                memset(&request, 0, sizeof request);
+                printf("\nCancelled.\n");
+                return 1;
+            }
+        }
+    }
+    int err = wifi_connect(&request);
+    memset(&request, 0, sizeof request);      /* the password: gone */
+    if (err < 0) {
+        printf("wifi: %s\n", error_text(err));
+        return 1;
+    }
+    /* Follow it for up to 30 s. */
+    uint32_t last = 0xFFFFFFFFu;
+    for (int i = 0; i < 300; i++) {
+        struct net_wifi_status s;
+        if (wifi_status(&s) < 0)
+            break;
+        if (s.state != last) {
+            printf("  %s%s%s\n", state_name(s.state), s.message[0] ? ": " : "", s.message);
+            last = s.state;
+        }
+        if (s.state == NET_WIFI_CONNECTED && (s.flags & NET_WIFI_FLAG_ONLINE)) {
+            printf("Connected to %s, with an address.\n", s.ssid);
+            return 0;
+        }
+        if (s.flags & NET_WIFI_FLAG_FAILED && s.state <= NET_WIFI_DISCONNECTED) {
+            printf("Not connected: %s\n", s.message);
+            return 1;
+        }
+        sleep_ms(100);
+    }
+    printf("Still trying in the background (wifi status).\n");
+    return 0;
+}
+
+static int do_log(int argc, char **argv)
+{
+    bool save = argc >= 4 && strcmp(argv[2], "save") == 0;
+    size_t size = 64 * 1024 + (save ? NET_WIFI_LOG_KERNEL_MAX : 0) + 1;
+    char *text = malloc(size);
+    if (text == NULL) {
+        printf("wifi: out of memory\n");
+        return 1;
+    }
+    long n = save ? wifi_log_with_kernel(text, size) : wifi_log(text, size);
+    if (n < 0) {
+        printf("wifi: %s\n", error_text((int)n));
+        free(text);
+        return 1;
+    }
+    if (!save) {
+        console_write(text, (size_t)n);
+        free(text);
+        return 0;
+    }
+    const char *path = argv[3];
+    int f = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    if (f < 0) {
+        printf("wifi: can't write %s (%d)%s\n", path, f,
+               f == -EROFS ? ": read-only (USB sticks need usbdisk=rw)" : "");
+        free(text);
+        return 1;
+    }
+    static const char head[] = "LearnOS Wi-Fi log\n=================\n";
+    long w1 = file_write(f, head, sizeof head - 1);
+    long w2 = file_write(f, text, (size_t)n);
+    handle_close(f);
+    free(text);
+    if (w1 < 0 || w2 != n) {
+        printf("wifi: writing %s failed\n", path);
+        return 1;
+    }
+    printf("Saved %ld bytes to %s.\n", n + (long)sizeof head - 1, path);
+    return 0;
+}
+
+static int do_known(void)
+{
+    struct net_wifi_known known[NET_WIFI_KNOWN_MAX];
+    int n = wifi_known(known, NET_WIFI_KNOWN_MAX);
+    if (n < 0) {
+        printf("wifi: %s\n", error_text(n));
+        return 1;
+    }
+    if (n == 0)
+        printf("No saved networks.\n");
+    for (int i = 0; i < n && i < NET_WIFI_KNOWN_MAX; i++)
+        printf("  %s%s\n", known[i].ssid, (known[i].flags & NET_WIFI_KNOWN_OPEN) ? " (open)" : "");
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    const char *what = argc > 1 ? argv[1] : "status";
+    int err;
+    if (strcmp(what, "status") == 0)
+        return show_status();
+    if (strcmp(what, "scan") == 0)
+        return do_scan();
+    if (strcmp(what, "list") == 0)
+        return show_list();
+    if (strcmp(what, "connect") == 0)
+        return do_connect(argc, argv);
+    if (strcmp(what, "known") == 0)
+        return do_known();
+    if (strcmp(what, "log") == 0)
+        return do_log(argc, argv);
+    if (strcmp(what, "disconnect") == 0) {
+        err = wifi_disconnect();
+    } else if (strcmp(what, "forget") == 0 && argc > 2) {
+        err = wifi_forget(argv[2], strlen(argv[2]));
+    } else if (strcmp(what, "on") == 0 || strcmp(what, "off") == 0) {
+        err = wifi_enable(strcmp(what, "on") == 0);
+    } else {
+        printf("usage: wifi [status | scan | list | connect NAME [PASSWORD] [--once] |\n"
+               "             disconnect | known | forget NAME | on | off | log [save FILE]]\n");
+        return 2;
+    }
+    if (err < 0) {
+        printf("wifi: %s\n", error_text(err));
+        return 1;
+    }
+    printf("Done.\n");
+    return 0;
+}

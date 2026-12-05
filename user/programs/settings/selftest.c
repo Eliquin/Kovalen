@@ -273,6 +273,8 @@ static void test_network(void)
     CHECK(good);
     CHECK_STR(net_state_title(NET_STATE_UNPLUGGED, 0, &good), "Cable unplugged");
     CHECK(!good);
+    CHECK_STR(net_state_title(NET_STATE_UNPLUGGED, NET_STATUS_WIFI_PRESENT, &good),
+              "Not connected");
     CHECK_STR(net_state_title(NET_STATE_NO_ADAPTER, NET_STATUS_WIFI_PRESENT, &good),
               "Wi-Fi is not supported");
     CHECK_STR(net_state_title(NET_STATE_NO_ADAPTER, 0, &good), "No network adapter");
