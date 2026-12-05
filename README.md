@@ -283,6 +283,23 @@ understand all of it.
   the ISO builds without it (the flyout then says "firmware missing").
   Use it from the panel's network flyout, from Settings > Network, or
   with `wifi` (`scan`, `connect`, `disconnect`, `status`, `log save`)
+- **A firewall**, on from the first boot: nothing on the network can
+  connect to this computer until root allows it. Replies to its own
+  traffic (web pages it fetches, DNS answers) always come back. Other
+  computers' pings get no answer unless root turns that on. What it
+  drops it drops silently, so a port scan learns nothing. As root,
+  in the Terminal:
+  `firewall` shows the state, the rules and the drops;
+  `firewall allow tcp 80` lets a web server in (`udp 5000-5010`, or
+  `tcp 22 from 192.168.1.0/24` for one network only);
+  `firewall remove tcp 80`; `firewall ping on`; `firewall off`;
+  `firewall drops` lists what was refused, and `firewall check tcp 80`
+  says whether a port can be reached. Settings > Network has the same
+  switches and rules, and `httpd` and `nc -l` say when the firewall
+  blocks the port they listen on. The rules are kept in
+  `/home/root/Settings/firewall.conf`. Every table someone on the
+  network could fill has a limit (PLAN.md, "The network against
+  threat 1")
 - A little shell: `help`, `clear`, `echo` (also `> file`), `info`, `mem`,
   `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
   `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `df`,
@@ -290,7 +307,7 @@ understand all of it.
   `input`, `log`, `crash`, `reboot`, `shutdown`; for accounts `whoami`, `id`,
   `su`, `exit`, `sudo`, `chmod`, `chown`, `ls -l`; `clip` for the
   clipboard; `ifconfig` (or `net`), `ping`, `nslookup` (or `host`), `nc`
-  (or `netcat`), `fetch` (or `wget`), `netstat`, `httpd` and `wifi` for the network
+  (or `netcat`), `fetch` (or `wget`), `netstat`, `httpd`, `wifi` and `firewall` for the network
 - **Graphics** (in user mode, `user/gfx/`): a program can take over the
   screen; it draws a whole frame in its own memory and the kernel copies
   only the parts that changed ("dirty rectangles") - no flicker, little
@@ -562,6 +579,9 @@ Read the files in the order the computer runs them:
 | 136 | `src/drivers/net/iwl/iwl.h`, `iwl_trans.c` | **Talking to a Wi-Fi card:** waking it, DMA memory the card may only reach where the driver allows, the context info that starts the firmware, command/TX/RX rings, a time limit on every wait |
 | 137 | `src/drivers/net/iwl/iwl_mvm.c`, `iwl_pcie.c` | **The firmware's commands:** NVM, regulatory domain, MAC/link/station contexts, a scan request, sending and receiving frames; failing cleanly at any step |
 | 138 | `user/programs/wifi.c`, `user/programs/desktop/netstatus.c` | **Wi-Fi for people:** a password read without echo, a flyout laid out by one function that also hit-tests, wiping a password as soon as it is handed over |
+| 139 | `src/net/firewall.h`, `firewall.c`, `src/abi/net.h` (THE FIREWALL), `user/programs/firewall.c` | **A firewall:** default deny, and why replies still get in; a leaf lock any layer may take; rules kept in a file written atomically and read back safely; silent drops; root-only changes checked before a pointer is touched |
+| 140 | `src/net/udp.c`, `tcp.c` (half-open eviction, out-of-window ACKs), `tcp_out.c` (reset limit), `socket.c` (per-account limit) | **Limits against strangers:** every queue counted in bytes and in entries, rate limits that keep us from flooding others, evicting the oldest half-open connection instead of refusing everyone |
+| 141 | `tools/fuzz/net/driver.c`, `shim.c`, `fuzz_tcp.c`, `fuzz.mk` | **Fuzzing the kernel on the host:** a coverage-guided mutation fuzzer in under 400 lines; the kernel's network code compiled unchanged with the sanitizers around a small fake kernel; following sequence numbers so random input gets past a TCP handshake |
 
 ## Run it in VMware Workstation (Windows)
 

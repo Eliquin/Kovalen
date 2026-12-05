@@ -344,6 +344,15 @@ build/learnos-test.iso: build/kernel.elf build/limine-test.conf $(PROGRAM_ELFS) 
 test: build/learnos-test.iso
 	tests/run-tests.sh build/learnos-test.iso
 
+# --- host fuzzers for the network stack --------------------------------------
+# tools/fuzz/net/fuzz.mk: the kernel's network code built for this machine
+# with the sanitizers. make test runs each target for a few seconds;
+# make fuzz (or make fuzz-net) for minutes.
+include tools/fuzz/net/fuzz.mk
+.PHONY: fuzz
+test: fuzz-net-quick
+fuzz: fuzz-net
+
 # --- the hardware matrix -----------------------------------------------------
 # Boots the NORMAL kernel (desktop session and all) on many virtual machines
 # - little and lots of RAM, BIOS and UEFI, no ACPI, no PS/2, no screen, odd

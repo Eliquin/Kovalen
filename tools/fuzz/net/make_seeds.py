@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""make_seeds.py OUT - the starting inputs of the network fuzzers.
+
+Each target (tools/fuzz/net/fuzz_*.c) gets a few well-formed inputs in
+OUT/TARGET/: a UDP datagram, a TCP handshake, a DHCP offer and ack, a DNS
+answer with a compressed name, a WPA2 beacon, a message 3's key data...
+Starting from these the fuzzer reaches the deep code in seconds instead
+of first having to discover, byte by byte, what a valid packet looks
+like. They are generated (rather than committed) so they stay readable
+and in step with the harnesses' input formats, which the harness files
+describe; keep the two together.
+"""
+import os
+import struct
+import sys
+
+ME = bytes([10, 0, 2, 15])
+PEER = bytes([10, 0, 2, 2])
+MY_MAC = bytes([0x52, 0x54, 0x00, 0x12, 0x34, 0x56])
+PEER_MAC = bytes([0x52, 0x55, 0x0A, 0x00, 0x02, 0x02])
+
+
+def checksum(data):
+    if len(data) % 2:
+        data += b"\0"
+    s = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (~s) & 0xFFFF
+
+
+def ipv4(proto, payload, src=PEER, dst=ME, frag=0, ident=1):
+    h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload), ident, frag, 64, proto, 0, src, dst)
+    h = h[:10] + struct.pack("!H", checksum(h)) + h[12:]
+    return h + payload
+
+
+def l4(proto, segment, src=PEER, dst=ME):
+    pseudo = src + dst + struct.pack("!BBH", 0, proto, len(segment))
+    at = 16 if proto == 6 else 6
+    s = checksum(pseudo + segment)
+    return segment[:at] + struct.pack("!H", s) + segment[at + 2:]
+
+
+def udp(sport, dport, data):
+    return l4(17, struct.pack("!HHHH", sport, dport, 8 + len(data), 0) + data)
+
+
+def tcp(sport, dport, seq, ack, flags, data=b"", options=b""):
+    off = (20 + len(options)) // 4
+    seg = struct.pack("!HHIIBBHHH", sport, dport, seq, ack, off << 4, flags, 65535, 0, 0) + options + data
+    return l4(6, seg)
+
+
+def record(kind, body):
+    return bytes([kind]) + struct.pack("!H", len(body)) + body
+
+
+def arp(op, sender_mac, sender_ip, target_mac, target_ip):
+    return struct.pack("!HHBBH", 1, 0x0800, 6, 4, op) + sender_mac + sender_ip + target_mac + target_ip
+
+
+def frames():
+    icmp = b"\x08\x00\x00\x00\x12\x34\x00\x01" + b"ping" * 8
+    icmp = icmp[:2] + struct.pack("!H", checksum(icmp)) + icmp[4:]
+    big = udp(40000, 5353, b"x" * 1000)
+    f1 = ipv4(17, big[:504], frag=0x2000, ident=7)           # MF, offset 0
+    f2 = ipv4(17, big[504:], frag=504 // 8, ident=7)          # last piece
+    eth_arp = MY_MAC + PEER_MAC + b"\x08\x06" + arp(2, PEER_MAC, PEER, MY_MAC, ME)
+    return {
+        "udp": record(13, ipv4(17, udp(40000, 5353, b"hello"))),
+        "udp-closed": record(13, ipv4(17, udp(40000, 9999, b"anyone?"))),
+        "ping": record(13, ipv4(1, icmp)),
+        "syn": record(13, ipv4(6, tcp(40000, 80, 1000, 0, 0x02, options=b"\x02\x04\x05\xb4"))),
+        "arp": record(2, arp(1, PEER_MAC, PEER, b"\0" * 6, ME)),
+        "fragments": record(5, f2) + record(5, f1) + record(3, b"\x0a"),
+        "raw": record(0, eth_arp) + record(3, b"\x01"),
+    }
+
+
+def segment(flags, mode, seq, ack, data=b"", options=b""):
+    return (bytes([0, flags, mode]) + struct.pack("!IIH", seq, ack, 65535) +
+            bytes([len(options)]) + options + struct.pack("!H", len(data)) + data)
+
+
+def tcp_seeds():
+    hand = segment(0x02, 0, 1000, 0, options=b"\x02\x04\x05\xb4\x01\x03\x03\x07") + segment(0x10, 3, 0, 0)
+    talk = (hand + b"\x01" + segment(0x18, 3, 0, 0, b"GET / HTTP/1.0\r\n\r\n") +
+            b"\x03\x00" + b"\x02\x00" + struct.pack("!H", 5) + b"hello" + segment(0x10, 3, 0, 0) +
+            segment(0x11, 3, 0, 0) + b"\x04\x00" + segment(0x10, 3, 0, 0) + b"\x05\x01\x00")
+    active = (b"\x06" + segment(0x12, 0x42, 5000, 0) + segment(0x18, 0x43, 0, 0, b"data") +
+              b"\x02\x00" + struct.pack("!H", 3) + b"abc" + b"\x84\x00" + segment(0x11, 0x43, 0, 0))
+    window = hand + b"\x01" + segment(0x10, 3, 0, 0) + b"\x07\x00\x06" + struct.pack("!I", 1024)
+    return {"handshake": hand, "conversation": talk, "active": active, "options": window}
+
+
+def dhcp_seeds():
+    def options(kind):
+        return (bytes([53, 1, kind, 54, 4]) + PEER + bytes([1, 4, 255, 255, 255, 0, 3, 4]) + PEER +
+                bytes([6, 8]) + bytes([10, 0, 2, 3]) + bytes([8, 8, 8, 8]) +
+                bytes([51, 4]) + struct.pack("!I", 3600) + bytes([15, 4]) + b"home" + b"\xff")
+
+    def msg(wait, kind, opts):
+        return bytes([wait, 1]) + ME + struct.pack("!H", len(opts)) + opts
+
+    offer = msg(0, 2, options(2))
+    ack = msg(1, 5, options(5))
+    return {"offer": offer, "offer-ack": offer + ack,
+            "renew": offer + ack + msg(255, 5, options(5)) + msg(255, 6, options(6))}
+
+
+def dns_name(name):
+    return b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0"
+
+
+def dns_seeds():
+    q = dns_name("example.org") + struct.pack("!HH", 1, 1)
+    a = struct.pack("!HHHIH", 0xC00C, 1, 1, 300, 4) + bytes([93, 184, 216, 34])
+    answer = struct.pack("!HHHHHH", 0x4C4F, 0x8180, 1, 1, 0, 0) + q + a
+    cname = struct.pack("!HHHIH", 0xC00C, 5, 1, 60, 6) + b"\x03www\xc0\x0c"
+    a2 = struct.pack("!HHHIH", 0xC029, 1, 1, 60, 4) + bytes([1, 2, 3, 4])
+    chain = struct.pack("!HHHHHH", 0x4C4F, 0x8180, 1, 2, 0, 0) + q + cname + a2
+    q6 = dns_name("example.org") + struct.pack("!HH", 28, 1)
+    a6 = struct.pack("!HHHIH", 0xC00C, 28, 1, 300, 16) + bytes(range(16))
+    aaaa = struct.pack("!HHHHHH", 0x4C4F, 0x8180, 1, 1, 0, 0) + q6 + a6
+    nx = struct.pack("!HHHHHH", 0x4C4F, 0x8183, 1, 0, 0, 0) + q
+    return {"a": b"\x00\x0bexample.org" + answer, "cname": b"\x00\x0bexample.org" + chain,
+            "aaaa": b"\x01\x0bexample.org" + aaaa, "nxdomain": b"\x00\x0bexample.org" + nx}
+
+
+RSN = bytes([48, 20, 1, 0, 0, 0x0F, 0xAC, 4, 1, 0, 0, 0x0F, 0xAC, 4, 1, 0, 0, 0x0F, 0xAC, 2, 0, 0])
+
+
+def wifi_seeds():
+    header = struct.pack("<HH", 0x0080, 0) + b"\xff" * 6 + PEER_MAC + PEER_MAC + b"\0\0"
+    fixed = struct.pack("<QHH", 123456, 100, 0x0411)
+    ies = (bytes([0, 7]) + b"LearnOS" + bytes([1, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24]) +
+           bytes([3, 1, 6]) + bytes([5, 4, 0, 1, 0, 0]) + RSN + bytes([45, 26]) + bytes(26))
+    open_net = bytes([0, 4]) + b"Open" + bytes([3, 1, 11])
+    probe = struct.pack("<HH", 0x0050, 0) + MY_MAC + PEER_MAC + PEER_MAC + b"\0\0"
+    return {"beacon": bytes([6, 40]) + header + fixed + ies,
+            "open": bytes([11, 70]) + header + struct.pack("<QHH", 1, 100, 0x0401) + open_net,
+            "probe": bytes([1, 50]) + probe + fixed + ies}
+
+
+def eapol_seeds():
+    gtk_kde = bytes([0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 0x01, 0x00]) + bytes(range(16))
+    raw = bytes([2, 3]) + struct.pack("!H", 95) + bytes([2]) + struct.pack("!HH", 0x008A, 16) + bytes(88)
+    ccmp = bytes([0x88, 0x41]) + bytes(22) + bytes([0, 0]) + bytes([1, 0, 0, 0x20, 0, 0, 0, 0]) + bytes(40)
+    return {"msg3-keydata": b"\x01" + RSN + gtk_kde, "group-keydata": b"\x01" + gtk_kde,
+            "raw-msg1": b"\x00" + raw, "ccmp": b"\x02\x00" + ccmp}
+
+
+def fwconf_seeds():
+    conf = ('# comment\n[firewall]\nenabled = true\nping = false\n'
+            'allow = ["tcp 80", "udp 5000-5010", "tcp 22 from 192.168.1.0/24", "icmp"]\n')
+    return {"conf": conf.encode(), "rules": b"tcp 8080\nudp 53 from 10.0.0.0/8\ntcp 1-65535\n",
+            "off": b"[firewall]\nenabled = false\nping = true\nallow = []\n"}
+
+
+def main():
+    out = sys.argv[1]
+    targets = {"frames": frames(), "tcp": tcp_seeds(), "dhcp": dhcp_seeds(), "dns": dns_seeds(),
+               "wifi": wifi_seeds(), "eapol": eapol_seeds(), "fwconf": fwconf_seeds()}
+    for target, seeds in targets.items():
+        folder = os.path.join(out, target)
+        os.makedirs(folder, exist_ok=True)
+        for name, data in seeds.items():
+            with open(os.path.join(folder, name), "wb") as f:
+                f.write(data)
+
+
+if __name__ == "__main__":
+    main()
