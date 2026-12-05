@@ -92,6 +92,11 @@ struct context {
  */
 bool action_allowed(const struct context *c, enum action a, char *why, size_t size);
 
+/* Properties (ACT_EDIT) always open to look; this says whether they may
+ * also change the label, name or type now - and if not, why (not root,
+ * a read-only disk, a job running...). */
+bool properties_editable(const struct context *c, char *why, size_t size);
+
 /* The partition after `item` on the disk (skipping one free gap), or
  * NULL: what MERGE would swallow. */
 const struct disk_part *merge_partner(const struct disk_layout *l, const struct item *item);

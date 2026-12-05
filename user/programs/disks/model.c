@@ -309,7 +309,7 @@ bool action_destroys(enum action a)
     return a == ACT_DELETE || a == ACT_FORMAT || a == ACT_MERGE || a == ACT_NEW_TABLE;
 }
 
-bool action_allowed(const struct context *c, enum action a, char *why, size_t size)
+static bool may_do(const struct context *c, enum action a, char *why, size_t size)
 {
     const struct disk_layout *l = c->layout;
     if (l == NULL)
@@ -448,6 +448,27 @@ bool action_allowed(const struct context *c, enum action a, char *why, size_t si
     default:
         return say(why, size, "Not possible");
     }
+}
+
+/* Properties only LOOK, so they open for anyone, on any disk - read-only,
+ * busy or not - as long as a partition (or whole-disk volume) is chosen.
+ * Whether the dialog may also CHANGE something is properties_editable. */
+bool action_allowed(const struct context *c, enum action a, char *why, size_t size)
+{
+    if (a != ACT_EDIT)
+        return may_do(c, a, why, size);
+    if (c->layout == NULL)
+        return say(why, size, "Choose a disk first");
+    if (context_part(c) == NULL)
+        return say(why, size, c->item != NULL && c->item->kind == ITEM_GAP
+                                  ? "Select a partition, not free space"
+                                  : "Select a partition");
+    return true;
+}
+
+bool properties_editable(const struct context *c, char *why, size_t size)
+{
+    return may_do(c, ACT_EDIT, why, size);
 }
 
 /* ------------------------------------------------------- confirmations -- */

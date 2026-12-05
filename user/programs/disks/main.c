@@ -89,7 +89,7 @@ struct dialog {
     enum dialog_kind kind;
     enum action action;
     char   title[96];
-    char   body[400];
+    char   body[1024];
     char   hint[160];               /* under the fields (ranges, ...)       */
     char   error[160];              /* what's wrong with what was typed     */
     struct field fields[FIELD_MAX];
@@ -101,6 +101,8 @@ struct dialog {
     bool   show_type;
     int    type_index, type_count, type_original;
     bool   gpt;                     /* NEW_TABLE's choice                    */
+    bool   view_only;               /* Properties that may only be looked at:
+                                       no OK button, Cancel says "Close"  */
     const char *typed;              /* the name to type, or NULL             */
     char   typed_buf[DISK_NAME_MAX];
     /* What it applies to, as seen when it opened. */
@@ -510,6 +512,72 @@ static const struct disk_part *other_for_merge(void)
     return merge_partner(&app.layout, c.item);
 }
 
+/* strlcpy at the end of what `out` already holds. */
+static void append(char *out, const char *text, size_t size)
+{
+    size_t used = strlen(out);
+    if (used + 1 < size)
+        strlcpy(out + used, text, size - used);
+}
+
+/* Everything known about a partition, one fact a line: what Properties
+ * shows (also when nothing in it may change). */
+static void describe_part(const struct disk_part *p, char *out, size_t size)
+{
+    bool gpt = app.layout.info.table == DISK_TABLE_GPT;
+    char total[24], where[24], line[160];
+    format_size(p->sectors * DISK_SECTOR, total, sizeof total);
+    format_size(p->start * DISK_SECTOR, where, sizeof where);
+    out[0] = '\0';
+#define ADD(...) do { snprintf(line, sizeof line, __VA_ARGS__); \
+                      append(out, line, size); } while (0)
+    if (p->flags & DPART_WHOLE_DISK)
+        ADD("The whole disk %s (no partition table).\n", app.disk_name);
+    else
+        ADD("Partition %u on %s%s.\n", p->number, app.disk_name,
+            p->flags & DPART_LOGICAL ? " (logical)" : p->flags & DPART_EXTENDED
+                                     ? " (extended: it holds the logical ones)" : "");
+    ADD("Size: %s (%llu sectors), starting at %s (sector %llu).\n", total,
+        (unsigned long long)p->sectors, where, (unsigned long long)p->start);
+    ADD("Type: %s", p->type_name[0] ? p->type_name : "unknown");
+    if (!gpt && !(p->flags & DPART_WHOLE_DISK))
+        ADD(" (0x%02X%s)", p->mbr_type, p->flags & DPART_ACTIVE ? ", bootable" : "");
+    ADD(".\n");
+    if (p->fs != DISK_FS_NONE || p->label[0]) {
+        ADD("File system: %s", fs_name(p->fs));
+        if (p->label[0])
+            ADD(", label \"%s\"", p->label);
+        if (p->cluster_size)
+            ADD(", %u-byte clusters", p->cluster_size);
+        ADD(".\n");
+    }
+    if ((p->flags & DPART_FREE_KNOWN) && p->fs_bytes >= p->fs_free) {
+        char used[24], free_text[24];
+        format_size(p->fs_bytes - p->fs_free, used, sizeof used);
+        format_size(p->fs_free, free_text, sizeof free_text);
+        ADD("Used: %s, free: %s.\n", used, free_text);
+    }
+    if (gpt && p->name[0])
+        ADD("Partition name: %s.\n", p->name);
+    if (gpt && !(p->flags & DPART_WHOLE_DISK)) {
+        const uint8_t *g = p->unique_guid;
+        ADD("Partition GUID: %02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-"
+            "%02X%02X%02X%02X%02X%02X.\n", g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6],
+            g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
+    }
+    if (p->mount[0])
+        ADD("Mounted at %s%s.\n", p->mount, p->flags & DPART_SYSTEM ? " (holds /home)" : "");
+    else
+        ADD("Not mounted.\n");
+    if (p->flags & DPART_FS_READ_ONLY)
+        ADD("LearnOS only reads this file system.\n");
+    if (p->flags & DPART_FS_DIRTY)
+        ADD("Not unmounted cleanly: check and repair it.\n");
+    if (p->flags & DPART_PROTECTED)
+        ADD("Protected: %s.\n", p->why_protected[0] ? p->why_protected : "another system's");
+#undef ADD
+}
+
 /* Open the dialog for `a` (already known to be allowed). */
 static void open_dialog(enum action a)
 {
@@ -604,7 +672,20 @@ static void open_dialog(enum action a)
     case ACT_EDIT: {
         d->kind = DLG_EDIT;
         d->req = request_for(DISK_OP_SET);
-        snprintf(d->title, sizeof d->title, "Properties of %s", p->device);
+        snprintf(d->title, sizeof d->title, "Properties of %s",
+                 p->device[0] ? p->device : app.disk_name);
+        char why[160];
+        if (!properties_editable(&c, why, sizeof why)) {
+            /* Only to look at: the facts, and why nothing can change. */
+            d->view_only = true;
+            describe_part(p, d->body, sizeof d->body);
+            snprintf(d->hint, sizeof d->hint, "Nothing here can be changed now. %s.", why);
+            d->focus = CTL_CANCEL;
+            app.menu_open = false;
+            app_dirty(DIRTY_ALL);
+            return;
+        }
+        describe_part(p, d->body, sizeof d->body);
         if (p->fs == DISK_FS_FAT32)
             dlg_field(d, "Label (FAT32)", p->label, 11);
         if (gpt && !(p->flags & DPART_WHOLE_DISK))
@@ -621,9 +702,8 @@ static void open_dialog(enum action a)
                 d->type_original = i;
         }
         d->type_index = d->type_original;   /* -1: keep it as it is */
-        snprintf(d->body, sizeof d->body, "Type: %s.%s", p->type_name,
-                 p->flags & DPART_PROTECTED ? " It is protected: changing its type needs "
-                                              "its name typed." : "");
+        if (p->flags & DPART_PROTECTED)
+            append(d->body, "Changing its type needs its name typed.\n", sizeof d->body);
         if (p->flags & DPART_PROTECTED)
             dlg_add_typed(d, p->device);
         d->focus = d->field_count > 0 ? CTL_FIELD0 : CTL_OK;
@@ -674,6 +754,10 @@ static void open_dialog(enum action a)
 static void dlg_accept(void)
 {
     struct dialog *d = &app.dlg;
+    if (d->view_only) {
+        dlg_close();
+        return;
+    }
     if (!dlg_ready(d)) {
         snprintf(d->error, sizeof d->error, "Type \"%s\" exactly to confirm.", d->typed);
         app_dirty(DIRTY_ALL);
@@ -880,7 +964,8 @@ static void dlg_layout_compute(const struct layout *l, struct dlg_layout *dl)
     }
     int32_t bw = 140;
     dl->cancel = gfx_rect_make(dl->box.x + w - 24 - bw, dl->box.y + h - 24 - 32, bw, 32);
-    dl->ok = gfx_rect_make(dl->cancel.x - 8 - bw, dl->cancel.y, bw, 32);
+    dl->ok = d->view_only ? gfx_rect_make(0, 0, 0, 0)
+                          : gfx_rect_make(dl->cancel.x - 8 - bw, dl->cancel.y, bw, 32);
 }
 
 static const char *ok_label(enum action a)
@@ -969,10 +1054,12 @@ static void draw_dialog(struct gfx_surface *s, const struct layout *l)
     bool ready = dlg_ready(d);
     enum look_button_style style = action_destroys(d->action) ? LOOK_BUTTON_DANGER
                                                               : LOOK_BUTTON_PRIMARY;
-    look_button(s, dl.ok, ok_label(d->action), style,
-                (ready ? 0 : LOOK_OFF) | (d->hover == CTL_OK ? LOOK_HOT : 0) |
-                (d->focus == CTL_OK ? LOOK_FOCUS : 0));
-    look_button(s, dl.cancel, "Cancel", LOOK_BUTTON_NORMAL,
+    if (!d->view_only)
+        look_button(s, dl.ok, ok_label(d->action), style,
+                    (ready ? 0 : LOOK_OFF) | (d->hover == CTL_OK ? LOOK_HOT : 0) |
+                    (d->focus == CTL_OK ? LOOK_FOCUS : 0));
+    look_button(s, dl.cancel, d->view_only ? "Close" : "Cancel",
+                d->view_only ? LOOK_BUTTON_PRIMARY : LOOK_BUTTON_NORMAL,
                 (d->hover == CTL_CANCEL ? LOOK_HOT : 0) |
                 (d->focus == CTL_CANCEL ? LOOK_FOCUS : 0));
     s->clip = saved;
@@ -996,7 +1083,8 @@ static int dlg_controls(int *out)
         if (d->format)
             out[n++] = CTL_MOUNT;
     }
-    out[n++] = CTL_OK;
+    if (!d->view_only)
+        out[n++] = CTL_OK;
     out[n++] = CTL_CANCEL;
     return n;
 }
@@ -1074,7 +1162,7 @@ static void dlg_key(const struct input_event *e)
         return;
     }
     if (e->key == KEY_LEFT || e->key == KEY_RIGHT) {
-        if (d->focus == CTL_OK || d->focus == CTL_CANCEL)
+        if ((d->focus == CTL_OK || d->focus == CTL_CANCEL) && !d->view_only)
             d->focus = d->focus == CTL_OK ? CTL_CANCEL : CTL_OK;
         else if (d->focus == CTL_GPT || d->focus == CTL_MBR)
             d->focus = d->focus == CTL_GPT ? CTL_MBR : CTL_GPT;

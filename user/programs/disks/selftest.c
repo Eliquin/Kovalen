@@ -219,6 +219,8 @@ static void test_rules(void)
     CHECK(can(&c, ACT_CREATE, why));
     CHECK(!can(&c, ACT_DELETE, why));
     CHECK_STR(why, "Select a partition, not free space");
+    CHECK(!can(&c, ACT_EDIT, why));                 /* no properties for a gap */
+    CHECK_STR(why, "Select a partition, not free space");
 
     /* Not root: nothing, with the reason the banner gives. */
     c.root = false;
@@ -238,6 +240,16 @@ static void test_rules(void)
     CHECK(!can(&c, ACT_DELETE, why));
     CHECK_STR(why, "Read-only: started without the boot option nvme=rw");
     CHECK(!can(&c, ACT_NEW_TABLE, why));
+    /* Properties still open to look - for root and for anyone else - but
+     * nothing in them may change. */
+    CHECK(can(&c, ACT_EDIT, why));
+    CHECK(!properties_editable(&c, why, sizeof why));
+    CHECK_STR(why, "Read-only: started without the boot option nvme=rw");
+    c.root = false;
+    CHECK(can(&c, ACT_EDIT, why));
+    CHECK(!properties_editable(&c, why, sizeof why));
+    CHECK_STR(why, "Only root can change disks");
+    c.root = true;
     CHECK(can(&c, ACT_CHECK, why));
     CHECK(can(&c, ACT_MOUNT, why));
     CHECK(!can(&c, ACT_REPAIR, why));
