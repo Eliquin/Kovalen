@@ -468,7 +468,10 @@ void compose_frame(void)
     }
     /* ...and answer the frame callbacks of the windows that can be seen.
      * The others keep theirs until they can. */
-    uint64_t next = slot_start(slot + 1);
+    /* The next slot after the moment it was shown - not after the slot it
+     * was composed for: a frame that reached the screen late (a busy
+     * machine) must not announce a "next" that has already passed. */
+    uint64_t next = slot_start(slot_of(presented_at) + 1);
     for (int i = 0; i < stack_count; i++) {
         struct window *w = stack[i];
         if (!w->frame_wanted || !window_visible(w))
