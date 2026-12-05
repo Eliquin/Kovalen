@@ -62,6 +62,130 @@ KTEST(exfat_upcase_table_expands)
     kfree(table);
 }
 
+/* ------------------------------------- a crafted exFAT volume (K20) -- */
+
+static void le16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
+static void le32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void le64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+
+/* A file's entry set: file, stream extension and one name entry (an
+ * ASCII name of up to 15 characters), with its checksum. */
+static void exfat_set(uint8_t *set, const char *name, bool dir, uint32_t first, uint64_t size)
+{
+    memset(set, 0, 3 * 32);
+    set[0] = 0x85;                              /* file */
+    set[1] = 2;                                 /* secondary entries */
+    le16(set + 4, dir ? 0x10 : 0x20);
+    uint8_t *stream = set + 32;
+    stream[0] = 0xC0;
+    stream[1] = 0x01;                           /* allocation possible, FAT chain */
+    stream[3] = (uint8_t)strlen(name);
+    le64(stream + 8, size);                     /* valid data length */
+    le32(stream + 20, first);
+    le64(stream + 24, size);
+    uint8_t *entry = set + 64;
+    entry[0] = 0xC1;
+    for (size_t i = 0; name[i] != '\0'; i++)
+        le16(entry + 2 + i * 2, (uint8_t)name[i]);
+    uint16_t sum = 0;
+    for (size_t i = 0; i < 3 * 32; i++)
+        if (i != 2 && i != 3)
+            sum = (uint16_t)(((sum & 1) ? 0x8000 : 0) + (sum >> 1) + set[i]);
+    le16(set + 2, sum);
+}
+
+/*
+ * K20: a 1 MiB exFAT volume, 512-byte clusters 2..65, written by hand:
+ *   GOOD     2 clusters for 1000 bytes            3 -> 4 -> end
+ *   LOOP     says 10 clusters, its chain loops     5 -> 6 -> 5
+ *   LONG     2 clusters for 512 bytes              7 -> 8 -> end
+ *   LOOPDIR  a folder whose chain loops            9 -> 10 -> 9
+ *   HUGE     claims 1 TiB, more than the volume    11 -> end
+ * The bad ones are refused when opened (or, for the folder, entered),
+ * with one walk bounded by their size - not walked on every read.
+ */
+KTEST(exfat_refuses_looping_and_overlong_chains_at_open)
+{
+    struct block_device *dev = ramdisk_create("ktexfat", 2048);
+    KCHECK(dev != NULL);
+    if (dev == NULL)
+        return;
+    uint8_t *s = kzalloc(SECTOR_SIZE);
+    KCHECK(s != NULL);
+    if (s == NULL) {
+        ramdisk_destroy(dev);
+        return;
+    }
+    /* Boot sector: FAT at sector 24, cluster heap at 32, 64 clusters. */
+    memcpy(s + 3, "EXFAT   ", 8);
+    le64(s + 0x48, 2048);
+    le32(s + 0x50, 24);
+    le32(s + 0x54, 1);
+    le32(s + 0x58, 32);
+    le32(s + 0x5C, 64);
+    le32(s + 0x60, 2);                          /* the root */
+    s[0x6C] = 9;                                /* 512-byte sectors */
+    s[0x6D] = 0;                                /* one sector per cluster */
+    s[510] = 0x55;
+    s[511] = 0xAA;
+    int err = dev->ops->write(dev, 0, 1, s);
+    /* The FAT. */
+    static const uint32_t fat[12] = {
+        0xFFFFFFF8, 0xFFFFFFFF, 0xFFFFFFFF,     /* media, reserved, root (one cluster) */
+        4, 0xFFFFFFFF,                          /* GOOD */
+        6, 5,                                   /* LOOP */
+        8, 0xFFFFFFFF,                          /* LONG */
+        10, 9,                                  /* LOOPDIR */
+        0xFFFFFFFF,                             /* HUGE */
+    };
+    memset(s, 0, SECTOR_SIZE);
+    memcpy(s, fat, sizeof fat);
+    if (err == 0)
+        err = dev->ops->write(dev, 24, 1, s);
+    /* The root directory (cluster 2): 5 entry sets of 3, then the end. */
+    memset(s, 0, SECTOR_SIZE);
+    exfat_set(s + 0 * 96, "GOOD", false, 3, 1000);
+    exfat_set(s + 1 * 96, "LOOP", false, 5, 10 * 512);
+    exfat_set(s + 2 * 96, "LONG", false, 7, 512);
+    exfat_set(s + 3 * 96, "LOOPDIR", true, 9, 1024);
+    exfat_set(s + 4 * 96, "HUGE", false, 11, 1ull << 40);
+    if (err == 0)
+        err = dev->ops->write(dev, 32, 1, s);
+    /* GOOD's data. */
+    memset(s, 'g', SECTOR_SIZE);
+    if (err == 0)
+        err = dev->ops->write(dev, 33, 1, s);
+    if (err == 0)
+        err = dev->ops->write(dev, 34, 1, s);
+    KCHECK_EQ(err, 0);
+    KCHECK_EQ(block_register(dev), 0);
+    KCHECK(exfat_probe(dev));
+    KCHECK_EQ(storage_mount(dev, "/tmp/ktexfat", NULL), 0);
+
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open("/tmp/ktexfat/GOOD", FILE_READ, &f), 0);
+    memset(s, 0, SECTOR_SIZE);
+    KCHECK_EQ(vfs_seek(f, 500, SEEK_SET), 500);
+    KCHECK_EQ(vfs_read(f, s, SECTOR_SIZE), 500);
+    vfs_close(f);
+    KCHECK(s[0] == 'g' && s[499] == 'g');
+    KCHECK_EQ(vfs_open("/tmp/ktexfat/LOOP", FILE_READ, &f), -EIO);
+    KCHECK_EQ(vfs_open("/tmp/ktexfat/LONG", FILE_READ, &f), -EIO);
+    KCHECK_EQ(vfs_open("/tmp/ktexfat/HUGE", FILE_READ, &f), -EIO);
+    KCHECK_EQ(vfs_open("/tmp/ktexfat/LOOPDIR", FILE_READ, &f), -EIO);
+    struct file_info info;
+    KCHECK_EQ(vfs_stat("/tmp/ktexfat/LOOPDIR/x", &info), -EIO);
+    /* The files are still listed, sizes and all. */
+    KCHECK_EQ(vfs_stat("/tmp/ktexfat/LOOP", &info), 0);
+    KCHECK_EQ(info.size, 10 * 512);
+
+    kfree(s);
+    KCHECK_EQ(storage_unmount("/tmp/ktexfat"), 0);
+    vfs_rmdir("/tmp/ktexfat");
+    KCHECK_EQ(block_unregister(dev), 0);
+    ramdisk_destroy(dev);
+}
+
 /* Where the n-th volume (from 0) with this file system type and label is
  * mounted. (The test disk is attached twice: as an NVMe SSD and as a USB
  * disk; every copy must read back the same.) */
