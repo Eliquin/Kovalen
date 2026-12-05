@@ -502,8 +502,8 @@ int account_check_password(const char *name, const char *password, struct cred *
 {
     /* The wait after wrong passwords (S10, security/throttle.c): a try
      * that comes too early is not even looked at. */
-    if (throttle_wait_ms(name) > 0)
-        return -EAGAIN;
+    if (throttle_begin(name) > 0)
+        return -EAGAIN;     /* (from here on, every way out reports back) */
     struct account a;
     uint64_t flags = spin_lock_irqsave(&accounts_lock);
     struct account *found = find_locked(name);
@@ -547,9 +547,13 @@ int account_check_password(const char *name, const char *password, struct cred *
     caller(&uid, &pid);
     /* An unknown name is not written down: it is often a password typed
      * into the name field. */
-    security_event(SECURITY_EVENT_LOGIN_FAILED, uid, pid, exists ? name : "(unknown name)",
-                   "wrong password; next try in %lu s%s", wait / 1000,
-                   wait >= SECURITY_THROTTLE_MAX_MS ? " (the longest wait)" : "");
+    if (wait == 0)                      /* the waits are off (test mode) */
+        security_event(SECURITY_EVENT_LOGIN_FAILED, uid, pid,
+                       exists ? name : "(unknown name)", "wrong password");
+    else
+        security_event(SECURITY_EVENT_LOGIN_FAILED, uid, pid,
+                       exists ? name : "(unknown name)", "wrong password; next try in %lu s%s",
+                       wait / 1000, wait >= SECURITY_THROTTLE_MAX_MS ? " (the longest wait)" : "");
     return -EACCES;
 }
 
@@ -662,8 +666,8 @@ bool account_must_change_password(const char *name)
 {
     if (strcmp(name, "root") != 0 || !account_root_password_is_default())
         return false;
-    /* The scripted live tests' boot entry (tests/limine-live.conf) only;
-     * never in the ISO people boot. See accounts.h. */
+    /* Scripted tests' boot entries only; never in the ISO people boot.
+     * See accounts.h. */
     return !boot_cmdline_has("test-keep-default-password");
 }
 

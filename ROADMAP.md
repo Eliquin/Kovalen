@@ -662,3 +662,29 @@ test guide is WIFI_TESTING.md.
 - [ ] 802.11n/ac/ax rates and aggregation (fixed 12 Mbit/s OFDM today),
       encryption by the card (CCMP is done by the CPU)
 - [ ] Power saving, roaming between access points, 6 GHz, other cards
+
+## Security in v0.2 (PLAN.md S3, S4, S10)
+
+- [x] **Execution control** (S3): a program starts only from the boot
+      image's `/bin` or from a place root allowed (`security allow`, a
+      USB stick only with `--removable`), checked on the open file the
+      program is read from, tied to the disk it was on; in an allowed
+      place the file must be root's and writable by nobody else. Refusals
+      ("programs may not run from this place") are logged at a bounded
+      rate. `security check`, `security disallow`; KTESTs, `sectest`
+- [x] **The security service** (S4): `securityd`, started by the kernel
+      at boot and marked protected - no program, root's included, can
+      end it; the only writer of `LearnOS/System` (accounts, execution
+      policy, `security.log`, rotated at 256 KiB); restarted after a
+      crash, given up after three in a minute (the kernel then writes
+      the store itself). The security log in memory and on disk
+      (`security log`), with lines programs may add but not forge
+- [ ] The store guard in the VFS (PLAN.md debt K50): written and tested,
+      waiting for the VFS's three calls
+- [x] **Passwords** (S10): root's built-in password must be replaced at
+      the first login (the login screen asks twice; the console too);
+      wrong passwords make the name wait 1, 2, 4, 8, 16, then 30 s,
+      enforced by the kernel for every way in; the login screen counts
+      down "Try again in 8 s"
+- [x] Recovery boot options: `reset-root-password`, `execpolicy=off`,
+      `securityd=off`

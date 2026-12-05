@@ -7,6 +7,7 @@
  * leak memory. Exit code = number of failures (0 = all passed).
  */
 #include "learnos.h"
+#include "security.h"
 
 static int failures;
 
@@ -484,6 +485,69 @@ static void test_task_manager(void)
     }
 }
 
+/* SYS_SECURITY (execution control, the security log, the service's own
+ * calls) and the login calls added with it. Nothing here changes the
+ * policy: every allow/disallow is one the kernel must refuse. */
+static void test_security(void)
+{
+    static struct security_status st;
+    static struct security_place places[SECURITY_PLACES_MAX];
+    static struct security_event events[4];
+    static struct security_request request;
+    EXPECT(security_status(&st), 0);
+    EXPECT(security_status(NULL), -EFAULT);
+    EXPECT(security_status((struct security_status *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(security_status((struct security_status *)0x400000), -EFAULT);  /* read-only */
+    long count = security_places(NULL, 0);          /* max 0: just count */
+    EXPECT(count >= 0 && count <= SECURITY_PLACES_MAX, 1);
+    EXPECT(security_places(places, (size_t)-1), count);        /* capped */
+    /* A bad buffer fails even when there is nothing to copy. */
+    EXPECT(security_places((struct security_place *)KERNEL_ADDRESS, 1), -EFAULT);
+    EXPECT(security_places((struct security_place *)NONCANONICAL, 2), -EFAULT);
+
+    EXPECT(security_check_exec("/bin/hello"), 0);
+    EXPECT(security_check_exec("/tmp"), -EUNTRUSTED);          /* not /bin */
+    EXPECT(security_check_exec("/bin/no-such-program"), -ENOENT);
+    EXPECT(security_check_exec((const char *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(security_check_exec(NULL), -EFAULT);
+
+    /* Root decides the policy; anyone else is refused before the
+     * arguments are even looked at. */
+    bool root = security_events(events, 1, 0) != -EPERM;
+    int64_t denied = root ? 0 : -EPERM;
+    EXPECT(security_allow((const char *)KERNEL_ADDRESS, 0), root ? -EFAULT : -EPERM);
+    EXPECT(security_allow("/", 0), root ? -EINVAL : -EPERM);   /* = execpolicy=off */
+    EXPECT(security_allow("/bin", 0x80000000u), root ? -EINVAL : -EPERM);
+    EXPECT(security_allow("/no/such/folder", 0), root ? -ENOENT : -EPERM);
+    EXPECT(security_disallow("/never/allowed"), root ? -ENOENT : -EPERM);
+    EXPECT(security_disallow(NULL), root ? -EFAULT : -EPERM);
+    EXPECT(security_events((struct security_event *)KERNEL_ADDRESS, 1, 0),
+           root ? -EFAULT : -EPERM);
+    EXPECT(security_events((struct security_event *)0x400000, 2, 0), root ? -EFAULT : -EPERM);
+    EXPECT(security_events(events, 0, 0), denied);             /* max 0: nothing */
+    EXPECT(security_events(events, 4, (uint64_t)-1), denied);  /* nothing newer */
+
+    static char long_line[SECURITY_REPORT_MAX + 8];
+    memset(long_line, 'x', sizeof long_line - 1);
+    EXPECT(security_report(NULL), -EFAULT);
+    EXPECT(security_report((const char *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(security_report(""), -EINVAL);
+    EXPECT(security_report(long_line), -EINVAL);
+
+    /* Only the protected service may take or finish the kernel's work. */
+    EXPECT(security_service_wait(&request, 0), -EPERM);
+    EXPECT(security_service_wait((struct security_request *)KERNEL_ADDRESS, 0), -EPERM);
+    EXPECT(security_service_done(1, 0), -EPERM);
+    EXPECT(syscall2(SYS_SECURITY, 99, 0), -EINVAL);
+    EXPECT(syscall2(SYS_SECURITY, (uint64_t)-1, 0), -EINVAL);
+
+    /* The login screen's own calls: not for anyone else. */
+    EXPECT(login_wait("root"), -EPERM);
+    EXPECT(login_wait((const char *)KERNEL_ADDRESS), -EPERM);
+    EXPECT(login_change("root", "toor", "new-password"), -EPERM);
+    EXPECT(login_change((const char *)KERNEL_ADDRESS, NULL, NULL), -EPERM);
+}
+
 int main(int argc, char **argv)
 {
     /* `syscalltest end PID`: end that program with SYS_PROCESS_END and
@@ -512,6 +576,7 @@ int main(int argc, char **argv)
     test_handle_wait();
     test_system_info();
     test_task_manager();
+    test_security();
     printf("syscalltest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures;
 }

@@ -384,8 +384,9 @@ static bool too_many(uint64_t *times, int *count, uint64_t now)
 
 static int keeper(void *argument)
 {
-    (void)argument;
     cred_set_current(CRED_ROOT);
+    if (argument != NULL)
+        fallback_forever();             /* securityd=off: only the log */
     uint64_t times[SECURITY_SERVICE_MAX_CRASHES];
     int count = 0;
     for (unsigned attempt = 1;; attempt++) {
@@ -460,14 +461,16 @@ void security_service_start(void)
     if (started)
         return;
     started = true;
-    if (boot_cmdline_has("securityd=off")) {
+    bool off = boot_cmdline_has("securityd=off");
+    if (off) {
         __atomic_store_n(&gave_up, true, __ATOMIC_RELEASE);
         klog_warn("Security: the security service is OFF for this boot (securityd=off): "
                   "the kernel writes the account store and the log itself");
         security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "boot",
                        "securityd=off: the security service is not started");
     }
-    struct thread *t = thread_create("securityd-keeper", keeper, NULL);
+    /* With securityd=off the thread still runs: it writes the log. */
+    struct thread *t = thread_create("securityd-keeper", keeper, off ? (void *)1 : NULL);
     if (t == NULL) {
         __atomic_store_n(&gave_up, true, __ATOMIC_RELEASE);
         klog_fail("Security: can't start the security service's keeper: out of memory. "
@@ -475,6 +478,33 @@ void security_service_start(void)
         return;
     }
     thread_detach(t);
+}
+
+/* ---------------------------------------------------------------- tests -- */
+
+int security_service_test_adopt(struct process *p)
+{
+    uint64_t flags = spin_lock_irqsave(&service_lock);
+    int err = security_process_protected(p) && !running ? 0 : -EINVAL;
+    if (err == 0) {
+        protected_pid = process_pid(p);
+        running = true;
+    }
+    spin_unlock_irqrestore(&service_lock, flags);
+    return err;
+}
+
+void security_service_test_release(struct process *p)
+{
+    uint64_t flags = spin_lock_irqsave(&service_lock);
+    if (protected_pid == process_pid(p)) {
+        running = false;
+        protected_pid = 0;
+        log_in_flight = false;
+        wait_queue_wake_all(&done_queue);
+    }
+    spin_unlock_irqrestore(&service_lock, flags);
+    security_unprotect(p);
 }
 
 /* --------------------------------------------------------- SYS_SECURITY -- */
@@ -532,6 +562,11 @@ int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
         return status(a);
     case SECURITY_PLACES: {
         size_t max = b > SECURITY_PLACES_MAX ? SECURITY_PLACES_MAX : (size_t)b;
+        /* Check the whole buffer the caller promised, even when there are
+           fewer places to copy (often none): a bad pointer must fail the
+           same way every time, not only once root has allowed a place. */
+        if (max > 0 && !user_range_ok(a, max * sizeof(struct security_place)))
+            return -EFAULT;
         struct security_place *list = kmalloc(sizeof *list * SECURITY_PLACES_MAX);
         if (list == NULL)
             return -ENOMEM;
@@ -560,6 +595,8 @@ int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
         size_t max = b > 128 ? 128 : (size_t)b;
         if (max == 0)
             return 0;
+        if (!user_range_ok(a, max * sizeof(struct security_event)))
+            return -EFAULT;
         struct security_event *list = kmalloc(sizeof *list * max);
         if (list == NULL)
             return -ENOMEM;

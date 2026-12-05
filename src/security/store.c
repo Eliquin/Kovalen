@@ -11,6 +11,12 @@
  * running as root that tries to write the accounts file, delete the log or
  * rename the folder gets -EPERM, and the try is logged.
  *
+ * NOT WIRED YET (PLAN.md debt K50): the guard is asked by the VFS
+ * (fs/vfs.c), which belongs to another part of the work; until the three
+ * calls are added there - before opening for writing or creating, before
+ * deleting and the other name operations, and on both names of a rename -
+ * the guard is tested directly (security_test.c) but does not stop root.
+ *
  * HOW THE GUARD KNOWS A PATH IS IN THE STORE
  * Not by its spelling. FAT32 is case-insensitive and every long name has
  * an 8.3 alias, so "LearnOS/System", "learnos/SYSTEM" and "LEARNO~1/SYSTEM"
@@ -340,6 +346,16 @@ void security_store_attach(struct filesystem *fs, const char *mount, const char 
     }
     klog_ok("Security: the security store is %s/%s", mount, folder);
     exec_policy_load_store();
+}
+
+bool security_store_test_get(struct filesystem **fs_out, char *mount, char *folder)
+{
+    uint64_t flags = spin_lock_irqsave(&store_lock);
+    *fs_out = store_fs;
+    strlcpy(mount, store_mount, FILE_PATH_MAX);
+    strlcpy(folder, store_folder, FILE_PATH_MAX);
+    spin_unlock_irqrestore(&store_lock, flags);
+    return *fs_out != NULL;
 }
 
 void security_store_detach(void)

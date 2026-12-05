@@ -53,9 +53,12 @@ static char        last_name[ACCOUNT_NAME_MAX];
 static int64_t     login_pid;               /* the login screen; 0: none   */
 static bool        pending;                 /* it logged someone in        */
 static struct cred pending_cred;
+static bool        pending_unsaved;         /* ...after a change not saved */
 static char        pending_name[ACCOUNT_NAME_MAX];
 static int64_t     desktop_pid;             /* the session's desktop, or 0 */
 static bool        logout_requested;
+
+static bool unsaved_change(int err);        /* the forced change, below */
 
 struct cred session_cred(void)
 {
@@ -295,6 +298,7 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
     }
     struct cred who;
     int err;
+    bool unsaved = false;
     if (op == LOGIN_CHANGE) {
         /* The forced change (S10): the old password again, and the new
          * one in the 4th argument. Right: logged in, like LOGIN_TRY. */
@@ -311,6 +315,9 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
         }
         err = account_change_password(user, secret, fresh);
         secure_zero(fresh, sizeof fresh);
+        unsaved = unsaved_change(err);
+        if (unsaved)
+            err = 0;                    /* the owner must never be locked out */
         struct account_entry a;
         if (err == 0 && account_by_name(user, &a))
             who = (struct cred){ a.uid, a.gid };
@@ -327,6 +334,7 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
         return err;
     flags = spin_lock_irqsave(&state_lock);
     pending = true;
+    pending_unsaved = unsaved;
     pending_cred = who;
     strlcpy(pending_name, user, sizeof pending_name);
     spin_unlock_irqrestore(&state_lock, flags);
@@ -377,12 +385,15 @@ static enum login_result login_graphical(void)
     flags = spin_lock_irqsave(&state_lock);
     login_pid = 0;
     bool done = pending;
-    pending = false;
+    bool unsaved = pending_unsaved;
+    pending = pending_unsaved = false;
     spin_unlock_irqrestore(&state_lock, flags);
     /* S10, enforced here and not only in the login screen: root with the
      * built-in password gets no session, whatever the screen said. (The
-     * kernel never sets `pending` for it; this is the second lock.) */
-    if (done && account_must_change_password(pending_name)) {
+     * kernel never sets `pending` for it; this is the second lock.) The
+     * exception: the new password was given but could not be saved
+     * (unsaved_change) - then root is let in this once. */
+    if (done && !unsaved && account_must_change_password(pending_name)) {
         klog_fail("Session: refused a login as '%s' with the built-in password", pending_name);
         security_event(SECURITY_EVENT_LOGIN_FAILED, UID_NOBODY, process_pid(p), pending_name,
                        "refused: the built-in password must be changed first");
@@ -409,6 +420,26 @@ static enum login_result login_graphical(void)
     }
     klog_info("Session: the login screen ended (exit code %d) without a login", code);
     return LOGIN_NONE;
+}
+
+/*
+ * The forced change was refused AFTER the old password was found right:
+ * the new one could not be saved (a full or read-only disk, out of
+ * memory). Refusing the login then would lock the owner out of their own
+ * machine for as long as the disk stays that way - so they are let in
+ * with the built-in password this once, and it is said loudly. True in
+ * that case.
+ */
+static bool unsaved_change(int err)
+{
+    if (err == 0 || err == -EACCES || err == -EINVAL || err == -EAGAIN)
+        return false;
+    klog_fail("Session: root's new password could not be saved (%s): logged in with the "
+              "built-in one this time; change it with 'passwd'", error_name(err));
+    security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "root",
+                   "new password not saved (%s): logged in with the built-in one",
+                   error_name(err));
+    return true;
 }
 
 /* At the console: wait out a name's wait after wrong passwords, saying
@@ -449,7 +480,11 @@ static bool console_forced_change(const char *name, const char *old_password)
                         : " (kept in memory only: no system disk)");
                 return true;
             }
-            kprintf("Can't change it: %s\n", error_name(err));
+            kprintf("Can't save the new password: %s\n", error_name(err));
+            if (unsaved_change(err)) {
+                kprintf("Logged in with the built-in password this time.\n");
+                return true;
+            }
             return false;
         }
         secure_zero(fresh, sizeof fresh);

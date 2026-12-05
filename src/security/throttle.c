@@ -35,6 +35,11 @@ struct record {
     uint32_t failures;              /* wrong passwords in a row      */
     uint64_t not_before;            /* uptime ms                     */
     uint64_t last_failure;          /* uptime ms                     */
+    /* A check is running right now (throttle_begin .. failed/succeeded):
+     * a second try on the same name waits for its verdict. Without this,
+     * many tries started at the same moment (one `su` per terminal) would
+     * all find "no wait" and be checked side by side. */
+    uint32_t busy;
 };
 
 static struct spinlock throttle_lock = SPINLOCK_INIT("password throttle");
@@ -79,7 +84,7 @@ static size_t bucket_of(const char *name)
 /* Lock held: forget a record nobody failed on for a long time. */
 static void age_locked(struct record *r, uint64_t now)
 {
-    if (r->failures != 0 && now - r->last_failure >= SECURITY_THROTTLE_FORGET_MS)
+    if (r->failures != 0 && !r->busy && now - r->last_failure >= SECURITY_THROTTLE_FORGET_MS)
         memset(r, 0, sizeof *r);
 }
 
@@ -106,6 +111,24 @@ uint64_t throttle_wait_ms(const char *name)
     return left;
 }
 
+uint64_t throttle_begin(const char *name)
+{
+    if (!enabled)
+        return 0;
+    size_t b = bucket_of(name);
+    uint64_t now = now_ms();
+    uint64_t flags = spin_lock_irqsave(&throttle_lock);
+    struct record *r = &records[b];
+    age_locked(r, now);
+    uint64_t left = r->not_before > now ? r->not_before - now : 0;
+    if (left == 0 && r->busy)
+        left = THROTTLE_BUSY_MS;        /* another check of it is running */
+    if (left == 0)
+        r->busy = 1;
+    spin_unlock_irqrestore(&throttle_lock, flags);
+    return left;
+}
+
 uint64_t throttle_failed(const char *name)
 {
     if (!enabled)
@@ -120,6 +143,7 @@ uint64_t throttle_failed(const char *name)
     uint64_t wait = wait_after(r->failures);
     r->last_failure = now;
     r->not_before = now + wait;
+    r->busy = 0;
     spin_unlock_irqrestore(&throttle_lock, flags);
     return wait;
 }

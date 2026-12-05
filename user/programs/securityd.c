@@ -96,8 +96,12 @@ int main(int argc, char **argv)
         }
         if (r == -EINTR)
             return 0;                   /* the kernel is stopping us */
-        if (r <= 0)
-            continue;                   /* timed out, or a passing fault */
+        if (r == 0)
+            continue;                   /* timed out: ask again */
+        if (r < 0) {
+            sleep_ms(100);              /* out of memory, say: don't spin */
+            continue;
+        }
         if (request.size > sizeof request.data) {
             security_service_done(request.id, -EINVAL);
             continue;

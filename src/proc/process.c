@@ -103,6 +103,7 @@ static void free_process(struct process *p)
         thread_detach(p->thread);
     if (p->terminal != NULL)
         terminal_put(p->terminal);
+    security_unprotect(p);      /* S4: no stale "protected" pointer */
     p->magic = 0;
     kfree(p);
 }

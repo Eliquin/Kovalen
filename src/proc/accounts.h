@@ -30,9 +30,12 @@
  * While root still has "toor", logging in as root first asks for a new
  * password (the login screen, the console login); the session refuses to
  * start root's desktop or shell before that (session.c). The one
- * exception is the boot option "test-keep-default-password", which only
- * the scripted live tests' boot entry has (tests/limine-live.conf): the
- * ISO people boot never has it. A forgotten root password is recovered
+ * exception is the boot option "test-keep-default-password", for scripted
+ * tests that drive the login screen with root / toor: their ISO's
+ * limine.conf adds it to the cmdline (or it is typed at the boot menu
+ * with `e`). The ISO people boot never has it, and it gives nobody
+ * anything: it only spares changing a password everyone knows. A
+ * forgotten root password is recovered
  * with the boot option "reset-root-password" (security/security.h).
  *
  * WHERE THEY ARE KEPT

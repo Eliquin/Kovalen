@@ -97,6 +97,8 @@ void security_store_attach(struct filesystem *fs, const char *mount, const char 
 void security_store_detach(void);
 /* "/disk/LearnOS/System" (FILE_PATH_MAX), or false if there is none. */
 bool security_store_path(char *out);
+/* For tests: the attached store's parts (to attach it again after). */
+bool security_store_test_get(struct filesystem **fs_out, char *mount, char *folder);
 
 /*
  * The VFS asks this before changing anything (opening for writing,
@@ -183,6 +185,13 @@ int  security_service_request(uint32_t kind, const char *path, const void *data,
 /* Wake the service: there are events to write. */
 void security_service_kick(void);
 
+/* For tests only: a securityd the test started itself (SPAWN_PROTECTED)
+ * takes the kernel's requests as if the keeper had started it; release
+ * after the test ended it. (The keeper runs once a boot and never stops,
+ * so the tests can't use it.) */
+int  security_service_test_adopt(struct process *p);
+void security_service_test_release(struct process *p);
+
 /* SYS_SECURITY's service operations. */
 int64_t security_service_wait(struct security_request *user_out, uint64_t timeout_ms);
 int64_t security_service_done(uint64_t id, int64_t result);
@@ -208,6 +217,12 @@ int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
  * out for longer than that by someone else's wrong guesses.
  */
 uint64_t throttle_wait_ms(const char *name);
+/* Before checking a password: like throttle_wait_ms, but when it is 0
+ * the name is marked busy until throttle_failed/throttle_succeeded, and
+ * a try that comes meanwhile gets THROTTLE_BUSY_MS - one check of a name
+ * at a time. Every 0 must be followed by one of the two. */
+uint64_t throttle_begin(const char *name);
+#define THROTTLE_BUSY_MS 1000
 uint64_t throttle_failed(const char *name);
 void     throttle_succeeded(const char *name);
 /* For tests: on/off (off in test mode until a test turns it on), and a

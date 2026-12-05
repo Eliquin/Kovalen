@@ -15,7 +15,10 @@
  * WHY APPEND-ONLY
  * Nobody - root included - can change or delete what is in the log: the
  * file is in the security store (store.c refuses every change but the
- * service's), and the service only ever appends. Programs may ADD a line
+ * service's), and the service only ever appends. (Today the VFS does not
+ * yet ask store.c, PLAN.md debt K50: until it does, root's programs can
+ * still change the file, and only file permissions keep others out.)
+ * Programs may ADD a line
  * (SECURITY_REPORT), but the kernel writes who they are in front of it,
  * and limits how many per second, so a program can neither pass for the
  * kernel nor flood real events out of the ring.
@@ -119,6 +122,8 @@ static uint64_t oldest_locked(void)
 size_t security_events_copy(struct security_event *out, size_t max, uint64_t after)
 {
     size_t n = 0;
+    if (after == UINT64_MAX)
+        return 0;                       /* (after + 1 would wrap to the oldest) */
     uint64_t flags = spin_lock_irqsave(&events_lock);
     uint64_t seq = after + 1;
     if (seq < oldest_locked())

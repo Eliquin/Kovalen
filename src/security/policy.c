@@ -5,7 +5,10 @@
  *   /bin               the boot image: read-only, put there by whoever
  *                      made the ISO. Always trusted.
  *   an allowed place   a folder or a file root allowed (`security allow`),
- *                      on the disk it was on at that moment.
+ *                      on the disk it was on at that moment - and the
+ *                      program file there must be root's, writable by
+ *                      nobody else (owner_ok; a USB stick allowed with
+ *                      --removable excepted).
  * Nothing else: not /tmp, not a home folder, not a USB stick, not another
  * disk, not the system disk outside an allowed place. (Programs are boot
  * modules today, debt K13; when installation comes in v0.3, its folder
@@ -102,22 +105,49 @@ static bool removable_device(const char *device)
     return strncmp(device, "usb", 3) == 0;
 }
 
+enum trust {
+    TRUST_NONE,         /* refused                                       */
+    TRUST_BIN,          /* the boot image                                */
+    TRUST_PLACE,        /* an allowed place: the file must also be root's */
+    TRUST_REMOVABLE,    /* an allowed USB stick (root accepted the risk) */
+};
+
 /* The verdict for a program at `path` (normalised) on file system `fs`. */
-static bool trusted(const char *path, const struct filesystem *fs)
+static enum trust trusted(const char *path, const struct filesystem *fs)
 {
     if (strcmp(fs->type, "bootfs") == 0 && fs->read_only && is_under(path, "/bin"))
-        return true;
+        return TRUST_BIN;
     char device[16];
     device_of(fs, device);
-    bool ok = false;
+    enum trust verdict = TRUST_NONE;
     uint64_t flags = spin_lock_irqsave(&policy_lock);
-    for (size_t i = 0; i < place_count && !ok; i++) {
+    for (size_t i = 0; i < place_count && verdict == TRUST_NONE; i++) {
         const struct security_place *p = &places[i];
-        ok = is_under(path, p->path) && strcmp(p->device, device) == 0 &&
-             (!removable_device(device) || (p->flags & SECURITY_ALLOW_REMOVABLE));
+        if (!is_under(path, p->path) || strcmp(p->device, device) != 0)
+            continue;
+        if (!removable_device(device))
+            verdict = TRUST_PLACE;
+        else if (p->flags & SECURITY_ALLOW_REMOVABLE)
+            verdict = TRUST_REMOVABLE;
     }
     spin_unlock_irqrestore(&policy_lock, flags);
-    return ok;
+    return verdict;
+}
+
+/*
+ * In an allowed place (not a USB stick), the program file itself must be
+ * root's, and nobody else may write it. An allowed folder that an
+ * ordinary account can write - a FAT disk belongs to whoever is logged
+ * in, /tmp is everyone's - would otherwise let that account put any
+ * program there and run it: a file they make is THEIRS, so it is refused.
+ * (On a USB stick everything is the logged-in person's; allowing one with
+ * --removable is root accepting exactly that.)
+ */
+static bool owner_ok(enum trust verdict, const struct file_info *info)
+{
+    if (verdict != TRUST_PLACE)
+        return verdict != TRUST_NONE;
+    return info->uid == UID_ROOT && (info->mode & 022) == 0;
 }
 
 static void log_refusal(const char *path, const struct filesystem *fs)
@@ -148,13 +178,20 @@ int exec_policy_load(const char *path, size_t max_size, void **image_out, size_t
     int err = vfs_open(path, FILE_READ, &file);
     if (err < 0)
         return err;
-    if (!exec_policy_open() && !trusted(path, file->fs)) {
+    bool open = exec_policy_open();
+    enum trust verdict = open ? TRUST_BIN : trusted(path, file->fs);
+    if (verdict == TRUST_NONE) {
         log_refusal(path, file->fs);
         vfs_close(file);
         return -EUNTRUSTED;
     }
     struct file_info info;
     err = vfs_fstat(file, &info);
+    if (err == 0 && !owner_ok(verdict, &info)) {
+        log_refusal(path, file->fs);
+        vfs_close(file);
+        return -EUNTRUSTED;
+    }
     if (err == 0 && info.type != FILE_TYPE_FILE)
         err = -EISDIR;
     if (err == 0 && info.size > max_size)
@@ -196,8 +233,14 @@ int exec_policy_check(const char *path)
     err = vfs_open(normal, FILE_READ, &file);
     if (err < 0)
         return err;
-    if (!exec_policy_open() && !trusted(normal, file->fs))
-        err = -EUNTRUSTED;
+    if (!exec_policy_open()) {
+        enum trust verdict = trusted(normal, file->fs);
+        struct file_info info;
+        if (verdict == TRUST_NONE)
+            err = -EUNTRUSTED;
+        else if ((err = vfs_fstat(file, &info)) == 0 && !owner_ok(verdict, &info))
+            err = -EUNTRUSTED;
+    }
     vfs_close(file);
     return err;
 }
