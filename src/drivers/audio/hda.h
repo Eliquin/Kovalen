@@ -168,6 +168,17 @@ struct hda_controller;
 bool hda_command(struct hda_controller *c, struct hda_codec *codec, uint8_t nid,
                  uint32_t verb, uint32_t *response);
 
+/* Tests (pci_msi_test.c): the controller in use, and its interrupt. */
+struct hda_interrupt_info {
+    bool     present;
+    bool     irq;               /* answers arrive by interrupt               */
+    int      mode;              /* enum pci_msi_mode                         */
+    uint64_t interrupts;
+    uint64_t verbs;             /* sent through the command ring             */
+    uint64_t waits;             /* times a verb's answer was slept for       */
+};
+void hda_test_interrupt_info(struct hda_interrupt_info *out);
+
 /* Read the codec's widget graph (and name). False: not an audio codec, or
  * it stopped answering. */
 bool hda_codec_probe(struct hda_controller *c, struct hda_codec *codec);

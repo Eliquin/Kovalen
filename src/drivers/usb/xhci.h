@@ -33,4 +33,16 @@ enum {
 };
 int xhci_start_fake(volatile uint8_t *regs, size_t size, struct xhci_fake_pages *kept);
 
+/* For the tests: the first controller's interrupts (pci_msi.h) and how
+ * often its thread woke up. present = false if there is none (yet). */
+#include <stdbool.h>
+struct xhci_interrupt_info {
+    bool     present;
+    int      mode;                      /* enum pci_msi_mode               */
+    bool     irq;                       /* the thread waits for interrupts */
+    uint64_t interrupts;
+    uint64_t wakeups;                   /* the serving thread's loop       */
+};
+void xhci_test_interrupt_info(struct xhci_interrupt_info *out);
+
 #endif

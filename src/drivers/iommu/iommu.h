@@ -31,7 +31,11 @@
  *     on at all, for the same reason.
  *   - Faults (a device touching what it may not) are read by a small
  *     thread, logged with the device, the address and the reason, and
- *     rate-limited.
+ *     rate-limited. The unit's fault interrupt wakes the thread at once
+ *     (K65); without it (no local APIC, "msi=off") it looks every 100 ms,
+ *     with it every second as a safety net - and if that net ever finds
+ *     faults the interrupt did not announce, twice, the interrupt is
+ *     switched off with a log line and the 100 ms polling comes back.
  *   - The device address of a DMA buffer is its physical address: the
  *     private page tables map each buffer at the same address it has in
  *     RAM ("identity" mapping, only for what was given). Drivers must
@@ -39,8 +43,17 @@
  *   - "iommu=off" on the kernel command line: no unit is touched at all.
  *     "iommu=lax": devices nobody claimed keep passthrough (for finding
  *     out whether a problem on real hardware is the lockdown).
- * Interrupt remapping is left off (see the debt register, K60): MSI and
- * MSI-X messages are not DMA in VT-d's eyes and keep working unchanged.
+ *   - INTERRUPT REMAPPING (K60, iommu_ir.h): where a unit can remap
+ *     interrupts (and "intremap=off" is not given), iommu_init gives it an
+ *     empty remapping table through the invalidation queue, but leaves
+ *     remapping OFF. The first device that switches to MSI and can prove
+ *     an interrupt (drivers/pci_msi.c) is the test: remapping goes on, the
+ *     device's interrupt is sent through an entry of the table, and only
+ *     if it arrives does remapping stay on. If not, it goes off for the
+ *     rest of the boot (logged) and every device uses plain messages.
+ *     While on, every message interrupt of a guarded device must name an
+ *     entry made for that very device; anything else is refused and
+ *     logged as a fault - never fatal.
  */
 #ifndef DRIVERS_IOMMU_IOMMU_H
 #define DRIVERS_IOMMU_IOMMU_H
@@ -87,17 +100,21 @@ int  iommu_map(const struct pci_device *dev, uint64_t iova, phys_addr_t phys, si
  * mapped. */
 int  iommu_unmap(const struct pci_device *dev, uint64_t iova, size_t pages);
 
-/* One refused DMA access, as the IOMMU recorded it. */
+/* One refused DMA access or interrupt, as the IOMMU recorded it. */
 struct iommu_fault {
     uint8_t  bus, devfn;        /* the device (its requester id)            */
     uint64_t address;           /* the page it tried to reach               */
     uint8_t  reason;            /* VT-d fault reason code                   */
     bool     write;             /* a write (else a read)                    */
+    bool     interrupt;         /* an interrupt refused by remapping (reason
+                                   0x20 and up); then `index` is the entry  */
+    uint16_t index;
 };
 
 /* Read and clear every unit's fault records now (the fault thread does
- * this every 100 ms; the tests call it to see at once). Returns how many
- * new faults there were. */
+ * this when the fault interrupt wakes it, or every 100 ms without one;
+ * the tests call it to see at once). Returns how many new faults there
+ * were. */
 size_t iommu_poll_faults(void);
 
 /* The most recent fault; false if there was none. */
@@ -114,10 +131,56 @@ struct iommu_stats {
     size_t   devices_passthrough;
     size_t   devices_untranslated;
     uint64_t faults;            /* recorded since boot                      */
+    uint64_t interrupt_faults;  /* of those, interrupts refused by remapping */
     uint64_t faults_not_logged; /* beyond the log's rate limit              */
     uint64_t mapped_pages;      /* in all private domains                   */
     uint64_t table_pages;       /* page table and context table pages       */
+    size_t   units_remapping;   /* interrupt remapping on                   */
+    size_t   remap_entries;     /* remapping table entries in use           */
+    bool     fault_interrupt;   /* faults arrive by interrupt (K65)         */
+    uint64_t fault_interrupts;  /* how many came                            */
 };
 void iommu_get_stats(struct iommu_stats *out);
+
+/* ---- interrupt remapping (K60), for drivers/pci_msi.c ------------------- */
+
+enum iommu_ir_state {
+    IOMMU_IR_OFF,               /* no remapping for this device              */
+    IOMMU_IR_UNDECIDED,         /* ready, waiting for the first proof        */
+    IOMMU_IR_TRIAL,             /* on, while that proof runs                 */
+    IOMMU_IR_ON,
+};
+enum iommu_ir_state iommu_ir_state(const struct pci_device *dev);
+
+/* Switch remapping on for the proof of dev's interrupt. False (state
+ * OFF afterwards) if the unit would not switch it on. */
+bool iommu_ir_trial_begin(const struct pci_device *dev);
+enum iommu_ir_trial_result {
+    IOMMU_IR_TRIAL_PROVEN,      /* the interrupt came through: stays on      */
+    IOMMU_IR_TRIAL_FAILED,      /* it did not: off for good                  */
+    IOMMU_IR_TRIAL_ABORTED,     /* no proof either way: off, still undecided */
+};
+void iommu_ir_trial_end(const struct pci_device *dev, enum iommu_ir_trial_result result,
+                        const char *who);
+
+/*
+ * An entry for one vector of `dev`: interrupts naming it go to `vector`
+ * on the CPU with `apic_id`, and only dev may use it. 1: remapped,
+ * *handle is the entry (iommu_ir_message() gives the device's message);
+ * 0: remapping is off for this device, use a plain message; -ENOSPC.
+ */
+int  iommu_ir_map(const struct pci_device *dev, uint8_t vector, uint32_t apic_id,
+                  uint16_t *handle);
+/* Empty the entry again (the device must not use it any more). */
+void iommu_ir_unmap(const struct pci_device *dev, uint16_t handle);
+
+/* The tests: an entry as the unit sees it; switching remapping off and on
+ * again (0, or -ENODEV if no unit remaps, -EIO if the unit refused). */
+bool iommu_ir_entry(const struct pci_device *dev, uint16_t handle, uint64_t *low,
+                    uint64_t *high);
+int  iommu_ir_test_cycle(void);
+
+/* "intremap=off" on the command line. */
+bool iommu_ir_disabled_by_boot_option(void);
 
 #endif

@@ -17,6 +17,7 @@
 #include "drivers/iommu/iommu.h"
 #include "drivers/iommu/iommu_pt.h"
 #include "drivers/iommu/dmar.h"
+#include "drivers/iommu/iommu_ir.h"
 #include "drivers/pci.h"
 #include "drivers/timer.h"
 #include "mm/dma.h"
@@ -510,17 +511,19 @@ static bool fault_is(const struct pci_device *edu, uint64_t before, phys_addr_t 
     struct iommu_stats s;
     iommu_get_stats(&s);
     struct iommu_fault f;
-    return s.faults > before && iommu_last_fault(&f) && f.bus == edu->bus &&
+    return s.faults - s.interrupt_faults > before && iommu_last_fault(&f) && f.bus == edu->bus &&
            f.devfn == (edu->slot << 3 | edu->function) && f.address == page && f.write &&
            (f.reason == 0x05 || f.reason == 0x02 || f.reason == 0x06);
 }
 
+/* DMA faults only: interrupts refused by remapping (pci_msi_test.c
+ * provokes one) are another story. */
 static uint64_t faults_now(void)
 {
     iommu_poll_faults();
     struct iommu_stats s;
     iommu_get_stats(&s);
-    return s.faults;
+    return s.faults - s.interrupt_faults;
 }
 
 KTEST(iommu_stops_a_device_writing_outside_its_memory)
@@ -552,10 +555,25 @@ KTEST(iommu_stops_a_device_writing_outside_its_memory)
     uint8_t *v = phys_to_virt(victim);
     memset(v, 0xA5, PAGE_SIZE);
 
-    /* 1. Blocked: a write to it is refused, the page untouched. */
+    /* 1. Blocked: a write to it is refused, the page untouched - and the
+     * unit says so by its fault interrupt (K65), when it has one. */
+    struct iommu_stats stats;
+    iommu_get_stats(&stats);
+    uint64_t fault_interrupts = stats.fault_interrupts;
     uint64_t before = faults_now();
     KCHECK(edu_copy(regs, victim + 64, 64, true));
     KCHECK(all_bytes(v, PAGE_SIZE, 0xA5));
+    if (stats.fault_interrupt) {
+        uint64_t deadline = timer_uptime_ms() + 1000;
+        do {
+            iommu_get_stats(&stats);
+            if (stats.fault_interrupts > fault_interrupts)
+                break;
+            thread_sleep_ms(1);
+        } while (timer_uptime_ms() < deadline);
+        KCHECK(stats.fault_interrupt);
+        KCHECK(stats.fault_interrupts > fault_interrupts);
+    }
     KCHECK(fault_is(edu, before, victim));
 
     /* 2. Given a buffer, the device works - inside it. (Its first DMA
@@ -607,4 +625,82 @@ KTEST(iommu_stops_a_device_writing_outside_its_memory)
     pci_write16(edu, 0x04, command | 0x0400);     /* as it was, INTx kept off (K66) */
     vmm_unmap_physical((void *)regs, PAGE_SIZE);
     pmm_free_page(victim);
+}
+
+/* ---- interrupt remapping: the formats (K60) -------------------------------------- */
+
+KTEST(iommu_remapping_entries_and_messages_are_encoded_bit_by_bit)
+{
+    /* xAPIC mode: vector 0x41 to APIC id 3; the 8-bit id in bits 40-47. */
+    uint64_t low = iommu_irte_low(0x41, 3, false);
+    KCHECK_EQ(low, 0x0000030000410001ull);
+    /* x2APIC mode: the whole 32-bit id in bits 32-63. */
+    KCHECK_EQ(iommu_irte_low(0xEF, 0x12345, true), 0x0001234500EF0001ull);
+    /* Fixed, edge, physical, faults recorded, not posted: all zero. */
+    KCHECK_EQ(low & 0xFFFEull, 0);
+    KCHECK_EQ(low & (1ull << 15), 0);
+    /* Only 00:1f.3 may use it: source id, SQ 0, SVT 1. */
+    KCHECK_EQ(iommu_irte_high(0x00FB), 0x00000000000400FBull);
+
+    /* The message for a handle, and back; bit 15 of the handle goes to
+     * address bit 2. */
+    uint16_t handles[] = { 1, 2, 0x7FFF, 0x8000, 0xFFFF, 255 };
+    for (size_t i = 0; i < sizeof handles / sizeof handles[0]; i++) {
+        uint64_t address;
+        uint32_t data;
+        iommu_ir_message(handles[i], &address, &data);
+        KCHECK_EQ(data, 0);
+        KCHECK_EQ(address & 0xFFF00000ull, 0xFEE00000ull);
+        KCHECK(address & (1u << 4));                 /* remappable       */
+        KCHECK_EQ(address & (1u << 3), 0);           /* no subhandle     */
+        uint16_t back;
+        KCHECK(iommu_ir_handle_of(address, &back));
+        KCHECK_EQ(back, handles[i]);
+    }
+    uint64_t address;
+    uint32_t data;
+    iommu_ir_message(5, &address, &data);
+    KCHECK_EQ(address, 0xFEE000B0ull);
+    /* A plain message is not a handle. */
+    uint16_t h;
+    KCHECK(!iommu_ir_handle_of(0xFEE01000ull, &h));
+    KCHECK(!iommu_ir_handle_of(0xFED00010ull, &h));
+}
+
+KTEST(iommu_remapping_table_allocator_never_gives_entry_0)
+{
+    struct iommu_irt_bitmap b;
+    memset(&b, 0, sizeof b);
+    KCHECK_EQ(iommu_irt_in_use(&b), 0);
+    KCHECK_EQ(iommu_irt_alloc(&b), 1);
+    KCHECK_EQ(iommu_irt_alloc(&b), 2);
+    iommu_irt_free(&b, 1);
+    KCHECK_EQ(iommu_irt_alloc(&b), 1);              /* the lowest free one */
+    for (int i = 3; i < IOMMU_IRT_ENTRIES; i++)
+        KCHECK_EQ(iommu_irt_alloc(&b), i);
+    KCHECK_EQ(iommu_irt_in_use(&b), IOMMU_IRT_ENTRIES - 1);
+    KCHECK_EQ(iommu_irt_alloc(&b), -ENOSPC);        /* full: 0 stays out */
+    iommu_irt_free(&b, 0);                          /* ignored */
+    iommu_irt_free(&b, IOMMU_IRT_ENTRIES);          /* ignored */
+    KCHECK_EQ(iommu_irt_in_use(&b), IOMMU_IRT_ENTRIES - 1);
+    iommu_irt_free(&b, 200);
+    KCHECK_EQ(iommu_irt_alloc(&b), 200);
+}
+
+KTEST(iommu_remapping_switches_off_and_on_again)
+{
+    /* Only where remapping is on (the intremap=on run): off and on with
+     * the same table; the entries in use stay. */
+    struct iommu_stats s;
+    iommu_get_stats(&s);
+    if (s.units_remapping == 0) {
+        KCHECK_EQ(iommu_ir_test_cycle(), -ENODEV);
+        return;
+    }
+    size_t entries = s.remap_entries;
+    KCHECK(entries >= 1);                           /* some driver's vector */
+    KCHECK_EQ(iommu_ir_test_cycle(), 0);
+    iommu_get_stats(&s);
+    KCHECK(s.units_remapping >= 1);
+    KCHECK_EQ(s.remap_entries, entries);
 }

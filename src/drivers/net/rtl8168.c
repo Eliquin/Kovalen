@@ -36,6 +36,7 @@
  */
 #include "drivers/net/netdev.h"
 #include "drivers/pci.h"
+#include "drivers/pci_msi.h"
 #include "drivers/timer.h"
 #include "arch/x86_64/idt.h"
 #include "arch/x86_64/cpu.h"
@@ -84,7 +85,9 @@
 #define INT_RX_NO_DESC  0x0010
 #define INT_LINK_CHANGE 0x0020
 #define INT_RX_FIFO     0x0040
+#define INT_SOFTWARE    0x0100          /* set by TXPOLL_SOFTWARE: a test       */
 #define INT_SYSTEM_ERR  0x8000
+#define TXPOLL_SOFTWARE 0x01            /* "FSWInt": raise INT_SOFTWARE         */
 #define INT_WANTED      (INT_RX_OK | INT_RX_ERR | INT_RX_NO_DESC | INT_LINK_CHANGE | \
                          INT_RX_FIFO | INT_SYSTEM_ERR)
 
@@ -166,6 +169,7 @@ struct rtl {
     uint32_t rx_next, tx_next;
     struct spinlock tx_lock;
     int irq;
+    struct pci_msi msi;                 /* MSI, if it proved itself            */
     const char *phy_note;               /* what phy_power_up did, or NULL      */
 };
 
@@ -374,6 +378,52 @@ static bool rtl_irq(void *context)
     return true;
 }
 
+/* By message: the vector is the chip's alone. */
+static void rtl_msi_interrupt(void *context)
+{
+    struct rtl *r = context;
+    uint16_t status = r16(r, REG_INTRSTATUS);
+    if (status != 0xFFFF)
+        w16(r, REG_INTRSTATUS, status);         /* acknowledge: the next edge */
+    __atomic_fetch_add(&r->dev.interrupts, 1, __ATOMIC_RELAXED);
+    netdev_kick();
+}
+
+/* The proof: the chip's own "software interrupt". */
+static bool rtl_prove(void *context)
+{
+    struct rtl *r = context;
+    w8(r, REG_TXPOLL, TXPOLL_SOFTWARE);
+    return true;
+}
+
+/* MSI if the chip proves it (it has it since the RTL8168B). True: on. */
+static bool rtl_msi_setup(struct rtl *r)
+{
+    char name[24];
+    ksnprintf(name, sizeof name, "rtl8168 %02x:%02x.%u", r->pci->bus, r->pci->slot,
+              r->pci->function);
+    struct pci_msi_request req = {
+        .name = name, .vectors = 1, .min_vectors = 1, .allow_msi = true,
+        .handlers = { rtl_msi_interrupt }, .contexts = { r },
+        .cpu = -1, .prove = rtl_prove, .prove_context = r,
+    };
+    w16(r, REG_INTRSTATUS, 0xFFFF);
+    w16(r, REG_INTRMASK, INT_WANTED | INT_SOFTWARE);
+    const char *why;
+    int err = pci_msi_enable(&r->msi, r->pci, &req, &why);
+    if (err < 0) {
+        w16(r, REG_INTRMASK, 0);
+        w16(r, REG_INTRSTATUS, 0xFFFF);
+        if (err != -ENODEV)
+            klog_warn("%s: no message interrupts (%s); its interrupt line as before", name,
+                      why);
+        return false;
+    }
+    w16(r, REG_INTRMASK, INT_WANTED);
+    return true;
+}
+
 /* ----------------------------------------------------------- starting -- */
 
 static bool wait_reset(struct rtl *r)
@@ -545,7 +595,9 @@ int rtl8168_probe(const struct pci_device *pci)
         return -1;
     }
 
-    if (pci->irq_line < 16 && irq_register_shared(pci->irq_line, rtl_irq, r) == 0) {
+    if (rtl_msi_setup(r)) {
+        dev->has_irq = true;
+    } else if (pci->irq_line < 16 && irq_register_shared(pci->irq_line, rtl_irq, r) == 0) {
         r->irq = pci->irq_line;
         dev->has_irq = true;
         pci_intx(pci, true);            /* a handler is there now (K66) */
@@ -559,7 +611,11 @@ int rtl8168_probe(const struct pci_device *pci)
                 r->xid, r->family ? "" : ": treated as a recent one");
     if (r->phy_note != NULL)
         klog_detail("%s", r->phy_note);
-    if (r->irq >= 0)
+    char how[80];
+    if (r->msi.mode != PCI_MSI_OFF) {
+        pci_msi_describe(&r->msi, how, sizeof how);
+        klog_detail("Interrupts by %s", how);
+    } else if (r->irq >= 0)
         klog_detail("Interrupts on IRQ %d", r->irq);
     else
         klog_detail("No interrupt line: the driver polls");

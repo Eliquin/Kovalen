@@ -20,9 +20,15 @@
  * in 512-byte sectors; with 4096-byte blocks we read whole blocks into the
  * bounce buffer and copy out what was asked.
  *
- * POLLING: we watch the completion queue instead of using interrupts (the
- * SSD's interrupts are MSI-X, which Kovalen doesn't set up). A command
- * takes from tens of microseconds to a few milliseconds.
+ * INTERRUPTS: each queue has its own MSI-X vector (admin: 0, I/O: 1), or
+ * both share one MSI vector. A waiting thread spins briefly (most
+ * commands finish in microseconds), then sleeps until the queue's
+ * interrupt - at most 10 ms at a time, looking at the queue again after
+ * each, so a lost interrupt costs time, never the answer. The interrupt
+ * must prove itself first (pci_msi.h: the admin queue's with an Identify,
+ * the I/O queue's with a read of block 0); without it, or with "msi=off",
+ * the driver polls as before: spinning, then a 1 ms sleep per look. A
+ * command takes from tens of microseconds to a few milliseconds.
  *
  * SAFETY: NVMe disks are READ-ONLY unless the boot command line says
  * "nvme=rw". The SSD of a laptop holds its real operating system: Kovalen
@@ -32,7 +38,9 @@
 #include <stdbool.h>
 #include "drivers/nvme.h"
 #include "drivers/pci.h"
+#include "drivers/pci_msi.h"
 #include "drivers/timer.h"
+#include "sync/semaphore.h"
 #include "block/block.h"
 #include "boot/boot_info.h"
 #include "mm/dma.h"
@@ -51,6 +59,7 @@
 #define REG_CAP     0x00
 #define REG_VS      0x08
 #define REG_INTMS   0x0C    /* interrupt mask set: 1 bits mask vectors */
+#define REG_INTMC   0x10    /* interrupt mask clear (not with MSI-X)  */
 #define REG_CC      0x14
 #define REG_CSTS    0x1C
 #define REG_AQA     0x24
@@ -100,6 +109,8 @@ struct queue {
     uint16_t next_command;                  /* command IDs, per queue */
     uint8_t  phase;
     volatile uint32_t *sq_doorbell, *cq_doorbell;
+    bool     irq;                           /* wait for its interrupt     */
+    struct semaphore done;                  /* its interrupt came         */
 };
 
 struct nvme {
@@ -116,8 +127,16 @@ struct nvme {
     phys_addr_t prp_list_phys;
     uint32_t block_shift;                   /* 9 (512) or 12 (4096) */
     uint32_t max_blocks;                    /* per command */
+    struct pci_msi msi;                     /* interrupts (pci_msi.h)     */
+    unsigned io_vector;                     /* the I/O queue's: 0 or 1    */
+    unsigned io_cq_vectors;                 /* vectors when its completion
+                                               queue was made with one; 0:
+                                               made without interrupts    */
+    uint64_t commands, sleeps;              /* for the tests' figures     */
     struct block_device device;
 };
+
+static struct nvme *first_disk;             /* for the tests              */
 
 static size_t disk_count;
 
@@ -167,6 +186,8 @@ static bool queue_init(struct nvme *n, struct queue *q, uint16_t id)
     q->tail = q->head = 0;
     q->phase = 1;
     q->id = id;
+    q->irq = false;
+    semaphore_init(&q->done, 0, "nvme queue");
     uint32_t stride = 4u << ((rd64(n, REG_CAP) >> 32) & 0xF);
     q->sq_doorbell = (volatile uint32_t *)(n->regs + 0x1000 + (2 * id) * stride);
     q->cq_doorbell = (volatile uint32_t *)(n->regs + 0x1000 + (2 * id + 1) * stride);
@@ -182,7 +203,12 @@ static int submit(struct nvme *n, struct queue *q, struct command *c, uint32_t *
     memcpy((void *)slot, c, sizeof *c);
     q->tail = (uint16_t)((q->tail + 1) % QUEUE_ENTRIES);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    /* Interrupts of earlier commands that were seen by spinning: forget
+     * them, so the wait below sleeps for this command's. */
+    while (semaphore_trydown(&q->done))
+        ;
     *q->sq_doorbell = q->tail;
+    n->commands++;
 
     uint64_t deadline = timer_deadline_ms(n->timeout_ms);
     uint32_t spins = 0;
@@ -208,15 +234,99 @@ static int submit(struct nvme *n, struct queue *q, struct command *c, uint32_t *
                 return -1;
             continue;
         }
-        if (timer_ticks() >= deadline)
+        uint64_t now = timer_ticks();
+        if (now >= deadline)
             return -1;
+        if (q->irq) {
+            /* A short spin for the quick ones, then sleep until the
+             * interrupt (10 ms at most: a lost one only costs time). */
+            if (++spins < 500) {
+                cpu_relax();
+                continue;
+            }
+            n->sleeps++;
+            uint64_t wait = deadline - now < 10 ? deadline - now : 10;
+            (void)semaphore_down_timeout(&q->done, wait);
+            continue;
+        }
         /* Most commands finish within microseconds, a big read in a few
          * hundred: spin first (a sleep costs a whole millisecond). */
-        if (++spins < 50000)
+        if (++spins < 50000) {
             cpu_relax();
-        else
+        } else {
+            n->sleeps++;
             thread_sleep_ms(1);
+        }
     }
+}
+
+/* ---- interrupts ------------------------------------------------------- */
+
+/* MSI-X: one vector per queue. */
+static void queue_interrupt(void *context)
+{
+    struct queue *q = context;
+    semaphore_up(&q->done);
+}
+
+/* MSI: one vector for both queues. */
+static void shared_interrupt(void *context)
+{
+    struct nvme *n = context;
+    semaphore_up(&n->admin.done);
+    semaphore_up(&n->io.done);
+}
+
+static int admin_identify(struct nvme *n, uint32_t cns, uint32_t nsid);
+
+/* The proof: Identify (harmless, read-only) makes the admin queue's
+ * vector fire. Plain MSI is masked by INTMS until cleared (MSI-X ignores
+ * both registers, and must not be sent them). */
+static bool prove_admin(void *context)
+{
+    struct nvme *n = context;
+    if (n->msi.mode == PCI_MSI_MSI)
+        wr32(n, REG_INTMC, 0xFFFFFFFFu);
+    return admin_identify(n, 1, 0) == 0;
+}
+
+/* Switch to interrupts if they work; else (or with msi=off) poll as
+ * before, with every vector masked in the controller. The admin queue
+ * exists, the I/O queue may. Lock held or setup. True: interrupts on. */
+static bool interrupts_setup(struct nvme *n)
+{
+    char name[24];
+    ksnprintf(name, sizeof name, "NVMe %02x:%02x.%u", n->pci->bus, n->pci->slot,
+              n->pci->function);
+    struct pci_msi_request r = {
+        .name = name, .vectors = 2, .min_vectors = 1,
+        .allow_msix = true, .allow_msi = true,
+        .handlers = { queue_interrupt, queue_interrupt },
+        .contexts = { &n->admin, &n->io },
+        .labels = { "admin", "I/O" },
+        .cpu = -1,
+        .prove = prove_admin, .prove_context = n, .prove_vector = 0,
+    };
+    /* Plain MSI has one vector for both queues. */
+    struct pci_msi_caps caps;
+    if (pci_msi_caps(n->pci, &caps) && caps.msix_at == 0) {
+        r.vectors = 1;
+        r.handlers[0] = shared_interrupt;
+        r.contexts[0] = n;
+        r.labels[0] = NULL;
+    }
+    const char *why;
+    int err = pci_msi_enable(&n->msi, n->pci, &r, &why);
+    if (err < 0) {
+        wr32(n, REG_INTMS, 0xFFFFFFFFu);
+        if (err == -ENODEV)
+            klog_detail("%s: polled (%s)", name, why);
+        else
+            klog_warn("%s: no interrupts (%s); polled as before", name, why);
+        return false;
+    }
+    n->admin.irq = true;
+    return true;
 }
 
 /* Point the command at `bytes` of the bounce buffer (PRP1, PRP2/list). */
@@ -419,10 +529,12 @@ static bool setup(const struct pci_device *pci)
         goto fail;
     }
 
-    /* Turn it off, give it the admin queues, turn it on. */
+    /* Turn it off, give it the admin queues, turn it on. (MSI-X on but
+     * held back first: see pci_msi_prepare.) */
     wr32(n, REG_CC, rd32(n, REG_CC) & ~CC_ENABLE);
     if (!wait_ready(n, false))
         goto fail;
+    pci_msi_prepare(pci);
     if (!queue_init(n, &n->admin, 0))
         goto fail;
     wr32(n, REG_AQA, (QUEUE_ENTRIES - 1) << 16 | (QUEUE_ENTRIES - 1));
@@ -434,14 +546,19 @@ static bool setup(const struct pci_device *pci)
                   pci->function);
         goto fail;
     }
-    /* We poll. The admin queue always asks for interrupts, so mask them
-     * in the controller too (pci_enable already keeps INTx off: K66). */
-    wr32(n, REG_INTMS, 0xFFFFFFFFu);
-
     n->bounce =dma_alloc_coherent(n->pci, BOUNCE_BYTES, 0, &n->bounce_phys);
     n->prp_list = dma_alloc_coherent(n->pci, PAGE_SIZE, 0, &n->prp_list_phys);
     if (n->bounce == NULL || n->prp_list == NULL)
         goto fail;
+    /* The I/O queue's doorbells and semaphore, before an interrupt can
+     * name it (its vector's handler is given &n->io). */
+    if (!queue_init(n, &n->io, 1))
+        goto fail;
+
+    /* Interrupts, if they prove themselves; else polling (pci_enable
+     * already keeps INTx off: K66; interrupts_setup masks the vectors). */
+    bool interrupts = interrupts_setup(n);
+    n->io_vector = interrupts && n->msi.count >= 2 ? 1 : 0;
 
     /* Who are you? (model, largest transfer) */
     if (admin_identify(n, 1, 0) != 0)
@@ -474,14 +591,15 @@ static bool setup(const struct pci_device *pci)
 
     /* One I/O queue pair: completion queue first, then submission. */
     uint32_t entries = QUEUE_ENTRIES <= max_entries ? QUEUE_ENTRIES : max_entries;
-    if (entries != QUEUE_ENTRIES || !queue_init(n, &n->io, 1))
+    if (entries != QUEUE_ENTRIES)
         goto fail;
     struct command c;
     memset(&c, 0, sizeof c);
     c.opcode = ADMIN_CREATE_CQ;
     c.prp1 = n->io.cq_phys;
     c.cdw10 = (QUEUE_ENTRIES - 1) << 16 | 1;
-    c.cdw11 = 1;                            /* physically contiguous, no interrupt */
+    /* Physically contiguous; with interrupts: enabled, on io_vector. */
+    c.cdw11 = 1u | (interrupts ? 2u | n->io_vector << 16 : 0);
     if (submit(n, &n->admin, &c, NULL) != 0)
         goto fail;
     memset(&c, 0, sizeof c);
@@ -491,6 +609,24 @@ static bool setup(const struct pci_device *pci)
     c.cdw11 = 1u << 16 | 1;                 /* completion queue 1, contiguous */
     if (submit(n, &n->admin, &c, NULL) != 0)
         goto fail;
+
+    /* The I/O queue's interrupt proves itself with a read of block 0
+     * (reading only: the disk may hold another system). */
+    if (interrupts) {
+        uint64_t before = pci_msi_count(&n->msi, n->io_vector);
+        if (io_blocks(n, false, 0, 1) == 0) {
+            uint64_t deadline = timer_uptime_ms() + 100;
+            while (pci_msi_count(&n->msi, n->io_vector) == before &&
+                   timer_uptime_ms() <= deadline)
+                thread_sleep_ms(1);
+        }
+        n->io.irq = pci_msi_count(&n->msi, n->io_vector) != before;
+        if (n->io.irq)
+            n->io_cq_vectors = n->msi.count;
+        if (!n->io.irq)
+            klog_warn("NVMe %02x:%02x.%u: the I/O queue's interrupt did not arrive; that "
+                      "queue is polled", pci->bus, pci->slot, pci->function);
+    }
 
     struct block_device *d = &n->device;
     ksnprintf(d->name, sizeof d->name, "nvme%lu", (uint64_t)disk_count);
@@ -514,15 +650,74 @@ static bool setup(const struct pci_device *pci)
             size, d->read_only ? ", read-only (boot option nvme=rw to write)" : "");
     if (n->block_shift != 9)
         klog_detail("%u-byte blocks", 1u << n->block_shift);
+    if (interrupts) {
+        char how[80];
+        pci_msi_describe(&n->msi, how, sizeof how);
+        klog_detail("%s: interrupts by %s%s", d->name, how,
+                    n->io.irq ? "" : " (I/O queue polled)");
+    }
+    if (first_disk == NULL)
+        first_disk = n;
     if (block_scan_partitions(d) > 0)
         block_log_partitions(d);
     return true;
 
 fail:
-    /* Leave the controller off; the memory is a few pages, kept. */
+    /* Leave the controller off; the memory is a few pages, kept. The
+     * interrupts go first: the vectors' handlers point into n. */
+    n->admin.irq = n->io.irq = false;
+    pci_msi_disable(&n->msi);
+    pci_msi_unprepare(pci);
     if (n->regs != NULL)
         wr32(n, REG_CC, rd32(n, REG_CC) & ~CC_ENABLE);
     return false;
+}
+
+void nvme_test_interrupt_info(struct nvme_interrupt_info *out)
+{
+    memset(out, 0, sizeof *out);
+    struct nvme *n = first_disk;
+    if (n == NULL)
+        return;
+    mutex_lock(&n->lock);
+    out->present = true;
+    out->mode = n->msi.mode;
+    out->vectors = n->msi.count;
+    out->admin_irq = n->admin.irq;
+    out->io_irq = n->io.irq;
+    out->admin_interrupts = pci_msi_count(&n->msi, 0);
+    out->io_interrupts = pci_msi_count(&n->msi, n->io_vector);
+    out->commands = n->commands;
+    out->sleeps = n->sleeps;
+    mutex_unlock(&n->lock);
+}
+
+struct pci_msi *nvme_test_msi(void)
+{
+    return first_disk != NULL ? &first_disk->msi : NULL;
+}
+
+struct block_device *nvme_test_block_device(void)
+{
+    return first_disk != NULL ? &first_disk->device : NULL;
+}
+
+int nvme_test_redo_interrupts(bool lose_proof)
+{
+    struct nvme *n = first_disk;
+    if (n == NULL)
+        return -ENODEV;
+    mutex_lock(&n->lock);
+    n->admin.irq = n->io.irq = false;
+    pci_msi_disable(&n->msi);
+    if (lose_proof)
+        pci_msi_test_lose_next_proof(n->pci);
+    bool interrupts = interrupts_setup(n);
+    /* The I/O queue was created with its vector at boot: it may wait for
+     * interrupts again only if that vector exists again. */
+    n->io.irq = interrupts && n->io_cq_vectors != 0 && n->msi.count == n->io_cq_vectors;
+    mutex_unlock(&n->lock);
+    return 0;
 }
 
 size_t nvme_init(void)
