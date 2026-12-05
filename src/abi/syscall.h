@@ -164,6 +164,13 @@ enum syscall_number {
     /* Sockets (abi/socket.h): TCP and UDP over IPv4, as handles. (67-69
      * are taken by other work; the numbers are what programs rely on.) */
     SYS_SOCKET          = 70, /* (uint32_t op = SOCKET_*, a, b, c, d)    -> see abi/socket.h */
+    /* More threads in one program, and the futexes their locks sleep on
+     * (abi/thread.h). */
+    SYS_THREAD          = 71, /* (uint32_t op = THREAD_*, a, b, c, d)    -> see abi/thread.h */
+    SYS_FUTEX           = 72, /* (uint32_t op = FUTEX_*, uint32_t *address, a, b) -> see abi/thread.h */
+    /* Priorities, suspend and resume (abi/thread.h): owner or root;
+     * only root raises a program above normal. (73 is taken by other work.) */
+    SYS_SCHED           = 74, /* (uint32_t op = SCHED_*, int64_t pid, a)  -> see abi/thread.h */
     SYS_COUNT
 };
 
@@ -230,6 +237,7 @@ struct port_message_info {
  *   display                HUNG_UP  = taken back (Ctrl+Alt+Backspace)
  *   terminal               READABLE = the shell printed something
  *                          HUNG_UP  = the shell has ended
+ *   thread (abi/thread.h)  READABLE = the thread has ended
  *   socket (abi/socket.h)  READABLE = data, a connection to accept, or
  *                                     the end of the stream / an error
  *                          WRITABLE = room to send; a connect finished
@@ -286,7 +294,7 @@ struct process_entry {
     int32_t  exit_code;             /* FINISHED only (EXIT_KILLED, ...)    */
     uint64_t memory_bytes;          /* private memory: image, stack, heap  */
     uint32_t handles;               /* open handles                        */
-    uint32_t threads;               /* 1 while running (one thread per program), 0 when finished */
+    uint32_t threads;               /* its threads now (SYS_THREAD); 0 when finished */
     uint64_t cpu_time_ms;           /* CPU time used, all its life         */
     uint64_t start_ms;              /* uptime (SYS_UPTIME) when it started */
     uint32_t flags;                 /* PROCESS_ENTRY_* below               */
@@ -296,6 +304,10 @@ struct process_entry {
 #define PROCESS_ENTRY_FINISHED   1u
 #define PROCESS_ENTRY_SYSTEM     (1u << 0)  /* flags: loaded from /bin (the boot image) */
 #define PROCESS_ENTRY_FOREGROUND (1u << 1)  /* flags: owns the keyboard (or its ancestor does) */
+#define PROCESS_ENTRY_SUSPENDED  (1u << 2)  /* flags: stopped by SCHED_SUSPEND */
+/* flags bits 8-9: its priority (PRIORITY_* in abi/thread.h). */
+#define PROCESS_ENTRY_PRIORITY_SHIFT 8
+#define PROCESS_ENTRY_PRIORITY(flags) (((flags) >> PROCESS_ENTRY_PRIORITY_SHIFT) & 3u)
 /* There are never more programs than this (finished ones included), so a
  * buffer of PROCESS_LIST_MAX entries always receives the whole list. */
 #define PROCESS_LIST_MAX         256

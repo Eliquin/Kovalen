@@ -30,6 +30,7 @@ enum kobject_type {
     KOBJECT_DISPLAY = 5,    /* the screen, owned by a graphical program */
     KOBJECT_TERMINAL = 6,   /* a terminal window's shell (proc/terminal.h) */
     KOBJECT_SOCKET = 7,     /* a TCP or UDP socket (net/inet.h)        */
+    KOBJECT_THREAD = 8,     /* a thread of the program (proc/syscall_thread.c) */
     KOBJECT_ANY  = 0,       /* handle_get only: "whatever type it is" */
 };
 
@@ -98,6 +99,15 @@ int  handle_get(struct handle_table *table, int h, enum kobject_type type,
 
 /* 0 or -EBADF. */
 int  handle_close(struct handle_table *table, int h);
+
+/* A handle number as a system call passed it (64 bits). Anything above
+ * INT32_MAX becomes -1 - an invalid handle - instead of being cut down to
+ * its low 32 bits, which would quietly name a different, real handle
+ * (0x100000003 is not handle 3). */
+static inline int handle_from_user(uint64_t value)
+{
+    return value <= 0x7fffffffu ? (int)value : -1;
+}
 
 /* Close every handle (when a process ends). */
 void handle_table_close_all(struct handle_table *table);

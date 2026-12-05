@@ -9,6 +9,13 @@
  *   0x400000  .text            code               read + execute
  *   next page .rodata          constants          read only
  *   next page .data + .bss     variables          read + write
+ *
+ * Thread-local storage (`__thread` variables) sits at the start of the
+ * data segment: .tdata holds the initial values each thread's copy
+ * starts with, .tbss the part that starts as zero (it takes no room in
+ * the file or in the loaded segment). The PT_TLS header describes both;
+ * the kernel's loader ignores it, and the user library (user/lib/
+ * thread.c) uses the symbols below to make each thread's copy.
  */
 ENTRY(_start)
 
@@ -17,6 +24,7 @@ PHDRS
     text   PT_LOAD FLAGS(5);    /* R-X */
     rodata PT_LOAD FLAGS(4);    /* R-- */
     data   PT_LOAD FLAGS(6);    /* RW- */
+    tls    PT_TLS;              /* the TLS template (inside data)  */
 }
 
 SECTIONS
@@ -33,6 +41,19 @@ SECTIONS
     } :rodata
 
     . = ALIGN(4096);
+    .tdata : {
+        __tls_start = .;
+        *(.tdata .tdata.*)
+        __tdata_end = .;
+    } :data :tls
+    .tbss : {
+        *(.tbss .tbss.*)
+        *(.tcommon)
+        __tls_end = .;
+    } :data :tls
+    /* (An absolute symbol: its address IS the value.) */
+    __tls_align = MAX(ALIGNOF(.tdata), ALIGNOF(.tbss));
+
     .data : {
         *(.data .data.*)
     } :data

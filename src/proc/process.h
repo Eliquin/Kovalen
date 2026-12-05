@@ -6,7 +6,9 @@
  *   - its own ADDRESS SPACE: the lower half of virtual memory is private.
  *     Address 0x400000 means different RAM in every process, so one
  *     program can't even SEE another's memory, let alone damage it.
- *   - a THREAD that runs it (one per process in LearnOS)
+ *   - its THREADS: one to start with, more if it asks (SYS_THREAD). They
+ *     share everything above and below; each has its own registers,
+ *     stack and thread-local storage
  *   - its HANDLES: the kernel objects it may use (shared memory, ports)
  *   - its MEMORY REGIONS: the program image, its stack, memory it asked for
  *
@@ -31,12 +33,21 @@
  *                       cleanly instead of running into other data
  *
  * LIFETIME
- * A process is reference-counted: its thread holds a reference until the
- * thread is gone, and its creator holds one (the "handle") until it has
+ * A process is reference-counted: each of its threads holds a reference
+ * until that thread is gone, and its creator holds one (the "handle") until it has
  * collected the exit code (process_wait + process_release, or SYS_WAIT) or
  * no longer cares. A finished process whose exit code hasn't been
  * collected yet is a "zombie": it owns no memory any more, only its exit
  * code.
+ *
+ * ENDING A PROGRAM WITH SEVERAL THREADS (the "exit group")
+ * Whatever ends a program - exit() in any thread, a crash in any thread,
+ * a kill - the first thread to reach process_exit() becomes the EXITER:
+ * it marks the process `exiting`, interrupts every other thread (each
+ * leaves the process the next time it would return to the program, or
+ * at once if it is waiting interruptibly), and waits until it is the last
+ * one. Only then does it close the handles and free the memory: no other
+ * thread can be using them any more.
  */
 #ifndef PROC_PROCESS_H
 #define PROC_PROCESS_H
@@ -90,8 +101,28 @@ struct shm;
  * "fork bomb", or just a bug) would exhaust it. Spawning beyond a limit
  * fails with -EAGAIN ("try again later": once children are collected).
  */
-#define PROCESS_MAX_CHILDREN       64      /* per parent, zombies included */
-#define PROCESS_MAX_TOTAL          256     /* the whole system             */
+/*
+ * The total is bounded by PROCESS_LIST_MAX (abi/syscall.h: a task
+ * manager's buffer of that many entries always holds the whole list).
+ * One parent may own all but PROCESS_SPARE of them, so a program that
+ * starts children in a loop (a build, a test runner, a launcher) is not
+ * stopped at an arbitrary small number, yet the desktop can still start a
+ * task manager to end it. Each process costs well under 64 KiB of kernel
+ * memory when idle (descriptor, kernel stack, page tables), so the total
+ * stays below 16 MiB.
+ */
+#define PROCESS_MAX_TOTAL          PROCESS_LIST_MAX                 /* 256 */
+#define PROCESS_SPARE              16
+#define PROCESS_MAX_CHILDREN       (PROCESS_MAX_TOTAL - PROCESS_SPARE) /* per parent, zombies included */
+/*
+ * Thread limits (SYS_THREAD). Each thread costs a kernel stack (16 KiB +
+ * a guard page), its FPU save area and a descriptor - about 20 KiB - so
+ * the system-wide cap keeps program threads below ~40 MiB of kernel
+ * memory, and the per-program cap leaves room for everyone else. A
+ * program's first thread counts too.
+ */
+#define PROCESS_MAX_THREADS        256
+#define THREADS_MAX_TOTAL          2048
 
 enum process_state {
     PROCESS_ALIVE,
@@ -131,7 +162,24 @@ struct process {
     bool               command_line_cut;
 
     struct address_space *space;    /* NULL once the process has exited     */
-    struct thread     *thread;      /* its thread (we hold its handle)      */
+    struct thread     *thread;      /* its FIRST thread (we hold its handle) */
+
+    /* Its threads (struct thread, process_node) that have not left it
+     * yet, the first one included. Protected by the process lock. */
+    struct list_node   threads;
+    uint32_t           thread_count;    /* entries in `threads`             */
+    /* CPU time of threads that have left (process_list adds the live
+     * ones' own counters). */
+    uint64_t           ended_threads_ticks;
+    /* The exit group (above): set by the first thread in process_exit. */
+    bool               exiting;
+    /* A thread left: THREAD_JOIN and the exiter wait here. */
+    struct wait_queue  threads_changed;
+    /* SYS_SCHED: the priority all its threads run at (SCHED_PRIORITY_*),
+     * and whether it is suspended. Changed under the process lock. */
+    uint8_t            priority;
+    bool               suspended;
+    struct wait_queue  resume_waiters;  /* its threads while suspended      */
 
     struct mutex       memory_lock; /* protects regions, private_pages      */
     struct list_node   regions;
@@ -274,8 +322,46 @@ __attribute__((noreturn)) void process_exit(int exit_code);
 __attribute__((noreturn)) void process_crash(const struct interrupt_frame *frame,
                                              uint64_t fault_address);
 
-/* Called on every return to user mode: acts on a pending kill. */
+/* Called on every return to user mode: acts on a pending kill (the
+ * thread leaves, or the whole program ends) and waits while the program
+ * is suspended. */
 void process_return_to_user_check(void);
+
+/* --- threads (SYS_THREAD; see abi/thread.h) --- */
+
+/* Make another thread in `p` (the caller's process) that will start at
+ * user address `entry` with `argument` in rdi, its stack pointer at
+ * `stack_top` and its FS base at `tls`. It counts as one of p's threads at
+ * once but does not run until process_thread_start (or is undone with
+ * process_thread_abandon) - so the caller can first give it a handle,
+ * and fail cleanly if there is none. *out holds the creator's reference
+ * (release with thread_detach). -EAGAIN (limits), -ENOMEM, -ESRCH (the
+ * process is ending). The addresses must already be checked. */
+int  process_thread_add(struct process *p, uint64_t entry, uint64_t argument,
+                        uint64_t stack_top, uint64_t tls, struct thread **out);
+void process_thread_start(struct thread *t);
+/* Undo process_thread_add of a thread that never started (frees it). */
+void process_thread_abandon(struct process *p, struct thread *t);
+/* End the calling thread (the whole program if it is the last). */
+__attribute__((noreturn)) void process_thread_exit(int exit_code);
+/* Wait until thread `t` of `p` has left the process: 0 and its exit code,
+ * -ETIMEDOUT or -EINTR (deadline in ticks, WAIT_FOREVER). */
+int  process_thread_join(struct process *p, struct thread *t, int *exit_code,
+                         uint64_t deadline);
+
+/* --- priorities and suspending (SYS_SCHED) --- */
+
+/* Priority of `p` (SCHED_PRIORITY_*). */
+uint8_t process_priority(struct process *p);
+/* Set the priority of `p` and all its threads (permission checks are
+ * the caller's: see sys_sched). -ESRCH if it has finished. */
+int  process_set_priority(struct process *p, uint8_t priority);
+/* Suspend or resume `p`. -ESRCH if it has finished. */
+int  process_set_suspended(struct process *p, bool suspended);
+/* Is `p` suspended (for tests and the task manager list)? */
+bool process_is_suspended(struct process *p);
+/* Number of threads `p` has right now (0 once finished). */
+uint32_t process_thread_count(struct process *p);
 
 /*
  * THE FOREGROUND

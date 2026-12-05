@@ -444,7 +444,7 @@ int64_t sys_terminal_read(uint64_t h, uint64_t buffer, uint64_t capacity, uint64
     if (!user_range_ok(buffer, capacity))
         return -EFAULT;
     struct kobject *object;
-    int err = handle_get(&process_current()->handles, (int)h, KOBJECT_TERMINAL, RIGHT_READ,
+    int err = handle_get(&process_current()->handles, handle_from_user(h), KOBJECT_TERMINAL, RIGHT_READ,
                          &object, NULL);
     if (err < 0)
         return err;
@@ -498,7 +498,7 @@ int64_t sys_terminal_write(uint64_t h, uint64_t data, uint64_t size, uint64_t ki
         size = WRITE_CHUNK - WRITE_CHUNK % (kind == TERMINAL_INPUT_KEYS
                                             ? sizeof(struct input_event) : 1);
     struct kobject *object;
-    int err = handle_get(&process_current()->handles, (int)h, KOBJECT_TERMINAL, RIGHT_WRITE,
+    int err = handle_get(&process_current()->handles, handle_from_user(h), KOBJECT_TERMINAL, RIGHT_WRITE,
                          &object, NULL);
     if (err < 0)
         return err;

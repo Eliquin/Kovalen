@@ -35,6 +35,7 @@
 #include "proc/syscall_volume.h"    /* SYS_VOLUME */
 #include "proc/syscall_disk.h"      /* SYS_DISK */
 #include "proc/syscall_stats.h"     /* SYS_STATS */
+#include "proc/syscall_thread.h"    /* SYS_THREAD, SYS_FUTEX, SYS_SCHED */
 #include "proc/clipboard.h"
 #include "net/net.h"                 /* SYS_NET [net] */
 #include "net/inet.h"                /* SYS_SOCKET */
@@ -530,7 +531,7 @@ static int64_t sys_handle_close(uint64_t handle, uint64_t a2, uint64_t a3,
                                 uint64_t a4, uint64_t a5)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
-    return handle_close(&self()->handles, (int)handle);
+    return handle_close(&self()->handles, handle_from_user(handle));
 }
 
 static int64_t sys_shm_create(uint64_t bytes, uint64_t a2, uint64_t a3,
@@ -555,7 +556,7 @@ static int64_t sys_shm_map(uint64_t handle, uint64_t map_flags, uint64_t a3,
         return -EINVAL;
     bool writable = (map_flags & MAP_WRITE) != 0;
     struct kobject *object;
-    int err = handle_get(&self()->handles, (int)handle, KOBJECT_SHM,
+    int err = handle_get(&self()->handles, handle_from_user(handle), KOBJECT_SHM,
                          RIGHT_READ | (writable ? RIGHT_WRITE : 0), &object, NULL);
     if (err < 0)
         return err;
@@ -594,7 +595,7 @@ static int64_t sys_port_publish(uint64_t handle, uint64_t user_name, uint64_t a3
     if (port_name_reserved(name) && !self()->system_program)
         return -EPERM;
     struct kobject *object;
-    int err = handle_get(&self()->handles, (int)handle, KOBJECT_PORT, RIGHT_RECEIVE,
+    int err = handle_get(&self()->handles, handle_from_user(handle), KOBJECT_PORT, RIGHT_RECEIVE,
                          &object, NULL);
     if (err < 0)
         return err;
@@ -631,7 +632,7 @@ static int64_t sys_port_send(uint64_t handle, uint64_t data, uint64_t size,
 
     struct process *me = self();
     struct kobject *port;
-    int err = handle_get(&me->handles, (int)handle, KOBJECT_PORT, RIGHT_SEND, &port, NULL);
+    int err = handle_get(&me->handles, handle_from_user(handle), KOBJECT_PORT, RIGHT_SEND, &port, NULL);
     if (err < 0)
         return err;
 
@@ -641,7 +642,7 @@ static int64_t sys_port_send(uint64_t handle, uint64_t data, uint64_t size,
     uint32_t rights = 0;
     if ((int)attach != NO_HANDLE) {
         uint32_t our_rights;
-        err = handle_get(&me->handles, (int)attach, KOBJECT_ANY, RIGHT_TRANSFER,
+        err = handle_get(&me->handles, handle_from_user(attach), KOBJECT_ANY, RIGHT_TRANSFER,
                          &attached, &our_rights);
         if (err < 0) {
             kobject_put(port);
@@ -665,7 +666,7 @@ static int64_t sys_port_receive(uint64_t handle, uint64_t buffer, uint64_t capac
         !user_range_ok(info_out, sizeof(struct port_message_info)))
         return -EFAULT;
     struct kobject *object;
-    int err = handle_get(&me->handles, (int)handle, KOBJECT_PORT, RIGHT_RECEIVE,
+    int err = handle_get(&me->handles, handle_from_user(handle), KOBJECT_PORT, RIGHT_RECEIVE,
                          &object, NULL);
     if (err < 0)
         return err;
@@ -787,6 +788,9 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_INPUT_CONFIG]    = sys_input_config,    /* proc/syscall_input.c */
     [SYS_STATS]           = sys_stats,           /* proc/syscall_stats.c */
     [SYS_SOCKET]          = socket_syscall,      /* net/socket.c */
+    [SYS_THREAD]          = sys_thread,          /* proc/syscall_thread.c */
+    [SYS_FUTEX]           = sys_futex,           /* proc/syscall_thread.c */
+    [SYS_SCHED]           = sys_sched,           /* proc/syscall_thread.c */
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

@@ -445,7 +445,7 @@ static void *carve(struct block *b, size_t size, size_t n)
     return payload(b);
 }
 
-void *malloc(size_t n)
+static void *heap_malloc(size_t n)
 {
     size_t size = needed_size(n);
     if (size == 0)
@@ -511,7 +511,7 @@ static struct block *checked_block(void *pointer)
     return b;
 }
 
-void free(void *pointer)
+static void heap_free(void *pointer)
 {
     if (pointer == NULL)
         return;
@@ -575,12 +575,12 @@ void free(void *pointer)
 
 /* ------------------------------------------------------------ realloc -- */
 
-void *realloc(void *pointer, size_t n)
+static void *heap_realloc(void *pointer, size_t n)
 {
     if (pointer == NULL)
-        return malloc(n);
+        return heap_malloc(n);
     if (n == 0) {
-        free(pointer);
+        heap_free(pointer);
         return NULL;
     }
     struct block *b = checked_block(pointer);
@@ -629,17 +629,17 @@ void *realloc(void *pointer, size_t n)
     }
 
     /* Move it. */
-    void *moved = malloc(n);
+    void *moved = heap_malloc(n);
     if (moved == NULL)
         return NULL;                           /* the old block stays valid */
     memcpy(moved, pointer, b->requested < n ? b->requested : n);
-    free(pointer);
+    heap_free(pointer);
     return moved;
 }
 
 /* -------------------------------------------------------- diagnostics -- */
 
-void malloc_get_stats(struct malloc_stats *out)
+static void heap_get_stats(struct malloc_stats *out)
 {
     out->arenas = arena_count;
     out->large_blocks = large_count;
@@ -647,7 +647,7 @@ void malloc_get_stats(struct malloc_stats *out)
     out->blocks_in_use = blocks_in_use;
 }
 
-size_t malloc_check(void)
+static size_t heap_check(void)
 {
     size_t blocks = 0, free_blocks = 0, used = 0;
     for (struct arena *a = arenas; a; a = a->next) {
@@ -726,5 +726,55 @@ size_t malloc_check(void)
     }
     if (expected != index_live)
         heap_corrupted("ownership index count wrong", NULL);
+    return blocks;
+}
+
+/* ------------------------------------------------------------- threads -- */
+/*
+ * One lock around the whole allocator: a program's threads may all call
+ * malloc and free. Uncontended - the common case, and always in a program
+ * with one thread - it costs one atomic instruction each way (thread.c:
+ * no system call). heap_corrupted ends the program while holding it,
+ * which is fine: exit ends every thread.
+ */
+static mutex_t heap_lock = MUTEX_INIT;
+
+void *malloc(size_t n)
+{
+    mutex_lock(&heap_lock);
+    void *p = heap_malloc(n);
+    mutex_unlock(&heap_lock);
+    return p;
+}
+
+void free(void *pointer)
+{
+    if (pointer == NULL)
+        return;
+    mutex_lock(&heap_lock);
+    heap_free(pointer);
+    mutex_unlock(&heap_lock);
+}
+
+void *realloc(void *pointer, size_t n)
+{
+    mutex_lock(&heap_lock);
+    void *p = heap_realloc(pointer, n);
+    mutex_unlock(&heap_lock);
+    return p;
+}
+
+void malloc_get_stats(struct malloc_stats *out)
+{
+    mutex_lock(&heap_lock);
+    heap_get_stats(out);
+    mutex_unlock(&heap_lock);
+}
+
+size_t malloc_check(void)
+{
+    mutex_lock(&heap_lock);
+    size_t blocks = heap_check();
+    mutex_unlock(&heap_lock);
     return blocks;
 }

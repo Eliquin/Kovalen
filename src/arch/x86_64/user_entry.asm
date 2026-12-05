@@ -93,7 +93,8 @@ syscall_entry:
     jmp interrupt_return        ; (its swapgs gives the program its GS back)
 
 ; -----------------------------------------------------------------------------
-; void user_enter(uint64_t entry, uint64_t user_stack, uint64_t arg0, uint64_t arg1)
+; void user_enter(uint64_t entry, uint64_t user_stack, uint64_t arg0, uint64_t arg1,
+;                 uint64_t fs_base)
 ;
 ; Start running a program in ring 3. There is no "jump to ring 3"
 ; instruction - but `iretq` returns from an interrupt to whatever privilege
@@ -107,6 +108,11 @@ syscall_entry:
 ; base, which in the kernel is this CPU's struct cpu. Instead `swapgs`
 ; hands the program the user value (0) and keeps the kernel's for the next
 ; entry (see percpu.h).
+;
+; FS IS loaded with the null selector (programs have no use for a
+; selector), and that clears the FS base on Intel CPUs - so the thread's
+; FS base (its thread-local storage pointer, fs_base) is written AFTER it,
+; straight into the FS_BASE register (MSR 0xC0000100).
 ; -----------------------------------------------------------------------------
 global user_enter
 user_enter:
@@ -125,7 +131,13 @@ user_enter:
     mov es, ax
     xor eax, eax
     mov fs, ax
+    mov ecx, 0xC0000100         ; MSR_FS_BASE
+    mov rax, r8
+    mov rdx, r8
+    shr rdx, 32
+    wrmsr                       ; FS base = edx:eax
 
+    xor eax, eax
     xor ebx, ebx
     xor ecx, ecx
     xor edx, edx

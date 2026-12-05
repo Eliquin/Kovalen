@@ -15,11 +15,17 @@ section .text
 
 extern main
 extern exit
+extern tls_init
 global _start
 
 _start:
     xor ebp, ebp            ; end of the frame pointer chain (for debuggers)
-    call main               ; argc, argv are already in rdi, rsi
+    push rdi                ; keep argc, argv (two pushes: rsp stays
+    push rsi                ;   16-byte aligned for the call)
+    call tls_init           ; the main thread's thread-local storage
+    pop rsi
+    pop rdi
+    call main               ; argc, argv are back in rdi, rsi
     mov edi, eax            ; main's return value is the exit code
     call exit
     ud2                     ; exit() never returns; crash loudly if it did

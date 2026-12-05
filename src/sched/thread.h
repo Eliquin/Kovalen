@@ -52,6 +52,23 @@
 #define THREAD_STACK_PAGES  4       /* 16 KiB, plus a guard page below   */
 #define SCHED_SLICE_MS      10      /* how long a thread may run in turn */
 
+/*
+ * PRIORITIES (abi/sched.h has the same numbers for programs)
+ * Each thread has one of four levels. READY threads wait in one queue per
+ * level, and the scheduler shares the CPUs between the levels by WEIGHT
+ * (sched.c, "SHARING BETWEEN THE LEVELS"): when threads of several levels
+ * all want to run, a high thread gets twice the turns of a normal one, a
+ * normal one four times those of a low one and sixteen times those of an
+ * idle one. Nobody starves: even an idle thread gets a turn now and then
+ * under full load, and a busy high-priority program leaves normal work a
+ * third of the CPU. Kernel threads are normal.
+ */
+#define SCHED_PRIORITY_IDLE    0
+#define SCHED_PRIORITY_LOW     1
+#define SCHED_PRIORITY_NORMAL  2
+#define SCHED_PRIORITY_HIGH    3
+#define SCHED_PRIORITY_LEVELS  4
+
 enum thread_state {
     THREAD_READY,       /* waiting for its turn on the CPU     */
     THREAD_RUNNING,     /* on the CPU right now                */
@@ -106,6 +123,8 @@ struct thread {
                                            switch_hardware)                  */
 
     struct wait_queue  exit_waiters;    /* threads in thread_join()          */
+    uint8_t            priority;        /* SCHED_PRIORITY_*; changed only
+                                           under the scheduler lock         */
 
     /* User programs (Stage 4). For kernel threads these are NULL/false. */
     struct process    *process;         /* the program this thread runs      */
@@ -122,6 +141,26 @@ struct thread {
     struct terminal   *terminal;
     /* The shell session this thread runs (shell/common.h), or NULL. */
     struct shell_session *shell_session;
+
+    /* ---- A program's threads only (proc/process.c, proc/syscall_thread.c) ---- */
+    /* The FS segment base the program set for this thread (its thread-
+     * local storage, SYS_THREAD THREAD_SET_TLS). Loaded into the CPU every
+     * time the thread is switched in (switch_hardware). */
+    uint64_t           fs_base;
+    /* In its process's list of threads (process->threads, under the
+     * process lock) from creation until it leaves the process for good. */
+    struct list_node   process_node;
+    /* Set (under the process lock) when the thread has left its process:
+     * it will never run program code again, its exit_code is final.
+     * THREAD_JOIN waits for this, not for THREAD_DEAD: the program may
+     * free the thread's stack from this moment on. */
+    bool               left_process;
+    /* Where the thread starts in the program (a thread made with
+     * THREAD_CREATE; a process's first thread starts from the process's
+     * own start fields instead). */
+    uint64_t           user_entry;
+    uint64_t           user_stack;
+    uint64_t           user_argument;
 };
 
 /*
@@ -139,6 +178,33 @@ struct thread *thread_create(const char *name, thread_entry_t entry, void *argum
  */
 struct thread *thread_create_for_process(const char *name, thread_entry_t entry,
                                          void *argument, struct process *process);
+
+/*
+ * The same in two steps, for a caller that must finish its own bookkeeping
+ * (put the thread in its process's list) BEFORE the thread can run - on
+ * another CPU it could otherwise start at once. thread_prepare_for_process
+ * builds everything and takes the process reference, but doesn't queue the
+ * thread; thread_start_prepared queues it; thread_discard_prepared undoes
+ * a prepared thread that never started (and releases the creator's handle
+ * with it). NULL: out of memory.
+ */
+struct thread *thread_prepare_for_process(const char *name, thread_entry_t entry,
+                                          void *argument, struct process *process,
+                                          uint8_t priority);
+void thread_start_prepared(struct thread *t);
+void thread_discard_prepared(struct thread *t);
+
+/* Change a thread's priority (SCHED_PRIORITY_*). Takes effect at once: a
+ * waiting thread moves to its new level's queue. */
+void thread_set_priority(struct thread *t, uint8_t priority);
+
+/* If `t` is running on another CPU right now, interrupt that CPU, so that
+ * the thread passes through its return-to-program checks (a kill, a
+ * suspend) soon instead of at its next timer tick. */
+void thread_kick(struct thread *t);
+
+/* Has `t` finished (THREAD_DEAD)? */
+bool thread_finished(struct thread *t);
 
 /*
  * Ask a thread to stop: sets stop_requested and, if the thread is in an
@@ -229,6 +295,13 @@ struct sched_stats {
     uint64_t total_ms;          /* CPU time since each CPU started, all CPUs */
 };
 void sched_get_stats(struct sched_stats *out);
+/*
+ * Thread descriptors that exist right now, counting threads that have
+ * finished but are not completely cleaned up yet (stack and descriptor
+ * not yet freed). Leak tests wait for it to return to where it was, so
+ * they measure memory only after every thread they caused is truly gone.
+ */
+uint64_t sched_thread_descriptors(void);
 
 /* Information about each processor, for the `cpus` command. */
 struct cpu_sched_info {

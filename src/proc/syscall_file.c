@@ -88,7 +88,7 @@ static int user_path(uint64_t user_pointer, char *out)
 static int get_file(uint64_t handle, uint32_t rights, struct vfs_file **out)
 {
     struct kobject *object;
-    int err = handle_get(&self()->handles, (int)handle, KOBJECT_FILE, rights, &object, NULL);
+    int err = handle_get(&self()->handles, handle_from_user(handle), KOBJECT_FILE, rights, &object, NULL);
     if (err == 0)
         *out = vfs_file_from_object(object);
     return err;

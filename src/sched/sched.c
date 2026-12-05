@@ -2,9 +2,10 @@
  * sched.c - threads and the scheduler. Read thread.h and wait.h first.
  *
  * HOW THE PIECES FIT
- *   run_queue    READY threads, in the order they get a CPU (FIFO). ONE
- *                queue for all CPUs: whichever CPU looks next takes the
- *                front thread, so the work spreads by itself.
+ *   run_queues   READY threads, one queue per priority level, each in the
+ *                order its threads get a CPU (FIFO). ONE set of queues for
+ *                all CPUs: whichever CPU looks next takes the next thread,
+ *                so the work spreads by itself.
  *   sleep_list   BLOCKED threads that have a deadline, sorted by deadline,
  *                so the timer only has to look at the front
  *   all_threads  every thread that exists (for `ps`)
@@ -52,6 +53,27 @@
  * (freeing memory happens after it is released), and never waits for
  * another CPU.
  *
+ * SHARING BETWEEN THE LEVELS (priorities, thread.h)
+ * A plain "always run the highest level first" would let one busy high-
+ * priority program starve everything else - and an idle-priority thread
+ * would never run on a loaded machine. Instead the levels share the CPUs
+ * by WEIGHT, with "stride scheduling": each level has a counter, its
+ * PASS. Whenever a thread of level L gets a turn, L's pass grows by its
+ * STRIDE = BIG / weight(L). The next turn goes to the non-empty level
+ * with the SMALLEST pass. A level with twice the weight grows half as
+ * fast, so over time it gets twice as many turns - exactly, not on
+ * average - and every waiting level's pass is eventually the smallest.
+ * Weights: idle 1, low 4, normal 16, high 32.
+ * A level that was empty can't save up turns: when it gets a thread
+ * again, its pass is moved up to the current "time" (the pass of the
+ * last turn given), so it competes from now on, it doesn't get a burst.
+ * Within one level threads take turns in order (round robin). With every
+ * thread at the same level - the usual case - this is the old single
+ * FIFO queue.
+ * A thread woken at a level above what some CPU is running makes that
+ * CPU switch at once (preempt_for), so a high-priority thread waiting for
+ * a key doesn't wait for someone else's time slice to end.
+ *
  * WHICH CPU RUNS A WOKEN THREAD?
  * A CPU with nothing to do halts in its idle thread and marks itself in
  * `idle_cpus`. Whoever makes a thread ready picks one marked CPU, takes
@@ -97,12 +119,27 @@ void smp_cpu_online(struct cpu *c);
 static struct spinlock sched_lock = SPINLOCK_INIT("scheduler");
 
 /* All protected by sched_lock. */
-static struct list_node run_queue   = LIST_INIT(run_queue);
+static struct list_node run_queues[SCHED_PRIORITY_LEVELS] = {
+    LIST_INIT(run_queues[0]), LIST_INIT(run_queues[1]),
+    LIST_INIT(run_queues[2]), LIST_INIT(run_queues[3]),
+};
+/* Stride scheduling between the levels (see "SHARING BETWEEN THE LEVELS").
+ * STRIDE_BIG / weight is exact for every weight (all are powers of two),
+ * and 64-bit passes growing by at most STRIDE_BIG per turn never wrap. */
+#define STRIDE_BIG (1u << 20)
+static const uint32_t level_weight[SCHED_PRIORITY_LEVELS] = { 1, 4, 16, 32 };
+static uint64_t level_pass[SCHED_PRIORITY_LEVELS];
+static uint64_t pass_now;                   /* the pass of the last turn given */
 static struct list_node sleep_list  = LIST_INIT(sleep_list);
 static struct list_node all_threads = LIST_INIT(all_threads);
 static uint64_t next_thread_id = 1;
 static uint64_t thread_count;
 static uint64_t context_switches;
+/* Thread descriptors allocated and not yet freed - unlike thread_count,
+ * which drops as soon as a thread is off the list, this one drops only
+ * when the very last piece (the descriptor, freed after the stack) is
+ * gone. Atomic: descriptors are freed outside the scheduler lock. */
+static uint64_t descriptors_live;
 
 /* Changed under sched_lock, but also READ without it, as a hint, by the
  * timer tick ("is anybody waiting for a CPU?"). */
@@ -238,15 +275,32 @@ void sched_assert_may_block(void)
 
 static void run_queue_push(struct thread *t)
 {
-    list_push_back(&run_queue, &t->run_node);
+    KASSERT(t->priority < SCHED_PRIORITY_LEVELS);
+    struct list_node *queue = &run_queues[t->priority];
+    /* An empty level joins at the current time: no saved-up turns. */
+    if (list_empty(queue) && level_pass[t->priority] < pass_now)
+        level_pass[t->priority] = pass_now;
+    list_push_back(queue, &t->run_node);
     __atomic_store_n(&ready_count, ready_count + 1, __ATOMIC_RELAXED);
 }
 
+/* The next thread to run: the front of the non-empty level with the
+ * smallest pass (on a tie the higher level), whose pass then moves on by
+ * its stride. NULL if nothing is ready. */
 static struct thread *run_queue_pop(void)
 {
-    struct list_node *node = list_pop_front(&run_queue);
-    if (node == NULL)
+    int best = -1;
+    for (int level = SCHED_PRIORITY_LEVELS - 1; level >= 0; level--) {
+        if (list_empty(&run_queues[level]))
+            continue;
+        if (best < 0 || level_pass[level] < level_pass[best])
+            best = level;
+    }
+    if (best < 0)
         return NULL;
+    struct list_node *node = list_pop_front(&run_queues[best]);
+    pass_now = level_pass[best];
+    level_pass[best] += STRIDE_BIG / level_weight[best];
     __atomic_store_n(&ready_count, ready_count - 1, __ATOMIC_RELAXED);
     return list_entry(node, struct thread, run_node);
 }
@@ -274,6 +328,52 @@ static void claim_idle_cpu(void)
     struct cpu *c = cpu_at(target);
     __atomic_store_n(&c->need_resched, 1, __ATOMIC_RELEASE);
     smp_kick(target);
+}
+
+/*
+ * `t` just became ready, and no CPU idles (claim_idle_cpu found none).
+ * If some CPU runs a thread of a LOWER level than t's, make the one
+ * running the lowest switch now rather than at the end of its slice: a
+ * high-priority thread that woke up shouldn't wait for a busy normal one
+ * (sched_lock held). The switch itself still goes through the levels'
+ * passes, so this can't starve anyone; it only shortens the wait.
+ */
+static void preempt_for(const struct thread *t)
+{
+    assert_sched_locked();
+    if (t->priority == SCHED_PRIORITY_IDLE)
+        return;
+    uint64_t online = smp_online_cpus();
+    int target = -1;
+    uint8_t lowest = t->priority;
+    for (uint32_t i = 0; i < MAX_CPUS; i++) {
+        if (!(online & cpu_bit(i)))
+            continue;
+        struct cpu *c = cpu_at(i);
+        if (c == NULL || c->current == NULL || c->current == c->idle)
+            continue;
+        if (c->current->priority < lowest) {
+            lowest = c->current->priority;
+            target = (int)i;
+        }
+    }
+    if (target < 0)
+        return;
+    if ((uint32_t)target == this_cpu_index()) {
+        this_cpu_set_need_resched(true);
+        return;
+    }
+    __atomic_store_n(&cpu_at((uint32_t)target)->need_resched, 1, __ATOMIC_RELEASE);
+    smp_kick((uint32_t)target);
+}
+
+/* A thread was put on a run queue: find it a CPU (sched_lock held). */
+static void find_cpu_for(const struct thread *t)
+{
+    uint64_t idle_before = idle_cpus & smp_online_cpus();
+    claim_idle_cpu();
+    if (idle_before == 0)
+        preempt_for(t);
 }
 
 /* --------------------------------------------------------------------------
@@ -305,13 +405,14 @@ static void make_ready(struct thread *t, int wait_result)
     t->wait_result = wait_result;
     t->state = THREAD_READY;
     run_queue_push(t);
-    claim_idle_cpu();
+    find_cpu_for(t);
 }
 
 static void free_descriptor(struct thread *t)
 {
     t->magic = THREAD_DEAD_MAGIC;       /* a later use is caught by check_thread */
     kfree(t);
+    __atomic_sub_fetch(&descriptors_live, 1, __ATOMIC_RELEASE);
 }
 
 /* Drop one reference. Atomic: the two holders (the thread being alive,
@@ -411,6 +512,11 @@ static void switch_hardware(struct cpu *c, struct thread *previous, struct threa
         return;
     user_mode_set_kernel_stack((uint64_t)(next->stack + next->stack_pages * PAGE_SIZE));
     vmm_activate(process_address_space(next->process));
+    /* Each program thread has its own FS base (its thread-local storage,
+     * see SYS_THREAD). The kernel never uses FS, so the register simply
+     * holds the value of the last program thread that ran here; one wrmsr
+     * per switch to a program thread is cheaper than tracking it. */
+    wrmsr(MSR_FS_BASE, next->fs_base);
     if (c->fpu_owner_id != next->id || next->fpu_cpu != (int32_t)c->index) {
         fpu_restore(next->fpu_state);
         c->fpu_owner_id = next->id;
@@ -749,7 +855,9 @@ static void init_descriptor(struct thread *t, const char *name)
     list_node_init(&t->run_node);
     list_node_init(&t->sleep_node);
     list_node_init(&t->all_node);
+    list_node_init(&t->process_node);
     wait_queue_init(&t->exit_waiters, "thread exit");
+    t->priority = SCHED_PRIORITY_NORMAL;
 }
 
 /* Allocate a thread with a fresh stack, prepared so that switching to it
@@ -766,6 +874,7 @@ static struct thread *thread_allocate(const char *name, thread_entry_t entry, vo
     }
 
     init_descriptor(t, name);
+    __atomic_add_fetch(&descriptors_live, 1, __ATOMIC_RELAXED);
     t->stack = stack;
     t->stack_pages = THREAD_STACK_PAGES;
     t->entry = entry;
@@ -793,8 +902,10 @@ static struct thread *thread_allocate(const char *name, thread_entry_t entry, vo
     return t;
 }
 
-static struct thread *create_thread(const char *name, thread_entry_t entry,
-                                    void *argument, struct process *process)
+/* Allocate and fill in a thread that is not yet runnable (see
+ * thread_prepare_for_process): two references, alive and the creator's. */
+static struct thread *prepare_thread(const char *name, thread_entry_t entry,
+                                     void *argument, struct process *process)
 {
     KASSERT(running);
     KASSERT(entry != NULL);
@@ -818,18 +929,59 @@ static struct thread *create_thread(const char *name, thread_entry_t entry,
         t->cred = process_cred(process);
         process_thread_acquired(process);
     }
+    return t;
+}
 
+void thread_start_prepared(struct thread *t)
+{
+    check_thread(t);
+    KASSERT(t->state == THREAD_READY && !list_node_linked(&t->all_node));
     uint64_t flags = irq_save();
     raw_spin_lock(&sched_lock);
     t->id = next_thread_id++;
     list_push_back(&all_threads, &t->all_node);
     thread_count++;
     run_queue_push(t);
-    claim_idle_cpu();
+    find_cpu_for(t);
     raw_spin_unlock(&sched_lock);
     irq_restore(flags);
     /* If this CPU was idle (claim_idle_cpu chose it), switch now. */
     preempt_check_resched();
+}
+
+void thread_discard_prepared(struct thread *t)
+{
+    check_thread(t);
+    KASSERT(t->state == THREAD_READY && !list_node_linked(&t->all_node));
+    vmm_free(t->stack, t->stack_pages);
+    t->stack = NULL;
+    if (t->process != NULL) {
+        kfree(t->fpu_state);
+        t->fpu_state = NULL;
+        struct process *process = t->process;
+        t->process = NULL;
+        process_thread_released(process);
+    }
+    free_descriptor(t);                 /* both references: it never ran */
+}
+
+struct thread *thread_prepare_for_process(const char *name, thread_entry_t entry,
+                                          void *argument, struct process *process,
+                                          uint8_t priority)
+{
+    KASSERT(process != NULL && priority < SCHED_PRIORITY_LEVELS);
+    struct thread *t = prepare_thread(name, entry, argument, process);
+    if (t != NULL)
+        t->priority = priority;
+    return t;
+}
+
+static struct thread *create_thread(const char *name, thread_entry_t entry,
+                                    void *argument, struct process *process)
+{
+    struct thread *t = prepare_thread(name, entry, argument, process);
+    if (t != NULL)
+        thread_start_prepared(t);
     return t;
 }
 
@@ -900,6 +1052,15 @@ void thread_exit(int exit_code)
     panic("dead thread '%s' was scheduled again", self->name);
 }
 
+/* `t` runs on another CPU right now: interrupt that CPU (sched_lock held).
+ * On the way back to the program the interrupt passes through
+ * process_return_to_user_check, which acts on a kill or a suspend. */
+static void kick_locked(struct thread *t)
+{
+    if (t->state == THREAD_RUNNING && t->cpu >= 0 && (uint32_t)t->cpu != this_cpu_index())
+        smp_kick((uint32_t)t->cpu);
+}
+
 void thread_interrupt(struct thread *t)
 {
     uint64_t flags = irq_save();
@@ -911,8 +1072,50 @@ void thread_interrupt(struct thread *t)
     t->stop_requested = true;
     if (t->state == THREAD_BLOCKED && t->interruptible)
         make_ready(t, -EINTR);
+    else
+        kick_locked(t);
     raw_spin_unlock(&sched_lock);
     irq_restore(flags);
+}
+
+void thread_kick(struct thread *t)
+{
+    uint64_t flags = irq_save();
+    raw_spin_lock(&sched_lock);
+    check_thread(t);
+    kick_locked(t);
+    raw_spin_unlock(&sched_lock);
+    irq_restore(flags);
+}
+
+bool thread_finished(struct thread *t)
+{
+    check_thread(t);
+    return __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_DEAD;
+}
+
+void thread_set_priority(struct thread *t, uint8_t priority)
+{
+    KASSERT(priority < SCHED_PRIORITY_LEVELS);
+    uint64_t flags = irq_save();
+    raw_spin_lock(&sched_lock);
+    check_thread(t);
+    KASSERT(t->process != NULL);        /* only program threads (idle threads keep theirs) */
+    if (t->priority != priority) {
+        if (t->state == THREAD_READY && list_node_linked(&t->run_node)) {
+            /* Waiting for a CPU: move it to its new level's queue. */
+            list_remove(&t->run_node);
+            __atomic_store_n(&ready_count, ready_count - 1, __ATOMIC_RELAXED);
+            t->priority = priority;
+            run_queue_push(t);
+            find_cpu_for(t);
+        } else {
+            t->priority = priority;     /* used the next time it is queued */
+        }
+    }
+    raw_spin_unlock(&sched_lock);
+    irq_restore(flags);
+    preempt_check_resched();
 }
 
 void thread_yield(void)
@@ -981,6 +1184,7 @@ static struct thread *adopt_running_code(const char *name, uint8_t *stack, size_
     if (t == NULL)
         return NULL;
     init_descriptor(t, name);
+    __atomic_add_fetch(&descriptors_live, 1, __ATOMIC_RELAXED);
     t->stack = stack;
     t->stack_pages = stack_pages;
     t->state = THREAD_RUNNING;
@@ -1105,6 +1309,11 @@ size_t thread_snapshot(struct thread_info *out, size_t max)
     raw_spin_unlock(&sched_lock);
     irq_restore(flags);
     return count;
+}
+
+uint64_t sched_thread_descriptors(void)
+{
+    return __atomic_load_n(&descriptors_live, __ATOMIC_ACQUIRE);
 }
 
 void sched_get_stats(struct sched_stats *out)

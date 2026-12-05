@@ -120,7 +120,7 @@ INPUT_SYSCALL(sys_input_read)
         max = READ_CHUNK;
 
     struct kobject *object;
-    int err = handle_get(&process_current()->handles, (int)a1, KOBJECT_INPUT,
+    int err = handle_get(&process_current()->handles, handle_from_user(a1), KOBJECT_INPUT,
                          RIGHT_READ, &object, NULL);
     if (err < 0)
         return err;
