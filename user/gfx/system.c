@@ -4,6 +4,7 @@
 #include <learnos.h>
 #include "gfx/system.h"
 #include "gfx/bmp.h"
+#include "gfx/image.h"
 
 /* The largest image file gfx_image_load reads. */
 #define IMAGE_FILE_MAX (64u * 1024 * 1024)
@@ -38,10 +39,36 @@ void gfx_surface_free(struct gfx_surface *s)
     *s = empty;
 }
 
+/* ------------------------------------------------- the decoders' memory -- */
+
+/* What gfx/image.h asks the program for: working memory from malloc
+ * (it hands big blocks back to the system as soon as they are freed),
+ * and pixels from memory_map (zeroed, and freed by gfx_surface_free
+ * too). */
+void *gfx_mem_alloc(size_t bytes)
+{
+    return malloc(bytes);
+}
+
+void gfx_mem_free(void *p)
+{
+    free(p);
+}
+
+void *gfx_pixels_alloc(size_t bytes)
+{
+    return memory_map(bytes, NULL);
+}
+
+void gfx_pixels_free(void *p)
+{
+    memory_unmap(p);
+}
+
 /* -------------------------------------------------------------- images -- */
 
 /* Read a whole file into new memory (memory_map). */
-static int read_file(const char *path, uint8_t **data, size_t *size)
+int gfx_file_read_all(const char *path, size_t max, uint8_t **data, size_t *size)
 {
     int handle = file_open(path, FILE_READ);
     if (handle < 0)
@@ -50,7 +77,7 @@ static int read_file(const char *path, uint8_t **data, size_t *size)
     int result = file_fstat(handle, &info);
     if (result == 0 && info.type != FILE_TYPE_FILE)
         result = -EISDIR;
-    if (result == 0 && info.size > IMAGE_FILE_MAX)
+    if (result == 0 && info.size > max)
         result = -EFBIG;
     if (result == 0 && info.size == 0)
         result = -EINVAL;
@@ -90,27 +117,18 @@ int gfx_image_load(const char *path, struct gfx_surface *out, const char **detai
         *detail = NULL;
     uint8_t *data;
     size_t size;
-    int result = read_file(path, &data, &size);
+    int result = gfx_file_read_all(path, IMAGE_FILE_MAX, &data, &size);
     if (result < 0)
         return result;
-
-    struct gfx_bmp_info info;
-    int image_error = gfx_bmp_info(data, size, &info);
-    if (image_error == GFX_BMP_OK) {
-        result = gfx_surface_alloc(out, info.width, info.height);
-        if (result == 0) {
-            image_error = gfx_bmp_decode(data, size, out);
-            if (image_error != GFX_BMP_OK)
-                gfx_surface_free(out);
-        }
-    }
-    if (image_error != GFX_BMP_OK) {
-        if (detail != NULL)
-            *detail = gfx_bmp_error_name(image_error);
-        result = image_error == GFX_BMP_TOO_LARGE ? -EFBIG : -EINVAL;
-    }
+    int image_error = gfx_image_decode(data, size, NULL, out, NULL);
     memory_unmap(data);
-    return result;
+    if (image_error < 0) {
+        if (detail != NULL)
+            *detail = gfx_image_error_name(image_error);
+        return image_error == GFX_IMAGE_TOO_LARGE ? -EFBIG
+             : image_error == GFX_IMAGE_NO_MEMORY ? -ENOMEM : -EINVAL;
+    }
+    return 0;
 }
 
 int gfx_image_save(const char *path, const struct gfx_surface *s, struct gfx_rect r,

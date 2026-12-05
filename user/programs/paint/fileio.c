@@ -1,13 +1,14 @@
 /*
  * fileio.c - opening and saving pictures, and the clipboard.
  *
- * FORMAT: BMP only. LearnOS has a complete, hardened BMP reader and
- * writer (gfx/bmp.h) and no PNG or JPEG decoder; Paint opens every BMP
- * kind that library reads (1-32 bits, RLE, all header versions) and
- * saves 24-bit BMPs (32-bit when the picture came from a 32-bit file),
- * which every image program on every system opens.
+ * FORMATS: Paint OPENS every picture the gfx library reads (gfx/image.h:
+ * BMP of every kind, PNG, JPEG - turned upright as its camera data says -
+ * and the first frame of a GIF) and SAVES BMP: 24-bit (32-bit when the
+ * picture has transparency), which every image program on every system
+ * opens. A picture opened from another format is saved as a new BMP
+ * file (main.c turns Save into Save as for it).
  *
- * OPENING reads the whole file into memory, asks the BMP library for the
+ * OPENING reads the whole file into memory, asks the library for the
  * picture's size, checks it against Paint's limits BEFORE making the
  * picture, then decodes. A file can contain anything: every failure ends
  * with the old picture untouched and a sentence saying why.
@@ -25,6 +26,7 @@
 #include "paint.h"
 
 int paint_save_fail_step;
+enum gfx_image_format paint_last_format;
 
 /* --------------------------------------------------------- messages -- */
 
@@ -62,6 +64,23 @@ static void too_large(char *detail, size_t size, const char *name, int64_t w, in
              "%s is too large to edit (%ld x %ld pixels). Paint edits pictures of up to "
              "%d pixels on a side and %u million pixels in all.",
              name, (long)w, (long)h, PAINT_MAX_SIDE, PAINT_MAX_PIXELS / (1024 * 1024));
+}
+
+/* The decoder's pixels come from Paint's own allocator (which the
+ * self-test can make fail), for a picture of the size gfx_image_info
+ * gave. */
+struct picture_memory {
+    int32_t width, height;
+    struct gfx_surface surface;
+};
+
+static void *picture_pixels(void *context, size_t bytes)
+{
+    struct picture_memory *m = context;
+    if (bytes != (size_t)m->width * (size_t)m->height * 4 || m->surface.pixels != NULL ||
+        paint_surface_alloc(&m->surface, m->width, m->height) < 0)
+        return NULL;
+    return m->surface.pixels;
 }
 
 int picture_load(const char *path, struct gfx_surface *out, int *bits, uint64_t *file_size,
@@ -120,56 +139,49 @@ int picture_load(const char *path, struct gfx_surface *out, int *bits, uint64_t 
         return err;
     }
 
-    struct gfx_bmp_info bmp;
-    int image_err = gfx_bmp_info(data, got, &bmp);
-    if (image_err == GFX_BMP_OK && image_size_ok(bmp.width, bmp.height) < 0) {
+    struct gfx_image_info img;
+    int image_err = gfx_image_info(data, got, &img);
+    if ((image_err == GFX_IMAGE_OK || image_err == GFX_IMAGE_TOO_LARGE) &&
+        image_size_ok(img.width, img.height) < 0) {
         memory_unmap(data);
-        too_large(detail, detail_size, name, bmp.width, bmp.height);
+        too_large(detail, detail_size, name, img.width, img.height);
         return -EFBIG;
     }
+    struct picture_memory memory = { .width = img.width, .height = img.height };
     struct gfx_surface picture;
     memset(&picture, 0, sizeof picture);
-    if (image_err == GFX_BMP_OK) {
-        err = paint_surface_alloc(&picture, bmp.width, bmp.height);
-        if (err < 0) {
-            memory_unmap(data);
+    if (image_err == GFX_IMAGE_OK) {
+        struct gfx_decode_options options = {
+            .alloc_pixels = picture_pixels, .alloc_context = &memory,
+        };
+        image_err = gfx_image_decode(data, got, &options, &picture, &img);
+    }
+    memory_unmap(data);
+    if (image_err != GFX_IMAGE_OK) {
+        gfx_surface_free(&memory.surface);
+        const char *kind = gfx_image_format_name(img.format);
+        if (image_err == GFX_IMAGE_UNKNOWN)
+            snprintf(detail, detail_size,
+                     "Paint can't open %s: it is not a picture LearnOS can read. Paint opens "
+                     "BMP, PNG, JPEG and GIF pictures.", name);
+        else if (image_err == GFX_IMAGE_NO_MEMORY)
             snprintf(detail, detail_size,
                      "There is not enough memory to open %s (%ld x %ld pixels).", name,
-                     (long)bmp.width, (long)bmp.height);
-            return err;
-        }
-        image_err = gfx_bmp_decode(data, got, &picture);
-    }
-    /* What it is instead, from its first bytes (for the message). */
-    const uint8_t *head = data;
-    const char *kind = got >= 8 && head[0] == 0x89 && head[1] == 'P' && head[2] == 'N' &&
-                               head[3] == 'G' ? "PNG"
-                     : got >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF
-                               ? "JPEG"
-                     : got >= 4 && head[0] == 'G' && head[1] == 'I' && head[2] == 'F'
-                               ? "GIF" : NULL;
-    memory_unmap(data);
-    if (image_err != GFX_BMP_OK) {
-        gfx_surface_free(&picture);
-        if (image_err == GFX_BMP_NOT_BMP && kind != NULL)
-            snprintf(detail, detail_size,
-                     "%s is a %s picture. LearnOS can't read %s files yet: Paint opens and "
-                     "saves BMP pictures.", name, kind, kind);
-        else if (image_err == GFX_BMP_NOT_BMP)
-            snprintf(detail, detail_size,
-                     "Paint can't open %s: it is not a BMP picture. Paint opens and saves "
-                     "BMP files.", name);
-        else if (image_err == GFX_BMP_TOO_LARGE)
+                     (long)img.width, (long)img.height);
+        else if (image_err == GFX_IMAGE_TOO_LARGE)
             snprintf(detail, detail_size, "%s is too large to open.", name);
         else
-            snprintf(detail, detail_size, "Paint can't open %s: %s.", name,
-                     gfx_bmp_error_name(image_err));
-        return image_err == GFX_BMP_TOO_LARGE ? -EFBIG : -EINVAL;
+            snprintf(detail, detail_size, "Paint can't open %s (a %s picture): %s.", name,
+                     kind, gfx_image_error_name(image_err));
+        return image_err == GFX_IMAGE_TOO_LARGE ? -EFBIG
+             : image_err == GFX_IMAGE_NO_MEMORY ? -ENOMEM : -EINVAL;
     }
     image_flatten(&picture);
     *out = picture;
-    *bits = bmp.bits_per_pixel == 32 ? 32 : 24;
+    *bits = img.format == GFX_FORMAT_BMP ? (img.bit_depth == 32 ? 32 : 24)
+                                         : (img.has_alpha ? 32 : 24);
     *file_size = info.size;
+    paint_last_format = img.format;
     return 0;
 }
 

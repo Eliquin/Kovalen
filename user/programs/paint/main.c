@@ -44,6 +44,8 @@ struct app app;
 struct fonts fonts;
 static struct wm_window *window;
 static bool quit;
+/* The picture came from a PNG, JPEG or GIF: Save asks for a BMP name. */
+static bool app_from_other_format;
 
 /* The size of a new picture. */
 #define NEW_W 800
@@ -282,6 +284,7 @@ static bool new_picture(void)
     app.path[0] = '\0';
     app.bits = 24;
     app.file_size = 0;
+    app_from_other_format = false;
     return true;
 }
 
@@ -296,7 +299,11 @@ static bool open_file(const char *path, char *detail, size_t size)
     absolute_path(path, app.path, sizeof app.path);
     app.bits = bits == 32 ? 32 : 24;
     app.file_size = file_size;
+    app_from_other_format = paint_last_format != GFX_FORMAT_BMP;
     remember_file(app.path);
+    if (app_from_other_format)
+        status_message(false, "Opened a %s picture: Paint saves it as a new BMP file.",
+                       gfx_image_format_name(paint_last_format));
     return true;
 }
 
@@ -328,6 +335,7 @@ static bool save_to(const char *path, char *detail, size_t size)
     history_mark_saved(&app.hist);
     if (path != app.path)
         absolute_path(path, app.path, sizeof app.path);
+    app_from_other_format = false;          /* it is a BMP file now */
     app.file_size = picture_file_size(app.img.width, app.img.height, app.bits);
     remember_file(app.path);
     status_message(false, "Saved %s", app.path);
@@ -344,20 +352,32 @@ static void open_save_as(const char *value)
         strlcpy(suggestion, value, sizeof suggestion);
     } else if (app.path[0] != '\0') {
         strlcpy(suggestion, app.path, sizeof suggestion);
+        if (app_from_other_format) {
+            /* photo.jpg -> photo.bmp */
+            char *dot = strrchr(suggestion, '.');
+            if (dot != NULL && strchr(dot, '/') == NULL)
+                *dot = '\0';
+            strlcpy(suggestion + strlen(suggestion), ".bmp",
+                    sizeof suggestion - strlen(suggestion));
+        }
     } else {
         current_folder(suggestion, sizeof suggestion);
         strlcpy(suggestion + strlen(suggestion), "untitled.bmp",
                 sizeof suggestion - strlen(suggestion));
     }
     dialog_prompt(PURPOSE_SAVE_AS, "Save as",
-                  "Save the picture as a BMP file (a path, e.g. /disk/picture.bmp):",
+                  app_from_other_format && value == NULL
+                      ? "Paint saves BMP pictures: save this one as a new BMP file (a path):"
+                      : "Save the picture as a BMP file (a path, e.g. /disk/picture.bmp):",
                   suggestion);
 }
 
 /* Ctrl+S: save under the current name, or ask for one. True if saved. */
 static bool save_command(void)
 {
-    if (app.path[0] == '\0') {
+    /* A PNG, JPEG or GIF is not overwritten with BMP data: ask for a
+     * .bmp name instead. */
+    if (app.path[0] == '\0' || app_from_other_format) {
         open_save_as(NULL);
         return false;                       /* continues in the dialog */
     }
@@ -410,7 +430,7 @@ static void perform(enum action action)
     case ACTION_OPEN: {
         char folder[FILE_PATH_MAX];
         current_folder(folder, sizeof folder);
-        dialog_prompt(PURPOSE_OPEN, "Open", "Open a BMP picture (a path, e.g. /disk/photo.bmp):",
+        dialog_prompt(PURPOSE_OPEN, "Open", "Open a picture: BMP, PNG, JPEG or GIF (a path):",
                       folder);
         break;
     }
@@ -1277,7 +1297,7 @@ static void rescue_unsaved(void)
 
 static int usage(void)
 {
-    printf("usage: paint [FILE]       edit a BMP picture (a new one if FILE doesn't exist)\n"
+    printf("usage: paint [FILE]       edit a picture (BMP, PNG, JPEG, GIF; saved as BMP)\n"
            "       paint --selftest   test the picture core and exit (0 = passed)\n");
     return 2;
 }
