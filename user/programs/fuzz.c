@@ -224,6 +224,18 @@ int main(int argc, char **argv)
             if (a[0] == SECURITY_SERVICE_WAIT)
                 a[2] = 0;
             break;
+        case SYS_CLOCK:                              /* never a long sleep */
+            if (below(2) == 0)
+                a[0] = below(3);                    /* mostly real operations */
+            if (below(2) == 0)
+                a[1] = below(CLOCK_ID_COUNT + 1);
+            if (a[0] == CLOCK_OP_SLEEP) {
+                /* At most 0.2 ms from now, or an absolute moment long
+                 * past (the clocks are far beyond 200000 ns by now). */
+                a[2] &= CLOCK_SLEEP_ABSOLUTE | (below(8) == 0 ? 6 : 0);
+                a[3] = below(200000);
+            }
+            break;
         case SYS_THREAD: case SYS_FUTEX: case SYS_SCHED:
             if (below(2) == 0)
                 a[0] = below(8);                    /* mostly real operations */
