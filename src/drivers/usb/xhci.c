@@ -212,6 +212,7 @@ struct usb_device {
 struct xhci {
     const struct pci_device *pci;
     volatile uint8_t *cap, *op, *rt;
+    size_t   cap_size;                  /* bytes mapped at cap (BAR 0) */
     volatile uint32_t *doorbells;
     uint32_t max_slots, max_ports, ctx_size;
     bool     addr64;
@@ -1178,7 +1179,9 @@ static void scan_ports(struct xhci *x)
 static void take_from_bios(struct xhci *x)
 {
     uint32_t offset = (rd32(x->cap, CAP_HCCPARAMS1) >> 16) * 4;
-    while (offset != 0 && offset < 0x10000) {
+    /* Bounded by the mapping: a capability list pointing past it (or
+     * looping) must not walk off into other memory. */
+    for (int guard = 0; offset != 0 && offset + 12 <= x->cap_size && guard < 256; guard++) {
         uint32_t v = rd32(x->cap, offset);
         uint8_t id = v & 0xFF;
         if (id == 1) {
@@ -1220,6 +1223,16 @@ static bool start(struct xhci *x)
     x->cap = vmm_map_physical(bar->address, bar->size, VMM_WRITE | VMM_UNCACHED);
     if (x->cap == NULL)
         return false;
+    x->cap_size = bar->size;
+    /* The register blocks must lie inside the mapping (a BAR of a few KiB
+     * and offsets pointing past it would be stray accesses). */
+    uint32_t rts = rd32(x->cap, CAP_RTSOFF) & ~0x1Fu, dbs = rd32(x->cap, CAP_DBOFF) & ~0x3u;
+    if (bar->size < 0x1000 || rts >= bar->size - 0x40 || dbs >= bar->size - 4) {
+        klog_warn("USB: controller registers outside BAR 0; not used");
+        vmm_unmap_physical((void *)x->cap, bar->size);
+        x->cap = NULL;
+        return false;
+    }
     x->op = x->cap + (rd32(x->cap, CAP_LENGTH) & 0xFF);
     x->rt = x->cap + (rd32(x->cap, CAP_RTSOFF) & ~0x1Fu);
     x->doorbells = (volatile uint32_t *)(x->cap + (rd32(x->cap, CAP_DBOFF) & ~0x3u));

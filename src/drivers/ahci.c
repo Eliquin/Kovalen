@@ -276,7 +276,9 @@ static bool ahci_irq(void *context)
         return false;                               /* not us */
     __atomic_fetch_add(&interrupts_handled, 1, __ATOMIC_RELAXED);
     for (int i = 0; i < 32; i++) {
-        if (!(pending & (1u << i)))
+        /* A port we don't use may still be pending; one outside the
+         * register area (see setup_controller) is never touched. */
+        if (!(pending & (1u << i)) || !(h->implemented & (1u << i)))
             continue;
         struct ahci_port *p = h->ports[i];
         if (p != NULL) {
@@ -659,6 +661,13 @@ static bool setup_controller(const struct pci_device *pci)
     uint32_t cap = hba_read(h, HBA_CAP);
     h->s64a = (cap & CAP_S64A) != 0;
     h->implemented = hba_read(h, HBA_PI);
+    /* Only ports whose registers lie inside the mapped area: some Intel
+     * controllers have a 2 KiB register area (room for 14 ports) and the
+     * PI register could still claim more - port 31 would be 4 KiB in,
+     * past the mapping. */
+    size_t room = (h->abar_size - 0x100) / 0x80;
+    if (room < 32)
+        h->implemented &= (1u << room) - 1;
     uint32_t version = hba_read(h, HBA_VS);
     klog_ok("AHCI %x.%x disk controller at %02x:%02x.%x: %d port(s)%s",
             version >> 16, (version >> 8) & 0xFF, pci->bus, pci->slot, pci->function,

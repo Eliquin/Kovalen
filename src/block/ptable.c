@@ -775,18 +775,20 @@ int ptable_add(struct ptable *t, uint64_t start, uint64_t sectors, uint8_t mbr_t
                 if (memcmp(t->e[k].unique_guid, fresh, 16) == 0)
                     unique = false;
         } while (!unique);
-        uint8_t backup[128];
-        memcpy(backup, p, 128);
-        memset(p, 0, t->entry_size);
-        memcpy(p, type_guid, 16);
-        memcpy(p + 16, fresh, 16);
-        put64(p + 32, start);
-        put64(p + 40, start + sectors - 1);
-        int err = set_gpt_name(p, name);
-        if (err < 0) {
-            memcpy(p, backup, 128);
+        /* Built aside first: a bad name must leave the table untouched,
+         * including the bytes past 128 of a larger entry (entry_size can
+         * be more than 128, and a restore of 128 bytes left them zeroed). */
+        uint8_t entry[128];
+        memset(entry, 0, sizeof entry);
+        memcpy(entry, type_guid, 16);
+        memcpy(entry + 16, fresh, 16);
+        put64(entry + 32, start);
+        put64(entry + 40, start + sectors - 1);
+        int err = set_gpt_name(entry, name);
+        if (err < 0)
             return err;
-        }
+        memset(p, 0, t->entry_size);
+        memcpy(p, entry, sizeof entry);
         reparse(t);
         *number_out = i + 1;
         return 0;

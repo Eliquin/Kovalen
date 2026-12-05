@@ -1198,7 +1198,10 @@ int ntfs_mount(struct block_device *dev, struct filesystem **out)
         return -EINVAL;
     uint16_t sector_size = get16(boot + 0x0B);
     uint8_t spc = boot[0x0D];
-    uint32_t sectors_per_cluster = spc <= 0x80 ? spc : 1u << (256 - spc);
+    /* Above 0x80 the byte is a negative power of two (Windows formats
+     * clusters over 64 KiB that way). Past 2^12 sectors (2 MiB, refused
+     * below anyway) the shift would be undefined: 0 means "unsupported". */
+    uint32_t sectors_per_cluster = spc <= 0x80 ? spc : 256 - spc <= 12 ? 1u << (256 - spc) : 0;
     if (sector_size != SECTOR_SIZE || sectors_per_cluster == 0 ||
         sectors_per_cluster * SECTOR_SIZE > (1u << 21)) {
         klog_warn("%s: NTFS with %u-byte sectors / %u per cluster is not supported",
