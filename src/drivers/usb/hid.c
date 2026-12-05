@@ -364,10 +364,13 @@ void hid_decode_report(const struct hid_layout *l, const uint8_t *report, size_t
                 if (!read_bits(report, length, f->offset + i * f->size, f->size, &v))
                     break;
                 int32_t value = f->logical_min < 0 ? sign_extend(v, f->size) : (int32_t)v;
-                int32_t usage = value - f->logical_min + f->usage_min;
+                /* In 64 bits: value and logical minimum both come from the
+                 * device, and their difference can pass 2^31 (found by the
+                 * fuzzer). A usage is 16 bits; anything larger is noise. */
+                int64_t usage = (int64_t)value - f->logical_min + f->usage_min;
                 if (usage >= 1 && usage <= 3)       /* "too many keys" / error codes */
                     rollover = true;
-                else if (usage > 3)
+                else if (usage > 3 && usage <= 0xFFFF)
                     add_key(r, (uint32_t)usage);
             }
         }

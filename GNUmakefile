@@ -344,6 +344,10 @@ build/learnos-test.iso: build/kernel.elf build/limine-test.conf $(PROGRAM_ELFS) 
 test: build/learnos-test.iso
 	tests/run-tests.sh build/learnos-test.iso
 
+# Host-side fuzzing of the disk, partition, USB and ELF parsers; adds
+# fuzz-check-storage to `make test` and the `make fuzz` target.
+include tools/fuzz/storage/fuzz.mk
+
 # --- the hardware matrix -----------------------------------------------------
 # Boots the NORMAL kernel (desktop session and all) on many virtual machines
 # - little and lots of RAM, BIOS and UEFI, no ACPI, no PS/2, no screen, odd

@@ -1,0 +1,201 @@
+/*
+ * fuzz_usb.c - fuzz what the USB drivers read from a device: the
+ * configuration descriptor (drivers/usb/xhci.c, parse_configuration) and
+ * the SCSI replies of a USB disk (drivers/usb/msc.c).
+ *
+ * A device on the bus describes itself, and a malicious one (PLAN threat
+ * 2: a stick that is not what it says) may lie about every length, count
+ * and endpoint. Input format:
+ *
+ *   u16 length, a configuration descriptor (what xhci.c parses), then a
+ *   script of SCSI replies, one per command msc.c sends:
+ *   u8 outcome (0 passed, 1 failed, 2 transport error, 3 unplugged),
+ *   u16 length, that many bytes of reply data.
+ *
+ * xhci.c and msc.c are compiled here in full (#include), so their static
+ * functions can be called; the hardware they would touch is never
+ * reached - only the parsers and the disk logic run. Checked: endpoints
+ * found must have context indexes the controller allows (2-31: never the
+ * slot or endpoint 0), and a disk's size must not overflow.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "shim.h"
+#include "lib/panic.h"
+
+/* ---- stubs for what xhci.c and msc.c reference but never reach here -- */
+#include "drivers/pci.h"
+#include "drivers/timer.h"
+#include "sched/thread.h"
+#include "mm/pmm.h"
+#include "mm/vmm.h"
+#include "input/input.h"
+
+const struct pci_device *pci_find_class(uint8_t c, uint8_t s, uint8_t p, size_t n)
+{
+    (void)c; (void)s; (void)p; (void)n;
+    return NULL;
+}
+void pci_enable(const struct pci_device *d, bool bus_master) { (void)d; (void)bus_master; }
+void *vmm_map_physical(phys_addr_t p, size_t size, unsigned flags)
+{
+    (void)p; (void)size; (void)flags;
+    return NULL;
+}
+phys_addr_t pmm_alloc_page_zeroed(void) { return 0; }
+void pmm_free_page(phys_addr_t p) { (void)p; }
+static uint64_t ticks;
+uint64_t timer_ticks(void) { return ticks; }
+uint64_t timer_deadline_ms(uint64_t ms) { return ticks + ms; }
+void thread_sleep_ms(uint64_t ms) { ticks += ms; }
+struct thread *thread_create(const char *name, int (*fn)(void *), void *arg)
+{
+    (void)name; (void)fn; (void)arg;
+    return NULL;
+}
+void thread_detach(struct thread *t) { (void)t; }
+void input_devices_add(uint32_t devices) { (void)devices; }
+void input_report_key(uint16_t key, bool pressed) { (void)key; (void)pressed; }
+void input_report_motion(int32_t dx, int32_t dy, int32_t wheel, int32_t hwheel,
+                         uint32_t buttons)
+{
+    (void)dx; (void)dy; (void)wheel; (void)hwheel; (void)buttons;
+}
+static bool usbdisk_rw;
+bool boot_cmdline_has(const char *word)
+{
+    return usbdisk_rw && strcmp(word, "usbdisk=rw") == 0;
+}
+void storage_hotplug(void) {}
+int storage_forget(struct block_device *disk) { (void)disk; return 0; }
+struct block_device *block_find(const char *name) { (void)name; return NULL; }
+int block_register(struct block_device *dev) { (void)dev; return 0; }
+int block_scan_partitions(struct block_device *disk) { (void)disk; return 0; }
+void block_log_partitions(struct block_device *disk) { (void)disk; }
+size_t ksnprintf(char *out, size_t size, const char *format, ...);
+
+#include "drivers/usb/xhci.c"
+#include "drivers/usb/msc.c"
+
+/* ------------------------------------------------- the fake transport -- */
+
+static const uint8_t *script;
+static size_t script_left;
+static unsigned commands;
+
+static int fake_command(void *context, const uint8_t *cdb, uint8_t cdb_length, bool in,
+                        void *data, uint32_t length, uint32_t *actual)
+{
+    (void)context; (void)cdb; (void)cdb_length;
+    *actual = 0;
+    if (++commands > 2000)
+        panic("more than 2000 SCSI commands for one disk: a retry loop without end?");
+    if (script_left < 3)
+        return -ENODEV;                 /* the script ran out: unplugged */
+    uint8_t outcome = script[0];
+    size_t n = (size_t)script[1] | (size_t)script[2] << 8;
+    script += 3;
+    script_left -= 3;
+    if (n > script_left)
+        n = script_left;
+    if (in && data != NULL) {
+        /* A device may send less than asked, never more: the transport
+         * (xhci.c's bulk) caps it at the buffer's length. */
+        size_t copy = n < length ? n : length;
+        memcpy(data, script, copy);
+        *actual = (uint32_t)copy;
+    } else if (!in) {
+        *actual = length;
+    }
+    script += n;
+    script_left -= n;
+    switch (outcome & 3) {
+    case 0:  return 0;
+    case 1:  return 1;
+    case 2:  return -EIO;
+    default: return -ENODEV;
+    }
+}
+
+static void check_endpoints(const struct usb_device *d)
+{
+    for (size_t i = 0; i < d->hid_count; i++) {
+        uint8_t dci = d->hid[i].dci;
+        if (dci < 2 || dci > 31)
+            panic("HID endpoint with device context index %u", dci);
+        /* One context, one endpoint: never set up twice. */
+        for (size_t j = 0; j < i; j++)
+            if (d->hid[j].dci == dci)
+                panic("two HID interfaces share context index %u", dci);
+        if (d->msc && (d->bulk_in.dci == dci || d->bulk_out.dci == dci))
+            panic("a HID and a bulk endpoint share context index %u", dci);
+    }
+    if (d->hid_count > MAX_HID)
+        panic("too many HID interfaces");
+    if (d->msc) {
+        if (d->bulk_in.dci < 2 || d->bulk_in.dci > 31 || d->bulk_out.dci < 2 ||
+            d->bulk_out.dci > 31 || d->bulk_in.dci == d->bulk_out.dci)
+            panic("bulk endpoints with context indexes %u / %u", d->bulk_in.dci,
+                  d->bulk_out.dci);
+        if (!(d->bulk_in.address & 0x80) || (d->bulk_out.address & 0x80))
+            panic("bulk endpoints in the wrong direction");
+    }
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    if (size < 2)
+        return 0;
+    size_t length = (size_t)data[0] | (size_t)data[1] << 8;
+    if (length > size - 2)
+        length = size - 2;
+    if (length > PAGE_SIZE)
+        length = PAGE_SIZE;             /* xhci.c reads at most a page */
+
+    /* The configuration descriptor, as attach() parses it. */
+    uint8_t *config = malloc(length ? length : 1);
+    if (config == NULL)
+        return 0;
+    memcpy(config, data + 2, length);
+    static struct usb_device d;
+    memset(&d, 0, sizeof d);
+    parse_configuration(&d, config, length);
+    free(config);
+    check_endpoints(&d);
+
+    /* The disk: probe it with the scripted replies, then read and write. */
+    script = data + 2 + length;
+    script_left = size - 2 - length;
+    commands = 0;
+    usbdisk_rw = script_left > 0 && (script[0] & 0x80);
+    bool gone = false;
+    struct msc_transport t = {
+        .command = fake_command, .context = NULL, .max_transfer = MSC_PAGES * PAGE_SIZE,
+        .gone = &gone, .vendor = 0x1234, .product = 0x5678,
+    };
+    struct msc_disk *disk = calloc(1, sizeof *disk);
+    if (disk == NULL)
+        return 0;
+    disk->t = &t;
+    if (probe(disk, "fuzz")) {
+        struct block_device *dev = &disk->dev;
+        if (dev->sectors == 0 || dev->sectors / (disk->block_size / SECTOR_SIZE) != disk->blocks)
+            panic("the disk's size overflowed: %lu blocks of %u", (unsigned long)disk->blocks,
+                  disk->block_size);
+        static uint8_t buffer[64 * 1024];
+        uint64_t last = dev->sectors - 1;
+        uint64_t spots[] = { 0, 1, 7, 8, last, last > 8 ? last - 7 : 0 };
+        for (size_t i = 0; i < sizeof spots / sizeof spots[0]; i++) {
+            size_t count = i == 0 && dev->sectors >= 128 ? 128 : 1;
+            dev->ops->read(dev, spots[i], count, buffer);
+            if (!dev->read_only)
+                dev->ops->write(dev, spots[i], count, buffer);
+            else if (dev->ops->write(dev, spots[i], 1, buffer) != -EROFS)
+                panic("a read-only USB disk accepted a write");
+        }
+        dev->ops->flush(dev);
+    }
+    free(disk);
+    return 0;
+}

@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+"""
+make_seeds.py - build the seed corpora for the storage fuzzers, at build
+time (nothing binary is kept in git).
+
+    make_seeds.py OUTPUT_DIR
+
+writes OUTPUT_DIR/{fat,exfat,ntfs,ptable,hid,usb,elf}/seed-*.
+
+A fuzzer starts from these and mutates them, so each seed should be a
+small but complete example of what the parser reads: FAT32 and exFAT
+volumes with long names, folders, fragmented and contiguous files; MBR
+tables with an extended chain and GPT tables with both copies; keyboard,
+mouse and combined HID descriptors; configuration descriptors of
+keyboards, mice and disks, with the SCSI replies of a real stick.
+
+FAT32, exFAT, the tables, HID, USB and ELF seeds are written here byte by
+byte. NTFS needs mkntfs and ntfscp (package ntfs-3g); without them that
+fuzzer starts from a hand-made boot sector only.
+
+Disk images are written in the fuzzers' SPARSE format (shim.c): only the
+non-zero sectors, so mutations land on metadata.
+"""
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+
+SECTOR = 512
+
+
+# ------------------------------------------------------------- helpers --
+
+def sparse(image, skip=lambda sector_bytes: False):
+    """An image in the fuzzers' sparse format: runs of non-zero sectors."""
+    total = len(image) // SECTOR
+    out = bytearray(b"LSPI" + struct.pack("<I", total))
+    s = 0
+    while s < total:
+        data = image[s * SECTOR:(s + 1) * SECTOR]
+        if not any(data) or skip(data):
+            s += 1
+            continue
+        run = 1
+        while run < 16 and s + run < total:
+            nxt = image[(s + run) * SECTOR:(s + run + 1) * SECTOR]
+            if not any(nxt) or skip(nxt):
+                break
+            run += 1
+        out += struct.pack("<IB", s, run) + image[s * SECTOR:(s + run) * SECTOR]
+        s += run
+    return bytes(out)
+
+
+def write(directory, name, data):
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, name), "wb") as f:
+        f.write(data)
+
+
+def utf16(text):
+    return [ord(c) for c in text]
+
+
+# --------------------------------------------------------------- FAT32 --
+
+class Fat32:
+    """A tiny FAT32 volume (the kernel accepts FAT32 of any cluster count)."""
+
+    def __init__(self, sectors=4096, spc=1, fats=2, mirror=True):
+        self.sectors, self.spc, self.fats = sectors, spc, fats
+        self.reserved = 32
+        clusters = (sectors - self.reserved) // spc
+        self.fat_size = ((clusters + 2) * 4 + SECTOR - 1) // SECTOR
+        self.data_start = self.reserved + fats * self.fat_size
+        self.clusters = (sectors - self.data_start) // spc
+        self.csize = spc * SECTOR
+        self.img = bytearray(sectors * SECTOR)
+        self.fat = [0] * (self.clusters + 2)
+        self.fat[0] = 0x0FFFFFF8
+        self.fat[1] = 0x0FFFFFFF | 0x08000000 | 0x04000000
+        self.next = 2
+        self.root = self.alloc(1)[0]
+        self.dirs = {self.root: bytearray()}
+        self.mirror = mirror
+
+    def alloc(self, n, gap=0):
+        got = []
+        for _ in range(n):
+            c = self.next
+            self.next += 1 + gap
+            got.append(c)
+        for a, b in zip(got, got[1:]):
+            self.fat[a] = b
+        self.fat[got[-1]] = 0x0FFFFFFF
+        return got
+
+    def cluster_offset(self, c):
+        return (self.data_start + (c - 2) * self.spc) * SECTOR
+
+    def put_data(self, chain, data):
+        for i, c in enumerate(chain):
+            piece = data[i * self.csize:(i + 1) * self.csize]
+            o = self.cluster_offset(c)
+            self.img[o:o + len(piece)] = piece
+
+    @staticmethod
+    def checksum(short):
+        s = 0
+        for b in short:
+            s = (((s & 1) << 7) + (s >> 1) + b) & 0xFF
+        return s
+
+    def entry(self, parent, short, attr, cluster, size, long_name=None, deleted=False):
+        raw = bytearray()
+        if long_name:
+            units = utf16(long_name) + [0]
+            while len(units) % 13:
+                units.append(0xFFFF)
+            pieces = [units[i:i + 13] for i in range(0, len(units), 13)]
+            for order in range(len(pieces), 0, -1):
+                p = pieces[order - 1]
+                e = bytearray(32)
+                e[0] = order | (0x40 if order == len(pieces) else 0)
+                e[11] = 0x0F
+                e[13] = self.checksum(short)
+                for k, off in enumerate([1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]):
+                    struct.pack_into("<H", e, off, p[k])
+                raw += e
+        e = bytearray(32)
+        e[0:11] = short
+        e[11] = attr
+        struct.pack_into("<HHHHHHHI", e, 14, 0x6000, 0x5A21, 0x5A21, cluster >> 16, 0x6000,
+                         0x5A21, cluster & 0xFFFF, size)
+        if deleted:
+            e[0] = 0xE5
+        raw += e
+        self.dirs[parent] += raw
+
+    def mkdir(self, parent, short, long_name=None):
+        c = self.alloc(1)[0]
+        self.dirs[c] = bytearray()
+        self.entry(c, b".          ", 0x10, c, 0)
+        self.entry(c, b"..         ", 0x10, 0 if parent == self.root else parent, 0)
+        self.entry(parent, short, 0x10, c, 0, long_name)
+        return c
+
+    def file(self, parent, short, data, long_name=None, gap=0):
+        if data:
+            chain = self.alloc((len(data) + self.csize - 1) // self.csize, gap)
+            self.put_data(chain, data)
+            first = chain[0]
+        else:
+            first = 0
+        self.entry(parent, short, 0x20, first, len(data), long_name)
+
+    def finish(self, label=b"FUZZVOL    "):
+        for c, raw in self.dirs.items():
+            # Directories that outgrow their cluster get more clusters.
+            need = max(1, (len(raw) + self.csize - 1) // self.csize)
+            chain = [c]
+            while len(chain) < need:
+                extra = self.alloc(1)[0]
+                self.fat[chain[-1]] = extra
+                chain.append(extra)
+            self.put_data(chain, bytes(raw))
+        b = bytearray(SECTOR)
+        b[0:3] = b"\xEB\x58\x90"
+        b[3:11] = b"MSWIN4.1"
+        struct.pack_into("<HBHBHHBHHHII", b, 11, SECTOR, self.spc, self.reserved, self.fats,
+                         0, 0, 0xF8, 0, 32, 64, 0, self.sectors)
+        struct.pack_into("<IHHIHH", b, 36, self.fat_size, 0 if self.mirror else 0x81, 0,
+                         self.root, 1, 6)
+        b[64] = 0x80
+        b[66] = 0x29
+        struct.pack_into("<I", b, 67, 0x12345678)
+        b[71:82] = label
+        b[82:90] = b"FAT32   "
+        b[510:512] = b"\x55\xAA"
+        self.img[0:SECTOR] = b
+        self.img[6 * SECTOR:7 * SECTOR] = b
+        info = bytearray(SECTOR)
+        struct.pack_into("<I", info, 0, 0x41615252)
+        struct.pack_into("<III", info, 484, 0x61417272, self.clusters + 1 - self.next,
+                         self.next)
+        struct.pack_into("<I", info, 508, 0xAA550000)
+        self.img[SECTOR:2 * SECTOR] = info
+        fat = b"".join(struct.pack("<I", v) for v in self.fat)
+        for i in range(self.fats):
+            o = (self.reserved + i * self.fat_size) * SECTOR
+            self.img[o:o + len(fat)] = fat
+        return bytes(self.img)
+
+
+def fat_seeds(out):
+    v = Fat32()
+    v.entry(v.root, b"FUZZVOL    ", 0x08, 0, 0)
+    v.file(v.root, b"HELLO   TXT", b"hello from a fuzzed disk\n")
+    v.file(v.root, b"ALONGF~1TXT", bytes(range(256)) * 10, "A long file name, with spaces.txt")
+    v.file(v.root, b"EMPTY      ", b"")
+    v.file(v.root, b"FRAG    BIN", bytes((i * 7) & 255 for i in range(3000)), gap=1)
+    v.entry(v.root, b"GONE    TXT", 0x20, 0, 0, deleted=True)
+    sub = v.mkdir(v.root, b"SUBDIR~1   ", "Sub directory")
+    v.file(sub, b"INNER   TXT", b"inside\n" * 100, "Inner file été.txt")
+    deeper = v.mkdir(sub, b"DEEPER     ")
+    for i in range(12):
+        v.file(deeper, ("F%07d" % i).encode() + b"DAT", b"x" * (i * 37), "file number %d" % i)
+    learnos = v.mkdir(v.root, b"LEARNOS    ", "LearnOS")
+    home = v.mkdir(learnos, b"HOME       ", "Home")
+    alice = v.mkdir(home, b"ALICE      ", "alice")
+    v.file(alice, b"NOTES   TXT", b"alice's notes\n")
+    write(out, "seed-small", sparse(v.finish()))
+
+    w = Fat32(sectors=8192, spc=8, mirror=False)
+    w.file(w.root, b"BIG     BIN", bytes(i & 255 for i in range(9000)), "a big file.bin")
+    d = w.mkdir(w.root, b"DIR        ", "Folder")
+    w.file(d, b"A       TXT", b"a")
+    write(out, "seed-4k", sparse(w.finish()))
+
+
+# --------------------------------------------------------------- exFAT --
+
+def exfat_seeds(out):
+    write(out, "seed-exfat", exfat_image(False))
+    # Regression: a chained file whose FAT chain loops back on itself,
+    # with a size of 2^50 bytes. Reading near its end once walked the loop
+    # ~2^38 times (a hang); now the walk stops at the cluster count.
+    write(out, "regress-loop", exfat_image(True))
+
+
+def exfat_image(looping):
+    sectors, shift = 8192, 3                       # 4 MiB, 4 KiB clusters
+    csize = SECTOR << shift
+    fat_sector, fat_len = 128, 64
+    heap = 256
+    count = (sectors - heap) >> shift
+    img = bytearray(sectors * SECTOR)
+    fat = [0xFFFFFFF8, 0xFFFFFFFF] + [0] * count
+    nxt = [2]
+
+    def alloc(n, chained=True):
+        first = nxt[0]
+        nxt[0] += n
+        if chained:
+            for i in range(n):
+                fat[first + i] = first + i + 1 if i + 1 < n else 0xFFFFFFFF
+        return first
+
+    def put(cluster, data):
+        o = (heap + ((cluster - 2) << shift)) * SECTOR
+        img[o:o + len(data)] = data
+
+    def entry_set(name, attributes, first, size, contiguous):
+        units = utf16(name)
+        names = (len(units) + 14) // 15
+        s = bytearray(32 * (2 + names))
+        s[0], s[1] = 0x85, 1 + names
+        struct.pack_into("<H", s, 4, attributes)
+        struct.pack_into("<II", s, 8, 0x5A216000, 0x5A216000)
+        s[32], s[33] = 0xC0, 0x01 | (0x02 if contiguous else 0)
+        s[35] = len(units)
+        struct.pack_into("<QIQ", s, 40, size, 0, size)
+        struct.pack_into("<IQ", s, 52, first, size)
+        for i, u in enumerate(units):
+            o = 64 + (i // 15) * 32
+            s[o] = 0xC1
+            struct.pack_into("<H", s, o + 2 + (i % 15) * 2, u)
+        checksum = 0
+        for i, b in enumerate(s):
+            if i in (2, 3):
+                continue
+            checksum = (((checksum >> 1) | ((checksum & 1) << 15)) + b) & 0xFFFF
+        struct.pack_into("<H", s, 2, checksum)
+        return bytes(s)
+
+    bitmap = alloc(1)
+    upcase_table = []
+    for c in range(128):
+        upcase_table.append(c - 32 if ord("a") <= c <= ord("z") else c)
+    upcase_table += [0xFFFF, 0xFF80]               # the rest map to themselves
+    up_bytes = b"".join(struct.pack("<H", u) for u in upcase_table)
+    upcase = alloc(1)
+    put(upcase, up_bytes)
+    root = alloc(2)
+    file1 = alloc(2, chained=False)
+    data1 = bytes(i & 255 for i in range(6000))
+    put(file1, data1)
+    file2 = alloc(3)
+    data2 = b"chained " * 1200
+    put(file2, data2)
+    sub = alloc(1)
+    inner = alloc(1, chained=False)
+    put(inner, b"inner file\n")
+
+    r = bytearray()
+    label = utf16("FUZZ EXFAT")
+    e = bytearray(32)
+    e[0], e[1] = 0x83, len(label)
+    for i, u in enumerate(label):
+        struct.pack_into("<H", e, 2 + 2 * i, u)
+    r += e
+    e = bytearray(32)
+    e[0] = 0x81
+    struct.pack_into("<IQ", e, 20, bitmap, (count + 7) // 8)
+    r += e
+    e = bytearray(32)
+    e[0] = 0x82
+    struct.pack_into("<IIQ", e, 4, 0, upcase, len(up_bytes))
+    r += e
+    r += entry_set("contiguous file.bin", 0x20, file1, len(data1), True)
+    r += entry_set("Chained File é.txt", 0x20, file2,
+                   (1 << 50) if looping else len(data2), False)
+    if looping:
+        fat[file2 + 2] = file2
+    r += entry_set("A folder", 0x10, sub, csize, True)
+    r += entry_set("empty", 0x20, 0, 0, True)
+    put(root, bytes(r))
+    put(sub, entry_set("inner.txt", 0x20, inner, 11, True))
+    used = nxt[0] - 2
+    bits = bytearray((count + 7) // 8)
+    for i in range(used):
+        bits[i // 8] |= 1 << (i % 8)
+    put(bitmap, bytes(bits))
+
+    b = bytearray(SECTOR)
+    b[0:3] = b"\xEB\x76\x90"
+    b[3:11] = b"EXFAT   "
+    struct.pack_into("<QQIIIIIIHH", b, 0x40, 0, sectors, fat_sector, fat_len, heap, count,
+                     root, 0x1234ABCD, 0x0100, 0)
+    b[0x6C], b[0x6D], b[0x6E] = 9, shift, 1
+    b[510:512] = b"\x55\xAA"
+    img[0:SECTOR] = b
+    fat_bytes = b"".join(struct.pack("<I", v) for v in fat)
+    img[fat_sector * SECTOR:fat_sector * SECTOR + len(fat_bytes)] = fat_bytes
+    return sparse(bytes(img))
+
+
+# ---------------------------------------------------------------- NTFS --
+
+def ntfs_attrs(record):
+    """(offset, type, length) of each attribute of an MFT record."""
+    p = struct.unpack_from("<H", record, 0x14)[0]
+    while p + 8 <= len(record):
+        kind, length = struct.unpack_from("<II", record, p)
+        if kind == 0xFFFFFFFF or length < 16:
+            return
+        yield p, kind, length
+        p += length
+
+
+def ntfs_regressions(image):
+    """Damaged copies of a real NTFS image, for bugs found in review."""
+    cluster = SECTOR * image[0x0D]
+    mft = struct.unpack_from("<Q", image, 0x30)[0] * cluster
+    record_size = 1024
+
+    # 1. The root folder's index root says "index blocks of 0 bytes", its
+    #    last entry points to a subnode, and there is no index allocation
+    #    to hold one: looking a name up divided by the block size.
+    img = bytearray(image)
+    root = mft + 5 * record_size
+    rec = img[root:root + record_size]
+    for p, kind, length in list(ntfs_attrs(rec)):
+        if kind == 0xA0:
+            struct.pack_into("<I", img, root + p, 0xF0)     # hide $INDEX_ALLOCATION
+        if kind == 0x90:
+            value = p + struct.unpack_from("<H", rec, p + 0x14)[0]
+            struct.pack_into("<I", img, root + value + 8, 0)    # block size 0
+            first = struct.unpack_from("<I", rec, value + 0x10)[0]
+            e = value + 0x10 + first
+            # Walk to the last entry and give it a subnode.
+            while True:
+                elen, _key, flags = struct.unpack_from("<HHH", img, root + e + 8)
+                if flags & 2 or elen < 0x10:
+                    break
+                e += elen
+            struct.pack_into("<H", img, root + e + 0xC, 3)
+    yield "regress-zero-block", bytes(img)
+
+    # 2. Record 0 ($MFT) claims 16 KiB used in a 1 KiB record, and its
+    #    first attribute is a "$DATA" 8 KiB long with its run list 4 KiB
+    #    in: the run list was read from past the end of the record buffer.
+    img = bytearray(image)
+    first = struct.unpack_from("<H", img, mft + 0x14)[0]
+    struct.pack_into("<I", img, mft + 0x18, 0x4000)
+    struct.pack_into("<IIB", img, mft + first, 0x80, 0x2000, 1)
+    struct.pack_into("<H", img, mft + first + 0x20, 0x1000)     # run list 4 KiB in
+    yield "regress-used", bytes(img)
+
+
+def ntfs_seeds(out):
+    mkntfs, ntfscp = shutil.which("mkntfs"), shutil.which("ntfscp")
+    if mkntfs is None:
+        for d in ("/usr/sbin", "/sbin"):
+            if os.path.exists(d + "/mkntfs"):
+                mkntfs = d + "/mkntfs"
+            if os.path.exists(d + "/ntfscp"):
+                ntfscp = d + "/ntfscp"
+    made = False
+    if mkntfs:
+        with tempfile.TemporaryDirectory() as tmp:
+            img = os.path.join(tmp, "ntfs.img")
+            with open(img, "wb") as f:
+                f.truncate(2 << 20)
+            r = subprocess.run([mkntfs, "-F", "-q", "-s", "512", "-c", "512", "-H", "0",
+                                "-S", "0", "-p", "0", "-L", "FUZZNTFS", img],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if r.returncode == 0:
+                if ntfscp:
+                    # Enough files that the root index needs INDX blocks.
+                    for i in range(16):
+                        src = os.path.join(tmp, "f%d" % i)
+                        with open(src, "wb") as f:
+                            f.write(b"%d\n" % i)
+                        subprocess.run([ntfscp, "-f", img, src,
+                                        "A file with a long name %02d.txt" % i],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                data = open(img, "rb").read()
+
+                def boring(sector):
+                    # $LogFile's 0xFF pages and $UpCase's identity table:
+                    # big, and our driver hardly reads them.
+                    if sector == b"\xff" * SECTOR:
+                        return True
+                    words = struct.unpack("<256H", sector)
+                    return all(words[i + 1] - words[i] in (0, 1) for i in range(255)) and \
+                        words[0] != 0 and words[255] - words[0] > 200
+                write(out, "seed-ntfs", sparse(data, boring))
+                for name, bad in ntfs_regressions(data):
+                    write(out, name, sparse(bad, boring))
+                made = True
+    if not made:
+        print("note: no mkntfs; the NTFS fuzzer starts from a bare boot sector", file=sys.stderr)
+        b = bytearray(SECTOR)
+        b[0:3] = b"\xEB\x52\x90"
+        b[3:11] = b"NTFS    "
+        struct.pack_into("<HB", b, 11, SECTOR, 1)
+        struct.pack_into("<QQQ", b, 0x28, 4095, 16, 2)
+        b[0x40], b[0x44] = 0xF6, 0xF4
+        b[510:512] = b"\x55\xAA"
+        img = bytearray(4096 * SECTOR)
+        img[0:SECTOR] = b
+        write(out, "seed-boot", sparse(bytes(img)))
+
+
+# --------------------------------------------------- partition tables --
+
+def mbr_entry(boot, kind, start, size):
+    return struct.pack("<B3sB3sII", boot, b"\x00\x02\x00", kind, b"\xfe\xff\xff", start, size)
+
+
+def ptable_seeds(out):
+    sectors = 16384                     # 8 MiB: the most the sparse format holds
+    img = bytearray(sectors * SECTOR)
+    mbr = bytearray(SECTOR)
+    struct.pack_into("<I", mbr, 440, 0xCAFEF00D)
+    # A free 1 MiB gap at 12288, so the fuzzer's edits have room.
+    entries = [mbr_entry(0x80, 0x0C, 2048, 2048), mbr_entry(0, 0x07, 4096, 2048),
+               mbr_entry(0, 0x05, 6144, 6144), mbr_entry(0, 0x83, 14336, 1024)]
+    mbr[446:510] = b"".join(entries)
+    mbr[510:512] = b"\x55\xAA"
+    img[0:SECTOR] = mbr
+    # The extended partition: three logical partitions in a chain of EBRs.
+    ebr_at = [0, 2048, 4096]
+    for i, rel in enumerate(ebr_at):
+        e = bytearray(SECTOR)
+        e[446:462] = mbr_entry(0, 0x0B, 64, 1024)
+        if i + 1 < len(ebr_at):
+            e[462:478] = mbr_entry(0, 0x05, ebr_at[i + 1], 2048)
+        e[510:512] = b"\x55\xAA"
+        o = (6144 + rel) * SECTOR
+        img[o:o + SECTOR] = e
+    write(out, "seed-mbr", sparse(bytes(img)))
+
+    # GPT: protective MBR, both headers, both arrays.
+    img = bytearray(sectors * SECTOR)
+    mbr = bytearray(SECTOR)
+    mbr[446:462] = mbr_entry(0, 0xEE, 1, sectors - 1)
+    mbr[510:512] = b"\x55\xAA"
+    img[0:SECTOR] = mbr
+    basic = bytes.fromhex("A2A0D0EBE5B9334487C068B6B72699C7")
+    linux = bytes.fromhex("AF3DC60F838472478E793D69D8477DE4")
+    efi = bytes.fromhex("28732AC11FF8D211BA4B00A0C93EC93B")
+    array = bytearray(128 * 128)
+    parts = [(efi, 2048, 4095, "EFI system partition"), (basic, 4096, 6143, "Basic data"),
+             (linux, 6144, 10239, "Linux"), (basic, 10240, 12287, "")]
+    for i, (kind, first, last, name) in enumerate(parts):
+        e = bytearray(128)
+        e[0:16] = kind
+        e[16:32] = bytes([i + 1] * 16)
+        struct.pack_into("<QQQ", e, 32, first, last, 1 if i == 0 else 0)
+        n = name.encode("utf-16-le")[:72]
+        e[56:56 + len(n)] = n
+        array[i * 128:(i + 1) * 128] = e
+    crc = zlib.crc32(bytes(array)) & 0xFFFFFFFF
+
+    def header(me, other, entries_lba):
+        h = bytearray(SECTOR)
+        h[0:8] = b"EFI PART"
+        struct.pack_into("<IIIIQQQQ16sQIII", h, 8, 0x00010000, 92, 0, 0, me, other, 34,
+                         sectors - 34, bytes(range(16)), entries_lba, 128, 128, crc)
+        struct.pack_into("<I", h, 16, zlib.crc32(bytes(h[:92])) & 0xFFFFFFFF)
+        return h
+    img[SECTOR:2 * SECTOR] = header(1, sectors - 1, 2)
+    img[2 * SECTOR:34 * SECTOR] = array
+    img[(sectors - 33) * SECTOR:(sectors - 1) * SECTOR] = array
+    img[(sectors - 1) * SECTOR:] = header(sectors - 1, 1, sectors - 33)
+    write(out, "seed-gpt", sparse(bytes(img)))
+
+    # A disk with a file system on it and no table, and an empty one.
+    img = bytearray(4096 * SECTOR)
+    img[0:3] = b"\xEB\x58\x90"
+    img[3:11] = b"MSWIN4.1"
+    struct.pack_into("<HBHB", img, 11, SECTOR, 1, 32, 2)
+    img[82:90] = b"FAT32   "
+    img[510:512] = b"\x55\xAA"
+    write(out, "seed-whole", sparse(bytes(img)))
+
+
+# ----------------------------------------------------------------- HID --
+
+KEYBOARD = bytes([
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00,
+    0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
+    0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02, 0x95, 0x01,
+    0x75, 0x03, 0x91, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07,
+    0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0])
+MOUSE = bytes([
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01,
+    0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01,
+    0x75, 0x03, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81,
+    0x25, 0x7F, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06, 0x05, 0x0C, 0x0A, 0x38, 0x02, 0x95,
+    0x01, 0x81, 0x06, 0xC0, 0xC0])
+# Keyboard with an NKRO bitmap (report 1) and a mouse with 16-bit axes
+# (report 2), as gaming keyboards send; push/pop and a long item too.
+COMBO = bytes([
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7,
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x19, 0x04, 0x29, 0x70,
+    0x95, 0x6D, 0x81, 0x02, 0xA4, 0x75, 0x03, 0x95, 0x01, 0x81, 0x01, 0xB4, 0xC0,
+    0xFE, 0x02, 0x00, 0xAA, 0xBB,
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x02, 0x05, 0x09, 0x19, 0x01, 0x29, 0x08,
+    0x95, 0x08, 0x75, 0x01, 0x81, 0x02, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x01,
+    0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06, 0x09, 0x38, 0x15, 0x81,
+    0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0])
+
+
+def hid_seeds(out):
+    def seed(desc, reports):
+        s = struct.pack("<H", len(desc)) + desc
+        for r in reports:
+            s += bytes([len(r)]) + r
+        return s
+    write(out, "seed-keyboard", seed(KEYBOARD, [bytes([2, 0, 4, 5, 0, 0, 0, 0]),
+                                                 bytes([0, 0, 4, 0, 0, 0, 0, 0]),
+                                                 bytes([0, 0, 1, 1, 1, 1, 1, 1]),
+                                                 bytes(8)]))
+    write(out, "seed-mouse", seed(MOUSE, [bytes([1, 5, 0xFB, 1, 0]), bytes([0, 0, 0, 0xFF, 1])]))
+    write(out, "seed-combo", seed(COMBO, [bytes([1, 0x02]) + bytes(14) + b"\x01",
+                                          bytes([2, 1, 0x10, 0x00, 0xF0, 0xFF, 1]),
+                                          bytes([1]) + bytes(15)]))
+
+
+# ----------------------------------------------------------------- USB --
+
+def descriptors(*interfaces):
+    body = b"".join(interfaces)
+    total = 9 + len(body)
+    return struct.pack("<BBHBBBBB", 9, 2, total, len(interfaces), 1, 0, 0x80, 50) + body
+
+
+def interface(number, cls, sub, proto, endpoints, alternate=0, extra=b""):
+    return struct.pack("<BBBBBBBBB", 9, 4, number, alternate, len(endpoints), cls, sub,
+                       proto, 0) + extra + b"".join(endpoints)
+
+
+def endpoint(address, attributes, size, interval=0):
+    return struct.pack("<BBBBHB", 7, 5, address, attributes, size, interval)
+
+
+def hid_descriptor(length):
+    return struct.pack("<BBHBBBH", 9, 0x21, 0x0111, 0, 1, 0x22, length)
+
+
+def scsi(outcome, data=b""):
+    return struct.pack("<BH", outcome, len(data)) + data
+
+
+def usb_seeds(out):
+    kbd = descriptors(interface(0, 3, 1, 1, [endpoint(0x81, 3, 8, 10)],
+                                extra=hid_descriptor(len(KEYBOARD))))
+    combo = descriptors(interface(0, 3, 1, 1, [endpoint(0x81, 3, 8, 10)],
+                                  extra=hid_descriptor(len(KEYBOARD))),
+                        interface(1, 3, 1, 2, [endpoint(0x82, 3, 4, 10)],
+                                  extra=hid_descriptor(len(MOUSE))))
+    # A disk: bulk-only on alternate setting 0, UAS on setting 1, and
+    # SuperSpeed companions after the endpoints.
+    companion = struct.pack("<BBBBH", 6, 0x30, 3, 0, 0)
+    disk = descriptors(interface(0, 8, 6, 0x50, [endpoint(0x81, 2, 1024) + companion,
+                                                 endpoint(0x02, 2, 1024) + companion]),
+                       interface(0, 8, 6, 0x62, [endpoint(0x83, 2, 1024),
+                                                 endpoint(0x04, 2, 1024)], alternate=1))
+    inquiry = bytes([0, 0x80, 6, 2, 31, 0, 0, 0]) + b"FUZZ    " + b"Fuzzed stick    " + b"1.00"
+    capacity = struct.pack(">II", 131071, 512)
+    sense_ua = bytes([0x70, 0, 6, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x29, 0, 0, 0, 0, 0])
+    mode = bytes([3, 0, 0, 0])
+    replies = (scsi(0, inquiry) + scsi(1) + scsi(0, sense_ua) + scsi(0) + scsi(0, capacity) +
+               scsi(0, mode) + b"".join(scsi(0, b"\x5a" * 512) for _ in range(12)))
+    big = struct.pack(">II", 0xFFFFFFFF, 512)
+    cap16 = struct.pack(">QI", (1 << 33) - 1, 4096) + bytes(20)
+    replies_big = (scsi(0x80, inquiry) + scsi(0) + scsi(0, big) + scsi(0, cap16) +
+                   scsi(0, bytes([3, 0, 0x80, 0])) + b"".join(scsi(0, b"\x5a" * 64) for _ in range(8)))
+    # Regression: endpoint 0 named as the keyboard's interrupt endpoint
+    # (0x80) and as the disk's bulk IN, and one endpoint twice: they mapped
+    # to the slot / endpoint 0 contexts and were set up as something else.
+    bad = descriptors(interface(0, 3, 1, 1, [endpoint(0x80, 3, 8, 10)],
+                                extra=hid_descriptor(len(KEYBOARD))),
+                      interface(1, 3, 1, 2, [endpoint(0x81, 3, 4, 10)],
+                                extra=hid_descriptor(len(MOUSE))),
+                      interface(2, 3, 1, 2, [endpoint(0x81, 3, 4, 10)],
+                                extra=hid_descriptor(len(MOUSE))),
+                      interface(3, 8, 6, 0x50, [endpoint(0x80, 2, 512), endpoint(0x01, 2, 512),
+                                                endpoint(0x02, 2, 512)]))
+    write(out, "regress-endpoints", struct.pack("<H", len(bad)) + bad)
+    for name, config, script in (("seed-keyboard", kbd, b""), ("seed-combo", combo, b""),
+                                 ("seed-disk", disk, replies), ("seed-bigdisk", disk, replies_big)):
+        write(out, name, struct.pack("<H", len(config)) + config + script)
+
+
+# ----------------------------------------------------------------- ELF --
+
+def elf_seeds(out):
+    def elf(segments, entry):
+        phnum = len(segments)
+        header = struct.pack("<4sBBBBB7sHHIQQQIHHHHHH", b"\x7fELF", 2, 1, 1, 0, 0, bytes(7),
+                             2, 62, 1, entry, 64, 0, 0, 64, 56, phnum, 64, 0, 0)
+        table, data = b"", b""
+        offset = 64 + 56 * phnum
+        for flags, address, body, memsz in segments:
+            table += struct.pack("<IIQQQQQQ", 1, flags, offset + len(data), address, address,
+                                 len(body), memsz, 0x1000)
+            data += body
+        return header + table + data
+    code = b"\x90" * 16 + b"\xeb\xfe"
+    write(out, "seed-two", elf([(5, 0x400000, code, len(code)),
+                                (6, 0x401000, b"data" * 8, 0x3000)], 0x400000))
+    write(out, "seed-one", elf([(5, 0x400000, code, 0x2000)], 0x400010))
+
+
+def main():
+    if len(sys.argv) != 2:
+        print("usage: make_seeds.py OUTPUT_DIR", file=sys.stderr)
+        return 2
+    out = sys.argv[1]
+    fat_seeds(os.path.join(out, "fat"))
+    exfat_seeds(os.path.join(out, "exfat"))
+    ntfs_seeds(os.path.join(out, "ntfs"))
+    ptable_seeds(os.path.join(out, "ptable"))
+    hid_seeds(os.path.join(out, "hid"))
+    usb_seeds(os.path.join(out, "usb"))
+    elf_seeds(os.path.join(out, "elf"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
