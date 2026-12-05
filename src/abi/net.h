@@ -24,6 +24,12 @@
  *       has that address (ARP got no answer), -ETIMEDOUT no reply in
  *       time, -EINVAL a bad address, -EFAULT a bad `out`, -EINTR killed.
  *
+ *   SYS_NET(NET_DNS, struct net_dns_info *out)                   -> 0
+ *       The name servers (up to NET_DNS_SERVERS_MAX) and the domain the
+ *       DHCP server named, for a resolver (user/lib/dns_client.c). No
+ *       servers when there is no address. (Number 16, leaving room for
+ *       other operations to be added in order.)
+ *
  * WI-FI (numbers 32-40; one Wi-Fi adapter at most):
  *
  *   SYS_NET(NET_WIFI_STATUS, struct net_wifi_status *out)        -> 0
@@ -71,6 +77,7 @@
 #define NET_STATUS      0u
 #define NET_INFO        1u
 #define NET_PING        2u
+#define NET_DNS         16u
 /* Wi-Fi: 32-40 (16 is NET_DNS, 17-31 left for the IP stack). */
 #define NET_WIFI_STATUS     32u
 #define NET_WIFI_SCAN       33u
@@ -172,6 +179,17 @@ struct net_ping_result {
 };
 _Static_assert(sizeof(struct net_ping_result) == 32, "struct net_ping_result is ABI");
 
+/* NET_DNS: where to ask for names. */
+#define NET_DNS_SERVERS_MAX     3
+#define NET_DOMAIN_MAX          64
+struct net_dns_info {
+    uint32_t count;             /* servers[0..count) are valid                */
+    uint32_t servers[NET_DNS_SERVERS_MAX];  /* in the DHCP server's order     */
+    uint32_t adapter;           /* whose (NET_NONE: none)                     */
+    uint32_t reserved;          /* 0                                          */
+    char     domain[NET_DOMAIN_MAX];        /* "example.org", "" if none      */
+};
+_Static_assert(sizeof(struct net_dns_info) == 88, "struct net_dns_info is ABI");
 /* ---- Wi-Fi ------------------------------------------------------------------ */
 
 #define NET_WIFI_SSID_MAX       32      /* bytes in a network name (any bytes) */

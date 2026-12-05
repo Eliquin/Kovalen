@@ -1,10 +1,11 @@
 # LearnOS Roadmap
 
-> **Final status (December 2026): LearnOS is complete at v0.1 alpha and no
-> longer developed.** Stages 0-8 reached the alpha's goal below. The boxes
-> still open in Stage 8 and the "after the alpha" list were left undone on
-> purpose: they stay here as a map for anyone who wants to continue from
-> where it ended.
+> **Status (December 2026): v0.1 alpha reached, development continues.**
+> How the work is ordered from here - the layers (kernel, drivers, system
+> services, system apps, user apps), the system call reservations, the
+> stages v0.2-v0.5, the kernel debt register and the security plan - is
+> in [PLAN.md](PLAN.md). This file is the list of work; PLAN.md decides
+> its order and how each item is built.
 
 **Goal of the alpha (v0.1):** boot in VMware, log in to a simple graphical
 desktop, move windows with the mouse, and use a file manager to create, open,
@@ -424,8 +425,26 @@ monolithic - see the kernel-types discussion in the project history.)
 - [x] Networking: Intel e1000 / e1000e and Realtek RTL8111/8168 network
       cards, the link (cable in or out, noticed within ~0.1 s), IPv4 with
       ARP, ping both ways, a DHCP client; `ifconfig`, `ping`; one system
-      call (`SYS_NET`) for a panel icon. Still open: TCP, DNS, a tiny HTTP
-      client, Wi-Fi
+      call (`SYS_NET`) for a panel icon. Wi-Fi is still open
+- [x] TCP and UDP sockets (`SYS_SOCKET`, `src/abi/socket.h`): RFC 9293
+      TCP with RFC 6528 sequence numbers, window scaling, RFC 6298 timers,
+      NewReno, Nagle, delayed ACKs, zero-window probes, keepalive, RFC 5961
+      challenge ACKs, bounded buffers and a SYN-flood-proof backlog; UDP;
+      loopback; IP routing, an ARP wait queue and fragment reassembly;
+      sockets as handles for `handle_wait`; tested segment by segment, over
+      a lossy link and end to end against servers on the host
+- [x] DNS: DHCP's servers and domain (`NET_DNS`), a resolver in the user
+      library (CNAME chains, compression with loop protection, random IDs
+      and ports, retries, a TTL cache, AAAA, TCP fallback, `/config/hosts`)
+- [x] Network tools: `ping` by name, `nslookup`/`host`, `nc`, `fetch`/`wget`
+      (plain HTTP/1.1), `netstat`, a small `httpd`
+- [ ] TLS, so `fetch` can do https:// (a big one: X.509, ciphers, a
+      certificate store; the SHA-256 is already there)
+- [ ] IPv6 (addresses, neighbour discovery, SLAAC; AAAA lookups already work)
+- [ ] Networking polish: SACK and TCP timestamps, path MTU discovery
+      beyond ICMP "fragmentation needed", a system-wide DNS cache (today
+      each program has its own), DNS servers shown in Settings and the
+      Task Manager, a per-socket view in the Task Manager
 - [x] **Sound: Intel HD Audio** (`src/drivers/audio/`). The controller
       (link reset, codec discovery through STATESTS, CORB/RIRB command
       rings with a fall-back to immediate commands, one output stream with
@@ -489,7 +508,8 @@ time, each finished, tested and documented before the next.
 8. [ ] **Networking** on the laptop's wired port (Realtek RTL8168), IPv4,
        a small HTTP client (Wi-Fi is much harder). Partly done: the drivers
        (RTL8168 written for the laptop, tested in QEMU only on the Intel
-       cards), link status, DHCP and ping; open: TCP, DNS, HTTP
+       cards), link status, DHCP, ping, TCP, UDP, DNS and plain HTTP
+       (`fetch`); open: trying it on the laptop itself, and TLS for https
 9. [ ] **Sound**: Intel HD Audio
 10. [ ] **Writing to USB disks formatted by Windows**: exFAT first, NTFS
        last (the riskiest)

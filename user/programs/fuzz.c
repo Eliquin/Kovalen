@@ -16,7 +16,8 @@
  * exit, spawn (random programs might run forever), power, ending other
  * programs and logging out. SYS_DISK only looks (status, list, layout,
  * job, io): starting jobs is root's and refused anyway, but never risked. Calls that can wait get a zero timeout
- * (also SYS_NET's ping).
+ * (also SYS_NET's ping); sockets are all non-blocking and only reach
+ * closed ports of this machine (shape_socket).
  *
  * Run it as an ordinary user: then it can damage nothing but its own
  * files in /tmp (fz*), which it deletes at the end. Exit code 0 = it got
@@ -92,6 +93,29 @@ static uint64_t number(const char *text)
     return value;
 }
 
+/* Sockets get random arguments too, but never wait (every socket is
+ * non-blocking) and never reach the network: connections and datagrams
+ * only go to ports 1-9 of this machine, where nobody listens (ports
+ * below 1024 are root's) - so each attempt ends at once with a reset and
+ * nothing lingers in TIME_WAIT after the run. */
+static void shape_socket(uint64_t *a)
+{
+    static struct socket_address nowhere;
+    nowhere = (struct socket_address){ NET_IPV4(127, 0, 0, 1), (uint16_t)(1 + below(9)), 0 };
+    if (below(16) != 0)
+        a[0] = below(SOCKET_RANDOM + 2);        /* mostly real operations */
+    switch (a[0]) {
+    case SOCKET_CREATE:  a[2] = a[2] | SOCKET_NONBLOCK; break;
+    case SOCKET_CONNECT: a[2] = (uint64_t)&nowhere; break;
+    case SOCKET_SENDTO:  a[4] = (uint64_t)&nowhere; break;
+    case SOCKET_SETOPT:
+        if (a[2] == SOCKET_OPT_NONBLOCK)
+            a[3] = 1;
+        break;
+    default: break;
+    }
+}
+
 int main(int argc, char **argv)
 {
     uint64_t seed = argc > 1 ? number(argv[1]) : uptime_ms() * 2654435761u;
@@ -134,6 +158,7 @@ int main(int argc, char **argv)
             a[0] = looks[below(5)];
             break;
         }
+        case SYS_SOCKET:         shape_socket(a); break;
         default: break;
         }
         syscall5(n, a[0], a[1], a[2], a[3], a[4]);

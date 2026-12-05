@@ -36,7 +36,7 @@
 enum syscall_number {
     SYS_EXIT          = 0,  /* (int code)                                  never returns */
     SYS_CONSOLE_WRITE = 1,  /* (const char *text, size_t length)           -> bytes written */
-    SYS_CONSOLE_READ  = 2,  /* (char *buffer, size_t capacity)             -> bytes read (waits for >= 1) */
+    SYS_CONSOLE_READ  = 2,  /* (char *buffer, size_t capacity[, CONSOLE_READ_TIMEOUT, ms]) -> bytes read (waits for >= 1; 0 = timed out) */
     SYS_SLEEP         = 3,  /* (uint64_t milliseconds)                     -> 0 */
     SYS_UPTIME        = 4,  /* ()                                          -> milliseconds since boot */
     SYS_TIME          = 5,  /* (int64_t *unix_seconds)                     -> 0 */
@@ -161,6 +161,9 @@ enum syscall_number {
     /* For a task manager (abi/stats.h): where the memory is, scheduler
      * counters, one program in detail. Anyone may look. */
     SYS_STATS           = 66, /* (uint32_t op, uint64_t a, uint64_t b)    -> see abi/stats.h */
+    /* Sockets (abi/socket.h): TCP and UDP over IPv4, as handles. (67-69
+     * are taken by other work; the numbers are what programs rely on.) */
+    SYS_SOCKET          = 70, /* (uint32_t op = SOCKET_*, a, b, c, d)    -> see abi/socket.h */
     SYS_COUNT
 };
 
@@ -185,6 +188,11 @@ struct login_info {
 #define RIGHT_SEND      (1u << 2)   /* port: send messages to it              */
 #define RIGHT_RECEIVE   (1u << 3)   /* port: receive (only its creator)       */
 #define RIGHT_TRANSFER  (1u << 4)   /* may be sent to another process         */
+
+/* SYS_CONSOLE_READ flags: CONSOLE_READ_TIMEOUT - wait at most the 4th
+ * argument's milliseconds (0: just look), then return 0. A program that
+ * also watches a socket (nc) reads the keyboard this way. */
+#define CONSOLE_READ_TIMEOUT    (1u << 0)
 
 /* SYS_TERMINAL_WRITE kinds. */
 #define TERMINAL_INPUT_KEYS   1     /* data: struct input_event[], size in bytes */
@@ -222,17 +230,23 @@ struct port_message_info {
  *   display                HUNG_UP  = taken back (Ctrl+Alt+Backspace)
  *   terminal               READABLE = the shell printed something
  *                          HUNG_UP  = the shell has ended
+ *   socket (abi/socket.h)  READABLE = data, a connection to accept, or
+ *                                     the end of the stream / an error
+ *                          WRITABLE = room to send; a connect finished
+ *                          HUNG_UP  = the connection is over
  *   anything else          never ready (only INVALID if not a handle)
  */
 struct handle_wait {
     int32_t  handle;
-    uint32_t wanted;        /* HANDLE_READABLE, or 0 just to watch for hang-ups */
+    uint32_t wanted;        /* HANDLE_READABLE and/or HANDLE_WRITABLE, or 0
+                             * just to watch for hang-ups */
     uint32_t ready;         /* out */
     uint32_t reserved;      /* must be 0 */
 };
 #define HANDLE_READABLE     (1u << 0)
 #define HANDLE_HUNG_UP      (1u << 1)
 #define HANDLE_INVALID      (1u << 2)   /* not an open handle */
+#define HANDLE_WRITABLE     (1u << 3)   /* sockets: sending won't wait */
 #define HANDLE_WAIT_MAX     128         /* entries per call */
 
 /* SYS_POWER actions. */

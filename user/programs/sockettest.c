@@ -1,0 +1,430 @@
+/*
+ * sockettest - checks SYS_SOCKET from user mode, over the loopback
+ * interface (127.0.0.1), as an ordinary user. Run by the kernel tests
+ * (src/net/socket_test.c).
+ *
+ *   sockettest             every check below; exit code = failures
+ *   sockettest hold PORT   (for the cleanup test) connect to 127.0.0.1
+ *                          PORT, say "hi", then wait forever - until the
+ *                          kernel test kills this program mid-connection
+ *
+ * The checks: hostile arguments (bad handles, pointers, options), TCP
+ * through a listening socket with data both ways and a clean close, a
+ * megabyte with a checksum, refused connections, timeouts and
+ * non-blocking mode, handle_wait on sockets, UDP with port-unreachable
+ * errors, the port rules (in use, below 1024), the sockets list, and
+ * the BSD-style helpers in sockets.h.
+ */
+#include "learnos.h"
+#include "sockets.h"
+#include "dns.h"
+
+static int failures;
+
+#define EXPECT(call, expected)                                                 \
+    do {                                                                       \
+        int64_t got_ = (int64_t)(call);                                        \
+        if (got_ != (int64_t)(expected)) {                                     \
+            printf("sockettest: FAILED line %d: %s = %ld (%s), expected %ld\n", \
+                   __LINE__, #call, (long)got_,                                \
+                   got_ < 0 ? error_name((int)-got_) : "", (long)(expected));  \
+            failures++;                                                        \
+        }                                                                      \
+    } while (0)
+
+#define CHECK(condition)                                                       \
+    do {                                                                       \
+        if (!(condition)) {                                                    \
+            printf("sockettest: FAILED line %d: %s\n", __LINE__, #condition);  \
+            failures++;                                                        \
+        }                                                                      \
+    } while (0)
+
+#define KERNEL_ADDRESS  0xffffffff80000000ull
+#define UNMAPPED        0x0000000000001000ull
+#define CODE            0x400000ull         /* our own code: read-only */
+#define LOOPBACK        NET_IPV4(127, 0, 0, 1)
+
+/* ------------------------------------------------------- arguments -- */
+
+static void test_arguments(void)
+{
+    EXPECT(syscall2(SYS_SOCKET, 99, 0), -EINVAL);
+    EXPECT(syscall3(SYS_SOCKET, (uint64_t)-1, 0, 0), -EINVAL);
+    EXPECT(socket_create(0, 0), -EINVAL);
+    EXPECT(socket_create(3, 0), -EINVAL);
+    EXPECT(socket_create(SOCKET_STREAM, 0x80), -EINVAL);
+    EXPECT(socket_send(-1, "x", 1), -EBADF);
+    EXPECT(socket_send(1000, "x", 1), -EBADF);
+    EXPECT(socket_poll(12345), -EBADF);
+    int shm = shm_create(4096);                 /* a handle, but not a socket */
+    CHECK(shm >= 0);
+    EXPECT(socket_send(shm, "x", 1), -ENOTSOCK);
+    handle_close(shm);
+
+    int s = socket_create(SOCKET_STREAM, 0);
+    CHECK(s >= 0);
+    EXPECT(syscall3(SYS_SOCKET, SOCKET_BIND, s, KERNEL_ADDRESS), -EFAULT);
+    EXPECT(syscall3(SYS_SOCKET, SOCKET_BIND, s, UNMAPPED), -EFAULT);
+    struct socket_address bad = { LOOPBACK, 5000, 1 };          /* reserved != 0 */
+    EXPECT(syscall3(SYS_SOCKET, SOCKET_BIND, s, &bad), -EINVAL);
+    EXPECT(socket_bind(s, NET_IPV4(10, 9, 8, 7), 5000), -EADDRNOTAVAIL);
+    EXPECT(socket_bind(s, 0, 80), -EACCES);    /* below 1024: root only */
+    EXPECT(socket_send(s, "x", 1), -ENOTCONN);
+    EXPECT(syscall4(SYS_SOCKET, SOCKET_SEND, s, KERNEL_ADDRESS, 10), -EFAULT);
+    EXPECT(socket_setopt(s, 999, 1), -EINVAL);
+    EXPECT(socket_getopt(s, 999), -EINVAL);
+    EXPECT(socket_setopt(s, SOCKET_OPT_RECV_BUFFER, 1ull << 40), 0);   /* clamped */
+    EXPECT(socket_getopt(s, SOCKET_OPT_RECV_BUFFER), SOCKET_BUFFER_MAX);
+    EXPECT(socket_getopt(s, SOCKET_OPT_TYPE), SOCKET_STREAM);
+    EXPECT(socket_getopt(s, SOCKET_OPT_STATE), SOCKET_STATE_CLOSED);
+    EXPECT(socket_shutdown(s, 7), -EINVAL);
+    EXPECT(socket_listen(s, 4), 0);
+    struct socket_address me;
+    EXPECT(socket_name(s, false, &me), 0);
+    CHECK(me.port >= SOCKET_EPHEMERAL_FIRST);  /* listen picked a port */
+    EXPECT(socket_name(s, true, &me), -ENOTCONN);
+    EXPECT(syscall4(SYS_SOCKET, SOCKET_NAME, s, CODE, 0), -EFAULT);
+    EXPECT(syscall3(SYS_SOCKET, SOCKET_ACCEPT, s, KERNEL_ADDRESS), -EFAULT);
+    socket_setopt(s, SOCKET_OPT_NONBLOCK, 1);
+    EXPECT(socket_accept(s, NULL), -EAGAIN);
+    EXPECT(socket_connect(s, LOOPBACK, 1), -EINVAL);    /* it listens */
+    handle_close(s);
+
+    uint8_t random[SOCKET_RANDOM_MAX];
+    EXPECT(socket_random(random, sizeof random), 0);
+    EXPECT(socket_random(random, SOCKET_RANDOM_MAX + 1), -EINVAL);
+    EXPECT(socket_random((void *)KERNEL_ADDRESS, 8), -EFAULT);
+    EXPECT(socket_list((void *)KERNEL_ADDRESS, 4), -EFAULT);
+}
+
+/* ------------------------------------------------------------- TCP -- */
+
+static uint32_t checksum_bytes(uint32_t sum, const uint8_t *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        sum = (sum << 5) + sum + p[i];          /* djb2: catches misordering */
+    return sum;
+}
+
+static uint8_t pattern(size_t i)
+{
+    return (uint8_t)(i * 31 + (i >> 9));
+}
+
+static void test_tcp_stream(void)
+{
+    int l = tcp_listen(0, 4);
+    CHECK(l >= 0);
+    struct socket_address where;
+    EXPECT(socket_name(l, false, &where), 0);
+    /* A non-blocking connect: in progress, then WRITABLE. */
+    int c = socket_create(SOCKET_STREAM, SOCKET_NONBLOCK);
+    EXPECT(socket_connect(c, LOOPBACK, where.port), -EINPROGRESS);
+    CHECK(socket_wait(c, HANDLE_WRITABLE, 2000) & HANDLE_WRITABLE);
+    EXPECT(socket_getopt(c, SOCKET_OPT_ERROR), 0);
+    EXPECT(socket_getopt(c, SOCKET_OPT_STATE), SOCKET_STATE_ESTABLISHED);
+    CHECK(socket_wait(l, HANDLE_READABLE, 2000) & HANDLE_READABLE);
+    struct socket_address peer;
+    int a = socket_accept(l, &peer);
+    CHECK(a >= 0);
+    struct socket_address c_name;
+    socket_name(c, false, &c_name);
+    EXPECT(peer.port, c_name.port);
+    EXPECT(peer.address, LOOPBACK);
+    socket_setopt(c, SOCKET_OPT_NONBLOCK, 0);
+
+    /* Nothing to read yet: non-blocking says so; a timeout waits. */
+    socket_setopt(a, SOCKET_OPT_NONBLOCK, 1);
+    char b[64];
+    EXPECT(socket_recv(a, b, sizeof b), -EAGAIN);
+    socket_setopt(a, SOCKET_OPT_NONBLOCK, 0);
+    socket_setopt(a, SOCKET_OPT_RECV_TIMEOUT, 100);
+    uint64_t t0 = uptime_ms();
+    EXPECT(socket_recv(a, b, sizeof b), -EAGAIN);
+    uint64_t waited = uptime_ms() - t0;
+    CHECK(waited >= 90 && waited < 1000);
+    EXPECT(socket_recv(a, (void *)KERNEL_ADDRESS, 10), -EFAULT);
+
+    /* Data both ways. */
+    EXPECT(socket_send(c, "ping", 4), 4);
+    CHECK(socket_wait(a, HANDLE_READABLE, 2000) & HANDLE_READABLE);
+    EXPECT(socket_recv(a, b, sizeof b), 4);
+    CHECK(memcmp(b, "ping", 4) == 0);
+    EXPECT(socket_send(a, "pong!", 5), 5);
+    EXPECT(socket_recv(c, b, sizeof b), 5);
+    EXPECT(syscall4(SYS_SOCKET, SOCKET_SEND, c, KERNEL_ADDRESS, 10), -EFAULT);
+    EXPECT(socket_send(c, "x", 1), 1);
+    EXPECT(syscall4(SYS_SOCKET, SOCKET_RECV, a, CODE, 10), -EFAULT);    /* "x" stays */
+
+    /* A megabyte one way while the other side reads: same bytes, same order. */
+    const size_t total = 1024 * 1024;
+    uint8_t *chunk = malloc(16384);
+    size_t sent = 0, received = 0;
+    uint32_t sum_sent = 5381, sum_received = 5381;
+    socket_setopt(a, SOCKET_OPT_RECV_TIMEOUT, 2000);
+    EXPECT(socket_recv(a, b, sizeof b), 1);     /* the "x" */
+    socket_setopt(c, SOCKET_OPT_NONBLOCK, 1);
+    socket_setopt(a, SOCKET_OPT_NONBLOCK, 1);
+    uint64_t start = uptime_ms();
+    while (received < total && uptime_ms() - start < 20000) {
+        if (sent < total) {
+            size_t n = total - sent < 16384 ? total - sent : 16384;
+            for (size_t i = 0; i < n; i++)
+                chunk[i] = pattern(sent + i);
+            long r = socket_send(c, chunk, n);
+            if (r > 0) {
+                sum_sent = checksum_bytes(sum_sent, chunk, (size_t)r);
+                sent += (size_t)r;
+            }
+        }
+        long r = socket_recv(a, chunk, 16384);
+        if (r > 0) {
+            sum_received = checksum_bytes(sum_received, chunk, (size_t)r);
+            received += (size_t)r;
+        } else {
+            struct handle_wait w[2] = { { .handle = a, .wanted = HANDLE_READABLE },
+                                        { .handle = c, .wanted = HANDLE_WRITABLE } };
+            handle_wait(w, 2, 100);
+        }
+    }
+    uint64_t ms = uptime_ms() - start;
+    EXPECT(received, total);
+    EXPECT(sum_received, sum_sent);
+    printf("sockettest: 1 MiB over loopback in %lu ms\n", (unsigned long)ms);
+    free(chunk);
+
+    /* Closing: the reader sees the end (0) once, then 0 again; the writer
+     * after shutdown gets -EPIPE. */
+    socket_setopt(a, SOCKET_OPT_NONBLOCK, 0);
+    EXPECT(socket_shutdown(c, SOCKET_SHUT_WRITE), 0);
+    EXPECT(socket_send(c, "late", 4), -EPIPE);
+    EXPECT(socket_recv(a, b, sizeof b), 0);
+    EXPECT(socket_recv(a, b, sizeof b), 0);
+    CHECK(socket_poll(a) & HANDLE_READABLE);
+    EXPECT(socket_send(a, "bye", 3), 3);        /* half-closed: the other way works */
+    socket_setopt(c, SOCKET_OPT_NONBLOCK, 0);
+    EXPECT(socket_recv(c, b, sizeof b), 3);
+    handle_close(a);
+    EXPECT(socket_recv(c, b, sizeof b), 0);
+    handle_close(c);
+    handle_close(l);
+}
+
+static void test_tcp_errors(void)
+{
+    /* Nobody listens on that port: refused at once (a reset). */
+    int c = socket_create(SOCKET_STREAM, 0);
+    EXPECT(socket_connect(c, LOOPBACK, 9), -ECONNREFUSED);
+    handle_close(c);
+    EXPECT(tcp_connect("127.0.0.1", 9, 1000), -ECONNREFUSED);
+    EXPECT(tcp_connect("no such name!", 9, 1000), -EINVAL);
+
+    /* A port in use; with REUSEADDR on both, still not two listeners. */
+    int l = tcp_listen(0, 4);
+    struct socket_address where;
+    socket_name(l, false, &where);
+    int other = socket_create(SOCKET_STREAM, 0);
+    EXPECT(socket_bind(other, 0, where.port), -EADDRINUSE);
+    socket_setopt(other, SOCKET_OPT_REUSEADDR, 1);
+    EXPECT(socket_bind(other, 0, where.port), -EADDRINUSE);
+    handle_close(other);
+
+    /* Accept with a timeout: -EAGAIN when nobody comes. */
+    socket_setopt(l, SOCKET_OPT_RECV_TIMEOUT, 50);
+    EXPECT(socket_accept(l, NULL), -EAGAIN);
+
+    /* The peer closes with data we never read: we get a reset. */
+    int a, k = tcp_connect_address(LOOPBACK, where.port, 2000);
+    CHECK(k >= 0);
+    socket_setopt(l, SOCKET_OPT_RECV_TIMEOUT, 2000);
+    a = socket_accept(l, NULL);
+    CHECK(a >= 0);
+    EXPECT(socket_send(k, "unread", 6), 6);
+    sleep_ms(20);
+    handle_close(a);                            /* closes with "unread" unread: RST */
+    char b[16];
+    socket_setopt(k, SOCKET_OPT_RECV_TIMEOUT, 2000);
+    EXPECT(socket_recv(k, b, sizeof b), -ECONNRESET);
+    CHECK(socket_poll(k) & HANDLE_HUNG_UP);
+    EXPECT(socket_send(k, "x", 1), -EPIPE);
+    handle_close(k);
+    handle_close(l);
+}
+
+/* Many connections at once, served from one handle_wait loop. */
+static void test_many_connections(void)
+{
+    enum { N = 24 };
+    int l = tcp_listen(0, N);
+    struct socket_address where;
+    socket_name(l, false, &where);
+    int clients[N], servers[N];
+    for (int i = 0; i < N; i++)
+        clients[i] = tcp_connect_address(LOOPBACK, where.port, 2000);
+    for (int i = 0; i < N; i++) {
+        servers[i] = socket_accept(l, NULL);
+        CHECK(servers[i] >= 0);
+    }
+    for (int i = 0; i < N; i++) {
+        char text[8];
+        snprintf(text, sizeof text, "c%02d", i);
+        socket_send(clients[i], text, 3);
+    }
+    struct handle_wait w[N];
+    int got = 0;
+    uint64_t start = uptime_ms();
+    bool seen[N] = { false };
+    while (got < N && uptime_ms() - start < 3000) {
+        for (int i = 0; i < N; i++)
+            w[i] = (struct handle_wait){ .handle = servers[i], .wanted = HANDLE_READABLE };
+        if (handle_wait(w, N, 500) <= 0)
+            continue;
+        for (int i = 0; i < N; i++) {
+            char b[8];
+            if (!(w[i].ready & HANDLE_READABLE) || seen[i])
+                continue;
+            long n = socket_recv(servers[i], b, sizeof b);
+            if (n == 3) {
+                char expect[8];
+                snprintf(expect, sizeof expect, "c%02d", i);
+                CHECK(memcmp(b, expect, 3) == 0);
+                seen[i] = true;
+                got++;
+            }
+        }
+    }
+    EXPECT(got, N);
+    for (int i = 0; i < N; i++) {
+        handle_close(clients[i]);
+        handle_close(servers[i]);
+    }
+    handle_close(l);
+}
+
+/* ------------------------------------------------------------- UDP -- */
+
+static void test_udp(void)
+{
+    int u = udp_open(0);
+    int v = udp_open(0);
+    CHECK(u >= 0 && v >= 0);
+    struct socket_address ua, va;
+    socket_name(u, false, &ua);
+    socket_name(v, false, &va);
+    int taken = socket_create(SOCKET_DATAGRAM, 0);
+    EXPECT(socket_bind(taken, 0, ua.port), -EADDRINUSE);
+    handle_close(taken);
+    EXPECT(socket_sendto(u, "hello", 5, LOOPBACK, va.port), 5);
+    char b[64];
+    struct socket_address from;
+    socket_setopt(v, SOCKET_OPT_RECV_TIMEOUT, 2000);
+    EXPECT(socket_recvfrom(v, b, sizeof b, &from), 5);
+    CHECK(memcmp(b, "hello", 5) == 0);
+    EXPECT(from.port, ua.port);
+    EXPECT(from.address, LOOPBACK);
+    /* A datagram longer than the buffer: cut off, the rest is gone. */
+    EXPECT(socket_sendto(u, "0123456789", 10, LOOPBACK, va.port), 10);
+    EXPECT(socket_recv(v, b, 4), 4);
+    socket_setopt(v, SOCKET_OPT_NONBLOCK, 1);
+    EXPECT(socket_recv(v, b, sizeof b), -EAGAIN);
+    /* Too big for any network: -EMSGSIZE, not fragments. */
+    uint8_t *big = calloc(1, 70000);
+    EXPECT(socket_sendto(u, big, 65000, LOOPBACK, 9), -EMSGSIZE);    /* MTU 16384 */
+    free(big);
+    /* An empty datagram is a datagram. */
+    EXPECT(socket_sendto(u, b, 0, LOOPBACK, va.port), 0);
+    sleep_ms(10);
+    EXPECT(socket_recv(v, b, sizeof b), 0);
+    /* Connected to a port where nobody is: the ICMP "port unreachable"
+     * comes back as -ECONNREFUSED. */
+    int w = socket_create(SOCKET_DATAGRAM, 0);
+    EXPECT(socket_connect(w, LOOPBACK, 9), 0);
+    EXPECT(socket_send(w, "anyone?", 7), 7);
+    socket_setopt(w, SOCKET_OPT_RECV_TIMEOUT, 2000);
+    EXPECT(socket_recv(w, b, sizeof b), -ECONNREFUSED);
+    /* A connected socket hears only its peer. */
+    EXPECT(socket_connect(v, LOOPBACK, 9), 0);
+    EXPECT(socket_sendto(u, "stranger", 8, LOOPBACK, va.port), 8);
+    sleep_ms(10);
+    EXPECT(socket_recv(v, b, sizeof b), -EAGAIN);
+    handle_close(u);
+    handle_close(v);
+    handle_close(w);
+}
+
+/* ----------------------------------------------------- the whole list -- */
+
+static void test_list_and_dns(void)
+{
+    int l = tcp_listen(0, 1);
+    struct socket_address where;
+    socket_name(l, false, &where);
+    long count = socket_list(NULL, 0);
+    CHECK(count >= 1);
+    struct socket_info *list = calloc((size_t)count + 8, sizeof *list);
+    long n = socket_list(list, (size_t)count + 8);
+    bool found = false;
+    for (long i = 0; i < n && i < count + 8; i++)
+        if (list[i].local.port == where.port && list[i].state == SOCKET_STATE_LISTEN &&
+            list[i].pid == getpid())
+            found = true;
+    CHECK(found);
+    free(list);
+    handle_close(l);
+
+    /* Names that need no server. */
+    uint32_t address = 0;
+    EXPECT(dns_resolve("localhost", &address, 1000), 0);
+    EXPECT(address, LOOPBACK);
+    EXPECT(dns_resolve("10.0.2.2", &address, 1000), 0);
+    EXPECT(address, NET_IPV4(10, 0, 2, 2));
+    EXPECT(dns_resolve("bad..name", &address, 1000), -EINVAL);
+    /* A "DNS server" on loopback that never answers: a timeout, on time. */
+    int quiet = udp_open(0);
+    struct socket_address q;
+    socket_name(quiet, false, &q);
+    struct dns_options o = { .server = LOOPBACK, .port = q.port, .timeout_ms = 300 };
+    struct dns_lookup_result r;
+    uint64_t t0 = uptime_ms();
+    EXPECT(dns_lookup("example.org", &o, &r), -ETIMEDOUT);
+    CHECK(uptime_ms() - t0 < 1500);
+    CHECK(r.attempts >= 1);
+    handle_close(quiet);
+    /* No server there at all: refused. */
+    o.port = 9;
+    EXPECT(dns_lookup("example.org", &o, &r), -ECONNREFUSED);
+}
+
+/* ------------------------------------------------------------ hold -- */
+
+/* For the kernel's cleanup test: hold a connection and wait to be killed. */
+static int hold(const char *port_text)
+{
+    int64_t port;
+    if (!parse_int(port_text, &port))
+        return 2;
+    int c = tcp_connect_address(LOOPBACK, (uint16_t)port, 2000);
+    if (c < 0)
+        return 3;
+    socket_send(c, "hi", 2);
+    int u = udp_open(0);
+    char b[8];
+    socket_recv(u, b, sizeof b);                /* blocks until killed */
+    return 4;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 3 && strcmp(argv[1], "hold") == 0)
+        return hold(argv[2]);
+    test_arguments();
+    test_tcp_stream();
+    test_tcp_errors();
+    test_many_connections();
+    test_udp();
+    test_list_and_dns();
+    if (failures == 0)
+        printf("sockettest: all checks passed\n");
+    return failures;
+}

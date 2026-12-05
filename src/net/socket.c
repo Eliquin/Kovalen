@@ -1,0 +1,1138 @@
+/*
+ * socket.c - sockets: the handles programs hold for TCP and UDP, the
+ * table of them, port numbers, waiting, and the system call SYS_SOCKET
+ * (abi/socket.h).
+ *
+ * TWO LIFETIMES
+ * A socket is a kernel object (proc/object.h) the program holds a handle
+ * to. But a TCP connection may outlive the handle: closing it sends a
+ * FIN, and the connection must stay to resend it, to receive the peer's
+ * FIN and to wait in TIME_WAIT. So the socket TABLE holds a reference of
+ * its own while the stack still needs the socket. Closing the handle
+ * (sock_handle_closed) only says "the program is done"; the socket is
+ * freed when the last reference - the table's, usually - goes.
+ *
+ * WAITING
+ * A blocking call sleeps on the socket's wait queue with inet_lock (the
+ * lock the stack holds when it changes anything); sock_wake() wakes it
+ * and also tells SYS_HANDLE_WAIT pollers (sched/poll.h). Every wait has a
+ * deadline (the socket's timeouts) and ends with -EINTR when the program
+ * is killed. Non-blocking sockets never wait: -EAGAIN.
+ *
+ * USER MEMORY is never touched with inet_lock held: the system call
+ * copies through a kernel buffer, a piece at a time, outside the lock.
+ *
+ * MEMORY. Buffers are counted against SOCKET_MEMORY_MAX for the whole
+ * system, sockets against SOCKETS_MAX: a program can't use up the
+ * kernel's memory by opening connections (-ENOBUFS).
+ */
+#include "net/inet.h"
+#include "net/net.h"
+#include "proc/object.h"
+#include "proc/process.h"
+#include "proc/cred.h"
+#include "proc/uaccess.h"
+#include "abi/syscall.h"
+#include "sched/poll.h"
+#include "drivers/timer.h"
+#include "mm/kheap.h"
+#include "mm/memory.h"
+#include "lib/random.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+#include "lib/panic.h"
+
+struct spinlock inet_lock = SPINLOCK_INIT("inet");
+struct list_node sock_table = LIST_INIT(sock_table);
+static size_t sockets_alive;            /* allocated (atomic)                */
+static uint32_t memory_used;            /* buffer bytes charged (atomic)     */
+
+#define COPY_CHUNK      (64u * 1024)    /* user memory is copied this much at a time */
+
+/* --------------------------------------------------------- the object -- */
+
+static struct sock *to_sock(struct kobject *object)
+{
+    return (struct sock *)object;       /* the kobject comes first */
+}
+
+static void sock_destroy(struct kobject *object)
+{
+    struct sock *s = to_sock(object);
+    KASSERT(!s->in_table);
+    udp_release(s);
+    sock_free_buffers(s);
+    kfree(s);
+    __atomic_fetch_sub(&sockets_alive, 1, __ATOMIC_RELAXED);
+}
+
+/* The program closed its handle (or ended): TCP closes the connection
+ * gracefully and keeps it until it is done; UDP just goes. */
+static void sock_handle_closed(struct kobject *object, uint32_t rights)
+{
+    (void)rights;
+    struct sock *s = to_sock(object);
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    s->user_closed = true;
+    s->pid = 0;
+    if (s->type == SOCKET_STREAM)
+        tcp_user_close(s);
+    else if (s->in_table)
+        sock_table_remove(s);
+    spin_unlock_irqrestore(&inet_lock, flags);
+}
+
+static uint32_t sock_poll_op(struct kobject *object, uint32_t rights)
+{
+    (void)rights;
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    uint32_t ready = sock_poll(to_sock(object));
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return ready;
+}
+
+static const struct kobject_ops sock_ops = {
+    .destroy = sock_destroy,
+    .handle_closed = sock_handle_closed,
+    .poll = sock_poll_op,
+};
+
+void sock_wake(struct sock *s)
+{
+    wait_queue_wake_all(&s->waiters);
+    poll_notify(&s->object);
+}
+
+/* ------------------------------------------------------------ the table -- */
+
+void sock_table_add(struct sock *s)
+{
+    if (s->in_table)
+        return;
+    kobject_get(&s->object);
+    list_push_back(&sock_table, &s->node);
+    s->in_table = true;
+}
+
+void sock_table_remove(struct sock *s)
+{
+    if (!s->in_table)
+        return;
+    list_remove(&s->node);
+    s->in_table = false;
+    kobject_put(&s->object);
+}
+
+size_t sock_count(void)
+{
+    return __atomic_load_n(&sockets_alive, __ATOMIC_RELAXED);
+}
+
+static bool address_overlaps(uint32_t a, uint32_t b)
+{
+    return a == 0 || b == 0 || a == b;
+}
+
+struct sock *sock_lookup_udp(uint32_t local, uint16_t local_port, uint32_t remote,
+                             uint16_t remote_port)
+{
+    /* A connected socket for exactly this peer first, then any socket
+     * bound to the port (and to this address, or to all of ours). */
+    struct sock *best = NULL;
+    list_for_each(node, &sock_table) {
+        struct sock *s = list_entry(node, struct sock, node);
+        if (s->type != SOCKET_DATAGRAM || s->local_port != local_port ||
+            !address_overlaps(s->local_address, local))
+            continue;
+        if (s->connected) {
+            if (s->remote_address == remote && s->remote_port == remote_port)
+                return s;
+        } else if (best == NULL || (best->local_address == 0 && s->local_address != 0)) {
+            best = s;
+        }
+    }
+    return best;
+}
+
+struct sock *sock_lookup_tcp(uint32_t local, uint16_t local_port, uint32_t remote,
+                             uint16_t remote_port)
+{
+    struct sock *listener = NULL;
+    list_for_each(node, &sock_table) {
+        struct sock *s = list_entry(node, struct sock, node);
+        if (s->type != SOCKET_STREAM || s->local_port != local_port)
+            continue;
+        uint32_t state = s->tcp.state;
+        if (state == SOCKET_STATE_LISTEN) {
+            if (address_overlaps(s->local_address, local) &&
+                (listener == NULL || (listener->local_address == 0 && s->local_address != 0)))
+                listener = s;
+        } else if (state != SOCKET_STATE_CLOSED && s->local_address == local &&
+                   s->remote_address == remote && s->remote_port == remote_port) {
+            return s;
+        }
+    }
+    return listener;
+}
+
+/* Is `port` taken for a new socket `self` bound to `address`? Without
+ * REUSEADDR any socket on the port counts; with it, only sockets that
+ * are bound or listening there (not old connections, TIME_WAIT). */
+static bool port_taken(const struct sock *self, uint32_t address, uint16_t port)
+{
+    list_for_each(node, &sock_table) {
+        struct sock *s = list_entry(node, struct sock, node);
+        if (s == self || s->type != self->type || s->local_port != port ||
+            !address_overlaps(s->local_address, address))
+            continue;
+        if (self->type == SOCKET_DATAGRAM || !self->reuseaddr)
+            return true;
+        if (s->tcp.state == SOCKET_STATE_LISTEN ||
+            (s->tcp.state == SOCKET_STATE_CLOSED && s->remote_port == 0))
+            return true;
+    }
+    return false;
+}
+
+static bool tuple_taken(const struct sock *self, uint32_t local, uint16_t port, uint32_t remote,
+                        uint16_t remote_port)
+{
+    list_for_each(node, &sock_table) {
+        struct sock *s = list_entry(node, struct sock, node);
+        if (s != self && s->type == self->type && s->local_port == port &&
+            s->local_address == local && s->remote_address == remote &&
+            s->remote_port == remote_port)
+            return true;
+    }
+    return false;
+}
+
+/* RFC 6056 "simple random": start anywhere in the range, take the first
+ * free port. Guessing the next port then tells an attacker nothing. */
+uint16_t sock_ephemeral_port(uint32_t type)
+{
+    uint32_t range = 65536 - SOCKET_EPHEMERAL_FIRST;
+    uint32_t start;
+    random_bytes(&start, sizeof start);
+    struct sock probe = { .type = type };
+    for (uint32_t i = 0; i < range; i++) {
+        uint16_t port = (uint16_t)(SOCKET_EPHEMERAL_FIRST + (start + i) % range);
+        if (!port_taken(&probe, 0, port))
+            return port;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------ memory -- */
+
+static bool charge(uint32_t bytes)
+{
+    uint32_t used = __atomic_add_fetch(&memory_used, bytes, __ATOMIC_RELAXED);
+    if (used <= SOCKET_MEMORY_MAX)
+        return true;
+    __atomic_fetch_sub(&memory_used, bytes, __ATOMIC_RELAXED);
+    return false;
+}
+
+int sock_alloc_buffers(struct sock *s)
+{
+    struct tcp_conn *c = &s->tcp;
+    if (c->sbuf != NULL)
+        return 0;
+    uint32_t bytes = s->sndbuf_size + s->rcvbuf_size;
+    if (!charge(bytes))
+        return -ENOBUFS;
+    c->sbuf = kmalloc(s->sndbuf_size);
+    c->rbuf = kmalloc(s->rcvbuf_size);
+    if (c->sbuf == NULL || c->rbuf == NULL) {
+        kfree(c->sbuf);
+        kfree(c->rbuf);
+        c->sbuf = c->rbuf = NULL;
+        __atomic_fetch_sub(&memory_used, bytes, __ATOMIC_RELAXED);
+        return -ENOBUFS;
+    }
+    s->charged = bytes;
+    c->sbuf_size = s->sndbuf_size;
+    c->rbuf_size = s->rcvbuf_size;
+    return 0;
+}
+
+void sock_free_buffers(struct sock *s)
+{
+    struct tcp_conn *c = &s->tcp;
+    kfree(c->sbuf);
+    kfree(c->rbuf);
+    c->sbuf = c->rbuf = NULL;
+    c->sbuf_len = c->rbuf_len = 0;
+    c->sbuf_size = c->rbuf_size = 0;
+    c->ooo_count = 0;
+    __atomic_fetch_sub(&memory_used, s->charged, __ATOMIC_RELAXED);
+    s->charged = 0;
+}
+
+/* --------------------------------------------------------- creating -- */
+
+static struct sock *sock_alloc(uint32_t type)
+{
+    if (__atomic_add_fetch(&sockets_alive, 1, __ATOMIC_RELAXED) > SOCKETS_MAX) {
+        __atomic_fetch_sub(&sockets_alive, 1, __ATOMIC_RELAXED);
+        return NULL;
+    }
+    struct sock *s = kzalloc(sizeof *s);
+    if (s == NULL) {
+        __atomic_fetch_sub(&sockets_alive, 1, __ATOMIC_RELAXED);
+        return NULL;
+    }
+    kobject_init(&s->object, KOBJECT_SOCKET, &sock_ops);
+    list_node_init(&s->node);
+    list_init(&s->udp_queue);
+    wait_queue_init(&s->waiters, "socket");
+    s->type = type;
+    s->recv_timeout = s->send_timeout = TIMEOUT_FOREVER;
+    s->rcvbuf_size = type == SOCKET_STREAM ? SOCKET_BUFFER_DEFAULT : UDP_QUEUE_DEFAULT;
+    s->sndbuf_size = SOCKET_BUFFER_DEFAULT;
+    struct cred me = cred_current();
+    s->uid = me.uid;
+    struct process *p = process_current();
+    s->pid = p != NULL ? p->pid : 0;
+    tcp_init_conn(s);
+    return s;
+}
+
+int sock_create(uint32_t type, struct sock **out)
+{
+    if (type != SOCKET_STREAM && type != SOCKET_DATAGRAM)
+        return -EINVAL;
+    struct sock *s = sock_alloc(type);
+    if (s == NULL)
+        return -ENOBUFS;
+    *out = s;
+    return 0;
+}
+
+/* A connection a listener received: like its parent, not in a program's
+ * hands yet (inet_lock held). */
+struct sock *sock_new_child(struct sock *listener)
+{
+    struct sock *s = sock_alloc(SOCKET_STREAM);
+    if (s == NULL)
+        return NULL;
+    s->uid = listener->uid;
+    s->pid = 0;
+    s->nodelay = listener->nodelay;
+    s->keepalive = listener->keepalive;
+    s->rcvbuf_size = listener->rcvbuf_size;
+    s->sndbuf_size = listener->sndbuf_size;
+    s->recv_timeout = listener->recv_timeout;
+    s->send_timeout = listener->send_timeout;
+    s->bound = true;
+    s->local_port = listener->local_port;
+    return s;
+}
+
+/* The kernel's own way to let go of a socket it created (the tests): as
+ * if a program closed its handle. */
+void sock_close(struct sock *s)
+{
+    sock_handle_closed(&s->object, 0);
+    kobject_put(&s->object);
+}
+
+/* ---------------------------------------------------------- waiting -- */
+
+/* inet_lock held. -EAGAIN for non-blocking or when the deadline passed,
+ * -EINTR when being killed, 0 when woken (look again). */
+static int sock_wait(struct sock *s, uint64_t deadline)
+{
+    if (s->nonblock || deadline == 0)
+        return -EAGAIN;
+    if (deadline != WAIT_FOREVER && timer_ticks() >= deadline)
+        return -EAGAIN;
+    int err = wait_queue_wait_interruptible(&s->waiters, &inet_lock, deadline);
+    if (err == -EINTR)
+        return -EINTR;
+    return 0;
+}
+
+static uint64_t deadline_for(uint64_t timeout_ms)
+{
+    if (timeout_ms == TIMEOUT_FOREVER)
+        return WAIT_FOREVER;
+    if (timeout_ms == 0)
+        return 0;
+    return timer_deadline_ms(timeout_ms);
+}
+
+static int take_error(struct sock *s)
+{
+    int err = s->error;
+    s->error = 0;
+    return err;
+}
+
+/* ------------------------------------------------------- operations -- */
+
+static int bind_locked(struct sock *s, uint32_t address, uint16_t port)
+{
+    if (s->bound)
+        return -EINVAL;
+    if (address != 0 && !ip_is_local(address))
+        return -EADDRNOTAVAIL;
+    if (port != 0 && port < 1024) {
+        struct cred me = cred_current();
+        if (!cred_is_root(&me))
+            return -EACCES;
+    }
+    if (port == 0) {
+        port = sock_ephemeral_port(s->type);
+        if (port == 0)
+            return -EADDRINUSE;
+    } else if (port_taken(s, address, port)) {
+        return -EADDRINUSE;
+    }
+    s->local_address = address;
+    s->local_port = port;
+    s->bound = true;
+    sock_table_add(s);
+    return 0;
+}
+
+int sock_bind(struct sock *s, uint32_t address, uint16_t port)
+{
+    if ((address >> 28) >= 0xE && address != 0)
+        return -EADDRNOTAVAIL;
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    int err = s->user_closed ? -EBADF : bind_locked(s, address, port);
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return err;
+}
+
+int sock_listen(struct sock *s, uint32_t backlog)
+{
+    if (s->type != SOCKET_STREAM)
+        return -EINVAL;
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    int err = 0;
+    struct tcp_conn *c = &s->tcp;
+    if (c->state == SOCKET_STATE_LISTEN) {
+        /* A second listen() just changes the backlog. */
+    } else if (c->state != SOCKET_STATE_CLOSED || s->remote_port != 0) {
+        err = -EISCONN;
+    } else if (!s->bound) {
+        err = bind_locked(s, 0, 0);
+    }
+    if (err == 0) {
+        if (backlog < 1)
+            backlog = 1;
+        c->backlog = backlog > SOCKET_BACKLOG_MAX ? SOCKET_BACKLOG_MAX : backlog;
+        c->state = SOCKET_STATE_LISTEN;
+    }
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return err;
+}
+
+int sock_accept(struct sock *s, struct sock **out)
+{
+    if (s->type != SOCKET_STREAM)
+        return -EINVAL;
+    uint64_t deadline = deadline_for(s->recv_timeout);
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    int err;
+    for (;;) {
+        struct tcp_conn *c = &s->tcp;
+        if (c->state != SOCKET_STATE_LISTEN) {
+            err = -EINVAL;
+            break;
+        }
+        struct list_node *node = list_pop_front(&c->ready);
+        if (node != NULL) {
+            struct sock *child = list_entry(node, struct sock, tcp.child_node);
+            c->ready_count--;
+            child->tcp.parent = NULL;
+            struct process *p = process_current();
+            child->pid = p != NULL ? p->pid : 0;
+            kobject_get(&child->object);        /* the caller's */
+            *out = child;
+            err = 0;
+            break;
+        }
+        if ((err = sock_wait(s, deadline)) < 0)
+            break;
+    }
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return err;
+}
+
+static int connect_udp(struct sock *s, uint32_t address, uint16_t port)
+{
+    uint32_t source, mtu;
+    int err = ip_route(address, &source, &mtu);
+    if (err < 0)
+        return err;
+    if (!s->bound && (err = bind_locked(s, 0, 0)) < 0)
+        return err;
+    s->remote_address = address;
+    s->remote_port = port;
+    s->connected = true;
+    s->error = 0;
+    return 0;
+}
+
+static int connect_tcp_start(struct sock *s, uint32_t address, uint16_t port)
+{
+    struct tcp_conn *c = &s->tcp;
+    if (c->state == SOCKET_STATE_SYN_SENT)
+        return -EALREADY;
+    if (c->state == SOCKET_STATE_LISTEN)
+        return -EINVAL;
+    if (c->state != SOCKET_STATE_CLOSED || s->remote_port != 0)
+        return -EISCONN;
+    uint32_t source, mtu;
+    int err = ip_route(address, &source, &mtu);
+    if (err < 0)
+        return err;
+    if (s->bound && s->local_address != 0)
+        source = s->local_address;
+    if (!s->bound) {
+        if ((err = bind_locked(s, 0, 0)) < 0)
+            return err;
+    }
+    if (tuple_taken(s, source, s->local_port, address, port))
+        return -EADDRINUSE;
+    if ((err = sock_alloc_buffers(s)) < 0)
+        return err;
+    s->local_address = source;
+    s->remote_address = address;
+    s->remote_port = port;
+    s->mtu = mtu;
+    s->error = 0;
+    return tcp_connect(s);
+}
+
+int sock_connect(struct sock *s, uint32_t address, uint16_t port)
+{
+    if (address == 0 || port == 0 || address == IPV4_BROADCAST || (address >> 28) >= 0xE)
+        return -EINVAL;
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    int err;
+    if (s->user_closed) {
+        err = -EBADF;
+    } else if (s->type == SOCKET_DATAGRAM) {
+        err = connect_udp(s, address, port);
+    } else if ((err = connect_tcp_start(s, address, port)) == 0) {
+        if (s->nonblock) {
+            err = -EINPROGRESS;
+        } else {
+            uint64_t deadline = deadline_for(s->send_timeout);
+            while (s->tcp.state == SOCKET_STATE_SYN_SENT) {
+                if ((err = sock_wait(s, deadline)) < 0)
+                    break;
+            }
+            if (err == -EAGAIN) {
+                tcp_abort(s, -ETIMEDOUT);       /* gave up waiting */
+                take_error(s);
+                err = -ETIMEDOUT;
+            } else if (err == 0 && s->tcp.state == SOCKET_STATE_CLOSED) {
+                err = take_error(s);
+                if (err == 0)
+                    err = -ECONNREFUSED;
+            }
+        }
+    }
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return err;
+}
+
+static bool can_send(uint32_t state)
+{
+    return state == SOCKET_STATE_ESTABLISHED || state == SOCKET_STATE_CLOSE_WAIT;
+}
+
+static long send_tcp(struct sock *s, const uint8_t *data, size_t size)
+{
+    struct tcp_conn *c = &s->tcp;
+    uint64_t deadline = deadline_for(s->send_timeout);
+    size_t done = 0;
+    long err = 0;
+    while (done < size) {
+        if (s->error != 0 && c->state == SOCKET_STATE_CLOSED) {
+            err = take_error(s);
+            break;
+        }
+        if (c->state == SOCKET_STATE_SYN_SENT || c->state == SOCKET_STATE_SYN_RECEIVED) {
+            if ((err = sock_wait(s, deadline)) < 0)
+                break;
+            continue;
+        }
+        if (!can_send(c->state) || s->shut_write || c->fin_queued) {
+            err = c->state == SOCKET_STATE_CLOSED && s->remote_port == 0 ? -ENOTCONN : -EPIPE;
+            break;
+        }
+        uint32_t room = c->sbuf_size - c->sbuf_len;
+        if (room == 0) {
+            tcp_output(s);
+            if ((err = sock_wait(s, deadline)) < 0)
+                break;
+            continue;
+        }
+        uint32_t n = size - done < room ? (uint32_t)(size - done) : room;
+        uint32_t at = (c->sbuf_head + c->sbuf_len) % c->sbuf_size;
+        uint32_t first = c->sbuf_size - at < n ? c->sbuf_size - at : n;
+        memcpy(c->sbuf + at, data + done, first);
+        memcpy(c->sbuf, data + done + first, n - first);
+        c->sbuf_len += n;
+        done += n;
+        s->bytes_sent += n;
+        tcp_output(s);
+    }
+    return done > 0 ? (long)done : err;
+}
+
+long sock_send(struct sock *s, const void *data, size_t size)
+{
+    if (s->type == SOCKET_DATAGRAM)
+        return sock_sendto(s, data, size, 0, 0);
+    if (size == 0)
+        return 0;
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    long result = send_tcp(s, data, size);
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return result;
+}
+
+long sock_sendto(struct sock *s, const void *data, size_t size, uint32_t address, uint16_t port)
+{
+    if (s->type == SOCKET_STREAM)
+        return address == 0 ? sock_send(s, data, size) : -EISCONN;
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    long result;
+    if (s->shut_write) {
+        result = -EPIPE;
+    } else if (address == 0) {
+        if (!s->connected)
+            result = -ENOTCONN;
+        else if (s->error != 0)
+            result = take_error(s);
+        else
+            result = udp_send(s, data, size, s->remote_address, s->remote_port);
+    } else if (port == 0 || address == IPV4_BROADCAST || (address >> 28) >= 0xE) {
+        result = address == IPV4_BROADCAST ? -EACCES : -EINVAL;
+    } else if (!s->bound && (result = bind_locked(s, 0, 0)) < 0) {
+        /* result holds the error */
+    } else {
+        result = udp_send(s, data, size, address, port);
+    }
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return result;
+}
+
+static long recv_tcp(struct sock *s, uint8_t *buffer, size_t size)
+{
+    struct tcp_conn *c = &s->tcp;
+    uint64_t deadline = deadline_for(s->recv_timeout);
+    for (;;) {
+        if (c->state == SOCKET_STATE_LISTEN ||
+            (c->state == SOCKET_STATE_CLOSED && s->remote_port == 0))
+            return -ENOTCONN;
+        if (c->rbuf_len > 0 && !s->shut_read) {
+            uint32_t n = size < c->rbuf_len ? (uint32_t)size : c->rbuf_len;
+            uint32_t first = c->rbuf_size - c->rbuf_head < n ? c->rbuf_size - c->rbuf_head : n;
+            memcpy(buffer, c->rbuf + c->rbuf_head, first);
+            memcpy(buffer + first, c->rbuf, n - first);
+            c->rbuf_head = (c->rbuf_head + n) % c->rbuf_size;
+            c->rbuf_len -= n;
+            tcp_send_window_update(s);
+            return n;
+        }
+        if (s->error != 0)
+            return take_error(s);
+        if (c->fin_received || s->shut_read || c->state == SOCKET_STATE_CLOSED)
+            return 0;                           /* the end of the stream */
+        int err = sock_wait(s, deadline);
+        if (err < 0)
+            return err;
+    }
+}
+
+static long recv_udp(struct sock *s, uint8_t *buffer, size_t size, uint32_t *address,
+                     uint16_t *port)
+{
+    uint64_t deadline = deadline_for(s->recv_timeout);
+    for (;;) {
+        struct list_node *node = list_pop_front(&s->udp_queue);
+        if (node != NULL) {
+            struct udp_datagram *d = list_entry(node, struct udp_datagram, node);
+            s->udp_queued -= d->length;
+            size_t n = size < d->length ? size : d->length;
+            memcpy(buffer, d->data, n);
+            if (address != NULL)
+                *address = d->source;
+            if (port != NULL)
+                *port = d->port;
+            kfree(d);
+            return (long)n;
+        }
+        if (s->error != 0)
+            return take_error(s);
+        if (s->shut_read)
+            return 0;
+        int err = sock_wait(s, deadline);
+        if (err < 0)
+            return err;
+    }
+}
+
+long sock_recvfrom(struct sock *s, void *buffer, size_t size, uint32_t *address, uint16_t *port)
+{
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    long result;
+    if (s->type == SOCKET_DATAGRAM) {
+        result = recv_udp(s, buffer, size, address, port);
+    } else {
+        result = size == 0 ? 0 : recv_tcp(s, buffer, size);
+        if (result >= 0 && address != NULL) {
+            *address = s->remote_address;
+            *port = s->remote_port;
+        }
+    }
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return result;
+}
+
+long sock_recv(struct sock *s, void *buffer, size_t size)
+{
+    return sock_recvfrom(s, buffer, size, NULL, NULL);
+}
+
+int sock_shutdown(struct sock *s, uint32_t how)
+{
+    if (how < SOCKET_SHUT_READ || how > SOCKET_SHUT_BOTH)
+        return -EINVAL;
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    int err = 0;
+    if (s->type == SOCKET_STREAM && !can_send(s->tcp.state) &&
+        s->tcp.state != SOCKET_STATE_FIN_WAIT_1 && s->tcp.state != SOCKET_STATE_FIN_WAIT_2 &&
+        s->tcp.state != SOCKET_STATE_CLOSING && s->tcp.state != SOCKET_STATE_LAST_ACK &&
+        s->tcp.state != SOCKET_STATE_TIME_WAIT) {
+        err = -ENOTCONN;
+    } else {
+        if (how & SOCKET_SHUT_READ)
+            s->shut_read = true;
+        if (how & SOCKET_SHUT_WRITE) {
+            s->shut_write = true;
+            if (s->type == SOCKET_STREAM)
+                tcp_shutdown_write(s);
+        }
+        sock_wake(s);
+    }
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return err;
+}
+
+static uint32_t clamp_buffer(uint64_t value)
+{
+    if (value < SOCKET_BUFFER_MIN)
+        return SOCKET_BUFFER_MIN;
+    return value > SOCKET_BUFFER_MAX ? SOCKET_BUFFER_MAX : (uint32_t)value;
+}
+
+int sock_setopt(struct sock *s, uint32_t option, uint64_t value)
+{
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    int err = 0;
+    bool on = value != 0;
+    switch (option) {
+    case SOCKET_OPT_NONBLOCK:  s->nonblock = on; break;
+    case SOCKET_OPT_REUSEADDR: s->reuseaddr = on; break;
+    case SOCKET_OPT_RECV_TIMEOUT: s->recv_timeout = value; break;
+    case SOCKET_OPT_SEND_TIMEOUT: s->send_timeout = value; break;
+    case SOCKET_OPT_NODELAY:
+        s->nodelay = on;
+        if (on && s->type == SOCKET_STREAM)
+            tcp_output(s);                      /* what Nagle held back goes now */
+        break;
+    case SOCKET_OPT_KEEPALIVE:
+        if (s->type != SOCKET_STREAM) {
+            err = -EINVAL;
+            break;
+        }
+        s->keepalive = on;
+        s->tcp.t_keep = 0;
+        if (on && s->tcp.state == SOCKET_STATE_ESTABLISHED)
+            tcp_set_timer(s, &s->tcp.t_keep, tcp_keepalive_idle_ms);
+        break;
+    case SOCKET_OPT_RECV_BUFFER:
+    case SOCKET_OPT_SEND_BUFFER:
+        /* Fixed once a connection has its buffers. */
+        if (s->type == SOCKET_STREAM && s->tcp.sbuf != NULL) {
+            err = -EISCONN;
+            break;
+        }
+        if (option == SOCKET_OPT_RECV_BUFFER)
+            s->rcvbuf_size = clamp_buffer(value);
+        else
+            s->sndbuf_size = clamp_buffer(value);
+        break;
+    default:
+        err = -EINVAL;
+    }
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return err;
+}
+
+static uint32_t socket_state(const struct sock *s)
+{
+    if (s->type == SOCKET_STREAM)
+        return s->tcp.state;
+    return s->connected ? SOCKET_STATE_CONNECTED
+         : s->bound ? SOCKET_STATE_BOUND : SOCKET_STATE_CLOSED;
+}
+
+int64_t sock_getopt(struct sock *s, uint32_t option)
+{
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    int64_t value;
+    switch (option) {
+    case SOCKET_OPT_NONBLOCK:     value = s->nonblock; break;
+    case SOCKET_OPT_NODELAY:      value = s->nodelay; break;
+    case SOCKET_OPT_REUSEADDR:    value = s->reuseaddr; break;
+    case SOCKET_OPT_KEEPALIVE:    value = s->keepalive; break;
+    case SOCKET_OPT_RECV_TIMEOUT: value = (int64_t)s->recv_timeout; break;
+    case SOCKET_OPT_SEND_TIMEOUT: value = (int64_t)s->send_timeout; break;
+    case SOCKET_OPT_RECV_BUFFER:  value = s->rcvbuf_size; break;
+    case SOCKET_OPT_SEND_BUFFER:  value = s->sndbuf_size; break;
+    case SOCKET_OPT_ERROR:        value = -take_error(s); break;
+    case SOCKET_OPT_TYPE:         value = s->type; break;
+    case SOCKET_OPT_STATE:        value = socket_state(s); break;
+    default:                      value = -EINVAL; break;
+    }
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return value;
+}
+
+/* What SYS_HANDLE_WAIT sees (inet_lock held). */
+uint32_t sock_poll(struct sock *s)
+{
+    uint32_t ready = 0;
+    if (s->type == SOCKET_DATAGRAM) {
+        if (!list_empty(&s->udp_queue) || s->error != 0 || s->shut_read)
+            ready |= HANDLE_READABLE;
+        if (s->bound || s->connected)
+            ready |= HANDLE_WRITABLE;
+        return ready;
+    }
+    struct tcp_conn *c = &s->tcp;
+    if (c->state == SOCKET_STATE_LISTEN)
+        return c->ready_count > 0 ? HANDLE_READABLE : 0;
+    bool was_connected = s->remote_port != 0;
+    if (!was_connected)
+        return 0;                               /* nothing to wait for yet */
+    if (c->rbuf_len > 0 || c->fin_received || s->error != 0 || s->shut_read ||
+        c->state == SOCKET_STATE_CLOSED)
+        ready |= HANDLE_READABLE;
+    if ((can_send(c->state) && !s->shut_write && c->sbuf_len < c->sbuf_size) ||
+        s->error != 0 || c->state == SOCKET_STATE_CLOSED)
+        ready |= HANDLE_WRITABLE;
+    if (c->state == SOCKET_STATE_CLOSED || c->state == SOCKET_STATE_TIME_WAIT)
+        ready |= HANDLE_HUNG_UP;
+    return ready;
+}
+
+void sock_info(struct sock *s, struct socket_info *out)
+{
+    memset(out, 0, sizeof *out);
+    out->type = s->type;
+    out->state = socket_state(s);
+    out->local = (struct socket_address){ s->local_address, s->local_port, 0 };
+    out->remote = (struct socket_address){ s->remote_address, s->remote_port, 0 };
+    out->pid = s->pid;
+    out->uid = s->uid;
+    out->flags = s->user_closed ? SOCKET_INFO_ORPHAN : 0;
+    out->bytes_received = s->bytes_received;
+    out->bytes_sent = s->bytes_sent;
+    if (s->type == SOCKET_STREAM) {
+        out->receive_queue = s->tcp.rbuf_len;
+        out->send_queue = s->tcp.sbuf_len;
+        out->retransmits = s->tcp.retransmits;
+        out->rtt_ms = s->tcp.srtt8 / 8;
+        out->cwnd = s->tcp.cwnd;
+    } else {
+        out->receive_queue = s->udp_queued;
+    }
+}
+
+/* ------------------------------------------------------ SYS_SOCKET (70) -- */
+
+/* The socket behind handle `h`, with a reference. */
+static int get_sock(uint64_t h, struct sock **out)
+{
+    if (h > INT32_MAX)
+        return -EBADF;
+    struct handle_table *handles = &process_current()->handles;
+    struct kobject *object;
+    int err = handle_get(handles, (int)h, KOBJECT_SOCKET, 0, &object, NULL);
+    if (err == 0) {
+        *out = to_sock(object);
+        return 0;
+    }
+    if (handle_get(handles, (int)h, KOBJECT_ANY, 0, &object, NULL) == 0) {
+        kobject_put(object);
+        return -ENOTSOCK;
+    }
+    return err;
+}
+
+static int read_address(uint64_t user, uint32_t *address, uint16_t *port)
+{
+    struct socket_address a;
+    if (copy_from_user(&a, (const void *)user, sizeof a) < 0)
+        return -EFAULT;
+    if (a.reserved != 0)
+        return -EINVAL;
+    *address = a.address;
+    *port = a.port;
+    return 0;
+}
+
+static int write_address(uint64_t user, uint32_t address, uint16_t port)
+{
+    struct socket_address a = { address, port, 0 };
+    return copy_to_user((void *)user, &a, sizeof a) < 0 ? -EFAULT : 0;
+}
+
+static int64_t install(struct sock *s)
+{
+    int h = handle_install(&process_current()->handles, &s->object, RIGHT_READ | RIGHT_WRITE);
+    return h;
+}
+
+static int64_t sys_create(uint64_t type, uint64_t flags)
+{
+    if (type > UINT32_MAX || (flags & ~(uint64_t)SOCKET_NONBLOCK) != 0)
+        return -EINVAL;
+    struct sock *s;
+    int err = sock_create((uint32_t)type, &s);
+    if (err < 0)
+        return err;
+    s->nonblock = flags & SOCKET_NONBLOCK;
+    int64_t h = install(s);
+    kobject_put(&s->object);                    /* the handle holds it now */
+    return h;
+}
+
+static int64_t sys_accept(struct sock *s, uint64_t peer)
+{
+    /* Prove `peer` writable first: a connection must not be taken and
+     * then lost for a bad pointer. */
+    if (peer != 0 && write_address(peer, 0, 0) < 0)
+        return -EFAULT;
+    struct sock *child;
+    int err = sock_accept(s, &child);
+    if (err < 0)
+        return err;
+    int64_t h = install(child);
+    if (h < 0) {
+        sock_close(child);                      /* no room: reset it */
+        return h;
+    }
+    if (peer != 0)
+        write_address(peer, child->remote_address, child->remote_port);
+    kobject_put(&child->object);
+    return h;
+}
+
+/* send / sendto: user memory a piece at a time, through a kernel buffer. */
+static int64_t sys_send(struct sock *s, uint64_t data, uint64_t size, uint32_t address,
+                        uint16_t port)
+{
+    if (!user_range_ok(data, size))
+        return -EFAULT;
+    if (s->type == SOCKET_DATAGRAM && size > IP_DATAGRAM_MAX)
+        return -EMSGSIZE;
+    size_t chunk = size < COPY_CHUNK ? (size_t)size : COPY_CHUNK;
+    uint8_t *bounce = kmalloc(chunk > 0 ? chunk : 1);
+    if (bounce == NULL)
+        return -ENOMEM;
+    uint64_t done = 0;
+    int64_t result = 0;
+    do {
+        size_t n = size - done < chunk ? (size_t)(size - done) : chunk;
+        if (copy_from_user(bounce, (const void *)(data + done), n) < 0) {
+            result = -EFAULT;
+            break;
+        }
+        long sent = sock_sendto(s, bounce, n, address, port);
+        if (sent < 0) {
+            result = sent;
+            break;
+        }
+        done += (uint64_t)sent;
+        if ((size_t)sent < n || s->type == SOCKET_DATAGRAM)
+            break;                              /* partial: timeout, non-blocking */
+    } while (done < size);
+    kfree(bounce);
+    return done > 0 ? (int64_t)done : result;
+}
+
+/* Can the program's buffer really be written? Each page is read and its
+ * byte written back unchanged - so data taken from the socket is not
+ * then lost for a bad pointer (a read-only or unmapped page). */
+static bool buffer_writable(uint64_t buffer, size_t size)
+{
+    for (uint64_t at = buffer; size > 0 && at < buffer + size;
+         at = (at & ~(uint64_t)(PAGE_SIZE - 1)) + PAGE_SIZE) {
+        uint8_t byte;
+        if (copy_from_user(&byte, (const void *)at, 1) < 0 ||
+            copy_to_user((void *)at, &byte, 1) < 0)
+            return false;
+    }
+    return true;
+}
+
+static int64_t sys_recv(struct sock *s, uint64_t buffer, uint64_t size, uint64_t from)
+{
+    if (!user_range_ok(buffer, size))
+        return -EFAULT;
+    if (from != 0 && write_address(from, 0, 0) < 0)
+        return -EFAULT;
+    size_t n = size < COPY_CHUNK ? (size_t)size : COPY_CHUNK;
+    if (s->type == SOCKET_DATAGRAM && size > IP_DATAGRAM_MAX)
+        n = IP_DATAGRAM_MAX;
+    if (!buffer_writable(buffer, n))
+        return -EFAULT;
+    uint8_t *bounce = kmalloc(n > 0 ? n : 1);
+    if (bounce == NULL)
+        return -ENOMEM;
+    uint32_t address = 0;
+    uint16_t port = 0;
+    long got = sock_recvfrom(s, bounce, n, &address, &port);
+    int64_t result = got;
+    if (got > 0 && copy_to_user((void *)buffer, bounce, (size_t)got) < 0)
+        result = -EFAULT;
+    if (got >= 0 && from != 0 && write_address(from, address, port) < 0)
+        result = -EFAULT;
+    kfree(bounce);
+    return result;
+}
+
+static int64_t sys_list(uint64_t out, uint64_t max)
+{
+    if (max > SOCKETS_MAX)
+        max = SOCKETS_MAX;
+    if (max > 0 && !user_range_ok(out, max * sizeof(struct socket_info)))
+        return -EFAULT;
+    struct socket_info *infos = max > 0 ? kmalloc(max * sizeof *infos) : NULL;
+    if (max > 0 && infos == NULL)
+        return -ENOMEM;
+    size_t count = 0;
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    list_for_each(node, &sock_table) {
+        if (count < max)
+            sock_info(list_entry(node, struct sock, node), &infos[count]);
+        count++;
+    }
+    spin_unlock_irqrestore(&inet_lock, flags);
+    int64_t result = (int64_t)count;
+    size_t written = count < max ? count : (size_t)max;
+    if (written > 0 && copy_to_user((void *)out, infos, written * sizeof *infos) < 0)
+        result = -EFAULT;
+    kfree(infos);
+    return result;
+}
+
+static int64_t sys_random(uint64_t out, uint64_t size)
+{
+    if (size > SOCKET_RANDOM_MAX)
+        return -EINVAL;
+    uint8_t bytes[SOCKET_RANDOM_MAX];
+    random_bytes(bytes, size);
+    return copy_to_user((void *)out, bytes, size) < 0 ? -EFAULT : 0;
+}
+
+/* One operation on a socket the caller holds. */
+static int64_t socket_op(struct sock *s, uint64_t op, uint64_t a2, uint64_t a3, uint64_t a4)
+{
+    uint32_t address;
+    uint16_t port;
+    int err;
+    switch (op) {
+    case SOCKET_BIND:
+        if ((err = read_address(a2, &address, &port)) < 0)
+            return err;
+        return sock_bind(s, address, port);
+    case SOCKET_LISTEN:
+        return sock_listen(s, a2 > SOCKET_BACKLOG_MAX ? SOCKET_BACKLOG_MAX : (uint32_t)a2);
+    case SOCKET_ACCEPT:
+        return sys_accept(s, a2);
+    case SOCKET_CONNECT:
+        if ((err = read_address(a2, &address, &port)) < 0)
+            return err;
+        return sock_connect(s, address, port);
+    case SOCKET_SEND:
+        return sys_send(s, a2, a3, 0, 0);
+    case SOCKET_SENDTO:
+        if ((err = read_address(a4, &address, &port)) < 0)
+            return err;
+        if (address == 0)
+            return -EINVAL;
+        return sys_send(s, a2, a3, address, port);
+    case SOCKET_RECV:
+        return sys_recv(s, a2, a3, 0);
+    case SOCKET_RECVFROM:
+        return sys_recv(s, a2, a3, a4);
+    case SOCKET_SHUTDOWN:
+        return a2 > SOCKET_SHUT_BOTH ? -EINVAL : sock_shutdown(s, (uint32_t)a2);
+    case SOCKET_NAME: {
+        if (a3 > 1)
+            return -EINVAL;
+        uint64_t flags = spin_lock_irqsave(&inet_lock);
+        bool peer = a3 == 1;
+        bool has_peer = s->type == SOCKET_DATAGRAM ? s->connected
+                      : s->tcp.state != SOCKET_STATE_CLOSED && s->tcp.state != SOCKET_STATE_LISTEN &&
+                        s->remote_port != 0;
+        address = peer ? s->remote_address : s->local_address;
+        port = peer ? s->remote_port : s->local_port;
+        spin_unlock_irqrestore(&inet_lock, flags);
+        if (peer && !has_peer)
+            return -ENOTCONN;
+        return write_address(a2, address, port);
+    }
+    case SOCKET_SETOPT:
+        return a2 > UINT32_MAX ? -EINVAL : sock_setopt(s, (uint32_t)a2, a3);
+    case SOCKET_GETOPT:
+        return a2 > UINT32_MAX ? -EINVAL : sock_getopt(s, (uint32_t)a2);
+    case SOCKET_POLL: {
+        uint64_t flags = spin_lock_irqsave(&inet_lock);
+        uint32_t ready = sock_poll(s);
+        spin_unlock_irqrestore(&inet_lock, flags);
+        return ready;
+    }
+    default:
+        return -EINVAL;
+    }
+}
+
+/*
+ * The system call. Every argument is hostile (proc/syscall.c): handles
+ * are looked up with their type, addresses copied in whole and checked,
+ * buffers only touched through copy_from_user / copy_to_user, sizes
+ * bounded by what the kernel copies at a time.
+ */
+int64_t socket_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
+{
+    if (op == SOCKET_CREATE)
+        return sys_create(a1, a2);
+    if (op == SOCKET_LIST)
+        return sys_list(a1, a2);
+    if (op == SOCKET_RANDOM)
+        return sys_random(a1, a2);
+    if (op > SOCKET_RANDOM)
+        return -EINVAL;
+    struct sock *s = NULL;
+    int err = get_sock(a1, &s);
+    if (err < 0)
+        return err;
+    int64_t result = socket_op(s, op, a2, a3, a4);
+    kobject_put(&s->object);
+    return result;
+}

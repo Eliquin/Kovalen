@@ -1,0 +1,323 @@
+/*
+ * inet.h - the layers above IPv4: UDP, TCP and the sockets programs use.
+ * Shared by ip.c, udp.c, tcp.c, tcp_out.c and socket.c (net.h is the
+ * layer below: Ethernet, ARP, ICMP echo, DHCP).
+ *
+ *   socket.c   sockets as handles, the system call, ports, waiting
+ *   tcp.c      TCP's state machine: segments in (RFC 9293), timers
+ *   tcp_out.c  TCP's sending side: segments out, windows, congestion
+ *   udp.c      UDP: datagrams in and out
+ *   ip.c       IPv4 for them: the receive path, reassembling fragments,
+ *              routing and ARP waits on the way out, the loopback
+ *              interface (127.0.0.1) and the "inet" thread
+ *
+ * LOCKS. One lock, inet_lock, protects every socket and connection. The
+ * order is inet_lock before net_lock (net.h): the transports send while
+ * holding theirs, and ip.c takes net_lock to reach the ARP cache. So
+ * nothing may call into the transports with net_lock held - which is why
+ * ip.c receives without it.
+ *
+ * THREADS. Frames from the wire are handled on the "net" thread
+ * (drivers/net/netdev.c); packets to ourselves and TCP's timers on the
+ * "inet" thread (ip.c); system calls on the program's thread.
+ */
+#ifndef NET_INET_H
+#define NET_INET_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "abi/socket.h"
+#include "abi/net.h"
+#include "proc/object.h"
+#include "sched/wait.h"
+#include "sync/spinlock.h"
+#include "lib/list.h"
+
+#define IP_PROTO_TCP        6
+#define IP_HEADER           20
+#define UDP_HEADER          8
+#define TCP_HEADER          20
+#define INET_LOOPBACK       NET_IPV4(127, 0, 0, 1)
+#define ETHERNET_MTU        1500
+#define LOOPBACK_MTU        16384       /* bigger packets: faster to ourselves */
+#define IP_DATAGRAM_MAX     65535
+
+/* Sequence numbers wrap around at 2^32: compare by difference. */
+#define SEQ_LT(a, b)        ((int32_t)((uint32_t)(a) - (uint32_t)(b)) < 0)
+#define SEQ_LEQ(a, b)       ((int32_t)((uint32_t)(a) - (uint32_t)(b)) <= 0)
+#define SEQ_GT(a, b)        SEQ_LT(b, a)
+#define SEQ_GEQ(a, b)       SEQ_LEQ(b, a)
+
+extern struct spinlock inet_lock;
+
+/* ------------------------------------------------------------- ip.c -- */
+
+void ip_init(void);
+
+/* Send a transport packet (its header and data, `length` bytes) as IPv4
+ * from `source` to `destination`. Never sleeps; inet_lock may be held.
+ * When the next machine's MAC address isn't known yet the packet waits
+ * (a few, briefly) for ARP. 0 or -ENETUNREACH, -ENETDOWN, -EMSGSIZE,
+ * -ENOBUFS... A lost packet is not an error: the transports cope. */
+int  ip_send(uint32_t source, uint32_t destination, uint8_t protocol,
+             const void *packet, size_t length);
+
+/* For a socket: which of our addresses talks to `destination`, and the
+ * largest IP packet that goes there unfragmented. 0 or an error. */
+int  ip_route(uint32_t destination, uint32_t *source, uint32_t *mtu);
+/* Is `address` this machine (127.x.x.x, or an adapter's address)? */
+bool ip_is_local(uint32_t address);
+
+/* The Internet checksum over the pseudo header (RFC 793 / 768) and the
+ * transport packet: 0 when a received packet is intact. */
+uint16_t inet_checksum(uint32_t source, uint32_t destination, uint8_t protocol,
+                       const void *packet, size_t length);
+
+/* ICMP "destination unreachable" (code 3: port) back to the sender of
+ * the IP packet `ip` (its header and the start of its data), rate
+ * limited. */
+void icmp_send_unreachable(const uint8_t *ip, size_t length, uint8_t code);
+
+/* Deliver a whole IPv4 packet as if it had arrived (loopback, tests):
+ * checks it, then hands it to UDP/TCP/ICMP. No locks held. */
+void ip_input_packet(const uint8_t *ip, size_t length);
+
+/* Wake the inet thread; tcp_timer_hint: only if it would sleep past
+ * `when` (uptime ms), because a TCP timer was set sooner than it planned. */
+void ip_kick(void);
+void tcp_timer_hint(uint64_t when);
+
+/* Reassembly of fragments (exposed for the tests). Returns the whole
+ * datagram (header + data) in *out (kmalloc'd, the caller frees) when
+ * this fragment completed one, else NULL. */
+uint8_t *ip_reassemble(const uint8_t *ip, size_t length, uint64_t now_ms, size_t *out_length);
+void     ip_reassembly_expire(uint64_t now_ms);
+size_t   ip_reassembly_pending(void);
+void     ip_reassembly_flush(void);
+#define IP_REASSEMBLY_SLOTS     4
+#define IP_REASSEMBLY_TIMEOUT   30000   /* ms, RFC 791 suggests 15 s or more */
+
+/* A test link (ip.c): while set, packets to 192.0.2.0/24 and
+ * 198.51.100.0/24 (documentation networks, RFC 5737) go to `tap`
+ * instead of the network. Two pretend machines: 198.51.100.1 talks to
+ * 192.0.2.x and the other way round; `mtu` is the link's. The tap must
+ * not call back into the stack (inet_lock may be held): it queues. */
+typedef void (*ip_tap_t)(const uint8_t *ip, size_t length);
+void ip_set_test_tap(ip_tap_t tap, uint32_t mtu);
+#define TEST_NET_A          NET_IPV4(198, 51, 100, 1)
+#define TEST_NET_B          NET_IPV4(192, 0, 2, 2)
+
+struct ip_stats {
+    uint64_t received, delivered, bad_header, not_ours, fragments, reassembled,
+             reassembly_failed, sent, send_failed, arp_queued, arp_dropped,
+             loopback, loopback_dropped;
+};
+void ip_get_stats(struct ip_stats *out);
+
+/* ------------------------------------------------------- the sockets -- */
+
+struct udp_datagram {
+    struct list_node node;
+    uint32_t source;
+    uint16_t port;
+    uint32_t length;
+    uint8_t  data[];
+};
+
+struct tcp_range { uint32_t start, end; };
+#define TCP_OOO_MAX         8       /* separate pieces held beyond a hole */
+
+/* A TCP connection (inside struct sock). Sequence numbers as in RFC 9293:
+ * snd_una..snd_nxt is sent but not acknowledged; snd_max the highest ever
+ * sent (snd_nxt goes back to snd_una for a retransmission). */
+struct tcp_conn {
+    uint32_t state;                     /* SOCKET_STATE_*                   */
+    uint32_t iss, snd_una, snd_nxt, snd_max;
+    uint32_t snd_wnd, snd_wl1, snd_wl2, max_snd_wnd;
+    uint32_t irs, rcv_nxt, rcv_adv;     /* rcv_adv: right edge we advertised */
+    uint8_t  snd_wscale, rcv_wscale;    /* window scale shifts (RFC 7323)    */
+    bool     ws_ok;                     /* both sides asked for scaling      */
+    bool     syn_ws;                    /* the peer's SYN asked for it       */
+    uint16_t mss;                       /* the most data we put in a segment */
+    uint16_t peer_mss;                  /* what the peer's SYN allowed       */
+    uint16_t path_mss;                  /* what our route allows             */
+
+    /* Send buffer: a ring of sbuf_len bytes from sequence number sbuf_seq;
+     * a FIN follows them when fin_queued. */
+    uint8_t *sbuf;
+    uint32_t sbuf_size, sbuf_head, sbuf_len, sbuf_seq;
+    bool     fin_queued;
+    /* Receive buffer: rbuf_len bytes in order, not yet read, from
+     * rbuf_head; pieces that came early sit after them, at their place
+     * in the window (ooo[] says which). */
+    uint8_t *rbuf;
+    uint32_t rbuf_size, rbuf_head, rbuf_len;
+    struct tcp_range ooo[TCP_OOO_MAX];
+    uint32_t ooo_count;
+    bool     fin_received;              /* in order: the stream has ended    */
+    bool     fin_early;                 /* seen beyond a hole, at fin_seq    */
+    uint32_t fin_seq;
+
+    /* Timers: uptime in ms when they go off, 0 = not running. */
+    uint64_t t_rexmt, t_delack, t_persist, t_keep, t_2msl;
+    /* Round-trip time (RFC 6298), in ms: srtt and rttvar scaled by 8, 4. */
+    uint32_t srtt8, rttvar4, rto;
+    bool     have_rtt, timing;
+    uint32_t timed_seq;
+    uint64_t timed_at;
+    uint32_t backoff, persist_backoff, keep_probes;
+    /* Congestion (RFC 5681, NewReno RFC 6582), bytes. */
+    uint32_t cwnd, ssthresh, dupacks, recover;
+    bool     in_recovery;
+    uint64_t last_send_ms, last_receive_ms;
+    /* Acknowledging. */
+    uint32_t delack_segments;
+    bool     ack_now;
+    /* RFC 5961: challenge ACKs, rate limited. */
+    uint64_t challenge_start;
+    uint32_t challenges;
+    uint32_t retransmits;
+
+    /* A listening socket's children: half-open (SYN received) and ready
+     * (established, waiting for accept). */
+    struct list_node half_open, ready;
+    uint32_t backlog, half_open_count, ready_count;
+    struct sock *parent;                /* a child: its listener, until accepted */
+    struct list_node child_node;
+};
+
+struct sock {
+    struct kobject   object;            /* first: a handle's object         */
+    struct list_node node;              /* in the socket table              */
+    uint32_t type;                      /* SOCKET_STREAM / SOCKET_DATAGRAM  */
+    uint32_t local_address, remote_address;
+    uint16_t local_port, remote_port;
+    bool     bound, in_table;
+    bool     user_closed;               /* the program let go of it         */
+    bool     nonblock, nodelay, reuseaddr, keepalive;
+    bool     shut_read, shut_write;
+    bool     connected;                 /* UDP: has a default peer          */
+    int      error;                     /* pending, negative; 0 = none      */
+    uint64_t recv_timeout, send_timeout;    /* ms                           */
+    uint32_t rcvbuf_size, sndbuf_size;
+    uint32_t uid;
+    int64_t  pid;
+    uint32_t mtu;                       /* of the route (UDP: max datagram) */
+    uint64_t bytes_received, bytes_sent;
+    uint32_t charged;                   /* bytes of buffers counted against
+                                         * the system's socket memory        */
+    struct wait_queue waiters;          /* threads blocked in a call         */
+    /* UDP: datagrams received, not yet read. */
+    struct list_node udp_queue;
+    uint32_t udp_queued;                /* bytes in it                       */
+    struct tcp_conn tcp;
+};
+
+/* ---------------------------------------------------------- socket.c -- */
+
+/* The socket API for the kernel (the system call and the tests use it).
+ * Buffers here are KERNEL memory. Waiting follows the socket's options
+ * (timeouts, non-blocking). */
+int  sock_create(uint32_t type, struct sock **out);
+void sock_close(struct sock *s);                /* the creator's reference */
+int  sock_bind(struct sock *s, uint32_t address, uint16_t port);
+int  sock_listen(struct sock *s, uint32_t backlog);
+int  sock_accept(struct sock *s, struct sock **out);
+int  sock_connect(struct sock *s, uint32_t address, uint16_t port);
+long sock_send(struct sock *s, const void *data, size_t size);
+long sock_recv(struct sock *s, void *buffer, size_t size);
+long sock_sendto(struct sock *s, const void *data, size_t size, uint32_t address, uint16_t port);
+long sock_recvfrom(struct sock *s, void *buffer, size_t size, uint32_t *address, uint16_t *port);
+int  sock_shutdown(struct sock *s, uint32_t how);
+int  sock_setopt(struct sock *s, uint32_t option, uint64_t value);
+int64_t sock_getopt(struct sock *s, uint32_t option);
+uint32_t sock_poll(struct sock *s);
+void sock_info(struct sock *s, struct socket_info *out);
+
+/* The system call (proc/syscall.c's table points here). */
+int64_t socket_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
+
+/* inet_lock held: */
+void sock_wake(struct sock *s);                 /* something changed: waiters, pollers */
+void sock_table_add(struct sock *s);
+void sock_table_remove(struct sock *s);         /* drops the table's reference */
+struct sock *sock_lookup_udp(uint32_t local, uint16_t local_port, uint32_t remote,
+                             uint16_t remote_port);
+struct sock *sock_lookup_tcp(uint32_t local, uint16_t local_port, uint32_t remote,
+                             uint16_t remote_port);
+struct sock *sock_new_child(struct sock *listener);    /* NULL: no memory */
+uint16_t sock_ephemeral_port(uint32_t type);           /* 0: none free  */
+/* Buffers for a connection, counted against the system's socket memory. */
+int  sock_alloc_buffers(struct sock *s);
+void sock_free_buffers(struct sock *s);
+size_t sock_count(void);
+#define SOCKETS_MAX             512
+#define SOCKET_MEMORY_MAX       (32u * 1024 * 1024)    /* all buffers together */
+#define SOCKET_BUFFER_DEFAULT   (128u * 1024)
+/* Every socket (struct sock.node), inet_lock held: walk it with
+ * list_for_each_safe. */
+extern struct list_node sock_table;
+
+/* ------------------------------------------------------------- udp.c -- */
+
+void udp_input(uint32_t source, uint32_t destination, const uint8_t *ip, size_t ip_length,
+               const uint8_t *udp, size_t length);
+void udp_icmp_error(uint32_t source, uint32_t destination, uint16_t source_port,
+                    uint16_t destination_port, int error);
+long udp_send(struct sock *s, const void *data, size_t size, uint32_t address, uint16_t port);
+void udp_release(struct sock *s);       /* drop queued datagrams */
+#define UDP_QUEUE_DEFAULT   (64u * 1024)
+
+/* ------------------------------------------------------ tcp.c, tcp_out.c -- */
+
+void tcp_input(uint32_t source, uint32_t destination, const uint8_t *tcp, size_t length);
+void tcp_icmp_error(uint32_t source, uint32_t destination, uint16_t source_port,
+                    uint16_t destination_port, uint32_t sequence, int error, uint32_t mtu);
+/* The timers, about every 10 ms (the inet thread); returns when the next
+ * one is due (uptime ms; UINT64_MAX: none). */
+uint64_t tcp_timers(uint64_t now_ms);
+void tcp_init_conn(struct sock *s);
+int  tcp_connect(struct sock *s);               /* sends the SYN          */
+void tcp_user_close(struct sock *s);            /* the handle was closed  */
+void tcp_shutdown_write(struct sock *s);        /* queue a FIN            */
+void tcp_abort(struct sock *s, int error);      /* RST, and forget it     */
+void tcp_output(struct sock *s);                /* send what may be sent  */
+void tcp_send_window_update(struct sock *s);    /* after the program read */
+void tcp_send_reset(uint32_t source, uint32_t destination, const uint8_t *tcp, size_t length);
+void tcp_send_ack(struct sock *s);
+void tcp_send_probe(struct sock *s);            /* old seq, no data: "your window?" */
+void tcp_send_rst_for(struct sock *s);
+void tcp_prepare(struct sock *s);               /* ISN, MSS, scale: both opens */
+void tcp_established(struct sock *s);           /* the handshake completed */
+void tcp_send_syn(struct sock *s);
+void tcp_retransmit_first(struct sock *s);
+void tcp_set_timer(struct sock *s, uint64_t *timer, uint64_t delay_ms);
+uint32_t tcp_receive_window(struct sock *s);
+uint32_t tcp_isn(uint32_t local, uint16_t local_port, uint32_t remote, uint16_t remote_port);
+void tcp_enter_closed(struct sock *s, int error);
+void tcp_enter_time_wait(struct sock *s);
+bool tcp_has_unsent_fin(struct sock *s);
+
+/* Tunables (the tests shorten some). */
+extern uint32_t tcp_msl_ms;             /* TIME_WAIT lasts 2 x MSL          */
+extern uint32_t tcp_keepalive_idle_ms;
+#define TCP_RTO_INITIAL     1000
+#define TCP_RTO_MIN         200
+#define TCP_RTO_MAX         60000
+#define TCP_DELACK_MS       40
+#define TCP_SYN_RETRIES     5
+#define TCP_DATA_RETRIES    12
+#define TCP_FIN_WAIT2_MS    60000       /* an orphan waiting for the peer's FIN */
+#define TCP_HALF_OPEN_MAX   256         /* in the whole system               */
+#define TCP_DEFAULT_MSS     536         /* RFC 9293, without an MSS option   */
+
+struct tcp_stats {
+    uint64_t segments_in, segments_out, retransmits, fast_retransmits, timeouts,
+             resets_in, resets_out, challenge_acks, bad_checksum, dropped,
+             syn_dropped, active_opens, passive_opens, ooo_segments;
+};
+void tcp_get_stats(struct tcp_stats *out);
+extern struct tcp_stats tcp_stats;
+
+#endif

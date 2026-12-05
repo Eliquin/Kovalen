@@ -48,6 +48,7 @@
 #define OPT_ROUTER      3
 #define OPT_DNS         6
 #define OPT_HOSTNAME    12
+#define OPT_DOMAIN      15
 #define OPT_REQUESTED   50
 #define OPT_LEASE       51
 #define OPT_TYPE        53
@@ -66,6 +67,10 @@ struct client {
     uint64_t started_ms;                /* of this exchange ("secs" field)    */
     uint64_t retry_ms;                  /* send again then                    */
     uint64_t renew_ms, lease_end_ms;
+    /* From the ACK: where to ask for names (abi/net.h, NET_DNS). */
+    uint32_t dns[NET_DNS_SERVERS_MAX];
+    uint32_t dns_count;
+    char     domain[NET_DOMAIN_MAX];
 };
 static struct client clients[NET_ADAPTERS_MAX];
 
@@ -97,8 +102,8 @@ static void send_message(struct netdev *dev, struct client *c, uint8_t type, uin
         *o++ = OPT_REQUESTED; *o++ = 4; put_be32(o, c->offered); o += 4;
         *o++ = OPT_SERVER; *o++ = 4; put_be32(o, c->server); o += 4;
     }
-    *o++ = OPT_PARAMETERS; *o++ = 4;
-    *o++ = OPT_NETMASK; *o++ = OPT_ROUTER; *o++ = OPT_DNS; *o++ = OPT_LEASE;
+    *o++ = OPT_PARAMETERS; *o++ = 5;
+    *o++ = OPT_NETMASK; *o++ = OPT_ROUTER; *o++ = OPT_DNS; *o++ = OPT_DOMAIN; *o++ = OPT_LEASE;
     *o++ = OPT_HOSTNAME; *o++ = 7;
     memcpy(o, "learnos", 7);
     o += 7;
@@ -115,6 +120,56 @@ static void start_discover(struct netdev *dev, struct client *c, uint64_t now_ms
     c->started_ms = now_ms;
     c->retry_ms = now_ms + backoff_ms(0);
     send_message(dev, c, DHCP_DISCOVER, now_ms);
+}
+
+/* A domain name from option 15, if it is one: letters, digits, '-' and
+ * '.', no empty labels; trailing dots and NULs (some servers add one)
+ * dropped. Anything else is ignored rather than passed on. */
+static void take_domain(struct client *c, const uint8_t *v, size_t size)
+{
+    while (size > 0 && (v[size - 1] == 0 || v[size - 1] == '.'))
+        size--;
+    c->domain[0] = '\0';
+    if (size == 0 || size >= NET_DOMAIN_MAX || v[0] == '.')
+        return;
+    for (size_t i = 0; i < size; i++) {
+        char ch = (char)v[i];
+        bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                  (ch >= '0' && ch <= '9') || ch == '-' || (ch == '.' && v[i - 1] != '.');
+        if (!ok)
+            return;
+    }
+    memcpy(c->domain, v, size);
+    c->domain[size] = '\0';
+}
+
+/* Up to NET_DNS_SERVERS_MAX servers from option 6 (4 bytes each). */
+static void take_dns(struct client *c, const uint8_t *v, size_t size)
+{
+    c->dns_count = 0;
+    for (size_t i = 0; i + 4 <= size && c->dns_count < NET_DNS_SERVERS_MAX; i += 4) {
+        uint32_t a = be32(v + i);
+        if (a != 0 && a != IPV4_BROADCAST && (a >> 28) < 0xE && (a >> 24) != 127)
+            c->dns[c->dns_count++] = a;
+    }
+}
+
+void dhcp_get_dns(struct net_dns_info *out)
+{
+    memset(out, 0, sizeof *out);
+    out->adapter = NET_NONE;
+    for (size_t i = 0; i < netdev_count(); i++) {
+        struct netdev *dev = netdev_at(i);
+        struct client *c = &clients[dev->index];
+        if (!dev->link_up || dev->ip.address == 0 || !dev->ip.from_dhcp ||
+            c->state == OFF || c->dns_count == 0)
+            continue;
+        out->adapter = dev->index;
+        out->count = c->dns_count;
+        memcpy(out->servers, c->dns, sizeof c->dns);
+        memcpy(out->domain, c->domain, sizeof c->domain);
+        return;
+    }
 }
 
 void dhcp_tick(struct netdev *dev, uint64_t now_ms)
@@ -175,6 +230,8 @@ void dhcp_receive(struct netdev *dev, const uint8_t *m, size_t length, uint64_t 
         return;
     uint8_t type = 0;
     uint32_t server = 0, netmask = 0, router = 0, dns = 0, lease = 0, renewal = 0;
+    const uint8_t *dns_option = NULL, *domain_option = NULL;
+    size_t dns_size = 0, domain_size = 0;
     for (size_t i = 240; i < length;) {
         uint8_t option = m[i++];
         if (option == OPT_END)
@@ -191,7 +248,8 @@ void dhcp_receive(struct netdev *dev, const uint8_t *m, size_t length, uint64_t 
         case OPT_SERVER:  if (size == 4) server = be32(v); break;
         case OPT_NETMASK: if (size == 4) netmask = be32(v); break;
         case OPT_ROUTER:  if (size >= 4) router = be32(v); break;
-        case OPT_DNS:     if (size >= 4) dns = be32(v); break;
+        case OPT_DNS:     if (size >= 4) { dns = be32(v); dns_option = v; dns_size = size; } break;
+        case OPT_DOMAIN:  domain_option = v; domain_size = size; break;
         case OPT_LEASE:   if (size == 4) lease = be32(v); break;
         case OPT_RENEWAL: if (size == 4) renewal = be32(v); break;
         default: break;
@@ -226,6 +284,8 @@ void dhcp_receive(struct netdev *dev, const uint8_t *m, size_t length, uint64_t 
         c->renew_ms = lease_end ? now_ms + (uint64_t)renewal * 1000 : UINT64_MAX;
         c->lease_end_ms = lease_end;
         c->state = BOUND;
+        take_dns(c, dns_option, dns_size);
+        take_domain(c, domain_option, domain_size);
         net_set_address(dev, yours, netmask, router, dns, lease_end, true);
     } else if (type == DHCP_NAK && (c->state == REQUESTING || c->state == RENEWING)) {
         klog_info("%s: the DHCP server refused the address; asking again", dev->ifname);

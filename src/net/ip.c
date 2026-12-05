@@ -1,0 +1,782 @@
+/*
+ * ip.c - IPv4 for the transports: the receive path from the wire to UDP
+ * and TCP, putting fragments back together, the way out (routing, and
+ * waiting for ARP), the loopback interface, and the "inet" thread.
+ *
+ * RECEIVING (the "net" thread, no lock held - see inet.h):
+ *   ip_receive      check the header; is it for us? -> fragments are
+ *                   collected (ip_reassemble) until the datagram is whole
+ *   dispatch        TCP -> tcp_input, UDP -> udp_input, ICMP errors ->
+ *                   the transport that sent the packet they complain
+ *                   about; ICMP echo and DHCP go back to net.c
+ *
+ * SENDING (ip_send, any thread, maybe with inet_lock held):
+ *   to ourselves    127.x.x.x or one of our addresses: the packet is
+ *                   queued for the inet thread, which "receives" it - the
+ *                   loopback interface. Never straight back into the
+ *                   receive path: the sender holds inet_lock.
+ *   to the network  route (on-link, or the gateway from DHCP), then the
+ *                   next machine's MAC from the ARP cache. Not known yet:
+ *                   the frame waits in a small queue, ARP asks once a
+ *                   second, and after 3 s unanswered the frames are
+ *                   dropped (TCP will try again; nothing blocks).
+ *
+ * FRAGMENTS. A router may cut a datagram that is too big for the next
+ * link into pieces; only the receiver puts them back together. Each
+ * piece names its offset (in 8-byte blocks). A bitmap records which
+ * blocks arrived. Hostile pieces are the danger: an offset that runs past
+ * 64 KiB (the "ping of death"), pieces that overlap with different data
+ * (the "teardrop" family - which copy is the real one?), a flood of
+ * first pieces that never complete. So: at most IP_REASSEMBLY_SLOTS
+ * datagrams at once (the oldest gives way), each forgotten after 30 s,
+ * and a piece that overlaps another with different bytes throws the
+ * whole datagram away (as RFC 5722 does for IPv6). Exact repeats are
+ * harmless and ignored. We never fragment what we send: TCP's segments
+ * fit the route (MSS), and UDP refuses datagrams that don't (-EMSGSIZE).
+ */
+#include "net/inet.h"
+#include "net/net.h"
+#include "drivers/net/netdev.h"
+#include "drivers/timer.h"
+#include "sched/thread.h"
+#include "sched/wait.h"
+#include "mm/kheap.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+#include "lib/klog.h"
+
+#define IP_TTL              64
+#define ARP_QUEUE_MAX       64          /* frames waiting for ARP, in all */
+#define ARP_QUEUE_PER_HOP   16
+#define ARP_ASK_MS          1000
+#define ARP_GIVE_UP_MS      3000
+#define LOOPBACK_QUEUE_MAX  (8u * 1024 * 1024)  /* bytes waiting */
+#define ICMP_ERRORS_PER_S   20
+#define INET_IDLE_MS        1000        /* the thread's longest sleep */
+
+static struct ip_stats stats;
+#define COUNT(field) __atomic_fetch_add(&stats.field, 1, __ATOMIC_RELAXED)
+
+static uint16_t identification;
+
+/* ------------------------------------------------------------ checksums -- */
+
+static uint32_t sum_bytes(uint32_t sum, const uint8_t *p, size_t length)
+{
+    for (; length > 1; p += 2, length -= 2)
+        sum += (uint32_t)(p[0] << 8 | p[1]);
+    if (length)
+        sum += (uint32_t)p[0] << 8;
+    return sum;
+}
+
+uint16_t inet_checksum(uint32_t source, uint32_t destination, uint8_t protocol,
+                       const void *packet, size_t length)
+{
+    uint32_t sum = (source >> 16) + (source & 0xFFFF) + (destination >> 16) +
+                   (destination & 0xFFFF) + protocol + (uint32_t)length;
+    sum = sum_bytes(sum, packet, length);
+    while (sum >> 16)
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+static void put_ip_header(uint8_t *ip, uint32_t source, uint32_t destination,
+                          uint8_t protocol, size_t payload)
+{
+    ip[0] = 0x45;
+    ip[1] = 0;
+    put_be16(ip + 2, (uint16_t)(IP_HEADER + payload));
+    put_be16(ip + 4, __atomic_add_fetch(&identification, 1, __ATOMIC_RELAXED));
+    /* Don't fragment TCP: its segments are sized to the route, and a
+     * router's "fragmentation needed" tells us when they aren't. */
+    put_be16(ip + 6, protocol == IP_PROTO_TCP ? 0x4000 : 0);
+    ip[8] = IP_TTL;
+    ip[9] = protocol;
+    put_be16(ip + 10, 0);
+    put_be32(ip + 12, source);
+    put_be32(ip + 16, destination);
+    put_be16(ip + 10, net_checksum(ip, IP_HEADER));
+}
+
+/* -------------------------------------------------------------- routing -- */
+
+static ip_tap_t test_tap;
+static uint32_t test_mtu;
+
+static bool is_test_net(uint32_t a)
+{
+    return (a & 0xFFFFFF00u) == (TEST_NET_A & 0xFFFFFF00u) ||
+           (a & 0xFFFFFF00u) == (TEST_NET_B & 0xFFFFFF00u);
+}
+
+void ip_set_test_tap(ip_tap_t tap, uint32_t mtu)
+{
+    test_mtu = mtu;
+    __atomic_store_n(&test_tap, tap, __ATOMIC_RELEASE);
+}
+
+bool ip_is_local(uint32_t address)
+{
+    if ((address >> 24) == 127)
+        return true;
+    for (size_t i = 0; i < netdev_count(); i++)
+        if (address != 0 && netdev_at(i)->ip.address == address)
+            return true;
+    return false;
+}
+
+int ip_route(uint32_t destination, uint32_t *source, uint32_t *mtu)
+{
+    if (destination == 0 || destination == IPV4_BROADCAST || (destination >> 28) >= 0xE)
+        return -ENETUNREACH;
+    if (ip_is_local(destination)) {
+        *source = (destination >> 24) == 127 ? INET_LOOPBACK : destination;
+        *mtu = LOOPBACK_MTU;
+        return 0;
+    }
+    if (__atomic_load_n(&test_tap, __ATOMIC_ACQUIRE) != NULL && is_test_net(destination)) {
+        *source = (destination & 0xFFFFFF00u) == (TEST_NET_A & 0xFFFFFF00u) ? TEST_NET_B
+                                                                             : TEST_NET_A;
+        *mtu = test_mtu;
+        return 0;
+    }
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    struct netdev *dev;
+    uint32_t hop;
+    int err = net_route(destination, &dev, &hop);
+    if (err == 0) {
+        *source = dev->ip.address;
+        *mtu = ETHERNET_MTU;
+    }
+    spin_unlock_irqrestore(&net_lock, flags);
+    return err;
+}
+
+/* ----------------------------------------------------- waiting for ARP -- */
+
+struct arp_wait {
+    struct list_node node;
+    struct netdev *dev;
+    uint32_t hop;
+    uint64_t queued_ms, asked_ms;
+    size_t length;
+    uint8_t frame[];                    /* destination MAC filled in later */
+};
+static struct list_node arp_waiting = LIST_INIT(arp_waiting);   /* net lock */
+static size_t arp_waiting_count;
+
+static void arp_wait_drop(struct arp_wait *w)
+{
+    list_remove(&w->node);
+    arp_waiting_count--;
+    kfree(w);
+}
+
+/* Net lock held: keep `frame` until `hop`'s MAC is known. */
+static int arp_wait_queue(struct netdev *dev, uint32_t hop, const uint8_t *frame, size_t length)
+{
+    size_t same = 0;
+    bool asked = false;
+    list_for_each(node, &arp_waiting) {
+        struct arp_wait *w = list_entry(node, struct arp_wait, node);
+        if (w->dev == dev && w->hop == hop) {
+            same++;
+            asked = true;
+        }
+    }
+    if (arp_waiting_count >= ARP_QUEUE_MAX || same >= ARP_QUEUE_PER_HOP) {
+        COUNT(arp_dropped);
+        return -ENOBUFS;
+    }
+    struct arp_wait *w = kmalloc(sizeof *w + length);
+    if (w == NULL)
+        return -ENOBUFS;
+    w->dev = dev;
+    w->hop = hop;
+    w->queued_ms = w->asked_ms = timer_uptime_ms();
+    w->length = length;
+    memcpy(w->frame, frame, length);
+    list_push_back(&arp_waiting, &w->node);
+    arp_waiting_count++;
+    COUNT(arp_queued);
+    if (!asked)
+        net_arp_request(dev, hop);
+    return 0;
+}
+
+void ip_arp_learned(struct netdev *dev, uint32_t address, const uint8_t *mac)
+{
+    list_for_each_safe(node, &arp_waiting) {
+        struct arp_wait *w = list_entry(node, struct arp_wait, node);
+        if (w->dev != dev || w->hop != address)
+            continue;
+        memcpy(w->frame, mac, ETH_ALEN);
+        if (netdev_transmit(dev, w->frame, w->length) < 0)
+            COUNT(send_failed);
+        arp_wait_drop(w);
+    }
+}
+
+void ip_tick(uint64_t now_ms)
+{
+    /* Ask again once a second (one request per machine), give up after
+     * a few seconds. */
+    list_for_each_safe(node, &arp_waiting) {
+        struct arp_wait *w = list_entry(node, struct arp_wait, node);
+        if (now_ms - w->queued_ms >= ARP_GIVE_UP_MS) {
+            COUNT(arp_dropped);
+            arp_wait_drop(w);
+        } else if (now_ms - w->asked_ms >= ARP_ASK_MS) {
+            net_arp_request(w->dev, w->hop);
+            list_for_each(other, &arp_waiting) {
+                struct arp_wait *o = list_entry(other, struct arp_wait, node);
+                if (o->dev == w->dev && o->hop == w->hop)
+                    o->asked_ms = now_ms;
+            }
+        }
+    }
+    ip_reassembly_expire(now_ms);
+}
+
+/* ------------------------------------------------------------- loopback -- */
+
+struct loop_packet {
+    struct list_node node;
+    size_t length;
+    uint8_t data[];
+};
+static struct spinlock loop_lock = SPINLOCK_INIT("loopback");
+static struct wait_queue loop_wake = WAIT_QUEUE_INIT(loop_wake, "inet");
+static struct list_node loop_queue = LIST_INIT(loop_queue);
+static size_t loop_bytes;
+static bool kicked;
+static uint64_t planned_wake_ms;        /* when the inet thread will look next */
+
+void ip_kick(void)
+{
+    uint64_t flags = spin_lock_irqsave(&loop_lock);
+    kicked = true;
+    wait_queue_wake_all(&loop_wake);
+    spin_unlock_irqrestore(&loop_lock, flags);
+}
+
+static int loopback_send(uint32_t source, uint32_t destination, uint8_t protocol,
+                         const void *packet, size_t length)
+{
+    if (IP_HEADER + length > LOOPBACK_MTU)
+        return -EMSGSIZE;
+    struct loop_packet *p = kmalloc(sizeof *p + IP_HEADER + length);
+    if (p == NULL) {
+        COUNT(loopback_dropped);
+        return -ENOBUFS;
+    }
+    p->length = IP_HEADER + length;
+    put_ip_header(p->data, source, destination, protocol, length);
+    memcpy(p->data + IP_HEADER, packet, length);
+    uint64_t flags = spin_lock_irqsave(&loop_lock);
+    if (loop_bytes + p->length > LOOPBACK_QUEUE_MAX) {
+        spin_unlock_irqrestore(&loop_lock, flags);
+        kfree(p);
+        COUNT(loopback_dropped);
+        return 0;                       /* lost, as on a full link */
+    }
+    list_push_back(&loop_queue, &p->node);
+    loop_bytes += p->length;
+    kicked = true;
+    wait_queue_wake_all(&loop_wake);
+    spin_unlock_irqrestore(&loop_lock, flags);
+    COUNT(loopback);
+    return 0;
+}
+
+static struct loop_packet *loopback_take(void)
+{
+    uint64_t flags = spin_lock_irqsave(&loop_lock);
+    struct list_node *node = list_pop_front(&loop_queue);
+    struct loop_packet *p = NULL;
+    if (node != NULL) {
+        p = list_entry(node, struct loop_packet, node);
+        loop_bytes -= p->length;
+    }
+    spin_unlock_irqrestore(&loop_lock, flags);
+    return p;
+}
+
+/* The inet thread: delivers packets to ourselves and runs TCP's timers.
+ * It sleeps until the next timer is due, a packet is queued, or a timer
+ * is set sooner than it planned (ip_kick). */
+static int inet_thread(void *unused)
+{
+    (void)unused;
+    for (;;) {
+        for (int n = 0; n < 256; n++) {         /* a lap, then the timers */
+            struct loop_packet *p = loopback_take();
+            if (p == NULL)
+                break;
+            ip_input_packet(p->data, p->length);
+            kfree(p);
+        }
+        uint64_t now = timer_uptime_ms();
+        uint64_t next = tcp_timers(now);
+        uint64_t wake = now + INET_IDLE_MS;
+        if (next < wake)
+            wake = next > now ? next : now + 1;
+        uint64_t flags = spin_lock_irqsave(&loop_lock);
+        __atomic_store_n(&planned_wake_ms, wake, __ATOMIC_RELAXED);
+        if (!kicked && list_empty(&loop_queue))
+            wait_queue_wait(&loop_wake, &loop_lock, timer_deadline_ms(wake - now));
+        kicked = false;
+        __atomic_store_n(&planned_wake_ms, 0, __ATOMIC_RELAXED);   /* awake */
+        spin_unlock_irqrestore(&loop_lock, flags);
+    }
+    return 0;
+}
+
+void tcp_timer_hint(uint64_t when)
+{
+    uint64_t planned = __atomic_load_n(&planned_wake_ms, __ATOMIC_RELAXED);
+    if (planned != 0 && when < planned)
+        ip_kick();
+}
+
+void ip_init(void)
+{
+    struct thread *t = thread_create("inet", inet_thread, NULL);
+    if (t == NULL) {
+        klog_warn("Network: no memory for the inet thread; TCP and loopback won't work");
+        return;
+    }
+    thread_detach(t);
+}
+
+/* -------------------------------------------------------------- sending -- */
+
+static uint8_t tx_frame[ETH_FRAME_MAX];         /* net lock */
+
+int ip_send(uint32_t source, uint32_t destination, uint8_t protocol,
+            const void *packet, size_t length)
+{
+    if (IP_HEADER + length > IP_DATAGRAM_MAX)
+        return -EMSGSIZE;
+    if (ip_is_local(destination)) {
+        if (source == 0)
+            source = destination;
+        int err = loopback_send(source, destination, protocol, packet, length);
+        if (err == 0)
+            COUNT(sent);
+        return err;
+    }
+    ip_tap_t tap = __atomic_load_n(&test_tap, __ATOMIC_ACQUIRE);
+    if (tap != NULL && is_test_net(destination)) {
+        if (IP_HEADER + length > test_mtu)
+            return -EMSGSIZE;
+        uint8_t *p = kmalloc(IP_HEADER + length);
+        if (p == NULL)
+            return -ENOBUFS;
+        put_ip_header(p, source, destination, protocol, length);
+        memcpy(p + IP_HEADER, packet, length);
+        tap(p, IP_HEADER + length);
+        kfree(p);
+        COUNT(sent);
+        return 0;
+    }
+    if (ETH_HEADER + IP_HEADER + length > ETH_FRAME_MAX)
+        return -EMSGSIZE;
+
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    struct netdev *dev;
+    uint32_t hop;
+    int err = net_route(destination, &dev, &hop);
+    if (err == 0) {
+        if (source == 0)
+            source = dev->ip.address;
+        uint8_t *ip = tx_frame + ETH_HEADER;
+        memcpy(tx_frame + 6, dev->mac, ETH_ALEN);
+        put_be16(tx_frame + 12, ETHERTYPE_IPV4);
+        put_ip_header(ip, source, destination, protocol, length);
+        memcpy(ip + IP_HEADER, packet, length);
+        size_t frame_length = ETH_HEADER + IP_HEADER + length;
+        const uint8_t *mac = net_arp_lookup(dev, hop);
+        if (mac != NULL) {
+            memcpy(tx_frame, mac, ETH_ALEN);
+            err = netdev_transmit(dev, tx_frame, frame_length);
+            if (err == -EAGAIN)
+                err = 0;                /* a full ring: lost, retried above us */
+        } else {
+            err = arp_wait_queue(dev, hop, tx_frame, frame_length);
+            if (err == -ENOBUFS)
+                err = 0;                /* dropped while ARP is pending */
+        }
+    }
+    spin_unlock_irqrestore(&net_lock, flags);
+    if (err == 0)
+        COUNT(sent);
+    else
+        COUNT(send_failed);
+    return err;
+}
+
+/* ------------------------------------------------------------ ICMP errors -- */
+
+static uint64_t icmp_window_start;
+static uint32_t icmp_window_count;
+
+void icmp_send_unreachable(const uint8_t *ip, size_t length, uint8_t code)
+{
+    size_t header = (size_t)(ip[0] & 0xF) * 4;
+    uint32_t source = be32(ip + 12), destination = be32(ip + 16);
+    /* Never about broadcasts, multicasts, later fragments or ICMP errors
+     * (RFC 1122 3.2.2): that way lie storms. */
+    if (source == 0 || source == IPV4_BROADCAST || (source >> 28) >= 0xE ||
+        destination == IPV4_BROADCAST || (destination >> 28) >= 0xE ||
+        (be16(ip + 6) & 0x1FFF) != 0)
+        return;
+    /* At most ICMP_ERRORS_PER_S a second onto the network; our own
+     * programs talking over loopback always hear why. */
+    uint64_t now = timer_uptime_ms();
+    if (now - __atomic_load_n(&icmp_window_start, __ATOMIC_RELAXED) >= 1000) {
+        __atomic_store_n(&icmp_window_start, now, __ATOMIC_RELAXED);
+        __atomic_store_n(&icmp_window_count, 0, __ATOMIC_RELAXED);
+    }
+    if (!ip_is_local(source) &&
+        __atomic_add_fetch(&icmp_window_count, 1, __ATOMIC_RELAXED) > ICMP_ERRORS_PER_S)
+        return;
+    uint8_t message[8 + 60 + 8];
+    size_t quoted = header + 8 < length ? header + 8 : length;
+    memset(message, 0, 8);
+    message[0] = 3;                             /* destination unreachable */
+    message[1] = code;
+    memcpy(message + 8, ip, quoted);
+    put_be16(message + 2, net_checksum(message, 8 + quoted));
+    ip_send(destination, source, IP_PROTO_ICMP, message, 8 + quoted);
+}
+
+/* An ICMP error about a packet we sent: tell the transport that sent it. */
+static void icmp_error_input(const uint8_t *icmp, size_t length)
+{
+    if (length < 8 + IP_HEADER + 8 || icmp[0] != 3)
+        return;
+    const uint8_t *quoted = icmp + 8;
+    size_t header = (size_t)(quoted[0] & 0xF) * 4;
+    if ((quoted[0] >> 4) != 4 || header < IP_HEADER || 8 + header + 8 > length)
+        return;
+    uint32_t local = be32(quoted + 12), remote = be32(quoted + 16);
+    const uint8_t *ports = quoted + header;
+    int error;
+    uint32_t mtu = 0;
+    switch (icmp[1]) {
+    case 0:  error = -ENETUNREACH; break;
+    case 2:
+    case 3:  error = -ECONNREFUSED; break;      /* protocol / port unreachable */
+    case 4:  error = -EMSGSIZE; mtu = be16(icmp + 6); break;   /* fragmentation needed */
+    default: error = -EHOSTUNREACH; break;
+    }
+    if (quoted[9] == IP_PROTO_UDP)
+        udp_icmp_error(local, remote, be16(ports), be16(ports + 2), error);
+    else if (quoted[9] == IP_PROTO_TCP)
+        tcp_icmp_error(local, remote, be16(ports), be16(ports + 2), be32(ports + 4), error, mtu);
+}
+
+/* ------------------------------------------------------------ receiving -- */
+
+/* Header checks every packet must pass. The header length and total
+ * length in *header and *total. */
+static bool header_ok(const uint8_t *ip, size_t length, size_t *header, size_t *total)
+{
+    if (length < IP_HEADER || (ip[0] >> 4) != 4)
+        return false;
+    *header = (size_t)(ip[0] & 0xF) * 4;
+    *total = be16(ip + 2);
+    return *header >= IP_HEADER && *total >= *header && *total <= length &&
+           net_checksum(ip, *header) == 0;
+}
+
+/* A whole datagram, checked: to its protocol. `dev` and `eth` are NULL
+ * for loopback and test packets. */
+static void dispatch(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, size_t total,
+                     size_t header)
+{
+    uint32_t source = be32(ip + 12), destination = be32(ip + 16);
+    const uint8_t *payload = ip + header;
+    size_t length = total - header;
+    COUNT(delivered);
+    switch (ip[9]) {
+    case IP_PROTO_TCP:
+        tcp_input(source, destination, payload, length);
+        break;
+    case IP_PROTO_UDP:
+        if (length >= UDP_HEADER && be16(payload) == 67 && be16(payload + 2) == 68) {
+            if (dev != NULL)
+                net_ipv4_local(dev, eth, ip, total);    /* DHCP */
+            break;
+        }
+        udp_input(source, destination, ip, total, payload, length);
+        break;
+    case IP_PROTO_ICMP:
+        if (length >= 8 && (payload[0] == 3 || payload[0] == 11)) {
+            if (net_checksum(payload, length) == 0)
+                icmp_error_input(payload, length);
+        } else if (dev != NULL) {
+            net_ipv4_local(dev, eth, ip, total);        /* echo: ping */
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* Header checked; put fragments together, then dispatch. */
+static void deliver(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, size_t total,
+                    size_t header)
+{
+    if ((be16(ip + 6) & 0x3FFF) == 0) {
+        dispatch(dev, eth, ip, total, header);
+        return;
+    }
+    COUNT(fragments);
+    size_t whole_length;
+    uint8_t *whole = ip_reassemble(ip, total, timer_uptime_ms(), &whole_length);
+    if (whole == NULL)
+        return;
+    COUNT(reassembled);
+    dispatch(dev, eth, whole, whole_length, IP_HEADER);
+    kfree(whole);
+}
+
+void ip_receive(struct netdev *dev, const uint8_t *eth, size_t length)
+{
+    const uint8_t *ip = eth + ETH_HEADER;
+    size_t header, total;
+    COUNT(received);
+    if (!header_ok(ip, length - ETH_HEADER, &header, &total)) {
+        COUNT(bad_header);
+        return;
+    }
+    uint32_t source = be32(ip + 12), destination = be32(ip + 16);
+    uint32_t me = dev->ip.address, netmask = dev->ip.netmask;
+    bool to_us = me != 0 && destination == me;
+    bool broadcast = destination == IPV4_BROADCAST ||
+                     (me != 0 && netmask != 0 && destination == (me | ~netmask));
+    /* Martians: from loopback, multicast or broadcast, or "from" us. */
+    bool bad_source = (source >> 24) == 127 || (source >> 28) >= 0xE ||
+                      source == IPV4_BROADCAST || (me != 0 && source == me);
+    /* Before it has an address, an adapter takes DHCP answers sent to the
+     * address being offered (net.c checks the rest). */
+    bool dhcp = me == 0 && ip[9] == IP_PROTO_UDP && total >= header + UDP_HEADER &&
+                be16(ip + header) == 67 && be16(ip + header + 2) == 68;
+    if (bad_source || !(to_us || broadcast || dhcp)) {
+        COUNT(not_ours);
+        __atomic_fetch_add(&dev->rx_dropped, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    if (broadcast && ip[9] == IP_PROTO_TCP)
+        return;                                 /* TCP is one to one */
+    deliver(dev, eth, ip, total, header);
+}
+
+void ip_input_packet(const uint8_t *ip, size_t length)
+{
+    size_t header, total;
+    COUNT(received);
+    if (!header_ok(ip, length, &header, &total)) {
+        COUNT(bad_header);
+        return;
+    }
+    deliver(NULL, NULL, ip, total, header);
+}
+
+void ip_get_stats(struct ip_stats *out)
+{
+    *out = stats;
+}
+
+/* ---------------------------------------------------------- reassembly -- */
+
+#define BLOCKS  (65536 / 8)                     /* 8-byte blocks in 64 KiB */
+
+struct reassembly {
+    bool     used;
+    uint32_t source, destination;
+    uint16_t id;
+    uint8_t  protocol;
+    uint64_t started_ms;
+    uint8_t  header[60];                        /* from the first piece    */
+    size_t   header_length;                     /* 0: first piece not here */
+    uint32_t total;                             /* data bytes; 0: unknown  */
+    uint8_t *data;                              /* 64 KiB                  */
+    uint8_t  bitmap[BLOCKS / 8];
+};
+static struct reassembly slots[IP_REASSEMBLY_SLOTS];
+static struct spinlock reassembly_lock = SPINLOCK_INIT("ip reassembly");
+
+static void slot_free(struct reassembly *r)
+{
+    kfree(r->data);
+    memset(r, 0, sizeof *r);
+}
+
+static bool block_set(const struct reassembly *r, size_t b)
+{
+    return r->bitmap[b / 8] & (1u << (b % 8));
+}
+
+/* The slot for this datagram: an existing one, a free one, or the oldest
+ * (which is thrown away: a flood of pieces can't lock others out). */
+static struct reassembly *slot_for(const uint8_t *ip, uint64_t now_ms)
+{
+    uint32_t source = be32(ip + 12), destination = be32(ip + 16);
+    uint16_t id = be16(ip + 4);
+    struct reassembly *free_slot = NULL, *oldest = &slots[0];
+    for (size_t i = 0; i < IP_REASSEMBLY_SLOTS; i++) {
+        struct reassembly *r = &slots[i];
+        if (!r->used) {
+            if (free_slot == NULL)
+                free_slot = r;
+            continue;
+        }
+        if (r->source == source && r->destination == destination && r->id == id &&
+            r->protocol == ip[9])
+            return r;
+        if (oldest->used && r->started_ms < oldest->started_ms)
+            oldest = r;
+    }
+    struct reassembly *r = free_slot;
+    if (r == NULL) {
+        COUNT(reassembly_failed);
+        slot_free(oldest);
+        r = oldest;
+    }
+    r->data = kmalloc(65536);
+    if (r->data == NULL)
+        return NULL;
+    r->used = true;
+    r->source = source;
+    r->destination = destination;
+    r->id = id;
+    r->protocol = ip[9];
+    r->started_ms = now_ms;
+    return r;
+}
+
+static bool complete(const struct reassembly *r)
+{
+    if (r->total == 0 || r->header_length == 0)
+        return false;
+    for (size_t b = 0; b < (r->total + 7) / 8; b++)
+        if (!block_set(r, b))
+            return false;
+    return true;
+}
+
+/* The whole datagram as one packet: the first piece's header with the
+ * fragment fields cleared, then the data. */
+static uint8_t *assemble(struct reassembly *r, size_t *out_length)
+{
+    size_t length = IP_HEADER + r->total;
+    uint8_t *whole = length <= IP_DATAGRAM_MAX ? kmalloc(length) : NULL;
+    if (whole != NULL) {
+        memcpy(whole, r->header, IP_HEADER);    /* options are dropped */
+        whole[0] = 0x45;
+        put_be16(whole + 2, (uint16_t)length);
+        put_be16(whole + 6, 0);
+        put_be16(whole + 10, 0);
+        put_be16(whole + 10, net_checksum(whole, IP_HEADER));
+        memcpy(whole + IP_HEADER, r->data, r->total);
+        *out_length = length;
+    }
+    slot_free(r);
+    return whole;
+}
+
+uint8_t *ip_reassemble(const uint8_t *ip, size_t length, uint64_t now_ms, size_t *out_length)
+{
+    size_t header = (size_t)(ip[0] & 0xF) * 4;
+    size_t total = be16(ip + 2);
+    if (header < IP_HEADER || total < header || total > length)
+        return NULL;
+    uint16_t fields = be16(ip + 6);
+    bool more = fields & 0x2000;
+    size_t offset = (size_t)(fields & 0x1FFF) * 8;
+    size_t piece = total - header;
+    /* Every piece but the last carries whole blocks; nothing may reach
+     * past what an IPv4 datagram can hold. */
+    if ((more && (piece == 0 || piece % 8 != 0)) || offset + piece > IP_DATAGRAM_MAX - IP_HEADER)
+        return NULL;
+
+    uint8_t *whole = NULL;
+    uint64_t flags = spin_lock_irqsave(&reassembly_lock);
+    struct reassembly *r = slot_for(ip, now_ms);
+    if (r == NULL)
+        goto out;
+    size_t end = offset + piece;
+    if (!more) {
+        if (r->total != 0 && r->total != end)
+            goto fail;                          /* two different ends */
+        r->total = (uint32_t)end;
+        for (size_t b = (end + 7) / 8; b < BLOCKS; b++)
+            if (block_set(r, b))
+                goto fail;                      /* data beyond the end */
+    } else if (r->total != 0 && end > r->total) {
+        goto fail;
+    }
+    size_t first = offset / 8, last = (end + 7) / 8;
+    size_t seen = 0;
+    for (size_t b = first; b < last; b++)
+        seen += block_set(r, b);
+    if (seen == last - first && piece > 0) {
+        /* A repeat: harmless if it says the same, an attack if not. */
+        if (memcmp(r->data + offset, ip + header, piece) != 0)
+            goto fail;
+    } else if (seen != 0) {
+        goto fail;                              /* overlaps: RFC 5722 */
+    } else {
+        memcpy(r->data + offset, ip + header, piece);
+        for (size_t b = first; b < last; b++)
+            r->bitmap[b / 8] |= (uint8_t)(1u << (b % 8));
+    }
+    if (offset == 0) {
+        memcpy(r->header, ip, header);
+        r->header_length = header;
+    }
+    if (complete(r))
+        whole = assemble(r, out_length);
+    goto out;
+fail:
+    COUNT(reassembly_failed);
+    slot_free(r);
+out:
+    spin_unlock_irqrestore(&reassembly_lock, flags);
+    return whole;
+}
+
+void ip_reassembly_expire(uint64_t now_ms)
+{
+    uint64_t flags = spin_lock_irqsave(&reassembly_lock);
+    for (size_t i = 0; i < IP_REASSEMBLY_SLOTS; i++) {
+        if (slots[i].used && now_ms - slots[i].started_ms >= IP_REASSEMBLY_TIMEOUT) {
+            COUNT(reassembly_failed);
+            slot_free(&slots[i]);
+        }
+    }
+    spin_unlock_irqrestore(&reassembly_lock, flags);
+}
+
+size_t ip_reassembly_pending(void)
+{
+    size_t n = 0;
+    uint64_t flags = spin_lock_irqsave(&reassembly_lock);
+    for (size_t i = 0; i < IP_REASSEMBLY_SLOTS; i++)
+        n += slots[i].used;
+    spin_unlock_irqrestore(&reassembly_lock, flags);
+    return n;
+}
+
+void ip_reassembly_flush(void)
+{
+    uint64_t flags = spin_lock_irqsave(&reassembly_lock);
+    for (size_t i = 0; i < IP_REASSEMBLY_SLOTS; i++)
+        if (slots[i].used)
+            slot_free(&slots[i]);
+    spin_unlock_irqrestore(&reassembly_lock, flags);
+}

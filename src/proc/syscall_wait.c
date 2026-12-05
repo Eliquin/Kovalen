@@ -76,7 +76,7 @@ WAIT_SYSCALL(sys_handle_wait)
         return -EFAULT;
     }
     for (size_t i = 0; i < count; i++) {
-        if (items[i].reserved != 0 || (items[i].wanted & ~HANDLE_READABLE) != 0) {
+        if (items[i].reserved != 0 || (items[i].wanted & ~(HANDLE_READABLE | HANDLE_WRITABLE)) != 0) {
             if (items != few)
                 kfree(items);
             return -EINVAL;

@@ -24,6 +24,7 @@
 #include "net/net.h"
 #include "net/wifi/wifi.h"
 #include "net/wifi/wifi_log.h"
+#include "net/inet.h"                 /* ip_init: the layers above */
 #include "drivers/net/netdev.h"
 #include "proc/accounts.h"
 #include "proc/cred.h"
@@ -45,7 +46,8 @@
 #define PING_ID_BASE        0x4C00              /* "L": ours                 */
 #define IP_TTL              64
 
-static struct spinlock net_lock = SPINLOCK_INIT("net");
+/* Not static: ip.c takes it to reach the ARP cache (net.h). */
+struct spinlock net_lock = SPINLOCK_INIT("net");
 static struct wait_queue net_events = WAIT_QUEUE_INIT(net_events, "net events");
 
 /* Frames are built here (net lock held) and copied out by the driver. */
@@ -231,6 +233,7 @@ static void arp_learn(struct netdev *dev, uint32_t address, const uint8_t *mac, 
     memcpy(e->mac, mac, ETH_ALEN);
     e->updated_ms = timer_uptime_ms();
     wait_queue_wake_all(&net_events);
+    ip_arp_learned(dev, address, mac);          /* packets waiting for it go */
 }
 
 static void arp_input(struct netdev *dev, const uint8_t *arp, size_t length)
@@ -320,10 +323,16 @@ static void ipv4_input(struct netdev *dev, const uint8_t *eth, const uint8_t *ip
     }
 }
 
-/* Every received frame (the "net" thread). */
+/* Every received frame (the "net" thread). IPv4 goes to ip.c first,
+ * without the lock (inet.h explains the lock order); it hands ICMP echo
+ * and DHCP back through net_ipv4_local(). */
 static void net_receive(struct netdev *dev, const uint8_t *eth, size_t length)
 {
     uint16_t type = be16(eth + 12);
+    if (type == ETHERTYPE_IPV4) {
+        ip_receive(dev, eth, length);
+        return;
+    }
     uint64_t flags = spin_lock_irqsave(&net_lock);
     if (type == ETHERTYPE_ARP)
         arp_input(dev, eth + ETH_HEADER, length - ETH_HEADER);
@@ -334,17 +343,26 @@ static void net_receive(struct netdev *dev, const uint8_t *eth, size_t length)
     spin_unlock_irqrestore(&net_lock, flags);
 }
 
-/* About every 100 ms (the "net" thread): DHCP's timers. */
+void net_ipv4_local(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, size_t length)
+{
+    uint64_t flags = spin_lock_irqsave(&net_lock);
+    ipv4_input(dev, eth, ip, length);
+    spin_unlock_irqrestore(&net_lock, flags);
+}
+
+/* About every 100 ms (the "net" thread): DHCP's timers, ARP waits. */
 static void net_tick(uint64_t now_ms)
 {
     uint64_t flags = spin_lock_irqsave(&net_lock);
     for (size_t i = 0; i < netdev_count(); i++)
         dhcp_tick(netdev_at(i), now_ms);
+    ip_tick(now_ms);
     spin_unlock_irqrestore(&net_lock, flags);
 }
 
 void net_init(void)
 {
+    ip_init();                                  /* UDP, TCP, loopback (ip.c) */
     netdev_set_receiver(net_receive, net_tick);
 }
 
@@ -496,6 +514,24 @@ out:
         p->used = false;
     spin_unlock_irqrestore(&net_lock, flags);
     return err;
+}
+
+/* For ip.c, net lock held: the way out for UDP and TCP. */
+int net_route(uint32_t destination, struct netdev **dev, uint32_t *next_hop)
+{
+    return route(destination, dev, next_hop);
+}
+
+const uint8_t *net_arp_lookup(struct netdev *dev, uint32_t address)
+{
+    struct arp_entry *e = arp_find(dev, address);
+    return e != NULL ? e->mac : NULL;
+}
+
+void net_arp_request(struct netdev *dev, uint32_t address)
+{
+    static const uint8_t unknown[ETH_ALEN];
+    send_arp(dev, 1, unknown, address, broadcast_mac);
 }
 
 /* -------------------------------------------------------------- status -- */
@@ -707,6 +743,13 @@ int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
                 return -EFAULT;
         }
         return (int64_t)n;
+    }
+    case NET_DNS: {
+        struct net_dns_info dns;
+        uint64_t flags = spin_lock_irqsave(&net_lock);
+        dhcp_get_dns(&dns);
+        spin_unlock_irqrestore(&net_lock, flags);
+        return copy_to_user((void *)a1, &dns, sizeof dns) < 0 ? -EFAULT : 0;
     }
     case NET_PING: {
         if (a1 > 0xFFFFFFFFu)

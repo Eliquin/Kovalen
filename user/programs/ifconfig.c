@@ -78,6 +78,20 @@ static void print_adapter(const struct net_adapter_info *a)
            (unsigned long)a->link_changes);
 }
 
+/* The DNS servers and domain name DHCP gave (what names are asked of). */
+static void print_dns(void)
+{
+    struct net_dns_info dns;
+    if (net_dns(&dns) < 0 || dns.count == 0)
+        return;
+    printf("\nDNS   ");
+    for (uint32_t i = 0; i < dns.count && i < NET_DNS_SERVERS_MAX; i++)
+        print_ipv4(" ", dns.servers[i]);
+    if (dns.domain[0])
+        printf("   domain %s", dns.domain);
+    printf("\n");
+}
+
 int main(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -97,6 +111,7 @@ int main(int argc, char **argv)
         printf("\n");
         print_adapter(&adapters[i]);
     }
+    print_dns();
     if (status.unsupported > 0) {
         printf("\n%u network adapter(s) without a driver: %s%s\n", status.unsupported,
                status.unsupported_name, status.unsupported > 1 ? ", ..." : "");
