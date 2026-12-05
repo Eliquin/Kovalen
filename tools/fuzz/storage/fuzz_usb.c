@@ -30,6 +30,7 @@
 #include "sched/thread.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
+#include "mm/dma.h"
 #include "input/input.h"
 
 const struct pci_device *pci_find_class(uint8_t c, uint8_t s, uint8_t p, size_t n)
@@ -43,6 +44,16 @@ void *vmm_map_physical(phys_addr_t p, size_t size, unsigned flags)
     (void)p; (void)size; (void)flags;
     return NULL;
 }
+void vmm_unmap_physical(void *virt, size_t size) { (void)virt; (void)size; }
+/* (xhci_start_fake, for the kernel tests, sets up a controller: never here) */
+void *dma_alloc_coherent(const struct pci_device *dev, size_t bytes, unsigned flags,
+                         dma_addr_t *device_address)
+{
+    (void)dev; (void)bytes; (void)flags;
+    *device_address = 0;
+    return NULL;
+}
+void dma_free_coherent(void *virt, size_t bytes) { (void)virt; (void)bytes; }
 phys_addr_t pmm_alloc_page_zeroed(void) { return 0; }
 void pmm_free_page(phys_addr_t p) { (void)p; }
 static uint64_t ticks;
