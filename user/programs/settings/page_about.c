@@ -38,7 +38,7 @@ enum {
     ROW_DISKS, ROW_NETWORK, ROW_SOUND, ROW_UPTIME, ROW_PROGRAMS, ROW_LOG, ROW_COUNT
 };
 static const char *const labels[ROW_COUNT] = {
-    "LearnOS", "Built", "Machine", "Processor", "Processor cores", "Memory", "Screen",
+    "Kernel", "Built", "Machine", "Processor", "Processor cores", "Memory", "Screen",
     "Disks", "Network adapter", "Sound device", "Running for", "Programs", "Kernel log",
 };
 #define VALUE_MAX 96
