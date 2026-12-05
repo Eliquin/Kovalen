@@ -443,6 +443,23 @@ static void test_shell_text(void)
     n = transcript_clean(text, strlen(text), &pending);
     CHECK_EQ(n, 3);
     CHECK_EQ(pending, 1);
+    /* The folder and tab title the shell sends before each prompt (OSC 7
+     * and OSC 0, ended by BEL or ESC \\) are not text. Before this, they
+     * hid the prompt and every hidden-shell job timed out. */
+    strlcpy(text, "close.\n\n\x1b]7;file://learnos/\x07\x1b]0;/\x07root@learnos# ", sizeof text);
+    n = transcript_clean(text, strlen(text), &pending);
+    text[n] = '\0';
+    CHECK_STR(text, "close.\n\nroot@learnos# ");
+    CHECK_EQ(pending, 0);
+    CHECK_EQ(prompt_at_end(text, n), PROMPT_SHELL);
+    strlcpy(text, "a\x1b]0;title\x1b\\b", sizeof text);
+    n = transcript_clean(text, strlen(text), &pending);
+    text[n] = '\0';
+    CHECK_STR(text, "ab");
+    strlcpy(text, "a\x1b]7;file://lea", sizeof text);   /* cut off by a read */
+    n = transcript_clean(text, strlen(text), &pending);
+    CHECK_EQ(n, 1 + 15);
+    CHECK_EQ(pending, 15);
     /* Backspaces of the line editor take the character back. */
     strlcpy(text, "keymapx\b \b\n", sizeof text);
     n = transcript_clean(text, strlen(text), &pending);
@@ -568,6 +585,43 @@ static void test_anchors(void)
     gfx_surface_free(&surface);
 }
 
+/* The real shell, end to end: what a hidden-shell job sees before it
+ * types its command must read as a prompt. (The shell once started
+ * sending escape codes before its prompt, and Settings' About,
+ * Users, passwords and keyboard layout all timed out while the
+ * fixed-string checks above still passed.) Needs a terminal: when
+ * there is none to open (no shell in this boot) the check is skipped. */
+static void test_real_shell_prompt(void)
+{
+    int handle = terminal_open("/");
+    if (handle < 0) {
+        printf("settings selftest: no terminal (%s), real-prompt check skipped\n",
+               error_name(handle));
+        return;
+    }
+    static char text[4096];
+    size_t length = 0, pending = 0;
+    enum prompt p = PROMPT_NONE;
+    uint64_t deadline = uptime_ms() + 10000;
+    while (p == PROMPT_NONE && uptime_ms() < deadline) {
+        long n = terminal_read(handle, text + length, sizeof text - 1 - length);
+        if (n < 0)
+            break;
+        if (n == 0) {
+            sleep_ms(10);
+            continue;
+        }
+        size_t before = length - pending;
+        size_t cleaned = transcript_clean(text + before, length + (size_t)n - before, &pending);
+        length = before + cleaned;
+        p = prompt_at_end(text, length - pending);
+        if (length + 64 >= sizeof text)
+            break;
+    }
+    handle_close(handle);
+    CHECK_EQ(p, PROMPT_SHELL);
+}
+
 int selftest_run(void)
 {
     test_search();
@@ -581,6 +635,7 @@ int selftest_run(void)
     test_scales();
     test_desktop_prefs();
     test_shell_text();
+    test_real_shell_prompt();
     test_info();
     test_anchors();
     printf("settings selftest: %d of %d checks passed\n", checks - failures, checks);

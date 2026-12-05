@@ -474,6 +474,8 @@ void wallpaper_geometry(int32_t image_w, int32_t image_h, int32_t screen_w, int3
 
 /* -------------------------------------------------------------- shell -- */
 
+#define OSC_MAX 512
+
 size_t transcript_clean(char *text, size_t length, size_t *pending)
 {
     size_t out = 0, i = 0;
@@ -485,6 +487,27 @@ size_t transcript_clean(char *text, size_t length, size_t *pending)
              * sequence (colours, cursor moves). ESC + one other byte:
              * a short one. */
             size_t j = i + 1;
+            if (j < length && text[j] == ']') {
+                /* ESC ] ... BEL (or ESC \\): an "OSC" string. The shell
+                 * sends two before each prompt - the folder (OSC 7) and
+                 * the tab title (OSC 0) - which are not text. One cut
+                 * off by a read is finished next time; one with no end
+                 * in sight (longer than OSC_MAX) is dropped as it is. */
+                j++;
+                while (j < length && text[j] != '\x07' &&
+                       !(text[j] == 0x1B && j + 1 < length && text[j + 1] == '\\'))
+                    j++;
+                if (j >= length || (text[j] == 0x1B && j + 1 >= length)) {
+                    if (length - i <= OSC_MAX) {
+                        memmove(text + out, text + i, length - i);
+                        *pending = length - i;
+                        return out + *pending;
+                    }
+                    return out;             /* runaway: drop it */
+                }
+                i = j + (text[j] == 0x1B ? 2 : 1);
+                continue;
+            }
             if (j < length && text[j] == '[') {
                 j++;
                 while (j < length && !((unsigned char)text[j] >= 0x40 &&
