@@ -166,14 +166,14 @@ never reused, even if its call is removed.
 | 68 | free (was reserved for Photos: not needed, it uses shared memory and files) | - |
 | 69 | was reserved for Wi-Fi, not needed (Wi-Fi is ops 32-40 of `SYS_NET`): released, never used | free |
 | 70 | `SYS_SOCKET` (TCP, UDP; sockets are handles) | in use |
-| 71 | reserved: `SYS_THREAD` - threads inside a program (v0.2, K1) | in progress |
-| 72 | reserved: `SYS_FUTEX` - waiting on a word in memory (v0.2, K1) | in progress |
+| 71 | `SYS_THREAD` - threads inside a program: create, exit, join, detach, self, TLS (abi/thread.h) | in use |
+| 72 | `SYS_FUTEX` - waiting on a word in memory, with timeout (abi/thread.h) | in use |
 | 73 | reserved: `SYS_SECURITY` - execution policy and the security service (v0.2, S3/S4/S10) | in progress |
-| 74 | reserved: `SYS_SCHED` - priorities, suspend and resume (v0.2, K4) | in progress |
+| 74 | `SYS_SCHED` - priorities, suspend and resume (abi/thread.h) | in use |
 | 75+ | free - reserve here first | |
 
 v0.2 also reserves: `SYS_NET` operations 48-63 for the firewall (S6);
-kernel object type 8 for threads (K1), 9 for the security service (S4).
+kernel object type 8 for threads (K1, in use: `KOBJECT_THREAD`), 9 for the security service (S4).
 
 Every new system call comes with, in the same change: permission checks,
 a `syscalltest` case for each bad argument, a `fuzz` entry (shaped so it
@@ -238,7 +238,9 @@ v0.2 is done.*
 5. **Kernel core debt**: threads inside a program (K1), scheduler
    priorities (K4), cleanup of all kernel memory a process used (K6),
    raising the child limit (K7), a fast `memcpy`/`memset` in the user
-   library (K10), the flaky fuzz check (K11).
+   library (K10), the flaky fuzz check (K11). *Done: all six closed;
+   the audit of `src/proc`, `sched`, `sync`, `mm` and `arch` added
+   K40-K45.*
 6. **Exit check**: the debt register's "must fix in v0.2" items are
    closed; `make test` passes twice in a row with no flaky checks; the
    threat model has an answer for every item; it boots and works on the
@@ -284,21 +286,27 @@ confirming.
 
 | Id | Debt | Found by | Plan |
 |---|---|---|---|
-| K1 | No threads inside a user program: apps decode music and images in their event loop | Music, Photos, Disks | v0.2 |
+| K1 | ~~No threads inside a user program~~ **Done in v0.2:** `SYS_THREAD`, `SYS_FUTEX`; per-thread FS base (TLS) and FPU state; an exit group ends every thread on exit, kill or crash (the crash report names the thread); thread handles for join and `SYS_HANDLE_WAIT`; limits 256 per program, 2048 in all; the user library has threads, TLS, mutex, condition variable and once, and a locked malloc. Apps still have to be changed to use them | Music, Photos, Disks | done (v0.2) |
 | K2 | No pipes (`a \| b` in the shell) | design | v0.3 |
 | K3 | No way to ask a program to stop politely (signals or a message) | Task Manager | v0.3 |
-| K4 | Scheduler: no priorities, no suspend; one run queue and one lock for all CPUs | Task Manager, ROADMAP limits | priorities v0.2; finer locking later |
+| K4 | Scheduler: ~~no priorities, no suspend~~ (**done in v0.2:** four levels with stride scheduling 1:4:16:32 so none starves, `SYS_SCHED`, Task Manager column and menu); still one run queue set and one lock for all CPUs | Task Manager, ROADMAP limits | finer locking later |
 | K5 | No demand paging, copy-on-write or page cache | README "never got" | later stage |
-| K6 | The kernel half never frees page tables (*reported*) | Terminal | v0.2 |
-| K7 | A program can start only about 64 children (*reported*) | Task Manager | v0.2 |
+| K6 | ~~The kernel half never frees page tables~~ Confirmed, **fixed in v0.2:** empty level-1 tables of the kernel area are freed (the upper levels stay: every address space shares them); a KTEST ends many processes and threads and checks every page and heap object comes back | Terminal | done (v0.2) |
+| K7 | ~~A program can start only about 64 children~~ Confirmed (`PROCESS_MAX_CHILDREN` 64), **raised in v0.2** to all but 16 of the 256 processes the system allows (the total is bounded by `PROCESS_LIST_MAX`, so a task manager always gets the whole list) | Task Manager | done (v0.2) |
 | K8 | Sound from several programs is not mixed | Sound, Music | v0.3 |
 | K9 | The window protocol has no window list or "activate window" | Task Manager | v0.3 |
-| K10 | The user library's `memcpy` is a bare `rep movsb`, slow under emulation (*reported*) | Terminal | v0.2 |
-| K11 | The fuzz test's free-page check fails now and then, sensitive to memory layout | Terminal, several runs | v0.2 |
+| K10 | ~~`memcpy` is a bare `rep movsb`~~ Confirmed (kernel too), **fixed in v0.2:** 16-byte SSE moves in programs, `rep movsq` in the kernel, overlapping word moves for short sizes; a host test checks both against byte loops | Terminal | done (v0.2) |
+| K11 | ~~The fuzz test's free-page check fails now and then~~ Root cause, **fixed in v0.2:** clean-up after a run is asynchronous (a fixed sleep raced it), the heap caches one empty slab per size, and kernel page tables were never freed (K6). `mm/leakcheck` waits for the threads to be gone, trims the caches and compares exactly | Terminal, several runs | done (v0.2) |
 | K12 | The shell and the session manager live inside the kernel | design | decide in the v0.2 audit: move the shell to user space |
 | K13 | Programs are boot modules: nothing can be installed or removed; the app list is fixed in `apps.c` | design | v0.3 |
 | K14 | No per-program disk and network accounting | Task Manager | after K1 |
 | K15 | Every app had its own controls; `user/look` is only a start of a toolkit | ROADMAP priority 5 | v0.3 |
+| K40 | Audit (v0.2): handle numbers from system calls were cut to 32 bits, so `0x100000003` named handle 3. Fixed in `src/proc` (`handle_from_user`); `src/net/socket.c` still casts with `(int)` | core audit | net owner: use `handle_from_user` |
+| K41 | Audit (v0.2): with threads, `SYS_CHDIR` in one thread could tear the working directory another thread was reading. Fixed: `cwd_lock`, `process_get_cwd`/`process_set_cwd`, tested by threadtest | core audit | done (v0.2) |
+| K42 | Futexes are private to a program: the same shared memory in two programs gives two futexes, so no cross-process locks in shared memory | K1 design | when a program needs it |
+| K43 | `printf` and the console buffer are not locked: lines from several threads of one program can mix | K1 | when an app needs it |
+| K44 | A thread created by `SYS_THREAD` starts with no frame pointer chain, so a crash in it lists only the faulting function, not its callers | K1 | small; with the crash report work |
+| K45 | Suspend stops a program's threads only when they would next run program code: one blocked in a long kernel wait (a disk read) finishes that first | K4 design | acceptable; documented in abi/thread.h |
 
 ---
 

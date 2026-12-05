@@ -378,9 +378,18 @@ monolithic - see the kernel-types discussion in the project history.)
       brand and measured speed), memory composition, each disk's I/O and
       volumes, the network adapter and sound; update speed and its own
       cost on a Settings page (system call `SYS_STATS`, `DISK_IO`)
+- [x] Task Manager: a Priority column, Set priority (idle, low, normal,
+      high - only root raises above normal) and Suspend / Resume in the
+      right-click menu; the Threads column counts real threads (v0.2)
 - [ ] Task Manager: Switch to / a polite End task (the window manager has
-      no window list), priority and suspend (the scheduler has neither),
-      disk and network use per process (the kernel doesn't count them)
+      no window list), disk and network use per process (the kernel
+      doesn't count them)
+- [x] **Threads inside programs** (v0.2): `SYS_THREAD`, `SYS_FUTEX`,
+      thread-local storage, and in the user library threads, mutexes,
+      condition variables and once; ending a program ends all its threads
+- [x] **Scheduler priorities** (v0.2): four levels sharing the processor
+      1:4:16:32 by stride scheduling (none starves), suspend and resume
+      (`SYS_SCHED`)
 - [x] **A system clipboard shared by all programs**, kept by the kernel
       (survives the copying program and desktop restarts): text and file
       formats in one atomic clip (and pictures, as BMP data), Cut flag, sequence numbers and

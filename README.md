@@ -562,6 +562,11 @@ Read the files in the order the computer runs them:
 | 136 | `src/drivers/net/iwl/iwl.h`, `iwl_trans.c` | **Talking to a Wi-Fi card:** waking it, DMA memory the card may only reach where the driver allows, the context info that starts the firmware, command/TX/RX rings, a time limit on every wait |
 | 137 | `src/drivers/net/iwl/iwl_mvm.c`, `iwl_pcie.c` | **The firmware's commands:** NVM, regulatory domain, MAC/link/station contexts, a scan request, sending and receiving frames; failing cleanly at any step |
 | 138 | `user/programs/wifi.c`, `user/programs/desktop/netstatus.c` | **Wi-Fi for people:** a password read without echo, a flyout laid out by one function that also hit-tests, wiping a password as soon as it is handed over |
+| 139 | `src/abi/thread.h`, `src/proc/process.c` (threads, the exit group), `src/proc/syscall_thread.c` | **Threads in a program:** one address space, many stacks; why ending a program needs every thread to leave first; checking every address before it goes into rip, rsp or FS base |
+| 140 | `src/sync/futex.c`, `user/lib/thread.c` | **Futexes and the locks on them:** why the value check and going to sleep must be one step; a mutex that costs no system call when free; thread-local storage (variant II, the TCB at FS:0) |
+| 141 | `src/sched/sched.c` (run queues), `src/proc/thread_test.c` | **Priorities without starvation:** stride scheduling across four levels; measuring the shares in a test |
+| 142 | `src/mm/leakcheck.c`, `src/mm/vmm.c` (`unlink_empty_tables`) | **Proving nothing leaks:** waiting for asynchronous clean-up, caches that look like leaks, freeing kernel page tables safely |
+| 143 | `src/lib/string.c`, `tests/host/string_test.c` | **A fast memcpy:** why `rep movsb` is slow under emulation, overlapping moves for short sizes, memmove in both directions, testing against a reference on the build machine |
 
 ## Run it in VMware Workstation (Windows)
 
