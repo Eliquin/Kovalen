@@ -15,7 +15,7 @@ Update this file whenever a feature lands. The details live in
 [PLAN.md](PLAN.md) (order, debt K-numbers) and [ROADMAP.md](ROADMAP.md)
 (what was built in each stage).
 
-<sub>Last updated: Helium-196 (v0.3 Foundation, waves 1 and 2 merged; the watchdog and verified boot are next).</sub>
+<sub>Last updated: v0.3 Foundation, waves 1 and 2 and the kernel watchdog merged; verified boot (wave 3) is next.</sub>
 
 ---
 
@@ -390,7 +390,7 @@ Eventually:
 | Network manager | Configures connections | 🟡 In the kernel (DHCP) plus `wifi`; no separate service |
 | Time service | System time | 🟡 RTC and a precise clock; no network time (NTP) |
 | Logging service | Collects system logs | 🟡 Kernel log, serial log, security events; no log kept on disk across boots |
-| Watchdog service | Monitors health | 🟡 Kernel watchdog in progress (v0.3 item 7); no user-space supervisor |
+| Watchdog service | Monitors health | 🟡 Kernel watchdog done (v0.3 item 7); no user-space supervisor yet |
 | Power manager | Sleep, shutdown, power policy | 🟡 Shutdown and restart; ⬜ sleep and policy |
 | Filesystem manager | Mounts and monitors file systems | ✅ The disk manager |
 
@@ -501,7 +501,7 @@ Desktop:
 - Persistent logging.
   <sub>⬜ The log is lost at power-off unless saved.</sub>
 - System event logs.
-  <sub>✅ Security events (`securityd`); the watchdog's events are coming.</sub>
+  <sub>✅ Security events (`securityd`) and the watchdog's events (System Monitor, crash reports); not kept across reboots.</sub>
 - Hardware health reporting.
   <sub>✅ The System Monitor, with a Healthy / Attention / Problem verdict.</sub>
 - Memory diagnostics.
@@ -521,7 +521,7 @@ Desktop:
 - Filesystem checking.
   <sub>✅ `fsck` for FAT.</sub>
 - Kernel and service watchdogs.
-  <sub>🟡 Kernel watchdog in progress; ⬜ service watchdog.</sub>
+  <sub>🟡 ✅ Kernel watchdog (v0.3): throttling, corrected machine checks, soft lockups, hung threads, interrupt storms, SSD warnings; read-only, log only (debt K125-K129). ⬜ No hard-lockup (NMI) detection, no service watchdog.</sub>
 
 ## M. Testing and quality *(added)*
 
