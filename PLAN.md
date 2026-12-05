@@ -299,6 +299,14 @@ confirming.
 | K13 | Programs are boot modules: nothing can be installed or removed; the app list is fixed in `apps.c` | design | v0.3 |
 | K14 | No per-program disk and network accounting | Task Manager | after K1 |
 | K15 | Every app had its own controls; `user/look` is only a start of a toolkit | ROADMAP priority 5 | v0.3 |
+| K60 | IOMMU interrupt remapping is off: a device could still forge an interrupt message (nothing uses MSI yet, so nothing breaks) | S5 IOMMU | with MSI |
+| K61 | A device address is the physical address (identity mapping of each given buffer): a 32-bit-only device still needs memory below 4 GiB, and the device learns where its buffers are | S5 IOMMU | when a device needs it |
+| K62 | IOMMU invalidation is the register-based, global kind (whole cache at once, waiting each time); no queued invalidation, so every map and unmap costs a few microseconds | S5 IOMMU | if mapping shows up in profiles |
+| K63 | An IOMMU unit is left off (devices keep reaching all memory) if it is on a PCI segment other than 0, guards a device behind a conventional PCI bridge, supports no page-table depth that covers all of memory, has neither pass-through nor large pages, or the firmware turned on interrupt remapping | S5 IOMMU | when a machine needs it |
+| K64 | The graphics IOMMU unit is never turned on, and display devices (iGPU, NVIDIA GPU) keep reaching all memory: LearnOS has no GPU driver, and the firmware's framebuffer scan-out must not stop | S5 IOMMU | with a GPU driver |
+| K65 | IOMMU faults are found by a kernel thread polling every 100 ms (the fault interrupt needs MSI), so a fault is reported up to 0.1 s late | S5 IOMMU | with MSI |
+| K66 | (*reported*) The NVMe driver polls but `pci_enable` clears INTx-disable, so its interrupt line stays live; when the line is shared (seen in QEMU with another device order) the unclaimed interrupt masks the line for AHCI too | S5 IOMMU | owner of nvme.c / pci.c |
+| K67 | (*reported*) AHCI's `free_port` frees port memory after "port won't stop"; the IOMMU now blocks that port, but without an IOMMU the port may still write into freed memory | S5 IOMMU | owner of ahci.c |
 
 ---
 
@@ -321,6 +329,17 @@ In order of importance for one person's laptop:
 4. **Someone with the laptop in their hands.** Today they win: the disk is
    not encrypted and nothing checks what boots. Answering this needs disk
    encryption and a verified boot chain (later stage).
+5. **A malicious or broken device, or a driver bug that points a device
+   at the wrong memory.** A device copies memory by itself (DMA) without
+   asking the CPU, so before v0.2 one bad pointer handed to a disk or a
+   Wi-Fi card - or a hostile Thunderbolt/USB4 device, or the Wi-Fi card's
+   own firmware if someone breaks into it over the air - could overwrite
+   any byte, the kernel included. With the IOMMU (S5) each device with a
+   driver reaches only the buffers its driver gave it (`mm/dma.h`), and a
+   device without a driver reaches nothing once the boot is over. What
+   remains: the graphics devices are not isolated (K64), interrupts are
+   not remapped (K60), devices behind a unit LearnOS leaves off (K63), and
+   machines without an IOMMU (VMware, plain QEMU) have no protection.
 
 ### Principles
 
@@ -342,7 +361,7 @@ In order of importance for one person's laptop:
 | S2 | A system call fuzzer, permission checks on power, input, display; address space randomisation | ✅ |
 | S3 | Execution control: only trusted places may hold runnable programs | v0.2 |
 | S4 | A protected security service | v0.2 |
-| S5 | IOMMU (VT-d): each device reaches only its own memory | v0.2 |
+| S5 | IOMMU (VT-d): each device reaches only its own memory | ✅ in QEMU (q35 + intel-iommu, `make test`); on the Legion: to check. Debt K60-K65 |
 | S6 | Network: default-deny firewall, bounded tables, host-side fuzzing of every parser of outside data (packets, file systems, USB descriptors) | v0.2 |
 | S7 | App rights from the manifest (network, sound, files outside home) enforced by the kernel - a sandbox | after v0.3 |
 | S8 | Disk encryption for `/home` and `/config` | later |
