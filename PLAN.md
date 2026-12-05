@@ -137,9 +137,9 @@ programs whose job is to crash.
 |---|---|
 | 1 (inside the kernel, but logically services) | the shell (`src/shell`), the session manager and login check (`src/session`) - see debt K12 |
 | 2 System services | `desktop`, `login` |
-| 3 System apps | `files`, `settings`, `terminal`, `disks`, `taskmgr`; command-line tools `config`, `ifconfig`, `ping`, `volume`, `notify` |
+| 3 System apps | `files`, `settings`, `terminal`, `disks`, `taskmgr`; command-line tools `config`, `ifconfig`, `ping`, `volume`, `notify`, `nslookup`, `fetch`, `nc`, `netstat`, `httpd` |
 | 4 User apps | `paint`, `imgview` (Photos), `calendar`, `notepad`, `calc`, `play`, `beep`, (coming) `music` |
-| Developer and test tools | `syscalltest`, `fuzz`, `crashme`, `spin`, `memtest`, `filetest`, `fputest`, `gfxtest`, `cliptest`, `inputtest`, `ipctest`, `ipcchild`, `nettest`, `permtest`, `settingstest`, `termtest`, `wmtest`, `audiotest`, `gfxdemo`, `hello`, `greet`, `args` |
+| Developer and test tools | `syscalltest`, `fuzz`, `crashme`, `spin`, `memtest`, `filetest`, `fputest`, `gfxtest`, `cliptest`, `inputtest`, `ipctest`, `ipcchild`, `nettest`, `permtest`, `settingstest`, `termtest`, `wmtest`, `sockettest`, `audiotest`, `gfxdemo`, `hello`, `greet`, `args` |
 
 A new program is placed in this table by the same change that adds it.
 
@@ -165,7 +165,7 @@ never reused, even if its call is removed.
 | 67 | reserved: Music player (sound queue / position, if needed) | in progress |
 | 68 | reserved: Photos (if needed) | in progress |
 | 69 | reserved: Wi-Fi (only if SYS_NET cannot be extended) | in progress |
-| 70 | `SYS_SOCKET` (TCP, UDP) | in progress |
+| 70 | `SYS_SOCKET` (TCP, UDP; sockets are handles) | in use |
 | 71+ | free - reserve here first | |
 
 Every new system call comes with, in the same change: permission checks,
@@ -175,7 +175,8 @@ cannot end the test run), a KTEST, and a line in this table.
 ### Other shared names
 
 The same rule applies to anything two pieces of work could both invent:
-window protocol message numbers (`user/wm/protocol.h`), clipboard formats
+kernel object types (`src/proc/object.h`), `SYS_NET` operations
+(`src/abi/net.h`), window protocol message numbers (`user/wm/protocol.h`), clipboard formats
 (`src/abi/clipboard.h`), settings domains and file names in `/config`,
 panel parts and popup kinds in the desktop. Before adding one, look in
 the file that defines them; when several agents work at once, the brief
@@ -207,8 +208,8 @@ exit check passes, not when the list feels mostly done.
 **v0.1 - Alpha** ✅ - the desktop, files, apps. (ROADMAP Stages 0-8.)
 
 **v0.1.x - The app wave** (in progress, December 2026) - Settings, Task
-Manager, Terminal, Paint, Calendar ✅; Music, Photos with PNG/JPEG/GIF,
-TCP/UDP/DNS, Wi-Fi in progress. *No new apps start after these until
+Manager, Terminal, Paint, Calendar, TCP/UDP/DNS ✅; Music, Photos with
+PNG/JPEG/GIF, Wi-Fi in progress. *No new apps start after these until
 v0.2 is done.*
 
 **v0.2 - Foundations and security** (next; tracks K and S)
