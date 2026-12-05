@@ -377,7 +377,7 @@ static void activate(int id, int value)
 const struct page page_about = {
     .name = "About",
     .key = "about",
-    .keywords = "Copy Details|Version=LearnOS|Kernel|Build=Kernel|Machine|"
+    .keywords = "Copy Details|Version=Kernel|Kernel|Built|Build=Built|Machine|"
                 "Virtual machine=Machine|Processor|CPU=Processor|Cores=Processor cores|"
                 "Memory|RAM=Memory|Screen|Resolution=Screen|Disks|Network adapter|"
                 "Sound device|Uptime=Running for|Running for|Programs|Kernel log|"
