@@ -175,7 +175,8 @@ never reused, even if its call is removed.
 | 77 | `SYS_CLOCK` - nanosecond clocks, CPU-time clocks, precise sleep (v0.3 Foundation, K80) | reserved |
 | 78 | `SYS_MEMORY` - file mappings, protection changes, sync and advice (v0.3 Foundation, K5) | reserved |
 | 79-80 | held for the second foundation wave (MSI, mixer, frame pacing), if they need a call of their own | reserved |
-| 81+ | free - reserve here first | |
+| 81 | `SYS_HWINFO` - read-only hardware inventory and sensors for the System Monitor: processor temperatures, clocks, voltage, power, throttling; SMBIOS; PCI and USB devices; disk health (owner's request, December 2026) | reserved |
+| 82+ | free - reserve here first | |
 
 v0.2 also reserves: `SYS_NET` operations 48-63 for the firewall (S6).
 Kernel object type 8 is threads (K1, in use: `KOBJECT_THREAD`). (Type 9 was reserved for the
