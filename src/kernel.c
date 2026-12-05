@@ -45,6 +45,7 @@
 #include <stdbool.h>
 #include "kernel.h"
 #include "boot/boot_info.h"
+#include "boot/verified_boot.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/gdt.h"
 #include "arch/x86_64/idt.h"
@@ -494,6 +495,13 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     else
         klog_warn("Kernel symbols: not available; crash reports show bare addresses");
 
+    /* Every boot file once more against the list of hashes it came with
+     * (boot/verified_boot.h): a file that does not match is left out.
+     * Now, while the kernel's own file is still in the bootloader's
+     * memory, and before anything uses a module. */
+    STEP(21, "Checking the boot files' hashes");
+    verified_boot_check_files();
+
     /* The other processors wait in a loop the bootloader left them in -
      * in the bootloader's memory, which is about to be given back. Move
      * them into the kernel first (they wait there until the scheduler
@@ -556,6 +564,13 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     klog_detail("UMIP (programs can't see where the kernel's tables are): %s",
                 cpu_has_umip() ? "on" : "not supported by this CPU");
     log_programs();
+
+    /* Was the boot loader's signature checked? Asked from the firmware
+     * now: interrupts still off, no program and no other processor
+     * running yet (boot/efi_vars.c). Read only. */
+    STEP(46, "Asking the firmware about Secure Boot");
+    verified_boot_read_secure_boot();
+    verified_boot_log();
 
     /* Everything is ready: let interrupts in! From now on the timer
      * ticks, and the scheduler can switch threads. */

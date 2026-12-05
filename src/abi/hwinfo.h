@@ -20,7 +20,9 @@
  *                                                           version 2: per source (every
  *                                                           vector: MSI, MSI-X, legacy)
  *   HWINFO_SYSTEM       struct hwinfo_system       0        kernel name, clock, TSC sync,
- *                                                           IOMMU, framebuffer, firmware
+ *                                                           IOMMU, framebuffer, firmware;
+ *                                                           version 2: Secure Boot and the
+ *                                                           boot files' hash check
  *   HWINFO_LOG          char text[size]            0        the kernel log as text (root only)
  *   HWINFO_WATCHDOG     struct hwinfo_watchdog     0        the kernel watchdog's counts and
  *                                                           its last events (throttling,
@@ -47,6 +49,9 @@
  * (and treats fields beyond header.size as absent). So far:
  *   HWINFO_INTERRUPTS  2  sources[] appended (HWINFO_INTERRUPTS_V1_SIZE
  *                         bytes or more but less than the whole: 1)
+ *   HWINFO_SYSTEM      2  Secure Boot and the boot files' hash check
+ *                         appended (HWINFO_SYSTEM_V1_SIZE bytes or more but
+ *                         less than the whole: 1)
  *   everything else    1
  *
  * WHAT IS READ, AND HOW SAFELY (src/drivers/sensors/cpu_sensors.c)
@@ -599,7 +604,37 @@ struct hwinfo_system {
     uint32_t tsc_count;
     uint32_t reserved3;
     struct hwinfo_tsc_sync tsc[HWINFO_CPUS_MAX];
+    /* Version 2: how this boot was checked (src/boot/verified_boot.h,
+     * docs/SECURE_BOOT.md). */
+    uint32_t secure_boot;                   /* HWINFO_SECURE_BOOT_*           */
+    int32_t  shim_validation;               /* 1 on, 0 switched off (shim's
+                                             * MokSBState), -1 not known      */
+    uint32_t boot_hashes;                   /* HWINFO_BOOT_HASH_*             */
+    uint32_t boot_files_checked;            /* compared with their hash       */
+    uint32_t boot_files_mismatched;         /* ... and different: left out    */
+    uint32_t boot_files_unlisted;           /* not in the list: left out      */
+    uint32_t boot_kernel_checked;           /* 1: kernel.elf was among them   */
+    uint32_t reserved4;
+    char     secure_boot_note[HWINFO_TEXT]; /* why unknown, or a remark       */
+    char     boot_first_problem[HWINFO_TEXT]; /* the first file left out      */
+    uint64_t reserved5[4];
 };
-_Static_assert(sizeof(struct hwinfo_system) == 3040, "struct hwinfo_system is ABI");
+#define HWINFO_SYSTEM_V1_SIZE 3040u
+_Static_assert(__builtin_offsetof(struct hwinfo_system, secure_boot) == HWINFO_SYSTEM_V1_SIZE,
+               "struct hwinfo_system version 1 is ABI");
+_Static_assert(sizeof(struct hwinfo_system) == HWINFO_SYSTEM_V1_SIZE + 192,
+               "struct hwinfo_system is ABI");
+
+/* hwinfo_system.secure_boot: what the firmware's SecureBoot variable said. */
+#define HWINFO_SECURE_BOOT_UNKNOWN     0u   /* not readable (see the note)   */
+#define HWINFO_SECURE_BOOT_NOT_UEFI    1u   /* started by a BIOS             */
+#define HWINFO_SECURE_BOOT_OFF         2u
+#define HWINFO_SECURE_BOOT_ON          3u
+#define HWINFO_SECURE_BOOT_SETUP_MODE  4u   /* off, no platform key enrolled */
+
+/* hwinfo_system.boot_hashes: the kernel's own check of the boot files. */
+#define HWINFO_BOOT_HASH_NONE          0u   /* no list of hashes on the stick */
+#define HWINFO_BOOT_HASH_OK            1u   /* every file matched            */
+#define HWINFO_BOOT_HASH_FAILED        2u   /* some left out                 */
 
 #endif

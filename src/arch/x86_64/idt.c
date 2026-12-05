@@ -9,6 +9,7 @@
  */
 #include <stdint.h>
 #include "arch/x86_64/idt.h"
+#include "arch/x86_64/efi_call.h"
 #include "abi/exceptions.h"
 #include "lib/errno.h"
 #include "arch/x86_64/gdt.h"
@@ -389,6 +390,12 @@ void interrupt_handler(struct interrupt_frame *frame)
          * another thread (or a fixed-up one in the kernel) would replace
          * it, and the report would name the wrong address. */
         uint64_t cr2 = n == EXCEPTION_PAGE_FAULT ? read_cr2() : 0;
+
+        /* A fault inside the UEFI firmware while the boot asks it whether
+         * Secure Boot is on (boot/efi_vars.c): the firmware's bug, not
+         * ours. Return to the caller with an error instead of panicking. */
+        if (efi_call_recover(frame, n, cr2))
+            return;
 
         /* Program memory is given on demand (mm/fault.c): a page touched
          * for the first time, or a copy-on-write. Handled there, the

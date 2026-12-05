@@ -10,6 +10,7 @@
  * across another call.
  */
 #include "drivers/sensors/sensors.h"
+#include "boot/verified_boot.h"
 #include "drivers/acpi.h"
 #include "drivers/pci.h"
 #include "drivers/nvme.h"
@@ -260,4 +261,24 @@ void inventory_system(struct hwinfo_system *out)
     }
     out->tsc_count = n;
     out->cpus = n;
+
+    /* Version 2: Secure Boot and the boot files' hashes. */
+    const struct verified_boot_status *vb = verified_boot_status();
+    switch (vb->secure_boot.state) {
+    case SECURE_BOOT_NOT_UEFI:   out->secure_boot = HWINFO_SECURE_BOOT_NOT_UEFI;   break;
+    case SECURE_BOOT_OFF:        out->secure_boot = HWINFO_SECURE_BOOT_OFF;        break;
+    case SECURE_BOOT_ON:         out->secure_boot = HWINFO_SECURE_BOOT_ON;         break;
+    case SECURE_BOOT_SETUP_MODE: out->secure_boot = HWINFO_SECURE_BOOT_SETUP_MODE; break;
+    case SECURE_BOOT_UNKNOWN:    out->secure_boot = HWINFO_SECURE_BOOT_UNKNOWN;    break;
+    }
+    out->shim_validation = vb->secure_boot.shim_validation;
+    out->boot_hashes = vb->hashes == BOOT_HASH_OK     ? HWINFO_BOOT_HASH_OK
+                     : vb->hashes == BOOT_HASH_FAILED ? HWINFO_BOOT_HASH_FAILED
+                                                      : HWINFO_BOOT_HASH_NONE;
+    out->boot_files_checked = vb->checked;
+    out->boot_files_mismatched = vb->mismatched;
+    out->boot_files_unlisted = vb->unlisted;
+    out->boot_kernel_checked = vb->kernel_checked;
+    strlcpy(out->secure_boot_note, vb->secure_boot.problem, sizeof out->secure_boot_note);
+    strlcpy(out->boot_first_problem, vb->first_problem, sizeof out->boot_first_problem);
 }

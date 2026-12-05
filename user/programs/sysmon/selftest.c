@@ -594,13 +594,62 @@ static void test_snapshots(void)
         snapshot_release(s);
 }
 
+static void test_boot_security(void)
+{
+    static struct hwinfo_system sy;
+    char value[96], detail[320], why[96];
+    /* An older kernel: version 1, the first part only; it must still be
+     * accepted, and the boot check reads "not reported". */
+    memset(&sy, 0xAB, sizeof sy);
+    sy.h.size = HWINFO_SYSTEM_V1_SIZE;
+    sy.h.version = 1;
+    CHECK(answer_ok_version(HWINFO_SYSTEM_V1_SIZE, &sy, sizeof sy, 2, why, sizeof why),
+          "a version 1 system answer: %s", why);
+    CHECK(sy.secure_boot == 0 && sy.boot_hashes == 0, "the missing part reads 0");
+    CHECK(boot_security(&sy, value, sizeof value, detail, sizeof detail) == SEV_UNCHECKED &&
+          strstr(value, "not reported") != NULL, "version 1: %s", value);
+    sy.h.version = 3;
+    CHECK(!answer_ok_version(HWINFO_SYSTEM_V1_SIZE, &sy, sizeof sy, 2, why, sizeof why),
+          "system version 3 refused");
+
+    /* Version 2: the four cases a person must tell apart. */
+    memset(&sy, 0, sizeof sy);
+    sy.h.size = sizeof sy;
+    sy.h.version = 2;
+    sy.secure_boot = HWINFO_SECURE_BOOT_ON;
+    sy.shim_validation = -1;
+    sy.boot_hashes = HWINFO_BOOT_HASH_OK;
+    sy.boot_files_checked = 92;
+    CHECK(boot_security(&sy, value, sizeof value, detail, sizeof detail) == SEV_OK &&
+          strstr(value, "Verified") != NULL && strstr(value, "92") != NULL,
+          "signed and checked: %s", value);
+    sy.shim_validation = 0;             /* mokutil --disable-validation */
+    CHECK(boot_security(&sy, value, sizeof value, detail, sizeof detail) == SEV_INFO &&
+          strstr(detail, "shim") != NULL, "shim's checks off: %s", detail);
+    sy.shim_validation = 1;
+    sy.secure_boot = HWINFO_SECURE_BOOT_OFF;
+    CHECK(boot_security(&sy, value, sizeof value, detail, sizeof detail) == SEV_INFO &&
+          strstr(value, "Files checked") != NULL && strstr(value, "off") != NULL,
+          "hashes without Secure Boot: %s", value);
+    sy.boot_hashes = HWINFO_BOOT_HASH_FAILED;
+    sy.boot_files_mismatched = 1;
+    snprintf(sy.boot_first_problem, sizeof sy.boot_first_problem, "/boot/bin/desktop");
+    CHECK(boot_security(&sy, value, sizeof value, detail, sizeof detail) == SEV_PROBLEM &&
+          strstr(detail, "/boot/bin/desktop") != NULL, "a changed file: %s", detail);
+    sy.boot_hashes = HWINFO_BOOT_HASH_NONE;
+    sy.secure_boot = HWINFO_SECURE_BOOT_NOT_UEFI;
+    CHECK(boot_security(&sy, value, sizeof value, detail, sizeof detail) == SEV_INFO &&
+          strstr(value, "Not verified") != NULL && strstr(value, "BIOS") != NULL,
+          "nothing checked: %s", value);
+}
+
 int selftest_run(void)
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
         { "ranges", test_ranges }, { "statistics", test_stats }, { "rings", test_rings },
         { "formatting", test_formatting }, { "registers", test_registers },
         { "answers", test_answers }, { "report", test_report }, { "watchdog", test_watchdog },
-        { "snapshots", test_snapshots },
+        { "snapshots", test_snapshots }, { "boot", test_boot_security },
     };
     printf("sysmon self-test\n");
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {

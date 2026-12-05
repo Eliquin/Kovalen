@@ -310,6 +310,12 @@ work, the kernel gets:
    earlier by the owner because the stick also goes into Windows):
    verified boot, so a kernel or boot file changed elsewhere is refused;
    then encryption of the homes and settings on the stick.
+   S9 ✅ in QEMU (`make test-secureboot`: OVMF with Secure Boot and
+   Microsoft's keys; on the Legion still to be checked). The chain is
+   Debian's Microsoft-signed shim, then Limine signed with the owner's
+   key, with its config's hash enrolled and every file's BLAKE2B hash,
+   then the kernel checking each file again and logging Secure Boot (read
+   only) - `docs/SECURE_BOOT.md`, debt K130-K134. S8 is still open.
 
 Parts 1-3 are the first wave, 4-6 the second, 8 the third, 7 runs beside
 them; each is its own branch
@@ -508,6 +514,11 @@ confirming.
 | K127 | No hard-lockup detection: a CPU stuck with interrupts off has no tick, so the soft-lockup check (in each CPU's own tick) cannot see it. That needs an NMI watchdog (a performance counter or the HPET programmed to send NMIs), which writes registers - not before v0.4 | Watchdog | v0.4 |
 | K128 | The watchdog only tells: no panic on a lockup (not until the detectors have earned trust), thresholds fixed in one table at build time (no boot option or setting), a ring of the last 64 events, at most 10 logged per kind and minute (the rest counted, with one "not logged" event); a storm is reported, the source never masked | Watchdog | when the Legion's logs show the thresholds are right |
 | K129 | NVMe critical warnings are polled every 60 s through the health read (`nvme_describe`), whose admin command, if it ever times out, retires the disk (nvme.c); no Asynchronous Event Request for SMART changes. HWINFO_INTERRUPTS lists at most 64 sources, and the System Monitor's own storm check uses the watchdog's threshold for message vectors but its older 10,000/s for legacy lines | Watchdog | with NVMe AER / when a machine has more sources |
+| K130 | Revocation and updates of the boot chain: shim, MokManager and their SBAT generation are pinned to Debian's shim 16.1 packages by hash (`tools/fetch_shim.sh`) and only change when someone updates the pins. When Microsoft or a Linux update revokes this shim (raising the firmware's `SbatLevel`, or a dbx update), the stick stops booting with Secure Boot on until a build with a newer shim. Limine's own SBAT generation is written by `pack_iso.sh` as 1 and never raised. Nothing tells the owner a newer shim exists. A leaked owner key can only be revoked by deleting it from MokList (mokutil from Linux), and old signed sticks stay bootable until then | S9 | when shim or Limine has a security fix |
+| K131 | What Secure Boot doesn't stop at the keyboard: Kovalen's config asks for Limine's editor (`editor_enabled: yes`), so once it works again (K132), someone at the boot menu could delete a `#hash` from an entry and boot a changed file. The kernel's own check then still finds it, unless the kernel itself was swapped. Limine 9 checks hashes only when present; Limine 12 makes them mandatory under Secure Boot. Anyone at the keyboard can also turn Secure Boot off in F2 | S9 | with the move to Limine 12 |
+| K132 | Limine's editor can't open any Kovalen entry: it stops with "Entry is too big to be edited" (4096-byte limit; the entries were 4.3-4.7 KB before S9 and about 17 KB with hashes), so README's recovery options (`reset-root-password`, `execpolicy=off`, `securityd=off`) and the gates can't be typed at the menu. Fix: fewer modules per entry (one archive of the programs, checked by its hash), or fixed menu entries for the recovery options - the second is a choice for the owner | S9 (found by its tests) | soon: before an owner needs a recovery |
+| K133 | No measured boot: nothing is recorded in the TPM (no PCR extends by Limine or the kernel, no event log read), so neither the owner nor a future disk encryption (S8) can tie a key to "this exact boot chain ran" | S9 | with S8 |
+| K134 | The kernel trusts what Limine handed it: it re-checks every file against `hashes.b2`, but that list is only as trustworthy as Limine's check of it (the kernel can't verify the config or the list itself). Programs installed later onto the stick (outside the boot image) are not signed or checked - only S3's trusted places guard them. Secure Boot state is read through the firmware's runtime services: if they fault, the kernel says "unknown" (boot option `efivars=off` and a menu entry skip the call); a lying firmware is not detected | S9 | with app packages / S7 |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than
@@ -550,8 +561,9 @@ In order of importance for one person's laptop:
    read other accounts' files, change the system, or touch the hardware
    except through system calls that check its rights.
 4. **Someone with the laptop in their hands.** Today they win: the disk is
-   not encrypted and nothing checks what boots. Answering this needs disk
-   encryption and a verified boot chain (S8, S9: v0.3 Foundation, wave 3).
+   not encrypted. Answering this needs disk encryption and a verified boot
+   chain (S8, S9: v0.3 Foundation, wave 3). S9 is done: with Secure Boot
+   on, a changed boot stick is refused (`docs/SECURE_BOOT.md`).
 5. **A malicious or broken device, or a driver bug that points a device
    at the wrong memory.** A device copies memory by itself (DMA) without
    asking the CPU, so before v0.2 one bad pointer handed to a disk or a
@@ -579,9 +591,9 @@ answer to every item; "accepted" means the risk is known and written down):
 | 1. Same network | Default-deny firewall for incoming connections; every network table and queue bounded; every packet parser fuzzed on the host in `make test` (S6, K30-K38) | Wi-Fi management-frame protection (K32); the parsers still run in the kernel |
 | 2. Malicious file | Every file system and partition table, the HID and USB descriptor parsers and the ELF loader fuzzed on the host (S6); programs from a stick can't run (S3) | The xHCI transport (K18); FAT12/16 not read (K17); file *contents* are read by apps, with no sandbox until S7 |
 | 3. Malicious program | Kernel-checked homes and permissions; only trusted places run programs (S3); W^X, SMEP/SMAP, ASLR (S1, S2); the security service can't be ended, even by root, and is the only writer of the account store (S4); the system call fuzzer | App rights from the manifest (S7, after v0.3); K51-K53, K59 |
-| 4. Laptop in someone's hands | Accepted for v0.2: password guessing is slowed by the kernel for every way in and root's well-known password must be changed (S10) | No disk encryption (S8) or verified boot (S9): someone who boots another system reads the disk |
+| 4. Laptop in someone's hands | Accepted for v0.2: password guessing is slowed by the kernel for every way in and root's well-known password must be changed (S10). Since v0.3 with Secure Boot on, a changed Kovalen stick is refused (S9) | No disk encryption (S8): someone who boots another system reads the disk. Someone at the keyboard can turn Secure Boot off (then a changed boot loader goes unnoticed, K131) |
 | 5. Device / DMA | IOMMU: each device reaches only its driver's buffers, devices without a driver nothing (S5); a port or controller that won't stop keeps its memory (K67, K19) | Graphics not isolated (K64), old-format interrupts on some machines (K110), machines without an IOMMU; the Legion check (S5) |
-| 6. The other system on the laptop | Accepted until S8/S9 (v0.3 Foundation, wave 3): the Kovalen stick is plugged into Windows too, and malware there could change the kernel or boot files on it, or read the homes on it (passwords are only stored as salted PBKDF2 hashes) | Verified boot (S9) so a changed kernel is refused; encryption (S8) so the homes and settings can't be read |
+| 6. The other system on the laptop | v0.3 (S9): with Secure Boot on, a kernel, program, boot loader or boot menu changed on the stick from Windows is refused at boot; with it off, the files are still hash-checked but a changed boot loader with a matching config is not noticed. Still accepted until S8: malware there can read the homes on the stick (passwords are only stored as salted PBKDF2 hashes) | Encryption (S8) so the homes and settings can't be read; programs installed later on the stick are not signed (K134); the Legion check of S9 |
 
 ### Principles
 
@@ -615,7 +627,7 @@ answer to every item; "accepted" means the risk is known and written down):
 | S6 | Network: default-deny firewall, bounded tables, host-side fuzzing of every parser of outside data (packets, file systems, USB descriptors) | ✅ v0.2. Network part: the default-deny firewall, limits on every table, `tools/fuzz/net` (K30-K38). Files and USB part: `tools/fuzz/storage` fuzzes FAT32 (and the FAT12/16 refusal), exFAT, NTFS, MBR/GPT, the HID descriptor parser, USB configuration descriptors with SCSI replies, and the ELF loader. It runs for a few seconds per target in `make test` and longer with `make fuzz`. Open: the xHCI transport (K18) |
 | S7 | App rights from the manifest (network, sound, files outside home) enforced by the kernel - a sandbox | after v0.3 |
 | S8 | Encryption of the system disk's homes and settings (`/home`, `/config` on the stick), keyed by the users' passwords, so the stick read in another computer shows nothing useful | v0.3 Foundation, wave 3 (moved earlier by the owner: the stick also goes into Windows) |
-| S9 | A verified boot chain: UEFI Secure Boot with the owner's own enrolled key signing the boot loader, the loader checking the kernel's and its files' hashes (Limine's enrolled config with BLAKE2B hashes), the kernel checking the programs it loads from the boot image; a changed file means no boot, with a clear message | v0.3 Foundation, wave 3 (moved earlier by the owner) |
+| S9 | A verified boot chain: UEFI Secure Boot with the owner's own enrolled key signing the boot loader, the loader checking the kernel's and its files' hashes (Limine's enrolled config with BLAKE2B hashes), the kernel checking the programs it loads from the boot image; a changed file means no boot, with a clear message | ✅ v0.3 in QEMU: Debian's shim 16.1 (Microsoft-signed, fetched and hash-checked at build time) starts Limine 9.6.7 with an added SBAT section, signed with the owner's MOK (`tools/secureboot/`). Limine's enrolled config lists every file's BLAKE2B hash, and the kernel checks each file again against `/boot/limine/hashes.b2` and leaves out any that doesn't match (`src/boot/verified_boot.c`). Secure Boot state is read only, through UEFI GetVariable (`src/boot/efi_vars.c`), and shown in the log and System Monitor (`HWINFO_SYSTEM` v2). `make test-secureboot`: signed boots, a changed kernel/program/config and an unsigned Limine are refused. Not yet checked on the Legion. Owner guide: `docs/SECURE_BOOT.md`; debt K130-K134 |
 | S10 | A forced change of root's default password, and a delay after wrong passwords | ✅ v0.2: enforced in the kernel (src/security/throttle.c, src/session/session.c), the login and lock screens count the wait down (K57); debts K55, K56 |
 
 Every change that adds kernel code reading outside data (a file system,

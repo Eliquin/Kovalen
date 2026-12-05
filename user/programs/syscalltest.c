@@ -959,8 +959,16 @@ static void test_hwinfo(void)
     static char log[256];
     EXPECT(hwinfo(HWINFO_SYSTEM, &system, sizeof system, 0), (long)sizeof system);
     EXPECT(system.h.size, sizeof system);
-    EXPECT(system.h.version, 1);
+    EXPECT(system.h.version, 2);
     EXPECT(strncmp(system.kernel_name, "Helium-", 7), 0);
+    EXPECT(system.secure_boot <= HWINFO_SECURE_BOOT_SETUP_MODE, 1);
+    /* A program built before version 2 asks with the version 1 size: it
+     * gets exactly that, called version 1, as before. */
+    memset(&system, 0xAB, sizeof system);
+    EXPECT(hwinfo(HWINFO_SYSTEM, &system, HWINFO_SYSTEM_V1_SIZE, 0), (long)HWINFO_SYSTEM_V1_SIZE);
+    EXPECT(system.h.version, 1);
+    EXPECT(system.h.size, sizeof system);
+    EXPECT(system.secure_boot, 0xABABABABu);        /* past what was asked for */
     /* A smaller (older) structure gets the start, and the full size. */
     memset(&system, 0, sizeof system);
     EXPECT(hwinfo(HWINFO_SYSTEM, &system, 48, 0), 48);

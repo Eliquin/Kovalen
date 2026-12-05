@@ -9,6 +9,7 @@
 #include "lib/string.h"
 #include "lib/kprintf.h"
 #include "mm/pmm.h"           /* PMM_PHYS_LIMIT */
+#include "mm/memory.h"        /* PAGE_SIZE, ALIGN_DOWN */
 
 /* ==========================================================================
  * LIMINE REQUESTS
@@ -108,6 +109,21 @@ static volatile struct limine_firmware_type_request firmware_type_request = {
     .revision = 0,
 };
 
+/* UEFI: the firmware's system table, and its memory map (for the regions
+ * its runtime services use). Only read to ask whether Secure Boot is on
+ * (boot/efi_vars.c). Limine leaves both out on BIOS. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_efi_system_table_request efi_system_table_request = {
+    .id = LIMINE_EFI_SYSTEM_TABLE_REQUEST,
+    .revision = 0,
+};
+
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_efi_memmap_request efi_memmap_request = {
+    .id = LIMINE_EFI_MEMMAP_REQUEST,
+    .revision = 0,
+};
+
 /* Markers so Limine knows exactly where the requests begin and end. */
 __attribute__((used, section(".limine_requests_start")))
 static volatile LIMINE_REQUESTS_START_MARKER;
@@ -136,6 +152,127 @@ static enum boot_memory_type convert_type(uint64_t limine_type)
     case LIMINE_MEMMAP_KERNEL_AND_MODULES:     return BOOT_MEMORY_KERNEL;
     case LIMINE_MEMMAP_FRAMEBUFFER:            return BOOT_MEMORY_FRAMEBUFFER;
     default:                                   return BOOT_MEMORY_UNKNOWN;
+    }
+}
+
+/*
+ * The EFI memory map is in bootloader memory (given back later): keep the
+ * regions marked EFI_MEMORY_RUNTIME, which the firmware still uses after
+ * the boot. Each descriptor (UEFI spec 7.2, EFI_MEMORY_DESCRIPTOR) is
+ * desc_size bytes: Type (u32) at 0, PhysicalStart at 8, NumberOfPages at
+ * 24, Attribute at 32.
+ */
+#define EFI_MEMORY_RUNTIME_BIT (1ull << 63)
+
+static void collect_efi_runtime(void)
+{
+    if (efi_system_table_request.response != NULL) {
+        uint64_t address = (uint64_t)efi_system_table_request.response->address;
+        info.efi_system_table_physical = address >= info.hhdm_offset ? address - info.hhdm_offset
+                                                                     : address;
+    }
+    struct limine_efi_memmap_response *m = efi_memmap_request.response;
+    if (m == NULL || m->memmap == NULL || m->desc_size < 40 || m->desc_size > 4096 ||
+        m->memmap_size / m->desc_size > 4096)
+        return;
+    const uint8_t *map = (const uint8_t *)m->memmap;
+    for (uint64_t offset = 0; offset + m->desc_size <= m->memmap_size; offset += m->desc_size) {
+        const uint8_t *d = map + offset;
+        uint64_t attribute, physical, pages;
+        uint32_t type;
+        memcpy(&type, d, 4);
+        memcpy(&physical, d + 8, 8);
+        memcpy(&pages, d + 24, 8);
+        memcpy(&attribute, d + 32, 8);
+        if (!(attribute & EFI_MEMORY_RUNTIME_BIT) || pages == 0)
+            continue;
+        if (info.efi_runtime_count == BOOT_MAX_EFI_RUNTIME) {
+            info.efi_runtime_dropped++;
+            continue;
+        }
+        struct boot_efi_region *r = &info.efi_runtime[info.efi_runtime_count++];
+        r->physical = physical;
+        r->pages = pages;
+        r->attribute = attribute;
+        r->type = type;
+    }
+}
+
+/*
+ * Keep every module's memory out of what is given back after the boot.
+ *
+ * Normally Limine puts each file it loads in a memory map entry of its own
+ * ("kernel and modules"), which the kernel never frees. But a file loaded
+ * with a hash in limine.conf (verified boot, docs/SECURE_BOOT.md) lands in
+ * BOOTLOADER-RECLAIMABLE memory in Limine 9: pmm_reclaim() would hand the
+ * programs' pages out again while bootfs still reads programs from them.
+ * So the pages of each module are cut out of any entry that will be
+ * freed, and marked as kernel memory. Pieces of the same kind next to
+ * each other are joined again, so the map grows by at most two entries
+ * per run of modules. Without room to split, the whole entry stays
+ * reserved: some RAM is lost, never a program.
+ */
+static bool will_be_freed(enum boot_memory_type type)
+{
+    return type == BOOT_MEMORY_USABLE || type == BOOT_MEMORY_BOOTLOADER_RECLAIMABLE;
+}
+
+static void join_kernel_pieces(void)
+{
+    size_t out = 0;
+    for (size_t i = 0; i < info.memory_count; i++) {
+        struct boot_memory_region *r = &info.memory[i];
+        if (out > 0 && r->type == BOOT_MEMORY_KERNEL &&
+            info.memory[out - 1].type == BOOT_MEMORY_KERNEL &&
+            info.memory[out - 1].base + info.memory[out - 1].length == r->base) {
+            info.memory[out - 1].length += r->length;
+            continue;
+        }
+        info.memory[out++] = *r;
+    }
+    info.memory_count = out;
+}
+
+static void reserve_range(uint64_t start, uint64_t end)
+{
+    for (size_t i = 0; i < info.memory_count; i++) {
+        struct boot_memory_region *r = &info.memory[i];
+        uint64_t r_end = r->base + r->length;
+        if (!will_be_freed(r->type) || r_end <= start || r->base >= end)
+            continue;
+        uint64_t cut_start = start > r->base ? start : r->base;
+        uint64_t cut_end = end < r_end ? end : r_end;
+        size_t pieces = (cut_start > r->base) + 1 + (cut_end < r_end);
+        if (info.memory_count + pieces - 1 > BOOT_MAX_MEMORY_REGIONS) {
+            r->type = BOOT_MEMORY_KERNEL;   /* no room: keep all of it */
+            continue;
+        }
+        struct boot_memory_region before = { r->base, cut_start - r->base, r->type };
+        struct boot_memory_region middle = { cut_start, cut_end - cut_start, BOOT_MEMORY_KERNEL };
+        struct boot_memory_region after = { cut_end, r_end - cut_end, r->type };
+        memmove(&info.memory[i + pieces], &info.memory[i + 1],
+                (info.memory_count - i - 1) * sizeof info.memory[0]);
+        info.memory_count += pieces - 1;
+        size_t at = i;
+        if (before.length > 0)
+            info.memory[at++] = before;
+        info.memory[at++] = middle;
+        if (after.length > 0)
+            info.memory[at++] = after;
+        i = at - 1;
+    }
+}
+
+static void reserve_module_memory(void)
+{
+    for (size_t m = 0; m < info.module_count; m++) {
+        const struct boot_module *mod = &info.modules[m];
+        if (mod->size == 0 || mod->physical > UINT64_MAX - PAGE_SIZE ||
+            mod->size > UINT64_MAX - PAGE_SIZE - mod->physical)
+            continue;
+        reserve_range(ALIGN_DOWN(mod->physical, PAGE_SIZE),
+                      ALIGN_DOWN(mod->physical + mod->size + PAGE_SIZE - 1, PAGE_SIZE));
+        join_kernel_pieces();
     }
 }
 
@@ -268,6 +405,8 @@ const char *boot_info_collect(void)
         }
     }
 
+    reserve_module_memory();
+
     /* ACPI. With base revision 3 Limine gives a physical address; older
      * revisions gave a direct-map pointer. Accept either. */
     if (rsdp_request.response != NULL) {
@@ -304,6 +443,10 @@ const char *boot_info_collect(void)
         default:                           break;
         }
     }
+
+    /* --- optional: UEFI's runtime services (Secure Boot state) --- */
+    if (info.firmware == BOOT_FIRMWARE_UEFI64)
+        collect_efi_runtime();
 
     return NULL;
 }
@@ -379,6 +522,16 @@ const char *boot_memory_type_name(enum boot_memory_type type)
     case BOOT_MEMORY_UNKNOWN:                break;
     }
     return "unknown";
+}
+
+void boot_info_forget_module(size_t index)
+{
+    if (index >= info.module_count)
+        return;
+    memmove(&info.modules[index], &info.modules[index + 1],
+            (info.module_count - index - 1) * sizeof info.modules[0]);
+    info.module_count--;
+    memset(&info.modules[info.module_count], 0, sizeof info.modules[0]);
 }
 
 void boot_info_set_screen_problem(const char *problem)

@@ -352,6 +352,9 @@ size_t report_build(const struct snapshot *snap, const struct inventory *inv,
         put(&w, "Boot:         %s %s, %s firmware\n", sy->bootloader, sy->bootloader_version,
             sy->firmware == HWINFO_FIRMWARE_UEFI ? "UEFI"
             : sy->firmware == HWINFO_FIRMWARE_BIOS ? "BIOS" : "unknown");
+        char boot_value[96], boot_detail[320];
+        boot_security(sy, boot_value, sizeof boot_value, boot_detail, sizeof boot_detail);
+        put(&w, "Boot check:   %s\n              %s\n", boot_value, boot_detail);
         put(&w, "Clock:        %s; TSC %lu Hz (%s)\n", sy->clock, sy->tsc_hz, sy->tsc_source);
         put(&w, "IOMMU:        %s, %u units, %lu faults\n", sy->iommu_active ? "on" : "off",
             sy->iommu_units, sy->iommu_faults);

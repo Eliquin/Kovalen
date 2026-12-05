@@ -70,6 +70,22 @@ struct boot_module {
     uint64_t size;                        /* bytes                          */
 };
 
+/*
+ * A piece of memory the UEFI firmware keeps for its "runtime services"
+ * (the few functions it still offers after the boot, such as reading its
+ * variables). boot/efi_vars.c maps exactly these, and only while it asks
+ * the firmware whether Secure Boot is on.
+ */
+#define BOOT_MAX_EFI_RUNTIME    64
+
+struct boot_efi_region {
+    uint64_t physical;
+    uint64_t pages;                       /* 4 KiB pages                    */
+    uint64_t attribute;                   /* EFI_MEMORY_* (UC, RUNTIME, ...) */
+    uint32_t type;                        /* EFI memory type (5 code, 6 data,
+                                           * 11/12 device registers, ...)   */
+};
+
 struct boot_info {
     /* Physical RAM is visible at virtual address hhdm_offset + physical. */
     uint64_t hhdm_offset;
@@ -126,6 +142,13 @@ struct boot_info {
     char bootloader_name[32];           /* "Limine"                         */
     char bootloader_version[32];        /* "9.3.4", or "" if not reported    */
     enum boot_firmware firmware;
+
+    /* UEFI only (0 / none on BIOS): the firmware's system table and the
+     * memory its runtime services live in (boot/efi_vars.c). */
+    uint64_t efi_system_table_physical;
+    struct boot_efi_region efi_runtime[BOOT_MAX_EFI_RUNTIME];
+    size_t   efi_runtime_count;
+    uint64_t efi_runtime_dropped;       /* regions beyond the limit        */
 };
 
 /*
@@ -137,6 +160,11 @@ const char *boot_info_collect(void);
 
 /* The copied information. Valid after boot_info_collect(). */
 const struct boot_info *boot_info(void);
+
+/* Take module `index` out of the list, as if the bootloader had never
+ * loaded it (boot/verified_boot.c: a file whose hash is wrong must never
+ * be used). Only during the boot, before anything else reads the list. */
+void boot_info_forget_module(size_t index);
 
 /* The screen turned out unusable after all (screen_init refused it):
  * record why, and that there is none. */

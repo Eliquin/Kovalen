@@ -906,6 +906,12 @@ securityd=off         don't start the security service; the kernel
 They are never in the menu by default, and a program can't set them: only
 the bootloader at the keyboard can.
 
+**Known problem (PLAN.md K132):** today `e` stops with *"Entry is too big
+to be edited"* and the machine must be restarted. Limine edits at most
+4096 bytes per entry, and every Kovalen entry is bigger: its module lines
+were already 4.3-4.7 KB, and since verified boot each also carries 128-digit
+hashes. Until that is fixed, these options can't be typed at the menu.
+
 **The console instead.** The boot menu (3 seconds) has a second entry,
 *Kovalen (console only)*: the same system, but it stays at the text
 console with the shell. Kovalen also falls back to the console by itself
@@ -914,8 +920,11 @@ crashing - and says why (`log` shows the `Session:` lines).
 Programs like `imgview` and `gfxdemo` also work without the desktop
 (`run imgview /res/wallpaper.bmp`): then they use the whole screen.
 
-BIOS or UEFI firmware both work (*VM Settings → Options → Advanced*). If you
-choose UEFI, keep **Secure Boot off**: the bootloader isn't signed by Microsoft.
+BIOS or UEFI firmware both work (*VM Settings → Options → Advanced*). With
+UEFI, Secure Boot works too, but only after you enroll your own key once,
+on a build signed with it ([docs/SECURE_BOOT.md](docs/SECURE_BOOT.md)).
+Otherwise keep **Secure Boot off**. Either way Limine checks every file's
+BLAKE2B hash and refuses a changed one.
 
 When you change the code, rebuild the ISO and just restart the VM. VMware
 reads the ISO again on every boot.
@@ -957,8 +966,11 @@ The build uses Linux tools. On Windows 10 the easiest way is **WSL**
 2. In the Ubuntu window, install the tools:
 
    ```bash
-   sudo apt update && sudo apt install -y build-essential nasm xorriso git qemu-system-x86 dosfstools mtools fdisk
+   sudo apt update && sudo apt install -y build-essential nasm xorriso git qemu-system-x86 dosfstools mtools fdisk sbsigntool ovmf
    ```
+
+   (`sbsigntool` signs the boot loader for Secure Boot, and `ovmf` is the
+   UEFI firmware the tests boot. See [docs/SECURE_BOOT.md](docs/SECURE_BOOT.md).)
 
 3. Go into the project folder and build:
 
@@ -966,7 +978,10 @@ The build uses Linux tools. On Windows 10 the easiest way is **WSL**
    make
    ```
 
-   The first build downloads the Limine bootloader automatically.
+   The first build downloads the Limine bootloader, and shim and MokManager
+   from Debian's signed packages (their hashes are checked), automatically.
+   With a key in `keys/` (`tools/secureboot/make_signing_key.sh`) the boot
+   loader is signed for Secure Boot. Without one, make says it isn't.
 4. This creates `kovalen.iso`. Your Windows drives are under `/mnt/`, e.g.
    `/mnt/c/Users/<you>/`, so you can keep the project there and point VMware
    at the ISO directly.
@@ -993,6 +1008,21 @@ and on a q35 machine with an Intel IOMMU and QEMU's `edu` test device
 (`make test-iommu`). The second run proves that every driver still works
 when each device may reach only its own memory, and a test makes the
 `edu` device write outside its memory to see the IOMMU stop it.
+
+**The Secure Boot chain** is tested end to end:
+
+```bash
+make test-secureboot
+```
+
+It boots `kovalen.iso`, signed with a throwaway key, in QEMU with OVMF in
+Secure Boot mode with Microsoft's keys. The throwaway certificate is put
+into shim's MokList, as MokManager would after the owner enrolled it. The
+signed stick must boot and log `Verified boot: yes`. A changed kernel, a
+changed program, a changed `limine.conf` and an unsigned boot loader must
+each be refused. With Secure Boot off, it must still boot. It takes about
+35 seconds. `make test` runs it as well, and says `SKIPPED` if `ovmf`,
+`sbsigntool` or `virt-fw-vars` are missing.
 
 **The hardware matrix** tests the whole boot, not the parts:
 

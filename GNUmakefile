@@ -25,6 +25,22 @@ LIMINE_DIR := limine
 # the same ISO. Change it deliberately, then test.
 LIMINE_VERSION := v9.6.7-binary
 
+# --- Secure Boot (docs/SECURE_BOOT.md, PLAN.md S9) ---------------------------
+# shim and MokManager, Microsoft-signed, from Debian's packages: downloaded
+# with checked hashes the first time (tools/fetch_shim.sh) into SHIM_DIR,
+# which git ignores. shim starts Limine, signed with the OWNER'S key:
+#   KOVALEN_SIGNING_KEY   the private key (PEM)     - from the environment
+#   KOVALEN_SIGNING_CERT  its certificate (PEM)       or the make command line
+# tools/secureboot/make_signing_key.sh makes a pair in keys/ (ignored by
+# git), where make also looks by itself. Without a key the ISO has the same
+# files, with Limine unsigned: it boots with Secure Boot off, and make says
+# so. Either way limine.conf lists every file's BLAKE2B hash and its own
+# hash is enrolled in Limine, so a changed file is refused.
+SHIM_DIR := shim
+SHIM_FILES := $(SHIM_DIR)/shimx64.efi $(SHIM_DIR)/mmx64.efi
+KOVALEN_SIGNING_KEY  ?= $(wildcard keys/kovalen-mok.key)
+KOVALEN_SIGNING_CERT ?= $(wildcard keys/kovalen-mok.crt)
+
 # -----------------------------------------------------------------------------
 # Compiler flags. A kernel is NOT a normal program, so we must switch off
 # many things the compiler normally assumes are available.
@@ -145,7 +161,7 @@ FIRMWARE     += $(wildcard firmware/LICENCE.iwlwifi_firmware)
 endif
 PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
 
-.PHONY: all test test-plain test-iommu hw-matrix run clean distclean
+.PHONY: all test test-plain test-iommu test-secureboot test-secureboot-if-possible hw-matrix run clean distclean
 # Keep the intermediate object files (make would delete them otherwise).
 .SECONDARY:
 
@@ -283,13 +299,33 @@ define make_conf
 	@for firmware in $(notdir $(FIRMWARE)); do \
 	    echo "    module_path: boot():/boot/firmware/$$firmware" >> $(2).modules; \
 	done
-	@touch $(2).modules
+	@echo "    module_path: boot():/boot/limine/hashes.b2" >> $(2).modules
 	@awk -v modules=$(2).modules \
 	    '{ print } /^[ \t]*path:[ \t]*boot\(\):\/boot\/kernel\.elf/ \
 	       { while ((getline line < modules) > 0) print line; close(modules) }' \
-	    $(1) > $(2)
-	@rm -f $(2).modules
+	    $(1) > $(2).plain
+	@tools/secureboot/add_hashes.sh $(2).plain build/hashes.b2 > $(2).new
+	@mv -f $(2).new $(2)
+	@rm -f $(2).modules $(2).plain
 endef
+
+# The BLAKE2B hash of every boot file, under its path on the stick (b2sum's
+# format). make_conf appends each hash to its line in limine.conf, and the
+# list itself goes onto the stick as /boot/limine/hashes.b2, so the kernel
+# can check every file once more (src/boot/verified_boot.c).
+build/hashes.b2: build/kernel.elf $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) \
+                 build/firmware.list GNUmakefile
+	@mkdir -p build
+	@{ printf '%s  /boot/kernel.elf\n' "$$(b2sum < build/kernel.elf | cut -d' ' -f1)"; \
+	   for f in $(PROGRAM_ELFS); do \
+	       printf '%s  /boot/bin/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
+	   for f in $(RESOURCES); do \
+	       printf '%s  /boot/res/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
+	   for f in $(DEFAULTS); do \
+	       printf '%s  /boot/res/defaults/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
+	   for f in $(FIRMWARE); do \
+	       printf '%s  /boot/firmware/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
+	} > $@.new && mv -f $@.new $@
 
 # Which firmware files there are: rewritten only when the list changes, so
 # deleting firmware/ also rebuilds the ISOs (without it).
@@ -299,10 +335,10 @@ build/firmware.list: FORCE
 .PHONY: FORCE
 FORCE:
 
-build/limine.conf: limine.conf GNUmakefile $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) build/firmware.list
+build/limine.conf: limine.conf GNUmakefile build/hashes.b2 tools/secureboot/add_hashes.sh
 	$(call make_conf,limine.conf,$@)
 
-build/limine-test.conf: tests/limine-test.conf GNUmakefile $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) build/firmware.list
+build/limine-test.conf: tests/limine-test.conf GNUmakefile build/hashes.b2 tools/secureboot/add_hashes.sh
 	$(call make_conf,tests/limine-test.conf,$@)
 
 # --- download Limine (the bootloader) once ----------------------------------
@@ -313,6 +349,20 @@ $(LIMINE_DIR):
 	    --branch=$(LIMINE_VERSION) --depth=1 $(LIMINE_DIR)
 	$(MAKE) -C $(LIMINE_DIR)
 
+# --- download shim and MokManager (Secure Boot) once ---------------------------
+# Debian's signed packages, every file checked against its SHA-256.
+$(SHIM_FILES) &: tools/fetch_shim.sh
+	SHIM_DIR=$(SHIM_DIR) tools/fetch_shim.sh
+	@touch $(SHIM_FILES)
+
+# Which key signs (rewritten only when that changes, so a new key, or none,
+# rebuilds the ISO).
+SIGNING_ID = $(KOVALEN_SIGNING_KEY) $(KOVALEN_SIGNING_CERT) $(if $(KOVALEN_SIGNING_CERT),$(shell \
+             sha256sum $(KOVALEN_SIGNING_CERT) 2>/dev/null | cut -d' ' -f1))
+build/signing.list: FORCE
+	@mkdir -p build
+	@echo "$(SIGNING_ID)" | cmp -s - $@ || echo "$(SIGNING_ID)" > $@
+
 # --- step 5: build a bootable ISO -------------------------------------------
 # make_iso(config file, output iso): the normal ISO and the test ISO contain
 # the SAME kernel; only limine.conf differs. Each ISO is staged in its OWN
@@ -321,13 +371,16 @@ $(LIMINE_DIR):
 # on the kernel command line).
 # The ISO works on both old-style BIOS and modern UEFI firmware, so it does
 # not matter which firmware type you pick for your VMware virtual machine.
+# tools/secureboot/pack_iso.sh adds the UEFI boot loaders (shim, Limine
+# with an SBAT section, its config's hash enrolled and - with a key - its
+# signature, MokManager) and makes the image. make_iso's third argument,
+# when given, marks a test image: no note about signing.
 iso_root_of = build/iso_root-$(basename $(notdir $(1)))
 
 define make_iso
 	@echo "  ISO  $(2)"
 	@rm -rf $(call iso_root_of,$(2))
-	@mkdir -p $(call iso_root_of,$(2))/boot/limine $(call iso_root_of,$(2))/boot/bin $(call iso_root_of,$(2))/boot/res \
-	          $(call iso_root_of,$(2))/EFI/BOOT
+	@mkdir -p $(call iso_root_of,$(2))/boot/limine $(call iso_root_of,$(2))/boot/bin $(call iso_root_of,$(2))/boot/res
 	@cp build/kernel.elf $(call iso_root_of,$(2))/boot/kernel.elf
 	@cp $(PROGRAM_ELFS) $(call iso_root_of,$(2))/boot/bin/
 	$(if $(RESOURCES),@cp $(RESOURCES) $(call iso_root_of,$(2))/boot/res/)
@@ -336,23 +389,23 @@ define make_iso
 	$(if $(FIRMWARE),@mkdir -p $(call iso_root_of,$(2))/boot/firmware && \
 	    cp $(FIRMWARE) $(call iso_root_of,$(2))/boot/firmware/)
 	@cp $(1) $(call iso_root_of,$(2))/boot/limine/limine.conf
+	@cp build/hashes.b2 $(call iso_root_of,$(2))/boot/limine/hashes.b2
 	@cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
-	   $(LIMINE_DIR)/limine-uefi-cd.bin $(call iso_root_of,$(2))/boot/limine/
-	@cp $(LIMINE_DIR)/BOOTX64.EFI $(call iso_root_of,$(2))/EFI/BOOT/
-	@xorriso -as mkisofs -R -r -J \
-	    -b boot/limine/limine-bios-cd.bin \
-	    -no-emul-boot -boot-load-size 4 -boot-info-table -hfsplus \
-	    -apm-block-size 2048 --efi-boot boot/limine/limine-uefi-cd.bin \
-	    -efi-boot-part --efi-boot-image --protective-msdos-label \
-	    $(call iso_root_of,$(2)) -o $(2) 2>/dev/null
-	@./$(LIMINE_DIR)/limine bios-install $(2) >/dev/null 2>&1
+	   $(call iso_root_of,$(2))/boot/limine/
+	@LIMINE_DIR=$(LIMINE_DIR) SHIM_DIR=$(SHIM_DIR) PACK_QUIET=$(if $(3),1,0) \
+	    KOVALEN_SIGNING_KEY=$(KOVALEN_SIGNING_KEY) KOVALEN_SIGNING_CERT=$(KOVALEN_SIGNING_CERT) \
+	    tools/secureboot/pack_iso.sh $(call iso_root_of,$(2)) $(2)
 endef
 
-kovalen.iso: build/kernel.elf build/limine.conf $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) build/firmware.list | $(LIMINE_DIR)
+ISO_INPUTS := build/kernel.elf build/hashes.b2 $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) \
+              build/firmware.list $(SHIM_FILES) build/signing.list tools/secureboot/pack_iso.sh \
+              $(KOVALEN_SIGNING_KEY) $(KOVALEN_SIGNING_CERT)
+
+kovalen.iso: build/limine.conf $(ISO_INPUTS) | $(LIMINE_DIR)
 	$(call make_iso,build/limine.conf,$@)
 
-build/kovalen-test.iso: build/kernel.elf build/limine-test.conf $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) build/firmware.list | $(LIMINE_DIR)
-	$(call make_iso,build/limine-test.conf,$@)
+build/kovalen-test.iso: build/limine-test.conf $(ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-test.conf,$@,test)
 
 # --- automated tests ---------------------------------------------------------
 # Boots the test ISO in QEMU with no window. The kernel runs all its tests,
@@ -370,6 +423,24 @@ test-plain: build/kovalen-test.iso
 # (After test-plain when both run: they share the disk images in build/.)
 test-iommu: build/kovalen-test.iso | $(if $(filter test,$(MAKECMDGOALS)),test-plain)
 	TEST_IOMMU=1 tests/run-tests.sh build/kovalen-test.iso
+
+# The Secure Boot chain, end to end (tests/secureboot-test.sh): kovalen.iso's
+# files signed with a throwaway key, booted in QEMU on OVMF with Secure
+# Boot on and Microsoft's keys; the throwaway certificate is put into
+# shim's MokList, as MokManager would after the owner enrolled it. A
+# signed chain must boot and report itself verified; a changed kernel,
+# module or limine.conf and an unsigned Limine must each be refused; with
+# Secure Boot off it must boot as before. Needs the ovmf package,
+# sbsigntool, and virt-fw-vars (python3-virt-firmware; else fetched into
+# build/ with pip).
+test-secureboot: kovalen.iso
+	tests/secureboot-test.sh build/iso_root-kovalen
+
+# make test runs it too (about 35 s), after the QEMU tests, but only says
+# SKIPPED when a tool it needs is not installed.
+test-secureboot-if-possible: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-plain test-iommu)
+	SB_SKIP_MISSING=1 tests/secureboot-test.sh build/iso_root-kovalen
+test: test-secureboot-if-possible
 
 # Host-side fuzzing of the disk, partition, USB and ELF parsers; adds
 # fuzz-check-storage to `make test` and the `make fuzz` target.
@@ -415,15 +486,14 @@ build/limine-matrix.conf: build/limine.conf
 build/limine-matrix-console.conf: build/limine-matrix.conf
 	@{ echo "default_entry: 2"; cat $<; } > $@
 build/limine-matrix-nodesktop.conf: build/limine-matrix.conf
-	@grep -v 'boot/bin/desktop$$' $< > $@
+	@grep -Ev 'boot/bin/desktop(#[0-9a-f]+)?$$' $< > $@
 
 # One rule for all three ISOs (they always change together).
 build/kovalen-matrix.stamp: build/limine-matrix.conf build/limine-matrix-console.conf \
-                            build/limine-matrix-nodesktop.conf build/kernel.elf \
-                            $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) build/firmware.list | $(LIMINE_DIR)
-	$(call make_iso,build/limine-matrix.conf,build/kovalen-matrix.iso)
-	$(call make_iso,build/limine-matrix-console.conf,build/kovalen-matrix-console.iso)
-	$(call make_iso,build/limine-matrix-nodesktop.conf,build/kovalen-matrix-nodesktop.iso)
+                            build/limine-matrix-nodesktop.conf $(ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-matrix.conf,build/kovalen-matrix.iso,test)
+	$(call make_iso,build/limine-matrix-console.conf,build/kovalen-matrix-console.iso,test)
+	$(call make_iso,build/limine-matrix-nodesktop.conf,build/kovalen-matrix-nodesktop.iso,test)
 	@touch $@
 
 hw-matrix: build/kovalen-matrix.stamp
@@ -438,7 +508,7 @@ clean:
 	rm -rf build kovalen.iso
 
 distclean: clean
-	rm -rf $(LIMINE_DIR)
+	rm -rf $(LIMINE_DIR) $(SHIM_DIR)
 
 # Header dependencies written by gcc -MMD (ignored if they don't exist yet).
 -include $(OBJECTS:.o=.d) $(USER_LIB_OBJECTS:.o=.d) \

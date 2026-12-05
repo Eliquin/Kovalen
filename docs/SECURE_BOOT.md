@@ -1,0 +1,333 @@
+# Secure Boot and verified boot
+
+Kovalen can check that nothing on its boot stick was changed, for example
+by malware on the Windows side of the laptop. This page explains how that
+works, and then, step by step, how to turn it on for the Lenovo Legion 5.
+
+You don't have to use it. With Secure Boot off, Kovalen boots exactly as
+before, and it still checks every file's fingerprint.
+
+## How it works, in plain words
+
+Starting Kovalen happens in steps. Each step checks the next one before
+running it:
+
+1. **The laptop's firmware** (what F2 opens) runs only programs signed by
+   a company it trusts, which is Microsoft on every normal PC. That is what
+   "Secure Boot" means.
+2. **shim** is a small program that Microsoft signed, for Linux
+   distributions. Kovalen uses Debian's copy, which the build downloads and
+   checks. shim runs only programs signed by Microsoft, by Debian, or by a
+   key **you** added to it once (your "MOK", Machine Owner Key).
+3. **Limine** is Kovalen's boot loader, signed with your key. The
+   fingerprint of its settings file (`limine.conf`) is built into Limine.
+   That file lists the fingerprint (a BLAKE2B hash) of the kernel and of
+   every other file Limine loads. If a single byte of any of them differs,
+   Limine stops.
+4. **The kernel** checks every file once more against its own list, and
+   writes what it found in the log and the System Monitor.
+
+So with Secure Boot on, changing any file on the stick (the kernel, a
+program, the settings, or Limine itself) means the laptop refuses to boot
+it, and shows a message saying so. With Secure Boot off, steps 3 and 4
+still happen. But someone who changed Limine itself, or Limine together
+with its settings, would not be noticed. So "off" means "checked, but
+not sealed".
+
+### What runs where
+
+| File on the stick | What it is | Signed by |
+|---|---|---|
+| `EFI/BOOT/BOOTX64.EFI` | shim 16.1 from Debian package `shim-signed` 1.51+16.1-2 | Microsoft |
+| `EFI/BOOT/mmx64.efi` | MokManager (the blue screen for enrolling keys), from `shim-helpers-amd64-signed` 1+16.1+2 | Debian (checked by shim) |
+| `EFI/BOOT/grubx64.efi` | Limine 9.6.7, with an added SBAT section and its config's hash built in. shim starts whatever is called `grubx64.efi` | your key |
+| `KOVALEN.CER` | your certificate (public), for MokManager | - |
+| `boot/limine/limine.conf` | the menu, with every file's hash | its hash is in Limine |
+| `boot/limine/hashes.b2` | the same hashes, for the kernel's own check | its hash is in limine.conf |
+
+`tools/fetch_shim.sh` downloads the two Debian packages and checks their
+SHA-256 hashes, and those of the files inside, against fixed values. If
+Debian's mirror no longer has them, it uses snapshot.debian.org instead.
+Nothing from them is stored in git. Debian's `fbx64.efi` is left out on
+purpose: it would write boot entries into the firmware.
+
+## Building a signed stick
+
+On the build computer (Linux or WSL), one time:
+
+```bash
+sudo apt install sbsigntool mtools openssl
+tools/secureboot/make_signing_key.sh
+```
+
+This makes `keys/kovalen-mok.key` (the **private** key, never share it),
+`keys/kovalen-mok.crt` and `keys/kovalen-mok.cer`. Git ignores `keys/`.
+The script prints the key's fingerprint. Write down the first few
+characters, because MokManager shows the same fingerprint when you
+enroll the key.
+
+Then `make` as always. It finds the key in `keys/` by itself and prints
+
+```
+  SIGN kovalen.iso: boot loader signed with kovalen-mok.crt
+```
+
+A key kept somewhere else is given with
+`make KOVALEN_SIGNING_KEY=/path/key.pem KOVALEN_SIGNING_CERT=/path/cert.pem`.
+Without a key, make builds the same stick unsigned and says so:
+
+```
+  NOTE kovalen.iso: NOT SIGNED - no KOVALEN_SIGNING_KEY/KOVALEN_SIGNING_CERT.
+```
+
+An unsigned stick boots with Secure Boot off. With Secure Boot on, shim
+refuses it.
+
+## Keeping the key
+
+Whoever has the private key can make your laptop boot their own program,
+once that key is enrolled. If you lose the key, you can't sign new builds
+with it: you make a new key and enroll it (step 5 again), and that's all.
+Nothing breaks. Choosing where the key lives is your decision. Some
+options, from simplest to strongest:
+
+- **On your own build computer only** (`keys/` in the WSL folder), plus a
+  copy on a USB stick kept in a drawer. Simple. The key is as safe as that
+  computer.
+- **In a password manager** (as a file attachment or secure note). Builds
+  in throwaway containers, such as cloud sessions where the build
+  computer is new every time, get it through a secret setting for the two
+  variables `KOVALEN_SIGNING_KEY` and `KOVALEN_SIGNING_CERT` (a path to a
+  file written from the secret). The key then exists wherever that secret
+  is readable.
+- **Encrypted at rest**: keep only an encrypted copy (for example
+  `openssl pkey -aes256`, or `gpg -c`) and decrypt it into a temporary
+  file just for the build. This protects a stolen copy but adds a step.
+- **A hardware token** (a smart card or security key that does PIV or
+  PKCS#11). The key can never be copied off it. `sbsign` can use one
+  (`--engine pkcs11`), but Kovalen's build does not support that yet.
+
+In every case, **never** commit the key, never put it on the boot stick,
+and never paste it into a chat or an issue.
+
+If the key may have leaked, remove it from the laptop (see "Undoing
+everything" below), make a new one, and enroll the new one.
+
+## Turning it on: step by step (Lenovo Legion 5, Windows)
+
+Read all the steps once before starting. You need: the laptop, a USB
+stick you can erase, and about 20 minutes.
+
+### 1. BitLocker: save the recovery key first
+
+Changing the Secure Boot setting can make Windows ask for its **BitLocker
+recovery key** at the next start. That is a 48-digit number, and without
+it Windows' files can't be read. So, first:
+
+1. In Windows, press Start, type **Manage BitLocker**, and open it. On
+   Windows Home there is no BitLocker; open **Settings → Privacy &
+   security → Device encryption** instead.
+2. If it says **BitLocker off** / **Device encryption off**, go to step 2.
+3. If it is on, choose **Back up your recovery key** and save it
+   somewhere **outside this laptop**: print it, or save it to your
+   Microsoft account (it is then at https://aka.ms/myrecoverykey,
+   readable from your phone). Check that you can actually see it there.
+4. Then, just before going into the firmware settings (step 4), choose
+   **Suspend protection** in Manage BitLocker. Windows turns it back on
+   by itself after the next Windows start. (On Device encryption there is
+   no suspend button. Just have the key ready.)
+
+### 2. Check what Secure Boot is set to now
+
+Press Start, type **msinfo32**, and open **System Information**. On the
+first page, look at:
+
+- **BIOS Mode**: must say **UEFI**. If it says "Legacy", stop here: this
+  guide is not for that.
+- **Secure Boot State**: **On** or **Off**. Write it down. That is what
+  you go back to if you undo everything.
+
+### 3. Write the stick
+
+Build Kovalen with your key (see "Building a signed stick"). Then write
+`kovalen.iso` to the USB stick. **This erases everything on the stick**,
+including Kovalen's accounts and files if it already held them, so copy
+anything you need first.
+
+- With **Rufus** (https://rufus.ie): choose the stick and the ISO, and
+  press START. When Rufus asks how to write the image, choose
+  **"Write in DD Image mode"**, not ISO mode. ISO mode makes a different
+  stick, with Rufus's own boot files.
+- Or with **balenaEtcher**, which always writes the image as it is.
+
+Do not change, add or remove anything on the stick afterwards. A changed
+file is exactly what the checks refuse.
+
+### 4. Turn on Secure Boot in the firmware settings (F2)
+
+1. Shut the laptop down completely (Start → Power → Shut down).
+2. Press the power button and immediately tap **F2** until the setup
+   screen appears. (Or use the small **Novo** pinhole button and choose
+   "BIOS Setup".)
+3. Go to the **Security** tab and find **Secure Boot**.
+4. Set **Secure Boot** to **Enabled**. Change **nothing else** there.
+
+   **Never choose "Reset to Setup Mode", "Clear All Secure Boot Keys",
+   "Delete All Keys" or anything similar.** Those remove Microsoft's keys
+   from the laptop: then Windows itself won't start with Secure Boot on,
+   and getting it back means "Restore Factory Keys". Kovalen never needs
+   the firmware's keys changed. Your key goes into shim, not into the
+   firmware.
+
+5. If the Security tab has an option named **"Allow Microsoft 3rd Party
+   UEFI CA"**, it must be **Enabled**. shim is signed with that Microsoft
+   key. (Many Legion 5 models from 2021 don't show this option and
+   always allow it.)
+6. Check that **Boot → USB Boot** is Enabled.
+7. **Exit → Save Changes and Exit** (or F10, then Yes).
+
+### 5. Enroll your key at the blue MokManager screen
+
+1. With the stick plugged in, restart and tap **F12** for the boot menu.
+   Choose the USB stick (its "EFI USB Device" line).
+2. The first time, shim doesn't know your key yet. It shows, for a moment,
+
+   ```
+   Verification failed: (0x1A) Security Violation
+   ```
+
+   and then opens a **blue screen: MokManager**. Press a key when it says
+   "Press any key to perform MOK management". It waits only about 10
+   seconds; if you miss it, the laptop goes on to the next boot device,
+   so just start again from 5.1.
+3. Choose **Enroll key from disk**.
+4. Choose the USB stick (it is listed by a long path; it's usually the
+   one with `KOVALEN` in it), then the file **KOVALEN.CER**.
+5. Choose **View key 0** and check that the fingerprint matches the one
+   `make_signing_key.sh` printed. Press a key to go back, then choose
+   **Continue**.
+6. "Enroll the key(s)?" → **Yes**.
+7. Choose **Reboot**.
+8. Tap **F12** again and choose the stick. This time Kovalen starts, with
+   no message from shim.
+
+That's it. From now on the laptop boots your signed sticks with Secure
+Boot on, and Windows boots as before.
+
+### 6. Check that it worked
+
+In Kovalen, open the **System Monitor**. On **Summary**, the line
+**Boot security** says
+
+```
+Verified (Secure Boot on, 95 files)
+```
+
+(the number of files may differ). The shell's `log` command shows the
+same, in the kernel's own words:
+
+```
+Secure Boot: on - the firmware checked the boot loader's signature
+Boot files: 95 checked against their BLAKE2B hashes, all match
+Verified boot: yes - signed boot loader, enrolled config, every file's hash checked
+```
+
+With Secure Boot off you would see `Secure Boot: off` and
+`Verified boot: partly - ...`, and Summary would say
+`Files checked (Secure Boot off)`.
+
+## What a refused boot looks like
+
+A refused boot is the protection working. Nothing is damaged, and Windows
+still starts normally (choose Windows Boot Manager in F12, or unplug the
+stick).
+
+- **shim refuses Limine**: `Verification failed: (0x1A) Security
+  Violation`, then the blue MokManager screen. It means Limine was not
+  signed with an enrolled key: an unsigned build, a build signed with a
+  new key, or a boot loader someone replaced. If you didn't expect it,
+  don't enroll anything. Choose **Continue boot** or just power off, and
+  write the stick again from a build you trust.
+- **Limine refuses a file**: a Limine error screen saying
+
+  ```
+  Blake2b hash for URI `boot():/boot/kernel.elf` does not match!
+  ```
+
+  (or another file's name), or
+
+  ```
+  !!! CHECKSUM MISMATCH FOR CONFIG FILE !!!
+  ```
+
+  for the settings. Something changed the stick after it was written.
+  Write it again from a fresh build.
+- **The kernel leaves a file out**: if a file somehow got past Limine,
+  the kernel logs `Boot files: <file> does NOT match its hash - left out`,
+  System Monitor's Summary shows **CHANGED FILES** in red, and
+  Diagnostics lists it as a problem.
+- **shim refuses itself** (`SBAT self-check failed` or `Security Policy
+  Violation`). This happens if another system, for example a Linux
+  update, told the firmware that this version of shim is no longer
+  trusted. A newer Kovalen build, with a newer shim, fixes it. Until then,
+  boot with Secure Boot off. (PLAN.md K130.)
+- **The laptop stops right after "Asking the firmware about Secure Boot"**.
+  The firmware's own code hung while Kovalen asked it one question. Choose
+  the menu entry **Kovalen (don't ask the firmware about Secure Boot)**.
+  Everything else is still checked, and please report it.
+
+## Undoing everything
+
+Kovalen itself never writes anything into the firmware. What the steps
+above changed is: the Secure Boot setting (step 4), and your key in shim's
+list (step 5, written by MokManager when you said Yes). shim also keeps a
+note of which old boot loaders are no longer trusted (`SbatLevel`). That
+note doesn't affect Windows.
+
+- **Secure Boot off again**: F2 → Security → Secure Boot → **Disabled** →
+  save. Suspend BitLocker first, as in step 1. Kovalen keeps booting, with
+  the files still checked.
+- **Remove your key from shim**: MokManager only offers to delete a key
+  when a request is waiting, and that request is made with `mokutil`, a
+  Linux tool. Kovalen never writes firmware variables, so it can't. Boot
+  an Ubuntu live stick (it brings shim, MokManager and mokutil), choose
+  "Try Ubuntu", open a terminal, copy `KOVALEN.CER` from the Kovalen
+  stick, and run
+
+  ```bash
+  sudo mokutil --delete KOVALEN.CER
+  ```
+
+  It asks for a one-time password. Restart: the blue MokManager screen
+  appears. Choose **Delete MOK → Yes**, type that password, then
+  **Reboot**. (`sudo mokutil --reset` removes every enrolled key
+  instead.)
+- **Leaving the key enrolled** is harmless if you stop using Kovalen. It
+  only lets shim start programs signed by your key, and only as long as
+  nobody else has that key.
+
+## For developers
+
+- `make test-secureboot` builds `kovalen.iso`, signs a copy with a
+  throwaway key, and boots it in QEMU on OVMF, with Secure Boot on and
+  Microsoft's keys. The throwaway certificate is put into shim's MokList
+  beforehand (`virt-fw-vars --add-mok`), which is what MokManager does on
+  the laptop. The firmware's own key list (db) is not changed. A signed
+  stick must report `Verified boot: yes`. A changed kernel, a changed
+  program and a changed `limine.conf` must each be refused by Limine, and
+  an unsigned Limine by shim. With Secure Boot off, both sticks boot with
+  `Verified boot: partly`. `make test` runs it too, and prints `SKIPPED`
+  if `ovmf`, `sbsigntool` or `virt-fw-vars` are missing.
+- `tools/secureboot/pack_iso.sh` makes the image: SBAT section, `limine
+  enroll-config`, signing (last), the FAT boot image, xorriso.
+- `tools/secureboot/add_hashes.sh` appends the hashes to `limine.conf`.
+  `src/boot/verified_boot.c` is the kernel's own check, and
+  `src/boot/efi_vars.c` the read-only Secure Boot question: one call to
+  the firmware's `GetVariable` for `SecureBoot`, `SetupMode` and shim's
+  `MokSBStateRT`, behind a page-table switch and a guard that turns a
+  crash in the firmware into "unknown".
+- The boot option `efivars=off` skips that call.
+- The System Monitor reads it all from `SYS_HWINFO` `HWINFO_SYSTEM`,
+  version 2 (`src/abi/hwinfo.h`). A program that asks with version 1's
+  size gets version 1, unchanged.
+- Debt: PLAN.md K130-K134.
