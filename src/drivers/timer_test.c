@@ -60,6 +60,45 @@ KTEST(tsc_offset_estimate_takes_the_middle_of_the_round_trip)
     KCHECK_EQ(tsc_offset_estimate(UINT64_MAX - 9, 5, 10), 5);
 }
 
+/* K83: when IA32_TSC_ADJUST is written, and what is written. */
+KTEST(tsc_adjust_is_written_only_on_real_hardware_that_has_it)
+{
+    KCHECK_EQ(tsc_adjust_choose(false, true, false), TSC_ADJUST_NOT_NEEDED);
+    KCHECK_EQ(tsc_adjust_choose(false, false, true), TSC_ADJUST_NOT_NEEDED);
+    KCHECK_EQ(tsc_adjust_choose(true, false, false), TSC_ADJUST_NO_MSR);
+    KCHECK_EQ(tsc_adjust_choose(true, false, true), TSC_ADJUST_NO_MSR);
+    KCHECK_EQ(tsc_adjust_choose(true, true, true), TSC_ADJUST_VIRTUAL);
+    KCHECK_EQ(tsc_adjust_choose(true, true, false), TSC_ADJUST_WRITE);
+    /* Every software-only case says why; nothing to say otherwise. */
+    KCHECK(tsc_adjust_reason(TSC_ADJUST_NO_MSR)[0] != '\0');
+    KCHECK(tsc_adjust_reason(TSC_ADJUST_VIRTUAL)[0] != '\0');
+    KCHECK(tsc_adjust_reason(TSC_ADJUST_NO_EFFECT)[0] != '\0');
+    KCHECK_EQ(tsc_adjust_reason(TSC_ADJUST_WRITE)[0], '\0');
+}
+
+KTEST(tsc_adjust_arithmetic_with_the_legion_offsets)
+{
+    /* The Legion 5's application processors (K82): about 4 032 841 600
+     * counts (1.6 s) from processor 0's. The register moves the counter by
+     * the change written, so the new value is the old one plus the offset,
+     * in either direction and across the 64-bit wrap of the register. */
+    const int64_t legion = -4032841600ll;
+    KCHECK_EQ(tsc_adjust_target(0, legion), (uint64_t)legion);
+    KCHECK_EQ(tsc_adjust_target(5000000000ull, legion), 5000000000ull - 4032841600ull);
+    KCHECK_EQ(tsc_adjust_target((uint64_t)-100, 4032841600ll), 4032841500ull);
+    KCHECK_EQ(tsc_adjust_target(12345, 0), 12345);
+
+    /* Measured again after the write: within the error left - it worked;
+     * the same offset again - the write did nothing (an emulator). */
+    KCHECK(tsc_adjust_took_effect(legion, 20));
+    KCHECK(tsc_adjust_took_effect(legion, -32));
+    KCHECK(tsc_adjust_took_effect(-legion, 0));
+    KCHECK(!tsc_adjust_took_effect(legion, legion + 30));
+    KCHECK(!tsc_adjust_took_effect(-legion, -legion));
+    KCHECK(!tsc_adjust_took_effect(INT64_MIN, INT64_MIN));   /* no overflow */
+    KCHECK(tsc_adjust_took_effect(INT64_MIN, 0));
+}
+
 /* --- the calibration's choice ---------------------------------------------- */
 
 /* Six moments 10 ms apart for a TSC of `hz`, each read cleanly (100
@@ -288,6 +327,13 @@ KTEST(every_cpu_compared_its_tsc_with_the_boot_cpu)
         } else if (c->tsc_sync_state == TSC_SYNC_IN_STEP) {
             KCHECK_EQ(c->tsc_offset, 0);
         }
+        /* TSC_ADJUST moved a counter only where it was written, and the
+         * value left there is what the once-a-minute check expects. */
+        KCHECK(c->tsc_adjusted == 0 || c->tsc_adjust_choice == TSC_ADJUST_WRITE);
+        if (c->tsc_adjust_choice == TSC_ADJUST_WRITE || c->tsc_adjust_choice == TSC_ADJUST_NO_EFFECT)
+            KCHECK(c->tsc_adjust_watched);
+        if (c->tsc_adjust_watched)
+            KCHECK_EQ(c->tsc_adjust_repairs, 0);
     }
 }
 

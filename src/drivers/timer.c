@@ -920,15 +920,28 @@ void timer_init(void)
                   "and runs slow when interrupts are late");
 }
 
-void timer_cpu_clock_checked(uint32_t index, int sync_state, int64_t offset, uint64_t error)
+void timer_cpu_clock_checked(uint32_t index, int sync_state, int64_t offset, uint64_t error,
+                             int64_t adjusted, int adjust_choice)
 {
+    if (sync_state == TSC_SYNC_IN_STEP && adjusted != 0) {
+        klog_info("Processor %u: TSC set equal to processor 0's through TSC_ADJUST "
+                  "(it was %ld counts away; now within %lu)", index, adjusted, error);
+        return;
+    }
     if (sync_state == TSC_SYNC_IN_STEP) {
         klog_detail("Processor %u: TSC in step with processor 0 (within %lu counts)", index, error);
         return;
     }
+    if (sync_state == TSC_SYNC_CORRECTED && adjusted != 0) {
+        klog_info("Processor %u: TSC moved %ld counts through TSC_ADJUST; the %ld left "
+                  "(+/- %lu) corrected in software", index, adjusted, offset, error);
+        return;
+    }
     if (sync_state == TSC_SYNC_CORRECTED) {
+        const char *why = tsc_adjust_reason((enum tsc_adjust_choice)adjust_choice);
         klog_info("Processor %u: TSC is %ld counts away from processor 0's "
-                  "(+/- %lu); corrected", index, offset, error);
+                  "(+/- %lu); corrected in software%s%s%s", index, offset, error,
+                  why[0] ? " (" : "", why, why[0] ? ")" : "");
         return;
     }
     klog_warn("Processor %u: its TSC could not be compared with processor 0's", index);

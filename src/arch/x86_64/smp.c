@@ -255,7 +255,8 @@ uint32_t smp_start_others(const char **problem)
         uint64_t sync_flags = irq_save();
         enum tsc_sync_state sync = tsc_sync_master(c);
         irq_restore(sync_flags);
-        timer_cpu_clock_checked(c->index, sync, c->tsc_offset, c->tsc_sync_error);
+        timer_cpu_clock_checked(c->index, sync, c->tsc_offset, c->tsc_sync_error, c->tsc_adjusted,
+                                (int)c->tsc_adjust_choice);
         uint64_t deadline = timer_uptime_ms() + ONLINE_TIMEOUT_MS;
         while (!__atomic_load_n(&c->online, __ATOMIC_ACQUIRE) && timer_uptime_ms() < deadline)
             thread_sleep_ms(1);
@@ -316,6 +317,7 @@ void smp_timer_interrupt(void)
         sched_tick(timer_ticks());
     }
     sched_local_tick();
+    tsc_adjust_check(timer_ticks());        /* does something once a minute */
 }
 
 static void pause_if_asked(void);

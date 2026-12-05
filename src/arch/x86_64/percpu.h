@@ -109,6 +109,16 @@ struct cpu {
     volatile uint32_t  tsc_sync_state;  /* enum tsc_sync_state             */
     volatile uint64_t  tsc_sync_seq;
     volatile uint64_t  tsc_sync_value;
+    /* IA32_TSC_ADJUST (tsc.c, K83): how far the start-up moved the
+     * counter through it (0: not), what was decided (enum
+     * tsc_adjust_choice), and the value left there, which
+     * tsc_adjust_check() compares once a minute. */
+    int64_t            tsc_adjusted;
+    uint32_t           tsc_adjust_choice;
+    bool               tsc_adjust_watched;
+    uint64_t           tsc_adjust_value;
+    uint64_t           tsc_adjust_next_check;  /* uptime ms */
+    uint64_t           tsc_adjust_repairs;     /* times it was put back */
 
     /* CR4 as this CPU left user_mode_init(_cpu): which protections (SMEP,
      * SMAP, UMIP) it really has on. For the tests and crash reports. */

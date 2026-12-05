@@ -50,8 +50,11 @@
  * round with the shortest trip: under emulation one virtual CPU may be
  * stopped by the host in the middle of a round, which only makes THAT
  * round long. An offset smaller than the error counts as zero ("in
- * step"); a bigger one is kept and corrects every reading on that CPU.
- * The clock also refuses to go backwards (timer.c), whatever is left.
+ * step"). A bigger one is written into the counter itself through
+ * IA32_TSC_ADJUST where the CPU has it (below, "MAKING THE COUNTERS
+ * THEMSELVES AGREE"), and whatever remains is kept and corrects every
+ * reading on that CPU. The clock also refuses to go backwards (timer.c),
+ * whatever is left.
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -61,6 +64,7 @@
 #include "arch/x86_64/smp.h"
 #include "drivers/timer.h"
 #include "lib/panic.h"
+#include "lib/klog.h"
 
 #define TSC_SYNC_ROUNDS 32
 #define TSC_SYNC_DONE   UINT64_MAX     /* the new CPU's last word in seq */
@@ -72,6 +76,9 @@
  * stopped for tens of milliseconds, so both limits are generous. */
 #define TSC_SYNC_AP_SPINS   (1ull << 28)
 #define TSC_SYNC_MASTER_MS  1000
+
+#define MSR_TSC_ADJUST      0x3B
+#define TSC_ADJUST_CHECK_MS 60000      /* tsc_adjust_check(): once a minute */
 
 uint64_t tsc_read_synced(void)
 {
@@ -192,6 +199,63 @@ const char *tsc_sync_state_name(enum tsc_sync_state state)
     }
 }
 
+/* ------------------------------------------------------ TSC_ADJUST -- */
+
+bool tsc_has_adjust_msr(void)
+{
+    uint32_t max, eax, ebx, ecx, edx;
+    cpuid(0, &max, &ebx, &ecx, &edx);
+    if (max < 7)
+        return false;
+    cpuid(7, &eax, &ebx, &ecx, &edx);   /* sub-leaf 0 */
+    return (ebx & (1u << 1)) != 0;
+}
+
+static bool under_hypervisor(void)
+{
+    uint32_t eax, ebx, ecx, edx;
+    cpuid(1, &eax, &ebx, &ecx, &edx);
+    return (ecx & (1u << 31)) != 0;
+}
+
+enum tsc_adjust_choice tsc_adjust_choose(bool needed, bool has_msr, bool hypervisor)
+{
+    if (!needed)
+        return TSC_ADJUST_NOT_NEEDED;
+    if (!has_msr)
+        return TSC_ADJUST_NO_MSR;
+    if (hypervisor)
+        return TSC_ADJUST_VIRTUAL;
+    return TSC_ADJUST_WRITE;
+}
+
+uint64_t tsc_adjust_target(uint64_t current, int64_t offset)
+{
+    return current + (uint64_t)offset;  /* wraps like the register does */
+}
+
+static uint64_t distance_of(int64_t offset)
+{
+    return offset < 0 ? -(uint64_t)offset : (uint64_t)offset;
+}
+
+bool tsc_adjust_took_effect(int64_t before, int64_t after)
+{
+    return distance_of(after) <= distance_of(before) / 2;
+}
+
+const char *tsc_adjust_reason(enum tsc_adjust_choice choice)
+{
+    switch (choice) {
+    case TSC_ADJUST_NO_MSR:     return "the processor has no TSC_ADJUST";
+    case TSC_ADJUST_VIRTUAL:    return "virtual machine: left to the hypervisor";
+    case TSC_ADJUST_NO_EFFECT:  return "writing TSC_ADJUST had no effect";
+    default:                    return "";
+    }
+}
+
+/* ------------------------------------------------- the hand-shake -- */
+
 /* Publish a result. The first of the two sides to do it wins: the boot
  * CPU giving up (FAILED) and the new CPU finishing can't both count. */
 static bool publish(struct cpu *c, enum tsc_sync_state state)
@@ -201,48 +265,106 @@ static bool publish(struct cpu *c, enum tsc_sync_state state)
                                        __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
 }
 
-void tsc_sync_ap(struct cpu *c)
+/* The new CPU's side of one measurement: TSC_SYNC_ROUNDS rounds, the
+ * round with the shortest trip kept. *seq numbers the rounds across
+ * measurements (the boot CPU answers each odd number with the next one).
+ * False if the boot CPU stopped answering. */
+static bool measure(struct cpu *c, uint64_t *seq, int64_t *offset, uint64_t *error)
 {
-    KASSERT(!interrupts_enabled());
     uint64_t best_trip = UINT64_MAX;
     int64_t best_offset = 0;
-    bool answered = true;
-
-    for (uint64_t round = 0; round < TSC_SYNC_ROUNDS && answered; round++) {
+    for (uint64_t round = 0; round < TSC_SYNC_ROUNDS; round++) {
+        uint64_t ask = *seq + 1, answer = *seq + 2;
+        *seq += 2;
         uint64_t t0 = tsc_read_raw();
-        __atomic_store_n(&c->tsc_sync_seq, 2 * round + 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&c->tsc_sync_seq, ask, __ATOMIC_RELEASE);
         uint64_t spins = 0;
-        while (__atomic_load_n(&c->tsc_sync_seq, __ATOMIC_ACQUIRE) != 2 * round + 2) {
-            if (++spins > TSC_SYNC_AP_SPINS) {
-                answered = false;
-                break;
-            }
+        while (__atomic_load_n(&c->tsc_sync_seq, __ATOMIC_ACQUIRE) != answer) {
+            if (++spins > TSC_SYNC_AP_SPINS)
+                return false;
             cpu_relax();
         }
         uint64_t t1 = tsc_read_raw();
-        if (!answered)
-            break;
         uint64_t master = __atomic_load_n(&c->tsc_sync_value, __ATOMIC_RELAXED);
         if (t1 - t0 < best_trip) {
             best_trip = t1 - t0;
             best_offset = tsc_offset_estimate(t0, master, t1);
         }
     }
+    *offset = best_offset;
+    *error = best_trip / 2 + 1;
+    return true;
+}
 
-    uint64_t error = best_trip / 2 + 1;
-    uint64_t distance = best_offset < 0 ? (uint64_t)-best_offset : (uint64_t)best_offset;
+/*
+ * MAKING THE COUNTERS THEMSELVES AGREE (K83)
+ * The offset found above can be applied in software (every reading on
+ * this CPU adds it) or in the counter itself. Intel CPUs since Sandy
+ * Bridge and recent AMD ones (CPUID 7.0:EBX bit 1) have IA32_TSC_ADJUST
+ * (MSR 0x3B): writing it moves this CPU's TSC by the difference between
+ * the new and the old value, and the CPU counts on from there. So adding
+ * the measured offset to it makes this CPU's TSC read what the boot
+ * CPU's does - for everything that reads the TSC, not only our clock.
+ *
+ * Then we measure again: what remains (normally within the error) is
+ * corrected in software as before. If the write changed nothing (an
+ * emulator that ignores it), it is undone and the counter measured once
+ * more. Under a hypervisor we leave the register alone: the hypervisor
+ * runs the virtual TSC and may handle the register in its own way, and
+ * the software correction works the same there.
+ *
+ * Firmware may write the TSC later (system management mode); that moves
+ * TSC_ADJUST by the same amount, so tsc_adjust_check() compares it once a
+ * minute with what we left there and puts it back.
+ */
+void tsc_sync_ap(struct cpu *c)
+{
+    KASSERT(!interrupts_enabled());
+    uint64_t seq = 0;
+    int64_t offset = 0;
+    uint64_t error = 0;
+    bool answered = measure(c, &seq, &offset, &error);
+
+    bool needed = answered && distance_of(offset) > error;
+    bool has_msr = tsc_has_adjust_msr(), hypervisor = under_hypervisor();
+    enum tsc_adjust_choice choice = tsc_adjust_choose(needed, has_msr, hypervisor);
+    int64_t moved = 0;
+    if (choice == TSC_ADJUST_WRITE) {
+        uint64_t old = rdmsr(MSR_TSC_ADJUST);
+        wrmsr(MSR_TSC_ADJUST, tsc_adjust_target(old, offset));
+        int64_t remaining;
+        uint64_t remaining_error;
+        answered = measure(c, &seq, &remaining, &remaining_error);
+        if (answered && tsc_adjust_took_effect(offset, remaining)) {
+            moved = offset;
+            offset = remaining;
+            error = remaining_error;
+        } else {
+            wrmsr(MSR_TSC_ADJUST, old);
+            choice = TSC_ADJUST_NO_EFFECT;
+            if (answered)
+                answered = measure(c, &seq, &offset, &error);
+        }
+    }
+    if (has_msr && !hypervisor) {
+        c->tsc_adjust_value = rdmsr(MSR_TSC_ADJUST);
+        c->tsc_adjust_watched = true;
+    }
+
     enum tsc_sync_state state;
     if (!answered) {
         state = TSC_SYNC_FAILED;
-        best_offset = 0;
-    } else if (distance <= error) {
+        offset = 0;
+    } else if (distance_of(offset) <= error) {
         state = TSC_SYNC_IN_STEP;       /* the difference is within the noise */
-        best_offset = 0;
+        offset = 0;
     } else {
         state = TSC_SYNC_CORRECTED;
     }
-    c->tsc_offset = best_offset;
+    c->tsc_offset = offset;
     c->tsc_sync_error = answered ? error : 0;
+    c->tsc_adjusted = moved;
+    c->tsc_adjust_choice = (uint32_t)choice;
     if (!publish(c, state))
         c->tsc_offset = 0;              /* the boot CPU gave up first */
     __atomic_store_n(&c->tsc_sync_seq, TSC_SYNC_DONE, __ATOMIC_RELEASE);
@@ -251,34 +373,54 @@ void tsc_sync_ap(struct cpu *c)
 enum tsc_sync_state tsc_sync_master(struct cpu *c)
 {
     KASSERT(!interrupts_enabled());
-    uint64_t deadline = timer_uptime_ms() + TSC_SYNC_MASTER_MS;
-    for (uint64_t round = 0; round < TSC_SYNC_ROUNDS; round++) {
-        for (;;) {
-            uint64_t seq = __atomic_load_n(&c->tsc_sync_seq, __ATOMIC_ACQUIRE);
-            if (seq == 2 * round + 1)
-                break;
-            if (seq == TSC_SYNC_DONE)   /* it gave up on us */
-                goto finished;
-            if (timer_uptime_ms() > deadline)
-                goto give_up;
-            /* Other CPUs may ask us to forget address translations while
-             * we wait with interrupts off (smp.c): answer them. */
-            smp_service_requests();
-            cpu_relax();
-        }
-        __atomic_store_n(&c->tsc_sync_value, tsc_read_raw(), __ATOMIC_RELAXED);
-        __atomic_store_n(&c->tsc_sync_seq, 2 * round + 2, __ATOMIC_RELEASE);
+    /* Our own TSC_ADJUST is the reference the others are set against:
+     * note it once, for tsc_adjust_check(). */
+    struct cpu *self = this_cpu();
+    if (!self->tsc_adjust_watched && tsc_has_adjust_msr() && !under_hypervisor()) {
+        self->tsc_adjust_value = rdmsr(MSR_TSC_ADJUST);
+        self->tsc_adjust_watched = true;
     }
-finished:
-    while (__atomic_load_n(&c->tsc_sync_seq, __ATOMIC_ACQUIRE) != TSC_SYNC_DONE) {
+
+    /* Answer every round the new CPU asks for (it decides how many: one
+     * measurement, or three around a TSC_ADJUST write), until it says it
+     * is done, or the time is up. */
+    uint64_t deadline = timer_uptime_ms() + TSC_SYNC_MASTER_MS;
+    uint64_t answered = 0;
+    for (;;) {
+        uint64_t seq = __atomic_load_n(&c->tsc_sync_seq, __ATOMIC_ACQUIRE);
+        if (seq == TSC_SYNC_DONE)
+            return (enum tsc_sync_state)__atomic_load_n(&c->tsc_sync_state, __ATOMIC_ACQUIRE);
+        if ((seq & 1) != 0 && seq > answered) {
+            __atomic_store_n(&c->tsc_sync_value, tsc_read_raw(), __ATOMIC_RELAXED);
+            __atomic_store_n(&c->tsc_sync_seq, seq + 1, __ATOMIC_RELEASE);
+            answered = seq;
+            continue;
+        }
         if (timer_uptime_ms() > deadline)
-            goto give_up;
+            break;
+        /* Other CPUs may ask us to forget address translations while
+         * we wait with interrupts off (smp.c): answer them. */
         smp_service_requests();
         cpu_relax();
     }
-    return (enum tsc_sync_state)__atomic_load_n(&c->tsc_sync_state, __ATOMIC_ACQUIRE);
-
-give_up:
     publish(c, TSC_SYNC_FAILED);
     return (enum tsc_sync_state)__atomic_load_n(&c->tsc_sync_state, __ATOMIC_ACQUIRE);
+}
+
+void tsc_adjust_check(uint64_t now_ms)
+{
+    struct cpu *c = this_cpu();
+    if (!c->tsc_adjust_watched || now_ms < c->tsc_adjust_next_check)
+        return;
+    c->tsc_adjust_next_check = now_ms + TSC_ADJUST_CHECK_MS;
+    uint64_t now = rdmsr(MSR_TSC_ADJUST);
+    if (now == c->tsc_adjust_value)
+        return;
+    /* Someone else (firmware) wrote the TSC or TSC_ADJUST: put it back,
+     * which puts the counter back in step with the others. */
+    wrmsr(MSR_TSC_ADJUST, c->tsc_adjust_value);
+    c->tsc_adjust_repairs++;
+    klog_warn("Processor %u: its TSC was changed by %ld counts behind our back "
+              "(firmware?); set back through TSC_ADJUST",
+              c->index, (int64_t)(now - c->tsc_adjust_value));
 }

@@ -73,10 +73,12 @@ uint64_t timer_clock_read_ns(enum timer_clock clock);
 uint64_t timer_tsc_hz(void);
 const char *timer_tsc_rate_source(void);
 
-/* smp.c, after the start-up hand-shake of CPU `index` (tsc.h): logs it,
- * and if the clock is the TSC and that CPU's counter could not be
- * measured, moves the clock to a counter all CPUs share. */
-void timer_cpu_clock_checked(uint32_t index, int sync_state, int64_t offset, uint64_t error);
+/* smp.c, after the start-up hand-shake of CPU `index` (tsc.h): logs it
+ * (with what was moved through TSC_ADJUST, `adjusted`, and the enum
+ * tsc_adjust_choice), and if the clock is the TSC and that CPU's counter
+ * could not be measured, moves the clock to a counter all CPUs share. */
+void timer_cpu_clock_checked(uint32_t index, int sync_state, int64_t offset, uint64_t error,
+                             int64_t adjusted, int adjust_choice);
 
 /* ---- arithmetic, exposed for the tests ---- */
 
