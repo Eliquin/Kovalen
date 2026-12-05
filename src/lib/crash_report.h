@@ -13,6 +13,8 @@
  *   Last kernel messages:
  *     [  11.902] [ INFO ] Session: desktop started (process 1)
  *     ...
+ *   Watchdog: 2 event(s) (...); the last:   (drivers/sensors/watchdog.h)
+ *     [  40.120] hung thread: 'nvme0' ...
  *
  * Everything here works with the machine in a bad state: no locks, no
  * memory allocation, every pointer checked. Output goes to the screen

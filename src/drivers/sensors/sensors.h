@@ -10,6 +10,9 @@
  *   smbios_source.c   finding and mapping that table
  *   inventory.c       PCI, USB, ACPI, NVMe, interrupts, kernel facts,
  *                     put into the shapes of abi/hwinfo.h
+ *   watchdog.c        throttling, corrected machine checks, lockups,
+ *                     hung threads, interrupt storms, NVMe warnings
+ *                     (watchdog.h)
  *
  * The system call itself (argument checks, permissions, copying out) is
  * src/proc/syscall_hwinfo.c. Every structure is described in
@@ -60,6 +63,10 @@ uint64_t cpu_sensors_plan(const struct cpu_sensor_id *id);
  * answers; one that does not answer keeps its previous values, without
  * HWINFO_CORE_ANSWERED. May sleep. Never fails. */
 void cpu_sensors_read(struct hwinfo_cpu *out);
+
+/* This processor's plan (cpu_sensors_plan of what CPUID says), worked
+ * out once. For the watchdog, which reads the thermal registers too. */
+uint64_t cpu_sensors_current_plan(void);
 
 /* Called from every processor's local timer interrupt (smp.c): reads this
  * processor's registers if a request is waiting. A comparison otherwise. */

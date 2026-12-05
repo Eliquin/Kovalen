@@ -86,6 +86,31 @@ void nvme_warning_names(uint8_t bits, char *out, size_t size)
         snprintf(out, size, "none");
 }
 
+const char *wd_kind_name(uint32_t kind)
+{
+    switch (kind) {
+    case HWINFO_WD_THROTTLE:   return "Throttling";
+    case HWINFO_WD_MCE:        return "Machine check";
+    case HWINFO_WD_LOCKUP:     return "Soft lockup";
+    case HWINFO_WD_HUNG:       return "Hung thread";
+    case HWINFO_WD_STORM:      return "Interrupt storm";
+    case HWINFO_WD_NVME:       return "NVMe warning";
+    case HWINFO_WD_SUPPRESSED: return "Not logged";
+    default:                   return "Watchdog";
+    }
+}
+
+const char *irq_kind_name(uint8_t kind)
+{
+    switch (kind) {
+    case HWINFO_IRQ_LEGACY: return "legacy";
+    case HWINFO_IRQ_MSI:    return "MSI";
+    case HWINFO_IRQ_MSIX:   return "MSI-X";
+    case HWINFO_IRQ_OTHER:  return "message";
+    default:                return "?";
+    }
+}
+
 /* --------------------------------------------------------- the writer -- */
 
 struct writer {
@@ -200,6 +225,52 @@ size_t report_build(const struct snapshot *snap, const struct inventory *inv,
         format_value((enum unit)e->unit, e->value, a, sizeof a);
         put(&w, "  %s  %-40s %s -> %s at %s\n", text, e->name,
             status_name((enum status)e->from), status_name((enum status)e->to), a);
+    }
+
+    heading(&w, "Kernel watchdog");
+    if (!snap->wd_valid) {
+        put(&w, "Not available: this kernel does not answer HWINFO_WATCHDOG.\n");
+    } else {
+        put(&w, "Looked %lu times; %lu event(s) since the start.\n",
+            (unsigned long)snap->wd_rounds, (unsigned long)snap->wd_total);
+        put(&w, "Counts:       throttling %lu, machine checks %lu (corrected %lu, %u banks), "
+            "soft lockups %lu, hung threads %lu, interrupt storms %lu, NVMe warnings %lu, "
+            "not logged %lu\n",
+            (unsigned long)snap->wd_counts[HWINFO_WD_THROTTLE],
+            (unsigned long)snap->wd_counts[HWINFO_WD_MCE], (unsigned long)snap->wd_mca_corrected,
+            snap->wd_mca_banks, (unsigned long)snap->wd_counts[HWINFO_WD_LOCKUP],
+            (unsigned long)snap->wd_counts[HWINFO_WD_HUNG],
+            (unsigned long)snap->wd_counts[HWINFO_WD_STORM],
+            (unsigned long)snap->wd_counts[HWINFO_WD_NVME],
+            (unsigned long)snap->wd_counts[HWINFO_WD_SUPPRESSED]);
+        put(&w, "Thresholds:   soft lockup %u s, hung thread %u s, interrupt storm %u/s%s\n",
+            snap->wd_lockup_s, snap->wd_hung_s, snap->wd_storm_per_s,
+            (snap->wd_active & HWINFO_WD_ACTIVE(HWINFO_WD_THROTTLE)) ? ""
+                : "; throttling not readable here");
+        for (uint32_t i = 0; i < snap->wd_count; i++) {
+            const struct wd_event *e = &snap->wd_events[i];
+            format_duration(e->uptime_ms, a, sizeof a);
+            put(&w, "  +%-12s %-16s %s\n", a, wd_kind_name(e->kind), e->text);
+        }
+    }
+
+    heading(&w, "Interrupts by source");
+    if (snap->irq_source_count == 0) {
+        put(&w, "Not available: this kernel lists only the legacy lines (see Sensors).\n");
+    } else {
+        put(&w, "  %-32s %-8s %6s %4s %14s %12s\n", "Source", "Kind", "Vector", "CPU", "Count",
+            "Per second");
+        for (uint32_t i = 0; i < snap->irq_source_count; i++) {
+            const struct irq_source *src = &snap->irq_sources[i];
+            if (src->rate >= 0)
+                snprintf(a, sizeof a, "%ld", (long)(src->rate / 1000));
+            else
+                snprintf(a, sizeof a, "-");
+            put(&w, "  %-32s %-8s %6u %4u %14lu %12s\n", src->name, irq_kind_name(src->kind),
+                src->vector, src->cpu, (unsigned long)src->count, a);
+        }
+        if (snap->irq_source_total > snap->irq_source_count)
+            put(&w, "  (%u more not listed)\n", snap->irq_source_total - snap->irq_source_count);
     }
 
     heading(&w, "Inventory");

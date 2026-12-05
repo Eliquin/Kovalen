@@ -464,6 +464,12 @@ void terminate(char *field, size_t size)
 
 bool answer_ok(long rc, void *answer, size_t size, char *why, size_t why_size)
 {
+    return answer_ok_version(rc, answer, size, 1, why, why_size);
+}
+
+bool answer_ok_version(long rc, void *answer, size_t size, uint32_t newest, char *why,
+                       size_t why_size)
+{
     struct hwinfo_header *h = answer;
     if (rc < 0) {
         snprintf(why, why_size, "%s", error_name((int)-rc));
@@ -473,7 +479,7 @@ bool answer_ok(long rc, void *answer, size_t size, char *why, size_t why_size)
         snprintf(why, why_size, "the kernel answered %ld bytes", rc);
         return false;
     }
-    if (h->version != 1) {
+    if (h->version < 1 || h->version > newest) {
         snprintf(why, why_size, "an unknown layout (version %u)", h->version);
         return false;
     }

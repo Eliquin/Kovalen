@@ -12,6 +12,7 @@
 #include "sched/thread.h"
 #include "proc/process.h"
 #include "drivers/timer.h"
+#include "drivers/sensors/watchdog.h"
 #include "boot/build_info.h"
 #include "kernel.h"
 
@@ -77,4 +78,5 @@ void crash_report_context(void)
 
     kprintf_unlocked("Last kernel messages:\n");
     klog_print_recent(RECENT_MESSAGES);
+    watchdog_crash_report();
 }

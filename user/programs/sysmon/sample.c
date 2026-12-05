@@ -195,6 +195,8 @@ static struct cpu_stats cs_now[CPU_STATS_MAX], cs_prev[CPU_STATS_MAX];
 static long cs_count, cs_prev_count;
 static struct hwinfo_interrupts irq_now, irq_prev;
 static bool irq_valid, irq_prev_valid;
+static struct hwinfo_watchdog wd;       /* the kernel watchdog            */
+static bool wd_valid;
 static uint64_t irq_ms, irq_prev_ms;
 static struct hwinfo_nvme nvme[NVME_MAX];
 static char nvme_why[NVME_MAX][96];
@@ -318,10 +320,23 @@ static void read_raw(uint64_t now)
     irq_prev_ms = irq_ms;
     char why[96];
     rc = hwinfo(HWINFO_INTERRUPTS, &irq_now, sizeof irq_now, 0);
-    irq_valid = answer_ok(rc, &irq_now, sizeof irq_now, why, sizeof why);
+    irq_valid = answer_ok_version(rc, &irq_now, sizeof irq_now, 2, why, sizeof why);
     if (irq_valid && irq_now.cpu_count > HWINFO_CPUS_MAX)
         irq_now.cpu_count = HWINFO_CPUS_MAX;
+    if (irq_valid && irq_now.h.version < 2)
+        irq_now.source_count = irq_now.source_total = 0;   /* an older kernel */
+    if (irq_valid && irq_now.source_count > HWINFO_IRQ_SOURCES_MAX)
+        irq_now.source_count = HWINFO_IRQ_SOURCES_MAX;
+    for (uint32_t i = 0; irq_valid && i < irq_now.source_count; i++)
+        TERMINATE(irq_now.sources[i].name);
     irq_ms = now;
+    /* The kernel watchdog (an older kernel: -EINVAL, not shown). */
+    rc = hwinfo(HWINFO_WATCHDOG, &wd, sizeof wd, 0);
+    wd_valid = answer_ok(rc, &wd, sizeof wd, why, sizeof why);
+    if (wd_valid && wd.event_count > HWINFO_WD_EVENTS_MAX)
+        wd.event_count = HWINFO_WD_EVENTS_MAX;
+    for (uint32_t i = 0; wd_valid && i < wd.event_count; i++)
+        TERMINATE(wd.events[i].text);
     /* NVMe health, every disk until -ENODEV. */
     nvme_count = 0;
     for (uint32_t i = 0; i < NVME_MAX; i++) {
@@ -916,11 +931,68 @@ static void build_io(struct snapshot *s)
     }
 }
 
-static void build_interrupts(struct snapshot *s, uint64_t *storm_line, uint64_t *storm_rate)
+/* The same source in the previous answer (by vector and name), or NULL. */
+static const struct hwinfo_irq_source *previous_source(const struct hwinfo_irq_source *now)
+{
+    if (!irq_prev_valid)
+        return NULL;
+    for (uint32_t i = 0; i < irq_prev.source_count && i < HWINFO_IRQ_SOURCES_MAX; i++)
+        if (irq_prev.sources[i].vector == now->vector &&
+            strcmp(irq_prev.sources[i].name, now->name) == 0)
+            return &irq_prev.sources[i];
+    return NULL;
+}
+
+/* Message-signalled sources (MSI, MSI-X, the IOMMU's): a sensor each and
+ * the snapshot's list of every source. A storm here is judged by the
+ * kernel watchdog's threshold - an NVMe SSD at full speed rightly takes
+ * tens of thousands a second. */
+static void build_irq_sources(struct snapshot *s, int g, uint64_t ms, char *storm_name,
+                              uint64_t *storm_line, uint64_t *storm_rate)
+{
+    s->irq_source_count = irq_now.source_count;
+    s->irq_source_total = irq_now.source_total;
+    int64_t storm_limit = (int64_t)(wd_valid && wd.storm_per_s ? wd.storm_per_s : 100000) * 1000;
+    for (uint32_t i = 0; i < irq_now.source_count; i++) {
+        const struct hwinfo_irq_source *src = &irq_now.sources[i];
+        struct irq_source *out = &s->irq_sources[i];
+        memset(out, 0, sizeof *out);
+        strlcpy(out->name, src->name, sizeof out->name);
+        out->kind = src->kind;
+        out->vector = src->vector;
+        out->cpu = src->cpu;
+        out->count = src->count;
+        const struct hwinfo_irq_source *old = previous_source(src);
+        out->rate = old != NULL && ms > 0 ? rate_per_second(old->count, src->count, ms) : -1;
+        if (src->kind == HWINFO_IRQ_LEGACY)
+            continue;                   /* already a sensor: "IRQ n" above */
+        char key[32], name[48];
+        snprintf(key, sizeof key, "irq.v%u", src->vector);
+        snprintf(name, sizeof name, "%s", src->name);
+        struct sensor *sen = sensor_add(s, g, key, name, UNIT_PER_SECOND);
+        range_set(&sen->range, RANGE_HIGH | RANGE_WARN_HIGH, 0, storm_limit,
+                  "the kernel watchdog's interrupt storm threshold");
+        if (out->rate < 0) {
+            sensor_na(sen, "waiting for the second sample");
+            continue;
+        }
+        sensor_set(sen, out->rate);
+        if (out->rate > storm_limit && (uint64_t)out->rate / 1000 > *storm_rate) {
+            strlcpy(storm_name, src->name, 32);
+            *storm_rate = (uint64_t)out->rate / 1000;
+            *storm_line = 0xFF;             /* the bigger storm is told */
+        }
+    }
+}
+
+static void build_interrupts(struct snapshot *s, uint64_t *storm_line, uint64_t *storm_rate,
+                             char *storm_name)
 {
     *storm_line = 0xFF;
     *storm_rate = 0;
-    int g = group_add(s, "Interrupts", "legacy lines (8259 PIC) and messages between processors");
+    storm_name[0] = '\0';
+    s->irq_source_count = s->irq_source_total = 0;
+    int g = group_add(s, "Interrupts", "legacy lines, device messages (MSI, MSI-X), IPIs");
     char key[32], name[48];
     if (!irq_valid) {
         struct sensor *sen = sensor_add(s, g, "irq.all", "Interrupt counters", UNIT_PER_SECOND);
@@ -968,6 +1040,36 @@ static void build_interrupts(struct snapshot *s, uint64_t *storm_line, uint64_t 
     }
     struct sensor *sp = sensor_add(s, g, "irq.spurious", "Spurious interrupts", UNIT_COUNT);
     sensor_set(sp, (int64_t)irq_now.spurious * 1000);
+    build_irq_sources(s, g, irq_prev_valid ? ms : 0, storm_name, storm_line, storm_rate);
+}
+
+/* The kernel watchdog's answer into the snapshot (newest events last). */
+static void build_watchdog(struct snapshot *s)
+{
+    s->wd_valid = wd_valid;
+    s->wd_count = 0;
+    if (!wd_valid)
+        return;
+    s->wd_active = wd.active;
+    s->wd_total = wd.total;
+    s->wd_rounds = wd.rounds;
+    memcpy(s->wd_counts, wd.counts, sizeof s->wd_counts);
+    s->wd_mca_banks = wd.mca_banks;
+    s->wd_mca_corrected = 0;
+    for (uint32_t b = 0; b < HWINFO_WD_BANKS_MAX; b++)
+        s->wd_mca_corrected += wd.mca_corrected[b];
+    s->wd_lockup_s = wd.lockup_s;
+    s->wd_hung_s = wd.hung_s;
+    s->wd_storm_per_s = wd.storm_per_s;
+    uint32_t first = wd.event_count > WD_EVENTS_MAX ? wd.event_count - WD_EVENTS_MAX : 0;
+    for (uint32_t i = first; i < wd.event_count; i++) {
+        struct wd_event *e = &s->wd_events[s->wd_count++];
+        e->uptime_ms = wd.events[i].uptime_ms;
+        e->value = wd.events[i].value;
+        e->kind = wd.events[i].kind;
+        e->cpu = wd.events[i].cpu;
+        strlcpy(e->text, wd.events[i].text, sizeof e->text);
+    }
 }
 
 static void build_unreadable(struct snapshot *s)
@@ -1084,7 +1186,9 @@ static void take_sample(bool reset)
     build_nvme(s);
     build_io(s);
     uint64_t storm_line, storm_rate;
-    build_interrupts(s, &storm_line, &storm_rate);
+    char storm_name[32];
+    build_interrupts(s, &storm_line, &storm_rate, storm_name);
+    build_watchdog(s);
     build_unreadable(s);
     finalize(s, reset);
 
@@ -1110,6 +1214,7 @@ static void take_sample(bool reset)
     in.failed_allocations = memory_valid ? memory.failed_allocations : 0;
     in.irq_storm_line = storm_line;
     in.irq_storm_rate = storm_rate;
+    strlcpy(in.irq_storm_name, storm_name, sizeof in.irq_storm_name);
     in.hog_pid = 0;
     in.grow_pid = 0;
     for (int k = 0; k < TRACK_PROCS; k++) {

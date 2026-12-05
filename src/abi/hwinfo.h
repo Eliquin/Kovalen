@@ -16,10 +16,17 @@
  *   HWINFO_NVME         struct hwinfo_nvme         disk     identity and SMART/health of
  *                                                           NVMe disk `index` (-ENODEV past
  *                                                           the last one)
- *   HWINFO_INTERRUPTS   struct hwinfo_interrupts   0        interrupt counts per line and CPU
+ *   HWINFO_INTERRUPTS   struct hwinfo_interrupts   0        interrupt counts per line and CPU;
+ *                                                           version 2: per source (every
+ *                                                           vector: MSI, MSI-X, legacy)
  *   HWINFO_SYSTEM       struct hwinfo_system       0        kernel name, clock, TSC sync,
  *                                                           IOMMU, framebuffer, firmware
  *   HWINFO_LOG          char text[size]            0        the kernel log as text (root only)
+ *   HWINFO_WATCHDOG     struct hwinfo_watchdog     0        the kernel watchdog's counts and
+ *                                                           its last events (throttling,
+ *                                                           corrected machine checks, lockups,
+ *                                                           hung threads, interrupt storms,
+ *                                                           NVMe critical warnings)
  *
  * GROWING WITHOUT BREAKING
  * Every answer but HWINFO_LOG starts with a struct hwinfo_header whose
@@ -29,6 +36,18 @@
  * (new fields are only ever added at the END, before nothing), a new
  * program on an old kernel sees a smaller header.size and knows which
  * fields are missing. `size` must hold at least the header (-EINVAL).
+ *
+ * VERSIONS
+ * A layout grows by appending; each step raises `version`. The kernel
+ * writes the version the caller's `size` covers: a program that asks
+ * with the old, shorter structure gets the old version number with the
+ * old fields, exactly as before (so a program that insists on version
+ * 1 keeps working), and one that asks with the whole structure gets the
+ * newest. A program accepts any version from 1 up to the one it knows
+ * (and treats fields beyond header.size as absent). So far:
+ *   HWINFO_INTERRUPTS  2  sources[] appended (HWINFO_INTERRUPTS_V1_SIZE
+ *                         bytes or more but less than the whole: 1)
+ *   everything else    1
  *
  * WHAT IS READ, AND HOW SAFELY (src/drivers/sensors/cpu_sensors.c)
  * Model-specific registers are read only when CPUID says they exist
@@ -71,13 +90,14 @@
 #define HWINFO_INTERRUPTS   6u
 #define HWINFO_SYSTEM       7u
 #define HWINFO_LOG          8u
-#define HWINFO_OP_COUNT     9u
+#define HWINFO_WATCHDOG     9u
+#define HWINFO_OP_COUNT     10u
 
 #define HWINFO_LOG_MAX      (160u * 1024u)      /* bytes HWINFO_LOG returns at most */
 
 struct hwinfo_header {
     uint32_t size;              /* the kernel's full size of this answer      */
-    uint32_t version;           /* its layout version (1 for all, so far)     */
+    uint32_t version;           /* its layout version (see VERSIONS above)    */
     uint32_t flags;             /* HWINFO_FLAG_*                              */
     uint32_t reserved;          /* 0                                          */
 };
@@ -421,6 +441,27 @@ struct hwinfo_cpu_interrupts {
     uint64_t shootdowns;                    /* TLB requests served            */
 };
 
+/* hwinfo_irq_source.kind (the kernel's enum irq_kind). */
+#define HWINFO_IRQ_LEGACY       1u          /* a line of the 8259 PIC          */
+#define HWINFO_IRQ_MSI          2u
+#define HWINFO_IRQ_MSIX         3u
+#define HWINFO_IRQ_OTHER        4u          /* by message, not a PCI function  */
+
+#define HWINFO_IRQ_SOURCES_MAX  64
+
+/* One interrupt source (version 2): a legacy line that fired, or a
+ * vector a driver holds. */
+struct hwinfo_irq_source {
+    char     name[32];                      /* "nvme0 queue 1 (01:00.0)", "IRQ 1" */
+    uint8_t  kind;                          /* HWINFO_IRQ_*                   */
+    uint8_t  vector;                        /* the IDT vector                 */
+    uint8_t  line;                          /* legacy: the 8259 line, else 0xFF */
+    uint8_t  reserved0;
+    uint32_t cpu;                           /* where it is delivered          */
+    uint64_t count;                         /* since boot / since allocated   */
+};
+_Static_assert(sizeof(struct hwinfo_irq_source) == 48, "struct hwinfo_irq_source is ABI");
+
 struct hwinfo_interrupts {
     struct hwinfo_header h;
     uint64_t irq[16];                       /* legacy lines (8259 PIC), all CPUs */
@@ -428,9 +469,83 @@ struct hwinfo_interrupts {
     uint32_t handled_mask;                  /* lines with a handler (bit = line) */
     uint32_t cpu_count;
     struct hwinfo_cpu_interrupts cpus[HWINFO_CPUS_MAX];
+    /* ---- version 2 ---- */
+    uint32_t source_count;                  /* entries in sources[]           */
+    uint32_t source_total;                  /* sources in all (more: TRUNCATED) */
+    struct hwinfo_irq_source sources[HWINFO_IRQ_SOURCES_MAX];
 };
-_Static_assert(sizeof(struct hwinfo_interrupts) == 16 + 128 + 8 + 8 + 24 * HWINFO_CPUS_MAX,
+#define HWINFO_INTERRUPTS_V1_SIZE (16u + 128u + 8u + 8u + 24u * HWINFO_CPUS_MAX)
+_Static_assert(__builtin_offsetof(struct hwinfo_interrupts, source_count) ==
+               HWINFO_INTERRUPTS_V1_SIZE, "struct hwinfo_interrupts version 1 is ABI");
+_Static_assert(sizeof(struct hwinfo_interrupts) ==
+               HWINFO_INTERRUPTS_V1_SIZE + 8 + 48 * HWINFO_IRQ_SOURCES_MAX,
                "struct hwinfo_interrupts is ABI");
+
+/* ------------------------------------------------------------- watchdog -- */
+
+/*
+ * The kernel watchdog (src/drivers/sensors/watchdog.c) looks once a
+ * second, read-only, for: throttling (the thermal/power-limit bits of
+ * IA32_THERM_STATUS and IA32_PACKAGE_THERM_STATUS changing), corrected
+ * machine-check errors (an MCA bank's STATUS with VAL set, UC clear),
+ * soft lockups (a CPU whose timer still ticks but that has not switched
+ * threads for lockup_s seconds while a switch was due), hung threads
+ * (one in an uninterruptible wait with no deadline for hung_s seconds),
+ * interrupt storms (a source above storm_per_s interrupts a second), and
+ * NVMe critical-warning changes. Each finding is counted, logged once to
+ * the kernel log and kept in a ring of the last HWINFO_WD_EVENTS_MAX.
+ * Nothing is cleared: the watchdog never writes a register.
+ */
+#define HWINFO_WD_THROTTLE      1u          /* value: the live bits           */
+#define HWINFO_WD_MCE           2u          /* value: the bank's STATUS       */
+#define HWINFO_WD_LOCKUP        3u          /* value: seconds without a switch */
+#define HWINFO_WD_HUNG          4u          /* value: seconds in the wait      */
+#define HWINFO_WD_STORM         5u          /* value: interrupts a second      */
+#define HWINFO_WD_NVME          6u          /* value: the critical_warning byte */
+#define HWINFO_WD_SUPPRESSED    7u          /* value: events not logged (too many) */
+#define HWINFO_WD_KINDS         8u          /* counts[] size; 0 is unused      */
+
+#define HWINFO_WD_EVENTS_MAX    64
+#define HWINFO_WD_BANKS_MAX     32
+#define HWINFO_WD_NO_CPU        0xFFFFFFFFu
+
+/* hwinfo_watchdog.active: which checks run on this machine (bit = kind). */
+#define HWINFO_WD_ACTIVE(kind)  (1u << (kind))
+
+struct hwinfo_wd_event {
+    uint64_t seq;                           /* 1, 2, ... since boot           */
+    uint64_t uptime_ms;
+    uint32_t kind;                          /* HWINFO_WD_*                    */
+    uint32_t cpu;                           /* or HWINFO_WD_NO_CPU            */
+    uint64_t value;                         /* see the kinds                  */
+    char     text[96];                      /* the kernel log's line          */
+};
+_Static_assert(sizeof(struct hwinfo_wd_event) == 128, "struct hwinfo_wd_event is ABI");
+
+struct hwinfo_watchdog {
+    struct hwinfo_header h;
+    uint64_t total;                         /* events since boot              */
+    uint64_t rounds;                        /* checks done (one a second)     */
+    uint32_t active;                        /* HWINFO_WD_ACTIVE bits          */
+    uint32_t event_count;                   /* in events[], oldest first      */
+    uint64_t counts[HWINFO_WD_KINDS];       /* per kind, since boot           */
+    /* Machine checks: banks in IA32_MCG_CAP, corrected errors per bank. */
+    uint32_t mca_banks;
+    uint32_t throttle_active;               /* CPUs throttling now (count)    */
+    uint64_t mca_corrected[HWINFO_WD_BANKS_MAX];
+    /* The thresholds (the kernel's one table). */
+    uint32_t period_ms;                     /* between two rounds             */
+    uint32_t lockup_s;
+    uint32_t hung_s;
+    uint32_t storm_per_s;
+    uint32_t log_per_min;                   /* events logged per kind a minute */
+    uint32_t reserved0;
+    uint64_t reserved1[4];
+    struct hwinfo_wd_event events[HWINFO_WD_EVENTS_MAX];
+};
+_Static_assert(sizeof(struct hwinfo_watchdog) ==
+               16 + 24 + 8 * HWINFO_WD_KINDS + 8 + 8 * HWINFO_WD_BANKS_MAX + 24 + 32 +
+               128 * HWINFO_WD_EVENTS_MAX, "struct hwinfo_watchdog is ABI");
 
 /* --------------------------------------------------------------- system -- */
 

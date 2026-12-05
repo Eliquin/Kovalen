@@ -1,0 +1,280 @@
+/*
+ * watchdog_test.c - the kernel watchdog (watchdog.h).
+ *
+ *   - the event ring keeps the newest, oldest first, when it wraps;
+ *   - the answers: HWINFO_WATCHDOG, and HWINFO_INTERRUPTS version 2 with
+ *     every source (and version 1 for a program that asks for less);
+ *   - an interrupt storm, faked with self-IPIs on a pool vector;
+ *   - a hung kernel thread, made here, reported once with its wait;
+ *   - a soft lockup: this thread spinning with preemption off.
+ *
+ * The thresholds are lowered for a test and put back after it. The
+ * checking thread keeps running meanwhile: whichever of it and the test
+ * finds the trouble first records it, and the tests look in the ring.
+ */
+#include "test/ktest.h"
+#include "drivers/sensors/watchdog.h"
+#include "drivers/sensors/sensors.h"
+#include "arch/x86_64/irq_vector.h"
+#include "arch/x86_64/lapic.h"
+#include "arch/x86_64/cpu.h"
+#include "drivers/timer.h"
+#include "proc/syscall_hwinfo.h"
+#include "sched/thread.h"
+#include "sched/wait.h"
+#include "sched/preempt.h"
+#include "sync/spinlock.h"
+#include "mm/kheap.h"
+#include "lib/kprintf.h"
+#include "lib/format.h"
+#include "lib/string.h"
+
+/* ---------------------------------------------------------------- ring -- */
+
+KTEST(watchdog_ring_wraps_keeping_the_newest)
+{
+    static struct hwinfo_wd_event slots[8], out[16];
+    struct wd_ring r;
+    wd_ring_init(&r, slots, 8);
+    KCHECK_EQ(wd_ring_copy(&r, out, 16), 0);
+
+    struct hwinfo_wd_event e;
+    memset(&e, 0, sizeof e);
+    for (uint32_t i = 1; i <= 20; i++) {
+        e.kind = HWINFO_WD_STORM;
+        e.value = i;
+        memset(e.text, 'x', sizeof e.text);         /* not terminated: the ring does */
+        KCHECK_EQ(wd_ring_push(&r, &e), i);
+        if (i == 5) {
+            KCHECK_EQ(wd_ring_copy(&r, out, 16), 5);  /* not full yet */
+            KCHECK_EQ(out[0].seq, 1);
+            KCHECK_EQ(out[4].value, 5);
+        }
+    }
+    /* Twenty in eight slots: 13..20, oldest first. */
+    KCHECK_EQ(wd_ring_copy(&r, out, 16), 8);
+    for (uint32_t i = 0; i < 8; i++) {
+        KCHECK_EQ(out[i].seq, 13 + i);
+        KCHECK_EQ(out[i].value, 13 + i);
+        KCHECK_EQ(out[i].text[sizeof out[i].text - 1], 0);
+    }
+    /* Asking for fewer gives the newest. */
+    KCHECK_EQ(wd_ring_copy(&r, out, 3), 3);
+    KCHECK_EQ(out[0].seq, 18);
+    KCHECK_EQ(out[2].seq, 20);
+}
+
+/* ----------------------------------------------------------- the ABI -- */
+
+static void count_call(void *context)
+{
+    __atomic_add_fetch((uint64_t *)context, 1, __ATOMIC_RELAXED);
+}
+
+KTEST(watchdog_and_interrupt_sources_answers)
+{
+    struct hwinfo_watchdog *w = kzalloc(sizeof *w);
+    KCHECK(w != NULL);
+    if (w == NULL)
+        return;
+    KCHECK_EQ(hwinfo_fill(HWINFO_WATCHDOG, 0, false, w), 0);
+    KCHECK_EQ(w->h.size, sizeof *w);
+    KCHECK_EQ(w->h.version, 1);
+    KCHECK(w->active & HWINFO_WD_ACTIVE(HWINFO_WD_LOCKUP));
+    KCHECK(w->active & HWINFO_WD_ACTIVE(HWINFO_WD_HUNG));
+    KCHECK(w->active & HWINFO_WD_ACTIVE(HWINFO_WD_STORM));
+    KCHECK(w->period_ms >= 1000);                   /* at most once a second */
+    KCHECK(w->hung_s > 0 && w->lockup_s > 0 && w->storm_per_s > 0);
+    KCHECK(w->event_count <= HWINFO_WD_EVENTS_MAX);
+    KCHECK(w->event_count <= w->total);
+    KCHECK(w->mca_banks <= HWINFO_WD_BANKS_MAX);
+    for (uint32_t i = 1; i < w->event_count; i++)
+        KCHECK(w->events[i].seq > w->events[i - 1].seq);
+    kfree(w);
+
+    /* The version follows what the caller asked for. */
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, sizeof(struct hwinfo_header)), 1);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, HWINFO_INTERRUPTS_V1_SIZE), 1);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, sizeof(struct hwinfo_interrupts) - 1), 1);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_INTERRUPTS, sizeof(struct hwinfo_interrupts)), 2);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_WATCHDOG, sizeof(struct hwinfo_watchdog)), 1);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_CPU, sizeof(struct hwinfo_cpu)), 1);
+
+    /* Every source, message vectors included: one of ours shows, named. */
+    const char *reason;
+    uint8_t vector = 0;
+    uint32_t cpu = 0, apic_id = 0;
+    static uint64_t calls;
+    bool have = irq_vector_usable(&reason) &&
+                irq_vector_alloc("watchdog abi test", IRQ_KIND_OTHER, count_call, &calls, -1,
+                                 &vector, &cpu, &apic_id) == 0;
+    struct hwinfo_interrupts *irq = kzalloc(sizeof *irq);
+    KCHECK(irq != NULL);
+    if (irq != NULL) {
+        KCHECK_EQ(hwinfo_fill(HWINFO_INTERRUPTS, 0, false, irq), 0);
+        KCHECK_EQ(irq->h.version, 2);
+        KCHECK_EQ(irq->h.size, sizeof *irq);
+        KCHECK(irq->source_count <= HWINFO_IRQ_SOURCES_MAX);
+        KCHECK(irq->source_count <= irq->source_total);
+        bool found = false;
+        for (uint32_t i = 0; i < irq->source_count; i++) {
+            const struct hwinfo_irq_source *s = &irq->sources[i];
+            KCHECK(s->kind >= HWINFO_IRQ_LEGACY && s->kind <= HWINFO_IRQ_OTHER);
+            KCHECK(memchr(s->name, 0, sizeof s->name) != NULL);
+            if (s->kind == HWINFO_IRQ_LEGACY)
+                KCHECK(s->line < 16 && s->vector == 32 + s->line);
+            if (have && s->vector == vector && strcmp(s->name, "watchdog abi test") == 0) {
+                KCHECK_EQ(s->kind, HWINFO_IRQ_OTHER);
+                KCHECK_EQ(s->cpu, cpu);
+                KCHECK_EQ(s->line, 0xFF);
+                found = true;
+            }
+        }
+        KCHECK(found || !have);
+        kfree(irq);
+    }
+    if (have)
+        irq_vector_free(vector);
+}
+
+/* --------------------------------------------------------------- storm -- */
+
+KTEST(watchdog_notices_an_interrupt_storm)
+{
+    const char *reason;
+    if (!irq_vector_usable(&reason))
+        return;                         /* no local APIC: no pool vectors */
+    static uint64_t calls;
+    calls = 0;
+    uint8_t vector;
+    uint32_t cpu, apic_id;
+    KCHECK_EQ(irq_vector_alloc("watchdog storm test", IRQ_KIND_OTHER, count_call, &calls, -1,
+                               &vector, &cpu, &apic_id), 0);
+    struct watchdog_limits saved = watchdog_get_limits(), low = saved;
+    low.storm_per_s = 4000;
+    watchdog_set_limits(&low);
+    watchdog_check_now();               /* the counts before                */
+
+    /* Self-IPIs as fast as they are taken: one at a time (two sent at
+     * once may merge in the APIC), for 400 ms. */
+    uint64_t start = timer_uptime_ms(), sent = 0;
+    while (timer_uptime_ms() - start < 400) {
+        uint64_t before = __atomic_load_n(&calls, __ATOMIC_RELAXED);
+        lapic_send_ipi(apic_id, vector);
+        sent++;
+        for (int spin = 0; spin < 1000000 && __atomic_load_n(&calls, __ATOMIC_RELAXED) == before;
+             spin++)
+            cpu_relax();
+    }
+    uint64_t took = timer_uptime_ms() - start;
+    watchdog_check_now();
+    uint64_t rate = took ? calls * 1000 / took : 0;
+    kprintf("    (%lu self-IPIs in %lu ms: %lu a second)\n", calls, took, rate);
+    KCHECK(rate > 2 * low.storm_per_s);         /* the test made a storm */
+
+    struct hwinfo_wd_event e;
+    KCHECK(watchdog_find_events(HWINFO_WD_STORM, "watchdog storm test", &e) >= 1);
+    KCHECK_EQ(e.kind, HWINFO_WD_STORM);
+    KCHECK(e.value > low.storm_per_s);
+    KCHECK_EQ(e.cpu, cpu);
+
+    watchdog_set_limits(&saved);
+    irq_vector_free(vector);
+}
+
+/* --------------------------------------------------------- hung thread -- */
+
+static struct spinlock hang_lock = SPINLOCK_INIT("watchdog test");
+static struct wait_queue hang_queue = WAIT_QUEUE_INIT(hang_queue, "watchdog test wait");
+static volatile bool hang_release;
+
+static int hang_main(void *argument)
+{
+    (void)argument;
+    uint64_t flags = spin_lock_irqsave(&hang_lock);
+    while (!hang_release)
+        wait_queue_wait(&hang_queue, &hang_lock, WAIT_FOREVER);     /* uninterruptible */
+    spin_unlock_irqrestore(&hang_lock, flags);
+    return 0;
+}
+
+KTEST(watchdog_notices_a_hung_kernel_thread_once)
+{
+    struct watchdog_limits saved = watchdog_get_limits(), low = saved;
+    low.hung_s = 2;
+    watchdog_set_limits(&low);
+    hang_release = false;
+    struct thread *t = thread_create("wd-hung-test", hang_main, NULL);
+    KCHECK(t != NULL);
+    if (t == NULL) {
+        watchdog_set_limits(&saved);
+        return;
+    }
+    struct hwinfo_wd_event e;
+    uint64_t deadline = timer_uptime_ms() + 8000;
+    while (watchdog_find_events(HWINFO_WD_HUNG, "'wd-hung-test'", &e) == 0 &&
+           timer_uptime_ms() < deadline) {
+        watchdog_check_now();
+        thread_sleep_ms(250);
+    }
+    KCHECK_EQ(watchdog_find_events(HWINFO_WD_HUNG, "'wd-hung-test'", &e), 1);
+    KCHECK(strstr(e.text, "watchdog test wait") != NULL);       /* the wait site */
+    KCHECK(strstr(e.text, "kernel") != NULL);
+    KCHECK(e.value >= 2);
+    /* Still waiting, a few rounds later: still logged once. */
+    for (int i = 0; i < 3; i++) {
+        thread_sleep_ms(300);
+        watchdog_check_now();
+    }
+    KCHECK_EQ(watchdog_find_events(HWINFO_WD_HUNG, "'wd-hung-test'", NULL), 1);
+
+    /* Anything else that looked hung with a 2 s limit (for the record:
+     * a long but normal wait missing from watchdog.c's idle_waits). */
+    struct hwinfo_watchdog *w = kzalloc(sizeof *w);
+    if (w != NULL) {
+        watchdog_read(w);
+        for (uint32_t i = 0; i < w->event_count; i++)
+            if (w->events[i].kind == HWINFO_WD_HUNG &&
+                strstr(w->events[i].text, "'wd-hung-test'") == NULL)
+                kprintf("    (also: %s)\n", w->events[i].text);
+        kfree(w);
+    }
+
+    uint64_t flags = spin_lock_irqsave(&hang_lock);
+    hang_release = true;
+    wait_queue_wake_all(&hang_queue);
+    spin_unlock_irqrestore(&hang_lock, flags);
+    KCHECK_EQ(thread_join(t), 0);
+    watchdog_set_limits(&saved);
+}
+
+/* --------------------------------------------------------- soft lockup -- */
+
+KTEST(watchdog_notices_a_soft_lockup)
+{
+    struct watchdog_limits saved = watchdog_get_limits(), low = saved;
+    low.lockup_s = 2;
+    watchdog_set_limits(&low);
+    uint64_t before = watchdog_count(HWINFO_WD_LOCKUP);
+
+    /* This thread keeps its CPU with preemption off - interrupts on, so
+     * the CPU's tick keeps running and sees it - until the watchdog has
+     * seen it, at most 5 s. */
+    preempt_disable();
+    uint64_t start = timer_uptime_ms();
+    while (watchdog_count(HWINFO_WD_LOCKUP) == before && timer_uptime_ms() - start < 5000)
+        cpu_relax();
+    preempt_enable();
+    uint64_t took = timer_uptime_ms() - start;
+    watchdog_check_now();               /* logs it */
+
+    KCHECK(watchdog_count(HWINFO_WD_LOCKUP) > before);
+    KCHECK(took >= 900);                /* not long before the limit */
+    struct hwinfo_wd_event e;
+    char needle[48];
+    ksnprintf(needle, sizeof needle, "'%s'", thread_current_name());
+    KCHECK(watchdog_find_events(HWINFO_WD_LOCKUP, needle, &e) >= 1);
+    KCHECK(strstr(e.text, "preemption off") != NULL);
+    KCHECK(e.value >= 2);
+    watchdog_set_limits(&saved);
+}

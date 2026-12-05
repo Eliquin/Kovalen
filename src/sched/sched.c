@@ -63,9 +63,11 @@
  *                  time counters, and its `current`
  *   threads_lock   all_threads, thread_count, next_thread_id
  * The order is always left to right: caller's lock, wait_lock, run queue
- * lock(s), and threads_lock alone. Two run queue locks are never waited
- * for at once: the second one is only TRIED (rq_trylock), and on failure
- * the steal or pull is simply skipped - so their order can't deadlock.
+ * lock(s), and threads_lock alone (thread_wait_snapshot takes wait_lock,
+ * then threads_lock, with no run queue lock: the same order). Two run
+ * queue locks are never waited for at once: the second one is only TRIED
+ * (rq_trylock), and on failure the steal or pull is simply skipped - so
+ * their order can't deadlock.
  * Nothing that holds a run queue lock ever takes wait_lock. All of them
  * are taken with interrupts off.
  *
@@ -156,6 +158,7 @@
 #include "mm/memory.h"
 #include "arch/x86_64/user_mode.h"
 #include "proc/process.h"
+#include "drivers/sensors/watchdog.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
@@ -988,6 +991,7 @@ void sched_local_tick(void)
     struct run_queue *rq = rq_of(c->index);
     uint64_t now = timer_uptime_ns();
     __atomic_store_n(&rq->last_tick_ns, now, __ATOMIC_RELAXED);
+    watchdog_tick(now);                 /* once a second: lockups, sensors */
 
     if (t == c->idle) {
         /* The safety net: work waiting anywhere is stolen at the switch. */
@@ -1818,6 +1822,36 @@ size_t thread_snapshot(struct thread_info *out, size_t max)
         info->stack_used = stack_high_water(t);
     }
     raw_spin_unlock(&threads_lock);
+    irq_restore(flags);
+    return count;
+}
+
+size_t thread_wait_snapshot(struct thread_wait_info *out, size_t max)
+{
+    size_t count = 0;
+    uint64_t flags = irq_save();
+    raw_spin_lock(&wait_lock);          /* the wait fields...             */
+    raw_spin_lock(&threads_lock);       /* ...and the list of threads      */
+    list_for_each(node, &all_threads) {
+        if (count == max)
+            break;
+        const struct thread *t = list_entry(node, struct thread, all_node);
+        if (t->state != THREAD_BLOCKED)
+            continue;
+        struct thread_wait_info *info = &out[count++];
+        memset(info, 0, sizeof *info);
+        info->id = t->id;
+        memcpy(info->name, t->name, THREAD_NAME_MAX);
+        info->queue = (uintptr_t)t->waiting_on;
+        if (t->waiting_on != NULL && t->waiting_on->name != NULL)
+            strlcpy(info->wait, t->waiting_on->name, sizeof info->wait);
+        info->cpu_ns = t->cpu_ns;       /* charged at switches: a stamp   */
+        info->interruptible = t->interruptible;
+        info->has_deadline = list_node_linked(&t->sleep_node);
+        info->kernel = t->process == NULL;
+    }
+    raw_spin_unlock(&threads_lock);
+    raw_spin_unlock(&wait_lock);
     irq_restore(flags);
     return count;
 }

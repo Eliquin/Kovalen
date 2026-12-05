@@ -659,6 +659,7 @@ Read the files in the order the computer runs them:
 | 172 | `src/arch/x86_64/vectors.h`, `irq_vector.h`, `irq_vector.c`, `irq_vector_test.c` | **Vectors handed out at run time:** a pool of interrupt numbers with a handler and context each, freeing one while it may still fire, counting every interrupt, choosing a processor |
 | 173 | `src/drivers/pci_msi.h`, `pci_msi.c`, `pci_msi_test.c` | **Interrupts by message (MSI, MSI-X):** an interrupt as a memory write, the MSI-X table and its masks, and never trusting a new mechanism before it proved itself once - with the way back when it does not |
 | 174 | `src/drivers/iommu/iommu_ir.h`, `iommu_ir.c`, `iommu.c` (interrupt remapping, the fault interrupt) | **Interrupt remapping:** why a device could otherwise interrupt any processor, the remapping table and its entries, the invalidation queue, switching it on only after a test interrupt came through |
+| 175 | `src/drivers/sensors/watchdog.h`, `watchdog.c`, `watchdog_test.c`, `src/sched/sched.c` (`thread_wait_snapshot`) | **A kernel watchdog that only watches:** edges of the throttle flags without clearing their sticky bits, corrected machine-check errors remembered instead of cleared, a soft lockup seen by the stuck CPU's own tick (counted in samples, not seconds), hung threads and the waits that only look hung, interrupt storms from per-vector counts; an interrupt-safe ring of events for the log, crash reports and the System Monitor |
 
 ## Run it in VMware Workstation (Windows)
 
