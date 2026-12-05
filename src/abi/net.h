@@ -24,7 +24,7 @@
  *       has that address (ARP got no answer), -ETIMEDOUT no reply in
  *       time, -EINVAL a bad address, -EFAULT a bad `out`, -EINTR killed.
  *
- * WI-FI (numbers from 16 on; one Wi-Fi adapter at most):
+ * WI-FI (numbers 32-40; one Wi-Fi adapter at most):
  *
  *   SYS_NET(NET_WIFI_STATUS, struct net_wifi_status *out)        -> 0
  *       Is there a Wi-Fi adapter, is it working (firmware, radio), what
@@ -71,15 +71,16 @@
 #define NET_STATUS      0u
 #define NET_INFO        1u
 #define NET_PING        2u
-#define NET_WIFI_STATUS     16u
-#define NET_WIFI_SCAN       17u
-#define NET_WIFI_RESULTS    18u
-#define NET_WIFI_CONNECT    19u
-#define NET_WIFI_DISCONNECT 20u
-#define NET_WIFI_FORGET     21u
-#define NET_WIFI_KNOWN      22u
-#define NET_WIFI_ENABLE     23u
-#define NET_WIFI_LOG        24u
+/* Wi-Fi: 32-40 (16 is NET_DNS, 17-31 left for the IP stack). */
+#define NET_WIFI_STATUS     32u
+#define NET_WIFI_SCAN       33u
+#define NET_WIFI_RESULTS    34u
+#define NET_WIFI_CONNECT    35u
+#define NET_WIFI_DISCONNECT 36u
+#define NET_WIFI_FORGET     37u
+#define NET_WIFI_KNOWN      38u
+#define NET_WIFI_ENABLE     39u
+#define NET_WIFI_LOG        40u
 
 #define NET_ADAPTERS_MAX        4       /* adapters the kernel drives, at most */
 #define NET_NAME_MAX            48      /* "Intel 82540EM (e1000)" + '\0'     */

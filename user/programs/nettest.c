@@ -176,8 +176,8 @@ static void test_wifi(void)
     EXPECT(s.state, NET_WIFI_DISCONNECTED);
 
     /* Unknown operations around the Wi-Fi ones. */
-    EXPECT(syscall2(SYS_NET, 15, &s), -EINVAL);
-    EXPECT(syscall2(SYS_NET, 25, &s), -EINVAL);
+    EXPECT(syscall2(SYS_NET, 31, &s), -EINVAL);
+    EXPECT(syscall2(SYS_NET, 41, &s), -EINVAL);
 }
 
 int main(int argc, char **argv)
