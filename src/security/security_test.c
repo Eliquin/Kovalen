@@ -212,6 +212,118 @@ KTEST(security_one_password_check_of_a_name_at_a_time)
     accounts_test_mode(true);
 }
 
+static uint32_t throttle_test_bucket_n(uint32_t i)
+{
+    char name[24];
+    ksnprintf(name, sizeof name, "ktcollide%u", i);
+    return throttle_test_bucket(name);
+}
+
+/* K56: names that would have shared one of the old 64 buckets (the
+ * bucket is still where a name's count goes if the table is full) keep
+ * waits of their own, and the right password for one leaves the other's. */
+KTEST(security_names_in_one_old_bucket_keep_separate_waits)
+{
+    throttle_test_enable(true);
+    throttle_test_reset();
+    uint64_t now = 30000000;
+    throttle_test_clock(now);
+    /* Two names in one bucket: with 64 buckets, a few dozen names hold
+     * a pair for certain (pigeonhole: 65 names). */
+    char a[24] = "", b[24] = "";
+    uint32_t bucket_of[SECURITY_THROTTLE_BUCKETS + 1];
+    for (uint32_t i = 0; i <= SECURITY_THROTTLE_BUCKETS && b[0] == '\0'; i++) {
+        bucket_of[i] = throttle_test_bucket_n(i);
+        for (uint32_t j = 0; j < i; j++) {
+            if (bucket_of[j] == bucket_of[i]) {
+                ksnprintf(a, sizeof a, "ktcollide%u", j);
+                ksnprintf(b, sizeof b, "ktcollide%u", i);
+                break;
+            }
+        }
+    }
+    KCHECK(a[0] != '\0' && b[0] != '\0');
+    KCHECK_EQ(throttle_test_bucket(a), throttle_test_bucket(b));
+
+    /* a: three wrong passwords (the third wait is 4 s); b: one (1 s). */
+    for (int i = 0; i < 3; i++) {
+        KCHECK_EQ(throttle_begin(a), 0);
+        throttle_failed(a);
+        throttle_test_clock(now += (1000ull << i));
+    }
+    KCHECK_EQ(throttle_begin(a), 0);
+    KCHECK_EQ(throttle_failed(a), 8000);
+    KCHECK_EQ(throttle_begin(b), 0);
+    KCHECK_EQ(throttle_failed(b), 1000);    /* not a's count */
+    KCHECK_EQ(throttle_wait_ms(a), 8000);
+    KCHECK_EQ(throttle_wait_ms(b), 1000);
+
+    /* The right password for b: b starts again, a still waits. */
+    throttle_test_clock(now += 1000);
+    KCHECK_EQ(throttle_begin(b), 0);
+    throttle_succeeded(b);
+    KCHECK_EQ(throttle_wait_ms(b), 0);
+    KCHECK_EQ(throttle_wait_ms(a), 7000);
+    KCHECK_EQ(throttle_begin(a), 7000);
+    throttle_test_clock(now += 7000);
+    KCHECK_EQ(throttle_begin(a), 0);
+    KCHECK_EQ(throttle_failed(a), 16000);   /* a's count went on */
+    KCHECK_EQ(throttle_begin(b), 0);
+    KCHECK_EQ(throttle_failed(b), 1000);    /* b's started again */
+
+    throttle_test_clock(0);
+    accounts_test_mode(true);
+}
+
+/* Fail once on each of `count` made-up names, at the current clock. */
+static void fail_on_names(const char *prefix, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        char name[32];
+        ksnprintf(name, sizeof name, "%s%u", prefix, i);
+        if (throttle_begin(name) == 0)      /* (a shared bucket may wait) */
+            throttle_failed(name);
+    }
+}
+
+/* K56: the table is bounded, but no flood of names resets a wait. */
+KTEST(security_a_flood_of_names_does_not_reset_a_wait)
+{
+    throttle_test_enable(true);
+    throttle_test_reset();
+    uint64_t now = 40000000;
+    throttle_test_clock(now);
+    const char *victim = "ktvictim";
+    for (int i = 0; i < 4; i++) {           /* 1, 2, 4, then 8 s to wait */
+        KCHECK_EQ(throttle_begin(victim), 0);
+        throttle_failed(victim);
+        if (i < 3)
+            throttle_test_clock(now += (1000ull << i));
+    }
+    KCHECK_EQ(throttle_wait_ms(victim), 8000);
+
+    /* While its wait runs, more names than the table holds: its entry is
+     * never taken, and its wait is still there. */
+    throttle_test_clock(now += 1);
+    fail_on_names("ktflood", SECURITY_THROTTLE_ENTRIES + 16);
+    KCHECK(throttle_test_has_entry(victim));
+    KCHECK_EQ(throttle_wait_ms(victim), 7999);
+
+    /* Once every wait is over, a second flood takes the oldest entry -
+     * the victim's - but its count went to its bucket: the next wrong
+     * password still waits as long as a fifth one would (16 s), not 1 s. */
+    throttle_test_clock(now += 60000);
+    fail_on_names("ktdeluge", SECURITY_THROTTLE_ENTRIES);
+    KCHECK(!throttle_test_has_entry(victim));
+    uint64_t left = throttle_wait_ms(victim);
+    throttle_test_clock(now += left);
+    KCHECK_EQ(throttle_begin(victim), 0);
+    KCHECK(throttle_failed(victim) >= 16000);
+
+    throttle_test_clock(0);
+    accounts_test_mode(true);
+}
+
 KTEST(security_the_wait_is_enforced_by_the_password_check)
 {
     accounts_test_mode(true);
