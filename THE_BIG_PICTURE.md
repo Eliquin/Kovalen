@@ -15,7 +15,7 @@ Update this file whenever a feature lands. The details live in
 [PLAN.md](PLAN.md) (order, debt K-numbers) and [ROADMAP.md](ROADMAP.md)
 (what was built in each stage).
 
-<sub>Last updated: v0.3 Foundation, waves 1 and 2 and the kernel watchdog merged; verified boot (wave 3) is next, then Foundation 2 (services out of the kernel, kernel gardening). Big apps such as the video player wait until both are done.</sub>
+<sub>Last updated: v0.3 Foundation, waves 1 and 2, the kernel watchdog and verified boot merged; encryption of the stick (S8) is next, then Foundation 2 (services out of the kernel, kernel gardening). Big apps such as the video player wait until both are done.</sub>
 
 ---
 
@@ -330,7 +330,7 @@ Kernel hardening and platform security *(added)*:
 - Execution control (only approved programs run).
   <sub>🟡 Exists; boot option `execpolicy=off` turns it off.</sub>
 - Verified boot (Secure Boot with the owner's own key, hash-checked boot files).
-  <sub>⬜ S9, v0.3 Foundation wave 3.</sub>
+  <sub>✅ S9 (v0.3): Microsoft-signed shim → Limine signed with the owner's key → every file checked by its BLAKE2B hash, and again by the kernel; tested in QEMU with tampering cases. 🟡 Not yet tried on the Legion; debt K130-K134.</sub>
 - Encryption of homes and settings on the stick.
   <sub>⬜ S8, wave 3.</sub>
 - Never run foreign (Windows, Linux) programs as they are.
@@ -588,4 +588,4 @@ Desktop:
 - Updating the system.
   <sub>⬜ Today: write a new ISO to the stick.</sub>
 - Signed updates.
-  <sub>⬜ With verified boot.</sub>
+  <sub>🟡 Every build is signed with the owner's key; no update mechanism yet.</sub>
