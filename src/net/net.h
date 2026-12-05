@@ -1,8 +1,9 @@
 /*
- * net.h - the network stack: what turns Ethernet frames into "ping" and an
- * address from the DHCP server. Small on purpose: Ethernet, ARP, IPv4,
- * ICMP echo (ping, both ways), UDP only for DHCP, and a DHCP client.
- * No TCP, no DNS, no IP fragments, no routing between adapters.
+ * net.h - the network stack's lower half: what turns Ethernet frames into
+ * "ping" and an address from the DHCP server. Ethernet, ARP, ICMP echo
+ * (ping, both ways) and a DHCP client live here; IPv4's receive path,
+ * fragments, UDP, TCP and the sockets in the files inet.h lists. No
+ * routing between adapters.
  *
  * THE LAYERS, from the cable up (each wraps the next in its own header):
  *
@@ -84,5 +85,22 @@ void dhcp_receive(struct netdev *dev, const uint8_t *data, size_t length, uint64
 /* Set or clear an adapter's address (logs it, and NET_STATUS changes). */
 void net_set_address(struct netdev *dev, uint32_t address, uint32_t netmask,
                      uint32_t gateway, uint32_t dns, uint64_t lease_end_ms, bool from_dhcp);
+
+/* --- for the layers above (ip.c; inet.h explains the lock order) --- */
+extern struct spinlock net_lock;
+/* Net lock held: which adapter and next machine for `destination`; the
+ * MAC address ARP knows for `address` (NULL: not known); ask for it. */
+int  net_route(uint32_t destination, struct netdev **dev, uint32_t *next_hop);
+const uint8_t *net_arp_lookup(struct netdev *dev, uint32_t address);
+void net_arp_request(struct netdev *dev, uint32_t address);
+/* ip.c: every IPv4 frame (net lock NOT held); a MAC became known and the
+ * ~100 ms tick (net lock held). */
+void ip_receive(struct netdev *dev, const uint8_t *eth, size_t length);
+void ip_arp_learned(struct netdev *dev, uint32_t address, const uint8_t *mac);
+void ip_tick(uint64_t now_ms);
+/* What ip.c hands back to this file: ICMP echo and DHCP (takes the lock). */
+void net_ipv4_local(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, size_t length);
+/* The DNS servers and domain the DHCP server named (dhcp.c; net lock held). */
+void dhcp_get_dns(struct net_dns_info *out);
 
 #endif

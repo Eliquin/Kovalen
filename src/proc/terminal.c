@@ -222,25 +222,36 @@ void terminal_vprintf(struct terminal *t, const char *format, va_list args)
 
 long terminal_read(struct terminal *t, char *out, size_t max, bool interruptible)
 {
+    return terminal_read_until(t, out, max, interruptible, WAIT_FOREVER);
+}
+
+long terminal_read_until(struct terminal *t, char *out, size_t max, bool interruptible,
+                         uint64_t deadline)
+{
     sched_assert_may_block();
     if (max == 0)
         return 0;
     uint64_t flags = spin_lock_irqsave(&t->lock);
     long result = 0;
+    bool timed_out = false;
     while (in_used(t) == 0) {
         if (t->hung_up) {
             result = -EPIPE;
             break;
         }
         int err = interruptible
-            ? wait_queue_wait_interruptible(&t->readers, &t->lock, WAIT_FOREVER)
-            : wait_queue_wait(&t->readers, &t->lock, WAIT_FOREVER);
+            ? wait_queue_wait_interruptible(&t->readers, &t->lock, deadline)
+            : wait_queue_wait(&t->readers, &t->lock, deadline);
         if (err == -EINTR) {
             result = -EINTR;
             break;
         }
+        if (err == -ETIMEDOUT && in_used(t) == 0) {
+            timed_out = true;
+            break;
+        }
     }
-    if (result == 0) {
+    if (result == 0 && !timed_out) {
         size_t count = 0;
         while (count < max && t->in_head != t->in_tail) {
             out[count++] = t->input[t->in_tail];

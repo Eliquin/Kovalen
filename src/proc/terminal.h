@@ -66,6 +66,9 @@ void terminal_vprintf(struct terminal *t, const char *format, va_list args);
 /* Input: up to `max` bytes, waiting for at least one. -EPIPE when hung
  * up, -EINTR if interrupted (interruptible only). */
 long terminal_read(struct terminal *t, char *out, size_t max, bool interruptible);
+/* The same, giving up at tick `deadline`: 0 if nothing came in time. */
+long terminal_read_until(struct terminal *t, char *out, size_t max, bool interruptible,
+                         uint64_t deadline);
 
 /* Ctrl+C presses so far, and whether the window is gone. */
 uint64_t terminal_interrupts(struct terminal *t);

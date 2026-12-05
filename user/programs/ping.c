@@ -2,14 +2,15 @@
  * ping - is that machine there? Sends ICMP echo requests, one a second,
  * and shows each answer and how long it took.
  *
- *   ping ADDRESS [COUNT]      e.g. ping 10.0.2.2, ping 10.0.2.2 10
+ *   ping HOST [COUNT]         e.g. ping 10.0.2.2, ping example.org 10
  *   ping gateway [COUNT]      the router the DHCP server named
  *
  * Default 4 pings; Ctrl+C stops it. Exit code 0 if any answer came, 1 if
- * none, 2 for a wrong command line. There is no DNS: names don't work,
- * only numbers. The work is the kernel's (SYS_NET's NET_PING, src/net/).
+ * none, 2 for a wrong command line. A name is looked up with DNS first
+ * (dns.h); the pinging is the kernel's (SYS_NET's NET_PING, src/net/).
  */
 #include "learnos.h"
+#include "dns.h"
 
 #define TIMEOUT_MS 2000
 
@@ -21,7 +22,7 @@ static void print_ipv4(uint32_t a)
 int main(int argc, char **argv)
 {
     if (argc < 2 || argc > 3) {
-        printf("usage: ping ADDRESS [COUNT]   e.g. ping 10.0.2.2, ping gateway\n");
+        printf("usage: ping HOST [COUNT]   e.g. ping 10.0.2.2, ping example.org, ping gateway\n");
         return 2;
     }
     uint32_t address;
@@ -33,9 +34,11 @@ int main(int argc, char **argv)
         }
         address = status.gateway;
     } else if (!net_parse_ipv4(argv[1], &address)) {
-        printf("ping: '%s' is not an IPv4 address like 10.0.2.2 (names need DNS, "
-               "which LearnOS doesn't have)\n", argv[1]);
-        return 2;
+        int err = dns_resolve(argv[1], &address, 5000);
+        if (err < 0) {
+            printf("ping: %s: %s\n", argv[1], dns_error_text(err));
+            return err == -EINVAL ? 2 : 1;
+        }
     }
     int64_t count = 4;
     if (argc == 3 && (!parse_int(argv[2], &count) || count < 1 || count > 1000)) {

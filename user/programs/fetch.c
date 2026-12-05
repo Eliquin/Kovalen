@@ -1,0 +1,561 @@
+/*
+ * fetch - download a file over HTTP (also the shell's `wget`).
+ *
+ *   fetch URL [FILE]           e.g. fetch http://10.0.2.2:8000/notes.txt
+ *   options:  -q               no progress line
+ *             -O FILE          the same as giving FILE ("-": the screen)
+ *             --sha256 HEX     check the download's SHA-256; exit 5 if it differs
+ *
+ * Plain HTTP/1.1 only: there is no TLS in LearnOS, so https:// addresses
+ * are refused rather than fetched insecurely. Without FILE the name comes
+ * from the URL ("notes.txt"; "index.html" for "/"). Follows up to five
+ * redirects; understands Content-Length, chunked transfer encoding and
+ * "read until the server closes". Every byte from the server is checked:
+ * header lines and sizes are bounded, numbers parsed strictly, and a
+ * transfer that stops early is reported, not saved as if complete.
+ *
+ * Exit code: 0 saved, 1 network error, 2 wrong command line, 3 the server
+ * said no (status 400 or more), 4 the file couldn't be written, 5 wrong
+ * SHA-256.
+ */
+#include "learnos.h"
+#include "sockets.h"
+#include "dns.h"
+#include "lib/sha256.h"
+
+#define CONNECT_TIMEOUT_MS  10000
+#define IDLE_TIMEOUT_MS     30000
+#define HEADER_MAX          16384
+#define LINE_MAX            4096
+#define REDIRECTS_MAX       5
+#define BUFFER_SIZE         32768
+
+struct url {
+    char host[DNS_NAME_MAX + 1];
+    uint16_t port;
+    char path[1024];
+};
+
+/* A buffered reader over the socket. */
+struct reader {
+    int s;
+    uint8_t data[BUFFER_SIZE];
+    size_t start, end;
+    bool closed;
+    int error;
+};
+
+struct options {
+    bool quiet;
+    const char *output;
+    bool check_sha;
+    uint8_t sha[SHA256_SIZE];
+};
+
+struct response {
+    int status;
+    bool chunked;
+    bool has_length;
+    uint64_t length;
+    char location[1024];
+};
+
+/* What a transfer did, for the summary. */
+struct transfer {
+    uint64_t bytes;
+    uint64_t started_ms, last_report_ms;
+    uint64_t expected;              /* 0: unknown */
+    struct sha256 sha;
+    int file;                       /* -1: the screen */
+    bool quiet;
+};
+
+/* ---------------------------------------------------------------- URLs -- */
+
+static bool parse_url(const char *text, struct url *u)
+{
+    if (strncmp(text, "https://", 8) == 0) {
+        printf("fetch: https:// needs TLS, which LearnOS doesn't have; only http:// works\n");
+        return false;
+    }
+    if (strncmp(text, "http://", 7) == 0)
+        text += 7;
+    else if (strstr(text, "://") != NULL) {
+        printf("fetch: only http:// addresses are supported\n");
+        return false;
+    }
+    size_t host_length = 0;
+    while (text[host_length] && text[host_length] != '/' && text[host_length] != ':')
+        host_length++;
+    if (host_length == 0 || host_length > DNS_NAME_MAX)
+        return false;
+    memcpy(u->host, text, host_length);
+    u->host[host_length] = '\0';
+    text += host_length;
+    u->port = 80;
+    if (*text == ':') {
+        char digits[8];
+        size_t n = 0;
+        text++;
+        while (*text >= '0' && *text <= '9' && n < 6)
+            digits[n++] = *text++;
+        digits[n] = '\0';
+        int64_t port;
+        if (n == 0 || !parse_int(digits, &port) || port < 1 || port > 65535)
+            return false;
+        u->port = (uint16_t)port;
+    }
+    if (*text != '\0' && *text != '/')
+        return false;
+    const char *path = *text ? text : "/";
+    if (strlen(path) >= sizeof u->path)
+        return false;
+    for (const char *p = path; *p; p++)
+        if (*p <= ' ' || *p == 0x7F)
+            return false;                       /* no spaces or control bytes */
+    strlcpy(u->path, path, sizeof u->path);
+    return true;
+}
+
+/* "notes.txt" from "/a/notes.txt?x=1"; "index.html" if nothing usable. */
+static void name_from_path(const char *path, char *out, size_t size)
+{
+    const char *last = strrchr(path, '/');
+    last = last ? last + 1 : path;
+    size_t n = 0;
+    while (last[n] && last[n] != '?' && last[n] != '#' && n + 1 < size) {
+        char c = last[n];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '.' || c == '-' || c == '_';
+        if (!ok)
+            break;
+        out[n] = c;
+        n++;
+    }
+    out[n] = '\0';
+    if (n == 0 || strcmp(out, ".") == 0 || strcmp(out, "..") == 0)
+        strlcpy(out, "index.html", size);
+}
+
+/* -------------------------------------------------------------- reading -- */
+
+static bool fill(struct reader *r)
+{
+    if (r->closed || r->error)
+        return false;
+    if (r->start == r->end)
+        r->start = r->end = 0;
+    if (r->end == sizeof r->data) {
+        memmove(r->data, r->data + r->start, r->end - r->start);
+        r->end -= r->start;
+        r->start = 0;
+    }
+    long n = socket_recv(r->s, r->data + r->end, sizeof r->data - r->end);
+    if (n == 0) {
+        r->closed = true;
+        return false;
+    }
+    if (n < 0) {
+        r->error = n == -EAGAIN ? -ETIMEDOUT : (int)n;
+        return false;
+    }
+    r->end += (size_t)n;
+    return true;
+}
+
+/* One line without its CR LF; false at the end or for a line too long. */
+static bool read_line(struct reader *r, char *out, size_t size)
+{
+    size_t n = 0;
+    for (;;) {
+        while (r->start < r->end) {
+            char c = (char)r->data[r->start++];
+            if (c == '\n') {
+                if (n > 0 && out[n - 1] == '\r')
+                    n--;
+                out[n] = '\0';
+                return true;
+            }
+            if (n + 1 >= size)
+                return false;
+            out[n++] = c;
+        }
+        if (!fill(r))
+            return false;
+    }
+}
+
+/* ------------------------------------------------------------ the reply -- */
+
+static bool lower_prefix(const char *line, const char *name)
+{
+    for (; *name; name++, line++) {
+        char c = *line >= 'A' && *line <= 'Z' ? (char)(*line + 32) : *line;
+        if (c != *name)
+            return false;
+    }
+    return true;
+}
+
+static const char *header_value(const char *line, const char *name)
+{
+    if (!lower_prefix(line, name))
+        return NULL;
+    line += strlen(name);
+    while (*line == ' ' || *line == '\t')
+        line++;
+    return line;
+}
+
+/* Strict decimal: digits only, no overflow past 2^50. */
+static bool parse_length(const char *text, uint64_t *out)
+{
+    uint64_t v = 0;
+    if (*text < '0' || *text > '9')
+        return false;
+    for (; *text >= '0' && *text <= '9'; text++) {
+        v = v * 10 + (uint64_t)(*text - '0');
+        if (v > (1ull << 50))
+            return false;
+    }
+    while (*text == ' ' || *text == '\t')
+        text++;
+    if (*text != '\0')
+        return false;
+    *out = v;
+    return true;
+}
+
+static bool read_response(struct reader *r, struct response *out)
+{
+    memset(out, 0, sizeof *out);
+    char line[LINE_MAX];
+    if (!read_line(r, line, sizeof line))
+        return false;
+    if (strncmp(line, "HTTP/1.", 7) != 0 || line[8] != ' ' || line[9] < '1' || line[9] > '5' ||
+        line[10] < '0' || line[10] > '9' || line[11] < '0' || line[11] > '9')
+        return false;
+    out->status = (line[9] - '0') * 100 + (line[10] - '0') * 10 + (line[11] - '0');
+    size_t total = strlen(line);
+    for (;;) {
+        if (!read_line(r, line, sizeof line))
+            return false;
+        total += strlen(line) + 2;
+        if (total > HEADER_MAX)
+            return false;
+        if (line[0] == '\0')
+            return true;
+        const char *v;
+        if ((v = header_value(line, "content-length:")) != NULL) {
+            uint64_t length;
+            if (!parse_length(v, &length) || (out->has_length && length != out->length))
+                return false;                   /* garbage, or two that disagree */
+            out->has_length = true;
+            out->length = length;
+        } else if ((v = header_value(line, "transfer-encoding:")) != NULL) {
+            out->chunked = strstr(v, "chunked") != NULL;
+        } else if ((v = header_value(line, "location:")) != NULL) {
+            strlcpy(out->location, v, sizeof out->location);
+        }
+    }
+}
+
+/* ---------------------------------------------------------- the body -- */
+
+static void report(struct transfer *t, bool last)
+{
+    uint64_t now = uptime_ms();
+    if (t->quiet || (!last && now - t->last_report_ms < 500))
+        return;
+    t->last_report_ms = now;
+    uint64_t ms = now - t->started_ms;
+    uint64_t rate = ms ? t->bytes * 1000 / ms / 1024 : 0;
+    if (t->expected)
+        printf("\r  %lu of %lu KB (%lu%%), %lu KB/s   ", (unsigned long)(t->bytes / 1024),
+               (unsigned long)(t->expected / 1024), (unsigned long)(t->bytes * 100 / t->expected),
+               (unsigned long)rate);
+    else
+        printf("\r  %lu KB, %lu KB/s   ", (unsigned long)(t->bytes / 1024), (unsigned long)rate);
+    if (last)
+        printf("\n");
+}
+
+static int deliver(struct transfer *t, const uint8_t *data, size_t size)
+{
+    sha256_update(&t->sha, data, size);
+    t->bytes += size;
+    if (t->file >= 0) {
+        if (file_write(t->file, data, size) != (long)size)
+            return -EIO;
+    } else {
+        console_write((const char *)data, size);
+    }
+    report(t, false);
+    return 0;
+}
+
+/* Exactly `size` bytes of body (size UINT64_MAX: until the server closes). */
+static int copy_body(struct reader *r, struct transfer *t, uint64_t size)
+{
+    uint64_t left = size;
+    while (left > 0) {
+        if (r->start == r->end && !fill(r)) {
+            if (size == UINT64_MAX && r->closed)
+                return 0;
+            return r->error ? r->error : -EPIPE;
+        }
+        size_t n = r->end - r->start;
+        if (n > left)
+            n = (size_t)left;
+        int err = deliver(t, r->data + r->start, n);
+        if (err < 0)
+            return err;
+        r->start += n;
+        if (size != UINT64_MAX)
+            left -= n;
+    }
+    return 0;
+}
+
+/* Chunked: "SIZE-in-hex[;extension]" CRLF, data CRLF, ... "0" CRLF,
+ * trailers, CRLF. */
+static int copy_chunked(struct reader *r, struct transfer *t)
+{
+    char line[LINE_MAX];
+    for (;;) {
+        if (!read_line(r, line, sizeof line))
+            return r->error ? r->error : -EPROTO;
+        uint64_t size = 0;
+        int digits = 0;
+        for (const char *p = line; *p && *p != ';' && *p != ' ' && *p != '\t'; p++, digits++) {
+            int v = *p >= '0' && *p <= '9' ? *p - '0'
+                  : *p >= 'a' && *p <= 'f' ? *p - 'a' + 10
+                  : *p >= 'A' && *p <= 'F' ? *p - 'A' + 10 : -1;
+            if (v < 0 || digits >= 12)
+                return -EPROTO;
+            size = size * 16 + (uint64_t)v;
+        }
+        if (digits == 0)
+            return -EPROTO;
+        if (size == 0)
+            break;
+        int err = copy_body(r, t, size);
+        if (err < 0)
+            return err;
+        if (!read_line(r, line, sizeof line) || line[0] != '\0')
+            return -EPROTO;
+    }
+    for (int i = 0; i < 64; i++) {              /* trailers, then the empty line */
+        if (!read_line(r, line, sizeof line))
+            return -EPROTO;
+        if (line[0] == '\0')
+            return 0;
+    }
+    return -EPROTO;
+}
+
+/* ------------------------------------------------------------ the fetch -- */
+
+static int send_request(int s, const struct url *u)
+{
+    char request[1400], port[8] = "";
+    if (u->port != 80)
+        snprintf(port, sizeof port, ":%u", u->port);
+    size_t n = snprintf(request, sizeof request,
+                        "GET %s HTTP/1.1\r\nHost: %s%s\r\nUser-Agent: LearnOS-fetch/1.0\r\n"
+                        "Accept: */*\r\nConnection: close\r\n\r\n",
+                        u->path, u->host, port);
+    if (n >= sizeof request)
+        return -ENAMETOOLONG;
+    long sent = socket_send_all(s, request, n);
+    return sent < 0 ? (int)sent : 0;
+}
+
+/* The file to write (*file -1: the screen). 0 or a negative error. */
+static int open_output(const struct options *o, const struct url *u, char *name, size_t size,
+                       int *file)
+{
+    *file = -1;
+    if (o->output != NULL && strcmp(o->output, "-") == 0)
+        return 0;
+    if (o->output != NULL)
+        strlcpy(name, o->output, size);
+    else
+        name_from_path(u->path, name, size);
+    int f = file_open(name, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    if (f < 0)
+        return f;
+    *file = f;
+    return 0;
+}
+
+/* The new URL for a redirect: absolute http://, or a path on this host. */
+static bool follow(const char *location, struct url *u)
+{
+    if (location[0] == '/') {
+        if (strlen(location) >= sizeof u->path)
+            return false;
+        struct url next = *u;
+        strlcpy(next.path, location, sizeof next.path);
+        for (const char *p = next.path; *p; p++)
+            if (*p <= ' ')
+                return false;
+        *u = next;
+        return true;
+    }
+    return parse_url(location, u);
+}
+
+static void describe(const struct transfer *t, const char *name)
+{
+    uint64_t ms = uptime_ms() - t->started_ms;
+    uint64_t rate = ms ? t->bytes * 1000 / ms : t->bytes;
+    printf("fetch: %lu bytes in %lu.%03lu s (%lu.%02lu MB/s)%s%s\n", (unsigned long)t->bytes,
+           (unsigned long)(ms / 1000), (unsigned long)(ms % 1000),
+           (unsigned long)(rate / 1000000), (unsigned long)(rate % 1000000 / 10000),
+           name ? " saved to " : "", name ? name : "");
+}
+
+static int get_body(struct reader *r, const struct response *resp, struct transfer *t)
+{
+    if (resp->status == 204 || resp->status == 304)
+        return 0;
+    if (resp->chunked)
+        return copy_chunked(r, t);
+    if (resp->has_length)
+        return copy_body(r, t, resp->length);
+    return copy_body(r, t, UINT64_MAX);
+}
+
+static int check_sha(const struct options *o, struct transfer *t)
+{
+    uint8_t digest[SHA256_SIZE];
+    sha256_final(&t->sha, digest);
+    printf("fetch: sha256 ");
+    for (int i = 0; i < SHA256_SIZE; i++)
+        printf("%02x", digest[i]);
+    printf("\n");
+    if (o->check_sha && memcmp(digest, o->sha, SHA256_SIZE) != 0) {
+        printf("fetch: the SHA-256 is NOT the expected one\n");
+        return 5;
+    }
+    return 0;
+}
+
+/* One request; *redirect set when the server sent us elsewhere. */
+static int fetch_once(struct url *u, const struct options *o, bool *redirect)
+{
+    *redirect = false;
+    if (!o->quiet)
+        printf("fetch: http://%s:%u%s\n", u->host, u->port, u->path);
+    int s = tcp_connect(u->host, u->port, CONNECT_TIMEOUT_MS);
+    if (s < 0) {
+        printf("fetch: can't connect to %s port %u: %s\n", u->host, u->port, dns_error_text(s));
+        return 1;
+    }
+    socket_setopt(s, SOCKET_OPT_RECV_TIMEOUT, IDLE_TIMEOUT_MS);
+    struct reader *r = calloc(1, sizeof *r);
+    struct response resp;
+    int code = 1;
+    r->s = s;
+    if (send_request(s, u) < 0 || !read_response(r, &resp)) {
+        printf("fetch: no valid HTTP answer (%s)\n",
+               r->error ? error_name(-r->error) : "malformed or cut off");
+        goto out;
+    }
+    if (resp.status >= 300 && resp.status < 400 && resp.status != 304 && resp.location[0]) {
+        *redirect = follow(resp.location, u);
+        if (!*redirect)
+            printf("fetch: can't follow the redirect to '%s'\n", resp.location);
+        code = *redirect ? 0 : 1;
+        goto out;
+    }
+    if (resp.status >= 400) {
+        printf("fetch: the server answered %d\n", resp.status);
+        code = 3;
+        goto out;
+    }
+    char name[FILE_NAME_MAX];
+    struct transfer t = { .started_ms = uptime_ms(), .quiet = o->quiet,
+                          .expected = resp.has_length ? resp.length : 0 };
+    sha256_init(&t.sha);
+    int opened = open_output(o, u, name, sizeof name, &t.file);
+    if (opened < 0) {
+        printf("fetch: can't write '%s': %s\n", name, error_name(-opened));
+        code = 4;
+        goto out;
+    }
+    int err = get_body(r, &resp, &t);
+    report(&t, true);
+    if (t.file >= 0)
+        handle_close(t.file);
+    if (err < 0) {
+        printf("fetch: the transfer failed after %lu bytes: %s\n", (unsigned long)t.bytes,
+               err == -EPIPE ? "the server closed the connection early" : error_name(-err));
+        if (t.file >= 0)
+            file_delete(name);                  /* never leave half a file as if whole */
+        code = err == -EIO ? 4 : 1;
+        goto out;
+    }
+    describe(&t, t.file >= 0 ? name : NULL);
+    code = check_sha(o, &t);
+out:
+    free(r);
+    handle_close(s);
+    return code;
+}
+
+static bool parse_sha(const char *hex, uint8_t *out)
+{
+    if (strlen(hex) != 2 * SHA256_SIZE)
+        return false;
+    for (int i = 0; i < 2 * SHA256_SIZE; i++) {
+        char c = hex[i];
+        int v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
+              : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        if (v < 0)
+            return false;
+        out[i / 2] = (uint8_t)(i % 2 ? out[i / 2] | v : v << 4);
+    }
+    return true;
+}
+
+int main(int argc, char **argv)
+{
+    struct options o = { 0 };
+    const char *address = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-q") == 0)
+            o.quiet = true;
+        else if (strcmp(argv[i], "-O") == 0 && i + 1 < argc)
+            o.output = argv[++i];
+        else if (strcmp(argv[i], "--sha256") == 0 && i + 1 < argc && parse_sha(argv[i + 1], o.sha))
+            o.check_sha = true, i++;
+        else if (argv[i][0] == '-' && argv[i][1] != '\0')
+            address = NULL, argc = 0;           /* unknown option */
+        else if (address == NULL)
+            address = argv[i];
+        else if (o.output == NULL)
+            o.output = argv[i];
+        else
+            argc = 0;
+    }
+    struct url u;
+    if (address == NULL || argc == 0) {
+        printf("usage: fetch [-q] [--sha256 HEX] URL [FILE]   e.g. fetch http://10.0.2.2:8000/a.txt\n"
+               "       (plain HTTP only: LearnOS has no TLS, so no https://)\n");
+        return 2;
+    }
+    if (!parse_url(address, &u)) {
+        printf("fetch: '%s' is not an http:// address I can use\n", address);
+        return 2;
+    }
+    for (int hop = 0; hop <= REDIRECTS_MAX; hop++) {
+        bool redirect;
+        int code = fetch_once(&u, &o, &redirect);
+        if (!redirect)
+            return code;
+    }
+    printf("fetch: more than %d redirects; giving up\n", REDIRECTS_MAX);
+    return 1;
+}

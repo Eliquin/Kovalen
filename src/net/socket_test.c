@@ -1,0 +1,108 @@
+/*
+ * socket_test.c - sockets from user mode, and what happens to them when
+ * their program dies.
+ *
+ * user/programs/sockettest does the checks a program can do (hostile
+ * arguments, TCP and UDP over loopback, timeouts, handle_wait); it runs
+ * here as an ordinary user. The second test has a program connect to a
+ * kernel socket and then kills it while it waits inside a system call:
+ * its sockets must close (a reset, because it left data unread) and be
+ * freed - nothing of a dead program may stay behind.
+ */
+#include "test/ktest.h"
+#include "net/inet.h"
+#include "drivers/timer.h"
+#include "proc/process.h"
+#include "proc/cred.h"
+#include "sched/thread.h"
+#include "lib/format.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+
+#define WAIT_UNTIL(condition, ms) ({                                         \
+    uint64_t wait_end_ = timer_uptime_ms() + (ms);                           \
+    while (!(condition) && timer_uptime_ms() < wait_end_)                    \
+        thread_sleep_ms(5);                                                  \
+    (condition);                                                             \
+})
+
+KTEST(sockettest_program_passes_as_an_ordinary_user)
+{
+    const char *argv[] = { "sockettest" };
+    struct cred user = CRED_USER;
+    struct process *p;
+    size_t sockets = sock_count();
+    KCHECK_EQ(process_spawn_as("sockettest", argv, 1, NULL, "/", 0, &user, &p), 0);
+    int code = -1;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    KCHECK_EQ(code, 0);
+    /* Its connections end in TIME_WAIT (2 x 30 s), as TCP requires; the
+     * rest is gone at once. Nothing it had is still listening. */
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    size_t lingering = 0, listening = 0;
+    list_for_each(node, &sock_table) {
+        struct sock *s = list_entry(node, struct sock, node);
+        lingering += s->tcp.state == SOCKET_STATE_TIME_WAIT;
+        listening += s->type == SOCKET_STREAM && s->tcp.state == SOCKET_STATE_LISTEN &&
+                     s->uid == user.uid;
+    }
+    spin_unlock_irqrestore(&inet_lock, flags);
+    KCHECK_EQ(listening, 0);
+    KCHECK(WAIT_UNTIL(sock_count() <= sockets + lingering, 2000));
+}
+
+KTEST(socket_cleanup_when_a_program_dies_mid_connection)
+{
+    size_t sockets = sock_count();
+    struct sock *l, *a = NULL;
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &l), 0);
+    sock_setopt(l, SOCKET_OPT_NONBLOCK, 1);
+    KCHECK_EQ(sock_bind(l, INET_LOOPBACK, 0), 0);
+    KCHECK_EQ(sock_listen(l, 2), 0);
+    char port[8];
+    ksnprintf(port, sizeof port, "%u", l->local_port);
+    const char *argv[] = { "sockettest", "hold", port };
+    struct cred user = CRED_USER;
+    struct process *p;
+    KCHECK_EQ(process_spawn_as("sockettest", argv, 3, NULL, "/", 0, &user, &p), 0);
+    /* (Not WAIT_UNTIL: it evaluates its condition once more at the end,
+     * and a second accept or receive would take something else.) */
+    uint64_t end = timer_uptime_ms() + 5000;
+    while (sock_accept(l, &a) != 0 && timer_uptime_ms() < end)
+        thread_sleep_ms(5);
+    KCHECK(a != NULL);
+    if (a == NULL) {
+        process_kill(p);
+        process_wait(p, NULL, false, WAIT_FOREVER);
+        process_release(p);
+        sock_close(l);
+        return;
+    }
+    sock_setopt(a, SOCKET_OPT_NONBLOCK, 1);
+    char b[16];
+    long got = -EAGAIN;
+    end = timer_uptime_ms() + 2000;
+    while ((got = sock_recv(a, b, sizeof b)) == -EAGAIN && timer_uptime_ms() < end)
+        thread_sleep_ms(5);
+    long sent = sock_send(a, "never read", 10);
+    /* It sits in a blocking receive on a UDP socket now. (Checks come
+     * after the kill: a failed check returns, and must not leave the
+     * program running.) */
+    thread_sleep_ms(50);
+    size_t with_program = sock_count();
+    int killed = process_kill(p);
+    process_wait(p, NULL, false, WAIT_FOREVER);
+    process_release(p);
+    KCHECK_EQ(got, 2);
+    KCHECK_EQ(sent, 10);
+    KCHECK(with_program >= sockets + 3);        /* listener, ours, its TCP and UDP */
+    KCHECK_EQ(killed, 0);
+    /* Its connection was reset (data unread), so ours sees that... */
+    KCHECK(WAIT_UNTIL(a->tcp.state == SOCKET_STATE_CLOSED, 2000));
+    KCHECK_EQ(sock_recv(a, b, sizeof b), -ECONNRESET);
+    sock_close(a);
+    sock_close(l);
+    /* ...and every socket of the dead program is freed. */
+    KCHECK(WAIT_UNTIL(sock_count() == sockets, 2000));
+}

@@ -37,6 +37,7 @@
 #include "proc/syscall_stats.h"     /* SYS_STATS */
 #include "proc/clipboard.h"
 #include "net/net.h"                 /* SYS_NET [net] */
+#include "net/inet.h"                /* SYS_SOCKET */
 #include "abi/file.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
@@ -99,10 +100,14 @@ static int64_t sys_console_write(uint64_t text, uint64_t length, uint64_t a3,
     return (int64_t)done;
 }
 
-static int64_t sys_console_read(uint64_t buffer, uint64_t capacity, uint64_t a3,
-                                uint64_t a4, uint64_t a5)
+static int64_t sys_console_read(uint64_t buffer, uint64_t capacity, uint64_t flags_,
+                                uint64_t timeout_ms, uint64_t a5)
 {
-    (void)a3; (void)a4; (void)a5;
+    (void)a5;
+    if (flags_ & ~(uint64_t)CONSOLE_READ_TIMEOUT)
+        return -EINVAL;
+    uint64_t deadline = (flags_ & CONSOLE_READ_TIMEOUT) ? timer_deadline_ms(timeout_ms)
+                                                        : WAIT_FOREVER;
     if (capacity == 0)
         return 0;
     if (!user_range_ok(buffer, capacity))
@@ -118,8 +123,8 @@ static int64_t sys_console_read(uint64_t buffer, uint64_t capacity, uint64_t a3,
         return err;
     char chunk[64];
     size_t want = capacity < sizeof chunk ? capacity : sizeof chunk;
-    long count = terminal != NULL ? terminal_read(terminal, chunk, want, true)
-                                  : tty_read(chunk, want, true);
+    long count = terminal != NULL ? terminal_read_until(terminal, chunk, want, true, deadline)
+                                  : tty_read_until(chunk, want, true, deadline);
     if (count < 0)
         return count;
     if (copy_to_user((void *)buffer, chunk, (size_t)count) < 0)
@@ -781,6 +786,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_DISK]            = sys_disk,            /* proc/syscall_disk.c */
     [SYS_INPUT_CONFIG]    = sys_input_config,    /* proc/syscall_input.c */
     [SYS_STATS]           = sys_stats,           /* proc/syscall_stats.c */
+    [SYS_SOCKET]          = socket_syscall,      /* net/socket.c */
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

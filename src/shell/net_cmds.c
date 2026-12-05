@@ -1,7 +1,9 @@
 /*
- * net_cmds.c - `ifconfig` (also `net`) and `ping` at the shell. Both are
- * programs (user/programs/ifconfig.c, ping.c) that use the SYS_NET system
- * call, as any program could; these commands only save typing `run`.
+ * net_cmds.c - the network commands at the shell: `ifconfig` (also
+ * `net`), `ping`, `nslookup` (also `host`), `nc` (also `netcat`), `fetch`
+ * (also `wget`), `netstat` and `httpd`. Each is a program in
+ * user/programs/ that uses the SYS_NET and SYS_SOCKET system calls, as
+ * any program could; these commands only save typing `run`.
  */
 #include "shell/net_cmds.h"
 #include "shell/jobs.h"
@@ -26,4 +28,29 @@ void cmd_ifconfig(const char *args)
 void cmd_ping(const char *args)
 {
     run_program("ping", args);
+}
+
+void cmd_nslookup(const char *args)
+{
+    run_program("nslookup", args);
+}
+
+void cmd_nc(const char *args)
+{
+    run_program("nc", args);
+}
+
+void cmd_fetch(const char *args)
+{
+    run_program("fetch", args);
+}
+
+void cmd_netstat(const char *args)
+{
+    run_program("netstat", args);
+}
+
+void cmd_httpd(const char *args)
+{
+    run_program("httpd", args);
 }

@@ -33,6 +33,7 @@
 #include "abi/input.h"
 #include "abi/display.h"
 #include "abi/net.h"
+#include "abi/socket.h"
 #include "abi/volume.h"
 #include "abi/disk.h"
 #include "abi/stats.h"
@@ -76,6 +77,10 @@ static inline long console_write(const char *text, size_t length)
 { return syscall2(SYS_CONSOLE_WRITE, text, length); }
 static inline long console_read(char *buffer, size_t capacity)
 { return syscall2(SYS_CONSOLE_READ, buffer, capacity); }
+/* The same, waiting at most `timeout_ms` (0: just look); 0 if nothing
+ * was typed in time. */
+static inline long console_read_timeout(char *buffer, size_t capacity, uint64_t timeout_ms)
+{ return syscall4(SYS_CONSOLE_READ, buffer, capacity, CONSOLE_READ_TIMEOUT, timeout_ms); }
 static inline int sleep_ms(uint64_t milliseconds)
 { return (int)syscall1(SYS_SLEEP, milliseconds); }
 static inline uint64_t uptime_ms(void)
@@ -299,6 +304,66 @@ static inline int net_info(struct net_adapter_info *out, size_t max)
  * 0 with *out filled in, or -ETIMEDOUT, -EHOSTUNREACH, -ENETDOWN, ... */
 static inline int net_ping(uint32_t address, uint64_t timeout_ms, struct net_ping_result *out)
 { return (int)syscall4(SYS_NET, NET_PING, address, timeout_ms, out); }
+/* The DNS servers and domain name DHCP gave us (count 0: none). */
+static inline int net_dns(struct net_dns_info *out)
+{ return (int)syscall2(SYS_NET, NET_DNS, out); }
+
+/* ---------------------------------------------------------------------------
+ * Sockets (abi/socket.h explains every operation and error). Each returns
+ * a negative error code on failure. A socket is a handle: handle_close()
+ * it, or wait for it with handle_wait(). For the easy way - connect to
+ * "example.org" port 80 - see sockets.h; for names, dns.h.
+ * ------------------------------------------------------------------------- */
+/* SOCKET_STREAM (TCP) or SOCKET_DATAGRAM (UDP); flags SOCKET_NONBLOCK. */
+static inline int socket_create(unsigned type, unsigned flags)
+{ return (int)syscall3(SYS_SOCKET, SOCKET_CREATE, type, flags); }
+static inline int socket_bind(int s, uint32_t address, uint16_t port)
+{
+    struct socket_address a = { address, port, 0 };
+    return (int)syscall3(SYS_SOCKET, SOCKET_BIND, s, &a);
+}
+static inline int socket_listen(int s, unsigned backlog)
+{ return (int)syscall3(SYS_SOCKET, SOCKET_LISTEN, s, backlog); }
+/* A new handle for the next connection; `peer` (may be NULL) says who. */
+static inline int socket_accept(int s, struct socket_address *peer)
+{ return (int)syscall3(SYS_SOCKET, SOCKET_ACCEPT, s, peer); }
+static inline int socket_connect(int s, uint32_t address, uint16_t port)
+{
+    struct socket_address a = { address, port, 0 };
+    return (int)syscall3(SYS_SOCKET, SOCKET_CONNECT, s, &a);
+}
+static inline long socket_send(int s, const void *data, size_t size)
+{ return syscall4(SYS_SOCKET, SOCKET_SEND, s, data, size); }
+/* 0 means the other end closed the connection (TCP). */
+static inline long socket_recv(int s, void *buffer, size_t size)
+{ return syscall4(SYS_SOCKET, SOCKET_RECV, s, buffer, size); }
+static inline long socket_sendto(int s, const void *data, size_t size,
+                                 uint32_t address, uint16_t port)
+{
+    struct socket_address a = { address, port, 0 };
+    return syscall5(SYS_SOCKET, SOCKET_SENDTO, (uint64_t)s, (uint64_t)data, size, (uint64_t)&a);
+}
+static inline long socket_recvfrom(int s, void *buffer, size_t size, struct socket_address *from)
+{ return syscall5(SYS_SOCKET, SOCKET_RECVFROM, (uint64_t)s, (uint64_t)buffer, size, (uint64_t)from); }
+/* SOCKET_SHUT_READ, _WRITE (sends the end of the stream) or _BOTH. */
+static inline int socket_shutdown(int s, unsigned how)
+{ return (int)syscall3(SYS_SOCKET, SOCKET_SHUTDOWN, s, how); }
+/* Our own end (peer false) or the other end (peer true). */
+static inline int socket_name(int s, bool peer, struct socket_address *out)
+{ return (int)syscall4(SYS_SOCKET, SOCKET_NAME, s, out, peer ? 1 : 0); }
+static inline int socket_setopt(int s, unsigned option, uint64_t value)
+{ return (int)syscall4(SYS_SOCKET, SOCKET_SETOPT, s, option, value); }
+static inline int64_t socket_getopt(int s, unsigned option)
+{ return syscall3(SYS_SOCKET, SOCKET_GETOPT, s, option); }
+/* HANDLE_READABLE / _WRITABLE / _HUNG_UP, right now. */
+static inline int socket_poll(int s)
+{ return (int)syscall2(SYS_SOCKET, SOCKET_POLL, s); }
+/* Every socket in the system (for netstat); returns how many exist. */
+static inline long socket_list(struct socket_info *out, size_t max)
+{ return syscall3(SYS_SOCKET, SOCKET_LIST, out, max); }
+/* Unpredictable bytes (at most SOCKET_RANDOM_MAX), e.g. for DNS IDs. */
+static inline int socket_random(void *out, size_t size)
+{ return (int)syscall3(SYS_SOCKET, SOCKET_RANDOM, out, size); }
 
 static inline int input_open(void)
 { return (int)syscall1(SYS_INPUT_OPEN, 0); }

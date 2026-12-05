@@ -29,6 +29,7 @@ enum kobject_type {
     KOBJECT_INPUT = 4,      /* the grabbed keyboard and mouse          */
     KOBJECT_DISPLAY = 5,    /* the screen, owned by a graphical program */
     KOBJECT_TERMINAL = 6,   /* a terminal window's shell (proc/terminal.h) */
+    KOBJECT_SOCKET = 7,     /* a TCP or UDP socket (net/inet.h)        */
     KOBJECT_ANY  = 0,       /* handle_get only: "whatever type it is" */
 };
 

@@ -26,6 +26,9 @@ size_t tty_translate(const struct input_event *event, char *out, bool *interrupt
 /* Take up to `max` bytes, sleeping until there is at least one. With
  * `interruptible`, a kill request ends the wait with -EINTR. */
 long tty_read(char *out, size_t max, bool interruptible);
+/* The same, but gives up at tick `deadline` (timer_deadline_ms()):
+ * then 0 - nothing was typed in time. */
+long tty_read_until(char *out, size_t max, bool interruptible, uint64_t deadline);
 
 /* One byte (waits; not interruptible). */
 char tty_getc(void);

@@ -223,19 +223,32 @@ understand all of it.
   VirtualBox and VMware emulate) and the Realtek RTL8111/8168 (the wired
   port of many laptops), with DMA descriptor rings and interrupts; the
   link is watched (a cable pulled out or plugged in shows within a
-  fraction of a second); a small IPv4 stack - Ethernet, ARP, ICMP echo
-  both ways and a **DHCP client**, so an address comes by itself.
-  `ifconfig` shows each adapter (link, speed, MAC, address, counters),
-  `ping 10.0.2.2` asks whether a machine is there; programs get all of it
-  through one system call (`SYS_NET`, `src/abi/net.h`) - e.g. for a
-  network icon. Wi-Fi cards are reported, not supported. No TCP or DNS
+  fraction of a second); an IPv4 stack - Ethernet, ARP (with a queue for
+  packets waiting on an answer), routing to the gateway, fragment
+  reassembly that refuses overlaps, ICMP and a **DHCP client** (address,
+  gateway, DNS servers, domain). **TCP** after RFC 9293: the whole state
+  machine, unguessable initial sequence numbers (RFC 6528), window
+  scaling, round-trip timing and back-off (RFC 6298), fast retransmit and
+  NewReno recovery, slow start, Nagle, delayed ACKs, zero-window probes,
+  keepalive, RFC 5961 challenge ACKs, bounded buffers and a SYN-flood-proof
+  backlog; **UDP**; a loopback interface (127.0.0.1). Programs get
+  **sockets** - handles that work with `handle_wait` - through
+  `SYS_SOCKET` (`src/abi/socket.h`), a BSD-style layer (`sockets.h`:
+  `tcp_connect("example.org", 80, 5000)`) and a **DNS resolver** in the
+  user library (`dns.h`: A and AAAA, CNAME chains, a TTL cache, random
+  IDs and ports, retries, TCP fallback, `/config/hosts`). Tools:
+  `ifconfig`, `ping example.org`, `nslookup`, `nc` (connect or listen),
+  `fetch` / `wget` (plain HTTP/1.1 - there is no TLS, so no https://),
+  `netstat` and a small `httpd`. Wi-Fi cards are reported, not supported;
+  no IPv6 or TLS
 - A little shell: `help`, `clear`, `echo` (also `> file`), `info`, `mem`,
   `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
   `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `df`,
   `sync`, `disks`, `lspci`, `mount`, `umount`, `format`, `fsck`, `keymap`,
   `input`, `log`, `crash`, `reboot`, `shutdown`; for accounts `whoami`, `id`,
   `su`, `exit`, `sudo`, `chmod`, `chown`, `ls -l`; `clip` for the
-  clipboard; `ifconfig` (or `net`) and `ping` for the network
+  clipboard; `ifconfig` (or `net`), `ping`, `nslookup` (or `host`), `nc`
+  (or `netcat`), `fetch` (or `wget`), `netstat` and `httpd` for the network
 - **Graphics** (in user mode, `user/gfx/`): a program can take over the
   screen; it draws a whole frame in its own memory and the kernel copies
   only the parts that changed ("dirty rectangles") - no flicker, little
@@ -317,7 +330,8 @@ src/
                       VMware pointer, PCI, SATA, NVMe, ACPI, usb/ (xHCI,
                       HID keyboards and mice, mass storage), net/ (network
                       cards: e1000, RTL8168)
-  net/                the network stack: ARP, IPv4, ping, DHCP; SYS_NET
+  net/                the network stack: ARP, IPv4, ICMP, DHCP (SYS_NET);
+                      UDP, TCP, loopback, sockets (SYS_SOCKET)
   input/              the input hub, keyboard layouts, keys -> console text
   block/              disks: the block cache, partitions, RAM disks
   fs/                 files: the VFS, FAT32, NTFS and exFAT (read-only),
@@ -472,6 +486,13 @@ Read the files in the order the computer runs them:
 | 112 | `user/programs/paint/paint.h`, `history.c`, `image.c` | **Paint:** a picture core without a window; undo that saves 64x64 tiles and swaps them back, bounded in steps and bytes; what to do when undo memory runs out |
 | 113 | `user/programs/paint/raster.c`, `select.c` | Drawing every pixel through one span function; Bresenham lines, shapes sampled at pixel centres, a scanline flood fill in bounded memory; floating selections |
 | 114 | `user/programs/paint/view.c`, `tools.c`, `main.c` | Zoom as eighths and coordinate maps that round-trip; repainting only damaged rectangles; coalescing pointer moves; shapes that stay adjustable |
+| 115 | `src/net/inet.h`, `ip.c` | **IPv4 for sockets:** routing (on the link or via the gateway), a queue for packets waiting on ARP, fragment reassembly that is bounded and refuses overlaps, rate-limited ICMP errors; loopback and the "inet" thread; the lock order |
+| 116 | `src/abi/socket.h`, `src/net/socket.c` | **Sockets:** one system call, handles that `handle_wait` understands, two lifetimes (the program's handle and TCP's own), ports and who may bind them, timeouts and non-blocking mode, never trusting a user pointer |
+| 117 | `src/net/udp.c`, `tcp_out.c` | **UDP**, and the sending half of TCP: initial sequence numbers by keyed hash, MSS and window scaling, the windows we advertise, Nagle, the congestion window, retransmission timing |
+| 118 | `src/net/tcp.c` | **TCP's receiving half:** the RFC 9293 state machine segment by segment, acceptable segments, RFC 5961 against blind resets, NewReno fast recovery, the out-of-order queue, the listen backlog, timers |
+| 119 | `src/net/tcp_test.c`, `ip_test.c` | Testing a protocol: a fake peer that answers segment by segment through a test tap, and a lossy link that drops, doubles and reorders |
+| 120 | `src/lib/dns.h`, `dns.c`, `user/lib/dns_client.c` | **DNS:** names with compression pointers that may only point backwards, CNAME chains, ignoring records nobody asked about, the TTL cache; the resolver's random IDs and ports, retries and TCP fallback |
+| 121 | `user/include/sockets.h`, `user/programs/fetch.c`, `nc.c`, `httpd.c` | **Network programs:** HTTP/1.1 by hand (lengths, chunks, redirects, bounded headers), watching the keyboard and a socket in one loop, a server that a silent client can't stop |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -819,6 +840,24 @@ answers, are tested without one. By hand, `make run` and `ifconfig`,
 `ping 10.0.2.2`; in QEMU's monitor (Ctrl+Alt+2) `set_link e1000.0 off`
 pulls the cable out.
 
+TCP is tested segment by segment: a test tap catches what the stack
+sends to two documentation networks, and the test answers like a peer
+would - handshakes (also simultaneous), resets that must hit the exact
+sequence number, a SYN flood against a small backlog, zero windows,
+full buffers, retransmission with back-off, fast retransmit - and over a
+"lossy link" between two sockets that drops, doubles and reorders
+packets while 300 KB must still arrive intact. Fragment reassembly,
+DNS answers built to hurt (pointer loops, forged records) and garbage
+packets have their own tests; `sockettest` checks `SYS_SOCKET` from user
+mode as an ordinary user, and a program killed in the middle of a
+connection must leave nothing behind. Finally `tests/net-host.py` runs
+real servers on the host: the guest `fetch`es a 3 MB file over HTTP
+(SHA-256 checked, speed reported), asks the host's DNS server with
+`nslookup` (a name, a CNAME, an answer that only fits TCP, a missing
+name), and the host downloads the file back from the guest's `httpd`
+through QEMU's port forwarding. The DNS server is the helper's own, so
+no test depends on the internet.
+
 To add a test, create or open a `*_test.c` file next to the code and write:
 
 ```c
@@ -899,7 +938,7 @@ PS/2, only USB input, NVMe and USB disks).
 
 **What it never got** - each a big project of its own, and the reason
 LearnOS stays a learning system rather than one to use every day:
-networking beyond ping and DHCP (TCP, DNS) and Wi-Fi, USB hubs, writing to NTFS and exFAT, recording sound (and
+IPv6, TLS (so no https) and Wi-Fi, USB hubs, writing to NTFS and exFAT, recording sound (and
 HDMI audio), real-hardware graphics drivers,
 demand paging and copy-on-write memory, a page cache, POSIX
 compatibility (so no existing Linux or Unix programs run on it), a
