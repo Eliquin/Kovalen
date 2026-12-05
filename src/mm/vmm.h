@@ -187,6 +187,17 @@ void vmm_init_cpu(void);
  * space about to be destroyed). */
 void vmm_leave_space(const void *space);
 
+/*
+ * The level-1 page tables of the kernel allocation area (KVA) that exist
+ * right now, and how many of them map nothing at all. Empty ones are freed
+ * as soon as they empty (vmm.c, unlink_empty_tables), so `empty_tables`
+ * is always 0 unless that is broken. How many tables exist depends on
+ * WHERE the live blocks happen to lie (one per 2 MiB stretch in use), not
+ * on how much is allocated: leak tests count these pages as in use, not
+ * as lost (mm/leakcheck.h).
+ */
+void vmm_kva_table_census(uint64_t *tables, uint64_t *empty_tables);
+
 /* The highest user address + 1: the lower half of the address space. */
 #define USER_SPACE_END 0x0000800000000000ull
 

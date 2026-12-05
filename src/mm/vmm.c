@@ -406,16 +406,43 @@ static bool table_is_empty(const uint64_t *table)
 }
 
 /*
- * After an unmap in the LOWER half, unlink the page tables that became
- * empty, so a process that maps and unmaps a lot doesn't leak memory. The
- * unlinked tables are returned in pages[] (up to 3): the caller frees them
- * AFTER the TLB invalidation. Kernel-half tables are kept forever (they
- * are shared by every address space, and few).
+ * After an unmap, unlink the page tables that became empty, so that code
+ * which maps and unmaps a lot doesn't slowly turn free memory into empty
+ * page tables. The unlinked tables are returned in pages[] (up to 3): the
+ * caller frees them AFTER the TLB invalidation.
+ *
+ * In the LOWER half (a process) every level can go. In the KERNEL half
+ * only the last level, and only inside the KVA: its level-1 tables come
+ * and go with vmm_alloc blocks (thread stacks, large heap blocks), and
+ * before this was done each 2 MiB stretch of the KVA ever touched kept its
+ * table forever - up to 512 pages lost for good, a few more after every
+ * burst of allocations (debt K6; it also made exact free-page checks in
+ * leak tests flaky, K11). The levels above stay: the KVA's top-level entry
+ * is copied into every process's tables (vmm_space_create) and must never
+ * change, and its one directory page covers the whole KVA.
+ *
+ * Freeing a KERNEL table is safe for the same reason as a user one: the
+ * caller invalidates the address on every CPU (kernel addresses are
+ * "shared", so the shootdown goes to all of them) before the page is
+ * reused, and invlpg also drops the cached upper levels of the walk.
+ * Everything else that walks the kernel half holds kernel_space.lock, as
+ * we do here.
  */
 static int unlink_empty_tables(struct address_space *space, uintptr_t va, phys_addr_t pages[3])
 {
-    if (in_upper_half(va))
-        return 0;
+    if (in_upper_half(va)) {
+        if (!in_kva(va) || !vmm_ready)
+            return 0;
+        uint64_t *pde;
+        if (walk(space, va, 2, false, false, &pde) != 0 || !(*pde & PTE_PRESENT) ||
+            (*pde & PTE_HUGE))
+            return 0;
+        if (!table_is_empty(table_at(*pde)))
+            return 0;
+        pages[0] = *pde & PTE_ADDRESS_MASK;
+        *pde = 0;
+        return 1;
+    }
 
     uint64_t *pml4 = phys_to_virt(space->pml4);
     uint64_t *pml4e = &pml4[pml4_index(va)];
@@ -1250,6 +1277,29 @@ bool vmm_is_guard_page(uintptr_t va)
     if (kva_start == NULL || !in_kva(va))
         return false;
     return bit_get(kva_start, (va - KVA_BASE) / PAGE_SIZE);
+}
+
+void vmm_kva_table_census(uint64_t *tables, uint64_t *empty_tables)
+{
+    *tables = 0;
+    *empty_tables = 0;
+    if (!vmm_ready)
+        return;
+    uint64_t lock_flags = spin_lock_irqsave(&kernel_space.lock);
+    /* The KVA is 1 GiB, aligned to 1 GiB: exactly one directory page,
+     * reached through one top-level and one PDPT entry. */
+    uint64_t *pde0;
+    if (walk(&kernel_space, KVA_BASE, 2, false, false, &pde0) == 0) {
+        for (int i = 0; i < PAGE_TABLE_ENTRIES; i++) {
+            uint64_t entry = pde0[i];
+            if (!(entry & PTE_PRESENT) || (entry & PTE_HUGE))
+                continue;
+            (*tables)++;
+            if (table_is_empty(table_at(entry)))
+                (*empty_tables)++;
+        }
+    }
+    spin_unlock_irqrestore(&kernel_space.lock, lock_flags);
 }
 
 bool vmm_is_ready(void)

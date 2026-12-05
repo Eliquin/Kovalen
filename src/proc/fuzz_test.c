@@ -11,23 +11,10 @@
 #include "mm/pmm.h"
 #include "mm/vmm.h"
 #include "mm/kheap.h"
+#include "mm/leakcheck.h"
 #include "drivers/timer.h"
 #include "lib/errno.h"
 #include "fs/vfs.h"
-
-static uint64_t free_pages(void)
-{
-    struct pmm_stats s;
-    pmm_get_stats(&s);
-    return s.free_pages;
-}
-
-static uint64_t live_allocations(void)
-{
-    struct kheap_stats s;
-    kheap_get_stats(&s);
-    return s.live_allocations;
-}
 
 /* Run fuzz SEED CALLS as `user`; its exit code (or -1). */
 static int fuzz(const char *seed, const char *calls)
@@ -52,10 +39,20 @@ KTEST(random_system_calls_leave_the_kernel_standing)
 {
     /* A warm-up run with the same calls: the kernel heap's caches, the
      * /tmp directory and the like grow once and stay. */
+    struct mem_snapshot idle;
+    mem_snapshot_now(&idle);
     KCHECK_EQ(fuzz("1", "3000"), 0);
-    thread_sleep_ms(30);
-    uint64_t pages = free_pages();
-    uint64_t allocations = live_allocations();
+    /*
+     * The measurements are exact (mm/leakcheck.h explains how): wait until
+     * every thread the run caused - its own, the shells of the terminals
+     * it opened - is completely gone, and drop the heap's cached empty
+     * slabs. A fixed sleep here used to make this check fail now and then
+     * (debt K11): the clean-up after a run finishes a little later on a
+     * busy machine, and a cached slab or a kernel page table could hold a
+     * page that was not leaked at all.
+     */
+    struct mem_snapshot before;
+    KCHECK(mem_settle(idle.threads, 10000, &before));
 
     static const char *const seeds[] = { "1", "2", "3", "4", "5", "6" };
     for (size_t i = 0; i < sizeof seeds / sizeof seeds[0]; i++) {
@@ -66,9 +63,12 @@ KTEST(random_system_calls_leave_the_kernel_standing)
     }
     /* The same seed again: everything it took is back. */
     KCHECK_EQ(fuzz("1", "3000"), 0);
-    thread_sleep_ms(30);
-    KCHECK_EQ(live_allocations(), allocations);
-    KCHECK_EQ(free_pages(), pages);
+    struct mem_snapshot after;
+    KCHECK(mem_settle(before.threads, 10000, &after));
+    KCHECK_EQ(after.threads, before.threads);
+    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+    KCHECK_EQ(after.empty_kernel_tables, 0);
     struct file_info info;                  /* it tidied up after itself */
     KCHECK_EQ(vfs_stat("/tmp/fz1", &info), -ENOENT);
 }
