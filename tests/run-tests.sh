@@ -176,6 +176,13 @@ if [ -n "${MKFS}" ] && command -v mtype >/dev/null 2>&1; then
                 -device usb-storage,drive=usbfat,bus=xhci.0)
     HAVE_USB_FAT=1
 fi
+# Behind the IOMMU, a USB tablet too: its reports arrive by DMA through
+# an interrupt endpoint's ring, another kind of transfer that must work.
+HAVE_TABLET=0
+if [ "${TEST_IOMMU:-0}" = 1 ] && [[ " ${DISK_ARGS[*]} " == *"qemu-xhci,id=xhci"* ]]; then
+    DISK_ARGS+=(-device usb-tablet,bus=xhci.0)
+    HAVE_TABLET=1
+fi
 if [ ! -s "${WINDOWS_DISK}" ]; then
     echo "note: no NTFS/exFAT test disk (needs mkntfs, ntfs-3g, mkfs.exfat); skipping it" >&2
 fi
@@ -341,6 +348,10 @@ if [ "${STATUS}" = 33 ] && [ "${TEST_IOMMU:-0}" = 1 ]; then
     fi
     if grep -a "IOMMU blocked a DMA\|IOMMU .*timed out" "${LOG}" | grep -av "(Other device)"; then
         echo "==> THE IOMMU REFUSED A DRIVER'S DMA (or a unit stopped answering); see above" >&2
+        exit 1
+    fi
+    if [ "${HAVE_TABLET}" = 1 ] && ! grep -aq "USB mouse: 0627:0001" "${LOG}"; then
+        echo "==> the USB tablet was not set up behind the IOMMU" >&2
         exit 1
     fi
     echo "==> host check: every driver worked behind the IOMMU; only the test device was stopped"

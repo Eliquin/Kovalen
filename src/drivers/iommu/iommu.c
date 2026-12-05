@@ -860,6 +860,9 @@ static const char *unit_start(struct unit *u)
     }
     flush_if_needed(u, phys_to_virt(u->root), PAGE_SIZE);
     u->next_did = DID_FIRST_OWN;
+    if (!u->pass_through)
+        klog_detail("IOMMU %s has no pass-through: \"all memory\" is an identity map with "
+                    "%s pages", u->name, (u->cap & CAP_SLLPS_1G) ? "1 GiB" : "2 MiB");
 
     /* Every device it guards: pass-through for now. */
     for (size_t i = 0; i < device_count; i++) {

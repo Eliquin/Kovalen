@@ -579,23 +579,20 @@ KTEST(iommu_stops_a_device_writing_outside_its_memory)
     /* 4. Mapped read-only: reading works, writing is refused. */
     dma_addr_t victim_address;
     KCHECK_EQ(dma_map_phys(edu, victim, PAGE_SIZE, DMA_TO_DEVICE, &victim_address), 0);
-    KCHECK_EQ(dma_map_phys(edu, victim, PAGE_SIZE, DMA_TO_DEVICE, &victim_address), -EBUSY);
-    /* (What QEMU records for a write to a read-only page varies with its
-     * translation cache - seen with address 0 - so only the device and
-     * the untouched memory are checked here.) */
+    dma_addr_t again;
+    KCHECK_EQ(dma_map_phys(edu, victim, PAGE_SIZE, DMA_TO_DEVICE, &again), -EBUSY);
+    KCHECK_EQ(again, 0);
     before = faults_now();
     KCHECK(edu_copy(regs, victim_address, 64, true));
     KCHECK(all_bytes(v, PAGE_SIZE, 0xA5));
-    KCHECK(faults_now() > before);
-    struct iommu_fault f;
-    KCHECK(iommu_last_fault(&f));
-    KCHECK(f.bus == edu->bus && f.devfn == (edu->slot << 3 | edu->function) && f.write);
+    KCHECK(fault_is(edu, before, victim));
     KCHECK(edu_copy(regs, victim_address + 128, 16, false));    /* a read: allowed */
     dma_unmap_phys(edu, victim_address, PAGE_SIZE);
 
     /* 5. Mapped for writing, it is written; unmapped again, it is not -
      * which also proves the IOMMU forgot the old translation (its IOTLB
      * was flushed): QEMU's unit caches translations like real ones. */
+    KCHECK(edu_copy(regs, buffer_address, 64, false));     /* the pattern again */
     KCHECK_EQ(dma_map_phys(edu, victim, PAGE_SIZE, DMA_FROM_DEVICE, &victim_address), 0);
     KCHECK(edu_copy(regs, victim_address, 64, true));
     KCHECK_EQ(memcmp(v, buffer, 64), 0);
