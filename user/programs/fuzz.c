@@ -207,6 +207,13 @@ int main(int argc, char **argv)
         case SYS_VOLUME:         a[0] = VOLUME_LIST; break;  /* never eject the test disk */
         case SYS_INPUT_CONFIG:   a[0] = INPUT_CONFIG_GET; break; /* never swap the buttons */
         case SYS_STATS:          a[0] = below(4); break;     /* read-only: mostly real ops */
+        case SYS_HWINFO:                                     /* read-only: mostly real ops */
+            a[0] = below(HWINFO_OP_COUNT + 1);
+            if (below(2) == 0)
+                a[3] = below(3);                             /* an NVMe disk index */
+            if (below(2) == 0)
+                a[4] = 0;
+            break;
         case SYS_DISK: {                                     /* looking only, never a job */
             static const uint64_t looks[] = { DISK_STATUS, DISK_LIST, DISK_LAYOUT, DISK_JOB,
                                               DISK_IO };

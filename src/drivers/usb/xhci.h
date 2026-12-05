@@ -14,6 +14,11 @@ size_t xhci_init(void);
  * are kept for good, since a controller may still write them (K19). */
 uint64_t xhci_controllers_leaked(void);
 
+/* Every USB device the controllers set up (port, speed, ids, class, what
+ * it is used as), for the System Monitor. Asks no device anything. */
+struct hwinfo_usb;
+void xhci_describe(struct hwinfo_usb *out);
+
 /* For the tests (xhci_test.c): set up a pretend controller whose
  * registers are `size` bytes of RAM at `regs`, with no PCI device (so
  * DMA addresses are physical), and give up on it as a real one would be

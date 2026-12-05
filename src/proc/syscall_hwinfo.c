@@ -1,0 +1,126 @@
+/*
+ * syscall_hwinfo.c - SYS_HWINFO (81): read-only hardware inventory and
+ * sensors for the System Monitor. abi/hwinfo.h describes every answer;
+ * src/drivers/sensors/ produces them.
+ *
+ * This file only checks the arguments, decides what the caller may see,
+ * and copies the answer out. Each answer is built completely in kernel
+ * memory first (they are a few KiB, too big for the kernel stack), then
+ * copied with copy_to_user - no lock is held while user memory is
+ * touched. Serial numbers, UUIDs are blanked for anyone but root
+ * (HWINFO_FLAG_MASKED); the kernel log only goes to root.
+ */
+#include "proc/syscall_hwinfo.h"
+#include "proc/cred.h"
+#include "proc/uaccess.h"
+#include "drivers/sensors/sensors.h"
+#include "mm/kheap.h"
+#include "lib/klog.h"
+#include "lib/errno.h"
+#include "lib/string.h"
+
+/* The full size of each answer (HWINFO_LOG: text, not listed). */
+static size_t answer_size(uint64_t op)
+{
+    switch (op) {
+    case HWINFO_CPU:        return sizeof(struct hwinfo_cpu);
+    case HWINFO_SMBIOS:     return sizeof(struct hwinfo_smbios);
+    case HWINFO_ACPI:       return sizeof(struct hwinfo_acpi);
+    case HWINFO_PCI:        return sizeof(struct hwinfo_pci);
+    case HWINFO_USB:        return sizeof(struct hwinfo_usb);
+    case HWINFO_NVME:       return sizeof(struct hwinfo_nvme);
+    case HWINFO_INTERRUPTS: return sizeof(struct hwinfo_interrupts);
+    case HWINFO_SYSTEM:     return sizeof(struct hwinfo_system);
+    }
+    return 0;
+}
+
+/* HWINFO_LOG: the kernel log's text, root only. */
+static int64_t hwinfo_log(void *out, size_t size)
+{
+    struct cred me = cred_current();
+    if (!cred_is_root(&me))
+        return -EPERM;
+    if (size > HWINFO_LOG_MAX)
+        size = HWINFO_LOG_MAX;
+    char *text = kmalloc(size);
+    if (text == NULL)
+        return -ENOMEM;
+    size_t n = klog_history_text(text, size);
+    if (n >= size)
+        n = size - 1;
+    text[n] = '\0';
+    int rc = copy_to_user(out, text, n + 1);
+    kfree(text);
+    return rc < 0 ? rc : (int64_t)(n + 1);
+}
+
+int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
+{
+    size_t full = answer_size(op);
+    if (full == 0)
+        return -EINVAL;
+    memset(answer, 0, full);
+    int rc = 0;
+    switch (op) {
+    case HWINFO_CPU:        cpu_sensors_read(answer); break;
+    case HWINFO_SMBIOS:
+        smbios_read(answer);
+        if (!root)
+            smbios_mask(answer);
+        break;
+    case HWINFO_ACPI:       inventory_acpi(answer); break;
+    case HWINFO_PCI:        inventory_pci(answer); break;
+    case HWINFO_USB:        inventory_usb(answer); break;
+    case HWINFO_NVME: {
+        struct hwinfo_nvme *n = answer;
+        rc = inventory_nvme((uint32_t)index, n);
+        if (rc == 0 && !root) {
+            memset(n->serial, 0, sizeof n->serial);
+            n->h.flags |= HWINFO_FLAG_MASKED;
+        }
+        break;
+    }
+    case HWINFO_INTERRUPTS: inventory_interrupts(answer); break;
+    case HWINFO_SYSTEM:     inventory_system(answer); break;
+    }
+    if (rc < 0)
+        return rc;
+    struct hwinfo_header *h = answer;
+    h->size = (uint32_t)full;
+    h->version = 1;
+    h->reserved = 0;
+    return 0;
+}
+
+int64_t sys_hwinfo(uint64_t op, uint64_t out, uint64_t size, uint64_t index, uint64_t a5)
+{
+    if (op >= HWINFO_OP_COUNT || a5 != 0)
+        return -EINVAL;
+    if (index != 0 && op != HWINFO_NVME)
+        return -EINVAL;
+    if (op == HWINFO_NVME && index > 0xFFFFFFFFull)
+        return -EINVAL;
+    if (op == HWINFO_LOG) {
+        if (size == 0)
+            return -EINVAL;
+        if (!user_range_ok((uintptr_t)out, size > HWINFO_LOG_MAX ? HWINFO_LOG_MAX : size))
+            return -EFAULT;
+        return hwinfo_log((void *)(uintptr_t)out, (size_t)size);
+    }
+    if (size < sizeof(struct hwinfo_header))
+        return -EINVAL;
+    size_t full = answer_size(op);
+    size_t n = size < full ? (size_t)size : full;
+    if (!user_range_ok((uintptr_t)out, n))
+        return -EFAULT;
+    void *answer = kmalloc(full);
+    if (answer == NULL)
+        return -ENOMEM;
+    struct cred me = cred_current();
+    int rc = hwinfo_fill(op, index, cred_is_root(&me), answer);
+    if (rc == 0)
+        rc = copy_to_user((void *)(uintptr_t)out, answer, n);
+    kfree(answer);
+    return rc < 0 ? rc : (int64_t)n;
+}

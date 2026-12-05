@@ -183,6 +183,9 @@ enum syscall_number {
     /* Priorities, suspend and resume (abi/thread.h): owner or root;
      * only root raises a program above normal. */
     SYS_SCHED           = 74, /* (uint32_t op = SCHED_*, int64_t pid, a)  -> see abi/thread.h */
+    /* Hardware inventory and sensors, read-only, for the System Monitor
+     * (abi/hwinfo.h). Anyone reads; serials and the kernel log: root. */
+    SYS_HWINFO          = 81, /* (uint32_t op = HWINFO_*, void *out, size_t size, uint64_t index) -> see abi/hwinfo.h */
     SYS_COUNT
 };
 

@@ -38,6 +38,7 @@
 #include "abi/volume.h"
 #include "abi/disk.h"
 #include "abi/stats.h"
+#include "abi/hwinfo.h"
 #include "abi/errno.h"
 #include "abi/exceptions.h"
 #include "lib/errno.h"         /* error_name() */
@@ -290,6 +291,13 @@ static inline int stats_sched(struct sched_summary *out)
 /* -ESRCH: no such program (any more). */
 static inline int process_details(int64_t pid, struct process_details *out)
 { return (int)syscall3(SYS_STATS, STATS_PROCESS, pid, out); }
+
+/* Hardware inventory and sensors (abi/hwinfo.h), read-only: answer `op`
+ * into out[size] (index: the NVMe disk, else 0). Bytes written, or a
+ * negative error (-ENODEV past the last NVMe disk, -EPERM HWINFO_LOG
+ * for anyone but root). */
+static inline long hwinfo(uint32_t op, void *out, size_t size, uint64_t index)
+{ return syscall4(SYS_HWINFO, op, out, size, index); }
 
 /* ---------------------------------------------------------------------------
  * Networking (abi/net.h explains the structures and every error).

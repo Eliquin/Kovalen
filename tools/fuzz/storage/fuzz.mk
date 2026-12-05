@@ -2,8 +2,8 @@
 # disks and devices (included by the GNUmakefile).
 #
 # The real kernel sources (file systems, partition tables, USB descriptor,
-# HID and SCSI parsers, the ELF loader, the ACPI table walkers and the
-# shell's line editor) are compiled for the host with
+# HID and SCSI parsers, the ELF loader, the ACPI table walkers, the
+# SMBIOS parser and the shell's line editor) are compiled for the host with
 # AddressSanitizer and UndefinedBehaviorSanitizer, and linked with
 # shim.c (the few kernel services they call) and tools/fuzz/driver.c (a
 # small coverage-guided mutation fuzzer; libFuzzer is not needed).
@@ -39,7 +39,7 @@ FUZZ_COV     := $(if $(findstring clang,$(shell $(FUZZ_CC) --version 2>/dev/null
 FUZZ_HAVE    := $(shell printf 'int main(void){return 0;}' | \
                   $(FUZZ_CC) $(FUZZ_SAN) -x c - -o /dev/null 2>/dev/null && echo yes)
 
-FUZZ_TARGETS := fat exfat ntfs ptable hid usb elf acpi line_edit
+FUZZ_TARGETS := fat exfat ntfs ptable hid usb elf acpi line_edit smbios
 
 FUZZ_SRCS_fat    := fs/fat.c lib/unicode.c lib/time.c lib/format.c lib/crc32.c
 FUZZ_SRCS_exfat  := fs/exfat.c lib/unicode.c lib/time.c lib/format.c
@@ -50,6 +50,7 @@ FUZZ_SRCS_usb    := lib/format.c
 FUZZ_SRCS_elf    := proc/elf.c
 FUZZ_SRCS_acpi   := drivers/acpi.c
 FUZZ_SRCS_line_edit := lib/line_edit.c lib/format.c
+FUZZ_SRCS_smbios := drivers/sensors/smbios.c
 FUZZ_HARNESS_fat    := fuzz_fs.c
 FUZZ_HARNESS_exfat  := fuzz_fs.c
 FUZZ_HARNESS_ntfs   := fuzz_fs.c
@@ -59,6 +60,7 @@ FUZZ_HARNESS_usb    := fuzz_usb.c
 FUZZ_HARNESS_elf    := fuzz_elf.c
 FUZZ_HARNESS_acpi   := fuzz_acpi.c
 FUZZ_HARNESS_line_edit := fuzz_line_edit.c
+FUZZ_HARNESS_smbios := fuzz_smbios.c
 FUZZ_DEFS_fat    := -DFS_KIND=0
 FUZZ_DEFS_exfat  := -DFS_KIND=1
 FUZZ_DEFS_ntfs   := -DFS_KIND=2
@@ -73,6 +75,7 @@ FUZZ_MAXLEN_usb    := 65536
 FUZZ_MAXLEN_elf    := 65536
 FUZZ_MAXLEN_acpi   := 65536
 FUZZ_MAXLEN_line_edit := 8192
+FUZZ_MAXLEN_smbios := 65536
 
 FUZZ_DEPS := $(wildcard src/*/*.h src/*/*/*.h) $(FUZZ_SRC)/shim.h $(FUZZ_SRC)/fuzz.mk
 

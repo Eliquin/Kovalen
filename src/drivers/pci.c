@@ -222,6 +222,9 @@ const struct pci_device *pci_find_class(uint8_t class_code, uint8_t subclass,
  * their probe; read by the test.
  */
 static uint8_t intx_state[PCI_MAX_DEVICES];     /* enum pci_intx_state */
+/* Where pci_enable was called from, per device (the System Monitor names
+ * the function: which driver took the device). 0 = never enabled. */
+static uintptr_t enabled_by[PCI_MAX_DEVICES];
 
 /* d's index in devices[], or PCI_MAX_DEVICES if it is not one of ours
  * (compared as numbers: a pointer from elsewhere is no error, just not
@@ -260,6 +263,14 @@ void pci_enable(const struct pci_device *d, bool bus_master)
     size_t i = index_of(d);
     if (i < device_count && intx_state[i] == PCI_INTX_NOT_ENABLED)
         intx_state[i] = PCI_INTX_OFF;
+    if (i < device_count && enabled_by[i] == 0)
+        enabled_by[i] = (uintptr_t)__builtin_return_address(0);
+}
+
+uintptr_t pci_enabled_by(const struct pci_device *d)
+{
+    size_t i = index_of(d);
+    return i < device_count ? enabled_by[i] : 0;
 }
 
 void pci_intx(const struct pci_device *d, bool enabled)

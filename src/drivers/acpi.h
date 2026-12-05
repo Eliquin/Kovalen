@@ -43,4 +43,10 @@ bool acpi_pm_timer(uint16_t *port, bool *wide);
 const void *acpi_table_map(const char *signature, uint32_t *length);
 void acpi_table_unmap(const void *table, uint32_t length);
 
+/* Every table's header (the root table's tables and the DSDT), for the
+ * System Monitor: signature, OEM, revisions, length, whether its sum is
+ * right. Read-only; fills out->count and out->tables. */
+struct hwinfo_acpi;
+void acpi_describe_tables(struct hwinfo_acpi *out);
+
 #endif

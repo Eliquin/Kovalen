@@ -87,6 +87,14 @@ static volatile struct limine_rsdp_request rsdp_request = {
 };
 
 /* "Who are you?" - the bootloader's name and version, for the boot log. */
+/* The SMBIOS entry points (the firmware's inventory, for the System
+ * Monitor: drivers/sensors/smbios_source.c). */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_smbios_request smbios_request = {
+    .id = LIMINE_SMBIOS_REQUEST,
+    .revision = 0,
+};
+
 __attribute__((used, section(".limine_requests")))
 static volatile struct limine_bootloader_info_request bootloader_info_request = {
     .id = LIMINE_BOOTLOADER_INFO_REQUEST,
@@ -259,6 +267,16 @@ const char *boot_info_collect(void)
         uint64_t address = (uint64_t)rsdp_request.response->address;
         info.acpi_rsdp_physical = address >= info.hhdm_offset ? address - info.hhdm_offset
                                                               : address;
+    }
+
+    /* SMBIOS: physical addresses as for the RSDP (either form accepted). */
+    if (smbios_request.response != NULL) {
+        uint64_t e32 = (uint64_t)smbios_request.response->entry_32;
+        uint64_t e64 = (uint64_t)smbios_request.response->entry_64;
+        if (e32 != 0)
+            info.smbios_entry32_physical = e32 >= info.hhdm_offset ? e32 - info.hhdm_offset : e32;
+        if (e64 != 0)
+            info.smbios_entry64_physical = e64 >= info.hhdm_offset ? e64 - info.hhdm_offset : e64;
     }
 
     /* --- optional: who started us (only shown in the boot log) --- */

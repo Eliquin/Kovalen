@@ -620,6 +620,59 @@ static void test_threads(void)
     EXPECT(syscall2(SYS_SCHED, SCHED_RESUME, getpid()), -EINVAL);
 }
 
+/* SYS_HWINFO (abi/hwinfo.h): read-only; every argument checked, the
+ * answer shortened to the caller's size, serials only for root. */
+static void test_hwinfo(void)
+{
+    static struct hwinfo_system system;
+    static struct hwinfo_smbios smbios;
+    static struct hwinfo_nvme nvme;
+    static char log[256];
+    EXPECT(hwinfo(HWINFO_SYSTEM, &system, sizeof system, 0), (long)sizeof system);
+    EXPECT(system.h.size, sizeof system);
+    EXPECT(system.h.version, 1);
+    EXPECT(strncmp(system.kernel_name, "Helium-", 7), 0);
+    /* A smaller (older) structure gets the start, and the full size. */
+    memset(&system, 0, sizeof system);
+    EXPECT(hwinfo(HWINFO_SYSTEM, &system, 48, 0), 48);
+    EXPECT(system.h.size, sizeof system);
+    EXPECT(system.bootloader[0], 0);                /* past the 48 bytes */
+    /* A bigger one: only what the kernel has. */
+    EXPECT(hwinfo(HWINFO_SYSTEM, &smbios, sizeof smbios, 0), (long)sizeof system);
+
+    /* Bad arguments, one at a time. */
+    EXPECT(hwinfo(HWINFO_SYSTEM, &system, 15, 0), -EINVAL);         /* below the header */
+    EXPECT(hwinfo(HWINFO_SYSTEM, &system, 0, 0), -EINVAL);
+    EXPECT(hwinfo(HWINFO_OP_COUNT, &system, sizeof system, 0), -EINVAL);
+    EXPECT(hwinfo(0xFFFFFFFFu, &system, sizeof system, 0), -EINVAL);
+    EXPECT(hwinfo(HWINFO_SYSTEM, &system, sizeof system, 1), -EINVAL);   /* index unused */
+    EXPECT(hwinfo(HWINFO_CPU, &system, sizeof system, 7), -EINVAL);
+    EXPECT(syscall5(SYS_HWINFO, HWINFO_SYSTEM, (uint64_t)&system, sizeof system, 0, 1),
+           -EINVAL);                                                    /* a5 unused */
+    EXPECT(hwinfo(HWINFO_NVME, &nvme, sizeof nvme, 1ull << 40), -EINVAL);
+    EXPECT(hwinfo(HWINFO_NVME, &nvme, sizeof nvme, 999), -ENODEV);
+    EXPECT(hwinfo(HWINFO_SYSTEM, NULL, sizeof system, 0), -EFAULT);
+    EXPECT(hwinfo(HWINFO_SYSTEM, (void *)KERNEL_ADDRESS, sizeof system, 0), -EFAULT);
+    EXPECT(hwinfo(HWINFO_SYSTEM, (void *)NONCANONICAL, sizeof system, 0), -EFAULT);
+    EXPECT(hwinfo(HWINFO_SYSTEM, (void *)UNMAPPED, sizeof system, 0), -EFAULT);
+    EXPECT(hwinfo(HWINFO_SYSTEM, (void *)0x400000, sizeof system, 0), -EFAULT); /* read-only */
+    EXPECT(hwinfo(HWINFO_CPU, (void *)KERNEL_ADDRESS, sizeof(struct hwinfo_cpu), 0), -EFAULT);
+    EXPECT(hwinfo(HWINFO_LOG, log, 0, 0), -EINVAL);
+
+    /* Who may: the log and serials are root's. */
+    long got = hwinfo(HWINFO_LOG, log, sizeof log, 0);
+    bool root = got != -EPERM;
+    if (root) {
+        EXPECT(got > 0 && got <= (long)sizeof log, 1);
+        EXPECT(log[got - 1], 0);
+        EXPECT(hwinfo(HWINFO_LOG, (void *)KERNEL_ADDRESS, 64, 0), -EFAULT);
+    }
+    EXPECT(hwinfo(HWINFO_SMBIOS, &smbios, sizeof smbios, 0), (long)sizeof smbios);
+    EXPECT((smbios.h.flags & HWINFO_FLAG_MASKED) != 0, !root);
+    if (!root)
+        EXPECT(smbios.system_serial[0], 0);
+}
+
 int main(int argc, char **argv)
 {
     /* `syscalltest end PID`: end that program with SYS_PROCESS_END and
@@ -667,6 +720,7 @@ int main(int argc, char **argv)
     test_task_manager();
     test_security();
     test_threads();
+    test_hwinfo();
     printf("syscalltest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures;
 }
