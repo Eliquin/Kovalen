@@ -13,6 +13,7 @@
 #include "fs/ntfs.h"
 #include "fs/exfat.h"
 #include "fs/storage.h"
+#include "block/block.h"
 #include "abi/file.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -350,4 +351,49 @@ KTEST(usb_stick_can_be_written_when_allowed)
     /* Unplugged, as it were: the tests after this one expect one
      * writable disk (where /config goes). */
     KCHECK_EQ(storage_unmount(base), 0);
+}
+
+/* A mounted NTFS or exFAT volume must count as a user of its device, as
+ * FAT does: otherwise a rescan of the disk (Disks app, format) could free
+ * the partition device under the mounted volume. */
+KTEST(foreign_volumes_hold_their_device)
+{
+    static const char *const kinds[][2] = { { "ntfs", "Windows" }, { "exfat", "Backup" } };
+    char base[FILE_PATH_MAX];
+    for (size_t k = 0; k < 2; k++) {
+        for (int n = 0; find_volume(kinds[k][0], kinds[k][1], n, base); n++) {
+            struct filesystem *fs = vfs_mounted_at(base);
+            KCHECK(fs != NULL && fs->device != NULL);
+            if (fs != NULL && fs->device != NULL)
+                KCHECK(block_in_use(fs->device));
+        }
+    }
+}
+
+/* Every read-only disk the drivers made (the NVMe SSD without "nvme=rw",
+ * a write-protected USB stick) must refuse a write in the DRIVER too, not
+ * only in the block layer. The write goes straight to the driver's ops,
+ * past the block layer's check - and writes back the sectors' own bytes,
+ * so even a driver that wrongly accepted it would change nothing. */
+KTEST(read_only_disks_refuse_writes_in_the_driver)
+{
+    struct block_device *list[32];
+    uint8_t *sector = kmalloc(4096);
+    KCHECK(sector != NULL);
+    if (sector == NULL)
+        return;
+    storage_lock();
+    size_t count = block_list(list, 32);
+    for (size_t i = 0; i < count; i++) {
+        struct block_device *d = list[i];
+        if (d->parent != NULL || !d->read_only ||
+            (d->bus != BLOCK_BUS_NVME && d->bus != BLOCK_BUS_USB))
+            continue;
+        /* A whole 4 KiB: a disk with 4096-byte blocks takes nothing less. */
+        if (d->sectors < 8 || block_read_device(d, 0, 8, sector) != 0)
+            continue;
+        KCHECK_EQ(d->ops->write(d, 0, 8, sector), (uint64_t)(int64_t)-EROFS);
+    }
+    storage_unlock();
+    kfree(sector);
 }

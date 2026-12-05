@@ -46,6 +46,9 @@ struct parser {
     bool     have_min, have_max;
     /* Where the next input field starts, per report ID. */
     uint16_t offsets[256];
+    /* A report longer than offsets can count (64 Kibit): the descriptor
+     * is refused. */
+    bool     too_long;
 };
 
 static void clear_locals(struct parser *p)
@@ -102,7 +105,15 @@ static void note_mouse(struct hid_layout *out, uint8_t id)
 static void input_item(struct parser *p, uint32_t flags, struct hid_layout *out)
 {
     uint16_t start = p->offsets[p->id];
-    uint32_t bits = p->size * p->count;
+    /* Size and count come from the device, up to 2^32 each. A real report
+     * is a few dozen bytes; one past 65535 bits can't be described by our
+     * 16-bit offsets, and a count of 4 billion would also have the loop
+     * below run 4 billion times (a hang of the USB thread at plug-in). */
+    uint64_t bits = (uint64_t)p->size * p->count;
+    if (start + bits > 0xFFFF) {
+        p->too_long = true;
+        return;
+    }
     p->offsets[p->id] = (uint16_t)(start + bits);
     if ((flags & 1) || p->size == 0 || p->size > 32 || p->count == 0)
         return;                         /* constant: padding */
@@ -250,6 +261,8 @@ static bool parse_locked(const uint8_t *d, size_t length, struct hid_layout *out
             }
         }
     }
+    if (p.too_long)
+        return false;
     /* A mouse needs both axes. */
     if (out->mouse && (out->x.size == 0 || out->y.size == 0))
         out->mouse = false;

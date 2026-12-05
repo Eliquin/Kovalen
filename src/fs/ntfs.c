@@ -1057,6 +1057,9 @@ static int ntfs_readdir(struct vfs_file *file, uint64_t *cookie, struct file_ent
         name[i] = get16(fn + 0x42 + 2 * i);
     if (!utf16_to_utf8(name, units, out->name, sizeof out->name))
         strlcpy(out->name, "?", sizeof out->name);
+    /* A hostile disk can name a file "..", "a/b" or worse (found by the
+     * fuzzer). */
+    name_make_safe(out->name);
     out->type = info.type;
     out->attributes = info.attributes;
     out->size = info.size;

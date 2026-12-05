@@ -459,6 +459,8 @@ static int exfat_readdir(struct vfs_file *file, uint64_t *cookie, struct file_en
         memset(out, 0, sizeof *out);
         if (!utf16_to_utf8(f->name, f->name_units, out->name, sizeof out->name))
             strlcpy(out->name, "?", sizeof out->name);
+        /* A hostile disk can name a file "..", "a/b" or worse. */
+        name_make_safe(out->name);
         const struct file_info *info = &f->node.info;
         out->type = info->type;
         out->attributes = info->attributes;

@@ -84,3 +84,15 @@ int utf8_to_utf16(const char *s, size_t length, uint16_t *out, size_t max_units,
     return 0;
 }
 
+
+void name_make_safe(char *name)
+{
+    if (name[0] == '\0' || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        name[0] = '_';
+        name[1] = '\0';
+        return;
+    }
+    for (char *p = name; *p != '\0'; p++)
+        if ((unsigned char)*p < 0x20 || *p == 0x7F || *p == '/' || *p == '\\')
+            *p = '_';
+}

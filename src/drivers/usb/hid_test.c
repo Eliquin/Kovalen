@@ -185,6 +185,28 @@ KTEST(hid_rejects_bad_descriptors)
     KCHECK(!hid_parse(absolute, sizeof absolute, &l));
 }
 
+/* Found by the host fuzzer: a keyboard bitmap with a report count of
+ * 0xFFFFFFFF made the parser loop 4 billion times (the USB thread hung
+ * at plug-in). A report over 65535 bits is refused instead, at once. */
+KTEST(hid_rejects_a_report_too_long_to_describe)
+{
+    static const uint8_t huge[] = {
+        0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07,
+        0x19, 0x04, 0x29, 0x70, 0x15, 0x00, 0x25, 0x01,
+        0x75, 0x01, 0x97, 0xFF, 0xFF, 0xFF, 0xFF,       /* 1 bit x 0xFFFFFFFF */
+        0x81, 0x02, 0xC0,
+    };
+    struct hid_layout l;
+    KCHECK(!hid_parse(huge, sizeof huge, &l));
+    /* 8 bits x 8192 = 65536 bits: one too many. */
+    static const uint8_t just_over[] = {
+        0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65,
+        0x75, 0x08, 0x96, 0x00, 0x20, 0x81, 0x00,       /* array of 8192 bytes */
+        0xC0,
+    };
+    KCHECK(!hid_parse(just_over, sizeof just_over, &l));
+}
+
 KTEST(hid_usages_map_to_keys)
 {
     KCHECK_EQ(hid_usage_to_key(0x04), KEY_A);
