@@ -486,7 +486,7 @@ build/limine-matrix.conf: build/limine.conf
 build/limine-matrix-console.conf: build/limine-matrix.conf
 	@{ echo "default_entry: 2"; cat $<; } > $@
 build/limine-matrix-nodesktop.conf: build/limine-matrix.conf
-	@grep -v 'boot/bin/desktop$$' $< > $@
+	@grep -Ev 'boot/bin/desktop(#[0-9a-f]+)?$$' $< > $@
 
 # One rule for all three ISOs (they always change together).
 build/kovalen-matrix.stamp: build/limine-matrix.conf build/limine-matrix-console.conf \
