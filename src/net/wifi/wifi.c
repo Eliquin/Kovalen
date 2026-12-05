@@ -937,9 +937,11 @@ static void join(const struct wifi_bss *bss)
          * owner removed the password - then forgetting the network and
          * joining it again fixes it). Never fall back to no encryption. */
         sta.want_connected = false;
-        fail(NET_WIFI_FAIL_AUTH, 0,
-             "%s is open here, but it has a password: not joining (an impostor?). "
-             "If its password was removed, forget the network and join again", target_name());
+        wifi_log(KLOG_WARN, "%s answers without encryption, but we have a password for it. "
+                 "If its owner removed the password, forget the network and join it again",
+                 target_name());
+        fail(NET_WIFI_FAIL_AUTH, 0, "%s is open but has a password: an impostor?",
+             target_name());
         return;
     }
     sta.ap = *bss;
@@ -993,6 +995,8 @@ static void scan_finished(bool aborted)
         struct wifi_bss bss;
         if (bss_best(sta.target_ssid, sta.target_ssid_len, sta.has_pmk, &bss))
             join(&bss);
+        else if (sta.has_pmk && bss_best(sta.target_ssid, sta.target_ssid_len, false, &bss))
+            join(&bss);                 /* only an open one: join() refuses, and says why */
         else
             fail(NET_WIFI_FAIL_NOT_FOUND, 0, "%s was not found", target_name());
     } else if (sta.scan_for_auto && sta.state == ST_IDLE && !sta.want_connected) {

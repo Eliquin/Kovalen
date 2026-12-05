@@ -235,11 +235,12 @@ int firewall_add(const struct net_fw_rule *rule, bool persist)
         changed_locked(persist);
     }
     spin_unlock_irqrestore(&fw_lock, flags);
-    if (err == 0) {
+    /* Temporary rules are the kernel tests' own: not worth the log. */
+    if (err == 0 && persist) {
         char text[NET_FW_RULE_TEXT_MAX], who[48];
         net_fw_rule_format(rule, text, sizeof text);
         describe_caller(who, sizeof who);
-        klog_info("Firewall: %s allowed %s%s", who, text, persist ? "" : " (temporary)");
+        klog_info("Firewall: %s allowed %s", who, text);
         wake_thread();
     }
     return err;
@@ -265,7 +266,7 @@ int firewall_remove(const struct net_fw_rule *rule)
         }
     }
     spin_unlock_irqrestore(&fw_lock, flags);
-    if (err == 0) {
+    if (err == 0 && persist) {
         char text[NET_FW_RULE_TEXT_MAX], who[48];
         net_fw_rule_format(rule, text, sizeof text);
         describe_caller(who, sizeof who);
@@ -286,7 +287,7 @@ int firewall_set(uint32_t option, bool on, bool persist)
     if (was != on)
         changed_locked(persist);
     spin_unlock_irqrestore(&fw_lock, flags);
-    if (was != on) {
+    if (was != on && persist) {
         char who[48];
         describe_caller(who, sizeof who);
         if (option == NET_FW_OPT_ENABLED && !on)

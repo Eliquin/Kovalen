@@ -256,6 +256,7 @@ int main(int argc, char **argv)
         return 1;
     }
     printf("httpd: serving %s on port %ld (plain HTTP)\n", folder, (long)port);
+    socket_firewall_warning(l, "httpd");     /* "the firewall blocks port ...": say how to allow it */
     for (int64_t served = 0; limit < 0 || served < limit; served++) {
         struct socket_address peer;
         int s = socket_accept(l, &peer);

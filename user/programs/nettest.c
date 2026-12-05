@@ -12,6 +12,7 @@
  * Exit code = the number of failed checks (0 = all passed).
  */
 #include "learnos.h"
+#include "sockets.h"
 
 static int failures;
 
@@ -180,9 +181,73 @@ static void test_wifi(void)
     EXPECT(syscall2(SYS_NET, 41, &s), -EINVAL);
 }
 
+/* The firewall's operations (48-63), as an ordinary user: may look,
+ * may not change anything; every pointer and number checked. */
+static void test_firewall(void)
+{
+    struct net_fw_status st;
+    EXPECT(firewall_status(&st), 0);
+    EXPECT(st.rules <= NET_FW_RULES_MAX, 1);
+    EXPECT(firewall_status((struct net_fw_status *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(firewall_status((struct net_fw_status *)CODE), -EFAULT);
+    static struct net_fw_rule rules[NET_FW_RULES_MAX + 2];
+    EXPECT(firewall_rules(rules, NET_FW_RULES_MAX + 2) >= 0, 1);
+    EXPECT(firewall_rules((struct net_fw_rule *)KERNEL_ADDRESS, 4), -EFAULT);
+    EXPECT(firewall_rules(NULL, 0) >= 0, 1);
+    static struct net_fw_drop drops[NET_FW_DROPS_MAX + 2];
+    EXPECT(firewall_drops(drops, NET_FW_DROPS_MAX + 2) >= 0, 1);
+    EXPECT(firewall_drops((struct net_fw_drop *)NONCANONICAL, 2), -EFAULT);
+
+    /* Changing it is root's - checked before the pointer is even read. */
+    struct net_fw_rule rule;
+    EXPECT(net_fw_rule_parse("tcp 8080", &rule), 1);
+    EXPECT(firewall_add(&rule), -EPERM);
+    EXPECT(firewall_remove(&rule), -EPERM);
+    EXPECT(firewall_add((struct net_fw_rule *)KERNEL_ADDRESS), -EPERM);
+    EXPECT(firewall_set(NET_FW_OPT_ENABLED, 0), -EPERM);
+    EXPECT(firewall_set(NET_FW_OPT_PING, 1), -EPERM);
+    EXPECT(firewall_clear(), -EPERM);
+    EXPECT(firewall_status(&st), 0);
+    EXPECT((st.flags & NET_FW_ENABLED) != 0, 1);    /* still on */
+
+    /* Questions anyone may ask, with their numbers checked. */
+    int answer = firewall_check(NET_FW_PROTO_TCP, 8080);
+    EXPECT(answer >= NET_FW_CHECK_BLOCKED && answer <= NET_FW_CHECK_SOME, 1);
+    EXPECT(firewall_check(NET_FW_PROTO_TCP, 0), -EINVAL);
+    EXPECT(firewall_check(NET_FW_PROTO_ICMP, 80), -EINVAL);
+    EXPECT(syscall3(SYS_NET, NET_FW_CHECK, NET_FW_PROTO_UDP, 65536), -EINVAL);
+    EXPECT(syscall3(SYS_NET, NET_FW_CHECK, NET_FW_PROTO_UDP | 0x100000000ull, 53), -EINVAL);
+    /* Unused numbers of the firewall's range. */
+    EXPECT(syscall2(SYS_NET, 56, &st), -EINVAL);
+    EXPECT(syscall2(SYS_NET, 63, &st), -EINVAL);
+    EXPECT(syscall2(SYS_NET, 47, &st), -EINVAL);
+
+    /* A socket asks whether the network can reach it. */
+    int s = socket_create(SOCKET_STREAM, 0);
+    EXPECT(s >= 0, 1);
+    EXPECT(socket_getopt(s, SOCKET_OPT_FIREWALL), -ENOTCONN);   /* not bound */
+    EXPECT(socket_bind(s, 0, 0), 0);
+    int64_t got = socket_getopt(s, SOCKET_OPT_FIREWALL);
+    EXPECT(got >= NET_FW_CHECK_BLOCKED && got <= NET_FW_CHECK_SOME, 1);
+    EXPECT(socket_getopt(s, SOCKET_OPT_FIREWALL_DROPS), 0);
+    handle_close(s);
+
+    /* The rule text, both ways (the same code as the kernel's). */
+    char text[NET_FW_RULE_TEXT_MAX];
+    EXPECT(net_fw_rule_parse("tcp 22 from 10.1.2.3/8", &rule), 1);
+    net_fw_rule_format(&rule, text, sizeof text);
+    EXPECT(strcmp(text, "tcp 22 from 10.0.0.0/8"), 0);
+    EXPECT(net_fw_rule_parse("udp 0", &rule), 0);
+    EXPECT(net_fw_rule_parse("udp 10-9", &rule), 0);
+    EXPECT(net_fw_rule_parse("icmp 1", &rule), 0);
+    EXPECT(net_fw_rule_parse("tcp 70000", &rule), 0);
+    EXPECT(net_fw_rule_parse("tcp 80 from 1.2.3.4/33", &rule), 0);
+}
+
 int main(int argc, char **argv)
 {
     test_arguments();
+    test_firewall();
     if (argc > 1 && strcmp(argv[1], "online") == 0)
         test_online();
     if (argc > 1 && strcmp(argv[1], "wifi") == 0)

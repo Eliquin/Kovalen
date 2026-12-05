@@ -148,6 +148,7 @@ static int listen_once(uint16_t port)
         return -1;
     }
     printf("nc: listening on port %u...\n", port);
+    socket_firewall_warning(l, "nc");
     struct socket_address peer;
     int s = socket_accept(l, &peer);
     handle_close(l);

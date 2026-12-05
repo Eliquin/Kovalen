@@ -92,6 +92,8 @@ static struct sim {
     uint8_t gtk[16];
     unsigned gtk_id;
     uint64_t replay, tx_pn, group_pn, rx_pn;
+    uint64_t last_sta_pn;               /* of the station's latest protected frame */
+    bool ignore_eapol;                  /* a test plays the attacker: the AP doesn't hear */
     uint16_t sequence;
     uint64_t next_beacon_ms, scan_done_at;
     bool scanning;
@@ -268,9 +270,36 @@ static bool check_mic(const uint8_t *e, size_t length, const uint8_t *kck)
     return memcmp(mic, e + 81, 16) == 0;
 }
 
+/* Message 3: our RSN element and the GTK, wrapped with the KEK. Sent
+ * after a good message 2 - and again by the tests, as an AP does when
+ * message 4 got lost (the KRACK situation). */
+static void send_msg3(void)
+{
+    uint8_t data[64], wrapped[72];
+    size_t n = 0;
+    memcpy(data, rsn_psk, sizeof rsn_psk);
+    n += sizeof rsn_psk;
+    static const uint8_t kde[8] = { 0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 0x01, 0x00 };
+    memcpy(data + n, kde, sizeof kde);
+    data[n + 6] = (uint8_t)sim.gtk_id;
+    n += sizeof kde;
+    memcpy(data + n, sim.gtk, 16);
+    n += 16;
+    /* 46 bytes: padded to a multiple of 8 with DD 00 (802.11 12.7.2). */
+    data[n++] = 0xDD;
+    while (n % 8 != 0)
+        data[n++] = 0;
+    aes_key_wrap(sim.ptk.kek, data, n, wrapped);
+    uint8_t m3[200];
+    size_t len = ap_eapol(m3, 0x13CA, ++sim.replay, sim.anonce, wrapped, n + 8);
+    ap_data(sim.sta_mac, ap_bssid[0], ETHERTYPE_EAPOL, m3, len, false);
+}
+
 static void ap_eapol_rx(const uint8_t *e, size_t length)
 {
     sim.eapol_tx++;
+    if (sim.ignore_eapol)
+        return;
     if (length < 99 || e[1] != 3 || e[4] != 2)
         return;
     uint16_t info = (uint16_t)(e[5] << 8 | e[6]);
@@ -293,25 +322,7 @@ static void ap_eapol_rx(const uint8_t *e, size_t length)
             deauth(WLAN_REASON_IE_MISMATCH);
             return;
         }
-        /* Message 3: our RSN element and the GTK, wrapped with the KEK. */
-        uint8_t data[64], wrapped[72];
-        size_t n = 0;
-        memcpy(data, rsn_psk, sizeof rsn_psk);
-        n += sizeof rsn_psk;
-        static const uint8_t kde[8] = { 0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 0x01, 0x00 };
-        memcpy(data + n, kde, sizeof kde);
-        data[n + 6] = (uint8_t)sim.gtk_id;
-        n += sizeof kde;
-        memcpy(data + n, sim.gtk, 16);
-        n += 16;
-        /* 46 bytes: padded to a multiple of 8 with DD 00 (802.11 12.7.2). */
-        data[n++] = 0xDD;
-        while (n % 8 != 0)
-            data[n++] = 0;
-        aes_key_wrap(sim.ptk.kek, data, n, wrapped);
-        uint8_t m3[200];
-        size_t len = ap_eapol(m3, 0x13CA, ++sim.replay, sim.anonce, wrapped, n + 8);
-        ap_data(sim.sta_mac, ap_bssid[0], ETHERTYPE_EAPOL, m3, len, false);
+        send_msg3();
         return;
     }
     if ((info & 0x0008) && (info & 0x0200)) {
@@ -324,6 +335,20 @@ static void ap_eapol_rx(const uint8_t *e, size_t length)
     }
     if (!(info & 0x0008) && (info & 0x0200) && check_mic(e, 99 + data_length, sim.ptk.kck))
         sim.group_msg2_rx++;
+}
+
+/* The group key handshake, message 1, with the SAME key again (a repeat,
+ * or an attacker replaying it after a rekey): the packet numbers go on. */
+static void ap_regroup_same(void)
+{
+    uint8_t data[32] = { 0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 0x00, 0x00 }, wrapped[40];
+    data[6] = (uint8_t)sim.gtk_id;
+    memcpy(data + 8, sim.gtk, 16);
+    data[24] = 0xDD;
+    aes_key_wrap(sim.ptk.kek, data, 32, wrapped);
+    uint8_t e[160];
+    size_t n = ap_eapol(e, 0x1382, ++sim.replay, NULL, wrapped, 40);
+    ap_data(sim.sta_mac, ap_bssid[0], ETHERTYPE_EAPOL, e, n, false);
 }
 
 /* A new group key (the group key handshake, message 1). */
@@ -583,6 +608,7 @@ static int sim_tx(struct wifi_hw *hw, const uint8_t *f, size_t length)
                 !ccmp_decrypt(sim.ptk.tk, f, h, f + h, length - h, plain, &pn) || pn <= sim.rx_pn)
                 return 0;
             sim.rx_pn = pn;
+            sim.last_sta_pn = pn;
             body = plain;
             body_length = length - h - 16;
         } else if (sim.keys_ready) {
@@ -912,6 +938,75 @@ KTEST(wifi_sim_ap_scan_wpa2_connect_dhcp_ping)
     thread_sleep_ms(100);
     KCHECK_EQ(dev->rx_packets, dropped);
 
+    /* KRACK on the group key (CVE-2017-13080): the same group key sent
+     * again must not set its packet number back - an old broadcast stays
+     * a replay. */
+    group = sim.group_msg2_rx;
+    flags = spin_lock_irqsave(&sim.lock);
+    ap_regroup_same();
+    spin_unlock_irqrestore(&sim.lock, flags);
+    KCHECK(WAIT_UNTIL(sim.group_msg2_rx > group, 2000));
+    flags = spin_lock_irqsave(&sim.lock);
+    sim.group_pn = 0;                   /* PN 1 again: long used */
+    ap_data(broadcast, router_mac, ETHERTYPE_ARP, arp, 28, false);
+    spin_unlock_irqrestore(&sim.lock, flags);
+    thread_sleep_ms(100);
+    KCHECK_EQ(dev->rx_packets, dropped);
+    flags = spin_lock_irqsave(&sim.lock);
+    sim.group_pn = 1000;                /* (on with fresh numbers) */
+    spin_unlock_irqrestore(&sim.lock, flags);
+
+    /* KRACK on the pairwise key (CVE-2017-13077): message 3 again (as if
+     * our message 4 got lost) is answered, but the keys are not installed
+     * again - our packet numbers go on instead of starting over. */
+    KCHECK_EQ(net_ping(SIM_GATEWAY, 3000, &r), 0);
+    uint64_t pn_before = sim.last_sta_pn;
+    unsigned eapols = sim.eapol_tx;
+    flags = spin_lock_irqsave(&sim.lock);
+    send_msg3();
+    spin_unlock_irqrestore(&sim.lock, flags);
+    KCHECK(WAIT_UNTIL(sim.eapol_tx > eapols, 2000));            /* message 4 again */
+    KCHECK(sim.last_sta_pn > pn_before);
+    KCHECK_EQ(net_ping(SIM_GATEWAY, 3000, &r), 0);
+    KCHECK(sim.last_sta_pn > pn_before + 1);
+    KCHECK_EQ(status_now().state, NET_WIFI_CONNECTED);
+
+    /* A forged message 1 (no MIC; anyone can send one) changes nothing:
+     * the keys in use stay, and its replay counter doesn't lock out the
+     * real AP. */
+    uint8_t forged[128];
+    flags = spin_lock_irqsave(&sim.lock);
+    uint64_t real_replay = sim.replay;
+    uint8_t fake_nonce[32];
+    memset(fake_nonce, 0x5A, sizeof fake_nonce);
+    sim.ignore_eapol = true;            /* (the answer goes to the attacker) */
+    size_t fn = ap_eapol(forged, 0x008A, real_replay + 1000000, fake_nonce, NULL, 0);
+    ap_data(sim.sta_mac, ap_bssid[0], ETHERTYPE_EAPOL, forged, fn, false);
+    spin_unlock_irqrestore(&sim.lock, flags);
+    thread_sleep_ms(100);
+    KCHECK_EQ(net_ping(SIM_GATEWAY, 3000, &r), 0);              /* old keys still work */
+    sim.ignore_eapol = false;
+    group = sim.group_msg2_rx;
+    flags = spin_lock_irqsave(&sim.lock);
+    ap_rekey();                         /* the real AP's next counter is accepted */
+    spin_unlock_irqrestore(&sim.lock, flags);
+    KCHECK(WAIT_UNTIL(sim.group_msg2_rx > group, 2000));
+
+    /* A group-addressed EAPOL frame is not part of any handshake. */
+    group = sim.group_msg2_rx;
+    flags = spin_lock_irqsave(&sim.lock);
+    uint8_t e2[160];
+    uint8_t data2[32] = { 0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 0x00, 0x00 }, wrapped2[40];
+    data2[6] = (uint8_t)sim.gtk_id;
+    memcpy(data2 + 8, sim.gtk, 16);
+    data2[24] = 0xDD;
+    aes_key_wrap(sim.ptk.kek, data2, 32, wrapped2);
+    size_t n2 = ap_eapol(e2, 0x1382, ++sim.replay, NULL, wrapped2, 40);
+    ap_data(broadcast, ap_bssid[0], ETHERTYPE_EAPOL, e2, n2, false);
+    spin_unlock_irqrestore(&sim.lock, flags);
+    thread_sleep_ms(100);
+    KCHECK_EQ(sim.group_msg2_rx, group);
+
     /* The network is saved: only its key, in a file only root can read. */
     struct net_wifi_known known[4];
     KCHECK_EQ(wifi_known(known, 4), 1);
@@ -957,6 +1052,15 @@ KTEST(wifi_sim_ap_scan_wpa2_connect_dhcp_ping)
     KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 5000));
     KCHECK_EQ(wifi_disconnect(), 0);
     KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+
+    /* A network we know a password for, offered OPEN under its name, is
+     * an impostor (an "evil twin"): never joined without encryption. */
+    auths = sim.auth_rx;
+    KCHECK(connect_by_name("LearnOS-Open", "a password it doesn't have", false));
+    KCHECK(WAIT_UNTIL(status_now().flags & NET_WIFI_FLAG_FAILED, 5000));
+    KCHECK_EQ(status_now().reason, NET_WIFI_FAIL_AUTH);
+    KCHECK(strstr(status_now().message, "impostor") != NULL);
+    KCHECK_EQ(sim.auth_rx, auths);
 
     /* An open network. */
     KCHECK(connect_by_name("LearnOS-Open", "", false));

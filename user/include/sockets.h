@@ -46,4 +46,32 @@ void socket_format_address(const struct socket_address *a, char *out);
 /* A state's name for netstat ("ESTABLISHED", "LISTEN", ...). */
 const char *socket_state_name(uint32_t state);
 
+/* ---- the firewall (abi/net.h, "THE FIREWALL"; src/net/firewall.h) ---- */
+static inline int firewall_status(struct net_fw_status *out)
+{ return (int)syscall2(SYS_NET, NET_FW_STATUS, out); }
+/* Up to `max` allow rules; returns how many there are. */
+static inline int firewall_rules(struct net_fw_rule *out, size_t max)
+{ return (int)syscall3(SYS_NET, NET_FW_RULES, out, max); }
+/* Root only (-EPERM): allow a rule / take it away / switch an option. */
+static inline int firewall_add(const struct net_fw_rule *rule)
+{ return (int)syscall2(SYS_NET, NET_FW_ADD, rule); }
+static inline int firewall_remove(const struct net_fw_rule *rule)
+{ return (int)syscall2(SYS_NET, NET_FW_REMOVE, rule); }
+static inline int firewall_set(uint32_t option, int on)
+{ return (int)syscall3(SYS_NET, NET_FW_SET, option, on ? 1 : 0); }
+/* The last drops, newest first; returns how many are remembered. */
+static inline int firewall_drops(struct net_fw_drop *out, size_t max)
+{ return (int)syscall3(SYS_NET, NET_FW_DROPS, out, max); }
+/* NET_FW_CHECK_BLOCKED / _ALLOWED / _SOME for a port from the network. */
+static inline int firewall_check(uint32_t protocol, uint16_t port)
+{ return (int)syscall3(SYS_NET, NET_FW_CHECK, protocol, port); }
+static inline int firewall_clear(void)
+{ return (int)syscall1(SYS_NET, NET_FW_CLEAR); }
+
+/* For a server that just bound or started listening on socket `s`: if
+ * the firewall keeps the network from reaching it, print why and how to
+ * change that (prefixed with `program`). Returns the NET_FW_CHECK_*
+ * answer, or a negative error. */
+int socket_firewall_warning(int s, const char *program);
+
 #endif
