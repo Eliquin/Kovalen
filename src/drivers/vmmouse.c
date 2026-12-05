@@ -159,9 +159,15 @@ void vmmouse_poll(void)
         if (r.eax & VM_MIDDLE_BUTTON) buttons |= BUTTON_MIDDLE;
         /* The wheel: a signed byte, + = down. We use + = up. */
         int32_t wheel = -(int32_t)(int8_t)(uint8_t)r.edx;
-        if (r.eax & PACKET_RELATIVE)
-            input_report_motion((int32_t)r.ebx, -(int32_t)r.ecx, wheel, 0, buttons);
-        else
+        if (r.eax & PACKET_RELATIVE) {
+            /* Up is negative for VMware. Negated through 64 bits: the
+             * hypervisor's value can be INT32_MIN, whose negation does
+             * not fit (and is undefined in C). */
+            int64_t dy = -(int64_t)(int32_t)r.ecx;
+            input_report_motion((int32_t)r.ebx, dy > INT32_MAX ? INT32_MAX : (int32_t)dy,
+                                wheel, 0, buttons);
+        } else {
             input_report_position(r.ebx, r.ecx, ABSOLUTE_RANGE, wheel, buttons);
+        }
     }
 }

@@ -1012,7 +1012,7 @@ void iommu_init(void)
         return;
     }
     const char *problem = dmar_parse(table, length, &dmar);
-    acpi_table_unmap(table);
+    acpi_table_unmap(table, length);
     if (problem != NULL) {
         klog_warn("DMA isolation: off - the DMAR table is refused: %s", problem);
         return;

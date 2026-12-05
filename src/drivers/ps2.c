@@ -263,7 +263,14 @@ int ps2_send(int port, uint8_t byte)
 int ps2_receive(int port, uint32_t timeout_ms)
 {
     uint64_t deadline = timer_uptime_ms() + timeout_ms;
-    for (;;) {
+    /* A spin cap as in wait_output_full: with interrupts off (or before
+     * the timer runs) the clock stands still and the deadline never
+     * comes. Bytes for the other device count as spins too, so a device
+     * that keeps talking can't hold us here either. */
+    uint64_t spin_limit = (uint64_t)SPIN_LIMIT * (timeout_ms / CONTROLLER_TIMEOUT_MS + 1);
+    for (uint64_t spins = 0;; spins++) {
+        if (timer_uptime_ms() > deadline || spins > spin_limit)
+            return -ETIMEDOUT;
         uint8_t status = inb(STATUS_PORT);
         if (status & STATUS_OUTPUT_FULL) {
             uint8_t byte = inb(DATA_PORT);
@@ -276,8 +283,6 @@ int ps2_receive(int port, uint32_t timeout_ms)
                 return byte;
             continue;
         }
-        if (timer_uptime_ms() > deadline)
-            return -ETIMEDOUT;
         cpu_relax();
     }
 }

@@ -31,6 +31,7 @@
 #include "mm/kheap.h"
 #include "session/session.h"
 #include "proc/terminal.h"
+#include "security/security.h"
 
 #define MAX_JOBS SHELL_MAX_JOBS
 
@@ -213,6 +214,24 @@ void cmd_kill(const char *args)
         kprintf("kill: process %ld belongs to %s; only they or root may stop it "
                 "(try 'sudo kill %ld')\n", pid, account_user_name(owner.uid, name, sizeof name),
                 pid);
+        process_put(target);
+        return;
+    }
+    /* The security service: nobody stops it, root included (S4) - the
+     * rule process_end applies to programs, which this command must not
+     * get around. */
+    if (security_process_protected(target)) {
+        kprintf("kill: process %ld is the security service; it can't be stopped\n", pid);
+        process_put(target);
+        return;
+    }
+    /* Our own background jobs, always (as a program may always end its
+     * children); anything else only from the console or a window in the
+     * foreground (process_end's rule again). */
+    bool own_job = false;
+    for (int i = 0; i < MAX_JOBS; i++)
+        own_job |= jobs[i] == target;
+    if (!own_job && !shell_window_may_act("kill")) {
         process_put(target);
         return;
     }

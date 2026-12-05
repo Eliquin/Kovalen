@@ -360,6 +360,14 @@ static void hub_body(struct ktest_context *ktest_ctx, struct input_client *clien
     KCHECK_EQ(ev[0].x, x0 + 5);
     KCHECK_EQ(ev[0].y, y0 + 6);
 
+    /* Wheel values from a device can be anything: merged while nobody
+     * reads, they stop at the int32 limits instead of overflowing. */
+    input_report_motion(0, 0, INT32_MAX, INT32_MIN, 0);
+    input_report_motion(0, 0, INT32_MAX, INT32_MIN, 0);
+    KCHECK_EQ(take_all(client, ev, 16), 1);
+    KCHECK_EQ(ev[0].wheel, INT32_MAX);
+    KCHECK_EQ(ev[0].hwheel, INT32_MIN);
+
     /* A button change is never merged away. */
     input_report_motion(0, 0, 0, 0, BUTTON_LEFT);
     input_report_motion(0, 0, 0, 0, 0);
@@ -548,6 +556,10 @@ static void config_body(struct ktest_context *ktest_ctx, struct input_client *cl
     KCHECK_EQ(take_all(client, ev, 16), 1);
     KCHECK_EQ(ev[0].wheel, -2);
     KCHECK_EQ(ev[0].hwheel, 1);
+    /* The most negative value has no positive twin: the largest instead. */
+    input_report_motion(0, 0, INT32_MIN, 0, 0);
+    KCHECK_EQ(take_all(client, ev, 16), 1);
+    KCHECK_EQ(ev[0].wheel, INT32_MAX);
     /* The absolute pointer: its buttons and wheel obey, its position is
      * not scaled (it is where the host's pointer is). */
     input_report_position(0, 0, 100, 1, 0);

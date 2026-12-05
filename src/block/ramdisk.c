@@ -34,10 +34,21 @@ static struct ramdisk *ramdisk_of(struct block_device *dev)
     return dev->driver_data;
 }
 
+/* The block layer checks every request against the disk's size; checked
+ * here again because the page array is indexed with it directly - a
+ * caller that goes around the block layer (a test, a future driver) must
+ * get an error, not memory past the array. */
+static bool in_range(const struct block_device *dev, uint64_t lba, size_t count)
+{
+    return lba <= dev->sectors && count <= dev->sectors - lba;
+}
+
 static int ramdisk_read(struct block_device *dev, uint64_t lba, size_t count, void *buffer)
 {
     struct ramdisk *r = ramdisk_of(dev);
     uint8_t *out = buffer;
+    if (!in_range(dev, lba, count))
+        return -EINVAL;
     mutex_lock(&r->lock);
     for (size_t i = 0; i < count; i++) {
         uint64_t sector = lba + i;
@@ -58,6 +69,8 @@ static int ramdisk_write(struct block_device *dev, uint64_t lba, size_t count,
 {
     struct ramdisk *r = ramdisk_of(dev);
     const uint8_t *in = buffer;
+    if (!in_range(dev, lba, count))
+        return -EINVAL;
     mutex_lock(&r->lock);
     for (size_t i = 0; i < count; i++) {
         uint64_t sector = lba + i;

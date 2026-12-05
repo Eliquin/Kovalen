@@ -5,7 +5,7 @@ time (nothing binary is kept in git).
 
     make_seeds.py OUTPUT_DIR
 
-writes OUTPUT_DIR/{fat,exfat,ntfs,ptable,hid,usb,elf}/seed-*.
+writes OUTPUT_DIR/{fat,exfat,ntfs,ptable,hid,usb,elf,acpi,line_edit}/seed-*.
 
 A fuzzer starts from these and mutates them, so each seed should be a
 small but complete example of what the parser reads: FAT32 and exFAT
@@ -649,6 +649,92 @@ def elf_seeds(out):
     write(out, "seed-one", elf([(5, 0x400000, code, 0x2000)], 0x400010))
 
 
+# ---------------------------------------------------------------- ACPI --
+# Input: u32 offset of the RSDP, then "physical memory" from address 0.
+
+def acpi_table(signature, body, revision=1):
+    """A table: the 36-byte header (with the checksum fixed) and body."""
+    length = 36 + len(body)
+    header = bytearray(signature + struct.pack("<IBB", length, revision, 0) +
+                       b"LEARN " + b"FUZZTABL" + struct.pack("<III", 1, 0x4c524e53, 1))
+    table = header + body
+    table[9] = (-sum(table)) & 0xFF
+    return bytes(table)
+
+
+def acpi_memory(extended, gas_pm1, s5_form):
+    """RSDP -> RSDT/XSDT -> FACP (-> DSDT with \\_S5_), DMAR, APIC."""
+    mem = bytearray(0x3000)
+    def put(at, data):
+        mem[at:at + len(data)] = data
+    # The DSDT: some AML around a \_S5_ package.
+    if s5_form == 0:
+        s5 = b"\x08\\_S5_\x12\x08\x04\x0A\x05\x0A\x05\x00\x00"
+    elif s5_form == 1:
+        s5 = b"\x08_S5_\x12\x06\x02\x0B\x07\x00\x01"
+    else:
+        s5 = b"\x08_S5_\x12\x4A\x01\x04\x05\x05"   # two-byte PkgLength, raw values
+    dsdt = acpi_table(b"DSDT", b"\x10\x05\\_SB_" + bytes(16) + s5 + bytes(8), 2)
+    put(0x1000, dsdt)
+    # The FADT: DSDT, SMI port, PM1a/PM1b control, PM timer, flags, reset.
+    fadt = bytearray(244 if extended else 116)
+    struct.pack_into("<I", fadt, 40 - 36, 0x1000)       # DSDT
+    struct.pack_into("<I", fadt, 48 - 36, 0xB2)         # SMI_CMD
+    fadt[52 - 36] = 0xF0                                # ACPI_ENABLE
+    if not gas_pm1:
+        struct.pack_into("<I", fadt, 64 - 36, 0x604)    # PM1a_CNT_BLK
+    struct.pack_into("<I", fadt, 76 - 36, 0x608)        # PM_TMR_BLK
+    struct.pack_into("<I", fadt, 112 - 36, (1 << 8) | (1 << 10))
+    if extended:
+        fadt[116 - 36] = 1                              # RESET_REG: I/O
+        struct.pack_into("<Q", fadt, 120 - 36, 0xCF9)
+        fadt[128 - 36] = 6
+        struct.pack_into("<Q", fadt, 140 - 36, 0x1000)  # X_DSDT
+        if gas_pm1:
+            fadt[172 - 36] = 1                          # X_PM1a_CNT_BLK: I/O
+            struct.pack_into("<Q", fadt, 176 - 36, 0x604)
+            fadt[184 - 36] = 1                          # X_PM1b_CNT_BLK: I/O
+            struct.pack_into("<Q", fadt, 188 - 36, 0x605)
+        fadt[208 - 36] = 1                              # X_PM_TMR_BLK: I/O
+        struct.pack_into("<Q", fadt, 212 - 36, 0x608)
+    put(0x800, acpi_table(b"FACP", bytes(fadt), 5 if extended else 1))
+    put(0x700, acpi_table(b"DMAR", bytes([39, 1]) + bytes(10) + bytes([1, 0, 16, 0, 0, 0, 0, 0]) +
+                          struct.pack("<Q", 0xFED90000)))
+    put(0x600, acpi_table(b"APIC", struct.pack("<II", 0xFEE00000, 1)))
+    tables = [0x800, 0x700, 0x600]
+    put(0x200, acpi_table(b"RSDT", b"".join(struct.pack("<I", t) for t in tables)))
+    put(0x300, acpi_table(b"XSDT", b"".join(struct.pack("<Q", t) for t in tables)))
+    rsdp = bytearray(b"RSD PTR " + bytes(1) + b"LEARN " + bytes([2 if extended else 0]) +
+                     struct.pack("<I", 0x200) + struct.pack("<I", 36) +
+                     struct.pack("<Q", 0x300 if extended else 0) + bytes(4))
+    rsdp[8] = (-sum(rsdp[:20])) & 0xFF
+    rsdp[32] = (-sum(rsdp[:36])) & 0xFF
+    put(0x100, rsdp)
+    return struct.pack("<I", 0x100) + bytes(mem)
+
+
+def acpi_seeds(out):
+    write(out, "seed-acpi1", acpi_memory(False, False, 0))
+    write(out, "seed-acpi2", acpi_memory(True, False, 1))
+    write(out, "seed-acpi2-gas", acpi_memory(True, True, 2))
+
+
+# ----------------------------------------------------------- line editor --
+# Input: u8 capacity selector (capacity = 8 + 4 * it), then the keys.
+
+def line_edit_seeds(out):
+    LEFT, UP, HOME, DEL = b"\x1b[D", b"\x1b[A", b"\x1b[H", b"\x1b[3~"
+    write(out, "seed-typing", bytes([62]) + b"echo hello" + LEFT * 3 + b"X" + HOME +
+          DEL + b"\n" + UP + b"\x15ls -l\n")
+    write(out, "seed-tab", bytes([62]) + b"e\t\tc\t\ncat do\t\t\x0cmy\t\n" +
+          b"cat \"my f\t\n")
+    write(out, "seed-search", bytes([62]) + b"first\nsecond\n\x12sec\x12\x12\x07" +
+          b"\x12fir\n")
+    write(out, "seed-utf8", bytes([3]) + "caf\u00e9 \u20ac\u4e2d".encode() + LEFT * 2 +
+          b"\x7f\x17\x0b\x04")
+    write(out, "seed-long-word", bytes([255]) + b"x " + b"a" * 400 + b"\t\t\n")
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: make_seeds.py OUTPUT_DIR", file=sys.stderr)
@@ -661,6 +747,8 @@ def main():
     hid_seeds(os.path.join(out, "hid"))
     usb_seeds(os.path.join(out, "usb"))
     elf_seeds(os.path.join(out, "elf"))
+    acpi_seeds(os.path.join(out, "acpi"))
+    line_edit_seeds(os.path.join(out, "line_edit"))
     return 0
 
 

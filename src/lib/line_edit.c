@@ -404,6 +404,14 @@ static void complete(struct line_editor *e, bool second_tab)
     }
     bool opened = e->buffer[start] == '"' && start < e->cursor;
     size_t word_from = start + (opened ? 1 : 0);
+    /* c->word holds LINE_HISTORY_WIDTH bytes, but a program's line may be
+     * longer than that (the editor takes any capacity): a word that long
+     * is not completed. Nothing completes to it anyway - an offered text
+     * must fit a line of LINE_HISTORY_WIDTH (line_completion_offer). */
+    if (e->cursor - word_from >= LINE_HISTORY_WIDTH) {
+        bell(e);
+        return;
+    }
     c->word_length = 0;
     for (size_t i = word_from; i < e->cursor; i++)
         if (e->buffer[i] != '"')        /* ("a b"c is the word a bc) */

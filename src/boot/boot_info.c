@@ -205,7 +205,8 @@ const char *boot_info_collect(void)
 
     /* --- optional: the command line --- */
     if (cmdline_request.response != NULL && cmdline_request.response->cmdline != NULL)
-        strlcpy(info.cmdline, cmdline_request.response->cmdline, sizeof info.cmdline);
+        boot_cmdline_copy(info.cmdline, sizeof info.cmdline,
+                          cmdline_request.response->cmdline);
 
     /* --- optional: the kernel's ELF file (for symbol names) --- */
     if (kernel_file_request.response != NULL &&
@@ -293,9 +294,32 @@ const char *boot_firmware_name(enum boot_firmware firmware)
     return "unknown firmware";
 }
 
-bool boot_cmdline_has(const char *word)
+/*
+ * Options switch protections OFF ("nvme=rw" lets the kernel write to the
+ * SSD), so a command line too long for our copy must not be cut in the
+ * middle of a word: "nvme=rwx" cut after seven characters would read as
+ * "nvme=rw". The cut word is dropped instead - an option lost is the safe
+ * direction.
+ */
+size_t boot_cmdline_copy(char *out, size_t size, const char *in)
 {
-    const char *p = info.cmdline;
+    if (size == 0)
+        return 0;
+    size_t length = strlcpy(out, in, size);
+    if (length < size)
+        return length;                      /* it all fitted */
+    size_t kept = size - 1;
+    if (in[kept] != ' ') {                  /* the cut is inside a word */
+        while (kept > 0 && out[kept - 1] != ' ')
+            kept--;
+    }
+    out[kept] = '\0';
+    return kept;
+}
+
+bool boot_cmdline_contains(const char *cmdline, const char *word)
+{
+    const char *p = cmdline;
     size_t word_len = strlen(word);
 
     while (*p) {
@@ -309,6 +333,11 @@ bool boot_cmdline_has(const char *word)
             return true;
     }
     return false;
+}
+
+bool boot_cmdline_has(const char *word)
+{
+    return boot_cmdline_contains(info.cmdline, word);
 }
 
 const char *boot_memory_type_name(enum boot_memory_type type)

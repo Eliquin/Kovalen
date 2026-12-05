@@ -6,6 +6,7 @@
  */
 #include "test/ktest.h"
 #include "fs/vfs.h"
+#include "proc/cred.h"
 #include "fs/storage.h"
 #include "block/block.h"
 #include "lib/string.h"
@@ -80,6 +81,16 @@ KTEST(vfs_bind_shows_a_folder_at_a_second_path)
     KCHECK_EQ(vfs_rename("/tmp/bt/view/sub/b.conf", "/tmp/bt/c.conf"), 0);
     KCHECK(holds("/tmp/bt/c.conf", "through the view"));
 
+    /* Into itself through the bind: two different-looking paths to the
+     * same folder. Refused - in ramfs it would become a loop of nodes
+     * that nothing can reach. And "moving" it onto itself does nothing. */
+    KCHECK_EQ(vfs_mkdir("/tmp/bt/source/inner/d"), 0);
+    KCHECK_EQ(vfs_rename("/tmp/bt/source/inner/d", "/tmp/bt/view/d/e"), -EINVAL);
+    KCHECK_EQ(vfs_rename("/tmp/bt/view/d", "/tmp/bt/source/inner/d/e"), -EINVAL);
+    KCHECK_EQ(vfs_rename("/tmp/bt/source/inner/d", "/tmp/bt/view/d"), 0);
+    KCHECK(listed("/tmp/bt/source/inner", "d", FILE_TYPE_DIR));
+    KCHECK_EQ(vfs_rmdir("/tmp/bt/view/d"), 0);
+
     /* What the bind shows (and what holds it) can't go away. */
     KCHECK_EQ(vfs_rmdir("/tmp/bt/source/inner/sub"), 0);
     KCHECK_EQ(vfs_rmdir("/tmp/bt/source/inner"), -EBUSY);
@@ -149,4 +160,54 @@ KTEST(bootfs_shows_nested_boot_folders)
     char byte;
     KCHECK_EQ(vfs_read(f, &byte, 1), -EISDIR);
     vfs_close(f);
+}
+
+/* ---------------------------------------------------- private ramfs -- */
+
+/* How many entries called `name` does `dir` show the caller? */
+static int count_listed(const char *dir, const char *name)
+{
+    struct vfs_file *d;
+    if (vfs_open(dir, FILE_READ | FILE_DIRECTORY, &d) < 0)
+        return -1;
+    struct file_entry e;
+    int count = 0;
+    while (vfs_readdir(d, &e) == 1)
+        count += strcmp(e.name, name) == 0;
+    vfs_close(d);
+    return count;
+}
+
+static void create_over_a_hidden_entry(struct ktest_context *ktest_ctx)
+{
+    KCHECK_EQ(count_listed("/tmp/ktpriv2", "theirs"), 0);          /* hidden... */
+    KCHECK_EQ(put("/tmp/ktpriv2/theirs", "mine now"), -EACCES);    /* not free  */
+    KCHECK_EQ(put("/tmp/ktpriv2/mine", "mine"), 0);
+}
+
+/*
+ * A private root (/home without a disk) hides other people's entries;
+ * "not found" there must not turn into "create it again" - a root open
+ * to everyone would end up with two entries of the same name.
+ */
+KTEST(private_ramfs_does_not_create_a_second_entry_of_a_hidden_name)
+{
+    struct filesystem *fs = ramfs_create(UID_ROOT, GID_ROOT, 0777);
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    ramfs_make_private(fs);
+    KCHECK_EQ(vfs_mkdir("/tmp/ktpriv2"), 0);
+    KCHECK_EQ(vfs_mount("/tmp/ktpriv2", fs), 0);
+    KCHECK_EQ(put("/tmp/ktpriv2/theirs", "root's"), 0);
+    struct cred user = CRED_USER;
+    struct cred old = cred_set_current(user);
+    create_over_a_hidden_entry(ktest_ctx);
+    cred_set_current(old);
+    KCHECK_EQ(count_listed("/tmp/ktpriv2", "theirs"), 1);
+    KCHECK(holds("/tmp/ktpriv2/theirs", "root's"));
+    KCHECK_EQ(vfs_unlink("/tmp/ktpriv2/theirs"), 0);
+    KCHECK_EQ(vfs_unlink("/tmp/ktpriv2/mine"), 0);
+    KCHECK_EQ(vfs_unmount("/tmp/ktpriv2"), 0);
+    KCHECK_EQ(vfs_rmdir("/tmp/ktpriv2"), 0);
 }
