@@ -702,11 +702,13 @@ test guide is WIFI_TESTING.md.
 - [x] INIT, NVM (MAC address, bands, antennas), regulatory
 - [x] Active scans on 2.4 and 5 GHz (24 networks found)
 - [x] Joining a WPA2-Personal access point and connecting (after the
-      LINK_CONFIG order fix, K86)
+      LINK_CONFIG order fix, K86); a forged message 1 mid-handshake no
+      longer stalls it (K35)
 
 **Still to do on the hardware**
-- [ ] Restarting the firmware after it crashes (today the card stays
-      off until the next boot)
+- [x] Restarting the firmware after it crashes (at most 3 times in 5
+      minutes, then off until switched off and on; tested without the
+      card, to confirm on the Legion; K86)
 
 **Missing**
 - [ ] WPA3 (SAE), enterprise (802.1X), WEP: reported as not supported
