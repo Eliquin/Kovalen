@@ -11,6 +11,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "proc/terminal.h"
+#include "proc/process.h"
 #include "sched/thread.h"
 #include "drivers/screen.h"
 
@@ -29,6 +30,20 @@ struct shell_session *shell_session(void)
 struct shell_session *shell_console_session(void)
 {
     return &console_session;
+}
+
+bool shell_window_may_act(const char *command)
+{
+    struct terminal *terminal = shell_session()->terminal;
+    if (terminal == NULL)
+        return true;                    /* the console: someone is there */
+    struct process *owner = process_find(terminal_owner(terminal));
+    bool allowed = owner != NULL && process_in_foreground(owner);
+    if (owner != NULL)
+        process_put(owner);
+    if (!allowed)
+        kprintf("%s: not allowed from a window in the background\n", command);
+    return allowed;
 }
 
 int shell_split(char *line, const char **words, int max)

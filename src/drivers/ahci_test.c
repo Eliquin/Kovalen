@@ -83,3 +83,54 @@ KTEST(ahci_transfers_reach_the_disk)
      * routes them; the driver would still work by polling without). */
     KCHECK(ahci_interrupt_count() > irqs_before);
 }
+
+/*
+ * K67: a port given up during setup frees its DMA memory only once its
+ * engine has stopped; one that won't stop keeps the memory for good (the
+ * controller may still write there). Tried on a pretend port: 0x80 bytes
+ * of RAM as its registers, where a "command list running" bit that is set
+ * simply stays set - a port that never stops. (Costs about a second: the
+ * driver gives a port 500 ms to stop, twice.)
+ */
+#include "mm/dma.h"
+
+#define FAKE_PORT_CMD   0x18
+#define FAKE_PORT_SSTS  0x28
+#define FAKE_CMD_CR     (1u << 15)
+
+KTEST(ahci_released_port_frees_memory_only_when_stopped)
+{
+    volatile uint8_t *regs = kzalloc(0x80);
+    KCHECK(regs != NULL);
+    struct dma_stats before, after;
+    void *memory, *dma;
+
+    /* A port that stops at once: its buffers go back. */
+    dma_get_stats(&before);
+    uint64_t leaked = ahci_ports_leaked();
+    KCHECK(ahci_release_fake_port(regs, &memory, &dma));
+    KCHECK(memory == NULL && dma == NULL);
+    dma_get_stats(&after);
+    KCHECK_EQ(after.buffers, before.buffers);
+    KCHECK_EQ(ahci_ports_leaked(), leaked);
+
+    /* A port whose command engine keeps running, even after a COMRESET
+     * (the link "comes back": DET = 3): its buffers are kept. */
+    *(volatile uint32_t *)(regs + FAKE_PORT_CMD) = FAKE_CMD_CR;
+    *(volatile uint32_t *)(regs + FAKE_PORT_SSTS) = 3;
+    bool freed = ahci_release_fake_port(regs, &memory, &dma);
+    dma_get_stats(&after);
+    KCHECK(!freed);
+    KCHECK(memory != NULL && dma != NULL);
+    KCHECK_EQ(after.buffers, before.buffers + 2);
+    KCHECK_EQ(ahci_ports_leaked(), leaked + 1);
+    /* The engine was told to stop (ST cleared), and the bit stuck. */
+    KCHECK_EQ(*(volatile uint32_t *)(regs + FAKE_PORT_CMD) & 1u, 0u);
+
+    /* Pretend hardware never touches them: the test may free them. */
+    dma_free_coherent(memory, 4096);
+    dma_free_coherent(dma, 128 * 1024);
+    dma_get_stats(&after);
+    KCHECK_EQ(after.buffers, before.buffers);
+    kfree((void *)regs);
+}

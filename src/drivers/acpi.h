@@ -39,8 +39,8 @@ bool acpi_pm_timer(uint16_t *port, bool *wide);
 
 /* Find, map (read-only) and checksum another table by its signature, e.g.
  * "DMAR". NULL if there is none or it is damaged; else its whole length in
- * *length. Unmap it with acpi_table_unmap. Needs the VMM. */
+ * *length. Unmap it with acpi_table_unmap and that length. Needs the VMM. */
 const void *acpi_table_map(const char *signature, uint32_t *length);
-void acpi_table_unmap(const void *table);
+void acpi_table_unmap(const void *table, uint32_t length);
 
 #endif

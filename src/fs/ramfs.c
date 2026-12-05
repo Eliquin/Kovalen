@@ -176,6 +176,11 @@ static int ramfs_open(struct filesystem *fs, const char *path, unsigned flags,
             return err;
         if (strlen(name) >= FILE_NAME_MAX)
             return -ENAMETOOLONG;
+        /* "Not found" may only mean "hidden from you" (a private root):
+         * creating it again would put two entries of one name side by
+         * side. Refused like any other place that isn't yours. */
+        if (child(parent, name, strlen(name)) != NULL)
+            return -EACCES;
         n = new_node(name, FILE_TYPE_FILE, parent);
         if (n == NULL)
             return -ENOMEM;

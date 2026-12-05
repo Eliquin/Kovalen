@@ -44,6 +44,18 @@ struct shell_session *shell_session(void);
 /* The console's own. */
 struct shell_session *shell_console_session(void);
 
+/*
+ * May this shell do something to the whole machine or to other programs
+ * (switch off, restart, end a program, log out)? At the console: yes - a
+ * person is at the keyboard. In a terminal window: only while the program
+ * that owns the window is in the foreground. Any program can open a
+ * terminal and type into its shell (threat 3); a program in the
+ * background must not get through the shell what the system calls refuse
+ * it (SYS_POWER and process_end have the same foreground rule). If not,
+ * says so, starting with `command`.
+ */
+bool shell_window_may_act(const char *command);
+
 /* Split `line` in place into words separated by spaces; "double quotes"
  * keep spaces inside one word. Returns the number of words, or -1 if
  * there are more than `max` or a quote isn't closed. */

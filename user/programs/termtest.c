@@ -11,6 +11,9 @@
  *   - a program started from it prints into it, and reads what is typed
  *     there (it is the terminal's foreground)
  *   - Ctrl+C (a key event) stops the program
+ *   - a window whose program is in the background (termtest is: the
+ *     kernel tests start it so) can't switch the machine off, restart it
+ *     or end other programs through its shell - only its own jobs
  *   - `exit` ends the shell: the handle reports HUNG_UP, reads -EPIPE
  *   - closing the handle ends the shell too (the window was closed)
  *
@@ -141,6 +144,36 @@ int main(int argc, char **argv)
         fail("Ctrl+C was not noticed");
     if (!expect(h, "learnos"))
         fail("the prompt after Ctrl+C");
+
+    /* From the background, the shell refuses what SYS_POWER and ending
+     * another program would refuse (threat 3). Should the check ever
+     * fail, the machine restarts or this program dies: the kernel tests
+     * notice either. */
+    type(h, "reboot\n");
+    if (!expect(h, "reboot: not allowed from a window in the background"))
+        fail("reboot from a background window was not refused");
+    char line[64];
+    snprintf(line, sizeof line, "kill %ld\n", (long)getpid());
+    type(h, line);
+    if (!expect(h, "kill: not allowed from a window in the background"))
+        fail("ending another program from a background window was not refused");
+    /* Its own background job: allowed. */
+    type(h, "run spin &\n");
+    if (!expect(h, "] spin started in the background")) {
+        fail("starting a background job");
+    } else {
+        /* "[pid] spin started...": the number before it. */
+        const char *end = strstr(output, "] spin started in the background");
+        const char *start = end;
+        while (start > output && start[-1] >= '0' && start[-1] <= '9')
+            start--;
+        snprintf(line, sizeof line, "kill %.*s\n", (int)(end - start), start);
+        type(h, line);
+        sleep_ms(300);
+        type(h, "jobs\n");
+        if (!expect(h, "spin: killed"))
+            fail("the shell's own background job could not be ended");
+    }
 
     /* exit: the shell ends, the handle says so. */
     type(h, "exit\n");

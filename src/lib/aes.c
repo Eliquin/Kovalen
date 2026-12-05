@@ -18,6 +18,10 @@
 #include "lib/string.h"
 
 static uint8_t sbox[256], inv_sbox[256];
+/* Set (release) after the tables are complete; read with acquire. Two
+ * processors may both build them the first time - they write the same
+ * bytes - but none may use a half-built S-box because it saw the flag
+ * before the tables (the compiler or processor reordering the stores). */
 static bool tables_ready;
 
 /* Multiply by x (i.e. 2) in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1. */
@@ -45,7 +49,7 @@ static inline uint8_t rotl8(uint8_t x, unsigned n)
 
 static void build_tables(void)
 {
-    if (tables_ready)
+    if (__atomic_load_n(&tables_ready, __ATOMIC_ACQUIRE))
         return;
     for (int i = 0; i < 256; i++) {
         /* Inverse: a^254 (0 maps to 0). */
@@ -66,7 +70,7 @@ static void build_tables(void)
         sbox[i] = s;
         inv_sbox[s] = (uint8_t)i;
     }
-    tables_ready = true;
+    __atomic_store_n(&tables_ready, true, __ATOMIC_RELEASE);
 }
 
 void aes128_init(struct aes128 *aes, const uint8_t key[AES128_KEY])

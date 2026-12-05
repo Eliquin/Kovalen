@@ -282,7 +282,11 @@ void cmd_logout(const char *args)
         return;
     }
     if (session->terminal != NULL) {
-        /* The whole session: the desktop goes, and this window with it. */
+        /* The whole session: the desktop goes, and this window with it.
+         * Not at the word of a program in the background (it would end
+         * everyone's work): only from a window in the foreground. */
+        if (!shell_window_may_act("logout"))
+            return;
         session_request_logout();
         session->ended = true;
         return;

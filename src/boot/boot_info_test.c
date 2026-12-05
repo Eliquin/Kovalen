@@ -1,0 +1,48 @@
+/*
+ * boot_info_test.c - tests for reading the kernel command line.
+ *
+ * Words on the command line switch protections off ("nvme=rw" lets the
+ * kernel write to the SSD; "usbdisk=rw" to USB disks), so they must match
+ * whole words only, and a line too long for the kernel's copy must never
+ * turn into a different word by being cut short.
+ */
+#include "test/ktest.h"
+#include "boot/boot_info.h"
+#include "lib/string.h"
+
+KTEST(cmdline_matches_whole_words_only)
+{
+    const char *line = "selftest  nvme=rwx usbdisk=rw quiet";
+    KCHECK(boot_cmdline_contains(line, "selftest"));
+    KCHECK(boot_cmdline_contains(line, "usbdisk=rw"));
+    KCHECK(boot_cmdline_contains(line, "quiet"));
+    KCHECK(!boot_cmdline_contains(line, "nvme=rw"));       /* nvme=rwx is another word */
+    KCHECK(!boot_cmdline_contains(line, "usbdisk"));
+    KCHECK(!boot_cmdline_contains(line, ""));
+    KCHECK(!boot_cmdline_contains("", "selftest"));
+}
+
+KTEST(cmdline_copy_never_cuts_a_word_in_half)
+{
+    char out[16];
+    /* Fits: copied as it is. */
+    KCHECK_EQ(boot_cmdline_copy(out, sizeof out, "a nvme=rw"), 9);
+    KCHECK(strcmp(out, "a nvme=rw") == 0);
+
+    /* Room for 13 characters: a plain cut would turn "quiet nvme=rwx"
+     * into "quiet nvme=rw". The cut word goes completely instead. */
+    KCHECK_EQ(boot_cmdline_copy(out, 14, "quiet nvme=rwx"), 6);
+    KCHECK(strcmp(out, "quiet ") == 0);
+    KCHECK(!boot_cmdline_contains(out, "nvme=rw"));
+
+    /* Cut exactly at a space: every word before it stays. */
+    KCHECK_EQ(boot_cmdline_copy(out, 9, "selftest nvme=rw"), 8);
+    KCHECK(strcmp(out, "selftest") == 0);
+
+    /* One word longer than the buffer: nothing is left of it. */
+    KCHECK_EQ(boot_cmdline_copy(out, sizeof out, "averyveryverylongword"), 0);
+    KCHECK(strcmp(out, "") == 0);
+
+    /* A zero-sized buffer is left alone. */
+    KCHECK_EQ(boot_cmdline_copy(out, 0, "x"), 0);
+}

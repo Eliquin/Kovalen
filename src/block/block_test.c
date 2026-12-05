@@ -400,3 +400,22 @@ KTEST(partitions_gpt_and_its_backup)
     KCHECK_EQ(block_scan_partitions(dev), 0);
     drop_disk(dev);
 }
+
+/* The RAM disk indexes its page array with the sector number: a request
+ * past the end - even one that goes around the block layer's own check -
+ * must be refused, not read or write memory past the array. */
+KTEST(ramdisk_refuses_requests_past_its_end)
+{
+    struct block_device *d = ramdisk_create("rangetest", 12);   /* 1.5 pages */
+    KCHECK(d != NULL);
+    uint8_t *buffer = kzalloc(4 * SECTOR_SIZE);
+    KCHECK(buffer != NULL);
+    KCHECK_EQ(d->ops->write(d, 11, 1, buffer), 0);              /* the last one */
+    KCHECK_EQ(d->ops->read(d, 10, 2, buffer), 0);
+    KCHECK_EQ(d->ops->read(d, 12, 1, buffer), -EINVAL);
+    KCHECK_EQ(d->ops->write(d, 11, 2, buffer), -EINVAL);
+    KCHECK_EQ(d->ops->write(d, 16, 1, buffer), -EINVAL);        /* page 2: none */
+    KCHECK_EQ(d->ops->read(d, UINT64_MAX, 2, buffer), -EINVAL); /* wraps around */
+    kfree(buffer);
+    ramdisk_destroy(d);
+}

@@ -227,6 +227,25 @@ KTEST(line_edit_tab_completes_words)
     KCHECK_STR_EQ(small, "ec");
 }
 
+/* A program's line can be longer than the completion's word buffer
+ * (LINE_HISTORY_WIDTH): Tab after a longer word must ring the bell, not
+ * copy the word past the end of that buffer. */
+KTEST(line_edit_tab_after_a_word_too_long_to_complete)
+{
+    static char line[600];
+    static char keys[600];
+    struct capture screen;
+    memset(keys, 'a', 400);
+    keys[0] = 'x';
+    keys[1] = ' ';
+    memcpy(keys + 400, "\t\n", 3);
+    KCHECK_EQ(type_full(keys, line, sizeof line, NULL, &screen), LINE_EDIT_DONE);
+    KCHECK_EQ(strlen(line), 400);
+    KCHECK(strchr(screen.text, '\a') != NULL || screen.length + 1 >= sizeof screen.text);
+    /* The completion state was not written past its word. */
+    KCHECK(completion.word_length < LINE_HISTORY_WIDTH);
+}
+
 KTEST(line_edit_second_tab_lists_and_ctrl_l_clears)
 {
     char line[64];

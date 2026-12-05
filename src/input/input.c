@@ -65,6 +65,8 @@ static struct spinlock input_lock = SPINLOCK_INIT("input");
 
 /* Everything below is protected by input_lock. */
 static uint64_t keys_down[2];
+/* Two 64-bit words: every key code below KEY_COUNT must have its bit. */
+_Static_assert(KEY_COUNT <= 2 * 64, "keys_down and hidden_releases hold 128 keys");
 static uint32_t modifiers;
 static uint32_t devices;
 static const struct keymap *layout;
@@ -146,6 +148,19 @@ static int32_t clamp(int64_t value, int32_t low, int32_t high)
     return (int32_t)value;
 }
 
+/* a + b and -a without overflowing int32 (which C leaves undefined):
+ * movements merged while a reader is slow, and wheel values straight
+ * from a device or the hypervisor, can be anything. */
+static int32_t add_saturating(int32_t a, int32_t b)
+{
+    return clamp((int64_t)a + b, INT32_MIN, INT32_MAX);
+}
+
+static int32_t negate_saturating(int32_t a)
+{
+    return clamp(-(int64_t)a, INT32_MIN, INT32_MAX);
+}
+
 /*
  * Put an event in a client's queue (input_lock held). Pointer movements
  * without button changes merge with a movement still waiting at the end
@@ -167,10 +182,10 @@ static void client_push(struct input_client *client, const struct input_event *e
             last->modifiers = event->modifiers;
             last->x = event->x;
             last->y = event->y;
-            last->dx += event->dx;
-            last->dy += event->dy;
-            last->wheel += event->wheel;
-            last->hwheel += event->hwheel;
+            last->dx = add_saturating(last->dx, event->dx);
+            last->dy = add_saturating(last->dy, event->dy);
+            last->wheel = add_saturating(last->wheel, event->wheel);
+            last->hwheel = add_saturating(last->hwheel, event->hwheel);
             return;
         }
     }
@@ -309,8 +324,8 @@ static void pointer_update_locked(int32_t new_x, int32_t new_y, int32_t wheel,
         ((buttons & BUTTON_LEFT) != 0) != ((buttons & BUTTON_RIGHT) != 0))
         buttons ^= BUTTON_LEFT | BUTTON_RIGHT;  /* exactly one of them: swap */
     if (config.flags & INPUT_CONFIG_NATURAL_SCROLL) {
-        wheel = -wheel;
-        hwheel = -hwheel;
+        wheel = negate_saturating(wheel);
+        hwheel = negate_saturating(hwheel);
     }
     new_x = clamp(new_x, 0, (int32_t)screen_w - 1);
     new_y = clamp(new_y, 0, (int32_t)screen_h - 1);

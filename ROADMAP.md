@@ -729,7 +729,15 @@ drivers, input, lib, boot, shell; S6's file-system and USB part)**
       of each in `make test`
 - [x] K12 decided: the shell and the session manager move to user space in
       v0.3 (PLAN.md)
-- [ ] The files listed in K22 still to read; K16-K21 recorded
+- [x] The files listed in K22 read line by line (K22 closed): fixes in
+      the command line (a cut word could become `nvme=rw`), ACPI (every
+      length bounded, fuzzer `acpi`), NVMe, PS/2, input, the line editor
+      (fuzzer `line_edit`), rename through a bind, the private ramfs root,
+      the RAM disk and HD Audio; the shell's `kill`, `shutdown`, `reboot`
+      and `logout` follow the foreground rule and can't end the security
+      service (threat 3). K16-K21, K70-K71 recorded
+- [x] Polled PCI devices keep their interrupt line off (K66); an AHCI port
+      that won't stop keeps its DMA memory instead of freeing it (K67)
 
 **Security (S3, S4, S10)**
 - [x] **Execution control** (S3): a program starts only from the boot

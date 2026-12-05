@@ -205,6 +205,15 @@ static bool holds_mount_point(const char *path)
     return found;
 }
 
+/* Paths inside one filesystem ("a/b", no leading '/'): is `path` the
+ * directory `dir` itself (*same) or somewhere inside it? */
+static bool relative_within(const char *path, const char *dir, bool *same)
+{
+    size_t n = strlen(dir);
+    *same = strcmp(path, dir) == 0;
+    return *same || (strncmp(path, dir, n) == 0 && path[n] == '/');
+}
+
 /* Normalise, then resolve. On success the caller must release(*fs). */
 static int lookup(const char *path, char *normal, struct filesystem **fs,
                   const char **relative)
@@ -999,12 +1008,20 @@ int vfs_rename(const char *from, const char *to)
         release(fa);
         return err;
     }
+    bool same = false;
     if (fa != fb)
         err = -EXDEV;
     else if (fa->read_only)
         err = -EROFS;
     else if (*rel_a == '\0' || *rel_b == '\0' || holds_bind_root(fa, rel_a))
         err = -EBUSY;
+    /* "Not into itself" once more, inside the filesystem: through a bind
+     * mount two different paths name the same place (/config/x is
+     * /disk/LearnOS/Config/x), and the check on the paths above can't see
+     * that. A directory moved into itself would be cut off from the tree
+     * (in ramfs, a loop of nodes nothing can reach or free). */
+    else if (relative_within(rel_b, rel_a, &same))
+        err = same ? 0 : -EINVAL;
     else {
         struct cred cred = cred_current();
         mutex_lock(&fa->lock);

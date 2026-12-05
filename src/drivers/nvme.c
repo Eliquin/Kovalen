@@ -50,6 +50,7 @@
 /* Controller registers. */
 #define REG_CAP     0x00
 #define REG_VS      0x08
+#define REG_INTMS   0x0C    /* interrupt mask set: 1 bits mask vectors */
 #define REG_CC      0x14
 #define REG_CSTS    0x1C
 #define REG_AQA     0x24
@@ -198,9 +199,14 @@ static int submit(struct nvme *n, struct queue *q, struct command *c, uint32_t *
                 q->phase ^= 1;
             }
             *q->cq_doorbell = q->head;
-            if (id != c->id)
-                continue;                   /* a stale answer (after a timeout) */
-            return status >> 1;
+            if (id == c->id)
+                return status >> 1;
+            /* A stale answer (after a timeout): skip it - but within the
+             * same time limit, or a device that keeps posting answers to
+             * other commands would hold us here for ever. */
+            if (timer_ticks() >= deadline)
+                return -1;
+            continue;
         }
         if (timer_ticks() >= deadline)
             return -1;
@@ -402,6 +408,16 @@ static bool setup(const struct pci_device *pci)
         goto fail;
     }
     uint32_t max_entries = (uint32_t)(cap & 0xFFFF) + 1;
+    /* The doorbells are at 0x1000 + k * stride, and we ring four of them
+     * (admin and I/O queue, each a submission and a completion doorbell).
+     * The stride comes from the device (up to 128 KiB): every doorbell
+     * must lie inside the registers we mapped. */
+    uint64_t stride = 4ull << ((cap >> 32) & 0xF);
+    if (0x1000 + 3 * stride + 4 > n->regs_size) {
+        klog_warn("NVMe %02x:%02x.%u: doorbells (stride %lu) outside its registers",
+                  pci->bus, pci->slot, pci->function, stride);
+        goto fail;
+    }
 
     /* Turn it off, give it the admin queues, turn it on. */
     wr32(n, REG_CC, rd32(n, REG_CC) & ~CC_ENABLE);
@@ -418,8 +434,11 @@ static bool setup(const struct pci_device *pci)
                   pci->function);
         goto fail;
     }
+    /* We poll. The admin queue always asks for interrupts, so mask them
+     * in the controller too (pci_enable already keeps INTx off: K66). */
+    wr32(n, REG_INTMS, 0xFFFFFFFFu);
 
-    n->bounce = dma_alloc_coherent(n->pci, BOUNCE_BYTES, 0, &n->bounce_phys);
+    n->bounce =dma_alloc_coherent(n->pci, BOUNCE_BYTES, 0, &n->bounce_phys);
     n->prp_list = dma_alloc_coherent(n->pci, PAGE_SIZE, 0, &n->prp_list_phys);
     if (n->bounce == NULL || n->prp_list == NULL)
         goto fail;
@@ -431,7 +450,7 @@ static bool setup(const struct pci_device *pci)
     copy_trimmed(model, sizeof model, n->bounce + 24, 40);
     uint8_t mdts = n->bounce[77];
     uint32_t max_bytes = BOUNCE_BYTES;
-    if (mdts != 0 && mdts < 32 && (PAGE_SIZE << mdts) < max_bytes)
+    if (mdts != 0 && mdts < 20 && (PAGE_SIZE << mdts) < max_bytes)
         max_bytes = (uint32_t)(PAGE_SIZE << mdts);
 
     /* Namespace 1: its size and block size. */
@@ -443,7 +462,10 @@ static bool setup(const struct pci_device *pci)
     uint32_t lbaf;
     memcpy(&lbaf, n->bounce + 128 + 4 * format, 4);
     n->block_shift = (lbaf >> 16) & 0xFF;
-    if (blocks == 0 || n->block_shift < 9 || n->block_shift > 12) {
+    /* blocks: from the device. Bounded so that sectors and bytes (blocks
+     * << 3, then << 9) can't overflow below. */
+    if (blocks == 0 || blocks > (UINT64_MAX >> 12) || n->block_shift < 9 ||
+        n->block_shift > 12) {
         klog_warn("NVMe %02x:%02x.%u: namespace 1 is empty or has %u-byte blocks",
                   pci->bus, pci->slot, pci->function, 1u << n->block_shift);
         goto fail;

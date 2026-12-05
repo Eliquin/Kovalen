@@ -75,11 +75,17 @@ static bool checksum_ok(const void *data, size_t length)
     return sum == 0;
 }
 
-/* Map a whole table (header first, to learn its length). NULL if it is
- * missing, too big or fails its checksum. Unmap with unmap_table. */
-static struct acpi_header *map_table(uint64_t physical)
+/*
+ * Map a whole table (header first, to learn its length). NULL if it is
+ * missing, too big or fails its checksum; else *length is the length that
+ * was mapped and checked. Unmap with unmap_table and THAT length: the
+ * header is never read again for it - the table is firmware memory, and
+ * vmm_unmap_physical with another size than was mapped is a panic.
+ */
+static struct acpi_header *map_table(uint64_t physical, uint32_t *length_out)
 {
-    if (physical == 0)
+    *length_out = 0;
+    if (physical == 0 || physical > UINT64_MAX - MAX_TABLE_SIZE)
         return NULL;
     struct acpi_header *h = vmm_map_physical(physical, sizeof *h, 0);
     if (h == NULL)
@@ -89,35 +95,75 @@ static struct acpi_header *map_table(uint64_t physical)
     if (length < sizeof *h || length > MAX_TABLE_SIZE)
         return NULL;
     h = vmm_map_physical(physical, length, 0);
-    if (h != NULL && !checksum_ok(h, length)) {
+    if (h == NULL)
+        return NULL;
+    /* The checksum covers what we will read: the length must not have
+     * changed in between, or the code reading the table would go by a
+     * length the checksum never vouched for. */
+    if (h->length != length || !checksum_ok(h, length)) {
         klog_warn("ACPI: table %.4s has a bad checksum", h->signature);
         vmm_unmap_physical(h, length);
         return NULL;
     }
+    *length_out = length;
     return h;
 }
 
-static void unmap_table(struct acpi_header *h)
+static void unmap_table(struct acpi_header *h, uint32_t length)
 {
     if (h != NULL)
-        vmm_unmap_physical(h, h->length);
+        vmm_unmap_physical(h, length);
+}
+
+/*
+ * The root table: the XSDT (64-bit entries) on ACPI 2.0+, else the RSDT
+ * (32-bit entries). A damaged XSDT falls back to the RSDT, which ACPI 2.0
+ * firmware still provides: one bad table must not cost us the others.
+ * NULL if neither works; else *entry_size and *length describe it.
+ */
+static struct acpi_header *map_root(const struct acpi_rsdp *rsdp, size_t *entry_size,
+                                    uint32_t *length)
+{
+    if (rsdp->revision >= 2 && rsdp->xsdt_address != 0) {
+        struct acpi_header *root = map_table(rsdp->xsdt_address, length);
+        if (root != NULL && memcmp(root->signature, "XSDT", 4) == 0) {
+            *entry_size = 8;
+            return root;
+        }
+        unmap_table(root, *length);
+    }
+    struct acpi_header *root = map_table(rsdp->rsdt_address, length);
+    if (root != NULL && memcmp(root->signature, "RSDT", 4) == 0) {
+        *entry_size = 4;
+        return root;
+    }
+    unmap_table(root, *length);
+    return NULL;
+}
+
+/* Entry `i` of a root table: a table's physical address. */
+static uint64_t root_entry(const struct acpi_header *root, size_t entry_size, size_t i)
+{
+    uint64_t address = 0;
+    memcpy(&address, (const uint8_t *)(root + 1) + i * entry_size, entry_size);
+    return address;
 }
 
 /* Find the table with `signature` through the RSDT/XSDT. Returns its
  * physical address, or 0. */
 static uint64_t find_table(const struct acpi_rsdp *rsdp, const char *signature)
 {
-    bool extended = rsdp->revision >= 2 && rsdp->xsdt_address != 0;
-    struct acpi_header *root = map_table(extended ? rsdp->xsdt_address : rsdp->rsdt_address);
+    size_t entry_size;
+    uint32_t root_length;
+    struct acpi_header *root = map_root(rsdp, &entry_size, &root_length);
     if (root == NULL)
         return 0;
-    size_t entry_size = extended ? 8 : 4;
-    size_t count = (root->length - sizeof *root) / entry_size;
-    const uint8_t *entries = (const uint8_t *)(root + 1);
+    size_t count = (root_length - sizeof *root) / entry_size;
     uint64_t found = 0;
     for (size_t i = 0; i < count && found == 0; i++) {
-        uint64_t address = 0;
-        memcpy(&address, entries + i * entry_size, entry_size);
+        uint64_t address = root_entry(root, entry_size, i);
+        if (address == 0)
+            continue;
         struct acpi_header *h = vmm_map_physical(address, sizeof *h, 0);
         if (h == NULL)
             continue;
@@ -125,7 +171,7 @@ static uint64_t find_table(const struct acpi_rsdp *rsdp, const char *signature)
             found = address;
         vmm_unmap_physical(h, sizeof *h);
     }
-    unmap_table(root);
+    unmap_table(root, root_length);
     return found;
 }
 
@@ -136,17 +182,17 @@ static uint64_t find_table(const struct acpi_rsdp *rsdp, const char *signature)
 static void list_tables(const struct acpi_rsdp *rsdp, char *out, size_t size)
 {
     out[0] = '\0';
-    bool extended = rsdp->revision >= 2 && rsdp->xsdt_address != 0;
-    struct acpi_header *root = map_table(extended ? rsdp->xsdt_address : rsdp->rsdt_address);
+    size_t entry_size;
+    uint32_t root_length;
+    struct acpi_header *root = map_root(rsdp, &entry_size, &root_length);
     if (root == NULL)
         return;
-    size_t entry_size = extended ? 8 : 4;
-    size_t count = (root->length - sizeof *root) / entry_size;
-    const uint8_t *entries = (const uint8_t *)(root + 1);
+    size_t count = (root_length - sizeof *root) / entry_size;
     size_t length = 0;
     for (size_t i = 0; i < count && length + 6 <= size; i++) {
-        uint64_t address = 0;
-        memcpy(&address, entries + i * entry_size, entry_size);
+        uint64_t address = root_entry(root, entry_size, i);
+        if (address == 0)
+            continue;
         struct acpi_header *h = vmm_map_physical(address, sizeof *h, 0);
         if (h == NULL)
             continue;
@@ -159,7 +205,7 @@ static void list_tables(const struct acpi_rsdp *rsdp, char *out, size_t size)
         out[length] = '\0';
         vmm_unmap_physical(h, sizeof *h);
     }
-    unmap_table(root);
+    unmap_table(root, root_length);
 }
 
 /* One AML integer as used in a package: 0x0A nn (byte), 0x0B nnnn (word),
@@ -189,29 +235,35 @@ static bool aml_integer(const uint8_t **p, const uint8_t *end, uint16_t *out)
 }
 
 /*
- * Find "\_S5_" in the DSDT and decode it:
+ * Find "\_S5_" in the DSDT (`length` bytes, as mapped) and decode it:
  *   08 (NameOp)  [5C '\']  "_S5_"  12 (PackageOp)  PkgLength  NumElements
  *   SLP_TYPa  SLP_TYPb  ...
+ * Positions are offsets checked against the length before every step, so
+ * nothing - not even a pointer - goes past the end of the table.
  */
-static bool parse_s5(const struct acpi_header *dsdt, uint16_t *a, uint16_t *b)
+static bool parse_s5(const struct acpi_header *dsdt, uint32_t length, uint16_t *a,
+                     uint16_t *b)
 {
-    const uint8_t *start = (const uint8_t *)(dsdt + 1);
-    const uint8_t *end = (const uint8_t *)dsdt + dsdt->length;
-    for (const uint8_t *p = start; p + 4 < end; p++) {
-        if (memcmp(p, "_S5_", 4) != 0)
+    const uint8_t *table = (const uint8_t *)dsdt;
+    const size_t start = sizeof *dsdt;
+    for (size_t i = start; i + 4 <= length; i++) {
+        if (memcmp(table + i, "_S5_", 4) != 0)
             continue;
         /* Must be a name definition: NameOp just before (maybe with '\'). */
-        bool named = (p > start && p[-1] == 0x08) ||
-                     (p > start + 1 && p[-1] == '\\' && p[-2] == 0x08);
-        const uint8_t *q = p + 4;
-        if (!named || q >= end || *q != 0x12)
+        bool named = (i >= start + 1 && table[i - 1] == 0x08) ||
+                     (i >= start + 2 && table[i - 1] == '\\' && table[i - 2] == 0x08);
+        size_t q = i + 4;
+        if (!named || q >= length || table[q] != 0x12)
             continue;
-        q++;
-        if (q >= end)
+        q++;                                        /* PkgLength: 1-4 bytes */
+        if (q >= length)
             return false;
-        q += ((*q >> 6) & 3) + 1;       /* PkgLength: 1-4 bytes */
-        q++;                            /* NumElements */
-        return aml_integer(&q, end, a) && aml_integer(&q, end, b);
+        size_t pkg_bytes = ((table[q] >> 6) & 3u) + 1;
+        if (pkg_bytes + 1 >= length - q)            /* and NumElements */
+            return false;
+        q += pkg_bytes + 1;
+        const uint8_t *p = table + q, *end = table + length;
+        return aml_integer(&p, end, a) && aml_integer(&p, end, b);
     }
     return false;
 }
@@ -235,18 +287,19 @@ bool acpi_pm_timer(uint16_t *port, bool *wide)
                  (rsdp->revision < 2 || checksum_ok(rsdp, sizeof *rsdp));
     uint64_t fadt_physical = valid ? find_table(rsdp, "FACP") : 0;
     vmm_unmap_physical(rsdp, sizeof *rsdp);
-    struct acpi_header *fadt = map_table(fadt_physical);
+    uint32_t fadt_length;
+    struct acpi_header *fadt = map_table(fadt_physical, &fadt_length);
     if (fadt == NULL)
         return false;
     bool found = false;
-    if (fadt->length >= FADT_MIN_LENGTH) {
+    if (fadt_length >= FADT_MIN_LENGTH) {
         const uint8_t *f = (const uint8_t *)fadt;
         uint32_t block, flags;
         memcpy(&block, f + 76, 4);                  /* PM_TMR_BLK */
         memcpy(&flags, f + FADT_FLAGS, 4);
         /* ACPI 2.0+: the "extended" address, if the old one is empty
          * and the new one is in I/O space. */
-        if (block == 0 && fadt->length >= 220 && f[208] == 1) {
+        if (block == 0 && fadt_length >= 220 && f[208] == 1) {
             uint64_t x;
             memcpy(&x, f + 212, 8);
             block = x <= 0xFFFF ? (uint32_t)x : 0;
@@ -257,7 +310,7 @@ bool acpi_pm_timer(uint16_t *port, bool *wide)
             found = true;
         }
     }
-    unmap_table(fadt);
+    unmap_table(fadt, fadt_length);
     return found;
 }
 
@@ -277,15 +330,12 @@ const void *acpi_table_map(const char *signature, uint32_t *length)
                  (rsdp->revision < 2 || checksum_ok(rsdp, sizeof *rsdp));
     uint64_t physical = valid ? find_table(rsdp, signature) : 0;
     vmm_unmap_physical(rsdp, sizeof *rsdp);
-    struct acpi_header *h = map_table(physical);
-    if (h != NULL)
-        *length = h->length;
-    return h;
+    return map_table(physical, length);
 }
 
-void acpi_table_unmap(const void *table)
+void acpi_table_unmap(const void *table, uint32_t length)
 {
-    unmap_table((struct acpi_header *)table);
+    unmap_table((struct acpi_header *)table, length);
 }
 
 void acpi_init(void)
@@ -322,39 +372,43 @@ void acpi_init(void)
     klog_ok("ACPI %s tables from \"%s\"", revision >= 2 ? "2.0+" : "1.0", oem);
     klog_detail("Tables: %s", tables[0] ? tables : "(none)");
 
-    struct acpi_header *fadt = map_table(fadt_physical);
+    uint32_t fadt_length;
+    struct acpi_header *fadt = map_table(fadt_physical, &fadt_length);
     if (fadt == NULL) {
         klog_warn("ACPI: no FADT; power-off won't work");
         return;
     }
-    if (fadt->length < FADT_MIN_LENGTH) {
+    if (fadt_length < FADT_MIN_LENGTH) {
         klog_warn("ACPI: the FADT is too short (%u bytes); power-off won't work",
-                  fadt->length);
-        unmap_table(fadt);
+                  fadt_length);
+        unmap_table(fadt, fadt_length);
         return;
     }
     const uint8_t *f = (const uint8_t *)fadt;
-    uint32_t dsdt32, pm1a, pm1b, smi, flags;
+    uint32_t dsdt32, pm1a_32, pm1b_32, smi, flags;
     uint64_t dsdt64 = 0;
     memcpy(&dsdt32, f + 40, 4);
     memcpy(&smi, f + 48, 4);
-    memcpy(&pm1a, f + 64, 4);
-    memcpy(&pm1b, f + 68, 4);
-    if (fadt->length >= 148)
+    memcpy(&pm1a_32, f + 64, 4);
+    memcpy(&pm1b_32, f + 68, 4);
+    uint64_t pm1a = pm1a_32, pm1b = pm1b_32;
+    if (fadt_length >= 148)
         memcpy(&dsdt64, f + 140, 8);
     /* ACPI 2.0+ may give the PM1 control blocks only as "extended" (GAS)
-     * addresses; use those if the old fields are empty and they are I/O. */
-    if (pm1a == 0 && fadt->length >= 184 && f[172] == 1)
-        memcpy(&pm1a, f + 176, 4);
-    if (pm1b == 0 && fadt->length >= 196 && f[184] == 1)
-        memcpy(&pm1b, f + 188, 4);
+     * addresses; use those if the old fields are empty and they are I/O.
+     * All 8 bytes of the address: a port is checked to fit 16 bits below,
+     * and high bits must not be cut off to make one that does. */
+    if (pm1a == 0 && fadt_length >= 184 && f[172] == 1)
+        memcpy(&pm1a, f + 176, 8);
+    if (pm1b == 0 && fadt_length >= 196 && f[184] == 1)
+        memcpy(&pm1b, f + 188, 8);
     power.smi_command = smi;
     power.acpi_enable = f[52];
     /* The reset register: ACPI 2.0+ (long enough to hold it), flagged as
      * supported, and in I/O space (address space id 1) - the only kind we
      * drive (it is what every PC chipset and VMware report: port 0xCF9). */
     memcpy(&flags, f + FADT_FLAGS, 4);
-    if (fadt->length >= FADT_RESET_VALUE + 1 && (flags & FADT_FLAG_RESET_REG) &&
+    if (fadt_length >= FADT_RESET_VALUE + 1 && (flags & FADT_FLAG_RESET_REG) &&
         f[FADT_RESET_REG] == 1) {
         uint64_t port;
         memcpy(&port, f + FADT_RESET_REG + 4, 8);
@@ -363,12 +417,13 @@ void acpi_init(void)
             power.reset_value = f[FADT_RESET_VALUE];
         }
     }
-    unmap_table(fadt);
+    unmap_table(fadt, fadt_length);
 
-    struct acpi_header *dsdt = map_table(dsdt64 ? dsdt64 : dsdt32);
+    uint32_t dsdt_length;
+    struct acpi_header *dsdt = map_table(dsdt64 ? dsdt64 : dsdt32, &dsdt_length);
     uint16_t a = 0, b = 0;
-    bool s5 = dsdt != NULL && parse_s5(dsdt, &a, &b);
-    unmap_table(dsdt);
+    bool s5 = dsdt != NULL && parse_s5(dsdt, dsdt_length, &a, &b);
+    unmap_table(dsdt, dsdt_length);
     if (!s5 || pm1a == 0 || pm1a > 0xFFFF || pm1b > 0xFFFF) {
         klog_warn("ACPI: no usable power-off (S5) information");
         return;

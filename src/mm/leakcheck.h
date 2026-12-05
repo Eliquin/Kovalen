@@ -3,7 +3,7 @@
  *
  * A leak test does some work (start programs, open files, run the system
  * call fuzzer) and then checks that the kernel got every page back. That
- * only works if "every page back" is a stable number. Three things used to
+ * only works if "every page back" is a stable number. Four things used to
  * make it wobble even when nothing leaked (debt K11):
  *
  *   1. Clean-up that happens LATER. A finished thread's stack and
@@ -27,6 +27,14 @@
  *      blocks spread over three 2 MiB stretches need three tables, packed
  *      into two need two. So those pages are counted as in use, not as
  *      free or lost: `comparable_pages` = free pages + kernel tables.
+ *   4. The heap's register of large blocks (kheap.c). It is a hash table
+ *      rebuilt when it fills, at a size set by how many large blocks are
+ *      alive at THAT moment: 2 pages for up to 63 blocks, 3 for up to 127,
+ *      and so on. A burst of work that happens to peak just over the
+ *      line leaves it a page bigger, until a later rebuild
+ *      at a quieter moment makes it smaller again. Its pages are counted
+ *      like the kernel tables. The blocks themselves are still counted
+ *      one by one (`heap_allocations`), so a lost large block still shows.
  *
  * What remains is exact: the same work, done again, must give back the
  * same number of comparable pages - not "about the same". A page that a
@@ -43,7 +51,8 @@ struct mem_snapshot {
     uint64_t free_pages;            /* page allocator: free right now        */
     uint64_t kernel_tables;         /* KVA page tables (vmm_kva_table_census) */
     uint64_t empty_kernel_tables;   /* of those, mapping nothing: must be 0   */
-    uint64_t comparable_pages;      /* free_pages + kernel_tables (above)     */
+    uint64_t comparable_pages;      /* free_pages + kernel_tables + the heap
+                                       register's pages (above)              */
     uint64_t heap_allocations;      /* kernel heap: live objects             */
     uint64_t threads;               /* thread descriptors that exist         */
 };

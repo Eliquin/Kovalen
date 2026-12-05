@@ -135,6 +135,15 @@ void boot_info_set_screen_problem(const char *problem);
 /* Is `word` one of the space-separated words on the kernel command line? */
 bool boot_cmdline_has(const char *word);
 
+/* The same for any command line text (boot_cmdline_has uses it; the
+ * tests try it on their own lines). */
+bool boot_cmdline_contains(const char *cmdline, const char *word);
+
+/* Copy a command line into out[size]. If it doesn't fit, the word that
+ * would be cut is dropped whole: half an option could be a different one
+ * ("nvme=rwx" -> "nvme=rw"). Returns the length kept. */
+size_t boot_cmdline_copy(char *out, size_t size, const char *in);
+
 const char *boot_memory_type_name(enum boot_memory_type type);
 const char *boot_firmware_name(enum boot_firmware firmware);
 

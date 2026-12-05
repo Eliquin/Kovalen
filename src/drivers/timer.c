@@ -313,7 +313,7 @@ static bool hpet_start(void)
     bool memory = length >= 56 && table[40] == 0;
     if (memory)
         __builtin_memcpy(&address, table + 44, 8);
-    acpi_table_unmap(table);
+    acpi_table_unmap(table, length);
     if (!memory || address == 0 || (address & 7) != 0)
         return false;
 

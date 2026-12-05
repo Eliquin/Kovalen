@@ -501,6 +501,7 @@ int e1000_probe(const struct pci_device *pci)
     if (pci->irq_line < 16 && irq_register_shared(pci->irq_line, e1000_irq, e) == 0) {
         e->irq = pci->irq_line;
         dev->has_irq = true;
+        pci_intx(pci, true);            /* a handler is there now (K66) */
         wr(e, REG_IMS, INT_WANTED);
     }
     const uint8_t *m = dev->mac;
