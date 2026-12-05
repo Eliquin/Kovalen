@@ -912,6 +912,13 @@ to be edited"* and the machine must be restarted. Limine edits at most
 were already 4.3-4.7 KB, and since verified boot each also carries 128-digit
 hashes. Until that is fixed, these options can't be typed at the menu.
 
+**Safe mode instead.** The menu has an entry *Kovalen (safe mode)* with
+`msi=off intremap=off timer=periodic`: for a machine that hangs or loses
+a device with the normal entry. The recovery options that weaken security
+(`reset-root-password`, `execpolicy=off`, `securityd=off`) are deliberately
+not in the menu, because anyone holding the laptop could choose them; they
+come back with the encryption work (S8).
+
 **The console instead.** The boot menu (3 seconds) has a second entry,
 *Kovalen (console only)*: the same system, but it stays at the text
 console with the shell. Kovalen also falls back to the console by itself

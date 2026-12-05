@@ -53,6 +53,21 @@ purpose: it would write boot entries into the firmware.
 
 ## Building a signed stick
 
+> **How the owner does it (decided December 2026).** Kovalen is built in
+> a cloud session, not on the owner's computer, and the owner keeps one
+> key. The key was made once (fingerprint below); the owner keeps the
+> three files from `keys/` safe (password manager or a USB stick in a
+> drawer, see "Keeping the key"). When a new build session starts, the
+> owner uploads the three files into it, they go into `keys/`, and the
+> ISO comes back signed. The key is enrolled at the blue MokManager
+> screen once, ever. If the files are ever lost: make a new key and
+> enroll it once more - nothing else breaks.
+>
+> Owner key, made 2026-12-05, SHA-1 fingerprint (what MokManager shows):
+> `8D:3D:75:51:24:D0:D4:58:A3:94:6B:EF:F8:FC:C3:7C:A9:38:D0:F1`
+
+For building on your own Linux or WSL computer instead:
+
 On the build computer (Linux or WSL), one time:
 
 ```bash
