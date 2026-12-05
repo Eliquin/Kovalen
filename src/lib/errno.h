@@ -57,6 +57,17 @@ static inline const char *error_name(int err)
     case ENETDOWN: return "network is down";
     case ENETUNREACH: return "network unreachable";
     case EHOSTUNREACH: return "host unreachable";
+    case EADDRINUSE: return "address already in use";
+    case EADDRNOTAVAIL: return "address not available";
+    case ECONNABORTED: return "connection aborted";
+    case ECONNRESET: return "connection reset by peer";
+    case ENOBUFS: return "no buffer space";
+    case EISCONN: return "already connected";
+    case ENOTCONN: return "not connected";
+    case ECONNREFUSED: return "connection refused";
+    case EALREADY: return "already in progress";
+    case EINPROGRESS: return "in progress";
+    case ENOTSOCK: return "not a socket";
     case EPROTO: return "protocol error";
     case ESTALE: return "changed meanwhile";
     case ECANCELED: return "cancelled";

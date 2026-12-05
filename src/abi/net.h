@@ -24,6 +24,12 @@
  *       has that address (ARP got no answer), -ETIMEDOUT no reply in
  *       time, -EINVAL a bad address, -EFAULT a bad `out`, -EINTR killed.
  *
+ *   SYS_NET(NET_DNS, struct net_dns_info *out)                   -> 0
+ *       The name servers (up to NET_DNS_SERVERS_MAX) and the domain the
+ *       DHCP server named, for a resolver (user/lib/dns_client.c). No
+ *       servers when there is no address. (Number 16, leaving room for
+ *       other operations to be added in order.)
+ *
  * Errors common to all: -EINVAL for an unknown operation.
  *
  * IPv4 ADDRESSES are plain numbers in the usual reading order: 10.0.2.15
@@ -40,6 +46,7 @@
 #define NET_STATUS      0u
 #define NET_INFO        1u
 #define NET_PING        2u
+#define NET_DNS         16u
 
 #define NET_ADAPTERS_MAX        4       /* adapters the kernel drives, at most */
 #define NET_NAME_MAX            48      /* "Intel 82540EM (e1000)" + '\0'     */
@@ -128,6 +135,18 @@ struct net_ping_result {
     uint32_t reserved[3];       /* 0                                          */
 };
 _Static_assert(sizeof(struct net_ping_result) == 32, "struct net_ping_result is ABI");
+
+/* NET_DNS: where to ask for names. */
+#define NET_DNS_SERVERS_MAX     3
+#define NET_DOMAIN_MAX          64
+struct net_dns_info {
+    uint32_t count;             /* servers[0..count) are valid                */
+    uint32_t servers[NET_DNS_SERVERS_MAX];  /* in the DHCP server's order     */
+    uint32_t adapter;           /* whose (NET_NONE: none)                     */
+    uint32_t reserved;          /* 0                                          */
+    char     domain[NET_DOMAIN_MAX];        /* "example.org", "" if none      */
+};
+_Static_assert(sizeof(struct net_dns_info) == 88, "struct net_dns_info is ABI");
 
 /* "10.0.2.15" -> 0x0A00020F. False if it isn't four numbers 0-255. */
 static inline bool net_parse_ipv4(const char *text, uint32_t *out)

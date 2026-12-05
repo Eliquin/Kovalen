@@ -42,12 +42,23 @@
 #define ENAMETOOLONG 36 /* a name is too long                               */
 #define ENOSYS   38     /* function not implemented / unsupported           */
 #define ENOTEMPTY 39    /* directory not empty                              */
+#define ENOTSOCK 88     /* not a socket                                     */
 #define EPROTO   71     /* the other side broke the rules of a protocol    */
 #define EMSGSIZE 90     /* message too long                                 */
+#define EADDRINUSE 98   /* that address and port are taken                 */
+#define EADDRNOTAVAIL 99 /* that address isn't one of this machine's        */
 #define ENETDOWN 100    /* the network is down (no cable, no link)          */
 #define ENETUNREACH 101 /* no route to that network (no address yet?)       */
+#define ECONNABORTED 103 /* the connection was given up before it was used  */
+#define ECONNRESET 104  /* the other side aborted the connection            */
+#define ENOBUFS  105    /* no buffer space (socket memory used up)          */
+#define EISCONN  106    /* already connected                                */
+#define ENOTCONN 107    /* not connected                                    */
 #define ETIMEDOUT 110   /* waited too long                                  */
+#define ECONNREFUSED 111 /* nobody listens there                            */
 #define EHOSTUNREACH 113 /* nobody answers to that address                  */
+#define EALREADY 114    /* already in progress                              */
+#define EINPROGRESS 115 /* started; it completes later (non-blocking)       */
 #define ESTALE   116    /* what was asked about changed meanwhile (look again) */
 #define ECANCELED 125   /* stopped because someone asked                    */
 

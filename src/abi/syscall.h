@@ -161,6 +161,9 @@ enum syscall_number {
     /* For a task manager (abi/stats.h): where the memory is, scheduler
      * counters, one program in detail. Anyone may look. */
     SYS_STATS           = 66, /* (uint32_t op, uint64_t a, uint64_t b)    -> see abi/stats.h */
+    /* Sockets (abi/socket.h): TCP and UDP over IPv4, as handles. (67-69
+     * are taken by other work; the numbers are what programs rely on.) */
+    SYS_SOCKET          = 70, /* (uint32_t op = SOCKET_*, a, b, c, d)    -> see abi/socket.h */
     SYS_COUNT
 };
 
@@ -222,17 +225,23 @@ struct port_message_info {
  *   display                HUNG_UP  = taken back (Ctrl+Alt+Backspace)
  *   terminal               READABLE = the shell printed something
  *                          HUNG_UP  = the shell has ended
+ *   socket (abi/socket.h)  READABLE = data, a connection to accept, or
+ *                                     the end of the stream / an error
+ *                          WRITABLE = room to send; a connect finished
+ *                          HUNG_UP  = the connection is over
  *   anything else          never ready (only INVALID if not a handle)
  */
 struct handle_wait {
     int32_t  handle;
-    uint32_t wanted;        /* HANDLE_READABLE, or 0 just to watch for hang-ups */
+    uint32_t wanted;        /* HANDLE_READABLE and/or HANDLE_WRITABLE, or 0
+                             * just to watch for hang-ups */
     uint32_t ready;         /* out */
     uint32_t reserved;      /* must be 0 */
 };
 #define HANDLE_READABLE     (1u << 0)
 #define HANDLE_HUNG_UP      (1u << 1)
 #define HANDLE_INVALID      (1u << 2)   /* not an open handle */
+#define HANDLE_WRITABLE     (1u << 3)   /* sockets: sending won't wait */
 #define HANDLE_WAIT_MAX     128         /* entries per call */
 
 /* SYS_POWER actions. */
