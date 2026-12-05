@@ -886,6 +886,32 @@ cache, files have a cache only while in use, no executable mappings,
 `MEMORY_NONE` memory is still reachable through system calls, no page
 cache figures in the Task Manager.
 
+**Verified boot (S9; the stick also goes into Windows)**
+- [x] UEFI Secure Boot through Debian's Microsoft-signed shim 16.1
+      (downloaded at build time, every file checked against a pinned
+      SHA-256), then Limine signed with the owner's own key (MOK, enrolled
+      once at MokManager's blue screen), with an SBAT section added
+- [x] Limine checks every file by its BLAKE2B hash in `limine.conf`, and
+      the config's own hash is built into Limine (`limine enroll-config`,
+      before signing). The kernel checks every file again against
+      `/boot/limine/hashes.b2` and leaves out any that doesn't match
+- [x] Signing reads `KOVALEN_SIGNING_KEY`/`KOVALEN_SIGNING_CERT` (or
+      `keys/`, git-ignored; `tools/secureboot/make_signing_key.sh`).
+      Without them the same stick is built unsigned, and make says so
+- [x] The kernel logs Secure Boot's state (read only, one UEFI
+      GetVariable call behind a crash guard; `efivars=off` skips it) and
+      whether the boot was verified. The System Monitor's Summary,
+      Diagnostics and report show it (`HWINFO_SYSTEM` version 2; version 1
+      callers get version 1)
+- [x] `make test-secureboot` (also in `make test`, skipped if its tools are
+      missing): OVMF with Secure Boot and Microsoft's keys. A signed stick
+      boots verified; a changed kernel, program or config and an unsigned
+      Limine are refused
+- [x] Owner's guide for Windows and the Legion: `docs/SECURE_BOOT.md`
+- [ ] Checked on the Legion; Limine's editor for entries this big
+      (K132); revocation story, measured boot, signed programs (K130,
+      K133, K134)
+
 **System Monitor (owner's request; `sysmon`, SYS_HWINFO 81)**
 - [x] `SYS_HWINFO`: read-only sensors and inventory. Processor registers
       read only when CPUID (and family/model) says they exist, through a
