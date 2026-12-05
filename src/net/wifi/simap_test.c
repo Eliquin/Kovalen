@@ -1047,7 +1047,7 @@ KTEST(wifi_sim_ap_scan_wpa2_connect_dhcp_ping)
     text[size < WIFI_LOG_SIZE ? size : WIFI_LOG_SIZE] = '\0';
     kfree(data);
     KCHECK(strstr(text, SIM_PASSPHRASE) == NULL);
-    KCHECK(strstr(text, "psk 4c6561726e4f532d54657374 ") != NULL);     /* "Kovalen-Test" */
+    KCHECK(strstr(text, "psk 4b6f76616c656e2d54657374 ") != NULL);     /* "Kovalen-Test" */
     struct file_info info;
     KCHECK_EQ(vfs_stat(SIM_STORE, &info), 0);
     KCHECK_EQ(info.mode & 077, 0);
