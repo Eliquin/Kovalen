@@ -1,7 +1,7 @@
 /*
  * util.c - exit, abort and small helpers for user programs.
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 void exit(int code)
 {

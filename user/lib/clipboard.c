@@ -1,6 +1,6 @@
 /*
  * clipboard.c - the easy clipboard functions (clipboard.h) on top of the
- * four system calls (learnos.h: clipboard_set_raw, clipboard_get_raw,
+ * four system calls (kovalen.h: clipboard_set_raw, clipboard_get_raw,
  * clipboard_info, clipboard_clear_raw).
  *
  * READING SAFELY

@@ -9,7 +9,7 @@
  *   - the session keys come from a PRF built on HMAC-SHA-1,
  *   - the 4-way handshake messages are signed with HMAC-SHA-1 (a "MIC").
  * HMAC does not rely on the property that is broken, so this use is still
- * considered safe. Nothing else in LearnOS should use SHA-1; passwords use
+ * considered safe. Nothing else in Kovalen should use SHA-1; passwords use
  * SHA-256 (lib/sha256.h).
  */
 #ifndef LIB_SHA1_H

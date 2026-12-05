@@ -4,7 +4,7 @@
  *
  * WHERE IT LIVES, AND WHY IN THE KERNEL
  * On Windows the clipboard is part of the window system (win32k), on
- * Linux the X server or Wayland compositor keeps track of it. LearnOS
+ * Linux the X server or Wayland compositor keeps track of it. Kovalen
  * keeps it in the kernel, behind four system calls, because that makes it
  * the most robust choice here:
  *   - it works with and without the desktop (console programs, the shell);

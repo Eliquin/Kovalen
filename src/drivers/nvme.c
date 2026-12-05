@@ -21,11 +21,11 @@
  * bounce buffer and copy out what was asked.
  *
  * POLLING: we watch the completion queue instead of using interrupts (the
- * SSD's interrupts are MSI-X, which LearnOS doesn't set up). A command
+ * SSD's interrupts are MSI-X, which Kovalen doesn't set up). A command
  * takes from tens of microseconds to a few milliseconds.
  *
  * SAFETY: NVMe disks are READ-ONLY unless the boot command line says
- * "nvme=rw". The SSD of a laptop holds its real operating system: LearnOS
+ * "nvme=rw". The SSD of a laptop holds its real operating system: Kovalen
  * should look, not touch.
  */
 #include <stdint.h>

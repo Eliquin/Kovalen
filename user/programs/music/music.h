@@ -13,7 +13,7 @@
  *   dialogs.c  the right-click menu, Properties and the Library folders
  *              dialog
  *
- * ONE THREAD, NEVER BLOCKED. LearnOS programs have no threads, so the
+ * ONE THREAD, NEVER BLOCKED. Kovalen programs have no threads, so the
  * loop interleaves everything in small slices: feed the sound driver and
  * decode a little ahead (player_pump, a few milliseconds), scan a little
  * of the library (library_scan_step, a time budget), draw what changed,

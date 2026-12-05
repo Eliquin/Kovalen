@@ -5,7 +5,7 @@
  * launcher.c, ui.c's draw_flyout and draw_flat_hover): flat dark
  * surfaces, 1-pixel borders that are barely there, rounded corners, a
  * faint white "pill" under the pointer and one accent colour, the
- * LearnOS blue, for what is selected or switched on. No gradients, no
+ * Kovalen blue, for what is selected or switched on. No gradients, no
  * glass. All of it is drawn from shapes - no picture files - so nothing
  * can fail to load and everything is sharp at any size.
  *

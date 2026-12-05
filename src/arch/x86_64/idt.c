@@ -394,7 +394,7 @@ void interrupt_handler(struct interrupt_frame *frame)
         /*
          * A CPU exception in the KERNEL. In a real OS, some of these are
          * normal (a page fault might just mean "load this page from
-         * disk"). In LearnOS every exception in the kernel is a bug, so
+         * disk"). In Kovalen every exception in the kernel is a bug, so
          * we report it and stop.
          */
         handle_exception(frame, n == EXCEPTION_DOUBLE_FAULT ? read_cr2() : cr2);

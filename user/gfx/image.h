@@ -27,7 +27,7 @@
  *
  * gfx_image_info() only reads the headers (no pixels are decoded, nothing
  * is allocated): the size, the format, the bit depth, the frame count.
- * learnos.h's gfx_image_load() does all of this with a file name.
+ * kovalen.h's gfx_image_load() does all of this with a file name.
  *
  * WHAT YOU GET
  * A surface in the gfx format (32-bit premultiplied 0xAARRGGBB), always
@@ -49,7 +49,7 @@
  * MEMORY
  * Unlike the drawing half of gfx, the decoders need working memory (a
  * PNG's unpacked rows, a progressive JPEG's coefficients). They take it
- * through two pairs of functions the program provides - learnos.h's
+ * through two pairs of functions the program provides - kovalen.h's
  * malloc/free and memory_map for pixels (system.c) - so this code itself
  * makes no system calls and would compile anywhere.
  */
@@ -217,7 +217,7 @@ bool gfx_exif_parse(const void *tiff, size_t size, struct gfx_exif *out);
 
 /*
  * The decoders' memory, implemented by the program's library (system.c
- * in LearnOS). Working memory may be uninitialised; pixel memory must be
+ * in Kovalen). Working memory may be uninitialised; pixel memory must be
  * zeroed (a picture starts transparent) and is freed by gfx_image_free.
  */
 void *gfx_mem_alloc(size_t bytes);

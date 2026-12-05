@@ -27,7 +27,7 @@
  * One kernel thread per controller does everything, so nothing here
  * needs a lock. It looks at the event ring every 2 ms and at the ports
  * every 250 ms. No interrupt is used: on modern machines the
- * controller's interrupt goes through MSI or an IOAPIC, which LearnOS
+ * controller's interrupt goes through MSI or an IOAPIC, which Kovalen
  * doesn't set up yet. A keyboard or mouse sends at most one report per
  * 1-10 ms, and while we don't look it simply waits (and a mouse adds up
  * its movement), so nothing is lost.

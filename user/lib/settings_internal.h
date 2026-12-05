@@ -19,7 +19,7 @@
 #  include <stdio.h>
 #  include <errno.h>
 #else
-#  include "learnos.h"
+#  include "kovalen.h"
 #endif
 #include "settings.h"
 

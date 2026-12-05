@@ -12,7 +12,7 @@
  * IOMMU checks every DMA access against page tables of the device's own,
  * so the worst a device can do is spoil its own buffers.
  *
- * HOW LEARNOS USES IT (see iommu.c for the details and the reasons)
+ * HOW KOVALEN USES IT (see iommu.c for the details and the reasons)
  *   - At boot (iommu_init, after the PCI scan, before the drivers) every
  *     IOMMU unit the DMAR table lists is checked and switched on, with
  *     every device it guards in PASSTHROUGH: DMA works as before, so a
@@ -25,8 +25,8 @@
  *   - When the drivers have all started (iommu_lockdown, at the end of the
  *     boot), every device nobody claimed is BLOCKED: it reaches nothing
  *     (except its RMRRs). Display devices are the exception: they keep
- *     passthrough, because the screen LearnOS draws on is scanned out by
- *     them and LearnOS has no graphics driver to give them a domain.
+ *     passthrough, because the screen Kovalen draws on is scanned out by
+ *     them and Kovalen has no graphics driver to give them a domain.
  *   - The unit that guards only the integrated graphics is not switched
  *     on at all, for the same reason.
  *   - Faults (a device touching what it may not) are read by a small

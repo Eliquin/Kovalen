@@ -18,7 +18,7 @@
  * gfx_draw_text_n, as the Terminal used to), drawing after one changed
  * row, and searching the scrollback.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "gfx/font.h"
 #include "terminal.h"
 

@@ -1,7 +1,7 @@
 /*
  * page_datetime.c - Date & Time: the clock, a calendar, the uptime.
  *
- * LearnOS reads the date once, from the computer's real-time clock chip
+ * Kovalen reads the date once, from the computer's real-time clock chip
  * (src/drivers/rtc.c), when it starts, and counts on from there with its
  * timer; SYS_TIME gives that as Unix time. There are no time zones: the
  * time is whatever the clock chip says (in VMware, your computer's local
@@ -184,7 +184,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     } else {
         strlcpy(started, "unknown", sizeof started);
     }
-    const char *labels[] = { "LearnOS has been running for", "Started", "Time zone" };
+    const char *labels[] = { "Kovalen has been running for", "Started", "Time zone" };
     const char *values[] = { up, started, "None: the clock's own time" };
     int rows = 3;
     card = gfx_rect_make(x, y, w, rows * ROW_H);
@@ -196,7 +196,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     }
     y += card.h + 12;
     y = draw_note(s, x, y, w,
-                  "LearnOS reads the date from the computer's clock chip when it starts and "
+                  "Kovalen reads the date from the computer's clock chip when it starts and "
                   "counts on from there. It can't set the clock: to change the date or time, "
                   "change your computer's clock (VMware gives it to the virtual machine) or "
                   "the time in the firmware (BIOS) set-up, then restart.");
@@ -218,7 +218,7 @@ const struct page page_datetime = {
     .name = "Date & Time",
     .key = "datetime",
     .keywords = "Clock|Time=Clock|Calendar|Month=Calendar|Time zone|"
-                "Uptime=LearnOS has been running for|Running for=LearnOS has been running for|"
+                "Uptime=Kovalen has been running for|Running for=Kovalen has been running for|"
                 "Started",
     .icon = ICON_DATETIME,
     .enter = enter,

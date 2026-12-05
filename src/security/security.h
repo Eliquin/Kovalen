@@ -1,5 +1,5 @@
 /*
- * security.h - the kernel's half of LearnOS's security track items S3,
+ * security.h - the kernel's half of Kovalen's security track items S3,
  * S4 and S10 (PLAN.md section 5). Four parts, one file each:
  *
  *   policy.c    EXECUTION CONTROL (S3). Every program start goes through
@@ -11,14 +11,14 @@
  *               between the check and the load.
  *   store.c     THE SECURITY STORE: the folder on the system disk with the
  *               account store, the execution policy and the security log
- *               (LearnOS/System). Only the security service - and the
+ *               (Kovalen/System). Only the security service - and the
  *               kernel itself when the service is down - may change
  *               anything in it; the VFS asks security_store_guard() before
  *               every change, whoever the caller is, root included.
  *   events.c    THE SECURITY LOG: failed logins, waits, exec refusals,
  *               policy and password changes, the service's life. Kept in
  *               a bounded ring in memory (SECURITY_EVENTS, root only) and
- *               appended to LearnOS/System/security.log by the service.
+ *               appended to Kovalen/System/security.log by the service.
  *   service.c   THE PROTECTED SECURITY SERVICE (S4): `securityd`, a
  *               program from the boot image that the session starts and
  *               restarts, that nobody - root included - can end, and the
@@ -90,12 +90,12 @@ void exec_policy_test_open(bool open);
 
 /* ---------------------------------------------------------- store.c -- */
 
-/* The store folder is `folder` ("LearnOS/System") on the file system `fs`
+/* The store folder is `folder` ("Kovalen/System") on the file system `fs`
  * mounted at `mount` ("/disk"). Marks it (see store.c), reads the
  * policy. NULL fs: there is no store (accounts in memory). */
 void security_store_attach(struct filesystem *fs, const char *mount, const char *folder);
 void security_store_detach(void);
-/* "/disk/LearnOS/System" (FILE_PATH_MAX), or false if there is none. */
+/* "/disk/Kovalen/System" (FILE_PATH_MAX), or false if there is none. */
 bool security_store_path(char *out);
 /* For tests: the attached store's parts (to attach it again after). */
 bool security_store_test_get(struct filesystem **fs_out, char *mount, char *folder);
@@ -122,7 +122,7 @@ int  security_store_write_kernel(uint32_t kind, const char *name, const void *da
 /* For load functions: read a whole store file (as the kernel). */
 int  security_store_read(const char *name, size_t max, void **data_out, size_t *size_out);
 
-#define SECURITY_STORE_MARKER ".learnos-security-store"
+#define SECURITY_STORE_MARKER ".kovalen-security-store"
 
 /* --------------------------------------------------------- events.c -- */
 

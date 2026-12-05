@@ -1,5 +1,5 @@
 /*
- * learnos.h - the LearnOS user library: everything a program can use.
+ * kovalen.h - the Kovalen user library: everything a program can use.
  *
  * A user program can't call kernel functions: it runs in ring 3, in its own
  * address space, and the kernel's code isn't even mapped for it. All it can
@@ -21,8 +21,8 @@
  * fail returns a NEGATIVE error code: -ENOMEM, -EFAULT, ... There is no
  * global errno. error_name(-result) turns one into text.
  */
-#ifndef LEARNOS_H
-#define LEARNOS_H
+#ifndef KOVALEN_H
+#define KOVALEN_H
 
 #include <stdint.h>
 #include <stddef.h>

@@ -22,7 +22,7 @@
  * (brushes first, then shapes, tools, image).
  *
  * The icons are drawn here with the gfx library's smooth lines and
- * shapes - LearnOS's own simple pictograms, no image files.
+ * shapes - Kovalen's own simple pictograms, no image files.
  */
 #include "paint.h"
 

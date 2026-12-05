@@ -15,7 +15,7 @@
  *   +----------------------------------------+
  *
  * BRIGHTNESS
- * LearnOS has no backlight driver, so the brightness is done in software:
+ * Kovalen has no backlight driver, so the brightness is done in software:
  * the compositor lays black of some transparency over the whole picture
  * (desktop.dim, compose.c). 20 % is the least, so the screen never goes
  * black. It is kept in the settings (display.brightness in desktop.conf),
@@ -231,7 +231,7 @@ static const char *user_name(void)
 {
     static struct account_entry me;
     if (me.name[0] == '\0' && identity(&me) < 0)
-        strlcpy(me.name, "LearnOS", sizeof me.name);
+        strlcpy(me.name, "Kovalen", sizeof me.name);
     return me.name;
 }
 

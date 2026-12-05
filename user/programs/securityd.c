@@ -4,7 +4,7 @@
  * The session starts it from the boot image at boot, as root, and the
  * kernel marks it PROTECTED: no program - root's included - can end it,
  * and it is the only program the kernel lets change the security store
- * (LearnOS/System on the system disk: the accounts, the execution policy,
+ * (Kovalen/System on the system disk: the accounts, the execution policy,
  * the security log). If it crashes, the session's keeper starts it again;
  * if it keeps crashing, the kernel does its work itself and says so.
  *
@@ -32,7 +32,7 @@
  * tests (security_test.c, through security_service_test_keep) pass
  * these; a copy started by hand in a test mode harms nobody but itself.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "security.h"
 
 static struct security_request request;

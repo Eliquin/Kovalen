@@ -10,7 +10,7 @@
  *       program can ask often and redraw only when it moved.
  *
  *   SYS_NET(NET_INFO, struct net_adapter_info *out, size_t max)  -> adapters
- *       One entry per network adapter LearnOS drives (up to `max` are
+ *       One entry per network adapter Kovalen drives (up to `max` are
  *       written; max 0 just counts). Returns how many adapters there are,
  *       so 0 means "no adapter". Adapters without a driver (Wi-Fi, ...)
  *       are not listed; NET_STATUS counts them.
@@ -139,7 +139,7 @@
 /*
  * NET_STATUS. `state` is the one thing to look at for an icon:
  *
- *   NET_STATE_NO_ADAPTER   no network adapter LearnOS can use (there may
+ *   NET_STATE_NO_ADAPTER   no network adapter Kovalen can use (there may
  *                          be unsupported ones: `unsupported`, and the
  *                          NET_STATUS_WIFI_PRESENT flag for Wi-Fi)
  *   NET_STATE_UNPLUGGED    adapters, but no cable / no link on any of them
@@ -234,7 +234,7 @@ _Static_assert(sizeof(struct net_dns_info) == 88, "struct net_dns_info is ABI");
 #define NET_WIFI_PASSPHRASE_MAX 64      /* 8..63 characters, or 64 hex digits  */
 
 /* NET_WIFI_STATUS `state`: what the Wi-Fi adapter is doing. */
-#define NET_WIFI_NO_DEVICE      0u      /* no Wi-Fi adapter LearnOS drives     */
+#define NET_WIFI_NO_DEVICE      0u      /* no Wi-Fi adapter Kovalen drives     */
 #define NET_WIFI_UNAVAILABLE    1u      /* there is one, but it can't be used: */
                                         /* `message` says why (firmware ...)   */
 #define NET_WIFI_STARTING       2u      /* loading its firmware                */
@@ -293,7 +293,7 @@ struct net_wifi_status {
 };
 _Static_assert(sizeof(struct net_wifi_status) == 256, "struct net_wifi_status is ABI");
 
-#define NET_WIFI_BSS_SUPPORTED  (1u << 0)   /* LearnOS can connect to it       */
+#define NET_WIFI_BSS_SUPPORTED  (1u << 0)   /* Kovalen can connect to it       */
 #define NET_WIFI_BSS_SAVED      (1u << 1)   /* a saved network                 */
 #define NET_WIFI_BSS_CURRENT    (1u << 2)   /* the one we are connected to     */
 

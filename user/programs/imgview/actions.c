@@ -19,7 +19,7 @@
  *                        read-only drive and missing permission.
  *   Save rotation        a BMP is rewritten turned (safely: a temporary
  *                        file, then renamed); any other format is saved
- *                        as a new BMP next to it - LearnOS writes BMP only.
+ *                        as a new BMP next to it - Kovalen writes BMP only.
  *   Open with Paint, Open file location, Properties: other programs,
  *                        started as our children (collected when done).
  */

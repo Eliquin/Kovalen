@@ -14,7 +14,7 @@
  * Exit code: the number of failed checks (0: all passed). The kernel runs
  * it (src/proc/terminal_test.c).
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "settings.h"
 #include "terminal.h"
 
@@ -197,7 +197,7 @@ static void test_grid_extras(struct grid *g)
     check_text("... and doesn't show", "ab", screen(g));
     feed(g, "\x1b]2;other\x1b\\c");
     check_text("ESC ] 2, ended by ESC \\", "other", g->title);
-    feed(g, "\x1b]7;file://learnos/disk/my%20docs\x07");
+    feed(g, "\x1b]7;file://kovalen/disk/my%20docs\x07");
     check_text("ESC ] 7 gives the folder", "/disk/my docs", g->cwd);
     feed(g, "\x1b]7;/plain/path\x07");
     check_text("... also a plain path", "/plain/path", g->cwd);

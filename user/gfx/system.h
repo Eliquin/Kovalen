@@ -1,11 +1,11 @@
 /*
- * system.h - the gfx library meets LearnOS: memory for surfaces, images
+ * system.h - the gfx library meets Kovalen: memory for surfaces, images
  * from files, and showing a surface on the screen.
  *
  * The rest of gfx is plain computation (it would run on any computer);
  * everything that needs a system call is here, so programs include:
  *
- *     #include <learnos.h>
+ *     #include <kovalen.h>
  *     #include "gfx/gfx.h"
  *     #include "gfx/system.h"
  *

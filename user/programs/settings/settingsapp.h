@@ -1,13 +1,13 @@
 /*
  * settingsapp.h - the Settings app: what its parts share.
  *
- * Settings is LearnOS's "System Preferences": one window with a sidebar
+ * Settings is Kovalen's "System Preferences": one window with a sidebar
  * of categories on the left (a search field at the top) and the chosen
  * category's page on the right. It looks like the desktop's Pantheon
  * layout - flat, dark, rounded - and every control on it really does
  * something: it either writes a setting another program reads (the
  * desktop re-reads "desktop" every 2 seconds), or asks the kernel, or
- * runs a shell command for you (see shell.c). What LearnOS can't change
+ * runs a shell command for you (see shell.c). What Kovalen can't change
  * from a program is shown read-only, with the way to do it.
  *
  * (The file is not called settings.h: that name is the settings
@@ -59,7 +59,7 @@
 #ifndef SETTINGSAPP_H
 #define SETTINGSAPP_H
 
-#include "learnos.h"
+#include "kovalen.h"
 #include "settings.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
@@ -69,7 +69,7 @@
 #include "look/look.h"
 
 #define APP_TITLE        "Settings"
-#define OS_NAME          "LearnOS"
+#define OS_NAME          "Kovalen"
 
 /* ------------------------------------------------------------- model.c -- */
 
@@ -205,7 +205,7 @@ size_t transcript_clean(char *text, size_t length, size_t *pending);
 /* What the shell is waiting for, judged by how its output ENDS. */
 enum prompt {
     PROMPT_NONE,            /* still working (or printing)                */
-    PROMPT_SHELL,           /* "name@learnos> " - ready for a command     */
+    PROMPT_SHELL,           /* "name@kovalen> " - ready for a command     */
     PROMPT_CURRENT,         /* "Current password: " (passwd)              */
     PROMPT_ADMIN,           /* "root's password: " (sudo)                 */
     PROMPT_NEW,             /* "New password: "                           */
@@ -223,7 +223,7 @@ void transcript_answer(const char *text, size_t length, char *out, size_t size);
  * line starts so. */
 bool transcript_field(const char *text, size_t length, const char *label, char *out,
                       size_t size);
-/* The kernel's version from `info`'s first line ("LearnOS 0.1-dev (stage
+/* The kernel's version from `info`'s first line ("Kovalen 0.1-dev (stage
  * 8) - a small ...": "0.1-dev (stage 8)"). False if there is none. */
 bool info_version(const char *text, size_t length, char *out, size_t size);
 

@@ -1,5 +1,5 @@
 /*
- * files.h - Files, the LearnOS file explorer: what its parts share.
+ * files.h - Files, the Kovalen file explorer: what its parts share.
  *
  *   files              open the root folder ("/")
  *   files PATH         open PATH (a folder; for a file, its folder)
@@ -78,7 +78,7 @@
  * the kernel's test suite (src/proc/files_test.c).
  *
  * ONE THREAD, NO SURPRISES
- * LearnOS programs have one thread, so a long copy runs inside the event
+ * Kovalen programs have one thread, so a long copy runs inside the event
  * loop. While it runs, it calls a progress function now and then, which
  * repaints the status bar and looks at the input: Esc cancels (at the
  * next file or the next 64 KiB), closing the window cancels too.
@@ -86,7 +86,7 @@
 #ifndef FILES_H
 #define FILES_H
 
-#include "learnos.h"
+#include "kovalen.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "gfx/system.h"

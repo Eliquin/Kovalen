@@ -14,7 +14,7 @@
  *
  * Exit code 0; 1 for a file we can't play; 2 if there is no sound device.
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 #define CHUNK_FRAMES 4096               /* source frames read at a time */
 

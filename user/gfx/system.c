@@ -1,7 +1,7 @@
 /*
  * system.c - surfaces in memory, image files, the display. See system.h.
  */
-#include <learnos.h>
+#include <kovalen.h>
 #include "gfx/system.h"
 #include "gfx/bmp.h"
 #include "gfx/image.h"

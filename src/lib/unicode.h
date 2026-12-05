@@ -1,6 +1,6 @@
 /*
  * unicode.h - UTF-16 <-> UTF-8, for filesystems that store names in
- * UTF-16 (FAT long names, NTFS, exFAT). LearnOS itself uses UTF-8.
+ * UTF-16 (FAT long names, NTFS, exFAT). Kovalen itself uses UTF-8.
  */
 #ifndef LIB_UNICODE_H
 #define LIB_UNICODE_H

@@ -208,7 +208,7 @@ bool iwl_fw_name_prefix(uint32_t hw_rev, uint32_t rf_id, char *out, size_t size)
         mac_step = 'a';                 /* every QuZ uses the A0 firmware */
         break;
     default:
-        ksnprintf(out, size, "MAC type 0x%x (hardware revision 0x%08x) is not one LearnOS knows",
+        ksnprintf(out, size, "MAC type 0x%x (hardware revision 0x%08x) is not one Kovalen knows",
                   MAC_TYPE(hw_rev), hw_rev);
         return false;
     }
@@ -223,7 +223,7 @@ bool iwl_fw_name_prefix(uint32_t hw_rev, uint32_t rf_id, char *out, size_t size)
         rf = "jf";
         break;
     default:
-        ksnprintf(out, size, "radio type 0x%x (RF id 0x%08x) is not one LearnOS knows",
+        ksnprintf(out, size, "radio type 0x%x (RF id 0x%08x) is not one Kovalen knows",
                   RF_TYPE(rf_id), rf_id);
         return false;
     }

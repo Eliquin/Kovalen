@@ -1,6 +1,6 @@
 # Testing Wi-Fi on the Legion 5 (Intel AX201)
 
-LearnOS's Wi-Fi driver was written for the Lenovo Legion 5 15IMH6's
+Kovalen's Wi-Fi driver was written for the Lenovo Legion 5 15IMH6's
 Intel Wi-Fi 6 AX201, without the card: QEMU can't emulate it. Each
 layer that could be tested in QEMU was tested there: the firmware file
 parser on the real files, the DMA ring layouts, the start-up time limits,
@@ -20,23 +20,23 @@ it allocated for it.
 ## 1. Build the ISO with the firmware
 
 The card needs its firmware, a 1.4 MB program from Intel. It is not in
-git. On the Linux machine that builds LearnOS:
+git. On the Linux machine that builds Kovalen:
 
 ```sh
 tools/fetch_firmware.sh     # downloads 3 firmware files + Intel's licence into firmware/
-make                        # learnos.iso, now with /boot/firmware/*.ucode
+make                        # kovalen.iso, now with /boot/firmware/*.ucode
 ```
 
 The script checks each file's SHA-256 and refuses a file that doesn't
 match. Without `firmware/` the ISO still builds, and the flyout then
 says *"Firmware missing: iwlwifi-QuZ-a0-hr-b0-77.ucode"*.
 
-Write `learnos.iso` to the USB stick the way you did before.
+Write `kovalen.iso` to the USB stick the way you did before.
 
 ## 2. Boot with a writable USB stick (to save the log)
 
-To save the log to the stick, LearnOS has to be allowed to write to USB
-disks. In Limine's boot menu, select **/LearnOS** and press **E**. Add
+To save the log to the stick, Kovalen has to be allowed to write to USB
+disks. In Limine's boot menu, select **/Kovalen** and press **E**. Add
 this line under the entry, then press **F10** to boot:
 
 ```
@@ -45,7 +45,7 @@ this line under the entry, then press **F10** to boot:
 
 You can also add the line to `limine.conf` before running `make`.
 **Never add `nvme=rw`.** The NVMe disk holds Windows. Wi-Fi doesn't need
-it, and without that option LearnOS can't write to that disk at all.
+it, and without that option Kovalen can't write to that disk at all.
 
 A second USB stick formatted FAT32 (by Windows is fine) is the simplest
 place for the log. It shows up as `/disk1` or `/disk2`; `mount` lists
@@ -92,7 +92,7 @@ If it stops early, the last lines say why. Some likely failures:
 - **`firmware error during command ...`**, **`... while waiting for ...`**
   or **`... while running`**: the firmware stopped. The error-log lines
   that follow (`LMAC error log ...`, `UMAC error log ...`) say where.
-  LearnOS then restarts it by itself: `restarting the firmware (restart 1
+  Kovalen then restarts it by itself: `restarting the firmware (restart 1
   of 3 allowed within 5 minutes ...)`, the usual start-up lines (ALIVE,
   NVM, regulatory domain), `firmware restarted in N ms`, and the station
   reconnects (`Lost the connection to ...`, `trying ... again`,
@@ -134,11 +134,11 @@ bars.
 
 Then try:
 
-- `ping 1.1.1.1` and `fetch http://example.org/` (no https: LearnOS has
+- `ping 1.1.1.1` and `fetch http://example.org/` (no https: Kovalen has
   no TLS);
 - `wifi disconnect`, then `wifi connect "Network name"` again (no
   password needed now: the network was saved);
-- restart LearnOS: it reconnects to the saved network by itself;
+- restart Kovalen: it reconnects to the saved network by itself;
 - `wifi forget "Network name"`;
 - in the flyout, a wrong password: it should say the password was wrong;
 - walking away from the router: *"the network is out of reach"*, then it

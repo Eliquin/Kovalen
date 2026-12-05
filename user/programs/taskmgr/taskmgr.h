@@ -52,7 +52,7 @@
 #ifndef TASKMGR_H
 #define TASKMGR_H
 
-#include "learnos.h"
+#include "kovalen.h"
 #include "clipboard.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"

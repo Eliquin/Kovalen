@@ -195,12 +195,12 @@ struct fat_node {
 struct fat_volume {
     struct block_device *dev;
     bool     read_only;
-    /* FAT stores no owners. A SYSTEM volume - one with LearnOS/Home - gets
+    /* FAT stores no owners. A SYSTEM volume - one with Kovalen/Home - gets
      * them from WHERE things are (owner_below); any other belongs to
      * whoever is logged in. The two folders are known by their first
-     * cluster, not their spelling (detect_layout): "LEARNOS/HOME" or an
+     * cluster, not their spelling (detect_layout): "KOVALEN/HOME" or an
      * 8.3 alias leads to the same place and the same rules. 0: none. */
-    uint32_t learnos_cluster, home_cluster;
+    uint32_t kovalen_cluster, home_cluster;
 
     /* Where the last single-slot access (slot_read/slot_write) found its
      * directory's cluster: creating, renaming or deleting an entry touches
@@ -1000,12 +1000,12 @@ static int dir_lookup(struct fat_volume *v, uint32_t dir, const char *name, size
 /* ---------------------------------------------------------- ownership -- */
 
 /*
- * OWNERS ON A SYSTEM VOLUME (one with LearnOS/Home; session/homes.h)
+ * OWNERS ON A SYSTEM VOLUME (one with Kovalen/Home; session/homes.h)
  *
  *   the volume's root            root  rwx--x--x   (0711: pass through)
- *   LearnOS                      root  rwx--x--x
- *   LearnOS/Home                 root  rwxr-xr-x   (lists only your own)
- *   LearnOS/Home/NAME and all    NAME  rwx------   (root if no account
+ *   Kovalen                      root  rwx--x--x
+ *   Kovalen/Home                 root  rwxr-xr-x   (lists only your own)
+ *   Kovalen/Home/NAME and all    NAME  rwx------   (root if no account
  *     that is inside it                             has that name)
  *   everything else              root  rwx------
  *
@@ -1016,7 +1016,7 @@ static int dir_lookup(struct fat_volume *v, uint32_t dir, const char *name, size
  * looking one up by name - any spelling, any alias - finds nothing
  * (-ENOENT), exactly as if it weren't there.
  *
- * Any other volume (a USB stick, a disk before LearnOS set it up)
+ * Any other volume (a USB stick, a disk before Kovalen set it up)
  * belongs to whoever is logged in, rwxr-xr-x: it is theirs to use.
  */
 #define FAT_MODE        0755u
@@ -1041,9 +1041,9 @@ static struct fat_owner owner_below(const struct fat_volume *v, const struct fat
     if (!is_system(v))
         return volume_owner(v);
     uint32_t cluster = (e->de.attr & ATTR_DIRECTORY) ? entry_cluster(&e->de) : 0;
-    if (dir == v->root_cluster && cluster != 0 && cluster == v->learnos_cluster)
+    if (dir == v->root_cluster && cluster != 0 && cluster == v->kovalen_cluster)
         return (struct fat_owner){ UID_ROOT, 0711 };
-    if (dir == v->learnos_cluster && cluster != 0 && cluster == v->home_cluster)
+    if (dir == v->kovalen_cluster && cluster != 0 && cluster == v->home_cluster)
         return (struct fat_owner){ UID_ROOT, 0755 };
     if (dir == v->home_cluster)
         return (struct fat_owner){ account_home_owner(name, strlen(name)), 0700 };
@@ -1061,30 +1061,30 @@ static bool hidden_from_caller(const struct fat_volume *v, uint32_t dir,
     return !cred_is_root(&me) && me.uid != owner->uid;
 }
 
-/* Find LearnOS and LearnOS/Home (after mounting, and whenever a folder
- * changes in the root or in LearnOS). */
+/* Find Kovalen and Kovalen/Home (after mounting, and whenever a folder
+ * changes in the root or in Kovalen). */
 static void detect_layout(struct fat_volume *v)
 {
-    v->learnos_cluster = 0;
+    v->kovalen_cluster = 0;
     v->home_cluster = 0;
     struct fat_entry e;
-    if (dir_lookup(v, v->root_cluster, "LearnOS", 7, &e) < 0 ||
+    if (dir_lookup(v, v->root_cluster, "Kovalen", 7, &e) < 0 ||
         !(e.de.attr & ATTR_DIRECTORY) || !valid_cluster(v, entry_cluster(&e.de)))
         return;
-    uint32_t learnos = entry_cluster(&e.de);
+    uint32_t kovalen = entry_cluster(&e.de);
     /* Kept even without a Home in it yet: making Home there (a change in
      * this folder) must find it at once, not at the next mount. */
-    v->learnos_cluster = learnos;
-    if (dir_lookup(v, learnos, "Home", 4, &e) < 0 || !(e.de.attr & ATTR_DIRECTORY) ||
-        !valid_cluster(v, entry_cluster(&e.de)) || entry_cluster(&e.de) == learnos)
+    v->kovalen_cluster = kovalen;
+    if (dir_lookup(v, kovalen, "Home", 4, &e) < 0 || !(e.de.attr & ATTR_DIRECTORY) ||
+        !valid_cluster(v, entry_cluster(&e.de)) || entry_cluster(&e.de) == kovalen)
         return;
     v->home_cluster = entry_cluster(&e.de);
 }
 
-/* A change in directory `dir` may have made or moved LearnOS or Home. */
+/* A change in directory `dir` may have made or moved Kovalen or Home. */
 static void layout_changed(struct fat_volume *v, uint32_t dir)
 {
-    if (dir == v->root_cluster || (dir != 0 && dir == v->learnos_cluster))
+    if (dir == v->root_cluster || (dir != 0 && dir == v->kovalen_cluster))
         detect_layout(v);
 }
 
@@ -2590,7 +2590,7 @@ int fat_format_ex(struct block_device *dev, const char *label, uint64_t grow_lim
     time_now(&now);
     struct fat_bpb *b = (struct fat_bpb *)sector;
     b->jump[0] = 0xEB; b->jump[1] = 0x58; b->jump[2] = 0x90;
-    memcpy(b->oem, "LEARNOS ", 8);
+    memcpy(b->oem, "KOVALEN ", 8);
     b->bytes_per_sector = SECTOR;
     b->sectors_per_cluster = (uint8_t)spc;
     b->reserved_sectors = FORMAT_RESERVED;
@@ -3031,7 +3031,7 @@ int fat_resize(struct block_device *dev, uint64_t sectors, char *why, size_t siz
     int err = open_raw(dev, boot, &v);
     if (err < 0) {
         kfree(boot);
-        say_why(why, size, "No FAT32 volume LearnOS can use was found there.");
+        say_why(why, size, "No FAT32 volume Kovalen can use was found there.");
         return err;
     }
     v->read_only = false;

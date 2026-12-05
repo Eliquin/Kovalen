@@ -9,7 +9,7 @@
  * interrupt handler) WAKES the queue, and the sleeping thread becomes
  * runnable again.
  *
- * Every other way of waiting in LearnOS - mutexes, semaphores, sleeping
+ * Every other way of waiting in Kovalen - mutexes, semaphores, sleeping
  * for some milliseconds, waiting for a thread to exit, waiting for a key -
  * is built on this one mechanism.
  *

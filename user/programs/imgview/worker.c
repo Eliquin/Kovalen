@@ -2,7 +2,7 @@
  * worker.c - `imgview --worker NAME`: the helper process that decodes.
  *
  * WHY A SEPARATE PROCESS
- * A LearnOS program has one thread. Decoding a 12-megapixel JPEG takes a
+ * A Kovalen program has one thread. Decoding a 12-megapixel JPEG takes a
  * good part of a second on real hardware and several seconds in an
  * emulator; if the window decoded it, it would not redraw, answer keys
  * or move for that long. So the window starts helpers (two: one for the

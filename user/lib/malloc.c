@@ -51,9 +51,9 @@
  *   the few candidates found there - O(1) however big the heap gets.
  *
  * THREADS
- *   A LearnOS process has exactly one thread, so no locking is needed.
+ *   A Kovalen process has exactly one thread, so no locking is needed.
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 #define ARENA_SIZE       (1024 * 1024)
 #define LARGE_THRESHOLD  (256 * 1024)

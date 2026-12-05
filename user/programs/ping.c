@@ -9,7 +9,7 @@
  * none, 2 for a wrong command line. A name is looked up with DNS first
  * (dns.h); the pinging is the kernel's (SYS_NET's NET_PING, src/net/).
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "dns.h"
 
 #define TIMEOUT_MS 2000

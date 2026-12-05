@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-make_font.py - turn a TrueType/OpenType font into C source for LearnOS.
+make_font.py - turn a TrueType/OpenType font into C source for Kovalen.
 
-LearnOS has no font rasteriser of its own (that would be thousands of lines
+Kovalen has no font rasteriser of its own (that would be thousands of lines
 of curve maths). Instead, each font is drawn ONCE, here on the build
 machine, at the sizes the desktop uses, and the result - an anti-aliased
 picture of every character - is stored in C arrays that are compiled into
 the user library (user/gfx/fonts/). The generated files are committed, so
-building LearnOS does NOT need this script, Python or the fonts; you only
+building Kovalen does NOT need this script, Python or the fonts; you only
 run it to add a size or a font:
 
     python3 tools/make_font.py FONT_FILE NAME SIZE OUT.c [--mono]

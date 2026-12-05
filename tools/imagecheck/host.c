@@ -2,7 +2,7 @@
  * host.c - the gfx picture decoders, built for the computer you develop
  * on (Linux), to check them against Pillow and to fuzz them with the
  * compiler's sanitizers. See tools/imagecheck/check.py, which builds and
- * runs this; it is not part of LearnOS.
+ * runs this; it is not part of Kovalen.
  *
  *   host decode FILE OUT [SHIFT [KEEP]]   decode; OUT gets "w h partial\n"
  *                                         and the pixels as straight RGBA

@@ -6,7 +6,7 @@
  * the clicks are the window's (main.c, view.c) - this part is plain data,
  * so the selftest can check it without a window or a shell.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "terminal.h"
 
 bool tabs_add(struct tab_list *l, struct tab *t)

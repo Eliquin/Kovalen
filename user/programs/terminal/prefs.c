@@ -12,7 +12,7 @@
  * number out of range, gives the default - a damaged file never stops
  * the Terminal (the settings library reports the line in `config`).
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "settings.h"
 #include "terminal.h"
 

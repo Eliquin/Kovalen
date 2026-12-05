@@ -66,7 +66,7 @@ static bool is_audio_extension(const char *ext)
     return false;
 }
 
-/* The pictures LearnOS reads (gfx/image.h), by extension: "PNG image" for
+/* The pictures Kovalen reads (gfx/image.h), by extension: "PNG image" for
  * "png", NULL for anything else. */
 static const char *image_type_name(const char *ext)
 {

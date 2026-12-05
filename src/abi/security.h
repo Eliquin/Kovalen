@@ -99,11 +99,11 @@ struct security_status {
     uint32_t service_restarts;      /* since boot                       */
     uint32_t exec_refused;          /* programs refused since boot      */
     uint64_t last_event;            /* seq of the newest event          */
-    char     store[FILE_PATH_MAX];  /* "/disk/LearnOS/System", or ""    */
+    char     store[FILE_PATH_MAX];  /* "/disk/Kovalen/System", or ""    */
 };
 _Static_assert(sizeof(struct security_status) == 288, "struct security_status is ABI");
 
-/* The security log (SECURITY_EVENTS; /disk/LearnOS/System/security.log). */
+/* The security log (SECURITY_EVENTS; /disk/Kovalen/System/security.log). */
 enum security_event_kind {
     SECURITY_EVENT_LOGIN_OK = 1,        /* someone logged in               */
     SECURITY_EVENT_LOGIN_FAILED,        /* a wrong password                */

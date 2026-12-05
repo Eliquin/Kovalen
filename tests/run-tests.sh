@@ -15,7 +15,7 @@
 #                           one; afterwards the host's fsck.fat checks the
 #                           volume is still consistent - i.e. what we write
 #                           is what Windows and Linux expect.
-#   build/test-scratch.img  48 MiB, marked "LEARNOS-SCRATCH-DISK" in sector
+#   build/test-scratch.img  48 MiB, marked "KOVALEN-SCRATCH-DISK" in sector
 #                           0: the AHCI tests may overwrite it.
 # Two more blank SATA disks are given partition tables by the kernel's disk
 # manager and checked by the host afterwards (see "the disk manager" below).
@@ -34,7 +34,7 @@
 # tools to talk to (src/net/e2e_test.c): HTTP, DNS, and two forwarded
 # ports into the guest.
 #
-# Usage: tests/run-tests.sh path/to/learnos-test.iso
+# Usage: tests/run-tests.sh path/to/kovalen-test.iso
 # =============================================================================
 set -u
 
@@ -130,7 +130,7 @@ else
 fi
 rm -f "${SCRATCH_DISK}"
 truncate -s 48M "${SCRATCH_DISK}"
-printf 'LEARNOS-SCRATCH-DISK' | dd of="${SCRATCH_DISK}" conv=notrunc status=none
+printf 'KOVALEN-SCRATCH-DISK' | dd of="${SCRATCH_DISK}" conv=notrunc status=none
 DISK_ARGS+=(-drive "file=${SCRATCH_DISK},if=none,id=scratch,format=raw"
             -device ide-hd,drive=scratch,bus=ahci.1,serial=SCRATCH)
 
@@ -142,8 +142,8 @@ DISKMAN_MBR="build/test-diskman-mbr.img"
 rm -f "${DISKMAN_GPT}" "${DISKMAN_MBR}"
 truncate -s 300M "${DISKMAN_GPT}"
 truncate -s 512M "${DISKMAN_MBR}"
-printf 'LEARNOS-DISKMAN-GPT' | dd of="${DISKMAN_GPT}" conv=notrunc status=none
-printf 'LEARNOS-DISKMAN-MBR' | dd of="${DISKMAN_MBR}" conv=notrunc status=none
+printf 'KOVALEN-DISKMAN-GPT' | dd of="${DISKMAN_GPT}" conv=notrunc status=none
+printf 'KOVALEN-DISKMAN-MBR' | dd of="${DISKMAN_MBR}" conv=notrunc status=none
 DISK_ARGS+=(-drive "file=${DISKMAN_GPT},if=none,id=dmgpt,format=raw"
             -device ide-hd,drive=dmgpt,bus=ahci.2,serial=DISKMANGPT
             -drive "file=${DISKMAN_MBR},if=none,id=dmmbr,format=raw"
@@ -256,8 +256,8 @@ if [ "${STATUS}" = 33 ] && [ "${HAVE_HOST_DISK}" = 1 ]; then
         echo "==> THE HOST'S fsck.fat FOUND ERRORS on the disk the kernel wrote to" >&2
         exit 1
     fi
-    if ! MTOOLS_SKIP_CHECK=1 mtype -i "${HOST_DISK}.part" "::/From LearnOS/Test Result.txt" \
-            2>/dev/null | grep -q "written by the LearnOS kernel tests"; then
+    if ! MTOOLS_SKIP_CHECK=1 mtype -i "${HOST_DISK}.part" "::/From Kovalen/Test Result.txt" \
+            2>/dev/null | grep -q "written by the Kovalen kernel tests"; then
         echo "==> the file the kernel wrote is missing or wrong on the host side" >&2
         exit 1
     fi
@@ -272,7 +272,7 @@ if [ "${STATUS}" = 33 ] && [ "${HAVE_USB_FAT}" = 1 ]; then
         echo "==> THE HOST'S fsck.fat FOUND ERRORS on the USB stick the kernel wrote to" >&2
         exit 1
     fi
-    if ! MTOOLS_SKIP_CHECK=1 mtype -i "${USB_FAT}" "::/From LearnOS/usb.bin" 2>/dev/null |
+    if ! MTOOLS_SKIP_CHECK=1 mtype -i "${USB_FAT}" "::/From Kovalen/usb.bin" 2>/dev/null |
             cmp -s - <(python3 -c "
 import sys
 sys.stdout.buffer.write(bytes((i * 7 + i // 251) & 255 for i in range(300000)))"); then
@@ -317,7 +317,7 @@ if [ "${STATUS}" = 33 ]; then
            ! grep -q "0FC63DAF-8483-4772-8E79-3D69D8477DE4" build/test-sgdisk.log ||
            ! grep -q "First sector: 2048 " build/test-sgdisk.log ||
            ! grep -q "Partition size: 409600 sectors" build/test-sgdisk.log ||
-           ! grep -q "Partition name: 'LearnOS data'" build/test-sgdisk.log; then
+           ! grep -q "Partition name: 'Kovalen data'" build/test-sgdisk.log; then
             cat build/test-sgdisk.log
             echo "==> the GPT entries the disk manager wrote are not what sgdisk expects" >&2
             exit 1
@@ -335,8 +335,8 @@ if [ "${STATUS}" = 33 ]; then
         fi
         echo "==> host check: sfdisk reads the disk manager's MBR as written"
     fi
-    diskman_volume_ok "${DISKMAN_GPT}" 2048 409600 LEARNOSGPT "Disks manager (GPT)" || exit 1
-    diskman_volume_ok "${DISKMAN_MBR}" 2048 819200 LEARNOSMBR "Disks manager (MBR)" || exit 1
+    diskman_volume_ok "${DISKMAN_GPT}" 2048 409600 KOVALENGPT "Disks manager (GPT)" || exit 1
+    diskman_volume_ok "${DISKMAN_MBR}" 2048 819200 KOVALENMBR "Disks manager (MBR)" || exit 1
     echo "==> host check: fsck.fat finds both volumes clean (one grown); the files read back"
 fi
 

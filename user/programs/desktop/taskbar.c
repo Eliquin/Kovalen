@@ -255,7 +255,7 @@ static void render_orb(struct gfx_surface *out, bool hot)
             out->pixels[y * out->stride + x] = a << 24 | r << 16 | g << 8 | b;
         }
     }
-    /* The LearnOS mark: a hexagon with an "L". */
+    /* The Kovalen mark: a hexagon with a "K". */
     float hx[7], hy[7];
     for (int i = 0; i <= 6; i++) {
         float angle = (float)i * 1.0471976f + 0.5235988f;   /* 60 degrees, from 30 */
@@ -267,7 +267,9 @@ static void render_orb(struct gfx_surface *out, bool hot)
                              gfx_rgba(255, 255, 255, 0xF0));
     gfx_draw_line_smooth(out, cx - 2.5f, cy - 4.5f, cx - 2.5f, cy + 4.0f, 2.2f,
                          gfx_rgb(255, 255, 255));
-    gfx_draw_line_smooth(out, cx - 2.5f, cy + 4.0f, cx + 3.5f, cy + 4.0f, 2.2f,
+    gfx_draw_line_smooth(out, cx - 2.2f, cy, cx + 3.0f, cy - 4.5f, 2.2f,
+                         gfx_rgb(255, 255, 255));
+    gfx_draw_line_smooth(out, cx - 2.2f, cy, cx + 3.0f, cy + 4.0f, 2.2f,
                          gfx_rgb(255, 255, 255));
 }
 

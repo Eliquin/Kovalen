@@ -3,7 +3,7 @@
  * argv[1] = the name of ipctest's port; argv[2] = "crash" to crash right
  * after looking it up.
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 #define SHARED_BYTES (64 * 1024)
 

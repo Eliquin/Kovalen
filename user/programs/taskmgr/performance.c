@@ -593,7 +593,7 @@ static void build_memory(void)
     STAT("In use", "%s (%u%%)", a, (m->memory_permille + 5) / 10);
     format_bytes(info->ram_available, a, sizeof a);
     STAT("Available", "%s", a);
-    /* LearnOS gives memory to a program when it asks (no "promise now,
+    /* Kovalen gives memory to a program when it asks (no "promise now,
      * RAM later"), so what is committed is exactly what is in use. */
     format_bytes(m->memory_used, a, sizeof a);
     format_bytes(info->ram_managed, b, sizeof b);
@@ -773,7 +773,7 @@ static void build_network(uint32_t index)
         if (m->net.unsupported > 0)
             FACT("Found but not supported:", "%s", m->net.unsupported_name[0]
                                                     ? m->net.unsupported_name : "an adapter");
-        FACT("Why nothing shows:", "LearnOS drives Intel e1000/e1000e and Realtek");
+        FACT("Why nothing shows:", "Kovalen drives Intel e1000/e1000e and Realtek");
         FACT("", "RTL8168 network cards; none is in this machine.");
         if (m->net_error != 0)
             FACT("Network status:", "unavailable (%s)", error_name(-m->net_error));

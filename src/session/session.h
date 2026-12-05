@@ -4,7 +4,7 @@
  *
  * THE BOUNDARY BETWEEN THE CONSOLE AND THE GRAPHICAL ENVIRONMENT
  *
- * LearnOS has exactly two "front ends", and this module is the one place
+ * Kovalen has exactly two "front ends", and this module is the one place
  * that decides which of them the user is looking at:
  *
  *   the CONSOLE   - the kernel's own text screen (drivers/screen.c) and
@@ -52,7 +52,7 @@
  *
  *   desktop, unless one of these says "console" (each is logged):
  *     - the kernel command line has the word "console" (the boot menu's
- *       "LearnOS (console only)" entry), or "selftest" (kernel tests)
+ *       "Kovalen (console only)" entry), or "selftest" (kernel tests)
  *     - there is no framebuffer, or it can't be lent to programs
  *     - the desktop program isn't on the boot disk
  *   then: the desktop runs; if it crashes - or a task manager ends it

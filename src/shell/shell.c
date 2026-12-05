@@ -214,8 +214,8 @@ static void cmd_info(const char *args)
     cpu_info_feature_names(features, sizeof features);
     const char *hypervisor = cpu_hypervisor_name();
 
-    kprintf("LearnOS %s - a small x86_64 learning kernel\n", LEARNOS_VERSION);
-    kprintf("Built:    %s\n", learnos_build_date);
+    kprintf("Kovalen %s - a small x86_64 learning kernel\n", KOVALEN_VERSION);
+    kprintf("Built:    %s\n", kovalen_build_date);
     kprintf("CPU:      %s\n", cpu->brand[0] ? cpu->brand : cpu->vendor);
     kprintf("          %s, family %u, model %u, stepping %u\n", cpu->vendor,
             cpu->family, cpu->model, cpu->stepping);
@@ -491,7 +491,7 @@ void shell_execute(char *line)
 /*
  * A terminal window learns where the shell is from two escape codes the
  * console doesn't need (xterm's "operating system commands"):
- *     ESC ] 7 ; file://learnos/disk/docs BEL    the working directory
+ *     ESC ] 7 ; file://kovalen/disk/docs BEL    the working directory
  *     ESC ] 0 ; /disk/docs BEL                  the title (tab, window)
  * The Terminal names its tab after it, opens new tabs and Files there.
  * In the path, '%', ' ' and control bytes are written %XX (as in a URL);
@@ -517,10 +517,10 @@ static void tell_terminal_where(const char *cwd)
     }
     url[n] = '\0';
     title[t] = '\0';
-    kprintf("\x1b]7;file://learnos%s\x07\x1b]0;%s\x07", url, title);
+    kprintf("\x1b]7;file://kovalen%s\x07\x1b]0;%s\x07", url, title);
 }
 
-/* "alice@learnos>" - '>' for an ordinary account, '#' for root: the
+/* "alice@kovalen>" - '>' for an ordinary account, '#' for root: the
  * Unix sign that care is needed. Also the line editor's prompt callback
  * (Ctrl+L, a list of completions). */
 void shell_prompt(void)
@@ -533,7 +533,7 @@ void shell_prompt(void)
     account_user_name(me.uid, name, sizeof name);
     bool root = cred_is_root(&me);
     shell_color(root ? SHELL_RED : SHELL_GREEN);
-    kprintf("%s@learnos%s ", name, root ? "#" : ">");
+    kprintf("%s@kovalen%s ", name, root ? "#" : ">");
     shell_color(SHELL_WHITE);
 }
 
@@ -593,7 +593,7 @@ void shell_terminal_main(struct terminal *t, const char *cwd)
     self->terminal = t;                 /* from here on kprintf goes there */
     self->shell_session = session;
 
-    kprintf("LearnOS shell. Type 'help' to see what you can do, 'exit' to close.\n\n");
+    kprintf("Kovalen shell. Type 'help' to see what you can do, 'exit' to close.\n\n");
     shell_loop(session);
 
     jobs_release_all();

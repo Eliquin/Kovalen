@@ -6,7 +6,7 @@
  * and then this CONTEXT, which is what you need to make sense of it later:
  *
  *   --- context ---
- *   LearnOS 0.1-dev (stage 8), built 2026-12-03 16:23 UTC; up 12.345 s
+ *   Kovalen 0.1-dev (stage 8), built 2026-12-03 16:23 UTC; up 12.345 s
  *   Thread 'desktop' running 'desktop' (process 1)
  *   Physical RAM:  ...          (mm/mem_stats.h)
  *   Kernel heap:   ...

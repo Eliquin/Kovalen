@@ -1,5 +1,5 @@
 /*
- * string_test.c - checks LearnOS's memcpy, memmove and memset
+ * string_test.c - checks Kovalen's memcpy, memmove and memset
  * (src/lib/string.c) on the build machine, against plain byte loops.
  *
  * The GNUmakefile compiles string.c twice for the host - once with SSE2

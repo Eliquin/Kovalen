@@ -1,13 +1,13 @@
 /* build_info.c - see build_info.h. */
 #include "boot/build_info.h"
 
-#ifndef LEARNOS_BUILD_DATE
-#define LEARNOS_BUILD_DATE "unknown"
+#ifndef KOVALEN_BUILD_DATE
+#define KOVALEN_BUILD_DATE "unknown"
 #endif
 
-#ifndef LEARNOS_KERNEL_NAME
-#define LEARNOS_KERNEL_NAME "Helium-0"
+#ifndef KOVALEN_KERNEL_NAME
+#define KOVALEN_KERNEL_NAME "Helium-0"
 #endif
 
-const char learnos_build_date[] = LEARNOS_BUILD_DATE;
-const char learnos_kernel_name[] = LEARNOS_KERNEL_NAME;
+const char kovalen_build_date[] = KOVALEN_BUILD_DATE;
+const char kovalen_kernel_name[] = KOVALEN_KERNEL_NAME;

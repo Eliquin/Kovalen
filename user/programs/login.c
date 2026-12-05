@@ -26,7 +26,7 @@
  * logs in. The kernel - not this screen - refuses root's session until
  * that is done, so a broken or replaced login screen can't skip it.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "gfx/system.h"
@@ -233,7 +233,7 @@ static void draw(void)
                    focus == FOCUS_NAME);
         draw_field(s, password_rect(), "The same again", again, true, focus == FOCUS_PASSWORD);
     } else {
-        strlcpy(title, "Welcome to LearnOS", sizeof title);
+        strlcpy(title, "Welcome to Kovalen", sizeof title);
         draw_field(s, name_rect(), "User name", name, false, focus == FOCUS_NAME);
         draw_field(s, password_rect(), "Password", password, true, focus == FOCUS_PASSWORD);
     }

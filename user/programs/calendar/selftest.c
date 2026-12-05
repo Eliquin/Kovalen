@@ -26,7 +26,7 @@
  *     before, repeating events, all-day events, the toast's text
  *   - the quick "+ Add event" box
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "calendar.h"
 #include "calapp.h"
 

@@ -39,7 +39,7 @@ static uint64_t get64(const uint8_t *p)
 
 /*
  * Read the device scopes in [p, end) into scopes[]. IOAPIC, HPET and ACPI
- * namespace scopes matter only for interrupt remapping, which LearnOS
+ * namespace scopes matter only for interrupt remapping, which Kovalen
  * leaves off: they are checked like the others, then skipped.
  */
 static const char *parse_scopes(const uint8_t *p, const uint8_t *end,
@@ -89,7 +89,7 @@ static const char *parse_drhd(const uint8_t *s, size_t length, struct dmar_info 
     if (length < DRHD_MIN_LENGTH)
         return "a DRHD (IOMMU unit) is too short";
     if (out->unit_count == DMAR_MAX_UNITS)
-        return "more IOMMU units than LearnOS can track";
+        return "more IOMMU units than Kovalen can track";
     struct dmar_unit *u = &out->units[out->unit_count];
     memset(u, 0, sizeof *u);
     u->include_all = (s[4] & DRHD_INCLUDE_PCI_ALL) != 0;
@@ -117,7 +117,7 @@ static const char *parse_rmrr(const uint8_t *s, size_t length, struct dmar_info 
     if (length < RMRR_MIN_LENGTH)
         return "an RMRR (reserved memory region) is too short";
     if (out->rmrr_count == DMAR_MAX_RMRRS)
-        return "more reserved memory regions than LearnOS can track";
+        return "more reserved memory regions than Kovalen can track";
     struct dmar_rmrr *r = &out->rmrrs[out->rmrr_count];
     memset(r, 0, sizeof *r);
     r->segment = get16(s + 6);

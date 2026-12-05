@@ -3,7 +3,7 @@
  *
  * BMP is the Windows bitmap format: a small header, maybe a colour table
  * ("palette"), then the pixels, usually uncompressed. It is simple enough
- * to read completely and safely, which is why LearnOS uses it for icons,
+ * to read completely and safely, which is why Kovalen uses it for icons,
  * wallpapers and screenshots - and every image program on Windows, Linux
  * or macOS can open and save it.
  *
@@ -27,8 +27,8 @@
  *
  * MEMORY
  * Like the rest of gfx, nothing here allocates: call gfx_bmp_info for the
- * size, make a surface that big (gfx_surface_alloc in learnos.h), then
- * gfx_bmp_decode into it. learnos.h has gfx_image_load / gfx_image_save,
+ * size, make a surface that big (gfx_surface_alloc in kovalen.h), then
+ * gfx_bmp_decode into it. kovalen.h has gfx_image_load / gfx_image_save,
  * which do all of that with a file.
  */
 #ifndef GFX_BMP_H

@@ -108,7 +108,7 @@ static void send_message(struct netdev *dev, struct client *c, uint8_t type, uin
     *o++ = OPT_PARAMETERS; *o++ = 5;
     *o++ = OPT_NETMASK; *o++ = OPT_ROUTER; *o++ = OPT_DNS; *o++ = OPT_DOMAIN; *o++ = OPT_LEASE;
     *o++ = OPT_HOSTNAME; *o++ = 7;
-    memcpy(o, "learnos", 7);
+    memcpy(o, "kovalen", 7);
     o += 7;
     *o++ = OPT_END;
     net_send_udp(dev, c->state == RENEWING ? dev->ip.address : 0, IPV4_BROADCAST,

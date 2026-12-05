@@ -15,7 +15,7 @@ font. Error messages contain letters, and are always drawn with the
 shared fonts (ui.c, draw_display).
 
 Like make_font.py this runs on the build machine with Pillow, and its
-output is committed: building LearnOS doesn't need Python or the font.
+output is committed: building Kovalen doesn't need Python or the font.
 
     python3 user/programs/calc/make_display_font.py \\
         /usr/share/fonts/opentype/inter/Inter-SemiBold.otf \\

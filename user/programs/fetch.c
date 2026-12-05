@@ -6,7 +6,7 @@
  *             -O FILE          the same as giving FILE ("-": the screen)
  *             --sha256 HEX     check the download's SHA-256; exit 5 if it differs
  *
- * Plain HTTP/1.1 only: there is no TLS in LearnOS, so https:// addresses
+ * Plain HTTP/1.1 only: there is no TLS in Kovalen, so https:// addresses
  * are refused rather than fetched insecurely. Without FILE the name comes
  * from the URL ("notes.txt"; "index.html" for "/"). Follows up to five
  * redirects; understands Content-Length, chunked transfer encoding and
@@ -18,7 +18,7 @@
  * said no (status 400 or more), 4 the file couldn't be written, 5 wrong
  * SHA-256.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "sockets.h"
 #include "dns.h"
 #include "lib/sha256.h"
@@ -75,7 +75,7 @@ struct transfer {
 static bool parse_url(const char *text, struct url *u)
 {
     if (strncmp(text, "https://", 8) == 0) {
-        printf("fetch: https:// needs TLS, which LearnOS doesn't have; only http:// works\n");
+        printf("fetch: https:// needs TLS, which Kovalen doesn't have; only http:// works\n");
         return false;
     }
     if (strncmp(text, "http://", 7) == 0)
@@ -362,7 +362,7 @@ static int send_request(int s, const struct url *u)
     if (u->port != 80)
         snprintf(port, sizeof port, ":%u", u->port);
     size_t n = snprintf(request, sizeof request,
-                        "GET %s HTTP/1.1\r\nHost: %s%s\r\nUser-Agent: LearnOS-fetch/1.0\r\n"
+                        "GET %s HTTP/1.1\r\nHost: %s%s\r\nUser-Agent: Kovalen-fetch/1.0\r\n"
                         "Accept: */*\r\nConnection: close\r\n\r\n",
                         u->path, u->host, port);
     if (n >= sizeof request)
@@ -543,7 +543,7 @@ int main(int argc, char **argv)
     struct url u;
     if (address == NULL || argc == 0) {
         printf("usage: fetch [-q] [--sha256 HEX] URL [FILE]   e.g. fetch http://10.0.2.2:8000/a.txt\n"
-               "       (plain HTTP only: LearnOS has no TLS, so no https://)\n");
+               "       (plain HTTP only: Kovalen has no TLS, so no https://)\n");
         return 2;
     }
     if (!parse_url(address, &u)) {

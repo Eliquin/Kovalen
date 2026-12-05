@@ -29,7 +29,7 @@
  * And it STOPS animating when nobody can see it (minimized: the
  * WM_EVENT_VISIBLE event) - a hidden window shouldn't cost anything.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "gfx/system.h"

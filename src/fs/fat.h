@@ -65,7 +65,7 @@ struct fat_progress {
  * fat_format with room to GROW. A FAT32 volume can only use as many
  * clusters as its File Allocation Table has entries for, and the table
  * sits right before the data: making it bigger later would mean moving
- * every file. So when LearnOS formats a partition it gives the table room
+ * every file. So when Kovalen formats a partition it gives the table room
  * for the volume to grow to `grow_limit` sectors (0: no extra room), but
  * never more than 1/128 of the volume per table copy (under 1.6% of the
  * space for both), and never beyond FAT32's limits. A table bigger than

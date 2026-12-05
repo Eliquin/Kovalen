@@ -31,7 +31,7 @@
 #ifndef DISKS_H
 #define DISKS_H
 
-#include "learnos.h"
+#include "kovalen.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "wm/wm.h"

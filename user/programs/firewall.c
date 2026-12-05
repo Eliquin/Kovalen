@@ -20,7 +20,7 @@
  * look; changing it is for root. The kernel logs every change and keeps
  * the rules in root's settings (/config/firewall.conf), read at boot.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "sockets.h"
 
 static void print_address(uint32_t a)

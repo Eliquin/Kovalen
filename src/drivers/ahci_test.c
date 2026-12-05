@@ -12,7 +12,7 @@
 #include "lib/errno.h"
 #include "mm/kheap.h"
 
-#define SCRATCH_MAGIC  "LEARNOS-SCRATCH-DISK"
+#define SCRATCH_MAGIC  "KOVALEN-SCRATCH-DISK"
 #define BIG_COUNT      300                  /* 150 KiB: more than one DMA buffer */
 
 /* The scratch disk, or NULL if this machine doesn't have one. */

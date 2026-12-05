@@ -21,7 +21,7 @@
 #ifndef USER_SECURITY_H
 #define USER_SECURITY_H
 
-#include "learnos.h"
+#include "kovalen.h"
 #include "abi/security.h"
 
 static inline int security_status(struct security_status *out)

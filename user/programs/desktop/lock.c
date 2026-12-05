@@ -61,7 +61,7 @@ static const char *user_name(void)
 {
     static struct account_entry me;
     if (me.name[0] == '\0' && identity(&me) < 0)
-        strlcpy(me.name, "LearnOS", sizeof me.name);
+        strlcpy(me.name, "Kovalen", sizeof me.name);
     return me.name;
 }
 

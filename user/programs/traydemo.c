@@ -8,7 +8,7 @@
  * right click takes the icon away and ends the program. It is here to
  * try the tray and to show how a background program uses it.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "wm/wm.h"
 
 int main(int argc, char **argv)

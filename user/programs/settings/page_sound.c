@@ -193,7 +193,7 @@ static int32_t draw_no_device(struct gfx_surface *s, int32_t x, int32_t y, int32
 {
     int32_t top = y;
     y = draw_hero(s, x, y, w, ICON_SOUND, "No sound device",
-                  info_error == -ENODEV ? "LearnOS found nothing it can play sound on"
+                  info_error == -ENODEV ? "Kovalen found nothing it can play sound on"
                                         : "The sound device can't be asked",
                   COLOR_TEXT_3);
     /* A search for "volume" lands here, on the card that says why. */
@@ -204,8 +204,8 @@ static int32_t draw_no_device(struct gfx_surface *s, int32_t x, int32_t y, int32
     char text[320];
     if (info_error == -ENODEV)
         snprintf(text, sizeof text,
-                 "LearnOS plays sound through Intel High Definition Audio (HDA) - most "
-                 "computers since 2004 have it. None was found, or it has no output LearnOS "
+                 "Kovalen plays sound through Intel High Definition Audio (HDA) - most "
+                 "computers since 2004 have it. None was found, or it has no output Kovalen "
                  "can use. In a virtual machine, add a sound card of the 'Intel HDA' kind "
                  "(QEMU: -device intel-hda -device hda-duplex).");
     else

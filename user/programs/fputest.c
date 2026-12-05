@@ -12,7 +12,7 @@
  * once, each with a different seed, so their FPU states interleave.
  * Exit code 0 = all correct.
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 /* sqrt with the SSE instruction itself. */
 static double square_root(double x)

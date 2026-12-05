@@ -1,6 +1,6 @@
 /*
  * sockets.h - the easy way to use the network, on top of the socket
- * system calls in learnos.h (which abi/socket.h explains).
+ * system calls in kovalen.h (which abi/socket.h explains).
  *
  *   int s = tcp_connect("example.org", 80, 5000);   // name or number
  *   socket_send_all(s, request, length);
@@ -16,7 +16,7 @@
 #ifndef USER_SOCKETS_H
 #define USER_SOCKETS_H
 
-#include "learnos.h"
+#include "kovalen.h"
 
 /* A TCP connection to `host` (a name, looked up with DNS, or a number
  * like "10.0.2.2") port `port`; the lookup and the connection together

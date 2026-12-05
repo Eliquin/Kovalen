@@ -36,7 +36,7 @@
  * through every call (the kernel test also checks the kernel is fine).
  * The seed is printed: the same seed makes the same calls again.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "abi/security.h"
 
 static uint64_t state;

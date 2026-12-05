@@ -6,7 +6,7 @@
  * The layout follows Windows 11's Task Manager; the look is the desktop's
  * dark, flat Pantheon one (look/look.h): a darker rail and top bar, the
  * page panel one step lighter with a rounded corner, faint separators,
- * the LearnOS blue as accent, and graphs drawn as a line over a
+ * the Kovalen blue as accent, and graphs drawn as a line over a
  * translucent fill on a faint grid, on a near-black ground. Everything
  * is drawn here from shapes - no picture files - so it scales to any
  * size and nothing can fail to load.

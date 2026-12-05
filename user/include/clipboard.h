@@ -25,13 +25,13 @@
  * the clipboard changed while reading, nothing there) it says so with its
  * return value and leaves the clipboard as it was.
  */
-#ifndef LEARNOS_CLIPBOARD_H
-#define LEARNOS_CLIPBOARD_H
+#ifndef KOVALEN_CLIPBOARD_H
+#define KOVALEN_CLIPBOARD_H
 
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
-#include "learnos.h"
+#include "kovalen.h"
 
 /* Replace the clipboard with this text (UTF-8, no NUL bytes; `length`
  * bytes). 0, or -EINVAL (a NUL byte), -EFBIG (over CLIPBOARD_ITEM_MAX),

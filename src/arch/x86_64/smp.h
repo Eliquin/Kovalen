@@ -2,7 +2,7 @@
  * smp.h - several CPUs ("symmetric multiprocessing").
  *
  * The bootloader (Limine) starts every CPU and parks it in a loop, waiting
- * for an address to jump to. LearnOS takes them over in two steps:
+ * for an address to jump to. Kovalen takes them over in two steps:
  *
  *   1. smp_park_others(), early in the boot, while the bootloader's memory
  *      still exists: each CPU jumps into the kernel, onto its own stack and
@@ -20,7 +20,7 @@
  *
  * A machine with one CPU (or where something is missing: no MP answer
  * from the bootloader, no usable local APIC) simply runs on the boot CPU,
- * exactly as before. Nothing here is required for LearnOS to work.
+ * exactly as before. Nothing here is required for Kovalen to work.
  */
 #ifndef ARCH_X86_64_SMP_H
 #define ARCH_X86_64_SMP_H

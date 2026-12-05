@@ -135,14 +135,14 @@ static void empty_and_unmount(const char *mount)
     };
     char path[FILE_PATH_MAX];
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
-        ksnprintf(path, sizeof path, "%s/LearnOS/System/%s", mount, names[i]);
+        ksnprintf(path, sizeof path, "%s/Kovalen/System/%s", mount, names[i]);
         vfs_unlink(path);
     }
-    ksnprintf(path, sizeof path, "%s/LearnOS/System", mount);
+    ksnprintf(path, sizeof path, "%s/Kovalen/System", mount);
     vfs_rmdir(path);
-    ksnprintf(path, sizeof path, "%s/LearnOS/Home", mount);
+    ksnprintf(path, sizeof path, "%s/Kovalen/Home", mount);
     vfs_rmdir(path);
-    ksnprintf(path, sizeof path, "%s/LearnOS", mount);
+    ksnprintf(path, sizeof path, "%s/Kovalen", mount);
     vfs_rmdir(path);
     vfs_unmount(mount);
     vfs_rmdir(mount);
@@ -595,16 +595,16 @@ KTEST(security_store_guard_keeps_roots_programs_out)
         return;
     KCHECK_EQ(vfs_mkdir("/tmp/ktstore"), 0);
     KCHECK_EQ(vfs_mount("/tmp/ktstore", fs), 0);
-    KCHECK_EQ(vfs_mkdir("/tmp/ktstore/LearnOS"), 0);
-    KCHECK_EQ(vfs_mkdir("/tmp/ktstore/LearnOS/System"), 0);
-    KCHECK_EQ(vfs_mkdir("/tmp/ktstore/LearnOS/Home"), 0);
-    KCHECK_EQ(vfs_chmod("/tmp/ktstore/LearnOS/System", 0700), 0);
-    security_store_attach(fs, "/tmp/ktstore", "LearnOS/System");
+    KCHECK_EQ(vfs_mkdir("/tmp/ktstore/Kovalen"), 0);
+    KCHECK_EQ(vfs_mkdir("/tmp/ktstore/Kovalen/System"), 0);
+    KCHECK_EQ(vfs_mkdir("/tmp/ktstore/Kovalen/Home"), 0);
+    KCHECK_EQ(vfs_chmod("/tmp/ktstore/Kovalen/System", 0700), 0);
+    security_store_attach(fs, "/tmp/ktstore", "Kovalen/System");
     char path[FILE_PATH_MAX];
     KCHECK(security_store_path(path));
-    KCHECK_STR_EQ(path, "/tmp/ktstore/LearnOS/System");
+    KCHECK_STR_EQ(path, "/tmp/ktstore/Kovalen/System");
     struct file_info info;
-    KCHECK_EQ(vfs_stat("/tmp/ktstore/LearnOS/System/" SECURITY_STORE_MARKER, &info), 0);
+    KCHECK_EQ(vfs_stat("/tmp/ktstore/Kovalen/System/" SECURITY_STORE_MARKER, &info), 0);
 
     /* Refusals are logged at most 5 a second, and the FAT test may just
      * have used them up: start in a fresh second. */
@@ -612,62 +612,62 @@ KTEST(security_store_guard_keeps_roots_programs_out)
     uint64_t before = security_events_last();
     /* This thread is not the service: everything in the store is refused,
      * and so is the folder itself and the one that holds it. */
-    KCHECK_EQ(guard(fs, "LearnOS/System/accounts"), -EPERM);
-    KCHECK_EQ(guard(fs, "LearnOS/System/" SECURITY_STORE_MARKER), -EPERM);
-    KCHECK_EQ(guard(fs, "LearnOS/System"), -EPERM);
-    KCHECK_EQ(guard(fs, "LearnOS"), -EPERM);
-    KCHECK(logged(SECURITY_EVENT_STORE_REFUSED, before, "LearnOS/System/accounts"));
+    KCHECK_EQ(guard(fs, "Kovalen/System/accounts"), -EPERM);
+    KCHECK_EQ(guard(fs, "Kovalen/System/" SECURITY_STORE_MARKER), -EPERM);
+    KCHECK_EQ(guard(fs, "Kovalen/System"), -EPERM);
+    KCHECK_EQ(guard(fs, "Kovalen"), -EPERM);
+    KCHECK(logged(SECURITY_EVENT_STORE_REFUSED, before, "Kovalen/System/accounts"));
     /* Everything else is not the guard's business. */
-    KCHECK_EQ(guard(fs, "LearnOS/Home/x"), 0);
-    KCHECK_EQ(guard(fs, "LearnOS/Systemx/a"), 0);
+    KCHECK_EQ(guard(fs, "Kovalen/Home/x"), 0);
+    KCHECK_EQ(guard(fs, "Kovalen/Systemx/a"), 0);
     KCHECK_EQ(guard(fs, "loose.txt"), 0);
     KCHECK_EQ(guard(fs, ""), 0);
     /* Nobody may make a marker of their own, anywhere, in any case. */
-    KCHECK_EQ(guard(fs, "LearnOS/Home/" SECURITY_STORE_MARKER), -EPERM);
-    KCHECK_EQ(guard(fs, ".LEARNOS-Security-Store"), -EPERM);
+    KCHECK_EQ(guard(fs, "Kovalen/Home/" SECURITY_STORE_MARKER), -EPERM);
+    KCHECK_EQ(guard(fs, ".KOVALEN-Security-Store"), -EPERM);
     /* Another file system with the same names: not the store. */
     struct filesystem *tmp = vfs_mounted_at("/tmp");
     if (tmp != NULL)
-        KCHECK_EQ(guard(tmp, "LearnOS/System/accounts"), 0);
+        KCHECK_EQ(guard(tmp, "Kovalen/System/accounts"), 0);
 
     /* The VFS asks the guard for root too (K50): root's programs can't
      * write, create, delete, rename or change the rights of anything in
      * the store, nor rename something into it - but can outside it. */
     struct vfs_file *f = NULL;
-    KCHECK_EQ(vfs_open("/tmp/ktstore/LearnOS/System/accounts",
+    KCHECK_EQ(vfs_open("/tmp/ktstore/Kovalen/System/accounts",
                        FILE_WRITE | FILE_CREATE, &f), -EPERM);
-    KCHECK_EQ(vfs_open("/tmp/ktstore/LearnOS/System/" SECURITY_STORE_MARKER,
+    KCHECK_EQ(vfs_open("/tmp/ktstore/Kovalen/System/" SECURITY_STORE_MARKER,
                        FILE_WRITE | FILE_TRUNCATE, &f), -EPERM);
-    KCHECK_EQ(vfs_unlink("/tmp/ktstore/LearnOS/System/" SECURITY_STORE_MARKER), -EPERM);
-    KCHECK_EQ(vfs_mkdir("/tmp/ktstore/LearnOS/System/sub"), -EPERM);
-    KCHECK_EQ(vfs_chmod("/tmp/ktstore/LearnOS/System", 0777), -EPERM);
-    KCHECK_EQ(vfs_rmdir("/tmp/ktstore/LearnOS/System"), -EPERM);
-    KCHECK_EQ(vfs_rename("/tmp/ktstore/LearnOS/System", "/tmp/ktstore/LearnOS/Old"), -EPERM);
-    KCHECK_EQ(vfs_open("/tmp/ktstore/LearnOS/Home/ktplant", FILE_WRITE | FILE_CREATE, &f), 0);
+    KCHECK_EQ(vfs_unlink("/tmp/ktstore/Kovalen/System/" SECURITY_STORE_MARKER), -EPERM);
+    KCHECK_EQ(vfs_mkdir("/tmp/ktstore/Kovalen/System/sub"), -EPERM);
+    KCHECK_EQ(vfs_chmod("/tmp/ktstore/Kovalen/System", 0777), -EPERM);
+    KCHECK_EQ(vfs_rmdir("/tmp/ktstore/Kovalen/System"), -EPERM);
+    KCHECK_EQ(vfs_rename("/tmp/ktstore/Kovalen/System", "/tmp/ktstore/Kovalen/Old"), -EPERM);
+    KCHECK_EQ(vfs_open("/tmp/ktstore/Kovalen/Home/ktplant", FILE_WRITE | FILE_CREATE, &f), 0);
     if (f != NULL)
         vfs_close(f);
-    KCHECK_EQ(vfs_rename("/tmp/ktstore/LearnOS/Home/ktplant",
-                         "/tmp/ktstore/LearnOS/System/accounts"), -EPERM);
-    KCHECK_EQ(vfs_unlink("/tmp/ktstore/LearnOS/Home/ktplant"), 0);
+    KCHECK_EQ(vfs_rename("/tmp/ktstore/Kovalen/Home/ktplant",
+                         "/tmp/ktstore/Kovalen/System/accounts"), -EPERM);
+    KCHECK_EQ(vfs_unlink("/tmp/ktstore/Kovalen/Home/ktplant"), 0);
     /* Reading is not the guard's business. */
-    KCHECK_EQ(vfs_stat("/tmp/ktstore/LearnOS/System/" SECURITY_STORE_MARKER, &info), 0);
+    KCHECK_EQ(vfs_stat("/tmp/ktstore/Kovalen/System/" SECURITY_STORE_MARKER, &info), 0);
 
     /* A marker only counts in root's folder that nobody else may write.
      * (The test changes the folder with the store detached: attached,
      * the guard refuses exactly these changes, as checked above.) */
     security_store_detach();
-    KCHECK_EQ(vfs_chmod("/tmp/ktstore/LearnOS/System", 0777), 0);
-    security_store_attach(fs, "/tmp/ktstore", "LearnOS/System");
-    KCHECK_EQ(guard(fs, "LearnOS/System/accounts"), 0);
+    KCHECK_EQ(vfs_chmod("/tmp/ktstore/Kovalen/System", 0777), 0);
+    security_store_attach(fs, "/tmp/ktstore", "Kovalen/System");
+    KCHECK_EQ(guard(fs, "Kovalen/System/accounts"), 0);
     security_store_detach();
-    KCHECK_EQ(vfs_chmod("/tmp/ktstore/LearnOS/System", 0700), 0);
-    KCHECK_EQ(vfs_chown("/tmp/ktstore/LearnOS/System", UID_USER, GID_USERS), 0);
-    security_store_attach(fs, "/tmp/ktstore", "LearnOS/System");
-    KCHECK_EQ(guard(fs, "LearnOS/System/accounts"), 0);
+    KCHECK_EQ(vfs_chmod("/tmp/ktstore/Kovalen/System", 0700), 0);
+    KCHECK_EQ(vfs_chown("/tmp/ktstore/Kovalen/System", UID_USER, GID_USERS), 0);
+    security_store_attach(fs, "/tmp/ktstore", "Kovalen/System");
+    KCHECK_EQ(guard(fs, "Kovalen/System/accounts"), 0);
     security_store_detach();
-    KCHECK_EQ(vfs_chown("/tmp/ktstore/LearnOS/System", UID_ROOT, GID_ROOT), 0);
-    security_store_attach(fs, "/tmp/ktstore", "LearnOS/System");
-    KCHECK_EQ(guard(fs, "LearnOS/System/accounts"), -EPERM);
+    KCHECK_EQ(vfs_chown("/tmp/ktstore/Kovalen/System", UID_ROOT, GID_ROOT), 0);
+    security_store_attach(fs, "/tmp/ktstore", "Kovalen/System");
+    KCHECK_EQ(guard(fs, "Kovalen/System/accounts"), -EPERM);
 
     /* The kernel writes the store itself (no service running here), and
      * reads back what it wrote - or the .new a crash left behind. */
@@ -678,9 +678,9 @@ KTEST(security_store_guard_keeps_roots_programs_out)
     KCHECK(size == 3 && memcmp(data, "one", 3) == 0);
     kfree(data);
     security_store_detach();                /* play the crash that left a .new */
-    KCHECK_EQ(vfs_rename("/tmp/ktstore/LearnOS/System/ktfile",
-                         "/tmp/ktstore/LearnOS/System/ktfile.new"), 0);
-    security_store_attach(fs, "/tmp/ktstore", "LearnOS/System");
+    KCHECK_EQ(vfs_rename("/tmp/ktstore/Kovalen/System/ktfile",
+                         "/tmp/ktstore/Kovalen/System/ktfile.new"), 0);
+    security_store_attach(fs, "/tmp/ktstore", "Kovalen/System");
     KCHECK_EQ(security_store_read("ktfile", 64, &data, &size), 0);
     KCHECK(size == 3 && memcmp(data, "one", 3) == 0);
     kfree(data);
@@ -696,7 +696,7 @@ KTEST(security_store_guard_keeps_roots_programs_out)
 
 KTEST(security_store_guard_sees_every_spelling_on_fat)
 {
-    /* FAT ignores case: learnos/SYSTEM is the same folder. The guard asks
+    /* FAT ignores case: kovalen/SYSTEM is the same folder. The guard asks
      * the file system (the marker), so every spelling is refused. */
     struct saved_store saved;
     save_store(&saved);
@@ -707,23 +707,23 @@ KTEST(security_store_guard_sees_every_spelling_on_fat)
     KCHECK_EQ(block_register(disk), 0);
     KCHECK_EQ(fat_format(disk, "KTSEC"), 0);
     KCHECK_EQ(storage_mount(disk, "/tmp/ktsecfat", NULL), 0);
-    KCHECK_EQ(vfs_mkdir("/tmp/ktsecfat/LearnOS"), 0);
-    KCHECK_EQ(vfs_mkdir("/tmp/ktsecfat/LearnOS/System"), 0);
+    KCHECK_EQ(vfs_mkdir("/tmp/ktsecfat/Kovalen"), 0);
+    KCHECK_EQ(vfs_mkdir("/tmp/ktsecfat/Kovalen/System"), 0);
     struct filesystem *fs = vfs_mounted_at("/tmp/ktsecfat");
     KCHECK(fs != NULL);
     if (fs != NULL) {
-        security_store_attach(fs, "/tmp/ktsecfat", "LearnOS/System");
-        KCHECK_EQ(guard(fs, "LearnOS/System/accounts"), -EPERM);
-        KCHECK_EQ(guard(fs, "learnos/SYSTEM/accounts"), -EPERM);
-        KCHECK_EQ(guard(fs, "LEARNOS/SYSTEM/ACCOUNTS"), -EPERM);
-        KCHECK_EQ(guard(fs, "LEARNOS"), -EPERM);
-        KCHECK_EQ(guard(fs, "learnos/system"), -EPERM);
-        KCHECK_EQ(guard(fs, "LearnOS/Other/x"), 0);
+        security_store_attach(fs, "/tmp/ktsecfat", "Kovalen/System");
+        KCHECK_EQ(guard(fs, "Kovalen/System/accounts"), -EPERM);
+        KCHECK_EQ(guard(fs, "kovalen/SYSTEM/accounts"), -EPERM);
+        KCHECK_EQ(guard(fs, "KOVALEN/SYSTEM/ACCOUNTS"), -EPERM);
+        KCHECK_EQ(guard(fs, "KOVALEN"), -EPERM);
+        KCHECK_EQ(guard(fs, "kovalen/system"), -EPERM);
+        KCHECK_EQ(guard(fs, "Kovalen/Other/x"), 0);
         restore_store(&saved);
     }
-    vfs_unlink("/tmp/ktsecfat/LearnOS/System/" SECURITY_STORE_MARKER);
-    vfs_rmdir("/tmp/ktsecfat/LearnOS/System");
-    vfs_rmdir("/tmp/ktsecfat/LearnOS");
+    vfs_unlink("/tmp/ktsecfat/Kovalen/System/" SECURITY_STORE_MARKER);
+    vfs_rmdir("/tmp/ktsecfat/Kovalen/System");
+    vfs_rmdir("/tmp/ktsecfat/Kovalen");
     KCHECK_EQ(storage_unmount("/tmp/ktsecfat"), 0);
     vfs_rmdir("/tmp/ktsecfat");
     block_unregister(disk);
@@ -778,14 +778,14 @@ KTEST(security_service_is_protected_and_writes_the_store)
     struct filesystem *fs = ramfs_create(UID_ROOT, GID_ROOT, 0755);
     KCHECK(fs != NULL);
     if (fs != NULL && vfs_mkdir("/tmp/ktsvc") == 0 && vfs_mount("/tmp/ktsvc", fs) == 0) {
-        vfs_mkdir("/tmp/ktsvc/LearnOS");
-        vfs_mkdir("/tmp/ktsvc/LearnOS/System");
-        vfs_chmod("/tmp/ktsvc/LearnOS/System", 0700);
-        security_store_attach(fs, "/tmp/ktsvc", "LearnOS/System");
+        vfs_mkdir("/tmp/ktsvc/Kovalen");
+        vfs_mkdir("/tmp/ktsvc/Kovalen/System");
+        vfs_chmod("/tmp/ktsvc/Kovalen/System", 0700);
+        security_store_attach(fs, "/tmp/ktsvc", "Kovalen/System");
         KCHECK_EQ(security_service_test_adopt(p), 0);
         KCHECK(security_service_running(NULL));
         KCHECK_EQ(security_service_request(SECURITY_REQUEST_REPLACE,
-                                           "/tmp/ktsvc/LearnOS/System/ktsvc", "by the service",
+                                           "/tmp/ktsvc/Kovalen/System/ktsvc", "by the service",
                                            14), 0);
         void *data;
         size_t size;
@@ -891,10 +891,10 @@ KTEST(security_service_that_hangs_or_crashes_is_replaced_then_given_up)
     KCHECK(fs != NULL);
     bool mounted = vfs_mkdir("/tmp/ktkeep") == 0 && vfs_mount("/tmp/ktkeep", fs) == 0;
     KCHECK(mounted);
-    vfs_mkdir("/tmp/ktkeep/LearnOS");
-    vfs_mkdir("/tmp/ktkeep/LearnOS/System");
-    vfs_chmod("/tmp/ktkeep/LearnOS/System", 0700);
-    security_store_attach(fs, "/tmp/ktkeep", "LearnOS/System");
+    vfs_mkdir("/tmp/ktkeep/Kovalen");
+    vfs_mkdir("/tmp/ktkeep/Kovalen/System");
+    vfs_chmod("/tmp/ktkeep/Kovalen/System", 0700);
+    security_store_attach(fs, "/tmp/ktkeep", "Kovalen/System");
     uint64_t after = security_events_last();
     security_service_test_restore(false, restarts_before);
 

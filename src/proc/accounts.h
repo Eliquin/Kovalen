@@ -40,7 +40,7 @@
  *
  * WHERE THEY ARE KEPT
  * In memory, always; on the disk too once there is a system disk
- * (accounts_set_store): the file LearnOS/System/accounts, which only root
+ * (accounts_set_store): the file Kovalen/System/accounts, which only root
  * can read (fs/fat.c gives everything outside the homes to root). It is
  * text, one account per line:
  *
@@ -73,7 +73,7 @@
 void accounts_init(void);
 
 /*
- * The folder the accounts are kept in ("/disk/LearnOS/System"), or NULL
+ * The folder the accounts are kept in ("/disk/Kovalen/System"), or NULL
  * for memory only. Setting one reads the file there, if there is one: it
  * replaces the accounts in memory. With no file yet, the accounts in
  * memory are written there. 0, or an error reading/writing it (then the

@@ -2,7 +2,7 @@
  * greet - an interactive program: reads lines from the keyboard until you
  * type "quit" (or press Ctrl+C, which the shell turns into a kill).
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 int main(int argc, char **argv)
 {

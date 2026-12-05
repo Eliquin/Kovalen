@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# fetch_firmware.sh - download the Wi-Fi firmware LearnOS may put on its ISO.
+# fetch_firmware.sh - download the Wi-Fi firmware Kovalen may put on its ISO.
 #
 # WHY A SCRIPT AND NOT A FILE IN GIT
 # An Intel Wi-Fi card is a small computer of its own: before it does
@@ -8,7 +8,7 @@
 # a .ucode file). Intel lets everyone redistribute that file unchanged
 # (see LICENCE.iwlwifi_firmware), and Linux distributions ship it in the
 # "linux-firmware" collection. It is 1.4 MB of somebody else's binary, so
-# it is not committed here: this script fetches the exact files LearnOS
+# it is not committed here: this script fetches the exact files Kovalen
 # was written against, checks each one against its SHA-256 below (a
 # changed or damaged file is refused), and puts them in firmware/ (ignored
 # by git). `make` then copies whatever is there onto the ISO, next to the

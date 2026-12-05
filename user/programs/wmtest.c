@@ -14,7 +14,7 @@
  *
  * Exit code 0 = everything passed. Each failure prints what was wrong.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "wm/protocol.h"
 #include "wm/wm.h"
 #include "gfx/gfx.h"

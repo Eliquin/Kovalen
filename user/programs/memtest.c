@@ -3,7 +3,7 @@
  * SYS_MEMORY_UNMAP, its per-process limit, and the malloc allocator.
  * Prints each failure; exit code = number of failures (0 = all passed).
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 static int failures;
 
@@ -104,13 +104,13 @@ static void test_malloc_basics(void)
 
     /* realloc keeps the contents, growing and shrinking. */
     char *text = malloc(8);
-    strlcpy(text, "LearnOS", 8);
+    strlcpy(text, "Kovalen", 8);
     for (size_t size = 16; size <= 1 << 20; size *= 2) {
         text = realloc(text, size);
-        CHECK(text != NULL && strcmp(text, "LearnOS") == 0);
+        CHECK(text != NULL && strcmp(text, "Kovalen") == 0);
     }
     text = realloc(text, 8);
-    CHECK(text != NULL && strcmp(text, "LearnOS") == 0);
+    CHECK(text != NULL && strcmp(text, "Kovalen") == 0);
     free(text);
 
     /* Large blocks get their own mapping and go back when freed. */

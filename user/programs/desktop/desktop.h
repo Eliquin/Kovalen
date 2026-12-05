@@ -1,5 +1,5 @@
 /*
- * desktop.h - the LearnOS desktop: window manager, compositor and shell.
+ * desktop.h - the Kovalen desktop: window manager, compositor and shell.
  *
  * WHAT IT IS
  * One user program that owns the screen and the input, and gives every
@@ -54,7 +54,7 @@
 #ifndef DESKTOP_H
 #define DESKTOP_H
 
-#include "learnos.h"
+#include "kovalen.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "gfx/damage.h"
@@ -85,7 +85,7 @@
 #define COMPOSE_MIN_MS      8       /* frame pacing: at most ~120 per second */
 #define CLOSE_GRACE_MS      4000    /* then a second click on X ends it    */
 
-/* Shown in About LearnOS (the kernel says the same at boot). */
+/* Shown in About Kovalen (the kernel says the same at boot). */
 #define DESKTOP_VERSION     "0.1-dev (stage 8)"
 
 /* ----------------------------------------------------------- colours -- */

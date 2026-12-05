@@ -1,7 +1,7 @@
 # =============================================================================
 # GNUmakefile - how to turn our source code into a bootable ISO file.
 #
-#   make        -> build learnos.iso  (boot this in VMware)
+#   make        -> build kovalen.iso  (boot this in VMware)
 #   make test   -> build a test ISO, boot it in QEMU without a window, run
 #                  every kernel test, and report PASS or FAIL (twice: without
 #                  and with an IOMMU)
@@ -76,7 +76,7 @@ LDFLAGS := -nostdlib -static -z max-page-size=0x1000 -T linker.ld
 # REMEMBERING WHAT WENT INTO A LINK
 # Make relinks a program when one of its prerequisites is NEWER than it.
 # Deleting a source file makes nothing newer, so without help the old code
-# would stay in kernel.elf (or liblearnos.a, or a folder program) forever.
+# would stay in kernel.elf (or libkovalen.a, or a folder program) forever.
 # So each link also depends on a small "list file" naming its objects,
 # rewritten - and so made newer - only when that list actually changes.
 # Usage: $(call object_list,<list file>,<objects>) - returns the file name.
@@ -95,7 +95,7 @@ OBJECTS     := $(patsubst src/%.c,build/obj/%.o,$(C_SOURCES)) \
 #   - no -mcmodel=kernel: they live at 0x400000, in the lower half
 #   - floating point and SSE are allowed: the kernel saves those registers
 #     for each program
-#   - -Iuser/include for learnos.h, the user library; -Iuser for the
+#   - -Iuser/include for kovalen.h, the user library; -Iuser for the
 #     graphics library's headers ("gfx/gfx.h", "look/look.h", ...)
 # They share a few files with the kernel: the ABI headers (src/abi/), the
 # string functions and the printf formatter (src/lib/), compiled again with
@@ -109,7 +109,7 @@ USER_CFLAGS := -std=gnu11 -O2 -g -Wall -Wextra -Werror \
                -Isrc -Iuser/include -Iuser -MMD -MP
 USER_LDFLAGS := -nostdlib -static -z max-page-size=0x1000 -T user/user.ld
 
-# The user library is an ARCHIVE (liblearnos.a): a bundle of object files
+# The user library is an ARCHIVE (libkovalen.a): a bundle of object files
 # from which the linker takes only those a program needs. A program that
 # never draws doesn't carry the graphics code and its ~250 KB of fonts.
 # crt0 (the program's entry point) is linked separately: every program
@@ -122,7 +122,7 @@ USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/l
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/wm/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/look/*.c))
-USER_LIB         := build/user/liblearnos.a
+USER_LIB         := build/user/libkovalen.a
 # A program is either one file (user/programs/hello.c) or, when it is big,
 # a folder of files (user/programs/desktop/*.c) linked together.
 SINGLE_PROGRAMS := $(basename $(notdir $(wildcard user/programs/*.c)))
@@ -149,7 +149,7 @@ PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
 # Keep the intermediate object files (make would delete them otherwise).
 .SECONDARY:
 
-all: learnos.iso
+all: kovalen.iso
 
 # --- step 1: C file -> object file ------------------------------------------
 build/obj/%.o: src/%.c GNUmakefile
@@ -183,8 +183,8 @@ build/obj/boot/build_info.o: src/boot/build_info.c build/kernel_name.txt \
                              $(filter-out build/obj/boot/build_info.o,$(OBJECTS)) GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $< ($(shell cat build/kernel_name.txt), $(BUILD_DATE))"
-	@gcc $(CFLAGS) -DLEARNOS_BUILD_DATE='"$(BUILD_DATE)"' \
-	    -DLEARNOS_KERNEL_NAME='"$(shell cat build/kernel_name.txt)"' -c $< -o $@
+	@gcc $(CFLAGS) -DKOVALEN_BUILD_DATE='"$(BUILD_DATE)"' \
+	    -DKOVALEN_KERNEL_NAME='"$(shell cat build/kernel_name.txt)"' -c $< -o $@
 
 # --- step 2: assembly file -> object file -----------------------------------
 build/obj/%.asm.o: src/%.asm GNUmakefile
@@ -225,7 +225,7 @@ build/user/gfx/%.o: user/gfx/%.c GNUmakefile
 	@echo "  CC   $< (user)"
 	@gcc $(USER_CFLAGS) -c $< -o $@
 
-USER_LIB_OBJECT_LIST := $(call object_list,build/lists/liblearnos,$(USER_LIB_OBJECTS))
+USER_LIB_OBJECT_LIST := $(call object_list,build/lists/libkovalen,$(USER_LIB_OBJECTS))
 
 $(USER_LIB): $(USER_LIB_OBJECTS) $(USER_LIB_OBJECT_LIST)
 	@echo "  AR   $@"
@@ -348,10 +348,10 @@ define make_iso
 	@./$(LIMINE_DIR)/limine bios-install $(2) >/dev/null 2>&1
 endef
 
-learnos.iso: build/kernel.elf build/limine.conf $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) build/firmware.list | $(LIMINE_DIR)
+kovalen.iso: build/kernel.elf build/limine.conf $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) build/firmware.list | $(LIMINE_DIR)
 	$(call make_iso,build/limine.conf,$@)
 
-build/learnos-test.iso: build/kernel.elf build/limine-test.conf $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) build/firmware.list | $(LIMINE_DIR)
+build/kovalen-test.iso: build/kernel.elf build/limine-test.conf $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) build/firmware.list | $(LIMINE_DIR)
 	$(call make_iso,build/limine-test.conf,$@)
 
 # --- automated tests ---------------------------------------------------------
@@ -364,12 +364,12 @@ build/learnos-test.iso: build/kernel.elf build/limine-test.conf $(PROGRAM_ELFS) 
 # `make test-iommu` run one of them.
 test: test-plain test-iommu host-tests
 
-test-plain: build/learnos-test.iso
-	tests/run-tests.sh build/learnos-test.iso
+test-plain: build/kovalen-test.iso
+	tests/run-tests.sh build/kovalen-test.iso
 
 # (After test-plain when both run: they share the disk images in build/.)
-test-iommu: build/learnos-test.iso | $(if $(filter test,$(MAKECMDGOALS)),test-plain)
-	TEST_IOMMU=1 tests/run-tests.sh build/learnos-test.iso
+test-iommu: build/kovalen-test.iso | $(if $(filter test,$(MAKECMDGOALS)),test-plain)
+	TEST_IOMMU=1 tests/run-tests.sh build/kovalen-test.iso
 
 # Host-side fuzzing of the disk, partition, USB and ELF parsers; adds
 # fuzz-check-storage to `make test` and the `make fuzz` target.
@@ -408,7 +408,7 @@ fuzz: fuzz-net
 # - little and lots of RAM, BIOS and UEFI, no ACPI, no PS/2, no screen, odd
 # disks, ... - and checks each boots and ends up in the desktop, or in the
 # console for the right reason. See tests/hw-matrix.sh.
-# Its ISOs differ from learnos.iso only in limine.conf: no menu timeout,
+# Its ISOs differ from kovalen.iso only in limine.conf: no menu timeout,
 # and a choice of entry or a missing desktop program.
 build/limine-matrix.conf: build/limine.conf
 	@sed 's/^timeout:.*/timeout: 0/' $< > $@
@@ -418,24 +418,24 @@ build/limine-matrix-nodesktop.conf: build/limine-matrix.conf
 	@grep -v 'boot/bin/desktop$$' $< > $@
 
 # One rule for all three ISOs (they always change together).
-build/learnos-matrix.stamp: build/limine-matrix.conf build/limine-matrix-console.conf \
+build/kovalen-matrix.stamp: build/limine-matrix.conf build/limine-matrix-console.conf \
                             build/limine-matrix-nodesktop.conf build/kernel.elf \
                             $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) build/firmware.list | $(LIMINE_DIR)
-	$(call make_iso,build/limine-matrix.conf,build/learnos-matrix.iso)
-	$(call make_iso,build/limine-matrix-console.conf,build/learnos-matrix-console.iso)
-	$(call make_iso,build/limine-matrix-nodesktop.conf,build/learnos-matrix-nodesktop.iso)
+	$(call make_iso,build/limine-matrix.conf,build/kovalen-matrix.iso)
+	$(call make_iso,build/limine-matrix-console.conf,build/kovalen-matrix-console.iso)
+	$(call make_iso,build/limine-matrix-nodesktop.conf,build/kovalen-matrix-nodesktop.iso)
 	@touch $@
 
-hw-matrix: build/learnos-matrix.stamp
+hw-matrix: build/kovalen-matrix.stamp
 	tests/hw-matrix.sh
 
 # --- optional: try it in QEMU instead of VMware -----------------------------
 # -serial stdio shows the serial port output in your terminal.
-run: learnos.iso
-	qemu-system-x86_64 -M pc -m 256M -cdrom learnos.iso -serial stdio
+run: kovalen.iso
+	qemu-system-x86_64 -M pc -m 256M -cdrom kovalen.iso -serial stdio
 
 clean:
-	rm -rf build learnos.iso
+	rm -rf build kovalen.iso
 
 distclean: clean
 	rm -rf $(LIMINE_DIR)

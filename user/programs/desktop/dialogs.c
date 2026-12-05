@@ -1,6 +1,6 @@
 /*
  * dialogs.c - the windows the desktop draws itself: message boxes, the
- * Run box, About LearnOS, and what Shut down / Restart do.
+ * Run box, About Kovalen, and what Shut down / Restart do.
  *
  * These are ordinary windows in the stack (they move, get focus, show on
  * the taskbar) but they have no program behind them: w->client is NULL,
@@ -124,7 +124,7 @@ static void run_draw(struct window *w)
     int32_t x = DIALOG_PAD + 32 + 12;
     gfx_draw_text_wrapped(s, desktop.font,
                           gfx_rect_make(x, DIALOG_PAD + 2, s->width - x - DIALOG_PAD, 40),
-                          "Type the name of a program, and LearnOS will start it for you. "
+                          "Type the name of a program, and Kovalen will start it for you. "
                           "Add a file after it to open that file.",
                           GFX_ALIGN_LEFT, TEXT_DARK);
     struct gfx_rect field = run_input_rect(w);
@@ -163,7 +163,7 @@ static void about_draw(struct window *w)
                       gfx_rgba(255, 255, 255, 0x00), GFX_VERTICAL);
     const struct icon *icon = icon_get("info");
     gfx_blend(s, DIALOG_PAD, 13, &icon->large, gfx_surface_rect(&icon->large), 255);
-    gfx_draw_text(s, desktop.font_huge, DIALOG_PAD + 60, 12, "LearnOS", TEXT_LIGHT);
+    gfx_draw_text(s, desktop.font_huge, DIALOG_PAD + 60, 12, "Kovalen", TEXT_LIGHT);
     gfx_draw_text(s, desktop.font, DIALOG_PAD + 62, 46, "Version " DESKTOP_VERSION, TEXT_LIGHT);
 
     /* Facts, as label: value rows. */
@@ -384,7 +384,7 @@ void about_open(void)
         return;
     d->buttons[0] = "OK";
     d->button_count = 1;
-    dialog_show(d, &about_ops, "About LearnOS", "info", 420,
+    dialog_show(d, &about_ops, "About Kovalen", "info", 420,
                 74 + 12 + ABOUT_ROWS * 22 + 46 + FOOTER_H);
 }
 
@@ -398,7 +398,7 @@ void power_action(unsigned action)
     int err = power(action);
     if (err < 0) {
         char text[120];
-        snprintf(text, sizeof text, "LearnOS couldn't %s: %s.",
+        snprintf(text, sizeof text, "Kovalen couldn't %s: %s.",
                  action == POWER_RESTART ? "restart" : "shut down", error_name(err));
         message_box(action == POWER_RESTART ? "Restart" : "Shut down", text, "info");
         return;

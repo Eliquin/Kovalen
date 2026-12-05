@@ -68,7 +68,7 @@ void storage_unlock(void);
 int  storage_mount_locked(struct block_device *dev, char *path_out);
 int  storage_unmount_locked(const char *path);
 /* The file system on `dev`: "FAT32", "NTFS", "exFAT" or NULL. *writable
- * (may be NULL): LearnOS can write it (FAT32). Reads the disk. */
+ * (may be NULL): Kovalen can write it (FAT32). Reads the disk. */
 const char *storage_kind(struct block_device *dev, bool *writable);
 /* A USB drive or one of its partitions? */
 bool storage_removable(const struct block_device *dev);

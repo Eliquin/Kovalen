@@ -1,4 +1,4 @@
-# LearnOS
+# Kovalen
 
 A tiny 64-bit operating system kernel, written in C (plus a little assembly)
 **for learning**. Every file is heavily commented to explain not just *what*
@@ -8,23 +8,23 @@ It only targets one machine: a virtual PC (VMware or QEMU). No real hardware
 support, no 30 million lines of drivers - just the basics, so you can
 understand all of it.
 
-> **Status: complete (v0.1 alpha, December 2026).** LearnOS did what it
+> **Status: complete (v0.1 alpha, December 2026).** Kovalen did what it
 > was built for: learning how an operating system works by writing every
 > part of one. It is no longer being developed. The code stays here as a
 > finished, working whole - read it, run it, fork it and build on it.
 > See [Where it ended](#where-it-ended) for what it became and what it
 > never got.
 
-![LearnOS starting](boot-screen.png)
+![Kovalen starting](boot-screen.png)
 
-![The LearnOS shell](screenshot.png)
+![The Kovalen shell](screenshot.png)
 
-![The LearnOS desktop: the Pantheon panel, the open-apps list and windows](desktop.png)
+![The Kovalen desktop: the Pantheon panel, the open-apps list and windows](desktop.png)
 
 ## What it can do
 
 - Boots on both BIOS and UEFI (using the [Limine](https://github.com/limine-bootloader/limine) bootloader)
-- A **boot screen**: the LearnOS logo, every boot step as it happens
+- A **boot screen**: the Kovalen logo, every boot step as it happens
   (`[  OK  ]`, `[ WARN ]`, `[FAILED]`) with details under it - CPU model and
   features, RAM, each PCI device, disks and partitions, ... - and a
   progress bar. `log` shows the messages again later; `log problems` only
@@ -137,7 +137,7 @@ understand all of it.
   history search in the shell), **Settings** (macOS
   System Preferences style: a sidebar whose search finds single settings
   and jumps to them; the desktop's layout and wallpaper - three pictures
-  come with LearnOS - with live previews; notifications and Do Not
+  come with Kovalen - with live previews; notifications and Do Not
   Disturb; the network with a connection test; sound with the volume,
   mute and a test chime; the keyboard layout; the mouse's speed,
   left-handed buttons and natural scrolling; your password and the
@@ -151,19 +151,19 @@ understand all of it.
   frame and the others
 - **Settings** the Linux way, standardised the macOS way: every program
   keeps its settings in a small text file (`/config/notepad.conf`) that
-  holds only what you changed, over LearnOS's defaults in
+  holds only what you changed, over Kovalen's defaults in
   `/res/defaults`. One library (`user/include/settings.h`) reads and writes
   them for every program - typed values, comments kept, saves that a crash
   can't damage - and the `config` command shows and changes them. On a
   FAT32 disk they are kept across restarts (Windows can read them too:
-  `LearnOS\Config` on the disk)
+  `Kovalen\Config` on the disk)
 - **One clipboard for every program**: copy text in Notepad and paste it
   in Calculator, the Run box or at the console (`clip`); copy files in
   Files and paste them in another Files window - or their paths into
   Notepad. It is kept by the kernel, so it survives the program that
   copied quitting and the desktop restarting
 - **A login screen, accounts and private homes**: you log in with a name
-  and a password (root / toor the very first time - and then LearnOS
+  and a password (root / toor the very first time - and then Kovalen
   makes you choose your own before going on); root makes more accounts
   (`users create alice`). Each account has its own home folder, which the
   kernel hides from everyone else - another user's home isn't "locked",
@@ -431,7 +431,7 @@ src/
   test/               the test framework
   limine.h            the bootloader's official header
 user/
-  include/learnos.h   the C library for programs (system calls, printf, malloc)
+  include/kovalen.h   the C library for programs (system calls, printf, malloc)
   lib/                its implementation, and crt0.asm, where programs start;
                       settings.c and settings_format.c (settings.h)
   gfx/                the graphics library: drawing, fonts, damage lists, and the
@@ -485,7 +485,7 @@ Read the files in the order the computer runs them:
 | 27 | `src/mm/vmm.c` (address spaces), `src/proc/process_memory.c` | One address space per process; memory regions |
 | 28 | `src/proc/elf.c`, `src/proc/process.c` | Loading a program file; the life of a process, from spawn to zombie |
 | 29 | `src/proc/object.c`, `shm.c`, `port.c` | Handles with rights; shared memory; message ports |
-| 30 | `user/lib/crt0.asm`, `user/include/learnos.h`, `user/lib/*.c` | The other side: a C library for programs, `malloc` |
+| 30 | `user/lib/crt0.asm`, `user/include/kovalen.h`, `user/lib/*.c` | The other side: a C library for programs, `malloc` |
 | 31 | `user/programs/*.c` | Programs! Start with `hello.c` and `crashme.c` |
 | 32 | `src/drivers/pci.c` | Finding the devices: the PCI bus, configuration space, BARs |
 | 33 | `src/drivers/ahci.c` | **A real disk driver:** command lists, DMA, interrupts, error recovery |
@@ -624,40 +624,40 @@ Read the files in the order the computer runs them:
 
 ## Run it in VMware Workstation (Windows)
 
-You only need the file `learnos.iso`.
+You only need the file `kovalen.iso`.
 
 1. **File → New Virtual Machine… → Typical**.
-2. Choose **Installer disc image file (iso)** and select `learnos.iso`.
+2. Choose **Installer disc image file (iso)** and select `kovalen.iso`.
    VMware will say it can't detect the operating system - that's expected.
 3. Guest operating system: **Other**, version **Other 64-bit**.
-4. Name it `LearnOS`. Any disk size will do (1 GB is plenty); the next step
+4. Name it `Kovalen`. Any disk size will do (1 GB is plenty); the next step
    makes sure it is the right kind.
 5. Click **Customize Hardware…**:
    - Memory: 256 MB is plenty.
-   - Processors: any number works (LearnOS uses every core, up to 64).
+   - Processors: any number works (Kovalen uses every core, up to 64).
      `cpus` in the shell shows what each one does.
-   - **The hard disk must be SATA** - LearnOS has a SATA (AHCI) driver only.
+   - **The hard disk must be SATA** - Kovalen has a SATA (AHCI) driver only.
      For "Other 64-bit" VMware usually creates an IDE or SCSI disk: select
      **Hard Disk** and **Remove** it, then **Add… → Hard Disk → SATA →
      Create a new virtual disk**, 1 GB, *Store as a single file*.
    - **Add… → Serial Port → Use output file**, e.g.
-     `C:\Users\<you>\Documents\learnos-serial.txt`.
+     `C:\Users\<you>\Documents\kovalen-serial.txt`.
      The kernel writes its log there, so you can read it even after a crash.
 6. Finish, then **Power on**. The boot screen lists every step and what it
    found. If everything is `[  OK  ]` the desktop starts after a moment; if a
    step reports a problem the screen stays up (up to 15 seconds, any key
    continues) so you can read it. `log` shows all the messages again,
    `log problems` only the warnings. (To skip the pause, add
-   `cmdline: nopause` under `/LearnOS` in `limine.conf`.)
+   `cmdline: nopause` under `/Kovalen` in `limine.conf`.)
 7. Click inside the VM window to type. The mouse doesn't need to be
-   captured: LearnOS uses VMware's absolute pointer, so it simply follows
-   your mouse over the window (you see LearnOS's own arrow there). If the
+   captured: Kovalen uses VMware's absolute pointer, so it simply follows
+   your mouse over the window (you see Kovalen's own arrow there). If the
    keyboard is captured, **Ctrl+Alt** gives it back to Windows.
 
-**Keyboard layout.** LearnOS starts with the US layout. If your keyboard is
+**Keyboard layout.** Kovalen starts with the US layout. If your keyboard is
 different, type `keymap` to see the choices and e.g. `keymap de` (also `uk`,
 `fr`, `es`) to switch. Accent keys work as on Windows: ^ then e types ê.
-`input` shows what LearnOS found (keyboard, mouse type, VMware pointer) and
+`input` shows what Kovalen found (keyboard, mouse type, VMware pointer) and
 `run inputtest` shows every key and mouse event as it happens (Esc stops it).
 
 In the shell, **Up/Down** bring back earlier commands, **Left/Right**,
@@ -762,7 +762,7 @@ clip > copy.txt               write it into a file (>> adds)
 clip clear                    empty it
 ```
 
-**Logging in.** LearnOS starts at a login screen. The first time there is
+**Logging in.** Kovalen starts at a login screen. The first time there is
 one account, the administrator: name **root**, password **toor**. Logging
 in with it, the screen asks at once for a new password of your own (at
 least 4 characters, not `toor`), twice, and only then goes on to the
@@ -786,15 +786,15 @@ programs start, where Files opens and where its settings live
 the kernel hides it from everyone else but root: logged in as alice,
 `/home` holds `alice` and nothing else, and `/home/bob/notes.txt` - by any
 spelling, through `..`, by its short 8.3 name or through `/disk` - is "not
-found". On the FAT32 disk the homes are `LearnOS/Home` (the accounts file
-is `LearnOS/System/accounts`, root's alone); the first time LearnOS uses a
+found". On the FAT32 disk the homes are `Kovalen/Home` (the accounts file
+is `Kovalen/System/accounts`, root's alone); the first time Kovalen uses a
 disk it moves the files already on it into root's home. Without a disk,
 homes and accounts live in memory until shutdown. Logging out ends your
 programs and empties the clipboard and `/tmp`.
 
 **Accounts.** The system's files (`/`, `/bin`, `/res`) are root's and can
 be read but not changed; your home is yours. At the console the prompt
-shows who you are: `alice@learnos>`, and a red `root@learnos#` for root.
+shows who you are: `alice@kovalen>`, and a red `root@kovalen#` for root.
 
 ```
 whoami, id                    who am I (uid=1000(alice) gid=1000(alice))
@@ -814,14 +814,14 @@ and `passwd` alike, and a try that comes too early is not even looked at
 (the login screen shows "Try again in 8 s" and counts down). An unknown
 name waits and takes as long as a wrong password, so neither tells a
 guesser anything. Every wrong password is in the security log. FAT32 has no owners of its own: on the system disk the
-owner comes from where a file is (in `LearnOS/Home/alice`: alice's), on any
+owner comes from where a file is (in `Kovalen/Home/alice`: alice's), on any
 other FAT32 disk - a USB stick - everything belongs to whoever is logged
 in. `chmod` there sets or clears the read-only attribute, which Windows
 sees too. What this does not protect against: someone who takes the disk
 to another computer - the files are not encrypted.
 
 **Where programs may come from.** A program starts only from `/bin` (the
-boot image, which nothing can change while LearnOS runs) or from a place
+boot image, which nothing can change while Kovalen runs) or from a place
 root allowed. A program copied to `/tmp`, into a home or onto a USB
 stick is refused with "programs may not run from this place", for root
 too - so a program someone tricks you into downloading can't simply be
@@ -840,7 +840,7 @@ sudo run security log 20      the last 20 security events
 
 An allowed place is tied to the disk it was on: a stick mounted at the
 same path later is not trusted. The list is kept in
-`LearnOS/System/exec-policy`.
+`Kovalen/System/exec-policy`.
 
 **The security service.** `securityd` is started by the kernel at boot,
 as root, and marked protected: no program can end it, not even root's
@@ -852,7 +852,7 @@ minute the kernel does its work itself and says so. Logging in never
 depends on it: the kernel checks passwords.
 
 **If you lock yourself out.** Each safety has a way back, for whoever
-sits at the keyboard before LearnOS starts: in the boot menu press `e`
+sits at the keyboard before Kovalen starts: in the boot menu press `e`
 on the entry and add to the `cmdline:` line -
 
 ```
@@ -867,8 +867,8 @@ They are never in the menu by default, and a program can't set them: only
 the bootloader at the keyboard can.
 
 **The console instead.** The boot menu (3 seconds) has a second entry,
-*LearnOS (console only)*: the same system, but it stays at the text
-console with the shell. LearnOS also falls back to the console by itself
+*Kovalen (console only)*: the same system, but it stays at the text
+console with the shell. Kovalen also falls back to the console by itself
 when the desktop can't run - no usable screen, or a desktop that keeps
 crashing - and says why (`log` shows the `Session:` lines).
 Programs like `imgview` and `gfxdemo` also work without the desktop
@@ -881,7 +881,7 @@ When you change the code, rebuild the ISO and just restart the VM. VMware
 reads the ISO again on every boot.
 
 **The first time, format the disk.** A new virtual disk is empty. In
-LearnOS:
+Kovalen:
 
 ```
 disks                  shows the disk, e.g. "sata0  1.0 GiB  VMware Virtual SATA Hard Drive"
@@ -927,7 +927,7 @@ The build uses Linux tools. On Windows 10 the easiest way is **WSL**
    ```
 
    The first build downloads the Limine bootloader automatically.
-4. This creates `learnos.iso`. Your Windows drives are under `/mnt/`, e.g.
+4. This creates `kovalen.iso`. Your Windows drives are under `/mnt/`, e.g.
    `/mnt/c/Users/<you>/`, so you can keep the project there and point VMware
    at the ISO directly.
 
@@ -992,7 +992,7 @@ mode, and report through their exit code.
 
 The test machine gets two SATA disks. One holds a FAT32 volume made **by
 Linux's** `mkfs.fat`: the kernel must mount it, read a file and write one,
-and afterwards Linux's `fsck.fat` must find the volume clean - so what LearnOS
+and afterwards Linux's `fsck.fat` must find the volume clean - so what Kovalen
 writes is checked by someone else's code. The other is a scratch disk the
 SATA driver tests write to. (These need `dosfstools` and `mtools`; without
 them the host-made disk is skipped.) A third disk is shaped like a Windows
@@ -1000,12 +1000,12 @@ laptop's (`tests/make-test-disk.sh`, made with Linux's `mkntfs`, `ntfs-3g`
 and `mkfs.exfat`): FAT32, NTFS and exFAT partitions full of compressed,
 sparse and fragmented files and folders of thousands of names. It is
 attached twice, as an NVMe SSD and as a USB disk, and every file must read
-back exactly as Linux wrote it. Inside LearnOS, `run filetest /disk`
+back exactly as Linux wrote it. Inside Kovalen, `run filetest /disk`
 tests the file system calls on the disk from a user program.
 
 The disk manager gets two more SATA disks of its own. Kernel tests make a
 GPT on one and an MBR on the other, create and format partitions on them,
-and afterwards Linux checks LearnOS's work: `sgdisk -v` must find no
+and afterwards Linux checks Kovalen's work: `sgdisk -v` must find no
 problem in the GPT (both copies, the CRCs, the protective MBR), `sgdisk -i`
 and `sfdisk --dump` must show the partitions where they were asked for, and
 `fsck.fat` and `mtype` must find clean volumes with the file written into
@@ -1080,7 +1080,7 @@ Stack trace (most recent call first):
   #1  0xffffffff8002fd9b  session_start+0x3b
   ...
 --- context ---
-LearnOS 0.1-dev (stage 8), built ...; up 10.307 s
+Kovalen 0.1-dev (stage 8), built ...; up 10.307 s
 Thread 'main' (a kernel thread)
 Page allocator: 505 MiB managed, 500 MiB available; in use 4.1 MiB, peak 16 MiB
 Kernel heap:   ...
@@ -1109,7 +1109,7 @@ the source line, use `addr2line -e build/user/bin/<program> <address>`.
 
 ## Where it stands
 
-LearnOS reached **v0.1 alpha** and is still growing; [PLAN.md](PLAN.md)
+Kovalen reached **v0.1 alpha** and is still growing; [PLAN.md](PLAN.md)
 says how - which layer each part belongs to (kernel core, drivers,
 system services, system apps, user apps), the stages after the alpha
 (v0.2 foundations and security first), the kernel debt still owed and
@@ -1128,7 +1128,7 @@ missing or unusual hardware (among them laptop-like ones: no PIT, no
 PS/2, only USB input, NVMe and USB disks).
 
 **What it never got** - each a big project of its own, and the reason
-LearnOS stays a learning system rather than one to use every day:
+Kovalen stays a learning system rather than one to use every day:
 IPv6, TLS (so no https), Wi-Fi beyond one card (and WPA3), USB hubs, writing to NTFS and exFAT, recording sound (and
 HDMI audio), real-hardware graphics drivers,
 demand paging and copy-on-write memory, a page cache, POSIX
@@ -1162,7 +1162,7 @@ explains *why* as well as *what*, so it can be read like a book.
    `user/programs/desktop/apps.c` (with an icon in `res/`) to see it in the
    launcher and the Start menu.
 9. **Write `wc` as a program**: count the lines, words and bytes of a file
-   with `file_open` and `file_read` (see `user/include/learnos.h`), then
+   with `file_open` and `file_read` (see `user/include/kovalen.h`), then
    `run wc /disk/notes.txt`. Programs can be run from the disk too:
    `run /disk/myprog`.
 
@@ -1179,7 +1179,7 @@ The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
 
 ## License
 
-LearnOS is released under the [MIT License](LICENSE). The parts listed
+Kovalen is released under the [MIT License](LICENSE). The parts listed
 under Credits keep their own licenses: the Limine bootloader (BSD), the
 fonts (public domain, SIL OFL 1.1, Apache 2.0). Intel's Wi-Fi firmware is
 not part of this repository: `tools/fetch_firmware.sh` downloads it, with

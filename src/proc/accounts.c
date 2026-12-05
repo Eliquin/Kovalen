@@ -277,7 +277,7 @@ static int parse_store(const char *text, size_t size, struct account *out)
 static size_t format_store(const struct account *accounts, char *out, size_t size)
 {
     size_t n = (size_t)ksnprintf(out, size,
-                                 "# LearnOS accounts - written by the kernel (users, passwd).\n"
+                                 "# Kovalen accounts - written by the kernel (users, passwd).\n"
                                  "# name:uid:gid:iterations:salt:PBKDF2-HMAC-SHA256\n");
     for (size_t i = 0; i < ACCOUNT_LIST_MAX && n < size; i++) {
         const struct account *a = &accounts[i];
@@ -308,7 +308,7 @@ static struct cred as_root(bool *switched)
  * store_lock held. Write `accounts` to the store. The security service
  * writes it (the whole file to "accounts.new", then renamed over
  * "accounts"); if the service is not running, the kernel does the same
- * itself (security/store.c) - and while LearnOS runs, nobody else may
+ * itself (security/store.c) - and while Kovalen runs, nobody else may
  * change the file at all, root's programs included.
  */
 static int save_locked(const struct account *accounts)
@@ -517,7 +517,7 @@ int account_check_password(const char *name, const char *password, struct cred *
     if (exists && a.default_password) {
         /* Same work as a real check, then the plain comparison. */
         uint8_t ignored[HASH_SIZE];
-        pbkdf2_sha256(password, length, "learnos-default", 15, iterations_for_new(),
+        pbkdf2_sha256(password, length, "kovalen-default", 15, iterations_for_new(),
                       ignored, sizeof ignored);
         size_t n = sizeof ACCOUNT_DEFAULT_ROOT_PASSWORD - 1;
         ok = length == n && constant_time_equal(password, ACCOUNT_DEFAULT_ROOT_PASSWORD, n);

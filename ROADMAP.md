@@ -1,4 +1,4 @@
-# LearnOS Roadmap
+# Kovalen Roadmap
 
 > **Status (December 2026): v0.1 alpha reached, development continues.**
 > How the work is ordered from here - the layers (kernel, drivers, system
@@ -406,7 +406,7 @@ monolithic - see the kernel-types discussion in the project history.)
       (`settings.h`): typed INI text files, the user's changes in
       `/config/<program>.conf` over read-only defaults in `/res/defaults`;
       atomic, merging saves that survive crashes and concurrent writers;
-      `/config` lives on the FAT32 disk (`LearnOS/Config`, kept across
+      `/config` lives on the FAT32 disk (`Kovalen/Config`, kept across
       restarts) or in RAM without one; the `config` tool (like macOS
       `defaults`); the desktop, Notepad, Files and Task Manager use it
 - [x] **Accounts and file permissions**, Unix style: owner, group and
@@ -447,10 +447,10 @@ monolithic - see the kernel-types discussion in the project history.)
       `/tmp`. Passwords as salted PBKDF2-HMAC-SHA-256 (30000 rounds),
       compared in constant time, a growing wait after wrong ones; random
       salts from RDRAND mixed with input timing. Accounts in
-      `LearnOS/System/accounts` on the FAT32 disk (written atomically) or
+      `Kovalen/System/accounts` on the FAT32 disk (written atomically) or
       in RAM. `/home/NAME` per account, `/config` = its `Settings`; the
       kernel hides other users' homes (FAT: owners by position in
-      `LearnOS/Home`, found by cluster so no spelling or 8.3 alias gets
+      `Kovalen/Home`, found by cluster so no spelling or 8.3 alias gets
       around it; ramfs: a private top folder) and every path needs x on
       each folder above it. Shell `users create|delete`, `passwd`,
       `logout`; `su` and `sudo` ask for passwords. Bypass tests in
@@ -486,7 +486,7 @@ monolithic - see the kernel-types discussion in the project history.)
       Storage scans one folder per step and opens Disks. Nothing slow
       runs on the UI path: each page's `work()` does one short step and a
       spinner shows it. Not done: key repeat (the PS/2 keyboard repeats by
-      itself; LearnOS can't set its rate yet) and default apps (Files
+      itself; Kovalen can't set its rate yet) and default apps (Files
       reads no such setting yet)
 - [x] **One look for the apps** (`user/look/look.h`): the desktop's dark,
       flat Pantheon palette and the common controls (button, text field,
@@ -569,7 +569,7 @@ monolithic - see the kernel-types discussion in the project history.)
 
 ## What next: priorities (most important first)
 
-Decided together after LearnOS first ran on the real laptop. One at a
+Decided together after Kovalen first ran on the real laptop. One at a
 time, each finished, tested and documented before the next.
 
 1. [x] **Right-click menus and Properties with permissions** (above)
@@ -599,7 +599,7 @@ time, each finished, tested and documented before the next.
 
 ## Real hardware: a 2021 laptop (Lenovo Legion 5 15IMH6)
 
-Making LearnOS run on a real modern laptop, one blocker at a time.
+Making Kovalen run on a real modern laptop, one blocker at a time.
 
 - [x] A clock without the PIT: the local APIC timer, measured against the
       ACPI PM timer (or the CPU's crystal frequency), drives the tick on
@@ -655,7 +655,7 @@ may touch, written without the laptop. On the first boot of a v0.2 ISO:
    devices and are left reaching all memory (debt K64).
 
 **If it breaks booting** (hangs at step 72 or 98, or a device stops
-working): in the Limine menu choose **LearnOS (DMA isolation off)**, which
+working): in the Limine menu choose **Kovalen (DMA isolation off)**, which
 boots with `iommu=off` and leaves the IOMMU exactly as the firmware left
 it. To try the middle way, press E on the first entry and add a line
 `cmdline: iommu=lax` (drivers keep private memory, nothing is blocked at
@@ -754,7 +754,7 @@ drivers, input, lib, boot, shell; S6's file-system and USB part)**
       rate. `security check`, `security disallow`; KTESTs, `sectest`
 - [x] **The security service** (S4): `securityd`, started by the kernel
       at boot and marked protected - no program, root's included, can
-      end it; the only writer of `LearnOS/System` (accounts, execution
+      end it; the only writer of `Kovalen/System` (accounts, execution
       policy, `security.log`, rotated at 256 KiB); restarted after a
       crash, given up after three in a minute (the kernel then writes
       the store itself). The security log in memory and on disk

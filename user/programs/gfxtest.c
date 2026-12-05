@@ -11,7 +11,7 @@
  * text measuring and wrapping, UTF-8, BMP round trips - and the display
  * tests attack the system calls with bad arguments, like syscalltest.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "gfx/bmp.h"

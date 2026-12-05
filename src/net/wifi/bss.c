@@ -11,7 +11,7 @@
  * SECURITY, from the elements:
  *   RSN element (48)       WPA2/WPA3: lists the group cipher, the pairwise
  *                          ciphers, the key management ("AKM") suites and
- *                          capabilities. LearnOS does AKM 2 (PSK) with
+ *                          capabilities. Kovalen does AKM 2 (PSK) with
  *                          CCMP, without required management frame
  *                          protection (802.11w).
  *   WPA element (221, 00-50-F2 type 1)   the old WPA (TKIP): not supported

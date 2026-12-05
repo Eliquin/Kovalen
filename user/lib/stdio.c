@@ -11,7 +11,7 @@
  * (src/lib/format.c), compiled again for user mode: one implementation,
  * tested once.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "lib/line_edit.h"
 #include "lib/format.h"
 

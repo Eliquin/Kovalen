@@ -1,5 +1,5 @@
 /*
- * settings - LearnOS's Settings app (System Preferences).
+ * settings - Kovalen's Settings app (System Preferences).
  *
  *   settings              open it, on the page it was left on
  *   settings PAGE         open it on a page: appearance, wallpaper,

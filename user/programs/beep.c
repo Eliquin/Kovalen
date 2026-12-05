@@ -8,7 +8,7 @@
  * Waits until the sound has been played. Exit code 0; 1 for a wrong
  * argument or an error; 2 if there is no sound device.
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 int main(int argc, char **argv)
 {

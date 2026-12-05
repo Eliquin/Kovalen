@@ -4,7 +4,7 @@
  * PERFORMANCE NOTE
  * memcpy, memset and memmove are called constantly (copying buffers,
  * clearing pages, scrolling the screen), so they are worth making fast -
- * on real CPUs AND under emulation, where LearnOS spends most of its life
+ * on real CPUs AND under emulation, where Kovalen spends most of its life
  * (QEMU without hardware virtualisation, and every test run).
  *
  * The obvious tiny version is `rep movsb` / `rep stosb`: on modern CPUs

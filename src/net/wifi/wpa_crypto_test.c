@@ -168,7 +168,7 @@ KTEST(ccmp_qos_frame)
 {
     uint8_t tk[16], header[26], out[44 + 16], back[44];
     char h[2 * sizeof out + 1];
-    const char *plain = "LearnOS QoS data frame, TID 5, through CCMP.";
+    const char *plain = "Kovalen QoS data frame, TID 5, through CCMP.";
     unhex("c97c1f67ce371185514a8a19f2bdd52f", tk);
     unhex("884900000fd2e128a57c5030f1844408abaea5b8fcba12342500", header);
     ccmp_encrypt(tk, 0x0102030405ULL, 0, header, 26, (const uint8_t *)plain, 44, out);

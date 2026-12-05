@@ -11,7 +11,7 @@
  * removes their files again. The defaults layer is checked with the real
  * /res/defaults/desktop.conf, which it only reads.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "settings.h"
 
 #define DOMAIN        "settingstest"

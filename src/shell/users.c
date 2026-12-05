@@ -481,7 +481,7 @@ int chmod_parse(const char *spec, unsigned current, unsigned *out)
             mode = mode * 8 + (unsigned)(*p - '0');
         }
         if (mode & ~(unsigned)FILE_MODE_BITS)
-            return -EINVAL;            /* setuid/setgid: LearnOS has neither */
+            return -EINVAL;            /* setuid/setgid: Kovalen has neither */
         *out = mode;
         return 0;
     }

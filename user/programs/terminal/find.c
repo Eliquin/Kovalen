@@ -19,7 +19,7 @@
  * again when finder_stale() says so (not more than a few times a second
  * while output streams in) and the CURRENT match stays the same text.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "terminal.h"
 
 /* The longest logical line searched (rows joined by wrapping). */

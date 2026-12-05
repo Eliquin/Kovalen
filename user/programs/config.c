@@ -1,5 +1,5 @@
 /*
- * config - look at and change settings from the command line: the LearnOS
+ * config - look at and change settings from the command line: the Kovalen
  * counterpart of macOS's `defaults` (and of editing files in ~/.config on
  * Linux, which works here too: they are plain text, see settings.h).
  *
@@ -30,7 +30,7 @@
  * Exit code: 0 done, 1 failed (or `get`: not set; `check`: problems
  * found), 2 wrong use.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "settings.h"
 
 #define DOMAINS_MAX  128
@@ -39,7 +39,7 @@
 static void usage(void)
 {
     printf("Settings of the programs, kept in " SETTINGS_FOLDER " (yours) over "
-           SETTINGS_DEFAULTS " (LearnOS's).\n"
+           SETTINGS_DEFAULTS " (Kovalen's).\n"
            "  config where                         where they are kept\n"
            "  config list                          the domains (programs) with settings\n"
            "  config show <domain>                 all its settings ('*': changed by you)\n"
@@ -207,14 +207,14 @@ static int cmd_where(void)
     if (fs_info(SETTINGS_FOLDER, &info) < 0) {
         printf("                (missing: settings can't be saved)\n");
     } else if (kept) {
-        printf("                on the %s disk%s%s, in the folder LearnOS/Config:\n"
+        printf("                on the %s disk%s%s, in the folder Kovalen/Config:\n"
                "                kept when the computer restarts\n",
                info.type, info.label[0] ? " " : "", info.label);
     } else {
         printf("                in memory: lost at shutdown. To keep them, give the\n"
                "                computer a FAT32 disk ('disks', 'format', 'mount').\n");
     }
-    printf("The defaults:   " SETTINGS_DEFAULTS "/<domain>.conf (part of LearnOS, read-only)\n");
+    printf("The defaults:   " SETTINGS_DEFAULTS "/<domain>.conf (part of Kovalen, read-only)\n");
     printf("A setting is looked up in yours, then in the defaults.\n");
     return 0;
 }

@@ -22,7 +22,7 @@
  * it first, exactly as the settings library saves (user/lib/settings.c
  * has the long explanation of the lock and the two renames).
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "calendar.h"
 #include "lib/time.h"
 
@@ -848,8 +848,8 @@ int cal_store_parse(struct cal_store *s, const char *text, size_t size)
 int cal_store_format(const struct cal_store *s, char **text, size_t *size)
 {
     static const char header[] =
-        "# LearnOS calendar: one event per line. The format is explained in\n"
-        "# user/include/calendar.h; lines LearnOS can't read are kept as they are.\n";
+        "# Kovalen calendar: one event per line. The format is explained in\n"
+        "# user/include/calendar.h; lines Kovalen can't read are kept as they are.\n";
     /* Two passes: measure, then write (a line is at most CAL_LINE_MAX). */
     char line[CAL_LINE_MAX + 1];
     size_t capacity = sizeof header + s->kept_size + 1;

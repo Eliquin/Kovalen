@@ -13,7 +13,7 @@
  * 3 no answer or another error. The work is the user library's resolver
  * (user/lib/dns_client.c, lib/dns.c), like every program's lookups.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "dns.h"
 
 static void usage(void)

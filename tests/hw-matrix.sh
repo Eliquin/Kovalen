@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# hw-matrix.sh - boot LearnOS on many different (virtual) machines.
+# hw-matrix.sh - boot Kovalen on many different (virtual) machines.
 #
 # `make test` checks the kernel's parts one by one, on one machine. This
 # checks the WHOLE boot - every initialisation step, then the session
@@ -37,9 +37,9 @@
 set -u
 
 OUT=build/hw-matrix
-ISO=build/learnos-matrix.iso
-ISO_CONSOLE=build/learnos-matrix-console.iso
-ISO_NODESKTOP=build/learnos-matrix-nodesktop.iso
+ISO=build/kovalen-matrix.iso
+ISO_CONSOLE=build/kovalen-matrix-console.iso
+ISO_NODESKTOP=build/kovalen-matrix-nodesktop.iso
 OVMF="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 TIMEOUT="${TIMEOUT:-120}"
 SETTLE_SECONDS=6
@@ -236,7 +236,7 @@ run_case() {
         # server; none, or an unsupported one, must be reported as such.
         if [ "$verdict" = PASS ]; then
             if [[ "$args" == *"-nic none"* || "$args" == *rtl8139* ]]; then
-                grep -q "No network adapter LearnOS can use" "$log" ||
+                grep -q "No network adapter Kovalen can use" "$log" ||
                     verdict="FAIL: no report that there is no usable network adapter"
             elif ! grep -q "Network: Intel" "$log"; then
                 verdict="FAIL: the network card was not found"

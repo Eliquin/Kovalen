@@ -56,7 +56,7 @@ KTEST(the_kernel_name_is_an_element_and_a_commit_count)
         "Hydrogen", "Helium", "Lithium", "Beryllium", "Boron", "Carbon", "Nitrogen",
         "Oxygen", "Fluorine", "Neon",
     };
-    const char *name = learnos_kernel_name;
+    const char *name = kovalen_kernel_name;
     const char *dash = strchr(name, '-');
     KCHECK(dash != NULL);
     bool known = false;

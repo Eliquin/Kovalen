@@ -11,7 +11,7 @@
  *                the changed parts into the display frame and draw the
  *                mouse pointer on top, so programs never handle pointers.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "wm/wm.h"
 #include "wm/cursor.h"
 #include "gfx/system.h"

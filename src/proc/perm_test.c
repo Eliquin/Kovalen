@@ -320,7 +320,7 @@ KTEST(bootfs_and_root_belong_to_root)
 
 /* ----------------------------------------------------------------- FAT -- */
 
-/* A FAT volume that isn't the system disk (no LearnOS/Home): a USB stick,
+/* A FAT volume that isn't the system disk (no Kovalen/Home): a USB stick,
  * say. Its files belong to whoever is logged in. */
 #define PFAT        "/tmp/ktpfat"
 #define PFAT_FILE   PFAT "/permtest.txt"

@@ -18,7 +18,7 @@
  * colour (what the prompt uses) have a contrast of at least 3:1 against
  * the background, the WCAG measure (scheme_contrast below).
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "terminal.h"
 
 const struct scheme schemes[SCHEME_COUNT] = {

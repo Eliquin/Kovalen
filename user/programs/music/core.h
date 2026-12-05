@@ -20,7 +20,7 @@
  * is itself. That leaves room above full scale for what a lossy decoder
  * overshoots; the resampler clips once, at the very end.
  *
- * NO FLOATING POINT IN THE HOT PATHS. LearnOS often runs in QEMU without
+ * NO FLOATING POINT IN THE HOT PATHS. Kovalen often runs in QEMU without
  * hardware acceleration, where every floating point instruction is
  * emulated in software and costs ten or more times an integer one. So
  * the MP3 decoder and the resampler compute in fixed point: integers that
@@ -33,12 +33,12 @@
  * refused before anything is allocated. The self-test feeds them damaged
  * files by the thousand.
  *
- * Errors follow the LearnOS convention: 0 or a negative -E... code.
+ * Errors follow the Kovalen convention: 0 or a negative -E... code.
  */
 #ifndef MUSIC_CORE_H
 #define MUSIC_CORE_H
 
-#include "learnos.h"
+#include "kovalen.h"
 #include "abi/audio.h"
 
 #define SAMPLE_ONE          (1 << 23)       /* full scale in decoder output  */
@@ -293,7 +293,7 @@ size_t resampler_out_max(const struct resampler *rs, size_t in_frames);
 /* How far the output lags behind the input, in output frames. */
 uint32_t resampler_delay(const struct resampler *rs);
 
-/* sin and cos in double precision, for tables (no libm in LearnOS). */
+/* sin and cos in double precision, for tables (no libm in Kovalen). */
 double music_sin(double x);
 double music_cos(double x);
 
@@ -302,7 +302,7 @@ double music_cos(double x);
 /*
  * The player engine (player.c): decodes ahead into a ring of ready 48 kHz
  * frames and feeds the driver from it, from the program's event loop -
- * LearnOS programs have one thread, so nothing here ever waits.
+ * Kovalen programs have one thread, so nothing here ever waits.
  *
  *   player_pump()   call it often (every ~20 ms is plenty). It tops up
  *                   the driver, then decodes for at most `budget_ms` to

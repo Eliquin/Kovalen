@@ -1,5 +1,5 @@
 /*
- * audio.c - small helpers for playing sound (learnos.h, abi/audio.h):
+ * audio.c - small helpers for playing sound (kovalen.h, abi/audio.h):
  * feeding the kernel's buffer, and making tones.
  *
  * MAKING A TONE
@@ -10,7 +10,7 @@
  * frequency (its "harmonics") and fades away exponentially: each sample a
  * tiny bit quieter than the one before.
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 /* sin(2 * pi * phase) for phase in [0, 1): range-reduced to [-pi/2, pi/2]
  * and a Taylor polynomial (error < 1e-5, far below what 16 bits hold). */

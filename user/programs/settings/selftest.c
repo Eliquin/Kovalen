@@ -427,10 +427,10 @@ static void test_shell_text(void)
 {
     char text[128];
     size_t pending;
-    strlcpy(text, "\x1b[32mroot@learnos# \x1b[37mpasswd\r\n", sizeof text);
+    strlcpy(text, "\x1b[32mroot@kovalen# \x1b[37mpasswd\r\n", sizeof text);
     size_t n = transcript_clean(text, strlen(text), &pending);
     text[n] = '\0';
-    CHECK_STR(text, "root@learnos# passwd\n");
+    CHECK_STR(text, "root@kovalen# passwd\n");
     CHECK_EQ(pending, 0);
 
     /* A colour code cut in half by a read: kept for the next one. */
@@ -446,10 +446,10 @@ static void test_shell_text(void)
     /* The folder and tab title the shell sends before each prompt (OSC 7
      * and OSC 0, ended by BEL or ESC \\) are not text. Before this, they
      * hid the prompt and every hidden-shell job timed out. */
-    strlcpy(text, "close.\n\n\x1b]7;file://learnos/\x07\x1b]0;/\x07root@learnos# ", sizeof text);
+    strlcpy(text, "close.\n\n\x1b]7;file://kovalen/\x07\x1b]0;/\x07root@kovalen# ", sizeof text);
     n = transcript_clean(text, strlen(text), &pending);
     text[n] = '\0';
-    CHECK_STR(text, "close.\n\nroot@learnos# ");
+    CHECK_STR(text, "close.\n\nroot@kovalen# ");
     CHECK_EQ(pending, 0);
     CHECK_EQ(prompt_at_end(text, n), PROMPT_SHELL);
     strlcpy(text, "a\x1b]0;title\x1b\\b", sizeof text);
@@ -467,10 +467,10 @@ static void test_shell_text(void)
     CHECK_STR(text, "keymap\n");
 
 #define PROMPT(s) prompt_at_end((s), strlen(s))
-    CHECK_EQ(PROMPT("Welcome\nroot@learnos# "), PROMPT_SHELL);
-    CHECK_EQ(PROMPT("alice@learnos> "), PROMPT_SHELL);
-    CHECK_EQ(PROMPT("say x y@learnos> "), PROMPT_NONE);     /* not a name before it */
-    CHECK_EQ(PROMPT("@learnos> "), PROMPT_NONE);            /* no name at all */
+    CHECK_EQ(PROMPT("Welcome\nroot@kovalen# "), PROMPT_SHELL);
+    CHECK_EQ(PROMPT("alice@kovalen> "), PROMPT_SHELL);
+    CHECK_EQ(PROMPT("say x y@kovalen> "), PROMPT_NONE);     /* not a name before it */
+    CHECK_EQ(PROMPT("@kovalen> "), PROMPT_NONE);            /* no name at all */
     CHECK_EQ(PROMPT("Current password: "), PROMPT_CURRENT);
     CHECK_EQ(PROMPT("root's password: "), PROMPT_ADMIN);
     CHECK_EQ(PROMPT("alice's password: "), PROMPT_OTHER);
@@ -481,17 +481,17 @@ static void test_shell_text(void)
 #undef PROMPT
 
     char answer[80];
-    const char *t = "root@learnos# passwd\nNew password: \nThe same again: \n"
-                    "The password of root was changed.\nroot@learnos# ";
+    const char *t = "root@kovalen# passwd\nNew password: \nThe same again: \n"
+                    "The password of root was changed.\nroot@kovalen# ";
     transcript_answer(t, strlen(t), answer, sizeof answer);
     CHECK_STR(answer, "The password of root was changed.");
-    t = "alice@learnos> passwd\nCurrent password: \nWrong password.\n\nalice@learnos> ";
+    t = "alice@kovalen> passwd\nCurrent password: \nWrong password.\n\nalice@kovalen> ";
     transcript_answer(t, strlen(t), answer, sizeof answer);
     CHECK_STR(answer, "Wrong password.");
-    t = "root@learnos# true\nroot@learnos# ";       /* no output at all */
+    t = "root@kovalen# true\nroot@kovalen# ";       /* no output at all */
     transcript_answer(t, strlen(t), answer, sizeof answer);
     CHECK_STR(answer, "");
-    t = "root@learnos# keymap de\nKeyboard layout: de (German (QWERTZ))\nroot@learnos# ";
+    t = "root@kovalen# keymap de\nKeyboard layout: de (German (QWERTZ))\nroot@kovalen# ";
     transcript_answer(t, strlen(t), answer, 12);    /* cut to the buffer */
     CHECK_STR(answer, "Keyboard la");
 }
@@ -499,14 +499,14 @@ static void test_shell_text(void)
 /* `info`'s output, as the hidden shell gets it. */
 static void test_info(void)
 {
-    const char *t = "LearnOS shell. Type 'help' to see what you can do, 'exit' to close.\n\n"
-                    "root@learnos# info\n"
-                    "LearnOS 0.1-dev (stage 8) - a small x86_64 learning kernel\n"
+    const char *t = "Kovalen shell. Type 'help' to see what you can do, 'exit' to close.\n\n"
+                    "root@kovalen# info\n"
+                    "Kovalen 0.1-dev (stage 8) - a small x86_64 learning kernel\n"
                     "Built:    Dec  4 2026 10:12:00\n"
                     "CPU:      QEMU Virtual CPU\n"
                     "Machine:  QEMU\n"
                     "Firmware: UEFI, started by Limine 8.0\n"
-                    "root@learnos# ";
+                    "root@kovalen# ";
     size_t n = strlen(t);
     char out[64];
     CHECK(info_version(t, n, out, sizeof out));
@@ -522,9 +522,9 @@ static void test_info(void)
     CHECK(!transcript_field(t, n, "Built:", out, 0));       /* no room at all */
     CHECK(info_version(t, n, out, 4));
     CHECK_STR(out, "0.1");
-    const char *none = "LearnOS shell. Type 'help'.\nroot@learnos# ";
+    const char *none = "Kovalen shell. Type 'help'.\nroot@kovalen# ";
     CHECK(!info_version(none, strlen(none), out, sizeof out));
-    CHECK(!info_version("LearnOS  - x", 12, out, sizeof out));  /* no version */
+    CHECK(!info_version("Kovalen  - x", 12, out, sizeof out));  /* no version */
     CHECK(!info_version("", 0, out, sizeof out));
 }
 

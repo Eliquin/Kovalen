@@ -20,7 +20,7 @@
 #ifndef CALAPP_H
 #define CALAPP_H
 
-#include "learnos.h"
+#include "kovalen.h"
 #include "calendar.h"
 #include "settings.h"
 #include "clipboard.h"

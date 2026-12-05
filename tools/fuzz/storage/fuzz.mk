@@ -30,7 +30,7 @@ FUZZ_DIR     := build/fuzz
 FUZZ_SRC     := tools/fuzz/storage
 FUZZ_SAN     := -fsanitize=address,undefined -fno-sanitize-recover=all
 FUZZ_BASE    := -g -O1 -std=gnu11 -fno-omit-frame-pointer -Isrc -I$(FUZZ_SRC) \
-                -D_GNU_SOURCE -DLEARNOS_HOST_FUZZ $(FUZZ_SAN) -Wall -Wno-unused-function
+                -D_GNU_SOURCE -DKOVALEN_HOST_FUZZ $(FUZZ_SAN) -Wall -Wno-unused-function
 # Code under test is instrumented for coverage; the driver and shim are not
 # (their edges would only be noise for the coverage guidance). gcc knows
 # trace-pc, clang the finer trace-pc-guard; driver.c takes either.

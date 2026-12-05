@@ -20,7 +20,7 @@
  * mistake here can mean a black screen or a machine that won't boot. So:
  *   - Anything odd in the DMAR table, in a unit's capabilities, or in what
  *     the firmware left switched on: that unit stays OFF, with a log line
- *     saying why. "Off" is how LearnOS always ran.
+ *     saying why. "Off" is how Kovalen always ran.
  *   - Every register wait has a time limit. A unit that stops answering
  *     after translation is on is switched off again (best effort), and its
  *     devices carry on untranslated. That never breaks a driver, because
@@ -28,7 +28,7 @@
  *     with translation off it is still right.
  *   - The unit that guards only the integrated graphics is never switched
  *     on: the firmware's screen (Limine's framebuffer, and the GPU's own
- *     "stolen" memory) is scanned out by it, and LearnOS has no graphics
+ *     "stolen" memory) is scanned out by it, and Kovalen has no graphics
  *     driver that could tell us everything it needs. Identity-mapping
  *     the framebuffer alone would not be enough (the GPU also reads its
  *     page tables, the GTT, from stolen memory - which an RMRR names on
@@ -899,7 +899,7 @@ static const char *unit_start(struct unit *u)
     }
     wr32(u, REG_FSTS, rd32(u, REG_FSTS) & FSTS_CLEARABLE);
     if (old > 0)
-        klog_detail("IOMMU %s: %zu fault record(s) from before LearnOS cleared", u->name, old);
+        klog_detail("IOMMU %s: %zu fault record(s) from before Kovalen cleared", u->name, old);
 
     if (!global_command(u, GCMD_TE, true)) {
         (void)global_command(u, GCMD_TE, false);
@@ -986,7 +986,7 @@ static void assign_devices(void)
         u->graphics_only = !u->desc->include_all && guarded > 0 && displays == guarded;
         if (u->desc->segment != 0) {
             u->refused = true;
-            klog_info("IOMMU %s: PCI segment %u, which LearnOS does not scan; left off",
+            klog_info("IOMMU %s: PCI segment %u, which Kovalen does not scan; left off",
                       u->name, u->desc->segment);
         } else if (hidden) {
             /* Their DMA would carry the bridge's id, which has no context

@@ -30,7 +30,7 @@
 #ifndef CALC_UI_H
 #define CALC_UI_H
 
-#include "learnos.h"
+#include "kovalen.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "wm/wm.h"

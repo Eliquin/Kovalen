@@ -17,7 +17,7 @@
  *   spin       four threads burning CPU forever (suspend, priorities)
  *   suspendparent  try to suspend its own parent: must be refused
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 static int failures;
 

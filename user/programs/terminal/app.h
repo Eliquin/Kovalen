@@ -10,7 +10,7 @@
 #ifndef TERMINAL_APP_H
 #define TERMINAL_APP_H
 
-#include "learnos.h"
+#include "kovalen.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "look/look.h"

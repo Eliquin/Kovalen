@@ -250,7 +250,7 @@ static void note_unsupported(const struct pci_device *pci)
         strlcpy(unsupported[unsupported_count], name, NET_NAME_MAX);
     unsupported_count++;
     klog_info("%s at %02x:%02x.%u: present, not supported (no driver)%s", name, pci->bus,
-              pci->slot, pci->function, wifi ? "; LearnOS has no driver for this Wi-Fi card" : "");
+              pci->slot, pci->function, wifi ? "; Kovalen has no driver for this Wi-Fi card" : "");
 }
 
 size_t netdev_unsupported_count(void)
@@ -300,7 +300,7 @@ void netdev_init(void)
     }
     init_done = true;
     if (netdev_count() == 0) {
-        klog_info("No network adapter LearnOS can use%s", failed ? " (one failed to start)" : "");
+        klog_info("No network adapter Kovalen can use%s", failed ? " (one failed to start)" : "");
         return;
     }
     start_net_thread();

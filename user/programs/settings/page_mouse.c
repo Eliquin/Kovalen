@@ -19,7 +19,7 @@
  * WHAT ISN'T HERE
  * A virtual machine's absolute pointer (VMware's, QEMU's USB tablet)
  * is wherever the pointer of the computer around it is; its speed is
- * set there, not here - the page says when that is the pointer in use. LearnOS has no touchpad driver
+ * set there, not here - the page says when that is the pointer in use. Kovalen has no touchpad driver
  * (a touchpad works as a PS/2 mouse), so there are no tap-to-click or
  * two-finger settings: they would do nothing.
  *
@@ -204,7 +204,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     const char *values[] = { mouse, events, lost, "works as a mouse" };
     y = draw_table(s, x, y, w, labels, values, 4);
     y = draw_note(s, x, y, w,
-                  "LearnOS has no touchpad driver: a laptop's touchpad works as a PS/2 mouse, "
+                  "Kovalen has no touchpad driver: a laptop's touchpad works as a PS/2 mouse, "
                   "so tapping and two-finger gestures are not available.");
     return y - area.y;
 }

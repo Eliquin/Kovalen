@@ -1,5 +1,5 @@
 /*
- * user.ld - memory layout of a LearnOS user program.
+ * user.ld - memory layout of a Kovalen user program.
  *
  * The kernel's ELF loader (src/proc/elf.c) is strict: every segment must be
  * either writable or executable, never both (W^X), and no two segments may

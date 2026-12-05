@@ -10,7 +10,7 @@
  * whose program has closed it but which TCP still has to finish (sending
  * the last data, TIME_WAIT) shows "-" as its program.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "sockets.h"
 
 struct filter {

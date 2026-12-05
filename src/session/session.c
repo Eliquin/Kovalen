@@ -502,7 +502,7 @@ static void login_console(void)
                 "a new one)\n");
     for (;;) {
         shell_color(SHELL_WHITE);
-        kprintf("LearnOS login: ");
+        kprintf("Kovalen login: ");
         shell_read_line(name, sizeof name);
         line_history_clear(&shell_session()->history);
         shell_color(SHELL_GRAY);

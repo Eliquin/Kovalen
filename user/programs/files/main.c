@@ -857,7 +857,7 @@ static void explain_spawn_error(const char *program, const char *target, int err
         snprintf(out, size, "There's no program to open \"%s\" with: /bin/%s isn't "
                  "installed.", target, program);
     else if (err == -ENOEXEC)
-        snprintf(out, size, "\"%s\" isn't a program LearnOS can run.", target);
+        snprintf(out, size, "\"%s\" isn't a program Kovalen can run.", target);
     else if (err == -EAGAIN)
         snprintf(out, size, "Too many programs are running. Close one and try again.");
     else if (err == -ENOMEM)

@@ -10,11 +10,11 @@
 #define BOOT_BUILD_INFO_H
 
 /* "2026-12-03 21:45 UTC", or "unknown" if built without the makefile. */
-extern const char learnos_build_date[];
+extern const char kovalen_build_date[];
 
 /* The kernel's name: an element of the periodic table and the number of
  * commits, "Helium-166" (GNUmakefile, KERNEL_ELEMENT). "Helium-0" if
  * built without git. */
-extern const char learnos_kernel_name[];
+extern const char kovalen_kernel_name[];
 
 #endif

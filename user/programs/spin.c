@@ -12,7 +12,7 @@
  *                 Manager's End process tree, and to see that it stays
  *                 smooth with a hundred programs)
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 int main(int argc, char **argv)
 {

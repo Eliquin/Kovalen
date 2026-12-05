@@ -8,7 +8,7 @@
  * every file call (and the errors they must give), and removes everything
  * again. Exit code = number of failures (0 = all passed).
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 static int failures;
 

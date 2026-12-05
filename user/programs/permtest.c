@@ -10,7 +10,7 @@
  * root, it checks what root may do instead. Everything it makes is in
  * /tmp/permtest-* and removed again.
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 static int failures;
 

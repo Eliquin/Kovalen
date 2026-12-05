@@ -18,7 +18,7 @@
 #include "paint.h"
 
 /* The 20 colours of the palette: a row of strong colours, a row of light
- * ones, each starting with black / white. LearnOS's own choice. */
+ * ones, each starting with black / white. Kovalen's own choice. */
 const uint32_t palette[PALETTE_COUNT] = {
     0xFF000000, 0xFF4A4A4A, 0xFF8C1C1C, 0xFFE53935, 0xFFF57C00,
     0xFFFDD835, 0xFF2E9E4B, 0xFF1E88E5, 0xFF283593, 0xFF8E24AA,

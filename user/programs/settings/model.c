@@ -562,9 +562,9 @@ enum prompt prompt_at_end(const char *text, size_t length)
         return PROMPT_AGAIN;
     if (ends_with(text, length, "password: "))
         return PROMPT_OTHER;
-    /* The command prompt: "alice@learnos> " or, for root, "root@learnos# "
+    /* The command prompt: "alice@kovalen> " or, for root, "root@kovalen# "
      * - on a line of its own. */
-    if (ends_with(text, length, "@learnos> ") || ends_with(text, length, "@learnos# ")) {
+    if (ends_with(text, length, "@kovalen> ") || ends_with(text, length, "@kovalen# ")) {
         size_t start = length;
         while (start > 0 && text[start - 1] != '\n')
             start--;
@@ -582,11 +582,11 @@ enum prompt prompt_at_end(const char *text, size_t length)
     return PROMPT_NONE;
 }
 
-/* "alice@learnos> passwd": a prompt with the command typed after it. */
+/* "alice@kovalen> passwd": a prompt with the command typed after it. */
 static bool is_command_line(const char *line, size_t n)
 {
     for (size_t i = 0; i + 10 <= n; i++)
-        if (memcmp(line + i, "@learnos> ", 10) == 0 || memcmp(line + i, "@learnos# ", 10) == 0)
+        if (memcmp(line + i, "@kovalen> ", 10) == 0 || memcmp(line + i, "@kovalen# ", 10) == 0)
             return true;
     return false;
 }
@@ -654,12 +654,12 @@ bool transcript_field(const char *text, size_t length, const char *label, char *
     return false;
 }
 
-/* `info` prints "LearnOS 0.1-dev (stage 8) - a small x86_64 learning
- * kernel"; the shell's own greeting also starts with "LearnOS " ("LearnOS
+/* `info` prints "Kovalen 0.1-dev (stage 8) - a small x86_64 learning
+ * kernel"; the shell's own greeting also starts with "Kovalen " ("Kovalen
  * shell. Type ...") - so the line wanted is the one with " - " in it. */
 bool info_version(const char *text, size_t length, char *out, size_t size)
 {
-    static const char prefix[] = "LearnOS ";
+    static const char prefix[] = "Kovalen ";
     const size_t n = sizeof prefix - 1;
     if (size == 0)
         return false;

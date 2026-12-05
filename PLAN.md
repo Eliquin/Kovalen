@@ -1,11 +1,11 @@
-# LearnOS Plan
+# Kovalen Plan
 
-This is how LearnOS is built from here on: what belongs where, who may
+This is how Kovalen is built from here on: what belongs where, who may
 depend on whom, in what order the work is done, and what "done" means.
 [ROADMAP.md](ROADMAP.md) is the list of work; this file is the set of
 rules that decides how that list is ordered and how each item is built.
 
-Why it exists: by December 2026 LearnOS had grown fast - a desktop, a
+Why it exists: by December 2026 Kovalen had grown fast - a desktop, a
 dozen apps, sound, networking - and the apps started to run ahead of the
 kernel beneath them. Each app agent found something the kernel could not
 do yet (threads inside a program, priorities, mixing sound, a list of
@@ -18,7 +18,7 @@ else stands on, so the foundation gets planned, not discovered.
 
 ## 1. The layers
 
-Every piece of LearnOS belongs to exactly one layer. The layer decides
+Every piece of Kovalen belongs to exactly one layer. The layer decides
 how much it may do, who may change it, how carefully it is tested and
 what happens when it fails.
 
@@ -33,7 +33,7 @@ what happens when it fails.
   |                            login, (future) sound mixer, Wi-Fi  |  trusted, protected
   |                            manager                             |
   +---------------------------------------------------------------+
-  |  SDK      liblearnos, gfx, wm, look, settings, calendar, the   |  the public contract
+  |  SDK      libkovalen, gfx, wm, look, settings, calendar, the   |  the public contract
   |           image and sound decoders - and src/abi/             |  for layers 2-4
   ===================== system calls (src/abi/) ==================== <- the security line
   |  Layer 1  DRIVERS AND      display, input, storage, file       |  ring 0, critical
@@ -72,7 +72,7 @@ them: if the desktop dies, the session manager restarts it. They are
 started by the system, not by the user, and (once installation exists,
 v0.3) only root may replace them.
 
-**Layer 3 - System apps.** The apps that come with LearnOS because you
+**Layer 3 - System apps.** The apps that come with Kovalen because you
 need them to look after the machine: Files, Settings, Terminal, Disks,
 Task Manager. They are ordinary programs with the rights of whoever runs
 them. When they do something powerful (format a disk, change the
@@ -170,7 +170,12 @@ never reused, even if its call is removed.
 | 72 | `SYS_FUTEX` - waiting on a word in memory, with timeout (abi/thread.h) | in use |
 | 73 | `SYS_SECURITY` - execution control, the security log, the security service's own calls (operations in `src/abi/security.h`) | in use |
 | 74 | `SYS_SCHED` - priorities, suspend and resume (abi/thread.h) | in use |
-| 75+ | free - reserve here first | |
+| 75 | `SYS_PIPE` - pipes: a pair of handles, read and write ends (v0.3 Foundation, K2) | reserved |
+| 76 | `SYS_SIGNAL` - signals: stop requests, interrupt, handlers run on return to the program (v0.3 Foundation, K3) | reserved |
+| 77 | `SYS_CLOCK` - nanosecond clocks, CPU-time clocks, precise sleep (v0.3 Foundation, K80) | reserved |
+| 78 | `SYS_MEMORY` - file mappings, protection changes, sync and advice (v0.3 Foundation, K5) | reserved |
+| 79-80 | held for the second foundation wave (MSI, mixer, frame pacing), if they need a call of their own | reserved |
+| 81+ | free - reserve here first | |
 
 v0.2 also reserves: `SYS_NET` operations 48-63 for the firewall (S6).
 Kernel object type 8 is threads (K1, in use: `KOBJECT_THREAD`). (Type 9 was reserved for the
@@ -249,6 +254,33 @@ v0.2 is done.*
    closed; `make test` passes twice in a row with no flaky checks; the
    threat model has an answer for every item; it boots and works on the
    Legion.
+
+**v0.3 Foundation - a kernel the big apps can stand on** (track K;
+started December 2026). A video player, a web browser and a mail client
+need more from the kernel than anything so far. Before the platform
+work, the kernel gets:
+1. **Memory on demand** (K5): pages given at first touch, copy-on-write,
+   file mappings through a page cache that the file reads share.
+2. **Processes talking to processes**: pipes (K2), signals and polite
+   stop requests (K3), futexes across programs in shared memory (K42), a
+   thread-safe `printf` (K43).
+3. **Precise time and a scheduler for 12 threads**: nanosecond clocks and
+   sleeps, CPU time measured by the clock (K80), run queues and locks per
+   CPU (K4).
+4. **Interrupts by message** (MSI/MSI-X) for the drivers that poll, with
+   interrupt remapping (K60) and the IOMMU fault interrupt (K65).
+5. **A sound mixer** (K8): several programs at once, volume per program,
+   resampling, and a clock of what has been played (for video sync).
+6. **Frame pacing and a window list** (K9): an event when a frame is on
+   the screen, so programs draw at the screen's rate.
+
+Parts 1-3 are the first wave, 4-6 the second; each is its own branch
+with its own tests, merged after `make test` passes twice. **Exit
+check:** one stress program maps a 1 GB file, runs 8 threads in two
+programs that share a frame ring guarded by a futex across them, passes
+data through a pipe, plays two sounds at once and draws at the screen's
+rate, with no memory lost; it passes in QEMU and on the Legion. Then the
+musl layer (below) is built on top.
 
 **v0.3 - The platform** (tracks K and A)
 **First: the base for reusing existing code** (section 7): a C library
@@ -351,7 +383,7 @@ confirming.
 | K61 | A device address is the physical address (identity mapping of each given buffer): a 32-bit-only device still needs memory below 4 GiB, and the device learns where its buffers are | S5 IOMMU | when a device needs it |
 | K62 | IOMMU invalidation is the register-based, global kind (whole cache at once, waiting each time); no queued invalidation, so every map and unmap costs a few microseconds | S5 IOMMU | if mapping shows up in profiles |
 | K63 | An IOMMU unit is left off (devices keep reaching all memory) if it is on a PCI segment other than 0, guards a device behind a conventional PCI bridge, supports no page-table depth that covers all of memory, has neither pass-through nor large pages, or the firmware turned on interrupt remapping | S5 IOMMU | when a machine needs it |
-| K64 | The graphics IOMMU unit is never turned on, and display devices (iGPU, NVIDIA GPU) keep reaching all memory: LearnOS has no GPU driver, and the firmware's framebuffer scan-out must not stop | S5 IOMMU | with a GPU driver |
+| K64 | The graphics IOMMU unit is never turned on, and display devices (iGPU, NVIDIA GPU) keep reaching all memory: Kovalen has no GPU driver, and the firmware's framebuffer scan-out must not stop | S5 IOMMU | with a GPU driver |
 | K65 | IOMMU faults are found by a kernel thread polling every 100 ms (the fault interrupt needs MSI), so a fault is reported up to 0.1 s late | S5 IOMMU | with MSI |
 | K66 | ~~The NVMe driver polls but `pci_enable` clears INTx-disable~~ Confirmed (the IOMMU test layout logged "IRQ 10 keeps firing ... masked it": the NVMe and the AHCI share it), **fixed in v0.2:** `pci_enable` leaves INTx off for every device; a driver turns it on with `pci_intx()` only after its handler is registered (AHCI, e1000, RTL8168); the NVMe also masks its interrupts in the controller (INTMS). Every `pci_enable` caller checked. KTESTs check that every polled device has INTx off; the test script fails on any "keeps firing" line | S5 IOMMU | done (v0.2) |
 | K67 | ~~AHCI's `free_port` frees port memory after "port won't stop"~~ Confirmed, **fixed in v0.2:** releasing a port stops it, then tries a port reset (COMRESET) and stops it again; a port that still won't stop keeps its DMA memory for good (counted, logged). Leaking was chosen over resetting the whole controller: an HBA reset stops every port, the boot disk's among them, to save a few KiB. Also fixed: the interrupt handler walked the port list while a failed port was being freed (now under a lock). A KTEST on fake registers checks both outcomes | S5 IOMMU | done (v0.2) |
@@ -417,7 +449,7 @@ In order of importance for one person's laptop:
    driver reaches only the buffers its driver gave it (`mm/dma.h`), and a
    device without a driver reaches nothing once the boot is over. What
    remains: the graphics devices are not isolated (K64), interrupts are
-   not remapped (K60), devices behind a unit LearnOS leaves off (K63), and
+   not remapped (K60), devices behind a unit Kovalen leaves off (K63), and
    machines without an IOMMU (VMware, plain QEMU) have no protection.
 
 **What v0.2 answers, threat by threat** (the exit check asks for an
@@ -582,7 +614,7 @@ commits in the repository: **`Helium-166`**.
 - **The number** is `git rev-list --count HEAD` at build time (merge
   commits included). It rises by itself with every commit and is the
   same on every machine. A tree built without git says `Helium-0`.
-- One string, made by the build (`learnos_kernel_name`,
+- One string, made by the build (`kovalen_kernel_name`,
   src/boot/build_info.c), is what the boot screen, the boot log, `info`,
   crash reports and Settings > About show.
 - The stage names (v0.2, v0.2.1, v0.3) stay the plan's milestones in this
@@ -590,18 +622,18 @@ commits in the repository: **`Helium-166`**.
 
 ## 7. Reusing existing code
 
-LearnOS writes its own **layers 0-2**: the kernel, the drivers, the
+Kovalen writes its own **layers 0-2**: the kernel, the drivers, the
 window system and desktop, the security service. That is the operating
 system, and the part worth learning from. **Above that, reuse is the
 default.** Codecs, picture formats, compression, cryptography, text
 shaping, HTML and CSS, databases and mail protocols took others years
 and are better tested than a fresh rewrite would be. Our apps still own
-their windows and controls, so they look and behave like LearnOS; what
+their windows and controls, so they look and behave like Kovalen; what
 they reuse is the work behind the window.
 
 Rules for every reused library:
 
-1. **Licence.** LearnOS is MIT ([LICENSE](LICENSE)). Prefer MIT, BSD,
+1. **Licence.** Kovalen is MIT ([LICENSE](LICENSE)). Prefer MIT, BSD,
    ISC, zlib or Apache 2.0. LGPL only as a library that can be replaced
    (and our changes to it published). No GPL code linked into what we
    ship. Each library's licence goes into the README's credits.

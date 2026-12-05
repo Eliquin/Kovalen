@@ -1,5 +1,5 @@
 /*
- * wifi.h - Wi-Fi in LearnOS: the station layer between a Wi-Fi driver and
+ * wifi.h - Wi-Fi in Kovalen: the station layer between a Wi-Fi driver and
  * the network stack.
  *
  * THE PIECES
@@ -12,7 +12,7 @@
  *   simulated AP of the tests)           air; the firmware does the rest
  *
  * A Wi-Fi card driven like this is a "FullMAC-lite": the firmware handles
- * the radio, timing, retries and power saving; LearnOS builds and reads
+ * the radio, timing, retries and power saving; Kovalen builds and reads
  * the 802.11 management frames (authentication, association), runs the
  * WPA2 key handshake and encrypts the data frames itself (CCMP in
  * software, net/wifi/wpa_crypto.c).
@@ -52,7 +52,7 @@ struct wifi_bss {
     uint16_t capability;
     uint16_t beacon_interval;           /* in TU (1.024 ms)                   */
     uint32_t security;                  /* NET_WIFI_SEC_*                     */
-    bool     supported;                 /* LearnOS can connect                */
+    bool     supported;                 /* Kovalen can connect                */
     bool     ht;                        /* 802.11n capable (not used yet)     */
     uint32_t group_cipher;              /* RSN suites (ieee80211.h)           */
     uint32_t pairwise_cipher;           /* the one we would use               */
@@ -74,7 +74,7 @@ bool wifi_parse_bss(const uint8_t *frame, size_t length, int signal_dbm,
 /* The first element `id` in a list of information elements, or NULL. */
 const uint8_t *wifi_find_ie(const uint8_t *ies, size_t length, uint8_t id);
 
-/* Why LearnOS can't connect to `bss` (NULL if it can). */
+/* Why Kovalen can't connect to `bss` (NULL if it can). */
 const char *wifi_unsupported_reason(const struct wifi_bss *bss);
 
 /* "WPA2-Personal", "open", "WPA3-Personal" ... */

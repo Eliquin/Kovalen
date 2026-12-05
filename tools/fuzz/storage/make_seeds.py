@@ -208,8 +208,8 @@ def fat_seeds(out):
     deeper = v.mkdir(sub, b"DEEPER     ")
     for i in range(12):
         v.file(deeper, ("F%07d" % i).encode() + b"DAT", b"x" * (i * 37), "file number %d" % i)
-    learnos = v.mkdir(v.root, b"LEARNOS    ", "LearnOS")
-    home = v.mkdir(learnos, b"HOME       ", "Home")
+    kovalen = v.mkdir(v.root, b"KOVALEN    ", "Kovalen")
+    home = v.mkdir(kovalen, b"HOME       ", "Home")
     alice = v.mkdir(home, b"ALICE      ", "alice")
     v.file(alice, b"NOTES   TXT", b"alice's notes\n")
     write(out, "seed-small", sparse(v.finish()))

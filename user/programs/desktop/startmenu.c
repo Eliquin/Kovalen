@@ -4,10 +4,10 @@
  *
  *   +--------------------------------------------------+
  *   | +----------------------------+     [user pic]    |
- *   | | [ic] Photos                |     LearnOS       |
+ *   | | [ic] Photos                |     Kovalen       |
  *   | | [ic] Graphics Demo         |     Pictures      |
  *   | | -------------------------- |     Run...        |
- *   | | [ic] (recently used)       |     About LearnOS |
+ *   | | [ic] (recently used)       |     About Kovalen |
  *   | |                            |                   |
  *   | | -------------------------- |                   |
  *   | |  >  All Programs           |                   |
@@ -317,7 +317,7 @@ static void start_draw(struct gfx_surface *s)
     /* Who is logged in (this desktop runs as them). */
     static struct account_entry me;
     if (me.name[0] == '\0' && identity(&me) < 0)
-        strlcpy(me.name, "LearnOS", sizeof me.name);
+        strlcpy(me.name, "Kovalen", sizeof me.name);
     gfx_draw_text_in(s, desktop.font_bold, gfx_rect_make(c.x + 10, c.y + 66, c.w - 20, 24),
                      me.name, GFX_ALIGN_LEFT, TEXT_LIGHT);
     for (int i = 0; i < LINK_COUNT; i++) {

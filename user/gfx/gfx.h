@@ -1,11 +1,11 @@
 /*
- * gfx.h - the LearnOS graphics library: drawing into pixel buffers.
+ * gfx.h - the Kovalen graphics library: drawing into pixel buffers.
  *
  * Programs that draw - the demo, the image viewer, and in Stage 8 the
  * window manager and every app - use this library. It runs in USER mode
  * and knows nothing about the screen: it draws into a SURFACE, a block of
  * memory holding pixels. Showing a surface on the screen is a separate
- * step (display_present in learnos.h), done only for the parts that
+ * step (display_present in kovalen.h), done only for the parts that
  * changed (see gfx/damage.h). Drawing a whole frame first and then showing
  * it in one go is "double buffering": the screen never shows a half-drawn
  * picture, so nothing flickers.
@@ -70,7 +70,7 @@ uint32_t gfx_unpremultiply(uint32_t premultiplied);
 uint32_t gfx_mix(uint32_t a, uint32_t b, uint32_t t);
 
 /* Sine and cosine of an angle in radians, accurate to about 1e-6 - enough
- * for drawing (there is no maths library in LearnOS). */
+ * for drawing (there is no maths library in Kovalen). */
 float gfx_sin(float radians);
 float gfx_cos(float radians);
 

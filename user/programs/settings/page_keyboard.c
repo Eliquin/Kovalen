@@ -9,7 +9,7 @@
  * and reads the layout back from SYS_INPUT_STATE to show what is really
  * in use. The shell answers within a moment; meanwhile the row shows a
  * spinner and the window stays usable. Like `keymap`, the choice lasts
- * until LearnOS restarts (it always starts with the US layout).
+ * until Kovalen restarts (it always starts with the US layout).
  *
  * THE KEYBOARD
  * SYS_INPUT_STATE also says whether the kernel found a keyboard and
@@ -17,7 +17,7 @@
  *
  * KEY REPEAT (how soon and how fast a held key repeats) is NOT offered:
  * the PS/2 keyboard repeats keys by itself, at the speed it was built
- * with, and LearnOS has no command to change it - the page says so
+ * with, and Kovalen has no command to change it - the page says so
  * instead of showing a control that would do nothing.
  */
 #include "settingsapp.h"
@@ -112,7 +112,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     }
     y += card.h + GAP_AFTER_CARD;
     y = draw_note(s, x, y, w,
-                  "The layout is used at once, everywhere. LearnOS starts with the US layout "
+                  "The layout is used at once, everywhere. Kovalen starts with the US layout "
                   "each time; in the Terminal, 'keymap' does the same. Accent keys work as in "
                   "Windows: ^ then e types \xC3\xAA.") + GAP_SECTION;
 
@@ -127,7 +127,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     y = draw_table(s, x, y, w, labels, values, 3);
     y = draw_note(s, x, y, w,
                   "A key held down repeats at the speed the keyboard itself was made with; "
-                  "LearnOS can't change it yet. If a program that took the keyboard stops "
+                  "Kovalen can't change it yet. If a program that took the keyboard stops "
                   "responding, Ctrl+Alt+Backspace takes it back. The mouse has a page of its "
                   "own.");
     return y - area.y;

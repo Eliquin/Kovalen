@@ -10,7 +10,7 @@
  *
  * It leaves the clipboard empty when it is done.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "clipboard.h"
 
 static int failures;

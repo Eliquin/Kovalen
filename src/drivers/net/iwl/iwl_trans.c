@@ -666,7 +666,7 @@ int iwl_wait_notif(struct iwl *d, uint8_t group, uint8_t id, uint32_t timeout_ms
  * One 802.11 frame on a data queue. The slot's buffer holds:
  *   4   the command header (TX_CMD 0x1c, group 0, sequence)
  *   20  the TX command: frame length, offload bits, flags, 8 bytes of
- *       crypto info (unused: LearnOS encrypts itself), the rate
+ *       crypto info (unused: Kovalen encrypts itself), the rate
  *   the 802.11 header (+2 bytes of padding when its length is not a
  *       multiple of 4, and the PAD bit set)
  *   the frame body

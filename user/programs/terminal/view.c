@@ -22,7 +22,7 @@
  *
  * Measured with `terminal --bench` (bench.c).
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "gfx/font.h"
 #include "terminal.h"
 

@@ -41,7 +41,7 @@
  * are added in the Terminal ("firewall allow tcp 22"): typing a rule is
  * what a command line is good at, and the page says so.
  *
- * The address can't be CHANGED: LearnOS takes it from DHCP and has no
+ * The address can't be CHANGED: Kovalen takes it from DHCP and has no
  * way to set one by hand yet.
  */
 #include "settingsapp.h"
@@ -322,7 +322,7 @@ static int32_t draw_wifi(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
     if (wifi.flags & NET_WIFI_FLAG_FIRMWARE_MISSING)
         y = draw_note(s, x, y, w,
                       "The Wi-Fi firmware is not on the boot medium. On the computer that "
-                      "builds LearnOS, run tools/fetch_firmware.sh and build the ISO again.") + 8;
+                      "builds Kovalen, run tools/fetch_firmware.sh and build the ISO again.") + 8;
     return y + GAP_SECTION - GAP_AFTER_CARD;
 }
 
@@ -420,10 +420,10 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
         snprintf(line, sizeof line, "%u adapter%s, none has a link: check the cable",
                  status.adapters, status.adapters == 1 ? "" : "s");
     } else if (status.unsupported > 0) {
-        snprintf(line, sizeof line, "%s has no LearnOS driver",
+        snprintf(line, sizeof line, "%s has no Kovalen driver",
                  status.unsupported_name[0] != '\0' ? status.unsupported_name : "The adapter");
     } else {
-        strlcpy(line, "LearnOS found no network adapter it can drive", sizeof line);
+        strlcpy(line, "Kovalen found no network adapter it can drive", sizeof line);
     }
     uint32_t dot = !have_status ? COLOR_DANGER
                  : good ? COLOR_GOOD
@@ -496,7 +496,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
 
     if (have_status && status.unsupported > 0) {
         char text[160];
-        snprintf(text, sizeof text, "Also found: %s%s, which LearnOS has no driver for%s.",
+        snprintf(text, sizeof text, "Also found: %s%s, which Kovalen has no driver for%s.",
                  status.unsupported_name[0] != '\0' ? status.unsupported_name
                                                     : "a network controller",
                  status.unsupported > 1 ? " (and others)" : "",
@@ -505,7 +505,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
         y = draw_note(s, x, y, w, text) + 8;
     }
     y = draw_note(s, x, y, w,
-                  "LearnOS drives Intel (e1000, e1000e) and Realtek (RTL8168) wired adapters "
+                  "Kovalen drives Intel (e1000, e1000e) and Realtek (RTL8168) wired adapters "
                   "and the Intel Wi-Fi 6 AX201 (open and WPA2-Personal networks), and gets "
                   "its address by DHCP; it can't be set by hand yet. In the Terminal, 'net' "
                   "shows the same, 'wifi' scans and connects, and 'ping' asks any address.");

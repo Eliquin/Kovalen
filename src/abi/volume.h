@@ -8,7 +8,7 @@
  *                                              (FILE_PATH_MAX bytes, or 0)
  *
  * VOLUME_LIST describes every disk and partition that holds a file system
- * LearnOS can read (FAT32, NTFS, exFAT), mounted or not: its device name
+ * Kovalen can read (FAT32, NTFS, exFAT), mounted or not: its device name
  * ("usb0p1"), the disk's model, the kind, where it is mounted ("" if it
  * isn't) and VOLUME_* flags. max = 0 just counts.
  *

@@ -33,7 +33,7 @@
 #ifndef PHOTOS_H
 #define PHOTOS_H
 
-#include "learnos.h"
+#include "kovalen.h"
 #include "settings.h"
 #include "clipboard.h"
 #include "gfx/gfx.h"

@@ -1,5 +1,5 @@
 /*
- * page_about.c - About: what this computer and this LearnOS are.
+ * page_about.c - About: what this computer and this Kovalen are.
  *
  * Where each fact comes from:
  *   kernel name,      the shell's `info` command, run once in the hidden
@@ -120,7 +120,7 @@ static void compose_network(char *out, size_t size)
     if (n < 0) {
         snprintf(out, size, "unknown (%s)", error_name((int)n));
     } else if (n == 0) {
-        strlcpy(out, "none LearnOS can drive", size);
+        strlcpy(out, "none Kovalen can drive", size);
     } else {
         adapters[0].name[NET_NAME_MAX - 1] = '\0';
         adapters[0].ifname[sizeof adapters[0].ifname - 1] = '\0';
@@ -267,7 +267,7 @@ static bool tick(void)
 
 /* ---- drawing ---- */
 
-/* The LearnOS mark: the boot screen's blue, as a rounded tile with the
+/* The Kovalen mark: the boot screen's blue, as a rounded tile with the
  * name's first letter. */
 static void draw_logo(struct gfx_surface *s, int32_t x, int32_t y, int32_t size)
 {
@@ -284,11 +284,15 @@ static void draw_logo(struct gfx_surface *s, int32_t x, int32_t y, int32_t size)
                                                     (uint32_t)(band * 255 / size)));
     }
     s->clip = saved;
-    /* An "L" and a cursor block after it, drawn as strokes. */
+    /* A "K" and a cursor block after it, drawn as strokes. */
     float u = (float)size / 16.0f;
     float lx = (float)x + 4.5f * u, ty = (float)y + 3.5f * u, by = (float)y + 12.0f * u;
+    float my = (ty + by) / 2.0f;
     gfx_draw_line_smooth(s, lx, ty, lx, by, 1.8f * u, gfx_rgb(0xFF, 0xFF, 0xFF));
-    gfx_draw_line_smooth(s, lx, by, lx + 4.2f * u, by, 1.8f * u, gfx_rgb(0xFF, 0xFF, 0xFF));
+    gfx_draw_line_smooth(s, lx + 0.4f * u, my, lx + 4.2f * u, ty, 1.8f * u,
+                         gfx_rgb(0xFF, 0xFF, 0xFF));
+    gfx_draw_line_smooth(s, lx + 0.4f * u, my, lx + 4.2f * u, by, 1.8f * u,
+                         gfx_rgb(0xFF, 0xFF, 0xFF));
     gfx_fill_round_rect(s, gfx_rect_make((int32_t)((float)x + 10.0f * u), (int32_t)(by - 1.3f * u),
                                          (int32_t)(2.6f * u), (int32_t)(2.2f * u)),
                         2, gfx_rgba(0xFF, 0xFF, 0xFF, 0xD0));
@@ -338,7 +342,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
         app_animate();
     }
     y = draw_note(s, x, y, w,
-                  "Memory is what LearnOS manages - a little less than the virtual machine "
+                  "Memory is what Kovalen manages - a little less than the virtual machine "
                   "has, as the firmware and the kernel keep some. The Task Manager shows "
                   "what each program uses; in the Terminal, 'info', 'mem' and 'cpus' tell "
                   "more. Storage shows the disks' space.");

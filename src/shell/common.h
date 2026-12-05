@@ -77,7 +77,7 @@ void shell_read_line(char *line, size_t capacity);
  * (complete.c) and Ctrl+L. */
 void shell_read_command(char *line, size_t capacity);
 
-/* Print the prompt ("alice@learnos> "; shell.c). In a terminal window it
+/* Print the prompt ("alice@kovalen> "; shell.c). In a terminal window it
  * also tells the window the working directory (an escape code). */
 void shell_prompt(void);
 

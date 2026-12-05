@@ -253,11 +253,11 @@ int exec_policy_check(const char *path)
  *   allow<TAB>DEVICE<TAB>FLAGS<TAB>PATH       (DEVICE "-" for memory)
  * The path is last, so it may hold spaces. A damaged file is ignored as
  * a whole: no place is trusted then but /bin - which can't lock anyone
- * out, because everything LearnOS needs is in /bin.
+ * out, because everything Kovalen needs is in /bin.
  */
 static size_t format_policy(char *out, size_t size)
 {
-    size_t n = ksnprintf(out, size, "# LearnOS execution control: the places programs may "
+    size_t n = ksnprintf(out, size, "# Kovalen execution control: the places programs may "
                          "run from besides /bin.\n# Written by the security service; change "
                          "it with 'security allow' / 'security disallow'.\n");
     uint64_t flags = spin_lock_irqsave(&policy_lock);

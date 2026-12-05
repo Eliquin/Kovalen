@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-make_resources.py - draw LearnOS's pictures: the icons and the wallpaper.
+make_resources.py - draw Kovalen's pictures: the icons and the wallpaper.
 
 The graphical programs load their pictures from /res (the bootloader
 loads the files in res/ into memory, see src/proc/programs.h). They are
-BMP files, the format LearnOS reads (user/gfx/bmp.c). This script DRAWS
+BMP files, the format Kovalen reads (user/gfx/bmp.c). This script DRAWS
 them - simple shapes, no artwork files needed - so anyone can see how
 they're made and change them. The results are committed, so building
-LearnOS does not need this script, Python or Pillow:
+Kovalen does not need this script, Python or Pillow:
 
     python3 tools/make_resources.py res/
 

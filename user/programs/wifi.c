@@ -24,7 +24,7 @@
  * to the kernel, which turns it into the key and forgets it; this
  * program wipes its copy straight after.
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 static const char *security_name(uint32_t s)
 {
@@ -72,7 +72,7 @@ static int show_status(void)
         return 1;
     }
     if (s.state == NET_WIFI_NO_DEVICE) {
-        printf("No Wi-Fi adapter LearnOS can use.\n");
+        printf("No Wi-Fi adapter Kovalen can use.\n");
         return 0;
     }
     printf("%s: %s\n", s.device, state_name(s.state));
@@ -284,7 +284,7 @@ static int do_log(int argc, char **argv)
         free(text);
         return 1;
     }
-    static const char head[] = "LearnOS Wi-Fi log\n=================\n";
+    static const char head[] = "Kovalen Wi-Fi log\n=================\n";
     long w1 = file_write(f, head, sizeof head - 1);
     long w2 = file_write(f, text, (size_t)n);
     handle_close(f);

@@ -686,14 +686,14 @@ KTEST(host_made_fat_volume_is_readable)
      * root's home. */
     struct file_info moved;
     KCHECK_EQ(vfs_stat("/disk/hello.txt", &moved), -ENOENT);
-    KCHECK_EQ(vfs_read_whole("/disk/LearnOS/Home/root/hello.txt", 4096, &data, &size), 0);
+    KCHECK_EQ(vfs_read_whole("/disk/Kovalen/Home/root/hello.txt", 4096, &data, &size), 0);
     KCHECK_EQ(size, 20);
     KCHECK_EQ(memcmp(data, "hello from the host\n", 20), 0);
     kfree(data);
     /* Write something the host checks after the run (fsck.fat, mtype). */
-    KCHECK_EQ(vfs_mkdir("/disk/From LearnOS"), 0);
-    static const char text[] = "written by the LearnOS kernel tests\n";
-    KCHECK_EQ(put_file("/disk/From LearnOS/Test Result.txt", text, sizeof text - 1), 0);
+    KCHECK_EQ(vfs_mkdir("/disk/From Kovalen"), 0);
+    static const char text[] = "written by the Kovalen kernel tests\n";
+    KCHECK_EQ(put_file("/disk/From Kovalen/Test Result.txt", text, sizeof text - 1), 0);
     KCHECK_EQ(vfs_sync_all(), 0);
 }
 

@@ -29,8 +29,8 @@
  * from these keys when it starts (so each person gets their own after
  * logging in) and whenever they change.
  */
-#ifndef LEARNOS_DESKTOP_PREFS_H
-#define LEARNOS_DESKTOP_PREFS_H
+#ifndef KOVALEN_DESKTOP_PREFS_H
+#define KOVALEN_DESKTOP_PREFS_H
 
 #include <stdint.h>
 #include <stdbool.h>

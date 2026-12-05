@@ -451,9 +451,9 @@ KTEST(usb_stick_can_be_written_when_allowed)
     if (!find_volume("fat32", "USBRW", 0, base))
         return;
     char path[FILE_PATH_MAX];
-    ksnprintf(path, sizeof path, "%s/From LearnOS", base);
+    ksnprintf(path, sizeof path, "%s/From Kovalen", base);
     KCHECK_EQ(vfs_mkdir(path), 0);
-    ksnprintf(path, sizeof path, "%s/From LearnOS/usb.bin", base);
+    ksnprintf(path, sizeof path, "%s/From Kovalen/usb.bin", base);
     enum { SIZE = 300000 };
     uint8_t *data = kmalloc(SIZE);
     KCHECK(data != NULL);

@@ -5,14 +5,14 @@
  * Each program has a DOMAIN, normally its name ("desktop", "notepad"), and
  * two files for it:
  *
- *   /res/defaults/<domain>.conf   what LearnOS comes with (read-only)
+ *   /res/defaults/<domain>.conf   what Kovalen comes with (read-only)
  *   /config/<domain>.conf         the user's changes (only those)
  *
  * A value is looked up in the user's file, then in the defaults, and at
  * last the program's own fallback - the third argument of every
  * settings_get_*() - is used. So a missing, empty or damaged file never
  * stops a program: it just gets the defaults. /config is on the disk when
- * there is a FAT32 one (/disk/LearnOS/Config: kept across restarts), in
+ * there is a FAT32 one (/disk/Kovalen/Config: kept across restarts), in
  * memory otherwise (see src/session/homes.h).
  *
  * THE FORMAT - plain text, so Notepad (or Windows, from the disk) can

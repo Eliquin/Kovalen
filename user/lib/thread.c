@@ -33,7 +33,7 @@
  * free mutex and releasing one nobody waits for are single atomic
  * instructions - no system call. Only contention reaches the kernel.
  */
-#include <learnos.h>
+#include <kovalen.h>
 #include "abi/thread.h"
 
 /* The thread control block, at TP. `self` must be the first word. */

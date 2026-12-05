@@ -14,7 +14,7 @@
  * allowed; the kernel refuses everything else (src/security/policy.c).
  * Run it as root with `sudo run security allow /disk/tools`.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "security.h"
 #include "lib/time.h"
 

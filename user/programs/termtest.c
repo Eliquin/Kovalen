@@ -20,7 +20,7 @@
  * Exit code: the number of failed checks. The kernel runs it
  * (terminal_test.c).
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 #define WAIT_MS 10000
 
@@ -96,7 +96,7 @@ int main(int argc, char **argv)
         printf("termtest FAILED: terminal_open: %s\n", error_name(h));
         return 1;
     }
-    if (!expect(h, "learnos"))
+    if (!expect(h, "kovalen"))
         fail("no prompt");
 
     type(h, "echo hello from the terminal\n");
@@ -108,7 +108,7 @@ int main(int argc, char **argv)
     if (!expect(h, "/bin\n"))
         fail("the terminal's own working directory");
     /* Each prompt tells the window the folder (ESC ] 7) and a title. */
-    if (!expect(h, "\x1b]7;file://learnos/bin\x07\x1b]0;/bin\x07"))
+    if (!expect(h, "\x1b]7;file://kovalen/bin\x07\x1b]0;/bin\x07"))
         fail("the prompt's working-directory escape code");
 
     /* Tab completes a command name; Ctrl+R finds an earlier line. */
@@ -133,7 +133,7 @@ int main(int argc, char **argv)
     if (!expect(h, "Hello, Terminal!"))
         fail("greet read what was typed in the terminal");
     type(h, "quit\n");
-    if (!expect(h, "learnos"))
+    if (!expect(h, "kovalen"))
         fail("the prompt after greet");
 
     /* Ctrl+C stops the foreground program. */
@@ -142,7 +142,7 @@ int main(int argc, char **argv)
     press_ctrl_c(h);
     if (!expect(h, "^C"))
         fail("Ctrl+C was not noticed");
-    if (!expect(h, "learnos"))
+    if (!expect(h, "kovalen"))
         fail("the prompt after Ctrl+C");
 
     /* From the background, the shell refuses what SYS_POWER and ending
@@ -195,7 +195,7 @@ int main(int argc, char **argv)
     if (h < 0) {
         fail("a second terminal");
     } else {
-        expect(h, "learnos");
+        expect(h, "kovalen");
         handle_close(h);
     }
 

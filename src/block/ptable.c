@@ -328,7 +328,7 @@ static bool looks_like_boot_sector(const uint8_t *s)
 static void add_entry(struct ptable *t, const struct pt_entry *e)
 {
     if (t->count == PT_MAX) {
-        set_state(t, PT_UNSUPPORTED, "more partitions than LearnOS can handle (128)");
+        set_state(t, PT_UNSUPPORTED, "more partitions than Kovalen can handle (128)");
         return;
     }
     t->e[t->count++] = *e;
@@ -577,7 +577,7 @@ static void read_gpt(struct block_device *disk, struct ptable *t)
     for (int slot = 0; slot < 4; slot++) {
         uint8_t type = t->mbr[MBR_ENTRIES + slot * 16 + 4];
         if (type != 0 && type != 0xEE)
-            set_state(t, PT_UNSUPPORTED, "a hybrid MBR is in use; LearnOS doesn't edit it");
+            set_state(t, PT_UNSUPPORTED, "a hybrid MBR is in use; Kovalen doesn't edit it");
     }
     parse_gpt(t);
 }
@@ -597,7 +597,7 @@ int ptable_read(struct block_device *disk, struct ptable *t)
             blank = t->mbr[i] == 0;
         t->kind = blank ? PT_NONE : PT_UNKNOWN;
         if (!blank)
-            strlcpy(t->note, "no partition table: the disk holds data LearnOS doesn't "
+            strlcpy(t->note, "no partition table: the disk holds data Kovalen doesn't "
                     "recognise", sizeof t->note);
         return 0;
     }
@@ -808,7 +808,7 @@ static struct pt_entry *editable_entry(struct ptable *t, uint32_t number, int *e
         return NULL;
     }
     if (e->logical || e->extended)
-        return NULL;                    /* LearnOS doesn't edit those */
+        return NULL;                    /* Kovalen doesn't edit those */
     *err = 0;
     return e;
 }

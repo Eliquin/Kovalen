@@ -2,7 +2,7 @@
  * hello - the first user program: prints a greeting and what it knows
  * about itself. Everything here is done through system calls.
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 int main(int argc, char **argv)
 {

@@ -1,5 +1,5 @@
 /*
- * boot_screen.h - the picture you see while LearnOS starts.
+ * boot_screen.h - the picture you see while Kovalen starts.
  *
  *   +--------------------------------------------------------------+
  *   |  L E A R N O S   (big striped logo)   |  Helium-166           |
@@ -14,7 +14,7 @@
  *   |  Setting up the disks...                                72%   |
  *   |  [##########################################              ]   |
  *   |  ==========================================================  |
- *   |  LearnOS (c) 2026     A new journey begins...           >>>   |
+ *   |  Kovalen (c) 2026     A new journey begins...           >>>   |
  *   +--------------------------------------------------------------+
  *
  * The messages themselves are ordinary klog messages (lib/klog.h): the

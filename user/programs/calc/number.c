@@ -36,7 +36,7 @@
  * (CALC_PARSE_MAX, the double range) it never happens - the biggest number
  * needs about 2600 of the 5120 bits.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "number.h"
 
 /* ======================================================== big integers == */

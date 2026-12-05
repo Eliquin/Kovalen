@@ -570,7 +570,7 @@ static void describe_part(const struct disk_part *p, char *out, size_t size)
     else
         ADD("Not mounted.\n");
     if (p->flags & DPART_FS_READ_ONLY)
-        ADD("LearnOS only reads this file system.\n");
+        ADD("Kovalen only reads this file system.\n");
     if (p->flags & DPART_FS_DIRTY)
         ADD("Not unmounted cleanly: check and repair it.\n");
     if (p->flags & DPART_PROTECTED)

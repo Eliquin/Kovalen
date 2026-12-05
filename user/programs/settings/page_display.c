@@ -1,7 +1,7 @@
 /*
  * page_display.c - Display: what the screen is, and how bright.
  *
- * THE SIZE is read-only, because that is the truth: LearnOS draws on the
+ * THE SIZE is read-only, because that is the truth: Kovalen draws on the
  * framebuffer the boot loader set up (Limine asks the firmware for a
  * graphics mode before the kernel starts) and has no graphics driver
  * that could switch to another mode later. So this page tells what there
@@ -133,7 +133,7 @@ static int32_t draw_brightness(struct gfx_surface *s, int32_t x, int32_t y, int3
                   wm_standalone()
                       ? "Done in software by the desktop, which is not running now: the "
                         "setting is kept for when it is."
-                      : "Done in software: LearnOS has no backlight driver, so the desktop "
+                      : "Done in software: Kovalen has no backlight driver, so the desktop "
                         "darkens its picture. 20 % is the least, so the screen never goes "
                         "black. The power menu on the panel has the same slider.");
     return y + 20;
@@ -221,10 +221,10 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     }
     y += card.h + 12;
     y = draw_note(s, x, y, w,
-                  "LearnOS uses the screen mode chosen when the computer starts; it has no "
+                  "Kovalen uses the screen mode chosen when the computer starts; it has no "
                   "driver that could change it while running. For another resolution, change "
                   "the virtual machine's display settings (in VMware: Settings, Display) and "
-                  "restart LearnOS.");
+                  "restart Kovalen.");
     return y - area.y;
 }
 

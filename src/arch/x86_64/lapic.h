@@ -2,7 +2,7 @@
  * lapic.h - the local APIC: every CPU's own interrupt controller.
  *
  * Each CPU core has a "local APIC" (Advanced Programmable Interrupt
- * Controller). LearnOS uses three of its abilities:
+ * Controller). Kovalen uses three of its abilities:
  *
  *   THE TIMER     a counter that interrupts its own CPU at a fixed rate.
  *                 The PIT (drivers/timer.c) reaches only the boot CPU; the
@@ -14,7 +14,7 @@
  *                 its target.
  *
  * It is used only when the machine has more than one CPU (smp.c). With a
- * single CPU, LearnOS runs exactly as before: the PIT, the 8259 PIC, and
+ * single CPU, Kovalen runs exactly as before: the PIT, the 8259 PIC, and
  * no local APIC programming at all.
  *
  * Two ways to talk to it: memory-mapped registers at a physical address

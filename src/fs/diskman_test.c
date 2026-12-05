@@ -1014,7 +1014,7 @@ KTEST(disks_program_passes_its_selftest)
 
 /*
  * tests/run-tests.sh attaches two blank SATA disks marked in sector 0
- * ("LEARNOS-DISKMAN-GPT", "LEARNOS-DISKMAN-MBR"). The disk manager gives
+ * ("KOVALEN-DISKMAN-GPT", "KOVALEN-DISKMAN-MBR"). The disk manager gives
  * one a GPT and the other an MBR, through real AHCI writes; after the run
  * the host's own tools judge the result: sgdisk -v (both GPT copies, the
  * CRCs, the protective MBR), sfdisk (the MBR entries), fsck.fat and mtype
@@ -1055,8 +1055,8 @@ static int put_text(const char *dir, const char *name, const char *text)
 
 KTEST(diskman_partitions_sata_disks_for_the_host_to_check)
 {
-    struct block_device *gpt = marked_disk("LEARNOS-DISKMAN-GPT");
-    struct block_device *mbr = marked_disk("LEARNOS-DISKMAN-MBR");
+    struct block_device *gpt = marked_disk("KOVALEN-DISKMAN-GPT");
+    struct block_device *mbr = marked_disk("KOVALEN-DISKMAN-MBR");
     if (gpt == NULL || mbr == NULL) {
         block_put(gpt);
         block_put(mbr);
@@ -1079,8 +1079,8 @@ KTEST(diskman_partitions_sata_disks_for_the_host_to_check)
     r.start = MIB;
     r.sectors = 200 * MIB;
     r.flags = DISK_REQ_FORMAT | DISK_REQ_MOUNT;
-    strlcpy(r.label, "LEARNOSGPT", sizeof r.label);
-    strlcpy(r.name, "LearnOS data", sizeof r.name);
+    strlcpy(r.label, "KOVALENGPT", sizeof r.label);
+    strlcpy(r.name, "Kovalen data", sizeof r.name);
     RUN_EQ(r, 0);
     strlcpy(path, last.mount, sizeof path);
     KCHECK_EQ(put_text(path, "HELLO.TXT", "written through the Disks manager (GPT)\n"), 0);
@@ -1109,7 +1109,7 @@ KTEST(diskman_partitions_sata_disks_for_the_host_to_check)
     r.start = MIB;
     r.sectors = 300 * MIB;
     r.flags = DISK_REQ_FORMAT | DISK_REQ_MOUNT;
-    strlcpy(r.label, "LEARNOSMBR", sizeof r.label);
+    strlcpy(r.label, "KOVALENMBR", sizeof r.label);
     RUN_EQ(r, 0);
     strlcpy(path, last.mount, sizeof path);
     KCHECK_EQ(put_text(path, "HELLO.TXT", "written through the Disks manager (MBR)\n"), 0);

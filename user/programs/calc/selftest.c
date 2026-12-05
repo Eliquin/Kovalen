@@ -17,7 +17,7 @@
  * The expected expression lines contain the real symbols, spelled as
  * UTF-8 escapes below (MINUS, TIMES, ...), because that is what is shown.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "calc.h"
 #include "selftest.h"
 

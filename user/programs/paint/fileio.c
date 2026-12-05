@@ -163,7 +163,7 @@ int picture_load(const char *path, struct gfx_surface *out, int *bits, uint64_t 
         gfx_surface_free(&memory.surface);
         if (image_err == GFX_IMAGE_UNKNOWN)
             snprintf(detail, detail_size,
-                     "Paint can't open %s: it is not a picture LearnOS can read. Paint opens "
+                     "Paint can't open %s: it is not a picture Kovalen can read. Paint opens "
                      "BMP, PNG, JPEG and GIF pictures.", name);
         else if (image_err == GFX_IMAGE_NO_MEMORY)
             snprintf(detail, detail_size,

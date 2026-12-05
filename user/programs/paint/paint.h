@@ -1,5 +1,5 @@
 /*
- * paint.h - the pieces of Paint, the LearnOS picture editor, and how they
+ * paint.h - the pieces of Paint, the Kovalen picture editor, and how they
  * fit together.
  *
  * Paint is a simple bitmap editor in the spirit of the classic desktop
@@ -40,14 +40,14 @@
  * pixel can be compared, copied and saved as it is. Images with
  * transparency are put on white when opened.
  *
- * ERRORS follow the LearnOS convention: 0 or a negative -E... code.
+ * ERRORS follow the Kovalen convention: 0 or a negative -E... code.
  * Nothing in the core aborts: running out of memory or a picture that is
  * too big is reported and leaves the picture exactly as it was.
  */
 #ifndef PAINT_H
 #define PAINT_H
 
-#include "learnos.h"
+#include "kovalen.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "gfx/bmp.h"

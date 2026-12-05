@@ -8,7 +8,7 @@
  * Everything comes from one system call, SYS_NET (abi/net.h):
  * NET_STATUS for the summary, NET_INFO for each adapter.
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 static void print_ipv4(const char *label, uint32_t a)
 {
@@ -116,7 +116,7 @@ int main(int argc, char **argv)
         printf("\n%u network adapter(s) without a driver: %s%s\n", status.unsupported,
                status.unsupported_name, status.unsupported > 1 ? ", ..." : "");
         if (status.flags & NET_STATUS_WIFI_PRESENT)
-            printf("(Wi-Fi is not supported by LearnOS; use a network cable.)\n");
+            printf("(Wi-Fi is not supported by Kovalen; use a network cable.)\n");
     }
     return 0;
 }

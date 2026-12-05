@@ -1,6 +1,6 @@
 /*
  * simap_test.c - a simulated Wi-Fi access point, and the tests that connect
- * LearnOS's station layer to it.
+ * Kovalen's station layer to it.
  *
  * WHY
  * QEMU cannot emulate a Wi-Fi card, but everything above the driver -
@@ -10,11 +10,11 @@
  * struct wifi_hw_ops (wifi.h) like a real driver; behind it sit three
  * access points:
  *
- *   "LearnOS-Test"   WPA2-Personal (CCMP), passphrase "correct horse battery",
+ *   "Kovalen-Test"   WPA2-Personal (CCMP), passphrase "correct horse battery",
  *                    channel 6, with a router at 192.168.77.1 that runs a
  *                    DHCP server and answers ARP and ping
- *   "LearnOS-Open"   an open network, channel 36 (5 GHz)
- *   "LearnOS-WPA3"   WPA3-only (SAE): LearnOS must refuse it, clearly
+ *   "Kovalen-Open"   an open network, channel 36 (5 GHz)
+ *   "Kovalen-WPA3"   WPA3-only (SAE): Kovalen must refuse it, clearly
  *
  * The access point's side of the handshake is written here independently
  * of the station's code (eapol.c): the frames are built byte by byte from
@@ -59,7 +59,7 @@ static const uint8_t ap_bssid[3][6] = {
     { 0x02, 0x11, 0x22, 0x33, 0x44, 0x02 },
     { 0x02, 0x11, 0x22, 0x33, 0x44, 0x03 },
 };
-static const char *const ap_ssid[3] = { "LearnOS-Test", "LearnOS-Open", "LearnOS-WPA3" };
+static const char *const ap_ssid[3] = { "Kovalen-Test", "Kovalen-Open", "Kovalen-WPA3" };
 static const uint8_t ap_channel[3] = { 6, 36, 11 };
 static const int ap_signal[3] = { -48, -63, -70 };
 static const uint8_t router_mac[6] = { 0x02, 0x77, 0x77, 0x77, 0x77, 0x01 };
@@ -764,7 +764,7 @@ KTEST(wifi_bss_parser_reads_security)
     size_t n = beacon(0, WLAN_MGMT_BEACON, NULL, f);
     KCHECK(wifi_parse_bss(f, n, -50, 1, &b));
     KCHECK_EQ(b.ssid_len, 12);
-    KCHECK(memcmp(b.ssid, "LearnOS-Test", 12) == 0);
+    KCHECK(memcmp(b.ssid, "Kovalen-Test", 12) == 0);
     KCHECK_EQ(b.channel, 6);                        /* the DS element wins */
     KCHECK_EQ(b.security, NET_WIFI_SEC_WPA2_PSK);
     KCHECK(b.supported);
@@ -874,19 +874,19 @@ KTEST(wifi_sim_ap_scan_wpa2_connect_dhcp_ping)
     struct net_wifi_bss list[8];
     size_t n = wifi_results(list, 8);
     KCHECK_EQ(n, 3);
-    KCHECK_STR_EQ(list[0].ssid, "LearnOS-Test");
+    KCHECK_STR_EQ(list[0].ssid, "Kovalen-Test");
     KCHECK_EQ(list[0].channel, 6);
     KCHECK_EQ(list[0].frequency_mhz, 2437);
     KCHECK_EQ(list[0].security, NET_WIFI_SEC_WPA2_PSK);
     KCHECK(list[0].flags & NET_WIFI_BSS_SUPPORTED);
-    KCHECK_STR_EQ(list[1].ssid, "LearnOS-Open");
+    KCHECK_STR_EQ(list[1].ssid, "Kovalen-Open");
     KCHECK_EQ(list[1].frequency_mhz, 5180);
     KCHECK_EQ(list[2].security, NET_WIFI_SEC_WPA3_SAE);
     KCHECK(!(list[2].flags & NET_WIFI_BSS_SUPPORTED));
 
     /* WPA3 only: refused with a clear reason, nothing sent to the AP. */
     unsigned auths = sim.auth_rx;
-    KCHECK(connect_by_name("LearnOS-WPA3", "whatever-password", false));
+    KCHECK(connect_by_name("Kovalen-WPA3", "whatever-password", false));
     KCHECK(WAIT_UNTIL(status_now().flags & NET_WIFI_FLAG_FAILED, 3000));
     KCHECK_EQ(status_now().reason, NET_WIFI_FAIL_UNSUPPORTED);
     KCHECK(strstr(status_now().message, "WPA3") != NULL);
@@ -897,7 +897,7 @@ KTEST(wifi_sim_ap_scan_wpa2_connect_dhcp_ping)
     KCHECK(WAIT_UNTIL(status_now().reason == NET_WIFI_FAIL_NOT_FOUND, 3000));
 
     /* The wrong password: the AP rejects message 2's MIC and gives up. */
-    KCHECK(connect_by_name("LearnOS-Test", "not the password", false));
+    KCHECK(connect_by_name("Kovalen-Test", "not the password", false));
     KCHECK(WAIT_UNTIL(status_now().reason == NET_WIFI_FAIL_PASSWORD, 8000));
     KCHECK(sim.mic_failures >= 1);
     KCHECK(!dev->link_up);
@@ -910,10 +910,10 @@ KTEST(wifi_sim_ap_scan_wpa2_connect_dhcp_ping)
     KCHECK(strstr(text, "message 1 of 4") != NULL);
 
     /* The right password, saved: the handshake, keys, DHCP over CCMP. */
-    KCHECK(connect_by_name("LearnOS-Test", SIM_PASSPHRASE, true));
+    KCHECK(connect_by_name("Kovalen-Test", SIM_PASSPHRASE, true));
     KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 5000));
     struct net_wifi_status s = status_now();
-    KCHECK_STR_EQ(s.ssid, "LearnOS-Test");
+    KCHECK_STR_EQ(s.ssid, "Kovalen-Test");
     KCHECK(memcmp(s.bssid, ap_bssid[0], 6) == 0);
     KCHECK_EQ(s.channel, 6);
     KCHECK_EQ(s.security, NET_WIFI_SEC_WPA2_PSK);
@@ -1038,7 +1038,7 @@ KTEST(wifi_sim_ap_scan_wpa2_connect_dhcp_ping)
     /* The network is saved: only its key, in a file only root can read. */
     struct net_wifi_known known[4];
     KCHECK_EQ(wifi_known(known, 4), 1);
-    KCHECK_STR_EQ(known[0].ssid, "LearnOS-Test");
+    KCHECK_STR_EQ(known[0].ssid, "Kovalen-Test");
     KCHECK(WAIT_UNTIL(vfs_stat(SIM_STORE, &(struct file_info){ 0 }) == 0, 7000));
     void *data = NULL;
     size_t size = 0;
@@ -1047,7 +1047,7 @@ KTEST(wifi_sim_ap_scan_wpa2_connect_dhcp_ping)
     text[size < WIFI_LOG_SIZE ? size : WIFI_LOG_SIZE] = '\0';
     kfree(data);
     KCHECK(strstr(text, SIM_PASSPHRASE) == NULL);
-    KCHECK(strstr(text, "psk 4c6561726e4f532d54657374 ") != NULL);     /* "LearnOS-Test" */
+    KCHECK(strstr(text, "psk 4c6561726e4f532d54657374 ") != NULL);     /* "Kovalen-Test" */
     struct file_info info;
     KCHECK_EQ(vfs_stat(SIM_STORE, &info), 0);
     KCHECK_EQ(info.mode & 077, 0);
@@ -1076,7 +1076,7 @@ KTEST(wifi_sim_ap_scan_wpa2_connect_dhcp_ping)
     KCHECK(WAIT_UNTIL(!dev->link_up && dev->ip.address == 0, 3000));
 
     /* Connect again without a passphrase: the saved key is used. */
-    KCHECK(connect_by_name("LearnOS-Test", "", false));
+    KCHECK(connect_by_name("Kovalen-Test", "", false));
     KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 5000));
     KCHECK_EQ(wifi_disconnect(), 0);
     KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
@@ -1084,22 +1084,22 @@ KTEST(wifi_sim_ap_scan_wpa2_connect_dhcp_ping)
     /* A network we know a password for, offered OPEN under its name, is
      * an impostor (an "evil twin"): never joined without encryption. */
     auths = sim.auth_rx;
-    KCHECK(connect_by_name("LearnOS-Open", "a password it doesn't have", false));
+    KCHECK(connect_by_name("Kovalen-Open", "a password it doesn't have", false));
     KCHECK(WAIT_UNTIL(status_now().flags & NET_WIFI_FLAG_FAILED, 5000));
     KCHECK_EQ(status_now().reason, NET_WIFI_FAIL_AUTH);
     KCHECK(strstr(status_now().message, "impostor") != NULL);
     KCHECK_EQ(sim.auth_rx, auths);
 
     /* An open network. */
-    KCHECK(connect_by_name("LearnOS-Open", "", false));
+    KCHECK(connect_by_name("Kovalen-Open", "", false));
     KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 5000));
     KCHECK_EQ(status_now().security, NET_WIFI_SEC_OPEN);
     KCHECK_EQ(wifi_disconnect(), 0);
     KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
 
     /* Forget: gone from the list and the file. */
-    KCHECK_EQ(wifi_forget((const uint8_t *)"LearnOS-Test", 12), 0);
-    KCHECK_EQ(wifi_forget((const uint8_t *)"LearnOS-Test", 12), -ENOENT);
+    KCHECK_EQ(wifi_forget((const uint8_t *)"Kovalen-Test", 12), 0);
+    KCHECK_EQ(wifi_forget((const uint8_t *)"Kovalen-Test", 12), -ENOENT);
     KCHECK_EQ(wifi_known(known, 4), 0);
     KCHECK(WAIT_UNTIL(!store_has_a_network(), 8000));
 
@@ -1146,7 +1146,7 @@ KTEST(wifi_sim_ap_forged_msg1_mid_handshake_still_connects)
     sim.ignore_eapol = false;
     sim.ignore_eapol_count = 0;
     sim.forge_before_msg3 = true;
-    KCHECK(connect_by_name("LearnOS-Test", SIM_PASSPHRASE, false));
+    KCHECK(connect_by_name("Kovalen-Test", SIM_PASSPHRASE, false));
     /* Well inside the handshake's time limit: no second try needed. */
     KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 3000));
     KCHECK_EQ(sim.forged_msg1_sent, forged + 1);
@@ -1202,7 +1202,7 @@ KTEST(wifi_sim_ap_driver_restart_mid_handshake_reconnects)
     /* The AP doesn't hear message 2: the handshake waits... */
     sim.ignore_eapol = true;
     sim.forge_before_msg3 = false;
-    KCHECK(connect_by_name("LearnOS-Test", SIM_PASSPHRASE, false));
+    KCHECK(connect_by_name("Kovalen-Test", SIM_PASSPHRASE, false));
     KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_HANDSHAKE, 3000));
     /* ... the firmware restarts: lost at once, not "wrong password". */
     uint64_t start = timer_uptime_ms();

@@ -33,7 +33,7 @@
  * wm_window_present remembers what changed and sends it when the desktop
  * is ready (while you wait for events). Just keep calling wm_wait_event.
  *
- * Not thread-safe (LearnOS programs have one thread).
+ * Not thread-safe (Kovalen programs have one thread).
  */
 #ifndef WM_WM_H
 #define WM_WM_H

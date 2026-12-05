@@ -5,7 +5,7 @@
  *   1. a ring of EVENT_RING entries in kernel memory - what root reads
  *      with SECURITY_EVENTS (`security log`), even with no disk at all;
  *   2. the kernel log (`log`), as a warning when it is a refusal;
- *   3. LearnOS/System/security.log on the system disk, appended by the
+ *   3. Kovalen/System/security.log on the system disk, appended by the
  *      security service (service.c asks for the lines not yet written).
  * The ring is bounded: when it is full the oldest event goes. If the
  * service could not keep up (or is not running), the lines it never got

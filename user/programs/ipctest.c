@@ -11,7 +11,7 @@
  * ipctest is the "server"; it starts ipcchild as the client. Exit code 0
  * means every step worked.
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 #define SHARED_BYTES (64 * 1024)
 #define ROUNDS       200

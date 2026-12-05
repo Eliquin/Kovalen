@@ -21,7 +21,7 @@ delay and padding) and a window of ffmpeg's decoded output, which ours
 must match closely (a decoder with any real bug misses by far).
 
 The results are committed (user/programs/music/testdata/), so building
-LearnOS doesn't need this script or ffmpeg:
+Kovalen doesn't need this script or ffmpeg:
 
     python3 tools/make_music_tests.py user/programs/music/testdata/
 """

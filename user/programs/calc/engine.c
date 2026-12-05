@@ -20,7 +20,7 @@
  * operation is being entered, and FROZEN as text after "=" ("5 + 3 =") or
  * an error ("1 ÷ 0 ="), because then it describes something finished.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "calc.h"
 
 /* The operator signs, as UTF-8 (the fonts have ×, ÷ and the real minus

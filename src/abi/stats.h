@@ -67,7 +67,7 @@ struct memory_stats {
                                  * block that could be given out in one piece
                                  * (small next to `available` = fragmented)  */
     uint64_t programs;          /* private memory of every program (code,
-                                 * stack, heap) - LearnOS gives memory at
+                                 * stack, heap) - Kovalen gives memory at
                                  * once, never "later", so this is all used  */
     uint64_t shared;            /* shared memory objects (window pictures...) */
     uint64_t file_cache;        /* the block cache: recently used disk data  */

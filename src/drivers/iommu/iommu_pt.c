@@ -21,7 +21,7 @@ static inline unsigned index_at(uint64_t iova, unsigned level)
 
 void iommu_flush_cache(const void *address, size_t length)
 {
-    /* 64 bytes is the cache line size of every x86-64 CPU LearnOS runs
+    /* 64 bytes is the cache line size of every x86-64 CPU Kovalen runs
      * on; flushing with a smaller step than the real line would only cost
      * time. The fences order the flushes against the stores before them
      * and against the register write (the invalidation) that follows. */

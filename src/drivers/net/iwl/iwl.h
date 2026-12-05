@@ -20,7 +20,7 @@
  *                 memory, loading the firmware through the context info,
  *                 the command queue, the RX queue, data TX queues, host
  *                 commands and their answers, the error log
- *   iwl_mvm.c     what LearnOS says to the firmware: NVM (MAC address,
+ *   iwl_mvm.c     what Kovalen says to the firmware: NVM (MAC address,
  *                 channels), regulatory, scan, connecting, frames - the
  *                 struct wifi_hw_ops the station layer (net/wifi) drives
  *   iwl_pcie.c    finding the card on the PCI bus and starting it all
@@ -37,7 +37,7 @@
  * configuration space.
  *
  * INTERRUPTS
- * LearnOS has no MSI/MSI-X support yet, and the card's legacy interrupt
+ * Kovalen has no MSI/MSI-X support yet, and the card's legacy interrupt
  * is not wired up either: the driver POLLS - the wifi thread calls
  * ops->poll every few milliseconds while busy, and waits for answers by
  * polling CSR_INT and the RX queue with time limits.

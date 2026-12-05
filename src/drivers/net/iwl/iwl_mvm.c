@@ -1,5 +1,5 @@
 /*
- * iwl_mvm.c - what LearnOS says to the Intel Wi-Fi firmware once it runs:
+ * iwl_mvm.c - what Kovalen says to the Intel Wi-Fi firmware once it runs:
  * the start-up conversation, scanning, joining a network, frames. These
  * are the struct wifi_hw_ops the station layer (net/wifi/wifi.c) calls,
  * all on the "wifi" thread.
@@ -10,7 +10,7 @@
  * one, and sends notifications of its own (a frame arrived, a scan ended,
  * beacons were missed). The groups: 0/1 "legacy/long", 2 system, 3 MAC
  * configuration, 5 data path, 0xC regulatory and NVM. The versions come
- * from the firmware file's CMD_VERSIONS list; LearnOS checks the ones its
+ * from the firmware file's CMD_VERSIONS list; Kovalen checks the ones its
  * layouts are written for and says in the log when the file disagrees.
  *
  * START-UP (after ALIVE, iwl_mvm_init)
@@ -250,7 +250,7 @@ static void check_version(struct iwl *d, uint8_t group, uint8_t id, unsigned exp
 {
     unsigned v = iwl_fw_cmd_version(&d->fw, group, id, expected);
     if (v != expected)
-        wifi_log(KLOG_WARN, "iwl: the firmware speaks %s version %u; LearnOS writes version %u",
+        wifi_log(KLOG_WARN, "iwl: the firmware speaks %s version %u; Kovalen writes version %u",
                  what, v, expected);
 }
 
@@ -445,7 +445,7 @@ int iwl_mvm_init(struct iwl *d, char *why, size_t why_size)
     check_version(d, GRP_LONG, CMD_PHY_CONTEXT, 4, "PHY_CONTEXT");
     check_version(d, GRP_DATA_PATH, CMD_SCD_QUEUE_CONFIG, 3, "SCD_QUEUE_CONFIG");
     if (!iwl_fw_has_capa(&d->fw, IWL_CAPA_MLD_API))
-        wifi_log(KLOG_WARN, "iwl: this firmware lacks the MLD API LearnOS speaks");
+        wifi_log(KLOG_WARN, "iwl: this firmware lacks the MLD API Kovalen speaks");
     if (add_mac_and_link(d) < 0)
         goto fail;
     return 0;
@@ -466,7 +466,7 @@ static int send_mac_config(struct iwl *d, uint32_t action, bool assoc, uint16_t 
     le32_put(c + 8, 5);                         /* BSS station */
     memcpy(c + 12, d->mac, 6);
     le32_put(c + 20, (1u << 2) | (1u << 3));    /* accept group frames, beacons */
-    /* wifi_gen (8 bytes) zero: no HE - LearnOS speaks 802.11a/b/g only */
+    /* wifi_gen (8 bytes) zero: no HE - Kovalen speaks 802.11a/b/g only */
     le32_put(c + 32, 0);                        /* nic_not_ack_enabled */
     c[36] = assoc ? 1 : 0;                      /* client: is_assoc */
     le16_put(c + 40, aid);

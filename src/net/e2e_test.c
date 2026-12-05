@@ -160,15 +160,15 @@ static void guest_side(struct ktest_context *ktest_ctx, struct sock *control,
     KCHECK_EQ(run(chunked, 6, NULL), 0);
 
     const char *a[] = { "nslookup", "-p", plan->dns_port, "--expect", "192.0.2.77",
-                        "e2e.learnos.test", "10.0.2.2" };
+                        "e2e.kovalen.test", "10.0.2.2" };
     KCHECK_EQ(run(a, 7, NULL), 0);
     const char *cname[] = { "nslookup", "-p", plan->dns_port, "--expect", "192.0.2.77",
-                            "alias.learnos.test", "10.0.2.2" };
+                            "alias.kovalen.test", "10.0.2.2" };
     KCHECK_EQ(run(cname, 7, NULL), 0);
     const char *tcp[] = { "nslookup", "-p", plan->dns_port, "--expect", "192.0.2.78",
-                          "big.learnos.test", "10.0.2.2" };
+                          "big.kovalen.test", "10.0.2.2" };
     KCHECK_EQ(run(tcp, 7, NULL), 0);
-    const char *missing[] = { "nslookup", "-p", plan->dns_port, "nosuch.learnos.test",
+    const char *missing[] = { "nslookup", "-p", plan->dns_port, "nosuch.kovalen.test",
                               "10.0.2.2" };
     KCHECK_EQ(run(missing, 5, NULL), 1);
 }
@@ -225,7 +225,7 @@ KTEST(net_tools_end_to_end_with_the_host)
         return;
     }
     sock_setopt(control, SOCKET_OPT_NONBLOCK, 1);
-    say(control, "LEARNOS-E2E READY\n");
+    say(control, "KOVALEN-E2E READY\n");
     char line[200];
     struct plan plan;
     bool planned = read_line(control, line, sizeof line, 10000) && parse_plan(line, &plan);

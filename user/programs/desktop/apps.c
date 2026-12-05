@@ -42,11 +42,11 @@ const struct app apps[] = {
       "image", NULL, true, NULL },
     { "gfxdemo", "Graphics Demo", "Shapes, text and animation drawn by the gfx library",
       "shapes", NULL, true, NULL },
-    { "imgview", "Pictures", "The pictures that came with LearnOS (/res)",
+    { "imgview", "Pictures", "The pictures that came with Kovalen (/res)",
       "pictures", "/res", false, NULL },
     { NULL, "Run...", "Start a program by typing its name", "run", NULL, false,
       run_dialog_open },
-    { NULL, "About LearnOS", "Version, memory and screen", "info", NULL, false, about_open },
+    { NULL, "About Kovalen", "Version, memory and screen", "info", NULL, false, about_open },
     { "settings", "Settings", "Appearance, wallpaper, users, date and time, storage and more",
       "settings", NULL, true, NULL },
 };
@@ -247,7 +247,7 @@ void app_launch(int index, const char *argument)
 
 int program_launch(const char *command_line)
 {
-    /* Split "imgview /res/user.bmp" into words (no quoting: LearnOS file
+    /* Split "imgview /res/user.bmp" into words (no quoting: Kovalen file
      * names in /res have no spaces). */
     char copy[TEXT_MAX];
     strlcpy(copy, command_line, sizeof copy);

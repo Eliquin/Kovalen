@@ -134,7 +134,7 @@ RSN = bytes([48, 20, 1, 0, 0, 0x0F, 0xAC, 4, 1, 0, 0, 0x0F, 0xAC, 4, 1, 0, 0, 0x
 def wifi_seeds():
     header = struct.pack("<HH", 0x0080, 0) + b"\xff" * 6 + PEER_MAC + PEER_MAC + b"\0\0"
     fixed = struct.pack("<QHH", 123456, 100, 0x0411)
-    ies = (bytes([0, 7]) + b"LearnOS" + bytes([1, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24]) +
+    ies = (bytes([0, 7]) + b"Kovalen" + bytes([1, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24]) +
            bytes([3, 1, 6]) + bytes([5, 4, 0, 1, 0, 0]) + RSN + bytes([45, 26]) + bytes(26))
     open_net = bytes([0, 4]) + b"Open" + bytes([3, 1, 11])
     probe = struct.pack("<HH", 0x0050, 0) + MY_MAC + PEER_MAC + PEER_MAC + b"\0\0"

@@ -1,5 +1,5 @@
 /*
- * notepad.h - the pieces of Notepad, the LearnOS plain-text editor, and
+ * notepad.h - the pieces of Notepad, the Kovalen plain-text editor, and
  * how they fit together.
  *
  * Notepad is split in two halves that know nothing about each other's
@@ -36,7 +36,7 @@
  * always on a character boundary: the editing commands move by whole
  * characters (utf8_next / utf8_prev below).
  *
- * ERRORS follow the LearnOS convention: 0 or a negative -E... code.
+ * ERRORS follow the Kovalen convention: 0 or a negative -E... code.
  * Nothing in the core ever aborts: out of memory, a full disk or a file
  * that is too big is reported to the caller and leaves the document
  * exactly as it was.
@@ -44,7 +44,7 @@
 #ifndef NOTEPAD_H
 #define NOTEPAD_H
 
-#include "learnos.h"
+#include "kovalen.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "wm/wm.h"
@@ -173,7 +173,7 @@ size_t tb_line_of(const struct text_buffer *tb, size_t pos);
 /* -------------------------------------------- the document (document.c) -- */
 
 enum line_ending {
-    EOL_LF,         /* '\n' (Unix, LearnOS)                                 */
+    EOL_LF,         /* '\n' (Unix, Kovalen)                                 */
     EOL_CRLF,       /* "\r\n" (Windows): the '\r's are removed in the buffer */
     EOL_MIXED,      /* both kinds: kept as LF, the '\r's stay in the text   */
 };

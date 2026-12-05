@@ -582,7 +582,7 @@ static int32_t layout(struct gfx_surface *s)
         y += 6;
         if (s != NULL)
             gfx_draw_text_in(s, desktop.font, gfx_rect_make(P.x + 18, y, P.w - 36, ROW),
-                             "LearnOS found no network card it can use.", GFX_ALIGN_LEFT,
+                             "Kovalen found no network card it can use.", GFX_ALIGN_LEFT,
                              FLAT_TEXT_DIM);
         y += ROW;
     }

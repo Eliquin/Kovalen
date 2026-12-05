@@ -5,7 +5,7 @@
 #include "boot/build_info.h"
 
 /* The kernel's name, e.g. "Helium-166" (see boot/build_info.h). */
-#define LEARNOS_VERSION learnos_kernel_name
+#define KOVALEN_VERSION kovalen_kernel_name
 
 /* Print the list of RAM areas that the bootloader gave us. */
 void print_memory_map(void);

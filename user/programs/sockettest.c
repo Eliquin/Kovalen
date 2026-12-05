@@ -15,7 +15,7 @@
  * errors, the port rules (in use, below 1024), the sockets list, and
  * the BSD-style helpers in sockets.h.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "sockets.h"
 #include "dns.h"
 

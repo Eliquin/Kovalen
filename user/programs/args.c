@@ -4,7 +4,7 @@
  * With "check" as argv[1], instead verifies argv[2..] are "alpha", "beta",
  * "" (empty) and a 200-character string of 'x', and returns 0 if so.
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 int main(int argc, char **argv)
 {

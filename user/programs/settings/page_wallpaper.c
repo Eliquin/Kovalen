@@ -76,11 +76,11 @@ static int current_fit(void)
     return 0;
 }
 
-/* "dusk.bmp" -> "Dusk"; LearnOS's own wallpaper gets its name. */
+/* "dusk.bmp" -> "Dusk"; Kovalen's own wallpaper gets its name. */
 static void label_of(const char *path, char *out, size_t size)
 {
     if (strcmp(path, "/res/wallpaper.bmp") == 0) {
-        strlcpy(out, "LearnOS", size);
+        strlcpy(out, "Kovalen", size);
         return;
     }
     const char *name = path;
@@ -236,7 +236,7 @@ static void enter(void)
         started = true;
         picture_count = 1;                  /* [0] is "None" */
         strlcpy(pictures[0].label, "None", sizeof pictures[0].label);
-        enqueue("/res/wallpaper.bmp");      /* LearnOS's own first */
+        enqueue("/res/wallpaper.bmp");      /* Kovalen's own first */
     }
     /* A wallpaper chosen elsewhere joins the list - loaded next, so the
      * preview is soon right. */

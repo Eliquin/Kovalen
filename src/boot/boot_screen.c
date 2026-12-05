@@ -6,7 +6,7 @@
  * Everything is measured in text cells (16 x 18 pixels with our font), so
  * the pictures line up with the text grid the messages use:
  *
- *   row 1 ..             the logo: "LearnOS" in the 8x8 font scaled up
+ *   row 1 ..             the logo: "Kovalen" in the 8x8 font scaled up
  *                        (as large as fits), each font row drawn as a bar
  *                        with a dark gap under it - the "scan line" look -
  *                        and a light-to-dark blue gradient. Beside it a
@@ -56,7 +56,7 @@
 #define CONSOLE_BACKGROUND COLOR_BLUE
 #define CONSOLE_TEXT       COLOR_GRAY
 
-#define LOGO_TEXT   "LearnOS"
+#define LOGO_TEXT   "Kovalen"
 #define TAGLINE     "A new journey begins..."
 #define LINE_THICKNESS 3
 
@@ -92,9 +92,9 @@ static void build_year(char out[5])
 {
     out[0] = '\0';
     for (int i = 0; i < 4; i++)
-        if (learnos_build_date[i] < '0' || learnos_build_date[i] > '9')
+        if (kovalen_build_date[i] < '0' || kovalen_build_date[i] > '9')
             return;
-    memcpy(out, learnos_build_date, 4);
+    memcpy(out, kovalen_build_date, 4);
     out[4] = '\0';
 }
 
@@ -116,9 +116,9 @@ static bool compute_layout(void)
     layout.margin_cols = layout.cols >= 60 ? 2 : 1;
     layout.margin = (int64_t)layout.margin_cols * layout.cell_w;
 
-    ksnprintf(info_lines[0], sizeof info_lines[0], "%s", LEARNOS_VERSION);
+    ksnprintf(info_lines[0], sizeof info_lines[0], "%s", KOVALEN_VERSION);
     ksnprintf(info_lines[1], sizeof info_lines[1], "x86_64 learning kernel");
-    ksnprintf(info_lines[2], sizeof info_lines[2], "Build %s", learnos_build_date);
+    ksnprintf(info_lines[2], sizeof info_lines[2], "Build %s", kovalen_build_date);
     int64_t info_w = 0;
     for (int i = 0; i < 3; i++) {
         int64_t w = (int64_t)screen_text_width(info_lines[i], 2);
@@ -251,7 +251,7 @@ static void draw_frame(void *context)
      * room for it) in the middle, ">>>" right. */
     char left[32], year[5];
     build_year(year);
-    ksnprintf(left, sizeof left, year[0] ? "LearnOS \xC2\xA9 %s" : "LearnOS", year);
+    ksnprintf(left, sizeof left, year[0] ? "Kovalen \xC2\xA9 %s" : "Kovalen", year);
     const struct screen_text_style footer = { .scale = 2, .color = BS_BLUE };
     const struct screen_text_style tagline = { .scale = 2, .color = BS_BLUE, .slant = 4 };
     int64_t y = row_y(layout.footer_row) + 1;

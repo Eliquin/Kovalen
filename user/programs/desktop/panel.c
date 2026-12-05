@@ -516,7 +516,7 @@ static const char *wl_subtitle(const struct window *w)
 {
     if (w->app >= 0)
         return apps[w->app].name;
-    return w->client == NULL ? "LearnOS" : "Program";
+    return w->client == NULL ? "Kovalen" : "Program";
 }
 
 static void wl_draw(struct gfx_surface *s)

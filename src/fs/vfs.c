@@ -26,7 +26,7 @@
  * A mount: `path` shows the filesystem `fs` - its root, or with a BIND
  * mount, the folder `root` inside it (relative to the filesystem's root,
  * like the paths drivers get). A bind is a second view of a filesystem
- * that is already mounted normally: /config shows /disk's LearnOS/Config.
+ * that is already mounted normally: /config shows /disk's Kovalen/Config.
  * It owns nothing - removing it never unmounts the filesystem - and the
  * filesystem can't be unmounted while a bind shows part of it.
  */
@@ -1017,7 +1017,7 @@ int vfs_rename(const char *from, const char *to)
         err = -EBUSY;
     /* "Not into itself" once more, inside the filesystem: through a bind
      * mount two different paths name the same place (/config/x is
-     * /disk/LearnOS/Config/x), and the check on the paths above can't see
+     * /disk/Kovalen/Config/x), and the check on the paths above can't see
      * that. A directory moved into itself would be cut off from the tree
      * (in ramfs, a loop of nodes nothing can reach or free). */
     else if (relative_within(rel_b, rel_a, &same))

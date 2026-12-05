@@ -24,7 +24,7 @@
 #ifndef USER_DNS_H
 #define USER_DNS_H
 
-#include "learnos.h"
+#include "kovalen.h"
 #include "lib/dns.h"
 
 /* Errors besides the usual: -ENOENT (no such name), -ENODATA (the name

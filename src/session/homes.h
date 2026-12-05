@@ -6,26 +6,26 @@
  * else it is not there at all - not in the listing of /home, and not when
  * asked for by name. The KERNEL enforces that, in the file system itself
  * (fs/fat.c, fs/ramfs.c), so no program, path trick or spelling can get
- * around it while LearnOS is running.
+ * around it while Kovalen is running.
  *
  * WHERE /home IS
- *   with a FAT32 disk   /home shows /disk/LearnOS/Home (a bind mount).
+ *   with a FAT32 disk   /home shows /disk/Kovalen/Home (a bind mount).
  *                       The disk is a SYSTEM disk from then on: the FAT
  *                       driver gives every file an owner by where it is
  *                       (fs/fat.c, "ownership"), and the accounts are kept
- *                       in LearnOS/System, which only root can read.
+ *                       in Kovalen/System, which only root can read.
  *   without one         /home is in RAM, with the same rules (ramfs's
  *                       private folders) - but forgotten at shutdown.
  * The choice is made at boot, and again before each login (a disk
  * plugged in meanwhile is used from then on; homes in RAM are lost then).
  *
  * SETTING UP A DISK (once)
- * The first time a FAT32 disk becomes the system disk, LearnOS/System,
- * LearnOS/Home and LearnOS/Home/root are made, and the files that were
+ * The first time a FAT32 disk becomes the system disk, Kovalen/System,
+ * Kovalen/Home and Kovalen/Home/root are made, and the files that were
  * loose on the disk are MOVED into root's home - from then on only root
- * sees them. (Not on a disk LearnOS boots from: its boot files must stay
+ * sees them. (Not on a disk Kovalen boots from: its boot files must stay
  * where the firmware looks for them. Then nothing is moved.) The old
- * shared settings folder, LearnOS/Config, becomes root's settings.
+ * shared settings folder, Kovalen/Config, becomes root's settings.
  *
  * /config
  * Programs keep their settings in /config (fs/config.h has the format).
@@ -44,8 +44,8 @@ struct filesystem;
 #define HOME_PATH          "/home"
 #define CONFIG_PATH        "/config"
 #define HOME_SETTINGS      "Settings"           /* in each home          */
-#define HOMES_DISK_FOLDER  "LearnOS/Home"       /* on the system disk    */
-#define SYSTEM_DISK_FOLDER "LearnOS/System"
+#define HOMES_DISK_FOLDER  "Kovalen/Home"       /* on the system disk    */
+#define SYSTEM_DISK_FOLDER "Kovalen/System"
 
 /* At boot, after the disks are mounted: choose where /home is (setting a
  * disk up the first time) and read the accounts from it. */
@@ -71,7 +71,7 @@ int  homes_session_begin(const char *name, uint32_t uid, char *home_out);
 /* They logged out: no /config any more. */
 void homes_session_end(void);
 
-/* Where the homes are: "/disk/LearnOS/Home", or "" in RAM. Returns
+/* Where the homes are: "/disk/Kovalen/Home", or "" in RAM. Returns
  * whether they are kept on a disk. */
 bool homes_where(char *out, size_t size);
 

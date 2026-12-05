@@ -25,7 +25,7 @@
  * allocation), so the tests feed it broken and random tables. Whatever is
  * odd makes it refuse the whole table: an IOMMU set up from a half
  * understood table could block a device the machine needs, and refusing
- * only means "no DMA isolation", the way LearnOS always ran.
+ * only means "no DMA isolation", the way Kovalen always ran.
  */
 #ifndef DRIVERS_IOMMU_DMAR_H
 #define DRIVERS_IOMMU_DMAR_H

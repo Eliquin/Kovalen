@@ -27,7 +27,7 @@
  * side panels 0x24, cards 0x33); 1-pixel borders that are barely there;
  * rounded corners; a faint white "pill" under the pointer; white text
  * with two greys for what matters less; and one accent colour, the
- * LearnOS blue, for what is selected, switched on or the default. No
+ * Kovalen blue, for what is selected, switched on or the default. No
  * gradients, no bevels, no glass.
  *
  * Every control takes a set of LOOK_* state flags (below), so a call

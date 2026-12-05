@@ -99,7 +99,7 @@ static struct semaphore    watch_wake = SEMAPHORE_INIT(watch_wake, 0, "disk watc
 
 /* -------------------------------------------------------- describing -- */
 
-/* What is on `dev`: DISK_FS_*. *writable: LearnOS writes it (FAT32). */
+/* What is on `dev`: DISK_FS_*. *writable: Kovalen writes it (FAT32). */
 static uint32_t probe_fs(struct block_device *dev, bool *writable)
 {
     *writable = false;
@@ -142,7 +142,7 @@ static const char *protect_reason(const struct ptable *t, const struct pt_entry 
     if (reason != NULL)
         return reason;
     if (ptable_type_is_windows_data(t, e) && fs == DISK_FS_OTHER)
-        return "data LearnOS can't read (maybe another system's)";
+        return "data Kovalen can't read (maybe another system's)";
     return NULL;
 }
 
@@ -1195,7 +1195,7 @@ static int op_delete(struct run *r)
         err = check_expected(r, e, dev);
     if (err == 0 && (e->logical || !ptable_editable(r->t))) {
         say(r, "%s can't be deleted here: %s.", dev->name,
-            e->logical ? "LearnOS doesn't change logical partitions"
+            e->logical ? "Kovalen doesn't change logical partitions"
                        : r->t->note[0] ? r->t->note : "the table can't be changed");
         err = -EINVAL;
     }
@@ -1352,7 +1352,7 @@ static int resizable(struct run *r, struct block_device *dev, struct fat_peek *p
     bool writable;
     uint32_t fs = probe_fs(dev, &writable);
     if (fs != DISK_FS_FAT32 || fat_peek(dev, peek) < 0) {
-        say(r, "%s holds no FAT32 volume. LearnOS only resizes FAT32: making the partition "
+        say(r, "%s holds no FAT32 volume. Kovalen only resizes FAT32: making the partition "
             "bigger would give the file system inside no more room.", dev->name);
         return -EINVAL;
     }
@@ -1686,7 +1686,7 @@ static int op_mount(struct run *r, bool mount)
                 say(r, "%s was mounted at %s.", name, path);
             } else {
                 say(r, "%s could not be mounted: %s.", name,
-                    err == -EINVAL ? "it holds no file system LearnOS can read"
+                    err == -EINVAL ? "it holds no file system Kovalen can read"
                                    : error_name(err));
             }
         } else {

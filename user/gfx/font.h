@@ -16,7 +16,7 @@
  * Both are free fonts: Inter under the SIL Open Font License 1.1, JetBrains
  * Mono under the Apache License 2.0 (see fonts/LICENSE-*.txt).
  *
- * TEXT is UTF-8, the encoding everything in LearnOS uses: ASCII characters
+ * TEXT is UTF-8, the encoding everything in Kovalen uses: ASCII characters
  * are one byte, others 2-4 bytes. Broken UTF-8 never breaks drawing: a bad
  * byte is shown as a replacement character. Characters a font doesn't
  * have are drawn as '?'.

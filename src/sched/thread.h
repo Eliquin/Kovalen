@@ -8,7 +8,7 @@
  * second, they all seem to run at once. Each thread believes it has the
  * CPU to itself; the switching is invisible to it.
  *
- * Until now LearnOS had exactly one line of execution: boot, then the
+ * Until now Kovalen had exactly one line of execution: boot, then the
  * shell. Now the shell is just one thread among several, and anything that
  * waits (for a key, for a timer, for a lock) lets the others run.
  *

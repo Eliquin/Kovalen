@@ -5,7 +5,7 @@
  * Everything follows the desktop's Pantheon style (desktop/ui.c's
  * draw_flyout and draw_flat_hover, and the Settings app's widgets.c):
  * flat dark surfaces, hair-thin borders, rounded corners, a faint white
- * "pill" under the pointer and one accent colour, the LearnOS blue, for
+ * "pill" under the pointer and one accent colour, the Kovalen blue, for
  * what is selected. No gradients, no glass. The code is a copy adapted
  * to Files rather than shared: the desktop draws with its own global
  * state (fonts, damage list), and a program has its own.

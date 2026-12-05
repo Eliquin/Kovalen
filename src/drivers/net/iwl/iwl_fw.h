@@ -3,7 +3,7 @@
  * is inside.
  *
  * THE FILE ("iwlwifi-QuZ-a0-hr-b0-77.ucode", from linux-firmware)
- * Not a program LearnOS runs: the card's own processors run it. The file
+ * Not a program Kovalen runs: the card's own processors run it. The file
  * starts with an 88-byte header -
  *     0   le32  0
  *     4   le32  magic 0x0a4c5749 ("IWL\n")
@@ -11,7 +11,7 @@
  *     72  le32  version, 76 le32 build number, 80 le64 ignored
  * and then a list of TLVs (type, length, value), each padded to 4 bytes:
  *     le32 type, le32 length, `length` bytes.
- * The TLVs LearnOS reads:
+ * The TLVs Kovalen reads:
  *     19  SEC_RT         one piece of the firmware: le32 address in the
  *                        card's memory, then the bytes. In order: the LMAC
  *                        pieces, a separator (address 0xFFFFCCCC), the
@@ -32,7 +32,7 @@
  * CSR_HW_REV says which MAC ("Qu", "QuZ") and its stepping, CSR_HW_RF_ID
  * which radio ("hr" for the AX201's HR2) - exactly as Linux names them,
  * so the files of linux-firmware fit. The trailing number is the
- * firmware API; LearnOS speaks 77 (and tries a few older ones).
+ * firmware API; Kovalen speaks 77 (and tries a few older ones).
  */
 #ifndef DRIVERS_NET_IWL_IWL_FW_H
 #define DRIVERS_NET_IWL_IWL_FW_H
@@ -58,7 +58,7 @@
 #define IWL_SEC_SEPARATOR_CPU   0xFFFFCCCCu
 #define IWL_SEC_SEPARATOR_PAGING 0xAAAABBBBu
 
-/* Capability bits LearnOS looks at (Linux's numbering). */
+/* Capability bits Kovalen looks at (Linux's numbering). */
 #define IWL_CAPA_LAR_SUPPORT    1
 #define IWL_CAPA_UMAC_SCAN      2
 #define IWL_CAPA_ULTRA_HB       48      /* 6 GHz channel lists              */
@@ -101,13 +101,13 @@ unsigned iwl_fw_notif_version(const struct iwl_fw *fw, uint8_t group, uint8_t id
 
 /* The start of the firmware file name for a card, from its CSR_HW_REV
  * and CSR_HW_RF_ID: "iwlwifi-QuZ-a0-hr-b0". False (and a reason in out)
- * for a MAC or radio LearnOS doesn't know. */
+ * for a MAC or radio Kovalen doesn't know. */
 bool iwl_fw_name_prefix(uint32_t hw_rev, uint32_t rf_id, char *out, size_t size);
 /* Words for the log: "QuZ", "HR2". */
 const char *iwl_mac_type_name(uint32_t hw_rev);
 const char *iwl_rf_type_name(uint32_t rf_id);
 
-/* The firmware API versions LearnOS can drive, newest first. */
+/* The firmware API versions Kovalen can drive, newest first. */
 #define IWL_FW_API_MAX 77
 #define IWL_FW_API_MIN 72
 

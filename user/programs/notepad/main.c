@@ -1,5 +1,5 @@
 /*
- * notepad - the LearnOS plain-text editor.
+ * notepad - the Kovalen plain-text editor.
  *
  *   notepad                 a new, empty document ("Untitled")
  *   notepad FILE            edit FILE (created when saved if it doesn't exist)

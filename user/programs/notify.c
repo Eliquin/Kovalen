@@ -9,7 +9,7 @@
  *
  *   run notify "Copy finished" "big.iso is on the stick"
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "wm/wm.h"
 
 int main(int argc, char **argv)

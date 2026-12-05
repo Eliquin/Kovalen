@@ -3,7 +3,7 @@
  * parsing of doubles, and the few maths functions the calculator needs.
  *
  * WHY NOT JUST printf("%g")?
- * LearnOS has no C library with floating point formatting: the shared
+ * Kovalen has no C library with floating point formatting: the shared
  * printf (src/lib/format.c) only knows integers, strings and pointers, and
  * there is no libm at all. A calculator lives and dies by how it shows
  * numbers, so this module does it itself - and does it EXACTLY:
@@ -94,7 +94,7 @@ int calc_significant_digits(double v);
 
 /* ------------------------------------------------------------- maths -- */
 /*
- * IEEE 754 helpers, by looking at the bits (no libm in LearnOS):
+ * IEEE 754 helpers, by looking at the bits (no libm in Kovalen):
  * a double is 1 sign bit, 11 exponent bits, 52 fraction bits. Exponent
  * bits all ones = infinity (fraction 0) or NaN (fraction != 0).
  */

@@ -513,7 +513,7 @@ static void store_save(void)
     if (text == NULL)
         return;
     size_t n = (size_t)ksnprintf(text, 8 * 1024,
-                                 "# LearnOS saved Wi-Fi networks (root only). Per line:\n"
+                                 "# Kovalen saved Wi-Fi networks (root only). Per line:\n"
                                  "# psk <network name in hex> <WPA2 key in hex> | "
                                  "open <network name in hex>\n");
     uint64_t flags = spin_lock_irqsave(&sta.lock);

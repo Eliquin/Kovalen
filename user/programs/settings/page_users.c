@@ -393,7 +393,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
         struct gfx_rect warn = gfx_rect_make(x, y, w, 0);
         const char *msg = is_root()
             ? "root still has its built-in password (\"toor\"). Anyone who reads the "
-              "LearnOS guide knows it: change it with Change Password."
+              "Kovalen guide knows it: change it with Change Password."
             : "root still has its built-in password (\"toor\"); whoever looks after this "
               "computer should change it.";
         int32_t h = gfx_text_wrapped_height(fonts.normal, msg, w - 50) + 22;

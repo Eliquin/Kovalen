@@ -456,7 +456,7 @@ static void on_pointer(const struct input_event *e)
                 [DM_REFRESH]      = { "Refresh", false, false },
                 [DM_SEPARATOR2]   = { NULL, false, false },
                 [DM_PROPERTIES]   = { "Computer properties", false, false },
-                [DM_ABOUT]        = { "About LearnOS", false, false },
+                [DM_ABOUT]        = { "About Kovalen", false, false },
             };
             menu_open(e->x, e->y, false, items, DM_COUNT, desktop_menu_chosen, NULL);
         }

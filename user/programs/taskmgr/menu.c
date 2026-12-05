@@ -13,7 +13,7 @@
  *
  * The look is the shared flyout (look/look.h: look_menu, look_menu_item);
  * the behaviour follows the Files app's menus (files/menu.c), so every
- * menu in LearnOS works the same:
+ * menu in Kovalen works the same:
  *
  * Like the dialogs (dialogs.c), it lives inside the window rather than in
  * a window of its own: that works the same full screen (standalone), and

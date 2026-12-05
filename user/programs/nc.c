@@ -18,7 +18,7 @@
  * handle_wait, but the keyboard isn't a handle - so the loop waits up
  * to 50 ms for keys (console_read_timeout), then looks at the socket.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "sockets.h"
 #include "dns.h"
 

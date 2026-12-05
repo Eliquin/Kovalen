@@ -26,7 +26,7 @@
  *                <domain>.conf.new -> <domain>.conf
  *   7. clean     delete <domain>.conf.old, flush, unlock
  *
- * The LearnOS filesystems don't rename over an existing file, so step 6
+ * The Kovalen filesystems don't rename over an existing file, so step 6
  * is two renames - with a moment between them when <domain>.conf doesn't
  * exist. That is safe because of the order: .new is complete and on the
  * disk before the first rename, so after a crash at any moment one of these

@@ -1,5 +1,5 @@
 /*
- * ieee80211.h - the bits of IEEE 802.11 (Wi-Fi) frames LearnOS reads and
+ * ieee80211.h - the bits of IEEE 802.11 (Wi-Fi) frames Kovalen reads and
  * writes. Hardware independent: the station layer (station.c), the scan
  * parser (bss.c) and the simulated access point of the tests use it.
  *

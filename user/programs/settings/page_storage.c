@@ -246,7 +246,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
         y += ROW_H + GAP_AFTER_CARD;
     }
     y = draw_note(s, x, y, w,
-                  "What is in memory (a \"ramfs\" volume, such as /tmp) is gone when LearnOS "
+                  "What is in memory (a \"ramfs\" volume, such as /tmp) is gone when Kovalen "
                   "shuts down; a FAT32 disk keeps its files, and Windows and Linux can read "
                   "it too. In the Terminal: 'df' lists the volumes, 'sudo fsck' checks a "
                   "disk.") + GAP_SECTION;

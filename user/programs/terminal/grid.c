@@ -28,7 +28,7 @@
  * A full line wraps AT ONCE (the cursor goes to the next line as soon as
  * the last column is written), again like the console.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "terminal.h"
 
 enum { TEXT, ESCAPE, CSI, OSC, OSC_ESCAPE };

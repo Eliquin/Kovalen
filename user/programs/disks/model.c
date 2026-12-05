@@ -437,7 +437,7 @@ static bool may_do(const struct context *c, enum action a, char *why, size_t siz
         if (mounted)
             return say(why, size, "Already mounted");
         if (p->fs != DISK_FS_FAT32 && p->fs != DISK_FS_NTFS && p->fs != DISK_FS_EXFAT)
-            return say(why, size, "No file system LearnOS can read");
+            return say(why, size, "No file system Kovalen can read");
         return true;
     case ACT_UNMOUNT:
         if (!mounted)

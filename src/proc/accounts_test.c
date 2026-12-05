@@ -129,7 +129,7 @@ KTEST(accounts_survive_a_reload_from_the_store)
     size_t size;
     struct fs_info fs;
     KCHECK_EQ(vfs_statfs("/disk", &fs), 0);
-    KCHECK_EQ(vfs_read_whole("/disk/LearnOS/System/accounts", 8192, &data, &size), 0);
+    KCHECK_EQ(vfs_read_whole("/disk/Kovalen/System/accounts", 8192, &data, &size), 0);
     bool has_name = false, has_password = false;
     for (size_t i = 0; i + 10 <= size; i++) {
         has_name |= memcmp((char *)data + i, "ktcarol:", 8) == 0;
@@ -151,11 +151,11 @@ KTEST(accounts_the_store_is_root_only)
         return;
     struct cred old = cred_set_current(CRED_USER);
     struct vfs_file *f;
-    int read = vfs_open("/disk/LearnOS/System/accounts", FILE_READ, &f);
+    int read = vfs_open("/disk/Kovalen/System/accounts", FILE_READ, &f);
     if (read == 0)
         vfs_close(f);
     struct file_info info;
-    int listed = vfs_stat("/disk/LearnOS/System", &info);
+    int listed = vfs_stat("/disk/Kovalen/System", &info);
     cred_set_current(old);
     KCHECK_EQ(read, -EACCES);
     KCHECK(listed == 0 || listed == -EACCES);

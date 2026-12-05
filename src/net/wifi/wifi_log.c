@@ -129,7 +129,7 @@ int wifi_log_save(const char *path)
     if (text == NULL)
         return -ENOMEM;
     size_t n = (size_t)ksnprintf(text, size,
-                                 "LearnOS Wi-Fi log (saved at %lu s after the start)\n"
+                                 "Kovalen Wi-Fi log (saved at %lu s after the start)\n"
                                  "==================================================\n",
                                  timer_uptime_ms() / 1000);
     n += wifi_log_text(text + n, size - n);

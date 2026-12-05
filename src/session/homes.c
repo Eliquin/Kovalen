@@ -141,7 +141,7 @@ static void give(const char *path, uint32_t uid)
 
 /* ------------------------------------------------------ disk set up -- */
 
-/* Does the volume at `mount` look like one LearnOS (or anything) boots
+/* Does the volume at `mount` look like one Kovalen (or anything) boots
  * from? Its boot files must stay where the firmware looks. */
 static bool looks_bootable(const char *mount)
 {
@@ -171,7 +171,7 @@ static bool same_name(const char *a, const char *b)
 static bool never_moved(const char *name)
 {
     static const char *const kept[] = {
-        "LearnOS", "System Volume Information", "$RECYCLE.BIN", "RECYCLER", ".Trashes",
+        "Kovalen", "System Volume Information", "$RECYCLE.BIN", "RECYCLER", ".Trashes",
         ".Spotlight-V100", ".fseventsd",
     };
     for (size_t i = 0; i < sizeof kept / sizeof kept[0]; i++)
@@ -219,22 +219,22 @@ static void move_loose_files(const char *mount, const char *root_home)
 
 /*
  * homes_lock held, as root. Make `mount` a system disk if it isn't yet:
- * LearnOS/System, LearnOS/Home, LearnOS/Home/root - and the first time,
+ * Kovalen/System, Kovalen/Home, Kovalen/Home/root - and the first time,
  * the loose files into root's home.
  */
 static int set_up_disk(const char *mount)
 {
-    char learnos[FILE_PATH_MAX], home[FILE_PATH_MAX], system[FILE_PATH_MAX];
+    char kovalen[FILE_PATH_MAX], home[FILE_PATH_MAX], system[FILE_PATH_MAX];
     char root_home[FILE_PATH_MAX], old_config[FILE_PATH_MAX], root_settings[FILE_PATH_MAX];
-    ksnprintf(learnos, sizeof learnos, "%s/LearnOS", mount);
+    ksnprintf(kovalen, sizeof kovalen, "%s/Kovalen", mount);
     ksnprintf(home, sizeof home, "%s/" HOMES_DISK_FOLDER, mount);
     ksnprintf(system, sizeof system, "%s/" SYSTEM_DISK_FOLDER, mount);
     ksnprintf(root_home, sizeof root_home, "%s/root", home);
-    ksnprintf(old_config, sizeof old_config, "%s/Config", learnos);
+    ksnprintf(old_config, sizeof old_config, "%s/Config", kovalen);
     ksnprintf(root_settings, sizeof root_settings, "%s/" HOME_SETTINGS, root_home);
 
     bool first_time = !exists(home);
-    int err = ensure_dir(learnos);
+    int err = ensure_dir(kovalen);
     if (err == 0)
         err = ensure_dir(system);
     if (err == 0)

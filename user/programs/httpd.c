@@ -15,7 +15,7 @@
  * file is opened: no "..", no backslashes or control bytes, so nothing
  * outside FOLDER can be reached.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "sockets.h"
 
 #define REQUEST_MAX         4096
@@ -115,7 +115,7 @@ static void send_text(int s, int status, const char *reason, const char *body)
     char head[256];
     size_t n = snprintf(head, sizeof head,
                         "HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\nContent-Length: %lu\r\n"
-                        "Connection: close\r\nServer: LearnOS-httpd\r\n\r\n",
+                        "Connection: close\r\nServer: Kovalen-httpd\r\n\r\n",
                         status, reason, (unsigned long)strlen(body));
     socket_send_all(s, head, n);
     socket_send_all(s, body, strlen(body));
@@ -174,7 +174,7 @@ static void send_file(int s, const char *full, bool head_only)
     char head[256];
     size_t n = snprintf(head, sizeof head,
                         "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %lu\r\n"
-                        "Connection: close\r\nServer: LearnOS-httpd\r\n\r\n",
+                        "Connection: close\r\nServer: Kovalen-httpd\r\n\r\n",
                         content_type(full), (unsigned long)st.size);
     long err = socket_send_all(s, head, n);
     uint8_t *chunk = head_only ? NULL : malloc(CHUNK);

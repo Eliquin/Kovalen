@@ -26,7 +26,7 @@
  *   badfree     free() a pointer malloc never returned (also an abort)
  *   overflow    write past the end of a malloc block (abort at free)
  */
-#include "learnos.h"
+#include "kovalen.h"
 
 static volatile int zero = 0;
 static volatile bool keep_going = true;     /* always true; hides the endless

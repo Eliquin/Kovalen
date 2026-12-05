@@ -21,7 +21,7 @@
  * emulator, short enough that the panic message appears at once.
  *
  * SEVERAL CPUS: the holder runs elsewhere and makes progress. No lock in
- * LearnOS is held for more than milliseconds, so 5 SECONDS of real time
+ * Kovalen is held for more than milliseconds, so 5 SECONDS of real time
  * (the timer's ticks) is a safe verdict. If the timer itself is stuck
  * (its CPU waits with interrupts off), a generous iteration limit -
  * minutes on a fast CPU - still ends the wait with a report.

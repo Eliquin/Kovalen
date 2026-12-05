@@ -1,5 +1,5 @@
 /*
- * paint - the LearnOS picture editor.
+ * paint - the Kovalen picture editor.
  *
  *   paint                 a new, white picture ("Untitled")
  *   paint FILE            edit the BMP picture FILE (a new picture saved
@@ -794,7 +794,7 @@ static void dialog_answer(int button)
         if (!has_extension(path))
             strlcpy(path + strlen(path), ".bmp", sizeof path - strlen(path));
         if (!has_bmp_extension(path)) {
-            dialog_set_error("Paint saves BMP pictures only (.bmp): LearnOS has no PNG or "
+            dialog_set_error("Paint saves BMP pictures only (.bmp): Kovalen has no PNG or "
                              "JPEG encoder yet.");
             break;
         }

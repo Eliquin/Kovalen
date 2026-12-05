@@ -9,12 +9,12 @@ loopback interface (which the guest reaches as 10.0.2.2):
     same bytes, chunked transfer encoding) and /redirect-chunked (a 302
     to /chunked.bin);
   - DNS over UDP and TCP (our own tiny server - not the internet's):
-      e2e.learnos.test    A 192.0.2.77
-      alias.learnos.test  CNAME e2e.learnos.test (+ its A record)
-      big.learnos.test    over UDP: "truncated" (TC); over TCP A 192.0.2.78
+      e2e.kovalen.test    A 192.0.2.77
+      alias.kovalen.test  CNAME e2e.kovalen.test (+ its A record)
+      big.kovalen.test    over UDP: "truncated" (TC); over TCP A 192.0.2.78
       anything else       NXDOMAIN
 Then it connects to the guest through QEMU's forwarded CONTROL port,
-waits for "LEARNOS-E2E READY", sends its ports and the file's SHA-256,
+waits for "KOVALEN-E2E READY", sends its ports and the file's SHA-256,
 and at "HTTPD ..." downloads the file back from the guest's httpd
 through the forwarded HTTPD port, checking the SHA-256 and the speed.
 
@@ -75,7 +75,7 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 # ------------------------------------------------------------------ DNS --
 
-ANSWERS = {"e2e.learnos.test": "192.0.2.77", "big.learnos.test": "192.0.2.78"}
+ANSWERS = {"e2e.kovalen.test": "192.0.2.77", "big.kovalen.test": "192.0.2.78"}
 
 
 def encode_name(name):
@@ -116,13 +116,13 @@ def answer(msg, over_tcp):
     count = 0
     flags = 0x8180
     target = name
-    if name == "alias.learnos.test":
-        target = "e2e.learnos.test"
+    if name == "alias.kovalen.test":
+        target = "e2e.kovalen.test"
         rdata = encode_name(target)
         records += b"\xc0\x0c" + struct.pack("!HHIH", 5, 1, 300, len(rdata)) + rdata
         count += 1
     if target in ANSWERS and qtype == 1:
-        if target == "big.learnos.test" and not over_tcp:
+        if target == "big.kovalen.test" and not over_tcp:
             flags |= 0x0200                         # TC: ask again over TCP
         else:
             owner = b"\xc0\x0c" if target == name else encode_name(target)
@@ -184,7 +184,7 @@ def connect_to_guest(port, deadline):
         try:
             conn = socket.create_connection(("127.0.0.1", port), timeout=5)
             conn.settimeout(120)
-            if read_line(conn) == "LEARNOS-E2E READY":
+            if read_line(conn) == "KOVALEN-E2E READY":
                 return conn
             conn.close()
         except OSError:

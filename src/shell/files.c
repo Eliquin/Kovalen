@@ -956,7 +956,7 @@ void cmd_format(const char *args)
         return;
     }
     char formatted[BLOCK_NAME_MAX];
-    bool done = format_claimed(dev, count == 2 ? words[1] : "LEARNOS", formatted);
+    bool done = format_claimed(dev, count == 2 ? words[1] : "KOVALEN", formatted);
     block_unclaim(disk);
     block_put(dev);
     /* Mounted by name: once unclaimed, a USB stick may be gone. */

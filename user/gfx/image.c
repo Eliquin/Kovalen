@@ -94,9 +94,9 @@ const char *gfx_image_error_name(int error)
 {
     switch (error) {
     case GFX_IMAGE_OK:          return "no error";
-    case GFX_IMAGE_UNKNOWN:     return "not a picture format LearnOS knows";
+    case GFX_IMAGE_UNKNOWN:     return "not a picture format Kovalen knows";
     case GFX_IMAGE_TRUNCATED:   return "the file is cut off";
-    case GFX_IMAGE_UNSUPPORTED: return "a kind of picture LearnOS can't read";
+    case GFX_IMAGE_UNSUPPORTED: return "a kind of picture Kovalen can't read";
     case GFX_IMAGE_TOO_LARGE:   return "the picture is too large";
     case GFX_IMAGE_CORRUPT:     return "the file is damaged";
     case GFX_IMAGE_NO_MEMORY:   return "not enough memory";

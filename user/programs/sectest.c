@@ -13,7 +13,7 @@
  * where programs come from, and nothing at all runs from memory a program
  * wrote.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "security.h"
 
 static int failures;

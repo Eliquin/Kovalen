@@ -1,5 +1,5 @@
 /*
- * terminal.h - the Terminal: the LearnOS shell in a window, with tabs.
+ * terminal.h - the Terminal: the Kovalen shell in a window, with tabs.
  *
  *     main.c      the window: the event loop, keys, mouse, clipboard,
  *                 opening and closing tabs

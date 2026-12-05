@@ -33,7 +33,7 @@
  *   4. the old one is deleted.
  *
  * Any failure undoes the steps before it, so the original is untouched.
- * LearnOS's rename never replaces an existing file (it fails with
+ * Kovalen's rename never replaces an existing file (it fails with
  * -EEXIST), which is why the old file is moved aside instead of being
  * renamed over in one atomic step as on Unix. The only moment the real
  * name doesn't exist is between steps 2 and 3, and even a power cut

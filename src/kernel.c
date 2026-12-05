@@ -642,7 +642,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     boot_screen_finish(!selftest && !boot_cmdline_has("nopause"));
 
     screen_set_color(COLOR_WHITE);
-    kprintf("LearnOS %s is ready: ", LEARNOS_VERSION);
+    kprintf("Kovalen %s is ready: ", KOVALEN_VERSION);
     screen_set_color(COLOR_GRAY);
     kprintf("\x1b[92m%lu OK\x1b[0m", counts.ok);
     if (counts.warn > 0)
@@ -701,7 +701,7 @@ void kmain(void)
 
     /* 1. Serial port first: our debug output, even if the screen fails. */
     serial_init();
-    serial_write("\n[early boot] LearnOS kernel started\n");
+    serial_write("\n[early boot] Kovalen kernel started\n");
 
     /* 2. Copy the bootloader's answers before anything can overwrite them. */
     const char *problem = boot_info_collect();

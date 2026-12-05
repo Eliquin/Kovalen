@@ -22,7 +22,7 @@
  *    Settings folder in their home (src/session/homes.h), so every
  *    account has its own calendar. The format, one event per line:
  *
- *      # LearnOS calendar: one event per line. See user/include/calendar.h.
+ *      # Kovalen calendar: one event per line. See user/include/calendar.h.
  *      event id=6c1f02aa date=2026-12-04 time=14:00-15:00 repeat=weekly
  *            remind=15 color=blue title="Meeting with Ana" place="Room 2"
  *            notes="Bring the \"slides\"\nand coffee"
@@ -153,7 +153,7 @@ bool    cal_parse_date(const char *text, struct cal_date *out);
  * allow_24 is set). */
 bool    cal_parse_time(const char *text, int *minutes, bool allow_24);
 
-/* Today and the minute of the day from the clock (Unix time; LearnOS's
+/* Today and the minute of the day from the clock (Unix time; Kovalen's
  * clock is local time). False if the clock is unknown (then 1 January
  * 1970, 00:00). Either pointer may be NULL. *seconds gets the time. */
 bool    cal_now(struct cal_date *today, int *minute_of_day, int64_t *seconds);

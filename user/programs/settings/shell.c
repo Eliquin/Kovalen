@@ -1,7 +1,7 @@
 /*
  * shell.c - a hidden shell, for what only the shell can do.
  *
- * Some things in LearnOS are done by shell commands and by no system call
+ * Some things in Kovalen are done by shell commands and by no system call
  * a program could make: changing a password (`passwd`), creating and
  * deleting accounts (`users create`, `users delete`), switching the
  * keyboard layout (`keymap`) - and telling the kernel's version and

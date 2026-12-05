@@ -5,7 +5,7 @@
  * The parser and the page tables need no IOMMU and run on every machine.
  * The rest depends on the machine `make test` boots:
  *   - the plain run ("pc" machine) has no IOMMU: everything must be
- *     untranslated, as LearnOS always ran;
+ *     untranslated, as Kovalen always ran;
  *   - the IOMMU run (TEST_IOMMU=1: q35 with an Intel VT-d unit) must show
  *     each driver's device in a private domain, devices without a driver
  *     blocked, and QEMU's "edu" teaching device - which no driver claims -
@@ -427,7 +427,7 @@ KTEST(iommu_devices_are_where_they_should_be)
     struct iommu_stats s;
     iommu_get_stats(&s);
     if (!iommu_active()) {
-        /* No IOMMU (or iommu=off): exactly as LearnOS always ran. */
+        /* No IOMMU (or iommu=off): exactly as Kovalen always ran. */
         KCHECK_EQ(s.units_translating, 0);
         for (size_t i = 0; i < pci_device_count(); i++)
             KCHECK_EQ(iommu_device_state(pci_device_at(i)), IOMMU_DEVICE_UNTRANSLATED);

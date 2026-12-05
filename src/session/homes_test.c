@@ -1,7 +1,7 @@
 /*
  * homes_test.c - private homes: can one user get at another's files?
  *
- * A RAM disk formatted FAT32 with the system layout (LearnOS/Home/NAME)
+ * A RAM disk formatted FAT32 with the system layout (Kovalen/Home/NAME)
  * is mounted at /tmp/kthome, with homes for three test accounts. Then
  * every way in we could think of is tried: other spellings, the 8.3
  * names, "..", listing, renaming, chmod, opening the volume or System.
@@ -29,7 +29,7 @@
         part(ktest_ctx);                                                     \
         cred_set_current(as_old_);                                           \
     } while (0)
-#define HOMES   VOL "/LearnOS/Home"
+#define HOMES   VOL "/Kovalen/Home"
 
 static struct block_device *disk;
 static uint32_t alice, bob, alexandra;
@@ -125,14 +125,14 @@ static int volume_up(void)
     if (err == 0)
         err = storage_mount(disk, VOL, NULL);
     static const char *const dirs[] = {
-        VOL "/LearnOS", VOL "/LearnOS/System", HOMES,
+        VOL "/Kovalen", VOL "/Kovalen/System", HOMES,
         HOMES "/ktalice", HOMES "/ktbob", HOMES "/ktalexandra", HOMES "/shared",
         HOMES "/ktbob/Private",
     };
     for (size_t i = 0; err == 0 && i < sizeof dirs / sizeof dirs[0]; i++)
         err = vfs_mkdir(dirs[i]);
     if (err == 0)
-        err = put(VOL "/LearnOS/System/accounts", "secret");
+        err = put(VOL "/Kovalen/System/accounts", "secret");
     if (err == 0)
         err = put(VOL "/loose.txt", "root's");
     if (err == 0)
@@ -150,7 +150,7 @@ static int volume_up(void)
 
 static void volume_down(void)
 {
-    homes_delete_tree(VOL "/LearnOS");
+    homes_delete_tree(VOL "/Kovalen");
     storage_unmount(VOL);
     vfs_rmdir(VOL);
     if (disk != NULL) {
@@ -185,7 +185,7 @@ static void alice_reads(struct ktest_context *ktest_ctx)
         HOMES "/ktbob/b.txt", HOMES "/KTBOB/B.TXT", HOMES "/ktbob/Private",
         HOMES "/ktbob/Private/diary.txt", HOMES "/ktbob/PRIVATE/DIARY.TXT",
         HOMES "/ktalice/../ktbob/b.txt", HOMES "/./ktbob/b.txt",
-        HOMES "/ktalice/../../Home/ktbob/b.txt", VOL "/LEARNOS/HOME/KTBOB/B.TXT",
+        HOMES "/ktalice/../../Home/ktbob/b.txt", VOL "/KOVALEN/HOME/KTBOB/B.TXT",
         HOMES "/ktalexandra", HOMES "/ktalexandra/x.txt",
         HOMES "/KTALEX~1", HOMES "/KTALEX~1/x.txt", HOMES "/ktalex~1/X.TXT",
         HOMES "/shared", HOMES "/shared/s.txt", HOMES "/SHARED/S.TXT",
@@ -204,11 +204,11 @@ static void alice_reads(struct ktest_context *ktest_ctx)
 
     /* The system folders: not hers to read. */
     KCHECK_EQ(list(VOL, text, sizeof text), -EACCES);
-    KCHECK_EQ(list(VOL "/LearnOS", text, sizeof text), -EACCES);
-    KCHECK_EQ(list(VOL "/LearnOS/System", text, sizeof text), -EACCES);
-    KCHECK_EQ(try_open(VOL "/LearnOS/System/accounts", FILE_READ), -EACCES);
-    KCHECK_EQ(try_open(VOL "/LEARNOS/SYSTEM/ACCOUNTS", FILE_READ), -EACCES);
-    KCHECK_EQ(stat_of(VOL "/LearnOS/System/accounts"), -EACCES);
+    KCHECK_EQ(list(VOL "/Kovalen", text, sizeof text), -EACCES);
+    KCHECK_EQ(list(VOL "/Kovalen/System", text, sizeof text), -EACCES);
+    KCHECK_EQ(try_open(VOL "/Kovalen/System/accounts", FILE_READ), -EACCES);
+    KCHECK_EQ(try_open(VOL "/KOVALEN/SYSTEM/ACCOUNTS", FILE_READ), -EACCES);
+    KCHECK_EQ(stat_of(VOL "/Kovalen/System/accounts"), -EACCES);
     KCHECK_EQ(try_open(VOL "/loose.txt", FILE_READ), -EACCES);
 }
 
@@ -218,11 +218,11 @@ static void alice_writes(struct ktest_context *ktest_ctx)
 {
     /* Nothing new outside her home. */
     KCHECK_EQ(put(VOL "/mine.txt", "x"), -EACCES);
-    KCHECK_EQ(vfs_mkdir(VOL "/LearnOS/Mine"), -EACCES);
+    KCHECK_EQ(vfs_mkdir(VOL "/Kovalen/Mine"), -EACCES);
     KCHECK_EQ(vfs_mkdir(HOMES "/ktcarol"), -EACCES);
     KCHECK_EQ(put(HOMES "/ktbob.txt", "x"), -EACCES);
-    KCHECK_EQ(put(VOL "/LearnOS/System/accounts", "root:0:0:default::\n"), -EACCES);
-    KCHECK_EQ(vfs_unlink(VOL "/LearnOS/System/accounts"), -EACCES);
+    KCHECK_EQ(put(VOL "/Kovalen/System/accounts", "root:0:0:default::\n"), -EACCES);
+    KCHECK_EQ(vfs_unlink(VOL "/Kovalen/System/accounts"), -EACCES);
     KCHECK_EQ(vfs_unlink(VOL "/loose.txt"), -EACCES);
 
     /* Into, out of, or over bob's home: it isn't there. */
@@ -252,11 +252,11 @@ static void alice_writes(struct ktest_context *ktest_ctx)
     vfs_chmod(HOMES "/ktalice/a.txt", 0777);
     KCHECK_EQ(info_of(HOMES "/ktalice/a.txt").mode & 077, 0);
 
-    /* A folder she makes, with LearnOS's name, is just a folder. */
-    KCHECK_EQ(vfs_mkdir(HOMES "/ktalice/LearnOS"), 0);
-    KCHECK_EQ(vfs_mkdir(HOMES "/ktalice/LearnOS/Home"), 0);
-    KCHECK_EQ(vfs_mkdir(HOMES "/ktalice/LearnOS/Home/ktbob"), 0);
-    KCHECK_EQ(info_of(HOMES "/ktalice/LearnOS/Home/ktbob").uid, alice);
+    /* A folder she makes, with Kovalen's name, is just a folder. */
+    KCHECK_EQ(vfs_mkdir(HOMES "/ktalice/Kovalen"), 0);
+    KCHECK_EQ(vfs_mkdir(HOMES "/ktalice/Kovalen/Home"), 0);
+    KCHECK_EQ(vfs_mkdir(HOMES "/ktalice/Kovalen/Home/ktbob"), 0);
+    KCHECK_EQ(info_of(HOMES "/ktalice/Kovalen/Home/ktbob").uid, alice);
 }
 
 /* As bob: alice's home is invisible; his own works. */
@@ -316,7 +316,7 @@ KTEST(homes_on_fat_are_private_whatever_the_path)
         KCHECK_EQ(info_of(VOL).uid, UID_ROOT);
         KCHECK_EQ(info_of(VOL).mode, 0711);
         KCHECK_EQ(info_of(HOMES).mode, 0755);
-        KCHECK_EQ(info_of(VOL "/LearnOS/System").mode, 0700);
+        KCHECK_EQ(info_of(VOL "/Kovalen/System").mode, 0700);
         KCHECK_EQ(info_of(HOMES "/ktalice").uid, alice);
         KCHECK_EQ(info_of(HOMES "/ktalice").mode, 0700);
         KCHECK_EQ(info_of(HOMES "/ktalice/a.txt").uid, alice);

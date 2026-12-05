@@ -5,7 +5,7 @@
  * kernel must refuse it or read it - never crash, hang or corrupt memory.
  * So each input is a whole (small) disk image, and we do what the kernel
  * does with a stick: probe it, mount it, list every folder, look names up,
- * read files, ask for the free space, unmount. For FAT32, which LearnOS
+ * read files, ask for the free space, unmount. For FAT32, which Kovalen
  * also writes, a second pass mounts a writable copy and creates, writes,
  * truncates, renames and deletes, runs the checker with repair, resizes
  * and relabels - on a volume that may be lying about everything.
@@ -167,7 +167,7 @@ static void read_volume(struct block_device *dev)
 }
 
 #if FS_KIND == FS_FAT
-/* LearnOS writes FAT32: change the volume the way programs would. */
+/* Kovalen writes FAT32: change the volume the way programs would. */
 static void change_volume(struct block_device *dev)
 {
     struct filesystem *fs;

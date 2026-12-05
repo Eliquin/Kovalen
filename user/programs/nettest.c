@@ -11,7 +11,7 @@
  *
  * Exit code = the number of failed checks (0 = all passed).
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "sockets.h"
 
 static int failures;
@@ -166,11 +166,11 @@ static void test_wifi(void)
     /* Changing the connection is for root and the person logged in. */
     struct net_wifi_connect request;
     memset(&request, 0, sizeof request);
-    memcpy(request.ssid, "LearnOS-Open", 12);
+    memcpy(request.ssid, "Kovalen-Open", 12);
     request.ssid_len = 12;
     EXPECT(wifi_connect(&request), -EPERM);
     EXPECT(wifi_disconnect(), -EPERM);
-    EXPECT(wifi_forget("LearnOS-Open", 12), -EPERM);
+    EXPECT(wifi_forget("Kovalen-Open", 12), -EPERM);
     EXPECT(wifi_enable(0), -EPERM);
     EXPECT(wifi_connect(NULL), -EPERM);
     EXPECT(wifi_status(&s), 0);

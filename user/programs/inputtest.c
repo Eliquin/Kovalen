@@ -12,7 +12,7 @@
  * It is also the example of how a program reads raw input; the window
  * manager of Stage 8 will work the same way.
  */
-#include "learnos.h"
+#include "kovalen.h"
 #include "lib/key_names.h"
 
 /* Print a Unicode character as UTF-8. */

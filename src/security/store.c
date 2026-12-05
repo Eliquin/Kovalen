@@ -2,7 +2,7 @@
  * store.c - the security store and its guard. See security.h.
  *
  * WHAT IS PROTECTED
- * The folder LearnOS/System on the system disk (session/homes.h): the
+ * The folder Kovalen/System on the system disk (session/homes.h): the
  * account store (`accounts`), the execution policy (`exec-policy`) and the
  * security log (`security.log`). File permissions already keep ordinary
  * accounts out (it is root's, mode 0700). The guard is what keeps ROOT'S
@@ -19,14 +19,14 @@
  *
  * HOW THE GUARD KNOWS A PATH IS IN THE STORE
  * Not by its spelling. FAT32 is case-insensitive and every long name has
- * an 8.3 alias, so "LearnOS/System", "learnos/SYSTEM" and "LEARNO~1/SYSTEM"
+ * an 8.3 alias, so "Kovalen/System", "kovalen/SYSTEM" and "KOVALE~1/SYSTEM"
  * are all the same folder - a check on the text could be walked around.
  * Instead the store folder holds a MARKER file (SECURITY_STORE_MARKER),
  * and the guard asks the file system itself: "does the folder this path
  * leads to hold the marker?" However the path is spelled, the file system
  * resolves it to the same folder, and finds the same marker.
  *
- *   a path at least as deep as the store ("A/B/..." for "LearnOS/System"):
+ *   a path at least as deep as the store ("A/B/..." for "Kovalen/System"):
  *       is A/B (its first two parts) the marked folder?
  *   a shallower one ("A"): would A/System be the marked folder? (then A
  *       holds the store: renaming or deleting it would move the store)
@@ -57,7 +57,7 @@
 static struct spinlock store_lock = SPINLOCK_INIT("security store");
 static struct filesystem *store_fs;            /* NULL: no store          */
 static char store_mount[FILE_PATH_MAX];        /* "/disk"                 */
-static char store_folder[FILE_PATH_MAX];       /* "LearnOS/System"        */
+static char store_folder[FILE_PATH_MAX];       /* "Kovalen/System"        */
 
 /* The kernel writing the store itself: one write at a time, and the
  * thread doing it is let through by the guard. */
@@ -313,8 +313,8 @@ int security_store_read(const char *name, size_t max, void **data_out, size_t *s
 /* ------------------------------------------------ attach and detach -- */
 
 static const char marker_text[] =
-    "This folder is LearnOS's security store: the accounts, the execution\n"
-    "policy and the security log. While LearnOS runs, only its security\n"
+    "This folder is Kovalen's security store: the accounts, the execution\n"
+    "policy and the security log. While Kovalen runs, only its security\n"
     "service may change anything here - not even root's programs.\n";
 
 void security_store_attach(struct filesystem *fs, const char *mount, const char *folder)

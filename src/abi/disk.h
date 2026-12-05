@@ -141,7 +141,7 @@
 #define DPART_LOGICAL     (1u << 3) /* MBR logical partition (read-only here) */
 #define DPART_EXTENDED    (1u << 4) /* MBR extended container (not a volume) */
 #define DPART_ACTIVE      (1u << 5) /* MBR "bootable" flag                    */
-#define DPART_FS_READ_ONLY (1u << 6)/* LearnOS only reads this file system   */
+#define DPART_FS_READ_ONLY (1u << 6)/* Kovalen only reads this file system   */
 #define DPART_FS_DIRTY    (1u << 7) /* FAT32 not unmounted cleanly           */
 #define DPART_SYSTEM      (1u << 8) /* holds /home                            */
 #define DPART_WHOLE_DISK  (1u << 9) /* number 0: the disk itself, no table   */

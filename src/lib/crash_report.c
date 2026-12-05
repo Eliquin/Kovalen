@@ -64,8 +64,8 @@ void crash_report_context(void)
 {
     uint64_t ms = timer_uptime_ms();
     kprintf_unlocked("\n--- context ---\n");
-    kprintf_unlocked("LearnOS %s, built %s; up %lu.%03lu s\n", LEARNOS_VERSION,
-                     learnos_build_date, ms / 1000, ms % 1000);
+    kprintf_unlocked("Kovalen %s, built %s; up %lu.%03lu s\n", KOVALEN_VERSION,
+                     kovalen_build_date, ms / 1000, ms % 1000);
 
     char process[PROGRAM_NAME_MAX + 32];
     if (process_describe_current(process, sizeof process))
