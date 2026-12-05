@@ -36,7 +36,7 @@
 enum syscall_number {
     SYS_EXIT          = 0,  /* (int code)                                  never returns */
     SYS_CONSOLE_WRITE = 1,  /* (const char *text, size_t length)           -> bytes written */
-    SYS_CONSOLE_READ  = 2,  /* (char *buffer, size_t capacity)             -> bytes read (waits for >= 1) */
+    SYS_CONSOLE_READ  = 2,  /* (char *buffer, size_t capacity[, CONSOLE_READ_TIMEOUT, ms]) -> bytes read (waits for >= 1; 0 = timed out) */
     SYS_SLEEP         = 3,  /* (uint64_t milliseconds)                     -> 0 */
     SYS_UPTIME        = 4,  /* ()                                          -> milliseconds since boot */
     SYS_TIME          = 5,  /* (int64_t *unix_seconds)                     -> 0 */
@@ -188,6 +188,11 @@ struct login_info {
 #define RIGHT_SEND      (1u << 2)   /* port: send messages to it              */
 #define RIGHT_RECEIVE   (1u << 3)   /* port: receive (only its creator)       */
 #define RIGHT_TRANSFER  (1u << 4)   /* may be sent to another process         */
+
+/* SYS_CONSOLE_READ flags: CONSOLE_READ_TIMEOUT - wait at most the 4th
+ * argument's milliseconds (0: just look), then return 0. A program that
+ * also watches a socket (nc) reads the keyboard this way. */
+#define CONSOLE_READ_TIMEOUT    (1u << 0)
 
 /* SYS_TERMINAL_WRITE kinds. */
 #define TERMINAL_INPUT_KEYS   1     /* data: struct input_event[], size in bytes */

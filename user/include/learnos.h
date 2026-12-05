@@ -77,6 +77,10 @@ static inline long console_write(const char *text, size_t length)
 { return syscall2(SYS_CONSOLE_WRITE, text, length); }
 static inline long console_read(char *buffer, size_t capacity)
 { return syscall2(SYS_CONSOLE_READ, buffer, capacity); }
+/* The same, waiting at most `timeout_ms` (0: just look); 0 if nothing
+ * was typed in time. */
+static inline long console_read_timeout(char *buffer, size_t capacity, uint64_t timeout_ms)
+{ return syscall4(SYS_CONSOLE_READ, buffer, capacity, CONSOLE_READ_TIMEOUT, timeout_ms); }
 static inline int sleep_ms(uint64_t milliseconds)
 { return (int)syscall1(SYS_SLEEP, milliseconds); }
 static inline uint64_t uptime_ms(void)

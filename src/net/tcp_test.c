@@ -510,7 +510,7 @@ KTEST(tcp_passive_open_backlog_and_syn_flood)
     struct sock *l;
     KCHECK_EQ(sock_create(SOCKET_STREAM, &l), 0);
     sock_setopt(l, SOCKET_OPT_NONBLOCK, 1);
-    KCHECK_EQ(sock_bind(l, 0, 8080), 0);
+    KCHECK_EQ(sock_bind(l, 0, 18080), 0);
     KCHECK_EQ(sock_listen(l, 4), 0);
     struct sock *child;
     KCHECK_EQ(sock_accept(l, &child), -EAGAIN);
@@ -518,13 +518,13 @@ KTEST(tcp_passive_open_backlog_and_syn_flood)
 
     /* A flood of SYNs that never complete: at most the backlog is kept. */
     for (uint16_t i = 0; i < 40; i++)
-        inject((uint16_t)(20000 + i), 8080, 1000u * i, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+        inject((uint16_t)(20000 + i), 18080, 1000u * i, 0, F_SYN, 8192, NULL, 0, NULL, 0);
     KCHECK(l->tcp.half_open_count <= 4);
     tap_clear();
 
     /* A real client still gets in: the oldest half-open one gives way. */
     uint8_t options[4] = { 2, 4, 0x02, 0x18 };                  /* MSS 536 */
-    inject(31000, 8080, 5000, 0, F_SYN, 8192, options, 4, NULL, 0);
+    inject(31000, 18080, 5000, 0, F_SYN, 8192, options, 4, NULL, 0);
     struct seen synack;
     KCHECK(take(&synack, WAIT_MS));
     KCHECK_EQ(synack.flags, F_SYN | F_ACK);
@@ -532,11 +532,11 @@ KTEST(tcp_passive_open_backlog_and_syn_flood)
     KCHECK_EQ(synack.destination_port, 31000);
     KCHECK_EQ(synack.wscale, -1);               /* the client didn't offer scaling */
     /* Its SYN repeated (our SYN-ACK was lost): the SYN-ACK again. */
-    inject(31000, 8080, 5000, 0, F_SYN, 8192, options, 4, NULL, 0);
+    inject(31000, 18080, 5000, 0, F_SYN, 8192, options, 4, NULL, 0);
     struct seen again;
     KCHECK(take(&again, WAIT_MS));
     KCHECK_EQ(again.seq, synack.seq);
-    inject(31000, 8080, 5001, synack.seq + 1, F_ACK, 8192, NULL, 0, "GET", 3);
+    inject(31000, 18080, 5001, synack.seq + 1, F_ACK, 8192, NULL, 0, "GET", 3);
     KCHECK(sock_poll(l) & HANDLE_READABLE);
     KCHECK_EQ(sock_accept(l, &child), 0);
     KCHECK_EQ(child->remote_port, 31000);
@@ -546,7 +546,7 @@ KTEST(tcp_passive_open_backlog_and_syn_flood)
     KCHECK_EQ(memcmp(b, "GET", 3), 0);
     /* A bare ACK to the listener (no such half-open connection): RST. */
     tap_clear();
-    inject(31001, 8080, 1, 12345, F_ACK, 8192, NULL, 0, NULL, 0);
+    inject(31001, 18080, 1, 12345, F_ACK, 8192, NULL, 0, NULL, 0);
     struct seen rst;
     KCHECK(take(&rst, WAIT_MS));
     KCHECK_EQ(rst.flags, F_RST);

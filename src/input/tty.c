@@ -214,6 +214,11 @@ void tty_deliver(const struct input_event *event)
 
 long tty_read(char *out, size_t max, bool interruptible)
 {
+    return tty_read_until(out, max, interruptible, WAIT_FOREVER);
+}
+
+long tty_read_until(char *out, size_t max, bool interruptible, uint64_t deadline)
+{
     sched_assert_may_block();
     if (max == 0)
         return 0;
@@ -221,11 +226,11 @@ long tty_read(char *out, size_t max, bool interruptible)
     uint64_t flags = spin_lock_irqsave(&tty_lock);
     while (head == tail) {
         int result = interruptible
-            ? wait_queue_wait_interruptible(&readers, &tty_lock, WAIT_FOREVER)
-            : wait_queue_wait(&readers, &tty_lock, WAIT_FOREVER);
-        if (result == -EINTR) {
+            ? wait_queue_wait_interruptible(&readers, &tty_lock, deadline)
+            : wait_queue_wait(&readers, &tty_lock, deadline);
+        if (result == -EINTR || result == -ETIMEDOUT) {
             spin_unlock_irqrestore(&tty_lock, flags);
-            return -EINTR;
+            return result == -EINTR ? -EINTR : 0;
         }
     }
     size_t count = 0;

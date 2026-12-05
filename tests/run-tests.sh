@@ -30,6 +30,9 @@
 # "user mode" network (a DHCP server and a gateway at 10.0.2.2 that
 # answers pings, all inside QEMU - nothing leaves this machine). The
 # network tests (src/net/net_test.c) check the MAC, the link, DHCP, ping.
+# tests/net-host.py adds real servers on this machine for the network
+# tools to talk to (src/net/e2e_test.c): HTTP, DNS, and two forwarded
+# ports into the guest.
 #
 # Usage: tests/run-tests.sh path/to/learnos-test.iso
 # =============================================================================
@@ -167,9 +170,30 @@ else
     echo "note: this QEMU has no intel-hda; the sound tests run without a device" >&2
 fi
 
+# The network end-to-end test (src/net/e2e_test.c): tests/net-host.py
+# serves HTTP and DNS on this machine's loopback (the guest reaches it as
+# 10.0.2.2) and talks to the guest through two forwarded ports - to the
+# guest's test port 5555 and to 8080, where the guest runs its httpd.
+NET_HOST_PID=""
+NET_HOST_LOG="build/test-net-host.log"
+HOSTFWD=""
+if command -v python3 >/dev/null 2>&1; then
+    read -r CONTROL_PORT HTTPD_PORT < <(python3 -c "
+import socket
+s = [socket.socket() for _ in range(2)]
+for x in s: x.bind(('127.0.0.1', 0))
+print(*[x.getsockname()[1] for x in s])")
+    HOSTFWD=",hostfwd=tcp:127.0.0.1:${CONTROL_PORT}-:5555,hostfwd=tcp:127.0.0.1:${HTTPD_PORT}-:8080"
+    python3 tests/net-host.py --control "${CONTROL_PORT}" --httpd "${HTTPD_PORT}" \
+        --timeout "${TIMEOUT_SECONDS}" > "${NET_HOST_LOG}" 2>&1 &
+    NET_HOST_PID=$!
+else
+    echo "note: no python3; the network end-to-end test is skipped" >&2
+fi
+
 timeout "${TIMEOUT_SECONDS}" qemu-system-x86_64 \
     -M pc -m 256M "${ACCEL[@]}" "${EXTRA_QEMU_ARGS[@]}" \
-    -netdev user,id=net0 -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
+    -netdev "user,id=net0${HOSTFWD}" -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
     -cdrom "${ISO}" -boot d "${DISK_ARGS[@]}" "${AUDIO_ARGS[@]}" \
     -display none \
     -serial "file:${LOG}" \
@@ -180,6 +204,20 @@ STATUS=$?
 # Show the kernel's test output.
 cat "${LOG}"
 echo
+
+# The host's half of the network test: it must have finished, and passed.
+if [ -n "${NET_HOST_PID}" ]; then
+    for _ in $(seq 50); do kill -0 "${NET_HOST_PID}" 2>/dev/null || break; sleep 0.1; done
+    kill "${NET_HOST_PID}" 2>/dev/null
+    wait "${NET_HOST_PID}" 2>/dev/null
+    NET_HOST_STATUS=$?
+    cat "${NET_HOST_LOG}"
+    if [ "${STATUS}" = 33 ] && [ "${NET_HOST_STATUS}" != 0 ]; then
+        echo "==> THE NETWORK END-TO-END TEST FAILED on the host side (see above)" >&2
+        exit 1
+    fi
+    [ "${STATUS}" = 33 ] && echo "==> host check: fetch, nslookup, a guest server and httpd all worked end to end"
+fi
 
 # The host's verdict on the FAT32 volume the kernel wrote to.
 if [ "${STATUS}" = 33 ] && [ "${HAVE_HOST_DISK}" = 1 ]; then
