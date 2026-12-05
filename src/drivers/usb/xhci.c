@@ -251,6 +251,7 @@ struct xhci {
     bool     irq;                       /* waits may sleep until it comes  */
     struct semaphore wake;
     uint64_t wakeups;                   /* the serving thread's loop turns */
+    uint64_t interrupts;                /* counted by the handler          */
     /* Everything above is used by the controller's thread and, for USB
      * disks, by the threads reading them: one at a time. */
     struct mutex lock;
@@ -1420,6 +1421,7 @@ static void give_up(struct xhci *x, enum bring_up how)
 static void xhci_interrupt(void *context)
 {
     struct xhci *x = context;
+    __atomic_add_fetch(&x->interrupts, 1, __ATOMIC_RELAXED);
     semaphore_up(&x->wake);
 }
 
@@ -1607,7 +1609,7 @@ void xhci_test_interrupt_info(struct xhci_interrupt_info *out)
     out->present = true;
     out->mode = x->msi.mode;
     out->irq = x->irq;
-    out->interrupts = pci_msi_count(&x->msi, 0);
+    out->interrupts = __atomic_load_n(&x->interrupts, __ATOMIC_RELAXED);
     out->wakeups = x->wakeups;
     mutex_unlock(&x->lock);
 }
