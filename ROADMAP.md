@@ -695,15 +695,20 @@ test guide is WIFI_TESTING.md.
       (on/off, saved networks); the fuzzer only makes the read-only
       operations
 
+**Working on the Legion** (v0.2 boot, December 2026)
+- [x] PCI, waking the card, the CNVi / RF ids, behind the IOMMU
+- [x] Gen2 context-info firmware loading, paging, the ALIVE notification
+- [x] Command, TX and RX queues on the card, polled (no MSI/MSI-X yet)
+- [x] INIT, NVM (MAC address, bands, antennas), regulatory
+- [x] Active scans on 2.4 and 5 GHz (24 networks found)
+
 **Written, untested on the hardware**
-- [ ] PCI, waking the card, APM, power gating, the CNVi / RF ids
-- [ ] Gen2 context-info firmware loading, paging, the ALIVE notification
-- [ ] Command, TX and RX queues on the card, polled (no MSI/MSI-X yet)
-- [ ] INIT, NVM (MAC address, bands, antennas), regulatory (MCC "ZZ",
-      then the country's channels), PHY/MAC/link/station contexts (MLD API)
-- [ ] Passive and active scans on 2.4 and 5 GHz
-- [ ] Data TX/RX through the card, joining an access point, the
-      handshake over the air, DHCP over Wi-Fi
+- [ ] Joining an access point: the first try crashed the firmware in
+      LINK_CONFIG; fixed to the order Linux uses (K86), to confirm
+- [ ] Data TX/RX through the card, the handshake over the air, DHCP
+      over Wi-Fi
+- [ ] Restarting the firmware after it crashes (today the card stays
+      off until the next boot)
 
 **Missing**
 - [ ] WPA3 (SAE), enterprise (802.1X), WEP: reported as not supported

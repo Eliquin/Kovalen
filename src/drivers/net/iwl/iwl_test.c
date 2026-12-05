@@ -352,6 +352,54 @@ KTEST(iwl_scan_request_layout)
     KCHECK_EQ(channels, 0);
 }
 
+/* LINK_CONFIG: the layout Linux's struct iwl_link_config_cmd (version 1)
+ * gives, and a join that names the PHY on an inactive link before it
+ * activates it (doing both in one command made the AX201 assert). */
+KTEST(iwl_link_config_layout_and_join_order)
+{
+    static uint8_t c[IWL_LINK_CONFIG_SIZE];
+    const uint8_t mac[6] = { 0x70, 0x1a, 0xb8, 0x81, 0x2a, 0x3b };
+    struct wifi_bss bss;
+    memset(&bss, 0, sizeof bss);
+    bss.channel = 11;
+    bss.beacon_interval = 100;
+    bss.dtim_period = 2;
+    bss.capability = 0x0431;                       /* ESS, privacy, short preamble, slot */
+    KCHECK_EQ(iwl_build_link_config(c, 2, IWL_LINK_MODIFY_QOS, true, 0, mac, &bss), 208);
+    KCHECK_EQ(le32_get(c + 0), 2);                 /* action */
+    KCHECK_EQ(le32_get(c + 12), 0);                /* phy_id */
+    KCHECK(memcmp(c + 16, mac, 6) == 0);
+    KCHECK_EQ(le32_get(c + 24), IWL_LINK_MODIFY_QOS);
+    KCHECK_EQ(le32_get(c + 28), 1);                /* active */
+    KCHECK_EQ(le32_get(c + 36), 0x3);              /* CCK basic rates on 2.4 GHz */
+    KCHECK_EQ(le32_get(c + 44), 1);
+    KCHECK_EQ(le32_get(c + 48), 1);
+    KCHECK_EQ(le32_get(c + 56), 0);                /* qos_flags */
+    for (int i = 0; i < 4; i++)
+        KCHECK_EQ(c[60 + 8 * i + 5], 1u << i);     /* fifos_mask: EDCA FIFO BK..VO */
+    KCHECK_EQ(le16_get(c + 60 + 8 * 2 + 6), 94 * 32);
+    for (int i = 92; i < 100; i++)
+        KCHECK_EQ(c[i], 0);                        /* entry 4: AP multicast only */
+    KCHECK_EQ(le32_get(c + 136), 100);             /* beacon interval */
+    KCHECK_EQ(le32_get(c + 140), 200);             /* DTIM interval */
+    KCHECK_EQ(le32_get(c + 148), 1);               /* BSS colour disabled */
+
+    iwl_build_link_config(c, 3, 0, false, 0xFFFFFFFFu, mac, NULL);
+    KCHECK_EQ(le32_get(c + 12), 0xFFFFFFFFu);
+    KCHECK_EQ(le32_get(c + 40), 0);                /* no rates without a network */
+
+    /* The first step names the PHY on an inactive link and changes
+     * nothing else; activation comes after it, alone with the rates. */
+    KCHECK_EQ(iwl_join_link_steps[0].modify, 0);
+    KCHECK(!iwl_join_link_steps[0].active);
+    KCHECK_EQ(iwl_join_link_steps[1].modify, IWL_LINK_MODIFY_ACTIVE | IWL_LINK_MODIFY_RATES);
+    KCHECK(iwl_join_link_steps[1].active);
+    for (int i = 2; i < IWL_JOIN_LINK_STEPS; i++) {
+        KCHECK_EQ(iwl_join_link_steps[i].modify & IWL_LINK_MODIFY_ACTIVE, 0);
+        KCHECK(iwl_join_link_steps[i].active);
+    }
+}
+
 /* ------------------------------------------------- fake registers -- */
 
 #define FAKE_SIZE 0x6000

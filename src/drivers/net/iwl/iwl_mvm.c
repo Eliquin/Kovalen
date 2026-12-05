@@ -473,42 +473,75 @@ static int send_mac_config(struct iwl *d, uint32_t action, bool assoc, uint16_t 
     return cmd(d, GRP_MAC_CONF, CMD_MAC_CONFIG, 0, c, sizeof c, "MAC_CONFIG");
 }
 
-/* LINK_CONFIG (208 bytes). */
-static int send_link_config(struct iwl *d, uint32_t action, uint32_t modify, bool active,
-                            bool phy)
+/*
+ * LINK_CONFIG (version 1, 208 bytes). A pure builder, tested in
+ * iwl_test.c. bss NULL: only the ids and the address (adding, removing,
+ * or a step that changes nothing else). Each access class's entry names
+ * the transmit FIFO it uses (fifos_mask): the firmware's EDCA FIFOs are
+ * numbered BK 0, BE 1, VI 2, VO 3, the same order as the entries. Entry
+ * 4 is for an access point's multicast queue and stays zero for a
+ * station, as in Linux.
+ */
+size_t iwl_build_link_config(uint8_t *c, uint32_t action, uint32_t modify, bool active,
+                             uint32_t phy_id, const uint8_t mac[6], const struct wifi_bss *bss)
 {
-    uint8_t c[208];
-    memset(c, 0, sizeof c);
+    memset(c, 0, IWL_LINK_CONFIG_SIZE);
     le32_put(c + 0, action);
     le32_put(c + 4, LINK_ID);
     le32_put(c + 8, MAC_ID);
-    le32_put(c + 12, phy ? PHY_ID : FW_INVALID);
-    memcpy(c + 16, d->mac, 6);
+    le32_put(c + 12, phy_id);
+    memcpy(c + 16, mac, 6);
     le32_put(c + 24, modify);
     le32_put(c + 28, active ? 1 : 0);
-    if (action != ACTION_REMOVE && d->bss.channel != 0) {
-        bool b24 = channel_is_24(d->bss.channel);
+    if (bss != NULL && bss->channel != 0) {
+        bool b24 = channel_is_24(bss->channel);
         le32_put(c + 36, b24 ? 0x3 : 0);        /* ACK rates: CCK 1, 2 */
         le32_put(c + 40, 0x15);                 /* OFDM 6, 12, 24 */
-        le32_put(c + 44, (d->bss.capability & 0x20) ? 1 : 0);    /* short preamble */
-        le32_put(c + 48, (d->bss.capability & 0x400) ? 1 : 0);   /* short slot */
-        /* EDCA defaults per access class (BK, BE, VI, VO), then mgmt. */
-        static const uint16_t cwmin[5] = { 15, 15, 7, 3, 3 }, cwmax[5] = { 1023, 1023, 15, 7, 7 };
-        static const uint8_t aifs[5] = { 7, 3, 2, 2, 2 };
-        static const uint16_t txop[5] = { 0, 0, 94 * 32, 47 * 32, 47 * 32 };
-        for (int i = 0; i < 5; i++) {
+        le32_put(c + 44, (bss->capability & 0x20) ? 1 : 0);      /* short preamble */
+        le32_put(c + 48, (bss->capability & 0x400) ? 1 : 0);     /* short slot */
+        /* EDCA defaults per access class (BK, BE, VI, VO); qos_flags
+         * (offset 56) stay 0: no WMM, no HT. */
+        static const uint16_t cwmin[4] = { 15, 15, 7, 3 }, cwmax[4] = { 1023, 1023, 15, 7 };
+        static const uint8_t aifs[4] = { 7, 3, 2, 2 };
+        static const uint16_t txop[4] = { 0, 0, 94 * 32, 47 * 32 };
+        for (int i = 0; i < 4; i++) {
             uint8_t *ac = c + 60 + 8 * i;
             le16_put(ac, cwmin[i]);
             le16_put(ac + 2, cwmax[i]);
             ac[4] = aifs[i];
+            ac[5] = (uint8_t)(1u << i);         /* fifos_mask */
             le16_put(ac + 6, txop[i]);
         }
-        uint32_t bi = d->bss.beacon_interval ? d->bss.beacon_interval : 100;
+        uint32_t bi = bss->beacon_interval ? bss->beacon_interval : 100;
         le32_put(c + 136, bi);
-        le32_put(c + 140, bi * (d->bss.dtim_period ? d->bss.dtim_period : 1));
+        le32_put(c + 140, bi * (bss->dtim_period ? bss->dtim_period : 1));
         le32_put(c + 148, 1u << 0);             /* flags: BSS color disabled */
         le32_put(c + 152, 1u << 0);             /* flags_mask */
     }
+    return IWL_LINK_CONFIG_SIZE;
+}
+
+/*
+ * Joining changes the link in three LINK_CONFIG steps, the order Linux
+ * uses (mld-mac80211.c, "send it first with phy context ID ... then
+ * activate"). The firmware takes a link's PHY only while the link is
+ * inactive: giving the PHY and "active" in one command made the AX201's
+ * firmware assert (seen on the Legion: UMAC error 0x2010330F during
+ * LINK_CONFIG).
+ */
+const struct iwl_link_step iwl_join_link_steps[IWL_JOIN_LINK_STEPS] = {
+    { 0,                                                   false },  /* the PHY */
+    { IWL_LINK_MODIFY_ACTIVE | IWL_LINK_MODIFY_RATES,      true  },  /* activate */
+    { IWL_LINK_MODIFY_PROTECT | IWL_LINK_MODIFY_QOS |
+      IWL_LINK_MODIFY_BEACON,                              true  },  /* the rest */
+};
+
+static int send_link_config(struct iwl *d, uint32_t action, uint32_t modify, bool active,
+                            bool phy)
+{
+    uint8_t c[IWL_LINK_CONFIG_SIZE];
+    iwl_build_link_config(c, action, modify, active, phy ? PHY_ID : FW_INVALID, d->mac,
+                          action == ACTION_REMOVE ? NULL : &d->bss);
     return cmd(d, GRP_MAC_CONF, CMD_LINK_CONFIG, 0, c, sizeof c, "LINK_CONFIG");
 }
 
@@ -793,10 +826,13 @@ static int op_join(struct wifi_hw *hw, const struct wifi_bss *bss)
     d->phy_added = true;
     d->phy_channel = bss->channel;
     (void)send_rlc(d);
-    if (send_link_config(d, ACTION_MODIFY, (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) |
-                         (1u << 4), true, true) < 0)
-        goto fail;
-    d->link_active = true;
+    for (int i = 0; i < IWL_JOIN_LINK_STEPS; i++) {
+        const struct iwl_link_step *step = &iwl_join_link_steps[i];
+        if (send_link_config(d, ACTION_MODIFY, step->modify, step->active, true) < 0)
+            goto fail;
+        if (step->active)
+            d->link_active = true;
+    }
     if (send_sta_config(d, 0) < 0)
         goto fail;
     d->sta_added = true;
@@ -816,7 +852,7 @@ static int op_associated(struct wifi_hw *hw, const struct wifi_bss *bss, uint16_
         return -EIO;
     d->bss = *bss;
     if (send_sta_config(d, aid) < 0 || send_mac_config(d, ACTION_MODIFY, true, aid) < 0 ||
-        send_link_config(d, ACTION_MODIFY, (1u << 4), true, true) < 0)
+        send_link_config(d, ACTION_MODIFY, IWL_LINK_MODIFY_BEACON, true, true) < 0)
         return -EIO;
     (void)session_protection(d, ACTION_REMOVE, 0);
     wifi_log(KLOG_OK, "iwl: associated (AID %u)", aid);
@@ -839,8 +875,10 @@ static void op_leave(struct wifi_hw *hw)
     d->sta_added = false;
     if (d->mac_added && !d->dead)
         (void)send_mac_config(d, ACTION_MODIFY, false, 0);
+    /* Deactivate with the PHY still named, as Linux does: the firmware
+     * takes PHY changes only on an inactive link. */
     if (d->link_active && !d->dead)
-        (void)send_link_config(d, ACTION_MODIFY, 1u << 0, false, false);
+        (void)send_link_config(d, ACTION_MODIFY, IWL_LINK_MODIFY_ACTIVE, false, true);
     d->link_active = false;
     if (d->phy_added && !d->dead)
         (void)send_phy_context(d, ACTION_REMOVE, d->phy_channel);

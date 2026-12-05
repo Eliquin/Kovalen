@@ -297,6 +297,19 @@ unsigned iwl_rx_walk(const uint8_t *buffer, size_t size,
  * any network; passive = listen only. Returns its length. */
 size_t   iwl_build_scan(uint8_t *out, const uint8_t mac[6], const uint32_t *channel_flags,
                         const uint8_t *ssid, size_t ssid_len, bool passive, unsigned *channels);
+/* LINK_CONFIG (version 1): the modify-mask bits, the builder (bss NULL:
+ * ids and address only) and the steps a join takes (iwl_mvm.c). */
+#define IWL_LINK_CONFIG_SIZE      208
+#define IWL_LINK_MODIFY_ACTIVE    (1u << 0)
+#define IWL_LINK_MODIFY_RATES     (1u << 1)
+#define IWL_LINK_MODIFY_PROTECT   (1u << 2)
+#define IWL_LINK_MODIFY_QOS       (1u << 3)
+#define IWL_LINK_MODIFY_BEACON    (1u << 4)
+size_t   iwl_build_link_config(uint8_t *out, uint32_t action, uint32_t modify, bool active,
+                               uint32_t phy_id, const uint8_t mac[6], const struct wifi_bss *bss);
+struct iwl_link_step { uint32_t modify; bool active; };
+#define IWL_JOIN_LINK_STEPS 3
+extern const struct iwl_link_step iwl_join_link_steps[IWL_JOIN_LINK_STEPS];
 /* Tests (iwl_pcie.c): the firmware load on RAM "registers". */
 const char *iwl_test_boot(volatile uint8_t *regs, const struct iwl_fw *fw, size_t *pages_used,
                           bool *ctxt_ok);
