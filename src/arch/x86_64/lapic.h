@@ -39,6 +39,15 @@ bool lapic_probe(const char **reason);
  * the firmware's legacy wiring of the 8259 PIC (LINT0) intact. */
 void lapic_enable(bool boot_cpu);
 
+/* Has the boot CPU's local APIC been switched on (lapic_enable(true))?
+ * Only then can it take interrupts by message (irq_vector.h). */
+bool lapic_enabled_on_boot_cpu(void);
+
+/* Does the 8259 PIC reach the boot CPU through its LINT0 pin ("virtual
+ * wire mode A": LINT0 unmasked, ExtINT)? Then legacy interrupts never
+ * travel as messages through the I/O APIC (drivers/iommu: K60). */
+bool lapic_pic_through_lint0(void);
+
 /* This CPU's APIC ID. */
 uint32_t lapic_id(void);
 bool     lapic_x2apic_mode(void);

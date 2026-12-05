@@ -614,12 +614,14 @@ Making Kovalen run on a real modern laptop, one blocker at a time.
 - [x] A clock without the PIT: the local APIC timer, measured against the
       ACPI PM timer (or the CPU's crystal frequency), drives the tick on
       machines whose PIT is switched off
-- [x] USB keyboards and mice: an xHCI driver (polled), HID boot protocol
+- [x] USB keyboards and mice: an xHCI driver (MSI-X since v0.3, polled
+      if that fails), HID boot protocol
       and a report-descriptor parser, key repeat, hot-plug
 - [ ] The touchpad: I2C controller (Intel DesignWare), I2C-HID, and the
       IOAPIC for its interrupt
 - [ ] USB hubs (keyboards and mice behind an external hub)
-- [x] NVMe disks (polled, one I/O queue; read-only unless `nvme=rw`)
+- [x] NVMe disks (one I/O queue, an MSI-X vector per queue since v0.3,
+      polled if that fails; read-only unless `nvme=rw`)
 - [ ] The wired network port: a Realtek RTL8111/8168 driver (the chip
       families by their XID, the RXDV gate and OCP PHY access of the
       RTL8168G and later, the PHY powered up if Windows left it off); not
@@ -971,3 +973,64 @@ cache figures in the Task Manager.
 Open (PLAN debt K115-K119): linear-interpolation resampling, per-program
 volume not on the Settings page nor remembered, LPIB granularity, the
 refill interrupt (MSI), 32 streams at most.
+
+**Interrupts by message (MSI/MSI-X), interrupt remapping (K60) and the
+IOMMU fault interrupt (K65)**
+- [x] A pool of run-time vectors (64-239) with a handler and a context
+      each, counted per vector; `irq_stats_snapshot()` lists every
+      legacy line and vector with its name, kind, CPU and count (for the
+      System Monitor; no system call). New vectors go to the
+      least-loaded online processor
+- [x] MSI and MSI-X (`src/drivers/pci_msi.c`): capabilities, the MSI-X
+      table mapped uncached and programmed under the function mask with
+      each entry masked while written, mask and unmask per vector. Every
+      device PROVES its first interrupt (a harmless command, within
+      100 ms) or goes back to polling or its interrupt line, with one log
+      line; boot option `msi=off`
+- [x] Drivers: NVMe (a vector per queue: admin and I/O), xHCI (event ring
+      interrupter: the USB thread sleeps until there is something to do
+      instead of waking every 2 ms), HD Audio (command answers), e1000e
+      and RTL8168 (MSI, else the shared line as before). Every wait is
+      still bounded, so a lost interrupt costs time, never a hang
+- [x] Interrupt remapping on each translating VT-d unit: a table of
+      source-checked entries (xAPIC or x2APIC format) switched on only
+      after a device's test interrupt came through it; refused
+      interrupts logged, never fatal; boot option `intremap=off`
+- [x] The IOMMU's fault interrupt, with a 1 s safety look (and back to
+      polling every 100 ms if faults turn up without it)
+- [x] Tested in QEMU: KTESTs (`irq_vector_test.c`, `pci_msi_test.c`,
+      `iommu_test.c`), the plain run, `make test-iommu` with
+      `intel-iommu,intremap=on`, TEST_SMP=4, two hw-matrix machines
+- [ ] On the Legion (see "Interrupts by message on the laptop" below)
+
+Open (PLAN debt K110-K114): old-format interrupts pass on machines
+whose PIC is not on LINT0, Wi-Fi (iwl) still polls, one vector per queue,
+the sound stream position is polled, e1000e on MSI not MSI-X.
+
+## Interrupts by message on the laptop: what to check
+
+On the first boot of an ISO with this work (`log` or the boot screen):
+
+1. `IOMMU dmarN: interrupt remapping table ready (256 entries, xAPIC
+   ids, old-format interrupts blocked)` for the unit that translates
+   (`x2APIC ids` if the firmware started the processors in x2APIC mode;
+   `old-format interrupts passed` is debt K110), then `IOMMU faults:
+   reported by interrupt (vector N, processor M)`. A line `IOMMU dmarN:
+   no interrupt remapping - ...` says why not; the rest still works.
+2. `Interrupt remapping: on - xHCI 00:14.0's test interrupt came through
+   IOMMU dmarN` (the first device that proves an interrupt; it may be
+   another one).
+3. Per device: `USB controller (xHCI ...) ... interrupts by MSI-X ...,
+   through interrupt remapping`; `nvme0: interrupts by MSI-X, 2 vectors
+   ...`; `Sound: ... answers by MSI ...` (for the controller that plays);
+   under the Realtek network line `Interrupts by MSI, ...`.
+4. No `no interrupts (...)`, `no message interrupts`, `IOMMU blocked an
+   interrupt` or `Interrupt remapping: off` warning. If one appears,
+   write down the whole line: it says which device and why.
+5. Everything still works: USB keyboard and mouse (typing feels the
+   same), the NVMe disk, sound, Wi-Fi, the wired port.
+
+**If the boot hangs or a device stops working**: press E on the first
+Limine entry and add `cmdline: intremap=off` (remapping off, messages
+still used); if that is not enough, `cmdline: msi=off` (every driver polls
+or uses its interrupt line exactly as before). Report which one helped.

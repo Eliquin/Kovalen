@@ -131,6 +131,8 @@ CASES=(
 "iommu-no-passthru  |$ISO          |desktop                   |-m 512M -M q35 -device intel-iommu,pt=false -device qemu-xhci -device usb-tablet"
 "iommu-48bit-cache  |$ISO          |desktop                   |-m 512M -M q35 -device intel-iommu,aw-bits=48,caching-mode=on -device qemu-xhci -device usb-tablet"
 "iommu-ram-4G       |$ISO          |desktop                   |-m 4G -M q35 -device intel-iommu -device qemu-xhci -device usb-tablet"
+"iommu-intremap-smp4|$ISO          |desktop                   |-m 1G -M q35,i8042=off -device intel-iommu,intremap=on -smp 4 -device qemu-xhci -device usb-kbd -device usb-mouse -drive id=nv,if=none,format=raw,snapshot=on,file=WINDISK -device nvme,serial=SSD,drive=nv -audiodev none,id=a -device ich9-intel-hda -device hda-duplex,audiodev=a"
+"iommu-intremap-uefi|$ISO          |desktop                   |-m 512M -M q35 -device intel-iommu,intremap=on -drive if=pflash,format=raw,readonly=on,file=$OVMF -device qemu-xhci -device usb-tablet -nic user,model=e1000e"
 "usb-disk-bios      |$ISO         |desktop                   |-m 512M -M q35 -device qemu-xhci -drive id=us,if=none,format=raw,snapshot=on,file=WINDISK -device usb-storage,drive=us"
 "nvme-garbage       |$ISO          |desktop                   |-m 256M -M q35 -drive id=nv,if=none,format=raw,snapshot=on,file=$OUT/disk-garbage.img -device nvme,serial=G,drive=nv"
 "usb-disk-garbage   |$ISO          |desktop                   |-m 256M -M q35 -device qemu-xhci -drive id=us,if=none,format=raw,snapshot=on,file=$OUT/disk-garbage.img -device usb-storage,drive=us"

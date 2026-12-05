@@ -74,14 +74,20 @@ fi
 # shared-line case of K66. A polled device must keep its legacy interrupt
 # off (pci_enable), or nobody claims its interrupts and the kernel masks
 # the line under the AHCI disks; the check at the end fails on that.
+# The IOMMU also remaps interrupts in this run (intremap=on, K60): every
+# message interrupt goes through its remapping table, and pci_msi_test.c
+# provokes a refused one. TEST_IOMMU_OPTIONS replaces those options
+# (empty: an IOMMU that only translates DMA, as before).
+# The edu device is in the plain run too (last, so nothing moves): the
+# message-interrupt tests (pci_msi_test.c) program its MSI by hand.
 # Set TEST_MACHINE to choose the machine yourself (default: pc).
 MACHINE="${TEST_MACHINE:-pc}"
 IOMMU_ARGS=()
-EDU_ARGS=()
+EDU_ARGS=(-device edu,dma_mask=0xffffffffffffffff)
+IOMMU_OPTIONS="${TEST_IOMMU_OPTIONS-intremap=on}"
 if [ "${TEST_IOMMU:-0}" = 1 ]; then
     MACHINE="${TEST_MACHINE:-q35}"
-    IOMMU_ARGS=(-device "intel-iommu${TEST_IOMMU_OPTIONS:+,${TEST_IOMMU_OPTIONS}}")
-    EDU_ARGS=(-device edu,dma_mask=0xffffffffffffffff)
+    IOMMU_ARGS=(-device "intel-iommu${IOMMU_OPTIONS:+,${IOMMU_OPTIONS}}")
 fi
 if [ -w /dev/kvm ]; then
     ACCEL=(-enable-kvm -cpu host)
@@ -348,13 +354,21 @@ if [ "${STATUS}" = 33 ] && [ "${TEST_IOMMU:-0}" = 1 ]; then
         echo "==> the IOMMU run did not switch DMA isolation on" >&2
         exit 1
     fi
-    if grep -a "IOMMU blocked a DMA\|IOMMU .*timed out" "${LOG}" | grep -av "(Other device)"; then
+    if grep -a "IOMMU blocked a DMA\|IOMMU blocked an interrupt\|IOMMU .*timed out" "${LOG}" |
+            grep -av "(Other device)"; then
         echo "==> THE IOMMU REFUSED A DRIVER'S DMA (or a unit stopped answering); see above" >&2
         exit 1
     fi
     if [ "${HAVE_USB_MOUSE}" = 1 ] && ! grep -aq "USB mouse: 0627:0001" "${LOG}"; then
         echo "==> the USB mouse was not set up behind the IOMMU" >&2
         exit 1
+    fi
+    if [[ ",${IOMMU_OPTIONS}," == *",intremap=on,"* ]]; then
+        if ! grep -aq "Interrupt remapping: on" "${LOG}"; then
+            echo "==> the IOMMU run (intremap=on) did not switch interrupt remapping on" >&2
+            exit 1
+        fi
+        echo "==> host check: interrupts came through the IOMMU's remapping table"
     fi
     echo "==> host check: every driver worked behind the IOMMU; only the test device was stopped"
 fi

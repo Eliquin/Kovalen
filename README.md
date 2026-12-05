@@ -211,7 +211,13 @@ understand all of it.
   every device with a driver can copy only to and from the memory its
   driver gave it, and devices without a driver are blocked once the boot
   is over. The boot menu's *DMA isolation off* entry (`iommu=off`) leaves
-  the IOMMU untouched
+  the IOMMU untouched. The IOMMU also **remaps interrupts**: a device's
+  interrupt message must name an entry made for that device
+- **Interrupts by message** (MSI/MSI-X) for the NVMe disk (one vector per
+  queue), USB, sound and the wired network: each device proves its first
+  interrupt or keeps polling as before. Boot options `intremap=off`
+  (remapping off) and `msi=off` (no message interrupts at all) are the
+  way back if a machine misbehaves
 - **Disks**, a disk manager (Applications > Disks, or `disks` in the
   launcher): every disk with a map of its partitions and free space, and a
   table of volumes (label, type, file system, size, use, mount point).
@@ -650,6 +656,9 @@ Read the files in the order the computer runs them:
 | 169 | `src/abi/hwinfo.h`, `src/proc/syscall_hwinfo.c`, `src/drivers/sensors/` (`msr_safe.asm`, `cpu_sensors.c`, `smbios.c`) | **Reading hardware without trusting it:** an `rdmsr` that turns a #GP into an error through the exception table; deciding from CPUID and the model which registers exist; per-CPU registers read by each CPU in its own tick; a versioned answer an older program can still read; SMBIOS parsed with every length checked (and fuzzed); serials for root only |
 | 170 | `user/programs/sysmon/` (`model.c`, `sample.c`, `diagnose.c`, `view_sensors.c`, `selftest.c`) | **The System Monitor:** raw registers into degrees, volts, MHz and watts (TjMax minus the readout, APERF/MPERF, RAPL with its 32-bit wrap); ranges with a source and an amber band; statistics and 10-minute rings; a sampler thread handing finished snapshots to the window through three buffers; testing that hand-over for torn reads |
 | 171 | `src/drivers/audio/mixer.h`, `mixer.c`, `audio.c`, `src/abi/audio.h` (STREAMS) | **A sound mixer:** a ring per stream with one writer and one reader, resampling with an integer phase so 44.1 kHz never drifts, volume curves and glides, a saturating sum; staying a few ms ahead of the hardware, underruns that play silence, a clock from the device's position, a null output when there is no card |
+| 172 | `src/arch/x86_64/vectors.h`, `irq_vector.h`, `irq_vector.c`, `irq_vector_test.c` | **Vectors handed out at run time:** a pool of interrupt numbers with a handler and context each, freeing one while it may still fire, counting every interrupt, choosing a processor |
+| 173 | `src/drivers/pci_msi.h`, `pci_msi.c`, `pci_msi_test.c` | **Interrupts by message (MSI, MSI-X):** an interrupt as a memory write, the MSI-X table and its masks, and never trusting a new mechanism before it proved itself once - with the way back when it does not |
+| 174 | `src/drivers/iommu/iommu_ir.h`, `iommu_ir.c`, `iommu.c` (interrupt remapping, the fault interrupt) | **Interrupt remapping:** why a device could otherwise interrupt any processor, the remapping table and its entries, the invalidation queue, switching it on only after a test interrupt came through |
 
 ## Run it in VMware Workstation (Windows)
 

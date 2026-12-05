@@ -32,9 +32,10 @@
  *      The stream's number (its "tag", 1..15) goes out on the link with the
  *      samples; a codec's DAC plays the stream whose tag we gave it.
  *
- * POLLING: no interrupt is used (as for the xHCI and NVMe drivers). The
- * audio layer looks at LPIB every few milliseconds; the ring holds ~0.7 s,
- * so there is plenty of time.
+ * POLLING: the audio layer looks at LPIB every few milliseconds; the ring
+ * holds ~0.7 s, so there is plenty of time. The one interrupt used is the
+ * command ring's "a response came" (INTERRUPTS below), by MSI when it
+ * proves itself; without it a verb's answer is polled as before.
  *
  * ROBUSTNESS: every wait has a time limit; a codec that stops answering is
  * marked dead and never asked again; a controller that doesn't come out of
@@ -53,6 +54,8 @@
 #include "drivers/audio/hda.h"
 #include "drivers/audio/audio_device.h"
 #include "drivers/pci.h"
+#include "drivers/pci_msi.h"
+#include "sync/semaphore.h"
 #include "drivers/timer.h"
 #include "mm/dma.h"
 #include "mm/vmm.h"
@@ -63,6 +66,7 @@
 #include "lib/klog.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
+#include "lib/errno.h"
 
 /* Global registers. */
 #define REG_GCAP        0x00    /* 16: streams, 64-bit addressing          */
@@ -71,6 +75,8 @@
 #define REG_GCTL        0x08    /* 32: global control                      */
 #define REG_STATESTS    0x0E    /* 16: which codecs are there              */
 #define REG_INTCTL      0x20    /* 32: interrupt enables                   */
+#define INTCTL_GIE      (1u << 31)  /* global interrupt enable               */
+#define INTCTL_CIE      (1u << 30)  /* controller (RIRB) interrupts          */
 #define REG_SSYNC       0x38    /* 32: stream synchronisation (hold)       */
 #define REG_CORBLBASE   0x40
 #define REG_CORBUBASE   0x44
@@ -155,6 +161,12 @@ struct hda_controller {
     uint8_t  corb_size_code, rirb_size_code;
     unsigned rirb_read;             /* the last answer we took               */
     bool     immediate;             /* the rings don't work: IC/IR/ICS       */
+
+    /* "A response came" by interrupt (INTERRUPTS below). */
+    struct pci_msi msi;
+    bool     irq;
+    struct semaphore answered;
+    uint64_t verbs, waits;          /* ring verbs; times one slept for it    */
 
     /* The codec we play on, and the others (kept to free them). */
     struct hda_codec *codecs[15];
@@ -269,6 +281,9 @@ static bool ring_command(struct hda_controller *c, uint32_t command, uint32_t *r
      * interrupts: after RINTCNT answers, a controller may hold the next
      * commands back until it is (QEMU's does). */
     wr8(c, REG_RIRBSTS, 0x05);
+    if (c->irq)
+        while (semaphore_trydown(&c->answered)) {}      /* earlier answers' */
+    c->verbs++;
     unsigned wp = (rd16(c, REG_CORBWP) & 0xFF) % c->corb_entries;
     wp = (wp + 1) % c->corb_entries;
     c->corb[wp] = command;
@@ -290,10 +305,17 @@ static bool ring_command(struct hda_controller *c, uint32_t command, uint32_t *r
         }
         if (timer_ticks() >= deadline)
             return false;
-        if (spins < 2000)
+        if (spins < 2000) {
             cpu_relax();
-        else
-            thread_sleep_ms(1);
+        } else {
+            /* By interrupt: sleep until it says the answer came (5 ms at
+             * most, then look anyway: a lost interrupt only costs time). */
+            c->waits++;
+            if (c->irq)
+                semaphore_down_timeout(&c->answered, 5);
+            else
+                thread_sleep_ms(1);
+        }
     }
 }
 
@@ -446,7 +468,11 @@ static bool controller_start(struct hda_controller *c)
 
 static void controller_free(struct hda_controller *c)
 {
+    /* The interrupt first: its handler points into c. */
+    c->irq = false;
+    pci_msi_disable(&c->msi);
     if (c->regs != NULL) {
+        wr32(c, REG_INTCTL, 0);
         rings_stop(c);
         if (c->sd != NULL)
             stream_stop(c->sd);
@@ -549,6 +575,73 @@ static struct hda_controller *controller_probe(const struct pci_device *pci)
             c->codec = codec;
     }
     return c;
+}
+
+/* ------------------------------------------------------ interrupts -- */
+
+/*
+ * INTERRUPTS. Only one: RIRB's "a response came" (RIRBCTL_STATUS makes the
+ * controller set RIRBSTS bit 0; with INTCTL GIE|CIE that also raises the
+ * controller's interrupt, here as a message). ring_command() clears the
+ * bit before each verb, so every answer is a new message. Streams stay
+ * polled (audio.c). The proof: a harmless "who are you" verb.
+ */
+static struct hda_controller *playing;     /* the one in use, for the tests */
+
+static void hda_interrupt(void *context)
+{
+    struct hda_controller *c = context;
+    semaphore_up(&c->answered);
+}
+
+static bool prove_interrupt(void *context)
+{
+    struct hda_controller *c = context;
+    uint32_t vendor;
+    return ring_command(c, (uint32_t)c->codec->address << 28 | 0xF0000u, &vendor);
+}
+
+static void interrupts_setup(struct hda_controller *c)
+{
+    if (c->immediate)
+        return;                         /* no ring: nothing to wait for */
+    char name[24];
+    ksnprintf(name, sizeof name, "HDA %02x:%02x.%u", c->pci->bus, c->pci->slot,
+              c->pci->function);
+    semaphore_init(&c->answered, 0, "hda");
+    struct pci_msi_request r = {
+        .name = name, .vectors = 1, .min_vectors = 1,
+        .allow_msix = true, .allow_msi = true,
+        .handlers = { hda_interrupt }, .contexts = { c },
+        .cpu = -1,
+        .prove = prove_interrupt, .prove_context = c, .prove_vector = 0,
+    };
+    wr32(c, REG_INTCTL, INTCTL_GIE | INTCTL_CIE);
+    const char *why;
+    int err = pci_msi_enable(&c->msi, c->pci, &r, &why);
+    if (err < 0) {
+        wr32(c, REG_INTCTL, 0);
+        if (err == -ENODEV)
+            klog_detail("%s: polled (%s)", name, why);
+        else
+            klog_warn("%s: no interrupts (%s); answers polled as before", name, why);
+        return;
+    }
+    c->irq = true;
+}
+
+void hda_test_interrupt_info(struct hda_interrupt_info *out)
+{
+    memset(out, 0, sizeof *out);
+    struct hda_controller *c = playing;
+    if (c == NULL)
+        return;
+    out->present = true;
+    out->irq = c->irq;
+    out->mode = c->msi.mode;
+    out->interrupts = c->irq ? pci_msi_count(&c->msi, 0) : 0;
+    out->verbs = c->verbs;
+    out->waits = c->waits;
 }
 
 /* ------------------------------------------------- the audio device -- */
@@ -747,11 +840,18 @@ struct audio_device *hda_probe(void)
         controller_free(best);
         return NULL;
     }
+    interrupts_setup(best);
+    playing = best;
     char outputs[64];
     dev_output_name(&best->device, false, outputs, sizeof outputs);
-    klog_ok("Sound: %s (HD Audio at %02x:%02x.%x): %s, %s volume%s", best->device.name,
+    char irqs[96] = "";
+    if (best->irq) {
+        strlcpy(irqs, ", answers by ", sizeof irqs);
+        pci_msi_describe(&best->msi, irqs + strlen(irqs), sizeof irqs - strlen(irqs));
+    }
+    klog_ok("Sound: %s (HD Audio at %02x:%02x.%x): %s, %s volume%s%s", best->device.name,
             best->pci->bus, best->pci->slot, best->pci->function, outputs,
             best->device.hw_volume ? "hardware" : "software",
-            best->immediate ? ", immediate commands" : "");
+            best->immediate ? ", immediate commands" : "", irqs);
     return &best->device;
 }

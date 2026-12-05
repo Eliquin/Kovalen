@@ -54,6 +54,8 @@
 static volatile uint32_t *mmio;              /* xAPIC registers, or NULL  */
 static bool x2apic;
 static uint32_t counts_per_ms;
+static bool boot_cpu_enabled;                /* lapic_enable(true) ran    */
+static bool boot_lint0_extint;               /* the PIC comes in on LINT0 */
 
 static inline uint32_t lapic_read(uint32_t reg)
 {
@@ -154,6 +156,21 @@ void lapic_enable(bool boot_cpu)
 
     /* Software-enable, with vector 255 for "spurious" interrupts. */
     lapic_write(REG_SVR, SVR_ENABLE | VECTOR_SPURIOUS);
+    if (boot_cpu) {
+        uint32_t lint0 = lapic_read(REG_LVT_LINT0);
+        boot_lint0_extint = (lint0 & (LVT_MASKED | (7u << 8))) == LVT_DELIVERY_EXTINT;
+        __atomic_store_n(&boot_cpu_enabled, true, __ATOMIC_RELEASE);
+    }
+}
+
+bool lapic_pic_through_lint0(void)
+{
+    return lapic_enabled_on_boot_cpu() && boot_lint0_extint;
+}
+
+bool lapic_enabled_on_boot_cpu(void)
+{
+    return __atomic_load_n(&boot_cpu_enabled, __ATOMIC_ACQUIRE);
 }
 
 void lapic_eoi(void)

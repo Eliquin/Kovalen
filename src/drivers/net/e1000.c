@@ -35,11 +35,14 @@
  * whether it is up; a change raises the LSC interrupt - and the net thread
  * also reads STATUS on every poll.
  *
- * Not used: checksum offloading, interrupt moderation, MSI/MSI-X, VLANs,
+ * MSI (the 82574 has it): used when its test interrupt arrives; else the
+ * legacy line as before (pci_msi.h). Not used: MSI-X, checksum
+ * offloading, interrupt moderation, VLANs,
  * jumbo frames, the 82574L's extended descriptors and several queues.
  */
 #include "drivers/net/netdev.h"
 #include "drivers/pci.h"
+#include "drivers/pci_msi.h"
 #include "drivers/timer.h"
 #include "arch/x86_64/idt.h"
 #include "arch/x86_64/cpu.h"
@@ -62,6 +65,7 @@
 #define REG_ICR         0x00C0
 #define REG_IMS         0x00D0
 #define REG_IMC         0x00D8
+#define REG_ICS         0x00C8          /* interrupt cause set: a test cause    */
 #define REG_RCTL        0x0100
 #define REG_TCTL        0x0400
 #define REG_TIPG        0x0410
@@ -168,6 +172,7 @@ struct e1000 {
     uint32_t tx_tail;                   /* next free descriptor                */
     struct spinlock tx_lock;
     int irq;
+    struct pci_msi msi;                 /* MSI, if it proved itself            */
 };
 
 static inline uint32_t rd(struct e1000 *e, uint32_t reg)
@@ -339,6 +344,49 @@ static bool e1000_irq(void *context)
     return true;
 }
 
+/* By message: the vector is the card's alone, so whatever it says counts. */
+static void e1000_msi_interrupt(void *context)
+{
+    struct e1000 *e = context;
+    (void)rd(e, REG_ICR);
+    __atomic_fetch_add(&e->dev.interrupts, 1, __ATOMIC_RELAXED);
+    netdev_kick();
+}
+
+/* The proof: a "link changed" cause set by hand. */
+static bool e1000_prove(void *context)
+{
+    struct e1000 *e = context;
+    wr(e, REG_ICS, INT_LSC);
+    return true;
+}
+
+/* MSI if the card has it and it proves itself. True: on. */
+static bool e1000_msi_setup(struct e1000 *e)
+{
+    char name[24];
+    ksnprintf(name, sizeof name, "e1000 %02x:%02x.%u", e->pci->bus, e->pci->slot,
+              e->pci->function);
+    struct pci_msi_request r = {
+        .name = name, .vectors = 1, .min_vectors = 1, .allow_msi = true,
+        .handlers = { e1000_msi_interrupt }, .contexts = { e },
+        .cpu = -1, .prove = e1000_prove, .prove_context = e,
+    };
+    (void)rd(e, REG_ICR);
+    wr(e, REG_IMS, INT_WANTED);
+    const char *why;
+    int err = pci_msi_enable(&e->msi, e->pci, &r, &why);
+    if (err < 0) {
+        wr(e, REG_IMC, 0xFFFFFFFFu);
+        (void)rd(e, REG_ICR);
+        if (err != -ENODEV)
+            klog_warn("%s: no message interrupts (%s); its interrupt line as before", name,
+                      why);
+        return false;
+    }
+    return true;
+}
+
 /* ----------------------------------------------------------- starting -- */
 
 /*
@@ -497,8 +545,11 @@ int e1000_probe(const struct pci_device *pci)
         return -1;
     }
 
-    /* Interrupts: the legacy line, shared - and polling in any case. */
-    if (pci->irq_line < 16 && irq_register_shared(pci->irq_line, e1000_irq, e) == 0) {
+    /* Interrupts: by message, else the legacy line, shared - and polling
+     * in any case. */
+    if (e1000_msi_setup(e)) {
+        dev->has_irq = true;
+    } else if (pci->irq_line < 16 && irq_register_shared(pci->irq_line, e1000_irq, e) == 0) {
         e->irq = pci->irq_line;
         dev->has_irq = true;
         pci_intx(pci, true);            /* a handler is there now (K66) */
@@ -507,7 +558,12 @@ int e1000_probe(const struct pci_device *pci)
     const uint8_t *m = dev->mac;
     klog_ok("Network: %s at %s, %s, MAC %02x:%02x:%02x:%02x:%02x:%02x", dev->name,
             dev->location, dev->ifname, m[0], m[1], m[2], m[3], m[4], m[5]);
-    if (e->irq >= 0)
+    char how[80];
+    if (e->msi.mode != PCI_MSI_OFF) {
+        pci_msi_describe(&e->msi, how, sizeof how);
+        klog_detail("Interrupts by %s; %d receive and %d send buffers", how, RX_COUNT,
+                    TX_COUNT);
+    } else if (e->irq >= 0)
         klog_detail("Interrupts on IRQ %d; %d receive and %d send buffers", e->irq,
                     RX_COUNT, TX_COUNT);
     else

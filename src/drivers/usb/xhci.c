@@ -23,14 +23,17 @@
  * transfer queued on each interrupt endpoint; every completed transfer
  * is a report for hid.c.
  *
- * POLLING
+ * INTERRUPTS, OR POLLING
  * One kernel thread per controller does everything, so nothing here
- * needs a lock. It looks at the event ring every 2 ms and at the ports
- * every 250 ms. No interrupt is used: on modern machines the
- * controller's interrupt goes through MSI or an IOAPIC, which Kovalen
- * doesn't set up yet. A keyboard or mouse sends at most one report per
- * 1-10 ms, and while we don't look it simply waits (and a mouse adds up
- * its movement), so nothing is lost.
+ * needs a lock. With a working MSI-X or MSI interrupt (pci_msi.h: proven
+ * at start with a No Op command), the thread sleeps until the event
+ * ring's interrupt - or 250 ms, when it looks at the ports anyway (10 ms
+ * while a key repeats). Without one ("msi=off", or no interrupt came) it
+ * looks at the event ring every 2 ms, as it always did. A keyboard or
+ * mouse sends at most one report per 1-10 ms, and while we don't look it
+ * simply waits (and a mouse adds up its movement), so nothing is lost.
+ * Every wait is bounded, so a lost interrupt only costs a few
+ * milliseconds.
  *
  * REAL-HARDWARE DETAILS (that QEMU forgives)
  *  - The BIOS may own the controller (to emulate a PS/2 keyboard); we ask
@@ -47,7 +50,9 @@
 #include "sync/mutex.h"
 #include "lib/errno.h"
 #include "drivers/pci.h"
+#include "drivers/pci_msi.h"
 #include "drivers/timer.h"
+#include "sync/semaphore.h"
 #include "input/input.h"
 #include "abi/input.h"
 #include "mm/dma.h"
@@ -82,11 +87,17 @@
 
 #define CMD_RUN         (1u << 0)
 #define CMD_RESET       (1u << 1)
+#define CMD_INTE        (1u << 2)                       /* interrupter interrupts on */
 #define STS_HALTED      (1u << 0)
+#define STS_EINT        (1u << 3)                       /* "an interrupter fired", RW1C */
 #define STS_NOT_READY   (1u << 11)
 
 /* Interrupter 0, in the runtime registers. */
 #define IR0_IMAN        0x20
+#define IR0_IMOD        0x24
+#define IMAN_IP         (1u << 0)                       /* pending, write 1 to clear */
+#define IMAN_IE         (1u << 1)                       /* enable */
+#define IMOD_40US       160                             /* in 250 ns units */
 #define IR0_ERSTSZ      0x28
 #define IR0_ERSTBA      0x30
 #define IR0_ERDP        0x38
@@ -133,7 +144,7 @@ enum {
     TRB_NOOP = 8,
     TRB_ENABLE_SLOT = 9, TRB_DISABLE_SLOT = 10, TRB_ADDRESS_DEVICE = 11,
     TRB_CONFIGURE_ENDPOINT = 12, TRB_EVALUATE_CONTEXT = 13, TRB_RESET_ENDPOINT = 14,
-    TRB_STOP_ENDPOINT = 15, TRB_SET_DEQUEUE = 16,
+    TRB_STOP_ENDPOINT = 15, TRB_SET_DEQUEUE = 16, TRB_NOOP_COMMAND = 23,
     TRB_EV_TRANSFER = 32, TRB_EV_COMMAND = 33, TRB_EV_PORT = 34,
 };
 
@@ -239,10 +250,18 @@ struct xhci {
     bool     unsupported;               /* attach(): a device we can't use */
     struct usb_device devices[MAX_DEVICES];
     uint32_t keyboards, mice;
+    /* Interrupts (pci_msi.h): the handler only wakes whoever waits. */
+    struct pci_msi msi;
+    bool     irq;                       /* waits may sleep until it comes  */
+    struct semaphore wake;
+    uint64_t wakeups;                   /* the serving thread's loop turns */
+    uint64_t interrupts;                /* counted by the handler          */
     /* Everything above is used by the controller's thread and, for USB
      * disks, by the threads reading them: one at a time. */
     struct mutex lock;
 };
+
+static struct xhci *first_controller;  /* for the tests */
 
 /* A USB disk, as its own thread (msc.c) sees it. Outlives the device: it
  * is freed by that thread, after the device is gone. */
@@ -387,6 +406,25 @@ static bool next_event(struct xhci *x, struct trb *out)
     return true;
 }
 
+/* After an interrupt: clear "event handler busy" (EHB) and EINT, or the
+ * controller sends no further interrupt. Harmless when nothing came. */
+static void interrupt_ack(struct xhci *x)
+{
+    wr32(x->op, OP_USBSTS, STS_EINT);
+    wr64(x->rt, IR0_ERDP, (x->events_phys + x->ev_dequeue * sizeof(struct trb)) | ERDP_BUSY);
+}
+
+/* Wait for the interrupt (at most ms), or simply sleep without one. */
+static void wait_for_events(struct xhci *x, uint32_t ms)
+{
+    if (x->irq) {
+        if (semaphore_down_timeout(&x->wake, ms) == 0)
+            interrupt_ack(x);
+    } else {
+        thread_sleep_ms(ms);
+    }
+}
+
 static struct usb_device *device_by_slot(struct xhci *x, uint32_t slot)
 {
     for (size_t i = 0; i < MAX_DEVICES; i++)
@@ -469,7 +507,9 @@ static bool wait_event(struct xhci *x, uint32_t type, uint32_t slot, uint32_t dc
             continue;
         }
         tick_keyboards(x);
-        thread_sleep_ms(1);
+        /* Without interrupts: look again in 1 ms. With them: when one
+         * comes, or after 5 ms (a lost one costs no more). */
+        wait_for_events(x, x->irq ? 5 : 1);
     }
 }
 
@@ -1385,6 +1425,63 @@ static void give_up(struct xhci *x, enum bring_up how)
     x->doorbells = NULL;
 }
 
+/* ---- interrupts --------------------------------------------------- */
+
+static void xhci_interrupt(void *context)
+{
+    struct xhci *x = context;
+    __atomic_add_fetch(&x->interrupts, 1, __ATOMIC_RELAXED);
+    semaphore_up(&x->wake);
+}
+
+/* The proof: a No Op command makes the controller post a command
+ * completion event, and with it an interrupt. The interrupter is enabled
+ * again first, now that the messages are on: some controllers (QEMU's)
+ * only tie an interrupter to its vector when it is enabled while MSI-X
+ * is on. */
+static bool prove_interrupt(void *context)
+{
+    struct xhci *x = context;
+    wr32(x->rt, IR0_IMAN, IMAN_IP);
+    wr32(x->rt, IR0_IMAN, IMAN_IE | IMAN_IP);
+    return command(x, 0, TRB_TYPE(TRB_NOOP_COMMAND), NULL) == CC_SUCCESS;
+}
+
+/* Interrupter 0 on a message vector, if it proves itself. */
+static void interrupts_setup(struct xhci *x)
+{
+    char name[24];
+    ksnprintf(name, sizeof name, "xHCI %02x:%02x.%u", x->pci->bus, x->pci->slot,
+              x->pci->function);
+    semaphore_init(&x->wake, 0, "usb");
+    struct pci_msi_request r = {
+        .name = name, .vectors = 1, .min_vectors = 1,
+        .allow_msix = true, .allow_msi = true,
+        .handlers = { xhci_interrupt }, .contexts = { x },
+        .cpu = -1,
+        .prove = prove_interrupt, .prove_context = x, .prove_vector = 0,
+    };
+    /* The interrupter: moderated to at most one interrupt per 40 us,
+     * enabled, and the controller's interrupts on. */
+    wr32(x->rt, IR0_IMOD, IMOD_40US);
+    wr32(x->rt, IR0_IMAN, IMAN_IE | IMAN_IP);
+    wr32(x->op, OP_USBCMD, rd32(x->op, OP_USBCMD) | CMD_INTE);
+    const char *why;
+    int err = pci_msi_enable(&x->msi, x->pci, &r, &why);
+    interrupt_ack(x);
+    if (err < 0) {
+        /* Back to polling: no interrupter interrupts at all. */
+        wr32(x->op, OP_USBCMD, rd32(x->op, OP_USBCMD) & ~CMD_INTE);
+        wr32(x->rt, IR0_IMAN, IMAN_IP);
+        if (err == -ENODEV)
+            klog_detail("%s: polled (%s)", name, why);
+        else
+            klog_warn("%s: no interrupts (%s); polled every 2 ms as before", name, why);
+        return;
+    }
+    x->irq = true;
+}
+
 static bool start(struct xhci *x)
 {
     const struct pci_bar *bar = &x->pci->bars[0];
@@ -1415,9 +1512,15 @@ static bool start(struct xhci *x)
     }
     if (powered)
         thread_sleep_ms(100);
-    klog_ok("USB controller (xHCI %x.%02x) at %02x:%02x.%u: %u ports, polled",
+    interrupts_setup(x);
+    char irqs[96] = "polled";
+    if (x->irq) {
+        strlcpy(irqs, "interrupts by ", sizeof irqs);
+        pci_msi_describe(&x->msi, irqs + strlen(irqs), sizeof irqs - strlen(irqs));
+    }
+    klog_ok("USB controller (xHCI %x.%02x) at %02x:%02x.%u: %u ports, %s",
             rd32(x->cap, 0) >> 24, (rd32(x->cap, 0) >> 16) & 0xFF,
-            x->pci->bus, x->pci->slot, x->pci->function, x->max_ports);
+            x->pci->bus, x->pci->slot, x->pci->function, x->max_ports, irqs);
     return true;
 }
 
@@ -1481,10 +1584,13 @@ static int xhci_thread(void *argument)
     if (slot < CONTROLLERS_MAX)
         __atomic_store_n(&running[slot], x, __ATOMIC_RELEASE);
     scan_ports(x);
+    if (first_controller == NULL)
+        __atomic_store_n(&first_controller, x, __ATOMIC_RELEASE);
     mutex_unlock(&x->lock);
     uint64_t next_scan = timer_deadline_ms(250);
     for (;;) {
         mutex_lock(&x->lock);
+        x->wakeups++;
         struct trb ev;
         while (next_event(x, &ev))
             handle_event(x, &ev);
@@ -1493,10 +1599,37 @@ static int xhci_thread(void *argument)
             next_scan = timer_deadline_ms(250);
         }
         tick_keyboards(x);
+        /* How long to sleep: with interrupts, until one comes - or the
+         * next port scan, or the next key repeat (10 ms steps while a key
+         * is held). Without, 2 ms as always. */
+        uint32_t sleep_ms = 2;
+        if (x->irq) {
+            uint64_t now = timer_ticks();
+            sleep_ms = next_scan > now ? (uint32_t)(next_scan - now) : 1;
+            for (size_t i = 0; i < MAX_DEVICES; i++)
+                for (size_t j = 0; x->devices[i].used && j < x->devices[i].hid_count; j++)
+                    if (x->devices[i].hid[j].state.repeat_usage != 0 && sleep_ms > 10)
+                        sleep_ms = 10;
+        }
         mutex_unlock(&x->lock);
-        thread_sleep_ms(2);
+        wait_for_events(x, sleep_ms);
     }
     return 0;
+}
+
+void xhci_test_interrupt_info(struct xhci_interrupt_info *out)
+{
+    memset(out, 0, sizeof *out);
+    struct xhci *x = __atomic_load_n(&first_controller, __ATOMIC_ACQUIRE);
+    if (x == NULL)
+        return;
+    mutex_lock(&x->lock);
+    out->present = true;
+    out->mode = x->msi.mode;
+    out->irq = x->irq;
+    out->interrupts = __atomic_load_n(&x->interrupts, __ATOMIC_RELAXED);
+    out->wakeups = x->wakeups;
+    mutex_unlock(&x->lock);
 }
 
 size_t xhci_init(void)
