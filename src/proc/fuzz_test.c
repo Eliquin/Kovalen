@@ -64,7 +64,7 @@ KTEST(random_system_calls_leave_the_kernel_standing)
     /* The same seed again: everything it took is back. */
     KCHECK_EQ(fuzz("1", "3000"), 0);
     struct mem_snapshot after;
-    KCHECK(mem_settle(before.threads, 10000, &after));
+    KCHECK(mem_settle_like(&before, 10000, &after));
     KCHECK_EQ(after.threads, before.threads);
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);
     KCHECK_EQ(after.comparable_pages, before.comparable_pages);

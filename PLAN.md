@@ -307,6 +307,7 @@ confirming.
 | K43 | `printf` and the console buffer are not locked: lines from several threads of one program can mix | K1 | when an app needs it |
 | K44 | A thread created by `SYS_THREAD` starts with no frame pointer chain, so a crash in it lists only the faulting function, not its callers | K1 | small; with the crash report work |
 | K45 | Suspend stops a program's threads only when they would next run program code: one blocked in a long kernel wait (a disk read) finishes that first | K4 design | acceptable; documented in abi/thread.h |
+| K46 | The clock counts timer interrupts (`drivers/timer.c`), so every lost interrupt is lost time. Under emulation with 4 CPUs on a busy host (`TEST_SMP=4`), the CPU-heavy thread and priority KTESTs cost enough interrupts that `rtc_gives_a_plausible_date` now and then sees the clock 3+ s behind the RTC (one run: RTC +14 s, timer +7.2 s). Not seen with the default 2 CPUs or on hardware; the v0.1 tests alone stayed within 2 s. Interrupts are off while waiting for `sched_lock`, which makes it worse when a lock holder's virtual CPU is paused by the host | core (v0.2 tests) | timer owner: keep time from the TSC or HPET and use interrupts only to wake |
 
 ---
 

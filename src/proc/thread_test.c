@@ -114,7 +114,7 @@ KTEST(many_processes_and_threads_give_back_all_kernel_memory)
             if (ps[i] != NULL)
                 KCHECK_EQ(finish(ps[i], 30000), 0);
     }
-    KCHECK(mem_settle(before.threads, 10000, &after));
+    KCHECK(mem_settle_like(&before, 10000, &after));
     KCHECK_EQ(after.threads, before.threads);
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);
     KCHECK_EQ(after.comparable_pages, before.comparable_pages);

@@ -58,6 +58,19 @@ struct mem_snapshot {
  */
 bool mem_settle(uint64_t threads, uint64_t timeout_ms, struct mem_snapshot *out);
 
+/*
+ * mem_settle, then - if the comparable pages or the heap objects still
+ * differ from `before` - measure again every 20 ms until they match or
+ * `timeout_ms` has passed. Why: with several CPUs the rest of the kernel
+ * keeps working while a test measures (a driver, the network stack, a
+ * timer), and a page it holds for a moment looks like one page lost. A
+ * real leak never comes back, so waiting for "equal" still catches it;
+ * it only stops the test failing on memory that was merely busy.
+ * Returns what mem_settle returned; the caller compares `out` itself.
+ */
+bool mem_settle_like(const struct mem_snapshot *before, uint64_t timeout_ms,
+                     struct mem_snapshot *out);
+
 /* The snapshot as it is now, after trimming the caches (no waiting): the
  * starting point, before the work. */
 void mem_snapshot_now(struct mem_snapshot *out);

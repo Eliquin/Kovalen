@@ -34,3 +34,17 @@ bool mem_settle(uint64_t threads, uint64_t timeout_ms, struct mem_snapshot *out)
     mem_snapshot_now(out);
     return settled;
 }
+
+bool mem_settle_like(const struct mem_snapshot *before, uint64_t timeout_ms,
+                     struct mem_snapshot *out)
+{
+    uint64_t deadline = timer_deadline_ms(timeout_ms);
+    bool settled = mem_settle(before->threads, timeout_ms, out);
+    while (settled && timer_ticks() < deadline &&
+           (out->comparable_pages != before->comparable_pages ||
+            out->heap_allocations != before->heap_allocations)) {
+        thread_sleep_ms(20);
+        mem_snapshot_now(out);
+    }
+    return settled;
+}
