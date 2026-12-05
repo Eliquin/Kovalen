@@ -8,9 +8,9 @@
  *   [] spin          7  Running   root  24.9%   0.3 MB        1        0
  *
  * THE COLUMNS
- * Thirteen are available (model.c's column_info: PID, status, user, CPU,
+ * Fourteen are available (model.c's column_info: PID, status, user, CPU,
  * CPU time, memory, threads, handles, parent, start time, file, command
- * line); a right-click on the headings (or the Menu key with nothing
+ * line, priority); a right-click on the headings (or the Menu key with nothing
  * selected) opens a menu of check marks to choose, as in Windows, and the
  * Settings page has the same list. model.c's columns_layout() decides
  * the widths: when the window is narrow, the least important chosen
@@ -179,6 +179,10 @@ static void cell_text(const struct proc_row *row, enum column c, const struct cl
     case COLUMN_CPU_TIME: format_cpu_time(row->cpu_time_ms, out, size); break;
     case COLUMN_MEMORY:   format_bytes(row->memory_bytes, out, size); break;
     case COLUMN_THREADS:  snprintf(out, size, "%u", row->threads); break;
+    case COLUMN_PRIORITY:
+        strlcpy(out, row->finished ? "" : priority_name(PROCESS_ENTRY_PRIORITY(row->flags)),
+                size);
+        break;
     case COLUMN_HANDLES:  snprintf(out, size, "%u", row->handles); break;
     case COLUMN_PARENT:
         if (row->parent_pid > 0)

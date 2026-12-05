@@ -193,7 +193,7 @@ void rows_compute_cpu(struct proc_row *rows, size_t count, const struct proc_row
 enum column {
     COLUMN_NAME, COLUMN_PID, COLUMN_STATUS, COLUMN_USER, COLUMN_CPU, COLUMN_CPU_TIME,
     COLUMN_MEMORY, COLUMN_THREADS, COLUMN_HANDLES, COLUMN_PARENT, COLUMN_STARTED,
-    COLUMN_PATH, COLUMN_COMMAND, COLUMN_COUNT
+    COLUMN_PATH, COLUMN_COMMAND, COLUMN_PRIORITY, COLUMN_COUNT
 };
 struct column_info {
     const char *label;              /* the heading                          */
@@ -262,6 +262,10 @@ size_t process_tree(const struct proc_row *rows, size_t count, int64_t root, int
 enum proc_action {
     ACT_END_TASK, ACT_END_TREE, ACT_OPEN_LOCATION, ACT_PROPERTIES,
     ACT_COPY_PID, ACT_COPY_NAME, ACT_COPY_PATH, ACT_COPY_COMMAND, ACT_COPY_DETAILS,
+    /* SYS_SCHED (abi/thread.h): stop and go on, and the four priorities
+     * (ACT_PRIORITY_IDLE + PRIORITY_*). */
+    ACT_SUSPEND, ACT_RESUME,
+    ACT_PRIORITY_IDLE, ACT_PRIORITY_LOW, ACT_PRIORITY_NORMAL, ACT_PRIORITY_HIGH,
     ACT_COUNT
 };
 struct action_context {
@@ -272,6 +276,13 @@ struct action_context {
     bool has_path;                  /* the kernel told us its file          */
     bool has_command_line;
     bool can_launch;                /* there is a desktop to open Files on  */
+    bool suspended;                 /* stopped by Suspend                   */
+    uint8_t priority;               /* PRIORITY_* (abi/thread.h)            */
+    bool not_ours;                  /* another user's, and we are not root  */
+    bool we_are_root;               /* only root raises above normal        */
+    bool is_ancestor;               /* it started the Task Manager (or an
+                                       ancestor did): suspending it would
+                                       freeze us too                       */
 };
 bool action_allowed(enum proc_action action, const struct action_context *c, char *why,
                     size_t size);
@@ -298,6 +309,8 @@ void format_permille(uint32_t permille, char *out, size_t size);
 /* "d:hh:mm:ss", as Windows' "Up time". */
 void format_uptime(uint64_t ms, char *out, size_t size);
 /* "Running", "Ended (killed)", "Ended (exit code 3)", ... */
+/* "Idle", "Low", "Normal", "High" (PRIORITY_*), "?" for anything else. */
+const char *priority_name(unsigned priority);
 void format_status(const struct proc_row *row, char *out, size_t size);
 /* A network speed in BITS per second, decimal as networks count it:
  * "0 bps", "850 bps", "12.3 Kbps", "4.5 Mbps", "1.0 Gbps". */

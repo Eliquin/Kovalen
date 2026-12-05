@@ -245,6 +245,30 @@ void app_action_context(struct action_context *c)
     for (size_t i = 0; i < m->row_count; i++)
         if (m->rows[i].parent_pid == row->pid && !m->rows[i].finished)
             c->running_children++;
+    c->suspended = (row->flags & PROCESS_ENTRY_SUSPENDED) != 0;
+    c->priority = (uint8_t)PROCESS_ENTRY_PRIORITY(row->flags);
+    static bool identity_known;
+    static uint32_t our_uid;
+    if (!identity_known) {
+        struct account_entry me;
+        if (identity(&me) == 0) {
+            our_uid = me.uid;
+            identity_known = true;
+        }
+    }
+    c->we_are_root = identity_known && our_uid == 0;
+    c->not_ours = !c->we_are_root && (!identity_known || row->uid != our_uid);
+    /* Is it the Task Manager or one of its ancestors? Walk up from us. */
+    int64_t pid = getpid();
+    for (size_t depth = 0; pid > 0 && depth < m->row_count; depth++) {
+        if (pid == row->pid && !c->is_self)
+            c->is_ancestor = true;
+        int64_t parent = 0;
+        for (size_t i = 0; i < m->row_count; i++)
+            if (m->rows[i].pid == pid)
+                parent = m->rows[i].parent_pid;
+        pid = parent;
+    }
     c->has_path = row->extra != NULL && row->extra->path[0] != '\0';
     c->has_command_line = row->extra != NULL && row->extra->command_line[0] != '\0';
     c->can_launch = !wm_standalone();
@@ -322,6 +346,36 @@ void app_do_action(enum proc_action action)
         else
             app_message(false, "Copied the details of %s (PID %ld).", row->name,
                         (long)row->pid);
+        break;
+    }
+    case ACT_SUSPEND:
+    case ACT_RESUME: {
+        bool suspend = action == ACT_SUSPEND;
+        int err = suspend ? process_suspend(row->pid) : process_resume(row->pid);
+        if (err < 0)
+            app_message(true, "%s (PID %ld) could not be %s: %s.", row->name, (long)row->pid,
+                        suspend ? "suspended" : "resumed", error_name(-err));
+        else
+            app_message(false, suspend ? "%s (PID %ld) is suspended: it uses no processor "
+                                         "time until you resume it."
+                                       : "%s (PID %ld) runs again.",
+                        row->name, (long)row->pid);
+        resample_soon = true;
+        break;
+    }
+    case ACT_PRIORITY_IDLE:
+    case ACT_PRIORITY_LOW:
+    case ACT_PRIORITY_NORMAL:
+    case ACT_PRIORITY_HIGH: {
+        unsigned priority = (unsigned)(action - ACT_PRIORITY_IDLE);
+        int err = sched_set_priority(row->pid, priority);
+        if (err < 0)
+            app_message(true, "The priority of %s could not be changed: %s.", row->name,
+                        error_name(-err));
+        else
+            app_message(false, "%s (PID %ld) now runs at %s priority.", row->name,
+                        (long)row->pid, priority_name(priority));
+        resample_soon = true;
         break;
     }
     case ACT_COUNT:
@@ -428,13 +482,28 @@ void open_process_menu(int32_t x, int32_t y)
     copy[2] = action_item(ACT_COPY_PATH, "File path", NULL, &c);
     copy[3] = action_item(ACT_COPY_COMMAND, "Command line", NULL, &c);
     copy[4] = action_item(ACT_COPY_DETAILS, "All details", "Ctrl+C", &c);
-    struct menu_item items[8];
+    static const char *const priority_labels[4] = { "Idle", "Low", "Normal", "High" };
+    static struct menu_item priorities[4];
+    for (int p = 0; p < 4; p++) {
+        priorities[p] = action_item((enum proc_action)(ACT_PRIORITY_IDLE + p),
+                                    priority_labels[p], NULL, &c);
+        priorities[p].checked = !c.finished && c.priority == p;
+    }
+    struct menu_item items[12];
     int n = 0;
     items[n] = action_item(ACT_END_TASK, c.is_self ? "Close Task Manager" : "End process",
                            "Del", &c);
     items[n++].danger = !c.is_self;
     items[n] = action_item(ACT_END_TREE, "End process tree", "Shift+Del", &c);
     items[n++].danger = true;
+    items[n++] = (struct menu_item){ .label = NULL };
+    items[n++] = c.suspended ? action_item(ACT_RESUME, "Resume", NULL, &c)
+                             : action_item(ACT_SUSPEND, "Suspend", NULL, &c);
+    items[n] = (struct menu_item){ .label = "Set priority", .enabled = !c.finished,
+                                   .submenu = priorities, .submenu_count = 4 };
+    if (c.finished)
+        strlcpy(items[n].why, "It has already ended", sizeof items[n].why);
+    n++;
     items[n++] = (struct menu_item){ .label = NULL };
     items[n++] = action_item(ACT_OPEN_LOCATION, "Open file location", NULL, &c);
     items[n] = action_item(ACT_PROPERTIES, "Properties", "Alt+Enter", &c);

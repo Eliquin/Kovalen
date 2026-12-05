@@ -250,6 +250,8 @@ int row_compare(const struct proc_row *a, const struct proc_row *b, enum column 
     case COLUMN_STARTED:  return COMPARE(a->start_ms, b->start_ms);
     case COLUMN_PATH:     return compare_names(path_of(a), path_of(b));
     case COLUMN_COMMAND:  return compare_names(command_of(a), command_of(b));
+    case COLUMN_PRIORITY:
+        return COMPARE(PROCESS_ENTRY_PRIORITY(a->flags), PROCESS_ENTRY_PRIORITY(b->flags));
     case COLUMN_COUNT:    break;
     }
     return 0;
@@ -340,6 +342,7 @@ const struct column_info column_info[COLUMN_COUNT] = {
     [COLUMN_STARTED]  = { "Started",      "started",  78,  true,  15,  false },
     [COLUMN_PATH]     = { "Path",         "path",     170, false, 10,  false },
     [COLUMN_COMMAND]  = { "Command line", "command",  220, false, 5,   false },
+    [COLUMN_PRIORITY] = { "Priority",     "priority", 80,  false, 28,  true  },
 };
 
 uint32_t columns_default(void)
@@ -516,6 +519,33 @@ bool action_allowed(enum proc_action action, const struct action_context *c, cha
     case ACT_COPY_NAME:
     case ACT_COPY_DETAILS:
         return true;
+    case ACT_SUSPEND:
+    case ACT_RESUME:
+    case ACT_PRIORITY_IDLE:
+    case ACT_PRIORITY_LOW:
+    case ACT_PRIORITY_NORMAL:
+    case ACT_PRIORITY_HIGH:
+        /* The kernel's rules (sys_sched), so the menu offers only what
+         * will work. */
+        if (c->finished)
+            return refuse(why, size, "It has already ended");
+        if (c->not_ours)
+            return refuse(why, size, "It belongs to another user");
+        if (action == ACT_SUSPEND) {
+            if (c->is_self)
+                return refuse(why, size, "Task Manager can't suspend itself");
+            if (c->is_ancestor)
+                return refuse(why, size, "It started Task Manager: nothing could resume it");
+            if (c->suspended)
+                return refuse(why, size, "It is suspended already");
+            return true;
+        }
+        if (action == ACT_RESUME)
+            return c->suspended ? true : refuse(why, size, "It is not suspended");
+        if (action == ACT_PRIORITY_HIGH && !c->we_are_root &&
+            c->priority != PRIORITY_HIGH)
+            return refuse(why, size, "Only root may raise a program above normal");
+        return true;
     case ACT_COUNT:
         break;
     }
@@ -588,10 +618,16 @@ void format_uptime(uint64_t ms, char *out, size_t size)
              (unsigned long)(seconds % 60));
 }
 
+const char *priority_name(unsigned priority)
+{
+    static const char *const names[] = { "Idle", "Low", "Normal", "High" };
+    return priority < 4 ? names[priority] : "?";
+}
+
 void format_status(const struct proc_row *row, char *out, size_t size)
 {
     if (!row->finished) {
-        snprintf(out, size, "Running");
+        snprintf(out, size, (row->flags & PROCESS_ENTRY_SUSPENDED) ? "Suspended" : "Running");
         return;
     }
     char how[64];
