@@ -158,6 +158,7 @@ enum icon_id icon_for_kind(enum item_kind kind)
     case KIND_PROGRAM: return ICON_APP;
     case KIND_TEXT:
     case KIND_FILE:
+    case KIND_AUDIO:
     case KIND_COUNT:
         break;
     }

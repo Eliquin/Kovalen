@@ -26,6 +26,8 @@ const struct app apps[] = {
       "notepad", NULL, true, NULL },
     { "paint", "Paint", "Draw and edit pictures (BMP files)",
       "paint", NULL, false, NULL },
+    { "music", "Music", "Play MP3, FLAC and WAV songs; your music library by album and artist",
+      "music", NULL, false, NULL },
     { "calc", "Calculator", "Add, subtract, multiply and divide, with memory and history",
       "calc", NULL, false, NULL },
     { "terminal", "Terminal", "The command line in a window: the shell, its commands and programs",

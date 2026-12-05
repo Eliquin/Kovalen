@@ -30,6 +30,9 @@ int     audio_set_mute(bool muted);
  * program's address (copied with copy_from_user: -EFAULT if bad). */
 int64_t audio_play(const void *samples, size_t bytes, bool from_user);
 int     audio_stop(void);
+/* Fade what is queued out over `ms` (after what the hardware may already
+ * have read), drop the rest; returns the bytes dropped (abi/audio.h). */
+int64_t audio_fade_out(unsigned ms);
 
 /* For tests: the volume amplifier's state, read back from the codec.
  * -ENODEV, -ENOSYS (software volume), or 0. */

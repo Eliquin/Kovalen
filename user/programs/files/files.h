@@ -166,6 +166,7 @@ enum item_kind {
     KIND_PROGRAM,       /* in /bin: run it                              */
     KIND_TEXT,          /* .txt and other text: Notepad                 */
     KIND_FILE,          /* anything else: Notepad too                   */
+    KIND_AUDIO,         /* .mp3, .flac, .wav: Music                     */
     KIND_COUNT
 };
 
@@ -646,7 +647,8 @@ enum view_mode { MODE_FOLDER, MODE_RECENT, MODE_STARRED, MODE_COMPUTER };
 #define TAG_COMPUTER "computer:"
 
 enum command {
-    CMD_OPEN, CMD_OPEN_NOTEPAD, CMD_OPEN_IMGVIEW, CMD_OPEN_PAINT, CMD_OPEN_WINDOW, CMD_OPEN_LOCATION,
+    CMD_OPEN, CMD_OPEN_NOTEPAD, CMD_OPEN_IMGVIEW, CMD_OPEN_PAINT, CMD_OPEN_MUSIC, CMD_OPEN_WINDOW,
+    CMD_OPEN_LOCATION,
     CMD_NEW_FOLDER, CMD_NEW_FILE, CMD_CUT, CMD_COPY, CMD_PASTE, CMD_RENAME, CMD_TRASH,
     CMD_DELETE, CMD_RESTORE, CMD_EMPTY_TRASH, CMD_STAR, CMD_COPY_PATH, CMD_SELECT_ALL,
     CMD_REFRESH, CMD_PROPERTIES, CMD_TERMINAL, CMD_VIEW_LIST, CMD_VIEW_ICONS,

@@ -23,6 +23,19 @@
  * If the samples run out while it plays (an "underrun"), the next ones go
  * `margin` bytes ahead of the hardware, so they are not cut short.
  *
+ * FADING OUT (AUDIO_FADE_OUT)
+ * A player that pauses or skips can't just throw the queued samples away
+ * (AUDIO_STOP): the wave would stop dead in the middle, and a jump to
+ * zero is a click. Instead we keep the `margin` the hardware may already
+ * have read, fade the next few milliseconds down to nothing, and silence
+ * the rest - and tell the program how many bytes it lost, so it can
+ * start again from exactly there:
+ *
+ *        hw_pos   +margin   fade      write_pos
+ *          v         v       v           v
+ *     ....[ as is   ][ \\\ ][ silence   ]....
+ *                            ^ the new write_pos
+ *
  * VOLUME
  * 0..100, and mute. With an amplifier on the path the codec does it
  * (hda_volume_to_gain maps the percentage onto its dB steps); without one
@@ -239,6 +252,46 @@ int64_t audio_play(const void *samples, size_t bytes, bool from_user)
     }
     mutex_unlock(&audio.lock);
     return (int64_t)take;
+}
+
+int64_t audio_fade_out(unsigned ms)
+{
+    if (ms > AUDIO_FADE_MAX_MS)
+        return -EINVAL;
+    int err = ready();
+    if (err < 0)
+        return err;
+    mutex_lock(&audio.lock);
+    if (state() != READY) {
+        mutex_unlock(&audio.lock);
+        return -EIO;
+    }
+    struct audio_device *d = audio.dev;
+    update();
+    size_t keep = (d->margin + AUDIO_FRAME_BYTES - 1) & ~(size_t)(AUDIO_FRAME_BYTES - 1);
+    if (!audio.running || audio.queued <= keep) {
+        mutex_unlock(&audio.lock);
+        return 0;                               /* nothing to take back */
+    }
+    size_t rest = audio.queued - keep;
+    size_t fade = (size_t)ms * (AUDIO_SAMPLE_RATE / 1000) * AUDIO_FRAME_BYTES;
+    if (fade > rest)
+        fade = rest;
+    size_t at = (audio.hw_pos + keep) % d->ring_bytes;
+    size_t frames = fade / AUDIO_FRAME_BYTES;
+    for (size_t i = 0; i < frames; i++) {
+        /* Linear from full to nothing: (frames - i) / (frames + 1). */
+        int16_t *s = (int16_t *)(d->ring + (at + i * AUDIO_FRAME_BYTES) % d->ring_bytes);
+        int32_t gain = (int32_t)(((uint64_t)(frames - i) << 15) / (frames + 1));
+        s[0] = (int16_t)((s[0] * gain) >> 15);
+        s[1] = (int16_t)((s[1] * gain) >> 15);
+    }
+    size_t dropped = rest - fade;
+    silence((at + fade) % d->ring_bytes, dropped);
+    audio.write_pos = (at + fade) % d->ring_bytes;
+    audio.queued = keep + fade;
+    mutex_unlock(&audio.lock);
+    return (int64_t)dropped;
 }
 
 int audio_stop(void)

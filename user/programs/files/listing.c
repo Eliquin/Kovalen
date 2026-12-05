@@ -50,6 +50,22 @@ static bool is_text_extension(const char *ext)
     return false;
 }
 
+/* The sound files Music plays. */
+static bool is_audio_extension(const char *ext)
+{
+    static const char *const audio[] = { "mp3", "flac", "wav" };
+    for (size_t i = 0; i < sizeof audio / sizeof audio[0]; i++) {
+        const char *a = ext, *b = audio[i];
+        while (*a != '\0' && *b != '\0' && (*a | 0x20) == *b) {
+            a++;
+            b++;
+        }
+        if (*a == '\0' && *b == '\0')
+            return true;
+    }
+    return false;
+}
+
 enum item_kind kind_for(const char *folder, const char *name, uint32_t type)
 {
     if (type == FILE_TYPE_DIR)
@@ -61,6 +77,8 @@ enum item_kind kind_for(const char *folder, const char *name, uint32_t type)
     if ((ext[0] | 0x20) == 'b' && (ext[1] | 0x20) == 'm' && (ext[2] | 0x20) == 'p' &&
         ext[3] == '\0')
         return KIND_IMAGE;
+    if (is_audio_extension(ext))
+        return KIND_AUDIO;
     return is_text_extension(ext) ? KIND_TEXT : KIND_FILE;
 }
 
@@ -251,6 +269,16 @@ void type_text_for(enum item_kind kind, const char *name, char *out, size_t size
             return;
         }
         break;
+    case KIND_AUDIO: {
+        /* "MP3 audio", "FLAC audio", "WAV audio". */
+        size_t n = 0;
+        for (; ext[n] != '\0' && n < 8 && n + 1 < size; n++)
+            out[n] = (char)(ext[n] >= 'a' && ext[n] <= 'z' ? ext[n] - 32 : ext[n]);
+        out[n] = '\0';
+        if (n + 1 < size)
+            strlcpy(out + n, " audio", size - n);
+        return;
+    }
     case KIND_FILE:
     case KIND_COUNT:
         break;

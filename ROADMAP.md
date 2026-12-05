@@ -307,6 +307,23 @@ monolithic - see the kernel-types discussion in the project history.)
       clipboard (`CLIPBOARD_IMAGE`); `paint --selftest` in the kernel tests
 - [ ] Paint: PNG and JPEG (needs decoders/encoders in the gfx library),
       anti-aliased shapes, rulers, rotating by any angle
+- [x] Music (`music`): MP3 (MPEG-1/2/2.5 Layer III, fixed point, LAME/Xing
+      gapless, exact seeking), FLAC and WAV (8/16/24/32-bit, float)
+      decoders written from scratch; resampling to 48 kHz and mixing to
+      stereo; gapless playback from a ring seconds ahead of the driver;
+      pause, seek and skip without a click (`AUDIO_FADE_OUT`, op 5 of
+      `SYS_AUDIO`); ID3v1/v2.2-2.4, Vorbis comments, RIFF INFO, BMP covers;
+      a library (home Music folder plus added folders and disks) scanned
+      incrementally and cached in `/config`; Songs, Albums, Artists,
+      Folders, Queue; search, sorting, shuffle, repeat, play next, drag to
+      reorder; Files' "Open with > Music"; `music --selftest` (against
+      ffmpeg's decoding, thousands of damaged files, a pretend sound card)
+      in the kernel tests
+- [ ] Music: AAC/M4A, Ogg Vorbis and Opus (listed, greyed out), JPEG and
+      PNG covers (needs decoders in the gfx library), one Music for every
+      file opened (two copies play over each other: there is no way yet to
+      hand files to a running program), playlists saved as files, ReplayGain,
+      an equaliser, a mini player in the panel
 - [x] Task Manager (`taskmgr`), laid out like Windows 11's: processes, CPU and memory
       use, per-CPU graphs, end task (system calls `process_list`,
       `cpu_stats`, `process_end`)
@@ -462,6 +479,9 @@ monolithic - see the kernel-types discussion in the project history.)
       bit, converted to 48 kHz). Tests on made-up codecs (a laptop's
       Realtek, an HDMI-only one, loops) and on QEMU's device; hardware
       matrix cases with one, two and codec-less sound cards.
+      `AUDIO_FADE_OUT` (op 5): fade the next milliseconds down and drop the
+      rest, returning what was dropped, so a player pauses and skips
+      without a click and can give the dropped sound back (Music).
       Left open: recording, HDMI/DisplayPort audio, mixing several
       programs' sound, remembering the volume across restarts, codec
       quirks (GPIO-switched speaker amplifiers on some laptops)

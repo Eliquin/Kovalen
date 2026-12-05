@@ -1,0 +1,1698 @@
+/*
+ * selftest.c - `music --selftest`: checks everything below the window.
+ *
+ * The core (core.h: the decoders, tags, the resampler, the engine, the
+ * queue and the library) draws nothing, so it can be tested without a
+ * screen. The kernel's test suite runs this (src/proc/music_test.c) and
+ * only looks at the exit code: 0 means every check passed; otherwise the
+ * first failing check of each test is printed with its line number and
+ * the exit code is 1.
+ *
+ * What is covered:
+ *   - formats: telling WAV, FLAC, MP3 and the ones we don't play apart by
+ *     their bytes, whatever the name says;
+ *   - WAV: 8/16/24/32-bit integer and 32/64-bit float, 1, 2 and 6
+ *     channels, WAVE_FORMAT_EXTENSIBLE, odd chunks - bit exact;
+ *   - FLAC: files from ffmpeg's encoder (LPC, fixed predictors, 16 and 24
+ *     bits, silence) - bit exact against the signal, and the MD5 stored
+ *     in the file; seeking to random places;
+ *   - MP3 (libmp3lame: MPEG-1 CBR and VBR, MPEG-2, MPEG-2.5): the exact
+ *     gapless length, and a window of ffmpeg's decode matched to better
+ *     than 70 dB; seeking is sample exact;
+ *   - tags: ID3v2.2/2.3/2.4 (Latin-1, UTF-16 both ways, UTF-8,
+ *     unsynchronisation, extended headers, BMP pictures), ID3v1, Vorbis
+ *     comments and FLAC pictures, RIFF INFO; text conversion;
+ *   - the resampler: tones at many rates (> 85 dB), exact lengths, DC,
+ *     aliasing when going down, channel folding, chunk independence;
+ *   - the queue: every edit, shuffle and back, repeat;
+ *   - the library: scanning a folder tree in small steps, the cache
+ *     saved and loaded, a changed and a deleted file, groups, sorting,
+ *     searching;
+ *   - the engine against a pretend sound card: gapless (bit exact, also
+ *     through the resampler), pause/resume and seek continuing exactly,
+ *     taking back the next track, a broken file skipped;
+ *   - damaged files by the hundred (bit flips, random bytes, cuts) for
+ *     every decoder and the tag parsers: never a crash, never stuck;
+ *   - speed: how many times faster than real time MP3 and FLAC decode
+ *     and the resampler runs (`music --selftest fast` does fewer damaged
+ *     files).
+ */
+#include "core.h"
+
+#define TEST_DIR "/tmp/music-selftest"
+
+static unsigned checks;
+static bool fast;
+
+#define CHECK(condition)                                                        \
+    do {                                                                        \
+        checks++;                                                               \
+        if (!(condition)) {                                                     \
+            printf("music selftest: FAILED at selftest.c:%d: %s\n", __LINE__,     \
+                   #condition);                                                 \
+            return false;                                                       \
+        }                                                                       \
+    } while (0)
+
+/* ------------------------------------------------------------- helpers -- */
+
+static uint32_t seed = 12345;
+
+static uint32_t next_random(void)
+{
+    seed ^= seed << 13;
+    seed ^= seed >> 17;
+    seed ^= seed << 5;
+    return seed;
+}
+
+/* The signal of tools/make_music_tests.py (keep the two the same). */
+#define TEST_FRAMES       6000
+#define TEST_SILENCE_FROM 5200
+
+static void test_signal(int32_t *out, uint32_t rate, int channels, int bits)
+{
+    uint32_t state[8];
+    for (int c = 0; c < channels; c++)
+        state[c] = 0x1234u + 77u * (uint32_t)c;
+    uint32_t burst = rate / 5;
+    for (uint32_t n = 0; n < TEST_FRAMES; n++) {
+        for (int c = 0; c < channels; c++) {
+            state[c] = state[c] * 1103515245u + 12345u;
+            int32_t noise = (int32_t)((state[c] >> 16) & 1023) - 512;
+            int32_t saw = (int32_t)((n * (37u + 11u * (uint32_t)c)) % 4096) - 2048;
+            int32_t v = saw * 4 + noise;
+            if (n % burst < 300)
+                v += noise * 24;
+            v = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+            if (n >= TEST_SILENCE_FROM)
+                v = 0;
+            if (bits == 24)
+                v = v * 256 + (n < TEST_SILENCE_FROM ? (int32_t)((state[c] >> 8) & 255) - 128 : 0);
+            out[n * (uint32_t)channels + (uint32_t)c] = v;
+        }
+    }
+}
+
+static const struct test_file *test_file(const char *name)
+{
+    for (size_t i = 0; i < music_test_file_count; i++)
+        if (strcmp(music_test_files[i].name, name) == 0)
+            return &music_test_files[i];
+    return NULL;
+}
+
+/* Decode a whole track into new memory; returns frames (or < 0). */
+static long decode_all(struct track *t, int32_t **out)
+{
+    size_t cap = 4096, n = 0;
+    int ch = t->info.channels;
+    int32_t *buf = malloc(cap * (size_t)ch * sizeof *buf);
+    if (buf == NULL)
+        return -ENOMEM;
+    for (;;) {
+        if (n + 4096 > cap) {
+            cap *= 2;
+            int32_t *p = realloc(buf, cap * (size_t)ch * sizeof *buf);
+            if (p == NULL) {
+                free(buf);
+                return -ENOMEM;
+            }
+            buf = p;
+        }
+        long got = track_read(t, buf + n * (size_t)ch, 4096);
+        if (got < 0) {
+            free(buf);
+            return got;
+        }
+        if (got == 0)
+            break;
+        n += (size_t)got;
+        if (n > 50u * 1000 * 1000) {
+            free(buf);
+            return -E2BIG;
+        }
+    }
+    *out = buf;
+    return (long)n;
+}
+
+static int16_t to16(int32_t v)
+{
+    int32_t s = (v + 128) >> 8;
+    return (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
+}
+
+/* 10 log10(x), well enough for a pass mark (no libm). */
+static double db(double x)
+{
+    if (!(x > 0))
+        return -999;                        /* (also NaN) */
+    if (x > 1e30)
+        return 300;
+    int e = 0;
+    while (x >= 2) {
+        x /= 2;
+        e++;
+    }
+    while (x < 1) {
+        x *= 2;
+        e--;
+    }
+    /* log2(x) for x in [1, 2): a few terms of ln((1+y)/(1-y)). */
+    double y = (x - 1) / (x + 1), y2 = y * y, ln = 0, term = y;
+    for (int k = 1; k < 30; k += 2) {
+        ln += term / k;
+        term *= y2;
+    }
+    double log2 = e + 2 * ln / 0.69314718055994531;
+    return 10 * log2 * 0.30102999566398120;
+}
+
+static int write_file(const char *path, const void *data, size_t size)
+{
+    int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    if (h < 0)
+        return h;
+    long n = size > 0 ? file_write(h, data, size) : 0;
+    handle_close(h);
+    return n == (long)size ? 0 : -EIO;
+}
+
+/* A WAV file in memory: `frames` of `channels`, from gen(n, c). */
+struct wav_spec {
+    uint32_t rate;
+    uint16_t channels, bits, tag;           /* tag: 1 PCM, 3 float, 0xFFFE */
+    uint16_t container;                     /* bytes per sample (0: bits/8) */
+    uint32_t frames;
+};
+
+typedef int32_t (*gen_fn)(uint32_t n, uint32_t c, uint32_t salt);
+
+/* A 16-bit value (any noise-like signal will do), from a hash. */
+static int32_t gen_noise(uint32_t n, uint32_t c, uint32_t salt)
+{
+    uint32_t x = n * 2654435761u ^ (c + 1) * 2246822519u ^ salt * 3266489917u;
+    x ^= x >> 15;
+    x *= 2246822519u;
+    x ^= x >> 13;
+    return (int32_t)(x & 0xFFFF) - 32768;
+}
+
+static uint8_t *make_wav(const struct wav_spec *w, gen_fn gen, uint32_t salt, const uint8_t *extra,
+                         size_t extra_size, size_t *size_out)
+{
+    uint32_t width = w->container ? w->container : w->bits / 8u;
+    uint32_t data = w->frames * w->channels * width;
+    bool ext = w->tag == 0xFFFE;
+    uint32_t fmt = ext ? 40 : 16;
+    size_t size = 12 + 8 + fmt + extra_size + 8 + data + (data & 1);
+    uint8_t *b = calloc(1, size);
+    if (b == NULL)
+        return NULL;
+    uint8_t *p = b;
+    #define PUT32(v) do { uint32_t v_ = (v); p[0] = (uint8_t)v_; p[1] = (uint8_t)(v_ >> 8); \
+                          p[2] = (uint8_t)(v_ >> 16); p[3] = (uint8_t)(v_ >> 24); p += 4; } while (0)
+    #define PUT16(v) do { uint32_t v_ = (v); p[0] = (uint8_t)v_; p[1] = (uint8_t)(v_ >> 8); p += 2; } while (0)
+    memcpy(p, "RIFF", 4);
+    p += 4;
+    PUT32((uint32_t)size - 8);
+    memcpy(p, "WAVEfmt ", 8);
+    p += 8;
+    PUT32(fmt);
+    PUT16(w->tag);
+    PUT16(w->channels);
+    PUT32(w->rate);
+    PUT32(w->rate * w->channels * width);
+    PUT16(w->channels * width);
+    PUT16(w->bits);
+    if (ext) {
+        PUT16(22);
+        PUT16(w->bits);
+        PUT32(0);
+        bool fl = w->bits == 32 && w->container == 4 && salt == 0xF10A7;
+        PUT16(fl ? 3 : 1);              /* the sub-format GUID's first part */
+        memcpy(p, "\x00\x00\x00\x00\x10\x00\x80\x00\x00\xAA\x00\x38\x9B\x71", 14);
+        p += 14;
+    }
+    if (extra_size) {
+        memcpy(p, extra, extra_size);
+        p += extra_size;
+    }
+    memcpy(p, "data", 4);
+    p += 4;
+    PUT32(data);
+    for (uint32_t n = 0; n < w->frames; n++) {
+        for (uint32_t c = 0; c < w->channels; c++) {
+            int32_t v = gen(n, c, salt);    /* 16-bit */
+            if (w->tag == 3 || (w->tag == 0xFFFE && salt == 0xF10A7)) {
+                if (width == 4) {
+                    float f = (float)v / 32768.0f;
+                    memcpy(p, &f, 4);
+                } else {
+                    double d = (double)v / 32768.0;
+                    memcpy(p, &d, 8);
+                }
+            } else if (w->tag != 1 && w->tag != 0xFFFE) {
+                memset(p, 0, width);            /* compressed: any bytes */
+            } else if (w->bits == 8) {
+                p[0] = (uint8_t)((v >> 8) + 128);
+            } else {
+                int64_t s = (int64_t)v * ((int64_t)1 << (w->bits - 16));
+                for (uint32_t i = 0; i < width; i++)
+                    p[i] = (uint8_t)(s >> (8 * i + (width * 8 - w->bits)));
+                if (width * 8 > w->bits) {
+                    /* Left-justified in a bigger container. */
+                    int64_t j = s * ((int64_t)1 << (width * 8 - w->bits));
+                    for (uint32_t i = 0; i < width; i++)
+                        p[i] = (uint8_t)(j >> (8 * i));
+                }
+            }
+            p += width;
+        }
+    }
+    #undef PUT32
+    #undef PUT16
+    *size_out = size;
+    return b;
+}
+
+/* The decoder's value for a 16-bit sample v in a file of `bits`. */
+static int32_t expected_from16(int32_t v, int bits)
+{
+    if (bits == 8)
+        return (v >> 8) * 65536;
+    return v * 256;
+}
+
+/* ------------------------------------------------------------ formats -- */
+
+static bool detect_bytes(const void *data, size_t size, const char *name, enum audio_format want)
+{
+    struct mreader r;
+    mr_open_memory(&r, data, size);
+    enum audio_format got = format_detect(&r, name);
+    if (got != want)
+        printf("music selftest: %s detected as %s, not %s\n", name, format_name(got), format_name(want));
+    return got == want && mr_tell(&r) == 0;
+}
+
+static bool test_formats(void)
+{
+    for (size_t i = 0; i < music_test_file_count; i++) {
+        const struct test_file *f = &music_test_files[i];
+        enum audio_format want = strstr(f->name, ".flac") ? FMT_FLAC : FMT_MP3;
+        CHECK(detect_bytes(f->data, (size_t)(f->end - f->data), f->name, want));
+        /* The bytes decide, not the name. */
+        CHECK(detect_bytes(f->data, (size_t)(f->end - f->data), "song.wav", want));
+    }
+    static uint8_t buf[512];
+    memset(buf, 0, sizeof buf);
+    memcpy(buf, "OggS", 4);
+    CHECK(detect_bytes(buf, sizeof buf, "a.ogg", FMT_OGG));
+    memcpy(buf + 28, "OpusHead", 8);
+    CHECK(detect_bytes(buf, sizeof buf, "a.ogg", FMT_OPUS));
+    memset(buf, 0, sizeof buf);
+    memcpy(buf + 4, "ftypM4A ", 8);
+    CHECK(detect_bytes(buf, sizeof buf, "a.m4a", FMT_M4A));
+    memset(buf, 0, sizeof buf);
+    memcpy(buf, "\x30\x26\xB2\x75\x8E\x66\xCF\x11", 8);
+    CHECK(detect_bytes(buf, sizeof buf, "a.wma", FMT_WMA));
+    memset(buf, 0, sizeof buf);
+    memcpy(buf, "FORM\0\0\0\0AIFF", 12);
+    CHECK(detect_bytes(buf, sizeof buf, "a.aif", FMT_AIFF));
+    memset(buf, 0, sizeof buf);
+    buf[0] = 0xFF;
+    buf[1] = 0xF1;                          /* ADTS (AAC) */
+    CHECK(detect_bytes(buf, sizeof buf, "a.aac", FMT_AAC));
+    /* Two MPEG-1 Layer II frames (192 kbps, 48 kHz: 576 bytes). */
+    static uint8_t mp2[1200];
+    memset(mp2, 0, sizeof mp2);
+    for (int i = 0; i < 2; i++) {
+        mp2[i * 576] = 0xFF;
+        mp2[i * 576 + 1] = 0xFD;
+        mp2[i * 576 + 2] = 0xA4;
+    }
+    CHECK(detect_bytes(mp2, sizeof mp2, "a.mp2", FMT_MP2));
+    /* A compressed WAV (ADPCM): recognised, not playable. */
+    struct wav_spec w = { 8000, 1, 4, 2, 1, 100 };
+    size_t size;
+    uint8_t *adpcm = make_wav(&w, gen_noise, 1, NULL, 0, &size);
+    CHECK(adpcm != NULL);
+    CHECK(detect_bytes(adpcm, size, "a.wav", FMT_WAV_OTHER));
+    struct track t;
+    CHECK(track_open_memory(&t, adpcm, size, "a.wav") == DEC_ERR_UNSUPPORTED);
+    free(adpcm);
+    /* Junk is nothing, whatever it is called; so is nothing at all. */
+    for (size_t i = 0; i < sizeof buf; i++)
+        buf[i] = (uint8_t)(next_random() & 0x7F);
+    CHECK(detect_bytes(buf, sizeof buf, "a.mp3", FMT_UNKNOWN));
+    CHECK(detect_bytes(buf, 0, "a.flac", FMT_UNKNOWN));
+    CHECK(track_open_memory(&t, buf, sizeof buf, "a.mp3") == DEC_ERR_FORMAT);
+    CHECK(format_audio_name("x/Song.MP3") && format_audio_name("a.flac") && format_audio_name("b.m4a"));
+    CHECK(!format_audio_name("a.txt") && !format_audio_name("mp3") && !format_audio_name("a.mp3/x"));
+    CHECK(format_playable(FMT_MP3) && !format_playable(FMT_AAC));
+    return true;
+}
+
+/* ---------------------------------------------------------------- WAV -- */
+
+static bool check_wav(const struct wav_spec *w, uint32_t salt, const uint8_t *extra, size_t extra_size)
+{
+    size_t size;
+    uint8_t *file = make_wav(w, gen_noise, salt, extra, extra_size, &size);
+    CHECK(file != NULL);
+    struct track t;
+    int err = track_open_memory(&t, file, size, "t.wav");
+    if (err < 0)
+        printf("music selftest: WAV %u-bit tag %u: %d\n", w->bits, w->tag, err);
+    CHECK(err == 0);
+    CHECK(t.info.format == FMT_WAV && t.info.rate == w->rate && t.info.channels == w->channels);
+    CHECK(t.info.frames == w->frames);
+    int32_t *pcm = NULL;
+    long n = decode_all(&t, &pcm);
+    CHECK(n == (long)w->frames);
+    bool same = true;
+    for (uint32_t i = 0; i < w->frames && same; i++)
+        for (uint32_t c = 0; c < w->channels; c++)
+            same &= pcm[i * w->channels + c] == expected_from16(gen_noise(i, c, salt), w->bits);
+    CHECK(same);
+    /* Seek to a few places. */
+    for (int k = 0; k < 4; k++) {
+        uint32_t at = next_random() % w->frames;
+        CHECK(track_seek(&t, at) == at);
+        int32_t one[8];
+        CHECK(track_read(&t, one, 1) == 1);
+        CHECK(one[0] == pcm[at * w->channels]);
+    }
+    free(pcm);
+    track_close(&t);
+    free(file);
+    return true;
+}
+
+static bool test_wav(void)
+{
+    static const struct wav_spec specs[] = {
+        { 44100, 2, 16, 1, 0, 3000 }, { 22050, 1, 8, 1, 0, 2000 }, { 48000, 2, 24, 1, 0, 2000 },
+        { 96000, 2, 32, 1, 0, 1500 }, { 32000, 1, 32, 3, 0, 1500 }, { 44100, 2, 64, 3, 8, 1000 },
+        { 48000, 6, 16, 1, 0, 1200 }, { 44100, 2, 24, 0xFFFE, 0, 1000 },
+        { 44100, 2, 20, 0xFFFE, 3, 1000 }, { 11025, 1, 16, 1, 0, 1 },
+    };
+    for (size_t i = 0; i < sizeof specs / sizeof specs[0]; i++)
+        if (!check_wav(&specs[i], (uint32_t)i + 1, NULL, 0))
+            return false;
+    /* Float in an extensible header (the salt selects float there). */
+    struct wav_spec fl = { 44100, 2, 32, 0xFFFE, 4, 800 };
+    if (!check_wav(&fl, 0xF10A7, NULL, 0))
+        return false;
+    /* Unknown chunks before the data are skipped (odd sizes padded). */
+    static const uint8_t junk[] = { 'J', 'U', 'N', 'K', 3, 0, 0, 0, 1, 2, 3, 0,
+                                    'L', 'I', 'S', 'T', 4, 0, 0, 0, 'a', 'd', 't', 'l' };
+    struct wav_spec s = { 44100, 2, 16, 1, 0, 700 };
+    if (!check_wav(&s, 77, junk, sizeof junk))
+        return false;
+    /* A data size larger than the file (a recording cut off): what is
+     * there plays. */
+    size_t size;
+    uint8_t *file = make_wav(&s, gen_noise, 5, NULL, 0, &size);
+    CHECK(file != NULL);
+    file[40] = file[41] = file[42] = 0xFF;
+    struct track t;
+    CHECK(track_open_memory(&t, file, size - 400, "cut.wav") == 0);
+    int32_t *pcm = NULL;
+    CHECK(decode_all(&t, &pcm) == 700 - 100);
+    free(pcm);
+    track_close(&t);
+    /* Refused: no channels, absurd rates. */
+    file[22] = 0;
+    file[23] = 0;
+    CHECK(track_open_memory(&t, file, size, "x.wav") < 0);
+    file[22] = 2;
+    file[24] = 1;
+    file[25] = file[26] = file[27] = 0;     /* 1 Hz */
+    CHECK(track_open_memory(&t, file, size, "x.wav") < 0);
+    free(file);
+    return true;
+}
+
+/* --------------------------------------------------------------- FLAC -- */
+
+static bool test_flac(void)
+{
+    static const struct { const char *name; uint32_t rate; int channels, bits; } files[] = {
+        { "f16s.flac", 44100, 2, 16 }, { "f24m.flac", 48000, 1, 24 },
+    };
+    int32_t *want = malloc(TEST_FRAMES * 2 * sizeof *want);
+    CHECK(want != NULL);
+    for (size_t f = 0; f < 2; f++) {
+        const struct test_file *tf = test_file(files[f].name);
+        CHECK(tf != NULL);
+        struct track t;
+        CHECK(track_open_memory(&t, tf->data, (size_t)(tf->end - tf->data), tf->name) == 0);
+        CHECK(t.info.format == FMT_FLAC && t.info.rate == files[f].rate);
+        CHECK(t.info.channels == files[f].channels && t.info.bits == files[f].bits);
+        CHECK(t.info.frames == TEST_FRAMES);
+        test_signal(want, files[f].rate, files[f].channels, files[f].bits);
+        int32_t *pcm = NULL;
+        CHECK(decode_all(&t, &pcm) == TEST_FRAMES);
+        int shift = files[f].bits == 16 ? 8 : 0;
+        bool same = true;
+        for (size_t i = 0; i < TEST_FRAMES * (size_t)files[f].channels; i++)
+            same &= pcm[i] == want[i] * (1 << shift);
+        CHECK(same);
+        /* The MD5 the encoder stored, of the samples as in the file. */
+        uint8_t stored[16], ours[16];
+        CHECK(flac_stream_md5(t.dec, stored));
+        struct md5 m;
+        md5_init(&m);
+        int bytes = files[f].bits / 8;
+        for (size_t i = 0; i < TEST_FRAMES * (size_t)files[f].channels; i++) {
+            uint8_t s[4];
+            for (int k = 0; k < bytes; k++)
+                s[k] = (uint8_t)(want[i] >> (8 * k));
+            md5_update(&m, s, (size_t)bytes);
+        }
+        md5_final(&m, ours);
+        CHECK(memcmp(stored, ours, 16) == 0);
+        /* Seeking: anywhere, exactly. */
+        for (int k = 0; k < 12; k++) {
+            uint32_t at = k == 0 ? TEST_FRAMES - 1 : next_random() % TEST_FRAMES;
+            CHECK(track_seek(&t, at) == at);
+            int32_t got[64 * 2];
+            long n = track_read(&t, got, 64);
+            CHECK(n > 0);
+            for (long i = 0; i < n * files[f].channels; i++)
+                CHECK(got[i] == pcm[(size_t)at * (size_t)files[f].channels + (size_t)i]);
+        }
+        CHECK(track_seek(&t, TEST_FRAMES + 50) >= 0);
+        int32_t dummy[16];
+        CHECK(track_read(&t, dummy, 4) == 0);   /* past the end: the end */
+        free(pcm);
+        track_close(&t);
+    }
+    free(want);
+    return true;
+}
+
+/* ---------------------------------------------------------------- MP3 -- */
+
+static bool test_mp3(void)
+{
+    static const struct { const char *name; uint32_t rate; int channels; bool vbr; } files[] = {
+        { "m1cbr.mp3", 44100, 2, false }, { "m1vbr.mp3", 44100, 2, true },
+        { "m2mono.mp3", 22050, 1, false }, { "m25mono.mp3", 11025, 1, false },
+    };
+    for (size_t f = 0; f < sizeof files / sizeof files[0]; f++) {
+        const struct test_file *tf = test_file(files[f].name);
+        CHECK(tf != NULL && tf->ref != NULL);
+        uint32_t total = le32(tf->ref), start = le32(tf->ref + 4), window = le32(tf->ref + 8);
+        uint32_t channels = le32(tf->ref + 12);
+        const uint8_t *ref = tf->ref + 16;
+        CHECK((size_t)(tf->ref_end - ref) == (size_t)window * channels * 2);
+        struct track t;
+        CHECK(track_open_memory(&t, tf->data, (size_t)(tf->end - tf->data), tf->name) == 0);
+        CHECK(t.info.format == FMT_MP3 && t.info.rate == files[f].rate);
+        CHECK(t.info.channels == files[f].channels && channels == t.info.channels);
+        CHECK(t.info.vbr == files[f].vbr);
+        CHECK(t.info.frames == total);
+        int32_t *pcm = NULL;
+        long n = decode_all(&t, &pcm);
+        if (n != (long)total)
+            printf("music selftest: %s: %ld samples, ffmpeg %u\n", tf->name, n, total);
+        CHECK(n == (long)total);
+        /* Ours against ffmpeg's: the error must be tiny. */
+        double signal = 0, error = 0;
+        for (uint32_t i = 0; i < window * channels; i++) {
+            int32_t r = (int16_t)le16(ref + 2 * i);
+            int32_t o = to16(pcm[start * channels + i]);
+            signal += (double)r * r;
+            error += (double)(o - r) * (o - r);
+        }
+        double snr = error > 0 ? db(signal / error) : 999;
+        if (snr < 70)
+            printf("music selftest: %s: %d dB against ffmpeg\n", tf->name, (int)snr);
+        CHECK(signal > 0 && snr >= 70);
+        /* Seeking is sample exact (the frame index). */
+        uint32_t spots[3] = { 1, total / 2, total - 300 };
+        for (int k = 0; k < 3; k++) {
+            CHECK(track_seek(&t, spots[k]) == spots[k]);
+            int32_t got[256 * 2];
+            long m = track_read(&t, got, 256);
+            CHECK(m > 0);
+            long bad = -1;
+            for (long i = 0; i < m * (long)channels && bad < 0; i++)
+                if (got[i] != pcm[(size_t)spots[k] * channels + (size_t)i])
+                    bad = i;
+            if (bad >= 0)
+                printf("music selftest: %s: seek to %u differs at %ld\n", tf->name, spots[k], bad);
+            CHECK(bad < 0);
+        }
+        free(pcm);
+        track_close(&t);
+    }
+    return true;
+}
+
+/* --------------------------------------------------------------- tags -- */
+
+/* A tag under construction. */
+struct tag_builder {
+    uint8_t b[4096];
+    size_t  n;
+};
+
+static void tb_bytes(struct tag_builder *t, const void *p, size_t n)
+{
+    memcpy(t->b + t->n, p, n);
+    t->n += n;
+}
+
+static void tb_frame(struct tag_builder *t, int version, const char *id, const void *data, size_t n,
+                     uint16_t flags)
+{
+    tb_bytes(t, id, version == 2 ? 3 : 4);
+    uint8_t h[6];
+    if (version == 2) {
+        h[0] = (uint8_t)(n >> 16);
+        h[1] = (uint8_t)(n >> 8);
+        h[2] = (uint8_t)n;
+        tb_bytes(t, h, 3);
+    } else {
+        if (version == 4) {
+            h[0] = (uint8_t)((n >> 21) & 0x7F);
+            h[1] = (uint8_t)((n >> 14) & 0x7F);
+            h[2] = (uint8_t)((n >> 7) & 0x7F);
+            h[3] = (uint8_t)(n & 0x7F);
+        } else {
+            h[0] = (uint8_t)(n >> 24);
+            h[1] = (uint8_t)(n >> 16);
+            h[2] = (uint8_t)(n >> 8);
+            h[3] = (uint8_t)n;
+        }
+        h[4] = (uint8_t)(flags >> 8);
+        h[5] = (uint8_t)flags;
+        tb_bytes(t, h, 6);
+    }
+    tb_bytes(t, data, n);
+}
+
+static void tb_header(struct tag_builder *t, int version, uint8_t flags)
+{
+    uint8_t h[10] = { 'I', 'D', '3', (uint8_t)version, 0, flags, 0, 0, 0, 0 };
+    tb_bytes(t, h, 10);
+}
+
+static void tb_finish(struct tag_builder *t, size_t padding)
+{
+    memset(t->b + t->n, 0, padding);
+    t->n += padding;
+    size_t size = t->n - 10;
+    t->b[6] = (uint8_t)((size >> 21) & 0x7F);
+    t->b[7] = (uint8_t)((size >> 14) & 0x7F);
+    t->b[8] = (uint8_t)((size >> 7) & 0x7F);
+    t->b[9] = (uint8_t)(size & 0x7F);
+}
+
+static bool parse_tag(const struct tag_builder *t, struct tags *out)
+{
+    struct mreader r;
+    mr_open_memory(&r, t->b, t->n);
+    memset(out, 0, sizeof *out);
+    bool ok = tags_parse_id3v2(&r, out);
+    return ok && mr_tell(&r) == t->n;
+}
+
+static bool test_tags(void)
+{
+    struct tags tg;
+    struct tag_builder *t = calloc(1, sizeof *t);
+    CHECK(t != NULL);
+
+    /* ID3v2.3: Latin-1, UTF-16 with either byte order mark, a genre
+     * number, track/total, and a BMP picture. */
+    tb_header(t, 3, 0);
+    tb_frame(t, 3, "TIT2", "\0Caf\xE9 au lait", 14, 0);
+    static const uint8_t artist[] = { 1, 0xFF, 0xFE, 'B', 0, 'j', 0, 0xF6, 0, 'r', 0, 'k', 0, 0, 0 };
+    tb_frame(t, 3, "TPE1", artist, sizeof artist, 0);
+    static const uint8_t album[] = { 1, 0xFE, 0xFF, 0, 'H', 0x00, 0xE9, 0xD8, 0x3D, 0xDE, 0x00 };
+    tb_frame(t, 3, "TALB", album, sizeof album, 0);
+    tb_frame(t, 3, "TRCK", "\0003/12", 5, 0);
+    tb_frame(t, 3, "TYER", "\0001997", 5, 0);
+    tb_frame(t, 3, "TCON", "\000(17)", 5, 0);
+    tb_frame(t, 3, "TXXX", "\0x\0y", 4, 0);
+    static const uint8_t pic[] = { 0, 'i', 'm', 'a', 'g', 'e', '/', 'b', 'm', 'p', 0, 3, 'c', 0,
+                                   'B', 'M', 1, 2, 3, 4, 5, 6, 7, 8 };
+    size_t pic_at = t->n + 10;
+    tb_frame(t, 3, "APIC", pic, sizeof pic, 0);
+    tb_finish(t, 64);
+    CHECK(parse_tag(t, &tg));
+    CHECK(strcmp(tg.title, "Caf\xC3\xA9 au lait") == 0);
+    CHECK(strcmp(tg.artist, "Bj\xC3\xB6rk") == 0);
+    CHECK(strcmp(tg.album, "H\xC3\xA9\xF0\x9F\x98\x80") == 0);  /* a surrogate pair */
+    CHECK(tg.track == 3 && tg.track_total == 12 && tg.year == 1997);
+    CHECK(strcmp(tg.genre, "Rock") == 0);
+    CHECK(tg.cover_offset == pic_at + 14 && tg.cover_size == 10);
+
+    /* ID3v2.4: syncsafe sizes, UTF-8, a date, per-frame
+     * unsynchronisation with a data length indicator, a PNG picture
+     * (not shown: no cover). */
+    t->n = 0;
+    tb_header(t, 4, 0);
+    tb_frame(t, 4, "TIT2", "\003\xE6\x97\xA5\xE6\x9C\xAC", 7, 0);
+    tb_frame(t, 4, "TDRC", "\0002004-05-06", 11, 0);
+    static const uint8_t unsynced[] = { 0, 0, 0, 5, 0, 'A', 0xFF, 0x00, 'B' };
+    tb_frame(t, 4, "TPE2", unsynced, sizeof unsynced, 0x0003);
+    tb_frame(t, 4, "TCON", "\0Trip-Hop\0Jazz", 14, 0);
+    static const uint8_t png[] = { 0, 'i', 'm', 'a', 'g', 'e', '/', 'p', 'n', 'g', 0, 3, 0,
+                                   0x89, 'P', 'N', 'G' };
+    tb_frame(t, 4, "APIC", png, sizeof png, 0);
+    tb_finish(t, 0);
+    CHECK(parse_tag(t, &tg));
+    CHECK(strcmp(tg.title, "\xE6\x97\xA5\xE6\x9C\xAC") == 0);
+    CHECK(tg.year == 2004);
+    CHECK(strcmp(tg.album_artist, "A\xC3\xBF" "B") == 0);  /* FF 00 -> FF (Latin-1 y-umlaut) */
+    CHECK(strcmp(tg.genre, "Trip-Hop") == 0);
+    CHECK(tg.cover_size == 0);
+
+    /* ID3v2.2: three-letter names, a BMP "PIC". */
+    t->n = 0;
+    tb_header(t, 2, 0);
+    tb_frame(t, 2, "TT2", "\0Old", 4, 0);
+    tb_frame(t, 2, "TP1", "\0Someone", 8, 0);
+    tb_frame(t, 2, "TRK", "\0009", 2, 0);
+    static const uint8_t pic22[] = { 0, 'B', 'M', 'P', 3, 0, 'B', 'M', 0, 0 };
+    tb_frame(t, 2, "PIC", pic22, sizeof pic22, 0);
+    tb_finish(t, 10);
+    CHECK(parse_tag(t, &tg));
+    CHECK(strcmp(tg.title, "Old") == 0 && strcmp(tg.artist, "Someone") == 0 && tg.track == 9);
+    CHECK(tg.cover_size == 4);
+
+    /* ID3v2.3 unsynchronised as a whole, with an extended header: a
+     * value with FF 00 in it comes out with FF alone. */
+    t->n = 0;
+    tb_header(t, 3, 0xC0);
+    tb_bytes(t, "\0\0\0\6\0\0\0\0\0\0", 10);   /* extended header: 6 more bytes */
+    tb_frame(t, 3, "TIT2", "\0X\xFF\x00Y", 5, 0);
+    tb_finish(t, 4);
+    CHECK(parse_tag(t, &tg));
+    CHECK(strcmp(tg.title, "X\xC3\xBFY") == 0 || strcmp(tg.title, "X\xC3\xBF") == 0);
+
+    /* A frame size that runs past the tag: what came before still counts. */
+    t->n = 0;
+    tb_header(t, 3, 0);
+    tb_frame(t, 3, "TIT2", "\0Fine", 5, 0);
+    tb_bytes(t, "TPE1\x7F\0\0\0\0\0\0Bad", 14);
+    tb_finish(t, 0);
+    CHECK(parse_tag(t, &tg));
+    CHECK(strcmp(tg.title, "Fine") == 0 && tg.artist[0] == '\0');
+    free(t);
+
+    /* ID3v1 and v1.1, used only where v2 said nothing. */
+    uint8_t v1[128] = { 'T', 'A', 'G' };
+    memcpy(v1 + 3, "Title", 5);
+    memcpy(v1 + 33, "Mot\xF6rhead", 9);
+    memcpy(v1 + 93, "1980", 4);
+    v1[125] = 0;
+    v1[126] = 7;
+    v1[127] = 9;
+    memset(&tg, 0, sizeof tg);
+    strlcpy(tg.title, "Kept", sizeof tg.title);
+    CHECK(tags_parse_id3v1(v1, &tg));
+    CHECK(strcmp(tg.title, "Kept") == 0 && strcmp(tg.artist, "Mot\xC3\xB6rhead") == 0);
+    CHECK(tg.year == 1980 && tg.track == 7 && strcmp(tg.genre, "Metal") == 0);
+    v1[0] = 'X';
+    CHECK(!tags_parse_id3v1(v1, &tg));
+
+    /* Vorbis comments: keys in any case, TRACKNUMBER n/total. */
+    static uint8_t vc[256];
+    size_t n = 0;
+    #define VC32(v) do { uint32_t v_ = (v); vc[n] = (uint8_t)v_; vc[n + 1] = (uint8_t)(v_ >> 8); \
+                         vc[n + 2] = (uint8_t)(v_ >> 16); vc[n + 3] = (uint8_t)(v_ >> 24); n += 4; } while (0)
+    #define VCS(s) do { VC32((uint32_t)strlen(s)); memcpy(vc + n, s, strlen(s)); n += strlen(s); } while (0)
+    VCS("vendor");
+    VC32(6);
+    VCS("title=Song");
+    VCS("ARTIST=Band");
+    VCS("Album=Disc");
+    VCS("TRACKNUMBER=4/10");
+    VCS("DATE=2001-02-03");
+    VCS("ALBUMARTIST=Various");
+    #undef VC32
+    #undef VCS
+    memset(&tg, 0, sizeof tg);
+    tags_parse_vorbis(vc, n, &tg);
+    CHECK(strcmp(tg.title, "Song") == 0 && strcmp(tg.artist, "Band") == 0);
+    CHECK(strcmp(tg.album, "Disc") == 0 && strcmp(tg.album_artist, "Various") == 0);
+    CHECK(tg.track == 4 && tg.track_total == 10 && tg.year == 2001);
+    memset(&tg, 0, sizeof tg);
+    tags_parse_vorbis(vc, 20, &tg);          /* cut short: no crash, nothing */
+    CHECK(tg.title[0] == '\0');
+
+    /* RIFF INFO, through the probe of a whole WAV file. */
+    static const uint8_t info[] = { 'L', 'I', 'S', 'T', 30, 0, 0, 0, 'I', 'N', 'F', 'O',
+                                    'I', 'N', 'A', 'M', 5, 0, 0, 0, 'W', 'a', 'v', 'e', 's', 0,
+                                    'I', 'A', 'R', 'T', 3, 0, 0, 0, 'M', 'e', '!', 0 };
+    struct wav_spec w = { 44100, 2, 16, 1, 0, 4410 };
+    size_t size;
+    uint8_t *wav = make_wav(&w, gen_noise, 3, info, sizeof info, &size);
+    CHECK(wav != NULL);
+    struct mreader r;
+    mr_open_memory(&r, wav, size);
+    struct track_meta m;
+    CHECK(probe_reader(&r, "w.wav", &m) == 0);
+    CHECK(strcmp(m.tags.title, "Waves") == 0 && strcmp(m.tags.artist, "Me!") == 0);
+    CHECK(m.duration_ms == 100 && m.info.rate == 44100 && m.file_size == size);
+    free(wav);
+
+    /* The probe of the embedded files: ffmpeg's ID3v2.4 tag, durations. */
+    const struct test_file *f = test_file("m1cbr.mp3");
+    mr_open_memory(&r, f->data, (size_t)(f->end - f->data));
+    CHECK(probe_reader(&r, f->name, &m) == 0);
+    CHECK(m.duration_ms == le32(f->ref) * 1000u / 44100u);
+    CHECK(m.info.channels == 2 && m.info.bitrate > 100000);
+    f = test_file("f24m.flac");
+    mr_open_memory(&r, f->data, (size_t)(f->end - f->data));
+    CHECK(probe_reader(&r, f->name, &m) == 0);
+    CHECK(m.duration_ms == TEST_FRAMES * 1000u / 48000u && m.info.bits == 24);
+
+    /* Text: invalid UTF-8 is taken as Latin-1; a cut never splits a
+     * character; control characters become spaces; trimmed. */
+    char out[16];
+    text_to_utf8(3, (const uint8_t *)"a\xE9z", 3, out, sizeof out);
+    CHECK(strcmp(out, "a\xC3\xA9z") == 0);
+    text_to_utf8(3, (const uint8_t *)"  \xE6\x97\xA5\xE6\x97\xA5\xE6\x97\xA5\xE6\x97\xA5\xE6\x97\xA5x", 18,
+                 out, 8);
+    CHECK(strcmp(out, "\xE6\x97\xA5\xE6\x97\xA5") == 0);
+    text_to_utf8(0, (const uint8_t *)"a\tb ", 4, out, sizeof out);
+    CHECK(strcmp(out, "a b") == 0);
+    static const uint8_t lone[] = { 0xFF, 0xFE, 0x00, 0xD8, 'x', 0 };
+    text_to_utf8(1, lone, sizeof lone, out, sizeof out);
+    CHECK(strcmp(out, "?x") == 0);           /* a lone surrogate */
+    char ini[8];
+    tags_initials("Bohemian Rhapsody", ini);
+    CHECK(strcmp(ini, "BR") == 0);
+    tags_initials("abba", ini);
+    CHECK(strcmp(ini, "A") == 0);
+    tags_initials("  (the) 'best' of", ini);
+    CHECK(strcmp(ini, "TB") == 0);
+    tags_initials("", ini);
+    CHECK(strcmp(ini, "?") == 0);
+    tags_initials("\xC3\xA9t\xC3\xA9 x", ini);
+    CHECK(strcmp(ini, "\xC3\xA9X") == 0);
+    return true;
+}
+
+/* ---------------------------------------------------------- resampler -- */
+
+/* Resample `in` (frames of channels) all through one resampler, in
+ * chunks of random sizes; returns frames made (out: frames * 2). */
+static size_t resample_all(struct resampler *rs, const int32_t *in, size_t frames, int channels,
+                           int16_t *out, bool random_chunks)
+{
+    size_t made = 0, at = 0;
+    while (at < frames) {
+        size_t k = random_chunks ? 1 + next_random() % 1500 : 4096;
+        if (k > frames - at)
+            k = frames - at;
+        made += resampler_process(rs, in + at * (size_t)channels, k, out + made * 2,
+                                  resampler_out_max(rs, k));
+        at += k;
+    }
+    made += resampler_flush(rs, out + made * 2, resampler_out_max(rs, RS_MAX_TAPS));
+    return made;
+}
+
+/* A sine wave of `cycles` per sample into every channel, by rotating a
+ * vector (two multiplications a sample, no sine per sample: that would
+ * be slow where floating point is emulated). */
+static void tone(int32_t *out, int channels, size_t frames, double cycles, double amplitude)
+{
+    const double pi = 3.14159265358979323846;
+    double c = music_cos(2 * pi * cycles), s = music_sin(2 * pi * cycles);
+    double x = 1, y = 0;
+    for (size_t i = 0; i < frames; i++) {
+        double v = y * amplitude;
+        int32_t q = (int32_t)(v < 0 ? v - 0.5 : v + 0.5);
+        for (int ch = 0; ch < channels; ch++)
+            out[i * (size_t)channels + (size_t)ch] = q;
+        double nx = x * c - y * s;
+        y = x * s + y * c;
+        x = nx;
+        if ((i & 1023) == 1023) {
+            /* Keep its length 1 (rounding errors add up otherwise). */
+            double len = x * x + y * y;
+            double k = 1.5 - 0.5 * len;         /* ~ 1 / sqrt(len) near 1 */
+            x *= k;
+            y *= k;
+        }
+    }
+}
+
+static bool test_resampler(void)
+{
+    static const uint32_t rates[] = { 44100, 22050, 32000, 8000, 96000, 44056, 11025 };
+    size_t max_in = 96000 + 30000;
+    int32_t *in = malloc(max_in * 2 * sizeof *in);
+    int16_t *out = malloc(60000 * 2 * sizeof *out), *out2 = malloc(60000 * 2 * sizeof *out2);
+    CHECK(in != NULL && out != NULL && out2 != NULL);
+    struct resampler rs = { 0 };
+    for (size_t ri = 0; ri < sizeof rates / sizeof rates[0]; ri++) {
+        uint32_t rate = rates[ri];
+        size_t frames = rate / 2;           /* half a second */
+        double freq = rate < 30000 ? rate * 0.3 : 9000.0;
+        tone(in, 2, frames, freq / rate, 0.5 * SAMPLE_ONE);
+        CHECK(resampler_init(&rs, rate, 2) == 0);
+        size_t made = resample_all(&rs, in, frames, 2, out, true);
+        /* The length: exactly in * 48000 / rate, give or take one. */
+        size_t want = (size_t)((uint64_t)frames * 48000 / rate);
+        CHECK(made + 1 >= want && made <= want + 1);
+        /* The tone, against the ideal one at 48 kHz (away from the ends). */
+        double signal = 0, error = 0;
+        int32_t *ideal = in + frames * 2;       /* (room after the input) */
+        tone(ideal, 1, want, freq / 48000.0, 0.5 * 32768.0);
+        bool sides = true;
+        for (size_t i = 1000; i + 1000 < want; i++) {
+            double e = out[2 * i] - (double)ideal[i];
+            signal += (double)ideal[i] * ideal[i];
+            error += e * e;
+            sides &= out[2 * i] == out[2 * i + 1];
+        }
+        CHECK(sides);
+        double snr = error > 0 ? db(signal / error) : 300;
+        if (snr < 85)
+            printf("music selftest: resampler %u Hz: %d dB\n", rate, (int)snr);
+        CHECK(snr >= 85);
+        /* Chunk sizes change nothing. */
+        resampler_reset(&rs);
+        size_t made2 = resample_all(&rs, in, frames, 2, out2, false);
+        CHECK(made2 == made && memcmp(out, out2, made * 4) == 0);
+    }
+    /* Going down: what is above the new Nyquist (24 kHz) must vanish. */
+    CHECK(resampler_init(&rs, 96000, 1) == 0);
+    tone(in, 1, 48000, 30000.0 / 96000, 0.5 * SAMPLE_ONE);
+    size_t made = resample_all(&rs, in, 48000, 1, out, true);
+    double power = 0;
+    for (size_t i = 1000; i + 1000 < made; i++)
+        power += (double)out[2 * i] * out[2 * i];
+    CHECK(power / (double)(made - 2000) < 0.5 * 0.5 * 32768.0 * 32768.0 / 2 * 1e-8);   /* < -80 dB */
+    /* DC passes unchanged (each phase adds up to one). */
+    CHECK(resampler_init(&rs, 44100, 1) == 0);
+    for (size_t i = 0; i < 20000; i++)
+        in[i] = 1000 * 256;
+    made = resample_all(&rs, in, 20000, 1, out, true);
+    for (size_t i = 200; i + 200 < made; i++)
+        CHECK(out[2 * i] == 1000 && out[2 * i + 1] == 1000);
+    /* 48 kHz: bypassed, bit exact; 16-bit values clip at the ends. */
+    CHECK(resampler_init(&rs, 48000, 2) == 0 && rs.bypass);
+    int32_t loud[4] = { 40000 * 256, -40000 * 256, 123 * 256, -7 * 256 };
+    CHECK(resampler_process(&rs, loud, 2, out, 2) == 2);
+    CHECK(out[0] == 32767 && out[1] == -32768 && out[2] == 123 && out[3] == -7);
+    /* Channels: mono to both sides; 5.1 folded with the LFE left out. */
+    CHECK(resampler_init(&rs, 48000, 1) == 0);
+    int32_t mono[1] = { 500 * 256 };
+    CHECK(resampler_process(&rs, mono, 1, out, 1) == 1 && out[0] == 500 && out[1] == 500);
+    CHECK(resampler_init(&rs, 48000, 6) == 0);
+    int32_t six[6] = { 1000 * 256, 0, 0, 30000 * 256, 0, 0 };   /* FL and a loud LFE */
+    CHECK(resampler_process(&rs, six, 1, out, 1) == 1);
+    CHECK(out[1] == 0 && out[0] > 300 && out[0] < 500);           /* FL / (1 + .707 + .707) */
+    int32_t centre[6] = { 0, 0, 1000 * 256, 0, 0, 0 };
+    CHECK(resampler_process(&rs, centre, 1, out, 1) == 1 && out[0] == out[1] && out[0] > 250);
+    CHECK(resampler_init(&rs, 100, 2) < 0 && resampler_init(&rs, 44100, 9) < 0);
+    resampler_free(&rs);
+    free(in);
+    free(out);
+    free(out2);
+    return true;
+}
+
+/* -------------------------------------------------------------- queue -- */
+
+static bool queue_is(const struct play_queue *q, const uint32_t *ids, size_t n)
+{
+    if (q->count != n)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if (q->items[i] != ids[i])
+            return false;
+    return true;
+}
+
+static bool test_queue(void)
+{
+    struct play_queue q;
+    queue_init(&q, 42);
+    uint32_t id;
+    CHECK(!queue_current_id(&q, &id) && queue_after(&q, -1, false) == -1);
+    static const uint32_t ids[] = { 10, 20, 30, 40, 50 };
+    CHECK(queue_set(&q, ids, 5, 2) == 0);
+    CHECK(queue_current_id(&q, &id) && id == 30);
+    CHECK(queue_play_next(&q, 99) == 0);
+    static const uint32_t a[] = { 10, 20, 30, 99, 40, 50 };
+    CHECK(queue_is(&q, a, 6) && q.current == 2);
+    CHECK(queue_append(&q, 77) == 0);
+    CHECK(q.count == 7 && q.items[6] == 77);
+    CHECK(queue_remove(&q, 0) && q.current == 1);          /* before current */
+    CHECK(queue_move(&q, 5, 0));                            /* 77 to the front */
+    static const uint32_t b[] = { 77, 20, 30, 99, 40, 50 };
+    CHECK(queue_is(&q, b, 6) && q.current == 2 && q.items[q.current] == 30);
+    CHECK(queue_move(&q, 2, 4) && q.current == 4);          /* the current one moves */
+    CHECK(queue_move(&q, 4, 2) && q.current == 2);
+    CHECK(!queue_move(&q, 9, 0) && !queue_remove(&q, 6));
+    /* Next and previous, with every repeat mode. */
+    CHECK(queue_after(&q, 2, false) == 3 && queue_before(&q, 2) == 1);
+    CHECK(queue_after(&q, 5, false) == -1 && queue_before(&q, 0) == -1);
+    q.repeat = REPEAT_ALL;
+    CHECK(queue_after(&q, 5, false) == 0 && queue_before(&q, 0) == 5);
+    q.repeat = REPEAT_ONE;
+    CHECK(queue_after(&q, 3, false) == 3 && queue_after(&q, 3, true) == 4);
+    q.repeat = REPEAT_OFF;
+    /* Shuffle: the current one stays first of what's left, nothing is
+     * lost, and off again gives the old order back. */
+    uint32_t before[6];
+    memcpy(before, q.items, sizeof before);
+    long cur = q.current;
+    queue_set_shuffle(&q, true);
+    CHECK(q.current == cur && q.items[q.current] == 30 && q.count == 6);
+    for (int i = 0; i <= cur; i++)
+        CHECK(q.items[i] == before[i]);         /* what was heard stays */
+    uint32_t seen = 0;
+    for (size_t i = 0; i < 6; i++)
+        for (size_t j = 0; j < 6; j++)
+            if (q.items[i] == before[j])
+                seen |= 1u << j;
+    CHECK(seen == 0x3F);
+    queue_append(&q, 123);                      /* changes while shuffled */
+    queue_set_shuffle(&q, false);
+    static const uint32_t c[] = { 77, 20, 30, 99, 40, 50, 123 };
+    CHECK(queue_is(&q, c, 7) && q.items[q.current] == 30);
+    /* A shuffled queue_set starts with the chosen song. */
+    q.shuffle = false;
+    queue_set_shuffle(&q, true);
+    static const uint32_t many[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    CHECK(queue_set(&q, many, 12, 7) == 0);
+    CHECK(q.current == 0 && q.items[0] == 8);
+    bool moved = false;
+    for (size_t i = 1; i < 12; i++)
+        moved |= q.items[i] != many[i - 1 + (i > 7 ? 1 : 0)];
+    CHECK(moved);                               /* (a 1 in 11! chance) */
+    queue_set_shuffle(&q, false);
+    CHECK(queue_is(&q, many, 12) && q.current == 7);
+    /* Forgetting a song removes every copy. */
+    queue_append(&q, 3);
+    queue_forget(&q, 3);
+    for (size_t i = 0; i < q.count; i++)
+        CHECK(q.items[i] != 3);
+    CHECK(q.count == 11);
+    /* Removing the current song makes the next one current. */
+    long at = q.current;
+    uint32_t next = q.items[at + 1];
+    CHECK(queue_remove(&q, (size_t)at) && q.items[q.current] == next);
+    uint32_t version = q.version;
+    queue_clear(&q);
+    CHECK(q.count == 0 && q.current == -1 && q.version != version);
+    /* The random numbers spread evenly enough. */
+    uint64_t state = 7;
+    unsigned bins[8] = { 0 };
+    for (int i = 0; i < 8000; i++)
+        bins[rng_next(&state) % 8]++;
+    for (int i = 0; i < 8; i++)
+        CHECK(bins[i] > 850 && bins[i] < 1150);
+    queue_free(&q);
+    return true;
+}
+
+/* ------------------------------------------------------------ library -- */
+
+static void remove_tree(const char *path, int depth)
+{
+    int h = file_open(path, FILE_READ | FILE_DIRECTORY);
+    if (h >= 0) {
+        struct file_entry e;
+        char names[64][64];
+        int n = 0;
+        while (n < 64 && dir_read(h, &e) > 0) {
+            if (strcmp(e.name, ".") == 0 || strcmp(e.name, "..") == 0)
+                continue;
+            strlcpy(names[n++], e.name, sizeof names[0]);
+        }
+        handle_close(h);
+        for (int i = 0; i < n; i++) {
+            char child[MUSIC_PATH_MAX + 80];
+            if (strlen(path) + strlen(names[i]) + 2 > MUSIC_PATH_MAX)
+                continue;
+            memcpy(child, path, strlen(path));
+            child[strlen(path)] = '/';
+            strlcpy(child + strlen(path) + 1, names[i], 64);
+            struct file_info info = { 0 };
+            if (file_stat(child, &info) == 0 && info.type == FILE_TYPE_DIR && depth < 8)
+                remove_tree(child, depth + 1);
+            else
+                file_delete(child);
+        }
+    }
+    dir_delete(path);
+}
+
+/* A WAV with a RIFF INFO title and album, into `path`. */
+static int write_tagged_wav(const char *path, const char *title, const char *album, uint32_t frames,
+                            uint32_t salt)
+{
+    uint8_t info[128];
+    size_t tl = strlen(title) + 1, al = strlen(album) + 1;
+    size_t tp = tl + (tl & 1), ap = al + (al & 1);
+    size_t list = 4 + 8 + tp + 8 + ap;
+    uint8_t *p = info;
+    memcpy(p, "LIST", 4);
+    p[4] = (uint8_t)list;
+    p[5] = p[6] = p[7] = 0;
+    memcpy(p + 8, "INFOINAM", 8);
+    p[16] = (uint8_t)tl;
+    p[17] = p[18] = p[19] = 0;
+    memset(p + 20, 0, tp);
+    memcpy(p + 20, title, tl);
+    p += 20 + tp;
+    memcpy(p, "IPRD", 4);
+    p[4] = (uint8_t)al;
+    p[5] = p[6] = p[7] = 0;
+    memset(p + 8, 0, ap);
+    memcpy(p + 8, album, al);
+    p += 8 + ap;
+    struct wav_spec w = { 44100, 2, 16, 1, 0, frames };
+    size_t size;
+    uint8_t *wav = make_wav(&w, gen_noise, salt, info, (size_t)(p - info), &size);
+    if (wav == NULL)
+        return -ENOMEM;
+    int err = write_file(path, wav, size);
+    free(wav);
+    return err;
+}
+
+static long find_title(const struct library *lib, const char *title)
+{
+    for (size_t i = 0; i < lib->count; i++)
+        if (lib->songs[i].title && strcmp(lib->songs[i].title, title) == 0)
+            return (long)i;
+    return -1;
+}
+
+static int scan_all(struct library *lib, unsigned *steps)
+{
+    library_scan_start(lib);
+    unsigned n = 0;
+    while (library_scan_step(lib, 0) && n < 100000)
+        n++;
+    *steps = n;
+    return lib->scanning ? -ETIMEDOUT : 0;
+}
+
+static bool test_library(void)
+{
+    remove_tree(TEST_DIR, 0);
+    CHECK(dir_create(TEST_DIR) == 0);
+    CHECK(dir_create(TEST_DIR "/lib") == 0);
+    CHECK(dir_create(TEST_DIR "/lib/Album A") == 0);
+    CHECK(dir_create(TEST_DIR "/lib/Album A/deeper") == 0);
+    CHECK(dir_create(TEST_DIR "/lib/.hidden") == 0);
+    CHECK(write_tagged_wav(TEST_DIR "/lib/Album A/one.wav", "One", "Alpha", 4410, 1) == 0);
+    CHECK(write_tagged_wav(TEST_DIR "/lib/Album A/two.wav", "Two", "Alpha", 8820, 2) == 0);
+    CHECK(write_tagged_wav(TEST_DIR "/lib/Album A/deeper/three.WAV", "Three", "Beta", 2205, 3) == 0);
+    CHECK(write_tagged_wav(TEST_DIR "/lib/.hidden/secret.wav", "Secret", "X", 100, 4) == 0);
+    const struct test_file *f = test_file("m1cbr.mp3");
+    CHECK(write_file(TEST_DIR "/lib/song.mp3", f->data, (size_t)(f->end - f->data)) == 0);
+    CHECK(write_file(TEST_DIR "/lib/notes.txt", "hello", 5) == 0);
+    CHECK(write_file(TEST_DIR "/lib/tune.m4a", "\0\0\0\x18" "ftypM4A \0\0\0\0", 16) == 0);
+
+    struct library lib;
+    library_init(&lib);
+    CHECK(library_add_folder(&lib, TEST_DIR "/lib/") == 0);
+    CHECK(library_add_folder(&lib, TEST_DIR "/lib") == -EEXIST);
+    CHECK(library_add_folder(&lib, "relative") == -EINVAL);
+    unsigned steps;
+    CHECK(scan_all(&lib, &steps) == 0);
+    CHECK(lib.count == 5);                      /* 3 WAV, the MP3, the M4A */
+    CHECK(steps >= 8);                          /* a little at a time */
+    long one = find_title(&lib, "One");
+    CHECK(one >= 0 && strcmp(lib.songs[one].album, "Alpha") == 0);
+    CHECK(lib.songs[one].duration_ms == 100 && lib.songs[one].format == FMT_WAV);
+    CHECK(find_title(&lib, "Three") >= 0 && find_title(&lib, "Secret") < 0);
+    long m4a = library_find_path(&lib, TEST_DIR "/lib/tune.m4a");
+    CHECK(m4a >= 0 && lib.songs[m4a].error == DEC_ERR_UNSUPPORTED && lib.songs[m4a].format == FMT_M4A);
+    CHECK(library_find_id(&lib, lib.songs[one].id) == one && library_find_id(&lib, 9999) < 0);
+    CHECK(library_in_folders(&lib, TEST_DIR "/lib/x.mp3") && !library_in_folders(&lib, TEST_DIR "/libx"));
+
+    /* Groups: two albums with songs (the M4A plays not: not counted). */
+    struct group *g;
+    size_t ng = library_groups(&lib, GROUP_ALBUM, &g);
+    CHECK(ng == 3);                             /* Alpha, Beta, and the MP3's (none) */
+    CHECK(strcmp(g[0].name, "Alpha") == 0 && g[0].songs == 2 && g[0].duration_ms == 300);
+    CHECK(song_in_group(&lib.songs[one], GROUP_ALBUM, &g[0]));
+    CHECK(!song_in_group(&lib.songs[find_title(&lib, "Three")], GROUP_ALBUM, &g[0]));
+    library_groups_free(g, ng);
+    ng = library_groups(&lib, GROUP_FOLDER, &g);
+    CHECK(ng == 3);
+    library_groups_free(g, ng);
+
+    /* Sorting (stable) and searching. */
+    uint32_t idx[8];
+    size_t n = 0;
+    for (size_t i = 0; i < lib.count; i++)
+        idx[n++] = (uint32_t)i;
+    library_sort(&lib, idx, n, SORT_TITLE, false);
+    for (size_t i = 1; i < n; i++)
+        CHECK(text_compare(song_title(&lib.songs[idx[i - 1]]), song_title(&lib.songs[idx[i]])) <= 0);
+    library_sort(&lib, idx, n, SORT_TIME, true);
+    for (size_t i = 1; i < n; i++)
+        CHECK(lib.songs[idx[i - 1]].duration_ms >= lib.songs[idx[i]].duration_ms);
+    CHECK(song_matches(&lib.songs[one], "alph") && song_matches(&lib.songs[one], "ONE"));
+    CHECK(!song_matches(&lib.songs[one], "zzz") && song_matches(&lib.songs[one], ""));
+    CHECK(text_compare("abc", "ABD") < 0 && text_compare("", "a") > 0 && text_compare("B", "b") == 0);
+
+    /* The cache: saved, loaded into a new library, the same songs. */
+    CHECK(library_save(&lib, TEST_DIR "/cache.txt") == 0);
+    struct library lib2;
+    library_init(&lib2);
+    CHECK(library_load(&lib2, TEST_DIR "/cache.txt") == 0);
+    if (lib2.count != lib.count)
+        printf("music selftest: the cache has %zu songs, not %zu\n", lib2.count, lib.count);
+    CHECK(lib2.count == lib.count && lib2.folder_count == 1);
+    long one2 = find_title(&lib2, "One");
+    CHECK(one2 >= 0 && strcmp(lib2.songs[one2].path, lib.songs[one].path) == 0);
+    CHECK(lib2.songs[one2].modified == lib.songs[one].modified);
+    CHECK(lib2.songs[one2].file_size == lib.songs[one].file_size);
+    /* A rescan with nothing changed opens no file. */
+    CHECK(scan_all(&lib2, &steps) == 0);
+    CHECK(lib2.scan_probed == 0 && lib2.count == 5);
+    /* A changed file is read again, a deleted one goes, a new one comes. */
+    CHECK(write_tagged_wav(TEST_DIR "/lib/Album A/two.wav", "Two (remix)", "Alpha", 9000, 5) == 0);
+    CHECK(file_delete(TEST_DIR "/lib/Album A/deeper/three.WAV") == 0);
+    CHECK(write_tagged_wav(TEST_DIR "/lib/four.wav", "Four", "Gamma", 1000, 6) == 0);
+    CHECK(scan_all(&lib2, &steps) == 0);
+    CHECK(lib2.count == 5 && find_title(&lib2, "Three") < 0 && find_title(&lib2, "Four") >= 0);
+    CHECK(find_title(&lib2, "Two (remix)") >= 0 && lib2.scan_removed == 1);
+    /* A damaged cache is refused (and changes nothing). */
+    CHECK(write_file(TEST_DIR "/bad.txt", "not a cache\nsong\tx\n", 19) == 0);
+    struct library lib3;
+    library_init(&lib3);
+    CHECK(library_load(&lib3, TEST_DIR "/bad.txt") == -EINVAL && lib3.count == 0);
+    CHECK(library_load(&lib3, TEST_DIR "/none.txt") < 0);
+    /* An interrupted save (only .new and .old there) is finished. */
+    CHECK(library_save(&lib2, TEST_DIR "/c2.txt") == 0);
+    CHECK(file_rename(TEST_DIR "/c2.txt", TEST_DIR "/c2.txt.new") == 0);
+    CHECK(write_file(TEST_DIR "/c2.txt.old", "old", 3) == 0);
+    CHECK(library_load(&lib3, TEST_DIR "/c2.txt") == 0 && lib3.count == lib2.count);
+    struct file_info info;
+    CHECK(file_stat(TEST_DIR "/c2.txt.old", &info) < 0 && file_stat(TEST_DIR "/c2.txt.new", &info) < 0);
+    /* A file opened directly is not saved; adding its folder adopts it. */
+    long t = library_add_file(&lib3, TEST_DIR "/lib/song.mp3", true);
+    CHECK(t >= 0 && !lib3.songs[t].transient);  /* already in a folder: kept */
+    CHECK(library_remove_folder(&lib3, 0) && lib3.count == 0 && lib3.folder_count == 0);
+    t = library_add_file(&lib3, TEST_DIR "/lib/song.mp3", true);
+    CHECK(t >= 0 && lib3.songs[t].transient);
+    CHECK(library_add_file(&lib3, TEST_DIR "/lib/missing.mp3", true) == -ENOENT);
+    /* A library folder that can't be read keeps its songs. */
+    CHECK(library_add_folder(&lib2, TEST_DIR "/gone") == 0);
+    size_t had = lib2.count;
+    CHECK(scan_all(&lib2, &steps) == 0 && lib2.count == had);
+    library_free(&lib);
+    library_free(&lib2);
+    library_free(&lib3);
+    char word[16];
+    format_duration(187000, word, sizeof word);
+    CHECK(strcmp(word, "3:07") == 0);
+    format_duration(3723000, word, sizeof word);
+    CHECK(strcmp(word, "1:02:03") == 0);
+    return true;
+}
+
+/* ------------------------------------------------------------- engine -- */
+
+/* A pretend sound card: a FIFO the engine fills, which "plays" when the
+ * test says so, into a capture buffer. Fades like the real driver. */
+#define FAKE_CAPACITY   33600           /* 0.7 s, like the HDA driver */
+#define FAKE_MARGIN     256
+
+struct fake_card {
+    int16_t  fifo[FAKE_CAPACITY * 2];
+    size_t   head, count;
+    int16_t *capture;
+    size_t   captured, capture_max;
+    size_t   starved;                   /* frames played while empty */
+    bool     no_device;
+};
+
+static int fake_info(void *context, uint32_t *queued, uint32_t *capacity)
+{
+    struct fake_card *c = context;
+    if (c->no_device)
+        return -ENODEV;
+    *queued = (uint32_t)c->count * 4;
+    *capacity = FAKE_CAPACITY * 4;
+    return 0;
+}
+
+static long fake_play(void *context, const void *samples, size_t bytes)
+{
+    struct fake_card *c = context;
+    size_t frames = bytes / 4, room = FAKE_CAPACITY - c->count;
+    if (frames > room)
+        frames = room;
+    const int16_t *s = samples;
+    for (size_t i = 0; i < frames; i++) {
+        size_t at = (c->head + c->count + i) % FAKE_CAPACITY;
+        c->fifo[2 * at] = s[2 * i];
+        c->fifo[2 * at + 1] = s[2 * i + 1];
+    }
+    c->count += frames;
+    return (long)frames * 4;
+}
+
+static long fake_fade(void *context, uint32_t ms)
+{
+    struct fake_card *c = context;
+    size_t keep = c->count < FAKE_MARGIN ? c->count : FAKE_MARGIN;
+    size_t rest = c->count - keep, fade = ms * 48;
+    if (fade > rest)
+        fade = rest;
+    for (size_t i = 0; i < fade; i++) {
+        size_t at = (c->head + keep + i) % FAKE_CAPACITY;
+        int32_t g = (int32_t)(((fade - i) << 15) / (fade + 1));
+        c->fifo[2 * at] = (int16_t)((c->fifo[2 * at] * g) >> 15);
+        c->fifo[2 * at + 1] = (int16_t)((c->fifo[2 * at + 1] * g) >> 15);
+    }
+    size_t dropped = rest - fade;
+    c->count = keep + fade;
+    return (long)dropped * 4;
+}
+
+/* Play `frames` (the time passes). */
+static void fake_run(struct fake_card *c, size_t frames)
+{
+    for (size_t i = 0; i < frames; i++) {
+        int16_t l = 0, r = 0;
+        if (c->count > 0) {
+            l = c->fifo[2 * c->head];
+            r = c->fifo[2 * c->head + 1];
+            c->head = (c->head + 1) % FAKE_CAPACITY;
+            c->count--;
+        } else {
+            c->starved++;
+        }
+        if (c->captured < c->capture_max && (c->count > 0 || l || r || c->starved == 0)) {
+            c->capture[2 * c->captured] = l;
+            c->capture[2 * c->captured + 1] = r;
+            c->captured++;
+        }
+    }
+}
+
+/* The queue for the engine: a list of paths, one after the other. */
+struct fake_queue {
+    const char *paths[6];
+    int count, next;
+};
+
+static bool fake_next(void *context, char *path, size_t size, uint32_t *id)
+{
+    struct fake_queue *q = context;
+    if (q->next >= q->count)
+        return false;
+    strlcpy(path, q->paths[q->next], size);
+    *id = 100 + (uint32_t)q->next;
+    q->next++;
+    return true;
+}
+
+static int32_t gen_track(uint32_t n, uint32_t c, uint32_t salt)
+{
+    return gen_noise(n, c, salt) / 4;
+}
+
+static int write_track(const char *path, uint32_t rate, uint32_t frames, uint32_t salt)
+{
+    struct wav_spec w = { rate, 2, 16, 1, 0, frames };
+    size_t size;
+    uint8_t *wav = make_wav(&w, gen_track, salt, NULL, 0, &size);
+    if (wav == NULL)
+        return -ENOMEM;
+    int err = write_file(path, wav, size);
+    free(wav);
+    return err;
+}
+
+/* Run the engine until it ends (or `limit` frames pass): 20 ms steps. */
+static unsigned run_engine(struct player *p, struct fake_card *c, size_t limit, size_t *changed_at,
+                           int max_changes)
+{
+    unsigned all = 0;
+    int changes = 0;
+    for (size_t t = 0; t < limit; t += 960) {
+        unsigned ev = player_pump(p, 50);
+        all |= ev;
+        if ((ev & PLAYER_EV_TRACK_CHANGED) && changed_at != NULL && changes < max_changes)
+            changed_at[changes++] = c->captured;
+        if (ev & PLAYER_EV_ENDED)
+            break;
+        fake_run(c, 960);
+    }
+    return all;
+}
+
+static bool test_engine(void)
+{
+    remove_tree(TEST_DIR, 0);
+    CHECK(dir_create(TEST_DIR) == 0);
+    CHECK(write_track(TEST_DIR "/a.wav", 48000, 48000, 11) == 0);
+    CHECK(write_track(TEST_DIR "/b.wav", 48000, 20000, 12) == 0);
+    CHECK(write_track(TEST_DIR "/c.wav", 48000, 9000, 13) == 0);
+    CHECK(write_track(TEST_DIR "/a44.wav", 44100, 30000, 14) == 0);
+    CHECK(write_track(TEST_DIR "/b44.wav", 44100, 17000, 15) == 0);
+    struct fake_card *card = calloc(1, sizeof *card);
+    CHECK(card != NULL);
+    card->capture_max = 48000 * 8;
+    card->capture = malloc(card->capture_max * 4);
+    CHECK(card->capture != NULL);
+    struct audio_out out = { card, fake_info, fake_play, fake_fade };
+    struct fake_queue fq = { { TEST_DIR "/b.wav" }, 1, 0 };
+    struct player_next next = { &fq, fake_next };
+    struct player *p = malloc(sizeof *p);
+    CHECK(p != NULL && player_init(p, &out, &next) == 0);
+
+    /* 1. Gapless: A then B, every sample, nothing between. */
+    CHECK(player_play(p, TEST_DIR "/a.wav", 7, 0) == 0);
+    CHECK(player_heard_id(p) == 7 && p->state == PLAYER_PLAYING);
+    size_t changed[4] = { 0 };
+    unsigned ev = run_engine(p, card, 48000 * 4, changed, 4);
+    CHECK(ev & PLAYER_EV_ENDED);
+    CHECK(ev & PLAYER_EV_TRACK_CHANGED);
+    CHECK(card->captured == 68000);
+    for (size_t i = FADE_FRAMES; i < 48000; i++)
+        CHECK(card->capture[2 * i] == gen_track((uint32_t)i, 0, 11) &&
+              card->capture[2 * i + 1] == gen_track((uint32_t)i, 1, 11));
+    for (size_t i = 0; i < 20000; i++)
+        CHECK(card->capture[2 * (48000 + i)] == gen_track((uint32_t)i, 0, 12));
+    /* B was announced when the listener got there (one 20 ms step). */
+    CHECK(changed[0] >= 48000 - 960 && changed[0] <= 48000 + 960);
+    CHECK(p->underruns == 0 && p->state == PLAYER_STOPPED && player_heard_id(p) == 0);
+
+    /* 2. Gapless through the resampler: as one stream. */
+    card->captured = 0;
+    card->starved = 0;
+    fq = (struct fake_queue){ { TEST_DIR "/b44.wav" }, 1, 0 };
+    CHECK(player_play(p, TEST_DIR "/a44.wav", 8, 0) == 0);
+    ev = run_engine(p, card, 48000 * 4, NULL, 0);
+    CHECK(ev & PLAYER_EV_ENDED);
+    int32_t *both = malloc(47000 * 2 * sizeof *both);
+    int16_t *want = malloc(52000 * 2 * sizeof *want);
+    CHECK(both != NULL && want != NULL);
+    for (uint32_t i = 0; i < 47000; i++)
+        for (uint32_t c = 0; c < 2; c++)
+            both[2 * i + c] = (i < 30000 ? gen_track(i, c, 14) : gen_track(i - 30000, c, 15)) * 256;
+    struct resampler rs = { 0 };
+    CHECK(resampler_init(&rs, 44100, 2) == 0);
+    size_t made = resample_all(&rs, both, 47000, 2, want, false);
+    resampler_free(&rs);
+    CHECK(card->captured == made);
+    bool same = true;
+    for (size_t i = FADE_FRAMES * 2; i < made * 2; i++) {
+        if (same && card->capture[i] != want[i])
+            printf("music selftest: gapless differs at %zu: %d, not %d\n", i / 2, card->capture[i], want[i]);
+        same &= card->capture[i] == want[i];
+    }
+    CHECK(same);
+    free(both);
+    free(want);
+
+    /* 3. Pause and resume: it goes on exactly where the sound stopped
+     *    (after the faded bit), and the position says so. */
+    card->captured = 0;
+    fq = (struct fake_queue){ { 0 }, 0, 0 };
+    CHECK(player_play(p, TEST_DIR "/a.wav", 9, 0) == 0);
+    run_engine(p, card, 9600, NULL, 0);            /* 0.2 s */
+    player_pump(p, 50);
+    player_pause(p);
+    CHECK(p->state == PLAYER_PAUSED);
+    size_t heard_then = card->captured;
+    fake_run(card, 48000);                          /* plays out the margin and fade */
+    size_t stop = card->captured;
+    CHECK(stop - heard_then == FAKE_MARGIN + FADE_FRAMES);
+    uint64_t pos = player_position_ms(p);
+    player_pump(p, 50);
+    CHECK(player_position_ms(p) == (uint64_t)stop * 1000 / 48000);
+    CHECK(pos <= player_position_ms(p));
+    fake_run(card, 4800);                           /* paused: nothing comes */
+    CHECK(card->captured == stop);
+    player_resume(p);
+    run_engine(p, card, 4800, NULL, 0);
+    for (size_t i = stop + FADE_FRAMES; i < stop + 2000; i++)
+        CHECK(card->capture[2 * i] == gen_track((uint32_t)i, 0, 11));
+
+    /* 4. Seek: the next sound (after the fade) is from the new place. */
+    size_t before_seek = card->captured;
+    CHECK(player_seek(p, 500) == 0);
+    run_engine(p, card, 9600, NULL, 0);
+    size_t from = before_seek + card->count;        /* (what the card held) */
+    (void)from;
+    bool found = false;
+    for (size_t i = before_seek; i < card->captured - 2000 && !found; i++) {
+        if (card->capture[2 * i] == gen_track(24000 + FADE_FRAMES, 0, 11) &&
+            card->capture[2 * i + 2] == gen_track(24001 + FADE_FRAMES, 0, 11) &&
+            card->capture[2 * i + 4] == gen_track(24002 + FADE_FRAMES, 0, 11))
+            found = i - before_seek <= FAKE_MARGIN + 3 * FADE_FRAMES + 960;
+    }
+    CHECK(found);
+    uint64_t at = player_position_ms(p);
+    CHECK(at >= 500 && at <= 500 + 250);
+    CHECK(player_length_ms(p) == 1000);
+
+    /* 5. Requeue: B was decoded ahead; the queue changes to C before the
+     *    listener gets there - C plays, not B. */
+    card->captured = 0;
+    fq = (struct fake_queue){ { TEST_DIR "/b.wav", TEST_DIR "/c.wav" }, 2, 0 };
+    CHECK(player_play(p, TEST_DIR "/a.wav", 10, 0) == 0);
+    size_t lead = card->count;                      /* the old sound, fading */
+    CHECK(lead == FAKE_MARGIN + FADE_FRAMES);
+    run_engine(p, card, 4800, NULL, 0);
+    CHECK(fq.next == 1);                            /* B was asked for already */
+    fq.next = 1;                                    /* "the queue changed": C is next */
+    CHECK(player_requeue(p));
+    ev = run_engine(p, card, 48000 * 4, NULL, 0);
+    CHECK(ev & PLAYER_EV_ENDED);
+    CHECK(card->captured == lead + 48000 + 9000);
+    for (size_t i = 0; i < 9000; i++)
+        CHECK(card->capture[2 * (lead + 48000 + i)] == gen_track((uint32_t)i, 0, 13));
+
+    /* 6. A file that can't be played is skipped with an error. */
+    card->captured = 0;
+    fq = (struct fake_queue){ { TEST_DIR "/missing.wav", TEST_DIR "/c.wav" }, 2, 0 };
+    CHECK(player_play(p, TEST_DIR "/b.wav", 11, 0) == 0);
+    ev = run_engine(p, card, 48000 * 4, NULL, 0);
+    CHECK((ev & PLAYER_EV_ERROR) && (ev & PLAYER_EV_ENDED));
+    CHECK(p->last_error == -ENOENT && card->captured == 20000 + 9000);
+    CHECK(player_play(p, TEST_DIR "/missing.wav", 1, 0) == -ENOENT);
+    CHECK(player_play(p, TEST_DIR "/a.wav", 1, 5000) == 0);    /* past the end: start */
+    CHECK(player_position_ms(p) == 0);
+    player_stop(p);
+    CHECK(player_heard_id(p) == 0 && player_pump(p, 10) == 0);
+    card->no_device = true;
+    CHECK(player_play(p, TEST_DIR "/a.wav", 1, 0) == -ENODEV);
+    player_free(p);
+    free(p);
+    free(card->capture);
+    free(card);
+    remove_tree(TEST_DIR, 0);
+    return true;
+}
+
+/* --------------------------------------------------------------- fuzz -- */
+
+/* Damage a copy of a file in one of several ways. */
+static size_t damage(uint8_t *m, const uint8_t *orig, size_t n)
+{
+    memcpy(m, orig, n);
+    size_t len = n;
+    switch (next_random() % 6) {
+    case 0:                                 /* a few flipped bits */
+        for (int i = 1 + (int)(next_random() % 16); i > 0; i--)
+            m[next_random() % len] ^= (uint8_t)(1u << (next_random() % 8));
+        break;
+    case 1:                                 /* cut off */
+        len = next_random() % (n + 1);
+        break;
+    case 2:                                 /* random bytes here and there */
+        for (int i = 1 + (int)(next_random() % 100); i > 0; i--)
+            m[next_random() % len] = (uint8_t)next_random();
+        break;
+    case 3: {                               /* a stretch of garbage */
+        size_t at = next_random() % len, k = next_random() % 2048;
+        if (at + k > len)
+            k = len - at;
+        for (size_t i = 0; i < k; i++)
+            m[at + i] = (uint8_t)next_random();
+        break;
+    }
+    case 4:                                 /* the headers hit */
+        for (int i = 1 + (int)(next_random() % 6); i > 0; i--)
+            m[next_random() % (len < 256 ? len : 256)] ^= (uint8_t)(1u << (next_random() % 8));
+        break;
+    default: {                              /* a stretch of 0xFF (false syncs) */
+        size_t at = next_random() % len, k = next_random() % 64;
+        if (at + k > len)
+            k = len - at;
+        memset(m + at, 0xFF, k);
+        break;
+    }
+    }
+    return len;
+}
+
+static bool fuzz_one(const char *name, const uint8_t *orig, size_t n, unsigned rounds)
+{
+    uint8_t *m = malloc(n + 16);
+    int32_t *buf = malloc(4096 * DEC_MAX_CHANNELS * sizeof *buf);
+    CHECK(m != NULL && buf != NULL);
+    for (unsigned it = 0; it < rounds; it++) {
+        size_t len = damage(m, orig, n);
+        struct track t;
+        if (track_open_memory(&t, m, len, name) == 0) {
+            CHECK(t.info.channels >= 1 && t.info.channels <= DEC_MAX_CHANNELS);
+            CHECK(t.info.rate >= 1000);
+            uint64_t frames = 0;
+            int seeks = 0;
+            for (;;) {
+                long got = track_read(&t, buf, 1 + next_random() % 4096);
+                CHECK(got <= 4096);
+                if (got <= 0)
+                    break;
+                frames += (uint64_t)got;
+                CHECK(frames < 20u * 1000 * 1000);      /* never endless */
+                if (seeks < 2 && next_random() % 64 == 0) {
+                    track_seek(&t, next_random() % (t.info.frames + 100));
+                    seeks++;
+                }
+            }
+            track_close(&t);
+        }
+        struct mreader r;
+        struct track_meta meta;
+        mr_open_memory(&r, m, len);
+        probe_reader(&r, name, &meta);
+        CHECK(strlen(meta.tags.title) < TAG_TEXT_MAX);
+    }
+    free(m);
+    free(buf);
+    return true;
+}
+
+static bool test_fuzz(void)
+{
+    unsigned rounds = fast ? 40 : 250;
+    for (size_t i = 0; i < music_test_file_count; i++) {
+        const struct test_file *f = &music_test_files[i];
+        if (!fuzz_one(f->name, f->data, (size_t)(f->end - f->data), rounds))
+            return false;
+    }
+    /* WAV, and a tag-heavy MP3 (an ID3v2.3 tag with pictures in front). */
+    struct wav_spec w = { 44100, 2, 24, 0xFFFE, 0, 3000 };
+    size_t size;
+    uint8_t *wav = make_wav(&w, gen_noise, 9, NULL, 0, &size);
+    CHECK(wav != NULL);
+    bool ok = fuzz_one("f.wav", wav, size, rounds);
+    free(wav);
+    if (!ok)
+        return false;
+    const struct test_file *f = test_file("m2mono.mp3");
+    struct tag_builder *t = calloc(1, sizeof *t);
+    CHECK(t != NULL);
+    tb_header(t, 3, 0);
+    tb_frame(t, 3, "TIT2", "\1\xFF\xFEX\0Y\0", 7, 0);
+    static const uint8_t pic[] = { 0, 'i', 'm', 'a', 'g', 'e', '/', 'b', 'm', 'p', 0, 3, 0, 'B', 'M', 9 };
+    tb_frame(t, 3, "APIC", pic, sizeof pic, 0);
+    tb_frame(t, 3, "TRCK", "\0001/2", 4, 0);
+    tb_finish(t, 32);
+    size_t fsize = (size_t)(f->end - f->data);
+    uint8_t *tagged = malloc(t->n + fsize);
+    CHECK(tagged != NULL);
+    memcpy(tagged, t->b, t->n);
+    memcpy(tagged + t->n, f->data, fsize);
+    ok = fuzz_one("t.mp3", tagged, t->n + fsize, rounds);
+    free(tagged);
+    free(t);
+    return ok;
+}
+
+/* -------------------------------------------------------------- speed -- */
+
+static bool test_speed(void)
+{
+    static const char *const names[] = { "m1cbr.mp3", "f16s.flac" };
+    int32_t *buf = malloc(4096 * 2 * sizeof *buf);
+    int16_t *out = malloc(8192 * 2 * sizeof *out);
+    CHECK(buf != NULL && out != NULL);
+    for (int k = 0; k < 2; k++) {
+        const struct test_file *f = test_file(names[k]);
+        uint64_t frames = 0, start = uptime_ms(), took;
+        uint32_t rate = 44100;
+        do {
+            struct track t;
+            CHECK(track_open_memory(&t, f->data, (size_t)(f->end - f->data), f->name) == 0);
+            long got;
+            while ((got = track_read(&t, buf, 4096)) > 0)
+                frames += (uint64_t)got;
+            track_close(&t);
+            took = uptime_ms() - start;
+        } while (took < 400);
+        uint64_t times = frames * 1000 / rate / (took ? took : 1);
+        printf("music selftest: %s decodes %llu times faster than real time\n", f->name,
+               (unsigned long long)times);
+        /* MP3 must leave the processor mostly free, even emulated. */
+        CHECK(times >= (k == 0 ? 4u : 8u));
+    }
+    /* The resampler, 44.1 -> 48 kHz stereo. */
+    struct resampler rs = { 0 };
+    CHECK(resampler_init(&rs, 44100, 2) == 0);
+    for (int i = 0; i < 4096 * 2; i++)
+        buf[i] = gen_noise((uint32_t)i, 0, 1) * 64;
+    uint64_t frames = 0, start = uptime_ms(), took;
+    do {
+        resampler_process(&rs, buf, 4096, out, 8192);
+        frames += 4096;
+        took = uptime_ms() - start;
+    } while (took < 300);
+    uint64_t times = frames * 1000 / 44100 / (took ? took : 1);
+    printf("music selftest: the resampler runs %llu times faster than real time\n",
+           (unsigned long long)times);
+    CHECK(times >= 8);
+    resampler_free(&rs);
+    free(buf);
+    free(out);
+    return true;
+}
+
+/* --------------------------------------------------------------- main -- */
+
+int music_selftest(int argc, char **argv)
+{
+    fast = argc >= 3 && strcmp(argv[2], "fast") == 0;
+    static const struct { const char *name; bool (*run)(void); } tests[] = {
+        { "formats", test_formats }, { "wav", test_wav }, { "flac", test_flac },
+        { "mp3", test_mp3 }, { "tags", test_tags }, { "resampler", test_resampler },
+        { "queue", test_queue }, { "library", test_library }, { "engine", test_engine },
+        { "fuzz", test_fuzz }, { "speed", test_speed },
+    };
+    int failed = 0;
+    uint64_t start = uptime_ms();
+    for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
+        uint64_t t0 = uptime_ms();
+        unsigned before = checks;
+        bool ok = tests[i].run();
+        printf("music selftest: %-10s %s (%u checks, %llu ms)\n", tests[i].name, ok ? "ok" : "FAILED",
+               checks - before, (unsigned long long)(uptime_ms() - t0));
+        if (!ok)
+            failed++;
+    }
+    remove_tree(TEST_DIR, 0);
+    printf("music selftest: %u checks, %d failed tests, %llu ms\n", checks, failed,
+           (unsigned long long)(uptime_ms() - start));
+    return failed == 0 ? 0 : 1;
+}

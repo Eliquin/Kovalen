@@ -78,6 +78,10 @@ int64_t sys_audio(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5)
         if (a != 0 || b != 0)
             return -EINVAL;
         return audio_stop();
+    case AUDIO_FADE_OUT:
+        if (b != 0 || a > AUDIO_FADE_MAX_MS)
+            return -EINVAL;
+        return audio_fade_out((unsigned)a);
     default:
         return -EINVAL;
     }

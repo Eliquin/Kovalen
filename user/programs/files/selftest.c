@@ -267,6 +267,12 @@ static void test_listing(void)
     CHECK(strcmp(text, "ZIP file") == 0, "type text of archive.zip: %s", text);
     type_text_for(KIND_TEXT, "notes.txt", text, sizeof text);
     CHECK(strcmp(text, "Text document") == 0, "type text of notes.txt: %s", text);
+    /* Songs open in Music. */
+    CHECK(kind_for("/tmp", "song.Mp3", FILE_TYPE_FILE) == KIND_AUDIO, "kind of song.Mp3");
+    CHECK(kind_for("/tmp", "a.flac", FILE_TYPE_FILE) == KIND_AUDIO, "kind of a.flac");
+    CHECK(kind_for("/tmp", "a.m4a", FILE_TYPE_FILE) == KIND_FILE, "kind of a.m4a");
+    type_text_for(KIND_AUDIO, "a.flac", text, sizeof text);
+    CHECK(strcmp(text, "FLAC audio") == 0, "type text of a.flac: %s", text);
     listing_free(&l);
 
     CHECK(listing_load(&l, at("nothing-here")) == -ENOENT, "a missing folder");

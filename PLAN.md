@@ -138,7 +138,7 @@ programs whose job is to crash.
 | 1 (inside the kernel, but logically services) | the shell (`src/shell`), the session manager and login check (`src/session`) - see debt K12 |
 | 2 System services | `desktop`, `login` |
 | 3 System apps | `files`, `settings`, `terminal`, `disks`, `taskmgr`; command-line tools `config`, `ifconfig`, `ping`, `volume`, `notify`, `nslookup`, `fetch`, `nc`, `netstat`, `httpd` |
-| 4 User apps | `paint`, `imgview` (Photos), `calendar`, `notepad`, `calc`, `play`, `beep`, (coming) `music` |
+| 4 User apps | `paint`, `imgview` (Photos), `calendar`, `notepad`, `calc`, `play`, `beep`, `music` |
 | Developer and test tools | `syscalltest`, `fuzz`, `crashme`, `spin`, `memtest`, `filetest`, `fputest`, `gfxtest`, `cliptest`, `inputtest`, `ipctest`, `ipcchild`, `nettest`, `permtest`, `settingstest`, `termtest`, `wmtest`, `sockettest`, `traydemo`, `audiotest`, `gfxdemo`, `hello`, `greet`, `args` |
 
 A new program is placed in this table by the same change that adds it.
@@ -162,7 +162,7 @@ never reused, even if its call is removed.
 | 64 | `SYS_DISK` | in use |
 | 65 | `SYS_INPUT_CONFIG` | in use |
 | 66 | `SYS_STATS` | in use |
-| 67 | reserved: Music player (sound queue / position, if needed) | in progress |
+| 67 | was reserved for Music, not needed (it added `AUDIO_FADE_OUT`, op 5 of `SYS_AUDIO`): released, never used | free |
 | 68 | reserved: Photos (if needed) | in progress |
 | 69 | reserved: Wi-Fi (only if SYS_NET cannot be extended) | in progress |
 | 70 | `SYS_SOCKET` (TCP, UDP; sockets are handles) | in use |
@@ -209,7 +209,7 @@ exit check passes, not when the list feels mostly done.
 **v0.1 - Alpha** ✅ - the desktop, files, apps. (ROADMAP Stages 0-8.)
 
 **v0.1.x - The app wave** (in progress, December 2026) - Settings, Task
-Manager, Terminal, Paint, Calendar, TCP/UDP/DNS ✅; Music, Photos with
+Manager, Terminal, Paint, Calendar, TCP/UDP/DNS, Music ✅; Photos with
 PNG/JPEG/GIF, Wi-Fi in progress. *No new apps start after these until
 v0.2 is done.*
 
