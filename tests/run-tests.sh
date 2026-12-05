@@ -69,9 +69,11 @@ fi
 # added too: a device no driver claims, which the isolation test
 # (iommu_test.c) tells to write where it may not. Its default DMA address
 # mask is 28 bits; ours is all 64. It goes in LAST, so every other device
-# keeps the slot (and so the legacy interrupt line) it has without it: on
-# a shifted layout the polled NVMe controller shares IRQ 10 with the AHCI
-# disks and its unclaimed interrupts get the line masked.
+# keeps the slot it has without it. In this layout the polled NVMe SSD
+# shares IRQ 10 with the chipset's AHCI controller, which uses it: the
+# shared-line case of K66. A polled device must keep its legacy interrupt
+# off (pci_enable), or nobody claims its interrupts and the kernel masks
+# the line under the AHCI disks; the check at the end fails on that.
 # Set TEST_MACHINE to choose the machine yourself (default: pc).
 MACHINE="${TEST_MACHINE:-pc}"
 IOMMU_ARGS=()
@@ -355,6 +357,14 @@ if [ "${STATUS}" = 33 ] && [ "${TEST_IOMMU:-0}" = 1 ]; then
         exit 1
     fi
     echo "==> host check: every driver worked behind the IOMMU; only the test device was stopped"
+fi
+
+# No interrupt line may have been masked for firing unclaimed (K66): that
+# is a polled device with its legacy interrupt left on, and it silences
+# every other device on the line.
+if [ "${STATUS}" = 33 ] && grep -a "keeps firing but no driver claims it" "${LOG}"; then
+    echo "==> AN INTERRUPT LINE WAS MASKED: some device raises interrupts nobody handles" >&2
+    exit 1
 fi
 
 case "${STATUS}" in

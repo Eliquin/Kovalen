@@ -451,8 +451,15 @@ static void controller_free(struct hda_controller *c)
         if (c->sd != NULL)
             stream_stop(c->sd);
         wr32(c, REG_GCTL, rd32(c, REG_GCTL) & ~GCTL_CRST);     /* link off */
+        wait_reg(c, REG_GCTL, 32, GCTL_CRST, 0, RESET_TIMEOUT_MS);
         vmm_unmap_physical((void *)c->regs, c->regs_size);
     }
+    /* Whatever the stop and the reset achieved, the controller may not
+     * master the bus any more: then it can't write to the rings or read
+     * the BDL we are about to free, even if it ignored everything above.
+     * (A write already on its way lands within microseconds.) */
+    pci_stop_dma(c->pci);
+    thread_sleep_ms(1);
     for (unsigned i = 0; i < 15; i++)
         kfree(c->codecs[i]);
     dma_free_coherent((void *)c->corb, PAGE_SIZE);

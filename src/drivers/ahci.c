@@ -157,10 +157,19 @@ struct ahci_controller {
     int                      irq;           /* -1: none (polling only)     */
     bool                     s64a;
     uint32_t                 implemented;
+    /* ports[] is read by the interrupt handler, on any processor. A port
+     * given up during setup is taken out under this lock: once it is
+     * released, no handler can still be using the port's structure, so
+     * it can be freed. */
+    struct spinlock          ports_lock;
     struct ahci_port        *ports[32];
 };
 
 static int disk_counter;
+
+/* Ports whose memory was deliberately kept because they would not stop
+ * (release_port). */
+static volatile uint64_t ports_leaked;
 
 /* ------------------------------------------------------ register access -- */
 
@@ -275,6 +284,7 @@ static bool ahci_irq(void *context)
     if (pending == 0)
         return false;                               /* not us */
     __atomic_fetch_add(&interrupts_handled, 1, __ATOMIC_RELAXED);
+    spin_lock(&h->ports_lock);
     for (int i = 0; i < 32; i++) {
         /* A port we don't use may still be pending; one outside the
          * register area (see setup_controller) is never touched. */
@@ -294,6 +304,7 @@ static bool ahci_irq(void *context)
             *(volatile uint32_t *)(h->abar + 0x100 + i * 0x80 + PORT_IS) = 0xFFFFFFFF;
         }
     }
+    spin_unlock(&h->ports_lock);
     hba_write(h, HBA_IS, pending);
     return true;
 }
@@ -488,11 +499,87 @@ static void identify_string(const uint16_t *words, int first, int count, char *o
     memmove(out, out + start, n - start + 1);
 }
 
-static void free_port(struct ahci_port *p)
+/*
+ * Give back the memory of a port whose engine we started (K67).
+ *
+ * The command list, the received-FIS area and the bounce buffer are the
+ * CONTROLLER's while the port's engines run: freed then, a late FIS or
+ * the data of an unfinished command could land in pages that by now
+ * belong to someone else. So the port is stopped first - and if it
+ * refuses, reset (COMRESET) and stopped again, as port_recover does.
+ *
+ * A port that still won't stop keeps its memory for ever: 132 KiB,
+ * deliberately leaked, with a log line. The alternative - resetting the
+ * whole controller (GHC.HR) until it lets go - would also stop every
+ * other port on it, and one of those may hold the disk we run from.
+ * Leaking is the one choice that is always safe.
+ *
+ * Returns true if the memory was freed. The structure itself is not
+ * DMA memory; the caller frees it.
+ */
+static bool release_port(struct ahci_port *p)
 {
+    bool stopped = port_stop(p);
+    if (!stopped) {
+        port_comreset(p);
+        stopped = port_stop(p);
+    }
+    if (!stopped) {
+        __atomic_fetch_add(&ports_leaked, 1, __ATOMIC_RELAXED);
+        klog_warn("AHCI port %d won't stop; keeping its %lu KiB of DMA memory for good "
+                  "(the controller may still write there)", p->index,
+                  (unsigned long)((PAGE_SIZE + DMA_BYTES) / 1024));
+        return false;
+    }
+    port_write(p, PORT_IE, 0);
     dma_free_coherent(p->memory, PAGE_SIZE);
     dma_free_coherent(p->dma, DMA_BYTES);
+    p->memory = NULL;
+    p->dma = NULL;
+    return true;
+}
+
+/* Take a port that interrupts may already see out of ports[] (see
+ * ports_lock), then release it and free the structure. */
+static void drop_port(struct ahci_controller *h, struct ahci_port *p)
+{
+    uint64_t flags = spin_lock_irqsave(&h->ports_lock);
+    if (h->ports[p->index] == p)
+        h->ports[p->index] = NULL;
+    spin_unlock_irqrestore(&h->ports_lock, flags);
+    release_port(p);
     kfree(p);
+}
+
+uint64_t ahci_ports_leaked(void)
+{
+    return __atomic_load_n(&ports_leaked, __ATOMIC_RELAXED);
+}
+
+bool ahci_release_fake_port(volatile uint8_t *regs, void **memory, void **dma)
+{
+    *memory = *dma = NULL;
+    struct ahci_port *p = kzalloc(sizeof *p);
+    if (p == NULL)
+        return false;
+    p->regs = regs;
+    p->index = 31;
+    phys_addr_t unused;
+    p->memory = dma_alloc_coherent(NULL, PAGE_SIZE, 0, &unused);
+    p->dma = dma_alloc_coherent(NULL, DMA_BYTES, 0, &unused);
+    bool freed = false;
+    if (p->memory != NULL && p->dma != NULL) {
+        freed = release_port(p);
+        if (!freed) {
+            *memory = p->memory;            /* kept: pretend hardware, the */
+            *dma = p->dma;                  /* test gives them back        */
+        }
+    } else {
+        dma_free_coherent(p->memory, PAGE_SIZE);
+        dma_free_coherent(p->dma, DMA_BYTES);
+    }
+    kfree(p);
+    return freed;
 }
 
 /* One detail line per partition found on a new disk, for the boot log. */
@@ -513,20 +600,25 @@ static void setup_port(struct ahci_controller *h, int index)
     p->irq_lock = (struct spinlock)SPINLOCK_INIT("ahci irq");
     wait_queue_init(&p->waiters, "ahci");
 
+    /* Stop whatever the firmware left running - before any memory of ours
+     * is involved: a port that won't stop never gets any. */
+    if (!port_stop(p)) {
+        klog_warn("AHCI port %d won't stop; ignoring it", index);
+        kfree(p);
+        return;
+    }
+
     /* Our memory: command list etc. (1 page) and the bounce buffer. The
-     * *_phys fields are the addresses the CONTROLLER uses (mm/dma.h). */
+     * *_phys fields are the addresses the CONTROLLER uses (mm/dma.h).
+     * Not given to the port yet, so it can simply be freed. */
     unsigned dma_flags = h->s64a ? 0 : DMA_32BIT;
     p->memory = dma_alloc_coherent(h->pci, PAGE_SIZE, dma_flags, &p->memory_phys);
     p->dma = dma_alloc_coherent(h->pci, DMA_BYTES, dma_flags, &p->dma_phys);
     if (p->memory == NULL || p->dma == NULL) {
         klog_warn("AHCI port %d: no suitable memory for DMA", index);
-        free_port(p);
-        return;
-    }
-
-    if (!port_stop(p)) {
-        klog_warn("AHCI port %d won't stop; ignoring it", index);
-        free_port(p);
+        dma_free_coherent(p->memory, PAGE_SIZE);
+        dma_free_coherent(p->dma, DMA_BYTES);
+        kfree(p);
         return;
     }
     port_write(p, PORT_CLB, (uint32_t)p->memory_phys);
@@ -555,12 +647,13 @@ static void setup_port(struct ahci_controller *h, int index)
     if (signature != SIG_ATA) {
         if (signature == SIG_ATAPI)
             klog_detail("Port %d: CD/DVD drive (not used)", index);
-        port_stop(p);
-        free_port(p);
+        drop_port(h, p);
         return;
     }
 
+    uint64_t flags = spin_lock_irqsave(&h->ports_lock);
     h->ports[index] = p;                            /* interrupts may come now */
+    spin_unlock_irqrestore(&h->ports_lock, flags);
     mutex_lock(&p->lock);
     int err = run_command(p, ATA_IDENTIFY, 0, 0, SECTOR_SIZE, false);
     mutex_unlock(&p->lock);
@@ -573,9 +666,7 @@ static void setup_port(struct ahci_controller *h, int index)
         klog_warn("AHCI port %d: %s; ignoring the disk", index,
                 err < 0 ? "IDENTIFY failed" : !lba48 ? "no 48-bit addressing"
                 : big_sectors ? "sector size isn't 512 bytes" : "size 0");
-        h->ports[index] = NULL;
-        port_stop(p);
-        free_port(p);
+        drop_port(h, p);
         return;
     }
     identify_string(id, 27, 20, p->device.model, sizeof p->device.model);
@@ -587,9 +678,7 @@ static void setup_port(struct ahci_controller *h, int index)
     p->device.driver_data = p;
 
     if (block_register(&p->device) < 0) {
-        h->ports[index] = NULL;
-        port_stop(p);
-        free_port(p);
+        drop_port(h, p);
         return;
     }
     klog_detail("Port %d: %s \"%s\", %lu MiB", index, p->device.name, p->device.model,
@@ -634,6 +723,7 @@ static bool setup_controller(const struct pci_device *pci)
     if (h == NULL)
         return false;
     h->pci = pci;
+    h->ports_lock = (struct spinlock)SPINLOCK_INIT("ahci ports");
     h->abar_size = bar->size;
     h->abar = vmm_map_physical(bar->address, bar->size, VMM_WRITE | VMM_UNCACHED);
     if (h->abar == NULL) {
@@ -671,8 +761,10 @@ static bool setup_controller(const struct pci_device *pci)
 
     /* Interrupts: use the legacy IRQ line if the firmware assigned one. */
     h->irq = -1;
-    if (pci->irq_line < 16 && irq_register_shared(pci->irq_line, ahci_irq, h) == 0)
+    if (pci->irq_line < 16 && irq_register_shared(pci->irq_line, ahci_irq, h) == 0) {
         h->irq = pci->irq_line;
+        pci_intx(pci, true);            /* a handler is there now (K66) */
+    }
     if (h->irq >= 0)
         klog_detail("Interrupts on IRQ %d", h->irq);
     else

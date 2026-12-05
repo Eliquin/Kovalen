@@ -215,14 +215,86 @@ const struct pci_device *pci_find_class(uint8_t class_code, uint8_t subclass,
     return NULL;
 }
 
-void pci_enable(const struct pci_device *d, bool bus_master)
+/*
+ * What each device's driver asked for, by index in devices[]: for the
+ * kernel test that checks every polled device really has its legacy
+ * interrupt switched off (pci_test.c). Written only by drivers during
+ * their probe; read by the test.
+ */
+static uint8_t intx_state[PCI_MAX_DEVICES];     /* enum pci_intx_state */
+
+/* d's index in devices[], or PCI_MAX_DEVICES if it is not one of ours
+ * (compared as numbers: a pointer from elsewhere is no error, just not
+ * tracked). */
+static size_t index_of(const struct pci_device *d)
+{
+    uintptr_t at = (uintptr_t)d, base = (uintptr_t)devices;
+    if (at < base || at >= base + device_count * sizeof devices[0] ||
+        (at - base) % sizeof devices[0] != 0)
+        return PCI_MAX_DEVICES;
+    return (at - base) / sizeof devices[0];
+}
+
+static void set_command_bits(const struct pci_device *d, uint16_t set, uint16_t clear)
 {
     uint16_t command = pci_read16(d, PCI_COMMAND);
-    command |= COMMAND_MEMORY | COMMAND_IO;
-    command &= ~COMMAND_INTX_DISABLE;
-    if (bus_master)
-        command |= COMMAND_BUS_MASTER;
+    command = (uint16_t)((command | set) & ~clear);
     pci_write16(d, PCI_COMMAND, command);
+}
+
+/*
+ * The legacy interrupt starts OFF (K66). A device that is only polled
+ * still raises its INTx line whenever it has something to say - an NVMe
+ * controller does for every admin completion - and on a line it shares
+ * with another device nobody claims those interrupts: the kernel masks
+ * the whole line after a while (idt.c) and the OTHER device, which does
+ * use interrupts, goes deaf. So the line is only ever let through by
+ * pci_intx(), which a driver calls once its handler is registered.
+ */
+void pci_enable(const struct pci_device *d, bool bus_master)
+{
+    uint16_t set = COMMAND_MEMORY | COMMAND_IO | COMMAND_INTX_DISABLE;
+    if (bus_master)
+        set |= COMMAND_BUS_MASTER;
+    set_command_bits(d, set, 0);
+    size_t i = index_of(d);
+    if (i < device_count && intx_state[i] == PCI_INTX_NOT_ENABLED)
+        intx_state[i] = PCI_INTX_OFF;
+}
+
+void pci_intx(const struct pci_device *d, bool enabled)
+{
+    if (enabled)
+        set_command_bits(d, 0, COMMAND_INTX_DISABLE);
+    else
+        set_command_bits(d, COMMAND_INTX_DISABLE, 0);
+    size_t i = index_of(d);
+    if (i < device_count)
+        intx_state[i] = enabled ? PCI_INTX_ON : PCI_INTX_OFF;
+}
+
+void pci_stop_dma(const struct pci_device *d)
+{
+    set_command_bits(d, COMMAND_INTX_DISABLE, COMMAND_BUS_MASTER);
+    size_t i = index_of(d);
+    if (i < device_count)
+        intx_state[i] = PCI_INTX_OFF;
+}
+
+enum pci_intx_state pci_intx_state(const struct pci_device *d)
+{
+    size_t i = index_of(d);
+    return i < device_count ? (enum pci_intx_state)intx_state[i] : PCI_INTX_NOT_ENABLED;
+}
+
+bool pci_intx_disabled(const struct pci_device *d)
+{
+    return (pci_read16(d, PCI_COMMAND) & COMMAND_INTX_DISABLE) != 0;
+}
+
+bool pci_bus_master(const struct pci_device *d)
+{
+    return (pci_read16(d, PCI_COMMAND) & COMMAND_BUS_MASTER) != 0;
 }
 
 const char *pci_class_name(const struct pci_device *d)

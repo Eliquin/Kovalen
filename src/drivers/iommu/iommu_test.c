@@ -604,7 +604,7 @@ KTEST(iommu_stops_a_device_writing_outside_its_memory)
     KCHECK(fault_is(edu, before, victim));
 
     dma_free_coherent(buffer, PAGE_SIZE);
-    pci_write16(edu, 0x04, command);
+    pci_write16(edu, 0x04, command | 0x0400);     /* as it was, INTx kept off (K66) */
     vmm_unmap_physical((void *)regs, PAGE_SIZE);
     pmm_free_page(victim);
 }

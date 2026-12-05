@@ -65,9 +65,33 @@ void     pci_write16(const struct pci_device *d, uint8_t offset, uint16_t value)
 /*
  * Switch the device on: let it respond to memory (and I/O) accesses, and
  * optionally act as BUS MASTER - start memory transfers on its own (DMA).
- * Also allows its legacy interrupt.
+ * Its legacy interrupt (INTx) is switched OFF: most of our drivers poll,
+ * and a polled device's interrupts on a shared line would get the line
+ * masked for the device that shares it (K66). A driver that registers a
+ * handler calls pci_intx(d, true) afterwards.
  */
 void pci_enable(const struct pci_device *d, bool bus_master);
+
+/* Let the device's legacy interrupt through (true) or keep it off. Call
+ * with true only once the interrupt handler is registered. */
+void pci_intx(const struct pci_device *d, bool enabled);
+
+/* No more DMA: clear bus master (and keep INTx off). The strongest stop
+ * there is - a device that may not master the bus can't touch memory -
+ * for a driver giving up a whole device before freeing its buffers. */
+void pci_stop_dma(const struct pci_device *d);
+
+/* What the device's driver asked for (for the kernel tests). */
+enum pci_intx_state {
+    PCI_INTX_NOT_ENABLED,           /* no driver called pci_enable           */
+    PCI_INTX_OFF,                   /* enabled, polled: INTx must be off     */
+    PCI_INTX_ON,                    /* the driver has an interrupt handler   */
+};
+enum pci_intx_state pci_intx_state(const struct pci_device *d);
+
+/* What the command register says right now. */
+bool pci_intx_disabled(const struct pci_device *d);
+bool pci_bus_master(const struct pci_device *d);
 
 /* "Mass storage controller", "SATA (AHCI)" ... for listings. */
 const char *pci_class_name(const struct pci_device *d);

@@ -548,6 +548,7 @@ int rtl8168_probe(const struct pci_device *pci)
     if (pci->irq_line < 16 && irq_register_shared(pci->irq_line, rtl_irq, r) == 0) {
         r->irq = pci->irq_line;
         dev->has_irq = true;
+        pci_intx(pci, true);            /* a handler is there now (K66) */
         w16(r, REG_INTRSTATUS, 0xFFFF);
         w16(r, REG_INTRMASK, INT_WANTED);
     }
