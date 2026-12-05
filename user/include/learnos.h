@@ -388,6 +388,9 @@ static inline int wifi_enable(int on)
 /* The driver's log as text; returns its length. */
 static inline long wifi_log(char *buffer, size_t size)
 { return syscall3(SYS_NET, NET_WIFI_LOG, buffer, size); }
+/* The same followed by the kernel log (for `wifi log save`). */
+static inline long wifi_log_with_kernel(char *buffer, size_t size)
+{ return syscall4(SYS_NET, NET_WIFI_LOG, buffer, size, NET_WIFI_LOG_WITH_KERNEL); }
 
 static inline int input_open(void)
 { return (int)syscall1(SYS_INPUT_OPEN, 0); }

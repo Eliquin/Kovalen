@@ -57,9 +57,10 @@
  *       The saved networks (names only - never the keys).
  *   SYS_NET(NET_WIFI_ENABLE, uint64_t on)                        -> 0
  *       Switch the Wi-Fi radio on or off. -EPERM as above.
- *   SYS_NET(NET_WIFI_LOG, char *buffer, size_t size)             -> bytes
+ *   SYS_NET(NET_WIFI_LOG, char *buffer, size_t size, flags)      -> bytes
  *       The Wi-Fi driver's detailed log, as text ('\0'-terminated if it
- *       fits). For bug reports: `wifi log save FILE` writes it to a file.
+ *       fits). With flags NET_WIFI_LOG_WITH_KERNEL the kernel log follows:
+ *       `wifi log save FILE` writes that to a file, for bug reports.
  *
  * Errors common to all: -EINVAL for an unknown operation.
  *
@@ -293,6 +294,8 @@ struct net_wifi_known {
 _Static_assert(sizeof(struct net_wifi_known) == 48, "struct net_wifi_known is ABI");
 
 #define NET_WIFI_KNOWN_MAX      16      /* saved networks, at most            */
+#define NET_WIFI_LOG_WITH_KERNEL 1u     /* NET_WIFI_LOG: the kernel log follows */
+#define NET_WIFI_LOG_KERNEL_MAX (160 * 1024)
 #define NET_WIFI_RESULTS_MAX    48      /* networks in the scan list, at most */
 
 /* "10.0.2.15" -> 0x0A00020F. False if it isn't four numbers 0-255. */

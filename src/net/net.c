@@ -626,7 +626,7 @@ static bool may_change_wifi(void)
     return c.uid == UID_ROOT || c.uid == account_session_uid();
 }
 
-static int64_t wifi_syscall(uint64_t op, uint64_t a1, uint64_t a2)
+static int64_t wifi_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
 {
     switch (op) {
     case NET_WIFI_STATUS: {
@@ -698,7 +698,12 @@ static int64_t wifi_syscall(uint64_t op, uint64_t a1, uint64_t a2)
             return -EINVAL;
         return wifi_enable(a1 == 1);
     case NET_WIFI_LOG: {
-        size_t size = a2 > WIFI_LOG_SIZE + 1 ? WIFI_LOG_SIZE + 1 : a2;
+        /* a3 = NET_WIFI_LOG_WITH_KERNEL: the kernel log follows (for a
+         * bug report saved to a file by `wifi log save`). */
+        if (a3 & ~(uint64_t)NET_WIFI_LOG_WITH_KERNEL)
+            return -EINVAL;
+        size_t max = WIFI_LOG_SIZE + 1 + (a3 ? NET_WIFI_LOG_KERNEL_MAX : 0);
+        size_t size = a2 > max ? max : a2;
         if (size == 0)
             return 0;
         if (!user_range_ok(a1, size))
@@ -707,6 +712,13 @@ static int64_t wifi_syscall(uint64_t op, uint64_t a1, uint64_t a2)
         if (text == NULL)
             return -ENOMEM;
         size_t n = wifi_log_text(text, size);
+        if (a3 && n + 1 < size) {
+            n += (size_t)ksnprintf(text + n, size - n, "\nThe kernel log\n==============\n");
+            if (n + 1 < size)
+                n += klog_history_text(text + n, size - n);
+            if (n > size - 1)
+                n = size - 1;
+        }
         size_t copy = n + 1 <= size ? n + 1 : size;
         int64_t result = copy_to_user((void *)a1, text, copy) < 0 ? -EFAULT : (int64_t)n;
         kfree(text);
@@ -721,7 +733,7 @@ int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
 {
     (void)a4;
     if (op >= NET_WIFI_STATUS && op <= NET_WIFI_LOG)
-        return wifi_syscall(op, a1, a2);
+        return wifi_syscall(op, a1, a2, a3);
     switch (op) {
     case NET_STATUS: {
         struct net_status status;

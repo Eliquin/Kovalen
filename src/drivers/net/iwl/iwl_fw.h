@@ -17,7 +17,7 @@
  *                        pieces, a separator (address 0xFFFFCCCC), the
  *                        UMAC pieces, a separator (0xAAAABBBB), the paging
  *                        pieces (code the UMAC swaps in from our RAM).
- *     23  PHY_SKU        which antennas exist (bits 0-3 TX, 4-7 RX)
+ *     23  PHY_SKU        which antennas exist (bits 16-19 TX, 20-23 RX)
  *     27  NUM_OF_CPU     2 for these cards (LMAC and UMAC)
  *     29  API_CHANGES    {le32 index, le32 bits}: 32 API flags at a time
  *     30  CAPABILITIES   {le32 index, le32 bits}: 32 capabilities at a time
