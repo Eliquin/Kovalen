@@ -66,6 +66,26 @@ static bool is_audio_extension(const char *ext)
     return false;
 }
 
+/* The pictures LearnOS reads (gfx/image.h), by extension: "PNG image" for
+ * "png", NULL for anything else. */
+static const char *image_type_name(const char *ext)
+{
+    static const char *const names[][2] = {
+        { "bmp", "BMP image" }, { "png", "PNG image" }, { "jpg", "JPEG image" },
+        { "jpeg", "JPEG image" }, { "gif", "GIF image" },
+    };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        const char *a = ext, *b = names[i][0];
+        while (*a != '\0' && *b != '\0' && (*a | 0x20) == *b) {
+            a++;
+            b++;
+        }
+        if (*a == '\0' && *b == '\0')
+            return names[i][1];
+    }
+    return NULL;
+}
+
 enum item_kind kind_for(const char *folder, const char *name, uint32_t type)
 {
     if (type == FILE_TYPE_DIR)
@@ -74,8 +94,7 @@ enum item_kind kind_for(const char *folder, const char *name, uint32_t type)
     if (strcmp(folder, "/bin") == 0)
         return KIND_PROGRAM;
     const char *ext = name_extension(name);
-    if ((ext[0] | 0x20) == 'b' && (ext[1] | 0x20) == 'm' && (ext[2] | 0x20) == 'p' &&
-        ext[3] == '\0')
+    if (image_type_name(ext) != NULL)
         return KIND_IMAGE;
     if (is_audio_extension(ext))
         return KIND_AUDIO;
@@ -261,7 +280,9 @@ void type_text_for(enum item_kind kind, const char *name, char *out, size_t size
     switch (kind) {
     case KIND_FOLDER:  strlcpy(out, "File folder", size); return;
     case KIND_PROGRAM: strlcpy(out, "Application", size); return;
-    case KIND_IMAGE:   strlcpy(out, "BMP image", size); return;
+    case KIND_IMAGE:
+        strlcpy(out, image_type_name(ext) != NULL ? image_type_name(ext) : "Image", size);
+        return;
     case KIND_TEXT:
         if ((ext[0] | 0x20) == 't' && (ext[1] | 0x20) == 'x' && (ext[2] | 0x20) == 't' &&
             ext[3] == '\0') {

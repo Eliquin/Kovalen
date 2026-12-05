@@ -51,6 +51,7 @@
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "gfx/bmp.h"
+#include "gfx/image.h"
 #include "gfx/system.h"
 #include "wm/wm.h"
 #include "settings.h"
@@ -419,6 +420,8 @@ int  picture_save(const struct gfx_surface *img, const char *path, int bits, cha
 /* For the self-test: make save step N fail (1 = writing, 2 = moving the
  * old file aside, 3 = the final rename; 0 = none). */
 extern int paint_save_fail_step;
+/* The format of the picture picture_load opened last (BMP, PNG, ...). */
+extern enum gfx_image_format paint_last_format;
 /* The size a BMP of this picture has. */
 uint64_t picture_file_size(int32_t width, int32_t height, int bits);
 /* A sentence for an error code ("The disk is full."). */

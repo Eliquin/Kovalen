@@ -36,12 +36,20 @@ void gfx_surface_free(struct gfx_surface *s);
 /* ----------------------------------------------------------- images -- */
 
 /*
- * Load a BMP file into a new surface (free it with gfx_surface_free).
+ * Load a picture file - BMP, PNG, JPEG or GIF (its first frame), told
+ * apart by its contents (gfx/image.h) - into a new surface (free it with
+ * gfx_surface_free). A photo is turned upright as its EXIF data says.
  * Returns 0, or a negative error: a file error (-ENOENT, ...) or, for a
- * bad image, -EINVAL; then *detail (if not NULL) says what is wrong
- * ("image file is cut off"). Files over 64 MB are refused (-EFBIG).
+ * bad image, -EINVAL (-EFBIG: over the size limits, -ENOMEM); then
+ * *detail (if not NULL) says what is wrong ("the file is cut off").
+ * Files over 64 MB are refused (-EFBIG).
  */
 int gfx_image_load(const char *path, struct gfx_surface *out, const char **detail);
+
+/* Read a whole file (at most `max` bytes, else -EFBIG) into new memory:
+ * free *data with memory_unmap. 0 or a negative error (-EISDIR; an empty
+ * file is -EINVAL). */
+int gfx_file_read_all(const char *path, size_t max, uint8_t **data, size_t *size);
 
 /* Save rectangle r of s as a BMP (alpha: keep transparency, 32-bit;
  * else 24-bit). Replaces the file if it exists. 0 or a negative error. */

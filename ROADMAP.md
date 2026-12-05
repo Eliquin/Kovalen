@@ -194,9 +194,19 @@ kernel and other apps keep running.
 - [x] BMP reading (1/4/8/16/24/32 bits, RLE, bit fields, alpha, every
       header version; fuzz-tested) and writing (24-bit, or 32-bit with
       alpha); icons and a wallpaper in `/res`
+- [x] PNG, JPEG and GIF decoders, written from scratch (`user/gfx/`):
+      DEFLATE/zlib; PNG of every colour type and bit depth, tRNS, the five
+      filters, Adam7, CRC checks; baseline and progressive JPEG, every
+      subsampling, restart markers, greyscale, CMYK/YCCK, EXIF orientation
+      and camera data, decoding at 1/2, 1/4 and 1/8 size; GIF with LZW,
+      transparency, interlacing and animation (disposal, delays, loops).
+      One entry point that sniffs the format, works on memory buffers and
+      enforces size limits (8192 px a side, 32 Mpx); checked against
+      Pillow on the host (`tools/imagecheck`), fuzzed, and failed at every
+      allocation
 - [x] Programs: `gfxdemo` (a small desktop: drag, raise and close windows,
-      F12 screenshot), `imgview` (zoom and pan), `gfxtest` (tests, also
-      run by `make test`)
+      F12 screenshot), `imgview` (became Photos, Stage 8), `gfxtest`
+      (tests, also run by `make test`)
 
 ## Stage 8 - Desktop and file manager → **Alpha v0.1** ✅
 
@@ -287,7 +297,10 @@ monolithic - see the kernel-types discussion in the project history.)
       Home (in every Files window); ejected drives stay listed, greyed,
       and mount again with a click
 - [ ] Files: a network place (needs networking), thumbnails in the icon
-      view
+      view (the decoders and `gfx_image_thumbnail` are there now; Files
+      needs a background helper like Photos' so a folder of photos never
+      makes it wait). Picture files are named by type ("JPEG image") and
+      open in Photos
 - [x] Text editor (`notepad`): undo/redo, selection, safe save, line endings
       and UTF-8 kept as they were
 - [x] Calculator (`calc`): memory, history, exact decimals
@@ -305,7 +318,9 @@ monolithic - see the kernel-types discussion in the project history.)
       resize and skew; zoom 12.5-800% with a pixel grid; tile-based undo
       bounded in memory; BMP open and safe save; pictures on the system
       clipboard (`CLIPBOARD_IMAGE`); `paint --selftest` in the kernel tests
-- [ ] Paint: PNG and JPEG (needs decoders/encoders in the gfx library),
+- [x] Paint opens PNG, JPEG and GIF (the first frame); Save on such a
+      picture asks for a .bmp name
+- [ ] Paint: saving PNG and JPEG (needs encoders in the gfx library),
       anti-aliased shapes, rulers, rotating by any angle
 - [x] Music (`music`): MP3 (MPEG-1/2/2.5 Layer III, fixed point, LAME/Xing
       gapless, exact seeking), FLAC and WAV (8/16/24/32-bit, float)
@@ -324,6 +339,35 @@ monolithic - see the kernel-types discussion in the project history.)
       file opened (two copies play over each other: there is no way yet to
       hand files to a running program), playlists saved as files, ReplayGain,
       an equaliser, a mini player in the panel
+- [x] **Photos** (`imgview`), after the Windows 10 Photos app: an
+      auto-hiding tool bar; the folder's pictures in Files' order with
+      edge arrows, Left/Right, Home/End and the wheel (a setting), wrapping
+      round; zoom at the pointer (animated), fit and 100 %, a zoom slider,
+      double-click, drag to pan; mipmaps and bilinear filtering when
+      shrinking, nearest above 300 %; rotate and flip in 8 orientations,
+      Save rotation (BMP); animated GIFs; an information pane (size,
+      type, camera, exposure, GPS place); a filmstrip and a grid with
+      thumbnails made on demand; slideshow (F5, skips broken files) and
+      full screen (F11); a menu with Copy (`CLIPBOARD_IMAGE`), Open with
+      Paint, Open file location, Set as desktop background, Delete to the
+      Trash (with a confirmation and clear messages for read-only files),
+      Properties; friendly sentences for every failure; settings in
+      `imgview.conf`. Decoding happens in two helper processes
+      (`imgview --worker`): the window owns the shared memory and checks
+      every reply, cancels what is no longer wanted, kills a stuck helper,
+      and falls back to decoding itself. A cache within a memory budget
+      (a third of the free memory, at most 192 MB) preloads the next and
+      previous pictures; big JPEGs show a quick reduced-size preview first.
+      `imgview --selftest` (34 000 checks: decoders against references,
+      damaged files, out of memory, rendering, the view, the folder, the
+      cache, real helpers) runs in the kernel tests; `imgview --bench`
+      times a 12 Mpx JPEG (about 1.1 s under QEMU without KVM) and a 6 Mpx
+      PNG (0.6 s)
+- [ ] Photos: true full screen (the window manager has no way to give a
+      window the whole screen; F11 hides the window's own chrome), video,
+      editing (crop, light and colour), albums and people, printing,
+      saving rotations as JPEG without loss (needs a JPEG encoder or
+      lossless transforms), HEIC/WebP/TIFF, colour profiles
 - [x] Task Manager (`taskmgr`), laid out like Windows 11's: processes, CPU and memory
       use, per-CPU graphs, end task (system calls `process_list`,
       `cpu_stats`, `process_end`)

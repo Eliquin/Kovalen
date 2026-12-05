@@ -57,7 +57,7 @@ const char *command_label(enum command c)
 {
     static const char *const labels[CMD_COUNT] = {
         [CMD_OPEN] = "Open", [CMD_OPEN_NOTEPAD] = "Notepad",
-        [CMD_OPEN_IMGVIEW] = "Image Viewer", [CMD_OPEN_PAINT] = "Paint",
+        [CMD_OPEN_IMGVIEW] = "Photos", [CMD_OPEN_PAINT] = "Paint",
         [CMD_OPEN_MUSIC] = "Music",
         [CMD_OPEN_WINDOW] = "Open in new window",
         [CMD_OPEN_LOCATION] = "Open containing folder", [CMD_NEW_FOLDER] = "New folder",

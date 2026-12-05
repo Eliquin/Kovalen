@@ -4,7 +4,7 @@
  *
  *   +--------------------------------------------------+
  *   | +----------------------------+     [user pic]    |
- *   | | [ic] Image Viewer          |     LearnOS       |
+ *   | | [ic] Photos                |     LearnOS       |
  *   | | [ic] Graphics Demo         |     Pictures      |
  *   | | -------------------------- |     Run...        |
  *   | | [ic] (recently used)       |     About LearnOS |
@@ -361,7 +361,7 @@ static void run_row(int i)
         if (name != NULL) {
             char path[FILE_PATH_MAX];
             snprintf(path, sizeof path, "/res/%s", name);
-            app_launch(0, path);        /* the Image Viewer */
+            app_launch(0, path);        /* Photos */
         }
     }
 }
