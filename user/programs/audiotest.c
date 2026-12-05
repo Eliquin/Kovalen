@@ -31,7 +31,7 @@ static int16_t tone[4800 * 2];          /* 100 ms */
 static void test_arguments(void)
 {
     struct audio_info info;
-    EXPECT(syscall3(SYS_AUDIO, 5, 0, 0), -EINVAL);                 /* no such op */
+    EXPECT(syscall3(SYS_AUDIO, 6, 0, 0), -EINVAL);                 /* no such op */
     EXPECT(syscall3(SYS_AUDIO, 1ull << 32, 0, 0), -EINVAL);
     EXPECT(syscall3(SYS_AUDIO, UINT64_MAX, &info, 0), -EINVAL);
     EXPECT(syscall5(SYS_AUDIO, AUDIO_INFO, (uint64_t)&info, 0, 1, 0), -EINVAL);
@@ -52,6 +52,9 @@ static void test_arguments(void)
     EXPECT(audio_play(tone, UINT64_MAX & ~3ull), -EFAULT);
     EXPECT(syscall3(SYS_AUDIO, AUDIO_STOP, 1, 0), -EINVAL);
     EXPECT(syscall3(SYS_AUDIO, AUDIO_STOP, 0, 4), -EINVAL);
+    EXPECT(syscall3(SYS_AUDIO, AUDIO_FADE_OUT, AUDIO_FADE_MAX_MS + 1, 0), -EINVAL);
+    EXPECT(syscall3(SYS_AUDIO, AUDIO_FADE_OUT, 1ull << 32, 0), -EINVAL);
+    EXPECT(syscall3(SYS_AUDIO, AUDIO_FADE_OUT, 10, 1), -EINVAL);
 }
 
 static void test_without_device(void)
@@ -61,6 +64,7 @@ static void test_without_device(void)
     EXPECT(audio_play(tone, sizeof tone), -ENODEV);
     EXPECT(audio_play(tone, 0), -ENODEV);
     EXPECT(audio_stop(), -ENODEV);
+    EXPECT(audio_fade_out(10), -ENODEV);
 }
 
 static void test_with_device(const struct audio_info *before)
@@ -111,6 +115,14 @@ static void test_with_device(const struct audio_info *before)
     long taken = audio_play(lots, sizeof lots);
     EXPECT(taken > 0 && (uint64_t)taken <= info.buffer_bytes, 1);
     EXPECT(taken % AUDIO_FRAME_BYTES, 0);
+    /* The gentle stop: most of it comes back, a little fades out. */
+    long dropped = audio_fade_out(10);
+    EXPECT(dropped > 0 && dropped < taken, 1);
+    EXPECT(dropped % AUDIO_FRAME_BYTES, 0);
+    EXPECT(audio_info(&info), 0);
+    EXPECT(info.queued_bytes <= (uint64_t)(taken - dropped), 1);
+    EXPECT(audio_play_all(NULL, 0, true), 0);
+    EXPECT(audio_fade_out(10), 0);                  /* nothing left to drop */
     EXPECT(audio_stop(), 0);
     EXPECT(audio_info(&info), 0);
     EXPECT(info.queued_bytes, 0);

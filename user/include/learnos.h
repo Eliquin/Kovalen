@@ -390,6 +390,11 @@ static inline long audio_play(const void *samples, size_t bytes)
 /* Throw away what is still waiting to be played. */
 static inline int audio_stop(void)
 { return (int)syscall3(SYS_AUDIO, AUDIO_STOP, 0, 0); }
+/* The gentle stop: fade the next `ms` (0..1000) of what is queued out and
+ * throw the rest away; returns the bytes thrown away (for a player to
+ * give again to continue exactly there). */
+static inline long audio_fade_out(unsigned ms)
+{ return syscall3(SYS_AUDIO, AUDIO_FADE_OUT, ms, 0); }
 /* Queue all of `bytes`, sleeping while the buffer is full; then, if
  * `wait_until_played`, until the last sample has been played. 0 or an
  * error (util.c). */

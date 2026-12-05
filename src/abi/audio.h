@@ -14,6 +14,7 @@
  *   AUDIO_SET_MUTE   0 = sound on, 1 = muted  0              0
  *   AUDIO_PLAY       const void *samples      size in bytes  bytes taken
  *   AUDIO_STOP       0                        0              0
+ *   AUDIO_FADE_OUT   milliseconds 0..1000     0              bytes dropped
  *
  * Errors: -ENODEV  there is no sound device (or none that can play: no
  *                  controller, no codec, no usable output). EVERY op says
@@ -38,6 +39,12 @@
  * with the rest a little later (sleep ~20-50 ms). Sound from several
  * programs is not mixed: their samples simply follow one another.
  * AUDIO_STOP throws away whatever is still waiting to be played.
+ * AUDIO_FADE_OUT is the gentle stop, for pausing and skipping without a
+ * click: the little the hardware may already have read plays as it is,
+ * the next `a` milliseconds fade down to silence, and everything after
+ * that is thrown away. It returns how many bytes were thrown away - the
+ * samples a player must give again to continue from where the sound
+ * stopped (0 when nothing was queued beyond the fade).
  * Anyone may play and stop.
  *
  * WHO MAY CHANGE THE VOLUME: root, and any program of the person logged in
@@ -59,6 +66,9 @@
 #define AUDIO_SET_MUTE      2u
 #define AUDIO_PLAY          3u
 #define AUDIO_STOP          4u
+#define AUDIO_FADE_OUT      5u
+
+#define AUDIO_FADE_MAX_MS   1000u       /* the longest AUDIO_FADE_OUT        */
 
 /* The one format there is. */
 #define AUDIO_SAMPLE_RATE   48000u

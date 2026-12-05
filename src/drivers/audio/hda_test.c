@@ -330,6 +330,43 @@ KTEST(audio_plays_a_short_buffer_to_the_end)
     KCHECK_EQ(audio_play(NULL, 0, false), 0);
 }
 
+KTEST(audio_fade_out_gives_back_what_it_drops)
+{
+    if (!audio_wait_ready(5000)) {
+        /* Skipped: no sound device. */
+        return;
+    }
+    KCHECK_EQ(audio_fade_out(AUDIO_FADE_MAX_MS + 1), -EINVAL);
+    KCHECK_EQ(audio_stop(), 0);
+    KCHECK_EQ(audio_fade_out(10), 0);               /* nothing is queued */
+    size_t bytes = 48000 / 2 * AUDIO_FRAME_BYTES;          /* 500 ms */
+    int16_t *tone = kzalloc(bytes);
+    KCHECK(tone != NULL);
+    for (size_t i = 0; i < bytes / 2; i++)
+        tone[i] = (i / 2) % 96 < 48 ? 3000 : -3000;
+    int64_t taken = audio_play(tone, bytes, false);
+    kfree(tone);
+    KCHECK(taken > 0);
+    struct audio_info before, after;
+    KCHECK_EQ(audio_get_info(&before), 0);
+    int64_t dropped = audio_fade_out(10);
+    KCHECK_EQ(audio_get_info(&after), 0);
+    /* All but the hardware's margin and 10 ms of fade come back, and what
+     * is still queued is exactly what was not dropped (or less: it plays). */
+    KCHECK(dropped > 0 && dropped % AUDIO_FRAME_BYTES == 0);
+    KCHECK(dropped <= taken);
+    KCHECK(after.queued_bytes + (uint64_t)dropped <= before.queued_bytes);
+    KCHECK(after.queued_bytes <= 8192 + 10 * 48 * AUDIO_FRAME_BYTES);    /* margin + fade */
+    /* It plays out by itself, and new sound queues behind it normally. */
+    uint64_t deadline = timer_deadline_ms(2000);
+    while (after.queued_bytes > 0 && timer_ticks() < deadline) {
+        thread_sleep_ms(10);
+        KCHECK_EQ(audio_get_info(&after), 0);
+    }
+    KCHECK_EQ(after.queued_bytes, 0);
+    KCHECK_EQ(audio_stop(), 0);
+}
+
 /* ------------------------------------------------ the programs -- */
 
 static int run(const char *program, const char *const *argv, size_t argc)
