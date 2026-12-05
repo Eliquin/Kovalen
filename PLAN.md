@@ -395,9 +395,21 @@ proof, then FFmpeg with only the decoders we need), a web browser
 (our window on libcurl, mbedTLS and SQLite).
 
 Later, each its own stage: app sandboxing using the manifests' rights
-(S7), writing to exFAT and NTFS. (Memory on demand and the page cache
+(S7), writing to exFAT. (Memory on demand and the page cache
 (K5), finer scheduler locking (K4), encryption and verified boot (S8,
 S9) moved into the v0.3 Foundation.)
+
+**File systems (owner's decision, December 2026).** Homes and settings
+move to **ext4**, inside the S8 encryption: Kovalen's owners and
+permissions without translation, a journal, files over 4 GB, and Linux's
+`mkfs.ext4` / `e2fsck` to check our writing in `make test` (as
+`mkfs.fat` / `fsck.fat` check FAT today). **exFAT** gets writing, for
+swapping files with Windows on sticks and drives. **NTFS stays
+read-only for good**: writing it safely is the riskiest work there is
+(an undocumented format; Linux needed some 15 years), and its Windows
+permission model doesn't fit Kovalen's. FAT32 stays for the boot stick
+and old drives. A file system designed from scratch for Kovalen is not
+planned while ext4 serves.
 
 ### Real hardware checkpoints
 
@@ -631,7 +643,7 @@ answer to every item; "accepted" means the risk is known and written down):
 | S5 | IOMMU (VT-d): each device reaches only its own memory | ✅ in QEMU (q35 + intel-iommu, `make test`) and on the Legion (v0.2 boot: 1 unit translates; USB, both audio controllers, NVMe, Ethernet and Wi-Fi isolated, 16 devices without a driver blocked; the screen keeps reaching memory, K64). Debt K60-K65 |
 | S6 | Network: default-deny firewall, bounded tables, host-side fuzzing of every parser of outside data (packets, file systems, USB descriptors) | ✅ v0.2. Network part: the default-deny firewall, limits on every table, `tools/fuzz/net` (K30-K38). Files and USB part: `tools/fuzz/storage` fuzzes FAT32 (and the FAT12/16 refusal), exFAT, NTFS, MBR/GPT, the HID descriptor parser, USB configuration descriptors with SCSI replies, and the ELF loader. It runs for a few seconds per target in `make test` and longer with `make fuzz`. Open: the xHCI transport (K18) |
 | S7 | App rights from the manifest (network, sound, files outside home) enforced by the kernel - a sandbox | after v0.3 |
-| S8 | Encryption of the system disk's homes and settings (`/home`, `/config` on the stick), keyed by the users' passwords, so the stick read in another computer shows nothing useful | v0.3 Foundation, wave 3 (moved earlier by the owner: the stick also goes into Windows) |
+| S8 | Encryption of the system disk's homes and settings (`/home`, `/config` on the stick), keyed by the users' passwords, so the stick read in another computer shows nothing useful. Block-level (AES-XTS, AES-NI), with a random volume key wrapped by each password; the file system inside is **ext4** (owner's decision, December 2026: Unix owners and permissions, a journal, no 4 GB file limit, openly documented and checked against Linux's `e2fsck` in the tests) | v0.3 Foundation, wave 3 (moved earlier by the owner: the stick also goes into Windows) |
 | S9 | A verified boot chain: UEFI Secure Boot with the owner's own enrolled key signing the boot loader, the loader checking the kernel's and its files' hashes (Limine's enrolled config with BLAKE2B hashes), the kernel checking the programs it loads from the boot image; a changed file means no boot, with a clear message | ✅ v0.3 in QEMU: Debian's shim 16.1 (Microsoft-signed, fetched and hash-checked at build time) starts Limine 9.6.7 with an added SBAT section, signed with the owner's MOK (`tools/secureboot/`). Limine's enrolled config lists every file's BLAKE2B hash, and the kernel checks each file again against `/boot/limine/hashes.b2` and leaves out any that doesn't match (`src/boot/verified_boot.c`). Secure Boot state is read only, through UEFI GetVariable (`src/boot/efi_vars.c`), and shown in the log and System Monitor (`HWINFO_SYSTEM` v2). `make test-secureboot`: signed boots, a changed kernel/program/config and an unsigned Limine are refused. Not yet checked on the Legion. Owner guide: `docs/SECURE_BOOT.md`; debt K130-K134 |
 | S10 | A forced change of root's default password, and a delay after wrong passwords | ✅ v0.2: enforced in the kernel (src/security/throttle.c, src/session/session.c), the login and lock screens count the wait down (K57); debts K55, K56 |
 

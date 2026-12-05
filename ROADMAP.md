@@ -602,8 +602,9 @@ time, each finished, tested and documented before the next.
        and tested in QEMU as far as QEMU allows, not yet run on the card);
        open: trying both on the laptop itself, and TLS for https
 9. [ ] **Sound**: Intel HD Audio
-10. [ ] **Writing to USB disks formatted by Windows**: exFAT first, NTFS
-       last (the riskiest)
+10. [ ] **Writing to USB disks formatted by Windows**: exFAT. NTFS stays
+       read-only (owner's decision, December 2026; PLAN.md "File systems")
+10a. [ ] **ext4** for homes and settings, inside the S8 encryption
 11. [ ] The rest of the hardware list below: UAS-only disks, 4 KiB
        sectors, CompactOS files, 16/24-bit screens
 

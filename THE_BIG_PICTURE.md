@@ -245,11 +245,11 @@ The four layers:
 | FAT32 | High | ✅ Read and write, format, fsck, grow and shrink; checked against Linux's `mkfs.fat` / `fsck.fat` |
 | FAT16 | Medium | ✅ With the FAT driver |
 | ISO 9660 | Medium | ➖ Limine reads the ISO; Kovalen itself doesn't need to |
-| ext2 | High | ⬜ Not planned; a native file system of our own is the plan instead |
-| ext4 | Later | ⬜ |
-| NTFS | Later | 🟡 Read-only (compression, sparse files); writing is planned |
-| exFAT | Later | 🟡 Read-only; writing is planned before NTFS writing |
-| Kovalen's own native file system *(added)* | High | ⬜ With journaling and Unix permissions; needed before Kovalen can be installed to a disk |
+| ext2 | High | ➖ Skipped: ext4 instead |
+| ext4 | High | ⬜ **Kovalen's home file system** (owner's decision): inside the S8 encryption, with Unix permissions, a journal, no 4 GB limit; checked against Linux's `e2fsck` |
+| NTFS | Later | 🟡 Read-only (compression, sparse files). ➖ Writing is not planned (owner's decision): risky, and its permission model doesn't fit |
+| exFAT | Medium | 🟡 Read-only; writing is planned, for swapping files with Windows |
+| Kovalen's own native file system *(added)* | ➖ | Not planned while ext4 serves |
 
 Features:
 
@@ -262,7 +262,7 @@ Features:
 - File locking.
   <sub>⬜</sub>
 - Symbolic links.
-  <sub>⬜ FAT has none; with the native file system.</sub>
+  <sub>⬜ FAT has none; with ext4.</sub>
 - Mount and unmount operations.
   <sub>✅ Root-only `mount` / `umount`, the disk manager.</sub>
 - Disk caching.
@@ -270,7 +270,7 @@ Features:
 - Filesystem consistency checking.
   <sub>✅ `fsck` for FAT.</sub>
 - Crash recovery or journaling for the native writable filesystem.
-  <sub>⬜ With the native file system. 🟡 FAT writes are ordered so a crash loses as little as possible.</sub>
+  <sub>⬜ ext4's journal. 🟡 FAT writes are ordered so a crash loses as little as possible.</sub>
 
 ## G. Security, users and permissions
 
@@ -586,7 +586,7 @@ Desktop:
 - Runs from a USB stick without touching the internal disk.
   <sub>✅ The Windows NVMe is read-only unless `nvme=rw` is given.</sub>
 - Installing to a disk.
-  <sub>⬜ Needs the native file system.</sub>
+  <sub>⬜ Needs ext4.</sub>
 - Updating the system.
   <sub>⬜ Today: write a new ISO to the stick.</sub>
 - Signed updates.
