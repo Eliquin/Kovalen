@@ -319,6 +319,14 @@ confirming.
 | K57 | The desktop's lock screen does not show the countdown after wrong passwords yet (`LOGIN_WAIT` already allows the desktop to ask) | S10 | v0.2, by the desktop's owner |
 | K58 | Not covered by an automated test: a security service that stops answering (the 5 s deadline, stopping it, the kernel writing in its place) and the keeper's restarts - they need a way to make `securityd` hang or crash on purpose | S4 | v0.2 audit |
 | K59 | A program in an allowed place is checked when it starts: one already running from a place that is disallowed later keeps running, and a file root makes writable for others later is checked only at its next start | S3 | v0.3 |
+| K60 | IOMMU interrupt remapping is off: a device could still forge an interrupt message (nothing uses MSI yet, so nothing breaks) | S5 IOMMU | with MSI |
+| K61 | A device address is the physical address (identity mapping of each given buffer): a 32-bit-only device still needs memory below 4 GiB, and the device learns where its buffers are | S5 IOMMU | when a device needs it |
+| K62 | IOMMU invalidation is the register-based, global kind (whole cache at once, waiting each time); no queued invalidation, so every map and unmap costs a few microseconds | S5 IOMMU | if mapping shows up in profiles |
+| K63 | An IOMMU unit is left off (devices keep reaching all memory) if it is on a PCI segment other than 0, guards a device behind a conventional PCI bridge, supports no page-table depth that covers all of memory, has neither pass-through nor large pages, or the firmware turned on interrupt remapping | S5 IOMMU | when a machine needs it |
+| K64 | The graphics IOMMU unit is never turned on, and display devices (iGPU, NVIDIA GPU) keep reaching all memory: LearnOS has no GPU driver, and the firmware's framebuffer scan-out must not stop | S5 IOMMU | with a GPU driver |
+| K65 | IOMMU faults are found by a kernel thread polling every 100 ms (the fault interrupt needs MSI), so a fault is reported up to 0.1 s late | S5 IOMMU | with MSI |
+| K66 | (*reported*) The NVMe driver polls but `pci_enable` clears INTx-disable, so its interrupt line stays live; when the line is shared (seen in QEMU with another device order) the unclaimed interrupt masks the line for AHCI too | S5 IOMMU | owner of nvme.c / pci.c |
+| K67 | (*reported*) AHCI's `free_port` frees port memory after "port won't stop"; the IOMMU now blocks that port, but without an IOMMU the port may still write into freed memory | S5 IOMMU | owner of ahci.c |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than
@@ -363,6 +371,17 @@ In order of importance for one person's laptop:
 4. **Someone with the laptop in their hands.** Today they win: the disk is
    not encrypted and nothing checks what boots. Answering this needs disk
    encryption and a verified boot chain (later stage).
+5. **A malicious or broken device, or a driver bug that points a device
+   at the wrong memory.** A device copies memory by itself (DMA) without
+   asking the CPU, so before v0.2 one bad pointer handed to a disk or a
+   Wi-Fi card - or a hostile Thunderbolt/USB4 device, or the Wi-Fi card's
+   own firmware if someone breaks into it over the air - could overwrite
+   any byte, the kernel included. With the IOMMU (S5) each device with a
+   driver reaches only the buffers its driver gave it (`mm/dma.h`), and a
+   device without a driver reaches nothing once the boot is over. What
+   remains: the graphics devices are not isolated (K64), interrupts are
+   not remapped (K60), devices behind a unit LearnOS leaves off (K63), and
+   machines without an IOMMU (VMware, plain QEMU) have no protection.
 
 ### Principles
 
@@ -384,7 +403,7 @@ In order of importance for one person's laptop:
 | S2 | A system call fuzzer, permission checks on power, input, display; address space randomisation | ✅ |
 | S3 | Execution control: only trusted places may hold runnable programs | ✅ v0.2: `/bin` and places root allows, tied to their disk, files there root's (src/security/policy.c); debts K52, K59 |
 | S4 | A protected security service | ✅ v0.2: `securityd` is protected and the only writer of the store, enforced in the VFS for root too; still open: K51, K53, K54, K58 |
-| S5 | IOMMU (VT-d): each device reaches only its own memory | v0.2 |
+| S5 | IOMMU (VT-d): each device reaches only its own memory | ✅ in QEMU (q35 + intel-iommu, `make test`); on the Legion: to check. Debt K60-K65 |
 | S6 | Network: default-deny firewall, bounded tables, host-side fuzzing of every parser of outside data (packets, file systems, USB descriptors) | v0.2. Files and USB part ✅: `tools/fuzz/storage` fuzzes FAT32 (and the FAT12/16 refusal), exFAT, NTFS, MBR/GPT, the HID descriptor parser, USB configuration descriptors with SCSI replies, and the ELF loader. It runs for a few seconds per target in `make test` and longer with `make fuzz`. Open: the xHCI transport (K18) |
 | S7 | App rights from the manifest (network, sound, files outside home) enforced by the kernel - a sandbox | after v0.3 |
 | S8 | Disk encryption for `/home` and `/config` | later |

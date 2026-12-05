@@ -611,6 +611,40 @@ Making LearnOS run on a real modern laptop, one blocker at a time.
       with 4 KiB logical sectors whose partition tables count in them
 - [ ] NTFS files Windows compressed with CompactOS (WOF: XPRESS/LZX) and
       OneDrive online-only files: reading them reports "unsupported"
+- [ ] DMA isolation with the IOMMU (Intel VT-d): each device with a
+      driver reaches only the memory its driver gave it, devices without
+      a driver are blocked at the end of boot. Tested in QEMU (q35 with
+      `intel-iommu`, a second `make test` run and four hw-matrix
+      machines); not ticked until it has booted on the laptop (below)
+
+## DMA isolation on the laptop: what to check
+
+The IOMMU (PLAN.md S5) is new kernel code that changes what every device
+may touch, written without the laptop. On the first boot of a v0.2 ISO:
+
+1. **The boot screen** says, at step 72, `DMA isolation: on - N IOMMU
+   unit(s) translate; ...` (N should be 1: the Comet Lake has two units,
+   and the one that guards only the Intel graphics is left off on
+   purpose), then `IOMMU ... guards only the graphics: left off`. At step
+   98: `DMA isolation: N device(s) with a driver reach only their own
+   memory; M without one blocked`.
+2. **Everything still works**: the screen, the USB keyboard and mouse
+   (xHCI), the NVMe disk (`mount`, open a file), Wi-Fi (`wifi scan`),
+   sound (Sound app), the wired port if a cable is in.
+3. **No blocked DMA**: `log problems` shows no `IOMMU blocked a DMA`
+   line and no `timed out`. If one appears, write down the whole line:
+   it names the device (bus:device.function and class), the address and
+   the reason.
+4. `lspci` lists the devices; the NVIDIA GPU and the Intel graphics keep
+   working as before (the firmware's framebuffer); they are display
+   devices and are left reaching all memory (debt K64).
+
+**If it breaks booting** (hangs at step 72 or 98, or a device stops
+working): in the Limine menu choose **LearnOS (DMA isolation off)**, which
+boots with `iommu=off` and leaves the IOMMU exactly as the firmware left
+it. To try the middle way, press E on the first entry and add a line
+`cmdline: iommu=lax` (drivers keep private memory, nothing is blocked at
+the end of boot). Report which of the three boots.
 
 ## Wi-Fi (the Legion's Intel AX201)
 

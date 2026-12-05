@@ -3,7 +3,8 @@
 #
 #   make        -> build learnos.iso  (boot this in VMware)
 #   make test   -> build a test ISO, boot it in QEMU without a window, run
-#                  every kernel test, and report PASS or FAIL
+#                  every kernel test, and report PASS or FAIL (twice: without
+#                  and with an IOMMU)
 #   make run    -> build and start it in QEMU (if you have QEMU installed)
 #   make clean  -> delete everything that was built
 #
@@ -144,7 +145,7 @@ FIRMWARE     += $(wildcard firmware/LICENCE.iwlwifi_firmware)
 endif
 PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
 
-.PHONY: all test hw-matrix run clean distclean
+.PHONY: all test test-plain test-iommu hw-matrix run clean distclean
 # Keep the intermediate object files (make would delete them otherwise).
 .SECONDARY:
 
@@ -341,8 +342,18 @@ build/learnos-test.iso: build/kernel.elf build/limine-test.conf $(PROGRAM_ELFS) 
 # Boots the test ISO in QEMU with no window. The kernel runs all its tests,
 # writes the results to the serial port, then tells QEMU to quit through the
 # "isa-debug-exit" device. See tests/run-tests.sh for the details.
-test: build/learnos-test.iso
+# Twice: on a plain PC with no IOMMU (as VMware and most virtual machines),
+# then on a q35 machine behind an Intel VT-d IOMMU (TEST_IOMMU=1), where
+# every driver must work with DMA isolation on. `make test-plain` and
+# `make test-iommu` run one of them.
+test: test-plain test-iommu
+
+test-plain: build/learnos-test.iso
 	tests/run-tests.sh build/learnos-test.iso
+
+# (After test-plain when both run: they share the disk images in build/.)
+test-iommu: build/learnos-test.iso | $(if $(filter test,$(MAKECMDGOALS)),test-plain)
+	TEST_IOMMU=1 tests/run-tests.sh build/learnos-test.iso
 
 # Host-side fuzzing of the disk, partition, USB and ELF parsers; adds
 # fuzz-check-storage to `make test` and the `make fuzz` target.

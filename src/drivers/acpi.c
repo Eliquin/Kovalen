@@ -261,6 +261,33 @@ bool acpi_pm_timer(uint16_t *port, bool *wide)
     return found;
 }
 
+/*
+ * Any other table, for the drivers that need one (the IOMMU's DMAR): found
+ * through the RSDT/XSDT, mapped read-only and checked like the others.
+ */
+const void *acpi_table_map(const char *signature, uint32_t *length)
+{
+    uint64_t rsdp_physical = boot_info()->acpi_rsdp_physical;
+    if (rsdp_physical == 0)
+        return NULL;
+    struct acpi_rsdp *rsdp = vmm_map_physical(rsdp_physical, sizeof *rsdp, 0);
+    if (rsdp == NULL)
+        return NULL;
+    bool valid = memcmp(rsdp->signature, "RSD PTR ", 8) == 0 && checksum_ok(rsdp, 20) &&
+                 (rsdp->revision < 2 || checksum_ok(rsdp, sizeof *rsdp));
+    uint64_t physical = valid ? find_table(rsdp, signature) : 0;
+    vmm_unmap_physical(rsdp, sizeof *rsdp);
+    struct acpi_header *h = map_table(physical);
+    if (h != NULL)
+        *length = h->length;
+    return h;
+}
+
+void acpi_table_unmap(const void *table)
+{
+    unmap_table((struct acpi_header *)table);
+}
+
 void acpi_init(void)
 {
     uint64_t rsdp_physical = boot_info()->acpi_rsdp_physical;

@@ -41,7 +41,7 @@
 #include "arch/x86_64/cpu.h"
 #include "sched/thread.h"
 #include "sync/spinlock.h"
-#include "mm/pmm.h"
+#include "mm/dma.h"
 #include "mm/vmm.h"
 #include "mm/memory.h"
 #include "mm/kheap.h"
@@ -162,6 +162,7 @@ struct rtl {
     struct desc *rx, *tx;
     uint8_t *rx_buffers, *tx_buffers;
     phys_addr_t rx_phys, tx_phys, rx_buffers_phys, tx_buffers_phys;
+    const struct pci_device *pci;       /* whose DMA memory (NULL in the tests) */
     uint32_t rx_next, tx_next;
     struct spinlock tx_lock;
     int irq;
@@ -418,16 +419,15 @@ static const char *rtl_start(struct rtl *r)
     if (!mac_valid(r->dev.mac))
         return "no valid MAC address";
 
-    r->rx_phys = pmm_alloc_page_zeroed();
-    r->tx_phys = pmm_alloc_page_zeroed();
-    r->rx_buffers_phys = pmm_alloc_pages(RX_COUNT * BUFFER_SIZE / PAGE_SIZE);
-    r->tx_buffers_phys = pmm_alloc_pages(TX_COUNT * BUFFER_SIZE / PAGE_SIZE);
-    if (!r->rx_phys || !r->tx_phys || !r->rx_buffers_phys || !r->tx_buffers_phys)
+    /* (The *_phys fields hold the addresses the CARD uses: mm/dma.h.) */
+    r->rx = dma_alloc_coherent(r->pci, PAGE_SIZE, 0, &r->rx_phys);
+    r->tx = dma_alloc_coherent(r->pci, PAGE_SIZE, 0, &r->tx_phys);
+    r->rx_buffers = dma_alloc_coherent(r->pci, RX_COUNT * BUFFER_SIZE, 0,
+                                       &r->rx_buffers_phys);
+    r->tx_buffers = dma_alloc_coherent(r->pci, TX_COUNT * BUFFER_SIZE, 0,
+                                       &r->tx_buffers_phys);
+    if (!r->rx || !r->tx || !r->rx_buffers || !r->tx_buffers)
         return "out of memory for the rings";
-    r->rx = phys_to_virt(r->rx_phys);
-    r->tx = phys_to_virt(r->tx_phys);
-    r->rx_buffers = phys_to_virt(r->rx_buffers_phys);
-    r->tx_buffers = phys_to_virt(r->tx_buffers_phys);
     for (uint32_t i = 0; i < RX_COUNT; i++)
         give_rx(r, i);
     r->tx[TX_COUNT - 1].opts1 = DESC_EOR;       /* the others: 0, ours */
@@ -468,14 +468,13 @@ static void rtl_cleanup(struct rtl *r)
         w16(r, REG_INTRMASK, 0);
         w8(r, REG_CHIPCMD, 0);                  /* receive and send off */
     }
-    if (r->rx_phys)
-        pmm_free_page(r->rx_phys);
-    if (r->tx_phys)
-        pmm_free_page(r->tx_phys);
-    if (r->rx_buffers_phys)
-        pmm_free_pages(r->rx_buffers_phys, RX_COUNT * BUFFER_SIZE / PAGE_SIZE);
-    if (r->tx_buffers_phys)
-        pmm_free_pages(r->tx_buffers_phys, TX_COUNT * BUFFER_SIZE / PAGE_SIZE);
+    dma_free_coherent(r->rx, PAGE_SIZE);
+    dma_free_coherent(r->tx, PAGE_SIZE);
+    dma_free_coherent(r->rx_buffers, RX_COUNT * BUFFER_SIZE);
+    dma_free_coherent(r->tx_buffers, TX_COUNT * BUFFER_SIZE);
+    r->rx = NULL;
+    r->tx = NULL;
+    r->rx_buffers = r->tx_buffers = NULL;
     r->rx_phys = r->tx_phys = r->rx_buffers_phys = r->tx_buffers_phys = 0;
 }
 
@@ -515,6 +514,7 @@ int rtl8168_probe(const struct pci_device *pci)
         return -1;
     r->tx_lock = (struct spinlock)SPINLOCK_INIT("rtl8168 tx");
     r->irq = -1;
+    r->pci = pci;
     r->regs_size = bar->size;
     r->regs = vmm_map_physical(bar->address, bar->size, VMM_WRITE | VMM_UNCACHED);
     if (r->regs == NULL) {

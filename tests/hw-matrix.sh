@@ -127,7 +127,11 @@ CASES=(
 "laptop-like-uefi   |$ISO          |desktop                   |-m 1G -M q35,pit=off,hpet=off,i8042=off -smp 4 -cpu max -device qemu-xhci -device usb-kbd -device usb-mouse -drive if=pflash,format=raw,readonly=on,file=$OVMF"
 "usb-only-uefi      |$ISO          |desktop                   |-m 512M -M q35,i8042=off -smp 2 -drive if=pflash,format=raw,readonly=on,file=$OVMF -device qemu-xhci -device usb-kbd -device usb-mouse"
 "laptop-disks-uefi  |$ISO          |desktop                   |-m 1G -M q35,pit=off,hpet=off,i8042=off -smp 4 -cpu max -drive if=pflash,format=raw,readonly=on,file=$OVMF -device qemu-xhci -device usb-kbd -device usb-mouse -drive id=nv,if=none,format=raw,snapshot=on,file=WINDISK -device nvme,serial=SSD,drive=nv -drive id=us,if=none,format=raw,snapshot=on,file=WINDISK -device usb-storage,drive=us"
-"usb-disk-bios      |$ISO          |desktop                   |-m 512M -M q35 -device qemu-xhci -drive id=us,if=none,format=raw,snapshot=on,file=WINDISK -device usb-storage,drive=us"
+"iommu-laptop-uefi  |$ISO          |desktop                   |-m 1G -M q35,pit=off,hpet=off,i8042=off -device intel-iommu -smp 4 -cpu max -drive if=pflash,format=raw,readonly=on,file=$OVMF -device qemu-xhci -device usb-kbd -device usb-mouse -drive id=nv,if=none,format=raw,snapshot=on,file=WINDISK -device nvme,serial=SSD,drive=nv -drive id=us,if=none,format=raw,snapshot=on,file=WINDISK -device usb-storage,drive=us"
+"iommu-no-passthru  |$ISO          |desktop                   |-m 512M -M q35 -device intel-iommu,pt=false -device qemu-xhci -device usb-tablet"
+"iommu-48bit-cache  |$ISO          |desktop                   |-m 512M -M q35 -device intel-iommu,aw-bits=48,caching-mode=on -device qemu-xhci -device usb-tablet"
+"iommu-ram-4G       |$ISO          |desktop                   |-m 4G -M q35 -device intel-iommu -device qemu-xhci -device usb-tablet"
+"usb-disk-bios      |$ISO         |desktop                   |-m 512M -M q35 -device qemu-xhci -drive id=us,if=none,format=raw,snapshot=on,file=WINDISK -device usb-storage,drive=us"
 "nvme-garbage       |$ISO          |desktop                   |-m 256M -M q35 -drive id=nv,if=none,format=raw,snapshot=on,file=$OUT/disk-garbage.img -device nvme,serial=G,drive=nv"
 "usb-disk-garbage   |$ISO          |desktop                   |-m 256M -M q35 -device qemu-xhci -drive id=us,if=none,format=raw,snapshot=on,file=$OUT/disk-garbage.img -device usb-storage,drive=us"
 "usb-only-bios      |$ISO          |desktop                   |-m 512M -M q35,i8042=off -device qemu-xhci -device usb-kbd,usb_version=1 -device usb-mouse,usb_version=1"
@@ -238,6 +242,14 @@ run_case() {
                 verdict="FAIL: the network card was not found"
             elif ! grep -q "IPv4 address 10.0.2.15" "$log"; then
                 verdict="FAIL: no address from DHCP"
+            fi
+        fi
+        # Behind an IOMMU: isolation on, and no driver's DMA refused.
+        if [ "$verdict" = PASS ] && [[ "$args" == *intel-iommu* ]]; then
+            if ! grep -q "DMA isolation: on" "$log"; then
+                verdict="FAIL: DMA isolation did not switch on"
+            elif grep -q "IOMMU blocked a DMA\|IOMMU .*timed out" "$log"; then
+                verdict="FAIL: $(grep -m1 'IOMMU blocked a DMA\|IOMMU .*timed out' "$log")"
             fi
         fi
         # The Windows-like disk: every partition mounted, wherever it is.

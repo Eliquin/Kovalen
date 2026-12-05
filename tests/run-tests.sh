@@ -61,6 +61,26 @@ EXTRA_QEMU_ARGS=()
 if [ "${TEST_UEFI:-0}" = 1 ]; then
     EXTRA_QEMU_ARGS=(-drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}")
 fi
+# Set TEST_IOMMU=1 for the same run behind an IOMMU: a q35 machine (the
+# chipset with PCI Express; the old "pc" one can't have an IOMMU) with an
+# Intel VT-d unit in front of every device, so every driver's DMA goes
+# through the kernel's IOMMU page tables (src/drivers/iommu/). The unit
+# must come before the devices it guards. QEMU's "edu" teaching device is
+# added too: a device no driver claims, which the isolation test
+# (iommu_test.c) tells to write where it may not. Its default DMA address
+# mask is 28 bits; ours is all 64. It goes in LAST, so every other device
+# keeps the slot (and so the legacy interrupt line) it has without it: on
+# a shifted layout the polled NVMe controller shares IRQ 10 with the AHCI
+# disks and its unclaimed interrupts get the line masked.
+# Set TEST_MACHINE to choose the machine yourself (default: pc).
+MACHINE="${TEST_MACHINE:-pc}"
+IOMMU_ARGS=()
+EDU_ARGS=()
+if [ "${TEST_IOMMU:-0}" = 1 ]; then
+    MACHINE="${TEST_MACHINE:-q35}"
+    IOMMU_ARGS=(-device "intel-iommu${TEST_IOMMU_OPTIONS:+,${TEST_IOMMU_OPTIONS}}")
+    EDU_ARGS=(-device edu,dma_mask=0xffffffffffffffff)
+fi
 if [ -w /dev/kvm ]; then
     ACCEL=(-enable-kvm -cpu host)
 elif [ -n "${TEST_CPU:-}" ]; then
@@ -156,6 +176,13 @@ if [ -n "${MKFS}" ] && command -v mtype >/dev/null 2>&1; then
                 -device usb-storage,drive=usbfat,bus=xhci.0)
     HAVE_USB_FAT=1
 fi
+# Behind the IOMMU, a USB mouse too: its reports arrive by DMA through
+# an interrupt endpoint's ring, another kind of transfer that must work.
+HAVE_USB_MOUSE=0
+if [ "${TEST_IOMMU:-0}" = 1 ] && [[ " ${DISK_ARGS[*]} " == *"qemu-xhci,id=xhci"* ]]; then
+    DISK_ARGS+=(-device usb-mouse,bus=xhci.0)
+    HAVE_USB_MOUSE=1
+fi
 if [ ! -s "${WINDOWS_DISK}" ]; then
     echo "note: no NTFS/exFAT test disk (needs mkntfs, ntfs-3g, mkfs.exfat); skipping it" >&2
 fi
@@ -192,9 +219,9 @@ else
 fi
 
 timeout "${TIMEOUT_SECONDS}" qemu-system-x86_64 \
-    -M pc -m 256M "${ACCEL[@]}" "${EXTRA_QEMU_ARGS[@]}" \
+    -M "${MACHINE}" -m 256M "${IOMMU_ARGS[@]}" "${ACCEL[@]}" "${EXTRA_QEMU_ARGS[@]}" \
     -netdev "user,id=net0${HOSTFWD}" -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
-    -cdrom "${ISO}" -boot d "${DISK_ARGS[@]}" "${AUDIO_ARGS[@]}" \
+    -cdrom "${ISO}" -boot d "${DISK_ARGS[@]}" "${AUDIO_ARGS[@]}" "${EDU_ARGS[@]}" \
     -display none \
     -serial "file:${LOG}" \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
@@ -309,6 +336,25 @@ if [ "${STATUS}" = 33 ]; then
     diskman_volume_ok "${DISKMAN_GPT}" 2048 409600 LEARNOSGPT "Disks manager (GPT)" || exit 1
     diskman_volume_ok "${DISKMAN_MBR}" 2048 819200 LEARNOSMBR "Disks manager (MBR)" || exit 1
     echo "==> host check: fsck.fat finds both volumes clean (one grown); the files read back"
+fi
+
+# Behind the IOMMU: no driver's DMA may have been refused. The only
+# refusals allowed are the edu device's ("Other device"), which the
+# isolation test provokes on purpose; and no unit may have timed out.
+if [ "${STATUS}" = 33 ] && [ "${TEST_IOMMU:-0}" = 1 ]; then
+    if ! grep -aq "DMA isolation: on" "${LOG}"; then
+        echo "==> the IOMMU run did not switch DMA isolation on" >&2
+        exit 1
+    fi
+    if grep -a "IOMMU blocked a DMA\|IOMMU .*timed out" "${LOG}" | grep -av "(Other device)"; then
+        echo "==> THE IOMMU REFUSED A DRIVER'S DMA (or a unit stopped answering); see above" >&2
+        exit 1
+    fi
+    if [ "${HAVE_USB_MOUSE}" = 1 ] && ! grep -aq "USB mouse: 0627:0001" "${LOG}"; then
+        echo "==> the USB mouse was not set up behind the IOMMU" >&2
+        exit 1
+    fi
+    echo "==> host check: every driver worked behind the IOMMU; only the test device was stopped"
 fi
 
 case "${STATUS}" in

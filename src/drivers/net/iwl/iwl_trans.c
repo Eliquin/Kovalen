@@ -42,7 +42,7 @@
 #include "drivers/pci.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
-#include "mm/pmm.h"
+#include "mm/dma.h"
 #include "mm/memory.h"
 #include "net/wifi/wifi_log.h"
 #include "net/wifi/ieee80211.h"
@@ -135,10 +135,11 @@ void iwl_write_prph(struct iwl *d, uint32_t addr, uint32_t value)
 
 /*
  * Every block the card may read or write. Physically contiguous pages
- * from the page allocator, zeroed, never crossing a 4 GiB line (the
- * card's DMA engines can't handle a piece that does), recorded so that
- * iwl_dma_check() can vouch for any address before it goes into a
- * descriptor.
+ * from the DMA allocator (mm/dma.h: with an IOMMU, mapped for this card
+ * alone, and dma->phys is the address the CARD uses), zeroed, never
+ * crossing a 4 GiB line (the card's DMA engines can't handle a piece that
+ * does), recorded so that iwl_dma_check() can vouch for any address
+ * before it goes into a descriptor.
  */
 bool iwl_dma_alloc(struct iwl *d, struct iwl_dma *dma, size_t bytes, const char *what)
 {
@@ -156,8 +157,9 @@ bool iwl_dma_alloc(struct iwl *d, struct iwl_dma *dma, size_t bytes, const char 
         wifi_log(KLOG_FAIL, "iwl: too many DMA blocks (for %s)", what);
         return false;
     }
-    phys_addr_t phys = pmm_alloc_pages(pages);
-    if (phys == PHYS_NULL) {
+    phys_addr_t phys;
+    void *virt = dma_alloc_coherent(d->pci, pages * PAGE_SIZE, 0, &phys);
+    if (virt == NULL) {
         wifi_log(KLOG_FAIL, "iwl: no %zu contiguous pages of memory for %s", pages, what);
         return false;
     }
@@ -165,19 +167,20 @@ bool iwl_dma_alloc(struct iwl *d, struct iwl_dma *dma, size_t bytes, const char 
     if ((phys >> 32) != (last >> 32)) {
         /* Rare (only a block straddling 4 GiB): try once more, keeping the
          * bad block meanwhile so it isn't handed out again. */
-        phys_addr_t again = pmm_alloc_pages(pages);
-        pmm_free_pages(phys, pages);
-        phys = again;
+        phys_addr_t again_phys;
+        void *again = dma_alloc_coherent(d->pci, pages * PAGE_SIZE, 0, &again_phys);
+        dma_free_coherent(virt, pages * PAGE_SIZE);
+        virt = again;
+        phys = again_phys;
         last = phys + pages * PAGE_SIZE - 1;
-        if (phys == PHYS_NULL || (phys >> 32) != (last >> 32)) {
-            if (phys != PHYS_NULL)
-                pmm_free_pages(phys, pages);
+        if (virt == NULL || (phys >> 32) != (last >> 32)) {
+            dma_free_coherent(virt, pages * PAGE_SIZE);
             wifi_log(KLOG_FAIL, "iwl: memory for %s crosses a 4 GiB line", what);
             return false;
         }
     }
     dma->phys = phys;
-    dma->virt = phys_to_virt(phys);
+    dma->virt = virt;
     dma->size = pages * PAGE_SIZE;
     memset(dma->virt, 0, dma->size);
     d->dma_records[slot] = *dma;
@@ -194,7 +197,7 @@ void iwl_dma_free(struct iwl *d, struct iwl_dma *dma)
             memset(&d->dma_records[i], 0, sizeof d->dma_records[i]);
             break;
         }
-    pmm_free_pages(dma->phys, dma->size / PAGE_SIZE);
+    dma_free_coherent(dma->virt, dma->size);
     d->dma_pages -= dma->size / PAGE_SIZE;
     memset(dma, 0, sizeof *dma);
 }

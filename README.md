@@ -199,6 +199,11 @@ understand all of it.
   volumes there.)
   Programs use files through system calls; `fsck` checks and repairs a
   volume; `shutdown` writes everything and powers off through ACPI
+- **DMA isolation** with an Intel IOMMU (VT-d) when the machine has one:
+  every device with a driver can copy only to and from the memory its
+  driver gave it, and devices without a driver are blocked once the boot
+  is over. The boot menu's *DMA isolation off* entry (`iommu=off`) leaves
+  the IOMMU untouched
 - **Disks**, a disk manager (Applications > Disks, or `disks` in the
   launcher): every disk with a map of its partitions and free space, and a
   table of volumes (label, type, file system, size, use, mount point).
@@ -576,6 +581,10 @@ Read the files in the order the computer runs them:
 | 142 | `src/security/security.h`, `policy.c`, `src/abi/security.h` | **Execution control:** one choke point for every program start, the check made on the open file the bytes are then read from, places tied to their disk, a spelling that can only lose trust, refusals logged at a bounded rate |
 | 143 | `src/security/store.c`, `service.c`, `user/programs/securityd.c` | **A protected service:** a store guarded by a marker the file system finds under any spelling, one request slot with a deadline, stopping a service that does not answer before writing in its place, a keeper that gives up loudly |
 | 144 | `src/security/throttle.c`, `events.c`, `user/programs/login.c` | **Waiting after wrong passwords:** keyed buckets nobody can flush, one check of a name at a time, a countdown on the login screen, a forced change of a well-known password; a security log that a program can add to but never forge |
+| 145 | `src/mm/dma.h`, `dma.c`, `dma_test.c` | **Memory a device may use:** why a driver asks for "DMA memory" instead of plain pages, the device address next to the CPU's pointer, mapping a buffer for one direction only, refusing overlaps |
+| 146 | `src/drivers/iommu/dmar.h`, `dmar.c` | **Finding the IOMMU:** the ACPI DMAR table read without trusting a length, device scopes walked through PCI bridges, the firmware's reserved regions (RMRR) |
+| 147 | `src/drivers/iommu/iommu_pt.h`, `iommu_pt.c` | **A device's page tables:** the same idea as the CPU's, read by the IOMMU; read/write bits, large pages, all-or-nothing mapping, flushing the CPU cache when the IOMMU can't see it |
+| 148 | `src/drivers/iommu/iommu.h`, `iommu.c`, `iommu_test.c` | **DMA isolation (Intel VT-d):** root and context tables, one domain per device, pass-through while firmware's devices are taken over, invalidation with time limits, reading faults; a test where a device tries to write outside its memory and is stopped |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -903,19 +912,27 @@ model with SMEP/SMAP/UMIP (when KVM isn't available), or `TEST_SMP=4` to give
 the machine 4 processors (they really run at the same time: QEMU uses one
 host thread per processor).
 
+`make test` boots the test ISO twice: on a plain PC (`make test-plain`),
+and on a q35 machine with an Intel IOMMU and QEMU's `edu` test device
+(`make test-iommu`). The second run proves that every driver still works
+when each device may reach only its own memory, and a test makes the
+`edu` device write outside its memory to see the IOMMU stop it.
+
 **The hardware matrix** tests the whole boot, not the parts:
 
 ```bash
 make hw-matrix
 ```
 
-It boots the normal system (no test mode) on 42 virtual machines - 64 MB
+It boots the normal system (no test mode) on 46 virtual machines - 64 MB
 and 4 GB of RAM, BIOS and UEFI, 2, 4 and 8 CPUs, old and new CPU models, no ACPI,
 no HPET, no PS/2 controller, no screen, VMware's and other graphics cards,
 a Full HD screen, another chipset (q35), sound cards (one, two, one
 without a codec), no disk, an empty disk, a disk of
 random bytes, a GPT disk, a broken partition table, no network card, an
-unsupported one (RTL8139) and two, the *console only*
+unsupported one (RTL8139) and two, an IOMMU (Intel VT-d: a laptop-like
+machine, one without pass-through, one with 48-bit addresses and caching
+mode, one with 4 GB), the *console only*
 menu entry, a boot disk without the desktop - and checks from each
 serial log that the boot finished without a crash report and the session
 ended where it should: the desktop holding the screen (and still running
