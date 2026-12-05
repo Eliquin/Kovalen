@@ -70,7 +70,6 @@
 
 #define APP_TITLE        "Settings"
 #define OS_NAME          "LearnOS"
-#define OS_VERSION       "0.1 alpha"
 
 /* ------------------------------------------------------------- model.c -- */
 

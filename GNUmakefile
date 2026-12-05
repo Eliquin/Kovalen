@@ -164,11 +164,27 @@ build/obj/%.o: src/%.c GNUmakefile
 # SOURCE_DATE_EPOCH (if set) makes the date reproducible, as for any other
 # reproducible build; otherwise it is the time of building.
 BUILD_DATE = $(shell date -u $(if $(SOURCE_DATE_EPOCH),-d @$(SOURCE_DATE_EPOCH)) '+%Y-%m-%d %H:%M UTC')
-build/obj/boot/build_info.o: src/boot/build_info.c \
+#
+# The kernel's name (PLAN.md section 6, "Versioning"): an element of the
+# periodic table, then how many commits the repository has. The element
+# changes only when the owner decides (edit KERNEL_ELEMENT; American
+# spelling); the number rises by itself with every commit. Without git
+# (a copied tree) the number is 0. build/kernel_name.txt is rewritten only
+# when the name changes, so a new commit rebuilds build_info.o and nothing
+# else.
+KERNEL_ELEMENT := Helium
+KERNEL_COMMITS = $(shell git rev-list --count HEAD 2>/dev/null || echo 0)
+KERNEL_NAME = $(KERNEL_ELEMENT)-$(KERNEL_COMMITS)
+build/kernel_name.txt: FORCE
+	@mkdir -p build
+	@echo "$(KERNEL_NAME)" | cmp -s - $@ || echo "$(KERNEL_NAME)" > $@
+
+build/obj/boot/build_info.o: src/boot/build_info.c build/kernel_name.txt \
                              $(filter-out build/obj/boot/build_info.o,$(OBJECTS)) GNUmakefile
 	@mkdir -p $(dir $@)
-	@echo "  CC   $< ($(BUILD_DATE))"
-	@gcc $(CFLAGS) -DLEARNOS_BUILD_DATE='"$(BUILD_DATE)"' -c $< -o $@
+	@echo "  CC   $< ($(shell cat build/kernel_name.txt), $(BUILD_DATE))"
+	@gcc $(CFLAGS) -DLEARNOS_BUILD_DATE='"$(BUILD_DATE)"' \
+	    -DLEARNOS_KERNEL_NAME='"$(shell cat build/kernel_name.txt)"' -c $< -o $@
 
 # --- step 2: assembly file -> object file -----------------------------------
 build/obj/%.asm.o: src/%.asm GNUmakefile

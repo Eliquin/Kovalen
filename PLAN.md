@@ -568,6 +568,26 @@ stops them:
 
 ---
 
+### Versioning
+
+The kernel's name is an element of the periodic table and the number of
+commits in the repository: **`Helium-166`**.
+
+- **The element** names the current generation. It moves to the next
+  element in order of atomic number (Hydrogen, Helium, Lithium,
+  Beryllium, ...) only when the owner decides; nobody else bumps it.
+  American spelling (Aluminum, Cesium, Sulfur), capitalized, never the
+  chemical symbol. It is set in one place: `KERNEL_ELEMENT` in
+  GNUmakefile.
+- **The number** is `git rev-list --count HEAD` at build time (merge
+  commits included). It rises by itself with every commit and is the
+  same on every machine. A tree built without git says `Helium-0`.
+- One string, made by the build (`learnos_kernel_name`,
+  src/boot/build_info.c), is what the boot screen, the boot log, `info`,
+  crash reports and Settings > About show.
+- The stage names (v0.2, v0.2.1, v0.3) stay the plan's milestones in this
+  file and ROADMAP; they are not part of the kernel's name.
+
 ## 7. Reusing existing code
 
 LearnOS writes its own **layers 0-2**: the kernel, the drivers, the

@@ -2,7 +2,7 @@
  * boot_screen.h - the picture you see while LearnOS starts.
  *
  *   +--------------------------------------------------------------+
- *   |  L E A R N O S   (big striped logo)   |  v0.1-dev (stage 8)   |
+ *   |  L E A R N O S   (big striped logo)   |  Helium-166           |
  *   |                                       |  x86_64 kernel        |
  *   |                                       |  Build 2026-12-03 ... |
  *   |  ==========================================================  |

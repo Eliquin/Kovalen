@@ -683,9 +683,14 @@ KTEST(tcp_buffers_are_bounded_both_ways)
     inject(80, k.port, 2801, k.our_seq, F_ACK, 0, NULL, 0, data + 2800, 1400);
     KCHECK_EQ(k.s->tcp.rbuf_len, 4096);
     KCHECK(take(&ack, WAIT_MS));
-    struct seen later;
-    while (take(&later, 50))
-        ack = later;                            /* the last one counts */
+    /* The last one counts. Wait for it by what it says, not by a pause:
+     * on a busy machine the acks can come more than 50 ms apart. */
+    uint64_t until = timer_uptime_ms() + WAIT_MS;
+    while (ack.ack != 1 + 4096 && timer_uptime_ms() < until) {
+        struct seen later;
+        if (take(&later, 50))
+            ack = later;
+    }
     KCHECK_EQ(ack.ack, 1 + 4096);
     KCHECK_EQ(ack.window, 0);                   /* full */
     /* Reading opens the window again: a window update goes out. */

@@ -2,7 +2,7 @@
  * page_about.c - About: what this computer and this LearnOS are.
  *
  * Where each fact comes from:
- *   kernel version,   the shell's `info` command, run once in the hidden
+ *   kernel name,      the shell's `info` command, run once in the hidden
  *   build date,       shell (shell.c) when the page is first shown - no
  *   machine           system call tells them. Until it answers (a moment)
  *                     those rows show a spinner; the rest of the page is
@@ -38,7 +38,7 @@ enum {
     ROW_DISKS, ROW_NETWORK, ROW_SOUND, ROW_UPTIME, ROW_PROGRAMS, ROW_LOG, ROW_COUNT
 };
 static const char *const labels[ROW_COUNT] = {
-    "LearnOS", "Kernel", "Machine", "Processor", "Processor cores", "Memory", "Screen",
+    "LearnOS", "Built", "Machine", "Processor", "Processor cores", "Memory", "Screen",
     "Disks", "Network adapter", "Sound device", "Running for", "Programs", "Kernel log",
 };
 #define VALUE_MAX 96
@@ -157,12 +157,10 @@ static bool compose(void)
 {
     char fresh[ROW_COUNT][VALUE_MAX];
     memset(fresh, 0, sizeof fresh);     /* compared whole, below */
-    snprintf(fresh[ROW_VERSION], VALUE_MAX, "%s \xC2\xB7 x86-64", OS_VERSION);
-    if (info_state == INFO_KNOWN && kernel_version[0] != '\0')
-        snprintf(fresh[ROW_KERNEL], VALUE_MAX, "%s, built %s", kernel_version,
-                 build_date[0] ? build_date : "on an unknown date");
-    else
-        strlcpy(fresh[ROW_KERNEL], info_value(""), VALUE_MAX);
+    /* The kernel's name ("Helium-166": an element, then the number of
+     * commits - PLAN.md, "Versioning") and when it was built. */
+    strlcpy(fresh[ROW_VERSION], info_value(kernel_version), VALUE_MAX);
+    strlcpy(fresh[ROW_KERNEL], info_value(build_date), VALUE_MAX);
     strlcpy(fresh[ROW_MACHINE], info_value(machine), VALUE_MAX);
     strlcpy(fresh[ROW_PROCESSOR], cpu_model, VALUE_MAX);
 
@@ -308,8 +306,13 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     bool room = w >= 460;               /* else the button goes under the card */
     int32_t text_w = w - 140 - (room ? bw + CARD_PAD : 0);
     gfx_draw_text(s, fonts.large, x + 120, y + 26, OS_NAME, COLOR_TEXT);
+    char version_line[80];
+    if (info_state == INFO_KNOWN && kernel_version[0] != '\0')
+        snprintf(version_line, sizeof version_line, "Kernel %s \xC2\xB7 x86-64", kernel_version);
+    else
+        strlcpy(version_line, "x86-64", sizeof version_line);
     gfx_draw_text(s, fonts.normal, x + 122, y + 26 + fonts.large->line_height + 2,
-                  "Version " OS_VERSION " \xC2\xB7 x86-64", COLOR_TEXT_2);
+                  version_line, COLOR_TEXT_2);
     gfx_draw_text_wrapped(s, fonts.small, gfx_rect_make(x + 122, y + 84, text_w, 34),
                           "A small operating system written to learn how they work, every "
                           "part of it.", GFX_ALIGN_LEFT, COLOR_TEXT_3);
@@ -328,7 +331,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     int32_t top = y;
     y = draw_table(s, x, y, w, labels, texts, ROW_COUNT);
     if (info_state == INFO_ASKING || info_state == INFO_NOT_ASKED) {
-        static const int waiting[] = { ROW_KERNEL, ROW_MACHINE };
+        static const int waiting[] = { ROW_VERSION, ROW_KERNEL, ROW_MACHINE };
         for (size_t i = 0; i < sizeof waiting / sizeof waiting[0]; i++)
             draw_spinner(s, (float)(x + w - CARD_PAD - 9),
                          (float)(top + waiting[i] * ROW_H + ROW_H / 2), 7.0f);

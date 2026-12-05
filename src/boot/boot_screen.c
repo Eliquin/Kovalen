@@ -116,7 +116,7 @@ static bool compute_layout(void)
     layout.margin_cols = layout.cols >= 60 ? 2 : 1;
     layout.margin = (int64_t)layout.margin_cols * layout.cell_w;
 
-    ksnprintf(info_lines[0], sizeof info_lines[0], "v%s", LEARNOS_VERSION);
+    ksnprintf(info_lines[0], sizeof info_lines[0], "%s", LEARNOS_VERSION);
     ksnprintf(info_lines[1], sizeof info_lines[1], "x86_64 learning kernel");
     ksnprintf(info_lines[2], sizeof info_lines[2], "Build %s", learnos_build_date);
     int64_t info_w = 0;

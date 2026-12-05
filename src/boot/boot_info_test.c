@@ -9,6 +9,7 @@
 #include "test/ktest.h"
 #include "boot/boot_info.h"
 #include "lib/string.h"
+#include "boot/build_info.h"
 
 KTEST(cmdline_matches_whole_words_only)
 {
@@ -45,4 +46,26 @@ KTEST(cmdline_copy_never_cuts_a_word_in_half)
 
     /* A zero-sized buffer is left alone. */
     KCHECK_EQ(boot_cmdline_copy(out, 0, "x"), 0);
+}
+
+/* The kernel's name (PLAN.md, "Versioning"): an element of the periodic
+ * table, capitalized and spelled out, a dash, then the number of commits. */
+KTEST(the_kernel_name_is_an_element_and_a_commit_count)
+{
+    static const char *const elements[] = {
+        "Hydrogen", "Helium", "Lithium", "Beryllium", "Boron", "Carbon", "Nitrogen",
+        "Oxygen", "Fluorine", "Neon",
+    };
+    const char *name = learnos_kernel_name;
+    const char *dash = strchr(name, '-');
+    KCHECK(dash != NULL);
+    bool known = false;
+    for (size_t i = 0; i < sizeof elements / sizeof elements[0]; i++)
+        if ((size_t)(dash - name) == strlen(elements[i]) &&
+            memcmp(name, elements[i], strlen(elements[i])) == 0)
+            known = true;
+    KCHECK(known);
+    KCHECK(dash[1] >= '0' && dash[1] <= '9');
+    for (const char *p = dash + 1; *p; p++)
+        KCHECK(*p >= '0' && *p <= '9');
 }
