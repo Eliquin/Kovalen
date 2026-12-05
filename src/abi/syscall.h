@@ -276,6 +276,8 @@ struct port_message_info {
  *                                     the end of the stream / an error
  *                          WRITABLE = room to send; a connect finished
  *                          HUNG_UP  = the connection is over
+ *   sound stream           WRITABLE = a quarter of its buffer is free
+ *     (abi/audio.h)
  *   anything else          never ready (only INVALID if not a handle)
  */
 struct handle_wait {

@@ -1002,6 +1002,99 @@ static void test_hwinfo(void)
         EXPECT(smbios.system_serial[0], 0);
 }
 
+/* SYS_AUDIO's streams and programs (abi/audio.h): every bad argument.
+ * (audiotest checks the old operations and what the streams do.) */
+static void test_audio_streams(void)
+{
+    struct audio_stream_config good = {
+        .format = AUDIO_FORMAT_S16, .channels = 2, .rate = 48000, .volume = 0,
+    };
+    struct audio_stream_config c;
+#define BAD_CONFIG(field, value)                                        \
+    do {                                                                \
+        c = good;                                                       \
+        c.field = value;                                                \
+        EXPECT(audio_stream_open(&c), -EINVAL);                         \
+    } while (0)
+    BAD_CONFIG(format, 0);
+    BAD_CONFIG(format, AUDIO_FORMAT_F32 + 1);
+    BAD_CONFIG(channels, 0);
+    BAD_CONFIG(channels, 3);
+    BAD_CONFIG(rate, AUDIO_STREAM_RATE_MIN - 1);
+    BAD_CONFIG(rate, AUDIO_STREAM_RATE_MAX + 1);
+    BAD_CONFIG(buffer_ms, AUDIO_STREAM_BUFFER_MS_MIN - 1);
+    BAD_CONFIG(buffer_ms, AUDIO_STREAM_BUFFER_MS_MAX + 1);
+    BAD_CONFIG(volume, 101);
+    BAD_CONFIG(flags, AUDIO_STREAM_CONFIG_FLAGS + 1);
+    BAD_CONFIG(reserved[0], 1);
+#undef BAD_CONFIG
+    EXPECT(syscall3(SYS_AUDIO, AUDIO_STREAM_OPEN, KERNEL_ADDRESS, 0), -EFAULT);
+    EXPECT(syscall3(SYS_AUDIO, AUDIO_STREAM_OPEN, UNMAPPED, 0), -EFAULT);
+    EXPECT(syscall3(SYS_AUDIO, AUDIO_STREAM_OPEN, NONCANONICAL, 0), -EFAULT);
+    EXPECT(syscall3(SYS_AUDIO, AUDIO_STREAM_OPEN, &good, 1), -EINVAL);
+    EXPECT(syscall4(SYS_AUDIO, AUDIO_STREAM_OPEN, &good, 0, 1), -EINVAL);
+    EXPECT(syscall5(SYS_AUDIO, AUDIO_STREAM_OPEN, (uint64_t)&good, 0, 0, 1), -EINVAL);
+
+    int s = audio_stream_open(&good);
+    EXPECT(s >= 0, 1);
+    int16_t frame[2] = { 0, 0 };
+    struct audio_stream_status st;
+    /* Not a stream: a bad handle, another kind of handle, a huge number. */
+    int pipe_ends[2];
+    EXPECT(pipe_create(pipe_ends, 0), 0);
+    EXPECT(audio_stream_write(-1, frame, 4, 0), -EBADF);
+    EXPECT(audio_stream_write(4096, frame, 4, 0), -EBADF);
+    EXPECT(audio_stream_write(pipe_ends[1], frame, 4, 0), -EBADF);
+    EXPECT(syscall5(SYS_AUDIO, AUDIO_STREAM_WRITE, (1ull << 32) | (uint64_t)s, (uint64_t)frame, 4, 0), -EBADF);
+    EXPECT(audio_stream_pause(pipe_ends[0], true), -EBADF);
+    EXPECT(audio_stream_flush(-1, 0), -EBADF);
+    EXPECT(audio_stream_drain(-1, 0), -EBADF);
+    EXPECT(audio_stream_volume(-1, 0, false), -EBADF);
+    EXPECT(audio_stream_status(-1, &st), -EBADF);
+    handle_close(pipe_ends[0]);
+    handle_close(pipe_ends[1]);
+    /* WRITE: whole frames, real memory, known flags. */
+    EXPECT(audio_stream_write(s, frame, 3, 0), -EINVAL);
+    EXPECT(audio_stream_write(s, frame, 4, 2), -EINVAL);
+    EXPECT(audio_stream_write(s, (void *)KERNEL_ADDRESS, 4, 0), -EFAULT);
+    EXPECT(audio_stream_write(s, (void *)NONCANONICAL, 4, 0), -EFAULT);
+    EXPECT(audio_stream_write(s, (void *)UNMAPPED, 4, 0), -EFAULT);
+    EXPECT(audio_stream_write(s, frame, UINT64_MAX & ~3ull, 0), -EFAULT);
+    EXPECT(audio_stream_write(s, frame, 0, 0), 0);
+    /* The other operations: arguments in range, unused ones 0. */
+    EXPECT(syscall3(SYS_AUDIO, AUDIO_STREAM_PAUSE, s, 2), -EINVAL);
+    EXPECT(syscall4(SYS_AUDIO, AUDIO_STREAM_PAUSE, s, 1, 1), -EINVAL);
+    EXPECT(audio_stream_flush(s, AUDIO_FADE_MAX_MS + 1), -EINVAL);
+    EXPECT(syscall4(SYS_AUDIO, AUDIO_STREAM_FLUSH, s, 0, 1), -EINVAL);
+    EXPECT(audio_stream_drain(s, AUDIO_DRAIN_MAX_MS + 1), -EINVAL);
+    EXPECT(syscall5(SYS_AUDIO, AUDIO_STREAM_DRAIN, s, 0, 0, 1), -EINVAL);
+    EXPECT(audio_stream_volume(s, 101, false), -EINVAL);
+    EXPECT(syscall4(SYS_AUDIO, AUDIO_STREAM_VOLUME, s, 50, 2), -EINVAL);
+    EXPECT(syscall5(SYS_AUDIO, AUDIO_STREAM_VOLUME, s, 50, 0, 1), -EINVAL);
+    EXPECT(audio_stream_status(s, (void *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(audio_stream_status(s, (void *)UNMAPPED), -EFAULT);
+    EXPECT(audio_stream_status(s, (void *)0x400000), -EFAULT);     /* our code: read-only */
+    EXPECT(syscall4(SYS_AUDIO, AUDIO_STREAM_STATUS, s, &st, 1), -EINVAL);
+    EXPECT(audio_stream_status(s, &st), 0);
+    EXPECT(st.reserved[0] | st.reserved[6], 0);
+    EXPECT(handle_close(s), 0);
+    EXPECT(audio_stream_status(s, &st), -EBADF);              /* closed */
+
+    /* The programs. */
+    struct audio_program list[2];
+    EXPECT(audio_programs(NULL, 0) >= 0, 1);
+    EXPECT(audio_programs((void *)KERNEL_ADDRESS, 2), -EFAULT);
+    EXPECT(audio_programs((void *)UNMAPPED, 2), -EFAULT);
+    EXPECT(syscall4(SYS_AUDIO, AUDIO_PROGRAMS, list, 2, 1), -EINVAL);
+    EXPECT(audio_program_volume(getpid(), 101, false), -EINVAL);
+    EXPECT(syscall4(SYS_AUDIO, AUDIO_PROGRAM_VOLUME, getpid(), 50, 2), -EINVAL);
+    EXPECT(syscall5(SYS_AUDIO, AUDIO_PROGRAM_VOLUME, getpid(), 50, 0, 1), -EINVAL);
+    EXPECT(audio_program_volume(-5, 50, false), -EINVAL);
+    long r = audio_program_volume(999999999, 50, false);
+    EXPECT(r == -ESRCH || r == -EPERM, 1);          /* (-EPERM: someone else logged in) */
+    EXPECT(syscall3(SYS_AUDIO, AUDIO_OP_COUNT, 0, 0), -EINVAL);
+}
+
 int main(int argc, char **argv)
 {
     /* `syscalltest end PID`: end that program with SYS_PROCESS_END and
@@ -1063,6 +1156,7 @@ int main(int argc, char **argv)
     test_pipes_and_signals();
     test_memory();
     test_hwinfo();
+    test_audio_streams();
     printf("syscalltest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures;
 }

@@ -132,3 +132,14 @@ int audio_play_all(const void *samples, size_t bytes, bool wait_until_played)
     }
     return 0;
 }
+
+int audio_stream_open_simple(unsigned channels, unsigned rate)
+{
+    struct audio_stream_config config = {
+        .format = AUDIO_FORMAT_S16,
+        .channels = channels,
+        .rate = rate,
+        .volume = AUDIO_VOLUME_MAX,
+    };
+    return audio_stream_open(&config);
+}

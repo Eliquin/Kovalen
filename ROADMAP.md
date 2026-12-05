@@ -551,8 +551,8 @@ monolithic - see the kernel-types discussion in the project history.)
       `AUDIO_FADE_OUT` (op 5): fade the next milliseconds down and drop the
       rest, returning what was dropped, so a player pauses and skips
       without a click and can give the dropped sound back (Music).
-      Left open: recording, HDMI/DisplayPort audio, mixing several
-      programs' sound, remembering the volume across restarts, codec
+      Mixing several programs' sound: v0.3 (K8, below). Left open:
+      recording, HDMI/DisplayPort audio, remembering the volume across restarts, codec
       quirks (GPIO-switched speaker amplifiers on some laptops)
 - [x] **Disks**, a disk manager (`user/programs/disks/`, kernel side in
       `src/fs/diskman.c`, `src/block/ptable.c`, one system call `SYS_DISK`
@@ -946,3 +946,28 @@ cache figures in the Task Manager.
       callbacks and the list by hand
 - [ ] The Task Manager's Switch to / polite End task on the window list
       (K121); workspaces (K122)
+
+**A sound mixer (K8)**
+- [x] Sound streams (`SYS_AUDIO` operations 6-14, handles of kernel
+      object type 10): 16-bit or float samples, mono or stereo,
+      8000-48000 Hz, a ring of 10-2000 ms; volume and mute per stream;
+      pause, drain, flush with a fade; non-blocking writes or
+      `AUDIO_WRITE_WAIT`, writable through `SYS_HANDLE_WAIT`; a 5 ms fade
+      when a stream is closed or its program ends
+- [x] The mixer (`src/drivers/audio/mixer.c`): every stream resampled to
+      48 kHz with exact integer steps (no drift), stream x program x
+      master volume, a saturating sum (never wrap-around); 15 ms ahead
+      of the device, up to 60 ms after an underrun; underruns counted and
+      played as silence, never old sound; a null output on the timer when
+      there is no sound card
+- [x] A clock per stream: frames played, when they were heard, the
+      latency - for audio/video sync
+- [x] `AUDIO_PLAY` and the other first operations keep working through a
+      default stream per program; Music plays through a stream of its
+      own; the desktop's sound popup has a slider and mute per program
+- [x] KTESTs (`mixer_test.c`, `audio_test.c`), `audiotest`, `syscalltest`
+      cases, a silent `fuzz` entry
+
+Open (PLAN debt K115-K119): linear-interpolation resampling, per-program
+volume not on the Settings page nor remembered, LPIB granularity, the
+refill interrupt (MSI), 32 streams at most.

@@ -239,7 +239,11 @@ understand all of it.
   0-100 % on the codec's amplifier, and mute. Programs: `volume` (show,
   `volume 70`, `volume +10`, `mute`, `unmute`), `beep` (a two-note chime,
   or `beep 440`) and `play file.wav`; one system call, `SYS_AUDIO`
-  (`src/abi/audio.h`). No sound card is fine: the boot logs it and goes on
+  (`src/abi/audio.h`). A **mixer** in the kernel lets several programs
+  play at once: each opens sound streams (any rate from 8 to 48 kHz,
+  16-bit or float, mono or stereo) with its own volume, pause, drain and
+  a clock of what has been heard; the panel's sound popup has a slider
+  per program. No sound card is fine: the boot logs it and goes on
 - **Keyboard and mouse**: a PS/2 controller driver; every key (arrows,
   F-keys, keypad, Pause...), key releases and repeats, the lock LEDs, and
   keyboard layouts (US, UK, German, French, Spanish, with dead keys: ^ then
@@ -645,6 +649,7 @@ Read the files in the order the computer runs them:
 | 168 | `src/abi/memory.h`, `src/mm/fault.c`, `src/mm/user_memory.c`, `src/mm/page_cache.c`, `src/proc/process_memory.c`, `src/sync/futex.c` (keys), `src/proc/memory_test.c` | **Memory on demand:** a mapping that only reserves, a page given at the first touch; promising RAM when mapping so a program is told "no" while it still can be; a fault the kernel takes under a spinlock refused, not slept in; one page cache per file shared by every mapping and by `read`; copy-on-write; writing back through the file system's own write path; futexes keyed by the shared object, not the address |
 | 169 | `src/abi/hwinfo.h`, `src/proc/syscall_hwinfo.c`, `src/drivers/sensors/` (`msr_safe.asm`, `cpu_sensors.c`, `smbios.c`) | **Reading hardware without trusting it:** an `rdmsr` that turns a #GP into an error through the exception table; deciding from CPUID and the model which registers exist; per-CPU registers read by each CPU in its own tick; a versioned answer an older program can still read; SMBIOS parsed with every length checked (and fuzzed); serials for root only |
 | 170 | `user/programs/sysmon/` (`model.c`, `sample.c`, `diagnose.c`, `view_sensors.c`, `selftest.c`) | **The System Monitor:** raw registers into degrees, volts, MHz and watts (TjMax minus the readout, APERF/MPERF, RAPL with its 32-bit wrap); ranges with a source and an amber band; statistics and 10-minute rings; a sampler thread handing finished snapshots to the window through three buffers; testing that hand-over for torn reads |
+| 171 | `src/drivers/audio/mixer.h`, `mixer.c`, `audio.c`, `src/abi/audio.h` (STREAMS) | **A sound mixer:** a ring per stream with one writer and one reader, resampling with an integer phase so 44.1 kHz never drifts, volume curves and glides, a saturating sum; staying a few ms ahead of the hardware, underruns that play silence, a clock from the device's position, a null output when there is no card |
 
 ## Run it in VMware Workstation (Windows)
 
