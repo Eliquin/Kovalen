@@ -221,10 +221,10 @@ exit check passes, not when the list feels mostly done.
 **v0.1.x - The app wave** ✅ (December 2026) - Settings, Task
 Manager, Terminal, Paint, Calendar, TCP/UDP/DNS, Music, Photos with
 PNG/JPEG/GIF, Wi-Fi (Intel AX201 driver, WPA2-Personal; verified under
-simulation, waiting for the real card) ✅. *No new apps start after these until
+simulation; connected on the real card in v0.2) ✅. *No new apps start after these until
 v0.2 is done.*
 
-**v0.2 - Foundations and security** (in progress, December 2026; tracks K and S)
+**v0.2 - Foundations and security** ✅ (December 2026; tracks K and S). Exit check met: no "must fix in v0.2" debt open; `make test` passed twice in a row (397 KTESTs, plain and IOMMU runs); the threat model answers every item (section 5); booted and checked on the Legion (DMA isolation, the TSC clock on 12 threads, Wi-Fi connected)
 1. **Kernel audit**: every file in `src/` read for bugs, debt and risks;
    findings fixed or recorded in the debt register. (The same kind of
    audit as the Stage 8 review that produced the four fix tasks.)
@@ -363,7 +363,7 @@ confirming.
 | K83 | Each CPU's TSC is compared with the boot CPU's once, at start-up: a counter that firmware (SMM) changes later is not noticed; the clock only refuses to go backwards (it would stand still on that CPU). The Legion's 1.6 s offsets (K82) are corrected in software; writing IA32_TSC_ADJUST would make the counters themselves agree | K46 work | v0.3: TSC_ADJUST; a periodic check if hardware ever needs it |
 | K84 | ~~`many_processes_and_threads_give_back_all_kernel_memory` lost heap objects between snapshots~~ - **fixed in v0.2**: the cause was TCP sockets left in TIME_WAIT by earlier tests ending (and freeing memory) in the middle of the measurement. `tcp_end_time_wait_for_tests()` (src/net/tcp.c) ends them before both snapshots, the way tcp_test.c's `abort_leftovers` does; the leak checks also count the heap's large-block register (audit II). Full `make test` passes with the IOMMU run | K46 test runs | done |
 | K85 | ~~`ip_reassembly_is_bounded_and_times_out` raced the net thread~~ - **fixed in v0.2**: the test stamps its pieces relative to `timer_uptime_ms()`, so the net thread's `net_tick` no longer sees them as old; `ip_reassembly_expire` also never expires a slot stamped in the future | K46 test runs | done |
-| K86 | Wi-Fi (AX201) on the Legion: scanning works (24 networks), joining crashed the firmware in LINK_CONFIG (UMAC error 0x2010330F): the PHY was named and the link activated in one command. **Fixed in v0.2** the way Linux does it (PHY first on the inactive link, then activate; EDCA FIFO masks filled; KTEST `iwl_link_config_layout_and_join_order`) - to confirm on the Legion. Still open: after a firmware error the card stays dead until reboot (no firmware restart) | v0.2 Legion boot | restart: v0.3 |
+| K86 | ~~Wi-Fi (AX201): joining crashed the firmware in LINK_CONFIG~~ (UMAC error 0x2010330F: the PHY was named and the link activated in one command). **Fixed in v0.2 and confirmed on the Legion: it connects.** Now the order Linux uses (PHY first on the inactive link, then activate; EDCA FIFO masks filled; KTEST `iwl_link_config_layout_and_join_order`). Still open: after a firmware error the card stays dead until reboot (no firmware restart) | v0.2 Legion boot | restart: v0.3 |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than

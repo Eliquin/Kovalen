@@ -701,12 +701,10 @@ test guide is WIFI_TESTING.md.
 - [x] Command, TX and RX queues on the card, polled (no MSI/MSI-X yet)
 - [x] INIT, NVM (MAC address, bands, antennas), regulatory
 - [x] Active scans on 2.4 and 5 GHz (24 networks found)
+- [x] Joining a WPA2-Personal access point and connecting (after the
+      LINK_CONFIG order fix, K86)
 
-**Written, untested on the hardware**
-- [ ] Joining an access point: the first try crashed the firmware in
-      LINK_CONFIG; fixed to the order Linux uses (K86), to confirm
-- [ ] Data TX/RX through the card, the handshake over the air, DHCP
-      over Wi-Fi
+**Still to do on the hardware**
 - [ ] Restarting the firmware after it crashes (today the card stays
       off until the next boot)
 
@@ -717,7 +715,7 @@ test guide is WIFI_TESTING.md.
       encryption by the card (CCMP is done by the CPU)
 - [ ] Power saving, roaming between access points, 6 GHz, other cards
 
-## v0.2 - Foundations and security (in progress; order and exit check in PLAN.md)
+## v0.2 - Foundations and security ✅ (December 2026; order and exit check in PLAN.md)
 
 **Storage, USB and parser audit (v0.2 item 1 for `src/fs`, `src/block`, the
 drivers, input, lib, boot, shell; S6's file-system and USB part)**
