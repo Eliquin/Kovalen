@@ -235,6 +235,10 @@ build/user/bin/$(1): $(patsubst user/programs/%.c,build/user/programs/%.o,\
 endef
 $(foreach program,$(FOLDER_PROGRAMS),$(eval $(call folder_program,$(program))))
 
+# Music's self-test embeds sound files with .incbin (testdata.c): rebuild
+# it when one of them changes.
+build/user/programs/music/testdata.o: $(wildcard user/programs/music/testdata/*)
+
 # The Limine configuration with one "module_path" line per program and per
 # resource, so the bootloader loads them all (see src/proc/programs.h).
 # limine.conf may have several entries (normal, console only); every one
