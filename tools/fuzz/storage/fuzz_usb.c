@@ -69,7 +69,7 @@ bool boot_cmdline_has(const char *word)
 }
 void storage_hotplug(void) {}
 int storage_forget(struct block_device *disk) { (void)disk; return 0; }
-struct block_device *block_find(const char *name) { (void)name; return NULL; }
+bool block_exists(const char *name) { (void)name; return false; }
 int block_register(struct block_device *dev) { (void)dev; return 0; }
 int block_scan_partitions(struct block_device *disk) { (void)disk; return 0; }
 void block_log_partitions(struct block_device *disk) { (void)disk; }

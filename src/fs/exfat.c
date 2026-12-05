@@ -163,6 +163,34 @@ static int node_cluster(struct volume *v, struct node *n, uint64_t index, uint32
     return 0;
 }
 
+/*
+ * K20: does the chain under `n` end within the clusters its size needs?
+ * 0, or -EIO: a chain that goes on is a loop or damage, and walking it on
+ * every read (a file can claim a size of exabytes) would keep the reading
+ * thread busy for seconds. Checked once, when a file is opened or a
+ * directory is entered; from then on node_read never asks for a cluster
+ * past the size, so every walk is bounded by it. A size no chain on this
+ * volume could have is damage too. A chain that ends early is not refused
+ * here: reading fails where it ends, as before.
+ */
+static int check_chain_length(struct volume *v, const struct node *n)
+{
+    if (n->contiguous || n->first == 0)
+        return 0;                           /* no chain to follow */
+    uint64_t limit = (n->size + v->cluster_size - 1) >> v->cluster_shift;
+    if (limit > v->cluster_count)
+        return -EIO;
+    uint32_t c = n->first;
+    for (uint64_t i = 0; valid_cluster(v, c); i++) {
+        if (i == limit)
+            return -EIO;
+        int err = fat_next(v, c, &c);
+        if (err < 0)
+            return err;
+    }
+    return 0;
+}
+
 static long node_read(struct volume *v, struct node *n, uint64_t offset, void *buffer,
                       size_t size)
 {
@@ -390,7 +418,9 @@ static int walk(struct volume *v, const char *path, struct node *out)
         }
         if (err == 1) {
             *out = f->node;
-            err = 0;
+            /* A directory is checked before it is searched or listed;
+             * a file when it is opened (exfat_open). */
+            err = out->dir ? check_chain_length(v, out) : 0;
         } else if (err == 0) {
             err = -ENOENT;
         }
@@ -411,6 +441,8 @@ static int exfat_open(struct filesystem *fs, const char *path, unsigned flags,
     if (n == NULL)
         return -ENOMEM;
     int err = walk(volume_of(fs), path, n);
+    if (err == 0 && !n->dir)
+        err = check_chain_length(volume_of(fs), n);
     if (err < 0) {
         kfree(n);
         return err;

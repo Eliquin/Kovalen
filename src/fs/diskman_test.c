@@ -43,13 +43,14 @@ static void drop_disk(struct block_device *disk)
 {
     storage_lock();
     struct block_device *list[64];
-    size_t count = block_list(list, 64);
+    size_t count = block_get_all(list, 64);
     for (size_t i = 0; i < count; i++) {
         char path[FILE_PATH_MAX];
         if ((list[i] == disk || list[i]->parent == disk) &&
             storage_mount_point(list[i], path) == 0)
             storage_unmount_locked(path);
     }
+    block_put_all(list, count);
     storage_unlock();
     block_remove_partitions(disk);
     block_unregister(disk);
@@ -472,7 +473,7 @@ KTEST(diskman_mbr_holds_four_primary_partitions)
     KCHECK_EQ(diskman_describe("ktdm4", l), 0);
     KCHECK_EQ(l->info.table, DISK_TABLE_GPT);
     KCHECK_EQ(l->info.partition_count, 0);
-    KCHECK(block_find("ktdm4p1") == NULL);
+    KCHECK(!block_exists("ktdm4p1"));
     kfree(l);
     drop_disk(disk);
 }
@@ -550,10 +551,14 @@ KTEST(diskman_leaves_mounted_volumes_alone_unless_asked)
     RUN_EQ(r, -EBUSY);
     vfs_close(f);
     char where[FILE_PATH_MAX];
-    KCHECK_EQ(storage_mount_point(block_find("ktdm6p1"), where), 0);   /* still */
+    struct block_device *p1 = block_get("ktdm6p1");
+    KCHECK(p1 != NULL);
+    int mounted = storage_mount_point(p1, where);
+    block_put(p1);
+    KCHECK_EQ(mounted, 0);                              /* still */
     /* With nothing open, it is unmounted, then deleted. */
     RUN_EQ(r, 0);
-    KCHECK(block_find("ktdm6p1") == NULL);
+    KCHECK(!block_exists("ktdm6p1"));
     struct file_info info;
     KCHECK(vfs_stat(file, &info) < 0);
     drop_disk(disk);
@@ -576,7 +581,7 @@ KTEST(diskman_protects_other_systems_partitions)
     r.start = 101 * MIB;
     r.sectors = 100 * MIB;
     RUN_EQ(r, 0);
-    struct block_device *p2 = block_find("ktdm7p2");
+    struct block_device *p2 = block_get("ktdm7p2");
     KCHECK(p2 != NULL);
     uint8_t *s = kzalloc(512);
     KCHECK(s != NULL);
@@ -598,6 +603,7 @@ KTEST(diskman_protects_other_systems_partitions)
     RUN_EQ(r, -EACCES);
     KCHECK_EQ(block_read(p2, 0, 1, s), 0);
     KCHECK_EQ(memcmp(s + 3, "-FVE-FS-", 8), 0);         /* untouched */
+    block_put(p2);
     r = request(DISK_OP_DELETE, "ktdm7");
     r.number = 1;
     RUN_EQ(r, -EACCES);
@@ -767,7 +773,7 @@ KTEST(diskman_merges_two_partitions)
     KCHECK_EQ(l->info.partition_count, 1);
     KCHECK_EQ(part_of(l, 1)->sectors, 509 * MIB);
     KCHECK_EQ(part_of(l, 1)->fs_bytes, 509 * MIB * 512);
-    KCHECK(block_find("ktdmap2") == NULL);
+    KCHECK(!block_exists("ktdmap2"));
     KCHECK_EQ(check_part("ktdma", 1, false), 0);
     KCHECK_EQ(mount_part("ktdma", 1, path), 0);
     KCHECK(file_intact(path, "keep.bin"));
@@ -1017,7 +1023,7 @@ KTEST(disks_program_passes_its_selftest)
 static struct block_device *marked_disk(const char *magic)
 {
     struct block_device *list[16];
-    size_t count = block_list(list, 16);
+    size_t count = block_get_all(list, 16);
     uint8_t *sector = kmalloc(SECTOR_SIZE);
     struct block_device *found = NULL;
     for (size_t i = 0; sector != NULL && i < count && found == NULL; i++) {
@@ -1026,6 +1032,9 @@ static struct block_device *marked_disk(const char *magic)
             block_read(d, 0, 1, sector) == 0 && memcmp(sector, magic, strlen(magic)) == 0)
             found = d;
     }
+    if (found != NULL)
+        block_hold(found);              /* the caller's reference */
+    block_put_all(list, count);
     kfree(sector);
     return found;
 }
@@ -1049,12 +1058,16 @@ KTEST(diskman_partitions_sata_disks_for_the_host_to_check)
     struct block_device *gpt = marked_disk("LEARNOS-DISKMAN-GPT");
     struct block_device *mbr = marked_disk("LEARNOS-DISKMAN-MBR");
     if (gpt == NULL || mbr == NULL) {
+        block_put(gpt);
+        block_put(mbr);
         kprintf("(no marked SATA disks: skipped) ");
         return;
     }
     char gpt_name[BLOCK_NAME_MAX], mbr_name[BLOCK_NAME_MAX], path[FILE_PATH_MAX];
     strlcpy(gpt_name, gpt->name, sizeof gpt_name);
     strlcpy(mbr_name, mbr->name, sizeof mbr_name);
+    block_put(gpt);                     /* by name from here on */
+    block_put(mbr);
 
     /* GPT: p1 200 MiB FAT32 with a file; p2 64 MiB, unformatted, named. */
     struct disk_request r = request(DISK_OP_NEW_TABLE, gpt_name);

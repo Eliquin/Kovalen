@@ -19,7 +19,7 @@
 static struct block_device *scratch_disk(void)
 {
     struct block_device *list[16];
-    size_t count = block_list(list, 16);
+    size_t count = block_get_all(list, 16);
     uint8_t *sector = kmalloc(SECTOR_SIZE);
     struct block_device *found = NULL;
     for (size_t i = 0; sector && i < count && !found; i++) {
@@ -29,6 +29,9 @@ static struct block_device *scratch_disk(void)
             memcmp(sector, SCRATCH_MAGIC, sizeof SCRATCH_MAGIC - 1) == 0)
             found = d;
     }
+    if (found != NULL)
+        block_hold(found);              /* the caller's reference */
+    block_put_all(list, count);
     kfree(sector);
     return found;
 }
@@ -78,6 +81,7 @@ KTEST(ahci_transfers_reach_the_disk)
     if (dev->ops->flush != NULL)
         KCHECK_EQ(dev->ops->flush(dev), 0);
     kfree(raw);
+    block_put(dev);
 
     /* The controller signalled completion with interrupts (QEMU always
      * routes them; the driver would still work by polling without). */

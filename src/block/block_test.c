@@ -8,6 +8,8 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "mm/kheap.h"
+#include "mm/leakcheck.h"
+#include "sched/thread.h"
 
 /* A RAM disk registered under `name`, or NULL. */
 static struct block_device *make_disk(const char *name, uint64_t sectors)
@@ -135,7 +137,9 @@ KTEST(block_names_are_unique_and_read_only_is_enforced)
     KCHECK(twin != NULL);
     KCHECK_EQ(block_register(twin), -EEXIST);
     ramdisk_destroy(twin);
-    KCHECK(block_find("ktram1") == dev);
+    struct block_device *found = block_get("ktram1");
+    block_put(found);
+    KCHECK(found == dev);
 
     uint8_t sector[SECTOR_SIZE] = { 1 };
     dev->read_only = true;
@@ -150,7 +154,7 @@ KTEST(block_names_are_unique_and_read_only_is_enforced)
     block_put_user(dev);
     KCHECK(!block_in_use(dev));
     drop_disk(dev);
-    KCHECK(block_find("ktram1") == NULL);
+    KCHECK(!block_exists("ktram1"));
 }
 
 /* Write far more than the cache holds, so dirty blocks must be written
@@ -260,7 +264,7 @@ KTEST(partitions_single_mbr)
     KCHECK(dev != NULL);
     KCHECK_EQ(block_scan_partitions(dev), 0);           /* blank: none */
     KCHECK_EQ(block_create_single_partition(dev), 0);
-    struct block_device *p = block_find("ktdisk0p1");
+    struct block_device *p = block_get("ktdisk0p1");
     KCHECK(p != NULL);
     KCHECK_EQ(p->start, 2048);
     KCHECK_EQ(p->sectors, 80 * 2048 - 2048);
@@ -278,8 +282,9 @@ KTEST(partitions_single_mbr)
     block_get_user(p);
     KCHECK_EQ(block_scan_partitions(dev), -EBUSY);
     block_put_user(p);
+    block_put(p);
     drop_disk(dev);
-    KCHECK(block_find("ktdisk0p1") == NULL);
+    KCHECK(!block_exists("ktdisk0p1"));
 }
 
 KTEST(partitions_extended_mbr_chain)
@@ -303,13 +308,16 @@ KTEST(partitions_extended_mbr_chain)
 
     /* Numbered like Linux: logical partitions from 5 on. */
     KCHECK_EQ(block_scan_partitions(dev), 3);
-    struct block_device *p1 = block_find("ktdisk1p1"), *p2 = block_find("ktdisk1p5"),
-                        *p3 = block_find("ktdisk1p6");
+    struct block_device *p1 = block_get("ktdisk1p1"), *p2 = block_get("ktdisk1p5"),
+                        *p3 = block_get("ktdisk1p6");
     KCHECK(p1 && p2 && p3);
     KCHECK_EQ(p1->start, 2048);
     KCHECK_EQ(p2->start, 20063);
     KCHECK_EQ(p2->sectors, 5000);
     KCHECK_EQ(p3->start, 30063);
+    block_put(p1);
+    block_put(p2);
+    block_put(p3);
 
     /* An EBR chain that loops back on itself must not hang the scan. */
     memset(s, 0, sizeof s);
@@ -384,15 +392,16 @@ KTEST(partitions_gpt_and_its_backup)
     KCHECK(dev != NULL);
     KCHECK_EQ(write_gpt(dev, false), 0);
     KCHECK_EQ(block_scan_partitions(dev), 2);
-    struct block_device *p2 = block_find("ktdisk2p2");
+    struct block_device *p2 = block_get("ktdisk2p2");
     KCHECK(p2 != NULL);
     KCHECK_EQ(p2->start, 8192);
     KCHECK_EQ(p2->sectors, 8192);
+    block_put(p2);
 
     /* Damage the main header: the backup copy must be used. */
     KCHECK_EQ(write_gpt(dev, true), 0);
     KCHECK_EQ(block_scan_partitions(dev), 2);
-    KCHECK(block_find("ktdisk2p1") != NULL);
+    KCHECK(block_exists("ktdisk2p1"));
 
     /* Damage both: no partitions, no crash. */
     uint8_t zero[SECTOR_SIZE] = { 0 };
@@ -418,4 +427,108 @@ KTEST(ramdisk_refuses_requests_past_its_end)
     KCHECK_EQ(d->ops->read(d, UINT64_MAX, 2, buffer), -EINVAL); /* wraps around */
     kfree(buffer);
     ramdisk_destroy(d);
+}
+
+/* ------------------------------------------------- references (K16) -- */
+
+struct unregister_job {
+    struct block_device *disk;
+    int                  result;
+    bool                 done;          /* __atomic: set by the thread */
+};
+
+static int unregister_thread(void *argument)
+{
+    struct unregister_job *job = argument;
+    job->result = block_unregister(job->disk);
+    __atomic_store_n(&job->done, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static bool job_done(struct unregister_job *job)
+{
+    return __atomic_load_n(&job->done, __ATOMIC_ACQUIRE);
+}
+
+/*
+ * K16: a device handed out by block_get stays valid until it is given
+ * back, even when its disk is unregistered meanwhile (a USB stick pulled
+ * out while the shell prints the list). Unregistering takes the disk and
+ * its partitions off the list at once, but waits for the references: a
+ * partition's reference counts on its disk too. Then everything - the
+ * partition device, the cached blocks - is freed.
+ */
+KTEST(block_unregister_waits_for_the_last_reference)
+{
+    struct mem_snapshot before, after;
+    mem_snapshot_now(&before);
+    struct block_device *disk = make_disk("ktref0", 80 * 2048);
+    KCHECK(disk != NULL);
+    KCHECK_EQ(block_create_single_partition(disk), 0);
+    uint8_t sector[SECTOR_SIZE];
+    memset(sector, 0xC3, sizeof sector);
+    struct block_device *part = block_get("ktref0p1");
+    struct block_device *held = block_get("ktref0");
+    KCHECK(part != NULL && held == disk);
+    KCHECK_EQ(block_write(part, 5, 1, sector), 0);
+
+    struct unregister_job job = { disk, 1, false };
+    struct thread *t = thread_create("kt unregister", unregister_thread, &job);
+    KCHECK(t != NULL);
+    /* Off the list at once: nobody can find either any more. */
+    for (int i = 0; i < 200 && block_exists("ktref0"); i++)
+        thread_sleep_ms(5);
+    bool listed = block_exists("ktref0") || block_exists("ktref0p1");
+    thread_sleep_ms(50);
+    bool early = job_done(&job);
+    /* Our references still work: the partition's memory is live, its
+     * fields intact, and it can still be read. */
+    bool live = kheap_check(part) == KHEAP_OK && strcmp(part->name, "ktref0p1") == 0 &&
+                part->parent == disk && part->unregistered;
+    memset(sector, 0, sizeof sector);
+    bool readable = block_read(part, 5, 1, sector) == 0 && sector[0] == 0xC3 &&
+                    sector[SECTOR_SIZE - 1] == 0xC3;
+    /* The disk's own reference goes: the partition's still holds it. */
+    block_put(held);
+    thread_sleep_ms(50);
+    bool early_after_disk = job_done(&job);
+    /* The last one: the partition is freed and the unregister finishes. */
+    block_put(part);
+    for (int i = 0; i < 400 && !job_done(&job); i++)
+        thread_sleep_ms(5);
+    bool finished = job_done(&job);
+    thread_join(t);
+    KCHECK(!listed);
+    KCHECK(!early);
+    KCHECK(live);
+    KCHECK(readable);
+    KCHECK(!early_after_disk);
+    KCHECK(finished);
+    KCHECK_EQ(job.result, 0);
+    ramdisk_destroy(disk);
+    /* Every heap object made for it is gone: the partition device, the
+     * cache blocks of the disk, the RAM disk. */
+    mem_settle_like(&before, 2000, &after);
+    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+}
+
+/* A partition removed by a rescan while referenced is freed by the last
+ * block_put, not by the rescan. */
+KTEST(block_rescan_defers_freeing_a_referenced_partition)
+{
+    struct block_device *disk = make_disk("ktref1", 80 * 2048);
+    KCHECK(disk != NULL);
+    KCHECK_EQ(block_create_single_partition(disk), 0);
+    struct block_device *old = block_get("ktref1p1");
+    KCHECK(old != NULL);
+    KCHECK_EQ(block_scan_partitions(disk), 1);          /* a new ktref1p1 */
+    struct block_device *fresh = block_get("ktref1p1");
+    bool replaced = fresh != NULL && fresh != old;
+    bool kept = kheap_check(old) == KHEAP_OK && old->unregistered &&
+                strcmp(old->name, "ktref1p1") == 0;
+    block_put(fresh);
+    block_put(old);
+    KCHECK(replaced);
+    KCHECK(kept);
+    drop_disk(disk);
 }

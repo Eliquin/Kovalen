@@ -11,12 +11,23 @@
  * operating system's bug. Every cluster number read from disk is checked
  * before it is used, every chain walk has an upper bound (a damaged FAT can
  * contain loops), and every error is passed back up as -EIO instead of
- * being trusted. Writes are ordered so that a crash at any point leaves at
- * worst "lost clusters" (space marked used that nobody owns), which
- * fat_check() gives back - never two files sharing data:
+ * being trusted. The bound is the chain's own expected length, not the
+ * volume's size: a file needs exactly size/cluster size clusters (rounded
+ * up), a directory at most 2 MiB worth (the spec's 65536 entries). A chain
+ * that goes on longer - a loop, or damage - is refused once, when the file
+ * is opened (chain_check_length), so a crafted stick can't keep a thread
+ * walking millions of FAT entries per read.
+ *
+ * Writes are ordered so that a crash at any point leaves at worst "lost
+ * clusters" (space marked used that nobody owns), which fat_check() gives
+ * back - never two files sharing data:
  *   - growing a file: allocate clusters, write data, then update the size;
  *   - deleting: remove the directory entry first, then free the clusters;
  *   - creating: write the long-name entries first, the short entry last.
+ * A write that FAILS (the disk full or refusing writes) gives back the
+ * clusters it took and could not fill, and if the file's entry can't be
+ * written, a first cluster it took too (finish_write): without a crash,
+ * no failed write leaves even a lost cluster behind.
  *
  * TERMS USED BELOW
  *   cluster   allocation unit; clusters 2 .. max_cluster exist
@@ -299,6 +310,17 @@ static uint32_t clusters_for(const struct fat_volume *v, uint64_t bytes)
     return (uint32_t)((bytes + v->cluster_size - 1) / v->cluster_size);
 }
 
+/*
+ * The most clusters a chain may have: a file's size says how many it
+ * needs; a directory has no size, but none may hold more than the FAT
+ * spec's 65536 entries. fat_open refuses a longer chain, fat_check
+ * reports one as too long (and cuts it).
+ */
+static uint32_t chain_limit(const struct fat_volume *v, bool is_dir, uint32_t size)
+{
+    return is_dir ? MAX_DIR_SLOTS * 32 / v->cluster_size : clusters_for(v, size);
+}
+
 static char ascii_upper(char c) { return c >= 'a' && c <= 'z' ? (char)(c - 32) : c; }
 static char ascii_lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c; }
 
@@ -565,17 +587,41 @@ static int chain_get(struct fat_volume *v, uint32_t first, struct chain_pos *pos
     return 0;
 }
 
-/* The last cluster of a chain. */
-static int chain_last(struct fat_volume *v, uint32_t first, uint32_t *out)
+/* The last cluster of a directory's chain. */
+static int dir_chain_last(struct fat_volume *v, uint32_t first, uint32_t *out)
 {
     struct chain_pos pos = { 0, 0 };
     uint32_t c;
-    int r = chain_get(v, first, &pos, v->cluster_count, &c);
+    int r = chain_get(v, first, &pos, chain_limit(v, true, 0), &c);
     if (r < 0)
         return r;
     if (r == 0)
-        return -EIO;                        /* longer than the volume: a loop */
+        return -EIO;                        /* longer than any directory: a loop */
     *out = pos.cluster;
+    return 0;
+}
+
+/*
+ * Does the chain at `first` end within `limit` clusters (chain_limit)?
+ * 0, or -EIO if it goes on: a loop, or more clusters than the file can
+ * use. A link to a free or invalid cluster ends the walk without an
+ * error - reading fails there, as it always did - since such a chain
+ * can't loop. At most `limit` + 1 FAT lookups.
+ */
+static int chain_check_length(struct fat_volume *v, uint32_t first, uint32_t limit)
+{
+    uint32_t c = first;
+    for (uint32_t n = 0; valid_cluster(v, c); n++) {
+        if (n == limit)
+            return -EIO;
+        uint32_t next;
+        int err = fat_get(v, c, &next);
+        if (err < 0)
+            return err;
+        if (next >= FAT_EOC_MIN)
+            break;
+        c = next;
+    }
     return 0;
 }
 
@@ -1352,7 +1398,7 @@ static int find_free_slots(struct fat_volume *v, uint32_t dir, uint32_t count, u
     if ((uint64_t)start + count > MAX_DIR_SLOTS)
         return -ENOSPC;
     uint32_t last;
-    int err = chain_last(v, dir, &last);
+    int err = dir_chain_last(v, dir, &last);
     while (err == 0 && run < count) {
         err = alloc_cluster(v, last, true, &last);
         run += v->cluster_size / 32;
@@ -1549,6 +1595,69 @@ static int cluster_io(struct fat_volume *v, uint32_t cluster, uint32_t offset, v
 }
 
 /*
+ * Make a file's chain no longer than its size needs, giving back the rest.
+ * After a write that failed half-way (the disk full, a write error) the
+ * clusters it took but never filled would otherwise stay in the chain -
+ * which fat_open then refuses as too long - or, for a file that had none,
+ * stay marked used in no file at all once the entry isn't written (K70).
+ * `new_chain`: the whole chain was allocated by this write, so the entry
+ * on the disk doesn't point at it, and it may be freed before the entry
+ * is written. Otherwise an emptied file's entry is written first (no
+ * cluster), then the clusters freed: see the top of the file.
+ */
+static int fit_chain(struct fat_volume *v, struct fat_node *n, bool new_chain)
+{
+    uint32_t first = entry_cluster(&n->de);
+    if (first == 0)
+        return 0;
+    uint32_t keep = clusters_for(v, n->de.size);
+    n->pos = (struct chain_pos){ 0, 0 };
+    if (keep == 0) {
+        set_entry_cluster(&n->de, 0);
+        int err = new_chain ? 0 : node_store(v, n);
+        return err < 0 ? err : free_chain(v, first);
+    }
+    uint32_t last, next;
+    struct chain_pos pos = { 0, 0 };
+    int r = chain_get(v, first, &pos, keep - 1, &last);
+    if (r != 0)
+        return r < 0 ? r : 0;               /* shorter already: nothing to cut */
+    int err = fat_get(v, last, &next);
+    if (err == 0 && next < FAT_EOC_MIN) {
+        err = fat_set(v, last, FAT_EOC);
+        if (err == 0 && valid_cluster(v, next))
+            err = free_chain(v, next);
+    }
+    return err;
+}
+
+/*
+ * The end of a write that changed the chain of `n`: write its entry back.
+ * `complete`: everything asked for was written; if not, clusters taken
+ * but not filled go back first (fit_chain). If the file had no cluster
+ * before (`had_first` false) and its entry can't be written, the new
+ * chain is freed again, and the entry left as it was on the disk: the
+ * write failed, so nothing of it may stay allocated (K70).
+ */
+static int finish_write(struct fat_volume *v, struct fat_node *n, bool had_first,
+                        uint32_t size_before, bool complete)
+{
+    bool new_chain = !had_first && entry_cluster(&n->de) != 0;
+    int err = complete ? 0 : fit_chain(v, n, new_chain);
+    touch_modified(&n->de);
+    n->de.attr |= ATTR_ARCHIVE;
+    int store = node_store(v, n);
+    if (store < 0 && new_chain && entry_cluster(&n->de) != 0) {
+        uint32_t first = entry_cluster(&n->de);
+        set_entry_cluster(&n->de, 0);
+        n->de.size = size_before;
+        n->pos = (struct chain_pos){ 0, 0 };
+        free_chain(v, first);               /* best effort: we report `store` */
+    }
+    return store < 0 ? store : err;
+}
+
+/*
  * Write `length` bytes (NULL: zeros) at `offset` of a file, growing its
  * chain as needed. Doesn't change the size in the entry. Returns the number
  * of bytes written (less than asked when the disk fills up) or an error.
@@ -1633,9 +1742,10 @@ static int resize(struct fat_volume *v, struct fat_node *n, uint64_t size)
 {
     if (size > MAX_FILE_SIZE)
         return -EFBIG;
-    uint64_t old = n->de.size;
+    uint32_t old = n->de.size;
     int err = 0;
     if (size > old) {
+        bool had_first = entry_cluster(&n->de) != 0;
         long written = write_range(v, n, old, NULL, size - old);
         if (written < 0)
             err = (int)written;
@@ -1643,33 +1753,15 @@ static int resize(struct fat_volume *v, struct fat_node *n, uint64_t size)
             err = -ENOSPC;
         if (written > 0)
             n->de.size = (uint32_t)(old + (uint64_t)written);
-    } else if (size < old || entry_cluster(&n->de) != 0) {
-        uint32_t first = entry_cluster(&n->de);
-        uint32_t keep = clusters_for(v, size);
-        if (first != 0 && keep == 0) {
-            set_entry_cluster(&n->de, 0);
-            /* Entry first (no cluster), then free: see the top of the file. */
-            err = node_store(v, n);
-            if (err == 0)
-                err = free_chain(v, first);
-        } else if (first != 0) {
-            uint32_t last, next;
-            struct chain_pos pos = { 0, 0 };
-            int r = chain_get(v, first, &pos, keep - 1, &last);
-            if (r == 0) {
-                err = fat_get(v, last, &next);
-                if (err == 0 && next < FAT_EOC_MIN) {
-                    err = fat_set(v, last, FAT_EOC);
-                    if (err == 0 && valid_cluster(v, next))
-                        err = free_chain(v, next);
-                }
-            } else if (r < 0) {
-                err = r;
-            }
-        }
-        n->pos = (struct chain_pos){ 0, 0 };
-        if (err == 0)
-            n->de.size = (uint32_t)size;
+        int finish = finish_write(v, n, had_first, old, err == 0);
+        return err < 0 ? err : finish;
+    }
+    if (size < old || entry_cluster(&n->de) != 0) {
+        /* Shrinking: the chain is cut to the new size. */
+        n->de.size = (uint32_t)size;
+        err = fit_chain(v, n, false);
+        if (err < 0)
+            n->de.size = old;
     }
     touch_modified(&n->de);
     n->de.attr |= ATTR_ARCHIVE;
@@ -1748,8 +1840,23 @@ static int fat_open(struct filesystem *fs, const char *path, unsigned flags,
     struct fat_node *n = node_get(v, is_root ? NULL : &e);
     if (n == NULL)
         return -ENOMEM;
+    /* The first opener checks the chain's length, once (K20): from then on
+     * every walk of it is bounded by the size, and our own writes keep it
+     * so. A file opened to be emptied needn't be: free_chain stops at a
+     * loop by itself, and that is how a damaged file gets replaced. */
+    bool emptied = !is_dir && (flags & FILE_TRUNCATE);
+    if (n->refs == 1 && !emptied) {
+        err = chain_check_length(v, entry_cluster(&n->de),
+                                 chain_limit(v, is_dir, n->de.size));
+        if (err < 0) {
+            klog_warn("fat: %s: %s has a damaged cluster chain (check the volume)",
+                      v->dev->name, path[0] ? path : "/");
+            node_put(n);
+            return err;
+        }
+    }
     n->owner = owner;
-    if (!is_dir && (flags & FILE_TRUNCATE) && (n->de.size > 0 || entry_cluster(&n->de))) {
+    if (emptied && (n->de.size > 0 || entry_cluster(&n->de))) {
         err = resize(v, n, 0);
         if (err < 0) {
             node_put(n);
@@ -1787,13 +1894,13 @@ static long fat_write(struct vfs_file *file, uint64_t offset, const void *buffer
         if (err < 0)
             return err;
     }
+    bool had_first = entry_cluster(&n->de) != 0;
+    uint32_t size_before = n->de.size;
     long written = write_range(v, n, offset, buffer, size);
     if (written > 0 && offset + (uint64_t)written > n->de.size)
         n->de.size = (uint32_t)(offset + (uint64_t)written);
     if (written != 0) {
-        touch_modified(&n->de);
-        n->de.attr |= ATTR_ARCHIVE;
-        int err = node_store(v, n);
+        int err = finish_write(v, n, had_first, size_before, (uint64_t)written == size);
         if (err < 0 && written > 0)
             return err;
     }
@@ -2596,7 +2703,7 @@ static int check_chain(struct check_state *c, uint32_t first, bool is_dir, uint3
                        enum chain_problem *problem, uint32_t *kept, uint32_t *last)
 {
     struct fat_volume *v = c->v;
-    uint32_t limit = is_dir ? MAX_DIR_SLOTS * 32 / v->cluster_size : clusters_for(v, size);
+    uint32_t limit = chain_limit(v, is_dir, size);
     uint32_t n = 0, cluster = first;
     *problem = CHAIN_OK;
     *last = 0;

@@ -460,6 +460,216 @@ KTEST(fat_fsck_finds_and_repairs_damage)
     fat_teardown();
 }
 
+/* --------------------------------------- raw access to the test volume -- */
+
+/* Where things are on the (unmounted) test volume: our own format, with
+ * 512-byte clusters, so cluster n is sector data_start + n - 2. */
+struct raw_fat {
+    uint32_t reserved, fat_size, data_start;
+};
+
+static int raw_geometry(struct raw_fat *g)
+{
+    uint8_t sector[SECTOR_SIZE];
+    int err = block_read(fat_disk, 0, 1, sector);
+    if (err < 0)
+        return err;
+    if (sector[13] != 1)
+        return -EINVAL;                                 /* not 512-byte clusters */
+    g->reserved = (uint32_t)(sector[14] | (sector[15] << 8));
+    memcpy(&g->fat_size, sector + 36, 4);
+    g->data_start = g->reserved + 2 * g->fat_size;
+    return 0;
+}
+
+/* The first cluster of the root entry with this 8.3 name (the root's
+ * first cluster holds the first 16 entries: enough for these tests). */
+static int raw_first_cluster(const struct raw_fat *g, const char name[11], uint32_t *first)
+{
+    uint8_t sector[SECTOR_SIZE];
+    int err = block_read(fat_disk, g->data_start, 1, sector);
+    if (err < 0)
+        return err;
+    for (uint32_t at = 0; at < SECTOR_SIZE; at += 32) {
+        if (memcmp(sector + at, name, 11) == 0) {
+            uint16_t high, low;
+            memcpy(&high, sector + at + 20, 2);
+            memcpy(&low, sector + at + 26, 2);
+            *first = (uint32_t)high << 16 | low;
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+
+/* Set the size in the root entry with this 8.3 name. */
+static int raw_set_size(const struct raw_fat *g, const char name[11], uint32_t size)
+{
+    uint8_t sector[SECTOR_SIZE];
+    int err = block_read(fat_disk, g->data_start, 1, sector);
+    for (uint32_t at = 0; err == 0 && at < SECTOR_SIZE; at += 32)
+        if (memcmp(sector + at, name, 11) == 0) {
+            memcpy(sector + at + 28, &size, 4);
+            return block_write(fat_disk, g->data_start, 1, sector);
+        }
+    return err < 0 ? err : -ENOENT;
+}
+
+/* FAT entry `cluster` = value, in both FAT copies. */
+static int raw_fat_set(const struct raw_fat *g, uint32_t cluster, uint32_t value)
+{
+    uint8_t sector[SECTOR_SIZE];
+    for (uint32_t copy = 0; copy < 2; copy++) {
+        uint64_t lba = g->reserved + copy * g->fat_size + cluster * 4 / SECTOR_SIZE;
+        int err = block_read(fat_disk, lba, 1, sector);
+        if (err == 0) {
+            memcpy(sector + cluster * 4 % SECTOR_SIZE, &value, 4);
+            err = block_write(fat_disk, lba, 1, sector);
+        }
+        if (err < 0)
+            return err;
+    }
+    return 0;
+}
+
+/*
+ * K20: a cluster chain that loops, or is longer than its file, is refused
+ * when the file is opened - once, with a walk bounded by the file's size
+ * (a directory's by the largest a directory may be) - instead of being
+ * walked again on every read, bounded only by the volume's size. The
+ * entry is still listed, and a damaged file can be replaced (opened to
+ * be emptied: its clusters are all freed, the loop ends the walk).
+ */
+KTEST(fat_refuses_looping_and_overlong_chains_at_open)
+{
+    KCHECK_EQ(fat_setup(), 0);
+    static uint8_t data[1536];
+    memset(data, 0x6C, sizeof data);
+    KCHECK_EQ(put_file(MOUNT "/LOOP.BIN", data, sizeof data), 0);   /* 3 clusters */
+    KCHECK_EQ(put_file(MOUNT "/LONG.TXT", data, 600), 0);           /* 2 clusters */
+    KCHECK_EQ(put_file(MOUNT "/GOOD.TXT", data, 700), 0);
+    KCHECK_EQ(vfs_mkdir(MOUNT "/SUB"), 0);
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+
+    struct raw_fat g;
+    uint32_t loop, longer, sub;
+    KCHECK_EQ(raw_geometry(&g), 0);
+    KCHECK_EQ(raw_first_cluster(&g, "LOOP    BIN", &loop), 0);
+    KCHECK_EQ(raw_first_cluster(&g, "LONG    TXT", &longer), 0);
+    KCHECK_EQ(raw_first_cluster(&g, "SUB        ", &sub), 0);
+    /* Our allocator gives a new file consecutive clusters. Third -> first. */
+    KCHECK_EQ(raw_fat_set(&g, loop + 2, loop), 0);
+    /* 2 clusters for a file that says 100 bytes: one too many. */
+    KCHECK_EQ(raw_set_size(&g, "LONG    TXT", 100), 0);
+    /* A directory whose only cluster points back at itself. */
+    KCHECK_EQ(raw_fat_set(&g, sub, sub), 0);
+    KCHECK_EQ(storage_mount(fat_disk, MOUNT, NULL), 0);
+
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open(MOUNT "/LOOP.BIN", FILE_READ, &f), -EIO);
+    KCHECK_EQ(vfs_open(MOUNT "/LONG.TXT", FILE_READ, &f), -EIO);
+    KCHECK_EQ(vfs_open(MOUNT "/SUB", FILE_READ, &f), -EIO);
+    /* Healthy files are not affected. */
+    KCHECK_EQ(vfs_open(MOUNT "/GOOD.TXT", FILE_READ, &f), 0);
+    uint8_t back[700];
+    KCHECK_EQ(vfs_read(f, back, sizeof back), 700);
+    vfs_close(f);
+    KCHECK_EQ(memcmp(back, data, sizeof back), 0);
+    /* Still listed. */
+    struct file_info info;
+    KCHECK_EQ(vfs_stat(MOUNT "/LOOP.BIN", &info), 0);
+    KCHECK_EQ(info.size, sizeof data);
+
+    /* Replacing the looping file frees all three clusters. */
+    struct fs_info before, after;
+    KCHECK_EQ(vfs_statfs(MOUNT, &before), 0);
+    KCHECK_EQ(put_file(MOUNT "/LOOP.BIN", "fine", 4), 0);
+    KCHECK_EQ(vfs_statfs(MOUNT, &after), 0);
+    KCHECK_EQ(after.free_bytes, before.free_bytes + 2 * 512);   /* 3 freed, 1 taken */
+
+    /* fsck finds the other two and cuts them back to what is valid. */
+    struct fat_check_report report;
+    KCHECK(fat_problems(false, &report) >= 2);
+    KCHECK(fat_problems(true, &report) >= 2);
+    KCHECK_EQ(fat_problems(false, &report), 0);
+    KCHECK_EQ(vfs_open(MOUNT "/LONG.TXT", FILE_READ, &f), 0);
+    vfs_close(f);
+    KCHECK_EQ(vfs_open(MOUNT "/SUB", FILE_READ, &f), 0);
+    vfs_close(f);
+    fat_teardown();
+}
+
+/*
+ * K70: a write that fails must not leave a cluster allocated in no file.
+ * The volume is filled to its last cluster; a write that runs out of room
+ * keeps what it wrote (and its entry says so); one that finds no room
+ * takes nothing; and one that gets a file's first cluster but can't
+ * write it (the disk refuses writes, so the entry can't be written
+ * either) gives the cluster back. After a remount the free space still
+ * adds up, and fsck finds nothing lost.
+ */
+KTEST(fat_failed_write_leaves_no_cluster_behind)
+{
+    KCHECK_EQ(fat_setup(), 0);
+    struct fs_info info, now;
+    KCHECK_EQ(vfs_statfs(MOUNT, &info), 0);
+    KCHECK_EQ(info.block_size, 512);
+    struct vfs_file *fill, *f;
+    KCHECK_EQ(vfs_open(MOUNT "/fill", FILE_WRITE | FILE_CREATE, &fill), 0);
+    KCHECK_EQ(vfs_truncate(fill, info.free_bytes - 512), 0);    /* one cluster left */
+
+    /* Out of room part-way: the last cluster is used, and kept. */
+    static uint8_t data[2000];
+    memset(data, 0x70, sizeof data);
+    KCHECK_EQ(vfs_open(MOUNT "/part", FILE_WRITE | FILE_CREATE, &f), 0);
+    KCHECK_EQ(vfs_write(f, data, sizeof data), 512);
+    struct file_info fi;
+    KCHECK_EQ(vfs_fstat(f, &fi), 0);
+    KCHECK_EQ(fi.size, 512);
+    vfs_close(f);
+    KCHECK_EQ(vfs_statfs(MOUNT, &now), 0);
+    KCHECK_EQ(now.free_bytes, 0);
+
+    /* No room at all: nothing is taken. */
+    KCHECK_EQ(vfs_open(MOUNT "/none", FILE_WRITE | FILE_CREATE, &f), 0);
+    KCHECK_EQ(vfs_write(f, data, 10), -ENOSPC);
+    vfs_close(f);
+
+    /* One cluster free again (and everything on the disk, so the FAT
+     * sector the allocator will use is clean in memory). Then the disk
+     * refuses all writes: the new file's first cluster is taken in the
+     * FAT in memory, but neither its data nor its entry can be written. */
+    KCHECK_EQ(vfs_truncate(fill, info.free_bytes - 1024), 0);
+    vfs_close(fill);
+    KCHECK_EQ(vfs_open(MOUNT "/refused", FILE_WRITE | FILE_CREATE, &f), 0);
+    KCHECK_EQ(vfs_sync_all(), 0);
+    fat_disk->read_only = true;
+    long result = vfs_write(f, data, 100);
+    fat_disk->read_only = false;
+    KCHECK(result < 0);
+    KCHECK_EQ(vfs_fstat(f, &fi), 0);
+    KCHECK_EQ(fi.size, 0);
+    vfs_close(f);
+    KCHECK_EQ(vfs_statfs(MOUNT, &now), 0);
+    KCHECK_EQ(now.free_bytes, 512);                     /* given back */
+
+    /* Unmounted and mounted again: the same, and nothing lost. */
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+    KCHECK_EQ(storage_mount(fat_disk, MOUNT, NULL), 0);
+    KCHECK_EQ(vfs_statfs(MOUNT, &now), 0);
+    KCHECK_EQ(now.free_bytes, 512);
+    struct fat_check_report report;
+    KCHECK_EQ(fat_problems(false, &report), 0);
+    KCHECK_EQ(report.lost_clusters, 0);
+    KCHECK(!report.free_count_wrong);
+    KCHECK_EQ(report.free_clusters, 1);
+    KCHECK_EQ(vfs_stat(MOUNT "/refused", &fi), 0);
+    KCHECK_EQ(fi.size, 0);
+    KCHECK_EQ(vfs_stat(MOUNT "/part", &fi), 0);
+    KCHECK_EQ(fi.size, 512);
+    fat_teardown();
+}
+
 /* run-tests.sh attaches a SATA disk prepared on the host with mkfs.fat:
  * a FAT32 partition labelled HOSTFAT, holding HELLO.TXT. If it is there,
  * it must have been mounted at /disk during boot, and be readable. (Run

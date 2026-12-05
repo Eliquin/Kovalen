@@ -86,6 +86,10 @@ struct block_device {
     /* Bookkeeping (block.c). */
     struct list_node node;
     uint32_t users;                     /* mounted filesystems etc.         */
+    uint32_t refs;                      /* references (block_get); a
+                                         * partition's also count on its disk */
+    bool     unregistered;              /* off the list; freed (partitions)
+                                         * or handed back (disks) at refs 0 */
     uint64_t sectors_read, sectors_written;   /* at the driver level      */
     uint64_t io_errors;
     uint64_t read_ahead_next;           /* whole disks: block after the
@@ -107,8 +111,17 @@ void block_init(void);
  * Returns 0 or -EEXIST.
  */
 int  block_register(struct block_device *dev);
-/* Remove a disk (and its partitions). Its cached data is DISCARDED - call
- * block_sync first if it matters. -EBUSY if it or a partition is in use. */
+/*
+ * Remove a disk (and its partitions). Its cached data is DISCARDED - call
+ * block_sync first if it matters. -EBUSY if it or a partition is in use
+ * (mounted: a "user") or claimed. Otherwise the disk and its partitions
+ * leave the list at once - nobody can find them any more - and then this
+ * WAITS until every reference (block_get) to the disk and its partitions
+ * has been given back; only then may the caller free `dev`. So: never
+ * call it while holding a reference to the disk, or a lock that someone
+ * holding a reference may be waiting for (the storage lock). A partition
+ * still referenced is freed by its last block_put.
+ */
 int  block_unregister(struct block_device *dev);
 
 /*
@@ -160,10 +173,32 @@ struct block_io_info {
 };
 size_t block_io_snapshot(struct block_io_info *out, size_t max);
 
-/* Look up a device by name; NULL if none. */
-struct block_device *block_find(const char *name);
-/* For listings: the devices, disks each followed by their partitions. */
-size_t block_list(struct block_device **out, size_t max);
+/*
+ * REFERENCES
+ * A disk can go at any moment (a USB stick pulled out), and a partition
+ * device goes whenever its disk's partitions are read again. So a device
+ * found by name or in a listing comes with a REFERENCE: until it is given
+ * back with block_put, the device's memory stays valid - its name, size,
+ * parent and so on can be read, and reading it just fails or returns
+ * stale data if it has been unregistered meanwhile. block_unregister
+ * waits for the references; a removed partition is freed by the last
+ * put. A reference is not a "user": it does not keep a disk from being
+ * unregistered or repartitioned, only from being freed. Hold one for as
+ * long as the pointer is used, and no longer (an unplugged stick's
+ * thread waits for it).
+ */
+/* Look up a device by name and take a reference; NULL if none. */
+struct block_device *block_get(const char *name);
+/* One more reference to a device the caller already holds one on. */
+void block_hold(struct block_device *dev);
+/* Give a reference back (NULL is ignored). */
+void block_put(struct block_device *dev);
+/* Is there a device of this name right now? */
+bool block_exists(const char *name);
+/* For listings: the devices, disks each followed by their partitions,
+ * each with a reference; give them back with block_put_all. */
+size_t block_get_all(struct block_device **out, size_t max);
+void   block_put_all(struct block_device **list, size_t count);
 
 /*
  * Read or write `count` sectors starting at `lba`, through the cache.
