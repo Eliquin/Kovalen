@@ -750,3 +750,36 @@ drivers, input, lib, boot, shell; S6's file-system and USB part)**
       down "Try again in 8 s"
 - [x] Recovery boot options: `reset-root-password`, `execpolicy=off`,
       `securityd=off`
+
+**Network security (S6)**
+Someone on the same network is the first threat in PLAN section 5. Done
+and tested (KTESTs, `nettest`, host fuzzers - `make test`):
+- [x] A default-deny firewall for incoming traffic: on from the first
+      boot, nothing allowed in until root allows a port; replies to our
+      own traffic, loopback and DHCP always pass; silent drops (no reset,
+      no "port unreachable"); pings answered only if root says so. The
+      `firewall` program, a Firewall card in Settings > Network, and
+      `httpd` / `nc` say when the firewall blocks the port they listen on.
+      Rules kept in `/home/root/Settings/firewall.conf`, written
+      atomically
+- [x] Limits on every table a stranger can fill: UDP queues (bytes and
+      datagrams), sockets per account, half-open TCP connections (oldest
+      dropped, across listeners), resets and out-of-window ACKs per second,
+      orphaned zero-window connections, ping answers, ARP warnings
+- [x] Spoofing checks: no packets "from" our own, broadcast or loopback
+      addresses; ARP claims to our address refused and a changed gateway
+      MAC logged; DHCP answers sanity-checked, ACK/NAK only from the
+      chosen server
+- [x] Wi-Fi: no key reinstallation (KRACK, pairwise and group), message 1
+      never touches the keys in use, group-addressed EAPOL and A-MSDU
+      frames dropped, and a network with a saved password is never joined
+      open (an "evil twin")
+- [x] Host fuzzers (`tools/fuzz/net`, gcc's AddressSanitizer and
+      UndefinedBehaviorSanitizer, our own coverage-guided driver):
+      Ethernet, ARP, IPv4 with fragments, ICMP, UDP, TCP segment sequences
+      with socket calls, DHCP, DNS, 802.11 beacons, EAPOL and CCMP,
+      firewall.conf. `make fuzz-net` runs each for minutes
+
+Open (PLAN debt K30-K38): ARP and DHCP can't be authenticated on a LAN,
+no protected management frames (deauthentication attacks), no SYN
+cookies, the Wi-Fi state machine isn't host-fuzzed yet.

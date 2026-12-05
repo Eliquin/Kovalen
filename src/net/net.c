@@ -25,11 +25,13 @@
 #include "net/wifi/wifi.h"
 #include "net/wifi/wifi_log.h"
 #include "net/inet.h"                 /* ip_init: the layers above */
+#include "net/firewall.h"
 #include "drivers/net/netdev.h"
 #include "proc/accounts.h"
 #include "proc/cred.h"
 #include "mm/kheap.h"
 #include "lib/sha256.h"
+#include "lib/random.h"
 #include "drivers/timer.h"
 #include "sched/wait.h"
 #include "sync/spinlock.h"
@@ -43,8 +45,9 @@
 #define ARP_LIFETIME_MS     (5 * 60 * 1000)
 #define ARP_RETRY_MS        1000
 #define PING_SLOTS          8
-#define PING_ID_BASE        0x4C00              /* "L": ours                 */
 #define IP_TTL              64
+#define ECHO_REPLIES_PER_S  100     /* pings answered, at most: no amplifier */
+#define ARP_WARN_MS         60000   /* an ARP warning, at most this often   */
 
 /* Not static: ip.c takes it to reach the ARP cache (net.h). */
 struct spinlock net_lock = SPINLOCK_INIT("net");
@@ -74,6 +77,9 @@ struct ping_slot {
 };
 static struct ping_slot pings[PING_SLOTS];
 static uint16_t ping_sequence;
+static uint64_t echo_window_start;      /* ECHO_REPLIES_PER_S (net lock)     */
+static uint32_t echo_window_count;
+static uint64_t arp_warned_ms;          /* ARP_WARN_MS (net lock)            */
 
 /* ------------------------------------------------------------- helpers -- */
 
@@ -211,21 +217,49 @@ static struct arp_entry *arp_find(struct netdev *dev, uint32_t address)
     return NULL;
 }
 
+/* An ARP warning, at most every ARP_WARN_MS (net lock held). */
+static bool arp_may_warn(void)
+{
+    uint64_t now = timer_uptime_ms();
+    if (arp_warned_ms != 0 && now - arp_warned_ms < ARP_WARN_MS)
+        return false;
+    arp_warned_ms = now;
+    return true;
+}
+
+#define MAC_FORMAT "%02x:%02x:%02x:%02x:%02x:%02x"
+#define MAC_ARGS(m) (m)[0], (m)[1], (m)[2], (m)[3], (m)[4], (m)[5]
+
 static void arp_learn(struct netdev *dev, uint32_t address, const uint8_t *mac, bool create)
 {
     struct arp_entry *e = arp_find(dev, address);
     if (e == NULL) {
         if (!create)
             return;
-        e = &arp_cache[0];                      /* a free entry, or the oldest */
+        /* A free entry, or the oldest - but never the gateway's while
+         * there is another: a flood of ARP requests from made-up addresses
+         * must not push out the entry every packet to the Internet needs. */
+        e = NULL;
         for (size_t i = 0; i < ARP_ENTRIES; i++) {
-            if (!arp_cache[i].used) {
-                e = &arp_cache[i];
+            struct arp_entry *c = &arp_cache[i];
+            if (!c->used) {
+                e = c;
                 break;
             }
-            if (arp_cache[i].updated_ms < e->updated_ms)
-                e = &arp_cache[i];
+            if (c->address == c->dev->ip.gateway)
+                continue;
+            if (e == NULL || c->updated_ms < e->updated_ms)
+                e = c;
         }
+        if (e == NULL)
+            e = &arp_cache[0];                  /* (all gateways: can't happen) */
+    } else if (address == dev->ip.gateway && memcmp(e->mac, mac, ETH_ALEN) != 0) {
+        /* The router's MAC address changed. That happens (a new router, a
+         * failover) - and it is also what ARP spoofing looks like. */
+        if (arp_may_warn())
+            klog_warn("%s: the gateway %u.%u.%u.%u moved from " MAC_FORMAT " to " MAC_FORMAT
+                      " (a new router, or someone pretending to be it)", dev->ifname,
+                      IP_ARGS(address), MAC_ARGS(e->mac), MAC_ARGS(mac));
     }
     e->used = true;
     e->dev = dev;
@@ -247,6 +281,19 @@ static void arp_input(struct netdev *dev, const uint8_t *arp, size_t length)
     uint32_t target = be32(arp + 24);
     if (sender == 0 || (sender_mac[0] & 1))
         return;                                 /* a probe, or nonsense */
+    /* Nobody is 127.x, multicast or a broadcast address. */
+    if ((sender >> 24) == 127 || (sender >> 28) >= 0xE || sender == IPV4_BROADCAST ||
+        (dev->ip.address != 0 && dev->ip.netmask != 0 && dev->ip.netmask != 0xFFFFFFFFu &&
+         sender == (dev->ip.address | ~dev->ip.netmask)))
+        return;
+    /* A machine claiming OUR address is a conflict, or an attack: never
+     * learned (it would take the traffic meant for us), only reported. */
+    if (dev->ip.address != 0 && sender == dev->ip.address) {
+        if (memcmp(sender_mac, dev->mac, ETH_ALEN) != 0 && arp_may_warn())
+            klog_warn("%s: another machine (" MAC_FORMAT ") says it has our address "
+                      "%u.%u.%u.%u", dev->ifname, MAC_ARGS(sender_mac), IP_ARGS(sender));
+        return;
+    }
     bool for_us = dev->ip.address != 0 && target == dev->ip.address;
     /* RFC 826: refresh what we know; learn new pairs only when asked
      * ourselves (so a busy network doesn't flush the cache). */
@@ -263,9 +310,22 @@ static void icmp_input(struct netdev *dev, const uint8_t *eth, const uint8_t *ip
     if (length < 8 || net_checksum(icmp, length) != 0)
         return;
     if (icmp[0] == 8 && icmp[1] == 0 && destination == dev->ip.address) {
-        /* An echo request to us: send the same data back as a reply. */
+        /* An echo request to us: send the same data back as a reply - if
+         * the firewall lets pings in (firewall.h), and not more than
+         * ECHO_REPLIES_PER_S a second (a flood gets no flood back). */
         size_t room = ETH_FRAME_MAX - ETH_HEADER - 20;
         if (length > room)
+            return;
+        if (!firewall_allows_ping()) {
+            firewall_dropped(FIREWALL_ICMP, source, 0, destination, 0);
+            return;
+        }
+        uint64_t now = timer_uptime_ms();
+        if (echo_window_start == 0 || now - echo_window_start >= 1000) {
+            echo_window_start = now;
+            echo_window_count = 0;
+        }
+        if (++echo_window_count > ECHO_REPLIES_PER_S)
             return;
         uint8_t *reply = frame + ETH_HEADER + 20;
         memmove(reply, icmp, length);
@@ -363,6 +423,7 @@ static void net_tick(uint64_t now_ms)
 void net_init(void)
 {
     ip_init();                                  /* UDP, TCP, loopback (ip.c) */
+    firewall_init();                            /* keeps the rules (firewall.c) */
     netdev_set_receiver(net_receive, net_tick);
 }
 
@@ -461,8 +522,11 @@ int net_ping(uint32_t address, uint64_t timeout_ms, struct net_ping_result *out)
         err = -EAGAIN;                          /* many pings at once */
         goto out;
     }
-    *p = (struct ping_slot){ .used = true, .id = (uint16_t)(PING_ID_BASE + (p - pings)),
-                             .sequence = sequence, .address = address };
+    /* A random identifier: a machine that isn't on the path can't guess
+     * it, so it can't fake the answer ("the host is up, 1 ms"). */
+    uint16_t id;
+    random_bytes(&id, sizeof id);
+    *p = (struct ping_slot){ .used = true, .id = id, .sequence = sequence, .address = address };
 
     /* Find the next machine's MAC, asking by ARP every second. */
     struct netdev *dev;
@@ -702,6 +766,10 @@ static int64_t wifi_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
          * bug report saved to a file by `wifi log save`). */
         if (a3 & ~(uint64_t)NET_WIFI_LOG_WITH_KERNEL)
             return -EINVAL;
+        /* The whole kernel log tells a lot about the machine (accounts,
+         * disks, addresses): only for whoever may change the Wi-Fi. */
+        if (a3 && !may_change_wifi())
+            return -EPERM;
         size_t max = WIFI_LOG_SIZE + 1 + (a3 ? NET_WIFI_LOG_KERNEL_MAX : 0);
         size_t size = a2 > max ? max : a2;
         if (size == 0)
@@ -734,6 +802,8 @@ int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
     (void)a4;
     if (op >= NET_WIFI_STATUS && op <= NET_WIFI_LOG)
         return wifi_syscall(op, a1, a2, a3);
+    if (op >= NET_FW_STATUS && op <= 63)
+        return firewall_syscall(op, a1, a2, a3);
     switch (op) {
     case NET_STATUS: {
         struct net_status status;

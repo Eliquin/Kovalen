@@ -62,6 +62,34 @@
  *       fits). With flags NET_WIFI_LOG_WITH_KERNEL the kernel log follows:
  *       `wifi log save FILE` writes that to a file, for bug reports.
  *
+ * THE FIREWALL (numbers 48-63, src/net/firewall.h): what may reach this
+ * machine from the network. Replies to this machine's own traffic and
+ * loopback always pass; new connections (TCP) and datagrams (UDP) only
+ * to ports root allowed; ICMP echo ("ping") only when allowed.
+ *
+ *   SYS_NET(NET_FW_STATUS, struct net_fw_status *out)            -> 0
+ *       On or off, ping allowed, how many rules, what was dropped.
+ *   SYS_NET(NET_FW_RULES, struct net_fw_rule *out, size_t max)   -> n
+ *       The allow rules (up to `max` written; returns how many there are).
+ *   SYS_NET(NET_FW_ADD, const struct net_fw_rule *rule)          -> 0
+ *   SYS_NET(NET_FW_REMOVE, const struct net_fw_rule *rule)       -> 0
+ *       Allow a port (or a range, perhaps only from one network), or take
+ *       that exact rule away again. -EEXIST already there, -ENOENT not
+ *       there, -ENOSPC NET_FW_RULES_MAX reached, -EINVAL a bad rule.
+ *   SYS_NET(NET_FW_SET, NET_FW_OPT_*, value)                     -> 0
+ *       Switch the firewall (NET_FW_OPT_ENABLED) or answering pings
+ *       (NET_FW_OPT_PING) on (1) or off (0).
+ *   SYS_NET(NET_FW_DROPS, struct net_fw_drop *out, size_t max)   -> n
+ *       The last packets the firewall dropped, newest first.
+ *   SYS_NET(NET_FW_CHECK, protocol, port)                        -> NET_FW_CHECK_*
+ *       Would a connection to this port from the network get through?
+ *       What a server asks after it starts listening, to warn its user.
+ *   SYS_NET(NET_FW_CLEAR)                                        -> 0
+ *       Zero the counters and forget the drop list.
+ *   ADD, REMOVE, SET and CLEAR are for root only (-EPERM). Every change is
+ *   written to the kernel log and to root's /config/firewall.conf, which
+ *   is read again at boot.
+ *
  * Errors common to all: -EINVAL for an unknown operation.
  *
  * IPv4 ADDRESSES are plain numbers in the usual reading order: 10.0.2.15
@@ -89,6 +117,15 @@
 #define NET_WIFI_KNOWN      38u
 #define NET_WIFI_ENABLE     39u
 #define NET_WIFI_LOG        40u
+/* The firewall: 48-63 (48-55 used so far). */
+#define NET_FW_STATUS       48u
+#define NET_FW_RULES        49u
+#define NET_FW_ADD          50u
+#define NET_FW_REMOVE       51u
+#define NET_FW_SET          52u
+#define NET_FW_DROPS        53u
+#define NET_FW_CHECK        54u
+#define NET_FW_CLEAR        55u
 
 #define NET_ADAPTERS_MAX        4       /* adapters the kernel drives, at most */
 #define NET_NAME_MAX            48      /* "Intel 82540EM (e1000)" + '\0'     */
@@ -298,6 +335,66 @@ _Static_assert(sizeof(struct net_wifi_known) == 48, "struct net_wifi_known is AB
 #define NET_WIFI_LOG_KERNEL_MAX (160 * 1024)
 #define NET_WIFI_RESULTS_MAX    48      /* networks in the scan list, at most */
 
+/* ---- the firewall ------------------------------------------------------- */
+
+#define NET_FW_PROTO_ICMP       1u      /* only in the drop list (pings)      */
+#define NET_FW_PROTO_TCP        6u
+#define NET_FW_PROTO_UDP        17u
+#define NET_FW_RULES_MAX        64      /* allow rules, at most               */
+#define NET_FW_DROPS_MAX        32      /* the drop list remembers this many  */
+
+/* One allow rule: `protocol` packets to ports port_first..port_last
+ * (inclusive) from the network source/prefix (prefix 0: from anywhere;
+ * else 1-32 bits, and `source` has no bits set below them). */
+struct net_fw_rule {
+    uint8_t  protocol;          /* NET_FW_PROTO_TCP / _UDP                    */
+    uint8_t  prefix;            /* 0 = any source, else bits of `source`      */
+    uint16_t port_first;        /* 1..65535                                   */
+    uint16_t port_last;         /* port_first..65535                          */
+    uint16_t reserved;          /* 0                                          */
+    uint32_t source;            /* the network (prefix > 0), else 0           */
+    uint32_t reserved2;         /* 0                                          */
+};
+_Static_assert(sizeof(struct net_fw_rule) == 16, "struct net_fw_rule is ABI");
+
+/* NET_FW_STATUS `flags`. */
+#define NET_FW_ENABLED          (1u << 0)   /* it is filtering                  */
+#define NET_FW_PING             (1u << 1)   /* pings are answered               */
+#define NET_FW_LOADED           (1u << 2)   /* the saved rules were read        */
+#define NET_FW_UNSAVED          (1u << 3)   /* a change isn't on the disk yet   */
+
+struct net_fw_status {
+    uint32_t flags;             /* NET_FW_*                                   */
+    uint32_t rules;             /* allow rules                                */
+    uint64_t generation;        /* changes with every change of the rules     */
+    uint64_t dropped_tcp;       /* connection attempts and segments dropped   */
+    uint64_t dropped_udp;       /* datagrams dropped                          */
+    uint64_t dropped_icmp;      /* pings not answered                         */
+    uint64_t allowed;           /* new connections / datagrams a rule let in  */
+    char     store[64];         /* where the rules are kept, or why not       */
+};
+_Static_assert(sizeof(struct net_fw_status) == 112, "struct net_fw_status is ABI");
+
+/* NET_FW_DROPS: one dropped packet (or a burst of the same: `count`). */
+struct net_fw_drop {
+    uint64_t uptime_ms;         /* the latest of them                         */
+    uint32_t source, destination;
+    uint16_t source_port, destination_port;     /* 0 for ICMP                 */
+    uint8_t  protocol;          /* NET_FW_PROTO_*                             */
+    uint8_t  reserved[3];
+    uint32_t count;             /* how many in a row from there to there      */
+};
+_Static_assert(sizeof(struct net_fw_drop) == 32, "struct net_fw_drop is ABI");
+
+/* NET_FW_SET options. */
+#define NET_FW_OPT_ENABLED      1u
+#define NET_FW_OPT_PING         2u
+
+/* NET_FW_CHECK answers. */
+#define NET_FW_CHECK_BLOCKED    0       /* nobody on the network gets through  */
+#define NET_FW_CHECK_ALLOWED    1       /* everyone does (or the firewall is off) */
+#define NET_FW_CHECK_SOME       2       /* only some networks may              */
+
 /* "10.0.2.15" -> 0x0A00020F. False if it isn't four numbers 0-255. */
 static inline bool net_parse_ipv4(const char *text, uint32_t *out)
 {
@@ -320,6 +417,149 @@ static inline bool net_parse_ipv4(const char *text, uint32_t *out)
         return false;
     *out = value;
     return true;
+}
+
+/*
+ * Firewall rules as text, the same for the kernel (firewall.conf) and the
+ * programs (`firewall allow ...`):
+ *
+ *   tcp 80                         TCP port 80, from anywhere
+ *   udp 5000-5010                  a range of UDP ports
+ *   tcp 22 from 192.168.1.0/24     only from that network
+ *   tcp 22 from 192.168.1.5        only from that machine (a /32)
+ *
+ * net_fw_rule_parse: false if `text` isn't one. A network's host bits are
+ * cleared: "10.1.2.3/8" means 10.0.0.0/8, and "/0" means from anywhere.
+ * net_fw_rule_format writes at most `size` bytes, the '\0' included;
+ * NET_FW_RULE_TEXT_MAX is always enough.
+ */
+#define NET_FW_RULE_TEXT_MAX    48
+
+static inline const char *net_fw_skip_spaces(const char *p)
+{
+    while (*p == ' ' || *p == '\t')
+        p++;
+    return p;
+}
+
+/* A decimal number no bigger than `max`; *p moves past it. */
+static inline bool net_fw_number(const char **p, uint32_t max, uint32_t *out)
+{
+    const char *q = *p;
+    uint32_t value = 0;
+    int digits = 0;
+    while (*q >= '0' && *q <= '9') {
+        value = value * 10 + (uint32_t)(*q++ - '0');
+        if (++digits > 5 || value > max)
+            return false;
+    }
+    if (digits == 0)
+        return false;
+    *p = q;
+    *out = value;
+    return true;
+}
+
+static inline bool net_fw_rule_parse(const char *text, struct net_fw_rule *out)
+{
+    struct net_fw_rule r = { 0, 0, 0, 0, 0, 0, 0 };
+    const char *p = net_fw_skip_spaces(text);
+    if (p[0] == 't' && p[1] == 'c' && p[2] == 'p')
+        r.protocol = NET_FW_PROTO_TCP;
+    else if (p[0] == 'u' && p[1] == 'd' && p[2] == 'p')
+        r.protocol = NET_FW_PROTO_UDP;
+    else
+        return false;
+    p += 3;
+    if (*p != ' ' && *p != '\t')
+        return false;
+    p = net_fw_skip_spaces(p);
+    uint32_t first, last;
+    if (!net_fw_number(&p, 65535, &first) || first == 0)
+        return false;
+    last = first;
+    if (*p == '-') {
+        p++;
+        if (!net_fw_number(&p, 65535, &last) || last < first)
+            return false;
+    }
+    r.port_first = (uint16_t)first;
+    r.port_last = (uint16_t)last;
+    p = net_fw_skip_spaces(p);
+    if (p[0] == 'f' && p[1] == 'r' && p[2] == 'o' && p[3] == 'm' &&
+        (p[4] == ' ' || p[4] == '\t')) {
+        p = net_fw_skip_spaces(p + 4);
+        char address[16];
+        int n = 0;
+        while (((*p >= '0' && *p <= '9') || *p == '.') && n < 15)
+            address[n++] = *p++;
+        address[n] = '\0';
+        uint32_t source, bits = 32;
+        if (!net_parse_ipv4(address, &source))
+            return false;
+        if (*p == '/') {
+            p++;
+            if (!net_fw_number(&p, 32, &bits))
+                return false;
+        }
+        if (bits > 0) {
+            uint32_t mask = bits == 32 ? 0xFFFFFFFFu : ~(0xFFFFFFFFu >> bits);
+            r.source = source & mask;
+            r.prefix = (uint8_t)bits;
+        }
+        p = net_fw_skip_spaces(p);
+    }
+    if (*p != '\0')
+        return false;
+    *out = r;
+    return true;
+}
+
+static inline char *net_fw_put_number(char *p, char *end, uint32_t value)
+{
+    char digits[10];
+    int n = 0;
+    do {
+        digits[n++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value != 0);
+    while (n > 0 && p < end)
+        *p++ = digits[--n];
+    return p;
+}
+
+static inline char *net_fw_put_text(char *p, char *end, const char *text)
+{
+    while (*text && p < end)
+        *p++ = *text++;
+    return p;
+}
+
+static inline void net_fw_rule_format(const struct net_fw_rule *r, char *out, size_t size)
+{
+    if (size == 0)
+        return;
+    char *p = out, *end = out + size - 1;
+    p = net_fw_put_text(p, end, r->protocol == NET_FW_PROTO_TCP ? "tcp " :
+                                r->protocol == NET_FW_PROTO_UDP ? "udp " : "? ");
+    p = net_fw_put_number(p, end, r->port_first);
+    if (r->port_last != r->port_first) {
+        p = net_fw_put_text(p, end, "-");
+        p = net_fw_put_number(p, end, r->port_last);
+    }
+    if (r->prefix > 0) {
+        p = net_fw_put_text(p, end, " from ");
+        for (int i = 0; i < 4; i++) {
+            if (i > 0)
+                p = net_fw_put_text(p, end, ".");
+            p = net_fw_put_number(p, end, (r->source >> (24 - 8 * i)) & 0xFF);
+        }
+        if (r->prefix != 32) {
+            p = net_fw_put_text(p, end, "/");
+            p = net_fw_put_number(p, end, r->prefix);
+        }
+    }
+    *p = '\0';
 }
 
 #endif

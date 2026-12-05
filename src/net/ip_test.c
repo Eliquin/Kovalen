@@ -11,6 +11,7 @@
 #include "test/ktest.h"
 #include "net/inet.h"
 #include "net/net.h"
+#include "net/firewall.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
 #include "mm/kheap.h"
@@ -220,6 +221,9 @@ KTEST(udp_fragmented_datagram_reaches_its_socket)
     fill();
     ip_reassembly_flush();
     ip_set_test_tap(tap, 1500);
+    /* The pretend peer is "the network": its datagrams need a rule (and
+     * the closed port 7002 too, or the firewall drops them silently). */
+    firewall_allow_temporary(FIREWALL_UDP, 7001, 7002);
     struct sock *s;
     KCHECK_EQ(sock_create(SOCKET_DATAGRAM, &s), 0);
     KCHECK_EQ(sock_bind(s, 0, 7001), 0);
@@ -276,6 +280,7 @@ KTEST(udp_fragmented_datagram_reaches_its_socket)
     KCHECK_EQ(memcmp(last_sent + IP_HEADER + 8, closed, IP_HEADER + 8), 0);
     kfree(p);
     sock_close(s);
+    firewall_remove_temporary(FIREWALL_UDP, 7001, 7002);
     ip_set_test_tap(NULL, 0);
 }
 
@@ -285,6 +290,8 @@ KTEST(ip_survives_garbage_packets)
 {
     ip_set_test_tap(tap, 1500);
     ip_reassembly_flush();
+    firewall_allow_temporary(FIREWALL_UDP, 7003, 7003);
+    firewall_allow_temporary(FIREWALL_TCP, 7004, 7004);
     struct sock *u, *t;
     KCHECK_EQ(sock_create(SOCKET_DATAGRAM, &u), 0);
     KCHECK_EQ(sock_bind(u, 0, 7003), 0);
@@ -318,6 +325,8 @@ KTEST(ip_survives_garbage_packets)
     spin_unlock_irqrestore(&inet_lock, flags);
     sock_close(t);
     ip_reassembly_flush();
+    firewall_remove_temporary(FIREWALL_UDP, 7003, 7003);
+    firewall_remove_temporary(FIREWALL_TCP, 7004, 7004);
     ip_set_test_tap(NULL, 0);
     thread_sleep_ms(5);
 }

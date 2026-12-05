@@ -32,12 +32,22 @@
  * password - this page never sees a password. Connecting is done from
  * the network icon on the panel (or 'wifi connect' in the Terminal).
  *
+ * FIREWALL (NET_FW_* of SYS_NET, src/net/firewall.c)
+ * A card with the firewall's two switches - on/off, and whether pings
+ * are answered - the ports it lets in (each with a Remove button), and
+ * what it has dropped. Everyone may look; only root may change it (the
+ * kernel checks: NET_FW_SET and NET_FW_REMOVE answer -EPERM to anyone
+ * else), so for others the switches and buttons are greyed out. Rules
+ * are added in the Terminal ("firewall allow tcp 22"): typing a rule is
+ * what a command line is good at, and the page says so.
+ *
  * The address can't be CHANGED: LearnOS takes it from DHCP and has no
  * way to set one by hand yet.
  */
 #include "settingsapp.h"
+#include "sockets.h"
 
-enum { ID_TEST = 1, ID_WIFI, ID_FORGET };
+enum { ID_TEST = 1, ID_WIFI, ID_FORGET, ID_FW_ENABLE, ID_FW_PING, ID_FW_REMOVE };
 
 static struct net_status status;
 static bool have_status;
@@ -50,6 +60,13 @@ static bool have_wifi;                  /* a Wi-Fi adapter exists          */
 static struct net_wifi_known known[NET_WIFI_KNOWN_MAX];
 static int known_count;
 static char wifi_error[96];
+
+static struct net_fw_status fw;
+static bool have_fw;
+static struct net_fw_rule fw_rules[NET_FW_RULES_MAX];
+static int fw_rule_count;
+static bool fw_root;                    /* may change it (the kernel decides) */
+static char fw_error[120];
 
 static struct ping_test test;
 static uint64_t next_echo;
@@ -85,11 +102,23 @@ static void read_known(void)
         known[i].ssid[sizeof known[i].ssid - 1] = '\0';
 }
 
+static void read_firewall(void)
+{
+    have_fw = firewall_status(&fw) == 0;
+    fw.store[sizeof fw.store - 1] = '\0';
+    int n = have_fw ? firewall_rules(fw_rules, NET_FW_RULES_MAX) : 0;
+    fw_rule_count = n < 0 ? 0 : n > NET_FW_RULES_MAX ? NET_FW_RULES_MAX : n;
+}
+
 static void enter(void)
 {
     read_all();
     read_known();
+    read_firewall();
+    struct account_entry me;
+    fw_root = identity(&me) == 0 && me.uid == 0;
     wifi_error[0] = '\0';
+    fw_error[0] = '\0';
 }
 
 static bool tick(void)
@@ -100,6 +129,12 @@ static bool tick(void)
     int old_count = adapter_count;
     memcpy(old, adapters, sizeof old);
     read_all();
+    struct net_fw_status fw_before = fw;
+    read_firewall();
+    if (have_fw && (fw.generation != fw_before.generation || fw.flags != fw_before.flags ||
+                    fw.dropped_tcp + fw.dropped_udp + fw.dropped_icmp !=
+                        fw_before.dropped_tcp + fw_before.dropped_udp + fw_before.dropped_icmp))
+        return true;
     if (have_wifi && wifi.generation != wifi_before) {
         read_known();                   /* a connection may have saved one */
         return true;
@@ -291,6 +326,68 @@ static int32_t draw_wifi(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
     return y + GAP_SECTION - GAP_AFTER_CARD;
 }
 
+/* The firewall card: the two switches, the allowed ports, the drops. */
+static int32_t draw_firewall(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
+{
+    y = draw_heading(s, x, y, w, "Firewall");
+    bool on = (fw.flags & NET_FW_ENABLED) != 0, ping = (fw.flags & NET_FW_PING) != 0;
+    int rows = fw_rule_count > 0 ? fw_rule_count : 1;
+    struct gfx_rect card = gfx_rect_make(x, y, w, 2 * 56 + 40 + rows * ROW_H);
+    draw_card(s, card);
+    anchor_add("Firewall", card);
+    draw_row(s, gfx_rect_make(x, y, w - 60, 56), "Firewall",
+             on ? "On: the network reaches only the ports allowed below"
+                : "Off: the network reaches every program that listens", NULL);
+    ui_switch(s, x + w - CARD_PAD, y + 28, ID_FW_ENABLE, on, fw_root);
+    y += 56;
+    draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
+    draw_row(s, gfx_rect_make(x, y, w - 60, 56), "Answer pings",
+             ping ? "Other computers can see this one is there"
+                  : "Pings from the network get no answer", NULL);
+    anchor_add("Answer pings", gfx_rect_make(x, y, w, 56));
+    ui_switch(s, x + w - CARD_PAD, y + 28, ID_FW_PING, ping, fw_root && on);
+    y += 56;
+    draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
+    struct gfx_rect head = gfx_rect_make(x + CARD_PAD, y, w - 2 * CARD_PAD, 40);
+    gfx_draw_text_in(s, fonts.bold, head, "Allowed in", GFX_ALIGN_LEFT, COLOR_TEXT);
+    anchor_add("Allowed ports", gfx_rect_make(x, y, w, 40));
+    y += 40;
+    if (fw_rule_count == 0) {
+        draw_row(s, gfx_rect_make(x, y, w, ROW_H), "Nothing",
+                 "Replies to this computer's own connections still come in", NULL);
+        y += ROW_H;
+    }
+    for (int i = 0; i < fw_rule_count; i++) {
+        draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
+        char text[NET_FW_RULE_TEXT_MAX];
+        net_fw_rule_format(&fw_rules[i], text, sizeof text);
+        int32_t bw = button_width("Remove");
+        draw_row(s, gfx_rect_make(x, y, w - bw - 20, ROW_H), text,
+                 fw_rules[i].prefix ? "Only from that network" : "From anywhere", NULL);
+        ui_button(s, gfx_rect_make(x + w - CARD_PAD - bw, y + (ROW_H - LOOK_BUTTON_H) / 2, bw,
+                                   LOOK_BUTTON_H),
+                  ID_FW_REMOVE, i, "Remove", BUTTON_NORMAL, fw_root);
+        y += ROW_H;
+    }
+    y = card.y + card.h + GAP_AFTER_CARD;
+    if (fw_error[0])
+        y = draw_note(s, x, y, w, fw_error) + 8;
+    char counts[3][32], text[400];
+    format_count(fw.dropped_tcp, counts[0], sizeof counts[0]);
+    format_count(fw.dropped_udp, counts[1], sizeof counts[1]);
+    format_count(fw.dropped_icmp, counts[2], sizeof counts[2]);
+    snprintf(text, sizeof text,
+             "Dropped since startup: %s connection attempts, %s datagrams, %s pings. "
+             "The rules are kept in %s.%s%s",
+             counts[0], counts[1], counts[2], fw.store[0] ? fw.store : "memory only",
+             (fw.flags & NET_FW_UNSAVED) ? " (Not saved yet.)" : "",
+             fw_root ? " To let a port in, type 'firewall allow tcp 22' (say) in the Terminal."
+                     : " Only root can change the firewall: in the Terminal, as root, "
+                       "'firewall allow tcp 22' lets a port in.");
+    y = draw_note(s, x, y, w, text) + 8;
+    return y + GAP_SECTION - GAP_AFTER_CARD;
+}
+
 static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
 {
     int32_t x = area.x, w = area.w, y = area.y;
@@ -384,6 +481,15 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
 
     if (have_wifi)
         y = draw_wifi(s, x, y, w);
+    if (have_fw)
+        y = draw_firewall(s, x, y, w);
+    else {
+        /* The firewall can't be asked (an older kernel?): its keywords
+         * land on the status card. */
+        anchor_add("Firewall", hero_card);
+        anchor_add("Answer pings", hero_card);
+        anchor_add("Allowed ports", hero_card);
+    }
 
     for (int i = 0; i < adapter_count; i++)
         y = draw_adapter(s, x, y, w, &adapters[i]) + GAP_SECTION - GAP_AFTER_CARD;
@@ -417,6 +523,16 @@ static void wifi_result(int err)
         snprintf(wifi_error, sizeof wifi_error, "That didn't work: %s.", error_name(err));
 }
 
+static void firewall_result(int err)
+{
+    if (err == 0)
+        fw_error[0] = '\0';
+    else if (err == -EPERM)
+        strlcpy(fw_error, "Only root may change the firewall.", sizeof fw_error);
+    else
+        snprintf(fw_error, sizeof fw_error, "That didn't work: %s.", error_name(err));
+}
+
 static void activate(int id, int value)
 {
     switch (id) {
@@ -430,11 +546,22 @@ static void activate(int id, int value)
         if (value >= 0 && value < known_count)
             wifi_result(wifi_forget(known[value].ssid, strlen(known[value].ssid)));
         break;
+    case ID_FW_ENABLE:
+        firewall_result(firewall_set(NET_FW_OPT_ENABLED, !(fw.flags & NET_FW_ENABLED)));
+        break;
+    case ID_FW_PING:
+        firewall_result(firewall_set(NET_FW_OPT_PING, !(fw.flags & NET_FW_PING)));
+        break;
+    case ID_FW_REMOVE:
+        if (value >= 0 && value < fw_rule_count)
+            firewall_result(firewall_remove(&fw_rules[value]));
+        break;
     default:
         break;
     }
     read_all();
     read_known();
+    read_firewall();
     app_redraw();
 }
 
@@ -445,7 +572,9 @@ const struct page page_network = {
                 "IPv4 address|IP address=IPv4 address|Router|Gateway=Router|DNS server|"
                 "Hardware address|MAC=Hardware address|Ethernet=Status|Cable=Status|"
                 "Wi-Fi|Wireless=Wi-Fi|Known networks|Saved networks=Known networks|"
-                "Forget=Known networks|SSID=Known networks|Link speed|DHCP=Address from|Subnet mask|Driver|Received|Sent",
+                "Forget=Known networks|SSID=Known networks|Link speed|DHCP=Address from|Subnet mask|Driver|Received|Sent|"
+                "Firewall|Ports=Allowed ports|Allowed ports|Open port=Allowed ports|"
+                "Answer pings|Security=Firewall",
     .icon = ICON_NETWORK,
     .enter = enter,
     .draw = draw,

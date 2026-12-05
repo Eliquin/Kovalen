@@ -26,6 +26,7 @@
 #include "test/ktest.h"
 #include "net/inet.h"
 #include "net/net.h"
+#include "net/firewall.h"
 #include "drivers/net/netdev.h"
 #include "drivers/timer.h"
 #include "proc/process.h"
@@ -204,6 +205,10 @@ KTEST(net_tools_end_to_end_with_the_host)
         kprintf("(skipped - no network address) ");
         return;
     }
+    /* The host is "the network" for the firewall: our two servers need
+     * rules (temporary ones, never saved). */
+    firewall_allow_temporary(FIREWALL_TCP, CONTROL_PORT, CONTROL_PORT);
+    firewall_allow_temporary(FIREWALL_TCP, 8080, 8080);
     struct sock *l, *control = NULL;
     KCHECK_EQ(sock_create(SOCKET_STREAM, &l), 0);
     sock_setopt(l, SOCKET_OPT_NONBLOCK, 1);
@@ -214,6 +219,8 @@ KTEST(net_tools_end_to_end_with_the_host)
         thread_sleep_ms(20);
     sock_close(l);
     if (control == NULL) {
+        firewall_remove_temporary(FIREWALL_TCP, CONTROL_PORT, CONTROL_PORT);
+        firewall_remove_temporary(FIREWALL_TCP, 8080, 8080);
         kprintf("(skipped - no host helper connected) ");
         return;
     }
@@ -229,4 +236,6 @@ KTEST(net_tools_end_to_end_with_the_host)
     }
     say(control, "DONE\n");
     sock_close(control);
+    firewall_remove_temporary(FIREWALL_TCP, CONTROL_PORT, CONTROL_PORT);
+    firewall_remove_temporary(FIREWALL_TCP, 8080, 8080);
 }

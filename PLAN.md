@@ -137,7 +137,7 @@ programs whose job is to crash.
 |---|---|
 | 1 (inside the kernel, but logically services) | drivers (including the Intel Wi-Fi driver `src/drivers/net/iwl` and the 802.11/WPA2 station `src/net/wifi`); the shell (`src/shell`), the session manager and login check (`src/session`) - see debt K12 |
 | 2 System services | `desktop`, `login`, `securityd` (the protected security service, S4) |
-| 3 System apps | `files`, `settings`, `terminal`, `disks`, `taskmgr`; command-line tools `config`, `ifconfig`, `ping`, `volume`, `notify`, `nslookup`, `fetch`, `nc`, `netstat`, `httpd`, `wifi`, `security` |
+| 3 System apps | `files`, `settings`, `terminal`, `disks`, `taskmgr`; command-line tools `config`, `ifconfig`, `ping`, `volume`, `notify`, `nslookup`, `fetch`, `nc`, `netstat`, `httpd`, `wifi`, `security`, `firewall` |
 | 4 User apps | `paint`, `imgview` (Photos), `calendar`, `notepad`, `calc`, `play`, `beep`, `music` |
 | Developer and test tools | `syscalltest`, `fuzz`, `sectest`, `crashme`, `spin`, `memtest`, `filetest`, `fputest`, `gfxtest`, `cliptest`, `inputtest`, `ipctest`, `ipcchild`, `nettest`, `permtest`, `settingstest`, `termtest`, `wmtest`, `sockettest`, `traydemo`, `audiotest`, `gfxdemo`, `hello`, `greet`, `args` |
 
@@ -311,7 +311,16 @@ confirming.
 | K20 | A FAT or exFAT chain walk is bounded by the volume's cluster count, not by time: a crafted large stick with looping chains can keep a kernel thread busy for seconds per read (a slowdown, never corruption) | v0.2 audit (fuzzing) | v0.3: check a file's chain length once, at open |
 | K21 | Host fuzzing uses gcc's `trace-pc` coverage (hashed addresses, coarse) and a home-made driver: no corpus minimisation, no structure-aware mutation of directory entries, images capped at 8 MiB | v0.2 audit (fuzzing) | when clang's sanitizer runtime is installed: `make fuzz FUZZ_CC=clang`; larger sparse images |
 | K22 | Not read line by line in the v0.2 storage audit (fuzzed or tested, but not reviewed): `src/input/*`, `src/lib/*` except unicode/crc32, `src/boot/*`, `src/shell/*` except `files.c`, the PS/2, mouse, vmmouse, serial, RTC, timer, PCI, screen and HD Audio drivers, `ramdisk.c`, `bootfs.c`, `ramfs.c`, `vfs.c`, the write paths of `fat.c` (fuzzed), ACPI only skimmed | v0.2 audit (storage) | before the v0.2 exit check |
-| K40 | Audit (v0.2): handle numbers from system calls were cut to 32 bits, so `0x100000003` named handle 3. Fixed in `src/proc` (`handle_from_user`); `src/net/socket.c` still casts with `(int)` | core audit | net owner: use `handle_from_user` |
+| K30 | ARP can be spoofed by anyone on the LAN: replies are believed (the stack refuses claims to our own address, broadcast/loopback senders, and warns when the gateway's MAC changes, but cannot tell who is right) | network audit (S6) | needs static entries or a choice in Settings; later |
+| K31 | DHCP has no authentication: a rogue server that answers first wins (answers are sanity-checked: host addresses, netmask, router on the subnet, lease at least 60 s; ACK/NAK only from the chosen server) | network audit (S6) | inherent in DHCP; a fixed address option would help - v0.3 |
+| K32 | No 802.11w (protected management frames): anyone in radio range can forge a deauthentication and drop us off Wi-Fi (denial of service only; reconnects) | network audit (S6) | needs BIP/IGTK in the station and the AX201 driver; v0.3 |
+| K33 | No SYN cookies: when all 256 half-open slots are full the oldest half-open connection is dropped (any listener); a flood at line rate can still starve real handshakes | network audit (S6) | later |
+| K34 | 802.11 frames with the HT Control field (Order bit) are not parsed: they fail the CCMP check and are dropped. Safe, but a peer that sends them loses traffic | network audit (S6) | when 802.11n/ax data rates are used |
+| K35 | A forged handshake message 1 (it has no MIC) replaces the ANonce we remember, so a real repeat of message 3 for the old ANonce is ignored and the handshake times out and starts over (denial of service only; keys are never installed from it) | network audit (S6) | remember the last two ANonces; v0.3 |
+| K36 | Not every TCP timer path has a kernel test: giving up orphaned zero-window connections (8 probes, minutes) is covered only by the host fuzzer's clock, not a KTEST | network audit (S6) | a test clock for the kernel tests |
+| K37 | The host fuzzers keep the stack's state between inputs (as the kernel does); a crash that needs earlier inputs may not replay from its file alone - rerun with the same -seed | network audit (S6) | fork per input when a crash won't replay |
+| K38 | The Wi-Fi station's state machine (`src/net/wifi/wifi.c`: handshake, data frames, replay counters) is tested by the simulated access point (KTEST `wifi_sim_ap_*`) but not host-fuzzed: it needs a fake `wifi_hw` | network audit (S6) | v0.3 |
+| K40 | Audit (v0.2): handle numbers from system calls were cut to 32 bits, so `0x100000003` named handle 3. **Fixed** in `src/proc` (`handle_from_user`); `src/net/socket.c` (`get_sock`) already refused numbers above `INT32_MAX` before its cast, checked at the v0.2 merge | core audit | done |
 | K41 | Audit (v0.2): with threads, `SYS_CHDIR` in one thread could tear the working directory another thread was reading. Fixed: `cwd_lock`, `process_get_cwd`/`process_set_cwd`, tested by threadtest | core audit | done (v0.2) |
 | K42 | Futexes are private to a program: the same shared memory in two programs gives two futexes, so no cross-process locks in shared memory | K1 design | when a program needs it |
 | K43 | `printf` and the console buffer are not locked: lines from several threads of one program can mix | K1 | when an app needs it |
@@ -336,6 +345,7 @@ confirming.
 | K65 | IOMMU faults are found by a kernel thread polling every 100 ms (the fault interrupt needs MSI), so a fault is reported up to 0.1 s late | S5 IOMMU | with MSI |
 | K66 | (*reported*) The NVMe driver polls but `pci_enable` clears INTx-disable, so its interrupt line stays live; when the line is shared (seen in QEMU with another device order) the unclaimed interrupt masks the line for AHCI too | S5 IOMMU | owner of nvme.c / pci.c |
 | K67 | (*reported*) AHCI's `free_port` frees port memory after "port won't stop"; the IOMMU now blocks that port, but without an IOMMU the port may still write into freed memory | S5 IOMMU | owner of ahci.c |
+
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than
 tidiness. Since the Terminal window (`SYS_TERMINAL_WRITE`), any program can
@@ -412,7 +422,7 @@ In order of importance for one person's laptop:
 | S3 | Execution control: only trusted places may hold runnable programs | ✅ v0.2: `/bin` and places root allows, tied to their disk, files there root's (src/security/policy.c); debts K52, K59 |
 | S4 | A protected security service | ✅ v0.2: `securityd` is protected and the only writer of the store, enforced in the VFS for root too; still open: K51, K53, K58 |
 | S5 | IOMMU (VT-d): each device reaches only its own memory | ✅ in QEMU (q35 + intel-iommu, `make test`); on the Legion: to check. Debt K60-K65 |
-| S6 | Network: default-deny firewall, bounded tables, host-side fuzzing of every parser of outside data (packets, file systems, USB descriptors) | v0.2. Files and USB part ✅: `tools/fuzz/storage` fuzzes FAT32 (and the FAT12/16 refusal), exFAT, NTFS, MBR/GPT, the HID descriptor parser, USB configuration descriptors with SCSI replies, and the ELF loader. It runs for a few seconds per target in `make test` and longer with `make fuzz`. Open: the xHCI transport (K18) |
+| S6 | Network: default-deny firewall, bounded tables, host-side fuzzing of every parser of outside data (packets, file systems, USB descriptors) | ✅ v0.2. Network part: the default-deny firewall, limits on every table, `tools/fuzz/net` (K30-K38). Files and USB part: `tools/fuzz/storage` fuzzes FAT32 (and the FAT12/16 refusal), exFAT, NTFS, MBR/GPT, the HID descriptor parser, USB configuration descriptors with SCSI replies, and the ELF loader. It runs for a few seconds per target in `make test` and longer with `make fuzz`. Open: the xHCI transport (K18) |
 | S7 | App rights from the manifest (network, sound, files outside home) enforced by the kernel - a sandbox | after v0.3 |
 | S8 | Disk encryption for `/home` and `/config` | later |
 | S9 | A verified boot chain (Secure Boot) | later |
@@ -443,6 +453,50 @@ the next login), `execpolicy=off` (programs run from anywhere this boot),
 `securityd=off` (the kernel writes the store itself). Each is logged as a
 recovery event. If root's new password can't be saved at the forced
 change, root is let in with the old one that once, loudly.
+
+### The network against threat 1 (S6)
+
+What someone on the same network (wired or Wi-Fi) can reach, and what
+stops them:
+
+- **The firewall** (`src/net/firewall.c`, the `firewall` program, Settings
+  > Network). On by default; nothing is allowed in until root allows a
+  port ("tcp 80", "udp 5000-5010", "tcp 22 from 192.168.1.0/24"). Always
+  let through: replies to our own traffic (an existing TCP connection,
+  a connected UDP socket's peer, or an address and port an unconnected
+  UDP socket sent to in the last 30 s), loopback, DHCP answers, and ICMP
+  errors about our own packets. Pings are answered only if root turns
+  that on. Drops are silent - no reset, no "port unreachable" - so a
+  port scan learns nothing. Until `/home/root/Settings/firewall.conf`
+  has been read at boot, everything new is denied. The file is written
+  atomically (a new copy, then renamed) and a damaged file costs only
+  its bad lines.
+- **Limits on everything a stranger can make us keep:**
+
+  | What | Limit | When it is reached |
+  |---|---|---|
+  | UDP datagrams queued per socket | the receive buffer's bytes and 256 datagrams; each counts at least 64 bytes against all sockets' memory | newest dropped |
+  | Sockets per account | 256 (root exempt) | `-EMFILE` |
+  | Half-open TCP connections | 256 for all listeners together | the oldest half-open one, of any listener, is dropped |
+  | TCP resets sent | 100 a second in all | not sent |
+  | ACKs for out-of-window segments | 20 a second per connection | not sent |
+  | Orphaned connections with a closed window | 8 probes | aborted |
+  | Ping answers | 100 a second | not answered |
+  | ARP warnings in the log | one a minute | not logged |
+  | Firewall rules / remembered drops | 64 / 32 (repeats folded) | `-ENOSPC` / oldest forgotten |
+
+- **Checks on what we are told:** no packet "from" our own, a broadcast or
+  a loopback address; ARP claims to our address refused; DHCP answers
+  sanity-checked; Wi-Fi: no key reinstallation (KRACK), message 1 never
+  touches the keys in use, group EAPOL and A-MSDU frames dropped, and a
+  network we know a password for is never joined open (an "evil twin").
+- **How it is tested:** KTESTs for each rule above (`src/net/tcp_test.c`,
+  `ip_test.c`, the simulated access point in `src/net/wifi/simap_test.c`),
+  `nettest` for the system calls' checks, and host fuzzers for every
+  parser of network input (`tools/fuzz/net`: Ethernet, ARP, IPv4 with
+  fragments, ICMP, UDP, TCP segment sequences, DHCP, DNS, 802.11 beacons,
+  EAPOL, firewall.conf), a few seconds each in `make test` and minutes
+  in `make fuzz`. What is still open is K30-K38.
 
 ---
 

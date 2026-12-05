@@ -36,6 +36,9 @@
 #define MESSAGE_SIZE    300             /* BOOTP's minimum; some servers insist */
 #define RENEW_RETRY_MS  10000
 #define MAX_BACKOFF_MS  16000
+#define LEASE_MIN_S     60              /* shorter leases are taken as this:
+                                         * a 1-second lease would have us
+                                         * asking again all the time      */
 
 #define DHCP_DISCOVER   1
 #define DHCP_OFFER      2
@@ -220,7 +223,24 @@ void dhcp_tick(struct netdev *dev, uint64_t now_ms)
     }
 }
 
-/* An answer from a server (port 67 -> 68). Trust nothing in it. */
+/* Could `a` be a machine's own address? Not nobody (0.x), not loopback,
+ * multicast or the broadcast address. */
+static bool host_address(uint32_t a)
+{
+    return (a >> 24) != 0 && (a >> 24) != 127 && (a >> 28) < 0xE && a != IPV4_BROADCAST;
+}
+
+/* An answer from a server (port 67 -> 68). Trust nothing in it.
+ *
+ * What a hostile machine on the network can do here, and what not: one
+ * that sees our broadcasts (anyone on the same network) can answer
+ * faster than the real server - DHCP has no authentication, so that is
+ * a residual risk (PLAN.md K31). What it can't do is make us take
+ * nonsense: addresses must be real host addresses, the netmask a real
+ * one no wider than a /8, the gateway on our network, the lease at least
+ * LEASE_MIN_S; and once we chose a server (its OFFER), only that server
+ * can ACK or NAK - so a third machine can't knock our address away with
+ * a forged NAK. */
 void dhcp_receive(struct netdev *dev, const uint8_t *m, size_t length, uint64_t now_ms)
 {
     struct client *c = &clients[dev->index];
@@ -257,8 +277,11 @@ void dhcp_receive(struct netdev *dev, const uint8_t *m, size_t length, uint64_t 
     }
     uint32_t yours = be32(m + 16);              /* yiaddr */
 
+    /* After the OFFER we only listen to the server we chose. */
+    if ((type == DHCP_ACK || type == DHCP_NAK) && server != c->server)
+        return;
     if (type == DHCP_OFFER && c->state == SELECTING) {
-        if (yours == 0 || yours == IPV4_BROADCAST || (yours >> 28) >= 0xE || server == 0)
+        if (!host_address(yours) || !host_address(server))
             return;
         c->offered = yours;
         c->server = server;
@@ -267,16 +290,24 @@ void dhcp_receive(struct netdev *dev, const uint8_t *m, size_t length, uint64_t 
         c->retry_ms = now_ms + backoff_ms(0);
         send_message(dev, c, DHCP_REQUEST, now_ms);
     } else if (type == DHCP_ACK && (c->state == REQUESTING || c->state == RENEWING)) {
-        if (yours == 0 || yours == IPV4_BROADCAST || (yours >> 28) >= 0xE)
+        if (!host_address(yours))
             return;
-        /* A netmask must be ones then zeros; without one, assume a /24. */
-        if (netmask == 0 || (~netmask & (~netmask + 1)) != 0)
+        /* A netmask must be ones then zeros; without one, assume a /24.
+         * Wider than a /8 is nonsense too (it would put half the Internet
+         * "on our network", to be asked for by ARP): also a /24. */
+        if (netmask == 0 || (~netmask & (~netmask + 1)) != 0 || (netmask >> 24) != 0xFF)
             netmask = 0xFFFFFF00u;
-        if (router != 0 && ((router ^ yours) & netmask) != 0)
-            router = 0;                         /* a gateway we can't reach */
+        /* Our address can't be the network's own or its broadcast address. */
+        if (netmask < 0xFFFFFFFEu && ((yours & ~netmask) == 0 || (yours | netmask) == ~0u))
+            return;
+        if (router != 0 && (((router ^ yours) & netmask) != 0 || router == yours ||
+                            !host_address(router) || (router | netmask) == ~0u))
+            router = 0;                         /* a gateway we can't (or mustn't) use */
         uint64_t lease_end = 0;                 /* 0xFFFFFFFF: forever */
         if (lease == 0)
             lease = 24 * 3600;
+        if (lease < LEASE_MIN_S)
+            lease = LEASE_MIN_S;
         if (lease != 0xFFFFFFFFu)
             lease_end = now_ms + (uint64_t)lease * 1000;
         if (renewal == 0 || renewal >= lease)
@@ -286,7 +317,9 @@ void dhcp_receive(struct netdev *dev, const uint8_t *m, size_t length, uint64_t 
         c->state = BOUND;
         take_dns(c, dns_option, dns_size);
         take_domain(c, domain_option, domain_size);
-        net_set_address(dev, yours, netmask, router, dns, lease_end, true);
+        (void)dns;                              /* (take_dns checked them) */
+        net_set_address(dev, yours, netmask, router, c->dns_count > 0 ? c->dns[0] : 0,
+                        lease_end, true);
     } else if (type == DHCP_NAK && (c->state == REQUESTING || c->state == RENEWING)) {
         klog_info("%s: the DHCP server refused the address; asking again", dev->ifname);
         if (dev->ip.from_dhcp)

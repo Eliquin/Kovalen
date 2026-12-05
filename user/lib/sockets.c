@@ -104,3 +104,22 @@ const char *socket_state_name(uint32_t state)
     };
     return state < sizeof names / sizeof names[0] ? names[state] : "?";
 }
+
+int socket_firewall_warning(int s, const char *program)
+{
+    int64_t answer = socket_getopt(s, SOCKET_OPT_FIREWALL);
+    int64_t type = socket_getopt(s, SOCKET_OPT_TYPE);
+    struct socket_address local;
+    if (answer < 0 || type < 0 || socket_name(s, false, &local) < 0)
+        return answer < 0 ? (int)answer : -EINVAL;
+    const char *proto = type == SOCKET_STREAM ? "tcp" : "udp";
+    if (answer == NET_FW_CHECK_BLOCKED)
+        printf("%s: the firewall blocks %s port %u: other machines can't reach it, only this "
+               "one. To allow it (as root): firewall allow %s %u\n", program,
+               type == SOCKET_STREAM ? "TCP" : "UDP", local.port, proto, local.port);
+    else if (answer == NET_FW_CHECK_SOME)
+        printf("%s: the firewall lets only some networks reach %s port %u "
+               "(see: firewall status)\n", program, type == SOCKET_STREAM ? "TCP" : "UDP",
+               local.port);
+    return (int)answer;
+}

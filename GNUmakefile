@@ -379,6 +379,14 @@ host-tests: $(addprefix build/host/string_test-,$(HOST_STRING_VARIANTS))
 	@for v in $(HOST_STRING_VARIANTS); do \
 	    printf '==> host check (%s): ' $$v; build/host/string_test-$$v || exit 1; done
 
+# --- host fuzzers for the network stack --------------------------------------
+# tools/fuzz/net/fuzz.mk: the kernel's network code built for this machine
+# with the sanitizers. make test runs each target for a few seconds;
+# make fuzz (or make fuzz-net) for minutes.
+include tools/fuzz/net/fuzz.mk
+test: fuzz-net-quick
+fuzz: fuzz-net
+
 # --- the hardware matrix -----------------------------------------------------
 # Boots the NORMAL kernel (desktop session and all) on many virtual machines
 # - little and lots of RAM, BIOS and UEFI, no ACPI, no PS/2, no screen, odd

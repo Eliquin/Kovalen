@@ -18,6 +18,8 @@
 #include "test/ktest.h"
 #include "net/inet.h"
 #include "net/net.h"
+#include "net/firewall.h"
+#include "proc/cred.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
 #include "mm/kheap.h"
@@ -88,10 +90,18 @@ static void abort_leftovers(void)
     spin_unlock_irqrestore(&inet_lock, flags);
 }
 
+/* The ports the tests' listeners use, and the closed port 9: the pretend
+ * peer is "the network" for the firewall (firewall.h), so they must be
+ * allowed - temporarily, never saved. */
+static const uint16_t open_ports[] = { 9, 7070, 18080 };
+
 static void harness_start(uint32_t mtu)
 {
     abort_leftovers();
     tap_clear();
+    tcp_reset_rate_limits();
+    for (size_t i = 0; i < sizeof open_ports / sizeof open_ports[0]; i++)
+        firewall_allow_temporary(FIREWALL_TCP, open_ports[i], open_ports[i]);
     ip_set_test_tap(tap, mtu);
 }
 
@@ -100,6 +110,8 @@ static void harness_stop(void)
     ip_set_test_tap(NULL, 0);
     thread_sleep_ms(5);
     tap_clear();
+    for (size_t i = 0; i < sizeof open_ports / sizeof open_ports[0]; i++)
+        firewall_remove_temporary(FIREWALL_TCP, open_ports[i], open_ports[i]);
 }
 
 /* A segment as the peer sees it. */
@@ -939,5 +951,343 @@ KTEST(tcp_garbage_segments_never_crash)
     }
     tap_clear();
     conn_drop(&k);
+    harness_stop();
+}
+
+/* ------------------------------------- the firewall, and the limits -- */
+
+/* The peer sends a UDP datagram (no checksum: allowed in IPv4). */
+static void inject_udp(uint16_t source_port, uint16_t destination_port, const void *data,
+                       size_t length)
+{
+    size_t total = 20 + 8 + length;
+    uint8_t *p = kzalloc(total);
+    if (p == NULL)
+        return;
+    p[0] = 0x45;
+    put_be16(p + 2, (uint16_t)total);
+    p[8] = 64;
+    p[9] = IP_PROTO_UDP;
+    put_be32(p + 12, PEER);
+    put_be32(p + 16, ME);
+    put_be16(p + 10, net_checksum(p, 20));
+    put_be16(p + 20, source_port);
+    put_be16(p + 22, destination_port);
+    put_be16(p + 24, (uint16_t)(8 + length));
+    if (length)
+        memcpy(p + 28, data, length);
+    ip_input_packet(p, total);
+    kfree(p);
+}
+
+KTEST(firewall_drops_new_connections_to_ports_nobody_allowed)
+{
+    harness_start(1500);
+    firewall_clear_counters();
+    struct sock *l;
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &l), 0);
+    sock_setopt(l, SOCKET_OPT_NONBLOCK, 1);
+    KCHECK_EQ(sock_bind(l, 0, 7100), 0);
+    KCHECK_EQ(sock_listen(l, 4), 0);
+    KCHECK_EQ(sock_getopt(l, SOCKET_OPT_FIREWALL), NET_FW_CHECK_BLOCKED);
+
+    /* A SYN from the network to a listener nobody allowed: no answer at
+     * all, counted, remembered, and the server can tell. */
+    inject(20001, 7100, 1000, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    KCHECK(quiet(30));
+    KCHECK_EQ(l->tcp.half_open_count, 0);
+    KCHECK_EQ(sock_getopt(l, SOCKET_OPT_FIREWALL_DROPS), 1);
+    inject(20002, 7100, 2000, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    struct net_fw_drop drops[NET_FW_DROPS_MAX];
+    KCHECK_EQ(firewall_get_drops(drops, NET_FW_DROPS_MAX), 1);     /* folded */
+    KCHECK_EQ(drops[0].count, 2);
+    KCHECK_EQ(drops[0].protocol, NET_FW_PROTO_TCP);
+    KCHECK_EQ(drops[0].source, PEER);
+    KCHECK_EQ(drops[0].destination_port, 7100);
+    KCHECK_EQ(drops[0].source_port, 20002);
+
+    /* A closed port nobody allowed: not even a reset (a scan learns nothing). */
+    inject(20003, 7101, 3000, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    KCHECK(quiet(30));
+    KCHECK_EQ(firewall_get_drops(drops, NET_FW_DROPS_MAX), 2);
+    KCHECK_EQ(drops[0].destination_port, 7101);
+    struct net_fw_status st;
+    firewall_get_status(&st);
+    KCHECK_EQ(st.dropped_tcp, 3);
+    KCHECK(st.flags & NET_FW_ENABLED);
+
+    /* Allowed from another network only: still dropped. */
+    struct net_fw_rule other;
+    KCHECK(net_fw_rule_parse("tcp 7100 from 10.0.0.0/8", &other));
+    KCHECK_EQ(firewall_add(&other, false), 0);
+    KCHECK_EQ(sock_getopt(l, SOCKET_OPT_FIREWALL), NET_FW_CHECK_SOME);
+    inject(20004, 7100, 4000, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    KCHECK(quiet(30));
+    /* Allowed from the peer's network: the handshake starts. */
+    struct net_fw_rule ours;
+    KCHECK(net_fw_rule_parse("tcp 7090-7110 from 192.0.2.0/24", &ours));
+    KCHECK_EQ(firewall_add(&ours, false), 0);
+    inject(20005, 7100, 5000, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    struct seen synack;
+    KCHECK(take(&synack, WAIT_MS));
+    KCHECK_EQ(synack.flags, F_SYN | F_ACK);
+    firewall_get_status(&st);
+    KCHECK_EQ(st.allowed, 1);
+    /* The connection, once in, stays in when the rule goes. */
+    KCHECK_EQ(firewall_remove(&ours), 0);
+    inject(20005, 7100, 5001, synack.seq + 1, F_ACK, 8192, NULL, 0, "hi", 2);
+    struct sock *child;
+    KCHECK_EQ(sock_accept(l, &child), 0);
+    char b[4];
+    KCHECK_EQ(sock_recv(child, b, sizeof b), 2);
+    KCHECK_EQ(firewall_remove(&other), 0);
+    KCHECK_EQ(sock_getopt(l, SOCKET_OPT_FIREWALL), NET_FW_CHECK_BLOCKED);
+
+    /* Switched off, every port is open (and back on: closed again). */
+    KCHECK_EQ(firewall_set(NET_FW_OPT_ENABLED, false, false), 0);
+    KCHECK_EQ(sock_getopt(l, SOCKET_OPT_FIREWALL), NET_FW_CHECK_ALLOWED);
+    tap_clear();
+    inject(20006, 7101, 6000, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    struct seen rst;
+    KCHECK(take(&rst, WAIT_MS));
+    KCHECK_EQ(rst.flags, F_RST | F_ACK);
+    KCHECK_EQ(firewall_set(NET_FW_OPT_ENABLED, true, false), 0);
+    inject(20007, 7101, 7000, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    KCHECK(quiet(30));
+
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    tcp_abort(child, 0);
+    spin_unlock_irqrestore(&inet_lock, flags);
+    sock_close(child);
+    sock_close(l);
+    harness_stop();
+}
+
+KTEST(firewall_lets_replies_to_our_own_traffic_in)
+{
+    harness_start(1500);
+    /* TCP: a connection we open to port 80 completes, though nothing is
+     * allowed in: the SYN-ACK and everything after belong to it. */
+    struct conn k = { 0 };
+    KCHECK(open_active(&k, 65535, 3, 1460));
+    inject(80, k.port, k.peer_seq, k.our_seq, F_ACK | F_PSH, 65535, NULL, 0, "abc", 3);
+    char b[8];
+    KCHECK_EQ(sock_recv(k.s, b, sizeof b), 3);
+    conn_drop(&k);
+
+    /* UDP: an answer from where we sent to comes in; from elsewhere not. */
+    struct sock *u;
+    KCHECK_EQ(sock_create(SOCKET_DATAGRAM, &u), 0);
+    sock_setopt(u, SOCKET_OPT_NONBLOCK, 1);
+    KCHECK_EQ(sock_bind(u, 0, 7200), 0);
+    KCHECK_EQ(sock_sendto(u, "q", 1, PEER, 53), 1);
+    inject_udp(53, 7200, "answer", 6);
+    uint32_t from;
+    uint16_t port;
+    KCHECK_EQ(sock_recvfrom(u, b, sizeof b, &from, &port), 6);
+    KCHECK_EQ(port, 53);
+    inject_udp(54, 7200, "forged", 6);
+    KCHECK_EQ(sock_recv(u, b, sizeof b), -EAGAIN);
+    KCHECK_EQ(sock_getopt(u, SOCKET_OPT_FIREWALL_DROPS), 1);
+    /* A connected socket hears its peer. */
+    KCHECK_EQ(sock_connect(u, PEER, 123), 0);
+    inject_udp(123, 7200, "time", 4);
+    KCHECK_EQ(sock_recv(u, b, sizeof b), 4);
+    sock_close(u);
+    harness_stop();
+}
+
+KTEST(udp_queue_is_bounded_even_for_empty_datagrams)
+{
+    harness_start(1500);
+    firewall_allow_temporary(FIREWALL_UDP, 7201, 7201);
+    struct sock *u;
+    KCHECK_EQ(sock_create(SOCKET_DATAGRAM, &u), 0);
+    sock_setopt(u, SOCKET_OPT_NONBLOCK, 1);
+    KCHECK_EQ(sock_bind(u, 0, 7201), 0);
+    /* Empty datagrams cost the byte limit nothing: the count stops them. */
+    for (int i = 0; i < 3 * UDP_QUEUE_DATAGRAMS; i++)
+        inject_udp(9999, 7201, NULL, 0);
+    KCHECK_EQ(u->udp_count, UDP_QUEUE_DATAGRAMS);
+    KCHECK_EQ(u->udp_charged, UDP_QUEUE_DATAGRAMS * UDP_DATAGRAM_COST(0));
+    char b[4];
+    KCHECK_EQ(sock_recv(u, b, sizeof b), 0);    /* one empty datagram */
+    KCHECK_EQ(u->udp_count, UDP_QUEUE_DATAGRAMS - 1);
+    sock_close(u);                              /* the rest is given back */
+    firewall_remove_temporary(FIREWALL_UDP, 7201, 7201);
+    harness_stop();
+}
+
+KTEST(firewall_rule_checks_and_limits)
+{
+    struct net_fw_rule r = { .protocol = FIREWALL_TCP, .port_first = 10, .port_last = 9 };
+    KCHECK_EQ(firewall_add(&r, false), -EINVAL);
+    r = (struct net_fw_rule){ .protocol = 1, .port_first = 1, .port_last = 1 };
+    KCHECK_EQ(firewall_add(&r, false), -EINVAL);
+    r = (struct net_fw_rule){ .protocol = FIREWALL_UDP, .port_first = 1, .port_last = 1,
+                              .prefix = 8, .source = NET_IPV4(10, 0, 0, 1) };
+    KCHECK_EQ(firewall_add(&r, false), -EINVAL);    /* host bits set */
+    r.source = NET_IPV4(10, 0, 0, 0);
+    KCHECK_EQ(firewall_add(&r, false), 0);
+    KCHECK_EQ(firewall_add(&r, false), -EEXIST);
+    KCHECK(firewall_allows(FIREWALL_UDP, NET_IPV4(10, 9, 8, 7), 1));
+    KCHECK(!firewall_allows(FIREWALL_UDP, NET_IPV4(11, 0, 0, 1), 1));
+    KCHECK(!firewall_allows(FIREWALL_TCP, NET_IPV4(10, 0, 0, 1), 1));
+    KCHECK_EQ(firewall_remove(&r), 0);
+    KCHECK_EQ(firewall_remove(&r), -ENOENT);
+    /* At most NET_FW_RULES_MAX. */
+    size_t added = 0;
+    int err = 0;
+    for (uint16_t p = 60000; err == 0 && added <= NET_FW_RULES_MAX; p++) {
+        err = firewall_allow_temporary(FIREWALL_TCP, p, p);
+        if (err == 0)
+            added++;
+    }
+    KCHECK_EQ(err, -ENOSPC);
+    for (size_t i = 0; i < added; i++)
+        KCHECK_EQ(firewall_remove_temporary(FIREWALL_TCP, (uint16_t)(60000 + i),
+                                            (uint16_t)(60000 + i)), 0);
+    KCHECK_EQ(firewall_set(99, true, false), -EINVAL);
+}
+
+KTEST(firewall_conf_reads_back_what_it_writes_and_survives_damage)
+{
+    struct net_fw_rule rules[3], back[NET_FW_RULES_MAX];
+    KCHECK(net_fw_rule_parse("tcp 80", &rules[0]));
+    KCHECK(net_fw_rule_parse("udp 5000-5010", &rules[1]));
+    KCHECK(net_fw_rule_parse("tcp 22 from 192.168.1.7/24", &rules[2]));
+    char text[2048];
+    size_t n = firewall_format(text, sizeof text, true, true, rules, 3);
+    KCHECK(n < sizeof text);
+    KCHECK(strstr(text, "allow = [\"tcp 80\", \"udp 5000-5010\", "
+                        "\"tcp 22 from 192.168.1.0/24\"]") != NULL);
+    bool enabled = false, ping = false;
+    size_t count;
+    KCHECK_EQ(firewall_parse(text, n, &enabled, &ping, back, NET_FW_RULES_MAX, &count), 0);
+    KCHECK(enabled && ping);
+    KCHECK_EQ(count, 3);
+    KCHECK_EQ(memcmp(back, rules, sizeof rules), 0);
+    /* Cut short: never more than what fits, always terminated. */
+    char small[40];
+    KCHECK(firewall_format(small, sizeof small, true, false, rules, 3) >= sizeof small);
+    KCHECK_EQ(strlen(small), sizeof small - 1);
+
+    /* Damage: bad lines are counted and skipped; nothing opens up. */
+    static const char damaged[] =
+        "[other]\nenabled = false\nallow = [\"tcp 1\"]\n"
+        "[firewall]\n"
+        "enabled = maybe\n"                     /* not a boolean: stays on */
+        "ping\n"                                /* no '=' */
+        "allow = [\"tcp 443\", \"tcp 0\", \"bogus\", \"udp 53\"]\n"
+        "allow = [\"tcp 8080\"\n"               /* unterminated list */
+        "colour = \"blue\"  # unknown keys are fine\n"
+        "\xff\xfe junk = [\n";
+    enabled = true;
+    ping = false;
+    size_t problems = firewall_parse(damaged, sizeof damaged - 1, &enabled, &ping, back,
+                                     NET_FW_RULES_MAX, &count);
+    KCHECK_EQ(problems, 5);
+    KCHECK(enabled);
+    KCHECK(!ping);
+    KCHECK(count >= 2);                         /* tcp 443 and udp 53 (+ 8080) */
+    KCHECK_EQ(back[0].port_first, 443);
+    KCHECK_EQ(back[1].protocol, NET_FW_PROTO_UDP);
+    /* Explicitly off is honoured (root's choice), comments and all. */
+    static const char off[] = "; root's choice\n[firewall]\nenabled = off # really\n";
+    KCHECK_EQ(firewall_parse(off, sizeof off - 1, &enabled, &ping, back, NET_FW_RULES_MAX,
+                             &count), 0);
+    KCHECK(!enabled);
+    KCHECK_EQ(count, 0);
+}
+
+KTEST(sockets_per_account_are_limited)
+{
+    static struct sock *list[SOCKETS_PER_USER + 1];
+    /* An account of its own: CRED_USER's may still have sockets in
+     * TIME_WAIT from the tests before. */
+    const struct cred lonely = { 4242, 4242 };
+    struct cred old = cred_set_current(lonely);
+    size_t n = 0;
+    int err = 0;
+    while (n <= SOCKETS_PER_USER && (err = sock_create(SOCKET_DATAGRAM, &list[n])) == 0)
+        n++;
+    cred_set_current(old);
+    size_t alive = sock_count();
+    /* Root is not held back by the account's limit (unless the system's
+     * is reached too). */
+    struct sock *mine = NULL;
+    int root_err = sock_create(SOCKET_DATAGRAM, &mine);
+    if (root_err == 0)
+        sock_close(mine);
+    for (size_t i = 0; i < n; i++)          /* first: a failed check must not leak them */
+        sock_close(list[i]);
+    KCHECK_EQ(err, -ENOBUFS);
+    KCHECK(n <= SOCKETS_PER_USER);
+    /* Stopped by the account's limit - or by the system's, when other
+     * sockets were still alive. */
+    KCHECK(n == SOCKETS_PER_USER || alive >= SOCKETS_MAX);
+    KCHECK(root_err == 0 || alive >= SOCKETS_MAX);
+    old = cred_set_current(lonely);
+    err = sock_create(SOCKET_DATAGRAM, &mine);  /* room again */
+    cred_set_current(old);
+    KCHECK_EQ(err, 0);
+    sock_close(mine);
+}
+
+KTEST(tcp_resets_and_out_of_window_acks_are_rate_limited)
+{
+    harness_start(1500);
+    /* Resets for a closed (allowed) port: at most TCP_RESETS_PER_S. */
+    for (uint16_t i = 0; i < TCP_RESETS_PER_S + 50; i++)
+        inject((uint16_t)(30000 + i), 9, 1000, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    unsigned resets = 0;
+    struct seen s;
+    while (take(&s, 20))
+        resets += (s.flags & F_RST) != 0;
+    KCHECK(resets >= TCP_RESETS_PER_S - 5);
+    KCHECK(resets <= TCP_RESETS_PER_S);
+    tcp_reset_rate_limits();
+
+    /* Out-of-window segments get an ACK each - at most TCP_ACKS_PER_S. */
+    struct conn k = { 0 };
+    KCHECK(open_active(&k, 65535, 3, 1460));
+    for (int i = 0; i < 3 * TCP_ACKS_PER_S; i++)
+        inject(80, k.port, k.peer_seq + 0x40000000u, k.our_seq, F_ACK, 65535, NULL, 0, "x", 1);
+    unsigned acks = 0;
+    while (take(&s, 20))
+        acks += s.flags == F_ACK;
+    KCHECK(acks >= 1);
+    KCHECK(acks <= TCP_ACKS_PER_S);
+    conn_drop(&k);
+    harness_stop();
+}
+
+KTEST(tcp_half_open_flood_on_one_port_does_not_lock_out_another)
+{
+    harness_start(1500);
+    firewall_allow_temporary(FIREWALL_TCP, 7300, 7302);
+    struct sock *l[3];
+    uint32_t backlogs[3] = { SOCKET_BACKLOG_MAX, SOCKET_BACKLOG_MAX, 4 };
+    for (int i = 0; i < 3; i++) {
+        KCHECK_EQ(sock_create(SOCKET_STREAM, &l[i]), 0);
+        sock_setopt(l[i], SOCKET_OPT_NONBLOCK, 1);
+        KCHECK_EQ(sock_bind(l[i], 0, (uint16_t)(7300 + i)), 0);
+        KCHECK_EQ(sock_listen(l[i], backlogs[i]), 0);
+    }
+    /* Fill the whole system's half-open pool from two ports... */
+    for (uint32_t i = 0; i < TCP_HALF_OPEN_MAX; i++)
+        inject((uint16_t)(10000 + i), (uint16_t)(7300 + i % 2), i * 1000u, 0, F_SYN, 8192,
+               NULL, 0, NULL, 0);
+    tap_clear();
+    KCHECK(l[0]->tcp.half_open_count + l[1]->tcp.half_open_count <= TCP_HALF_OPEN_MAX);
+    /* ...and a real client of the third still gets its SYN-ACK. */
+    inject(40000, 7302, 77, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    struct seen synack;
+    KCHECK(take(&synack, WAIT_MS));
+    KCHECK_EQ(synack.flags, F_SYN | F_ACK);
+    KCHECK_EQ(synack.source_port, 7302);
+    for (int i = 0; i < 3; i++)
+        sock_close(l[i]);
+    firewall_remove_temporary(FIREWALL_TCP, 7300, 7302);
     harness_stop();
 }

@@ -126,6 +126,19 @@ bool ip_is_local(uint32_t address)
     return false;
 }
 
+bool ip_is_broadcast(uint32_t address)
+{
+    if (address == IPV4_BROADCAST || (address >> 28) >= 0xE)
+        return true;
+    for (size_t i = 0; i < netdev_count(); i++) {
+        const struct netdev_ipv4 *ip = &netdev_at(i)->ip;
+        if (ip->address != 0 && ip->netmask != 0 && ip->netmask != 0xFFFFFFFFu &&
+            address == (ip->address | ~ip->netmask))
+            return true;
+    }
+    return false;
+}
+
 int ip_route(uint32_t destination, uint32_t *source, uint32_t *mtu)
 {
     if (destination == 0 || destination == IPV4_BROADCAST || (destination >> 28) >= 0xE)
@@ -558,9 +571,12 @@ void ip_receive(struct netdev *dev, const uint8_t *eth, size_t length)
     bool to_us = me != 0 && destination == me;
     bool broadcast = destination == IPV4_BROADCAST ||
                      (me != 0 && netmask != 0 && destination == (me | ~netmask));
-    /* Martians: from loopback, multicast or broadcast, or "from" us. */
+    /* Martians: from loopback, multicast or broadcast, or "from" us -
+     * any of our addresses, not just this adapter's: a packet that claims
+     * to come from this machine would pass the firewall as loopback. */
     bool bad_source = (source >> 24) == 127 || (source >> 28) >= 0xE ||
-                      source == IPV4_BROADCAST || (me != 0 && source == me);
+                      source == IPV4_BROADCAST || (me != 0 && source == me) ||
+                      ip_is_local(source) || ip_is_broadcast(source);
     /* Before it has an address, an adapter takes DHCP answers sent to the
      * address being offered (net.c checks the rest). */
     bool dhcp = me == 0 && ip[9] == IP_PROTO_UDP && total >= header + UDP_HEADER &&

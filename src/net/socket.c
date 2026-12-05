@@ -22,12 +22,16 @@
  * USER MEMORY is never touched with inet_lock held: the system call
  * copies through a kernel buffer, a piece at a time, outside the lock.
  *
- * MEMORY. Buffers are counted against SOCKET_MEMORY_MAX for the whole
- * system, sockets against SOCKETS_MAX: a program can't use up the
- * kernel's memory by opening connections (-ENOBUFS).
+ * MEMORY. Buffers - TCP's, and every datagram queued for UDP - are
+ * counted against SOCKET_MEMORY_MAX for the whole system, sockets against
+ * SOCKETS_MAX, and an account's sockets against SOCKETS_PER_USER (root's
+ * only against SOCKETS_MAX): a program can't use up the kernel's memory
+ * by opening connections, nor one account all the sockets (-ENOBUFS).
+ * A connection a listener accepts counts for the listener's account.
  */
 #include "net/inet.h"
 #include "net/net.h"
+#include "net/firewall.h"
 #include "proc/object.h"
 #include "proc/process.h"
 #include "proc/cred.h"
@@ -47,6 +51,13 @@ struct list_node sock_table = LIST_INIT(sock_table);
 static size_t sockets_alive;            /* allocated (atomic)                */
 static uint32_t memory_used;            /* buffer bytes charged (atomic)     */
 
+/* Sockets per account (not root's): a small table, uids_lock. An account
+ * leaves it when its last socket goes; with USER_SLOTS accounts holding
+ * sockets at once, a further one gets -ENOBUFS. */
+#define USER_SLOTS      32
+static struct spinlock uids_lock = SPINLOCK_INIT("socket uids");
+static struct { uint32_t uid, count; } user_sockets[USER_SLOTS];
+
 #define COPY_CHUNK      (64u * 1024)    /* user memory is copied this much at a time */
 
 /* --------------------------------------------------------- the object -- */
@@ -56,12 +67,51 @@ static struct sock *to_sock(struct kobject *object)
     return (struct sock *)object;       /* the kobject comes first */
 }
 
+static bool user_charge(uint32_t uid)
+{
+    if (uid == UID_ROOT)
+        return true;
+    uint64_t flags = spin_lock_irqsave(&uids_lock);
+    int slot = -1;
+    bool ok = false;
+    for (int i = 0; i < USER_SLOTS; i++) {
+        if (user_sockets[i].count > 0 && user_sockets[i].uid == uid) {
+            slot = i;
+            break;
+        }
+        if (slot < 0 && user_sockets[i].count == 0)
+            slot = i;
+    }
+    if (slot >= 0 && user_sockets[slot].count < SOCKETS_PER_USER) {
+        user_sockets[slot].uid = uid;
+        user_sockets[slot].count++;
+        ok = true;
+    }
+    spin_unlock_irqrestore(&uids_lock, flags);
+    return ok;
+}
+
+static void user_uncharge(uint32_t uid)
+{
+    if (uid == UID_ROOT)
+        return;
+    uint64_t flags = spin_lock_irqsave(&uids_lock);
+    for (int i = 0; i < USER_SLOTS; i++) {
+        if (user_sockets[i].count > 0 && user_sockets[i].uid == uid) {
+            user_sockets[i].count--;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&uids_lock, flags);
+}
+
 static void sock_destroy(struct kobject *object)
 {
     struct sock *s = to_sock(object);
     KASSERT(!s->in_table);
     udp_release(s);
     sock_free_buffers(s);
+    user_uncharge(s->uid);
     kfree(s);
     __atomic_fetch_sub(&sockets_alive, 1, __ATOMIC_RELAXED);
 }
@@ -225,7 +275,7 @@ uint16_t sock_ephemeral_port(uint32_t type)
 
 /* ------------------------------------------------------------ memory -- */
 
-static bool charge(uint32_t bytes)
+bool sock_charge(uint32_t bytes)
 {
     uint32_t used = __atomic_add_fetch(&memory_used, bytes, __ATOMIC_RELAXED);
     if (used <= SOCKET_MEMORY_MAX)
@@ -234,13 +284,18 @@ static bool charge(uint32_t bytes)
     return false;
 }
 
+void sock_uncharge(uint32_t bytes)
+{
+    __atomic_fetch_sub(&memory_used, bytes, __ATOMIC_RELAXED);
+}
+
 int sock_alloc_buffers(struct sock *s)
 {
     struct tcp_conn *c = &s->tcp;
     if (c->sbuf != NULL)
         return 0;
     uint32_t bytes = s->sndbuf_size + s->rcvbuf_size;
-    if (!charge(bytes))
+    if (!sock_charge(bytes))
         return -ENOBUFS;
     c->sbuf = kmalloc(s->sndbuf_size);
     c->rbuf = kmalloc(s->rcvbuf_size);
@@ -272,14 +327,21 @@ void sock_free_buffers(struct sock *s)
 
 /* --------------------------------------------------------- creating -- */
 
-static struct sock *sock_alloc(uint32_t type)
+/* A new socket for account `uid`: NULL when there is no memory, or the
+ * system or the account has as many sockets as it may. */
+static struct sock *sock_alloc(uint32_t type, uint32_t uid)
 {
     if (__atomic_add_fetch(&sockets_alive, 1, __ATOMIC_RELAXED) > SOCKETS_MAX) {
         __atomic_fetch_sub(&sockets_alive, 1, __ATOMIC_RELAXED);
         return NULL;
     }
+    if (!user_charge(uid)) {
+        __atomic_fetch_sub(&sockets_alive, 1, __ATOMIC_RELAXED);
+        return NULL;
+    }
     struct sock *s = kzalloc(sizeof *s);
     if (s == NULL) {
+        user_uncharge(uid);
         __atomic_fetch_sub(&sockets_alive, 1, __ATOMIC_RELAXED);
         return NULL;
     }
@@ -291,8 +353,7 @@ static struct sock *sock_alloc(uint32_t type)
     s->recv_timeout = s->send_timeout = TIMEOUT_FOREVER;
     s->rcvbuf_size = type == SOCKET_STREAM ? SOCKET_BUFFER_DEFAULT : UDP_QUEUE_DEFAULT;
     s->sndbuf_size = SOCKET_BUFFER_DEFAULT;
-    struct cred me = cred_current();
-    s->uid = me.uid;
+    s->uid = uid;
     struct process *p = process_current();
     s->pid = p != NULL ? p->pid : 0;
     tcp_init_conn(s);
@@ -303,7 +364,8 @@ int sock_create(uint32_t type, struct sock **out)
 {
     if (type != SOCKET_STREAM && type != SOCKET_DATAGRAM)
         return -EINVAL;
-    struct sock *s = sock_alloc(type);
+    struct cred me = cred_current();
+    struct sock *s = sock_alloc(type, me.uid);
     if (s == NULL)
         return -ENOBUFS;
     *out = s;
@@ -314,10 +376,9 @@ int sock_create(uint32_t type, struct sock **out)
  * hands yet (inet_lock held). */
 struct sock *sock_new_child(struct sock *listener)
 {
-    struct sock *s = sock_alloc(SOCKET_STREAM);
+    struct sock *s = sock_alloc(SOCKET_STREAM, listener->uid);
     if (s == NULL)
         return NULL;
-    s->uid = listener->uid;
     s->pid = 0;
     s->nodelay = listener->nodelay;
     s->keepalive = listener->keepalive;
@@ -374,6 +435,10 @@ static int take_error(struct sock *s)
 
 static int bind_locked(struct sock *s, uint32_t address, uint16_t port)
 {
+    /* A closed socket must never (re)enter the table: a sendto() or
+     * connect() racing the close on another thread would leak it there. */
+    if (s->user_closed)
+        return -EBADF;
     if (s->bound)
         return -EINVAL;
     if (address != 0 && !ip_is_local(address))
@@ -414,7 +479,9 @@ int sock_listen(struct sock *s, uint32_t backlog)
     uint64_t flags = spin_lock_irqsave(&inet_lock);
     int err = 0;
     struct tcp_conn *c = &s->tcp;
-    if (c->state == SOCKET_STATE_LISTEN) {
+    if (s->user_closed) {
+        err = -EBADF;
+    } else if (c->state == SOCKET_STATE_LISTEN) {
         /* A second listen() just changes the backlog. */
     } else if (c->state != SOCKET_STATE_CLOSED || s->remote_port != 0) {
         err = -EISCONN;
@@ -662,14 +729,13 @@ static long recv_udp(struct sock *s, uint8_t *buffer, size_t size, uint32_t *add
         struct list_node *node = list_pop_front(&s->udp_queue);
         if (node != NULL) {
             struct udp_datagram *d = list_entry(node, struct udp_datagram, node);
-            s->udp_queued -= d->length;
             size_t n = size < d->length ? size : d->length;
             memcpy(buffer, d->data, n);
             if (address != NULL)
                 *address = d->source;
             if (port != NULL)
                 *port = d->port;
-            kfree(d);
+            udp_datagram_free(s, d);
             return (long)n;
         }
         if (s->error != 0)
@@ -804,6 +870,14 @@ int64_t sock_getopt(struct sock *s, uint32_t option)
     case SOCKET_OPT_ERROR:        value = -take_error(s); break;
     case SOCKET_OPT_TYPE:         value = s->type; break;
     case SOCKET_OPT_STATE:        value = socket_state(s); break;
+    case SOCKET_OPT_FIREWALL:
+        /* A server asks after bind/listen, to tell its user when nobody on
+         * the network could reach it (firewall.h). */
+        value = !s->bound ? -ENOTCONN
+              : firewall_check(s->type == SOCKET_STREAM ? FIREWALL_TCP : FIREWALL_UDP,
+                               s->local_port);
+        break;
+    case SOCKET_OPT_FIREWALL_DROPS: value = s->firewall_drops; break;
     default:                      value = -EINVAL; break;
     }
     spin_unlock_irqrestore(&inet_lock, flags);

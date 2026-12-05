@@ -349,11 +349,41 @@ void tcp_send_window_update(struct sock *s)
 /* A reset in answer to `tcp` (no connection, or an unacceptable ACK):
  * RFC 9293 3.10.7.1 - its sequence number is what the segment
  * acknowledged, or else it acknowledges the segment. */
+/* Resets to the network, at most TCP_RESETS_PER_S a second (all of them
+ * together; atomics, as callers may or may not hold inet_lock): a flood
+ * of segments to closed ports must not turn this machine into a flood of
+ * answers. Our own programs over loopback always hear "refused". */
+static uint64_t reset_window_start;
+static uint32_t reset_window_count;
+
+static bool reset_allowed(uint32_t to)
+{
+    if (ip_is_local(to))
+        return true;
+    uint64_t now = timer_uptime_ms();
+    uint64_t start = __atomic_load_n(&reset_window_start, __ATOMIC_RELAXED);
+    if (start == 0 || now - start >= 1000) {
+        __atomic_store_n(&reset_window_start, now, __ATOMIC_RELAXED);
+        __atomic_store_n(&reset_window_count, 0, __ATOMIC_RELAXED);
+    }
+    return __atomic_add_fetch(&reset_window_count, 1, __ATOMIC_RELAXED) <= TCP_RESETS_PER_S;
+}
+
+void tcp_reset_rate_limits(void)
+{
+    __atomic_store_n(&reset_window_start, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&reset_window_count, 0, __ATOMIC_RELAXED);
+}
+
 void tcp_send_reset(uint32_t source, uint32_t destination, const uint8_t *tcp, size_t length)
 {
     uint8_t flags = tcp[13];
     if (flags & TCP_RST)
         return;
+    if (!reset_allowed(source)) {
+        __atomic_fetch_add(&tcp_stats.resets_limited, 1, __ATOMIC_RELAXED);
+        return;
+    }
     size_t header = (size_t)(tcp[12] >> 4) * 4;
     uint32_t seg_len = (uint32_t)(length - header) + ((flags & TCP_SYN) ? 1 : 0) +
                        ((flags & TCP_FIN) ? 1 : 0);
@@ -371,7 +401,7 @@ void tcp_send_reset(uint32_t source, uint32_t destination, const uint8_t *tcp, s
     r[12] = 5 << 4;
     put_be16(r + 16, inet_checksum(destination, source, IP_PROTO_TCP, r, sizeof r));
     ip_send(destination, source, IP_PROTO_TCP, r, sizeof r);
-    tcp_stats.resets_out++;
+    __atomic_fetch_add(&tcp_stats.resets_out, 1, __ATOMIC_RELAXED);
 }
 
 /* RST for one of our connections (aborting it). */
