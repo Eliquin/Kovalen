@@ -328,7 +328,7 @@ static bool probe(struct msc_disk *d, const char *what)
     /* usb0, usb1, ...: the first name not in use. */
     for (int n = 0; n < 100; n++) {
         ksnprintf(d->dev.name, sizeof d->dev.name, "usb%d", n);
-        if (block_find(d->dev.name) == NULL && block_register(&d->dev) == 0)
+        if (!block_exists(d->dev.name) && block_register(&d->dev) == 0)
             break;
         if (n == 99)
             return false;

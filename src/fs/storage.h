@@ -49,8 +49,9 @@ size_t storage_list(struct volume_device *out, size_t max);
 int  storage_mount_point(const struct block_device *dev, char *path_out);
 
 /* A disk is going away (unplugged): unmount everything on it and its
- * partitions, then unregister it. -EBUSY while files there are still
- * open (try again later). */
+ * partitions, then unregister it (which waits for references to it to be
+ * given back: call it holding none, see block_unregister). -EBUSY while
+ * files there are still open (try again later). */
 int  storage_forget(struct block_device *disk);
 
 /*

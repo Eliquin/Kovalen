@@ -383,7 +383,7 @@ KTEST(read_only_disks_refuse_writes_in_the_driver)
     if (sector == NULL)
         return;
     storage_lock();
-    size_t count = block_list(list, 32);
+    size_t count = block_get_all(list, 32);
     for (size_t i = 0; i < count; i++) {
         struct block_device *d = list[i];
         if (d->parent != NULL || !d->read_only ||
@@ -394,6 +394,7 @@ KTEST(read_only_disks_refuse_writes_in_the_driver)
             continue;
         KCHECK_EQ(d->ops->write(d, 0, 8, sector), (uint64_t)(int64_t)-EROFS);
     }
+    block_put_all(list, count);
     storage_unlock();
     kfree(sector);
 }

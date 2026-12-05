@@ -178,7 +178,7 @@ static int unmount_locked(const char *path)
 static void automount_locked(void)
 {
     struct block_device *devices[MAX_DEVICES];
-    size_t count = block_list(devices, MAX_DEVICES);
+    size_t count = block_get_all(devices, MAX_DEVICES);
     for (size_t i = 0; i < count; i++) {
         struct block_device *dev = devices[i];
         char path[FILE_PATH_MAX];
@@ -202,6 +202,7 @@ static void automount_locked(void)
         else
             klog_ok("%s: %s mounted at %s%s", dev->name, name, path, access);
     }
+    block_put_all(devices, count);
 }
 
 int storage_mount(struct block_device *dev, const char *path, char *path_out)
@@ -296,15 +297,15 @@ int storage_eject(const char *path, bool removable_only)
     return err;
 }
 
-/* Look the device up with the storage lock held, and keep holding it
- * while mounting: block_find returns a bare pointer, and a USB stick
- * pulled out in between is unregistered and freed by storage_forget,
- * which needs this same lock. */
+/* Look the device up (with a reference, so a USB stick pulled out
+ * meanwhile can't be freed under us) and mount it, all with the storage
+ * lock held: storage_forget unmounts under the same lock, so the stick
+ * is either still there and mounted, or gone and "no device". */
 static int mount_by_name(const char *device, bool removable_only, const char *path,
                          char *path_out)
 {
     mutex_lock(&storage_mutex);
-    struct block_device *dev = block_find(device);
+    struct block_device *dev = block_get(device);
     int err;
     if (dev == NULL) {
         err = -ENODEV;
@@ -315,6 +316,7 @@ static int mount_by_name(const char *device, bool removable_only, const char *pa
         if (err == 0)
             dev->ejected = false;
     }
+    block_put(dev);
     mutex_unlock(&storage_mutex);
     return err;
 }
@@ -333,7 +335,7 @@ size_t storage_list(struct volume_device *out, size_t max)
 {
     mutex_lock(&storage_mutex);
     struct block_device *devices[MAX_DEVICES];
-    size_t count = block_list(devices, MAX_DEVICES);
+    size_t count = block_get_all(devices, MAX_DEVICES);
     size_t n = 0;
     for (size_t i = 0; i < count; i++) {
         struct block_device *dev = devices[i];
@@ -361,6 +363,7 @@ size_t storage_list(struct volume_device *out, size_t max)
         }
         n++;
     }
+    block_put_all(devices, count);
     mutex_unlock(&storage_mutex);
     return n;
 }
@@ -388,7 +391,7 @@ int storage_forget(struct block_device *disk)
 {
     mutex_lock(&storage_mutex);
     struct block_device *devices[MAX_DEVICES];
-    size_t count = block_list(devices, MAX_DEVICES);
+    size_t count = block_get_all(devices, MAX_DEVICES);
     int err = 0;
     for (size_t i = 0; i < count; i++) {
         char path[FILE_PATH_MAX];
@@ -401,9 +404,14 @@ int storage_forget(struct block_device *disk)
                 err = e;
         }
     }
+    block_put_all(devices, count);
+    mutex_unlock(&storage_mutex);
+    /* Outside the lock: block_unregister waits until every reference to
+     * the disk is given back, and whoever holds one may be waiting for
+     * the storage lock. (If something mounted it again meanwhile, this
+     * is -EBUSY and the caller tries again.) */
     if (err == 0)
         err = block_unregister(disk);
-    mutex_unlock(&storage_mutex);
     return err;
 }
 

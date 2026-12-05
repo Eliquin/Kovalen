@@ -880,6 +880,8 @@ int block_register(struct block_device *dev)
     } else {
         list_node_init(&dev->node);
         dev->users = 0;
+        dev->refs = 0;
+        dev->unregistered = false;
         if (dev->parent == NULL) {
             list_push_back(&devices, &dev->node);
         } else {
@@ -897,25 +899,80 @@ int block_register(struct block_device *dev)
     return result;
 }
 
-struct block_device *block_find(const char *name)
+/* Take a reference (devices_lock held). A partition's reference also
+ * counts on its disk: the disk must outlive anyone using a partition. */
+static void hold_locked(struct block_device *dev)
+{
+    dev->refs++;
+    if (dev->parent != NULL)
+        dev->parent->refs++;
+}
+
+struct block_device *block_get(const char *name)
 {
     mutex_lock(&devices_lock);
     struct block_device *d = find_locked(name);
+    if (d != NULL)
+        hold_locked(d);
     mutex_unlock(&devices_lock);
     return d;
 }
 
-size_t block_list(struct block_device **out, size_t max)
+void block_hold(struct block_device *dev)
+{
+    mutex_lock(&devices_lock);
+    KASSERT(dev->refs > 0);
+    hold_locked(dev);
+    mutex_unlock(&devices_lock);
+}
+
+void block_put(struct block_device *dev)
+{
+    if (dev == NULL)
+        return;
+    mutex_lock(&devices_lock);
+    KASSERT(dev->refs > 0);
+    dev->refs--;
+    if (dev->parent != NULL) {
+        KASSERT(dev->parent->refs > 0);
+        dev->parent->refs--;
+    }
+    /* A partition removed while we held it: ours was the last reference.
+     * (A whole disk belongs to its driver, which frees it once
+     * block_unregister has seen the count reach zero.) */
+    bool free_it = dev->parent != NULL && dev->unregistered && dev->refs == 0;
+    mutex_unlock(&devices_lock);
+    if (free_it)
+        kfree(dev);
+}
+
+bool block_exists(const char *name)
+{
+    mutex_lock(&devices_lock);
+    bool found = find_locked(name) != NULL;
+    mutex_unlock(&devices_lock);
+    return found;
+}
+
+size_t block_get_all(struct block_device **out, size_t max)
 {
     size_t count = 0;
     mutex_lock(&devices_lock);
     list_for_each(node, &devices) {
-        if (count < max)
-            out[count] = list_entry(node, struct block_device, node);
-        count++;
+        if (count == max)
+            break;
+        struct block_device *d = list_entry(node, struct block_device, node);
+        hold_locked(d);
+        out[count++] = d;
     }
     mutex_unlock(&devices_lock);
-    return count < max ? count : max;
+    return count;
+}
+
+void block_put_all(struct block_device **list, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        block_put(list[i]);
 }
 
 size_t block_io_snapshot(struct block_io_info *out, size_t max)
@@ -991,7 +1048,9 @@ static int remove_partitions_locked(struct block_device *disk)
         struct block_device *d = list_entry(node, struct block_device, node);
         if (d->parent == disk) {
             list_remove(&d->node);
-            kfree(d);
+            d->unregistered = true;
+            if (d->refs == 0)
+                kfree(d);               /* else the last block_put frees it */
             removed = true;
         }
     }
@@ -1015,20 +1074,41 @@ int block_unregister(struct block_device *dev)
     /* Claimed: the disk manager is changing it right now; the caller (a
      * USB stick's thread) tries again later, as for a disk in use. */
     int err = in_use_locked(dev) || dev->claimed ? -EBUSY : remove_partitions_locked(dev);
-    if (err == 0)
-        list_remove(&dev->node);
-    mutex_unlock(&devices_lock);
     if (err == 0) {
-        discard_disk_blocks(dev);
-        block_changed();
+        list_remove(&dev->node);
+        dev->unregistered = true;
     }
-    return err;
+    mutex_unlock(&devices_lock);
+    if (err < 0)
+        return err;
+    block_changed();
+    /* Nobody can find it now; wait for those who already did (a listing
+     * being printed, a disk job looking it up). References are held for
+     * moments, so a short sleep between looks is enough. Reads they make
+     * meanwhile may still fill the cache: it is emptied after. */
+    sched_assert_may_block();
+    bool told = false;
+    for (uint32_t waited = 0;; waited += 10) {
+        mutex_lock(&devices_lock);
+        uint32_t refs = dev->refs;
+        mutex_unlock(&devices_lock);
+        if (refs == 0)
+            break;
+        if (waited >= 2000 && !told) {
+            klog_warn("%s: removed; waiting for %u reference(s) to it to be given back",
+                      dev->name, refs);
+            told = true;
+        }
+        thread_sleep_ms(10);
+    }
+    discard_disk_blocks(dev);
+    return 0;
 }
 
 void block_log_partitions(struct block_device *disk)
 {
     struct block_device *devices[32];
-    size_t count = block_list(devices, 32);
+    size_t count = block_get_all(devices, 32);
     for (size_t i = 0; i < count; i++) {
         struct block_device *d = devices[i];
         if (d->parent == disk)
@@ -1036,4 +1116,5 @@ void block_log_partitions(struct block_device *disk)
                         d->partition_type[0] ? d->partition_type : "unknown type",
                         d->sectors / 2048);
     }
+    block_put_all(devices, count);
 }

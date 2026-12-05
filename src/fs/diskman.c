@@ -159,13 +159,18 @@ static bool holds_home(const char *path)
     return false;
 }
 
-/* The partition device of entry `number` on `disk`, or NULL. */
+/* The partition device of entry `number` on `disk`, with a reference
+ * (block_put it), or NULL. */
 static struct block_device *partition_device(struct block_device *disk, uint32_t number)
 {
     char name[BLOCK_NAME_MAX];
     ksnprintf(name, sizeof name, "%sp%u", disk->name, number);
-    struct block_device *dev = block_find(name);
-    return dev != NULL && dev->parent == disk ? dev : NULL;
+    struct block_device *dev = block_get(name);
+    if (dev != NULL && dev->parent != disk) {
+        block_put(dev);
+        dev = NULL;
+    }
+    return dev;
 }
 
 /* Fill in what the file system on `dev` tells (storage lock held). */
@@ -327,6 +332,7 @@ static void describe_locked(struct block_device *disk, struct disk_layout *l,
             if (dev != NULL) {
                 strlcpy(p->device, dev->name, sizeof p->device);
                 describe_volume(dev, p);
+                block_put(dev);
             }
             const char *why = e->extended ? NULL : protect_reason(t, e, p->fs);
             if (why != NULL) {
@@ -363,12 +369,13 @@ int diskman_describe(const char *name, struct disk_layout *out)
     if (t == NULL)
         return -ENOMEM;
     storage_lock();
-    struct block_device *disk = block_find(name);
+    struct block_device *disk = block_get(name);
     int err = disk == NULL || disk->parent != NULL ? -ENODEV : 0;
     if (err == 0 && block_claimed(disk))
         err = -EBUSY;
     if (err == 0)
         describe_locked(disk, out, t);
+    block_put(disk);
     storage_unlock();
     kfree(t);
     return err;
@@ -399,7 +406,7 @@ static void rebuild(void)
     }
 
     storage_lock();
-    size_t total = block_list(devices, 64);
+    size_t total = block_get_all(devices, 64);
     for (size_t i = 0; i < total && count < DISK_MAX; i++) {
         struct block_device *disk = devices[i];
         if (disk->parent != NULL)
@@ -427,6 +434,7 @@ static void rebuild(void)
         }
         fresh[count++] = l;
     }
+    block_put_all(devices, total);
     storage_unlock();
     kfree(devices);
     kfree(t);
@@ -695,11 +703,20 @@ int diskman_run(const struct disk_request *req, struct disk_job *out)
 
 /* ---------------------------------------------------- running a job -- */
 
+/* Devices a job looks up (a partition, then the same one again after a
+ * rescan): at most three per operation. */
+#define RUN_HELD_MAX 8
+
 /* What one job works with. */
 struct run {
     struct job          *job;
     struct disk_request *rq;
-    struct block_device *disk;
+    struct block_device *disk;          /* with a reference, for the job */
+    /* References to partition devices, given back when the job ends: a
+     * partition looked up before a rescan stays valid (if stale) to the
+     * end, never freed under the job. */
+    struct block_device *held[RUN_HELD_MAX];
+    size_t               held_count;
     struct ptable       *t;
     bool                 claimed;
     /* Partitions marked "ejected" (kept unmounted) before a rescan: the
@@ -784,6 +801,16 @@ static bool label_ok(const char *label)
     return true;
 }
 
+/* Keep the reference `dev` (may be NULL) until the job ends; returns it. */
+static struct block_device *run_hold(struct run *r, struct block_device *dev)
+{
+    if (dev != NULL) {
+        KASSERT(r->held_count < RUN_HELD_MAX);
+        r->held[r->held_count++] = dev;
+    }
+    return dev;
+}
+
 /* The partition `number` (0: the whole-disk volume) and its device.
  * Storage lock held. */
 static int find_target(struct run *r, uint32_t number, struct pt_entry **entry,
@@ -806,7 +833,7 @@ static int find_target(struct run *r, uint32_t number, struct pt_entry **entry,
         return e == NULL ? -ESTALE : -EINVAL;
     }
     *entry = e;
-    *dev = partition_device(r->disk, number);
+    *dev = run_hold(r, partition_device(r->disk, number));
     if (*dev == NULL) {
         say(r, "Partition %u of %s has no device; look again.", number, r->disk->name);
         return -ESTALE;
@@ -873,8 +900,9 @@ static void say_unmount_failed(struct run *r, const char *name, const char *path
 static int clear_the_way(struct run *r, struct block_device *dev)
 {
     struct block_device *devices[64];
-    size_t count = block_list(devices, 64);
-    for (size_t i = 0; i < count; i++) {
+    size_t count = block_get_all(devices, 64);
+    int err = 0;
+    for (size_t i = 0; i < count && err == 0; i++) {
         struct block_device *d = devices[i];
         bool concerned = dev != NULL ? d == dev
                                      : d == r->disk || d->parent == r->disk;
@@ -884,15 +912,17 @@ static int clear_the_way(struct run *r, struct block_device *dev)
         if (!(r->rq->flags & DISK_REQ_UNMOUNT_FIRST)) {
             say(r, "%s is mounted at %s. Unmount it first. Nothing was changed.", d->name,
                 path);
-            return -EBUSY;
+            err = -EBUSY;
+            break;
         }
         set_phase(r, 0, "Unmounting");
-        int err = storage_unmount_locked(path);
-        if (err < 0) {
+        err = storage_unmount_locked(path);
+        if (err < 0)
             say_unmount_failed(r, d->name, path, err);
-            return err;
-        }
     }
+    block_put_all(devices, count);
+    if (err < 0)
+        return err;
     if (block_in_use(dev != NULL ? dev : r->disk)) {
         say(r, "%s is in use. Nothing was changed.", dev != NULL ? dev->name : r->disk->name);
         return -EBUSY;
@@ -918,14 +948,15 @@ static int rescan(struct run *r, const char *keep_mounted)
 {
     storage_lock();
     struct block_device *devices[64];
-    size_t count = block_list(devices, 64);
+    size_t count = block_get_all(devices, 64);
     r->ejected_count = 0;
     for (size_t i = 0; i < count; i++)
         if (devices[i]->parent == r->disk && devices[i]->ejected &&
             r->ejected_count < DISK_PART_MAX)
             strlcpy(r->ejected[r->ejected_count++], devices[i]->name, BLOCK_NAME_MAX);
+    block_put_all(devices, count);
     int err = block_scan_partitions(r->disk);
-    count = block_list(devices, 64);
+    count = block_get_all(devices, 64);
     for (size_t i = 0; i < count; i++) {
         struct block_device *d = devices[i];
         if (d->parent != r->disk)
@@ -937,6 +968,7 @@ static int rescan(struct run *r, const char *keep_mounted)
          * otherwise mount them at the next hot-plug). */
         d->ejected = was || keep_mounted == NULL || strcmp(d->name, keep_mounted) != 0;
     }
+    block_put_all(devices, count);
     storage_unlock();
     return err < 0 ? err : 0;
 }
@@ -945,9 +977,10 @@ static int rescan(struct run *r, const char *keep_mounted)
 static void mount_after(struct run *r, const char *name)
 {
     storage_lock();
-    struct block_device *dev = block_find(name);
+    struct block_device *dev = block_get(name);
     char path[FILE_PATH_MAX];
     int err = dev != NULL ? storage_mount_locked(dev, path) : -ENODEV;
+    block_put(dev);
     storage_unlock();
     mutex_lock(&job_lock);
     size_t used = strlen(r->job->pub.message);
@@ -1123,7 +1156,7 @@ static int op_create(struct run *r)
         return 0;
     }
     storage_lock();
-    struct block_device *dev = block_find(name);
+    struct block_device *dev = run_hold(r, block_get(name));
     storage_unlock();
     if (dev == NULL) {
         say(r, "Partition %s was created, but its device did not appear; it was not "
@@ -1297,7 +1330,7 @@ static int op_set(struct run *r)
     if (err == 0 && label) {
         set_phase(r, 600, "Writing the label");
         storage_lock();
-        dev = block_find(name);
+        dev = run_hold(r, block_get(name));
         storage_unlock();
         err = dev != NULL ? fat_set_label(dev, rq->label) : -ENODEV;
         if (err < 0) {
@@ -1402,7 +1435,7 @@ static int op_resize(struct run *r)
         /* 2. The file system. */
         set_phase(r, 600, "Growing the file system");
         storage_lock();
-        dev = block_find(name);
+        dev = run_hold(r, block_get(name));
         storage_unlock();
         err = dev != NULL ? fat_resize(dev, rq->sectors, why, sizeof why) : -ENODEV;
         if (err < 0) {
@@ -1511,7 +1544,7 @@ static int op_merge(struct run *r)
         return err;
     set_phase(r, 600, "Growing the file system");
     storage_lock();
-    keep = block_find(name);
+    keep = run_hold(r, block_get(name));
     storage_unlock();
     char why[160];
     err = keep != NULL ? fat_resize(keep, merged, why, sizeof why) : -ENODEV;
@@ -1715,7 +1748,7 @@ static int run_job(struct run *r)
     }
     memset(r->t, 0, sizeof *r->t);
     storage_lock();
-    r->disk = block_find(rq->disk);
+    r->disk = block_get(rq->disk);      /* given back when the job ends */
     int err = 0;
     if (r->disk == NULL || r->disk->parent != NULL) {
         say(r, "There is no disk \"%s\" (was it unplugged?). Nothing was done.", rq->disk);
@@ -1800,6 +1833,8 @@ static int worker_main(void *argument)
             if (r->t != NULL)
                 ptable_free(r->t);
             kfree(r->t);
+            block_put_all(r->held, r->held_count);
+            block_put(r->disk);
             kfree(r);
         }
         if (err < 0)
