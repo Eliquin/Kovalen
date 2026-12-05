@@ -32,13 +32,21 @@ KTEST(sockettest_program_passes_as_an_ordinary_user)
     struct cred user = CRED_USER;
     struct process *p;
     size_t sockets = sock_count();
+    /* Its connections end in TIME_WAIT, as TCP requires - normally 2 x 30
+     * s. Shortened here to 2 x 0.5 s: sockets left behind for a minute
+     * would be freed in the middle of a later test, and the leak checks
+     * there (thread_test.c) would see kernel memory come back that they
+     * never handed out. */
+    uint32_t saved_msl = tcp_msl_ms;
+    tcp_msl_ms = 500;
     KCHECK_EQ(process_spawn_as("sockettest", argv, 1, NULL, "/", 0, &user, &p), 0);
     int code = -1;
     process_wait(p, &code, false, WAIT_FOREVER);
     process_release(p);
+    tcp_msl_ms = saved_msl;
     KCHECK_EQ(code, 0);
-    /* Its connections end in TIME_WAIT (2 x 30 s), as TCP requires; the
-     * rest is gone at once. Nothing it had is still listening. */
+    /* Only TIME_WAIT lingers; the rest is gone at once. Nothing it had is
+     * still listening. */
     uint64_t flags = spin_lock_irqsave(&inet_lock);
     size_t lingering = 0, listening = 0;
     list_for_each(node, &sock_table) {
@@ -50,6 +58,8 @@ KTEST(sockettest_program_passes_as_an_ordinary_user)
     spin_unlock_irqrestore(&inet_lock, flags);
     KCHECK_EQ(listening, 0);
     KCHECK(WAIT_UNTIL(sock_count() <= sockets + lingering, 2000));
+    /* And once TIME_WAIT is over, nothing at all. */
+    KCHECK(WAIT_UNTIL(sock_count() <= sockets, 5000));
 }
 
 KTEST(socket_cleanup_when_a_program_dies_mid_connection)

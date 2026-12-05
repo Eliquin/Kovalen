@@ -21,7 +21,7 @@ void mem_snapshot_now(struct mem_snapshot *out)
     kheap_get_stats(&heap);
     out->free_pages = pages.free_pages;
     vmm_kva_table_census(&out->kernel_tables, &out->empty_kernel_tables);
-    out->comparable_pages = out->free_pages + out->kernel_tables;
+    out->comparable_pages = out->free_pages + out->kernel_tables + heap.registry_pages;
     out->heap_allocations = heap.live_allocations;
 }
 
