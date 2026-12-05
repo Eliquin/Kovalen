@@ -166,7 +166,14 @@ never reused, even if its call is removed.
 | 68 | free (was reserved for Photos: not needed, it uses shared memory and files) | - |
 | 69 | was reserved for Wi-Fi, not needed (Wi-Fi is ops 32-40 of `SYS_NET`): released, never used | free |
 | 70 | `SYS_SOCKET` (TCP, UDP; sockets are handles) | in use |
-| 71+ | free - reserve here first | |
+| 71 | reserved: `SYS_THREAD` - threads inside a program (v0.2, K1) | in progress |
+| 72 | reserved: `SYS_FUTEX` - waiting on a word in memory (v0.2, K1) | in progress |
+| 73 | reserved: `SYS_SECURITY` - execution policy and the security service (v0.2, S3/S4/S10) | in progress |
+| 74 | reserved: `SYS_SCHED` - priorities, suspend and resume (v0.2, K4) | in progress |
+| 75+ | free - reserve here first | |
+
+v0.2 also reserves: `SYS_NET` operations 48-63 for the firewall (S6);
+kernel object type 8 for threads (K1), 9 for the security service (S4).
 
 Every new system call comes with, in the same change: permission checks,
 a `syscalltest` case for each bad argument, a `fuzz` entry (shaped so it
@@ -208,13 +215,13 @@ exit check passes, not when the list feels mostly done.
 
 **v0.1 - Alpha** ✅ - the desktop, files, apps. (ROADMAP Stages 0-8.)
 
-**v0.1.x - The app wave** (in progress, December 2026) - Settings, Task
+**v0.1.x - The app wave** ✅ (December 2026) - Settings, Task
 Manager, Terminal, Paint, Calendar, TCP/UDP/DNS, Music, Photos with
 PNG/JPEG/GIF, Wi-Fi (Intel AX201 driver, WPA2-Personal; verified under
 simulation, waiting for the real card) ✅. *No new apps start after these until
 v0.2 is done.*
 
-**v0.2 - Foundations and security** (next; tracks K and S)
+**v0.2 - Foundations and security** (in progress, December 2026; tracks K and S)
 1. **Kernel audit**: every file in `src/` read for bugs, debt and risks;
    findings fixed or recorded in the debt register. (The same kind of
    audit as the Stage 8 review that produced the four fix tasks.)
