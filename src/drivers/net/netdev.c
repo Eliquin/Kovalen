@@ -40,6 +40,8 @@ static char unsupported[UNSUPPORTED_MAX][NET_NAME_MAX];
 static size_t unsupported_count;
 static bool wifi_present;
 
+static bool init_done, thread_started;
+
 static netdev_receiver_t receiver;
 static void (*stack_tick)(uint64_t now_ms);
 
@@ -51,16 +53,24 @@ static bool kicked;
 
 /* ------------------------------------------------------------- adapters -- */
 
+static void start_net_thread(void);
+
 int netdev_register(struct netdev *dev)
 {
     if (adapter_count == NET_ADAPTERS_MAX)
         return -ENOSPC;
     dev->index = (uint32_t)adapter_count;
-    ksnprintf(dev->ifname, sizeof dev->ifname, "eth%u", dev->index);
+    /* Cables are "ethN", radios "wlanN", each counted from 0. */
+    uint32_t kind = 0;
+    for (size_t i = 0; i < adapter_count; i++)
+        kind += adapters[i]->wireless == dev->wireless;
+    ksnprintf(dev->ifname, sizeof dev->ifname, "%s%u", dev->wireless ? "wlan" : "eth", kind);
     /* Publish only a complete adapter: readers look at adapter_count. */
     adapters[adapter_count] = dev;
     __atomic_store_n(&adapter_count, adapter_count + 1, __ATOMIC_RELEASE);
     netdev_changed();
+    if (init_done)
+        start_net_thread();                 /* an adapter that came later */
     return 0;
 }
 
@@ -208,7 +218,7 @@ static int net_thread(void *unused)
 
 /* ------------------------------------------------------------- probing -- */
 
-static bool is_ax201(uint16_t device)
+bool netdev_is_ax201(uint16_t device)
 {
     static const uint16_t ids[] = { 0x06F0, 0x02F0, 0xA0F0, 0x43F0, 0x34F0, 0x4DF0, 0x3DF0 };
     for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++)
@@ -225,7 +235,7 @@ static void note_unsupported(const struct pci_device *pci)
     if (pci->vendor_id == 0x10EC)
         vendor = "Realtek";
     bool wifi = pci->subclass == 0x80 || pci->subclass == 0x0D;    /* other / 802.1x */
-    if (wifi && pci->vendor_id == 0x8086 && is_ax201(pci->device_id))
+    if (wifi && pci->vendor_id == 0x8086 && netdev_is_ax201(pci->device_id))
         ksnprintf(name, sizeof name, "Intel Wi-Fi 6 AX201");
     else if (wifi)
         ksnprintf(name, sizeof name, "%s%sWi-Fi adapter", vendor, vendor[0] ? " " : "");
@@ -240,7 +250,7 @@ static void note_unsupported(const struct pci_device *pci)
         strlcpy(unsupported[unsupported_count], name, NET_NAME_MAX);
     unsupported_count++;
     klog_info("%s at %02x:%02x.%u: present, not supported (no driver)%s", name, pci->bus,
-              pci->slot, pci->function, wifi ? "; LearnOS has no Wi-Fi" : "");
+              pci->slot, pci->function, wifi ? "; LearnOS has no driver for this Wi-Fi card" : "");
 }
 
 size_t netdev_unsupported_count(void)
@@ -258,9 +268,23 @@ bool netdev_wifi_present(void)
     return wifi_present;
 }
 
+static void start_net_thread(void)
+{
+    if (thread_started)
+        return;
+    struct thread *t = thread_create("net", net_thread, NULL);
+    if (t == NULL) {
+        klog_warn("Network: no memory for the net thread; the adapters stay unused");
+        return;
+    }
+    thread_started = true;
+    thread_detach(t);
+}
+
 void netdev_init(void)
 {
-    static int (*const probes[])(const struct pci_device *) = { e1000_probe, rtl8168_probe };
+    static int (*const probes[])(const struct pci_device *) = { e1000_probe, rtl8168_probe,
+                                                                 iwl_probe };
     size_t failed = 0;
     for (size_t i = 0; i < pci_device_count(); i++) {
         const struct pci_device *pci = pci_device_at(i);
@@ -274,15 +298,12 @@ void netdev_init(void)
         else if (result < 0)
             failed++;
     }
+    init_done = true;
     if (netdev_count() == 0) {
         klog_info("No network adapter LearnOS can use%s", failed ? " (one failed to start)" : "");
         return;
     }
-    struct thread *t = thread_create("net", net_thread, NULL);
-    if (t == NULL) {
-        klog_warn("Network: no memory for the net thread; the adapters stay unused");
+    start_net_thread();
+    if (!thread_started)
         __atomic_store_n(&adapter_count, 0, __ATOMIC_RELEASE);
-        return;
-    }
-    thread_detach(t);
 }

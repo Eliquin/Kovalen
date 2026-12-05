@@ -15,7 +15,11 @@
  * Left out, because they would end the run rather than test anything:
  * exit, spawn (random programs might run forever), power, ending other
  * programs and logging out. SYS_DISK only looks (status, list, layout,
- * job, io): starting jobs is root's and refused anyway, but never risked. Calls that can wait get a zero timeout
+ * job, io): starting jobs is root's and refused anyway, but never risked.
+ * Of SYS_NET's Wi-Fi operations only the read-only ones are made (status,
+ * results, known networks, log): never a scan, a connection, a
+ * disconnection, forgetting a network or switching the radio. Calls that
+ * can wait get a zero timeout
  * (also SYS_NET's ping); sockets are all non-blocking and only reach
  * closed ports of this machine (shape_socket).
  *
@@ -148,7 +152,15 @@ int main(int argc, char **argv)
         case SYS_INPUT_READ:     a[3] = 0; break;
         case SYS_HANDLE_WAIT:    a[2] = 0; break;
         case SYS_LOGIN:          a[0] = a[0] == LOGIN_LOGOUT ? LOGIN_INFO : a[0]; break;
-        case SYS_NET:            a[2] = 0; break;    /* a ping: don't wait */
+        case SYS_NET:                                /* a ping: don't wait */
+            a[2] = 0;
+            if (below(4) == 0)                       /* the Wi-Fi ops: looking only */
+                a[0] = NET_WIFI_STATUS + below(NET_WIFI_LOG - NET_WIFI_STATUS + 1);
+            if (a[0] == NET_WIFI_SCAN || a[0] == NET_WIFI_CONNECT ||
+                a[0] == NET_WIFI_DISCONNECT || a[0] == NET_WIFI_FORGET ||
+                a[0] == NET_WIFI_ENABLE)
+                a[0] = NET_WIFI_STATUS;
+            break;
         case SYS_VOLUME:         a[0] = VOLUME_LIST; break;  /* never eject the test disk */
         case SYS_INPUT_CONFIG:   a[0] = INPUT_CONFIG_GET; break; /* never swap the buttons */
         case SYS_STATS:          a[0] = below(4); break;     /* read-only: mostly real ops */

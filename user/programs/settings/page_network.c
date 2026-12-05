@@ -23,18 +23,33 @@
  * spinner turns, and the page can be left meanwhile. model.c decides
  * when to stop and what to say (ping_test_record, ping_test_summary).
  *
- * Nothing here can be CHANGED: LearnOS takes its address from DHCP and
- * has no way to set one by hand yet. The page says what is there.
+ * WI-FI (NET_WIFI_* of SYS_NET)
+ * With a Wi-Fi adapter the page has a Wi-Fi card: what the adapter is
+ * doing (or why it can't - firmware missing, the radio key), a switch
+ * that turns the radio on and off (NET_WIFI_ENABLE), and the saved
+ * networks (NET_WIFI_KNOWN) with a Forget button each. The kernel keeps
+ * them in /config, readable only by root, as the key derived from the
+ * password - this page never sees a password. Connecting is done from
+ * the network icon on the panel (or 'wifi connect' in the Terminal).
+ *
+ * The address can't be CHANGED: LearnOS takes it from DHCP and has no
+ * way to set one by hand yet.
  */
 #include "settingsapp.h"
 
-enum { ID_TEST = 1 };
+enum { ID_TEST = 1, ID_WIFI, ID_FORGET };
 
 static struct net_status status;
 static bool have_status;
 static struct net_adapter_info adapters[NET_ADAPTERS_MAX];
 static int adapter_count;
 static int read_error;
+
+static struct net_wifi_status wifi;
+static bool have_wifi;                  /* a Wi-Fi adapter exists          */
+static struct net_wifi_known known[NET_WIFI_KNOWN_MAX];
+static int known_count;
+static char wifi_error[96];
 
 static struct ping_test test;
 static uint64_t next_echo;
@@ -54,20 +69,41 @@ static void read_all(void)
         adapters[i].location[sizeof adapters[i].location - 1] = '\0';
     }
     status.unsupported_name[NET_NAME_MAX - 1] = '\0';
+    have_wifi = wifi_status(&wifi) == 0 && wifi.state != NET_WIFI_NO_DEVICE;
+    if (have_wifi) {
+        wifi.ssid[sizeof wifi.ssid - 1] = '\0';
+        wifi.device[sizeof wifi.device - 1] = '\0';
+        wifi.message[sizeof wifi.message - 1] = '\0';
+    }
+}
+
+static void read_known(void)
+{
+    int n = have_wifi ? wifi_known(known, NET_WIFI_KNOWN_MAX) : 0;
+    known_count = n < 0 ? 0 : n > NET_WIFI_KNOWN_MAX ? NET_WIFI_KNOWN_MAX : n;
+    for (int i = 0; i < known_count; i++)
+        known[i].ssid[sizeof known[i].ssid - 1] = '\0';
 }
 
 static void enter(void)
 {
     read_all();
+    read_known();
+    wifi_error[0] = '\0';
 }
 
 static bool tick(void)
 {
     struct net_status before = status;
+    uint64_t wifi_before = wifi.generation;
     struct net_adapter_info old[NET_ADAPTERS_MAX];
     int old_count = adapter_count;
     memcpy(old, adapters, sizeof old);
     read_all();
+    if (have_wifi && wifi.generation != wifi_before) {
+        read_known();                   /* a connection may have saved one */
+        return true;
+    }
     if (before.generation != status.generation || old_count != adapter_count)
         return true;
     /* Same picture; did traffic move the counters (or the lease tick)? */
@@ -146,7 +182,9 @@ static int32_t draw_adapter(struct gfx_surface *s, int32_t x, int32_t y, int32_t
     bool ip = (a->flags & NET_ADAPTER_IPV4) != 0;
     char state[48], mac[24], link[40], address[40], mask[24], gateway[24], dns[24], lease[80],
          driver[64], rx[64], tx[64], problems[96], changes[24];
-    strlcpy(state, !up ? "No cable (no link)" : ip ? "Connected" : "Getting an address...",
+    bool wireless = (a->flags & NET_ADAPTER_WIRELESS) != 0;
+    strlcpy(state, !up ? (wireless ? "Not connected to a network" : "No cable (no link)")
+                   : ip ? "Connected" : "Getting an address...",
             sizeof state);
     format_mac(a->mac, mac, sizeof mac);
     format_link(up ? a->speed_mbps : 0, (a->flags & NET_ADAPTER_FULL_DUPLEX) != 0, link,
@@ -176,13 +214,81 @@ static int32_t draw_adapter(struct gfx_surface *s, int32_t x, int32_t y, int32_t
     const char *labels[] = {
         "Status", "Hardware address", "Link speed", "IPv4 address", "Subnet mask", "Router",
         "DNS server", "Address from", "Driver", "Received", "Sent", "Problems",
-        "Cable plugged in or out",
+        wireless ? "Connections made or lost" : "Cable plugged in or out",
     };
     const char *values[] = {
         state, mac, link, address, mask, gateway, dns, lease, driver, rx, tx, problems,
         changes,
     };
     return draw_table(s, x, y, w, labels, values, 13);
+}
+
+static const char *wifi_state_words(void)
+{
+    switch (wifi.state) {
+    case NET_WIFI_UNAVAILABLE:  return "Unavailable";
+    case NET_WIFI_STARTING:     return "Starting...";
+    case NET_WIFI_OFF:          return "Off";
+    case NET_WIFI_DISCONNECTED: return "On, not connected";
+    case NET_WIFI_CONNECTING:   return "Connecting";
+    case NET_WIFI_HANDSHAKE:    return "Checking the password for";
+    case NET_WIFI_CONNECTED:    return "Connected to";
+    default:                    return "";
+    }
+}
+
+/* The Wi-Fi card: the switch, then the saved networks. */
+static int32_t draw_wifi(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
+{
+    y = draw_heading(s, x, y, w, "Wi-Fi");
+    char detail[160];
+    if (wifi.state >= NET_WIFI_CONNECTING)
+        snprintf(detail, sizeof detail, "%s %s", wifi_state_words(), wifi.ssid);
+    else if (wifi.message[0] && ((wifi.flags & NET_WIFI_FLAG_FAILED) ||
+                                 wifi.state == NET_WIFI_UNAVAILABLE))
+        snprintf(detail, sizeof detail, "%s: %s", wifi_state_words(), wifi.message);
+    else
+        strlcpy(detail, wifi_state_words(), sizeof detail);
+    int rows = 2 + (known_count > 0 ? known_count : 1);
+    struct gfx_rect card = gfx_rect_make(x, y, w, 56 + 40 + (rows - 2) * ROW_H);
+    draw_card(s, card);
+    anchor_add("Wi-Fi", card);
+    struct gfx_rect r = gfx_rect_make(x, y, w - 60, 56);
+    draw_row(s, r, wifi.device[0] ? wifi.device : "Wi-Fi", detail, NULL);
+    ui_switch(s, x + w - CARD_PAD, y + 28, ID_WIFI, wifi.state != NET_WIFI_OFF, true);
+    y += 56;
+    draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
+    struct gfx_rect head = gfx_rect_make(x + CARD_PAD, y, w - 2 * CARD_PAD, 40);
+    gfx_draw_text_in(s, fonts.bold, head, "Known networks", GFX_ALIGN_LEFT, COLOR_TEXT);
+    anchor_add("Known networks", gfx_rect_make(x, y, w, 40));
+    y += 40;
+    if (known_count == 0) {
+        draw_row(s, gfx_rect_make(x, y, w, ROW_H), "None saved",
+                 NULL, "Connect from the network icon on the panel");
+        y += ROW_H;
+    }
+    for (int i = 0; i < known_count; i++) {
+        draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
+        int32_t bw = button_width("Forget");
+        bool current = wifi.state >= NET_WIFI_CONNECTING && strcmp(wifi.ssid, known[i].ssid) == 0;
+        const char *what = (known[i].flags & NET_WIFI_KNOWN_OPEN) ? "Open network"
+                                                                  : "WPA2, password saved";
+        char detail2[64];
+        snprintf(detail2, sizeof detail2, "%s%s", what, current ? " \xC2\xB7 in use" : "");
+        draw_row(s, gfx_rect_make(x, y, w - bw - 20, ROW_H), known[i].ssid, detail2, NULL);
+        ui_button(s, gfx_rect_make(x + w - CARD_PAD - bw, y + (ROW_H - LOOK_BUTTON_H) / 2, bw,
+                                   LOOK_BUTTON_H),
+                  ID_FORGET, i, "Forget", BUTTON_NORMAL, true);
+        y += ROW_H;
+    }
+    y = card.y + card.h + GAP_AFTER_CARD;
+    if (wifi_error[0])
+        y = draw_note(s, x, y, w, wifi_error) + 8;
+    if (wifi.flags & NET_WIFI_FLAG_FIRMWARE_MISSING)
+        y = draw_note(s, x, y, w,
+                      "The Wi-Fi firmware is not on the boot medium. On the computer that "
+                      "builds LearnOS, run tools/fetch_firmware.sh and build the ISO again.") + 8;
+    return y + GAP_SECTION - GAP_AFTER_CARD;
 }
 
 static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
@@ -209,6 +315,10 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
         else
             snprintf(line, sizeof line, "%s \xC2\xB7 %s \xC2\xB7 waiting for a DHCP server",
                      a != NULL ? a->ifname : "", link);
+    } else if (status.state == NET_STATE_UNPLUGGED && have_wifi) {
+        snprintf(line, sizeof line, "Wi-Fi: %s%s%s", wifi_state_words(),
+                 wifi.state >= NET_WIFI_CONNECTING ? " " : "",
+                 wifi.state >= NET_WIFI_CONNECTING ? wifi.ssid : "");
     } else if (status.state == NET_STATE_UNPLUGGED) {
         snprintf(line, sizeof line, "%u adapter%s, none has a link: check the cable",
                  status.adapters, status.adapters == 1 ? "" : "s");
@@ -233,6 +343,12 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
                                             "Subnet mask", "Driver", "Received", "Sent" };
         for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++)
             anchor_add(rows[i], hero_card);
+    }
+    if (!have_wifi) {
+        /* No Wi-Fi adapter: a search for Wi-Fi lands on the card that
+         * says what there is. */
+        anchor_add("Wi-Fi", hero_card);
+        anchor_add("Known networks", hero_card);
     }
 
     /* The connection test. */
@@ -266,6 +382,9 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     }
     y += card.h + GAP_AFTER_CARD + GAP_SECTION - GAP_AFTER_CARD;
 
+    if (have_wifi)
+        y = draw_wifi(s, x, y, w);
+
     for (int i = 0; i < adapter_count; i++)
         y = draw_adapter(s, x, y, w, &adapters[i]) + GAP_SECTION - GAP_AFTER_CARD;
 
@@ -275,22 +394,47 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
                  status.unsupported_name[0] != '\0' ? status.unsupported_name
                                                     : "a network controller",
                  status.unsupported > 1 ? " (and others)" : "",
-                 (status.flags & NET_STATUS_WIFI_PRESENT) ? " - Wi-Fi is not supported yet"
-                                                          : "");
+                 (status.flags & NET_STATUS_WIFI_PRESENT) && !have_wifi
+                     ? " - only the Intel AX201 Wi-Fi card is supported" : "");
         y = draw_note(s, x, y, w, text) + 8;
     }
     y = draw_note(s, x, y, w,
                   "LearnOS drives Intel (e1000, e1000e) and Realtek (RTL8168) wired adapters "
-                  "and gets its address by DHCP; it can't be set by hand yet. In the Terminal, "
-                  "'net' shows the same and 'ping' asks any address.");
+                  "and the Intel Wi-Fi 6 AX201 (open and WPA2-Personal networks), and gets "
+                  "its address by DHCP; it can't be set by hand yet. In the Terminal, 'net' "
+                  "shows the same, 'wifi' scans and connects, and 'ping' asks any address.");
     return y - area.y;
+}
+
+static void wifi_result(int err)
+{
+    if (err == 0)
+        wifi_error[0] = '\0';
+    else if (err == -EPERM)
+        strlcpy(wifi_error, "Only root or the person logged in may change Wi-Fi.",
+                sizeof wifi_error);
+    else
+        snprintf(wifi_error, sizeof wifi_error, "That didn't work: %s.", error_name(err));
 }
 
 static void activate(int id, int value)
 {
-    (void)value;
-    if (id == ID_TEST)
+    switch (id) {
+    case ID_TEST:
         start_test();
+        break;
+    case ID_WIFI:
+        wifi_result(wifi_enable(wifi.state == NET_WIFI_OFF));
+        break;
+    case ID_FORGET:
+        if (value >= 0 && value < known_count)
+            wifi_result(wifi_forget(known[value].ssid, strlen(known[value].ssid)));
+        break;
+    default:
+        break;
+    }
+    read_all();
+    read_known();
     app_redraw();
 }
 
@@ -300,7 +444,8 @@ const struct page page_network = {
     .keywords = "Test Connection|Ping=Test Connection|Internet=Test Connection|"
                 "IPv4 address|IP address=IPv4 address|Router|Gateway=Router|DNS server|"
                 "Hardware address|MAC=Hardware address|Ethernet=Status|Cable=Status|"
-                "Wi-Fi=|Link speed|DHCP=Address from|Subnet mask|Driver|Received|Sent",
+                "Wi-Fi|Wireless=Wi-Fi|Known networks|Saved networks=Known networks|"
+                "Forget=Known networks|SSID=Known networks|Link speed|DHCP=Address from|Subnet mask|Driver|Received|Sent",
     .icon = ICON_NETWORK,
     .enter = enter,
     .draw = draw,

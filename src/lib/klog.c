@@ -392,3 +392,34 @@ void klog_print_recent(unsigned count)
         kprintf_unlocked("  [%4lu.%03lu] %s\n", e->time_ms / 1000, e->time_ms % 1000, line);
     }
 }
+
+size_t klog_history_text(char *out, size_t size)
+{
+    if (size == 0)
+        return 0;
+    out[0] = '\0';
+    uint64_t flags = spin_lock_irqsave(&history_lock);
+    size_t boot = history_boot_count, runtime = history_runtime_count;
+    size_t next = history_runtime_next;
+    spin_unlock_irqrestore(&history_lock, flags);
+    size_t slots = HISTORY_SLOTS - boot;
+    size_t total = boot + runtime, used = 0;
+    for (size_t i = 0; i < total && used + 1 < size; i++) {
+        size_t index;
+        if (i < boot || runtime < slots)
+            index = i;
+        else
+            index = boot + (next + (i - boot)) % slots;
+        struct history_entry e;
+        flags = spin_lock_irqsave(&history_lock);
+        e = history[index];
+        spin_unlock_irqrestore(&history_lock, flags);
+        char line[MESSAGE_MAX];
+        klog_render((enum klog_level)e.level, e.text, 0, false, line, sizeof line);
+        used += ksnprintf(out + used, size - used, "[%4lu.%03lu] %s\n", e.time_ms / 1000,
+                          e.time_ms % 1000, line);
+        if (used >= size)
+            used = size - 1;
+    }
+    return used;
+}

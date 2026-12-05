@@ -1,0 +1,171 @@
+/*
+ * wifi.h - Wi-Fi in LearnOS: the station layer between a Wi-Fi driver and
+ * the network stack.
+ *
+ * THE PIECES
+ *
+ *   network stack (net.c, dhcp.c)        Ethernet frames, as from a cable
+ *        |  netdev "wlan0"
+ *   station layer (wifi.c)               scan list, connect, 4-way handshake,
+ *        |  struct wifi_hw_ops            CCMP, 802.11 <-> Ethernet
+ *   driver (drivers/net/iwl/, or the     moves 802.11 frames to and from the
+ *   simulated AP of the tests)           air; the firmware does the rest
+ *
+ * A Wi-Fi card driven like this is a "FullMAC-lite": the firmware handles
+ * the radio, timing, retries and power saving; LearnOS builds and reads
+ * the 802.11 management frames (authentication, association), runs the
+ * WPA2 key handshake and encrypts the data frames itself (CCMP in
+ * software, net/wifi/wpa_crypto.c).
+ *
+ * THE WIFI THREAD
+ * Everything that talks to the driver runs on one kernel thread, "wifi":
+ * it polls the hardware, runs the connection's state machine and its
+ * timers, encrypts outgoing frames and decrypts incoming ones. The other
+ * threads only leave requests and frames in queues for it:
+ *   - the netdev's transmit (any thread, must not sleep) copies the
+ *     Ethernet frame into a queue and wakes the thread;
+ *   - received data, turned back into Ethernet frames, wait in another
+ *     queue for the "net" thread's poll, which hands them to the stack;
+ *   - system calls (scan, connect ...) set a request and wake the thread.
+ * Drivers may wait for their hardware inside a hw op; frames that arrive
+ * meanwhile are queued (wifi_hw_rx), never handled re-entrantly.
+ */
+#ifndef NET_WIFI_WIFI_H
+#define NET_WIFI_WIFI_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "abi/net.h"
+
+#define WIFI_RATES_MAX  16
+#define WIFI_RSN_IE_MAX 64
+
+/* One network (one access point) heard in a scan. */
+struct wifi_bss {
+    uint8_t  bssid[6];
+    uint8_t  ssid[NET_WIFI_SSID_MAX];
+    uint8_t  ssid_len;
+    uint8_t  channel;
+    int8_t   signal_dbm;
+    uint8_t  dtim_period;
+    uint16_t capability;
+    uint16_t beacon_interval;           /* in TU (1.024 ms)                   */
+    uint32_t security;                  /* NET_WIFI_SEC_*                     */
+    bool     supported;                 /* LearnOS can connect                */
+    bool     ht;                        /* 802.11n capable (not used yet)     */
+    uint32_t group_cipher;              /* RSN suites (ieee80211.h)           */
+    uint32_t pairwise_cipher;           /* the one we would use               */
+    uint16_t rsn_capabilities;
+    uint8_t  rsn_ie[WIFI_RSN_IE_MAX];   /* the AP's RSN element, whole        */
+    uint8_t  rsn_ie_len;
+    uint8_t  rates[WIFI_RATES_MAX];     /* 500 kb/s units; bit 7 = "basic"    */
+    uint8_t  rate_count;
+    uint64_t tsf;                       /* the AP's clock in the frame        */
+    uint64_t seen_ms;                   /* uptime when last heard             */
+};
+
+/* Parse a beacon or probe response (the whole 802.11 frame). False if it
+ * is not one or is malformed. `channel` is where the radio heard it (the
+ * DS element, when present, wins). */
+bool wifi_parse_bss(const uint8_t *frame, size_t length, int signal_dbm,
+                    unsigned channel, struct wifi_bss *out);
+
+/* The first element `id` in a list of information elements, or NULL. */
+const uint8_t *wifi_find_ie(const uint8_t *ies, size_t length, uint8_t id);
+
+/* Why LearnOS can't connect to `bss` (NULL if it can). */
+const char *wifi_unsupported_reason(const struct wifi_bss *bss);
+
+/* "WPA2-Personal", "open", "WPA3-Personal" ... */
+const char *wifi_security_name(uint32_t security);
+
+/* Signal in dBm -> 0..100 and 0..4 bars. */
+unsigned wifi_signal_quality(int signal_dbm);
+
+/* ---- the driver's side ------------------------------------------------- */
+
+struct wifi_hw;
+struct wifi_sta;
+
+struct wifi_hw_ops {
+    /* Bring the device up: firmware, calibration, regulatory. Called once
+     * on the wifi thread. 0, or an error with the reason given to
+     * wifi_hw_status() first. */
+    int  (*start)(struct wifi_hw *hw);
+    /* Radio off (NET_WIFI_ENABLE 0); start is called again to switch on. */
+    void (*stop)(struct wifi_hw *hw);
+    /* Start a scan of every channel: active (probe requests for `ssid`,
+     * or the broadcast SSID when ssid_len is 0) where allowed, passive
+     * elsewhere. Beacons and probe responses come through wifi_hw_rx;
+     * the end through wifi_hw_scan_done. 0 or an error. */
+    int  (*scan)(struct wifi_hw *hw, const uint8_t *ssid, size_t ssid_len);
+    void (*scan_abort)(struct wifi_hw *hw);
+    /* Get ready to talk to this AP: tune to its channel, make the
+     * station entries, stay there during authentication/association. */
+    int  (*join)(struct wifi_hw *hw, const struct wifi_bss *bss);
+    /* The AP accepted our association with this association id. */
+    int  (*associated)(struct wifi_hw *hw, const struct wifi_bss *bss, uint16_t aid);
+    /* Undo join/associated (after we sent or received a deauthentication). */
+    void (*leave)(struct wifi_hw *hw);
+    /* Send one whole 802.11 frame (header + body, no FCS; already
+     * encrypted when it should be). Must not wait long. 0 or an error. */
+    int  (*tx)(struct wifi_hw *hw, const uint8_t *frame, size_t length);
+    /* Look at the hardware: deliver what arrived (wifi_hw_rx ...). */
+    void (*poll)(struct wifi_hw *hw);
+};
+
+struct wifi_hw {
+    /* --- filled in by the driver before wifi_attach --- */
+    char     name[NET_NAME_MAX];        /* "Intel Wi-Fi 6 AX201"               */
+    char     driver[16];                /* "iwlwifi"                           */
+    char     location[16];              /* "00:14.3"                           */
+    uint8_t  mac[6];                    /* may be set later: wifi_hw_set_mac   */
+    bool     reports_beacons;           /* beacons of our AP arrive while connected */
+    const struct wifi_hw_ops *ops;
+    void    *priv;
+
+    /* --- the station layer's --- */
+    struct wifi_sta *sta;
+};
+
+/* Register a Wi-Fi device: makes the netdev "wlanN" and starts the wifi
+ * thread, which calls hw->ops->start. One device at most: -EBUSY. */
+int wifi_attach(struct wifi_hw *hw);
+
+/* For drivers, on the wifi thread (from inside their ops). */
+void wifi_hw_rx(struct wifi_hw *hw, const uint8_t *frame, size_t length, int signal_dbm,
+                unsigned channel);
+void wifi_hw_scan_done(struct wifi_hw *hw, bool aborted);
+void wifi_hw_lost(struct wifi_hw *hw);              /* the AP is not heard any more */
+void wifi_hw_set_mac(struct wifi_hw *hw, const uint8_t mac[6]);
+/* What the device is doing now, in words ("Loading the firmware"). With
+ * `problem`, the device is unusable and this says why. */
+void wifi_hw_status(struct wifi_hw *hw, bool problem, bool firmware_missing,
+                    const char *format, ...) __attribute__((format(printf, 4, 5)));
+
+/* ---- for everyone else (SYS_NET, the shell, tests) --------------------- */
+
+bool     wifi_present(void);                /* a device is attached         */
+int      wifi_netdev_index(void);           /* its netdev index, or -1      */
+void     wifi_get_status(struct net_wifi_status *out);
+int      wifi_scan(void);
+size_t   wifi_results(struct net_wifi_bss *out, size_t max);
+/* Connect; `passphrase` may be NULL or "" (open network, or saved). */
+int      wifi_connect(const uint8_t *ssid, size_t ssid_len, const char *passphrase,
+                      bool save);
+int      wifi_disconnect(void);
+int      wifi_forget(const uint8_t *ssid, size_t ssid_len);
+size_t   wifi_known(struct net_wifi_known *out, size_t max);
+int      wifi_enable(bool on);
+
+/* Where saved networks live: root's settings folder (root's /config),
+ * which only root can read. Settable for the tests. */
+#define WIFI_STORE_PATH "/home/root/Settings/wifi-networks"
+void     wifi_set_store_path(const char *path);
+
+/* Detach the device from its station (tests: the simulated AP). The
+ * netdev stays (netdevs can't be removed), with its link down. */
+void     wifi_detach(struct wifi_hw *hw);
+
+#endif

@@ -62,6 +62,11 @@ void klog_boot_finished(void);
  * warnings and failures, each with the details that followed it. */
 void klog_print_history(bool problems_only);
 
+/* The whole history as plain text, one "[time] message" per line, into
+ * out[size] ('\0'-terminated, cut short if it doesn't fit). Returns the
+ * length. For saving the log to a file (`log save`, `wifi log save`). */
+size_t klog_history_text(char *out, size_t size);
+
 /* The last `count` messages, with their times, printed with no locks
  * taken: for crash reports (lib/crash_report.c). */
 void klog_print_recent(unsigned count);

@@ -1,0 +1,307 @@
+/*
+ * iwl.h - the Intel Wi-Fi 6 AX201 driver (and its 22000-family relatives
+ * that use the same firmware: "Qu" and "QuZ" MACs with an "HR" radio).
+ *
+ * WHAT THE CARD IS
+ * The AX201 is a "CNVi" card: half of it (the MAC, "CNVi") lives inside
+ * Intel's chipset and appears as an ordinary PCI device (00:14.3 on the
+ * Legion 5), the radio half ("CRF") is the small module in the M.2 slot.
+ * The PCI device has one register window (BAR 0, 16 KB):
+ *   CSR      0x000-0x3FF   control and status: reset, power, interrupts
+ *   HBUS     0x400-0x4FF   doors into the card: its memory (TARG_MEM),
+ *                          its peripheral registers (PRPH), queue pointers
+ *   FH/RFH   0x1000-...    the DMA engines (only the RX write index here)
+ * Everything else happens in RAM, through DMA: the firmware image, the
+ * queues of commands and frames, received frames.
+ *
+ * THE LAYERS (each in its file)
+ *   iwl_fw.c      the firmware file: parsing, choosing it
+ *   iwl_trans.c   the "transport": waking the card, power (APM), the DMA
+ *                 memory, loading the firmware through the context info,
+ *                 the command queue, the RX queue, data TX queues, host
+ *                 commands and their answers, the error log
+ *   iwl_mvm.c     what LearnOS says to the firmware: NVM (MAC address,
+ *                 channels), regulatory, scan, connecting, frames - the
+ *                 struct wifi_hw_ops the station layer (net/wifi) drives
+ *   iwl_pcie.c    finding the card on the PCI bus and starting it all
+ *
+ * SAFETY
+ * The card writes into RAM on its own (DMA). It may only ever write into
+ * memory this driver allocated for it: every address handed to the card
+ * comes from iwl_dma_alloc(), which takes physically contiguous pages
+ * from the page allocator and records them; iwl_dma_check() is asked
+ * before an address is written into any descriptor. Nothing else (no
+ * pointer into a frame from elsewhere, no kernel stack) is ever given
+ * to the card - frames are always copied into the driver's own buffers.
+ * The driver touches no other device: only its own BAR and its own PCI
+ * configuration space.
+ *
+ * INTERRUPTS
+ * LearnOS has no MSI/MSI-X support yet, and the card's legacy interrupt
+ * is not wired up either: the driver POLLS - the wifi thread calls
+ * ops->poll every few milliseconds while busy, and waits for answers by
+ * polling CSR_INT and the RX queue with time limits.
+ */
+#ifndef DRIVERS_NET_IWL_IWL_H
+#define DRIVERS_NET_IWL_IWL_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "mm/memory.h"
+#include "drivers/net/iwl/iwl_fw.h"
+#include "net/wifi/wifi.h"
+
+/* ---- registers (offsets into BAR 0) ----------------------------------- */
+
+#define CSR_HW_IF_CONFIG        0x000
+#define   HW_IF_CONFIG_NIC_READY        0x00400000      /* "PCI_OWN_SET"     */
+#define   HW_IF_CONFIG_PREPARE          0x08000000      /* "WAKE_ME"         */
+#define   HW_IF_CONFIG_HAP_WAKE         0x00080000
+#define CSR_INT_COALESCING      0x004
+#define CSR_INT                 0x008
+#define   CSR_INT_ALIVE                 (1u << 0)
+#define   CSR_INT_SW_RX                 (1u << 3)
+#define   CSR_INT_RF_KILL               (1u << 7)
+#define   CSR_INT_SW_ERR                (1u << 25)
+#define   CSR_INT_HW_ERR                (1u << 29)
+#define   CSR_INT_FH_TX                 (1u << 27)
+#define   CSR_INT_FH_RX                 (1u << 31)
+#define CSR_INT_MASK            0x00c
+#define CSR_FH_INT_STATUS       0x010
+#define CSR_RESET               0x020
+#define   CSR_RESET_SW_RESET            0x00000080
+#define   CSR_RESET_MASTER_DISABLED     0x00000100
+#define   CSR_RESET_STOP_MASTER         0x00000200
+#define CSR_GP_CNTRL            0x024
+#define   GP_CNTRL_MAC_CLOCK_READY      0x00000001
+#define   GP_CNTRL_INIT_DONE            0x00000004
+#define   GP_CNTRL_MAC_ACCESS_REQ       0x00000008
+#define   GP_CNTRL_GOING_TO_SLEEP       0x00000010
+#define   GP_CNTRL_HW_RF_KILL_SW        0x08000000      /* 1 = radio allowed */
+#define CSR_HW_REV              0x028
+#define CSR_GIO                 0x03C
+#define   CSR_GIO_L0S_DISABLED          0x00000002
+#define CSR_CTXT_INFO_BA        0x040                   /* 64 bits           */
+#define CSR_UCODE_DRV_GP1_CLR   0x05c
+#define   GP1_SW_RFKILL                 0x00000002
+#define   GP1_CMD_BLOCKED               0x00000004
+#define CSR_MBOX_SET            0x088
+#define   MBOX_OS_ALIVE                 0x00000020
+#define CSR_HW_RF_ID            0x09c
+#define CSR_MAC_SHADOW_REG_CTRL 0x0A8
+#define CSR_GIO_CHICKEN_BITS    0x100
+#define   GIO_CHICKEN_L1A_NO_L0S_RX     0x00800000
+#define CSR_DBG_HPET_MEM        0x240
+#define CSR_DBG_LINK_PWR_MGMT   0x250
+#define   LINK_PWR_MGMT_DISABLED        0x80000000
+#define CSR_MAC_ADDR0_OTP       0x380                   /* the card's MAC    */
+#define CSR_MAC_ADDR1_OTP       0x384
+#define CSR_MAC_ADDR0_STRAP     0x388
+#define CSR_MAC_ADDR1_STRAP     0x38c
+
+#define HBUS_TARG_MEM_RADDR     0x40c
+#define HBUS_TARG_MEM_RDAT      0x41c
+#define HBUS_TARG_PRPH_WADDR    0x444
+#define HBUS_TARG_PRPH_RADDR    0x448
+#define HBUS_TARG_PRPH_WDAT     0x44c
+#define HBUS_TARG_PRPH_RDAT     0x450
+#define HBUS_TARG_WRPTR         0x460                   /* TX queue pointers */
+
+#define RFH_Q0_FRBDCB_WIDX_TRG  0x1C80                  /* RX free index     */
+
+#define IWL_BAR_MIN             0x2000                  /* what we touch     */
+
+/* Peripheral ("PRPH") registers, reached through HBUS_TARG_PRPH_*. */
+#define PRPH_WFPM_CTRL          0xA03030
+#define   WFPM_AUX_IF_MAC_OWNER         0x80000000
+#define PRPH_WFPM_OTP_CFG1      0xA03098
+#define PRPH_HPM_DEBUG          0xA03440
+#define   HPM_PERSISTENCE_BIT           (1u << 12)
+#define PRPH_HPM_HIPM_GEN_CFG   0xA03458
+#define   HIPM_PG_EN                    (1u << 0)
+#define   HIPM_SLP_EN                   (1u << 1)
+#define   HIPM_FORCE_ACTIVE             (1u << 10)
+#define PRPH_HPM_UMAC_LTR       0xA03480
+#define PRPH_HPM_MAC_LTR        0xA0348C
+#define PRPH_WPROT_22000        0xA04D00
+#define   WPROT_WFPM_ACCESS             (1u << 12)
+#define PRPH_UREG_CHICK         0xA05C00
+#define   UREG_CHICK_MSI_ENABLE         (1u << 24)
+#define PRPH_UREG_CPU_INIT_RUN  0xA05C44
+#define PRPH_CNVI_AUX_MISC_CHIP 0xA200B0
+#define PRPH_SD_REG_VER         0xA29600
+#define PRPH_CNVI_MBOX_C        0xA3400C
+
+/* ---- DMA memory ------------------------------------------------------- */
+
+struct iwl_dma {
+    phys_addr_t phys;
+    void       *virt;
+    size_t      size;           /* bytes, a multiple of the page size     */
+};
+
+#define IWL_DMA_RECORDS 160
+
+/* ---- queues ----------------------------------------------------------- */
+
+#define IWL_CMD_QUEUE           0
+#define IWL_CMD_SLOTS           32
+#define IWL_DATA_SLOTS          64
+#define IWL_TFD_QUEUE_MAX       256     /* write pointers wrap here        */
+#define IWL_TFD_SIZE            256
+#define IWL_TFD_MAX_TBS         25
+#define IWL_FIRST_TB_SIZE       20
+#define IWL_SLOT_BUFFER         4096    /* one command or frame per slot   */
+#define IWL_RX_BUFFERS          256     /* power of two                    */
+#define IWL_RX_BUFFER_SIZE      4096
+
+struct iwl_txq {
+    bool        used;
+    unsigned    id;             /* the firmware's queue number             */
+    unsigned    slots;          /* a power of two                          */
+    unsigned    write, read;    /* 0..255, wrapping at IWL_TFD_QUEUE_MAX   */
+    struct iwl_dma tfds;        /* slots * 256 bytes                       */
+    struct iwl_dma bc;          /* byte count table (data queues)          */
+    struct iwl_dma buffers;     /* slots * IWL_SLOT_BUFFER                 */
+};
+
+/* One answer to a host command, copied out of the RX buffer. */
+#define IWL_RESP_MAX 2048
+
+/* ---- the device ------------------------------------------------------- */
+
+struct iwl {
+    /* hardware */
+    volatile uint8_t *regs;
+    size_t      regs_size;
+    const struct pci_device *pci;
+    bool        test;           /* registers are plain RAM (iwl_test.c)  */
+    uint32_t    hw_rev, rf_id, crf_id, cnv_id;
+    char        fw_name[64];
+
+    /* firmware */
+    const uint8_t *fw_data;
+    size_t      fw_size;
+    struct iwl_fw fw;
+    bool        fw_parsed;
+
+    /* DMA memory: every block the card may touch */
+    struct iwl_dma dma_records[IWL_DMA_RECORDS];
+    size_t      dma_pages;      /* pages held now                        */
+    struct iwl_dma ctxt_info;
+    struct iwl_dma fw_sections[3 * IWL_FW_MAX_SECTIONS];
+    unsigned    fw_section_count;
+    unsigned    paging_first;   /* fw_sections[paging_first..] stay      */
+
+    /* RX */
+    struct iwl_dma rx_free;     /* free buffer descriptors (le64)        */
+    struct iwl_dma rx_used;     /* used descriptors (le32)               */
+    struct iwl_dma rx_status;   /* where the card writes its index       */
+    struct iwl_dma rx_buffers;  /* IWL_RX_BUFFERS * 4 KB                 */
+    unsigned    rx_read;        /* next used descriptor to look at       */
+    unsigned    rx_write;       /* next free descriptor to fill          */
+
+    /* TX */
+    struct iwl_txq cmdq;
+    struct iwl_txq mgmtq, dataq;
+
+    /* host commands */
+    bool        waiting;        /* for the answer to `wait_seq`          */
+    uint16_t    wait_seq;
+    bool        got_answer;
+    uint8_t     answer[IWL_RESP_MAX];
+    size_t      answer_len;
+    /* a notification waited for (by command id) */
+    uint16_t    wait_notif;     /* (group << 8) | cmd, 0 = none          */
+    bool        got_notif;
+    uint8_t     notif[IWL_RESP_MAX];
+    size_t      notif_len;
+
+    /* state */
+    bool        alive;
+    bool        dead;           /* a firmware error: needs a restart     */
+    uint32_t    lmac_error_table, umac_error_table;
+    uint32_t    ucode_major, ucode_minor;
+
+    /* NVM / regulatory */
+    uint8_t     mac[6];
+    uint32_t    tx_ant, rx_ant;
+    bool        band_2ghz, band_5ghz;
+    uint32_t    channel_flags[64];      /* by index into iwl_channels[]  */
+    unsigned    channel_count;
+    char        country[3];
+
+    /* the radio's contexts in the firmware */
+    bool        mac_added, link_added, phy_added, sta_added;
+    bool        link_active;
+    unsigned    phy_channel;
+    bool        scanning;
+    struct wifi_bss bss;            /* the network joined               */
+    uint32_t    missed_beacons;
+
+    /* counters for the log */
+    uint64_t    rx_frames, tx_frames, tx_failed;
+
+    struct wifi_hw hw;
+};
+
+/* iwl_trans.c */
+uint32_t iwl_read32(struct iwl *d, uint32_t reg);
+void     iwl_write32(struct iwl *d, uint32_t reg, uint32_t value);
+void     iwl_set_bits(struct iwl *d, uint32_t reg, uint32_t bits);
+void     iwl_clear_bits(struct iwl *d, uint32_t reg, uint32_t bits);
+bool     iwl_poll(struct iwl *d, uint32_t reg, uint32_t mask, uint32_t value, uint32_t timeout_us);
+bool     iwl_grab_nic(struct iwl *d);
+void     iwl_release_nic(struct iwl *d);
+uint32_t iwl_read_prph(struct iwl *d, uint32_t addr);       /* NIC grabbed */
+void     iwl_write_prph(struct iwl *d, uint32_t addr, uint32_t value);
+
+bool     iwl_dma_alloc(struct iwl *d, struct iwl_dma *dma, size_t bytes, const char *what);
+void     iwl_dma_free(struct iwl *d, struct iwl_dma *dma);
+bool     iwl_dma_check(const struct iwl *d, phys_addr_t phys, size_t length);
+
+int      iwl_trans_wake(struct iwl *d, char *why, size_t why_size);
+void     iwl_trans_identify(struct iwl *d);
+int      iwl_trans_start_fw(struct iwl *d, char *why, size_t why_size);
+void     iwl_trans_stop(struct iwl *d);
+void     iwl_trans_free(struct iwl *d);
+void     iwl_trans_dump_error(struct iwl *d);
+
+/* Send a host command; with `answer`, wait for its answer (up to
+ * `timeout_ms`) and leave it in d->answer. 0 or an error. */
+int      iwl_send_cmd(struct iwl *d, uint8_t group, uint8_t id, uint8_t version,
+                      const void *data, size_t length, bool answer, uint32_t timeout_ms);
+/* Wait for a notification (group, id): 0 with it in d->notif, or an error. */
+int      iwl_wait_notif(struct iwl *d, uint8_t group, uint8_t id, uint32_t timeout_ms);
+/* Look at the RX queue and hand everything that arrived to iwl_rx_packet. */
+void     iwl_rx_poll(struct iwl *d);
+void     iwl_txq_reclaim(struct iwl_txq *q, unsigned ssn);
+int      iwl_txq_alloc(struct iwl *d, struct iwl_txq *q, unsigned slots, const char *what);
+void     iwl_txq_free(struct iwl *d, struct iwl_txq *q);
+int      iwl_tx_frame(struct iwl *d, struct iwl_txq *q, const uint8_t *frame, size_t length,
+                      uint32_t rate_n_flags, uint32_t tx_flags);
+
+/* iwl_mvm.c: one packet from the card (not an answer being waited for). */
+void     iwl_rx_packet(struct iwl *d, const uint8_t *pkt, size_t length);
+int      iwl_mvm_init(struct iwl *d, char *why, size_t why_size);
+extern const struct wifi_hw_ops iwl_wifi_ops;
+
+/* Pure helpers (tested in iwl_test.c). */
+void     iwl_build_tfd(uint8_t *tfd, const phys_addr_t *addr, const uint16_t *len, unsigned n);
+uint16_t iwl_bc_entry(size_t length, unsigned num_tbs);
+/* Walk the packets in one RX buffer, calling fn for each; returns how many. */
+unsigned iwl_rx_walk(const uint8_t *buffer, size_t size,
+                     void (*fn)(void *ctx, const uint8_t *pkt, size_t length), void *ctx);
+/* The UMAC scan request (version 15, 1940 bytes): ssid NULL/empty for
+ * any network; passive = listen only. Returns its length. */
+size_t   iwl_build_scan(uint8_t *out, const uint8_t mac[6], const uint32_t *channel_flags,
+                        const uint8_t *ssid, size_t ssid_len, bool passive, unsigned *channels);
+/* Tests (iwl_pcie.c): the firmware load on RAM "registers". */
+const char *iwl_test_boot(volatile uint8_t *regs, const struct iwl_fw *fw, size_t *pages_used,
+                          bool *ctxt_ok);
+/* The firmware's channel list (51 entries: 1-14, 36-144, 149-181). */
+extern const uint8_t iwl_channels[];
+extern const unsigned iwl_channel_count;
+
+#endif

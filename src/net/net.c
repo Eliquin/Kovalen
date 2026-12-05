@@ -22,8 +22,14 @@
  * lock, and the driver copies them into its ring before we let go.
  */
 #include "net/net.h"
+#include "net/wifi/wifi.h"
+#include "net/wifi/wifi_log.h"
 #include "net/inet.h"                 /* ip_init: the layers above */
 #include "drivers/net/netdev.h"
+#include "proc/accounts.h"
+#include "proc/cred.h"
+#include "mm/kheap.h"
+#include "lib/sha256.h"
 #include "drivers/timer.h"
 #include "sched/wait.h"
 #include "sync/spinlock.h"
@@ -539,7 +545,7 @@ void net_get_status(struct net_status *out)
     out->adapters = (uint32_t)n;
     out->unsupported = (uint32_t)netdev_unsupported_count();
     strlcpy(out->unsupported_name, netdev_unsupported_name(0), sizeof out->unsupported_name);
-    if (netdev_wifi_present())
+    if (netdev_wifi_present() || wifi_present())
         out->flags |= NET_STATUS_WIFI_PRESENT;
     out->primary = NET_NONE;
     int best = -1;                              /* 0 any, 1 link, 2 online */
@@ -555,6 +561,8 @@ void net_get_status(struct net_status *out)
             out->gateway = dev->link_up ? dev->ip.gateway : 0;
         }
     }
+    if (out->primary != NET_NONE && netdev_at(out->primary)->wireless)
+        out->flags |= NET_STATUS_WIFI_PRIMARY;
     static const uint32_t states[] = { NET_STATE_UNPLUGGED, NET_STATE_LINK_UP, NET_STATE_ONLINE };
     out->state = best < 0 ? NET_STATE_NO_ADAPTER : states[best];
     spin_unlock_irqrestore(&net_lock, flags);
@@ -572,7 +580,8 @@ bool net_get_adapter(size_t index, struct net_adapter_info *out)
                  (dev->full_duplex ? NET_ADAPTER_FULL_DUPLEX : 0) |
                  (dev->ip.address ? NET_ADAPTER_IPV4 : 0) |
                  (dev->ip.from_dhcp ? NET_ADAPTER_DHCP : 0) |
-                 (dev->has_irq && dev->interrupts ? NET_ADAPTER_INTERRUPTS : 0);
+                 (dev->has_irq && dev->interrupts ? NET_ADAPTER_INTERRUPTS : 0) |
+                 (dev->wireless ? NET_ADAPTER_WIRELESS : 0);
     out->speed_mbps = dev->speed_mbps;
     out->ipv4 = dev->ip.address;
     out->netmask = dev->ip.netmask;
@@ -609,9 +618,122 @@ bool net_get_adapter(size_t index, struct net_adapter_info *out)
  * so a bad pointer costs nothing), the timeout is capped. Nothing is copied in: the program
  * passes numbers only.
  */
+/* Changing the Wi-Fi connection is for root and for the person logged
+ * in (at the desktop or console) - not for every program of any account. */
+static bool may_change_wifi(void)
+{
+    struct cred c = cred_current();
+    return c.uid == UID_ROOT || c.uid == account_session_uid();
+}
+
+static int64_t wifi_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+    switch (op) {
+    case NET_WIFI_STATUS: {
+        struct net_wifi_status status;
+        wifi_get_status(&status);
+        return copy_to_user((void *)a1, &status, sizeof status) < 0 ? -EFAULT : 0;
+    }
+    case NET_WIFI_SCAN:
+        return wifi_scan();
+    case NET_WIFI_RESULTS: {
+        uint64_t max = a2 > NET_WIFI_RESULTS_MAX ? NET_WIFI_RESULTS_MAX : a2;
+        if (max > 0 && !user_range_ok(a1, max * sizeof(struct net_wifi_bss)))
+            return -EFAULT;
+        struct net_wifi_bss *list = kcalloc(NET_WIFI_RESULTS_MAX, sizeof *list);
+        if (list == NULL)
+            return -ENOMEM;
+        size_t total = wifi_results(list, max);
+        size_t n = total < max ? total : max;
+        int64_t result = (int64_t)total;
+        if (n > 0 && copy_to_user((void *)a1, list, n * sizeof *list) < 0)
+            result = -EFAULT;
+        kfree(list);
+        return result;
+    }
+    case NET_WIFI_CONNECT: {
+        if (!may_change_wifi())
+            return -EPERM;
+        struct net_wifi_connect request;
+        if (copy_from_user(&request, (const void *)a1, sizeof request) < 0)
+            return -EFAULT;
+        int64_t result;
+        request.passphrase[sizeof request.passphrase - 1] = '\0';
+        if (request.ssid_len == 0 || request.ssid_len > NET_WIFI_SSID_MAX ||
+            (request.flags & ~NET_WIFI_CONNECT_SAVE) != 0)
+            result = -EINVAL;
+        else
+            result = wifi_connect((const uint8_t *)request.ssid, request.ssid_len,
+                                  request.passphrase, request.flags & NET_WIFI_CONNECT_SAVE);
+        secure_zero(&request, sizeof request);      /* the passphrase goes no further */
+        return result;
+    }
+    case NET_WIFI_DISCONNECT:
+        return may_change_wifi() ? wifi_disconnect() : -EPERM;
+    case NET_WIFI_FORGET: {
+        if (!may_change_wifi())
+            return -EPERM;
+        if (a2 == 0 || a2 > NET_WIFI_SSID_MAX)
+            return -EINVAL;
+        uint8_t ssid[NET_WIFI_SSID_MAX];
+        if (copy_from_user(ssid, (const void *)a1, a2) < 0)
+            return -EFAULT;
+        return wifi_forget(ssid, a2);
+    }
+    case NET_WIFI_KNOWN: {
+        uint64_t max = a2 > NET_WIFI_KNOWN_MAX ? NET_WIFI_KNOWN_MAX : a2;
+        if (max > 0 && !user_range_ok(a1, max * sizeof(struct net_wifi_known)))
+            return -EFAULT;
+        struct net_wifi_known list[NET_WIFI_KNOWN_MAX];
+        size_t total = wifi_known(list, max);
+        size_t n = total < max ? total : max;
+        if (n > 0 && copy_to_user((void *)a1, list, n * sizeof list[0]) < 0)
+            return -EFAULT;
+        return (int64_t)total;
+    }
+    case NET_WIFI_ENABLE:
+        if (!may_change_wifi())
+            return -EPERM;
+        if (a1 > 1)
+            return -EINVAL;
+        return wifi_enable(a1 == 1);
+    case NET_WIFI_LOG: {
+        /* a3 = NET_WIFI_LOG_WITH_KERNEL: the kernel log follows (for a
+         * bug report saved to a file by `wifi log save`). */
+        if (a3 & ~(uint64_t)NET_WIFI_LOG_WITH_KERNEL)
+            return -EINVAL;
+        size_t max = WIFI_LOG_SIZE + 1 + (a3 ? NET_WIFI_LOG_KERNEL_MAX : 0);
+        size_t size = a2 > max ? max : a2;
+        if (size == 0)
+            return 0;
+        if (!user_range_ok(a1, size))
+            return -EFAULT;
+        char *text = kmalloc(size);
+        if (text == NULL)
+            return -ENOMEM;
+        size_t n = wifi_log_text(text, size);
+        if (a3 && n + 1 < size) {
+            n += (size_t)ksnprintf(text + n, size - n, "\nThe kernel log\n==============\n");
+            if (n + 1 < size)
+                n += klog_history_text(text + n, size - n);
+            if (n > size - 1)
+                n = size - 1;
+        }
+        size_t copy = n + 1 <= size ? n + 1 : size;
+        int64_t result = copy_to_user((void *)a1, text, copy) < 0 ? -EFAULT : (int64_t)n;
+        kfree(text);
+        return result;
+    }
+    default:
+        return -EINVAL;
+    }
+}
+
 int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
 {
     (void)a4;
+    if (op >= NET_WIFI_STATUS && op <= NET_WIFI_LOG)
+        return wifi_syscall(op, a1, a2, a3);
     switch (op) {
     case NET_STATUS: {
         struct net_status status;

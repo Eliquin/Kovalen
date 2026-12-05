@@ -134,6 +134,14 @@ FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
 RESOURCES    := $(sort $(wildcard res/*.bmp))
 # Default settings, shown as /res/defaults (see user/include/settings.h).
 DEFAULTS     := $(sort $(wildcard res/defaults/*.conf))
+# Wi-Fi firmware (Intel AX201), shown as /boot/firmware. It is NOT in git:
+# tools/fetch_firmware.sh downloads it, with checked hashes, into
+# firmware/ (git-ignored). Without it the ISO still builds, and the Wi-Fi
+# driver says "firmware missing". Intel's licence goes along with it.
+FIRMWARE     := $(sort $(wildcard firmware/*.ucode))
+ifneq ($(FIRMWARE),)
+FIRMWARE     += $(wildcard firmware/LICENCE.iwlwifi_firmware)
+endif
 PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
 
 .PHONY: all test hw-matrix run clean distclean
@@ -255,6 +263,9 @@ define make_conf
 	@for defaults in $(notdir $(DEFAULTS)); do \
 	    echo "    module_path: boot():/boot/res/defaults/$$defaults" >> $(2).modules; \
 	done
+	@for firmware in $(notdir $(FIRMWARE)); do \
+	    echo "    module_path: boot():/boot/firmware/$$firmware" >> $(2).modules; \
+	done
 	@touch $(2).modules
 	@awk -v modules=$(2).modules \
 	    '{ print } /^[ \t]*path:[ \t]*boot\(\):\/boot\/kernel\.elf/ \
@@ -263,10 +274,18 @@ define make_conf
 	@rm -f $(2).modules
 endef
 
-build/limine.conf: limine.conf GNUmakefile $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS)
+# Which firmware files there are: rewritten only when the list changes, so
+# deleting firmware/ also rebuilds the ISOs (without it).
+build/firmware.list: FORCE
+	@mkdir -p build
+	@echo "$(notdir $(FIRMWARE))" | cmp -s - $@ || echo "$(notdir $(FIRMWARE))" > $@
+.PHONY: FORCE
+FORCE:
+
+build/limine.conf: limine.conf GNUmakefile $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) build/firmware.list
 	$(call make_conf,limine.conf,$@)
 
-build/limine-test.conf: tests/limine-test.conf GNUmakefile $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS)
+build/limine-test.conf: tests/limine-test.conf GNUmakefile $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) build/firmware.list
 	$(call make_conf,tests/limine-test.conf,$@)
 
 # --- download Limine (the bootloader) once ----------------------------------
@@ -297,6 +316,8 @@ define make_iso
 	$(if $(RESOURCES),@cp $(RESOURCES) $(call iso_root_of,$(2))/boot/res/)
 	$(if $(DEFAULTS),@mkdir -p $(call iso_root_of,$(2))/boot/res/defaults && \
 	    cp $(DEFAULTS) $(call iso_root_of,$(2))/boot/res/defaults/)
+	$(if $(FIRMWARE),@mkdir -p $(call iso_root_of,$(2))/boot/firmware && \
+	    cp $(FIRMWARE) $(call iso_root_of,$(2))/boot/firmware/)
 	@cp $(1) $(call iso_root_of,$(2))/boot/limine/limine.conf
 	@cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
 	   $(LIMINE_DIR)/limine-uefi-cd.bin $(call iso_root_of,$(2))/boot/limine/
@@ -310,10 +331,10 @@ define make_iso
 	@./$(LIMINE_DIR)/limine bios-install $(2) >/dev/null 2>&1
 endef
 
-learnos.iso: build/kernel.elf build/limine.conf $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) | $(LIMINE_DIR)
+learnos.iso: build/kernel.elf build/limine.conf $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) build/firmware.list | $(LIMINE_DIR)
 	$(call make_iso,build/limine.conf,$@)
 
-build/learnos-test.iso: build/kernel.elf build/limine-test.conf $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) | $(LIMINE_DIR)
+build/learnos-test.iso: build/kernel.elf build/limine-test.conf $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) build/firmware.list | $(LIMINE_DIR)
 	$(call make_iso,build/limine-test.conf,$@)
 
 # --- automated tests ---------------------------------------------------------
@@ -340,7 +361,7 @@ build/limine-matrix-nodesktop.conf: build/limine-matrix.conf
 # One rule for all three ISOs (they always change together).
 build/learnos-matrix.stamp: build/limine-matrix.conf build/limine-matrix-console.conf \
                             build/limine-matrix-nodesktop.conf build/kernel.elf \
-                            $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) | $(LIMINE_DIR)
+                            $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) build/firmware.list | $(LIMINE_DIR)
 	$(call make_iso,build/limine-matrix.conf,build/learnos-matrix.iso)
 	$(call make_iso,build/limine-matrix-console.conf,build/learnos-matrix-console.iso)
 	$(call make_iso,build/limine-matrix-nodesktop.conf,build/learnos-matrix-nodesktop.iso)

@@ -573,7 +573,9 @@ time, each finished, tested and documented before the next.
        a small HTTP client (Wi-Fi is much harder). Partly done: the drivers
        (RTL8168 written for the laptop, tested in QEMU only on the Intel
        cards), link status, DHCP, ping, TCP, UDP, DNS and plain HTTP
-       (`fetch`); open: trying it on the laptop itself, and TLS for https
+       (`fetch`); Wi-Fi for the laptop's AX201 (see "Wi-Fi" below: written
+       and tested in QEMU as far as QEMU allows, not yet run on the card);
+       open: trying both on the laptop itself, and TLS for https
 9. [ ] **Sound**: Intel HD Audio
 10. [ ] **Writing to USB disks formatted by Windows**: exFAT first, NTFS
        last (the riskiest)
@@ -596,8 +598,11 @@ Making LearnOS run on a real modern laptop, one blocker at a time.
 - [ ] The wired network port: a Realtek RTL8111/8168 driver (the chip
       families by their XID, the RXDV gate and OCP PHY access of the
       RTL8168G and later, the PHY powered up if Windows left it off); not
-      yet tried on the laptop itself, so not ticked. Its Intel Wi-Fi 6
-      AX201 is reported ("present, not supported")
+      yet tried on the laptop itself, so not ticked
+- [ ] Wi-Fi: the Intel Wi-Fi 6 AX201 (CNVi, 8086:06F0). Driver, station,
+      WPA2, the `wifi` command, the flyout and Settings are written. It is
+      not ticked until it has run on the card: see "Wi-Fi" below and
+      WIFI_TESTING.md
 - [x] USB disks: bulk-only transport and SCSI, a thread per disk, hot-plug
       (unmounted when pulled out); read-only unless `usbdisk=rw`
 - [x] Windows' file systems, read-only: NTFS (attribute lists, B-tree
@@ -606,3 +611,54 @@ Making LearnOS run on a real modern laptop, one blocker at a time.
       with 4 KiB logical sectors whose partition tables count in them
 - [ ] NTFS files Windows compressed with CompactOS (WOF: XPRESS/LZX) and
       OneDrive online-only files: reading them reports "unsupported"
+
+## Wi-Fi (the Legion's Intel AX201)
+
+Written for one card without having it: QEMU can't emulate an Intel
+Wi-Fi card. Each layer was tested as far as QEMU allows. The owner's
+test guide is WIFI_TESTING.md.
+
+**Done and tested in QEMU** (KTESTs, `make test`)
+- [x] Firmware from linux-firmware, never committed:
+      `tools/fetch_firmware.sh` with pinned SHA-256, Intel's licence on
+      the ISO, an ISO that builds with or without it
+- [x] The firmware file parser (TLVs, sections, capabilities, command
+      versions), run on the real files and on damaged and truncated ones
+- [x] Choosing the file from the card's CSR_HW_REV / CSR_HW_RF_ID
+- [x] The layouts the card reads: TFDs, byte-count tables, RX buffer
+      walks, the scan request
+- [x] Giving up in time on a card that doesn't answer or doesn't say
+      ALIVE, with every DMA page freed
+- [x] The station: beacons and the scan list, open authentication and
+      association, 802.11 to and from Ethernet (LLC/SNAP), deauthentication
+      and reconnecting, against a simulated access point (scan, WPA2
+      connection, DHCP, ping)
+- [x] WPA2-Personal: PBKDF2, the PRF, the 4-way handshake and group key,
+      AES key wrap and CCMP, against the standards' test vectors
+- [x] SYS_NET Wi-Fi operations 32-40 (status, scan, results, connect,
+      disconnect, forget, known, enable, log). Only root or the person
+      logged in may change anything. The password is never logged.
+      Saved networks keep the derived key in a root-only file in
+      `/config` and connect at boot
+- [x] `wifi` (scan / connect / disconnect / status / log save), the
+      network flyout (bars, lock, password, Connect / Disconnect / Forget,
+      connecting and failed states, bars on the panel), Settings > Network
+      (on/off, saved networks); the fuzzer only makes the read-only
+      operations
+
+**Written, untested on the hardware**
+- [ ] PCI, waking the card, APM, power gating, the CNVi / RF ids
+- [ ] Gen2 context-info firmware loading, paging, the ALIVE notification
+- [ ] Command, TX and RX queues on the card, polled (no MSI/MSI-X yet)
+- [ ] INIT, NVM (MAC address, bands, antennas), regulatory (MCC "ZZ",
+      then the country's channels), PHY/MAC/link/station contexts (MLD API)
+- [ ] Passive and active scans on 2.4 and 5 GHz
+- [ ] Data TX/RX through the card, joining an access point, the
+      handshake over the air, DHCP over Wi-Fi
+
+**Missing**
+- [ ] WPA3 (SAE), enterprise (802.1X), WEP: reported as not supported
+- [ ] Interrupts (MSI / MSI-X); the driver polls
+- [ ] 802.11n/ac/ax rates and aggregation (fixed 12 Mbit/s OFDM today),
+      encryption by the card (CCMP is done by the CPU)
+- [ ] Power saving, roaming between access points, 6 GHz, other cards

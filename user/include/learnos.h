@@ -365,6 +365,33 @@ static inline long socket_list(struct socket_info *out, size_t max)
 static inline int socket_random(void *out, size_t size)
 { return (int)syscall3(SYS_SOCKET, SOCKET_RANDOM, out, size); }
 
+/* Wi-Fi (abi/net.h, "WI-FI"). Status works without an adapter. */
+static inline int wifi_status(struct net_wifi_status *out)
+{ return (int)syscall2(SYS_NET, NET_WIFI_STATUS, out); }
+/* Start a scan (results come in over a few seconds). */
+static inline int wifi_scan(void)
+{ return (int)syscall1(SYS_NET, NET_WIFI_SCAN); }
+/* Up to `max` networks, strongest first; returns how many there are. */
+static inline int wifi_results(struct net_wifi_bss *out, size_t max)
+{ return (int)syscall3(SYS_NET, NET_WIFI_RESULTS, out, max); }
+/* Connect (returns at once; watch wifi_status). Root or the person logged in. */
+static inline int wifi_connect(const struct net_wifi_connect *request)
+{ return (int)syscall2(SYS_NET, NET_WIFI_CONNECT, request); }
+static inline int wifi_disconnect(void)
+{ return (int)syscall1(SYS_NET, NET_WIFI_DISCONNECT); }
+static inline int wifi_forget(const char *ssid, size_t length)
+{ return (int)syscall3(SYS_NET, NET_WIFI_FORGET, ssid, length); }
+static inline int wifi_known(struct net_wifi_known *out, size_t max)
+{ return (int)syscall3(SYS_NET, NET_WIFI_KNOWN, out, max); }
+static inline int wifi_enable(int on)
+{ return (int)syscall2(SYS_NET, NET_WIFI_ENABLE, on ? 1 : 0); }
+/* The driver's log as text; returns its length. */
+static inline long wifi_log(char *buffer, size_t size)
+{ return syscall3(SYS_NET, NET_WIFI_LOG, buffer, size); }
+/* The same followed by the kernel log (for `wifi log save`). */
+static inline long wifi_log_with_kernel(char *buffer, size_t size)
+{ return syscall4(SYS_NET, NET_WIFI_LOG, buffer, size, NET_WIFI_LOG_WITH_KERNEL); }
+
 static inline int input_open(void)
 { return (int)syscall1(SYS_INPUT_OPEN, 0); }
 /* Up to `max` events; waits up to `timeout_ms` (TIMEOUT_FOREVER, or 0 to

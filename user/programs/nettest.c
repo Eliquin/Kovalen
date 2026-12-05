@@ -5,6 +5,9 @@
  *   nettest            the argument checks only (any machine)
  *   nettest online     also: an adapter with MAC 52:54:00:12:34:56 is
  *                      online, and 10.0.2.2 (QEMU's gateway) answers a ping
+ *   nettest wifi       the Wi-Fi operations, against the simulated access
+ *                      point of the kernel tests (src/net/wifi/simap_test.c),
+ *                      as an ordinary user who is NOT the one logged in
  *
  * Exit code = the number of failed checks (0 = all passed).
  */
@@ -64,7 +67,8 @@ static void test_arguments(void)
     for (int i = 0; i < count; i++) {
         EXPECT(info[i].index, i);
         EXPECT(info[i].name[sizeof info[i].name - 1], 0);
-        EXPECT(info[i].ifname[0], 'e');
+        EXPECT(info[i].ifname[0] == 'e' || info[i].ifname[0] == 'w', 1);
+        EXPECT((info[i].flags & NET_ADAPTER_WIRELESS) != 0, info[i].ifname[0] == 'w');
     }
 
     /* NET_PING: bad addresses, bad buffers - checked before anything is sent. */
@@ -126,11 +130,63 @@ static void test_online(void)
     EXPECT(net_ping(NET_IPV4(127, 0, 0, 1), 0, &r), 0);
 }
 
+static void test_wifi(void)
+{
+    struct net_wifi_status s;
+    EXPECT(wifi_status(&s), 0);
+    EXPECT(s.state, NET_WIFI_DISCONNECTED);
+    EXPECT(strcmp(s.device, "Simulated Wi-Fi (tests)"), 0);
+    EXPECT(s.adapter != NET_NONE, 1);
+    EXPECT(wifi_status(NULL), -EFAULT);
+    EXPECT(wifi_status((struct net_wifi_status *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(wifi_status((struct net_wifi_status *)CODE), -EFAULT);
+
+    /* Reading is for everyone: the scan list, the saved names, the log. */
+    static struct net_wifi_bss list[NET_WIFI_RESULTS_MAX + 2];
+    int n = wifi_results(list, NET_WIFI_RESULTS_MAX + 2);
+    EXPECT(n >= 3, 1);
+    EXPECT(wifi_results(NULL, 0), n);
+    EXPECT(wifi_results((struct net_wifi_bss *)KERNEL_ADDRESS, 1), -EFAULT);
+    for (int i = 0; i < n && i < NET_WIFI_RESULTS_MAX; i++) {
+        EXPECT(list[i].ssid[sizeof list[i].ssid - 1], 0);
+        EXPECT(list[i].ssid_len <= NET_WIFI_SSID_MAX, 1);
+    }
+    struct net_wifi_known known[4];
+    EXPECT(wifi_known(known, 4) >= 0, 1);
+    EXPECT(wifi_known((struct net_wifi_known *)KERNEL_ADDRESS, 1), -EFAULT);
+    static char text[8192];
+    long length = wifi_log(text, sizeof text);
+    EXPECT(length > 0, 1);
+    EXPECT(strlen(text) <= sizeof text - 1, 1);
+    EXPECT(strstr(text, "correct horse") == NULL, 1);
+    EXPECT(wifi_log((char *)KERNEL_ADDRESS, 16), -EFAULT);
+    EXPECT(wifi_log(NULL, 0), 0);
+
+    /* Changing the connection is for root and the person logged in. */
+    struct net_wifi_connect request;
+    memset(&request, 0, sizeof request);
+    memcpy(request.ssid, "LearnOS-Open", 12);
+    request.ssid_len = 12;
+    EXPECT(wifi_connect(&request), -EPERM);
+    EXPECT(wifi_disconnect(), -EPERM);
+    EXPECT(wifi_forget("LearnOS-Open", 12), -EPERM);
+    EXPECT(wifi_enable(0), -EPERM);
+    EXPECT(wifi_connect(NULL), -EPERM);
+    EXPECT(wifi_status(&s), 0);
+    EXPECT(s.state, NET_WIFI_DISCONNECTED);
+
+    /* Unknown operations around the Wi-Fi ones. */
+    EXPECT(syscall2(SYS_NET, 31, &s), -EINVAL);
+    EXPECT(syscall2(SYS_NET, 41, &s), -EINVAL);
+}
+
 int main(int argc, char **argv)
 {
     test_arguments();
     if (argc > 1 && strcmp(argv[1], "online") == 0)
         test_online();
+    if (argc > 1 && strcmp(argv[1], "wifi") == 0)
+        test_wifi();
     if (failures == 0)
         printf("nettest: all checks passed\n");
     return failures;

@@ -419,6 +419,7 @@ static const struct command commands[] = {
     { "wget",     cmd_fetch,    "the same as fetch", false },
     { "netstat",  cmd_netstat,  "every socket: connections and servers ('netstat -l', '-v')", false },
     { "httpd",    cmd_httpd,    "serve a folder over HTTP: 'httpd 8080 /home/root'", false },
+    { "wifi",     cmd_wifi,     "Wi-Fi: 'wifi scan', 'wifi connect NAME', 'wifi log save FILE'", false },
     { "mount",    cmd_mount,    "mount a FAT32 volume: 'mount sata1p1 [/data]'", ROOT },
     { "umount",   cmd_umount,   "unmount a volume: 'umount /disk'", ROOT },
     { "format",   cmd_format,   "erase a disk and make it FAT32: 'format sata1 [LABEL]'", ROOT },

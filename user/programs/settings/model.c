@@ -285,7 +285,8 @@ const char *net_state_title(uint32_t state, uint32_t flags, bool *good)
     switch (state) {
     case NET_STATE_ONLINE:     return "Connected";
     case NET_STATE_LINK_UP:    return "Getting an address...";
-    case NET_STATE_UNPLUGGED:  return "Cable unplugged";
+    case NET_STATE_UNPLUGGED:
+        return (flags & NET_STATUS_WIFI_PRESENT) ? "Not connected" : "Cable unplugged";
     case NET_STATE_NO_ADAPTER:
         return (flags & NET_STATUS_WIFI_PRESENT) ? "Wi-Fi is not supported"
                                                   : "No network adapter";
