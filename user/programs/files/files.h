@@ -38,7 +38,7 @@
  * a row of buttons, one per folder ("breadcrumbs"); clicking beside them
  * (or Ctrl+L) lets you type a path. The search field filters the folder.
  * Double-click or Enter opens: a folder is entered, a picture goes to
- * the Image Viewer, a program is run, anything else goes to Notepad.
+ * Photos, a program is run, anything else goes to Notepad.
  * Files and folders can be created, renamed, starred, copied and moved
  * (Ctrl+C / Ctrl+X / Ctrl+V), moved to the Trash (Delete) and restored
  * from it, or deleted for good (Shift+Delete). A right-click (or the
@@ -162,7 +162,7 @@ bool name_contains(const char *name, const char *query);
  * what opening it does. */
 enum item_kind {
     KIND_FOLDER,
-    KIND_IMAGE,         /* .bmp: opened with the Image Viewer           */
+    KIND_IMAGE,         /* a picture: opened with Photos (imgview)     */
     KIND_PROGRAM,       /* in /bin: run it                              */
     KIND_TEXT,          /* .txt and other text: Notepad                 */
     KIND_FILE,          /* anything else: Notepad too                   */

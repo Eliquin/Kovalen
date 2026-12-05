@@ -262,6 +262,13 @@ static void test_listing(void)
     /* The same, without a listing (the Properties window's way). */
     CHECK(kind_for("/bin", "notepad", FILE_TYPE_FILE) == KIND_PROGRAM, "kind of /bin/notepad");
     CHECK(kind_for("/tmp", "a.BMP", FILE_TYPE_FILE) == KIND_IMAGE, "kind of a.BMP");
+    CHECK(kind_for("/tmp", "a.JPG", FILE_TYPE_FILE) == KIND_IMAGE &&
+          kind_for("/tmp", "b.jpeg", FILE_TYPE_FILE) == KIND_IMAGE &&
+          kind_for("/tmp", "c.png", FILE_TYPE_FILE) == KIND_IMAGE &&
+          kind_for("/tmp", "d.gif", FILE_TYPE_FILE) == KIND_IMAGE &&
+          kind_for("/tmp", "e.jpe", FILE_TYPE_FILE) == KIND_FILE, "kinds of pictures");
+    type_text_for(KIND_IMAGE, "photo.JPG", text, sizeof text);
+    CHECK(strcmp(text, "JPEG image") == 0, "type text of photo.JPG: %s", text);
     CHECK(kind_for("/tmp", "x", FILE_TYPE_DIR) == KIND_FOLDER, "kind of a folder");
     type_text_for(KIND_FILE, "archive.zip", text, sizeof text);
     CHECK(strcmp(text, "ZIP file") == 0, "type text of archive.zip: %s", text);

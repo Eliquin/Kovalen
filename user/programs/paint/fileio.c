@@ -156,10 +156,11 @@ int picture_load(const char *path, struct gfx_surface *out, int *bits, uint64_t 
         };
         image_err = gfx_image_decode(data, got, &options, &picture, &img);
     }
+    /* What the file says it is (even when its headers are cut short). */
+    const char *kind = gfx_image_format_name(gfx_image_sniff(data, got));
     memory_unmap(data);
     if (image_err != GFX_IMAGE_OK) {
         gfx_surface_free(&memory.surface);
-        const char *kind = gfx_image_format_name(img.format);
         if (image_err == GFX_IMAGE_UNKNOWN)
             snprintf(detail, detail_size,
                      "Paint can't open %s: it is not a picture LearnOS can read. Paint opens "

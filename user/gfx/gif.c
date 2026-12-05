@@ -424,8 +424,10 @@ int gfx_gif_next(struct gfx_gif *g, uint32_t *delay_ms)
         return GFX_IMAGE_CORRUPT;
     int wrapped = 0;
     if (g->frame + 1 >= g->frame_count) {
+        /* Past the last frame: round again ("before the first" isn't a
+         * round: that is the very first frame). */
+        wrapped = g->frame < g->frame_count;
         gfx_gif_rewind(g);
-        wrapped = 1;
     }
     /* What the previous frame asked to happen to its rectangle. */
     if (g->last_disposal == 2) {

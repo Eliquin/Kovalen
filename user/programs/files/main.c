@@ -23,7 +23,7 @@
  * back to the front, so two Files windows agree.
  *
  * PROGRAMS WE START
- * Opening a picture starts the Image Viewer, a text file Notepad, a
+ * Opening a picture starts Photos (imgview), a text file Notepad, a
  * program itself. They are our children, so we must collect their exit
  * codes (else they stay "zombies" in the process table): the event loop
  * wakes at least twice a second while any are running and asks with
