@@ -206,11 +206,17 @@ KTEST(absolute_deadline_sleeps_wake_at_the_moment)
     /* The same on the wall clock (if the date is known). */
     uint64_t real = 0;
     if (clock_realtime_ns(&real)) {
+        /* The promise is about the wall clock, not the time slept: it
+         * steps forward when the RTC's second ticks over (K104), and a
+         * step between reading `real` and the sleep shortens the sleep -
+         * correctly. So check the wall clock has reached the moment. */
+        uint64_t target = real + 4 * NS_PER_MS;
         start = timer_uptime_ns();
-        KCHECK_EQ(clock_sleep(CLOCK_ID_REALTIME, CLOCK_SLEEP_ABSOLUTE, real + 4 * NS_PER_MS,
-                              NULL), 0);
+        KCHECK_EQ(clock_sleep(CLOCK_ID_REALTIME, CLOCK_SLEEP_ABSOLUTE, target, NULL), 0);
         uint64_t took = timer_uptime_ns() - start;
-        KCHECK(took >= 3 * NS_PER_MS);  /* the wall clock may step a hair */
+        uint64_t real_after = 0;
+        KCHECK(clock_realtime_ns(&real_after));
+        KCHECK(real_after >= target);
         KCHECK(took < 300 * NS_PER_MS);
         KCHECK_EQ(clock_sleep(CLOCK_ID_REALTIME, CLOCK_SLEEP_ABSOLUTE, real / 2, NULL), 0);
     }
