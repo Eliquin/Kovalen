@@ -309,15 +309,31 @@ define make_conf
 	@rm -f $(2).modules $(2).plain
 endef
 
+# What goes on the stick: the kernel and programs WITHOUT their debugging
+# information (-g's DWARF sections, about 31 MB of the 56 MB ISO). Nothing
+# on Kovalen reads DWARF: crash reports name functions from the symbol
+# table, which `strip --strip-debug` keeps. The full files stay in build/
+# (build/kernel.elf, build/user/bin/) for decoding a crash in detail.
+SHIP_KERNEL   := build/ship/kernel.elf
+SHIP_PROGRAMS := $(addprefix build/ship/bin/,$(PROGRAMS))
+
+$(SHIP_KERNEL): build/kernel.elf
+	@mkdir -p $(dir $@)
+	@strip --strip-debug -o $@ $<
+
+build/ship/bin/%: build/user/bin/%
+	@mkdir -p $(dir $@)
+	@strip --strip-debug -o $@ $<
+
 # The BLAKE2B hash of every boot file, under its path on the stick (b2sum's
 # format). make_conf appends each hash to its line in limine.conf, and the
 # list itself goes onto the stick as /boot/limine/hashes.b2, so the kernel
 # can check every file once more (src/boot/verified_boot.c).
-build/hashes.b2: build/kernel.elf $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) \
+build/hashes.b2: $(SHIP_KERNEL) $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) \
                  build/firmware.list GNUmakefile
 	@mkdir -p build
-	@{ printf '%s  /boot/kernel.elf\n' "$$(b2sum < build/kernel.elf | cut -d' ' -f1)"; \
-	   for f in $(PROGRAM_ELFS); do \
+	@{ printf '%s  /boot/kernel.elf\n' "$$(b2sum < $(SHIP_KERNEL) | cut -d' ' -f1)"; \
+	   for f in $(SHIP_PROGRAMS); do \
 	       printf '%s  /boot/bin/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	   for f in $(RESOURCES); do \
 	       printf '%s  /boot/res/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
@@ -381,8 +397,8 @@ define make_iso
 	@echo "  ISO  $(2)"
 	@rm -rf $(call iso_root_of,$(2))
 	@mkdir -p $(call iso_root_of,$(2))/boot/limine $(call iso_root_of,$(2))/boot/bin $(call iso_root_of,$(2))/boot/res
-	@cp build/kernel.elf $(call iso_root_of,$(2))/boot/kernel.elf
-	@cp $(PROGRAM_ELFS) $(call iso_root_of,$(2))/boot/bin/
+	@cp $(SHIP_KERNEL) $(call iso_root_of,$(2))/boot/kernel.elf
+	@cp $(SHIP_PROGRAMS) $(call iso_root_of,$(2))/boot/bin/
 	$(if $(RESOURCES),@cp $(RESOURCES) $(call iso_root_of,$(2))/boot/res/)
 	$(if $(DEFAULTS),@mkdir -p $(call iso_root_of,$(2))/boot/res/defaults && \
 	    cp $(DEFAULTS) $(call iso_root_of,$(2))/boot/res/defaults/)
@@ -397,7 +413,7 @@ define make_iso
 	    tools/secureboot/pack_iso.sh $(call iso_root_of,$(2)) $(2)
 endef
 
-ISO_INPUTS := build/kernel.elf build/hashes.b2 $(PROGRAM_ELFS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) \
+ISO_INPUTS := $(SHIP_KERNEL) build/hashes.b2 $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) \
               build/firmware.list $(SHIM_FILES) build/signing.list tools/secureboot/pack_iso.sh \
               $(KOVALEN_SIGNING_KEY) $(KOVALEN_SIGNING_CERT)
 
