@@ -919,6 +919,16 @@ a device with the normal entry. The recovery options that weaken security
 not in the menu, because anyone holding the laptop could choose them; they
 come back with the encryption work (S8).
 
+**Writing to USB disks.** Every USB disk is read-only unless Kovalen was
+started with `usbdisk=rw`. Since that can't be typed, the menu has an entry
+*Kovalen (allow writing to USB disks)*: FAT32 volumes on USB disks become
+writable (homes and settings kept across restarts, saved reports), NTFS
+and exFAT stay read-only, and the internal NVMe is never written - there
+is no `nvme=rw` entry. The first writable FAT32 disk becomes the system
+disk (`session/homes.h`): on a second stick, its loose files are moved
+into root's home, so use an empty stick or the Kovalen stick's own FAT32
+partition.
+
 **The console instead.** The boot menu (3 seconds) has a second entry,
 *Kovalen (console only)*: the same system, but it stays at the text
 console with the shell. Kovalen also falls back to the console by itself
