@@ -513,6 +513,8 @@ Desktop:
   <sub>✅ NVMe SMART / health in the System Monitor. ⬜ SATA SMART.</sub>
 - Process monitoring.
   <sub>✅ The Task Manager.</sub>
+- System information like Windows' msinfo32 *(added)*.
+  <sub>🟡 The System Monitor's Summary and Devices cover most of it; the boot options in use and a Software page (drivers, services) come in Foundation 2.</sub>
 - Resource usage reporting.
   <sub>✅ Task Manager and System Monitor; saved text reports.</sub>
 - Service supervision.

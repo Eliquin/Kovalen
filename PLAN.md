@@ -356,7 +356,12 @@ until the kernel is hardened and fast*). After the Foundation:
    stick; and **measuring before optimising**: a sampling profiler (where
    the processors spend their time), boot time, the cost of a system
    call, a context switch and a page fault, each with a number to beat.
-6. **Exit check**: no DHCP, EAPOL or account-file code left in `src/`;
+6. **The System Monitor catches up** (owner's request, compared with
+   Windows' msinfo32): the Summary shows which boot options this boot
+   used (safe mode, writing to USB disks, ...), also in the saved
+   report; a **Software** page lists the loaded drivers and, once item 1
+   exists, the services with their state and restarts.
+7. **Exit check**: no DHCP, EAPOL or account-file code left in `src/`;
    killing any service makes init restart it and the desktop keeps
    working; boot to the desktop is no slower than before; the Foundation
    stress program still passes; `make test` twice; checked on the Legion.
