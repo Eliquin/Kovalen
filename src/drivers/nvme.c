@@ -35,7 +35,7 @@
 #include "drivers/timer.h"
 #include "block/block.h"
 #include "boot/boot_info.h"
-#include "mm/pmm.h"
+#include "mm/dma.h"
 #include "mm/vmm.h"
 #include "mm/memory.h"
 #include "mm/kheap.h"
@@ -158,12 +158,11 @@ static bool wait_ready(struct nvme *n, bool ready)
 
 static bool queue_init(struct nvme *n, struct queue *q, uint16_t id)
 {
-    q->sq_phys = pmm_alloc_page_zeroed();
-    q->cq_phys = pmm_alloc_page_zeroed();
-    if (q->sq_phys == 0 || q->cq_phys == 0)
+    /* (sq_phys and cq_phys are the addresses the CONTROLLER uses: mm/dma.h.) */
+    q->sq = dma_alloc_coherent(n->pci, PAGE_SIZE, 0, &q->sq_phys);
+    q->cq = dma_alloc_coherent(n->pci, PAGE_SIZE, 0, &q->cq_phys);
+    if (q->sq == NULL || q->cq == NULL)
         return false;
-    q->sq = phys_to_virt(q->sq_phys);
-    q->cq = phys_to_virt(q->cq_phys);
     q->tail = q->head = 0;
     q->phase = 1;
     q->id = id;
@@ -405,12 +404,10 @@ static bool setup(const struct pci_device *pci)
         goto fail;
     }
 
-    n->bounce_phys = pmm_alloc_pages(BOUNCE_PAGES);
-    n->prp_list_phys = pmm_alloc_page_zeroed();
-    if (n->bounce_phys == 0 || n->prp_list_phys == 0)
+    n->bounce = dma_alloc_coherent(n->pci, BOUNCE_BYTES, 0, &n->bounce_phys);
+    n->prp_list = dma_alloc_coherent(n->pci, PAGE_SIZE, 0, &n->prp_list_phys);
+    if (n->bounce == NULL || n->prp_list == NULL)
         goto fail;
-    n->bounce = phys_to_virt(n->bounce_phys);
-    n->prp_list = phys_to_virt(n->prp_list_phys);
 
     /* Who are you? (model, largest transfer) */
     if (admin_identify(n, 1, 0) != 0)

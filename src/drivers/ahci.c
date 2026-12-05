@@ -44,7 +44,7 @@
 #include "arch/x86_64/idt.h"
 #include "arch/x86_64/cpu.h"
 #include "mm/vmm.h"
-#include "mm/pmm.h"
+#include "mm/dma.h"
 #include "mm/kheap.h"
 #include "mm/memory.h"
 #include "sync/mutex.h"
@@ -488,10 +488,8 @@ static void identify_string(const uint16_t *words, int first, int count, char *o
 
 static void free_port(struct ahci_port *p)
 {
-    if (p->memory_phys != PHYS_NULL)
-        pmm_free_page(p->memory_phys);
-    if (p->dma_phys != PHYS_NULL)
-        pmm_free_pages(p->dma_phys, DMA_BYTES / PAGE_SIZE);
+    dma_free_coherent(p->memory, PAGE_SIZE);
+    dma_free_coherent(p->dma, DMA_BYTES);
     kfree(p);
 }
 
@@ -513,18 +511,16 @@ static void setup_port(struct ahci_controller *h, int index)
     p->irq_lock = (struct spinlock)SPINLOCK_INIT("ahci irq");
     wait_queue_init(&p->waiters, "ahci");
 
-    /* Our memory: command list etc. (1 page) and the bounce buffer. */
-    p->memory_phys = pmm_alloc_page_zeroed();
-    p->dma_phys = pmm_alloc_pages(DMA_BYTES / PAGE_SIZE);
-    uint64_t limit = h->s64a ? UINT64_MAX : 0x100000000ull;
-    if (p->memory_phys == PHYS_NULL || p->dma_phys == PHYS_NULL ||
-        p->memory_phys + PAGE_SIZE > limit || p->dma_phys + DMA_BYTES > limit) {
+    /* Our memory: command list etc. (1 page) and the bounce buffer. The
+     * *_phys fields are the addresses the CONTROLLER uses (mm/dma.h). */
+    unsigned dma_flags = h->s64a ? 0 : DMA_32BIT;
+    p->memory = dma_alloc_coherent(h->pci, PAGE_SIZE, dma_flags, &p->memory_phys);
+    p->dma = dma_alloc_coherent(h->pci, DMA_BYTES, dma_flags, &p->dma_phys);
+    if (p->memory == NULL || p->dma == NULL) {
         klog_warn("AHCI port %d: no suitable memory for DMA", index);
         free_port(p);
         return;
     }
-    p->memory = phys_to_virt(p->memory_phys);
-    p->dma = phys_to_virt(p->dma_phys);
 
     if (!port_stop(p)) {
         klog_warn("AHCI port %d won't stop; ignoring it", index);

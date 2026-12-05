@@ -50,7 +50,7 @@
 #include "drivers/timer.h"
 #include "input/input.h"
 #include "abi/input.h"
-#include "mm/pmm.h"
+#include "mm/dma.h"
 #include "mm/vmm.h"
 #include "mm/memory.h"
 #include "mm/kheap.h"
@@ -282,25 +282,18 @@ static bool wait_reg(volatile uint8_t *base, uint32_t offset, uint32_t mask, uin
 
 /* ------------------------------------------------------ DMA memory -- */
 
-/* One zeroed page the controller can reach. */
+/* One zeroed page the controller can reach (below 4 GiB if it only does
+ * 32-bit addresses). *phys is the address the CONTROLLER uses (mm/dma.h):
+ * with an IOMMU, nothing else exists for it. */
 static void *dma_page(struct xhci *x, phys_addr_t *phys)
 {
-    phys_addr_t p = pmm_alloc_page_zeroed();
-    if (p == 0)
-        return NULL;
-    if (!x->addr64 && p + PAGE_SIZE > (1ull << 32)) {
-        pmm_free_page(p);           /* above 4 GiB: this controller can't reach it */
-        return NULL;
-    }
-    *phys = p;
-    return phys_to_virt(p);
+    return dma_alloc_coherent(x->pci, PAGE_SIZE, x->addr64 ? 0 : DMA_32BIT, phys);
 }
 
 static void dma_free(void *virt, phys_addr_t phys)
 {
-    (void)virt;
-    if (phys != 0)
-        pmm_free_page(phys);
+    (void)phys;
+    dma_free_coherent(virt, PAGE_SIZE);
 }
 
 /* ----------------------------------------------------------- rings -- */

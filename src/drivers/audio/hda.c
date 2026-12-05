@@ -54,7 +54,7 @@
 #include "drivers/audio/audio_device.h"
 #include "drivers/pci.h"
 #include "drivers/timer.h"
-#include "mm/pmm.h"
+#include "mm/dma.h"
 #include "mm/vmm.h"
 #include "mm/memory.h"
 #include "mm/kheap.h"
@@ -433,11 +433,11 @@ static bool controller_start(struct hda_controller *c)
     wr16(c, REG_STATESTS, c->codec_mask);              /* (write 1 to clear) */
 
     /* The command rings: one page, CORB first, RIRB at 2048. */
-    c->rings_phys = pmm_alloc_page_zeroed();
-    if (c->rings_phys == 0 || (!c->addr64 && c->rings_phys + PAGE_SIZE > (1ull << 32)))
+    /* (rings_phys, bdl_phys, ring_phys: the CONTROLLER's addresses, mm/dma.h.) */
+    c->corb = dma_alloc_coherent(c->pci, PAGE_SIZE, c->addr64 ? 0 : DMA_32BIT, &c->rings_phys);
+    if (c->corb == NULL)
         return false;
-    c->corb = phys_to_virt(c->rings_phys);
-    c->rirb = (volatile uint32_t *)((uint8_t *)phys_to_virt(c->rings_phys) + 2048);
+    c->rirb = (volatile uint32_t *)((volatile uint8_t *)c->corb + 2048);
     ring_size(rd8(c, REG_CORBSIZE), &c->corb_size_code, &c->corb_entries);
     ring_size(rd8(c, REG_RIRBSIZE), &c->rirb_size_code, &c->rirb_entries);
     rings_start(c);
@@ -455,12 +455,9 @@ static void controller_free(struct hda_controller *c)
     }
     for (unsigned i = 0; i < 15; i++)
         kfree(c->codecs[i]);
-    if (c->rings_phys != 0)
-        pmm_free_page(c->rings_phys);
-    if (c->bdl_phys != 0)
-        pmm_free_page(c->bdl_phys);
-    if (c->ring_phys != 0)
-        pmm_free_pages(c->ring_phys, RING_PAGES);
+    dma_free_coherent((void *)c->corb, PAGE_SIZE);
+    dma_free_coherent(c->bdl, PAGE_SIZE);
+    dma_free_coherent(c->ring, RING_BYTES);
     kfree(c);
 }
 
@@ -658,17 +655,14 @@ static bool output_setup(struct hda_controller *c)
     }
     c->sd = c->regs + REG_STREAMS + c->stream_index * SD_SIZE;
 
-    c->bdl_phys = pmm_alloc_page_zeroed();
-    c->ring_phys = pmm_alloc_pages(RING_PAGES);
-    if (c->bdl_phys == 0 || c->ring_phys == 0)
-        return false;
-    if (!c->addr64 && (c->bdl_phys + PAGE_SIZE > (1ull << 32) ||
-                       c->ring_phys + RING_BYTES > (1ull << 32))) {
-        klog_warn("HDA: no memory below 4 GiB for this 32-bit controller");
+    unsigned dma_flags = c->addr64 ? 0 : DMA_32BIT;
+    c->bdl = dma_alloc_coherent(c->pci, PAGE_SIZE, dma_flags, &c->bdl_phys);
+    c->ring = dma_alloc_coherent(c->pci, RING_BYTES, dma_flags, &c->ring_phys);
+    if (c->bdl == NULL || c->ring == NULL) {
+        if (!c->addr64)
+            klog_warn("HDA: no memory below 4 GiB for this 32-bit controller");
         return false;
     }
-    c->bdl = phys_to_virt(c->bdl_phys);
-    c->ring = phys_to_virt(c->ring_phys);
     memset(c->ring, 0, RING_BYTES);
     for (unsigned i = 0; i < BDL_ENTRIES; i++) {
         c->bdl[i].address = c->ring_phys + i * (RING_BYTES / BDL_ENTRIES);

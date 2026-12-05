@@ -45,7 +45,7 @@
 #include "arch/x86_64/cpu.h"
 #include "sched/thread.h"
 #include "sync/spinlock.h"
-#include "mm/pmm.h"
+#include "mm/dma.h"
 #include "mm/vmm.h"
 #include "mm/memory.h"
 #include "mm/kheap.h"
@@ -372,16 +372,15 @@ static const char *e1000_start(struct e1000 *e)
         wr(e, REG_MTA + 4 * i, 0);              /* no multicast */
 
     /* DMA memory: the two rings (one page each) and their buffers. */
-    e->rx_phys = pmm_alloc_page_zeroed();
-    e->tx_phys = pmm_alloc_page_zeroed();
-    e->rx_buffers_phys = pmm_alloc_pages(RX_COUNT * BUFFER_SIZE / PAGE_SIZE);
-    e->tx_buffers_phys = pmm_alloc_pages(TX_COUNT * BUFFER_SIZE / PAGE_SIZE);
-    if (!e->rx_phys || !e->tx_phys || !e->rx_buffers_phys || !e->tx_buffers_phys)
+    /* (The *_phys fields hold the addresses the CARD uses: mm/dma.h.) */
+    e->rx = dma_alloc_coherent(e->pci, PAGE_SIZE, 0, &e->rx_phys);
+    e->tx = dma_alloc_coherent(e->pci, PAGE_SIZE, 0, &e->tx_phys);
+    e->rx_buffers = dma_alloc_coherent(e->pci, RX_COUNT * BUFFER_SIZE, 0,
+                                       &e->rx_buffers_phys);
+    e->tx_buffers = dma_alloc_coherent(e->pci, TX_COUNT * BUFFER_SIZE, 0,
+                                       &e->tx_buffers_phys);
+    if (!e->rx || !e->tx || !e->rx_buffers || !e->tx_buffers)
         return "out of memory for the rings";
-    e->rx = phys_to_virt(e->rx_phys);
-    e->tx = phys_to_virt(e->tx_phys);
-    e->rx_buffers = phys_to_virt(e->rx_buffers_phys);
-    e->tx_buffers = phys_to_virt(e->tx_buffers_phys);
 
     /* Receive: every buffer to the card (HEAD 0, TAIL at the last one -
      * one slot always stays empty, so "full" and "empty" differ). */
@@ -418,14 +417,13 @@ static void e1000_cleanup(struct e1000 *e)
         wr(e, REG_RCTL, 0);
         wr(e, REG_TCTL, 0);
     }
-    if (e->rx_phys)
-        pmm_free_page(e->rx_phys);
-    if (e->tx_phys)
-        pmm_free_page(e->tx_phys);
-    if (e->rx_buffers_phys)
-        pmm_free_pages(e->rx_buffers_phys, RX_COUNT * BUFFER_SIZE / PAGE_SIZE);
-    if (e->tx_buffers_phys)
-        pmm_free_pages(e->tx_buffers_phys, TX_COUNT * BUFFER_SIZE / PAGE_SIZE);
+    dma_free_coherent(e->rx, PAGE_SIZE);
+    dma_free_coherent(e->tx, PAGE_SIZE);
+    dma_free_coherent(e->rx_buffers, RX_COUNT * BUFFER_SIZE);
+    dma_free_coherent(e->tx_buffers, TX_COUNT * BUFFER_SIZE);
+    e->rx = NULL;
+    e->tx = NULL;
+    e->rx_buffers = e->tx_buffers = NULL;
     e->rx_phys = e->tx_phys = e->rx_buffers_phys = e->tx_buffers_phys = 0;
 }
 

@@ -84,6 +84,7 @@
 #include "proc/programs.h"
 #include "proc/syscall_display.h"
 #include "drivers/pci.h"
+#include "drivers/iommu/iommu.h"
 #include "drivers/ahci.h"
 #include "drivers/acpi.h"
 #include "block/block.h"
@@ -582,6 +583,11 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     STEP(70, "Scanning the PCI bus");
     log_pci(pci_init());
 
+    /* The IOMMU (VT-d), before any driver gives a device DMA memory:
+     * from here on each driver's device reaches only what it is given. */
+    STEP(72, "Setting up DMA isolation");
+    iommu_init();
+
     /* USB keyboards and mice: a thread per controller sets it up and
      * serves it, so the boot doesn't wait for the devices. */
     STEP(74, "Starting the USB controllers");
@@ -621,6 +627,11 @@ __attribute__((noreturn)) static void kmain_phase2(void)
         klog_info("No FAT32 volume found on the disks (see `disks`, `format`)");
     homes_init();                       /* /home and the accounts: disk or RAM */
     diskman_init();                     /* the Disks app's describer and worker */
+
+    /* Every driver has had its chance to claim its device: the devices
+     * nobody claimed lose their access to memory. */
+    STEP(98, "Locking down DMA");
+    iommu_lockdown();
 
     klog_ok("Boot complete in %lu ms", timer_uptime_ms());
 

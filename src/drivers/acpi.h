@@ -37,4 +37,10 @@ void acpi_reset(void);
  * 24). False if the firmware names none. Works before acpi_init(). */
 bool acpi_pm_timer(uint16_t *port, bool *wide);
 
+/* Find, map (read-only) and checksum another table by its signature, e.g.
+ * "DMAR". NULL if there is none or it is damaged; else its whole length in
+ * *length. Unmap it with acpi_table_unmap. Needs the VMM. */
+const void *acpi_table_map(const char *signature, uint32_t *length);
+void acpi_table_unmap(const void *table);
+
 #endif
