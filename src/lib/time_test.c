@@ -4,6 +4,11 @@
 #include "lib/time.h"
 #include "lib/string.h"
 #include "drivers/rtc.h"
+#include "drivers/timer.h"
+#include "arch/x86_64/cpu.h"
+#include "arch/x86_64/smp.h"
+#include "sched/thread.h"
+#include "lib/kprintf.h"
 #include "test/ktest.h"
 
 static struct date_time make(int32_t y, uint8_t mo, uint8_t d, uint8_t h, uint8_t mi, uint8_t s)
@@ -116,4 +121,112 @@ KTEST(rtc_gives_a_plausible_date)
     int64_t direct = time_to_unix(&dt);
     /* time_now (boot reading + timer) and a fresh reading agree closely. */
     KCHECK(now - direct <= 2 && direct - now <= 2);
+}
+
+/* --- the clock against the real-time clock (debt K46) ---------------------- */
+
+/*
+ * Threads that keep interrupts off on every CPU for 10 ms at a time, with
+ * 1 ms breaks: in those 11 ms at most one or two tick interrupts get
+ * through. A clock that counted ticks lost about 90% of the time this
+ * way (the bug K46 describes, seen under emulation when a host stops a
+ * virtual CPU); one read from a counter loses nothing.
+ */
+static volatile bool hogs_stop;
+
+/* The first counter the clock could use, read directly. */
+static enum timer_clock spin_counter(void)
+{
+    for (int c = 0; c < TIMER_CLOCK_TICKS; c++)
+        if (timer_clock_available((enum timer_clock)c))
+            return (enum timer_clock)c;
+    return TIMER_CLOCK_COUNT;
+}
+
+static int hold_interrupts_off(void *argument)
+{
+    enum timer_clock counter = *(const enum timer_clock *)argument;
+    while (!__atomic_load_n(&hogs_stop, __ATOMIC_ACQUIRE)) {
+        uint64_t flags = irq_save();
+        uint64_t start = timer_clock_read_ns(counter);
+        while (timer_clock_read_ns(counter) - start < 10000000ull) {
+            smp_service_requests();         /* other CPUs' TLB requests */
+            cpu_relax();
+        }
+        irq_restore(flags);
+        thread_sleep_ms(1);
+    }
+    return 0;
+}
+
+/* The moment the real-time clock's second changes, as Unix time; polled
+ * every 2 ms, so found within a few ms. False if the chip can't be read
+ * or the second doesn't change within 3 s of uptime. */
+static bool next_rtc_second(int64_t *second)
+{
+    struct date_time dt;
+    if (rtc_read(&dt) != 0)
+        return false;
+    int64_t first = time_to_unix(&dt);
+    uint64_t give_up = timer_uptime_ms() + 3000;
+    while (timer_uptime_ms() < give_up) {
+        thread_sleep_ms(2);
+        if (rtc_read(&dt) != 0)
+            return false;
+        if (time_to_unix(&dt) != first) {
+            *second = time_to_unix(&dt);
+            return true;
+        }
+    }
+    return false;
+}
+
+KTEST(clock_keeps_pace_with_the_rtc_while_interrupts_are_held_off)
+{
+    enum timer_clock counter = spin_counter();
+    if (counter == TIMER_CLOCK_COUNT)
+        return;                     /* nothing to time the hogs with */
+    struct sched_stats stats;
+    sched_get_stats(&stats);
+    enum { MAX = 16 };
+    uint32_t count = stats.cpus == 0 ? 1 : (stats.cpus < MAX ? stats.cpus : MAX);
+    hogs_stop = false;
+    struct thread *hogs[MAX];
+    for (uint32_t i = 0; i < count; i++)
+        hogs[i] = thread_create("irq-off hog", hold_interrupts_off, &counter);
+
+    /* From one change of the RTC's second to the change 4 seconds later:
+     * exactly 4 s of real time, give or take the polling. */
+    int64_t rtc_start = 0, rtc_end = 0, wall_start = 0, wall_end = 0;
+    uint64_t uptime_start = 0, uptime_end = 0;
+    bool started = next_rtc_second(&rtc_start);
+    if (started) {
+        uptime_start = timer_uptime_ms();
+        started = time_now(&wall_start);
+    }
+    bool ended = started;
+    while (ended && rtc_end < rtc_start + 4) {
+        ended = next_rtc_second(&rtc_end);
+        uptime_end = timer_uptime_ms();
+    }
+    if (ended)
+        ended = time_now(&wall_end);
+
+    __atomic_store_n(&hogs_stop, true, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < count; i++)
+        if (hogs[i] != NULL)
+            thread_join(hogs[i]);
+    for (uint32_t i = 0; i < count; i++)
+        KCHECK(hogs[i] != NULL);
+    KCHECK(started && ended);
+
+    uint64_t real_ms = (uint64_t)(rtc_end - rtc_start) * 1000;
+    uint64_t counted = uptime_end - uptime_start;
+    kprintf("(%u CPU(s) held off; RTC %lu ms, clock %lu ms) ", count, real_ms, counted);
+    /* The uptime: within 250 ms (polling, and a hog may delay the poller
+     * by a slice). A tick-counting clock shows about 400 ms here. */
+    KCHECK(counted + 250 >= real_ms && counted <= real_ms + 250);
+    /* The wall clock (time_now) too, within its one-second resolution. */
+    KCHECK(wall_end - wall_start >= rtc_end - rtc_start - 1 &&
+           wall_end - wall_start <= rtc_end - rtc_start + 1);
 }

@@ -54,6 +54,7 @@
 #include "arch/x86_64/idt.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/tlb.h"
+#include "arch/x86_64/tsc.h"
 #include "arch/x86_64/user_mode.h"
 #include "sched/thread.h"
 #include "sched/preempt.h"
@@ -115,6 +116,11 @@ void ap_main(struct cpu *c)
 
     while (!__atomic_load_n(&c->go, __ATOMIC_ACQUIRE))
         cpu_relax();
+
+    /* First of all, while the boot CPU waits for exactly this: compare
+     * our time-stamp counter with its (tsc.c). Nothing on this CPU may
+     * read the clock before. */
+    tsc_sync_ap(c);
 
     /* FPU, SMEP/SMAP/UMIP, the syscall MSRs - only now: the CPUs are
      * parked early in the boot, long before the boot CPU's
@@ -243,6 +249,13 @@ uint32_t smp_start_others(const char **problem)
             continue;
         }
         __atomic_store_n(&c->go, true, __ATOMIC_RELEASE);
+        /* The new CPU starts with the TSC hand-shake (ap_main); our side
+         * runs with interrupts off, so neither of us is held up half-way.
+         * It ends within TSC_SYNC_MASTER_MS even if the CPU never answers. */
+        uint64_t sync_flags = irq_save();
+        enum tsc_sync_state sync = tsc_sync_master(c);
+        irq_restore(sync_flags);
+        timer_cpu_clock_checked(c->index, sync, c->tsc_offset, c->tsc_sync_error);
         uint64_t deadline = timer_uptime_ms() + ONLINE_TIMEOUT_MS;
         while (!__atomic_load_n(&c->online, __ATOMIC_ACQUIRE) && timer_uptime_ms() < deadline)
             thread_sleep_ms(1);
@@ -294,6 +307,13 @@ void smp_timer_interrupt(void)
         timer_lapic_tick();
         if (!smp_active())
             return;
+    } else if (smp_active()) {
+        /* Every CPU's tick may wake the threads whose deadline has come,
+         * not only the boot CPU's: under emulation a host may stop one
+         * virtual CPU for milliseconds, and its sleepers would wait for it.
+         * The clock is read, not counted, so it is the same time whichever
+         * CPU asks (timer.c), and an early peek keeps this cheap. */
+        sched_tick(timer_ticks());
     }
     sched_local_tick();
 }

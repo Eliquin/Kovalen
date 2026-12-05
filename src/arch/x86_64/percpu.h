@@ -101,6 +101,15 @@ struct cpu {
      * CPU loses ticks while its host thread is descheduled. */
     volatile uint64_t  ticks_charged;
 
+    /* Its time-stamp counter, compared with the boot CPU's at start-up
+     * (tsc.c): the difference to add to its own counter, the error of
+     * that measurement, and the hand-shake's two shared words. */
+    int64_t            tsc_offset;
+    uint64_t           tsc_sync_error;  /* in counts: half a round trip    */
+    volatile uint32_t  tsc_sync_state;  /* enum tsc_sync_state             */
+    volatile uint64_t  tsc_sync_seq;
+    volatile uint64_t  tsc_sync_value;
+
     /* CR4 as this CPU left user_mode_init(_cpu): which protections (SMEP,
      * SMAP, UMIP) it really has on. For the tests and crash reports. */
     uint64_t           cr4;
