@@ -18,6 +18,7 @@
 #include "abi/input.h"
 #include "lib/string.h"
 #include "drivers/timer.h"
+#include "sync/mutex.h"
 
 /* Usage pages. */
 #define PAGE_GENERIC_DESKTOP 0x01
@@ -173,10 +174,11 @@ static int32_t sign_extend(uint32_t value, uint32_t bits)
     return (int32_t)((value ^ sign) - sign);
 }
 
-bool hid_parse(const uint8_t *d, size_t length, struct hid_layout *out)
+/* hid_parse's work, with parser_lock held. */
+static bool parse_locked(const uint8_t *d, size_t length, struct hid_layout *out)
 {
-    /* ~800 bytes: kept off the stack. Only the USB thread and the tests
-     * parse descriptors, never at the same time. */
+    /* ~800 bytes: kept off the (small) kernel stack, so there is one copy;
+     * hid_parse's lock makes it one parse at a time. */
     static struct parser p;
     memset(&p, 0, sizeof p);
     memset(out, 0, sizeof *out);
@@ -252,6 +254,19 @@ bool hid_parse(const uint8_t *d, size_t length, struct hid_layout *out)
     if (out->mouse && (out->x.size == 0 || out->y.size == 0))
         out->mouse = false;
     return out->keyboard || out->mouse;
+}
+
+/* Each xHCI controller has its own thread, and a second controller (a
+ * USB-C dock, Thunderbolt) can attach a keyboard at the same moment as
+ * the first: the shared parser state needs a lock. */
+static struct mutex parser_lock = MUTEX_INIT(parser_lock, "hid-parser");
+
+bool hid_parse(const uint8_t *d, size_t length, struct hid_layout *out)
+{
+    mutex_lock(&parser_lock);
+    bool ok = parse_locked(d, length, out);
+    mutex_unlock(&parser_lock);
+    return ok;
 }
 
 void hid_boot_keyboard(struct hid_layout *out)

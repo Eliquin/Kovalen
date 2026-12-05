@@ -38,6 +38,8 @@ int  storage_unmount(const char *path);
 int  storage_eject(const char *path, bool removable_only);
 /* Mount `device` by name at the first free /diskN (clears "ejected"). */
 int  storage_mount_named(const char *device, bool removable_only, char *path_out);
+/* The same at `path` (NULL: the usual place), for the shell's mount. */
+int  storage_mount_named_at(const char *device, const char *path, char *path_out);
 /* Every device with a file system we can read, mounted or not. Fills up to
  * `max` (out may be NULL with max 0); returns how many there are. */
 struct volume_device;

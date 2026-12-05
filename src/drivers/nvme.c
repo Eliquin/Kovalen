@@ -319,6 +319,12 @@ static int nvme_read(struct block_device *dev, uint64_t lba, size_t count, void 
 
 static int nvme_write(struct block_device *dev, uint64_t lba, size_t count, const void *buffer)
 {
+    /* Without "nvme=rw" the SSD (with Windows on it) is never written.
+     * The block layer refuses already; refusing here too means no bug
+     * above the driver - a cache flush, a file system writing directly -
+     * can get a write to the hardware. */
+    if (dev->read_only)
+        return -EROFS;
     return nvme_transfer(dev, lba, count, NULL, buffer);
 }
 
@@ -330,7 +336,16 @@ static int nvme_flush(struct block_device *dev)
     c.opcode = IO_FLUSH;
     c.nsid = 1;
     mutex_lock(&n->lock);
+    /* A disk that stopped answering gets no more commands (io_blocks). */
+    if (n->dead) {
+        mutex_unlock(&n->lock);
+        return -EIO;
+    }
     int status = submit(n, &n->io, &c, NULL);
+    if (status < 0) {
+        n->dead = true;                 /* as in io_blocks: it may finish later */
+        klog_warn("%s: the SSD stopped answering; it is no longer used", n->device.name);
+    }
     mutex_unlock(&n->lock);
     return status == 0 ? 0 : -EIO;
 }

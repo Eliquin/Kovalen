@@ -716,8 +716,13 @@ void cmd_disks(const char *args)
 {
     (void)args;
     struct block_device *list[MAX_DEVICES];
+    /* The storage lock keeps the devices listed alive while we print
+     * them: a USB stick pulled out meanwhile is freed by storage_forget,
+     * which takes the same lock. */
+    storage_lock();
     size_t count = block_list(list, MAX_DEVICES);
     if (count == 0) {
+        storage_unlock();
         kprintf("No disks found. (In VMware: VM Settings > Add > Hard Disk > SATA.)\n");
         return;
     }
@@ -732,6 +737,7 @@ void cmd_disks(const char *args)
                 d->name, size, d->parent ? d->partition_type : d->model, where,
                 d->read_only ? " (read-only)" : "");
     }
+    storage_unlock();
     struct block_cache_stats s;
     block_cache_stats(&s);
     kprintf("  Cache: %lu of %lu blocks used, %lu dirty, %lu%% hits, "
@@ -758,20 +764,26 @@ void cmd_lspci(const char *args)
 
 /* --------------------------------------------------- mount, umount -- */
 
-static void mount_one(struct block_device *dev, const char *path)
+/* Mount a device given by NAME: storage.c finds it under its lock, so a
+ * stick pulled out at that moment is "no device", never a freed one. */
+static void mount_one(const char *name, const char *path)
 {
     char where[FILE_PATH_MAX];
-    int err = storage_mount(dev, path, where);
+    int err = storage_mount_named_at(name, path, where);
+    if (err == -ENODEV) {
+        kprintf("mount: no device '%s' ('disks' lists them)\n", name);
+        return;
+    }
     if (err == -EINVAL) {
         kprintf("mount: %s doesn't hold a FAT32 volume (use 'format %s' to make one)\n",
-                dev->name, dev->name);
+                name, name);
         return;
     }
     if (err < 0) {
-        complain("mount", dev->name, err);
+        complain("mount", name, err);
         return;
     }
-    kprintf("%s mounted at %s\n", dev->name, where);
+    kprintf("%s mounted at %s\n", name, where);
 }
 
 void cmd_mount(const char *args)
@@ -789,11 +801,6 @@ void cmd_mount(const char *args)
         kprintf("Usage: mount <device> [directory]   ('disks' lists the devices)\n");
         return;
     }
-    struct block_device *dev = block_find(words[0]);
-    if (dev == NULL) {
-        kprintf("mount: no device '%s' ('disks' lists them)\n", words[0]);
-        return;
-    }
     if (count == 2) {
         char path[FILE_PATH_MAX];
         int err = shell_path(words[1], path);
@@ -801,9 +808,9 @@ void cmd_mount(const char *args)
             complain("mount", words[1], err);
             return;
         }
-        mount_one(dev, path);
+        mount_one(words[0], path);
     } else {
-        mount_one(dev, NULL);
+        mount_one(words[0], NULL);
     }
 }
 
@@ -834,8 +841,14 @@ void cmd_umount(const char *args)
         return;
     }
     char path[FILE_PATH_MAX];
+    /* A device name: where is it mounted? (Under the storage lock: the
+     * device pointer is only good while it is held.) */
+    storage_lock();
     struct block_device *dev = block_find(words[0]);
-    int err = dev ? storage_mount_point(dev, path) : shell_path(words[0], path);
+    int err = dev ? storage_mount_point(dev, path) : 0;
+    storage_unlock();
+    if (dev == NULL)
+        err = shell_path(words[0], path);
     if (err == 0)
         err = unmount_path(path);
     if (err == -EBUSY)
@@ -848,7 +861,8 @@ void cmd_umount(const char *args)
 
 /* -------------------------------------------------------------- format -- */
 
-/* Is the device, its disk, or one of its partitions mounted? */
+/* Is the device, its disk, or one of its partitions mounted? Called with
+ * the storage lock held (the listed pointers are good only while it is). */
 static bool anything_mounted(struct block_device *dev)
 {
     struct block_device *list[MAX_DEVICES];
@@ -880,56 +894,66 @@ void cmd_format(const char *args)
                     "  (readable by Windows); a partition (sata1p1) is formatted as is.\n");
         return;
     }
-    struct block_device *dev = block_find(words[0]);
+    /* The checks, and what the question shows, with the storage lock
+     * held; the device is then known by name only while we wait for the
+     * answer - a USB stick can be pulled out (and its device freed) while
+     * the question is on the screen. */
+    char name[BLOCK_NAME_MAX];
+    strlcpy(name, words[0], sizeof name);
+    storage_lock();
+    struct block_device *dev = block_find(name);
+    bool ok = dev != NULL && !dev->read_only && !block_claimed(dev) && !anything_mounted(dev);
     if (dev == NULL) {
-        kprintf("format: no device '%s' ('disks' lists them)\n", words[0]);
-        return;
-    }
-    if (dev->read_only) {
+        kprintf("format: no device '%s' ('disks' lists them)\n", name);
+    } else if (dev->read_only) {
         kprintf("format: %s is read-only (%s)\n", dev->name,
                 dev->read_only_reason[0] ? dev->read_only_reason : "the device");
-        return;
-    }
-    if (block_claimed(dev)) {
+    } else if (block_claimed(dev)) {
         kprintf("format: %s is being changed (the Disks app); try again later\n", dev->name);
-        return;
+    } else if (ok) {
+        char size[16];
+        human_size(dev->sectors * SECTOR_SIZE, size, sizeof size);
+        kprintf("This ERASES EVERYTHING on %s (%s, %s).\n", dev->name, size,
+                dev->parent ? dev->partition_type : dev->model);
+        kprintf("Type the device name (%s) to continue, anything else to cancel: ", dev->name);
     }
-    if (anything_mounted(dev))
+    storage_unlock();
+    if (!ok)
         return;
-    char size[16];
-    human_size(dev->sectors * SECTOR_SIZE, size, sizeof size);
-    kprintf("This ERASES EVERYTHING on %s (%s, %s).\n", dev->name, size,
-            dev->parent ? dev->partition_type : dev->model);
-    kprintf("Type the device name (%s) to continue, anything else to cancel: ", dev->name);
     char answer[SHELL_LINE_MAX];
     shell_read_line(answer, sizeof answer);
-    if (strcmp(answer, dev->name) != 0) {
+    if (strcmp(answer, name) != 0) {
         kprintf("Cancelled; nothing was changed.\n");
         return;
     }
 
-    /* Claim the disk (checked again under the storage lock: nothing may
-     * have been mounted meanwhile): no mount, no Disks job, no unplugging
-     * while the shell changes it. */
-    struct block_device *disk = dev->parent != NULL ? dev->parent : dev;
+    /* Find it again and claim its disk, all under the storage lock: it
+     * may be gone, read-only, mounted or claimed by now. Once claimed,
+     * nothing can mount it, start a Disks job on it or unregister it
+     * (unplugging waits) while the shell changes it. */
     storage_lock();
-    bool busy = anything_mounted(dev);
-    int claim = busy ? -EBUSY : block_claim(disk);
+    dev = block_find(name);
+    struct block_device *disk = dev == NULL ? NULL : dev->parent != NULL ? dev->parent : dev;
+    int claim = -ENODEV;
+    if (dev == NULL)
+        kprintf("format: %s is gone; nothing was changed\n", name);
+    else if (dev->read_only)
+        kprintf("format: %s is read-only now; nothing was changed\n", name);
+    else if (anything_mounted(dev))
+        claim = -EBUSY;
+    else if ((claim = block_claim(disk)) < 0)
+        kprintf("format: %s is being changed (the Disks app); try again later\n", name);
     storage_unlock();
-    if (claim < 0) {
-        if (!busy)
-            kprintf("format: %s is being changed (the Disks app); try again later\n",
-                    dev->name);
+    if (claim < 0)
         return;
-    }
     struct block_device *target = format_claimed(dev, count == 2 ? words[1] : "LEARNOS");
     char formatted[BLOCK_NAME_MAX];
     if (target != NULL)
         strlcpy(formatted, target->name, sizeof formatted);
     block_unclaim(disk);
-    /* Found again by name: once unclaimed, a USB stick may be gone. */
-    if (target != NULL && (target = block_find(formatted)) != NULL)
-        mount_one(target, NULL);
+    /* Mounted by name: once unclaimed, a USB stick may be gone. */
+    if (target != NULL)
+        mount_one(formatted, NULL);
 }
 
 /* cmd_format's work, with the disk claimed. The formatted device, or NULL

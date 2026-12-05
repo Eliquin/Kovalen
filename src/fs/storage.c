@@ -296,14 +296,37 @@ int storage_eject(const char *path, bool removable_only)
     return err;
 }
 
+/* Look the device up with the storage lock held, and keep holding it
+ * while mounting: block_find returns a bare pointer, and a USB stick
+ * pulled out in between is unregistered and freed by storage_forget,
+ * which needs this same lock. */
+static int mount_by_name(const char *device, bool removable_only, const char *path,
+                         char *path_out)
+{
+    mutex_lock(&storage_mutex);
+    struct block_device *dev = block_find(device);
+    int err;
+    if (dev == NULL) {
+        err = -ENODEV;
+    } else if (removable_only && !storage_removable(dev)) {
+        err = -EPERM;
+    } else {
+        err = mount_locked(dev, path, path_out);
+        if (err == 0)
+            dev->ejected = false;
+    }
+    mutex_unlock(&storage_mutex);
+    return err;
+}
+
 int storage_mount_named(const char *device, bool removable_only, char *path_out)
 {
-    struct block_device *dev = block_find(device);
-    if (dev == NULL)
-        return -ENODEV;
-    if (removable_only && !storage_removable(dev))
-        return -EPERM;
-    return storage_mount(dev, NULL, path_out);
+    return mount_by_name(device, removable_only, NULL, path_out);
+}
+
+int storage_mount_named_at(const char *device, const char *path, char *path_out)
+{
+    return mount_by_name(device, false, path, path_out);
 }
 
 size_t storage_list(struct volume_device *out, size_t max)

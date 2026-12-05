@@ -126,7 +126,8 @@ bool ptable_editable(const struct ptable *t);
 
 /* Is [start, start + sectors) inside the usable area and clear of every
  * entry except `ignore` (0: none)? Logical partitions and the extended
- * container count as occupied. */
+ * container count as occupied; entries marked bad do not (as in
+ * ptable_gaps). */
 bool ptable_region_free(const struct ptable *t, uint64_t start, uint64_t sectors,
                         uint32_t ignore);
 

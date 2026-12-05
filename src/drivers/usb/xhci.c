@@ -621,6 +621,25 @@ static uint32_t ep_interval(uint8_t speed, uint8_t interval)
 
 /* Read the configuration descriptor: note the HID interfaces and their
  * interrupt IN endpoints. Returns the configuration value. */
+/*
+ * May an endpoint use device context index `dci`? Endpoint number 0 is the
+ * control endpoint: its "IN" and "OUT" halves map to index 1 (endpoint 0
+ * itself) and 0 (the slot context, not an endpoint at all). A device that
+ * names endpoint 0 (or 0x80) as its interrupt or bulk endpoint would make
+ * us configure the slot or endpoint 0 as something else. Two interfaces
+ * naming the same endpoint would make us set one context up twice. Both
+ * are lies a real device never tells: the endpoint is ignored.
+ */
+static bool dci_usable(const struct usb_device *d, uint8_t dci)
+{
+    if (dci < 2 || dci > 31)
+        return false;
+    for (size_t i = 0; i < d->hid_count; i++)
+        if (d->hid[i].dci == dci)
+            return false;
+    return d->bulk_in.dci != dci && d->bulk_out.dci != dci;
+}
+
 static uint8_t parse_configuration(struct usb_device *d, const uint8_t *c, size_t length)
 {
     uint8_t value = length >= 6 ? c[5] : 1;
@@ -658,10 +677,11 @@ static uint8_t parse_configuration(struct usb_device *d, const uint8_t *c, size_
         } else if (type == 5 && len >= 7 && in_msc && (c[i + 3] & 3) == 2) {   /* bulk */
             uint8_t address = c[i + 2];
             struct bulk_endpoint *e = (address & 0x80) ? &d->bulk_in : &d->bulk_out;
-            if (e->address == 0) {
+            uint8_t dci = (uint8_t)((address & 0xF) * 2 + ((address & 0x80) ? 1 : 0));
+            if (e->address == 0 && dci_usable(d, dci)) {
                 e->address = address;
                 e->max_packet = (uint16_t)((c[i + 4] | c[i + 5] << 8) & 0x7FF);
-                e->dci = (uint8_t)((address & 0xF) * 2 + ((address & 0x80) ? 1 : 0));
+                e->dci = dci;
                 last_bulk = e;
             }
             if (d->bulk_in.address != 0 && d->bulk_out.address != 0)
@@ -671,11 +691,13 @@ static uint8_t parse_configuration(struct usb_device *d, const uint8_t *c, size_
             last_bulk = NULL;
         } else if (type == 5 && len >= 7 && current != NULL && current->address == 0) {
             uint8_t address = c[i + 2], attributes = c[i + 3];
-            if ((address & 0x80) && (attributes & 3) == 3) {        /* interrupt IN */
+            uint8_t dci = (uint8_t)((address & 0xF) * 2 + 1);
+            if ((address & 0x80) && (attributes & 3) == 3 &&       /* interrupt IN */
+                dci_usable(d, dci)) {
                 current->address = address;
                 current->max_packet = (uint16_t)((c[i + 4] | c[i + 5] << 8) & 0x7FF);
                 current->interval = c[i + 6];
-                current->dci = (uint8_t)((address & 0xF) * 2 + 1);
+                current->dci = dci;
                 d->hid_count++;
                 current = NULL;
             }

@@ -231,11 +231,18 @@ static int decode_runs(struct volume *v, struct attr *a, const uint8_t *p, const
             if (p[offset_size - 1] & 0x80)                  /* sign-extend */
                 delta |= (int64_t)(~0ull << (8 * offset_size));
             p += offset_size;
-            lcn += delta;
-            if (lcn < 0 || (uint64_t)lcn + length > v->total_clusters)
+            /* Checked arithmetic: the numbers come from the disk, and a
+             * run "length" near 2^64 would wrap a plain sum past the check
+             * (signed overflow of lcn is even undefined behaviour). */
+            if (__builtin_add_overflow(lcn, delta, &lcn) || lcn < 0 ||
+                length > v->total_clusters || (uint64_t)lcn > v->total_clusters - length)
                 return -EIO;
             target = (uint64_t)lcn;
         }
+        /* A hole may be long, but the attribute's clusters still number
+         * fewer than 2^64: a wrapping vcn would make runs overlap. */
+        if (length > UINT64_MAX - vcn)
+            return -EIO;
         int err = add_run(a, vcn, target, length);
         if (err < 0)
             return err;
@@ -474,8 +481,13 @@ static const uint8_t *find_attr(const struct volume *v, const uint8_t *record, u
                                 const uint16_t *name, size_t name_length, int id)
 {
     uint32_t used = get32(record + 0x18);
+    /* read_record checks `used`, but ntfs_mount reads record 0 itself: never
+     * trust it past the buffer, or "p + length <= used" would let an
+     * attribute reach beyond the record (and take_attr read past it). */
+    if (used > v->record_size)
+        used = v->record_size;
     size_t p = get16(record + 0x14);
-    while (p + 16 <= used && p + 16 <= v->record_size) {
+    while (p + 16 <= used) {
         const uint8_t *a = record + p;
         uint32_t t = get32(a), length = get32(a + 4);
         if (t == AT_END || length < 16 || p + length > used)
@@ -942,6 +954,11 @@ static int dir_lookup(struct volume *v, struct node *dir, const char *name, size
         uint16_t entry_length = get16(down + 8);
         if (entry_length < 0x18)
             return -EIO;
+        /* A subnode needs index blocks to point into. Without them
+         * (no $INDEX_ALLOCATION) the block size was never checked and may
+         * be 0: refuse the damaged tree instead of dividing by it. */
+        if (!dir->has_alloc || dir->block_size == 0)
+            return -EIO;
         uint64_t vcn = get64(down + entry_length - 8);
         block = vcn * unit / dir->block_size + 1;
     }
@@ -1134,7 +1151,9 @@ static void volume_free(struct volume *v)
 
 static void ntfs_unmount(struct filesystem *fs)
 {
-    volume_free(volume_of(fs));
+    struct volume *v = volume_of(fs);
+    block_put_user(v->dev);
+    volume_free(v);
     fs->data = NULL;
 }
 
@@ -1193,8 +1212,10 @@ int ntfs_mount(struct block_device *dev, struct filesystem **out)
     v->record_size = record_bytes((int8_t)boot[0x40], v->cluster_size);
     v->index_block_size = record_bytes((int8_t)boot[0x44], v->cluster_size);
     v->free_clusters = -1;
+    /* The volume must fit on the device. Written as a division: the
+     * cluster count is from the disk and a product could wrap. */
     if (v->record_size < 1024 || v->record_size > 4096 || v->mft_lcn >= v->total_clusters ||
-        (v->total_clusters + 1) * sectors_per_cluster > dev->sectors + sectors_per_cluster) {
+        v->total_clusters > dev->sectors / sectors_per_cluster) {
         volume_free(v);
         return -EINVAL;
     }
@@ -1208,9 +1229,12 @@ int ntfs_mount(struct block_device *dev, struct filesystem **out)
 
     /* Record 0 ($MFT), straight from where the boot sector says: its own
      * $DATA tells where every other record is. */
-    err = read_bytes(v, v->mft_lcn * v->cluster_size, v->record_size < v->cluster_size ?
-                     v->record_size : v->record_size, record);
+    err = read_bytes(v, v->mft_lcn * v->cluster_size, v->record_size, record);
     if (err == 0 && !apply_fixups(record, v->record_size, "FILE"))
+        err = -EIO;
+    /* The same header checks read_record makes for every other record. */
+    if (err == 0 && (get16(record + 0x14) < 0x30 || get16(record + 0x14) >= v->record_size ||
+                     get32(record + 0x18) > v->record_size))
         err = -EIO;
     const uint8_t *data = err == 0 ? find_attr(v, record, AT_DATA, NULL, 0, -1) : NULL;
     if (err == 0 && data == NULL)
@@ -1278,6 +1302,10 @@ int ntfs_mount(struct block_device *dev, struct filesystem **out)
     vfs_filesystem_init(fs, &ntfs_ops, "ntfs", v);
     fs->device = dev;
     fs->read_only = true;
+    /* Mounted means "in use", as for FAT: while it is, the device can't
+     * be unregistered, repartitioned or formatted - a rescan of the disk
+     * would otherwise free the partition device under this volume. */
+    block_get_user(dev);
     *out = fs;
     return 0;
 }

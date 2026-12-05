@@ -161,6 +161,11 @@ static int msc_read(struct block_device *dev, uint64_t lba, size_t count, void *
 
 static int msc_write(struct block_device *dev, uint64_t lba, size_t count, const void *buffer)
 {
+    /* The block layer refuses writes to a read-only device already; the
+     * driver refuses too, so the "usbdisk=rw" protection does not rest on
+     * a single check far away from the hardware. */
+    if (dev->read_only)
+        return -EROFS;
     return transfer(dev, lba, count, (void *)buffer, true);
 }
 
@@ -296,8 +301,12 @@ static bool probe(struct msc_disk *d, const char *what)
         klog_warn("USB disk %s: can't read its size", what);
         return false;
     }
+    /* The size is whatever the device says. Over 2^48 sectors (128 PiB)
+     * is a lie, and refusing it keeps every byte and sector count below
+     * from overflowing (sectors here, lba * 512 in transfer). */
     if (d->block_size < SECTOR_SIZE || d->block_size > 4096 ||
-        (d->block_size & (d->block_size - 1)) || d->blocks == 0) {
+        (d->block_size & (d->block_size - 1)) || d->blocks == 0 ||
+        d->blocks > (1ull << 48) / (d->block_size / SECTOR_SIZE)) {
         klog_warn("USB disk %s: %lu blocks of %u bytes: not supported", what, d->blocks,
                   d->block_size);
         return false;

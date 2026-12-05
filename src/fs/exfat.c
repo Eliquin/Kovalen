@@ -52,6 +52,7 @@
 
 #define CLUSTER_END     0xFFFFFFF8u     /* and above: end of chain / bad */
 #define NAME_UNITS_MAX  255
+#define DIR_SIZE_MAX    (256ull << 20) /* the largest directory the spec allows */
 
 struct volume {
     struct block_device *dev;
@@ -135,6 +136,11 @@ static int node_cluster(struct volume *v, struct node *n, uint64_t index, uint32
         *out = (uint32_t)c;
         return 0;
     }
+    /* No chain is longer than the volume has clusters. Without this a
+     * chain that loops back on itself, under a file claiming a size of
+     * exabytes, would be walked ~2^55 times for one read: a hang. */
+    if (index >= v->cluster_count)
+        return -EIO;
     uint64_t i = 0;
     uint32_t c = n->first;
     if (n->cached_cluster != 0 && n->cached_index <= index) {
@@ -317,6 +323,11 @@ static int next_file(struct volume *v, struct node *dir, uint64_t *cookie, struc
             n->valid = n->size;
         if (n->first == 0)
             n->size = n->valid = 0;
+        /* The exFAT specification limits a directory to 256 MiB. A larger
+         * claim is damage (or an attack); scanning it would take a very
+         * long time, so we look at the first 256 MiB only. */
+        if (n->dir && n->size > DIR_SIZE_MAX)
+            n->size = n->valid = DIR_SIZE_MAX;
         n->info = (struct file_info){
             .type = n->dir ? FILE_TYPE_DIR : FILE_TYPE_FILE,
             .attributes = FILE_ATTR_READ_ONLY |
@@ -543,7 +554,9 @@ static void volume_free(struct volume *v)
 
 static void exfat_unmount(struct filesystem *fs)
 {
-    volume_free(volume_of(fs));
+    struct volume *v = volume_of(fs);
+    block_put_user(v->dev);
+    volume_free(v);
     fs->data = NULL;
 }
 
@@ -713,6 +726,10 @@ int exfat_mount(struct block_device *dev, struct filesystem **out)
     vfs_filesystem_init(fs, &exfat_ops, "exfat", v);
     fs->device = dev;
     fs->read_only = true;
+    /* Mounted means "in use", as for FAT: while it is, the device can't
+     * be unregistered, repartitioned or formatted - a rescan of the disk
+     * would otherwise free the partition device under this volume. */
+    block_get_user(dev);
     *out = fs;
     return 0;
 }

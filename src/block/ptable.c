@@ -222,6 +222,14 @@ bool ptable_region_free(const struct ptable *t, uint64_t start, uint64_t sectors
         const struct pt_entry *e = &t->e[i];
         if (e->number == ignore && !e->logical)
             continue;
+        /* An entry check_entries found bad is ignored here as everywhere
+         * else (ptable_gaps skips it too, so the two agree). Its numbers
+         * may even wrap around (a GPT entry ending at 2^64), which would
+         * make the overlap test below meaningless. A table with a bad
+         * entry is not editable (ptable_editable), so this never lets a
+         * new partition be written over one. */
+        if (e->bad)
+            continue;
         if (start < e->start + e->sectors && e->start < start + sectors)
             return false;
     }
