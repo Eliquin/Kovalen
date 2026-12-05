@@ -27,6 +27,8 @@
  *
  * When the harness crashes, ASan's death callback writes the input to the
  * crash file first, so it can be replayed: netfuzz-TARGET crash-TARGET.bin.
+ * An input that runs for more than 10 seconds counts as a crash too (a
+ * hang: the kernel would spin forever on it).
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -272,12 +274,29 @@ static void on_signal(int sig)
     raise(sig);
 }
 
+/* No input may take this long: the kernel code would be stuck in a loop
+ * (on the real machine, a CPU spinning for good). */
+#define INPUT_SECONDS 10
+
+static void on_alarm(int sig)
+{
+    (void)sig;
+    static const char text[] = "fuzz: an input ran for more than 10 s: a hang\n";
+    if (write(2, text, sizeof text - 1) < 0) {
+        /* nothing more to be done about it */
+    }
+    write_crash();
+    abort();
+}
+
 static void run(const uint8_t *data, size_t size)
 {
     current = data;
     current_size = size;
     previous_pc = 0;                    /* edges are the same each run */
+    alarm(INPUT_SECONDS);
     LLVMFuzzerTestOneInput(data, size);
+    alarm(0);
 }
 
 /* ----------------------------------------------------------------- main -- */
@@ -315,6 +334,7 @@ int main(int argc, char **argv)
     signal(SIGSEGV, on_signal);
     signal(SIGABRT, on_signal);
     signal(SIGFPE, on_signal);
+    signal(SIGALRM, on_alarm);
 
     /* One file and no limits: reproduce it, once. */
     struct stat st;

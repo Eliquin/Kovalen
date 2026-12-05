@@ -234,6 +234,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             uint32_t value = fuzz_u32(&in);
             if (s) {
                 sock_setopt(s, option, value);
+                /* Nothing can wake a blocked call here (no other
+                 * threads): sockets stay non-blocking whatever was set. */
+                s->nonblock = true;
                 sock_getopt(s, option);
                 sock_poll(s);
             }
