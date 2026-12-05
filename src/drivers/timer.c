@@ -38,8 +38,9 @@
  *  4. Counting tick interrupts: the old way, the last resort when none of
  *     the above exists. The clock then loses time as before.
  *
- *  Under QEMU and KVM the CPU doesn't claim an invariant TSC, so the clock
- *  is the HPET there; on the Legion 5 (Comet Lake) it is the TSC. The boot
+ *  QEMU and KVM don't claim an invariant TSC unless asked to (+invtsc), so
+ *  the clock is usually the HPET there; on the Legion 5 (Comet Lake) it is
+ *  the TSC. The boot
  *  option "clock=tsc", "clock=hpet", "clock=pm" or "clock=ticks" forces a
  *  counter if it exists (for testing).
  *
