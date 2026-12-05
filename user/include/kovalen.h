@@ -34,6 +34,7 @@
 #include "abi/display.h"
 #include "abi/net.h"
 #include "abi/thread.h"
+#include "abi/memory.h"
 #include "abi/socket.h"
 #include "abi/volume.h"
 #include "abi/disk.h"
@@ -110,6 +111,29 @@ static inline void *memory_map(size_t bytes, int *error)
 }
 static inline int memory_unmap(void *address)
 { return (int)syscall1(SYS_MEMORY_UNMAP, address); }
+/* SYS_MEMORY (abi/memory.h): what mmap, munmap, mprotect, msync and
+ * madvise are built on. memory_map_ex returns the address, or NULL with
+ * *error set; `handle` and `offset` are for file mappings. */
+static inline void *memory_map_ex(void *hint, size_t length, uint32_t protection,
+                                  uint32_t flags, int handle, uint64_t offset, int *error)
+{
+    struct memory_map_request request = {
+        .address = (uint64_t)(uintptr_t)hint, .length = length, .protection = protection,
+        .flags = flags, .handle = handle, .offset = offset,
+    };
+    int64_t r = syscall2(SYS_MEMORY, MEMORY_MAP, &request);
+    if (error)
+        *error = r < 0 ? (int)r : 0;
+    return r < 0 ? NULL : (void *)r;
+}
+static inline int memory_unmap_range(void *address, size_t length)
+{ return (int)syscall3(SYS_MEMORY, MEMORY_UNMAP, address, length); }
+static inline int memory_protect(void *address, size_t length, uint32_t protection)
+{ return (int)syscall4(SYS_MEMORY, MEMORY_PROTECT, address, length, protection); }
+static inline int memory_sync(void *address, size_t length, uint32_t flags)
+{ return (int)syscall4(SYS_MEMORY, MEMORY_SYNC, address, length, flags); }
+static inline int memory_advise(void *address, size_t length, uint32_t advice)
+{ return (int)syscall4(SYS_MEMORY, MEMORY_ADVISE, address, length, advice); }
 static inline int handle_close(int handle)
 { return (int)syscall1(SYS_HANDLE_CLOSE, handle); }
 static inline int shm_create(size_t bytes)

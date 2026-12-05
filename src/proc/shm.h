@@ -10,9 +10,13 @@
  * draws its window into a shared buffer, and the window manager reads the
  * pixels straight from it to compose the screen.
  *
- * The pages belong to the object, not to any process. Mappings are marked
- * VMM_SHARED so that tearing down a process's page tables doesn't free
- * them; the object frees them when its last reference goes.
+ * The pages belong to the object, not to any process. They are taken
+ * when the object is made (zeroed); a MAPPING of it gets them into its
+ * page tables only when the program first touches each page
+ * (proc/process_memory.c). Mappings are marked VMM_SHARED so that tearing
+ * down a process's page tables doesn't free them; the object frees them
+ * when its last reference goes. A futex in shared memory is keyed by the
+ * object and the offset (sync/futex.c), so programs sharing it meet.
  */
 #ifndef PROC_SHM_H
 #define PROC_SHM_H

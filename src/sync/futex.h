@@ -3,9 +3,12 @@
  * operations are explained in abi/thread.h).
  *
  * The user library builds its mutexes, condition variables and "once"
- * on this. A futex is named by (address space, user address): two
- * threads of one program waiting on the same variable meet here; another
- * program's variable at the same address is a different futex.
+ * on this. A futex in a program's private memory is named by (address
+ * space, user address): two threads of one program waiting on the same
+ * variable meet here; another program's variable at the same address is
+ * a different futex. A futex in SHARED memory (a shared memory object, a
+ * shared file mapping) is named by (that object, the offset in it), so
+ * programs sharing it wake each other wherever each mapped it (K42).
  */
 #ifndef SYNC_FUTEX_H
 #define SYNC_FUTEX_H
@@ -21,7 +24,7 @@ struct address_space;
 int futex_wait(struct address_space *space, uintptr_t address, uint32_t expected,
                uint64_t deadline);
 
-/* Wake up to `count` threads sleeping on (space, address). Returns how
+/* Wake up to `count` threads sleeping on that futex. Returns how
  * many were woken, or -EINVAL (misaligned or not a user address). */
 int futex_wake(struct address_space *space, uintptr_t address, uint32_t count);
 

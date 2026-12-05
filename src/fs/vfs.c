@@ -9,6 +9,7 @@
  * freed under its feet.
  */
 #include "fs/vfs.h"
+#include "mm/page_cache.h"
 #include "block/block.h"
 #include "proc/cred.h"
 #include "sched/thread.h"
@@ -622,6 +623,15 @@ static void file_destroy(struct kobject *object)
 {
     struct vfs_file *file = vfs_file_from_object(object);
     struct filesystem *fs = file->fs;
+    /* The last handle to this open is gone: what shared mappings of the
+     * file changed is written now (mm/page_cache.h), before the lock. */
+    if (file->type == FILE_TYPE_FILE) {
+        struct page_cache *pc = page_cache_find(file);
+        if (pc != NULL) {
+            page_cache_sync(pc);
+            page_cache_put(pc);
+        }
+    }
     mutex_lock(&fs->lock);
     fs->ops->close(file);
     fs->open_files--;
@@ -713,7 +723,7 @@ void vfs_close(struct vfs_file *file)
     kobject_put(&file->object);
 }
 
-long vfs_pread(struct vfs_file *file, uint64_t offset, void *buffer, size_t size)
+long vfs_pread_direct(struct vfs_file *file, uint64_t offset, void *buffer, size_t size)
 {
     if (!(file->flags & FILE_READ))
         return -EBADF;
@@ -725,6 +735,42 @@ long vfs_pread(struct vfs_file *file, uint64_t offset, void *buffer, size_t size
     long n = file->fs->ops->read(file, offset, buffer, size);
     mutex_unlock(&file->fs->lock);
     return n;
+}
+
+long vfs_pwrite_direct(struct vfs_file *file, uint64_t offset, const void *buffer, size_t size)
+{
+    if (!(file->flags & FILE_WRITE))
+        return -EBADF;
+    if (file->type == FILE_TYPE_DIR)
+        return -EISDIR;
+    struct filesystem *fs = file->fs;
+    if (fs->read_only)
+        return -EROFS;      /* (it could not have been opened for writing) */
+    if (size == 0)
+        return 0;
+    mutex_lock(&fs->lock);
+    long n = fs->ops->write(file, offset, buffer, size);
+    mutex_unlock(&fs->lock);
+    return n;
+}
+
+long vfs_pread(struct vfs_file *file, uint64_t offset, void *buffer, size_t size)
+{
+    if (!(file->flags & FILE_READ))
+        return -EBADF;
+    if (file->type == FILE_TYPE_DIR)
+        return -EISDIR;
+    if (size == 0)
+        return 0;
+    /* A file someone has mapped is read through its page cache, so a read
+     * sees what the mappings wrote (mm/page_cache.h). */
+    struct page_cache *pc = page_cache_find(file);
+    if (pc != NULL) {
+        long n = page_cache_read(pc, offset, buffer, size);
+        page_cache_put(pc);
+        return n;
+    }
+    return vfs_pread_direct(file, offset, buffer, size);
 }
 
 long vfs_read(struct vfs_file *file, void *buffer, size_t size)
@@ -745,6 +791,11 @@ long vfs_write(struct vfs_file *file, const void *buffer, size_t size)
         return -EISDIR;
     mutex_lock(&file->lock);
     struct filesystem *fs = file->fs;
+    /* If the file is mapped, its page cache must get the same bytes, with
+     * no fill of the old ones slipping in between (mm/page_cache.h). */
+    struct page_cache *pc = page_cache_find(file);
+    if (pc != NULL)
+        page_cache_lock(pc);
     mutex_lock(&fs->lock);
     long n = 0;
     if (file->flags & FILE_APPEND) {
@@ -756,6 +807,12 @@ long vfs_write(struct vfs_file *file, const void *buffer, size_t size)
     if (n == 0 && size > 0)
         n = fs->ops->write(file, file->position, buffer, size);
     mutex_unlock(&fs->lock);
+    if (pc != NULL) {
+        if (n > 0)
+            page_cache_wrote_locked(pc, file->position, buffer, (size_t)n);
+        page_cache_unlock(pc);
+        page_cache_put(pc);
+    }
     if (n > 0)
         file->position += (uint64_t)n;
     mutex_unlock(&file->lock);
@@ -802,9 +859,18 @@ int vfs_truncate(struct vfs_file *file, uint64_t size)
         return -EBADF;
     if (file->type == FILE_TYPE_DIR)
         return -EISDIR;
+    struct page_cache *pc = page_cache_find(file);
+    if (pc != NULL)
+        page_cache_lock(pc);
     mutex_lock(&file->fs->lock);
     int err = file->fs->ops->truncate(file, size);
     mutex_unlock(&file->fs->lock);
+    if (pc != NULL) {
+        if (err == 0)
+            page_cache_truncated_locked(pc, size);
+        page_cache_unlock(pc);
+        page_cache_put(pc);
+    }
     return err;
 }
 
@@ -1045,7 +1111,9 @@ int vfs_rename(const char *from, const char *to)
 
 int vfs_sync_all(void)
 {
-    int result = 0;
+    /* First what mapped files changed in their page caches: those pages
+     * become ordinary file writes, which the loop below then flushes. */
+    int result = page_cache_sync_all();
     for (size_t i = 0;; i++) {
         mutex_lock(&mount_lock);
         if (i >= mount_count) {

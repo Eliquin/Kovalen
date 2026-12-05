@@ -1,37 +1,111 @@
 /*
- * process_memory.c - the memory regions of a user process.
+ * process_memory.c - the memory regions of a user process, and memory on
+ * demand.
  *
  * Every piece of a process's memory is a REGION: a range of pages with one
- * set of permissions. The list of regions is the kernel's record of what
- * the process owns, kept sorted by address. It is used to:
+ * protection and one source for its contents. The list of regions is the
+ * kernel's record of what the process owns, kept sorted by address. It is
+ * used to:
  *   - find free address ranges for new memory
- *   - check that SYS_MEMORY_UNMAP names a real mapping
+ *   - decide what a page fault means (and whether the access is allowed)
+ *   - unmap, protect, sync and advise ranges (SYS_MEMORY, abi/memory.h)
  *   - free everything when the process ends
  *
- * All memory is allocated EAGERLY: the physical pages are taken and
- * mapped immediately, not on first use ("demand paging"). Simpler, and a
- * program can never be surprised by running out of memory later, in the
- * middle of an ordinary memory access - it finds out right away, from the
- * system call's return value.
+ * MEMORY ON DEMAND
+ * Mapping only creates the region. No RAM is taken and no page table is
+ * touched until the program touches a page; then the CPU raises a page
+ * fault, mm/fault.c checks it is safe to handle and calls
+ * process_handle_fault, and the page gets what its region says:
+ *
+ *   REGION_ANONYMOUS, REGION_STACK, REGION_IMAGE   a fresh zeroed page
+ *                                     (the image's file bytes are copied
+ *                                     in at load time, process_write_memory)
+ *   REGION_SHARED                     the shared memory object's page
+ *   REGION_FILE                       the file's page in its page cache
+ *                                     (mm/page_cache.c), or for a write to a
+ *                                     private mapping, a private copy
+ *
+ * The RAM a region may need later is promised when it is mapped
+ * (mm/user_memory.h): a request the machine could not honour is refused
+ * then, with -ENOMEM, instead of failing at the first touch.
+ *
+ * SPLITTING
+ * SYS_MEMORY works on any page range, so a region may have to be cut in
+ * two (or three) first: unmapping the middle of a mapping leaves two
+ * regions, protecting the middle leaves three. Pieces of one mapping keep
+ * its `mapping_id`, so SYS_MEMORY_UNMAP of the mapping's start address
+ * still removes all of it. Neighbours that end up alike again are merged.
+ *
+ * COUNTS
+ * private_pages and mapped_pages count pages with RAM right now
+ * (resident); committed_pages what was promised; reserved_pages the
+ * address space set aside. All are changed with atomics, because the page
+ * cache evicts pages from mappings of any process under its own lock.
  */
 #include "proc/process.h"
 #include "proc/shm.h"
+#include "abi/memory.h"
+#include "fs/vfs.h"
 #include "mm/vmm.h"
 #include "mm/pmm.h"
 #include "mm/kheap.h"
 #include "mm/memory.h"
+#include "mm/user_memory.h"
+#include "mm/page_cache.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
 
-/* Is there enough RAM to give `pages` more to a program? */
-static bool memory_available(const struct process *p, size_t pages)
+/* ------------------------------------------------------------ helpers -- */
+
+static uintptr_t region_end(const struct vm_region *r)
 {
-    if (p->private_pages + pages > PROCESS_MEMORY_LIMIT_PAGES)
-        return false;
-    struct pmm_stats stats;
-    pmm_get_stats(&stats);
-    return stats.free_pages >= USER_MEMORY_RESERVE_PAGES + pages;
+    return r->start + r->pages * PAGE_SIZE;
+}
+
+/* The VMM_ flags of a page mapped with protection `prot`. Without
+ * MEMORY_READ there is no VMM_USER: no program access at all. */
+static unsigned vmm_flags_of(uint32_t prot)
+{
+    if (!(prot & MEMORY_PROT_ALL))
+        return 0;
+    return VMM_USER | ((prot & MEMORY_WRITE) ? VMM_WRITE : 0) |
+           ((prot & MEMORY_EXEC) ? VMM_EXEC : 0);
+}
+
+/* MEMORY_WRITE and MEMORY_EXEC imply MEMORY_READ on x86. */
+static uint32_t normalize_prot(uint32_t prot)
+{
+    return (prot & (MEMORY_WRITE | MEMORY_EXEC)) ? (prot | MEMORY_READ) : prot;
+}
+
+static uint32_t prot_of_vmm(unsigned vmm_flags)
+{
+    return MEMORY_READ | ((vmm_flags & VMM_WRITE) ? MEMORY_WRITE : 0) |
+           ((vmm_flags & VMM_EXEC) ? MEMORY_EXEC : 0);
+}
+
+static void add_size(size_t *counter, int64_t delta)
+{
+    if (delta >= 0)
+        __atomic_add_fetch(counter, (size_t)delta, __ATOMIC_RELAXED);
+    else
+        __atomic_sub_fetch(counter, (size_t)-delta, __ATOMIC_RELAXED);
+}
+
+void process_memory_account(struct process *p, int64_t private_delta, int64_t mapped_delta)
+{
+    if (private_delta != 0)
+        add_size(&p->private_pages, private_delta);
+    if (mapped_delta != 0)
+        add_size(&p->mapped_pages, mapped_delta);
+}
+
+/* Regions SYS_MEMORY may unmap, protect and advise: not the program's own
+ * image and main stack. */
+static bool changeable_kind(enum region_kind kind)
+{
+    return kind != REGION_IMAGE && kind != REGION_STACK;
 }
 
 /* Insert keeping the list sorted by start address. */
@@ -47,103 +121,403 @@ static void insert_region(struct process *p, struct vm_region *region)
     list_insert_before(position, &region->node);
 }
 
+/* The region holding `address`, or NULL. */
+static struct vm_region *find_region(struct process *p, uintptr_t address)
+{
+    list_for_each(node, &p->regions) {
+        struct vm_region *r = list_entry(node, struct vm_region, node);
+        if (address < r->start)
+            return NULL;
+        if (address < region_end(r))
+            return r;
+    }
+    return NULL;
+}
+
 /* Do [start, start + pages) and an existing region overlap? */
 static bool overlaps_existing(struct process *p, uintptr_t start, size_t pages)
 {
     uintptr_t end = start + pages * PAGE_SIZE;
     list_for_each(node, &p->regions) {
         struct vm_region *r = list_entry(node, struct vm_region, node);
-        uintptr_t r_end = r->start + r->pages * PAGE_SIZE;
-        if (start < r_end && r->start < end)
+        if (start < region_end(r) && r->start < end)
             return true;
     }
     return false;
 }
 
-static void free_frame(phys_addr_t frame, void *context)
+/* Does [start, end) touch the image or the stack? */
+static bool touches_fixed_regions(struct process *p, uintptr_t start, uintptr_t end)
 {
-    (void)context;
-    pmm_free_page(frame);
-}
-
-/* Undo the first `count` pages of a mapping: unmap, and free the physical
- * pages unless they belong to a shared memory object. One TLB invalidation
- * per batch of pages (vmm_unmap_range), not one per page: with several
- * CPUs each invalidation may mean interrupting other CPUs. */
-static void unmap_pages(struct process *p, uintptr_t start, size_t count, bool shared)
-{
-    if (count > 0)
-        vmm_unmap_range(p->space, start, count, shared ? NULL : free_frame, NULL);
-}
-
-/*
- * The one function that creates mappings. For private memory, fresh zeroed
- * pages are allocated; for shared memory, the object's pages are used.
- * Called with memory_lock held. On failure nothing is left behind.
- */
-static int map_region(struct process *p, uintptr_t start, size_t pages, unsigned flags,
-                      enum region_kind kind, struct shm *shm)
-{
-    bool shared = kind == REGION_SHARED;
-    KASSERT(mutex_is_held_by_me(&p->memory_lock));
-    KASSERT(p->space != NULL);
-    if (pages == 0 || !IS_ALIGNED(start, PAGE_SIZE) ||
-        start < USER_IMAGE_START || pages > (USER_SPACE_END - start) / PAGE_SIZE)
-        return -EINVAL;
-    if (overlaps_existing(p, start, pages))
-        return -EEXIST;
-    if (!shared && !memory_available(p, pages))
-        return -ENOMEM;
-    if (p->region_count >= PROCESS_MAX_REGIONS ||
-        p->mapped_pages + pages > PROCESS_MAPPED_LIMIT_PAGES)
-        return -ENOMEM;
-
-    struct vm_region *region = kmalloc(sizeof *region);
-    if (region == NULL)
-        return -ENOMEM;
-
-    unsigned map_flags = flags | VMM_USER | (shared ? VMM_SHARED : 0);
-    for (size_t i = 0; i < pages; i++) {
-        phys_addr_t frame = shared ? shm->frames[i] : pmm_alloc_page_zeroed();
-        int err = frame == PHYS_NULL ? -ENOMEM
-                : vmm_map_page(p->space, start + i * PAGE_SIZE, frame, map_flags);
-        if (err < 0) {
-            if (!shared && frame != PHYS_NULL)
-                pmm_free_page(frame);
-            unmap_pages(p, start, i, shared);
-            kfree(region);
-            return err;
-        }
+    list_for_each(node, &p->regions) {
+        struct vm_region *r = list_entry(node, struct vm_region, node);
+        if (start < region_end(r) && r->start < end && !changeable_kind(r->kind))
+            return true;
     }
+    return false;
+}
 
-    list_node_init(&region->node);
-    region->start = start;
-    region->pages = pages;
-    region->flags = flags;
-    region->kind = kind;
-    region->shm = shm;
-    if (shared)
-        kobject_get(&shm->object);
-    else
-        p->private_pages += pages;
-    p->mapped_pages += pages;
-    p->region_count++;
-    insert_region(p, region);
+/* Is [start, end) completely covered by regions? */
+static bool fully_mapped(struct process *p, uintptr_t start, uintptr_t end)
+{
+    uintptr_t covered = start;
+    list_for_each(node, &p->regions) {
+        struct vm_region *r = list_entry(node, struct vm_region, node);
+        if (region_end(r) <= covered)
+            continue;
+        if (r->start > covered)
+            return false;
+        covered = region_end(r);
+        if (covered >= end)
+            return true;
+    }
+    return covered >= end;
+}
+
+/* A user range from SYS_MEMORY: page-aligned start, length rounded up to
+ * pages, inside user space. 0 or -EINVAL. */
+static int user_pages(uintptr_t address, size_t length, uintptr_t *end_out, size_t *pages_out)
+{
+    if (length == 0 || !IS_ALIGNED(address, PAGE_SIZE) || address >= USER_SPACE_END ||
+        length > USER_SPACE_END - address)
+        return -EINVAL;
+    size_t pages = ALIGN_UP(length, PAGE_SIZE) / PAGE_SIZE;
+    if (pages > (USER_SPACE_END - address) / PAGE_SIZE)
+        return -EINVAL;
+    *pages_out = pages;
+    *end_out = address + pages * PAGE_SIZE;
     return 0;
 }
 
-static void remove_region(struct process *p, struct vm_region *region)
+/* ---------------------------------------------- giving and taking RAM -- */
+
+static void free_frame(phys_addr_t frame, void *context)
 {
-    bool shared = region->kind == REGION_SHARED;
-    unmap_pages(p, region->start, region->pages, shared);
-    list_remove(&region->node);
-    if (shared)
-        kobject_put(&region->shm->object);
-    else
-        p->private_pages -= region->pages;
-    p->mapped_pages -= region->pages;
+    size_t *count = context;
+    pmm_free_page(frame);
+    (*count)++;
+}
+
+static void count_frame(phys_addr_t frame, void *context)
+{
+    (void)frame;
+    size_t *count = context;
+    (*count)++;
+}
+
+/* Take away the RAM of r's pages in [va, va + pages): unmap them; free
+ * private frames; shared ones stay with their object or cache. Caller
+ * holds memory_lock. */
+static void release_pages(struct process *p, struct vm_region *r, uintptr_t va, size_t pages)
+{
+    if (pages == 0)
+        return;
+    size_t count = 0;
+    switch (r->kind) {
+    case REGION_FILE:
+        page_cache_unmap_range(r->cache, r, va, pages);  /* (logs a failed write) */
+        return;
+    case REGION_SHARED:
+        vmm_unmap_range(r->space, va, pages, count_frame, &count);
+        process_memory_account(p, 0, -(int64_t)count);
+        return;
+    case REGION_ANONYMOUS:
+    case REGION_STACK:
+    case REGION_IMAGE:
+        vmm_unmap_range(r->space, va, pages, free_frame, &count);
+        process_memory_account(p, -(int64_t)count, -(int64_t)count);
+        user_memory_backed(-(int64_t)count);
+        return;
+    }
+}
+
+/* Give the not-present page `va` of r what it should hold, whatever r's
+ * protection (process_write_memory fills read-only image pages). Caller
+ * holds memory_lock. Not for file regions (page_cache_fault). */
+static int populate(struct process *p, struct vm_region *r, uintptr_t va)
+{
+    unsigned flags = vmm_flags_of(r->prot);
+    if (flags == 0)
+        flags = VMM_USER;           /* (only process_write_memory gets here) */
+    if (r->kind == REGION_SHARED) {
+        size_t index = r->offset + (va - r->start) / PAGE_SIZE;
+        KASSERT(index < r->shm->pages);
+        int err = vmm_map_page(r->space, va, r->shm->frames[index], flags | VMM_SHARED);
+        if (err == 0) {
+            process_memory_account(p, 0, 1);
+            user_memory_count_fault();
+        }
+        return err;
+    }
+    phys_addr_t frame = user_page_alloc();
+    if (frame == PHYS_NULL)
+        return -ENOMEM;
+    int err = vmm_map_page(r->space, va, frame, flags);
+    if (err < 0) {
+        pmm_free_page(frame);
+        return err;
+    }
+    process_memory_account(p, 1, 1);
+    user_memory_backed(1);
+    user_memory_count_fault();
+    return 0;
+}
+
+/* A fault at page `va` of r, the access already allowed by r->prot. */
+static int resolve(struct process *p, struct vm_region *r, uintptr_t va, bool write, bool exec)
+{
+    if (r->kind == REGION_FILE)
+        return page_cache_fault(r->cache, r, va, write);
+    phys_addr_t present;
+    unsigned flags;
+    if (vmm_query(r->space, va, &present, &flags)) {
+        /* Already there: allowed now (the TLB was out of date, or another
+         * thread was first)? Then the access just runs again. */
+        bool allowed = (flags & VMM_USER) && (!write || (flags & VMM_WRITE)) &&
+                       (!exec || (flags & VMM_EXEC));
+        return allowed ? 0 : -EFAULT;
+    }
+    return populate(p, r, va);
+}
+
+int process_handle_fault(struct process *p, uintptr_t address, bool write, bool exec)
+{
+    /* Our own code touching program memory while it holds this lock
+     * would wait for itself forever: refuse (the copy fails cleanly). */
+    if (mutex_is_held_by_me(&p->memory_lock))
+        return -EFAULT;
+    mutex_lock(&p->memory_lock);
+    int err = -EFAULT;
+    struct vm_region *r = p->space != NULL ? find_region(p, address) : NULL;
+    if (r != NULL) {
+        uint32_t need = write ? MEMORY_WRITE : exec ? MEMORY_EXEC : MEMORY_READ;
+        err = (r->prot & need) ? resolve(p, r, ALIGN_DOWN(address, PAGE_SIZE), write, exec)
+                               : -EACCES;
+    }
+    mutex_unlock(&p->memory_lock);
+    return err;
+}
+
+/* ---------------------------------------------------- making regions -- */
+
+struct region_spec {
+    uintptr_t          start;
+    size_t             pages;
+    uint32_t           prot;
+    uint32_t           max_prot;
+    enum region_kind   kind;
+    bool               shared;
+    bool               charged;
+    uint64_t           offset;
+    struct shm        *shm;        /* a reference is taken */
+    struct page_cache *cache;      /* the caller's reference moves here */
+};
+
+/*
+ * Create a region (no RAM, no page tables: those come at first touch).
+ * Caller holds memory_lock. 0, or -EINVAL / -EEXIST / -ENOMEM with
+ * nothing changed (the cache reference stays the caller's on failure).
+ */
+static int add_region(struct process *p, const struct region_spec *spec, uint64_t mapping_id,
+                      struct vm_region **out)
+{
+    KASSERT(mutex_is_held_by_me(&p->memory_lock));
+    KASSERT(p->space != NULL);
+    uintptr_t start = spec->start;
+    size_t pages = spec->pages;
+    if (pages == 0 || !IS_ALIGNED(start, PAGE_SIZE) ||
+        start < USER_IMAGE_START || start >= USER_SPACE_END ||
+        pages > (USER_SPACE_END - start) / PAGE_SIZE)
+        return -EINVAL;
+    if (overlaps_existing(p, start, pages))
+        return -EEXIST;
+    if (p->region_count >= PROCESS_MAX_REGIONS ||
+        p->reserved_pages + pages > PROCESS_MAPPED_LIMIT_PAGES)
+        return -ENOMEM;
+    struct vm_region *region = kzalloc(sizeof *region);
+    if (region == NULL)
+        return -ENOMEM;
+    if (spec->charged &&
+        user_memory_commit(&p->committed_pages, PROCESS_MEMORY_LIMIT_PAGES, pages) < 0) {
+        kfree(region);
+        return -ENOMEM;
+    }
+    list_node_init(&region->node);
+    list_node_init(&region->cache_node);
+    region->start = start;
+    region->pages = pages;
+    region->prot = spec->prot;
+    region->max_prot = spec->max_prot;
+    region->kind = spec->kind;
+    region->shared = spec->shared;
+    region->charged = spec->charged;
+    region->mapping_id = mapping_id != 0 ? mapping_id : ++p->next_mapping_id;
+    region->offset = spec->offset;
+    region->shm = spec->shm;
+    region->cache = spec->cache;
+    region->owner = p;
+    region->space = p->space;
+    if (region->shm != NULL)
+        kobject_get(&region->shm->object);
+    p->reserved_pages += pages;
+    p->region_count++;
+    insert_region(p, region);
+    if (out != NULL)
+        *out = region;
+    return 0;
+}
+
+/* Remove a whole region: its RAM, its promise, its references. */
+static void destroy_region(struct process *p, struct vm_region *r)
+{
+    release_pages(p, r, r->start, r->pages);
+    if (r->charged)
+        user_memory_uncommit(&p->committed_pages, r->pages);
+    if (r->kind == REGION_FILE) {
+        page_cache_detach(r->cache, r);
+        page_cache_put(r->cache);
+    }
+    if (r->kind == REGION_SHARED)
+        kobject_put(&r->shm->object);
+    list_remove(&r->node);
+    p->reserved_pages -= r->pages;
     p->region_count--;
-    kfree(region);
+    kfree(r);
+}
+
+/*
+ * Cut r in two at `at` (strictly inside it), using the preallocated
+ * `piece` for the upper part, which is returned. Promises, references and
+ * the cache's list of mappings follow the pieces.
+ */
+static struct vm_region *split_region(struct process *p, struct vm_region *r, uintptr_t at,
+                                      struct vm_region *piece)
+{
+    KASSERT(at > r->start && at < region_end(r) && IS_ALIGNED(at, PAGE_SIZE));
+    size_t lower = (at - r->start) / PAGE_SIZE;
+    *piece = *r;
+    list_node_init(&piece->node);
+    list_node_init(&piece->cache_node);
+    piece->start = at;
+    piece->pages = r->pages - lower;
+    piece->offset = r->offset + lower;
+    r->pages = lower;
+    if (piece->shm != NULL)
+        kobject_get(&piece->shm->object);
+    if (piece->kind == REGION_FILE) {
+        page_cache_hold(piece->cache);
+        page_cache_attach_piece(piece->cache, piece);
+    }
+    list_insert_before(r->node.next, &piece->node);   /* just after r */
+    p->region_count++;
+    return piece;
+}
+
+/* Can a and b (a just below b) be one region again? */
+static bool mergeable(const struct vm_region *a, const struct vm_region *b)
+{
+    return region_end(a) == b->start && a->kind == b->kind && a->prot == b->prot &&
+           a->max_prot == b->max_prot && a->shared == b->shared &&
+           a->charged == b->charged && a->mapping_id == b->mapping_id &&
+           a->shm == b->shm && a->cache == b->cache && a->offset + a->pages == b->offset &&
+           changeable_kind(a->kind);
+}
+
+/* Merge r with the region after it if they are alike. */
+static void merge_with_next(struct process *p, struct vm_region *r)
+{
+    if (r->node.next == &p->regions)
+        return;
+    struct vm_region *next = list_entry(r->node.next, struct vm_region, node);
+    if (!mergeable(r, next))
+        return;
+    r->pages += next->pages;
+    if (next->kind == REGION_FILE) {
+        page_cache_detach(next->cache, next);
+        page_cache_put(next->cache);
+    }
+    if (next->kind == REGION_SHARED)
+        kobject_put(&next->shm->object);
+    list_remove(&next->node);
+    p->region_count--;
+    kfree(next);
+}
+
+/* Spare region structures, taken before a change that may split, so it
+ * can't fail half-way. */
+struct spares {
+    struct vm_region *item[2];
+};
+
+static int spares_take(struct process *p, struct spares *s)
+{
+    /* Splits add at most two regions; the cap must leave room. */
+    if (p->region_count + 2 > PROCESS_MAX_REGIONS)
+        return -ENOMEM;
+    s->item[0] = kmalloc(sizeof(struct vm_region));
+    s->item[1] = kmalloc(sizeof(struct vm_region));
+    if (s->item[0] == NULL || s->item[1] == NULL) {
+        kfree(s->item[0]);
+        kfree(s->item[1]);
+        return -ENOMEM;
+    }
+    return 0;
+}
+
+static struct vm_region *spare(struct spares *s)
+{
+    for (int i = 0; i < 2; i++) {
+        if (s->item[i] != NULL) {
+            struct vm_region *r = s->item[i];
+            s->item[i] = NULL;
+            return r;
+        }
+    }
+    panic("process_memory: more than two splits in one change");
+}
+
+static void spares_drop(struct spares *s)
+{
+    kfree(s->item[0]);
+    kfree(s->item[1]);
+}
+
+/* Make region boundaries fall exactly at `start` and `end`. */
+static void split_at_edges(struct process *p, uintptr_t start, uintptr_t end, struct spares *s)
+{
+    list_for_each(node, &p->regions) {
+        struct vm_region *r = list_entry(node, struct vm_region, node);
+        if (r->start >= end)
+            break;
+        if (r->start < start && start < region_end(r)) {
+            split_region(p, r, start, spare(s));
+            continue;                   /* the upper piece comes next */
+        }
+        if (r->start < end && end < region_end(r)) {
+            split_region(p, r, end, spare(s));
+            break;
+        }
+    }
+}
+
+/* Remove every region part in [start, end) (all changeable: checked).
+ * Caller holds memory_lock. */
+static int remove_range(struct process *p, uintptr_t start, uintptr_t end)
+{
+    struct spares s;
+    int err = spares_take(p, &s);
+    if (err < 0)
+        return err;
+    split_at_edges(p, start, end, &s);
+    list_for_each_safe(node, &p->regions) {
+        struct vm_region *r = list_entry(node, struct vm_region, node);
+        if (r->start >= end)
+            break;
+        if (r->start >= start)
+            destroy_region(p, r);
+    }
+    spares_drop(&s);
+    return 0;
 }
 
 /*
@@ -159,7 +533,7 @@ static int find_free_range(struct process *p, size_t pages, uintptr_t *start_out
     uintptr_t candidate = base;
     list_for_each(node, &p->regions) {
         struct vm_region *r = list_entry(node, struct vm_region, node);
-        uintptr_t r_end = r->start + r->pages * PAGE_SIZE;
+        uintptr_t r_end = region_end(r);
         if (r_end + PAGE_SIZE <= base)
             continue;                         /* below where we look */
         if (r->start >= candidate + (pages + 1) * PAGE_SIZE)
@@ -167,23 +541,32 @@ static int find_free_range(struct process *p, size_t pages, uintptr_t *start_out
         if (r_end + PAGE_SIZE > candidate)
             candidate = r_end + PAGE_SIZE;
     }
-    if (candidate + pages * PAGE_SIZE > USER_MAP_END)
+    if (pages > (USER_MAP_END - USER_MAP_START) / PAGE_SIZE ||
+        candidate + pages * PAGE_SIZE > USER_MAP_END)
         return -ENOMEM;
     *start_out = candidate;
     return 0;
 }
 
+/* --------------------------------------------- the older system calls -- */
+
 int process_map_fixed(struct process *p, uintptr_t start, size_t pages,
                       unsigned vmm_flags, enum region_kind kind)
 {
     KASSERT(kind == REGION_IMAGE || kind == REGION_STACK);
+    uint32_t prot = prot_of_vmm(vmm_flags);
+    struct region_spec spec = {
+        .start = start, .pages = pages, .prot = prot, .max_prot = prot,
+        .kind = kind, .charged = true,
+    };
     mutex_lock(&p->memory_lock);
-    int err = map_region(p, start, pages, vmm_flags, kind, NULL);
+    int err = add_region(p, &spec, 0, NULL);
     mutex_unlock(&p->memory_lock);
     return err;
 }
 
-/* The largest single request, to keep page counts far from overflowing. */
+/* The largest single request of SYS_MEMORY_MAP, to keep page counts far
+ * from overflowing. */
 #define MAP_MAX_BYTES (1ull << 30)
 
 int process_map_anonymous(struct process *p, size_t bytes, uintptr_t *address_out)
@@ -191,30 +574,35 @@ int process_map_anonymous(struct process *p, size_t bytes, uintptr_t *address_ou
     if (bytes == 0 || bytes > MAP_MAX_BYTES)
         return -EINVAL;
     size_t pages = ALIGN_UP(bytes, PAGE_SIZE) / PAGE_SIZE;
-
     mutex_lock(&p->memory_lock);
-    uintptr_t start;
-    int err = p->space ? find_free_range(p, pages, &start) : -EINVAL;
+    struct region_spec spec = {
+        .pages = pages, .prot = MEMORY_READ | MEMORY_WRITE,
+        .max_prot = MEMORY_READ | MEMORY_WRITE, .kind = REGION_ANONYMOUS, .charged = true,
+    };
+    int err = p->space ? find_free_range(p, pages, &spec.start) : -EINVAL;
     if (err == 0)
-        err = map_region(p, start, pages, VMM_WRITE, REGION_ANONYMOUS, NULL);
+        err = add_region(p, &spec, 0, NULL);
     mutex_unlock(&p->memory_lock);
     if (err == 0)
-        *address_out = start;
+        *address_out = spec.start;
     return err;
 }
 
 int process_map_shared(struct process *p, struct shm *shm, bool writable,
                        uintptr_t *address_out)
 {
+    uint32_t prot = MEMORY_READ | (writable ? MEMORY_WRITE : 0);
+    struct region_spec spec = {
+        .pages = shm->pages, .prot = prot, .max_prot = prot,
+        .kind = REGION_SHARED, .shm = shm,
+    };
     mutex_lock(&p->memory_lock);
-    uintptr_t start;
-    int err = p->space ? find_free_range(p, shm->pages, &start) : -EINVAL;
+    int err = p->space ? find_free_range(p, shm->pages, &spec.start) : -EINVAL;
     if (err == 0)
-        err = map_region(p, start, shm->pages, writable ? VMM_WRITE : 0,
-                         REGION_SHARED, shm);
+        err = add_region(p, &spec, 0, NULL);
     mutex_unlock(&p->memory_lock);
     if (err == 0)
-        *address_out = start;
+        *address_out = spec.start;
     return err;
 }
 
@@ -222,31 +610,354 @@ int process_unmap(struct process *p, uintptr_t address)
 {
     mutex_lock(&p->memory_lock);
     int err = -EINVAL;
-    list_for_each(node, &p->regions) {
-        struct vm_region *r = list_entry(node, struct vm_region, node);
-        if (r->start != address)
-            continue;
-        /* The program's own image and stack can't be unmapped. */
-        if (r->kind == REGION_ANONYMOUS || r->kind == REGION_SHARED) {
-            remove_region(p, r);
-            err = 0;
+    struct vm_region *first = find_region(p, address);
+    /* The program's own image and stack can't be unmapped. */
+    if (first != NULL && first->start == address && changeable_kind(first->kind)) {
+        uint64_t id = first->mapping_id;
+        list_for_each_safe(node, &p->regions) {
+            struct vm_region *r = list_entry(node, struct vm_region, node);
+            if (r->mapping_id == id)
+                destroy_region(p, r);
         }
-        break;
+        err = 0;
     }
     mutex_unlock(&p->memory_lock);
     return err;
 }
 
+/* ---------------------------------------------------------- SYS_MEMORY -- */
+
+int process_map(struct process *p, const struct memory_map_request *request,
+                struct vfs_file *file, uint32_t file_rights, uintptr_t *address_out)
+{
+    uint32_t prot = normalize_prot(request->protection);
+    bool shared = (request->flags & MEMORY_SHARED) != 0;
+    bool fixed = (request->flags & (MEMORY_FIXED | MEMORY_FIXED_NOREPLACE)) != 0;
+    if (request->length == 0 || request->length > MEMORY_MAP_MAX_BYTES ||
+        (prot & ~MEMORY_PROT_ALL))
+        return -EINVAL;
+    if (prot & MEMORY_EXEC)
+        return -EPERM;                  /* debt K92: execution control */
+    size_t pages = ALIGN_UP(request->length, PAGE_SIZE) / PAGE_SIZE;
+
+    struct region_spec spec = { .pages = pages, .prot = prot };
+    struct shm *own_shm = NULL;
+    if (file == NULL && shared) {
+        /* Shared anonymous memory: a fresh object only this mapping holds
+         * (it would be shared with children made by fork, which Kovalen
+         * doesn't have; kept for the C library's sake). */
+        int err;
+        own_shm = shm_create(request->length, &err);
+        if (own_shm == NULL)
+            return err == -EINVAL ? -ENOMEM : err;
+        spec.kind = REGION_SHARED;
+        spec.shm = own_shm;
+        spec.max_prot = MEMORY_READ | MEMORY_WRITE;
+    } else if (file == NULL) {
+        spec.kind = REGION_ANONYMOUS;
+        spec.max_prot = MEMORY_READ | MEMORY_WRITE;
+        spec.charged = true;
+    } else {
+        if (file->type != FILE_TYPE_FILE)
+            return -EINVAL;
+        if (!(file->flags & FILE_READ) || !(file_rights & RIGHT_READ))
+            return -EACCES;
+        if (!IS_ALIGNED(request->offset, PAGE_SIZE) ||
+            request->offset > (uint64_t)INT64_MAX - pages * PAGE_SIZE)  /* file offsets are signed */
+            return -EINVAL;
+        bool may_write = (file->flags & FILE_WRITE) && (file_rights & RIGHT_WRITE);
+        spec.kind = REGION_FILE;
+        spec.shared = shared;
+        spec.offset = request->offset / PAGE_SIZE;
+        /* A private mapping may always be written: the writes are its own. */
+        spec.max_prot = MEMORY_READ | (!shared || may_write ? MEMORY_WRITE : 0);
+        spec.charged = !shared && (prot & MEMORY_WRITE);
+    }
+    if (prot & ~spec.max_prot) {
+        if (own_shm != NULL)
+            kobject_put(&own_shm->object);
+        return -EACCES;
+    }
+    if (spec.kind == REGION_FILE) {
+        int err = page_cache_get(file, &spec.cache);
+        if (err < 0)
+            return err;
+    }
+
+    mutex_lock(&p->memory_lock);
+    int err = p->space != NULL ? 0 : -EINVAL;
+    uintptr_t hint = request->address;
+    if (err == 0 && fixed) {
+        uintptr_t end;
+        size_t count;
+        if (user_pages(hint, request->length, &end, &count) < 0 || hint < USER_IMAGE_START)
+            err = -EINVAL;
+        else if (touches_fixed_regions(p, hint, end))
+            err = -EINVAL;
+        else if (overlaps_existing(p, hint, pages) && (request->flags & MEMORY_FIXED_NOREPLACE))
+            err = -EEXIST;
+        else
+            err = remove_range(p, hint, end);   /* MEMORY_FIXED replaces */
+        spec.start = hint;
+    } else if (err == 0) {
+        /* A hint is taken if that range is free (and leaves the guard gap
+         * to its neighbours); otherwise anywhere. */
+        if (hint != 0 && IS_ALIGNED(hint, PAGE_SIZE) && hint >= USER_MAP_START &&
+            hint < USER_MAP_END && pages <= (USER_MAP_END - hint) / PAGE_SIZE - 1 &&
+            !overlaps_existing(p, hint - PAGE_SIZE, pages + 2))
+            spec.start = hint;
+        else
+            err = find_free_range(p, pages, &spec.start);
+    }
+    struct vm_region *region = NULL;
+    if (err == 0)
+        err = add_region(p, &spec, 0, &region);
+    if (err == 0 && spec.kind == REGION_FILE)
+        page_cache_attach(spec.cache, region,
+                          shared && (spec.max_prot & MEMORY_WRITE) ? file : NULL);
+    mutex_unlock(&p->memory_lock);
+
+    if (own_shm != NULL)
+        kobject_put(&own_shm->object);  /* the region holds its own */
+    if (err < 0) {
+        if (spec.cache != NULL)
+            page_cache_put(spec.cache);
+        return err;
+    }
+    *address_out = spec.start;
+    return 0;
+}
+
+int process_unmap_range(struct process *p, uintptr_t address, size_t length)
+{
+    uintptr_t end;
+    size_t pages;
+    int err = user_pages(address, length, &end, &pages);
+    if (err < 0)
+        return err;
+    mutex_lock(&p->memory_lock);
+    if (touches_fixed_regions(p, address, end))
+        err = -EINVAL;
+    else
+        err = remove_range(p, address, end);
+    mutex_unlock(&p->memory_lock);
+    return err;
+}
+
+/* The checks shared by protect, sync and advise. Caller holds the lock. */
+static int check_range_locked(struct process *p, uintptr_t address, uintptr_t end)
+{
+    if (touches_fixed_regions(p, address, end))
+        return -EINVAL;
+    if (!fully_mapped(p, address, end))
+        return -ENOMEM;
+    return 0;
+}
+
+int process_check_range(struct process *p, uintptr_t address, size_t length)
+{
+    uintptr_t end;
+    size_t pages;
+    int err = user_pages(address, length, &end, &pages);
+    if (err < 0)
+        return err;
+    mutex_lock(&p->memory_lock);
+    err = check_range_locked(p, address, end);
+    mutex_unlock(&p->memory_lock);
+    return err;
+}
+
+/* The pages of r inside [start, end). */
+static void clip(const struct vm_region *r, uintptr_t start, uintptr_t end, uintptr_t *from,
+                 size_t *pages)
+{
+    uintptr_t a = r->start > start ? r->start : start;
+    uintptr_t b = region_end(r) < end ? region_end(r) : end;
+    *from = a;
+    *pages = b > a ? (b - a) / PAGE_SIZE : 0;
+}
+
+int process_protect(struct process *p, uintptr_t address, size_t length, uint32_t prot)
+{
+    if (prot & ~MEMORY_PROT_ALL)
+        return -EINVAL;
+    prot = normalize_prot(prot);
+    if (prot & MEMORY_EXEC)
+        return -EPERM;                  /* debt K92 */
+    uintptr_t end;
+    size_t pages;
+    int err = user_pages(address, length, &end, &pages);
+    if (err < 0)
+        return err;
+
+    mutex_lock(&p->memory_lock);
+    err = check_range_locked(p, address, end);
+    /* Every region must allow it; private file mappings becoming writable
+     * must be committed first (their copies will need RAM). */
+    size_t to_charge = 0;
+    if (err == 0) {
+        list_for_each(node, &p->regions) {
+            struct vm_region *r = list_entry(node, struct vm_region, node);
+            uintptr_t from;
+            size_t count;
+            clip(r, address, end, &from, &count);
+            if (count == 0)
+                continue;
+            if (prot & ~r->max_prot)
+                err = -EACCES;
+            if (!r->charged && (prot & MEMORY_WRITE) && r->kind == REGION_FILE && !r->shared)
+                to_charge += count;
+        }
+    }
+    struct spares s = { { NULL, NULL } };
+    if (err == 0)
+        err = spares_take(p, &s);
+    if (err == 0 && to_charge > 0)
+        err = user_memory_commit(&p->committed_pages, PROCESS_MEMORY_LIMIT_PAGES, to_charge);
+    if (err < 0) {
+        spares_drop(&s);
+        mutex_unlock(&p->memory_lock);
+        return err;
+    }
+    split_at_edges(p, address, end, &s);
+    spares_drop(&s);
+    unsigned own = vmm_flags_of(prot);
+    list_for_each(node, &p->regions) {
+        struct vm_region *r = list_entry(node, struct vm_region, node);
+        if (r->start >= end)
+            break;
+        if (r->start < address)
+            continue;
+        if (!r->charged && (prot & MEMORY_WRITE) && r->kind == REGION_FILE && !r->shared)
+            r->charged = true;          /* (committed above) */
+        r->prot = prot;
+        /* A private file mapping keeps the cache's pages read-only even
+         * when writable: a write must fault, to make the copy. */
+        unsigned shared_flags = r->kind == REGION_FILE && !r->shared ? own & ~VMM_WRITE : own;
+        vmm_protect_range(r->space, r->start, r->pages, own, shared_flags);
+    }
+    /* Merge what became alike again (both edges and inside). */
+    list_for_each(node, &p->regions) {
+        struct vm_region *r = list_entry(node, struct vm_region, node);
+        if (region_end(r) < address)
+            continue;
+        if (r->start > end)
+            break;
+        while (r->node.next != &p->regions &&
+               mergeable(r, list_entry(r->node.next, struct vm_region, node)))
+            merge_with_next(p, r);
+    }
+    mutex_unlock(&p->memory_lock);
+    return 0;
+}
+
+int process_sync(struct process *p, uintptr_t address, size_t length)
+{
+    uintptr_t end;
+    size_t pages;
+    int err = user_pages(address, length, &end, &pages);
+    if (err < 0)
+        return err;
+    mutex_lock(&p->memory_lock);
+    /* msync may name the image or stack (nothing to write there). */
+    if (!fully_mapped(p, address, end))
+        err = -ENOMEM;
+    if (err == 0) {
+        list_for_each(node, &p->regions) {
+            struct vm_region *r = list_entry(node, struct vm_region, node);
+            uintptr_t from;
+            size_t count;
+            clip(r, address, end, &from, &count);
+            if (count > 0 && r->kind == REGION_FILE && r->shared &&
+                page_cache_sync_range(r->cache, r, from, count) < 0)
+                err = -EIO;
+        }
+    }
+    mutex_unlock(&p->memory_lock);
+    return err;
+}
+
+int process_advise_dont_need(struct process *p, uintptr_t address, size_t length)
+{
+    uintptr_t end;
+    size_t pages;
+    int err = user_pages(address, length, &end, &pages);
+    if (err < 0)
+        return err;
+    mutex_lock(&p->memory_lock);
+    err = check_range_locked(p, address, end);
+    if (err == 0) {
+        list_for_each(node, &p->regions) {
+            struct vm_region *r = list_entry(node, struct vm_region, node);
+            uintptr_t from;
+            size_t count;
+            clip(r, address, end, &from, &count);
+            release_pages(p, r, from, count);   /* the next touch starts afresh */
+        }
+    }
+    mutex_unlock(&p->memory_lock);
+    return err;
+}
+
+/* ------------------------------------------------------------- futexes -- */
+
+enum futex_key_kind process_futex_key(struct process *p, uintptr_t address,
+                                      void **key_object, uint64_t *key_offset)
+{
+    enum futex_key_kind kind = FUTEX_KEY_PRIVATE;
+    *key_object = NULL;
+    *key_offset = 0;
+    if (mutex_is_held_by_me(&p->memory_lock))
+        return kind;
+    mutex_lock(&p->memory_lock);
+    struct vm_region *r = find_region(p, address);
+    if (r != NULL && r->kind == REGION_SHARED) {
+        kobject_get(&r->shm->object);
+        *key_object = r->shm;
+        kind = FUTEX_KEY_SHM;
+    } else if (r != NULL && r->kind == REGION_FILE && r->shared) {
+        page_cache_hold(r->cache);
+        *key_object = r->cache;
+        kind = FUTEX_KEY_FILE;
+    }
+    if (kind != FUTEX_KEY_PRIVATE)
+        *key_offset = r->offset * PAGE_SIZE + (address - r->start);
+    mutex_unlock(&p->memory_lock);
+    return kind;
+}
+
+void process_futex_key_put(enum futex_key_kind kind, void *key_object)
+{
+    if (kind == FUTEX_KEY_SHM)
+        kobject_put(&((struct shm *)key_object)->object);
+    else if (kind == FUTEX_KEY_FILE)
+        page_cache_put(key_object);
+}
+
+/* ---------------------------------------------------------- the kernel -- */
+
 int process_write_memory(struct process *p, uintptr_t address, const void *data,
                          size_t size)
 {
     const uint8_t *source = data;
-    while (size > 0) {
+    int err = 0;
+    mutex_lock(&p->memory_lock);
+    while (size > 0 && err == 0) {
         size_t in_page = PAGE_SIZE - (address & (PAGE_SIZE - 1));
         size_t chunk = size < in_page ? size : in_page;
         phys_addr_t frame;
-        if (!vmm_query(p->space, address, &frame, NULL))
-            return -EFAULT;
+        if (!vmm_query(p->space, address, &frame, NULL)) {
+            /* Not touched yet: give it its page first. */
+            struct vm_region *r = find_region(p, address);
+            if (r == NULL || r->kind == REGION_FILE)
+                err = -EFAULT;
+            else
+                err = populate(p, r, ALIGN_DOWN(address, PAGE_SIZE));
+            if (err == 0 && !vmm_query(p->space, address, &frame, NULL))
+                err = -EFAULT;
+            if (err < 0)
+                break;
+        }
         /* Write through the direct map: it works even when this process's
          * page tables aren't the active ones, and even for pages the
          * program itself may only read or execute. */
@@ -255,24 +966,38 @@ int process_write_memory(struct process *p, uintptr_t address, const void *data,
         source += chunk;
         size -= chunk;
     }
-    return 0;
+    mutex_unlock(&p->memory_lock);
+    return err;
 }
 
 void process_free_all_memory(struct process *p)
 {
     mutex_lock(&p->memory_lock);
-    /* Shared mappings first: they hold references to their objects. The
+    /* File and shared regions are taken apart properly: the page cache
+     * must hear about every mapping that goes (and write back what a
+     * shared one changed); shared memory objects lose a reference. The
      * private pages are freed in one sweep by vmm_space_destroy(), which
-     * is faster than unmapping region by region. */
+     * is faster than unmapping region by region - so here they are only
+     * counted out. (p->space may be NULL already: each region keeps its
+     * space.) */
     list_for_each_safe(node, &p->regions) {
         struct vm_region *r = list_entry(node, struct vm_region, node);
-        list_remove(&r->node);
+        if (r->kind == REGION_FILE) {
+            destroy_region(p, r);
+            continue;
+        }
+        if (r->charged)
+            user_memory_uncommit(&p->committed_pages, r->pages);
         if (r->kind == REGION_SHARED)
             kobject_put(&r->shm->object);
+        list_remove(&r->node);
+        p->reserved_pages -= r->pages;
+        p->region_count--;
         kfree(r);
     }
-    p->private_pages = 0;
-    p->mapped_pages = 0;
-    p->region_count = 0;
+    user_memory_backed(-(int64_t)__atomic_load_n(&p->private_pages, __ATOMIC_RELAXED));
+    __atomic_store_n(&p->private_pages, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->mapped_pages, 0, __ATOMIC_RELAXED);
+    KASSERT(p->committed_pages == 0 && p->region_count == 0 && p->reserved_pages == 0);
     mutex_unlock(&p->memory_lock);
 }

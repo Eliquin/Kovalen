@@ -825,3 +825,34 @@ and tested (KTESTs, `nettest`, host fuzzers - `make test`):
 Open (PLAN debt K30-K38): ARP and DHCP can't be authenticated on a LAN,
 no protected management frames (deauthentication attacks), no SYN
 cookies, the Wi-Fi state machine isn't host-fuzzed yet.
+
+## v0.3 Foundation (December 2026; order in PLAN.md)
+
+**Memory on demand (K5) and futexes across programs (K42)**
+- [x] Program memory is given at first touch, zeroed; mappings are
+      promised RAM when made and refused if the machine could not keep
+      every promise; a program that still finds no RAM at a first touch is
+      ended alone, with a log line (`EXIT_OUT_OF_MEMORY`)
+- [x] A page fault the kernel takes with a spinlock held or preemption
+      off is refused (the copy fails with -EFAULT); the futex code reads
+      its word without sleeping and retries
+- [x] `SYS_MEMORY` (78): anonymous and file mappings (read-only, private
+      copy-on-write, shared-writable), a hint or a fixed address, partial
+      unmap, protection changes, sync, "don't need" - what musl's mmap,
+      munmap, mprotect, msync and madvise need. User library:
+      `memory_map_ex`, `memory_unmap_range`, `memory_protect`,
+      `memory_sync`, `memory_advise`; malloc gives back its spare
+      arena's pages
+- [x] One bounded page cache per file, shared by every mapping and by
+      `read`/`write`; shared pages written back on sync, unmap, close and
+      `vfs_sync_all` through the file system's ordinary write path (so
+      never to a read-only volume); clean pages evicted under pressure
+- [x] A futex in shared memory or a shared file mapping is the same
+      futex in every program that maps it
+- [x] KTESTs (`src/proc/memory_test.c`), `maptest`, `syscalltest` cases,
+      a `fuzz` entry
+
+Open (PLAN debt K90-K94): program images are not mapped from the page
+cache, files have a cache only while in use, no executable mappings,
+`MEMORY_NONE` memory is still reachable through system calls, no page
+cache figures in the Task Manager.

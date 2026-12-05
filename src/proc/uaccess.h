@@ -26,9 +26,25 @@
 /* Is [address, address + size) entirely inside user space? */
 bool user_range_ok(uintptr_t address, size_t size);
 
-/* 0 or -EFAULT. */
+/* 0 or -EFAULT.
+ *
+ * MEMORY ON DEMAND: a program page may not have RAM yet; touching it
+ * makes the page-fault handler give it some (mm/fault.c), which may sleep
+ * - so these copies may sleep too, and must NOT be called with a spinlock
+ * held or interrupts off. If they are, a page that isn't present simply
+ * fails the copy with -EFAULT (the handler refuses to sleep there), and a
+ * warning names the caller once. */
 int copy_from_user(void *kernel_destination, const void *user_source, size_t size);
 int copy_to_user(void *user_destination, const void *kernel_source, size_t size);
+
+/*
+ * For the rare reader that must look at program memory under a spinlock
+ * (sync/futex.c): never sleeps, and fails with -EFAULT for a page that
+ * isn't present yet as well as for a bad address. On -EFAULT drop the
+ * lock, copy_from_user the same bytes (that faults the page in, or tells
+ * a really bad address), and try again.
+ */
+int copy_from_user_atomic(void *kernel_destination, const void *user_source, size_t size);
 
 /*
  * Copy a '\0'-terminated string of at most capacity - 1 characters.

@@ -132,18 +132,39 @@ enum process_state {
 enum region_kind {
     REGION_IMAGE,           /* part of the program file   */
     REGION_STACK,
-    REGION_ANONYMOUS,       /* SYS_MEMORY_MAP             */
+    REGION_ANONYMOUS,       /* SYS_MEMORY_MAP, SYS_MEMORY anonymous private */
     REGION_SHARED,          /* a mapped shared memory object */
+    REGION_FILE,            /* a mapped file, through its page cache */
 };
 
-/* One contiguous piece of a process's memory. */
+/*
+ * One contiguous piece of a process's memory, with one protection
+ * (proc/process_memory.c). Pages get RAM on first touch; a region only
+ * says what that RAM is to be (zeroes, a shared memory object's pages, a
+ * file's cached pages, or a private copy of them).
+ */
 struct vm_region {
-    struct list_node node;          /* in process->regions, sorted by start */
-    uintptr_t        start;
-    size_t           pages;
-    unsigned         flags;         /* VMM_ flags                           */
-    enum region_kind kind;
-    struct shm      *shm;           /* REGION_SHARED: a reference           */
+    struct list_node   node;        /* in process->regions, sorted by start */
+    uintptr_t          start;
+    size_t             pages;
+    uint32_t           prot;        /* MEMORY_READ/WRITE (abi/memory.h)     */
+    uint32_t           max_prot;    /* what prot may become (the handle's
+                                       and the file's rights)              */
+    enum region_kind   kind;
+    bool               shared;      /* REGION_FILE: a shared mapping        */
+    bool               charged;     /* its pages are committed
+                                       (mm/user_memory.h)                  */
+    uint64_t           mapping_id;  /* the same for every piece of one
+                                       mapping (SYS_MEMORY_UNMAP removes
+                                       all of them)                        */
+    uint64_t           offset;      /* in pages: into the shm or the file   */
+    struct shm        *shm;         /* REGION_SHARED: a reference           */
+    struct page_cache *cache;       /* REGION_FILE: a reference             */
+    struct process    *owner;
+    struct address_space *space;    /* the owner's (kept here: the page
+                                       cache reaches regions through it,
+                                       and it outlives p->space at exit)   */
+    struct list_node   cache_node;  /* REGION_FILE: in the cache's list     */
 };
 
 struct process {
@@ -186,11 +207,19 @@ struct process {
     bool               suspended;
     struct wait_queue  resume_waiters;  /* its threads while suspended      */
 
-    struct mutex       memory_lock; /* protects regions, private_pages      */
+    struct mutex       memory_lock; /* protects regions and the counts     */
     struct list_node   regions;
+    /* Pages that have RAM right now: its own (private_pages), and all
+     * mapped ones, shared memory and file cache pages included
+     * (mapped_pages). Atomic: the page cache changes them too, when it
+     * evicts a page from a mapping. */
     size_t             private_pages;
-    size_t             mapped_pages;    /* all regions, shared included     */
+    size_t             mapped_pages;
+    size_t             committed_pages; /* promised (mm/user_memory.h)    */
+    size_t             reserved_pages;  /* in all regions: the address
+                                           space it set aside             */
     size_t             region_count;
+    uint64_t           next_mapping_id;
 
     struct handle_table handles;
 
@@ -402,8 +431,46 @@ int  process_map_anonymous(struct process *p, size_t bytes, uintptr_t *address_o
 /* Map a shared memory object. */
 int  process_map_shared(struct process *p, struct shm *shm, bool writable,
                         uintptr_t *address_out);
-/* Remove a mapping made by one of the two above, by its start address. */
+/* Remove a mapping made by one of the two above (all of it, also if
+ * SYS_MEMORY split it since), by its start address. */
 int  process_unmap(struct process *p, uintptr_t address);
+
+/* SYS_MEMORY (abi/memory.h; argument checks of the system call itself are
+ * in syscall_memory.c). `file` is NULL for anonymous memory; `file_rights`
+ * are the handle's. Each returns 0 or an error as abi/memory.h says. */
+struct memory_map_request;
+struct vfs_file;
+int  process_map(struct process *p, const struct memory_map_request *request,
+                 struct vfs_file *file, uint32_t file_rights, uintptr_t *address_out);
+int  process_unmap_range(struct process *p, uintptr_t address, size_t length);
+int  process_protect(struct process *p, uintptr_t address, size_t length, uint32_t prot);
+int  process_sync(struct process *p, uintptr_t address, size_t length);
+int  process_advise_dont_need(struct process *p, uintptr_t address, size_t length);
+/* The range is completely mapped by regions SYS_MEMORY may change: 0,
+ * -ENOMEM (a hole), -EINVAL (image or stack). For MEMORY_ADVISE. */
+int  process_check_range(struct process *p, uintptr_t address, size_t length);
+
+/*
+ * A page fault at user `address` of p (its own thread, p's address space
+ * active, no locks held: mm/fault.c checks). Gives the page RAM if the
+ * access is allowed there. 0 (retry the access), -EFAULT (nothing there,
+ * or past the end of a mapped file) or -EACCES (mapped, but not for this
+ * access): the program crashes, or the kernel's copy fails; -ENOMEM (no
+ * RAM: the program is ended), -EIO (the file could not be read).
+ */
+int  process_handle_fault(struct process *p, uintptr_t address, bool write, bool exec);
+
+/* What a futex at user `address` is keyed by (sync/futex.c): the shared
+ * memory object or page cache and the byte offset in it if the word is in
+ * shared memory or a shared file mapping (*key_object then holds a
+ * reference: release it with process_futex_key_put), else NULL. */
+enum futex_key_kind { FUTEX_KEY_PRIVATE, FUTEX_KEY_SHM, FUTEX_KEY_FILE };
+enum futex_key_kind process_futex_key(struct process *p, uintptr_t address,
+                                      void **key_object, uint64_t *key_offset);
+void process_futex_key_put(enum futex_key_kind kind, void *key_object);
+
+/* For the page cache: pages of p that got (+) or lost (-) RAM. */
+void process_memory_account(struct process *p, int64_t private_delta, int64_t mapped_delta);
 
 /* Map pages at a fixed address (program loading). */
 int  process_map_fixed(struct process *p, uintptr_t start, size_t pages,

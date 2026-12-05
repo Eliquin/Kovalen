@@ -183,6 +183,8 @@ enum syscall_number {
     /* Priorities, suspend and resume (abi/thread.h): owner or root;
      * only root raises a program above normal. */
     SYS_SCHED           = 74, /* (uint32_t op = SCHED_*, int64_t pid, a)  -> see abi/thread.h */
+    /* File mappings, protection, sync and advice on memory (abi/memory.h). */
+    SYS_MEMORY          = 78, /* (uint32_t op = MEMORY_*, a, b, c)       -> see abi/memory.h */
     SYS_COUNT
 };
 

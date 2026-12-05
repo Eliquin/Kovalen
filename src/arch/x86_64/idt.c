@@ -20,6 +20,7 @@
 #include "arch/x86_64/smp.h"
 #include "sync/spinlock.h"
 #include "mm/vmm.h"
+#include "mm/fault.h"
 #include "sched/thread.h"
 #include "proc/process.h"
 #include "lib/kprintf.h"
@@ -363,6 +364,12 @@ void interrupt_handler(struct interrupt_frame *frame)
          * another thread (or a fixed-up one in the kernel) would replace
          * it, and the report would name the wrong address. */
         uint64_t cr2 = n == EXCEPTION_PAGE_FAULT ? read_cr2() : 0;
+
+        /* Program memory is given on demand (mm/fault.c): a page touched
+         * for the first time, or a copy-on-write. Handled there, the
+         * access simply runs again. */
+        if (n == EXCEPTION_PAGE_FAULT && mm_page_fault(frame, cr2))
+            return;
 
         /*
          * Was it a fault in one of the "risky" instructions that are

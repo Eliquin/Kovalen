@@ -15,6 +15,7 @@
 #include "drivers/timer.h"
 #include "lib/errno.h"
 #include "fs/vfs.h"
+#include "fs/diskman.h"
 
 /* Run fuzz SEED CALLS as `user`; its exit code (or -1). */
 static int fuzz(const char *seed, const char *calls)
@@ -52,6 +53,10 @@ KTEST(random_system_calls_leave_the_kernel_standing)
      * page that was not leaked at all.
      */
     struct mem_snapshot before;
+    /* The disk manager describes the disks the first time a program looks
+     * (the run's SYS_DISK calls), in its own thread, and keeps that
+     * description: let it finish now, or it lands in the measurement. */
+    diskman_settle(5000);
     KCHECK(mem_settle(idle.threads, 10000, &before));
 
     static const char *const seeds[] = { "1", "2", "3", "4", "5", "6" };

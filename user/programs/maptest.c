@@ -1,0 +1,597 @@
+/*
+ * maptest - tests memory on demand and SYS_MEMORY (abi/memory.h) the way a
+ * program uses them: first-touch zero pages, partial unmapping, changing
+ * protection, file mappings (private copy-on-write, shared with
+ * write-back), the page cache shared with read() and write(), giving
+ * pages back, and futexes shared between two programs.
+ *
+ *   maptest                   every single-program check; exit code =
+ *                             number of failures
+ *   maptest write-readonly    writes to a page it made read-only (must be
+ *                             ended by the kernel: a crash)
+ *   maptest past-end          touches a file mapping past the file's end
+ *                             (must crash)
+ *   maptest oom MIB GO        maps MIB MiB, waits until the file GO exists,
+ *                             then touches every page (the kernel test
+ *                             takes the RAM away first: must be ended with
+ *                             EXIT_OUT_OF_MEMORY)
+ *   maptest futex-wait FILE   maps FILE shared, sleeps on a futex in it
+ *   maptest futex-wake FILE   wakes that futex from another program
+ *   maptest futex-timeout FILE  sleeps on it with a 100 ms timeout
+ *   maptest futex-shm         the same through shared memory: starts a
+ *                             child (futex-shm-child) that sends it a
+ *                             shared memory handle and wakes it
+ *   maptest touch-futex       FUTEX_WAIT on a page never touched (the
+ *                             kernel reads it under a spinlock: the fault
+ *                             is refused, retried without the lock)
+ * The kernel tests that run it are in src/proc/memory_test.c.
+ */
+#include "kovalen.h"
+
+static int failures;
+
+#define CHECK(condition)                                                       \
+    do {                                                                       \
+        if (!(condition)) {                                                    \
+            printf("maptest: FAILED line %d: %s\n", __LINE__, #condition);     \
+            failures++;                                                        \
+        }                                                                      \
+    } while (0)
+
+#define PAGE 4096u
+#define TEST_FILE "/tmp/maptest-file"
+
+static void *map_anonymous(size_t length, uint32_t prot)
+{
+    int err;
+    void *p = memory_map_ex(NULL, length, prot, MEMORY_PRIVATE | MEMORY_ANONYMOUS, -1, 0, &err);
+    if (p == NULL)
+        printf("maptest: anonymous map of %lu bytes: %s\n", (unsigned long)length,
+               error_name(err));
+    return p;
+}
+
+/* A byte of the test file's pattern. */
+static uint8_t pattern(size_t i)
+{
+    return (uint8_t)(i * 7 + i / PAGE);
+}
+
+/* /tmp/maptest-file: `size` bytes of pattern(). A handle open read+write. */
+static int make_file(size_t size)
+{
+    int h = file_open(TEST_FILE, FILE_READ | FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    if (h < 0)
+        return h;
+    static uint8_t chunk[PAGE];
+    for (size_t done = 0; done < size;) {
+        size_t n = size - done < PAGE ? size - done : PAGE;
+        for (size_t i = 0; i < n; i++)
+            chunk[i] = pattern(done + i);
+        if (file_write(h, chunk, n) != (long)n) {
+            handle_close(h);
+            return -EIO;
+        }
+        done += n;
+    }
+    return h;
+}
+
+static uint8_t read_byte_at(int handle, size_t at)
+{
+    uint8_t byte = 0xEE;
+    file_seek(handle, (int64_t)at, SEEK_SET);
+    file_read(handle, &byte, 1);
+    return byte;
+}
+
+/* 1. Anonymous memory is given on first touch, zeroed. */
+static void test_first_touch(void)
+{
+    const size_t length = 64u << 20;            /* 64 MiB: mostly never touched */
+    uint8_t *p = map_anonymous(length, MEMORY_READ | MEMORY_WRITE);
+    CHECK(p != NULL);
+    if (p == NULL)
+        return;
+    bool zero = true;
+    for (size_t at = 0; at < length; at += 4u << 20)
+        zero &= p[at] == 0 && p[at + 4095] == 0;
+    CHECK(zero);
+    p[12345] = 0x5A;
+    p[length - 1] = 0xA5;
+    CHECK(p[12345] == 0x5A && p[length - 1] == 0xA5);
+    CHECK(memory_unmap_range(p, length) == 0);
+
+    /* The old call: still a whole read/write mapping, zeroed. */
+    uint8_t *old = memory_map(3 * PAGE, NULL);
+    CHECK(old != NULL);
+    if (old) {
+        CHECK(old[0] == 0 && old[3 * PAGE - 1] == 0);
+        old[PAGE] = 1;
+        CHECK(memory_unmap(old) == 0);
+    }
+}
+
+/* 2. Unmapping part of a mapping, re-mapping the hole, and the old call
+ *    still removing every piece. */
+static void test_partial_unmap(void)
+{
+    uint8_t *p = map_anonymous(8 * PAGE, MEMORY_READ | MEMORY_WRITE);
+    CHECK(p != NULL);
+    if (p == NULL)
+        return;
+    for (int i = 0; i < 8; i++)
+        p[i * PAGE] = (uint8_t)(i + 1);
+    CHECK(memory_unmap_range(p + 2 * PAGE, 2 * PAGE) == 0);
+    CHECK(p[0] == 1 && p[PAGE] == 2 && p[4 * PAGE] == 5 && p[7 * PAGE] == 8);
+    /* The hole is free: FIXED_NOREPLACE may map there, not over page 1. */
+    int err;
+    uint8_t *hole = memory_map_ex(p + 2 * PAGE, 2 * PAGE, MEMORY_READ | MEMORY_WRITE,
+                                  MEMORY_PRIVATE | MEMORY_ANONYMOUS | MEMORY_FIXED_NOREPLACE,
+                                  -1, 0, &err);
+    CHECK(hole == p + 2 * PAGE);
+    if (hole)
+        CHECK(hole[0] == 0);                    /* new memory: zero again */
+    CHECK(memory_map_ex(p + PAGE, PAGE, MEMORY_READ, MEMORY_PRIVATE | MEMORY_ANONYMOUS |
+                        MEMORY_FIXED_NOREPLACE, -1, 0, &err) == NULL && err == -EEXIST);
+    /* MEMORY_FIXED replaces: page 4 becomes fresh zeroes. */
+    uint8_t *fixed = memory_map_ex(p + 4 * PAGE, PAGE, MEMORY_READ | MEMORY_WRITE,
+                                   MEMORY_PRIVATE | MEMORY_ANONYMOUS | MEMORY_FIXED, -1, 0,
+                                   &err);
+    CHECK(fixed == p + 4 * PAGE && p[4 * PAGE] == 0 && p[5 * PAGE] == 6);
+    /* Unmapping a range with holes in it is fine. */
+    CHECK(memory_unmap_range(p, 8 * PAGE) == 0);
+    CHECK(memory_unmap_range(p, 8 * PAGE) == 0);
+
+    /* SYS_MEMORY_UNMAP of a mapping split by MEMORY_PROTECT: all pieces. */
+    uint8_t *q = memory_map(4 * PAGE, NULL);
+    CHECK(q != NULL);
+    if (q) {
+        CHECK(memory_protect(q + PAGE, PAGE, MEMORY_READ) == 0);
+        CHECK(memory_unmap(q) == 0);
+        CHECK(memory_protect(q + 2 * PAGE, PAGE, MEMORY_READ) == -ENOMEM);  /* gone */
+    }
+    /* The program's own code and stack can't be unmapped or replaced. */
+    uintptr_t code = (uintptr_t)&test_partial_unmap & ~(uintptr_t)(PAGE - 1);
+    CHECK(memory_unmap_range((void *)code, PAGE) == -EINVAL);
+    CHECK(memory_map_ex((void *)code, PAGE, MEMORY_READ, MEMORY_PRIVATE | MEMORY_ANONYMOUS |
+                        MEMORY_FIXED, -1, 0, &err) == NULL && err == -EINVAL);
+}
+
+/* 3. Protection changes (writing to a read-only page: "write-readonly"). */
+static void test_protect(void)
+{
+    uint8_t *p = map_anonymous(4 * PAGE, MEMORY_READ | MEMORY_WRITE);
+    CHECK(p != NULL);
+    if (p == NULL)
+        return;
+    p[PAGE] = 42;
+    CHECK(memory_protect(p, 4 * PAGE, MEMORY_READ) == 0);
+    CHECK(p[PAGE] == 42 && p[3 * PAGE] == 0);       /* readable, contents kept */
+    CHECK(memory_protect(p, 4 * PAGE, MEMORY_READ | MEMORY_WRITE) == 0);
+    p[PAGE] = 43;
+    CHECK(p[PAGE] == 43);
+    CHECK(memory_protect(p, 4 * PAGE, MEMORY_NONE) == 0);
+    CHECK(memory_protect(p + PAGE, PAGE, MEMORY_READ) == 0);
+    CHECK(p[PAGE] == 43);                           /* kept through "no access" */
+    CHECK(memory_protect(p, PAGE, MEMORY_READ | MEMORY_EXEC) == -EPERM);
+    CHECK(memory_protect(p, 5 * PAGE, MEMORY_READ) == -ENOMEM);   /* past the end */
+    CHECK(memory_unmap_range(p, 4 * PAGE) == 0);
+    /* Many alternating changes merge back: no region limit is reached. */
+    uint8_t *q = map_anonymous(64 * PAGE, MEMORY_READ | MEMORY_WRITE);
+    CHECK(q != NULL);
+    if (q) {
+        for (int round = 0; round < 50; round++) {
+            for (int i = 0; i < 64; i += 2)
+                CHECK(memory_protect(q + i * PAGE, PAGE, MEMORY_READ) == 0);
+            CHECK(memory_protect(q, 64 * PAGE, MEMORY_READ | MEMORY_WRITE) == 0);
+        }
+        q[63 * PAGE] = 1;
+        CHECK(memory_unmap_range(q, 64 * PAGE) == 0);
+    }
+}
+
+/* 4. A private file mapping: the file's bytes, and writes stay private. */
+static void test_file_private(void)
+{
+    const size_t size = 3 * PAGE + 100;
+    int h = make_file(size);
+    CHECK(h >= 0);
+    if (h < 0)
+        return;
+    int err;
+    uint8_t *p = memory_map_ex(NULL, 4 * PAGE, MEMORY_READ | MEMORY_WRITE, MEMORY_PRIVATE,
+                               h, 0, &err);
+    CHECK(p != NULL);
+    if (p) {
+        bool same = true;
+        for (size_t i = 0; i < size; i++)
+            same &= p[i] == pattern(i);
+        CHECK(same);
+        CHECK(p[size] == 0 && p[4 * PAGE - 1] == 0);   /* the last page's tail */
+        p[PAGE + 5] = (uint8_t)~pattern(PAGE + 5);     /* copy-on-write */
+        CHECK(p[PAGE + 5] == (uint8_t)~pattern(PAGE + 5));
+        CHECK(read_byte_at(h, PAGE + 5) == pattern(PAGE + 5));   /* file unchanged */
+        /* A write to the file shows in pages not copied yet... */
+        uint8_t b = 0x77;
+        file_seek(h, 2 * PAGE, SEEK_SET);
+        CHECK(file_write(h, &b, 1) == 1);
+        CHECK(p[2 * PAGE] == 0x77);
+        /* ...but not in our own copy. */
+        file_seek(h, PAGE + 5, SEEK_SET);
+        CHECK(file_write(h, &b, 1) == 1);
+        CHECK(p[PAGE + 5] == (uint8_t)~pattern(PAGE + 5));
+        /* MEMORY_ADVICE_DONT_NEED drops our copy: the file again. */
+        CHECK(memory_advise(p + PAGE, PAGE, MEMORY_ADVICE_DONT_NEED) == 0);
+        CHECK(p[PAGE + 5] == 0x77);
+        CHECK(memory_unmap_range(p, 4 * PAGE) == 0);
+    }
+    /* Offsets: page-aligned only; a mapping may start inside the file. */
+    CHECK(memory_map_ex(NULL, PAGE, MEMORY_READ, MEMORY_PRIVATE, h, 100, &err) == NULL &&
+          err == -EINVAL);
+    uint8_t *second = memory_map_ex(NULL, PAGE, MEMORY_READ, MEMORY_PRIVATE, h, 2 * PAGE, &err);
+    CHECK(second != NULL && second[1] == pattern(2 * PAGE + 1));
+    if (second)
+        memory_unmap_range(second, PAGE);
+    handle_close(h);
+    /* A read-only handle: private mappings may still be written (own copy). */
+    int ro = file_open(TEST_FILE, FILE_READ);
+    CHECK(ro >= 0);
+    uint8_t *q = memory_map_ex(NULL, PAGE, MEMORY_READ | MEMORY_WRITE, MEMORY_PRIVATE, ro, 0,
+                               &err);
+    CHECK(q != NULL);
+    if (q) {
+        q[0] = 9;
+        CHECK(q[0] == 9);
+        memory_unmap_range(q, PAGE);
+    }
+    /* But not shared writable ones. */
+    CHECK(memory_map_ex(NULL, PAGE, MEMORY_READ | MEMORY_WRITE, MEMORY_SHARED, ro, 0,
+                        &err) == NULL && err == -EACCES);
+    uint8_t *r = memory_map_ex(NULL, PAGE, MEMORY_READ, MEMORY_SHARED, ro, 0, &err);
+    CHECK(r != NULL);
+    if (r) {
+        CHECK(memory_protect(r, PAGE, MEMORY_READ | MEMORY_WRITE) == -EACCES);
+        memory_unmap_range(r, PAGE);
+    }
+    handle_close(ro);
+    CHECK(file_delete(TEST_FILE) == 0);         /* nothing holds it open now */
+}
+
+/* 5. A shared file mapping: one page cache for mappings and read/write,
+ *    written back on sync and unmap. */
+static void test_file_shared(void)
+{
+    const size_t size = 2 * PAGE;
+    int h = make_file(size);
+    CHECK(h >= 0);
+    if (h < 0)
+        return;
+    int err;
+    uint8_t *a = memory_map_ex(NULL, size, MEMORY_READ | MEMORY_WRITE, MEMORY_SHARED, h, 0,
+                               &err);
+    uint8_t *b = memory_map_ex(NULL, size, MEMORY_READ, MEMORY_SHARED, h, 0, &err);
+    CHECK(a != NULL && b != NULL);
+    if (a == NULL || b == NULL)
+        return;
+    int other = file_open(TEST_FILE, FILE_READ);   /* a separate open */
+    CHECK(other >= 0);
+    a[10] = 0xAB;
+    CHECK(b[10] == 0xAB);                          /* the same page */
+    CHECK(read_byte_at(other, 10) == 0xAB);        /* and read() sees it */
+    /* write() shows in the mappings at once. */
+    uint8_t byte = 0xCD;
+    file_seek(h, PAGE + 1, SEEK_SET);
+    CHECK(file_write(h, &byte, 1) == 1);
+    CHECK(a[PAGE + 1] == 0xCD && b[PAGE + 1] == 0xCD);
+    CHECK(memory_sync(a, size, MEMORY_SYNC_NOW) == 0);
+    CHECK(memory_sync(a, size, 1u << 7) == -EINVAL);
+    a[PAGE + 2] = 0xEF;
+    CHECK(memory_unmap_range(a, size) == 0);       /* writes back */
+    CHECK(memory_unmap_range(b, size) == 0);
+    handle_close(other);
+    handle_close(h);
+    /* No mapping, no cache now: what read() finds is in the file itself. */
+    int again = file_open(TEST_FILE, FILE_READ);
+    CHECK(again >= 0);
+    CHECK(read_byte_at(again, 10) == 0xAB);
+    CHECK(read_byte_at(again, PAGE + 1) == 0xCD);
+    CHECK(read_byte_at(again, PAGE + 2) == 0xEF);
+    CHECK(read_byte_at(again, 11) == pattern(11));
+    handle_close(again);
+    CHECK(file_delete(TEST_FILE) == 0);
+}
+
+/* 6. Giving pages back. */
+static void test_dont_need(void)
+{
+    uint8_t *p = map_anonymous(4 * PAGE, MEMORY_READ | MEMORY_WRITE);
+    CHECK(p != NULL);
+    if (p == NULL)
+        return;
+    p[0] = 1;
+    p[3 * PAGE] = 2;
+    CHECK(memory_advise(p, 4 * PAGE, MEMORY_ADVICE_DONT_NEED) == 0);
+    CHECK(p[0] == 0 && p[3 * PAGE] == 0);
+    CHECK(memory_advise(p, 4 * PAGE, MEMORY_ADVICE_SEQUENTIAL) == 0);
+    CHECK(memory_advise(p, 4 * PAGE, 99) == -EINVAL);
+    CHECK(memory_advise(p, 5 * PAGE, MEMORY_ADVICE_NORMAL) == -ENOMEM);
+    CHECK(memory_unmap_range(p, 4 * PAGE) == 0);
+    /* Shared memory keeps its contents. */
+    int shm = shm_create(PAGE);
+    CHECK(shm >= 0);
+    int err;
+    uint8_t *s = shm_map(shm, MAP_READ | MAP_WRITE, &err);
+    CHECK(s != NULL);
+    if (s) {
+        s[5] = 55;
+        CHECK(memory_advise(s, PAGE, MEMORY_ADVICE_DONT_NEED) == 0);
+        CHECK(s[5] == 55);
+        CHECK(memory_unmap(s) == 0);
+    }
+    handle_close(shm);
+    /* Shared anonymous memory works like any memory here. */
+    uint8_t *sa = memory_map_ex(NULL, 2 * PAGE, MEMORY_READ | MEMORY_WRITE,
+                                MEMORY_SHARED | MEMORY_ANONYMOUS, -1, 0, &err);
+    CHECK(sa != NULL);
+    if (sa) {
+        CHECK(sa[PAGE] == 0);
+        sa[PAGE] = 3;
+        CHECK(sa[PAGE] == 3);
+        CHECK(memory_unmap_range(sa, 2 * PAGE) == 0);
+    }
+}
+
+/* 7. A heap that grows and shrinks (malloc gives back its spare arena's
+ *    pages): what it holds stays right. */
+static void test_heap(void)
+{
+    enum { COUNT = 64 };
+    uint8_t *blocks[COUNT];
+    for (int round = 0; round < 3; round++) {
+        for (int i = 0; i < COUNT; i++) {
+            blocks[i] = malloc(20000 + (size_t)i * 1000);
+            CHECK(blocks[i] != NULL);
+            if (blocks[i])
+                memset(blocks[i], i, 20000);
+        }
+        bool ok = true;
+        for (int i = 0; i < COUNT; i++)
+            ok &= blocks[i] == NULL || (blocks[i][0] == i && blocks[i][19999] == i);
+        CHECK(ok);
+        for (int i = 0; i < COUNT; i++)
+            free(blocks[i]);
+    }
+    uint8_t *z = calloc(1, 300000);
+    CHECK(z != NULL && z[299999] == 0);
+    free(z);
+}
+
+static int run_all(void)
+{
+    test_first_touch();
+    test_partial_unmap();
+    test_protect();
+    test_file_private();
+    test_file_shared();
+    test_dont_need();
+    test_heap();
+    if (failures == 0)
+        printf("maptest: all passed\n");
+    return failures;
+}
+
+/* --------------------------------------------- modes the kernel test uses -- */
+
+static int write_readonly(void)
+{
+    volatile uint8_t *p = map_anonymous(PAGE, MEMORY_READ | MEMORY_WRITE);
+    if (p == NULL || memory_protect((void *)p, PAGE, MEMORY_READ) < 0)
+        return 2;
+    p[0] = 1;                                   /* the kernel ends us here */
+    return 1;
+}
+
+static int past_end(void)
+{
+    int h = make_file(100);
+    if (h < 0)
+        return 2;
+    int err;
+    volatile uint8_t *p = memory_map_ex(NULL, 2 * PAGE, MEMORY_READ, MEMORY_SHARED, h, 0, &err);
+    if (p == NULL || p[99] != pattern(99) || p[100] != 0)
+        return 3;
+    return p[PAGE];                             /* wholly past the end: crash */
+}
+
+static uint64_t number(const char *text)
+{
+    uint64_t value = 0;
+    for (; *text >= '0' && *text <= '9'; text++)
+        value = value * 10 + (uint64_t)(*text - '0');
+    return value;
+}
+
+static int out_of_memory(const char *mib_text, const char *go)
+{
+    size_t length = (size_t)number(mib_text) << 20;
+    volatile uint8_t *p = map_anonymous(length, MEMORY_READ | MEMORY_WRITE);
+    if (p == NULL)
+        return 2;
+    struct file_info info;
+    uint64_t deadline = uptime_ms() + 30000;
+    while (file_stat(go, &info) < 0) {
+        if (uptime_ms() > deadline)
+            return 3;
+        sleep_ms(10);
+    }
+    for (size_t at = 0; at < length; at += PAGE)
+        p[at] = 1;                              /* ends us when RAM runs out */
+    return 0;
+}
+
+/* Map FILE (one page, made if needed) shared read/write. */
+static volatile uint32_t *map_futex_file(const char *path)
+{
+    int h = -1;
+    uint64_t deadline = uptime_ms() + 10000;
+    while ((h = file_open(path, FILE_READ | FILE_WRITE | FILE_CREATE)) < 0 &&
+           uptime_ms() < deadline)
+        sleep_ms(5);
+    if (h < 0)
+        return NULL;
+    struct file_info info;
+    if (file_fstat(h, &info) == 0 && info.size < PAGE)
+        file_truncate(h, PAGE);
+    int err;
+    volatile uint32_t *word = memory_map_ex(NULL, PAGE, MEMORY_READ | MEMORY_WRITE,
+                                            MEMORY_SHARED, h, 0, &err);
+    handle_close(h);                            /* the mapping keeps it open */
+    return word;
+}
+
+/* The waiter: announce it is about to sleep (1), then sleep on the word. */
+static int waiter(volatile uint32_t *word)
+{
+    __atomic_store_n(word, 1, __ATOMIC_SEQ_CST);
+    int r = futex_wait(word, 1, 20000);
+    if (r != 0) {
+        printf("maptest: futex wait returned %s\n", error_name(r));
+        return 10;
+    }
+    return 0;
+}
+
+/* The waker: wait for the announcement, then wake until it woke someone
+ * (the waiter may not be asleep yet the first time). */
+static int waker(volatile uint32_t *word)
+{
+    uint64_t deadline = uptime_ms() + 20000;
+    while (__atomic_load_n(word, __ATOMIC_SEQ_CST) != 1) {
+        if (uptime_ms() > deadline)
+            return 11;
+        sleep_ms(2);
+    }
+    while (uptime_ms() < deadline) {
+        int woken = futex_wake(word, 1);
+        if (woken == 1)
+            return 0;
+        if (woken < 0)
+            return 12;
+        sleep_ms(5);
+    }
+    printf("maptest: nobody to wake on the shared futex\n");
+    return 13;
+}
+
+static int futex_timeout(volatile uint32_t *word)
+{
+    uint32_t now = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+    uint64_t start = uptime_ms();
+    int r = futex_wait(word, now, 100);
+    uint64_t took = uptime_ms() - start;
+    if (r != -ETIMEDOUT || took < 90) {
+        printf("maptest: futex timeout gave %s after %lu ms\n", error_name(r),
+               (unsigned long)took);
+        return 14;
+    }
+    return 0;
+}
+
+static int futex_shm_child(const char *port_name)
+{
+    int server = port_lookup(port_name);
+    if (server < 0)
+        return 20;
+    int shm = shm_create(PAGE);
+    if (shm < 0)
+        return 21;
+    int err;
+    volatile uint32_t *word = shm_map(shm, MAP_READ | MAP_WRITE, &err);
+    if (word == NULL)
+        return 22;
+    /* Map it at another address than the parent will (an extra mapping
+     * first), so only keying by the object can make them meet. */
+    if (port_send(server, "m", 1, shm, RIGHT_READ | RIGHT_WRITE) < 0)
+        return 23;
+    return waker(word);
+}
+
+static int futex_shm_parent(void)
+{
+    int port = port_create();
+    char name[32];
+    snprintf(name, sizeof name, "maptest-%ld", (long)getpid());
+    if (port < 0 || port_publish(port, name) < 0)
+        return 30;
+    void *padding = map_anonymous(5 * PAGE, MEMORY_READ);   /* shift our addresses */
+    const char *argv[] = { "maptest", "futex-shm-child", name };
+    int64_t child = spawn("maptest", argv, 3);
+    if (child < 0)
+        return 31;
+    char byte;
+    struct port_message_info info;
+    long got = port_receive(port, &byte, 1, &info, 20000);
+    int code = 0;
+    if (got != 1 || info.handle < 0) {
+        code = 32;
+    } else {
+        int err;
+        volatile uint32_t *word = shm_map(info.handle, MAP_READ | MAP_WRITE, &err);
+        code = word != NULL ? waiter(word) : 33;
+    }
+    int child_code = -1;
+    wait_child(child, &child_code);
+    if (padding)
+        memory_unmap_range(padding, 5 * PAGE);
+    if (code == 0 && child_code != 0) {
+        printf("maptest: futex-shm-child ended with %d\n", child_code);
+        code = 34;
+    }
+    return code;
+}
+
+/* FUTEX_WAIT on a page never touched: the kernel's read under the futex
+ * spinlock can't fault it in, retries without the lock, and gets it. */
+static int touch_futex(void)
+{
+    uint32_t *p = map_anonymous(4 * PAGE, MEMORY_READ | MEMORY_WRITE);
+    if (p == NULL)
+        return 40;
+    int r = futex_wait(p + PAGE / 4, 1, 50);    /* holds 0, not 1 */
+    memory_unmap_range(p, 4 * PAGE);
+    return r == -EAGAIN ? 0 : 41;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2)
+        return run_all();
+    const char *mode = argv[1];
+    if (strcmp(mode, "write-readonly") == 0)
+        return write_readonly();
+    if (strcmp(mode, "past-end") == 0)
+        return past_end();
+    if (strcmp(mode, "oom") == 0 && argc > 3)
+        return out_of_memory(argv[2], argv[3]);
+    if (strcmp(mode, "futex-shm") == 0)
+        return futex_shm_parent();
+    if (strcmp(mode, "futex-shm-child") == 0 && argc > 2)
+        return futex_shm_child(argv[2]);
+    if (strcmp(mode, "touch-futex") == 0)
+        return touch_futex();
+    if (argc > 2 && strncmp(mode, "futex-", 6) == 0) {
+        volatile uint32_t *word = map_futex_file(argv[2]);
+        if (word == NULL)
+            return 50;
+        if (strcmp(mode, "futex-wait") == 0)
+            return waiter(word);
+        if (strcmp(mode, "futex-wake") == 0)
+            return waker(word);
+        if (strcmp(mode, "futex-timeout") == 0)
+            return futex_timeout(word);
+    }
+    printf("usage: maptest [write-readonly | past-end | oom MIB GO | futex-wait FILE |\n"
+           "               futex-wake FILE | futex-timeout FILE | futex-shm | touch-futex]\n");
+    return 99;
+}

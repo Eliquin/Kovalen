@@ -532,13 +532,14 @@ int vmm_unmap_page(struct address_space *space, uintptr_t va, phys_addr_t *pa_ou
     return err;
 }
 
-/* How many pages vmm_unmap_range handles per lock hold and invalidation:
- * bounds the time interrupts are off, and the frames remembered on the
- * stack until they may be released. */
+/* How many pages the range functions below handle per lock hold and
+ * invalidation: bounds the time interrupts are off, and the pages
+ * remembered on the stack until they may be reported. */
 #define UNMAP_BATCH 64
 
-int64_t vmm_unmap_range(struct address_space *space, uintptr_t va, size_t pages,
-                        void (*release)(phys_addr_t pa, void *context), void *context)
+/* Check a lower-or-upper-half range for the range functions: aligned,
+ * canonical, inside one half, changeable. 0, -EINVAL or -EPERM. */
+static int check_range(struct address_space *space, uintptr_t va, size_t pages)
 {
     if (!space_valid(space) || !IS_ALIGNED(va, PAGE_SIZE) || !is_canonical(va) ||
         pages > (UINT64_MAX - va) / PAGE_SIZE)
@@ -548,15 +549,38 @@ int64_t vmm_unmap_range(struct address_space *space, uintptr_t va, size_t pages,
         return -EINVAL;                 /* must stay inside one half */
     if (pages > 0 && (!changeable(va) || !changeable(end - 1)))
         return -EPERM;
+    return 0;
+}
 
+static void fill_info(struct vmm_page_info *info, uintptr_t va, uint64_t pte)
+{
+    info->va = va;
+    info->pa = pte & PTE_ADDRESS_MASK;
+    info->flags = pte_to_flags(pte);
+    info->dirty = (pte & PTE_DIRTY) != 0;
+}
+
+/*
+ * The one unmapping loop: vmm_unmap_range and vmm_unmap_range_each.
+ * Each page that was mapped is reported (to `each` with everything, or to
+ * `release` with the frame) AFTER the invalidation, outside the lock.
+ */
+static int64_t unmap_range_core(struct address_space *space, uintptr_t va, size_t pages,
+                                void (*release)(phys_addr_t pa, void *context),
+                                vmm_page_fn each, void *context)
+{
+    int err = check_range(space, va, pages);
+    if (err < 0)
+        return err;
+    uintptr_t end = va + pages * PAGE_SIZE;
     struct address_space *owner = owner_of(space, va);
     int64_t unmapped = 0;
     for (uintptr_t batch = va; batch < end; batch += UNMAP_BATCH * PAGE_SIZE) {
         size_t count = (end - batch) / PAGE_SIZE < UNMAP_BATCH ? (end - batch) / PAGE_SIZE
                                                                : UNMAP_BATCH;
-        phys_addr_t frames[UNMAP_BATCH];
+        struct vmm_page_info infos[UNMAP_BATCH];
         phys_addr_t tables[UNMAP_BATCH * 3];
-        size_t frame_count = 0, table_count = 0;
+        size_t found = 0, table_count = 0;
 
         uint64_t lock_flags = spin_lock_irqsave(&owner->lock);
         for (size_t i = 0; i < count; i++) {
@@ -564,23 +588,193 @@ int64_t vmm_unmap_range(struct address_space *space, uintptr_t va, size_t pages,
             uint64_t *pte;
             if (walk(owner, page, 3, false, false, &pte) != 0 || !(*pte & PTE_PRESENT))
                 continue;               /* not mapped (or part of a huge page) */
-            frames[frame_count++] = *pte & PTE_ADDRESS_MASK;
-            *pte = 0;
+            /* Atomically: the CPU may be setting the dirty bit right now
+             * on another processor (it does so with a locked operation). */
+            uint64_t old = __atomic_exchange_n(pte, 0, __ATOMIC_SEQ_CST);
+            fill_info(&infos[found++], page, old);
             table_count += (size_t)unlink_empty_tables(owner, page, &tables[table_count]);
         }
-        if (frame_count > 0)
+        if (found > 0)
             tlb_invalidate_range(batch, count, in_upper_half(batch), &owner->active_cpus);
         spin_unlock_irqrestore(&owner->lock, lock_flags);
 
-        for (size_t i = 0; i < frame_count; i++) {
-            if (release != NULL)
-                release(frames[i], context);
+        for (size_t i = 0; i < found; i++) {
+            if (each != NULL)
+                each(&infos[i], context);
+            else if (release != NULL)
+                release(infos[i].pa, context);
         }
         for (size_t i = 0; i < table_count; i++)
             table_free(tables[i]);
-        unmapped += (int64_t)frame_count;
+        unmapped += (int64_t)found;
     }
     return unmapped;
+}
+
+int64_t vmm_unmap_range(struct address_space *space, uintptr_t va, size_t pages,
+                        void (*release)(phys_addr_t pa, void *context), void *context)
+{
+    return unmap_range_core(space, va, pages, release, NULL, context);
+}
+
+int64_t vmm_unmap_range_each(struct address_space *space, uintptr_t va, size_t pages,
+                             vmm_page_fn each, void *context)
+{
+    return unmap_range_core(space, va, pages, NULL, each, context);
+}
+
+/* Walk to the level-1 entry of user page `va` (no tables made). Caller
+ * holds space->lock. NULL if there is none or it is not present. */
+static uint64_t *user_pte(struct address_space *space, uintptr_t va)
+{
+    uint64_t *pte;
+    if (walk(space, va, 3, false, false, &pte) != 0 || !(*pte & PTE_PRESENT))
+        return NULL;
+    return pte;
+}
+
+static bool user_page_request_ok(struct address_space *space, uintptr_t va)
+{
+    return space_valid(space) && space != &kernel_space && IS_ALIGNED(va, PAGE_SIZE) &&
+           va < USER_SPACE_END;
+}
+
+int vmm_unmap_if(struct address_space *space, uintptr_t va, phys_addr_t expected,
+                 bool *dirty_out)
+{
+    if (!user_page_request_ok(space, va))
+        return -EINVAL;
+    phys_addr_t empty_tables[3];
+    int empty_count = 0;
+    int err = -ENOENT;
+    uint64_t lock_flags = spin_lock_irqsave(&space->lock);
+    uint64_t *pte = user_pte(space, va);
+    if (pte != NULL && (*pte & PTE_ADDRESS_MASK) == expected) {
+        uint64_t old = __atomic_exchange_n(pte, 0, __ATOMIC_SEQ_CST);
+        if (dirty_out != NULL)
+            *dirty_out = (old & PTE_DIRTY) != 0;
+        empty_count = unlink_empty_tables(space, va, empty_tables);
+        tlb_invalidate_page(va, false, &space->active_cpus);
+        err = 0;
+    }
+    spin_unlock_irqrestore(&space->lock, lock_flags);
+    for (int i = 0; i < empty_count; i++)
+        table_free(empty_tables[i]);
+    return err;
+}
+
+int vmm_replace_page(struct address_space *space, uintptr_t va, phys_addr_t expected,
+                     phys_addr_t pa, unsigned flags, bool *dirty_out)
+{
+    if (!user_page_request_ok(space, va) || !valid_mapping_request(va, flags) ||
+        !(flags & VMM_USER) || !IS_ALIGNED(pa, PAGE_SIZE) || (pa & ~PTE_ADDRESS_MASK) != 0)
+        return -EINVAL;
+    int err = -ENOENT;
+    uint64_t lock_flags = spin_lock_irqsave(&space->lock);
+    uint64_t *pte = user_pte(space, va);
+    if (pte != NULL && (*pte & PTE_ADDRESS_MASK) == expected) {
+        uint64_t old = __atomic_exchange_n(pte, pa | flags_to_pte(va, flags), __ATOMIC_SEQ_CST);
+        if (dirty_out != NULL)
+            *dirty_out = (old & PTE_DIRTY) != 0;
+        /* Every CPU must forget the old frame before the caller frees or
+         * reuses it. */
+        tlb_invalidate_page(va, false, &space->active_cpus);
+        err = 0;
+    }
+    spin_unlock_irqrestore(&space->lock, lock_flags);
+    return err;
+}
+
+/* The permission bits of an entry, as vmm_protect_range sets them. */
+#define PTE_PERMISSIONS (PTE_WRITABLE | PTE_USER | PTE_NX)
+
+int64_t vmm_protect_range(struct address_space *space, uintptr_t va, size_t pages,
+                          unsigned flags, unsigned shared_flags)
+{
+    const unsigned allowed = VMM_WRITE | VMM_EXEC | VMM_USER;
+    if ((flags & ~allowed) || (shared_flags & ~allowed) || space == &kernel_space ||
+        ((flags & VMM_WRITE) && (flags & VMM_EXEC)) ||
+        ((shared_flags & VMM_WRITE) && (shared_flags & VMM_EXEC)))
+        return -EINVAL;
+    int err = check_range(space, va, pages);
+    if (err < 0)
+        return err;
+    if (pages > 0 && va + pages * PAGE_SIZE > USER_SPACE_END)
+        return -EINVAL;
+    /* The permission bits for each kind of page, worked out once. Only
+     * USER, WRITE and NX change; the frame, the cache type, SHARED and the
+     * accessed and dirty bits stay. Without VMM_USER a lower-half page
+     * belongs to nobody in ring 3: that is how "no access" (MEMORY_NONE)
+     * keeps a page's contents while every program access faults. */
+    uint64_t own_bits = flags_to_pte(va, flags | VMM_USER) & PTE_PERMISSIONS;
+    uint64_t shared_bits = flags_to_pte(va, shared_flags | VMM_USER) & PTE_PERMISSIONS;
+    if (!(flags & VMM_USER))
+        own_bits &= ~PTE_USER;
+    if (!(shared_flags & VMM_USER))
+        shared_bits &= ~PTE_USER;
+
+    uintptr_t end = va + pages * PAGE_SIZE;
+    int64_t changed = 0;
+    for (uintptr_t batch = va; batch < end; batch += UNMAP_BATCH * PAGE_SIZE) {
+        size_t count = (end - batch) / PAGE_SIZE < UNMAP_BATCH ? (end - batch) / PAGE_SIZE
+                                                               : UNMAP_BATCH;
+        size_t found = 0;
+        uint64_t lock_flags = spin_lock_irqsave(&space->lock);
+        for (size_t i = 0; i < count; i++) {
+            uint64_t *pte = user_pte(space, batch + i * PAGE_SIZE);
+            if (pte == NULL)
+                continue;
+            uint64_t old = __atomic_load_n(pte, __ATOMIC_RELAXED);
+            uint64_t bits;
+            do {
+                bits = (old & PTE_SHARED) ? shared_bits : own_bits;
+            } while (!__atomic_compare_exchange_n(pte, &old, (old & ~PTE_PERMISSIONS) | bits,
+                                                  false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+            found++;
+        }
+        if (found > 0)
+            tlb_invalidate_range(batch, count, false, &space->active_cpus);
+        spin_unlock_irqrestore(&space->lock, lock_flags);
+        changed += (int64_t)found;
+    }
+    return changed;
+}
+
+int64_t vmm_harvest_dirty(struct address_space *space, uintptr_t va, size_t pages,
+                          vmm_page_fn each, void *context)
+{
+    int err = check_range(space, va, pages);
+    if (err < 0)
+        return err;
+    if (space == &kernel_space || (pages > 0 && va + pages * PAGE_SIZE > USER_SPACE_END))
+        return -EINVAL;
+    uintptr_t end = va + pages * PAGE_SIZE;
+    int64_t harvested = 0;
+    for (uintptr_t batch = va; batch < end; batch += UNMAP_BATCH * PAGE_SIZE) {
+        size_t count = (end - batch) / PAGE_SIZE < UNMAP_BATCH ? (end - batch) / PAGE_SIZE
+                                                               : UNMAP_BATCH;
+        struct vmm_page_info infos[UNMAP_BATCH];
+        size_t found = 0;
+        uint64_t lock_flags = spin_lock_irqsave(&space->lock);
+        for (size_t i = 0; i < count; i++) {
+            uintptr_t page = batch + i * PAGE_SIZE;
+            uint64_t *pte = user_pte(space, page);
+            if (pte == NULL || !(*pte & PTE_DIRTY))
+                continue;
+            uint64_t old = __atomic_fetch_and(pte, ~PTE_DIRTY, __ATOMIC_SEQ_CST);
+            fill_info(&infos[found++], page, old);
+        }
+        /* A CPU that still has the translation cached as "dirty" would
+         * write without marking the entry again: make them all forget it,
+         * so the next write after this sets the dirty bit anew. */
+        if (found > 0)
+            tlb_invalidate_range(batch, count, false, &space->active_cpus);
+        spin_unlock_irqrestore(&space->lock, lock_flags);
+        for (size_t i = 0; i < found; i++)
+            each(&infos[i], context);
+        harvested += (int64_t)found;
+    }
+    return harvested;
 }
 
 bool vmm_query(struct address_space *space, uintptr_t va,

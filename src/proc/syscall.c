@@ -36,6 +36,7 @@
 #include "proc/syscall_disk.h"      /* SYS_DISK */
 #include "proc/syscall_stats.h"     /* SYS_STATS */
 #include "proc/syscall_thread.h"    /* SYS_THREAD, SYS_FUTEX, SYS_SCHED */
+#include "proc/syscall_memory.h"    /* SYS_MEMORY */
 #include "proc/clipboard.h"
 #include "net/net.h"                 /* SYS_NET [net] */
 #include "net/inet.h"                /* SYS_SOCKET */
@@ -793,6 +794,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_FUTEX]           = sys_futex,           /* proc/syscall_thread.c */
     [SYS_SECURITY]        = security_syscall,    /* security/service.c */
     [SYS_SCHED]           = sys_sched,           /* proc/syscall_thread.c */
+    [SYS_MEMORY]          = sys_memory,          /* proc/syscall_memory.c */
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

@@ -621,6 +621,7 @@ Read the files in the order the computer runs them:
 | 161 | `src/drivers/ahci.c` (`release_port`), `src/drivers/ahci_test.c` | **Freeing memory a device may still write:** stop, reset, stop again - and when a port still won't stop, leaking a few KiB on purpose rather than resetting the controller under the boot disk; testing it with fake registers |
 | 162 | `src/drivers/acpi.c` (`map_table`, `parse_s5`), `tools/fuzz/storage/fuzz_acpi.c` | **Firmware tables are input too:** checking every length before it is used, mapping exactly what was checked, falling back from the XSDT to the RSDT; fuzzing tables against a fake physical memory |
 | 163 | `src/boot/boot_info.c` (`boot_cmdline_copy`), `src/boot/boot_info_test.c`, `src/shell/common.c` (`shell_window_may_act`), `tools/fuzz/storage/fuzz_line_edit.c` | **Small parsers, big consequences:** a command line cut in the wrong place that would switch on writes to the internal disk; a shell any program can type into, held to the same foreground rule as the system calls; fuzzing a line editor |
+| 164 | `src/abi/memory.h`, `src/mm/fault.c`, `src/mm/user_memory.c`, `src/mm/page_cache.c`, `src/proc/process_memory.c`, `src/sync/futex.c` (keys), `src/proc/memory_test.c` | **Memory on demand:** a mapping that only reserves, a page given at the first touch; promising RAM when mapping so a program is told "no" while it still can be; a fault the kernel takes under a spinlock refused, not slept in; one page cache per file shared by every mapping and by `read`; copy-on-write; writing back through the file system's own write path; futexes keyed by the shared object, not the address |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -1130,10 +1131,11 @@ PS/2, only USB input, NVMe and USB disks).
 **What it never got** - each a big project of its own, and the reason
 Kovalen stays a learning system rather than one to use every day:
 IPv6, TLS (so no https), Wi-Fi beyond one card (and WPA3), USB hubs, writing to NTFS and exFAT, recording sound (and
-HDMI audio), real-hardware graphics drivers,
-demand paging and copy-on-write memory, a page cache, POSIX
+HDMI audio), real-hardware graphics drivers, POSIX
 compatibility (so no existing Linux or Unix programs run on it), a
-shared widget toolkit and a terminal window on the desktop.
+shared widget toolkit and a terminal window on the desktop. (Demand
+paging, copy-on-write and a page cache came later, in v0.3 Foundation:
+reading order 164.)
 [ROADMAP.md](ROADMAP.md) lists what was done and what was left open.
 
 **Reading it.** The [reading order](#reading-order) above goes from the

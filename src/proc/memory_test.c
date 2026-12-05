@@ -1,0 +1,383 @@
+/*
+ * memory_test.c - memory on demand, SYS_MEMORY, the page cache and futexes
+ * shared between programs (debts K5, K42).
+ *
+ * Most checks run inside user/programs/maptest.c, the way a program uses
+ * memory; the tests here run it in its various modes and measure from
+ * the kernel side what a program can't see: how a program was ended, the
+ * page cache's pages, the RAM given back afterwards.
+ */
+#include "test/ktest.h"
+#include "proc/process.h"
+#include "proc/cred.h"
+#include "mm/user_memory.h"
+#include "mm/page_cache.h"
+#include "mm/pmm.h"
+#include "mm/leakcheck.h"
+#include "fs/vfs.h"
+#include "sync/futex.h"
+#include "abi/memory.h"
+#include "abi/file.h"
+#include "drivers/timer.h"
+#include "sched/thread.h"
+#include "lib/errno.h"
+#include "lib/kprintf.h"
+#include "lib/string.h"
+
+static struct process *start(const char *const *argv, size_t argc)
+{
+    struct cred user = CRED_USER;
+    struct process *p;
+    if (process_spawn_as(argv[0], argv, argc, NULL, "/", 0, &user, &p) < 0)
+        return NULL;
+    return p;
+}
+
+/* Wait (at most `ms`) for p; its exit code, or -99999 if it hung (then it
+ * is killed). Releases p. */
+static int finish(struct process *p, uint64_t ms)
+{
+    int code = -99999;
+    if (process_wait(p, &code, false, timer_deadline_ms(ms)) < 0) {
+        process_kill(p);
+        process_wait(p, &code, false, WAIT_FOREVER);
+        code = -99999;
+    }
+    process_release(p);
+    return code;
+}
+
+static int run(const char *const *argv, size_t argc)
+{
+    struct process *p = start(argv, argc);
+    return p != NULL ? finish(p, 120000) : -1;
+}
+
+/* ---------------------------------------------- holding RAM for pressure -- */
+
+/* Pages taken from the page allocator, chained through their first word. */
+struct grab {
+    phys_addr_t first;
+    size_t      count;
+};
+
+static uint64_t free_pages(void)
+{
+    struct pmm_stats stats;
+    pmm_get_stats(&stats);
+    return stats.free_pages;
+}
+
+/* Take pages until only `leave` are free. */
+static void grab_until(struct grab *g, uint64_t leave)
+{
+    while (free_pages() > leave) {
+        phys_addr_t page = pmm_alloc_page();
+        if (page == PHYS_NULL)
+            break;
+        *(phys_addr_t *)phys_to_virt(page) = g->first;
+        g->first = page;
+        g->count++;
+    }
+}
+
+static void grab_release(struct grab *g)
+{
+    while (g->first != PHYS_NULL) {
+        phys_addr_t next = *(phys_addr_t *)phys_to_virt(g->first);
+        pmm_free_page(g->first);
+        g->first = next;
+    }
+    g->count = 0;
+}
+
+/* ------------------------------------------------------------ the tests -- */
+
+/* Every single-program check of maptest, twice; the second round gives
+ * back exactly what the first did (pages, heap objects, caches). */
+KTEST(maptest_passes_and_gives_every_page_back)
+{
+    const char *argv[] = { "maptest" };
+    struct mem_snapshot idle, before, after;
+    mem_snapshot_now(&idle);
+    size_t caches = page_cache_count();
+    KCHECK_EQ(run(argv, 1), 0);                 /* warm-up: caches grow once */
+    KCHECK(mem_settle(idle.threads, 10000, &before));
+    struct user_memory_stats s0, s1;
+    user_memory_get_stats(&s0);
+    KCHECK_EQ(run(argv, 1), 0);
+    KCHECK(mem_settle_like(&before, 10000, &after));
+    user_memory_get_stats(&s1);
+    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+    KCHECK_EQ(page_cache_count(), caches);      /* every cache gone again */
+    KCHECK(s1.faults > s0.faults);              /* pages came at first touch */
+    KCHECK(s1.copy_on_write > s0.copy_on_write);/* the private file mapping */
+    KCHECK_EQ(s1.committed, s0.committed);      /* every promise taken back */
+    KCHECK_EQ(s1.backed, s0.backed);
+}
+
+/* A write to a page made read-only, and a touch past a mapped file's end,
+ * end the program with a page fault (exception 14) - and nothing more. */
+KTEST(bad_accesses_to_mapped_memory_end_the_program)
+{
+    struct mem_snapshot before, after;
+    mem_snapshot_now(&before);
+    const char *readonly[] = { "maptest", "write-readonly" };
+    const char *past[] = { "maptest", "past-end" };
+    KCHECK_EQ(run(readonly, 2), EXIT_CRASHED(14));
+    KCHECK_EQ(run(past, 2), EXIT_CRASHED(14));
+    vfs_unlink("/tmp/maptest-file");
+    KCHECK(mem_settle_like(&before, 10000, &after));
+    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+}
+
+/* Promises are refused when the machine could not keep them all. */
+KTEST(commit_accounting_refuses_more_than_the_machine_has)
+{
+    size_t mine = 0;
+    uint64_t total = free_pages() + page_cache_clean_pages();
+    KCHECK_EQ(user_memory_commit(&mine, SIZE_MAX, total), -ENOMEM);
+    KCHECK_EQ(mine, 0);
+    KCHECK_EQ(user_memory_commit(&mine, 10, 11), -ENOMEM);    /* the program's cap */
+    KCHECK_EQ(user_memory_commit(&mine, SIZE_MAX, 16), 0);
+    KCHECK_EQ(mine, 16);
+    user_memory_uncommit(&mine, 16);
+    KCHECK_EQ(mine, 0);
+}
+
+/*
+ * A program that was promised memory, when the RAM is gone by the time it
+ * touches it: only that program is ended (EXIT_OUT_OF_MEMORY), the other
+ * programs and the kernel go on.
+ */
+KTEST(running_out_of_ram_at_first_touch_ends_only_that_program)
+{
+    struct mem_snapshot before, after;
+    mem_snapshot_now(&before);
+    const char *go = "/tmp/maptest-go";
+    vfs_unlink(go);
+    const char *bystander_argv[] = { "spin", "sleep" };
+    struct process *bystander = start(bystander_argv, 2);
+    const char *argv[] = { "maptest", "oom", "16", go };
+    struct process *p = start(argv, 4);
+    KCHECK(p != NULL && bystander != NULL);
+    /* Wait until it has its 16 MiB promised (mapped, nothing touched). */
+    uint64_t deadline = timer_deadline_ms(20000);
+    while (__atomic_load_n(&p->committed_pages, __ATOMIC_RELAXED) < 4096 &&
+           timer_ticks() < deadline)
+        thread_sleep_ms(5);
+    bool mapped = p->committed_pages >= 4096;
+    struct user_memory_stats s0, s1;
+    user_memory_get_stats(&s0);
+
+    /* Now take the RAM away: only a few pages above the reserve left, and
+     * no page cache to drop. */
+    page_cache_reclaim(SIZE_MAX);
+    struct grab held = { PHYS_NULL, 0 };
+    grab_until(&held, USER_MEMORY_RESERVE_PAGES + 8);
+    struct vfs_file *f = NULL;
+    int opened = vfs_open(go, FILE_WRITE | FILE_CREATE, &f);
+    if (opened == 0)
+        vfs_close(f);
+    int code = finish(p, 30000);
+    grab_release(&held);
+    user_memory_get_stats(&s1);
+    vfs_unlink(go);
+
+    KCHECK(mapped);
+    KCHECK_EQ(opened, 0);
+    KCHECK_EQ(code, EXIT_OUT_OF_MEMORY);
+    KCHECK_EQ(s1.out_of_memory, s0.out_of_memory + 1);
+    /* The bystander was not touched: it ends only when we say so. */
+    KCHECK_EQ(process_kill(bystander), 0);
+    KCHECK_EQ(finish(bystander, 10000), EXIT_KILLED);
+    /* And programs still start and get memory. */
+    const char *again[] = { "maptest", "touch-futex" };
+    KCHECK_EQ(run(again, 2), 0);
+    KCHECK(mem_settle_like(&before, 10000, &after));
+    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+}
+
+/*
+ * A fault the kernel takes while holding a spinlock is refused: the copy
+ * fails with -EFAULT instead of sleeping. The futex code reads the word
+ * under its bucket lock, so FUTEX_WAIT on a never-touched page meets
+ * exactly that - and must then fault it in without the lock and retry.
+ */
+KTEST(a_fault_under_a_spinlock_is_refused_and_retried)
+{
+    struct user_memory_stats s0, s1;
+    user_memory_get_stats(&s0);
+    const char *argv[] = { "maptest", "touch-futex" };
+    KCHECK_EQ(run(argv, 2), 0);
+    user_memory_get_stats(&s1);
+    KCHECK(s1.refused_atomic > s0.refused_atomic);
+    KCHECK_EQ(futex_waiters(), 0);
+}
+
+/* K42: a futex in a shared mapping of a file - or in shared memory - is
+ * the same futex in every program that maps it, at any address: one
+ * program's FUTEX_WAKE wakes another's FUTEX_WAIT, and a wait with a
+ * timeout still times out. */
+KTEST(a_futex_in_shared_memory_works_between_programs)
+{
+    struct mem_snapshot before, after;
+    mem_snapshot_now(&before);
+    const char *path = "/tmp/maptest-futex";
+    vfs_unlink(path);
+    const char *wait_argv[] = { "maptest", "futex-wait", path };
+    const char *wake_argv[] = { "maptest", "futex-wake", path };
+    struct process *waiter = start(wait_argv, 3);
+    struct process *waker = start(wake_argv, 3);
+    KCHECK(waiter != NULL && waker != NULL);
+    KCHECK_EQ(finish(waker, 30000), 0);
+    KCHECK_EQ(finish(waiter, 30000), 0);
+    const char *timeout_argv[] = { "maptest", "futex-timeout", path };
+    KCHECK_EQ(run(timeout_argv, 3), 0);
+    const char *shm_argv[] = { "maptest", "futex-shm" };
+    KCHECK_EQ(run(shm_argv, 2), 0);
+    KCHECK_EQ(futex_waiters(), 0);
+    KCHECK_EQ(vfs_unlink(path), 0);
+    KCHECK(mem_settle_like(&before, 10000, &after));
+    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+}
+
+/* ------------------------------------------ the page cache, kernel side -- */
+
+#define CACHE_FILE  "/tmp/page-cache-test"
+#define CACHE_PAGES 64
+
+static uint8_t cache_pattern(size_t i)
+{
+    return (uint8_t)(i * 13 + i / PAGE_SIZE);
+}
+
+static struct vfs_file *make_cache_file(void)
+{
+    struct vfs_file *f;
+    if (vfs_open(CACHE_FILE, FILE_READ | FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f) < 0)
+        return NULL;
+    static uint8_t page[PAGE_SIZE];
+    for (size_t n = 0; n < CACHE_PAGES; n++) {
+        for (size_t i = 0; i < PAGE_SIZE; i++)
+            page[i] = cache_pattern(n * PAGE_SIZE + i);
+        if (vfs_write(f, page, PAGE_SIZE) != PAGE_SIZE) {
+            vfs_close(f);
+            return NULL;
+        }
+    }
+    return f;
+}
+
+/* Read the whole file through `f`; true if every byte is right. */
+static bool file_reads_right(struct vfs_file *f)
+{
+    static uint8_t page[PAGE_SIZE];
+    for (size_t n = 0; n < CACHE_PAGES; n++) {
+        if (vfs_pread(f, n * PAGE_SIZE, page, PAGE_SIZE) != PAGE_SIZE)
+            return false;
+        for (size_t i = 0; i < PAGE_SIZE; i++)
+            if (page[i] != cache_pattern(n * PAGE_SIZE + i))
+                return false;
+    }
+    return true;
+}
+
+/* One cache per file, whichever open finds it; reads fill it, writes
+ * update it; and it goes away, with its pages, when the last user does. */
+KTEST(the_page_cache_is_shared_by_every_open_of_a_file)
+{
+    struct mem_snapshot before, after;
+    mem_snapshot_now(&before);
+    size_t caches = page_cache_count();
+    struct vfs_file *a = make_cache_file();
+    KCHECK(a != NULL);
+    struct vfs_file *b;
+    KCHECK_EQ(vfs_open(CACHE_FILE, FILE_READ, &b), 0);
+    struct page_cache *pc = NULL;
+    KCHECK_EQ(page_cache_get(a, &pc), 0);
+    struct page_cache *found = page_cache_find(b);
+    bool same = found == pc;
+    bool reads = file_reads_right(b);
+    size_t resident = page_cache_resident(pc);
+    /* A write through one open shows in a read through the other. */
+    uint8_t byte = 0x5C, back = 0;
+    vfs_seek(a, 3 * PAGE_SIZE + 7, SEEK_SET);
+    long wrote = vfs_write(a, &byte, 1);
+    vfs_pread(b, 3 * PAGE_SIZE + 7, &back, 1);
+    if (found)
+        page_cache_put(found);
+    page_cache_put(pc);
+    vfs_close(b);
+    vfs_close(a);
+    vfs_unlink(CACHE_FILE);
+    KCHECK(same);
+    KCHECK(reads);
+    KCHECK_EQ(resident, CACHE_PAGES);
+    KCHECK_EQ(wrote, 1);
+    KCHECK_EQ(back, 0x5C);
+    KCHECK_EQ(page_cache_count(), caches);
+    KCHECK(mem_settle_like(&before, 10000, &after));
+    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+}
+
+/* When RAM runs short, clean cache pages are given back for programs'
+ * pages - and the file reads right again afterwards. A file never keeps
+ * more than its limit. */
+KTEST(clean_cache_pages_are_evicted_under_pressure)
+{
+    struct mem_snapshot before, after;
+    mem_snapshot_now(&before);
+    struct vfs_file *f = make_cache_file();
+    KCHECK(f != NULL);
+    struct page_cache *pc = NULL;
+    if (page_cache_get(f, &pc) < 0) {
+        vfs_close(f);
+        KCHECK(false);
+    }
+    bool filled = file_reads_right(f) && page_cache_resident(pc) == CACHE_PAGES;
+    bool clean = page_cache_clean_pages() >= CACHE_PAGES;
+
+    /* No RAM above the reserve: every page for a program must come from
+     * the cache. */
+    struct grab held = { PHYS_NULL, 0 };
+    grab_until(&held, USER_MEMORY_RESERVE_PAGES);
+    phys_addr_t taken[CACHE_PAGES / 2];
+    size_t got = 0;
+    for (; got < CACHE_PAGES / 2; got++) {
+        taken[got] = user_page_alloc();
+        if (taken[got] == PHYS_NULL)
+            break;
+    }
+    size_t left = page_cache_resident(pc);
+    for (size_t i = 0; i < got; i++)
+        pmm_free_page(taken[i]);
+    grab_release(&held);
+    bool rereads = file_reads_right(f);
+
+    /* The per-file limit. */
+    page_cache_reclaim(SIZE_MAX);
+    page_cache_set_file_limit_for_tests(8);
+    bool limited_reads = file_reads_right(f);
+    size_t limited = page_cache_resident(pc);
+    page_cache_set_file_limit_for_tests(0);
+
+    page_cache_put(pc);
+    vfs_close(f);
+    vfs_unlink(CACHE_FILE);
+    KCHECK(filled);
+    KCHECK(clean);
+    KCHECK_EQ(got, CACHE_PAGES / 2);
+    KCHECK(left <= CACHE_PAGES - CACHE_PAGES / 2);
+    KCHECK(rereads);
+    KCHECK(limited_reads);
+    KCHECK(limited <= 8);
+    KCHECK(mem_settle_like(&before, 10000, &after));
+    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+}

@@ -36,7 +36,8 @@
  *   ("coalescing"), using prev_size and size to find them in O(1). So
  *   there are never two free blocks next to each other, and memory freed
  *   in any order becomes one big block again. A completely free arena is
- *   returned to the kernel - except one, kept as a spare: a program that
+ *   returned to the kernel - except one, kept as a spare (whose RAM is
+ *   given back all the same, give_back_free_pages): a program that
  *   allocates and frees around an arena boundary would otherwise map and
  *   unmap a whole arena on every call.
  *
@@ -381,6 +382,22 @@ static void arena_release(struct arena *a)
     memory_unmap(a);
 }
 
+/*
+ * The spare arena is kept mapped, but its RAM need not be: the pages
+ * strictly inside its one free block (after the block's header and bin
+ * links, before the end marker) are given back to the kernel with
+ * MEMORY_ADVICE_DONT_NEED. Nothing reads them until a block is cut from
+ * there again - then they come back, zeroed, on first touch (abi/memory.h).
+ * A failure only means the RAM stays: harmless.
+ */
+static void give_back_free_pages(struct block *free_block, struct block *end_marker)
+{
+    uintptr_t from = ((uintptr_t)free_block + MIN_BLOCK + 4095) & ~(uintptr_t)4095;
+    uintptr_t to = (uintptr_t)end_marker & ~(uintptr_t)4095;
+    if (to > from)
+        memory_advise((void *)from, to - from, MEMORY_ADVICE_DONT_NEED);
+}
+
 /* ------------------------------------------------------------- malloc -- */
 
 /* Block size needed for `n` bytes, or 0 if absurdly large. */
@@ -569,6 +586,9 @@ static void heap_free(void *pointer)
             return;
         }
         spare_arena = a;
+        bin_insert(b);
+        give_back_free_pages(b, after);
+        return;
     }
     bin_insert(b);
 }

@@ -1,0 +1,99 @@
+/*
+ * fault.c - page faults on program memory: see fault.h.
+ *
+ * WHO FAULTS ON PROGRAM MEMORY
+ *   1. The program itself (ring 3), touching a page of one of its regions
+ *      for the first time, or writing to a copy-on-write page.
+ *   2. The kernel, copying to or from program memory for a system call
+ *      (copy_from_user and friends, proc/uaccess.c). Their copy
+ *      instructions are in the exception table: if the page can't be
+ *      given RAM, the copy fails with -EFAULT instead of crashing.
+ * Any other kernel fault on a user address is a kernel bug (SMAP stops
+ * the kernel touching program memory except through those copies) and is
+ * left to the panic path.
+ *
+ * WHEN THE KERNEL MUST NOT SLEEP
+ * Giving a page RAM may sleep: it takes the process's memory mutex, and a
+ * file page may have to be read from a disk. A fault taken while the
+ * kernel holds a spinlock, runs with interrupts off or handles an
+ * interrupt must not sleep - the thread may not be switched out then. So
+ * such a fault is REFUSED: nothing is mapped, and the copy fails through
+ * the exception table with -EFAULT. Code that reads program memory under
+ * a spinlock must be ready for that: it uses copy_from_user_atomic and,
+ * on -EFAULT, drops the lock, touches the memory with an ordinary copy
+ * (which may sleep and fault the page in) and tries again (sync/futex.c).
+ *
+ * OUT OF MEMORY
+ * If no RAM can be found for a page, the program is ended - only it - with
+ * EXIT_OUT_OF_MEMORY and a line in the log. From ring 3 that happens at
+ * once, here. In a system call the copy fails (-EFAULT) and the program is
+ * marked to end on its way back to user mode, with no lock held.
+ */
+#include "mm/fault.h"
+#include "mm/user_memory.h"
+#include "mm/vmm.h"
+#include "abi/memory.h"
+#include "arch/x86_64/idt.h"
+#include "arch/x86_64/cpu.h"
+#include "arch/x86_64/percpu.h"
+#include "arch/x86_64/probe.h"
+#include "arch/x86_64/user_mode.h"
+#include "proc/process.h"
+#include "lib/errno.h"
+#include "lib/kprintf.h"
+
+/* The page-fault error code (pushed by the CPU). */
+#define PF_PRESENT   (1u << 0)  /* the page was present: a protection fault */
+#define PF_WRITE     (1u << 1)
+#define PF_USER      (1u << 2)
+#define PF_RESERVED  (1u << 3)  /* a reserved bit set: broken page tables */
+#define PF_FETCH     (1u << 4)  /* an instruction fetch                  */
+
+bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
+{
+    bool from_user = (frame->cs & 3) == 3;
+    uint64_t error = frame->error_code;
+    if (address >= USER_SPACE_END || (error & PF_RESERVED))
+        return false;
+    struct process *p = process_current();
+    if (p == NULL)
+        return false;                   /* a kernel thread: no program memory */
+    if (!from_user) {
+        if (extable_find_fixup(frame->rip) == 0)
+            return false;               /* not a user copy: a kernel bug */
+        if (!(frame->rflags & RFLAGS_IF) || this_cpu_preempt_count() != 0 ||
+            this_cpu_irq_nesting() != 0) {
+            user_memory_count_refused_atomic();
+            return false;               /* may not sleep: fail the copy */
+        }
+    }
+    if (p->space == NULL || p->space != vmm_active_space())
+        return false;
+
+    /* The CPU leaves RFLAGS.AC (set by the copy for SMAP) as it was; the
+     * saved flags restore it when the copy runs again. Until then this
+     * thread may sleep and others run: no user access allowed here. */
+    user_access_end();
+    interrupts_enable();
+    int err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
+                                   (error & PF_FETCH) != 0);
+    if (err == -ENOMEM) {
+        user_memory_count_out_of_memory();
+        kprintf("\n[process %ld '%s' is out of memory: no RAM left for its page at %p; "
+                "ending it]\n", p->pid, p->name, (void *)address);
+        if (from_user)
+            process_exit(EXIT_OUT_OF_MEMORY);
+        process_kill(p);                /* ends on the way back to ring 3 */
+    } else if (err == -EACCES) {
+        /* Mapped, but not for this kind of access. The page may never
+         * have been present: say "protection" for the crash report. */
+        frame->error_code |= PF_PRESENT;
+    } else if (err == -EIO) {
+        kprintf("\n[process %ld '%s': the file mapped at %p could not be read]\n",
+                p->pid, p->name, (void *)address);
+    }
+    if (err == 0 && from_user)
+        process_return_to_user_check(); /* killed while we waited for a disk? */
+    interrupts_disable();
+    return err == 0;
+}
