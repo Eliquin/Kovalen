@@ -351,8 +351,9 @@ until the kernel is hardened and fast*). After the Foundation:
 5. **Kernel gardening**: a second full audit of `src/` after the v0.3
    changes; the kernel debt that is cheap now and expensive later
    (program images mapped instead of copied K90, CPU exceptions as
-   signals K95, CPU topology K108, idle waits marked as such K126, the
-   rare futex leak-check failure); a log kept across reboots on the
+   signals K95, CPU topology K108, idle waits marked as such K126; the
+   rare futex leak-check failure has a likely fix - an unsettled
+   starting count - to confirm over many runs); a log kept across reboots on the
    stick; and **measuring before optimising**: a sampling profiler (where
    the processors spend their time), boot time, the cost of a system
    call, a context switch and a page fault, each with a number to beat.

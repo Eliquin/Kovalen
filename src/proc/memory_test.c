@@ -224,8 +224,15 @@ KTEST(a_fault_under_a_spinlock_is_refused_and_retried)
  * timeout still times out. */
 KTEST(a_futex_in_shared_memory_works_between_programs)
 {
-    struct mem_snapshot before, after;
-    mem_snapshot_now(&before);
+    /* Measured from a settled start, as the tests above: taken straight
+     * away, `before` could still count what the previous test was giving
+     * back, and `after` then showed a few free pages MORE (a rare +4). A
+     * warm-up run lets the futex and shared-memory caches grow first. */
+    struct mem_snapshot idle, before, after;
+    mem_snapshot_now(&idle);
+    const char *warm_argv[] = { "maptest", "futex-shm" };
+    KCHECK_EQ(run(warm_argv, 2), 0);
+    KCHECK(mem_settle(idle.threads, 10000, &before));
     const char *path = "/tmp/maptest-futex";
     vfs_unlink(path);
     const char *wait_argv[] = { "maptest", "futex-wait", path };
