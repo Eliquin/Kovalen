@@ -641,6 +641,27 @@ static void test_boot_security(void)
     CHECK(boot_security(&sy, value, sizeof value, detail, sizeof detail) == SEV_INFO &&
           strstr(value, "Not verified") != NULL && strstr(value, "BIOS") != NULL,
           "nothing checked: %s", value);
+
+    /* Version 3: the boot options, in words. */
+    char options[HWINFO_BOOT_OPTIONS_MAX + 64];
+    sy.h.version = 3;
+    CHECK(answer_ok_version(sizeof sy, &sy, sizeof sy, 3, why, sizeof why),
+          "a version 3 system answer: %s", why);
+    sy.boot_options[0] = '\0';
+    boot_options_text(&sy, options, sizeof options);
+    CHECK(strstr(options, "normal") != NULL, "no options: %s", options);
+    snprintf(sy.boot_options, sizeof sy.boot_options, "msi=off intremap=off timer=periodic");
+    boot_options_text(&sy, options, sizeof options);
+    CHECK(strncmp(options, "safe mode (", 11) == 0, "safe mode: %s", options);
+    snprintf(sy.boot_options, sizeof sy.boot_options, "usbdisk=rw");
+    boot_options_text(&sy, options, sizeof options);
+    CHECK(strstr(options, "writing to USB disks") != NULL, "USB writing: %s", options);
+    snprintf(sy.boot_options, sizeof sy.boot_options, "notusbdisk=rwx");
+    boot_options_text(&sy, options, sizeof options);
+    CHECK(strcmp(options, "notusbdisk=rwx") == 0, "only whole words count: %s", options);
+    sy.h.size = HWINFO_SYSTEM_V2_SIZE;
+    boot_options_text(&sy, options, sizeof options);
+    CHECK(strstr(options, "not reported") != NULL, "version 2 kernel: %s", options);
 }
 
 int selftest_run(void)

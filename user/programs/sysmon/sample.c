@@ -378,14 +378,15 @@ static void read_raw(uint64_t now)
     /* Slower: the kernel's facts every 5 s, its log every 10 s. */
     if (!system_valid || now - system_ms >= 5000) {
         rc = hwinfo(HWINFO_SYSTEM, &system, sizeof system, 0);
-        /* Version 2 adds Secure Boot and the boot files' check; an older
-         * kernel's version 1 leaves them zero (sy->h.size tells). */
-        system_valid = answer_ok_version(rc, &system, sizeof system, 2, why, sizeof why);
+        /* Version 2 adds Secure Boot and the boot files' check, version
+         * 3 the boot options; an older kernel leaves them zero. */
+        system_valid = answer_ok_version(rc, &system, sizeof system, 3, why, sizeof why);
         if (system_valid && system.tsc_count > HWINFO_CPUS_MAX)
             system.tsc_count = HWINFO_CPUS_MAX;
         if (system_valid) {
             TERMINATE(system.secure_boot_note);
             TERMINATE(system.boot_first_problem);
+            TERMINATE(system.boot_options);
         }
         system_ms = now;
     }
@@ -1278,7 +1279,7 @@ static void read_inventory(void)
     READ(HWINFO_ACPI, acpi, acpi_error, 1);
     READ(HWINFO_PCI, pci, pci_error, 1);
     READ(HWINFO_USB, usb, usb_error, 1);
-    READ(HWINFO_SYSTEM, system, system_error, 2);
+    READ(HWINFO_SYSTEM, system, system_error, 3);
     READ(HWINFO_CPU, cpu, cpu_error, 1);
 #undef READ
     /* Every string the kernel gave must end inside its field; counts
@@ -1331,6 +1332,7 @@ static void read_inventory(void)
     TERMINATE(sy->bootloader_version); TERMINATE(sy->clock); TERMINATE(sy->tsc_source);
     TERMINATE(sy->iommu_last_fault_text);
     TERMINATE(sy->secure_boot_note); TERMINATE(sy->boot_first_problem);
+    TERMINATE(sy->boot_options);
     if (sy->tsc_count > HWINFO_CPUS_MAX)
         sy->tsc_count = HWINFO_CPUS_MAX;
     cpu_answer_fix(&inv->cpu);

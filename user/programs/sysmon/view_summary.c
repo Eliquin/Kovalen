@@ -190,6 +190,9 @@ static size_t identity_rows(struct kv *rows, size_t max)
             char boot_value[96], boot_detail[320];
             boot_security(sy, boot_value, sizeof boot_value, boot_detail, sizeof boot_detail);
             ROW("Boot security", "%s", boot_value);
+            char options[HWINFO_BOOT_OPTIONS_MAX + 64];
+            boot_options_text(sy, options, sizeof options);
+            ROW("Boot options", "%s", options);
         } else {
             ROW("Kernel", "unavailable (%s)", inv->system_error[0] ? inv->system_error : "not read");
         }

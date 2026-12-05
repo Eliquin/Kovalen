@@ -69,6 +69,9 @@ KTEST(the_sysmon_app_writes_a_report)
     KCHECK(strstr(text, "Kovalen System Monitor report") != NULL);
     KCHECK(strstr(text, "Kernel:       Helium-") != NULL);
     KCHECK(strstr(text, "Verdict") != NULL);
+    /* The boot options (version 3): the test ISO starts with "selftest
+     * usbdisk=rw", which reads as the USB-writing entry. */
+    KCHECK(strstr(text, "Boot options: writing to USB disks (selftest usbdisk=rw)") != NULL);
     KCHECK(strstr(text, "Processor") != NULL);
     KCHECK(strstr(text, "needs ACPI (planned for v0.4)") != NULL);
     KCHECK(strstr(text, "Devices") != NULL);

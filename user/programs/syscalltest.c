@@ -959,8 +959,15 @@ static void test_hwinfo(void)
     static char log[256];
     EXPECT(hwinfo(HWINFO_SYSTEM, &system, sizeof system, 0), (long)sizeof system);
     EXPECT(system.h.size, sizeof system);
-    EXPECT(system.h.version, 2);
+    EXPECT(system.h.version, 3);
     EXPECT(strncmp(system.kernel_name, "Helium-", 7), 0);
+    /* Version 3 adds the boot options; the test ISO starts "selftest". */
+    EXPECT(strncmp(system.boot_options, "selftest", 8), 0);
+    /* A program built for version 2 gets version 2, and nothing past it. */
+    memset(&system, 0xAB, sizeof system);
+    EXPECT(hwinfo(HWINFO_SYSTEM, &system, HWINFO_SYSTEM_V2_SIZE, 0), (long)HWINFO_SYSTEM_V2_SIZE);
+    EXPECT(system.h.version, 2);
+    EXPECT((unsigned char)system.boot_options[0], 0xAB);
     EXPECT(system.secure_boot <= HWINFO_SECURE_BOOT_SETUP_MODE, 1);
     /* A program built before version 2 asks with the version 1 size: it
      * gets exactly that, called version 1, as before. */

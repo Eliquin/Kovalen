@@ -281,4 +281,7 @@ void inventory_system(struct hwinfo_system *out)
     out->boot_kernel_checked = vb->kernel_checked;
     strlcpy(out->secure_boot_note, vb->secure_boot.problem, sizeof out->secure_boot_note);
     strlcpy(out->boot_first_problem, vb->first_problem, sizeof out->boot_first_problem);
+
+    /* Version 3: the boot menu entry's options. */
+    strlcpy(out->boot_options, info->cmdline, sizeof out->boot_options);
 }

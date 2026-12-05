@@ -548,6 +548,50 @@ unsigned bit_count(uint64_t v)
 
 /* ------------------------------------------------------- boot security -- */
 
+/* Is `word` one of the space-separated words of `line`? */
+static bool option_has(const char *line, const char *word)
+{
+    size_t n = strlen(word);
+    for (const char *p = line; *p != '\0';) {
+        while (*p == ' ')
+            p++;
+        const char *end = p;
+        while (*end != '\0' && *end != ' ')
+            end++;
+        if ((size_t)(end - p) == n && memcmp(p, word, n) == 0)
+            return true;
+        p = end;
+    }
+    return false;
+}
+
+void boot_options_text(const struct hwinfo_system *sy, char *out, size_t size)
+{
+    const char *o = sy->boot_options;
+    while (*o == ' ')
+        o++;
+    if (sy->h.size < sizeof *sy) {
+        snprintf(out, size, "not reported by this kernel");
+        return;
+    }
+    if (*o == '\0') {
+        snprintf(out, size, "normal (no boot options)");
+        return;
+    }
+    /* The boot menu's entries (limine.conf). */
+    const char *entry =
+        option_has(o, "msi=off") && option_has(o, "intremap=off") ? "safe mode"
+        : option_has(o, "usbdisk=rw")  ? "writing to USB disks"
+        : option_has(o, "console")     ? "console only"
+        : option_has(o, "iommu=off")   ? "DMA isolation off"
+        : option_has(o, "efivars=off") ? "not asking the firmware about Secure Boot"
+                                       : NULL;
+    if (entry != NULL)
+        snprintf(out, size, "%s (%s)", entry, o);
+    else
+        snprintf(out, size, "%s", o);
+}
+
 enum severity boot_security(const struct hwinfo_system *sy, char *value, size_t value_size,
                             char *detail, size_t detail_size)
 {

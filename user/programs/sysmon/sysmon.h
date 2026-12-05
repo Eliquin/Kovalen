@@ -422,6 +422,10 @@ void diagnose(const struct diag_input *in, struct snapshot *snap);
  * short value for the Summary ("Verified (Secure Boot on, 92 files)") and
  * a sentence for Diagnostics. An older kernel (version 1) gives
  * SEV_UNCHECKED and "not reported by this kernel". */
+/* The boot options in words: "normal" for none, else the menu entry it
+ * looks like ("safe mode", "writing to USB disks", ...) and the options
+ * themselves. */
+void boot_options_text(const struct hwinfo_system *sy, char *out, size_t size);
 enum severity boot_security(const struct hwinfo_system *sy, char *value, size_t value_size,
                             char *detail, size_t detail_size);
 const char *verdict_name(enum verdict v);

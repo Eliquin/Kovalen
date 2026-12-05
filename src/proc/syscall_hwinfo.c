@@ -43,7 +43,8 @@ uint32_t hwinfo_answer_version(uint64_t op, size_t written)
     if (op == HWINFO_INTERRUPTS)
         return written >= sizeof(struct hwinfo_interrupts) ? 2 : 1;
     if (op == HWINFO_SYSTEM)
-        return written >= sizeof(struct hwinfo_system) ? 2 : 1;
+        return written >= sizeof(struct hwinfo_system) ? 3
+             : written >= HWINFO_SYSTEM_V2_SIZE      ? 2 : 1;
     return 1;
 }
 
