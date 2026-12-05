@@ -56,6 +56,26 @@ int handle_install(struct handle_table *table, struct kobject *object, uint32_t 
     return -EMFILE;
 }
 
+int handle_install_at(struct handle_table *table, int h, struct kobject *object,
+                      uint32_t rights)
+{
+    if (h < 0 || h >= HANDLE_TABLE_SIZE)
+        return -EBADF;
+    kobject_get(object);
+    uint64_t flags = spin_lock_irqsave(&table->lock);
+    bool free = table->slots[h].object == NULL;
+    if (free) {
+        table->slots[h].object = object;
+        table->slots[h].rights = rights;
+    }
+    spin_unlock_irqrestore(&table->lock, flags);
+    if (!free) {
+        kobject_put(object);
+        return -EBUSY;
+    }
+    return h;
+}
+
 int handle_get(struct handle_table *table, int h, enum kobject_type type,
                uint32_t needed, struct kobject **object_out, uint32_t *rights_out)
 {

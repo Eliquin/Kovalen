@@ -437,9 +437,10 @@ void interrupt_handler(struct interrupt_frame *frame)
         sched_irq_exit();
 
         /* Going back to a user program? If it was killed meanwhile, end
-         * it now instead. */
+         * it now instead; a signal for it is delivered into `frame`
+         * (proc/signal.h). */
         if ((frame->cs & 3) == 3)
-            process_return_to_user_check();
+            process_return_to_user_check(frame);
         return;
     }
 
@@ -459,7 +460,7 @@ void interrupt_handler(struct interrupt_frame *frame)
         this_cpu_irq_exit();
         sched_irq_exit();
         if ((frame->cs & 3) == 3)
-            process_return_to_user_check();
+            process_return_to_user_check(frame);     /* kill, suspend, signals */
         return;
     }
 

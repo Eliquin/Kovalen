@@ -36,6 +36,9 @@
 #include "proc/syscall_disk.h"      /* SYS_DISK */
 #include "proc/syscall_stats.h"     /* SYS_STATS */
 #include "proc/syscall_thread.h"    /* SYS_THREAD, SYS_FUTEX, SYS_SCHED */
+#include "proc/syscall_spawn.h"     /* SYS_SPAWN */
+#include "proc/pipe.h"              /* SYS_PIPE */
+#include "proc/signal.h"            /* SYS_SIGNAL */
 #include "proc/clipboard.h"
 #include "net/net.h"                 /* SYS_NET [net] */
 #include "net/inet.h"                /* SYS_SOCKET */
@@ -77,6 +80,9 @@ static int64_t sys_console_write(uint64_t text, uint64_t length, uint64_t a3,
                                  uint64_t a4, uint64_t a5)
 {
     (void)a3; (void)a4; (void)a5;
+    /* Output redirected (abi/pipe.h): it is a write to handle 1. */
+    if (self()->std_redirected & (1u << STD_OUTPUT))
+        return sys_file_write(STD_OUTPUT, text, length, 0, 0);
     if (!user_range_ok(text, length))
         return -EFAULT;
     /* In pieces, through a small kernel buffer. */
@@ -113,6 +119,15 @@ static int64_t sys_console_read(uint64_t buffer, uint64_t capacity, uint64_t fla
                                                         : WAIT_FOREVER;
     if (capacity == 0)
         return 0;
+    /* Input redirected (abi/pipe.h): read handle 0 - a pipe (with the
+     * timeout), or a file (which never waits). No keyboard, so the
+     * foreground doesn't matter. */
+    if (self()->std_redirected & (1u << STD_INPUT)) {
+        int64_t result;
+        if (pipe_console_read(buffer, capacity, deadline, &result))
+            return result;
+        return sys_file_read(STD_INPUT, buffer, capacity, 0, 0);
+    }
     if (!user_range_ok(buffer, capacity))
         return -EFAULT;
     /* Only the foreground program may take keys (see process.h). There's
@@ -139,14 +154,22 @@ static int64_t sys_sleep(uint64_t milliseconds, uint64_t a2, uint64_t a3,
                          uint64_t a4, uint64_t a5)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
-    uint64_t deadline = timer_deadline_ms(milliseconds);
+    /* Restarted after a signal handler (proc/signal.h)? Then only the
+     * time that was left. */
+    uint64_t deadline;
+    if (!signal_restart_deadline(&deadline))
+        deadline = timer_deadline_ms(milliseconds);
     uint64_t flags = irq_save();
     int result;
     do {
         result = wait_queue_wait_interruptible(NULL, NULL, deadline);
     } while (result == 0);
     irq_restore(flags);
-    return result == -EINTR ? -EINTR : 0;
+    if (result == -EINTR) {
+        signal_note_restart_deadline(deadline);
+        return -EINTR;
+    }
+    return 0;
 }
 
 static int64_t sys_uptime(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
@@ -203,57 +226,6 @@ static int64_t sys_yield(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
 }
 
 /* ------------------------------------------------------------ processes -- */
-
-static int64_t sys_spawn(uint64_t program, uint64_t argv, uint64_t argc,
-                         uint64_t a4, uint64_t a5)
-{
-    (void)a4; (void)a5;
-    if (argc > SPAWN_MAX_ARGS)
-        return -E2BIG;
-
-    char name[FILE_PATH_MAX];
-    long length = copy_string_from_user(name, (const char *)program, sizeof name);
-    if (length < 0)
-        return length == -ENAMETOOLONG ? -ENOENT : length;
-
-    /* Copy the argument pointers, then each string, into one kernel
-     * buffer (strings) plus a pointer array. */
-    uint64_t user_pointers[SPAWN_MAX_ARGS];
-    if (argc > 0 && copy_from_user(user_pointers, (const void *)argv,
-                                   argc * sizeof(uint64_t)) < 0)
-        return -EFAULT;
-    /* All strings fit in one page (checked at compile time). Take it
-     * straight from the page allocator and use it through the direct map:
-     * a 4 KiB kmalloc is a "large" block, which would map it (plus a guard
-     * page) into the heap area and unmap it again, TLB flush included. */
-    STATIC_ASSERT(SPAWN_MAX_ARG_BYTES <= PAGE_SIZE, "spawn arguments must fit in a page");
-    phys_addr_t strings_page = pmm_alloc_page();
-    if (strings_page == PHYS_NULL)
-        return -ENOMEM;
-    char *strings = phys_to_virt(strings_page);
-    const char *pointers[SPAWN_MAX_ARGS];
-    size_t used = 0;
-    int64_t result = 0;
-    for (size_t i = 0; i < argc && result == 0; i++) {
-        long n = copy_string_from_user(strings + used, (const char *)user_pointers[i],
-                                       SPAWN_MAX_ARG_BYTES - used);
-        if (n < 0)
-            result = n == -ENAMETOOLONG ? -E2BIG : n;
-        else {
-            pointers[i] = strings + used;
-            used += (size_t)n + 1;
-        }
-    }
-
-    if (result == 0) {
-        struct process *child;
-        result = process_spawn(name, pointers, argc, self(), &child);
-        if (result == 0)
-            result = child->pid;     /* the reference lives in our child list */
-    }
-    pmm_free_page(strings_page);
-    return result;
-}
 
 /* Find one of OUR children by pid (new reference). */
 static struct process *find_child(int64_t pid)
@@ -794,6 +766,8 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_FUTEX]           = sys_futex,           /* proc/syscall_thread.c */
     [SYS_SECURITY]        = security_syscall,    /* security/service.c */
     [SYS_SCHED]           = sys_sched,           /* proc/syscall_thread.c */
+    [SYS_PIPE]            = sys_pipe,            /* proc/pipe.c */
+    [SYS_SIGNAL]          = sys_signal,          /* proc/signal.c */
     [SYS_CLOCK]           = sys_clock,           /* sched/clock.c */
 };
 
@@ -802,6 +776,7 @@ void syscall_dispatch(struct interrupt_frame *frame)
 {
     uint64_t number = frame->rax;
     int64_t result;
+    signal_syscall_enter(frame);        /* which call, for restarting it */
     if (number < SYS_COUNT && syscall_table[number] != NULL)
         result = syscall_table[number](frame->rdi, frame->rsi, frame->rdx,
                                        frame->r10, frame->r8);
@@ -809,6 +784,7 @@ void syscall_dispatch(struct interrupt_frame *frame)
         result = -ENOSYS;
     frame->rax = (uint64_t)result;
 
-    /* Killed while in the kernel? Then don't go back to the program. */
-    process_return_to_user_check();
+    /* Killed while in the kernel? Then don't go back to the program. A
+     * signal's handler runs now, or an interrupted call is restarted. */
+    process_return_to_user_check(frame);
 }

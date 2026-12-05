@@ -35,6 +35,8 @@
 #include "abi/net.h"
 #include "abi/thread.h"
 #include "abi/clock.h"
+#include "abi/signal.h"
+#include "abi/pipe.h"
 #include "abi/socket.h"
 #include "abi/volume.h"
 #include "abi/disk.h"
@@ -524,6 +526,12 @@ int    printf(const char *format, ...) PRINTF_FORMAT(1, 2);
 int    vprintf(const char *format, va_list args);
 size_t snprintf(char *buffer, size_t size, const char *format, ...) PRINTF_FORMAT(3, 4);
 size_t vsnprintf(char *buffer, size_t size, const char *format, va_list args);
+/* Each printf, puts or putchar is written in one piece, never mixed with
+ * another thread's output. To make one piece of several calls (a line
+ * built bit by bit), hold the output lock around them; it may be taken
+ * again by the same thread (recursive). Like C's flockfile. */
+void   stdio_lock(void);
+void   stdio_unlock(void);
 int    puts(const char *text);              /* text + newline */
 int    putchar(int c);
 /* Wait for one key; returns the character, or a negative error. */
@@ -563,8 +571,9 @@ size_t malloc_check(void);
  * the program. Its return value (or thread_exit's argument) is its exit
  * code, for thread_join. Every thread must be joined or detached, or its
  * handle stays open until the program ends (it has 128 handles).
- * malloc and free may be used from any thread; printf may, but lines
- * from different threads can mix.
+ * malloc and free may be used from any thread; so may printf, and one
+ * printf's text is never mixed with another thread's (stdio.c, K43;
+ * stdio_lock makes one piece of several calls).
  *
  * A crash in any thread, or exit() from any thread, ends the whole
  * program. Returning from main does too.
@@ -579,7 +588,8 @@ int     thread_create(thread_t *out, int (*function)(void *), void *argument);
 int     thread_create_sized(thread_t *out, int (*function)(void *), void *argument,
                             size_t stack_bytes);
 /* Wait for the thread to end; its exit code in *exit_code (may be NULL).
- * The handle is closed. -EINTR if this program is being ended. */
+ * The handle is closed. A signal handler running meanwhile doesn't end
+ * the wait (thread_join_timeout returns -EINTR then). */
 int     thread_join(thread_t thread, int *exit_code);
 /* The same, giving up after timeout_ms: -ETIMEDOUT (the handle stays). */
 int     thread_join_timeout(thread_t thread, int *exit_code, uint64_t timeout_ms);
@@ -629,6 +639,75 @@ static inline int process_suspend(int64_t pid)
 { return (int)syscall2(SYS_SCHED, SCHED_SUSPEND, pid); }
 static inline int process_resume(int64_t pid)
 { return (int)syscall2(SYS_SCHED, SCHED_RESUME, pid); }
+
+/* ---------------------------------------------------------------------------
+ * Signals (abi/signal.h explains them; signal.c). 0 or a negative error.
+ *
+ * A handler runs on the thread's own stack between two instructions of
+ * the program (or as a system call returns), so it may only call what is
+ * safe there: printf, puts and putchar never deadlock in a handler
+ * (stdio.c); malloc, free, the mutexes, getchar and readline are NOT
+ * safe. Set a flag (volatile sig_atomic-style: an int written once) and
+ * act on it in the main code when in doubt.
+ * ------------------------------------------------------------------------- */
+typedef void (*signal_handler_t)(int signal, struct signal_info *info,
+                                 struct signal_context *context);
+/* Where handlers return to (signal.c): it makes SIGNAL_RETURN. */
+void signal_restorer(void);
+static inline int signal_action(int signal, const struct signal_action *new_action,
+                                struct signal_action *old_action)
+{ return (int)syscall4(SYS_SIGNAL, SIGNAL_ACTION, signal, new_action, old_action); }
+/* Run `handler` for `signal` (flags: SIGNAL_RESTART, SIGNAL_NODEFER,
+ * SIGNAL_RESETHAND); signal_ignore / signal_default set the other two. */
+int signal_handle(int signal, signal_handler_t handler, uint32_t flags);
+int signal_ignore(int signal);
+int signal_default(int signal);
+/* The calling thread's mask (SIGNAL_BLOCK / _UNBLOCK / _SETMASK); *old
+ * may be NULL. */
+static inline int signal_mask(unsigned how, uint64_t set, uint64_t *old)
+{ return (int)syscall4(SYS_SIGNAL, SIGNAL_MASK, how, &set, old); }
+static inline int signal_send(int64_t pid, int signal)
+{ return (int)syscall3(SYS_SIGNAL, SIGNAL_SEND, pid, signal); }
+static inline int signal_send_thread(int64_t thread_id, int signal)
+{ return (int)syscall3(SYS_SIGNAL, SIGNAL_SEND_THREAD, thread_id, signal); }
+static inline int signal_pending(uint64_t *out)
+{ return (int)syscall2(SYS_SIGNAL, SIGNAL_PENDING, out); }
+/* Sleep with `mask` until a handler has run: -EINTR. */
+static inline int signal_suspend(uint64_t mask)
+{ return (int)syscall2(SYS_SIGNAL, SIGNAL_SUSPEND, &mask); }
+
+/* ---------------------------------------------------------------------------
+ * Pipes (abi/pipe.h). Read and write the ends with file_read and
+ * file_write; close them with handle_close.
+ * ------------------------------------------------------------------------- */
+/* ends[0] = read end, ends[1] = write end (both -1 on failure).
+ * flags: PIPE_NONBLOCK. */
+static inline int pipe_create(int ends[2], uint32_t flags)
+{
+    int32_t raw[2] = { -1, -1 };
+    int r = (int)syscall3(SYS_PIPE, PIPE_CREATE, raw, flags);
+    ends[0] = r == 0 ? raw[0] : -1;     /* -1 on failure: no handle */
+    ends[1] = r == 0 ? raw[1] : -1;
+    return r;
+}
+static inline int pipe_set_flags(int handle, uint32_t flags)
+{ return (int)syscall3(SYS_PIPE, PIPE_SET_FLAGS, handle, flags); }
+static inline int pipe_get_flags(int handle)
+{ return (int)syscall2(SYS_PIPE, PIPE_GET_FLAGS, handle); }
+/* Bytes waiting in the pipe now. */
+static inline long pipe_available(int handle)
+{ return syscall2(SYS_PIPE, PIPE_AVAILABLE, handle); }
+/* spawn() with standard input, output and error given as handles (or
+ * PIPE_SPAWN_INHERIT: as spawn would). The child's pid, or an error. */
+static inline int64_t spawn_with(const char *program, const char *const *argv, size_t argc,
+                                 int input, int output, int error)
+{
+    struct pipe_spawn request = {
+        .program = (uint64_t)(uintptr_t)program, .argv = (uint64_t)(uintptr_t)argv,
+        .argc = argc, .std = { input, output, error }, .flags = 0,
+    };
+    return syscall2(SYS_PIPE, PIPE_SPAWN, &request);
+}
 
 /* ---------------------------------------------------------------------------
  * Small helpers (util.c)

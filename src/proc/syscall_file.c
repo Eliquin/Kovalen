@@ -21,6 +21,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "sync/spinlock.h"
+#include "proc/pipe.h"
 
 #define BOUNCE_SIZE  (16u * 1024)          /* bytes moved per step             */
 #define IO_MAX       (64u << 20)           /* largest single read/write        */
@@ -126,6 +127,9 @@ FILE_SYSCALL(sys_file_read)
 {
     UNUSED3(a4, a5, 0);
     size_t size = a3 > IO_MAX ? IO_MAX : (size_t)a3;
+    int64_t piped;
+    if (pipe_handle_io(a1, a2, size, false, &piped))
+        return piped;                       /* a pipe end (proc/pipe.h) */
     if (size > 0 && !user_range_ok(a2, size))
         return -EFAULT;
     struct vfs_file *file = NULL;
@@ -165,6 +169,9 @@ FILE_SYSCALL(sys_file_write)
 {
     UNUSED3(a4, a5, 0);
     size_t size = a3 > IO_MAX ? IO_MAX : (size_t)a3;
+    int64_t piped;
+    if (pipe_handle_io(a1, a2, size, true, &piped))
+        return piped;                       /* a pipe end (proc/pipe.h) */
     if (size > 0 && !user_range_ok(a2, size))
         return -EFAULT;
     struct vfs_file *file = NULL;
@@ -206,6 +213,15 @@ FILE_SYSCALL(sys_file_seek)
         return -EINVAL;
     struct vfs_file *file = NULL;
     int err = get_file(a1, 0, &file);
+    if (err == -EBADF) {
+        /* A pipe is a stream: it has no position. */
+        struct kobject *object;
+        if (handle_get(&self()->handles, handle_from_user(a1), KOBJECT_PIPE, 0, &object,
+                       NULL) == 0) {
+            kobject_put(object);
+            return -ESPIPE;
+        }
+    }
     if (err < 0)
         return err;
     int64_t result = vfs_seek(file, (int64_t)a2, (int)a3);

@@ -43,7 +43,7 @@ enum syscall_number {
     SYS_GETPID        = 6,  /* ()                                          -> process id */
     SYS_SPAWN         = 7,  /* (const char *program, const char *const *argv, size_t argc) -> child pid */
     SYS_WAIT          = 8,  /* (int64_t pid, int *exit_code, unsigned flags) -> pid (waits for the child to exit; WAIT_NO_HANG: -EAGAIN if it hasn't) */
-    SYS_KILL          = 9,  /* (int64_t pid)                               -> 0 (own children only; SYS_PROCESS_END ends others) */
+    SYS_KILL          = 9,  /* (int64_t pid)                               -> 0 (own children only; SIGKILL at once; SYS_PROCESS_END ends others) */
     SYS_YIELD         = 10, /* ()                                          -> 0 */
     SYS_MEMORY_MAP    = 11, /* (size_t bytes)                              -> address of new zeroed read/write memory */
     SYS_MEMORY_UNMAP  = 12, /* (void *address)                             -> 0 (a whole mapping, anonymous or shared) */
@@ -105,7 +105,7 @@ enum syscall_number {
      * proc/syscall.c and at process_end() in proc/process.h). */
     SYS_PROCESS_LIST    = 46, /* (struct process_entry *out, size_t max)   -> entries written (<= PROCESS_LIST_MAX) */
     SYS_CPU_STATS       = 47, /* (struct cpu_stats *out, size_t max)       -> CPUs written */
-    SYS_PROCESS_END     = 48, /* (int64_t pid)                             -> 0 (any program but yourself; see process_end) */
+    SYS_PROCESS_END     = 48, /* (int64_t pid)                             -> 0 (any program but yourself; a polite stop: SIGTERM, a kill 5 s later; see process_end) */
 
     /* Permissions (abi/file.h explains them; proc/cred.h the accounts).
      * chmod: the owner or root; chown: root only. */
@@ -183,6 +183,12 @@ enum syscall_number {
     /* Priorities, suspend and resume (abi/thread.h): owner or root;
      * only root raises a program above normal. */
     SYS_SCHED           = 74, /* (uint32_t op = SCHED_*, int64_t pid, a)  -> see abi/thread.h */
+    /* Pipes (abi/pipe.h): a pair of handles, read and write ends, read and
+     * written with SYS_FILE_READ / SYS_FILE_WRITE; starting a program with
+     * chosen standard input and output. */
+    SYS_PIPE            = 75, /* (uint32_t op = PIPE_*, a, b)            -> see abi/pipe.h */
+    /* Signals (abi/signal.h): handlers, masks, sending, polite stops. */
+    SYS_SIGNAL          = 76, /* (uint32_t op = SIGNAL_*, a, b, c)       -> see abi/signal.h */
     /* Clocks in nanoseconds, CPU-time clocks, precise sleeps (abi/clock.h). */
     SYS_CLOCK           = 77, /* (uint32_t op = CLOCK_OP_*, a, b, c)     -> see abi/clock.h */
     SYS_COUNT
@@ -258,6 +264,9 @@ struct port_message_info {
  *   terminal               READABLE = the shell printed something
  *                          HUNG_UP  = the shell has ended
  *   thread (abi/thread.h)  READABLE = the thread has ended
+ *   pipe (abi/pipe.h)      read end: READABLE = data or end of stream,
+ *                          HUNG_UP = no writer left; write end: WRITABLE =
+ *                          room for PIPE_ATOMIC_MAX bytes, HUNG_UP = no reader
  *   socket (abi/socket.h)  READABLE = data, a connection to accept, or
  *                                     the end of the stream / an error
  *                          WRITABLE = room to send; a connect finished
@@ -274,7 +283,7 @@ struct handle_wait {
 #define HANDLE_READABLE     (1u << 0)
 #define HANDLE_HUNG_UP      (1u << 1)
 #define HANDLE_INVALID      (1u << 2)   /* not an open handle */
-#define HANDLE_WRITABLE     (1u << 3)   /* sockets: sending won't wait */
+#define HANDLE_WRITABLE     (1u << 3)   /* sockets, pipes: writing won't wait */
 #define HANDLE_WAIT_MAX     128         /* entries per call */
 
 /* SYS_POWER actions. */
@@ -386,5 +395,7 @@ _Static_assert(sizeof(((struct process_entry *)0)->name) == PROGRAM_NAME_MAX,
 #define EXIT_CRASHED(vector)   (-1100 - (int)(vector))  /* CPU exception      */
 #define EXIT_IS_CRASH(code)    ((code) <= -1100 && (code) > -1132)
 #define EXIT_CRASH_VECTOR(code) (-(code) - 1100)
+/* EXIT_SIGNALED(n) = -1200 - n (-1201..-1264): ended by signal n's default
+ * action (abi/signal.h, which also says when EXIT_KILLED is used instead). */
 
 #endif

@@ -30,6 +30,7 @@ static inline const char *error_name(int err)
     case ENOEXEC: return "not a valid program";
     case EBADF:  return "bad handle";
     case ECHILD: return "no such child process";
+    case ENFILE: return "too many in the system";
     case EMFILE: return "too many handles";
     case EPIPE:  return "the other side is gone";
     case ENAMETOOLONG: return "name too long";

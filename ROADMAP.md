@@ -834,3 +834,22 @@ and tested (KTESTs, `nettest`, host fuzzers - `make test`):
 Open (PLAN debt K30-K38): ARP and DHCP can't be authenticated on a LAN,
 no protected management frames (deauthentication attacks), no SYN
 cookies, the Wi-Fi state machine isn't host-fuzzed yet.
+
+## v0.3 - Foundation (in progress; order in PLAN.md)
+
+**Pipes, signals and thread-safe printf (K2, K3, K43)**
+- [x] Pipes (`SYS_PIPE`): two handles, a 64 KiB buffer, atomic writes up
+      to 4096 bytes, the end of the stream, -EPIPE and SIGPIPE,
+      non-blocking ends, `SYS_HANDLE_WAIT`; a program starts another
+      with pipe ends as its standard input and output (`spawn_with`)
+- [x] Signals (`SYS_SIGNAL`): handlers that run between any two
+      instructions and return with every register and the FPU state as
+      they were; masks; -EINTR or a restart for an interrupted wait;
+      SIGCHLD; SIGKILL that can't be caught
+- [x] Polite stops: Task Manager's End and `process_end` send SIGTERM and
+      kill 5 s later only if the program is still there; Ctrl+C in a
+      shell sends SIGINT (the third press kills)
+- [x] `printf` from several threads never mixes lines; a signal handler
+      may print
+- [ ] The shell's `a | b` (with the user-space shell, K97); exceptions
+      as signals and an alternate signal stack (K95, K96)

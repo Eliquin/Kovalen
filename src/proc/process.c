@@ -33,6 +33,7 @@
 #include "lib/random.h"
 #include "security/security.h"     /* S3/S4 hooks: exec policy, protection */
 #include "sched/poll.h"
+#include "proc/signal.h"
 
 #define PROCESS_MAGIC 0x50524f4345535321ull     /* "PROCESS!" */
 
@@ -120,6 +121,23 @@ void process_put(struct process *p)
         free_process(p);
 }
 
+void process_get(struct process *p)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    KASSERT(p->references > 0);
+    p->references++;
+    spin_unlock_irqrestore(&process_lock, flags);
+}
+
+void process_with_lock(struct process *p, void (*fn)(struct process *p, void *context),
+                       void *context)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    check_process(p);
+    fn(p, context);
+    spin_unlock_irqrestore(&process_lock, flags);
+}
+
 void process_thread_acquired(struct process *p)
 {
     uint64_t flags = spin_lock_irqsave(&process_lock);
@@ -160,6 +178,7 @@ static struct process *process_allocate(const char *name)
     wait_queue_init(&p->threads_changed, "process threads");
     wait_queue_init(&p->resume_waiters, "process suspended");
     p->priority = SCHED_PRIORITY_NORMAL;
+    signal_process_init(p);
     p->state = PROCESS_ALIVE;
     p->references = 1;              /* the creator's */
     return p;
@@ -228,7 +247,7 @@ static int process_thread_main(void *argument)
 {
     struct process *p = argument;
     /* Killed before it even started? Then don't. */
-    process_return_to_user_check();
+    process_return_to_user_check(NULL);
     user_enter(p->start_entry, p->start_stack, p->start_argc, p->start_argv,
                thread_current()->fs_base);
 }
@@ -239,7 +258,7 @@ static int process_user_thread_main(void *argument)
 {
     (void)argument;
     struct thread *t = thread_current();
-    process_return_to_user_check();     /* killed or suspended already? */
+    process_return_to_user_check(NULL); /* killed or suspended already? */
     user_enter(t->user_entry, t->user_stack, t->user_argument, 0, t->fs_base);
 }
 
@@ -310,6 +329,43 @@ struct cred process_cred(const struct process *p)
 int process_spawn_as(const char *program, const char *const *argv, size_t argc,
                      struct process *parent, const char *cwd, unsigned flags_in,
                      const struct cred *cred_in, struct process **out)
+{
+    return process_spawn_with(program, argv, argc, parent, cwd, flags_in, cred_in, NULL, out);
+}
+
+/*
+ * Give the new process `p` its standard handles (abi/pipe.h): the ones
+ * asked for, or its parent's redirected ones. Its table is still empty
+ * and nobody else can reach it, so installing at 0, 1, 2 can't fail.
+ */
+static void install_std_handles(struct process *p, struct process *parent,
+                                const struct spawn_std *std)
+{
+    for (int i = 0; i < 3; i++) {
+        struct kobject *object = NULL;
+        uint32_t rights = 0;
+        if (std != NULL) {
+            object = std->object[i];
+            rights = std->rights[i];
+            if (object != NULL)
+                kobject_get(object);
+        } else if (parent != NULL && (parent->std_redirected & (1u << i)) &&
+                   handle_get(&parent->handles, i, KOBJECT_ANY, 0, &object, &rights) < 0) {
+            object = NULL;              /* the parent closed it: not passed on */
+        }
+        if (object == NULL)
+            continue;
+        int h = handle_install_at(&p->handles, i, object, rights);
+        KASSERT(h == i);
+        p->std_redirected |= (uint8_t)(1u << i);
+        kobject_put(object);
+    }
+}
+
+int process_spawn_with(const char *program, const char *const *argv, size_t argc,
+                       struct process *parent, const char *cwd, unsigned flags_in,
+                       const struct cred *cred_in, const struct spawn_std *std,
+                       struct process **out)
 {
     struct cred cred = cred_in != NULL ? *cred_in : cred_current();
     if ((flags_in & ~(SPAWN_FOREGROUND | SPAWN_PROTECTED)) != 0)
@@ -394,6 +450,7 @@ int process_spawn_as(const char *program, const char *const *argv, size_t argc,
         process_discard(p);
         return -ENOMEM;
     }
+    signal_thread_init(t, NULL);        /* a new program: nothing blocked */
 
     uint64_t flags = spin_lock_irqsave(&process_lock);
     if (parent != NULL && (parent->state != PROCESS_ALIVE || parent->exiting))
@@ -433,6 +490,9 @@ int process_spawn_as(const char *program, const char *const *argv, size_t argc,
     total_threads++;
     spin_unlock_irqrestore(&process_lock, flags);
 
+    /* Its standard handles, before its first instruction (its table can
+     * only be reached through its own threads). */
+    install_std_handles(p, parent, std);
     thread_start_prepared(t);
 
     *out = p;
@@ -546,10 +606,11 @@ int process_end(struct process *caller, int64_t pid)
         target->ended_by = caller != NULL ? caller->pid : -1;   /* the first one counts */
     spin_unlock_irqrestore(&process_lock, flags);
 
-    /* The same path as every other kill. It can still find the program
-     * finished (it exited in the meantime): then -ESRCH, as above. */
+    /* A polite stop (K3): SIGTERM, a kill after the grace period. It can
+     * still find the program finished (it exited in the meantime): then
+     * -ESRCH, as above. */
     if (result == 0)
-        result = process_kill(target);
+        result = signal_polite_stop(target, caller != NULL ? caller->pid : 0);
     process_put(target);
     return result;
 }
@@ -581,6 +642,9 @@ static void leave_locked(struct process *p, struct thread *t, int exit_code)
     __atomic_store_n(&t->left_process, true, __ATOMIC_RELEASE);
     wait_queue_wake_all(&p->threads_changed);
     poll_notify(t);                     /* the thread handle's poll key */
+    /* A signal for the whole program it would have taken: another may. */
+    if (!p->exiting)
+        signal_thread_left_locked(p);
 }
 
 void process_exit(int exit_code)
@@ -614,6 +678,8 @@ void process_exit(int exit_code)
     while (p->thread_count > 1)
         wait_queue_wait(&p->threads_changed, &process_lock, WAIT_FOREVER);
     spin_unlock_irqrestore(&process_lock, flags);
+    /* A polite stop waiting to become a kill: not needed any more. */
+    signal_process_exiting(p);
 
     /* 1. Close every handle: ports it receives on die, objects it was the
      *    last user of are freed. */
@@ -643,13 +709,21 @@ void process_exit(int exit_code)
     while ((node = list_pop_front(&orphans)) != NULL)
         process_release(list_entry(node, struct process, sibling_node));
 
-    /* 4. Become a zombie: record the exit code and tell anyone waiting. */
+    /* 4. Become a zombie: record the exit code and tell anyone waiting -
+     *    the parent also with SIGCHLD (ignored unless it has a handler). */
     flags = spin_lock_irqsave(&process_lock);
     leave_locked(p, self, exit_code);
     p->exit_code = exit_code;
     p->state = PROCESS_ZOMBIE;
     wait_queue_wake_all(&p->exit_waiters);
+    struct process *parent = p->parent;
+    if (parent != NULL)
+        parent->references++;
     spin_unlock_irqrestore(&process_lock, flags);
+    if (parent != NULL) {
+        signal_child_ended(parent, p->pid, exit_code);
+        process_put(parent);
+    }
 
     /* 5. End the thread. When the scheduler has freed its stack, it drops
      *    the thread's reference to this process (process_thread_released). */
@@ -892,13 +966,14 @@ void process_crash(const struct interrupt_frame *frame, uint64_t fault_address)
     process_exit(EXIT_CRASHED(frame->vector));
 }
 
-void process_return_to_user_check(void)
+void process_return_to_user_check(struct interrupt_frame *frame)
 {
     struct thread *t = thread_current();
     struct process *p = t->process;
     if (p == NULL)
         return;
-    if (!t->stop_requested && !__atomic_load_n(&p->suspended, __ATOMIC_ACQUIRE))
+    if (!t->stop_requested && !__atomic_load_n(&p->suspended, __ATOMIC_ACQUIRE) &&
+        !(t->signal_pending && frame != NULL))
         return;
     /* Both cases may sleep. The interrupt-return path calls us with
      * interrupts off (the interrupt itself is over by now); put them back
@@ -910,11 +985,14 @@ void process_return_to_user_check(void)
          * which interrupts this wait. */
         uint64_t flags = spin_lock_irqsave(&process_lock);
         while (p->suspended && !t->stop_requested)
-            wait_queue_wait_interruptible(&p->resume_waiters, &process_lock, WAIT_FOREVER);
+            wait_queue_wait_killable(&p->resume_waiters, &process_lock, WAIT_FOREVER);
         spin_unlock_irqrestore(&process_lock, flags);
     }
     if (t->stop_requested)
         process_exit(EXIT_KILLED);
+    /* Signals (proc/signal.h): run a handler, or end the program. */
+    if (t->signal_pending && frame != NULL)
+        signal_deliver(frame);
     if (!were_enabled)
         interrupts_disable();
 }
@@ -933,6 +1011,7 @@ int process_thread_add(struct process *p, uint64_t entry, uint64_t argument,
     t->user_stack = stack_top;
     t->user_argument = argument;
     t->fs_base = tls;
+    signal_thread_init(t, thread_current());    /* its creator's mask */
 
     int err = 0;
     uint64_t flags = spin_lock_irqsave(&process_lock);

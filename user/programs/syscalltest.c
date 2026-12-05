@@ -698,6 +698,136 @@ static void test_clock(void)
     EXPECT(uptime_ns() - start >= 1000000, 1);  /* the wall clock may step a little */
 }
 
+/* SYS_PIPE and SYS_SIGNAL (K2, K3): every bad argument. */
+static void test_pipes_and_signals(void)
+{
+    /* SYS_PIPE (op, a, b) */
+    EXPECT(syscall1(SYS_PIPE, 99), -EINVAL);
+    EXPECT(syscall3(SYS_PIPE, PIPE_CREATE, KERNEL_ADDRESS, 0), -EFAULT);
+    EXPECT(syscall3(SYS_PIPE, PIPE_CREATE, NONCANONICAL, 0), -EFAULT);
+    EXPECT(syscall3(SYS_PIPE, PIPE_CREATE, UNMAPPED, 0), -EFAULT);
+    EXPECT(syscall3(SYS_PIPE, PIPE_CREATE, 0x401000, 0), -EFAULT);     /* code: read-only */
+    int32_t raw[2];
+    EXPECT(syscall3(SYS_PIPE, PIPE_CREATE, raw, 2), -EINVAL);          /* unknown flag */
+    EXPECT(syscall3(SYS_PIPE, PIPE_CREATE, raw, 1ull << 32), -EINVAL);
+    EXPECT(syscall3(SYS_PIPE, PIPE_SET_FLAGS, 99, 0), -EBADF);
+    EXPECT(syscall2(SYS_PIPE, PIPE_GET_FLAGS, -1), -EBADF);
+    EXPECT(syscall2(SYS_PIPE, PIPE_AVAILABLE, 0x100000000ull), -EBADF);
+    int shm = shm_create(4096);
+    EXPECT(syscall2(SYS_PIPE, PIPE_GET_FLAGS, shm), -EBADF);           /* not a pipe */
+    EXPECT(syscall2(SYS_PIPE, PIPE_AVAILABLE, shm), -EBADF);
+    int ends[2];
+    EXPECT(pipe_create(ends, 0), 0);
+    EXPECT(syscall3(SYS_PIPE, PIPE_SET_FLAGS, ends[0], 2), -EINVAL);
+    EXPECT(syscall2(SYS_PIPE, PIPE_GET_FLAGS, ends[0]), 0);
+    EXPECT(file_read(ends[0], (void *)KERNEL_ADDRESS, 1), -EFAULT);
+    EXPECT(file_write(ends[1], (void *)KERNEL_ADDRESS, 1), -EFAULT);
+    EXPECT(file_write(ends[1], (void *)UNMAPPED, 1), -EFAULT);
+    EXPECT(file_read(ends[1], raw, 1), -EBADF);                       /* the wrong end */
+    EXPECT(file_write(ends[0], raw, 1), -EBADF);
+    EXPECT(file_seek(ends[0], 0, 0), -ESPIPE);
+    EXPECT(file_write(ends[1], raw, 0), 0);
+    EXPECT(pipe_available(ends[0]), 0);
+    /* PIPE_SPAWN (request) */
+    EXPECT(syscall2(SYS_PIPE, PIPE_SPAWN, KERNEL_ADDRESS), -EFAULT);
+    EXPECT(syscall2(SYS_PIPE, PIPE_SPAWN, UNMAPPED), -EFAULT);
+    const char *argv[] = { "hello" };
+    struct pipe_spawn request = {
+        .program = (uint64_t)(uintptr_t)"hello", .argv = (uint64_t)(uintptr_t)argv, .argc = 1,
+        .std = { -1, -1, -1 }, .flags = 1,
+    };
+    EXPECT(syscall2(SYS_PIPE, PIPE_SPAWN, &request), -EINVAL);         /* unknown flag */
+    request.flags = 0;
+    request.std[0] = 99;
+    EXPECT(syscall2(SYS_PIPE, PIPE_SPAWN, &request), -EBADF);          /* no such handle */
+    request.std[0] = shm;
+    EXPECT(syscall2(SYS_PIPE, PIPE_SPAWN, &request), -EBADF);          /* not a pipe or file */
+    request.std[0] = ends[1];
+    EXPECT(syscall2(SYS_PIPE, PIPE_SPAWN, &request), -EBADF);          /* input from a write end */
+    request.std[0] = -1;
+    request.std[2] = ends[0];
+    EXPECT(syscall2(SYS_PIPE, PIPE_SPAWN, &request), -EBADF);          /* errors into a read end */
+    request.std[2] = -1;
+    request.program = KERNEL_ADDRESS;
+    EXPECT(syscall2(SYS_PIPE, PIPE_SPAWN, &request), -EFAULT);
+    request.program = (uint64_t)(uintptr_t)"no-such-program";
+    EXPECT(syscall2(SYS_PIPE, PIPE_SPAWN, &request), -ENOENT);
+    EXPECT(handle_close(ends[0]), 0);
+    EXPECT(handle_close(ends[1]), 0);
+    EXPECT(handle_close(shm), 0);
+
+    /* SYS_SIGNAL (op, a, b, c) */
+    EXPECT(syscall1(SYS_SIGNAL, 99), -EINVAL);
+    struct signal_action action = {
+        .handler = (uint64_t)(uintptr_t)&test_basic,        /* never runs */
+        .restorer = (uint64_t)(uintptr_t)signal_restorer,
+    };
+    struct signal_action old;
+    EXPECT(signal_action(0, &action, NULL), -EINVAL);
+    EXPECT(signal_action(SIGNAL_MAX + 1, &action, NULL), -EINVAL);
+    EXPECT(syscall4(SYS_SIGNAL, SIGNAL_ACTION, (uint64_t)-1, &action, 0), -EINVAL);
+    EXPECT(signal_action(SIGKILL, &action, NULL), -EINVAL);            /* can't be caught */
+    action.handler = SIGNAL_IGNORE;
+    EXPECT(signal_action(SIGKILL, &action, NULL), -EINVAL);            /* nor ignored */
+    EXPECT(signal_action(SIGKILL, NULL, &old), 0);                     /* looking is fine */
+    EXPECT(old.handler, SIGNAL_DEFAULT);
+    EXPECT(syscall4(SYS_SIGNAL, SIGNAL_ACTION, SIGUSR1, KERNEL_ADDRESS, 0), -EFAULT);
+    EXPECT(syscall4(SYS_SIGNAL, SIGNAL_ACTION, SIGUSR1, UNMAPPED, 0), -EFAULT);
+    EXPECT(syscall4(SYS_SIGNAL, SIGNAL_ACTION, SIGUSR1, 0, KERNEL_ADDRESS), -EFAULT);
+    EXPECT(syscall4(SYS_SIGNAL, SIGNAL_ACTION, SIGUSR1, 0, NONCANONICAL), -EFAULT);
+    EXPECT(syscall4(SYS_SIGNAL, SIGNAL_ACTION, SIGUSR1, 0, 0x401000), -EFAULT);   /* read-only */
+    action.handler = (uint64_t)(uintptr_t)&test_basic;
+    action.flags = 0x80;
+    EXPECT(signal_action(SIGUSR1, &action, NULL), -EINVAL);            /* unknown flag */
+    action.flags = 0;
+    action.reserved = 1;
+    EXPECT(signal_action(SIGUSR1, &action, NULL), -EINVAL);
+    action.reserved = 0;
+    action.handler = KERNEL_ADDRESS;
+    EXPECT(signal_action(SIGUSR1, &action, NULL), -EINVAL);            /* not the program's */
+    action.handler = NONCANONICAL;
+    EXPECT(signal_action(SIGUSR1, &action, NULL), -EINVAL);
+    action.handler = (uint64_t)(uintptr_t)&test_basic;
+    action.restorer = 0;
+    EXPECT(signal_action(SIGUSR1, &action, NULL), -EINVAL);            /* nowhere to return */
+    action.restorer = KERNEL_ADDRESS;
+    EXPECT(signal_action(SIGUSR1, &action, NULL), -EINVAL);
+    EXPECT(signal_action(SIGUSR1, NULL, &old), 0);                     /* nothing was taken */
+    EXPECT(old.handler, SIGNAL_DEFAULT);
+    /* SIGNAL_MASK (how, const uint64_t *set, uint64_t *old) */
+    uint64_t set = 0;
+    EXPECT(syscall4(SYS_SIGNAL, SIGNAL_MASK, 3, &set, 0), -EINVAL);
+    EXPECT(syscall4(SYS_SIGNAL, SIGNAL_MASK, (uint64_t)-1, &set, 0), -EINVAL);
+    EXPECT(syscall4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_BLOCK, KERNEL_ADDRESS, 0), -EFAULT);
+    EXPECT(syscall4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_BLOCK, UNMAPPED, 0), -EFAULT);
+    EXPECT(syscall4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_BLOCK, &set, KERNEL_ADDRESS), -EFAULT);
+    EXPECT(syscall4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_BLOCK, &set, 0x401000), -EFAULT);
+    EXPECT(syscall4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_BLOCK, 0, &set), 0);  /* just looking */
+    EXPECT(set, 0);
+    /* SIGNAL_SEND (pid, signal) / SIGNAL_SEND_THREAD (thread, signal) */
+    EXPECT(signal_send(getpid(), SIGNAL_MAX + 1), -EINVAL);
+    EXPECT(signal_send(getpid(), -1), -EINVAL);
+    EXPECT(signal_send(999999, 0), -ESRCH);
+    EXPECT(signal_send(-5, SIGUSR1), -ESRCH);
+    EXPECT(signal_send(0, SIGUSR1), -ESRCH);
+    EXPECT(signal_send(getpid(), 0), 0);                               /* "may I": yes */
+    EXPECT(signal_send_thread(thread_self(), SIGNAL_MAX + 1), -EINVAL);
+    EXPECT(signal_send_thread(999999, 0), -ESRCH);
+    EXPECT(signal_send_thread(-1, SIGUSR1), -ESRCH);
+    EXPECT(signal_send_thread(thread_self(), 0), 0);
+    /* SIGNAL_PENDING (uint64_t *out) */
+    EXPECT(syscall2(SYS_SIGNAL, SIGNAL_PENDING, KERNEL_ADDRESS), -EFAULT);
+    EXPECT(syscall2(SYS_SIGNAL, SIGNAL_PENDING, UNMAPPED), -EFAULT);
+    EXPECT(syscall2(SYS_SIGNAL, SIGNAL_PENDING, 0x401000), -EFAULT);
+    EXPECT(signal_pending(&set), 0);
+    EXPECT(set, 0);
+    /* SIGNAL_SUSPEND (const uint64_t *mask): a bad mask fails at once. */
+    EXPECT(syscall2(SYS_SIGNAL, SIGNAL_SUSPEND, KERNEL_ADDRESS), -EFAULT);
+    EXPECT(syscall2(SYS_SIGNAL, SIGNAL_SUSPEND, 0), -EFAULT);
+    /* SIGNAL_RETURN with no handler running: nothing to return from. */
+    EXPECT(syscall2(SYS_SIGNAL, SIGNAL_RETURN, 0), -EINVAL);
+}
+
 int main(int argc, char **argv)
 {
     /* `syscalltest end PID`: end that program with SYS_PROCESS_END and
@@ -727,6 +857,16 @@ int main(int argc, char **argv)
         syscall2(SYS_SCHED, SCHED_RESUME, (uint64_t)pid);
         return 0;
     }
+    /* `syscalltest signal PID SIGNAL`: send it (SYS_SIGNAL) and report the
+     * result as the exit code (0, or the error number). The kernel's
+     * signal tests check who may signal whom with it. */
+    if (argc == 4 && strcmp(argv[1], "signal") == 0) {
+        int64_t pid, sig;
+        if (!parse_int(argv[2], &pid) || !parse_int(argv[3], &sig))
+            return 255;
+        int result = signal_send(pid, (int)sig);
+        return result < 0 ? -result : 0;
+    }
     /* `syscalltest taskman`: only the task manager's calls (the kernel's
      * task manager tests run this; the full run covers everything). */
     if (argc == 2 && strcmp(argv[1], "taskman") == 0) {
@@ -746,6 +886,7 @@ int main(int argc, char **argv)
     test_security();
     test_threads();
     test_clock();
+    test_pipes_and_signals();
     printf("syscalltest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures;
 }

@@ -97,6 +97,9 @@ static struct tcb *current_tcb(void)
     return self;
 }
 
+/* Set once the main thread's TLS works: stdio.c's locks use TLS. */
+bool tls_ready;
+
 /* Room for the main thread's TLS when the program has little of it. */
 static _Alignas(64) unsigned char main_tls_area[512];
 
@@ -112,6 +115,7 @@ void tls_init(void)
     struct tcb *tcb = tls_place(area);
     if (syscall2(SYS_THREAD, THREAD_SET_TLS, tcb) < 0)
         abort_with("could not set up thread-local storage");
+    tls_ready = true;
 }
 
 /* --------------------------------------------------------------- threads -- */
@@ -170,7 +174,13 @@ int thread_create(thread_t *out, int (*function)(void *), void *argument)
 
 int thread_join(thread_t thread, int *exit_code)
 {
-    return (int)syscall4(SYS_THREAD, THREAD_JOIN, thread, exit_code, TIMEOUT_FOREVER);
+    /* A signal handler that ran meanwhile ends the wait with -EINTR
+     * (abi/signal.h): wait on. (Being killed never comes back here.) */
+    int r;
+    do
+        r = (int)syscall4(SYS_THREAD, THREAD_JOIN, thread, exit_code, TIMEOUT_FOREVER);
+    while (r == -EINTR);
+    return r;
 }
 
 int thread_join_timeout(thread_t thread, int *exit_code, uint64_t timeout_ms)

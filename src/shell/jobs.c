@@ -32,6 +32,7 @@
 #include "session/session.h"
 #include "proc/terminal.h"
 #include "security/security.h"
+#include "proc/signal.h"
 
 #define MAX_JOBS SHELL_MAX_JOBS
 
@@ -45,6 +46,8 @@ static void describe_exit(int code, char *text, size_t size)
         ksnprintf(text, size, "killed");
     else if (EXIT_IS_CRASH(code))
         ksnprintf(text, size, "crashed: %s", exception_name_of(EXIT_CRASH_VECTOR(code)));
+    else if (EXIT_IS_SIGNAL(code))
+        ksnprintf(text, size, "ended by signal %d", EXIT_SIGNAL_NUMBER(code));
     else
         ksnprintf(text, size, "exit code %d", code);
 }
@@ -83,12 +86,24 @@ int jobs_wait_foreground(struct process *p)
     } else {
         process_set_foreground(process_pid(p));
     }
-    /* Check for Ctrl+C (or a closed window) 20 times a second. */
+    /* Check for Ctrl+C (or a closed window) 20 times a second. Each
+     * Ctrl+C sends SIGINT to the program and everything it started (K3):
+     * one with no handler ends, as it always did; one that handles it
+     * decides for itself. The third press in a row kills it outright, so
+     * a program that ignores SIGINT can't hold the shell forever. A
+     * closed window kills at once: nobody is left to see it. */
+    unsigned presses = 0;
     while (process_wait(p, &code, false, timer_deadline_ms(50)) == -ETIMEDOUT) {
-        if (!killed && shell_break_pressed(interrupts)) {
-            kprintf("^C\n");
+        if (killed || !shell_break_pressed(interrupts))
+            continue;
+        interrupts = shell_break_mark();
+        struct terminal *window = shell_session()->terminal;
+        kprintf("^C\n");
+        if (++presses >= 3 || (window != NULL && terminal_hung_up(window))) {
             process_kill(p);
             killed = true;
+        } else {
+            signal_send_tree(p, SIGINT);
         }
     }
     /* The shell gets it back. */

@@ -63,6 +63,7 @@
 #include "abi/file.h"
 #include "abi/stats.h"
 #include "proc/cred.h"
+#include "proc/signal_state.h"
 
 struct interrupt_frame;
 struct thread;
@@ -219,6 +220,13 @@ struct process {
      * or from the kernel thread that starts it (a terminal's shell) - and
      * held (a reference) until the descriptor is freed. */
     struct terminal   *terminal;
+    /* Signals (proc/signal.h): actions, what is pending for the whole
+     * process, a polite stop in progress. Under signals.lock. */
+    struct process_signals signals;
+    /* Standard input, output and error REDIRECTED to its handles 0, 1, 2
+     * (abi/pipe.h, PIPE_SPAWN): bit i set = console calls use handle i.
+     * Set before the first thread runs, never changed. */
+    uint8_t            std_redirected;
 
     /* How to start: filled in by process_spawn for the first jump. */
     uint64_t           start_entry;
@@ -263,6 +271,22 @@ int  process_spawn_flags(const char *program, const char *const *argv, size_t ar
 int  process_spawn_as(const char *program, const char *const *argv, size_t argc,
                       struct process *parent, const char *cwd, unsigned flags,
                       const struct cred *cred, struct process **out);
+/*
+ * The same, with REDIRECTED standard handles (abi/pipe.h): std->object[i]
+ * (if not NULL) becomes the new program's handle i with std->rights[i],
+ * and its console calls use it. With std == NULL a program's child gets
+ * the parent's redirections (as a Unix child gets its file descriptors
+ * 0-2). The objects are only borrowed: the child takes its own references.
+ */
+struct kobject;
+struct spawn_std {
+    struct kobject *object[3];
+    uint32_t        rights[3];
+};
+int  process_spawn_with(const char *program, const char *const *argv, size_t argc,
+                        struct process *parent, const char *cwd, unsigned flags,
+                        const struct cred *cred, const struct spawn_std *std,
+                        struct process **out);
 /* Who `p` runs as. */
 struct cred process_cred(const struct process *p);
 /* A consistent copy of p's working directory, and changing it (see
@@ -278,8 +302,9 @@ int  process_wait(struct process *p, int *exit_code, bool interruptible, uint64_
 /* Give back the creator's reference (the exit code is no longer wanted). */
 void process_release(struct process *p);
 
-/* Ask `p` to stop: it exits with EXIT_KILLED as soon as it would return to
- * user mode, even if it's waiting for something. 0 or -ESRCH (finished). */
+/* Make `p` stop: it exits with EXIT_KILLED as soon as it would return to
+ * user mode, even if it's waiting for something - SIGKILL, which no
+ * handler can catch. 0 or -ESRCH (finished). */
 int  process_kill(struct process *p);
 
 /*
@@ -307,14 +332,26 @@ int  process_kill(struct process *p);
  * can't be ended this way. Ending the desktop is allowed: the session
  * starts it again (session/session.c), the same as after a crash.
  *
- * The program ends exactly as with process_kill (same path, same
- * cleanup), with exit code EXIT_KILLED; `ended_by` records the caller.
- * Returns 0 when the program was told to stop (it finishes a moment
- * later - wait for it if that matters).
+ * It is a POLITE stop (proc/signal.h, K3): the program gets SIGTERM,
+ * and if it is still running SIGNAL_GRACE_MS (5 s) later, it is killed
+ * (process_kill). A program that has no SIGTERM handler - most - ends at
+ * once, exactly as with process_kill (same path, same cleanup, exit code
+ * EXIT_KILLED); one that handles it may save its work and exit as it
+ * likes. `ended_by` records the caller. Returns 0 when the program was
+ * told to stop (it finishes a moment later - wait for it if that
+ * matters).
  */
 int  process_end(struct process *caller, int64_t pid);
 /* `ended_by` of `p` (see struct process): 0 unless process_end ended it. */
 int64_t process_ended_by(struct process *p);
+
+/* Another reference to `p`, which the caller already holds one to. */
+void process_get(struct process *p);
+/* Run fn(p, context) holding the process lock (interrupts off: fn must
+ * not sleep): p's state, `exiting` and thread list hold still meanwhile.
+ * For the signal code, which must see all of a program's threads. */
+void process_with_lock(struct process *p, void (*fn)(struct process *p, void *context),
+                       void *context);
 
 /* Find a live or zombie process by id (new reference: process_put it). */
 struct process *process_find(int64_t pid);
@@ -345,9 +382,13 @@ __attribute__((noreturn)) void process_crash(const struct interrupt_frame *frame
 bool process_last_crash(int64_t pid, char *trace, size_t size);
 
 /* Called on every return to user mode: acts on a pending kill (the
- * thread leaves, or the whole program ends) and waits while the program
- * is suspended. */
-void process_return_to_user_check(void);
+ * thread leaves, or the whole program ends), waits while the program
+ * is suspended, and delivers signals (proc/signal.h) into `frame` - the
+ * program's registers at the top of the kernel stack. `frame` is NULL
+ * before a thread's very first entry (signals then wait for the next
+ * return). */
+struct interrupt_frame;
+void process_return_to_user_check(struct interrupt_frame *frame);
 
 /* --- threads (SYS_THREAD; see abi/thread.h) --- */
 
