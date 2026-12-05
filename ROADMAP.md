@@ -37,7 +37,7 @@ These are what "production quality" means for this project:
    get comments. It is a learning OS first.
 
 Honest limits: this is a single-machine learning OS (VMware/QEMU, x86_64;
-up to 64 CPU cores, all sharing one run queue). "Robust" here means correct and defensive within that scope,
+up to 64 CPU cores, each with its own run queue). "Robust" here means correct and defensive within that scope,
 not "certified to run a bank".
 
 ---
@@ -89,6 +89,15 @@ Things every later stage depends on.
 - [x] Preemptive scheduler driven by the timer interrupt
 - [x] Sleeping, wait queues, mutexes, semaphores
 - [x] Input drivers wake waiting threads instead of busy-waiting
+- [x] **Precise time** (v0.3, K80): `SYS_CLOCK` reads monotonic, real,
+      process and thread CPU time in nanoseconds and sleeps for a
+      duration or until a moment; a sleep ends at its deadline through a
+      one-shot timer event (TSC deadline or LAPIC one-shot, tested at
+      start, falling back to the 1 ms tick); CPU time is charged from the
+      clock at every switch
+- [x] **A run queue per CPU** (v0.3, K4): placement of new and woken
+      threads, idle CPUs stealing, periodic balancing, a wake-up message
+      to an idle CPU; the four priority levels keep their shares
 
 ## Stage 4 - Programs and protection ✅
 

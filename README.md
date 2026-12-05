@@ -516,7 +516,7 @@ Read the files in the order the computer runs them:
 | 58 | `user/programs/desktop/compose.c`, `windows.c` | Compositing from damage; window frames, dragging, snapping, focus |
 | 59 | `user/programs/desktop/layout.c`, `panel.c`, `launcher.c`, `taskbar.c`, `startmenu.c`, `ui.c` | A shell's look, two ways: a top panel and launcher, or glass, a Start menu and thumbnails |
 | 60 | `src/arch/x86_64/percpu.h`, `lapic.c`, `smp.h`, `smp.c`, `ap_entry.asm` | **Several processors:** each CPU's own data, starting the others, messages between CPUs, TLB shootdowns |
-| 61 | `src/sched/sched.c` (top), `src/sync/spinlock.c` | One run queue for all CPUs: the lock handed across the switch; spinlocks that wait safely |
+| 61 | `src/sched/sched.c` (top), `src/sync/spinlock.c` | A run queue per CPU: the lock order, the lock handed across the switch, waking a thread that is still leaving its CPU; spinlocks that wait safely |
 | 62 | `user/programs/gfxdemo.c`, `wmtest.c` | Programs in windows; testing a server by breaking its rules |
 | 63 | `src/session/session.h`, `session.c` | **The session:** desktop or console, and who owns the screen and the keyboard |
 | 64 | `src/lib/elf_symbols.c`, `src/lib/crash_report.c`, `src/arch/x86_64/idt.c` | Crash reports that explain themselves: function names, addresses in words |
@@ -621,6 +621,7 @@ Read the files in the order the computer runs them:
 | 161 | `src/drivers/ahci.c` (`release_port`), `src/drivers/ahci_test.c` | **Freeing memory a device may still write:** stop, reset, stop again - and when a port still won't stop, leaking a few KiB on purpose rather than resetting the controller under the boot disk; testing it with fake registers |
 | 162 | `src/drivers/acpi.c` (`map_table`, `parse_s5`), `tools/fuzz/storage/fuzz_acpi.c` | **Firmware tables are input too:** checking every length before it is used, mapping exactly what was checked, falling back from the XSDT to the RSDT; fuzzing tables against a fake physical memory |
 | 163 | `src/boot/boot_info.c` (`boot_cmdline_copy`), `src/boot/boot_info_test.c`, `src/shell/common.c` (`shell_window_may_act`), `tools/fuzz/storage/fuzz_line_edit.c` | **Small parsers, big consequences:** a command line cut in the wrong place that would switch on writes to the internal disk; a shell any program can type into, held to the same foreground rule as the system calls; fuzzing a line editor |
+| 164 | `src/abi/clock.h`, `src/sched/clock.c`, `src/drivers/timer.c` (PRECISE EVENTS), `src/sched/sched_cpu_test.c` | **Time in nanoseconds:** clocks programs can read, CPU time charged at every switch, sleeps ended by a one-shot timer event instead of the next tick - and falling back when the hardware's timer mode doesn't fire |
 
 ## Run it in VMware Workstation (Windows)
 
