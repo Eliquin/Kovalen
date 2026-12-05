@@ -38,6 +38,7 @@
 #include "proc/clipboard.h"
 #include "net/net.h"                 /* SYS_NET [net] */
 #include "net/inet.h"                /* SYS_SOCKET */
+#include "security/security.h"       /* SYS_SECURITY */
 #include "abi/file.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
@@ -787,6 +788,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_INPUT_CONFIG]    = sys_input_config,    /* proc/syscall_input.c */
     [SYS_STATS]           = sys_stats,           /* proc/syscall_stats.c */
     [SYS_SOCKET]          = socket_syscall,      /* net/socket.c */
+    [SYS_SECURITY]        = security_syscall,    /* security/service.c */
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

@@ -14,14 +14,24 @@
  *   Enter             log in (in the name field: go to the password)
  *   Esc               clear the password
  *
- * A wrong password costs a growing delay, imposed by the kernel - the
- * screen shows "Checking..." meanwhile.
+ * A wrong password makes that name wait (1, 2, 4 ... 30 s), imposed by the
+ * kernel (S10, src/security/throttle.c): a try during the wait is refused
+ * at once. The screen asks the kernel how long (LOGIN_WAIT) and counts
+ * down: "Try again in 8 s".
+ *
+ * ROOT'S FIRST LOGIN (S10): while root still has its built-in password,
+ * the kernel answers a right "root" / "toor" with LOGIN_CHANGE_REQUIRED
+ * instead of logging in. The screen then asks for a new password twice
+ * and hands old and new to the kernel (LOGIN_CHANGE), which sets it and
+ * logs in. The kernel - not this screen - refuses root's session until
+ * that is done, so a broken or replaced login screen can't skip it.
  */
 #include "learnos.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "gfx/system.h"
 #include "wm/wm.h"
+#include "security.h"
 
 #define FIELD_MAX       128
 #define CARD_W          380
@@ -37,6 +47,9 @@
 #define COLOR_FIELD     gfx_rgb(255, 255, 255)
 #define COLOR_BORDER    gfx_rgb(190, 198, 210)
 
+/* In CHANGE mode (root's forced change) the two fields are the new
+ * password and the same again; the name and old password are kept. */
+enum mode { MODE_LOGIN, MODE_CHANGE };
 enum focus { FOCUS_NAME, FOCUS_PASSWORD };
 enum target { T_NONE, T_NAME, T_PASSWORD, T_LOGIN, T_RESTART, T_SHUT_DOWN };
 
@@ -49,12 +62,18 @@ static bool have_icon;
 
 static char name[FIELD_MAX];
 static char password[FIELD_MAX];
+static enum mode mode = MODE_LOGIN;
+static char old_password[FIELD_MAX];    /* MODE_CHANGE: what was typed     */
+static char again[FIELD_MAX];           /* MODE_CHANGE: the second field   */
+static uint64_t wait_until;             /* uptime: this name may be tried  */
 static enum focus focus = FOCUS_NAME;
 static enum target hover = T_NONE;
 static char message[160];
 static bool message_is_error;
 static bool busy;
 static struct login_info info;
+
+static uint64_t waiting_ms(void);
 
 /* ------------------------------------------------------------ layout -- */
 
@@ -206,21 +225,45 @@ static void draw(void)
     if (have_icon)
         gfx_blit_scaled(s, pic, &user_icon, gfx_surface_rect(&user_icon),
                         GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
-    gfx_draw_text_in(s, font_title, gfx_rect_make(c.x, c.y + 88, c.w, 32), "Welcome to LearnOS",
+    char title[64], button[48];
+    uint64_t left = waiting_ms();
+    if (mode == MODE_CHANGE) {
+        snprintf(title, sizeof title, "New password for %s", name);
+        draw_field(s, name_rect(), "New password (at least 4 characters)", password, true,
+                   focus == FOCUS_NAME);
+        draw_field(s, password_rect(), "The same again", again, true, focus == FOCUS_PASSWORD);
+    } else {
+        strlcpy(title, "Welcome to LearnOS", sizeof title);
+        draw_field(s, name_rect(), "User name", name, false, focus == FOCUS_NAME);
+        draw_field(s, password_rect(), "Password", password, true, focus == FOCUS_PASSWORD);
+    }
+    gfx_draw_text_in(s, font_title, gfx_rect_make(c.x, c.y + 88, c.w, 32), title,
                      GFX_ALIGN_CENTER, COLOR_TEXT);
-
-    draw_field(s, name_rect(), "User name", name, false, focus == FOCUS_NAME);
-    draw_field(s, password_rect(), "Password", password, true, focus == FOCUS_PASSWORD);
-    draw_button(s, login_rect(), busy ? "Checking..." : "Log in", true, hover == T_LOGIN);
+    if (busy)
+        strlcpy(button, "Checking...", sizeof button);
+    else if (left > 0)
+        snprintf(button, sizeof button, "Try again in %lu s", (unsigned long)((left + 999) / 1000));
+    else
+        strlcpy(button, mode == MODE_CHANGE ? "Change and log in" : "Log in", sizeof button);
+    draw_button(s, login_rect(), button, true, hover == T_LOGIN && left == 0);
 
     /* The message under the card, or a hint. */
     const char *text = message;
     uint32_t color = message_is_error ? gfx_rgb(255, 170, 160) : gfx_rgb(235, 240, 248);
     char hint[160];
-    if (text[0] == '\0' && (info.flags & LOGIN_FLAG_DEFAULT_ROOT)) {
-        strlcpy(hint, "root still has its built-in password: log in as root and "
-                      "change it with 'passwd'.", sizeof hint);
+    if (text[0] == '\0' && mode == MODE_LOGIN && (info.flags & LOGIN_FLAG_MUST_CHANGE)) {
+        strlcpy(hint, "First time? Log in as root with the password toor; you will "
+                      "choose a new one.", sizeof hint);
         text = hint;
+    } else if (text[0] == '\0' && mode == MODE_LOGIN && (info.flags & LOGIN_FLAG_DEFAULT_ROOT)) {
+        strlcpy(hint, "root still has its built-in password (test boot).", sizeof hint);
+        text = hint;
+    }
+    if (text[0] == '\0' && left > 0) {
+        snprintf(hint, sizeof hint, "Too many wrong passwords. Try again in %lu s.",
+                 (unsigned long)((left + 999) / 1000));
+        text = hint;
+        color = gfx_rgb(255, 170, 160);
     }
     if (text[0] != '\0') {
         struct gfx_rect m = gfx_rect_make(c.x - 60, c.y + c.h + 18, c.w + 120, 60);
@@ -245,15 +288,92 @@ static void say(const char *text, bool error)
     message_is_error = error;
 }
 
+static void wipe(char *field)
+{
+    volatile char *p = field;
+    for (size_t i = 0; i < FIELD_MAX; i++)
+        p[i] = 0;
+}
+
 static void wipe_password(void)
 {
-    volatile char *p = password;
-    for (size_t i = 0; i < sizeof password; i++)
-        p[i] = 0;
+    wipe(password);
+    wipe(again);
+    wipe(old_password);
+}
+
+/* Milliseconds left in the wait after wrong passwords (0: none). */
+static uint64_t waiting_ms(void)
+{
+    uint64_t now = uptime_ms();
+    return wait_until > now ? wait_until - now : 0;
+}
+
+/* Ask the kernel how long `name` must wait now. */
+static void learn_wait(void)
+{
+    int64_t ms = login_wait(name);
+    wait_until = ms > 0 ? uptime_ms() + (uint64_t)ms : 0;
+}
+
+static void back_to_login(void)
+{
+    mode = MODE_LOGIN;
+    wipe_password();
+    focus = FOCUS_PASSWORD;
+}
+
+/* MODE_CHANGE: the new password, twice. */
+static void try_change(void)
+{
+    if (password[0] == '\0' || strcmp(password, again) != 0) {
+        wipe(again);
+        focus = password[0] == '\0' ? FOCUS_NAME : FOCUS_PASSWORD;
+        say(password[0] == '\0' ? "Type a new password." : "The two passwords don't match. "
+            "Type the new one again.", true);
+        return;
+    }
+    if (strlen(password) < LOGIN_NEW_PASSWORD_MIN || strcmp(password, "toor") == 0) {
+        wipe(password);
+        wipe(again);
+        focus = FOCUS_NAME;
+        say("Choose another one: at least 4 characters, and not the built-in password.", true);
+        return;
+    }
+    busy = true;
+    say("", false);
+    draw();
+    int err = login_change(name, old_password, password);
+    busy = false;
+    if (err == 0) {
+        wipe_password();
+        say("Password changed. Welcome!", false);
+        draw();
+        wm_window_close(window);
+        exit(0);
+    }
+    wipe(password);
+    wipe(again);
+    focus = FOCUS_NAME;
+    if (err == -EINVAL) {
+        say("Choose another one: at least 4 characters, no control characters, and not "
+            "the built-in password.", true);
+    } else {
+        /* The old password stopped being right (or a wait): start over. */
+        back_to_login();
+        learn_wait();
+        say(err == -EAGAIN ? "" : error_name(err), true);
+    }
 }
 
 static void try_login(void)
 {
+    if (waiting_ms() > 0)
+        return;                         /* the button says how long */
+    if (mode == MODE_CHANGE) {
+        try_change();
+        return;
+    }
     if (name[0] == '\0') {
         focus = FOCUS_NAME;
         say("Type your user name.", true);
@@ -268,8 +388,17 @@ static void try_login(void)
     say("", false);
     draw();
     int err = login_try(name, password);
-    wipe_password();
     busy = false;
+    if (err == LOGIN_CHANGE_REQUIRED) {
+        /* Right, but root's built-in password: choose a new one first. */
+        strlcpy(old_password, password, sizeof old_password);
+        wipe(password);
+        mode = MODE_CHANGE;
+        focus = FOCUS_NAME;
+        say("This is the built-in password. Choose your own before you go on.", false);
+        return;
+    }
+    wipe_password();
     if (err == 0) {
         say("Welcome!", false);
         draw();
@@ -277,8 +406,11 @@ static void try_login(void)
         exit(0);
     }
     focus = FOCUS_PASSWORD;
+    learn_wait();
     if (err == -EACCES)
-        say("The user name or password is not right. Try again.", true);
+        say("The user name or password is not right.", true);
+    else if (err == -EAGAIN)
+        say("", true);                  /* the wait says it all */
     else
         say(error_name(err), true);
 }
@@ -321,13 +453,16 @@ static void key(const struct input_event *e)
 {
     if (e->action == KEY_ACTION_RELEASE || busy)
         return;
-    char *field = focus == FOCUS_NAME ? name : password;
+    char *field = mode == MODE_CHANGE ? (focus == FOCUS_NAME ? password : again)
+                                      : (focus == FOCUS_NAME ? name : password);
     switch (e->key) {
     case KEY_TAB:
         focus = focus == FOCUS_NAME ? FOCUS_PASSWORD : FOCUS_NAME;
         break;
     case KEY_ENTER:
-        if (focus == FOCUS_NAME && password[0] == '\0')
+        if (mode == MODE_LOGIN && focus == FOCUS_NAME && password[0] == '\0')
+            focus = FOCUS_PASSWORD;
+        else if (mode == MODE_CHANGE && focus == FOCUS_NAME && again[0] == '\0')
             focus = FOCUS_PASSWORD;
         else
             try_login();
@@ -336,8 +471,9 @@ static void key(const struct input_event *e)
         erase_last(field);
         break;
     case KEY_ESCAPE:
-        wipe_password();
-        focus = FOCUS_PASSWORD;
+        if (mode == MODE_CHANGE)
+            say("", false);
+        back_to_login();
         break;
     default:
         if (e->codepoint >= 0x20 && e->codepoint != 0x7F &&
@@ -347,8 +483,10 @@ static void key(const struct input_event *e)
             if (field == name && c >= 'A' && c <= 'Z')
                 c += 32;
             type_into(field, c);
-            if (field == name)
+            if (field == name) {
                 say("", false);
+                wait_until = 0;         /* another name: its own wait */
+            }
         }
         break;
     }
@@ -398,11 +536,16 @@ int main(int argc, char **argv)
     draw();
     for (;;) {
         struct wm_event e;
-        int r = wm_wait_event(&e, TIMEOUT_FOREVER);
+        /* While a wait runs, wake up to count it down. */
+        bool counting = waiting_ms() > 0;
+        int r = wm_wait_event(&e, counting ? 250 : TIMEOUT_FOREVER);
         if (r < 0)
             break;
-        if (r == 0)
+        if (r == 0) {
+            if (counting)
+                draw();
             continue;
+        }
         switch (e.type) {
         case WM_EVENT_KEY:
             key(&e.input);

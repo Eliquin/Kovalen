@@ -141,8 +141,17 @@ enum syscall_number {
      * screen. LOGIN_LOGOUT: end the session of whoever is logged in -
      * only they (or root) may. LOGIN_UNLOCK: is `password` the logged-in
      * user's? Only the session's desktop may ask (its lock screen):
-     * 0 = yes, -EACCES = no (after the same delay as a wrong login),
-     * -EPERM = not the desktop, -ENOENT = nobody logged in. */
+     * 0 = yes, -EACCES = no, -EPERM = not the desktop, -ENOENT = nobody
+     * logged in.
+     * Wrong passwords (S10): after one, that account waits 1, 2, 4, 8,
+     * 16, then 30 seconds before the next try is even looked at; a try
+     * during the wait gets -EAGAIN at once (LOGIN_WAIT says how long).
+     * LOGIN_TRY answers LOGIN_CHANGE_REQUIRED (1) for root with its
+     * built-in password: no login until LOGIN_CHANGE(name, old, new) has
+     * set a new one (at least 4 characters, not the built-in one);
+     * LOGIN_CHANGE logs in like a right LOGIN_TRY. LOGIN_WAIT(name):
+     * milliseconds left to wait for that name (login screen and desktop
+     * only). */
     SYS_LOGIN           = 60, /* (uint32_t op, const char *name, const char *password,
                                *  struct login_info *info)                -> 0 */
     /* Sound (abi/audio.h): info, volume, mute, play. -ENODEV: no sound
@@ -164,6 +173,9 @@ enum syscall_number {
     /* Sockets (abi/socket.h): TCP and UDP over IPv4, as handles. (67-69
      * are taken by other work; the numbers are what programs rely on.) */
     SYS_SOCKET          = 70, /* (uint32_t op = SOCKET_*, a, b, c, d)    -> see abi/socket.h */
+    /* Execution control, the security log and the protected security
+     * service (abi/security.h, src/security/). */
+    SYS_SECURITY        = 73, /* (uint32_t op = SECURITY_*, a, b, c)     -> see abi/security.h */
     SYS_COUNT
 };
 
@@ -172,9 +184,15 @@ enum syscall_number {
 #define LOGIN_TRY     1u
 #define LOGIN_LOGOUT  2u
 #define LOGIN_UNLOCK  3u
+#define LOGIN_CHANGE  4u                /* (name, old password, new password via info) */
+#define LOGIN_WAIT    5u                /* (name) -> ms to wait before trying it */
+#define LOGIN_CHANGE_REQUIRED 1         /* LOGIN_TRY: right, but choose a new one first */
+#define LOGIN_NEW_PASSWORD_MIN 4        /* characters, for LOGIN_CHANGE           */
 #define LOGIN_FLAG_DEFAULT_ROOT 1u      /* root's password is still "toor"     */
 #define LOGIN_FLAG_IN_MEMORY    2u      /* no disk: accounts and homes are
                                          * forgotten at shutdown              */
+#define LOGIN_FLAG_MUST_CHANGE  4u      /* root/toor must choose a new password
+                                         * at its first login (S10)          */
 struct login_info {
     uint32_t flags;
     uint32_t accounts;                  /* how many there are                  */

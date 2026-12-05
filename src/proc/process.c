@@ -31,6 +31,7 @@
 #include "lib/panic.h"
 #include "lib/kprintf.h"
 #include "lib/random.h"
+#include "security/security.h"     /* S3/S4 hooks: exec policy, protection */
 
 #define PROCESS_MAGIC 0x50524f4345535321ull     /* "PROCESS!" */
 
@@ -158,6 +159,7 @@ static struct process *process_allocate(const char *name)
 /* Undo process_allocate + whatever was mapped (spawn failed half-way). */
 static void process_discard(struct process *p)
 {
+    security_unprotect(p);              /* S4: if SPAWN_PROTECTED marked it */
     process_free_all_memory(p);
     vmm_space_destroy(p->space);
     p->space = NULL;
@@ -272,7 +274,7 @@ int process_spawn_as(const char *program, const char *const *argv, size_t argc,
                      const struct cred *cred_in, struct process **out)
 {
     struct cred cred = cred_in != NULL ? *cred_in : cred_current();
-    if ((flags_in & ~SPAWN_FOREGROUND) != 0)
+    if ((flags_in & ~(SPAWN_FOREGROUND | SPAWN_PROTECTED)) != 0)
         return -EINVAL;
     /* "hello" means /bin/hello (the boot modules); anything with a '/'
      * must be a full path, e.g. /disk/tools/hello. */
@@ -294,7 +296,9 @@ int process_spawn_as(const char *program, const char *const *argv, size_t argc,
         return err;
     void *image;
     size_t image_size;
-    err = vfs_read_whole(path, PROGRAM_FILE_MAX, &image, &image_size);
+    /* S3: only from a trusted place (security/policy.c), read from the
+     * same open file the check looked at. */
+    err = exec_policy_load(path, PROGRAM_FILE_MAX, &image, &image_size);
     if (err < 0)
         return err == -EISDIR || err == -EFBIG ? -ENOEXEC : err;
 
@@ -331,6 +335,8 @@ int process_spawn_as(const char *program, const char *const *argv, size_t argc,
                                 USER_STACK_PAGES, VMM_WRITE, REGION_STACK);
     if (err == 0)
         err = push_arguments(p, argv, argc);
+    if (err == 0 && (flags_in & SPAWN_PROTECTED))
+        err = security_protect(p);      /* S4: before its first instruction */
     if (err < 0) {
         process_discard(p);
         return err;
@@ -494,6 +500,8 @@ int process_end(struct process *caller, int64_t pid)
         result = -EPERM;                /* another user's program */
     else if (caller != NULL && target->parent != caller && !in_foreground_locked(caller))
         result = -EPERM;
+    else if (caller != NULL && security_process_protected(target))
+        result = -EPERM;                /* S4: the security service, even for root */
     else if (target->ended_by == 0)
         target->ended_by = caller != NULL ? caller->pid : -1;   /* the first one counts */
     spin_unlock_irqrestore(&process_lock, flags);

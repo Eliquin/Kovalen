@@ -12,6 +12,7 @@
  * user. Lock order: homes_lock, then the accounts' store lock (through
  * accounts_set_store), then the filesystems' locks.
  */
+#include "security/security.h"
 #include "session/homes.h"
 #include "proc/accounts.h"
 #include "fs/vfs.h"
@@ -280,6 +281,9 @@ static int use_disk(struct filesystem *fs, const char *mount)
     disk = fs;
     strlcpy(disk_mount, mount, sizeof disk_mount);
     klog_ok("Homes: /home is %s", folder);
+    /* The security store first (security/store.c): the accounts are
+     * saved through it. */
+    security_store_attach(fs, mount, SYSTEM_DISK_FOLDER);
     err = accounts_set_store(system);
     if (err < 0)
         klog_warn("Homes: the accounts can't be kept on the disk (%s); "
@@ -310,6 +314,7 @@ static int use_ram(void)
     ram = fs;
     ensure_dir(HOME_PATH "/root");
     give(HOME_PATH "/root", UID_ROOT);
+    security_store_detach();
     accounts_set_store(NULL);
     klog_info("Homes: no FAT32 disk to keep them on: /home and the accounts are in "
               "memory until shutdown (see `format`, `mount`)");
@@ -370,12 +375,15 @@ int homes_detach(struct filesystem *fs)
         if (in_session) {
             err = -EBUSY;
         } else {
+            security_store_detach();
             err = vfs_unmount(HOME_PATH);       /* the bind only */
             if (err == 0) {
                 disk = NULL;
                 disk_mount[0] = '\0';
                 klog_info("Homes: the disk is leaving; /home is in memory now");
                 use_ram();
+            } else {
+                security_store_attach(disk, disk_mount, SYSTEM_DISK_FOLDER);  /* it stays */
             }
         }
     }
