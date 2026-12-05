@@ -21,9 +21,21 @@
  * (login_unlock, SYS_LOGIN's LOGIN_UNLOCK), which only answers the
  * session's own desktop, only about the user logged in, and makes a
  * wrong guess wait as long as one at the login screen.
+ *
+ * THE WAIT AFTER WRONG PASSWORDS (S10, debt K57)
+ * Each wrong password makes the name wait longer before the next try is
+ * even looked at: 1, 2, 4, 8, 16, then 30 s, kept by the kernel
+ * (src/security/throttle.c) for every way in. A try during the wait is
+ * refused at once (-EAGAIN), so the screen asks the kernel how long is
+ * left (login_wait, SYS_LOGIN's LOGIN_WAIT - only the login screen and
+ * this desktop may ask) and counts down under the field: "Wrong password
+ * - try again in 8 s". The arrow is greyed and Enter does nothing until
+ * then; typing is allowed, so the next try can be ready. The kernel stays
+ * the judge: the countdown only saves a pointless try.
  */
 #include "desktop.h"
 #include "lib/time.h"
+#include "security.h"
 
 #define FIELD_W     300
 #define FIELD_H     36
@@ -36,6 +48,8 @@ static struct {
     char            message[64];        /* "Wrong password" and the like   */
     bool            checking;
     uint32_t        minute;             /* what the clock shows             */
+    uint64_t        wait_until;         /* uptime: the next try is looked at */
+    uint64_t        shown_seconds;      /* the countdown on the screen      */
 } lk;
 
 bool lock_active(void)
@@ -61,6 +75,28 @@ static void now(struct date_time *dt)
 static int32_t centre_y(void)
 {
     return desktop.height / 2;
+}
+
+/* Milliseconds left in the wait after wrong passwords (0: none). */
+static uint64_t waiting_ms(void)
+{
+    uint64_t now = uptime_ms();
+    return lk.wait_until > now ? lk.wait_until - now : 0;
+}
+
+static uint64_t seconds_left(void)
+{
+    return (waiting_ms() + 999) / 1000;
+}
+
+/* Ask the kernel how long the user must wait now. An error (a desktop
+ * the session didn't start may not ask) counts as no wait: the kernel
+ * still refuses a try that comes too early. */
+static void learn_wait(void)
+{
+    int64_t ms = login_wait(user_name());
+    lk.wait_until = ms > 0 ? uptime_ms() + (uint64_t)ms : 0;
+    lk.shown_seconds = seconds_left();
 }
 
 static struct gfx_rect field_rect(void)
@@ -145,18 +181,32 @@ void lock_draw(struct gfx_surface *s)
                             (float)f.y + (float)f.h / 2.0f, 4.0f, FLAT_TEXT);
         gfx_draw_vline(s, text.x + (int32_t)n * 12 + 2, f.y + 10, f.h - 20, FLAT_TEXT);
     }
-    /* The arrow: unlock. */
+    /* The arrow: unlock (grey while the wait runs). */
+    uint64_t wait = seconds_left();
     struct gfx_rect g = go_rect();
     float gx = (float)g.x + (float)g.w / 2.0f, gy = (float)g.y + (float)g.h / 2.0f;
-    gfx_fill_circle(s, gx, gy, 13.0f, lk.password.length > 0 ? ACCENT : gfx_rgba(255, 255, 255, 0x20));
+    gfx_fill_circle(s, gx, gy, 13.0f, lk.password.length > 0 && wait == 0
+                                      ? ACCENT : gfx_rgba(255, 255, 255, 0x20));
     gfx_draw_line_smooth(s, gx - 6.0f, gy, gx + 5.0f, gy, 1.9f, FLAT_TEXT);
     gfx_draw_line_smooth(s, gx + 5.0f, gy, gx + 1.0f, gy - 4.0f, 1.9f, FLAT_TEXT);
     gfx_draw_line_smooth(s, gx + 5.0f, gy, gx + 1.0f, gy + 4.0f, 1.9f, FLAT_TEXT);
 
+    /* Under the field: what happened, and how long the wait still is. */
+    char line[96];
     const char *hint = lk.message[0] != '\0' ? lk.message : "Locked - type your password";
+    bool alarm = lk.message[0] != '\0';
+    if (wait > 0) {
+        if (lk.message[0] != '\0')
+            snprintf(line, sizeof line, "%s - try again in %lu s", lk.message,
+                     (unsigned long)wait);
+        else
+            snprintf(line, sizeof line, "Too many wrong passwords. Try again in %lu s.",
+                     (unsigned long)wait);
+        hint = line;
+        alarm = true;
+    }
     gfx_draw_text_in(s, desktop.font, gfx_rect_make(0, f.y + f.h + 14, desktop.width, 20), hint,
-                     GFX_ALIGN_CENTER,
-                     lk.message[0] != '\0' ? gfx_rgb(0xFF, 0x8A, 0x80) : FLAT_TEXT_DIM);
+                     GFX_ALIGN_CENTER, alarm ? gfx_rgb(0xFF, 0x8A, 0x80) : FLAT_TEXT_DIM);
 }
 
 void lock_screen(void)
@@ -171,6 +221,7 @@ void lock_screen(void)
     struct date_time dt;
     now(&dt);
     lk.minute = dt.hour * 60u + dt.minute;
+    learn_wait();                       /* a wait may still run from before */
     damage_all();
 }
 
@@ -182,14 +233,20 @@ static void forget_password(void)
     text_box_clear(&lk.password);
 }
 
+/* The field and the line under it. */
+static void damage_field(void)
+{
+    damage(gfx_rect_make(0, field_rect().y, desktop.width, FIELD_H + 40));
+}
+
 static void try_unlock(void)
 {
-    if (lk.password.length == 0)
-        return;
+    if (lk.password.length == 0 || waiting_ms() > 0)
+        return;                         /* the countdown says why */
     /* A wrong password keeps the kernel busy for a while: show that. */
     lk.checking = true;
     lk.message[0] = '\0';
-    damage(gfx_rect_make(0, field_rect().y, desktop.width, FIELD_H + 40));
+    damage_field();
     compose();
     int r = login_unlock(lk.password.text);
     forget_password();
@@ -199,9 +256,16 @@ static void try_unlock(void)
         damage_all();
         return;
     }
-    strlcpy(lk.message, r == -EACCES ? "Wrong password - try again" : "Can't check the password",
-            sizeof lk.message);
-    damage(gfx_rect_make(0, field_rect().y, desktop.width, FIELD_H + 40));
+    /* Wrong (or tried during a wait the screen didn't know of): the
+     * kernel says how long the next try must wait. */
+    learn_wait();
+    if (r == -EACCES)
+        strlcpy(lk.message, "Wrong password", sizeof lk.message);
+    else if (r == -EAGAIN)
+        lk.message[0] = '\0';           /* the countdown says it all */
+    else
+        strlcpy(lk.message, "Can't check the password", sizeof lk.message);
+    damage_field();
 }
 
 bool lock_key(const struct input_event *e)
@@ -225,9 +289,9 @@ bool lock_key(const struct input_event *e)
             return true;
         break;
     }
-    if (lk.password.length > 0)
+    if (lk.password.length > 0 && waiting_ms() == 0)
         lk.message[0] = '\0';
-    damage(gfx_rect_make(0, field_rect().y, desktop.width, FIELD_H + 40));
+    damage_field();
     return true;
 }
 
@@ -241,11 +305,13 @@ bool lock_pointer(const struct input_event *e)
     return true;
 }
 
-/* The clock moves on while locked. */
-void lock_tick(void)
+/* The clock moves on while locked, and the countdown with it. Returns
+ * when it next needs to be called (ms; UINT64_MAX: only for the clock,
+ * which the panel's own tick already wakes us for each minute). */
+uint64_t lock_tick(void)
 {
     if (!lk.on)
-        return;
+        return UINT64_MAX;
     struct date_time dt;
     now(&dt);
     uint32_t minute = dt.hour * 60u + dt.minute;
@@ -253,4 +319,12 @@ void lock_tick(void)
         lk.minute = minute;
         damage(gfx_rect_make(0, centre_y() - 240, desktop.width, 160));
     }
+    uint64_t left = waiting_ms();
+    uint64_t shown = (left + 999) / 1000;
+    if (shown != lk.shown_seconds) {
+        lk.shown_seconds = shown;
+        damage_field();
+    }
+    /* Wake when the number of seconds shown changes. */
+    return left > 0 ? (left - 1) % 1000 + 1 : UINT64_MAX;
 }

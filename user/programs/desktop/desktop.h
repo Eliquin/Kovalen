@@ -479,7 +479,7 @@ bool lock_active(void);
 void lock_draw(struct gfx_surface *s);
 bool lock_key(const struct input_event *e);
 bool lock_pointer(const struct input_event *e);
-void lock_tick(void);
+uint64_t lock_tick(void);      /* ms until it must run again */
 
 /* ------------------------------------------------------------- ui.c -- */
 

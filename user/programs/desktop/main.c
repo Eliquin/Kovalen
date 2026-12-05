@@ -799,9 +799,11 @@ int main(int argc, char **argv)
 
         /* Timed things: the clock, delayed pop-ups, "(Not Responding)",
          * finished programs. Each says when it next needs us. */
-        lock_tick();
         uint64_t timeout = bar_tick();
-        uint64_t t = windows_tick();
+        uint64_t t = lock_tick();
+        if (t < timeout)
+            timeout = t;
+        t = windows_tick();
         if (t < timeout)
             timeout = t;
         t = volume_tick();
