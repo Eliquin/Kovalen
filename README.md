@@ -203,7 +203,13 @@ understand all of it.
   every device with a driver can copy only to and from the memory its
   driver gave it, and devices without a driver are blocked once the boot
   is over. The boot menu's *DMA isolation off* entry (`iommu=off`) leaves
-  the IOMMU untouched
+  the IOMMU untouched. The IOMMU also **remaps interrupts**: a device's
+  interrupt message must name an entry made for that device
+- **Interrupts by message** (MSI/MSI-X) for the NVMe disk (one vector per
+  queue), USB, sound and the wired network: each device proves its first
+  interrupt or keeps polling as before. Boot options `intremap=off`
+  (remapping off) and `msi=off` (no message interrupts at all) are the
+  way back if a machine misbehaves
 - **Disks**, a disk manager (Applications > Disks, or `disks` in the
   launcher): every disk with a map of its partitions and free space, and a
   table of volumes (label, type, file system, size, use, mount point).
@@ -626,6 +632,9 @@ Read the files in the order the computer runs them:
 | 166 | `src/abi/signal.h`, `src/proc/signal.h`, `signal.c`, `user/lib/signal.c`, `user/programs/signaltest.c` | **Signals:** running a program's function in the middle of its own code - the saved registers and FPU state on its stack, the return through the kernel that puts them back, making an interrupted system call again; a polite stop that becomes a kill |
 | 167 | `user/lib/stdio.c` (THREADS) | **A lock a signal handler can't deadlock on:** a futex lock owned by a thread, recursive through a counter raised before taking it; what "async-signal-safe" means |
 | 168 | `src/abi/memory.h`, `src/mm/fault.c`, `src/mm/user_memory.c`, `src/mm/page_cache.c`, `src/proc/process_memory.c`, `src/sync/futex.c` (keys), `src/proc/memory_test.c` | **Memory on demand:** a mapping that only reserves, a page given at the first touch; promising RAM when mapping so a program is told "no" while it still can be; a fault the kernel takes under a spinlock refused, not slept in; one page cache per file shared by every mapping and by `read`; copy-on-write; writing back through the file system's own write path; futexes keyed by the shared object, not the address |
+| 169 | `src/arch/x86_64/vectors.h`, `irq_vector.h`, `irq_vector.c`, `irq_vector_test.c` | **Vectors handed out at run time:** a pool of interrupt numbers with a handler and context each, freeing one while it may still fire, counting every interrupt, choosing a processor |
+| 170 | `src/drivers/pci_msi.h`, `pci_msi.c`, `pci_msi_test.c` | **Interrupts by message (MSI, MSI-X):** an interrupt as a memory write, the MSI-X table and its masks, and never trusting a new mechanism before it proved itself once - with the way back when it does not |
+| 171 | `src/drivers/iommu/iommu_ir.h`, `iommu_ir.c`, `iommu.c` (interrupt remapping, the fault interrupt) | **Interrupt remapping:** why a device could otherwise interrupt any processor, the remapping table and its entries, the invalidation queue, switching it on only after a test interrupt came through |
 
 ## Run it in VMware Workstation (Windows)
 
