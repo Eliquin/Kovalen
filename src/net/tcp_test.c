@@ -18,6 +18,7 @@
 #include "test/ktest.h"
 #include "net/inet.h"
 #include "net/net.h"
+#include "net/firewall.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
 #include "mm/kheap.h"
@@ -88,10 +89,18 @@ static void abort_leftovers(void)
     spin_unlock_irqrestore(&inet_lock, flags);
 }
 
+/* The ports the tests' listeners use, and the closed port 9: the pretend
+ * peer is "the network" for the firewall (firewall.h), so they must be
+ * allowed - temporarily, never saved. */
+static const uint16_t open_ports[] = { 9, 7070, 18080 };
+
 static void harness_start(uint32_t mtu)
 {
     abort_leftovers();
     tap_clear();
+    tcp_reset_rate_limits();
+    for (size_t i = 0; i < sizeof open_ports / sizeof open_ports[0]; i++)
+        firewall_allow_temporary(FIREWALL_TCP, open_ports[i], open_ports[i]);
     ip_set_test_tap(tap, mtu);
 }
 
@@ -100,6 +109,8 @@ static void harness_stop(void)
     ip_set_test_tap(NULL, 0);
     thread_sleep_ms(5);
     tap_clear();
+    for (size_t i = 0; i < sizeof open_ports / sizeof open_ports[0]; i++)
+        firewall_remove_temporary(FIREWALL_TCP, open_ports[i], open_ports[i]);
 }
 
 /* A segment as the peer sees it. */

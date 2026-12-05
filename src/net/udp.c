@@ -6,9 +6,21 @@
  * Receiving: find the socket for the destination port (a connected one
  * for exactly this sender first) and queue a copy of the data with who
  * sent it; nobody there -> an ICMP "port unreachable" goes back, which is
- * how the other side learns there is no such service. The queue is
- * bounded per socket (its receive buffer): when it is full, datagrams
- * are dropped - as the network itself may.
+ * how the other side learns there is no such service.
+ *
+ * THE FIREWALL (firewall.h) looks at every datagram from the network
+ * before a socket sees it. It passes replies - datagrams to a connected
+ * socket from its peer, or to a socket from someone it sent to in the
+ * last UDP_PEER_MS (a DNS answer) - and datagrams to ports root allowed.
+ * Everything else is dropped without an answer: no "port unreachable"
+ * either, so a port scan learns nothing.
+ *
+ * LIMITS. A socket's queue holds at most its receive buffer in bytes AND
+ * UDP_QUEUE_DATAGRAMS datagrams, and every queued datagram is charged -
+ * header included - to the system's socket memory (socket.c). Without the
+ * count and the header cost, a flood of EMPTY datagrams would cost the
+ * queue nothing and the kernel heap everything. When full, datagrams are
+ * dropped - as the network itself may.
  *
  * Sending builds the header and leaves the rest to ip.c. A datagram
  * that doesn't fit the route's MTU is refused (-EMSGSIZE) rather than
@@ -20,9 +32,42 @@
  */
 #include "net/inet.h"
 #include "net/net.h"
+#include "net/firewall.h"
+#include "drivers/timer.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+
+/* Did `s` send to address:port lately (so this datagram is an answer)? */
+static bool sent_to_lately(const struct sock *s, uint32_t address, uint16_t port, uint64_t now)
+{
+    for (int i = 0; i < UDP_PEERS; i++) {
+        const struct udp_peer *p = &s->udp_peers[i];
+        if (p->sent_ms != 0 && p->address == address && p->port == port &&
+            now - p->sent_ms <= UDP_PEER_MS)
+            return true;
+    }
+    return false;
+}
+
+/* Remember that `s` sent to address:port (inet_lock held). */
+static void remember_peer(struct sock *s, uint32_t address, uint16_t port)
+{
+    uint64_t now = timer_uptime_ms();
+    struct udp_peer *slot = &s->udp_peers[0];
+    for (int i = 0; i < UDP_PEERS; i++) {
+        struct udp_peer *p = &s->udp_peers[i];
+        if (p->sent_ms != 0 && p->address == address && p->port == port) {
+            slot = p;
+            break;
+        }
+        if (p->sent_ms < slot->sent_ms)
+            slot = p;                           /* the oldest (or an unused one) */
+    }
+    slot->address = address;
+    slot->port = port;
+    slot->sent_ms = now != 0 ? now : 1;
+}
 
 void udp_input(uint32_t source, uint32_t destination, const uint8_t *ip, size_t ip_length,
                const uint8_t *udp, size_t length)
@@ -40,27 +85,48 @@ void udp_input(uint32_t source, uint32_t destination, const uint8_t *ip, size_t 
     if (source_port == 0 || destination_port == 0)
         return;
     size_t data_length = udp_length - UDP_HEADER;
+    /* From this machine (loopback) the firewall has nothing to say. */
+    bool from_network = !ip_is_local(source);
 
     uint64_t flags = spin_lock_irqsave(&inet_lock);
     struct sock *s = sock_lookup_udp(destination, destination_port, source, source_port);
+    if (from_network) {
+        bool reply = s != NULL &&
+                     ((s->connected && s->remote_address == source &&
+                       s->remote_port == source_port) ||
+                      sent_to_lately(s, source, source_port, timer_uptime_ms()));
+        if (!reply && !firewall_allows(FIREWALL_UDP, source, destination_port)) {
+            if (s != NULL)
+                s->firewall_drops++;
+            spin_unlock_irqrestore(&inet_lock, flags);
+            firewall_dropped(FIREWALL_UDP, source, source_port, destination, destination_port);
+            return;                             /* silently: no ICMP answer */
+        }
+    }
     if (s == NULL || s->shut_read) {
         spin_unlock_irqrestore(&inet_lock, flags);
-        if (s == NULL && destination != IPV4_BROADCAST)
+        if (s == NULL && !ip_is_broadcast(destination))
             icmp_send_unreachable(ip, ip_length, 3);
         return;
     }
-    if (s->udp_queued + data_length > s->rcvbuf_size) {
+    uint32_t cost = UDP_DATAGRAM_COST(data_length);
+    if (s->udp_queued + data_length > s->rcvbuf_size || s->udp_count >= UDP_QUEUE_DATAGRAMS ||
+        !sock_charge(cost)) {
         spin_unlock_irqrestore(&inet_lock, flags);
         return;                                 /* full: dropped */
     }
     struct udp_datagram *d = kmalloc(sizeof *d + data_length);
-    if (d != NULL) {
+    if (d == NULL) {
+        sock_uncharge(cost);
+    } else {
         d->source = source;
         d->port = source_port;
         d->length = (uint32_t)data_length;
         memcpy(d->data, udp + UDP_HEADER, data_length);
         list_push_back(&s->udp_queue, &d->node);
         s->udp_queued += (uint32_t)data_length;
+        s->udp_count++;
+        s->udp_charged += cost;
         s->bytes_received += data_length;
         sock_wake(s);
     }
@@ -103,6 +169,9 @@ long udp_send(struct sock *s, const void *data, size_t size, uint32_t address, u
     memcpy(packet + UDP_HEADER, data, size);
     uint16_t sum = inet_checksum(source, address, IP_PROTO_UDP, packet, UDP_HEADER + size);
     put_be16(packet + 6, sum == 0 ? 0xFFFF : sum);  /* 0 would mean "no checksum" */
+    /* Before sending: the answer may come back before ip_send returns. */
+    if (!s->connected)
+        remember_peer(s, address, port);
     err = ip_send(source, address, IP_PROTO_UDP, packet, UDP_HEADER + size);
     kfree(packet);
     if (err < 0)
@@ -111,10 +180,20 @@ long udp_send(struct sock *s, const void *data, size_t size, uint32_t address, u
     return (long)size;
 }
 
+/* A datagram leaves the queue (read, or dropped with the socket). */
+void udp_datagram_free(struct sock *s, struct udp_datagram *d)
+{
+    uint32_t cost = UDP_DATAGRAM_COST(d->length);
+    s->udp_queued -= d->length;
+    s->udp_count--;
+    s->udp_charged -= cost;
+    sock_uncharge(cost);
+    kfree(d);
+}
+
 void udp_release(struct sock *s)
 {
     struct list_node *node;
     while ((node = list_pop_front(&s->udp_queue)) != NULL)
-        kfree(list_entry(node, struct udp_datagram, node));
-    s->udp_queued = 0;
+        udp_datagram_free(s, list_entry(node, struct udp_datagram, node));
 }

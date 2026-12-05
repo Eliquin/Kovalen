@@ -148,14 +148,20 @@ static struct {
     uint16_t aid, sequence;
     uint64_t last_beacon_ms, last_traffic_ms;
     /* WPA2 */
-    bool secure, msg2_sent, ptk_ready, ptk_installed, gtk_installed;
+    bool secure, msg2_sent, tptk_ready, ptk_installed, gtk_installed;
     uint8_t anonce[WPA_NONCE_LEN], snonce[WPA_NONCE_LEN];
     uint8_t own_rsn_ie[24];
     size_t own_rsn_ie_len;
-    struct wpa_ptk ptk;
+    /* The keys in use (ptk), and the ones a message 1 made (tptk): those
+     * replace the others only once a message 3 proves them - so a forged
+     * message 1 can't change the keys of a working connection. */
+    struct wpa_ptk ptk, tptk;
     uint8_t gtk[WPA_GTK_MAX];
     size_t gtk_len;
     unsigned gtk_id;
+    /* The replay counter of the last EAPOL-Key frame whose MIC checked
+     * out. Message 1 has no MIC, so it never moves it: else one forged
+     * message 1 with a huge counter would make us ignore the real AP. */
     uint64_t replay, tx_pn;
     bool replay_valid;
     uint64_t rx_pn[17];                 /* per TID; [16] = non-QoS       */
@@ -630,8 +636,10 @@ static void bss_expire(void)
 }
 
 /* The strongest recently heard AP of this network, preferring ones we
- * can connect to. False if none. */
-static bool bss_best(const uint8_t *ssid, size_t length, struct wifi_bss *out)
+ * can connect to. False if none. `secure_only`: we know the network has
+ * a password, so an OPEN access point with its name is not it - it is
+ * someone else's, perhaps an "evil twin" set up to catch our traffic. */
+static bool bss_best(const uint8_t *ssid, size_t length, bool secure_only, struct wifi_bss *out)
 {
     uint64_t now = timer_uptime_ms();
     bool found = false;
@@ -640,6 +648,8 @@ static bool bss_best(const uint8_t *ssid, size_t length, struct wifi_bss *out)
         const struct wifi_bss *b = &sta.bss[i];
         if (b->ssid_len != length || memcmp(b->ssid, ssid, length) != 0 ||
             now - b->seen_ms > BSS_FRESH_MS)
+            continue;
+        if (secure_only && b->security == NET_WIFI_SEC_OPEN)
             continue;
         if (!found || (b->supported && !out->supported) ||
             (b->supported == out->supported && b->signal_dbm > out->signal_dbm)) {
@@ -798,10 +808,11 @@ static void send_eapol(const uint8_t *eapol, size_t length, const char *what)
 static void forget_keys(void)
 {
     secure_zero(&sta.ptk, sizeof sta.ptk);
+    secure_zero(&sta.tptk, sizeof sta.tptk);
     secure_zero(sta.gtk, sizeof sta.gtk);
     secure_zero(sta.anonce, sizeof sta.anonce);
     secure_zero(sta.snonce, sizeof sta.snonce);
-    sta.ptk_ready = sta.ptk_installed = sta.gtk_installed = sta.msg2_sent = false;
+    sta.tptk_ready = sta.ptk_installed = sta.gtk_installed = sta.msg2_sent = false;
     sta.replay_valid = false;
     sta.tx_pn = 0;
     memset(sta.rx_pn, 0, sizeof sta.rx_pn);
@@ -920,8 +931,17 @@ static void join(const struct wifi_bss *bss)
         fail(NET_WIFI_FAIL_PASSWORD, 0, "%s needs a password", target_name());
         return;
     }
-    if (!sta.secure && sta.has_pmk)
-        wifi_log(KLOG_INFO, "%s is an open network: the password is not needed", target_name());
+    if (!sta.secure && sta.has_pmk) {
+        /* We have a password for this name, so the real network is
+         * protected. An open one with the same name is an impostor (or the
+         * owner removed the password - then forgetting the network and
+         * joining it again fixes it). Never fall back to no encryption. */
+        sta.want_connected = false;
+        fail(NET_WIFI_FAIL_AUTH, 0,
+             "%s is open here, but it has a password: not joining (an impostor?). "
+             "If its password was removed, forget the network and join again", target_name());
+        return;
+    }
     sta.ap = *bss;
     forget_keys();
     if (sta.secure)
@@ -947,7 +967,7 @@ static void begin_connect(void)
 {
     struct wifi_bss bss;
     sta.failed = false;
-    if (bss_best(sta.target_ssid, sta.target_ssid_len, &bss)) {
+    if (bss_best(sta.target_ssid, sta.target_ssid_len, sta.has_pmk, &bss)) {
         join(&bss);
         return;
     }
@@ -971,7 +991,7 @@ static void scan_finished(bool aborted)
     if (sta.state == ST_SEARCH && sta.scan_for_search) {
         sta.scan_for_search = false;
         struct wifi_bss bss;
-        if (bss_best(sta.target_ssid, sta.target_ssid_len, &bss))
+        if (bss_best(sta.target_ssid, sta.target_ssid_len, sta.has_pmk, &bss))
             join(&bss);
         else
             fail(NET_WIFI_FAIL_NOT_FOUND, 0, "%s was not found", target_name());
@@ -987,7 +1007,7 @@ static void scan_finished(bool aborted)
         memcpy(list, sta.saved, saved * sizeof list[0]);
         spin_unlock_irqrestore(&sta.lock, flags);
         for (size_t i = 0; i < saved; i++) {
-            bool have = bss_best(list[i].ssid, list[i].ssid_len, &b);
+            bool have = bss_best(list[i].ssid, list[i].ssid_len, !list[i].open, &b);
             if (have && b.supported && (!found || b.signal_dbm > best.signal_dbm)) {
                 best = b;
                 chosen = list[i];
@@ -1013,6 +1033,26 @@ static void scan_finished(bool aborted)
 }
 
 /* ----------------------------------------------------- the 4-way handshake -- */
+
+/* A group key from message 3 or a group key message, with the RSC (the
+ * AP's packet number for it, 6 bytes, little-endian). The SAME key again
+ * - a repeated message - keeps the packet number we had: setting it back
+ * would let old broadcasts be replayed (KRACK on the group key,
+ * CVE-2017-13080). A new key starts at the RSC. */
+static void install_gtk(const uint8_t *gtk, size_t gtk_len, unsigned gtk_id, const uint8_t *rsc6)
+{
+    if (sta.gtk_installed && sta.gtk_id == gtk_id && sta.gtk_len == gtk_len &&
+        constant_time_equal(sta.gtk, gtk, gtk_len))
+        return;
+    uint64_t rsc = 0;
+    for (int i = 5; i >= 0; i--)
+        rsc = rsc << 8 | rsc6[i];
+    memcpy(sta.gtk, gtk, gtk_len);
+    sta.gtk_len = gtk_len;
+    sta.gtk_id = gtk_id;
+    sta.gtk_installed = true;
+    sta.rx_pn_group[gtk_id & 3] = rsc ? rsc - 1 : 0;
+}
 
 static void handle_eapol(const uint8_t *payload, size_t length)
 {
@@ -1043,18 +1083,17 @@ static void handle_eapol(const uint8_t *payload, size_t length)
     }
 
     if (pairwise && !mic) {
-        /* Message 1: the AP's nonce. */
+        /* Message 1: the AP's nonce. The keys it leads to wait in tptk
+         * until message 3 proves them (the TPTK of IEEE 802.11 12.7.6). */
         wifi_log(KLOG_INFO, "handshake: message 1 of 4 received (replay counter %lu)", k.replay);
         memcpy(sta.anonce, k.nonce, WPA_NONCE_LEN);
         random_bytes(sta.snonce, WPA_NONCE_LEN);
-        wpa_derive_ptk(sta.pmk, sta.ap.bssid, sta.hw->mac, sta.anonce, sta.snonce, &sta.ptk);
-        sta.ptk_ready = true;
+        wpa_derive_ptk(sta.pmk, sta.ap.bssid, sta.hw->mac, sta.anonce, sta.snonce, &sta.tptk);
+        sta.tptk_ready = true;
         uint8_t out[EAPOL_FRAME_MAX];
         size_t n = eapol_build_key(out, EAPOL_KEY_INFO_VERSION_AES | EAPOL_KEY_INFO_PAIRWISE |
                                        EAPOL_KEY_INFO_MIC, 0, k.replay, sta.snonce,
-                                   sta.own_rsn_ie, sta.own_rsn_ie_len, sta.ptk.kck);
-        sta.replay = k.replay;
-        sta.replay_valid = true;
+                                   sta.own_rsn_ie, sta.own_rsn_ie_len, sta.tptk.kck);
         send_eapol(out, n, "message 2 of 4");
         sta.msg2_sent = true;
         if (sta.state == ST_HANDSHAKE)
@@ -1063,12 +1102,24 @@ static void handle_eapol(const uint8_t *payload, size_t length)
     }
 
     if (pairwise && mic && (k.info & EAPOL_KEY_INFO_INSTALL)) {
-        /* Message 3: the AP proves it knows the PMK and sends the GTK. */
-        if (!sta.ptk_ready) {
+        /* Message 3: the AP proves it knows the PMK and sends the GTK.
+         * Either for the keys message 1 just made (tptk), or - when our
+         * message 4 got lost and the AP sends message 3 again - for the
+         * keys already in use. That repeat is answered, but the keys are
+         * NOT installed again: installing resets the packet numbers, and
+         * reusing a packet number with the same key is the KRACK attack
+         * (CVE-2017-13077) that lets a man in the middle decrypt. */
+        const struct wpa_ptk *keys = NULL;
+        bool repeat = false;
+        if (sta.tptk_ready && eapol_check_mic(frame, length, sta.tptk.kck)) {
+            keys = &sta.tptk;
+        } else if (sta.ptk_installed && eapol_check_mic(frame, length, sta.ptk.kck)) {
+            keys = &sta.ptk;
+            repeat = true;
+        } else if (!sta.tptk_ready && !sta.ptk_installed) {
             wifi_trace("rx message 3 before message 1: ignored");
             return;
-        }
-        if (!eapol_check_mic(frame, length, sta.ptk.kck)) {
+        } else {
             wifi_log(KLOG_WARN, "handshake: message 3 has a wrong MIC: ignored");
             return;
         }
@@ -1083,7 +1134,7 @@ static void handle_eapol(const uint8_t *payload, size_t length)
             return;
         }
         uint8_t data[EAPOL_FRAME_MAX];
-        if (!aes_key_unwrap(sta.ptk.kek, k.data, k.data_length, data)) {
+        if (!aes_key_unwrap(keys->kek, k.data, k.data_length, data)) {
             fail(NET_WIFI_FAIL_AUTH, WLAN_REASON_UNSPECIFIED,
                  "The handshake with %s failed (the group key did not unwrap)", target_name());
             return;
@@ -1108,30 +1159,30 @@ static void handle_eapol(const uint8_t *payload, size_t length)
                  "The handshake with %s failed (no usable group key)", target_name());
             return;
         }
-        wifi_log(KLOG_INFO, "handshake: message 3 of 4 checks out (group key %u)", gtk_id);
+        wifi_log(KLOG_INFO, "handshake: message 3 of 4 checks out (group key %u)%s", gtk_id,
+                 repeat ? " - a repeat: keys kept" : "");
         sta.replay = k.replay;
+        sta.replay_valid = true;
         uint8_t out[EAPOL_FRAME_MAX];
         size_t n = eapol_build_key(out, EAPOL_KEY_INFO_VERSION_AES | EAPOL_KEY_INFO_PAIRWISE |
                                        EAPOL_KEY_INFO_MIC | EAPOL_KEY_INFO_SECURE, 0, k.replay,
-                                   NULL, NULL, 0, sta.ptk.kck);
+                                   NULL, NULL, 0, keys->kck);
         send_eapol(out, n, "message 4 of 4");
-        /* The keys are in use from now on (message 4 itself went out plain). */
-        sta.ptk_installed = true;
-        sta.tx_pn = 0;
-        memset(sta.rx_pn, 0, sizeof sta.rx_pn);
-        memcpy(sta.gtk, gtk, gtk_len);
-        sta.gtk_len = gtk_len;
-        sta.gtk_id = gtk_id;
-        sta.gtk_installed = true;
-        /* The RSC tells the group key's current packet number. */
-        uint64_t rsc = 0;
-        for (int i = 5; i >= 0; i--)
-            rsc = rsc << 8 | k.rsc[i];
-        memset(sta.rx_pn_group, 0, sizeof sta.rx_pn_group);
-        sta.rx_pn_group[gtk_id] = rsc ? rsc - 1 : 0;
+        if (!repeat) {
+            /* New keys in use from now on (message 4 itself went out as
+             * the old keys - or none - protect it): fresh packet numbers. */
+            sta.ptk = sta.tptk;
+            secure_zero(&sta.tptk, sizeof sta.tptk);
+            sta.tptk_ready = false;
+            sta.ptk_installed = true;
+            sta.tx_pn = 0;
+            memset(sta.rx_pn, 0, sizeof sta.rx_pn);
+        }
+        install_gtk(gtk, gtk_len, gtk_id, k.rsc);
         secure_zero(gtk, sizeof gtk);
         secure_zero(data, sizeof data);
-        wifi_log(KLOG_OK, "handshake complete: keys installed (CCMP, in software)");
+        if (!repeat)
+            wifi_log(KLOG_OK, "handshake complete: keys installed (CCMP, in software)");
         if (sta.state == ST_HANDSHAKE)
             connected();
         return;
@@ -1159,10 +1210,8 @@ static void handle_eapol(const uint8_t *payload, size_t length)
             return;
         }
         sta.replay = k.replay;
-        memcpy(sta.gtk, gtk, gtk_len);
-        sta.gtk_id = gtk_id;
-        sta.rx_pn_group[gtk_id] = 0;
-        sta.gtk_installed = true;
+        sta.replay_valid = true;
+        install_gtk(gtk, gtk_len, gtk_id, k.rsc);
         secure_zero(gtk, sizeof gtk);
         secure_zero(data, sizeof data);
         uint8_t out[EAPOL_FRAME_MAX];
@@ -1314,6 +1363,14 @@ static void handle_data(const uint8_t *f, size_t length)
         __atomic_fetch_add(&sta.rx_dropped, 1, __ATOMIC_RELAXED);
         return;                                     /* fragments: not supported */
     }
+    /* A-MSDU (several packets in one frame: QoS control bit 7) is never
+     * asked for - we don't announce it - and the flag isn't protected by
+     * CCMP, so an attacker can flip it to make a frame's data be read as
+     * packets of its choosing (FragAttacks, CVE-2020-24588). Dropped. */
+    if ((f[0] & WLAN_SUBTYPE_QOS) && (f[header - 2] & 0x80)) {
+        __atomic_fetch_add(&sta.rx_dropped, 1, __ATOMIC_RELAXED);
+        return;
+    }
     unsigned tid = (f[0] & WLAN_SUBTYPE_QOS) ? (f[header - 2] & 0x0F) : 16;
     const uint8_t *body;
     size_t body_length;
@@ -1358,7 +1415,10 @@ static void handle_data(const uint8_t *f, size_t length)
         return;
     uint16_t type = (uint16_t)(body[6] << 8 | body[7]);
     if (type == ETHERTYPE_EAPOL) {
-        handle_eapol(body + 8, body_length - 8);
+        /* The handshake is between the AP and us alone: an EAPOL frame
+         * sent to everyone is not part of it (and anyone can send one). */
+        if (!group)
+            handle_eapol(body + 8, body_length - 8);
         return;
     }
     if (sta.state != ST_CONNECTED)

@@ -117,6 +117,10 @@
 #define SOCKET_OPT_TYPE          9u     /* get: SOCKET_STREAM / _DATAGRAM      */
 #define SOCKET_OPT_STATE         10u    /* get: SOCKET_STATE_*                 */
 #define SOCKET_OPT_KEEPALIVE     11u    /* 0/1: TCP, probe an idle connection  */
+#define SOCKET_OPT_FIREWALL      12u    /* get: may the network reach this bound
+                                         * socket's port? NET_FW_CHECK_* (abi/net.h) */
+#define SOCKET_OPT_FIREWALL_DROPS 13u   /* get: connections / datagrams from the
+                                         * network the firewall kept from it  */
 
 #define SOCKET_BUFFER_MIN        4096u
 #define SOCKET_BUFFER_MAX        (256u * 1024u)

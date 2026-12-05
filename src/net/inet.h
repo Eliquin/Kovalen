@@ -68,6 +68,10 @@ int  ip_send(uint32_t source, uint32_t destination, uint8_t protocol,
 int  ip_route(uint32_t destination, uint32_t *source, uint32_t *mtu);
 /* Is `address` this machine (127.x.x.x, or an adapter's address)? */
 bool ip_is_local(uint32_t address);
+/* Is `address` one to many: 255.255.255.255, an adapter's network's
+ * broadcast address (192.168.1.255 on 192.168.1.0/24) or multicast?
+ * Nothing is answered with an ICMP error there (RFC 1122 3.2.2). */
+bool ip_is_broadcast(uint32_t address);
 
 /* The Internet checksum over the pseudo header (RFC 793 / 768) and the
  * transport packet: 0 when a received packet is intact. */
@@ -125,6 +129,17 @@ struct udp_datagram {
     uint8_t  data[];
 };
 
+/* The peers an unconnected UDP socket sent to lately: their answers
+ * are "replies to our own traffic" and pass the firewall (firewall.h).
+ * The oldest is forgotten first; each is good for UDP_PEER_MS. */
+struct udp_peer {
+    uint32_t address;
+    uint16_t port;
+    uint64_t sent_ms;                   /* 0: unused */
+};
+#define UDP_PEERS           4
+#define UDP_PEER_MS         30000       /* as long as a DNS answer may take */
+
 struct tcp_range { uint32_t start, end; };
 #define TCP_OOO_MAX         8       /* separate pieces held beyond a hole */
 
@@ -177,6 +192,10 @@ struct tcp_conn {
     /* RFC 5961: challenge ACKs, rate limited. */
     uint64_t challenge_start;
     uint32_t challenges;
+    /* ACKs for segments outside the window, rate limited (TCP_ACKS_PER_S):
+     * else two machines - or a forged segment - start an ACK storm. */
+    uint64_t oow_start;
+    uint32_t oow_acks;
     uint32_t retransmits;
 
     /* A listening socket's children: half-open (SYN received) and ready
@@ -210,7 +229,14 @@ struct sock {
     struct wait_queue waiters;          /* threads blocked in a call         */
     /* UDP: datagrams received, not yet read. */
     struct list_node udp_queue;
-    uint32_t udp_queued;                /* bytes in it                       */
+    uint32_t udp_queued;                /* data bytes in it                  */
+    uint32_t udp_count;                 /* datagrams in it                   */
+    uint32_t udp_charged;               /* bytes (with headers) charged to the
+                                         * system's socket memory            */
+    struct udp_peer udp_peers[UDP_PEERS];
+    /* Connections or datagrams from the network the firewall kept from
+     * this socket (a listener on a port nobody allowed): SOCKET_OPT_FIREWALL. */
+    uint32_t firewall_drops;
     struct tcp_conn tcp;
 };
 
@@ -252,7 +278,13 @@ uint16_t sock_ephemeral_port(uint32_t type);           /* 0: none free  */
 int  sock_alloc_buffers(struct sock *s);
 void sock_free_buffers(struct sock *s);
 size_t sock_count(void);
+/* Charge / give back `bytes` of the system's socket memory (UDP queues;
+ * sock_alloc_buffers does it for TCP). False: the limit is reached. */
+bool sock_charge(uint32_t bytes);
+void sock_uncharge(uint32_t bytes);
 #define SOCKETS_MAX             512
+#define SOCKETS_PER_USER        256     /* one account: half the system's; root
+                                         * is limited by SOCKETS_MAX only   */
 #define SOCKET_MEMORY_MAX       (32u * 1024 * 1024)    /* all buffers together */
 #define SOCKET_BUFFER_DEFAULT   (128u * 1024)
 /* Every socket (struct sock.node), inet_lock held: walk it with
@@ -267,7 +299,11 @@ void udp_icmp_error(uint32_t source, uint32_t destination, uint16_t source_port,
                     uint16_t destination_port, int error);
 long udp_send(struct sock *s, const void *data, size_t size, uint32_t address, uint16_t port);
 void udp_release(struct sock *s);       /* drop queued datagrams */
+void udp_datagram_free(struct sock *s, struct udp_datagram *d);    /* read or dropped */
 #define UDP_QUEUE_DEFAULT   (64u * 1024)
+#define UDP_QUEUE_DATAGRAMS 256         /* per socket, however small they are */
+/* The bookkeeping a queued datagram costs on top of its data. */
+#define UDP_DATAGRAM_COST(length)   ((uint32_t)sizeof(struct udp_datagram) + (uint32_t)(length))
 
 /* ------------------------------------------------------ tcp.c, tcp_out.c -- */
 
@@ -285,6 +321,8 @@ void tcp_abort(struct sock *s, int error);      /* RST, and forget it     */
 void tcp_output(struct sock *s);                /* send what may be sent  */
 void tcp_send_window_update(struct sock *s);    /* after the program read */
 void tcp_send_reset(uint32_t source, uint32_t destination, const uint8_t *tcp, size_t length);
+/* The tests: forget how many resets went out this second (TCP_RESETS_PER_S). */
+void tcp_reset_rate_limits(void);
 void tcp_send_ack(struct sock *s);
 void tcp_send_probe(struct sock *s);            /* old seq, no data: "your window?" */
 void tcp_send_rst_for(struct sock *s);
@@ -309,13 +347,23 @@ extern uint32_t tcp_keepalive_idle_ms;
 #define TCP_SYN_RETRIES     5
 #define TCP_DATA_RETRIES    12
 #define TCP_FIN_WAIT2_MS    60000       /* an orphan waiting for the peer's FIN */
-#define TCP_HALF_OPEN_MAX   256         /* in the whole system               */
+#define TCP_HALF_OPEN_MAX   256         /* in the whole system; when full, the
+                                         * oldest half-open connection of any
+                                         * listener gives way              */
 #define TCP_DEFAULT_MSS     536         /* RFC 9293, without an MSS option   */
+#define TCP_RESETS_PER_S    100         /* resets to the network, all together */
+#define TCP_ACKS_PER_S      20          /* per connection: ACKs that answer
+                                         * segments outside the window      */
+#define TCP_ORPHAN_PROBES   8           /* zero-window probes a connection no
+                                         * program holds may send, then it
+                                         * is given up                       */
 
+/* The counters are bumped with atomics where inet_lock may not be held. */
 struct tcp_stats {
     uint64_t segments_in, segments_out, retransmits, fast_retransmits, timeouts,
              resets_in, resets_out, challenge_acks, bad_checksum, dropped,
-             syn_dropped, active_opens, passive_opens, ooo_segments;
+             syn_dropped, active_opens, passive_opens, ooo_segments,
+             resets_limited, acks_limited, orphans_given_up;
 };
 void tcp_get_stats(struct tcp_stats *out);
 extern struct tcp_stats tcp_stats;

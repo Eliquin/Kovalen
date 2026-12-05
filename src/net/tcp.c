@@ -44,6 +44,7 @@
  */
 #include "net/inet.h"
 #include "net/net.h"
+#include "net/firewall.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -113,7 +114,7 @@ static bool parse(struct segment *seg, uint32_t source, uint32_t destination,
     if (header < TCP_HEADER || header > length)
         return false;
     if (inet_checksum(source, destination, IP_PROTO_TCP, t, length) != 0) {
-        tcp_stats.bad_checksum++;
+        __atomic_fetch_add(&tcp_stats.bad_checksum, 1, __ATOMIC_RELAXED);    /* (no lock) */
         return false;
     }
     seg->source = source;
@@ -246,6 +247,23 @@ void tcp_user_close(struct sock *s)
 
 /* ---------------------------------------------------------- listening -- */
 
+/* The half-open child that has waited longest, of all listeners (the
+ * heads of their queues are each one's oldest). NULL: none. */
+static struct sock *oldest_half_open(void)
+{
+    struct sock *oldest = NULL;
+    list_for_each(node, &sock_table) {
+        struct sock *l = list_entry(node, struct sock, node);
+        if (l->type != SOCKET_STREAM || l->tcp.state != SOCKET_STATE_LISTEN ||
+            list_empty(&l->tcp.half_open))
+            continue;
+        struct sock *child = list_entry(l->tcp.half_open.next, struct sock, tcp.child_node);
+        if (oldest == NULL || child->tcp.last_receive_ms < oldest->tcp.last_receive_ms)
+            oldest = child;
+    }
+    return oldest;
+}
+
 /* A SYN to a listener: a half-open child, answered with SYN-ACK. */
 static void listen_input(struct sock *l, const struct segment *seg)
 {
@@ -262,8 +280,7 @@ static void listen_input(struct sock *l, const struct segment *seg)
         tcp_stats.syn_dropped++;                /* nobody accepts: no room */
         return;
     }
-    if (lc->half_open_count + lc->ready_count >= lc->backlog ||
-        half_open_total >= TCP_HALF_OPEN_MAX) {
+    if (lc->half_open_count + lc->ready_count >= lc->backlog) {
         if (lc->half_open_count == 0) {
             tcp_stats.syn_dropped++;
             return;
@@ -271,6 +288,15 @@ static void listen_input(struct sock *l, const struct segment *seg)
         /* Full of half-open ones (a flood?): the oldest gives way. */
         tcp_stats.syn_dropped++;
         tcp_enter_closed(list_entry(lc->half_open.next, struct sock, tcp.child_node), 0);
+    } else if (half_open_total >= TCP_HALF_OPEN_MAX) {
+        /* The whole system is full of half-open connections: the oldest
+         * one of ANY listener gives way - so a flood against one port
+         * can't lock every other listener out. */
+        struct sock *oldest = oldest_half_open();
+        tcp_stats.syn_dropped++;
+        if (oldest == NULL)
+            return;
+        tcp_enter_closed(oldest, 0);
     }
     uint32_t source, mtu;
     if (ip_route(seg->source, &source, &mtu) < 0)
@@ -299,6 +325,7 @@ static void listen_input(struct sock *l, const struct segment *seg)
     c->snd_wl2 = c->iss;
     c->state = SOCKET_STATE_SYN_RECEIVED;
     c->parent = l;
+    c->last_receive_ms = timer_uptime_ms();     /* its age, for oldest_half_open */
     list_push_back(&lc->half_open, &c->child_node);
     lc->half_open_count++;
     half_open_total++;
@@ -397,6 +424,24 @@ static void challenge_ack(struct sock *s)
     }
 }
 
+/* "That's not in my window" (RFC 9293 3.10.7.4): an ACK - at most
+ * TCP_ACKS_PER_S a second per connection. Unlimited, a forged segment
+ * could make two machines answer each other's ACKs forever. */
+static void out_of_window_ack(struct sock *s)
+{
+    struct tcp_conn *c = &s->tcp;
+    uint64_t now = timer_uptime_ms();
+    if (c->oow_start == 0 || now - c->oow_start >= 1000) {
+        c->oow_start = now;
+        c->oow_acks = 0;
+    }
+    if (++c->oow_acks > TCP_ACKS_PER_S) {
+        tcp_stats.acks_limited++;
+        return;
+    }
+    tcp_send_ack(s);
+}
+
 /* New data acknowledged: congestion control (RFC 5681, 6582). */
 static void on_new_ack(struct sock *s, uint32_t acked)
 {
@@ -456,7 +501,7 @@ static bool process_ack(struct sock *s, const struct segment *seg)
                          (c->snd_wl1 == seg->seq && SEQ_LEQ(c->snd_wl2, ack));
 
     if (SEQ_GT(ack, c->snd_max)) {              /* acknowledges the unsent */
-        tcp_send_ack(s);
+        out_of_window_ack(s);
         return false;
     }
     if (SEQ_LT(ack, c->snd_una - c->max_snd_wnd)) {
@@ -740,7 +785,7 @@ static void synchronized_input(struct sock *s, const struct segment *seg)
             if (!(seg->flags & TCP_RST)) {
                 if (c->state == SOCKET_STATE_TIME_WAIT && (seg->flags & TCP_FIN))
                     tcp_set_timer(s, &c->t_2msl, 2ull * tcp_msl_ms);
-                tcp_send_ack(s);
+                out_of_window_ack(s);
             }
             return;
         }
@@ -783,14 +828,28 @@ static void synchronized_input(struct sock *s, const struct segment *seg)
 void tcp_input(uint32_t source, uint32_t destination, const uint8_t *tcp, size_t length)
 {
     struct segment seg;
-    tcp_stats.segments_in++;
+    __atomic_fetch_add(&tcp_stats.segments_in, 1, __ATOMIC_RELAXED);   /* (no lock yet) */
     if (!parse(&seg, source, destination, tcp, length)) {
-        tcp_stats.dropped++;
+        __atomic_fetch_add(&tcp_stats.dropped, 1, __ATOMIC_RELAXED);
         return;
     }
+    /* From this machine (loopback) the firewall has nothing to say. */
+    bool from_network = !ip_is_local(source);
     uint64_t flags = spin_lock_irqsave(&inet_lock);
     struct sock *s = sock_lookup_tcp(destination, seg.destination_port, source,
                                      seg.source_port);
+    /* THE FIREWALL (firewall.h): a segment of an existing connection
+     * passes; one for a listener, or for nobody, only to an allowed port.
+     * The rest is dropped without a word - not even a reset. */
+    if ((s == NULL || s->tcp.state == SOCKET_STATE_LISTEN) && from_network &&
+        !firewall_allows(FIREWALL_TCP, source, seg.destination_port)) {
+        if (s != NULL && (seg.flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN)
+            s->firewall_drops++;                /* SOCKET_OPT_FIREWALL_DROPS */
+        spin_unlock_irqrestore(&inet_lock, flags);
+        firewall_dropped(FIREWALL_TCP, source, seg.source_port, destination,
+                         seg.destination_port);
+        return;
+    }
     if (s == NULL) {
         spin_unlock_irqrestore(&inet_lock, flags);
         tcp_send_reset(source, destination, tcp, length);    /* nobody here */
@@ -913,6 +972,15 @@ static void run_timers(struct sock *s, uint64_t now)
     }
     if (due(&c->t_persist, now)) {
         if (c->snd_wnd == 0) {
+            /* A peer may keep its window shut for as long as it answers
+             * the probes (RFC 9293 3.8.6.1) - but for a connection no
+             * program holds any more, that would be forever: a way to
+             * pin sockets and their buffers until none are left. */
+            if (s->user_closed && c->persist_backoff >= TCP_ORPHAN_PROBES) {
+                tcp_stats.orphans_given_up++;
+                tcp_abort(s, -ETIMEDOUT);
+                return;
+            }
             tcp_send_probe(s);
             c->persist_backoff++;
         }
