@@ -292,7 +292,13 @@ work, the kernel gets:
    hardware access only (no MSR or EC writes) until v0.4's ACPI and power
    management.
 
-Parts 1-3 are the first wave, 4-6 the second, 7 runs beside them; each is its own branch
+8. **The stick protected from the other system** (S9, then S8; moved
+   earlier by the owner because the stick also goes into Windows):
+   verified boot, so a kernel or boot file changed elsewhere is refused;
+   then encryption of the homes and settings on the stick.
+
+Parts 1-3 are the first wave, 4-6 the second, 8 the third, 7 runs beside
+them; each is its own branch
 with its own tests, merged after `make test` passes twice. **Exit
 check:** one stress program maps a 1 GB file, runs 8 threads in two
 programs that share a frame ring guarded by a futex across them, passes
@@ -328,10 +334,10 @@ proof, then FFmpeg with only the decoders we need), a web browser
 (NetSurf first; Ladybird once the C++ runtime is solid), a mail client
 (our window on libcurl, mbedTLS and SQLite).
 
-Later, each its own stage: memory loaded on demand and shared until
-written, a page cache (K5), finer scheduler locking (K4), disk
-encryption and a verified boot chain (S8, S9), app sandboxing using the
-manifests' rights (S7), writing to exFAT and NTFS.
+Later, each its own stage: app sandboxing using the manifests' rights
+(S7), writing to exFAT and NTFS. (Memory on demand and the page cache
+(K5), finer scheduler locking (K4), encryption and verified boot (S8,
+S9) moved into the v0.3 Foundation.)
 
 ### Real hardware checkpoints
 
@@ -471,7 +477,7 @@ In order of importance for one person's laptop:
    except through system calls that check its rights.
 4. **Someone with the laptop in their hands.** Today they win: the disk is
    not encrypted and nothing checks what boots. Answering this needs disk
-   encryption and a verified boot chain (later stage).
+   encryption and a verified boot chain (S8, S9: v0.3 Foundation, wave 3).
 5. **A malicious or broken device, or a driver bug that points a device
    at the wrong memory.** A device copies memory by itself (DMA) without
    asking the CPU, so before v0.2 one bad pointer handed to a disk or a
@@ -483,6 +489,13 @@ In order of importance for one person's laptop:
    remains: the graphics devices are not isolated (K64), interrupts are
    not remapped (K60), devices behind a unit Kovalen leaves off (K63), and
    machines without an IOMMU (VMware, plain QEMU) have no protection.
+6. **The other operating system on the same laptop.** The Kovalen stick
+   is also plugged into Windows, where malware could change the kernel
+   or boot files on it, or copy the homes. Windows malware can't *run*
+   on Kovalen (no foreign programs as they are - see the principles), so
+   tampering with the stick is its way in. The answer is the same as for
+   threat 4, verified boot and encryption (S8, S9), moved earlier for
+   this reason.
 
 **What v0.2 answers, threat by threat** (the exit check asks for an
 answer to every item; "accepted" means the risk is known and written down):
@@ -494,6 +507,7 @@ answer to every item; "accepted" means the risk is known and written down):
 | 3. Malicious program | Kernel-checked homes and permissions; only trusted places run programs (S3); W^X, SMEP/SMAP, ASLR (S1, S2); the security service can't be ended, even by root, and is the only writer of the account store (S4); the system call fuzzer | App rights from the manifest (S7, after v0.3); K51-K53, K59 |
 | 4. Laptop in someone's hands | Accepted for v0.2: password guessing is slowed by the kernel for every way in and root's well-known password must be changed (S10) | No disk encryption (S8) or verified boot (S9): someone who boots another system reads the disk |
 | 5. Device / DMA | IOMMU: each device reaches only its driver's buffers, devices without a driver nothing (S5); a port or controller that won't stop keeps its memory (K67, K19) | Graphics not isolated (K64), no interrupt remapping (K60), machines without an IOMMU; the Legion check (S5) |
+| 6. The other system on the laptop | Accepted until S8/S9 (v0.3 Foundation, wave 3): the Kovalen stick is plugged into Windows too, and malware there could change the kernel or boot files on it, or read the homes on it (passwords are only stored as salted PBKDF2 hashes) | Verified boot (S9) so a changed kernel is refused; encryption (S8) so the homes and settings can't be read |
 
 ### Principles
 
@@ -506,6 +520,14 @@ answer to every item; "accepted" means the risk is known and written down):
   the layer rules each stop what the others miss.
 - **Every input has a limit**: sizes, counts, queue lengths, time. No
   table or queue grows because someone outside asked it to.
+- **No foreign programs as they are** (owner's decision, December 2026):
+  Kovalen runs only programs built for Kovalen. Code from Linux, BSD or
+  elsewhere is welcome as *source*, built here against our libraries -
+  the musl layer that turns Linux system calls into ours lives inside the
+  C library linked into those programs, never in the kernel. There is no
+  kernel layer that runs downloaded Linux, Windows or macOS binaries
+  unmodified, so malware written for those systems has nothing to run on.
+  The ELF loader keeps refusing what is not a Kovalen program.
 
 ### The security track
 
@@ -518,8 +540,8 @@ answer to every item; "accepted" means the risk is known and written down):
 | S5 | IOMMU (VT-d): each device reaches only its own memory | ✅ in QEMU (q35 + intel-iommu, `make test`) and on the Legion (v0.2 boot: 1 unit translates; USB, both audio controllers, NVMe, Ethernet and Wi-Fi isolated, 16 devices without a driver blocked; the screen keeps reaching memory, K64). Debt K60-K65 |
 | S6 | Network: default-deny firewall, bounded tables, host-side fuzzing of every parser of outside data (packets, file systems, USB descriptors) | ✅ v0.2. Network part: the default-deny firewall, limits on every table, `tools/fuzz/net` (K30-K38). Files and USB part: `tools/fuzz/storage` fuzzes FAT32 (and the FAT12/16 refusal), exFAT, NTFS, MBR/GPT, the HID descriptor parser, USB configuration descriptors with SCSI replies, and the ELF loader. It runs for a few seconds per target in `make test` and longer with `make fuzz`. Open: the xHCI transport (K18) |
 | S7 | App rights from the manifest (network, sound, files outside home) enforced by the kernel - a sandbox | after v0.3 |
-| S8 | Disk encryption for `/home` and `/config` | later |
-| S9 | A verified boot chain (Secure Boot) | later |
+| S8 | Encryption of the system disk's homes and settings (`/home`, `/config` on the stick), keyed by the users' passwords, so the stick read in another computer shows nothing useful | v0.3 Foundation, wave 3 (moved earlier by the owner: the stick also goes into Windows) |
+| S9 | A verified boot chain: UEFI Secure Boot with the owner's own enrolled key signing the boot loader, the loader checking the kernel's and its files' hashes (Limine's enrolled config with BLAKE2B hashes), the kernel checking the programs it loads from the boot image; a changed file means no boot, with a clear message | v0.3 Foundation, wave 3 (moved earlier by the owner) |
 | S10 | A forced change of root's default password, and a delay after wrong passwords | ✅ v0.2: enforced in the kernel (src/security/throttle.c, src/session/session.c), the login and lock screens count the wait down (K57); debts K55, K56 |
 
 Every change that adds kernel code reading outside data (a file system,
