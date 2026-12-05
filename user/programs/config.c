@@ -49,7 +49,7 @@ static void usage(void)
            "                                       integer, boolean, list)\n"
            "  config reset <domain> [section.key]  back to the default (all, or one)\n"
            "  config check [domain]                find lines that can't be used\n"
-           "Example: config set desktop wallpaper.file /res/wallpaper.bmp\n");
+           "Example: config set desktop wallpaper.file /res/wallpaper.png\n");
 }
 
 /* ---------------------------------------------------------------- keys -- */

@@ -27,7 +27,7 @@
  *   files = ["/tmp/a.txt", "/tmp/b.txt"]    a list (strings, numbers)
  *
  * Section and key names: letters, digits, '_', '-' and '.'. A string may
- * also be written without quotes (file = /res/wallpaper.bmp); the library
+ * also be written without quotes (file = /res/wallpaper.png); the library
  * always writes them quoted. Keys before the first section belong to the
  * section "" (pass "" or NULL).
  *

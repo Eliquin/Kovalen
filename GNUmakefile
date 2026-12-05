@@ -146,9 +146,9 @@ FOLDER_PROGRAMS := $(patsubst user/programs/%/,%,$(sort $(dir $(wildcard user/pr
 PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS))
 FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
                             $(wildcard user/programs/*/*.c))
-# Pictures for the graphical programs (icons, wallpaper), shown as /res.
-# Made by tools/make_resources.py; the BMP files are committed.
-RESOURCES    := $(sort $(wildcard res/*.bmp))
+# Pictures for the graphical programs (icons as BMP, wallpapers as PNG),
+# shown as /res. Made by tools/make_resources.py; the files are committed.
+RESOURCES    := $(sort $(wildcard res/*.bmp res/*.png))
 # Default settings, shown as /res/defaults (see user/include/settings.h).
 DEFAULTS     := $(sort $(wildcard res/defaults/*.conf))
 # Wi-Fi firmware (Intel AX201), shown as /boot/firmware. It is NOT in git:

@@ -495,7 +495,7 @@ def wallpaper(path, w=960, h=540):
     out = img.convert("RGBA")
     out.alpha_composite(glow)
     out.alpha_composite(waves)
-    out.convert("RGB").save(path)       # Pillow writes a plain 24-bit BMP
+    out.convert("RGB").save(path, optimize=True)  # PNG: a fifth of the BMP
 
 
 def gradient_image(w, h, stops):
@@ -536,7 +536,7 @@ def wallpaper_dusk(path, w=800, h=450):
                for x in range(0, w + 8, 8)]
         ImageDraw.Draw(layer).polygon(pts + [(w, h), (0, h)], fill=colour + (255,))
         out.alpha_composite(layer.filter(ImageFilter.GaussianBlur(1)))
-    out.convert("RGB").save(path)
+    out.convert("RGB").save(path, optimize=True)
 
 
 def wallpaper_aurora(path, w=800, h=450):
@@ -565,7 +565,7 @@ def wallpaper_aurora(path, w=800, h=450):
            for x in range(0, w + 8, 8)]
     ImageDraw.Draw(ground).polygon(pts + [(w, h), (0, h)], fill=(4, 8, 14, 255))
     out.alpha_composite(ground)
-    out.convert("RGB").save(path)
+    out.convert("RGB").save(path, optimize=True)
 
 
 def main():
@@ -591,9 +591,9 @@ def main():
     terminal(f"{out}/terminal.bmp")
     settings(f"{out}/settings.bmp")
     calendar(f"{out}/calendar.bmp")
-    wallpaper(f"{out}/wallpaper.bmp")
-    wallpaper_dusk(f"{out}/dusk.bmp")
-    wallpaper_aurora(f"{out}/aurora.bmp")
+    wallpaper(f"{out}/wallpaper.png")
+    wallpaper_dusk(f"{out}/dusk.png")
+    wallpaper_aurora(f"{out}/aurora.png")
     print("wrote", out)
 
 

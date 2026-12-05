@@ -33,7 +33,7 @@ enum { ID_PICTURE = 1, ID_FIT };
 #define MAX_PICTURES 16
 #define THUMB_W      256
 #define THUMB_H      160
-#define MIN_FILE     (64 * 1024)
+#define MIN_FILE     (16 * 1024)   /* skips icons (9 KB); a PNG wallpaper is 30 KB+ */
 #define TILE_W       148
 #define TILE_H       93
 
@@ -62,9 +62,43 @@ static const char *const fit_notes[] = {
     "Stretch: pulled to the screen's shape, even if that distorts it.",
 };
 
+/* Before the wallpapers became PNG files they were /res/wallpaper.bmp,
+ * dusk.bmp and aurora.bmp; a setting saved then still finds its picture. */
+static const char *current_wallpaper_name(const char *file)
+{
+    static const char *const renamed[][2] = {
+        { "/res/wallpaper.bmp", "/res/wallpaper.png" },
+        { "/res/dusk.bmp", "/res/dusk.png" },
+        { "/res/aurora.bmp", "/res/aurora.png" },
+    };
+    for (size_t i = 0; i < sizeof renamed / sizeof renamed[0]; i++)
+        if (strcmp(file, renamed[i][0]) == 0)
+            return renamed[i][1];
+    return file;
+}
+
+/* A picture the wallpaper can be: by its name's ending. */
+static bool is_picture_name(const char *name)
+{
+    static const char *const endings[] = { ".bmp", ".png", ".jpg", ".jpeg", ".gif" };
+    size_t n = strlen(name);
+    for (size_t i = 0; i < sizeof endings / sizeof endings[0]; i++) {
+        size_t e = strlen(endings[i]);
+        if (n <= e)
+            continue;
+        size_t k = 0;
+        while (k < e && (name[n - e + k] | 0x20) == endings[i][k])
+            k++;
+        if (k == e)
+            return true;
+    }
+    return false;
+}
+
 static const char *current_file(void)
 {
-    return settings_get_string(app.desktop, "wallpaper", "file", "/res/wallpaper.bmp");
+    return current_wallpaper_name(settings_get_string(app.desktop, "wallpaper", "file",
+                                                      "/res/wallpaper.png"));
 }
 
 static int current_fit(void)
@@ -76,10 +110,10 @@ static int current_fit(void)
     return 0;
 }
 
-/* "dusk.bmp" -> "Dusk"; Kovalen's own wallpaper gets its name. */
+/* "dusk.png" -> "Dusk"; Kovalen's own wallpaper gets its name. */
 static void label_of(const char *path, char *out, size_t size)
 {
-    if (strcmp(path, "/res/wallpaper.bmp") == 0) {
+    if (strcmp(path, "/res/wallpaper.png") == 0) {
         strlcpy(out, "Kovalen", size);
         return;
     }
@@ -88,9 +122,12 @@ static void label_of(const char *path, char *out, size_t size)
         if (*p == '/')
             name = p + 1;
     strlcpy(out, name, size);
-    size_t n = strlen(out);
-    if (n > 4 && (strcmp(out + n - 4, ".bmp") == 0 || strcmp(out + n - 4, ".BMP") == 0))
-        out[n - 4] = '\0';
+    if (is_picture_name(out))
+        for (size_t k = strlen(out); k > 1; k--)
+            if (out[k - 1] == '.') {
+                out[k - 1] = '\0';
+                break;
+            }
     if (strncmp(path, "/res/", 5) == 0 && out[0] >= 'a' && out[0] <= 'z')
         out[0] = (char)(out[0] - 'a' + 'A');
 }
@@ -178,7 +215,7 @@ static void enqueue(const char *path)
         strlcpy(queue[queue_len++], path, sizeof queue[0]);
 }
 
-/* Every big-enough BMP in a folder goes into the queue. */
+/* Every big-enough picture in a folder goes into the queue. */
 static void list_folder(const char *folder)
 {
     int dir = file_open(folder, FILE_READ | FILE_DIRECTORY);
@@ -186,9 +223,7 @@ static void list_folder(const char *folder)
         return;                     /* no Pictures folder: nothing to do */
     struct file_entry entry;
     while (queue_len < MAX_QUEUE && dir_read(dir, &entry) == 1) {
-        size_t n = strlen(entry.name);
-        if (entry.type != FILE_TYPE_FILE || entry.size < MIN_FILE || n < 5 ||
-            (strcmp(entry.name + n - 4, ".bmp") != 0 && strcmp(entry.name + n - 4, ".BMP") != 0))
+        if (entry.type != FILE_TYPE_FILE || entry.size < MIN_FILE || !is_picture_name(entry.name))
             continue;
         char path[FILE_PATH_MAX];
         if (snprintf(path, sizeof path, "%s/%s", folder, entry.name) >= (int)sizeof path)
@@ -236,7 +271,7 @@ static void enter(void)
         started = true;
         picture_count = 1;                  /* [0] is "None" */
         strlcpy(pictures[0].label, "None", sizeof pictures[0].label);
-        enqueue("/res/wallpaper.bmp");      /* Kovalen's own first */
+        enqueue("/res/wallpaper.png");      /* Kovalen's own first */
     }
     /* A wallpaper chosen elsewhere joins the list - loaded next, so the
      * preview is soon right. */
@@ -406,7 +441,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     }
     y += ((tiles + columns - 1) / columns) * (TILE_H + 26 + gap);
     y = draw_note(s, x, y, w,
-                  "Copy a BMP picture into your home folder (or its Pictures folder) to see "
+                  "Copy a picture (BMP, PNG, JPEG or GIF) into your home folder (or its Pictures folder) to see "
                   "it here. The desktop shows a new wallpaper within two seconds.");
     return y - area.y;
 }

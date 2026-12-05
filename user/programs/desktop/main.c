@@ -42,7 +42,7 @@ struct client clients[MAX_CLIENTS];
 #define RETRY_MS        10      /* a busy program's backlog: try again    */
 #define REAP_MS         1000    /* look for finished children this often  */
 #define SETTINGS_MS     2000    /* look for changed settings this often    */
-#define WALLPAPER_DEFAULT "/res/wallpaper.bmp"
+#define WALLPAPER_DEFAULT "/res/wallpaper.png"
 
 /* ============================================================ clients == */
 
@@ -683,7 +683,7 @@ static bool read_input(void)
 
 /*
  * The wallpaper, from the settings (res/defaults/desktop.conf):
- *   wallpaper.file   a BMP; "" for none
+ *   wallpaper.file   a picture (BMP, PNG, JPEG, GIF); "" for none
  *   wallpaper.fit    "fill"    cover the screen, cropped to its shape
  *                    "fit"     all of it, on the gradient (bands at the sides)
  *                    "stretch" the screen's shape, whatever the picture's
@@ -732,11 +732,26 @@ static void paint_wallpaper(const char *file, const char *fit)
     gfx_surface_free(&image);
 }
 
+/* Before the wallpapers became PNG files they were /res/wallpaper.bmp,
+ * dusk.bmp and aurora.bmp; a setting saved then still finds its picture. */
+static const char *current_wallpaper_name(const char *file)
+{
+    static const char *const renamed[][2] = {
+        { "/res/wallpaper.bmp", "/res/wallpaper.png" },
+        { "/res/dusk.bmp", "/res/dusk.png" },
+        { "/res/aurora.bmp", "/res/aurora.png" },
+    };
+    for (size_t i = 0; i < sizeof renamed / sizeof renamed[0]; i++)
+        if (strcmp(file, renamed[i][0]) == 0)
+            return renamed[i][1];
+    return file;
+}
+
 /* Paint the wallpaper the settings ask for, if that isn't the one shown. */
 static void update_wallpaper(void)
 {
-    const char *file = settings_get_string(desktop.settings, "wallpaper", "file",
-                                           WALLPAPER_DEFAULT);
+    const char *file = current_wallpaper_name(settings_get_string(desktop.settings, "wallpaper",
+                                                                  "file", WALLPAPER_DEFAULT));
     const char *fit = settings_get_string(desktop.settings, "wallpaper", "fit", "fill");
     if (strcmp(file, desktop.wallpaper_shown) == 0 && strcmp(fit, desktop.wallpaper_fit) == 0)
         return;

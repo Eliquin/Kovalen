@@ -139,7 +139,7 @@ static void paint_background(void)
     gfx_fill_gradient(&background, all, gfx_rgb(0x1B, 0x5A, 0x9C), gfx_rgb(0x0A, 0x24, 0x48),
                       GFX_VERTICAL);
     struct gfx_surface image;
-    if (gfx_image_load("/res/wallpaper.bmp", &image, NULL) == 0) {
+    if (gfx_image_load("/res/wallpaper.png", &image, NULL) == 0) {
         /* Cover the screen, cropped to its shape. */
         struct gfx_rect src = gfx_surface_rect(&image);
         int64_t lhs = (int64_t)image.width * s->height;

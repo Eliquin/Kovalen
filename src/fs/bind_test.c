@@ -142,16 +142,16 @@ KTEST(bootfs_shows_nested_boot_folders)
     KCHECK_EQ(vfs_stat("/res/defaults", &info), 0);
     KCHECK_EQ(info.type, FILE_TYPE_DIR);
     KCHECK(listed("/res", "defaults", FILE_TYPE_DIR));
-    KCHECK(listed("/res", "wallpaper.bmp", FILE_TYPE_FILE));
+    KCHECK(listed("/res", "wallpaper.png", FILE_TYPE_FILE));
     KCHECK(listed("/res/defaults", "desktop.conf", FILE_TYPE_FILE));
-    KCHECK(!listed("/res/defaults", "wallpaper.bmp", FILE_TYPE_FILE));
+    KCHECK(!listed("/res/defaults", "wallpaper.png", FILE_TYPE_FILE));
     KCHECK(!listed("/res", "desktop.conf", FILE_TYPE_FILE));
     KCHECK_EQ(vfs_stat("/res/defaults/desktop.conf", &info), 0);
     KCHECK_EQ(info.type, FILE_TYPE_FILE);
     KCHECK(info.size > 0);
     KCHECK_EQ(vfs_stat("/res/defaults/nothing.conf", &info), -ENOENT);
     KCHECK_EQ(vfs_stat("/res/nothing/desktop.conf", &info), -ENOENT);
-    KCHECK_EQ(vfs_stat("/res/wallpaper.bmp/x", &info), -ENOENT);
+    KCHECK_EQ(vfs_stat("/res/wallpaper.png/x", &info), -ENOENT);
     /* Still read-only, folders included. */
     KCHECK_EQ(vfs_mkdir("/res/defaults/new"), -EROFS);
     struct vfs_file *f;

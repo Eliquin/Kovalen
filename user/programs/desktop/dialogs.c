@@ -130,7 +130,7 @@ static void run_draw(struct window *w)
     struct gfx_rect field = run_input_rect(w);
     gfx_draw_text_in(s, desktop.font, gfx_rect_make(DIALOG_PAD, field.y, 52, field.h), "Open:",
                      GFX_ALIGN_LEFT, TEXT_DARK);
-    text_box_draw(s, field, &d->input, "e.g. imgview /res/wallpaper.bmp", true);
+    text_box_draw(s, field, &d->input, "e.g. imgview /res/wallpaper.png", true);
     if (d->error[0] != '\0')
         gfx_draw_text_fit(s, desktop.font_small, field.x, field.y + field.h + 6, d->error,
                           field.w, gfx_rgb(0xC4, 0x2B, 0x1C));
