@@ -160,6 +160,15 @@ ifneq ($(FIRMWARE),)
 FIRMWARE     += $(wildcard firmware/LICENCE.iwlwifi_firmware)
 endif
 PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
+# Programs that only the kernel's tests run: they go on the test ISO and
+# stay off kovalen.iso, so the user's stick carries only real programs
+# (the programs to try - hello, greet, crashme, spin, inputtest, gfxdemo -
+# stay). They are still listed in hashes.b2; the kernel looks up only the
+# files it was given, so an entry with no file costs nothing.
+TEST_ONLY_PROGRAMS := audiotest cliptest filetest fputest fuzz gfxtest ipcchild ipctest \
+                      maptest memtest nettest permtest pipetest sectest settingstest \
+                      signaltest sockettest syscalltest termtest threadtest wmtest
+USER_PROGRAMS := $(filter-out $(TEST_ONLY_PROGRAMS),$(PROGRAMS))
 
 .PHONY: all test test-plain test-iommu test-secureboot test-secureboot-if-possible hw-matrix run clean distclean
 # Keep the intermediate object files (make would delete them otherwise).
@@ -287,7 +296,7 @@ build/user/programs/music/testdata.o: $(wildcard user/programs/music/testdata/*)
 define make_conf
 	@mkdir -p build
 	@rm -f $(2).modules
-	@for program in $(PROGRAMS); do \
+	@for program in $(3); do \
 	    echo "    module_path: boot():/boot/bin/$$program" >> $(2).modules; \
 	done
 	@for resource in $(notdir $(RESOURCES)); do \
@@ -352,10 +361,10 @@ build/firmware.list: FORCE
 FORCE:
 
 build/limine.conf: limine.conf GNUmakefile build/hashes.b2 tools/secureboot/add_hashes.sh
-	$(call make_conf,limine.conf,$@)
+	$(call make_conf,limine.conf,$@,$(USER_PROGRAMS))
 
 build/limine-test.conf: tests/limine-test.conf GNUmakefile build/hashes.b2 tools/secureboot/add_hashes.sh
-	$(call make_conf,tests/limine-test.conf,$@)
+	$(call make_conf,tests/limine-test.conf,$@,$(PROGRAMS))
 
 # --- download Limine (the bootloader) once ----------------------------------
 # We use a prebuilt "binary" release (LIMINE_VERSION), so nothing has to be compiled except
@@ -398,7 +407,8 @@ define make_iso
 	@rm -rf $(call iso_root_of,$(2))
 	@mkdir -p $(call iso_root_of,$(2))/boot/limine $(call iso_root_of,$(2))/boot/bin $(call iso_root_of,$(2))/boot/res
 	@cp $(SHIP_KERNEL) $(call iso_root_of,$(2))/boot/kernel.elf
-	@cp $(SHIP_PROGRAMS) $(call iso_root_of,$(2))/boot/bin/
+	@cp $(if $(3),$(SHIP_PROGRAMS),$(addprefix build/ship/bin/,$(USER_PROGRAMS))) \
+	    $(call iso_root_of,$(2))/boot/bin/
 	$(if $(RESOURCES),@cp $(RESOURCES) $(call iso_root_of,$(2))/boot/res/)
 	$(if $(DEFAULTS),@mkdir -p $(call iso_root_of,$(2))/boot/res/defaults && \
 	    cp $(DEFAULTS) $(call iso_root_of,$(2))/boot/res/defaults/)

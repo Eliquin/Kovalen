@@ -70,11 +70,13 @@ understand all of it.
   random stack canary: an overflow on a kernel stack is caught before
   the function returns. Each program's stack and memory are placed at
   random addresses (ASLR), and `fuzz` throws thousands of random system
-  calls at the kernel as an ordinary user, in every test run
+  calls at the kernel as an ordinary user, in every test run (on the
+  test ISO)
 - A small C library for programs (`user/`), and programs to try:
-  `hello`, `greet`, `crashme` (18 ways to crash), `fuzz` (random system calls), `spin`, `inputtest` (shows
+  `hello`, `greet`, `crashme` (18 ways to crash), `spin`, `inputtest` (shows
   every keyboard and mouse event), `gfxdemo` (graphical, in a window),
-  the `desktop` itself, and test programs
+  the `desktop` itself, and test programs (on the test ISO only: `make test`
+  boots `build/kovalen-test.iso`; `kovalen.iso` carries only the programs above)
 - **Desktop apps**, each with a built-in self-test (`<app> --selftest`):
   **Files** (a dark, flat explorer in the Pantheon style: a sidebar of
   places - Home, Recent, Starred, Trash, your starred folders - and the
