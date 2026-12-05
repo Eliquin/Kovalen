@@ -157,14 +157,14 @@ never reused, even if its call is removed.
 |---|---|---|
 | 0-60 | the original calls (see `src/abi/syscall.h`) | in use |
 | 61 | `SYS_AUDIO` | in use |
-| 62 | `SYS_NET` | in use (Wi-Fi ops are being added to it) |
+| 62 | `SYS_NET` | in use (Wi-Fi: operations 32-40) |
 | 63 | `SYS_VOLUME` | in use |
 | 64 | `SYS_DISK` | in use |
 | 65 | `SYS_INPUT_CONFIG` | in use |
 | 66 | `SYS_STATS` | in use |
 | 67 | reserved: Music player (sound queue / position, if needed) | in progress |
 | 68 | reserved: Photos (if needed) | in progress |
-| 69 | reserved: Wi-Fi (only if SYS_NET cannot be extended) | in progress |
+| 69 | reserved: Wi-Fi (only if SYS_NET cannot be extended) | not needed so far: Wi-Fi fits in `SYS_NET` |
 | 70 | `SYS_SOCKET` (TCP, UDP) | in progress |
 | 71+ | free - reserve here first | |
 

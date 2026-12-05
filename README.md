@@ -218,7 +218,7 @@ understand all of it.
   off; real-time clock (the date), PS/2 keyboard
   and mouse, USB keyboards, mice and disks (xHCI controllers), VMware
   pointer, PCI, AHCI (SATA), NVMe, HD Audio, network cards (Intel e1000/e1000e,
-  Realtek RTL8111/8168), ACPI power-off
+  Realtek RTL8111/8168, Intel Wi-Fi 6 AX201), ACPI power-off
 - **Networking**: drivers for the Intel e1000 and e1000e (what QEMU,
   VirtualBox and VMware emulate) and the Realtek RTL8111/8168 (the wired
   port of many laptops), with DMA descriptor rings and interrupts; the
@@ -239,8 +239,28 @@ understand all of it.
   IDs and ports, retries, TCP fallback, `/config/hosts`). Tools:
   `ifconfig`, `ping example.org`, `nslookup`, `nc` (connect or listen),
   `fetch` / `wget` (plain HTTP/1.1 - there is no TLS, so no https://),
-  `netstat` and a small `httpd`. Wi-Fi cards are reported, not supported;
-  no IPv6 or TLS
+  `netstat` and a small `httpd`. No IPv6 or TLS.
+  **Wi-Fi** for one card, the Intel Wi-Fi 6 AX201 of the Lenovo Legion 5
+  (written from documented behaviour; QEMU can't emulate the card, so it
+  is **untested on the hardware** - see [WIFI_TESTING.md](WIFI_TESTING.md)).
+  The driver wakes the card, loads Intel's firmware through the gen2
+  "context info", and drives it with command, TX and RX DMA rings.
+  Every wait has a time limit, and the card only ever reaches memory the
+  driver allocated for it. The driver then reads the NVM and the
+  regulatory domain and scans 2.4 and 5 GHz. A station layer, tested in
+  QEMU against a simulated access point, parses beacons, does open
+  authentication and association, the **WPA2-Personal** 4-way handshake
+  with CCMP (PBKDF2, the PRF, AES key wrap and CCMP checked against the
+  standards' test vectors) and open networks. It converts 802.11 to and
+  from Ethernet, so DHCP, TCP and the rest work unchanged, and it
+  reconnects after a loss. WPA3 and enterprise networks are listed as
+  not supported. Saved networks keep the key derived from the password,
+  never the password, in a root-only file in `/config`, and connect at
+  boot. The firmware comes from linux-firmware and is never committed:
+  `tools/fetch_firmware.sh` downloads it with pinned SHA-256 sums, and
+  the ISO builds without it (the flyout then says "firmware missing").
+  Use it from the panel's network flyout, from Settings > Network, or
+  with `wifi` (`scan`, `connect`, `disconnect`, `status`, `log save`)
 - A little shell: `help`, `clear`, `echo` (also `> file`), `info`, `mem`,
   `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
   `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `df`,
@@ -248,7 +268,7 @@ understand all of it.
   `input`, `log`, `crash`, `reboot`, `shutdown`; for accounts `whoami`, `id`,
   `su`, `exit`, `sudo`, `chmod`, `chown`, `ls -l`; `clip` for the
   clipboard; `ifconfig` (or `net`), `ping`, `nslookup` (or `host`), `nc`
-  (or `netcat`), `fetch` (or `wget`), `netstat` and `httpd` for the network
+  (or `netcat`), `fetch` (or `wget`), `netstat`, `httpd` and `wifi` for the network
 - **Graphics** (in user mode, `user/gfx/`): a program can take over the
   screen; it draws a whole frame in its own memory and the kernel copies
   only the parts that changed ("dirty rectangles") - no flicker, little
@@ -274,7 +294,8 @@ understand all of it.
   keyboard navigation, today's agenda and a "+ Add event" box that takes
   `14:00 Lunch with Ana`); on the right, in the style of Pear OS's menu bar,
   a **volume** icon (slider, mute, the wheel) and a **network** icon (link,
-  address, router; a toast when the cable comes or goes), a
+  address, router; a toast when the cable comes or goes; Wi-Fi networks
+  with signal bars, a password field, Connect / Disconnect / Forget), a
   **notifications bell**, the keyboard layout, your name and search,
   then a **power button** whose pop-over (after SliTaz's panel menu) has a
   **brightness** slider, shortcuts and Lock / Log off / Restart / Shut
@@ -329,9 +350,10 @@ src/
   drivers/            hardware: screen, serial, timer, PS/2 keyboard and mouse,
                       VMware pointer, PCI, SATA, NVMe, ACPI, usb/ (xHCI,
                       HID keyboards and mice, mass storage), net/ (network
-                      cards: e1000, RTL8168)
+                      cards: e1000, RTL8168; iwl/ the Intel AX201 Wi-Fi)
   net/                the network stack: ARP, IPv4, ICMP, DHCP (SYS_NET);
-                      UDP, TCP, loopback, sockets (SYS_SOCKET)
+                      UDP, TCP, loopback, sockets (SYS_SOCKET); wifi/ the
+                      802.11 station and WPA2
   input/              the input hub, keyboard layouts, keys -> console text
   block/              disks: the block cache, partitions, RAM disks
   fs/                 files: the VFS, FAT32, NTFS and exFAT (read-only),
@@ -493,6 +515,14 @@ Read the files in the order the computer runs them:
 | 119 | `src/net/tcp_test.c`, `ip_test.c` | Testing a protocol: a fake peer that answers segment by segment through a test tap, and a lossy link that drops, doubles and reorders |
 | 120 | `src/lib/dns.h`, `dns.c`, `user/lib/dns_client.c` | **DNS:** names with compression pointers that may only point backwards, CNAME chains, ignoring records nobody asked about, the TTL cache; the resolver's random IDs and ports, retries and TCP fallback |
 | 121 | `user/include/sockets.h`, `user/programs/fetch.c`, `nc.c`, `httpd.c` | **Network programs:** HTTP/1.1 by hand (lengths, chunks, redirects, bounded headers), watching the keyboard and a socket in one loop, a server that a silent client can't stop |
+| 122 | `src/net/wifi/ieee80211.h`, `bss.c` | **802.11 frames:** frame control and the three addresses, information elements read without trusting a length, beacons into a scan list, the RSN element that tells WPA2 from WPA3 |
+| 123 | `src/net/wifi/wpa_crypto.h`, `wpa_crypto.c`, `wpa_crypto_test.c` | **WPA2's cryptography:** PBKDF2 from passphrase to key, the 802.11 PRF, AES key wrap, CCMP (AES-CCM) - each checked against the standards' test vectors |
+| 124 | `src/net/wifi/eapol.h`, `eapol.c` | **The 4-way handshake:** nonces, the MIC that proves both sides know the password, the replay counter, unwrapping the group key |
+| 125 | `src/net/wifi/wifi.h`, `wifi.c`, `simap_test.c` | **The station:** scan, authenticate, associate, handshake as a state machine with deadlines; 802.11 to and from Ethernet (LLC/SNAP); saved networks; testing it all against a simulated access point |
+| 126 | `src/drivers/net/iwl/iwl_fw.h`, `iwl_fw.c` | **Firmware files:** a TLV container read with every length checked; choosing the file from the card's own revision registers |
+| 127 | `src/drivers/net/iwl/iwl.h`, `iwl_trans.c` | **Talking to a Wi-Fi card:** waking it, DMA memory the card may only reach where the driver allows, the context info that starts the firmware, command/TX/RX rings, a time limit on every wait |
+| 128 | `src/drivers/net/iwl/iwl_mvm.c`, `iwl_pcie.c` | **The firmware's commands:** NVM, regulatory domain, MAC/link/station contexts, a scan request, sending and receiving frames; failing cleanly at any step |
+| 129 | `user/programs/wifi.c`, `user/programs/desktop/netstatus.c` | **Wi-Fi for people:** a password read without echo, a flyout laid out by one function that also hit-tests, wiping a password as soon as it is handed over |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -938,7 +968,7 @@ PS/2, only USB input, NVMe and USB disks).
 
 **What it never got** - each a big project of its own, and the reason
 LearnOS stays a learning system rather than one to use every day:
-IPv6, TLS (so no https) and Wi-Fi, USB hubs, writing to NTFS and exFAT, recording sound (and
+IPv6, TLS (so no https), Wi-Fi beyond one card (and WPA3), USB hubs, writing to NTFS and exFAT, recording sound (and
 HDMI audio), real-hardware graphics drivers,
 demand paging and copy-on-write memory, a page cache, POSIX
 compatibility (so no existing Linux or Unix programs run on it), a

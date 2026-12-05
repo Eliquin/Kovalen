@@ -1,0 +1,160 @@
+# Testing Wi-Fi on the Legion 5 (Intel AX201)
+
+LearnOS's Wi-Fi driver was written for the Lenovo Legion 5 15IMH6's
+Intel Wi-Fi 6 AX201, without the card: QEMU can't emulate it. Each
+layer that could be tested in QEMU was tested there: the firmware file
+parser on the real files, the DMA ring layouts, the start-up time limits,
+the whole station side (scan results, open and WPA2 connections,
+the 4-way handshake, data, deauthentication) against a simulated access
+point. The parts that talk to the card itself are written from the
+documented behaviour and have **never run on the hardware**. This guide
+is the first run: what to do, what you should see, and how to send the
+log back.
+
+Wi-Fi can't harm anything else. If a step fails, the driver stops,
+gives the card back its memory and says why in the network flyout. Wired
+networking, the desktop and the disks carry on as before. The driver
+never touches the NVMe disk, and only lets the card read or write memory
+it allocated for it.
+
+## 1. Build the ISO with the firmware
+
+The card needs its firmware, a 1.4 MB program from Intel. It is not in
+git. On the Linux machine that builds LearnOS:
+
+```sh
+tools/fetch_firmware.sh     # downloads 3 firmware files + Intel's licence into firmware/
+make                        # learnos.iso, now with /boot/firmware/*.ucode
+```
+
+The script checks each file's SHA-256 and refuses a file that doesn't
+match. Without `firmware/` the ISO still builds, and the flyout then
+says *"Firmware missing: iwlwifi-QuZ-a0-hr-b0-77.ucode"*.
+
+Write `learnos.iso` to the USB stick the way you did before.
+
+## 2. Boot with a writable USB stick (to save the log)
+
+To save the log to the stick, LearnOS has to be allowed to write to USB
+disks. In Limine's boot menu, select **/LearnOS** and press **E**. Add
+this line under the entry, then press **F10** to boot:
+
+```
+    cmdline: usbdisk=rw
+```
+
+You can also add the line to `limine.conf` before running `make`.
+**Never add `nvme=rw`.** The NVMe disk holds Windows. Wi-Fi doesn't need
+it, and without that option LearnOS can't write to that disk at all.
+
+A second USB stick formatted FAT32 (by Windows is fine) is the simplest
+place for the log. It shows up as `/disk1` or `/disk2`; `mount` lists
+the disks.
+
+## 3. Watch it start
+
+The boot screen shows a line for the Wi-Fi card. A few seconds after the
+desktop appears, open a Terminal (or use the console) and type:
+
+```
+wifi
+```
+
+Expected: `Intel Wi-Fi 6 AX201: not connected`. If you see something
+else, the message says which step stopped. `wifi log` shows each step in
+detail. In order, the lines to look for are:
+
+| Stage | Line in `wifi log` |
+|---|---|
+| PCI | `iwl: PCI 00:14.3 [8086:06f0], BAR0 ..., CSR_HW_REV ...` |
+| Waking the card | `iwl: MAC QuZ (CSR_HW_REV ..., step A), radio HR2 (CSR_HW_RF_ID ...)` |
+| CNVi / RF ids | `iwl: CNVi ..., CRF ..., OTP ..., radio mailbox ...` |
+| Firmware choice | `iwl: firmware iwlwifi-QuZ-a0-hr-b0-77.ucode: ...` |
+| Sections | `iwl: firmware sections: N LMAC, N UMAC, N paging (... KB) in RAM` |
+| Context info | `iwl: starting the firmware (context info at 0x...)` |
+| ALIVE | `iwl: ALIVE: status ..., LMAC .., UMAC .., error logs at ...` |
+| Calibration | `iwl: firmware initialised (calibration done)` |
+| NVM | `iwl: NVM v..: bands 2.4 GHz 5 GHz, antennas TX 3 RX 3, ...` |
+| MAC address | `iwl: MAC address ...` (should match the one Windows shows) |
+| Regulatory | `iwl: regulatory domain ...: N channels, N may send` |
+| Ready | `iwl: ready; N pages of DMA memory in use` |
+
+If it stops early, the last lines say why. Some likely failures:
+
+- **`the card does not answer (registers read all ones)`**: the card is
+  powered off or hidden. Check that Wi-Fi is enabled in the BIOS setup,
+  and that airplane mode was off when Windows shut down.
+- **`the radio is switched off (the Wi-Fi key or switch)`**: press the
+  laptop's airplane-mode key, then `wifi off`, `wifi on`.
+- **`no ALIVE: CSR_INT ...`**: the firmware didn't start. This is the
+  most likely place for a mistake in the driver, and the register
+  values in that line are exactly what is needed to fix it.
+- **`the firmware crashed`** or **`firmware error during command ...`**:
+  the firmware disliked a command. The error-log lines that follow say
+  which one.
+
+`wifi off` and then `wifi on` restarts the card from scratch, as often
+as you like.
+
+## 4. Scan
+
+```
+wifi scan
+```
+
+It takes a few seconds, then lists the networks it heard: bars, channel,
+security. Your home network should appear on 2.4 GHz and/or 5 GHz. WPA3-only
+and enterprise networks are listed as "(not supported)".
+
+## 5. Connect
+
+Use a WPA2-Personal network (most home routers, and phone hotspots set
+to WPA2), or an open one.
+
+```
+wifi connect "Network name"
+```
+
+It asks for the password and shows a `*` for each character. It then
+follows the steps: *connecting*, *checking the password*, *connected*,
+then an address from DHCP. On the desktop, the network icon on the panel
+does the same. Click the icon, pick the network, type the password,
+press **Connect**. When Wi-Fi is the link in use, the panel shows signal
+bars.
+
+Then try:
+
+- `ping 1.1.1.1` and `fetch http://example.org/` (no https: LearnOS has
+  no TLS);
+- `wifi disconnect`, then `wifi connect "Network name"` again (no
+  password needed now: the network was saved);
+- restart LearnOS: it reconnects to the saved network by itself;
+- `wifi forget "Network name"`;
+- in the flyout, a wrong password: it should say the password was wrong;
+- walking away from the router: *"the network is out of reach"*, then it
+  reconnects when you come back.
+
+In Settings > Network, the Wi-Fi card switches the radio on and off and
+lists the saved networks with a **Forget** button each.
+
+## 6. Save the log and send it back
+
+```
+wifi log save /disk1/wifi-log.txt
+```
+
+The file holds the Wi-Fi log, followed by the whole kernel log. Neither
+contains your password: the driver never logs it. Network names and
+access point addresses do appear. Send the file back, together with
+what you did and what you saw.
+
+## What is known to be missing
+
+- WPA3 (SAE), enterprise (802.1X) and WEP networks: listed, not joined.
+- Hidden networks are not listed in the flyout. `wifi connect NAME`
+  looks for one by name (untested).
+- 802.11n/ac/ax rates: data goes at a fixed 802.11a/g rate (12 Mbit/s).
+  It works, but slowly. Encryption is done by the processor, not the card.
+- Power saving: the radio stays fully on.
+- Interrupts: the driver doesn't use the card's interrupts. It polls the
+  card every 2-50 ms, more often while busy.
