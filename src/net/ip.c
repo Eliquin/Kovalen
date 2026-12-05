@@ -770,7 +770,10 @@ void ip_reassembly_expire(uint64_t now_ms)
 {
     uint64_t flags = spin_lock_irqsave(&reassembly_lock);
     for (size_t i = 0; i < IP_REASSEMBLY_SLOTS; i++) {
-        if (slots[i].used && now_ms - slots[i].started_ms >= IP_REASSEMBLY_TIMEOUT) {
+        /* A start "after" now counts as just started, not as ages ago
+         * (unsigned wrap-around): never expire what hasn't begun. */
+        if (slots[i].used && now_ms >= slots[i].started_ms &&
+            now_ms - slots[i].started_ms >= IP_REASSEMBLY_TIMEOUT) {
             COUNT(reassembly_failed);
             slot_free(&slots[i]);
         }

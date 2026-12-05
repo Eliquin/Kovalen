@@ -178,6 +178,23 @@ void tcp_enter_time_wait(struct sock *s)
     sock_wake(s);
 }
 
+/* The tests: end every connection waiting out TIME_WAIT now, as if its
+ * 2*MSL had passed. A leak check that measures across that minute would
+ * otherwise see those sockets freed in the middle of it (K84). */
+void tcp_end_time_wait_for_tests(void)
+{
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    list_for_each_safe(node, &sock_table) {
+        struct sock *s = list_entry(node, struct sock, node);
+        if (s->type != SOCKET_STREAM || s->tcp.state != SOCKET_STATE_TIME_WAIT)
+            continue;
+        kobject_get(&s->object);
+        tcp_enter_closed(s, 0);
+        kobject_put(&s->object);
+    }
+    spin_unlock_irqrestore(&inet_lock, flags);
+}
+
 static bool synchronized(uint32_t state)
 {
     return state != SOCKET_STATE_CLOSED && state != SOCKET_STATE_LISTEN &&

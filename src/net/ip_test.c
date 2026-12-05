@@ -195,24 +195,28 @@ KTEST(ip_reassembly_is_bounded_and_times_out)
     fill();
     ip_reassembly_flush();
     size_t length;
+    /* Times near the real clock, never ahead of it: the network thread
+     * expires slots by the real uptime every 100 ms, so a made-up time
+     * like "20 ms" would look minutes old to it (K85). */
+    uint64_t base = timer_uptime_ms() - 50;
     /* More half-done datagrams than slots: the oldest goes, the rest stay. */
     for (uint16_t id = 20; id < 20 + IP_REASSEMBLY_SLOTS + 1; id++)
-        KCHECK(feed(id, data, 0, 8, true, id, &length) == NULL);
+        KCHECK(feed(id, data, 0, 8, true, base + (id - 20), &length) == NULL);
     KCHECK_EQ(ip_reassembly_pending(), IP_REASSEMBLY_SLOTS);
     /* The oldest (20) was thrown away: its last piece completes nothing... */
-    KCHECK(feed(20, data, 8, 8, false, 100, &length) == NULL);
+    KCHECK(feed(20, data, 8, 8, false, base + 40, &length) == NULL);
     /* ...while the newest (24) still completes. */
-    uint8_t *whole = feed(20 + IP_REASSEMBLY_SLOTS, data, 8, 8, false, 100, &length);
+    uint8_t *whole = feed(20 + IP_REASSEMBLY_SLOTS, data, 8, 8, false, base + 40, &length);
     KCHECK(whole != NULL);
     kfree(whole);
     /* Unfinished ones are forgotten after the timeout, not before. */
     ip_reassembly_flush();
-    KCHECK(feed(30, data, 0, 8, true, 1000, &length) == NULL);
-    ip_reassembly_expire(1000 + IP_REASSEMBLY_TIMEOUT - 1);
+    KCHECK(feed(30, data, 0, 8, true, base, &length) == NULL);
+    ip_reassembly_expire(base + IP_REASSEMBLY_TIMEOUT - 1);
     KCHECK_EQ(ip_reassembly_pending(), 1);
-    ip_reassembly_expire(1000 + IP_REASSEMBLY_TIMEOUT);
+    ip_reassembly_expire(base + IP_REASSEMBLY_TIMEOUT);
     KCHECK_EQ(ip_reassembly_pending(), 0);
-    KCHECK(feed(30, data, 8, 8, false, 1000 + IP_REASSEMBLY_TIMEOUT, &length) == NULL);
+    KCHECK(feed(30, data, 8, 8, false, base + IP_REASSEMBLY_TIMEOUT, &length) == NULL);
     ip_reassembly_flush();
 }
 

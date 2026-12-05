@@ -15,6 +15,7 @@
 #include "sched/thread.h"
 #include "sync/futex.h"
 #include "mm/leakcheck.h"
+#include "net/inet.h"
 #include "arch/x86_64/smp.h"
 #include "drivers/timer.h"
 #include "lib/errno.h"
@@ -94,6 +95,9 @@ KTEST(many_processes_and_threads_give_back_all_kernel_memory)
     const char *many[] = { "threadtest", "many", "300" };
     const char *quick[] = { "spin", "1" };
     struct mem_snapshot idle, before, after;
+    /* Earlier tests leave TCP connections in TIME_WAIT (60 s): ended
+     * now, so none is freed in the middle of this measurement (K84). */
+    tcp_end_time_wait_for_tests();
     mem_snapshot_now(&idle);
     /* A warm-up round: the heap's caches grow once and stay. */
     KCHECK_EQ(run_as(many, 3, &user), 0);
@@ -114,6 +118,7 @@ KTEST(many_processes_and_threads_give_back_all_kernel_memory)
             if (ps[i] != NULL)
                 KCHECK_EQ(finish(ps[i], 30000), 0);
     }
+    tcp_end_time_wait_for_tests();      /* none of ours, but be sure */
     KCHECK(mem_settle_like(&before, 10000, &after));
     KCHECK_EQ(after.threads, before.threads);
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);

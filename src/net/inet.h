@@ -335,6 +335,8 @@ uint32_t tcp_receive_window(struct sock *s);
 uint32_t tcp_isn(uint32_t local, uint16_t local_port, uint32_t remote, uint16_t remote_port);
 void tcp_enter_closed(struct sock *s, int error);
 void tcp_enter_time_wait(struct sock *s);
+/* The tests: end every TIME_WAIT connection now (K84; takes inet_lock). */
+void tcp_end_time_wait_for_tests(void);
 bool tcp_has_unsent_fin(struct sock *s);
 
 /* Tunables (the tests shorten some). */
