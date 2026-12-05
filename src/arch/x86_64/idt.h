@@ -15,7 +15,7 @@ struct interrupt_frame {
     uint64_t rbp, rdi, rsi, rdx, rcx, rbx, rax;
 
     /* pushed by our stub */
-    uint64_t vector;        /* interrupt number 0-47 */
+    uint64_t vector;        /* interrupt number 0-239 or 255 */
     uint64_t error_code;    /* from the CPU, or 0    */
 
     /* pushed automatically by the CPU */

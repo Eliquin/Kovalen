@@ -2,9 +2,10 @@
  * idt.c - set up the Interrupt Descriptor Table (IDT) and handle interrupts.
  *
  * The IDT is a table with up to 256 entries. Entry N tells the CPU: "when
- * interrupt number N happens, jump to THIS address". We fill in entries 0-47
- * with the stubs from interrupts.asm. All of them end up calling
- * interrupt_handler() below, which decides what to do based on the number.
+ * interrupt number N happens, jump to THIS address". We fill in entries
+ * 0-239 with the stubs from interrupts.asm (vectors.h says who uses
+ * which). All of them end up calling interrupt_handler() below, which
+ * decides what to do based on the number.
  */
 #include <stdint.h>
 #include "arch/x86_64/idt.h"
@@ -18,6 +19,8 @@
 #include "arch/x86_64/percpu.h"
 #include "arch/x86_64/vectors.h"
 #include "arch/x86_64/smp.h"
+#include "arch/x86_64/lapic.h"
+#include "arch/x86_64/irq_vector.h"
 #include "sync/spinlock.h"
 #include "mm/vmm.h"
 #include "mm/fault.h"
@@ -415,6 +418,7 @@ void interrupt_handler(struct interrupt_frame *frame)
         if (pic_is_spurious(irq))
             return;
 
+        irq_vector_count_legacy(irq);       /* for irq_stats_snapshot */
         this_cpu_irq_enter();
         raw_spin_lock(&handlers_lock);      /* interrupts are off here */
         irq_handler_t handler = irq_handlers[irq];
@@ -468,6 +472,20 @@ void interrupt_handler(struct interrupt_frame *frame)
         sched_irq_exit();
         if ((frame->cs & 3) == 3)
             process_return_to_user_check(frame);     /* kill, suspend, signals */
+        return;
+    }
+
+    /* Interrupts by message (MSI, MSI-X, the IOMMU's faults): the vector
+     * names its handler (irq_vector.c). Edge-triggered, so the EOI simply
+     * follows the handler. */
+    if (n >= VECTOR_DYNAMIC_FIRST && n <= VECTOR_DYNAMIC_LAST) {
+        this_cpu_irq_enter();
+        irq_vector_dispatch((uint8_t)n);
+        lapic_eoi();
+        this_cpu_irq_exit();
+        sched_irq_exit();
+        if ((frame->cs & 3) == 3)
+            process_return_to_user_check(frame);
         return;
     }
 

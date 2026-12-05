@@ -46,7 +46,7 @@ extern smap_enabled            ; user_mode.c: true once SMAP is on
 extern interrupt_handler        ; the C function in idt.c
 
 %define MSR_GS_BASE 0xC0000101
-%define VECTOR_STUB_COUNT 51   ; vectors.h
+%define VECTOR_STUB_COUNT 240  ; vectors.h
 
 ; -----------------------------------------------------------------------------
 ; Some exceptions make the CPU push an extra "error code" (e.g. a page fault
@@ -120,7 +120,8 @@ STUB_WITH_ERROR 30              ; security exception
 STUB_NO_ERROR   31              ; (reserved)
 
 ; Hardware interrupts (IRQ 0-15), moved to numbers 32-47 by pic.c, then
-; the local APIC's own vectors 48-50 (vectors.h).
+; the local APIC's own vectors 48-50, then (after a few unused ones) the
+; vectors handed out to message-signalled interrupts, 64-239 (vectors.h).
 %assign i 32
 %rep VECTOR_STUB_COUNT - 32
     STUB_NO_ERROR i
