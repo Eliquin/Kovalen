@@ -148,7 +148,7 @@ static void build_rows(void)
     if (start.view == VIEW_MAIN) {
         bool any_pinned = false;
         for (int i = 0; i < app_count; i++)
-            if (apps[i].pinned) {
+            if (app_pinned(i)) {
                 add_row(ROW_APP, i, NULL, ROW_BIG);
                 any_pinned = true;
             }
@@ -156,7 +156,7 @@ static void build_rows(void)
         int n = apps_recent(recent, 6);
         bool separator = false;
         for (int k = 0; k < n; k++) {
-            if (apps[recent[k]].pinned)
+            if (app_pinned(recent[k]))
                 continue;
             if (!separator && any_pinned) {
                 add_row(ROW_SEPARATOR, 0, NULL, 9);

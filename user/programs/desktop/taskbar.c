@@ -121,7 +121,7 @@ static void build_groups(void)
 {
     group_count = 0;
     for (int a = 0; a < app_count; a++) {
-        if (!apps[a].pinned)
+        if (!app_pinned(a))
             continue;
         memset(&groups[group_count], 0, sizeof groups[0]);
         groups[group_count].app = a;

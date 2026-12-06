@@ -133,6 +133,28 @@ struct app {
 extern const struct app apps[];
 extern const int app_count;
 
+/* Pinned apps and the launcher's stacks (stacks.c), saved per user. */
+#define STACK_MAX       8
+#define STACK_APPS_MAX  16
+#define STACK_NAME_MAX  32
+struct stack {
+    char name[STACK_NAME_MAX];
+    int  apps[STACK_APPS_MAX];          /* apps[] indexes                  */
+    int  count;
+};
+extern struct stack app_stacks[STACK_MAX];
+extern int app_stack_count;
+void stacks_load(void);
+bool app_pinned(int app);
+bool app_pinnable(int app);             /* a program, not a desktop window */
+void app_set_pinned(int app, bool on);
+int  stack_of(int app);                 /* its stack, or -1                */
+int  stack_create(int a, int b);        /* b may be -1; the new index or -1 */
+bool stack_add(int stack, int app);     /* moves it out of another stack   */
+void stack_remove_app(int app);
+void stack_delete(int stack);           /* its apps go back to the top     */
+void stack_rename(int stack, const char *name);
+
 /* Start app `index` (with an extra argument, e.g. a file, or NULL).
  * Shows a message if it can't. */
 void app_launch(int index, const char *argument);

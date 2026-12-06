@@ -472,7 +472,7 @@ static struct gfx_rect wl_build(void)
         wl.entries[wl.count++] = (struct wl_entry){ list[i], list[i]->app, { 0, 0, 0, 0 } };
     wl.windows = wl.count;
     for (int a = 0; a < app_count && wl.count < WL_MAX; a++) {
-        if (!apps[a].pinned)
+        if (!app_pinned(a))
             continue;
         bool running = false;
         for (int i = 0; i < n; i++)
@@ -624,7 +624,7 @@ static void wl_close_window(int i)
         window_ask_close(wl.entries[i].window);
 }
 
-enum { WLM_SWITCH, WLM_MINIMIZE, WLM_NEW, WLM_SEPARATOR, WLM_CLOSE, WLM_COUNT };
+enum { WLM_SWITCH, WLM_MINIMIZE, WLM_NEW, WLM_PIN, WLM_SEPARATOR, WLM_CLOSE, WLM_COUNT };
 
 static void window_menu_chosen(int index, void *context)
 {
@@ -635,9 +635,21 @@ static void window_menu_chosen(int index, void *context)
     case WLM_SWITCH:   window_activate(w); break;
     case WLM_MINIMIZE: window_minimize(w); break;
     case WLM_NEW:      app_launch(w->app, NULL); break;
+    case WLM_PIN:      app_set_pinned(w->app, !app_pinned(w->app)); break;
     case WLM_CLOSE:    window_ask_close(w); break;
     default:          break;
     }
+}
+
+enum { PM_OPEN, PM_UNPIN, PM_COUNT };
+
+static void pinned_menu_chosen(int index, void *context)
+{
+    int app = (int)(uintptr_t)context;
+    if (index == PM_OPEN)
+        app_launch(app, NULL);
+    else if (index == PM_UNPIN)
+        app_set_pinned(app, false);
 }
 
 static void wl_menu(int i, int32_t x, int32_t y)
@@ -646,10 +658,13 @@ static void wl_menu(int i, int32_t x, int32_t y)
         return;
     struct window *w = wl.entries[i].window;
     if (w == NULL) {
-        /* A pinned app: just start it. */
-        int app = wl.entries[i].app;
-        popup_close();
-        app_launch(app, NULL);
+        /* A pinned app that isn't running: open it, or unpin it. */
+        const struct menu_item items[PM_COUNT] = {
+            [PM_OPEN]  = { "Open", false, true },
+            [PM_UNPIN] = { "Unpin from the panel", false, false },
+        };
+        menu_open(x, y, false, items, PM_COUNT, pinned_menu_chosen,
+                  (void *)(uintptr_t)wl.entries[i].app);
         return;
     }
     bool can_new = w->app >= 0 && apps[w->app].internal == NULL;
@@ -657,6 +672,8 @@ static void wl_menu(int i, int32_t x, int32_t y)
         [WLM_SWITCH]    = { "Switch to", false, true },
         [WLM_MINIMIZE]  = { "Minimize", w->minimized, false },
         [WLM_NEW]       = { "New window", !can_new, false },
+        [WLM_PIN]       = { app_pinned(w->app) ? "Unpin from the panel" : "Pin to the panel",
+                            !app_pinnable(w->app), false },
         [WLM_SEPARATOR] = { NULL, false, false },
         [WLM_CLOSE]     = { "Close", false, false },
     };
