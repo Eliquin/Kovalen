@@ -424,7 +424,7 @@ void draw_status_dot(struct gfx_surface *s, float cx, float cy, uint32_t color);
 enum icon_kind {
     ICON_APPEARANCE, ICON_WALLPAPER, ICON_DISPLAY, ICON_NOTIFICATIONS, ICON_NETWORK,
     ICON_SOUND, ICON_KEYBOARD, ICON_MOUSE, ICON_USERS, ICON_LOCK, ICON_DATETIME,
-    ICON_STORAGE, ICON_ABOUT,
+    ICON_STORAGE, ICON_ABOUT, ICON_SECURITY,
 };
 void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t size,
                         enum icon_kind kind);
@@ -479,7 +479,7 @@ struct page {
 
 extern const struct page page_appearance, page_wallpaper, page_display, page_notifications,
                          page_network, page_sound, page_keyboard, page_mouse, page_users,
-                         page_lock, page_datetime, page_storage, page_about;
+                         page_lock, page_security, page_datetime, page_storage, page_about;
 
 /* The app's shared state (main.c). */
 struct app_state {

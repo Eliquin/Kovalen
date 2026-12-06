@@ -60,7 +60,7 @@ struct app_state app;
 static const struct page *const pages[] = {
     &page_appearance, &page_wallpaper, &page_display, &page_notifications,
     &page_network, &page_sound, &page_keyboard, &page_mouse,
-    &page_users, &page_lock,
+    &page_users, &page_lock, &page_security,
     &page_datetime, &page_storage, &page_about,
 };
 #define PAGE_COUNT ((int)(sizeof pages / sizeof pages[0]))

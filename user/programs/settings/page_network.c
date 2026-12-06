@@ -37,9 +37,11 @@
  * are answered - the ports it lets in (each with a Remove button), and
  * what it has dropped. Everyone may look; only root may change it (the
  * kernel checks: NET_FW_SET and NET_FW_REMOVE answer -EPERM to anyone
- * else), so for others the switches and buttons are greyed out. Rules
- * are added in the Terminal ("firewall allow tcp 22"): typing a rule is
- * what a command line is good at, and the page says so.
+ * else), so for others the switches and buttons are greyed out. Root
+ * adds a rule with "Add Port..." (a sheet: TCP or UDP, a port or range,
+ * and optionally the one network it may come from); the sheet builds the
+ * same text as "firewall allow tcp 22" and checks it with
+ * net_fw_rule_parse, so both accept exactly the same rules.
  *
  * The address can't be CHANGED: Kovalen takes it from DHCP and has no
  * way to set one by hand yet.
@@ -47,7 +49,16 @@
 #include "settingsapp.h"
 #include "sockets.h"
 
-enum { ID_TEST = 1, ID_WIFI, ID_FORGET, ID_FW_ENABLE, ID_FW_PING, ID_FW_REMOVE };
+enum { ID_TEST = 1, ID_WIFI, ID_FORGET, ID_FW_ENABLE, ID_FW_PING, ID_FW_REMOVE, ID_FW_ADD,
+       ID_SHEET_PROTO, ID_SHEET_PORT, ID_SHEET_FROM, ID_SHEET_OK, ID_SHEET_CANCEL };
+
+/* The "Add Port" sheet. */
+static struct {
+    bool              open;
+    int               protocol;         /* 0 TCP, 1 UDP */
+    struct text_field port, from;
+    char              error[120];
+} add;
 
 static struct net_status status;
 static bool have_status;
@@ -373,6 +384,13 @@ static int32_t draw_firewall(struct gfx_surface *s, int32_t x, int32_t y, int32_
         y += ROW_H;
     }
     y = card.y + card.h + GAP_AFTER_CARD;
+    /* For root a button; for others greyed out (the anchor is there for
+     * search either way). */
+    int32_t aw = button_width("Add Port...") + 8;
+    ui_button(s, gfx_rect_make(x + w - aw, y, aw, LOOK_BUTTON_H), ID_FW_ADD, 0, "Add Port...",
+              BUTTON_NORMAL, fw_root);
+    anchor_add("Add Port", gfx_rect_make(x, y, w, LOOK_BUTTON_H));
+    y += LOOK_BUTTON_H + 10;
     if (fw_error[0])
         y = draw_note(s, x, y, w, fw_error) + 8;
     char counts[3][32], text[400];
@@ -384,9 +402,9 @@ static int32_t draw_firewall(struct gfx_surface *s, int32_t x, int32_t y, int32_
              "The rules are kept in %s.%s%s",
              counts[0], counts[1], counts[2], fw.store[0] ? fw.store : "memory only",
              (fw.flags & NET_FW_UNSAVED) ? " (Not saved yet.)" : "",
-             fw_root ? " To let a port in, type 'firewall allow tcp 22' (say) in the Terminal."
-                     : " Only root can change the firewall: in the Terminal, as root, "
-                       "'firewall allow tcp 22' lets a port in.");
+             fw_root ? ""
+                     : " Only root can change the firewall (log in as root, or in the "
+                       "Terminal, as root: 'firewall allow tcp 22').");
     y = draw_note(s, x, y, w, text) + 8;
     return y + GAP_SECTION - GAP_AFTER_CARD;
 }
@@ -536,9 +554,129 @@ static void firewall_result(int err)
         snprintf(fw_error, sizeof fw_error, "That didn't work: %s.", error_name(err));
 }
 
+/* ---- the Add Port sheet ---- */
+
+static void open_add(void)
+{
+    memset(&add, 0, sizeof add);
+    add.open = true;
+    control_focus(ID_SHEET_PORT, 0);
+}
+
+static bool sheet_open(void)
+{
+    return add.open;
+}
+
+static void close_sheet(void)
+{
+    add.open = false;
+    app_redraw();
+}
+
+static void submit_add(void)
+{
+    char text[FIELD_MAX * 2 + 16];
+    snprintf(text, sizeof text, "%s %s%s%s", add.protocol ? "udp" : "tcp", add.port.text,
+             add.from.length ? " from " : "", add.from.text);
+    struct net_fw_rule rule;
+    if (add.port.length == 0 || !net_fw_rule_parse(text, &rule)) {
+        strlcpy(add.error, "Give a port (1-65535) or a range like 5000-5010, and, if you "
+                "like, a network like 192.168.1.0/24 or one address.", sizeof add.error);
+        app_redraw();
+        return;
+    }
+    int err = firewall_add(&rule);
+    if (err == 0) {
+        add.open = false;
+        fw_error[0] = '\0';
+        char shown[NET_FW_RULE_TEXT_MAX];
+        net_fw_rule_format(&rule, shown, sizeof shown);
+        app_toast(false, "Allowed in: %s.", shown);
+    } else if (err == -EEXIST) {
+        strlcpy(add.error, "That port is already allowed.", sizeof add.error);
+    } else if (err == -ENOSPC) {
+        snprintf(add.error, sizeof add.error, "The firewall holds %d rules at most; remove "
+                 "one first.", NET_FW_RULES_MAX);
+    } else if (err == -EPERM) {
+        strlcpy(add.error, "Only root may change the firewall.", sizeof add.error);
+    } else {
+        snprintf(add.error, sizeof add.error, "That didn't work: %s.", error_name(err));
+    }
+    read_firewall();
+    app_redraw();
+}
+
+static void draw_sheet(struct gfx_surface *s, struct gfx_rect panel)
+{
+    int32_t height = 330 + (add.error[0] ? 44 : 0);
+    struct gfx_rect box = draw_sheet_box(s, panel, 420, height, "Allow a Port In");
+    int32_t x = box.x + 22, w = box.w - 44, y = box.y + 54;
+    static const char *const protocols[] = { "TCP", "UDP" };
+    gfx_draw_text(s, fonts.normal, x, y + 6, "Kind", COLOR_TEXT_2);
+    ui_segmented(s, x + w, y + 14, ID_SHEET_PROTO, protocols, 2, add.protocol, true);
+    y += 40;
+    gfx_draw_text(s, fonts.normal, x, y, "Port or range", COLOR_TEXT_2);
+    y += fonts.normal->line_height + 4;
+    ui_field(s, gfx_rect_make(x, y, w, 32), ID_SHEET_PORT, &add.port, "e.g. 22 or 5000-5010",
+             true);
+    y += 44;
+    gfx_draw_text(s, fonts.normal, x, y, "Only from (leave empty: from anywhere)", COLOR_TEXT_2);
+    y += fonts.normal->line_height + 4;
+    ui_field(s, gfx_rect_make(x, y, w, 32), ID_SHEET_FROM, &add.from, "e.g. 192.168.1.0/24",
+             true);
+    y += 44;
+    if (add.error[0]) {
+        y += gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(x, y, w, 40), add.error,
+                                   GFX_ALIGN_LEFT, COLOR_DANGER) + 6;
+    }
+    y = draw_note(s, x - 2, y, w + 4, "Programs listening on that port can then be reached "
+                  "from the network. The rule is saved for the next start.") + 8;
+    int32_t ok_w = button_width("Allow") + 8, cancel_w = button_width("Cancel") + 8;
+    int32_t right = x + w;
+    ui_button(s, gfx_rect_make(right - ok_w, y, ok_w, 32), ID_SHEET_OK, 0, "Allow",
+              BUTTON_PRIMARY, true);
+    ui_button(s, gfx_rect_make(right - ok_w - 10 - cancel_w, y, cancel_w, 32), ID_SHEET_CANCEL,
+              0, "Cancel", BUTTON_NORMAL, true);
+}
+
+static bool key(const struct input_event *e)
+{
+    if (!add.open || e->action == KEY_ACTION_RELEASE)
+        return false;
+    if (e->key == KEY_ENTER || e->key == KEY_KP_ENTER) {
+        if (controls.focus_id == ID_SHEET_PORT) {
+            control_focus(ID_SHEET_FROM, 0);
+            return true;
+        }
+        if (controls.focus_id == ID_SHEET_FROM) {
+            submit_add();
+            return true;
+        }
+        return false;
+    }
+    if (controls.focus_id == ID_SHEET_PORT)
+        return field_key(&add.port, e);
+    if (controls.focus_id == ID_SHEET_FROM)
+        return field_key(&add.from, e);
+    return false;
+}
+
 static void activate(int id, int value)
 {
     switch (id) {
+    case ID_FW_ADD:
+        open_add();
+        break;
+    case ID_SHEET_PROTO:
+        add.protocol = value == 1;
+        break;
+    case ID_SHEET_OK:
+        submit_add();
+        break;
+    case ID_SHEET_CANCEL:
+        add.open = false;
+        break;
     case ID_TEST:
         start_test();
         break;
@@ -577,11 +715,15 @@ const struct page page_network = {
                 "Wi-Fi|Wireless=Wi-Fi|Known networks|Saved networks=Known networks|"
                 "Forget=Known networks|SSID=Known networks|Link speed|DHCP=Address from|Subnet mask|Driver|Received|Sent|"
                 "Firewall|Ports=Allowed ports|Allowed ports|Open port=Allowed ports|"
-                "Answer pings|Security=Firewall",
+                "Answer pings|Security=Firewall|Add Port|Allow a port=Add Port",
     .icon = ICON_NETWORK,
     .enter = enter,
     .draw = draw,
     .activate = activate,
+    .key_press = key,
+    .sheet_open = sheet_open,
+    .draw_sheet = draw_sheet,
+    .close_sheet = close_sheet,
     .tick = tick,
     .work = work,
 };

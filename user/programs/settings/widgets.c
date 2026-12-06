@@ -468,7 +468,7 @@ void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t siz
         [ICON_STORAGE]    = 0xFF5F7C8A, [ICON_ABOUT]     = 0xFF3A9B5C,
         [ICON_NOTIFICATIONS] = 0xFFD9483B, [ICON_NETWORK] = 0xFF2F8FE0,
         [ICON_SOUND]      = 0xFFE0457B, [ICON_MOUSE]     = 0xFF6E7A86,
-        [ICON_LOCK]       = 0xFF4A6FA5,
+        [ICON_LOCK]       = 0xFF4A6FA5, [ICON_SECURITY]  = 0xFF2E8B57,
     };
     const uint32_t white = gfx_rgb(0xFF, 0xFF, 0xFF);
     gfx_fill_round_rect(s, gfx_rect_make(x, y, size, size), size / 4, tiles[kind]);
@@ -593,6 +593,17 @@ void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t siz
         gfx_fill_round_rect(s, gfx_rect_make((int32_t)PX(5.3), (int32_t)PY(9.3), (int32_t)U(9.4),
                                              (int32_t)U(7)), (int32_t)U(1.4), white);
         gfx_fill_circle(s, PX(10), PY(12.8), U(1.1), tiles[kind]);
+        break;
+    case ICON_SECURITY:
+        /* A shield with a check mark. */
+        LINE(5, 5.5, 10, 4, 1.5);
+        LINE(10, 4, 15, 5.5, 1.5);
+        LINE(5, 5.5, 5.4, 10.5, 1.5);
+        LINE(15, 5.5, 14.6, 10.5, 1.5);
+        LINE(5.4, 10.5, 10, 16, 1.5);
+        LINE(14.6, 10.5, 10, 16, 1.5);
+        LINE(7.6, 10, 9.4, 11.8, 1.6);
+        LINE(9.4, 11.8, 12.6, 8.2, 1.6);
         break;
     }
 }

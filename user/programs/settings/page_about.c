@@ -20,6 +20,9 @@
  *   network           SYS_NET's NET_INFO: the first adapter's name
  *   sound             SYS_AUDIO's AUDIO_INFO: the codec, or "none"
  *   running for       the uptime clock
+ *   this start        SYS_HWINFO's HWINFO_SYSTEM (version 3): Secure Boot
+ *                     as the firmware said, the kernel's own check of the
+ *                     boot files, and the boot menu entry's options
  *
  * All the values are put into words by compose() into one table; the
  * page is redrawn once a second only if a word changed (the uptime does,
@@ -249,8 +252,62 @@ static uint64_t work(uint64_t now)
     return UINT64_MAX;
 }
 
+/* "This start": how the machine booted (read once per visit). */
+static char boot_secure[96], boot_files[96], boot_options[HWINFO_BOOT_OPTIONS_MAX + 32];
+
+static void read_boot(void)
+{
+    static struct hwinfo_system sys;    /* ~3.5 KB: not on the stack */
+    memset(&sys, 0, sizeof sys);
+    long rc = hwinfo(HWINFO_SYSTEM, &sys, sizeof sys, 0);
+    if (rc < 0) {
+        strlcpy(boot_secure, "Not known", sizeof boot_secure);
+        strlcpy(boot_files, "Not known", sizeof boot_files);
+        strlcpy(boot_options, "Not known", sizeof boot_options);
+        return;
+    }
+    switch (sys.secure_boot) {
+    case HWINFO_SECURE_BOOT_ON:
+        strlcpy(boot_secure, sys.shim_validation == 0
+                ? "On (but shim's own checks are switched off)"
+                : "On: the firmware checked the boot loader", sizeof boot_secure);
+        break;
+    case HWINFO_SECURE_BOOT_OFF:        strlcpy(boot_secure, "Off", sizeof boot_secure); break;
+    case HWINFO_SECURE_BOOT_SETUP_MODE:
+        strlcpy(boot_secure, "Off (setup mode: no platform key)", sizeof boot_secure);
+        break;
+    case HWINFO_SECURE_BOOT_NOT_UEFI:
+        strlcpy(boot_secure, "None (started by a BIOS)", sizeof boot_secure);
+        break;
+    default:
+        strlcpy(boot_secure, "Not known", sizeof boot_secure);
+        break;
+    }
+    switch (sys.boot_hashes) {
+    case HWINFO_BOOT_HASH_OK:
+        snprintf(boot_files, sizeof boot_files, "All %u matched their hashes",
+                 sys.boot_files_checked);
+        break;
+    case HWINFO_BOOT_HASH_FAILED:
+        snprintf(boot_files, sizeof boot_files, "%u left out (changed or not listed)",
+                 sys.boot_files_mismatched + sys.boot_files_unlisted);
+        break;
+    default:
+        strlcpy(boot_files, "Not checked (no list of hashes)", sizeof boot_files);
+        break;
+    }
+    sys.boot_options[sizeof sys.boot_options - 1] = '\0';
+    if (sys.h.version < 3)
+        strlcpy(boot_options, "Not known (an older kernel)", sizeof boot_options);
+    else if (sys.boot_options[0] == '\0')
+        strlcpy(boot_options, "None (the normal entry)", sizeof boot_options);
+    else
+        strlcpy(boot_options, sys.boot_options, sizeof boot_options);
+}
+
 static void enter(void)
 {
+    read_boot();
     if (cpu_model[0] == '\0')
         read_cpu_model();
     if (info_state == INFO_FAILED)
@@ -345,7 +402,16 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
                   "Memory is what Kovalen manages - a little less than the virtual machine "
                   "has, as the firmware and the kernel keep some. The Task Manager shows "
                   "what each program uses; in the Terminal, 'info', 'mem' and 'cpus' tell "
-                  "more. Storage shows the disks' space.");
+                  "more. Storage shows the disks' space.") + GAP_SECTION;
+
+    /* How this start was checked. */
+    y = draw_heading(s, x, y, w, "This start");
+    anchor_add("Secure Boot", gfx_rect_make(x, y, w, ROW_H));
+    const char *boot_labels[] = { "Secure Boot", "Boot files", "Boot options" };
+    const char *boot_values[] = { boot_secure, boot_files, boot_options };
+    y = draw_table(s, x, y, w, boot_labels, boot_values, 3);
+    y = draw_note(s, x, y, w, "Boot options are the boot menu entry's (safe mode, writing "
+                  "to USB disks...). Docs: docs/SECURE_BOOT.md.");
     return y - area.y;
 }
 
@@ -385,7 +451,8 @@ const struct page page_about = {
                 "Virtual machine=Machine|Processor|CPU=Processor|Cores=Processor cores|"
                 "Memory|RAM=Memory|Screen|Resolution=Screen|Disks|Network adapter|"
                 "Sound device|Uptime=Running for|Running for|Programs|Kernel log|"
-                "System=This computer",
+                "System=This computer|Secure Boot|Boot options=Secure Boot|"
+                "Boot files=Secure Boot|This start=Secure Boot",
     .icon = ICON_ABOUT,
     .enter = enter,
     .draw = draw,

@@ -540,7 +540,8 @@ static void test_anchors(void)
 {
     static const struct page *const all[] = {
         &page_appearance, &page_wallpaper, &page_display, &page_notifications, &page_network,
-        &page_sound, &page_keyboard, &page_mouse, &page_users, &page_lock, &page_datetime,
+        &page_sound, &page_keyboard, &page_mouse, &page_users, &page_lock, &page_security,
+        &page_datetime,
         &page_storage, &page_about,
     };
     struct gfx_surface surface;
