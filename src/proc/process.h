@@ -244,6 +244,8 @@ struct process {
      * Lets the session tell "the user ended the desktop from a task
      * manager" (start it again) from "the user left it" (session.c). */
     int64_t            ended_by;
+    /* K14: bytes through its file and socket calls (PROCESS_IO_*), atomic. */
+    uint64_t           io_bytes[4];
     /* Its console when it runs in a terminal window (proc/terminal.h),
      * else NULL (the real console). Inherited at spawn - from the parent,
      * or from the kernel thread that starts it (a terminal's shell) - and
@@ -566,6 +568,12 @@ int  process_get_details(int64_t pid, const struct cred *asker, struct process_d
 /* The private memory of every program together, in pages (SYS_STATS's
  * memory breakdown). Shared memory is not in it: shm_total_pages(). */
 size_t process_private_pages_total(void);
+
+/* K14: count `bytes` (if > 0) of file or network traffic for the calling
+ * program; nothing for a kernel thread. */
+enum { PROCESS_IO_FILE_READ, PROCESS_IO_FILE_WRITTEN, PROCESS_IO_NET_RECEIVED,
+       PROCESS_IO_NET_SENT };
+void process_count_io(unsigned kind, int64_t bytes);
 
 /*
  * K94: when RAM runs out at a program's first touch, which program to

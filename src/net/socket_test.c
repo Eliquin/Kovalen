@@ -18,6 +18,7 @@
 #include "lib/format.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "mm/kheap.h"
 
 #define WAIT_UNTIL(condition, ms) ({                                         \
     uint64_t wait_end_ = timer_uptime_ms() + (ms);                           \
@@ -42,6 +43,17 @@ KTEST(sockettest_program_passes_as_an_ordinary_user)
     KCHECK_EQ(process_spawn_as("sockettest", argv, 1, NULL, "/", 0, &user, &p), 0);
     int code = -1;
     process_wait(p, &code, false, WAIT_FOREVER);
+    /* K14: its megabyte went out and came back in, counted both ways;
+     * no file traffic. */
+    struct process_details *d = kmalloc(sizeof *d);
+    struct cred root = CRED_ROOT;
+    KCHECK(d != NULL && process_get_details(process_pid(p), &root, d) == 0);
+    if (d != NULL) {
+        KCHECK(d->net_sent_bytes >= (1u << 20));
+        KCHECK(d->net_received_bytes >= (1u << 20));
+        KCHECK(!(d->flags & PROCESS_DETAIL_IO_HIDDEN));
+        kfree(d);
+    }
     process_release(p);
     tcp_msl_ms = saved_msl;
     KCHECK_EQ(code, 0);

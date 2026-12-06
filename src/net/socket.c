@@ -1123,6 +1123,13 @@ static int64_t sys_random(uint64_t out, uint64_t size)
     return copy_to_user((void *)out, bytes, size) < 0 ? -EFAULT : 0;
 }
 
+/* K14: the caller's network byte counts (proc/process.h). */
+static int64_t counted(unsigned kind, int64_t result)
+{
+    process_count_io(kind, result);
+    return result;
+}
+
 /* One operation on a socket the caller holds. */
 static int64_t socket_op(struct sock *s, uint64_t op, uint64_t a2, uint64_t a3, uint64_t a4)
 {
@@ -1143,17 +1150,17 @@ static int64_t socket_op(struct sock *s, uint64_t op, uint64_t a2, uint64_t a3, 
             return err;
         return sock_connect(s, address, port);
     case SOCKET_SEND:
-        return sys_send(s, a2, a3, 0, 0);
+        return counted(PROCESS_IO_NET_SENT, sys_send(s, a2, a3, 0, 0));
     case SOCKET_SENDTO:
         if ((err = read_address(a4, &address, &port)) < 0)
             return err;
         if (address == 0)
             return -EINVAL;
-        return sys_send(s, a2, a3, address, port);
+        return counted(PROCESS_IO_NET_SENT, sys_send(s, a2, a3, address, port));
     case SOCKET_RECV:
-        return sys_recv(s, a2, a3, 0);
+        return counted(PROCESS_IO_NET_RECEIVED, sys_recv(s, a2, a3, 0));
     case SOCKET_RECVFROM:
-        return sys_recv(s, a2, a3, a4);
+        return counted(PROCESS_IO_NET_RECEIVED, sys_recv(s, a2, a3, a4));
     case SOCKET_SHUTDOWN:
         return a2 > SOCKET_SHUT_BOTH ? -EINVAL : sock_shutdown(s, (uint32_t)a2);
     case SOCKET_NAME: {

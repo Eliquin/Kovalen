@@ -162,6 +162,7 @@ FILE_SYSCALL(sys_file_read)
     if (bounce != small)
         bounce_put(bounce);
     vfs_close(file);
+    process_count_io(PROCESS_IO_FILE_READ, done);
     return done;
 }
 
@@ -203,6 +204,7 @@ FILE_SYSCALL(sys_file_write)
     if (bounce != small)
         bounce_put(bounce);
     vfs_close(file);
+    process_count_io(PROCESS_IO_FILE_WRITTEN, done);
     return done;
 }
 

@@ -28,7 +28,8 @@
  *
  * WHO MAY: anyone - except a process's working directory (cwd below),
  * which only its own account (or root) is told: it can reveal the names of
- * another person's folders. Paths of programs and command lines are
+ * another person's folders; the same for its file and network byte counts
+ * (they tell what another person is doing, as /proc/PID/io on Linux). Paths of programs and command lines are
  * public, as `ps` shows them on every Unix.
  *
  * Errors: -EINVAL an unknown op or a non-zero unused argument, -EFAULT a
@@ -107,6 +108,7 @@ _Static_assert(sizeof(struct sched_summary) == 72, "struct sched_summary is ABI"
 #define PROCESS_DETAIL_TERMINAL     (1u << 2)   /* runs in a terminal window   */
 #define PROCESS_DETAIL_CWD_HIDDEN   (1u << 3)   /* another account's: no cwd   */
 #define PROCESS_DETAIL_CUT          (1u << 4)   /* command line cut to fit     */
+#define PROCESS_DETAIL_IO_HIDDEN    (1u << 5)   /* another account's: no I/O   */
 
 struct process_details {
     int64_t  pid;
@@ -121,7 +123,13 @@ struct process_details {
     uint32_t flags;                     /* PROCESS_DETAIL_*                 */
     uint32_t children;                  /* programs it started, not collected */
     int64_t  ended_by;                  /* who ended it (0: nobody)         */
-    uint64_t reserved[4];               /* 0                                */
+    /* K14: bytes through its file and socket calls since it started
+     * (SYS_FILE_READ/WRITE on files - not pipes - and SOCKET_SEND/RECV).
+     * Only its own account (or root) is told; else 0 and IO_HIDDEN. */
+    uint64_t file_read_bytes;
+    uint64_t file_written_bytes;
+    uint64_t net_received_bytes;
+    uint64_t net_sent_bytes;
 };
 _Static_assert(sizeof(struct process_details) == 864, "struct process_details is ABI");
 

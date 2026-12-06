@@ -28,6 +28,7 @@
 #include "arch/x86_64/smp.h"
 #include "mm/memory.h"
 #include "lib/errno.h"
+#include "mm/kheap.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
 #include "test/ktest.h"
@@ -252,6 +253,43 @@ KTEST(largest_free_run_is_a_real_contiguous_block)
     KCHECK(block != PHYS_NULL);
     if (block != PHYS_NULL)
         pmm_free_pages(block, want);
+}
+
+/* K14: a program's file traffic is counted - filetest writes and reads
+ * back a megabyte in /tmp - and only its own account (or root) is told. */
+KTEST(process_details_count_file_traffic_for_its_own_account)
+{
+    const char *argv[] = { "filetest" };
+    struct cred user = CRED_USER, root = CRED_ROOT, other = { UID_USER + 1, GID_USERS };
+    struct process *p;
+    KCHECK_EQ(process_spawn_as("filetest", argv, 1, NULL, "/", 0, &user, &p), 0);
+    int code = -1;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    int64_t pid = process_pid(p);
+    struct process_details *d = kmalloc(sizeof *d);
+    KCHECK(d != NULL);
+    if (d == NULL) {
+        process_release(p);
+        return;
+    }
+    KCHECK_EQ(process_get_details(pid, &user, d), 0);
+    uint64_t read = d->file_read_bytes, written = d->file_written_bytes;
+    uint32_t mine = d->flags;
+    KCHECK_EQ(process_get_details(pid, &root, d), 0);
+    uint64_t root_read = d->file_read_bytes;
+    KCHECK_EQ(process_get_details(pid, &other, d), 0);
+    struct process_details hidden = *d;
+    kfree(d);
+    process_release(p);
+
+    KCHECK_EQ(code, 0);
+    KCHECK(written >= (1u << 20));
+    KCHECK(read >= (1u << 20));
+    KCHECK_EQ(root_read, read);
+    KCHECK(!(mine & PROCESS_DETAIL_IO_HIDDEN));
+    KCHECK(hidden.flags & PROCESS_DETAIL_IO_HIDDEN);
+    KCHECK_EQ(hidden.file_read_bytes, 0);
+    KCHECK_EQ(hidden.file_written_bytes, 0);
 }
 
 KTEST(process_details_tell_path_command_line_and_cwd)

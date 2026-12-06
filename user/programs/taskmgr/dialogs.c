@@ -144,7 +144,7 @@ void dialog_refresh(void)
 
 /* The facts as label / value pairs (for the box and for Copy). Returns
  * how many; each value is written into its own buffer in `values`. */
-#define FACTS_MAX 18
+#define FACTS_MAX 20    /* every FACT below that can show at once */
 struct fact {
     const char *label;
     char        value[PROCESS_DETAIL_TEXT_MAX];
@@ -203,6 +203,16 @@ static size_t collect_facts(struct fact *f)
         format_bytes(d->shared_bytes, a, sizeof a);
         FACT("Shared memory", "%s (window pictures...); %lu memory regions in all", a,
              (unsigned long)d->regions);
+    }
+    if (d != NULL && !(d->flags & PROCESS_DETAIL_IO_HIDDEN)) {
+        format_bytes(d->file_read_bytes, a, sizeof a);
+        format_bytes(d->file_written_bytes, b, sizeof b);
+        FACT("Files", "%s read, %s written", a, b);
+        format_bytes(d->net_received_bytes, a, sizeof a);
+        format_bytes(d->net_sent_bytes, b, sizeof b);
+        FACT("Network", "%s received, %s sent", a, b);
+    } else if (d != NULL) {
+        FACT("Files, network", "%s", "another account's program: not shown");
     }
     FACT("Threads, handles", "%u thread%s, %u handle%s", r->threads, r->threads == 1 ? "" : "s",
          r->handles, r->handles == 1 ? "" : "s");

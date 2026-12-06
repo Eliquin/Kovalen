@@ -1275,8 +1275,12 @@ int process_get_details(int64_t pid, const struct cred *asker, struct process_de
         if (asker->uid == UID_ROOT || asker->uid == p->cred.uid) {
             STATIC_ASSERT(sizeof out->cwd == FILE_PATH_MAX, "process_get_cwd copies a path");
             process_get_cwd((struct process *)p, out->cwd);
+            out->file_read_bytes = __atomic_load_n(&p->io_bytes[PROCESS_IO_FILE_READ], __ATOMIC_RELAXED);
+            out->file_written_bytes = __atomic_load_n(&p->io_bytes[PROCESS_IO_FILE_WRITTEN], __ATOMIC_RELAXED);
+            out->net_received_bytes = __atomic_load_n(&p->io_bytes[PROCESS_IO_NET_RECEIVED], __ATOMIC_RELAXED);
+            out->net_sent_bytes = __atomic_load_n(&p->io_bytes[PROCESS_IO_NET_SENT], __ATOMIC_RELAXED);
         } else {
-            out->flags |= PROCESS_DETAIL_CWD_HIDDEN;
+            out->flags |= PROCESS_DETAIL_CWD_HIDDEN | PROCESS_DETAIL_IO_HIDDEN;
         }
         /* Word-sized counters read without the memory mutex (we can't
          * sleep under a spinlock): a moment old at worst. */
@@ -1311,6 +1315,13 @@ size_t process_private_pages_total(void)
     }
     spin_unlock_irqrestore(&process_lock, flags);
     return total;
+}
+
+void process_count_io(unsigned kind, int64_t bytes)
+{
+    struct process *p = process_current();
+    if (p != NULL && bytes > 0 && kind < 4)
+        __atomic_add_fetch(&p->io_bytes[kind], (uint64_t)bytes, __ATOMIC_RELAXED);
 }
 
 struct process *process_pick_out_of_memory_victim(const struct process *toucher)
