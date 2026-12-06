@@ -414,14 +414,24 @@ needs. The order:
    files, threads, thread-local storage (the loader learns `PT_TLS`),
    locks on futexes, time, arguments and environment, processes,
    sockets; panics abort. Nightly Rust with `build-std`. The biggest
-   step, and done once for every Rust program.
-2. **`wordcraft-cli`**: .docx to PDF, PNG and text, and inspecting
+   step, and done once for every Rust program. Redox OS's target
+   (`x86_64-unknown-redox`, upstream in Rust) is the worked example to
+   read first.
+2. **Survey Redox OS** (github.com/redox-os, mostly MIT), once our
+   target builds: their apps and games (written for their Orbital
+   window system: a thin layer to move onto ours), Rust libraries, the
+   `relibc` C library (which POSIX calls real programs need) and the
+   cookbook's port recipes (SDL, FFmpeg, NetSurf, DOSBox, Mesa's
+   software OpenGL...: what each needed from the system). The result is
+   a list of what to take, each with its licence checked (section 7);
+   their kernel and drivers are a different design, ideas only.
+3. **`wordcraft-cli`**: .docx to PDF, PNG and text, and inspecting
    documents - the proof that the engine runs here.
-3. **An egui backend for Kovalen**: our window protocol's input in,
+4. **An egui backend for Kovalen**: our window protocol's input in,
    egui's shapes drawn on the processor into our window; our clipboard,
    fonts and file dialogs in place of `arboard`, system fonts and `rfd`.
    Then WordCraft as a desktop app.
-4. **The other ArtCraft apps**, one at a time.
+5. **The other ArtCraft apps**, one at a time.
 
 Why not Linux compatibility: downloaded Linux desktop apps also need
 glibc's dynamic linker, an X11 or Wayland server and OpenGL/Vulkan
