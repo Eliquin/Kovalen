@@ -5,6 +5,7 @@
 #include "shell/jobs.h"
 #include "fs/storage.h"
 #include "drivers/acpi.h"
+#include "drivers/nvme.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/io.h"
 #include "sched/thread.h"
@@ -25,6 +26,9 @@ static void save_everything(void)
     int busy = storage_shutdown();
     if (busy > 0)
         kprintf("[warn] %d volume(s) still in use; their data was written anyway\n", busy);
+    size_t clean = nvme_shutdown_all();
+    if (clean > 0)
+        kprintf("NVMe: %zu disk(s) shut down cleanly.\n", clean);
 }
 
 _Noreturn void power_off_now(void)

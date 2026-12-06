@@ -71,6 +71,13 @@
 #define CC_QUEUE_ENTRY_SIZES (6u << 16 | 4u << 20)  /* 64-byte commands, 16-byte answers */
 #define CSTS_READY  (1u << 0)
 #define CSTS_FATAL  (1u << 1)
+/* Shutdown notification (NVMe 1.4, 3.6.2): CC.SHN = 01b "normal", then
+ * CSTS.SHST reads 10b once the controller has finished. */
+#define CC_SHN_MASK      (3u << 14)
+#define CC_SHN_NORMAL    (1u << 14)
+#define CSTS_SHST_MASK   (3u << 2)
+#define CSTS_SHST_DONE   (2u << 2)
+#define SHUTDOWN_WAIT_MS 10000
 
 /* Commands. */
 #define ADMIN_CREATE_SQ   0x01
@@ -892,4 +899,42 @@ size_t nvme_init(void)
             working++;
     }
     return working;
+}
+
+/*
+ * Tell every disk the power is about to go (the "normal shutdown"
+ * notification). This is a controller register, not a write to the
+ * media: the drive finishes its own housekeeping and records a clean
+ * power-off instead of an "unsafe shutdown". Each disk's lock is taken
+ * and kept and the disk is marked dead, so nothing can reach it after.
+ * Called at power-off/restart, after the volumes are unmounted.
+ */
+size_t nvme_shutdown_all(void)
+{
+    size_t clean = 0;
+    for (size_t i = 0; i < disks_listed; i++) {
+        struct nvme *n = disks[i];
+        mutex_lock(&n->lock);
+        n->dead = true;                     /* no more commands */
+        uint32_t cc = rd32(n, REG_CC);
+        if (cc == 0xFFFFFFFFu || !(cc & CC_ENABLE))
+            continue;
+        wr32(n, REG_CC, (cc & ~CC_SHN_MASK) | CC_SHN_NORMAL);
+        uint64_t deadline = timer_deadline_ms(SHUTDOWN_WAIT_MS);
+        for (;;) {
+            uint32_t csts = rd32(n, REG_CSTS);
+            if (csts == 0xFFFFFFFFu)
+                break;
+            if ((csts & CSTS_SHST_MASK) == CSTS_SHST_DONE) {
+                clean++;
+                break;
+            }
+            if (timer_ticks() >= deadline) {
+                kprintf("[warn] nvme%zu: no answer to the shutdown notice\n", i);
+                break;
+            }
+            thread_sleep_ms(1);
+        }
+    }
+    return clean;
 }

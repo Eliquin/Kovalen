@@ -10,6 +10,10 @@
  * partitions. Returns how many disks were set up. */
 size_t nvme_init(void);
 
+/* Power-off: send each disk the normal shutdown notice (no media write);
+ * returns how many confirmed it. The disks are unusable after. */
+size_t nvme_shutdown_all(void);
+
 /*
  * For the System Monitor (SYS_HWINFO): disk `index` (0, 1, ... in the
  * order they were set up): identity from Identify, and its health from
