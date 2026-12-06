@@ -109,6 +109,28 @@ else
             "$LIMINE_DIR/BOOTX64.EFI" "$WORK/limine.efi"
 fi
 
+# --- 1b. a note for Rufus ------------------------------------------------------
+# shim only ever starts \EFI\BOOT\grubx64.efi, so that is Limine's name on the
+# stick. Rufus (the usual Windows tool for making sticks) then takes it for
+# GRUB and offers "ISO mode" (files copied to a FAT32 stick, GPT or MBR) only
+# if it finds GRUB's FAT driver in it, recognised by the text "fshelp" and a
+# file system's name. Without it Rufus forces DD mode (the image as it is).
+# Limine reads FAT32 itself, so the same text is added as a small data
+# section of its own, before signing - Limine never reads it.
+printf 'fshelp\0fat\0' > "$WORK/rufus.bin"
+end=0
+while read -r size vma_hex; do
+    e=$(( 16#$vma_hex + 16#$size ))
+    [ "$e" -gt "$end" ] && end=$e
+done < <(objdump -h "$WORK/limine.efi" | awk '$1 ~ /^[0-9]+$/ { print $3, $4 }')
+align=$(( 16#$(objdump -p "$WORK/limine.efi" | awk '/^SectionAlignment/ { print $2 }') ))
+[ "$end" -gt 0 ] && [ "$align" -gt 0 ] || fail "can't read Limine's sections"
+objcopy --add-section .fsnote="$WORK/rufus.bin" \
+        --set-section-flags .fsnote=contents,alloc,load,readonly,data \
+        --change-section-vma .fsnote="$(( (end + align - 1) / align * align ))" \
+        "$WORK/limine.efi" "$WORK/limine-noted.efi"
+mv "$WORK/limine-noted.efi" "$WORK/limine.efi"
+
 # --- 2. enroll the config's hash -----------------------------------------------
 conf_hash="$(b2sum "$CONF" | cut -d' ' -f1)"
 "$LIMINE_DIR/limine" enroll-config --quiet "$WORK/limine.efi" "$conf_hash" ||
