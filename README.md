@@ -184,7 +184,7 @@ understand all of it.
   only from the boot image's `/bin` or from places root allowed
   (`security allow`) - not from `/tmp`, a home folder or a USB stick that
   somebody dropped a program on. The security store (accounts, the
-  execution policy, the security log) is written by `securityd`, a
+  execution policy, the security log) is written by `securityk`, a
   service that not even root's programs can end
 - **File permissions**, the Unix way: every file has an
   owner, a group and `rwx` bits for the owner, the group and everyone
@@ -629,7 +629,7 @@ Read the files in the order the computer runs them:
 | 140 | `tools/fuzz/storage/shim.c`, `fuzz_fs.c`, `make_seeds.py` | **Fuzzing a kernel file system on the host:** the few kernel services it needs, sparse disk images, seeds built byte by byte, and the regression inputs for bugs found |
 | 141 | `tools/fuzz/storage/fuzz_usb.c`, `src/drivers/usb/xhci.c` (`dci_usable`), `hid.c` (`hid_parse`) | **A USB device that lies:** scripted SCSI replies, endpoint 0 named as a data endpoint, a HID report count of four billion |
 | 142 | `src/security/security.h`, `policy.c`, `src/abi/security.h` | **Execution control:** one choke point for every program start, the check made on the open file the bytes are then read from, places tied to their disk, a spelling that can only lose trust, refusals logged at a bounded rate |
-| 143 | `src/security/store.c`, `service.c`, `user/programs/securityd.c` | **A protected service:** a store guarded by a marker the file system finds under any spelling, one request slot with a deadline, stopping a service that does not answer before writing in its place, a keeper that gives up loudly |
+| 143 | `src/security/store.c`, `service.c`, `user/programs/securityk.c` | **A protected service:** a store guarded by a marker the file system finds under any spelling, one request slot with a deadline, stopping a service that does not answer before writing in its place, a keeper that gives up loudly |
 | 144 | `src/security/throttle.c`, `events.c`, `user/programs/login.c` | **Waiting after wrong passwords:** keyed buckets nobody can flush, one check of a name at a time, a countdown on the login screen, a forced change of a well-known password; a security log that a program can add to but never forge |
 | 145 | `src/mm/dma.h`, `dma.c`, `dma_test.c` | **Memory a device may use:** why a driver asks for "DMA memory" instead of plain pages, the device address next to the CPU's pointer, mapping a buffer for one direction only, refusing overlaps |
 | 146 | `src/drivers/iommu/dmar.h`, `dmar.c` | **Finding the IOMMU:** the ACPI DMAR table read without trusting a length, device scopes walked through PCI bridges, the firmware's reserved regions (RMRR) |
@@ -645,7 +645,7 @@ Read the files in the order the computer runs them:
 | 156 | `tools/fuzz/net/driver.c`, `shim.c`, `fuzz_tcp.c`, `fuzz.mk` | **Fuzzing the kernel on the host:** a coverage-guided mutation fuzzer in under 400 lines; the kernel's network code compiled unchanged with the sanitizers around a small fake kernel; following sequence numbers so random input gets past a TCP handshake |
 | 157 | `src/drivers/timer.c`, `timer_test.c`, `src/lib/time_test.c` (the RTC test) | **A clock that can't lose time:** reading a counter instead of counting interrupts; widening narrow counters; a seqlock so other CPUs never see half a change; never going backwards on any CPU; measuring a rate under emulation's noise with bracketed readings and a median; a test that holds interrupts off on every CPU and compares with the RTC |
 | 158 | `src/arch/x86_64/tsc.h`, `tsc.c` | **The time-stamp counter:** what "invariant" promises, where CPUID and hypervisors state its rate, and a two-CPU hand-shake that measures how far apart two cores' counters are |
-| 159 | `src/security/service.c` (`keep`), `user/programs/securityd.c` (test modes), `src/security/security_test.c` (the last test) | **Testing failure on purpose:** a service told to hang or crash by the one party that chooses its command line; the real recovery code run by the test, and the system left as it was found |
+| 159 | `src/security/service.c` (`keep`), `user/programs/securityk.c` (test modes), `src/security/security_test.c` (the last test) | **Testing failure on purpose:** a service told to hang or crash by the one party that chooses its command line; the real recovery code run by the test, and the system left as it was found |
 | 160 | `src/drivers/pci.c` (`pci_enable`, `pci_intx`), `src/drivers/pci_test.c` | **Interrupt lines nobody listens to:** why a polling driver must keep INTx off, how one silent device on a shared line can switch off its neighbour's interrupts, and turning the line on only once a handler is there |
 | 161 | `src/drivers/ahci.c` (`release_port`), `src/drivers/ahci_test.c` | **Freeing memory a device may still write:** stop, reset, stop again - and when a port still won't stop, leaking a few KiB on purpose rather than resetting the controller under the boot disk; testing it with fake registers |
 | 162 | `src/drivers/acpi.c` (`map_table`, `parse_s5`), `tools/fuzz/storage/fuzz_acpi.c` | **Firmware tables are input too:** checking every length before it is used, mapping exactly what was checked, falling back from the XSDT to the RSDT; fuzzing tables against a fake physical memory |
@@ -884,7 +884,7 @@ An allowed place is tied to the disk it was on: a stick mounted at the
 same path later is not trusted. The list is kept in
 `Kovalen/System/exec-policy`.
 
-**The security service.** `securityd` is started by the kernel at boot,
+**The security service.** `securityk` is started by the kernel at boot,
 as root, and marked protected: no program can end it, not even root's
 from the Task Manager. It is the program that writes the security store
 - the accounts, the execution policy and `security.log` (each change of
@@ -901,7 +901,7 @@ on the entry and add to the `cmdline:` line -
 reset-root-password   root's password is toor again (saved); logging in
                       as root then asks for a new one (logged as a recovery)
 execpolicy=off        programs run from anywhere this boot (logged)
-securityd=off         don't start the security service; the kernel
+securityk=off         don't start the security service; the kernel
                       writes the store and the log itself
 ```
 
@@ -917,7 +917,7 @@ hashes. Until that is fixed, these options can't be typed at the menu.
 **Safe mode instead.** The menu has an entry *Kovalen (safe mode)* with
 `msi=off intremap=off timer=periodic`: for a machine that hangs or loses
 a device with the normal entry. The recovery options that weaken security
-(`reset-root-password`, `execpolicy=off`, `securityd=off`) are deliberately
+(`reset-root-password`, `execpolicy=off`, `securityk=off`) are deliberately
 not in the menu, because anyone holding the laptop could choose them; they
 come back with the encryption work (S8).
 

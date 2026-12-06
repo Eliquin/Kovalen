@@ -477,7 +477,7 @@ int main(int argc, char **argv)
         case SYS_SECURITY:                           /* never change the policy */
             /* ALLOW/DISALLOW are root's and refused anyway, but a run as
              * root must not leave /tmp allowed. The service's own calls
-             * are refused to anyone but securityd; a zero timeout all
+             * are refused to anyone but securityk; a zero timeout all
              * the same, in case. */
             if (a[0] == SECURITY_ALLOW || a[0] == SECURITY_DISALLOW)
                 a[0] = SECURITY_CHECK_EXEC;

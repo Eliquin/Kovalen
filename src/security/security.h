@@ -19,7 +19,7 @@
  *               policy and password changes, the service's life. Kept in
  *               a bounded ring in memory (SECURITY_EVENTS, root only) and
  *               appended to Kovalen/System/security.log by the service.
- *   service.c   THE PROTECTED SECURITY SERVICE (S4): `securityd`, a
+ *   service.c   THE PROTECTED SECURITY SERVICE (S4): `securityk`, a
  *               program from the boot image that the session starts and
  *               restarts, that nobody - root included - can end, and the
  *               only writer of the store. The kernel hands it the files to
@@ -36,7 +36,7 @@
  * someone at the keyboard can give, in the boot menu (Limine: press E on
  * the entry and add the word to its cmdline):
  *   execpolicy=off        execution control off for this boot
- *   securityd=off         don't start the security service; the kernel
+ *   securityk=off         don't start the security service; the kernel
  *                         writes the store itself (as before v0.2)
  *   reset-root-password   root's password back to the built-in "toor"
  *                         (to be changed at the next login)
@@ -152,13 +152,13 @@ int    security_events_report(uint32_t uid, int64_t pid, const char *program,
 
 /*
  * Start the security service and keep it running: a kernel thread
- * spawns /bin/securityd as root and protected, and starts it again when
+ * spawns /bin/securityk as root and protected, and starts it again when
  * it crashes (at most SECURITY_SERVICE_MAX_CRASHES within a minute, then
  * it gives up and the kernel does the service's work). Called once by
- * the session (securityd=off: not at all, logged).
+ * the session (securityk=off: not at all, logged).
  */
 void security_service_start(void);
-#define SECURITY_SERVICE_PROGRAM      "securityd"
+#define SECURITY_SERVICE_PROGRAM      "securityk"
 #define SECURITY_SERVICE_MAX_CRASHES  3
 
 /*
@@ -185,14 +185,14 @@ int  security_service_request(uint32_t kind, const char *path, const void *data,
 /* Wake the service: there are events to write. */
 void security_service_kick(void);
 
-/* For tests only: a securityd the test started itself (SPAWN_PROTECTED)
+/* For tests only: a securityk the test started itself (SPAWN_PROTECTED)
  * takes the kernel's requests as if the keeper had started it; release
  * after the test ended it. (The keeper runs once a boot and never stops,
  * so the tests can't use it.) */
 int  security_service_test_adopt(struct process *p);
 void security_service_test_release(struct process *p);
 /* For tests only (debt K58): run the keeper's own loop in a new kernel
- * thread (joinable), starting securityd with modes[i] as its argument at
+ * thread (joinable), starting securityk with modes[i] as its argument at
  * the i-th start ("--test-stall": takes a request and never answers;
  * "--test-crash": crashes at once; NULL: normal). The thread ends when
  * the keeper gives up (exit code 1) or the kernel stops the service (2).

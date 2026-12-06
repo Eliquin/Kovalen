@@ -12,7 +12,7 @@
  *
  * The tests attach their own security store (a RAM file system, or a
  * FAT32 RAM disk) and put the real one back afterwards, and start their
- * own copy of securityd: the session's keeper never runs in test mode.
+ * own copy of securityk: the session's keeper never runs in test mode.
  */
 #include "test/ktest.h"
 #include "security/security.h"
@@ -771,7 +771,7 @@ KTEST(security_service_is_protected_and_writes_the_store)
 {
     struct cred root = CRED_ROOT;
     struct process *p;
-    /* Only securityd from /bin can be the protected process. */
+    /* Only securityk from /bin can be the protected process. */
     const char *spin_argv[] = { "spin", "sleep" };
     KCHECK_EQ(process_spawn_as("spin", spin_argv, 2, NULL, "/", SPAWN_PROTECTED, &root, &p),
               -EPERM);
@@ -904,7 +904,7 @@ static bool store_holds(const char *name, const char *text)
 }
 
 /*
- * The keeper's own loop (service.c: keep), with securityd told to
+ * The keeper's own loop (service.c: keep), with securityk told to
  * misbehave: first it takes a request and never answers, then it crashes
  * at start, twice. What must happen: the kernel waits 5 s for the answer,
  * stops the service and writes the file itself; the keeper starts the

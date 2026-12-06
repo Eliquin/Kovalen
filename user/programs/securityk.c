@@ -1,5 +1,5 @@
 /*
- * securityd - the protected security service (S4; src/security/).
+ * securityk - the protected security service (S4; src/security/).
  *
  * The session starts it from the boot image at boot, as root, and the
  * kernel marks it PROTECTED: no program - root's included - can end it,
@@ -18,7 +18,7 @@
  *            bytes the log becomes security.log.old first.
  * Every request is answered (SECURITY_SERVICE_DONE) with 0 or the error.
  *
- * Started by hand (`run securityd`) it is not the protected service: the
+ * Started by hand (`run securityk`) it is not the protected service: the
  * kernel refuses it every request, and it says so and stops.
  *
  * TEST MODES (debt K58). The kernel's tests must see what happens when the
@@ -103,7 +103,7 @@ int main(int argc, char **argv)
     for (;;) {
         long r = security_service_wait(&request, 60000);
         if (r == -EPERM) {
-            printf("securityd: only the session starts the security service; "
+            printf("securityk: only the session starts the security service; "
                    "this copy is not it\n");
             return 1;
         }

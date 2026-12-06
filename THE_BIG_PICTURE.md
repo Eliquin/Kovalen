@@ -39,7 +39,7 @@ C library · File API · Process API · Graphics API · Networking API
 **Layer 3: System services and user applications**
 Login · Service manager · Network manager · Audio · Printing
 
-<sub>🟡 Login, the session manager, the security service (`securityd`), Wi-Fi/network setup and the sound mixer exist. There is no general service manager, and no printing.</sub>
+<sub>🟡 Login, the session manager, the security service (`securityk`), Wi-Fi/network setup and the sound mixer exist. There is no general service manager, and no printing.</sub>
 
 **Layer 4: Desktop environment / User interface**
 Window manager · Desktop · Terminal · Settings
@@ -326,7 +326,7 @@ Kernel hardening and platform security *(added)*:
 - IOMMU (VT-d) DMA isolation and interrupt remapping.
   <sub>✅ v0.2 / v0.3; checked on the Legion.</sub>
 - A protected security service with an event log.
-  <sub>✅ `securityd`, kept safe from root.</sub>
+  <sub>✅ `securityk`, kept safe from root.</sub>
 - Execution control (only approved programs run).
   <sub>🟡 Exists; boot option `execpolicy=off` turns it off.</sub>
 - Verified boot (Secure Boot with the owner's own key, hash-checked boot files).
@@ -385,7 +385,7 @@ Eventually:
 
 | Service | Responsibility | Kovalen |
 |---|---|---|
-| Init / service manager | Starts and supervises services | 🟡 The kernel starts the session manager and `securityd`; ⬜ init and a service manager are Foundation 2, item 1 |
+| Init / service manager | Starts and supervises services | 🟡 The kernel starts the session manager and `securityk`; ⬜ init and a service manager are Foundation 2, item 1 |
 | Login manager | Authentication and sessions | ✅ `login`, the session manager |
 | Device manager | Device discovery and events | 🟡 The disk manager (`diskman`) for disks; nothing general |
 | Network manager | Configures connections | 🟡 DHCP and the WPA handshake still run in the kernel; ⬜ a network service is Foundation 2, item 2 |
@@ -504,7 +504,7 @@ Desktop:
 - Persistent logging.
   <sub>⬜ The log is lost at power-off unless saved; a log kept on the stick is in Foundation 2.</sub>
 - System event logs.
-  <sub>✅ Security events (`securityd`) and the watchdog's events (System Monitor, crash reports); not kept across reboots.</sub>
+  <sub>✅ Security events (`securityk`) and the watchdog's events (System Monitor, crash reports); not kept across reboots.</sub>
 - Hardware health reporting.
   <sub>✅ The System Monitor, with a Healthy / Attention / Problem verdict.</sub>
 - Memory diagnostics.

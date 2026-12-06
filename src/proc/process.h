@@ -291,7 +291,7 @@ int  process_spawn_in(const char *program, const char *const *argv, size_t argc,
  * process (process_set_foreground) before it starts running. */
 #define SPAWN_FOREGROUND  (1u << 0)
 /* SPAWN_PROTECTED: the protected security service (security/security.h,
- * S4) - only the kernel passes it, only for /bin/securityd. */
+ * S4) - only the kernel passes it, only for /bin/securityk. */
 #define SPAWN_PROTECTED   (1u << 1)
 int  process_spawn_flags(const char *program, const char *const *argv, size_t argc,
                          struct process *parent, const char *cwd, unsigned flags,

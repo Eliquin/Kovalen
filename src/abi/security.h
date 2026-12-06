@@ -1,7 +1,7 @@
 /*
  * abi/security.h - SYS_SECURITY (73): execution control, the security
  * event log and the protected security service. Shared by the kernel
- * (src/security/) and programs (the `security` tool, the `securityd`
+ * (src/security/) and programs (the `security` tool, the `securityk`
  * service, the Settings app).
  *
  *     int64_t SYS_SECURITY(uint32_t op, uint64_t a, uint64_t b, uint64_t c)
@@ -87,7 +87,7 @@ struct security_place {
 _Static_assert(sizeof(struct security_place) == 280, "struct security_place is ABI");
 
 /* SECURITY_STATUS. */
-#define SECURITY_STATUS_SERVICE_RUNNING  (1u << 0)  /* securityd is up       */
+#define SECURITY_STATUS_SERVICE_RUNNING  (1u << 0)  /* securityk is up       */
 #define SECURITY_STATUS_SERVICE_FAILED   (1u << 1)  /* it crashed too often:
                                                      * the kernel does its
                                                      * work (fail-safe)    */
@@ -118,7 +118,7 @@ enum security_event_kind {
     SECURITY_EVENT_POLICY_CHANGED,      /* a place allowed or disallowed   */
     SECURITY_EVENT_STORE_REFUSED,       /* someone tried to change the
                                          * account store or the policy     */
-    SECURITY_EVENT_SERVICE,             /* securityd started, crashed...   */
+    SECURITY_EVENT_SERVICE,             /* securityk started, crashed...   */
     SECURITY_EVENT_RECOVERY,            /* a recovery boot option was used */
     SECURITY_EVENT_REPORTED,            /* SECURITY_REPORT from a program  */
     SECURITY_EVENT_ACCOUNT,             /* an account created or deleted   */

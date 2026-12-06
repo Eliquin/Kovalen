@@ -765,7 +765,7 @@ drivers, input, lib, boot, shell; S6's file-system and USB part)**
       place the file must be root's and writable by nobody else. Refusals
       ("programs may not run from this place") are logged at a bounded
       rate. `security check`, `security disallow`; KTESTs, `sectest`
-- [x] **The security service** (S4): `securityd`, started by the kernel
+- [x] **The security service** (S4): `securityk`, started by the kernel
       at boot and marked protected - no program, root's included, can
       end it; the only writer of `Kovalen/System` (accounts, execution
       policy, `security.log`, rotated at 256 KiB); restarted after a
@@ -781,10 +781,10 @@ drivers, input, lib, boot, shell; S6's file-system and USB part)**
       enforced by the kernel for every way in; the login screen counts
       down "Try again in 8 s"
 - [x] Recovery boot options: `reset-root-password`, `execpolicy=off`,
-      `securityd=off`
+      `securityk=off`
 - [x] The desktop's lock screen counts down the wait too, from
       `LOGIN_WAIT` (K57)
-- [x] A test of a service that hangs or crashes (K58): securityd's test
+- [x] A test of a service that hangs or crashes (K58): securityk's test
       modes `--test-stall` and `--test-crash`, run by the keeper's own loop;
       checks the 5 s deadline, the stop, the kernel writing in its place,
       the restarts and giving up after three failures in a minute

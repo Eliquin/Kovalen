@@ -3,7 +3,7 @@
  * See security.h; PLAN.md's S4 row says what "protected" promises.
  *
  * THE PARTS
- *   the keeper    a kernel thread: starts /bin/securityd (as root,
+ *   the keeper    a kernel thread: starts /bin/securityk (as root,
  *                 protected), waits for it, and starts it again when it
  *                 ends - unless it ended three times within a minute (then
  *                 it gives up, loudly, and does the service's one job
@@ -346,7 +346,7 @@ int64_t security_service_done(uint64_t id, int64_t result)
 
 /* -------------------------------------------------------------- keeper -- */
 
-/* No service (securityd=off, or it gave up): the kernel writes the log
+/* No service (securityk=off, or it gave up): the kernel writes the log
  * itself, from this thread (events are recorded where file work is
  * impossible - inside the file system's own lock, for one). */
 __attribute__((noreturn)) static void fallback_forever(void)
@@ -392,7 +392,7 @@ enum keeper_end {
  * Keep the service running: start it, wait for it, start it again - the
  * keeper's whole job, until it gives up or the kernel stops the service.
  * `modes` is NULL for the real keeper. A test (security_service_test_keep)
- * passes one test mode per start instead, the argument securityd gets
+ * passes one test mode per start instead, the argument securityk gets
  * ("--test-stall", "--test-crash", or NULL for none): that is how the
  * tests make the service hang or crash on purpose (debt K58) while the
  * code that copes with it is exactly this one.
@@ -473,7 +473,7 @@ static int keeper(void *argument)
     cred_set_current(CRED_ROOT);
     if (argument == NULL)
         keep(NULL, 0);
-    /* securityd=off, gave up, or stopped by the kernel: from now on the
+    /* securityk=off, gave up, or stopped by the kernel: from now on the
      * kernel writes the log itself. */
     fallback_forever();
 }
@@ -486,16 +486,23 @@ void security_service_start(void)
 {
     if (__atomic_exchange_n(&keeper_started, true, __ATOMIC_ACQ_REL))
         return;
-    bool off = boot_cmdline_has("securityd=off");
+    bool off = boot_cmdline_has("securityk=off");
+    /* The service's old name (before Boot hardening item 1), accepted for
+     * one version. */
+    if (!off && boot_cmdline_has("securityd=off")) {
+        klog_warn("Security: 'securityd=off' is the old name of 'securityk=off'; it will "
+                  "stop working in the next version");
+        off = true;
+    }
     if (off) {
         __atomic_store_n(&gave_up, true, __ATOMIC_RELEASE);
-        klog_warn("Security: the security service is OFF for this boot (securityd=off): "
+        klog_warn("Security: the security service is OFF for this boot (securityk=off): "
                   "the kernel writes the account store and the log itself");
         security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "boot",
-                       "securityd=off: the security service is not started");
+                       "securityk=off: the security service is not started");
     }
-    /* With securityd=off the thread still runs: it writes the log. */
-    struct thread *t = thread_create("securityd-keeper", keeper, off ? (void *)1 : NULL);
+    /* With securityk=off the thread still runs: it writes the log. */
+    struct thread *t = thread_create("securityk-keeper", keeper, off ? (void *)1 : NULL);
     if (t == NULL) {
         __atomic_store_n(&gave_up, true, __ATOMIC_RELEASE);
         klog_fail("Security: can't start the security service's keeper: out of memory. "
@@ -535,7 +542,7 @@ struct thread *security_service_test_keep(const char *const *modes, unsigned cou
         return NULL;
     k->modes = modes;
     k->count = count;
-    struct thread *t = thread_create("securityd-test-keeper", test_keeper, k);
+    struct thread *t = thread_create("securityk-test-keeper", test_keeper, k);
     if (t == NULL)
         kfree(k);
     return t;

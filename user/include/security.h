@@ -38,7 +38,7 @@ static inline long security_events(struct security_event *out, size_t max, uint6
 { return (long)syscall4(SYS_SECURITY, SECURITY_EVENTS, out, max, after); }
 static inline int security_report(const char *text)
 { return (int)syscall2(SYS_SECURITY, SECURITY_REPORT, text); }
-/* The protected service only (user/programs/securityd.c). */
+/* The protected service only (user/programs/securityk.c). */
 static inline long security_service_wait(struct security_request *out, uint64_t timeout_ms)
 { return (long)syscall3(SYS_SECURITY, SECURITY_SERVICE_WAIT, out, timeout_ms); }
 static inline int security_service_done(uint64_t id, int64_t result)
