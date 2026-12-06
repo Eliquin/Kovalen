@@ -36,8 +36,9 @@
  *   - speed: how many times faster than real time MP3 and FLAC decode
  *     and the resampler runs (`music --selftest fast` does fewer damaged
  *     files).
+ * The layout test uses geometry only; it does not open a display or draw.
  */
-#include "core.h"
+#include "music.h"
 
 #define TEST_DIR "/tmp/music-selftest"
 
@@ -100,6 +101,48 @@ static const struct test_file *test_file(const char *name)
         if (strcmp(music_test_files[i].name, name) == 0)
             return &music_test_files[i];
     return NULL;
+}
+
+/* The scrolling controls must remain inside the client area at every size. */
+static bool test_layout(void)
+{
+    enum view old_view = app.view;
+    long old_group = app.group_open;
+    struct gfx_surface surface = { 0 };
+    struct layout layout;
+    static const int32_t sizes[][2] = {
+        { 640, 480 }, { 1040, 680 }, { 1920, 1080 },
+    };
+    bool ok = true;
+#define LAYOUT_CHECK(condition)                                                   \
+    do {                                                                          \
+        checks++;                                                                 \
+        if (!(condition)) {                                                       \
+            printf("music selftest: FAILED at selftest.c:%d: %s\n", __LINE__,    \
+                   #condition);                                                   \
+            ok = false;                                                           \
+        }                                                                         \
+    } while (0)
+
+    app.group_open = -1;
+    for (int v = 0; v < VIEW_COUNT; v++) {
+        app.view = (enum view)v;
+        for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+            surface.width = sizes[i][0];
+            surface.height = sizes[i][1];
+            layout_compute(&surface, &layout);
+            LAYOUT_CHECK(layout.scrollbar.w == LOOK_SCROLLBAR_SIZE);
+            LAYOUT_CHECK(layout.scrollbar.x + layout.scrollbar.w <=
+                         surface.width - MUSIC_SCROLLBAR_EDGE_GAP);
+            LAYOUT_CHECK(layout.list.x + layout.list.w + MUSIC_SCROLLBAR_LIST_GAP <=
+                         layout.scrollbar.x);
+        }
+    }
+
+    app.view = old_view;
+    app.group_open = old_group;
+#undef LAYOUT_CHECK
+    return ok;
 }
 
 /* Decode a whole track into new memory; returns frames (or < 0). */
@@ -1678,6 +1721,7 @@ int music_selftest(int argc, char **argv)
 {
     fast = argc >= 3 && strcmp(argv[2], "fast") == 0;
     static const struct { const char *name; bool (*run)(void); } tests[] = {
+        { "layout", test_layout },
         { "formats", test_formats }, { "wav", test_wav }, { "flac", test_flac },
         { "mp3", test_mp3 }, { "tags", test_tags }, { "resampler", test_resampler },
         { "queue", test_queue }, { "library", test_library }, { "engine", test_engine },

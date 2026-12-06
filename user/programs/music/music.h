@@ -45,6 +45,8 @@
 #define TILE_W          150
 #define TILE_H          196
 #define TILE_GAP        18
+#define MUSIC_SCROLLBAR_EDGE_GAP 8
+#define MUSIC_SCROLLBAR_LIST_GAP 4
 #define NAV_ITEM_H      34
 #define WINDOW_W_MIN    640
 #define WINDOW_H_MIN    440
@@ -136,6 +138,8 @@ struct app {
     struct settings *prefs;
 
     struct library    lib;
+    uint64_t          scan_ui_ms;    /* scanning: next status redraw (10 Hz) */
+
     struct play_queue queue;
     struct player     player;
     bool              have_player;      /* player_init worked               */

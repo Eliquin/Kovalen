@@ -190,9 +190,20 @@ enum frame_part window_part_at(const struct window *w, int32_t x, int32_t y)
     for (int i = 0; i < 3; i++)
         if (gfx_rect_contains(button_rect(w, buttons[i]), x, y))
             return buttons[i];
+
+    /*
+     * The flat frame's invisible resize band extends beyond the visible
+     * frame and its edge calculation can otherwise claim the outermost
+     * client pixel. Client content must win: controls at the edge (notably
+     * narrow scrollbars) are still client controls, never resize handles.
+     */
+    if (gfx_rect_contains(window_content(w), x, y))
+        return PART_CONTENT;
+
     if (resizable(w) && !w->maximized) {
         const int32_t corner = 16;
-        int32_t edge = flat() ? FLAT_GRAB + 2 : BORDER, edge_top = flat() ? FLAT_GRAB + 2 : 5;
+        int32_t edge = flat() ? FLAT_GRAB + side_size(w) : BORDER;
+        int32_t edge_top = flat() ? FLAT_GRAB + 2 : 5;
         int32_t left = x - hit.x, right = hit.x + hit.w - 1 - x;
         int32_t top = y - hit.y, bottom = hit.y + hit.h - 1 - y;
         bool l = left < edge, r = right < edge, t = top < edge_top, b = bottom < edge;
@@ -207,8 +218,6 @@ enum frame_part window_part_at(const struct window *w, int32_t x, int32_t y)
         if (t) return PART_TOP;
         if (b) return PART_BOTTOM;
     }
-    if (gfx_rect_contains(window_content(w), x, y))
-        return PART_CONTENT;
     return gfx_rect_contains(w->frame, x, y) ? PART_TITLE : PART_NONE;
 }
 

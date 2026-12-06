@@ -55,6 +55,7 @@ struct app app;
 #define NOTIFY_GAP_MS    15000      /* at most one notification this often */
 #define PUMP_BUDGET_MS   6          /* decoding per loop turn              */
 #define SCAN_BUDGET_MS   8          /* library scanning per loop turn      */
+#define SCAN_UI_INTERVAL_MS 100     /* progress is useful at 10 Hz          */
 #define PLAY_WAKE_MS     15         /* playing: come back this often       */
 #define AUDIO_CHECK_MS   2000       /* the volume, changed elsewhere?      */
 #define ROWS_SCAN_MS     700        /* scanning: rebuild the list this often */
@@ -994,6 +995,7 @@ void library_folders_changed(void)
 {
     library_scan_cancel(&app.lib);
     library_scan_start(&app.lib);
+    app.scan_ui_ms = 0;
     app.rows_stale = true;
     app_refresh_rows(true);
     dialog_refresh();
@@ -1019,9 +1021,15 @@ static void scan_step(void)
 {
     if (!app.lib.scanning)
         return;
+    uint64_t now = now_ms();
     bool more = library_scan_step(&app.lib, SCAN_BUDGET_MS);
-    app_invalidate(DIRTY_SIDE);
+    if (now >= app.scan_ui_ms) {
+        app.scan_ui_ms = now + SCAN_UI_INTERVAL_MS;
+        app_invalidate(DIRTY_SIDE);
+    }
     if (!more) {
+        app.scan_ui_ms = 0;
+        app_invalidate(DIRTY_SIDE);
         /* Songs that went away are gone from the queue too. */
         for (size_t i = app.queue.count; i > 0; i--) {
             if (library_find_id(&app.lib, app.queue.items[i - 1]) < 0) {
@@ -1491,7 +1499,7 @@ static void flush(void)
     view_draw(s, &l, dirty);
     dialog_draw(s, &l);
     menu_draw(s);
-    struct gfx_rect rects[3];
+    struct gfx_rect rects[4];
     size_t n = 0;
     if (dirty & DIRTY_SIDE)
         rects[n++] = l.side;
@@ -1499,8 +1507,15 @@ static void flush(void)
         rects[n++] = l.main;
     if (dirty & DIRTY_BAR)
         rects[n++] = l.bar;
-    int err = dirty == DIRTY_ALL ? wm_window_present(app.window, NULL, 0)
-                                 : wm_window_present(app.window, rects, n);
+    if ((dirty & DIRTY_VIS) && !(dirty & DIRTY_BAR) &&
+        !gfx_rect_empty(l.visualiser))
+        rects[n++] = l.visualiser;
+
+    int err = 0;
+    if ((dirty & DIRTY_ALL) == DIRTY_ALL)
+        err = wm_window_present(app.window, NULL, 0);
+    else if (n > 0)
+        err = wm_window_present(app.window, rects, n);
     app.draw_us = (now_ms() - start) * 1000;
     if (err == -EPIPE)
         app.quit = true;

@@ -82,15 +82,19 @@ void layout_compute(const struct gfx_surface *s, struct layout *l)
         y += MESSAGE_H;
     }
     l->body = gfx_rect_make(m.x, y, m.w, m.y + m.h - y > 0 ? m.y + m.h - y : 0);
-    l->scrollbar = gfx_rect_make(m.x + m.w - LOOK_SCROLLBAR_SIZE - 2, y + (tiles_shown() ? 0 : TABLE_HEAD_H),
+    l->scrollbar = gfx_rect_make(m.x + m.w - LOOK_SCROLLBAR_SIZE - MUSIC_SCROLLBAR_EDGE_GAP,
+                                 y + (tiles_shown() ? 0 : TABLE_HEAD_H),
                                  LOOK_SCROLLBAR_SIZE, 0);
     if (tiles_shown()) {
-        l->list = gfx_rect_make(m.x + 16, y, m.w - 32, l->body.h);
+        int32_t lw = m.w - 16 - LOOK_SCROLLBAR_SIZE - MUSIC_SCROLLBAR_EDGE_GAP -
+                     MUSIC_SCROLLBAR_LIST_GAP;
+        l->list = gfx_rect_make(m.x + 16, y, lw, l->body.h);
         l->tiles_per_row = (l->list.w + TILE_GAP) / (TILE_W + TILE_GAP);
         if (l->tiles_per_row < 1)
             l->tiles_per_row = 1;
     } else {
-        int32_t lw = m.w - 16 - LOOK_SCROLLBAR_SIZE - 4;
+        int32_t lw = m.w - 12 - LOOK_SCROLLBAR_SIZE - MUSIC_SCROLLBAR_EDGE_GAP -
+                     MUSIC_SCROLLBAR_LIST_GAP;
         l->table_head = gfx_rect_make(m.x + 12, y, lw, TABLE_HEAD_H);
         l->list = gfx_rect_make(m.x + 12, y + TABLE_HEAD_H, lw,
                                 l->body.h - TABLE_HEAD_H > 0 ? l->body.h - TABLE_HEAD_H : 0);
@@ -1325,7 +1329,7 @@ void view_pointer(const struct input_event *e)
     }
     if (left_up && app.pressed != HIT_NONE) {
         app.pressed = HIT_NONE;
-        app_invalidate(DIRTY_ALL);
+        app_invalidate(DIRTY_BAR);
     }
 
     int index;
@@ -1481,5 +1485,6 @@ void view_pointer(const struct input_event *e)
     case HIT_NONE:
         break;
     }
+    /* Shuffle, repeat and the volume slider rely on this redraw. */
     app_invalidate(DIRTY_BAR);
 }
