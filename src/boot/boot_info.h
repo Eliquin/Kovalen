@@ -149,6 +149,7 @@ struct boot_info {
     struct boot_efi_region efi_runtime[BOOT_MAX_EFI_RUNTIME];
     size_t   efi_runtime_count;
     uint64_t efi_runtime_dropped;       /* regions beyond the limit        */
+    char     efi_map_problem[96];       /* why the EFI map was not read    */
 };
 
 /*
@@ -165,6 +166,9 @@ const struct boot_info *boot_info(void);
  * loaded it (boot/verified_boot.c: a file whose hash is wrong must never
  * be used). Only during the boot, before anything else reads the list. */
 void boot_info_forget_module(size_t index);
+/* The UEFI runtime regions and system table (for boot/efi_vars.c), read
+ * with fault-safe probes. kmain calls it after idt_init (K139). */
+void boot_info_collect_efi_runtime(void);
 
 /* The screen turned out unusable after all (screen_init refused it):
  * record why, and that there is none. */

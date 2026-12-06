@@ -771,6 +771,13 @@ void kmain(void)
     idt_init();
     log_cpu_tables();
 
+    /* The firmware's runtime regions, now that a fault in reading them is
+     * caught (K139: on the Legion it was a black screen). */
+    boot_info_collect_efi_runtime();
+    if (boot->efi_map_problem[0] != '\0')
+        klog_warn("UEFI memory map: %s; Secure Boot will show as unknown",
+                  boot->efi_map_problem);
+
     /* 5. Memory. */
     STEP(12, "Setting up physical memory");
     pmm_setup();

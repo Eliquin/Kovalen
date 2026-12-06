@@ -10,6 +10,7 @@
 #include "lib/kprintf.h"
 #include "mm/pmm.h"           /* PMM_PHYS_LIMIT */
 #include "mm/memory.h"        /* PAGE_SIZE, ALIGN_DOWN */
+#include "arch/x86_64/probe.h"
 
 /* ==========================================================================
  * LIMINE REQUESTS
@@ -164,26 +165,59 @@ static enum boot_memory_type convert_type(uint64_t limine_type)
  */
 #define EFI_MEMORY_RUNTIME_BIT (1ull << 63)
 
-static void collect_efi_runtime(void)
+/* Read 8 bytes the firmware's map may or may not let us read (K139). */
+static bool peek(const uint8_t *address, uint64_t *value)
 {
-    if (efi_system_table_request.response != NULL) {
-        uint64_t address = (uint64_t)efi_system_table_request.response->address;
+    return probe_read_u64(address, value) == 0;
+}
+
+/*
+ * Copy the runtime regions. Called by kmain once the CPU tables are
+ * loaded and the screen works (not from boot_info_collect, K139): on the
+ * Lenovo Legion 5 the first read of the EFI map faulted, and a fault
+ * before the interrupt table exists restarts or freezes the machine with
+ * a black screen and no message. Now every read is a probe: a map we
+ * can't read becomes one warning and "Secure Boot: unknown".
+ */
+void boot_info_collect_efi_runtime(void)
+{
+    if (info.firmware != BOOT_FIRMWARE_UEFI64)
+        return;
+    struct limine_efi_system_table_response *st = efi_system_table_request.response;
+    uint64_t address = 0;
+    if (st != NULL && peek((const uint8_t *)&st->address, &address) && address != 0)
         info.efi_system_table_physical = address >= info.hhdm_offset ? address - info.hhdm_offset
                                                                      : address;
-    }
     struct limine_efi_memmap_response *m = efi_memmap_request.response;
-    if (m == NULL || m->memmap == NULL || m->desc_size < 40 || m->desc_size > 4096 ||
-        m->memmap_size / m->desc_size > 4096)
+    if (m == NULL)
         return;
-    const uint8_t *map = (const uint8_t *)m->memmap;
-    for (uint64_t offset = 0; offset + m->desc_size <= m->memmap_size; offset += m->desc_size) {
+    uint64_t map_address, map_size, desc_size;
+    if (!peek((const uint8_t *)&m->memmap, &map_address) ||
+        !peek((const uint8_t *)&m->memmap_size, &map_size) ||
+        !peek((const uint8_t *)&m->desc_size, &desc_size)) {
+        strlcpy(info.efi_map_problem, "the boot loader's answer could not be read",
+                sizeof info.efi_map_problem);
+        return;
+    }
+    if (map_address == 0 || desc_size < 40 || desc_size > 4096 || map_size / desc_size > 4096) {
+        ksnprintf(info.efi_map_problem, sizeof info.efi_map_problem,
+                  "an impossible map (%lu bytes, %lu per entry)", map_size, desc_size);
+        return;
+    }
+    /* Limine gives a direct-map address; an old one gave a physical one. */
+    if (map_address < info.hhdm_offset)
+        map_address += info.hhdm_offset;
+    const uint8_t *map = (const uint8_t *)map_address;
+    for (uint64_t offset = 0; offset + desc_size <= map_size; offset += desc_size) {
         const uint8_t *d = map + offset;
-        uint64_t attribute, physical, pages;
-        uint32_t type;
-        memcpy(&type, d, 4);
-        memcpy(&physical, d + 8, 8);
-        memcpy(&pages, d + 24, 8);
-        memcpy(&attribute, d + 32, 8);
+        uint64_t type, physical, pages, attribute;
+        if (!peek(d, &type) || !peek(d + 8, &physical) || !peek(d + 24, &pages) ||
+            !peek(d + 32, &attribute)) {
+            ksnprintf(info.efi_map_problem, sizeof info.efi_map_problem,
+                      "the map at %p could not be read", (void *)map);
+            info.efi_runtime_count = 0;
+            return;
+        }
         if (!(attribute & EFI_MEMORY_RUNTIME_BIT) || pages == 0)
             continue;
         if (info.efi_runtime_count == BOOT_MAX_EFI_RUNTIME) {
@@ -194,7 +228,7 @@ static void collect_efi_runtime(void)
         r->physical = physical;
         r->pages = pages;
         r->attribute = attribute;
-        r->type = type;
+        r->type = (uint32_t)type;
     }
 }
 
@@ -444,9 +478,8 @@ const char *boot_info_collect(void)
         }
     }
 
-    /* --- optional: UEFI's runtime services (Secure Boot state) --- */
-    if (info.firmware == BOOT_FIRMWARE_UEFI64)
-        collect_efi_runtime();
+    /* UEFI's runtime services (Secure Boot state): later, in
+     * boot_info_collect_efi_runtime(), once a fault can be survived. */
 
     return NULL;
 }

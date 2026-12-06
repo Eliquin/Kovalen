@@ -187,7 +187,8 @@ enum secure_boot_state efi_read_secure_boot(struct efi_secure_boot *out)
         return out->state;
     }
     if (boot->efi_system_table_physical == 0 || boot->efi_runtime_count == 0) {
-        strlcpy(out->problem, "the bootloader passed no UEFI runtime services", sizeof out->problem);
+        strlcpy(out->problem, boot->efi_map_problem[0] ? boot->efi_map_problem
+                              : "the bootloader passed no UEFI runtime services", sizeof out->problem);
         return out->state;
     }
     if (!in_runtime(boot, boot->efi_system_table_physical, EFI_ST_SIZE, -1)) {
