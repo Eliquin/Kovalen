@@ -38,6 +38,7 @@
 #define SCSI_READ_CAPACITY_10   0x25
 #define SCSI_READ_10            0x28
 #define SCSI_WRITE_10           0x2A
+#define SCSI_START_STOP_UNIT    0x1B
 #define SCSI_SYNCHRONIZE_CACHE  0x35
 #define SCSI_READ_16            0x88
 #define SCSI_WRITE_16           0x8A
@@ -183,8 +184,26 @@ static int msc_flush(struct block_device *dev)
     return result == -ENODEV ? -EIO : 0;
 }
 
+/* The power is about to go: empty the drive's cache, then STOP it (a
+ * hard disk parks its heads instead of an emergency retract; flash
+ * drives finish their housekeeping). Neither writes the media. */
+static int msc_shutdown(struct block_device *dev)
+{
+    struct msc_disk *d = dev->driver_data;
+    if (*d->t->gone)
+        return -ENODEV;
+    msc_flush(dev);
+    uint8_t cdb[6] = { SCSI_START_STOP_UNIT, 0, 0, 0, 0, 0 };  /* START = 0 */
+    int result = run(d->t, cdb, 6, false, NULL, 0, NULL);
+    if (result == 1) {
+        uint8_t asc;
+        request_sense(d->t, &asc);
+    }
+    return result == 0 ? 0 : -EIO;
+}
+
 static const struct block_ops msc_ops = {
-    .read = msc_read, .write = msc_write, .flush = msc_flush,
+    .read = msc_read, .write = msc_write, .flush = msc_flush, .shutdown = msc_shutdown,
 };
 
 /* Copy a space-padded SCSI text field, trimmed. */

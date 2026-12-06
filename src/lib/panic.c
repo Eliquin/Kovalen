@@ -34,6 +34,7 @@ bool panic_begin(void)
          */
         return false;
     }
+    screen_set_quiet(false);            /* a quiet shutdown screen: speak */
     /* Stop the other CPUs (an NMI, which even a CPU with interrupts off
      * takes; idt.c halts it for good because a panic is in progress).
      * Otherwise they would keep running threads, print over the report,

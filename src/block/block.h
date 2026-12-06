@@ -51,6 +51,10 @@ struct block_ops {
     int (*write)(struct block_device *dev, uint64_t lba, size_t count, const void *buffer);
     /* Make the device's own write cache permanent (may be NULL). */
     int (*flush)(struct block_device *dev);
+    /* The power is about to go (may be NULL): tell the device, so it
+     * parks and records a clean power-off. Never writes the media; the
+     * device is unusable after. 0 when it confirmed. */
+    int (*shutdown)(struct block_device *dev);
 };
 
 /* What a disk is attached to (struct block_device.bus): shown by the
@@ -212,6 +216,10 @@ int  block_write(struct block_device *dev, uint64_t lba, size_t count, const voi
 /* Write every dirty block of `dev`'s disk (NULL: of all disks) and flush
  * the disks' own caches. 0 or -EIO if anything could not be written. */
 int  block_sync(struct block_device *dev);
+
+/* At power-off, after block_sync and the unmounts: each whole disk's
+ * `shutdown` (struct block_ops). Returns how many confirmed. */
+int  block_shutdown_all(void);
 
 /*
  * The periodic flusher normally writes only the block cache. Filesystems

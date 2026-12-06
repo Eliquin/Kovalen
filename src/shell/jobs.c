@@ -285,22 +285,37 @@ void jobs_release_all(void)
 
 void jobs_stop_all(void)
 {
+    /* Politely first, as other systems do: every program gets SIGTERM
+     * at once (one that handles it can save its work), they share one
+     * SIGNAL_GRACE_MS wait, and only those still running are killed. A
+     * program without a SIGTERM handler - most today - ends at once. */
     enum { MAX_PROCESSES = 128 };
     struct process_info *list = kmalloc(MAX_PROCESSES * sizeof *list);
     if (list == NULL)
         return;
     size_t count = process_snapshot(list, MAX_PROCESSES);
-    uint64_t deadline = timer_deadline_ms(2000);
     for (size_t i = 0; i < count; i++) {
-        if (list[i].state != PROCESS_ALIVE)
-            continue;
-        struct process *p = process_find(list[i].pid);
+        struct process *p = list[i].state == PROCESS_ALIVE ? process_find(list[i].pid) : NULL;
         if (p == NULL)
             continue;
-        process_kill(p);
-        int code;
-        process_wait(p, &code, false, deadline);
+        signal_polite_stop(p, 0);
         process_put(p);
+    }
+    uint64_t deadline = timer_deadline_ms(SIGNAL_GRACE_MS);
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t i = 0; i < count; i++) {
+            if (list[i].state != PROCESS_ALIVE)
+                continue;
+            struct process *p = process_find(list[i].pid);
+            if (p == NULL)
+                continue;
+            if (pass == 1)
+                process_kill(p);        /* ignored its SIGTERM */
+            int code;
+            process_wait(p, &code, false, deadline);
+            process_put(p);
+        }
+        deadline = timer_deadline_ms(2000);
     }
     kfree(list);
     jobs_reap();

@@ -390,22 +390,42 @@ void about_open(void)
 
 /* --------------------------------------------------------------- power -- */
 
+/* Fade the whole screen to black and say what is happening, the same
+ * picture the kernel then keeps up while it saves and stops (shell/
+ * power.c), so the hand-over is seamless. About a third of a second. */
+static void fade_out(const char *text)
+{
+    struct gfx_surface *s = &desktop.display.frame;
+    struct gfx_rect all = gfx_rect_make(0, 0, s->width, s->height);
+    gfx_reset_clip(s);
+    for (int step = 0; step < 8; step++) {
+        gfx_fill_rect(s, all, gfx_rgba(0, 0, 0, 0x40));
+        gfx_damage_all(&desktop.display.damage);
+        gfx_display_present(&desktop.display);
+        sleep_ms(40);
+    }
+    gfx_fill_rect(s, all, gfx_rgb(0, 0, 0));
+    gfx_draw_text_in(s, desktop.font_large, all, text, GFX_ALIGN_CENTER, gfx_rgb(0xB0, 0xB0, 0xB0));
+    gfx_damage_all(&desktop.display.damage);
+    gfx_display_present(&desktop.display);
+}
+
 void power_action(unsigned action)
 {
-    /* The kernel saves the disks and asks the programs to stop. It only
-     * listens to the foreground program - that's us. If it refuses
-     * (already shutting down), say why rather than doing nothing. */
+    /* The kernel asks every program to stop (SIGTERM), saves the disks
+     * and tells the devices. It only listens to the foreground program -
+     * that's us. If it refuses (already shutting down), say why rather
+     * than doing nothing. */
+    const char *text = action == POWER_RESTART ? "Restarting..." : "Shutting down...";
+    fade_out(text);
     int err = power(action);
     if (err < 0) {
-        char text[120];
-        snprintf(text, sizeof text, "Kovalen couldn't %s: %s.",
+        damage_all();                   /* the desktop back */
+        char message[120];
+        snprintf(message, sizeof message, "Kovalen couldn't %s: %s.",
                  action == POWER_RESTART ? "restart" : "shut down", error_name(err));
-        message_box(action == POWER_RESTART ? "Restart" : "Shut down", text, "info");
-        return;
+        message_box(action == POWER_RESTART ? "Restart" : "Shut down", message, "info");
     }
-    /* It is happening: show it while the kernel works. */
-    message_box(action == POWER_RESTART ? "Restart" : "Shut down",
-                action == POWER_RESTART ? "Restarting..." : "Shutting down...", "info");
 }
 
 void log_off(void)

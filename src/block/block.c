@@ -669,6 +669,20 @@ int block_sync(struct block_device *dev)
     return result;
 }
 
+int block_shutdown_all(void)
+{
+    sched_assert_may_block();
+    int clean = 0;
+    mutex_lock(&devices_lock);
+    list_for_each(node, &devices) {
+        struct block_device *d = list_entry(node, struct block_device, node);
+        if (d->parent == NULL && d->ops->shutdown != NULL && d->ops->shutdown(d) == 0)
+            clean++;
+    }
+    mutex_unlock(&devices_lock);
+    return clean;
+}
+
 void block_set_sync_hook(int (*hook)(void))
 {
     sync_hook = hook;

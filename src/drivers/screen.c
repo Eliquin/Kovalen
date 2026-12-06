@@ -919,10 +919,17 @@ static void feed_byte(uint8_t byte)
     }
 }
 
+static bool quiet;
+
+void screen_set_quiet(bool on)
+{
+    quiet = on;
+}
+
 void screen_putc(char c)
 {
-    if (fb == NULL)
-        return;                     /* no screen (yet): silently ignore */
+    if (fb == NULL || quiet)
+        return;                     /* no screen (yet), or quiet: ignore */
 
     /* The arrow must not be drawn over (or scrolled). If nobody called
      * screen_update_begin (panic output), hide it for this character. */

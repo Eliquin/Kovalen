@@ -5,7 +5,11 @@
 #include "shell/jobs.h"
 #include "fs/storage.h"
 #include "drivers/acpi.h"
-#include "drivers/nvme.h"
+#include "block/block.h"
+#include "drivers/audio/audio.h"
+#include "net/wifi/wifi.h"
+#include "drivers/timer.h"
+#include "drivers/screen.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/io.h"
 #include "sched/thread.h"
@@ -16,30 +20,81 @@
 /* Set once: a second request while the first is running is refused. */
 static bool shutting_down;
 
-/* Stop programs (so their files are closed), write all data, unmount
- * every volume. */
-static void save_everything(void)
+/* Say goodbye to the access point (a deauthentication), so the router
+ * frees our place at once instead of timing us out minutes later. */
+static void wifi_goodbye(void)
 {
+    struct net_wifi_status s;
+    wifi_get_status(&s);
+    if (s.state < NET_WIFI_CONNECTING || wifi_disconnect() < 0)
+        return;
+    uint64_t deadline = timer_deadline_ms(500);
+    do {
+        thread_sleep_ms(10);
+        wifi_get_status(&s);
+    } while (s.state >= NET_WIFI_CONNECTING && timer_ticks() < deadline);
+}
+
+/* Silence first: a short fade of whatever still plays, then the
+ * hardware mute, so the speakers don't pop when the power goes. */
+static void audio_silence(void)
+{
+    if (audio_fade_out(30) >= 0)
+        thread_sleep_ms(40);
+    audio_set_mute(true);
+}
+
+/* A dark screen saying what is happening (the picture the desktop faded
+ * to, so the hand-over is seamless). Then the screen goes quiet: the
+ * serial log still gets every message. If a program has the screen,
+ * this goes to the console's back buffer and appears when the screen
+ * comes back. */
+static void draw_power_screen(void *context)
+{
+    const char *text = context;
+    if (screen_width() == 0)
+        return;
+    screen_use_whole_screen();
+    screen_set_background(0x000000);
+    screen_set_color(0xB0B0B0);
+    screen_reset();
+    const struct screen_text_style style = { .scale = 2, .color = 0xB0B0B0 };
+    int64_t w = (int64_t)screen_text_width(text, 2);
+    screen_draw_text(((int64_t)screen_width() - w) / 2,
+                     ((int64_t)screen_height() - (int64_t)screen_cell_height() * 2) / 2,
+                     text, &style);
+    screen_set_quiet(true);
+}
+
+/* Ask the programs to stop (SIGTERM: they may save; the stubborn are
+ * killed), then write all data, unmount every volume, and tell the
+ * disks and the network the power is going. */
+static void save_everything(const char *text)
+{
+    console_draw(draw_power_screen, (void *)text);
     kprintf("Stopping programs...\n");
     jobs_stop_all();
+    audio_silence();
     kprintf("Writing data to the disks...\n");
     int busy = storage_shutdown();
     if (busy > 0)
         kprintf("[warn] %d volume(s) still in use; their data was written anyway\n", busy);
-    size_t clean = nvme_shutdown_all();
+    int clean = block_shutdown_all();
     if (clean > 0)
-        kprintf("NVMe: %zu disk(s) shut down cleanly.\n", clean);
+        kprintf("%d disk(s) told the power is going.\n", clean);
+    wifi_goodbye();
 }
 
 _Noreturn void power_off_now(void)
 {
     __atomic_store_n(&shutting_down, true, __ATOMIC_RELAXED);
-    save_everything();
+    save_everything("Shutting down...");
     if (acpi_can_power_off()) {
         kprintf("Powering off.\n");
         acpi_power_off();
     }
     /* No ACPI (or it didn't work): stop here, the user flips the switch. */
+    screen_set_quiet(false);
     kprintf("It is now safe to turn off the computer.\n");
     interrupts_disable();
     for (;;)
@@ -49,7 +104,7 @@ _Noreturn void power_off_now(void)
 _Noreturn void power_restart_now(void)
 {
     __atomic_store_n(&shutting_down, true, __ATOMIC_RELAXED);
-    save_everything();
+    save_everything("Restarting...");
     kprintf("Restarting...\n");
     interrupts_disable();
     /*

@@ -28,6 +28,9 @@ void screen_clear(void);
 /* Output one byte of UTF-8 text, which may contain control characters
  * and ANSI escape sequences (see screen.c for the list). */
 void screen_putc(char c);
+/* Quiet: text is not drawn (the serial port still gets it). For the
+ * shutdown screen, which must stay as it is drawn. A panic undoes it. */
+void screen_set_quiet(bool on);
 void screen_set_color(uint32_t foreground);
 /* The background for text (and for "reset" escape codes); used by text
  * drawn from now on. screen_reset() paints the whole screen with it. */

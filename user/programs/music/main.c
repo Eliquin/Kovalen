@@ -1579,6 +1579,14 @@ static void open_window(void)
         printf("music: can't open a window: %s\n", error_name(err));
 }
 
+/* Shut down (or a task manager's End): leave the loop as if the window
+ * was closed, so the place is saved and the sound fades out. */
+static void on_sigterm(int sig, struct signal_info *info, struct signal_context *context)
+{
+    (void)sig; (void)info; (void)context;
+    app.quit = true;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--selftest") == 0) {
@@ -1592,6 +1600,7 @@ int main(int argc, char **argv)
 
     memset(&app, 0, sizeof app);
     app.selected = app.hover = app.group_open = app.drag_row = app.last_click_row = -1;
+    signal_handle(SIGTERM, on_sigterm, 0);
     app.decode_index = -1;
     app.visible = app.focused = true;
     app.prefs = settings_open("music");     /* NULL: the defaults */
@@ -1683,6 +1692,8 @@ int main(int argc, char **argv)
             timeout = AUDIO_CHECK_MS;
         struct wm_event e;
         int r = wm_wait_event(&e, timeout);
+        if (r == -EINTR)
+            continue;                   /* a signal (SIGTERM sets app.quit) */
         if (r < 0) {
             status = r;
             break;

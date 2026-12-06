@@ -491,10 +491,42 @@ static int nvme_flush(struct block_device *dev)
     return status == 0 ? 0 : -EIO;
 }
 
+/*
+ * The power is about to go: the "normal shutdown" notification. This is
+ * a controller register, not a write to the media: the drive finishes its
+ * own housekeeping and records a clean power-off instead of an "unsafe
+ * shutdown". The lock is taken and kept and the disk marked dead, so
+ * nothing reaches it after.
+ */
+static int nvme_shutdown(struct block_device *dev)
+{
+    struct nvme *n = dev->driver_data;
+    mutex_lock(&n->lock);
+    n->dead = true;                         /* no more commands */
+    uint32_t cc = rd32(n, REG_CC);
+    if (cc == 0xFFFFFFFFu || !(cc & CC_ENABLE))
+        return -EIO;
+    wr32(n, REG_CC, (cc & ~CC_SHN_MASK) | CC_SHN_NORMAL);
+    uint64_t deadline = timer_deadline_ms(SHUTDOWN_WAIT_MS);
+    for (;;) {
+        uint32_t csts = rd32(n, REG_CSTS);
+        if (csts == 0xFFFFFFFFu)
+            return -EIO;
+        if ((csts & CSTS_SHST_MASK) == CSTS_SHST_DONE)
+            return 0;
+        if (timer_ticks() >= deadline) {
+            kprintf("[warn] %s: no answer to the shutdown notice\n", dev->name);
+            return -ETIMEDOUT;
+        }
+        thread_sleep_ms(1);
+    }
+}
+
 static const struct block_ops nvme_ops = {
     .read = nvme_read,
     .write = nvme_write,
     .flush = nvme_flush,
+    .shutdown = nvme_shutdown,
 };
 
 /* Identify strings: ASCII padded with spaces. */
@@ -899,42 +931,4 @@ size_t nvme_init(void)
             working++;
     }
     return working;
-}
-
-/*
- * Tell every disk the power is about to go (the "normal shutdown"
- * notification). This is a controller register, not a write to the
- * media: the drive finishes its own housekeeping and records a clean
- * power-off instead of an "unsafe shutdown". Each disk's lock is taken
- * and kept and the disk is marked dead, so nothing can reach it after.
- * Called at power-off/restart, after the volumes are unmounted.
- */
-size_t nvme_shutdown_all(void)
-{
-    size_t clean = 0;
-    for (size_t i = 0; i < disks_listed; i++) {
-        struct nvme *n = disks[i];
-        mutex_lock(&n->lock);
-        n->dead = true;                     /* no more commands */
-        uint32_t cc = rd32(n, REG_CC);
-        if (cc == 0xFFFFFFFFu || !(cc & CC_ENABLE))
-            continue;
-        wr32(n, REG_CC, (cc & ~CC_SHN_MASK) | CC_SHN_NORMAL);
-        uint64_t deadline = timer_deadline_ms(SHUTDOWN_WAIT_MS);
-        for (;;) {
-            uint32_t csts = rd32(n, REG_CSTS);
-            if (csts == 0xFFFFFFFFu)
-                break;
-            if ((csts & CSTS_SHST_MASK) == CSTS_SHST_DONE) {
-                clean++;
-                break;
-            }
-            if (timer_ticks() >= deadline) {
-                kprintf("[warn] nvme%zu: no answer to the shutdown notice\n", i);
-                break;
-            }
-            thread_sleep_ms(1);
-        }
-    }
-    return clean;
 }
