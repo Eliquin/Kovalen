@@ -221,7 +221,7 @@ runs as a system service, started and watched by init, is named
 `securityd`), `sessionk` (login loop and user sessions), `accountk`,
 `netk`, `diskk`. Apps and tools keep plain names. The rename of
 `securityd` (program, process name, the `securityd=off` boot option and
-the docs) is item 1 of Boot gardening, below; the old option is still
+the docs) is item 1 of Boot hardening, below; the old option is still
 accepted, with a log line, for one version.
 
 ---
@@ -336,7 +336,7 @@ data through a pipe, plays two sounds at once and draws at the screen's
 rate, with no memory lost; it passes in QEMU and on the Legion. Then
 Foundation 2 (below), and only then the musl layer and the platform.
 
-**v0.3 Boot gardening - a boot that can be trusted, measured and
+**v0.3 Boot hardening - a boot that can be trusted, measured and
 recovered** (track K and S; owner's decision, December 2026, after a
 third-party review of the boot path at ec76007 - taken as advice, not as
 a script). Firmware to desktop, one small item at a time, each with
