@@ -33,6 +33,17 @@
  * behind (the taskbar clock would be minutes late after a day). So the
  * chip is read again every CLOCK_RESYNC_MS, and the result is kept from
  * ever going backwards.
+ *
+ * ALIGNMENT (K104). The chip gives whole seconds, so a reading taken at a
+ * random moment inside a second puts our second boundaries up to a second
+ * away from the chip's - and each re-read moved them again, which made
+ * the wall clock (sched/clock.c) step by up to a second every 10 s. A
+ * kernel thread ("rtc-align") watches the chip, a millisecond at a time,
+ * until its second changes, and anchors our count at that moment; it
+ * does this again every minute, so the timer's drift never adds up.
+ * Once aligned, a re-read only corrects whole seconds the timer lost
+ * (two or more off: one off is the few milliseconds the boundary can be
+ * seen late) and keeps the anchor.
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -40,6 +51,7 @@
 #include "drivers/timer.h"
 #include "arch/x86_64/io.h"
 #include "sync/spinlock.h"
+#include "sched/thread.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
@@ -177,6 +189,7 @@ int rtc_read(struct date_time *out)
 #define CLOCK_RESYNC_MS 10000
 
 static bool clock_known;
+static bool clock_aligned;              /* under clock_lock: see ALIGNMENT */
 static int64_t clock_unix_at_read;
 static uint64_t clock_ticks_at_read;
 static int64_t clock_last_returned;     /* time_now never goes below this */
@@ -212,9 +225,23 @@ static void resync(void)
     struct date_time dt;
     uint64_t ticks = timer_ticks();
     if (rtc_read(&dt) == 0) {
+        int64_t chip = time_to_unix(&dt);
         uint64_t flags = spin_lock_irqsave(&clock_lock);
-        clock_unix_at_read = time_to_unix(&dt);
-        clock_ticks_at_read = ticks;
+        if (clock_aligned) {
+            /* Keep the anchor; put back only seconds the timer lost (or
+             * gained), whole ones. The anchor still moves forward so the
+             * next re-read is CLOCK_RESYNC_MS away. */
+            uint64_t elapsed_ms = timer_ticks_to_ms(ticks - clock_ticks_at_read);
+            int64_t whole = (int64_t)(elapsed_ms / 1000);
+            int64_t ours = clock_unix_at_read + whole;
+            clock_unix_at_read = ours;
+            clock_ticks_at_read += timer_ms_to_ticks((uint64_t)whole * 1000);
+            if (chip - ours >= 2 || ours - chip >= 2)
+                clock_unix_at_read = chip;
+        } else {
+            clock_unix_at_read = chip;
+            clock_ticks_at_read = ticks;
+        }
         spin_unlock_irqrestore(&clock_lock, flags);
     } else {
         /* Unreadable now (it was readable at boot): keep counting from the
@@ -251,4 +278,66 @@ bool time_now(int64_t *unix_seconds)
     spin_unlock_irqrestore(&clock_lock, flags);
     *unix_seconds = t;
     return true;
+}
+
+/* --------------------------------------------------------- ALIGNMENT -- */
+
+/* Watch the chip until its second changes (at most ~1.2 s), and anchor
+ * there. False if the chip can't be read or never changed. */
+static bool align_once(void)
+{
+    struct date_time dt;
+    if (rtc_read(&dt) != 0)
+        return false;
+    int64_t first = time_to_unix(&dt);
+    for (int i = 0; i < 1200; i++) {
+        thread_sleep_ms(1);
+        if (rtc_read(&dt) != 0)
+            return false;
+        int64_t now = time_to_unix(&dt);
+        if (now != first) {
+            uint64_t ticks = timer_ticks();
+            uint64_t flags = spin_lock_irqsave(&clock_lock);
+            clock_unix_at_read = now;
+            clock_ticks_at_read = ticks;
+            clock_aligned = true;
+            spin_unlock_irqrestore(&clock_lock, flags);
+            return true;
+        }
+    }
+    return false;
+}
+
+static int align_thread(void *argument)
+{
+    (void)argument;
+    bool told = false;
+    for (;;) {
+        if (align_once() && !told) {
+            klog_detail("Real-time clock: second boundary found; the wall clock follows it");
+            told = true;
+        }
+        thread_sleep_ms(60 * 1000);
+    }
+    return 0;
+}
+
+void rtc_align_start(void)
+{
+    if (!__atomic_load_n(&clock_known, __ATOMIC_ACQUIRE))
+        return;
+    struct thread *t = thread_create("rtc-align", align_thread, NULL);
+    if (t == NULL) {
+        klog_warn("Real-time clock: no memory for its thread; the wall clock may step");
+        return;
+    }
+    thread_detach(t);
+}
+
+bool rtc_aligned(void)
+{
+    uint64_t flags = spin_lock_irqsave(&clock_lock);
+    bool aligned = clock_aligned;
+    spin_unlock_irqrestore(&clock_lock, flags);
+    return aligned;
 }

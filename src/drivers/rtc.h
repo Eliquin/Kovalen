@@ -15,4 +15,9 @@ int  rtc_read(struct date_time *out);
 /* Read the clock once at boot, to make time_now() work. */
 void rtc_init(void);
 
+/* K104: start the thread that lines the clock up with the chip's second
+ * boundaries (needs the scheduler). rtc_aligned(): it has found one. */
+void rtc_align_start(void);
+bool rtc_aligned(void);
+
 #endif

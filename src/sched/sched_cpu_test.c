@@ -19,6 +19,7 @@
 #include "sched/wait.h"
 #include "sched/clock.h"
 #include "drivers/timer.h"
+#include "drivers/rtc.h"
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/cpu.h"
 #include "mm/leakcheck.h"
@@ -549,4 +550,13 @@ KTEST(idle_cpus_steal_and_busy_cpus_balance)
         moved += info[i].stolen + info[i].pulled;
     kprintf("(%u of %lu CPUs loaded; %lu threads moved so far) ", loaded, (uint64_t)n, moved);
     KCHECK_EQ(loaded, (uint32_t)n);
+}
+
+/* K104: the clock finds the chip's second boundary soon after boot (QEMU
+ * has a real-time clock), so the wall clock stops stepping. */
+KTEST(the_clock_lines_up_with_the_real_time_clock)
+{
+    for (int i = 0; i < 300 && !rtc_aligned(); i++)
+        thread_sleep_ms(10);
+    KCHECK(rtc_aligned());
 }

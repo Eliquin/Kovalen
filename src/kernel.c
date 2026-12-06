@@ -654,6 +654,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     /* The watchdog: throttling, machine checks, lockups, hung threads,
      * interrupt storms, NVMe warnings - logged, never acted on. */
     watchdog_start();
+    rtc_align_start();                          /* K104 */
 
     klog_ok("Boot complete in %lu ms", timer_uptime_ms());
 
