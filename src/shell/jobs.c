@@ -73,6 +73,11 @@ void jobs_reap(void)
 
 int jobs_wait_foreground(struct process *p)
 {
+    return jobs_wait_foreground_watched(p, NULL, NULL);
+}
+
+int jobs_wait_foreground_watched(struct process *p, bool (*still_ok)(void *), void *argument)
+{
     struct terminal *terminal = shell_session()->terminal;
     uint64_t interrupts = shell_break_mark();
     bool killed = false;
@@ -94,6 +99,10 @@ int jobs_wait_foreground(struct process *p)
      * closed window kills at once: nobody is left to see it. */
     unsigned presses = 0;
     while (process_wait(p, &code, false, timer_deadline_ms(50)) == -ETIMEDOUT) {
+        if (!killed && still_ok != NULL && !still_ok(argument)) {
+            process_kill(p);
+            killed = true;
+        }
         if (killed || !shell_break_pressed(interrupts))
             continue;
         interrupts = shell_break_mark();

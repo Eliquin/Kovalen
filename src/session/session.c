@@ -58,6 +58,32 @@ static bool        pending_unsaved;         /* ...after a change not saved */
 static char        pending_name[ACCOUNT_NAME_MAX];
 static int64_t     desktop_pid;             /* the session's desktop, or 0 */
 static uint64_t    desktop_ready_ms;        /* when it said ready; 0: not yet */
+static uint64_t    ready_deadline_ms = SESSION_READY_DEADLINE_MS;
+
+void session_set_ready_deadline(uint64_t milliseconds)
+{
+    ready_deadline_ms = milliseconds != 0 ? milliseconds : SESSION_READY_DEADLINE_MS;
+}
+
+/* jobs_wait_foreground_watched: false ends the program. */
+struct start_watch {
+    const char *name;
+    uint64_t    started;
+    bool        timed_out;
+};
+
+static bool ready_in_time(void *argument)
+{
+    struct start_watch *w = argument;
+    if (__atomic_load_n(&desktop_ready_ms, __ATOMIC_ACQUIRE) != 0)
+        return true;
+    if (timer_uptime_ms() - w->started < ready_deadline_ms)
+        return true;
+    klog_fail("Session: %s did not say it was ready within %lu ms; ending it", w->name,
+              ready_deadline_ms);
+    w->timed_out = true;
+    return false;
+}
 static bool        logout_requested;
 
 static bool unsaved_change(int err);        /* the forced change, below */
@@ -162,7 +188,8 @@ enum session_end session_run(const char *const *argv, size_t argc, const char *c
         struct process *watched = process_find(process_pid(p));
         __atomic_store_n(&desktop_ready_ms, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&desktop_pid, process_pid(p), __ATOMIC_RELEASE);
-        int code = jobs_wait_foreground(p);
+        struct start_watch watch = { argv[0], timer_uptime_ms(), false };
+        int code = jobs_wait_foreground_watched(p, ready_in_time, &watch);
         __atomic_store_n(&desktop_pid, 0, __ATOMIC_RELEASE);
         /* Item 7 (Boot hardening): did it get as far as "ready"? A crash
          * before is a broken start - restarting rarely helps - and one
@@ -170,6 +197,18 @@ enum session_end session_run(const char *const *argv, size_t argc, const char *c
         bool was_ready = __atomic_load_n(&desktop_ready_ms, __ATOMIC_ACQUIRE) != 0;
         if (was_ready)
             start_failures = 0;
+        if (watch.timed_out) {
+            if (watched != NULL)
+                process_put(watched);
+            if (++start_failures >= SESSION_MAX_START_FAILURES) {
+                klog_fail("Session: %s failed while starting %d times in a row; not "
+                          "restarting it", argv[0], start_failures);
+                return SESSION_NEVER_READY;
+            }
+            kprintf("%s did not start in time; trying once more...\n", argv[0]);
+            thread_sleep_ms(RESTART_DELAY_MS);
+            continue;
+        }
         int64_t ended_by = watched != NULL ? process_ended_by(watched) : 0;
         if (watched != NULL)
             process_put(watched);

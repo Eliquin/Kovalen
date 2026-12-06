@@ -66,3 +66,18 @@ KTEST(session_tells_a_failed_start_from_a_crash_after_ready)
     /* Only the session's own desktop may say ready. */
     KCHECK_EQ(session_sys_login(LOGIN_READY, NULL, NULL, NULL), -EPERM);
 }
+
+KTEST(session_ends_a_program_that_never_says_ready)
+{
+    /* spin runs forever and never says "ready": a hang while starting.
+     * It is ended at the deadline, tried once more, then given up. */
+    session_set_ready_deadline(300);
+    const char *hang[] = { "spin" };
+    uint64_t start = timer_uptime_ms();
+    enum session_end end = session_run(hang, 1, "/");
+    uint64_t took = timer_uptime_ms() - start;
+    session_set_ready_deadline(0);
+    KCHECK_EQ(end, SESSION_NEVER_READY);
+    KCHECK(took >= 300 * SESSION_MAX_START_FAILURES);
+    KCHECK(took < 10000);
+}

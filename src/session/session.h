@@ -64,6 +64,8 @@
  *   input. A crash BEFORE that is "failed while starting": tried once
  *   more, then given up (SESSION_MAX_START_FAILURES in a row,
  *   SESSION_NEVER_READY) - a broken start is not fixed by a crash loop.
+ *   Not ready within SESSION_READY_DEADLINE_MS counts the same: it is
+ *   ended (a hang while starting would otherwise leave a black screen).
  *   A crash AFTER it is restarted as above. When it ends, for whatever reason, the shell
  *   starts; its `desktop` command starts a new desktop session.
  *
@@ -84,6 +86,12 @@ struct login_info;
 /* A desktop that crashes before it said "ready" (LOGIN_READY) is tried
  * this many times in a row, then given up on: it is not going to start. */
 #define SESSION_MAX_START_FAILURES 2
+/* ...and one that hasn't said "ready" this long after it started is
+ * ended and counted as a failed start: a hang while starting. */
+#define SESSION_READY_DEADLINE_MS  30000
+
+/* Tests only: a shorter deadline (0: back to SESSION_READY_DEADLINE_MS). */
+void session_set_ready_deadline(uint64_t milliseconds);
 #define SESSION_CRASH_WINDOW_MS  60000
 
 /* How a desktop session ended. */

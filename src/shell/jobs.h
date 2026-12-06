@@ -1,6 +1,7 @@
 /* jobs.h - shell commands for user programs. See jobs.c. */
 #ifndef SHELL_JOBS_H
 #define SHELL_JOBS_H
+#include <stdbool.h>
 
 void cmd_run(const char *args);
 void cmd_desktop(const char *args);
@@ -14,6 +15,9 @@ void cmd_programs(const char *args);
  * releases `p` and returns its exit code. */
 struct process;
 int jobs_wait_foreground(struct process *p);
+/* The same, and `still_ok(argument)` is asked 20 times a second: when it
+ * says false, the program is killed (the session's start deadline). */
+int jobs_wait_foreground_watched(struct process *p, bool (*still_ok)(void *), void *argument);
 
 /* Report (and clean up after) background jobs that have finished. */
 void jobs_reap(void);
