@@ -24,10 +24,16 @@
  * (which may sleep and fault the page in) and tries again (sync/futex.c).
  *
  * OUT OF MEMORY
- * If no RAM can be found for a page, the program is ended - only it - with
- * EXIT_OUT_OF_MEMORY and a line in the log. From ring 3 that happens at
- * once, here. In a system call the copy fails (-EFAULT) and the program is
- * marked to end on its way back to user mode, with no lock held.
+ * If no RAM can be found for a page, the BIGGEST program is ended (K94):
+ * the one with the most private pages among those the toucher's account
+ * could end itself, never the protected security service
+ * (process_pick_out_of_memory_victim). If that is another program, it is
+ * ended, and the touch tries again as its memory comes back (up to a
+ * second). If the toucher is the biggest, or nothing came back, the
+ * toucher is ended with EXIT_OUT_OF_MEMORY and a line in the log. From
+ * ring 3 that happens at once, here. In a system call the copy fails
+ * (-EFAULT) and the program is marked to end on its way back to user
+ * mode, with no lock held.
  */
 #include "mm/fault.h"
 #include "mm/user_memory.h"
@@ -39,6 +45,8 @@
 #include "arch/x86_64/probe.h"
 #include "arch/x86_64/user_mode.h"
 #include "proc/process.h"
+#include "sched/thread.h"
+#include "mm/memory.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
 
@@ -77,6 +85,24 @@ bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
     interrupts_enable();
     int err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
                                    (error & PF_FETCH) != 0);
+    if (err == -ENOMEM) {
+        struct process *victim = process_pick_out_of_memory_victim(p);
+        if (victim != NULL && victim != p) {
+            kprintf("\n[out of memory: ending process %ld '%s', the biggest (%lu KiB), so "
+                    "that process %ld '%s' can go on]\n", victim->pid, victim->name,
+                    (uint64_t)__atomic_load_n(&victim->private_pages, __ATOMIC_RELAXED) *
+                        (PAGE_SIZE / 1024), p->pid, p->name);
+            user_memory_count_out_of_memory();
+            process_kill(victim);
+            for (int i = 0; i < 50 && err == -ENOMEM; i++) {
+                thread_sleep_ms(20);
+                err = process_handle_fault(p, address, (error & PF_WRITE) != 0,
+                                           (error & PF_FETCH) != 0);
+            }
+        }
+        if (victim != NULL)
+            process_put(victim);
+    }
     if (err == -ENOMEM) {
         user_memory_count_out_of_memory();
         kprintf("\n[process %ld '%s' is out of memory: no RAM left for its page at %p; "

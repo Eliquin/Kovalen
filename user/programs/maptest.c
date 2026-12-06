@@ -15,6 +15,8 @@
  *                             then touches every page (the kernel test
  *                             takes the RAM away first: must be ended with
  *                             EXIT_OUT_OF_MEMORY)
+ *   maptest hold MIB          maps MIB MiB, touches every page, then sleeps
+ *                             (the big program out-of-memory should end)
  *   maptest futex-wait FILE   maps FILE shared, sleeps on a futex in it
  *   maptest futex-wake FILE   wakes that futex from another program
  *   maptest futex-timeout FILE  sleeps on it with a 100 ms timeout
@@ -439,6 +441,18 @@ static int out_of_memory(const char *mib_text, const char *go)
     return 0;
 }
 
+static int hold(const char *mib_text)
+{
+    size_t length = (size_t)number(mib_text) << 20;
+    volatile uint8_t *p = map_anonymous(length, MEMORY_READ | MEMORY_WRITE);
+    if (p == NULL)
+        return 2;
+    for (size_t at = 0; at < length; at += PAGE)
+        p[at] = 1;
+    for (;;)
+        sleep_ms(1000);                         /* until it is ended */
+}
+
 /* Map FILE (one page, made if needed) shared read/write. */
 static volatile uint32_t *map_futex_file(const char *path)
 {
@@ -583,6 +597,8 @@ int main(int argc, char **argv)
         return past_end();
     if (strcmp(mode, "oom") == 0 && argc > 3)
         return out_of_memory(argv[2], argv[3]);
+    if (strcmp(mode, "hold") == 0 && argc > 2)
+        return hold(argv[2]);
     if (strcmp(mode, "futex-shm") == 0)
         return futex_shm_parent();
     if (strcmp(mode, "futex-shm-child") == 0 && argc > 2)
@@ -600,7 +616,7 @@ int main(int argc, char **argv)
         if (strcmp(mode, "futex-timeout") == 0)
             return futex_timeout(word);
     }
-    printf("usage: maptest [write-readonly | past-end | oom MIB GO | futex-wait FILE |\n"
+    printf("usage: maptest [write-readonly | past-end | oom MIB GO | hold MIB | futex-wait FILE |\n"
            "               futex-wake FILE | futex-timeout FILE | futex-shm | touch-futex]\n");
     return 99;
 }

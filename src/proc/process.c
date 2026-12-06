@@ -1313,6 +1313,32 @@ size_t process_private_pages_total(void)
     return total;
 }
 
+struct process *process_pick_out_of_memory_victim(const struct process *toucher)
+{
+    struct process *victim = NULL;
+    size_t most = 0;
+    bool root = cred_is_root(&toucher->cred);
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    list_for_each(node, &all_processes) {
+        struct process *p = list_entry(node, struct process, all_node);
+        if (p->state != PROCESS_ALIVE || p->space == NULL || security_process_protected(p))
+            continue;
+        if (!root && p->cred.uid != toucher->cred.uid)
+            continue;               /* nobody's memory need ends another's */
+        size_t pages = __atomic_load_n(&p->private_pages, __ATOMIC_RELAXED);
+        if (victim == NULL || pages > most) {
+            victim = p;
+            most = pages;
+        }
+    }
+    if (victim != NULL) {
+        KASSERT(victim->references > 0);
+        victim->references++;           /* process_get, under the lock held */
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return victim;
+}
+
 /* ------------------------------------------------------- the foreground -- */
 
 void process_set_foreground(int64_t pid)

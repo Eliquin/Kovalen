@@ -566,6 +566,15 @@ int  process_get_details(int64_t pid, const struct cred *asker, struct process_d
 /* The private memory of every program together, in pages (SYS_STATS's
  * memory breakdown). Shared memory is not in it: shm_total_pages(). */
 size_t process_private_pages_total(void);
+
+/*
+ * K94: when RAM runs out at a program's first touch, which program to
+ * end - the one holding the most private pages, among those `toucher`
+ * may end itself (its own account's; any, for root), never the protected
+ * security service. Returns it with a reference (process_put it), or
+ * NULL if there is none.
+ */
+struct process *process_pick_out_of_memory_victim(const struct process *toucher);
 /* How many programs are running (alive, not yet collected). */
 size_t process_count(void);
 int64_t process_pid(const struct process *p);

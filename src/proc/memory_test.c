@@ -47,6 +47,16 @@ static int finish(struct process *p, uint64_t ms)
     return code;
 }
 
+/* The same, as another ordinary account. */
+static struct process *start_other(const char *const *argv, size_t argc)
+{
+    struct cred other = { UID_USER + 1, GID_USERS };
+    struct process *p;
+    if (process_spawn_as(argv[0], argv, argc, NULL, "/", 0, &other, &p) < 0)
+        return NULL;
+    return p;
+}
+
 static int run(const char *const *argv, size_t argc)
 {
     struct process *p = start(argv, argc);
@@ -149,8 +159,9 @@ KTEST(commit_accounting_refuses_more_than_the_machine_has)
 
 /*
  * A program that was promised memory, when the RAM is gone by the time it
- * touches it: only that program is ended (EXIT_OUT_OF_MEMORY), the other
- * programs and the kernel go on.
+ * touches it, and it is the biggest program its account could end: only it
+ * is ended (EXIT_OUT_OF_MEMORY). Another account's program is never chosen
+ * (the bystander), and the kernel goes on.
  */
 KTEST(running_out_of_ram_at_first_touch_ends_only_that_program)
 {
@@ -159,7 +170,7 @@ KTEST(running_out_of_ram_at_first_touch_ends_only_that_program)
     const char *go = "/tmp/maptest-go";
     vfs_unlink(go);
     const char *bystander_argv[] = { "spin", "sleep" };
-    struct process *bystander = start(bystander_argv, 2);
+    struct process *bystander = start_other(bystander_argv, 2);
     const char *argv[] = { "maptest", "oom", "16", go };
     struct process *p = start(argv, 4);
     KCHECK(p != NULL && bystander != NULL);
@@ -196,6 +207,54 @@ KTEST(running_out_of_ram_at_first_touch_ends_only_that_program)
     /* And programs still start and get memory. */
     const char *again[] = { "maptest", "touch-futex" };
     KCHECK_EQ(run(again, 2), 0);
+    KCHECK(mem_settle_like(&before, 10000, &after));
+    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+}
+
+/*
+ * K94: when RAM runs out at a first touch, the BIGGEST program of the
+ * toucher's account is ended - here one holding 24 MiB - and the toucher
+ * gets the RAM it gave back and finishes normally.
+ */
+KTEST(running_out_of_ram_ends_the_biggest_program_instead)
+{
+    struct mem_snapshot before, after;
+    mem_snapshot_now(&before);
+    const char *go = "/tmp/maptest-go";
+    vfs_unlink(go);
+    const char *hold_argv[] = { "maptest", "hold", "24" };
+    struct process *big = start(hold_argv, 3);
+    const char *argv[] = { "maptest", "oom", "16", go };
+    struct process *p = start(argv, 4);
+    KCHECK(p != NULL && big != NULL);
+    uint64_t deadline = timer_deadline_ms(20000);
+    while ((__atomic_load_n(&big->private_pages, __ATOMIC_RELAXED) < 6144 ||
+            __atomic_load_n(&p->committed_pages, __ATOMIC_RELAXED) < 4096) &&
+           timer_ticks() < deadline)
+        thread_sleep_ms(5);
+    bool ready = big->private_pages >= 6144 && p->committed_pages >= 4096;
+    struct user_memory_stats s0, s1;
+    user_memory_get_stats(&s0);
+
+    page_cache_reclaim(SIZE_MAX);
+    struct grab held = { PHYS_NULL, 0 };
+    grab_until(&held, USER_MEMORY_RESERVE_PAGES + 8);
+    struct vfs_file *f = NULL;
+    int opened = vfs_open(go, FILE_WRITE | FILE_CREATE, &f);
+    if (opened == 0)
+        vfs_close(f);
+    int code = finish(p, 30000);
+    int big_code = finish(big, 10000);
+    grab_release(&held);
+    user_memory_get_stats(&s1);
+    vfs_unlink(go);
+
+    KCHECK(ready);
+    KCHECK_EQ(opened, 0);
+    KCHECK_EQ(code, 0);                 /* the toucher went on */
+    KCHECK_EQ(big_code, EXIT_KILLED);   /* the biggest was ended */
+    KCHECK_EQ(s1.out_of_memory, s0.out_of_memory + 1);
     KCHECK(mem_settle_like(&before, 10000, &after));
     KCHECK_EQ(after.comparable_pages, before.comparable_pages);
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);
