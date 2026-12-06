@@ -37,8 +37,12 @@
 struct kobject;
 
 /* Make a pipe: two new objects with one reference each (the caller's).
- * 0, -EINVAL (flags), -ENFILE (PIPE_MAX_TOTAL), -ENOMEM. */
+ * 0, -EINVAL (flags), -ENFILE (PIPE_MAX_TOTAL, or the caller's account
+ * has PIPE_MAX_PER_USER), -ENOMEM. pipe_create_as counts the pipe
+ * against `uid` (pipe_create: the current thread's, cred_current()). */
 int  pipe_create(uint32_t flags, struct kobject **read_end, struct kobject **write_end);
+int  pipe_create_as(uint32_t uid, uint32_t flags, struct kobject **read_end,
+                    struct kobject **write_end);
 
 /*
  * Read up to `size` bytes from read end `end` into `buffer` (a program's

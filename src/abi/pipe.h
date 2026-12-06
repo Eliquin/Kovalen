@@ -54,7 +54,8 @@
  *       ends[1] = the write end (RIGHT_WRITE | RIGHT_TRANSFER). flags:
  *       PIPE_NONBLOCK for both ends. -EFAULT (ends not writable; nothing
  *       made), -EINVAL (unknown flags), -EMFILE (no two free handles),
- *       -ENFILE (PIPE_MAX_TOTAL pipes exist), -ENOMEM.
+ *       -ENFILE (PIPE_MAX_TOTAL pipes exist, or this account already made
+ *       PIPE_MAX_PER_USER that are still open), -ENOMEM.
  *   PIPE_SET_FLAGS (handle, flags) -> 0
  *       Set the flags of that end (shared by every holder of it).
  *   PIPE_GET_FLAGS (handle) -> flags
@@ -73,6 +74,8 @@
 #define PIPE_BUFFER_SIZE  (64u * 1024)  /* bytes a pipe holds                 */
 #define PIPE_ATOMIC_MAX   4096u         /* writes up to this size go in whole */
 #define PIPE_MAX_TOTAL    256           /* pipes in the whole system          */
+#define PIPE_MAX_PER_USER 64            /* made by one account (root: no own
+                                           limit, only the total)             */
 
 /* SYS_PIPE operations. */
 #define PIPE_CREATE       0u

@@ -218,6 +218,38 @@ KTEST(a_pipe_moves_bytes_in_order_and_ends)
     KCHECK_EQ(pipe_count(), 0);
 }
 
+/* K99: one account's pipes are capped at PIPE_MAX_PER_USER, so it can't
+ * take all PIPE_MAX_TOTAL; another account and root still get theirs, and
+ * closing gives the allowance back. */
+KTEST(one_account_cannot_take_every_pipe)
+{
+    static struct kobject *ends[PIPE_MAX_PER_USER][2];
+    uint32_t live = pipe_count();
+    int made = 0;
+    while (made < PIPE_MAX_PER_USER &&
+           pipe_create_as(1001, 0, &ends[made][0], &ends[made][1]) == 0)
+        made++;
+    KCHECK_EQ(made, PIPE_MAX_PER_USER);
+    struct kobject *r, *w;
+    KCHECK_EQ(pipe_create_as(1001, 0, &r, &w), -ENFILE);    /* its limit */
+    KCHECK_EQ(pipe_create_as(1002, 0, &r, &w), 0);          /* someone else */
+    kobject_put(r);
+    kobject_put(w);
+    KCHECK_EQ(pipe_create_as(UID_ROOT, 0, &r, &w), 0);      /* root */
+    kobject_put(r);
+    kobject_put(w);
+    /* One closed (both ends): room for exactly one more. */
+    kobject_put(ends[0][0]);
+    kobject_put(ends[0][1]);
+    KCHECK_EQ(pipe_create_as(1001, 0, &ends[0][0], &ends[0][1]), 0);
+    KCHECK_EQ(pipe_create_as(1001, 0, &r, &w), -ENFILE);
+    for (int i = 0; i < made; i++) {
+        kobject_put(ends[i][0]);
+        kobject_put(ends[i][1]);
+    }
+    KCHECK_EQ(pipe_count(), live);
+}
+
 KTEST(a_pipe_without_a_reader_refuses_writes)
 {
     struct kobject *r, *w;

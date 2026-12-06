@@ -4,6 +4,7 @@
  * abi/pipe.h (what programs see) and proc/pipe.h (the design) first.
  */
 #include "proc/pipe.h"
+#include "proc/cred.h"
 #include "proc/object.h"
 #include "proc/process.h"
 #include "proc/signal.h"
@@ -39,9 +40,60 @@ struct pipe {
     struct wait_queue writers;      /* waiting for room or for their turn   */
     struct pipe_end   read_end;
     struct pipe_end   write_end;
+    uint32_t          owner;        /* the account it is counted against    */
 };
 
 static uint32_t pipes_live;         /* atomic: at most PIPE_MAX_TOTAL       */
+
+/*
+ * K99: how many open pipes each account has made, so one account's
+ * programs can't take all PIPE_MAX_TOTAL (-ENFILE for everyone else).
+ * Root is not counted here, only in the total. A short table: when more
+ * accounts than it holds have pipes open at once, the next is refused.
+ */
+#define PIPE_USERS 32
+static struct { uint32_t uid; uint32_t count; } pipe_users[PIPE_USERS];
+static struct spinlock pipe_users_lock = SPINLOCK_INIT("pipe users");
+
+static bool user_take(uint32_t uid)
+{
+    if (uid == UID_ROOT)
+        return true;
+    bool ok = false;
+    uint64_t flags = spin_lock_irqsave(&pipe_users_lock);
+    int free_slot = -1;
+    for (int i = 0; i < PIPE_USERS; i++) {
+        if (pipe_users[i].count > 0 && pipe_users[i].uid == uid) {
+            ok = pipe_users[i].count < PIPE_MAX_PER_USER;
+            if (ok)
+                pipe_users[i].count++;
+            free_slot = -2;
+            break;
+        }
+        if (pipe_users[i].count == 0 && free_slot == -1)
+            free_slot = i;
+    }
+    if (free_slot >= 0) {
+        pipe_users[free_slot].uid = uid;
+        pipe_users[free_slot].count = 1;
+        ok = true;
+    }
+    spin_unlock_irqrestore(&pipe_users_lock, flags);
+    return ok;
+}
+
+static void user_give(uint32_t uid)
+{
+    if (uid == UID_ROOT)
+        return;
+    uint64_t flags = spin_lock_irqsave(&pipe_users_lock);
+    for (int i = 0; i < PIPE_USERS; i++)
+        if (pipe_users[i].count > 0 && pipe_users[i].uid == uid) {
+            pipe_users[i].count--;
+            break;
+        }
+    spin_unlock_irqrestore(&pipe_users_lock, flags);
+}
 
 static struct pipe_end *end_of(struct kobject *object)
 {
@@ -68,6 +120,7 @@ uint32_t pipe_count(void)
 
 static void pipe_free(struct pipe *pipe)
 {
+    user_give(pipe->owner);
     kfree(pipe->buffer);
     kfree(pipe);
     __atomic_sub_fetch(&pipes_live, 1, __ATOMIC_RELAXED);
@@ -124,9 +177,19 @@ static const struct kobject_ops end_ops = {
 
 int pipe_create(uint32_t flags, struct kobject **read_end, struct kobject **write_end)
 {
+    return pipe_create_as(cred_current().uid, flags, read_end, write_end);
+}
+
+int pipe_create_as(uint32_t uid, uint32_t flags, struct kobject **read_end,
+                   struct kobject **write_end)
+{
     if (flags & ~PIPE_FLAGS)
         return -EINVAL;
     if (__atomic_add_fetch(&pipes_live, 1, __ATOMIC_RELAXED) > PIPE_MAX_TOTAL) {
+        __atomic_sub_fetch(&pipes_live, 1, __ATOMIC_RELAXED);
+        return -ENFILE;
+    }
+    if (!user_take(uid)) {
         __atomic_sub_fetch(&pipes_live, 1, __ATOMIC_RELAXED);
         return -ENFILE;
     }
@@ -135,9 +198,11 @@ int pipe_create(uint32_t flags, struct kobject **read_end, struct kobject **writ
     if (pipe == NULL || buffer == NULL) {
         kfree(pipe);
         kfree(buffer);
+        user_give(uid);
         __atomic_sub_fetch(&pipes_live, 1, __ATOMIC_RELAXED);
         return -ENOMEM;
     }
+    pipe->owner = uid;
     pipe->lock = (struct spinlock)SPINLOCK_INIT("pipe");
     pipe->buffer = buffer;
     pipe->reader_open = true;
