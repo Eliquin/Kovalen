@@ -23,7 +23,9 @@
  *                                                           IOMMU, framebuffer, firmware;
  *                                                           version 2: Secure Boot and the
  *                                                           boot files' hash check;
- *                                                           version 3: the boot options
+ *                                                           version 3: the boot options;
+ *                                                           version 4: the boot's steps
+ *                                                           and their times
  *   HWINFO_LOG          char text[size]            0        the kernel log as text (root only)
  *   HWINFO_WATCHDOG     struct hwinfo_watchdog     0        the kernel watchdog's counts and
  *                                                           its last events (throttling,
@@ -50,10 +52,12 @@
  * (and treats fields beyond header.size as absent). So far:
  *   HWINFO_INTERRUPTS  2  sources[] appended (HWINFO_INTERRUPTS_V1_SIZE
  *                         bytes or more but less than the whole: 1)
- *   HWINFO_SYSTEM      3  version 2: Secure Boot and the boot files' hash
+ *   HWINFO_SYSTEM      4  version 2: Secure Boot and the boot files' hash
  *                         check appended (HWINFO_SYSTEM_V1_SIZE bytes or
  *                         more: 2 needs HWINFO_SYSTEM_V2_SIZE); version 3:
- *                         the boot options (the whole structure)
+ *                         the boot options (HWINFO_SYSTEM_V3_SIZE);
+ *                         version 4: the boot steps' times (the whole
+ *                         structure)
  *   everything else    1
  *
  * WHAT IS READ, AND HOW SAFELY (src/drivers/sensors/cpu_sensors.c)
@@ -577,6 +581,16 @@ _Static_assert(sizeof(struct hwinfo_tsc_sync) == 40, "struct hwinfo_tsc_sync is 
 
 #define HWINFO_BOOT_OPTIONS_MAX 256u
 
+/* hwinfo_system.boot_step_ms[]: when the boot reached each step
+ * (src/boot/boot_timing.h). */
+#define HWINFO_BOOT_STEPS                  8u
+#define HWINFO_BOOT_STEP_KERNEL_READY      0u   /* "Boot complete"            */
+#define HWINFO_BOOT_STEP_LOGIN_SHOWN       1u   /* the login screen's first frame */
+#define HWINFO_BOOT_STEP_PASSWORD_ACCEPTED 2u
+#define HWINFO_BOOT_STEP_DESKTOP_STARTED   3u   /* its process started        */
+#define HWINFO_BOOT_STEP_DESKTOP_FRAME     4u   /* its first frame on screen  */
+#define HWINFO_BOOT_STEP_DESKTOP_READY     5u   /* it said so (not yet: 0)    */
+
 struct hwinfo_system {
     struct hwinfo_header h;
     char     kernel_name[32];               /* "Helium-170"                   */
@@ -626,6 +640,9 @@ struct hwinfo_system {
      * entry's "cmdline:" (safe mode, writing to USB disks, ...); "" for
      * the normal entry. */
     char     boot_options[HWINFO_BOOT_OPTIONS_MAX];
+    /* Version 4: when this boot reached each step, in milliseconds since
+     * the kernel started (HWINFO_BOOT_STEP_*); 0 not (yet) reached. */
+    uint64_t boot_step_ms[HWINFO_BOOT_STEPS];
 };
 #define HWINFO_SYSTEM_V1_SIZE 3040u
 #define HWINFO_SYSTEM_V2_SIZE (HWINFO_SYSTEM_V1_SIZE + 192u)
@@ -633,7 +650,10 @@ _Static_assert(__builtin_offsetof(struct hwinfo_system, secure_boot) == HWINFO_S
                "struct hwinfo_system version 1 is ABI");
 _Static_assert(__builtin_offsetof(struct hwinfo_system, boot_options) == HWINFO_SYSTEM_V2_SIZE,
                "struct hwinfo_system version 2 is ABI");
-_Static_assert(sizeof(struct hwinfo_system) == HWINFO_SYSTEM_V2_SIZE + HWINFO_BOOT_OPTIONS_MAX,
+#define HWINFO_SYSTEM_V3_SIZE (HWINFO_SYSTEM_V2_SIZE + HWINFO_BOOT_OPTIONS_MAX)
+_Static_assert(__builtin_offsetof(struct hwinfo_system, boot_step_ms) == HWINFO_SYSTEM_V3_SIZE,
+               "struct hwinfo_system version 3 is ABI");
+_Static_assert(sizeof(struct hwinfo_system) == HWINFO_SYSTEM_V3_SIZE + 8 * HWINFO_BOOT_STEPS,
                "struct hwinfo_system is ABI");
 
 /* hwinfo_system.secure_boot: what the firmware's SecureBoot variable said. */

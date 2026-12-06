@@ -11,6 +11,9 @@
 #include "lib/string.h"
 #include "boot/build_info.h"
 #include "boot/boot_screen.h"
+#include "boot/boot_timing.h"
+#include "drivers/timer.h"
+#include "sched/thread.h"
 
 KTEST(cmdline_matches_whole_words_only)
 {
@@ -87,4 +90,27 @@ KTEST(boot_pause_setting_is_read_from_its_section)
     KCHECK_EQ(boot_pause_parse("", 0, BOOT_PAUSE_NEVER), BOOT_PAUSE_NEVER);
     /* Cut short: only the given bytes count. */
     KCHECK_EQ(boot_pause_parse(bare, 12, BOOT_PAUSE_PROBLEMS), BOOT_PAUSE_PROBLEMS);
+}
+
+KTEST(boot_steps_keep_the_first_time_only)
+{
+    uint64_t saved[HWINFO_BOOT_STEPS], now[HWINFO_BOOT_STEPS];
+    boot_steps_get(saved);
+    KCHECK(saved[BOOT_STEP_KERNEL_READY] > 0);      /* the tests run after it */
+    uint64_t zero[HWINFO_BOOT_STEPS] = { 0 };
+    boot_steps_set(zero);
+
+    uint64_t before = timer_uptime_ms();
+    boot_step_reached(BOOT_STEP_LOGIN_SHOWN);
+    boot_steps_get(now);
+    KCHECK(now[BOOT_STEP_LOGIN_SHOWN] >= before && now[BOOT_STEP_LOGIN_SHOWN] > 0);
+    KCHECK_EQ(now[BOOT_STEP_DESKTOP_FRAME], 0u);
+    uint64_t first = now[BOOT_STEP_LOGIN_SHOWN];
+    thread_sleep_ms(5);
+    boot_step_reached(BOOT_STEP_LOGIN_SHOWN);           /* a later frame */
+    boot_step_reached((enum boot_step)HWINFO_BOOT_STEPS);   /* out of range */
+    boot_steps_get(now);
+    KCHECK_EQ(now[BOOT_STEP_LOGIN_SHOWN], first);
+
+    boot_steps_set(saved);
 }

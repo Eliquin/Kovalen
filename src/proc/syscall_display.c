@@ -64,6 +64,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "boot/boot_info.h"
+#include "session/session.h"
 
 /* Rectangles copied in from the program per batch (on the kernel stack). */
 #define RECT_CHUNK 32
@@ -546,5 +547,9 @@ DISPLAY_SYSCALL(sys_display_present)
     }
     mutex_unlock(&display_lock);
     kobject_put(object);
+    /* The login screen's and the desktop's first frames are boot steps
+     * (boot/boot_timing.h). */
+    if (result == 0)
+        session_frame_shown(process_pid(process_current()));
     return result;
 }

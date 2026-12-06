@@ -662,6 +662,32 @@ static void test_boot_security(void)
     sy.h.size = HWINFO_SYSTEM_V2_SIZE;
     boot_options_text(&sy, options, sizeof options);
     CHECK(strstr(options, "not reported") != NULL, "version 2 kernel: %s", options);
+    sy.h.size = HWINFO_SYSTEM_V3_SIZE;
+    boot_options_text(&sy, options, sizeof options);
+    CHECK(strstr(options, "not reported") == NULL, "version 3 kernel: %s", options);
+
+    /* Version 4: the boot's steps. */
+    char text[512];
+    boot_time_text(&sy, text, sizeof text);
+    CHECK(strstr(text, "not reported") != NULL, "version 3 kernel: %s", text);
+    sy.h.size = sizeof sy;
+    memset(sy.boot_step_ms, 0, sizeof sy.boot_step_ms);
+    sy.boot_step_ms[HWINFO_BOOT_STEP_KERNEL_READY] = 1240;
+    boot_time_text(&sy, text, sizeof text);
+    CHECK(strcmp(text, "kernel ready at 1.2 s") == 0, "kernel only: %s", text);
+    sy.boot_step_ms[HWINFO_BOOT_STEP_LOGIN_SHOWN] = 2100;
+    boot_time_text(&sy, text, sizeof text);
+    CHECK(strcmp(text, "login screen after 2.1 s (kernel ready at 1.2 s)") == 0,
+          "login shown: %s", text);
+    desktop_time_text(&sy, text, sizeof text);
+    CHECK(text[0] == '\0', "no desktop yet: %s", text);
+    sy.boot_step_ms[HWINFO_BOOT_STEP_PASSWORD_ACCEPTED] = 9800;
+    sy.boot_step_ms[HWINFO_BOOT_STEP_DESKTOP_FRAME] = 10250;
+    desktop_time_text(&sy, text, sizeof text);
+    CHECK(strcmp(text, "on screen 0.4 s after the password") == 0, "desktop: %s", text);
+    boot_steps_report(&sy, text, sizeof text);
+    CHECK(strstr(text, "10250 ms") != NULL && strstr(text, "Desktop ready") != NULL,
+          "report: %s", text);
 }
 
 int selftest_run(void)

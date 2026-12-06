@@ -126,6 +126,10 @@ bool session_user(char *name, size_t size, struct cred *out);
  * or (nobody logged in: tests) the caller's own. */
 struct cred session_cred(void);
 
+/* A program put a frame on the screen (SYS_DISPLAY_PRESENT): the login
+ * screen's or the desktop's first one is a boot step. */
+void session_frame_shown(int64_t pid);
+
 /* Log out: ends the desktop; the console shell notices after the
  * command it is running. */
 void session_request_logout(void);

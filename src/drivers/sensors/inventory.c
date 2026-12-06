@@ -9,6 +9,7 @@
  * The drivers' own functions take their locks; nothing here holds a lock
  * across another call.
  */
+#include "boot/boot_timing.h"
 #include "drivers/sensors/sensors.h"
 #include "boot/verified_boot.h"
 #include "drivers/acpi.h"
@@ -284,4 +285,7 @@ void inventory_system(struct hwinfo_system *out)
 
     /* Version 3: the boot menu entry's options. */
     strlcpy(out->boot_options, info->cmdline, sizeof out->boot_options);
+
+    /* Version 4: the boot's steps. */
+    boot_steps_get(out->boot_step_ms);
 }

@@ -358,6 +358,9 @@ size_t report_build(const struct snapshot *snap, const struct inventory *inv,
         char options[HWINFO_BOOT_OPTIONS_MAX + 64];
         boot_options_text(sy, options, sizeof options);
         put(&w, "Boot options: %s\n", options);
+        char steps[512];
+        boot_steps_report(sy, steps, sizeof steps);
+        put(&w, "Boot steps (ms since the kernel started):\n%s", steps);
         put(&w, "Clock:        %s; TSC %lu Hz (%s)\n", sy->clock, sy->tsc_hz, sy->tsc_source);
         put(&w, "IOMMU:        %s, %u units, %lu faults\n", sy->iommu_active ? "on" : "off",
             sy->iommu_units, sy->iommu_faults);

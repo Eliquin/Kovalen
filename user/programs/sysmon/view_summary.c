@@ -193,6 +193,12 @@ static size_t identity_rows(struct kv *rows, size_t max)
             char options[HWINFO_BOOT_OPTIONS_MAX + 64];
             boot_options_text(sy, options, sizeof options);
             ROW("Boot options", "%s", options);
+            char boot_time[96], desktop_time[96];
+            boot_time_text(sy, boot_time, sizeof boot_time);
+            ROW("Boot time", "%s", boot_time);
+            desktop_time_text(sy, desktop_time, sizeof desktop_time);
+            if (desktop_time[0] != '\0')
+                ROW("Desktop", "%s", desktop_time);
         } else {
             ROW("Kernel", "unavailable (%s)", inv->system_error[0] ? inv->system_error : "not read");
         }

@@ -426,6 +426,13 @@ void diagnose(const struct diag_input *in, struct snapshot *snap);
  * looks like ("safe mode", "writing to USB disks", ...) and the options
  * themselves. */
 void boot_options_text(const struct hwinfo_system *sy, char *out, size_t size);
+/* The boot's steps (HWINFO_SYSTEM version 4). boot_time_text: until the
+ * login screen ("login screen after 2.1 s (kernel 1.2 s)"); desktop_time_text:
+ * from the password to the desktop ("on screen 0.4 s after the password").
+ * boot_steps_report: every step, one per line. */
+void boot_time_text(const struct hwinfo_system *sy, char *out, size_t size);
+void desktop_time_text(const struct hwinfo_system *sy, char *out, size_t size);
+void boot_steps_report(const struct hwinfo_system *sy, char *out, size_t size);
 enum severity boot_security(const struct hwinfo_system *sy, char *value, size_t value_size,
                             char *detail, size_t detail_size);
 const char *verdict_name(enum verdict v);

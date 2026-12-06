@@ -12,6 +12,7 @@
 #include "abi/syscall.h"
 #include "abi/exceptions.h"
 #include "boot/boot_info.h"
+#include "boot/boot_timing.h"
 #include "drivers/screen.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
@@ -151,6 +152,7 @@ enum session_end session_run(const char *const *argv, size_t argc, const char *c
         }
         klog_info("Session: %s started (process %ld%s)", argv[0], process_pid(p),
                   attempt > 1 ? ", restarted" : "");
+        boot_step_reached(BOOT_STEP_DESKTOP_STARTED);
 
         /* jobs_wait_foreground gives our reference back, so keep one of
          * our own to ask afterwards HOW it was ended. */
@@ -338,7 +340,18 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
     pending_cred = who;
     strlcpy(pending_name, user, sizeof pending_name);
     spin_unlock_irqrestore(&state_lock, flags);
+    boot_step_reached(BOOT_STEP_PASSWORD_ACCEPTED);
     return 0;
+}
+
+void session_frame_shown(int64_t pid)
+{
+    if (pid == 0)
+        return;
+    if (pid == __atomic_load_n(&login_pid, __ATOMIC_ACQUIRE))
+        boot_step_reached(BOOT_STEP_LOGIN_SHOWN);
+    else if (pid == __atomic_load_n(&desktop_pid, __ATOMIC_ACQUIRE))
+        boot_step_reached(BOOT_STEP_DESKTOP_FRAME);
 }
 
 void session_request_logout(void)

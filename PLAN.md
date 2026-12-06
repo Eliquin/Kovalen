@@ -366,7 +366,7 @@ tests; most of it prepares Foundation 2's init (below):
    times out). The watchdog starts as soon as the scheduler and the
    clock can carry it, not at the end, so a lockup during driver start
    is reported too.
-5. **Boot time to the desktop, measured**: "Boot complete in N ms" is
+5. ✅ **Boot time to the desktop, measured** (done: `src/boot/boot_timing.c` logs "Boot: <step> at N ms" for kernel ready, login screen shown (its first frame), password accepted, desktop started and its first frame, each the first time only; `HWINFO_SYSTEM` version 4 reports them and the System Monitor shows "Boot time" and "Desktop" on its Summary, every step in its report; KTEST `boot_steps_keep_the_first_time_only`. Still open: "desktop ready" comes with item 7, and comparing cold and warm boots on the Legion): "Boot complete in N ms" is
    logged before the session starts today. Add login shown, password
    accepted, desktop started, its first frame, and desktop ready; the
    System Monitor shows them, and cold and warm boots are compared. Then

@@ -530,7 +530,7 @@ KTEST(hwinfo_inventory_of_the_test_machine)
     KCHECK(sys->memory_reported > 0);
     /* Version 2: the boot's checks (boot/verified_boot.h). The test ISO
      * lists every file's hash; plain QEMU starts by BIOS or by UEFI. */
-    KCHECK_EQ(sys->h.version, 3u);
+    KCHECK_EQ(sys->h.version, 4u);
     KCHECK_EQ(sys->boot_hashes, HWINFO_BOOT_HASH_OK);
     KCHECK(sys->boot_files_checked > 0 && sys->boot_kernel_checked == 1);
     KCHECK_EQ(sys->boot_files_mismatched, 0u);
@@ -540,9 +540,12 @@ KTEST(hwinfo_inventory_of_the_test_machine)
     /* An older program asking with the version 1 size gets version 1. */
     KCHECK_EQ(hwinfo_answer_version(HWINFO_SYSTEM, HWINFO_SYSTEM_V1_SIZE), 1u);
     KCHECK_EQ(hwinfo_answer_version(HWINFO_SYSTEM, HWINFO_SYSTEM_V2_SIZE), 2u);
-    KCHECK_EQ(hwinfo_answer_version(HWINFO_SYSTEM, sizeof *sys), 3u);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_SYSTEM, HWINFO_SYSTEM_V3_SIZE), 3u);
+    KCHECK_EQ(hwinfo_answer_version(HWINFO_SYSTEM, sizeof *sys), 4u);
     /* Version 3: the boot options, as the boot loader passed them. */
     KCHECK(strncmp(sys->boot_options, "selftest", 8) == 0);
+    /* Version 4: the tests run after "Boot complete". */
+    KCHECK(sys->boot_step_ms[HWINFO_BOOT_STEP_KERNEL_READY] > 0);
     kfree(sys);
 
     struct hwinfo_acpi *acpi = kzalloc(sizeof *acpi);

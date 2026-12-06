@@ -570,7 +570,7 @@ void boot_options_text(const struct hwinfo_system *sy, char *out, size_t size)
     const char *o = sy->boot_options;
     while (*o == ' ')
         o++;
-    if (sy->h.size < sizeof *sy) {
+    if (sy->h.size < HWINFO_SYSTEM_V3_SIZE) {
         snprintf(out, size, "not reported by this kernel");
         return;
     }
@@ -639,4 +639,82 @@ enum severity boot_security(const struct hwinfo_system *sy, char *value, size_t 
              "The boot stick has no list of hashes, so nothing checked the kernel and its "
              "files (%s).", sb);
     return SEV_INFO;
+}
+
+/* ------------------------------------------------------- boot steps -- */
+
+static bool has_steps(const struct hwinfo_system *sy)
+{
+    return sy->h.size >= HWINFO_SYSTEM_V3_SIZE + sizeof sy->boot_step_ms;
+}
+
+static void seconds(uint64_t ms, char *out, size_t size)
+{
+    snprintf(out, size, "%lu.%lu s", (unsigned long)(ms / 1000),
+             (unsigned long)(ms % 1000 / 100));
+}
+
+void boot_time_text(const struct hwinfo_system *sy, char *out, size_t size)
+{
+    if (!has_steps(sy)) {
+        snprintf(out, size, "not reported by this kernel");
+        return;
+    }
+    const uint64_t *t = sy->boot_step_ms;
+    char kernel[24], login[24];
+    seconds(t[HWINFO_BOOT_STEP_KERNEL_READY], kernel, sizeof kernel);
+    if (t[HWINFO_BOOT_STEP_LOGIN_SHOWN] != 0) {
+        seconds(t[HWINFO_BOOT_STEP_LOGIN_SHOWN], login, sizeof login);
+        snprintf(out, size, "login screen after %s (kernel ready at %s)", login, kernel);
+    } else if (t[HWINFO_BOOT_STEP_KERNEL_READY] != 0) {
+        snprintf(out, size, "kernel ready at %s", kernel);
+    } else {
+        snprintf(out, size, "not measured");
+    }
+}
+
+void desktop_time_text(const struct hwinfo_system *sy, char *out, size_t size)
+{
+    const uint64_t *t = sy->boot_step_ms;
+    uint64_t pw = has_steps(sy) ? t[HWINFO_BOOT_STEP_PASSWORD_ACCEPTED] : 0;
+    uint64_t frame = has_steps(sy) ? t[HWINFO_BOOT_STEP_DESKTOP_FRAME] : 0;
+    char d[24];
+    if (pw != 0 && frame >= pw) {
+        seconds(frame - pw, d, sizeof d);
+        snprintf(out, size, "on screen %s after the password", d);
+    } else if (frame != 0) {
+        seconds(frame, d, sizeof d);
+        snprintf(out, size, "on screen at %s", d);
+    } else {
+        out[0] = '\0';
+    }
+}
+
+void boot_steps_report(const struct hwinfo_system *sy, char *out, size_t size)
+{
+    static const char *const names[HWINFO_BOOT_STEPS] = {
+        [HWINFO_BOOT_STEP_KERNEL_READY]      = "Kernel ready",
+        [HWINFO_BOOT_STEP_LOGIN_SHOWN]       = "Login screen shown",
+        [HWINFO_BOOT_STEP_PASSWORD_ACCEPTED] = "Password accepted",
+        [HWINFO_BOOT_STEP_DESKTOP_STARTED]   = "Desktop started",
+        [HWINFO_BOOT_STEP_DESKTOP_FRAME]     = "Desktop's first frame",
+        [HWINFO_BOOT_STEP_DESKTOP_READY]     = "Desktop ready",
+    };
+    size_t used = 0;
+    out[0] = '\0';
+    if (!has_steps(sy)) {
+        snprintf(out, size, "              not reported by this kernel\n");
+        return;
+    }
+    for (unsigned i = 0; i < HWINFO_BOOT_STEPS && used < size; i++) {
+        if (names[i] == NULL)
+            continue;
+        int n = sy->boot_step_ms[i] != 0
+              ? snprintf(out + used, size - used, "  %-22s %lu ms\n", names[i],
+                         (unsigned long)sy->boot_step_ms[i])
+              : snprintf(out + used, size - used, "  %-22s -\n", names[i]);
+        if (n < 0)
+            break;
+        used += (size_t)n;
+    }
 }

@@ -379,8 +379,9 @@ static void read_raw(uint64_t now)
     if (!system_valid || now - system_ms >= 5000) {
         rc = hwinfo(HWINFO_SYSTEM, &system, sizeof system, 0);
         /* Version 2 adds Secure Boot and the boot files' check, version
-         * 3 the boot options; an older kernel leaves them zero. */
-        system_valid = answer_ok_version(rc, &system, sizeof system, 3, why, sizeof why);
+         * 3 the boot options, 4 the boot's steps; an older kernel leaves
+         * them zero. */
+        system_valid = answer_ok_version(rc, &system, sizeof system, 4, why, sizeof why);
         if (system_valid && system.tsc_count > HWINFO_CPUS_MAX)
             system.tsc_count = HWINFO_CPUS_MAX;
         if (system_valid) {
@@ -1279,7 +1280,7 @@ static void read_inventory(void)
     READ(HWINFO_ACPI, acpi, acpi_error, 1);
     READ(HWINFO_PCI, pci, pci_error, 1);
     READ(HWINFO_USB, usb, usb_error, 1);
-    READ(HWINFO_SYSTEM, system, system_error, 3);
+    READ(HWINFO_SYSTEM, system, system_error, 4);
     READ(HWINFO_CPU, cpu, cpu_error, 1);
 #undef READ
     /* Every string the kernel gave must end inside its field; counts

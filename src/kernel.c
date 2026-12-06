@@ -67,6 +67,7 @@
 #include "lib/kprintf.h"
 #include "lib/klog.h"
 #include "boot/boot_screen.h"
+#include "boot/boot_timing.h"
 #include "arch/x86_64/cpu_info.h"
 #include "input/keymap.h"
 #include "fs/vfs.h"
@@ -657,6 +658,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     rtc_align_start();                          /* K104 */
 
     klog_ok("Boot complete in %lu ms", timer_uptime_ms());
+    boot_step_reached(BOOT_STEP_KERNEL_READY);
 
     /* The summary stays on the console for the shell. */
     struct klog_counts counts;
