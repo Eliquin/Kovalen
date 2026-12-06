@@ -518,8 +518,16 @@ struct menu_item {
     bool        disabled;
     bool        bold;
 };
+/* Open a menu over whatever pop-up is open (it stays, under the menu).
+ * Esc or a click outside closes only the menu; choosing an item closes
+ * the pop-up too, then calls `chosen`. */
 void menu_open(int32_t x, int32_t y, bool above, const struct menu_item *items, int count,
                void (*chosen)(int index, void *context), void *context);
+void menu_close(void);
+bool menu_is_open(void);
+void menu_layer_draw(struct gfx_surface *s);
+bool menu_layer_pointer(const struct input_event *e);  /* true: used */
+bool menu_layer_key(const struct input_event *e);
 
 /* --------------------------------------------------------- dialogs -- */
 

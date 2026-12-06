@@ -400,6 +400,7 @@ static struct gfx_rect popup_extent(struct gfx_rect r)
 
 void popup_open(const struct popup *p)
 {
+    menu_close();
     popup_close();
     popup = *p;
     damage(popup_extent(popup.rect));
@@ -407,6 +408,7 @@ void popup_open(const struct popup *p)
 
 void popup_close(void)
 {
+    menu_close();                       /* a menu over it goes with it    */
     if (popup.kind == POPUP_NONE)
         return;
     struct popup old = popup;
@@ -430,7 +432,16 @@ void popup_resize(struct gfx_rect rect)
 #define MENU_SEPARATOR 7
 #define MENU_PAD       3
 
+/*
+ * A menu is a layer of its own, over the pop-up that opened it (the
+ * Start menu's power arrow, a launcher tile, the open-apps list) or over
+ * nothing: the pop-up stays on screen under it. The menu takes the
+ * pointer and the keyboard; Esc or a click outside closes only the menu.
+ * Choosing an item closes both, then does it.
+ */
 static struct {
+    bool             open;
+    struct gfx_rect  rect;
     struct menu_item items[MENU_MAX];
     int              count;
     int              hover;             /* item under the pointer, or -1   */
@@ -440,7 +451,7 @@ static struct {
 
 static int32_t menu_item_y(int index)
 {
-    int32_t y = popup.rect.y + MENU_PAD;
+    int32_t y = menu.rect.y + MENU_PAD;
     for (int i = 0; i < index; i++)
         y += menu.items[i].label == NULL ? MENU_SEPARATOR : MENU_ROW;
     return y;
@@ -448,7 +459,7 @@ static int32_t menu_item_y(int index)
 
 static int menu_item_at(int32_t x, int32_t y)
 {
-    if (!gfx_rect_contains(popup.rect, x, y))
+    if (!gfx_rect_contains(menu.rect, x, y))
         return -1;
     for (int i = 0; i < menu.count; i++) {
         int32_t top = menu_item_y(i);
@@ -461,7 +472,7 @@ static int menu_item_at(int32_t x, int32_t y)
 
 static void menu_draw(struct gfx_surface *s)
 {
-    struct gfx_rect r = popup.rect;
+    struct gfx_rect r = menu.rect;
     if (desktop.layout == LAYOUT_PANTHEON) {
         /* Flat and dark, like the panel's other flyouts. */
         draw_popup_shadow(s, r, 8);
@@ -511,6 +522,7 @@ static void menu_choose(int index)
 {
     void (*chosen)(int, void *) = menu.chosen;
     void *context = menu.context;
+    menu_close();
     popup_close();
     if (chosen != NULL && index >= 0)
         chosen(index, context);
@@ -521,7 +533,7 @@ static bool menu_pointer(const struct input_event *e)
     int hit = menu_item_at(e->x, e->y);
     if (hit != menu.hover) {
         menu.hover = hit;
-        damage(popup.rect);
+        damage(menu.rect);
     }
     if ((e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT) && hit >= 0)
         menu_choose(hit);
@@ -541,11 +553,11 @@ static bool menu_key(const struct input_event *e)
                 break;
         }
         menu.hover = i;
-        damage(popup.rect);
+        damage(menu.rect);
     } else if (e->key == KEY_ENTER || e->key == KEY_KP_ENTER) {
         menu_choose(menu.hover);
     } else if (e->key == KEY_ESCAPE) {
-        popup_close();
+        menu_close();
     }
     return true;
 }
@@ -584,12 +596,54 @@ void menu_open(int32_t x, int32_t y, bool above, const struct menu_item *items, 
         x = 0;
     if (y < 0)
         y = 0;
-    struct popup p = {
-        .kind = POPUP_MENU,
-        .rect = gfx_rect_make(x, y, width, height),
-        .draw = menu_draw,
-        .pointer = menu_pointer,
-        .key = menu_key,
-    };
-    popup_open(&p);
+    menu.rect = gfx_rect_make(x, y, width, height);
+    menu.open = true;
+    damage(gfx_rect_make(x - 14, y - 14, width + 28, height + 28));
+}
+
+bool menu_is_open(void)
+{
+    return menu.open;
+}
+
+void menu_close(void)
+{
+    if (!menu.open)
+        return;
+    menu.open = false;
+    struct gfx_rect r = menu.rect;
+    damage(gfx_rect_make(r.x - 14, r.y - 14, r.w + 28, r.h + 28));
+}
+
+void menu_layer_draw(struct gfx_surface *s)
+{
+    if (menu.open)
+        menu_draw(s);
+}
+
+bool menu_layer_pointer(const struct input_event *e)
+{
+    if (!menu.open)
+        return false;
+    if (gfx_rect_contains(menu.rect, e->x, e->y)) {
+        menu_pointer(e);
+        return true;
+    }
+    if (menu.hover >= 0) {
+        menu.hover = -1;
+        damage(menu.rect);
+    }
+    /* A press outside closes the menu and is used up: the pop-up under it
+     * (or the window) doesn't also take it. */
+    if ((e->changed & e->buttons) != 0)
+        menu_close();
+    return true;
+}
+
+bool menu_layer_key(const struct input_event *e)
+{
+    if (!menu.open)
+        return false;
+    menu_key(e);
+    return true;
 }

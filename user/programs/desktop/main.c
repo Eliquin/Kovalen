@@ -463,6 +463,10 @@ static void on_pointer(const struct input_event *e)
         set_cursor(WM_CURSOR_ARROW, e->x, e->y);
         return;
     }
+    if (menu_layer_pointer(e)) {
+        set_cursor(WM_CURSOR_ARROW, e->x, e->y);
+        return;
+    }
     if (windows_dragging()) {
         windows_pointer(e);
     } else if (popup.kind != POPUP_NONE &&
@@ -587,6 +591,8 @@ static void on_key(const struct input_event *e)
             window_ask_close(w);
         return;
     }
+    if (menu_layer_key(e))
+        return;
     if (popup.kind != POPUP_NONE && popup.key != NULL) {
         popup.key(e);
         return;

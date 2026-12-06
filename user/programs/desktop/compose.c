@@ -380,6 +380,7 @@ static void draw_scene(struct gfx_surface *s)
     notify_draw(s);
     if (popup.kind != POPUP_NONE && popup.draw != NULL)
         popup.draw(s);
+    menu_layer_draw(s);                 /* over the pop-up that opened it */
     /* Brightness, in software (there is no backlight driver): the whole
      * picture darkened - all but the pointer and the statistics. */
     if (desktop.dim > 0)

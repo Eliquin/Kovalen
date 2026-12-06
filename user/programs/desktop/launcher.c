@@ -345,7 +345,6 @@ static void stack_menu_chosen(int index, void *context)
 static void tile_menu(int i, int32_t x, int32_t y)
 {
     const struct tile t = lc.shown[i];
-    popup_close();                      /* one pop-up at a time: the menu */
     if (t.app < 0) {
         const struct menu_item items[SM_COUNT] = {
             [SM_OPEN]   = { "Open", false, true },
