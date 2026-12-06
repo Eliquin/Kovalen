@@ -366,7 +366,7 @@ tests; most of it prepares Foundation 2's init (below):
    times out). The watchdog starts as soon as the scheduler and the
    clock can carry it, not at the end, so a lockup during driver start
    is reported too.
-5. ✅ **Boot time to the desktop, measured** (done: `src/boot/boot_timing.c` logs "Boot: <step> at N ms" for kernel ready, login screen shown (its first frame), password accepted, desktop started and its first frame, each the first time only; `HWINFO_SYSTEM` version 4 reports them and the System Monitor shows "Boot time" and "Desktop" on its Summary, every step in its report; KTEST `boot_steps_keep_the_first_time_only`. Still open: "desktop ready" comes with item 7, and comparing cold and warm boots on the Legion): "Boot complete in N ms" is
+5. ✅ **Boot time to the desktop, measured** (done: `src/boot/boot_timing.c` logs "Boot: <step> at N ms" for kernel ready, login screen shown (its first frame), password accepted, desktop started and its first frame, each the first time only; `HWINFO_SYSTEM` version 4 reports them and the System Monitor shows "Boot time" and "Desktop" on its Summary, every step in its report; KTEST `boot_steps_keep_the_first_time_only`. "desktop ready" since item 7. Still open: comparing cold and warm boots on the Legion): "Boot complete in N ms" is
    logged before the session starts today. Add login shown, password
    accepted, desktop started, its first frame, and desktop ready; the
    System Monitor shows them, and cold and warm boots are compared. Then
@@ -374,7 +374,7 @@ tests; most of it prepares Foundation 2's init (below):
 6. ✅ **Pauses only when they help** (done: `bootpause=always|problems|failures|never`, else root's `config set boot pause.when ...` in `/home/root/Settings/boot.conf`, else "problems" - a clean boot no longer waits; `nopause` still means never; `src/boot/boot_screen.c`, KTEST `boot_pause_setting_is_read_from_its_section`; a release build defaulting to "failures" comes with item 3): the 1.5 s "all well" pause and the
    15 s problem pause become a setting (boot option and Settings); a
    release build pauses only for failures, not for warnings.
-7. **Readiness, not existence**: the desktop tells the session manager
+7. ✅ **Readiness, not existence** (done: the desktop says ready through `SYS_LOGIN` `LOGIN_READY` after its first frame, once it waits for input; only the session's own desktop may. A crash before that is "failed while starting": tried once more, then `SESSION_NEVER_READY` and the console; a crash after it is restarted as before (3 in a minute); an error exit says "while starting". KTEST `session_tells_a_failed_start_from_a_crash_after_ready`. Still open: a desktop that hangs without ever saying ready is not noticed - needs a start deadline): the desktop tells the session manager
    "ready" (its first frame is on the screen and input works) instead of
    the session watching only for the process to exit. "Started",
    "ready", "failed while starting" and "crashed after ready" are

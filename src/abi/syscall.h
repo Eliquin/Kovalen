@@ -206,6 +206,9 @@ enum syscall_number {
 #define LOGIN_UNLOCK  3u
 #define LOGIN_CHANGE  4u                /* (name, old password, new password via info) */
 #define LOGIN_WAIT    5u                /* (name) -> ms to wait before trying it */
+#define LOGIN_READY   6u                /* the session's desktop: "my first frame is
+                                         * on the screen and I read input" (-EPERM
+                                         * from anyone else) */
 #define LOGIN_CHANGE_REQUIRED 1         /* LOGIN_TRY: right, but choose a new one first */
 #define LOGIN_NEW_PASSWORD_MIN 4        /* characters, for LOGIN_CHANGE           */
 #define LOGIN_FLAG_DEFAULT_ROOT 1u      /* root's password is still "toor"     */

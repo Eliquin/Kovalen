@@ -685,6 +685,9 @@ static void test_boot_security(void)
     sy.boot_step_ms[HWINFO_BOOT_STEP_DESKTOP_FRAME] = 10250;
     desktop_time_text(&sy, text, sizeof text);
     CHECK(strcmp(text, "on screen 0.4 s after the password") == 0, "desktop: %s", text);
+    sy.boot_step_ms[HWINFO_BOOT_STEP_DESKTOP_READY] = 10900;
+    desktop_time_text(&sy, text, sizeof text);
+    CHECK(strcmp(text, "ready 1.1 s after the password") == 0, "desktop ready: %s", text);
     boot_steps_report(&sy, text, sizeof text);
     CHECK(strstr(text, "10250 ms") != NULL && strstr(text, "Desktop ready") != NULL,
           "report: %s", text);

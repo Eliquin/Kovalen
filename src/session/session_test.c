@@ -11,6 +11,8 @@
 #include "session/session.h"
 #include "drivers/timer.h"
 #include "lib/string.h"
+#include "lib/errno.h"
+#include "abi/syscall.h"
 
 KTEST(session_finds_the_desktop_on_the_test_machine)
 {
@@ -36,7 +38,9 @@ KTEST(session_maps_how_programs_end_to_outcomes)
 
 KTEST(session_gives_up_on_a_program_that_keeps_crashing)
 {
-    const char *crash[] = { "crashme", "null" };
+    /* It says "ready" each time, then crashes: a working desktop that
+     * crashes is restarted, up to SESSION_MAX_CRASHES times. */
+    const char *crash[] = { "crashme", "ready-null" };
     uint64_t start = timer_uptime_ms();
     KCHECK_EQ(session_run(crash, 2, "/"), SESSION_GAVE_UP);
     /* Exactly SESSION_MAX_CRASHES runs, with a pause before each restart -
@@ -45,4 +49,20 @@ KTEST(session_gives_up_on_a_program_that_keeps_crashing)
     KCHECK(took >= 400 * (SESSION_MAX_CRASHES - 1));
     KCHECK(took < SESSION_CRASH_WINDOW_MS);
     KCHECK_STR_EQ(session_end_name(SESSION_GAVE_UP), "crashed too often");
+}
+
+KTEST(session_tells_a_failed_start_from_a_crash_after_ready)
+{
+    /* Crashes before it ever says "ready": a broken start, tried
+     * SESSION_MAX_START_FAILURES times and then given up - not restarted
+     * as often as a crash of a desktop that was working. */
+    const char *crash[] = { "crashme", "null" };
+    uint64_t start = timer_uptime_ms();
+    KCHECK_EQ(session_run(crash, 2, "/"), SESSION_NEVER_READY);
+    uint64_t took = timer_uptime_ms() - start;
+    KCHECK(took >= 400 * (SESSION_MAX_START_FAILURES - 1));
+    KCHECK(took < 400 * SESSION_MAX_CRASHES + 5000);
+    KCHECK_STR_EQ(session_end_name(SESSION_NEVER_READY), "failed while starting");
+    /* Only the session's own desktop may say ready. */
+    KCHECK_EQ(session_sys_login(LOGIN_READY, NULL, NULL, NULL), -EPERM);
 }

@@ -57,6 +57,7 @@ static struct cred pending_cred;
 static bool        pending_unsaved;         /* ...after a change not saved */
 static char        pending_name[ACCOUNT_NAME_MAX];
 static int64_t     desktop_pid;             /* the session's desktop, or 0 */
+static uint64_t    desktop_ready_ms;        /* when it said ready; 0: not yet */
 static bool        logout_requested;
 
 static bool unsaved_change(int err);        /* the forced change, below */
@@ -114,6 +115,7 @@ const char *session_end_name(enum session_end end)
     case SESSION_FAILED:     return "stopped with an error";
     case SESSION_GAVE_UP:    return "crashed too often";
     case SESSION_CANT_START: return "could not be started";
+    case SESSION_NEVER_READY: return "failed while starting";
     }
     return "ended";
 }
@@ -137,6 +139,7 @@ enum session_end session_run(const char *const *argv, size_t argc, const char *c
 {
     uint64_t crash_times[SESSION_MAX_CRASHES];
     int crash_count = 0;
+    int start_failures = 0;             /* in a row, before "ready" */
     for (unsigned attempt = 1;; attempt++) {
         struct process *p;
         /* SPAWN_FOREGROUND: it owns the screen and input from its first
@@ -157,9 +160,16 @@ enum session_end session_run(const char *const *argv, size_t argc, const char *c
         /* jobs_wait_foreground gives our reference back, so keep one of
          * our own to ask afterwards HOW it was ended. */
         struct process *watched = process_find(process_pid(p));
+        __atomic_store_n(&desktop_ready_ms, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&desktop_pid, process_pid(p), __ATOMIC_RELEASE);
         int code = jobs_wait_foreground(p);
         __atomic_store_n(&desktop_pid, 0, __ATOMIC_RELEASE);
+        /* Item 7 (Boot hardening): did it get as far as "ready"? A crash
+         * before is a broken start - restarting rarely helps - and one
+         * after is a crash of a working desktop, restarted as before. */
+        bool was_ready = __atomic_load_n(&desktop_ready_ms, __ATOMIC_ACQUIRE) != 0;
+        if (was_ready)
+            start_failures = 0;
         int64_t ended_by = watched != NULL ? process_ended_by(watched) : 0;
         if (watched != NULL)
             process_put(watched);
@@ -189,11 +199,24 @@ enum session_end session_run(const char *const *argv, size_t argc, const char *c
             return SESSION_LEFT;
         }
         if (!EXIT_IS_CRASH(code)) {
-            klog_warn("Session: %s stopped with exit code %d", argv[0], code);
+            klog_warn("Session: %s stopped with exit code %d%s", argv[0], code,
+                      was_ready ? "" : " while starting");
             return SESSION_FAILED;
         }
 
-        klog_warn("Session: %s crashed: %s", argv[0],
+        if (!was_ready) {
+            klog_warn("Session: %s failed while starting (crashed before it was ready): %s",
+                      argv[0], exception_name_of(EXIT_CRASH_VECTOR(code)));
+            if (++start_failures >= SESSION_MAX_START_FAILURES) {
+                klog_fail("Session: %s failed while starting %d times in a row; not "
+                          "restarting it", argv[0], start_failures);
+                return SESSION_NEVER_READY;
+            }
+            kprintf("%s failed while starting; trying once more...\n", argv[0]);
+            thread_sleep_ms(RESTART_DELAY_MS);
+            continue;
+        }
+        klog_warn("Session: %s crashed after it was ready: %s", argv[0],
                   exception_name_of(EXIT_CRASH_VECTOR(code)));
         if (too_many_crashes(crash_times, &crash_count, timer_uptime_ms())) {
             klog_fail("Session: %s crashed %d times within %d seconds; "
@@ -238,6 +261,20 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
         if (err == 0)
             session_request_logout();
         return err;
+    }
+    if (op == LOGIN_READY) {
+        int64_t pid = me != NULL ? process_pid(me) : 0;
+        if (pid == 0 || pid != __atomic_load_n(&desktop_pid, __ATOMIC_ACQUIRE))
+            return -EPERM;
+        uint64_t now = timer_uptime_ms(), expected = 0;
+        if (now == 0)
+            now = 1;
+        if (__atomic_compare_exchange_n(&desktop_ready_ms, &expected, now, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            klog_info("Session: the desktop is ready (process %ld)", pid);
+            boot_step_reached(BOOT_STEP_DESKTOP_READY);
+        }
+        return 0;
     }
     if (op == LOGIN_UNLOCK) {
         /* The desktop's lock screen: only it may ask, and only about the

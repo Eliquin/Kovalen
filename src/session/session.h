@@ -59,7 +59,12 @@
  *   (SYS_PROCESS_END) - it is started again (but not
  *   more than SESSION_MAX_CRASHES times within SESSION_CRASH_WINDOW_MS:
  *   a desktop that keeps crashing is broken, and the console is better
- *   than a crash loop). When it ends, for whatever reason, the shell
+ *   than a crash loop). "Started" is not "ready": the desktop says ready
+ *   (SYS_LOGIN LOGIN_READY) once its first frame is shown and it reads
+ *   input. A crash BEFORE that is "failed while starting": tried once
+ *   more, then given up (SESSION_MAX_START_FAILURES in a row,
+ *   SESSION_NEVER_READY) - a broken start is not fixed by a crash loop.
+ *   A crash AFTER it is restarted as above. When it ends, for whatever reason, the shell
  *   starts; its `desktop` command starts a new desktop session.
  *
  * Serial log markers (stable, for tests/hw-matrix.sh and for people
@@ -76,6 +81,9 @@
 struct login_info;
 
 #define SESSION_MAX_CRASHES      3
+/* A desktop that crashes before it said "ready" (LOGIN_READY) is tried
+ * this many times in a row, then given up on: it is not going to start. */
+#define SESSION_MAX_START_FAILURES 2
 #define SESSION_CRASH_WINDOW_MS  60000
 
 /* How a desktop session ended. */
@@ -84,6 +92,7 @@ enum session_end {
     SESSION_FAILED,         /* it stopped with an error (exit code != 0)    */
     SESSION_GAVE_UP,        /* it crashed too often; not restarted          */
     SESSION_CANT_START,     /* it could not be started at all               */
+    SESSION_NEVER_READY,    /* it crashed while starting, again and again   */
 };
 
 /* The program that is the graphical environment. */

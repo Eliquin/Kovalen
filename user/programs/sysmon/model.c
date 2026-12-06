@@ -678,8 +678,12 @@ void desktop_time_text(const struct hwinfo_system *sy, char *out, size_t size)
     const uint64_t *t = sy->boot_step_ms;
     uint64_t pw = has_steps(sy) ? t[HWINFO_BOOT_STEP_PASSWORD_ACCEPTED] : 0;
     uint64_t frame = has_steps(sy) ? t[HWINFO_BOOT_STEP_DESKTOP_FRAME] : 0;
+    uint64_t ready = has_steps(sy) ? t[HWINFO_BOOT_STEP_DESKTOP_READY] : 0;
     char d[24];
-    if (pw != 0 && frame >= pw) {
+    if (pw != 0 && ready >= pw) {
+        seconds(ready - pw, d, sizeof d);
+        snprintf(out, size, "ready %s after the password", d);
+    } else if (pw != 0 && frame >= pw) {
         seconds(frame - pw, d, sizeof d);
         snprintf(out, size, "on screen %s after the password", d);
     } else if (frame != 0) {

@@ -298,6 +298,10 @@ static inline int login_try(const char *name, const char *password)
 { return (int)syscall4(SYS_LOGIN, LOGIN_TRY, name, password, 0); }
 static inline int logout(void)
 { return (int)syscall4(SYS_LOGIN, LOGIN_LOGOUT, 0, 0, 0); }
+/* The desktop: tell the session it is ready (its first frame is shown and
+ * it reads input). Before this, a crash is "failed while starting". */
+static inline int login_ready(void)
+{ return (int)syscall4(SYS_LOGIN, LOGIN_READY, 0, 0, 0); }
 
 /* Drives (abi/volume.h): list them, eject one safely, mount it again. */
 static inline long volume_list(struct volume_device *out, size_t max)

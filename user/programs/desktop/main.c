@@ -879,6 +879,7 @@ int main(int argc, char **argv)
 
     uint64_t next_reap = desktop.now + REAP_MS;
     uint64_t next_settings = desktop.now + SETTINGS_MS;
+    bool frames_shown = false, told_ready = false;
     while (!desktop.quit) {
         desktop.now = uptime_ms();
         desktop.now_ns = uptime_ns();
@@ -960,6 +961,7 @@ int main(int argc, char **argv)
                 desktop.now = uptime_ms();
                 desktop.now_ns = uptime_ns();
                 compose_frame();
+                frames_shown = true;
                 /* A frame may have queued messages (acknowledgements,
                  * frame callbacks): send what the programs will take now. */
                 for (int i = 0; i < MAX_CLIENTS; i++)
@@ -973,6 +975,14 @@ int main(int argc, char **argv)
         }
         if (desktop.quit)
             break;
+
+        /* The first frame is on the screen and input is read from here
+         * on: tell the session (it tells a broken start from a crash of a
+         * working desktop by this). */
+        if (!told_ready && frames_shown) {
+            login_ready();
+            told_ready = true;
+        }
 
         /* Sleep until something happens. */
         struct handle_wait items[3 + MAX_CLIENTS];

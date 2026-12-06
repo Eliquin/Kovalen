@@ -589,7 +589,7 @@ _Static_assert(sizeof(struct hwinfo_tsc_sync) == 40, "struct hwinfo_tsc_sync is 
 #define HWINFO_BOOT_STEP_PASSWORD_ACCEPTED 2u
 #define HWINFO_BOOT_STEP_DESKTOP_STARTED   3u   /* its process started        */
 #define HWINFO_BOOT_STEP_DESKTOP_FRAME     4u   /* its first frame on screen  */
-#define HWINFO_BOOT_STEP_DESKTOP_READY     5u   /* it said so (not yet: 0)    */
+#define HWINFO_BOOT_STEP_DESKTOP_READY     5u   /* it said so (LOGIN_READY)   */
 
 struct hwinfo_system {
     struct hwinfo_header h;

@@ -52,6 +52,11 @@ int main(int argc, char **argv)
 
     if (strcmp(mode, "null") == 0)
         return *(volatile int *)(uintptr_t)zero;
+    /* For the session's tests: say "ready" like the desktop, then crash. */
+    if (strcmp(mode, "ready-null") == 0) {
+        login_ready();
+        return *(volatile int *)(uintptr_t)zero;
+    }
     if (strcmp(mode, "write-code") == 0) {
         *(volatile uint8_t *)(uintptr_t)main = 0xC3;
         return 0;
