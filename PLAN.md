@@ -400,6 +400,36 @@ Later, each its own stage: app sandboxing using the manifests' rights
 (K5), finer scheduler locking (K4), encryption and verified boot (S8,
 S9) moved into the v0.3 Foundation.)
 
+**Rust apps (owner's decision, December 2026).** Kovalen will run Rust
+programs built for it from source, through **its own Rust target**, not
+through Linux compatibility. Most new desktop software is written in
+Rust, and the first goal is WordCraft (github.com/storytold/wordcraft,
+MIT/Apache-2.0): a word processor that reads and writes .docx, built in
+layers whose user interface (egui) can be swapped and whose page
+renderer draws on the processor (vello_cpu), so it needs no graphics
+driver. Its sister apps from ArtCraft (a spreadsheet, an image editor
+and more) would follow the same road, each checked first for what it
+needs. The order:
+1. **Rust's standard library on Kovalen** (`x86_64-unknown-kovalen`):
+   files, threads, thread-local storage (the loader learns `PT_TLS`),
+   locks on futexes, time, arguments and environment, processes,
+   sockets; panics abort. Nightly Rust with `build-std`. The biggest
+   step, and done once for every Rust program.
+2. **`wordcraft-cli`**: .docx to PDF, PNG and text, and inspecting
+   documents - the proof that the engine runs here.
+3. **An egui backend for Kovalen**: our window protocol's input in,
+   egui's shapes drawn on the processor into our window; our clipboard,
+   fonts and file dialogs in place of `arboard`, system fonts and `rfd`.
+   Then WordCraft as a desktop app.
+4. **The other ArtCraft apps**, one at a time.
+
+Why not Linux compatibility: downloaded Linux desktop apps also need
+glibc's dynamic linker, an X11 or Wayland server and OpenGL/Vulkan
+drivers, so they would be rebuilt from source anyway; a Linux system
+call layer is open-ended work and would bend the kernel and its
+security model toward Linux. That stays a separate goal (existing
+command-line software) for later, if ever wanted.
+
 **File systems (owner's decision, December 2026).** Homes and settings
 move to **ext4**, inside the S8 encryption: Kovalen's owners and
 permissions without translation, a journal, files over 4 GB, and Linux's
