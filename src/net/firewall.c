@@ -208,13 +208,17 @@ static void changed_locked(bool persist)
     fw.kick = true;
 }
 
+/* Wakes with fw_lock held: waking needs interrupts off (sched/wait.h),
+ * and the thread waits on fw_wake under this lock, so no kick is lost.
+ * The old code woke after the unlock, with interrupts on: the first
+ * saved rule a program added (as root) panicked the kernel. No test ran
+ * a program as root that added one until nettest did (K109's change). */
 static void wake_thread(void)
 {
     uint64_t flags = spin_lock_irqsave(&fw_lock);
-    bool kick = fw.kick;
-    spin_unlock_irqrestore(&fw_lock, flags);
-    if (kick)
+    if (fw.kick)
         wait_queue_wake_all(&fw_wake);
+    spin_unlock_irqrestore(&fw_lock, flags);
 }
 
 int firewall_add(const struct net_fw_rule *rule, bool persist)

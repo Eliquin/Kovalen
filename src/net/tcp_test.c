@@ -1296,3 +1296,15 @@ KTEST(tcp_half_open_flood_on_one_port_does_not_lock_out_another)
     firewall_remove_temporary(FIREWALL_TCP, 7300, 7302);
     harness_stop();
 }
+
+/* A saved rule (as `firewall allow` by root) kicks the firewall's thread
+ * to write firewall.conf. The kick once ran with interrupts on and
+ * panicked the kernel - the first time a root program saved a rule. */
+KTEST(saving_a_firewall_rule_wakes_the_writer_safely)
+{
+    struct net_fw_rule rule;
+    KCHECK(net_fw_rule_parse("udp 47123", &rule));
+    KCHECK_EQ(firewall_add(&rule, true), 0);
+    KCHECK_EQ(firewall_remove(&rule), 0);
+    KCHECK_EQ(firewall_set(NET_FW_OPT_PING, false, true), 0);
+}
