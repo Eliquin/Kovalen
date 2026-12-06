@@ -48,6 +48,32 @@ bool user_range_ok(uintptr_t address, size_t size)
     return address < USER_SPACE_END && size <= USER_SPACE_END - address;
 }
 
+/*
+ * K93: memory a program made "no access" (MEMORY_NONE) stays mapped, only
+ * without the user bit (mm/vmm.c) - so the kernel's own accesses would
+ * still reach it, and a system call handed such an address would read or
+ * write what the program itself can't. Any present page in the range
+ * without VMM_USER refuses the copy (-EFAULT, as a program's own access
+ * faults). Pages not mapped yet are left to the copy, which faults them
+ * in as before. One lookup per page; the copies are mostly small.
+ * (copy_from_user_atomic runs under spinlocks and is left as it was: the
+ * futex word it reads is only compared, never handed back.)
+ */
+static bool range_has_no_access_page(uintptr_t address, size_t size)
+{
+    if (size == 0)
+        return false;
+    struct address_space *space = vmm_active_space();
+    uintptr_t end = address + size;     /* user_range_ok: no wrap */
+    for (uintptr_t page = address & ~(uintptr_t)(PAGE_SIZE - 1); page < end;
+         page += PAGE_SIZE) {
+        unsigned flags;
+        if (vmm_query(space, page, NULL, &flags) && !(flags & VMM_USER))
+            return true;
+    }
+    return false;
+}
+
 int copy_from_user_atomic(void *kernel_destination, const void *user_source, size_t size)
 {
     if (!user_range_ok((uintptr_t)user_source, size))
@@ -61,7 +87,8 @@ int copy_from_user_atomic(void *kernel_destination, const void *user_source, siz
 int copy_from_user(void *kernel_destination, const void *user_source, size_t size)
 {
     check_may_sleep("copy_from_user", (uintptr_t)__builtin_return_address(0));
-    if (!user_range_ok((uintptr_t)user_source, size))
+    if (!user_range_ok((uintptr_t)user_source, size) ||
+        range_has_no_access_page((uintptr_t)user_source, size))
         return -EFAULT;
     user_access_begin();
     long result = user_copy_raw(kernel_destination, user_source, size);
@@ -72,7 +99,8 @@ int copy_from_user(void *kernel_destination, const void *user_source, size_t siz
 int copy_to_user(void *user_destination, const void *kernel_source, size_t size)
 {
     check_may_sleep("copy_to_user", (uintptr_t)__builtin_return_address(0));
-    if (!user_range_ok((uintptr_t)user_destination, size))
+    if (!user_range_ok((uintptr_t)user_destination, size) ||
+        range_has_no_access_page((uintptr_t)user_destination, size))
         return -EFAULT;
     user_access_begin();
     long result = user_copy_raw(user_destination, kernel_source, size);

@@ -172,6 +172,15 @@ static void test_protect(void)
     p[PAGE] = 43;
     CHECK(p[PAGE] == 43);
     CHECK(memory_protect(p, 4 * PAGE, MEMORY_NONE) == 0);
+    /* K93: the kernel refuses "no access" memory too - a system call
+     * handed it fails as the program's own access would. */
+    int ends[2];
+    CHECK(pipe_create(ends, PIPE_NONBLOCK) == 0);
+    CHECK(file_write(ends[1], p + PAGE, 1) == -EFAULT);    /* reading it */
+    CHECK(file_write(ends[1], "x", 1) == 1);
+    CHECK(file_read(ends[0], p + PAGE, 1) == -EFAULT);     /* writing it */
+    handle_close(ends[0]);
+    handle_close(ends[1]);
     CHECK(memory_protect(p + PAGE, PAGE, MEMORY_READ) == 0);
     CHECK(p[PAGE] == 43);                           /* kept through "no access" */
     CHECK(memory_protect(p, PAGE, MEMORY_READ | MEMORY_EXEC) == -EPERM);
