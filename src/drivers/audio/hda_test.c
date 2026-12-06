@@ -14,6 +14,7 @@
 #include "drivers/pci.h"
 #include "drivers/timer.h"
 #include "proc/process.h"
+#include "proc/cred.h"
 #include "proc/syscall_audio.h"
 #include "session/session.h"
 #include "sched/thread.h"
@@ -390,7 +391,38 @@ static int run(const char *program, const char *const *argv, size_t argc)
 KTEST(audio_system_call_checks_every_argument)
 {
     audio_wait_ready(5000);
+    audio_forget_volumes();
     KCHECK_EQ(RUN("audiotest"), 0);
+}
+
+static int run_as_user(const char *const *argv, size_t argc)
+{
+    struct cred user = CRED_USER;
+    struct process *p;
+    int err = process_spawn_as(argv[0], argv, argc, NULL, "/", 0, &user, &p);
+    if (err < 0)
+        return err;
+    int code;
+    process_wait(p, &code, false, timer_deadline_ms(30000));
+    process_release(p);
+    return code;
+}
+
+/* K116: a program's volume outlives it - the next program of the same
+ * name and account starts with it - but not another account's; setting
+ * 100 (not muted) forgets it. */
+KTEST(audio_remembers_a_program_volume_by_name_and_account)
+{
+    audio_wait_ready(5000);
+    audio_forget_volumes();
+    KCHECK_EQ(RUN("audiotest", "volume-is", "100"), 0);
+    KCHECK_EQ(RUN("audiotest", "set-volume", "40"), 0);
+    KCHECK_EQ(RUN("audiotest", "volume-is", "40"), 0);
+    const char *other[] = { "audiotest", "volume-is", "100" };
+    KCHECK_EQ(run_as_user(other, 3), 0);
+    KCHECK_EQ(RUN("audiotest", "set-volume", "100"), 0);
+    KCHECK_EQ(RUN("audiotest", "volume-is", "100"), 0);
+    audio_forget_volumes();
 }
 
 /* A WAV file: 8-bit mono at 22050 Hz, 0.15 s - the player has to convert

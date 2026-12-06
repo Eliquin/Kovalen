@@ -72,6 +72,9 @@ int     audio_stream_status(struct kobject *stream, struct audio_stream_status *
  * `max` and returns how many there are. */
 size_t  audio_list_programs(struct audio_program *out, size_t max);
 int     audio_set_program_volume(int64_t pid, unsigned volume, bool muted);
+/* K116: forget every remembered program volume (the kernel tests: a test
+ * that sets one must not leave it to the next). */
+void    audio_forget_volumes(void);
 
 /* For tests: the volume amplifier's state, read back from the codec.
  * -ENODEV, -ENOSYS (software volume), or 0. */

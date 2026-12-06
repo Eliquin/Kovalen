@@ -274,10 +274,36 @@ static int exit_playing(void)
     return 0;
 }
 
+/* K116: `set-volume N` sets its own volume and ends; `volume-is N` says
+ * (exit 0) whether it started with volume N. */
+static int own_volume(bool set, unsigned volume)
+{
+    int s = open_quiet(AUDIO_FORMAT_S16, 2, 48000, 100);
+    if (s < 0)
+        return 2;
+    if (set)
+        return audio_program_volume(getpid(), volume, false) == 0 ? 0 : 3;
+    struct audio_program me;
+    if (!listed(getpid(), &me))
+        return 4;
+    if (me.volume != volume) {
+        printf("audiotest: started at volume %u, expected %u\n", me.volume, volume);
+        return 5;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "exit-playing") == 0)
         return exit_playing();
+    int64_t n;
+    if (argc > 2 && parse_int(argv[2], &n) && n >= 0 && n <= AUDIO_VOLUME_MAX) {
+        if (strcmp(argv[1], "set-volume") == 0)
+            return own_volume(true, (unsigned)n);
+        if (strcmp(argv[1], "volume-is") == 0)
+            return own_volume(false, (unsigned)n);
+    }
     test_arguments();
     test_streams();
     struct audio_info info;

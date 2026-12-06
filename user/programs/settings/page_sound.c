@@ -9,6 +9,11 @@
  *   AUDIO_SET_VOLUME  the slider, 0-100
  *   AUDIO_SET_MUTE    the switch
  *   AUDIO_PLAY        the test sound
+ *   AUDIO_PROGRAMS, AUDIO_PROGRAM_VOLUME
+ *                     the programs making sound, each with its own
+ *                     volume and mute (K116; the panel's sound popup has
+ *                     the same). The kernel remembers a program's volume
+ *                     by name until restart.
  * The volume lives in the KERNEL, not in a settings file: the panel's
  * volume menu (desktop/volume.c) reads and sets the same number, so the
  * two always agree - move one and the other follows within a second
@@ -33,7 +38,9 @@
  */
 #include "settingsapp.h"
 
-enum { ID_VOLUME = 1, ID_MUTE, ID_TEST };
+enum { ID_VOLUME = 1, ID_MUTE, ID_TEST, ID_PROGRAM = 100, ID_PROGRAM_MUTE = 200 };
+
+#define PROGRAMS_SHOWN 8            /* rows in the Programs card            */
 
 #define FEED_MS      50             /* between two AUDIO_PLAY while playing */
 #define VOLUME_STEP  5              /* Left / Right on the slider           */
@@ -47,8 +54,20 @@ static size_t chime_bytes;          /* 0 until made                         */
 static size_t fed;                  /* bytes handed to AUDIO_PLAY so far    */
 static bool playing;
 
+static struct audio_program programs[PROGRAMS_SHOWN];
+static size_t program_count;
+
+static void read_programs(void)
+{
+    long n = audio_programs(programs, PROGRAMS_SHOWN);
+    program_count = n < 0 ? 0 : n > PROGRAMS_SHOWN ? PROGRAMS_SHOWN : (size_t)n;
+    for (size_t i = 0; i < program_count; i++)
+        programs[i].name[sizeof programs[i].name - 1] = '\0';
+}
+
 static void read_info(void)
 {
+    read_programs();
     info_error = audio_info(&info);
     if (info_error < 0)
         memset(&info, 0, sizeof info);
@@ -70,7 +89,17 @@ static bool tick(void)
 {
     struct audio_info before = info;
     int before_error = info_error;
+    struct audio_program before_programs[PROGRAMS_SHOWN];
+    size_t before_count = program_count;
+    memcpy(before_programs, programs, sizeof programs);
     read_info();
+    if (before_count != program_count)
+        return true;
+    for (size_t i = 0; i < program_count; i++)
+        if (before_programs[i].pid != programs[i].pid ||
+            before_programs[i].volume != programs[i].volume ||
+            before_programs[i].flags != programs[i].flags)
+            return true;
     /* played_bytes grows while anything plays: it matters only while we
      * play, and then work() draws anyway. */
     return before_error != info_error || before.volume != info.volume ||
@@ -106,16 +135,55 @@ static void set_volume(int32_t volume)
     app_redraw();
 }
 
+static void set_program_volume(size_t i, int32_t volume, bool muted)
+{
+    if (volume < 0)
+        volume = 0;
+    if (volume > (int32_t)AUDIO_VOLUME_MAX)
+        volume = AUDIO_VOLUME_MAX;
+    bool was_muted = (programs[i].flags & AUDIO_PROGRAM_MUTED) != 0;
+    if ((uint32_t)volume == programs[i].volume && muted == was_muted)
+        return;
+    int err = audio_program_volume(programs[i].pid, (unsigned)volume, muted);
+    if (err == -ESRCH)
+        app_toast(true, "%s has stopped making sound.", programs[i].name);
+    else if (err < 0)
+        complain(err, "program's volume");
+    read_info();
+    app_redraw();
+}
+
 static void slide(int id, uint32_t permille, bool done)
 {
     (void)done;
     if (id == ID_VOLUME && have_device())
         set_volume((int32_t)((permille + 5) / 10));
+    if (id >= ID_PROGRAM && id < ID_PROGRAM + (int)program_count) {
+        size_t i = (size_t)(id - ID_PROGRAM);
+        set_program_volume(i, (int32_t)((permille + 5) / 10),
+                           (programs[i].flags & AUDIO_PROGRAM_MUTED) != 0);
+    }
 }
 
 static bool key(const struct input_event *e)
 {
-    if (!control_focused(ID_VOLUME, 0) || !have_device() || e->action == KEY_ACTION_RELEASE)
+    if (e->action == KEY_ACTION_RELEASE)
+        return false;
+    for (size_t i = 0; i < program_count; i++) {
+        if (!control_focused(ID_PROGRAM + (int)i, 0))
+            continue;
+        int32_t v = (int32_t)programs[i].volume;
+        switch (e->key) {
+        case KEY_LEFT:  v -= VOLUME_STEP; break;
+        case KEY_RIGHT: v += VOLUME_STEP; break;
+        case KEY_HOME:  v = 0; break;
+        case KEY_END:   v = AUDIO_VOLUME_MAX; break;
+        default:        return false;
+        }
+        set_program_volume(i, v, (programs[i].flags & AUDIO_PROGRAM_MUTED) != 0);
+        return true;
+    }
+    if (!control_focused(ID_VOLUME, 0) || !have_device())
         return false;
     int32_t volume = (int32_t)info.volume;
     switch (e->key) {
@@ -270,7 +338,40 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     y += 60 + GAP_AFTER_CARD;
     y = draw_note(s, x, y, w,
                   "The panel's speaker icon shows and sets the same volume. Sound from "
-                  "several programs isn't mixed: it plays one after the other.") + GAP_SECTION;
+                  "several programs plays at once, mixed.") + GAP_SECTION;
+
+    /* Programs: each one's own volume. */
+    y = draw_heading(s, x, y, w, "Programs");
+    anchor_add("Programs", gfx_rect_make(x, y, w, 40));
+    if (program_count == 0) {
+        y = draw_note(s, x, y, w, "No program is making sound right now.") + GAP_SECTION;
+    } else {
+        card = gfx_rect_make(x, y, w, (int32_t)program_count * 64);
+        draw_card(s, card);
+        for (size_t i = 0; i < program_count; i++) {
+            const struct audio_program *pr = &programs[i];
+            bool pm = (pr->flags & AUDIO_PROGRAM_MUTED) != 0;
+            if (i > 0)
+                draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
+            char name[64];
+            snprintf(name, sizeof name, "%s%s", pr->name[0] ? pr->name : "a program",
+                     (pr->flags & AUDIO_PROGRAM_PLAYING) ? "  \xC2\xB7 playing" : "");
+            gfx_draw_text(s, fonts.normal, x + CARD_PAD, y + 10, name, COLOR_TEXT);
+            char pv[16];
+            snprintf(pv, sizeof pv, pm ? "muted" : "%u %%", pr->volume);
+            gfx_draw_text_in(s, fonts.normal,
+                             gfx_rect_make(x + w - CARD_PAD - 150, y + 10, 80, 18), pv,
+                             GFX_ALIGN_RIGHT, pm ? COLOR_TEXT_3 : COLOR_TEXT_2);
+            ui_slider(s, gfx_rect_make(x + CARD_PAD, y + 30, w - 2 * CARD_PAD - 70, 28),
+                      ID_PROGRAM + (int)i, pr->volume * 10, true);
+            ui_switch(s, x + w - CARD_PAD, y + 32, ID_PROGRAM_MUTE + (int)i, pm, true);
+            y += 64;
+        }
+        y += GAP_AFTER_CARD;
+        y = draw_note(s, x, y, w,
+                      "The switch mutes one program. A program's volume is remembered by "
+                      "its name until the computer restarts.") + GAP_SECTION;
+    }
 
     /* The device. */
     y = draw_heading(s, x, y, w, "Device");
@@ -316,6 +417,11 @@ static void activate(int id, int value)
             start_test();
         break;
     default:
+        if (id >= ID_PROGRAM_MUTE && id < ID_PROGRAM_MUTE + (int)program_count) {
+            size_t i = (size_t)(id - ID_PROGRAM_MUTE);
+            set_program_volume(i, (int32_t)programs[i].volume,
+                               !(programs[i].flags & AUDIO_PROGRAM_MUTED));
+        }
         break;
     }
     app_redraw();
@@ -326,7 +432,8 @@ const struct page page_sound = {
     .key = "sound",
     .keywords = "Volume|Loudness=Volume|Mute|Silence=Mute|Play Test Sound|"
                 "Test sound=Play Test Sound|Chime=Play Test Sound|Speaker=Output|"
-                "Headphones=Device|Output device|Audio=Output|Plays through|Format",
+                "Headphones=Device|Output device|Audio=Output|Plays through|Format|"
+                "Programs|App volume=Programs|Program volume=Programs",
     .icon = ICON_SOUND,
     .group_end = true,
     .enter = enter,

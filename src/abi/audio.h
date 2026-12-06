@@ -127,7 +127,10 @@
  * are in all - for a volume panel. AUDIO_PROGRAM_VOLUME sets one
  * program's volume and mute (every stream of it): -ESRCH if it has no
  * streams. Anyone may list; changing it follows the volume rule below.
- * A program's volume starts at 100 and lasts until it ends.
+ * A program's volume starts at 100 - or at what was last set for a
+ * program of the same name and account (K116: kept by the kernel until
+ * the machine restarts, for up to AUDIO_PROGRAMS_MAX names; setting 100
+ * and not muted forgets it).
  *
  * WHO MAY CHANGE THE VOLUME: root, and any program of the person logged in
  * (the uid of the session, session/session.h). While nobody is logged in

@@ -128,10 +128,23 @@ struct sound_program {
     bool     used;
     int64_t  pid;                       /* 0: the kernel (its tests)        */
     char     name[40];
+    uint32_t uid;                       /* the account it runs as           */
     unsigned volume;
     bool     muted;
     unsigned streams;                   /* open stream handles              */
     struct audio_stream *own;           /* AUDIO_PLAY's stream, or NULL     */
+};
+
+/* K116: a volume someone set for a program, kept after it ends and given
+ * to the next program of the same name and account that makes sound.
+ * Until the machine restarts; only volumes other than "100, not muted". */
+struct remembered_volume {
+    bool     used;
+    char     name[40];
+    uint32_t uid;
+    unsigned volume;
+    bool     muted;
+    uint64_t set_at;                    /* remembered_clock when set        */
 };
 
 struct audio_stream {
@@ -165,6 +178,8 @@ static struct {
     uint64_t idle_since;                /* ms: when it went quiet (0: busy) */
     unsigned streams;                   /* audio_stream structs alive       */
     struct sound_program programs[AUDIO_PROGRAMS_MAX];
+    struct remembered_volume remembered[AUDIO_PROGRAMS_MAX];
+    uint64_t remembered_clock;          /* for "least recently set"         */
 } audio = {
     .lock = MUTEX_INIT(audio.lock, "audio"),
     .state = STARTING,
@@ -546,6 +561,47 @@ static struct sound_program *find_program(int64_t pid)
     return NULL;
 }
 
+static struct remembered_volume *find_remembered(const char *name, uint32_t uid)
+{
+    for (unsigned i = 0; i < AUDIO_PROGRAMS_MAX; i++) {
+        struct remembered_volume *r = &audio.remembered[i];
+        if (r->used && r->uid == uid && strcmp(r->name, name) == 0)
+            return r;
+    }
+    return NULL;
+}
+
+/* Keep (or, for 100 and not muted, forget) a's volume under its name. */
+static void remember_volume(const struct sound_program *a)
+{
+    if (a->pid == 0)
+        return;                         /* the kernel's own tests */
+    struct remembered_volume *r = find_remembered(a->name, a->uid);
+    if (a->volume == AUDIO_VOLUME_MAX && !a->muted) {
+        if (r != NULL)
+            r->used = false;
+        return;
+    }
+    if (r == NULL) {
+        r = &audio.remembered[0];       /* full: the least recently set goes */
+        for (unsigned i = 0; i < AUDIO_PROGRAMS_MAX; i++) {
+            struct remembered_volume *c = &audio.remembered[i];
+            if (!c->used) {
+                r = c;
+                break;
+            }
+            if (c->set_at < r->set_at)
+                r = c;
+        }
+    }
+    r->used = true;
+    strlcpy(r->name, a->name, sizeof r->name);
+    r->uid = a->uid;
+    r->volume = a->volume;
+    r->muted = a->muted;
+    r->set_at = ++audio.remembered_clock;
+}
+
 /* The calling program's record; made if `create` (NULL: no room). */
 static struct sound_program *caller_program(bool create)
 {
@@ -562,7 +618,13 @@ static struct sound_program *caller_program(bool create)
         a->used = true;
         a->pid = pid;
         strlcpy(a->name, p != NULL ? p->name : "kernel", sizeof a->name);
+        a->uid = p != NULL ? p->cred.uid : 0;
         a->volume = AUDIO_VOLUME_MAX;
+        const struct remembered_volume *r = p != NULL ? find_remembered(a->name, a->uid) : NULL;
+        if (r != NULL) {
+            a->volume = r->volume;
+            a->muted = r->muted;
+        }
         return a;
     }
     return NULL;
@@ -908,6 +970,13 @@ size_t audio_list_programs(struct audio_program *out, size_t max)
     return count;
 }
 
+void audio_forget_volumes(void)
+{
+    mutex_lock(&audio.lock);
+    memset(audio.remembered, 0, sizeof audio.remembered);
+    mutex_unlock(&audio.lock);
+}
+
 int audio_set_program_volume(int64_t pid, unsigned volume, bool muted)
 {
     if (volume > AUDIO_VOLUME_MAX)
@@ -917,6 +986,7 @@ int audio_set_program_volume(int64_t pid, unsigned volume, bool muted)
     if (a != NULL) {
         a->volume = volume;
         a->muted = muted;
+        remember_volume(a);
         list_for_each(node, &audio.mixer.streams) {
             struct audio_stream *s = stream_of_ms(list_entry(node, struct mixer_stream, node));
             if (s->program == a)

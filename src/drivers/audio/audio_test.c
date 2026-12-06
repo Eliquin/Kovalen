@@ -303,6 +303,7 @@ KTEST(audio_program_ending_mid_stream_frees_everything)
         KCHECK_EQ(run("audiotest", argv, 2), 0);
         KCHECK(settled(streams, programs));
     }
+    audio_forget_volumes();             /* it ends at volume 0 (K116) */
     KCHECK(mem_settle_like(&before, 10000, &after));
     KCHECK_EQ(after.threads, before.threads);
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);
