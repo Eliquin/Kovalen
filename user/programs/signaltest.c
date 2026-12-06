@@ -12,6 +12,9 @@
  *     the handler was installed with SIGNAL_RESTART
  *   - SIGCHLD with the child's pid and exit code; SIGNAL_SUSPEND
  *   - a signal without a handler ends the program (SIGCHLD: ignored)
+ *   - faults (K95): a NULL read, a divide by zero, ud2 and int3 reach
+ *     SIGSEGV/SIGFPE/SIGILL/SIGTRAP handlers, which move rip on; a fault
+ *     with SIGSEGV ignored, or again inside its own handler, still crashes
  *
  * With no argument it runs all of these; exit code = failed checks. The
  * other modes are helpers for the tests above and for the kernel tests
@@ -22,6 +25,8 @@
  *   termignore  handle SIGTERM by doing nothing; wait forever
  *   termclean   on SIGTERM, leave the main loop and exit with 42
  *   ctrlc       catch SIGINT twice, then exit 0 (termtest presses Ctrl+C)
+ *   segvignored ignore SIGSEGV, then read address 0 (must still crash)
+ *   segvtwice   a SIGSEGV handler that itself reads address 0 (crashes)
  */
 #include "kovalen.h"
 
@@ -454,6 +459,16 @@ static void term_handler(int sig, struct signal_info *info, struct signal_contex
     term_seen++;
 }
 
+/* Address 8, through a variable the compiler can't see through. */
+static volatile int *volatile bad_pointer = (volatile int *)(uintptr_t)8;
+
+static void nested_fault_handler(int sig, struct signal_info *info,
+                                 struct signal_context *context)
+{
+    (void)sig; (void)info; (void)context;
+    *bad_pointer = 1;                   /* SIGSEGV is blocked here: a crash */
+}
+
 static int helper(int argc, char **argv)
 {
     const char *mode = argv[1];
@@ -506,8 +521,96 @@ static int helper(int argc, char **argv)
         printf("signaltest: caught SIGINT %d, done\n", term_seen);
         return term_seen == 2 ? 0 : 1;
     }
+    if (strcmp(mode, "segvignored") == 0 || strcmp(mode, "segvtwice") == 0) {
+        if (mode[4] == 'i')
+            signal_ignore(SIGSEGV);
+        else
+            signal_handle(SIGSEGV, nested_fault_handler, 0);
+        return *bad_pointer;
+    }
     printf("signaltest: unknown mode '%s'\n", mode);
     return 2;
+}
+
+/* ---- faults become signals (K95) --------------------------------------- */
+
+static volatile int fault_skip;         /* bytes the handler moves rip on  */
+static volatile int fault_sig, fault_code, fault_vector;
+static volatile uint64_t fault_address, fault_rip;
+
+static void fault_handler(int sig, struct signal_info *info, struct signal_context *context)
+{
+    fault_sig = sig;
+    fault_code = info->code;
+    fault_vector = info->status;
+    fault_address = info->fault_address;
+    fault_rip = context->rip;
+    if (sig != SIGTRAP)                 /* a trap: rip is already past it */
+        context->rip += (uint64_t)fault_skip;
+    context->rax = 42;                  /* proof the handler's change sticks */
+}
+
+static void test_faults(void)
+{
+    CHECK(signal_handle(SIGSEGV, fault_handler, 0) == 0, "handle SIGSEGV");
+    CHECK(signal_handle(SIGFPE, fault_handler, 0) == 0, "handle SIGFPE");
+    CHECK(signal_handle(SIGILL, fault_handler, 0) == 0, "handle SIGILL");
+    CHECK(signal_handle(SIGTRAP, fault_handler, 0) == 0, "handle SIGTRAP");
+
+    /* A NULL pointer read: mov (%rax), %rax is 3 bytes (48 8b 00). */
+    uint64_t rax = 0x10;
+    fault_skip = 3;
+    fault_sig = 0;
+    __asm__ volatile (".byte 0x48, 0x8b, 0x00" : "+a"(rax) : : "memory");
+    CHECK(fault_sig == SIGSEGV, "NULL read gave signal %d", fault_sig);
+    CHECK(fault_code == SIGNAL_FROM_FAULT, "code %d", fault_code);
+    CHECK(fault_vector == 14, "vector %d", fault_vector);
+    CHECK(fault_address == 0x10, "address %lx", (unsigned long)fault_address);
+    CHECK(rax == 42, "rax after the handler %lx", (unsigned long)rax);
+
+    /* Divide by zero: div %rcx is 3 bytes (48 f7 f1). */
+    rax = 1;
+    uint64_t rdx = 0, rcx = 0;
+    fault_sig = 0;
+    __asm__ volatile (".byte 0x48, 0xf7, 0xf1" : "+a"(rax), "+d"(rdx) : "c"(rcx) : "cc");
+    CHECK(fault_sig == SIGFPE && fault_vector == 0, "divide by zero: %d/%d", fault_sig,
+          fault_vector);
+    CHECK(rax == 42, "rax after SIGFPE %lx", (unsigned long)rax);
+
+    /* An illegal instruction: ud2 (2 bytes). fault_address = the instruction. */
+    rax = 0;
+    fault_skip = 2;
+    fault_sig = 0;
+    __asm__ volatile ("ud2" : "+a"(rax) : : "memory");
+    CHECK(fault_sig == SIGILL && fault_vector == 6, "ud2: %d/%d", fault_sig, fault_vector);
+    CHECK(fault_address == fault_rip, "SIGILL address %lx rip %lx",
+          (unsigned long)fault_address, (unsigned long)fault_rip);
+
+    /* int3 is a trap: rip is already past it. (fault_skip = 1 only so that
+     * a wrong #GP would move on instead of faulting forever.) */
+    fault_skip = 1;
+    fault_sig = 0;
+    rax = 0;
+    __asm__ volatile ("int3" : "+a"(rax) : : "memory");
+    CHECK(fault_sig == SIGTRAP && fault_vector == 3, "int3: %d/%d", fault_sig, fault_vector);
+
+    /* The mask is back after each handler: the same fault works twice. */
+    rax = 0x20;
+    fault_skip = 3;
+    fault_sig = 0;
+    __asm__ volatile (".byte 0x48, 0x8b, 0x00" : "+a"(rax) : : "memory");
+    CHECK(fault_sig == SIGSEGV && rax == 42, "second NULL read: %d", fault_sig);
+
+    signal_default(SIGSEGV);
+    signal_default(SIGFPE);
+    signal_default(SIGILL);
+    signal_default(SIGTRAP);
+
+    /* Ignored, or faulting again in its own handler: still a crash. */
+    int code = run_child("segvignored", NULL);
+    CHECK(code == EXIT_CRASHED(14), "segvignored ended with %d", code);
+    code = run_child("segvtwice", NULL);
+    CHECK(code == EXIT_CRASHED(14), "segvtwice ended with %d", code);
 }
 
 int main(int argc, char **argv)
@@ -521,6 +624,7 @@ int main(int argc, char **argv)
     test_eintr_and_restart();
     test_children();
     test_refusals();
+    test_faults();
 
     if (failures == 0)
         printf("signaltest: all passed\n");

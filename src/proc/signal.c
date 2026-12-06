@@ -562,6 +562,61 @@ void signal_deliver(struct interrupt_frame *frame)
     }
 }
 
+/* -------------------------------------------------------------- faults -- */
+
+/* The signal a CPU exception in program code becomes (0: none). */
+static int fault_signal(uint64_t vector)
+{
+    switch (vector) {
+    case 0: case 16: case 19:   return SIGFPE;      /* #DE, #MF, #XM        */
+    case 6:                     return SIGILL;      /* #UD                  */
+    case 1: case 3:             return SIGTRAP;     /* #DB, #BP             */
+    case 17:                    return SIGBUS;      /* #AC                  */
+    case 4: case 5: case 10: case 11: case 12: case 13: case 14:
+                                return SIGSEGV;     /* #OF #BR #TS #NP #SS #GP #PF */
+    default:                    return 0;
+    }
+}
+
+bool signal_fault(struct interrupt_frame *frame, uint64_t fault_address)
+{
+    struct thread *t = thread_current();
+    struct process *p = t->process;
+    int sig = fault_signal(frame->vector);
+    if (p == NULL || (frame->cs & 3) != 3 || sig == 0)
+        return false;
+    uint64_t flags = spin_lock_irqsave(&p->signals.lock);
+    struct signal_action action = p->signals.actions[sig];
+    /* Only a handler the thread does not block: anything else would run
+     * the instruction again forever (ignored), or hide a crash. */
+    if (action.handler <= SIGNAL_IGNORE || (t->signals.blocked & SIGNAL_BIT(sig))) {
+        spin_unlock_irqrestore(&p->signals.lock, flags);
+        return false;
+    }
+    uint64_t old_blocked = t->signals.blocked;
+    t->signals.blocked |= action.mask | ((action.flags & SIGNAL_NODEFER) ? 0 : SIGNAL_BIT(sig));
+    t->signals.blocked &= ~KILL_BIT;
+    if (action.flags & SIGNAL_RESETHAND)
+        memset(&p->signals.actions[sig], 0, sizeof p->signals.actions[sig]);
+    recompute_locked(p, t);
+    spin_unlock_irqrestore(&p->signals.lock, flags);
+
+    struct signal_info info;
+    memset(&info, 0, sizeof info);
+    info.signal = sig;
+    info.code = SIGNAL_FROM_FAULT;
+    info.status = (int32_t)frame->vector;
+    info.fault_address = frame->vector == 14 ? fault_address : frame->rip;
+    if (push_frame(frame, sig, &info, &action, old_blocked))
+        return true;
+    /* No room for the frame: put the mask back and crash as before. */
+    flags = spin_lock_irqsave(&p->signals.lock);
+    t->signals.blocked = old_blocked;
+    recompute_locked(p, t);
+    spin_unlock_irqrestore(&p->signals.lock, flags);
+    return false;
+}
+
 /* ----------------------------------------------------- SIGNAL_RETURN -- */
 
 static int64_t signal_return(void)

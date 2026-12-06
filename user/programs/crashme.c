@@ -17,7 +17,7 @@
  *   hlt         try to halt the CPU (privileged)
  *   port        try to read an I/O port (privileged)
  *   cr3         try to read a control register (privileged)
- *   int3        breakpoint instruction (not allowed from user mode here)
+ *   int3        breakpoint instruction (#BP: SIGTRAP, a crash without a handler)
  *   sgdt        ask where the kernel's descriptor table is (blocked by UMIP;
  *               on a CPU without UMIP it works: "did not crash")
  *   stack       endless recursion until the stack runs out

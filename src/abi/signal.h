@@ -104,6 +104,19 @@
  *   what SIGNAL_RETURN finds there is what the program continues with
  *   (rflags only in its arithmetic and direction bits).
  *
+ * FAULTS (K95)
+ * When the program's own instruction faults - a bad pointer (SIGSEGV), a
+ * divide by zero or an x87/SSE error (SIGFPE), an illegal instruction
+ * (SIGILL), int3 (SIGTRAP), an alignment check (SIGBUS) - and the thread
+ * has a HANDLER for that signal which it does not block, the handler runs
+ * at once, with code SIGNAL_FROM_FAULT. The context's rip is the faulting
+ * instruction: returning unchanged runs it again (and faults again), so a
+ * handler fixes the cause, moves rip on, or jumps away. Otherwise -
+ * default action, ignored, blocked (a fault inside the handler for the
+ * same signal included), or no room on the stack for the frame - the
+ * program ends with its crash report, as before. A fault inside a system
+ * call's copy is not a signal: the call returns -EFAULT.
+ *
  * EXIT CODES
  * A program ended by a signal's default action exits with EXIT_KILLED
  * for the signals that mean "stop" from outside (SIGKILL, SIGTERM,
@@ -121,9 +134,13 @@
 #define SIGHUP      1       /* * the terminal (window) went away           */
 #define SIGINT      2       /* * Ctrl+C                                    */
 #define SIGQUIT     3       /* * quit                                      */
+#define SIGILL      4       /* * an illegal instruction (#UD)              */
+#define SIGTRAP     5       /* * a breakpoint (int3) or single step        */
+#define SIGBUS      7       /* * a misaligned access with checking on (#AC) */
+#define SIGFPE      8       /* * divide by zero, an x87 or SSE error       */
 #define SIGKILL     9       /* * ends it: can't be caught, ignored, blocked */
 #define SIGUSR1     10      /* * for programs' own use                     */
-#define SIGSEGV     11      /* * a bad memory access (only from a broken signal frame) */
+#define SIGSEGV     11      /* * a bad memory access                       */
 #define SIGUSR2     12      /* * for programs' own use                     */
 #define SIGPIPE     13      /* * wrote to a pipe nobody reads              */
 #define SIGALRM     14      /* * a timer (for programs' own use for now)   */
@@ -172,14 +189,23 @@ _Static_assert(sizeof(struct signal_action) == 32, "struct signal_action is ABI"
 #define SIGNAL_FROM_KERNEL  2       /* the kernel: Ctrl+C, SIGPIPE, SIGCHLD, a
                                      * task manager's End (sender_pid: that
                                      * task manager, else 0)                  */
+#define SIGNAL_FROM_FAULT   3       /* the program's own instruction faulted:
+                                     * status = the CPU exception number,
+                                     * fault_address = the address (page
+                                     * faults; else the instruction)          */
 
 struct signal_info {
     int32_t  signal;
     int32_t  code;          /* SIGNAL_FROM_*                                  */
     int64_t  sender_pid;    /* 0: the kernel                                  */
     uint32_t sender_uid;
-    int32_t  status;        /* SIGCHLD: the child's exit code                 */
-    int64_t  child_pid;     /* SIGCHLD: which child                           */
+    int32_t  status;        /* SIGCHLD: the child's exit code; a fault: the
+                             * exception number (abi: 0 #DE, 6 #UD, 13 #GP,
+                             * 14 #PF...)                                     */
+    union {
+        int64_t  child_pid;     /* SIGCHLD: which child                       */
+        uint64_t fault_address; /* SIGNAL_FROM_FAULT                          */
+    };
 };
 _Static_assert(sizeof(struct signal_info) == 32, "struct signal_info is ABI");
 

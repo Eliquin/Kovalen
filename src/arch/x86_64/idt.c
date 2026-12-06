@@ -27,6 +27,7 @@
 #include "mm/fault.h"
 #include "sched/thread.h"
 #include "proc/process.h"
+#include "proc/signal.h"
 #include "lib/kprintf.h"
 #include "lib/panic.h"
 #include "lib/elf_symbols.h"
@@ -133,6 +134,11 @@ void idt_init(void)
     for (int i = 0; i < VECTOR_STUB_COUNT; i++)
         set_entry(i, isr_stub_table[i], 0);
     set_entry(VECTOR_SPURIOUS, (uint64_t)isr_stub_spurious, 0);
+
+    /* int3 may be used by programs (a breakpoint, as debuggers set it):
+     * DPL 3, so it arrives as #BP (SIGTRAP, K95) instead of a #GP for
+     * using a kernel-only gate. 0xEE = present, ring 3, interrupt gate. */
+    idt[EXCEPTION_BREAKPOINT].type_attr = 0xEE;
 
     /* These three always run on their own emergency stack (see gdt.c). */
     set_entry(EXCEPTION_DOUBLE_FAULT,  isr_stub_table[EXCEPTION_DOUBLE_FAULT],  IST_DOUBLE_FAULT);
@@ -427,6 +433,13 @@ void interrupt_handler(struct interrupt_frame *frame)
          */
         if ((frame->cs & 3) == 3 && n != EXCEPTION_NMI && n != EXCEPTION_MACHINE_CHECK) {
             interrupts_enable();
+            /* Unless the program catches it (K95): a handler for SIGSEGV,
+             * SIGFPE, SIGILL... runs instead (proc/signal.c). */
+            if (signal_fault(frame, cr2)) {
+                process_return_to_user_check(frame);
+                interrupts_disable();
+                return;
+            }
             process_crash(frame, cr2);
         }
 

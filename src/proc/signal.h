@@ -90,6 +90,14 @@ void signal_thread_left_locked(struct process *p);
  * program (a default action). */
 void signal_deliver(struct interrupt_frame *frame);
 
+/*
+ * A CPU exception in the calling thread's program code (idt.c, before the
+ * crash report): if the thread has a handler for the matching signal and
+ * does not block it, build its frame in `frame` and return true - the
+ * program continues in the handler. False: end it with the crash report.
+ */
+bool signal_fault(struct interrupt_frame *frame, uint64_t fault_address);
+
 /* syscall_dispatch, before each call: which call this is (restarting). */
 void signal_syscall_enter(struct interrupt_frame *frame);
 /* SYS_SLEEP: the deadline of the interrupted sleep this call restarts

@@ -109,7 +109,7 @@ static const struct {
     { "hlt",          EXIT_CRASHED(EXCEPTION_GENERAL_PROTECTION) },
     { "port",         EXIT_CRASHED(EXCEPTION_GENERAL_PROTECTION) },
     { "cr3",          EXIT_CRASHED(EXCEPTION_GENERAL_PROTECTION) },
-    { "int3",         EXIT_CRASHED(EXCEPTION_GENERAL_PROTECTION) },
+    { "int3",         EXIT_CRASHED(EXCEPTION_BREAKPOINT) },
     { "noncanonical", EXIT_CRASHED(EXCEPTION_GENERAL_PROTECTION) },
     { "abort",        134 },       /* the C library's own checks */
     { "badfree",      134 },
