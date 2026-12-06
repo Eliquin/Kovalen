@@ -404,7 +404,7 @@ with disk encryption (K133, S8).
 changed kernel and boots a changed optional file without it; the boot
 timeline shows on the Legion; `make test` twice.
 
-**v0.3 Foundation 2 - services out of the kernel, and kernel gardening**
+**v0.3 Foundation 2 - services out of the kernel, and kernel hardening**
 (track K; owner's decision, December 2026: *the meat and potatoes first,
 done right from the start; the video player and other big apps wait
 until the kernel is hardened and fast*). After the Foundation:
@@ -434,7 +434,7 @@ until the kernel is hardened and fast*). After the Foundation:
 4. **The disk manager**: mount policy (which stick to mount where, the
    "in use" bookkeeping the Files app shows) moves to a service; the
    kernel keeps the mount mechanism and the file systems.
-5. **Kernel gardening**: a second full audit of `src/` after the v0.3
+5. **Kernel hardening**: a second full audit of `src/` after the v0.3
    changes; the kernel debt that is cheap now and expensive later
    (program images mapped instead of copied K90, CPU exceptions as
    signals K95, CPU topology K108, idle waits marked as such K126; the
