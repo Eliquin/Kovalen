@@ -48,4 +48,24 @@ void boot_screen_progress(unsigned percent, const char *task);
  */
 void boot_screen_finish(bool pause);
 
+/*
+ * When the finished boot screen waits (Boot hardening item 6):
+ *   ALWAYS    a moment when all went well; up to 15 s for any problem
+ *   PROBLEMS  only when something was logged as a warning or a failure
+ *             (the default)
+ *   FAILURES  only for failures, not for warnings
+ *   NEVER     not at all (the boot option `nopause` is the same)
+ * Chosen by the boot option bootpause=always|problems|failures|never,
+ * else by root's setting `config set boot pause.when <value>` (the file
+ * /home/root/Settings/boot.conf), else PROBLEMS. Call after the homes
+ * are mounted, before boot_screen_finish.
+ */
+enum boot_pause { BOOT_PAUSE_ALWAYS, BOOT_PAUSE_PROBLEMS, BOOT_PAUSE_FAILURES, BOOT_PAUSE_NEVER };
+void boot_screen_choose_pause(void);
+enum boot_pause boot_screen_pause(void);
+
+/* The value of `when` in section [pause] of a settings file's text (with
+ * or without quotes); `fallback` if absent or not one of the four. */
+enum boot_pause boot_pause_parse(const char *text, size_t size, enum boot_pause fallback);
+
 #endif

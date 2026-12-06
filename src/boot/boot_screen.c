@@ -41,6 +41,10 @@
 #include "lib/kprintf.h"
 #include "lib/string.h"
 #include "sched/thread.h"
+#include "boot/boot_info.h"
+#include "fs/vfs.h"
+#include "proc/cred.h"
+#include "mm/kheap.h"
 
 /* ------------------------------------------------------------ colours -- */
 
@@ -350,11 +354,110 @@ static void pause_for_reader(uint64_t ms, const char *label_format)
     tty_discard_input();
 }
 
+/* ------------------------------------------------- when to pause -- */
+
+static enum boot_pause pause_policy = BOOT_PAUSE_PROBLEMS;
+
+static bool word_is(const char *s, size_t n, const char *word)
+{
+    return n == strlen(word) && memcmp(s, word, n) == 0;
+}
+
+static bool policy_word(const char *s, size_t n, enum boot_pause *out)
+{
+    if (n >= 2 && s[0] == '"' && s[n - 1] == '"') {
+        s++;
+        n -= 2;
+    }
+    static const char *const words[] = { "always", "problems", "failures", "never" };
+    for (int i = 0; i < 4; i++)
+        if (word_is(s, n, words[i])) {
+            *out = (enum boot_pause)i;
+            return true;
+        }
+    return false;
+}
+
+enum boot_pause boot_pause_parse(const char *text, size_t size, enum boot_pause fallback)
+{
+    bool in_pause = false;
+    size_t i = 0;
+    while (i < size) {
+        size_t end = i;
+        while (end < size && text[end] != '\n')
+            end++;
+        const char *s = text + i;
+        size_t n = end - i;
+        i = end + 1;
+        while (n > 0 && (*s == ' ' || *s == '\t')) {
+            s++;
+            n--;
+        }
+        while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r'))
+            n--;
+        if (n == 0 || *s == '#')
+            continue;
+        if (*s == '[') {
+            in_pause = word_is(s, n, "[pause]");
+            continue;
+        }
+        if (!in_pause || n < 4 || memcmp(s, "when", 4) != 0)
+            continue;
+        size_t k = 4;
+        while (k < n && (s[k] == ' ' || s[k] == '\t'))
+            k++;
+        if (k == n || s[k] != '=')
+            continue;
+        k++;
+        while (k < n && (s[k] == ' ' || s[k] == '\t'))
+            k++;
+        enum boot_pause p;
+        if (policy_word(s + k, n - k, &p))
+            return p;
+    }
+    return fallback;
+}
+
+void boot_screen_choose_pause(void)
+{
+    static const char *const options[] = { "bootpause=always", "bootpause=problems",
+                                           "bootpause=failures", "bootpause=never" };
+    for (int i = 0; i < 4; i++)
+        if (boot_cmdline_has(options[i])) {
+            pause_policy = (enum boot_pause)i;
+            return;
+        }
+    if (boot_cmdline_has("nopause")) {
+        pause_policy = BOOT_PAUSE_NEVER;
+        return;
+    }
+    void *data = NULL;
+    size_t size = 0;
+    struct cred saved = cred_begin_system_work();
+    int err = vfs_read_whole("/home/root/Settings/boot.conf", 4096, &data, &size);
+    cred_end_system_work(saved);
+    if (err == 0) {
+        pause_policy = boot_pause_parse(data, size, BOOT_PAUSE_PROBLEMS);
+        kfree(data);
+    }
+}
+
+enum boot_pause boot_screen_pause(void)
+{
+    return pause_policy;
+}
+
 void boot_screen_finish(bool pause)
 {
     struct klog_counts counts;
     klog_get_counts(&counts);
     uint64_t problems = counts.warn + counts.fail;
+    switch (pause_policy) {
+    case BOOT_PAUSE_ALWAYS:   break;
+    case BOOT_PAUSE_PROBLEMS: pause = pause && problems > 0; break;
+    case BOOT_PAUSE_FAILURES: pause = pause && counts.fail > 0; break;
+    case BOOT_PAUSE_NEVER:    pause = false; break;
+    }
 
     if (layout.active) {
         layout.percent = 100;

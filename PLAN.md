@@ -371,7 +371,7 @@ tests; most of it prepares Foundation 2's init (below):
    accepted, desktop started, its first frame, and desktop ready; the
    System Monitor shows them, and cold and warm boots are compared. Then
    optimise against those numbers only (Foundation 2 item 5's rule).
-6. **Pauses only when they help**: the 1.5 s "all well" pause and the
+6. ✅ **Pauses only when they help** (done: `bootpause=always|problems|failures|never`, else root's `config set boot pause.when ...` in `/home/root/Settings/boot.conf`, else "problems" - a clean boot no longer waits; `nopause` still means never; `src/boot/boot_screen.c`, KTEST `boot_pause_setting_is_read_from_its_section`; a release build defaulting to "failures" comes with item 3): the 1.5 s "all well" pause and the
    15 s problem pause become a setting (boot option and Settings); a
    release build pauses only for failures, not for warnings.
 7. **Readiness, not existence**: the desktop tells the session manager

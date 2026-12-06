@@ -662,7 +662,8 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     struct klog_counts counts;
     klog_get_counts(&counts);
     bool selftest = boot_cmdline_has("selftest");
-    boot_screen_finish(!selftest && !boot_cmdline_has("nopause"));
+    boot_screen_choose_pause();         /* root's setting is readable now */
+    boot_screen_finish(!selftest);
 
     screen_set_color(COLOR_WHITE);
     kprintf("Kovalen %s is ready: ", KOVALEN_VERSION);

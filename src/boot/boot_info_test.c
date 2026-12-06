@@ -10,6 +10,7 @@
 #include "boot/boot_info.h"
 #include "lib/string.h"
 #include "boot/build_info.h"
+#include "boot/boot_screen.h"
 
 KTEST(cmdline_matches_whole_words_only)
 {
@@ -68,4 +69,22 @@ KTEST(the_kernel_name_is_an_element_and_a_commit_count)
     KCHECK(dash[1] >= '0' && dash[1] <= '9');
     for (const char *p = dash + 1; *p; p++)
         KCHECK(*p >= '0' && *p <= '9');
+}
+
+KTEST(boot_pause_setting_is_read_from_its_section)
+{
+    static const char good[] = "# boot\n[other]\nwhen = \"never\"\n\n[pause]\n  when  =  \"failures\"  \n";
+    KCHECK_EQ(boot_pause_parse(good, sizeof good - 1, BOOT_PAUSE_PROBLEMS), BOOT_PAUSE_FAILURES);
+    static const char bare[] = "[pause]\nwhen=always";
+    KCHECK_EQ(boot_pause_parse(bare, sizeof bare - 1, BOOT_PAUSE_PROBLEMS), BOOT_PAUSE_ALWAYS);
+    static const char crlf[] = "[pause]\r\nwhen = never\r\n";
+    KCHECK_EQ(boot_pause_parse(crlf, sizeof crlf - 1, BOOT_PAUSE_PROBLEMS), BOOT_PAUSE_NEVER);
+    /* Not ours, wrong words, other keys: the fallback. */
+    static const char other[] = "[other]\nwhen = never\n";
+    KCHECK_EQ(boot_pause_parse(other, sizeof other - 1, BOOT_PAUSE_PROBLEMS), BOOT_PAUSE_PROBLEMS);
+    static const char junk[] = "[pause]\nwhen = sometimes\nwhenever = never\nwhen never\n";
+    KCHECK_EQ(boot_pause_parse(junk, sizeof junk - 1, BOOT_PAUSE_ALWAYS), BOOT_PAUSE_ALWAYS);
+    KCHECK_EQ(boot_pause_parse("", 0, BOOT_PAUSE_NEVER), BOOT_PAUSE_NEVER);
+    /* Cut short: only the given bytes count. */
+    KCHECK_EQ(boot_pause_parse(bare, 12, BOOT_PAUSE_PROBLEMS), BOOT_PAUSE_PROBLEMS);
 }
