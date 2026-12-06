@@ -35,8 +35,10 @@
 ; can arrive anywhere, even between a `syscall` and the `swapgs` right
 ; after it (kernel CS, but still the program's GS). They are "paranoid":
 ; they read the GS base itself (a kernel pointer has its top bit set) and
-; swap only if it isn't the kernel's. They never return (idt.c reports and
-; stops), so there is no way back to get wrong.
+; swap only if it isn't the kernel's. Double fault and machine check never
+; return (idt.c reports and stops). An NMI may: the watchdog's question to
+; a CPU stuck with interrupts off (K127) is answered and the CPU goes back
+; to what it was doing - swapping GS back only if the entry swapped it.
 ; =============================================================================
 
 bits 64
@@ -247,11 +249,14 @@ interrupt_paranoid:
 
     ; Is GS the kernel's? Kernel addresses have their top bit set, so the
     ; high half of the base (edx after rdmsr) is negative.
+    ; r12 (saved above, and kept by C calls) remembers whether we swapped.
     mov ecx, MSR_GS_BASE
     rdmsr
+    xor r12d, r12d
     test edx, edx
     js .kernel_gs
     swapgs
+    mov r12d, 1
 .kernel_gs:
     cmp byte [rel smap_enabled], 0
     je .ac_clear
@@ -259,11 +264,29 @@ interrupt_paranoid:
 .ac_clear:
     mov rdi, rsp
     call interrupt_handler
-    ; Not reached: these vectors end in a crash report or a halt.
-.stuck:
-    cli
-    hlt
-    jmp .stuck
+    ; Back here only from an NMI that was handled (watchdog_nmi): restore
+    ; GS as it was, then everything else, and return.
+    test r12d, r12d
+    jz .gs_restored
+    swapgs
+.gs_restored:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    iretq
 
 ; -----------------------------------------------------------------------------
 ; A table with the address of every stub, so idt.c can fill in the IDT with

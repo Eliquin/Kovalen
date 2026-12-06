@@ -6,7 +6,8 @@
  *     every source (and version 1 for a program that asks for less);
  *   - an interrupt storm, faked with self-IPIs on a pool vector;
  *   - a hung kernel thread, made here, reported once with its wait;
- *   - a soft lockup: this thread spinning with preemption off.
+ *   - a soft lockup: this thread spinning with preemption off;
+ *   - a hard lockup: this thread spinning with interrupts off (SMP only).
  *
  * The thresholds are lowered for a test and put back after it. The
  * checking thread keeps running meanwhile: whichever of it and the test
@@ -18,6 +19,8 @@
 #include "arch/x86_64/irq_vector.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/cpu.h"
+#include "arch/x86_64/tsc.h"
+#include "arch/x86_64/percpu.h"
 #include "drivers/timer.h"
 #include "proc/syscall_hwinfo.h"
 #include "sched/thread.h"
@@ -277,4 +280,49 @@ KTEST(watchdog_notices_a_soft_lockup)
     KCHECK(strstr(e.text, "preemption off") != NULL);
     KCHECK(e.value >= 2);
     watchdog_set_limits(&saved);
+}
+
+/* --------------------------------------------------------- hard lockup -- */
+
+KTEST(watchdog_notices_a_hard_lockup_and_finds_where)
+{
+    /* It takes another CPU to see one: with a single CPU there is no
+     * buddy, and nothing to test (`make test` runs with one; run with
+     * TEST_SMP=4 to exercise this). */
+    uint32_t online = 0;
+    for (uint32_t i = 0; i < MAX_CPUS; i++)
+        if (cpu_at(i) != NULL && (i == 0 || cpu_at(i)->online))
+            online++;
+    if (online < 2) {
+        kprintf("(one CPU: skipped) ");
+        return;
+    }
+    struct watchdog_limits saved = watchdog_get_limits(), low = saved;
+    low.hard_s = 2;
+    watchdog_set_limits(&low);
+    uint64_t before = watchdog_count(HWINFO_WD_LOCKUP);
+
+    /* Interrupts off: this CPU's tick stops, and its buddy's watcher
+     * notices, NMIs us and records where we were. The clock does not
+     * run here meanwhile (no tick), so the limit is counted in TSC:
+     * at most 40 s at 1 GHz, less on a faster CPU. */
+    bool was_on = interrupts_enabled();
+    interrupts_disable();
+    uint64_t start = tsc_read_raw();
+    while (watchdog_count(HWINFO_WD_LOCKUP) == before &&
+           tsc_read_raw() - start < 40000000000ull)
+        cpu_relax();
+    if (was_on)
+        interrupts_enable();
+    watchdog_check_now();               /* logs it */
+    watchdog_set_limits(&saved);
+
+    KCHECK(watchdog_count(HWINFO_WD_LOCKUP) > before);
+    struct hwinfo_wd_event e;
+    KCHECK(watchdog_find_events(HWINFO_WD_LOCKUP, "hard lockup", &e) >= 1);
+    KCHECK(strstr(e.text, "interrupts off") != NULL);
+    /* The NMI caught us in this test's loop. */
+    KCHECK(strstr(e.text, "watchdog_notices_a_hard_lockup") != NULL ||
+           strstr(e.text, "tsc_read") != NULL || strstr(e.text, "watchdog_count") != NULL);
+    KCHECK(e.value >= 2);
 }

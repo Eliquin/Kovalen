@@ -64,7 +64,20 @@
  *                   time, so a virtual CPU the host stopped for a while
  *                   is not mistaken for a stuck one. A CPU stuck with
  *                   interrupts off has no tick: that is a HARD lockup,
- *                   which this cannot see (it would need the NMI, K127).
+ *                   which this cannot see - the next check does.
+ *
+ *   Hard lockup     (K127) Each CPU, in its own sample, looks at its
+ *                   BUDDY - the next online CPU - and its tick count. A
+ *                   buddy whose count has not moved for hard_s seconds
+ *                   (counted in the watcher's samples) has interrupts off
+ *                   and is stuck. It is sent an NMI, which `cli` cannot
+ *                   block; the NMI only notes where it was (watchdog_nmi:
+ *                   no locks, nothing else - the stuck CPU may hold any
+ *                   lock), and the watcher's next sample records it with
+ *                   the function. Nothing is stopped: a report, not a
+ *                   panic, so a false alarm costs a log line. The NMI is
+ *                   an IPI through the local APIC, as for a panic's stop
+ *                   - no new hardware is programmed. One CPU: no buddy.
  *
  *   Hung thread     A thread BLOCKED in an uninterruptible wait with no
  *                   deadline, on the same wait queue, without running,
@@ -115,6 +128,8 @@
 #include "lib/kprintf.h"
 #include "lib/klog.h"
 #include "lib/string.h"
+#include "lib/elf_symbols.h"
+#include "arch/x86_64/lapic.h"
 
 #define MSR_MCG_CAP                 0x179
 #define MSR_MC0_STATUS              0x401   /* bank i: 0x401 + 4 * i      */
@@ -139,6 +154,7 @@
 static struct watchdog_limits limits = {
     .period_ms     = 1000,      /* one round a second: "at most 1 Hz"       */
     .lockup_s      = 20,        /* as Linux's soft lockup (2 x 10 s)        */
+    .hard_s        = 10,        /* as Linux's hard lockup detector          */
     .hung_s        = 120,       /* as Linux's hung task detector            */
     .storm_per_s   = 100000,    /* a busy NVMe SSD stays below; a stuck
                                    level-triggered line goes far above      */
@@ -195,6 +211,15 @@ static uint32_t throttle_now;   /* CPUs with a live bit on, last round       */
 /* Each CPU's own sample, written in its tick. */
 struct cpu_watch {
     uint64_t next_ns;           /* its next sample                          */
+    /* Hard lockup: its own tick count, and its look at its buddy. */
+    volatile uint64_t beats;
+    uint32_t buddy;                         /* + 1; 0 none yet             */
+    uint64_t buddy_beats;
+    uint32_t buddy_still;                   /* samples without a beat      */
+    bool     buddy_nmi_sent, buddy_reported;
+    /* Set by a watcher before its NMI, answered by watchdog_nmi. */
+    volatile bool     nmi_asked, nmi_answered;
+    volatile uint64_t nmi_rip;
     /* Soft lockup. */
     const void *last_thread;
     uint64_t last_cpu_ns;
@@ -404,6 +429,84 @@ static void sample_lockup(struct cpu_watch *w, uint32_t index)
     }
 }
 
+/* The next ticking CPU after `index` (wrapping), or -1. The boot CPU
+ * never sets `online` (only the others do, in smp.c), but always ticks. */
+static int32_t buddy_of(uint32_t index)
+{
+    for (uint32_t k = 1; k < MAX_CPUS; k++) {
+        uint32_t j = (index + k) % MAX_CPUS;
+        struct cpu *c = cpu_at(j);
+        if (c != NULL && (j == 0 || c->online))     /* CPU 0: the boot CPU */
+            return j == index ? -1 : (int32_t)j;
+    }
+    return -1;
+}
+
+static void sample_hard_lockup(struct cpu_watch *w, uint32_t index)
+{
+    int32_t b = buddy_of(index);
+    if (b < 0 || limits.hard_s == 0)
+        return;
+    struct cpu_watch *bw = &watch[b];
+    uint64_t beats = bw->beats;
+    if (w->buddy != (uint32_t)b + 1 || beats != w->buddy_beats) {
+        w->buddy = (uint32_t)b + 1;
+        w->buddy_beats = beats;
+        w->buddy_still = 0;
+        w->buddy_nmi_sent = w->buddy_reported = false;
+        return;
+    }
+    w->buddy_still++;
+    uint64_t seconds = (uint64_t)w->buddy_still * limits.period_ms / 1000;
+    if (seconds < limits.hard_s || w->buddy_reported)
+        return;
+    if (!w->buddy_nmi_sent) {
+        /* Where is it? The answer comes in the next sample. */
+        w->buddy_nmi_sent = true;
+        bw->nmi_answered = false;
+        __atomic_store_n(&bw->nmi_asked, true, __ATOMIC_RELEASE);
+        lapic_send_nmi(cpu_at((uint32_t)b)->apic_id);
+        return;
+    }
+    w->buddy_reported = true;
+    if (!__atomic_load_n(&bw->nmi_answered, __ATOMIC_ACQUIRE)) {
+        record(HWINFO_WD_LOCKUP, (uint32_t)b, seconds, 1,
+               "hard lockup: cpu%d has not ticked for %lus and does not answer an NMI",
+               b, seconds);
+        return;
+    }
+    uint64_t rip = bw->nmi_rip;
+    struct elf_symbol sym;
+    char where[64];
+    if (kernel_symbol_lookup(rip, &sym))
+        ksnprintf(where, sizeof where, "%.*s+%#lx", (int)(sym.name_length < 40 ? sym.name_length : 40),
+                  sym.name, sym.offset);
+    else
+        ksnprintf(where, sizeof where, "%#lx", rip);
+    record(HWINFO_WD_LOCKUP, (uint32_t)b, seconds, 1,
+           "hard lockup: cpu%d has not ticked for %lus (interrupts off), at %s", b, seconds,
+           where);
+}
+
+bool watchdog_nmi(uint64_t rip)
+{
+    /* Which CPU are we? By the local APIC, not GS: an NMI can come at
+     * any instruction, even between the two halves of a swapgs. */
+    uint32_t id = lapic_id();
+    for (uint32_t i = 0; i < MAX_CPUS; i++) {
+        struct cpu *c = cpu_at(i);
+        if (c == NULL || c->apic_id != id)
+            continue;
+        struct cpu_watch *w = &watch[i];
+        if (!__atomic_exchange_n(&w->nmi_asked, false, __ATOMIC_ACQ_REL))
+            return false;               /* not ours: someone else's NMI */
+        w->nmi_rip = rip;
+        __atomic_store_n(&w->nmi_answered, true, __ATOMIC_RELEASE);
+        return true;
+    }
+    return false;
+}
+
 void watchdog_tick(uint64_t now_ns)
 {
     if (!__atomic_load_n(&started, __ATOMIC_ACQUIRE))
@@ -412,11 +515,13 @@ void watchdog_tick(uint64_t now_ns)
     if (index >= MAX_CPUS)
         return;
     struct cpu_watch *w = &watch[index];
+    w->beats++;                         /* the buddy's sign of life */
     if (__builtin_expect(now_ns < w->next_ns, 1))
         return;
     w->next_ns = now_ns + (uint64_t)limits.period_ms * 1000000ull;
 
     sample_lockup(w, index);
+    sample_hard_lockup(w, index);
     uint64_t value;
     if ((sensor_plan & HWINFO_MSR_THERM_STATUS) &&
         msr_read_safe(MSR_THERM_STATUS, &value) == 0) {
@@ -809,9 +914,10 @@ void watchdog_start(void)
     }
     thread_detach(t);
     klog_ok("Watchdog: looking once a second (throttling: %s, machine checks: %u bank(s), "
-            "lockups after %us, hung threads after %us, storms over %u/s, NVMe)",
+            "lockups after %us (interrupts off: %us), hung threads after %us, storms over %u/s, "
+            "NVMe)",
             (active & HWINFO_WD_ACTIVE(HWINFO_WD_THROTTLE)) ? "yes" : "not readable",
-            mca_banks, limits.lockup_s, limits.hung_s, limits.storm_per_s);
+            mca_banks, limits.lockup_s, limits.hard_s, limits.hung_s, limits.storm_per_s);
 }
 
 /* ------------------------------------------------------------- answers -- */

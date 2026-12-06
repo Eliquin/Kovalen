@@ -30,6 +30,7 @@
 #include "proc/signal.h"
 #include "lib/kprintf.h"
 #include "drivers/serial.h"
+#include "drivers/sensors/watchdog.h"
 #include "drivers/screen.h"
 #include "boot/boot_info.h"
 #include "lib/panic.h"
@@ -452,6 +453,10 @@ void interrupt_handler(struct interrupt_frame *frame)
          * here, quietly - the report is being printed over there. */
         if (n == EXCEPTION_NMI && panic_in_progress())
             cpu_halt_forever();
+        /* The watchdog asking a CPU stuck with interrupts off where it
+         * is (K127): noted, and back to whatever it was doing. */
+        if (n == EXCEPTION_NMI && watchdog_nmi(frame->rip))
+            return;
 
         /* The faulting address, read NOW: CR2 is overwritten by the next
          * page fault anywhere - after interrupts come back on, a fault in

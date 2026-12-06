@@ -22,6 +22,7 @@
 struct watchdog_limits {
     uint32_t period_ms;         /* between two rounds of checks            */
     uint32_t lockup_s;          /* a CPU without a switch while one is due */
+    uint32_t hard_s;            /* a CPU without a tick (interrupts off); 0 off */
     uint32_t hung_s;            /* a thread in an uninterruptible wait     */
     uint32_t storm_per_s;       /* interrupts a second from one source     */
     uint32_t nvme_period_s;     /* between two looks at NVMe health        */
@@ -32,6 +33,11 @@ void watchdog_start(void);
 
 /* From sched_local_tick(), interrupts off, `now_ns` the clock. */
 void watchdog_tick(uint64_t now_ns);
+
+/* From the NMI handler: true if this NMI was the hard-lockup check
+ * asking where this CPU is (it noted `rip`); false for any other NMI.
+ * No locks. */
+bool watchdog_nmi(uint64_t rip);
 
 void watchdog_read(struct hwinfo_watchdog *out);
 
