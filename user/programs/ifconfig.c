@@ -45,8 +45,11 @@ static void print_adapter(const struct net_adapter_info *a)
                (a->flags & NET_ADAPTER_FULL_DUPLEX) ? "full" : "half");
     else
         printf("    link   down: no cable, or the other end is switched off\n");
-    printf("    MAC    %02x:%02x:%02x:%02x:%02x:%02x\n", a->mac[0], a->mac[1], a->mac[2],
-           a->mac[3], a->mac[4], a->mac[5]);
+    if (a->flags & NET_ADAPTER_MAC_HIDDEN)
+        printf("    MAC    (root only)\n");
+    else
+        printf("    MAC    %02x:%02x:%02x:%02x:%02x:%02x\n", a->mac[0], a->mac[1], a->mac[2],
+               a->mac[3], a->mac[4], a->mac[5]);
     if (a->flags & NET_ADAPTER_IPV4) {
         print_ipv4("    IPv4   ", a->ipv4);
         printf("/%d", prefix(a->netmask));

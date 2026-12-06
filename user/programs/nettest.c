@@ -102,7 +102,7 @@ static void test_arguments(void)
     EXPECT(net_parse_ipv4("a.b.c.d", &a), 0);
 }
 
-static void test_online(void)
+static void test_online(bool as_user)
 {
     struct net_status status;
     EXPECT(net_status(&status), 0);
@@ -116,7 +116,11 @@ static void test_online(void)
     if (count < 1)
         return;
     static const uint8_t mac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
-    EXPECT(memcmp(info[0].mac, mac, 6), 0);
+    /* K109: the MAC address is root's only; an ordinary user gets zeros
+     * and the flag that says so. */
+    static const uint8_t zero[6];
+    EXPECT((info[0].flags & NET_ADAPTER_MAC_HIDDEN) != 0, as_user);
+    EXPECT(memcmp(info[0].mac, as_user ? zero : mac, 6), 0);
     EXPECT((info[0].flags & NET_ADAPTER_LINK_UP) != 0, 1);
     EXPECT((info[0].flags & NET_ADAPTER_DHCP) != 0, 1);
 
@@ -246,10 +250,15 @@ static void test_firewall(void)
 
 int main(int argc, char **argv)
 {
-    test_arguments();
-    test_firewall();
+    /* "online as-root": only the online checks, as root sees them (the
+     * others check what an ordinary user is refused - root is not). */
+    bool as_root = argc > 2 && strcmp(argv[2], "as-root") == 0;
+    if (!as_root) {
+        test_arguments();
+        test_firewall();
+    }
     if (argc > 1 && strcmp(argv[1], "online") == 0)
-        test_online();
+        test_online(!as_root);
     if (argc > 1 && strcmp(argv[1], "wifi") == 0)
         test_wifi();
     if (failures == 0)

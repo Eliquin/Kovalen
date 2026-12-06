@@ -181,6 +181,8 @@ _Static_assert(sizeof(struct net_status) == 96, "struct net_status is ABI");
 #define NET_ADAPTER_DHCP        (1u << 3)   /* ...given by a DHCP server       */
 #define NET_ADAPTER_INTERRUPTS  (1u << 4)   /* the driver gets interrupts (else it polls) */
 #define NET_ADAPTER_WIRELESS    (1u << 5)   /* Wi-Fi ("wlanN"); link = associated */
+#define NET_ADAPTER_MAC_HIDDEN  (1u << 6)   /* not root: `mac` is all zero (it
+                                               identifies the machine, as a serial does) */
 
 struct net_adapter_info {
     uint32_t index;             /* 0, 1, ... (the N of "ethN")                 */

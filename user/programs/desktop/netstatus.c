@@ -574,8 +574,11 @@ static int32_t layout(struct gfx_surface *s)
         row(s, &y, "Address", text);
         format_ipv4(text, sizeof text, a->gateway);
         row(s, &y, "Router", text);
-        snprintf(text, sizeof text, "%02X:%02X:%02X:%02X:%02X:%02X", a->mac[0], a->mac[1],
-                 a->mac[2], a->mac[3], a->mac[4], a->mac[5]);
+        if (a->flags & NET_ADAPTER_MAC_HIDDEN)
+            strlcpy(text, "(root only)", sizeof text);
+        else
+            snprintf(text, sizeof text, "%02X:%02X:%02X:%02X:%02X:%02X", a->mac[0], a->mac[1],
+                     a->mac[2], a->mac[3], a->mac[4], a->mac[5]);
         row(s, &y, "Hardware", text);
     }
     if (wired == 0 && !wifi_present()) {

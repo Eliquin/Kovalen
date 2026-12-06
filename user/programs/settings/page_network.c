@@ -221,7 +221,10 @@ static int32_t draw_adapter(struct gfx_surface *s, int32_t x, int32_t y, int32_t
     strlcpy(state, !up ? (wireless ? "Not connected to a network" : "No cable (no link)")
                    : ip ? "Connected" : "Getting an address...",
             sizeof state);
-    format_mac(a->mac, mac, sizeof mac);
+    if (a->flags & NET_ADAPTER_MAC_HIDDEN)
+        strlcpy(mac, "(root only)", sizeof mac);
+    else
+        format_mac(a->mac, mac, sizeof mac);
     format_link(up ? a->speed_mbps : 0, (a->flags & NET_ADAPTER_FULL_DUPLEX) != 0, link,
                 sizeof link);
     format_ipv4(ip ? a->ipv4 : 0, address, sizeof address);

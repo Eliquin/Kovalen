@@ -817,10 +817,17 @@ int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         if (max > 0 && !user_range_ok(a1, max * sizeof(struct net_adapter_info)))
             return -EFAULT;
         size_t n = netdev_count();
+        struct cred me = cred_current();
         for (size_t i = 0; i < n && i < max; i++) {
             struct net_adapter_info info;
             if (!net_get_adapter(i, &info))
                 break;
+            /* The MAC address names this machine on every network it
+             * joins: root's only, as SYS_HWINFO's serial numbers (K109). */
+            if (!cred_is_root(&me)) {
+                memset(info.mac, 0, sizeof info.mac);
+                info.flags |= NET_ADAPTER_MAC_HIDDEN;
+            }
             if (copy_to_user((struct net_adapter_info *)a1 + i, &info, sizeof info) < 0)
                 return -EFAULT;
         }

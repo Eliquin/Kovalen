@@ -829,7 +829,10 @@ static void build_network(uint32_t index)
         FACT("DHCP lease:", "%s", (in->flags & NET_ADAPTER_IPV4) ? "none (fixed address)"
                                                                   : "none yet");
     }
-    format_mac(in->mac, a, sizeof a);
+    if (in->flags & NET_ADAPTER_MAC_HIDDEN)
+        strlcpy(a, "(root only)", sizeof a);
+    else
+        format_mac(in->mac, a, sizeof a);
     FACT("MAC address:", "%s", a);
     format_count(in->tx_packets, a, sizeof a);
     format_count(in->rx_packets, b, sizeof b);

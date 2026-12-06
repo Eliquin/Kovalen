@@ -172,4 +172,11 @@ KTEST(dhcp_gives_an_address_and_the_gateway_answers_ping)
     process_wait(p, &code, false, WAIT_FOREVER);
     process_release(p);
     KCHECK_EQ(code, 0);
+    /* And as root, who sees the MAC address (K109). */
+    const char *root_argv[] = { "nettest", "online", "as-root" };
+    KCHECK_EQ(process_spawn("nettest", root_argv, 3, NULL, &p), 0);
+    code = -1;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    KCHECK_EQ(code, 0);
 }
