@@ -44,8 +44,6 @@ const struct app apps[] = {
       "image", NULL, true, NULL },
     { "gfxdemo", "Graphics Demo", "Shapes, text and animation drawn by the gfx library",
       "shapes", NULL, true, NULL },
-    { "imgview", "Pictures", "The pictures that came with Kovalen (/res)",
-      "pictures", "/res", false, NULL },
     { NULL, "Run...", "Start a program by typing its name", "run", NULL, false,
       run_dialog_open },
     { NULL, "About Kovalen", "Version, memory and screen", "info", NULL, false, about_open },

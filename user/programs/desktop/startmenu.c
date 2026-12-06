@@ -5,7 +5,7 @@
  *   +--------------------------------------------------+
  *   | +----------------------------+     [user pic]    |
  *   | | [ic] Photos                |     Kovalen       |
- *   | | [ic] Graphics Demo         |     Pictures      |
+ *   | | [ic] Graphics Demo         |     Music         |
  *   | | -------------------------- |     Run...        |
  *   | | [ic] (recently used)       |     About Kovalen |
  *   | |                            |                   |
