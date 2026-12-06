@@ -342,7 +342,7 @@ third-party review of the boot path at ec76007 - taken as advice, not as
 a script). Firmware to desktop, one small item at a time, each with
 tests; most of it prepares Foundation 2's init (below):
 1. **Names**: `securityd` becomes `securityk` (service names, section 2).
-2. **Secure Boot reported exactly**: today an unreadable `MokSBStateRT`
+2. ✅ **Secure Boot reported exactly** (done: shim's state is "on" only when `MokSBStateRT` is absent or says so; a failed read is unknown and logged as NOT checked; `verified_boot_signed_chain`, KTEST `secure_boot_unknown_never_counts_as_checked`; the four separate reports and the policy line come with item 3): today an unreadable `MokSBStateRT`
    (the firmware faulted) is counted like an absent one, i.e. shim's
    checks on. States become on / off / not applicable / unknown / error,
    and unknown or error never count as "checked". The log says four

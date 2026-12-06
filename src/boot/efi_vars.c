@@ -284,10 +284,14 @@ enum secure_boot_state efi_read_secure_boot(struct efi_secure_boot *out)
     if (setup_status == EFI_SUCCESS && setup_mode_size == 1)
         out->setup_mode = setup_mode[0] == 1;
     /* shim publishes MokSBStateRT = 1 when its own checks were switched
-     * off with `mokutil --disable-validation`; absent, nothing is known
-     * (no shim, or one that left them on). */
+     * off with `mokutil --disable-validation`. Absent (NOT_FOUND): they
+     * are on - or there is no shim, and the firmware itself checked the
+     * loader. Anything else (the firmware faulted, another answer, a
+     * value that is too short): NOT known, and never counted as on. */
     if (mok_status == EFI_SUCCESS && mok_state_size >= 1)
         out->shim_validation = mok_state[0] == 1 ? 0 : 1;
+    else if (mok_status == EFI_NOT_FOUND)
+        out->shim_validation = 1;
     if (status == EFI_SUCCESS && secure_boot_size == 1) {
         if (secure_boot[0] == 1)
             return out->state = SECURE_BOOT_ON;

@@ -54,6 +54,10 @@ void verified_boot_read_secure_boot(void);
 /* The boot log lines (after both of the above). */
 void verified_boot_log(void);
 
+/* Did firmware and shim check the boot loader's signature? True only when
+ * both are KNOWN to have (unknown or a failed read counts as no). */
+bool verified_boot_signed_chain(const struct efi_secure_boot *sb);
+
 const struct verified_boot_status *verified_boot_status(void);
 
 /* Look `path` up in a list in b2sum's format ("<128 hex digits>  <path>"

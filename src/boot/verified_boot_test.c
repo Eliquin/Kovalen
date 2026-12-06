@@ -137,3 +137,23 @@ KTEST(module_memory_is_never_given_back)
         }
     }
 }
+
+KTEST(secure_boot_unknown_never_counts_as_checked)
+{
+    struct efi_secure_boot sb;
+    memset(&sb, 0, sizeof sb);
+    sb.state = SECURE_BOOT_ON;
+    sb.shim_validation = 1;
+    KCHECK(verified_boot_signed_chain(&sb));
+    sb.shim_validation = 0;                 /* mokutil --disable-validation */
+    KCHECK(!verified_boot_signed_chain(&sb));
+    sb.shim_validation = -1;                /* the read failed */
+    KCHECK(!verified_boot_signed_chain(&sb));
+    sb.firmware_faulted = true;
+    KCHECK(!verified_boot_signed_chain(&sb));
+    sb.shim_validation = 1;
+    for (int s = SECURE_BOOT_UNKNOWN; s <= SECURE_BOOT_SETUP_MODE; s++) {
+        sb.state = (enum secure_boot_state)s;
+        KCHECK_EQ(verified_boot_signed_chain(&sb), s == SECURE_BOOT_ON);
+    }
+}

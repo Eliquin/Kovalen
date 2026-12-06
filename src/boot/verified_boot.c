@@ -149,6 +149,13 @@ void verified_boot_read_secure_boot(void)
     efi_read_secure_boot(&status.secure_boot);
 }
 
+bool verified_boot_signed_chain(const struct efi_secure_boot *sb)
+{
+    /* Only what was seen: Secure Boot on, and shim's checks known to be
+     * on. Unknown or a failed read is never "checked". */
+    return sb->state == SECURE_BOOT_ON && sb->shim_validation == 1;
+}
+
 void verified_boot_log(void)
 {
     const struct efi_secure_boot *sb = &status.secure_boot;
@@ -158,6 +165,9 @@ void verified_boot_log(void)
         if (sb->shim_validation == 0)
             klog_warn("Secure Boot: shim's own checks are switched off (MokSBState): "
                       "the boot loader was NOT checked");
+        else if (sb->shim_validation < 0)
+            klog_warn("Secure Boot: shim's own checks could not be read%s%s - counted as "
+                      "NOT checked", sb->problem[0] ? " - " : "", sb->problem);
         break;
     case SECURE_BOOT_OFF:
         klog_info("Secure Boot: off%s%s", sb->problem[0] ? " - " : "", sb->problem);
@@ -191,13 +201,14 @@ void verified_boot_log(void)
         break;
     }
 
-    bool signed_chain = sb->state == SECURE_BOOT_ON && sb->shim_validation != 0;
+    bool signed_chain = verified_boot_signed_chain(sb);
     if (signed_chain && status.hashes == BOOT_HASH_OK)
         klog_ok("Verified boot: yes - signed boot loader, enrolled config, every file's hash "
                 "checked");
     else if (status.hashes == BOOT_HASH_OK)
-        klog_info("Verified boot: partly - every file's hash matched, but without Secure Boot "
-                  "a changed boot loader or config would not be noticed");
+        klog_info("Verified boot: partly - every file's hash matched, but the boot loader's "
+                  "signature was not confirmed checked, so a changed boot loader or config "
+                  "would not be noticed");
     else if (status.hashes == BOOT_HASH_FAILED)
         klog_warn("Verified boot: NO - boot files were changed (see above)");
     else
