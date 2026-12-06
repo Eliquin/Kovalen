@@ -1253,14 +1253,19 @@ void view_pointer(const struct input_event *e)
     struct layout l;
     if (!current_layout(&l))
         return;
+    /* A menu or dialog repaints itself when its hover changes; plain
+     * moves must not repaint the whole window (that flickered). Button
+     * changes may act, so they redraw. */
     if (menu_is_open()) {
         menu_pointer(e);
-        app_invalidate(DIRTY_ALL);
+        if (e->changed)
+            app_invalidate(DIRTY_ALL);
         return;
     }
     if (dialog_is_open()) {
         dialog_pointer(e);
-        app_invalidate(DIRTY_ALL);
+        if (e->changed)
+            app_invalidate(DIRTY_ALL);
         return;
     }
     bool left_down = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);

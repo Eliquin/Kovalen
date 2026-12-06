@@ -1489,8 +1489,16 @@ static void flush(void)
     uint64_t start = now_ms();
     struct layout l;
     layout_compute(s, &l);
-    if (menu_is_open() || dialog_is_open())
+    if (menu_is_open() || dialog_is_open()) {
+        /* Under a menu or dialog the whole window is redrawn (dimmed),
+         * so the visualiser's ticks would repaint everything many times
+         * a second; skip them until it closes. */
+        if ((app.dirty & ~DIRTY_VIS) == 0) {
+            app.dirty = 0;
+            return;
+        }
         app.dirty = DIRTY_ALL;
+    }
     unsigned dirty = app.dirty;
     app.dirty = 0;
     app.cover_loads = 0;
