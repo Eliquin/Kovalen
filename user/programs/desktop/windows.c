@@ -176,8 +176,11 @@ static struct gfx_rect frame_around(const struct window *w, int32_t x, int32_t y
  * band around it that resizes it. */
 static struct gfx_rect hit_rect(const struct window *w)
 {
+    /* gfx_rect_inset GROWS by a positive amount (gfx.h): FLAT_GRAB
+     * pixels all round. It was -FLAT_GRAB, which shrank the frame, so
+     * only the title bar's top could ever resize a window. */
     if (flat() && resizable(w) && !w->maximized)
-        return gfx_rect_inset(w->frame, -FLAT_GRAB);
+        return gfx_rect_inset(w->frame, FLAT_GRAB);
     return w->frame;
 }
 
