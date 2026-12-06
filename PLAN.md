@@ -416,7 +416,7 @@ until the kernel is hardened and fast*). After the Foundation:
    each service's output in the log, and stops them in order at shutdown
    (taking over K140's sequence). Each service has a state - stopped,
    starting, ready, failed, stopping - and says "ready" itself (Boot
-   gardening item 7). The kernel then starts exactly one program. Done
+   hardening item 7). The kernel then starts exactly one program. Done
    in steps: first the contract for process 1 (what it may do, what
    happens if it dies), then initk calling today's start-up code, then
    ordering and restarts, then the session manager (`sessionk`) out of
