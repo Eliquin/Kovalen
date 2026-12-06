@@ -498,6 +498,17 @@ host-tests: $(addprefix build/host/string_test-,$(HOST_STRING_VARIANTS))
 # make fuzz (or make fuzz-net) for minutes.
 include tools/fuzz/net/fuzz.mk
 test: fuzz-net-quick
+
+# A fault before the kernel's interrupt table is reported (K139): the test
+# ISO's entry with "early_fault_test" added, which faults on purpose where
+# the Legion's black screen came from. tests/early-fault-test.sh.
+build/limine-early-fault.conf: build/limine-test.conf
+	@sed 's/^\( *cmdline: selftest\)/\1 early_fault_test/' $< > $@
+build/kovalen-early-fault.iso: build/limine-early-fault.conf $(ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-early-fault.conf,$@,test)
+test-early-fault: build/kovalen-early-fault.iso
+	tests/early-fault-test.sh build/kovalen-early-fault.iso
+test: test-early-fault
 fuzz: fuzz-net
 
 # --- the hardware matrix -----------------------------------------------------

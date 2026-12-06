@@ -721,6 +721,9 @@ void kmain(void)
      *    every spinlock records which CPU holds it, and the preemption
      *    counter lives there. */
     percpu_install(&boot_cpu);
+    /* Before anything can fault (K139): Limine leaves the interrupt table
+     * undefined, and a fault without one is a silent black screen. */
+    idt_init_early();
 
     /* 1. Serial port first: our debug output, even if the screen fails. */
     serial_init();
@@ -732,6 +735,10 @@ void kmain(void)
         early_fatal(problem);
     const struct boot_info *boot = boot_info();
     hhdm_offset = boot->hhdm_offset;
+    /* make test's early-fault check (K139): a fault where the Legion's
+     * was - before the screen and the interrupt table - must be reported. */
+    if (boot_cmdline_has("selftest") && boot_cmdline_has("early_fault_test"))
+        (void)*(volatile uint64_t *)0x8000000000000000ull;      /* non-canonical: #GP */
 
     /* 3. The screen. Without one we keep running with serial output only:
      *    a missing display is no reason to stop the whole OS. The address

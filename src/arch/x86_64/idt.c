@@ -29,6 +29,9 @@
 #include "proc/process.h"
 #include "proc/signal.h"
 #include "lib/kprintf.h"
+#include "drivers/serial.h"
+#include "drivers/screen.h"
+#include "boot/boot_info.h"
 #include "lib/panic.h"
 #include "lib/elf_symbols.h"
 #include "lib/crash_report.h"
@@ -129,8 +132,67 @@ void idt_load(void)
     __asm__ volatile ("lidt %0" : : "m"(ptr));
 }
 
+/*
+ * The IDT from the very first instruction of kmain (K139). Limine leaves
+ * the interrupt table undefined, so a fault before idt_init used to be a
+ * triple fault: the machine restarted or froze with a black screen and no
+ * word of what went wrong (the Legion, December 2026). Now the 32
+ * exception vectors point at the usual stubs, in Limine's code segment
+ * (our GDT isn't loaded yet), and interrupt_handler sends them to
+ * early_exception() until idt_init replaces the table.
+ */
+static volatile bool early_mode;
+static volatile int early_depth;
+
+void idt_init_early(void)
+{
+    uint16_t cs;
+    __asm__ volatile ("mov %%cs, %0" : "=r"(cs));
+    for (int i = 0; i < 32; i++) {
+        set_entry(i, isr_stub_table[i], 0);
+        idt[i].selector = cs;
+    }
+    early_mode = true;
+    idt_load();
+}
+
+bool idt_early_mode(void)
+{
+    return early_mode;
+}
+
+/* A fault before the real IDT: say what and where - on the serial port,
+ * and on the screen, setting it up from Limine's answer if the kernel
+ * hadn't yet - then stop. */
+__attribute__((noreturn)) static void early_exception(const struct interrupt_frame *f,
+                                                      uint64_t cr2)
+{
+    if (early_depth++ > 0) {
+        /* Faulted while reporting: what's certain to work only. */
+        serial_write("\n[early boot] another fault while reporting one; stopped\n");
+        cpu_halt_forever();
+    }
+    if (screen_columns() == 0)
+        boot_info_early_screen();
+    kprintf_unlocked("\n\n[early boot] FATAL: %s (exception %lu) before the kernel's own "
+                     "interrupt table was ready\n",
+                     exception_name_of(f->vector), f->vector);
+    kprintf_unlocked("  at rip %016lx  error code %lx  rsp %016lx\n", f->rip, f->error_code,
+                     f->rsp);
+    if (f->vector == EXCEPTION_PAGE_FAULT)
+        kprintf_unlocked("  faulting address %016lx (%s, %s)\n", cr2,
+                         f->error_code & 1 ? "a protection violation" : "a page not mapped",
+                         f->error_code & 2 ? "writing" : "reading");
+    kprintf_unlocked("  rax %016lx  rbx %016lx  rcx %016lx  rdx %016lx\n", f->rax, f->rbx,
+                     f->rcx, f->rdx);
+    kprintf_unlocked("  rsi %016lx  rdi %016lx  rbp %016lx\n", f->rsi, f->rdi, f->rbp);
+    kprintf_unlocked("  Please photograph this screen: it says where the boot stopped.\n");
+    cpu_halt_forever();
+}
+
 void idt_init(void)
 {
+    early_mode = false;
     for (int i = 0; i < VECTOR_STUB_COUNT; i++)
         set_entry(i, isr_stub_table[i], 0);
     set_entry(VECTOR_SPURIOUS, (uint64_t)isr_stub_spurious, 0);
@@ -396,6 +458,18 @@ void interrupt_handler(struct interrupt_frame *frame)
          * another thread (or a fixed-up one in the kernel) would replace
          * it, and the report would name the wrong address. */
         uint64_t cr2 = n == EXCEPTION_PAGE_FAULT ? read_cr2() : 0;
+
+        /* Before idt_init (K139): a probe's fault still goes to its fixup;
+         * anything else is reported as it is and stops the boot. */
+        if (early_mode) {
+            uint64_t fixup = (n == EXCEPTION_PAGE_FAULT || n == EXCEPTION_GENERAL_PROTECTION)
+                                 ? extable_find_fixup(frame->rip) : 0;
+            if (fixup != 0) {
+                frame->rip = fixup;
+                return;
+            }
+            early_exception(frame, cr2);
+        }
 
         /* A fault inside the UEFI firmware while the boot asks it whether
          * Secure Boot is on (boot/efi_vars.c): the firmware's bug, not

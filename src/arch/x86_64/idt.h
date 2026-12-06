@@ -29,6 +29,10 @@ struct interrupt_frame {
 /* A function that handles one hardware interrupt (IRQ). */
 typedef void (*irq_handler_t)(struct interrupt_frame *frame);
 
+/* The first thing kmain does (K139): exceptions reported instead of a
+ * silent triple fault, until idt_init. */
+void idt_init_early(void);
+bool idt_early_mode(void);
 void idt_init(void);
 /* Load the (shared) table on this CPU: every further CPU at start-up. */
 void idt_load(void);

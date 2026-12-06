@@ -12,6 +12,7 @@
 #include "mm/memory.h"        /* PAGE_SIZE, ALIGN_DOWN */
 #include "arch/x86_64/probe.h"
 #include "mm/vmm.h"           /* vmm_map_physical */
+#include "drivers/screen.h"
 
 /* ==========================================================================
  * LIMINE REQUESTS
@@ -592,4 +593,33 @@ void boot_info_set_screen_problem(const char *problem)
 {
     info.framebuffer_present = false;
     strlcpy(info.framebuffer_problem, problem, sizeof info.framebuffer_problem);
+}
+
+/*
+ * The screen for a report before the kernel set it up (K139: a fault
+ * early in the boot, idt.c). Straight from Limine's answer, every read a
+ * probe: what can't be read or isn't plain 32-bit RGB means no screen,
+ * and the report goes to the serial port only.
+ */
+bool boot_info_early_screen(void)
+{
+    uint64_t response = 0, count = 0, list = 0, fb = 0;
+    if (!peek((const uint8_t *)&framebuffer_request.response, &response) || response == 0)
+        return false;
+    const struct limine_framebuffer_response *r = (const void *)response;
+    if (!peek((const uint8_t *)&r->framebuffer_count, &count) || count == 0 ||
+        !peek((const uint8_t *)&r->framebuffers, &list) || list == 0 ||
+        !peek((const uint8_t *)list, &fb) || fb == 0)
+        return false;
+    const struct limine_framebuffer *f = (const void *)fb;
+    uint64_t address, width, height, pitch, bpp_word;
+    if (!peek((const uint8_t *)&f->address, &address) ||
+        !peek((const uint8_t *)&f->width, &width) ||
+        !peek((const uint8_t *)&f->height, &height) ||
+        !peek((const uint8_t *)&f->pitch, &pitch) ||
+        !peek((const uint8_t *)&f->bpp, &bpp_word))
+        return false;
+    if ((bpp_word & 0xffff) != 32 || address == 0)
+        return false;
+    return screen_init((void *)address, width, height, pitch);
 }

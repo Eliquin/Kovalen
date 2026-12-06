@@ -169,6 +169,9 @@ void boot_info_forget_module(size_t index);
 /* The UEFI runtime regions and system table (for boot/efi_vars.c), read
  * with fault-safe probes. kmain calls it after vmm_init (K139). */
 void boot_info_collect_efi_runtime(void);
+/* Set up the screen straight from Limine's answer, for a fault reported
+ * before the kernel did (K139); false: no usable screen. */
+bool boot_info_early_screen(void);
 
 /* The screen turned out unusable after all (screen_init refused it):
  * record why, and that there is none. */
