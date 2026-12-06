@@ -232,6 +232,37 @@ static void reap_children(void)
     }
 }
 
+/*
+ * The selected program's window, from the desktop's window list (K121):
+ * the first one that is the program's own (not one of the desktop's
+ * dialogs), or 0. The list only holds windows we may act on (protocol.h:
+ * the same user, or root). Asked at most every half second - the menu
+ * and the toolbar ask often - and at once after an action.
+ */
+static struct wm_window_entry window_list[32];
+static long window_count;
+static uint64_t window_list_at;
+
+static void windows_forget(void)
+{
+    window_list_at = 0;
+}
+
+static uint32_t window_of(int64_t pid)
+{
+    if (wm_standalone())
+        return 0;
+    uint64_t now = uptime_ms();
+    if (window_list_at == 0 || now - window_list_at >= 500) {
+        window_count = wm_list_windows(window_list, sizeof window_list / sizeof window_list[0]);
+        window_list_at = now;
+    }
+    for (long i = 0; i < window_count; i++)
+        if (window_list[i].pid == pid && !(window_list[i].state & WM_STATE_DESKTOP))
+            return window_list[i].id;
+    return 0;
+}
+
 void app_action_context(struct action_context *c)
 {
     memset(c, 0, sizeof *c);
@@ -242,6 +273,8 @@ void app_action_context(struct action_context *c)
     c->has_row = true;
     c->finished = row->finished;
     c->is_self = row->pid == getpid();
+    if (!row->finished)
+        c->window = window_of(row->pid);
     for (size_t i = 0; i < m->row_count; i++)
         if (m->rows[i].parent_pid == row->pid && !m->rows[i].finished)
             c->running_children++;
@@ -326,6 +359,21 @@ void app_do_action(enum proc_action action)
         return;
     char text[PROCESS_DETAIL_TEXT_MAX];
     switch (action) {
+    case ACT_SWITCH_TO:
+    case ACT_CLOSE_WINDOW: {
+        bool close = action == ACT_CLOSE_WINDOW;
+        int err = wm_window_control(c.window, close ? WM_ACTION_CLOSE : WM_ACTION_ACTIVATE);
+        windows_forget();
+        if (err < 0)
+            app_message(true, "%s (PID %ld): %s failed: %s.", row->name, (long)row->pid,
+                        close ? "closing its window" : "switching to it", error_name(-err));
+        else if (close)
+            app_message(false, "Asked %s (PID %ld) to close its window. It may ask to save "
+                               "first; if it doesn't respond, use End process.",
+                        row->name, (long)row->pid);
+        resample_soon = true;
+        break;
+    }
     case ACT_END_TASK:      dialog_confirm_end(row->pid, false); break;
     case ACT_END_TREE:      dialog_confirm_end(row->pid, true); break;
     case ACT_OPEN_LOCATION: open_location(row); break;
@@ -489,8 +537,11 @@ void open_process_menu(int32_t x, int32_t y)
                                     priority_labels[p], NULL, &c);
         priorities[p].checked = !c.finished && c.priority == p;
     }
-    struct menu_item items[12];
+    struct menu_item items[15];
     int n = 0;
+    items[n++] = action_item(ACT_SWITCH_TO, "Switch to", NULL, &c);
+    items[n++] = action_item(ACT_CLOSE_WINDOW, "Close window", NULL, &c);
+    items[n++] = (struct menu_item){ .label = NULL };
     items[n] = action_item(ACT_END_TASK, c.is_self ? "Close Task Manager" : "End process",
                            "Del", &c);
     items[n++].danger = !c.is_self;

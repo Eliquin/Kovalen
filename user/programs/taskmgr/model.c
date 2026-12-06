@@ -546,6 +546,15 @@ bool action_allowed(enum proc_action action, const struct action_context *c, cha
             c->priority != PRIORITY_HIGH)
             return refuse(why, size, "Only root may raise a program above normal");
         return true;
+    case ACT_SWITCH_TO:
+    case ACT_CLOSE_WINDOW:
+        if (c->finished)
+            return refuse(why, size, "It has already ended");
+        if (c->window == 0)
+            return refuse(why, size, "It has no window");
+        if (action == ACT_CLOSE_WINDOW && c->is_self)
+            return refuse(why, size, "Use End process to close Task Manager");
+        return true;
     case ACT_COUNT:
         break;
     }

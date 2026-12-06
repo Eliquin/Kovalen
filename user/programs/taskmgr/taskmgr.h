@@ -266,6 +266,10 @@ enum proc_action {
      * (ACT_PRIORITY_IDLE + PRIORITY_*). */
     ACT_SUSPEND, ACT_RESUME,
     ACT_PRIORITY_IDLE, ACT_PRIORITY_LOW, ACT_PRIORITY_NORMAL, ACT_PRIORITY_HIGH,
+    /* Through the desktop's window list (wm.h, K121): bring the program's
+     * window to the front, or ask it to close (as its X: it may ask to
+     * save, or say no) - the polite way, before ending it by force. */
+    ACT_SWITCH_TO, ACT_CLOSE_WINDOW,
     ACT_COUNT
 };
 struct action_context {
@@ -283,6 +287,8 @@ struct action_context {
     bool is_ancestor;               /* it started the Task Manager (or an
                                        ancestor did): suspending it would
                                        freeze us too                       */
+    uint32_t window;                /* its window in the desktop's list, 0:
+                                       none we may see (or no desktop)     */
 };
 bool action_allowed(enum proc_action action, const struct action_context *c, char *why,
                     size_t size);

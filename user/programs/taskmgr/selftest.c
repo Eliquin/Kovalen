@@ -584,6 +584,23 @@ static void test_actions(void)
     CHECK_EQ(strlen(tiny), 3);
     CHECK(!action_allowed(ACT_COUNT, &c, why, sizeof why));
 
+    /* Switch to / Close window (K121): only with a window in the list. */
+    memset(&c, 0, sizeof c);
+    c.has_row = true;
+    CHECK(!action_allowed(ACT_SWITCH_TO, &c, why, sizeof why));
+    CHECK_STR(why, "It has no window");
+    CHECK(!action_allowed(ACT_CLOSE_WINDOW, &c, why, sizeof why));
+    c.window = 7;
+    CHECK(action_allowed(ACT_SWITCH_TO, &c, why, sizeof why));
+    CHECK(action_allowed(ACT_CLOSE_WINDOW, &c, why, sizeof why));
+    c.is_self = true;                   /* our own: switch yes, close via End */
+    CHECK(action_allowed(ACT_SWITCH_TO, &c, why, sizeof why));
+    CHECK(!action_allowed(ACT_CLOSE_WINDOW, &c, why, sizeof why));
+    c.is_self = false;
+    c.finished = true;
+    CHECK(!action_allowed(ACT_SWITCH_TO, &c, why, sizeof why));
+    CHECK_STR(why, "It has already ended");
+
     /* Suspend, resume, priorities: the kernel's rules (sys_sched). */
     memset(&c, 0, sizeof c);
     c.has_row = true;
