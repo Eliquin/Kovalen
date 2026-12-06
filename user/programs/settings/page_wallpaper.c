@@ -110,7 +110,8 @@ static int current_fit(void)
     return 0;
 }
 
-/* "dusk.png" -> "Dusk"; Kovalen's own wallpaper gets its name. */
+/* "/res/dusk.png" -> "Dusk"; Kovalen's own wallpaper (Glass Waves, the
+ * default) is called "Kovalen". */
 static void label_of(const char *path, char *out, size_t size)
 {
     if (strcmp(path, "/res/wallpaper.png") == 0) {
@@ -128,6 +129,21 @@ static void label_of(const char *path, char *out, size_t size)
                 out[k - 1] = '\0';
                 break;
             }
+    /* Kovalen's own pictures have plain names: "northern-lights" reads as
+     * "Northern Lights". A picture of the user's keeps its name as it is. */
+    if (strncmp(path, "/res/", 5) == 0) {
+        bool start = true;
+        for (char *c = out; *c != '\0'; c++) {
+            if (*c == '-' || *c == '_') {
+                *c = ' ';
+                start = true;
+            } else {
+                if (start && *c >= 'a' && *c <= 'z')
+                    *c = (char)(*c - 'a' + 'A');
+                start = false;
+            }
+        }
+    }
     if (strncmp(path, "/res/", 5) == 0 && out[0] >= 'a' && out[0] <= 'z')
         out[0] = (char)(out[0] - 'a' + 'A');
 }

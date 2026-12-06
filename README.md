@@ -146,7 +146,7 @@ understand all of it.
   right-click menu and a Preferences dialog; Tab completion and Ctrl+R
   history search in the shell), **Settings** (macOS
   System Preferences style: a sidebar whose search finds single settings
-  and jumps to them; the desktop's layout and wallpaper - three pictures
+  and jumps to them; the desktop's layout and wallpaper - nine pictures
   come with Kovalen - with live previews; notifications and Do Not
   Disturb; the network with a connection test; sound with the volume,
   mute and a test chime; the keyboard layout; the mouse's speed,
@@ -470,7 +470,7 @@ user/
   programs/           the programs (one .c file each)
   programs/desktop/   the desktop: window manager, panel and launcher, taskbar, Start menu
   user.ld             the memory layout of a program
-res/                  icons and wallpaper (BMP), shown as /res
+res/                  icons and wallpapers (PNG), shown as /res
 res/defaults/         every program's default settings, shown as /res/defaults
 fonts/                the fonts' licenses
 tools/                scripts that made the fonts and the pictures
