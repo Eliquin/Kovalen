@@ -988,7 +988,10 @@ static void on_pointer(const struct input_event *e)
     enum hot hot = chrome_hit(x, y, &index);
     if (app.pressed == HOT_NONE || down)
         set_hot(hot, index);
-    if (app.hot == HOT_SCROLLBAR) {
+    /* The part under the pointer - but not while the thumb is held: the
+     * drag below needs to know it is the thumb that is being moved, even
+     * once the pointer has left it. */
+    if (app.hot == HOT_SCROLLBAR && app.pressed != HOT_SCROLLBAR) {
         enum look_scroll_part part = look_scrollbar_hit(&app.scrollbar, x, y);
         if (part != app.scrollbar.hot) {
             app.scrollbar.hot = part;
