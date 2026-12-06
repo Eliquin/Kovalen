@@ -221,7 +221,8 @@ KTEST(memory_stats_parts_fit_inside_the_ram_in_use)
     /* The parts are separate pages: together no more than what is in
      * use (a few MiB of slack: the numbers are read one after another
      * while the machine runs). */
-    uint64_t parts = m.programs + m.shared + m.file_cache + m.kernel_heap + m.page_tables;
+    uint64_t parts = m.programs + m.shared + m.file_cache + m.page_cache + m.kernel_heap +
+                     m.page_tables;
     KCHECK(parts <= m.managed - m.available + (4u << 20));
     KCHECK(spin_memory >= PAGE_SIZE);
     KCHECK(m.programs >= spin_memory);
@@ -230,6 +231,10 @@ KTEST(memory_stats_parts_fit_inside_the_ram_in_use)
     KCHECK(m.kernel_heap > 0);
     KCHECK(m.kernel_heap_used <= m.kernel_heap);
     KCHECK(m.file_cache_dirty <= m.file_cache);
+    /* K94: promised memory has no RAM behind it (it is not "in use"), and
+     * both new numbers count whole pages. */
+    KCHECK(m.promised % PAGE_SIZE == 0);
+    KCHECK(m.page_cache % PAGE_SIZE == 0);
     for (size_t i = 0; i < sizeof m.reserved / sizeof m.reserved[0]; i++)
         KCHECK_EQ(m.reserved[i], 0);
 }

@@ -67,8 +67,7 @@ struct memory_stats {
                                  * block that could be given out in one piece
                                  * (small next to `available` = fragmented)  */
     uint64_t programs;          /* private memory of every program (code,
-                                 * stack, heap) - Kovalen gives memory at
-                                 * once, never "later", so this is all used  */
+                                 * stack, heap) that has RAM behind it       */
     uint64_t shared;            /* shared memory objects (window pictures...) */
     uint64_t file_cache;        /* the block cache: recently used disk data  */
     uint64_t file_cache_dirty;  /* ...of which changed, not yet on the disk  */
@@ -76,7 +75,13 @@ struct memory_stats {
     uint64_t kernel_heap_used;  /* ...of which in objects right now          */
     uint64_t page_tables;       /* the page tables of every address space    */
     uint64_t failed_allocations;/* page and heap requests refused since boot */
-    uint64_t reserved[6];       /* 0                                         */
+    /* Since K94 (0 from an older kernel): */
+    uint64_t promised;          /* memory programs have asked for but not
+                                 * touched yet: no RAM behind it, but kept
+                                 * free for them (mm/user_memory.h)          */
+    uint64_t page_cache;        /* pages of files kept in RAM for mapping and
+                                 * futexes (mm/page_cache.h); part of "used" */
+    uint64_t reserved[4];       /* 0                                         */
 };
 _Static_assert(sizeof(struct memory_stats) == 160, "struct memory_stats is ABI");
 

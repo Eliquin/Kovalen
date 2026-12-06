@@ -60,6 +60,9 @@ bool user_memory_can_take(size_t pages);
  */
 phys_addr_t user_page_alloc(void);
 
+/* Pages promised to programs but not yet given RAM (SYS_STATS). */
+uint64_t user_memory_promised_pages(void);
+
 /* What happened, for tests and statistics. */
 struct user_memory_stats {
     uint64_t committed;             /* pages promised to programs          */

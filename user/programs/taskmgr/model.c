@@ -575,7 +575,7 @@ void memory_composition(const struct memory_stats *m, uint64_t parts[MEM_PART_CO
     const struct { enum mem_part part; uint64_t bytes; } counted[] = {
         { MEM_PROGRAMS, m->programs },
         { MEM_SHARED, m->shared },
-        { MEM_FILE_CACHE, m->file_cache },
+        { MEM_FILE_CACHE, m->file_cache + m->page_cache },
         { MEM_KERNEL_HEAP, m->kernel_heap },
         { MEM_PAGE_TABLES, m->page_tables },
     };

@@ -666,6 +666,16 @@ static void test_memory_composition(void)
     CHECK(parts[MEM_FREE] == 300 * mb);
     CHECK(parts[MEM_RESERVED] == 12 * mb);
     CHECK(parts_sum(parts) == m.reported);          /* the bar is exactly full */
+    /* K94: mapped file pages join the file cache; promised memory (no
+     * RAM behind it) is in no part. */
+    m.page_cache = 6 * mb;
+    m.promised = 90 * mb;
+    memory_composition(&m, parts);
+    CHECK(parts[MEM_FILE_CACHE] == 36 * mb);
+    CHECK(parts[MEM_KERNEL_OTHER] == 50 * mb);
+    CHECK(parts_sum(parts) == m.reported);
+    m.page_cache = 0;
+    m.promised = 0;
 
     /* Parts read a moment apart can claim more than is in use: they are
      * cut, in order, and the bar still adds up. */

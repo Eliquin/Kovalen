@@ -487,7 +487,7 @@ static const char *part_explanation(enum mem_part p)
     case MEM_KERNEL_HEAP:  return "The kernel's own data (kmalloc)";
     case MEM_PAGE_TABLES:  return "Maps from program addresses to RAM";
     case MEM_KERNEL_OTHER: return "Kernel stacks, drivers' buffers, bitmaps";
-    case MEM_FILE_CACHE:   return "Disk blocks kept in RAM to be fast";
+    case MEM_FILE_CACHE:   return "Disk blocks and file pages kept in RAM to be fast";
     case MEM_FREE:         return "Not used: ready for anything";
     case MEM_RESERVED:     return "Firmware and devices: never handed out";
     case MEM_PART_COUNT:   break;
@@ -593,13 +593,13 @@ static void build_memory(void)
     STAT("In use", "%s (%u%%)", a, (m->memory_permille + 5) / 10);
     format_bytes(info->ram_available, a, sizeof a);
     STAT("Available", "%s", a);
-    /* Kovalen gives memory to a program when it asks (no "promise now,
-     * RAM later"), so what is committed is exactly what is in use. */
-    format_bytes(m->memory_used, a, sizeof a);
+    /* Committed: what is in use, plus what programs were promised but
+     * have not touched yet (RAM is given at the first touch, K94). */
+    format_bytes(m->memory_used + (m->have_memory_stats ? ms->promised : 0), a, sizeof a);
     format_bytes(info->ram_managed, b, sizeof b);
     STAT("Committed", "%s/%s", a, b);
     if (m->have_memory_stats) {
-        format_bytes(ms->file_cache, a, sizeof a);
+        format_bytes(ms->file_cache + ms->page_cache, a, sizeof a);
         STAT("Cached", "%s", a);
         format_bytes(ms->largest_free, a, sizeof a);
         STAT("Largest free block", "%s", a);
@@ -627,6 +627,10 @@ static void build_memory(void)
         format_bytes(ms->file_cache_dirty, b, sizeof b);
         FACT("File cache:", "%s", a);
         FACT("Not yet written:", "%s", b);
+        format_bytes(ms->page_cache, a, sizeof a);
+        FACT("Mapped files:", "%s", a);
+        format_bytes(ms->promised, a, sizeof a);
+        FACT("Promised, not touched:", "%s", a);
         format_count(ms->failed_allocations, a, sizeof a);
         FACT("Failed allocations:", "%s", a);
     }

@@ -42,6 +42,11 @@ static int64_t unbacked_pages(void)
     return committed > backed ? committed - backed : 0;
 }
 
+uint64_t user_memory_promised_pages(void)
+{
+    return (uint64_t)unbacked_pages();
+}
+
 int user_memory_commit(size_t *committed, size_t limit, size_t pages)
 {
     if (pages == 0)

@@ -29,6 +29,8 @@
 #include "mm/kheap.h"
 #include "mm/vmm.h"
 #include "mm/memory.h"
+#include "mm/user_memory.h"
+#include "mm/page_cache.h"
 #include "sched/thread.h"
 #include "arch/x86_64/percpu.h"   /* MAX_CPUS */
 #include "drivers/timer.h"
@@ -64,6 +66,8 @@ void stats_memory(struct memory_stats *out)
     out->kernel_heap_used = heap.live_bytes;
     out->page_tables = vmm.table_pages * PAGE_SIZE;
     out->failed_allocations = summary.failed_allocations;
+    out->promised = user_memory_promised_pages() * PAGE_SIZE;
+    out->page_cache = (uint64_t)page_cache_pages() * PAGE_SIZE;
 }
 
 static int64_t stats_sched(uint64_t a)
