@@ -210,9 +210,19 @@ requests 1-14 and events 101-116 - v0.3 Foundation's frame pacing and
 window list took requests 10-14 and events 111-116), clipboard formats
 (`src/abi/clipboard.h`), settings domains and file names in `/config`,
 panel parts and popup kinds in the desktop, tray ids (each program's own,
-0 to `WM_TRAY_PER_PROGRAM` - 1). Before adding one, look in
+0 to `WM_TRAY_PER_PROGRAM` - 1), and **service names**. Before adding one, look in
 the file that defines them; when several agents work at once, the brief
 for each says which numbers it may take.
+
+**Service names end in `k`** (owner's decision, December 2026: *k for
+kernel - everyone else ends theirs in d, for daemon*). A program that
+runs as a system service, started and watched by init, is named
+`<what>k`: `initk` (init and the service manager), `securityk` (today's
+`securityd`), `sessionk` (login loop and user sessions), `accountk`,
+`netk`, `diskk`. Apps and tools keep plain names. The rename of
+`securityd` (program, process name, the `securityd=off` boot option and
+the docs) is item 1 of Boot gardening, below; the old option is still
+accepted, with a log line, for one version.
 
 ---
 
@@ -326,16 +336,92 @@ data through a pipe, plays two sounds at once and draws at the screen's
 rate, with no memory lost; it passes in QEMU and on the Legion. Then
 Foundation 2 (below), and only then the musl layer and the platform.
 
+**v0.3 Boot gardening - a boot that can be trusted, measured and
+recovered** (track K and S; owner's decision, December 2026, after a
+third-party review of the boot path at ec76007 - taken as advice, not as
+a script). Firmware to desktop, one small item at a time, each with
+tests; most of it prepares Foundation 2's init (below):
+1. **Names**: `securityd` becomes `securityk` (service names, section 2).
+2. **Secure Boot reported exactly**: today an unreadable `MokSBStateRT`
+   (the firmware faulted) is counted like an absent one, i.e. shim's
+   checks on. States become on / off / not applicable / unknown / error,
+   and unknown or error never count as "checked". The log says four
+   things apart: the firmware's Secure Boot, shim's signature checks, the
+   kernel's file hashes, and whether this boot met the boot policy.
+3. **A boot policy, development or release**: a release build refuses to
+   start normally without the list of hashes; the critical files (the
+   kernel, `initk` once it exists, login, `securityk`, the desktop) fail
+   CLOSED - to the rescue console, not to a normal boot - while optional
+   ones (a game, a driver for absent hardware) are left out with a
+   warning, as today. Development builds keep today's behaviour with an
+   unmistakable warning. KTESTs for: no list, empty list, malformed list,
+   a critical file changed, an optional file changed, a critical file
+   missing, Secure Boot unknown, a firmware read that faults.
+4. **Boot stages**: named stages (early kernel, memory, CPUs, scheduler,
+   core drivers, storage, file systems, security, login shown, desktop
+   ready), each with its start and end time in the log, a deadline for
+   the critical ones and a class for its failure - fatal (stop with a
+   report), recoverable (rescue console), optional (log and go on: no
+   display -> text login, no sound, no network, a USB controller that
+   times out). The watchdog starts as soon as the scheduler and the
+   clock can carry it, not at the end, so a lockup during driver start
+   is reported too.
+5. **Boot time to the desktop, measured**: "Boot complete in N ms" is
+   logged before the session starts today. Add login shown, password
+   accepted, desktop started, its first frame, and desktop ready; the
+   System Monitor shows them, and cold and warm boots are compared. Then
+   optimise against those numbers only (Foundation 2 item 5's rule).
+6. **Pauses only when they help**: the 1.5 s "all well" pause and the
+   15 s problem pause become a setting (boot option and Settings); a
+   release build pauses only for failures, not for warnings.
+7. **Readiness, not existence**: the desktop tells the session manager
+   "ready" (its first frame is on the screen and input works) instead of
+   the session watching only for the process to exit. "Started",
+   "ready", "failed while starting" and "crashed after ready" are
+   different events with different answers (retry, text login, restart).
+8. **Recovery that needs no desktop**: fixed boot menu entries for the
+   recovery options (K132: Limine's editor can't open our entries), and
+   a rescue console reachable on the screen too, not only on the serial
+   line (the K12 decision): logs, `fsck`, the hash check of the boot
+   files, switching a service or driver off, resetting an account.
+9. **A trusted lock and login surface** (security track): today the lock
+   screen is drawn by the desktop, an ordinary process another program
+   could imitate. Plan a secure-attention key (Ctrl+Alt+Del, seen only
+   by the kernel) that always brings up the system's own login surface,
+   and password entry only there.
+10. **Fault-injection runs**: for each failure in items 3, 4 and 7 a test
+   that causes it (QEMU options or boot options) and checks the result
+   matches the policy - continue, continue degraded, text login, rescue
+   console or a clean stop - and that the log says so.
+Not taken from the review: its finding that the interrupt frame's
+saved RSP and SS are missing for kernel-to-kernel interrupts. That holds
+for 32-bit x86, but in 64-bit mode the processor always pushes SS:RSP
+(Intel SDM vol. 3, 6.14.2), so `struct interrupt_frame` is right for
+every entry; the same-privilege and IST paths are already tested
+(early-fault test, NMI return of K127). Measured boot with the TPM stays
+with disk encryption (K133, S8).
+**Exit check:** each item's tests; a release-policy ISO refuses a
+changed kernel and boots a changed optional file without it; the boot
+timeline shows on the Legion; `make test` twice.
+
 **v0.3 Foundation 2 - services out of the kernel, and kernel gardening**
 (track K; owner's decision, December 2026: *the meat and potatoes first,
 done right from the start; the video player and other big apps wait
 until the kernel is hardened and fast*). After the Foundation:
-1. **Init and a service manager**: one program started by the kernel
-   starts every service from a description file (what, in which order,
-   as which user), watches them, restarts one that crashes with a limit
+1. **Init and a service manager** (`initk`, process 1): one program
+   started by the kernel starts every service from a description file
+   (what, in which order, as which user, critical or optional, a start
+   deadline), watches them, restarts one that crashes with a limit
    (the layer 2 rule, which the session manager carries today), keeps
-   each service's output in the log, and stops them in order at shutdown.
-   The kernel then starts exactly one program.
+   each service's output in the log, and stops them in order at shutdown
+   (taking over K140's sequence). Each service has a state - stopped,
+   starting, ready, failed, stopping - and says "ready" itself (Boot
+   gardening item 7). The kernel then starts exactly one program. Done
+   in steps: first the contract for process 1 (what it may do, what
+   happens if it dies), then initk calling today's start-up code, then
+   ordering and restarts, then the session manager (`sessionk`) out of
+   `src/session/session.c` - the old path stays until the new one has
+   the same tests.
 2. **A network service**: DHCP and the Wi-Fi WPA handshake (EAPOL) move
    to a user-space service. The kernel keeps the drivers, interfaces,
    sockets, the firewall, a channel for handshake frames and installing
