@@ -49,6 +49,13 @@ struct wm_window {
     uint32_t           id;              /* the desktop's id (0 standalone)  */
     struct gfx_surface surface;         /* what the program draws into      */
     void              *buffer;          /* the shared memory mapping        */
+    /* On the desktop the program draws into a private copy (`surface`)
+     * and a present copies the changed parts into the shared buffer
+     * (`shared`), which the desktop reads whenever it composes: so it
+     * never shows a half-drawn frame (that flickered). Without memory
+     * for the copy, `surface` is the shared buffer itself, as before. */
+    struct gfx_surface shared;
+    bool               private_copy;
     uint32_t           serial;          /* of the buffer drawn in           */
     struct gfx_damage  pending;         /* changed, not yet sent            */
     bool               in_flight;       /* a present awaits confirmation    */
@@ -199,6 +206,33 @@ static void *map_buffer(int handle, int32_t width, int32_t height, uint32_t stri
         return NULL;
     }
     return address;
+}
+
+/* Give window w the private surface for its new shared buffer (see
+ * struct wm_window); the old private one, if any, is freed. */
+static void use_buffer(struct wm_window *w, const struct gfx_surface *shared)
+{
+    if (w->private_copy)
+        gfx_surface_free(&w->surface);
+    w->shared = *shared;
+    w->private_copy = gfx_surface_alloc(&w->surface, shared->width, shared->height) == 0;
+    if (w->private_copy)
+        gfx_blit(&w->surface, 0, 0, shared, gfx_surface_rect(shared));
+    else
+        w->surface = *shared;
+}
+
+/* Copy the parts about to be presented into the shared buffer. */
+static void publish(struct wm_window *w)
+{
+    if (!w->private_copy)
+        return;
+    struct gfx_rect all = gfx_surface_rect(&w->surface);
+    for (uint32_t i = 0; i < w->pending.count; i++) {
+        struct gfx_rect r = gfx_rect_intersect(w->pending.rects[i], all);
+        if (!gfx_rect_empty(r))
+            gfx_blit(&w->shared, r.x, r.y, &w->surface, r);
+    }
 }
 
 /* --------------------------------------------------------- standalone -- */
@@ -355,6 +389,7 @@ static int flush(struct wm_window *w)
     if (w->in_flight && uptime_ms() - w->sent_at < PRESENT_TIMEOUT_MS)
         return 0;                       /* wait for WM_EV_PRESENTED */
 
+    publish(w);
     struct wm_present p;
     memset(&p, 0, sizeof p);
     p.header.type = WM_PRESENT;
@@ -403,7 +438,7 @@ static void handle_resize(const struct wm_ev_resize *m, int handle)
         return;                 /* keep drawing in the old one; the desktop shows it */
     memory_unmap(w->buffer);
     w->buffer = buffer;
-    w->surface = surface;
+    use_buffer(w, &surface);
     w->serial = m->serial;
     w->in_flight = false;       /* presents of the old buffer don't matter now */
     gfx_damage_init(&w->pending, gfx_surface_rect(&w->surface));
@@ -652,7 +687,12 @@ static int create_on_desktop(struct wm_window *w, const char *title, int32_t wid
         if (ours && h->type == WM_EV_CREATED && info.size >= sizeof(struct wm_ev_created) &&
             ((const struct wm_ev_created *)data)->request == c.request) {
             const struct wm_ev_created *m = (const struct wm_ev_created *)data;
-            w->buffer = map_buffer(info.handle, m->width, m->height, m->stride, &w->surface);
+            struct gfx_surface shared;
+            w->buffer = map_buffer(info.handle, m->width, m->height, m->stride, &shared);
+            if (w->buffer != NULL) {
+                w->private_copy = false;
+                use_buffer(w, &shared);
+            }
             if (w->buffer == NULL) {
                 /* The desktop has the window; tell it we can't use it. */
                 struct wm_header d = { WM_DESTROY, m->header.window };
@@ -754,6 +794,9 @@ void wm_window_close(struct wm_window *w)
     } else {
         struct wm_header d = { WM_DESTROY, w->id };
         port_send(wm.server, &d, sizeof d, NO_HANDLE, 0);
+        if (w->private_copy)
+            gfx_surface_free(&w->surface);
+        w->private_copy = false;
         memory_unmap(w->buffer);
     }
     /* Forget its queued events: their window pointer would dangle. */
