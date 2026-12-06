@@ -97,6 +97,16 @@ static uint8_t cmos_read(uint8_t reg)
     return value;
 }
 
+static void cmos_write(uint8_t reg, uint8_t value)
+{
+    uint64_t flags = spin_lock_irqsave(&cmos_lock);
+    outb(CMOS_INDEX, reg & 0x7F);
+    outb(CMOS_DATA, value);
+    spin_unlock_irqrestore(&cmos_lock, flags);
+}
+
+#define STATUS_B_SET 0x80               /* stop updates while we write */
+
 struct raw_clock {
     uint8_t second, minute, hour, day, month, year, century;
 };
@@ -332,6 +342,55 @@ void rtc_align_start(void)
         return;
     }
     thread_detach(t);
+}
+
+static uint8_t binary_to_bcd(uint8_t value)
+{
+    return (uint8_t)(((value / 10) << 4) | (value % 10));
+}
+
+int rtc_set(int64_t unix_seconds)
+{
+    struct date_time dt;
+    time_from_unix(unix_seconds, &dt);
+    if (dt.year < 2000 || dt.year > 2099)
+        return -EINVAL;
+    /* No resync may read the chip half-written. */
+    spin_lock(&resync_lock);
+    uint8_t status_b = cmos_read(REG_STATUS_B);
+    bool bcd = !(status_b & STATUS_B_BINARY), h24 = (status_b & STATUS_B_24_HOUR) != 0;
+    uint8_t hour = dt.hour, pm = 0;
+    if (!h24) {
+        pm = hour >= 12 ? HOUR_PM : 0;
+        hour = hour % 12;
+        if (hour == 0)
+            hour = 12;
+    }
+    uint8_t year = (uint8_t)(dt.year % 100);
+    cmos_write(REG_STATUS_B, status_b | STATUS_B_SET);
+    cmos_write(REG_SECONDS, bcd ? binary_to_bcd(dt.second) : dt.second);
+    cmos_write(REG_MINUTES, bcd ? binary_to_bcd(dt.minute) : dt.minute);
+    cmos_write(REG_HOURS, (uint8_t)((bcd ? binary_to_bcd(hour) : hour) | pm));
+    cmos_write(REG_DAY, bcd ? binary_to_bcd(dt.day) : dt.day);
+    cmos_write(REG_MONTH, bcd ? binary_to_bcd(dt.month) : dt.month);
+    cmos_write(REG_YEAR, bcd ? binary_to_bcd(year) : year);
+    cmos_write(REG_STATUS_B, status_b & (uint8_t)~STATUS_B_SET);
+    uint64_t ticks = timer_ticks();
+    uint64_t flags = spin_lock_irqsave(&clock_lock);
+    clock_unix_at_read = unix_seconds;
+    clock_ticks_at_read = ticks;
+    clock_last_returned = unix_seconds;     /* an explicit set may go back */
+    /* clock_aligned stays: the chip starts its new second when SET is
+     * cleared, which is the moment anchored here. */
+    spin_unlock_irqrestore(&clock_lock, flags);
+    __atomic_store_n(&clock_known, true, __ATOMIC_RELEASE);
+    spin_unlock(&resync_lock);
+    /* Read back: a chip that ignored us must not go unnoticed. */
+    struct date_time back;
+    if (rtc_read(&back) != 0)
+        return -EIO;
+    int64_t diff = time_to_unix(&back) - unix_seconds;
+    return diff >= -2 && diff <= 2 ? 0 : -EIO;
 }
 
 bool rtc_aligned(void)

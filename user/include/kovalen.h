@@ -102,6 +102,14 @@ static inline int clock_sleep_ns(uint32_t clock, uint32_t flags, uint64_t ns, ui
 /* The monotonic clock in ns (0 cannot happen after boot). */
 static inline uint64_t uptime_ns(void)
 { uint64_t now = 0; clock_get_ns(CLOCK_ID_MONOTONIC, &now); return now; }
+/* Root: set the wall clock and the clock chip (Unix seconds, local time). */
+static inline int clock_set_seconds(int64_t seconds)
+{ return (int)syscall3(SYS_CLOCK, CLOCK_OP_SET, CLOCK_ID_REALTIME, (uint64_t)seconds); }
+static inline int clock_zone(struct clock_zone *out)
+{ return (int)syscall2(SYS_CLOCK, CLOCK_OP_ZONE, out); }
+/* Root: choose the time zone (the clock moves by the difference). */
+static inline int clock_set_zone(const struct clock_zone *zone)
+{ return (int)syscall2(SYS_CLOCK, CLOCK_OP_SET_ZONE, zone); }
 static inline uint64_t uptime_ms(void)
 { return (uint64_t)syscall0(SYS_UPTIME); }
 static inline int unix_time(int64_t *seconds)

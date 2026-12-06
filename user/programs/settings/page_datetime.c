@@ -1,12 +1,21 @@
 /*
  * page_datetime.c - Date & Time: the clock, a calendar, the uptime.
  *
- * Kovalen reads the date once, from the computer's real-time clock chip
- * (src/drivers/rtc.c), when it starts, and counts on from there with its
- * timer; SYS_TIME gives that as Unix time. There are no time zones: the
- * time is whatever the clock chip says (in VMware, your computer's local
- * time). And there is no way to SET the clock - no driver writes the
- * chip - so this page shows the time, live, and says where to change it.
+ * Kovalen reads the date from the computer's real-time clock chip
+ * (src/drivers/rtc.c) when it starts, and counts on from there with its
+ * timer; SYS_TIME gives that as Unix time. The chip keeps LOCAL time (as
+ * Windows does on a computer that also starts Windows).
+ *
+ * CHANGING IT (root; abi/clock.h)
+ *   "Set Date & Time..."  a sheet with the date (YYYY-MM-DD) and the time
+ *                         (HH:MM or HH:MM:SS): CLOCK_OP_SET writes the
+ *                         clock and the chip.
+ *   "Change..." (zone)    a sheet that steps through the zones below:
+ *                         CLOCK_OP_SET_ZONE moves the clock by the
+ *                         difference and the kernel keeps the choice in
+ *                         root's clock.conf. Fixed offsets: summer time is
+ *                         not followed by itself.
+ * Anyone else sees both buttons greyed out (the kernel says -EPERM too).
  *
  * The calendar starts its weeks on Monday (ISO 8601, as in most of the
  * world); model.c works out where the 1st falls. The arrows page through
@@ -14,7 +23,43 @@
  */
 #include "settingsapp.h"
 
-enum { ID_MONTH = 1, ID_TODAY };
+enum { ID_MONTH = 1, ID_TODAY, ID_SET_TIME, ID_SET_ZONE, ID_DATE_FIELD, ID_TIME_FIELD,
+       ID_ZONE_STEP, ID_OK, ID_CANCEL };
+
+/* The zones offered: fixed offsets, with places that use them. */
+static const struct { int16_t minutes; const char *places; } zones[] = {
+    { -720, "Baker Island" },          { -660, "Pago Pago, Niue" },
+    { -600, "Honolulu, Tahiti" },      { -540, "Anchorage" },
+    { -480, "Los Angeles, Vancouver" }, { -420, "Denver, Phoenix" },
+    { -360, "Chicago, Mexico City" },  { -300, "New York, Toronto, Bogota" },
+    { -240, "Halifax, Santiago" },     { -210, "St. John's" },
+    { -180, "Sao Paulo, Buenos Aires" }, { -120, "South Georgia" },
+    { -60,  "Azores, Cape Verde" },    { 0,    "London, Lisbon, Reykjavik" },
+    { 60,   "Berlin, Paris, Rome, Lagos" }, { 120, "Athens, Kyiv, Cairo" },
+    { 180,  "Moscow, Istanbul, Nairobi" }, { 210, "Tehran" },
+    { 240,  "Dubai, Baku" },           { 270,  "Kabul" },
+    { 300,  "Karachi, Tashkent" },     { 330,  "Delhi, Mumbai, Colombo" },
+    { 345,  "Kathmandu" },             { 360,  "Dhaka, Almaty" },
+    { 390,  "Yangon" },                { 420,  "Bangkok, Jakarta, Hanoi" },
+    { 480,  "Beijing, Singapore, Perth" }, { 540, "Tokyo, Seoul" },
+    { 570,  "Adelaide, Darwin" },      { 600,  "Sydney, Brisbane" },
+    { 660,  "Noumea, Solomon Islands" }, { 720, "Auckland, Fiji" },
+    { 780,  "Tonga, Samoa" },          { 840,  "Kiritimati" },
+};
+#define ZONE_COUNT ((int)(sizeof zones / sizeof zones[0]))
+
+static struct clock_zone zone;          /* the kernel's (flags: chosen, aligned) */
+static bool root;
+static enum { SHEET_NONE, SHEET_TIME, SHEET_ZONE } sheet;
+static struct text_field date_field, time_field;
+static int zone_pick;                   /* index into zones[] in the sheet */
+static char sheet_error[120];
+
+static void format_offset(int minutes, char *out, size_t size)
+{
+    int a = minutes < 0 ? -minutes : minutes;
+    snprintf(out, size, "UTC%c%02d:%02d", minutes < 0 ? '-' : '+', a / 60, a % 60);
+}
 
 static const char *const month_names[] = {
     "January", "February", "March", "April", "May", "June", "July", "August", "September",
@@ -31,6 +76,9 @@ static int shown_month;
 
 static void read_clock(void)
 {
+    if (clock_zone(&zone) < 0)
+        memset(&zone, 0, sizeof zone);
+    zone.name[sizeof zone.name - 1] = '\0';
     int64_t seconds;
     have_time = unix_time(&seconds) == 0 && seconds > 0;
     if (have_time)
@@ -39,6 +87,8 @@ static void read_clock(void)
 
 static void enter(void)
 {
+    struct account_entry me;
+    root = identity(&me) == 0 && me.uid == 0;
     read_clock();
     if (have_time) {
         shown_year = now.year;
@@ -184,27 +234,270 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     } else {
         strlcpy(started, "unknown", sizeof started);
     }
-    const char *labels[] = { "Kovalen has been running for", "Started", "Time zone" };
-    const char *values[] = { up, started, "None: the clock's own time" };
+    char zone_text[96], offset[16];
+    format_offset(zone.offset_minutes, offset, sizeof offset);
+    if (zone.flags & CLOCK_ZONE_CHOSEN)
+        snprintf(zone_text, sizeof zone_text, "%s (%s)", offset, zone.name);
+    else
+        strlcpy(zone_text, "Not chosen: the clock chip's own time", sizeof zone_text);
+    const char *labels[] = { "Kovalen has been running for", "Started", "Lined up with the chip" };
+    const char *values[] = { up, started,
+                             (zone.flags & CLOCK_ZONE_ALIGNED)
+                                 ? "Yes: seconds tick with the clock chip"
+                                 : "Not yet (it looks for the chip's next second)" };
     int rows = 3;
-    card = gfx_rect_make(x, y, w, rows * ROW_H);
+    card = gfx_rect_make(x, y, w, (rows + 2) * ROW_H);
     draw_card(s, card);
     for (int i = 0; i < rows; i++) {
         if (i > 0)
             draw_separator(s, x + 14, y + i * ROW_H, w - 28);
         draw_row(s, gfx_rect_make(x, y + i * ROW_H, w, ROW_H), labels[i], NULL, values[i]);
     }
+    /* The two that can change: the time zone, and the date and time. */
+    int32_t ry = y + rows * ROW_H;
+    int32_t bw = button_width("Set Date & Time...") + 8;
+    draw_separator(s, x + 14, ry, w - 28);
+    draw_row(s, gfx_rect_make(x, ry, w - bw - 24, ROW_H), "Time zone", zone_text, NULL);
+    anchor_add("Time zone", gfx_rect_make(x, ry, w, ROW_H));
+    ui_button(s, gfx_rect_make(x + w - CARD_PAD - bw, ry + (ROW_H - LOOK_BUTTON_H) / 2, bw,
+                               LOOK_BUTTON_H), ID_SET_ZONE, 0, "Change...", BUTTON_NORMAL,
+              root && have_time);
+    ry += ROW_H;
+    draw_separator(s, x + 14, ry, w - 28);
+    draw_row(s, gfx_rect_make(x, ry, w - bw - 24, ROW_H), "Date and time",
+             "Sets the computer's clock chip too", NULL);
+    anchor_add("Set Date & Time", gfx_rect_make(x, ry, w, ROW_H));
+    ui_button(s, gfx_rect_make(x + w - CARD_PAD - bw, ry + (ROW_H - LOOK_BUTTON_H) / 2, bw,
+                               LOOK_BUTTON_H), ID_SET_TIME, 0, "Set Date & Time...",
+              BUTTON_NORMAL, root);
     y += card.h + 12;
     y = draw_note(s, x, y, w,
-                  "Kovalen reads the date from the computer's clock chip when it starts and "
-                  "counts on from there. It can't set the clock: to change the date or time, "
-                  "change your computer's clock (VMware gives it to the virtual machine) or "
-                  "the time in the firmware (BIOS) set-up, then restart.");
+                  root ? "The clock chip keeps local time, as Windows expects on a computer "
+                         "that also starts Windows: changing it here changes it there too. "
+                         "Summer time is not followed by itself - choose the zone again (or "
+                         "set the time) when it starts and ends."
+                       : "Only root can change the date, the time or the time zone.");
     return y - area.y;
+}
+
+/* ---- the sheets ---- */
+
+static void open_sheet(int kind)
+{
+    sheet_error[0] = '\0';
+    if (kind == SHEET_TIME) {
+        field_clear(&date_field);
+        field_clear(&time_field);
+        if (have_time) {
+            snprintf(date_field.text, sizeof date_field.text, "%04d-%02u-%02u", (int)now.year,
+                     now.month, now.day);
+            snprintf(time_field.text, sizeof time_field.text, "%02u:%02u", now.hour, now.minute);
+            date_field.length = strlen(date_field.text);
+            time_field.length = strlen(time_field.text);
+        }
+        sheet = SHEET_TIME;
+        control_focus(ID_TIME_FIELD, 0);
+    } else {
+        zone_pick = 0;
+        for (int i = 0; i < ZONE_COUNT; i++)
+            if (zones[i].minutes == zone.offset_minutes)
+                zone_pick = i;
+        sheet = SHEET_ZONE;
+    }
+}
+
+static bool sheet_open(void)
+{
+    return sheet != SHEET_NONE;
+}
+
+static void close_sheet(void)
+{
+    sheet = SHEET_NONE;
+    app_redraw();
+}
+
+/* "2026-12-06" and "14:05" (or "14:05:30") -> Unix seconds. */
+static bool parse_date_time(const char *date, const char *time, int64_t *out)
+{
+    int64_t y, mo, d, h, mi, se = 0;
+    char part[8];
+    if (strlen(date) != 10 || date[4] != '-' || date[7] != '-')
+        return false;
+    memcpy(part, date, 4); part[4] = '\0';
+    if (!parse_int(part, &y)) return false;
+    memcpy(part, date + 5, 2); part[2] = '\0';
+    if (!parse_int(part, &mo)) return false;
+    memcpy(part, date + 8, 2); part[2] = '\0';
+    if (!parse_int(part, &d)) return false;
+    size_t tl = strlen(time);
+    if ((tl != 5 && tl != 8) || time[2] != ':' || (tl == 8 && time[5] != ':'))
+        return false;
+    memcpy(part, time, 2); part[2] = '\0';
+    if (!parse_int(part, &h)) return false;
+    memcpy(part, time + 3, 2); part[2] = '\0';
+    if (!parse_int(part, &mi)) return false;
+    if (tl == 8) {
+        memcpy(part, time + 6, 2); part[2] = '\0';
+        if (!parse_int(part, &se)) return false;
+    }
+    if (y < 2000 || y > 2099 || mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || h > 23 ||
+        mi < 0 || mi > 59 || se < 0 || se > 59)
+        return false;
+    struct date_time dt = { .year = (int32_t)y, .month = (uint8_t)mo, .day = (uint8_t)d,
+                            .hour = (uint8_t)h, .minute = (uint8_t)mi, .second = (uint8_t)se };
+    if (!time_is_valid(&dt))
+        return false;
+    *out = time_to_unix(&dt);
+    return true;
+}
+
+static void say_error(int err)
+{
+    if (err == -EPERM)
+        strlcpy(sheet_error, "Only root may change the clock.", sizeof sheet_error);
+    else if (err == -EIO)
+        strlcpy(sheet_error, "The computer's clock chip didn't take it.", sizeof sheet_error);
+    else
+        snprintf(sheet_error, sizeof sheet_error, "That didn't work: %s.", error_name(err));
+}
+
+static void submit(void)
+{
+    if (sheet == SHEET_TIME) {
+        int64_t seconds;
+        if (!parse_date_time(date_field.text, time_field.text, &seconds)) {
+            strlcpy(sheet_error, "Write the date as 2026-12-31 (2000-2099) and the time as "
+                    "14:05 or 14:05:30.", sizeof sheet_error);
+            app_redraw();
+            return;
+        }
+        int err = clock_set_seconds(seconds);
+        if (err < 0) {
+            say_error(err);
+        } else {
+            sheet = SHEET_NONE;
+            app_toast(false, "The clock is set.");
+        }
+    } else if (sheet == SHEET_ZONE) {
+        struct clock_zone z;
+        memset(&z, 0, sizeof z);
+        z.offset_minutes = zones[zone_pick].minutes;
+        strlcpy(z.name, zones[zone_pick].places, sizeof z.name);
+        int err = clock_set_zone(&z);
+        if (err < 0) {
+            say_error(err);
+        } else {
+            sheet = SHEET_NONE;
+            char offset[16];
+            format_offset(z.offset_minutes, offset, sizeof offset);
+            app_toast(false, "Time zone: %s (%s).", offset, z.name);
+        }
+    }
+    read_clock();
+    app_redraw();
+}
+
+static void draw_sheet(struct gfx_surface *s, struct gfx_rect panel)
+{
+    int32_t extra = sheet_error[0] ? 44 : 0;
+    if (sheet == SHEET_TIME) {
+        struct gfx_rect box = draw_sheet_box(s, panel, 400, 272 + extra, "Set Date & Time");
+        int32_t x = box.x + 22, w = box.w - 44, y = box.y + 54;
+        gfx_draw_text(s, fonts.normal, x, y, "Date (year-month-day)", COLOR_TEXT_2);
+        y += fonts.normal->line_height + 4;
+        ui_field(s, gfx_rect_make(x, y, w, 32), ID_DATE_FIELD, &date_field, "2026-12-31", true);
+        y += 44;
+        gfx_draw_text(s, fonts.normal, x, y, "Time (24-hour)", COLOR_TEXT_2);
+        y += fonts.normal->line_height + 4;
+        ui_field(s, gfx_rect_make(x, y, w, 32), ID_TIME_FIELD, &time_field, "14:05", true);
+        y += 48;
+        if (sheet_error[0])
+            y += gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(x, y, w, 40), sheet_error,
+                                       GFX_ALIGN_LEFT, COLOR_DANGER) + 6;
+        int32_t ok_w = button_width("Set") + 16, cancel_w = button_width("Cancel") + 8;
+        ui_button(s, gfx_rect_make(x + w - ok_w, y, ok_w, 32), ID_OK, 0, "Set", BUTTON_PRIMARY,
+                  true);
+        ui_button(s, gfx_rect_make(x + w - ok_w - 10 - cancel_w, y, cancel_w, 32), ID_CANCEL, 0,
+                  "Cancel", BUTTON_NORMAL, true);
+    } else if (sheet == SHEET_ZONE) {
+        struct gfx_rect box = draw_sheet_box(s, panel, 440, 236 + extra, "Time Zone");
+        int32_t x = box.x + 22, w = box.w - 44, y = box.y + 58;
+        char offset[16];
+        format_offset(zones[zone_pick].minutes, offset, sizeof offset);
+        struct gfx_rect prev = gfx_rect_make(x, y, 36, 36);
+        struct gfx_rect next = gfx_rect_make(x + w - 36, y, 36, 36);
+        ui_button(s, prev, ID_ZONE_STEP, 0, "<", BUTTON_NORMAL, zone_pick > 0);
+        ui_button(s, next, ID_ZONE_STEP, 1, ">", BUTTON_NORMAL, zone_pick < ZONE_COUNT - 1);
+        gfx_draw_text_in(s, fonts.medium, gfx_rect_make(x + 44, y - 2, w - 88, 22), offset,
+                         GFX_ALIGN_CENTER, COLOR_TEXT);
+        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(x + 44, y + 22, w - 88, 18),
+                         zones[zone_pick].places, GFX_ALIGN_CENTER, COLOR_TEXT_2);
+        y += 56;
+        y = draw_note(s, x - 2, y, w + 4, "The clock moves by the difference to the zone it "
+                      "is in now. Left and Right keys step too.") + 8;
+        if (sheet_error[0])
+            y += gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(x, y, w, 40), sheet_error,
+                                       GFX_ALIGN_LEFT, COLOR_DANGER) + 6;
+        int32_t ok_w = button_width("Choose") + 8, cancel_w = button_width("Cancel") + 8;
+        ui_button(s, gfx_rect_make(x + w - ok_w, y, ok_w, 32), ID_OK, 0, "Choose",
+                  BUTTON_PRIMARY, true);
+        ui_button(s, gfx_rect_make(x + w - ok_w - 10 - cancel_w, y, cancel_w, 32), ID_CANCEL, 0,
+                  "Cancel", BUTTON_NORMAL, true);
+    }
+}
+
+static bool key(const struct input_event *e)
+{
+    if (sheet == SHEET_NONE || e->action == KEY_ACTION_RELEASE)
+        return false;
+    if (sheet == SHEET_ZONE) {
+        if (e->key == KEY_LEFT && zone_pick > 0)
+            zone_pick--;
+        else if (e->key == KEY_RIGHT && zone_pick < ZONE_COUNT - 1)
+            zone_pick++;
+        else if (e->key == KEY_ENTER || e->key == KEY_KP_ENTER)
+            submit();
+        else
+            return false;
+        app_redraw();
+        return true;
+    }
+    if (e->key == KEY_ENTER || e->key == KEY_KP_ENTER) {
+        if (controls.focus_id == ID_DATE_FIELD) {
+            control_focus(ID_TIME_FIELD, 0);
+            return true;
+        }
+        if (controls.focus_id == ID_TIME_FIELD) {
+            submit();
+            return true;
+        }
+        return false;
+    }
+    if (controls.focus_id == ID_DATE_FIELD)
+        return field_key(&date_field, e);
+    if (controls.focus_id == ID_TIME_FIELD)
+        return field_key(&time_field, e);
+    return false;
 }
 
 static void activate(int id, int value)
 {
+    switch (id) {
+    case ID_SET_TIME:  open_sheet(SHEET_TIME); app_redraw(); return;
+    case ID_SET_ZONE:  open_sheet(SHEET_ZONE); app_redraw(); return;
+    case ID_OK:        submit(); return;
+    case ID_CANCEL:    sheet = SHEET_NONE; app_redraw(); return;
+    case ID_ZONE_STEP:
+        if (value == 0 && zone_pick > 0)
+            zone_pick--;
+        else if (value == 1 && zone_pick < ZONE_COUNT - 1)
+            zone_pick++;
+        app_redraw();
+        return;
+    default:
+        break;
+    }
     if (id == ID_MONTH)
         month_step(&shown_year, &shown_month, value == 0 ? -1 : 1);
     else if (id == ID_TODAY && have_time) {
@@ -219,10 +512,16 @@ const struct page page_datetime = {
     .key = "datetime",
     .keywords = "Clock|Time=Clock|Calendar|Month=Calendar|Time zone|"
                 "Uptime=Kovalen has been running for|Running for=Kovalen has been running for|"
-                "Started",
+                "Started|Set Date & Time|Change the time=Set Date & Time|"
+                "Set the clock=Set Date & Time|Timezone=Time zone|UTC=Time zone|"
+                "Lined up with the chip",
     .icon = ICON_DATETIME,
     .enter = enter,
     .draw = draw,
     .activate = activate,
     .tick = tick,
+    .key_press = key,
+    .sheet_open = sheet_open,
+    .draw_sheet = draw_sheet,
+    .close_sheet = close_sheet,
 };

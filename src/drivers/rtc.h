@@ -18,6 +18,13 @@ void rtc_init(void);
 /* K104: start the thread that lines the clock up with the chip's second
  * boundaries (needs the scheduler). rtc_aligned(): it has found one. */
 void rtc_align_start(void);
+
+/* Set the wall clock AND the clock chip to `unix_seconds` (local time, as
+ * the chip keeps it). Years 2000-2099 only (the chip's two-digit year;
+ * the century register is never written: on some machines that CMOS
+ * byte belongs to the firmware). -EINVAL out of range, -EIO the chip
+ * would not take it. The wall clock may step back here, once. */
+int  rtc_set(int64_t unix_seconds);
 bool rtc_aligned(void);
 
 #endif

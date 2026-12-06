@@ -28,4 +28,11 @@ int clock_sleep(uint64_t id, uint64_t flags, uint64_t ns, uint64_t *remaining);
 /* SYS_CLOCK's handler (syscall.c's table). */
 int64_t sys_clock(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 
+/* The time zone (abi/clock.h, CLOCK_OP_ZONE / CLOCK_OP_SET_ZONE). */
+struct clock_zone;
+void clock_get_zone(struct clock_zone *out);
+int  clock_set_zone(const struct clock_zone *zone);
+/* The kernel tests: no zone chosen, and its file gone. */
+void clock_forget_zone(void);
+
 #endif

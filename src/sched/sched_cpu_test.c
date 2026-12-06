@@ -28,6 +28,8 @@
 #include "lib/kprintf.h"
 #include "lib/time.h"
 #include "lib/string.h"
+#include "fs/vfs.h"
+#include "mm/kheap.h"
 #include "test/ktest.h"
 
 #define NS_PER_US ((uint64_t)1000)
@@ -559,4 +561,68 @@ KTEST(the_clock_lines_up_with_the_real_time_clock)
     for (int i = 0; i < 300 && !rtc_aligned(); i++)
         thread_sleep_ms(10);
     KCHECK(rtc_aligned());
+}
+
+/* Settings' Date & Time: root sets the clock (the chip follows, read
+ * back), a year the chip can't hold is refused, and choosing a time zone
+ * moves the clock by the difference and is saved in root's clock.conf.
+ * A set keeps the clock lined up with the chip (K104): the chip starts
+ * its new second at the write. */
+KTEST(the_clock_can_be_set_and_given_a_time_zone)
+{
+    for (int i = 0; i < 300 && !rtc_aligned(); i++)
+        thread_sleep_ms(10);                    /* as the K104 test: it may be early */
+    int64_t before, later;
+    KCHECK(time_now(&before));
+    KCHECK_EQ(rtc_set(before + 3600), 0);
+    KCHECK(time_now(&later));
+    KCHECK(later >= before + 3600 && later <= before + 3602);
+    struct date_time chip;
+    KCHECK_EQ(rtc_read(&chip), 0);
+    int64_t on_chip = time_to_unix(&chip);
+    KCHECK(on_chip >= before + 3599 && on_chip <= before + 3602);
+    KCHECK_EQ(rtc_set(before + 1), 0);                  /* back again */
+    KCHECK(time_now(&later));
+    KCHECK(later >= before && later <= before + 3);     /* it may step back, once */
+    KCHECK_EQ(rtc_set(946684799), -EINVAL);             /* 1999-12-31 23:59:59 */
+    KCHECK(rtc_aligned());
+
+    clock_forget_zone();
+    struct clock_zone z;
+    clock_get_zone(&z);
+    KCHECK(!(z.flags & CLOCK_ZONE_CHOSEN));
+    KCHECK_EQ(z.offset_minutes, 0);
+    struct clock_zone berlin = { .offset_minutes = 60 };
+    strlcpy(berlin.name, "Berlin, Paris, Rome", sizeof berlin.name);
+    KCHECK(time_now(&before));
+    KCHECK_EQ(clock_set_zone(&berlin), 0);
+    KCHECK(time_now(&later));
+    KCHECK(later >= before + 3599 && later <= before + 3602);
+    clock_get_zone(&z);
+    KCHECK(z.flags & CLOCK_ZONE_CHOSEN);
+    KCHECK_EQ(z.offset_minutes, 60);
+    KCHECK(strcmp(z.name, "Berlin, Paris, Rome") == 0);
+    struct file_info info;
+    if (vfs_stat("/home/root", &info) == 0) {
+        void *data = NULL;
+        size_t size = 0;
+        KCHECK_EQ(vfs_read_whole("/home/root/Settings/clock.conf", 512, &data, &size), 0);
+        char text[513] = "";
+        if (data != NULL && size < sizeof text)
+            memcpy(text, data, size);           /* the file has no '\0' of its own */
+        KCHECK(strstr(text, "offset_minutes = 60") != NULL);
+        kfree(data);
+    }
+    struct clock_zone bad = berlin;
+    bad.offset_minutes = 61;                            /* not a quarter hour */
+    KCHECK_EQ(clock_set_zone(&bad), -EINVAL);
+    bad.offset_minutes = 15 * 60;                       /* past +14:00 */
+    KCHECK_EQ(clock_set_zone(&bad), -EINVAL);
+    struct clock_zone utc = { .offset_minutes = 0 };
+    strlcpy(utc.name, "UTC", sizeof utc.name);
+    KCHECK(time_now(&before));
+    KCHECK_EQ(clock_set_zone(&utc), 0);                 /* the hour comes back off */
+    KCHECK(time_now(&later));
+    KCHECK(later >= before - 3601 && later <= before - 3598);
+    clock_forget_zone();
 }

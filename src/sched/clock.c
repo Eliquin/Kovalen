@@ -39,6 +39,14 @@
 #include "abi/clock.h"
 #include "lib/time.h"
 #include "lib/errno.h"
+#include "lib/string.h"
+#include "lib/format.h"
+#include "lib/klog.h"
+#include "drivers/rtc.h"
+#include "fs/vfs.h"
+#include "mm/kheap.h"
+#include "proc/cred.h"
+#include "sync/mutex.h"
 
 static struct spinlock realtime_lock = SPINLOCK_INIT("realtime");
 static bool realtime_anchored;          /* under realtime_lock */
@@ -142,6 +150,168 @@ static int check_writable_u64(uint64_t address)
     return copy_to_user((void *)address, &value, sizeof value);
 }
 
+/* ------------------------------------------------------ the time zone -- */
+
+/*
+ * The zone is kept here and in root's clock.conf (two lines the kernel
+ * writes and reads itself):
+ *     offset_minutes = 60
+ *     name = Berlin, Paris, Rome
+ * Read the first time someone asks once /home/root is there; written
+ * (clock.conf.new, then renamed over) when root chooses a zone.
+ */
+#define ZONE_FOLDER "/home/root/Settings"
+#define ZONE_PATH   ZONE_FOLDER "/clock.conf"
+
+static struct mutex zone_lock = MUTEX_INIT(zone_lock, "clock-zone");
+static struct clock_zone zone;          /* under zone_lock */
+static bool zone_loaded;
+
+static bool zone_valid(const struct clock_zone *z)
+{
+    if (z->offset_minutes < CLOCK_ZONE_MIN_MINUTES || z->offset_minutes > CLOCK_ZONE_MAX_MINUTES ||
+        z->offset_minutes % 15 != 0 || (z->flags & ~CLOCK_ZONE_CHOSEN) || z->reserved != 0)
+        return false;
+    size_t n = strnlen(z->name, sizeof z->name);
+    if (n == sizeof z->name)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if ((unsigned char)z->name[i] < 0x20 || z->name[i] == 0x7F)
+            return false;
+    return true;
+}
+
+/* Under zone_lock. */
+static void zone_load(void)
+{
+    if (zone_loaded)
+        return;
+    struct cred saved = cred_begin_system_work();
+    struct file_info info;
+    bool folder = vfs_stat(ZONE_FOLDER, &info) == 0;
+    void *data = NULL;
+    size_t size = 0;
+    int err = folder ? vfs_read_whole(ZONE_PATH, 512, &data, &size) : -ENOENT;
+    cred_end_system_work(saved);
+    if (!folder)
+        return;                         /* /home not there yet: ask again later */
+    zone_loaded = true;
+    if (err < 0)
+        return;                         /* never chosen */
+    struct clock_zone z = { 0 };
+    bool have_offset = false;
+    char *text = data;
+    size_t at = 0;
+    while (at < size) {
+        size_t end = at;
+        while (end < size && text[end] != '\n')
+            end++;
+        char line[96];
+        size_t n = end - at < sizeof line - 1 ? end - at : sizeof line - 1;
+        memcpy(line, text + at, n);
+        line[n] = '\0';
+        at = end + 1;
+        if (strncmp(line, "offset_minutes = ", 17) == 0) {
+            const char *p = line + 17;
+            bool minus = *p == '-';
+            if (minus)
+                p++;
+            int32_t v = 0;
+            int digits = 0;
+            while (*p >= '0' && *p <= '9' && digits < 4) {
+                v = v * 10 + (*p++ - '0');
+                digits++;
+            }
+            if (digits > 0 && *p == '\0') {
+                z.offset_minutes = minus ? -v : v;
+                have_offset = true;
+            }
+        } else if (strncmp(line, "name = ", 7) == 0) {
+            strlcpy(z.name, line + 7, sizeof z.name);
+        }
+    }
+    kfree(data);
+    z.flags = CLOCK_ZONE_CHOSEN;
+    if (have_offset && zone_valid(&z))
+        zone = z;
+    else
+        klog_warn("Clock: %s could not be understood; no time zone", ZONE_PATH);
+}
+
+/* Under zone_lock. */
+static int zone_save(const struct clock_zone *z)
+{
+    char text[128];
+    size_t n = ksnprintf(text, sizeof text, "# The time zone (Settings, Date & Time)\n"
+                         "offset_minutes = %d\nname = %s\n", z->offset_minutes, z->name);
+    if (n >= sizeof text)
+        return -EINVAL;
+    struct cred saved = cred_begin_system_work();
+    struct file_info info;
+    int err = 0;
+    if (vfs_stat(ZONE_FOLDER, &info) != 0)
+        err = vfs_stat("/home/root", &info) == 0 ? vfs_mkdir(ZONE_FOLDER) : -ENOENT;
+    struct vfs_file *file = NULL;
+    if (err == 0)
+        err = vfs_open(ZONE_PATH ".new", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file);
+    if (err == 0) {
+        long w = vfs_write(file, text, n);
+        vfs_close(file);
+        err = w == (long)n ? 0 : (w < 0 ? (int)w : -EIO);
+    }
+    if (err == 0) {
+        vfs_unlink(ZONE_PATH);
+        err = vfs_rename(ZONE_PATH ".new", ZONE_PATH);
+    }
+    cred_end_system_work(saved);
+    return err;
+}
+
+void clock_get_zone(struct clock_zone *out)
+{
+    mutex_lock(&zone_lock);
+    zone_load();
+    *out = zone;
+    mutex_unlock(&zone_lock);
+}
+
+int clock_set_zone(const struct clock_zone *in)
+{
+    struct clock_zone z = *in;
+    z.flags = CLOCK_ZONE_CHOSEN;
+    if (!zone_valid(&z))
+        return -EINVAL;
+    mutex_lock(&zone_lock);
+    zone_load();
+    int32_t delta_minutes = z.offset_minutes - zone.offset_minutes;
+    int err = 0;
+    int64_t now;
+    if (delta_minutes != 0 && time_now(&now))
+        err = rtc_set(now + (int64_t)delta_minutes * 60);
+    if (err == 0) {
+        zone = z;
+        zone_loaded = true;
+        int saved = zone_save(&z);
+        klog_info("Clock: time zone UTC%c%02d:%02d (%s)%s", z.offset_minutes < 0 ? '-' : '+',
+                  (z.offset_minutes < 0 ? -z.offset_minutes : z.offset_minutes) / 60,
+                  (z.offset_minutes < 0 ? -z.offset_minutes : z.offset_minutes) % 60, z.name,
+                  saved == 0 ? "" : "; not saved");
+    }
+    mutex_unlock(&zone_lock);
+    return err;
+}
+
+void clock_forget_zone(void)
+{
+    mutex_lock(&zone_lock);
+    memset(&zone, 0, sizeof zone);
+    zone_loaded = false;
+    struct cred saved = cred_begin_system_work();
+    vfs_unlink(ZONE_PATH);
+    cred_end_system_work(saved);
+    mutex_unlock(&zone_lock);
+}
+
 int64_t sys_clock(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
 {
     switch (op) {
@@ -177,6 +347,37 @@ int64_t sys_clock(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
             copy_to_user((void *)d, &left, sizeof left) < 0)
             return -EFAULT;
         return result;
+    }
+    case CLOCK_OP_SET: {
+        if (a != CLOCK_ID_REALTIME || c != 0 || d != 0 || b > (uint64_t)INT64_MAX)
+            return -EINVAL;
+        struct cred me = process_cred(process_current());
+        if (!cred_is_root(&me))
+            return -EPERM;
+        int err = rtc_set((int64_t)b);
+        if (err == 0)
+            klog_info("Clock: set by root (process %ld)", (long)process_pid(process_current()));
+        return err;
+    }
+    case CLOCK_OP_ZONE: {
+        if (b != 0 || c != 0 || d != 0)
+            return -EINVAL;
+        struct clock_zone z;
+        clock_get_zone(&z);
+        if (rtc_aligned())
+            z.flags |= CLOCK_ZONE_ALIGNED;
+        return copy_to_user((void *)a, &z, sizeof z) < 0 ? -EFAULT : 0;
+    }
+    case CLOCK_OP_SET_ZONE: {
+        if (b != 0 || c != 0 || d != 0)
+            return -EINVAL;
+        struct clock_zone z;
+        if (copy_from_user(&z, (const void *)a, sizeof z) < 0)
+            return -EFAULT;
+        struct cred me = process_cred(process_current());
+        if (!cred_is_root(&me))
+            return -EPERM;
+        return clock_set_zone(&z);
     }
     default:
         return -EINVAL;

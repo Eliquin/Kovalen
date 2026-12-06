@@ -51,6 +51,23 @@
  *       duration larger than the clock can hold is the same as "until
  *       the program is ended".
  *
+ *   CLOCK_OP_SET (CLOCK_ID_REALTIME, uint64_t seconds)            root
+ *       Set the wall clock and the computer's clock chip to `seconds`
+ *       (Unix seconds, local time - the chip keeps local time, as Windows
+ *       expects on a computer that also starts Windows). 2000-2099 only.
+ *       -EPERM not root, -EINVAL out of range, -EIO the chip refused.
+ *   CLOCK_OP_ZONE (struct clock_zone *out)                         anyone
+ *       The time zone the clock is in (CLOCK_ZONE_CHOSEN clear: nobody
+ *       chose one; the clock is what the chip says), and in
+ *       CLOCK_ZONE_ALIGNED whether the clock is lined up with the chip.
+ *   CLOCK_OP_SET_ZONE (const struct clock_zone *zone)              root
+ *       Choose the time zone: the clock (and the chip) move by the
+ *       difference to the old zone's offset, so the same moment shows
+ *       the new zone's time. Saved for the next start (root's
+ *       /home/root/Settings/clock.conf). A fixed offset: summer time
+ *       is not followed by itself. -EINVAL offset not a multiple of 15
+ *       minutes in -12:00..+14:00, or a name that isn't text.
+ *
  * ERRORS
  *   -EINVAL  unknown operation or clock, unknown flag bits, sleeping on a
  *            CPU-time clock
@@ -70,6 +87,25 @@
 #define CLOCK_OP_GET          0u
 #define CLOCK_OP_RESOLUTION   1u
 #define CLOCK_OP_SLEEP        2u
+#define CLOCK_OP_SET          3u
+#define CLOCK_OP_ZONE         4u
+#define CLOCK_OP_SET_ZONE     5u
+
+#define CLOCK_ZONE_NAME_MAX   48
+#define CLOCK_ZONE_CHOSEN     (1u << 0)
+#define CLOCK_ZONE_ALIGNED    (1u << 1)     /* CLOCK_OP_ZONE only: the wall
+                                             * clock follows the chip's second
+                                             * boundary (K104)              */
+#define CLOCK_ZONE_MIN_MINUTES (-12 * 60)
+#define CLOCK_ZONE_MAX_MINUTES (14 * 60)
+
+struct clock_zone {
+    int32_t  offset_minutes;        /* east of UTC: +60 for UTC+01:00     */
+    uint32_t flags;                 /* CLOCK_ZONE_*                       */
+    char     name[CLOCK_ZONE_NAME_MAX];  /* "Berlin, Paris, Rome"         */
+    uint64_t reserved;              /* 0                                  */
+};
+_Static_assert(sizeof(struct clock_zone) == 64, "struct clock_zone is ABI");
 
 #define CLOCK_ID_REALTIME     0u
 #define CLOCK_ID_MONOTONIC    1u

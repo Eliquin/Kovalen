@@ -489,6 +489,8 @@ int main(int argc, char **argv)
                 a[0] = below(3);                    /* mostly real operations */
             if (below(2) == 0)
                 a[1] = below(CLOCK_ID_COUNT + 1);
+            if (a[0] == CLOCK_OP_SET || a[0] == CLOCK_OP_SET_ZONE)
+                a[0] = CLOCK_OP_ZONE;               /* root's, and never a test's */
             if (a[0] == CLOCK_OP_SLEEP) {
                 /* At most 0.2 ms from now, or an absolute moment long
                  * past (the clocks are far beyond 200000 ns by now). */
