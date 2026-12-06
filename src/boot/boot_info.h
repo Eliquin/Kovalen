@@ -167,7 +167,7 @@ const struct boot_info *boot_info(void);
  * be used). Only during the boot, before anything else reads the list. */
 void boot_info_forget_module(size_t index);
 /* The UEFI runtime regions and system table (for boot/efi_vars.c), read
- * with fault-safe probes. kmain calls it after idt_init (K139). */
+ * with fault-safe probes. kmain calls it after vmm_init (K139). */
 void boot_info_collect_efi_runtime(void);
 
 /* The screen turned out unusable after all (screen_init refused it):

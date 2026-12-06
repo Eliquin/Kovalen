@@ -11,6 +11,7 @@
 #include "mm/pmm.h"           /* PMM_PHYS_LIMIT */
 #include "mm/memory.h"        /* PAGE_SIZE, ALIGN_DOWN */
 #include "arch/x86_64/probe.h"
+#include "mm/vmm.h"           /* vmm_map_physical */
 
 /* ==========================================================================
  * LIMINE REQUESTS
@@ -171,13 +172,44 @@ static bool peek(const uint8_t *address, uint64_t *value)
     return probe_read_u64(address, value) == 0;
 }
 
+/* Copy the runtime regions out of the map at `map`; false (and nothing
+ * kept) if any of it can't be read. */
+static bool read_efi_map(const uint8_t *map, uint64_t map_size, uint64_t desc_size)
+{
+    info.efi_runtime_count = 0;
+    info.efi_runtime_dropped = 0;
+    for (uint64_t offset = 0; offset + desc_size <= map_size; offset += desc_size) {
+        const uint8_t *d = map + offset;
+        uint64_t type, physical, pages, attribute;
+        if (!peek(d, &type) || !peek(d + 8, &physical) || !peek(d + 24, &pages) ||
+            !peek(d + 32, &attribute)) {
+            info.efi_runtime_count = 0;
+            info.efi_runtime_dropped = 0;
+            return false;
+        }
+        if (!(attribute & EFI_MEMORY_RUNTIME_BIT) || pages == 0)
+            continue;
+        if (info.efi_runtime_count == BOOT_MAX_EFI_RUNTIME) {
+            info.efi_runtime_dropped++;
+            continue;
+        }
+        struct boot_efi_region *r = &info.efi_runtime[info.efi_runtime_count++];
+        r->physical = physical;
+        r->pages = pages;
+        r->attribute = attribute;
+        r->type = (uint32_t)type;
+    }
+    return true;
+}
+
 /*
  * Copy the runtime regions. Called by kmain once the CPU tables are
- * loaded and the screen works (not from boot_info_collect, K139): on the
- * Lenovo Legion 5 the first read of the EFI map faulted, and a fault
- * before the interrupt table exists restarts or freezes the machine with
- * a black screen and no message. Now every read is a probe: a map we
- * can't read becomes one warning and "Secure Boot: unknown".
+ * loaded and virtual memory works (not from boot_info_collect, K139): on
+ * the Lenovo Legion 5 the EFI map is in memory the direct map leaves out,
+ * so reading it faulted, and a fault before the interrupt table exists is
+ * a black screen with no message. Now every read is a probe, and a map
+ * outside the direct map is mapped on its own; one we still can't read
+ * becomes one warning and "Secure Boot: unknown".
  */
 void boot_info_collect_efi_runtime(void)
 {
@@ -205,31 +237,20 @@ void boot_info_collect_efi_runtime(void)
         return;
     }
     /* Limine gives a direct-map address; an old one gave a physical one. */
-    if (map_address < info.hhdm_offset)
-        map_address += info.hhdm_offset;
-    const uint8_t *map = (const uint8_t *)map_address;
-    for (uint64_t offset = 0; offset + desc_size <= map_size; offset += desc_size) {
-        const uint8_t *d = map + offset;
-        uint64_t type, physical, pages, attribute;
-        if (!peek(d, &type) || !peek(d + 8, &physical) || !peek(d + 24, &pages) ||
-            !peek(d + 32, &attribute)) {
-            ksnprintf(info.efi_map_problem, sizeof info.efi_map_problem,
-                      "the map at %p could not be read", (void *)map);
-            info.efi_runtime_count = 0;
-            return;
-        }
-        if (!(attribute & EFI_MEMORY_RUNTIME_BIT) || pages == 0)
-            continue;
-        if (info.efi_runtime_count == BOOT_MAX_EFI_RUNTIME) {
-            info.efi_runtime_dropped++;
-            continue;
-        }
-        struct boot_efi_region *r = &info.efi_runtime[info.efi_runtime_count++];
-        r->physical = physical;
-        r->pages = pages;
-        r->attribute = attribute;
-        r->type = (uint32_t)type;
-    }
+    uint64_t physical_map = map_address >= info.hhdm_offset ? map_address - info.hhdm_offset
+                                                            : map_address;
+    if (read_efi_map((const uint8_t *)(physical_map + info.hhdm_offset), map_size, desc_size))
+        return;
+    /* The Legion: the map lies in memory the direct map leaves out (Limine
+     * maps only some memory types there). Map it on its own and try again. */
+    void *mapped = vmm_map_physical(physical_map, map_size, 0);
+    bool read = mapped != NULL && read_efi_map(mapped, map_size, desc_size);
+    if (mapped != NULL)
+        vmm_unmap_physical(mapped, map_size);
+    if (!read)
+        ksnprintf(info.efi_map_problem, sizeof info.efi_map_problem,
+                  "the map at physical %#lx could not be read%s", physical_map,
+                  mapped == NULL ? " (no mapping)" : "");
 }
 
 /*

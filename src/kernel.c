@@ -771,13 +771,6 @@ void kmain(void)
     idt_init();
     log_cpu_tables();
 
-    /* The firmware's runtime regions, now that a fault in reading them is
-     * caught (K139: on the Legion it was a black screen). */
-    boot_info_collect_efi_runtime();
-    if (boot->efi_map_problem[0] != '\0')
-        klog_warn("UEFI memory map: %s; Secure Boot will show as unknown",
-                  boot->efi_map_problem);
-
     /* 5. Memory. */
     STEP(12, "Setting up physical memory");
     pmm_setup();
@@ -786,6 +779,14 @@ void kmain(void)
     STEP(16, "Setting up virtual memory");
     vmm_init();
     log_virtual_memory();
+
+    /* The firmware's runtime regions: now a fault in reading them is
+     * caught, and memory outside the direct map can be mapped (K139: on
+     * the Legion it was a black screen, then a map that couldn't be read). */
+    boot_info_collect_efi_runtime();
+    if (boot->efi_map_problem[0] != '\0')
+        klog_warn("UEFI memory map: %s; Secure Boot will show as unknown",
+                  boot->efi_map_problem);
 
     /*
      * 6. Our own stack. Limine's stack is in memory we want to reclaim, so
