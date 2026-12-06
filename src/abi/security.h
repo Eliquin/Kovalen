@@ -77,7 +77,12 @@ struct security_place {
     char     device[16];            /* the disk ("sata0p1", "usb0"); ""
                                      * for a file system in memory      */
     uint32_t flags;                 /* SECURITY_ALLOW_*                 */
-    uint32_t reserved;
+    uint32_t volume;                /* the volume's serial number (FAT,
+                                     * exFAT, NTFS boot sector) when it
+                                     * was allowed: another stick in the
+                                     * same slot doesn't match. 0: none
+                                     * (memory, or a place saved before
+                                     * this was kept - matched by name) */
 };
 _Static_assert(sizeof(struct security_place) == 280, "struct security_place is ABI");
 

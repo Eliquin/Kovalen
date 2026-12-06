@@ -348,6 +348,7 @@ void vfs_filesystem_init(struct filesystem *fs, const struct fs_ops *ops,
     fs->data = data;
     fs->device = NULL;
     fs->read_only = false;
+    fs->volume_serial = 0;
     fs->open_files = 0;
     fs->users = 0;
     fs->sync_users = 0;
@@ -1046,6 +1047,17 @@ static int statfs_with_device(struct filesystem *fs, struct fs_info *out)
 int vfs_statfs(const char *path, struct fs_info *out)
 {
     return NAME_OP(path, false, statfs_with_device(fs, out));
+}
+
+static int serial_of(struct filesystem *fs, uint32_t *out)
+{
+    *out = fs->volume_serial;
+    return 0;
+}
+
+int vfs_volume_serial(const char *path, uint32_t *out)
+{
+    return NAME_OP(path, false, serial_of(fs, out));
 }
 
 int vfs_rename(const char *from, const char *to)

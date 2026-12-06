@@ -514,12 +514,47 @@ KTEST(security_programs_run_only_from_trusted_places)
         KCHECK_EQ(exec_policy_check("/tmp/ktusb/hello"), -EUNTRUSTED);
         KCHECK_EQ(exec_policy_allow("/tmp/ktusb", SECURITY_ALLOW_REMOVABLE), 0);
         KCHECK_EQ(exec_policy_check("/tmp/ktusb/hello"), 0);
-        KCHECK_EQ(exec_policy_disallow("/tmp/ktusb"), 0);
+        /* K52: the place remembers the volume, not just the slot... */
+        struct security_place kept[SECURITY_PLACES_MAX];
+        size_t count = exec_policy_places(kept, SECURITY_PLACES_MAX);
+        uint32_t volume = 0;
+        for (size_t i = 0; i < count && i < SECURITY_PLACES_MAX; i++)
+            if (strcmp(kept[i].path, "/tmp/ktusb") == 0)
+                volume = kept[i].volume;
+        KCHECK(volume != 0);
+        /* ... and keeps it in the saved file ("usb..@serial"): read back. */
+        exec_policy_load_store();
+        count = exec_policy_places(kept, SECURITY_PLACES_MAX);
+        uint32_t reread = 0;
+        for (size_t i = 0; i < count && i < SECURITY_PLACES_MAX; i++)
+            if (strcmp(kept[i].path, "/tmp/ktusb") == 0)
+                reread = kept[i].volume;
+        KCHECK_EQ(reread, volume);
+        KCHECK_EQ(exec_policy_check("/tmp/ktusb/hello"), 0);
         vfs_unlink("/tmp/ktusb/hello");
         KCHECK_EQ(storage_unmount("/tmp/ktusb"), 0);
-        vfs_rmdir("/tmp/ktusb");
         block_unregister(usb);
         ramdisk_destroy(usb);
+        /* ... so another stick, with the same name in the same slot (and
+         * the same program on it), is not trusted. Another size: another
+         * volume serial (fat_format mixes the size in). */
+        usb = ramdisk_create("usbkt", 41u * 2048);
+        KCHECK(usb != NULL);
+        if (usb != NULL) {
+            KCHECK_EQ(block_register(usb), 0);
+            KCHECK_EQ(fat_format(usb, "KTUSB"), 0);
+            KCHECK_EQ(storage_mount(usb, "/tmp/ktusb", NULL), 0);
+            KCHECK_EQ(copy_hello("/tmp/ktusb/hello"), 0);
+            KCHECK_EQ(vfs_statfs("/tmp/ktusb", &info), 0);
+            KCHECK(strncmp(info.device, "usb", 3) == 0);
+            KCHECK_EQ(exec_policy_check("/tmp/ktusb/hello"), -EUNTRUSTED);
+            vfs_unlink("/tmp/ktusb/hello");
+            KCHECK_EQ(storage_unmount("/tmp/ktusb"), 0);
+            block_unregister(usb);
+            ramdisk_destroy(usb);
+        }
+        KCHECK_EQ(exec_policy_disallow("/tmp/ktusb"), 0);
+        vfs_rmdir("/tmp/ktusb");
     }
 
     /* At most SECURITY_PLACES_MAX places. */

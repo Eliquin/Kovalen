@@ -227,6 +227,7 @@ struct fat_volume {
     bool     mirror;                    /* write every FAT copy               */
     uint32_t active_fat;                /* without mirroring: the one in use  */
     char     label[12];
+    uint32_t serial;                /* the BPB's volume ID (fs->volume_serial) */
 
     /* Free space bookkeeping (FSInfo). */
     uint32_t free_count;                /* FREE_UNKNOWN until counted         */
@@ -2396,6 +2397,8 @@ static int mount_internal(struct block_device *dev, bool force_read_only,
         }
     }
     read_label(v, (const struct fat_bpb *)boot);
+    if (((const struct fat_bpb *)boot)->boot_signature == 0x29)     /* else not valid */
+        v->serial = ((const struct fat_bpb *)boot)->volume_id;
     kfree(boot);
     detect_layout(v);
 
@@ -2411,6 +2414,7 @@ static int mount_internal(struct block_device *dev, bool force_read_only,
 
     vfs_filesystem_init(fs, &fat_ops, "fat32", v);
     fs->device = dev;
+    fs->volume_serial = v->serial;
     fs->read_only = v->read_only;
     block_get_user(dev);
     *out = fs;

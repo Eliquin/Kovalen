@@ -125,6 +125,9 @@ static enum trust trusted(const char *path, const struct filesystem *fs)
         const struct security_place *p = &places[i];
         if (!is_under(path, p->path) || strcmp(p->device, device) != 0)
             continue;
+        /* K52: the same slot is not the same disk. */
+        if (p->volume != 0 && p->volume != fs->volume_serial)
+            continue;
         if (!removable_device(device))
             verdict = TRUST_PLACE;
         else if (p->flags & SECURITY_ALLOW_REMOVABLE)
@@ -261,10 +264,15 @@ static size_t format_policy(char *out, size_t size)
                          "run from besides /bin.\n# Written by the security service; change "
                          "it with 'security allow' / 'security disallow'.\n");
     uint64_t flags = spin_lock_irqsave(&policy_lock);
-    for (size_t i = 0; i < place_count && n < size; i++)
-        n += ksnprintf(out + n, size - n, "allow\t%s\t%u\t%s\n",
-                       places[i].device[0] ? places[i].device : "-", places[i].flags,
-                       places[i].path);
+    for (size_t i = 0; i < place_count && n < size; i++) {
+        const char *device = places[i].device[0] ? places[i].device : "-";
+        if (places[i].volume != 0)      /* the device with its volume: usb0@1A2B3C4D */
+            n += ksnprintf(out + n, size - n, "allow\t%s@%08x\t%u\t%s\n", device,
+                           places[i].volume, places[i].flags, places[i].path);
+        else
+            n += ksnprintf(out + n, size - n, "allow\t%s\t%u\t%s\n", device,
+                           places[i].flags, places[i].path);
+    }
     spin_unlock_irqrestore(&policy_lock, flags);
     return n < size ? n : size;
 }
@@ -300,6 +308,23 @@ static int parse_policy(const char *text, size_t size, struct security_place *ou
                 *p++ = '\0';
             }
         }
+        /* "usb0@1A2B3C4D": the device, then the volume's serial (K52). */
+        uint32_t volume = 0;
+        char *at = strchr(field[1], '@');
+        if (at != NULL) {
+            *at++ = '\0';
+            int digits = 0;
+            for (; *at; at++, digits++) {
+                int v = (*at >= '0' && *at <= '9') ? *at - '0'
+                      : (*at >= 'a' && *at <= 'f') ? *at - 'a' + 10
+                      : (*at >= 'A' && *at <= 'F') ? *at - 'A' + 10 : -1;
+                if (v < 0 || digits == 8)
+                    return -EINVAL;
+                volume = volume << 4 | (uint32_t)v;
+            }
+            if (digits == 0)
+                return -EINVAL;
+        }
         if (strcmp(field[0], "allow") != 0 || strlen(field[1]) >= 16 ||
             field[3][0] != '/' || strcmp(field[3], "/") == 0)
             return -EINVAL;
@@ -320,6 +345,7 @@ static int parse_policy(const char *text, size_t size, struct security_place *ou
         if (strcmp(field[1], "-") != 0)
             strlcpy(place->device, field[1], sizeof place->device);
         place->flags = flags;
+        place->volume = volume;
     }
     *count_out = count;
     return 0;
@@ -384,6 +410,9 @@ int exec_policy_allow(const char *path, uint32_t flags)
     err = vfs_stat(normal, &info);
     if (err == 0)
         err = vfs_statfs(normal, &fs);
+    uint32_t volume = 0;
+    if (err == 0)
+        err = vfs_volume_serial(normal, &volume);
     if (err < 0)
         return err;
     if (removable_device(fs.device) && !(flags & SECURITY_ALLOW_REMOVABLE))
@@ -395,7 +424,8 @@ int exec_policy_allow(const char *path, uint32_t flags)
     uint64_t lock_flags = spin_lock_irqsave(&policy_lock);
     err = place_count == SECURITY_PLACES_MAX ? -ENOSPC : 0;
     for (size_t i = 0; i < place_count && err == 0; i++)
-        if (strcmp(places[i].path, normal) == 0 && strcmp(places[i].device, fs.device) == 0)
+        if (strcmp(places[i].path, normal) == 0 && strcmp(places[i].device, fs.device) == 0 &&
+            places[i].volume == volume)
             err = -EEXIST;
     if (err == 0) {
         struct security_place *p = &places[place_count++];
@@ -403,6 +433,7 @@ int exec_policy_allow(const char *path, uint32_t flags)
         strlcpy(p->path, normal, sizeof p->path);
         strlcpy(p->device, fs.device, sizeof p->device);
         p->flags = flags;
+        p->volume = volume;
     }
     spin_unlock_irqrestore(&policy_lock, lock_flags);
     if (err == 0) {

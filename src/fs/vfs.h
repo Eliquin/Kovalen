@@ -90,6 +90,10 @@ struct filesystem {
     const char          *type;          /* "fat32", "ramfs", "bootfs"       */
     struct block_device *device;        /* NULL for RAM filesystems         */
     bool                 read_only;
+    uint32_t             volume_serial; /* the boot sector's serial number
+                                           (FAT, exFAT, NTFS); 0 = none.
+                                           Tells volumes on the same slot
+                                           apart (security/policy.c)      */
     struct mutex         lock;          /* serialises every operation       */
     uint32_t             open_files;    /* protected by lock                */
     uint32_t             users;         /* operations in flight + open files;
@@ -170,6 +174,9 @@ int  vfs_rename(const char *from, const char *to);
 int  vfs_chmod(const char *path, uint32_t mode);
 int  vfs_chown(const char *path, uint32_t uid, uint32_t gid);
 int  vfs_statfs(const char *path, struct fs_info *out);
+/* The serial number of the volume `path` is on (struct filesystem's
+ * volume_serial; 0 = none). 0 or the errors of finding it. */
+int  vfs_volume_serial(const char *path, uint32_t *out);
 /* Write all cached data of every filesystem to its disk. */
 int  vfs_sync_all(void);
 /* Unmount everything (shutdown). Returns the number that failed. */

@@ -63,9 +63,15 @@ static int show_status(void)
     struct security_place places[SECURITY_PLACES_MAX];
     long n = security_places(places, SECURITY_PLACES_MAX);
     for (long i = 0; i < n && i < SECURITY_PLACES_MAX; i++)
-        printf("  %-17s (on %s%s)\n", places[i].path,
-               places[i].device[0] ? places[i].device : "memory",
+    {
+        char volume[24] = "";
+        if (places[i].volume != 0)      /* the volume's serial, as Windows shows it */
+            snprintf(volume, sizeof volume, ", volume %04X-%04X", places[i].volume >> 16,
+                     places[i].volume & 0xFFFF);
+        printf("  %-17s (on %s%s%s)\n", places[i].path,
+               places[i].device[0] ? places[i].device : "memory", volume,
                (places[i].flags & SECURITY_ALLOW_REMOVABLE) ? ", a removable disk" : "");
+    }
     printf("Refused since boot: %u program start(s). 'security log' (root) shows them.\n",
            s.exec_refused);
     return 0;

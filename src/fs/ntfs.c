@@ -117,6 +117,7 @@ struct volume {
     struct attr mft;                            /* $MFT's $DATA */
     uint16_t *upcase;                           /* 65536 entries, or NULL */
     char     label[32];
+    uint32_t serial;                /* the low half of the 64-bit serial (boot + 0x48) */
     int64_t  free_clusters;                     /* -1: not counted yet */
     uint8_t *cluster;                           /* one cluster of scratch */
 };
@@ -1215,6 +1216,7 @@ int ntfs_mount(struct block_device *dev, struct filesystem **out)
     v->cluster_size = sectors_per_cluster * SECTOR_SIZE;
     v->total_clusters = get64(boot + 0x28) / sectors_per_cluster;
     v->mft_lcn = get64(boot + 0x30);
+    v->serial = (uint32_t)get64(boot + 0x48);
     v->record_size = record_bytes((int8_t)boot[0x40], v->cluster_size);
     v->index_block_size = record_bytes((int8_t)boot[0x44], v->cluster_size);
     v->free_clusters = -1;
@@ -1310,6 +1312,7 @@ int ntfs_mount(struct block_device *dev, struct filesystem **out)
     }
     vfs_filesystem_init(fs, &ntfs_ops, "ntfs", v);
     fs->device = dev;
+    fs->volume_serial = v->serial;
     fs->read_only = true;
     /* Mounted means "in use", as for FAT: while it is, the device can't
      * be unregistered, repartitioned or formatted - a rescan of the disk

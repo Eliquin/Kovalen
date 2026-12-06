@@ -66,6 +66,7 @@ struct volume {
     uint64_t bitmap_size;
     uint16_t *upcase;                   /* 65536 entries, or NULL: ASCII only */
     char     label[32];
+    uint32_t serial;                /* VolumeSerialNumber (boot + 0x64) */
     int64_t  free_clusters;             /* -1: not counted yet */
     /* One FAT sector and one cluster, cached. */
     uint8_t  fat_buffer[SECTOR_SIZE];
@@ -674,6 +675,7 @@ static int parse_boot_sector(const uint8_t *boot, uint64_t device_sectors, struc
     v->cluster_size = 1u << v->cluster_shift;
     uint64_t length = get64(boot + 0x48);
     v->fat_sector = get32(boot + 0x50);
+    v->serial = get32(boot + 0x64);
     v->heap_sector = get32(boot + 0x58);
     v->cluster_count = get32(boot + 0x5C);
     v->root_cluster = get32(boot + 0x60);
@@ -759,6 +761,7 @@ int exfat_mount(struct block_device *dev, struct filesystem **out)
     }
     vfs_filesystem_init(fs, &exfat_ops, "exfat", v);
     fs->device = dev;
+    fs->volume_serial = v->serial;
     fs->read_only = true;
     /* Mounted means "in use", as for FAT: while it is, the device can't
      * be unregistered, repartitioned or formatted - a rescan of the disk
