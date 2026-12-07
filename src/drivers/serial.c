@@ -14,6 +14,7 @@
  */
 #include <stdint.h>
 #include "arch/x86_64/io.h"
+#include "drivers/driver_list.h"
 #include <stdbool.h>
 #include "drivers/serial.h"
 
@@ -84,6 +85,7 @@ void serial_init(void)
     fifo_depth = (inb(COM1 + REG_FIFO_CTRL) & 0xC0) == 0xC0 ? FIFO_DEPTH : 1;
     fifo_room = 0;
     present = true;
+    driver_attach(DRIVER_SERIAL, "COM1");
 }
 
 /*

@@ -37,6 +37,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "drivers/nvme.h"
+#include "drivers/driver_list.h"
 #include "drivers/pci.h"
 #include "abi/hwinfo.h"
 #include "drivers/pci_msi.h"
@@ -933,8 +934,14 @@ size_t nvme_init(void)
         const struct pci_device *pci = pci_find_class(0x01, 0x08, 0x02, i);
         if (pci == NULL)
             break;
-        if (setup(pci))
+        char where[16];
+        driver_pci_name(pci, where);
+        if (setup(pci)) {
             working++;
+            driver_attach(DRIVER_NVME, where);
+        } else {
+            driver_fail(DRIVER_NVME, where, "could not be started (the kernel log says why)");
+        }
     }
     return working;
 }

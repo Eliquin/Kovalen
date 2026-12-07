@@ -45,6 +45,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include "drivers/usb/xhci.h"
+#include "drivers/driver_list.h"
 #include "drivers/usb/hid.h"
 #include "drivers/usb/msc.h"
 #include "sync/mutex.h"
@@ -1173,6 +1174,9 @@ static bool attach(struct xhci *x, uint32_t port)
     input_devices_add(devices);
     klog_ok("USB %s: %04x:%04x on port %u, %s", what, d->vendor, d->product, port,
             speed_name(speed));
+    char id[16];
+    ksnprintf(id, sizeof id, "%04x:%04x", d->vendor, d->product);
+    driver_attach(DRIVER_USB_HID, id);
     return true;
 
 fail:
@@ -1189,6 +1193,11 @@ static void detach(struct xhci *x, uint32_t port)
     if (d == NULL)
         return;
     klog_info("USB: device %04x:%04x on port %u unplugged", d->vendor, d->product, port);
+    if (d->hid_count > 0) {
+        char id[16];
+        ksnprintf(id, sizeof id, "%04x:%04x", d->vendor, d->product);
+        driver_detach(DRIVER_USB_HID, id);
+    }
     command(x, 0, TRB_TYPE(TRB_DISABLE_SLOT) | (uint32_t)d->slot << 24, NULL);
     device_free(x, d);
 }
@@ -1573,13 +1582,17 @@ static int xhci_thread(void *argument)
 {
     struct xhci *x = argument;
     mutex_lock(&x->lock);
+    char where[16];
+    driver_pci_name(x->pci, where);
     if (!start(x)) {
         /* start() gave back what was safe. Nothing else knows x (no
          * device was attached, so no disk thread holds it). */
         mutex_unlock(&x->lock);
         kfree(x);
+        driver_fail(DRIVER_XHCI, where, "could not be started (the kernel log says why)");
         return 1;
     }
+    driver_attach(DRIVER_XHCI, where);
     uint32_t slot = __atomic_fetch_add(&running_count, 1, __ATOMIC_ACQ_REL);
     if (slot < CONTROLLERS_MAX)
         __atomic_store_n(&running[slot], x, __ATOMIC_RELEASE);

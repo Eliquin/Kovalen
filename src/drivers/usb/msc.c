@@ -21,6 +21,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "drivers/usb/msc.h"
+#include "drivers/driver_list.h"
 #include "block/block.h"
 #include "fs/storage.h"
 #include "sched/thread.h"
@@ -375,8 +376,10 @@ void msc_run(const struct msc_transport *t)
     d->t = t;
     if (!probe(d, what)) {
         kfree(d);
+        driver_fail(DRIVER_USB_STORAGE, what, "did not answer as a disk (the kernel log says why)");
         return;
     }
+    driver_attach(DRIVER_USB_STORAGE, d->dev.name);
     storage_hotplug();
 
     /* Until it is unplugged. */
@@ -394,5 +397,6 @@ void msc_run(const struct msc_transport *t)
         told = true;
         thread_sleep_ms(1000);
     }
+    driver_detach(DRIVER_USB_STORAGE, d->dev.name);
     kfree(d);
 }

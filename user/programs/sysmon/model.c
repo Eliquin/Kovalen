@@ -585,6 +585,79 @@ void services_summary(const struct init_service_brief *list, uint32_t count, uin
         snprintf(out + used, size - used, " (%u of %u shown)", count, total);
 }
 
+/* -------------------------------------------------------------- drivers -- */
+
+const char *driver_state_name(uint8_t state)
+{
+    switch (state) {
+    case HWINFO_DRIVER_RUNNING: return "Running";
+    case HWINFO_DRIVER_FAILED:  return "Failed";
+    case HWINFO_DRIVER_OFF:     return "Turned off";
+    case HWINFO_DRIVER_UNUSED:  return "Not used";
+    }
+    return "Unknown";
+}
+
+const char *driver_kind_name(uint8_t kind)
+{
+    switch (kind) {
+    case HWINFO_DRIVER_STORAGE:     return "Storage";
+    case HWINFO_DRIVER_INPUT:       return "Input";
+    case HWINFO_DRIVER_NETWORK:     return "Network";
+    case HWINFO_DRIVER_SOUND:       return "Sound";
+    case HWINFO_DRIVER_DISPLAY:     return "Display";
+    case HWINFO_DRIVER_BUS:         return "Buses";
+    case HWINFO_DRIVER_SYSTEM:      return "System";
+    case HWINFO_DRIVER_FILE_SYSTEM: return "File systems";
+    }
+    return "Other";
+}
+
+void driver_devices_text(const struct hwinfo_driver *d, char *out, size_t size)
+{
+    if (size == 0)
+        return;
+    out[0] = '\0';
+    if (d->state == HWINFO_DRIVER_FAILED || d->state == HWINFO_DRIVER_OFF) {
+        snprintf(out, size, "%s", d->message[0] ? d->message : "no reason given");
+        return;
+    }
+    if (d->devices == 0) {
+        snprintf(out, size, "no device for it");
+        return;
+    }
+    size_t named = d->devices < HWINFO_DRIVER_DEVICES_MAX ? d->devices
+                                                          : HWINFO_DRIVER_DEVICES_MAX;
+    size_t used = 0;
+    for (size_t i = 0; i < named && used < size; i++)
+        used += snprintf(out + used, size - used, "%s%s", i == 0 ? "" : ", ",
+                         d->device[i][0] ? d->device[i] : "?");
+    if (d->devices > named && used < size)
+        snprintf(out + used, size - used, " and %u more", (unsigned)(d->devices - named));
+}
+
+void drivers_summary(const struct hwinfo_driver *list, uint32_t count, char *out, size_t size)
+{
+    static const uint8_t order[] = { HWINFO_DRIVER_RUNNING, HWINFO_DRIVER_FAILED,
+                                     HWINFO_DRIVER_OFF, HWINFO_DRIVER_UNUSED };
+    if (size == 0)
+        return;
+    size_t used = snprintf(out, size, "%u driver%s", count, count == 1 ? "" : "s");
+    bool first = true;
+    for (size_t k = 0; k < sizeof order / sizeof order[0] && used < size; k++) {
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < count; i++)
+            n += list[i].state == order[k];
+        if (n == 0)
+            continue;
+        char state[24];
+        strlcpy(state, driver_state_name(order[k]), sizeof state);
+        state[0] = (char)(state[0] | 0x20);             /* "running", "not used" */
+        used += snprintf(out + used, size - used, "%s%u %s", first ? ": " : ", ", n, state);
+        first = false;
+    }
+}
+
 /* ------------------------------------------------------- boot security -- */
 
 /* Is `word` one of the space-separated words of `line`? */
@@ -604,8 +677,39 @@ static bool option_has(const char *line, const char *word)
     return false;
 }
 
+/* What each boot option the kernel reads does, in a person's words. */
+static const struct {
+    const char *word, *meaning;
+} option_meanings[] = {
+    { "usbdisk=rw",      "writing to USB disks" },
+    { "nvme=rw",         "writing to NVMe disks" },
+    { "console",         "console only (no desktop)" },
+    { "rescue",          "the rescue console" },
+    { "initk=off",       "no services (rescue console)" },
+    { "iommu=off",       "DMA isolation off" },
+    { "iommu=lax",       "DMA isolation lax for devices without a driver" },
+    { "intremap=off",    "no interrupt remapping" },
+    { "msi=off",         "interrupts by line, not by message" },
+    { "efivars=off",     "not asking the firmware about Secure Boot" },
+    { "securityk=off",   "the security service off" },
+    { "securityd=off",   "the security service off" },
+    { "service.securityk=off", "the security service off" },
+    { "timer=pit",       "the old PIT timer" },
+    { "timer=periodic",  "a periodic timer" },
+    { "timer=lapic",     "the local APIC timer" },
+    { "timer=nodeadline", "no TSC-deadline timer" },
+    { "usbhid=report",   "USB keyboards and mice in report mode" },
+    { "nopause",         "no pause on boot messages" },
+    { "bootpause=always", "a pause at every boot" },
+    { "bootpause=never", "no pause on boot messages" },
+    { "bootpause=failures", "a pause only for failures" },
+    { "selftest",        "the kernel's self-tests" },
+};
+
 void boot_options_text(const struct hwinfo_system *sy, char *out, size_t size)
 {
+    if (size == 0)
+        return;
     const char *o = sy->boot_options;
     while (*o == ' ')
         o++;
@@ -617,18 +721,31 @@ void boot_options_text(const struct hwinfo_system *sy, char *out, size_t size)
         snprintf(out, size, "normal (no boot options)");
         return;
     }
-    /* The boot menu's entries (limine.conf). */
-    const char *entry =
-        option_has(o, "msi=off") && option_has(o, "intremap=off") ? "safe mode"
-        : option_has(o, "usbdisk=rw")  ? "writing to USB disks"
-        : option_has(o, "console")     ? "console only"
-        : option_has(o, "iommu=off")   ? "DMA isolation off"
-        : option_has(o, "efivars=off") ? "not asking the firmware about Secure Boot"
-                                       : NULL;
-    if (entry != NULL)
-        snprintf(out, size, "%s (%s)", entry, o);
-    else
-        snprintf(out, size, "%s", o);
+    /* The boot menu's safe mode (limine.conf) is named as one thing. */
+    bool safe = option_has(o, "msi=off") && option_has(o, "intremap=off");
+    size_t used = 0;
+    if (safe)
+        used += snprintf(out + used, size - used, "safe mode");
+    for (size_t i = 0; i < sizeof option_meanings / sizeof option_meanings[0] && used < size;
+         i++) {
+        const char *w = option_meanings[i].word;
+        if (!option_has(o, w))
+            continue;
+        if (safe && (strcmp(w, "msi=off") == 0 || strcmp(w, "intremap=off") == 0 ||
+                     strcmp(w, "timer=periodic") == 0))
+            continue;
+        /* One meaning once (securityk=off and securityd=off say the same). */
+        bool said = false;
+        for (size_t j = 0; j < i; j++)
+            said |= strcmp(option_meanings[j].meaning, option_meanings[i].meaning) == 0 &&
+                    option_has(o, option_meanings[j].word);
+        if (said)
+            continue;
+        used += snprintf(out + used, size - used, "%s%s", used == 0 ? "" : "; ",
+                         option_meanings[i].meaning);
+    }
+    if (used < size)
+        snprintf(out + used, size - used, used == 0 ? "%s" : " (%s)", o);
 }
 
 enum severity boot_security(const struct hwinfo_system *sy, char *value, size_t value_size,

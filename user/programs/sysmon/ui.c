@@ -229,6 +229,14 @@ void icon_page(struct gfx_surface *s, enum page p, int32_t x, int32_t y, int32_t
         LINE(11.5f, 10.5f, 11.5f, 8.2f, 1.1f);
         LINE(11.5f, 10.5f, 13.2f, 10.5f, 1.1f);
         break;
+    case PAGE_DRIVERS:                  /* a plug: two prongs, a body, a cord */
+        LINE(6, 1.5f, 6, 5, 1.4f);
+        LINE(10, 1.5f, 10, 5, 1.4f);
+        gfx_draw_round_rect(s, gfx_rect_make((int32_t)SX(3.5f), (int32_t)SY(5), (int32_t)(9 * k),
+                                             (int32_t)(5.5f * k)), 2, 1, color);
+        LINE(8, 10.5f, 8, 12.5f, 1.3f);
+        LINE(8, 12.5f, 11.5f, 14.5f, 1.3f);
+        break;
     case PAGE_SERVICES:                 /* a gear: eight teeth on a ring */
         gfx_draw_circle(s, SX(8), SY(8), 4.4f * k, 1.3f, color);
         gfx_fill_circle(s, SX(8), SY(8), 1.6f * k, color);

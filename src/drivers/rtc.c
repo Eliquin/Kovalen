@@ -48,6 +48,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "drivers/rtc.h"
+#include "drivers/driver_list.h"
 #include "drivers/timer.h"
 #include "arch/x86_64/io.h"
 #include "sync/spinlock.h"
@@ -211,6 +212,7 @@ void rtc_init(void)
     struct date_time dt;
     if (rtc_read(&dt) != 0) {
         klog_warn("Real-time clock unreadable; the date is unknown");
+        driver_fail(DRIVER_RTC, "CMOS clock", "unreadable; the date is unknown");
         return;
     }
     uint64_t flags = spin_lock_irqsave(&clock_lock);
@@ -223,6 +225,7 @@ void rtc_init(void)
     char text[TIME_STRING_SIZE];
     time_format(&dt, text);
     klog_ok("Real-time clock: %s", text);
+    driver_attach(DRIVER_RTC, "CMOS clock");
 }
 
 /* Read the chip again and make it the new starting point. Only one

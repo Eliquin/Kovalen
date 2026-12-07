@@ -7,6 +7,7 @@
  * isn't ours, so each is mapped (read-only) just while we read it.
  */
 #include "drivers/acpi.h"
+#include "drivers/driver_list.h"
 #include "abi/hwinfo.h"
 #include "boot/boot_info.h"
 #include "mm/vmm.h"
@@ -435,6 +436,7 @@ void acpi_init(void)
     uint64_t rsdp_physical = boot_info()->acpi_rsdp_physical;
     if (rsdp_physical == 0) {
         klog_warn("ACPI: no tables found; power-off won't work");
+        driver_fail(DRIVER_ACPI, "tables", "none found; power-off won't work");
         return;
     }
     struct acpi_rsdp *rsdp = vmm_map_physical(rsdp_physical, sizeof *rsdp, 0);
@@ -459,21 +461,27 @@ void acpi_init(void)
     vmm_unmap_physical(rsdp, sizeof *rsdp);
     if (!valid) {
         klog_warn("ACPI: the RSDP is damaged");
+        driver_fail(DRIVER_ACPI, "tables", "the RSDP is damaged");
         return;
     }
     klog_ok("ACPI %s tables from \"%s\"", revision >= 2 ? "2.0+" : "1.0", oem);
+    char what[24];
+    ksnprintf(what, sizeof what, "ACPI %s \"%s\"", revision >= 2 ? "2.0+" : "1.0", oem);
+    driver_attach(DRIVER_ACPI, what);
     klog_detail("Tables: %s", tables[0] ? tables : "(none)");
 
     uint32_t fadt_length;
     struct acpi_header *fadt = map_table(fadt_physical, &fadt_length);
     if (fadt == NULL) {
         klog_warn("ACPI: no FADT; power-off won't work");
+        driver_fail(DRIVER_ACPI, "FADT", "missing; power-off won't work");
         return;
     }
     if (fadt_length < FADT_MIN_LENGTH) {
         klog_warn("ACPI: the FADT is too short (%u bytes); power-off won't work",
                   fadt_length);
         unmap_table(fadt, fadt_length);
+        driver_fail(DRIVER_ACPI, "FADT", "too short; power-off won't work");
         return;
     }
     const uint8_t *f = (const uint8_t *)fadt;

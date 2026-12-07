@@ -38,6 +38,7 @@
  *     below 4 GiB, whatever memory the caller passed in.
  */
 #include "drivers/ahci.h"
+#include "drivers/driver_list.h"
 #include "drivers/pci.h"
 #include "drivers/timer.h"
 #include "block/block.h"
@@ -793,8 +794,14 @@ size_t ahci_init(void)
         const struct pci_device *pci = pci_find_class(0x01, 0x06, 0x01, n);
         if (pci == NULL)
             break;
-        if (setup_controller(pci))
+        char where[16];
+        driver_pci_name(pci, where);
+        if (setup_controller(pci)) {
             working++;
+            driver_attach(DRIVER_AHCI, where);
+        } else {
+            driver_fail(DRIVER_AHCI, where, "could not be started (the kernel log says why)");
+        }
     }
     return working;
 }

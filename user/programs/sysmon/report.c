@@ -161,6 +161,7 @@ size_t report_build(const struct snapshot *snap, const struct inventory *inv,
         return 0;
     out[0] = '\0';
     char text[160], a[40], b[40], c[40], d[40];
+    char line[200];             /* a summary line */
     put(&w, "Kovalen System Monitor report\n");
     put(&w, "=============================\n");
     if (snap == NULL) {
@@ -271,6 +272,45 @@ size_t report_build(const struct snapshot *snap, const struct inventory *inv,
         }
         if (snap->irq_source_total > snap->irq_source_count)
             put(&w, "  (%u more not listed)\n", snap->irq_source_total - snap->irq_source_count);
+    }
+
+    heading(&w, "Drivers");
+    if (!snap->drivers_valid) {
+        put(&w, "Not available: this kernel does not answer HWINFO_DRIVERS.\n");
+    } else {
+        drivers_summary(snap->drivers, snap->driver_count, line, sizeof line);
+        put(&w, "%s\n", line);
+        for (uint32_t i = 0; i < snap->driver_count; i++) {
+            const struct hwinfo_driver *d = &snap->drivers[i];
+            char devices[160];
+            driver_devices_text(d, devices, sizeof devices);
+            put(&w, "  %-10s %-12s %-10s %-44s %s\n", d->name, driver_kind_name(d->kind),
+                driver_state_name(d->state), d->what, devices);
+            if (d->state == HWINFO_DRIVER_RUNNING && d->failures > 0)
+                put(&w, "  %-10s %u device(s) could not be started; the last: %s\n", "",
+                    d->failures, d->message);
+        }
+    }
+
+    heading(&w, "Services");
+    if (!snap->services_read) {
+        put(&w, "Not asked yet.\n");
+    } else if (snap->services_error == -ENOENT) {
+        put(&w, "No service manager: initk is not running (a rescue boot or the kernel's "
+            "tests).\n");
+    } else if (snap->services_error < 0) {
+        put(&w, "initk could not be asked: %s.\n", error_name(snap->services_error));
+    } else {
+        services_summary(snap->services, snap->service_count, snap->service_total, line,
+                         sizeof line);
+        put(&w, "%s\n", line);
+        for (uint32_t i = 0; i < snap->service_count; i++) {
+            const struct init_service_brief *sv = &snap->services[i];
+            put(&w, "  %-16s %-10s %3u restart%s%s%s\n", sv->name, init_state_text(sv->state),
+                sv->restarts, sv->restarts == 1 ? " " : "s",
+                (sv->flags & INIT_SERVICE_CRITICAL) ? "  critical" : "",
+                (sv->flags & INIT_SERVICE_PROTECTED) ? "  protected" : "");
+        }
     }
 
     heading(&w, "Inventory");

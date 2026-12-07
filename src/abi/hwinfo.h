@@ -32,6 +32,10 @@
  *                                                           corrected machine checks, lockups,
  *                                                           hung threads, interrupt storms,
  *                                                           NVMe critical warnings)
+ *   HWINFO_DRIVERS      struct hwinfo_drivers      0        every driver built into the
+ *                                                           kernel: what it is for, the
+ *                                                           devices it runs, whether it
+ *                                                           failed or was turned off
  *
  * GROWING WITHOUT BREAKING
  * Every answer but HWINFO_LOG starts with a struct hwinfo_header whose
@@ -102,7 +106,8 @@
 #define HWINFO_SYSTEM       7u
 #define HWINFO_LOG          8u
 #define HWINFO_WATCHDOG     9u
-#define HWINFO_OP_COUNT     10u
+#define HWINFO_DRIVERS      10u
+#define HWINFO_OP_COUNT     11u
 
 #define HWINFO_LOG_MAX      (160u * 1024u)      /* bytes HWINFO_LOG returns at most */
 
@@ -687,5 +692,57 @@ _Static_assert(sizeof(struct hwinfo_system) == HWINFO_SYSTEM_V3_SIZE + 8 * HWINF
 #define HWINFO_BOOT_HASH_NONE          0u   /* no list of hashes on the stick */
 #define HWINFO_BOOT_HASH_OK            1u   /* every file matched            */
 #define HWINFO_BOOT_HASH_FAILED        2u   /* some left out                 */
+
+/* -------------------------------------------------------------- drivers -- */
+
+/*
+ * The drivers built into the kernel (src/drivers/driver_list.c): each
+ * tells the list when it takes a device, lets one go (a stick pulled
+ * out) or could not start one, so this is what happened, not a guess
+ * from the device's class. A file system counts its mounted volumes as
+ * its devices.
+ */
+#define HWINFO_DRIVERS_MAX          32
+#define HWINFO_DRIVER_DEVICES_MAX   4
+
+/* hwinfo_driver.kind */
+#define HWINFO_DRIVER_STORAGE       1u      /* disk controllers, USB disks     */
+#define HWINFO_DRIVER_INPUT         2u      /* keyboards, mice                 */
+#define HWINFO_DRIVER_NETWORK       3u
+#define HWINFO_DRIVER_SOUND         4u
+#define HWINFO_DRIVER_DISPLAY       5u
+#define HWINFO_DRIVER_BUS           6u      /* USB controllers                 */
+#define HWINFO_DRIVER_SYSTEM        7u      /* clock, ACPI, IOMMU, serial port */
+#define HWINFO_DRIVER_FILE_SYSTEM   8u
+
+/* hwinfo_driver.state */
+#define HWINFO_DRIVER_UNUSED        0u      /* built in; no device for it      */
+#define HWINFO_DRIVER_RUNNING       1u      /* runs `devices` devices          */
+#define HWINFO_DRIVER_FAILED        2u      /* found a device, couldn't start it
+                                               (and runs none): `message` says why */
+#define HWINFO_DRIVER_OFF           3u      /* turned off (a boot option):
+                                               `message` says which            */
+
+struct hwinfo_driver {
+    char     name[16];                      /* "ahci"                          */
+    char     what[48];                      /* "SATA disks (AHCI)"             */
+    uint8_t  kind;                          /* HWINFO_DRIVER_* kind            */
+    uint8_t  state;                         /* HWINFO_DRIVER_* state           */
+    uint16_t devices;                       /* devices it runs now             */
+    uint32_t failures;                      /* devices it couldn't start, ever */
+    uint64_t since_ms;                      /* uptime at its first device; 0   */
+    char     device[HWINFO_DRIVER_DEVICES_MAX][24];  /* "00:17.0", "usb0"; the first ones */
+    char     message[96];                   /* the last failure, or why it's off */
+};
+_Static_assert(sizeof(struct hwinfo_driver) == 272, "struct hwinfo_driver is ABI");
+
+struct hwinfo_drivers {
+    struct hwinfo_header h;
+    uint32_t count;
+    uint32_t reserved;
+    struct hwinfo_driver drivers[HWINFO_DRIVERS_MAX];
+};
+_Static_assert(sizeof(struct hwinfo_drivers) == 24 + 272 * HWINFO_DRIVERS_MAX,
+               "struct hwinfo_drivers is ABI");
 
 #endif

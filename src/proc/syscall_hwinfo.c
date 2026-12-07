@@ -17,6 +17,8 @@
 #include "drivers/sensors/watchdog.h"
 #include "mm/kheap.h"
 #include "lib/klog.h"
+#include "drivers/driver_list.h"
+#include "fs/storage.h"
 #include "lib/errno.h"
 #include "lib/string.h"
 
@@ -33,6 +35,7 @@ static size_t answer_size(uint64_t op)
     case HWINFO_INTERRUPTS: return sizeof(struct hwinfo_interrupts);
     case HWINFO_SYSTEM:     return sizeof(struct hwinfo_system);
     case HWINFO_WATCHDOG:   return sizeof(struct hwinfo_watchdog);
+    case HWINFO_DRIVERS:    return sizeof(struct hwinfo_drivers);
     }
     return 0;
 }
@@ -98,6 +101,10 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
     case HWINFO_INTERRUPTS: inventory_interrupts(answer); break;
     case HWINFO_SYSTEM:     inventory_system(answer); break;
     case HWINFO_WATCHDOG:   watchdog_read(answer); break;
+    case HWINFO_DRIVERS:
+        driver_list_report(answer);
+        storage_driver_report(answer);
+        break;
     }
     if (rc < 0)
         return rc;

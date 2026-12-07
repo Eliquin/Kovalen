@@ -2,6 +2,7 @@
  * storage.c - mounting the disks' filesystems. See storage.h.
  */
 #include "fs/storage.h"
+#include "drivers/driver_list.h"
 #include "fs/vfs.h"
 #include "fs/fat.h"
 #include "fs/ntfs.h"
@@ -177,6 +178,37 @@ static uint32_t serial_of(struct block_device *dev, size_t kind)
         memcpy(&serial, boot + 0x64, 4);
     kfree(boot);
     return serial;
+}
+
+void storage_driver_report(struct hwinfo_drivers *out)
+{
+    /* fs_info.type is the file system's own name, as the driver list
+     * names its driver. */
+    static const char *const names[] = { "fat32", "ntfs", "exfat" };
+    mutex_lock(&storage_mutex);
+    struct block_device *devices[MAX_DEVICES];
+    size_t count = block_get_all(devices, MAX_DEVICES);
+    for (size_t i = 0; i < count; i++) {
+        char path[FILE_PATH_MAX];
+        struct fs_info info;
+        if (storage_mount_point(devices[i], path) < 0 || vfs_statfs(path, &info) < 0)
+            continue;
+        for (size_t k = 0; k < sizeof names / sizeof names[0]; k++) {
+            if (strcmp(info.type, names[k]) != 0)
+                continue;
+            for (uint32_t d = 0; d < out->count; d++) {
+                struct hwinfo_driver *e = &out->drivers[d];
+                if (strcmp(e->name, names[k]) != 0)
+                    continue;
+                if (e->devices < HWINFO_DRIVER_DEVICES_MAX)
+                    strlcpy(e->device[e->devices], path, sizeof e->device[0]);
+                e->devices++;
+                e->state = HWINFO_DRIVER_RUNNING;
+            }
+        }
+    }
+    block_put_all(devices, count);
+    mutex_unlock(&storage_mutex);
 }
 
 uint32_t storage_volume_serial(struct block_device *dev)

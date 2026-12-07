@@ -16,6 +16,7 @@
  * interrupt routing still gets its packets in good time.
  */
 #include "drivers/net/netdev.h"
+#include "drivers/driver_list.h"
 #include "net/service.h"
 #include "drivers/pci.h"
 #include "drivers/timer.h"
@@ -292,9 +293,20 @@ void netdev_init(void)
         const struct pci_device *pci = pci_device_at(i);
         if (pci->class_code != 0x02)
             continue;
+        static const enum driver_id ids[] = { DRIVER_E1000, DRIVER_RTL8168, DRIVER_IWLWIFI };
         int result = 0;
-        for (size_t p = 0; p < sizeof probes / sizeof probes[0] && result == 0; p++)
+        size_t p = 0;
+        for (; p < sizeof probes / sizeof probes[0]; p++) {
             result = probes[p](pci);
+            if (result != 0)
+                break;
+        }
+        char where[16];
+        driver_pci_name(pci, where);
+        if (result > 0)
+            driver_attach(ids[p], where);
+        else if (result < 0)
+            driver_fail(ids[p], where, "could not be started (the kernel log says why)");
         if (result == 0)
             note_unsupported(pci);
         else if (result < 0)

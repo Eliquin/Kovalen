@@ -40,6 +40,7 @@
  */
 #include <stdarg.h>
 #include "net/wifi/wifi.h"
+#include "drivers/driver_list.h"
 #include "net/wifi/wifi_log.h"
 #include "net/wifi/ieee80211.h"
 #include "net/service.h"
@@ -203,6 +204,7 @@ static struct {
     bool failed;
     char device_message[80];
     bool device_problem, firmware_missing, starting;
+    bool driver_failed;             /* told the driver list (driver_list.h) */
 } sta = {
     .lock = SPINLOCK_INIT("wifi"),
     .wake = WAIT_QUEUE_INIT(sta.wake, "wifi"),
@@ -1700,11 +1702,24 @@ static void start_device(void)
         }
         wifi_log(KLOG_FAIL, "%s is not usable: %s. The rest of the system is not affected.",
                  hw->name, sta.device_message);
+        /* The driver took the card (netdev) but can't run it. */
+        enum driver_id id = driver_named(hw->driver);
+        if (id != DRIVER_COUNT && !sta.driver_failed) {
+            sta.driver_failed = true;
+            driver_detach(id, hw->location);
+            driver_fail(id, hw->location, sta.device_message);
+        }
         publish();
         return;
     }
     sta.device_ok = true;
     sta.radio_on = true;
+    if (sta.driver_failed) {                    /* it runs again */
+        sta.driver_failed = false;
+        enum driver_id id = driver_named(hw->driver);
+        if (id != DRIVER_COUNT)
+            driver_attach(id, hw->location);
+    }
     sta.device_message[0] = '\0';
     wifi_log(KLOG_OK, "%s is ready (MAC " MAC_FMT ")", hw->name, MAC_ARGS(hw->mac));
     memcpy(sta.dev.mac, hw->mac, 6);

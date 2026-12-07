@@ -55,6 +55,7 @@
  * counters, so the fault thread and the tests never wait on a table change.
  */
 #include "drivers/iommu/iommu.h"
+#include "drivers/driver_list.h"
 #include "drivers/iommu/dmar.h"
 #include "drivers/iommu/iommu_pt.h"
 #include "drivers/iommu/iommu_ir.h"
@@ -1498,6 +1499,7 @@ void iommu_init(void)
 {
     if (boot_cmdline_has("iommu=off")) {
         klog_info("DMA isolation: off (iommu=off on the command line)");
+        driver_off(DRIVER_IOMMU, "iommu=off on the command line");
         return;
     }
     uint32_t length = 0;
@@ -1510,6 +1512,7 @@ void iommu_init(void)
     acpi_table_unmap(table, length);
     if (problem != NULL) {
         klog_warn("DMA isolation: off - the DMAR table is refused: %s", problem);
+        driver_fail(DRIVER_IOMMU, "DMAR table", problem);
         return;
     }
     klog_detail("DMAR: %zu IOMMU unit(s), %zu reserved memory region(s)%s%s", dmar.unit_count,
@@ -1548,6 +1551,7 @@ void iommu_init(void)
                 vmm_unmap_physical((void *)u->regs, u->regs_size);
             u->regs = NULL;
             klog_warn("IOMMU %s left off: %s", u->name, problem);
+            driver_fail(DRIVER_IOMMU, u->name, problem);
             continue;
         }
         on++;
@@ -1583,6 +1587,9 @@ void iommu_init(void)
         thread_detach(t);
     else
         klog_warn("IOMMU: no thread to read faults; they are only counted when asked");
+    for (size_t i = 0; i < unit_count; i++)
+        if (!units[i].refused)
+            driver_attach(DRIVER_IOMMU, units[i].name);
     klog_ok("DMA isolation: on - %zu IOMMU unit(s) translate; each driver's device will "
             "reach only its own memory", on);
     if (boot_cmdline_has("iommu=lax"))

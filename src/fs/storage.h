@@ -78,6 +78,10 @@ int  storage_forget(struct block_device *disk);
 /* The serial number of the volume on DEV, as Windows shows it in two
  * halves (1A2B-3C4D); 0 if it has none or isn't a volume we can read. */
 uint32_t storage_volume_serial(struct block_device *dev);
+/* SYS_HWINFO HWINFO_DRIVERS: the file systems' entries get the volumes
+ * mounted with them now, by their folders. */
+struct hwinfo_drivers;
+void storage_driver_report(struct hwinfo_drivers *out);
 
 /*
  * For the disk manager (fs/diskman.c), which does several steps that must

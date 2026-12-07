@@ -46,10 +46,10 @@ struct app app;
 #define WINDOW_H_DEFAULT 700
 
 static const char *const page_names[PAGE_COUNT] = {
-    "Summary", "Sensors", "Devices", "Diagnostics", "Events", "Services",
+    "Summary", "Sensors", "Devices", "Diagnostics", "Events", "Drivers", "Services",
 };
 static const char *const page_keys[PAGE_COUNT] = {
-    "summary", "sensors", "devices", "diagnostics", "events", "services",
+    "summary", "sensors", "devices", "diagnostics", "events", "drivers", "services",
 };
 
 enum { BUTTON_NONE = -1, BUTTON_RESET, BUTTON_COPY, BUTTON_SAVE, BUTTON_CLOSE };
@@ -285,6 +285,7 @@ static void draw_content(struct gfx_surface *s, const struct layout *l)
     case PAGE_DEVICES:     devices_draw(s, l); break;
     case PAGE_DIAGNOSTICS: diagnostics_draw(s, l); break;
     case PAGE_EVENTS:      events_draw(s, l); break;
+    case PAGE_DRIVERS:     drivers_draw(s, l); break;
     case PAGE_SERVICES:    services_draw(s, l); break;
     case PAGE_COUNT:       break;
     }
@@ -368,7 +369,8 @@ static void on_key(const struct input_event *e)
     case PAGE_SERVICES: used = services_key(&l, e); break;
     default: {
         int64_t *scroll = app.page == PAGE_SUMMARY ? &app.summary_scroll
-                        : app.page == PAGE_DIAGNOSTICS ? &app.diag_scroll : &app.events_scroll;
+                        : app.page == PAGE_DIAGNOSTICS ? &app.diag_scroll
+                        : app.page == PAGE_DRIVERS ? &app.drivers_scroll : &app.events_scroll;
         int64_t step = e->key == KEY_DOWN ? 40 : e->key == KEY_UP ? -40
                      : e->key == KEY_PAGE_DOWN ? l.body.h - 40 : e->key == KEY_PAGE_UP ? 40 - l.body.h
                      : e->key == KEY_HOME ? -((int64_t)1 << 40) : e->key == KEY_END ? (int64_t)1 << 40 : 0;
@@ -443,6 +445,7 @@ static void on_pointer(const struct input_event *e)
     case PAGE_DEVICES:     changed = devices_pointer(&l, e); break;
     case PAGE_DIAGNOSTICS: changed = diagnostics_pointer(&l, e); break;
     case PAGE_EVENTS:      changed = events_pointer(&l, e); break;
+    case PAGE_DRIVERS:     changed = drivers_pointer(&l, e); break;
     case PAGE_SERVICES:    changed = services_pointer(&l, e); break;
     case PAGE_COUNT:       break;
     }

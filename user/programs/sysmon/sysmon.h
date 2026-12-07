@@ -27,7 +27,7 @@
  *   ui.c         drawing pieces: icons, status dots, sparklines, graphs.
  *   main.c       the window, the navigation rail, the top bar, settings,
  *                and the event loop of the UI THREAD, which only draws.
- *   view_*.c     the pages: Summary, Sensors, Devices, Diagnostics, Events,
+ *   view_*.c     the pages: Summary, Sensors, Devices, Diagnostics, Events, Drivers,
  *                Services.
  *
  * VALUES
@@ -340,6 +340,11 @@ struct snapshot {
     char     service_asked[INIT_SERVICE_NAME_SIZE];
     int32_t  service_detail_error;
     struct init_service_status service_detail;
+    /* The kernel's drivers (HWINFO_DRIVERS): valid false on a kernel
+     * without the list. */
+    bool     drivers_valid;
+    uint32_t driver_count;
+    struct hwinfo_driver drivers[HWINFO_DRIVERS_MAX];
 };
 
 /* The hardware inventory: read once (and on "Refresh"), slow data. */
@@ -502,6 +507,16 @@ void nvme_warning_names(uint8_t bits, char *out, size_t size);
 const char *wd_kind_name(uint32_t kind);        /* "Hung thread", ...      */
 const char *irq_kind_name(uint8_t kind);        /* "MSI-X", ...            */
 
+/* ---- the drivers (HWINFO_DRIVERS) ---- */
+
+const char *driver_state_name(uint8_t state);   /* "Running", "Not used", ...  */
+const char *driver_kind_name(uint8_t kind);     /* "Storage", "Input", ...     */
+/* What a driver runs, for a list: "00:17.0, 00:1f.2 and 1 more", the
+ * failure, or "no device for it". */
+void driver_devices_text(const struct hwinfo_driver *d, char *out, size_t size);
+/* "14 drivers: 9 running, 1 failed, 4 not used". */
+void drivers_summary(const struct hwinfo_driver *list, uint32_t count, char *out, size_t size);
+
 /* ------------------------------------------------------------ selftest.c */
 
 int selftest_run(void);
@@ -509,7 +524,7 @@ int selftest_run(void);
 /* ---------------------------------------------------------------- ui ---- */
 
 enum page { PAGE_SUMMARY, PAGE_SENSORS, PAGE_DEVICES, PAGE_DIAGNOSTICS, PAGE_EVENTS,
-            PAGE_SERVICES, PAGE_COUNT };
+            PAGE_DRIVERS, PAGE_SERVICES, PAGE_COUNT };
 
 struct fonts {
     const struct gfx_font *small, *normal, *bold, *medium, *title, *mono;
@@ -588,6 +603,8 @@ struct app {
     int      device_hover;
     /* Diagnostics / Events / Summary pages. */
     int64_t  diag_scroll, events_scroll, summary_scroll;
+    /* Drivers page. */
+    int64_t  drivers_scroll;
     /* Services page. */
     int64_t  services_scroll;
     char     service_selected[INIT_SERVICE_NAME_SIZE];  /* "" none            */
@@ -611,6 +628,8 @@ void diagnostics_draw(struct gfx_surface *s, const struct layout *l);
 bool diagnostics_pointer(const struct layout *l, const struct input_event *e);
 void events_draw(struct gfx_surface *s, const struct layout *l);
 bool events_pointer(const struct layout *l, const struct input_event *e);
+void drivers_draw(struct gfx_surface *s, const struct layout *l);
+bool drivers_pointer(const struct layout *l, const struct input_event *e);
 void services_draw(struct gfx_surface *s, const struct layout *l);
 bool services_pointer(const struct layout *l, const struct input_event *e);
 bool services_key(const struct layout *l, const struct input_event *e);

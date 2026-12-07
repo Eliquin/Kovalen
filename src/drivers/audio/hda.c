@@ -52,6 +52,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "drivers/audio/hda.h"
+#include "drivers/driver_list.h"
 #include "drivers/audio/audio_device.h"
 #include "drivers/pci.h"
 #include "drivers/pci_msi.h"
@@ -818,8 +819,12 @@ struct audio_device *hda_probe(void)
         if (pci == NULL || !is_candidate(pci))
             continue;
         struct hda_controller *c = controller_probe(pci);
-        if (c == NULL)
+        if (c == NULL) {
+            char where[16];
+            driver_pci_name(pci, where);
+            driver_fail(DRIVER_HDA, where, "could not be started (the kernel log says why)");
             continue;
+        }
         if (best == NULL || codec_rank(c->codec) > codec_rank(best->codec)) {
             if (best != NULL)
                 controller_free(best);
@@ -830,17 +835,22 @@ struct audio_device *hda_probe(void)
     }
     if (best == NULL)
         return NULL;                            /* (audio.c says "no sound device") */
+    char where[16];
+    driver_pci_name(best->pci, where);
     if (best->codec == NULL) {
         klog_info("Sound: HD Audio found, but no codec with a usable output");
+        driver_fail(DRIVER_HDA, where, "no codec with a usable output");
         controller_free(best);
         return NULL;
     }
     if (!output_setup(best)) {
         klog_warn("Sound: could not set up the output stream");
+        driver_fail(DRIVER_HDA, where, "could not set up the output stream");
         controller_free(best);
         return NULL;
     }
     interrupts_setup(best);
+    driver_attach(DRIVER_HDA, where);
     playing = best;
     char outputs[64];
     dev_output_name(&best->device, false, outputs, sizeof outputs);

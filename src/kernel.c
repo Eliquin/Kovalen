@@ -51,6 +51,7 @@
 #include "arch/x86_64/idt.h"
 #include "arch/x86_64/pic.h"
 #include "drivers/serial.h"
+#include "drivers/driver_list.h"
 #include "drivers/screen.h"
 #include "drivers/timer.h"
 #include "drivers/usb/xhci.h"
@@ -417,6 +418,17 @@ static void input_devices_init(void)
     bool have_mouse = mouse_init();
     bool have_keyboard = keyboard_init();
     ps2_start();
+
+    if (have_keyboard)
+        driver_attach(DRIVER_PS2_KEYBOARD, "PS/2 port 1");
+    else if (ps2_port_exists(PS2_KEYBOARD))
+        driver_fail(DRIVER_PS2_KEYBOARD, "PS/2 port 1", "no keyboard answered");
+    if (have_mouse)
+        driver_attach(DRIVER_PS2_MOUSE, "PS/2 port 2");
+    else if (ps2_port_exists(PS2_MOUSE))
+        driver_fail(DRIVER_PS2_MOUSE, "PS/2 port 2", "no mouse answered");
+    if (have_mouse && vmmouse_active())
+        driver_attach(DRIVER_VMMOUSE, "VMware backdoor");
 
     if (have_keyboard) {
         const struct keymap *map = input_layout();
@@ -878,6 +890,14 @@ void kmain(void)
     if (boot->framebuffer_present && !have_screen)
         boot_info_set_screen_problem("the screen driver refused the graphics mode "
                                      "(too small for the text console?)");
+    if (have_screen) {
+        char mode[24];
+        ksnprintf(mode, sizeof mode, "%lu x %lu", boot->framebuffer_width,
+                  boot->framebuffer_height);
+        driver_attach(DRIVER_SCREEN, mode);
+    } else if (boot->framebuffer_present) {
+        driver_fail(DRIVER_SCREEN, "framebuffer", "the graphics mode is too small");
+    }
     if (!have_screen) {
         serial_write("[early boot] no usable screen: ");
         serial_write(boot->framebuffer_problem);

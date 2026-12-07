@@ -200,6 +200,8 @@ static struct hwinfo_interrupts irq_now, irq_prev;
 static bool irq_valid, irq_prev_valid;
 static struct hwinfo_watchdog wd;       /* the kernel watchdog            */
 static bool wd_valid;
+static struct hwinfo_drivers drivers_now;   /* the kernel's drivers       */
+static bool drivers_valid;
 static uint64_t irq_ms, irq_prev_ms;
 static struct hwinfo_nvme nvme[NVME_MAX];
 static char nvme_why[NVME_MAX][96];
@@ -352,6 +354,19 @@ static void read_raw(uint64_t now)
         wd.event_count = HWINFO_WD_EVENTS_MAX;
     for (uint32_t i = 0; wd_valid && i < wd.event_count; i++)
         TERMINATE(wd.events[i].text);
+    /* The drivers (an older kernel: -EINVAL, the page says so). */
+    rc = hwinfo(HWINFO_DRIVERS, &drivers_now, sizeof drivers_now, 0);
+    drivers_valid = answer_ok(rc, &drivers_now, sizeof drivers_now, why, sizeof why);
+    if (drivers_valid && drivers_now.count > HWINFO_DRIVERS_MAX)
+        drivers_now.count = HWINFO_DRIVERS_MAX;
+    for (uint32_t i = 0; drivers_valid && i < drivers_now.count; i++) {
+        struct hwinfo_driver *d = &drivers_now.drivers[i];
+        TERMINATE(d->name);
+        TERMINATE(d->what);
+        TERMINATE(d->message);
+        for (size_t k = 0; k < HWINFO_DRIVER_DEVICES_MAX; k++)
+            TERMINATE(d->device[k]);
+    }
     /* NVMe health, every disk until -ENODEV. */
     nvme_count = 0;
     for (uint32_t i = 0; i < NVME_MAX; i++) {
@@ -1150,6 +1165,9 @@ static void copy_services(struct snapshot *s)
     memcpy(s->service_asked, service_asked, sizeof s->service_asked);
     s->service_detail_error = service_detail_error;
     s->service_detail = service_detail;
+    s->drivers_valid = drivers_valid;
+    s->driver_count = drivers_valid ? drivers_now.count : 0;
+    memcpy(s->drivers, drivers_now.drivers, sizeof s->drivers[0] * s->driver_count);
 }
 
 /* ------------------------------------------------- publish and sample -- */

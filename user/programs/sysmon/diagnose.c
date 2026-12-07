@@ -497,6 +497,40 @@ static void check_watchdog(struct snapshot *s)
     }
 }
 
+static void check_drivers(struct snapshot *s)
+{
+    if (!s->drivers_valid) {
+        add(s, SEV_UNCHECKED, "Drivers", "Drivers", "This kernel does not answer "
+            "HWINFO_DRIVERS: which drivers started their devices is not known.");
+        return;
+    }
+    bool any = false;
+    uint32_t running = 0;
+    for (uint32_t i = 0; i < s->driver_count; i++) {
+        const struct hwinfo_driver *d = &s->drivers[i];
+        if (d->state == HWINFO_DRIVER_RUNNING)
+            running++;
+        if (d->state == HWINFO_DRIVER_FAILED) {
+            any = true;
+            char title[64];
+            snprintf(title, sizeof title, "%s could not start its device", d->name);
+            add(s, SEV_ATTENTION, "Drivers", title, "%s (%s). %s", d->what, d->message,
+                "The device is not used; the rest of the system is not affected.");
+        } else if (d->state == HWINFO_DRIVER_RUNNING && d->failures > 0) {
+            any = true;
+            char title[64];
+            snprintf(title, sizeof title, "%s: %u device%s could not be started", d->name,
+                     d->failures, d->failures == 1 ? "" : "s");
+            add(s, SEV_INFO, "Drivers", title, "It runs %u other%s. The last failure: %s.",
+                d->devices, d->devices == 1 ? "" : "s", d->message);
+        }
+    }
+    if (!any)
+        add(s, SEV_OK, "Drivers", "Every driver started its devices",
+            "%u driver%s running; none found a device it could not start.", running,
+            running == 1 ? "" : "s");
+}
+
 void diagnose(const struct diag_input *in, struct snapshot *s)
 {
     s->finding_count = 0;
@@ -506,6 +540,7 @@ void diagnose(const struct diag_input *in, struct snapshot *s)
     check_nvme(in, s);
     check_system(in, s);
     check_watchdog(s);
+    check_drivers(s);
     /* What Kovalen cannot see yet. */
     add(s, SEV_UNCHECKED, "Cooling", "Fans", "Fan speeds are read through ACPI, which needs "
         "an AML interpreter (planned for v0.4).");

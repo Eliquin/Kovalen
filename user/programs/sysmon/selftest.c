@@ -784,6 +784,17 @@ static void test_boot_security(void)
     snprintf(sy.boot_options, sizeof sy.boot_options, "notusbdisk=rwx");
     boot_options_text(&sy, options, sizeof options);
     CHECK(strcmp(options, "notusbdisk=rwx") == 0, "only whole words count: %s", options);
+    snprintf(sy.boot_options, sizeof sy.boot_options, "msi=off intremap=off nvme=rw usbdisk=rw");
+    boot_options_text(&sy, options, sizeof options);
+    CHECK(strcmp(options, "safe mode; writing to USB disks; writing to NVMe disks "
+                 "(msi=off intremap=off nvme=rw usbdisk=rw)") == 0, "every option: %s", options);
+    snprintf(sy.boot_options, sizeof sy.boot_options, "securityk=off securityd=off quiet");
+    boot_options_text(&sy, options, sizeof options);
+    CHECK(strcmp(options, "the security service off (securityk=off securityd=off quiet)") == 0,
+          "one meaning once, unknown words only shown: %s", options);
+    char tiny[8];
+    boot_options_text(&sy, tiny, sizeof tiny);
+    CHECK(strlen(tiny) == sizeof tiny - 1, "cut, never past the buffer: %s", tiny);
     sy.h.size = HWINFO_SYSTEM_V2_SIZE;
     boot_options_text(&sy, options, sizeof options);
     CHECK(strstr(options, "not reported") != NULL, "version 2 kernel: %s", options);
@@ -818,6 +829,92 @@ static void test_boot_security(void)
           "report: %s", text);
 }
 
+static void driver(struct hwinfo_driver *d, const char *name, uint8_t kind, uint8_t state,
+                   uint16_t devices)
+{
+    memset(d, 0, sizeof *d);
+    snprintf(d->name, sizeof d->name, "%s", name);
+    snprintf(d->what, sizeof d->what, "what %s does", name);
+    d->kind = kind;
+    d->state = state;
+    d->devices = devices;
+    for (uint16_t i = 0; i < devices && i < HWINFO_DRIVER_DEVICES_MAX; i++)
+        snprintf(d->device[i], sizeof d->device[i], "dev%u", i);
+}
+
+static void test_drivers(void)
+{
+    struct hwinfo_driver list[4];
+    char text[200];
+    driver(&list[0], "ahci", HWINFO_DRIVER_STORAGE, HWINFO_DRIVER_RUNNING, 2);
+    driver_devices_text(&list[0], text, sizeof text);
+    CHECK(strcmp(text, "dev0, dev1") == 0, "two devices: %s", text);
+    driver(&list[1], "nvme", HWINFO_DRIVER_STORAGE, HWINFO_DRIVER_RUNNING, 6);
+    driver_devices_text(&list[1], text, sizeof text);
+    CHECK(strcmp(text, "dev0, dev1, dev2, dev3 and 2 more") == 0, "more than named: %s", text);
+    driver(&list[2], "iwlwifi", HWINFO_DRIVER_NETWORK, HWINFO_DRIVER_FAILED, 0);
+    snprintf(list[2].message, sizeof list[2].message, "00:14.3: Firmware missing");
+    list[2].failures = 1;
+    driver_devices_text(&list[2], text, sizeof text);
+    CHECK(strcmp(text, "00:14.3: Firmware missing") == 0, "failed: %s", text);
+    driver(&list[3], "rtl8168", HWINFO_DRIVER_NETWORK, HWINFO_DRIVER_UNUSED, 0);
+    driver_devices_text(&list[3], text, sizeof text);
+    CHECK(strcmp(text, "no device for it") == 0, "unused: %s", text);
+    char tiny[6];
+    driver_devices_text(&list[1], tiny, sizeof tiny);
+    CHECK(strlen(tiny) == sizeof tiny - 1, "cut, never past the buffer: %s", tiny);
+    drivers_summary(list, 4, text, sizeof text);
+    CHECK(strcmp(text, "4 drivers: 2 running, 1 failed, 1 not used") == 0, "summary: %s", text);
+    CHECK(strcmp(driver_state_name(HWINFO_DRIVER_OFF), "Turned off") == 0, "off");
+    CHECK(strcmp(driver_kind_name(HWINFO_DRIVER_FILE_SYSTEM), "File systems") == 0, "kind");
+    CHECK(strcmp(driver_kind_name(99), "Other") == 0, "an unknown kind");
+
+    /* Diagnostics: a failed driver needs attention; none failed passes. */
+    make_snapshot(&hand);
+    hand.drivers_valid = true;
+    hand.driver_count = 4;
+    memcpy(hand.drivers, list, sizeof list);
+    struct diag_input in = { .snap = &hand, .irq_storm_line = 0xFF };
+    diagnose(&in, &hand);
+    bool told = false;
+    for (uint32_t i = 0; i < hand.finding_count; i++)
+        told |= hand.findings[i].severity == SEV_ATTENTION &&
+                strstr(hand.findings[i].title, "iwlwifi") != NULL &&
+                strstr(hand.findings[i].detail, "Firmware missing") != NULL;
+    CHECK(told, "a failed driver is a finding");
+    CHECK(hand.verdict == VERDICT_ATTENTION, "and needs attention: %s",
+          verdict_name((enum verdict)hand.verdict));
+    hand.drivers[2].state = HWINFO_DRIVER_UNUSED;
+    diagnose(&in, &hand);
+    bool passed = false;
+    for (uint32_t i = 0; i < hand.finding_count; i++)
+        passed |= hand.findings[i].severity == SEV_OK &&
+                  strcmp(hand.findings[i].area, "Drivers") == 0;
+    CHECK(passed, "no failed driver: passed");
+
+    /* The report lists them, and the services. */
+    hand.drivers[2].state = HWINFO_DRIVER_FAILED;
+    hand.services_read = true;
+    hand.services_error = 0;
+    hand.service_count = hand.service_total = 1;
+    memset(&hand.services[0], 0, sizeof hand.services[0]);
+    snprintf(hand.services[0].name, sizeof hand.services[0].name, "diskk");
+    hand.services[0].state = INIT_STATE_READY;
+    hand.services[0].restarts = 2;
+    static char report[64 * 1024];
+    report_build(&hand, NULL, "test", report, sizeof report);
+    CHECK(strstr(report, "4 drivers: 2 running, 1 failed, 1 not used") != NULL,
+          "drivers in the report");
+    CHECK(strstr(report, "00:14.3: Firmware missing") != NULL, "a failure in the report");
+    CHECK(strstr(report, "diskk") != NULL && strstr(report, "2 restarts") != NULL,
+          "services in the report");
+    hand.drivers_valid = false;
+    hand.services_error = -ENOENT;
+    report_build(&hand, NULL, "test", report, sizeof report);
+    CHECK(strstr(report, "does not answer HWINFO_DRIVERS") != NULL, "an older kernel");
+    CHECK(strstr(report, "initk is not running") != NULL, "no initk");
+}
+
 int selftest_run(void)
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
@@ -825,7 +922,7 @@ int selftest_run(void)
         { "formatting", test_formatting }, { "registers", test_registers },
         { "answers", test_answers }, { "report", test_report }, { "watchdog", test_watchdog },
         { "snapshots", test_snapshots }, { "boot", test_boot_security },
-        { "services", test_services },
+        { "services", test_services }, { "drivers", test_drivers },
     };
     printf("sysmon self-test\n");
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {

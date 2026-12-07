@@ -187,7 +187,7 @@ never reused, even if its call is removed.
 | 78 | `SYS_MEMORY` - map (anonymous or a file, private or shared, hint or fixed), partial unmap, protection changes, sync and advice: what mmap, munmap, mprotect, msync and madvise are built on (operations in `src/abi/memory.h`; v0.3 Foundation, K5) | in use |
 | 79 | was held for frame pacing and the window list, not needed (they are window protocol messages, and `display_info.refresh_mhz` in `SYS_DISPLAY_INFO`): released, never used | free |
 | 80 | was held for the second foundation wave's sound mixer, not needed (the mixer is operations 6-14 of `SYS_AUDIO`): released, never used | free |
-| 81 | `SYS_HWINFO` - read-only hardware inventory and sensors for the System Monitor: processor temperatures, clocks, voltage, power, throttling; SMBIOS; PCI and USB devices; disk health; every interrupt source (`HWINFO_INTERRUPTS` version 2: name, kind, vector, CPU, count); the kernel watchdog's counts and events (`HWINFO_WATCHDOG`) (owner's request, December 2026). Versioned answers (header with size and version; a program asking with an older, shorter structure gets the older version number), only reads; serials, UUIDs and the kernel log for root only (`src/abi/hwinfo.h`, `src/proc/syscall_hwinfo.c`) | in use |
+| 81 | `SYS_HWINFO` - read-only hardware inventory and sensors for the System Monitor: processor temperatures, clocks, voltage, power, throttling; SMBIOS; PCI and USB devices; disk health; every interrupt source (`HWINFO_INTERRUPTS` version 2: name, kind, vector, CPU, count); the kernel watchdog's counts and events (`HWINFO_WATCHDOG`); every driver built in with its state, devices and failures (`HWINFO_DRIVERS`, Foundation 2 item 6) (owner's request, December 2026). Versioned answers (header with size and version; a program asking with an older, shorter structure gets the older version number), only reads; serials, UUIDs and the kernel log for root only (`src/abi/hwinfo.h`, `src/proc/syscall_hwinfo.c`) | in use |
 | 82+ | free - reserve here first | |
 
 v0.2 also reserves: `SYS_NET` operations 48-63 for the firewall (S6).
@@ -505,7 +505,7 @@ until the kernel is hardened and fast*). After the Foundation:
    stick; and **measuring before optimising**: a sampling profiler (where
    the processors spend their time), boot time, the cost of a system
    call, a context switch and a page fault, each with a number to beat.
-6. **The System Monitor catches up** (owner's request, compared with
+6. ✅ **The System Monitor catches up** (done: the Summary and the report say every boot option the kernel knows in words, the boot menu's safe mode as one; a kernel list of the drivers built in - `src/drivers/driver_list.c`, `SYS_HWINFO` `HWINFO_DRIVERS` - which each driver tells when it takes a device, lets one go or can't start one, the file systems counting their mounted volumes; the System Monitor's **Drivers** page groups them by kind with their state, devices and failures, beside the Services page; a failed driver is a Diagnostics finding; the report has Drivers and Services sections; KTESTs in `driver_list_test.c`, `sysmon --selftest` "drivers"; owner's request, compared with
    Windows' msinfo32): the Summary shows which boot options this boot
    used (safe mode, writing to USB disks, ...), also in the saved
    report; a **Software** page lists the loaded drivers and, once item 1

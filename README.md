@@ -156,9 +156,13 @@ understand all of it.
   (NVMe SMART), traffic and errors, interrupts - each with its current,
   lowest, highest and average value, the range it should stay in and where
   that range comes from, coloured green, amber or red, with a sparkline and
-  a 10-minute graph; a Summary with a verdict, a searchable inventory,
-  diagnostics, an event log, and a text report to save or copy; only
-  reads the hardware, never writes it), **Terminal** (the shell in a window - as many as
+  a 10-minute graph; a Summary with a verdict and the boot options in
+  words (safe mode, writing to USB disks, ...), a searchable inventory,
+  diagnostics, an event log, a Drivers page - every driver built into the
+  kernel, what it is for, the devices it runs or why it could not start
+  one, as the drivers reported it themselves - the services, and a text
+  report with all of it to save or copy; only reads the hardware, never
+  writes it), **Terminal** (the shell in a window - as many as
   you like, each with its own working directory, history, `su` and
   background jobs; programs started there print into it and read what is
   typed there; tabs, find in the scrollback, four colour schemes, a
