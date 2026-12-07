@@ -83,6 +83,7 @@ static int call(const struct init_request *rq, struct init_reply *reply, uint64_
         reply->status.name[sizeof reply->status.name - 1] = '\0';
         reply->status.description[sizeof reply->status.description - 1] = '\0';
         reply->status.why[sizeof reply->status.why - 1] = '\0';
+        reply->status.user[sizeof reply->status.user - 1] = '\0';
     }
     return reply->result;
 }

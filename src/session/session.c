@@ -63,6 +63,8 @@ static bool        pending_unsaved;         /* ...after a change not saved */
 static char        pending_name[ACCOUNT_NAME_MAX];
 static int64_t     desktop_pid;             /* the session's desktop, or 0 */
 static uint64_t    desktop_ready_ms;        /* when it said ready; 0: not yet */
+static bool        desktop_ready_once;      /* a desktop said ready since this
+                                               login began (LOGIN_READY_FIRST) */
 static bool        logout_requested;
 static bool        desktop_wanted;          /* `desktop` typed at the console */
 static int64_t     manager_pid;             /* the session manager, or 0   */
@@ -186,7 +188,14 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
             klog_info("Session: the desktop is ready (process %ld)", pid);
             boot_step_reached(BOOT_STEP_DESKTOP_READY);
         }
-        return 0;
+        /* The first desktop of this login (not one restarted after a
+         * crash): the desktop starts the person's startup apps only then. */
+        uint64_t f = spin_lock_irqsave(&state_lock);
+        bool first = logged_in && !desktop_ready_once;
+        if (logged_in)
+            desktop_ready_once = true;
+        spin_unlock_irqrestore(&state_lock, f);
+        return first ? LOGIN_READY_FIRST : 0;
     }
     if (op == LOGIN_UNLOCK) {
         /* The desktop's lock screen: only it may ask, and only about the
@@ -403,6 +412,7 @@ static void console_logged_in(const char *name, struct cred who)
     uint64_t flags = spin_lock_irqsave(&state_lock);
     logged_in = true;
     logout_requested = false;
+    desktop_ready_once = false;
     user_cred = who;
     strlcpy(user_name, name, sizeof user_name);
     strlcpy(last_name, name, sizeof last_name);
@@ -538,6 +548,7 @@ static void logout(void)
     logged_in = false;
     logout_requested = false;
     desktop_wanted = false;
+    desktop_ready_once = false;
     memset(&user_cred, 0, sizeof user_cred);
     user_name[0] = '\0';
     user_home[0] = '\0';
@@ -1016,6 +1027,7 @@ static int64_t login_result_op(void)
     flags = spin_lock_irqsave(&state_lock);
     logged_in = true;
     logout_requested = false;
+    desktop_ready_once = false;
     user_cred = who;
     strlcpy(user_name, name, sizeof user_name);
     strlcpy(last_name, name, sizeof last_name);
@@ -1170,6 +1182,7 @@ void session_test_login(const char *name, struct cred who)
     uint64_t flags = spin_lock_irqsave(&state_lock);
     logged_in = true;
     logout_requested = false;
+    desktop_ready_once = false;
     user_cred = who;
     strlcpy(user_name, name, sizeof user_name);
     strlcpy(user_home, "/", sizeof user_home);
@@ -1182,6 +1195,7 @@ void session_test_forget(void)
     logged_in = false;
     logout_requested = false;
     desktop_wanted = false;
+    desktop_ready_once = false;
     memset(&user_cred, 0, sizeof user_cred);
     user_name[0] = user_home[0] = '\0';
     login_pid = desktop_pid = 0;

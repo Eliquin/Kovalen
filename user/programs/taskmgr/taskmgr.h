@@ -59,6 +59,9 @@
 #include "wm/wm.h"
 #include "settings.h"
 #include "look/look.h"
+#include "init_client.h"
+#include "startup.h"
+#include "security.h"
 
 /* ------------------------------------------------------------- model.c -- */
 
@@ -239,6 +242,116 @@ bool row_matches(const struct proc_row *row, const char *filter);
  */
 size_t build_view(const struct proc_row *rows, size_t count, const char *filter,
                   enum column key, bool descending, uint16_t *view);
+
+/*
+ * THE GROUPS of the Processes page, as Windows' "Apps / Background
+ * processes / Windows processes":
+ *   GROUP_USER     the person's own programs: their account's, except
+ *                  services (a service running as them would still be the
+ *                  system's) and process 1
+ *   GROUP_SYSTEM   "Kovalen processes": process 1 (initk), every service
+ *                  (PROCESS_ENTRY_SERVICE: started by process 1 or by
+ *                  another service), and anything of root, of a service
+ *                  account (uid 1-999) or of nobody (the login screen) -
+ *                  plus the kernel's own line (its threads)
+ *   GROUP_OTHER    other people's (uid 1000 and up, not ours): only when
+ *                  more than one account has programs running
+ * When the Task Manager runs as root, root's programs that are not
+ * services (its desktop, what it started) are "yours".
+ */
+enum proc_group { GROUP_USER, GROUP_SYSTEM, GROUP_OTHER, GROUP_COUNT };
+#define UID_PEOPLE_FIRST 1000u
+#define UID_NOBODY_ID    65534u
+enum proc_group process_group(const struct proc_row *row, uint32_t our_uid);
+const char *group_title(enum proc_group group);
+/* Its word in taskmgr.conf ("yours", "kovalen", "others"). */
+const char *group_key(enum proc_group group);
+
+/*
+ * The grouped view: build_view's rows (filtered, sorted), split into the
+ * groups in the order above, each after a header item VIEW_HEADER(g);
+ * a collapsed group (bit 1 << g of `collapsed`) keeps its header only.
+ * Empty groups get no header. `kernel_line` adds VIEW_KERNEL first in the
+ * Kovalen group (when it matches the filter: "kernel"). Sorting works
+ * within each group. Returns how many items; `counts[g]` (may be NULL)
+ * gets how many rows each group has, collapsed or not.
+ */
+#define VIEW_HEADER(g)     ((uint16_t)(0x8000u | (unsigned)(g)))
+#define VIEW_KERNEL        ((uint16_t)0x4000u)
+#define VIEW_IS_ROW(v)     ((v) < 0x4000u)
+#define VIEW_IS_HEADER(v)  (((v) & 0x8000u) != 0)
+#define VIEW_GROUP(v)      ((enum proc_group)((v) & 0xFFu))
+#define VIEW_MAX           (PROCESS_LIST_MAX + GROUP_COUNT + 1)
+size_t build_grouped_view(const struct proc_row *rows, size_t count, const char *filter,
+                          enum column key, bool descending, uint32_t our_uid,
+                          unsigned collapsed, bool kernel_line, uint16_t *view,
+                          size_t counts[GROUP_COUNT]);
+
+/*
+ * The kernel's own line: what the processor did that no program's time
+ * accounts for (busy minus the programs' share, never below 0), the
+ * kernel's threads (all threads minus the programs'), its heap and page
+ * tables.
+ */
+struct kernel_line {
+    uint32_t cpu_permille;
+    uint32_t threads;
+    uint64_t memory_bytes;
+};
+void kernel_line_compute(const struct proc_row *rows, size_t count, uint32_t total_permille,
+                         uint64_t all_threads, const struct memory_stats *memory,
+                         struct kernel_line *out);
+
+/*
+ * THE SERVICES PAGE's model: one row per service initk has, from its
+ * LIST (names, states, flags) and a STATUS of each (description, pid,
+ * account, why). services_build() merges them, checking what initk said
+ * as any input: names that end inside their field and could be service
+ * names, no service twice, states and flags kept as numbers (unknown
+ * ones show as "unknown"); a STATUS that failed (or names another
+ * service) leaves that row with what the LIST said. Returns how many
+ * rows (at most `max`).
+ */
+#define SERVICES_MAX 64
+struct service_row {
+    char     name[INIT_SERVICE_NAME_SIZE];
+    char     description[64];
+    char     why[64];
+    char     user[INIT_SERVICE_NAME_SIZE];   /* "" unknown                    */
+    int64_t  pid;                            /* 0 none                        */
+    uint64_t since_ms;
+    uint32_t restarts;
+    int32_t  last_exit;
+    uint8_t  state;                          /* INIT_STATE_*                  */
+    uint8_t  flags;                          /* INIT_SERVICE_*                */
+    bool     detailed;                       /* the STATUS answer is in       */
+};
+size_t services_build(const struct init_service_brief *briefs, size_t brief_count,
+                      const struct init_service_status *statuses, const int *status_errors,
+                      struct service_row *out, size_t max);
+
+/* The Services page's buttons, and whether each may be offered. The rule
+ * is initk's (docs/SERVICES.md section 6): only root may start, stop or
+ * restart; nobody stops or restarts a protected one (root included); a
+ * service left out of this boot can't be changed. initk checks again and
+ * has the last word - this only says beforehand what it would answer. */
+enum service_action { SERVICE_START, SERVICE_STOP, SERVICE_RESTART, SERVICE_ACTION_COUNT };
+struct service_context {
+    bool init_up;                   /* initk answers                        */
+    bool we_are_root;
+    bool has_row;
+    uint8_t state, flags;
+};
+bool service_action_allowed(enum service_action a, const struct service_context *c, char *why,
+                            size_t size);
+uint32_t service_action_op(enum service_action a);    /* INIT_MSG_*         */
+const char *service_action_verb(enum service_action a);  /* "start" ...      */
+/* What initk's answer to an action means, in words ("Only root may stop a
+ * service.", "sessionk is protected: ..."). */
+void service_error_text(enum service_action a, const char *name, uint8_t flags, int err,
+                        char *out, size_t size);
+/* "ready" etc., with the reason for failed: "failed: crashed 3 times". */
+void service_state_text(const struct service_row *row, char *out, size_t size);
 
 /*
  * A program and everything it started, for "End process tree": the pids
@@ -515,6 +628,8 @@ const char *mem_part_name(enum mem_part part);
 void icon_processes(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
 void icon_performance(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
 void icon_settings(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
+void icon_services(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
+void icon_startup(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
 void icon_menu(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
 void icon_search(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
 void icon_end_task(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
@@ -554,7 +669,8 @@ void fill_top_left_rounded(struct gfx_surface *s, struct gfx_rect r, int32_t rad
 
 /* ------------------------------------------------------------ the app -- */
 
-enum page { PAGE_PROCESSES, PAGE_PERFORMANCE, PAGE_SETTINGS, PAGE_COUNT };
+enum page { PAGE_PROCESSES, PAGE_PERFORMANCE, PAGE_SERVICES, PAGE_STARTUP, PAGE_SETTINGS,
+            PAGE_COUNT };
 
 /* The Performance page's views: what each card on its left stands for.
  * `index` picks the disk / adapter. */
@@ -587,8 +703,16 @@ struct app {
     uint32_t columns;               /* COLUMN_BIT()s chosen                  */
     enum column sort_key;
     bool     sort_descending;
-    uint16_t view[PROCESS_LIST_MAX];    /* rows shown, in order (indexes)    */
+    uint16_t view[VIEW_MAX];        /* what is shown, in order: rows (indexes),
+                                       group headers, the kernel's line     */
     size_t   view_count;
+    bool     grouped;               /* in groups (yours / Kovalen / others) */
+    unsigned collapsed;             /* 1 << group: folded                    */
+    int      focus_header;          /* the group header with the keyboard,
+                                       -1: none (a program, or nothing)     */
+    uint32_t our_uid;               /* the account we run as                 */
+    bool     our_uid_known;
+    struct kernel_line kernel;
     int64_t  selected_pid;          /* 0 = none; kept across refreshes       */
     size_t   scroll;                /* first row shown (index into view)     */
     int      hover_row;             /* index into view, or -1                */
@@ -607,6 +731,17 @@ struct app {
     bool     cpu_per_core;          /* CPU: one graph per processor          */
     int      hover_toggle;          /* CPU view's Overall / Per core, or -1  */
     struct graph_hover graph;
+
+    /* Services page. */
+    char     service_selected[INIT_SERVICE_NAME_SIZE];
+    size_t   service_scroll;
+    int      hover_service;         /* row under the pointer, or -1          */
+    int      hover_service_button;  /* SERVICE_* under the pointer, or -1    */
+
+    /* Startup apps page. */
+    char     startup_selected[STARTUP_ID_MAX];
+    int      hover_startup;
+    int      hover_startup_button;
 
     /* Settings page. */
     int      settings_focus;        /* the row with the keyboard             */
@@ -695,6 +830,46 @@ void processes_header_totals(char *cpu, size_t cpu_size, char *memory, size_t me
 /* One cell's text (also used to copy a row). */
 void processes_cell_text(const struct proc_row *row, enum column c, char *out, size_t size);
 
+/* ---------------------------------------------------------- services.c -- */
+
+/* initk is asked by a thread of its own (it may take up to 3 s to answer
+ * when it is busy; the window must not freeze). These run on the window's
+ * thread. */
+void services_start(void);
+/* The page is shown (asks every 2 s) or not (asks nothing). */
+void services_set_active(bool active);
+/* Ask again now (F5). */
+void services_refresh_now(void);
+/* A new answer or an action's result came: take it (true: redraw). */
+bool services_poll(void);
+void services_draw(struct gfx_surface *s, const struct layout *l);
+bool services_pointer(const struct layout *l, const struct input_event *e);
+bool services_key(const struct input_event *e);
+/* The selected service's row, NULL if none. */
+const struct service_row *services_selected(void);
+void services_context(struct service_context *c);
+/* Start / stop / restart the selected service; stop and restart of an
+ * important one ask first (dialog_confirm_service). */
+void services_do(enum service_action a);
+/* After the confirmation: send it. */
+void services_send(enum service_action a, const char *name);
+/* `taskmgr --services` and `taskmgr --service ACTION NAME`: the same
+ * code without a window (tests; the console). Exit codes as `service`'s:
+ * 0 done, 1 refused or initk not reachable, 2 a wrong command line. */
+int services_cli(int argc, char **argv);
+
+/* ------------------------------------------------------ startup_page.c -- */
+
+void startup_page_load(void);
+void startup_draw(struct gfx_surface *s, const struct layout *l);
+bool startup_pointer(const struct layout *l, const struct input_event *e);
+bool startup_key(const struct input_event *e);
+/* Add an entry from a typed command line (the Add dialog): 0 or an error
+ * with the reason in `why`. */
+int  startup_add_command(const char *command, char *why, size_t size);
+/* The Add menu's choices (main.c's menus pass them on). */
+void startup_menu_chosen(int action);
+
 /* ------------------------------------------------------- performance.c -- */
 
 /* Rebuild the list of views after a sample (disks and adapters come and
@@ -752,6 +927,10 @@ void open_graph_menu(int32_t x, int32_t y);
 
 /* "End spin?" - and for a tree, every program in it. */
 void dialog_confirm_end(int64_t pid, bool tree);
+/* "Stop sessionk?" - for a critical or session service. */
+void dialog_confirm_service(enum service_action a, const struct service_row *row);
+/* "Add a startup app": a command line to type. */
+void dialog_add_startup(void);
 /* The Properties box of a program; it follows the program while open. */
 void dialog_properties(int64_t pid);
 bool dialog_is_open(void);

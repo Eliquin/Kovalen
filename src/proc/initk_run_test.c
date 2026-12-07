@@ -394,3 +394,110 @@ KTEST(initk_stops_the_protected_security_service_only_at_shutdown)
     KCHECK(took < 4000);
     KCHECK(down);
 }
+
+/* `taskmgr ARGS...` as `who` (root, or an ordinary account); its exit code. */
+static int run_taskmgr_as(struct cred who, const char *const *argv, size_t argc)
+{
+    struct process *p;
+    if (process_spawn_as("taskmgr", argv, argc, NULL, "/", 0, &who, &p) < 0)
+        return -1;
+    int code = -1;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    return code;
+}
+
+/* The process list's entry for `pid` (false: not there). */
+static struct process_entry entries[PROCESS_LIST_MAX];
+
+static bool entry_of(int64_t pid, struct process_entry *out)
+{
+    size_t n = process_list(entries, PROCESS_LIST_MAX, 0);
+    for (size_t i = 0; i < n; i++)
+        if (entries[i].pid == pid) {
+            *out = entries[i];
+            return true;
+        }
+    return false;
+}
+
+/* A running program called `name` whose parent is `parent`, or 0. */
+static int64_t child_named(int64_t parent, const char *name)
+{
+    size_t n = process_list(entries, PROCESS_LIST_MAX, 0);
+    for (size_t i = 0; i < n; i++)
+        if (entries[i].parent_pid == parent && entries[i].state == PROCESS_ENTRY_RUNNING &&
+            strcmp(entries[i].name, name) == 0)
+            return entries[i].pid;
+    return 0;
+}
+
+/*
+ * The Task Manager's Services page, end to end, without its window: the
+ * process list marks process 1 and the services (its "Kovalen processes"
+ * group), `taskmgr --services` lists them through initk's port, and its
+ * buttons' code (`taskmgr --service ACTION NAME`) gets exactly initk's
+ * rules: root restarts an ordinary service; nobody - root included -
+ * stops the protected one; an ordinary account changes nothing.
+ */
+KTEST(task_manager_lists_and_controls_services_only_as_initk_allows)
+{
+    bool failed_before = security_service_failed();
+    uint32_t restarts_before = security_service_restarts();
+    fresh_dir();
+    service("ktsvc", "program = \"spin\"\narguments = [\"sleep\"]\nrestart = \"always\"\n");
+    service("securityk", "program = \"securityk\"\nprotected = true\nrestart = \"always\"\n");
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool ready = wait_seen("initk: ktsvc: starting -> ready", 5000) &&
+                 wait_seen("initk: securityk: starting -> ready", 5000);
+    /* What the Processes page groups by. */
+    struct process_entry e;
+    int64_t init_pid = process_pid(init);
+    bool init_flagged = entry_of(init_pid, &e) && (e.flags & PROCESS_ENTRY_INIT) &&
+                        !(e.flags & PROCESS_ENTRY_SERVICE);
+    int64_t svc = child_named(init_pid, "spin");
+    bool svc_flagged = svc > 0 && entry_of(svc, &e) && (e.flags & PROCESS_ENTRY_SERVICE) &&
+                       !(e.flags & PROCESS_ENTRY_INIT);
+
+    const struct cred root = CRED_ROOT, user = CRED_USER;
+    const char *list[] = { "taskmgr", "--services" };
+    int list_code = run_taskmgr_as(root, list, 2);
+    int list_user_code = run_taskmgr_as(user, list, 2);     /* anyone may look */
+    /* An ordinary account: initk refuses, nothing happens. */
+    const char *restart[] = { "taskmgr", "--service", "restart", "ktsvc" };
+    int user_code = run_taskmgr_as(user, restart, 4);
+    bool user_nothing = !seen("initk: ktsvc: ready -> stopping");
+    /* root: the protected service is refused, root included. */
+    const char *stop_protected[] = { "taskmgr", "--service", "stop", "securityk" };
+    int protected_code = run_taskmgr_as(root, stop_protected, 4);
+    bool still = security_service_running(NULL) && !seen("initk: securityk: ready -> stopping");
+    /* root: an ordinary service restarts. */
+    int root_code = run_taskmgr_as(root, restart, 4);
+    bool restarted = wait_seen("initk: ktsvc: ready -> stopping", 5000) &&
+                     wait_seen("restart asked for by", 1000);
+    const char *nosuch[] = { "taskmgr", "--service", "start", "ktnosuch" };
+    int nosuch_code = run_taskmgr_as(root, nosuch, 4);
+    const char *bad[] = { "taskmgr", "--service", "bounce", "ktsvc" };
+    int bad_code = run_taskmgr_as(root, bad, 4);
+    int code = stop_initk(init, 20000);
+    security_service_test_restore(failed_before, restarts_before);
+    remove_dir();
+
+    KCHECK(ready);
+    KCHECK(init_flagged);
+    KCHECK(svc_flagged);
+    KCHECK_EQ(list_code, 0);
+    KCHECK_EQ(list_user_code, 0);
+    KCHECK_EQ(user_code, 1);
+    KCHECK(user_nothing);
+    KCHECK_EQ(protected_code, 1);
+    KCHECK(still);
+    KCHECK_EQ(root_code, 0);
+    KCHECK(restarted);
+    KCHECK_EQ(nosuch_code, 1);
+    KCHECK_EQ(bad_code, 2);
+    KCHECK_EQ(code, 0);
+}

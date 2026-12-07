@@ -18,6 +18,7 @@
  */
 #include "desktop.h"
 #include "abi/exceptions.h"
+#include "startup.h"
 
 const struct app apps[] = {
     { "files", "Files", "Browse, copy, move, rename and delete files and folders",
@@ -210,21 +211,29 @@ static struct child *free_child(void)
     return NULL;
 }
 
-/* Start a program; remember it. 0 or a negative error. */
-static int start(const char *program, const char *const *argv, size_t argc, int app,
-                 const char *name)
+/* Start a program; remember it. Its pid or a negative error. */
+static int64_t start_pid(const char *program, const char *const *argv, size_t argc, int app,
+                         const char *name)
 {
     struct child *slot = free_child();
     if (slot == NULL)
         return -EAGAIN;
     int64_t pid = spawn(program, argv, argc);
     if (pid < 0)
-        return (int)pid;
+        return pid;
     slot->used = true;
     slot->pid = pid;
     slot->app = app;
     strlcpy(slot->name, name, sizeof slot->name);
-    return 0;
+    return pid;
+}
+
+/* The same: 0 or a negative error. */
+static int start(const char *program, const char *const *argv, size_t argc, int app,
+                 const char *name)
+{
+    int64_t pid = start_pid(program, argv, argc, app, name);
+    return pid < 0 ? (int)pid : 0;
 }
 
 void app_launch(int index, const char *argument)
@@ -361,4 +370,44 @@ const char *picture_name(int index)
     if (picture_count < 0)
         find_pictures();
     return index >= 0 && index < picture_count ? pictures[index] : NULL;
+}
+
+/* ------------------------------------------------------- startup apps -- */
+
+/*
+ * The person's startup apps (startup.h): once per login, after the first
+ * desktop of it showed its first frame (main.c asks the kernel). Started
+ * as our children, like the Start menu's, so they get their icons and a
+ * crash gets its message; with our rights - the person's, never more.
+ * A program that can't start is a line in the log and in the list's
+ * last_result (the Task Manager shows it); nothing waits for anything.
+ */
+static void startup_log(void *context, const char *line)
+{
+    (void)context;
+    printf("desktop: startup: %s\n", line);
+}
+
+static int64_t startup_start(void *context, const char *program, const char *const *argv,
+                             size_t argc, const char *name)
+{
+    (void)context;
+    int app = -1;
+    for (int i = 0; i < app_count; i++)
+        if (apps[i].program != NULL && strcmp(apps[i].program, program) == 0)
+            app = i;
+    return start_pid(program, argv, argc, app, name);
+}
+
+int startup_apps_run(bool as_children)
+{
+    struct settings *s = settings_open(STARTUP_DOMAIN);
+    struct startup_runner runner = {
+        .log = startup_log,
+        .start = as_children ? startup_start : NULL,
+        .context = NULL,
+    };
+    int started = startup_run(s, &runner);
+    settings_close(s);
+    return started;
 }

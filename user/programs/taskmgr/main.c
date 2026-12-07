@@ -6,8 +6,11 @@
  *                        screen from the console)
  *   taskmgr --selftest   check its arithmetic without a window; exit code
  *                        = number of failed checks (the kernel tests run it)
+ *   taskmgr --services   the Services page's list, as text
+ *   taskmgr --service start|stop|restart NAME
+ *                        what the page's buttons do, without a window
  *
- * PAGES (the rail on the left; Tab / Shift+Tab, Ctrl+1 / 2 / 3)
+ * PAGES (the rail on the left; Tab / Shift+Tab, Ctrl+1 ... 5)
  *   Processes     every program, with the columns you choose (right-click
  *                 a heading). Click a heading to sort (again: reverse).
  *                 Up/Down, PgUp/PgDn, Home/End select. Right-click a
@@ -15,8 +18,15 @@
  *                 menu: End process, End process tree, Open file location,
  *                 Properties, Copy. Del ends it after a confirmation.
  *                 Type (or Ctrl+F) to search by name, PID or file.
+ *                 In groups: yours, "Kovalen processes" (process 1, the
+ *                 services, the system's accounts, the kernel), others'.
  *   Performance   CPU (overall or per processor), memory (with what it
  *                 is used for), each disk, each network adapter, sound.
+ *   Services      initk's services: state, process, account, restarts,
+ *                 why one failed; Start, Stop, Restart (initk's rules:
+ *                 root only, never a protected one) - services.c.
+ *   Startup apps  the programs started in your account after you log in:
+ *                 enable, disable, add, remove - startup_page.c.
  *   Settings      update speed, graph mode, columns; how long a sample
  *                 and a redraw take.
  * F5 updates now (also when paused). Ctrl+Q or Alt+F4 quits; from the
@@ -68,7 +78,9 @@ struct app app;
 #define MESSAGE_MS     5000
 #define SOON_MS        150          /* re-measure this soon after an End */
 
-static const char *const page_names[PAGE_COUNT] = { "Processes", "Performance", "Settings" };
+static const char *const page_names[PAGE_COUNT] = {
+    "Processes", "Performance", "Services", "Startup apps", "Settings",
+};
 
 /* ------------------------------------------------------------- layout -- */
 
@@ -167,6 +179,11 @@ void app_set_page(enum page page)
     if (page >= PAGE_COUNT || page == app.page)
         return;
     app.page = page;
+    services_set_active(page == PAGE_SERVICES);
+    if (page == PAGE_STARTUP)
+        startup_page_load();
+    app.hover_service = app.hover_service_button = -1;
+    app.hover_startup = app.hover_startup_button = -1;
     app.hover_row = -1;
     app.hover_column = -1;
     app.hover_perf = -1;
@@ -490,6 +507,7 @@ void app_end_programs(const int64_t *pids, size_t count, const char *name)
 #define MENU_PER_CORE     201
 #define MENU_SPEED        210       /* + speed                            */
 #define MENU_REFRESH      220
+#define MENU_GROUPED      230
 
 static void menu_chosen_action(int action)
 {
@@ -506,6 +524,10 @@ static void menu_chosen_action(int action)
         app_set_speed((enum speed)(action - MENU_SPEED));
     } else if (action == MENU_REFRESH) {
         resample_now = true;
+    } else if (action == MENU_GROUPED) {
+        app.grouped = !app.grouped;
+        processes_refresh_view();
+        app_invalidate(DIRTY_CONTENT);
     }
 }
 
@@ -567,7 +589,7 @@ void open_process_menu(int32_t x, int32_t y)
 
 void open_column_menu(int32_t x, int32_t y)
 {
-    struct menu_item items[COLUMN_COUNT + 2];
+    struct menu_item items[COLUMN_COUNT + 4];
     int n = 0;
     for (int c = 0; c < COLUMN_COUNT; c++) {
         items[n] = (struct menu_item){ .label = column_info[c].label,
@@ -580,6 +602,8 @@ void open_column_menu(int32_t x, int32_t y)
         n++;
     }
     items[n++] = (struct menu_item){ .label = NULL };
+    items[n++] = (struct menu_item){ .label = "Group by type", .action = MENU_GROUPED,
+                                     .enabled = true, .checked = app.grouped };
     items[n++] = (struct menu_item){ .label = "Reset columns", .action = MENU_RESET,
                                      .enabled = app.columns != columns_default() };
     if (!items[n - 1].enabled)
@@ -697,6 +721,10 @@ static void draw_nav(struct gfx_surface *s, const struct layout *l)
             icon_processes(s, r.x + 12, r.y + 10, 16, COLOR_TEXT);
         else if (i == PAGE_PERFORMANCE)
             icon_performance(s, r.x + 12, r.y + 10, 16, COLOR_TEXT);
+        else if (i == PAGE_SERVICES)
+            icon_services(s, r.x + 12, r.y + 10, 16, COLOR_TEXT);
+        else if (i == PAGE_STARTUP)
+            icon_startup(s, r.x + 12, r.y + 10, 16, COLOR_TEXT);
         else
             icon_settings(s, r.x + 12, r.y + 10, 16, COLOR_TEXT);
         if (l->nav_labels)
@@ -729,7 +757,7 @@ static void draw_content(struct gfx_surface *s, const struct layout *l)
 
     gfx_draw_text_in(s, fonts.title, gfx_rect_make(l->header.x, l->header.y, 200, l->header.h),
                      page_names[app.page], GFX_ALIGN_LEFT, COLOR_TEXT);
-    if (l->speed_label.w > 0 && app.page != PAGE_SETTINGS) {
+    if (l->speed_label.w > 0 && (app.page == PAGE_PROCESSES || app.page == PAGE_PERFORMANCE)) {
         const char *text = app.speed == SPEED_PAUSED ? "Updates paused \xC2\xB7 F5 updates"
                          : app.speed == SPEED_FAST ? "Updating twice a second"
                          : app.speed == SPEED_SLOW ? "Updating every 4 seconds" : "";
@@ -753,6 +781,8 @@ static void draw_content(struct gfx_surface *s, const struct layout *l)
     switch (app.page) {
     case PAGE_PROCESSES:   processes_draw(s, l); break;
     case PAGE_PERFORMANCE: performance_draw(s, l); break;
+    case PAGE_SERVICES:    services_draw(s, l); break;
+    case PAGE_STARTUP:     startup_draw(s, l); break;
     case PAGE_SETTINGS:    settings_draw(s, l); break;
     case PAGE_COUNT:       break;
     }
@@ -873,6 +903,10 @@ static void on_key(const struct input_event *e)
     }
     if (e->key == KEY_F5) {
         resample_now = true;
+        if (app.page == PAGE_SERVICES)
+            services_refresh_now();
+        else if (app.page == PAGE_STARTUP)
+            startup_page_load();
         return;
     }
     if (e->key == KEY_MENU || (shift && e->key == KEY_F10)) {
@@ -892,9 +926,12 @@ static void on_key(const struct input_event *e)
         app_set_page((enum page)((app.page + (shift ? PAGE_COUNT - 1 : 1)) % PAGE_COUNT));
         return;
     }
-    if (ctrl && (e->key == KEY_1 || e->key == KEY_2 || e->key == KEY_3)) {
+    if (ctrl && (e->key == KEY_1 || e->key == KEY_2 || e->key == KEY_3 || e->key == KEY_4 ||
+                 e->key == KEY_5)) {
         app_set_page(e->key == KEY_1 ? PAGE_PROCESSES
-                   : e->key == KEY_2 ? PAGE_PERFORMANCE : PAGE_SETTINGS);
+                   : e->key == KEY_2 ? PAGE_PERFORMANCE
+                   : e->key == KEY_3 ? PAGE_SERVICES
+                   : e->key == KEY_4 ? PAGE_STARTUP : PAGE_SETTINGS);
         return;
     }
     if (alt && (e->key == KEY_ENTER || e->key == KEY_KP_ENTER) && app.page == PAGE_PROCESSES) {
@@ -905,6 +942,8 @@ static void on_key(const struct input_event *e)
     switch (app.page) {
     case PAGE_PROCESSES:   used = processes_key(NULL, e); break;
     case PAGE_PERFORMANCE: used = performance_key(e); break;
+    case PAGE_SERVICES:    used = services_key(e); break;
+    case PAGE_STARTUP:     used = startup_key(e); break;
     case PAGE_SETTINGS:    used = settings_key(e); break;
     case PAGE_COUNT:       break;
     }
@@ -921,8 +960,10 @@ static void on_key(const struct input_event *e)
         }
         return;
     }
-    /* Type to search, as in Windows: a letter or digit starts a search. */
-    if (!ctrl && !alt && e->codepoint > 0x20 && e->codepoint < 0x7F) {
+    /* Type to search, as in Windows: a letter or digit starts a search
+     * (of programs: not on the Services and Startup apps pages). */
+    if (!ctrl && !alt && e->codepoint > 0x20 && e->codepoint < 0x7F &&
+        app.page != PAGE_SERVICES && app.page != PAGE_STARTUP) {
         app.search_focused = true;
         search_key(e);
     }
@@ -995,11 +1036,15 @@ static void on_pointer(const struct input_event *e)
      * leaving clears the hover). */
     if (gfx_rect_contains(l.content, e->x, e->y) || app.dragging_thumb ||
         app.hover_row >= 0 || app.hover_column >= 0 || app.hover_perf >= 0 ||
-        app.graph.active || app.hover_toggle >= 0 || app.hover_setting >= 0) {
+        app.graph.active || app.hover_toggle >= 0 || app.hover_setting >= 0 ||
+        app.hover_service >= 0 || app.hover_service_button >= 0 || app.hover_startup >= 0 ||
+        app.hover_startup_button >= 0) {
         bool changed = false;
         switch (app.page) {
         case PAGE_PROCESSES:   changed = processes_pointer(&l, e); break;
         case PAGE_PERFORMANCE: changed = performance_pointer(&l, e); break;
+        case PAGE_SERVICES:    changed = services_pointer(&l, e); break;
+        case PAGE_STARTUP:     changed = startup_pointer(&l, e); break;
         case PAGE_SETTINGS:    changed = settings_pointer(&l, e); break;
         case PAGE_COUNT:       break;
         }
@@ -1033,9 +1078,13 @@ static void take_sample(void)
  *   processes.columns  the columns shown: [name, pid, status, ...]
  *   processes.sort     a column's word
  *   processes.descending
+ *   processes.grouped  in groups (yours / Kovalen processes / others')
+ *   processes.collapsed the groups folded: [yours, kovalen, others]
  *   window.width/height
  */
-static const char *const page_keys[PAGE_COUNT] = { "processes", "performance", "settings" };
+static const char *const page_keys[PAGE_COUNT] = {
+    "processes", "performance", "services", "startup", "settings",
+};
 static const char *const speed_keys[SPEED_COUNT] = { "fast", "normal", "slow", "paused" };
 static const char *const cpu_keys[2] = { "overall", "cores" };
 
@@ -1071,6 +1120,14 @@ static void load_settings(struct settings *s)
     app.sort_key = (enum column)setting_choice(s, "processes", "sort", column_keys,
                                                COLUMN_COUNT, COLUMN_NAME);
     app.sort_descending = settings_get_bool(s, "processes", "descending", false);
+    app.grouped = settings_get_bool(s, "processes", "grouped", true);
+    const char *folded[GROUP_COUNT];
+    size_t f = settings_get_list(s, "processes", "collapsed", folded, GROUP_COUNT);
+    app.collapsed = 0;
+    for (size_t i = 0; i < f; i++)
+        for (int g = 0; g < GROUP_COUNT; g++)
+            if (strcmp(folded[i], group_key((enum proc_group)g)) == 0)
+                app.collapsed |= 1u << g;
 }
 
 /* Write what changed (a word setting only if it differs: the user's file
@@ -1100,6 +1157,22 @@ static void save_settings(struct settings *s)
     set_word(s, "processes", "sort", column_keys, COLUMN_COUNT, (int)app.sort_key);
     if (settings_get_bool(s, "processes", "descending", false) != app.sort_descending)
         settings_set_bool(s, "processes", "descending", app.sort_descending);
+    if (settings_get_bool(s, "processes", "grouped", true) != app.grouped)
+        settings_set_bool(s, "processes", "grouped", app.grouped);
+    const char *folded[GROUP_COUNT];
+    size_t was = settings_get_list(s, "processes", "collapsed", folded, GROUP_COUNT);
+    unsigned old_folded = 0;
+    for (size_t i = 0; i < was; i++)
+        for (int g = 0; g < GROUP_COUNT; g++)
+            if (strcmp(folded[i], group_key((enum proc_group)g)) == 0)
+                old_folded |= 1u << g;
+    if (old_folded != app.collapsed) {
+        size_t n = 0;
+        for (int g = 0; g < GROUP_COUNT; g++)
+            if (app.collapsed & (1u << g))
+                folded[n++] = group_key((enum proc_group)g);
+        settings_set_list(s, "processes", "collapsed", folded, n);
+    }
     const char *old[COLUMN_COUNT];
     size_t old_n = settings_get_list(s, "processes", "columns", old, COLUMN_COUNT);
     uint32_t saved = old_n > 0 ? columns_from_words(old, old_n) : columns_default();
@@ -1123,9 +1196,17 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
         return selftest_run();
+    if ((argc == 2 && strcmp(argv[1], "--services") == 0) ||
+        (argc == 4 && strcmp(argv[1], "--service") == 0)) {
+        int code = services_cli(argc, argv);
+        if (code != 2)
+            return code;
+    }
     if (argc > 1) {
         printf("usage: taskmgr              open the Task Manager\n"
-               "       taskmgr --selftest   check its calculations\n");
+               "       taskmgr --selftest   check its calculations\n"
+               "       taskmgr --services   list the services (as the Services page)\n"
+               "       taskmgr --service start|stop|restart NAME\n");
         return 2;
     }
 
@@ -1133,11 +1214,22 @@ int main(int argc, char **argv)
     app.visible = true;
     app.hover_row = app.hover_column = app.hover_perf = app.hover_nav = -1;
     app.hover_toggle = app.hover_setting = -1;
+    app.hover_service = app.hover_service_button = -1;
+    app.hover_startup = app.hover_startup_button = -1;
+    app.focus_header = -1;
+    struct account_entry me;
+    if (identity(&me) == 0) {
+        app.our_uid = me.uid;
+        app.our_uid_known = true;
+    } else {
+        app.our_uid = UINT32_MAX;       /* nothing is "yours" */
+    }
     struct settings *prefs = settings_open("taskmgr");     /* NULL: defaults */
     load_settings(prefs);
     monitor_identify_cpu(&app.monitor);
     monitor_load_accounts();
     take_sample();                      /* the list at once; % after a second */
+    services_set_active(app.page == PAGE_SERVICES);
 
     int err = 0;
     int32_t width = (int32_t)settings_get_int_in(prefs, "window", "width", WINDOW_W_DEFAULT,
@@ -1184,6 +1276,8 @@ int main(int argc, char **argv)
         }
         if (child_count > 0)
             reap_children();
+        if (services_poll() && app.page == PAGE_SERVICES)
+            app_invalidate(DIRTY_CONTENT);
         flush();
 
         /* Sleep until the next sample, the message's end, or an event. */
@@ -1193,6 +1287,14 @@ int main(int argc, char **argv)
             wake = app.message_until;
         if (child_count > 0 && now + 2000 < wake)
             wake = now + 2000;          /* look at our children now and then */
+        /* The Services page: initk's answers come from the asker thread;
+         * look for them often (a quarter of a second is "at once" for a
+         * person, and costs nothing). The Startup apps page looks at its
+         * file every 2 s. */
+        if (app.page == PAGE_SERVICES && now + 250 < wake)
+            wake = now + 250;
+        if (app.page == PAGE_STARTUP && now + 2000 < wake)
+            wake = now + 2000;
         uint64_t timeout = wake == UINT64_MAX ? TIMEOUT_FOREVER : wake > now ? wake - now : 1;
         struct wm_event e;
         int r = wm_wait_event(&e, timeout);

@@ -17,6 +17,16 @@
  * columns are left out of the layout - never squeezed into "..." - and
  * come back when it widens.
  *
+ * GROUPS
+ * As Windows' "Apps / Background processes / Windows processes": your
+ * own programs first, then "Kovalen processes" - process 1, the services,
+ * root's, the service accounts', the login screen's, and the kernel's own
+ * line (its threads, the processor time no program accounts for) - then
+ * other people's, if any run (model.c, process_group). Each group has a
+ * header that folds it (click it, or Left/Right/Enter on it); sorting
+ * works within each group. The grouping can be switched off (the column
+ * menu, the Settings page): then it is one plain list as before.
+ *
  * THE SELECTION IS A PID, NOT A ROW NUMBER
  * The table is rebuilt at every sample: programs start and end, and sorted
  * by CPU the rows move. If the selection were "row 5", it would silently
@@ -86,22 +96,37 @@ static size_t last_visible_rows = 10;
 
 /* ---------------------------------------------------------------- view -- */
 
-/* The position of the selected pid in the view, or -1. */
+/* The row of view item i, or NULL for a header or the kernel's line. */
+static const struct proc_row *row_at(size_t i)
+{
+    return i < app.view_count && VIEW_IS_ROW(app.view[i]) ? &app.monitor.rows[app.view[i]]
+                                                          : NULL;
+}
+
+/* The position of the selected pid (or the focused header) in the view,
+ * or -1. */
 static long selected_index(void)
 {
-    if (app.selected_pid == 0)
+    if (app.selected_pid == 0) {
+        if (app.focus_header < 0)
+            return -1;
+        for (size_t i = 0; i < app.view_count; i++)
+            if (app.view[i] == VIEW_HEADER(app.focus_header))
+                return (long)i;
         return -1;
-    const struct monitor *m = &app.monitor;
-    for (size_t i = 0; i < app.view_count; i++)
-        if (m->rows[app.view[i]].pid == app.selected_pid)
+    }
+    for (size_t i = 0; i < app.view_count; i++) {
+        const struct proc_row *r = row_at(i);
+        if (r != NULL && r->pid == app.selected_pid)
             return (long)i;
+    }
     return -1;
 }
 
 const struct proc_row *processes_selected(void)
 {
     long i = selected_index();
-    return i < 0 ? NULL : &app.monitor.rows[app.view[i]];
+    return i < 0 ? NULL : row_at((size_t)i);
 }
 
 static void clamp_scroll(void)
@@ -124,12 +149,22 @@ static void ensure_visible(size_t i)
 void processes_refresh_view(void)
 {
     const struct monitor *m = &app.monitor;
-    app.view_count = build_view(m->rows, m->row_count, app.filter, app.sort_key,
-                                app.sort_descending, app.view);
-    /* The selected program may have gone (or been filtered out): then
-     * nothing is selected - never a neighbour in its place. */
-    if (selected_index() < 0)
+    kernel_line_compute(m->rows, m->row_count, m->total_permille, m->sched.threads,
+                        m->have_memory_stats ? &m->memory : NULL, &app.kernel);
+    if (app.grouped)
+        app.view_count = build_grouped_view(m->rows, m->row_count, app.filter, app.sort_key,
+                                            app.sort_descending, app.our_uid, app.collapsed,
+                                            m->sched.threads > 0, app.view, NULL);
+    else
+        app.view_count = build_view(m->rows, m->row_count, app.filter, app.sort_key,
+                                    app.sort_descending, app.view);
+    /* The selected program may have gone (or been filtered out, or its
+     * group folded): then nothing is selected - never a neighbour in its
+     * place. */
+    if (selected_index() < 0) {
         app.selected_pid = 0;
+        app.focus_header = -1;
+    }
     if (app.hover_row >= (int)app.view_count)
         app.hover_row = -1;
     clamp_scroll();
@@ -262,10 +297,106 @@ static void heat_chip(struct gfx_surface *s, const struct table *t, enum column 
                                          ROW_HEIGHT - 4), 5, color);
 }
 
+/* A group's header: a chevron, its title and count, and its share of
+ * the CPU and the memory in those columns. */
+static void draw_group_header(struct gfx_surface *s, const struct table *t, size_t view_index,
+                              int32_t y)
+{
+    const struct monitor *m = &app.monitor;
+    enum proc_group g = VIEW_GROUP(app.view[view_index]);
+    bool folded = (app.collapsed & (1u << g)) != 0;
+    struct gfx_rect pill = gfx_rect_make(t->rows.x + 2, y + 1, t->right - t->rows.x - 4,
+                                         ROW_HEIGHT - 2);
+    if (app.selected_pid == 0 && app.focus_header == (int)g)
+        gfx_fill_round_rect(s, pill, 6, COLOR_SELECTED);
+    else if ((int)view_index == app.hover_row)
+        gfx_fill_round_rect(s, pill, 6, COLOR_HOVER);
+    look_chevron(s, (float)(t->rows.x + 16), (float)y + ROW_HEIGHT / 2.0f, folded ? 3 : 1,
+                 COLOR_TEXT_2);
+    size_t members = 0;
+    uint32_t cpu = 0;
+    uint64_t memory = 0;
+    for (size_t i = 0; i < m->row_count; i++) {
+        const struct proc_row *r = &m->rows[i];
+        if (process_group(r, app.our_uid) != g || !row_matches(r, app.filter))
+            continue;
+        members++;
+        if (!r->finished)
+            cpu += r->cpu_permille;
+        memory += r->memory_bytes;
+    }
+    if (g == GROUP_SYSTEM && m->sched.threads > 0) {
+        cpu += app.kernel.cpu_permille;
+        memory += app.kernel.memory_bytes;
+    }
+    char text[96];
+    snprintf(text, sizeof text, "%s (%zu)", group_title(g), members);
+    gfx_draw_text_in(s, fonts.bold, gfx_rect_make(t->rows.x + 32, y, t->col_w[COLUMN_NAME] +
+                                                  t->col_w[COLUMN_PID], ROW_HEIGHT),
+                     text, GFX_ALIGN_LEFT, COLOR_TEXT);
+    if (t->col_w[COLUMN_CPU] > 0) {
+        format_permille(cpu > PERMILLE_MAX ? PERMILLE_MAX : cpu, text, sizeof text);
+        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(t->col_x[COLUMN_CPU] + CELL_PAD, y,
+                                                        t->col_w[COLUMN_CPU] - 2 * CELL_PAD,
+                                                        ROW_HEIGHT),
+                         text, GFX_ALIGN_RIGHT, COLOR_TEXT_2);
+    }
+    if (t->col_w[COLUMN_MEMORY] > 0) {
+        format_bytes(memory, text, sizeof text);
+        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(t->col_x[COLUMN_MEMORY] + CELL_PAD, y,
+                                                        t->col_w[COLUMN_MEMORY] - 2 * CELL_PAD,
+                                                        ROW_HEIGHT),
+                         text, GFX_ALIGN_RIGHT, COLOR_TEXT_2);
+    }
+}
+
+/* The kernel's own line: not a program (no pid, nothing to end). */
+static void draw_kernel_line(struct gfx_surface *s, const struct table *t, int32_t y)
+{
+    char text[64];
+    for (int c = 0; c < COLUMN_COUNT; c++) {
+        if (t->col_w[c] == 0)
+            continue;
+        struct gfx_rect cell = gfx_rect_make(t->col_x[c] + CELL_PAD, y,
+                                             t->col_w[c] - 2 * CELL_PAD, ROW_HEIGHT);
+        text[0] = '\0';
+        switch ((enum column)c) {
+        case COLUMN_NAME:
+            icon_app(s, cell.x + 4 + 16, y + (ROW_HEIGHT - 16) / 2, 16, true);
+            cell.x += 46;
+            cell.w -= 46;
+            strlcpy(text, "Kernel", sizeof text);
+            break;
+        case COLUMN_STATUS:  strlcpy(text, "Running", sizeof text); break;
+        case COLUMN_USER:    strlcpy(text, "root", sizeof text); break;
+        case COLUMN_CPU:     format_permille(app.kernel.cpu_permille, text, sizeof text); break;
+        case COLUMN_MEMORY:  format_bytes(app.kernel.memory_bytes, text, sizeof text); break;
+        case COLUMN_THREADS: snprintf(text, sizeof text, "%u", app.kernel.threads); break;
+        case COLUMN_PID:     strlcpy(text, "-", sizeof text); break;
+        default: break;
+        }
+        bool quiet = c == COLUMN_STATUS || c == COLUMN_USER;
+        gfx_draw_text_in(s, fonts.normal, cell, text,
+                         column_info[c].numeric ? GFX_ALIGN_RIGHT : GFX_ALIGN_LEFT,
+                         quiet ? COLOR_TEXT_2 : COLOR_TEXT);
+    }
+}
+
 static void draw_row(struct gfx_surface *s, const struct table *t, size_t view_index,
                      int32_t y, const struct clock_now *now)
 {
     const struct monitor *m = &app.monitor;
+    if (VIEW_IS_HEADER(app.view[view_index])) {
+        draw_group_header(s, t, view_index, y);
+        return;
+    }
+    if (app.view[view_index] == VIEW_KERNEL) {
+        if ((int)view_index == app.hover_row)
+            gfx_fill_round_rect(s, gfx_rect_make(t->rows.x + 2, y + 1, t->right - t->rows.x - 4,
+                                                 ROW_HEIGHT - 2), 6, COLOR_HOVER);
+        draw_kernel_line(s, t, y);
+        return;
+    }
     const struct proc_row *row = &m->rows[app.view[view_index]];
     bool selected = row->pid == app.selected_pid;
 
@@ -293,10 +424,12 @@ static void draw_row(struct gfx_surface *s, const struct table *t, size_t view_i
         struct gfx_rect cell = gfx_rect_make(t->col_x[c] + CELL_PAD, y,
                                              t->col_w[c] - 2 * CELL_PAD, ROW_HEIGHT);
         if (c == COLUMN_NAME) {
-            icon_app(s, cell.x + 4, y + (ROW_HEIGHT - 16) / 2, 16,
+            /* In groups, the rows sit under their header's title. */
+            int32_t indent = app.grouped ? 16 : 0;
+            icon_app(s, cell.x + 4 + indent, y + (ROW_HEIGHT - 16) / 2, 16,
                      (row->flags & PROCESS_ENTRY_SYSTEM) != 0);
-            cell.x += 30;
-            cell.w -= 30;
+            cell.x += 30 + indent;
+            cell.w -= 30 + indent;
         }
         cell_text(row, (enum column)c, now, text, sizeof text);
         bool quiet = !row->finished && (c == COLUMN_STATUS || c == COLUMN_PATH ||
@@ -410,14 +543,49 @@ void processes_menu_anchor(const struct layout *l, int32_t *x, int32_t *y)
 
 /* --------------------------------------------------------------- input -- */
 
-static void select_index(size_t i)
+/* Put the keyboard on item i: a program (selected) or a group header
+ * (focused, nothing selected). The kernel's line can't be: it is passed
+ * over in the direction of travel. */
+static void select_index_toward(size_t i, int direction)
 {
     if (app.view_count == 0)
         return;
     if (i >= app.view_count)
         i = app.view_count - 1;
-    app.selected_pid = app.monitor.rows[app.view[i]].pid;
+    if (app.view[i] == VIEW_KERNEL) {
+        if (direction >= 0 && i + 1 < app.view_count)
+            i++;
+        else if (i > 0)
+            i--;
+    }
+    const struct proc_row *r = row_at(i);
+    if (r != NULL) {
+        app.selected_pid = r->pid;
+        app.focus_header = -1;
+    } else if (VIEW_IS_HEADER(app.view[i])) {
+        app.selected_pid = 0;
+        app.focus_header = (int)VIEW_GROUP(app.view[i]);
+    }
     ensure_visible(i);
+}
+
+static void select_index(size_t i)
+{
+    select_index_toward(i, 1);
+}
+
+/* Fold or unfold group g (or set it: fold < 0 toggles). */
+static void fold_group(enum proc_group g, int fold)
+{
+    bool folded = (app.collapsed & (1u << g)) != 0;
+    bool want = fold < 0 ? !folded : fold > 0;
+    if (want == folded)
+        return;
+    if (want)
+        app.collapsed |= 1u << g;
+    else
+        app.collapsed &= ~(1u << g);
+    processes_refresh_view();
 }
 
 static void sort_by(enum column c, bool descending)
@@ -520,9 +688,10 @@ bool processes_pointer(const struct layout *l, const struct input_event *e)
     if (right) {
         if (gfx_rect_contains(t.header, e->x, e->y)) {
             open_column_menu(e->x, e->y);
-        } else if (row >= 0) {
+        } else if (row >= 0 && row_at((size_t)row) != NULL) {
             /* As everywhere: a right-click selects what it points at. */
-            app.selected_pid = app.monitor.rows[app.view[row]].pid;
+            app.selected_pid = row_at((size_t)row)->pid;
+            app.focus_header = -1;
             app_invalidate(DIRTY_CONTENT);
             open_process_menu(e->x, e->y);
         }
@@ -533,11 +702,19 @@ bool processes_pointer(const struct layout *l, const struct input_event *e)
         if (column >= 0) {
             set_sort((enum column)column);
             changed = true;
-        } else if (row >= 0) {
-            int64_t pid = app.monitor.rows[app.view[row]].pid;
+        } else if (row >= 0 && VIEW_IS_HEADER(app.view[row])) {
+            /* A group's header: fold or unfold it. */
+            enum proc_group g = VIEW_GROUP(app.view[row]);
+            app.selected_pid = 0;
+            app.focus_header = (int)g;
+            fold_group(g, -1);
+            changed = true;
+        } else if (row >= 0 && row_at((size_t)row) != NULL) {
+            int64_t pid = row_at((size_t)row)->pid;
             uint64_t now = uptime_ms();
             bool twice = pid == last_click_pid && now - last_click_ms < DOUBLE_CLICK_MS;
             app.selected_pid = pid;
+            app.focus_header = -1;
             last_click_pid = pid;
             last_click_ms = now;
             if (twice) {
@@ -582,15 +759,28 @@ bool processes_key(const struct layout *l, const struct input_event *e)
         default:        return false;
         }
     }
+    /* On a group's header: Left folds, Right unfolds, Enter and Space
+     * toggle (as in a tree). */
+    if (i >= 0 && VIEW_IS_HEADER(app.view[i])) {
+        enum proc_group g = VIEW_GROUP(app.view[i]);
+        switch (e->key) {
+        case KEY_LEFT:     fold_group(g, 1); return true;
+        case KEY_RIGHT:    fold_group(g, 0); return true;
+        case KEY_ENTER:
+        case KEY_KP_ENTER:
+        case KEY_SPACE:    fold_group(g, -1); return true;
+        default:           break;
+        }
+    }
     switch (e->key) {
     case KEY_UP:
-        select_index(i <= 0 ? 0 : (size_t)i - 1);
+        select_index_toward(i <= 0 ? 0 : (size_t)i - 1, -1);
         return true;
     case KEY_DOWN:
         select_index(i < 0 ? 0 : (size_t)i + 1);
         return true;
     case KEY_PAGE_UP:
-        select_index(i < 0 ? 0 : (size_t)i > page ? (size_t)i - page : 0);
+        select_index_toward(i < 0 ? 0 : (size_t)i > page ? (size_t)i - page : 0, -1);
         return true;
     case KEY_PAGE_DOWN:
         select_index(i < 0 ? page : (size_t)i + page);
@@ -607,9 +797,9 @@ bool processes_key(const struct layout *l, const struct input_event *e)
         return true;
     case KEY_ENTER:
     case KEY_KP_ENTER:
-        if (i >= 0)
+        if (processes_selected() != NULL)
             app_do_action(ACT_PROPERTIES);
-        return i >= 0;
+        return processes_selected() != NULL;
     default:
         return false;
     }

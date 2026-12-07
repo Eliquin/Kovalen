@@ -11,7 +11,12 @@
  *                      the numbers change with every sample, and when the
  *                      program ends the box says so instead of vanishing.
  *
- * Both are modal: while one is open it takes every key and click, and the
+ *   "Stop sessionk?"   before stopping or restarting a service the boot or
+ *                      the session rests on (critical, the session's, the
+ *                      accounts'): initk does it at once;
+ *   Add a startup app  a command line to type (startup_page.c checks it).
+ *
+ * All are modal: while one is open it takes every key and click, and the
  * window behind is dimmed (look_dim). Enter does the obvious thing (End /
  * Close), Esc cancels. The ending itself is main.c's (app_end_programs),
  * so the rules live in one place.
@@ -23,7 +28,7 @@
  */
 #include "taskmgr.h"
 
-enum dialog_kind { DIALOG_NONE, DIALOG_END, DIALOG_PROPERTIES };
+enum dialog_kind { DIALOG_NONE, DIALOG_END, DIALOG_PROPERTIES, DIALOG_SERVICE, DIALOG_ADD };
 
 #define END_LIST_MAX     PROCESS_LIST_MAX
 #define DIALOG_END_W     460
@@ -45,6 +50,14 @@ static struct {
     bool     have_details;
     struct proc_row row;            /* the last row seen for it            */
     bool     gone;                  /* no longer in the process table      */
+    /* Service. */
+    enum service_action action;
+    char     service[INIT_SERVICE_NAME_SIZE];
+    uint8_t  service_flags;
+    /* Add a startup app. */
+    char     command[STARTUP_COMMAND_MAX];
+    size_t   command_length;
+    char     problem[160];          /* why the last try was refused         */
 } dlg;
 
 bool dialog_is_open(void)
@@ -92,6 +105,28 @@ void dialog_confirm_end(int64_t pid, bool tree)
     dlg.tree = tree && dlg.count > 1;
     strlcpy(dlg.name, row->name, sizeof dlg.name);
     dlg.kind = DIALOG_END;
+    dlg.hover = 0;
+    app_invalidate(DIRTY_ALL);
+}
+
+/* ------------------------------------------------------------ services -- */
+
+void dialog_confirm_service(enum service_action a, const struct service_row *row)
+{
+    dlg.action = a;
+    strlcpy(dlg.service, row->name, sizeof dlg.service);
+    dlg.service_flags = row->flags;
+    dlg.kind = DIALOG_SERVICE;
+    dlg.hover = 0;
+    app_invalidate(DIRTY_ALL);
+}
+
+void dialog_add_startup(void)
+{
+    dlg.command[0] = '\0';
+    dlg.command_length = 0;
+    dlg.problem[0] = '\0';
+    dlg.kind = DIALOG_ADD;
     dlg.hover = 0;
     app_invalidate(DIRTY_ALL);
 }
@@ -283,6 +318,12 @@ static void dialog_layout(const struct layout *l, struct dialog_rects *d)
     if (dlg.kind == DIALOG_END) {
         w = DIALOG_END_W;
         h = end_height();
+    } else if (dlg.kind == DIALOG_SERVICE) {
+        w = DIALOG_END_W;
+        h = 210;
+    } else if (dlg.kind == DIALOG_ADD) {
+        w = PROPS_W;
+        h = 250;
     } else {
         w = PROPS_W;
         h = 70 + (int32_t)props_lines() * LINE_H + 64;
@@ -383,6 +424,53 @@ static void draw_properties(struct gfx_surface *s, const struct dialog_rects *d)
     look_button(s, d->secondary, "Close", LOOK_BUTTON_PRIMARY, dlg.hover == 2 ? LOOK_HOT : 0);
 }
 
+static void draw_service(struct gfx_surface *s, const struct dialog_rects *d)
+{
+    const char *verb = service_action_verb(dlg.action);
+    char title[INIT_SERVICE_NAME_SIZE + 24];
+    snprintf(title, sizeof title, "%c%s %s?", verb[0] - 'a' + 'A', verb + 1, dlg.service);
+    int32_t y = look_dialog(s, d->box, title);
+    char text[360];
+    if (dlg.service_flags & INIT_SERVICE_SESSION)
+        snprintf(text, sizeof text, "%s runs the login screen and the desktop. Stopping it "
+                 "ends the session: every open program closes and unsaved work is lost.",
+                 dlg.service);
+    else if (dlg.service_flags & INIT_SERVICE_ACCOUNTS)
+        snprintf(text, sizeof text, "%s checks every password. While it is not running "
+                 "nobody can log in or unlock the screen.", dlg.service);
+    else
+        snprintf(text, sizeof text, "%s is critical: if it can't come back, the system opens "
+                 "the rescue console.", dlg.service);
+    gfx_draw_text_wrapped(s, fonts.normal,
+                          gfx_rect_make(d->box.x + 24, y + 8, d->box.w - 48,
+                                        d->primary.y - y - 16),
+                          text, GFX_ALIGN_LEFT, COLOR_TEXT_2);
+    char label[24];
+    snprintf(label, sizeof label, "%c%s", verb[0] - 'a' + 'A', verb + 1);
+    look_button(s, d->primary, label, LOOK_BUTTON_DANGER, dlg.hover == 1 ? LOOK_HOT : 0);
+    look_button(s, d->secondary, "Cancel", LOOK_BUTTON_NORMAL, dlg.hover == 2 ? LOOK_HOT : 0);
+}
+
+static void draw_add(struct gfx_surface *s, const struct dialog_rects *d)
+{
+    int32_t y = look_dialog(s, d->box, "Add a startup app");
+    gfx_draw_text_wrapped(s, fonts.normal,
+                          gfx_rect_make(d->box.x + 24, y + 4, d->box.w - 48, 40),
+                          "The program and its arguments, as in a terminal: \"notepad "
+                          "/home/you/todo.txt\". Only programs Kovalen trusts can start.",
+                          GFX_ALIGN_LEFT, COLOR_TEXT_2);
+    struct gfx_rect field = gfx_rect_make(d->box.x + 24, y + 52, d->box.w - 48, LOOK_FIELD_H);
+    look_field(s, field, dlg.command, dlg.command_length, dlg.command_length,
+               dlg.command_length, "notepad", LOOK_FOCUS);
+    if (dlg.problem[0] != '\0')
+        gfx_draw_text_wrapped(s, fonts.normal,
+                              gfx_rect_make(d->box.x + 24, field.y + field.h + 8,
+                                            d->box.w - 48, d->primary.y - field.y - field.h - 12),
+                              dlg.problem, GFX_ALIGN_LEFT, COLOR_DANGER);
+    look_button(s, d->primary, "Add", LOOK_BUTTON_PRIMARY, dlg.hover == 1 ? LOOK_HOT : 0);
+    look_button(s, d->secondary, "Cancel", LOOK_BUTTON_NORMAL, dlg.hover == 2 ? LOOK_HOT : 0);
+}
+
 void dialog_draw(struct gfx_surface *s, const struct layout *l)
 {
     if (dlg.kind == DIALOG_NONE)
@@ -393,6 +481,10 @@ void dialog_draw(struct gfx_surface *s, const struct layout *l)
     dialog_layout(l, &d);
     if (dlg.kind == DIALOG_END)
         draw_end(s, &d);
+    else if (dlg.kind == DIALOG_SERVICE)
+        draw_service(s, &d);
+    else if (dlg.kind == DIALOG_ADD)
+        draw_add(s, &d);
     else
         draw_properties(s, &d);
 }
@@ -426,6 +518,18 @@ static void primary(void)
         dlg.kind = DIALOG_NONE;
         app_invalidate(DIRTY_ALL);
         app_end_programs(dlg.pids, dlg.count, dlg.name);
+    } else if (dlg.kind == DIALOG_SERVICE) {
+        dlg.kind = DIALOG_NONE;
+        app_invalidate(DIRTY_ALL);
+        services_send(dlg.action, dlg.service);
+    } else if (dlg.kind == DIALOG_ADD) {
+        char why[sizeof dlg.problem];
+        if (startup_add_command(dlg.command, why, sizeof why) == 0) {
+            dlg.kind = DIALOG_NONE;
+        } else {
+            snprintf(dlg.problem, sizeof dlg.problem, "Can't add it: %s.", why);
+        }
+        app_invalidate(DIRTY_ALL);
     } else {
         copy_properties();
     }
@@ -436,13 +540,32 @@ void dialog_key(const struct input_event *e)
     if (e->action == KEY_ACTION_RELEASE)
         return;
     bool ctrl = (e->modifiers & MOD_CTRL) != 0;
+    if (dlg.kind == DIALOG_ADD && e->key != KEY_ESCAPE && e->key != KEY_ENTER &&
+        e->key != KEY_KP_ENTER) {
+        /* The text field: plain ASCII (program names and paths), one byte
+         * per character so Backspace is trivially right. */
+        if (e->key == KEY_BACKSPACE) {
+            if (dlg.command_length > 0)
+                dlg.command[--dlg.command_length] = '\0';
+        } else if (e->codepoint >= 0x20 && e->codepoint < 0x7F &&
+                   !(e->modifiers & (MOD_CTRL | MOD_ALT)) &&
+                   dlg.command_length + 1 < sizeof dlg.command) {
+            dlg.command[dlg.command_length++] = (char)e->codepoint;
+            dlg.command[dlg.command_length] = '\0';
+        } else {
+            return;
+        }
+        dlg.problem[0] = '\0';
+        app_invalidate(DIRTY_ALL);
+        return;
+    }
     switch (e->key) {
     case KEY_ESCAPE:
         dialog_close();
         return;
     case KEY_ENTER:
     case KEY_KP_ENTER:
-        if (dlg.kind == DIALOG_END)
+        if (dlg.kind == DIALOG_END || dlg.kind == DIALOG_SERVICE || dlg.kind == DIALOG_ADD)
             primary();
         else
             dialog_close();
