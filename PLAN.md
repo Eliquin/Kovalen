@@ -420,7 +420,20 @@ until the kernel is hardened and fast*). After the Foundation:
    happens if it dies), then initk calling today's start-up code, then
    ordering and restarts, then the session manager (`sessionk`) out of
    `src/session/session.c` - the old path stays until the new one has
-   the same tests.
+   the same tests. **The design is `docs/SERVICES.md`** (owner's
+   decision, December 2026: done as THE_BIG_PICTURE section I's core, in
+   four phases, each with its own tests and commits):
+   - **A. Kernel mechanisms**: process handles (`SYS_PROCESS`, waitable),
+     service groups, spawning as a user / protected / in the foreground,
+     `SYS_WAIT` -1 and orphans adopted by process 1, the process 1 rules
+     (can't be ended, its end is a panic, only it powers off, the `init`
+     port name, `SYS_INIT`).
+   - **B. `initk`**: service files in `/res/services`, the dependency
+     graph, states and restart policy, the `init` port, the `service`
+     command, service output in the log, shutdown in order.
+   - **C. Out of the kernel**: `securityk` kept by `initk` (the kernel
+     keeper thread goes), the session manager becomes `sessionk`.
+   - **D. Fault injection** (Boot hardening item 10) and the docs.
 2. **A network service**: DHCP and the Wi-Fi WPA handshake (EAPOL) move
    to a user-space service. The kernel keeps the drivers, interfaces,
    sockets, the firewall, a channel for handshake frames and installing
