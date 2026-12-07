@@ -74,8 +74,10 @@ static int replace(const char *path, const void *data, size_t size)
         err = file_rename(temporary, path);
     if (err < 0)
         file_delete(temporary);
-    fs_sync();
-    return err;
+    /* Saved only if it reached the disk: a disk that lost the writes
+     * fails the change instead of letting it vanish at the next boot. */
+    int synced = fs_sync_path(path);
+    return err < 0 ? err : synced;
 }
 
 static int append(const char *path, const void *data, size_t size)
@@ -93,8 +95,8 @@ static int append(const char *path, const void *data, size_t size)
         return h;
     int err = write_all(h, data, size);
     handle_close(h);
-    fs_sync();
-    return err;
+    int synced = fs_sync_path(path);
+    return err < 0 ? err : synced;
 }
 
 int main(int argc, char **argv)

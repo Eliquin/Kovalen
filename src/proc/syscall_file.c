@@ -326,10 +326,15 @@ FILE_SYSCALL(sys_rename)
     return err < 0 ? err : vfs_rename(from, to);
 }
 
+/* a1 = NULL: every filesystem; else only the one that path is on. */
 FILE_SYSCALL(sys_fs_sync)
 {
-    UNUSED3(a1, a2, a3); (void)a4; (void)a5;
-    return vfs_sync_all();
+    UNUSED3(a2, a3, a4); (void)a5;
+    if (a1 == 0)
+        return vfs_sync_all();
+    char path[FILE_PATH_MAX];
+    int err = user_path(a1, path);
+    return err < 0 ? err : vfs_sync_path(path);
 }
 
 FILE_SYSCALL(sys_fs_info)

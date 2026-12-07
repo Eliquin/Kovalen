@@ -613,6 +613,13 @@ test-secure-screen: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-boot-
 test: test-secure-screen
 .PHONY: test-secure-screen
 
+# Hardware that fails while Kovalen runs (tests/hw-fault-test.sh, boot
+# hardening item 10): unreadable disks, a disk that dies, pulled devices.
+test-hw-faults: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-secure-screen)
+	tests/hw-fault-test.sh
+test: test-hw-faults
+.PHONY: test-hw-faults
+
 # Host-side fuzzing of the disk, partition, USB and ELF parsers; adds
 # fuzz-check-storage to `make test` and the `make fuzz` target.
 include tools/fuzz/storage/fuzz.mk

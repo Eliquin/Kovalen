@@ -532,3 +532,41 @@ KTEST(block_rescan_defers_freeing_a_referenced_partition)
     KCHECK(kept);
     drop_disk(disk);
 }
+
+/* A disk whose writes all fail (a RAM disk with its write swapped out). */
+static int broken_write(struct block_device *dev, uint64_t lba, size_t count,
+                        const void *buffer)
+{
+    (void)dev; (void)lba; (void)count; (void)buffer;
+    return -EIO;
+}
+
+/* The cache gives up on a block that can't be written: then the disk goes
+ * read-only (nothing more is lost silently), and every sync of it fails -
+ * also one after the flusher gave up, which found nothing left to write. */
+KTEST(a_disk_that_loses_writes_turns_read_only_and_its_syncs_fail)
+{
+    struct block_device *dev = make_disk("ktram9", 64);
+    KCHECK(dev != NULL);
+    static struct block_ops broken;
+    const struct block_ops *working = dev->ops;
+    broken = *working;
+    broken.write = broken_write;
+
+    uint8_t sector[SECTOR_SIZE];
+    memset(sector, 0x5a, sizeof sector);
+    KCHECK_EQ(block_write(dev, 0, 1, sector), 0);       /* only cached */
+    dev->ops = &broken;
+    KCHECK_EQ(block_sync(dev), -EIO);
+    KCHECK(dev->lost_writes > 0);
+    KCHECK(dev->read_only);
+    KCHECK(dev->read_only_reason[0] != '\0');
+    KCHECK_EQ(block_write(dev, 1, 1, sector), -EROFS);
+    KCHECK_EQ(block_sync(dev), -EIO);                   /* nothing dirty, still */
+
+    dev->ops = working;                                 /* to drop it */
+    dev->read_only = false;
+    dev->lost_writes = 0;
+    dev->read_only_reason[0] = '\0';
+    drop_disk(dev);
+}

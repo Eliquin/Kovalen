@@ -386,7 +386,7 @@ int doc_save(struct document *doc, const char *path, char *detail, size_t detail
     }
 
     /* Push it all to the disk now: "Saved" should mean saved. */
-    err = fs_sync();
+    err = fs_sync_path(path);
     if (err < 0) {
         snprintf(detail, detail_size, "%s was written, but the disk reported an error while "
                  "storing it. %s", name, np_error_text(err));

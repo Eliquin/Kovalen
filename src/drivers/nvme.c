@@ -677,6 +677,9 @@ static bool setup(const struct pci_device *pci)
     if (submit(n, &n->admin, &c, NULL) != 0)
         goto fail;
 
+    /* Named before the first read below, so its warnings say which disk. */
+    ksnprintf(n->device.name, sizeof n->device.name, "nvme%lu", (uint64_t)disk_count);
+
     /* The I/O queue's interrupt proves itself with a read of block 0
      * (reading only: the disk may hold another system). */
     if (interrupts) {
@@ -696,7 +699,6 @@ static bool setup(const struct pci_device *pci)
     }
 
     struct block_device *d = &n->device;
-    ksnprintf(d->name, sizeof d->name, "nvme%lu", (uint64_t)disk_count);
     strlcpy(d->model, model, sizeof d->model);
     d->sectors = blocks << (n->block_shift - 9);
     d->read_only = !boot_cmdline_has("nvme=rw");

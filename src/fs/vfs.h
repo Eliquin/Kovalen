@@ -179,6 +179,11 @@ int  vfs_statfs(const char *path, struct fs_info *out);
 int  vfs_volume_serial(const char *path, uint32_t *out);
 /* Write all cached data of every filesystem to its disk. */
 int  vfs_sync_all(void);
+/* Write the cached data of the one filesystem `path` is on: 0, or -EIO
+ * when it did not all reach the disk (or a disk lost writes earlier -
+ * block_sync), or the errors of finding it. What a saver that must know
+ * its data is safe calls. */
+int  vfs_sync_path(const char *path);
 /* Unmount everything (shutdown). Returns the number that failed. */
 int  vfs_unmount_all(void);
 

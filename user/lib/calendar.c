@@ -1054,7 +1054,7 @@ static int replace_locked(const struct cal_store *s, const char *text, size_t si
     path_with(s, ".old", old_path, sizeof old_path);
     int err = write_file(new_path, text, size);
     if (err == 0)
-        err = fs_sync();
+        err = fs_sync_path(new_path);
     if (err < 0) {
         file_delete(new_path);
         return err;

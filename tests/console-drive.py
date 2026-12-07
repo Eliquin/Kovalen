@@ -15,6 +15,8 @@ the serial log. SCRIPT has one step per line:
                     esc or ctrl-alt-delete)
     sleep SECONDS   wait
     screendump PATH save the screen (PPM) - for a person to look at
+    monitor CMD     any other QEMU monitor command (device_del ID,
+                    device_add ..., set_link ID on|off: hardware faults)
     # ...           a comment
 
 Exit status 0 when every step is done; 1 and the step that timed out
@@ -114,6 +116,10 @@ def main():
         elif word == 'screendump':
             monitor.sendall(('screendump %s\n' % text).encode())
             time.sleep(0.5)
+            drain()
+        elif word == 'monitor':
+            monitor.sendall(('%s\n' % text).encode())
+            time.sleep(1.0)
             drain()
         else:
             print('console-drive: step %d: unknown "%s"' % (number, word))

@@ -214,7 +214,9 @@ understand all of it.
   `whoami`, `id`; on a FAT32 disk a file without w bits is read-only, as
   in Windows
 - **Files on a real disk**: a PCI bus scan, a SATA (AHCI) driver using DMA
-  and interrupts, a write-back block cache, MBR/GPT partitions, and a
+  and interrupts, a write-back block cache (a disk that keeps failing
+  writes is made read-only with a loud warning, and saves on it report
+  the failure instead of "saved"), MBR/GPT partitions, and a
   **FAT32** filesystem with long names - the disk can be read by Windows
   and Linux, and `format` makes one the way Windows would. A VFS puts it
   all in one tree: `/disk` (FAT32), `/tmp` (in RAM), `/bin` (the programs),

@@ -1152,6 +1152,18 @@ int vfs_sync_all(void)
     return result;
 }
 
+static int sync_one(struct filesystem *fs)
+{
+    return fs->ops->sync != NULL && fs->ops->sync(fs) < 0 ? -EIO : 0;
+}
+
+int vfs_sync_path(const char *path)
+{
+    int result = page_cache_sync_all();
+    int err = NAME_OP(path, false, sync_one(fs));
+    return err < 0 ? err : result;
+}
+
 int vfs_with_filesystem(const char *mount_path, int (*fn)(struct filesystem *fs, void *arg),
                         void *arg)
 {

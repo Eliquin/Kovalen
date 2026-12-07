@@ -388,10 +388,25 @@ tests; most of it prepares Foundation 2's init (below):
    could imitate. Plan a secure-attention key (Ctrl+Alt+Del, seen only
    by the kernel) that always brings up the system's own login surface,
    and password entry only there.
-10. 🟡 **Fault-injection runs** (done for items 4 and 7 and the services: `src/proc/initk_run_test.c` runs the real `initk` against a crash loop, a service that never says ready, a broken service file, a dependency cycle, a critical service that crash-loops and one whose program is missing; `src/session/session_test.c` runs the real `sessionk` against a desktop that crash-loops, fails to start, never says ready or is ended from a task manager; `security_service_that_hangs_or_crashes_is_stopped_and_replaced`; the hw-matrix boots, among them `rescue-initk-off`; item 4's kernel stages: `tests/boot-stage-test.sh` makes an optional, a recoverable (before and after the timer) and a fatal stage fail and one stall past its deadline. Each checks the policy's answer and the log line. item 3's cases: `src/boot/boot_policy_test.c` and `tests/boot-policy-test.sh` - changed kernel, critical, service and optional files, a missing critical file, no list, a damaged or rewritten list, an aliased critical program, `selftest` and a loosening option ignored): for each failure in items 3, 4 and 7 a test
+10. ✅ **Fault-injection runs** (done for items 4 and 7 and the services: `src/proc/initk_run_test.c` runs the real `initk` against a crash loop, a service that never says ready, a broken service file, a dependency cycle, a critical service that crash-loops and one whose program is missing; `src/session/session_test.c` runs the real `sessionk` against a desktop that crash-loops, fails to start, never says ready or is ended from a task manager; `security_service_that_hangs_or_crashes_is_stopped_and_replaced`; the hw-matrix boots, among them `rescue-initk-off`; item 4's kernel stages: `tests/boot-stage-test.sh` makes an optional, a recoverable (before and after the timer) and a fatal stage fail and one stall past its deadline. Each checks the policy's answer and the log line. item 3's cases: `src/boot/boot_policy_test.c` and `tests/boot-policy-test.sh` - changed kernel, critical, service and optional files, a missing critical file, no list, a damaged or rewritten list, an aliased critical program, `selftest` and a loosening option ignored): for each failure in items 3, 4 and 7 a test
    that causes it (QEMU options or boot options) and checks the result
    matches the policy - continue, continue degraded, text login, rescue
    console or a clean stop - and that the log says so.
+   Hardware that fails while Kovalen runs: `tests/hw-fault-test.sh`
+   (`make test-hw-faults`) uses QEMU's blkdebug and monitor - a SATA disk,
+   an NVMe SSD and a USB stick whose reads all fail (each reported by its
+   name, nothing mounted, the login screen comes); a disk that dies after
+   its first flush (the block cache gives up, logs a [FAILED] line and
+   makes the disk read-only, and a password change on it is refused as not
+   saved instead of reported done); a USB stick and keyboard pulled out
+   (and the keyboard plugged back) and the network cable pulled and put
+   back. What the runs found and fixed: lost writes used to be dropped
+   silently (now: read-only disk, `lost_writes`, every `block_sync` of it
+   fails - KTEST `a_disk_that_loses_writes_turns_read_only_and_its_syncs_fail`),
+   the security store and the settings, calendar, Notepad, Paint and Music
+   savers ignored the sync's answer (now `vfs_sync_path` / `fs_sync_path`
+   for the one disk they wrote), and the NVMe driver's first warnings had
+   no disk name.
 Not taken from the review: its finding that the interrupt frame's
 saved RSP and SS are missing for kernel-to-kernel interrupts. That holds
 for 32-bit x86, but in 64-bit mode the processor always pushes SS:RSP

@@ -228,7 +228,11 @@ static inline int file_rename(const char *from, const char *to)
 { return (int)syscall2(SYS_RENAME, from, to); }
 /* Write everything still cached to the disks. */
 static inline int fs_sync(void)
-{ return (int)syscall0(SYS_FS_SYNC); }
+{ return (int)syscall1(SYS_FS_SYNC, 0); }
+/* Only the filesystem `path` is on; -EIO when its data did not all reach
+ * the disk - what a program that must know its file is safe checks. */
+static inline int fs_sync_path(const char *path)
+{ return (int)syscall1(SYS_FS_SYNC, path); }
 static inline int fs_info(const char *path, struct fs_info *out)
 { return (int)syscall2(SYS_FS_INFO, path, out); }
 static inline int chdir(const char *path)

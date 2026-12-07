@@ -219,8 +219,10 @@ static int write_atomic_locked(const char *path, const void *data, size_t size)
         err = vfs_rename(temporary, path);
     if (err < 0)
         vfs_unlink(temporary);
-    vfs_sync_all();
-    return err;
+    /* Only now is it saved - or not: a disk that lost the writes makes
+     * the change fail, rather than one that is gone at the next boot. */
+    int synced = vfs_sync_path(path);
+    return err < 0 ? err : synced;
 }
 
 /* writer_mutex held, as root: add `data` to the end of `path`, after
@@ -241,8 +243,8 @@ static int append_locked(const char *path, const void *data, size_t size)
         return err;
     long n = vfs_write(file, data, size);
     vfs_close(file);
-    vfs_sync_all();
-    return n < 0 ? (int)n : (size_t)n != size ? -ENOSPC : 0;
+    int synced = vfs_sync_path(path);
+    return n < 0 ? (int)n : (size_t)n != size ? -ENOSPC : synced;
 }
 
 /* Do one store write as the kernel itself. */
@@ -283,6 +285,12 @@ int security_store_replace(const char *name, const void *data, size_t size)
     int err = security_service_request(SECURITY_REQUEST_REPLACE, path, data, size);
     if (err == 0)
         return 0;
+    /* The service did its part and the disk said no: the kernel writing
+     * the same file to the same disk would only fail again. */
+    if (err == -EROFS || err == -EIO || err == -ENOSPC) {
+        klog_fail("Security: can't write %s: %s", path, error_name(err));
+        return err;
+    }
     if (err != -ENOENT)
         klog_fail("Security: the security service could not write %s (%s); "
                   "the kernel writes it itself", path, error_name(err));

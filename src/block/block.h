@@ -96,6 +96,9 @@ struct block_device {
                                          * or handed back (disks) at refs 0 */
     uint64_t sectors_read, sectors_written;   /* at the driver level      */
     uint64_t io_errors;
+    uint64_t lost_writes;               /* whole disks: blocks the cache gave
+                                         * up on; the disk is read-only from
+                                         * the first, and block_sync fails */
     uint64_t read_ahead_next;           /* whole disks: block after the
                                          * last read (sequential hint)     */
     bool     unflushed;                 /* whole disks: written since the

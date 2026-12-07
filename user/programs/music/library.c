@@ -856,7 +856,7 @@ int library_save(struct library *lib, const char *path)
     int err = write_whole(new_path, b.data, b.len);
     free(b.data);
     if (err == 0)
-        err = fs_sync();
+        err = fs_sync_path(new_path);
     if (err < 0) {
         file_delete(new_path);
         return err;

@@ -138,17 +138,33 @@ static int write_to_disk(struct cache_block *b)
         b->disk->io_errors++;
     }
     bool give_up = err < 0 && ++b->write_failures >= MAX_WRITE_FAILURES;
+    bool first_loss = false;
     if (err == 0 || give_up) {
         b->dirty = false;
         b->write_failures = 0;
         list_remove(&b->dirty_node);
         dirty_count--;
     }
+    if (give_up) {
+        /* The disk can't be trusted with more: no new writes, so nothing
+         * else is lost silently, and every sync of it fails from now on
+         * (block_sync), so savers learn their data may not be there. */
+        struct block_device *disk = b->disk;
+        first_loss = disk->lost_writes++ == 0;
+        if (first_loss) {
+            disk->read_only = true;
+            strlcpy(disk->read_only_reason, "writes kept failing; data was lost",
+                    sizeof disk->read_only_reason);
+        }
+    }
     mutex_unlock(&cache_lock);
     if (err < 0)
         klog_warn("%s: write error at sector %lu: %s%s", b->disk->name,
                 b->index * SECTORS_PER_BLOCK, error_name(err),
                 give_up ? " - giving up, data lost" : " - will retry");
+    if (first_loss)
+        klog_fail("%s: writes keep failing - data was lost; the disk is read-only "
+                  "until it is plugged in again or Kovalen restarts", b->disk->name);
     return err < 0 ? -EIO : 0;
 }
 
@@ -374,10 +390,10 @@ static int transfer(struct block_device *dev, uint64_t lba, size_t count,
     int err = check_range(dev, lba, count);
     if (err < 0)
         return err;
-    if (write_buffer != NULL && dev->read_only)
+    struct block_device *disk = disk_of(dev);
+    if (write_buffer != NULL && (dev->read_only || disk->read_only))
         return -EROFS;
 
-    struct block_device *disk = disk_of(dev);
     uint64_t sector = lba + (dev->parent ? dev->start : 0);
     size_t done = 0;
 
@@ -652,7 +668,11 @@ int block_sync(struct block_device *dev)
     mutex_lock(&devices_lock);
     list_for_each(node, &devices) {
         struct block_device *d = list_entry(node, struct block_device, node);
-        if (d->parent != NULL || (disk != NULL && d != disk) || d->ops->flush == NULL)
+        if (d->parent != NULL || (disk != NULL && d != disk))
+            continue;
+        if (d->lost_writes > 0)
+            result = -EIO;              /* see write_to_disk */
+        if (d->ops->flush == NULL)
             continue;
         mutex_lock(&cache_lock);
         bool needed = d->unflushed;
