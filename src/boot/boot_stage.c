@@ -88,7 +88,8 @@ enum boot_stage boot_stage_from_option(const char *cmdline, const char *what)
     if (cmdline == NULL)
         return BOOT_STAGES;
     char word[64];
-    for (unsigned s = 0; s < BOOT_STAGES; s++) {
+    /* Not "early": the boot info (and so the options) comes inside it. */
+    for (unsigned s = BOOT_STAGE_EARLY + 1; s < BOOT_STAGES; s++) {
         ksnprintf(word, sizeof word, "bootstage.%s=%s", what, stages[s].option);
         if (boot_cmdline_contains(cmdline, word))
             return (enum boot_stage)s;
@@ -126,7 +127,10 @@ static void log_ended(enum boot_stage s)
     r->logged = true;
     uint64_t from = boot_stage_tsc_to_ms(origin_tsc, r->start_tsc, tsc_hz);
     uint64_t to = boot_stage_tsc_to_ms(origin_tsc, r->end_tsc, tsc_hz);
-    uint64_t took = to - from;
+    /* The boot thread may end a stage on another CPU than it began it,
+     * and the CPUs' counters agree only to within their sync: a very
+     * short stage can seem to end before it began. */
+    uint64_t took = to > from ? to - from : 0;
     r->late = took > stages[s].deadline_ms;
     if (r->late)
         klog_warn("Boot stage: %s - %lu ms (from %lu to %lu ms), over its deadline of %u ms",
@@ -235,7 +239,8 @@ void boot_stage_fail(const char *format, ...)
                       i->name, problem);
         break;
     case BOOT_STAGE_OPTIONAL:
-        klog_warn("Boot stage: %s failed - %s. The boot goes on without it", i->name, problem);
+        klog_warn("Boot stage: %s had a problem - %s. The boot goes on (an optional stage)",
+                  i->name, problem);
         break;
     }
 }

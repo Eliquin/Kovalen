@@ -24,13 +24,14 @@
 # =============================================================================
 set -u
 W=build/boot-stage-test
+QEMU_SMP=2                      # the processors stage starts one more
 . tests/stick-lib.sh
 stick_lib_check
 
 # name | stick | expect | one more line the log must hold
 CASES=(
 "stages-clean     |dev    |boot:Boot stage: security - |Boot stage: file systems - "
-"fail-network     |dev    |boot:Boot stage: network failed - it was made to fail (bootstage.fail). The boot goes on without it"
+"fail-network     |dev    |boot:Boot stage: network had a problem - it was made to fail (bootstage.fail). The boot goes on (an optional stage)"
 "fail-filesystems |dev    |rescue:boot stage 'file systems' failed: it was made to fail|Init: not started - a boot stage failed"
 "fail-bootfiles   |dev    |rescue:boot stage 'boot files' failed: it was made to fail|Init: not started - a boot stage failed"
 "fail-memory      |dev    |crash:boot stage 'memory' failed: it was made to fail"

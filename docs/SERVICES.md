@@ -310,7 +310,7 @@ class that is the answer when it fails - as the services' classes:
 |---|---|---|
 | fatal | early, memory, handover, scheduler | a kernel crash report naming the stage |
 | recoverable | boot files, file systems, security | no services: the rescue console, with the stage's reason |
-| optional | processors, core drivers, devices, storage, network | logged, the boot goes on without it |
+| optional | processors, core drivers, devices, storage, network | logged, the boot goes on |
 
 The watchdog starts as soon as the scheduler and the timer can carry it -
 right after interrupts are on, before the other processors and the

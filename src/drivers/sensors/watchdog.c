@@ -841,7 +841,9 @@ static void check_nvme(uint64_t now_ms)
 {
     if (now_ms < nvme_next_ms)
         return;
-    nvme_next_ms = now_ms + (uint64_t)limits.nvme_period_s * 1000;
+    /* Until a disk is there (the watchdog starts before the drivers),
+     * look again in a few seconds, not a whole period later. */
+    nvme_next_ms = now_ms + (nvme_disks > 0 ? (uint64_t)limits.nvme_period_s * 1000 : 5000);
     /* Not on the heap: a round may sleep inside nvme_describe, and the
      * kernel tests count live allocations while it does. */
     static struct hwinfo_nvme answer;   /* round_lock */

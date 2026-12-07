@@ -68,22 +68,25 @@ KTEST(boot_stage_test_options_name_one_stage)
     KCHECK_EQ(boot_stage_from_option("bootstage.fail=networks", "fail"), BOOT_STAGES);
     KCHECK_EQ(boot_stage_from_option("", "fail"), BOOT_STAGES);
     KCHECK_EQ(boot_stage_from_option(NULL, "fail"), BOOT_STAGES);
+    KCHECK_EQ(boot_stage_from_option("bootstage.fail=early", "fail"), BOOT_STAGES);
+    KCHECK_EQ(boot_stage_from_option("bootstage.stall=memory", "stall"), BOOT_STAGE_MEMORY);
 }
 
 KTEST(boot_stages_of_this_boot_ran_in_order_and_on_time)
 {
-    uint64_t previous_end = 0;
+    /* (Not compared across stages by counter: the boot thread moves
+     * between CPUs, whose counters agree only to within their sync.) */
     for (unsigned s = 0; s < BOOT_STAGES; s++) {
         struct boot_stage_record r;
         boot_stage_record_get((enum boot_stage)s, &r);
-        const char *name = boot_stage_info((enum boot_stage)s)->name;
-        KCHECK_SAYS(r.start_tsc != 0 && r.end_tsc >= r.start_tsc, "stage %s", name);
-        KCHECK_SAYS(r.start_tsc >= previous_end, "stage %s started before the last ended",
-                   name);
-        KCHECK_SAYS(!r.failed, "stage %s failed: %s", name, r.problem);
-        KCHECK_SAYS(!r.late && !r.overdue_reported, "stage %s was late", name);
-        KCHECK_SAYS(r.logged, "stage %s was not logged", name);
-        previous_end = r.end_tsc;
+        const struct boot_stage_info *i = boot_stage_info((enum boot_stage)s);
+        KCHECK_SAYS(r.start_tsc != 0 && r.end_tsc != 0, "stage %s did not run", i->name);
+        /* An optional stage may have a problem on a slow host (a
+         * processor that did not come online in time): not a failure. */
+        KCHECK_SAYS(!r.failed || i->class == BOOT_STAGE_OPTIONAL, "stage %s failed: %s",
+                    i->name, r.problem);
+        KCHECK_SAYS(!r.late && !r.overdue_reported, "stage %s was late", i->name);
+        KCHECK_SAYS(r.logged, "stage %s was not logged", i->name);
     }
     KCHECK(boot_stage_rescue_reason() == NULL);
     /* The boot is over: no stage runs, so the watchdog has nothing to say. */

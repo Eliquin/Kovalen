@@ -32,8 +32,9 @@
  *
  * The boot options `bootstage.fail=<stage>` and `bootstage.stall=<stage>`
  * make a stage fail, or take longer than its deadline (by sleeping, once
- * the scheduler runs), to test the answers (tests/hw-matrix.sh). A
- * release build ignores them.
+ * the scheduler runs), to test the answers (tests/boot-stage-test.sh).
+ * Every stage but "early" can be named (the options are read inside it).
+ * A release build ignores them.
  */
 #ifndef BOOT_BOOT_STAGE_H
 #define BOOT_BOOT_STAGE_H

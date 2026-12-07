@@ -482,7 +482,7 @@ static void log_processors(void)
         klog_info("Multiprocessing: 1 processor runs threads");
     }
     if (problem != NULL)
-        boot_stage_fail("%s", problem);         /* optional: fewer processors */
+        boot_stage_fail("%s; %u processor(s) run threads", problem, online); /* optional */
 }
 
 /* Progress bar steps: how far the boot is, and what it is doing. */

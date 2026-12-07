@@ -13,11 +13,12 @@
 #                                "<reason>" in its line (the start of it),
 #                                and initk never starts
 #               crash:<text>     a kernel crash report with <text> in it
-#       also    (optional) one more line the log must hold
+#       also    (optional) more lines the log must hold, separated by " && "
 #   prepare NAME STICK-FOLDER    changes the copy for case NAME
 #
 # then call run_all. Options: JOBS=n (machines at once, default CPU
-# count, max 4), TIMEOUT=s (seconds per machine, default 150).
+# count, max 4), TIMEOUT=s (seconds per machine, default 150). A script
+# may set QEMU_SMP (processors per machine, default 1) before run_all.
 # =============================================================================
 
 RELEASE_ROOT=build/iso_root-kovalen-release
@@ -153,7 +154,7 @@ run_case() {
     fi
     rm -rf "${W:?}/$name"                       # the ISO holds it now
     local log="$W/$name.log"
-    qemu-system-x86_64 "${ACCEL[@]}" -m 1G -smp 2 -cdrom "$W/$name.iso" -boot d -display none \
+    qemu-system-x86_64 "${ACCEL[@]}" -m 1G -smp "${QEMU_SMP:-1}" -cdrom "$W/$name.iso" -boot d -display none \
         -no-reboot -serial "file:$log" -monitor none -nic none >/dev/null 2>"$W/$name.qemu.txt" &
     local qemu=$! verdict="" started=$SECONDS
     local kind="${expect%%:*}" text="${expect#*:}"
@@ -172,11 +173,16 @@ run_case() {
     kill "$qemu" 2>/dev/null
     wait "$qemu" 2>/dev/null
     rm -f "$W/$name.iso"
-    if [ "$verdict" = PASS ] && [ -n "$also" ] && ! grep -aqF -- "$also" "$log"; then
-        verdict="FAIL: no line \"$also\""
-    fi
+    local line rest="$also" first=""
+    while [ "$verdict" = PASS ] && [ -n "$rest" ]; do
+        line="${rest%% && *}"
+        [ "$line" = "$rest" ] && rest="" || rest="${rest#* && }"
+        line=$(trim "$line")
+        [ -z "$first" ] && first="$line"
+        grep -aqF -- "$line" "$log" || verdict="FAIL: no line \"$line\""
+    done
     if [ "$verdict" = PASS ]; then
-        echo "PASS $name: $(grep -a -m1 -oF -- "${also:-$text}" "$log" | cut -c1-110)"
+        echo "PASS $name: $(grep -a -m1 -oF -- "${first:-$text}" "$log" | cut -c1-110)"
     else
         echo "FAIL $name: $verdict"
     fi
