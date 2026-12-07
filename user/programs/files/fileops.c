@@ -37,6 +37,8 @@ static uint8_t copy_buffer[COPY_CHUNK];
 
 /* ----------------------------------------------------------- reports -- */
 
+void (*report_hook)(const char *line);
+
 void report_init(struct op_report *r)
 {
     memset(r, 0, sizeof *r);
@@ -58,6 +60,8 @@ void report_failure(struct op_report *r, const char *verb, const char *path, int
     char line[REPORT_LINE_MAX];
     snprintf(line, sizeof line, "Couldn't %s %s: %s.", verb, path, error_name(error));
     report_note(r, line);
+    if (report_hook != NULL)
+        report_hook(line);
 }
 
 /* Call the progress function if it's time (or `force`). False: cancel. */

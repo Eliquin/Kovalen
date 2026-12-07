@@ -52,6 +52,8 @@
  *   listing.c    reading a folder into memory, sorting it, describing
  *                an entry (its type, its size as "1.4 MB", its date);
  *                also "listings" of paths from anywhere (Recent, Starred).
+ *   loader.c     reading a folder on a thread of its own (slow disks).
+ *   log.c        Files' own log of problems, and the note a crash leaves.
  *   fileops.c    the operations that change files: copy and delete
  *                whole trees, move, count, and the checks that refuse a
  *                paste that can't work. Every failure is written into a
@@ -60,7 +62,7 @@
  *   trash.c      the Trash: move there, restore, empty (~/.Trash).
  *   volumes.c    the drives: finding them, their friendly names, which
  *                may be ejected or unmounted.
- *   selftest.c   `files --selftest`: exercises the five above in /tmp.
+ *   selftest.c   `files --selftest`: exercises the eight above in /tmp.
  *   widgets.c    the look: palette, fonts, icons and line-art glyphs,
  *                buttons, usage bars, the text field.
  *   dialog.c     the modal boxes drawn inside our own window: messages,
@@ -73,15 +75,26 @@
  *   main.c       start-up, the event loop, the keyboard and the mouse,
  *                the places, and the commands (open, rename, paste...).
  *
- * The first six never draw, and the last six never touch a file except
- * through the first six. That split is what makes the core testable by
+ * The first nine never draw, and the last six never touch a file except
+ * through the first nine. That split is what makes the core testable by
  * the kernel's test suite (src/proc/files_test.c).
  *
- * ONE THREAD, NO SURPRISES
- * Kovalen programs have one thread, so a long copy runs inside the event
- * loop. While it runs, it calls a progress function now and then, which
- * repaints the status bar and looks at the input: Esc cancels (at the
- * next file or the next 64 KiB), closing the window cancels too.
+ * THE WINDOW NEVER FREEZES
+ * Reading a folder runs on a thread of its own (loader.c) when it takes
+ * more than a moment: the window keeps painting, says how many entries
+ * were read so far, and Esc (or closing it) stops the read. A long copy
+ * runs inside the event loop: while it runs, it calls a progress
+ * function now and then, which repaints the status bar and looks at the
+ * input: Esc cancels (at the next file or the next 64 KiB), closing the
+ * window cancels too. Filtering (the search field) and sorting work on
+ * the folder as read - in memory, never reading the disk again.
+ *
+ * WHEN SOMETHING GOES WRONG
+ * The user gets a sentence (a message box, or the status bar), and the
+ * problem is also written into Files' log (log.c: /config/files.log), so
+ * it can be looked at - and fixed - later. A crash of Files is reported
+ * by the kernel like any program's; Files adds a line about what it was
+ * doing, and opens the same folder again next time.
  */
 #ifndef FILES_H
 #define FILES_H
@@ -176,6 +189,8 @@ struct item {
     uint8_t  kind;          /* enum item_kind                             */
     bool     selected;
     uint32_t attributes;    /* FILE_ATTR_*                                */
+    uint32_t origin;        /* in a filtered view: its index in the full  */
+                            /* listing (listing_filter)                   */
     uint64_t size;          /* bytes (0 for folders)                      */
     int64_t  modified;      /* seconds since 1970, 0 = unknown            */
 };
@@ -196,7 +211,10 @@ struct listing {
     uint64_t     bytes;             /* the files' sizes added up      */
     bool         virtual_view;      /* paths from anywhere (Recent...): */
                                     /* see listing_load_paths          */
+    bool         borrowed_names;    /* a filtered view: `names` belongs */
+                                    /* to the full listing             */
 };
+_Static_assert(sizeof(struct item) == 32, "items stay small: sorting moves them");
 
 enum sort_key { SORT_NAME, SORT_DATE, SORT_TYPE, SORT_SIZE };
 
@@ -209,7 +227,25 @@ static inline const char *item_name(const struct listing *l, const struct item *
  * zeroed or freed). 0, or a negative error with `out` left empty:
  * -ENOENT, -ENOTDIR, -ENOMEM (thousands of entries and no memory)... */
 int  listing_load(struct listing *out, const char *path);
+/* The same, for a reader on another thread (loader.c): stops with
+ * -ECANCELED as soon as *cancel is non-zero, and keeps *progress at the
+ * number of entries read so far. Either may be NULL. */
+int  listing_load_ex(struct listing *out, const char *path, const volatile uint32_t *cancel,
+                     volatile uint32_t *progress);
+/* Frees what the listing owns (a view's borrowed names are left alone). */
 void listing_free(struct listing *l);
+
+/* A filtered VIEW of `full`: the items `keep` says yes to (all, when
+ * `keep` is NULL), in full's order, each with `origin` set to its index
+ * in `full`. The names are not copied: the view borrows full's, so it
+ * must be freed (listing_free) before or with `full`. One allocation,
+ * O(n): filtering 5000 entries as the user types costs well under a
+ * millisecond, where reading the folder again could take seconds on a
+ * slow disk. `out` must be empty (zeroed or freed). 0 or -ENOMEM. */
+typedef bool (*listing_keep_fn)(const struct listing *l, const struct item *it,
+                                const void *context);
+int  listing_filter(struct listing *out, const struct listing *full, listing_keep_fn keep,
+                    const void *context);
 
 /* Sort: folders always first, then by `key` (names break ties), reversed
  * if `descending`. In place, O(n log n), no memory needed (heapsort). */
@@ -224,8 +260,6 @@ int  listing_load_paths(struct listing *out, const char *tag, const char *const 
 /* The full path of an item, in any listing. 0 or -ENAMETOOLONG. */
 int  item_path(const struct listing *l, const struct item *it, char *out);
 /* Keep only the items `keep` says yes to (in order); the counts follow. */
-typedef bool (*listing_keep_fn)(const struct listing *l, const struct item *it,
-                                const void *context);
 void listing_keep(struct listing *l, listing_keep_fn keep, const void *context);
 
 /* The "Type" column: "File folder", "BMP image", "Application",
@@ -244,6 +278,63 @@ void format_size(uint64_t bytes, char *out, size_t size);
 void format_bytes_short(uint64_t bytes, char *out, size_t size);
 /* "2026-12-03 14:05", or "" when unknown. */
 void format_date(int64_t seconds, char *out, size_t size);
+
+/* How many of `items` (newest first) fit into a settings line of
+ * `budget` bytes, kept in `out` (in order): an item too long on its own is
+ * left out, not the ones after it. Returns the count kept. */
+size_t list_fit(const char *const *items, size_t count, size_t budget, const char **out);
+
+/* ============================================================== loader.c */
+
+/*
+ * A folder read on a thread of its own, so a slow disk (a USB stick, a
+ * folder of thousands of entries) never freezes the window: the event
+ * loop goes on painting and listening (Esc cancels) while the reader
+ * works. The job is shared by the two threads and freed by whichever
+ * lets go of it last, so abandoning a read that is still going is safe.
+ */
+struct folder_job;
+/* Start reading `path`. 0 and *out, or -ENOMEM / -EAGAIN (no thread:
+ * the caller reads it itself, as before). */
+int  folder_job_start(struct folder_job **out, const char *path);
+/* Wait up to `timeout_ms` for it to finish: true when it has. */
+bool folder_job_wait(struct folder_job *job, uint64_t timeout_ms);
+/* Entries read so far. */
+uint32_t folder_job_progress(const struct folder_job *job);
+/* Finished: take the result (the listing, or the error) and free the
+ * job. */
+int  folder_job_finish(struct folder_job *job, struct listing *out);
+/* Not wanted any more: tell the reader to stop, and let go. */
+void folder_job_abandon(struct folder_job *job);
+/* Jobs still alive (both threads' share), for the self-test. */
+unsigned folder_jobs_alive(void);
+
+/* ================================================================= log.c */
+
+struct op_report;
+/* Where problems are written down (see log.c). */
+#define FILES_LOG           SETTINGS_FOLDER "/files.log"
+#define FILES_LOG_FALLBACK  "/tmp/files.log"
+#define FILES_RECOVER       SETTINGS_FOLDER "/files.recover"
+/* One line about a problem: time, process, text. Also to the console. */
+void files_log(const char *format, ...) PRINTF_FORMAT(1, 2);
+/* An operation's problems (its counts and failure lines), if it had any. */
+void files_log_report(const char *what, const struct op_report *r);
+/* Log into `path` instead (NULL: the default places); `quiet`: not to
+ * the console too. For the self-test. */
+void files_log_use(const char *path, bool quiet);
+const char *files_log_where(void);
+/* How many problems were logged since start. */
+unsigned files_log_count(void);
+/* What Files is doing now / the folder shown: named in a crash's line. */
+void files_activity(const char *format, ...) PRINTF_FORMAT(1, 2);
+void files_showing(const char *folder);
+/* Handlers for the fault signals: a crash writes its line and a note to
+ * start again in the folder shown, then the kernel's crash report runs. */
+void files_crash_guard(void);
+/* Did the last Files crash? Then true, and the folder it showed (the
+ * note is removed). */
+bool files_crash_note(char *folder, size_t size);
 
 /* ============================================================= fileops.c */
 
@@ -280,6 +371,9 @@ struct op_context {
 };
 
 void report_init(struct op_report *r);
+/* Called with every failure line (also those beyond REPORT_LINES), when
+ * set: main.c logs them. NULL by default (the self-test). */
+extern void (*report_hook)(const char *line);
 /* Add "<verb> <path>: <error>." as a failure line. */
 void report_failure(struct op_report *r, const char *verb, const char *path, int error);
 /* Add a line of text (if there is room for one more). */
@@ -361,6 +455,8 @@ int  trash_erase(const char *trash, const char *name, struct op_report *r,
 int  trash_empty(const char *trash, struct op_report *r, struct op_context *ctx);
 /* How many things are in it. */
 size_t trash_count(const char *trash);
+/* Is anything in it? (Reads one entry, not the whole folder.) */
+bool trash_has_items(const char *trash);
 
 /* ============================================================= volumes.c */
 
@@ -451,6 +547,9 @@ int  properties_main(const char *path);
 /* ============================================================ selftest.c */
 
 int  files_selftest(void);
+/* `files --selftest-crash LOG`: crashes on purpose (the self-test checks
+ * the crash guard's line). */
+int  files_selftest_crash(const char *log);
 
 /* ============================================================== widgets.c */
 
@@ -653,6 +752,7 @@ enum command {
     CMD_DELETE, CMD_RESTORE, CMD_EMPTY_TRASH, CMD_STAR, CMD_COPY_PATH, CMD_SELECT_ALL,
     CMD_REFRESH, CMD_PROPERTIES, CMD_TERMINAL, CMD_VIEW_LIST, CMD_VIEW_ICONS,
     CMD_SORT_NAME, CMD_SORT_DATE, CMD_SORT_TYPE, CMD_SORT_SIZE, CMD_SORT_DESCENDING,
+    CMD_INVERT_SELECTION,
     CMD_COUNT
 };
 
@@ -786,6 +886,9 @@ void invalidate(unsigned regions);
 void invalidate_row(long index);
 /* Repaint what is dirty and present it. */
 void view_flush(void);
+/* The listing shown was replaced or filtered: what the view keeps about
+ * its items (the Trash's "Original location" texts) is out of date. */
+void view_listing_changed(void);
 
 /* Scroll so line `top` is the first shown (clamped), or just enough for
  * item `index` to be fully visible. */

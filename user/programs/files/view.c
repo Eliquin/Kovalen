@@ -71,6 +71,7 @@ const char *command_label(enum command c)
         [CMD_VIEW_ICONS] = "Icons", [CMD_SORT_NAME] = "Name", [CMD_SORT_DATE] = "Date modified",
         [CMD_SORT_TYPE] = "Type", [CMD_SORT_SIZE] = "Size",
         [CMD_SORT_DESCENDING] = "Reversed order",
+        [CMD_INVERT_SELECTION] = "Invert selection",
     };
     return c < CMD_COUNT && labels[c] != NULL ? labels[c] : "";
 }
@@ -783,18 +784,52 @@ static const char *third_column_title(void)
     return "Type";
 }
 
+/*
+ * In the Trash, the "Original location" of an item is in a file of its
+ * own (trash.c): reading it for every row at every repaint (a hover, an
+ * arrow key) would read a file per row each time. So the answers are
+ * kept here, by name, in a small table - the rows on screen fit easily -
+ * and forgotten when the listing changes.
+ */
+#define ORIGIN_SLOTS 64
+static struct {
+    bool valid;
+    char name[FILE_NAME_MAX];
+    char folder[FILE_PATH_MAX];
+} origins[ORIGIN_SLOTS];
+
+void view_listing_changed(void)
+{
+    for (int i = 0; i < ORIGIN_SLOTS; i++)
+        origins[i].valid = false;
+}
+
+static void trash_origin_folder(const char *name, char *out, size_t size)
+{
+    uint32_t h = 2166136261u;                   /* FNV-1a */
+    for (const char *c = name; *c != '\0'; c++)
+        h = (h ^ (uint8_t)*c) * 16777619u;
+    unsigned slot = h % ORIGIN_SLOTS;
+    if (!origins[slot].valid || strcmp(origins[slot].name, name) != 0) {
+        char origin[FILE_PATH_MAX];
+        origins[slot].valid = true;
+        strlcpy(origins[slot].name, name, sizeof origins[slot].name);
+        if (trash_origin(ui.trash, name, origin) == 0)
+            path_parent(origin, origins[slot].folder);
+        else
+            origins[slot].folder[0] = '\0';
+    }
+    strlcpy(out, origins[slot].folder, size);
+}
+
 static void third_column_text(const struct item *it, char *out, size_t size)
 {
     char path[FILE_PATH_MAX];
     if (ui.in_trash) {
-        char origin[FILE_PATH_MAX];
-        if (strcmp(ui.list.path, ui.trash_files) == 0 &&
-            trash_origin(ui.trash, item_name(&ui.list, it), origin) == 0) {
-            path_parent(origin, path);
-            strlcpy(out, path, size);
-        } else {
+        if (strcmp(ui.list.path, ui.trash_files) == 0)
+            trash_origin_folder(item_name(&ui.list, it), out, size);
+        else
             strlcpy(out, "", size);
-        }
         return;
     }
     if (ui.list.virtual_view && item_path(&ui.list, it, path) == 0) {

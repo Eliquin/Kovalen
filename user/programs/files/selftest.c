@@ -460,10 +460,141 @@ static void test_operations(void)
           "delete: %d %u files %u folders '%s'", err, r.files, r.folders, r.lines[0]);
 }
 
-/* A folder with many entries: listing, sorting and deleting stay correct. */
+static bool keep_sevens(const struct listing *l, const struct item *it, const void *context)
+{
+    (void)context;
+    return strchr(item_name(l, it), '7') != NULL;
+}
+
+/* How many entries of 0..n-1 have a '7' in "f<i>.txt". */
+static size_t count_sevens(int n)
+{
+    size_t k = 0;
+    for (int i = 0; i < n; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "%d", i);
+        if (strchr(name, '7') != NULL)
+            k++;
+    }
+    return k;
+}
+
+/*
+ * A big folder, the way the window treats it: read (on a thread too, as
+ * main.c does), sorted, filtered as the search field does, sorted again.
+ * Prints how long each took: the numbers say what typing in the search
+ * field or clicking a column costs now (in memory) against what it cost
+ * before (reading the folder again each time).
+ */
+static void test_big_folder(const char *folder, int many)
+{
+    uint64_t t0 = uptime_ms();
+    struct listing full;
+    int err = listing_load(&full, folder);
+    uint64_t t_read = uptime_ms() - t0;
+    CHECK(err == 0 && full.count == (size_t)many, "list %d: %d %u", many, err,
+          (unsigned)full.count);
+    if (err < 0)
+        return;
+    t0 = uptime_ms();
+    listing_sort(&full, SORT_NAME, false);
+    uint64_t t_sort = uptime_ms() - t0;
+    bool ordered = true;
+    for (size_t i = 0; i < full.count; i++) {
+        char expected[32];
+        snprintf(expected, sizeof expected, "f%u.txt", (unsigned)i);
+        if (strcmp(item_name(&full, &full.items[i]), expected) != 0)
+            ordered = false;
+    }
+    CHECK(ordered, "natural order of %d files", many);
+
+    /* The search: a view of the items with a '7', borrowing the names. */
+    full.items[7].selected = true;
+    t0 = uptime_ms();
+    struct listing view;
+    err = listing_filter(&view, &full, keep_sevens, NULL);
+    uint64_t t_filter = uptime_ms() - t0;
+    size_t sevens = count_sevens(many);
+    CHECK(err == 0 && view.count == sevens && view.borrowed_names && view.names == full.names,
+          "filter: %d %u of %u", err, (unsigned)view.count, (unsigned)sevens);
+    bool origins = err == 0 && view.count > 0 && view.items[0].selected &&
+                   strcmp(item_name(&view, &view.items[0]), "f7.txt") == 0;
+    for (size_t i = 0; err == 0 && i < view.count; i++)
+        if (view.items[i].origin >= full.count ||
+            strcmp(item_name(&view, &view.items[i]),
+                   item_name(&full, &full.items[view.items[i].origin])) != 0)
+            origins = false;
+    CHECK(origins, "the view's items point back to the full listing, selected as there");
+    CHECK(view.files == sevens && view.folders == 0, "the view's counts: %u files",
+          (unsigned)view.files);
+    char path[FILE_PATH_MAX] = "";
+    CHECK(view.count > 0 && item_path(&view, &view.items[0], path) == 0 &&
+          strcmp(path_name(path), "f7.txt") == 0, "a view's item path: %s", path);
+    listing_free(&view);            /* frees its items only: full's names stay */
+    CHECK(full.names != NULL && strcmp(item_name(&full, &full.items[0]), "f0.txt") == 0,
+          "freeing a view leaves the full listing intact");
+    struct listing all;
+    CHECK(listing_filter(&all, &full, NULL, NULL) == 0 && all.count == full.count,
+          "no filter: every item");
+    listing_free(&all);
+
+    /* A column clicked: sorted again in memory. */
+    t0 = uptime_ms();
+    listing_sort(&full, SORT_NAME, true);
+    uint64_t t_resort = uptime_ms() - t0;
+    snprintf(path, sizeof path, "f%d.txt", many - 1);
+    CHECK(strcmp(item_name(&full, &full.items[0]), path) == 0, "reversed: %s first",
+          item_name(&full, &full.items[0]));
+    listing_free(&full);
+
+    /* On a thread, as the window reads a folder. */
+    t0 = uptime_ms();
+    struct folder_job *job;
+    err = folder_job_start(&job, folder);
+    CHECK(err == 0, "start a folder job: %s", error_name(err));
+    if (err == 0) {
+        CHECK(folder_job_wait(job, 10000), "the folder job finishes");
+        CHECK(folder_job_progress(job) + 1 >= (uint32_t)many, "progress: %u",
+              folder_job_progress(job));
+        struct listing threaded;
+        err = folder_job_finish(job, &threaded);
+        CHECK(err == 0 && threaded.count == (size_t)many, "the thread's listing: %d %u", err,
+              (unsigned)threaded.count);
+        listing_free(&threaded);
+    }
+    uint64_t t_thread = uptime_ms() - t0;
+    /* Abandoned at once: the reader stops and frees everything itself. */
+    err = folder_job_start(&job, folder);
+    if (err == 0)
+        folder_job_abandon(job);
+    for (int i = 0; i < 200 && folder_jobs_alive() > 0; i++)
+        sleep_ms(10);
+    CHECK(folder_jobs_alive() == 0, "an abandoned folder job cleans up (%u left)",
+          folder_jobs_alive());
+    /* A folder that isn't there: the error comes back through the job. */
+    char missing[FILE_PATH_MAX];
+    snprintf(missing, sizeof missing, "%s/no-such-folder", folder);
+    if (folder_job_start(&job, missing) == 0) {
+        struct listing none;
+        err = folder_job_finish(job, &none);
+        CHECK(err == -ENOENT && none.count == 0, "a missing folder through a job: %s",
+              error_name(err));
+    }
+    printf("files selftest: %d entries: read %lu ms, sorted %lu ms, filtered %lu ms, "
+           "sorted again %lu ms, read on a thread %lu ms\n", many, (unsigned long)t_read,
+           (unsigned long)t_sort, (unsigned long)t_filter, (unsigned long)t_resort,
+           (unsigned long)t_thread);
+}
+
+/* A folder with many entries: listing, sorting and deleting stay correct.
+ * (2000: the kernel test runs this twice, and /tmp's folders are lists -
+ * reading or filling one costs O(n^2) in the kernel - so 5000 would add
+ * seconds to a test run near its time limit. 5000 measured once, under
+ * QEMU without KVM: read 400-510 ms, sorted 17-20 ms, filtered 1 ms,
+ * sorted again 13-19 ms.) */
 static void test_many(void)
 {
-    enum { MANY = 400 };
+    enum { MANY = 2000 };
     int err = dir_create(at("many"));
     CHECK(err == 0, "create many: %s", error_name(err));
     if (err < 0)
@@ -477,24 +608,7 @@ static void test_many(void)
             return;
         }
     }
-    uint64_t start = uptime_ms();
-    struct listing l;
-    err = listing_load(&l, at("many"));
-    CHECK(err == 0 && l.count == MANY, "list many: %d, %u", err, (unsigned)l.count);
-    if (err == 0) {
-        listing_sort(&l, SORT_NAME, false);
-        bool ordered = true;
-        for (size_t i = 0; i < l.count; i++) {
-            char expected[32];
-            snprintf(expected, sizeof expected, "f%u.txt", (unsigned)i);
-            if (strcmp(item_name(&l, &l.items[i]), expected) != 0)
-                ordered = false;
-        }
-        CHECK(ordered, "natural order of %d files", MANY);
-        listing_free(&l);
-    }
-    printf("files selftest: listed and sorted %d entries in %lu ms\n", MANY,
-           (unsigned long)(uptime_ms() - start));
+    test_big_folder(at("many"), MANY);
     struct op_report r;
     report_init(&r);
     err = delete_tree(at("many"), &r, NULL);
@@ -782,7 +896,7 @@ static void test_trash(void)
     char origin[FILE_PATH_MAX] = "", restored[FILE_PATH_MAX] = "";
     strlcpy(trash, at(".Trash"), sizeof trash);
     CHECK(trash_files_folder(trash, files) == 0, "the Trash's files folder");
-    CHECK(trash_count(trash) == 0, "no Trash yet: nothing in it");
+    CHECK(trash_count(trash) == 0 && !trash_has_items(trash), "no Trash yet: nothing in it");
     struct op_report r;
     report_init(&r);
 
@@ -794,7 +908,7 @@ static void test_trash(void)
     int err = trash_put(trash, note, name, sizeof name, &r, NULL);
     CHECK(err == 0 && strcmp(name, "note.txt") == 0 && !exists(note),
           "to the Trash: %d %s '%s'", err, name, r.lines[0]);
-    CHECK(trash_count(trash) == 1, "one item in the Trash");
+    CHECK(trash_count(trash) == 1 && trash_has_items(trash), "one item in the Trash");
     CHECK(trash_origin(trash, "note.txt", origin) == 0 && strcmp(origin, note) == 0,
           "origin: %s", origin);
 
@@ -862,6 +976,135 @@ static void test_trash(void)
     delete_tree(trash, &r, NULL);
 }
 
+/* ------------------------------------------------------------ the log -- */
+
+static size_t count_lines(const char *path, const char *containing, char *first,
+                          size_t first_size)
+{
+    static char text[16 * 1024];
+    int h = file_open(path, FILE_READ);
+    if (h < 0)
+        return 0;
+    long n = file_read(h, text, sizeof text - 1);
+    handle_close(h);
+    if (n <= 0)
+        return 0;
+    text[n] = '\0';
+    size_t lines = 0;
+    for (char *line = text; *line != '\0';) {
+        char *end = strchr(line, '\n');
+        if (end != NULL)
+            *end = '\0';
+        if (containing == NULL || strstr(line, containing) != NULL) {
+            if (lines == 0 && first != NULL)
+                strlcpy(first, line, first_size);
+            lines++;
+        }
+        if (end == NULL)
+            break;
+        line = end + 1;
+    }
+    return lines;
+}
+
+static unsigned hooked;
+static void count_hook(const char *line)
+{
+    (void)line;
+    hooked++;
+}
+
+static void test_log(void)
+{
+    char log[FILE_PATH_MAX], old[FILE_PATH_MAX], first[300] = "";
+    strlcpy(log, at("files.log"), sizeof log);
+    snprintf(old, sizeof old, "%s.old", log);
+    files_log_use(log, true);
+    unsigned before = files_log_count();
+    files_log("can't list %s: %s", "/disk/x", error_name(-EIO));
+    CHECK(count_lines(log, "can't list /disk/x: I/O error", first, sizeof first) == 1 &&
+          strstr(first, "files[") != NULL, "a logged line, with the process: '%s'", first);
+    CHECK(files_log_count() == before + 1, "problems are counted");
+    files_log("a name with\na newline");
+    CHECK(count_lines(log, "a name with?a newline", NULL, 0) == 1,
+          "control characters can't break a line apart");
+    /* A burst is limited (40 lines in 5 s); the rest is counted. */
+    for (int i = 0; i < 100; i++)
+        files_log("burst %d", i);
+    size_t burst = count_lines(log, "burst ", NULL, 0);
+    CHECK(burst > 0 && burst < 50, "a burst of 100 lines is limited: %u written",
+          (unsigned)burst);
+    /* Too big: it becomes .old and a new one starts. */
+    files_log_use(log, true);
+    static char filler[70 * 1024];
+    memset(filler, 'x', sizeof filler);
+    CHECK(write_file(log, filler, sizeof filler) == 0, "a big log");
+    files_log("after the rotation");
+    struct file_info info;
+    CHECK(exists(old) && file_stat(log, &info) == 0 && info.size < 1024 &&
+          count_lines(log, "after the rotation", NULL, 0) == 1,
+          "a full log is kept as .old and a new one started");
+    /* An operation's failures reach the hook, every one of them. */
+    report_hook = count_hook;
+    hooked = 0;
+    struct op_report r;
+    report_init(&r);
+    for (int i = 0; i < 7; i++)
+        report_failure(&r, "read", "/x", -EIO);
+    report_hook = NULL;
+    CHECK(hooked == 7 && r.failures == 7, "every failure reaches the hook: %u", hooked);
+    files_log_use(log, true);
+    files_log_report("copy (paste)", &r);
+    CHECK(count_lines(log, "copy (paste): 7 problems", NULL, 0) == 1, "an operation's summary");
+    file_delete(old);
+    file_delete(log);
+
+    /* The crash guard: a Files that crashes writes its line, and the
+     * kernel still reports the crash (the exit code says "crashed"). */
+    const char *argv[3] = { "files", "--selftest-crash", log };
+    int64_t pid = spawn("files", argv, 3);
+    CHECK(pid > 0, "start a Files that crashes: %s", error_name((int)pid));
+    if (pid > 0) {
+        int code = 0;
+        wait_child(pid, &code);
+        CHECK(EXIT_IS_CRASH(code), "it crashed as the kernel sees it: %d", code);
+        first[0] = '\0';
+        CHECK(count_lines(log, "CRASHED with a bad memory access", first, sizeof first) == 1 &&
+              strstr(first, "/selftest/crash-folder") != NULL &&
+              strstr(first, "crashing on purpose") != NULL,
+              "the crash's line names the folder and what it did: '%s'", first);
+        file_delete(log);
+    }
+    files_log_use(NULL, false);
+}
+
+/* For test_log: crash, with the guard on, logging to `log`. */
+int files_selftest_crash(const char *log)
+{
+    files_log_use(log, true);
+    files_crash_guard();
+    files_showing("/selftest/crash-folder");
+    files_activity("crashing on purpose");
+    static volatile uintptr_t nowhere = 8;      /* a NULL pointer, as bugs make them */
+    return *(volatile int *)nowhere;
+}
+
+static void test_fit(void)
+{
+    static char long_path[FILE_PATH_MAX];
+    memset(long_path, 'a', 200);
+    long_path[0] = '/';
+    long_path[200] = '\0';
+    const char *items[4] = { "/a", long_path, "/b", "/c" };
+    const char *kept[4];
+    size_t n = list_fit(items, 4, 100, kept);
+    CHECK(n == 3 && kept[0] == items[0] && kept[1] == items[2] && kept[2] == items[3],
+          "a path too long for the line is left out, not the ones after it: %u",
+          (unsigned)n);
+    CHECK(list_fit(items, 4, 1000, kept) == 4, "everything fits");
+    CHECK(list_fit(items, 4, 3, kept) == 0, "nothing fits");
+}
+
 int files_selftest(void)
 {
     snprintf(root, sizeof root, "/tmp/files-selftest-%ld", (long)getpid());
@@ -879,7 +1122,9 @@ int files_selftest(void)
         test_many();
         test_virtual();
         test_trash();
+        test_log();
     }
+    test_fit();
     test_volumes();
     test_drives();
 

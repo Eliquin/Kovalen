@@ -26,7 +26,8 @@
 void listing_free(struct listing *l)
 {
     free(l->items);
-    free(l->names);
+    if (!l->borrowed_names)
+        free(l->names);
     memset(l, 0, sizeof *l);
 }
 
@@ -130,6 +131,12 @@ static bool grow(struct listing *l, size_t name_bytes)
 
 int listing_load(struct listing *out, const char *path)
 {
+    return listing_load_ex(out, path, NULL, NULL);
+}
+
+int listing_load_ex(struct listing *out, const char *path, const volatile uint32_t *cancel,
+                    volatile uint32_t *progress)
+{
     memset(out, 0, sizeof *out);
     if (strlen(path) >= sizeof out->path)
         return -ENAMETOOLONG;
@@ -142,11 +149,21 @@ int listing_load(struct listing *out, const char *path)
     struct file_entry entry;
     int r;
     while ((r = dir_read(dir, &entry)) == 1) {
+        if (cancel != NULL && *cancel != 0) {
+            r = -ECANCELED;
+            break;
+        }
+        if (progress != NULL)
+            *progress = (uint32_t)out->count;
         /* The kernel guarantees a terminated name; don't rely on it. */
         entry.name[FILE_NAME_MAX - 1] = '\0';
         size_t n = strlen(entry.name);
         if (n == 0)
             continue;
+        if (out->count >= UINT32_MAX - 1) {
+            r = -ENOMEM;                /* `origin` is 32-bit: never near */
+            break;
+        }
         if (!grow(out, n + 1)) {
             r = -ENOMEM;
             break;
@@ -430,6 +447,53 @@ int item_path(const struct listing *l, const struct item *it, char *out)
         return 0;
     }
     return path_join(l->path, item_name(l, it), out);
+}
+
+int listing_filter(struct listing *out, const struct listing *full, listing_keep_fn keep,
+                   const void *context)
+{
+    memset(out, 0, sizeof *out);
+    strlcpy(out->path, full->path, sizeof out->path);
+    out->virtual_view = full->virtual_view;
+    out->borrowed_names = true;
+    out->names = full->names;
+    out->names_used = out->names_capacity = full->names_used;
+    if (full->count == 0)
+        return 0;
+    out->items = malloc(full->count * sizeof *out->items);
+    if (out->items == NULL) {
+        out->names = NULL;
+        return -ENOMEM;
+    }
+    out->capacity = full->count;
+    for (size_t i = 0; i < full->count; i++) {
+        const struct item *it = &full->items[i];
+        if (keep != NULL && !keep(full, it, context))
+            continue;
+        struct item *copy = &out->items[out->count++];
+        *copy = *it;
+        copy->origin = (uint32_t)i;
+        if (it->kind == KIND_FOLDER) {
+            out->folders++;
+        } else {
+            out->files++;
+            out->bytes += it->size;
+        }
+    }
+    return 0;
+}
+
+size_t list_fit(const char *const *items, size_t count, size_t budget, const char **out)
+{
+    size_t bytes = 0, kept = 0;
+    for (size_t i = 0; i < count; i++) {
+        size_t cost = strlen(items[i]) + 4;     /* quotes, comma, space */
+        if (bytes + cost >= budget)
+            continue;                   /* too long here: the next may fit */
+        bytes += cost;
+        out[kept++] = items[i];
+    }
+    return kept;
 }
 
 void listing_keep(struct listing *l, listing_keep_fn keep, const void *context)

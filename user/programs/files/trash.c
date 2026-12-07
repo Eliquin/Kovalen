@@ -327,6 +327,20 @@ int trash_empty(const char *trash, struct op_report *r, struct op_context *ctx)
     return first_error;
 }
 
+bool trash_has_items(const char *trash)
+{
+    char files[FILE_PATH_MAX];
+    if (part(trash, "files", NULL, NULL, files) < 0)
+        return false;
+    int dir = file_open(files, FILE_READ | FILE_DIRECTORY);
+    if (dir < 0)
+        return false;
+    struct file_entry entry;
+    bool any = dir_read(dir, &entry) == 1;
+    handle_close(dir);
+    return any;
+}
+
 size_t trash_count(const char *trash)
 {
     char files[FILE_PATH_MAX];
