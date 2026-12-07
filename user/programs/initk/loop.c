@@ -179,6 +179,8 @@ static void start_service(size_t i, uint64_t now)
         flags |= PROCESS_SPAWN_PROTECTED;
     if (s->role == INITK_ROLE_SESSION)
         flags |= PROCESS_SPAWN_SESSION_MANAGER;
+    if (s->role == INITK_ROLE_NET)
+        flags |= PROCESS_SPAWN_NET_SERVICE;
     struct process_spawn request = {
         .program = (uint64_t)(uintptr_t)argv[0], .argv = (uint64_t)(uintptr_t)argv,
         .argc = argc, .cwd = (uint64_t)(uintptr_t)"/",
@@ -371,6 +373,8 @@ static uint8_t abi_flags(const struct initk_service *s)
         f |= INIT_SERVICE_PROTECTED;
     if (s->role == INITK_ROLE_SESSION)
         f |= INIT_SERVICE_SESSION;
+    if (s->role == INITK_ROLE_NET)
+        f |= INIT_SERVICE_NET;
     if (s->exclusion != INITK_INCLUDED)
         f |= INIT_SERVICE_LEFT_OUT;
     if (s->run.wanted)

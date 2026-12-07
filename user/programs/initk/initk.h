@@ -128,6 +128,7 @@ enum initk_ready {
 enum initk_role {
     INITK_ROLE_NONE,
     INITK_ROLE_SESSION,             /* the session service (SERVICES.md 7)   */
+    INITK_ROLE_NET,                 /* the network service (SERVICES.md 12)  */
 };
 
 /* Whether a service takes part in this boot, and if not, why not. The
@@ -302,7 +303,7 @@ size_t initk_error_count(const struct initk_registry *r);
 
 const char *initk_restart_name(enum initk_restart restart);   /* "on-failure" */
 const char *initk_ready_name(enum initk_ready ready);         /* "notify"     */
-const char *initk_role_name(enum initk_role role);            /* "" "session" */
+const char *initk_role_name(enum initk_role role);            /* "" "session" "net" */
 
 /* ------------------------------------------------------------- graph -- */
 

@@ -118,20 +118,24 @@ static void resolve(struct initk_registry *r)
 
 /* ---------------------------------------------------- 2. the session -- */
 
-static void one_session(struct initk_registry *r)
+static void one_of_role(struct initk_registry *r, enum initk_role role, const char *what)
 {
-    size_t sessions = 0;
+    size_t count = 0;
     for (size_t i = 0; i < r->count; i++)
-        if (r->services[i].exclusion != INITK_REFUSED &&
-            r->services[i].role == INITK_ROLE_SESSION)
-            sessions++;
-    if (sessions < 2)
+        if (r->services[i].exclusion != INITK_REFUSED && r->services[i].role == role)
+            count++;
+    if (count < 2)
         return;
     for (size_t i = 0; i < r->count; i++)
-        if (r->services[i].exclusion != INITK_REFUSED &&
-            r->services[i].role == INITK_ROLE_SESSION)
-            initk_refuse(r, i, 0, "%zu services have role = \"session\"; only one may be the "
-                         "session service", sessions);
+        if (r->services[i].exclusion != INITK_REFUSED && r->services[i].role == role)
+            initk_refuse(r, i, 0, "%zu services have role = \"%s\"; only one may be the "
+                         "%s", count, initk_role_name(role), what);
+}
+
+static void one_session(struct initk_registry *r)
+{
+    one_of_role(r, INITK_ROLE_SESSION, "session service");
+    one_of_role(r, INITK_ROLE_NET, "network service");
 }
 
 /* ------------------------------------------------- 3. boot options -- */

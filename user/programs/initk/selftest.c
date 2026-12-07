@@ -293,7 +293,9 @@ static void test_rules(void)
           "ready = on (a boolean)");
     CHECK(accepted("[service]\nprogram = p\nrole = session\n") &&
           svc("t")->role == INITK_ROLE_SESSION, "role session");
-    CHECK(refused("[service]\nprogram = p\nrole = desktop\n", 3, "\"\" or \"session\""),
+    CHECK(accepted("[service]\nprogram = p\nrole = net\n") &&
+          svc("t")->role == INITK_ROLE_NET, "role net");
+    CHECK(refused("[service]\nprogram = p\nrole = desktop\n", 3, "\"session\" or \"net\""),
           "an unknown role");
 
     /* numbers */

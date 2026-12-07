@@ -17,7 +17,7 @@
  *   "Kovalen-WPA3"   WPA3-only (SAE): Kovalen must refuse it, clearly
  *
  * The access point's side of the handshake is written here independently
- * of the station's code (eapol.c): the frames are built byte by byte from
+ * of the station's code (netk's eapol.c): the frames are built byte by byte from
  * the standard's layout, so a mistake in the station's frame code can't
  * hide behind the same mistake on the other side. Only the vector-tested
  * primitives (PRF, HMAC-SHA-1, AES key wrap, CCMP) are shared.
@@ -27,6 +27,8 @@
  * the machine as before.
  */
 #include "test/ktest.h"
+#include "net/netk_ktest.h"
+#include "net/service.h"
 #include "net/wifi/wifi.h"
 #include "net/wifi/wifi_log.h"
 #include "net/wifi/ieee80211.h"
@@ -184,6 +186,31 @@ static size_t beacon(int ap, uint8_t subtype, const uint8_t *to, uint8_t *f)
 
 /* ------------------------------------------------ the AP's 4-way handshake -- */
 
+/* The PTK (IEEE 802.11 12.7.1.3: PRF-384 over the sorted addresses and
+ * nonces), the AP's own copy: the station's is netk's (user/programs/
+ * netk/wpa_keys.c), and a test that shared it would prove nothing. */
+static void sim_derive_ptk(const uint8_t pmk[32], const uint8_t aa[6], const uint8_t spa[6],
+                           const uint8_t anonce[32], const uint8_t snonce[32],
+                           struct wpa_ptk *ptk)
+{
+    uint8_t data[6 + 6 + 32 + 32], out[60], zero = 0, counter = 0;
+    bool aa_first = memcmp(aa, spa, 6) < 0;
+    memcpy(data, aa_first ? aa : spa, 6);
+    memcpy(data + 6, aa_first ? spa : aa, 6);
+    bool anonce_first = memcmp(anonce, snonce, 32) < 0;
+    memcpy(data + 12, anonce_first ? anonce : snonce, 32);
+    memcpy(data + 44, anonce_first ? snonce : anonce, 32);
+    static const char label[] = "Pairwise key expansion";
+    for (size_t done = 0; done < 48; done += SHA1_SIZE, counter++) {
+        const void *pieces[4] = { label, &zero, data, &counter };
+        size_t sizes[4] = { sizeof label - 1, 1, sizeof data, 1 };
+        hmac_sha1_vector(pmk, 32, 4, pieces, sizes, out + done);
+    }
+    memcpy(ptk->kck, out, 16);
+    memcpy(ptk->kek, out + 16, 16);
+    memcpy(ptk->tk, out + 32, 16);
+}
+
 static void ap_data(const uint8_t *dest, const uint8_t *source, uint16_t type,
                     const uint8_t *payload, size_t length, bool qos)
 {
@@ -316,7 +343,7 @@ static void ap_eapol_rx(const uint8_t *e, size_t length)
         return;
     if ((info & 0x0008) && !(info & 0x0200)) {
         /* Message 2: derive the PTK from the station's nonce, check the MIC. */
-        wpa_derive_ptk(sim.pmk, ap_bssid[0], sim.sta_mac, sim.anonce, e + 17, &sim.ptk);
+        sim_derive_ptk(sim.pmk, ap_bssid[0], sim.sta_mac, sim.anonce, e + 17, &sim.ptk);
         if (!check_mic(e, 99 + data_length, sim.ptk.kck)) {
             /* Wrong password. A real AP tries message 1 again, then gives up. */
             sim.mic_failures++;
@@ -851,7 +878,7 @@ KTEST(wifi_device_that_fails_to_start_leaves_the_system_working)
     KCHECK(!wifi_present());
 }
 
-KTEST(wifi_sim_ap_scan_wpa2_connect_dhcp_ping)
+KTEST_WITH_NETK(wifi_sim_ap_scan_wpa2_connect_dhcp_ping)
 {
     if (wifi_present()) {
         kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
@@ -907,7 +934,7 @@ KTEST(wifi_sim_ap_scan_wpa2_connect_dhcp_ping)
     wifi_log_text(text, WIFI_LOG_SIZE + 1);
     KCHECK(strstr(text, "not the password") == NULL);
     KCHECK(strstr(text, SIM_PASSPHRASE) == NULL);
-    KCHECK(strstr(text, "message 1 of 4") != NULL);
+    KCHECK(strstr(text, "netk answered the access point's message 1") != NULL);
 
     /* The right password, saved: the handshake, keys, DHCP over CCMP. */
     KCHECK(connect_by_name("Kovalen-Test", SIM_PASSPHRASE, true));
@@ -1127,7 +1154,7 @@ KTEST(wifi_sim_ap_scan_wpa2_connect_dhcp_ping)
  * message 3 was "wrong" and the handshake stalled until it timed out.
  * The station keeps the last two; the real message 3 completes it, on
  * the first association. */
-KTEST(wifi_sim_ap_forged_msg1_mid_handshake_still_connects)
+KTEST_WITH_NETK(wifi_sim_ap_forged_msg1_mid_handshake_still_connects)
 {
     if (wifi_present()) {
         kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
@@ -1154,13 +1181,8 @@ KTEST(wifi_sim_ap_forged_msg1_mid_handshake_still_connects)
     KCHECK_EQ(sim.msg1_sent, msg1s + 1);        /* the AP never had to start over */
     KCHECK(WAIT_UNTIL(sim.keys_ready, 1000));   /* the AP took message 4 */
     KCHECK_EQ(sim.ignore_eapol_count, 0u);      /* the forged one was answered */
-    char *text = kmalloc(WIFI_LOG_SIZE + 1);
-    KCHECK(text != NULL);
-    if (text != NULL) {
-        wifi_log_text(text, WIFI_LOG_SIZE + 1);
-        KCHECK(strstr(text, "is for the earlier message 1") != NULL);
-        kfree(text);
-    }
+    /* (Which message 1 the keys came from is netk's to log; netk
+     * --selftest checks that choice directly.) */
 
     /* Traffic flows under the keys of the real handshake. */
     int index = wifi_netdev_index();
@@ -1184,7 +1206,7 @@ KTEST(wifi_sim_ap_forged_msg1_mid_handshake_still_connects)
  * the network was lost (wifi_hw_lost). In the middle of the handshake that
  * must start over at once - not wait six seconds and then blame the
  * password - and when connected, reconnect as after a deauthentication. */
-KTEST(wifi_sim_ap_driver_restart_mid_handshake_reconnects)
+KTEST_WITH_NETK(wifi_sim_ap_driver_restart_mid_handshake_reconnects)
 {
     if (wifi_present()) {
         kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
@@ -1220,6 +1242,62 @@ KTEST(wifi_sim_ap_driver_restart_mid_handshake_reconnects)
     sim.lose_now = true;
     KCHECK(WAIT_UNTIL(status_now().state != NET_WIFI_CONNECTED, 2000));
     KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED && sim.assoc_rx > assocs, 8000));
+
+    KCHECK_EQ(wifi_disconnect(), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    wifi_detach(&sim.hw);
+    KCHECK(!wifi_present());
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(WIFI_STORE_PATH);
+    cred_set_current(old);
+}
+
+/* netk ends in the middle of a handshake (a malformed frame crashed it,
+ * say) after it sent message 2. The netk that comes back has lost its
+ * nonces, so the AP's message 3 can't be answered: that is no verdict on
+ * the password. The station must not say "wrong password" - which stops
+ * it trying - but time out, try again, and get in once netk is back. */
+KTEST_WITH_NETK(wifi_sim_ap_netk_ending_mid_handshake_is_not_a_wrong_password)
+{
+    if (wifi_present()) {
+        kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
+        return;
+    }
+    struct cred old = cred_set_current(CRED_ROOT);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(SIM_STORE);
+    KCHECK(sim_attach(false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    KCHECK_EQ(wifi_scan(), 0);
+    KCHECK(WAIT_UNTIL(!(status_now().flags & NET_WIFI_FLAG_SCANNING) &&
+                      status_now().results >= 3, 3000));
+
+    /* The AP doesn't hear message 2, so the handshake waits after it. */
+    unsigned sent = sim.eapol_tx;
+    sim.ignore_eapol = true;
+    sim.forge_before_msg3 = false;
+    KCHECK(connect_by_name("Kovalen-Test", SIM_PASSPHRASE, false));
+    KCHECK(WAIT_UNTIL(sim.eapol_tx > sent, 3000));     /* netk answered message 1 */
+    KCHECK_EQ(status_now().state, NET_WIFI_HANDSHAKE);
+
+    struct process *netk = net_service_process();
+    KCHECK(netk != NULL);
+    if (netk != NULL) {
+        KCHECK_EQ(process_kill(netk), 0);
+        process_put(netk);
+    }
+    KCHECK(WAIT_UNTIL(!net_service_attached(), 2000));
+
+    /* The deadline passes: a time-out, never "wrong password". */
+    KCHECK(WAIT_UNTIL(status_now().reason == NET_WIFI_FAIL_TIMEOUT ||
+                      status_now().reason == NET_WIFI_FAIL_PASSWORD, 9000));
+    KCHECK_EQ(status_now().reason, NET_WIFI_FAIL_TIMEOUT);
+
+    /* netk is back and the AP hears again: the station gets in by itself. */
+    sim.ignore_eapol = false;
+    KCHECK_EQ(net_service_test_begin(), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 20000));
+    KCHECK(sim.keys_ready);
 
     KCHECK_EQ(wifi_disconnect(), 0);
     KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));

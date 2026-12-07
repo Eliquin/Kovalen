@@ -20,6 +20,10 @@ void fuzz_tick(void);                   /* net.c's 100 ms tick (DHCP, ARP)  */
 /* Called with every frame the stack transmits (NULL: nobody listens). */
 extern void (*fuzz_on_transmit)(const uint8_t *frame, size_t length);
 
+/* Called with every DHCP message net.c hands the network service (UDP
+ * 67 -> 68 for an adapter; NULL: dropped, as when netk isn't running). */
+extern void (*fuzz_on_dhcp)(uint32_t index, const uint8_t *message, size_t size);
+
 /* The machine at 10.0.2.2 (the gateway) and its MAC. */
 #define FUZZ_ME     0x0A00020Fu         /* 10.0.2.15 */
 #define FUZZ_PEER   0x0A000202u         /* 10.0.2.2  */

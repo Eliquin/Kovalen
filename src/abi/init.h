@@ -70,6 +70,7 @@ _Static_assert(sizeof(struct init_request) == 40, "struct init_request is ABI");
 #define INIT_SERVICE_LEFT_OUT   (1u << 3)   /* not part of this boot (why says why) */
 #define INIT_SERVICE_WANTED     (1u << 4)   /* should be running              */
 #define INIT_SERVICE_EXITED     (1u << 5)   /* last_exit is valid             */
+#define INIT_SERVICE_NET        (1u << 6)   /* role = "net"                   */
 
 /* One line of a LIST answer. */
 struct init_service_brief {

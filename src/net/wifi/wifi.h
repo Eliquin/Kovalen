@@ -4,18 +4,20 @@
  *
  * THE PIECES
  *
- *   network stack (net.c, dhcp.c)        Ethernet frames, as from a cable
+ *   network stack (net.c)                Ethernet frames, as from a cable
  *        |  netdev "wlan0"
- *   station layer (wifi.c)               scan list, connect, 4-way handshake,
- *        |  struct wifi_hw_ops            CCMP, 802.11 <-> Ethernet
+ *   station layer (wifi.c)               scan list, connect, CCMP,
+ *        |  struct wifi_hw_ops            802.11 <-> Ethernet; the 4-way
+ *        |                                handshake is netk's (net/service.c)
  *   driver (drivers/net/iwl/, or the     moves 802.11 frames to and from the
  *   simulated AP of the tests)           air; the firmware does the rest
  *
  * A Wi-Fi card driven like this is a "FullMAC-lite": the firmware handles
  * the radio, timing, retries and power saving; Kovalen builds and reads
- * the 802.11 management frames (authentication, association), runs the
- * WPA2 key handshake and encrypts the data frames itself (CCMP in
- * software, net/wifi/wpa_crypto.c).
+ * the 802.11 management frames (authentication, association), hands the
+ * WPA2 key handshake to the network service netk and installs the keys
+ * it makes, and encrypts the data frames itself (CCMP in software,
+ * net/wifi/wpa_crypto.c).
  *
  * THE WIFI THREAD
  * Everything that talks to the driver runs on one kernel thread, "wifi":

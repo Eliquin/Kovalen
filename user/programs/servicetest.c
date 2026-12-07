@@ -18,6 +18,7 @@
  *   cwd PATH    exit 0 if the working folder is PATH, else 1
  */
 #include "kovalen.h"
+#include "abi/netservice.h"
 
 static int failures;
 
@@ -164,6 +165,16 @@ static void test_spawn_rules(void)
     CHECK(process_spawn(&r, &out) == -EPERM, "SESSION_MANAGER from an ordinary program");
     r = request_for(argv, 3, PROCESS_SPAWN_FOREGROUND);
     CHECK(process_spawn(&r, &out) == -EPERM, "FOREGROUND from an ordinary program");
+    r = request_for(argv, 3, PROCESS_SPAWN_NET_SERVICE);
+    CHECK(process_spawn(&r, &out) == -EPERM, "NET_SERVICE from an ordinary program");
+    /* And the network service's operations: not for an ordinary program,
+     * root's included (abi/netservice.h). */
+    CHECK(syscall1(SYS_NET, NET_SVC_ATTACH) == -EPERM, "NET_SVC_ATTACH");
+    struct net_svc_event event;
+    CHECK(syscall3(SYS_NET, NET_SVC_WAIT, &event, 0) == -EPERM, "NET_SVC_WAIT");
+    struct net_svc_address address = { 0 };
+    CHECK(syscall2(SYS_NET, NET_SVC_ADDRESS, &address) == -EPERM, "NET_SVC_ADDRESS");
+    CHECK(syscall4(SYS_NET, NET_SVC_EAPOL_SEND, 1, &event, 100) == -EPERM, "NET_SVC_EAPOL_SEND");
     r = request_for(argv, 3, 0);
     r.uid = 0;
     CHECK(process_spawn(&r, &out) == -EINVAL, "a uid without a gid");

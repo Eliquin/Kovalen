@@ -1,7 +1,8 @@
 # tools/fuzz/net/fuzz.mk - host fuzzers for the network stack.
 #
 # The kernel's own network code (src/net, src/lib/dns.c, the Wi-Fi
-# parsers and crypto), compiled for the build machine with AddressSanitizer
+# parsers and CCMP) and the network service's protocol code (user/
+# programs/netk: DHCP and the WPA2 handshake), compiled for the build machine with AddressSanitizer
 # and UndefinedBehaviorSanitizer, fed made-up input by tools/fuzz/net/
 # driver.c. A memory error, undefined behaviour, a lock taken twice or a
 # kernel panic stops it and saves the input (crash-TARGET.bin).
@@ -13,10 +14,13 @@
 # The targets and what they feed:
 #   frames  Ethernet, ARP, IPv4 with fragments, ICMP, UDP (fuzz_frames.c)
 #   tcp     sequences of segments and socket calls into TCP (fuzz_tcp.c)
-#   dhcp    DHCP server messages to the client (fuzz_dhcp.c)
+#   dhcp    DHCP server messages to netk's client, through the kernel (fuzz_dhcp.c)
 #   dns     DNS answers, names, the cache (fuzz_dns.c)
 #   wifi    802.11 beacons / probe responses and their elements (fuzz_wifi.c)
-#   eapol   EAPOL-Key frames, key data, AES key unwrap, CCMP (fuzz_eapol.c)
+#   eapol   EAPOL-Key frames, key data, AES key unwrap and netk's
+#           handshake state machine (fuzz_eapol.c)
+#   ccmp    protected Wi-Fi data frames for the kernel's CCMP (fuzz_ccmp.c)
+#   netsvc  address requests from a hostile netk to the kernel (fuzz_netsvc.c)
 #   fwconf  firewall.conf and rule text (fuzz_fwconf.c)
 
 FUZZ_NET_DIR     := tools/fuzz/net
@@ -24,31 +28,41 @@ FUZZ_NET_OUT     := build/fuzz-net
 FUZZ_NET_CC      ?= gcc
 FUZZ_NET_SECONDS ?= 300
 FUZZ_NET_QUICK   ?= 4
-FUZZ_NET_TARGETS := frames tcp dhcp dns wifi eapol fwconf
+FUZZ_NET_TARGETS := frames tcp dhcp dns wifi eapol ccmp netsvc fwconf
 
 # -I shim first: its sync/spinlock.h replaces the kernel's (which needs
-# interrupts and CPUs); every other header is the kernel's own.
+# interrupts and CPUs) and its kovalen.h the user library's (netk's code
+# needs only the C types and string functions); every other header is
+# the kernel's own, or netk's.
 FUZZ_NET_CFLAGS := -std=gnu11 -g -O1 -fno-omit-frame-pointer \
                    -fsanitize=address,undefined -fno-sanitize-recover=undefined \
                    -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
-                   -I $(FUZZ_NET_DIR)/shim -I src -I $(FUZZ_NET_DIR)
+                   -I $(FUZZ_NET_DIR)/shim -I src -I $(FUZZ_NET_DIR) -I user/programs/netk
 FUZZ_NET_COVER  := -fsanitize-coverage=trace-pc
 
 # The code under test (with coverage, so the driver can see what's new).
 FUZZ_NET_STACK := src/net/net.c src/net/ip.c src/net/udp.c src/net/tcp.c \
-                  src/net/tcp_out.c src/net/socket.c src/net/dhcp.c \
+                  src/net/tcp_out.c src/net/socket.c src/net/service_check.c \
                   src/net/firewall.c src/lib/dns.c src/net/wifi/bss.c \
-                  src/net/wifi/eapol.c src/net/wifi/wpa_crypto.c \
-                  src/lib/sha256.c src/lib/sha1.c src/lib/aes.c
+                  src/net/wifi/wpa_crypto.c \
+                  src/lib/sha256.c src/lib/sha1.c src/lib/aes.c \
+                  user/programs/netk/dhcp.c user/programs/netk/wpa.c \
+                  user/programs/netk/eapol.c user/programs/netk/wpa_keys.c
 FUZZ_NET_STACK_OBJS := $(patsubst %.c,$(FUZZ_NET_OUT)/%.o,$(FUZZ_NET_STACK))
 FUZZ_NET_SHIM_OBJ   := $(FUZZ_NET_OUT)/shim.o
 FUZZ_NET_DRIVER_OBJ := $(FUZZ_NET_OUT)/driver.o
+FUZZ_NET_GLUE_OBJ   := $(FUZZ_NET_OUT)/netk_glue.o
 FUZZ_NET_BINS       := $(patsubst %,$(FUZZ_NET_OUT)/netfuzz-%,$(FUZZ_NET_TARGETS))
-FUZZ_NET_HEADERS    := $(wildcard $(FUZZ_NET_DIR)/*.h $(FUZZ_NET_DIR)/shim/*/*.h \
+FUZZ_NET_HEADERS    := $(wildcard $(FUZZ_NET_DIR)/*.h $(FUZZ_NET_DIR)/shim/*.h $(FUZZ_NET_DIR)/shim/*/*.h \
                          src/net/*.h src/net/wifi/*.h src/abi/net.h src/abi/socket.h \
-                         src/lib/dns.h src/drivers/net/netdev.h)
+                         src/lib/dns.h src/drivers/net/netdev.h src/abi/netservice.h \
+                         user/programs/netk/*.h)
 
 $(FUZZ_NET_OUT)/src/%.o: src/%.c $(FUZZ_NET_HEADERS)
+	@mkdir -p $(dir $@)
+	$(FUZZ_NET_CC) $(FUZZ_NET_CFLAGS) $(FUZZ_NET_COVER) -c $< -o $@
+
+$(FUZZ_NET_OUT)/user/%.o: user/%.c $(FUZZ_NET_HEADERS)
 	@mkdir -p $(dir $@)
 	$(FUZZ_NET_CC) $(FUZZ_NET_CFLAGS) $(FUZZ_NET_COVER) -c $< -o $@
 
@@ -56,7 +70,12 @@ $(FUZZ_NET_OUT)/fuzz_%.o: $(FUZZ_NET_DIR)/fuzz_%.c $(FUZZ_NET_HEADERS)
 	@mkdir -p $(dir $@)
 	$(FUZZ_NET_CC) $(FUZZ_NET_CFLAGS) $(FUZZ_NET_COVER) -c $< -o $@
 
-# The shim and the driver are not what's being tested: no coverage.
+# The shim, the driver and netk's glue are not what's being tested: no
+# coverage.
+$(FUZZ_NET_GLUE_OBJ): $(FUZZ_NET_DIR)/netk_glue.c $(FUZZ_NET_HEADERS)
+	@mkdir -p $(dir $@)
+	$(FUZZ_NET_CC) $(FUZZ_NET_CFLAGS) -c $< -o $@
+
 $(FUZZ_NET_SHIM_OBJ): $(FUZZ_NET_DIR)/shim.c $(FUZZ_NET_HEADERS)
 	@mkdir -p $(dir $@)
 	$(FUZZ_NET_CC) $(FUZZ_NET_CFLAGS) -c $< -o $@
@@ -66,7 +85,7 @@ $(FUZZ_NET_DRIVER_OBJ): $(FUZZ_NET_DIR)/driver.c
 	$(FUZZ_NET_CC) $(FUZZ_NET_CFLAGS) -c $< -o $@
 
 $(FUZZ_NET_OUT)/netfuzz-%: $(FUZZ_NET_OUT)/fuzz_%.o $(FUZZ_NET_STACK_OBJS) $(FUZZ_NET_SHIM_OBJ) \
-                           $(FUZZ_NET_DRIVER_OBJ)
+                           $(FUZZ_NET_DRIVER_OBJ) $(FUZZ_NET_GLUE_OBJ)
 	$(FUZZ_NET_CC) -fsanitize=address,undefined $^ -o $@
 
 # Each target starts from its seeds and runs for the time given; leak

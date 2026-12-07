@@ -34,6 +34,7 @@
 #include "security/security.h"     /* S3/S4 hooks: exec policy, protection */
 #include "sched/poll.h"
 #include "proc/signal.h"
+#include "net/service.h"          /* the network service ending */
 
 #define PROCESS_MAGIC 0x50524f4345535321ull     /* "PROCESS!" */
 
@@ -376,7 +377,7 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
 {
     struct cred cred = cred_in != NULL ? *cred_in : cred_current();
     if ((flags_in & ~(SPAWN_FOREGROUND | SPAWN_PROTECTED | SPAWN_INIT | SPAWN_NEW_GROUP |
-                      SPAWN_SESSION_MANAGER | SPAWN_HOLD)) != 0)
+                      SPAWN_SESSION_MANAGER | SPAWN_HOLD | SPAWN_NET_SERVICE)) != 0)
         return -EINVAL;
     /* "hello" means /bin/hello (the boot modules); anything with a '/'
      * must be a full path, e.g. /disk/tools/hello. */
@@ -482,6 +483,7 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
     p->parent = parent;
     p->group = parent != NULL && !(flags_in & SPAWN_NEW_GROUP) ? parent->group : p->pid;
     p->session_manager = (flags_in & SPAWN_SESSION_MANAGER) != 0;
+    p->net_service = (flags_in & SPAWN_NET_SERVICE) != 0;
     p->service = parent != NULL &&
                  (parent == init_process || (parent->service && !parent->session_manager));
     if (flags_in & SPAWN_INIT)
@@ -741,6 +743,9 @@ void process_exit(int exit_code)
      * now, not when its memory is freed. */
     if (security_process_protected(p))
         security_service_ended(p, exit_code);
+    /* The network service is gone: its events stop (net/service.c). */
+    if (p->net_service)
+        net_service_process_ended(p);
 
     /* 1. Close every handle: ports it receives on die, objects it was the
      *    last user of are freed. */

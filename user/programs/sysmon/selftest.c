@@ -616,7 +616,7 @@ static void test_services(void)
     CHECK(service_state_status(INIT_STATE_FAILED) == STATUS_BAD, "failed is red");
     CHECK(service_state_status(INIT_STATE_STOPPED) == STATUS_NONE, "stopped is grey");
     CHECK(service_state_status(200) == STATUS_NONE, "unknown is grey");
-    /* Notes: in a fixed order, only the four that are notes, cut cleanly. */
+    /* Notes: in a fixed order, only the five that are notes, cut cleanly. */
     init_flags_text(0, text, sizeof text);
     EXPECT_TEXT(text, "");
     init_flags_text(INIT_SERVICE_WANTED | INIT_SERVICE_EXITED, text, sizeof text);
@@ -626,8 +626,10 @@ static void test_services(void)
     EXPECT_TEXT(text, "critical, protected");
     init_flags_text(INIT_SERVICE_LEFT_OUT | INIT_SERVICE_SESSION, text, sizeof text);
     EXPECT_TEXT(text, "session, left out of this boot");
+    init_flags_text(INIT_SERVICE_NET, text, sizeof text);
+    EXPECT_TEXT(text, "network service");
     init_flags_text(0xFF, text, sizeof text);
-    EXPECT_TEXT(text, "critical, protected, session, left out of this boot");
+    EXPECT_TEXT(text, "critical, protected, session, network service, left out of this boot");
     init_flags_text(INIT_SERVICE_CRITICAL | INIT_SERVICE_PROTECTED, text, 12);
     EXPECT_TEXT(text, "critical, p");
     /* Since when. */

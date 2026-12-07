@@ -70,7 +70,8 @@
 #define PROCESS_SPAWN_PROTECTED       (1u << 1)  /* process 1, /bin/securityk only  */
 #define PROCESS_SPAWN_FOREGROUND      (1u << 2)  /* process 1 and the session manager */
 #define PROCESS_SPAWN_SESSION_MANAGER (1u << 3)  /* process 1 only                 */
-#define PROCESS_SPAWN_FLAGS           0xfu
+#define PROCESS_SPAWN_NET_SERVICE     (1u << 4)  /* process 1 only (abi/netservice.h) */
+#define PROCESS_SPAWN_FLAGS           0x1fu
 
 /* process_spawn.uid / .gid: run as the caller does. Another account is
  * root's choice only. */

@@ -69,62 +69,8 @@ KTEST(wpa_psk_known_answers)
     KCHECK(!wpa_passphrase_to_pmk("password", (const uint8_t *)"", 0, pmk));
 }
 
-KTEST(wpa_prf_sha1_known_answers)
-{
-    uint8_t out[64], key[20];
-    char h[129];
-
-    memset(key, 0x0b, sizeof key);
-    wpa_prf_sha1(key, 20, "prefix", (const uint8_t *)"Hi There", 8, out, 64);
-    hex(out, 64, h);
-    KCHECK_STR_EQ(h, "bcd4c650b30b9684951829e0d75f9d54b862175ed9f00606e17d8da35402ffee"
-                     "75df78c3d31e0f889f012120c0862beb67753e7439ae242edb8373698356cf5a");
-
-    wpa_prf_sha1((const uint8_t *)"Jefe", 4, "prefix",
-                 (const uint8_t *)"what do ya want for nothing?", 28, out, 64);
-    hex(out, 64, h);
-    KCHECK_STR_EQ(h, "51f4de5b33f249adf81aeb713a3c20f4fe631446fabdfa58244759ae58ef9009"
-                     "a99abf4eac2ca5fa87e692c440eb40023e7babb206d61de7b92f41529092b8fc");
-
-    uint8_t data[50];
-    memset(key, 0xaa, sizeof key);
-    memset(data, 0xdd, sizeof data);
-    wpa_prf_sha1(key, 20, "prefix", data, sizeof data, out, 64);
-    hex(out, 64, h);
-    KCHECK_STR_EQ(h, "e1ac546ec4cb636f9976487be5c86be17a0252ca5d8d8df12cfb0473525249ce"
-                     "9dd8d177ead710bc9b590547239107aef7b4abd43d87f0a68f1cbd9e2b6f7607");
-}
-
-KTEST(wpa_ptk_and_eapol_mic)
-{
-    uint8_t pmk[WPA_PMK_LEN], aa[6], spa[6], anonce[32], snonce[32];
-    char h[97];
-    KCHECK(wpa_passphrase_to_pmk("password", (const uint8_t *)"IEEE", 4, pmk));
-    unhex("020000000001", aa);
-    unhex("000c4182b255", spa);
-    for (int i = 0; i < 32; i++) {
-        anonce[i] = (uint8_t)(0x80 + i);
-        snonce[i] = (uint8_t)(0x10 + i);
-    }
-    struct wpa_ptk ptk, other;
-    wpa_derive_ptk(pmk, aa, spa, anonce, snonce, &ptk);
-    hex((const uint8_t *)&ptk, sizeof ptk, h);
-    KCHECK_STR_EQ(h, "3c085377e6ceab84ea92bc2920e85580"      /* KCK */
-                     "6b7d25048ee670b082c523ad084a592b"      /* KEK */
-                     "9b5b8ac2fc95274bc304efb6790980cf");    /* TK  */
-
-    /* The AP computes the same keys with the roles the other way round. */
-    wpa_derive_ptk(pmk, spa, aa, snonce, anonce, &other);
-    KCHECK(memcmp(&ptk, &other, sizeof ptk) == 0);
-
-    uint8_t frame[100] = { 0 }, mic[WPA_MIC_LEN];
-    unhex("0103005f02010a0000000000000000000100", frame);
-    for (int i = 0; i < 32; i++)
-        frame[18 + i] = (uint8_t)i;
-    wpa_eapol_mic(ptk.kck, frame, sizeof frame, mic);
-    hex(mic, sizeof mic, h);
-    KCHECK_STR_EQ(h, "d30549413cd60d1969cd0bcffe515956");
-}
+/* The PRF, PTK and EAPOL MIC vectors are netk's now (the handshake moved
+ * out of the kernel): `netk --selftest`, run by netk_test.c. */
 
 KTEST(ccmp_ieee_vector)
 {

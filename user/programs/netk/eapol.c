@@ -1,8 +1,8 @@
 /*
  * eapol.c - building and reading EAPOL-Key frames. See eapol.h.
  */
-#include "net/wifi/eapol.h"
-#include "net/wifi/wpa_crypto.h"
+#include "eapol.h"
+#include "wpa_keys.h"
 #include "lib/sha256.h"                 /* constant_time_equal */
 #include "lib/string.h"
 

@@ -45,24 +45,13 @@
 bool wpa_passphrase_to_pmk(const char *passphrase, const uint8_t *ssid, size_t ssid_len,
                            uint8_t pmk[WPA_PMK_LEN]);
 
-/* IEEE 802.11 PRF-n on HMAC-SHA-1: HMAC(K, label || 0 || data || i). */
-void wpa_prf_sha1(const uint8_t *key, size_t key_len, const char *label,
-                  const uint8_t *data, size_t data_len, uint8_t *out, size_t out_len);
-
+/* The pairwise keys the handshake made (netk installs them: the kernel
+ * encrypts with the TK and keeps the KCK and KEK for a restarted netk). */
 struct wpa_ptk {
     uint8_t kck[WPA_KCK_LEN];
     uint8_t kek[WPA_KEK_LEN];
     uint8_t tk[WPA_TK_LEN];
 };
-
-void wpa_derive_ptk(const uint8_t pmk[WPA_PMK_LEN], const uint8_t aa[6],
-                    const uint8_t spa[6], const uint8_t anonce[WPA_NONCE_LEN],
-                    const uint8_t snonce[WPA_NONCE_LEN], struct wpa_ptk *ptk);
-
-/* The MIC of an EAPOL-Key frame (its MIC field must be zero while this
- * runs): HMAC-SHA-1-128, "key descriptor version 2". */
-void wpa_eapol_mic(const uint8_t kck[WPA_KCK_LEN], const uint8_t *frame, size_t size,
-                   uint8_t mic[WPA_MIC_LEN]);
 
 /*
  * CCMP. `header` is the 802.11 MAC header (24..32 bytes, with the

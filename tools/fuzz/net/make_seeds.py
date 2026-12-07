@@ -146,9 +146,34 @@ def wifi_seeds():
 def eapol_seeds():
     gtk_kde = bytes([0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 0x01, 0x00]) + bytes(range(16))
     raw = bytes([2, 3]) + struct.pack("!H", 95) + bytes([2]) + struct.pack("!HH", 0x008A, 16) + bytes(88)
-    ccmp = bytes([0x88, 0x41]) + bytes(22) + bytes([0, 0]) + bytes([1, 0, 0, 0x20, 0, 0, 0, 0]) + bytes(40)
+    # Mode 2, netk's handshake: message 1, a message 3 that gets far (kind
+    # 0x11: the RSN element and a GTK KDE, 16 GTK bytes, no more), a group
+    # key message (kind 2: key id, 16 bytes), netk restarting (kind 4) and
+    # another group key message with the resumed keys.
+    group = bytes([2, 1]) + bytes(range(16))
+    handshake = (b"\x02" + bytes(range(32)) + bytes([0x11]) + bytes(range(16)) + b"\x00" +
+                 group + bytes([4]) + group)
     return {"msg3-keydata": b"\x01" + RSN + gtk_kde, "group-keydata": b"\x01" + gtk_kde,
-            "raw-msg1": b"\x00" + raw, "ccmp": b"\x02\x00" + ccmp}
+            "raw-msg1": b"\x00" + raw, "handshake": handshake}
+
+
+def ccmp_seeds():
+    frame = bytes([0x88, 0x41]) + bytes(22) + bytes([0, 0]) + bytes([1, 0, 0, 0x20, 0, 0, 0, 0]) + bytes(40)
+    return {"qos-data": b"\x02" + frame, "data": b"\x00" + frame[:24] + frame[26:]}
+
+
+def netsvc_seeds():
+    # struct net_svc_address in memory (little-endian): adapter, address,
+    # netmask, gateway, lease_s, dns_count, dns[3], domain[64].
+    def request(address, mask, gateway, lease, dns, domain):
+        dns = list(dns) + [0] * (3 - len(dns))
+        return (struct.pack("<IIIIII3I", 0, address, mask, gateway, lease, len([d for d in dns if d]),
+                            *dns) + domain.ljust(64, b"\0"))
+    good = request(0x0A00020F, 0xFFFFFF00, 0x0A000202, 3600, [0x0A000203, 0x08080808], b"home")
+    short = request(0x0A00020F, 0xFFFFFF00, 0x0A000202, 5, [0x0A000203], b"")
+    release = request(0, 0, 0, 0, [], b"")
+    return {"good": b"\x00\x00" + good, "expire": b"\x00\x00" + short + b"\x06\x00" + release,
+            "cable": b"\x00\x00" + good + b"\x01\x03" + good + b"\x00\x00" + release}
 
 
 def fwconf_seeds():
@@ -161,7 +186,8 @@ def fwconf_seeds():
 def main():
     out = sys.argv[1]
     targets = {"frames": frames(), "tcp": tcp_seeds(), "dhcp": dhcp_seeds(), "dns": dns_seeds(),
-               "wifi": wifi_seeds(), "eapol": eapol_seeds(), "fwconf": fwconf_seeds()}
+               "wifi": wifi_seeds(), "eapol": eapol_seeds(), "ccmp": ccmp_seeds(), "netsvc": netsvc_seeds(),
+               "fwconf": fwconf_seeds()}
     for target, seeds in targets.items():
         folder = os.path.join(out, target)
         os.makedirs(folder, exist_ok=True)

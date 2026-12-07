@@ -12,8 +12,11 @@
  *   ASSOC       sent an Association Request (our capabilities, rates and
  *               security choice), waiting for the response and our
  *               association id
- *   HANDSHAKE   WPA2: the 4-way handshake (eapol.h) proves both sides
- *               know the password and makes the keys
+ *   HANDSHAKE   WPA2: the 4-way handshake proves both sides know the
+ *               password and makes the keys. netk, the network service,
+ *               does it (docs/SERVICES.md section 12): the station hands
+ *               it the EAPOL frames and the PMK, sends what it answers,
+ *               and installs the keys it makes
  *   CONNECTED   data flows; the netdev's link is up, so DHCP starts
  *
  * Every step has a deadline and a few retries; whatever fails, the
@@ -32,13 +35,14 @@
  *                 A3 = the source; decrypted (TK for us, the GTK for
  *                 group frames), the packet number checked against
  *                 replays, and turned back into Ethernet
- * EAPOL frames (EtherType 0x888E) go to the handshake, never to the stack.
+ * EAPOL frames (EtherType 0x888E) go to netk, never to the stack; the
+ * kernel doesn't read them.
  */
 #include <stdarg.h>
 #include "net/wifi/wifi.h"
 #include "net/wifi/wifi_log.h"
 #include "net/wifi/ieee80211.h"
-#include "net/wifi/eapol.h"
+#include "net/service.h"
 #include "net/wifi/wpa_crypto.h"
 #include "net/net.h"
 #include "drivers/net/netdev.h"
@@ -88,6 +92,23 @@ static const char *const state_names[] = { "idle", "searching", "authenticating"
 #define REQ_RADIO_ON    (1u << 5)
 #define REQ_STORE       (1u << 6)
 #define REQ_DETACH      (1u << 7)
+#define REQ_SERVICE     (1u << 8)       /* netk queued something           */
+
+/* What netk asked the station to do (net/service.h), queued for the
+ * station's thread: an EAPOL frame to send, keys to install, a handshake
+ * that failed. Each names its handshake; one for an older handshake is
+ * dropped. */
+enum service_kind { SVC_EAPOL = 1, SVC_KEYS, SVC_FAILED };
+struct service_command {
+    enum service_kind kind;
+    uint32_t handshake;
+    size_t   length;                    /* SVC_EAPOL                       */
+    uint8_t  frame[NET_SVC_EAPOL_MAX];
+    struct net_svc_keys keys;           /* SVC_KEYS                        */
+    uint32_t reason;                    /* SVC_FAILED                      */
+    char     message[NET_SVC_MESSAGE_MAX];
+};
+#define SERVICE_SLOTS   4
 
 struct saved_network {
     uint8_t ssid[NET_WIFI_SSID_MAX];
@@ -103,14 +124,6 @@ struct ring {
     int8_t   *signals;
     uint8_t  *channels;
     size_t    slots, slot_size, head, count;
-};
-
-/* What one message 1 led to: its ANonce, our SNonce and the keys from
- * both (the TPTK of IEEE 802.11 12.7.6), waiting for message 3. */
-struct pending_keys {
-    bool ready;
-    uint8_t anonce[WPA_NONCE_LEN], snonce[WPA_NONCE_LEN];
-    struct wpa_ptk tptk;
 };
 
 static struct {
@@ -135,6 +148,11 @@ static struct {
     struct ring rx, to_air, to_stack;
     bool link_wanted;
     uint64_t rx_dropped;
+    /* netk's commands, and the handshake they may be for (the thread's
+     * `handshake`, copied here so a command can be refused at once). */
+    struct service_command service[SERVICE_SLOTS];
+    size_t service_head, service_count;
+    uint32_t handshake_current;
 
     /* --- set once --- */
     bool created;
@@ -155,26 +173,23 @@ static struct {
     unsigned tries;
     uint16_t aid, sequence;
     uint64_t last_beacon_ms, last_traffic_ms;
-    /* WPA2 */
+    /* WPA2. The handshake itself is netk's: `handshake` is its number
+     * (net/service.c), 0 when there is none; msg2_sent says netk answered
+     * a message 1 (so a handshake that then stops means a wrong
+     * password - if the same netk was there all along: msg2_generation,
+     * net_service_generation()). The keys are the kernel's: netk
+     * installs them, and the kernel still refuses a key reinstallation
+     * (KRACK) and a replay counter that doesn't move on. */
     bool secure, msg2_sent, ptk_installed, gtk_installed;
+    uint32_t handshake, msg2_generation;
     uint8_t own_rsn_ie[24];
     size_t own_rsn_ie_len;
-    /* The keys in use (ptk), and the ones the last two messages 1 made
-     * (pending[0] the newer): those replace the others only once a
-     * message 3 proves them - so a forged message 1 can't change the keys
-     * of a working connection. Two, not one: message 1 has no MIC, so a
-     * forged one arriving between the real message 1 and message 3 must
-     * not push out the keys the real message 3 is for (K35). */
-    struct wpa_ptk ptk;
-    struct pending_keys pending[2];
-    uint8_t gtk[WPA_GTK_MAX];
+    struct wpa_ptk ptk;                 /* the TK encrypts; the KCK and KEK
+                                         * are kept for a restarted netk */
+    uint8_t gtk[NET_SVC_GTK_MAX];
     size_t gtk_len;
     unsigned gtk_id;
-    /* The replay counter of the last EAPOL-Key frame whose MIC checked
-     * out. Message 1 has no MIC, so it never moves it: else one forged
-     * message 1 with a huge counter would make us ignore the real AP. */
-    uint64_t replay, tx_pn;
-    bool replay_valid;
+    uint64_t replay, tx_pn;             /* replay: netk's, for a restart  */
     uint64_t rx_pn[17];                 /* per TID; [16] = non-QoS       */
     uint64_t rx_pn_group[4];
     /* status the thread publishes */
@@ -819,11 +834,17 @@ static void send_eapol(const uint8_t *eapol, size_t length, const char *what)
 static void forget_keys(void)
 {
     secure_zero(&sta.ptk, sizeof sta.ptk);
-    secure_zero(sta.pending, sizeof sta.pending);
     secure_zero(sta.gtk, sizeof sta.gtk);
     sta.ptk_installed = sta.gtk_installed = sta.msg2_sent = false;
-    sta.replay_valid = false;
+    sta.replay = 0;
     sta.tx_pn = 0;
+    if (sta.handshake != 0) {
+        net_service_handshake_end(sta.handshake);
+        sta.handshake = 0;
+        uint64_t flags = spin_lock_irqsave(&sta.lock);
+        sta.handshake_current = 0;
+        spin_unlock_irqrestore(&sta.lock, flags);
+    }
     memset(sta.rx_pn, 0, sizeof sta.rx_pn);
     memset(sta.rx_pn_group, 0, sizeof sta.rx_pn_group);
 }
@@ -1052,13 +1073,13 @@ static void scan_finished(bool aborted)
     publish();
 }
 
-/* ----------------------------------------------------- the 4-way handshake -- */
+/* ------------------------------------------- the handshake, with netk -- */
 
-/* A group key from message 3 or a group key message, with the RSC (the
- * AP's packet number for it, 6 bytes, little-endian). The SAME key again
- * - a repeated message - keeps the packet number we had: setting it back
- * would let old broadcasts be replayed (KRACK on the group key,
- * CVE-2017-13080). A new key starts at the RSC. */
+/* A group key with its RSC (the AP's packet number for it, 6 bytes,
+ * little-endian). The SAME key again - a repeated message - keeps the
+ * packet number we had: setting it back would let old broadcasts be
+ * replayed (KRACK on the group key, CVE-2017-13080). A new key starts at
+ * the RSC. Kept here, not in netk: it guards the kernel's own counters. */
 static void install_gtk(const uint8_t *gtk, size_t gtk_len, unsigned gtk_id, const uint8_t *rsc6)
 {
     if (sta.gtk_installed && sta.gtk_id == gtk_id && sta.gtk_len == gtk_len &&
@@ -1074,189 +1095,225 @@ static void install_gtk(const uint8_t *gtk, size_t gtk_len, unsigned gtk_id, con
     sta.rx_pn_group[gtk_id & 3] = rsc ? rsc - 1 : 0;
 }
 
-static void handle_eapol(const uint8_t *payload, size_t length)
+/* What netk needs for this connection's handshake (wiped by the caller). */
+static void handshake_state(struct net_svc_handshake *h)
 {
-    static uint8_t frame[EAPOL_FRAME_MAX];
-    if (length > sizeof frame) {
-        wifi_trace("rx EAPOL frame too long (%lu bytes): ignored", (uint64_t)length);
-        return;
+    memset(h, 0, sizeof *h);
+    memcpy(h->pmk, sta.pmk, sizeof h->pmk);
+    memcpy(h->aa, sta.ap.bssid, 6);
+    memcpy(h->spa, sta.hw->mac, 6);
+    memcpy(h->own_rsn, sta.own_rsn_ie, sta.own_rsn_ie_len);
+    h->own_rsn_len = (uint8_t)sta.own_rsn_ie_len;
+    size_t ap = sta.ap.rsn_ie_len <= NET_SVC_RSN_MAX ? sta.ap.rsn_ie_len : 0;
+    memcpy(h->ap_rsn, sta.ap.rsn_ie, ap);
+    h->ap_rsn_len = (uint8_t)ap;
+    if (sta.ptk_installed) {
+        memcpy(h->kck, sta.ptk.kck, sizeof h->kck);
+        memcpy(h->kek, sta.ptk.kek, sizeof h->kek);
+        h->replay = sta.replay;
     }
-    memcpy(frame, payload, length);
-    struct eapol_key k;
-    if (!eapol_parse_key(frame, length, &k)) {
-        wifi_trace("rx EAPOL frame that is not an RSN EAPOL-Key frame: ignored");
-        return;
-    }
-    if ((k.info & EAPOL_KEY_INFO_VERSION_MASK) != EAPOL_KEY_INFO_VERSION_AES) {
-        wifi_log(KLOG_WARN, "the AP uses key descriptor version %u (only 2, AES, is supported)",
-                 k.info & EAPOL_KEY_INFO_VERSION_MASK);
-        return;
-    }
-    bool pairwise = k.info & EAPOL_KEY_INFO_PAIRWISE;
-    bool ack = k.info & EAPOL_KEY_INFO_ACK, mic = k.info & EAPOL_KEY_INFO_MIC;
-    if (!ack || (sta.state != ST_HANDSHAKE && sta.state != ST_CONNECTED))
-        return;
-    if (sta.replay_valid && k.replay <= sta.replay) {
-        wifi_trace("rx EAPOL-Key with an old replay counter %lu (last %lu): ignored", k.replay,
-                   sta.replay);
-        return;
-    }
+}
 
-    if (pairwise && !mic) {
-        /* Message 1: the AP's nonce. The keys it leads to wait in
-         * pending[0] until a message 3 proves them; the previous message
-         * 1's keys move to pending[1] and stay usable (K35: anyone can
-         * send a message 1, so a newer one is not proof the older one is
-         * stale). */
-        wifi_log(KLOG_INFO, "handshake: message 1 of 4 received (replay counter %lu)", k.replay);
-        sta.pending[1] = sta.pending[0];
-        struct pending_keys *p = &sta.pending[0];
-        memcpy(p->anonce, k.nonce, WPA_NONCE_LEN);
-        random_bytes(p->snonce, WPA_NONCE_LEN);
-        wpa_derive_ptk(sta.pmk, sta.ap.bssid, sta.hw->mac, p->anonce, p->snonce, &p->tptk);
-        p->ready = true;
-        uint8_t out[EAPOL_FRAME_MAX];
-        size_t n = eapol_build_key(out, EAPOL_KEY_INFO_VERSION_AES | EAPOL_KEY_INFO_PAIRWISE |
-                                       EAPOL_KEY_INFO_MIC, 0, k.replay, p->snonce,
-                                   sta.own_rsn_ie, sta.own_rsn_ie_len, p->tptk.kck);
-        send_eapol(out, n, "message 2 of 4");
+/* Associated with a WPA2 network: the handshake is netk's from here. */
+static void begin_handshake(void)
+{
+    struct net_svc_handshake h;
+    handshake_state(&h);
+    sta.handshake = net_service_handshake_begin(sta.dev.index, &h);
+    secure_zero(&h, sizeof h);
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    sta.handshake_current = sta.handshake;
+    spin_unlock_irqrestore(&sta.lock, flags);
+    if (!net_service_attached())
+        wifi_log(KLOG_WARN, "handshake: the network service (netk) is not running; "
+                 "waiting %u s for it", HANDSHAKE_MS / 1000);
+}
+
+/* netk answered a message 1 and the same netk is still there: silence
+ * from the access point since then means it didn't like our MIC - a
+ * wrong password. A netk that ended in between lost its nonces, so the
+ * AP's message 3 went unanswered: no verdict on the password. */
+static bool netk_answered(void)
+{
+    return sta.msg2_sent && sta.msg2_generation == net_service_generation();
+}
+
+static void service_eapol(const struct service_command *c)
+{
+    if (sta.state != ST_HANDSHAKE && sta.state != ST_CONNECTED)
+        return;
+    send_eapol(c->frame, c->length, "from netk");
+    if (sta.state == ST_HANDSHAKE) {
+        if (!sta.msg2_sent)
+            wifi_log(KLOG_INFO, "handshake: netk answered the access point's message 1");
+        /* netk answered a message 1 (or sent message 4): the AP has our
+         * nonce now, so silence from here on means a wrong password. */
         sta.msg2_sent = true;
-        if (sta.state == ST_HANDSHAKE)
-            sta.deadline = timer_uptime_ms() + HANDSHAKE_MS;
+        sta.msg2_generation = net_service_generation();
+        sta.deadline = timer_uptime_ms() + HANDSHAKE_MS;
+    }
+}
+
+static void service_keys(const struct net_svc_keys *k)
+{
+    if (sta.state != ST_HANDSHAKE && sta.state != ST_CONNECTED)
+        return;
+    bool pairwise = k->what & NET_SVC_KEYS_PAIRWISE;
+    if (!pairwise && !sta.ptk_installed) {
+        wifi_trace("netk: a group key before the pairwise keys: ignored");
         return;
     }
+    /* Checked here as well as in netk, which reads what strangers send
+     * and may be wrong: once keys are in, every install must come with
+     * a replay counter that moved on (a replayed group key message must
+     * not put an old group key back). */
+    if (sta.ptk_installed && k->replay <= sta.replay) {
+        wifi_log(KLOG_WARN, "netk: keys with an old replay counter (%llu, last %llu): ignored",
+                 (unsigned long long)k->replay, (unsigned long long)sta.replay);
+        return;
+    }
+    if (pairwise && sta.ptk_installed &&
+        constant_time_equal(sta.ptk.tk, k->tk, WPA_TK_LEN)) {
+        /* The same pairwise key again: keep the packet numbers. Starting
+         * them over under the same key would reuse CCMP's keystream - the
+         * KRACK attack (CVE-2017-13077). netk shouldn't ask; if it does,
+         * the kernel still says no. */
+        wifi_log(KLOG_WARN, "netk: the pairwise key in use, installed again: packet "
+                            "numbers kept (key reinstallation refused)");
+        pairwise = false;
+    } else if (pairwise) {
+        /* New pairwise keys from now on (message 4 went out before them,
+         * as the old keys - or none - protect it): fresh packet numbers. */
+        memcpy(sta.ptk.kck, k->kck, WPA_KCK_LEN);
+        memcpy(sta.ptk.kek, k->kek, WPA_KEK_LEN);
+        memcpy(sta.ptk.tk, k->tk, WPA_TK_LEN);
+        sta.ptk_installed = true;
+        sta.tx_pn = 0;
+        memset(sta.rx_pn, 0, sizeof sta.rx_pn);
+    }
+    if (k->what & NET_SVC_KEYS_GROUP)
+        install_gtk(k->gtk, k->gtk_len, k->gtk_id, k->rsc);
+    sta.replay = k->replay;
+    struct net_svc_handshake h;
+    handshake_state(&h);
+    net_service_handshake_update(sta.handshake, &h);
+    secure_zero(&h, sizeof h);
+    if (pairwise && sta.state == ST_HANDSHAKE)
+        wifi_log(KLOG_OK, "handshake complete: keys installed (CCMP, in software)");
+    else if (pairwise)
+        wifi_log(KLOG_INFO, "new pairwise keys installed (the AP renewed them)");
+    else if (k->what & NET_SVC_KEYS_GROUP)
+        wifi_log(KLOG_INFO, "new group key %u installed", k->gtk_id);
+    if (sta.state == ST_HANDSHAKE && sta.ptk_installed && sta.gtk_installed)
+        connected();
+}
 
-    if (pairwise && mic && (k.info & EAPOL_KEY_INFO_INSTALL)) {
-        /* Message 3: the AP proves it knows the PMK and sends the GTK.
-         * Either for the keys one of the last two messages 1 made
-         * (pending: the MIC says which, and its ANonce must match), or -
-         * when our message 4 got lost and the AP sends message 3 again -
-         * for the keys already in use. That repeat is answered, but the keys are
-         * NOT installed again: installing resets the packet numbers, and
-         * reusing a packet number with the same key is the KRACK attack
-         * (CVE-2017-13077) that lets a man in the middle decrypt. */
-        const struct wpa_ptk *keys = NULL;
-        struct pending_keys *used = NULL;
-        bool repeat = false;
-        for (int i = 0; i < 2 && keys == NULL; i++) {
-            struct pending_keys *p = &sta.pending[i];
-            if (p->ready && eapol_check_mic(frame, length, p->tptk.kck)) {
-                if (!constant_time_equal(k.nonce, p->anonce, WPA_NONCE_LEN)) {
-                    wifi_log(KLOG_WARN, "handshake: message 3 has a different ANonce: ignored");
-                    return;
-                }
-                keys = &p->tptk;
-                used = p;
-                if (i == 1)
-                    wifi_log(KLOG_INFO, "handshake: message 3 is for the earlier message 1 "
-                             "(a newer message 1 came between: forged or repeated)");
+static void service_failed(const struct service_command *c)
+{
+    if (sta.state != ST_HANDSHAKE && sta.state != ST_CONNECTED)
+        return;
+    if (c->reason == NET_WIFI_FAIL_PASSWORD)
+        fail(NET_WIFI_FAIL_PASSWORD, WLAN_REASON_4WAY_TIMEOUT,
+             "%s did not accept the password (%s)", target_name(), c->message);
+    else
+        fail(NET_WIFI_FAIL_AUTH, WLAN_REASON_IE_MISMATCH,
+             "The handshake with %s failed (%s)", target_name(), c->message);
+}
+
+/* netk's commands, in the order it sent them. */
+static void handle_service(void)
+{
+    static struct service_command c;
+    for (;;) {
+        uint64_t flags = spin_lock_irqsave(&sta.lock);
+        if (sta.service_count == 0) {
+            spin_unlock_irqrestore(&sta.lock, flags);
+            break;
+        }
+        struct service_command *q = &sta.service[sta.service_head];
+        c = *q;
+        secure_zero(q, sizeof *q);
+        sta.service_head = (sta.service_head + 1) % SERVICE_SLOTS;
+        sta.service_count--;
+        spin_unlock_irqrestore(&sta.lock, flags);
+        if (c.handshake != 0 && c.handshake == sta.handshake) {
+            switch (c.kind) {
+            case SVC_EAPOL:  service_eapol(&c); break;
+            case SVC_KEYS:   service_keys(&c.keys); break;
+            case SVC_FAILED: service_failed(&c); break;
             }
         }
-        if (keys == NULL && sta.ptk_installed && eapol_check_mic(frame, length, sta.ptk.kck)) {
-            keys = &sta.ptk;
-            repeat = true;
-        } else if (keys == NULL && !sta.pending[0].ready && !sta.ptk_installed) {
-            wifi_trace("rx message 3 before message 1: ignored");
-            return;
-        } else if (keys == NULL) {
-            wifi_log(KLOG_WARN, "handshake: message 3 has a wrong MIC: ignored");
-            return;
-        }
-        if (!(k.info & EAPOL_KEY_INFO_ENCRYPTED) || k.data_length < 24 ||
-            k.data_length % 8 != 0) {
-            fail(NET_WIFI_FAIL_AUTH, WLAN_REASON_UNSPECIFIED,
-                 "The handshake with %s failed (message 3 has no wrapped key)", target_name());
-            return;
-        }
-        uint8_t data[EAPOL_FRAME_MAX];
-        if (!aes_key_unwrap(keys->kek, k.data, k.data_length, data)) {
-            fail(NET_WIFI_FAIL_AUTH, WLAN_REASON_UNSPECIFIED,
-                 "The handshake with %s failed (the group key did not unwrap)", target_name());
-            return;
-        }
-        size_t data_length = k.data_length - 8;
-        const uint8_t *rsn;
-        size_t gtk_len = 0;
-        unsigned gtk_id = 0;
-        uint8_t gtk[WPA_GTK_MAX];
-        bool ok = eapol_parse_key_data(data, data_length, gtk, &gtk_len, &gtk_id, &rsn);
-        if (!ok || rsn == NULL || rsn[1] + 2u != sta.ap.rsn_ie_len ||
-            memcmp(rsn, sta.ap.rsn_ie, sta.ap.rsn_ie_len) != 0) {
-            secure_zero(data, sizeof data);
-            fail(NET_WIFI_FAIL_AUTH, WLAN_REASON_IE_MISMATCH,
-                 "The handshake with %s failed (its security settings changed: an attack?)",
-                 target_name());
-            return;
-        }
-        if (gtk_len != WPA_TK_LEN) {
-            secure_zero(data, sizeof data);
-            fail(NET_WIFI_FAIL_AUTH, WLAN_REASON_UNSPECIFIED,
-                 "The handshake with %s failed (no usable group key)", target_name());
-            return;
-        }
-        wifi_log(KLOG_INFO, "handshake: message 3 of 4 checks out (group key %u)%s", gtk_id,
-                 repeat ? " - a repeat: keys kept" : "");
-        sta.replay = k.replay;
-        sta.replay_valid = true;
-        uint8_t out[EAPOL_FRAME_MAX];
-        size_t n = eapol_build_key(out, EAPOL_KEY_INFO_VERSION_AES | EAPOL_KEY_INFO_PAIRWISE |
-                                       EAPOL_KEY_INFO_MIC | EAPOL_KEY_INFO_SECURE, 0, k.replay,
-                                   NULL, NULL, 0, keys->kck);
-        send_eapol(out, n, "message 4 of 4");
-        if (!repeat) {
-            /* New keys in use from now on (message 4 itself went out as
-             * the old keys - or none - protect it): fresh packet numbers. */
-            sta.ptk = used->tptk;
-            secure_zero(sta.pending, sizeof sta.pending);
-            sta.ptk_installed = true;
-            sta.tx_pn = 0;
-            memset(sta.rx_pn, 0, sizeof sta.rx_pn);
-        }
-        install_gtk(gtk, gtk_len, gtk_id, k.rsc);
-        secure_zero(gtk, sizeof gtk);
-        secure_zero(data, sizeof data);
-        if (!repeat)
-            wifi_log(KLOG_OK, "handshake complete: keys installed (CCMP, in software)");
-        if (sta.state == ST_HANDSHAKE)
-            connected();
-        return;
+        secure_zero(&c, sizeof c);
     }
+}
 
-    if (!pairwise && mic && (k.info & EAPOL_KEY_INFO_SECURE) && sta.ptk_installed) {
-        /* The group key handshake: a new GTK. */
-        if (!eapol_check_mic(frame, length, sta.ptk.kck)) {
-            wifi_log(KLOG_WARN, "group key message has a wrong MIC: ignored");
-            return;
-        }
-        uint8_t data[EAPOL_FRAME_MAX];
-        if (k.data_length < 24 || k.data_length % 8 != 0 ||
-            !aes_key_unwrap(sta.ptk.kek, k.data, k.data_length, data)) {
-            wifi_log(KLOG_WARN, "group key message: the key did not unwrap");
-            return;
-        }
-        uint8_t gtk[WPA_GTK_MAX];
-        size_t gtk_len = 0;
-        unsigned gtk_id = 0;
-        if (!eapol_parse_key_data(data, k.data_length - 8, gtk, &gtk_len, &gtk_id, NULL) ||
-            gtk_len != WPA_TK_LEN) {
-            secure_zero(data, sizeof data);
-            wifi_log(KLOG_WARN, "group key message without a usable key");
-            return;
-        }
-        sta.replay = k.replay;
-        sta.replay_valid = true;
-        install_gtk(gtk, gtk_len, gtk_id, k.rsc);
-        secure_zero(gtk, sizeof gtk);
-        secure_zero(data, sizeof data);
-        uint8_t out[EAPOL_FRAME_MAX];
-        size_t n = eapol_build_key(out, EAPOL_KEY_INFO_VERSION_AES | EAPOL_KEY_INFO_MIC |
-                                       EAPOL_KEY_INFO_SECURE, 0, k.replay, NULL, NULL, 0,
-                                   sta.ptk.kck);
-        send_eapol(out, n, "group message 2 of 2");
-        wifi_log(KLOG_INFO, "new group key %u installed", gtk_id);
-        return;
+/* Queue a command from netk (its thread). */
+static int service_queue(const struct service_command *c)
+{
+    uint64_t flags = spin_lock_irqsave(&sta.lock);
+    int err = 0;
+    if (c->handshake == 0 || c->handshake != sta.handshake_current) {
+        err = -ESTALE;
+    } else if (sta.service_count == SERVICE_SLOTS) {
+        err = -EAGAIN;
+    } else {
+        sta.service[(sta.service_head + sta.service_count) % SERVICE_SLOTS] = *c;
+        sta.service_count++;
+        sta.requests |= REQ_SERVICE;
+        sta.kicked = true;
+        wait_queue_wake_all(&sta.wake);
     }
-    wifi_trace("rx EAPOL-Key with key info 0x%04x: not expected now, ignored", k.info);
+    spin_unlock_irqrestore(&sta.lock, flags);
+    return err;
+}
+
+int wifi_service_eapol_send(uint32_t handshake, const uint8_t *frame, size_t size)
+{
+    static struct service_command c;    /* netk is one thread; the lock below
+                                         * keeps two callers apart anyway  */
+    static struct spinlock c_lock = SPINLOCK_INIT("wifi-svc");
+    if (size == 0 || size > NET_SVC_EAPOL_MAX)
+        return -EINVAL;
+    uint64_t flags = spin_lock_irqsave(&c_lock);
+    memset(&c, 0, sizeof c);
+    c.kind = SVC_EAPOL;
+    c.handshake = handshake;
+    c.length = size;
+    memcpy(c.frame, frame, size);
+    int err = service_queue(&c);
+    secure_zero(&c, sizeof c);
+    spin_unlock_irqrestore(&c_lock, flags);
+    return err;
+}
+
+int wifi_service_keys(const struct net_svc_keys *keys)
+{
+    static struct service_command c;
+    static struct spinlock c_lock = SPINLOCK_INIT("wifi-svc");
+    uint64_t flags = spin_lock_irqsave(&c_lock);
+    memset(&c, 0, sizeof c);
+    c.kind = SVC_KEYS;
+    c.handshake = keys->handshake;
+    c.keys = *keys;
+    int err = service_queue(&c);
+    secure_zero(&c, sizeof c);
+    spin_unlock_irqrestore(&c_lock, flags);
+    return err;
+}
+
+int wifi_service_failed(uint32_t handshake, uint32_t reason, const char *message)
+{
+    static struct service_command c;
+    static struct spinlock c_lock = SPINLOCK_INIT("wifi-svc");
+    uint64_t flags = spin_lock_irqsave(&c_lock);
+    memset(&c, 0, sizeof c);
+    c.kind = SVC_FAILED;
+    c.handshake = handshake;
+    c.reason = reason;
+    strlcpy(c.message, message, sizeof c.message);
+    int err = service_queue(&c);
+    spin_unlock_irqrestore(&c_lock, flags);
+    return err;
 }
 
 /* -------------------------------------------------- frames from the air -- */
@@ -1340,6 +1397,7 @@ static void handle_mgmt(const uint8_t *f, size_t length, int signal, unsigned ch
         }
         sta.state = ST_HANDSHAKE;
         sta.deadline = timer_uptime_ms() + HANDSHAKE_MS;
+        begin_handshake();
         publish();
         return;
     }
@@ -1349,7 +1407,7 @@ static void handle_mgmt(const uint8_t *f, size_t length, int signal, unsigned ch
         const char *kind = subtype == WLAN_MGMT_DEAUTH ? "deauthenticated" : "disassociated";
         wifi_log(KLOG_WARN, "the AP %s us (reason %u) in step %s", kind, reason,
                  state_names[sta.state]);
-        if (sta.state == ST_HANDSHAKE && sta.msg2_sent)
+        if (sta.state == ST_HANDSHAKE && netk_answered())
             fail(NET_WIFI_FAIL_PASSWORD, 0,
                  "%s did not accept the password (check it and try again)", target_name());
         else if (sta.state == ST_CONNECTED)
@@ -1451,8 +1509,8 @@ static void handle_data(const uint8_t *f, size_t length)
     if (type == ETHERTYPE_EAPOL) {
         /* The handshake is between the AP and us alone: an EAPOL frame
          * sent to everyone is not part of it (and anyone can send one). */
-        if (!group)
-            handle_eapol(body + 8, body_length - 8);
+        if (!group && sta.handshake != 0)
+            net_service_eapol_received(sta.handshake, body + 8, body_length - 8);
         return;
     }
     if (sta.state != ST_CONNECTED)
@@ -1732,9 +1790,16 @@ static void handle_timers(uint64_t now)
     case ST_HANDSHAKE:
         if (now < sta.deadline)
             break;
-        if (sta.msg2_sent)
+        if (netk_answered())
             fail(NET_WIFI_FAIL_PASSWORD, WLAN_REASON_4WAY_TIMEOUT,
                  "%s did not accept the password (check it and try again)", target_name());
+        else if (sta.msg2_sent)
+            fail(NET_WIFI_FAIL_TIMEOUT, WLAN_REASON_4WAY_TIMEOUT,
+                 "The key handshake with %s was cut short: netk ended", target_name());
+        else if (!net_service_attached())
+            fail(NET_WIFI_FAIL_TIMEOUT, WLAN_REASON_4WAY_TIMEOUT,
+                 "No key handshake with %s: the network service (netk) is not running",
+                 target_name());
         else
             fail(NET_WIFI_FAIL_TIMEOUT, WLAN_REASON_4WAY_TIMEOUT,
                  "%s did not start the key handshake", target_name());
@@ -1804,6 +1869,7 @@ static int wifi_thread(void *unused)
             sta.scanning = sta.device_ok = sta.radio_on = false;
             sta.want_connected = false;
             sta.state = ST_IDLE;
+            forget_keys();          /* and the handshake, for netk */
             sta.failed = false;
             set_link(false);
             flags = spin_lock_irqsave(&sta.lock);
@@ -1817,6 +1883,7 @@ static int wifi_thread(void *unused)
         }
 
         handle_requests();
+        handle_service();
         if (sta.hw != NULL && sta.device_ok && sta.radio_on) {
             sta.hw->ops->poll(sta.hw);
             for (;;) {

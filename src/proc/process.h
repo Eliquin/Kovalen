@@ -252,6 +252,8 @@ struct process {
     int64_t            group;
     /* Started with SPAWN_SESSION_MANAGER (docs/SERVICES.md section 7). */
     bool               session_manager;
+    /* Started with SPAWN_NET_SERVICE (docs/SERVICES.md section 12). */
+    bool               net_service;
     /* A service: started by process 1, or by a service - but not what
      * the session manager starts for the person (the login screen, the
      * desktop). A logout ends everything else (session/session.c). */
@@ -322,6 +324,8 @@ int  process_spawn_in(const char *program, const char *const *argv, size_t argc,
  * caller whose parent may collect the child at any moment (another thread
  * calling SYS_WAIT) keeps a valid pointer this way. */
 #define SPAWN_HOLD        (1u << 5)
+/* SPAWN_NET_SERVICE: may attach as the network service (abi/netservice.h). */
+#define SPAWN_NET_SERVICE (1u << 6)
 int  process_spawn_flags(const char *program, const char *const *argv, size_t argc,
                          struct process *parent, const char *cwd, unsigned flags,
                          struct process **out);

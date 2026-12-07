@@ -24,6 +24,7 @@
  * "skipped"; run-tests.sh fails on its own if the helper didn't finish.
  */
 #include "test/ktest.h"
+#include "net/netk_ktest.h"
 #include "net/inet.h"
 #include "net/net.h"
 #include "net/firewall.h"
@@ -195,7 +196,7 @@ static void host_side(struct ktest_context *ktest_ctx, struct sock *control)
     KCHECK_EQ(code, 0);
 }
 
-KTEST(net_tools_end_to_end_with_the_host)
+KTEST_WITH_NETK(net_tools_end_to_end_with_the_host)
 {
     struct netdev *dev = NULL;
     uint64_t end = timer_uptime_ms() + 15000;

@@ -38,6 +38,7 @@
 #include "fs/vfs.h"
 #include "session/homes.h"
 #include "net/wifi/wifi.h"
+#include "net/service.h"
 #include "net/wifi/wifi_log.h"
 #include "net/firewall.h"
 #include "abi/net.h"
@@ -340,7 +341,11 @@ void fuzz_stack_up(void)
     up = true;
     net_init();
     struct netdev *dev = fuzz_eth0();
-    net_set_address(dev, FUZZ_ME, 0xFFFFFF00u, FUZZ_PEER, FUZZ_PEER, 0, false);
+    struct netdev_ipv4 ip = {
+        .address = FUZZ_ME, .netmask = 0xFFFFFF00u, .gateway = FUZZ_PEER, .dns = FUZZ_PEER,
+        .dns_servers = { FUZZ_PEER }, .dns_count = 1,
+    };
+    net_set_address(dev, &ip);
     uint8_t arp[28] = { 0, 1, 8, 0, 6, 4, 0, 2 }, frame[ETH_FRAME_MAX];
     memcpy(arp + 8, fuzz_peer_mac, 6);
     put_be32(arp + 14, FUZZ_PEER);
@@ -350,4 +355,23 @@ void fuzz_stack_up(void)
     firewall_allow_temporary(NET_FW_PROTO_TCP, FUZZ_TCP_PORT, FUZZ_TCP_PORT);
     firewall_allow_temporary(NET_FW_PROTO_UDP, FUZZ_UDP_PORT, FUZZ_UDP_PORT);
     firewall_set(NET_FW_OPT_PING, true, false);
+}
+
+/* ------------------------------------- the network service, as net.c sees it -- */
+
+/* net.c hands each DHCP message to netk (net/service.c on the machine);
+ * here, to the harness that wants it (fuzz_dhcp.c gives it to netk's
+ * DHCP client, as the kernel would). */
+void (*fuzz_on_dhcp)(uint32_t index, const uint8_t *message, size_t size);
+
+void net_service_dhcp_received(uint32_t index, const uint8_t *message, size_t size)
+{
+    if (fuzz_on_dhcp != NULL)
+        fuzz_on_dhcp(index, message, size);
+}
+
+int64_t net_service_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
+{
+    (void)op; (void)a1; (void)a2; (void)a3; (void)a4;
+    return -ENOSYS;
 }

@@ -26,8 +26,8 @@
  * Then both install the keys. A wrong password shows as a MIC the AP
  * rejects in message 2: it never sends message 3.
  */
-#ifndef NET_WIFI_EAPOL_H
-#define NET_WIFI_EAPOL_H
+#ifndef NETK_EAPOL_H
+#define NETK_EAPOL_H
 
 #include <stdint.h>
 #include <stddef.h>

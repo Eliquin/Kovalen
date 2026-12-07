@@ -138,7 +138,7 @@ const char *initk_ready_name(enum initk_ready ready)
 
 const char *initk_role_name(enum initk_role role)
 {
-    return role == INITK_ROLE_SESSION ? "session" : "";
+    return role == INITK_ROLE_SESSION ? "session" : role == INITK_ROLE_NET ? "net" : "";
 }
 
 /* ----------------------------------------------------------- problems -- */
@@ -556,9 +556,9 @@ static void read_entry(struct reader *rd, const struct line *l)
         get_bool(rd, l, &s->protect_requested);
         break;
     case FIELD_ROLE: {
-        static const char *const words[] = { "", "session" };
+        static const char *const words[] = { "", "session", "net" };
         unsigned w;
-        if (get_choice(rd, l, words, 2, "\"\" or \"session\"", &w))
+        if (get_choice(rd, l, words, 3, "\"\", \"session\" or \"net\"", &w))
             s->role = (enum initk_role)w;
         break;
     }

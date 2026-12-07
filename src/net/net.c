@@ -1,6 +1,7 @@
 /*
  * net.c - Ethernet, ARP, IPv4 and ICMP: enough to answer and send a ping.
- * See net.h for the layers; dhcp.c gets the address.
+ * See net.h for the layers; netk (user/programs/netk) gets the address
+ * through service.c.
  *
  * RECEIVING runs on the "net" thread (netdev.c), one frame at a time:
  *   net_receive -> arp_input            learn MACs, answer "who has us?"
@@ -26,6 +27,7 @@
 #include "net/wifi/wifi_log.h"
 #include "net/inet.h"                 /* ip_init: the layers above */
 #include "net/firewall.h"
+#include "net/service.h"
 #include "drivers/net/netdev.h"
 #include "proc/accounts.h"
 #include "proc/cred.h"
@@ -108,19 +110,24 @@ static int prefix_length(uint32_t netmask)
 
 #define IP_ARGS(a) (a) >> 24, ((a) >> 16) & 0xFF, ((a) >> 8) & 0xFF, (a) & 0xFF
 
-void net_set_address(struct netdev *dev, uint32_t address, uint32_t netmask,
-                     uint32_t gateway, uint32_t dns, uint64_t lease_end_ms, bool from_dhcp)
+void net_set_address(struct netdev *dev, const struct netdev_ipv4 *in)
 {
+    static const struct netdev_ipv4 none;
+    if (in == NULL || in->address == 0)
+        in = &none;
     struct netdev_ipv4 *ip = &dev->ip;
+    uint32_t address = in->address, netmask = in->netmask, gateway = in->gateway;
+    bool from_dhcp = in->from_dhcp;
     bool changed = ip->address != address || ip->netmask != netmask || ip->gateway != gateway;
-    ip->address = address;
-    ip->netmask = address ? netmask : 0;
-    ip->gateway = address ? gateway : 0;
-    ip->dns = address ? dns : 0;
-    ip->lease_end_ms = address ? lease_end_ms : 0;
-    ip->from_dhcp = address && from_dhcp;
-    if (!changed)
+    bool names = ip->dns_count != in->dns_count ||
+                 memcmp(ip->dns_servers, in->dns_servers, sizeof ip->dns_servers) != 0 ||
+                 strcmp(ip->domain, in->domain) != 0;
+    *ip = *in;
+    if (!changed) {
+        if (names)
+            netdev_changed();
         return;
+    }
     netdev_changed();
     /* Cached MACs of the old network mean nothing on a new one. */
     for (size_t i = 0; i < ARP_ENTRIES; i++)
@@ -378,8 +385,9 @@ static void ipv4_input(struct netdev *dev, const uint8_t *eth, const uint8_t *ip
         size_t udp_length = be16(payload + 4);
         if (udp_length < 8 || udp_length > payload_length)
             return;
+        /* To netk, the network service (net/service.c), which reads it. */
         if (dhcp && (to_us || broadcast || me->address == 0))
-            dhcp_receive(dev, payload + 8, udp_length - 8, timer_uptime_ms());
+            net_service_dhcp_received(dev->index, payload + 8, udp_length - 8);
     }
 }
 
@@ -410,12 +418,23 @@ void net_ipv4_local(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, s
     spin_unlock_irqrestore(&net_lock, flags);
 }
 
-/* About every 100 ms (the "net" thread): DHCP's timers, ARP waits. */
+/* About every 100 ms (the "net" thread): addresses whose lease ended or
+ * whose link went down, ARP waits. Renewing a lease is netk's; giving
+ * one up in time is the kernel's, so it happens with netk gone too. */
 static void net_tick(uint64_t now_ms)
 {
     uint64_t flags = spin_lock_irqsave(&net_lock);
-    for (size_t i = 0; i < netdev_count(); i++)
-        dhcp_tick(netdev_at(i), now_ms);
+    for (size_t i = 0; i < netdev_count(); i++) {
+        struct netdev *dev = netdev_at(i);
+        if (!dev->ip.from_dhcp || dev->ip.address == 0)
+            continue;
+        if (!dev->link_up) {
+            net_set_address(dev, NULL);
+        } else if (dev->ip.lease_end_ms != 0 && now_ms >= dev->ip.lease_end_ms) {
+            klog_info("%s: the DHCP lease ran out", dev->ifname);
+            net_set_address(dev, NULL);
+        }
+    }
     ip_tick(now_ms);
     spin_unlock_irqrestore(&net_lock, flags);
 }
@@ -797,9 +816,28 @@ static int64_t wifi_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
     }
 }
 
+/* The name servers and domain of the first adapter whose address came
+ * with them (net lock held). */
+static void net_get_dns(struct net_dns_info *out)
+{
+    memset(out, 0, sizeof *out);
+    out->adapter = NET_NONE;
+    for (size_t i = 0; i < netdev_count(); i++) {
+        struct netdev *dev = netdev_at(i);
+        if (!dev->link_up || dev->ip.address == 0 || dev->ip.dns_count == 0)
+            continue;
+        out->adapter = dev->index;
+        out->count = dev->ip.dns_count;
+        memcpy(out->servers, dev->ip.dns_servers, sizeof dev->ip.dns_servers);
+        memcpy(out->domain, dev->ip.domain, sizeof dev->ip.domain);
+        return;
+    }
+}
+
 int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
 {
-    (void)a4;
+    if (op >= NET_SVC_FIRST && op <= NET_SVC_LAST)
+        return net_service_syscall(op, a1, a2, a3, a4);
     if (op >= NET_WIFI_STATUS && op <= NET_WIFI_LOG)
         return wifi_syscall(op, a1, a2, a3);
     if (op >= NET_FW_STATUS && op <= 63)
@@ -836,7 +874,7 @@ int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
     case NET_DNS: {
         struct net_dns_info dns;
         uint64_t flags = spin_lock_irqsave(&net_lock);
-        dhcp_get_dns(&dns);
+        net_get_dns(&dns);
         spin_unlock_irqrestore(&net_lock, flags);
         return copy_to_user((void *)a1, &dns, sizeof dns) < 0 ? -EFAULT : 0;
     }

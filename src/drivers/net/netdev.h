@@ -60,9 +60,12 @@ struct netdev_ops {
 /* IPv4 settings of an adapter: owned by the network stack (src/net/),
  * kept here so one place describes an adapter completely. */
 struct netdev_ipv4 {
-    uint32_t address, netmask, gateway, dns;    /* 0 = none */
-    bool     from_dhcp;
+    uint32_t address, netmask, gateway, dns;    /* 0 = none; dns: the first */
+    bool     from_dhcp;                         /* given by netk (DHCP)     */
     uint64_t lease_end_ms;                      /* uptime; 0 = forever / none */
+    uint32_t dns_servers[NET_DNS_SERVERS_MAX];  /* where to ask for names   */
+    uint32_t dns_count;
+    char     domain[NET_DOMAIN_MAX];            /* "" or a checked name     */
 };
 
 struct netdev {

@@ -9,6 +9,7 @@
  * argument checks run everywhere.
  */
 #include "test/ktest.h"
+#include "net/netk_ktest.h"
 #include "net/net.h"
 #include "drivers/net/netdev.h"
 #include "drivers/timer.h"
@@ -135,12 +136,12 @@ KTEST(e1000_sends_a_frame_and_counts_it)
     KCHECK(WAIT_UNTIL(dev->rx_packets > received, 2000));
 }
 
-KTEST(dhcp_gives_an_address_and_the_gateway_answers_ping)
+KTEST_WITH_NETK(dhcp_gives_an_address_and_the_gateway_answers_ping)
 {
     struct netdev *dev = test_adapter("dhcp/ping");
     if (dev == NULL)
         return;
-    /* DHCP started when the link came up, during the boot. */
+    /* DHCP: netk asks as soon as it hears the adapter's link is up. */
     KCHECK(WAIT_UNTIL(dev->ip.address != 0, 15000));
     KCHECK_EQ(dev->ip.address, NET_IPV4(10, 0, 2, 15));
     KCHECK_EQ(dev->ip.netmask, NET_IPV4(255, 255, 255, 0));

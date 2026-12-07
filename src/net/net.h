@@ -54,7 +54,7 @@ bool net_get_adapter(size_t index, struct net_adapter_info *out);
 /* The system call (proc/syscall.c's table points here). */
 int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
 
-/* --- inside the stack (net.c, dhcp.c) --- */
+/* --- inside the stack (net.c, service.c) --- */
 
 /* Wire byte order. */
 static inline uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
@@ -79,12 +79,9 @@ int net_send_udp(struct netdev *dev, uint32_t source, uint32_t destination,
                  uint16_t source_port, uint16_t destination_port,
                  const void *data, size_t length);
 
-/* DHCP (dhcp.c), called by net.c with the net lock held. */
-void dhcp_tick(struct netdev *dev, uint64_t now_ms);
-void dhcp_receive(struct netdev *dev, const uint8_t *data, size_t length, uint64_t now_ms);
-/* Set or clear an adapter's address (logs it, and NET_STATUS changes). */
-void net_set_address(struct netdev *dev, uint32_t address, uint32_t netmask,
-                     uint32_t gateway, uint32_t dns, uint64_t lease_end_ms, bool from_dhcp);
+/* Set an adapter's address (from netk, net/service.c, checked there), or
+ * clear it (NULL). Logs it, and NET_STATUS changes. Net lock held. */
+void net_set_address(struct netdev *dev, const struct netdev_ipv4 *ip);
 
 /* --- for the layers above (ip.c; inet.h explains the lock order) --- */
 extern struct spinlock net_lock;
@@ -100,7 +97,5 @@ void ip_arp_learned(struct netdev *dev, uint32_t address, const uint8_t *mac);
 void ip_tick(uint64_t now_ms);
 /* What ip.c hands back to this file: ICMP echo and DHCP (takes the lock). */
 void net_ipv4_local(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, size_t length);
-/* The DNS servers and domain the DHCP server named (dhcp.c; net lock held). */
-void dhcp_get_dns(struct net_dns_info *out);
 
 #endif

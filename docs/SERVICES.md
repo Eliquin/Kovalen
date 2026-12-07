@@ -337,3 +337,84 @@ fail or overrun its deadline, to test the answers; a release build
 ignores them. `make test-boot-stages` (`tests/boot-stage-test.sh`) boots
 each answer; the KTESTs in `src/boot/boot_stage_test.c` check the table,
 the arithmetic and this boot's stages.
+
+## 12. The network service (`netk`, Foundation 2 item 2)
+
+The two network protocols that read what strangers send - DHCP (any
+machine on the network can answer) and the WPA2 handshake (any radio in
+range can send EAPOL frames) - move out of the kernel into `netk`
+(`user/programs/netk/`), a service with `role = "net"`. A malformed
+answer or frame then crashes a service that `initk` starts again, not
+the kernel.
+
+**The line.** The kernel keeps the mechanisms: the drivers, the 802.11
+station (scanning, authentication, association, CCMP, the saved
+networks and their keys), the adapters' addresses, sockets, the
+firewall. `netk` keeps the protocols: when to ask for an address and
+whether an answer makes sense, and the 4-way and group key handshakes
+(nonces, the PTK, MICs, unwrapping the group key). Between them is one
+channel, `SYS_NET`'s `NET_SVC_*` operations (`src/abi/netservice.h`),
+which only the process started with `PROCESS_SPAWN_NET_SERVICE` may use
+(`-EPERM` for everyone else, root included; only process 1 can give the
+flag, and only one such process is attached at a time):
+
+| Operation | What the kernel does |
+|---|---|
+| `NET_SVC_ATTACH` | makes the caller the network service; queues the state of every adapter (and a Wi-Fi connection or handshake in progress), so a restarted `netk` picks up where the last one was |
+| `NET_SVC_WAIT` | the next event, or none within the timeout `netk` gives (its own timers) |
+| `NET_SVC_DHCP_SEND` | sends a DHCP message from port 68 to port 67, broadcast, from 0.0.0.0 or the adapter's own address - nothing else can be sent this way |
+| `NET_SVC_ADDRESS` | sets or releases an adapter's address, netmask, gateway, name servers, domain and lease; checks they make sense as a mechanism must (a host address, a contiguous netmask no wider than /8, the gateway on the network) |
+| `NET_SVC_EAPOL_SEND` | sends an EAPOL frame to the access point of the current handshake |
+| `NET_SVC_KEYS` | installs the pairwise keys (and keeps the KCK and KEK only to hand them to a restarted `netk`) and/or a group key with its receive counter. Checked again here, as `netk` may be wrong: once keys are in, the replay counter must have moved on; the key in use installed again keeps its packet numbers (no key reinstallation, KRACK, for the pairwise or the group key) |
+| `NET_SVC_HANDSHAKE_FAILED` | ends the connection attempt with `netk`'s reason (a wrong password, a changed security element) |
+
+Events: an adapter's state (link, MAC, its address), a DHCP message
+received (UDP 67 -> 68 for that adapter), a handshake begun (the PMK, the
+two addresses, both RSN elements, a handshake number), an EAPOL frame
+for it, a handshake ended. Every handshake has a number; frames and
+answers for an older one are dropped, so a slow `netk` can't install
+keys into a newer connection.
+
+**When `netk` isn't running.** Addresses already given keep working:
+the kernel drops one itself when its lease ends or the link goes down.
+A Wi-Fi connection stays up (the keys are installed; a group key change
+in that time is missed, and the access point then sends us away and the
+station connects again). A new connection's handshake waits until its
+deadline, then fails with "the network service (netk) is not running".
+If `netk` ends after it answered message 1, the handshake is a time-out
+("cut short"), retried - never "wrong password", which would stop the
+station trying: the kernel tells by a number that moves on whenever a
+service attaches or ends (`net_service_generation`).
+A restarted `netk` attaches, hears every adapter's state and asks for
+addresses again where there are none.
+
+**As whom.** `netk` runs as root today, like every service: there are
+no service accounts yet. It needs nothing of root's - its channel comes
+from the spawn flag - so it moves to a service account with the account
+service (Foundation 2 item 3; debt K141).
+
+**Tests.** `netk --selftest` (46 checks, run by the KTEST
+`netk_passes_its_selftest`) feeds its DHCP client and handshake the
+answers and frames an attacker would send (forged NAKs, nonsense
+netmasks, options that run off the end, a forged message 1 between the
+real 1 and 3, a wrong MIC, a changed RSN element, a replayed counter,
+thousands of mutated answers and frames). The kernel's network KTESTs
+(QEMU's DHCP server, the end-to-end tests, the simulated access point)
+start `/bin/netk` as the network service for their run
+(`KTEST_WITH_NETK`, `src/net/netk_ktest.h`) and stop it after, as
+process 1 isn't running yet. `src/net/netk_test.c` checks that only the
+process started as the network service may attach (a hand-started netk
+gets -EPERM, a second one -EBUSY), and kills netk while it holds an
+address: the address stays, and a new netk attaches and takes it over.
+`wifi_sim_ap_netk_ending_mid_handshake_is_not_a_wrong_password` kills it
+after message 2: a time-out, then connected once netk is back.
+`servicetest` checks that an ordinary program gets -EPERM from every
+`NET_SVC_*` operation and from the spawn flag. The host fuzzers
+(`make fuzz-net`, `tools/fuzz/net`) run netk's own `dhcp.c`, `wpa.c`,
+`eapol.c` and `wpa_keys.c` unchanged: `dhcp` answers its client through
+the kernel's IPv4 and UDP code and gives the addresses it asks for to
+the kernel's checks; `eapol` drives the whole handshake against an
+access point the fuzzer steers, checking that keys are handed over only
+for frames made with them; `netsvc` sends the kernel the address
+requests a hostile netk could (`net_service_check_address`,
+`src/net/service_check.c`).

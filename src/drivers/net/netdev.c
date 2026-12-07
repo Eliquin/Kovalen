@@ -16,6 +16,7 @@
  * interrupt routing still gets its packets in good time.
  */
 #include "drivers/net/netdev.h"
+#include "net/service.h"
 #include "drivers/pci.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
@@ -92,6 +93,7 @@ uint64_t netdev_generation(void)
 void netdev_changed(void)
 {
     __atomic_fetch_add(&generation, 1, __ATOMIC_RELAXED);
+    net_service_adapters_changed();     /* netk hears every adapter again */
 }
 
 static void count(uint64_t *counter, uint64_t amount)

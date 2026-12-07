@@ -284,7 +284,9 @@ understand all of it.
   fraction of a second); an IPv4 stack - Ethernet, ARP (with a queue for
   packets waiting on an answer), routing to the gateway, fragment
   reassembly that refuses overlaps, ICMP and a **DHCP client** (address,
-  gateway, DNS servers, domain). **TCP** after RFC 9293: the whole state
+  gateway, DNS servers, domain) - which runs outside the kernel, in the
+  network service `netk`, with the WPA2 key handshake: a malformed answer
+  crashes a service that is started again, not the kernel. **TCP** after RFC 9293: the whole state
   machine, unguessable initial sequence numbers (RFC 6528), window
   scaling, round-trip timing and back-off (RFC 6298), fast retransmit and
   NewReno recovery, slow start, Nagle, delayed ACKs, zero-window probes,
@@ -443,9 +445,10 @@ src/
                       VMware pointer, PCI, SATA, NVMe, ACPI, usb/ (xHCI,
                       HID keyboards and mice, mass storage), net/ (network
                       cards: e1000, RTL8168; iwl/ the Intel AX201 Wi-Fi)
-  net/                the network stack: ARP, IPv4, ICMP, DHCP (SYS_NET);
-                      UDP, TCP, loopback, sockets (SYS_SOCKET); wifi/ the
-                      802.11 station and WPA2
+  net/                the network stack: ARP, IPv4, ICMP (SYS_NET); the
+                      channel to netk (service.c); UDP, TCP, loopback,
+                      sockets (SYS_SOCKET); wifi/ the 802.11 station
+                      and CCMP
   input/              the input hub, keyboard layouts, keys -> console text
   block/              disks: the block cache, partitions, RAM disks
   fs/                 files: the VFS, FAT32, NTFS and exFAT (read-only),
@@ -579,7 +582,7 @@ Read the files in the order the computer runs them:
 | 90 | `src/drivers/net/e1000.c` | **A network driver:** descriptor rings and the DD bit, HEAD and TAIL, the EEPROM, link status |
 | 91 | `src/drivers/net/rtl8168.c` | The same idea with an OWN bit; one PCI id, dozens of chip versions; a driver written for hardware it was never tested on, so it gives up instead of guessing |
 | 92 | `src/net/net.h`, `net.c` | **The network stack:** Ethernet, ARP, IPv4 and ICMP; checksums; routing to the gateway; how `ping` waits for its answer |
-| 93 | `src/net/dhcp.c`, `src/abi/net.h` | **DHCP:** four messages to get an address, leases and renewal; the one system call (`SYS_NET`) behind `ifconfig`, `ping` and a panel's network icon |
+| 93 | `user/programs/netk/dhcp.c`, `src/abi/net.h` | **DHCP:** four messages to get an address, leases and renewal (in the network service, `netk`); the one system call (`SYS_NET`) behind `ifconfig`, `ping` and a panel's network icon |
 | 94 | `src/drivers/audio/hda.h`, `hda.c`, `hda_codec.c` | **Sound:** HD Audio's controller (link reset, CORB/RIRB, stream descriptors and buffer descriptor lists) and its codecs (verbs, a graph of widgets, finding a path from a pin back to a DAC) |
 | 95 | `src/drivers/audio/audio.c`, `src/proc/syscall_audio.c`, `user/lib/audio.c` | Playing without interrupts: a ring the hardware loops over, silence behind it; the volume rule; making a chime from sine waves |
 | 96 | `src/block/ptable.h`, `ptable.c` | **Partition tables, written:** GPT's two copies, CRCs and protective MBR; MBR entries; 1 MiB alignment; reading back what was written |
@@ -618,9 +621,9 @@ Read the files in the order the computer runs them:
 | 129 | `user/programs/imgview/photos.h`, `folder.c`, `view.c`, `render.c` | **Photos:** zoom and pan as arithmetic tested without a window; one affine map for all 8 orientations; mipmaps against shimmering, bilinear filtering with two channels per multiply |
 | 130 | `user/programs/imgview/worker.c`, `loader.c`, `selftest.c` | **Decoding in helper processes:** the window owns the shared memory and checks everything the helper says; cancelling, killing a stuck helper, a cache with a memory budget that preloads the neighbours |
 | 131 | `src/net/wifi/ieee80211.h`, `bss.c` | **802.11 frames:** frame control and the three addresses, information elements read without trusting a length, beacons into a scan list, the RSN element that tells WPA2 from WPA3 |
-| 132 | `src/net/wifi/wpa_crypto.h`, `wpa_crypto.c`, `wpa_crypto_test.c` | **WPA2's cryptography:** PBKDF2 from passphrase to key, the 802.11 PRF, AES key wrap, CCMP (AES-CCM) - each checked against the standards' test vectors |
-| 133 | `src/net/wifi/eapol.h`, `eapol.c` | **The 4-way handshake:** nonces, the MIC that proves both sides know the password, the replay counter, unwrapping the group key |
-| 134 | `src/net/wifi/wifi.h`, `wifi.c`, `simap_test.c` | **The station:** scan, authenticate, associate, handshake as a state machine with deadlines; 802.11 to and from Ethernet (LLC/SNAP); saved networks; testing it all against a simulated access point |
+| 132 | `src/net/wifi/wpa_crypto.h`, `wpa_crypto.c`, `user/programs/netk/wpa_keys.c` | **WPA2's cryptography:** PBKDF2 from passphrase to key, AES key wrap, CCMP (AES-CCM) in the kernel; the 802.11 PRF and the MIC in `netk` - each checked against the standards' test vectors |
+| 133 | `user/programs/netk/eapol.h`, `eapol.c`, `wpa.c` | **The 4-way handshake:** nonces, the MIC that proves both sides know the password, the replay counter, unwrapping the group key; why a forged message 1 changes nothing and a repeated message 3 installs nothing (KRACK) |
+| 134 | `src/net/wifi/wifi.h`, `wifi.c`, `simap_test.c`, `src/net/service.c` | **The station:** scan, authenticate, associate, hand the handshake to `netk` and install its keys, as a state machine with deadlines; 802.11 to and from Ethernet (LLC/SNAP); saved networks; testing it all against a simulated access point |
 | 135 | `src/drivers/net/iwl/iwl_fw.h`, `iwl_fw.c` | **Firmware files:** a TLV container read with every length checked; choosing the file from the card's own revision registers |
 | 136 | `src/drivers/net/iwl/iwl.h`, `iwl_trans.c` | **Talking to a Wi-Fi card:** waking it, DMA memory the card may only reach where the driver allows, the context info that starts the firmware, command/TX/RX rings, a time limit on every wait |
 | 137 | `src/drivers/net/iwl/iwl_mvm.c`, `iwl_pcie.c` | **The firmware's commands:** NVM, regulatory domain, MAC/link/station contexts, a scan request, sending and receiving frames; failing cleanly at any step |
