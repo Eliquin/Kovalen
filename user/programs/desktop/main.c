@@ -982,6 +982,7 @@ int main(int argc, char **argv)
         if (!told_ready && frames_shown) {
             login_ready();
             told_ready = true;
+            boot_warning_once();
         }
 
         /* Sleep until something happens. */

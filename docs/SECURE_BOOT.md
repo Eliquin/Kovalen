@@ -81,11 +81,26 @@ The script prints the key's fingerprint. Write down the first few
 characters, because MokManager shows the same fingerprint when you
 enroll the key.
 
-Then `make` as always. It finds the key in `keys/` by itself and prints
+Then `make release` as always. It finds the key in `keys/` by itself and
+prints
 
 ```
-  SIGN kovalen.iso: boot loader signed with kovalen-mok.crt
+  SIGN kovalen-release.iso: boot loader signed with kovalen-mok.crt
 ```
+
+**Only release sticks are signed** (PLAN.md K131). `kovalen.iso`, the
+development stick, stays unsigned even with a key, and make says why:
+
+```
+  NOTE kovalen.iso: NOT SIGNED - a development stick is never signed with the
+       owner's key (PLAN.md K131): with Secure Boot on, only release sticks start.
+```
+
+A development stick's menu can be edited and its kernel takes the
+recovery options that weaken security; with Secure Boot on, shim refuses
+it, so nobody can start one on your laptop - not even one of your own
+lying around. `make SIGN_DEVELOPMENT=1` signs it anyway, for a deliberate
+test.
 
 A key kept somewhere else is given with
 `make KOVALEN_SIGNING_KEY=/path/key.pem KOVALEN_SIGNING_CERT=/path/cert.pem`.
@@ -168,8 +183,10 @@ first page, look at:
 
 ### 3. Write the stick
 
-Build Kovalen with your key (see "Building a signed stick"). Then write
-`kovalen.iso` to the USB stick. **This erases everything on the stick**,
+Build the release stick with your key (`make release`, see "Building a
+signed stick"). Then write `kovalen-release.iso` to the USB stick (a
+development `kovalen.iso` is not signed: with Secure Boot on, shim refuses
+it). **This erases everything on the stick**,
 including Kovalen's accounts and files if it already held them, so copy
 anything you need first.
 
@@ -203,7 +220,19 @@ file is exactly what the checks refuse.
    key. (Many Legion 5 models from 2021 don't show this option and
    always allow it.)
 6. Check that **Boot → USB Boot** is Enabled.
-7. **Exit → Save Changes and Exit** (or F10, then Yes).
+7. **Set an administrator (supervisor) password** on the same Security
+   tab (**Set Administrator Password**; Lenovo also calls it the
+   supervisor password). Without it, anyone holding the laptop can press
+   F2 and switch Secure Boot off again - then a changed boot loader
+   would start, and Kovalen could only warn about it afterwards. With it,
+   the firmware settings ask for the password first. Do **not** set a
+   power-on password unless you want one at every start.
+
+   **Write this password down outside the laptop** (password manager).
+   A forgotten administrator password on a Lenovo laptop can't be
+   cleared by you: it means a repair by Lenovo service. Kovalen doesn't
+   need it for anything; you only type it when you go into F2 again.
+8. **Exit → Save Changes and Exit** (or F10, then Yes).
 
 ### 5. Enroll your key at the blue MokManager screen
 
@@ -258,7 +287,12 @@ BUILD - ...` there instead; see the next section.)
 
 With Secure Boot off you would see `Secure Boot: off` and
 `Verified boot: partly - ...`, and Summary would say
-`Files checked (Secure Boot off)`.
+`Files checked (Secure Boot off)`. A release stick also warns, in the log
+(`Verified boot: this release stick started without a checked
+signature ...`) and as a notification on the desktop right after you log
+in (**Secure Boot is off** - "A changed boot loader would go unnoticed").
+If you see that on your laptop and didn't switch Secure Boot off
+yourself, someone else did: check F2 (and the administrator password).
 
 ## The boot policy: development and release
 
@@ -410,7 +444,13 @@ note doesn't affect Windows.
 - `make release` builds `kovalen-release.iso`: the release kernel
   (`build/release/kernel.elf`: `src/boot/boot_policy_built.c` compiled
   with `KOVALEN_RELEASE=1`, linked in the same place), its own list of
-  hashes and `limine.conf`, signed like `kovalen.iso` when a key is given.
+  hashes and `limine.conf` (with the boot-menu editor off), signed when
+  a key is given - the only stick that is (`kovalen.iso` only with
+  `SIGN_DEVELOPMENT=1`).
+- `make test-boot-menu` (`tests/boot-menu-test.sh`) presses `e` and `b`
+  at both sticks' menus, by BIOS and UEFI: only the development menu has
+  an editor, and the release kernel (no Secure Boot there) must log its
+  warning.
 - `make test-boot-policy` (`tests/boot-policy-test.sh`, part of `make
   test`) boots changed copies of both sticks by BIOS, with the changed
   file's hash also taken out of `limine.conf` so that the kernel's own

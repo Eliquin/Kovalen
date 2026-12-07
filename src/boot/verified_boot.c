@@ -352,6 +352,18 @@ void verified_boot_log(void)
         klog_warn("Verified boot: NO - boot files were changed (see above)");
     else
         klog_info("Verified boot: no");
+
+    /* A release stick is meant to run with Secure Boot on (PLAN.md K131):
+     * without it, someone at the keyboard who turned it off in the
+     * firmware could have started a changed boot loader - say so plainly
+     * (the desktop shows the same as a notification). */
+    if (boot_policy_built() == BOOT_POLICY_RELEASE && !signed_chain)
+        klog_warn("Verified boot: this release stick started without a checked signature "
+                  "(Secure Boot %s) - a changed boot loader would not be noticed. Turn "
+                  "Secure Boot on (docs/SECURE_BOOT.md)",
+                  sb->state == SECURE_BOOT_ON ? "on, but shim's checks not confirmed"
+                  : sb->state == SECURE_BOOT_NOT_UEFI ? "not available: started by a BIOS"
+                  : sb->state == SECURE_BOOT_UNKNOWN ? "state unknown" : "off");
 }
 
 bool boot_weakening_option(const char *word)

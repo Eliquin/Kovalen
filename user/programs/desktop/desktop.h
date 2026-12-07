@@ -548,6 +548,8 @@ void notify_draw(struct gfx_surface *s);
 bool notify_pointer(const struct input_event *e);
 uint64_t notify_tick(void);
 int notify_unseen(void);
+/* bootwarn.c: a release stick started without Secure Boot says so, once. */
+void boot_warning_once(void);
 void notify_center_toggle(struct gfx_rect anchor);
 void draw_bell(struct gfx_surface *s, float cx, float cy, uint32_t color);
 

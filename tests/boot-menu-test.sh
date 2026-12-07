@@ -14,6 +14,8 @@
 # the Legion starts it). Keys go in through QEMU's monitor; Limine's menu
 # and messages are read from the serial line.
 #
+# Neither boot has Secure Boot, so the release kernel must also warn that
+# its signature went unchecked (K131); the development kernel must not.
 # The development stick's check stands on today's Limine: `e` stops with
 # "Entry is too big to be edited" (K132). When the editor opens again,
 # this test is to look for the editor instead.
@@ -92,7 +94,7 @@ run() {
         # the countdown).
         why=$(keys "$sock" "$log" e b ret 2>&1) || verdict="FAIL: $why"
         local end=$((SECONDS + TIMEOUT))
-        while [ -z "$verdict" ] && ! text "$log" | grep -q "Boot policy: release - met"; do
+        while [ -z "$verdict" ] && ! text "$log" | grep -q "Verified boot: this release\|Session:"; do
             if [ $SECONDS -ge $end ] || ! kill -0 "$qemu" 2>/dev/null; then
                 verdict="FAIL: no release boot after Enter"
                 break
@@ -111,6 +113,8 @@ run() {
                 verdict="FAIL: the development menu doesn't offer its editor"
             elif ! grep -q "Entry is too big to be edited" <<<"$t"; then
                 verdict="FAIL: e did not reach the editor"
+            elif grep -q "this release stick started without" <<<"$t"; then
+                verdict="FAIL: a development stick warned about Secure Boot"
             else
                 verdict=PASS
             fi
@@ -119,6 +123,10 @@ run() {
                 verdict="FAIL: the release menu offers an editor"
             elif grep -q "Entry is too big\|PANIC" <<<"$t"; then
                 verdict="FAIL: e or b reached the editor"
+            elif ! grep -q "Boot policy: release - met" <<<"$t"; then
+                verdict="FAIL: the release boot didn't meet its policy"
+            elif ! grep -q "Verified boot: this release stick started without a checked signature" <<<"$t"; then
+                verdict="FAIL: no warning that this release boot had no Secure Boot"
             else
                 verdict=PASS
             fi

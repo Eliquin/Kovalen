@@ -953,6 +953,9 @@ come back with the encryption work (S8). A release stick
 (`make release`, `kovalen-release.iso`) goes further: its menu can't be
 edited at all (no `e`, no blank entry), and its kernel ignores those
 options even if they were typed - boot release builds on a real machine.
+Only release sticks are signed with the owner's key, so with Secure Boot
+on a development stick doesn't start at all; a release stick started
+without Secure Boot says so on the desktop after login.
 
 **Writing to USB disks.** Every USB disk is read-only unless Kovalen was
 started with `usbdisk=rw`. Since that can't be typed, the menu has an entry

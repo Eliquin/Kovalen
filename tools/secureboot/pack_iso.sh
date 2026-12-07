@@ -31,7 +31,9 @@
 #
 # Environment: LIMINE_DIR (default limine), SHIM_DIR (default shim),
 #   KOVALEN_SIGNING_KEY, KOVALEN_SIGNING_CERT (optional, together),
-#   PACK_QUIET=1 (no "not signed" note; for test images).
+#   PACK_QUIET=1 (no "not signed" note; for test images),
+#   PACK_UNSIGNED_WHY=development (a key exists, but this stick is left
+#   unsigned on purpose: the note says so - GNUmakefile, K131).
 # Needs: objcopy, objdump, b2sum, mtools (mformat, mmd, mcopy), xorriso,
 #   and for signing sbsign/sbverify (package sbsigntool) and openssl.
 # =============================================================================
@@ -148,7 +150,11 @@ if [ -n "$KEY" ]; then
     echo "  SIGN $(basename "$OUT"): boot loader signed with $(basename "$CERT")"
 else
     cp "$WORK/limine.efi" "$WORK/grubx64.efi"
-    if [ "${PACK_QUIET:-0}" != 1 ]; then
+    if [ "${PACK_QUIET:-0}" != 1 ] && [ "${PACK_UNSIGNED_WHY:-}" = development ]; then
+        echo "  NOTE $(basename "$OUT"): NOT SIGNED - a development stick is never signed with the"
+        echo "       owner's key (PLAN.md K131): with Secure Boot on, only release sticks start."
+        echo "       It boots with Secure Boot OFF. make SIGN_DEVELOPMENT=1 signs it anyway."
+    elif [ "${PACK_QUIET:-0}" != 1 ]; then
         echo "  NOTE $(basename "$OUT"): NOT SIGNED - no KOVALEN_SIGNING_KEY/KOVALEN_SIGNING_CERT."
         echo "       It boots with Secure Boot OFF (files still hash-checked); with Secure Boot"
         echo "       on, shim refuses it. See docs/SECURE_BOOT.md."

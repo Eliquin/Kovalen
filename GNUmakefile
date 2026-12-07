@@ -40,6 +40,12 @@ SHIM_DIR := shim
 SHIM_FILES := $(SHIM_DIR)/shimx64.efi $(SHIM_DIR)/mmx64.efi
 KOVALEN_SIGNING_KEY  ?= $(wildcard keys/kovalen-mok.key)
 KOVALEN_SIGNING_CERT ?= $(wildcard keys/kovalen-mok.crt)
+# Only a RELEASE stick is signed with the owner's key (PLAN.md K131): with
+# Secure Boot on, the laptop then starts release sticks only - a development
+# stick, whose menu can be edited and whose kernel takes the recovery
+# options, is refused by shim, wherever it came from. `make
+# SIGN_DEVELOPMENT=1` signs kovalen.iso too, for a deliberate test.
+SIGN_DEVELOPMENT ?= 0
 
 # -----------------------------------------------------------------------------
 # Compiler flags. A kernel is NOT a normal program, so we must switch off
@@ -464,7 +470,7 @@ $(SHIM_FILES) &: tools/fetch_shim.sh
 
 # Which key signs (rewritten only when that changes, so a new key, or none,
 # rebuilds the ISO).
-SIGNING_ID = $(KOVALEN_SIGNING_KEY) $(KOVALEN_SIGNING_CERT) $(if $(KOVALEN_SIGNING_CERT),$(shell \
+SIGNING_ID = $(SIGN_DEVELOPMENT) $(KOVALEN_SIGNING_KEY) $(KOVALEN_SIGNING_CERT) $(if $(KOVALEN_SIGNING_CERT),$(shell \
              sha256sum $(KOVALEN_SIGNING_CERT) 2>/dev/null | cut -d' ' -f1))
 build/signing.list: FORCE
 	@mkdir -p build
@@ -481,8 +487,11 @@ build/signing.list: FORCE
 # tools/secureboot/pack_iso.sh adds the UEFI boot loaders (shim, Limine
 # with an SBAT section, its config's hash enrolled and - with a key - its
 # signature, MokManager) and makes the image. make_iso's third argument,
-# when given, marks a test image: no note about signing.
+# when given, marks a test image: no note about signing. Its fourth and
+# fifth give the release kernel and hash list; only that release stick is
+# signed (signs_iso), unless SIGN_DEVELOPMENT=1.
 iso_root_of = build/iso_root-$(basename $(notdir $(1)))
+signs_iso = $(if $(or $(4),$(filter 1,$(SIGN_DEVELOPMENT))),yes)
 
 define make_iso
 	@echo "  ISO  $(2)"
@@ -503,7 +512,9 @@ define make_iso
 	@cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
 	   $(call iso_root_of,$(2))/boot/limine/
 	@LIMINE_DIR=$(LIMINE_DIR) SHIM_DIR=$(SHIM_DIR) PACK_QUIET=$(if $(3),1,0) \
-	    KOVALEN_SIGNING_KEY=$(KOVALEN_SIGNING_KEY) KOVALEN_SIGNING_CERT=$(KOVALEN_SIGNING_CERT) \
+	    KOVALEN_SIGNING_KEY=$(if $(call signs_iso,$(1),$(2),$(3),$(4)),$(KOVALEN_SIGNING_KEY)) \
+	    KOVALEN_SIGNING_CERT=$(if $(call signs_iso,$(1),$(2),$(3),$(4)),$(KOVALEN_SIGNING_CERT)) \
+	    PACK_UNSIGNED_WHY="$(if $(call signs_iso,$(1),$(2),$(3),$(4)),,$(if $(KOVALEN_SIGNING_KEY),development))" \
 	    tools/secureboot/pack_iso.sh $(call iso_root_of,$(2)) $(2)
 endef
 
