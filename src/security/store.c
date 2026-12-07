@@ -5,7 +5,8 @@
  * The folder Kovalen/System on the system disk (session/homes.h): the
  * account store (`accounts`), the execution policy (`exec-policy`) and the
  * security log (`security.log`). File permissions already keep ordinary
- * accounts out (it is root's, mode 0700). The guard is what keeps ROOT'S
+ * accounts out (it belongs to the security service's own account,
+ * securityk, mode 0700 - root's on a store made before K142). The guard is what keeps ROOT'S
  * ORDINARY PROGRAMS out too: only the security service, and the kernel
  * when it writes the store itself, may change anything there. A program
  * running as root that tries to write the accounts file, delete the log or
@@ -114,7 +115,7 @@ static bool marked(struct filesystem *fs, const char *dir)
 {
     struct file_info info;
     if (fs->ops->stat(fs, dir, &info) < 0 || info.type != FILE_TYPE_DIR ||
-        info.uid != UID_ROOT || (info.mode & 022) != 0)
+        (info.uid != UID_ROOT && info.uid != SECURITY_SERVICE_UID) || (info.mode & 022) != 0)
         return false;
     char marker[FILE_PATH_MAX];
     if ((size_t)ksnprintf(marker, sizeof marker, "%s/%s", dir, SECURITY_STORE_MARKER) >=

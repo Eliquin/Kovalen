@@ -78,9 +78,31 @@ static uint64_t f_now_ms(void)
     return fake_now;
 }
 
+/* The kernel's KEEP/RECALL: whatever was kept last comes back. */
+static uint8_t f_kept[ACCOUNT_SVC_KEEP_MAX];
+static size_t  f_kept_len;
+
+static int f_keep(const void *data, size_t size)
+{
+    if (size > sizeof f_kept)
+        return -EFBIG;
+    memcpy(f_kept, data, size);
+    f_kept_len = size;
+    return 0;
+}
+
+static int64_t f_recall(void *out, size_t size)
+{
+    if (f_kept_len > size)
+        return -EFBIG;
+    memcpy(out, f_kept, f_kept_len);
+    return (int64_t)f_kept_len;
+}
+
 static const struct accountk_io fuzz_io = {
     .store_read = f_store_read, .store_replace = f_store_replace, .publish = f_publish,
     .event = f_event, .random = f_random, .now_ms = f_now_ms,
+    .keep = f_keep, .recall = f_recall,
 };
 const struct accountk_io *accountk_io = &fuzz_io;
 bool accountk_quiet = true;
@@ -151,6 +173,7 @@ static void fuzz_file(const uint8_t *data, size_t size)
     store_data = data;
     store_size = size;
     published_count = 0;
+    f_kept_len = 0;                     /* each input: a new boot */
     accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
     CHECK(published_count >= 1);
     if (err != 0 || size > ACCOUNT_SVC_FILE_MAX)
@@ -163,6 +186,7 @@ static void fuzz_file(const uint8_t *data, size_t size)
 static void fuzz_request(const uint8_t *data, size_t size)
 {
     store_data = NULL;
+    f_kept_len = 0;                     /* each input: a new boot */
     accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
     struct account_svc_request r;
     memset(&r, 0, sizeof r);

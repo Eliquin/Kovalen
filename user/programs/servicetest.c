@@ -195,6 +195,9 @@ static void test_spawn_rules(void)
           "ACCOUNT_SVC_STORE_READ");
     CHECK(syscall3(SYS_SECURITY, ACCOUNT_SVC_STORE_REPLACE, file, sizeof file) == -EPERM,
           "ACCOUNT_SVC_STORE_REPLACE");
+    CHECK(syscall3(SYS_SECURITY, ACCOUNT_SVC_KEEP, file, 16) == -EPERM, "ACCOUNT_SVC_KEEP");
+    CHECK(syscall3(SYS_SECURITY, ACCOUNT_SVC_RECALL, file, sizeof file) == -EPERM,
+          "ACCOUNT_SVC_RECALL");
     r = request_for(argv, 3, 0);
     r.uid = 0;
     CHECK(process_spawn(&r, &out) == -EINVAL, "a uid without a gid");

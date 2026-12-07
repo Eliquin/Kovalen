@@ -104,6 +104,29 @@ static uint64_t t_now_ms(void)
     return clock_ms;
 }
 
+/* What the kernel keeps for the next accountk (ACCOUNT_SVC_KEEP). */
+static uint8_t kept_buf[ACCOUNT_SVC_KEEP_MAX];
+static size_t  kept_len;
+static int     keeps;
+
+static int t_keep(const void *data, size_t size)
+{
+    if (size > sizeof kept_buf)
+        return -EFBIG;
+    memcpy(kept_buf, data, size);
+    kept_len = size;
+    keeps++;
+    return 0;
+}
+
+static int64_t t_recall(void *out, size_t size)
+{
+    if (kept_len > size)
+        return -EFBIG;
+    memcpy(out, kept_buf, kept_len);
+    return (int64_t)kept_len;
+}
+
 static const struct accountk_io test_io = {
     .store_read = t_store_read,
     .store_replace = t_store_replace,
@@ -111,6 +134,8 @@ static const struct accountk_io test_io = {
     .event = t_event,
     .random = t_random,
     .now_ms = t_now_ms,
+    .keep = t_keep,
+    .recall = t_recall,
 };
 
 /* ------------------------------------------------------- the requests -- */
@@ -164,6 +189,8 @@ static void start(uint32_t extra)
     store_size = -ENOENT;
     store_replace_answer = 0;
     store_writes = 0;
+    kept_len = 0;                       /* a new boot: nothing kept */
+    keeps = 0;
     throttle_reset();
     accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE | extra);
 }
@@ -188,6 +215,8 @@ static void test_names(void)
     CHECK(!accounts_name_valid("nobody"), "nobody");
     CHECK(!accounts_name_valid("login"), "login");
     CHECK(!accounts_name_valid("netk"), "a service account's name");
+    CHECK(!accounts_name_valid("accountk") && !accounts_name_valid("securityk"),
+          "the services' own accounts' names");
 
     CHECK(accounts_password_valid("x"), "one character");
     CHECK(!accounts_password_valid(""), "no password");
@@ -219,6 +248,11 @@ static void test_root_and_the_directory(void)
     const struct account_svc_entry *netk = listed("netk");
     CHECK(netk != NULL && netk->uid == 100 && netk->gid == 100 &&
           netk->flags == ACCOUNT_ENTRY_SERVICE, "netk is service account 100");
+    const struct account_svc_entry *ak = listed("accountk"), *sk = listed("securityk");
+    CHECK(ak != NULL && ak->uid == 101 && ak->flags == ACCOUNT_ENTRY_SERVICE &&
+          sk != NULL && sk->uid == 102 && sk->flags == ACCOUNT_ENTRY_SERVICE,
+          "accountk is 101, securityk 102");
+    CHECK_EQ(check("securityk", ""), -EACCES);
     CHECK_EQ(check("netk", ""), -EACCES);
     CHECK_EQ(check("netk", "netk"), -EACCES);
     CHECK_EQ(check("nobody", ""), -EACCES);
@@ -497,6 +531,44 @@ static void test_the_check_keeps_the_wait(void)
     CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktwait", "right", "newone"), -EAGAIN);
 }
 
+/* K142: crashing or restarting accountk must not clear a wait. */
+static void test_a_restart_keeps_the_waits(void)
+{
+    throttle_on(40000000);
+    ask(ACCOUNT_REQ_CREATE, "ktkeep", "right", NULL);
+    keeps = 0;
+    CHECK_EQ(check("root", "guess1"), -EACCES);
+    CHECK(keeps == 1 && kept_len > 0, "a wrong password is handed to the kernel at once");
+    clock_ms += 1000;
+    CHECK_EQ(check("root", "guess2"), -EACCES);
+    clock_ms += 2000;
+    CHECK_EQ(check("root", "guess3"), -EACCES);
+    CHECK_EQ(throttle_wait_ms("root"), 4000);
+    int before = keeps;
+    CHECK_EQ(check("root", "guess4"), -EAGAIN);     /* in the wait: nothing changed */
+    CHECK(keeps == before, "a refused try changes nothing to keep");
+
+    /* A new accountk: no key, no records - until it takes them back. */
+    throttle_reset();
+    accounts_start(0);
+    CHECK_EQ(throttle_wait_ms("root"), 4000);
+    CHECK_EQ(check("root", "guess4"), -EAGAIN);
+    clock_ms += 4000;
+    CHECK_EQ(check("root", "guess4"), -EACCES);
+    CHECK_EQ(answer.wait_ms, 0);
+    CHECK_EQ(throttle_wait_ms("root"), 8000);       /* the count went on: 4 in a row */
+
+    /* What the kernel hands back is checked: a copy that isn't ours is
+     * not taken, and the new accountk starts without waits. */
+    memset(kept_buf, 0x5a, sizeof kept_buf);
+    kept_len = 1000;
+    throttle_reset();
+    accounts_start(0);
+    CHECK_EQ(throttle_wait_ms("root"), 0);
+    CHECK(!throttle_restore(kept_buf, kept_len), "a foreign copy is refused");
+    throttle_enable(false);
+}
+
 static void test_names_in_one_bucket_keep_separate_waits(void)
 {
     throttle_on(30000000);
@@ -577,6 +649,7 @@ int accountk_selftest(void)
     test_waits_grow_up_to_30_s();
     test_the_check_keeps_the_wait();
     test_names_in_one_bucket_keep_separate_waits();
+    test_a_restart_keeps_the_waits();
     test_a_flood_of_names_does_not_reset_a_wait();
     accountk_quiet = false;
     printf("accountk self-test: %d checks, %d failed\n", checks, failures);

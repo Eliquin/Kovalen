@@ -142,6 +142,9 @@ void accounts_test_mode(bool on);
 
 /* ------------------------------------------------ the account service -- */
 
+/* Would PUBLISH take this directory? (Its checks, for the tests.) */
+bool accounts_directory_acceptable(const struct account_svc_entry *list, size_t count);
+
 /* SYS_SECURITY ACCOUNT_SVC_* (abi/accountservice.h). */
 int64_t accounts_service_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3);
 /* process.c: a process started with SPAWN_ACCOUNT_SERVICE ended. */

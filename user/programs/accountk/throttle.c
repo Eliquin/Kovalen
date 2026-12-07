@@ -38,9 +38,15 @@
  * worst someone else's wrong guesses can do to the owner is make them
  * wait 30 seconds before typing their (right) password.
  *
- * A RESTARTED accountk starts with no waits: it chose a new key and has
- * no records. initk restarts it at most 3 times a minute, so crashing it
- * to clear a wait costs more than waiting.
+ * A RESTART KEEPS THE WAITS (K142)
+ * After every change the whole state - the key, the entries and the
+ * buckets - is handed to the kernel (ACCOUNT_SVC_KEEP), which holds it
+ * unread for the next accountk of this boot; that one takes it back
+ * (ACCOUNT_SVC_RECALL) before its first request. So crashing accountk,
+ * or stopping it, does not clear anyone's wait. The times are the
+ * kernel's uptime, which a restart doesn't change. A new boot starts
+ * with no waits: a restart of the machine takes longer than the longest
+ * wait (30 s), so it buys a guesser nothing.
  */
 #include "accountk.h"
 #include "lib/sha256.h"
@@ -68,6 +74,18 @@ static struct record buckets[THROTTLE_BUCKETS];
 static uint8_t       key[32];
 static bool          have_key;
 static bool          enabled = true;
+static bool          changed;           /* since throttle_save            */
+
+/* What KEEP holds: the whole state, recognised by its first bytes. */
+#define SAVED_MAGIC     0x6b74687230315443ull       /* "CT10rhtk" */
+struct saved {
+    uint64_t      magic;
+    uint32_t      entries_count, buckets_count;
+    uint8_t       key[32];
+    struct entry  entries[THROTTLE_ENTRIES];
+    struct record buckets[THROTTLE_BUCKETS];
+};
+_Static_assert(sizeof(struct saved) <= ACCOUNT_SVC_KEEP_MAX, "fits KEEP");
 
 static void identify(const char *name, struct who *w)
 {
@@ -190,6 +208,7 @@ uint64_t throttle_failed(const char *name)
     uint64_t wait = wait_after(r->failures);
     r->last_failure = now;
     r->not_before = now + wait;
+    changed = true;
     return wait;
 }
 
@@ -205,6 +224,7 @@ void throttle_succeeded(const char *name)
         e->r.failures = 0;
         e->r.not_before = 0;
         e->r.last_failure = now;
+        changed = true;
     }
     /* Checked on its bucket (the table was full): the count may be other
      * names' too, so it stays. */
@@ -219,6 +239,52 @@ void throttle_reset(void)
 {
     memset(entries, 0, sizeof entries);
     memset(buckets, 0, sizeof buckets);
+    secure_zero(key, sizeof key);
+    have_key = false;
+    changed = false;
+}
+
+bool throttle_changed(void)
+{
+    return changed;
+}
+
+size_t throttle_save(void *out, size_t size)
+{
+    if (size < sizeof(struct saved))
+        return 0;
+    if (!have_key) {
+        accountk_io->random(key, sizeof key);
+        have_key = true;
+    }
+    struct saved *s = out;
+    memset(s, 0, sizeof *s);
+    s->magic = SAVED_MAGIC;
+    s->entries_count = THROTTLE_ENTRIES;
+    s->buckets_count = THROTTLE_BUCKETS;
+    memcpy(s->key, key, sizeof key);
+    memcpy(s->entries, entries, sizeof entries);
+    memcpy(s->buckets, buckets, sizeof buckets);
+    changed = false;
+    return sizeof *s;
+}
+
+bool throttle_restore(const void *data, size_t size)
+{
+    const struct saved *s = data;
+    if (size != sizeof *s || s->magic != SAVED_MAGIC ||
+        s->entries_count != THROTTLE_ENTRIES || s->buckets_count != THROTTLE_BUCKETS)
+        return false;
+    memcpy(key, s->key, sizeof key);
+    have_key = true;
+    memcpy(entries, s->entries, sizeof entries);
+    memcpy(buckets, s->buckets, sizeof buckets);
+    /* Only bucket numbers inside the table: a broken copy must not make
+     * an eviction write outside it. */
+    for (size_t i = 0; i < THROTTLE_ENTRIES; i++)
+        entries[i].bucket %= THROTTLE_BUCKETS;
+    changed = false;
+    return true;
 }
 
 uint32_t throttle_bucket(const char *name)

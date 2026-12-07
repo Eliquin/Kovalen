@@ -909,7 +909,14 @@ securityk=off         don't start the security service; the kernel
 ```
 
 They are never in the menu by default, and a program can't set them: only
-the bootloader at the keyboard can.
+the bootloader at the keyboard can. A **release** build ignores
+`reset-root-password` and `execpolicy=off` altogether (it says so in the
+log): on a release stick, whoever holds the laptop must not get root or
+switch the execution control off by typing a word. There, a forgotten root
+password can only be undone from another computer: deleting
+`Kovalen/System/accounts` on the system disk brings back root with `toor`
+(and no other accounts; the homes stay). That anyone with the disk in
+hand can do the same is why the encryption work (S8) matters.
 
 **Known problem (PLAN.md K132):** today `e` stops with *"Entry is too big
 to be edited"* and the machine must be restarted. Limine edits at most
@@ -924,7 +931,10 @@ a device with the normal entry.
 
 **The rescue console from the menu.** The entry *Kovalen (rescue console)*
 starts no services: only root's login on the screen (and the serial line).
-It weakens nothing - root's password is still asked. From there:
+It weakens nothing - root's password is still asked, by the account
+service (accountk) as always. If accountk can't run there (a broken
+stick), the console stays locked and says so: it never opens without a
+password; write the stick again. From there:
 
 ```
 log problems      only the warnings and errors since boot

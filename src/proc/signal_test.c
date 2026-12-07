@@ -346,11 +346,11 @@ KTEST(only_the_same_user_or_root_may_signal_a_program)
 
 KTEST(nobody_may_signal_the_protected_security_service)
 {
-    struct cred root = CRED_ROOT;
+    struct cred own = SECURITY_SERVICE_CRED;     /* as initk starts it (K142) */
     struct process *service;
     const char *argv[] = { SECURITY_SERVICE_PROGRAM };
     int err = process_spawn_as(SECURITY_SERVICE_PROGRAM, argv, 1, NULL, "/", SPAWN_PROTECTED,
-                               &root, &service);
+                               &own, &service);
     KCHECK_EQ(err, 0);                  /* (-EBUSY: one runs already) */
     if (err < 0)
         return;
@@ -358,6 +358,8 @@ KTEST(nobody_may_signal_the_protected_security_service)
     /* Not root, not from the foreground, not even asking. */
     KCHECK_EQ(signal_from(CRED_ROOT, pid, SIGTERM, true), EPERM);
     KCHECK_EQ(signal_from(CRED_ROOT, pid, SIGKILL, true), EPERM);
+    /* Nor its own account: protection is not ownership. */
+    KCHECK_EQ(signal_from(SECURITY_SERVICE_CRED, pid, SIGKILL, true), EPERM);
     KCHECK_EQ(signal_from(CRED_ROOT, pid, 0, true), EPERM);
     int code = 0;
     KCHECK_EQ(process_wait(service, &code, false, timer_ticks()), -ETIMEDOUT);  /* untouched */

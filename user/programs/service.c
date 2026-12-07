@@ -152,11 +152,18 @@ static int control(uint32_t op, const char *verb, const char *name)
     switch (err) {
     case -EPERM:
         if (op != INIT_MSG_START && init_client_status(name, &st) == 0 &&
-            (st.flags & INIT_SERVICE_PROTECTED))
+            (st.flags & INIT_SERVICE_PROTECTED)) {
             printf("service: %s is protected: nobody may %s it, root included; only a "
-                   "shutdown stops it (or boot with %s=off)\n", name, verb, name);
-        else
+                   "shutdown stops it", name, verb);
+            /* securityk can be left off at boot (the kernel then writes the
+             * store itself); the account service can't: without it no
+             * password is checked. */
+            if (!(st.flags & INIT_SERVICE_ACCOUNTS))
+                printf(" (or boot with %s=off)", name);
+            printf("\n");
+        } else {
             printf("service: only root may %s a service\n", verb);
+        }
         return EXIT_FAILED;
     case -ENOENT:
         if (!init_client_up())

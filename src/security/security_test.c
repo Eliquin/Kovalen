@@ -490,6 +490,12 @@ KTEST(security_store_guard_keeps_roots_programs_out)
     security_store_attach(fs, "/tmp/ktstore", "Kovalen/System");
     KCHECK_EQ(guard(fs, "Kovalen/System/accounts"), 0);
     security_store_detach();
+    /* The security service's own account counts as root does (K142). */
+    KCHECK_EQ(vfs_chown("/tmp/ktstore/Kovalen/System", SECURITY_SERVICE_UID,
+                        SECURITY_SERVICE_UID), 0);
+    security_store_attach(fs, "/tmp/ktstore", "Kovalen/System");
+    KCHECK_EQ(guard(fs, "Kovalen/System/accounts"), -EPERM);
+    security_store_detach();
     KCHECK_EQ(vfs_chown("/tmp/ktstore/Kovalen/System", UID_ROOT, GID_ROOT), 0);
     security_store_attach(fs, "/tmp/ktstore", "Kovalen/System");
     KCHECK_EQ(guard(fs, "Kovalen/System/accounts"), -EPERM);
@@ -546,6 +552,17 @@ KTEST(security_store_guard_sees_every_spelling_on_fat)
         KCHECK_EQ(guard(fs, "Kovalen/Other/x"), 0);
         restore_store(&saved);
     }
+    /* With a Home it is a system disk: the store folder and all in it are
+     * the security service's account's, 0700 (K142), whatever the case. */
+    KCHECK_EQ(vfs_mkdir("/tmp/ktsecfat/Kovalen/Home"), 0);
+    struct file_info info;
+    KCHECK_EQ(vfs_stat("/tmp/ktsecfat/kovalen/SYSTEM", &info), 0);
+    KCHECK(info.uid == SECURITY_SERVICE_UID && (info.mode & 0777) == 0700);
+    KCHECK_EQ(vfs_stat("/tmp/ktsecfat/Kovalen/System/" SECURITY_STORE_MARKER, &info), 0);
+    KCHECK(info.uid == SECURITY_SERVICE_UID && (info.mode & 0077) == 0);
+    KCHECK_EQ(vfs_stat("/tmp/ktsecfat/Kovalen", &info), 0);
+    KCHECK_EQ(info.uid, UID_ROOT);
+    vfs_rmdir("/tmp/ktsecfat/Kovalen/Home");
     vfs_unlink("/tmp/ktsecfat/Kovalen/System/" SECURITY_STORE_MARKER);
     vfs_rmdir("/tmp/ktsecfat/Kovalen/System");
     vfs_rmdir("/tmp/ktsecfat/Kovalen");
@@ -566,15 +583,16 @@ KTEST(security_service_is_protected_and_writes_the_store)
     KCHECK_EQ(process_spawn_as("spin", spin_argv, 2, NULL, "/", SPAWN_PROTECTED, &root, &p),
               -EPERM);
     const char *argv[] = { SECURITY_SERVICE_PROGRAM };
+    struct cred own = SECURITY_SERVICE_CRED;     /* as initk starts it (K142) */
     int err = process_spawn_as(SECURITY_SERVICE_PROGRAM, argv, 1, NULL, "/", SPAWN_PROTECTED,
-                               &root, &p);
+                               &own, &p);
     KCHECK_EQ(err, 0);
     if (err < 0)
         return;
     KCHECK(security_process_protected(p));
     struct process *second;
     KCHECK_EQ(process_spawn_as(SECURITY_SERVICE_PROGRAM, argv, 1, NULL, "/", SPAWN_PROTECTED,
-                               &root, &second), -EBUSY);           /* only one */
+                               &own, &second), -EBUSY);           /* only one */
 
     /* No program can end it - not root's, not from the foreground.
      * (The control: the same program ends an unprotected one.) */
@@ -606,6 +624,7 @@ KTEST(security_service_is_protected_and_writes_the_store)
         vfs_mkdir("/tmp/ktsvc/Kovalen");
         vfs_mkdir("/tmp/ktsvc/Kovalen/System");
         vfs_chmod("/tmp/ktsvc/Kovalen/System", 0700);
+        vfs_chown("/tmp/ktsvc/Kovalen/System", SECURITY_SERVICE_UID, SECURITY_SERVICE_UID);
         security_store_attach(fs, "/tmp/ktsvc", "Kovalen/System");
         /* Started protected: the kernel knows it is up (no keeper: process.c
          * tells service.c, whoever started it - normally initk). */
@@ -647,10 +666,10 @@ KTEST(security_service_is_protected_and_writes_the_store)
 static struct process *start_service(const char *mode)
 {
     const char *argv[] = { SECURITY_SERVICE_PROGRAM, mode };
-    struct cred root = CRED_ROOT;
+    struct cred own = SECURITY_SERVICE_CRED;
     struct process *p;
     if (process_spawn_as(SECURITY_SERVICE_PROGRAM, argv, mode != NULL ? 2 : 1, NULL, "/",
-                         SPAWN_PROTECTED, &root, &p) < 0)
+                         SPAWN_PROTECTED, &own, &p) < 0)
         return NULL;
     return p;
 }
@@ -702,6 +721,7 @@ KTEST(security_service_that_hangs_or_crashes_is_stopped_and_replaced)
     vfs_mkdir("/tmp/ktkeep/Kovalen");
     vfs_mkdir("/tmp/ktkeep/Kovalen/System");
     vfs_chmod("/tmp/ktkeep/Kovalen/System", 0700);
+    vfs_chown("/tmp/ktkeep/Kovalen/System", SECURITY_SERVICE_UID, SECURITY_SERVICE_UID);
     security_store_attach(fs, "/tmp/ktkeep", "Kovalen/System");
     uint64_t after = security_events_last();
 

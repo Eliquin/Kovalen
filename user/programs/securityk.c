@@ -1,8 +1,10 @@
 /*
  * securityk - the protected security service (S4; src/security/).
  *
- * The session starts it from the boot image at boot, as root, and the
- * kernel marks it PROTECTED: no program - root's included - can end it,
+ * initk starts it from the boot image at boot (res/services/securityk.conf),
+ * as its own service account `securityk` (uid 102, K142) - the store
+ * folder Kovalen/System is that account's, so it needs nothing of root's -
+ * and the kernel marks it PROTECTED: no program - root's included - can end it,
  * and it is the only program the kernel lets change the security store
  * (Kovalen/System on the system disk: the accounts, the execution policy,
  * the security log). If it crashes, the session's keeper starts it again;

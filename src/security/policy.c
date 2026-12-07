@@ -40,6 +40,7 @@
 #include "proc/process.h"
 #include "sched/thread.h"
 #include "boot/boot_info.h"
+#include "boot/verified_boot.h"    /* boot_weakening_option */
 #include "sync/spinlock.h"
 #include "sync/mutex.h"
 #include "drivers/timer.h"
@@ -67,7 +68,7 @@ bool exec_policy_open(void)
 {
     int open = __atomic_load_n(&open_override, __ATOMIC_ACQUIRE);
     if (open < 0) {
-        open = boot_cmdline_has("execpolicy=off") ? 1 : 0;
+        open = boot_weakening_option("execpolicy=off") ? 1 : 0;
         __atomic_store_n(&open_override, open, __ATOMIC_RELEASE);
         if (open) {
             klog_warn("Security: execution control is OFF for this boot (execpolicy=off)");

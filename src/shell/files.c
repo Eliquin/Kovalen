@@ -141,7 +141,7 @@ static void print_entry(const struct file_entry *e, bool long_format)
     if (long_format) {
         char mode[11], user[16], group[16];
         mode_string(e->type, e->mode, mode);
-        kprintf("  %s  %-6s %-6s ", mode, account_user_name(e->uid, user, sizeof user),
+        kprintf("  %s  %-9s %-9s ", mode, account_user_name(e->uid, user, sizeof user),
                 account_group_name(e->gid, group, sizeof group));
     }
     kprintf("  %12s  %s  %s%s\n", size, date, e->name, e->type == FILE_TYPE_DIR ? "/" : "");

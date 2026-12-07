@@ -16,6 +16,7 @@
 #include "abi/session.h"
 #include "abi/exceptions.h"
 #include "boot/boot_info.h"
+#include "boot/verified_boot.h"    /* boot_weakening_option */
 #include "boot/boot_timing.h"
 #include "drivers/screen.h"
 #include "drivers/timer.h"
@@ -38,7 +39,6 @@
 #include "sync/mutex.h"
 #include "fs/vfs.h"
 #include "security/security.h"
-#include "boot/boot_policy.h"
 
 #define DESKTOP_PROGRAM "desktop"
 #define LOGIN_PROGRAM   "login"
@@ -668,13 +668,13 @@ static bool rescue_accounts_ready(void)
 }
 
 /*
- * accountk is missing, broken, or did not attach in 5 s. On a development
- * build the console opens as root without a password, saying so on the
- * screen, in the log and in the security log: the owner must never be
- * locked out of their computer by a broken service. On a release build
- * it does not: there a missing accountk is what someone who took the
- * stick would arrange, and the boot policy's promise is that a changed
- * stick gives nobody root - the console waits and tries again.
+ * accountk is missing, broken, or did not attach in 5 s. The console
+ * stays locked - in every build (the owner's decision, December 2026,
+ * replacing "a development build opens without a password"): a missing
+ * accountk is exactly what someone who changed the stick would arrange,
+ * and no broken or missing file may ever give anyone root. It says why
+ * on the screen, in the log and in the security log, and tries again
+ * every 30 s; the repair is writing the stick again.
  */
 static void rescue_without_accounts(void)
 {
@@ -687,26 +687,17 @@ static void rescue_without_accounts(void)
     shell_color(SHELL_RED);
     kprintf("\nTHE ACCOUNT SERVICE CAN'T RUN (%s): no password can be checked.\n", why);
     shell_color(SHELL_GRAY);
-    if (boot_policy_built() == BOOT_POLICY_RELEASE) {
-        klog_fail("Rescue: the account service can't run (%s); a release build does not open "
-                  "the console without a password", why);
-        security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "root",
-                       "rescue: no account service (%s): console stays locked", why);
-        kprintf("A release build does not open the console without a password. Repair the\n"
-                "stick (its boot files) and restart; trying again in 30 s.\n");
-        for (;;) {
-            thread_sleep_ms(30000);
-            if (rescue_accounts_ready() && login_console())
-                return;
-        }
-    }
-    klog_fail("Rescue: the account service can't run (%s): the console opens as root "
-              "WITHOUT a password", why);
+    klog_fail("Rescue: the account service can't run (%s); the console does not open "
+              "without a password", why);
     security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "root",
-                   "rescue: no account service (%s): root without a password", why);
-    kprintf("The rescue console opens as root WITHOUT a password (a development build).\n"
-            "Repair what is wrong ('log problems'), then reboot.\n\n");
-    console_logged_in("root", CRED_ROOT);
+                   "rescue: no account service (%s): console stays locked", why);
+    kprintf("The console never opens without a password. Write the stick again (its\n"
+            "boot files, /bin/accountk among them) and restart; trying again in 30 s.\n");
+    for (;;) {
+        thread_sleep_ms(30000);
+        if (rescue_accounts_ready() && login_console())
+            return;
+    }
 }
 
 /* The rescue console: from now on the console is the person's, as long
@@ -729,7 +720,7 @@ __attribute__((noreturn)) static void rescue_forever(void)
 void session_console_thread(void)
 {
     cred_set_current(CRED_ROOT);
-    if (boot_cmdline_has("test-keep-default-password"))
+    if (boot_weakening_option("test-keep-default-password"))
         klog_warn("Session: TEST BOOT (test-keep-default-password): root may log in with the "
                   "built-in password without changing it");
     for (;;) {

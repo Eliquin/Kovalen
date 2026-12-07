@@ -36,6 +36,9 @@ struct accountk_io {
     void     (*event)(uint64_t request, uint32_t type, const char *who, const char *text);
     void     (*random)(void *out, size_t size);
     uint64_t (*now_ms)(void);
+    /* Bytes held by the kernel for the next accountk of this boot. */
+    int      (*keep)(const void *data, size_t size);
+    int64_t  (*recall)(void *out, size_t size);  /* its size, 0: none   */
 };
 extern const struct accountk_io *accountk_io;
 
@@ -91,6 +94,12 @@ void     throttle_enable(bool on);              /* off in the kernel's tests */
 void     throttle_reset(void);
 uint32_t throttle_bucket(const char *name);     /* the self-test */
 bool     throttle_has_entry(const char *name);
+/* A restart keeps the waits: the state for ACCOUNT_SVC_KEEP (its size, 0
+ * if `size` is too small) and back from ACCOUNT_SVC_RECALL (false: not
+ * one of ours, nothing taken). */
+bool     throttle_changed(void);                /* since the last save   */
+size_t   throttle_save(void *out, size_t size);
+bool     throttle_restore(const void *data, size_t size);
 
 int accountk_selftest(void);
 

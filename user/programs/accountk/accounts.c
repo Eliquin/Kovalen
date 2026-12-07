@@ -18,7 +18,7 @@
  * numbers (no hashes): the people from the file and the service accounts
  * below. It is what `ls`, `id`, private homes and the login screen see.
  *
- * SERVICE ACCOUNTS (debt K141)
+ * SERVICE ACCOUNTS (debts K141, K142; abi/accountservice.h)
  * Built in, not in the file, never able to log in (no password, no home):
  * services that need nothing of root's run as one. Their names are
  * reserved for people.
@@ -32,9 +32,7 @@
 static const struct {
     const char *name;
     uint32_t    uid;
-} service_accounts[] = {
-    { "netk", 100 },                    /* the network service (section 12) */
-};
+} service_accounts[] = ACCOUNT_SVC_SERVICE_ACCOUNTS;   /* netk, accountk, securityk */
 #define SERVICE_ACCOUNTS (sizeof service_accounts / sizeof service_accounts[0])
 
 static const char *const reserved_names[] = {
@@ -372,12 +370,39 @@ void accounts_reload(bool keep)
     publish();
 }
 
+/* A restart keeps the waits (throttle.c): handed to the kernel after
+ * every change - before the answer goes out, so a crash right after a
+ * wrong password still leaves its wait - and taken back at the start. */
+static uint8_t waits[ACCOUNT_SVC_KEEP_MAX];
+
+static void keep_waits(void)
+{
+    if (!throttle_changed())
+        return;
+    size_t size = throttle_save(waits, sizeof waits);
+    int err = size > 0 ? accountk_io->keep(waits, size) : -EINVAL;
+    if (err < 0)
+        accountk_log("can't hand the waits to the kernel (%s): a restart would forget "
+                     "them", error_name(-err));
+}
+
+static void recall_waits(void)
+{
+    int64_t size = accountk_io->recall(waits, sizeof waits);
+    if (size > 0 && throttle_restore(waits, (size_t)size))
+        accountk_log("the waits after wrong passwords are kept from the last accountk");
+    else if (size != 0)
+        accountk_log("the waits the kernel kept are not usable (%s): starting without",
+                     size < 0 ? error_name((int)-size) : "not ours");
+}
+
 void accounts_start(uint32_t boot)
 {
     test_mode = (boot & ACCOUNT_SVC_BOOT_TEST) != 0;
     keep_default = (boot & ACCOUNT_SVC_BOOT_KEEP_DEFAULT) != 0;
     iterations_for_new = test_mode ? ACCOUNTK_TEST_ITERATIONS : ACCOUNTK_ITERATIONS;
     throttle_enable(!test_mode);
+    recall_waits();
     memset(table, 0, sizeof table);
     make_root(&table[0]);
     accounts_reload((boot & ACCOUNT_SVC_BOOT_STORE) != 0);
@@ -577,4 +602,5 @@ void accounts_handle(const struct account_svc_request *r, struct account_svc_ans
         out->result = -EINVAL;
         break;
     }
+    keep_waits();
 }

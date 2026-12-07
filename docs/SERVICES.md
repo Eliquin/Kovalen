@@ -478,26 +478,64 @@ a bug in its DHCP or EAPOL parsing no longer hands out root. Their
 numbers are 100-999; the names are reserved for people.
 
 **When `accountk` isn't running.** The directory stays as it was last
-published (at boot, before the first: `root` alone); every check fails
+published (at boot, before the first: `root` and the service accounts); every check fails
 with "the account service is not running" (`-EHOSTDOWN`). The login
 screen says so. `initk` restarts it (3 times a minute); since it is
 critical, if it keeps failing the rescue console opens.
 
-**The rescue console** (owner's decision, December 2026). If no
-account service is attached, the kernel starts `/bin/accountk` itself
-for the console and checks root's password through it. Only if that
-fails - `accountk` missing, broken, or not attached within 5 s - does
-the console open as root without a password, saying why on the screen,
-in the log and in the security log. That is a development build's
-behaviour. A release build does not open without a password: there
-the boot policy leaves a changed `accountk` out (it is a critical boot
-file), so "accountk missing" is exactly what someone who took the
-stick would arrange - the console says why, stays locked and tries
-again every 30 s. The same holds when the release stick's list of
-hashes is missing, damaged or not the kernel's own: then no boot file
-can be trusted, `accountk` with them, and the only repair is writing
-the stick again (`tests/boot-policy-test.sh` checks those three sticks
-stay locked).
+**The rescue console** (owner's decision, December 2026, made stricter
+with K142). If no account service is attached, the kernel starts
+`/bin/accountk` itself for the console and checks root's password
+through it. If that fails - `accountk` missing, broken, or not attached
+within 5 s - the console stays locked, in every build: it says why on
+the screen, in the log and in the security log, and tries again every
+30 s. It never opens without a password: a missing or changed
+`accountk` is exactly what someone who changed the stick would arrange.
+The repair is writing the stick again. The same holds when a release
+stick's list of hashes is missing, damaged or not the kernel's own: no
+boot file can be trusted then, `accountk` with them
+(`tests/boot-policy-test.sh` checks those three sticks stay locked;
+`tests/recovery-test.sh`'s `dev-no-accountk` that a development stick
+without `accountk` does too). Until December 2026 a development build
+opened as root without a password here.
+
+**As whom (K142).** `accountk` runs as the service account `accountk`
+(uid 101), `securityk` as `securityk` (uid 102); neither needs anything
+of root's. accountk reaches the store only through the kernel
+(`ACCOUNT_SVC_STORE_*`). securityk writes the files of `Kovalen/System`,
+which on the system disk belongs to `securityk`, mode 0700 (fat.c's
+owners follow the place; the store guard takes a marked folder owned
+by root or by `securityk`). Both are protected, so neither root nor
+their own account can stop or signal them. The service accounts -
+`netk` 100, `accountk` 101, `securityk` 102 - are fixed in
+`abi/accountservice.h`: the kernel's directory has them from the first
+moment of the boot (initk must find `securityk` before accountk has
+published anything), and `PUBLISH` must carry exactly them, so accountk
+can't add one, drop one or move one to another number.
+
+What it does not change: accountk still decides whose password is
+right, and securityk still writes the accounts file. A takeover of
+either is still a way to root - through the channel the kernel checks
+and logs, not through root's files and processes. What the move buys is
+everything else: a bug in either can't read a private home, start a
+program as root, or change a file outside the store.
+
+**The waits survive a restart.** accountk hands its waits after wrong
+passwords (the key, the entries, the buckets: about 10 KB) to the
+kernel after every change, before it answers (`ACCOUNT_SVC_KEEP`), and
+the next accountk of the same boot takes them back
+(`ACCOUNT_SVC_RECALL`). The kernel holds the bytes unread. Crashing
+accountk to clear a wait gains nothing; and no one, root included, can
+stop or restart it (`service restart accountk` is refused). A new boot
+starts without waits: restarting the machine takes longer than the
+longest wait (30 s).
+
+**Boot options that weaken security.** A release kernel ignores
+`reset-root-password`, `test-keep-default-password` and
+`execpolicy=off` (`boot_weakening_option`, said in the log): typed at
+the boot menu by whoever holds the laptop, each would be root, or a way
+around the execution control, without any password. A development
+kernel takes them as before.
 
 **Starting order.** `accountk.conf` says `ready = "notify"`: accountk
 tells `initk` once the directory is published. `netk.conf` has
@@ -505,8 +543,8 @@ tells `initk` once the directory is published. `netk.conf` has
 account exists; `sessionk` starts after it (not `needs`: without
 accountk the login screen still comes up and says the service is not
 running). `initk` takes a `user` it doesn't find when it reads the
-files as a warning, not a refusal, and checks again at the start - a
-service account appears only once accountk runs.
+files as a warning when no account service is configured to publish
+it, and checks again at the start.
 
 **Tests.** `accountk --selftest`: the file parser against damaged files,
 PBKDF2 test vectors, the wait rules (S10, from `security_test.c`), the

@@ -365,7 +365,9 @@ static void test_task_manager(void)
     for (long i = 0; i < count; i++) {
         if (i > 0)
             EXPECT(list[i].pid > list[i - 1].pid, 1);     /* pid order, no repeats */
-        EXPECT(list[i].uid == 0 || list[i].uid == 1000, 1);    /* root or user */
+        /* root, user, or a service account (accountk runs as 101) */
+        EXPECT(list[i].uid == 0 || list[i].uid == 1000 ||
+               (list[i].uid >= 100 && list[i].uid <= 999), 1);
         EXPECT(strnlen(list[i].name, sizeof list[i].name) < sizeof list[i].name, 1);
         if (list[i].pid != getpid())
             continue;

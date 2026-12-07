@@ -27,7 +27,8 @@
  *   ACCOUNT_SVC_PUBLISH (const struct account_svc_entry *list, count)
  *       The directory, replaced whole. Checked first (-EINVAL): valid
  *       names, no name or number twice, "root" with uid 0 and gid 0,
- *       service accounts 100..999, people 1000..65533, gid = uid.
+ *       service accounts exactly the built-in ones below (with the SERVICE
+ *       flag), people 1000..65533, gid = uid.
  *   ACCOUNT_SVC_STORE_READ (void *out, size)
  *       The accounts file's bytes (or, after a crash between the two
  *       steps of a save, accounts.new's): the size, -ENOENT without a
@@ -39,6 +40,14 @@
  *   ACCOUNT_SVC_EVENT (const struct account_svc_event *event)
  *       A line for the security log, about request `request_id` (who
  *       asked is taken from it; 0: accountk itself).
+ *   ACCOUNT_SVC_KEEP (const void *data, size)
+ *       Up to ACCOUNT_SVC_KEEP_MAX bytes the kernel holds, unread, for
+ *       the next account service of this boot (replacing what was kept):
+ *       the waits after wrong passwords, so a crash or a restart does not
+ *       wipe them. Gone at the next boot.
+ *   ACCOUNT_SVC_RECALL (void *out, size)
+ *       What was last kept: its size, 0 if nothing, -EFBIG if it doesn't
+ *       fit in `size`.
  */
 #ifndef ABI_ACCOUNTSERVICE_H
 #define ABI_ACCOUNTSERVICE_H
@@ -53,8 +62,13 @@
 #define ACCOUNT_SVC_STORE_READ      36u
 #define ACCOUNT_SVC_STORE_REPLACE   37u
 #define ACCOUNT_SVC_EVENT           38u
+#define ACCOUNT_SVC_KEEP            39u     /* (data, size): keep this for the
+                                             * next account service this boot */
+#define ACCOUNT_SVC_RECALL          40u     /* (buffer, size): what the last one
+                                             * kept; returns its size (0: none) */
 #define ACCOUNT_SVC_FIRST           ACCOUNT_SVC_ATTACH
-#define ACCOUNT_SVC_LAST            ACCOUNT_SVC_EVENT
+#define ACCOUNT_SVC_LAST            ACCOUNT_SVC_RECALL
+#define ACCOUNT_SVC_KEEP_MAX        16384   /* KEEP's most bytes                */
 
 #define ACCOUNT_SVC_SECRET_MAX      136     /* a password (128) and its '\0' */
 #define ACCOUNT_SVC_FILE_MAX        8192    /* the accounts file             */
@@ -129,6 +143,25 @@ struct account_svc_entry {
     uint32_t flags;
     uint32_t reserved;
 };
+
+/*
+ * The built-in service accounts (debts K141, K142): fixed, never in the
+ * accounts file, never able to log in (no password, no home). The kernel
+ * knows them from the first moment of the boot - initk must find
+ * `securityk` and `accountk` before the account service has published
+ * anything - and PUBLISH must carry exactly these, no more and no fewer.
+ * Their names are reserved for people.
+ */
+#define ACCOUNT_SVC_UID_NETK        100u    /* the network service (section 12) */
+#define ACCOUNT_SVC_UID_ACCOUNTK    101u    /* the account service (section 13) */
+#define ACCOUNT_SVC_UID_SECURITYK   102u    /* the security service: owns the
+                                             * store, Kovalen/System            */
+#define ACCOUNT_SVC_SERVICE_COUNT   3
+#define ACCOUNT_SVC_SERVICE_ACCOUNTS {          \
+    { "netk",      ACCOUNT_SVC_UID_NETK },      \
+    { "accountk",  ACCOUNT_SVC_UID_ACCOUNTK },  \
+    { "securityk", ACCOUNT_SVC_UID_SECURITYK }, \
+}
 
 /* account_svc_event.type: the security log's (abi/security.h,
  * SECURITY_EVENT_LOGIN_FAILED, _ACCOUNT, _PASSWORD_CHANGED, _RECOVERY). */

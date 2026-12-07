@@ -48,6 +48,7 @@
 #include "lib/klog.h"
 #include "security/security.h"
 #include "boot/boot_info.h"
+#include "boot/verified_boot.h"    /* boot_weakening_option */
 #include "fs/vfs.h"
 
 #define REQUEST_SLOTS   16
@@ -64,17 +65,39 @@ static bool     test_mode;
 static struct mutex store_lock = MUTEX_INIT(store_lock, "accounts store");
 static char         store_folder[FILE_PATH_MAX];    /* "": memory only */
 
-static void root_alone(void)
+static const struct {
+    const char *name;
+    uint32_t    uid;
+} builtin_services[ACCOUNT_SVC_SERVICE_COUNT] = ACCOUNT_SVC_SERVICE_ACCOUNTS;
+
+/* Before any account service: root and the built-in service accounts, so
+ * initk can start securityk and accountk as theirs. */
+static void root_and_services(void)
 {
     memset(directory, 0, sizeof directory);
     strlcpy(directory[0].name, "root", sizeof directory[0].name);
-    directory_count = 1;
+    for (size_t i = 0; i < ACCOUNT_SVC_SERVICE_COUNT; i++) {
+        struct account_svc_entry *e = &directory[1 + i];
+        strlcpy(e->name, builtin_services[i].name, sizeof e->name);
+        e->uid = e->gid = builtin_services[i].uid;
+        e->flags = ACCOUNT_ENTRY_SERVICE;
+    }
+    directory_count = 1 + ACCOUNT_SVC_SERVICE_COUNT;
+}
+
+/* Is it one of the built-in service accounts, with its own number? */
+static bool builtin_service(const char *name, uint32_t uid)
+{
+    for (size_t i = 0; i < ACCOUNT_SVC_SERVICE_COUNT; i++)
+        if (strcmp(name, builtin_services[i].name) == 0)
+            return uid == builtin_services[i].uid;
+    return false;
 }
 
 void accounts_init(void)
 {
     uint64_t flags = spin_lock_irqsave(&directory_lock);
-    root_alone();
+    root_and_services();
     session_uid = UID_ROOT;
     spin_unlock_irqrestore(&directory_lock, flags);
 }
@@ -631,9 +654,9 @@ static int64_t attach(struct process *me, uint64_t user_out)
         boot.flags |= ACCOUNT_SVC_BOOT_STORE;
     if (__atomic_load_n(&test_mode, __ATOMIC_ACQUIRE))
         boot.flags |= ACCOUNT_SVC_BOOT_TEST;
-    if (boot_cmdline_has("test-keep-default-password"))
+    if (boot_weakening_option("test-keep-default-password"))
         boot.flags |= ACCOUNT_SVC_BOOT_KEEP_DEFAULT;
-    bool reset_wanted = boot_cmdline_has("reset-root-password");
+    bool reset_wanted = !reset_handed_over && boot_weakening_option("reset-root-password");
 
     uint64_t flags = spin_lock_irqsave(&service_lock);
     int64_t result = 0;
@@ -769,6 +792,7 @@ static int64_t answer(struct process *me, uint64_t user_in)
 static bool publish_check(const struct account_svc_entry *list, size_t count)
 {
     bool have_root = false;
+    size_t services = 0;
     for (size_t i = 0; i < count; i++) {
         const struct account_svc_entry *e = &list[i];
         if (memchr(e->name, '\0', sizeof e->name) == NULL || e->reserved != 0 ||
@@ -785,16 +809,26 @@ static bool publish_check(const struct account_svc_entry *list, size_t count)
                 (e->flags & (ACCOUNT_ENTRY_DEFAULT_PASSWORD | ACCOUNT_ENTRY_MUST_CHANGE)))
                 return false;
             bool svc = (e->flags & ACCOUNT_ENTRY_SERVICE) != 0;
-            uint32_t first = svc ? ACCOUNT_SVC_SERVICE_FIRST : ACCOUNT_SVC_PEOPLE_FIRST;
-            uint32_t last = svc ? ACCOUNT_SVC_SERVICE_LAST : ACCOUNT_SVC_PEOPLE_LAST;
-            if (e->uid < first || e->uid > last)
+            if (svc) {
+                /* Exactly the built-in ones: accountk can't add a service
+                 * account, move one to another number or drop one. */
+                if (!builtin_service(e->name, e->uid))
+                    return false;
+                services++;
+            } else if (e->uid < ACCOUNT_SVC_PEOPLE_FIRST || e->uid > ACCOUNT_SVC_PEOPLE_LAST) {
                 return false;
+            }
         }
         for (size_t k = 0; k < i; k++)
             if (list[k].uid == e->uid || strcmp(list[k].name, e->name) == 0)
                 return false;
     }
-    return have_root;
+    return have_root && services == ACCOUNT_SVC_SERVICE_COUNT;
+}
+
+bool accounts_directory_acceptable(const struct account_svc_entry *list, size_t count)
+{
+    return count > 0 && count <= ACCOUNT_SVC_DIRECTORY_MAX && publish_check(list, count);
 }
 
 static int64_t publish(uint64_t user_list, uint64_t count)
@@ -898,6 +932,51 @@ static int64_t event(struct process *me, uint64_t user_in)
     return 0;
 }
 
+/* ACCOUNT_SVC_KEEP / RECALL: bytes held for the next account service of
+ * this boot (the waits after wrong passwords), never read by the kernel. */
+static struct mutex keep_lock = MUTEX_INIT(keep_lock, "accounts keep");
+static uint8_t     *kept;
+static size_t       kept_size;
+
+static int64_t keep(uint64_t user_data, uint64_t size)
+{
+    if (size > ACCOUNT_SVC_KEEP_MAX)
+        return -EFBIG;
+    uint8_t *copy = NULL;
+    if (size > 0) {
+        copy = kmalloc(size);
+        if (copy == NULL)
+            return -ENOMEM;
+        if (copy_from_user(copy, (const void *)user_data, size) < 0) {
+            kfree(copy);
+            return -EFAULT;
+        }
+    }
+    mutex_lock(&keep_lock);
+    uint8_t *old = kept;
+    size_t old_size = kept_size;
+    kept = copy;
+    kept_size = size;
+    mutex_unlock(&keep_lock);
+    if (old != NULL) {
+        secure_zero(old, old_size);
+        kfree(old);
+    }
+    return 0;
+}
+
+static int64_t recall(uint64_t user_out, uint64_t size)
+{
+    mutex_lock(&keep_lock);
+    int64_t result = (int64_t)kept_size;
+    if (kept_size > size)
+        result = -EFBIG;
+    else if (kept_size > 0 && copy_to_user((void *)user_out, kept, kept_size) < 0)
+        result = -EFAULT;
+    mutex_unlock(&keep_lock);
+    return result;
+}
+
 int64_t accounts_service_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
 {
     (void)a3;
@@ -915,6 +994,8 @@ int64_t accounts_service_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t
     case ACCOUNT_SVC_STORE_READ:    return store_read(a1, a2);
     case ACCOUNT_SVC_STORE_REPLACE: return store_replace(a1, a2);
     case ACCOUNT_SVC_EVENT:         return event(me, a1);
+    case ACCOUNT_SVC_KEEP:          return keep(a1, a2);
+    case ACCOUNT_SVC_RECALL:        return recall(a1, a2);
     default:                        return -EINVAL;
     }
 }
@@ -926,13 +1007,14 @@ int accounts_service_start(bool rescue, uint64_t wait_ms)
     if (accounts_service_attached())
         return 0;
     const char *argv[] = { ACCOUNTS_SERVICE_PROGRAM };
-    struct cred root = CRED_ROOT;
+    /* As its own service account, as initk starts it (K142). */
+    struct cred own = { ACCOUNT_SVC_UID_ACCOUNTK, ACCOUNT_SVC_UID_ACCOUNTK };
     struct process *p;
     uint64_t flags = spin_lock_irqsave(&service_lock);
     rescue_pending = rescue;
     spin_unlock_irqrestore(&service_lock, flags);
     int err = process_spawn_as(ACCOUNTS_SERVICE_PROGRAM, argv, 1, NULL, "/",
-                               SPAWN_ACCOUNT_SERVICE | SPAWN_NEW_GROUP | SPAWN_HOLD, &root, &p);
+                               SPAWN_ACCOUNT_SERVICE | SPAWN_NEW_GROUP | SPAWN_HOLD, &own, &p);
     if (err < 0)
         return err;
     uint64_t end = timer_uptime_ms() + wait_ms;

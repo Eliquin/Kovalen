@@ -200,7 +200,7 @@ struct fat_volume {
      * whoever is logged in. The two folders are known by their first
      * cluster, not their spelling (detect_layout): "KOVALEN/HOME" or an
      * 8.3 alias leads to the same place and the same rules. 0: none. */
-    uint32_t kovalen_cluster, home_cluster;
+    uint32_t kovalen_cluster, home_cluster, system_cluster;
 
     /* Where the last single-slot access (slot_read/slot_write) found its
      * directory's cluster: creating, renaming or deleting an entry touches
@@ -1008,6 +1008,9 @@ static int dir_lookup(struct fat_volume *v, uint32_t dir, const char *name, size
  *   Kovalen/Home                 root  rwxr-xr-x   (lists only your own)
  *   Kovalen/Home/NAME and all    NAME  rwx------   (root if no account
  *     that is inside it                             has that name)
+ *   Kovalen/System and all       securityk  rwx------  (the security
+ *     that is inside it                             store: its service's
+ *                                                   own account, K142)
  *   everything else              root  rwx------
  *
  * Nothing is stored: it follows from the place, so no file can be
@@ -1046,6 +1049,8 @@ static struct fat_owner owner_below(const struct fat_volume *v, const struct fat
         return (struct fat_owner){ UID_ROOT, 0711 };
     if (dir == v->kovalen_cluster && cluster != 0 && cluster == v->home_cluster)
         return (struct fat_owner){ UID_ROOT, 0755 };
+    if (dir == v->kovalen_cluster && cluster != 0 && cluster == v->system_cluster)
+        return (struct fat_owner){ ACCOUNT_SVC_UID_SECURITYK, 0700 };
     if (dir == v->home_cluster)
         return (struct fat_owner){ account_home_owner(name, strlen(name)), 0700 };
     return (struct fat_owner){ parent->uid, 0700 };
@@ -1068,6 +1073,7 @@ static void detect_layout(struct fat_volume *v)
 {
     v->kovalen_cluster = 0;
     v->home_cluster = 0;
+    v->system_cluster = 0;
     struct fat_entry e;
     if (dir_lookup(v, v->root_cluster, "Kovalen", 7, &e) < 0 ||
         !(e.de.attr & ATTR_DIRECTORY) || !valid_cluster(v, entry_cluster(&e.de)))
@@ -1076,6 +1082,9 @@ static void detect_layout(struct fat_volume *v)
     /* Kept even without a Home in it yet: making Home there (a change in
      * this folder) must find it at once, not at the next mount. */
     v->kovalen_cluster = kovalen;
+    if (dir_lookup(v, kovalen, "System", 6, &e) == 0 && (e.de.attr & ATTR_DIRECTORY) &&
+        valid_cluster(v, entry_cluster(&e.de)) && entry_cluster(&e.de) != kovalen)
+        v->system_cluster = entry_cluster(&e.de);
     if (dir_lookup(v, kovalen, "Home", 4, &e) < 0 || !(e.de.attr & ATTR_DIRECTORY) ||
         !valid_cluster(v, entry_cluster(&e.de)) || entry_cluster(&e.de) == kovalen)
         return;

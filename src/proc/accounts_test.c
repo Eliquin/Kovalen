@@ -155,6 +155,8 @@ KTEST(accounts_survive_a_reload_from_the_store)
     accounts_test_mode(true);      /* (the tests run in test mode) */
 }
 
+/* The store belongs to the security service's account (K142), mode 0700:
+ * an ordinary account can't read it, and root reads it as root. */
 KTEST(accounts_the_store_is_root_only)
 {
     if (!accounts_persistent())
@@ -170,7 +172,7 @@ KTEST(accounts_the_store_is_root_only)
     KCHECK_EQ(read, -EACCES);
     KCHECK(listed == 0 || listed == -EACCES);
     if (listed == 0) {
-        KCHECK_EQ(info.uid, UID_ROOT);
+        KCHECK_EQ(info.uid, ACCOUNT_SVC_UID_SECURITYK);
         KCHECK_EQ(info.mode & 077, 0);
     }
 }
@@ -235,6 +237,10 @@ KTEST(accounts_the_service_is_protected)
         return;
     KCHECK(security_process_protected(svc));
     KCHECK(process_unstoppable(svc));
+    /* It runs as its own service account, not as root (K142). */
+    struct cred c = process_cred(svc);
+    KCHECK_EQ(c.uid, ACCOUNT_SVC_UID_ACCOUNTK);
+    KCHECK_EQ(c.gid, ACCOUNT_SVC_UID_ACCOUNTK);
     process_put(svc);
 }
 
@@ -246,6 +252,11 @@ KTEST(accounts_the_directory_has_root_and_the_service_accounts)
     KCHECK(account_by_name("netk", &e));
     KCHECK_EQ(e.uid, 100u);
     KCHECK_EQ(e.gid, 100u);
+    KCHECK(account_by_name("accountk", &e));
+    KCHECK_EQ(e.uid, 101u);
+    KCHECK(account_by_name("securityk", &e));
+    KCHECK_EQ(e.uid, 102u);
+    KCHECK_EQ(account_check_password("securityk", "", NULL), -EACCES);
     /* A service account: no password to check, no home of its own. */
     KCHECK_EQ(account_check_password("netk", "", NULL), -EACCES);
     KCHECK_EQ(account_check_password("netk", "netk", NULL), -EACCES);
@@ -260,6 +271,40 @@ KTEST(accounts_the_directory_has_root_and_the_service_accounts)
     }
     KCHECK(service_seen);
     KCHECK(!person_after);
+}
+
+static void entry(struct account_svc_entry *e, const char *name, uint32_t uid, uint32_t flags)
+{
+    memset(e, 0, sizeof *e);
+    strlcpy(e->name, name, sizeof e->name);
+    e->uid = e->gid = uid;
+    e->flags = flags;
+}
+
+/* The service accounts are the kernel's: accountk can't add one, drop
+ * one or give one another number (K142) - a service account is who
+ * securityk and accountk run as. */
+KTEST(accounts_the_service_accounts_are_fixed)
+{
+    struct account_svc_entry list[8];
+    entry(&list[0], "root", 0, 0);
+    entry(&list[1], "alice", 1000, 0);
+    entry(&list[2], "netk", 100, ACCOUNT_ENTRY_SERVICE);
+    entry(&list[3], "accountk", 101, ACCOUNT_ENTRY_SERVICE);
+    entry(&list[4], "securityk", 102, ACCOUNT_ENTRY_SERVICE);
+    KCHECK(accounts_directory_acceptable(list, 5));
+    KCHECK(!accounts_directory_acceptable(list, 4));            /* securityk dropped */
+    entry(&list[5], "extra", 103, ACCOUNT_ENTRY_SERVICE);
+    KCHECK(!accounts_directory_acceptable(list, 6));            /* one added */
+    entry(&list[5], "bob", 1001, 0);
+    KCHECK(accounts_directory_acceptable(list, 6));
+    entry(&list[4], "securityk", 1002, 0);                      /* made a person */
+    KCHECK(!accounts_directory_acceptable(list, 6));
+    entry(&list[4], "securityk", 200, ACCOUNT_ENTRY_SERVICE);   /* another number */
+    KCHECK(!accounts_directory_acceptable(list, 6));
+    entry(&list[4], "securityk", 102, ACCOUNT_ENTRY_SERVICE);
+    entry(&list[1], "alice", 101, 0);                           /* a person as 101 */
+    KCHECK(!accounts_directory_acceptable(list, 6));
 }
 
 static bool wait_attached(bool want, uint64_t ms)

@@ -19,13 +19,15 @@
 #                    on it: the boot left it out, and `bootcheck` says
 #                    so - met without an optional file, naming it
 #   dev-no-accountk  the development stick without /bin/accountk: the
-#                    rescue console can't check a password, so it opens
-#                    as root without one and says why (docs/SERVICES.md
-#                    section 13; a release build stays locked instead)
+#                    rescue console can't check a password, so it stays
+#                    locked, says why and tries again every 30 s - it
+#                    never asks for a login (docs/SERVICES.md section 13)
 #
 # Each boots the entry by its place in the menu (default_entry), with one
 # word added to it: test-keep-default-password, so the script can log in
-# as root with the built-in password (no test boot needs a new one).
+# as root with the built-in password without choosing a new one. A
+# release kernel ignores that word (it weakens security), so the release
+# case chooses a new password as an owner would.
 # Options: TIMEOUT=s (seconds per step, default 150).
 # =============================================================================
 set -u
@@ -49,7 +51,7 @@ pick_rescue() {
 }
 
 # The steps typed at the console, per case.
-steps_common() {
+steps_login() {
     cat <<'EOF'
 expect RESCUE CONSOLE: chosen from the boot menu (Kovalen - rescue console)
 expect bootcheck         the boot files' hashes
@@ -57,8 +59,12 @@ expect login:
 type root
 expect Password:
 type toor
-expect root@kovalen#
 EOF
+}
+
+steps_common() {
+    steps_login
+    echo "expect root@kovalen#"
 }
 
 steps_dev() {
@@ -81,8 +87,15 @@ EOF
 }
 
 steps_release() {
-    steps_common
+    steps_login
     cat <<'EOF'
+expect still has the built-in password. Choose a new one now
+expect New password:
+type rescue1
+expect The same again:
+type rescue1
+expect Password changed
+expect root@kovalen#
 type bootcheck
 expect At boot (release build, policy release): met without some optional files (left out)
 expect First file left out: /boot/res/wallpaper.png
@@ -94,10 +107,11 @@ steps_noaccounts() {
     cat <<'EOF'
 expect RESCUE CONSOLE: chosen from the boot menu (Kovalen - rescue console)
 expect THE ACCOUNT SERVICE CAN'T RUN (/bin/accountk is missing)
-expect WITHOUT a password
-expect root@kovalen#
-type whoami
-expect root
+expect The console never opens without a password
+expect trying again in 30 s
+# 30 s later it tries again (and again), still locked.
+expect Starting the account service to check root's password
+expect Starting the account service to check root's password
 EOF
 }
 
@@ -138,6 +152,8 @@ run() {
             verdict="FAIL: the services started"
         elif grep -aq "KERNEL CRASH" "$log"; then
             verdict="FAIL: kernel crash"
+        elif [ "$steps" = noaccounts ] && grep -aq "login:\|root@kovalen#" "$log"; then
+            verdict="FAIL: the console opened with no account service"
         else
             verdict=PASS
         fi

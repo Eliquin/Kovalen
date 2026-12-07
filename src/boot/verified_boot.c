@@ -353,3 +353,15 @@ void verified_boot_log(void)
     else
         klog_info("Verified boot: no");
 }
+
+bool boot_weakening_option(const char *word)
+{
+    if (!boot_cmdline_has(word))
+        return false;
+    if (boot_policy_built() == BOOT_POLICY_RELEASE) {
+        klog_warn("Boot: '%s' ignored - a release build takes no boot option that weakens "
+                  "security", word);
+        return false;
+    }
+    return true;
+}

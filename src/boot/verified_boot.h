@@ -90,6 +90,16 @@ void verified_boot_log(void);
  * both are KNOWN to have (unknown or a failed read counts as no). */
 bool verified_boot_signed_chain(const struct efi_secure_boot *sb);
 
+/*
+ * A boot option that weakens security - reset-root-password,
+ * test-keep-default-password, execpolicy=off: is it on for this boot?
+ * Never on a release kernel (said in the log): typed at the boot menu by
+ * whoever sits at the laptop, each would be a way to root or around the
+ * execution control without any password. A development kernel takes
+ * them as before.
+ */
+bool boot_weakening_option(const char *word);
+
 const struct verified_boot_status *verified_boot_status(void);
 
 /* Why this boot must not start the services (the release policy failed

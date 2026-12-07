@@ -52,6 +52,7 @@
 #include "abi/security.h"
 #include "abi/errno.h"
 #include "proc/cred.h"
+#include "abi/accountservice.h"     /* ACCOUNT_SVC_UID_SECURITYK */
 
 struct process;
 struct filesystem;
@@ -166,6 +167,10 @@ void security_service_init(void);
 void security_service_started(struct process *p);  /* process.c, at spawn  */
 void security_service_ended(struct process *p, int exit_code); /* at exit */
 #define SECURITY_SERVICE_PROGRAM      "securityk"
+/* The account it runs as (K142): the store folder is its own, 0700, so it
+ * needs nothing of root's. */
+#define SECURITY_SERVICE_UID          ACCOUNT_SVC_UID_SECURITYK
+#define SECURITY_SERVICE_CRED         ((struct cred){ SECURITY_SERVICE_UID, SECURITY_SERVICE_UID })
 
 /*
  * THE PROTECTED PROCESS. The kernel marks one process, the security

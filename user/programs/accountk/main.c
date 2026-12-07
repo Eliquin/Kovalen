@@ -71,6 +71,16 @@ static void k_random(void *out, size_t size)
     }
 }
 
+static int k_keep(const void *data, size_t size)
+{
+    return (int)syscall3(SYS_SECURITY, ACCOUNT_SVC_KEEP, data, size);
+}
+
+static int64_t k_recall(void *out, size_t size)
+{
+    return syscall3(SYS_SECURITY, ACCOUNT_SVC_RECALL, out, size);
+}
+
 static const struct accountk_io kernel_io = {
     .store_read = k_store_read,
     .store_replace = k_store_replace,
@@ -78,6 +88,8 @@ static const struct accountk_io kernel_io = {
     .event = k_event,
     .random = k_random,
     .now_ms = uptime_ms,
+    .keep = k_keep,
+    .recall = k_recall,
 };
 const struct accountk_io *accountk_io = &kernel_io;
 
