@@ -140,6 +140,23 @@ printf 'KOVALEN-SCRATCH-DISK' | dd of="${SCRATCH_DISK}" conv=notrunc status=none
 DISK_ARGS+=(-drive "file=${SCRATCH_DISK},if=none,id=scratch,format=raw"
             -device ide-hd,drive=scratch,bus=ahci.1,serial=SCRATCH)
 
+# The Foundation's stress test (src/proc/stress_test.c) wants a disk too
+# big for the test machine's RAM: STRESS_DISK_MB=N adds an N MiB FAT32
+# disk labelled STRESS (sparse on the host; deleted after the run).
+STRESS_DISK="build/test-stress.img"
+rm -f "${STRESS_DISK}"
+if [ -n "${STRESS_DISK_MB:-}" ] && [ -n "${MKFS}" ]; then
+    truncate -s "${STRESS_DISK_MB}M" "${STRESS_DISK}"
+    printf 'label: dos\nstart=%d, type=c\n' "${PART_START}" | \
+        sfdisk --quiet "${STRESS_DISK}" >/dev/null
+    STRESS_SECTORS=$(( STRESS_DISK_MB * 2048 - PART_START ))
+    "${MKFS}" -F 32 -S 512 -n STRESS --offset "${PART_START}" "${STRESS_DISK}" \
+        $(( STRESS_SECTORS / 2 )) >/dev/null
+    DISK_ARGS+=(-drive "file=${STRESS_DISK},if=none,id=stress,format=raw"
+                -device ide-hd,drive=stress,bus=ahci.4,serial=STRESS)
+    trap 'rm -f "${STRESS_DISK}"' EXIT
+fi
+
 # Two blank disks for the disk manager (src/fs/diskman_test.c): it gives
 # the first a GPT, the second an MBR, with FAT32 volumes and a file in
 # each; afterwards the host's sgdisk / sfdisk / fsck.fat / mtype judge them.

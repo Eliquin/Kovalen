@@ -275,6 +275,10 @@ struct block_cache_stats {
     uint64_t clustered_reads, clustered_writes;   /* multi-block commands */
 };
 void block_cache_stats(struct block_cache_stats *out);
+/* Free every cached block that is clean and unused (dirty ones stay: call
+ * block_sync first). Returns how many. For leak tests that compare memory
+ * before and after disk work: the cache otherwise keeps what it read. */
+size_t block_cache_drop_clean(void);
 
 /* Ramdisks (ramdisk.c): memory pages are only taken when written. */
 struct block_device *ramdisk_create(const char *name, uint64_t sectors);

@@ -618,6 +618,14 @@ test: test-secure-screen
 test-hw-faults: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-secure-screen)
 	tests/hw-fault-test.sh
 test: test-hw-faults
+
+# Foundation 2's exit check (tests/service-kill-test.sh): services killed
+# from a Terminal on the desktop are started again by initk, and the
+# desktop keeps working.
+test-service-kill: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-hw-faults)
+	tests/service-kill-test.sh
+test: test-service-kill
+.PHONY: test-service-kill
 .PHONY: test-hw-faults
 
 # Host-side fuzzing of the disk, partition, USB and ELF parsers; adds
@@ -661,6 +669,14 @@ build/kovalen-early-fault.iso: build/limine-early-fault.conf $(ISO_INPUTS) | $(L
 test-early-fault: build/kovalen-early-fault.iso
 	tests/early-fault-test.sh build/kovalen-early-fault.iso
 test: test-early-fault
+
+# The Foundation's exit check with a file bigger than RAM: the stress
+# test (src/proc/stress_test.c) with a 1200 MiB disk labelled STRESS for
+# its 1 GB file. Slow on an emulated processor; not part of `make test`,
+# which runs the same test with a small file.
+test-stress:
+	$(MAKE) test-one KTEST=foundation_stress STRESS_DISK_MB=1200 TEST_TIMEOUT=3600
+.PHONY: test-stress
 
 # One kernel test (or every test whose name contains KTEST), REPEAT times
 # over, to chase a failure that comes once in many runs:

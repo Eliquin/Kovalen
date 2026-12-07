@@ -447,7 +447,7 @@ static const struct command commands[] = {
     { "users",    cmd_users,    "accounts: 'users', 'users create alice', 'users delete alice'", ROOT },
     { "chmod",    cmd_chmod,    "change permissions: 'chmod 644 a.txt', 'chmod u+x', 'chmod go-w'", false },
     { "chown",    cmd_chown,    "change a file's owner (root): 'chown alice:alice a.txt'", false },
-    { "kill",     cmd_kill,     "stop a program by its process id, e.g. 'kill 3'", false },
+    { "kill",     cmd_kill,     "stop a program by its process id or name: 'kill 3', 'kill netk'", false },
     { "sleep",    cmd_sleep,    "sleep for some seconds, e.g. 'sleep 5'", false },
     { "pwd",      cmd_pwd,      "show the current directory", false },
     { "cd",       cmd_cd,       "change directory: 'cd /disk', 'cd ..'", false },

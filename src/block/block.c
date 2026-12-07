@@ -742,6 +742,23 @@ void block_cache_stats(struct block_cache_stats *out)
     mutex_unlock(&cache_lock);
 }
 
+size_t block_cache_drop_clean(void)
+{
+    size_t freed = 0;
+    mutex_lock(&cache_lock);
+    list_for_each_safe(node, &lru) {
+        struct cache_block *b = list_entry(node, struct cache_block, lru_node);
+        if (b->users > 0 || b->dirty)
+            continue;
+        list_remove(&b->lru_node);
+        list_remove(&b->hash_node);
+        free_block(b);
+        freed++;
+    }
+    mutex_unlock(&cache_lock);
+    return freed;
+}
+
 /*
  * Throw away every cached block of `disk` (unregistering it). Nobody uses
  * the disk any more (block_unregister checked) - except, possibly, the

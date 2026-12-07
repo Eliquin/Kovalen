@@ -229,8 +229,33 @@ void cmd_kill(const char *args)
     const char *p = args;
     for (; *p >= '0' && *p <= '9' && pid < 1000000000; p++)
         pid = pid * 10 + (*p - '0');
+    if (p == args && *args != '\0' && *args != ' ') {
+        /* A name: the running program of that name with the lowest
+         * process id (`kill netk`). */
+        enum { PIECE = 16 };
+        struct process_entry *list = kmalloc(PIECE * sizeof *list);
+        if (list == NULL) {
+            kprintf("kill: out of memory\n");
+            return;
+        }
+        int64_t after = 0;
+        size_t n;
+        while (pid == 0 && (n = process_list(list, PIECE, after)) > 0) {
+            for (size_t i = 0; i < n && pid == 0; i++)
+                if (strcmp(list[i].name, args) == 0 &&
+                    list[i].state == PROCESS_ENTRY_RUNNING)
+                    pid = list[i].pid;
+            after = list[n - 1].pid;
+        }
+        kfree(list);
+        if (pid == 0) {
+            kprintf("kill: no running program called %s\n", args);
+            return;
+        }
+        p = args + strlen(args);
+    }
     if (p == args || *p != '\0') {
-        kprintf("Usage: kill <process id>   ('ps' shows them)\n");
+        kprintf("Usage: kill <process id> or kill <name>   ('ps' shows them)\n");
         return;
     }
     struct process *target = process_find(pid);

@@ -701,7 +701,7 @@ Read the files in the order the computer runs them:
 | 165 | `src/abi/pipe.h`, `src/proc/pipe.h`, `pipe.c` | **Pipes:** a ring buffer shared by two kernel objects; copying to and from a program without holding a spinlock (turns instead of locks); why writes of up to 4096 bytes are atomic; the end of the stream as "no write end left"; handing a child its standard input and output |
 | 166 | `src/abi/signal.h`, `src/proc/signal.h`, `signal.c`, `user/lib/signal.c`, `user/programs/signaltest.c` | **Signals:** running a program's function in the middle of its own code - the saved registers and FPU state on its stack, the return through the kernel that puts them back, making an interrupted system call again; a polite stop that becomes a kill |
 | 167 | `user/lib/stdio.c` (THREADS) | **A lock a signal handler can't deadlock on:** a futex lock owned by a thread, recursive through a counter raised before taking it; what "async-signal-safe" means |
-| 168 | `src/abi/memory.h`, `src/mm/fault.c`, `src/mm/user_memory.c`, `src/mm/page_cache.c`, `src/proc/process_memory.c`, `src/sync/futex.c` (keys), `src/proc/memory_test.c` | **Memory on demand:** a mapping that only reserves, a page given at the first touch; promising RAM when mapping so a program is told "no" while it still can be; a fault the kernel takes under a spinlock refused, not slept in; one page cache per file shared by every mapping and by `read`; copy-on-write; writing back through the file system's own write path; futexes keyed by the shared object, not the address |
+| 168 | `src/abi/memory.h`, `src/mm/fault.c`, `src/mm/user_memory.c`, `src/mm/page_cache.c`, `src/proc/process_memory.c`, `src/sync/futex.c` (keys), `src/proc/memory_test.c` | **Memory on demand:** a mapping that only reserves, a page given at the first touch; promising RAM when mapping so a program is told "no" while it still can be; a fault the kernel takes under a spinlock refused, not slept in; one page cache per file shared by every mapping and by `read`; copy-on-write; writing back through the file system's own write path; futexes keyed by the shared object, not the address; programs mapped from their files (`src/proc/elf_file.c`): every copy of a program runs the same frames of code, and a running program's file can't be written (`-ETXTBSY`) |
 | 169 | `src/abi/hwinfo.h`, `src/proc/syscall_hwinfo.c`, `src/drivers/sensors/` (`msr_safe.asm`, `cpu_sensors.c`, `smbios.c`) | **Reading hardware without trusting it:** an `rdmsr` that turns a #GP into an error through the exception table; deciding from CPUID and the model which registers exist; per-CPU registers read by each CPU in its own tick; a versioned answer an older program can still read; SMBIOS parsed with every length checked (and fuzzed); serials for root only |
 | 170 | `user/programs/sysmon/` (`model.c`, `sample.c`, `diagnose.c`, `view_sensors.c`, `selftest.c`) | **The System Monitor:** raw registers into degrees, volts, MHz and watts (TjMax minus the readout, APERF/MPERF, RAPL with its 32-bit wrap); ranges with a source and an amber band; statistics and 10-minute rings; a sampler thread handing finished snapshots to the window through three buffers; testing that hand-over for torn reads |
 | 171 | `src/drivers/audio/mixer.h`, `mixer.c`, `audio.c`, `src/abi/audio.h` (STREAMS) | **A sound mixer:** a ring per stream with one writer and one reader, resampling with an integer phase so 44.1 kHz never drifts, volume curves and glides, a saturating sum; staying a few ms ahead of the hardware, underruns that play silence, a clock from the device's position, a null output when there is no card |
@@ -1169,6 +1169,22 @@ hda-output,audiodev=a` and run `beep`: `out.wav` holds the chime.
 Many tests start real programs from `user/programs/`; `syscalltest`,
 `memtest`, `ipctest` and `fputest` test the kernel from the inside, from user
 mode, and report through their exit code.
+
+**The Foundation's exit check** is two tests. `stress` (a real program,
+also on the stick) runs everything at once in two programs: a big file
+written, mapped, checked and changed page by page; 8 threads passing
+numbered, checksummed frames through a ring in shared memory, guarded by a
+lock and condition variables that are futexes across the two programs; a
+pipe; two sounds at once; and a window drawn at the screen's rate - then
+the kernel test checks no kernel memory was lost. `make test` runs it with
+a 16 MB file; `make test-stress` with a 1 GB file on a 1.2 GB disk, bigger
+than the test machine's RAM (slow: most of an hour on an emulated
+processor). On a real machine, run `stress` from a Terminal (it puts its
+file on `/disk`; `stress --mb 256` for a smaller one).
+`make test-service-kill` boots the stick, logs in, opens a Terminal with
+Win+R and kills the services one by one (`kill netk`, `kill diskk`, `kill
+sessionk`): each must come back, the desktop must keep working, and the
+protected ones (`accountk`, `securityk`) can't be killed at all.
 
 The test machine gets two SATA disks. One holds a FAT32 volume made **by
 Linux's** `mkfs.fat`: the kernel must mount it, read a file and write one,
