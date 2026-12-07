@@ -22,6 +22,15 @@
  * and what you starred. Both are read again whenever the window comes
  * back to the front, so two Files windows agree.
  *
+ * WHAT WAS READ, AND WHAT IS SHOWN
+ * `full` holds the folder as read, sorted; `ui.list` is the part of it
+ * the search field lets through (a view that borrows full's names). So
+ * typing a search or clicking a column never reads the disk again, and
+ * a slow read runs on a thread (load_folder) while the window stays
+ * live. The folder shown is read again when it changes (watch_folder:
+ * its modification time, checked every 2 s), when the window gets the
+ * focus back, and after every operation here.
+ *
  * PROGRAMS WE START
  * Opening a picture starts Photos (imgview), a text file Notepad, a
  * program itself. They are our children, so we must collect their exit
@@ -54,6 +63,11 @@ static bool quit_requested;             /* close / Ctrl+W / Alt+F4       */
 static bool screen_gone;                /* WM_EVENT_GONE                 */
 static uint64_t last_load;              /* when the listing was read     */
 static struct settings *prefs;
+/* The folder (or page) as read, sorted; ui.list is the part of it the
+ * search lets through (listing_filter: it borrows full's names). */
+static struct listing full;
+#define LOAD_QUIET_MS   120     /* a read this quick shows no "Reading..." */
+#define LOAD_SLOW_LOG_MS 1500   /* a read this slow is logged              */
 
 /* ----------------------------------------------------------- history -- */
 
@@ -112,6 +126,11 @@ static void expire_status(void)
 
 static void set_selected(long i, bool on)
 {
+    if (i < 0 || i >= (long)ui.list.count) {
+        files_log("internal: selecting item %ld of %lu (ignored)", i,
+                  (unsigned long)ui.list.count);
+        return;
+    }
     struct item *it = &ui.list.items[i];
     if (it->selected == on)
         return;
@@ -202,10 +221,15 @@ static char (*selected_paths(size_t *count))[FILE_PATH_MAX]
                        "selected items. Select fewer, or close other programs.");
         return NULL;
     }
-    for (size_t i = 0; i < ui.list.count && *count < ui.selected; i++)
-        if (ui.list.items[i].selected &&
-            item_path(&ui.list, &ui.list.items[i], paths[*count]) == 0)
+    for (size_t i = 0; i < ui.list.count && *count < ui.selected; i++) {
+        if (!ui.list.items[i].selected)
+            continue;
+        if (item_path(&ui.list, &ui.list.items[i], paths[*count]) == 0)
             (*count)++;
+        else
+            files_log("%s/%s: the path is too long, left out of the selection",
+                      ui.list.path, item_name(&ui.list, &ui.list.items[i]));
+    }
     return paths;
 }
 
@@ -317,11 +341,16 @@ static size_t read_list(struct settings *from, const char *section, const char *
 static void write_list(const char *section, const char *key, const char *const *items,
                        size_t count)
 {
-    size_t bytes = 0, n = 0;
-    while (n < count && bytes + strlen(items[n]) + 4 < LIST_BUDGET)
-        bytes += strlen(items[n++]) + 4;
-    if (settings_set_list(prefs, section, key, items, n) == 0)
-        settings_save(prefs);           /* a failure only loses the list */
+    /* What fits in one line, newest first. (A single path too long for
+     * it used to stop the list there: one long name emptied Recent.) */
+    const char *kept[SETTINGS_LIST_MAX];
+    size_t n = list_fit(items, count < SETTINGS_LIST_MAX ? count : SETTINGS_LIST_MAX,
+                        LIST_BUDGET, kept);
+    int err = settings_set_list(prefs, section, key, kept, n);
+    if (err == 0)
+        err = settings_save(prefs);     /* a failure only loses the list */
+    if (err < 0)
+        files_log("can't save the %s list in the settings: %s", section, error_name(err));
 }
 
 static char starred[STARRED_MAX][FILE_PATH_MAX];
@@ -462,7 +491,7 @@ static void load_places(void)
     if (ui.home[0] != '\0' && trash_folder(ui.trash) == 0 &&
         trash_files_folder(ui.trash, ui.trash_files) == 0) {
         add_place(PLACE_TRASH, ui.trash_files, "Trash");
-        ui.trash_full = trash_count(ui.trash) > 0;
+        ui.trash_full = trash_has_items(ui.trash);     /* not a count: one entry */
     } else {
         ui.trash[0] = ui.trash_files[0] = '\0';
     }
@@ -527,6 +556,104 @@ static enum view_mode mode_of(const char *path)
     return MODE_FOLDER;
 }
 
+/*
+ * Look at the input while waiting for something (a folder being read,
+ * a long copy): repaint, and keep the window correct (resize, minimize).
+ * Returns false when the user wants to stop: Esc, or closing the window
+ * (which also quits). Other input is dropped: the user is waiting.
+ */
+static bool pump_events(void)
+{
+    bool keep_going = true;
+    struct wm_event e;
+    while (ui.window != NULL && wm_wait_event(&e, 0) == 1) {
+        switch (e.type) {
+        case WM_EVENT_KEY:
+            if (e.input.key == KEY_ESCAPE && e.input.action == KEY_ACTION_PRESS)
+                keep_going = false;
+            break;
+        case WM_EVENT_CLOSE:
+            quit_requested = true;
+            keep_going = false;
+            break;
+        case WM_EVENT_GONE:
+            screen_gone = true;
+            quit_requested = true;
+            keep_going = false;
+            break;
+        case WM_EVENT_RESIZE:
+            menu_close();
+            invalidate(DIRTY_ALL);
+            break;
+        case WM_EVENT_VISIBLE:
+            ui.visible = e.on;
+            invalidate(DIRTY_ALL);
+            break;
+        default:
+            break;
+        }
+    }
+    view_flush();
+    return keep_going && !screen_gone;
+}
+
+/* Show a progress line in the status bar (not timed out while it works). */
+static void show_progress(const char *text)
+{
+    strlcpy(ui.status, text, sizeof ui.status);
+    ui.status_is_error = false;
+    ui.status_until = uptime_ms() + STATUS_SHOW_MS;
+    invalidate(DIRTY_STATUS);
+}
+
+/*
+ * Read folder `path`. On a thread (loader.c): if it isn't done within
+ * LOAD_QUIET_MS, the window goes on painting, says how far the read got,
+ * and Esc or closing the window stops waiting (-ECANCELED; the reader
+ * stops at its next entry and cleans up after itself). Without a thread
+ * (too many, no memory) it is read here, as before.
+ */
+static int load_folder(struct listing *out, const char *path)
+{
+    files_activity("reading the folder %s", path);
+    uint64_t start = uptime_ms();
+    struct folder_job *job;
+    int err = folder_job_start(&job, path);
+    if (err < 0) {
+        err = listing_load(out, path);
+    } else if (folder_job_wait(job, LOAD_QUIET_MS) || ui.window == NULL) {
+        err = folder_job_finish(job, out);
+    } else {
+        bool waiting = true;
+        while (waiting && !folder_job_wait(job, 50)) {
+            char text[sizeof ui.status];
+            snprintf(text, sizeof text, "Reading %s ...   %lu items so far.   Esc to stop",
+                     path_is_root(path) ? "/" : path_name(path),
+                     (unsigned long)folder_job_progress(job));
+            show_progress(text);
+            waiting = pump_events();
+        }
+        ui.status[0] = '\0';
+        invalidate(DIRTY_STATUS);
+        if (waiting) {
+            err = folder_job_finish(job, out);
+        } else {
+            files_log("stopped reading %s after %lu ms (%lu entries read)", path,
+                      (unsigned long)(uptime_ms() - start),
+                      (unsigned long)folder_job_progress(job));
+            folder_job_abandon(job);
+            memset(out, 0, sizeof *out);
+            err = -ECANCELED;
+        }
+    }
+    uint64_t took = uptime_ms() - start;
+    if (err == 0 && took >= LOAD_SLOW_LOG_MS)
+        files_log("slow: reading %s took %lu ms (%lu entries)", path, (unsigned long)took,
+                  (unsigned long)out->count);
+    files_activity("showing %s", path);
+    return err;
+}
+
 /* Read `path` (a folder or a page tag) into `out`. */
 static int load_any(struct listing *out, const char *path)
 {
@@ -540,29 +667,100 @@ static int load_any(struct listing *out, const char *path)
         return 0;
     case MODE_FOLDER:   break;
     }
-    return listing_load(out, path);
+    return load_folder(out, path);
+}
+
+/* ------------------------------------------- the view of the listing -- */
+
+/* The view's selection goes back into `full` (before the view is made
+ * again, or `full` sorted). */
+static void selection_to_full(void)
+{
+    for (size_t i = 0; i < ui.list.count; i++) {
+        const struct item *it = &ui.list.items[i];
+        if (it->origin < full.count)
+            full.items[it->origin].selected = it->selected;
+    }
+}
+
+/* ui.list = the items of `full` the search lets through, in full's order,
+ * selected as they are in `full`. No disk access: typing in the search
+ * field filters thousands of entries instantly. */
+static void build_view(void)
+{
+    listing_free(&ui.list);
+    int err = listing_filter(&ui.list, &full,
+                             ui.search.length > 0 ? matches_search : NULL, NULL);
+    if (err < 0) {
+        files_log("no memory to show %s (%lu entries)", full.path, (unsigned long)full.count);
+        set_status("There isn't enough memory to show this folder.", true);
+        strlcpy(ui.list.path, full.path, sizeof ui.list.path);
+    }
+    ui.selected = 0;
+    ui.selected_bytes = 0;
+    for (size_t i = 0; i < ui.list.count; i++)
+        if (ui.list.items[i].selected) {
+            ui.selected++;
+            ui.selected_bytes += ui.list.items[i].size;
+        }
+    view_listing_changed();
+}
+
+/* Make the view again (the search changed, or `full` was sorted),
+ * keeping the selection and - if it is still shown - the focused item. */
+static void rebuild_view(void)
+{
+    char focus_name[FILE_NAME_MAX] = "";
+    if (ui.focus >= 0 && ui.focus < (long)ui.list.count)
+        strlcpy(focus_name, item_name(&ui.list, &ui.list.items[ui.focus]), sizeof focus_name);
+    selection_to_full();
+    build_view();
+    ui.focus = ui.anchor = -1;
+    if (focus_name[0] != '\0')
+        for (size_t i = 0; i < ui.list.count; i++)
+            if (strcmp(item_name(&ui.list, &ui.list.items[i]), focus_name) == 0) {
+                ui.focus = ui.anchor = (long)i;
+                break;
+            }
+    list_scroll_to(ui.top);             /* clamps if the list got shorter */
+    if (ui.focus >= 0)
+        list_ensure_visible(ui.focus);
+    invalidate(DIRTY_ALL);
+}
+
+/* The folder shown, watched for changes made elsewhere (a program saving
+ * a file, the Terminal, another Files window): its modification time,
+ * as when it was read. */
+static int64_t watch_modified, watch_read_at;
+static bool watch_valid;
+
+static void watch_remember(void)
+{
+    struct file_info info;
+    watch_valid = ui.mode == MODE_FOLDER && file_stat(full.path, &info) == 0;
+    watch_modified = watch_valid ? info.modified : 0;
+    watch_read_at = 0;
+    unix_time(&watch_read_at);
 }
 
 /* Replace the shown listing with `fresh` (taking it over): reset the
  * view state, filter, sort, update everything that depends on it. */
 static void install_listing(struct listing *fresh)
 {
-    listing_free(&ui.list);
-    ui.list = *fresh;
+    listing_free(&ui.list);             /* first: it borrows full's names */
+    listing_free(&full);
+    full = *fresh;
     memset(fresh, 0, sizeof *fresh);
-    ui.mode = mode_of(ui.list.path);
+    ui.mode = mode_of(full.path);
     ui.in_trash = ui.mode == MODE_FOLDER && ui.trash_files[0] != '\0' &&
-                  path_is_within(ui.list.path, ui.trash_files);
-    if (ui.mode == MODE_FOLDER && ui.home[0] != '\0' && strcmp(ui.list.path, ui.home) == 0)
-        listing_keep(&ui.list, not_the_trash, NULL);    /* it has its own place */
-    if (ui.search.length > 0)
-        listing_keep(&ui.list, matches_search, NULL);
+                  path_is_within(full.path, ui.trash_files);
+    if (ui.mode == MODE_FOLDER && ui.home[0] != '\0' && strcmp(full.path, ui.home) == 0)
+        listing_keep(&full, not_the_trash, NULL);       /* it has its own place */
     if (ui.mode != MODE_RECENT)         /* Recent stays newest first */
-        listing_sort(&ui.list, ui.sort, ui.descending);
-    for (size_t i = 0; i < ui.list.count; i++)
-        ui.list.items[i].selected = false;
-    ui.selected = 0;
-    ui.selected_bytes = 0;
+        listing_sort(&full, ui.sort, ui.descending);
+    for (size_t i = 0; i < full.count; i++)
+        full.items[i].selected = false;
+    build_view();
     ui.focus = ui.anchor = -1;
     ui.top = 0;
     ui.hover.kind = HIT_NONE;
@@ -570,12 +768,17 @@ static void install_listing(struct listing *fresh)
     if (!ui.address_focused)
         field_set(&ui.address, ui.mode == MODE_FOLDER ? ui.list.path : "");
     last_load = uptime_ms();
+    watch_remember();
+    files_showing(full.path);
     invalidate(DIRTY_ALL);
 }
 
-/* A sentence for a folder that can't be listed. */
+/* A sentence for a folder that can't be listed (and a line in the log:
+ * a folder that can't be read is worth knowing about). */
 static void explain_load_error(const char *path, int err, char *out, size_t size)
 {
+    if (err != -ENOENT)
+        files_log("can't list %s: %s", path, error_name(err));
     if (err == -ENOMEM)
         snprintf(out, size, "There isn't enough memory to list %s. Close other programs "
                  "and try again.", path);
@@ -585,6 +788,9 @@ static void explain_load_error(const char *path, int err, char *out, size_t size
         snprintf(out, size, "%s isn't a folder.", path);
     else if (err == -EACCES || err == -EPERM)
         snprintf(out, size, "You aren't allowed to look into %s.", path);
+    else if (err == -EIO)
+        snprintf(out, size, "%s can't be read: the drive reported an error. If it is a USB "
+                 "drive, it may have been pulled out, or be failing.", path);
     else
         snprintf(out, size, "%s can't be opened: %s.", path, error_name(err));
 }
@@ -629,6 +835,10 @@ void navigate(const char *input, bool remember)
     }
     struct listing fresh;
     int err = load_any(&fresh, path);
+    if (err == -ECANCELED) {
+        set_status("Stopped: the folder wasn't opened.", false);
+        return;
+    }
     if (err < 0) {
         explain_load_error(path, err, message, sizeof message);
         dialog_message("Files", message);
@@ -668,6 +878,8 @@ static bool drive_gone(const char *path)
  * there any more). */
 static void leave_drive(const char *why)
 {
+    files_log("the drive of %s is gone (ejected or removed): showing %s instead",
+              ui.list.path, ui.home[0] != '\0' ? ui.home : "/");
     navigate(ui.home[0] != '\0' ? ui.home : "/", false);
     if (why != NULL)
         set_status(why, false);
@@ -683,6 +895,10 @@ static void reload(const char *const *select, size_t select_count)
 {
     struct listing fresh;
     int err = load_any(&fresh, ui.list.path);
+    if (err == -ECANCELED) {
+        set_status("Stopped: the folder shown wasn't read again.", false);
+        return;
+    }
     if (err == -ENOMEM) {
         char message[DIALOG_TEXT_MAX];
         explain_load_error(ui.list.path, err, message, sizeof message);
@@ -699,10 +915,15 @@ static void reload(const char *const *select, size_t select_count)
         char missing[FILE_PATH_MAX], path[FILE_PATH_MAX];
         strlcpy(missing, ui.list.path, sizeof missing);
         strlcpy(path, ui.list.path, sizeof path);
+        files_log("%s can't be listed any more (%s): going up", missing, error_name(err));
         do {
             path_parent(path, path);
-            err = listing_load(&fresh, path);
-        } while (err < 0 && !path_is_root(path));
+            err = load_folder(&fresh, path);
+        } while (err < 0 && err != -ECANCELED && !path_is_root(path));
+        if (err == -ECANCELED) {
+            set_status("Stopped.", false);
+            return;
+        }
         if (err < 0) {
             char message[DIALOG_TEXT_MAX];
             explain_load_error(path, err, message, sizeof message);
@@ -770,7 +991,13 @@ static void go_history(int direction)
             field_set(&ui.search, "");
             ui.search_focused = false;
         }
-        if (load_any(&fresh, target) < 0)
+        int err = load_any(&fresh, target);
+        if (err == -ECANCELED) {
+            stack_push(from, from_count, target);       /* still there to go to */
+            set_status("Stopped: the folder wasn't opened.", false);
+            return;
+        }
+        if (err < 0)
             continue;
         stack_push(to, to_count, ui.list.path);
         char previous[FILE_NAME_MAX];
@@ -786,7 +1013,8 @@ static void go_history(int direction)
         }
         return;
     }
-    set_status("There's nowhere to go back to.", false);
+    set_status(direction < 0 ? "There's nowhere to go back to."
+                             : "There's nowhere to go forward to.", false);
 }
 
 static void go_up(void)
@@ -822,6 +1050,8 @@ static void report_child_end(const char *program, const char *target, int code)
         return;
     char how[64], message[DIALOG_TEXT_MAX];
     describe_exit_code(code, how, sizeof how);
+    if (code != EXIT_KILLED)
+        files_log("%s ended (%s) while opening %s", program, how, target);
     if (EXIT_IS_CRASH(code))
         snprintf(message, sizeof message, "%s stopped working while opening \"%s\" (%s).",
                  program, target, how);
@@ -853,6 +1083,7 @@ static void reap_children(void)
 static void explain_spawn_error(const char *program, const char *target, int err,
                                 char *out, size_t size)
 {
+    files_log("can't start %s for %s: %s", program, target, error_name(err));
     if (err == -ENOENT && strchr(program, '/') == NULL)
         snprintf(out, size, "There's no program to open \"%s\" with: /bin/%s isn't "
                  "installed.", target, program);
@@ -872,7 +1103,7 @@ static bool reopen_window(void)
     int err = 0;
     ui.window = wm_window_open("Files", 900, 580, WM_FLAG_RESIZABLE, "folder", &err);
     if (ui.window == NULL) {
-        printf("files: can't open the window again: %s\n", error_name(err));
+        files_log("can't open the window again: %s", error_name(err));
         return false;
     }
     ui.visible = true;
@@ -1009,50 +1240,30 @@ static void open_item(long index)
  * the user is waiting for the operation - except what keeps the window
  * correct (resize, minimize).
  */
+/* The size of what a copy will write, when it was counted first (0:
+ * unknown): the progress line then says how much of it is done. */
+static uint64_t progress_total;
+
 static bool on_progress(void *context, const struct op_report *r, const char *verb,
                         const char *current)
 {
     (void)context;
     char size[32], text[200];
     format_bytes_short(r->bytes, size, sizeof size);
-    snprintf(text, sizeof text, "%s %s ...   %u files, %s done.   Esc to cancel", verb,
-             path_name(current), r->files, size);
-    strlcpy(ui.status, text, sizeof ui.status);
-    ui.status_is_error = false;
-    ui.status_until = uptime_ms() + STATUS_SHOW_MS;
-    invalidate(DIRTY_STATUS);
-    view_flush();
-
-    bool keep_going = true;
-    struct wm_event e;
-    while (wm_wait_event(&e, 0) == 1) {
-        switch (e.type) {
-        case WM_EVENT_KEY:
-            if (e.input.key == KEY_ESCAPE && e.input.action == KEY_ACTION_PRESS)
-                keep_going = false;
-            break;
-        case WM_EVENT_CLOSE:
-            quit_requested = true;
-            keep_going = false;
-            break;
-        case WM_EVENT_GONE:
-            screen_gone = true;
-            quit_requested = true;
-            keep_going = false;
-            break;
-        case WM_EVENT_RESIZE:
-            invalidate(DIRTY_ALL);
-            break;
-        case WM_EVENT_VISIBLE:
-            ui.visible = e.on;
-            invalidate(DIRTY_ALL);
-            break;
-        default:
-            break;
-        }
+    if (progress_total > 0 && strcmp(verb, "Copying") == 0) {
+        char total[32];
+        format_bytes_short(progress_total, total, sizeof total);
+        unsigned percent = r->bytes >= progress_total ? 100
+                           : (unsigned)(r->bytes * 100 / progress_total);
+        snprintf(text, sizeof text, "%s %s ...   %u%%: %s of %s, %u files.   Esc to cancel",
+                 verb, path_name(current), percent, size, total, r->files);
+    } else {
+        snprintf(text, sizeof text, "%s %s ...   %u files, %s done.   Esc to cancel", verb,
+                 path_name(current), r->files, size);
     }
+    show_progress(text);
     view_flush();
-    return keep_going && !screen_gone;
+    return pump_events();
 }
 
 /* "3 folders and 25 files", "1 folder", "25 files", "nothing": counts in
@@ -1085,6 +1296,13 @@ static void report_text(const struct op_report *r, const char *headline, char *o
 /* ---------------------------------------------------------- commands -- */
 
 static char pending_path[FILE_PATH_MAX];       /* rename: the item         */
+
+/* Every failure of an operation goes into the log (the message box only
+ * has room for the first few). A burst is limited in log.c. */
+static void log_failure(const char *line)
+{
+    files_log("%s", line);
+}
 
 static bool can_change_here(void)
 {
@@ -1383,6 +1601,8 @@ static void run_delete(void)
     struct op_report r;
     report_init(&r);
     struct op_context ctx = { on_progress, NULL, 0 };
+    files_activity("deleting %lu items in %s for good", (unsigned long)delete_count,
+                   ui.list.path);
     for (size_t i = 0; i < delete_count && !r.cancelled; i++) {
         /* In the Trash, its note goes too. */
         char parent[FILE_PATH_MAX];
@@ -1396,6 +1616,7 @@ static void run_delete(void)
     }
     size_t asked = delete_count;
     forget_delete();
+    files_log_report("delete for good", &r);
     ui.status[0] = '\0';
     long focus = ui.focus;
     reload(NULL, 0);
@@ -1449,6 +1670,8 @@ static void trash_selected(void)
     report_init(&r);
     struct op_context ctx = { on_progress, NULL, 0 };
     unsigned moved = 0;
+    files_activity("moving %lu items from %s to the Trash", (unsigned long)delete_count,
+                   ui.list.path);
     for (size_t i = 0; i < delete_count && !r.cancelled; i++) {
         bool was_starred = is_starred(delete_paths[i]);
         if (trash_put(ui.trash, delete_paths[i], NULL, 0, &r, &ctx) == 0) {
@@ -1461,6 +1684,7 @@ static void trash_selected(void)
     char first[FILE_NAME_MAX];
     strlcpy(first, path_name(delete_paths[0]), sizeof first);
     forget_delete();
+    files_log_report("move to the Trash", &r);
     ui.status[0] = '\0';
     long focus = ui.focus;
     reload(NULL, 0);
@@ -1494,10 +1718,12 @@ static void restore_selected(void)
     struct op_context ctx = { on_progress, NULL, 0 };
     unsigned restored = 0;
     char where[FILE_PATH_MAX] = "";
+    files_activity("restoring %lu items from the Trash", (unsigned long)count);
     for (size_t i = 0; i < count && !r.cancelled; i++)
         if (trash_restore(ui.trash, path_name(paths[i]), where, &r, &ctx) == 0)
             restored++;
     free(paths);
+    files_log_report("restore from the Trash", &r);
     ui.status[0] = '\0';
     long focus = ui.focus;
     reload(NULL, 0);
@@ -1542,8 +1768,10 @@ static void run_empty_trash(void)
     struct op_report r;
     report_init(&r);
     struct op_context ctx = { on_progress, NULL, 0 };
+    files_activity("emptying the Trash");
     trash_empty(ui.trash, &r, &ctx);
     forget_delete();
+    files_log_report("empty the Trash", &r);
     ui.status[0] = '\0';
     reload(NULL, 0);
     if (r.failures == 0 && !r.cancelled) {
@@ -1586,9 +1814,12 @@ static void clipboard_set(bool cut)
     }
     free(paths);
     char text[160];
-    if (err < 0)
+    if (err < 0) {
         snprintf(text, sizeof text, "Could not put the selection on the clipboard (%s).",
                  err == -EFBIG ? "too many items" : error_name(err));
+        files_log("can't put %lu paths on the clipboard: %s", (unsigned long)count,
+                  error_name(err));
+    }
     else
         snprintf(text, sizeof text, "%lu item%s %s. Open the destination folder and press "
                  "Ctrl+V (Paste).", (unsigned long)count, count == 1 ? "" : "s",
@@ -1687,13 +1918,65 @@ static void clipboard_after_move(void)
 
 static bool pending_paste;
 
+/*
+ * Before a copy: is there room for it? The sources are counted first
+ * (with progress, Esc cancels), so the copy can show how much of it is
+ * done - and a copy that can't fit is refused before it writes anything,
+ * instead of failing at 90% with the disk full. 1: go on; 0: refused or
+ * cancelled (said so).
+ */
+static int check_room_for_copy(void)
+{
+    progress_total = 0;
+    if (clip_cut)
+        return 1;           /* a move on one volume writes nothing; across, it's checked as it goes */
+    struct fs_info fs;
+    bool known = fs_info(ui.list.path, &fs) == 0 && fs.total_bytes > 0;
+    struct tree_count total = { 0, 0, 0 };
+    struct op_context ctx = { on_progress, NULL, uptime_ms() };
+    files_activity("counting what to paste into %s", ui.list.path);
+    for (size_t i = 0; i < clip_count; i++) {
+        struct tree_count one;
+        int err = tree_count(clip_paths[i], &one, &ctx);
+        if (err == -EINTR) {
+            ui.status[0] = '\0';
+            set_status("Paste cancelled.", false);
+            return 0;
+        }
+        if (err < 0)
+            return 1;       /* can't tell: let the copy say what fails */
+        total.bytes += one.bytes;
+    }
+    ui.status[0] = '\0';
+    invalidate(DIRTY_STATUS);
+    progress_total = total.bytes;
+    /* Files take whole clusters: allow a little for that. */
+    if (known && total.bytes > fs.free_bytes) {
+        char need[32], room[32], message[DIALOG_TEXT_MAX];
+        format_bytes_short(total.bytes, need, sizeof need);
+        format_bytes_short(fs.free_bytes, room, sizeof room);
+        snprintf(message, sizeof message, "There isn't enough room in %s: what you are pasting "
+                 "takes %s, and only %s is free.\n\nNothing was copied.", ui.list.path, need,
+                 room);
+        files_log("paste into %s refused: needs %lu bytes, %lu free", ui.list.path,
+                  (unsigned long)total.bytes, (unsigned long)fs.free_bytes);
+        dialog_message("Not enough room", message);
+        return 0;
+    }
+    return 1;
+}
+
 static void run_paste(void)
 {
     if (!can_change_here() || !clipboard_load())
         return;
+    if (check_room_for_copy() == 0)
+        return;
     struct op_report r;
     report_init(&r);
     struct op_context ctx = { on_progress, NULL, 0 };
+    files_activity("%s %lu items into %s", clip_cut ? "moving" : "copying",
+                   (unsigned long)clip_count, ui.list.path);
     /* Names of what was pasted, to select them afterwards. */
     char (*pasted)[FILE_NAME_MAX] = malloc(clip_count * FILE_NAME_MAX);
     const char **names = malloc(clip_count * sizeof *names);
@@ -1745,6 +2028,8 @@ static void run_paste(void)
         clipboard_after_move();
     }
     free(done);
+    progress_total = 0;
+    files_log_report(clip_cut ? "move (paste)" : "copy (paste)", &r);
     ui.status[0] = '\0';
     reload(names, pasted_count);
     free(pasted);
@@ -1846,6 +2131,22 @@ static void set_view(bool icons)
     invalidate(DIRTY_ALL);
 }
 
+/* Sort what was read again (in memory: the disk isn't read again),
+ * keeping the selection and the focus. */
+static void resort(void)
+{
+    if (ui.mode == MODE_RECENT)
+        return;                         /* newest first, always */
+    uint64_t start = uptime_ms();
+    selection_to_full();
+    listing_sort(&full, ui.sort, ui.descending);
+    rebuild_view();
+    uint64_t took = uptime_ms() - start;
+    if (took >= LOAD_SLOW_LOG_MS)
+        files_log("slow: sorting %lu entries took %lu ms", (unsigned long)full.count,
+                  (unsigned long)took);
+}
+
 static void sort_by(enum sort_key key, bool flip_if_same)
 {
     if (ui.mode == MODE_RECENT)
@@ -1854,7 +2155,7 @@ static void sort_by(enum sort_key key, bool flip_if_same)
     if (ui.sort != key)
         ui.descending = false;
     ui.sort = key;
-    reload(NULL, 0);                    /* re-sorting moves items: keep them by name */
+    resort();
 }
 
 /* A Terminal window whose shell starts in `folder`. It needs the
@@ -1911,7 +2212,8 @@ bool command_enabled(enum command c)
     case CMD_EMPTY_TRASH:   return ui.trash[0] != '\0' && ui.trash_full;
     case CMD_STAR:          return ui.selected > 0 && !ui.in_trash;
     case CMD_COPY_PATH:     return ui.selected > 0 || folder_view;
-    case CMD_SELECT_ALL:    return ui.list.count > 0;
+    case CMD_SELECT_ALL:
+    case CMD_INVERT_SELECTION: return ui.list.count > 0;
     case CMD_REFRESH:       return true;
     case CMD_PROPERTIES:    return ui.selected > 0 || folder_view;
     case CMD_TERMINAL:      terminal_folder(path); return terminal_possible(path);
@@ -1992,7 +2294,11 @@ bool command_run(enum command c)
     case CMD_SORT_SIZE:     sort_by(SORT_SIZE, false); break;
     case CMD_SORT_DESCENDING:
         ui.descending = !ui.descending;
-        reload(NULL, 0);
+        resort();
+        break;
+    case CMD_INVERT_SELECTION:
+        for (size_t k = 0; k < ui.list.count; k++)
+            set_selected((long)k, !ui.list.items[k].selected);
         break;
     case CMD_COUNT:         return false;
     }
@@ -2036,6 +2342,8 @@ static void eject_drive(const char *path)
         ui.status[0] = '\0';
         invalidate(DIRTY_STATUS);
         eject_problem_text(err, name, unmount, message, sizeof message);
+        files_log("can't %s %s (%s): %s", unmount ? "unmount" : "eject", name, mount,
+                  error_name(err));
         dialog_message(unmount ? "Unmount" : "Eject", message);
         return;
     }
@@ -2075,6 +2383,7 @@ static void mount_drive(const char *device)
     if (err < 0) {
         char message[DIALOG_TEXT_MAX];
         mount_problem_text(err, name, message, sizeof message);
+        files_log("can't mount %s (%s): %s", name, device, error_name(err));
         dialog_message("Mount", message);
         load_places();                  /* it may have gone meanwhile */
         return;
@@ -2166,6 +2475,35 @@ static void watch_drives(bool force)
          (was[0] != '\0' && (ui.volume < 0 ||
                              strcmp(ui.volumes[ui.volume].fs.device, was) != 0))))
         leave_drive("The drive that folder was on was ejected or removed.");
+}
+
+/*
+ * The folder shown changes without a word to us too: a program saves a
+ * file there, the Terminal makes one, another window deletes one. The
+ * file systems note the time of the last change in the folder itself,
+ * so one file_stat now and then (with the drives' check) tells whether
+ * to read it again. A change within the second it was read can't be
+ * told from the read itself: then it is read once more, a second later.
+ * A folder that disappeared is noticed the same way (reload goes up).
+ */
+static void watch_folder(void)
+{
+    static uint64_t last_check;
+    uint64_t now_ms = uptime_ms();
+    if (now_ms - last_check < DRIVES_CHECK_MS)
+        return;
+    last_check = now_ms;
+    if (!watch_valid || ui.mode != MODE_FOLDER || dialog_open() || menu_is_open() ||
+        pending_confirmed || pending_paste)
+        return;
+    struct file_info info;
+    int64_t now = 0;
+    unix_time(&now);
+    if (file_stat(full.path, &info) == 0 && info.type == FILE_TYPE_DIR &&
+        info.modified == watch_modified &&
+        !(watch_modified == watch_read_at && now > watch_read_at))
+        return;                         /* nothing new */
+    reload(NULL, 0);
 }
 
 /* ------------------------------------------------------ context menus -- */
@@ -2302,6 +2640,7 @@ static void open_context_menu(int32_t x, int32_t y)
             items[n++] = command_item(CMD_PASTE, "Ctrl+V");
         }
         items[n++] = command_item(CMD_SELECT_ALL, "Ctrl+A");
+        items[n++] = command_item(CMD_INVERT_SELECTION, "Ctrl+I");
         items[n++] = separator;
         if (ui.mode != MODE_RECENT) {
             int k = fill_sort_menu();
@@ -2557,11 +2896,11 @@ static void address_key(const struct input_event *e)
     }
 }
 
-/* The search filters as you type (re-reading the folder: cheap). */
+/* The search filters as you type: in memory, from what was read (the
+ * folder isn't read again - on a slow disk that took seconds a key). */
 static void search_changed(void)
 {
-    reload(NULL, 0);
-    invalidate(DIRTY_ALL);
+    rebuild_view();
 }
 
 static void search_key(const struct input_event *e)
@@ -2741,6 +3080,7 @@ static void list_key(const struct input_event *e)
     if (ctrl) {
         switch (e->key) {
         case KEY_A: command_run(CMD_SELECT_ALL); return;
+        case KEY_I: command_run(CMD_INVERT_SELECTION); return;
         case KEY_C: command_run(CMD_COPY); return;
         case KEY_X: if (command_enabled(CMD_CUT)) command_run(CMD_CUT); return;
         case KEY_V: command_run(CMD_PASTE); return;
@@ -3136,9 +3476,10 @@ static void remember_state(void)
 
 /* -------------------------------------------------------------- main -- */
 
-static int run(const char *start)
+static int run(const char *start, const char *crashed_in)
 {
     ui_init();
+    report_hook = log_failure;
     ui.sort = sort_from_settings();
     ui.descending = settings_get_bool(prefs, "view", "descending", false);
     ui.icons = settings_get_bool(prefs, "view", "icons", false);
@@ -3157,6 +3498,7 @@ static int run(const char *start)
                                    WM_FLAG_RESIZABLE, "folder", &err);
     if (ui.window == NULL) {
         printf("files: can't open a window: %s\n", error_name(err));
+        files_log("can't open a window: %s", error_name(err));
         return 1;
     }
     ui.visible = true;
@@ -3169,6 +3511,13 @@ static int run(const char *start)
         if (listing_load(&fresh, "/") == 0)
             install_listing(&fresh);
         after_load();
+    }
+    if (crashed_in != NULL) {
+        char text[sizeof ui.status];
+        snprintf(text, sizeof text, "Files closed unexpectedly last time. What happened is "
+                 "in %s.", files_log_where());
+        set_status(text, true);
+        ui.status_until = uptime_ms() + 3 * STATUS_SHOW_MS;
     }
     invalidate(DIRTY_ALL);
     view_flush();
@@ -3247,6 +3596,8 @@ static int run(const char *start)
         watch_clipboard();
         if (ui.window != NULL)
             watch_drives(false);
+        if (ui.window != NULL && ui.visible && uptime_ms() - last_load >= DRIVES_CHECK_MS)
+            watch_folder();             /* one file_stat every 2 s at most */
         if (ui.window != NULL)
             view_flush();
     }
@@ -3256,7 +3607,8 @@ static int run(const char *start)
         remember_state();
     if (ui.window != NULL)
         wm_window_close(ui.window);
-    listing_free(&ui.list);
+    listing_free(&ui.list);             /* first: it borrows full's names */
+    listing_free(&full);
     free(clip_paths);
     forget_delete();
     if (screen_gone && wm_standalone())
@@ -3268,6 +3620,9 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
         return files_selftest();
+    if (argc == 3 && strcmp(argv[1], "--selftest-crash") == 0)
+        return files_selftest_crash(argv[2]);
+    files_crash_guard();
     if (argc == 3 && strcmp(argv[1], "--properties") == 0) {
         char cwd[FILE_PATH_MAX], target[FILE_PATH_MAX];
         if (getcwd(cwd, sizeof cwd) < 0)
@@ -3299,7 +3654,19 @@ int main(int argc, char **argv)
     } else {
         start_from_settings(start, sizeof start);
     }
-    int code = run(start);
+    /* The last Files crashed (log.c left a note): say so, and - unless a
+     * folder was asked for - open the folder it showed. */
+    char crashed[FILE_PATH_MAX];
+    bool crashed_before = files_crash_note(crashed, sizeof crashed);
+    if (crashed_before) {
+        files_log("starting again after a crash (it showed %s)",
+                  crashed[0] != '\0' ? crashed : "nothing yet");
+        struct file_info info;
+        if (argc == 1 && crashed[0] == '/' && file_stat(crashed, &info) == 0 &&
+            info.type == FILE_TYPE_DIR)
+            strlcpy(start, crashed, sizeof start);
+    }
+    int code = run(start, crashed_before ? crashed : NULL);
     settings_close(prefs);
     return code;
 }

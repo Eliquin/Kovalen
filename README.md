@@ -87,10 +87,19 @@ understand all of it.
   again; root can also unmount other disks from their menu); a Computer
   page of drive cards; clickable breadcrumbs, search-as-you-type, list or icon
   view, sortable columns; cut / copy / paste / rename with progress and
-  Esc to cancel; a real **Trash** in `~/.Trash` with Restore and Empty
-  Trash (Shift+Delete deletes for good); right-click menus everywhere,
-  and a **Properties** window: size, dates, volume space, and the owner /
-  group / everyone permissions, editable by the file's owner),
+  Esc to cancel (a copy is counted first: it shows how much is done, and
+  one that can't fit is refused before it writes anything); a real
+  **Trash** in `~/.Trash` with Restore and Empty Trash (Shift+Delete
+  deletes for good); right-click menus everywhere, and a **Properties**
+  window: size, dates, volume space, and the owner / group / everyone
+  permissions, editable by the file's owner. Built not to freeze: a slow
+  folder is read on a thread of its own while the window says how far it
+  got (Esc stops it), and filtering and sorting work in memory - with
+  5000 entries a search keystroke costs about 1 ms instead of reading the
+  folder again; the folder shown follows changes made elsewhere. Problems
+  go into its own log, `/config/files.log` (the kernel log is process 1's),
+  and when Files itself crashes it adds what it was doing to the kernel's
+  crash report and opens the same folder next time),
   **Notepad** (undo, selection, Unix and Windows line endings kept as they
   were, a save that can't lose the old file), **Calculator** (memory,
   history, exact decimal display), **Paint** (the classic bitmap editor:
