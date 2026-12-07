@@ -81,10 +81,14 @@ bool efi_call_recover(struct interrupt_frame *frame, uint64_t vector, uint64_t c
 #define EFI_MEMORY_MAPPED_IO_PORT    12
 #define EFI_MEMORY_UC                0x1ull
 
-/* At most this much firmware memory is mapped (it is usually a few MiB,
- * plus the flash chip's registers): 256 MiB in 4 KiB pages. */
-#define MAX_PAGES        65536ull
-#define MAX_TABLES       160
+/* At most this much firmware memory is mapped. Code and data are a few
+ * MiB, but the runtime regions also hold device memory the firmware
+ * needs (the flash chip's registers; on some laptops, such as the Legion,
+ * hundreds of MiB more). 2 MiB pages cover most of it, 4 KiB pages only
+ * the ends of a region, so the tables stay few: MAX_TABLES of them. */
+#define MAX_PAGES        (16ull << 18)          /* 64 GiB in 4 KiB pages */
+#define MAX_TABLES       1024
+#define LARGE_PAGE       (2ull << 20)
 #define LOWER_HALF_LIMIT (1ull << 47)
 
 struct efi_guid {
@@ -132,15 +136,57 @@ static uint64_t *descend(uint64_t *table, unsigned e)
     return phys_to_virt(table[e] & PTE_ADDRESS_MASK);
 }
 
-/* Map physical page `pa` at the same virtual address. */
+/* Map physical page `pa` at the same virtual address. A page inside a
+ * 2 MiB page mapped already (regions the firmware reports overlapping)
+ * is mapped by that. */
 static bool map_identity(uint64_t *pml4, uint64_t pa, uint64_t flags)
 {
     uint64_t *pdpt = descend(pml4, pml4_index(pa));
     uint64_t *pd = pdpt != NULL ? descend(pdpt, pdpt_index(pa)) : NULL;
-    uint64_t *pt = pd != NULL ? descend(pd, pd_index(pa)) : NULL;
+    if (pd == NULL)
+        return false;
+    if (pd[pd_index(pa)] & PTE_HUGE)
+        return true;
+    uint64_t *pt = descend(pd, pd_index(pa));
     if (pt == NULL)
         return false;
     pt[pt_index(pa)] = pa | flags;
+    return true;
+}
+
+/* Map the 2 MiB page at `pa` (aligned) at the same virtual address, if
+ * that slot is still free; false if it isn't (then map it in 4 KiB pages)
+ * or there is no memory for the tables (*failed). */
+static bool map_identity_large(uint64_t *pml4, uint64_t pa, uint64_t flags, bool *failed)
+{
+    uint64_t *pdpt = descend(pml4, pml4_index(pa));
+    uint64_t *pd = pdpt != NULL ? descend(pdpt, pdpt_index(pa)) : NULL;
+    if (pd == NULL) {
+        *failed = true;
+        return false;
+    }
+    if (pd[pd_index(pa)] & PTE_PRESENT)
+        return (pd[pd_index(pa)] & PTE_HUGE) != 0;
+    pd[pd_index(pa)] = pa | flags | PTE_HUGE;
+    return true;
+}
+
+/* Map [physical, physical + pages * 4 KiB) at its own addresses: 2 MiB
+ * pages where a whole one fits, 4 KiB pages at the ends. */
+static bool map_region(uint64_t *pml4, uint64_t physical, uint64_t pages, uint64_t flags)
+{
+    uint64_t pa = physical, end = physical + pages * PAGE_SIZE;
+    while (pa < end) {
+        bool failed = false;
+        if (pa % LARGE_PAGE == 0 && end - pa >= LARGE_PAGE &&
+            map_identity_large(pml4, pa, flags, &failed)) {
+            pa += LARGE_PAGE;
+            continue;
+        }
+        if (failed || !map_identity(pml4, pa, flags))
+            return false;
+        pa += PAGE_SIZE;
+    }
     return true;
 }
 
@@ -203,7 +249,9 @@ enum secure_boot_state efi_read_secure_boot(struct efi_secure_boot *out)
         pages += boot->efi_runtime[i].pages;
     uint64_t *pml4 = pages <= MAX_PAGES ? new_table() : NULL;
     if (pml4 == NULL) {
-        strlcpy(out->problem, "the firmware's memory is too large to map", sizeof out->problem);
+        ksnprintf(out->problem, sizeof out->problem,
+                  "the firmware's memory is too large to map (%lu MiB)",
+                  (unsigned long)(pages / 256));
         return out->state;
     }
     const uint64_t *kernel_pml4 = phys_to_virt(read_cr3() & PTE_ADDRESS_MASK);
@@ -219,12 +267,13 @@ enum secure_boot_state efi_read_secure_boot(struct efi_secure_boot *out)
         if (r->type == EFI_MEMORY_MAPPED_IO || r->type == EFI_MEMORY_MAPPED_IO_PORT ||
             (r->attribute & EFI_MEMORY_UC))
             flags |= PTE_PCD | PTE_PWT;         /* PAT index 3: uncached */
-        for (uint64_t p = 0; p < r->pages && mapped; p++)
-            mapped = map_identity(pml4, r->physical + p * PAGE_SIZE, flags);
+        mapped = map_region(pml4, r->physical, r->pages, flags);
     }
     if (!mapped) {
         free_tables();
-        strlcpy(out->problem, "no memory for the firmware's page tables", sizeof out->problem);
+        ksnprintf(out->problem, sizeof out->problem,
+                  "no memory for the firmware's page tables (%lu MiB in %zu regions)",
+                  (unsigned long)(pages / 256), boot->efi_runtime_count);
         return out->state;
     }
 
@@ -303,4 +352,32 @@ enum secure_boot_state efi_read_secure_boot(struct efi_secure_boot *out)
     }
     ksnprintf(out->problem, sizeof out->problem, "GetVariable answered 0x%lx", status);
     return out->state;
+}
+
+/* Tests: map one region as efi_read_secure_boot would; how many tables it
+ * took, and the entry that maps `probe` (0 if none; its PTE_HUGE bit says
+ * 2 MiB). Nothing stays. */
+size_t efi_vars_test_map(uint64_t physical, uint64_t pages, uint64_t probe, uint64_t *entry)
+{
+    *entry = 0;
+    uint64_t *pml4 = new_table();
+    if (pml4 == NULL)
+        return 0;
+    bool mapped = map_region(pml4, physical, pages, PTE_PRESENT | PTE_WRITABLE);
+    size_t used = mapped ? table_count : 0;
+    if (mapped && (pml4[pml4_index(probe)] & PTE_PRESENT)) {
+        uint64_t *pdpt = phys_to_virt(pml4[pml4_index(probe)] & PTE_ADDRESS_MASK);
+        if (pdpt[pdpt_index(probe)] & PTE_PRESENT) {
+            uint64_t *pd = phys_to_virt(pdpt[pdpt_index(probe)] & PTE_ADDRESS_MASK);
+            uint64_t e = pd[pd_index(probe)];
+            if (e & PTE_HUGE) {
+                *entry = e;
+            } else if (e & PTE_PRESENT) {
+                uint64_t *pt = phys_to_virt(e & PTE_ADDRESS_MASK);
+                *entry = pt[pt_index(probe)];
+            }
+        }
+    }
+    free_tables();
+    return used;
 }

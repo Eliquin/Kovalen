@@ -9,6 +9,8 @@
 #include <stdint.h>
 #include "boot/verified_boot.h"
 #include "boot/boot_info.h"
+#include "boot/efi_vars.h"
+#include "arch/x86_64/paging.h"
 #include "arch/x86_64/efi_call.h"
 #include "arch/x86_64/cpu.h"
 #include "lib/blake2b.h"
@@ -80,6 +82,35 @@ KTEST(efi_call_thunk_and_recovery)
     /* Without a call running, nothing is recovered (a real kernel fault
      * still panics): the handler's first question says no. */
     KCHECK(!efi_call_active);
+}
+
+KTEST(efi_firmware_memory_is_mapped_in_large_pages)
+{
+    /* The Legion 5's firmware lists hundreds of MiB of runtime memory
+     * (device registers): 4 KiB pages alone needed more tables than were
+     * allowed, and Secure Boot read as "unknown". 2 MiB pages where they
+     * fit, 4 KiB pages at the ends - few tables, every byte mapped. */
+    uint64_t entry;
+    uint64_t start = 0xC0000000ull - 0x3000;            /* 3 pages before 3 GiB */
+    uint64_t pages = (512ull << 20) / 4096 + 3 + 5;     /* 512 MiB, 3 and 5 extra */
+    size_t tables = efi_vars_test_map(start, pages, 0xC0000000ull + (100ull << 20), &entry);
+    KCHECK(tables > 0 && tables <= 8);
+    KCHECK(entry & PTE_HUGE);
+    KCHECK_EQ(entry & PTE_ADDRESS_MASK & ~(uint64_t)0x1FFFFF, 0xC0000000ull + (100ull << 20));
+    /* The ends: small pages, at their own addresses. */
+    efi_vars_test_map(start, pages, start + 0x1000, &entry);
+    KCHECK(!(entry & PTE_HUGE));
+    KCHECK_EQ(entry & PTE_ADDRESS_MASK, start + 0x1000);
+    uint64_t last = start + (pages - 1) * 4096;
+    efi_vars_test_map(start, pages, last, &entry);
+    KCHECK(!(entry & PTE_HUGE));
+    KCHECK_EQ(entry & PTE_ADDRESS_MASK, last);
+    /* Just past the end: not mapped. */
+    efi_vars_test_map(start, pages, last + 4096, &entry);
+    KCHECK_EQ(entry, 0);
+    /* 4 GiB of device memory: still a handful of tables. */
+    tables = efi_vars_test_map(0x100000000ull, (4ull << 30) / 4096, 0x100000000ull, &entry);
+    KCHECK(tables > 0 && tables <= 8);
 }
 
 /* A file Limine checked by its hash is loaded into memory Limine calls

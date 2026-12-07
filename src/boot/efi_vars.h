@@ -4,6 +4,8 @@
  */
 #ifndef BOOT_EFI_VARS_H
 #define BOOT_EFI_VARS_H
+#include <stddef.h>
+#include <stdint.h>
 
 #include <stdbool.h>
 
@@ -30,5 +32,8 @@ struct efi_secure_boot {
  * "MokSBStateRT"). Once, on the boot processor, with no program running
  * yet; it switches page tables for the moment of the call. */
 enum secure_boot_state efi_read_secure_boot(struct efi_secure_boot *out);
+
+/* Tests: the identity mapping of one firmware region (efi_vars.c). */
+size_t efi_vars_test_map(uint64_t physical, uint64_t pages, uint64_t probe, uint64_t *entry);
 
 #endif
