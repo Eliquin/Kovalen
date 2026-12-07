@@ -4,7 +4,8 @@
  * acts. See watchdog.c for each check, abi/hwinfo.h (HWINFO_WATCHDOG) for
  * what programs see.
  *
- *   watchdog_start()    once, late in the boot: the checking thread
+ *   watchdog_start()    once, as soon as interrupts are on (before the
+ *                       drivers start): the checking thread
  *   watchdog_tick()     every CPU's timer tick (sched.c): one compare,
  *                       and once a second this CPU's own sample
  *   watchdog_read()     the System Monitor's answer

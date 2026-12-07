@@ -1,0 +1,288 @@
+/*
+ * boot_stage.c - the kernel's boot stages (boot_stage.h).
+ *
+ * Only the boot thread calls boot_stage_begin and boot_stage_fail; the
+ * watchdog thread reads the running stage through boot_stage_watch. The
+ * small lock keeps the two apart; nothing is logged while it is held.
+ */
+#include "boot/boot_stage.h"
+#include "boot/boot_info.h"
+#include "boot/boot_policy.h"
+#include "arch/x86_64/tsc.h"
+#include "arch/x86_64/cpu.h"
+#include "drivers/timer.h"
+#include "sched/thread.h"
+#include "sync/spinlock.h"
+#include "lib/klog.h"
+#include "lib/format.h"
+#include "lib/panic.h"
+#include "lib/string.h"
+#include <stdarg.h>
+
+/* Deadlines: well above what any working machine takes - QEMU without
+ * KVM included (a few seconds for the whole kernel) - so that only a
+ * stage that is really stuck, or a device that answers far too slowly,
+ * crosses one. */
+static const struct boot_stage_info stages[BOOT_STAGES] = {
+    [BOOT_STAGE_EARLY]        = { "early",        "early",       BOOT_STAGE_FATAL,        5000 },
+    [BOOT_STAGE_MEMORY]       = { "memory",       "memory",      BOOT_STAGE_FATAL,       10000 },
+    [BOOT_STAGE_BOOT_FILES]   = { "boot files",   "bootfiles",   BOOT_STAGE_RECOVERABLE, 30000 },
+    [BOOT_STAGE_HANDOVER]     = { "handover",     "handover",    BOOT_STAGE_FATAL,       10000 },
+    [BOOT_STAGE_SCHEDULER]    = { "scheduler",    "scheduler",   BOOT_STAGE_FATAL,       10000 },
+    [BOOT_STAGE_PROCESSORS]   = { "processors",   "processors",  BOOT_STAGE_OPTIONAL,    15000 },
+    [BOOT_STAGE_CORE_DRIVERS] = { "core drivers", "coredrivers", BOOT_STAGE_OPTIONAL,    20000 },
+    [BOOT_STAGE_DEVICES]      = { "devices",      "devices",     BOOT_STAGE_OPTIONAL,    10000 },
+    [BOOT_STAGE_STORAGE]      = { "storage",      "storage",     BOOT_STAGE_OPTIONAL,    30000 },
+    [BOOT_STAGE_NETWORK]      = { "network",      "network",     BOOT_STAGE_OPTIONAL,    10000 },
+    [BOOT_STAGE_FILE_SYSTEMS] = { "file systems", "filesystems", BOOT_STAGE_RECOVERABLE, 30000 },
+    [BOOT_STAGE_SECURITY]     = { "security",     "security",    BOOT_STAGE_RECOVERABLE,  5000 },
+};
+
+static struct boot_stage_record records[BOOT_STAGES];
+static enum boot_stage current = BOOT_STAGES;          /* none yet */
+static uint64_t origin_tsc;                             /* the kernel's first stage */
+static uint64_t tsc_hz;                                 /* 0 until the timer knows */
+static bool clock_known;
+static struct spinlock lock = SPINLOCK_INIT("boot stages");
+
+/* Test options, read once the boot info is there. */
+static bool options_read;
+static enum boot_stage fail_stage = BOOT_STAGES, stall_stage = BOOT_STAGES;
+
+static char rescue_reason[160];
+
+/* ------------------------------------------------------- the pure part -- */
+
+const struct boot_stage_info *boot_stage_info(enum boot_stage stage)
+{
+    return (unsigned)stage < BOOT_STAGES ? &stages[stage] : NULL;
+}
+
+const char *boot_stage_class_name(enum boot_stage_class class)
+{
+    switch (class) {
+    case BOOT_STAGE_FATAL:       return "fatal";
+    case BOOT_STAGE_RECOVERABLE: return "recoverable";
+    case BOOT_STAGE_OPTIONAL:    return "optional";
+    }
+    return "?";
+}
+
+uint64_t boot_stage_tsc_to_ms(uint64_t origin, uint64_t tsc, uint64_t hz)
+{
+    if (hz == 0 || tsc <= origin)
+        return 0;
+    uint64_t d = tsc - origin;
+    return d / hz * 1000 + d % hz * 1000 / hz;          /* no overflow */
+}
+
+bool boot_stage_overdue(enum boot_stage stage, uint64_t start_ms, uint64_t now_ms)
+{
+    if ((unsigned)stage >= BOOT_STAGES || now_ms < start_ms)
+        return false;
+    return now_ms - start_ms > stages[stage].deadline_ms;
+}
+
+enum boot_stage boot_stage_from_option(const char *cmdline, const char *what)
+{
+    if (cmdline == NULL)
+        return BOOT_STAGES;
+    char word[64];
+    for (unsigned s = 0; s < BOOT_STAGES; s++) {
+        ksnprintf(word, sizeof word, "bootstage.%s=%s", what, stages[s].option);
+        if (boot_cmdline_contains(cmdline, word))
+            return (enum boot_stage)s;
+    }
+    return BOOT_STAGES;
+}
+
+void boot_stage_record_get(enum boot_stage stage, struct boot_stage_record *out)
+{
+    if ((unsigned)stage >= BOOT_STAGES) {
+        memset(out, 0, sizeof *out);
+        return;
+    }
+    uint64_t flags = spin_lock_irqsave(&lock);
+    *out = records[stage];
+    spin_unlock_irqrestore(&lock, flags);
+}
+
+/* ---------------------------------------------------------- the clock -- */
+
+static uint64_t now_tsc(void)
+{
+    uint64_t flags = irq_save();
+    uint64_t t = tsc_read_synced();
+    irq_restore(flags);
+    return t;
+}
+
+/* Log a stage that has ended (the clock's rate is known). */
+static void log_ended(enum boot_stage s)
+{
+    struct boot_stage_record *r = &records[s];
+    if (r->logged || r->end_tsc == 0)
+        return;
+    r->logged = true;
+    uint64_t from = boot_stage_tsc_to_ms(origin_tsc, r->start_tsc, tsc_hz);
+    uint64_t to = boot_stage_tsc_to_ms(origin_tsc, r->end_tsc, tsc_hz);
+    uint64_t took = to - from;
+    r->late = took > stages[s].deadline_ms;
+    if (r->late)
+        klog_warn("Boot stage: %s - %lu ms (from %lu to %lu ms), over its deadline of %u ms",
+                  stages[s].name, took, from, to, stages[s].deadline_ms);
+    else
+        klog_info("Boot stage: %s - %lu ms (from %lu to %lu ms)%s", stages[s].name, took,
+                  from, to, r->failed ? ", failed" : "");
+}
+
+void boot_stage_clock_ready(void)
+{
+    tsc_hz = timer_tsc_hz();
+    if (tsc_hz == 0) {
+        klog_detail("Boot stage: the counter's rate is not known; stages are not timed");
+        return;
+    }
+    uint64_t flags = spin_lock_irqsave(&lock);
+    clock_known = true;
+    if (current < BOOT_STAGES)
+        records[current].start_ms = timer_uptime_ms();  /* watched from now */
+    spin_unlock_irqrestore(&lock, flags);
+    for (unsigned s = 0; s < BOOT_STAGES; s++)
+        log_ended((enum boot_stage)s);
+}
+
+/* --------------------------------------------------------- the stages -- */
+
+static void read_options(void)
+{
+    options_read = true;
+    const char *cmdline = boot_info()->cmdline;
+    fail_stage = boot_stage_from_option(cmdline, "fail");
+    stall_stage = boot_stage_from_option(cmdline, "stall");
+    if ((fail_stage < BOOT_STAGES || stall_stage < BOOT_STAGES) &&
+        boot_policy_built() == BOOT_POLICY_RELEASE) {
+        klog_warn("Boot stage: 'bootstage.fail' and 'bootstage.stall' ignored - a release "
+                  "build does not test its boot");
+        fail_stage = stall_stage = BOOT_STAGES;
+    }
+}
+
+void boot_stage_begin(enum boot_stage stage)
+{
+    uint64_t t = now_tsc();
+    if (origin_tsc == 0)
+        origin_tsc = t;
+    enum boot_stage ended;
+    uint64_t flags = spin_lock_irqsave(&lock);
+    ended = current;
+    if (ended < BOOT_STAGES)
+        records[ended].end_tsc = t;
+    if ((unsigned)stage < BOOT_STAGES) {
+        records[stage].start_tsc = t;
+        records[stage].start_ms = clock_known ? timer_uptime_ms() : 0;
+    }
+    current = stage;
+    spin_unlock_irqrestore(&lock, flags);
+    if (ended < BOOT_STAGES && clock_known)
+        log_ended(ended);
+    if ((unsigned)stage >= BOOT_STAGES || stage == BOOT_STAGE_EARLY)
+        return;                         /* the boot info isn't there before */
+
+    if (!options_read)
+        read_options();
+    if (stage == stall_stage) {
+        if (clock_known && stage >= BOOT_STAGE_PROCESSORS) {
+            uint32_t ms = stages[stage].deadline_ms + 3000;
+            klog_info("Boot stage: %s stalls for %u ms (bootstage.stall)", stages[stage].name,
+                      ms);
+            thread_sleep_ms(ms);
+        } else {
+            klog_warn("Boot stage: %s can't stall - only stages from 'processors' on can",
+                      stages[stage].name);
+        }
+    }
+    if (stage == fail_stage)
+        boot_stage_fail("it was made to fail (bootstage.fail)");
+}
+
+void boot_stage_fail(const char *format, ...)
+{
+    enum boot_stage s = current;
+    if ((unsigned)s >= BOOT_STAGES)
+        return;
+    char problem[sizeof records[0].problem];
+    va_list args;
+    va_start(args, format);
+    kvsnprintf(problem, sizeof problem, format, args);
+    va_end(args);
+
+    uint64_t flags = spin_lock_irqsave(&lock);
+    records[s].failed = true;
+    if (records[s].problem[0] == '\0')
+        strlcpy(records[s].problem, problem, sizeof records[s].problem);
+    spin_unlock_irqrestore(&lock, flags);
+
+    const struct boot_stage_info *i = &stages[s];
+    switch (i->class) {
+    case BOOT_STAGE_FATAL:
+        panic("boot stage '%s' failed: %s", i->name, problem);
+    case BOOT_STAGE_RECOVERABLE:
+        klog_fail("Boot stage: %s FAILED - %s. No services start: the rescue console opens "
+                  "instead", i->name, problem);
+        if (rescue_reason[0] == '\0')
+            ksnprintf(rescue_reason, sizeof rescue_reason, "boot stage '%s' failed: %s",
+                      i->name, problem);
+        break;
+    case BOOT_STAGE_OPTIONAL:
+        klog_warn("Boot stage: %s failed - %s. The boot goes on without it", i->name, problem);
+        break;
+    }
+}
+
+uint64_t boot_stage_total_ms(void)
+{
+    uint64_t last = 0;
+    uint64_t flags = spin_lock_irqsave(&lock);
+    for (unsigned s = 0; s < BOOT_STAGES; s++)
+        if (records[s].end_tsc > last)
+            last = records[s].end_tsc;
+    spin_unlock_irqrestore(&lock, flags);
+    return clock_known ? boot_stage_tsc_to_ms(origin_tsc, last, tsc_hz) : 0;
+}
+
+const char *boot_stage_rescue_reason(void)
+{
+    return rescue_reason[0] != '\0' ? rescue_reason : NULL;
+}
+
+bool boot_stage_watch(uint64_t now_ms, const char *boot_thread_wait, char *out, size_t size,
+                      uint64_t *seconds)
+{
+    uint64_t flags = spin_lock_irqsave(&lock);
+    enum boot_stage s = current;
+    bool report = false;
+    uint64_t start_ms = 0;
+    if (s < BOOT_STAGES && clock_known && !records[s].overdue_reported &&
+        boot_stage_overdue(s, records[s].start_ms, now_ms)) {
+        records[s].overdue_reported = true;
+        start_ms = records[s].start_ms;
+        report = true;
+    }
+    spin_unlock_irqrestore(&lock, flags);
+    if (!report)
+        return false;
+    const struct boot_stage_info *i = &stages[s];
+    uint64_t ran_ms = now_ms - start_ms;
+    *seconds = ran_ms / 1000;
+    /* Short: it is a watchdog event (96 characters). `boot_thread_wait`
+     * comes quoted when it is a wait queue's name. */
+    if (boot_thread_wait != NULL && boot_thread_wait[0] != '\0')
+        ksnprintf(out, size, "boot stage '%s' late: %lu.%lus, deadline %us; main waits for %s",
+                  i->name, *seconds, ran_ms % 1000 / 100, i->deadline_ms / 1000,
+                  boot_thread_wait);
+    else
+        ksnprintf(out, size, "boot stage '%s' late: %lu.%lus, deadline %us; main is running",
+                  i->name, *seconds, ran_ms % 1000 / 100, i->deadline_ms / 1000);
+    return true;
+}

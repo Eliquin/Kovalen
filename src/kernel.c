@@ -68,6 +68,7 @@
 #include "lib/klog.h"
 #include "boot/boot_screen.h"
 #include "boot/boot_timing.h"
+#include "boot/boot_stage.h"
 #include "arch/x86_64/cpu_info.h"
 #include "input/keymap.h"
 #include "fs/vfs.h"
@@ -481,7 +482,7 @@ static void log_processors(void)
         klog_info("Multiprocessing: 1 processor runs threads");
     }
     if (problem != NULL)
-        klog_warn("Multiprocessing: %s", problem);
+        boot_stage_fail("%s", problem);         /* optional: fewer processors */
 }
 
 /* Progress bar steps: how far the boot is, and what it is doing. */
@@ -494,6 +495,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     klog_ok("Kernel stack: %d KiB, with a guard page below it",
             BOOT_STACK_PAGES * (int)PAGE_SIZE / 1024);
 
+    boot_stage_begin(BOOT_STAGE_BOOT_FILES);
     /* Function names for crash reports come from kernel.elf's symbol
      * table, which the bootloader handed us (lib/elf_symbols.h). Keep a
      * copy NOW: the next step gives the bootloader's memory away. */
@@ -514,6 +516,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
      * in the bootloader's memory, which is about to be given back. Move
      * them into the kernel first (they wait there until the scheduler
      * runs; see smp.h). */
+    boot_stage_begin(BOOT_STAGE_HANDOVER);
     STEP(22, "Taking over the other processors");
     uint32_t processors = 1;
     bool all_parked = smp_park_others(&processors);
@@ -544,6 +547,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
 
     /* From here on, this code is thread 1 ("main"); later it becomes the
      * session. Nothing switches threads until the timer starts ticking. */
+    boot_stage_begin(BOOT_STAGE_SCHEDULER);
     STEP(32, "Starting the scheduler");
     sched_init(boot_stack, BOOT_STACK_PAGES);
     klog_ok("Scheduler: threads take turns every %d ms", SCHED_SLICE_MS);
@@ -556,6 +560,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     timer_init();
     klog_ok("Timer: %d ticks per second", TIMER_HZ);
     klog_detail("Ticks from the %s", timer_description());
+    boot_stage_clock_ready();           /* the stages so far get their times */
 
     STEP(40, "Reading the real-time clock");
     rtc_init();
@@ -586,13 +591,22 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     interrupts_enable();
     klog_ok("Interrupts enabled: multitasking is on");
 
+    /* The watchdog: throttling, machine checks, lockups, hung threads,
+     * interrupt storms, NVMe warnings - logged, never acted on. As soon
+     * as the scheduler and the timer can carry it, so that a driver that
+     * hangs while it starts, or a boot stage past its deadline, is
+     * reported too (boot/boot_stage.h). */
+    watchdog_start();
+
     /* The other processors: each gets its own local timer and idle
      * thread, and from then on takes threads from the run queue. */
+    boot_stage_begin(BOOT_STAGE_PROCESSORS);
     STEP(52, "Starting the other processors");
     log_processors();
 
     /* Keyboard and mouse. Their setup waits for the devices' answers
      * (with time limits), so it needs the timer ticking. */
+    boot_stage_begin(BOOT_STAGE_CORE_DRIVERS);
     STEP(55, "Detecting the keyboard and mouse");
     input_devices_init();
 
@@ -615,6 +629,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
 
     /* USB keyboards and mice: a thread per controller sets it up and
      * serves it, so the boot doesn't wait for the devices. */
+    boot_stage_begin(BOOT_STAGE_DEVICES);
     STEP(74, "Starting the USB controllers");
     if (xhci_init() == 0)
         klog_info("No USB 3 (xHCI) controller: USB keyboards and mice won't work");
@@ -624,6 +639,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     STEP(76, "Starting the sound card");
     audio_init();
 
+    boot_stage_begin(BOOT_STAGE_STORAGE);
     STEP(78, "Starting the disk controllers");
     block_init();
     size_t sata = ahci_init();
@@ -633,11 +649,13 @@ __attribute__((noreturn)) static void kmain_phase2(void)
 
     /* [net] Network adapters, and the stack that asks for an address
      * (DHCP) in the background: the boot doesn't wait for the network. */
+    boot_stage_begin(BOOT_STAGE_NETWORK);
     STEP(84, "Starting the network adapters");
     net_init();
     netdev_init();
 
     /* Files: /, /bin and /tmp, then the FAT32 volumes on the disks. */
+    boot_stage_begin(BOOT_STAGE_FILE_SYSTEMS);
     STEP(88, "Setting up the file system");
     accounts_init();                    /* root, until the disk has more */
     signal_init();                      /* polite stops that turn into kills */
@@ -656,15 +674,21 @@ __attribute__((noreturn)) static void kmain_phase2(void)
 
     /* Every driver has had its chance to claim its device: the devices
      * nobody claimed lose their access to memory. */
+    boot_stage_begin(BOOT_STAGE_SECURITY);
     STEP(98, "Locking down DMA");
     iommu_lockdown();
+    boot_stage_begin(BOOT_STAGES);              /* the kernel's part is done */
 
-    /* The watchdog: throttling, machine checks, lockups, hung threads,
-     * interrupt storms, NVMe warnings - logged, never acted on. */
-    watchdog_start();
     rtc_align_start();                          /* K104 */
 
-    klog_ok("Boot complete in %lu ms", timer_uptime_ms());
+    /* The timer's uptime starts when the timer does; the stages count
+     * from the kernel's first instruction, which is the honest total. */
+    uint64_t since_start = boot_stage_total_ms();
+    if (since_start > 0)
+        klog_ok("Boot complete in %lu ms (%lu ms from the kernel's first instruction)",
+                timer_uptime_ms(), since_start);
+    else
+        klog_ok("Boot complete in %lu ms", timer_uptime_ms());
     boot_step_reached(BOOT_STEP_KERNEL_READY);
 
     /* The summary stays on the console for the shell. */
@@ -745,6 +769,14 @@ static void start_process_one(void)
         session_rescue(reason);
         return;
     }
+    /* A recoverable boot stage failed (boot/boot_stage.h): the kernel
+     * runs, but not well enough to hand the machine to the services. */
+    const char *stage = boot_stage_rescue_reason();
+    if (stage != NULL) {
+        klog_fail("Init: not started - a boot stage failed");
+        session_rescue(stage);
+        return;
+    }
     if (boot_cmdline_has("initk=off")) {
         klog_warn("Init: initk=off: no services this boot");
         session_rescue("the boot menu said initk=off: no services were started");
@@ -788,6 +820,7 @@ void kmain(void)
     /* Before anything can fault (K139): Limine leaves the interrupt table
      * undefined, and a fault without one is a silent black screen. */
     idt_init_early();
+    boot_stage_begin(BOOT_STAGE_EARLY);         /* the stages' time starts here */
 
     /* 1. Serial port first: our debug output, even if the screen fails. */
     serial_init();
@@ -843,6 +876,7 @@ void kmain(void)
     log_cpu_tables();
 
     /* 5. Memory. */
+    boot_stage_begin(BOOT_STAGE_MEMORY);
     STEP(12, "Setting up physical memory");
     pmm_setup();
     log_physical_memory();

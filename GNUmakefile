@@ -561,6 +561,13 @@ test-boot-policy: kovalen-release.iso kovalen.iso \
 test: test-boot-policy
 .PHONY: test-boot-policy
 
+# The kernel's boot stages, each made to fail or to stall (tests/boot-stage-test.sh).
+test-boot-stages: kovalen-release.iso kovalen.iso \
+                  | $(if $(filter test,$(MAKECMDGOALS)),test-boot-policy)
+	tests/boot-stage-test.sh
+test: test-boot-stages
+.PHONY: test-boot-stages
+
 # Host-side fuzzing of the disk, partition, USB and ELF parsers; adds
 # fuzz-check-storage to `make test` and the `make fuzz` target.
 include tools/fuzz/storage/fuzz.mk

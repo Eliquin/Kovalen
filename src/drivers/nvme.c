@@ -711,8 +711,12 @@ static bool setup(const struct pci_device *pci)
     disk_count++;
     uint32_t version = rd32(n, REG_VS);
     n->version = version;
-    if (disks_listed < NVME_DISKS_MAX)
-        disks[disks_listed++] = n;
+    /* Published last: nvme_describe (the watchdog, on another CPU) reads
+     * disks[i] only below disks_listed. */
+    if (disks_listed < NVME_DISKS_MAX) {
+        disks[disks_listed] = n;
+        __atomic_store_n(&disks_listed, disks_listed + 1, __ATOMIC_RELEASE);
+    }
     char size[16];
     format_size(d->sectors * SECTOR_SIZE, size, sizeof size);
     klog_ok("NVMe %u.%u SSD at %02x:%02x.%u: %s \"%s\", %s%s", version >> 16,
@@ -837,7 +841,7 @@ static void refresh_health(struct nvme *n)
 
 int nvme_describe(size_t index, struct hwinfo_nvme *out)
 {
-    if (index >= disks_listed)
+    if (index >= __atomic_load_n(&disks_listed, __ATOMIC_ACQUIRE))
         return -ENODEV;
     struct nvme *n = disks[index];
     mutex_lock(&n->lock);

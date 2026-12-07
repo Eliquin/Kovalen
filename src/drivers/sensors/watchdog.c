@@ -114,6 +114,7 @@
  */
 #include <stdarg.h>
 #include "drivers/sensors/watchdog.h"
+#include "boot/boot_stage.h"
 #include "drivers/sensors/sensors.h"
 #include "drivers/nvme.h"
 #include "arch/x86_64/cpu.h"
@@ -720,9 +721,12 @@ static bool idle_wait(const char *name)
     return false;
 }
 
+static size_t waits_count;             /* round_lock: waits[] filled */
+
 static void check_hung(uint64_t now_ms)
 {
     size_t n = thread_wait_snapshot(waits, WAITS_MAX);
+    waits_count = n < WAITS_MAX ? n : WAITS_MAX;
     for (uint32_t j = 0; j < waiting_count; j++)
         waiting[j].present = false;
     for (size_t i = 0; i < n; i++) {
@@ -762,6 +766,30 @@ static void check_hung(uint64_t now_ms)
         if (waiting[j].present)
             waiting[kept++] = waiting[j];
     waiting_count = kept;
+}
+
+/* ---------------------------------------------------- the boot's stages -- */
+
+/* A boot stage past its deadline (boot/boot_stage.h): reported once, with
+ * what the boot thread ("main") waits for. Uses check_hung's snapshot. */
+static void check_boot_stage(uint64_t now_ms)
+{
+    const char *wait = NULL;                    /* not blocked: it runs */
+    char quoted[40];
+    for (size_t i = 0; i < waits_count; i++)
+        if (waits[i].kernel && strcmp(waits[i].name, "main") == 0) {
+            if (waits[i].wait[0] != '\0') {
+                ksnprintf(quoted, sizeof quoted, "'%s'", waits[i].wait);
+                wait = quoted;
+            } else {
+                wait = waits[i].has_deadline ? "a timer (asleep)" : "something unnamed";
+            }
+            break;
+        }
+    char text[sizeof ((struct hwinfo_wd_event *)0)->text];
+    uint64_t seconds;
+    if (boot_stage_watch(now_ms, wait, text, sizeof text, &seconds))
+        record(HWINFO_WD_HUNG, HWINFO_WD_NO_CPU, seconds, 1, "%s", text);
 }
 
 /* ----------------------------------------------------- interrupt storms -- */
@@ -856,6 +884,7 @@ static void round_locked(void)
     check_throttle();
     check_mca();
     check_hung(now_ms);
+    check_boot_stage(now_ms);
     check_storms(now_ms);
     check_nvme(now_ms);
     rounds++;

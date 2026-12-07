@@ -288,3 +288,41 @@ starts and keeps `securityk` and `sessionk`; the kernel's keeper thread
 and its session thread are gone. Kept for later: socket activation,
 timers, resource limits per service, services from the disk (they come
 from the boot image only, so the hash check covers them).
+
+## 11. Before process 1: the kernel's boot stages
+
+Process 1 times every service; the kernel's own start, before it, is cut
+into stages the same way (`src/boot/boot_stage.h`): early, memory, boot
+files, handover, scheduler, processors, core drivers, devices, storage,
+network, file systems, security. Each is logged when it ends, timed from
+the kernel's first instruction (the CPU's time-stamp counter, so even
+the stages before the timer runs get times):
+
+```
+Boot stage: storage - 9 ms (from 790 to 799 ms)
+Boot complete in 294 ms (854 ms from the kernel's first instruction)
+```
+
+Each has a deadline, far above what a working machine takes, and a
+class that is the answer when it fails - as the services' classes:
+
+| Class | Stages | When it fails |
+|---|---|---|
+| fatal | early, memory, handover, scheduler | a kernel crash report naming the stage |
+| recoverable | boot files, file systems, security | no services: the rescue console, with the stage's reason |
+| optional | processors, core drivers, devices, storage, network | logged, the boot goes on without it |
+
+The watchdog starts as soon as the scheduler and the timer can carry it -
+right after interrupts are on, before the other processors and the
+drivers - so a stage still running past its deadline is reported while
+it runs, with what the boot thread waits for (`Watchdog: boot stage
+'storage' late: 30.4s, deadline 30s; main waits for 'ahci'`), and a
+driver that hangs while it starts is seen, not just a frozen progress
+bar. A stage that ends late is logged as late.
+
+`bootstage.fail=<stage>` and `bootstage.stall=<stage>` (the words are the
+names without spaces: `filesystems`, `coredrivers`, ...) make a stage
+fail or overrun its deadline, to test the answers; a release build
+ignores them. `make test-boot-stages` (`tests/boot-stage-test.sh`) boots
+each answer; the KTESTs in `src/boot/boot_stage_test.c` check the table,
+the arithmetic and this boot's stages.
