@@ -133,6 +133,32 @@ void icon_settings(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, ui
              8.0f + teeth[i][0] * 7.0f, 8.0f + teeth[i][1] * 7.0f, 1.8f);
 }
 
+void icon_services(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color)
+{
+    /* Two small cogs side by side: things that run by themselves. */
+    gfx_draw_circle(s, SX(5.5f), SY(10.0f), (float)size * 3.0f / 16.0f, 1.3f, color);
+    gfx_draw_circle(s, SX(11.5f), SY(5.0f), (float)size * 2.4f / 16.0f, 1.3f, color);
+    LINE(5.5f, 5.0f, 5.5f, 6.4f, 1.6f);
+    LINE(5.5f, 13.6f, 5.5f, 15.0f, 1.6f);
+    LINE(1.0f, 10.0f, 2.4f, 10.0f, 1.6f);
+    LINE(8.6f, 10.0f, 10.0f, 10.0f, 1.6f);
+    LINE(11.5f, 1.0f, 11.5f, 2.2f, 1.6f);
+    LINE(14.5f, 5.0f, 15.5f, 5.0f, 1.6f);
+}
+
+void icon_startup(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color)
+{
+    /* A speedometer: a half circle with a needle - "starts with you". */
+    static const float arc[][2] = {
+        { 1.5f, 12.0f }, { 2.4f, 8.2f }, { 4.8f, 5.3f }, { 8.0f, 4.2f },
+        { 11.2f, 5.3f }, { 13.6f, 8.2f }, { 14.5f, 12.0f },
+    };
+    for (size_t i = 1; i < sizeof arc / sizeof arc[0]; i++)
+        LINE(arc[i - 1][0], arc[i - 1][1], arc[i][0], arc[i][1], 1.3f);
+    LINE(8.0f, 12.0f, 11.5f, 7.5f, 1.5f);
+    gfx_fill_circle(s, SX(8.0f), SY(12.0f), (float)size * 1.3f / 16.0f, color);
+}
+
 void icon_menu(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color)
 {
     for (int i = 0; i < 3; i++)

@@ -12,8 +12,12 @@
  * What is checked: the ring buffers, CPU deltas, rates and graph scales,
  * which graph sample is under the pointer, sorting and searching (all
  * thirteen columns), the column chooser and its layout, process trees,
- * which menu items apply, the memory composition bar, and every number
- * format. The exit code is
+ * which menu items apply, the memory composition bar, every number
+ * format; the Processes page's groups (whose is what, the grouped and
+ * folded views, the kernel's line), the Services page's list built from
+ * initk's answers (damaged ones too) and which buttons it offers, and the
+ * startup apps' list (command lines, what may never start, writing it,
+ * reading it back - hand-damaged entries included - and saving it). The exit code is
  * the number of failed checks (0 = all passed), and the kernel test suite
  * (src/proc/taskman_test.c) runs this.
  */
@@ -831,6 +835,379 @@ static void test_formatting(void)
     CHECK_STR(text, "52:54:00:12:34:ab");
 }
 
+/* ------------------------------------------------------------- groups -- */
+
+static struct proc_row group_row(int64_t pid, const char *name, uint32_t uid, uint32_t flags,
+                                uint32_t cpu)
+{
+    struct proc_row r;
+    memset(&r, 0, sizeof r);
+    r.pid = pid;
+    strlcpy(r.name, name, sizeof r.name);
+    r.uid = uid;
+    r.flags = flags;
+    r.cpu_permille = cpu;
+    r.threads = 1;
+    r.user = "";
+    return r;
+}
+
+static void test_groups(void)
+{
+    /* Who is whose, for alice (uid 1000). */
+    struct proc_row init = group_row(1, "initk", 0, PROCESS_ENTRY_INIT, 0);
+    struct proc_row service = group_row(3, "netk", 100, PROCESS_ENTRY_SERVICE, 0);
+    struct proc_row service_as_alice = group_row(4, "oddk", 1000, PROCESS_ENTRY_SERVICE, 0);
+    struct proc_row login = group_row(5, "login", UID_NOBODY_ID, 0, 0);
+    struct proc_row root_shell = group_row(6, "shell", 0, 0, 0);
+    struct proc_row mine = group_row(7, "notepad", 1000, 0, 0);
+    struct proc_row bobs = group_row(8, "paint", 1001, 0, 0);
+    struct proc_row account = group_row(9, "helper", 999, 0, 0);
+    CHECK_EQ(process_group(&init, 1000), GROUP_SYSTEM);
+    CHECK_EQ(process_group(&service, 1000), GROUP_SYSTEM);
+    CHECK_EQ(process_group(&service_as_alice, 1000), GROUP_SYSTEM);   /* a service anyway */
+    CHECK_EQ(process_group(&login, 1000), GROUP_SYSTEM);
+    CHECK_EQ(process_group(&root_shell, 1000), GROUP_SYSTEM);
+    CHECK_EQ(process_group(&mine, 1000), GROUP_USER);
+    CHECK_EQ(process_group(&bobs, 1000), GROUP_OTHER);
+    CHECK_EQ(process_group(&account, 1000), GROUP_SYSTEM);
+    /* For root: its own programs that are not services are "yours";
+     * process 1 and the services stay the system's. */
+    CHECK_EQ(process_group(&root_shell, 0), GROUP_USER);
+    CHECK_EQ(process_group(&init, 0), GROUP_SYSTEM);
+    CHECK_EQ(process_group(&service, 0), GROUP_SYSTEM);
+    CHECK_EQ(process_group(&mine, 0), GROUP_OTHER);
+    /* Unknown identity (UINT32_MAX): nothing is "yours". */
+    CHECK_EQ(process_group(&mine, UINT32_MAX), GROUP_OTHER);
+    CHECK_STR(group_title(GROUP_SYSTEM), "Kovalen processes");
+    CHECK_STR(group_key(GROUP_USER), "yours");
+
+    /* The grouped view, pid order in, sorted by CPU (descending) within
+     * each group. */
+    static struct proc_row rows[8];
+    rows[0] = init;
+    rows[1] = group_row(3, "netk", 100, PROCESS_ENTRY_SERVICE, 50);
+    rows[2] = group_row(5, "login", UID_NOBODY_ID, 0, 10);
+    rows[3] = group_row(7, "notepad", 1000, 0, 20);
+    rows[4] = group_row(8, "paint", 1001, 0, 0);
+    rows[5] = group_row(10, "spin", 1000, 0, 300);
+    rows[6] = group_row(11, "files", 1000, 0, 20);
+    static uint16_t view[VIEW_MAX];
+    size_t counts[GROUP_COUNT];
+    size_t n = build_grouped_view(rows, 7, "", COLUMN_CPU, true, 1000, 0, true, view, counts);
+    /* Yours: header, spin (300), notepad (20), files (20: pid order kept);
+     * Kovalen: header, kernel, netk, login, initk; others: header, paint. */
+    CHECK_EQ(n, 11);
+    CHECK_EQ(view[0], VIEW_HEADER(GROUP_USER));
+    CHECK_EQ(view[1], 5);
+    CHECK_EQ(view[2], 3);
+    CHECK_EQ(view[3], 6);
+    CHECK_EQ(view[4], VIEW_HEADER(GROUP_SYSTEM));
+    CHECK_EQ(view[5], VIEW_KERNEL);
+    CHECK_EQ(view[6], 1);
+    CHECK_EQ(view[7], 2);
+    CHECK_EQ(view[8], 0);
+    CHECK_EQ(view[9], VIEW_HEADER(GROUP_OTHER));
+    CHECK_EQ(view[10], 4);
+    CHECK_EQ(counts[GROUP_USER], 3);
+    CHECK_EQ(counts[GROUP_SYSTEM], 4);         /* the kernel's line counts */
+    CHECK_EQ(counts[GROUP_OTHER], 1);
+    CHECK(VIEW_IS_ROW(view[1]) && !VIEW_IS_ROW(view[0]) && !VIEW_IS_ROW(view[5]));
+    CHECK(VIEW_IS_HEADER(view[4]) && !VIEW_IS_HEADER(view[5]) && !VIEW_IS_HEADER(view[1]));
+    CHECK_EQ(VIEW_GROUP(view[9]), GROUP_OTHER);
+    /* Ascending by name within the groups. */
+    n = build_grouped_view(rows, 7, "", COLUMN_NAME, false, 1000, 0, false, view, NULL);
+    CHECK_EQ(n, 10);
+    CHECK_EQ(view[1], 6);                       /* files, notepad, spin */
+    CHECK_EQ(view[2], 3);
+    CHECK_EQ(view[3], 5);
+    CHECK_EQ(view[4], VIEW_HEADER(GROUP_SYSTEM));
+    CHECK_EQ(view[5], 0);                       /* initk, login, netk: no kernel line */
+    /* Folding Kovalen keeps its header only; the others are untouched. */
+    n = build_grouped_view(rows, 7, "", COLUMN_PID, false, 1000, 1u << GROUP_SYSTEM, true,
+                           view, counts);
+    CHECK_EQ(n, 7);
+    CHECK_EQ(view[4], VIEW_HEADER(GROUP_SYSTEM));
+    CHECK_EQ(view[5], VIEW_HEADER(GROUP_OTHER));
+    CHECK_EQ(counts[GROUP_SYSTEM], 4);         /* still counted while folded */
+    /* A filter: groups without a match get no header; "kern" finds the
+     * kernel's line. */
+    n = build_grouped_view(rows, 7, "pai", COLUMN_PID, false, 1000, 0, true, view, NULL);
+    CHECK_EQ(n, 2);
+    CHECK_EQ(view[0], VIEW_HEADER(GROUP_OTHER));
+    CHECK_EQ(view[1], 4);
+    n = build_grouped_view(rows, 7, "KERN", COLUMN_PID, false, 1000, 0, true, view, NULL);
+    CHECK_EQ(n, 2);
+    CHECK_EQ(view[1], VIEW_KERNEL);
+    CHECK_EQ(build_grouped_view(rows, 7, "zzz", COLUMN_PID, false, 1000, 0, true, view, NULL),
+             0);
+    /* Only one person: no "others" header at all. */
+    n = build_grouped_view(rows, 4, "", COLUMN_PID, false, 1000, 0, false, view, counts);
+    CHECK_EQ(counts[GROUP_OTHER], 0);
+    for (size_t i = 0; i < n; i++)
+        CHECK(view[i] != VIEW_HEADER(GROUP_OTHER));
+
+    /* The kernel's line: busy minus the programs, never below 0. */
+    struct kernel_line k;
+    struct memory_stats mem;
+    memset(&mem, 0, sizeof mem);
+    mem.kernel_heap = 4u << 20;
+    mem.page_tables = 1u << 20;
+    kernel_line_compute(rows, 7, 500, 20, &mem, &k);
+    CHECK_EQ(k.cpu_permille, 500 - 400);
+    CHECK_EQ(k.threads, 20 - 7);
+    CHECK_EQ(k.memory_bytes, 5u << 20);
+    kernel_line_compute(rows, 7, 100, 3, NULL, &k);
+    CHECK_EQ(k.cpu_permille, 0);                /* the programs' share was more */
+    CHECK_EQ(k.threads, 0);
+    CHECK_EQ(k.memory_bytes, 0);
+}
+
+/* ----------------------------------------------------------- services -- */
+
+static void test_services(void)
+{
+    static struct init_service_brief b[6];
+    static struct init_service_status st[6];
+    static int errs[6];
+    static struct service_row rows[SERVICES_MAX];
+    memset(b, 0, sizeof b);
+    memset(st, 0, sizeof st);
+    memset(errs, 0, sizeof errs);
+    strlcpy(b[0].name, "accountk", sizeof b[0].name);
+    b[0].state = INIT_STATE_READY;
+    b[0].flags = INIT_SERVICE_CRITICAL | INIT_SERVICE_PROTECTED | INIT_SERVICE_ACCOUNTS;
+    strlcpy(st[0].name, "accountk", sizeof st[0].name);
+    strlcpy(st[0].description, "The accounts\nand passwords", sizeof st[0].description);
+    strlcpy(st[0].user, "accountk", sizeof st[0].user);
+    st[0].pid = 3;
+    st[0].state = INIT_STATE_READY;
+    st[0].flags = b[0].flags;
+    /* A name that never ends in its field: dropped. */
+    memset(b[1].name, 'a', sizeof b[1].name);
+    /* A name no service can have: dropped. */
+    strlcpy(b[2].name, "../etc", sizeof b[2].name);
+    /* netk: its STATUS failed - the LIST's line stays. */
+    strlcpy(b[3].name, "netk", sizeof b[3].name);
+    b[3].state = INIT_STATE_STARTING;
+    b[3].restarts = 2;
+    errs[3] = -ETIMEDOUT;
+    /* accountk again: dropped. */
+    b[4] = b[0];
+    /* sessionk: failed, with its reason; the STATUS (newer) says failed
+     * while the LIST said waiting. */
+    strlcpy(b[5].name, "sessionk", sizeof b[5].name);
+    b[5].state = INIT_STATE_WAITING;
+    strlcpy(st[5].name, "sessionk", sizeof st[5].name);
+    st[5].state = INIT_STATE_FAILED;
+    st[5].pid = -4;                             /* nonsense: no process */
+    strlcpy(st[5].why, "crashed 3 times in 60 s", sizeof st[5].why);
+    memset(st[5].user, 'r', sizeof st[5].user); /* not ended: cut, not overrun */
+    size_t n = services_build(b, 6, st, errs, rows, SERVICES_MAX);
+    CHECK_EQ(n, 3);
+    CHECK_STR(rows[0].name, "accountk");
+    CHECK_STR(rows[0].user, "accountk");
+    CHECK_STR(rows[0].description, "The accounts?and passwords");
+    CHECK_EQ(rows[0].pid, 3);
+    CHECK(rows[0].detailed);
+    CHECK_STR(rows[1].name, "netk");
+    CHECK(!rows[1].detailed);
+    CHECK_EQ(rows[1].state, INIT_STATE_STARTING);
+    CHECK_EQ(rows[1].restarts, 2);
+    CHECK_STR(rows[1].user, "");
+    CHECK_STR(rows[2].name, "sessionk");
+    CHECK_EQ(rows[2].state, INIT_STATE_FAILED);
+    CHECK_EQ(rows[2].pid, 0);
+    CHECK_EQ(strlen(rows[2].user), INIT_SERVICE_NAME_SIZE - 1);
+    char text[200];
+    service_state_text(&rows[2], text, sizeof text);
+    CHECK_STR(text, "failed: crashed 3 times in 60 s");
+    service_state_text(&rows[0], text, sizeof text);
+    CHECK_STR(text, "ready");
+    /* A STATUS about another service is not taken for this one. */
+    strlcpy(st[3].name, "accountk", sizeof st[3].name);
+    errs[3] = 0;
+    n = services_build(b, 6, st, errs, rows, SERVICES_MAX);
+    CHECK(!rows[1].detailed);
+    /* No room: at most `max`. */
+    CHECK_EQ(services_build(b, 6, st, errs, rows, 1), 1);
+    CHECK_EQ(services_build(b, 6, NULL, NULL, rows, SERVICES_MAX), 3);
+
+    /* What the buttons offer. */
+    struct service_context c = { .init_up = true, .we_are_root = true, .has_row = true,
+                                 .state = INIT_STATE_READY, .flags = 0 };
+    char why[96];
+    CHECK(!service_action_allowed(SERVICE_START, &c, why, sizeof why));
+    CHECK_STR(why, "It is running already");
+    CHECK(service_action_allowed(SERVICE_STOP, &c, why, sizeof why));
+    CHECK(service_action_allowed(SERVICE_RESTART, &c, why, sizeof why));
+    c.flags = INIT_SERVICE_PROTECTED;           /* root included: no */
+    CHECK(!service_action_allowed(SERVICE_STOP, &c, why, sizeof why));
+    CHECK_STR(why, "It is protected: nobody may stop it, root included");
+    CHECK(!service_action_allowed(SERVICE_RESTART, &c, why, sizeof why));
+    c.state = INIT_STATE_FAILED;
+    CHECK(service_action_allowed(SERVICE_START, &c, why, sizeof why));   /* starting: yes */
+    c.flags = 0;
+    c.we_are_root = false;                      /* a person: initk's rule */
+    CHECK(!service_action_allowed(SERVICE_START, &c, why, sizeof why));
+    CHECK_STR(why, "Only root may start, stop or restart services");
+    CHECK(!service_action_allowed(SERVICE_RESTART, &c, why, sizeof why));
+    c.we_are_root = true;
+    c.flags = INIT_SERVICE_LEFT_OUT;
+    CHECK(!service_action_allowed(SERVICE_START, &c, why, sizeof why));
+    c.flags = 0;
+    c.state = INIT_STATE_STOPPED;
+    CHECK(!service_action_allowed(SERVICE_STOP, &c, why, sizeof why));
+    CHECK(service_action_allowed(SERVICE_START, &c, why, sizeof why));
+    c.has_row = false;
+    CHECK(!service_action_allowed(SERVICE_START, &c, why, sizeof why));
+    c.has_row = true;
+    c.init_up = false;
+    CHECK(!service_action_allowed(SERVICE_START, &c, why, sizeof why));
+    CHECK_EQ(service_action_op(SERVICE_RESTART), INIT_MSG_RESTART);
+    CHECK_STR(service_action_verb(SERVICE_STOP), "stop");
+    /* initk's answers, in words. */
+    service_error_text(SERVICE_STOP, "accountk", INIT_SERVICE_PROTECTED, -EPERM, text,
+                       sizeof text);
+    CHECK(strstr(text, "protected") != NULL);
+    service_error_text(SERVICE_STOP, "netk", 0, -EPERM, text, sizeof text);
+    CHECK_STR(text, "initk refused: only root may stop a service.");
+    service_error_text(SERVICE_START, "netk", 0, -EALREADY, text, sizeof text);
+    CHECK_STR(text, "netk is already running; nothing to do.");
+    service_error_text(SERVICE_RESTART, "netk", 0, 0, text, sizeof text);
+    CHECK_STR(text, "Asked initk to restart netk.");
+}
+
+/* -------------------------------------------------------- startup apps -- */
+
+static void test_startup(void)
+{
+    struct startup_entry e;
+    char why[160];
+    memset(&e, 0, sizeof e);
+    /* Command lines. */
+    CHECK_EQ(startup_parse_command("  notepad  /home/a/todo.txt ", &e, why, sizeof why), 0);
+    CHECK_STR(e.program, "notepad");
+    CHECK_EQ(e.argument_count, 1);
+    CHECK_STR(e.arguments[0], "/home/a/todo.txt");
+    CHECK_EQ(startup_parse_command("paint \"/home/a/my picture.png\" x", &e, why, sizeof why), 0);
+    CHECK_EQ(e.argument_count, 2);
+    CHECK_STR(e.arguments[0], "/home/a/my picture.png");
+    char text[STARTUP_COMMAND_MAX];
+    startup_command_text(&e, text, sizeof text);
+    CHECK_STR(text, "paint \"/home/a/my picture.png\" x");
+    CHECK(startup_parse_command("paint \"open", &e, why, sizeof why) < 0);
+    CHECK(startup_parse_command("   ", &e, why, sizeof why) < 0);
+    CHECK(startup_parse_command("a 1 2 3 4 5 6 7", &e, why, sizeof why) < 0);
+    /* What may never be a startup app, or not run as written. */
+    CHECK(startup_parse_command("desktop", &e, why, sizeof why) < 0);
+    CHECK(strstr(why, "part of the system") != NULL);
+    CHECK(startup_parse_command("/bin/sessionk", &e, why, sizeof why) < 0);
+    CHECK(startup_parse_command("initk", &e, why, sizeof why) < 0);
+    CHECK(startup_parse_command("../bin/notepad", &e, why, sizeof why) < 0);
+    CHECK(startup_parse_command("/bin/../tmp/x", &e, why, sizeof why) < 0);
+    CHECK(startup_parse_command("/disk//x", &e, why, sizeof why) < 0);
+    CHECK(startup_parse_command("/disk/apps/", &e, why, sizeof why) < 0);
+    CHECK(startup_parse_command(".hidden", &e, why, sizeof why) < 0);
+    CHECK_EQ(startup_parse_command("/disk/apps/tool --go", &e, why, sizeof why), 0);
+    startup_program_path(e.program, text, sizeof text);
+    CHECK_STR(text, "/disk/apps/tool");
+    startup_program_path("notepad", text, sizeof text);
+    CHECK_STR(text, "/bin/notepad");
+    startup_default_name("calc", text, sizeof text);
+    CHECK_STR(text, "Calculator");
+    startup_default_name("/disk/apps/tool", text, sizeof text);
+    CHECK_STR(text, "tool");
+    const char *const *programs, *const *names;
+    CHECK(startup_known_apps(&programs, &names) >= 10);
+    CHECK_STR(programs[1], "notepad");
+
+    /* The list: written, read back, edited, removed - in memory first
+     * (a domain of its own, so nobody's real list is touched). */
+    struct settings *s = settings_open("taskmgr-selftest");
+    CHECK(s != NULL);
+    if (s == NULL)
+        return;
+    settings_remove_all(s);
+    static struct startup_entry list[STARTUP_MAX];
+    CHECK_EQ(startup_load(s, list, STARTUP_MAX), 0);
+    memset(&e, 0, sizeof e);
+    CHECK_EQ(startup_parse_command("notepad /home/a/b.txt", &e, why, sizeof why), 0);
+    startup_new_id(list, 0, e.program, e.id, sizeof e.id);
+    CHECK_STR(e.id, "notepad");
+    strlcpy(e.name, "Notes", sizeof e.name);
+    e.enabled = true;
+    CHECK_EQ(startup_store(s, &e), 0);
+    struct startup_entry second;
+    memset(&second, 0, sizeof second);
+    strlcpy(second.program, "/disk/My Apps/Tool.X", sizeof second.program);
+    size_t n = startup_load(s, list, STARTUP_MAX);
+    CHECK_EQ(n, 1);
+    startup_new_id(list, n, "notepad", second.id, sizeof second.id);
+    CHECK_STR(second.id, "notepad-2");
+    startup_new_id(list, n, second.program, second.id, sizeof second.id);
+    CHECK_STR(second.id, "tool-x");
+    second.enabled = false;
+    CHECK_EQ(startup_store(s, &second), 0);
+    /* Hand-written damage: a program that is not text, an id that can't
+     * be one, a section with no program. */
+    CHECK_EQ(settings_set_text(s, "app.broken", "program", "5", why, sizeof why), 0);
+    CHECK_EQ(settings_set_text(s, "app.UPPER", "program", "\"calc\"", why, sizeof why), 0);
+    CHECK_EQ(settings_set_text(s, "app.empty", "name", "\"Nothing\"", why, sizeof why), 0);
+    CHECK_EQ(settings_set_text(s, "other", "program", "\"calc\"", why, sizeof why), 0);
+    n = startup_load(s, list, STARTUP_MAX);
+    CHECK_EQ(n, 2);
+    CHECK_STR(list[0].id, "notepad");
+    CHECK_STR(list[0].name, "Notes");
+    CHECK_STR(list[0].program, "notepad");
+    CHECK_EQ(list[0].argument_count, 1);
+    CHECK_STR(list[0].arguments[0], "/home/a/b.txt");
+    CHECK(list[0].enabled);
+    CHECK_EQ(list[0].last_start, 0);
+    CHECK_STR(list[1].id, "tool-x");
+    CHECK_STR(list[1].name, "Tool.X");          /* no name given: the file's */
+    CHECK(!list[1].enabled);
+    /* The runner's results. */
+    list[0].last_start = 1765000000;
+    strlcpy(list[0].last_result, "started (process 41)", sizeof list[0].last_result);
+    list[0].last_ok = true;
+    list[0].last_pid = 41;
+    CHECK_EQ(startup_store_result(s, &list[0]), 0);
+    /* Too many arguments written by hand: loaded, but refused to run. */
+    const char *many[] = { "1", "2", "3", "4", "5", "6", "7" };
+    CHECK_EQ(settings_set_list(s, "app.tool-x", "arguments", many, 7), 0);
+    n = startup_load(s, list, STARTUP_MAX);
+    CHECK_EQ(list[0].last_start, 1765000000);
+    CHECK_STR(list[0].last_result, "started (process 41)");
+    CHECK(list[0].last_ok);
+    CHECK_EQ(list[0].last_pid, 41);
+    CHECK(startup_check(&list[1], why, sizeof why) < 0);
+    CHECK(startup_check(&list[0], why, sizeof why) == 0);
+    /* Removed: gone from the list; again: -ENOENT. */
+    CHECK_EQ(startup_remove(s, "tool-x"), 0);
+    CHECK_EQ(startup_remove(s, "tool-x"), -ENOENT);
+    CHECK_EQ(startup_remove(s, "../x"), -EINVAL);
+    CHECK_EQ(startup_load(s, list, STARTUP_MAX), 1);
+
+    /* Saved (atomically, by the settings library) and read back from the
+     * file - where there is a /config to save in. */
+    int err = settings_save(s);
+    if (err == 0) {
+        struct settings *again = settings_open("taskmgr-selftest");
+        n = startup_load(again, list, STARTUP_MAX);
+        CHECK_EQ(n, 1);
+        CHECK_STR(list[0].program, "notepad");
+        CHECK_STR(list[0].arguments[0], "/home/a/b.txt");
+        CHECK_EQ(list[0].last_pid, 41);
+        settings_remove_all(again);
+        settings_close(again);
+    } else {
+        printf("taskmgr selftest: the startup list was not saved (%s): no /config? "
+               "The file part is left out.\n", error_name(err));
+    }
+    settings_close(s);
+}
+
 int selftest_run(void)
 {
     failures = 0;
@@ -848,6 +1225,9 @@ int selftest_run(void)
     test_actions();
     test_memory_composition();
     test_formatting();
+    test_groups();
+    test_services();
+    test_startup();
     printf("taskmgr selftest: %s (%d checks, %d failed)\n", failures ? "FAILED" : "passed",
            checks, failures);
     return failures;

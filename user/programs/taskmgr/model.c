@@ -561,6 +561,270 @@ bool action_allowed(enum proc_action action, const struct action_context *c, cha
     return refuse(why, size, "Not available");
 }
 
+/* ------------------------------------------------------------- groups -- */
+
+enum proc_group process_group(const struct proc_row *row, uint32_t our_uid)
+{
+    /* Process 1 and the services are the system's, whoever they run as. */
+    if (row->flags & (PROCESS_ENTRY_INIT | PROCESS_ENTRY_SERVICE))
+        return GROUP_SYSTEM;
+    if (row->uid == our_uid)
+        return GROUP_USER;
+    /* root, the service accounts (100-999), nobody (the login screen). */
+    if (row->uid < UID_PEOPLE_FIRST || row->uid == UID_NOBODY_ID)
+        return GROUP_SYSTEM;
+    return GROUP_OTHER;
+}
+
+const char *group_title(enum proc_group group)
+{
+    switch (group) {
+    case GROUP_USER:   return "Your processes";
+    case GROUP_SYSTEM: return "Kovalen processes";
+    case GROUP_OTHER:  return "Other users' processes";
+    default:           return "?";
+    }
+}
+
+const char *group_key(enum proc_group group)
+{
+    switch (group) {
+    case GROUP_USER:   return "yours";
+    case GROUP_SYSTEM: return "kovalen";
+    case GROUP_OTHER:  return "others";
+    default:           return "";
+    }
+}
+
+/* Does the kernel's line match the search? (As a program called
+ * "Kernel" with no pid and no file would.) */
+static bool kernel_matches(const char *filter)
+{
+    size_t flen = filter != NULL ? strlen(filter) : 0;
+    if (flen == 0)
+        return true;
+    static const char name[] = "Kernel";
+    return contains(name, sizeof name - 1, filter, flen);
+}
+
+size_t build_grouped_view(const struct proc_row *rows, size_t count, const char *filter,
+                          enum column key, bool descending, uint32_t our_uid,
+                          unsigned collapsed, bool kernel_line, uint16_t *view,
+                          size_t counts[GROUP_COUNT])
+{
+    /* The sorted rows once; then each group takes its own in that order,
+     * so sorting is the same within every group as without groups. */
+    static uint16_t sorted[PROCESS_LIST_MAX];
+    size_t n = build_view(rows, count, filter, key, descending, sorted);
+    size_t in[GROUP_COUNT] = { 0 };
+    for (size_t i = 0; i < n; i++)
+        in[process_group(&rows[sorted[i]], our_uid)]++;
+    bool kernel = kernel_line && kernel_matches(filter);
+    size_t out = 0;
+    for (int g = 0; g < GROUP_COUNT; g++) {
+        size_t members = in[g] + (g == GROUP_SYSTEM && kernel ? 1 : 0);
+        if (counts != NULL)
+            counts[g] = members;
+        if (members == 0)
+            continue;
+        view[out++] = VIEW_HEADER(g);
+        if (collapsed & (1u << g))
+            continue;
+        if (g == GROUP_SYSTEM && kernel)
+            view[out++] = VIEW_KERNEL;
+        for (size_t i = 0; i < n; i++)
+            if (process_group(&rows[sorted[i]], our_uid) == (enum proc_group)g)
+                view[out++] = sorted[i];
+    }
+    return out;
+}
+
+void kernel_line_compute(const struct proc_row *rows, size_t count, uint32_t total_permille,
+                         uint64_t all_threads, const struct memory_stats *memory,
+                         struct kernel_line *out)
+{
+    uint32_t programs = 0;
+    uint64_t threads = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (rows[i].finished)
+            continue;
+        programs += rows[i].cpu_permille;
+        threads += rows[i].threads;
+    }
+    out->cpu_permille = total_permille > programs ? total_permille - programs : 0;
+    if (out->cpu_permille > PERMILLE_MAX)
+        out->cpu_permille = PERMILLE_MAX;
+    out->threads = all_threads > threads ? (uint32_t)(all_threads - threads) : 0;
+    out->memory_bytes = memory != NULL ? memory->kernel_heap + memory->page_tables : 0;
+}
+
+/* ----------------------------------------------------------- services -- */
+
+/* A name initk sent: it must end inside its field and be a service name. */
+static bool service_name_ok(const char name[INIT_SERVICE_NAME_SIZE])
+{
+    if (strnlen(name, INIT_SERVICE_NAME_SIZE) >= INIT_SERVICE_NAME_SIZE)
+        return false;
+    return init_service_name_valid(name);
+}
+
+static void copy_field(char *out, size_t out_size, const char *in, size_t in_size)
+{
+    size_t n = strnlen(in, in_size);
+    if (n >= out_size)
+        n = out_size - 1;
+    memcpy(out, in, n);
+    out[n] = '\0';
+    for (size_t i = 0; i < n; i++)          /* nothing that moves the cursor */
+        if ((unsigned char)out[i] < 0x20)
+            out[i] = '?';
+}
+
+size_t services_build(const struct init_service_brief *briefs, size_t brief_count,
+                      const struct init_service_status *statuses, const int *status_errors,
+                      struct service_row *out, size_t max)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < brief_count && n < max; i++) {
+        const struct init_service_brief *b = &briefs[i];
+        if (!service_name_ok(b->name))
+            continue;
+        bool twice = false;
+        for (size_t k = 0; k < n; k++)
+            if (strcmp(out[k].name, b->name) == 0)
+                twice = true;
+        if (twice)
+            continue;
+        struct service_row *r = &out[n++];
+        memset(r, 0, sizeof *r);
+        strlcpy(r->name, b->name, sizeof r->name);
+        r->state = b->state;
+        r->flags = b->flags;
+        r->restarts = b->restarts;
+        if (statuses == NULL || (status_errors != NULL && status_errors[i] != 0))
+            continue;
+        const struct init_service_status *st = &statuses[i];
+        if (strncmp(st->name, b->name, INIT_SERVICE_NAME_SIZE) != 0)
+            continue;                   /* an answer about another one */
+        copy_field(r->description, sizeof r->description, st->description,
+                   sizeof st->description);
+        copy_field(r->why, sizeof r->why, st->why, sizeof st->why);
+        copy_field(r->user, sizeof r->user, st->user, sizeof st->user);
+        r->pid = st->pid > 0 ? st->pid : 0;
+        r->since_ms = st->since_ms;
+        /* The STATUS is newer than the LIST line: its state wins. */
+        r->state = st->state;
+        r->flags = st->flags;
+        r->restarts = st->restarts;
+        r->last_exit = st->last_exit;
+        r->detailed = true;
+    }
+    return n;
+}
+
+uint32_t service_action_op(enum service_action a)
+{
+    switch (a) {
+    case SERVICE_START:   return INIT_MSG_START;
+    case SERVICE_STOP:    return INIT_MSG_STOP;
+    case SERVICE_RESTART: return INIT_MSG_RESTART;
+    default:              return 0;
+    }
+}
+
+const char *service_action_verb(enum service_action a)
+{
+    switch (a) {
+    case SERVICE_START:   return "start";
+    case SERVICE_STOP:    return "stop";
+    case SERVICE_RESTART: return "restart";
+    default:              return "?";
+    }
+}
+
+static bool service_running(uint8_t state)
+{
+    return state == INIT_STATE_STARTING || state == INIT_STATE_READY;
+}
+
+bool service_action_allowed(enum service_action a, const struct service_context *c, char *why,
+                            size_t size)
+{
+    if (why != NULL && size > 0)
+        why[0] = '\0';
+    if (!c->init_up)
+        return refuse(why, size, "initk, the service manager, is not running");
+    if (!c->has_row)
+        return refuse(why, size, "Select a service first");
+    if (a >= SERVICE_ACTION_COUNT)
+        return refuse(why, size, "Not available");
+    if (c->flags & INIT_SERVICE_LEFT_OUT)
+        return refuse(why, size, "It is left out of this boot");
+    if (!c->we_are_root)
+        return refuse(why, size, "Only root may start, stop or restart services");
+    if ((c->flags & INIT_SERVICE_PROTECTED) && a != SERVICE_START)
+        return refuse(why, size, "It is protected: nobody may stop it, root included");
+    if (a == SERVICE_START && (service_running(c->state) || c->state == INIT_STATE_STOPPING))
+        return refuse(why, size, "It is running already");
+    if (a == SERVICE_STOP && c->state == INIT_STATE_STOPPED)
+        return refuse(why, size, "It is stopped already");
+    if (a == SERVICE_STOP && c->state == INIT_STATE_STOPPING)
+        return refuse(why, size, "It is stopping already");
+    return true;
+}
+
+void service_error_text(enum service_action a, const char *name, uint8_t flags, int err,
+                        char *out, size_t size)
+{
+    const char *verb = service_action_verb(a);
+    switch (err) {
+    case 0:
+        snprintf(out, size, "Asked initk to %s %s.", verb, name);
+        break;
+    case -EPERM:
+        if (a != SERVICE_START && (flags & INIT_SERVICE_PROTECTED))
+            snprintf(out, size, "%s is protected: nobody may %s it, root included. initk "
+                     "refused.", name, verb);
+        else
+            snprintf(out, size, "initk refused: only root may %s a service.", verb);
+        break;
+    case -EALREADY:
+        snprintf(out, size, "%s is already %s; nothing to do.", name,
+                 a == SERVICE_STOP ? "stopped" : "running");
+        break;
+    case -ENOENT:
+        snprintf(out, size, "initk has no service called %s (or initk is not running).", name);
+        break;
+    case -EINVAL:
+        snprintf(out, size, "%s is left out of this boot; initk can't %s it.", name, verb);
+        break;
+    case -EBUSY:
+        snprintf(out, size, "The system is shutting down.");
+        break;
+    case -ETIMEDOUT:
+        snprintf(out, size, "initk did not answer in time; it may still %s %s.", verb, name);
+        break;
+    default:
+        snprintf(out, size, "%s could not be %s: %s.", name,
+                 a == SERVICE_START ? "started" : a == SERVICE_STOP ? "stopped" : "restarted",
+                 error_name(err));
+        break;
+    }
+}
+
+void service_state_text(const struct service_row *row, char *out, size_t size)
+{
+    const char *state = init_state_text(row->state);
+    if ((row->state == INIT_STATE_FAILED || row->state == INIT_STATE_WAITING ||
+         (row->flags & INIT_SERVICE_LEFT_OUT)) && row->why[0] != '\0')
+        snprintf(out, size, "%s: %s", (row->flags & INIT_SERVICE_LEFT_OUT) ? "left out" : state,
+                 row->why);
+    else if (row->flags & INIT_SERVICE_LEFT_OUT)
+        snprintf(out, size, "left out of this boot");
+    else
+        strlcpy(out, state, size);
+}
+
 /* ------------------------------------------------- memory composition -- */
 
 void memory_composition(const struct memory_stats *m, uint64_t parts[MEM_PART_COUNT])
