@@ -1307,3 +1307,147 @@ KTEST_WITH_NETK(wifi_sim_ap_netk_ending_mid_handshake_is_not_a_wrong_password)
     wifi_set_store_path(WIFI_STORE_PATH);
     cred_set_current(old);
 }
+
+/* Saved networks: which one is joined by itself (NET_WIFI_KNOWN_SET). Of
+ * those in range the highest priority wins, the stronger signal between
+ * equals; one marked "only when asked" is never joined by itself; a
+ * "Disconnect" is not undone by itself. The choices are kept in the file
+ * (root only) and read back. */
+static bool set_known(const char *ssid, bool no_auto, unsigned priority)
+{
+    return wifi_known_set((const uint8_t *)ssid, strlen(ssid),
+                          (no_auto ? NET_WIFI_KNOWN_NO_AUTO : 0) |
+                          priority << NET_WIFI_KNOWN_PRIORITY_SHIFT) == 0;
+}
+
+/* Radio off and on (it then looks for saved networks at once); true if it
+ * joined `ssid` by itself. */
+static bool radio_cycle_joins(const char *ssid)
+{
+    if (wifi_enable(false) != 0 ||
+        !WAIT_UNTIL(status_now().state == NET_WIFI_OFF, 3000) || wifi_enable(true) != 0)
+        return false;
+    if (!WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 8000))
+        return false;
+    return strcmp(status_now().ssid, ssid) == 0;
+}
+
+static bool store_contains(const char *text)
+{
+    void *data = NULL;
+    size_t size = 0;
+    if (vfs_read_whole(SIM_STORE, 8192, &data, &size) < 0)
+        return false;
+    char *copy = kmalloc(size + 1);
+    bool found = false;
+    if (copy != NULL) {
+        memcpy(copy, data, size);
+        copy[size] = '\0';
+        found = strstr(copy, text) != NULL;
+        kfree(copy);
+    }
+    kfree(data);
+    return found;
+}
+
+KTEST_WITH_NETK(wifi_sim_ap_saved_networks_priority_and_auto_join)
+{
+    if (wifi_present()) {
+        kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
+        return;
+    }
+    struct cred old = cred_set_current(CRED_ROOT);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(SIM_STORE);
+    KCHECK(sim_attach(false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+
+    /* Save both: the WPA2 one (-48 dBm) and the open one (-63 dBm). */
+    KCHECK(connect_by_name("Kovalen-Test", SIM_PASSPHRASE, true));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 5000));
+    KCHECK(connect_by_name("Kovalen-Open", "", true));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED &&
+                      strcmp(status_now().ssid, "Kovalen-Open") == 0, 5000));
+    struct net_wifi_known known[4];
+    KCHECK(WAIT_UNTIL(wifi_known(known, 4) == 2, 2000));
+    KCHECK_EQ(NET_WIFI_KNOWN_PRIORITY(known[0].flags), NET_WIFI_PRIORITY_DEFAULT);
+    KCHECK(!(known[0].flags & NET_WIFI_KNOWN_NO_AUTO));
+
+    /* Asked to disconnect: it stays so (no joining by itself). */
+    KCHECK_EQ(wifi_disconnect(), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+
+    /* Equal priorities: the stronger one. */
+    KCHECK(radio_cycle_joins("Kovalen-Test"));
+    /* The open one first. */
+    KCHECK(set_known("Kovalen-Open", false, 12));
+    KCHECK(radio_cycle_joins("Kovalen-Open"));
+    /* ... but only when asked: the other one again. */
+    KCHECK(set_known("Kovalen-Open", true, 12));
+    KCHECK(radio_cycle_joins("Kovalen-Test"));
+    /* Neither by itself: it stays unconnected. */
+    KCHECK(set_known("Kovalen-Test", true, 3));
+    KCHECK_EQ(wifi_enable(false), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_OFF, 3000));
+    KCHECK_EQ(wifi_enable(true), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    thread_sleep_ms(2500);
+    KCHECK_EQ(status_now().state, NET_WIFI_DISCONNECTED);
+    /* Asked to: joined (with the saved key), and the choices stay. */
+    KCHECK(connect_by_name("Kovalen-Test", "", true));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED, 5000));
+
+    /* What a program sees, and what is refused. */
+    KCHECK_EQ(wifi_known(known, 4), 2);
+    for (int i = 0; i < 2; i++) {
+        KCHECK(known[i].flags & NET_WIFI_KNOWN_NO_AUTO);
+        bool open = strcmp(known[i].ssid, "Kovalen-Open") == 0;
+        KCHECK_EQ(NET_WIFI_KNOWN_PRIORITY(known[i].flags), open ? 12u : 3u);
+        KCHECK_EQ((known[i].flags & NET_WIFI_KNOWN_OPEN) != 0, open);
+    }
+    KCHECK_EQ(wifi_known_set((const uint8_t *)"Nobody-Here", 11, 0), -ENOENT);
+    KCHECK_EQ(wifi_known_set((const uint8_t *)"Kovalen-Test", 12, 1u << 20), -EINVAL);
+    KCHECK_EQ(wifi_known_set((const uint8_t *)"Kovalen-Test", 0, 0), -EINVAL);
+
+    /* The Settings app's Wi-Fi page, drawn with this adapter connected and
+     * both networks saved: its self-test checks that the page draws every
+     * setting its search names (and the rest of its model). */
+    const char *settings_argv[] = { "settings", "--selftest" };
+    struct cred root = CRED_ROOT;
+    struct process *app;
+    KCHECK_EQ(process_spawn_as("settings", settings_argv, 2, NULL, "/", 0, &root, &app), 0);
+    int app_code = -1;
+    process_wait(app, &app_code, false, WAIT_FOREVER);
+    process_release(app);
+    KCHECK_EQ(app_code, 0);
+
+    /* In the file (still only root's, still no passphrase), and read back. */
+    KCHECK(WAIT_UNTIL(store_contains(" noauto prio=12") && store_contains(" noauto prio=3"),
+                      8000));
+    KCHECK(!store_contains(SIM_PASSPHRASE));
+    struct file_info info;
+    KCHECK_EQ(vfs_stat(SIM_STORE, &info), 0);
+    KCHECK_EQ(info.mode & 077, 0);
+    KCHECK_EQ(wifi_disconnect(), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    wifi_set_store_path(SIM_STORE);                 /* forget them; read the file again */
+    KCHECK(WAIT_UNTIL(wifi_known(known, 4) == 2, 8000));
+    for (int i = 0; i < 2; i++) {
+        bool open = strcmp(known[i].ssid, "Kovalen-Open") == 0;
+        KCHECK(known[i].flags & NET_WIFI_KNOWN_NO_AUTO);
+        KCHECK_EQ(NET_WIFI_KNOWN_PRIORITY(known[i].flags), open ? 12u : 3u);
+    }
+    /* Back to joining by itself. */
+    KCHECK(set_known("Kovalen-Test", false, 8));
+    KCHECK(radio_cycle_joins("Kovalen-Test"));
+
+    KCHECK_EQ(wifi_disconnect(), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    KCHECK_EQ(wifi_forget((const uint8_t *)"Kovalen-Test", 12), 0);
+    KCHECK_EQ(wifi_forget((const uint8_t *)"Kovalen-Open", 12), 0);
+    wifi_detach(&sim.hw);
+    KCHECK(!wifi_present());
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(WIFI_STORE_PATH);
+    cred_set_current(old);
+}

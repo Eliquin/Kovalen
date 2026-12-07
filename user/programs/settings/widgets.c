@@ -469,6 +469,7 @@ void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t siz
         [ICON_NOTIFICATIONS] = 0xFFD9483B, [ICON_NETWORK] = 0xFF2F8FE0,
         [ICON_SOUND]      = 0xFFE0457B, [ICON_MOUSE]     = 0xFF6E7A86,
         [ICON_LOCK]       = 0xFF4A6FA5, [ICON_SECURITY]  = 0xFF2E8B57,
+        [ICON_WIFI]       = 0xFF1F7AE0,
     };
     const uint32_t white = gfx_rgb(0xFF, 0xFF, 0xFF);
     gfx_fill_round_rect(s, gfx_rect_make(x, y, size, size), size / 4, tiles[kind]);
@@ -563,6 +564,19 @@ void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t siz
         LINE(5.5, 10, 5.5, 12.5, 1.2);
         LINE(14.5, 10, 14.5, 12.5, 1.2);
         break;
+    case ICON_WIFI: {
+        /* A dot and three arcs over it: the Wi-Fi fan. */
+        static const float sin_a[5] = { -0.7071f, -0.3827f, 0.0f, 0.3827f, 0.7071f };
+        static const float cos_a[5] = { 0.7071f, 0.9239f, 1.0f, 0.9239f, 0.7071f };
+        for (int arc = 1; arc <= 3; arc++) {
+            float r = 3.6f * (float)arc;
+            for (int i = 0; i < 4; i++)
+                LINE(10 + r * sin_a[i], 15.2f - r * cos_a[i], 10 + r * sin_a[i + 1],
+                     15.2f - r * cos_a[i + 1], 1.5);
+        }
+        gfx_fill_circle(s, PX(10), PY(15.2), U(1.3), white);
+        break;
+    }
     case ICON_SOUND:
         /* A speaker with two waves. */
         gfx_fill_rect(s, gfx_rect_make((int32_t)PX(4), (int32_t)PY(8), (int32_t)U(2.6),

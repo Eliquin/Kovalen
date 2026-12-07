@@ -338,8 +338,11 @@ understand all of it.
   boot. The firmware comes from linux-firmware and is never committed:
   `tools/fetch_firmware.sh` downloads it with pinned SHA-256 sums, and
   the ISO builds without it (the flyout then says "firmware missing").
-  Use it from the panel's network flyout, from Settings > Network, or
-  with `wifi` (`scan`, `connect`, `disconnect`, `status`, `log save`)
+  Use it from the panel's network flyout, from Settings > Wi-Fi, or
+  with `wifi` (`scan`, `connect`, `disconnect`, `status`, `log save`;
+  `wifi auto NAME on|off` and `wifi priority NAME 0-15` choose which
+  saved network joins first). Disconnecting by hand stays disconnected
+  until you connect again or switch the radio off and on
 - **A firewall**, on from the first boot: nothing on the network can
   connect to this computer until root allows it. Replies to its own
   traffic (web pages it fetches, DNS answers) always come back. Other
@@ -742,8 +745,13 @@ or "password", opens the page as you type and makes the setting flash;
 Enter goes to it). Tab moves between the controls and Space or Enter
 uses one. Changes apply at once; Users changes passwords and adds or
 removes accounts (as root, or with the administrator's password), Lock
-Screen & Privacy locks the screen after 1-30 idle minutes, and Settings
-remembers the page and the window size. **The Terminal** is the same shell as the
+Screen & Privacy locks the screen after 1-30 idle minutes, Keyboard sets
+the layout and how soon and how fast a held key repeats (PS/2 and USB),
+Date & Time the clock's 24-hour or AM/PM format, seconds and date,
+Wi-Fi scans (in the background, the window stays live), connects with a
+password, disconnects, and for saved networks sets auto-join, a priority
+and Forget, Network shows the addresses, the firewall and lets you pick
+your own DNS servers, and Settings remembers the page and the window size. **The Terminal** is the same shell as the
 console, in a window: right-click the desktop for "Open terminal", or in
 Files right-click the empty list or a place for "Open terminal here".
 Select text by dragging (past the top or bottom edge it scrolls),

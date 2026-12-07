@@ -65,6 +65,14 @@ void input_devices_remove(uint32_t devices);
  * Called (from any context) whenever a lock key changes. */
 void input_set_led_handler(void (*handler)(uint32_t modifiers));
 
+/* The keyboard driver's function to set how held keys repeat (the PS/2
+ * keyboard repeats them itself). Called, not in interrupt context,
+ * whenever SYS_INPUT_CONFIG changes it. */
+void input_set_repeat_handler(void (*handler)(uint32_t delay_ms, uint32_t rate));
+/* For drivers that repeat keys themselves (USB): the delay before the
+ * first repeat and the time between two, in ms. */
+void input_repeat_timing(uint32_t *delay_ms, uint32_t *interval_ms);
+
 /* ---------------------------------------------------- for readers -- */
 
 void input_client_init(struct input_client *client, const char *name);

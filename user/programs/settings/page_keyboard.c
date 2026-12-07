@@ -1,28 +1,35 @@
 /*
- * page_keyboard.c - Keyboard: the layout, and the keyboard itself.
+ * page_keyboard.c - Keyboard: the layout, how held keys repeat, and the
+ * keyboard itself.
  *
  * THE LAYOUT
  * The keyboard layout belongs to the kernel's input hub (src/input/
- * keymap.c) and is switched by the shell's `keymap` command - there is
- * no system call for it. So choosing one here runs `keymap de` in a
- * hidden shell (shell.c), exactly as typing it in the Terminal would,
- * and reads the layout back from SYS_INPUT_STATE to show what is really
- * in use. The shell answers within a moment; meanwhile the row shows a
- * spinner and the window stays usable. Like `keymap`, the choice lasts
- * until Kovalen restarts (it always starts with the US layout).
+ * keymap.c). Choosing one here switches it at once (SYS_INPUT_CONFIG's
+ * INPUT_CONFIG_SET_LAYOUT, what the shell's `keymap` does too) and keeps
+ * the choice in the desktop's settings ([keyboard] layout in
+ * desktop.conf): the desktop sets it again after each login, so it is no
+ * longer lost at a restart. The rows show the layout the hub really uses
+ * (SYS_INPUT_STATE), so a `keymap` typed in a Terminal shows here too.
+ *
+ * KEY REPEAT
+ * How long a key is held before it repeats, and how fast it then repeats
+ * ([keyboard] repeat_delay, repeat_rate; desktop_prefs.h). The kernel
+ * tells a PS/2 keyboard (it repeats keys itself: the "typematic" command)
+ * and repeats a USB keyboard's keys itself with the same timing
+ * (SYS_INPUT_CONFIG). Like the mouse: now, and again at each login. A
+ * field under the choices lets you try it.
  *
  * THE KEYBOARD
  * SYS_INPUT_STATE also says whether the kernel found a keyboard and
  * counts the key presses since start-up.
  *
- * KEY REPEAT (how soon and how fast a held key repeats) is NOT offered:
- * the PS/2 keyboard repeats keys by itself, at the speed it was built
- * with, and Kovalen has no command to change it - the page says so
- * instead of showing a control that would do nothing.
+ * Who may change them: root and the person logged in (the kernel answers
+ * -EPERM to anyone else; the page says so).
  */
 #include "settingsapp.h"
+#include "desktop_prefs.h"
 
-enum { ID_LAYOUT = 1 };
+enum { ID_LAYOUT = 1, ID_DELAY, ID_RATE, ID_TRY };
 
 static const struct {
     const char *name;               /* as `keymap` knows it */
@@ -36,15 +43,23 @@ static const struct {
 };
 #define LAYOUT_COUNT ((int)(sizeof layouts / sizeof layouts[0]))
 
+static const char *const delay_names[PREFS_REPEAT_DELAY_CHOICE_COUNT] = {
+    "Short", "Medium", "Long", "Longest" };
+static const char *const rate_names[PREFS_REPEAT_RATE_CHOICE_COUNT] = {
+    "Slow", "Normal", "Fast" };
+
 static struct input_state state;
 static bool have_state;
-static int switching = -1;          /* the layout being switched to, or -1 */
+static struct input_config config;
+static bool have_config;
+static struct text_field try_field;
 
 static void read_state(void)
 {
     have_state = input_state(&state) == 0;
     if (have_state)
         state.layout[INPUT_LAYOUT_NAME_MAX - 1] = '\0';
+    have_config = input_config_get(&config) == 0;
 }
 
 static void enter(void)
@@ -56,10 +71,12 @@ static void enter(void)
 static bool tick(void)
 {
     struct input_state before = state;
+    struct input_config c = config;
     bool had = have_state;
     read_state();
     return had != have_state || before.key_events != state.key_events ||
-           strcmp(before.layout, state.layout) != 0 || before.devices != state.devices;
+           strcmp(before.layout, state.layout) != 0 || before.devices != state.devices ||
+           c.repeat_delay_ms != config.repeat_delay_ms || c.repeat_rate != config.repeat_rate;
 }
 
 static int current_layout(void)
@@ -70,6 +87,26 @@ static int current_layout(void)
         if (strcmp(state.layout, layouts[i].name) == 0)
             return i;
     return -1;
+}
+
+static void refused(int err, const char *what)
+{
+    if (err == -EPERM)
+        app_toast(true, "Only the person logged in (or root) may change the %s.", what);
+    else
+        app_toast(true, "The %s could not be changed: %s.", what, error_name(err));
+}
+
+/* A row with a label, a detail and a segmented control at the right. */
+static void choice_row(struct gfx_surface *s, struct gfx_rect row, const char *label,
+                       const char *detail, int id, const char *const *names, int count,
+                       int selected)
+{
+    int32_t sw = segmented_width(names, count);
+    draw_row(s, gfx_rect_make(row.x, row.y, row.w - sw - 24, row.h), label, detail, NULL);
+    anchor_add(label, row);
+    ui_segmented(s, row.x + row.w - CARD_PAD, row.y + row.h / 2, id, names, count, selected,
+                 have_config);
 }
 
 static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
@@ -85,8 +122,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
         struct gfx_rect row = gfx_rect_make(x, y + i * ROW_H, w, ROW_H);
         if (i > 0)
             draw_separator(s, x + CARD_PAD, row.y, w - 2 * CARD_PAD);
-        bool busy = shell_busy();
-        if (control_hovered(ID_LAYOUT, i) && !busy)
+        if (control_hovered(ID_LAYOUT, i))
             gfx_fill_round_rect(s, gfx_rect_inset(row, -3), 6, COLOR_HOVER);
         /* A radio dot on the left, filled for the layout in use. */
         float cx = (float)(row.x + 24), cy = (float)(row.y + ROW_H / 2);
@@ -101,20 +137,43 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
         for (char *p = code; *p != '\0'; p++)
             *p = (char)(*p - 'a' + 'A');
         draw_row(s, gfx_rect_make(row.x + 26, row.y, row.w - 26, row.h), layouts[i].description,
-                 NULL, i == switching ? NULL : code);
-        if (i == switching) {
-            draw_spinner(s, (float)(row.x + row.w - CARD_PAD - 9), cy, 8.0f);
-            app_animate();
-        }
+                 NULL, code);
         if (control_focused(ID_LAYOUT, i) && controls.focus_visible)
             draw_focus_ring(s, gfx_rect_inset(row, -3), 6);
-        control_add(row, ID_LAYOUT, i, CONTROL_CHOICE, !busy);
+        control_add(row, ID_LAYOUT, i, CONTROL_CHOICE, true);
     }
     y += card.h + GAP_AFTER_CARD;
     y = draw_note(s, x, y, w,
-                  "The layout is used at once, everywhere. Kovalen starts with the US layout "
-                  "each time; in the Terminal, 'keymap' does the same. Accent keys work as in "
-                  "Windows: ^ then e types \xC3\xAA.") + GAP_SECTION;
+                  "The layout is used at once, everywhere, and again each time you log in. "
+                  "In the Terminal, 'keymap' switches it for the moment. Accent keys work as "
+                  "in Windows: ^ then e types \xC3\xAA.") + GAP_SECTION;
+
+    y = draw_heading(s, x, y, w, "Key repeat");
+    card = gfx_rect_make(x, y, w, 2 * 56 + 60);
+    draw_card(s, card);
+    uint32_t delay = have_config ? config.repeat_delay_ms : INPUT_REPEAT_DELAY_DEFAULT;
+    uint32_t rate = have_config ? config.repeat_rate : INPUT_REPEAT_RATE_DEFAULT;
+    char detail[64];
+    snprintf(detail, sizeof detail, "How long a key is held before it repeats: %u ms", delay);
+    choice_row(s, gfx_rect_make(x, y, w, 56), "Delay until repeat", detail, ID_DELAY,
+               delay_names, PREFS_REPEAT_DELAY_CHOICE_COUNT,
+               choice_index(prefs_repeat_delay_choices, PREFS_REPEAT_DELAY_CHOICE_COUNT, delay));
+    y += 56;
+    draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
+    snprintf(detail, sizeof detail, "Then %u times a second", rate);
+    choice_row(s, gfx_rect_make(x, y, w, 56), "Repeat rate", detail, ID_RATE, rate_names,
+               PREFS_REPEAT_RATE_CHOICE_COUNT,
+               choice_index(prefs_repeat_rate_choices, PREFS_REPEAT_RATE_CHOICE_COUNT, rate));
+    y += 56;
+    draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
+    anchor_add("Try it", gfx_rect_make(x, y, w, 60));
+    ui_field(s, gfx_rect_make(x + CARD_PAD, y + 14, w - 2 * CARD_PAD, 32), ID_TRY, &try_field,
+             "Hold a key down here to try it", true);
+    y = card.y + card.h + GAP_AFTER_CARD;
+    y = draw_note(s, x, y, w,
+                  "A PS/2 keyboard is told the new timing (it repeats keys itself); a USB "
+                  "keyboard's keys are repeated by Kovalen with the same timing. Kept with "
+                  "your settings, and set again each time you log in.") + GAP_SECTION;
 
     y = draw_heading(s, x, y, w, "Keyboard");
     char keyboard[64], keys[32];
@@ -122,44 +181,77 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     snprintf(keyboard, sizeof keyboard, "%s",
              (d & INPUT_DEVICE_KEYBOARD) ? "PS/2 keyboard" : "none found");
     format_count(have_state ? state.key_events : 0, keys, sizeof keys);
-    const char *labels[] = { "Connected keyboard", "Key presses since start-up", "Key repeat" };
-    const char *values[] = { keyboard, keys, "set by the keyboard" };
-    y = draw_table(s, x, y, w, labels, values, 3);
+    const char *labels[] = { "Connected keyboard", "Key presses since start-up" };
+    const char *values[] = { keyboard, keys };
+    y = draw_table(s, x, y, w, labels, values, 2);
     y = draw_note(s, x, y, w,
-                  "A key held down repeats at the speed the keyboard itself was made with; "
-                  "Kovalen can't change it yet. If a program that took the keyboard stops "
-                  "responding, Ctrl+Alt+Backspace takes it back. The mouse has a page of its "
-                  "own.");
+                  "If a program that took the keyboard stops responding, Ctrl+Alt+Backspace "
+                  "takes it back. The mouse has a page of its own.");
     return y - area.y;
 }
 
-static void switched(bool finished, const char *answer)
+static void choose_layout(int value)
 {
-    int wanted = switching;
-    switching = -1;
+    int err = input_set_layout(layouts[value].name);
+    if (err < 0) {
+        refused(err, "keyboard layout");
+        return;
+    }
+    if (app.desktop != NULL) {
+        settings_set_string(app.desktop, "keyboard", "layout", layouts[value].name);
+        app_save_desktop();
+    }
     read_state();
-    if (wanted >= 0 && current_layout() == wanted)
-        app_toast(false, "Keyboard layout: %s", layouts[wanted].description);
-    else
-        app_toast(true, "%s", finished && answer[0] != '\0' ? answer
-                                                            : "The layout could not be changed.");
-    app_redraw();
+    app_toast(false, "Keyboard layout: %s", layouts[value].description);
+}
+
+static void set_repeat(uint32_t delay, uint32_t rate)
+{
+    if (!have_config)
+        return;
+    struct input_config want = config;
+    want.repeat_delay_ms = (uint16_t)delay;
+    want.repeat_rate = (uint16_t)rate;
+    int err = input_config_set(&want);
+    if (err < 0) {
+        refused(err, "key repeat");
+        return;
+    }
+    config = want;
+    if (app.desktop != NULL) {
+        settings_set_int(app.desktop, "keyboard", "repeat_delay", delay);
+        settings_set_int(app.desktop, "keyboard", "repeat_rate", rate);
+        app_save_desktop();
+    }
+}
+
+static bool key(const struct input_event *e)
+{
+    if (controls.focus_id != ID_TRY || e->action == KEY_ACTION_RELEASE)
+        return false;
+    if (try_field.length + 2 >= FIELD_MAX)
+        field_clear(&try_field);        /* full: start again */
+    return field_key(&try_field, e);
 }
 
 static void activate(int id, int value)
 {
-    if (id != ID_LAYOUT || value < 0 || value >= LAYOUT_COUNT || value == current_layout())
-        return;
-    char command[32];
-    snprintf(command, sizeof command, "keymap %s", layouts[value].name);
-    int err = shell_run(command, NULL, NULL, NULL, switched);
-    if (err < 0) {
-        app_toast(true, err == -EBUSY ? "Settings is still busy with something else; try "
-                                        "again in a moment."
-                                      : "A shell could not be started.");
+    switch (id) {
+    case ID_LAYOUT:
+        if (value >= 0 && value < LAYOUT_COUNT && value != current_layout())
+            choose_layout(value);
+        break;
+    case ID_DELAY:
+        if (value >= 0 && value < PREFS_REPEAT_DELAY_CHOICE_COUNT)
+            set_repeat(prefs_repeat_delay_choices[value], config.repeat_rate);
+        break;
+    case ID_RATE:
+        if (value >= 0 && value < PREFS_REPEAT_RATE_CHOICE_COUNT)
+            set_repeat(config.repeat_delay_ms, prefs_repeat_rate_choices[value]);
+        break;
+    default:
         return;
     }
-    switching = value;
     app_redraw();
 }
 
@@ -169,11 +261,13 @@ const struct page page_keyboard = {
     .keywords = "Keyboard layout|Keymap=Keyboard layout|US=Keyboard layout|"
                 "UK=Keyboard layout|German=Keyboard layout|French=Keyboard layout|"
                 "Spanish=Keyboard layout|AZERTY=Keyboard layout|QWERTZ=Keyboard layout|"
-                "Key repeat|Repeat rate=Key repeat|Key presses since start-up|"
+                "Key repeat|Repeat rate|Delay until repeat|Typematic=Key repeat|"
+                "Held key=Delay until repeat|Try it|Key presses since start-up|"
                 "Ctrl+Alt+Backspace=Keyboard",
     .icon = ICON_KEYBOARD,
     .enter = enter,
     .draw = draw,
     .activate = activate,
+    .key_press = key,
     .tick = tick,
 };

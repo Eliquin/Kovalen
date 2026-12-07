@@ -177,12 +177,18 @@ static void test_wifi(void)
     EXPECT(wifi_forget("Kovalen-Open", 12), -EPERM);
     EXPECT(wifi_enable(0), -EPERM);
     EXPECT(wifi_connect(NULL), -EPERM);
+    struct net_wifi_known change;
+    memset(&change, 0, sizeof change);
+    memcpy(change.ssid, "Kovalen-Open", 12);
+    change.ssid_len = 12;
+    change.flags = NET_WIFI_KNOWN_NO_AUTO;
+    EXPECT(wifi_known_set(&change), -EPERM);
     EXPECT(wifi_status(&s), 0);
     EXPECT(s.state, NET_WIFI_DISCONNECTED);
 
     /* Unknown operations around the Wi-Fi ones. */
     EXPECT(syscall2(SYS_NET, 31, &s), -EINVAL);
-    EXPECT(syscall2(SYS_NET, 41, &s), -EINVAL);
+    EXPECT(syscall2(SYS_NET, 42, &s), -EINVAL);
 }
 
 /* The firewall's operations (48-63), as an ordinary user: may look,

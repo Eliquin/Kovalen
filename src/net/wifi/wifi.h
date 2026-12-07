@@ -159,6 +159,16 @@ int      wifi_connect(const uint8_t *ssid, size_t ssid_len, const char *passphra
 int      wifi_disconnect(void);
 int      wifi_forget(const uint8_t *ssid, size_t ssid_len);
 size_t   wifi_known(struct net_wifi_known *out, size_t max);
+/* Change a saved network's NET_WIFI_KNOWN_NO_AUTO and priority (`flags` as
+ * in struct net_wifi_known; OPEN is ignored). -ENOENT, -EINVAL. */
+int      wifi_known_set(const uint8_t *ssid, size_t ssid_len, uint32_t flags);
+/* Joining by itself: is a network of priority `p` heard at `dbm` a better
+ * choice than the best so far (priority `best_p` at `best_dbm`)? The
+ * higher priority wins; between equals the stronger signal. */
+static inline bool wifi_auto_better(unsigned p, int dbm, unsigned best_p, int best_dbm)
+{
+    return p != best_p ? p > best_p : dbm > best_dbm;
+}
 int      wifi_enable(bool on);
 
 /* Where saved networks live: root's settings folder (root's /config),

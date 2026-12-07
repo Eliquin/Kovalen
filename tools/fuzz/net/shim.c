@@ -324,6 +324,11 @@ int wifi_connect(const uint8_t *ssid, size_t len, const char *pass, bool save)
 int wifi_disconnect(void) { return -ENODEV; }
 int wifi_forget(const uint8_t *ssid, size_t len) { (void)ssid; (void)len; return -ENOENT; }
 size_t wifi_known(struct net_wifi_known *out, size_t max) { (void)out; (void)max; return 0; }
+int wifi_known_set(const uint8_t *ssid, size_t len, uint32_t flags)
+{
+    (void)ssid; (void)len; (void)flags;
+    return -ENOENT;
+}
 int wifi_enable(bool on) { (void)on; return -ENODEV; }
 size_t wifi_log_text(char *out, size_t size) { if (size) out[0] = '\0'; return 0; }
 

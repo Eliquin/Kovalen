@@ -613,10 +613,13 @@ static void on_key(const struct input_event *e)
  * (NULL) tells which: the session's own desktop gets -EFAULT for the bad
  * pointer at once, any other -EPERM or -ENOENT - and no delay either way.
  *
- * THE POINTER ([mouse] speed, left_handed, natural_scroll)
+ * THE POINTER ([mouse] speed, left_handed, natural_scroll) AND THE
+ * KEYBOARD ([keyboard] layout, repeat_delay, repeat_rate)
  * The kernel applies them (SYS_INPUT_CONFIG) but keeps them nowhere:
  * they are set from the settings when the desktop starts - after each
  * login, so each person gets their own - and again when they change.
+ * The layout only when the setting changed (or at the start): `keymap`
+ * in a terminal still switches it for the moment.
  */
 static struct {
     uint64_t last_input;            /* uptime of the last key or movement  */
@@ -633,12 +636,28 @@ static void prefs_load(void)
                                            INPUT_SPEED_DEFAULT)),
         settings_get_bool(desktop.settings, "mouse", "left_handed", false),
         settings_get_bool(desktop.settings, "mouse", "natural_scroll", false));
+    want.repeat_delay_ms = (uint16_t)prefs_repeat_delay(
+        settings_get_int(desktop.settings, "keyboard", "repeat_delay",
+                         INPUT_REPEAT_DELAY_DEFAULT));
+    want.repeat_rate = (uint16_t)prefs_repeat_rate(
+        settings_get_int(desktop.settings, "keyboard", "repeat_rate",
+                         INPUT_REPEAT_RATE_DEFAULT));
     struct input_config now;
     if (input_config_get(&now) == 0 &&
-        (now.pointer_speed != want.pointer_speed || now.flags != want.flags)) {
+        (now.pointer_speed != want.pointer_speed || now.flags != want.flags ||
+         now.repeat_delay_ms != want.repeat_delay_ms || now.repeat_rate != want.repeat_rate)) {
         int err = input_config_set(&want);
         if (err < 0)
-            printf("desktop: can't set the pointer's speed and buttons: %s\n",
+            printf("desktop: can't set the pointer and the key repeat: %s\n",
+                   error_name(err));
+    }
+    static char layout_applied[INPUT_LAYOUT_NAME_MAX];
+    const char *layout = settings_get_string(desktop.settings, "keyboard", "layout", "");
+    if (prefs_layout_name_ok(layout) && strcmp(layout, layout_applied) != 0) {
+        strlcpy(layout_applied, layout, sizeof layout_applied);
+        int err = input_set_layout(layout);
+        if (err < 0)
+            printf("desktop: can't switch to the keyboard layout '%s': %s\n", layout,
                    error_name(err));
     }
 }

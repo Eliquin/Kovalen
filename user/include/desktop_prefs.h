@@ -23,17 +23,26 @@
  *   [mouse]         speed            25..400 per cent (relative mice)
  *   [mouse]         left_handed      bool   swap the buttons
  *   [mouse]         natural_scroll   bool   the wheel the other way
+ *   [keyboard]      layout           string "us", "de"... ("" = leave the
+ *                                           one in use)
+ *   [keyboard]      repeat_delay     250..1000 ms before a held key repeats
+ *   [keyboard]      repeat_rate      2..30  repeats per second
+ *   [clock]         format_24h       bool   14:05 (true) or 2:05 PM
+ *   [clock]         show_seconds     bool   the panel's clock shows them
+ *   [clock]         show_date        bool   the Pantheon panel shows the
+ *                                           day and date before the time
  *
- * The [mouse] keys are the kernel's pointer configuration (abi/input.h,
- * SYS_INPUT_CONFIG), which is not kept on any disk: the desktop sets it
- * from these keys when it starts (so each person gets their own after
- * logging in) and whenever they change.
+ * The [mouse] and [keyboard] keys are the kernel's input configuration
+ * (abi/input.h, SYS_INPUT_CONFIG), which is not kept on any disk: the
+ * desktop sets it from these keys when it starts (so each person gets
+ * their own after logging in) and whenever they change.
  */
 #ifndef KOVALEN_DESKTOP_PREFS_H
 #define KOVALEN_DESKTOP_PREFS_H
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include "abi/input.h"
 
 /* ------------------------------------------------------ notifications -- */
@@ -116,6 +125,79 @@ static inline struct input_config prefs_input_config(uint32_t speed, bool left_h
     if (natural_scroll)
         c.flags |= INPUT_CONFIG_NATURAL_SCROLL;
     return c;
+}
+
+/* ------------------------------------------------------------- keyboard -- */
+
+/* The choices Settings offers (any value in the ranges works). */
+static const uint32_t prefs_repeat_delay_choices[] = { 250, 500, 750, 1000 };
+#define PREFS_REPEAT_DELAY_CHOICE_COUNT 4
+static const uint32_t prefs_repeat_rate_choices[] = { 10, 20, 30 };
+#define PREFS_REPEAT_RATE_CHOICE_COUNT 3
+
+/* A configured delay / rate, made valid: out of range -> the default. */
+static inline uint32_t prefs_repeat_delay(int64_t configured)
+{
+    if (configured < (int64_t)INPUT_REPEAT_DELAY_MIN ||
+        configured > (int64_t)INPUT_REPEAT_DELAY_MAX)
+        return INPUT_REPEAT_DELAY_DEFAULT;
+    return (uint32_t)configured;
+}
+
+static inline uint32_t prefs_repeat_rate(int64_t configured)
+{
+    if (configured < (int64_t)INPUT_REPEAT_RATE_MIN ||
+        configured > (int64_t)INPUT_REPEAT_RATE_MAX)
+        return INPUT_REPEAT_RATE_DEFAULT;
+    return (uint32_t)configured;
+}
+
+/* Could `name` be a layout name to hand to the kernel? (a-z only, 1 to
+ * INPUT_LAYOUT_NAME_MAX - 1 letters: the kernel decides if it knows it) */
+static inline bool prefs_layout_name_ok(const char *name)
+{
+    size_t n = 0;
+    for (; name[n] != '\0'; n++)
+        if (name[n] < 'a' || name[n] > 'z' || n + 1 >= INPUT_LAYOUT_NAME_MAX)
+            return false;
+    return n > 0;
+}
+
+/* ---------------------------------------------------------------- clock -- */
+
+/*
+ * The time as the clocks show it: "14:05", "14:05:09", "2:05 PM",
+ * "12:00 AM" (midnight), "12:30 PM" (half past noon).
+ */
+static inline void prefs_clock_text(char *out, size_t size, unsigned hour, unsigned minute,
+                                    unsigned second, bool format_24h, bool seconds)
+{
+    if (size == 0)
+        return;
+    char text[16];
+    size_t n = 0;
+    unsigned h = format_24h ? hour : (hour % 12 == 0 ? 12 : hour % 12);
+    if (format_24h || h >= 10)
+        text[n++] = (char)('0' + h / 10);
+    text[n++] = (char)('0' + h % 10);
+    text[n++] = ':';
+    text[n++] = (char)('0' + minute / 10 % 10);
+    text[n++] = (char)('0' + minute % 10);
+    if (seconds) {
+        text[n++] = ':';
+        text[n++] = (char)('0' + second / 10 % 10);
+        text[n++] = (char)('0' + second % 10);
+    }
+    if (!format_24h) {
+        text[n++] = ' ';
+        text[n++] = hour < 12 ? 'A' : 'P';
+        text[n++] = 'M';
+    }
+    text[n] = '\0';
+    size_t i = 0;
+    for (; i + 1 < size && text[i] != '\0'; i++)
+        out[i] = text[i];
+    out[i] = '\0';
 }
 
 #endif

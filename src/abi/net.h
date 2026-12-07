@@ -61,6 +61,14 @@
  *       The Wi-Fi driver's detailed log, as text ('\0'-terminated if it
  *       fits). With flags NET_WIFI_LOG_WITH_KERNEL the kernel log follows:
  *       `wifi log save FILE` writes that to a file, for bug reports.
+ *   SYS_NET(NET_WIFI_KNOWN_SET, const struct net_wifi_known *in) -> 0
+ *       Change how a saved network is used: NET_WIFI_KNOWN_NO_AUTO (never
+ *       joined by itself, only when asked to) and its priority (bits 8-11
+ *       of `flags`, NET_WIFI_KNOWN_PRIORITY: of the saved networks in
+ *       range, the highest priority is joined by itself, the strongest
+ *       signal among equals). Other flag bits must be 0 (the OPEN bit is
+ *       ignored: it is a fact, not a choice). Kept in the saved-networks
+ *       file. -ENOENT not saved, -EINVAL bad flags; -EPERM as above.
  *
  * THE FIREWALL (numbers 48-63, src/net/firewall.h): what may reach this
  * machine from the network. Replies to this machine's own traffic and
@@ -107,7 +115,7 @@
 #define NET_INFO        1u
 #define NET_PING        2u
 #define NET_DNS         16u
-/* Wi-Fi: 32-40 (16 is NET_DNS, 17-31 left for the IP stack). */
+/* Wi-Fi: 32-41 (16 is NET_DNS, 17-31 left for the IP stack). */
 #define NET_WIFI_STATUS     32u
 #define NET_WIFI_SCAN       33u
 #define NET_WIFI_RESULTS    34u
@@ -117,6 +125,7 @@
 #define NET_WIFI_KNOWN      38u
 #define NET_WIFI_ENABLE     39u
 #define NET_WIFI_LOG        40u
+#define NET_WIFI_KNOWN_SET  41u
 /* The firewall: 48-63 (48-55 used so far). */
 #define NET_FW_STATUS       48u
 #define NET_FW_RULES        49u
@@ -324,6 +333,17 @@ struct net_wifi_connect {
 _Static_assert(sizeof(struct net_wifi_connect) == 128, "struct net_wifi_connect is ABI");
 
 #define NET_WIFI_KNOWN_OPEN     (1u << 0)   /* no password                     */
+#define NET_WIFI_KNOWN_NO_AUTO  (1u << 1)   /* not joined by itself            */
+/* The priority, 0-15, in bits 8-11 of `flags` (NET_WIFI_KNOWN_SET). A
+ * network saved without one has NET_WIFI_PRIORITY_DEFAULT. */
+#define NET_WIFI_KNOWN_PRIORITY_SHIFT 8
+#define NET_WIFI_KNOWN_PRIORITY_MASK  (15u << NET_WIFI_KNOWN_PRIORITY_SHIFT)
+#define NET_WIFI_PRIORITY_MAX         15u
+#define NET_WIFI_PRIORITY_DEFAULT     8u
+#define NET_WIFI_KNOWN_PRIORITY(flags) \
+    (((flags) & NET_WIFI_KNOWN_PRIORITY_MASK) >> NET_WIFI_KNOWN_PRIORITY_SHIFT)
+#define NET_WIFI_KNOWN_FLAGS (NET_WIFI_KNOWN_OPEN | NET_WIFI_KNOWN_NO_AUTO | \
+                              NET_WIFI_KNOWN_PRIORITY_MASK)
 
 struct net_wifi_known {
     char     ssid[40];          /* '\0'-terminated                            */

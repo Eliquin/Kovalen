@@ -59,7 +59,7 @@ struct app_state app;
 
 static const struct page *const pages[] = {
     &page_appearance, &page_wallpaper, &page_display, &page_notifications,
-    &page_network, &page_sound, &page_keyboard, &page_mouse,
+    &page_network, &page_wifi, &page_sound, &page_keyboard, &page_mouse,
     &page_users, &page_lock, &page_security,
     &page_datetime, &page_storage, &page_about,
 };
@@ -269,6 +269,19 @@ static void set_page(int page)
     current()->enter();
     ui.work_now = true;                 /* enter() may have started work */
     ui.dirty = DIRTY_ALL;
+}
+
+void app_show_page(const char *key)
+{
+    for (int p = 0; p < PAGE_COUNT; p++) {
+        if (strcmp(pages[p]->key, key) != 0)
+            continue;
+        for (int i = 0; i < ui.item_count; i++)
+            if (ui.items[i].page == p && ui.items[i].anchor[0] == '\0')
+                ui.selected = i;
+        set_page(p);
+        return;
+    }
 }
 
 /* Open item i of the sidebar: its page, and (a search result) scroll to

@@ -61,13 +61,11 @@ struct hid_layout {
 struct hid_state {
     uint8_t  keys[HID_MAX_KEYS];    /* HID usages (page 7) */
     size_t   key_count;
-    /* USB keyboards don't repeat a held key; we do (hid_tick). */
+    /* USB keyboards don't repeat a held key; we do (hid_tick), with the
+     * delay and rate of SYS_INPUT_CONFIG (input_repeat_timing). */
     uint8_t  repeat_usage;          /* 0 = nothing to repeat */
     uint64_t repeat_at;             /* uptime in ms */
 };
-
-#define HID_REPEAT_DELAY_MS 500
-#define HID_REPEAT_RATE_MS  33      /* ~30 per second */
 
 /* Parse a report descriptor. False if it is malformed or describes
  * neither a keyboard nor a mouse. */

@@ -86,7 +86,9 @@ static uint64_t hidden_releases[2];
 /* The pointer configuration, and the fractions of a pixel a slowed-down
  * (or sped-up) relative mouse has moved but not yet shown: at 50 %, two
  * 1-pixel steps make one pixel, instead of none at all. */
-static struct input_config config = { .pointer_speed = INPUT_SPEED_DEFAULT };
+static struct input_config config = { .pointer_speed = INPUT_SPEED_DEFAULT,
+                                       .repeat_delay_ms = INPUT_REPEAT_DELAY_DEFAULT,
+                                       .repeat_rate = INPUT_REPEAT_RATE_DEFAULT };
 static int32_t speed_carry_x, speed_carry_y;
 
 static uint64_t key_event_count;
@@ -94,6 +96,7 @@ static uint64_t pointer_event_count;
 static uint64_t dropped_event_count;
 
 static void (*led_handler)(uint32_t modifiers);
+static void (*repeat_handler)(uint32_t delay_ms, uint32_t rate);
 static void (*emergency_handler)(void);
 
 /* ----------------------------------------------------------- helpers -- */
@@ -436,6 +439,21 @@ void input_set_led_handler(void (*handler)(uint32_t modifiers))
     spin_unlock_irqrestore(&input_lock, flags);
 }
 
+void input_set_repeat_handler(void (*handler)(uint32_t delay_ms, uint32_t rate))
+{
+    uint64_t flags = spin_lock_irqsave(&input_lock);
+    repeat_handler = handler;
+    spin_unlock_irqrestore(&input_lock, flags);
+}
+
+void input_repeat_timing(uint32_t *delay_ms, uint32_t *interval_ms)
+{
+    uint64_t flags = spin_lock_irqsave(&input_lock);
+    *delay_ms = config.repeat_delay_ms;
+    *interval_ms = 1000u / config.repeat_rate;
+    spin_unlock_irqrestore(&input_lock, flags);
+}
+
 void input_set_emergency_handler(void (*handler)(void))
 {
     uint64_t flags = spin_lock_irqsave(&input_lock);
@@ -596,8 +614,13 @@ void input_get_state(struct input_state *out)
 
 bool input_config_valid(const struct input_config *c)
 {
+    bool keep_repeat = c->repeat_delay_ms == 0 && c->repeat_rate == 0;
+    bool repeat_ok = keep_repeat ||
+        (c->repeat_delay_ms >= INPUT_REPEAT_DELAY_MIN &&
+         c->repeat_delay_ms <= INPUT_REPEAT_DELAY_MAX &&
+         c->repeat_rate >= INPUT_REPEAT_RATE_MIN && c->repeat_rate <= INPUT_REPEAT_RATE_MAX);
     return c->pointer_speed >= INPUT_SPEED_MIN && c->pointer_speed <= INPUT_SPEED_MAX &&
-           (c->flags & ~INPUT_CONFIG_FLAGS) == 0 && c->reserved[0] == 0 && c->reserved[1] == 0;
+           (c->flags & ~INPUT_CONFIG_FLAGS) == 0 && repeat_ok && c->reserved == 0;
 }
 
 void input_get_config(struct input_config *out)
@@ -612,9 +635,19 @@ int input_set_config(const struct input_config *c)
     if (!input_config_valid(c))
         return -EINVAL;
     uint64_t flags = spin_lock_irqsave(&input_lock);
-    config = *c;
+    struct input_config next = *c;
+    if (next.repeat_delay_ms == 0) {        /* (both 0: valid) as it is */
+        next.repeat_delay_ms = config.repeat_delay_ms;
+        next.repeat_rate = config.repeat_rate;
+    }
+    bool repeat_changed = next.repeat_delay_ms != config.repeat_delay_ms ||
+                          next.repeat_rate != config.repeat_rate;
+    config = next;
     speed_carry_x = speed_carry_y = 0;
+    void (*repeat)(uint32_t, uint32_t) = repeat_handler;
     spin_unlock_irqrestore(&input_lock, flags);
+    if (repeat_changed && repeat != NULL)
+        repeat(next.repeat_delay_ms, next.repeat_rate);
     return 0;
 }
 

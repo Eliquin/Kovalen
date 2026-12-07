@@ -36,6 +36,13 @@ void input_report_motion(int32_t dx, int32_t dy, int32_t wheel, int32_t hwheel,
     (void)dx; (void)dy; (void)wheel; (void)hwheel; (void)buttons;
 }
 
+/* The kernel's defaults (abi/input.h): 500 ms, then 20 a second. */
+void input_repeat_timing(uint32_t *delay_ms, uint32_t *interval_ms)
+{
+    *delay_ms = INPUT_REPEAT_DELAY_DEFAULT;
+    *interval_ms = 1000 / INPUT_REPEAT_RATE_DEFAULT;
+}
+
 uint64_t timer_uptime_ms(void)
 {
     static uint64_t now;

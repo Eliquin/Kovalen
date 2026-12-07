@@ -471,6 +471,13 @@ void panel_changed(void);
 uint64_t panel_tick(void);
 /* The open-apps list's look: icons and titles, or icons only. */
 void panel_settings_changed(void);
+/* The time as the clocks show it, from [clock] in the settings (24-hour or
+ * AM/PM; seconds only where `may_show_seconds` and asked for:
+ * desktop_prefs.h). And whether seconds are shown (to tick each second). */
+struct date_time;
+void desktop_clock_time(const struct date_time *dt, char *out, size_t size,
+                        bool may_show_seconds);
+bool desktop_clock_seconds(void);
 
 /* ----------------------------------------------------------- quick.c -- */
 

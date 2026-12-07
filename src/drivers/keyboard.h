@@ -9,9 +9,14 @@
 #define DRIVERS_KEYBOARD_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 /* Set up the keyboard on PS/2 port 1 (after ps2_init, before ps2_start).
  * false if there is none. */
 bool keyboard_init(void);
+
+/* The PS/2 "typematic" byte (command 0xF3) closest to a repeat delay in
+ * ms and a rate in repeats per second (input_set_repeat_handler). */
+uint8_t keyboard_typematic_byte(uint32_t delay_ms, uint32_t rate);
 
 #endif

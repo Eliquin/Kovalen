@@ -11,7 +11,9 @@
  *   2. "localhost" (127.0.0.1) and the file /config/hosts, lines of
  *      "ADDRESS NAME [NAME...]" with # comments;
  *   3. its cache of earlier answers (until their TTL runs out);
- *   4. the DNS servers DHCP gave (net_dns()), one after another, each
+ *   4. the DNS servers: your own, if you chose some ([dns] in the
+ *      "network" settings, below), else those DHCP gave (net_dns()),
+ *      one after another, each
  *      question with a new random ID from a new random port, waiting a
  *      little longer each round, until the time is up. An answer too
  *      long for UDP is asked again over TCP. A name without a dot is
@@ -26,6 +28,18 @@
 
 #include "kovalen.h"
 #include "lib/dns.h"
+
+/*
+ * YOUR OWN DNS SERVERS (Settings > Network, or `config set network ...`):
+ *   [dns] mode    = "custom"            ("automatic", the default: DHCP's)
+ *   [dns] servers = ["1.1.1.1", "9.9.9.9"]   up to NET_DNS_SERVERS_MAX
+ * in the settings domain "network" (settings.h) - /config is each
+ * person's own, so these are the servers YOUR programs ask. A list with
+ * no usable address counts as "automatic". dns_custom_servers() reads
+ * them: how many there are (0: use DHCP's).
+ */
+#define DNS_SETTINGS_DOMAIN "network"
+size_t dns_custom_servers(uint32_t *out, size_t max);
 
 /* Errors besides the usual: -ENOENT (no such name), -ENODATA (the name
  * exists but has no address of that kind), -ETIMEDOUT (no server
