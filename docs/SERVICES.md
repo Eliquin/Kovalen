@@ -592,3 +592,95 @@ one works once it is back). `servicetest` checks `-EPERM` for an
 ordinary program. A host fuzzer runs `accountk`'s file parser.
 `tests/recovery-test.sh` adds a stick without `/bin/accountk`: the
 rescue console opens without a password and says why.
+
+## 14. The secure screen (Boot hardening item 9)
+
+**The problem.** The lock screen used to be drawn by the desktop: an
+ordinary program, which any other program of the session talks to and
+could imitate - a full-screen window that looks like the lock screen
+gets the password typed into it. And a hung or replaced desktop decided
+alone whether the screen was locked.
+
+**The answer, as Windows has had it since NT: a key only the kernel
+sees, and a screen only the kernel can call up.**
+
+- **Ctrl+Alt+Del is the secure attention key.** `src/input/input.c`
+  catches it like Ctrl+Alt+Backspace: it is never delivered to any
+  program. It wakes the session's secure-screen thread
+  (`src/session/secure.c`).
+- **The secure screen** is `/bin/login --secure`, started by the kernel
+  itself (not by `sessionk`, not by the desktop) as `nobody`. It is the
+  only process that may open the display and the input with
+  `DISPLAY_OPEN_SECURE` / `INPUT_OPEN_SECURE`: they don't fail with
+  `-EBUSY` because the desktop has them - they go *on top*. While the
+  secure screen has them, the desktop's frames are accepted and
+  dropped (it keeps running, it just can't be seen) and it gets no input
+  at all. When the secure screen ends, the desktop has them back and gets
+  one `INPUT_EVENT_EXPOSE`: draw everything again.
+- **Two reasons to show it** (`LOGIN_SECURE_INFO` tells it which):
+  - *attention* - Ctrl+Alt+Del in a desktop session: **Lock**, **Sign
+    out**, **Cancel** (Esc). It says it comes from Kovalen itself.
+  - *locked* - the screen is locked: a curtain with the clock and
+    "Press Ctrl+Alt+Del to unlock", then the person's name and the
+    password field. Only Ctrl+Alt+Del lifts the curtain (the kernel tells
+    the secure screen with `INPUT_EVENT_ATTENTION`, which no other
+    program can receive). So the habit is: **always Ctrl+Alt+Del before
+    a password.** On a fake lock screen that key brings up the real one,
+    and the fake never sees what is typed.
+- **The lock is the kernel's.** `LOGIN_LOCK` (the session's desktop:
+  Super+L, the power menu, the idle timer; or the secure screen's Lock)
+  sets the session's `locked` state and starts the secure screen in
+  *locked*. `LOGIN_UNLOCK` (the password) is answered **only to the
+  secure screen**, about the person logged in, with the same wait after
+  wrong passwords as everywhere (S10). A right one clears `locked`; the
+  secure screen exits and the desktop is uncovered.
+- **Fail closed.** While locked, nothing uncovers the desktop but a right
+  password: if the secure screen crashes or is ended, the kernel starts
+  it again. Ctrl+Alt+Backspace does nothing while the secure screen is
+  up or the session is locked (it would take the input from the covered
+  desktop, ending a locked person's session for anyone at the keyboard);
+  the rescue console still takes everything. If the secure
+  screen can't start or crashes 3 times within a minute while locked,
+  the session is ended (as a logout: the programs are ended, nothing is
+  shown) and the login screen comes - safe, and the owner is not locked
+  out of the computer.
+- **Who may do what.**
+
+| | who |
+|---|---|
+| `DISPLAY_OPEN_SECURE`, `INPUT_OPEN_SECURE` | the secure screen the kernel started, only while it runs |
+| `LOGIN_LOCK` | the session's desktop, the secure screen |
+| `LOGIN_UNLOCK` | the secure screen only (it was the desktop) |
+| `LOGIN_SECURE_INFO` | the secure screen only |
+| `LOGIN_LOGOUT` | the person, root - and the secure screen's Sign out |
+| `LOGIN_WAIT` | the login screen, the secure screen (no longer the desktop) |
+
+- **Where it doesn't apply.** At the login screen after the boot nobody
+  is logged in and only the system's own programs run: Ctrl+Alt+Del does
+  nothing there. At the text console and in the rescue console it does
+  nothing either. Under VMware on a Windows computer, Windows keeps
+  Ctrl+Alt+Del for itself: use VMware's Ctrl+Alt+Insert, which sends it
+  to the virtual machine.
+
+**Tests.** KTESTs (`src/session/secure_test.c`): Ctrl+Alt+Del reaches no
+program, only the session's handler; the secure screen's input goes over
+the desktop's grab, which gets nothing and then one EXPOSE;
+Ctrl+Alt+Backspace takes nothing while it is up or the session is
+locked; between two secure screens a locked session's input goes to
+nobody; the rescue console takes everything; only the secure screen may
+unlock or ask why it runs; a locked session whose secure screen crashes
+at once gets a new one twice, then is ended - covered all the while.
+`syscalltest` checks that an ordinary program can't open the screen or
+the input with the secure flags, lock, unlock or ask.
+`tests/secure-screen-test.sh` (`make test-secure-screen`, part of `make
+test`) drives a real boot: log in, Ctrl+Alt+Del → Cancel, Ctrl+Alt+Del →
+Lock, Ctrl+Alt+Backspace (nothing), typing on the curtain (nothing),
+Ctrl+Alt+Del, a wrong and the right password, Ctrl+Alt+Del → Sign out;
+it saves the screens in `build/secure-screen-test/`.
+
+**Where the code is.** `src/session/secure.c` (the lock, the thread),
+`src/input/input.c` (the key, the secure grab, the hold),
+`src/proc/syscall_display.c` (the cover, the hold),
+`user/programs/login/secure.c` (the secure screen), `user/wm/wm.c`
+(`wm_set_secure`), `user/programs/desktop/lock.c` (the desktop only asks
+to lock, and redraws on EXPOSE).

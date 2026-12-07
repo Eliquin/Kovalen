@@ -554,6 +554,19 @@ static void test_security(void)
     EXPECT(login_wait((const char *)KERNEL_ADDRESS), -EPERM);
     EXPECT(login_change("root", "toor", "new-password"), -EPERM);
     EXPECT(login_change((const char *)KERNEL_ADDRESS, NULL, NULL), -EPERM);
+
+    /* The secure screen's (docs/SERVICES.md section 14): only the one the
+     * kernel started may draw over the desktop, read the keys there, ask
+     * why it runs or unlock; only the session's desktop may lock. */
+    struct login_info secure_info;
+    EXPECT(display_open_flags(DISPLAY_OPEN_SECURE, NULL), -EPERM);
+    EXPECT(input_open_flags(INPUT_OPEN_SECURE), -EPERM);
+    EXPECT(display_open_flags(0x80, NULL), -EINVAL);
+    EXPECT(input_open_flags(0x80), -EINVAL);
+    EXPECT(login_secure_info(&secure_info), -EPERM);
+    EXPECT(login_unlock("toor"), -EPERM);
+    EXPECT(login_unlock((const char *)KERNEL_ADDRESS), -EPERM);
+    EXPECT(login_lock(), -EPERM);
 }
 
 /* SYS_THREAD, SYS_FUTEX, SYS_SCHED (abi/thread.h): every bad argument

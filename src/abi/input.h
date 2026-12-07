@@ -99,7 +99,19 @@ enum input_event_type {
      * releases may be missing: ask SYS_INPUT_STATE which keys and buttons
      * are really down now. */
     INPUT_EVENT_OVERFLOW = 3,
+    /* The secure screen (docs/SERVICES.md section 14) had the screen and
+     * the input and has ended: draw EVERYTHING again - the frames sent
+     * meanwhile never reached the screen. Only to the program that has
+     * the input under it. */
+    INPUT_EVENT_EXPOSE   = 4,
+    /* Ctrl+Alt+Del, the secure attention key: never delivered to any
+     * program - only this note, and only to the secure screen. */
+    INPUT_EVENT_ATTENTION = 5,
 };
+
+/* SYS_INPUT_OPEN's flags. */
+#define INPUT_OPEN_SECURE 1u    /* the kernel's secure screen only: on top
+                                 * of whoever has the input */
 
 enum key_action {
     KEY_ACTION_RELEASE = 0,

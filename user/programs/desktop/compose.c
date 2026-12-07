@@ -123,7 +123,7 @@ static bool rect_covers(struct gfx_rect outer, struct gfx_rect inner)
 
 bool window_visible(const struct window *w)
 {
-    if (w == NULL || !w->used || w->minimized || lock_active())
+    if (w == NULL || !w->used || w->minimized)
         return false;
     struct gfx_rect frame = gfx_rect_intersect(w->frame, gfx_surface_rect(&desktop.display.frame));
     if (gfx_rect_empty(frame))
@@ -355,13 +355,6 @@ static void draw_snap_preview(struct gfx_surface *s)
 static void draw_scene(struct gfx_surface *s)
 {
     struct gfx_rect clip = s->clip;
-    if (lock_active()) {
-        lock_draw(s);
-        if (desktop.dim > 0)
-            gfx_fill_rect(s, s->clip, gfx_rgba(0, 0, 0, desktop.dim));
-        wm_cursor_draw(s, desktop.cursor, desktop.pointer_x, desktop.pointer_y);
-        return;
-    }
     int first = 0;
     bool covered = false;
     for (int i = stack_count - 1; i >= 0 && !covered; i--) {

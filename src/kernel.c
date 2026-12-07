@@ -100,6 +100,7 @@
 #include "fs/vfs.h"
 #include "fs/storage.h"
 #include "session/homes.h"
+#include "session/secure.h"
 #include "proc/accounts.h"
 #include "fs/diskman.h"
 #include "proc/signal.h"
@@ -750,6 +751,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
      * then sessionk, which brings up the login screen or the console
      * (docs/SERVICES.md). This thread becomes the console thread. */
     security_service_init();
+    session_secure_start();             /* Ctrl+Alt+Del and the lock */
     start_process_one();
     session_console_thread();
 }

@@ -172,6 +172,11 @@ int gfx_image_save(const char *path, const struct gfx_surface *s, struct gfx_rec
 
 int gfx_display_open(struct gfx_display *d)
 {
+    return gfx_display_open_flags(d, 0);
+}
+
+int gfx_display_open_flags(struct gfx_display *d, uint32_t flags)
+{
     struct display_info info;
     d->handle = -1;
     d->presents = 0;
@@ -186,7 +191,7 @@ int gfx_display_open(struct gfx_display *d)
     if (result < 0)
         return result;
     gfx_clear(&d->frame, gfx_rgb(0, 0, 0));
-    int handle = display_open(&info);
+    int handle = display_open_flags(flags, &info);
     if (handle < 0) {
         gfx_surface_free(&d->frame);
         return handle;

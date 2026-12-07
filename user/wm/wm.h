@@ -86,6 +86,7 @@ enum wm_event_type {
     WM_EVENT_TRAY,          /* a tray icon was clicked: tray_id, button     */
     WM_EVENT_FRAME,         /* a frame callback: draw now (frame)           */
     WM_EVENT_WINDOW_LIST,   /* a watched window changed: change, entry      */
+    WM_EVENT_ATTENTION,     /* secure screen only: Ctrl+Alt+Del was pressed */
 };
 
 /* WM_EVENT_FRAME: see WM_EV_FRAME in protocol.h. Monotonic nanoseconds. */
@@ -164,6 +165,11 @@ int wm_notify(const char *title, const char *body, const char *icon);
 /* Lock the screen now, as Super+L does (Settings' "Lock Now"). Needs no
  * window. 0, or -ENOENT when there is no desktop. */
 int wm_lock_screen(void);
+
+/* The secure screen (login --secure) only, before wm_window_open: take
+ * the screen and the input over the desktop (DISPLAY_OPEN_SECURE and
+ * INPUT_OPEN_SECURE), never as a desktop window. */
+void wm_set_secure(bool on);
 
 /*
  * The panel's tray: a small icon for a program that keeps running in the

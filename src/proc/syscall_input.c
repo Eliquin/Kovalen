@@ -28,6 +28,7 @@
 #include "proc/object.h"
 #include "proc/uaccess.h"
 #include "session/session.h"
+#include "session/secure.h"
 #include "abi/syscall.h"
 #include "input/input.h"
 #include "drivers/timer.h"
@@ -84,10 +85,13 @@ static const struct kobject_ops input_handle_ops = {
 INPUT_SYSCALL(sys_input_open)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
-    if (a1 != 0)
-        return -EINVAL;                 /* no flags defined yet */
+    if ((a1 & ~(uint64_t)INPUT_OPEN_SECURE) != 0)
+        return -EINVAL;
+    bool on_top = (a1 & INPUT_OPEN_SECURE) != 0;
     struct process *self = process_current();
-    if (!process_in_foreground(self))
+    /* The secure screen is not in the foreground (the desktop is, under
+     * it): it is let in because the kernel started it as that. */
+    if (on_top ? !session_is_secure_screen(process_pid(self)) : !process_in_foreground(self))
         return -EPERM;
 
     struct input_handle *handle = kzalloc(sizeof *handle);
@@ -97,7 +101,7 @@ INPUT_SYSCALL(sys_input_open)
     strlcpy(handle->name, self->name, sizeof handle->name);
     input_client_init(&handle->client, handle->name);
 
-    int err = input_grab(&handle->client);
+    int err = on_top ? input_grab_secure(&handle->client) : input_grab(&handle->client);
     int result = err;
     if (err == 0) {
         result = handle_install(&self->handles, &handle->object, RIGHT_READ);

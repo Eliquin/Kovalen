@@ -416,10 +416,13 @@ understand all of it.
   console; a clean desktop (no icons); glass **window frames** with minimize, maximize
   and close, moving, resizing from every edge, double-click to maximize,
   **Aero Snap** (drag to the top or a side), Alt+Tab, Win+D, Win+R,
-  Win+Up/Down, Alt+F4; a **lock screen** (Win+L, or Lock in the power
-  pop-over: a big clock over the darkened wallpaper, the windows hidden,
-  every key held until the kernel accepts your password, and a countdown
-  after wrong ones: "Wrong password - try again in 8 s"); **notifications**
+  Win+Up/Down, Alt+F4; **Ctrl+Alt+Del** and a **lock screen** that the
+  desktop can't fake (Win+L, Lock in the power pop-over or the
+  Ctrl+Alt+Del menu: the kernel locks the session and covers the desktop
+  with its own secure screen, `login --secure` - a big clock over the
+  wallpaper until Ctrl+Alt+Del, then your password, which only that
+  screen sees, and a countdown after wrong ones; docs/SERVICES.md
+  section 14); **notifications**
   - toasts in the corner that programs post with `wm_notify()` or
   `run notify TITLE TEXT`, kept in the bell's list; and its own Run, About
   and message windows.

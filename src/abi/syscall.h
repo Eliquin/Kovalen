@@ -140,9 +140,9 @@ enum syscall_number {
      * wrong name or password (after a delay), -EPERM = not the login
      * screen. LOGIN_LOGOUT: end the session of whoever is logged in -
      * only they (or root) may. LOGIN_UNLOCK: is `password` the logged-in
-     * user's? Only the session's desktop may ask (its lock screen):
-     * 0 = yes, -EACCES = no, -EPERM = not the desktop, -ENOENT = nobody
-     * logged in.
+     * user's? Only the kernel's secure screen may ask (docs/SERVICES.md
+     * section 14); a right one unlocks the session: 0 = yes, -EACCES =
+     * no, -EPERM = not the secure screen, -ENOENT = nobody logged in.
      * Wrong passwords (S10): after one, that account waits 1, 2, 4, 8,
      * 16, then 30 seconds before the next try is even looked at; a try
      * during the wait gets -EAGAIN at once (LOGIN_WAIT says how long).
@@ -220,6 +220,14 @@ enum syscall_number {
                                          * of this login to say so, 0 for a later
                                          * one (restarted after a crash): only the
                                          * first starts the person's startup apps */
+#define LOGIN_LOCK    7u                /* lock the session: the kernel's secure
+                                         * screen asks for the password (the
+                                         * session's desktop, the secure screen) */
+#define LOGIN_SECURE_INFO 8u            /* (info) the secure screen only: why it
+                                         * was started (LOGIN_SECURE_*); info's
+                                         * last_name is who is logged in */
+#define LOGIN_SECURE_ATTENTION 1        /* Ctrl+Alt+Del: Lock, Sign out, Cancel */
+#define LOGIN_SECURE_LOCKED    2        /* locked: only the password ends it */
 #define LOGIN_READY_FIRST 1
 #define LOGIN_CHANGE_REQUIRED 1         /* LOGIN_TRY: right, but choose a new one first */
 #define LOGIN_NEW_PASSWORD_MIN 4        /* characters, for LOGIN_CHANGE           */

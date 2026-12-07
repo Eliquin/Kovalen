@@ -113,6 +113,8 @@ bool session_rescue_active(void);
 /* Who is logged in: false if nobody is. `name` (may be NULL) gets the
  * name, `out` (may be NULL) the credentials. */
 bool session_user(char *name, size_t size, struct cred *out);
+/* The session's desktop process, or 0. */
+int64_t session_desktop_pid(void);
 /* The credentials the session's programs get: the logged-in person's,
  * or (nobody logged in: tests) the caller's own. */
 struct cred session_cred(void);

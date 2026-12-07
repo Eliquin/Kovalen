@@ -62,4 +62,10 @@ struct display_frame {
 /* Rectangles per SYS_DISPLAY_PRESENT, at most. */
 #define DISPLAY_PRESENT_MAX_RECTS 256
 
+/* SYS_DISPLAY_OPEN's flags. */
+#define DISPLAY_OPEN_SECURE 1u  /* the kernel's secure screen only
+                                 * (docs/SERVICES.md section 14): on top of
+                                 * the owner, whose frames are dropped
+                                 * until it ends */
+
 #endif

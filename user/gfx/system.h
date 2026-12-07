@@ -71,6 +71,8 @@ struct gfx_display {
  * -EPERM (not in the foreground), -EBUSY (another program has it),
  * -ENODEV (no screen), -ENOMEM. */
 int gfx_display_open(struct gfx_display *d);
+/* The same with DISPLAY_OPEN_* flags (the secure screen). */
+int gfx_display_open_flags(struct gfx_display *d, uint32_t flags);
 
 /* Show the damaged parts of the frame and forget the damage. 0, or
  * -EPIPE if the user took the screen back (Ctrl+Alt+Backspace). */

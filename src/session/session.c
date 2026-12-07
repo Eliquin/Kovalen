@@ -6,6 +6,7 @@
  */
 #include <stdint.h>
 #include "session/session.h"
+#include "session/secure.h"
 #include "shell/shell.h"
 #include "shell/jobs.h"
 #include "proc/process.h"
@@ -95,6 +96,11 @@ struct cred session_cred(void)
     return c;
 }
 
+int64_t session_desktop_pid(void)
+{
+    return __atomic_load_n(&desktop_pid, __ATOMIC_ACQUIRE);
+}
+
 bool session_user(char *name, size_t size, struct cred *out)
 {
     uint64_t flags = spin_lock_irqsave(&state_lock);
@@ -169,8 +175,10 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
     if (op == LOGIN_LOGOUT) {
         struct cred caller = me != NULL ? process_cred(me) : cred_current();
         uint64_t flags = spin_lock_irqsave(&state_lock);
+        bool secure_screen = me != NULL && session_is_secure_screen(process_pid(me));
         int err = !logged_in ? -ENOENT
-                : cred_is_root(&caller) || caller.uid == user_cred.uid ? 0 : -EPERM;
+                : cred_is_root(&caller) || caller.uid == user_cred.uid || secure_screen
+                ? 0 : -EPERM;
         spin_unlock_irqrestore(&state_lock, flags);
         if (err == 0)
             session_request_logout();
@@ -197,37 +205,19 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
         spin_unlock_irqrestore(&state_lock, f);
         return first ? LOGIN_READY_FIRST : 0;
     }
-    if (op == LOGIN_UNLOCK) {
-        /* The desktop's lock screen: only it may ask, and only about the
-         * user logged in (whose name it doesn't even pass). A wrong
-         * password costs the same delay as at the login screen, so this
-         * is no faster way to guess. */
-        char who_name[ACCOUNT_NAME_MAX], secret[ACCOUNT_PASSWORD_MAX + 1];
-        uint64_t f = spin_lock_irqsave(&state_lock);
-        bool is_desktop = me != NULL && desktop_pid != 0 && process_pid(me) == desktop_pid;
-        bool someone = logged_in;
-        strlcpy(who_name, user_name, sizeof who_name);
-        spin_unlock_irqrestore(&state_lock, f);
-        if (!is_desktop)
-            return -EPERM;
-        if (!someone)
-            return -ENOENT;
-        long got = copy_string_from_user(secret, password, sizeof secret);
-        if (got < 0) {
-            secure_zero(secret, sizeof secret);
-            return got == -ENAMETOOLONG ? -EACCES : got;
-        }
-        int verdict = account_check_password(who_name, secret, NULL);
-        secure_zero(secret, sizeof secret);
-        return verdict;
-    }
+    if (op == LOGIN_UNLOCK)             /* the secure screen only (secure.c) */
+        return session_unlock(me != NULL ? process_pid(me) : 0, password);
+    if (op == LOGIN_LOCK)
+        return session_lock(me != NULL ? process_pid(me) : 0);
+    if (op == LOGIN_SECURE_INFO)
+        return session_secure_info(me != NULL ? process_pid(me) : 0, info);
     if (op == LOGIN_WAIT) {
         /* How long a name must wait after wrong passwords: for the login
-         * screen's and the lock screen's "Try again in 8 s" - only them,
+         * screen's and the secure screen's "Try again in 8 s" - only them,
          * so other programs can't watch someone's tries. */
         uint64_t f = spin_lock_irqsave(&state_lock);
         bool asker = me != NULL && ((login_pid != 0 && process_pid(me) == login_pid) ||
-                                    (desktop_pid != 0 && process_pid(me) == desktop_pid));
+                                    session_is_secure_screen(process_pid(me)));
         spin_unlock_irqrestore(&state_lock, f);
         if (!asker)
             return -EPERM;
@@ -553,6 +543,7 @@ static void logout(void)
     user_name[0] = '\0';
     user_home[0] = '\0';
     spin_unlock_irqrestore(&state_lock, flags);
+    session_secure_logged_out();        /* no lock left behind */
     shell_console_reset("/");
     vfs_sync_all();
     kprintf("\f");                     /* nothing of theirs left on the screen */

@@ -41,6 +41,15 @@
  * reads then fail with -EPIPE). A frozen program can't hold the keyboard
  * hostage.
  *
+ * THE SECURE SCREEN (docs/SERVICES.md section 14)
+ * Ctrl+Alt+Del, the secure attention key, is never delivered to any
+ * program: it calls the session's attention handler. The kernel's secure
+ * screen grabs with input_grab_secure: ON TOP of the ordinary grabber,
+ * which keeps its grab but gets nothing until the secure screen lets go -
+ * then one INPUT_EVENT_EXPOSE (draw everything again). Ctrl+Alt+Backspace
+ * never takes the input from the secure screen (a locked session must not
+ * be opened by a key); only the rescue console does (input_revoke_grab).
+ *
  * LOCKING
  * Drivers report from interrupt handlers, readers run in threads; one
  * spinlock, always taken with interrupts off, protects everything here.
@@ -77,6 +86,8 @@ static uint32_t pointer_buttons;
 static uint32_t screen_w = 1, screen_h = 1;
 
 static struct input_client *grabber;
+static struct input_client *secure;     /* the secure screen: above grabber */
+static bool secure_hold;                /* locked: nobody else gets input   */
 /* Keys that were already down when the current destination (a grabbing
  * client, or the console after a grab ended) started receiving: their
  * releases are not passed on - it never saw them go down. Without this,
@@ -98,6 +109,7 @@ static uint64_t dropped_event_count;
 static void (*led_handler)(uint32_t modifiers);
 static void (*repeat_handler)(uint32_t delay_ms, uint32_t rate);
 static void (*emergency_handler)(void);
+static void (*attention_handler)(void);
 
 /* ----------------------------------------------------------- helpers -- */
 
@@ -208,7 +220,11 @@ static void client_push(struct input_client *client, const struct input_event *e
 /* Send an event to its one destination (input_lock held). */
 static void deliver(const struct input_event *event)
 {
-    if (grabber != NULL)
+    if (secure != NULL)
+        client_push(secure, event);
+    else if (secure_hold)
+        return;                         /* locked, between two secure screens */
+    else if (grabber != NULL)
         client_push(grabber, event);
     else
         tty_deliver(event);
@@ -228,6 +244,12 @@ static struct input_client *revoke_locked(void)
         poll_notify(victim);
     }
     return victim;
+}
+
+/* Ctrl+Alt+Del (either Delete key; with or without Shift). */
+bool key_is_secure_attention(uint16_t key, bool pressed, uint32_t mods)
+{
+    return pressed && key == KEY_DELETE && (mods & MOD_CTRL) && (mods & MOD_ALT);
 }
 
 /* ---------------------------------------------------------- drivers -- */
@@ -293,25 +315,46 @@ void input_report_key(uint16_t key, bool pressed)
 
     /* The emergency exit: Ctrl+Alt+Backspace takes the input back - and,
      * through the emergency handler, the screen (proc/syscall_display.c).
-     * The key press itself goes nowhere. */
+     * The key press itself goes nowhere. Not while the secure screen is
+     * up or the session is locked: the desktop under it gets no input
+     * anyway, and taking it away would end a locked person's session for
+     * anyone at the keyboard. (The key then goes to the secure screen.) */
     struct input_client *revoked = NULL;
     bool emergency = pressed && !repeat && key == KEY_BACKSPACE &&
-                     (modifiers & MOD_CTRL) && (modifiers & MOD_ALT);
+                     (modifiers & MOD_CTRL) && (modifiers & MOD_ALT) &&
+                     secure == NULL && !secure_hold;
     if (emergency)
         revoked = revoke_locked();
+    /* The secure attention key: no program sees it, only the session's
+     * handler - and the secure screen, as a note that it was pressed.
+     * Its release is hidden too (nobody saw it go down). */
+    bool attention = key_is_secure_attention(key, pressed, modifiers);
+    if (attention) {
+        hidden_releases[key / 64] |= hidden_bit;
+        if (!repeat && secure != NULL) {
+            struct input_event note = event;
+            note.type = INPUT_EVENT_ATTENTION;
+            note.key = KEY_NONE;
+            note.codepoint = 0;
+            client_push(secure, &note);
+        }
+    }
 
     key_event_count++;
-    if (!emergency && !hide)
+    if (!emergency && !attention && !hide)
         deliver(&event);
     uint32_t led_state = modifiers;
     void (*leds)(uint32_t) = led_handler;
     void (*on_emergency)(void) = emergency_handler;
+    void (*on_attention)(void) = attention && !repeat ? attention_handler : NULL;
     spin_unlock_irqrestore(&input_lock, flags);
 
     if (leds_changed && leds != NULL)
         leds(led_state);
     if (emergency && on_emergency != NULL)
         on_emergency();
+    if (on_attention != NULL)
+        on_attention();
     if (revoked != NULL)
         kprintf("\n[input] Ctrl+Alt+Backspace: keyboard and mouse taken back from \"%s\"\n",
                 revoked->name);
@@ -461,6 +504,15 @@ void input_set_emergency_handler(void (*handler)(void))
     spin_unlock_irqrestore(&input_lock, flags);
 }
 
+input_attention_fn input_set_attention_handler(input_attention_fn handler)
+{
+    uint64_t flags = spin_lock_irqsave(&input_lock);
+    input_attention_fn old = attention_handler;
+    attention_handler = handler;
+    spin_unlock_irqrestore(&input_lock, flags);
+    return old;
+}
+
 /* ---------------------------------------------------------- readers -- */
 
 void input_client_init(struct input_client *client, const char *name)
@@ -492,6 +544,61 @@ int input_grab(struct input_client *client)
     return result;
 }
 
+int input_grab_secure(struct input_client *client)
+{
+    uint64_t flags = spin_lock_irqsave(&input_lock);
+    int result = 0;
+    if (secure == client) {
+        result = 0;
+    } else if (secure != NULL || grabber == client) {
+        result = -EBUSY;
+    } else {
+        secure = client;
+        hidden_releases[0] = keys_down[0];
+        hidden_releases[1] = keys_down[1];
+        client->grabbing = true;
+        client->revoked = false;
+        client->overflowed = false;
+        client->count = 0;
+        client->head = 0;
+    }
+    spin_unlock_irqrestore(&input_lock, flags);
+    return result;
+}
+
+static void expose_locked(void)
+{
+    if (grabber == NULL)
+        return;
+    struct input_event expose = {
+        .time_ms = timer_uptime_ms(),
+        .type = INPUT_EVENT_EXPOSE,
+        .modifiers = (uint16_t)modifiers,
+        .buttons = pointer_buttons,
+        .x = pointer_x,
+        .y = pointer_y,
+    };
+    client_push(grabber, &expose);
+}
+
+void input_secure_hold(bool on)
+{
+    uint64_t flags = spin_lock_irqsave(&input_lock);
+    bool was = secure_hold;
+    secure_hold = on;
+    if (was && !on && secure == NULL) {
+        hidden_releases[0] = keys_down[0];
+        hidden_releases[1] = keys_down[1];
+        expose_locked();
+    }
+    spin_unlock_irqrestore(&input_lock, flags);
+}
+
+bool input_secure_active(void)
+{
+    return __atomic_load_n(&secure, __ATOMIC_ACQUIRE) != NULL;
+}
+
 void input_release(struct input_client *client)
 {
     uint64_t flags = spin_lock_irqsave(&input_lock);
@@ -499,6 +606,24 @@ void input_release(struct input_client *client)
         grabber = NULL;
         hidden_releases[0] = keys_down[0];
         hidden_releases[1] = keys_down[1];
+    }
+    if (secure == client) {
+        /* The secure screen ended: the one under it has the input again,
+         * and must draw everything (its frames were dropped meanwhile). */
+        secure = NULL;
+        hidden_releases[0] = keys_down[0];
+        hidden_releases[1] = keys_down[1];
+        if (grabber != NULL && !secure_hold) {
+            struct input_event expose = {
+                .time_ms = timer_uptime_ms(),
+                .type = INPUT_EVENT_EXPOSE,
+                .modifiers = (uint16_t)modifiers,
+                .buttons = pointer_buttons,
+                .x = pointer_x,
+                .y = pointer_y,
+            };
+            client_push(grabber, &expose);
+        }
     }
     client->grabbing = false;
     /* Wake anyone still waiting in input_read so they notice. */
@@ -523,8 +648,19 @@ bool input_revoke_grab(void)
 {
     uint64_t flags = spin_lock_irqsave(&input_lock);
     struct input_client *victim = revoke_locked();
+    /* The rescue console: the secure screen goes too. */
+    secure_hold = false;
+    struct input_client *top = secure;
+    if (top != NULL) {
+        secure = NULL;
+        top->grabbing = false;
+        top->revoked = true;
+        wait_queue_wake_all(&top->waiters);
+    }
     spin_unlock_irqrestore(&input_lock, flags);
-    return victim != NULL;
+    if (top != NULL)
+        poll_notify(top);
+    return victim != NULL || top != NULL;
 }
 
 long input_read(struct input_client *client, struct input_event *out, size_t max,

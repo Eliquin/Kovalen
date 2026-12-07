@@ -11,6 +11,10 @@ the serial log. SCRIPT has one step per line:
                     last `expect` matched (so a prompt seen twice is waited
                     for twice), then continue after it
     type TEXT       type TEXT and Enter (TEXT may be empty)
+    key NAME        press one key or chord (a QEMU sendkey name, such as
+                    esc or ctrl-alt-delete)
+    sleep SECONDS   wait
+    screendump PATH save the screen (PPM) - for a person to look at
     # ...           a comment
 
 Exit status 0 when every step is done; 1 and the step that timed out
@@ -100,6 +104,16 @@ def main():
                 drain()
             monitor.sendall(b'sendkey ret\n')
             time.sleep(0.2)
+            drain()
+        elif word == 'key':
+            monitor.sendall(('sendkey %s\n' % text).encode())
+            time.sleep(0.3)
+            drain()
+        elif word == 'sleep':
+            time.sleep(float(text))
+        elif word == 'screendump':
+            monitor.sendall(('screendump %s\n' % text).encode())
+            time.sleep(0.5)
             drain()
         else:
             print('console-drive: step %d: unknown "%s"' % (number, word))

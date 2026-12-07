@@ -528,7 +528,8 @@ static void test_display(void)
     EXPECT(info.width > 0 && info.height > 0, 1);
     EXPECT(info.format, DISPLAY_FORMAT_XRGB8888);
     EXPECT(display_info((struct display_info *)KERNEL_ADDRESS), -EFAULT);
-    EXPECT(syscall2(SYS_DISPLAY_OPEN, 1, 0), -EINVAL);          /* unknown flag */
+    EXPECT(syscall2(SYS_DISPLAY_OPEN, 2, 0), -EINVAL);          /* unknown flag */
+    EXPECT(syscall2(SYS_DISPLAY_OPEN, DISPLAY_OPEN_SECURE, 0), -EPERM); /* not the secure screen */
     EXPECT(syscall2(SYS_DISPLAY_OPEN, 0, KERNEL_ADDRESS), -EFAULT);
 
     struct display_info got;

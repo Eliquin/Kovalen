@@ -1,0 +1,387 @@
+/*
+ * secure.c - the secure screen: Ctrl+Alt+Del and the session's lock
+ * (docs/SERVICES.md section 14, Boot hardening item 9).
+ *
+ * WHAT THE KERNEL KEEPS HERE
+ *   - whether the session is LOCKED. Only a right password at the secure
+ *     screen (LOGIN_UNLOCK) or the end of the session clears it;
+ *   - which process is the secure screen: /bin/login --secure, started by
+ *     this file's kernel thread as `nobody`. Only it may open the screen
+ *     and the input on top of the desktop (session_is_secure_screen), and
+ *     ask LOGIN_UNLOCK and LOGIN_SECURE_INFO;
+ *   - why it was started: ATTENTION (Ctrl+Alt+Del: Lock, Sign out,
+ *     Cancel) or LOCKED.
+ *
+ * FAIL CLOSED
+ * While locked, the display and the input HOLD (display_hold,
+ * input_secure_hold): the desktop is covered and gets no input even in
+ * the moment between a secure screen that crashed and the next one. A
+ * secure screen that ends while locked is started again; 3 that end
+ * within a minute, or one that can't start, end the session instead
+ * (a logout: the programs end, the login screen comes) - nothing of the
+ * person's is ever shown without the password, and the owner is never
+ * locked out of the computer.
+ *
+ * THE THREAD
+ * Ctrl+Alt+Del comes in interrupt context (input.c): it only wakes the
+ * thread. The thread also looks every POLL_MS whether the secure screen
+ * still runs, and does everything else: starting it, noticing its end,
+ * the hold.
+ */
+#include "session/session.h"
+#include "session/secure.h"
+#include "proc/process.h"
+#include "proc/accounts.h"
+#include "proc/syscall_display.h"
+#include "proc/uaccess.h"
+#include "abi/syscall.h"
+#include "abi/exceptions.h"
+#include "input/input.h"
+#include "drivers/timer.h"
+#include "sched/thread.h"
+#include "sync/spinlock.h"
+#include "sync/semaphore.h"
+#include "lib/klog.h"
+#include "lib/errno.h"
+#include "lib/string.h"
+#include "lib/format.h"
+#include "lib/sha256.h"
+
+#define SECURE_PROGRAM   "login"
+#define POLL_MS          200
+#define FAILS_MAX        3          /* ended while locked, within ...      */
+#define FAILS_WINDOW_MS  60000      /* ... a minute: the session ends     */
+
+static struct spinlock secure_lock = SPINLOCK_INIT("secure screen");
+/* Under secure_lock. */
+static bool            locked;
+static int             mode;            /* LOGIN_SECURE_* of the one running */
+static int64_t         screen_pid;      /* the secure screen; 0: none       */
+static struct process *screen;          /* held (SPAWN_HOLD) while it runs  */
+static bool            attention;       /* Ctrl+Alt+Del not yet looked at   */
+static bool            unlocked_by_it;  /* it was given the right password  */
+static uint64_t        fails[FAILS_MAX];/* uptimes of ends while locked     */
+static bool            giving_up;       /* logout asked: hold until it's done */
+
+static struct semaphore wake = SEMAPHORE_INIT(wake, 0, "secure screen");
+static bool started;
+
+/* Tests: what to start instead of /bin/login --secure. */
+static const char *const *test_argv;
+static size_t test_argc;
+static int test_starts;                 /* secure screens started */
+
+/* ---------------------------------------------------------- helpers -- */
+
+static void set_hold(bool on)
+{
+    display_hold(on);
+    input_secure_hold(on);
+}
+
+/* Interrupt context (input.c): only note it and wake the thread. */
+static void on_attention(void)
+{
+    __atomic_store_n(&attention, true, __ATOMIC_RELEASE);
+    semaphore_up(&wake);
+}
+
+/* Is the desktop of a logged-in session running? */
+static bool desktop_session(void)
+{
+    char name[ACCOUNT_NAME_MAX];
+    if (!session_user(name, sizeof name, NULL))
+        return false;
+    return session_desktop_pid() != 0;
+}
+
+/* Start the secure screen for `why` (secure_lock NOT held). */
+static int start_screen(int why)
+{
+    static const char *const secure_argv[] = { SECURE_PROGRAM, "--secure" };
+    const char *const *argv = test_argv != NULL ? test_argv : secure_argv;
+    size_t argc = test_argv != NULL ? test_argc : 2;
+    struct cred nobody = CRED_NOBODY;
+    struct process *p = NULL;
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    mode = why;                         /* before it can ask */
+    unlocked_by_it = false;
+    spin_unlock_irqrestore(&secure_lock, f);
+    int err = process_spawn_as(argv[0], argv, argc, NULL, "/", SPAWN_NEW_GROUP | SPAWN_HOLD,
+                               &nobody, &p);
+    if (err < 0) {
+        klog_fail("Session: can't start the secure screen: %s", error_name(err));
+        return err;
+    }
+    f = spin_lock_irqsave(&secure_lock);
+    test_starts++;
+    screen = p;
+    __atomic_store_n(&screen_pid, process_pid(p), __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&secure_lock, f);
+    klog_info("Session: the secure screen started (process %ld, %s)", process_pid(p),
+              why == LOGIN_SECURE_LOCKED ? "locked" : "Ctrl+Alt+Del");
+    return 0;
+}
+
+/* End the secure screen if one runs (secure_lock NOT held). */
+static void stop_screen(void)
+{
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    struct process *p = screen;
+    spin_unlock_irqrestore(&secure_lock, f);
+    if (p != NULL && !process_has_ended(p))
+        process_kill(p);
+}
+
+/* An end while locked: one more failure; true if that is too many. */
+static bool count_failure(uint64_t now)
+{
+    int recent = 0;
+    for (int i = 0; i < FAILS_MAX; i++)
+        if (fails[i] != 0 && now - fails[i] < FAILS_WINDOW_MS)
+            recent++;
+    int oldest = 0;
+    for (int i = 1; i < FAILS_MAX; i++)
+        if (fails[i] < fails[oldest])
+            oldest = i;
+    fails[oldest] = now;
+    return recent + 1 >= FAILS_MAX;
+}
+
+/* Lock or the screen's failure gave up: end the session, holding the
+ * screen covered until it has ended. */
+static void give_up(const char *why)
+{
+    klog_fail("Session: %s - the session is ended so that nothing is shown unlocked", why);
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    giving_up = true;
+    spin_unlock_irqrestore(&secure_lock, f);
+    session_request_logout();
+}
+
+/* One look at everything (the thread). */
+static void tick(void)
+{
+    if (session_rescue_active()) {
+        /* The rescue console has the computer; nothing of ours runs. */
+        __atomic_store_n(&attention, false, __ATOMIC_RELEASE);
+        stop_screen();
+        return;
+    }
+    bool asked = __atomic_exchange_n(&attention, false, __ATOMIC_ACQ_REL);
+    char name[ACCOUNT_NAME_MAX];
+    bool someone = session_user(name, sizeof name, NULL);
+
+    /* Did the secure screen end? */
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    struct process *p = screen;
+    spin_unlock_irqrestore(&secure_lock, f);
+    if (p != NULL && process_has_ended(p)) {
+        int code = 0;
+        process_wait(p, &code, false, 0);
+        f = spin_lock_irqsave(&secure_lock);
+        screen = NULL;
+        __atomic_store_n(&screen_pid, 0, __ATOMIC_RELEASE);
+        bool still_locked = locked;
+        bool unlocked = unlocked_by_it;
+        spin_unlock_irqrestore(&secure_lock, f);
+        process_put(p);
+        if (EXIT_IS_CRASH(code))
+            klog_warn("Session: the secure screen crashed (%s)%s",
+                      exception_name_of(EXIT_CRASH_VECTOR(code)),
+                      still_locked ? " - the screen stays locked" : "");
+        else
+            klog_info("Session: the secure screen ended%s",
+                      unlocked ? " - unlocked" : still_locked ? " - still locked" : "");
+        if (still_locked && someone && count_failure(timer_uptime_ms())) {
+            give_up("the secure screen ended 3 times within a minute while locked");
+            return;
+        }
+    }
+
+    if (!someone) {
+        /* Nobody (or nobody any more): no lock, no hold, no screen. */
+        f = spin_lock_irqsave(&secure_lock);
+        bool was = locked || giving_up;
+        locked = false;
+        giving_up = false;
+        memset(fails, 0, sizeof fails);
+        spin_unlock_irqrestore(&secure_lock, f);
+        stop_screen();
+        if (was)
+            set_hold(false);
+        return;
+    }
+
+    f = spin_lock_irqsave(&secure_lock);
+    bool running = screen != NULL;
+    bool want_locked = locked && !giving_up;
+    bool waiting_logout = giving_up;
+    spin_unlock_irqrestore(&secure_lock, f);
+    if (running || waiting_logout)
+        return;                         /* the one that runs got the key */
+    if (want_locked) {
+        if (start_screen(LOGIN_SECURE_LOCKED) < 0)
+            give_up("the secure screen can't start while the session is locked");
+    } else if (asked && desktop_session()) {
+        start_screen(LOGIN_SECURE_ATTENTION);
+    }
+}
+
+static int secure_thread(void *unused)
+{
+    (void)unused;
+    for (;;) {
+        semaphore_down_timeout(&wake, POLL_MS);
+        tick();
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------- API -- */
+
+void session_secure_start(void)
+{
+    if (__atomic_exchange_n(&started, true, __ATOMIC_ACQ_REL))
+        return;
+    struct thread *t = thread_create("secure screen", secure_thread, NULL);
+    if (t == NULL) {
+        klog_fail("Session: can't start the secure screen's thread: Ctrl+Alt+Del and the "
+                  "lock won't work");
+        __atomic_store_n(&started, false, __ATOMIC_RELEASE);
+        return;
+    }
+    thread_detach(t);
+    input_set_attention_handler(on_attention);
+}
+
+bool session_is_secure_screen(int64_t pid)
+{
+    return pid != 0 && pid == __atomic_load_n(&screen_pid, __ATOMIC_ACQUIRE);
+}
+
+bool session_locked(void)
+{
+    return __atomic_load_n(&locked, __ATOMIC_ACQUIRE);
+}
+
+int session_lock(int64_t caller_pid)
+{
+    if (caller_pid == 0 || (caller_pid != session_desktop_pid() &&
+                            !session_is_secure_screen(caller_pid)))
+        return -EPERM;
+    char name[ACCOUNT_NAME_MAX];
+    if (!session_user(name, sizeof name, NULL))
+        return -ENOENT;
+    if (!__atomic_load_n(&started, __ATOMIC_ACQUIRE))
+        return -ENODEV;                 /* no thread to keep the lock */
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    bool was = locked;
+    locked = true;
+    if (screen != NULL)
+        mode = LOGIN_SECURE_LOCKED;     /* the one that runs asks again */
+    spin_unlock_irqrestore(&secure_lock, f);
+    /* Covered at once - before the secure screen even starts. */
+    set_hold(true);
+    if (!was)
+        klog_info("Session: '%s' locked the screen", name);
+    semaphore_up(&wake);
+    return 0;
+}
+
+int64_t session_secure_info(int64_t caller_pid, struct login_info *user_info)
+{
+    if (!session_is_secure_screen(caller_pid))
+        return -EPERM;
+    struct login_info out;
+    memset(&out, 0, sizeof out);
+    if (!session_user(out.last_name, sizeof out.last_name, NULL))
+        return -ENOENT;
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    int why = locked ? LOGIN_SECURE_LOCKED : mode;
+    spin_unlock_irqrestore(&secure_lock, f);
+    if (copy_to_user(user_info, &out, sizeof out) < 0)
+        return -EFAULT;
+    return why;
+}
+
+int session_unlock(int64_t caller_pid, const char *password_user)
+{
+    if (!session_is_secure_screen(caller_pid))
+        return -EPERM;
+    char who[ACCOUNT_NAME_MAX], secret[ACCOUNT_PASSWORD_MAX + 1];
+    if (!session_user(who, sizeof who, NULL))
+        return -ENOENT;
+    long got = copy_string_from_user(secret, password_user, sizeof secret);
+    if (got < 0) {
+        secure_zero(secret, sizeof secret);
+        return got == -ENAMETOOLONG ? -EACCES : (int)got;
+    }
+    /* The same check and the same wait after wrong passwords as at the
+     * login screen (S10): no faster way to guess. */
+    int verdict = account_check_password(who, secret, NULL);
+    secure_zero(secret, sizeof secret);
+    if (verdict != 0)
+        return verdict;
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    bool was = locked;
+    locked = false;
+    unlocked_by_it = true;
+    memset(fails, 0, sizeof fails);
+    spin_unlock_irqrestore(&secure_lock, f);
+    /* The hold goes now; the desktop is seen once the screen has ended. */
+    set_hold(false);
+    if (was)
+        klog_info("Session: '%s' unlocked the screen", who);
+    return 0;
+}
+
+void session_secure_logged_out(void)
+{
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    bool was = locked || giving_up;
+    locked = false;
+    giving_up = false;
+    memset(fails, 0, sizeof fails);
+    spin_unlock_irqrestore(&secure_lock, f);
+    stop_screen();
+    if (was)
+        set_hold(false);
+    semaphore_up(&wake);
+}
+
+void session_secure_test_program(const char *const *argv, size_t argc)
+{
+    test_argv = argv;
+    test_argc = argc;
+}
+
+void session_secure_test_attention(void)
+{
+    on_attention();
+}
+
+void session_secure_test_lock(void)
+{
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    locked = true;
+    spin_unlock_irqrestore(&secure_lock, f);
+    set_hold(true);
+    semaphore_up(&wake);
+}
+
+int session_secure_test_starts(void)
+{
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    int n = test_starts;
+    spin_unlock_irqrestore(&secure_lock, f);
+    return n;
+}
+
+bool session_secure_test_gave_up(void)
+{
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    bool gave_up = giving_up;
+    spin_unlock_irqrestore(&secure_lock, f);
+    return gave_up;
+}

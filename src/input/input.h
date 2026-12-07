@@ -99,9 +99,27 @@ long input_read(struct input_client *client, struct input_event *out, size_t max
  * HANDLE_HUNG_UP if the client no longer has the input. */
 uint32_t input_poll(struct input_client *client);
 
-/* Take the input away from whoever grabbed it (Ctrl+Alt+Backspace does
- * this, so a stuck program can't keep the keyboard). True if there was
- * a grab. */
+/* The kernel's secure screen (docs/SERVICES.md section 14): ALL input
+ * for this client, on top of an ordinary grab, which keeps its grab and
+ * gets nothing until this one is released (then one INPUT_EVENT_EXPOSE).
+ * -EBUSY if a secure grab exists. Released with input_release. */
+int  input_grab_secure(struct input_client *client);
+bool input_secure_active(void);
+/* A locked session: while on, input goes to the secure screen or to
+ * nobody. Off: the grabber gets it again, with an INPUT_EVENT_EXPOSE. */
+void input_secure_hold(bool on);
+
+/* Ctrl+Alt+Del: is this key report the secure attention key? */
+bool key_is_secure_attention(uint16_t key, bool pressed, uint32_t modifiers);
+
+/* Call `handler` when Ctrl+Alt+Del is pressed (interrupt context, no
+ * locks held: it must only wake someone up). The session's. */
+typedef void (*input_attention_fn)(void);
+input_attention_fn input_set_attention_handler(input_attention_fn handler);   /* -> the old one */
+
+/* Take the input away from whoever grabbed it, and from the secure
+ * screen (the rescue console does this). Ctrl+Alt+Backspace takes it
+ * from the ordinary grabber only. True if there was a grab. */
 bool input_revoke_grab(void);
 
 /* Also call `handler` when the user presses Ctrl+Alt+Backspace (in

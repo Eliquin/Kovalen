@@ -303,7 +303,7 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         /* Settings' "Lock Now": like Super+L. Anyone may ask - locking
          * hides the screen, and only the password opens it again. */
         if (size == sizeof *h)
-            lock_screen();
+            (void)lock_screen();
         return;
     }
     struct client *c = client_of(pid);
@@ -459,10 +459,6 @@ static void on_pointer(const struct input_event *e)
     bool pressed = (e->changed & e->buttons) != 0;
     desktop.closed_by_press = POPUP_NONE;
 
-    if (lock_pointer(e)) {
-        set_cursor(WM_CURSOR_ARROW, e->x, e->y);
-        return;
-    }
     if (menu_layer_pointer(e)) {
         set_cursor(WM_CURSOR_ARROW, e->x, e->y);
         return;
@@ -527,10 +523,6 @@ static void on_key(const struct input_event *e)
 {
     desktop.modifiers = e->modifiers;
     bool press = e->action != KEY_ACTION_RELEASE;   /* press or repeat */
-    if (lock_key(e)) {
-        super_alone = false;
-        return;
-    }
 
     /* The Windows key alone opens the Start menu (or the launcher) - on its RELEASE, so
      * that Win+D and friends don't. */
@@ -565,7 +557,7 @@ static void on_key(const struct input_event *e)
             run_dialog_open();
             return;
         case KEY_L:
-            lock_screen();
+            (void)lock_screen();
             return;
         case KEY_F:
             stats_overlay_toggle();     /* frame times in the corner */
@@ -624,7 +616,6 @@ static void on_key(const struct input_event *e)
 static struct {
     uint64_t last_input;            /* uptime of the last key or movement  */
     uint32_t minutes;               /* [lock] idle_minutes, valid          */
-    bool     can_unlock;            /* we are the session's desktop        */
 } idle;
 
 static void prefs_load(void)
@@ -666,12 +657,13 @@ static void prefs_load(void)
  * again (UINT64_MAX: never). */
 static uint64_t idle_tick(void)
 {
-    if (!idle.can_unlock || lock_active())
-        return UINT64_MAX;
+    if (!lock_possible() || lock_requested())
+        return UINT64_MAX;          /* the cover going away starts it over */
     uint64_t wait = prefs_idle_lock_in(desktop.now, idle.last_input, idle.minutes);
     if (wait == 0) {
-        lock_screen();
-        return UINT64_MAX;          /* unlocking is input: it starts over */
+        if (lock_screen() < 0)
+            idle.last_input = desktop.now;  /* don't ask again at once */
+        return UINT64_MAX;
     }
     return wait;
 }
@@ -695,6 +687,8 @@ static bool read_input(void)
                 on_pointer(e);
             else if (e->type == INPUT_EVENT_KEY)
                 on_key(e);
+            else if (e->type == INPUT_EVENT_EXPOSE)
+                lock_exposed();     /* the secure screen went away: redraw */
             /* INPUT_EVENT_OVERFLOW: some were lost; nothing to repair -
              * the next pointer event carries the full state. */
         }
@@ -856,7 +850,6 @@ static int start_up(void)
     layout_load();
     brightness_load();
     idle.last_input = desktop.now;
-    idle.can_unlock = login_unlock(NULL) == -EFAULT;
     prefs_load();
     bar_changed();
     damage_all();
@@ -911,10 +904,7 @@ int main(int argc, char **argv)
         /* Timed things: the clock, delayed pop-ups, "(Not Responding)",
          * finished programs. Each says when it next needs us. */
         uint64_t timeout = bar_tick();
-        uint64_t t = lock_tick();
-        if (t < timeout)
-            timeout = t;
-        t = windows_tick();
+        uint64_t t = windows_tick();
         if (t < timeout)
             timeout = t;
         t = volume_tick();

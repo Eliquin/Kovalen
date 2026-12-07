@@ -606,6 +606,13 @@ test-boot-menu: kovalen-release.iso kovalen.iso \
 test: test-boot-menu
 .PHONY: test-boot-menu
 
+# The secure screen and the lock, end to end (tests/secure-screen-test.sh,
+# boot hardening item 9): log in, Ctrl+Alt+Del, lock, unlock, sign out.
+test-secure-screen: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-boot-menu)
+	tests/secure-screen-test.sh
+test: test-secure-screen
+.PHONY: test-secure-screen
+
 # Host-side fuzzing of the disk, partition, USB and ELF parsers; adds
 # fuzz-check-storage to `make test` and the `make fuzz` target.
 include tools/fuzz/storage/fuzz.mk

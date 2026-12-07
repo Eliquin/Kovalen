@@ -383,7 +383,7 @@ tests; most of it prepares Foundation 2's init (below):
    a rescue console reachable on the screen too, not only on the serial
    line (the K12 decision): logs, `fsck`, the hash check of the boot
    files, switching a service or driver off, resetting an account.
-9. **A trusted lock and login surface** (security track): today the lock
+9. ✅ **A trusted lock and login surface** (done: Ctrl+Alt+Del is caught by the kernel and never delivered; the kernel starts `/bin/login --secure` as `nobody` over the desktop - only it may open the screen and the input on top (`DISPLAY_OPEN_SECURE`, `INPUT_OPEN_SECURE`), and the covered desktop's frames are dropped and it gets no input, then `INPUT_EVENT_EXPOSE`. Its menu: Lock / Sign out / Cancel. The lock is the kernel's (`LOGIN_LOCK` from the desktop or it; `LOGIN_UNLOCK` only from it): a curtain that only Ctrl+Alt+Del lifts, then the password. Fail closed: while locked the screen and input hold even between two secure screens; a crashed one is started again, 3 crashes in a minute end the session; Ctrl+Alt+Backspace does nothing while covered. The desktop no longer draws a lock screen or sees the password. `docs/SERVICES.md` section 14; tests: `src/session/secure_test.c`, `syscalltest`, `tests/secure-screen-test.sh`): today the lock
    screen is drawn by the desktop, an ordinary process another program
    could imitate. Plan a secure-attention key (Ctrl+Alt+Del, seen only
    by the kernel) that always brings up the system's own login surface,

@@ -260,12 +260,19 @@ static int standalone_present(void)
     return err;
 }
 
+static bool secure_mode;
+
+void wm_set_secure(bool on)
+{
+    secure_mode = on;
+}
+
 static int standalone_start(void)
 {
-    int err = gfx_display_open(&wm.display);
+    int err = gfx_display_open_flags(&wm.display, secure_mode ? DISPLAY_OPEN_SECURE : 0);
     if (err < 0)
         return err;
-    wm.input = input_open();
+    wm.input = input_open_flags(secure_mode ? INPUT_OPEN_SECURE : 0);
     if (wm.input < 0) {
         err = wm.input;
         gfx_display_close(&wm.display);
@@ -324,6 +331,11 @@ static int standalone_poll(uint64_t timeout_ms)
             }
         } else if (events[i].type == INPUT_EVENT_KEY) {
             e.type = WM_EVENT_KEY;
+        } else if (events[i].type == INPUT_EVENT_ATTENTION) {
+            e.type = WM_EVENT_ATTENTION;
+        } else if (events[i].type == INPUT_EVENT_EXPOSE) {
+            gfx_damage_all(&wm.display.damage);    /* drawn over: show it all again */
+            continue;
         } else {
             continue;
         }
@@ -644,6 +656,8 @@ static int start(void)
 {
     wm.gone = false;
     wm.head = wm.count = 0;
+    if (secure_mode)
+        return standalone_start();
     int server = port_lookup(WM_PORT_NAME);
     if (server == -ENOENT)
         return standalone_start();

@@ -3550,6 +3550,7 @@ static int run(const char *start, const char *crashed_in)
             case WM_EVENT_TRAY:         /* no tray icons */
             case WM_EVENT_FRAME:        /* never asks for frames */
             case WM_EVENT_WINDOW_LIST:  /* nor watches the windows */
+            case WM_EVENT_ATTENTION:     /* only for the secure screen */
                 break;
             case WM_EVENT_GONE:
                 screen_gone = true;

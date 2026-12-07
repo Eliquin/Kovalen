@@ -584,14 +584,12 @@ void tray_set(struct client *c, const struct wm_tray_set *m);
 void tray_remove(struct client *c, uint32_t id);
 void tray_client_gone(struct client *c);
 
-/* The lock screen (lock.c): covers everything and takes all input until
- * the user's password is typed. */
-void lock_screen(void);
-bool lock_active(void);
-void lock_draw(struct gfx_surface *s);
-bool lock_key(const struct input_event *e);
-bool lock_pointer(const struct input_event *e);
-uint64_t lock_tick(void);      /* ms until it must run again */
+/* Locking (lock.c): the kernel locks the session and covers the desktop
+ * with the secure screen (login --secure). 0 or -errno (also shown). */
+int  lock_screen(void);
+bool lock_requested(void);     /* we locked; the cover hasn't gone yet */
+bool lock_possible(void);      /* false: the kernel said we may not    */
+void lock_exposed(void);       /* INPUT_EVENT_EXPOSE: the cover is gone */
 
 /* ------------------------------------------------------------- ui.c -- */
 

@@ -293,9 +293,18 @@ static inline long terminal_write(int handle, const void *data, size_t size, uns
 /* Logging in (only the login screen may LOGIN_TRY), and logging off. */
 static inline int login_info(struct login_info *info)
 { return (int)syscall4(SYS_LOGIN, LOGIN_INFO, 0, 0, info); }
-/* The desktop's lock screen: is this the logged-in user's password? */
+/* The secure screen (login --secure) only: unlock with the logged-in
+ * person's password. 0, -EACCES, -EAGAIN (wait), -EPERM for others. */
 static inline int login_unlock(const char *password)
 { return (int)syscall4(SYS_LOGIN, LOGIN_UNLOCK, 0, password, 0); }
+/* Lock the session (the desktop, or the secure screen): the kernel covers
+ * the desktop with the secure screen until the password is given. */
+static inline int login_lock(void)
+{ return (int)syscall4(SYS_LOGIN, LOGIN_LOCK, 0, 0, 0); }
+/* The secure screen only: LOGIN_SECURE_ATTENTION or LOGIN_SECURE_LOCKED,
+ * and who is logged in (info->last_name). */
+static inline int login_secure_info(struct login_info *info)
+{ return (int)syscall4(SYS_LOGIN, LOGIN_SECURE_INFO, 0, 0, info); }
 static inline int login_try(const char *name, const char *password)
 { return (int)syscall4(SYS_LOGIN, LOGIN_TRY, name, password, 0); }
 static inline int logout(void)
@@ -460,6 +469,9 @@ static inline long wifi_log_with_kernel(char *buffer, size_t size)
 
 static inline int input_open(void)
 { return (int)syscall1(SYS_INPUT_OPEN, 0); }
+/* INPUT_OPEN_SECURE: the secure screen only (it covers the desktop). */
+static inline int input_open_flags(uint32_t flags)
+{ return (int)syscall1(SYS_INPUT_OPEN, flags); }
 /* Up to `max` events; waits up to `timeout_ms` (TIMEOUT_FOREVER, or 0 to
  * just look). Returns the count, 0 on timeout, -EPIPE if the user took
  * the input back (Ctrl+Alt+Backspace). */
@@ -490,6 +502,9 @@ static inline int input_set_layout(const char *name)
  * Close it to give the screen back to the console. */
 static inline int display_open(struct display_info *info)
 { return (int)syscall2(SYS_DISPLAY_OPEN, 0, info); }
+/* DISPLAY_OPEN_SECURE: the secure screen only - drawn over the desktop. */
+static inline int display_open_flags(uint32_t flags, struct display_info *info)
+{ return (int)syscall2(SYS_DISPLAY_OPEN, flags, info); }
 /* The screen's size and pixel format (anyone may ask). */
 static inline int display_info(struct display_info *info)
 { return (int)syscall1(SYS_DISPLAY_INFO, info); }

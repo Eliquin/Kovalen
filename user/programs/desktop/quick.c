@@ -356,7 +356,7 @@ static void act(enum target t)
             app_launch(app_by_program(program), NULL);
         break;
     }
-    case T_LOCK:      lock_screen(); break;
+    case T_LOCK:      (void)lock_screen(); break;
     case T_LOG_OFF:   log_off(); break;
     case T_RESTART:   power_action(POWER_RESTART); break;
     case T_SHUT_DOWN: power_action(POWER_OFF); break;

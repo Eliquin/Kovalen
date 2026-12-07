@@ -17,6 +17,14 @@
  * still the owner, checked under the lock - so once the console is back,
  * no late present can paint over it.
  *
+ * THE SECURE SCREEN (docs/SERVICES.md section 14)
+ * The kernel's secure screen opens with DISPLAY_OPEN_SECURE and becomes
+ * the `cover`: on top of the owner, who keeps its handle - its presents
+ * succeed and are DROPPED until the cover ends (input.c then tells it to
+ * draw everything). The console stays detached while either has the
+ * screen. Ctrl+Alt+Backspace takes the screen from the owner only, never
+ * from the cover; the rescue console takes both (display_take_back).
+ *
  * Ctrl+Alt+Backspace is noticed in the keyboard's interrupt handler,
  * where we can't take a mutex. It only wakes the "display" kernel thread
  * (a semaphore), which does the revoking.
@@ -65,6 +73,7 @@
 #include "lib/errno.h"
 #include "boot/boot_info.h"
 #include "session/session.h"
+#include "session/secure.h"
 
 /* Rectangles copied in from the program per batch (on the kernel stack). */
 #define RECT_CHUNK 32
@@ -74,11 +83,16 @@
 struct display_handle {
     struct kobject object;          /* first: see proc/object.h */
     bool           revoked;         /* taken back by Ctrl+Alt+Backspace */
+    bool           secure;          /* opened as the secure screen */
     char           name[PROGRAM_NAME_MAX];
 };
 
 static struct mutex display_lock;
 static struct display_handle *owner;    /* no reference: cleared on release */
+static struct display_handle *cover;    /* the secure screen, on top of it  */
+/* A locked session: covered even while no secure screen runs (between a
+ * crashed one and the next) - the owner is never seen until unlocked. */
+static bool hold;
 static struct semaphore revoke_request;
 static bool ready;
 static uint32_t refresh_mhz;            /* from the EDID; 0 = unknown */
@@ -96,14 +110,28 @@ static void attach_console(void *unused)
     screen_console_attach();
 }
 
-/* Give the screen back to the console (display_lock held). */
+/* The owner lets go (display_lock held): the console comes back - unless
+ * the secure screen is on top, which keeps it away. */
 static void release_locked(void)
 {
     struct display_handle *old = owner;
     __atomic_store_n(&owner, NULL, __ATOMIC_RELEASE);
-    console_draw(attach_console, NULL);
+    if (cover == NULL && !hold)
+        console_draw(attach_console, NULL);
     if (old != NULL)
         poll_notify(&old->object);      /* the old owner may be waiting */
+}
+
+/* The secure screen lets go (display_lock held): the owner under it is
+ * seen again (it draws everything on input.c's EXPOSE), or the console. */
+static void release_cover_locked(void)
+{
+    struct display_handle *old = cover;
+    __atomic_store_n(&cover, NULL, __ATOMIC_RELEASE);
+    if (owner == NULL && !hold)
+        console_draw(attach_console, NULL);
+    if (old != NULL)
+        poll_notify(&old->object);
 }
 
 /* The handle let go (closed, or its program ended): if it owns the
@@ -114,7 +142,12 @@ static void release(struct display_handle *handle)
     bool owned = owner == handle;
     if (owned)
         release_locked();
+    bool covering = cover == handle;
+    if (covering)
+        release_cover_locked();
     mutex_unlock(&display_lock);
+    if (covering && !handle->revoked)
+        klog_info("Graphics: the secure screen '%s' ended", handle->name);
     /* Who has the screen is worth a log line: it is the first thing to
      * know when "the screen froze" (and tests/hw-matrix.sh checks it). */
     if (owned && !handle->revoked)
@@ -152,6 +185,12 @@ bool display_take_back(const char *why)
 {
     char name[PROGRAM_NAME_MAX] = "";
     mutex_lock(&display_lock);
+    hold = false;                       /* the rescue console has it now */
+    if (cover != NULL) {                /* the rescue console: this too */
+        cover->revoked = true;
+        strlcpy(name, cover->name, sizeof name);
+        release_cover_locked();
+    }
     if (owner != NULL) {
         owner->revoked = true;
         strlcpy(name, owner->name, sizeof name);
@@ -161,6 +200,23 @@ bool display_take_back(const char *why)
     if (name[0] != '\0')
         klog_info("Graphics: %s took the screen back from '%s'", why, name);
     return name[0] != '\0';
+}
+
+void display_hold(bool on)
+{
+    mutex_lock(&display_lock);
+    if (on && !hold) {
+        hold = true;
+        if (owner == NULL && cover == NULL) {
+            bool detached = false;      /* the console must not show either */
+            console_draw(detach_console, &detached);
+        }
+    } else if (!on && hold) {
+        hold = false;
+        if (owner == NULL && cover == NULL)
+            console_draw(attach_console, NULL);
+    }
+    mutex_unlock(&display_lock);
 }
 
 bool display_available(void)
@@ -310,7 +366,8 @@ static uint32_t display_handle_poll(struct kobject *object, uint32_t rights)
 {
     (void)rights;
     struct display_handle *handle = (struct display_handle *)object;
-    return __atomic_load_n(&owner, __ATOMIC_ACQUIRE) == handle ? 0 : HANDLE_HUNG_UP;
+    return __atomic_load_n(&owner, __ATOMIC_ACQUIRE) == handle ||
+           __atomic_load_n(&cover, __ATOMIC_ACQUIRE) == handle ? 0 : HANDLE_HUNG_UP;
 }
 
 static const struct kobject_ops display_handle_ops = {
@@ -346,8 +403,9 @@ DISPLAY_SYSCALL(sys_display_info)
 DISPLAY_SYSCALL(sys_display_open)
 {
     (void)a3; (void)a4; (void)a5;
-    if (a1 != 0)
-        return -EINVAL;                 /* no flags defined yet */
+    if ((a1 & ~(uint64_t)DISPLAY_OPEN_SECURE) != 0)
+        return -EINVAL;
+    bool on_top = (a1 & DISPLAY_OPEN_SECURE) != 0;
     struct display_info info;
     int err = fill_info(&info);
     if (err < 0)
@@ -355,7 +413,10 @@ DISPLAY_SYSCALL(sys_display_open)
     if (a2 != 0 && !user_range_ok(a2, sizeof info))
         return -EFAULT;
     struct process *self = process_current();
-    if (!process_in_foreground(self))
+    /* The secure screen isn't in the foreground (the desktop under it
+     * is): the kernel started it as the secure screen, and that is all
+     * that lets it in. */
+    if (on_top ? !session_is_secure_screen(process_pid(self)) : !process_in_foreground(self))
         return -EPERM;
 
     struct display_handle *handle = kzalloc(sizeof *handle);
@@ -363,10 +424,27 @@ DISPLAY_SYSCALL(sys_display_open)
         return -ENOMEM;
     kobject_init(&handle->object, KOBJECT_DISPLAY, &display_handle_ops);
     strlcpy(handle->name, self->name, sizeof handle->name);
+    handle->secure = on_top;
 
     int result;
     mutex_lock(&display_lock);
-    if (owner != NULL) {
+    if (on_top) {
+        if (cover != NULL) {
+            result = -EBUSY;
+        } else {
+            bool detached = owner != NULL || hold;  /* already detached */
+            if (!detached)
+                console_draw(detach_console, &detached);
+            if (!detached) {
+                result = -ENODEV;
+            } else {
+                __atomic_store_n(&cover, handle, __ATOMIC_RELEASE);
+                result = handle_install(&self->handles, &handle->object, RIGHT_WRITE);
+                if (result < 0)
+                    release_cover_locked();
+            }
+        }
+    } else if (owner != NULL) {
         result = -EBUSY;
     } else {
         bool detached = false;
@@ -382,7 +460,8 @@ DISPLAY_SYSCALL(sys_display_open)
     }
     mutex_unlock(&display_lock);
     if (result >= 0)
-        klog_info("Graphics: screen lent to '%s' (process %ld)", self->name, self->pid);
+        klog_info(on_top ? "Graphics: the secure screen '%s' (process %ld) is on top"
+                         : "Graphics: screen lent to '%s' (process %ld)", self->name, self->pid);
 
     /* The info last: if this copy fails, the program has the display but
      * not its size - it can still ask with SYS_DISPLAY_INFO. */
@@ -427,8 +506,10 @@ static int sweep_copy_row(void *context, int32_t y, int32_t x, int32_t w)
 static int sweep_check(void *context)
 {
     const struct sweep_context *c = context;
-    if (c->handle->revoked || owner != c->handle)
+    if (c->handle->revoked || (owner != c->handle && cover != c->handle))
         return -EPIPE;
+    if ((cover != NULL || hold) && cover != c->handle)
+        return 1;                       /* covered now: stop, dropped */
     if (thread_current()->stop_requested)
         return -EINTR;
     return 0;
@@ -486,8 +567,13 @@ DISPLAY_SYSCALL(sys_display_present)
     struct display_rect rects[RECT_CHUNK];
     int result = 0;
     mutex_lock(&display_lock);
-    if (handle->revoked || owner != handle) {
+    bool covered = false;
+    if (handle->revoked || (owner != handle && cover != handle)) {
         result = -EPIPE;
+    } else if ((cover != NULL || hold) && cover != handle) {
+        /* Under the secure screen: accepted and dropped - the owner keeps
+         * running and draws everything again when it is uncovered. */
+        covered = true;
     } else if (count == 0) {
         struct display_rect all = { 0, 0, (int32_t)width, (int32_t)height };
         result = copy_rect(&frame, all);
@@ -513,6 +599,8 @@ DISPLAY_SYSCALL(sys_display_present)
             } else {
                 struct sweep_context context = { &frame, handle };
                 result = display_sweep(rects, kept, sweep_copy_row, sweep_check, &context);
+                if (result == 1)
+                    result = 0;         /* covered meanwhile: dropped */
             }
         }
     } else {
@@ -529,10 +617,12 @@ DISPLAY_SYSCALL(sys_display_present)
         uint64_t screen_area = (uint64_t)width * height, area = 0;
         bool whole_screen = false;
         for (size_t done = 0; done < count && result == 0 && !whole_screen; ) {
-            if (handle->revoked || owner != handle) {
+            if (handle->revoked || (owner != handle && cover != handle)) {
                 result = -EPIPE;
                 break;
             }
+            if ((cover != NULL || hold) && cover != handle)
+                break;                  /* covered meanwhile: dropped */
             if (thread_current()->stop_requested) {
                 result = -EINTR;
                 break;
@@ -564,7 +654,7 @@ DISPLAY_SYSCALL(sys_display_present)
     kobject_put(object);
     /* The login screen's and the desktop's first frames are boot steps
      * (boot/boot_timing.h). */
-    if (result == 0)
+    if (result == 0 && !covered)
         session_frame_shown(process_pid(process_current()));
     return result;
 }

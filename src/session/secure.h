@@ -1,0 +1,47 @@
+/*
+ * session/secure.h - the secure screen and the session's lock
+ * (session/secure.c, docs/SERVICES.md section 14).
+ */
+#ifndef SESSION_SECURE_H
+#define SESSION_SECURE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "abi/syscall.h"
+
+/* Start the secure screen's thread and take Ctrl+Alt+Del (once). */
+void session_secure_start(void);
+
+/* Is `pid` the secure screen the kernel started? (DISPLAY_OPEN_SECURE,
+ * INPUT_OPEN_SECURE, LOGIN_UNLOCK, LOGIN_SECURE_INFO.) */
+bool session_is_secure_screen(int64_t pid);
+
+/* Is the session locked? */
+bool session_locked(void);
+
+/* LOGIN_LOCK: the session's desktop or the secure screen. 0, -EPERM,
+ * -ENOENT (nobody logged in), -ENODEV (no thread to keep the lock). */
+int session_lock(int64_t caller_pid);
+
+/* LOGIN_UNLOCK: the secure screen only; a right password unlocks.
+ * 0, -EACCES, -EAGAIN (the wait after wrong passwords), -EPERM, -ENOENT. */
+int session_unlock(int64_t caller_pid, const char *password_user);
+
+/* LOGIN_SECURE_INFO: the secure screen only; LOGIN_SECURE_* or -errno. */
+int64_t session_secure_info(int64_t caller_pid, struct login_info *user_info);
+
+/* The session ended (session.c's logout): no lock, no hold, no screen. */
+void session_secure_logged_out(void);
+
+/* Tests: start this instead of /bin/login --secure (NULL: the real one);
+ * and a Ctrl+Alt+Del as from the keyboard. */
+void session_secure_test_program(const char *const *argv, size_t argc);
+void session_secure_test_attention(void);
+/* Tests: lock as the desktop would (with no desktop to ask); how many
+ * secure screens were started; did the lock give up (and end the session)? */
+void session_secure_test_lock(void);
+int  session_secure_test_starts(void);
+bool session_secure_test_gave_up(void);
+
+#endif

@@ -24,6 +24,11 @@ bool display_available(void);
  * it. May block: not from interrupts. */
 bool display_take_back(const char *why);
 
+/* A locked session (session/secure.c): the owner's frames are dropped and
+ * the console stays away even while no secure screen runs. Off: the
+ * owner is seen again (or the console, if there is none). */
+void display_hold(bool on);
+
 /*
  * The refresh rate the monitor's EDID gives for a width x height mode, in
  * millihertz (60000 = 60 Hz), or 0 if it says nothing usable: a bad

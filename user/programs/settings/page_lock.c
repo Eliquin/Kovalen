@@ -3,10 +3,10 @@
  * what of yours others could see.
  *
  * LOCKING
- * The desktop has a lock screen (desktop/lock.c): the wallpaper and the
- * clock over everything, until your password is typed - the kernel
- * checks it (LOGIN_UNLOCK). It locks on Super+L, on "Lock" in the panel's
- * power menu, and now also
+ * Locking is the kernel's (LOGIN_LOCK, docs/SERVICES.md section 14): it
+ * covers the desktop with the secure screen (`login --secure`) until
+ * Ctrl+Alt+Del and your password. The desktop asks for it on Super+L, on
+ * "Lock" in the panel's power menu or the Ctrl+Alt+Del menu, and also
  *   - after some minutes without a key or a mouse movement, if
  *     [lock] idle_minutes in desktop.conf says so (0 = never; the
  *     desktop counts, desktop_prefs.h has the sum) - set here;

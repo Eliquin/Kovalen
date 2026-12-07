@@ -25,6 +25,9 @@
  * and hands old and new to the kernel (LOGIN_CHANGE), which sets it and
  * logs in. The kernel - not this screen - refuses root's session until
  * that is done, so a broken or replaced login screen can't skip it.
+ *
+ * `login --secure` is the secure screen (secure.c): the kernel starts it
+ * over the desktop for Ctrl+Alt+Del and while the session is locked.
  */
 #include "kovalen.h"
 #include "gfx/gfx.h"
@@ -32,6 +35,7 @@
 #include "gfx/system.h"
 #include "wm/wm.h"
 #include "security.h"
+#include "login.h"
 
 #define FIELD_MAX       128
 #define CARD_W          380
@@ -127,35 +131,43 @@ static enum target target_at(int32_t x, int32_t y)
 
 /* ---------------------------------------------------------- drawing -- */
 
-static void paint_background(void)
+/* The wallpaper, covering a `width` x `height` picture, darkened by
+ * `shade` (alpha). Also used by the secure screen (secure.c). */
+bool login_load_wallpaper(struct gfx_surface *out, int32_t width, int32_t height, uint8_t shade)
 {
-    struct gfx_surface *s = surface();
-    if (have_background)
-        gfx_surface_free(&background);
-    have_background = gfx_surface_alloc(&background, s->width, s->height) == 0;
-    if (!have_background)
-        return;
-    struct gfx_rect all = gfx_surface_rect(&background);
-    gfx_fill_gradient(&background, all, gfx_rgb(0x1B, 0x5A, 0x9C), gfx_rgb(0x0A, 0x24, 0x48),
+    if (gfx_surface_alloc(out, width, height) < 0)
+        return false;
+    struct gfx_rect all = gfx_surface_rect(out);
+    gfx_fill_gradient(out, all, gfx_rgb(0x1B, 0x5A, 0x9C), gfx_rgb(0x0A, 0x24, 0x48),
                       GFX_VERTICAL);
     struct gfx_surface image;
     if (gfx_image_load("/res/wallpaper.png", &image, NULL) == 0) {
         /* Cover the screen, cropped to its shape. */
         struct gfx_rect src = gfx_surface_rect(&image);
-        int64_t lhs = (int64_t)image.width * s->height;
-        int64_t rhs = (int64_t)image.height * s->width;
+        int64_t lhs = (int64_t)image.width * height;
+        int64_t rhs = (int64_t)image.height * width;
         if (lhs > rhs) {
-            int32_t w = (int32_t)(rhs / s->height);
+            int32_t w = (int32_t)(rhs / height);
             src = gfx_rect_make((image.width - w) / 2, 0, w, image.height);
         } else if (lhs < rhs) {
-            int32_t h = (int32_t)(lhs / s->width);
+            int32_t h = (int32_t)(lhs / width);
             src = gfx_rect_make(0, (image.height - h) / 2, image.width, h);
         }
         if (src.w > 0 && src.h > 0)
-            gfx_blit_scaled(&background, all, &image, src, GFX_SCALE_SMOOTH);
+            gfx_blit_scaled(out, all, &image, src, GFX_SCALE_SMOOTH);
         gfx_surface_free(&image);
     }
-    gfx_fill_rect(&background, all, gfx_rgba(0, 0, 0, 90));
+    if (shade != 0)
+        gfx_fill_rect(out, all, gfx_rgba(0, 0, 0, shade));
+    return true;
+}
+
+static void paint_background(void)
+{
+    struct gfx_surface *s = surface();
+    if (have_background)
+        gfx_surface_free(&background);
+    have_background = login_load_wallpaper(&background, s->width, s->height, 90);
 }
 
 static void draw_button(struct gfx_surface *s, struct gfx_rect r, const char *text, bool primary,
@@ -521,7 +533,8 @@ static void pointer(const struct input_event *e)
 
 int main(int argc, char **argv)
 {
-    (void)argc; (void)argv;
+    if (argc >= 2 && strcmp(argv[1], "--secure") == 0)
+        return secure_main();
     login_info(&info);
     if (info.last_name[0] != '\0') {
         strlcpy(name, info.last_name, sizeof name);
