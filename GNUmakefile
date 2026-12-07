@@ -435,8 +435,18 @@ build/limine.conf: limine.conf GNUmakefile build/hashes.b2 tools/secureboot/add_
 build/limine-test.conf: tests/limine-test.conf GNUmakefile build/hashes.b2 tools/secureboot/add_hashes.sh
 	$(call make_conf,tests/limine-test.conf,$@,$(PROGRAMS))
 
-build/release/limine.conf: limine.conf GNUmakefile build/release/hashes.b2 tools/secureboot/add_hashes.sh
-	$(call make_conf,limine.conf,$@,$(USER_PROGRAMS),build/release/hashes.b2)
+# A release stick's menu can't be edited (K131): no `e` on an entry, no
+# blank entry - at the keyboard, the menu's entries are all there is. The
+# development stick keeps the editor for the recovery options.
+build/release/limine.src.conf: limine.conf GNUmakefile
+	@mkdir -p $(dir $@)
+	@grep -q '^editor_enabled: yes$$' $< || \
+	    { echo "error: limine.conf: no 'editor_enabled: yes' line to turn off"; exit 1; }
+	@sed 's/^editor_enabled: yes$$/editor_enabled: no/' $< > $@.new && mv -f $@.new $@
+
+build/release/limine.conf: build/release/limine.src.conf GNUmakefile build/release/hashes.b2 \
+                           tools/secureboot/add_hashes.sh
+	$(call make_conf,build/release/limine.src.conf,$@,$(USER_PROGRAMS),build/release/hashes.b2)
 
 # --- download Limine (the bootloader) once ----------------------------------
 # We use a prebuilt "binary" release (LIMINE_VERSION), so nothing has to be compiled except
@@ -576,6 +586,14 @@ test-recovery: kovalen-release.iso kovalen.iso \
 	tests/recovery-test.sh
 test: test-recovery
 .PHONY: test-recovery
+
+# The boot menu at the keyboard: a release stick's can't be edited, under
+# BIOS and UEFI (tests/boot-menu-test.sh, PLAN.md K131).
+test-boot-menu: kovalen-release.iso kovalen.iso \
+                | $(if $(filter test,$(MAKECMDGOALS)),test-recovery)
+	tests/boot-menu-test.sh
+test: test-boot-menu
+.PHONY: test-boot-menu
 
 # Host-side fuzzing of the disk, partition, USB and ELF parsers; adds
 # fuzz-check-storage to `make test` and the `make fuzz` target.

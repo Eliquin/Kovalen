@@ -949,7 +949,10 @@ reboot
 The recovery options that weaken security
 (`reset-root-password`, `execpolicy=off`, `securityk=off`) are deliberately
 not in the menu, because anyone holding the laptop could choose them; they
-come back with the encryption work (S8).
+come back with the encryption work (S8). A release stick
+(`make release`, `kovalen-release.iso`) goes further: its menu can't be
+edited at all (no `e`, no blank entry), and its kernel ignores those
+options even if they were typed - boot release builds on a real machine.
 
 **Writing to USB disks.** Every USB disk is read-only unless Kovalen was
 started with `usbdisk=rw`. Since that can't be typed, the menu has an entry
