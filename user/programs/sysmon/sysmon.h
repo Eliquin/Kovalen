@@ -140,6 +140,13 @@ uint32_t ring_tail(const struct ring *r, int64_t *out, uint32_t max);
 
 /* TjMax and the TCC offset (MSR 0x1A2) in degrees; false if unknown. */
 bool cpu_tjmax(const struct hwinfo_cpu *c, int *tjmax, int *offset);
+/* "6 cores, 12 threads" (hybrid: "16 cores (8 performance, 8
+ * efficient), 24 threads"); "" from a kernel that doesn't say (K108). */
+void cpu_layout_text(const struct hwinfo_cpu *c, char *out, size_t size);
+/* The name of a core's temperature row: "Core 3", "Core 3 (P-core)",
+ * "Package 1 core 3" with more than one package. */
+void core_name(const struct hwinfo_cpu *c, const struct hwinfo_core *core, char *out,
+               size_t size);
 /* A thermal status register (0x19C / 0x1B1): the temperature, from TjMax
  * minus its digital readout; false if the reading is not valid. */
 bool therm_celsius_milli(uint64_t therm, int tjmax, int64_t *out);
@@ -320,6 +327,7 @@ struct snapshot {
     char     hypervisor[16];
     char     cpu_error[96];         /* why the processor could not be read  */
     uint32_t cpus;
+    char     cpu_layout[64];        /* cpu_layout_text, "" unknown          */
     uint64_t microcode;
     bool     microcode_valid;
     unsigned ratio_base, ratio_min, ratio_turbo;    /* 0 unknown            */

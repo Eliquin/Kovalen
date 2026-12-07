@@ -166,7 +166,7 @@ static int revoke_thread(void *unused)
 {
     (void)unused;
     for (;;) {
-        semaphore_down(&revoke_request);
+        semaphore_down_idle(&revoke_request);
         char name[PROGRAM_NAME_MAX] = "";
         mutex_lock(&display_lock);
         if (owner != NULL) {
@@ -466,7 +466,7 @@ DISPLAY_SYSCALL(sys_display_open)
     /* The info last: if this copy fails, the program has the display but
      * not its size - it can still ask with SYS_DISPLAY_INFO. */
     if (result >= 0 && a2 != 0 && copy_to_user((void *)a2, &info, sizeof info) < 0) {
-        handle_close(&self->handles, result);
+        handle_close_if(&self->handles, result, &handle->object);
         result = -EFAULT;
     }
     kobject_put(&handle->object);       /* the handle has its own reference */

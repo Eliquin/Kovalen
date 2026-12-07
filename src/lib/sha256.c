@@ -52,6 +52,7 @@ static void compress(uint32_t state[8], const uint8_t block[SHA256_BLOCK])
     }
     state[0] += a; state[1] += b; state[2] += c; state[3] += d;
     state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    secure_zero(w, sizeof w);           /* the message schedule: key bytes */
 }
 
 void sha256_init(struct sha256 *s)

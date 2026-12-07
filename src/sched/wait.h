@@ -75,6 +75,15 @@ void wait_queue_init(struct wait_queue *queue, const char *name);
 int wait_queue_wait(struct wait_queue *queue, struct spinlock *lock, uint64_t deadline);
 
 /*
+ * The same, for a wait that is IDLE (K126, like Linux's TASK_IDLE): a
+ * kernel thread sleeping until there is work, or a wait for a person or
+ * for another program to finish - as long as it takes, and not hung for
+ * that. Nothing but a wake or the deadline ends it, as wait_queue_wait;
+ * the watchdog's hung-thread check leaves it out.
+ */
+int wait_queue_wait_idle(struct wait_queue *queue, struct spinlock *lock, uint64_t deadline);
+
+/*
  * The same, but the wait also ends - with -EINTR - when the thread is
  * asked to stop (thread_interrupt, used to kill processes) or a signal
  * arrives for it (thread_signal; the system call then returns -EINTR and

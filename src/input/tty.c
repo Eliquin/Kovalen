@@ -227,7 +227,7 @@ long tty_read_until(char *out, size_t max, bool interruptible, uint64_t deadline
     while (head == tail) {
         int result = interruptible
             ? wait_queue_wait_interruptible(&readers, &tty_lock, deadline)
-            : wait_queue_wait(&readers, &tty_lock, deadline);
+            : wait_queue_wait_idle(&readers, &tty_lock, deadline);
         if (result == -EINTR || result == -ETIMEDOUT) {
             spin_unlock_irqrestore(&tty_lock, flags);
             return result == -EINTR ? -EINTR : 0;

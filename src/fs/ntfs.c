@@ -525,6 +525,8 @@ static int take_attr(struct volume *v, const uint8_t *a, struct attr *out, bool 
 {
     uint32_t length = get32(a + 4);
     if (a[8] == 0) {                                /* resident */
+        if (length < 0x18)                          /* its header (audit 2) */
+            return -EIO;
         uint32_t size = get32(a + 0x10);
         uint16_t offset = get16(a + 0x14);
         if ((uint64_t)offset + size > length)

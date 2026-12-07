@@ -38,6 +38,10 @@ void semaphore_init(struct semaphore *s, uint64_t initial_count, const char *nam
 /* Take a permit, sleeping as long as needed. */
 void semaphore_down(struct semaphore *s);
 
+/* The same for a thread that sleeps until there is work: an idle wait
+ * (sched/wait.h, wait_queue_wait_idle), never reported as hung. */
+void semaphore_down_idle(struct semaphore *s);
+
 /* Take a permit, sleeping at most `timeout_ms`. 0 or -ETIMEDOUT. */
 int  semaphore_down_timeout(struct semaphore *s, uint64_t timeout_ms);
 

@@ -44,6 +44,7 @@ static void compress(uint32_t state[5], const uint8_t block[SHA1_BLOCK])
         a = t;
     }
     state[0] += a; state[1] += b; state[2] += c; state[3] += d; state[4] += e;
+    secure_zero(w, sizeof w);           /* the message schedule: key bytes */
 }
 
 void sha1_init(struct sha1 *s)

@@ -426,21 +426,23 @@ static int64_t pipe_create_call(uint64_t ends_user, uint64_t flags)
     ends[0] = handle_install(handles, read_end, RIGHT_READ | RIGHT_TRANSFER);
     if (ends[0] >= 0)
         ends[1] = handle_install(handles, write_end, RIGHT_WRITE | RIGHT_TRANSFER);
-    kobject_put(read_end);              /* the handles hold their own */
-    kobject_put(write_end);
+    /* Our references are kept until the undos below are past: the
+     * handles hold their own. */
+    int64_t result = 0;
     if (ends[1] < 0) {
         if (ends[0] >= 0)
-            handle_close(handles, ends[0]);
-        return ends[0] < 0 ? ends[0] : ends[1];     /* -EMFILE */
-    }
-    if (copy_to_user((void *)ends_user, ends, sizeof ends) < 0) {
+            handle_close_if(handles, ends[0], read_end);
+        result = ends[0] < 0 ? ends[0] : ends[1];   /* -EMFILE */
+    } else if (copy_to_user((void *)ends_user, ends, sizeof ends) < 0) {
         /* The range was checked, but the memory may have gone meanwhile
          * (another thread unmapped it): undo, so nothing leaks. */
-        handle_close(handles, ends[0]);
-        handle_close(handles, ends[1]);
-        return -EFAULT;
+        handle_close_if(handles, ends[0], read_end);
+        handle_close_if(handles, ends[1], write_end);
+        result = -EFAULT;
     }
-    return 0;
+    kobject_put(read_end);
+    kobject_put(write_end);
+    return result;
 }
 
 static int64_t pipe_flags_call(uint64_t handle, uint64_t flags, bool set)

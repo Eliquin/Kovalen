@@ -405,6 +405,7 @@ struct net_fw_drop {
     uint8_t  protocol;          /* NET_FW_PROTO_*                             */
     uint8_t  reserved[3];
     uint32_t count;             /* how many in a row from there to there      */
+    uint32_t reserved2;         /* 0 (the padding, made explicit)             */
 };
 _Static_assert(sizeof(struct net_fw_drop) == 32, "struct net_fw_drop is ABI");
 

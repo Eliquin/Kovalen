@@ -661,6 +661,20 @@ build/kovalen-early-fault.iso: build/limine-early-fault.conf $(ISO_INPUTS) | $(L
 test-early-fault: build/kovalen-early-fault.iso
 	tests/early-fault-test.sh build/kovalen-early-fault.iso
 test: test-early-fault
+
+# One kernel test (or every test whose name contains KTEST), REPEAT times
+# over, to chase a failure that comes once in many runs:
+#   make test-one KTEST=futex_in_shared_memory REPEAT=50
+KTEST ?=
+REPEAT ?= 1
+build/limine-ktest.conf: build/limine-test.conf FORCE
+	@test -n "$(KTEST)" || { echo "make test-one: say which test, KTEST=part-of-its-name"; exit 1; }
+	@sed 's/^\( *cmdline: selftest\)/\1 ktest=$(KTEST) ktest.repeat=$(REPEAT)/' $< > $@.new
+	@cmp -s $@.new $@ && rm -f $@.new || mv $@.new $@
+build/kovalen-ktest.iso: build/limine-ktest.conf $(ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-ktest.conf,$@,test)
+test-one: build/kovalen-ktest.iso
+	ONE_TEST=1 tests/run-tests.sh build/kovalen-ktest.iso
 fuzz: fuzz-net
 
 # --- the hardware matrix -----------------------------------------------------

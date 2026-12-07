@@ -78,6 +78,7 @@ struct mixer_stream {
     bool     dead;                  /* closed and faded: the owner frees it */
     uint32_t fade_left, fade_total; /* a fade-out in progress (output frames) */
     uint32_t fade_actions;          /* MIXER_FADE_*                         */
+    uint64_t fade_stop_at;          /* FADE_STOP: `written` at the flush    */
 
     /* THE CLOCK (mixer.c). */
     uint64_t play_pos;              /* source frames played x MIXER_RATE    */

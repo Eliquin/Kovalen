@@ -144,6 +144,10 @@ struct thread {
      * ends it (wait_queue_wait_killable), 2 = a stop request or a signal
      * (wait_queue_wait_interruptible). */
     uint8_t            interruptible;
+    /* The wait is idle (wait_queue_wait_idle, K126): the thread sleeps
+     * until there is work or a person or program acts, and is not hung
+     * however long that takes. Under wait_lock, like the fields above. */
+    bool               idle_wait;
     volatile bool      stop_requested;  /* thread_interrupt() was called     */
     /* A signal this thread does not block is pending (proc/signal.c, which
      * writes it under its process's signal lock; thread_signal() sets it
@@ -344,6 +348,7 @@ struct thread_wait_info {
     uint64_t  cpu_ns;                   /* CPU time charged so far        */
     uint8_t   interruptible;            /* 0: nothing ends it but a wake  */
     bool      has_deadline;             /* it times out by itself         */
+    bool      idle;                     /* an idle wait (K126)            */
     bool      kernel;                   /* a kernel thread (no program)   */
 };
 
@@ -365,6 +370,8 @@ void sched_get_stats(struct sched_stats *out);
  * they measure memory only after every thread they caused is truly gone.
  */
 uint64_t sched_thread_descriptors(void);
+/* Of them, threads that have ended and are still being cleaned up. */
+uint64_t sched_dead_threads(void);
 
 /* Information about each processor, for the `cpus` command. */
 struct cpu_sched_info {

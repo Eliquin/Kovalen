@@ -707,6 +707,20 @@ int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
         release(fs);
         return err;
     }
+    if ((flags & FILE_TRUNCATE) && file->type != FILE_TYPE_DIR) {
+        /* The driver emptied the file; a page cache of it (someone maps
+         * it) must forget its pages too, or readers still see the old
+         * contents and a sync writes them back (audit 2). The driver does
+         * the truncation itself: a damaged FAT file may be emptied
+         * without its chain being checked (K20). */
+        struct page_cache *pc = page_cache_find(file);
+        if (pc != NULL) {
+            page_cache_lock(pc);
+            page_cache_truncated_locked(pc, 0);
+            page_cache_unlock(pc);
+            page_cache_put(pc);
+        }
+    }
     if (file->type == FILE_TYPE_DIR) {
         /* For vfs_readdir's mount points. Without the memory the listing
          * just shows the bare folder under a mount - not worth failing. */

@@ -80,6 +80,14 @@ static void add(uint32_t kind, uint32_t uid, int64_t pid, const char *subject,
     if (subject != NULL)
         strlcpy(e.subject, subject, sizeof e.subject);
     strlcpy(e.detail, detail, sizeof e.detail);
+    /* Names and paths come from people and programs: a newline in a file
+     * name would write a second, made-up line into the log (audit 2). */
+    for (char *c = e.subject; *c != '\0'; c++)
+        if ((unsigned char)*c < 0x20 || (unsigned char)*c == 0x7F)
+            *c = '?';
+    for (char *c = e.detail; *c != '\0'; c++)
+        if ((unsigned char)*c < 0x20 || (unsigned char)*c == 0x7F)
+            *c = '?';
     uint64_t flags = spin_lock_irqsave(&events_lock);
     e.seq = next_seq++;
     ring[e.seq % EVENT_RING] = e;

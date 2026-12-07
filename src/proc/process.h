@@ -239,6 +239,9 @@ struct process {
     struct wait_queue  exit_waiters;
     uint32_t           references;
     bool               handle_released;
+    /* A SYS_WAIT is collecting it (process_claim_collect): another waiter
+     * of the same program skips it. Under process_lock. */
+    bool               collecting;
     uint64_t           start_ms;        /* uptime when it was spawned      */
     /* Who ended it with process_end() (a task manager): that program's
      * pid, or 0 (it was not ended that way; -1: by the kernel itself).
@@ -379,6 +382,16 @@ int  process_wait(struct process *p, int *exit_code, bool interruptible, uint64_
 
 /* Give back the creator's reference (the exit code is no longer wanted). */
 void process_release(struct process *p);
+
+/*
+ * SYS_WAIT's collection, one waiter only (audit 2: two threads waiting
+ * for the same child both released it, and the second release
+ * panicked). claim: true for the one waiter that may now release the
+ * ended child `p`, false if it is taken or already released. unclaim
+ * hands it back (its exit code could not be delivered).
+ */
+bool process_claim_collect(struct process *p);
+void process_unclaim_collect(struct process *p);
 
 /* Make `p` stop: it exits with EXIT_KILLED as soon as it would return to
  * user mode, even if it's waiting for something - SIGKILL, which no

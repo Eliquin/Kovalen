@@ -251,7 +251,9 @@ static int64_t sys_wait(uint64_t pid, uint64_t exit_code_out, uint64_t flags,
     uint64_t deadline = (flags & WAIT_NO_HANG) ? timer_ticks() : WAIT_FOREVER;
     struct process *child;
     int result;
-    if ((int64_t)pid == -1) {
+    bool any = (int64_t)pid == -1;
+again:
+    if (any) {
         /* Any child that has ended (process 1's adopted ones included). */
         result = process_wait_any(self(), deadline, &child);
         if (result == -ECHILD || result == -EINTR)
@@ -272,11 +274,20 @@ static int64_t sys_wait(uint64_t pid, uint64_t exit_code_out, uint64_t flags,
         process_put(child);
         return -EAGAIN;            /* still running */
     }
+    if (result == 0 && !process_claim_collect(child)) {
+        /* Another thread of this program collects it. */
+        process_put(child);
+        if (any)
+            goto again;
+        return -ECHILD;
+    }
     if (result == 0 && exit_code_out != 0 &&
-        copy_to_user((void *)exit_code_out, &code, sizeof code) < 0)
+        copy_to_user((void *)exit_code_out, &code, sizeof code) < 0) {
         result = -EFAULT;          /* the child stays collectable */
-    else if (result == 0)
+        process_unclaim_collect(child);
+    } else if (result == 0) {
         process_release(child);    /* collected: the zombie can go */
+    }
     process_put(child);
     return result == 0 ? (int64_t)pid : result;
 }

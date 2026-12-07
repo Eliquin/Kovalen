@@ -33,6 +33,7 @@ struct input_client {
     bool               overflowed;      /* events were lost (see read)      */
     bool               grabbing;        /* it has the input now             */
     bool               revoked;         /* the user took the input back     */
+    int64_t            owner_pid;       /* the program it is for, 0: kernel */
     struct wait_queue  waiters;
 };
 
@@ -127,8 +128,19 @@ bool input_revoke_grab(void);
  * display uses it to take the screen back from a stuck program. */
 void input_set_emergency_handler(void (*handler)(void));
 
-/* A snapshot of the current state. */
+/* A snapshot of the current state (for the kernel itself). */
 void input_get_state(struct input_state *out);
+
+/*
+ * The same for a program (SYS_INPUT_STATE, audit 2): what is being typed
+ * - the keys and buttons held, the modifiers, the event counts, the
+ * pointer - only to the program that has the input now (the secure
+ * screen's while it is up), or to root while no secure screen or lock
+ * holds the input. Anyone else gets those as zeros: polling them was a
+ * key logger, the secure screen's password included. The devices, the
+ * layout, the screen size and `grabbed` are for everyone.
+ */
+void input_get_state_for(struct input_state *out, int64_t pid, bool root);
 
 /* The pointer configuration (SYS_INPUT_CONFIG, abi/input.h). Set
  * checks it first (input_config_valid): 0 or -EINVAL. Who may set it is

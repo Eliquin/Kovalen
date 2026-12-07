@@ -663,6 +663,10 @@ static void setup_port(struct ahci_controller *h, int index)
     bool big_sectors = (id[106] & 0xC000) == 0x4000 && (id[106] & (1u << 12));
     uint64_t sectors = (uint64_t)id[100] | (uint64_t)id[101] << 16 |
                        (uint64_t)id[102] << 32 | (uint64_t)id[103] << 48;
+    /* A command carries 48 bits of address: a larger size would wrap
+     * (audit 2); the size math below assumes it too. */
+    if (err == 0 && sectors > (1ull << 48))
+        sectors = 1ull << 48;
     if (err < 0 || !lba48 || big_sectors || sectors == 0) {
         klog_warn("AHCI port %d: %s; ignoring the disk", index,
                 err < 0 ? "IDENTIFY failed" : !lba48 ? "no 48-bit addressing"

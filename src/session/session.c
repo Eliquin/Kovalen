@@ -481,19 +481,27 @@ static void end_all_programs(void)
         return;
     uint64_t start = timer_uptime_ms();
     for (;;) {
-        size_t count = process_list(list, 64, 0);
+        /* Page by pid: a person with more than 64 programs mustn't keep
+         * the rest past the logout (audit 2). */
         size_t running = 0;
-        for (size_t i = 0; i < count; i++) {
-            if (list[i].state != PROCESS_ENTRY_RUNNING)
-                continue;
-            struct process *p = process_find(list[i].pid);
-            if (p == NULL)
-                continue;
-            if (!stays(p)) {
-                running++;
-                process_kill(p);
+        int64_t after = 0;
+        for (;;) {
+            size_t count = process_list(list, 64, after);
+            for (size_t i = 0; i < count; i++) {
+                after = list[i].pid;
+                if (list[i].state != PROCESS_ENTRY_RUNNING)
+                    continue;
+                struct process *p = process_find(list[i].pid);
+                if (p == NULL)
+                    continue;
+                if (!stays(p)) {
+                    running++;
+                    process_kill(p);
+                }
+                process_put(p);
             }
-            process_put(p);
+            if (count < 64)
+                break;
         }
         if (running == 0 || timer_uptime_ms() - start > END_WAIT_MS)
             break;
@@ -728,7 +736,7 @@ void session_console_thread(void)
     for (;;) {
         uint64_t flags = spin_lock_irqsave(&state_lock);
         while (!rescue && console_request == 0)
-            wait_queue_wait(&console_work, &state_lock, WAIT_FOREVER);
+            wait_queue_wait_idle(&console_work, &state_lock, WAIT_FOREVER);
         if (rescue) {
             spin_unlock_irqrestore(&state_lock, flags);
             rescue_forever();

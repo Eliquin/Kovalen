@@ -62,6 +62,7 @@ static bool            attention;       /* Ctrl+Alt+Del not yet looked at   */
 static bool            unlocked_by_it;  /* it was given the right password  */
 static uint64_t        fails[FAILS_MAX];/* uptimes of ends while locked     */
 static bool            giving_up;       /* logout asked: hold until it's done */
+static bool            attention_hold;  /* Ctrl+Alt+Del held the input      */
 
 static struct semaphore wake = SEMAPHORE_INIT(wake, 0, "secure screen");
 static bool started;
@@ -79,11 +80,33 @@ static void set_hold(bool on)
     input_secure_hold(on);
 }
 
-/* Interrupt context (input.c): only note it and wake the thread. */
+/* Interrupt context (input.c): only note it, hold the input and wake the
+ * thread. The hold closes the gap until the secure screen has the input:
+ * keys typed right after Ctrl+Alt+Del (a password, say) must not reach
+ * the program under it (audit 2). release_attention_hold lifts it. */
 static void on_attention(void)
 {
+    uint64_t f = spin_lock_irqsave(&secure_lock);
     __atomic_store_n(&attention, true, __ATOMIC_RELEASE);
+    attention_hold = true;
+    input_secure_hold(true);
+    spin_unlock_irqrestore(&secure_lock, f);
     semaphore_up(&wake);
+}
+
+/* Lift the hold Ctrl+Alt+Del put on the input - unless the session is
+ * locked (or ending), whose own hold it then is. The thread. */
+static void release_attention_hold(void)
+{
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    /* A newer Ctrl+Alt+Del not yet looked at keeps it: the next tick
+     * starts its screen. */
+    if (attention_hold && !__atomic_load_n(&attention, __ATOMIC_ACQUIRE)) {
+        attention_hold = false;
+        if (!locked && !giving_up)
+            input_secure_hold(false);
+    }
+    spin_unlock_irqrestore(&secure_lock, f);
 }
 
 /* Is the desktop of a logged-in session running? */
@@ -166,6 +189,7 @@ static void tick(void)
         /* The rescue console has the computer; nothing of ours runs. */
         __atomic_store_n(&attention, false, __ATOMIC_RELEASE);
         stop_screen();
+        release_attention_hold();
         return;
     }
     bool asked = __atomic_exchange_n(&attention, false, __ATOMIC_ACQ_REL);
@@ -197,6 +221,8 @@ static void tick(void)
             give_up("the secure screen ended 3 times within a minute while locked");
             return;
         }
+        if (!still_locked)
+            release_attention_hold();  /* Cancel: the desktop has it again */
     }
 
     if (!someone) {
@@ -210,6 +236,7 @@ static void tick(void)
         stop_screen();
         if (was)
             set_hold(false);
+        release_attention_hold();
         return;
     }
 
@@ -223,8 +250,10 @@ static void tick(void)
     if (want_locked) {
         if (start_screen(LOGIN_SECURE_LOCKED) < 0)
             give_up("the secure screen can't start while the session is locked");
-    } else if (asked && desktop_session()) {
-        start_screen(LOGIN_SECURE_ATTENTION);
+    } else if (asked && desktop_session() && start_screen(LOGIN_SECURE_ATTENTION) == 0) {
+        /* The secure screen has the input; its end lifts the hold. */
+    } else {
+        release_attention_hold();       /* no screen to take the keys */
     }
 }
 
@@ -275,6 +304,10 @@ int session_lock(int64_t caller_pid)
         return -ENOENT;
     if (!__atomic_load_n(&started, __ATOMIC_ACQUIRE))
         return -ENODEV;                 /* no thread to keep the lock */
+    /* The rescue console starts no secure screen: a lock there would
+     * cover the screen with nothing able to lift it (audit 2). */
+    if (session_rescue_active())
+        return -EBUSY;
     uint64_t f = spin_lock_irqsave(&secure_lock);
     bool was = locked;
     locked = true;

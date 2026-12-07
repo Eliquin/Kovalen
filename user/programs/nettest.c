@@ -159,13 +159,14 @@ static void test_wifi(void)
     struct net_wifi_known known[4];
     EXPECT(wifi_known(known, 4) >= 0, 1);
     EXPECT(wifi_known((struct net_wifi_known *)KERNEL_ADDRESS, 1), -EFAULT);
-    static char text[8192];
-    long length = wifi_log(text, sizeof text);
-    EXPECT(length > 0, 1);
-    EXPECT(strlen(text) <= sizeof text - 1, 1);
-    EXPECT(strstr(text, "correct horse") == NULL, 1);
-    EXPECT(wifi_log((char *)KERNEL_ADDRESS, 16), -EFAULT);
-    EXPECT(wifi_log(NULL, 0), 0);
+    /* The Wi-Fi log names this machine's MAC address and the networks it
+     * joined: only for root and the person logged in, as changes are
+     * (audit 2) - this test runs as some other account. (Its contents are
+     * checked by the kernel's test, simap_test.c.) */
+    static char text[64];
+    EXPECT(wifi_log(text, sizeof text), -EPERM);
+    EXPECT(wifi_log((char *)KERNEL_ADDRESS, 16), -EPERM);
+    EXPECT(wifi_log(NULL, 0), -EPERM);
 
     /* Changing the connection is for root and the person logged in. */
     struct net_wifi_connect request;

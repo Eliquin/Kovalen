@@ -102,9 +102,18 @@ int handle_get(struct handle_table *table, int h, enum kobject_type type,
 
 int handle_close(struct handle_table *table, int h)
 {
+    return handle_close_if(table, h, NULL);
+}
+
+int handle_close_if(struct handle_table *table, int h, const struct kobject *expected)
+{
     if (h < 0 || h >= HANDLE_TABLE_SIZE)
         return -EBADF;
     uint64_t flags = spin_lock_irqsave(&table->lock);
+    if (expected != NULL && table->slots[h].object != expected) {
+        spin_unlock_irqrestore(&table->lock, flags);
+        return -EBADF;                  /* closed (and maybe reused) meanwhile */
+    }
     struct handle_slot slot = table->slots[h];
     table->slots[h].object = NULL;
     table->slots[h].rights = 0;

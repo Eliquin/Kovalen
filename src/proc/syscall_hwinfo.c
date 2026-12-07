@@ -21,6 +21,8 @@
 #include "fs/storage.h"
 #include "lib/errno.h"
 #include "lib/string.h"
+#include "sync/spinlock.h"
+#include "drivers/timer.h"
 
 /* The full size of each answer (HWINFO_LOG: text, not listed). */
 static size_t answer_size(uint64_t op)
@@ -72,6 +74,52 @@ static int64_t hwinfo_log(void *out, size_t size)
     return rc < 0 ? rc : (int64_t)(n + 1);
 }
 
+/*
+ * The energy counters (RAPL) for anyone but root, coarsely (audit 2):
+ * read fast and finely they are a power side channel on what another
+ * account or the kernel computes (Platypus, CVE-2020-8694 - Linux made
+ * them root-only). A watt reading over a second keeps working: the
+ * values are cut to 1/16 J steps (the unit is usually 1/16384 J) and
+ * change at most twice a second.
+ */
+#define ENERGY_COARSE_MASK  (~(uint64_t)0x3FF)
+#define ENERGY_COARSE_MS    500
+/* The package block as it was at the last refresh: the energy, the
+ * package C-state counters and the moment, all of one reading, so ratios
+ * between two answers stay right. */
+struct package_block {
+    uint64_t pkg_energy, pp0_energy, pp1_energy, dram_energy;
+    uint64_t pkg_c2, pkg_c3, pkg_c6, pkg_c7, pkg_c8, pkg_c9, pkg_c10;
+    uint64_t package_tsc, package_ms;
+};
+static struct spinlock energy_lock = SPINLOCK_INIT("hwinfo energy");
+static uint64_t coarse_ms;
+static bool coarse_set;
+static struct package_block coarse;
+
+static void energy_coarsen(struct hwinfo_cpu *c)
+{
+    uint64_t now = timer_uptime_ms();
+    uint64_t flags = spin_lock_irqsave(&energy_lock);
+    if (!coarse_set || now - coarse_ms >= ENERGY_COARSE_MS) {
+        coarse = (struct package_block){
+            c->pkg_energy & ENERGY_COARSE_MASK, c->pp0_energy & ENERGY_COARSE_MASK,
+            c->pp1_energy & ENERGY_COARSE_MASK, c->dram_energy & ENERGY_COARSE_MASK,
+            c->pkg_c2, c->pkg_c3, c->pkg_c6, c->pkg_c7, c->pkg_c8, c->pkg_c9, c->pkg_c10,
+            c->package_tsc, c->package_ms };
+        coarse_ms = now;
+        coarse_set = true;
+    }
+    c->pkg_energy = coarse.pkg_energy;   c->pp0_energy = coarse.pp0_energy;
+    c->pp1_energy = coarse.pp1_energy;   c->dram_energy = coarse.dram_energy;
+    c->pkg_c2 = coarse.pkg_c2; c->pkg_c3 = coarse.pkg_c3; c->pkg_c6 = coarse.pkg_c6;
+    c->pkg_c7 = coarse.pkg_c7; c->pkg_c8 = coarse.pkg_c8; c->pkg_c9 = coarse.pkg_c9;
+    c->pkg_c10 = coarse.pkg_c10;
+    c->package_tsc = coarse.package_tsc;
+    c->package_ms = coarse.package_ms;
+    spin_unlock_irqrestore(&energy_lock, flags);
+}
+
 int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
 {
     size_t full = answer_size(op);
@@ -80,7 +128,11 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
     memset(answer, 0, full);
     int rc = 0;
     switch (op) {
-    case HWINFO_CPU:        cpu_sensors_read(answer); break;
+    case HWINFO_CPU:
+        cpu_sensors_read(answer);
+        if (!root)
+            energy_coarsen(answer);
+        break;
     case HWINFO_SMBIOS:
         smbios_read(answer);
         if (!root)

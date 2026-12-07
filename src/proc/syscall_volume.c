@@ -75,7 +75,7 @@ int64_t sys_volume(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5
         }
         if (b != 0 && !user_range_ok(b, FILE_PATH_MAX))
             return -EFAULT;
-        char path[FILE_PATH_MAX];
+        char path[FILE_PATH_MAX] = { 0 };   /* copied out whole: no stack bytes */
         int err = storage_mount_named(name, removable_only, path);
         if (err == 0 && b != 0 && copy_to_user((void *)b, path, FILE_PATH_MAX) < 0)
             return -EFAULT;

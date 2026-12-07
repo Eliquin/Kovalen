@@ -317,3 +317,39 @@ out:
     session_test_forget();
     clients_free(&c);
 }
+
+KTEST(keys_after_ctrl_alt_del_wait_for_the_secure_screen)
+{
+    /* Ctrl+Alt+Del holds the input at once, in the interrupt: a key typed
+     * right after it reaches neither the desktop nor the console before
+     * the secure screen has it. With no desktop to cover (here), the
+     * thread lifts the hold again, and the keys come back. */
+    struct clients c;
+    bool ok = clients_make(&c);
+    KCHECK(ok);
+    if (!ok)
+        goto out;
+    session_test_forget();
+    session_test_login("ktuser", (struct cred){ UID_USER, UID_USER });
+    session_secure_start();             /* the thread (kept from before) */
+    KCHECK_EQ(input_grab(c.desktop), 0);
+    session_secure_test_attention();
+    press(KEY_A);                       /* nobody may see this */
+    release(KEY_A);
+    KCHECK_EQ(take(c.desktop, c.ev, 32), 0);
+
+    uint64_t end = timer_uptime_ms() + 5000;
+    long got = 0;
+    while (got == 0 && timer_uptime_ms() < end) {
+        thread_sleep_ms(20);
+        got = take(c.desktop, c.ev, 32);
+    }
+    KCHECK_EQ(got, 1);                  /* the hold is lifted: draw */
+    KCHECK_EQ(c.ev[0].type, INPUT_EVENT_EXPOSE);
+    press(KEY_B);
+    release(KEY_B);
+    KCHECK_EQ(take(c.desktop, c.ev, 32), 2);
+out:
+    session_test_forget();
+    clients_free(&c);
+}

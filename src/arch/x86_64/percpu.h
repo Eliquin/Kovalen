@@ -41,6 +41,7 @@
 #ifndef ARCH_X86_64_PERCPU_H
 #define ARCH_X86_64_PERCPU_H
 
+#include "arch/x86_64/topology.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -71,6 +72,10 @@ struct cpu {
     /* ---- C only ---- */
     uint32_t           index;           /* 0 = the boot CPU, then 1, 2, ...    */
     uint32_t           apic_id;         /* its local APIC's ID (lapic.c)       */
+    /* Where it sits: package, core, thread, core type (topology.h, K108).
+     * Written once by the processor itself as it starts, before it parks
+     * (the boot processor in kmain), read-only after. */
+    struct cpu_topology topology;
     struct thread     *idle;            /* runs when nothing else can          */
     struct thread     *switching_from;  /* sched.c: the thread just left       */
     uint64_t           fpu_owner_id;    /* whose FPU registers are loaded: a

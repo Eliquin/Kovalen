@@ -508,8 +508,30 @@ static void build_cpu(struct snapshot *s, uint64_t now)
         for (uint32_t i = 0; i < c->core_count; i++) {
             const struct hwinfo_core *core = &c->cores[i];
             char key[32], name[48];
-            snprintf(key, sizeof key, "cpu.%u.temp", core->index);
-            snprintf(name, sizeof name, "CPU %u temperature", core->index);
+            if (core->topology != HWINFO_TOPOLOGY_UNKNOWN) {
+                /* One row per core: its threads read the same register
+                 * (K108). The first thread that answered stands for it. */
+                bool listed = false;
+                for (uint32_t k = 0; k < c->core_count && !listed; k++) {
+                    const struct hwinfo_core *o = &c->cores[k];
+                    if (k == i || o->package != core->package || o->core != core->core)
+                        continue;
+                    bool o_first = (o->valid & HWINFO_CORE_ANSWERED) &&
+                                   !(core->valid & HWINFO_CORE_ANSWERED) ? true
+                                 : ((o->valid ^ core->valid) & HWINFO_CORE_ANSWERED) ? false
+                                 : k < i;
+                    listed = o_first;
+                }
+                if (listed)
+                    continue;
+                char label[40];
+                core_name(c, core, label, sizeof label);
+                snprintf(key, sizeof key, "core.%u.%u.temp", core->package, core->core);
+                snprintf(name, sizeof name, "%s temperature", label);
+            } else {
+                snprintf(key, sizeof key, "cpu.%u.temp", core->index);
+                snprintf(name, sizeof name, "CPU %u temperature", core->index);
+            }
             sen = sensor_add(s, g, key, name, UNIT_CELSIUS);
             sen->range = temp_range;
             if (!(core->valid & HWINFO_CORE_ANSWERED))
@@ -1259,6 +1281,9 @@ static void take_sample(bool reset)
     strlcpy(s->hypervisor, cpu_valid ? cpu_now.hypervisor : "", sizeof s->hypervisor);
     strlcpy(s->cpu_error, cpu_valid ? "" : cpu_why, sizeof s->cpu_error);
     s->cpus = cpu_valid ? cpu_now.cpus : (uint32_t)(cs_count > 0 ? cs_count : 0);
+    s->cpu_layout[0] = '\0';
+    if (cpu_valid)
+        cpu_layout_text(&cpu_now, s->cpu_layout, sizeof s->cpu_layout);
     s->microcode_valid = cpu_valid && (cpu_now.msr_valid & HWINFO_MSR_MICROCODE);
     s->microcode = s->microcode_valid ? cpu_now.microcode >> 32 : 0;
     s->ram_total = s->ram_available = 0;

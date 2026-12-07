@@ -107,6 +107,12 @@ int  handle_get(struct handle_table *table, int h, enum kobject_type type,
 
 /* 0 or -EBADF. */
 int  handle_close(struct handle_table *table, int h);
+/* The same, but only if handle `h` still holds `expected`: an undo of a
+ * handle_install after the table lock was dropped - another thread of the
+ * process may have closed it and got the number again for something else,
+ * which mustn't be closed under it (audit 2). The caller keeps its own
+ * reference to `expected` until then, so its address can't be reused. */
+int  handle_close_if(struct handle_table *table, int h, const struct kobject *expected);
 
 /* A handle number as a system call passed it (64 bits). Anything above
  * INT32_MAX becomes -1 - an invalid handle - instead of being cut down to

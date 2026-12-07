@@ -222,9 +222,20 @@ static void read_frame(const struct mixer_stream *s, uint32_t index, int32_t out
 }
 
 /* Take the next frame of the ring as `cur`. False: the ring is empty. */
+/* Where the frames this stream may play now end: a flush's fade plays
+ * only what was there at the flush - what the owner writes after it is
+ * kept for after the fade (audit 2). */
+static uint64_t readable_end(const struct mixer_stream *s)
+{
+    uint64_t written = load(&s->written);
+    if ((s->fade_actions & MIXER_FADE_STOP) && written > s->fade_stop_at)
+        written = s->fade_stop_at;
+    return written;
+}
+
 static bool take_next(struct mixer_stream *s)
 {
-    if (load(&s->written) == s->consumed)
+    if (readable_end(s) == s->consumed)
         return false;
     read_frame(s, s->read_index, s->cur);
     s->read_index = s->read_index + 1 == s->ring_frames ? 0 : s->read_index + 1;
@@ -241,6 +252,17 @@ static uint64_t discard(struct mixer_stream *s)
     s->read_index = (uint32_t)(written % s->ring_frames);
     s->dropped += n;
     return n;
+}
+
+/* Throw away what is left of the frames written before a flush - not
+ * what came after it (both locks held). */
+static void discard_to(struct mixer_stream *s, uint64_t end)
+{
+    if (end <= s->consumed)
+        return;
+    s->dropped += end - s->consumed;
+    __atomic_store_n(&s->consumed, end, __ATOMIC_RELEASE);
+    s->read_index = (uint32_t)(end % s->ring_frames);
 }
 
 /* Let go of the frame being played (a flush or close cut it short): it
@@ -289,8 +311,11 @@ static void finish_fade(struct mixer_stream *s)
     uint32_t actions = s->fade_actions;
     s->fade_left = s->fade_total = 0;
     s->fade_actions = 0;
-    if (actions & (MIXER_FADE_STOP | MIXER_FADE_CLOSE)) {
+    if (actions & MIXER_FADE_CLOSE) {
         discard(s);
+        drop_current(s);
+    } else if (actions & MIXER_FADE_STOP) {
+        discard_to(s, s->fade_stop_at);  /* what came after plays next */
         drop_current(s);
     }
     if (actions & MIXER_FADE_PAUSE)
@@ -339,7 +364,7 @@ static bool stream_mix(const struct mixer *m, struct mixer_stream *s, int32_t *a
             }
         }
         int32_t next[2];
-        if (load(&s->written) != s->consumed)
+        if (readable_end(s) != s->consumed)
             read_frame(s, s->read_index, next);
         else
             next[0] = s->cur[0], next[1] = s->cur[1];       /* hold the last */
@@ -507,6 +532,7 @@ uint64_t mixer_stream_flush(struct mixer_stream *s, uint32_t fade_frames)
     uint64_t dropped = queued - keep;
     __atomic_store_n(&s->written, s->consumed + keep, __ATOMIC_RELEASE);
     s->dropped += dropped;
+    s->fade_stop_at = s->consumed + keep;
     fade_out(s, fade_frames, MIXER_FADE_STOP);
     return dropped;
 }

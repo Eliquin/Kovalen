@@ -70,6 +70,13 @@ void fpu_restore(const void *state)
     __asm__ volatile ("fxrstor64 (%0)" : : "r"(state) : "memory");
 }
 
+uint32_t fpu_mxcsr_mask(void)
+{
+    uint32_t mask;
+    memcpy(&mask, clean_fpu_state + 28, 4);
+    return mask != 0 ? mask : 0xFFBF;   /* 0: the architectural default */
+}
+
 void fpu_init_state(void *state)
 {
     memcpy(state, clean_fpu_state, FPU_STATE_SIZE);

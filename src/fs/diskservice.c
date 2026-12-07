@@ -132,7 +132,7 @@ static int64_t mount(uint64_t user_in, uint64_t user_out)
         memchr(in.place, '\0', sizeof in.place) == NULL ||
         (in.flags & ~DISK_SVC_READ_ONLY) != 0)
         return -EINVAL;
-    char path[FILE_PATH_MAX];
+    char path[FILE_PATH_MAX] = { 0 };   /* copied out whole: no stack bytes */
     int err = storage_mount_service(in.device, in.plug, in.place,
                                     (in.flags & DISK_SVC_READ_ONLY) != 0, path);
     if (err == 0 && user_out != 0 && copy_to_user((void *)user_out, path, FILE_PATH_MAX) < 0)

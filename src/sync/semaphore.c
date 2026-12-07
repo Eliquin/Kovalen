@@ -14,7 +14,7 @@ void semaphore_init(struct semaphore *s, uint64_t initial_count, const char *nam
     wait_queue_init(&s->waiters, name);
 }
 
-static int down_until(struct semaphore *s, uint64_t deadline)
+static int down_until(struct semaphore *s, uint64_t deadline, bool idle)
 {
     sched_assert_may_block();
     uint64_t flags = spin_lock_irqsave(&s->lock);
@@ -25,7 +25,8 @@ static int down_until(struct semaphore *s, uint64_t deadline)
      * SAME deadline, so the total wait never exceeds the timeout.
      */
     while (s->count == 0) {
-        int result = wait_queue_wait(&s->waiters, &s->lock, deadline);
+        int result = idle ? wait_queue_wait_idle(&s->waiters, &s->lock, deadline)
+                          : wait_queue_wait(&s->waiters, &s->lock, deadline);
         if (result == -ETIMEDOUT && s->count == 0) {
             spin_unlock_irqrestore(&s->lock, flags);
             return -ETIMEDOUT;
@@ -38,12 +39,17 @@ static int down_until(struct semaphore *s, uint64_t deadline)
 
 void semaphore_down(struct semaphore *s)
 {
-    down_until(s, WAIT_FOREVER);
+    down_until(s, WAIT_FOREVER, false);
+}
+
+void semaphore_down_idle(struct semaphore *s)
+{
+    down_until(s, WAIT_FOREVER, true);
 }
 
 int semaphore_down_timeout(struct semaphore *s, uint64_t timeout_ms)
 {
-    return down_until(s, timer_deadline_ms(timeout_ms));
+    return down_until(s, timer_deadline_ms(timeout_ms), false);
 }
 
 bool semaphore_trydown(struct semaphore *s)

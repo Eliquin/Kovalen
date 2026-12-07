@@ -648,6 +648,10 @@ static int measure_root(struct volume *v)
     while (valid_cluster(v, c)) {
         if (++count > v->cluster_count)
             return -EIO;                        /* a loop */
+        /* No bigger than any folder may be (audit 2: a root as big as the
+         * stick made the mount read billions of entries). */
+        if ((count << v->cluster_shift) > DIR_SIZE_MAX)
+            return -EIO;
         int err = fat_next(v, c, &c);
         if (err < 0)
             return err;

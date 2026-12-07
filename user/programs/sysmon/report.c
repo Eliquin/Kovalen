@@ -370,6 +370,8 @@ size_t report_build(const struct snapshot *snap, const struct inventory *inv,
     if (snap->cpu_brand[0] != '\0') {
         put(&w, "CPU:          %s (%s), %u processors", snap->cpu_brand, snap->cpu_vendor,
             snap->cpus);
+        if (snap->cpu_layout[0] != '\0')
+            put(&w, " (%s)", snap->cpu_layout);
         if (snap->microcode_valid)
             put(&w, ", microcode 0x%lx", snap->microcode);
         put(&w, "\n");

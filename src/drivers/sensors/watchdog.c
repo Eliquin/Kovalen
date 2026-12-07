@@ -83,9 +83,9 @@
  *                   deadline, on the same wait queue, without running,
  *                   for hung_s seconds (thread_wait_snapshot, once a
  *                   second). Kernel threads that sleep until there is
- *                   work wait exactly like that, forever and normally, so
- *                   the waits named in `idle_waits` are left out (K126:
- *                   a wait should say itself that it is idle).
+ *                   work wait exactly like that, forever and normally:
+ *                   they say so themselves (wait_queue_wait_idle,
+ *                   semaphore_down_idle - K126) and are left out.
  *
  *   Interrupt storm A source - an 8259 line or a message vector, from
  *                   irq_stats_snapshot() - above storm_per_s interrupts a
@@ -169,21 +169,6 @@ static struct watchdog_limits limits = {
 /* Waits where a kernel thread sleeps until there is work - forever, if
  * there is none. Uninterruptible and without a deadline, so they look
  * like hung threads; they are not (see "Hung thread" above, K126). */
-static const char *const idle_waits[] = {
-    "polite stops",             /* proc/signal.c: nothing to stop           */
-    "display revoke",           /* proc/syscall_display.c                   */
-    "disk work", "disk watcher",            /* fs/diskman.c                 */
-    "security service work",    /* security/service.c                       */
-    "net events",               /* net/net.c                                */
-    "port receive",             /* proc/port.c: a service waiting for asks  */
-    "console work",             /* session/session.c: the console thread,
-                                 * while the desktop has the screen        */
-    /* Waiting for a person, or for another program to finish - as long
-     * as it takes, and not hung for that. */
-    "terminal input", "console input", "input client",
-    "terminal foreground", "console foreground",
-    "thread exit", "process exit",
-};
 
 /* --------------------------------------------------------------- state -- */
 
@@ -715,14 +700,6 @@ static void check_mca(void)
 
 /* -------------------------------------------------------- hung threads -- */
 
-static bool idle_wait(const char *name)
-{
-    for (size_t i = 0; i < sizeof idle_waits / sizeof idle_waits[0]; i++)
-        if (strcmp(name, idle_waits[i]) == 0)
-            return true;
-    return false;
-}
-
 static size_t waits_count;             /* round_lock: waits[] filled */
 
 static void check_hung(uint64_t now_ms)
@@ -733,7 +710,7 @@ static void check_hung(uint64_t now_ms)
         waiting[j].present = false;
     for (size_t i = 0; i < n; i++) {
         const struct thread_wait_info *t = &waits[i];
-        if (t->interruptible != 0 || t->has_deadline || t->queue == 0 || idle_wait(t->wait))
+        if (t->interruptible != 0 || t->has_deadline || t->queue == 0 || t->idle)
             continue;
         uint32_t j = 0;
         while (j < waiting_count && waiting[j].id != t->id)

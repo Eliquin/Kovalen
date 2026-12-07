@@ -423,6 +423,51 @@ done:
     kfree(out);
 }
 
+KTEST(mixer_flush_keeps_what_is_written_during_its_fade)
+{
+    /* A program flushes and at once writes the next sound: the fade plays
+     * only the old frames, and the new ones all play after it - none is
+     * thrown away with the old (audit 2). */
+    struct mixer m;
+    mixer_init(&m);
+    struct mixer_stream *s = new_stream(AUDIO_FORMAT_S16, 1, 48000, 8192);
+    int16_t *in = kmalloc(8000 * 2), *out = kmalloc(2000 * 4);
+    KCHECK(s && in && out);
+    if (!s || !in || !out)
+        goto done;
+    for (int i = 0; i < 8000; i++)
+        in[i] = 10000;
+    put(s, in, 8000);
+    mixer_add(&m, s);
+    mixer_render(&m, out, 100);
+    uint64_t dropped = mixer_stream_flush(s, 48);
+    KCHECK(dropped > 0);
+    for (int i = 0; i < 20; i++)
+        in[i] = 5000;
+    put(s, in, 20);                     /* during the fade */
+    mixer_render(&m, out, 200);
+    /* The fade goes down (old frames only, never the new 5000s)... */
+    int start = 1;
+    while (start < 180 && out[2 * start] != 5000)
+        start++;
+    /* (from the next chunk the mixer mixes; silence between) */
+    KCHECK(start >= 40 && start <= 180);
+    int bad = 0;
+    for (int i = 1; i < start; i++)
+        bad += out[2 * i] > out[2 * (i - 1)] || out[2 * i] > 10000;
+    /* ...then all 20 new frames play, at once at full volume. */
+    for (int i = start; i < start + 20 && i < 200; i++)
+        bad += out[2 * i] != 5000;
+    for (int i = start + 20; i < 200; i++)
+        bad += out[2 * i] != 0;
+    KCHECK_EQ(bad, 0);
+    KCHECK_EQ(mixer_stream_queued(s), 0);
+done:
+    free_stream(s);
+    kfree(in);
+    kfree(out);
+}
+
 KTEST(mixer_closing_a_playing_stream_fades_it_out)
 {
     struct mixer m;

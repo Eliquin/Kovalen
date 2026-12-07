@@ -269,17 +269,18 @@ static int64_t spawn_op(uint64_t request_user, uint64_t out_user)
         kobject_put(&o->object);
         return handle;
     }
-    kobject_put(&o->object);            /* the table holds it now */
     spawned.handle = handle;
+    result = spawned.pid;
     if (copy_to_user((void *)out_user, &spawned, sizeof spawned) < 0) {
         /* Written once above, so only another thread unmapping it
          * meanwhile gets here. The caller can't learn the handle: as with
          * no handle at all. */
-        handle_close(&me->handles, handle);
+        handle_close_if(&me->handles, handle, &o->object);
         process_kill(child);
-        return -EFAULT;
+        result = -EFAULT;
     }
-    return spawned.pid;
+    kobject_put(&o->object);            /* the table holds its own */
+    return result;
 }
 
 static int64_t group_signal_op(int64_t group, uint64_t sig)

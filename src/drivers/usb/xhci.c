@@ -569,8 +569,14 @@ static uint32_t control(struct xhci *x, struct usb_device *d, uint8_t type, uint
     doorbell(x, d->slot, 1);
 
     struct trb ev;
-    if (!wait_event(x, TRB_EV_TRANSFER, d->slot, 1, 0, &ev, 1000))
+    if (!wait_event(x, TRB_EV_TRANSFER, d->slot, 1, 0, &ev, 1000)) {
+        /* Not left queued: a late answer would be taken for the next
+         * request's, and its data stage would land in d->buf (audit 2). */
+        recover_endpoint(x, d, 1, &d->ep0);
+        while (wait_event(x, TRB_EV_TRANSFER, d->slot, 1, 0, &ev, 5))
+            ;
         return CC_TIMEOUT;
+    }
     uint32_t code = ev.status >> 24;
     if (code == CC_SHORT)
         code = CC_SUCCESS;
@@ -624,6 +630,25 @@ static bool port_reset(struct xhci *x, uint32_t port)
 }
 
 /* --------------------------------------------------------- devices -- */
+
+static uint64_t devices_leaked;         /* slots that wouldn't disable: pages kept */
+
+/* A device whose slot the controller would not disable may still write
+ * its rings, buffers and output context: those pages are kept, never
+ * reused (as K19/K67 for a controller; audit 2). The rest is let go. */
+static void device_forget_keeping_pages(struct xhci *x, struct usb_device *d)
+{
+    for (size_t i = 0; i < d->hid_count; i++)
+        hid_release_all(&d->hid[i].state);
+    if (d->storage != NULL) {
+        d->storage->d = NULL;
+        d->storage->gone = true;
+    }
+    __atomic_add_fetch(&devices_leaked, 1, __ATOMIC_RELAXED);
+    klog_warn("USB: slot %u did not disable; its memory is kept, never reused", d->slot);
+    (void)x;
+    memset(d, 0, sizeof *d);
+}
 
 static void device_free(struct xhci *x, struct usb_device *d)
 {
@@ -1180,8 +1205,11 @@ static bool attach(struct xhci *x, uint32_t port)
     return true;
 
 fail:
-    if (d->slot != 0)
-        command(x, 0, TRB_TYPE(TRB_DISABLE_SLOT) | (uint32_t)d->slot << 24, NULL);
+    if (d->slot != 0 &&
+        command(x, 0, TRB_TYPE(TRB_DISABLE_SLOT) | (uint32_t)d->slot << 24, NULL) != CC_SUCCESS) {
+        device_forget_keeping_pages(x, d);
+        return false;
+    }
     device_free(x, d);
     return false;
 }
@@ -1198,7 +1226,10 @@ static void detach(struct xhci *x, uint32_t port)
         ksnprintf(id, sizeof id, "%04x:%04x", d->vendor, d->product);
         driver_detach(DRIVER_USB_HID, id);
     }
-    command(x, 0, TRB_TYPE(TRB_DISABLE_SLOT) | (uint32_t)d->slot << 24, NULL);
+    if (command(x, 0, TRB_TYPE(TRB_DISABLE_SLOT) | (uint32_t)d->slot << 24, NULL) != CC_SUCCESS) {
+        device_forget_keeping_pages(x, d);
+        return;
+    }
     device_free(x, d);
 }
 
@@ -1333,6 +1364,12 @@ static enum bring_up bring_up(struct xhci *x)
     x->max_slots = hcs1 & 0xFF;
     if (x->max_slots > 32)
         x->max_slots = 32;
+    /* Every slot's doorbell, and the controller's, inside the mapping too
+     * (audit 2: only the first was checked). */
+    if ((uint64_t)dbs + 4ull * (x->max_slots + 1) > x->cap_size) {
+        klog_warn("USB: controller doorbells outside BAR 0; not used");
+        return BRING_UP_FAILED;
+    }
     x->max_ports = (hcs1 >> 24) & 0xFF;
     if (x->max_ports > MAX_PORTS)
         x->max_ports = MAX_PORTS;

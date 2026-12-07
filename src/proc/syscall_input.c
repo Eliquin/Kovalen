@@ -100,6 +100,7 @@ INPUT_SYSCALL(sys_input_open)
     kobject_init(&handle->object, KOBJECT_INPUT, &input_handle_ops);
     strlcpy(handle->name, self->name, sizeof handle->name);
     input_client_init(&handle->client, handle->name);
+    handle->client.owner_pid = process_pid(self);
 
     int err = on_top ? input_grab_secure(&handle->client) : input_grab(&handle->client);
     int result = err;
@@ -146,7 +147,8 @@ INPUT_SYSCALL(sys_input_state)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     struct input_state state;
-    input_get_state(&state);
+    struct cred me = cred_current();
+    input_get_state_for(&state, process_pid(process_current()), cred_is_root(&me));
     return copy_to_user((void *)a1, &state, sizeof state);
 }
 

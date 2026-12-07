@@ -16,6 +16,8 @@
 #include "drivers/screen.h"
 #include "drivers/timer.h"
 #include "arch/x86_64/io.h"
+#include "boot/boot_info.h"
+#include "lib/string.h"
 
 /* The list of test pointers, collected by the linker (see linker.ld). */
 extern const struct ktest *const __kernel_tests_start[];
@@ -78,6 +80,33 @@ static void check_left_clean(struct ktest_context *ctx)
     }
 }
 
+/*
+ * Boot options for chasing a rare failure: "ktest=WORD" runs only the
+ * tests whose name contains WORD, and "ktest.repeat=N" (1-1000) runs them
+ * N times over (make test-one KTEST=WORD REPEAT=N). Each pass counts.
+ */
+static bool option_value(const char *cmdline, const char *key, char *out, size_t size)
+{
+    size_t key_len = strlen(key);
+    for (const char *p = cmdline; *p != '\0';) {
+        while (*p == ' ')
+            p++;
+        const char *word = p;
+        while (*p != '\0' && *p != ' ')
+            p++;
+        size_t len = (size_t)(p - word);
+        if (len > key_len && strncmp(word, key, key_len) == 0 && word[key_len] == '=') {
+            size_t n = len - key_len - 1;
+            if (n == 0 || n >= size)
+                return false;
+            memcpy(out, word + key_len + 1, n);
+            out[n] = '\0';
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ktest_run_all(void)
 {
     /* The linker symbols are separate objects to C: compute the count from
@@ -85,15 +114,44 @@ bool ktest_run_all(void)
     size_t total = (size_t)((uintptr_t)__kernel_tests_end - (uintptr_t)__kernel_tests_start) /
                    sizeof(__kernel_tests_start[0]);
     size_t passed = 0;
+    size_t count = total;
+
+    const char *cmdline = boot_info()->cmdline;
+    char only[64] = "", repeat_text[8];
+    unsigned repeat = 1;
+    option_value(cmdline, "ktest", only, sizeof only);
+    if (option_value(cmdline, "ktest.repeat", repeat_text, sizeof repeat_text)) {
+        unsigned n = 0;
+        for (const char *c = repeat_text; *c >= '0' && *c <= '9' && n < 100000; c++)
+            n = n * 10 + (unsigned)(*c - '0');
+        repeat = n < 1 ? 1 : n > 1000 ? 1000 : n;
+    }
+    if (only[0] != '\0') {
+        count = 0;
+        for (size_t i = 0; i < total; i++)
+            if (strstr(__kernel_tests_start[i]->name, only) != NULL)
+                count++;
+    }
+    total = count * repeat;
 
     tests_running = true;
-    kprintf("Running %zu kernel tests...\n", total);
+    if (only[0] != '\0' || repeat > 1)
+        kprintf("Running %zu kernel tests (those with '%s' in their name, %u time%s)...\n",
+                total, only[0] ? only : "", repeat, repeat == 1 ? "" : "s");
+    else
+        kprintf("Running %zu kernel tests...\n", total);
 
-    for (size_t i = 0; i < total; i++) {
+    size_t all = (size_t)((uintptr_t)__kernel_tests_end - (uintptr_t)__kernel_tests_start) /
+                 sizeof(__kernel_tests_start[0]);
+    size_t run_number = 0;
+    for (size_t round = 0; round < repeat; round++)
+    for (size_t i = 0; i < all; i++) {
         const struct ktest *test = __kernel_tests_start[i];
+        if (only[0] != '\0' && strstr(test->name, only) == NULL)
+            continue;
         struct ktest_context ctx = { .failed = false };
 
-        kprintf("  [%2zu/%zu] %-45s ", i + 1, total, test->name);
+        kprintf("  [%2zu/%zu] %-45s ", ++run_number, total, test->name);
         uint64_t start = timer_ticks();
         test->function(&ctx);
         uint64_t elapsed_ms = timer_ticks_to_ms(timer_ticks() - start);

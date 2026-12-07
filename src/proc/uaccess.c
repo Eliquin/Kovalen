@@ -124,10 +124,20 @@ long copy_string_from_user(char *kernel_destination, const char *user_source,
 
     user_access_begin();
     long length = user_strnlen_raw(user_source, max);
-    long result = -EFAULT;
-    if (length >= 0 && (size_t)length < max)        /* found the '\0' */
-        result = user_copy_raw(kernel_destination, user_source, (size_t)length + 1);
     user_access_end();
+    /* K93 for strings too (audit 2): what the scan went over must all be
+     * memory the program may read itself. Checked after the scan, which
+     * is the only way to know the length; nothing of a no-access page is
+     * copied or reported (the answer is -EFAULT whatever it held). */
+    if (length >= 0 &&
+        range_has_no_access_page(address, (size_t)length < max ? (size_t)length + 1 : max))
+        return -EFAULT;
+    long result = -EFAULT;
+    if (length >= 0 && (size_t)length < max) {      /* found the '\0' */
+        user_access_begin();
+        result = user_copy_raw(kernel_destination, user_source, (size_t)length + 1);
+        user_access_end();
+    }
 
     /* The string lives in USER memory: another thread of the same process
      * can change it between the length scan and the copy, so the copied

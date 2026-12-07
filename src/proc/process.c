@@ -550,7 +550,7 @@ int process_wait(struct process *p, int *exit_code, bool interruptible, uint64_t
         }
         result = interruptible
             ? wait_queue_wait_interruptible(&p->exit_waiters, &process_lock, deadline)
-            : wait_queue_wait(&p->exit_waiters, &process_lock, deadline);
+            : wait_queue_wait_idle(&p->exit_waiters, &process_lock, deadline);
         if (result == -EINTR)
             break;
         result = 0;             /* woken or timed out: look again */
@@ -578,6 +578,27 @@ void process_release(struct process *p)
     spin_unlock_irqrestore(&process_lock, flags);
     if (last)
         free_process(p);
+}
+
+bool process_claim_collect(struct process *p)
+{
+    check_process(p);
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    bool mine = p->state == PROCESS_ZOMBIE && !p->handle_released && !p->collecting;
+    if (mine)
+        p->collecting = true;
+    spin_unlock_irqrestore(&process_lock, flags);
+    return mine;
+}
+
+void process_unclaim_collect(struct process *p)
+{
+    check_process(p);
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    p->collecting = false;
+    if (p->parent != NULL)
+        wait_queue_wake_all(&p->parent->child_waiters);    /* collectable again */
+    spin_unlock_irqrestore(&process_lock, flags);
 }
 
 struct process *process_find(int64_t pid)
@@ -1580,7 +1601,7 @@ int process_wait_any(struct process *me, uint64_t deadline, struct process **chi
         struct process *found = NULL;
         list_for_each(node, &me->children) {
             struct process *c = list_entry(node, struct process, sibling_node);
-            if (c->state == PROCESS_ZOMBIE) {
+            if (c->state == PROCESS_ZOMBIE && !c->collecting) {
                 found = c;
                 break;
             }

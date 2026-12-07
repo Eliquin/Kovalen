@@ -12,6 +12,8 @@
 #include "lib/key_names.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
+#include "proc/cred.h"
+#include "proc/syscall_input.h"
 
 void cmd_keymap(const char *args)
 {
@@ -34,6 +36,11 @@ void cmd_keymap(const char *args)
         length++;
     }
     name[length] = '\0';
+    struct cred me = cred_current();
+    if (!input_may_configure(&me)) {    /* as SYS_INPUT_CONFIG (audit 2) */
+        kprintf("keymap: only the person logged in, or root, may change the layout\n");
+        return;
+    }
     if (input_set_layout(name) < 0) {
         kprintf("keymap: no layout called '%s' (type 'keymap' for the list)\n", name);
         return;
@@ -45,7 +52,10 @@ void cmd_input(const char *args)
 {
     (void)args;
     struct input_state s;
-    input_get_state(&s);
+    /* What is being typed only for root, as for programs (audit 2). */
+    struct cred me = cred_current();
+    bool root = cred_is_root(&me);
+    input_get_state_for(&s, 0, root);
 
     kprintf("Keyboard: %s, layout %s\n",
             (s.devices & INPUT_DEVICE_KEYBOARD) ? "PS/2" : "none", s.layout);
@@ -66,6 +76,10 @@ void cmd_input(const char *args)
             (s.modifiers & MOD_CAPS_LOCK) ? "on" : "off",
             (s.modifiers & MOD_NUM_LOCK) ? "on" : "off",
             (s.modifiers & MOD_SCROLL_LOCK) ? "on" : "off");
+    if (!root) {
+        kprintf("Keys down, pointer and events: root only\n");
+        return;
+    }
     kprintf("Keys down:");
     bool any = false;
     for (uint16_t key = 1; key < KEY_COUNT; key++) {

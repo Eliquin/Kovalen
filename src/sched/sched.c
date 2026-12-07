@@ -237,6 +237,10 @@ static uint64_t context_switches;                              /* atomic */
  * when the very last piece (the descriptor, freed after the stack) is
  * gone. Atomic: descriptors are freed outside every lock. */
 static uint64_t descriptors_live;
+/* Of them, threads that have ended but whose descriptor (and, for a
+ * program's thread, its process's clean-up) is not freed yet. Leak tests
+ * wait for 0 before they count (sched_dead_threads). */
+static uint64_t descriptors_dead;
 
 /* The CPUs that run their idle thread right now (a hint for choosing a
  * CPU; the truth is each CPU's `current`, under its queue lock). */
@@ -619,8 +623,11 @@ static void make_ready(struct thread *t, int wait_result)
 
 static void free_descriptor(struct thread *t)
 {
+    bool died = t->state == THREAD_DEAD;
     t->magic = THREAD_DEAD_MAGIC;       /* a later use is caught by check_thread */
     kfree(t);
+    if (died)
+        __atomic_sub_fetch(&descriptors_dead, 1, __ATOMIC_RELEASE);
     __atomic_sub_fetch(&descriptors_live, 1, __ATOMIC_RELEASE);
 }
 
@@ -1079,6 +1086,8 @@ void wait_queue_init(struct wait_queue *queue, const char *name)
 #define WAIT_UNINTERRUPTIBLE  0
 #define WAIT_KILLABLE         1         /* a stop request                    */
 #define WAIT_SIGNALS          2         /* a stop request or a signal        */
+#define WAIT_KIND_MASK        0x03
+#define WAIT_IDLE             0x80      /* or'ed in: the wait is idle (K126)  */
 
 static int block_locked(struct wait_queue *queue, struct spinlock *lock, uint64_t deadline_ns,
                         uint8_t interruptible)
@@ -1087,6 +1096,8 @@ static int block_locked(struct wait_queue *queue, struct spinlock *lock, uint64_
     struct thread *self = this_cpu_current();
     KASSERT(self != this_cpu()->idle);  /* the idle thread must never block */
 
+    bool idle = (interruptible & WAIT_IDLE) != 0;
+    interruptible &= WAIT_KIND_MASK;
     int early = 0;
     if ((interruptible != WAIT_UNINTERRUPTIBLE && self->stop_requested) ||
         (interruptible == WAIT_SIGNALS && self->signal_pending))
@@ -1103,6 +1114,7 @@ static int block_locked(struct wait_queue *queue, struct spinlock *lock, uint64_
     self->state = THREAD_BLOCKED;
     self->wait_result = 0;
     self->interruptible = interruptible;
+    self->idle_wait = idle;
     if (queue != NULL) {
         list_push_back(&queue->waiters, &self->run_node);
         self->waiting_on = queue;
@@ -1122,6 +1134,7 @@ static int block_locked(struct wait_queue *queue, struct spinlock *lock, uint64_
     raw_spin_unlock(&wait_lock);
     schedule_locked(rq);
     self->interruptible = WAIT_UNINTERRUPTIBLE;
+    self->idle_wait = false;
     return self->wait_result;
 }
 
@@ -1150,6 +1163,12 @@ static int block_current(struct wait_queue *queue, struct spinlock *lock, uint64
 int wait_queue_wait(struct wait_queue *queue, struct spinlock *lock, uint64_t deadline)
 {
     return block_current(queue, lock, timer_tick_deadline_to_ns(deadline), WAIT_UNINTERRUPTIBLE);
+}
+
+int wait_queue_wait_idle(struct wait_queue *queue, struct spinlock *lock, uint64_t deadline)
+{
+    return block_current(queue, lock, timer_tick_deadline_to_ns(deadline),
+                         WAIT_UNINTERRUPTIBLE | WAIT_IDLE);
 }
 
 int wait_queue_wait_interruptible(struct wait_queue *queue, struct spinlock *lock,
@@ -1419,7 +1438,7 @@ int thread_join(struct thread *t)
     uint64_t flags = irq_save();
     raw_spin_lock(&wait_lock);
     while (t->state != THREAD_DEAD) {
-        block_locked(&t->exit_waiters, NULL, WAIT_FOREVER, false);
+        block_locked(&t->exit_waiters, NULL, WAIT_FOREVER, WAIT_UNINTERRUPTIBLE | WAIT_IDLE);
         raw_spin_lock(&wait_lock);
     }
     int code = t->exit_code;
@@ -1447,6 +1466,7 @@ void thread_exit(int exit_code)
     raw_spin_lock(&wait_lock);
     self->exit_code = exit_code;
     self->state = THREAD_DEAD;
+    __atomic_add_fetch(&descriptors_dead, 1, __ATOMIC_RELAXED);
     wake_all_locked(&self->exit_waiters);
     struct run_queue *rq = rq_of(c->index);
     raw_spin_lock(&rq->lock);
@@ -1847,6 +1867,7 @@ size_t thread_wait_snapshot(struct thread_wait_info *out, size_t max)
             strlcpy(info->wait, t->waiting_on->name, sizeof info->wait);
         info->cpu_ns = t->cpu_ns;       /* charged at switches: a stamp   */
         info->interruptible = t->interruptible;
+        info->idle = t->idle_wait;
         info->has_deadline = list_node_linked(&t->sleep_node);
         info->kernel = t->process == NULL;
     }
@@ -1854,6 +1875,11 @@ size_t thread_wait_snapshot(struct thread_wait_info *out, size_t max)
     raw_spin_unlock(&wait_lock);
     irq_restore(flags);
     return count;
+}
+
+uint64_t sched_dead_threads(void)
+{
+    return __atomic_load_n(&descriptors_dead, __ATOMIC_ACQUIRE);
 }
 
 uint64_t sched_thread_descriptors(void)

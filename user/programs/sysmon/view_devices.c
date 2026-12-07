@@ -188,6 +188,10 @@ static void add_cpu(struct builder *b, const struct inventory *inv)
     extra(r, "Signature", "family %u, model 0x%02X, stepping %u", c->family, c->model,
           c->stepping);
     extra(r, "Processors", "%u running", c->cpus);
+    char layout[64];
+    cpu_layout_text(c, layout, sizeof layout);
+    if (layout[0] != '\0')
+        extra(r, "Cores", "%s", layout);
     if (c->msr_valid & HWINFO_MSR_MICROCODE)
         extra(r, "Microcode", "0x%lx", (unsigned long)(c->microcode >> 32));
     if (c->tsc_hz > 0)

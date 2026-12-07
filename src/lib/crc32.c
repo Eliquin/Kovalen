@@ -11,7 +11,7 @@
 #include <stdbool.h>
 
 static uint32_t table[256];
-static volatile bool table_ready;
+static bool table_ready;        /* atomic: release after the table, acquire before */
 
 static void build_table(void)
 {
@@ -21,12 +21,14 @@ static void build_table(void)
             c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
         table[i] = c;
     }
-    table_ready = true;     /* building twice at once is harmless: same values */
+    /* Building twice at once is harmless (the same values); a reader that
+     * sees `ready` must see the whole table (audit 2). */
+    __atomic_store_n(&table_ready, true, __ATOMIC_RELEASE);
 }
 
 uint32_t crc32(uint32_t crc, const void *data, size_t length)
 {
-    if (!table_ready)
+    if (!__atomic_load_n(&table_ready, __ATOMIC_ACQUIRE))
         build_table();
     const uint8_t *p = data;
     crc = ~crc;

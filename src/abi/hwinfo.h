@@ -162,6 +162,19 @@ _Static_assert(sizeof(struct hwinfo_header) == 16, "struct hwinfo_header is ABI"
 #define HWINFO_CORE_C6          (1u << 6)
 #define HWINFO_CORE_C7          (1u << 7)
 
+/* hwinfo_core.topology: how the kernel learned where a processor sits. */
+#define HWINFO_TOPOLOGY_UNKNOWN 0   /* a kernel before K108                   */
+#define HWINFO_TOPOLOGY_LEAF_1F 1   /* CPUID leaf 0x1F                        */
+#define HWINFO_TOPOLOGY_LEAF_0B 2   /* CPUID leaf 0x0B                        */
+#define HWINFO_TOPOLOGY_LEGACY  3   /* CPUID leaves 1 and 4                   */
+#define HWINFO_TOPOLOGY_ALONE   4   /* nothing said: a core of its own        */
+
+/* hwinfo_core.core_type: hybrid parts (CPUID 7 EDX bit 15, leaf 0x1A). */
+#define HWINFO_CORE_TYPE_SAME        0  /* not hybrid: all cores alike     */
+#define HWINFO_CORE_TYPE_PERFORMANCE 1  /* P-core                          */
+#define HWINFO_CORE_TYPE_EFFICIENT   2  /* E-core                          */
+#define HWINFO_CORE_TYPE_OTHER       3
+
 /* One logical processor, read by itself. */
 struct hwinfo_core {
     uint32_t index;             /* 0 = the boot processor                     */
@@ -174,7 +187,16 @@ struct hwinfo_core {
     uint64_t tsc;               /* its time-stamp counter at that moment      */
     uint64_t core_c3, core_c6, core_c7;     /* residency counters (TSC rate)  */
     uint64_t read_ms;           /* uptime when it read them                   */
-    uint64_t reserved2[3];
+    /* Where it sits (K108; zeros from a kernel before it: topology 0). Two
+     * processors with the same package and core share one core - its
+     * temperature and C-state counters are the same registers. */
+    uint16_t package;
+    uint16_t core;              /* within the package                         */
+    uint8_t  thread;            /* within the core: 0, 1                      */
+    uint8_t  core_type;         /* HWINFO_CORE_TYPE_*                         */
+    uint8_t  topology;          /* HWINFO_TOPOLOGY_*: where that came from    */
+    uint8_t  reserved3;
+    uint64_t reserved2[2];
 };
 _Static_assert(sizeof(struct hwinfo_core) == 112, "struct hwinfo_core is ABI");
 
@@ -208,7 +230,11 @@ struct hwinfo_cpu {
     uint64_t package_ms;        /* ...and the uptime                          */
     uint32_t core_count;        /* entries in cores[]                         */
     uint32_t answered;          /* of them, answered this request             */
-    uint64_t reserved[6];
+    uint32_t physical_cores;    /* distinct (package, core) in cores[] (K108) */
+    uint32_t packages;
+    uint32_t performance_cores; /* hybrid parts: of the physical cores        */
+    uint32_t efficient_cores;
+    uint64_t reserved[4];
     struct hwinfo_core cores[HWINFO_CPUS_MAX];
 };
 _Static_assert(sizeof(struct hwinfo_cpu) == 7576, "struct hwinfo_cpu is ABI");
@@ -232,7 +258,7 @@ struct hwinfo_memory_device {
     uint8_t  form_factor;                   /* 0x09 DIMM, 0x0D SODIMM, ...    */
     uint16_t data_width, total_width;       /* bits                           */
     uint16_t min_mv, max_mv, configured_mv; /* millivolts (0 unknown)         */
-    uint16_t reserved;
+    uint16_t reserved, reserved2;           /* (named: no hidden padding)     */
 };
 _Static_assert(sizeof(struct hwinfo_memory_device) == 184, "hwinfo_memory_device is ABI");
 

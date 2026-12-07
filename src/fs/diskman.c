@@ -1796,7 +1796,7 @@ static int worker_main(void *argument)
 {
     (void)argument;
     for (;;) {
-        semaphore_down(&work);
+        semaphore_down_idle(&work);
         mutex_lock(&job_lock);
         struct job *job = current;
         bool cancelled = job != NULL && job->cancel;

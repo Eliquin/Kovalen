@@ -710,7 +710,7 @@ long input_read(struct input_client *client, struct input_event *out, size_t max
         }
         int waited = interruptible
             ? wait_queue_wait_interruptible(&client->waiters, &input_lock, deadline)
-            : wait_queue_wait(&client->waiters, &input_lock, deadline);
+            : wait_queue_wait_idle(&client->waiters, &input_lock, deadline);
         if (waited == -EINTR) {
             result = -EINTR;
             break;
@@ -746,6 +746,25 @@ void input_get_state(struct input_state *out)
     out->dropped_events = dropped_event_count;
     strlcpy(out->layout, keymap_name(layout), sizeof out->layout);
     spin_unlock_irqrestore(&input_lock, flags);
+}
+
+void input_get_state_for(struct input_state *out, int64_t pid, bool root)
+{
+    input_get_state(out);
+    uint64_t flags = spin_lock_irqsave(&input_lock);
+    const struct input_client *top = secure != NULL ? secure : secure_hold ? NULL : grabber;
+    bool live = (top != NULL && top->owner_pid != 0 && top->owner_pid == pid) ||
+                (root && secure == NULL && !secure_hold);
+    spin_unlock_irqrestore(&input_lock, flags);
+    if (live)
+        return;
+    out->x = out->y = 0;
+    out->buttons = 0;
+    out->modifiers = 0;
+    out->keys_down[0] = out->keys_down[1] = 0;
+    out->key_events = 0;
+    out->pointer_events = 0;
+    out->dropped_events = 0;
 }
 
 bool input_config_valid(const struct input_config *c)

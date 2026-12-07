@@ -205,6 +205,31 @@ static void test_registers_survive(void)
 }
 uint32_t st_mxcsr_default = 0x1f80;
 
+/* ---- a forged FPU image ------------------------------------------------ */
+
+/* The handler writes MXCSR reserved bits and an all-ones MXCSR_MASK into
+ * the context: SIGNAL_RETURN must clear them with the processor's own
+ * mask (audit 2: it used this one, and fxrstor faulted in the kernel). */
+static void forging_handler(int sig, struct signal_info *info, struct signal_context *context)
+{
+    (void)sig; (void)info;
+    uint32_t mxcsr = 0xFFFF1F80u, mask = 0xFFFFFFFFu;
+    memcpy(context->fpu + 24, &mxcsr, 4);
+    memcpy(context->fpu + 28, &mask, 4);
+}
+
+static void test_forged_fpu_image(void)
+{
+    CHECK(signal_handle(SIGUSR1, forging_handler, 0) == 0, "signal_handle");
+    CHECK(signal_send(getpid(), SIGUSR1) == 0, "send to myself");
+    uint32_t now = 0;
+    __asm__ volatile ("stmxcsr %0" : "=m"(now));
+    CHECK(now == 0x1F80u, "mxcsr after the forged return: %x", now);
+    uint32_t standard = 0x1F80u;
+    __asm__ volatile ("ldmxcsr %0" : : "m"(standard));
+    CHECK(signal_default(SIGUSR1) == 0, "back to the default");
+}
+
 /* ---- the mask ---------------------------------------------------------- */
 
 static void test_mask(void)
@@ -620,6 +645,7 @@ int main(int argc, char **argv)
 
     test_handler_runs();
     test_registers_survive();
+    test_forged_fpu_image();
     test_mask();
     test_eintr_and_restart();
     test_children();

@@ -387,6 +387,14 @@ void cpu_sensors_read(struct hwinfo_cpu *out)
             core.index = i;
         }
         core.index = i;                 /* (a never-answered slot is zero) */
+        const struct cpu *c = cpu_at(i);
+        if (c != NULL) {                /* written once, as it started */
+            core.package = (uint16_t)c->topology.package;
+            core.core = (uint16_t)c->topology.core;
+            core.thread = (uint8_t)c->topology.thread;
+            core.core_type = c->topology.core_type;
+            core.topology = c->topology.source;
+        }
         if (served == wanted) {
             core.valid |= HWINFO_CORE_ANSWERED;
             answered++;
@@ -396,6 +404,12 @@ void cpu_sensors_read(struct hwinfo_cpu *out)
     mutex_unlock(&read_lock);
     out->core_count = count;
     out->answered = answered;
+    struct smp_topology_counts layout;
+    smp_topology_count(&layout);
+    out->physical_cores = layout.cores;
+    out->packages = layout.packages;
+    out->performance_cores = layout.performance_cores;
+    out->efficient_cores = layout.efficient_cores;
     out->cpus = count;
     /* What the cores read counts as tried/valid for the whole answer. */
     uint64_t per_core = plan & (HWINFO_MSR_THERM_STATUS | HWINFO_MSR_APERF_MPERF |

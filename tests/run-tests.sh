@@ -40,7 +40,7 @@ set -u
 
 ISO="${1:?usage: run-tests.sh ISO}"
 LOG="build/test-serial.log"
-TIMEOUT_SECONDS=180
+TIMEOUT_SECONDS="${TEST_TIMEOUT:-180}"   # TEST_TIMEOUT=600 for slow runs (TEST_SMP=4)
 HOST_DISK="build/test-disk.img"
 SCRATCH_DISK="build/test-scratch.img"
 PART_START=2048                     # sectors: the partition starts at 1 MiB
@@ -239,6 +239,15 @@ STATUS=$?
 # Show the kernel's test output.
 cat "${LOG}"
 echo
+
+# `make test-one` runs a few tests only (ONE_TEST=1): the host's checks of
+# what the whole run does (the network, the disks) don't apply.
+if [ "${ONE_TEST:-0}" = 1 ]; then
+    [ -n "${NET_HOST_PID}" ] && kill "${NET_HOST_PID}" 2>/dev/null
+    [ "${STATUS}" = 33 ] && { echo "==> THE CHOSEN KERNEL TESTS PASSED"; exit 0; }
+    echo "==> KERNEL TESTS FAILED" >&2
+    exit 1
+fi
 
 # The host's half of the network test: it must have finished, and passed.
 if [ -n "${NET_HOST_PID}" ]; then

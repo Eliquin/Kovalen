@@ -314,7 +314,13 @@ static bool prove_admin(void *context)
     struct nvme *n = context;
     if (n->msi.mode == PCI_MSI_MSI)
         wr32(n, REG_INTMC, 0xFFFFFFFFu);
-    return admin_identify(n, 1, 0) == 0;
+    int status = admin_identify(n, 1, 0);
+    /* No answer at all: the Identify may still finish later, into the
+     * bounce buffer the next command uses - as every other timeout, the
+     * disk is not used (audit 2). */
+    if (status < 0)
+        n->dead = true;
+    return status == 0;
 }
 
 /* Switch to interrupts if they work; else (or with msi=off) poll as
@@ -617,6 +623,8 @@ static bool setup(const struct pci_device *pci)
     /* Interrupts, if they prove themselves; else polling (pci_enable
      * already keeps INTx off: K66; interrupts_setup masks the vectors). */
     bool interrupts = interrupts_setup(n);
+    if (n->dead)
+        goto fail;
     n->io_vector = interrupts && n->msi.count >= 2 ? 1 : 0;
 
     /* Who are you? (model, largest transfer) */
@@ -647,6 +655,14 @@ static bool setup(const struct pci_device *pci)
     uint32_t lbaf;
     memcpy(&lbaf, n->bounce + 128 + 4 * format, 4);
     n->block_shift = (lbaf >> 16) & 0xFF;
+    /* Metadata with each block (LBAF.MS): separate metadata would be
+     * written by the device to an address we never gave it (MPTR 0), and
+     * an extended block wouldn't match our transfers. Not used (audit 2). */
+    if ((lbaf & 0xFFFF) != 0) {
+        klog_warn("NVMe %02x:%02x.%u: namespace 1 keeps %u bytes of metadata per block; "
+                  "not used", pci->bus, pci->slot, pci->function, lbaf & 0xFFFF);
+        goto fail;
+    }
     /* blocks: from the device. Bounded so that sectors and bytes (blocks
      * << 3, then << 9) can't overflow below. */
     if (blocks == 0 || blocks > (UINT64_MAX >> 12) || n->block_shift < 9 ||

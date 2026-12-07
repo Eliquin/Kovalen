@@ -293,6 +293,36 @@ uint32_t ring_tail(const struct ring *r, int64_t *out, uint32_t max)
 
 /* -------------------------------------------------------- the registers -- */
 
+void cpu_layout_text(const struct hwinfo_cpu *c, char *out, size_t size)
+{
+    if (size == 0)
+        return;
+    out[0] = '\0';
+    if (c->physical_cores == 0)
+        return;
+    char kinds[48] = "";
+    if (c->performance_cores + c->efficient_cores > 0)
+        snprintf(kinds, sizeof kinds, " (%u performance, %u efficient)", c->performance_cores,
+                 c->efficient_cores);
+    snprintf(out, size, "%u core%s%s, %u thread%s", c->physical_cores,
+             c->physical_cores == 1 ? "" : "s", kinds, c->cpus, c->cpus == 1 ? "" : "s");
+    if (c->packages > 1) {
+        size_t n = strlen(out);
+        snprintf(out + n, size - n, " in %u packages", c->packages);
+    }
+}
+
+void core_name(const struct hwinfo_cpu *c, const struct hwinfo_core *core, char *out,
+               size_t size)
+{
+    const char *kind = core->core_type == HWINFO_CORE_TYPE_PERFORMANCE ? " (P-core)"
+                     : core->core_type == HWINFO_CORE_TYPE_EFFICIENT   ? " (E-core)" : "";
+    if (c->packages > 1)
+        snprintf(out, size, "Package %u core %u%s", core->package, core->core, kind);
+    else
+        snprintf(out, size, "Core %u%s", core->core, kind);
+}
+
 bool cpu_tjmax(const struct hwinfo_cpu *c, int *tjmax, int *offset)
 {
     if (!(c->msr_valid & HWINFO_MSR_TEMP_TARGET))

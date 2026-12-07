@@ -8,8 +8,30 @@
 #include "sched/thread.h"
 #include "drivers/timer.h"
 
+/* How long a snapshot waits for ended threads to be cleaned up. */
+#define DEAD_THREADS_WAIT_MS 3000
+#define STEADY_MS            100
+
 void mem_snapshot_now(struct mem_snapshot *out)
 {
+    /* Ended threads still being cleaned up hold their stacks, FPU areas
+     * and descriptors, and their programs' memory: a count taken then
+     * includes memory that is about to come back, and a later count can
+     * never match it again (the rare "+4 pages" of the futex test: one
+     * thread stack). Wait for them first - until none is left, or the
+     * number has not moved for STEADY_MS (a thread whose handle someone
+     * keeps stays "dead, not freed" on purpose), at most 3 s. */
+    uint64_t deadline = timer_deadline_ms(DEAD_THREADS_WAIT_MS);
+    uint64_t dead = sched_dead_threads(), steady_since = timer_uptime_ms();
+    while (dead != 0 && timer_ticks() < deadline &&
+           timer_uptime_ms() - steady_since < STEADY_MS) {
+        thread_sleep_ms(2);
+        uint64_t now_dead = sched_dead_threads();
+        if (now_dead != dead) {
+            dead = now_dead;
+            steady_since = timer_uptime_ms();
+        }
+    }
     /* The thread count first: a thread that ends between the two reads
      * then shows up as "one thread more than its memory says", which a
      * later mem_settle on this count waits out, never the other way. */

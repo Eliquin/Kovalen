@@ -241,7 +241,7 @@ long terminal_read_until(struct terminal *t, char *out, size_t max, bool interru
         }
         int err = interruptible
             ? wait_queue_wait_interruptible(&t->readers, &t->lock, deadline)
-            : wait_queue_wait(&t->readers, &t->lock, deadline);
+            : wait_queue_wait_idle(&t->readers, &t->lock, deadline);
         if (err == -EINTR) {
             result = -EINTR;
             break;

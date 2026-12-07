@@ -193,10 +193,14 @@ static volatile bool hang_release;
 
 static int hang_main(void *argument)
 {
-    (void)argument;
+    bool idle = argument != NULL;
     uint64_t flags = spin_lock_irqsave(&hang_lock);
-    while (!hang_release)
-        wait_queue_wait(&hang_queue, &hang_lock, WAIT_FOREVER);     /* uninterruptible */
+    while (!hang_release) {
+        if (idle)       /* the same wait, saying it is idle (K126) */
+            wait_queue_wait_idle(&hang_queue, &hang_lock, WAIT_FOREVER);
+        else
+            wait_queue_wait(&hang_queue, &hang_lock, WAIT_FOREVER); /* uninterruptible */
+    }
     spin_unlock_irqrestore(&hang_lock, flags);
     return 0;
 }
@@ -208,8 +212,18 @@ KTEST(watchdog_notices_a_hung_kernel_thread_once)
     watchdog_set_limits(&low);
     hang_release = false;
     struct thread *t = thread_create("wd-hung-test", hang_main, NULL);
+    struct thread *idle = thread_create("wd-idle-test", hang_main, (void *)1);
     KCHECK(t != NULL);
-    if (t == NULL) {
+    KCHECK(idle != NULL);
+    if (t == NULL || idle == NULL) {
+        hang_release = true;
+        uint64_t flags = spin_lock_irqsave(&hang_lock);
+        wait_queue_wake_all(&hang_queue);
+        spin_unlock_irqrestore(&hang_lock, flags);
+        if (t != NULL)
+            thread_join(t);
+        if (idle != NULL)
+            thread_join(idle);
         watchdog_set_limits(&saved);
         return;
     }
@@ -230,9 +244,28 @@ KTEST(watchdog_notices_a_hung_kernel_thread_once)
         watchdog_check_now();
     }
     KCHECK_EQ(watchdog_find_events(HWINFO_WD_HUNG, "'wd-hung-test'", NULL), 1);
+    /* The idle one waited as long on the same queue: never reported, and
+     * the snapshot says why. */
+    KCHECK_EQ(watchdog_find_events(HWINFO_WD_HUNG, "'wd-idle-test'", NULL), 0);
+    struct thread_wait_info *snap = kzalloc(64 * sizeof *snap);
+    if (snap != NULL) {
+        size_t n = thread_wait_snapshot(snap, 64);
+        int seen = 0;
+        for (size_t i = 0; i < n && i < 64; i++) {
+            if (strcmp(snap[i].name, "wd-idle-test") == 0) {
+                KCHECK(snap[i].idle);
+                seen |= 1;
+            } else if (strcmp(snap[i].name, "wd-hung-test") == 0) {
+                KCHECK(!snap[i].idle);
+                seen |= 2;
+            }
+        }
+        KCHECK_EQ(seen, 3);
+        kfree(snap);
+    }
 
     /* Anything else that looked hung with a 2 s limit (for the record:
-     * a long but normal wait missing from watchdog.c's idle_waits). */
+     * a long but normal wait not marked idle with wait_queue_wait_idle). */
     struct hwinfo_watchdog *w = kzalloc(sizeof *w);
     if (w != NULL) {
         watchdog_read(w);
@@ -248,6 +281,7 @@ KTEST(watchdog_notices_a_hung_kernel_thread_once)
     wait_queue_wake_all(&hang_queue);
     spin_unlock_irqrestore(&hang_lock, flags);
     KCHECK_EQ(thread_join(t), 0);
+    KCHECK_EQ(thread_join(idle), 0);
     watchdog_set_limits(&saved);
 }
 

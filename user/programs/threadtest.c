@@ -373,6 +373,41 @@ static void check_join_timeout_and_wait(void)
     CHECK(thread_join(t, &code) == 0 && code == 9);
 }
 
+/* Two threads of one program wait for the same child: exactly one
+ * collects it, the other hears -ECHILD (audit 2: both released it and the
+ * kernel panicked). */
+static volatile int64_t waiter_pid;
+static int child_waiter(void *argument)
+{
+    int code = -1;
+    int64_t r = wait_child(waiter_pid, &code);
+    *(int64_t *)argument = r == waiter_pid ? code : r;
+    return 0;
+}
+
+static void check_two_waiters(void)
+{
+    for (int round = 0; round < 10; round++) {
+        const char *argv[] = { "threadtest", "nap" };
+        waiter_pid = spawn("threadtest", argv, 2);
+        CHECK(waiter_pid > 0);
+        if (waiter_pid <= 0)
+            return;
+        int64_t got[2] = { 0, 0 };
+        thread_t t[2];
+        CHECK(thread_create(&t[0], child_waiter, &got[0]) == 0);
+        CHECK(thread_create(&t[1], child_waiter, &got[1]) == 0);
+        thread_join(t[0], NULL);
+        thread_join(t[1], NULL);
+        bool one = (got[0] == 7 && got[1] == -ECHILD) || (got[1] == 7 && got[0] == -ECHILD);
+        CHECK(one);
+        if (!one) {
+            printf("  two waiters: %ld and %ld\n", (long)got[0], (long)got[1]);
+            return;
+        }
+    }
+}
+
 /* Many threads using malloc at once. */
 static int malloc_worker(void *argument)
 {
@@ -682,6 +717,10 @@ int main(int argc, char **argv)
         return mode_deepcrash();
     if (strcmp(mode, "spin") == 0)
         return mode_spin();
+    if (strcmp(mode, "nap") == 0) {
+        sleep_ms(50);
+        return 7;
+    }
     if (strcmp(mode, "suspendparent") == 0) {
         struct process_entry e;
         if (!find_entry(getpid(), &e) || e.parent_pid <= 0)
@@ -697,6 +736,7 @@ int main(int argc, char **argv)
     check_condvar();
     check_once();
     check_join_timeout_and_wait();
+    check_two_waiters();
     check_malloc_threads();
     check_cwd_race();
     check_many_threads();

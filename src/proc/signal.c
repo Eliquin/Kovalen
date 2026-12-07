@@ -285,7 +285,7 @@ static int polite_stop_main(void *argument)
     uint64_t flags = spin_lock_irqsave(&end_lock);
     for (;;) {
         if (list_empty(&end_list)) {
-            wait_queue_wait(&end_queue, &end_lock, WAIT_FOREVER);
+            wait_queue_wait_idle(&end_queue, &end_lock, WAIT_FOREVER);
             continue;
         }
         /* The earliest deadline (the list is short: at most every process). */
@@ -651,16 +651,16 @@ static int64_t signal_return(void)
         process_exit(EXIT_SIGNALED(SIGSEGV));
     }
     /* The FPU registers. Reserved MXCSR bits would make fxrstor fault (in
-     * the kernel): they are cleared. */
+     * the kernel): they are cleared with the PROCESSOR's mask - never the
+     * one in the image, which the program wrote (audit 2: a mask of all
+     * ones kept them and panicked the kernel). */
     uint8_t fpu[FPU_STATE_SIZE] __attribute__((aligned(16)));
     memcpy(fpu, c->fpu, FPU_STATE_SIZE);
-    uint32_t mxcsr, mxcsr_mask;
+    uint32_t mxcsr, mxcsr_mask = fpu_mxcsr_mask();
     memcpy(&mxcsr, fpu + 24, 4);
-    memcpy(&mxcsr_mask, fpu + 28, 4);
-    if (mxcsr_mask == 0)
-        mxcsr_mask = 0xFFBF;            /* the architectural default */
     mxcsr &= mxcsr_mask;
     memcpy(fpu + 24, &mxcsr, 4);
+    memcpy(fpu + 28, &mxcsr_mask, 4);
     preempt_disable();
     fpu_restore(fpu);
     preempt_enable();

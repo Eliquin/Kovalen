@@ -320,6 +320,24 @@ static void hub_body(struct ktest_context *ktest_ctx, struct input_client *clien
     KCHECK_EQ(state.modifiers & MOD_CAPS_LOCK, 0);
     KCHECK_EQ(state.keys_down[0] | state.keys_down[1], 0);
 
+    /* A program sees what is typed only if the input is its own (audit 2:
+     * any program could poll the held keys, passwords included). */
+    client->owner_pid = 4242;
+    input_report_key(KEY_A, true);
+    input_get_state_for(&state, 4242, false);
+    KCHECK(state.keys_down[KEY_A / 64] & (1ull << (KEY_A % 64)));
+    KCHECK(state.key_events > 0);
+    input_get_state_for(&state, 4343, false);
+    KCHECK_EQ(state.keys_down[0] | state.keys_down[1], 0);
+    KCHECK_EQ(state.key_events, 0);
+    KCHECK_EQ(state.x, 0);
+    KCHECK(state.layout[0] != '\0');               /* that much is for all */
+    input_get_state_for(&state, 4343, true);        /* root, no secure screen */
+    KCHECK(state.keys_down[KEY_A / 64] & (1ull << (KEY_A % 64)));
+    input_report_key(KEY_A, false);
+    take_all(client, ev, 16);
+    client->owner_pid = 0;
+
     /* The layout applies at once, dead keys included. */
     KCHECK_EQ(input_set_layout("de"), 0);
     KCHECK_EQ(input_set_layout("klingon"), -ENOENT);

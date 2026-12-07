@@ -800,6 +800,11 @@ static int64_t wifi_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
          * disks, addresses): only for whoever may change the Wi-Fi. */
         if (a3 && !may_change_wifi())
             return -EPERM;
+        /* The Wi-Fi log alone names this machine's MAC address and the
+         * networks it joined and saw, which NET_INFO hides from others
+         * (K109): the same rule (audit 2). */
+        if (!may_change_wifi())
+            return -EPERM;
         size_t max = WIFI_LOG_SIZE + 1 + (a3 ? NET_WIFI_LOG_KERNEL_MAX : 0);
         size_t size = a2 > max ? max : a2;
         if (size == 0)
