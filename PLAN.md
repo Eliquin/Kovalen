@@ -480,6 +480,22 @@ until the kernel is hardened and fast*). After the Foundation:
 4. **The disk manager**: mount policy (which stick to mount where, the
    "in use" bookkeeping the Files app shows) moves to a service; the
    kernel keeps the mount mechanism and the file systems.
+   Owner's choice (December 2026): the move plus **rules per volume**
+   (always at a folder, read-only, never by itself), kept by root. The
+   kernel keeps the system disk (mounted by itself at boot), eject, "in
+   use" and the volume list. Design: docs/SERVICES.md section 15. Steps:
+   - **A. The kernel's channel**: `PROCESS_SPAWN_DISK_SERVICE`, role
+     `disks`, `DISK_SVC_ATTACH/WAIT/MOUNT/RULES` with the folder checks;
+     a volume's serial and label read without mounting it; the boot
+     mounts only the system disk when `initk` runs; the serial in
+     `VOLUME_LIST`; the service account `diskk` (uid 103).
+   - **B. `diskk`**: the rules (strict, `[all]` and per volume), the
+     decisions, `--selftest`, `res/services/diskk.conf`,
+     `res/defaults/disks.conf`.
+   - **C. Switch over and tests**: `KTEST_WITH_DISKK`, the kernel's
+     automount only as the fallback, KTESTs (attach, refused folders,
+     ejected, read-only, plug-in, kill and restart), `servicetest`, the
+     hw-fault test, Files and `mount` show the serial, the docs.
 5. **Kernel hardening**: a second full audit of `src/` after the v0.3
    changes; the kernel debt that is cheap now and expensive later
    (program images mapped instead of copied K90, CPU exceptions as

@@ -684,3 +684,115 @@ it saves the screens in `build/secure-screen-test/`.
 `user/programs/login/secure.c` (the secure screen), `user/wm/wm.c`
 (`wm_set_secure`), `user/programs/desktop/lock.c` (the desktop only asks
 to lock, and redraws on EXPOSE).
+
+## 15. The disk service (`diskk`, Foundation 2 item 4)
+
+Which volumes are mounted, and where, moves out of the kernel into
+`diskk` (`user/programs/diskk/`), a service with `role = "disks"`, run
+as the service account `diskk` (uid 103). It also brings what the owner
+asked for with it: **rules per volume**, kept by root - always mount
+this stick at `/backup`, mount that one read-only, never mount another
+by itself.
+
+**The line.**
+
+| `diskk` | the kernel |
+|---|---|
+| which volume to mount, when, and where: its rule's folder, or the next `/diskN` | the file systems, mounting and unmounting, the folders it makes for them |
+| the rules: reading them strictly, and what a volume without one gets | reading root's rules file's bytes for it (`DISK_SVC_RULES`) |
+| skipping volumes that were ejected | the ejected mark itself: set by an eject, kept until the stick is plugged in again or mounted by a person - a mount `diskk` asks for is refused while it's set |
+| | **the system disk**: at boot the kernel itself mounts the first writable FAT32 volume at `/disk` and puts the security store, `/home` and `/config` on it, before process 1 starts |
+| | eject, "in use" (`-EBUSY` while files are open), the volume list, mounts by hand (the Files app, the shell's `mount`) |
+| | unplugging: everything on the stick is unmounted at once |
+
+The system disk stays the kernel's on purpose: the accounts, the
+security store and `/home` must never depend on a service's choice. A
+bug in `diskk`, or a rule, can't make an attacker's stick the system
+disk, can't mount anything over `/bin`, `/home` or `/config`, and can't
+mount a volume someone ejected. As before, the system disk can still
+come later in a boot that found none (the first writable FAT32 volume
+mounted at a `/diskN` folder, only between sessions): what
+changes is that the volume is mounted by `diskk`, and the choice of it
+as the system disk is still the kernel's (`homes.c`).
+
+What doesn't move: the file systems themselves. A stick's FAT32, NTFS
+or exFAT is still read by kernel code, as today. `diskk` makes the
+*choices* replaceable and testable; it doesn't take the parsing of a
+hostile stick out of the kernel (that would be the file systems as
+services - not planned).
+
+**Before and after `diskk`.** The kernel mounts only the system disk at
+boot; `diskk` mounts the rest a moment later, once `initk` started it,
+and every stick plugged in after that. Without a disk service - a boot
+with `initk=off`, and the kernel's test boots, where process 1 doesn't
+run - the kernel mounts every volume at boot and on plug-in as it does
+today (`storage_automount`, now only this fallback). While `diskk` is
+stopped or restarting, plugged sticks wait unmounted; mounting by hand
+still works. A restarted `diskk` attaches, hears about every volume and
+mounts the ones that wait. A change: `/disk` is now always the system
+disk. Before, it was the first volume found, so a computer whose
+Windows NTFS disk was found first had it at `/disk` and its own disk at
+`/disk1`.
+
+**The channel.** `SYS_VOLUME`'s `DISK_SVC_*` operations
+(`src/abi/diskservice.h`), only for the process started with
+`PROCESS_SPAWN_DISK_SERVICE` (only process 1 may give it, only to
+`/bin/diskk`, one attached at a time; `-EPERM` for everyone else, root
+too):
+
+| Operation | What the kernel does |
+|---|---|
+| `DISK_SVC_ATTACH` | makes the caller the disk service; queues the state of every volume it can read, mounted or not |
+| `DISK_SVC_WAIT` | the next event, or none within the timeout: a volume's state (device, kind, label, serial, size, removable, read-only, ejected, where it is mounted) when it appears or changes, and "gone" when its stick is pulled |
+| `DISK_SVC_MOUNT` | mounts a volume at the next free `/diskN` or at the folder `diskk` names, read-only if asked. Refused: a volume already mounted, ejected, or being changed by the Disks app; a folder that is not one new name directly under `/` (letters, digits, `-`, `_`; at most 32), that already exists, that is `/disk` or `/diskN`, or that is one of the system's (`/bin`, `/boot`, `/config`, `/dev`, `/home`, `/res`, `/tmp`, ...). The kernel makes the folder as root and removes it when the volume is unmounted. Read-only is a mark on the device: it holds for mounts by hand too, until the stick is plugged in again |
+| `DISK_SVC_RULES` | the bytes of root's `/home/root/Settings/disks.conf` (at most 8 KiB; `-ENOENT` if there is none). `diskk` can't read root's home itself, and shouldn't be able to |
+
+A volume mounted by a person after it was ejected goes back to the
+folder it last had, if that is free (the kernel remembers it for the
+device until the stick is unplugged), so a stick with a rule keeps its
+place.
+
+**The rules.** `/res/defaults/disks.conf` (what Kovalen comes with,
+explained) and root's own `disks.conf`, in the settings format;
+`config set disks ...` as root changes it. One section per volume, by
+its serial number as Windows shows it (`vol` in a Command Prompt; the
+Files app's properties and `mount` list show it too):
+
+```
+[all]
+mount = "auto"              # auto: volumes without a rule are mounted; never: they wait for a person
+
+[volume-1A2B-3C4D]
+name = "backup stick"       # for people; diskk only logs it
+place = "/backup"           # where; "" = the next /diskN
+access = "read-only"        # or "normal"
+mount = "auto"              # or "never"
+```
+
+A rule only applies when a volume appears (at boot or plugged in): a
+mounted volume isn't moved. `diskk` reads the rules again for every
+volume that appears, so a change counts from the next stick. A rule
+with a mistake (an unknown key or value, a folder the kernel would
+refuse) is logged and left out - that volume is treated like one
+without a rule - never half applied. A serial number is not proof of
+which stick it is (two copies of one image share it), so a rule can
+choose a place or take rights away (read-only, never), but never give
+any.
+
+**As whom.** `diskk` runs as `diskk` (uid 103): the channel comes from
+the spawn flag, the rules from `DISK_SVC_RULES`, so it needs nothing of
+root's. A crash in it mounts nothing wrong; it is restarted always, at
+most 5 times a minute, and it is not critical.
+
+**Tests.** `diskk --selftest` (the rules parser: every key, wrong
+values, duplicates, unknown keys, long lines; and the decisions: rule,
+no rule, `[all] mount = "never"`, ejected, already mounted, read-only).
+KTESTs with `diskk` running (`KTEST_WITH_DISKK`, as for netk): only the
+disk service may attach (a hand-started one `-EPERM`, a second `-EBUSY`);
+every folder the kernel must refuse; an ejected volume is refused;
+read-only holds for a later mount by hand; a RAM disk "plugged in"
+reaches `diskk` and is mounted by its rule; `diskk` killed: mounted
+volumes stay, a new stick waits, the restarted `diskk` mounts it.
+`servicetest`: an ordinary program gets `-EPERM` from every
+`DISK_SVC_*` operation and from the spawn flag.
+`tests/hw-fault-test.sh` still pulls a stick mounted by `diskk`.
