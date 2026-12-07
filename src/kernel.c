@@ -77,6 +77,11 @@
 #include "mm/vmm.h"
 #include "mm/kheap.h"
 #include "session/session.h"
+#include "lib/errno.h"
+#include "lib/format.h"
+#include "abi/process.h"
+#include "proc/process.h"
+#include "security/security.h"
 #include "lib/elf_symbols.h"
 #include "mm/mem_stats.h"
 #include "arch/x86_64/stack_switch.h"
@@ -482,6 +487,8 @@ static void log_processors(void)
 /* Progress bar steps: how far the boot is, and what it is doing. */
 #define STEP(percent, task) boot_screen_progress((percent), (task))
 
+static void start_process_one(void);
+
 __attribute__((noreturn)) static void kmain_phase2(void)
 {
     klog_ok("Kernel stack: %d KiB, with a guard page below it",
@@ -704,9 +711,47 @@ __attribute__((noreturn)) static void kmain_phase2(void)
         cpu_halt_forever();
     }
 
-    /* Normal mode: the desktop, or the console (session/session.h has the
-     * rules). It never returns. */
-    session_start();
+    /* Normal mode: process 1 (initk) starts the services - securityk,
+     * then sessionk, which brings up the login screen or the console
+     * (docs/SERVICES.md). This thread becomes the console thread. */
+    security_service_init();
+    start_process_one();
+    session_console_thread();
+}
+
+/*
+ * Process 1: /bin/initk as root, in a group of its own (docs/SERVICES.md
+ * section 2). If it can't start - or the boot menu said initk=off - the
+ * rescue console takes over: the computer is still usable at the
+ * console, without services.
+ */
+#define INIT_PROGRAM "initk"
+static void start_process_one(void)
+{
+    char reason[INIT_RESCUE_REASON_MAX];
+    if (boot_cmdline_has("initk=off")) {
+        klog_warn("Init: initk=off: no services this boot");
+        session_rescue("the boot menu said initk=off: no services were started");
+        return;
+    }
+    const char *argv[] = { INIT_PROGRAM };
+    struct cred root = CRED_ROOT;
+    struct process *p;
+    int err = process_spawn_as(INIT_PROGRAM, argv, 1, NULL, "/", SPAWN_INIT | SPAWN_NEW_GROUP,
+                               &root, &p);
+    if (err < 0) {
+        klog_fail("Init: can't start /bin/%s: %s", INIT_PROGRAM, error_name(err));
+        ksnprintf(reason, sizeof reason, "process 1 (/bin/%s) could not be started: %s",
+                  INIT_PROGRAM, error_name(err));
+        session_rescue(reason);
+        return;
+    }
+    /* Our reference stays: process 1 never ends (if it does, the kernel
+     * stops - process.c). */
+    if (process_pid(p) != 1)
+        klog_warn("Init: %s is process %ld, not 1 (something started before it)",
+                  INIT_PROGRAM, process_pid(p));
+    klog_ok("Init: %s started as process %ld", INIT_PROGRAM, process_pid(p));
 }
 
 /* --------------------------------------------------------------------------

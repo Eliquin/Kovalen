@@ -41,6 +41,14 @@
  *       One line into the kernel log at INIT_LOG_* (at most
  *       INIT_LOG_LINE_MAX bytes; control characters become '?').
  *   INIT_POWER (unsigned action = POWER_*) -> 0, then everything stops
+ *   INIT_RESCUE (const char *reason, size_t length) -> 0
+ *       A critical service failed for good: the kernel takes the screen
+ *       and the input (from whatever graphical program has them), ends
+ *       the session there was, and opens the rescue console with the
+ *       reason - "login:" and the person's shell, the kernel's own, for
+ *       as long as the computer runs (session/session.h). Process 1 keeps
+ *       running. A second call only logs its reason (-EALREADY). At most
+ *       INIT_RESCUE_REASON_MAX bytes.
  *   INIT_BOOT_OPTIONS (char *out, size_t capacity) -> length
  *       The kernel command line ('\0'-terminated; -ERANGE if it doesn't
  *       fit, nothing written).
@@ -111,6 +119,7 @@ _Static_assert(sizeof(struct process_status) == 64, "struct process_status is AB
 #define INIT_LOG            1u
 #define INIT_POWER          2u
 #define INIT_BOOT_OPTIONS   3u
+#define INIT_RESCUE         4u
 
 /* INIT_LOG levels (the kernel log's). */
 #define INIT_LOG_INFO       0u
@@ -118,5 +127,6 @@ _Static_assert(sizeof(struct process_status) == 64, "struct process_status is AB
 #define INIT_LOG_WARN       2u
 #define INIT_LOG_FAIL       3u
 #define INIT_LOG_LINE_MAX   200u
+#define INIT_RESCUE_REASON_MAX 200u
 
 #endif

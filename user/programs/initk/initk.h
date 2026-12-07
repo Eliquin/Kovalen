@@ -34,7 +34,8 @@
  *               no time at all. Every state change produces one log line,
  *               "<name>: <old> -> <new> (<why>)"; the event loop prints it
  *               behind "initk: ".
- *   main.c      `initk --selftest`, `initk --check DIR`.
+ *   main.c      `initk --selftest`, `initk --check DIR`, and process 1.
+ *   loop.c      Process 1's event loop: everything below, carried out.
  *   selftest.c  The tests of all of the above, on service files written
  *               in memory (src/proc/initk_app_test.c runs them).
  *
@@ -420,5 +421,14 @@ enum initk_outcome initk_outcome(const struct initk_registry *r);
 void initk_format_ms(uint64_t ms, char *out, size_t size);
 
 int initk_selftest(void);
+
+/* ------------------------------------------------------------- loop.c -- */
+
+/* Run as process 1: start the services, serve the "init" port, stop
+ * everything in order at shutdown. Never returns. */
+/* Process 1's loop (loop.c): the services in `dir`. `test`: a kernel
+ * test runs it - at a power request it exits 0 once every service has
+ * stopped, instead of switching off. */
+int initk_process_one(const char *dir, bool test) __attribute__((noreturn));
 
 #endif

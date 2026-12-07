@@ -418,7 +418,13 @@ static void try_login(void)
 static void do_power(unsigned action)
 {
     wipe_password();
+    /* initk (process 1) answers at once and then stops the services in
+     * order, which takes a moment; this screen is stopped with the rest. */
     int err = power(action);
+    if (err == 0) {
+        say(action == POWER_RESTART ? "Restarting..." : "Shutting down...", false);
+        return;
+    }
     char text[96];
     snprintf(text, sizeof text, "Can't %s: %s", action == POWER_RESTART ? "restart" : "shut down",
              error_name(err));

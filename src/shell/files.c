@@ -1083,12 +1083,12 @@ void cmd_shutdown(const char *args)
 {
     (void)args;
     if (shell_window_may_act("shutdown"))
-        power_off_now();
+        power_from_console(POWER_OFF);
 }
 
 void cmd_reboot(const char *args)
 {
     (void)args;
     if (shell_window_may_act("reboot"))
-        power_restart_now();
+        power_from_console(POWER_RESTART);
 }

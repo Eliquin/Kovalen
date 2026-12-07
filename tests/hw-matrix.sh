@@ -18,15 +18,19 @@
 #   3. the session ends up where it should:
 #        desktop: "Session: login screen started" and "Graphics: screen
 #                 lent to 'login'", and SETTLE_SECONDS later the login
-#                 screen has neither crashed nor stopped (the desktop
-#                 itself comes after a login: tests/ has those checks)
+#                 screen has neither crashed nor stopped, no service has
+#                 failed and the rescue console has not taken over (the
+#                 desktop itself comes after a login: tests/ has those)
 #        console: "Session: console, because <the expected reason>"
+#        rescue:  "Rescue: THE RESCUE CONSOLE TAKES OVER: <reason>" and
+#                 the console's login prompt
 # A case passes only if all hold. The serial logs stay in build/hw-matrix/
 # for reading (`less -R build/hw-matrix/<case>.log`).
 #
 # The machines boot the normal kernel from special ISOs that differ only in
 # limine.conf (GNUmakefile: hw-matrix): no menu wait; the console entry
-# picked; or the desktop program left out.
+# picked; the desktop program left out; or initk=off (no services: the
+# kernel's rescue console).
 #
 # Usage:   make hw-matrix                 (builds the ISOs, runs every case)
 #          tests/hw-matrix.sh [case...]   (just these cases; after a build)
@@ -40,13 +44,16 @@ OUT=build/hw-matrix
 ISO=build/kovalen-matrix.iso
 ISO_CONSOLE=build/kovalen-matrix-console.iso
 ISO_NODESKTOP=build/kovalen-matrix-nodesktop.iso
+ISO_RESCUE=build/kovalen-matrix-rescue.iso
+# A broken session or service on a machine that should reach the login screen.
+SESSION_BROKEN='Session: (login|desktop) (crashed|stopped|closed)|login screen keeps failing|sessionk: the login screen ended|-> failed|Rescue: THE RESCUE'
 OVMF="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 TIMEOUT="${TIMEOUT:-120}"
 SETTLE_SECONDS=6
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 2)}"
 [ "$JOBS" -gt 4 ] && JOBS=4
 
-for f in "$ISO" "$ISO_CONSOLE" "$ISO_NODESKTOP"; do
+for f in "$ISO" "$ISO_CONSOLE" "$ISO_NODESKTOP" "$ISO_RESCUE"; do
     if [ ! -f "$f" ]; then
         echo "error: $f is missing - run 'make hw-matrix'" >&2
         exit 2
@@ -152,6 +159,7 @@ CASES=(
 "hda-two-cards      |$ISO          |desktop                   |-m 256M -audiodev none,id=a -device intel-hda,id=h1 -device hda-output,bus=h1.0,audiodev=a -device ich9-intel-hda,id=h2 -device hda-micro,bus=h2.0,audiodev=a"
 "console-entry      |$ISO_CONSOLE  |console:boot menu asked   |-m 256M"
 "desktop-missing    |$ISO_NODESKTOP|console:not on the boot disk|-m 256M"
+"rescue-initk-off   |$ISO_RESCUE   |rescue:initk=off          |-m 256M"
 )
 
 # --- running one case -------------------------------------------------------
@@ -190,13 +198,28 @@ run_case() {
         elif [ "$expect" = desktop ]; then
             if grep -q "Session: console" "$log"; then
                 verdict="FAIL: console instead of the desktop - $(grep -m1 'Session: console' "$log")"
-            elif grep -Eq "Session: (login|desktop) (crashed|stopped|closed)|login screen keeps failing" "$log"; then
-                verdict="FAIL: $(grep -m1 -E 'Session: (login|desktop) (crashed|stopped|closed)|login screen keeps failing' "$log")"
+            elif grep -Eq "$SESSION_BROKEN" "$log"; then
+                verdict="FAIL: $(grep -m1 -E "$SESSION_BROKEN" "$log")"
             elif grep -q "Graphics: screen lent to 'login'" "$log"; then
                 [ "$settled_at" = 0 ] && settled_at=$((SECONDS + SETTLE_SECONDS))
                 [ "$SECONDS" -ge "$settled_at" ] && verdict="PASS"
             elif [ $((SECONDS - started)) -ge "$TIMEOUT" ]; then
                 verdict="FAIL: the login screen did not take the screen in ${TIMEOUT}s"
+            fi
+        elif [[ "$expect" == rescue:* ]]; then
+            local reason="${expect#rescue:}"
+            if grep -q "Rescue: THE RESCUE CONSOLE TAKES OVER" "$log"; then
+                if ! grep "Rescue: THE RESCUE CONSOLE TAKES OVER" "$log" | grep -q "$reason"; then
+                    verdict="FAIL: wrong reason - $(grep -m1 'Rescue: THE RESCUE' "$log")"
+                elif grep -q "login:" "$log"; then
+                    verdict="PASS"
+                elif [ $((SECONDS - started)) -ge "$TIMEOUT" ]; then
+                    verdict="FAIL: the rescue console showed no login prompt in ${TIMEOUT}s"
+                fi
+            elif grep -Eq "Session: login screen started|initk: " "$log"; then
+                verdict="FAIL: services or the login screen started, expected the rescue console"
+            elif [ $((SECONDS - started)) -ge "$TIMEOUT" ]; then
+                verdict="FAIL: no rescue console in ${TIMEOUT}s"
             fi
         else
             local reason="${expect#console:}"

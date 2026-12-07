@@ -412,10 +412,11 @@ static void fade_out(const char *text)
 
 void power_action(unsigned action)
 {
-    /* The kernel asks every program to stop (SIGTERM), saves the disks
-     * and tells the devices. It only listens to the foreground program -
-     * that's us. If it refuses (already shutting down), say why rather
-     * than doing nothing. */
+    /* power() asks initk, process 1: it lets the foreground program -
+     * that's us - or root switch off, stops the services in order, and
+     * then the kernel asks every program left to stop (SIGTERM), saves
+     * the disks and tells the devices. If it refuses (already shutting
+     * down, or initk doesn't answer), say why rather than doing nothing. */
     const char *text = action == POWER_RESTART ? "Restarting..." : "Shutting down...";
     fade_out(text);
     int err = power(action);

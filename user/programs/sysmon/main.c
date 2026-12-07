@@ -9,7 +9,7 @@
  *   sysmon --selftest      check its arithmetic without a window; exit
  *                          code = number of failed checks
  *
- * PAGES (the rail on the left; Ctrl+1 ... Ctrl+5, Tab / Shift+Tab)
+ * PAGES (the rail on the left; Ctrl+1 ... Ctrl+6, Tab / Shift+Tab)
  *   Summary      what the machine is, and the verdict with its reasons
  *   Sensors      every sensor by device: current, min, max, average,
  *                expected range and status, with a sparkline; click one
@@ -17,6 +17,8 @@
  *   Devices      the inventory, searchable (type to search)
  *   Diagnostics  every check, its result, and what cannot be checked yet
  *   Events       sensors that left (or came back into) their range
+ *   Services     the system services initk (process 1) runs: state,
+ *                restarts, notes; click one (or Up/Down) for its details
  * The top bar: the refresh rate (250 ms to 5 s), Reset (min/max/average
  * and the events), Copy (the report to the clipboard) and Save report
  * (~/Documents/sysmon-YYYYMMDD-HHMMSS.txt). Ctrl+S saves, Ctrl+Shift+C
@@ -44,10 +46,10 @@ struct app app;
 #define WINDOW_H_DEFAULT 700
 
 static const char *const page_names[PAGE_COUNT] = {
-    "Summary", "Sensors", "Devices", "Diagnostics", "Events",
+    "Summary", "Sensors", "Devices", "Diagnostics", "Events", "Services",
 };
 static const char *const page_keys[PAGE_COUNT] = {
-    "summary", "sensors", "devices", "diagnostics", "events",
+    "summary", "sensors", "devices", "diagnostics", "events", "services",
 };
 
 enum { BUTTON_NONE = -1, BUTTON_RESET, BUTTON_COPY, BUTTON_SAVE, BUTTON_CLOSE };
@@ -126,7 +128,7 @@ static void set_page(enum page p)
     if (p >= PAGE_COUNT || p == app.page)
         return;
     app.page = p;
-    app.sensor_hover = app.device_hover = -1;
+    app.sensor_hover = app.device_hover = app.service_hover = -1;
     app.dragging = false;
     app.search_focused = p == PAGE_DEVICES;
     app_invalidate(DIRTY_NAV | DIRTY_CONTENT);
@@ -283,6 +285,7 @@ static void draw_content(struct gfx_surface *s, const struct layout *l)
     case PAGE_DEVICES:     devices_draw(s, l); break;
     case PAGE_DIAGNOSTICS: diagnostics_draw(s, l); break;
     case PAGE_EVENTS:      events_draw(s, l); break;
+    case PAGE_SERVICES:    services_draw(s, l); break;
     case PAGE_COUNT:       break;
     }
     s->clip = saved;
@@ -337,7 +340,7 @@ static void on_key(const struct input_event *e)
         app.quit = true;
         return;
     }
-    if (ctrl && e->key >= KEY_1 && e->key <= KEY_5) {
+    if (ctrl && e->key >= KEY_1 && e->key <= KEY_6) {
         set_page((enum page)(e->key - KEY_1));
         return;
     }
@@ -362,6 +365,7 @@ static void on_key(const struct input_event *e)
     switch (app.page) {
     case PAGE_SENSORS: used = sensors_key(&l, e); break;
     case PAGE_DEVICES: used = devices_key(&l, e); break;
+    case PAGE_SERVICES: used = services_key(&l, e); break;
     default: {
         int64_t *scroll = app.page == PAGE_SUMMARY ? &app.summary_scroll
                         : app.page == PAGE_DIAGNOSTICS ? &app.diag_scroll : &app.events_scroll;
@@ -430,7 +434,7 @@ static void on_pointer(const struct input_event *e)
         }
     }
     if (!gfx_rect_contains(l.content, e->x, e->y) && !app.dragging &&
-        app.sensor_hover < 0 && app.device_hover < 0)
+        app.sensor_hover < 0 && app.device_hover < 0 && app.service_hover < 0)
         return;
     bool changed = false;
     switch (app.page) {
@@ -439,6 +443,7 @@ static void on_pointer(const struct input_event *e)
     case PAGE_DEVICES:     changed = devices_pointer(&l, e); break;
     case PAGE_DIAGNOSTICS: changed = diagnostics_pointer(&l, e); break;
     case PAGE_EVENTS:      changed = events_pointer(&l, e); break;
+    case PAGE_SERVICES:    changed = services_pointer(&l, e); break;
     case PAGE_COUNT:       break;
     }
     if (changed)
@@ -449,7 +454,8 @@ static void on_pointer(const struct input_event *e)
 
 /*
  * The System Monitor's settings (settings.h), as it was left:
- *   view.page        summary | sensors | devices | diagnostics | events
+ *   view.page        summary | sensors | devices | diagnostics | events |
+ *                    services
  *   sample.rate      the refresh in ms: 250, 500, 1000, 2000 or 5000
  *   sample.margin    amber within this many per cent of a limit (1-50)
  *   window.width/height
@@ -529,7 +535,7 @@ int main(int argc, char **argv)
     ui_init();
     app.visible = true;
     app.hover_nav = app.hover_rate = app.hover_button = -1;
-    app.sensor_hover = app.device_hover = app.device_selected = -1;
+    app.sensor_hover = app.device_hover = app.device_selected = app.service_hover = -1;
     app.hover_margin = -1;
     struct settings *prefs = settings_open("sysmon");
     load_settings(prefs);

@@ -201,6 +201,8 @@ enum syscall_number {
      * docs/SERVICES.md). */
     SYS_PROCESS         = 82, /* (uint32_t op = PROCESS_*, a, b, c)      -> see abi/process.h */
     SYS_INIT            = 83, /* (uint32_t op = INIT_*, a, b, c)         -> see abi/process.h */
+    /* What the session manager (sessionk) asks the kernel (abi/session.h). */
+    SYS_SESSION         = 84, /* (uint32_t op = SESSION_*, a, b)         -> see abi/session.h */
     SYS_COUNT
 };
 

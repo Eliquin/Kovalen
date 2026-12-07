@@ -319,9 +319,15 @@ static void test_handle_wait(void)
     EXPECT(handle_close(sender), 0);
     EXPECT(handle_close(quiet), 0);
 
-    /* SYS_POWER refuses nonsense (we don't try a real one here!). */
+    /* SYS_POWER refuses nonsense (we don't try a real one here!), and so
+     * does power(), the library's way through initk, before it asks
+     * anyone. */
+    EXPECT(power_syscall(0), -EINVAL);
+    EXPECT(power_syscall(3), -EINVAL);
+    EXPECT(power_syscall(UINT32_MAX), -EINVAL);
     EXPECT(power(0), -EINVAL);
     EXPECT(power(3), -EINVAL);
+    EXPECT(power(UINT32_MAX), -EINVAL);
 }
 
 /* SYS_SYSTEM_INFO: plausible numbers, and bad pointers refused. */

@@ -546,6 +546,45 @@ unsigned bit_count(uint64_t v)
     return n;
 }
 
+/* ------------------------------------------------------------ services -- */
+
+enum status service_state_status(uint8_t state)
+{
+    switch (state) {
+    case INIT_STATE_READY:    return STATUS_OK;
+    case INIT_STATE_STARTING:
+    case INIT_STATE_STOPPING:
+    case INIT_STATE_WAITING:  return STATUS_WARN;
+    case INIT_STATE_FAILED:   return STATUS_BAD;
+    default:                  return STATUS_NONE;
+    }
+}
+
+void services_summary(const struct init_service_brief *list, uint32_t count, uint32_t total,
+                      char *out, size_t size)
+{
+    /* In the order a person cares about: what runs, what broke, the rest. */
+    static const uint8_t order[] = { INIT_STATE_READY, INIT_STATE_FAILED, INIT_STATE_STARTING,
+                                     INIT_STATE_WAITING, INIT_STATE_STOPPING,
+                                     INIT_STATE_STOPPED };
+    if (size == 0)
+        return;
+    size_t used = snprintf(out, size, "%u service%s", total, total == 1 ? "" : "s");
+    bool first = true;
+    for (size_t k = 0; k < sizeof order / sizeof order[0] && used < size; k++) {
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < count; i++)
+            n += list[i].state == order[k];
+        if (n == 0)
+            continue;
+        used += snprintf(out + used, size - used, "%s%u %s", first ? ": " : ", ", n,
+                         init_state_text(order[k]));
+        first = false;
+    }
+    if (count < total && used < size)
+        snprintf(out + used, size - used, " (%u of %u shown)", count, total);
+}
+
 /* ------------------------------------------------------- boot security -- */
 
 /* Is `word` one of the space-separated words of `line`? */

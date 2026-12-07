@@ -115,6 +115,12 @@ static void cmd_ps(const char *args)
     if (procs == NULL)
         return;
     count = process_snapshot(procs, MAX_SHOWN);
+    int64_t init_pid = 0;
+    struct process *init = process_init_get();
+    if (init != NULL) {
+        init_pid = process_pid(init);
+        process_put(init);
+    }
     if (count > 0) {
         kprintf("\n PID  PARENT  %-6s %-16s %-8s %10s  %s\n", "USER", "PROGRAM", "STATE",
                 "MEMORY", "HANDLES");
@@ -122,7 +128,7 @@ static void cmd_ps(const char *args)
             const struct process_info *p = &procs[i];
             char parent[16];
             if (p->parent_pid == 0)
-                strlcpy(parent, "shell", sizeof parent);
+                strlcpy(parent, p->pid == init_pid ? "kernel" : "shell", sizeof parent);
             else
                 ksnprintf(parent, sizeof parent, "%ld", p->parent_pid);
             char user[16];
@@ -378,6 +384,7 @@ static const struct command commands[] = {
     { "cpus",     cmd_cpus,     "list the processors: what each runs, how busy it is", false },
     { "programs", cmd_programs, "list the programs you can run", false },
     { "run",      cmd_run,      "run a program: 'run hello', 'run spin &' (Ctrl+C stops it)", false },
+    { "service",  cmd_service,  "the system services: 'service list', 'service status NAME'", false },
     { "config",   cmd_config,   "settings: 'config list', 'config show desktop', 'config help'", false },
     { "desktop",  cmd_desktop,  "start the graphical desktop (restarted if it crashes)", false },
     { "clip",     cmd_clip,     "the clipboard: 'clip' shows it, 'clip hi', 'clip < a.txt', 'clip > b.txt'", false },

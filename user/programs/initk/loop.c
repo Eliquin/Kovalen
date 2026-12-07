@@ -1,0 +1,770 @@
+/*
+ * loop.c - initk as process 1: the event loop that runs the services
+ * (docs/SERVICES.md sections 2, 5 and 6). The decisions are the pure
+ * functions of config.c, graph.c and policy.c; this file only carries
+ * them out with the kernel's mechanisms and tells the world.
+ *
+ * ONE LOOP, NO THREADS
+ * Everything happens in one thread, in one SYS_HANDLE_WAIT over:
+ *   - the "init" port (requests: section 6);
+ *   - a process handle for each service's first process (readable when
+ *     it ended - no polling, no signals);
+ *   - the read end of each service's output pipe (its standard output
+ *     and error, written into the kernel log line by line);
+ * with a timeout at the earliest deadline (a restart pause, a start or
+ * stop timeout, a group to drain). Nothing here blocks anywhere else, so
+ * a request is always answered, whatever a service does.
+ *
+ * WHEN IS A SERVICE "ENDED"?
+ * When its whole group is (abi/process.h): its first process ending is
+ * the start of that. The rest of the group gets SIGTERM, and SIGKILL
+ * after the service's stop_timeout; once the group's count is 0 the
+ * policy hears of the end, with the FIRST process's exit code. Group
+ * members whose parents ended are process 1's children by then (the
+ * kernel adopts orphans), and are collected here like every child.
+ *
+ * WHAT A SERVICE PRINTS
+ * goes to the kernel log as "<service>: <line>", at most
+ * OUTPUT_BURST lines per OUTPUT_WINDOW_MS per service (a service printing
+ * in a loop must not bury the log); what is dropped is counted and said.
+ *
+ * SHUTDOWN
+ * INIT_MSG_POWER (from root, the foreground program or the kernel's own
+ * console): nothing starts any more, the services stop in the reverse
+ * order of `needs` and `after` (initk_may_stop), each with its stop timeout; then
+ * INIT_POWER, and the kernel ends the remaining programs, writes the
+ * disks and switches off. A shutdown that takes longer than
+ * SHUTDOWN_LIMIT_MS switches off all the same: the person pressed the
+ * button.
+ */
+#include "initk.h"
+#include "abi/init.h"
+
+#define OUTPUT_BURST        50          /* log lines per service...       */
+#define OUTPUT_WINDOW_MS    10000       /* ...in this long                */
+#define OUTPUT_LINE_MAX     160         /* longer lines are cut           */
+#define SHUTDOWN_LIMIT_MS   60000
+#define REAP_FALLBACK_MS    1000        /* drain checks while a group lingers */
+#define BOOT_OPTIONS_MAX    1024
+
+/* What the loop keeps per service beside the policy's run state. */
+struct live {
+    int      handle;                    /* process handle, -1 none        */
+    int      output;                    /* pipe read end, -1 none         */
+    int64_t  group;                     /* 0 none                         */
+    bool     first_ended;               /* its first process ended        */
+    int      first_code;
+    uint64_t drain_kill_ms;             /* SIGKILL the leftovers then; 0 sent */
+    char     line[OUTPUT_LINE_MAX + 1];
+    size_t   line_length;
+    bool     line_cut;
+    uint64_t window_start_ms;
+    uint32_t window_lines;
+    uint32_t dropped_lines;
+};
+
+static struct initk_registry registry;   /* big: not on the stack */
+static struct live live[INITK_SERVICES_MAX];
+static int port = -1;
+static bool shutting_down;
+static unsigned shutdown_action;
+static uint64_t shutdown_deadline_ms;
+
+/* ---------------------------------------------------------- logging -- */
+
+static void log_line(unsigned level, const char *format, ...) PRINTF_FORMAT(2, 3);
+
+static void log_line(unsigned level, const char *format, ...)
+{
+    char text[INIT_LOG_LINE_MAX + 1];
+    va_list args;
+    va_start(args, format);
+    size_t n = vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    if (n == 0)
+        return;
+    if (init_log(level, text) < 0)
+        printf("%s\n", text);           /* not process 1 (impossible): the console */
+}
+
+/* Carry out what one policy event asked for. */
+static void apply(size_t i, const struct initk_step *step)
+{
+    struct initk_service *s = &registry.services[i];
+    for (unsigned k = 0; k < step->lines; k++) {
+        unsigned level = INIT_LOG_INFO;
+        if (step->changed && step->to == INITK_FAILED)
+            level = INIT_LOG_FAIL;
+        else if (step->changed && step->to == INITK_READY)
+            level = INIT_LOG_OK;
+        else if (step->changed && step->to == INITK_WAITING)
+            level = INIT_LOG_WARN;
+        log_line(level, "initk: %s", step->line[k]);
+    }
+    if (step->action != INITK_ACTION_NONE && live[i].group > 0) {
+        int sig = step->action == INITK_ACTION_KILL ? SIGKILL : SIGTERM;
+        long n = process_group_signal(live[i].group, sig);
+        if (n < 0)
+            log_line(INIT_LOG_WARN, "initk: %s: %s to its processes: %s", s->name,
+                     sig == SIGKILL ? "SIGKILL" : "SIGTERM", error_name((int)-n));
+    }
+    if (step->outcome == INITK_OUTCOME_RESCUE) {
+        char reason[INIT_LOG_LINE_MAX];
+        snprintf(reason, sizeof reason, "the critical service %s failed: %s", s->name,
+                 s->run.why);
+        log_line(INIT_LOG_FAIL, "initk: %s; the system can't work without it", reason);
+        int err = init_rescue(reason);
+        if (err < 0)
+            log_line(INIT_LOG_FAIL, "initk: the rescue console could not be opened: %s",
+                     error_name(-err));
+    } else if (step->outcome == INITK_OUTCOME_DEGRADED) {
+        log_line(INIT_LOG_WARN, "initk: the optional service %s failed; the system goes on "
+                 "without it", s->name);
+    }
+}
+
+/* ------------------------------------------------------ the services -- */
+
+/* The account a service runs as: its numbers, or false. */
+static bool account_numbers(const char *name, uint32_t *uid, uint32_t *gid)
+{
+    static struct account_entry accounts[ACCOUNT_LIST_MAX];
+    long n = account_list(accounts, ACCOUNT_LIST_MAX);
+    for (long k = 0; k < n; k++) {
+        if (strncmp(accounts[k].name, name, sizeof accounts[k].name) == 0) {
+            *uid = accounts[k].uid;
+            *gid = accounts[k].gid;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void forget_live(size_t i)
+{
+    struct live *l = &live[i];
+    if (l->handle >= 0)
+        handle_close(l->handle);
+    if (l->output >= 0)
+        handle_close(l->output);
+    memset(l, 0, sizeof *l);
+    l->handle = -1;
+    l->output = -1;
+}
+
+static void start_service(size_t i, uint64_t now)
+{
+    struct initk_service *s = &registry.services[i];
+    struct initk_step step;
+    forget_live(i);
+
+    uint32_t uid, gid;
+    if (!account_numbers(s->user, &uid, &gid)) {
+        if (initk_on_spawn_failed(s, -ENOENT, now, &step))
+            apply(i, &step);
+        log_line(INIT_LOG_FAIL, "initk: %s: there is no account '%s'", s->name, s->user);
+        return;
+    }
+    const char *argv[SPAWN_MAX_ARGS];
+    size_t argc = initk_argv(s, argv, SPAWN_MAX_ARGS);
+
+    /* Its output and errors: a pipe whose read end the loop watches. */
+    int ends[2] = { -1, -1 };
+    int err = pipe_create(ends, 0);
+    if (err < 0)
+        log_line(INIT_LOG_WARN, "initk: %s: no pipe for its output (%s); it writes to the "
+                 "console", s->name, error_name(-err));
+    uint32_t flags = PROCESS_SPAWN_NEW_GROUP;
+    if (s->protect)
+        flags |= PROCESS_SPAWN_PROTECTED;
+    if (s->role == INITK_ROLE_SESSION)
+        flags |= PROCESS_SPAWN_SESSION_MANAGER;
+    struct process_spawn request = {
+        .program = (uint64_t)(uintptr_t)argv[0], .argv = (uint64_t)(uintptr_t)argv,
+        .argc = argc, .cwd = (uint64_t)(uintptr_t)"/",
+        .std = { PIPE_SPAWN_INHERIT, ends[1] >= 0 ? ends[1] : PIPE_SPAWN_INHERIT,
+                 ends[1] >= 0 ? ends[1] : PIPE_SPAWN_INHERIT },
+        .flags = flags, .uid = uid, .gid = gid,
+    };
+    struct process_spawned spawned;
+    int64_t pid = process_spawn(&request, &spawned);
+    if (ends[1] >= 0)
+        handle_close(ends[1]);          /* the child has its own now */
+    if (pid < 0) {
+        if (ends[0] >= 0)
+            handle_close(ends[0]);
+        if (initk_on_spawn_failed(s, (int)pid, now, &step))
+            apply(i, &step);
+        return;
+    }
+    struct live *l = &live[i];
+    l->handle = spawned.handle;
+    l->group = spawned.group;
+    l->output = ends[0];
+    if (l->output >= 0)
+        pipe_set_flags(l->output, PIPE_NONBLOCK);
+    if (initk_on_started(s, pid, now, &step))
+        apply(i, &step);
+}
+
+/* Its output: whole lines into the log, within the burst limit. */
+static void emit_output_line(size_t i, uint64_t now)
+{
+    struct live *l = &live[i];
+    if (now - l->window_start_ms >= OUTPUT_WINDOW_MS) {
+        if (l->dropped_lines > 0)
+            log_line(INIT_LOG_WARN, "%s: (%u more lines not logged: it printed too much)",
+                     registry.services[i].name, l->dropped_lines);
+        l->window_start_ms = now;
+        l->window_lines = 0;
+        l->dropped_lines = 0;
+    }
+    if (l->window_lines < OUTPUT_BURST) {
+        l->window_lines++;
+        l->line[l->line_length] = '\0';
+        log_line(INIT_LOG_INFO, "%s: %s%s", registry.services[i].name, l->line,
+                 l->line_cut ? "..." : "");
+    } else {
+        l->dropped_lines++;
+    }
+    l->line_length = 0;
+    l->line_cut = false;
+}
+
+static void read_output(size_t i, uint64_t now, bool hung_up)
+{
+    struct live *l = &live[i];
+    char chunk[512];
+    for (;;) {
+        long n = file_read(l->output, chunk, sizeof chunk);
+        if (n <= 0) {
+            if (n == 0 || (n < 0 && n != -EAGAIN)) {
+                if (l->line_length > 0)
+                    emit_output_line(i, now);
+                handle_close(l->output);
+                l->output = -1;
+            }
+            break;
+        }
+        for (long k = 0; k < n; k++) {
+            char c = chunk[k];
+            if (c == '\n') {
+                emit_output_line(i, now);
+            } else if (c == '\r') {
+                continue;
+            } else if (l->line_length < OUTPUT_LINE_MAX) {
+                l->line[l->line_length++] = c;
+            } else {
+                l->line_cut = true;
+            }
+        }
+    }
+    (void)hung_up;
+}
+
+/* Its first process ended: drain the rest of its group. */
+static void first_process_ended(size_t i, uint64_t now)
+{
+    struct live *l = &live[i];
+    struct process_status st;
+    int code = EXIT_KILLED;
+    if (process_status(l->handle, &st) == 0 && st.state == PROCESS_STATUS_ENDED)
+        code = st.exit_code;
+    handle_close(l->handle);
+    l->handle = -1;
+    l->first_ended = true;
+    l->first_code = code;
+    if (l->group > 0 && process_group_count(l->group) > 0) {
+        process_group_signal(l->group, SIGTERM);
+        l->drain_kill_ms = now + (uint64_t)registry.services[i].stop_timeout_s * 1000;
+    }
+}
+
+/* A drained group is the end of the service. True if it ended now. */
+static bool check_drained(size_t i, uint64_t now)
+{
+    struct live *l = &live[i];
+    if (!l->first_ended)
+        return false;
+    long left = l->group > 0 ? process_group_count(l->group) : 0;
+    if (left > 0) {
+        if (l->drain_kill_ms != 0 && now >= l->drain_kill_ms) {
+            log_line(INIT_LOG_WARN, "initk: %s: %ld process(es) still running %u s after its "
+                     "first one ended: SIGKILL", registry.services[i].name, left,
+                     registry.services[i].stop_timeout_s);
+            process_group_signal(l->group, SIGKILL);
+            l->drain_kill_ms = 0;
+        }
+        return false;
+    }
+    if (l->output >= 0)
+        read_output(i, now, true);      /* its last words */
+    int code = l->first_code;
+    forget_live(i);
+    struct initk_step step;
+    if (initk_on_exit(&registry.services[i], code, now, &step))
+        apply(i, &step);
+    return true;
+}
+
+/* Collect every ended child: services' first processes (their handles
+ * keep the exit codes) and adopted orphans alike. */
+static void reap(void)
+{
+    int code;
+    while (wait_any(&code, WAIT_NO_HANG) > 0)
+        ;
+}
+
+/* ---------------------------------------------------------- requests -- */
+
+/* Who asks: its account and its group, from the kernel. pid 0 is the
+ * kernel itself (its console's shutdown). */
+static bool asker(int64_t pid, uint32_t *uid, int64_t *group)
+{
+    if (pid == 0) {
+        *uid = 0;
+        *group = 0;
+        return true;
+    }
+    int h = process_open(pid);
+    if (h < 0)
+        return false;
+    struct process_status st;
+    bool ok = process_status(h, &st) == 0 && st.state == PROCESS_STATUS_RUNNING;
+    handle_close(h);
+    if (ok) {
+        *uid = st.uid;
+        *group = st.group;
+    }
+    return ok;
+}
+
+static bool in_foreground(int64_t pid)
+{
+    static struct process_entry entries[PROCESS_LIST_MAX];
+    long n = process_list(entries, PROCESS_LIST_MAX);
+    for (long k = 0; k < n; k++)
+        if (entries[k].pid == pid)
+            return (entries[k].flags & PROCESS_ENTRY_FOREGROUND) != 0;
+    return false;
+}
+
+static uint8_t abi_state(enum initk_state state)
+{
+    switch (state) {
+    case INITK_STOPPED:  return INIT_STATE_STOPPED;
+    case INITK_STARTING: return INIT_STATE_STARTING;
+    case INITK_READY:    return INIT_STATE_READY;
+    case INITK_STOPPING: return INIT_STATE_STOPPING;
+    case INITK_WAITING:  return INIT_STATE_WAITING;
+    default:             return INIT_STATE_FAILED;
+    }
+}
+
+static uint8_t abi_flags(const struct initk_service *s)
+{
+    uint8_t f = 0;
+    if (s->critical)
+        f |= INIT_SERVICE_CRITICAL;
+    if (s->protect)
+        f |= INIT_SERVICE_PROTECTED;
+    if (s->role == INITK_ROLE_SESSION)
+        f |= INIT_SERVICE_SESSION;
+    if (s->exclusion != INITK_INCLUDED)
+        f |= INIT_SERVICE_LEFT_OUT;
+    if (s->run.wanted)
+        f |= INIT_SERVICE_WANTED;
+    if (s->run.has_exited)
+        f |= INIT_SERVICE_EXITED;
+    return f;
+}
+
+/* "process 12", or `kernel` for pid 0 (a request the kernel sent). */
+static void asker_text(int64_t pid, const char *kernel, char *out, size_t size)
+{
+    if (pid == 0)
+        snprintf(out, size, "%s", kernel);
+    else
+        snprintf(out, size, "process %ld", (long)pid);
+}
+
+static void begin_shutdown(unsigned action, uint64_t now, int64_t asker_pid)
+{
+    shutting_down = true;
+    shutdown_action = action;
+    shutdown_deadline_ms = now + SHUTDOWN_LIMIT_MS;
+    char who[48];
+    asker_text(asker_pid, "the kernel console", who, sizeof who);
+    log_line(INIT_LOG_INFO, "initk: %s asked for by %s: stopping the services",
+             action == POWER_RESTART ? "restart" : "shutdown", who);
+    initk_begin_shutdown(&registry);
+}
+
+static void handle_request(const struct init_request *rq, size_t size,
+                           const struct port_message_info *info, uint64_t now)
+{
+    struct init_reply reply;
+    memset(&reply, 0, sizeof reply);
+    reply.op = size >= sizeof(uint32_t) ? rq->op : 0;
+    uint32_t uid = UINT32_MAX;
+    int64_t group = 0;
+    bool known = asker(info->sender_pid, &uid, &group);
+    int result = 0;
+    int i = -1;
+    char name[INIT_SERVICE_NAME_SIZE];
+
+    if (size != sizeof *rq) {
+        result = -EINVAL;
+        goto answer;
+    }
+    memcpy(name, rq->name, sizeof name);
+    if (name[sizeof name - 1] != '\0') {
+        result = -EINVAL;
+        goto answer;
+    }
+    if (rq->op != INIT_MSG_LIST && rq->op != INIT_MSG_POWER && rq->op != INIT_MSG_READY) {
+        i = initk_find(&registry, name);
+        if (i < 0) {
+            result = -ENOENT;
+            goto answer;
+        }
+    }
+    bool root = known && uid == 0;
+    struct initk_step step;
+    char why[96];
+    switch (rq->op) {
+    case INIT_MSG_READY: {
+        /* From a process of a starting service's group. */
+        result = -EPERM;
+        for (size_t k = 0; known && group > 0 && k < registry.count; k++) {
+            if (live[k].group == group) {
+                result = 0;
+                if (initk_on_ready(&registry.services[k], now, &step))
+                    apply(k, &step);
+                break;
+            }
+        }
+        break;
+    }
+    case INIT_MSG_LIST: {
+        reply.total = (uint32_t)registry.count;
+        for (size_t k = rq->arg; k < registry.count && reply.count < INIT_LIST_PAGE; k++) {
+            const struct initk_service *s = &registry.services[k];
+            struct init_service_brief *b = &reply.list[reply.count++];
+            strlcpy(b->name, s->name, sizeof b->name);
+            b->state = abi_state(s->run.state);
+            b->flags = abi_flags(s);
+            b->restarts = s->run.restarts;
+        }
+        break;
+    }
+    case INIT_MSG_STATUS: {
+        const struct initk_service *s = &registry.services[i];
+        struct init_service_status *st = &reply.status;
+        strlcpy(st->name, s->name, sizeof st->name);
+        strlcpy(st->description, s->description, sizeof st->description);
+        strlcpy(st->why, s->exclusion != INITK_INCLUDED && s->run.why[0] == '\0'
+                             ? s->excluded_why : s->run.why, sizeof st->why);
+        st->pid = s->run.pid;
+        st->since_ms = s->run.since_ms;
+        st->restarts = s->run.restarts;
+        st->last_exit = s->run.has_exited ? s->run.last_exit : 0;
+        st->state = abi_state(s->run.state);
+        st->flags = abi_flags(s);
+        break;
+    }
+    case INIT_MSG_START:
+    case INIT_MSG_STOP:
+    case INIT_MSG_RESTART: {
+        if (!root) {
+            result = -EPERM;
+            break;
+        }
+        if (shutting_down) {
+            result = -EBUSY;
+            break;
+        }
+        struct initk_service *s = &registry.services[i];
+        if (s->exclusion != INITK_INCLUDED) {
+            result = -EINVAL;           /* left out of this boot: its why says why */
+            break;
+        }
+        if (s->protect && rq->op != INIT_MSG_START) {
+            /* S4: nobody stops the protected security service, root
+             * included; only a shutdown does (or securityk=off at boot). */
+            result = -EPERM;
+            break;
+        }
+        char who[48];
+        asker_text(info->sender_pid, "the kernel", who, sizeof who);
+        snprintf(why, sizeof why, "%s asked for by %s",
+                 rq->op == INIT_MSG_START ? "start" : rq->op == INIT_MSG_STOP ? "stop"
+                                                                              : "restart", who);
+        bool changed;
+        if (rq->op == INIT_MSG_START)
+            changed = initk_on_start_request(s, why, now, &step);
+        else if (rq->op == INIT_MSG_STOP)
+            changed = initk_on_stop_request(s, why, now, &step);
+        else
+            changed = initk_on_restart_request(s, why, now, &step);
+        if (changed)
+            apply((size_t)i, &step);
+        else if (rq->op != INIT_MSG_RESTART)
+            result = -EALREADY;
+        break;
+    }
+    case INIT_MSG_POWER: {
+        if (rq->arg != POWER_OFF && rq->arg != POWER_RESTART) {
+            result = -EINVAL;
+            break;
+        }
+        if (!root && !(known && in_foreground(info->sender_pid))) {
+            result = -EPERM;
+            break;
+        }
+        if (shutting_down) {
+            result = -EBUSY;
+            break;
+        }
+        begin_shutdown(rq->arg, now, info->sender_pid);
+        break;
+    }
+    default:
+        result = -EINVAL;
+        break;
+    }
+
+answer:
+    reply.result = result;
+    if (info->handle >= 0) {
+        port_send(info->handle, &reply, sizeof reply, -1, 0);
+        handle_close(info->handle);
+    }
+}
+
+static void drain_port(uint64_t now)
+{
+    for (;;) {
+        struct init_request rq;
+        struct port_message_info info;
+        long n = port_receive(port, &rq, sizeof rq, &info, 0);
+        if (n < 0)
+            return;                     /* nothing more now */
+        handle_request(&rq, (size_t)n, &info, now);
+    }
+}
+
+/* ------------------------------------------------------------- setup -- */
+
+static void log_problems(void)
+{
+    for (size_t k = 0; k < registry.problem_count; k++) {
+        const struct initk_problem *p = &registry.problems[k];
+        unsigned level = p->severity == INITK_ERROR ? INIT_LOG_FAIL : INIT_LOG_WARN;
+        const char *kind = p->severity == INITK_ERROR ? "error" : "warning";
+        if (p->file[0] == '\0')
+            log_line(level, "initk: %s: %s", kind, p->message);
+        else if (p->line == 0)
+            log_line(level, "initk: %s: %s: %s", p->file, kind, p->message);
+        else
+            log_line(level, "initk: %s, line %u: %s: %s", p->file, p->line, kind, p->message);
+    }
+    if (registry.problems_dropped > 0)
+        log_line(INIT_LOG_FAIL, "initk: ... and %zu more problems", registry.problems_dropped);
+    for (size_t k = 0; k < registry.count; k++) {
+        const struct initk_service *s = &registry.services[k];
+        if (s->exclusion != INITK_INCLUDED)
+            log_line(s->run.state == INITK_FAILED ? INIT_LOG_FAIL : INIT_LOG_WARN,
+                     "initk: %s is not started: %s", s->name, s->excluded_why);
+    }
+}
+
+/* The boot options, with the old names of service switches turned into
+ * the new one (accepted for one version, with a warning). */
+static void boot_options(char *out, size_t size)
+{
+    long n = init_boot_options(out, size);
+    if (n < 0) {
+        log_line(INIT_LOG_WARN, "initk: can't read the boot options (%s); using none",
+                 error_name((int)-n));
+        out[0] = '\0';
+        return;
+    }
+    static const char *const old[] = { "securityk=off", "securityd=off" };
+    for (size_t k = 0; k < sizeof old / sizeof old[0]; k++) {
+        const char *at = strstr(out, old[k]);
+        bool word = at != NULL && (at == out || at[-1] == ' ') &&
+                    (at[strlen(old[k])] == ' ' || at[strlen(old[k])] == '\0');
+        if (!word)
+            continue;
+        log_line(INIT_LOG_WARN, "initk: the boot option '%s' is now 'service.securityk=off'; "
+                 "the old name will stop working in the next version", old[k]);
+        size_t length = strlen(out);
+        snprintf(out + length, size - length, " service.securityk=off");
+    }
+}
+
+/* --------------------------------------------------------- the loop -- */
+
+int initk_process_one(const char *dir, bool test)
+{
+    /* Nothing may end process 1 (the kernel refuses), but a write to a
+     * pipe with no reader would still say SIGPIPE: never die of that. */
+    signal_ignore(SIGPIPE);
+    for (size_t k = 0; k < INITK_SERVICES_MAX; k++) {
+        live[k].handle = -1;
+        live[k].output = -1;
+    }
+    log_line(INIT_LOG_INFO, "initk: process %ld, the service manager, is running",
+             (long)getpid());
+
+    static char options[BOOT_OPTIONS_MAX];
+    boot_options(options, sizeof options);
+    initk_registry_init(&registry, &initk_system_checks);
+    int loaded = initk_load_dir(&registry, dir);
+    initk_prepare(&registry, options);
+    log_problems();
+    log_line(loaded >= 0 ? INIT_LOG_OK : INIT_LOG_FAIL, "initk: %zu service file(s) in %s, "
+             "%zu problem(s)", registry.count, dir,
+             registry.problem_count + registry.problems_dropped);
+    enum initk_outcome start_outcome = initk_outcome(&registry);
+    if (start_outcome == INITK_OUTCOME_RESCUE) {
+        /* A critical service can't start at all (a broken file, a cycle). */
+        for (size_t k = 0; k < registry.count; k++) {
+            const struct initk_service *s = &registry.services[k];
+            if (s->critical && s->run.state == INITK_FAILED) {
+                char reason[INIT_LOG_LINE_MAX];
+                snprintf(reason, sizeof reason, "the critical service %s can't start: %s",
+                         s->name, s->excluded_why);
+                log_line(INIT_LOG_FAIL, "initk: %s", reason);
+                init_rescue(reason);
+                break;
+            }
+        }
+    }
+
+    port = port_create();
+    int err = port < 0 ? port : port_publish(port, INIT_PORT_NAME);
+    if (err < 0)
+        log_line(INIT_LOG_FAIL, "initk: can't publish the '%s' port (%s): nobody can ask for "
+                 "anything", INIT_PORT_NAME, error_name(-err));
+
+    static struct handle_wait items[1 + 2 * INITK_SERVICES_MAX];
+    static int item_service[1 + 2 * INITK_SERVICES_MAX];
+    static bool item_is_output[1 + 2 * INITK_SERVICES_MAX];
+    bool powered = false;
+    for (;;) {
+        uint64_t now = uptime_ms();
+
+        /* Start what may start; fail what never can. */
+        for (size_t i = 0; i < registry.count; i++) {
+            if (initk_may_start(&registry, i, now))
+                start_service(i, now);
+        }
+        for (size_t i = 0; i < registry.count; i++) {
+            int need = initk_failed_need(&registry, i);
+            struct initk_step step;
+            if (need >= 0 && initk_on_need_failed(&registry.services[i],
+                                                  registry.services[need].name, now, &step))
+                apply(i, &step);
+        }
+
+        /* Shutdown: stop what may stop; switch off when all are. */
+        if (shutting_down && !powered) {
+            for (size_t i = 0; i < registry.count; i++) {
+                struct initk_service *s = &registry.services[i];
+                struct initk_step step;
+                if (s->run.state != INITK_STOPPING && initk_may_stop(&registry, i) &&
+                    initk_on_stop_request(s, "shutdown", now, &step))
+                    apply(i, &step);
+            }
+            bool all = initk_all_stopped(&registry);
+            if (all || now >= shutdown_deadline_ms) {
+                if (!all)
+                    log_line(INIT_LOG_WARN, "initk: the services did not all stop within %d s; "
+                             "switching off all the same", SHUTDOWN_LIMIT_MS / 1000);
+                else
+                    log_line(INIT_LOG_OK, "initk: every service stopped");
+                if (test) {
+                    log_line(INIT_LOG_INFO, "initk: test run over (--test): not switching off");
+                    exit(0);
+                }
+                err = init_power(shutdown_action);
+                if (err < 0)
+                    log_line(INIT_LOG_FAIL, "initk: the kernel refused to switch off: %s",
+                             error_name(-err));
+                powered = true;
+            }
+        }
+
+        /* What to wait for. */
+        size_t count = 0;
+        if (port >= 0) {
+            items[count] = (struct handle_wait){ .handle = port, .wanted = HANDLE_READABLE };
+            item_service[count] = -1;
+            item_is_output[count] = false;
+            count++;
+        }
+        bool draining = false;
+        for (size_t i = 0; i < registry.count; i++) {
+            if (live[i].handle >= 0) {
+                items[count] = (struct handle_wait){ .handle = live[i].handle,
+                                                     .wanted = HANDLE_READABLE };
+                item_service[count] = (int)i;
+                item_is_output[count] = false;
+                count++;
+            }
+            if (live[i].output >= 0) {
+                items[count] = (struct handle_wait){ .handle = live[i].output,
+                                                     .wanted = HANDLE_READABLE };
+                item_service[count] = (int)i;
+                item_is_output[count] = true;
+                count++;
+            }
+            if (live[i].first_ended)
+                draining = true;
+        }
+        uint64_t deadline = initk_next_deadline(&registry);
+        if (shutting_down && !powered && shutdown_deadline_ms < deadline)
+            deadline = shutdown_deadline_ms;
+        uint64_t timeout = deadline == UINT64_MAX ? TIMEOUT_FOREVER
+                         : deadline <= now ? 0 : deadline - now;
+        if (draining && (timeout == TIMEOUT_FOREVER || timeout > REAP_FALLBACK_MS / 10))
+            timeout = REAP_FALLBACK_MS / 10;    /* a group's count has no event */
+        if (count == 0) {
+            sleep_ms(timeout == TIMEOUT_FOREVER ? 1000 : timeout);
+        } else {
+            long ready = handle_wait(items, count, timeout);
+            if (ready < 0 && ready != -EINTR) {
+                log_line(INIT_LOG_FAIL, "initk: waiting failed: %s", error_name((int)-ready));
+                sleep_ms(100);          /* never spin */
+            }
+        }
+        now = uptime_ms();
+
+        /* What happened. */
+        for (size_t k = 0; k < count; k++) {
+            if (items[k].ready == 0)
+                continue;
+            int i = item_service[k];
+            if (i < 0) {
+                drain_port(now);
+            } else if (item_is_output[k]) {
+                if (live[i].output == items[k].handle)
+                    read_output((size_t)i, now, (items[k].ready & HANDLE_HUNG_UP) != 0);
+            } else if (live[i].handle == items[k].handle &&
+                       (items[k].ready & HANDLE_READABLE)) {
+                first_process_ended((size_t)i, now);
+            }
+        }
+        reap();
+        for (size_t i = 0; i < registry.count; i++)
+            check_drained(i, now);
+        for (size_t i = 0; i < registry.count; i++) {
+            struct initk_step step;
+            if (initk_tick(&registry.services[i], now, &step))
+                apply(i, &step);
+        }
+    }
+}

@@ -48,26 +48,27 @@
  * window server, a login screen) plugs in here by being a different
  * program - see session_desktop_program().
  *
- * WHAT HAPPENS AT THE END OF THE BOOT (session_start)
+ * WHO DECIDES (docs/SERVICES.md section 7)
  *
- *   desktop, unless one of these says "console" (each is logged):
- *     - the kernel command line has the word "console" (the boot menu's
- *       "Kovalen (console only)" entry), or "selftest" (kernel tests)
- *     - there is no framebuffer, or it can't be lent to programs
- *     - the desktop program isn't on the boot disk
- *   then: the desktop runs; if it crashes - or a task manager ends it
- *   (SYS_PROCESS_END) - it is started again (but not
- *   more than SESSION_MAX_CRASHES times within SESSION_CRASH_WINDOW_MS:
- *   a desktop that keeps crashing is broken, and the console is better
- *   than a crash loop). "Started" is not "ready": the desktop says ready
- *   (SYS_LOGIN LOGIN_READY) once its first frame is shown and it reads
- *   input. A crash BEFORE that is "failed while starting": tried once
- *   more, then given up (SESSION_MAX_START_FAILURES in a row,
- *   SESSION_NEVER_READY) - a broken start is not fixed by a crash loop.
- *   Not ready within SESSION_READY_DEADLINE_MS counts the same: it is
- *   ended (a hang while starting would otherwise leave a black screen).
- *   A crash AFTER it is restarted as above. When it ends, for whatever reason, the shell
- *   starts; its `desktop` command starts a new desktop session.
+ *   sessionk, a service of initk (res/services/sessionk.conf), decides:
+ *   the graphical login or the console, starting the desktop again after
+ *   a crash, giving up on it, the deadline for "ready". It asks the
+ *   kernel through SYS_SESSION (abi/session.h): start the login screen,
+ *   take its result, start the desktop, log out, run the console.
+ *
+ *   The kernel keeps what must not be a program's word: who is logged
+ *   in (the password checks, SYS_LOGIN), which process is the login
+ *   screen and which the desktop (only they may ask SYS_LOGIN's
+ *   questions), the person's home, what a logout ends, and the console
+ *   itself - the kernel's shell, in the console thread
+ *   (session_console_thread: the boot thread, once process 1 runs).
+ *
+ *   THE RESCUE CONSOLE (session_rescue): when process 1 can't run the
+ *   computer - /bin/initk missing or failing, or a critical service
+ *   failed for good (INIT_RESCUE) - the console thread takes the screen
+ *   and the input from whatever graphical program has them, ends the
+ *   session there was, and from then on offers "login:" and the
+ *   person's shell, with the reason, for as long as the computer runs.
  *
  * Serial log markers (stable, for tests/hw-matrix.sh and for people
  * reading a log): every decision is one klog line starting "Session: ".
@@ -82,27 +83,6 @@
 
 struct login_info;
 
-#define SESSION_MAX_CRASHES      3
-/* A desktop that crashes before it said "ready" (LOGIN_READY) is tried
- * this many times in a row, then given up on: it is not going to start. */
-#define SESSION_MAX_START_FAILURES 2
-/* ...and one that hasn't said "ready" this long after it started is
- * ended and counted as a failed start: a hang while starting. */
-#define SESSION_READY_DEADLINE_MS  30000
-
-/* Tests only: a shorter deadline (0: back to SESSION_READY_DEADLINE_MS). */
-void session_set_ready_deadline(uint64_t milliseconds);
-#define SESSION_CRASH_WINDOW_MS  60000
-
-/* How a desktop session ended. */
-enum session_end {
-    SESSION_LEFT,           /* the user left it (Exit to console, Ctrl+C)  */
-    SESSION_FAILED,         /* it stopped with an error (exit code != 0)    */
-    SESSION_GAVE_UP,        /* it crashed too often; not restarted          */
-    SESSION_CANT_START,     /* it could not be started at all               */
-    SESSION_NEVER_READY,    /* it crashed while starting, again and again   */
-};
-
 /* The program that is the graphical environment. */
 const char *session_desktop_program(void);
 
@@ -114,27 +94,21 @@ const char *session_desktop_program(void);
 const char *session_desktop_unavailable(void);
 
 /*
- * Run the desktop in the foreground until it ends, restarting it after
- * crashes (see above). `cwd` is its working directory. Messages for the
- * user go to the console (they are seen when it ends) and to the log.
+ * The boot thread's work once process 1 runs, for the rest of the
+ * computer's life: the console sessions SYS_SESSION asks for, and the
+ * rescue console. Never returns.
  */
-enum session_end session_run_desktop(const char *cwd);
+__attribute__((noreturn)) void session_console_thread(void);
 
-/* The same policy for any program (argv[0] names it): what
- * session_run_desktop uses, and what the kernel tests drive with
- * misbehaving programs. */
-enum session_end session_run(const char *const *argv, size_t argc, const char *cwd);
+/* The kernel shell's `desktop` command at the console: the session
+ * manager starts it once the shell has ended (in the rescue console: once,
+ * here, without restarts). */
+void session_console_desktop(void);
 
-/* A short description of an outcome, for messages ("crashed too often"). */
-const char *session_end_name(enum session_end end);
-
-/*
- * The end of the boot, and from then on the computer's whole life: the
- * login screen (or a login at the console), the person's desktop (or
- * console shell) as them, and when they log out, everything of theirs
- * ended and the login screen again. Never returns.
- */
-__attribute__((noreturn)) void session_start(void);
+/* Open the rescue console with `reason` (see above). -EALREADY: it is
+ * open already (the reason is logged). */
+int  session_rescue(const char *reason);
+bool session_rescue_active(void);
 
 /* Who is logged in: false if nobody is. `name` (may be NULL) gets the
  * name, `out` (may be NULL) the credentials. */
@@ -151,6 +125,20 @@ void session_frame_shown(int64_t pid);
  * command it is running. */
 void session_request_logout(void);
 bool session_logout_requested(void);
+
+/* SYS_SESSION (abi/session.h). */
+int64_t session_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
+
+/* Tests only: SESSION_CONSOLE calls `runner` (NULL: back to the console
+ * thread) - the test kernel has no console thread; a person "logged in"
+ * without a password check (session_test_login); and everything
+ * forgotten again (session_test_forget). */
+void session_test_console_runner(int (*runner)(uint32_t mode, const char *message));
+void session_test_login(const char *name, struct cred who);
+void session_test_forget(void);
+/* Tests only: SESSION_DESKTOP starts argv[0] with these arguments instead
+ * of the desktop (NULL: the desktop again). `argv` must outlive its use. */
+void session_test_desktop(const char *const *argv, size_t argc);
 
 /* SYS_LOGIN (abi/syscall.h). */
 int64_t session_sys_login(uint32_t op, const char *name, const char *password,

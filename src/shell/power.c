@@ -16,6 +16,10 @@
 #include "abi/syscall.h"
 #include "lib/kprintf.h"
 #include "lib/errno.h"
+#include "lib/klog.h"
+#include "lib/string.h"
+#include "proc/port.h"
+#include "abi/init.h"
 
 /* Set once: a second request while the first is running is refused. */
 static bool shutting_down;
@@ -163,4 +167,37 @@ int power_request(unsigned action)
     }
     thread_detach(t);
     return 0;
+}
+
+/* Hand the request to initk's port, as the kernel (sender 0). 0 if it was
+ * delivered; -ENOENT: no initk. */
+static int ask_init(unsigned action)
+{
+    struct port *port = port_lookup(INIT_PORT_NAME);
+    if (port == NULL)
+        return -ENOENT;
+    struct init_request request;
+    memset(&request, 0, sizeof request);
+    request.op = INIT_MSG_POWER;
+    request.arg = action;
+    int err = port_send(port, &request, sizeof request, 0, NULL, 0);
+    kobject_put(&port->object);
+    return err;
+}
+
+void power_from_console(unsigned action)
+{
+    int err = ask_init(action);
+    if (err == 0) {
+        kprintf("initk is stopping the services...\n");
+        thread_sleep_ms(POWER_INIT_GRACE_MS);
+        klog_fail("Power: initk did not %s within %d s; the kernel does it",
+                  action == POWER_RESTART ? "restart" : "switch off",
+                  POWER_INIT_GRACE_MS / 1000);
+    } else if (err != -ENOENT) {
+        klog_warn("Power: can't ask initk (%s); the kernel does it", error_name(err));
+    }
+    if (action == POWER_RESTART)
+        power_restart_now();
+    power_off_now();
 }

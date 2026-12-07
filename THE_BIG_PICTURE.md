@@ -385,14 +385,14 @@ Eventually:
 
 | Service | Responsibility | Kovalen |
 |---|---|---|
-| Init / service manager | Starts and supervises services | 🟡 The kernel starts the session manager and `securityk`; ⬜ init and a service manager are Foundation 2, item 1 |
-| Login manager | Authentication and sessions | ✅ `login`, the session manager |
+| Init / service manager | Starts and supervises services | ✅ `initk`, process 1: service files, dependency order, restart limits, start deadlines, critical services to the rescue console, the `service` command, ordered shutdown (`docs/SERVICES.md`) |
+| Login manager | Authentication and sessions | ✅ `login` and `sessionk`, a service; the kernel keeps the password check, S10 and private homes |
 | Device manager | Device discovery and events | 🟡 The disk manager (`diskman`) for disks; nothing general |
 | Network manager | Configures connections | 🟡 DHCP and the WPA handshake still run in the kernel; ⬜ a network service is Foundation 2, item 2 |
 | Time service | System time | 🟡 RTC and a precise clock; no network time (NTP) |
 | Logging service | Collects system logs | 🟡 Kernel log, serial log, security events; no log kept on disk across boots |
-| Watchdog service | Monitors health | 🟡 Kernel watchdog done (v0.3 item 7); no user-space supervisor yet |
-| Power manager | Sleep, shutdown, power policy | 🟡 Shutdown and restart; ⬜ sleep and policy |
+| Watchdog service | Monitors health | 🟡 Kernel watchdog done (v0.3 item 7); `initk` supervises every service (crashes, restarts, start deadlines) and `sessionk` the desktop; no health checks of a running service yet |
+| Power manager | Sleep, shutdown, power policy | 🟡 Shutdown and restart through `initk` (services stopped in order); ⬜ sleep and policy |
 | Filesystem manager | Mounts and monitors file systems | 🟡 The disk manager, still inside the kernel; ⬜ moves to a service in Foundation 2, item 4 |
 
 > A kernel watchdog and a user-space watchdog service are not the same

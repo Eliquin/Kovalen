@@ -7,7 +7,8 @@
  *           can't start at all if that one can't);
  *   after   only the order: if both are starting, this one waits until
  *           that one has finished starting. If that one isn't going to
- *           start, `after` asks for nothing.
+ *           start, `after` asks for nothing. At shutdown it is reversed
+ *           like `needs`: this one stops before that one.
  *
  * PREPARING (initk_prepare), in this order, each step for a reason:
  *   1. Names to indices. A name that is no service refuses the file (a
@@ -496,8 +497,16 @@ static bool may_stop_in(const struct initk_registry *r, const struct view *v, si
     enum initk_state st = v->state[i];
     if (st != INITK_STARTING && st != INITK_READY && st != INITK_WAITING)
         return false;
+    /* Whoever needs it stops first. At shutdown, when everything stops,
+     * `after` is reversed too: whoever starts after it stops before it
+     * (sessionk before securityk). A single stop request leaves the
+     * services that are only `after` it running, so it does not wait for
+     * them then. The graph has no cycle over either kind of edge. */
     for (size_t k = 0; k < r->count; k++) {
-        if (k == i || !included(r, k) || !needs_it(&r->services[k], i))
+        if (k == i || !included(r, k))
+            continue;
+        const struct initk_service *o = &r->services[k];
+        if (!needs_it(o, i) && !(v->shutting_down && after_it(o, i)))
             continue;
         if (v->state[k] != INITK_STOPPED && v->state[k] != INITK_FAILED)
             return false;

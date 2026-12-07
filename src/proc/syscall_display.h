@@ -19,6 +19,11 @@ void display_init(void);
 /* True if graphical programs can have the screen (display_init worked). */
 bool display_available(void);
 
+/* Take the screen back for the console from whatever program has it (as
+ * Ctrl+Alt+Backspace does; `why` names who, for the log). True if one had
+ * it. May block: not from interrupts. */
+bool display_take_back(const char *why);
+
 /*
  * The refresh rate the monitor's EDID gives for a width x height mode, in
  * millihertz (60000 = 60 Hz), or 0 if it says nothing usable: a bad

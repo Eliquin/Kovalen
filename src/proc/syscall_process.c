@@ -24,6 +24,7 @@
 #include "abi/signal.h"
 #include "boot/boot_info.h"
 #include "shell/power.h"
+#include "session/session.h"
 #include "mm/kheap.h"
 #include "lib/klog.h"
 #include "lib/errno.h"
@@ -88,6 +89,19 @@ static int install(struct process_object *o)
     int handle = handle_install(&process_current()->handles, &o->object, RIGHT_READ);
     kobject_put(&o->object);
     return handle;
+}
+
+int64_t process_handle_adopt(struct process *p)
+{
+    struct process_object *o = kzalloc(sizeof *o);
+    if (o == NULL) {
+        process_put(p);
+        return -ENOMEM;
+    }
+    kobject_init(&o->object, KOBJECT_PROCESS, &process_object_ops);
+    o->process = p;                     /* the caller's reference */
+    __atomic_add_fetch(&objects_live, 1, __ATOMIC_RELAXED);
+    return install(o);
 }
 
 /* ----------------------------------------------------------- the ops -- */
@@ -324,6 +338,20 @@ static int64_t boot_options_op(uint64_t out, uint64_t capacity)
     return (int64_t)length;
 }
 
+static int64_t rescue_op(uint64_t text, uint64_t length)
+{
+    if (length == 0 || length > INIT_RESCUE_REASON_MAX)
+        return -EINVAL;
+    char reason[INIT_RESCUE_REASON_MAX + 1];
+    if (copy_from_user(reason, (const void *)text, length) < 0)
+        return -EFAULT;
+    reason[length] = '\0';
+    for (size_t i = 0; i < length && reason[i] != '\0'; i++)
+        if ((unsigned char)reason[i] < 0x20 || reason[i] == 0x7f)
+            reason[i] = '?';
+    return session_rescue(reason);
+}
+
 int64_t sys_init(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
 {
     (void)d;
@@ -338,6 +366,8 @@ int64_t sys_init(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
         return power_request((unsigned)a);
     case INIT_BOOT_OPTIONS:
         return boot_options_op(a, b);
+    case INIT_RESCUE:
+        return rescue_op(a, b);
     default:
         return -EINVAL;
     }

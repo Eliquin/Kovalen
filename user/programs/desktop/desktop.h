@@ -536,7 +536,8 @@ void message_box(const char *title, const char *text, const char *icon);
 void run_dialog_open(void);
 void about_open(void);
 /* Shut down (POWER_OFF) or restart (POWER_RESTART) now. Like Windows 7,
- * it doesn't ask first: the kernel saves the disks before power goes. */
+ * it doesn't ask first: initk stops the services and the kernel saves the
+ * disks before power goes. */
 void power_action(unsigned action);
 /* Log off: the session ends, the login screen comes back. */
 void log_off(void);

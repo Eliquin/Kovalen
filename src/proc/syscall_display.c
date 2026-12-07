@@ -148,6 +148,21 @@ static int revoke_thread(void *unused)
     return 0;
 }
 
+bool display_take_back(const char *why)
+{
+    char name[PROGRAM_NAME_MAX] = "";
+    mutex_lock(&display_lock);
+    if (owner != NULL) {
+        owner->revoked = true;
+        strlcpy(name, owner->name, sizeof name);
+        release_locked();
+    }
+    mutex_unlock(&display_lock);
+    if (name[0] != '\0')
+        klog_info("Graphics: %s took the screen back from '%s'", why, name);
+    return name[0] != '\0';
+}
+
 bool display_available(void)
 {
     return ready;

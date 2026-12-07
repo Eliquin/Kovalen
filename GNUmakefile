@@ -529,20 +529,25 @@ fuzz: fuzz-net
 # disks, ... - and checks each boots and ends up in the desktop, or in the
 # console for the right reason. See tests/hw-matrix.sh.
 # Its ISOs differ from kovalen.iso only in limine.conf: no menu timeout,
-# and a choice of entry or a missing desktop program.
+# and a choice of entry, a missing desktop program, or initk=off.
 build/limine-matrix.conf: build/limine.conf
 	@sed 's/^timeout:.*/timeout: 0/' $< > $@
 build/limine-matrix-console.conf: build/limine-matrix.conf
 	@{ echo "default_entry: 2"; cat $<; } > $@
 build/limine-matrix-nodesktop.conf: build/limine-matrix.conf
 	@grep -Ev 'boot/bin/desktop(#[0-9a-f]+)?$$' $< > $@
+# The first entry with initk=off: no services, the rescue console.
+build/limine-matrix-rescue.conf: build/limine-matrix.conf
+	@awk '{ print } !done && /^    protocol: limine$$/ { print "    cmdline: initk=off"; done = 1 }' $< > $@
 
-# One rule for all three ISOs (they always change together).
+# One rule for all four ISOs (they always change together).
 build/kovalen-matrix.stamp: build/limine-matrix.conf build/limine-matrix-console.conf \
-                            build/limine-matrix-nodesktop.conf $(ISO_INPUTS) | $(LIMINE_DIR)
+                            build/limine-matrix-nodesktop.conf build/limine-matrix-rescue.conf \
+                            $(ISO_INPUTS) | $(LIMINE_DIR)
 	$(call make_iso,build/limine-matrix.conf,build/kovalen-matrix.iso,test)
 	$(call make_iso,build/limine-matrix-console.conf,build/kovalen-matrix-console.iso,test)
 	$(call make_iso,build/limine-matrix-nodesktop.conf,build/kovalen-matrix-nodesktop.iso,test)
+	$(call make_iso,build/limine-matrix-rescue.conf,build/kovalen-matrix-rescue.iso,test)
 	@touch $@
 
 hw-matrix: build/kovalen-matrix.stamp

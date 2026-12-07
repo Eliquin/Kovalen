@@ -175,10 +175,11 @@ void cmd_run(const char *args)
 }
 
 /*
- * `desktop`: start the graphical desktop again - the same desktop session
- * the boot starts (session/session.c): in the foreground, restarted after
- * a crash, given up on if it crashes again and again. When it ends, we
- * are back here at the prompt.
+ * `desktop`: start the graphical desktop again. At the console this shell
+ * ends, still logged in, and the session manager (sessionk) starts the
+ * desktop as at the boot - restarted after a crash, given up on if it
+ * crashes again and again; when it ends, the console comes back. In the
+ * rescue console it runs once, here (session_console_desktop).
  */
 void cmd_desktop(const char *args)
 {
@@ -195,9 +196,16 @@ void cmd_desktop(const char *args)
         kprintf("desktop: can't start it: %s\n", why_not);
         return;
     }
-    enum session_end end = session_run_desktop(shell_cwd());
-    if (end != SESSION_LEFT)
-        kprintf("desktop: it %s; 'log problems' may say why.\n", session_end_name(end));
+    session_console_desktop();
+}
+
+/* `service ...`: the /bin/service program (initk's services), as `run`
+ * would start it. */
+void cmd_service(const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    ksnprintf(line, sizeof line, "service %s", args != NULL ? args : "");
+    cmd_run(line);
 }
 
 void cmd_jobs(const char *args)

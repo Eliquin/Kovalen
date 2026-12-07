@@ -3,16 +3,18 @@
  * See security.h; PLAN.md's S4 row says what "protected" promises.
  *
  * THE PARTS
- *   the keeper    a kernel thread: starts /bin/securityk (as root,
- *                 protected), waits for it, and starts it again when it
- *                 ends - unless it ended three times within a minute (then
- *                 it gives up, loudly, and does the service's one job
- *                 that needs a thread, writing the log, itself), or the
- *                 kernel itself stopped it (shutdown).
+ *   supervision   process 1 (initk) starts /bin/securityk (as root,
+ *                 SPAWN_PROTECTED) and starts it again when it ends, by
+ *                 res/services/securityk.conf - or gives up, loudly. The
+ *                 kernel hears of each start and end (security_service_
+ *                 started/_ended, from process.c).
+ *   the log writer a kernel thread: while the service is not running, it
+ *                 does the service's one job that needs a thread, writing
+ *                 the log, itself.
  *   the slot      one request at a time from the kernel to the service
  *                 (a whole store file to write); the kernel waits for the
  *                 answer at most REQUEST_TIMEOUT_MS. A service that does
- *                 not answer is stopped (and restarted by the keeper) BEFORE
+ *                 not answer is stopped (and restarted by initk) BEFORE
  *                 the kernel writes the file itself, so a late answer can
  *                 never put an older file back over a newer one.
  *   the log       events not yet in security.log are offered to the
@@ -56,8 +58,6 @@
 
 #define REQUEST_TIMEOUT_MS    5000
 #define STOP_WAIT_MS          2000
-#define RESTART_DELAY_MS      500
-#define CRASH_WINDOW_MS       60000
 #define LOG_RETRY_MS          5000
 #define FALLBACK_POLL_MS      5000
 
@@ -66,8 +66,9 @@ static struct spinlock service_lock = SPINLOCK_INIT("security service");
 static struct process *protected_process;
 static int64_t         protected_pid;
 static bool            running;             /* it is up and may be asked  */
-static bool            gave_up;
-static bool            stopped_by_us;       /* we stopped it: restart it  */
+static bool            gave_up;             /* not running: the kernel works */
+static bool            stopped_by_us;       /* it did not answer          */
+static uint32_t        starts;              /* under service_lock         */
 static uint32_t        restarts;
 
 /* The slot: one kernel request at a time (request_mutex), service_lock
@@ -198,7 +199,7 @@ int security_service_request(uint32_t kind, const char *path, const void *data, 
     kfree(copy);
 
     if (stop) {
-        /* It did not answer: stop it (the keeper starts it again), and
+        /* It did not answer: stop it (initk starts it again), and
          * wait until it is really gone before the caller writes the file
          * itself - see the top. */
         klog_fail("Security: the security service did not answer in %d s; stopping it",
@@ -344,22 +345,89 @@ int64_t security_service_done(uint64_t id, int64_t result)
     return err;
 }
 
-/* -------------------------------------------------------------- keeper -- */
+/* ------------------------------------------------- start and end -- */
 
-/* No service (securityk=off, or it gave up): the kernel writes the log
- * itself, from this thread (events are recorded where file work is
- * impossible - inside the file system's own lock, for one). */
-__attribute__((noreturn)) static void fallback_forever(void)
+/*
+ * The service is supervised by process 1 (initk, res/services/
+ * securityk.conf): it starts /bin/securityk with SPAWN_PROTECTED and
+ * starts it again when it ends. The kernel only hears of each start and
+ * each end, from process.c, and keeps the state the requests need.
+ */
+void security_service_started(struct process *p)
 {
-    char *text = kmalloc(SECURITY_REQUEST_DATA_MAX);
+    uint64_t flags = spin_lock_irqsave(&service_lock);
+    bool ours = __atomic_load_n(&protected_process, __ATOMIC_ACQUIRE) == p;
+    bool again = false;
+    if (ours) {
+        again = starts++ > 0;
+        protected_pid = process_pid(p);
+        running = true;
+        stopped_by_us = false;
+        __atomic_store_n(&gave_up, false, __ATOMIC_RELEASE);
+    }
+    spin_unlock_irqrestore(&service_lock, flags);
+    if (!ours)
+        return;
+    if (again)
+        __atomic_add_fetch(&restarts, 1, __ATOMIC_RELAXED);
+    security_event(SECURITY_EVENT_SERVICE, UID_ROOT, process_pid(p), SECURITY_SERVICE_PROGRAM,
+                   "%s (process %ld), protected", again ? "started again" : "started",
+                   process_pid(p));
+    security_service_kick();
+}
+
+void security_service_ended(struct process *p, int code)
+{
+    uint64_t flags = spin_lock_irqsave(&service_lock);
+    bool ours = __atomic_load_n(&protected_process, __ATOMIC_ACQUIRE) == p;
+    bool stopped = stopped_by_us;
+    if (ours) {
+        running = false;
+        log_in_flight = false;
+        protected_pid = 0;
+        stopped_by_us = false;
+        __atomic_store_n(&protected_process, NULL, __ATOMIC_RELEASE);
+        /* Until it is back, the kernel does its work (the log writer). */
+        __atomic_store_n(&gave_up, true, __ATOMIC_RELEASE);
+        wait_queue_wake_all(&done_queue);       /* a waiting request: no answer */
+        wait_queue_wake_all(&work_queue);       /* the log writer takes over */
+    }
+    spin_unlock_irqrestore(&service_lock, flags);
+    if (!ours)
+        return;
+    char reason[64];
+    if (EXIT_IS_CRASH(code))
+        ksnprintf(reason, sizeof reason, "crashed: %s", exception_name_of(EXIT_CRASH_VECTOR(code)));
+    else if (code == EXIT_KILLED && stopped)
+        ksnprintf(reason, sizeof reason, "was stopped (it did not answer)");
+    else if (code == EXIT_KILLED)
+        ksnprintf(reason, sizeof reason, "was stopped");
+    else
+        ksnprintf(reason, sizeof reason, "ended with exit code %d", code);
+    security_event(SECURITY_EVENT_SERVICE, UID_ROOT, process_pid(p), SECURITY_SERVICE_PROGRAM,
+                   "%s", reason);
+}
+
+/* ---------------------------------------------------------- log writer -- */
+
+/* While the service is not running (not started yet, being restarted,
+ * given up by initk, or off for this boot), the kernel writes the log
+ * itself, from this thread: events are recorded where file work is
+ * impossible - inside the file system's own lock, for one. */
+__attribute__((noreturn)) static int log_writer(void *argument)
+{
+    (void)argument;
+    cred_set_current(CRED_ROOT);
+    char *text = NULL;
     for (;;) {
         uint64_t flags = spin_lock_irqsave(&service_lock);
         wait_queue_wait(&work_queue, &service_lock, timer_deadline_ms(FALLBACK_POLL_MS));
+        bool up = running;
         spin_unlock_irqrestore(&service_lock, flags);
-        if (text == NULL) {
-            text = kmalloc(SECURITY_REQUEST_DATA_MAX);
+        if (up)
+            continue;                   /* the service appends them */
+        if (text == NULL && (text = kmalloc(SECURITY_REQUEST_DATA_MAX)) == NULL)
             continue;
-        }
         char folder[FILE_PATH_MAX];
         if (!security_store_path(folder))
             continue;
@@ -371,142 +439,21 @@ __attribute__((noreturn)) static void fallback_forever(void)
     }
 }
 
-static bool too_many(uint64_t *times, int *count, uint64_t now)
+void security_service_init(void)
 {
-    int kept = 0;
-    for (int i = 0; i < *count; i++)
-        if (now - times[i] < CRASH_WINDOW_MS)
-            times[kept++] = times[i];
-    *count = kept;
-    times[(*count)++] = now;
-    return *count >= SECURITY_SERVICE_MAX_CRASHES;
-}
-
-/* How keep() ended. */
-enum keeper_end {
-    KEEPER_GAVE_UP = 1,         /* too many failures in a minute */
-    KEEPER_STOPPED,             /* the kernel stopped the service (shutdown) */
-};
-
-/*
- * Keep the service running: start it, wait for it, start it again - the
- * keeper's whole job, until it gives up or the kernel stops the service.
- * `modes` is NULL for the real keeper. A test (security_service_test_keep)
- * passes one test mode per start instead, the argument securityk gets
- * ("--test-stall", "--test-crash", or NULL for none): that is how the
- * tests make the service hang or crash on purpose (debt K58) while the
- * code that copes with it is exactly this one.
- */
-static enum keeper_end keep(const char *const *modes, unsigned mode_count)
-{
-    uint64_t times[SECURITY_SERVICE_MAX_CRASHES];
-    int count = 0;
-    for (unsigned attempt = 1;; attempt++) {
-        const char *mode = modes != NULL && attempt <= mode_count ? modes[attempt - 1] : NULL;
-        const char *argv[] = { SECURITY_SERVICE_PROGRAM, mode };
-        struct process *p;
-        struct cred root = CRED_ROOT;
-        int err = process_spawn_as(SECURITY_SERVICE_PROGRAM, argv, mode != NULL ? 2 : 1, NULL,
-                                   "/", SPAWN_PROTECTED, &root, &p);
-        const char *why;
-        char reason[64];
-        if (err < 0) {
-            ksnprintf(reason, sizeof reason, "can't be started: %s", error_name(err));
-            why = reason;
-        } else {
-            uint64_t flags = spin_lock_irqsave(&service_lock);
-            protected_pid = process_pid(p);
-            running = true;
-            stopped_by_us = false;
-            spin_unlock_irqrestore(&service_lock, flags);
-            if (attempt > 1)
-                __atomic_add_fetch(&restarts, 1, __ATOMIC_RELAXED);
-            security_event(SECURITY_EVENT_SERVICE, UID_ROOT, process_pid(p),
-                           SECURITY_SERVICE_PROGRAM, "%s (process %ld), protected",
-                           attempt > 1 ? "started again" : "started", process_pid(p));
-            security_service_kick();
-
-            int code = 0;
-            process_wait(p, &code, false, WAIT_FOREVER);
-            flags = spin_lock_irqsave(&service_lock);
-            running = false;
-            bool ours = stopped_by_us;
-            log_in_flight = false;
-            __atomic_store_n(&protected_process, NULL, __ATOMIC_RELEASE);
-            protected_pid = 0;
-            wait_queue_wake_all(&done_queue);       /* a waiting request: no answer */
-            spin_unlock_irqrestore(&service_lock, flags);
-            process_release(p);
-
-            if (code == EXIT_KILLED && !ours) {
-                /* The kernel stopped it: shutdown stops every program. */
-                klog_info("Security: the security service was stopped by the kernel");
-                return KEEPER_STOPPED;
-            }
-            if (EXIT_IS_CRASH(code))
-                ksnprintf(reason, sizeof reason, "crashed: %s",
-                          exception_name_of(EXIT_CRASH_VECTOR(code)));
-            else if (code == EXIT_KILLED)
-                ksnprintf(reason, sizeof reason, "was stopped (it did not answer)");
-            else
-                ksnprintf(reason, sizeof reason, "ended with exit code %d", code);
-            why = reason;
-        }
-        security_event(SECURITY_EVENT_SERVICE, UID_ROOT, 0, SECURITY_SERVICE_PROGRAM, "%s", why);
-        if (too_many(times, &count, timer_uptime_ms())) {
-            __atomic_store_n(&gave_up, true, __ATOMIC_RELEASE);
-            klog_fail("Security: THE SECURITY SERVICE FAILED %d TIMES IN A MINUTE: not "
-                      "starting it again. Logins still work (the kernel checks passwords); "
-                      "the kernel writes the account store and the log itself.",
-                      SECURITY_SERVICE_MAX_CRASHES);
-            security_event(SECURITY_EVENT_SERVICE, UID_ROOT, 0, SECURITY_SERVICE_PROGRAM,
-                           "gave up after %d failures; the kernel does its work",
-                           SECURITY_SERVICE_MAX_CRASHES);
-            return KEEPER_GAVE_UP;
-        }
-        thread_sleep_ms(RESTART_DELAY_MS);
-    }
-}
-
-static int keeper(void *argument)
-{
-    cred_set_current(CRED_ROOT);
-    if (argument == NULL)
-        keep(NULL, 0);
-    /* securityk=off, gave up, or stopped by the kernel: from now on the
-     * kernel writes the log itself. */
-    fallback_forever();
-}
-
-/* The real keeper runs once a boot; while it does, the tests may not
- * start a keeper of their own. */
-static bool keeper_started;
-
-void security_service_start(void)
-{
-    if (__atomic_exchange_n(&keeper_started, true, __ATOMIC_ACQ_REL))
+    static bool done;
+    if (__atomic_exchange_n(&done, true, __ATOMIC_ACQ_REL))
         return;
-    bool off = boot_cmdline_has("securityk=off");
-    /* The service's old name (before Boot hardening item 1), accepted for
-     * one version. */
-    if (!off && boot_cmdline_has("securityd=off")) {
-        klog_warn("Security: 'securityd=off' is the old name of 'securityk=off'; it will "
-                  "stop working in the next version");
-        off = true;
-    }
-    if (off) {
-        __atomic_store_n(&gave_up, true, __ATOMIC_RELEASE);
-        klog_warn("Security: the security service is OFF for this boot (securityk=off): "
-                  "the kernel writes the account store and the log itself");
+    /* Not started until initk starts it: the kernel writes meanwhile. */
+    __atomic_store_n(&gave_up, true, __ATOMIC_RELEASE);
+    if (boot_cmdline_has("securityk=off") || boot_cmdline_has("securityd=off") ||
+        boot_cmdline_has("service.securityk=off"))
         security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "boot",
-                       "securityk=off: the security service is not started");
-    }
-    /* With securityk=off the thread still runs: it writes the log. */
-    struct thread *t = thread_create("securityk-keeper", keeper, off ? (void *)1 : NULL);
+                       "the security service is off for this boot");
+    struct thread *t = thread_create("security-log", log_writer, NULL);
     if (t == NULL) {
-        __atomic_store_n(&gave_up, true, __ATOMIC_RELEASE);
-        klog_fail("Security: can't start the security service's keeper: out of memory. "
-                  "The kernel writes the account store itself.");
+        klog_fail("Security: can't start the log writer: out of memory. Events are written "
+                  "while the security service runs.");
         return;
     }
     thread_detach(t);
@@ -514,69 +461,10 @@ void security_service_start(void)
 
 /* ---------------------------------------------------------------- tests -- */
 
-struct test_keeper {
-    const char *const *modes;
-    unsigned count;
-};
-
-static int test_keeper(void *argument)
-{
-    cred_set_current(CRED_ROOT);
-    struct test_keeper *k = argument;
-    enum keeper_end end = keep(k->modes, k->count);
-    kfree(k);
-    return (int)end;
-}
-
-struct thread *security_service_test_keep(const char *const *modes, unsigned count)
-{
-    /* Never beside the real keeper (a normal boot), never twice at once. */
-    uint64_t flags = spin_lock_irqsave(&service_lock);
-    bool free = !__atomic_load_n(&keeper_started, __ATOMIC_ACQUIRE) && !running &&
-                __atomic_load_n(&protected_process, __ATOMIC_ACQUIRE) == NULL;
-    spin_unlock_irqrestore(&service_lock, flags);
-    if (!free)
-        return NULL;
-    struct test_keeper *k = kmalloc(sizeof *k);
-    if (k == NULL)
-        return NULL;
-    k->modes = modes;
-    k->count = count;
-    struct thread *t = thread_create("securityk-test-keeper", test_keeper, k);
-    if (t == NULL)
-        kfree(k);
-    return t;
-}
-
 void security_service_test_restore(bool failed, uint32_t restart_count)
 {
     __atomic_store_n(&gave_up, failed, __ATOMIC_RELEASE);
     __atomic_store_n(&restarts, restart_count, __ATOMIC_RELAXED);
-}
-
-int security_service_test_adopt(struct process *p)
-{
-    uint64_t flags = spin_lock_irqsave(&service_lock);
-    int err = security_process_protected(p) && !running ? 0 : -EINVAL;
-    if (err == 0) {
-        protected_pid = process_pid(p);
-        running = true;
-    }
-    spin_unlock_irqrestore(&service_lock, flags);
-    return err;
-}
-
-void security_service_test_release(struct process *p)
-{
-    uint64_t flags = spin_lock_irqsave(&service_lock);
-    if (protected_pid == process_pid(p)) {
-        running = false;
-        protected_pid = 0;
-        log_in_flight = false;
-        wait_queue_wake_all(&done_queue);
-    }
-    spin_unlock_irqrestore(&service_lock, flags);
-    security_unprotect(p);
 }
 
 /* --------------------------------------------------------- SYS_SECURITY -- */

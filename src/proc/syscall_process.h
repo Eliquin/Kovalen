@@ -10,6 +10,12 @@
 int64_t sys_process(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 int64_t sys_init(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 
+/* A process handle to `p` in the calling process's table, taking over the
+ * caller's reference to `p` (on failure it is dropped): the handle, or
+ * -ENOMEM / -EMFILE. */
+struct process;
+int64_t process_handle_adopt(struct process *p);
+
 /* Process handles that exist right now (for the leak tests). */
 uint64_t process_objects_live(void);
 

@@ -5,7 +5,8 @@
  * every sensor (temperatures, clocks, voltage, power, disk health, ...)
  * with its current, lowest, highest and average value, the range it is
  * expected to stay in and a colour for how it is doing; an inventory of
- * the hardware; a list of diagnostics; and a text report to save or copy.
+ * the hardware; a list of diagnostics; the system services as initk
+ * (process 1) runs them; and a text report to save or copy.
  *
  *   model.c      pure arithmetic: units and formatting, ranges and the
  *                status colours, statistics, ring buffers, turning the
@@ -14,7 +15,8 @@
  *                No system calls, no drawing: `sysmon --selftest`
  *                (selftest.c) feeds it made-up values.
  *   sample.c     the SAMPLER THREAD: asks the kernel (SYS_HWINFO and the
- *                ordinary statistics calls) at the refresh rate, keeps
+ *                ordinary statistics calls) at the refresh rate, and
+ *                initk for the services (at most once a second), keeps
  *                the statistics and the 10-minute histories, and
  *                PUBLISHES a finished, immutable snapshot for the window
  *                to draw (three buffers: one being written, the latest,
@@ -25,7 +27,8 @@
  *   ui.c         drawing pieces: icons, status dots, sparklines, graphs.
  *   main.c       the window, the navigation rail, the top bar, settings,
  *                and the event loop of the UI THREAD, which only draws.
- *   view_*.c     the pages: Summary, Sensors, Devices, Diagnostics, Events.
+ *   view_*.c     the pages: Summary, Sensors, Devices, Diagnostics, Events,
+ *                Services.
  *
  * VALUES
  * Every value is an int64_t in thousandths of its unit ("milli"): 54.5
@@ -50,12 +53,14 @@
 #include "settings.h"
 #include "look/look.h"
 #include "lib/time.h"
+#include "init_client.h"
 
 /* ------------------------------------------------------------- model.c -- */
 
 #define RING_LENGTH     600         /* history per sensor: 10 min at 1 s     */
 #define SPARK_LENGTH    48          /* the newest samples, for a sparkline   */
 #define SENSORS_MAX     192
+#define SERVICES_MAX    64          /* initk's limit (docs/SERVICES.md 4)    */
 #define GROUPS_MAX      24
 #define VALUE_INVALID   INT64_MIN   /* "no reading" in a ring                */
 
@@ -199,6 +204,18 @@ void format_duration(uint64_t ms, char *out, size_t size);     /* "2 h 05 min" *
 /* "a1:b2:..." or "(root only)" when every byte is 0 and it was masked. */
 void format_mac(const uint8_t mac[6], bool masked, char *out, size_t size);
 
+/* ---- the services (initk's answers, abi/init.h) ---- */
+
+/* The colour of a service's state: ready green; starting, stopping and
+ * waiting to restart amber; failed red; stopped (and anything unknown)
+ * grey. */
+enum status service_state_status(uint8_t state);
+/* "12 services: 10 ready, 1 failed, 1 stopped" for the list's first
+ * `count` of `total`; the states with none are left out, "(8 of 70
+ * shown)" added when not all are there. */
+void services_summary(const struct init_service_brief *list, uint32_t count, uint32_t total,
+                      char *out, size_t size);
+
 /* ----------------------------------------------------- sensors and data -- */
 
 /* One sensor as the window sees it (sample.c fills these). */
@@ -310,6 +327,19 @@ struct snapshot {
     int64_t  pl1_mw, pl2_mw, tdp_mw; /* 0 unknown                           */
     uint64_t ram_total, ram_available;
     uint64_t uptime_system_ms;
+    /* The services, as initk answered (read at most once a second; the
+     * same answer is in the snapshots between). */
+    bool     services_read;         /* asked at least once                  */
+    int32_t  services_error;        /* 0, or why not: -ENOENT no initk       */
+    uint64_t services_ms;           /* uptime when asked                    */
+    uint32_t service_count, service_total;
+    struct init_service_brief services[SERVICES_MAX];
+    /* The service the window selected (sampler_select_service), in
+     * detail: service_asked is the name asked about ("" none); the detail
+     * is valid when service_detail_error is 0. */
+    char     service_asked[INIT_SERVICE_NAME_SIZE];
+    int32_t  service_detail_error;
+    struct init_service_status service_detail;
 };
 
 /* The hardware inventory: read once (and on "Refresh"), slow data. */
@@ -354,6 +384,9 @@ void sampler_set_interval(uint32_t interval_ms);
 void sampler_set_margin(unsigned margin_percent);
 void sampler_reset_stats(void);         /* min/max/avg and the event log */
 void sampler_refresh_inventory(void);   /* read the inventory again */
+/* The service whose details the snapshots carry ("" none); asked for at
+ * once (the sampler is woken). */
+void sampler_select_service(const char *name);
 
 /* The newest snapshot (NULL before the first); keep it until released.
  * Only one may be held at a time (the UI thread's). */
@@ -472,7 +505,7 @@ int selftest_run(void);
 /* ---------------------------------------------------------------- ui ---- */
 
 enum page { PAGE_SUMMARY, PAGE_SENSORS, PAGE_DEVICES, PAGE_DIAGNOSTICS, PAGE_EVENTS,
-            PAGE_COUNT };
+            PAGE_SERVICES, PAGE_COUNT };
 
 struct fonts {
     const struct gfx_font *small, *normal, *bold, *medium, *title, *mono;
@@ -551,6 +584,10 @@ struct app {
     int      device_hover;
     /* Diagnostics / Events / Summary pages. */
     int64_t  diag_scroll, events_scroll, summary_scroll;
+    /* Services page. */
+    int64_t  services_scroll;
+    char     service_selected[INIT_SERVICE_NAME_SIZE];  /* "" none            */
+    int      service_hover;         /* row index, -1                         */
 };
 extern struct app app;
 void app_invalidate(unsigned what);
@@ -570,6 +607,9 @@ void diagnostics_draw(struct gfx_surface *s, const struct layout *l);
 bool diagnostics_pointer(const struct layout *l, const struct input_event *e);
 void events_draw(struct gfx_surface *s, const struct layout *l);
 bool events_pointer(const struct layout *l, const struct input_event *e);
+void services_draw(struct gfx_surface *s, const struct layout *l);
+bool services_pointer(const struct layout *l, const struct input_event *e);
+bool services_key(const struct layout *l, const struct input_event *e);
 /* Scroll helper the list pages share: wheel and keys on a pixel offset. */
 bool scroll_by(int64_t *scroll, int64_t delta, int64_t total, int64_t visible);
 /* The height a wrapped paragraph needs at this width. */

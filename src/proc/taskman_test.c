@@ -439,61 +439,6 @@ KTEST(task_manager_system_calls_reject_bad_arguments)
     KCHECK_EQ(RUN("syscalltest", "taskman"), 0);
 }
 
-/* ------------------------------------------------ the desktop session -- */
-
-/* Runs a session with `spin sleep` standing in for the desktop. */
-static int session_thread(void *argument)
-{
-    (void)argument;
-    const char *argv[] = { "spin", "sleep" };
-    return (int)session_run(argv, 2, "/");
-}
-
-/* The pid of the session's program: a `spin` started by the kernel, in
- * the foreground, newer than `after`; 0 if none appears within 3 s. */
-static int64_t wait_for_session_program(int64_t after)
-{
-    for (int tries = 0; tries < 300; tries++) {
-        size_t count = list_all();
-        for (size_t i = 0; i < count; i++)
-            if (listing[i].pid > after && strcmp(listing[i].name, "spin") == 0 &&
-                listing[i].state == PROCESS_ENTRY_RUNNING && listing[i].parent_pid == 0 &&
-                (listing[i].flags & PROCESS_ENTRY_FOREGROUND))
-                return listing[i].pid;
-        thread_sleep_ms(10);
-    }
-    return 0;
-}
-
-KTEST(ending_the_desktop_from_a_task_manager_restarts_it)
-{
-    /* The newest pid now: everything the session starts comes after. */
-    size_t count = list_all();
-    int64_t baseline = count > 0 ? listing[count - 1].pid : 0;
-
-    struct thread *t = thread_create("session test", session_thread, NULL);
-    KCHECK(t != NULL);
-    int64_t first = wait_for_session_program(baseline);
-    /* "End task" on the desktop: the session starts a new one... */
-    int ended = first > 0 ? process_end(NULL, first) : -ESRCH;
-    int64_t second = ended == 0 ? wait_for_session_program(first) : 0;
-    /* ...while a plain kill (what Ctrl+C does) still means "leave". */
-    struct process *p = second > 0 ? process_find(second) : NULL;
-    if (p != NULL) {
-        process_kill(p);
-        process_put(p);
-    } else if (first > 0 && (p = process_find(first)) != NULL) {
-        process_kill(p);                /* clean up whatever went wrong */
-        process_put(p);
-    }
-    int end = thread_join(t);
-
-    KCHECK(first > 0);
-    KCHECK_EQ(ended, 0);
-    KCHECK(second > first);
-    KCHECK_EQ(end, SESSION_LEFT);
-}
-
 /* --------------------------------------------- the program's own maths -- */
 
 KTEST(task_manager_program_passes_its_selftest)

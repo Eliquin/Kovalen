@@ -23,6 +23,9 @@
  *   snapshots   a writer thread publishing while this thread reads:
  *               every snapshot read must be whole (never half old, half
  *               new) and the sequence must only go up
+ *   services    the words for initk's answers (init_client.h): states,
+ *               notes, "since", the last exit, which names are names;
+ *               the state colours and the Services page's summary line
  */
 #include "sysmon.h"
 
@@ -594,6 +597,95 @@ static void test_snapshots(void)
         snapshot_release(s);
 }
 
+static void test_services(void)
+{
+    char text[160];
+    /* Every state in words, and a number nobody knows. */
+    EXPECT_TEXT(init_state_text(INIT_STATE_STOPPED), "stopped");
+    EXPECT_TEXT(init_state_text(INIT_STATE_STARTING), "starting");
+    EXPECT_TEXT(init_state_text(INIT_STATE_READY), "ready");
+    EXPECT_TEXT(init_state_text(INIT_STATE_STOPPING), "stopping");
+    EXPECT_TEXT(init_state_text(INIT_STATE_WAITING), "waiting to restart");
+    EXPECT_TEXT(init_state_text(INIT_STATE_FAILED), "failed");
+    EXPECT_TEXT(init_state_text(77), "unknown");
+    /* The colours. */
+    CHECK(service_state_status(INIT_STATE_READY) == STATUS_OK, "ready is green");
+    CHECK(service_state_status(INIT_STATE_STARTING) == STATUS_WARN, "starting is amber");
+    CHECK(service_state_status(INIT_STATE_WAITING) == STATUS_WARN, "waiting is amber");
+    CHECK(service_state_status(INIT_STATE_STOPPING) == STATUS_WARN, "stopping is amber");
+    CHECK(service_state_status(INIT_STATE_FAILED) == STATUS_BAD, "failed is red");
+    CHECK(service_state_status(INIT_STATE_STOPPED) == STATUS_NONE, "stopped is grey");
+    CHECK(service_state_status(200) == STATUS_NONE, "unknown is grey");
+    /* Notes: in a fixed order, only the four that are notes, cut cleanly. */
+    init_flags_text(0, text, sizeof text);
+    EXPECT_TEXT(text, "");
+    init_flags_text(INIT_SERVICE_WANTED | INIT_SERVICE_EXITED, text, sizeof text);
+    EXPECT_TEXT(text, "");
+    init_flags_text(INIT_SERVICE_CRITICAL | INIT_SERVICE_PROTECTED | INIT_SERVICE_WANTED, text,
+                    sizeof text);
+    EXPECT_TEXT(text, "critical, protected");
+    init_flags_text(INIT_SERVICE_LEFT_OUT | INIT_SERVICE_SESSION, text, sizeof text);
+    EXPECT_TEXT(text, "session, left out of this boot");
+    init_flags_text(0xFF, text, sizeof text);
+    EXPECT_TEXT(text, "critical, protected, session, left out of this boot");
+    init_flags_text(INIT_SERVICE_CRITICAL | INIT_SERVICE_PROTECTED, text, 12);
+    EXPECT_TEXT(text, "critical, p");
+    /* Since when. */
+    init_since_text(0, text, sizeof text);
+    EXPECT_TEXT(text, "0.0 s after boot");
+    init_since_text(12345, text, sizeof text);
+    EXPECT_TEXT(text, "12.3 s after boot");
+    init_since_text(59999, text, sizeof text);
+    EXPECT_TEXT(text, "59.9 s after boot");
+    init_since_text(247000, text, sizeof text);
+    EXPECT_TEXT(text, "4 min 07 s after boot");
+    init_since_text(7500000, text, sizeof text);
+    EXPECT_TEXT(text, "2 h 05 min after boot");
+    /* The last exit: none until a run ended, then describe_exit_code's words. */
+    struct init_service_status st;
+    memset(&st, 0, sizeof st);
+    st.last_exit = 3;
+    init_last_exit_text(&st, text, sizeof text);
+    EXPECT_TEXT(text, "none yet");
+    st.flags = INIT_SERVICE_EXITED;
+    init_last_exit_text(&st, text, sizeof text);
+    EXPECT_TEXT(text, "exit code 3");
+    st.last_exit = EXIT_KILLED;
+    init_last_exit_text(&st, text, sizeof text);
+    EXPECT_TEXT(text, "killed");
+    st.last_exit = EXIT_SIGNALED(10);
+    init_last_exit_text(&st, text, sizeof text);
+    EXPECT_TEXT(text, "ended by signal 10");
+    /* Names: 1 to 31 of letters, digits, '-' and '_'. */
+    CHECK(init_service_name_valid("securityk"), "securityk");
+    CHECK(init_service_name_valid("net-d_2"), "net-d_2");
+    CHECK(init_service_name_valid("abcdefghijklmnopqrstuvwxyz01234"), "31 characters");
+    CHECK(!init_service_name_valid("abcdefghijklmnopqrstuvwxyz012345"), "32 characters");
+    CHECK(!init_service_name_valid(""), "empty");
+    CHECK(!init_service_name_valid(NULL), "NULL");
+    CHECK(!init_service_name_valid("a b"), "a space");
+    CHECK(!init_service_name_valid("../x"), "a path");
+    CHECK(!init_service_name_valid("caf\xC3\xA9"), "not ASCII");
+    /* The summary line. */
+    struct init_service_brief list[5];
+    memset(list, 0, sizeof list);
+    list[0].state = INIT_STATE_READY;
+    list[1].state = INIT_STATE_READY;
+    list[2].state = INIT_STATE_FAILED;
+    list[3].state = INIT_STATE_STOPPED;
+    list[4].state = INIT_STATE_WAITING;
+    services_summary(list, 5, 5, text, sizeof text);
+    EXPECT_TEXT(text, "5 services: 2 ready, 1 failed, 1 waiting to restart, 1 stopped");
+    services_summary(list, 1, 1, text, sizeof text);
+    EXPECT_TEXT(text, "1 service: 1 ready");
+    services_summary(list, 0, 0, text, sizeof text);
+    EXPECT_TEXT(text, "0 services");
+    services_summary(list, 2, 70, text, sizeof text);
+    EXPECT_TEXT(text, "70 services: 2 ready (2 of 70 shown)");
+    services_summary(list, 5, 5, text, 20);
+    EXPECT_TEXT(text, "5 services: 2 ready");
+}
+
 static void test_boot_security(void)
 {
     static struct hwinfo_system sy;
@@ -700,6 +792,7 @@ int selftest_run(void)
         { "formatting", test_formatting }, { "registers", test_registers },
         { "answers", test_answers }, { "report", test_report }, { "watchdog", test_watchdog },
         { "snapshots", test_snapshots }, { "boot", test_boot_security },
+        { "services", test_services },
     };
     printf("sysmon self-test\n");
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {

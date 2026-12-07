@@ -482,6 +482,8 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
     p->parent = parent;
     p->group = parent != NULL && !(flags_in & SPAWN_NEW_GROUP) ? parent->group : p->pid;
     p->session_manager = (flags_in & SPAWN_SESSION_MANAGER) != 0;
+    p->service = parent != NULL &&
+                 (parent == init_process || (parent->service && !parent->session_manager));
     if (flags_in & SPAWN_INIT)
         init_process = p;
     if (flags_in & SPAWN_HOLD)
@@ -509,6 +511,10 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
     /* Its standard handles, before its first instruction (its table can
      * only be reached through its own threads). */
     install_std_handles(p, parent, std);
+    /* S4: the security service is up (security.h) - known by its pid
+     * before its first instruction, so it can't end before it started. */
+    if (flags_in & SPAWN_PROTECTED)
+        security_service_started(p);
     thread_start_prepared(t);
 
     *out = p;
@@ -731,6 +737,10 @@ void process_exit(int exit_code)
     spin_unlock_irqrestore(&process_lock, flags);
     /* A polite stop waiting to become a kill: not needed any more. */
     signal_process_exiting(p);
+    /* S4: the security service is gone - requests waiting for it fail
+     * now, not when its memory is freed. */
+    if (security_process_protected(p))
+        security_service_ended(p, exit_code);
 
     /* 1. Close every handle: ports it receives on die, objects it was the
      *    last user of are freed. */
@@ -1512,6 +1522,11 @@ bool process_unstoppable(const struct process *p)
     return process_is_init(p) || security_process_protected(p);
 }
 
+bool process_is_service(const struct process *p)
+{
+    return p != NULL && p->service;
+}
+
 void process_init_test_hook(void (*hook)(int exit_code))
 {
     uint64_t flags = spin_lock_irqsave(&process_lock);
@@ -1601,7 +1616,14 @@ size_t process_group_signal(int64_t group, int signal, int64_t sender_pid)
             struct process *p = list_entry(node, struct process, all_node);
             if (p->pid <= after || p->group != group || p->state != PROCESS_ALIVE)
                 continue;
-            if (p == init_process || security_process_protected(p))
+            if (p == init_process)
+                continue;
+            /* S4: the protected security service hears only process 1,
+             * which started it and stops it at shutdown (initk refuses
+             * anyone's request to stop it). Not root, not the kernel's
+             * own callers: the kernel stops it its own way. */
+            if (security_process_protected(p) &&
+                (init_process == NULL || sender_pid != init_process->pid))
                 continue;
             if (p->thread == NULL)
                 continue;               /* process_spawn hasn't finished it */

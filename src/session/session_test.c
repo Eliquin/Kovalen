@@ -1,18 +1,21 @@
 /*
- * session_test.c - the session's rules (session/session.h): which outcome
- * each way a program can end maps to, and that a program crashing again
- * and again is given up on instead of restarted forever.
- *
- * The desktop itself is tested elsewhere (proc/proc_test.c); here small
- * programs stand in for it, through session_run - the very code the
- * desktop session uses.
+ * session_test.c - the session (session/session.h): SYS_SESSION's rules,
+ * and sessionk - the session manager itself - driving small programs that
+ * stand in for the desktop (session_test_desktop): crashing after
+ * "ready", crashing before it, never saying it, ended from a task
+ * manager. sessionk runs with --once: it ends when it hands the person to
+ * the console, which here is the test's runner (the test kernel has no
+ * console thread), so the test sees exactly what the person would read.
  */
 #include "test/ktest.h"
 #include "session/session.h"
+#include "proc/process.h"
+#include "sched/thread.h"
 #include "drivers/timer.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "abi/syscall.h"
+#include "abi/session.h"
 
 KTEST(session_finds_the_desktop_on_the_test_machine)
 {
@@ -22,62 +25,179 @@ KTEST(session_finds_the_desktop_on_the_test_machine)
     KCHECK_STR_EQ(session_desktop_program(), "desktop");
 }
 
-KTEST(session_maps_how_programs_end_to_outcomes)
+KTEST(sessionk_passes_its_selftest)
 {
-    /* Exit code 0: the user left it. */
-    const char *hello[] = { "hello" };
-    KCHECK_EQ(session_run(hello, 1, "/"), SESSION_LEFT);
-    /* An error exit (crashme without arguments exits with 1): not
-     * restarted - an error is not going to go away by itself. */
-    const char *usage[] = { "crashme" };
-    KCHECK_EQ(session_run(usage, 1, "/"), SESSION_FAILED);
-    /* A program that isn't there. */
-    const char *missing[] = { "no-such-program" };
-    KCHECK_EQ(session_run(missing, 1, "/"), SESSION_CANT_START);
+    /* Every way a desktop or a login screen ends, through the policy
+     * (user/programs/sessionk/policy.c). */
+    const char *argv[] = { "sessionk", "--selftest" };
+    struct process *p;
+    KCHECK_EQ(process_spawn_flags("sessionk", argv, 2, NULL, "/", 0, &p), 0);
+    int code = -1;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    KCHECK_EQ(code, 0);
 }
 
-KTEST(session_gives_up_on_a_program_that_keeps_crashing)
+KTEST(only_the_session_manager_may_ask_for_sessions)
 {
-    /* It says "ready" each time, then crashes: a working desktop that
-     * crashes is restarted, up to SESSION_MAX_CRASHES times. */
-    const char *crash[] = { "crashme", "ready-null" };
-    uint64_t start = timer_uptime_ms();
-    KCHECK_EQ(session_run(crash, 2, "/"), SESSION_GAVE_UP);
-    /* Exactly SESSION_MAX_CRASHES runs, with a pause before each restart -
-     * not an endless loop, and not given up after the first crash. */
-    uint64_t took = timer_uptime_ms() - start;
-    KCHECK(took >= 400 * (SESSION_MAX_CRASHES - 1));
-    KCHECK(took < SESSION_CRASH_WINDOW_MS);
-    KCHECK_STR_EQ(session_end_name(SESSION_GAVE_UP), "crashed too often");
-}
-
-KTEST(session_tells_a_failed_start_from_a_crash_after_ready)
-{
-    /* Crashes before it ever says "ready": a broken start, tried
-     * SESSION_MAX_START_FAILURES times and then given up - not restarted
-     * as often as a crash of a desktop that was working. */
-    const char *crash[] = { "crashme", "null" };
-    uint64_t start = timer_uptime_ms();
-    KCHECK_EQ(session_run(crash, 2, "/"), SESSION_NEVER_READY);
-    uint64_t took = timer_uptime_ms() - start;
-    KCHECK(took >= 400 * (SESSION_MAX_START_FAILURES - 1));
-    KCHECK(took < 400 * SESSION_MAX_CRASHES + 5000);
-    KCHECK_STR_EQ(session_end_name(SESSION_NEVER_READY), "failed while starting");
+    /* Not a process at all (this test thread), and a program that was not
+     * started as the session manager - sessionk itself, by hand. */
+    struct session_info info;
+    KCHECK_EQ(session_syscall(SESSION_INFO, (uint64_t)&info, 0, 0, 0), -EPERM);
+    const char *argv[] = { "sessionk" };
+    struct process *p;
+    KCHECK_EQ(process_spawn_flags("sessionk", argv, 1, NULL, "/", 0, &p), 0);
+    int code = -1;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    KCHECK_EQ(code, 2);
     /* Only the session's own desktop may say ready. */
     KCHECK_EQ(session_sys_login(LOGIN_READY, NULL, NULL, NULL), -EPERM);
 }
 
-KTEST(session_ends_a_program_that_never_says_ready)
+/* ---------------------------------------------- sessionk, end to end -- */
+
+static uint32_t console_mode;
+static char console_text[SESSION_MESSAGE_MAX + 1];
+static int console_calls;
+
+static int record_console(uint32_t mode, const char *message)
+{
+    console_mode = mode;
+    strlcpy(console_text, message != NULL ? message : "", sizeof console_text);
+    console_calls++;
+    return SESSION_CONSOLE_LOGGED_OUT;
+}
+
+struct run {
+    int      exit_code;         /* sessionk's                          */
+    uint64_t took_ms;
+    int64_t  pid;
+};
+
+/* sessionk as the session manager, with ktuser logged in and `desktop`
+ * standing in for the desktop, until it hands the person to the console
+ * (or `limit_ms`). `poke`, if not NULL, runs meanwhile in this thread. */
+static struct run run_sessionk(const char *const *desktop, size_t desktop_argc,
+                               const char *deadline, void (*poke)(struct run *))
+{
+    struct run r = { -1, 0, 0 };
+    console_mode = 0;
+    console_text[0] = '\0';
+    console_calls = 0;
+    session_test_forget();
+    session_test_login("ktuser", (struct cred){ UID_USER, UID_USER });
+    session_test_desktop(desktop, desktop_argc);
+    session_test_console_runner(record_console);
+
+    const char *argv[] = { "sessionk", "--once", "--ready-deadline", deadline };
+    size_t argc = deadline != NULL ? 4 : 2;
+    struct process *p;
+    uint64_t start = timer_uptime_ms();
+    int err = process_spawn_flags("sessionk", argv, argc, NULL, "/", SPAWN_SESSION_MANAGER, &p);
+    if (err == 0) {
+        r.pid = process_pid(p);
+        if (poke != NULL)
+            poke(&r);
+        if (process_wait(p, &r.exit_code, false, timer_deadline_ms(40000)) < 0) {
+            process_kill(p);            /* a hang: the checks fail, nothing is left */
+            process_wait(p, NULL, false, WAIT_FOREVER);
+        }
+        process_release(p);
+    }
+    r.took_ms = timer_uptime_ms() - start;
+
+    session_test_console_runner(NULL);
+    session_test_desktop(NULL, 0);
+    session_test_forget();
+    process_set_foreground(0);
+    return r;
+}
+
+KTEST(sessionk_gives_up_on_a_desktop_that_keeps_crashing)
+{
+    /* It says "ready" each time, then crashes: a working desktop that
+     * crashes is restarted - but not a 3rd time within a minute. */
+    static const char *const crash[] = { "crashme", "ready-null" };
+    struct run r = run_sessionk(crash, 2, NULL, NULL);
+    KCHECK_EQ(r.exit_code, 0);
+    KCHECK_EQ(console_calls, 1);
+    KCHECK_EQ(console_mode, SESSION_CONSOLE_CONTINUE);
+    KCHECK(strstr(console_text, "crashed too often") != NULL);
+    /* Three runs, with a pause before each restart. */
+    KCHECK(r.took_ms >= 400 * 2);
+    KCHECK(r.took_ms < 30000);
+}
+
+KTEST(sessionk_tells_a_failed_start_from_a_crash_after_ready)
+{
+    /* Crashes before it ever says "ready": a broken start, tried twice
+     * and then given up - not restarted as often as a working one. */
+    static const char *const crash[] = { "crashme", "null" };
+    struct run r = run_sessionk(crash, 2, NULL, NULL);
+    KCHECK_EQ(r.exit_code, 0);
+    KCHECK_EQ(console_mode, SESSION_CONSOLE_CONTINUE);
+    KCHECK(strstr(console_text, "failed while starting") != NULL);
+    KCHECK(r.took_ms >= 400);
+    KCHECK(r.took_ms < 15000);
+}
+
+KTEST(sessionk_ends_a_desktop_that_never_says_ready)
 {
     /* spin runs forever and never says "ready": a hang while starting.
      * It is ended at the deadline, tried once more, then given up. */
-    session_set_ready_deadline(300);
-    const char *hang[] = { "spin" };
-    uint64_t start = timer_uptime_ms();
-    enum session_end end = session_run(hang, 1, "/");
-    uint64_t took = timer_uptime_ms() - start;
-    session_set_ready_deadline(0);
-    KCHECK_EQ(end, SESSION_NEVER_READY);
-    KCHECK(took >= 300 * SESSION_MAX_START_FAILURES);
-    KCHECK(took < 10000);
+    static const char *const hang[] = { "spin" };
+    struct run r = run_sessionk(hang, 1, "300", NULL);
+    KCHECK_EQ(r.exit_code, 0);
+    KCHECK_EQ(console_mode, SESSION_CONSOLE_CONTINUE);
+    KCHECK(strstr(console_text, "failed while starting") != NULL);
+    KCHECK(r.took_ms >= 300 * 2);
+    KCHECK(r.took_ms < 15000);
+}
+
+/* The running stand-in desktop: a `spin` in the foreground, newer than
+ * `after`, not the one `not`; 0 if none within 5 s. */
+static int64_t wait_for_desktop(int64_t after)
+{
+    static struct process_entry list[64];
+    for (int tries = 0; tries < 500; tries++) {
+        size_t count = process_list(list, 64, 0);
+        for (size_t i = 0; i < count; i++)
+            if (list[i].pid > after && strcmp(list[i].name, "spin") == 0 &&
+                list[i].state == PROCESS_ENTRY_RUNNING &&
+                (list[i].flags & PROCESS_ENTRY_FOREGROUND))
+                return list[i].pid;
+        thread_sleep_ms(10);
+    }
+    return 0;
+}
+
+static int64_t ended_pids[3];
+
+/* "End task" on the desktop three times: started again twice, then
+ * given up on - something that ends it over and over is no reason to
+ * loop forever. */
+static void end_it_from_a_task_manager(struct run *r)
+{
+    int64_t after = r->pid;
+    for (int k = 0; k < 3; k++) {
+        int64_t pid = wait_for_desktop(after);
+        ended_pids[k] = pid;
+        if (pid == 0 || process_end(NULL, pid) != 0)
+            return;
+        after = pid;
+    }
+}
+
+KTEST(sessionk_starts_a_desktop_ended_from_a_task_manager_again)
+{
+    static const char *const sleeper[] = { "spin", "sleep" };
+    memset(ended_pids, 0, sizeof ended_pids);
+    struct run r = run_sessionk(sleeper, 2, NULL, end_it_from_a_task_manager);
+    KCHECK_EQ(r.exit_code, 0);
+    KCHECK(ended_pids[0] > 0);
+    KCHECK(ended_pids[1] > ended_pids[0]);      /* started again */
+    KCHECK(ended_pids[2] > ended_pids[1]);      /* ...and again */
+    KCHECK_EQ(console_mode, SESSION_CONSOLE_CONTINUE);
+    KCHECK(strstr(console_text, "crashed too often") != NULL);
 }

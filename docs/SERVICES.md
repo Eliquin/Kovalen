@@ -8,14 +8,14 @@ disagree, one of them is a bug.
 
 ## 1. Why
 
-Until now the kernel itself ran the end of the boot. A kernel thread was
+Before this work the kernel itself ran the end of the boot. A kernel thread was
 the session manager (`src/session/session.c`), starting the login screen
 and the desktop; another kernel thread kept `securityk` running. Policy -
 what to start, in which order, what to do when it fails - lived in the
 kernel, against layer rule 7 ("the kernel provides mechanisms, services
 provide policy").
 
-From now on the kernel starts exactly one program, `initk`, as process 1.
+Now the kernel starts exactly one program, `initk`, as process 1.
 `initk` starts every service from description files, in dependency order,
 watches them, restarts them within limits, keeps their output in the log
 and stops them in order at shutdown. Industry precedent: systemd and s6 on
@@ -42,13 +42,16 @@ activation, timers, cgroup resource limits).
 4. **It adopts orphans.** When a program ends, its children become
    process 1's children (not ownerless as before), and process 1 gets
    `SIGCHLD` for them; it collects them with `SYS_WAIT` and pid -1.
-5. **Only it switches the machine off.** `SYS_POWER` is refused to every
-   other program. The desktop (or `shutdown` in a terminal) asks
+5. **Only it switches the machine off.** `SYS_POWER` is refused
+   (`-EPERM`) to every program while a process 1 runs; `power()` in the
+   user library asks `initk` instead. The desktop (or `shutdown` in a terminal) asks
    `initk` over its port (section 6); `initk` decides whether the asker
    may (root, or the program in the foreground: the person at the
    machine), stops the services in order and then calls `SYS_POWER`; the
    kernel does the last part (K140: the remaining programs, the disks,
-   Wi-Fi).
+   Wi-Fi). The kernel's own shell (the console and the rescue console)
+   asks the same way, as sender 0, and switches the machine off itself
+   if `initk` has not done so within 75 s.
 6. **Its port.** The port name `init` is reserved: only process 1 may
    publish it.
 7. **Its log.** Only process 1 may write lines into the kernel log
@@ -95,19 +98,23 @@ when none has ended yet.
 **`SYS_INIT`** (process 1 only, `-EPERM` for everyone else):
 `INIT_LOG` (a level and a line for the kernel log), `INIT_POWER` (what
 `SYS_POWER` was), `INIT_BOOT_OPTIONS` (the kernel command line, for
-`service.<name>=off`). Phase C adds `INIT_RESCUE` (a critical service
-failed for good: the kernel takes the screen and opens the rescue console
-with the reason, while process 1 keeps running): it needs the console to
-be free, which it is only once the session no longer runs inside the
-kernel.
+`service.<name>=off`) and `INIT_RESCUE` (a critical service failed for
+good: the kernel takes the screen and the keyboard back from whatever had
+them and opens the rescue console with the reason - at most 200
+characters, control characters shown as `?` - while process 1 keeps
+running).
 
-**Status (phase A, done).** All of the above except `INIT_RESCUE` is in
-the kernel: `src/proc/syscall_process.c`, the process 1 rules in
-`src/proc/process.c` (`process_is_init`, `process_unstoppable`), checked
-by `src/proc/service_test.c` and `user/programs/servicetest.c`. Two rules
-take effect only when phase B starts `initk`: `SYS_POWER` keeps its old
-rule (the foreground program) until the desktop asks `initk` instead, and
-without a process 1 orphans are released as before.
+**Status (phase A, done).** All of the above is in the kernel:
+`src/proc/syscall_process.c`, the process 1 rules in `src/proc/process.c`
+(`process_is_init`, `process_unstoppable`), checked by
+`src/proc/service_test.c` and `user/programs/servicetest.c`. On a boot
+without a process 1 (`initk=off`, see section 9) orphans are released as
+before and `SYS_POWER` keeps its old rule (the foreground program).
+
+**Services, as the kernel sees them.** A process is a *service* when its
+parent was process 1, or a service that is not the session manager. A
+logout ends every process of the person's session but no service, no
+unstoppable process and not the session manager.
 
 ## 4. Service files
 
@@ -124,9 +131,9 @@ not used. Example:
     user           = "root"
     needs          = []                 # must be ready before this starts
     after          = []                 # only the order, if both start
-    critical       = true               # failed for good: rescue console
+    critical       = false              # true: failed for good -> rescue console
     restart        = "always"           # always | on-failure | never
-    restart_limit  = 3                  # restarts within restart_window
+    restart_limit  = 2                  # restarts within restart_window
     restart_window = 60                 # seconds
     ready          = "started"          # started | notify
     start_timeout  = 10                 # seconds to become ready (notify)
@@ -168,7 +175,12 @@ logged; a service that `needs` it is left out too, logged.
 - **Order**: a service starts when all of its `needs` are ready and none
   of its `after` services is still starting; services that don't wait for
   each other start at the same time. At shutdown, the reverse: a service
-  stops only after everything that needs it has stopped.
+  stops only after everything that needs it, or starts after it, has
+  stopped (so `sessionk` ends before `securityk`). Stopping one service
+  on request waits only for those that need it.
+- **The protected service** (`securityk`): nobody may stop or restart it
+  through `initk`, root included (`-EPERM`); only the shutdown stops it.
+  The kernel lets process 1's signals reach it and nobody else's.
 - Every state change is one log line: `initk: <name>: <old> -> <new>
   (<why>)`, so the boot timeline (Boot hardening item 4) is in the log.
 
@@ -192,29 +204,87 @@ start|stop|restart NAME`) and the System Monitor's Software page use it.
 
 ## 7. The session service (`sessionk`, phase C)
 
-The login loop moves out of the kernel into `sessionk`, a service with
-`role = "session"`. The kernel keeps what must be enforced whatever a
-program does - the password check and its throttle, S10 (no session for
-root with the built-in password), private homes, credentials - and
-offers it through `SYS_SESSION`, callable only by the process started
-with `PROCESS_SPAWN_SESSION_MANAGER`:
-`SESSION_LOGIN_SCREEN` (this pid is the login screen: it may use
-`LOGIN_TRY`), `SESSION_LOGIN_RESULT` (who logged in at it, after the S10
-check), `SESSION_BEGIN` (the person's home and session start; their
-credentials for what `sessionk` starts next), `SESSION_DESKTOP` (this pid
-is their desktop: it may lock, unlock and say ready), `SESSION_END` (end
-everything of theirs, clear the clipboard, empty `/tmp`, close the home),
-and `SESSION_CONSOLE` (run the console login and shell when there is no
-desktop). Policy - restart limits, the start deadline, falling back to
-the console - is `sessionk`'s.
+The login loop moved out of the kernel into `sessionk`
+(`user/programs/sessionk/`), a service with `role = "session"`. The
+kernel keeps what must be enforced whatever a program does - the password
+check and its throttle, S10 (no session for root with the built-in
+password), private homes, credentials, the screen and keyboard - and
+offers it through `SYS_SESSION` (`src/abi/session.h`), callable only by
+the process started with `PROCESS_SPAWN_SESSION_MANAGER` (`-EPERM` for
+everyone else, root included):
+
+| Operation | What the kernel does |
+|---|---|
+| `SESSION_INFO` | how things are: logged in or not, who, the login screen's and the desktop's pids, ready or not, a logout asked for, the console running, the rescue console |
+| `SESSION_LOGIN_SCREEN` | starts `/bin/login` as a child of `sessionk`, in the foreground, held until `sessionk` has its process handle |
+| `SESSION_LOGIN_RESULT` | after the login screen ended: who logged in at it (S10 checked again here); begins their session (home, credentials) |
+| `SESSION_DESKTOP` | starts the person's desktop with their credentials, the same way |
+| `SESSION_LOGOUT` | ends everything of theirs (not the services), clears the clipboard, closes the home |
+| `SESSION_CONSOLE` | asks the kernel's console thread for the console login and shell (`LOGIN`), the shell of the person already logged in (`CONTINUE`) or just waits for it (`WAIT`); returns "logged out" or "the desktop was asked for" |
+
+Every session object - the login, the desktop, the console - belongs to
+the kernel, so `sessionk` can crash and be restarted without anyone
+noticing: the new one asks `SESSION_INFO` and picks up the login screen,
+the desktop or the console where they are.
+
+Policy is `sessionk`'s (`policy.c`, pure functions, checked by `sessionk
+--selftest`): the desktop is restarted after a crash or a kill from a task
+manager, at most 3 times in 60 s, then the session goes on at the console
+with the reason on the screen; a desktop that has not said ready within
+its start deadline (30 s) is stopped and counted as a failed start; the
+login screen is restarted the same way, and if it keeps failing the login
+is at the console from then on. Each decision is one log line
+(`sessionk: the desktop (process N) crashed: ...; restarting it`).
 
 ## 8. Tests
 
 - Phase A: kernel tests for each mechanism (handles, groups, spawn
-  rules, `WAIT` -1, adoption, the pid 1 refusals).
+  rules, `WAIT` -1, adoption, the pid 1 refusals):
+  `src/proc/service_test.c`.
 - Phase B: `initk --selftest` for the file parser, the graph and the
   state machine (time is given to it, so restart pauses and deadlines are
-  tested without waiting).
-- Phase D: fault-injection boots in QEMU - a service killed, a crash
-  loop, a start that hangs, a critical service missing, a broken service
-  file, a cycle - each checked against the policy and the log.
+  tested without waiting); `src/proc/service_cli_test.c` for the
+  `service` command and the `init` port's permission rules.
+- Phase C: `sessionk --selftest` (its policy), `securityk` replaced by
+  `initk` after a hang or a crash
+  (`security_service_that_hangs_or_crashes_is_stopped_and_replaced`),
+  and `src/session/session_test.c`: only the session manager may use
+  `SYS_SESSION`, and four runs of the real `sessionk` against a desktop
+  that crash-loops, fails to start, never says ready, or is ended from a
+  task manager three times - each must end at the console with the right
+  reason.
+- Phase D, fault injection: `src/proc/initk_run_test.c` runs the real
+  `initk` as process 1 (`initk --test DIR`: service files from a test
+  folder; it exits once every service has stopped instead of switching
+  the machine off) against services that crash in a loop, never say
+  ready, have a broken service file or a dependency cycle, and a critical
+  service that crash-loops or whose program is missing (the rescue
+  console must open with the reason); the order of start and the reverse
+  order of stop are checked from the log. `tests/hw-matrix.sh` boots the
+  whole system on 50-odd virtual machines and fails a case if a service
+  fails or the rescue console opens; its `rescue-initk-off` case boots
+  with `initk=off` and checks the rescue console and its login prompt.
+
+## 9. The rescue console
+
+When there is no working service manager the kernel's own console takes
+over, as root's login prompt on the screen and the serial line, with the
+reason above it. It opens when:
+
+- the boot menu said `initk=off` (no services this boot: for repairs);
+- `/bin/initk` is missing or can't start;
+- `initk` sends `INIT_RESCUE`, because a critical service failed for
+  good (`sessionk`, for one).
+
+The kernel takes the screen and the keyboard back from the program that
+had them, so a hung desktop can't hide it. Process 1 keeps running and
+keeps the other services; `service` and `shutdown` work from the rescue
+console as from a terminal.
+
+## 10. Status
+
+Phases A-D are done: the kernel starts `initk` as process 1, and `initk`
+starts and keeps `securityk` and `sessionk`; the kernel's keeper thread
+and its session thread are gone. Kept for later: socket activation,
+timers, resource limits per service, services from the disk (they come
+from the boot image only, so the hash check covers them).

@@ -119,8 +119,15 @@ WAIT_SYSCALL(sys_power)
     (void)a2; (void)a3; (void)a4; (void)a5;
     if (a1 != POWER_OFF && a1 != POWER_RESTART)
         return -EINVAL;
-    /* Only the program the user is looking at: a background program
-     * must not be able to switch the computer off. */
+    /* While process 1 runs, only it switches off (INIT_POWER; programs
+     * ask it on the "init" port, abi/init.h): the services must stop in
+     * order. Without one, only the program the user is looking at - a
+     * background program must not be able to switch the computer off. */
+    struct process *init = process_init_get();
+    if (init != NULL) {
+        process_put(init);
+        return -EPERM;
+    }
     if (!process_in_foreground(process_current()))
         return -EPERM;
     return power_request((unsigned)a1);

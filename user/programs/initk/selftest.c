@@ -535,7 +535,8 @@ static void test_order(void)
           wave[net] == 2 && wave[web] == 3, "start waves %u: %u %u %u %u %u", waves,
           wave[base], wave[lone], wave[log], wave[net], wave[web]);
     waves = initk_stop_waves(&reg, wave);
-    CHECK(waves == 3 && wave[web] == 1 && wave[log] == 1 && wave[lone] == 1 && wave[net] == 2 &&
+    /* At shutdown `after` is reversed too: log stops after web. */
+    CHECK(waves == 3 && wave[web] == 1 && wave[log] == 2 && wave[lone] == 1 && wave[net] == 2 &&
           wave[base] == 3, "stop waves %u: %u %u %u %u %u", waves, wave[web], wave[log],
           wave[lone], wave[net], wave[base]);
 
@@ -566,17 +567,21 @@ static void test_order(void)
     CHECK(!initk_may_start(&reg, web, now), "nothing starts during shutdown");
     CHECK(!initk_may_stop(&reg, base) && !initk_may_stop(&reg, net),
           "base and net are needed");
-    CHECK(initk_may_stop(&reg, web) && initk_may_stop(&reg, log) &&
-          initk_may_stop(&reg, lone), "web, log, lone may stop");
+    CHECK(initk_may_stop(&reg, web) && initk_may_stop(&reg, lone), "web, lone may stop");
+    CHECK(!initk_may_stop(&reg, log), "log waits: web starts after it, so stops before it");
     initk_on_stop_request(&reg.services[web], "shutdown", now, &st);
     CHECK(st.action == INITK_ACTION_TERMINATE && reg.services[web].run.state == INITK_STOPPING,
           "web stopping");
     CHECK(!initk_may_stop(&reg, net), "net waits while web is stopping");
     CHECK(initk_next_deadline(&reg) == now + 5000, "web's SIGKILL deadline");
     initk_on_exit(&reg.services[web], EXIT_KILLED, now + 10, &st);
-    CHECK(initk_may_stop(&reg, net), "net may stop once web has");
+    CHECK(initk_may_stop(&reg, net) && initk_may_stop(&reg, log),
+          "net and log may stop once web has");
     initk_on_stop_request(&reg.services[net], "shutdown", now, &st);
     initk_on_exit(&reg.services[net], 0, now, &st);
+    CHECK(!initk_may_stop(&reg, base), "base waits for log (after it)");
+    initk_on_stop_request(&reg.services[log], "shutdown", now, &st);
+    initk_on_exit(&reg.services[log], 0, now, &st);
     CHECK(initk_may_stop(&reg, base), "then base");
     CHECK(!initk_all_stopped(&reg), "not all stopped yet");
     for (int i = 0; i < (int)reg.count; i++) {
@@ -601,6 +606,21 @@ static void test_order(void)
     CHECK(!st.changed && !reg.services[first].run.wanted, "first: not wanted");
     CHECK(initk_may_start(&reg, second, 0), "second doesn't wait for a stopped first");
     CHECK(initk_may_start(&reg, third, 0), "nor third for needy, which waits for first");
+
+    /* Reversed `after` is for the shutdown only: root stopping a service
+     * does not wait for one that merely starts after it (that one keeps
+     * running). */
+    fresh();
+    add_with("early", "");
+    add_with("late", "after = [\"early\"]\n");
+    initk_prepare(&reg, "");
+    int early = initk_find(&reg, "early"), late = initk_find(&reg, "late");
+    initk_on_started(&reg.services[early], 30, 0, &st);
+    initk_on_started(&reg.services[late], 31, 0, &st);
+    CHECK(initk_may_stop(&reg, early), "early may stop alone while late runs");
+    initk_begin_shutdown(&reg);
+    CHECK(!initk_may_stop(&reg, early) && initk_may_stop(&reg, late),
+          "at shutdown: late first");
 
     /* A service waiting to restart holds nobody up, and waits its pause. */
     fresh();

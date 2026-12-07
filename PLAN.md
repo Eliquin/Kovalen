@@ -356,7 +356,7 @@ tests; most of it prepares Foundation 2's init (below):
    unmistakable warning. KTESTs for: no list, empty list, malformed list,
    a critical file changed, an optional file changed, a critical file
    missing, Secure Boot unknown, a firmware read that faults.
-4. **Boot stages**: named stages (early kernel, memory, CPUs, scheduler,
+4. 🟡 **Boot stages** (partly done with Foundation 2 item 1: from process 1 on, every service's start is a named, timed log line - `initk: <name>: <old> -> <new> (<why>)` - with a start deadline, and its failure has a class: critical -> rescue console, optional -> logged, the boot goes on degraded; the desktop's readiness is item 7. Still open: named stages with deadlines for the kernel's own part, before process 1, and the watchdog started earlier): named stages (early kernel, memory, CPUs, scheduler,
    core drivers, storage, file systems, security, login shown, desktop
    ready), each with its start and end time in the log, a deadline for
    the critical ones and a class for its failure - fatal (stop with a
@@ -378,7 +378,7 @@ tests; most of it prepares Foundation 2's init (below):
    the session watching only for the process to exit. "Started",
    "ready", "failed while starting" and "crashed after ready" are
    different events with different answers (retry, text login, restart).
-8. **Recovery that needs no desktop**: fixed boot menu entries for the
+8. 🟡 **Recovery that needs no desktop** (partly done with Foundation 2 item 1: the rescue console is the kernel's console on the screen and the serial line, with the reason above root's login; it opens with `initk=off`, when `initk` can't start, or when a critical service fails for good, and takes the screen and keyboard back from whatever had them; `service stop|start` switches a service off from it, `service.<name>=off` for a boot. Still open: the fixed boot menu entries, `fsck` and the hash check from it, resetting an account): fixed boot menu entries for the
    recovery options (K132: Limine's editor can't open our entries), and
    a rescue console reachable on the screen too, not only on the serial
    line (the K12 decision): logs, `fsck`, the hash check of the boot
@@ -388,7 +388,7 @@ tests; most of it prepares Foundation 2's init (below):
    could imitate. Plan a secure-attention key (Ctrl+Alt+Del, seen only
    by the kernel) that always brings up the system's own login surface,
    and password entry only there.
-10. **Fault-injection runs**: for each failure in items 3, 4 and 7 a test
+10. 🟡 **Fault-injection runs** (done for items 4 and 7 and the services: `src/proc/initk_run_test.c` runs the real `initk` against a crash loop, a service that never says ready, a broken service file, a dependency cycle, a critical service that crash-loops and one whose program is missing; `src/session/session_test.c` runs the real `sessionk` against a desktop that crash-loops, fails to start, never says ready or is ended from a task manager; `security_service_that_hangs_or_crashes_is_stopped_and_replaced`; the hw-matrix boots, among them `rescue-initk-off`. Each checks the policy's answer and the log line. Item 3's cases come with item 3): for each failure in items 3, 4 and 7 a test
    that causes it (QEMU options or boot options) and checks the result
    matches the policy - continue, continue degraded, text login, rescue
    console or a clean stop - and that the log says so.
@@ -407,7 +407,7 @@ timeline shows on the Legion; `make test` twice.
 (track K; owner's decision, December 2026: *the meat and potatoes first,
 done right from the start; the video player and other big apps wait
 until the kernel is hardened and fast*). After the Foundation:
-1. **Init and a service manager** (`initk`, process 1): one program
+1. ✅ **Init and a service manager** (`initk`, process 1) (done, phases A-D: the kernel starts only `/bin/initk`, as process 1, and panics with a report if it ends; `initk` reads `/res/services/*.conf`, starts `securityk` and `sessionk` in dependency order, restarts them within limits, fails a critical one to the rescue console (`INIT_RESCUE`), logs every state change, serves the `init` port and the `service` command, and stops everything in reverse order at shutdown - `SYS_POWER` is refused to every other program; the kernel's keeper and session threads are gone, the login loop is `sessionk` over `SYS_SESSION`. Tests: `initk --selftest`, `sessionk --selftest`, `service_test.c`, `service_cli_test.c`, `session_test.c`, `initk_run_test.c` (the real `initk` against crash loops, hangs, broken files, cycles, critical failures), the hw-matrix `rescue-initk-off` case. `docs/SERVICES.md`): one program
    started by the kernel starts every service from a description file
    (what, in which order, as which user, critical or optional, a start
    deadline), watches them, restarts one that crashes with a limit

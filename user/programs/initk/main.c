@@ -12,12 +12,14 @@
  *
  * Anything else is a usage error (exit 2).
  *
- * Without arguments initk will be process 1: the kernel starts it at the
- * end of the boot and it runs the services (SERVICES.md section 2). That
- * event loop is written on top of the kernel's phase-A mechanisms
- * (process handles, SYS_INIT, ...) and is not part of this program yet,
- * so for now it says so and exits 2. This is the boundary between the
- * policy here and the loop to come, not a stand-in for either.
+ * For the kernel tests (src/proc/initk_run_test.c), process 1 only:
+ *   initk --test DIR     run the services in DIR; at a power request, stop
+ *                        them all in order, then exit 0 instead of
+ *                        switching off.
+ *
+ * Without arguments initk is process 1: the kernel starts it at the end
+ * of the boot and it runs the services (SERVICES.md section 2; loop.c).
+ * Started by anyone else that way, it says so and exits 2.
  */
 #include "initk.h"
 
@@ -154,12 +156,16 @@ int main(int argc, char **argv)
         return initk_selftest();
     if (argc == 3 && strcmp(argv[1], "--check") == 0)
         return check(argv[2]);
-    if (argc == 1) {
-        /* The boundary described at the top: process-1 mode comes with
-         * the event loop. */
-        printf("initk: process-1 mode (running the services) is not built yet; "
-               "use --check or --selftest\n");
-        return 2;
+    bool test = argc == 3 && strcmp(argv[1], "--test") == 0;
+    if (argc == 1 || test) {
+        /* Process 1 (loop.c). Anyone else is told so: the kernel refuses
+         * SYS_INIT to every other process. */
+        char probe[2];
+        if (init_boot_options(probe, sizeof probe) == -EPERM) {
+            printf("initk: only process 1 runs the services; use --check or --selftest\n");
+            return 2;
+        }
+        return initk_process_one(test ? argv[2] : INITK_SERVICES_DIR, test);
     }
     return usage();
 }

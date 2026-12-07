@@ -20,4 +20,14 @@ _Noreturn void power_restart_now(void);
  * 0, -EINVAL (unknown action), -EBUSY (already shutting down), -ENOMEM. */
 int power_request(unsigned action);
 
+/*
+ * The kernel shell's `shutdown` and `reboot`: while initk (process 1)
+ * runs, it is asked first (INIT_MSG_POWER from the kernel, sender 0), so
+ * the services stop in order; if it hasn't switched off within
+ * POWER_INIT_GRACE_MS (it stops services for at most 60 s), or isn't
+ * running, the kernel does it itself. Never returns.
+ */
+#define POWER_INIT_GRACE_MS 75000
+_Noreturn void power_from_console(unsigned action);
+
 #endif

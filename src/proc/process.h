@@ -252,6 +252,10 @@ struct process {
     int64_t            group;
     /* Started with SPAWN_SESSION_MANAGER (docs/SERVICES.md section 7). */
     bool               session_manager;
+    /* A service: started by process 1, or by a service - but not what
+     * the session manager starts for the person (the login screen, the
+     * desktop). A logout ends everything else (session/session.c). */
+    bool               service;
     /* A child of it ended (SYS_WAIT with pid -1 waits here). Under the
      * process lock. */
     struct wait_queue  child_waiters;
@@ -514,6 +518,8 @@ struct process *process_init_get(void);
 /* May nobody end or signal `p` (process 1, the protected security
  * service)? The one question every "stop it" path asks. */
 bool process_unstoppable(const struct process *p);
+/* Is `p` a service (struct process: service)? */
+bool process_is_service(const struct process *p);
 
 /* SYS_WAIT with pid -1 (abi/syscall.h): wait for any child of `me` to
  * end. 0 with a NEW reference to it in *child (still a zombie - the

@@ -44,6 +44,7 @@
 #include "abi/stats.h"
 #include "abi/hwinfo.h"
 #include "abi/process.h"
+#include "abi/session.h"
 #include "abi/errno.h"
 #include "abi/exceptions.h"
 #include "lib/errno.h"         /* error_name() */
@@ -499,10 +500,18 @@ static inline int display_present(int handle, const struct display_frame *frame,
  * Returns how many entries have a non-zero `ready`, 0 on timeout. */
 static inline long handle_wait(struct handle_wait *items, size_t count, uint64_t timeout_ms)
 { return syscall3(SYS_HANDLE_WAIT, items, count, timeout_ms); }
-/* Stop every program, save all data and switch off (POWER_OFF) or
- * restart (POWER_RESTART). Only the foreground program may. On success
- * this program is stopped too, a moment later. */
-static inline int power(unsigned action)
+/* Stop every service and program, save all data and switch off
+ * (POWER_OFF) or restart (POWER_RESTART). The request goes to initk,
+ * process 1, which decides (root, or the program in the foreground: the
+ * person at the machine) and stops the services in order
+ * (docs/SERVICES.md section 2, rule 5). Only when initk is not running at
+ * all (a rescue boot) is the kernel asked directly. -EINVAL for any other
+ * action, without asking anyone. On success this program is stopped too,
+ * a moment later. In init_client.c. */
+int power(unsigned action);
+/* The system call itself: the kernel refuses it to everyone but process
+ * 1 while initk runs. Programs use power(). */
+static inline int power_syscall(unsigned action)
 { return (int)syscall1(SYS_POWER, action); }
 /* Memory, uptime, programs and log problems (struct system_info). */
 static inline int system_info(struct system_info *out)
@@ -817,6 +826,10 @@ static inline long process_group_count(int64_t group)
 static inline int64_t wait_any(int *code, unsigned flags)
 { return syscall3(SYS_WAIT, -1, code, flags); }
 
+/* The session manager only (abi/session.h): SYS_SESSION. */
+static inline long session_call(unsigned op, uint64_t a, uint64_t b)
+{ return syscall3(SYS_SESSION, op, a, b); }
+
 /* Process 1 only (-EPERM for everyone else). */
 static inline int init_log(unsigned level, const char *line)
 { return (int)syscall4(SYS_INIT, INIT_LOG, level, line, strlen(line)); }
@@ -824,6 +837,8 @@ static inline int init_power(unsigned action)
 { return (int)syscall2(SYS_INIT, INIT_POWER, action); }
 static inline long init_boot_options(char *out, size_t capacity)
 { return syscall3(SYS_INIT, INIT_BOOT_OPTIONS, out, capacity); }
+static inline int init_rescue(const char *reason)
+{ return (int)syscall3(SYS_INIT, INIT_RESCUE, reason, strlen(reason)); }
 
 /* ---------------------------------------------------------------------------
  * Small helpers (util.c)

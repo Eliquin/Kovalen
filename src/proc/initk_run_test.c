@@ -1,0 +1,396 @@
+/*
+ * initk_run_test.c - initk as process 1, for real: `initk --test DIR`
+ * started with SPAWN_INIT, on service files the test writes - including
+ * broken ones on purpose (fault injection): a service that crashes over
+ * and over, one that never says it is ready, a file that isn't one, a
+ * cycle, a critical service that fails for good (the rescue console),
+ * and the protected security service, which nobody but a shutdown stops.
+ * Every run ends with a power request from the kernel, as the console's
+ * `shutdown` sends it: initk stops the services in order, then (--test)
+ * exits instead of switching off. The test hook hears process 1 end
+ * instead of the panic.
+ *
+ * What initk did is read back from the kernel log, after a marker line
+ * each run writes first.
+ */
+#include <stdint.h>
+#include "proc/process.h"
+#include "proc/port.h"
+#include "fs/vfs.h"
+#include "session/session.h"
+#include "drivers/timer.h"
+#include "sched/thread.h"
+#include "mm/kheap.h"
+#include "lib/klog.h"
+#include "lib/string.h"
+#include "lib/format.h"
+#include "lib/errno.h"
+#include "abi/init.h"
+#include "security/security.h"
+#include "test/ktest.h"
+
+#define DIR       "/tmp/ktinitk"
+#define LOG_SIZE  (96 * 1024)
+
+/* --------------------------------------------------------- the files -- */
+
+static void put_file(const char *name, const char *text)
+{
+    char path[FILE_PATH_MAX];
+    ksnprintf(path, sizeof path, "%s/%s", DIR, name);
+    struct vfs_file *f;
+    if (vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f) == 0) {
+        vfs_write(f, text, strlen(text));
+        vfs_close(f);
+    }
+}
+
+static void fresh_dir(void)
+{
+    struct vfs_file *dir;
+    struct file_entry entry;
+    char path[FILE_PATH_MAX];
+    while (vfs_open(DIR, FILE_READ | FILE_DIRECTORY, &dir) == 0) {
+        int r = vfs_readdir(dir, &entry);
+        vfs_close(dir);
+        if (r <= 0)
+            break;
+        ksnprintf(path, sizeof path, "%s/%s", DIR, entry.name);
+        if (vfs_unlink(path) < 0)
+            break;
+    }
+    vfs_mkdir(DIR);
+}
+
+static void remove_dir(void)
+{
+    fresh_dir();
+    vfs_rmdir(DIR);
+}
+
+/* A service file: `lines` after the [service] header. */
+static void service(const char *name, const char *lines)
+{
+    char text[1024], file[64];
+    ksnprintf(text, sizeof text, "[service]\nuser = \"root\"\n%s", lines);
+    ksnprintf(file, sizeof file, "%s.conf", name);
+    put_file(file, text);
+}
+
+/* -------------------------------------------------------- the log -- */
+
+static char *log_text;
+static unsigned run_number;
+static char marker[48];
+
+/* The log since this run's marker ("" if it can't be read). */
+static const char *log_since(void)
+{
+    if (log_text == NULL)
+        log_text = kmalloc(LOG_SIZE);
+    if (log_text == NULL)
+        return "";
+    klog_history_text(log_text, LOG_SIZE);
+    const char *at = NULL;
+    for (const char *p = strstr(log_text, marker); p != NULL; p = strstr(p + 1, marker))
+        at = p;                         /* the last one: this run's */
+    return at != NULL ? at : "";
+}
+
+static bool seen(const char *text)
+{
+    return strstr(log_since(), text) != NULL;
+}
+
+/* Wait up to `ms` until `text` is in the log. */
+static bool wait_seen(const char *text, uint64_t ms)
+{
+    uint64_t end = timer_uptime_ms() + ms;
+    while (!seen(text)) {
+        if (timer_uptime_ms() > end)
+            return false;
+        thread_sleep_ms(50);
+    }
+    return true;
+}
+
+/* Does `first` appear in the log before `second` (both present)? */
+static bool before(const char *first, const char *second)
+{
+    const char *text = log_since();
+    const char *a = strstr(text, first), *b = strstr(text, second);
+    return a != NULL && b != NULL && a < b;
+}
+
+/* ------------------------------------------------------- process 1 -- */
+
+static volatile bool init_ended;
+static volatile int init_code;
+
+static void init_hook(int code)
+{
+    init_code = code;
+    __atomic_store_n(&init_ended, true, __ATOMIC_RELEASE);
+}
+
+static struct process *start_initk(void)
+{
+    ksnprintf(marker, sizeof marker, "ktest: initk run %u", ++run_number);
+    klog_info("%s", marker);
+    init_ended = false;
+    init_code = -1;
+    process_init_test_hook(init_hook);
+    const char *argv[] = { "initk", "--test", DIR };
+    struct process *p;
+    if (process_spawn_flags("initk", argv, 3, NULL, "/", SPAWN_INIT | SPAWN_NEW_GROUP, &p) < 0)
+        return NULL;
+    return p;
+}
+
+/* The power request, as the kernel console sends it. */
+static int ask_power(void)
+{
+    struct port *port = NULL;
+    for (int i = 0; i < 100 && (port = port_lookup(INIT_PORT_NAME)) == NULL; i++)
+        thread_sleep_ms(20);
+    if (port == NULL)
+        return -ENOENT;
+    struct init_request rq;
+    memset(&rq, 0, sizeof rq);
+    rq.op = INIT_MSG_POWER;
+    rq.arg = POWER_OFF;
+    int err = port_send(port, &rq, sizeof rq, 0, NULL, 0);
+    kobject_put(&port->object);
+    return err;
+}
+
+/* Shut it down and collect it. initk's exit code (0: every service
+ * stopped), or -1 if it did not end within `ms` (then it is forgotten
+ * as process 1 and killed, so nothing is left for the next test). */
+static int stop_initk(struct process *p, uint64_t ms)
+{
+    int asked = ask_power();
+    int code = -1;
+    if (asked < 0 || process_wait(p, &code, false, timer_deadline_ms(ms)) < 0) {
+        process_init_test_forget();
+        process_kill(p);
+        process_wait(p, NULL, false, WAIT_FOREVER);
+        code = -1;
+    }
+    process_release(p);
+    process_init_test_hook(NULL);
+    return code;
+}
+
+/* ------------------------------------------------------------ tests -- */
+
+KTEST(initk_starts_services_in_order_and_stops_them_in_reverse)
+{
+    fresh_dir();
+    service("ktbase", "program = \"spin\"\narguments = [\"sleep\"]\nrestart = \"always\"\n");
+    service("kttop", "program = \"spin\"\narguments = [\"sleep\"]\nneeds = [\"ktbase\"]\n");
+    service("ktlate", "program = \"spin\"\narguments = [\"sleep\"]\nafter = [\"ktbase\"]\n");
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool both = wait_seen("initk: kttop: starting -> ready", 5000);
+    bool order = before("initk: ktbase: starting -> ready", "initk: kttop: stopped -> starting");
+    bool after_order = wait_seen("initk: ktlate: starting -> ready", 5000) &&
+                       before("initk: ktbase: starting -> ready", "initk: ktlate: stopped -> starting");
+    int code = stop_initk(init, 20000);
+    bool stop_order = before("initk: kttop: stopping", "initk: ktbase: stopping");
+    bool after_stop = before("initk: ktlate: stopping -> stopped", "initk: ktbase: ready -> stopping");
+    bool all = seen("initk: every service stopped");
+    remove_dir();
+
+    KCHECK(both);
+    KCHECK(order);                      /* needs: after it is ready */
+    KCHECK(after_order);                /* after: once it finished starting */
+    KCHECK_EQ(code, 0);
+    KCHECK(stop_order);                 /* the reverse at shutdown */
+    KCHECK(after_stop);                 /* after too: ktlate is gone first */
+    KCHECK(all);
+    KCHECK(init_ended);
+    KCHECK_EQ(init_code, 0);
+}
+
+KTEST(initk_gives_up_on_a_service_that_keeps_crashing_and_carries_on)
+{
+    fresh_dir();
+    service("ktcrash", "program = \"crashme\"\narguments = [\"null\"]\nrestart = \"always\"\n"
+                       "restart_limit = 2\nrestart_window = 60\n");
+    service("ktfine", "program = \"spin\"\narguments = [\"sleep\"]\n");
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool failed = wait_seen("ktcrash: ready -> failed", 10000);
+    bool restarted = seen("ktcrash: waiting to restart -> starting");
+    bool fine = seen("initk: ktfine: starting -> ready");
+    bool no_rescue = !session_rescue_active();
+    int code = stop_initk(init, 20000);
+    remove_dir();
+
+    KCHECK(failed);
+    KCHECK(restarted);                  /* restarted before it gave up */
+    KCHECK(fine);                       /* the others carry on */
+    KCHECK(no_rescue);                  /* not critical: no rescue */
+    KCHECK_EQ(code, 0);                 /* initk itself is fine */
+}
+
+KTEST(initk_fails_a_service_that_never_says_it_is_ready)
+{
+    fresh_dir();
+    service("kthang", "program = \"spin\"\narguments = [\"sleep\"]\nready = \"notify\"\n"
+                      "start_timeout = 1\nrestart = \"never\"\n");
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    uint64_t t0 = timer_uptime_ms();
+    bool failed = wait_seen("initk: kthang: starting -> ", 6000) &&
+                  wait_seen("-> failed", 6000);
+    uint64_t took = timer_uptime_ms() - t0;
+    int code = stop_initk(init, 20000);
+    remove_dir();
+
+    KCHECK(failed);
+    KCHECK(took >= 900);                /* at its deadline, not before */
+    KCHECK_EQ(code, 0);
+}
+
+KTEST(initk_reports_broken_files_and_cycles_and_starts_the_rest)
+{
+    fresh_dir();
+    put_file("ktbroken.conf", "this is not a service file\n[service\n");
+    service("ktcyca", "program = \"spin\"\narguments = [\"sleep\"]\nneeds = [\"ktcycb\"]\n");
+    service("ktcycb", "program = \"spin\"\narguments = [\"sleep\"]\nneeds = [\"ktcyca\"]\n");
+    service("ktgood", "program = \"spin\"\narguments = [\"sleep\"]\n");
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool good = wait_seen("initk: ktgood: starting -> ready", 5000);
+    bool broken = seen("ktbroken.conf");
+    bool cycle_a = seen("initk: ktcyca is not started");
+    bool cycle_b = seen("initk: ktcycb is not started");
+    bool never_a = !seen("initk: ktcyca: stopped -> starting");
+    int code = stop_initk(init, 20000);
+    remove_dir();
+
+    KCHECK(good);
+    KCHECK(broken);
+    KCHECK(cycle_a);
+    KCHECK(cycle_b);
+    KCHECK(never_a);
+    KCHECK_EQ(code, 0);
+}
+
+KTEST(a_critical_service_that_fails_for_good_opens_the_rescue_console)
+{
+    fresh_dir();
+    service("ktcrit", "program = \"crashme\"\narguments = [\"null\"]\ncritical = true\n"
+                      "restart = \"always\"\nrestart_limit = 1\nrestart_window = 60\n");
+    KCHECK(!session_rescue_active());
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool rescue = false;
+    for (int i = 0; i < 200 && !rescue; i++) {
+        rescue = session_rescue_active();
+        thread_sleep_ms(50);
+    }
+    bool said = wait_seen("Rescue: THE RESCUE CONSOLE TAKES OVER", 2000);
+    bool why = seen("ktcrit");
+    int code = stop_initk(init, 20000);
+    session_test_forget();              /* the rescue console too */
+    remove_dir();
+
+    KCHECK(rescue);
+    KCHECK(said);
+    KCHECK(why);
+    KCHECK_EQ(code, 0);                 /* process 1 keeps running */
+    KCHECK(!session_rescue_active());
+}
+
+KTEST(a_critical_service_that_cannot_start_opens_the_rescue_console)
+{
+    fresh_dir();
+    service("ktmiss", "program = \"no-such-program\"\ncritical = true\n");
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool rescue = false;
+    for (int i = 0; i < 100 && !rescue; i++) {
+        rescue = session_rescue_active();
+        thread_sleep_ms(50);
+    }
+    bool why = wait_seen("critical service ktmiss", 2000);
+    int code = stop_initk(init, 20000);
+    session_test_forget();
+    remove_dir();
+
+    KCHECK(rescue);
+    KCHECK(why);
+    KCHECK_EQ(code, 0);
+    KCHECK(!session_rescue_active());
+}
+
+/* Run a program as the kernel's console does (root); its exit code. */
+static int run_program(const char *const *argv, size_t argc)
+{
+    struct process *p;
+    if (process_spawn(argv[0], argv, argc, NULL, &p) < 0)
+        return -1;
+    int code = -1;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    return code;
+}
+
+/*
+ * S4 under initk: root may not stop or restart the protected security
+ * service through initk - only a shutdown stops it, and promptly (the
+ * kernel lets process 1's SIGTERM reach it), not after initk's SIGKILL
+ * deadline.
+ */
+KTEST(initk_stops_the_protected_security_service_only_at_shutdown)
+{
+    bool failed_before = security_service_failed();
+    uint32_t restarts_before = security_service_restarts();
+    fresh_dir();
+    service("securityk", "program = \"securityk\"\nprotected = true\nrestart = \"always\"\n");
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool ready = wait_seen("initk: securityk: starting -> ready", 5000);
+    bool running = ready && security_service_running(NULL);
+    const char *stop[] = { "service", "stop", "securityk" };
+    const char *restart[] = { "service", "restart", "securityk" };
+    int stop_code = run_program(stop, 3);
+    int restart_code = run_program(restart, 3);
+    bool still = security_service_running(NULL) && !seen("initk: securityk: ready -> stopping");
+    uint64_t t0 = timer_uptime_ms();
+    int code = stop_initk(init, 20000);
+    uint64_t took = timer_uptime_ms() - t0;
+    bool stopped = seen("initk: securityk: stopping -> stopped");
+    bool no_kill = !seen("initk: securityk: still running");
+    bool down = !security_service_running(NULL);
+    security_service_test_restore(failed_before, restarts_before);
+    remove_dir();
+
+    KCHECK(ready);
+    KCHECK(running);                    /* protected, as the kernel sees it */
+    KCHECK_EQ(stop_code, 1);            /* refused, root included */
+    KCHECK_EQ(restart_code, 1);
+    KCHECK(still);
+    KCHECK_EQ(code, 0);
+    KCHECK(stopped);
+    KCHECK(no_kill);                    /* SIGTERM reached it */
+    KCHECK(took < 4000);
+    KCHECK(down);
+}

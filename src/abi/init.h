@@ -1,0 +1,114 @@
+/*
+ * abi/init.h - the "init" port: how programs talk to initk, process 1
+ * (docs/SERVICES.md section 6). Shared by initk, the `service` command,
+ * the desktop's power menu and the System Monitor.
+ *
+ * A request is one struct init_request message to the port named "init"
+ * (only process 1 may publish it: SYS_PORT_PUBLISH refuses everyone else,
+ * so whoever answers there IS process 1). A request that wants an answer
+ * attaches a port of the asker's (RIGHT_SEND|RIGHT_TRANSFER) to the
+ * message; the answer, one struct init_reply, comes back on it. initk
+ * learns who asks from the kernel (port_message_info.sender_pid), never
+ * from the message, and checks that asker's account and foreground state
+ * itself.
+ *
+ * OPERATIONS
+ *   INIT_MSG_READY      "I am ready": from any process of a starting
+ *                       `ready = notify` service's group. No answer
+ *                       needed (one is sent if a port is attached).
+ *   INIT_MSG_LIST       anyone: the services from index `arg` on, as many
+ *                       as fit (reply.count of reply.total).
+ *   INIT_MSG_STATUS     anyone: service `name` in detail.
+ *   INIT_MSG_START      root: start `name` (a failed one starts afresh).
+ *   INIT_MSG_STOP       root: stop `name`; it stays stopped.
+ *   INIT_MSG_RESTART    root: stop `name` and start it again.
+ *   INIT_MSG_POWER      root, or the program in the foreground (the person
+ *                       at the machine): `arg` = POWER_OFF or
+ *                       POWER_RESTART. initk answers 0 at once, then stops
+ *                       every service in order and switches off.
+ *
+ * reply.result is 0 or a negative error: -EPERM (not allowed), -ENOENT (no
+ * such service), -EINVAL (a bad request), -EBUSY (shutting down already),
+ * -EALREADY (START of a running service, STOP of a stopped one).
+ */
+#ifndef ABI_INIT_H
+#define ABI_INIT_H
+
+#include <stdint.h>
+
+#define INIT_PORT_NAME          "init"
+
+#define INIT_MSG_READY          1u
+#define INIT_MSG_LIST           2u
+#define INIT_MSG_STATUS         3u
+#define INIT_MSG_START          4u
+#define INIT_MSG_STOP           5u
+#define INIT_MSG_RESTART        6u
+#define INIT_MSG_POWER          7u
+
+#define INIT_SERVICE_NAME_SIZE  32      /* 31 characters and the '\0'          */
+
+struct init_request {
+    uint32_t op;                        /* INIT_MSG_*                         */
+    uint32_t arg;                       /* LIST: first index; POWER: POWER_*  */
+    char     name[INIT_SERVICE_NAME_SIZE];
+};
+_Static_assert(sizeof(struct init_request) == 40, "struct init_request is ABI");
+
+/* A service's state (initk's states, docs/SERVICES.md section 5). */
+#define INIT_STATE_STOPPED      0u
+#define INIT_STATE_STARTING     1u
+#define INIT_STATE_READY        2u
+#define INIT_STATE_STOPPING     3u
+#define INIT_STATE_WAITING      4u      /* waiting to restart                 */
+#define INIT_STATE_FAILED       5u
+
+/* init_service_brief.flags and init_service_status.flags. */
+#define INIT_SERVICE_CRITICAL   (1u << 0)
+#define INIT_SERVICE_PROTECTED  (1u << 1)
+#define INIT_SERVICE_SESSION    (1u << 2)   /* role = "session"               */
+#define INIT_SERVICE_LEFT_OUT   (1u << 3)   /* not part of this boot (why says why) */
+#define INIT_SERVICE_WANTED     (1u << 4)   /* should be running              */
+#define INIT_SERVICE_EXITED     (1u << 5)   /* last_exit is valid             */
+
+/* One line of a LIST answer. */
+struct init_service_brief {
+    char     name[INIT_SERVICE_NAME_SIZE];
+    uint8_t  state;                     /* INIT_STATE_*                       */
+    uint8_t  flags;                     /* INIT_SERVICE_*                     */
+    uint16_t reserved;
+    uint32_t restarts;
+};
+_Static_assert(sizeof(struct init_service_brief) == 40, "struct init_service_brief is ABI");
+
+/* A STATUS answer. */
+struct init_service_status {
+    char     name[INIT_SERVICE_NAME_SIZE];
+    char     description[64];           /* cut to fit                         */
+    char     why[64];                   /* why it is in this state, cut       */
+    int64_t  pid;                       /* its first process; 0 none          */
+    uint64_t since_ms;                  /* uptime when it entered the state   */
+    uint32_t restarts;
+    int32_t  last_exit;                 /* INIT_SERVICE_EXITED: as SYS_WAIT gives it */
+    uint8_t  state;
+    uint8_t  flags;
+    uint16_t reserved;
+    uint32_t reserved2;
+};
+_Static_assert(sizeof(struct init_service_status) == 192, "struct init_service_status is ABI");
+
+#define INIT_LIST_PAGE          6       /* briefs in one LIST answer          */
+
+struct init_reply {
+    int32_t  result;                    /* 0 or a negative error              */
+    uint32_t op;                        /* the request's                      */
+    uint32_t count;                     /* LIST: briefs in this answer        */
+    uint32_t total;                     /* LIST: services in all              */
+    union {
+        struct init_service_brief  list[INIT_LIST_PAGE];
+        struct init_service_status status;
+    };
+};
+_Static_assert(sizeof(struct init_reply) <= 256, "an init_reply fits one port message");
+
+#endif

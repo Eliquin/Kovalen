@@ -24,7 +24,10 @@
  * NVMe health (the kernel answers from its own copy unless a second has
  * passed), interrupts; the ordinary statistics calls. At most once per
  * refresh interval (default 1 s); the system information every 5 s and
- * the kernel log every 10 s.
+ * the kernel log every 10 s. The services are two or three messages to
+ * initk (its list a page at a time, and the selected one's details), at
+ * most once a second, and again at once when the window selects another
+ * service.
  */
 #include "sysmon.h"
 
@@ -219,6 +222,18 @@ static struct memory_stats memory;
 static bool memory_valid;
 static bool am_root, identity_known;
 static uint64_t sample_count;
+
+/* The services: initk's last answers, copied into every snapshot. */
+#define SERVICES_EVERY_MS 1000
+static struct init_service_brief services[SERVICES_MAX];
+static uint32_t service_count, service_total;
+static int services_error;
+static bool services_read;
+static uint64_t services_ms;
+static char service_wanted[INIT_SERVICE_NAME_SIZE];     /* under the lock */
+static char service_asked[INIT_SERVICE_NAME_SIZE];      /* what detail is of */
+static struct init_service_status service_detail;
+static int service_detail_error;
 
 /* Program trends. */
 #define TRACK_PROCS 64
@@ -1092,6 +1107,51 @@ static void build_unreadable(struct snapshot *s)
               "not read: no register reliable without ACPI");
 }
 
+/* ------------------------------------------------------------ services -- */
+
+/* Ask initk for the list and the selected service, unless that was done
+ * less than a second ago for the same selection. Without initk (-ENOENT:
+ * no process 1) the snapshot says so and the page explains it. */
+static void read_services(uint64_t now)
+{
+    char wanted[INIT_SERVICE_NAME_SIZE];
+    mutex_lock(&lock);
+    memcpy(wanted, service_wanted, sizeof wanted);
+    mutex_unlock(&lock);
+    bool other = strcmp(wanted, service_asked) != 0;
+    if (services_read && !other && now - services_ms < SERVICES_EVERY_MS)
+        return;
+    size_t total = 0;
+    int n = init_client_list(services, SERVICES_MAX, &total);
+    services_error = n < 0 ? n : 0;
+    service_count = n < 0 ? 0 : (uint32_t)n;
+    service_total = n < 0 ? 0 : (uint32_t)(total > UINT32_MAX ? UINT32_MAX : total);
+    memcpy(service_asked, wanted, sizeof service_asked);
+    if (wanted[0] == '\0')
+        service_detail_error = -ENOENT;
+    else if (n < 0)
+        service_detail_error = n;
+    else
+        service_detail_error = init_client_status(wanted, &service_detail);
+    if (service_detail_error < 0)
+        memset(&service_detail, 0, sizeof service_detail);
+    services_read = true;
+    services_ms = now;
+}
+
+static void copy_services(struct snapshot *s)
+{
+    s->services_read = services_read;
+    s->services_error = services_error;
+    s->services_ms = services_ms;
+    s->service_count = service_count;
+    s->service_total = service_total;
+    memcpy(s->services, services, sizeof services[0] * service_count);
+    memcpy(s->service_asked, service_asked, sizeof s->service_asked);
+    s->service_detail_error = service_detail_error;
+    s->service_detail = service_detail;
+}
+
 /* ------------------------------------------------- publish and sample -- */
 
 struct snapshot *snapshot_begin_write(void)
@@ -1162,6 +1222,7 @@ static void take_sample(bool reset)
 {
     uint64_t start = uptime_ms();
     read_raw(start);
+    read_services(start);
     sample_count++;
     struct snapshot *s = snapshot_begin_write();
     /* Everything but the per-sensor arrays is rewritten; the arrays are
@@ -1198,6 +1259,7 @@ static void take_sample(bool reset)
     build_interrupts(s, &storm_line, &storm_rate, storm_name);
     build_watchdog(s);
     build_unreadable(s);
+    copy_services(s);
     finalize(s, reset);
 
     /* Diagnostics. */
@@ -1497,6 +1559,14 @@ void sampler_refresh_inventory(void)
 {
     mutex_lock(&lock);
     inventory_wanted = true;
+    poke_sampler();
+    mutex_unlock(&lock);
+}
+
+void sampler_select_service(const char *name)
+{
+    mutex_lock(&lock);
+    strlcpy(service_wanted, name != NULL ? name : "", sizeof service_wanted);
     poke_sampler();
     mutex_unlock(&lock);
 }
