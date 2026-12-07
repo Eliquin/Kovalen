@@ -8,6 +8,7 @@
 #include "input/keymap.h"
 #include "input/scancode.h"
 #include "input/tty.h"
+#include "drivers/keyboard.h"
 #include "drivers/mouse.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
@@ -479,10 +480,13 @@ out:
 
 /* ------------------------------------------- pointer configuration -- */
 
-/* Everything back as it was at boot: speed 100 %, no flags. */
+/* Everything back as it was at boot: speed 100 %, no flags, the
+ * default key repeat. */
 static void config_reset(void)
 {
-    struct input_config c = { .pointer_speed = INPUT_SPEED_DEFAULT };
+    struct input_config c = { .pointer_speed = INPUT_SPEED_DEFAULT,
+                              .repeat_delay_ms = INPUT_REPEAT_DELAY_DEFAULT,
+                              .repeat_rate = INPUT_REPEAT_RATE_DEFAULT };
     input_set_config(&c);
 }
 
@@ -502,7 +506,15 @@ static void config_body(struct ktest_context *ktest_ctx, struct input_client *cl
     KCHECK_EQ(input_set_config(&bad), -EINVAL);
     bad = (struct input_config){ .pointer_speed = 100, .flags = 1u << 7 };
     KCHECK_EQ(input_set_config(&bad), -EINVAL);
-    bad = (struct input_config){ .pointer_speed = 100, .reserved = { 0, 1 } };
+    bad = (struct input_config){ .pointer_speed = 100, .reserved = 1 };
+    KCHECK_EQ(input_set_config(&bad), -EINVAL);
+    bad = (struct input_config){ .pointer_speed = 100, .repeat_delay_ms = 500 };
+    KCHECK_EQ(input_set_config(&bad), -EINVAL);     /* one of the two: no */
+    bad = (struct input_config){ .pointer_speed = 100, .repeat_delay_ms = 200,
+                                 .repeat_rate = 20 };
+    KCHECK_EQ(input_set_config(&bad), -EINVAL);
+    bad = (struct input_config){ .pointer_speed = 100, .repeat_delay_ms = 500,
+                                 .repeat_rate = 31 };
     KCHECK_EQ(input_set_config(&bad), -EINVAL);
     struct input_config now;
     input_get_config(&now);
@@ -586,6 +598,51 @@ out:
     input_reset_state();
     kfree(client);
     kfree(ev);
+}
+
+KTEST(input_key_repeat_and_layout_are_configurable)
+{
+    config_reset();
+    struct input_config c, now;
+    input_get_config(&now);
+    KCHECK_EQ(now.repeat_delay_ms, INPUT_REPEAT_DELAY_DEFAULT);
+    KCHECK_EQ(now.repeat_rate, INPUT_REPEAT_RATE_DEFAULT);
+    uint32_t delay, interval;
+    input_repeat_timing(&delay, &interval);
+    KCHECK_EQ(delay, 500);
+    KCHECK_EQ(interval, 50);
+
+    /* Set: what USB keyboards use at once. */
+    c = (struct input_config){ .pointer_speed = 100, .repeat_delay_ms = 250,
+                               .repeat_rate = 30 };
+    KCHECK_EQ(input_set_config(&c), 0);
+    input_repeat_timing(&delay, &interval);
+    KCHECK_EQ(delay, 250);
+    KCHECK_EQ(interval, 33);
+    /* A program that only changes the pointer (both 0) leaves it. */
+    c = (struct input_config){ .pointer_speed = 150 };
+    KCHECK_EQ(input_set_config(&c), 0);
+    input_get_config(&now);
+    KCHECK_EQ(now.pointer_speed, 150);
+    KCHECK_EQ(now.repeat_delay_ms, 250);
+    KCHECK_EQ(now.repeat_rate, 30);
+    config_reset();
+
+    /* The PS/2 byte: delay in bits 5-6, the closest rate in 0-4. */
+    KCHECK_EQ(keyboard_typematic_byte(500, 20), 0x24);  /* what it starts with */
+    KCHECK_EQ(keyboard_typematic_byte(250, 30), 0x00);
+    KCHECK_EQ(keyboard_typematic_byte(1000, 2), 0x7F);
+    KCHECK_EQ(keyboard_typematic_byte(750, 10) >> 5, 2);
+    KCHECK_EQ(keyboard_typematic_byte(750, 10) & 31, 0x0C);     /* 10.0 per second */
+
+    /* The layout, by name, as `keymap` does. */
+    char before[INPUT_LAYOUT_NAME_MAX];
+    strlcpy(before, keymap_name(input_layout()), sizeof before);
+    KCHECK_EQ(input_set_layout("de"), 0);
+    KCHECK_STR_EQ(keymap_name(input_layout()), "de");
+    KCHECK_EQ(input_set_layout("no-such-layout"), -ENOENT);
+    KCHECK_STR_EQ(keymap_name(input_layout()), "de");
+    KCHECK_EQ(input_set_layout(before), 0);
 }
 
 KTEST(input_configuration_belongs_to_the_person_logged_in)

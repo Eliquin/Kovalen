@@ -114,6 +114,8 @@ struct saved_network {
     uint8_t ssid[NET_WIFI_SSID_MAX];
     uint8_t ssid_len;
     bool    open;
+    bool    no_auto;                    /* joined only when asked to       */
+    uint8_t priority;                   /* 0-15: the highest in range wins */
     uint8_t pmk[WPA_PMK_LEN];
 };
 
@@ -167,6 +169,9 @@ static struct {
     size_t target_ssid_len;
     uint8_t pmk[WPA_PMK_LEN];
     bool has_pmk, save_on_success, want_connected, was_connected;
+    /* "Disconnect" was asked for: no joining by itself until a connect is
+     * asked for again or the radio comes back on (NET_WIFI_DISCONNECT). */
+    bool auto_paused;
     unsigned reconnects;
     uint64_t reconnect_at, next_auto_scan, next_store_try;
     uint64_t deadline;
@@ -495,6 +500,23 @@ static void store_load(void)
         } else {
             continue;
         }
+        /* The options after it (written since NET_WIFI_KNOWN_SET; older
+         * files have none): " noauto", " prio=N". */
+        s.priority = NET_WIFI_PRIORITY_DEFAULT;
+        while (*q == ' ') {
+            q++;
+            if (strncmp(q, "noauto", 6) == 0 && (q[6] == ' ' || q[6] == '\0')) {
+                s.no_auto = true;
+            } else if (strncmp(q, "prio=", 5) == 0 && q[5] >= '0' && q[5] <= '9') {
+                unsigned v = (unsigned)(q[5] - '0');
+                if (q[6] >= '0' && q[6] <= '9')
+                    v = v * 10 + (unsigned)(q[6] - '0');
+                if (v <= NET_WIFI_PRIORITY_MAX)
+                    s.priority = (uint8_t)v;
+            }
+            while (*q != ' ' && *q != '\0')
+                q++;
+        }
         if (s.ssid_len > 0)
             list[count++] = s;
         secure_zero(&s, sizeof s);
@@ -530,18 +552,26 @@ static void store_save(void)
     size_t n = (size_t)ksnprintf(text, 8 * 1024,
                                  "# Kovalen saved Wi-Fi networks (root only). Per line:\n"
                                  "# psk <network name in hex> <WPA2 key in hex> | "
-                                 "open <network name in hex>\n");
+                                 "open <network name in hex>,\n"
+                                 "# then perhaps: noauto (not joined by itself), "
+                                 "prio=0..15 (default 8)\n");
     uint64_t flags = spin_lock_irqsave(&sta.lock);
     for (size_t i = 0; i < sta.saved_count; i++) {
         char ssid[2 * NET_WIFI_SSID_MAX + 1], pmk[2 * WPA_PMK_LEN + 1];
         write_hex(ssid, sta.saved[i].ssid, sta.saved[i].ssid_len);
         if (sta.saved[i].open) {
-            n += (size_t)ksnprintf(text + n, 8 * 1024 - n, "open %s\n", ssid);
+            n += (size_t)ksnprintf(text + n, 8 * 1024 - n, "open %s", ssid);
         } else {
             write_hex(pmk, sta.saved[i].pmk, WPA_PMK_LEN);
-            n += (size_t)ksnprintf(text + n, 8 * 1024 - n, "psk %s %s\n", ssid, pmk);
+            n += (size_t)ksnprintf(text + n, 8 * 1024 - n, "psk %s %s", ssid, pmk);
             secure_zero(pmk, sizeof pmk);
         }
+        if (sta.saved[i].no_auto)
+            n += (size_t)ksnprintf(text + n, 8 * 1024 - n, " noauto");
+        if (sta.saved[i].priority != NET_WIFI_PRIORITY_DEFAULT)
+            n += (size_t)ksnprintf(text + n, 8 * 1024 - n, " prio=%u",
+                                   (unsigned)sta.saved[i].priority);
+        n += (size_t)ksnprintf(text + n, 8 * 1024 - n, "\n");
     }
     sta.saved_dirty = false;
     spin_unlock_irqrestore(&sta.lock, flags);
@@ -587,10 +617,18 @@ static void remember_network(void)
 {
     uint64_t flags = spin_lock_irqsave(&sta.lock);
     struct saved_network *s = saved_find(sta.target_ssid, sta.target_ssid_len);
-    if (s == NULL && sta.saved_count < NET_WIFI_KNOWN_MAX)
+    bool no_auto = false;
+    uint8_t priority = NET_WIFI_PRIORITY_DEFAULT;
+    if (s != NULL) {
+        no_auto = s->no_auto;           /* saved again: the choices stay */
+        priority = s->priority;
+    } else if (sta.saved_count < NET_WIFI_KNOWN_MAX) {
         s = &sta.saved[sta.saved_count++];
+    }
     if (s != NULL) {
         memset(s, 0, sizeof *s);
+        s->no_auto = no_auto;
+        s->priority = priority;
         memcpy(s->ssid, sta.target_ssid, sta.target_ssid_len);
         s->ssid_len = (uint8_t)sta.target_ssid_len;
         s->open = !sta.secure;
@@ -1036,9 +1074,12 @@ static void scan_finished(bool aborted)
             join(&bss);                 /* only an open one: join() refuses, and says why */
         else
             fail(NET_WIFI_FAIL_NOT_FOUND, 0, "%s was not found", target_name());
-    } else if (sta.scan_for_auto && sta.state == ST_IDLE && !sta.want_connected) {
+    } else if (sta.scan_for_auto && sta.state == ST_IDLE && !sta.want_connected &&
+               !sta.auto_paused) {
         sta.scan_for_auto = false;
-        /* Connect to the strongest saved network in range. */
+        /* Connect to the saved network in range with the highest priority
+         * (the strongest of those), leaving out the ones not to be joined
+         * by themselves (wifi_auto_better). */
         static struct saved_network list[NET_WIFI_KNOWN_MAX];
         struct wifi_bss best = { 0 }, b;
         bool found = false;
@@ -1048,8 +1089,12 @@ static void scan_finished(bool aborted)
         memcpy(list, sta.saved, saved * sizeof list[0]);
         spin_unlock_irqrestore(&sta.lock, flags);
         for (size_t i = 0; i < saved; i++) {
+            if (list[i].no_auto)
+                continue;
             bool have = bss_best(list[i].ssid, list[i].ssid_len, !list[i].open, &b);
-            if (have && b.supported && (!found || b.signal_dbm > best.signal_dbm)) {
+            if (have && b.supported &&
+                (!found || wifi_auto_better(list[i].priority, b.signal_dbm, chosen.priority,
+                                            best.signal_dbm))) {
                 best = b;
                 chosen = list[i];
                 found = true;
@@ -1663,6 +1708,7 @@ static void start_device(void)
     sta.device_message[0] = '\0';
     wifi_log(KLOG_OK, "%s is ready (MAC " MAC_FMT ")", hw->name, MAC_ARGS(hw->mac));
     memcpy(sta.dev.mac, hw->mac, 6);
+    sta.auto_paused = false;
     sta.next_auto_scan = timer_uptime_ms() + 500;
     if (sta.next_store_try < timer_uptime_ms() + 1000)
         sta.next_store_try = timer_uptime_ms() + 1000;
@@ -1715,6 +1761,7 @@ static void handle_requests(void)
             wifi_log(KLOG_FAIL, "the radio did not come back on (%s)", error_name(err));
         } else {
             sta.radio_on = true;
+            sta.auto_paused = false;
             sta.next_auto_scan = timer_uptime_ms() + 200;
         }
         publish();
@@ -1725,6 +1772,8 @@ static void handle_requests(void)
     }
     if (r & REQ_DISCONNECT) {
         sta.want_connected = false;
+        sta.auto_paused = true;
+        sta.scan_for_auto = false;
         sta.failed = false;
         if (sta.state != ST_IDLE) {
             wifi_log(KLOG_INFO, "disconnecting from %s (asked to)", target_name());
@@ -1742,6 +1791,7 @@ static void handle_requests(void)
         sta.has_pmk = has_pmk;
         sta.save_on_success = save;
         sta.want_connected = true;
+        sta.auto_paused = false;
         sta.was_connected = false;
         sta.reconnects = 0;
         sta.scan_for_auto = false;
@@ -1815,10 +1865,13 @@ static void handle_timers(uint64_t now)
         if (sta.want_connected && now >= sta.reconnect_at) {
             wifi_log(KLOG_INFO, "trying %s again", target_name());
             begin_connect();
-        } else if (!sta.want_connected && now >= sta.next_auto_scan && !sta.scanning) {
+        } else if (!sta.want_connected && !sta.auto_paused && now >= sta.next_auto_scan &&
+                   !sta.scanning) {
             sta.next_auto_scan = now + AUTO_SCAN_MS;
             uint64_t flags = spin_lock_irqsave(&sta.lock);
-            size_t saved = sta.saved_count;
+            size_t saved = 0;
+            for (size_t i = 0; i < sta.saved_count; i++)
+                saved += !sta.saved[i].no_auto;
             spin_unlock_irqrestore(&sta.lock, flags);
             if (saved > 0) {
                 sta.scan_for_auto = true;
@@ -2180,10 +2233,47 @@ size_t wifi_known(struct net_wifi_known *out, size_t max)
         memset(&out[i], 0, sizeof out[i]);
         memcpy(out[i].ssid, sta.saved[i].ssid, sta.saved[i].ssid_len);
         out[i].ssid_len = sta.saved[i].ssid_len;
-        out[i].flags = sta.saved[i].open ? NET_WIFI_KNOWN_OPEN : 0;
+        out[i].flags = (sta.saved[i].open ? NET_WIFI_KNOWN_OPEN : 0) |
+                       (sta.saved[i].no_auto ? NET_WIFI_KNOWN_NO_AUTO : 0) |
+                       (uint32_t)sta.saved[i].priority << NET_WIFI_KNOWN_PRIORITY_SHIFT;
     }
     spin_unlock_irqrestore(&sta.lock, flags);
     return total;
+}
+
+int wifi_known_set(const uint8_t *ssid, size_t ssid_len, uint32_t flags)
+{
+    if (ssid_len == 0 || ssid_len > NET_WIFI_SSID_MAX || (flags & ~NET_WIFI_KNOWN_FLAGS) != 0)
+        return -EINVAL;
+    uint64_t irq = spin_lock_irqsave(&sta.lock);
+    struct saved_network *s = saved_find(ssid, ssid_len);
+    int err = -ENOENT;
+    bool changed = false;
+    if (s != NULL) {
+        bool no_auto = (flags & NET_WIFI_KNOWN_NO_AUTO) != 0;
+        uint8_t priority = (uint8_t)NET_WIFI_KNOWN_PRIORITY(flags);
+        changed = s->no_auto != no_auto || s->priority != priority;
+        s->no_auto = no_auto;
+        s->priority = priority;
+        if (changed) {
+            sta.saved_dirty = true;
+            sta.requests |= REQ_STORE;
+            sta.kicked = true;
+            wait_queue_wake_all(&sta.wake);
+        }
+        err = 0;
+    }
+    spin_unlock_irqrestore(&sta.lock, irq);
+    if (changed) {
+        sta.next_store_try = 0;
+        char name[NET_WIFI_SSID_MAX + 1];
+        ssid_text(ssid, ssid_len, name, sizeof name);
+        wifi_log(KLOG_INFO, "saved network %s: %s, priority %u", name,
+                 (flags & NET_WIFI_KNOWN_NO_AUTO) ? "joined only when asked"
+                                                  : "joined by itself",
+                 (unsigned)NET_WIFI_KNOWN_PRIORITY(flags));
+    }
+    return err;
 }
 
 int wifi_enable(bool on)

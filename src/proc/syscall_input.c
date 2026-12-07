@@ -175,6 +175,18 @@ INPUT_SYSCALL(sys_input_config)
             return -EPERM;
         return input_set_config(&config);
     }
+    case INPUT_CONFIG_SET_LAYOUT: {
+        char name[INPUT_LAYOUT_NAME_MAX];
+        long n = copy_string_from_user(name, (const char *)a2, sizeof name);
+        if (n == -ENAMETOOLONG)
+            return -EINVAL;
+        if (n < 0)
+            return n;
+        struct cred me = process_cred(process_current());
+        if (!input_may_configure(&me))
+            return -EPERM;
+        return input_set_layout(name);
+    }
     default:
         return -EINVAL;
     }

@@ -35,6 +35,7 @@
  */
 #include "desktop.h"
 #include "lib/time.h"
+#include "desktop_prefs.h"
 
 #define PILL_RADIUS     11
 #define WL_W            320
@@ -81,6 +82,19 @@ static int window_count(void)
     return stack_count;
 }
 
+bool desktop_clock_seconds(void)
+{
+    return settings_get_bool(desktop.settings, "clock", "show_seconds", false);
+}
+
+void desktop_clock_time(const struct date_time *dt, char *out, size_t size,
+                        bool may_show_seconds)
+{
+    prefs_clock_text(out, size, dt->hour, dt->minute, dt->second,
+                     settings_get_bool(desktop.settings, "clock", "format_24h", true),
+                     may_show_seconds && desktop_clock_seconds());
+}
+
 static void clock_text(char *out, size_t size)
 {
     static const char *const days[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
@@ -90,8 +104,13 @@ static void clock_text(char *out, size_t size)
     unix_time(&seconds);
     struct date_time dt;
     time_from_unix(seconds, &dt);
-    snprintf(out, size, "%s %u %s   %02u:%02u", days[dt.weekday % 7], dt.day,
-             months[(dt.month + 11) % 12], dt.hour, dt.minute);
+    char time[16];
+    desktop_clock_time(&dt, time, sizeof time, true);
+    if (settings_get_bool(desktop.settings, "clock", "show_date", true))
+        snprintf(out, size, "%s %u %s   %s", days[dt.weekday % 7], dt.day,
+                 months[(dt.month + 11) % 12], time);
+    else
+        strlcpy(out, time, size);
 }
 
 static struct gfx_rect apps_rect(void)
@@ -894,5 +913,7 @@ uint64_t panel_tick(void)
     uint64_t next = (uint64_t)(60 - seconds % 60) * 1000;
     if (next > 2000)
         next = 2000;
+    if (desktop_clock_seconds())
+        next = 250;                     /* the seconds move: look often */
     return calendar_tick(next);
 }

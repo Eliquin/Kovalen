@@ -165,6 +165,7 @@ struct input_state {
  *
  *   SYS_INPUT_CONFIG(INPUT_CONFIG_GET, struct input_config *out)      -> 0
  *   SYS_INPUT_CONFIG(INPUT_CONFIG_SET, const struct input_config *in) -> 0
+ *   SYS_INPUT_CONFIG(INPUT_CONFIG_SET_LAYOUT, const char *name)       -> 0
  *
  *   pointer_speed  per cent, INPUT_SPEED_MIN..INPUT_SPEED_MAX: a relative
  *                  mouse's (PS/2) movements are multiplied by it (with
@@ -174,7 +175,19 @@ struct input_state {
  *   flags          INPUT_CONFIG_LEFT_HANDED: the left and right buttons
  *                  are swapped; INPUT_CONFIG_NATURAL_SCROLL: the wheel
  *                  scrolls the other way ("content follows the finger").
+ *   repeat_delay_ms, repeat_rate
+ *                  how long a key is held before it repeats (250-1000 ms;
+ *                  a PS/2 keyboard knows 250, 500, 750 and 1000) and how
+ *                  often it then repeats (2-30 per second). The PS/2
+ *                  keyboard is told (it repeats keys by itself); for USB
+ *                  keyboards the kernel repeats them. Both 0 in a SET:
+ *                  leave them as they are (programs that only change the
+ *                  pointer); one of them 0: -EINVAL.
  *   reserved       must be 0.
+ *
+ * SET_LAYOUT switches the keyboard layout ("us", "de"... - the names
+ * the shell's `keymap` lists; at most INPUT_LAYOUT_NAME_MAX - 1 bytes),
+ * as `keymap` does: -ENOENT for an unknown one.
  *
  * Anyone may GET. SET is for root and the programs of the person logged
  * in (with nobody logged in, anyone) - the same rule as the volume
@@ -182,11 +195,12 @@ struct input_state {
  * mouse of whoever sits at the computer upside down. Errors: -EINVAL (an
  * unknown op, a speed out of range, unknown flags, reserved not 0),
  * -EFAULT (a bad pointer), -EPERM. Nothing is kept on disk: the desktop
- * sets it from its settings ([mouse] in desktop.conf) when it starts.
- * Key repeat is not here: the keyboard repeats keys by itself.
+ * sets it from its settings ([mouse] and [keyboard] in desktop.conf) when
+ * it starts.
  */
 #define INPUT_CONFIG_GET            0u
 #define INPUT_CONFIG_SET            1u
+#define INPUT_CONFIG_SET_LAYOUT     2u
 
 #define INPUT_SPEED_MIN             25u     /* per cent                    */
 #define INPUT_SPEED_DEFAULT         100u
@@ -196,10 +210,19 @@ struct input_state {
 #define INPUT_CONFIG_NATURAL_SCROLL (1u << 1)
 #define INPUT_CONFIG_FLAGS          (INPUT_CONFIG_LEFT_HANDED | INPUT_CONFIG_NATURAL_SCROLL)
 
+#define INPUT_REPEAT_DELAY_MIN      250u    /* ms                          */
+#define INPUT_REPEAT_DELAY_DEFAULT  500u
+#define INPUT_REPEAT_DELAY_MAX      1000u
+#define INPUT_REPEAT_RATE_MIN       2u      /* repeats per second          */
+#define INPUT_REPEAT_RATE_DEFAULT   20u
+#define INPUT_REPEAT_RATE_MAX       30u
+
 struct input_config {
     uint32_t pointer_speed;     /* per cent                                 */
     uint32_t flags;             /* INPUT_CONFIG_*                           */
-    uint32_t reserved[2];       /* 0                                        */
+    uint16_t repeat_delay_ms;   /* before a held key repeats (0: as it is)  */
+    uint16_t repeat_rate;       /* repeats per second (0: as it is)         */
+    uint32_t reserved;          /* 0                                        */
 };
 _Static_assert(sizeof(struct input_config) == 16, "struct input_config is ABI");
 

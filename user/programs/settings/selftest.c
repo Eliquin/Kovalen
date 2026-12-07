@@ -420,7 +420,8 @@ static void test_desktop_prefs(void)
     CHECK_EQ(c.flags, INPUT_CONFIG_NATURAL_SCROLL);
     c = prefs_input_config(100, true, true);
     CHECK_EQ(c.flags, INPUT_CONFIG_FLAGS);
-    CHECK_EQ(c.reserved[0] | c.reserved[1], 0);     /* the kernel insists */
+    CHECK_EQ(c.reserved, 0);                        /* the kernel insists */
+    CHECK_EQ(c.repeat_delay_ms | c.repeat_rate, 0); /* = leave the key repeat */
 }
 
 static void test_shell_text(void)

@@ -12,6 +12,10 @@
  *   wifi disconnect         leave the network (stays off until connect)
  *   wifi known              the saved networks
  *   wifi forget NAME        delete a saved network
+ *   wifi auto NAME on|off   join a saved network by itself, or only when
+ *                           asked to
+ *   wifi priority NAME N    0-15 (8 normal): of the saved networks in
+ *                           range the highest is joined by itself
  *   wifi on | off           switch the radio on or off
  *   wifi log                the driver's detailed log
  *   wifi log save FILE      write it, followed by the kernel log, to FILE
@@ -308,8 +312,47 @@ static int do_known(void)
     if (n == 0)
         printf("No saved networks.\n");
     for (int i = 0; i < n && i < NET_WIFI_KNOWN_MAX; i++)
-        printf("  %s%s\n", known[i].ssid, (known[i].flags & NET_WIFI_KNOWN_OPEN) ? " (open)" : "");
+        printf("  %s%s  priority %u%s\n", known[i].ssid,
+               (known[i].flags & NET_WIFI_KNOWN_OPEN) ? " (open)" : "",
+               NET_WIFI_KNOWN_PRIORITY(known[i].flags),
+               (known[i].flags & NET_WIFI_KNOWN_NO_AUTO) ? ", joined only when asked" : "");
     return 0;
+}
+
+/* `wifi auto NAME on|off`, `wifi priority NAME N`: change one saved network. */
+static int do_known_set(const char *what, const char *name, const char *value)
+{
+    struct net_wifi_known known[NET_WIFI_KNOWN_MAX];
+    int n = wifi_known(known, NET_WIFI_KNOWN_MAX);
+    for (int i = 0; i < n && i < NET_WIFI_KNOWN_MAX; i++) {
+        if (strcmp(known[i].ssid, name) != 0)
+            continue;
+        struct net_wifi_known k = known[i];
+        if (strcmp(what, "auto") == 0) {
+            if (strcmp(value, "on") == 0)
+                k.flags &= ~NET_WIFI_KNOWN_NO_AUTO;
+            else if (strcmp(value, "off") == 0)
+                k.flags |= NET_WIFI_KNOWN_NO_AUTO;
+            else
+                return printf("wifi: say 'on' or 'off'\n"), 2;
+        } else {
+            int64_t p;
+            if (!parse_int(value, &p) || p < 0 || p > (int64_t)NET_WIFI_PRIORITY_MAX)
+                return printf("wifi: the priority is a number from 0 to %u\n",
+                              NET_WIFI_PRIORITY_MAX), 2;
+            k.flags = (k.flags & ~NET_WIFI_KNOWN_PRIORITY_MASK) |
+                      ((uint32_t)p << NET_WIFI_KNOWN_PRIORITY_SHIFT);
+        }
+        int err = wifi_known_set(&k);
+        if (err < 0) {
+            printf("wifi: %s\n", error_text(err));
+            return 1;
+        }
+        printf("Done.\n");
+        return 0;
+    }
+    printf("wifi: %s is not a saved network ('wifi known' lists them)\n", name);
+    return 1;
 }
 
 int main(int argc, char **argv)
@@ -328,6 +371,8 @@ int main(int argc, char **argv)
         return do_known();
     if (strcmp(what, "log") == 0)
         return do_log(argc, argv);
+    if ((strcmp(what, "auto") == 0 || strcmp(what, "priority") == 0) && argc == 4)
+        return do_known_set(what, argv[2], argv[3]);
     if (strcmp(what, "disconnect") == 0) {
         err = wifi_disconnect();
     } else if (strcmp(what, "forget") == 0 && argc > 2) {
@@ -336,7 +381,8 @@ int main(int argc, char **argv)
         err = wifi_enable(strcmp(what, "on") == 0);
     } else {
         printf("usage: wifi [status | scan | list | connect NAME [PASSWORD] [--once] |\n"
-               "             disconnect | known | forget NAME | on | off | log [save FILE]]\n");
+               "             disconnect | known | forget NAME | auto NAME on|off |\n"
+               "             priority NAME 0-15 | on | off | log [save FILE]]\n");
         return 2;
     }
     if (err < 0) {

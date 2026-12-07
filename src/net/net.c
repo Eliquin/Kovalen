@@ -774,6 +774,17 @@ static int64_t wifi_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
             return -EFAULT;
         return (int64_t)total;
     }
+    case NET_WIFI_KNOWN_SET: {
+        if (!may_change_wifi())
+            return -EPERM;
+        struct net_wifi_known in;
+        if (copy_from_user(&in, (const void *)a1, sizeof in) < 0)
+            return -EFAULT;
+        if (in.ssid_len == 0 || in.ssid_len > NET_WIFI_SSID_MAX)
+            return -EINVAL;
+        return wifi_known_set((const uint8_t *)in.ssid, in.ssid_len,
+                              in.flags & ~NET_WIFI_KNOWN_OPEN);
+    }
     case NET_WIFI_ENABLE:
         if (!may_change_wifi())
             return -EPERM;
@@ -838,7 +849,7 @@ int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
 {
     if (op >= NET_SVC_FIRST && op <= NET_SVC_LAST)
         return net_service_syscall(op, a1, a2, a3, a4);
-    if (op >= NET_WIFI_STATUS && op <= NET_WIFI_LOG)
+    if (op >= NET_WIFI_STATUS && op <= NET_WIFI_KNOWN_SET)
         return wifi_syscall(op, a1, a2, a3);
     if (op >= NET_FW_STATUS && op <= 63)
         return firewall_syscall(op, a1, a2, a3);

@@ -78,7 +78,7 @@ static void clock_text(char *time_line, char *date_line, size_t size, struct dat
     unix_time(&seconds);
     struct date_time dt;
     time_from_unix(seconds, &dt);
-    snprintf(time_line, size, "%02u:%02u", dt.hour, dt.minute);
+    desktop_clock_time(&dt, time_line, size, true);
     snprintf(date_line, size, "%04d-%02u-%02u", (int)dt.year, dt.month, dt.day);
     if (out != NULL)
         *out = dt;
@@ -89,6 +89,9 @@ struct gfx_rect taskbar_clock_rect(void)
     char t[16], d[16];
     clock_text(t, d, sizeof t, NULL);
     int32_t w = gfx_text_width(desktop.font, d) + 20;
+    int32_t tw = gfx_text_width(desktop.font, t) + 20;
+    if (tw > w)
+        w = tw;                         /* "12:05:09 PM" */
     struct gfx_rect sd = show_desktop_rect();
     return gfx_rect_make(sd.x - 4 - w, desktop.work.h, w, TASKBAR_HEIGHT);
 }
@@ -876,11 +879,17 @@ uint64_t taskbar_tick(void)
     struct date_time dt;
     clock_text(t, d, sizeof t, &dt);
     if (strcmp(t, last_time) != 0) {
+        /* A new length (AM/PM, seconds switched on) moves the clock and
+         * how many buttons fit: the whole bar then. */
+        bool moved = strlen(t) != strlen(last_time);
         strlcpy(last_time, t, sizeof last_time);
         damage(taskbar_clock_rect());
         damage(gfx_rect_make(taskbar_clock_rect().x - 40, desktop.work.h, 40, TASKBAR_HEIGHT));
+        if (moved)
+            damage(gfx_rect_make(0, desktop.work.h, desktop.width, TASKBAR_HEIGHT));
     }
-    uint64_t next = calendar_tick((uint64_t)(60 - dt.second) * 1000);
+    uint64_t next = calendar_tick(desktop_clock_seconds() ? 250
+                                  : (uint64_t)(60 - dt.second) * 1000);
     /* Thumbnails: appear after resting on a running button... */
     if (hover_group >= 0 && popup.kind == POPUP_NONE && groups[hover_group].count > 0 &&
         !windows_dragging()) {

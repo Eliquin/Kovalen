@@ -423,8 +423,10 @@ void hid_decode(const struct hid_layout *layout, struct hid_state *state,
                 continue;
             input_report_key(hid_usage_to_key(r.keys[i]), true);
             if (r.keys[i] < 0xE0) {         /* modifiers don't repeat */
+                uint32_t delay, interval;
+                input_repeat_timing(&delay, &interval);     /* SYS_INPUT_CONFIG */
                 state->repeat_usage = r.keys[i];
-                state->repeat_at = timer_uptime_ms() + HID_REPEAT_DELAY_MS;
+                state->repeat_at = timer_uptime_ms() + delay;
             }
         }
         memcpy(state->keys, r.keys, r.key_count);
@@ -442,7 +444,9 @@ void hid_tick(struct hid_state *state)
     if (now < state->repeat_at)
         return;
     input_report_key(hid_usage_to_key(state->repeat_usage), true);
-    state->repeat_at = now + HID_REPEAT_RATE_MS;
+    uint32_t delay, interval;
+    input_repeat_timing(&delay, &interval);
+    state->repeat_at = now + interval;
 }
 
 void hid_release_all(struct hid_state *state)

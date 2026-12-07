@@ -240,13 +240,13 @@ static int32_t curtain_lift(void)
  * smoothly. */
 static void draw_clock(struct gfx_surface *s, const struct date_time *dt, int32_t top)
 {
-    enum { CW = 96, CH = 36 };
+    enum { CW = 160, CH = 36 };         /* room for "12:05 PM" */
     static uint32_t pixels[CW * CH];
     struct gfx_surface c;
     gfx_surface_init(&c, pixels, CW, CH, CW);
     gfx_fill_rect(&c, gfx_surface_rect(&c), 0);         /* transparent */
-    char text[8];
-    snprintf(text, sizeof text, "%02u:%02u", dt->hour, dt->minute);
+    char text[16];
+    desktop_clock_time(dt, text, sizeof text, false);
     const struct gfx_font *f = gfx_font_get(GFX_FONT_SANS_BOLD, 28);
     gfx_draw_text_in(&c, f, gfx_rect_make(0, 1, CW, CH), text, GFX_ALIGN_CENTER,
                      gfx_rgba(0, 0, 0, 0x50));

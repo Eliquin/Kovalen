@@ -446,6 +446,9 @@ static inline int wifi_forget(const char *ssid, size_t length)
 { return (int)syscall3(SYS_NET, NET_WIFI_FORGET, ssid, length); }
 static inline int wifi_known(struct net_wifi_known *out, size_t max)
 { return (int)syscall3(SYS_NET, NET_WIFI_KNOWN, out, max); }
+/* A saved network's auto-join and priority (flags as NET_WIFI_KNOWN_*). */
+static inline int wifi_known_set(const struct net_wifi_known *in)
+{ return (int)syscall2(SYS_NET, NET_WIFI_KNOWN_SET, in); }
 static inline int wifi_enable(int on)
 { return (int)syscall2(SYS_NET, NET_WIFI_ENABLE, on ? 1 : 0); }
 /* The driver's log as text; returns its length. */
@@ -472,6 +475,10 @@ static inline int input_config_get(struct input_config *out)
 { return (int)syscall2(SYS_INPUT_CONFIG, INPUT_CONFIG_GET, out); }
 static inline int input_config_set(const struct input_config *config)
 { return (int)syscall2(SYS_INPUT_CONFIG, INPUT_CONFIG_SET, config); }
+/* Switch the keyboard layout ("us", "de"...), as `keymap` does: -ENOENT
+ * for an unknown one; root and the logged-in person (-EPERM). */
+static inline int input_set_layout(const char *name)
+{ return (int)syscall2(SYS_INPUT_CONFIG, INPUT_CONFIG_SET_LAYOUT, name); }
 
 /* ---------------------------------------------------------------------------
  * The screen, for graphical programs (abi/display.h). Draw with the gfx
