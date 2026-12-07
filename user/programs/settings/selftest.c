@@ -424,6 +424,150 @@ static void test_desktop_prefs(void)
     CHECK_EQ(c.repeat_delay_ms | c.repeat_rate, 0); /* = leave the key repeat */
 }
 
+/* The Wi-Fi page's arithmetic: bars, names, the passphrase rule the kernel
+ * applies, one row per network, the priority choices. */
+static struct net_wifi_bss bss(const char *ssid, int dbm, uint8_t flags, uint32_t security)
+{
+    struct net_wifi_bss b;
+    memset(&b, 0, sizeof b);
+    b.ssid_len = (uint8_t)strlen(ssid);
+    memcpy(b.ssid, ssid, b.ssid_len);
+    b.signal_dbm = (int16_t)dbm;
+    b.flags = flags;
+    b.security = security;
+    return b;
+}
+
+static void test_wifi(void)
+{
+    CHECK_EQ(wifi_bars(-40), 4);
+    CHECK_EQ(wifi_bars(-55), 4);
+    CHECK_EQ(wifi_bars(-56), 3);
+    CHECK_EQ(wifi_bars(-70), 2);
+    CHECK_EQ(wifi_bars(-85), 1);
+    CHECK_EQ(wifi_bars(-90), 0);
+    CHECK_STR(wifi_security_text(NET_WIFI_SEC_WPA2_PSK), "WPA2-Personal");
+    CHECK_STR(wifi_security_text(NET_WIFI_SEC_OPEN), "Open");
+    CHECK(text_contains(wifi_security_text(NET_WIFI_SEC_WPA3_SAE), "not supported"));
+    CHECK(text_contains(wifi_security_text(99), "not supported"));
+    CHECK_STR(wifi_band(2437), "2.4 GHz");
+    CHECK_STR(wifi_band(5180), "5 GHz");
+    CHECK_STR(wifi_band(6115), "6 GHz");
+    CHECK_STR(wifi_band(0), "");
+
+    /* The passphrase: 8-63 plain characters, or the 64-digit key. */
+    CHECK(wifi_passphrase_ok("correct horse battery", 21));
+    CHECK(wifi_passphrase_ok("12345678", 8));
+    CHECK(!wifi_passphrase_ok("1234567", 7));
+    CHECK(!wifi_passphrase_ok("", 0));
+    char long_one[80];
+    memset(long_one, 'a', sizeof long_one);
+    CHECK(wifi_passphrase_ok(long_one, 63));
+    CHECK(wifi_passphrase_ok(long_one, 64));            /* 64 'a's: hex digits */
+    long_one[10] = 'x';
+    CHECK(!wifi_passphrase_ok(long_one, 64));           /* 64, not all hex */
+    CHECK(!wifi_passphrase_ok(long_one, 65));
+    CHECK(!wifi_passphrase_ok("tab\there!", 9));
+    CHECK(wifi_passphrase_problem("short", 5) != NULL);
+
+    /* One row per name: the strongest speaks for it, the flags of all;
+     * hidden networks out; in use, then saved, then by signal. */
+    struct net_wifi_bss list[8];
+    list[0] = bss("Cafe", -50, NET_WIFI_BSS_SUPPORTED, NET_WIFI_SEC_OPEN);
+    list[1] = bss("Home", -70, NET_WIFI_BSS_SUPPORTED, NET_WIFI_SEC_WPA2_PSK);
+    list[2] = bss("", -40, NET_WIFI_BSS_SUPPORTED, NET_WIFI_SEC_WPA2_PSK);
+    list[3] = bss("Home", -60, NET_WIFI_BSS_SUPPORTED | NET_WIFI_BSS_SAVED,
+                  NET_WIFI_SEC_WPA2_PSK);
+    list[4] = bss("Office", -80, NET_WIFI_BSS_SUPPORTED | NET_WIFI_BSS_CURRENT,
+                  NET_WIFI_SEC_WPA2_PSK);
+    list[5] = bss("Office", -45, NET_WIFI_BSS_SUPPORTED, NET_WIFI_SEC_WPA2_PSK);
+    list[6] = bss("Neighbour", -30, 0, NET_WIFI_SEC_WPA3_SAE);
+    int n = wifi_list_tidy(list, 7);
+    CHECK_EQ(n, 4);
+    CHECK_STR(list[0].ssid, "Office");                  /* in use first */
+    CHECK_EQ(list[0].signal_dbm, -80);                  /* ...the AP in use */
+    CHECK(list[0].flags & NET_WIFI_BSS_CURRENT);
+    CHECK_STR(list[1].ssid, "Home");                    /* saved */
+    CHECK_EQ(list[1].signal_dbm, -60);
+    CHECK(list[1].flags & NET_WIFI_BSS_SAVED);
+    CHECK_STR(list[2].ssid, "Neighbour");               /* then by signal */
+    CHECK_STR(list[3].ssid, "Cafe");
+    CHECK_EQ(wifi_list_tidy(list, 0), 0);
+
+    /* Priorities: Low / Normal / High; any value shows as the nearest. */
+    CHECK_EQ(wifi_priority_values[wifi_priority_choice(NET_WIFI_PRIORITY_DEFAULT)],
+             NET_WIFI_PRIORITY_DEFAULT);
+    CHECK_EQ(wifi_priority_choice(0), 0);
+    CHECK_EQ(wifi_priority_choice(15), 2);
+    CHECK_EQ(wifi_priority_choice(9), 1);
+    CHECK_EQ(wifi_priority_choice(6), 0);               /* a tie: the lower */
+    for (int i = 0; i < WIFI_PRIORITY_CHOICES; i++)
+        CHECK(wifi_priority_values[i] <= NET_WIFI_PRIORITY_MAX);
+    CHECK(text_contains(wifi_fail_text(NET_WIFI_FAIL_PASSWORD), "password"));
+
+    /* Your own DNS servers. */
+    uint32_t servers[NET_DNS_SERVERS_MAX];
+    CHECK_EQ(dns_list_parse("1.1.1.1, 9.9.9.9", servers, NET_DNS_SERVERS_MAX), 2);
+    CHECK_EQ(servers[0], NET_IPV4(1, 1, 1, 1));
+    CHECK_EQ(servers[1], NET_IPV4(9, 9, 9, 9));
+    CHECK_EQ(dns_list_parse(" 8.8.8.8;8.8.4.4  1.0.0.1 ", servers, NET_DNS_SERVERS_MAX), 3);
+    CHECK_EQ(dns_list_parse("", servers, NET_DNS_SERVERS_MAX), 0);
+    CHECK_EQ(dns_list_parse(" , ", servers, NET_DNS_SERVERS_MAX), 0);
+    CHECK_EQ(dns_list_parse("1.1.1.1, 2.2.2.2, 3.3.3.3, 4.4.4.4", servers,
+                            NET_DNS_SERVERS_MAX), -1);          /* too many */
+    CHECK_EQ(dns_list_parse("dns.example", servers, NET_DNS_SERVERS_MAX), -1);
+    CHECK_EQ(dns_list_parse("1.1.1", servers, NET_DNS_SERVERS_MAX), -1);
+    CHECK_EQ(dns_list_parse("0.0.0.0", servers, NET_DNS_SERVERS_MAX), -1);
+    CHECK_EQ(dns_list_parse("127.0.0.1", servers, NET_DNS_SERVERS_MAX), -1);
+    CHECK_EQ(dns_list_parse("224.0.0.1", servers, NET_DNS_SERVERS_MAX), -1);
+    CHECK_EQ(dns_list_parse("255.255.255.255", servers, NET_DNS_SERVERS_MAX), -1);
+    CHECK_EQ(dns_list_parse("1.1.1.1.1", servers, NET_DNS_SERVERS_MAX), -1);
+}
+
+/* The keyboard and clock settings the desktop and Settings share. */
+static void test_keyboard_clock_prefs(void)
+{
+    CHECK_EQ(prefs_repeat_delay(250), 250);
+    CHECK_EQ(prefs_repeat_delay(1000), 1000);
+    CHECK_EQ(prefs_repeat_delay(100), INPUT_REPEAT_DELAY_DEFAULT);
+    CHECK_EQ(prefs_repeat_delay(5000), INPUT_REPEAT_DELAY_DEFAULT);
+    CHECK_EQ(prefs_repeat_rate(30), 30);
+    CHECK_EQ(prefs_repeat_rate(1), INPUT_REPEAT_RATE_DEFAULT);
+    CHECK_EQ(prefs_repeat_rate(-3), INPUT_REPEAT_RATE_DEFAULT);
+    for (int i = 0; i < PREFS_REPEAT_DELAY_CHOICE_COUNT; i++)
+        CHECK_EQ(prefs_repeat_delay(prefs_repeat_delay_choices[i]),
+                 prefs_repeat_delay_choices[i]);
+    for (int i = 0; i < PREFS_REPEAT_RATE_CHOICE_COUNT; i++)
+        CHECK_EQ(prefs_repeat_rate(prefs_repeat_rate_choices[i]), prefs_repeat_rate_choices[i]);
+    CHECK(choice_index(prefs_repeat_delay_choices, PREFS_REPEAT_DELAY_CHOICE_COUNT,
+                       INPUT_REPEAT_DELAY_DEFAULT) >= 0);
+    CHECK(choice_index(prefs_repeat_rate_choices, PREFS_REPEAT_RATE_CHOICE_COUNT,
+                       INPUT_REPEAT_RATE_DEFAULT) >= 0);
+    CHECK(prefs_layout_name_ok("de"));
+    CHECK(!prefs_layout_name_ok(""));
+    CHECK(!prefs_layout_name_ok("DE"));
+    CHECK(!prefs_layout_name_ok("de;rm"));
+    CHECK(!prefs_layout_name_ok("abcdefghijklmnopq"));
+
+    char t[16];
+    prefs_clock_text(t, sizeof t, 14, 5, 9, true, false);
+    CHECK_STR(t, "14:05");
+    prefs_clock_text(t, sizeof t, 14, 5, 9, true, true);
+    CHECK_STR(t, "14:05:09");
+    prefs_clock_text(t, sizeof t, 14, 5, 9, false, false);
+    CHECK_STR(t, "2:05 PM");
+    prefs_clock_text(t, sizeof t, 0, 0, 0, false, false);
+    CHECK_STR(t, "12:00 AM");
+    prefs_clock_text(t, sizeof t, 12, 30, 0, false, true);
+    CHECK_STR(t, "12:30:00 PM");
+    prefs_clock_text(t, sizeof t, 23, 59, 59, false, false);
+    CHECK_STR(t, "11:59 PM");
+    prefs_clock_text(t, sizeof t, 7, 1, 0, true, false);
+    CHECK_STR(t, "07:01");
+    prefs_clock_text(t, 4, 14, 5, 9, true, false);      /* cut, still ended */
+    CHECK_STR(t, "14:");
+}
+
 static void test_shell_text(void)
 {
     char text[128];
@@ -541,7 +685,7 @@ static void test_anchors(void)
 {
     static const struct page *const all[] = {
         &page_appearance, &page_wallpaper, &page_display, &page_notifications, &page_network,
-        &page_sound, &page_keyboard, &page_mouse, &page_users, &page_lock, &page_security,
+        &page_wifi, &page_sound, &page_keyboard, &page_mouse, &page_users, &page_lock, &page_security,
         &page_datetime,
         &page_storage, &page_about,
     };
@@ -636,6 +780,8 @@ int selftest_run(void)
     test_ping();
     test_scales();
     test_desktop_prefs();
+    test_keyboard_clock_prefs();
+    test_wifi();
     test_shell_text();
     test_real_shell_prompt();
     test_info();

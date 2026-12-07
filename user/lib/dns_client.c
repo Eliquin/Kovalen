@@ -12,6 +12,7 @@
  * waiting for the real answer.
  */
 #include "dns.h"
+#include "settings.h"
 
 #define DEFAULT_TIMEOUT_MS  5000
 #define FIRST_WAIT_MS       1000        /* per question; doubles each round */
@@ -268,6 +269,23 @@ static int ask_tcp(uint32_t server, uint16_t port, const char *name, uint16_t ty
     return err;
 }
 
+size_t dns_custom_servers(uint32_t *out, size_t max)
+{
+    struct settings *s = settings_open(DNS_SETTINGS_DOMAIN);
+    size_t count = 0;
+    if (strcmp(settings_get_string(s, "dns", "mode", "automatic"), "custom") == 0) {
+        const char *items[SETTINGS_LIST_MAX];
+        size_t n = settings_get_list(s, "dns", "servers", items, SETTINGS_LIST_MAX);
+        for (size_t i = 0; i < n && count < max; i++) {
+            uint32_t address;
+            if (net_parse_ipv4(items[i], &address) && address != 0)
+                out[count++] = address;
+        }
+    }
+    settings_close(s);
+    return count;
+}
+
 /* The servers to ask, in order. */
 static size_t servers_to_ask(const struct dns_options *o, uint32_t *out)
 {
@@ -275,6 +293,9 @@ static size_t servers_to_ask(const struct dns_options *o, uint32_t *out)
         out[0] = o->server;
         return 1;
     }
+    size_t own = dns_custom_servers(out, NET_DNS_SERVERS_MAX);
+    if (own > 0)
+        return own;
     struct net_dns_info info;
     if (net_dns(&info) < 0)
         return 0;

@@ -22,9 +22,30 @@
  * the months; "Today" comes back.
  */
 #include "settingsapp.h"
+#include "desktop_prefs.h"
 
 enum { ID_MONTH = 1, ID_TODAY, ID_SET_TIME, ID_SET_ZONE, ID_DATE_FIELD, ID_TIME_FIELD,
-       ID_ZONE_STEP, ID_OK, ID_CANCEL };
+       ID_ZONE_STEP, ID_OK, ID_CANCEL, ID_FORMAT /* ... + FORMAT_COUNT - 1: last */ };
+
+/* The clock format switches: [clock] and [calendar] keys of the desktop's
+ * settings (desktop_prefs.h), each read by the desktop within 2 s. */
+static const struct {
+    const char *section, *key, *label, *detail;
+    bool fallback;
+} formats[] = {
+    { "clock", "format_24h", "24-hour clock", "14:05 rather than 2:05 PM", true },
+    { "clock", "show_seconds", "Show seconds", "In the panel's clock", false },
+    { "clock", "show_date", "Show the date in the panel", "Mon 7 Dec before the time "
+      "(the Pantheon panel)", true },
+    { "calendar", "week_numbers", "Week numbers", "In the panel's calendar", true },
+};
+#define FORMAT_COUNT ((int)(sizeof formats / sizeof formats[0]))
+
+static bool format_on(int i)
+{
+    return settings_get_bool(app.desktop, formats[i].section, formats[i].key,
+                             formats[i].fallback);
+}
 
 /* The zones offered: fixed offsets, with places that use them. */
 static const struct { int16_t minutes; const char *places; } zones[] = {
@@ -204,7 +225,8 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     int32_t tx = x + 164, tw = w - 180;
     if (have_time) {
         char clock[16], date[64];
-        snprintf(clock, sizeof clock, "%02u:%02u:%02u", now.hour, now.minute, now.second);
+        prefs_clock_text(clock, sizeof clock, now.hour, now.minute, now.second, format_on(0),
+                         true);
         snprintf(date, sizeof date, "%s %u %s %d", day_names[now.weekday % 7], now.day,
                  month_names[now.month - 1], (int)now.year);
         gfx_draw_text_fit(s, fonts.large, tx, y + 36, clock, tw, COLOR_TEXT);
@@ -219,6 +241,24 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     y += card.h + 20;
 
     y = draw_calendar(s, x, y, w) + 20;
+
+    /* How the clocks show the time. */
+    y = draw_heading(s, x, y, w, "Clock format");
+    card = gfx_rect_make(x, y, w, FORMAT_COUNT * 56);
+    draw_card(s, card);
+    for (int i = 0; i < FORMAT_COUNT; i++) {
+        struct gfx_rect row = gfx_rect_make(x, y + i * 56, w, 56);
+        if (i > 0)
+            draw_separator(s, x + CARD_PAD, row.y, w - 2 * CARD_PAD);
+        draw_row(s, gfx_rect_make(row.x, row.y, row.w - 60, row.h), formats[i].label,
+                 formats[i].detail, NULL);
+        anchor_add(formats[i].label, row);
+        ui_switch(s, x + w - CARD_PAD, row.y + 28, ID_FORMAT + i, format_on(i),
+                  app.desktop != NULL);
+    }
+    y += card.h + GAP_AFTER_CARD;
+    y = draw_note(s, x, y, w, "For the panel (or taskbar) and the lock screen; the desktop "
+                  "uses a change within two seconds.") + GAP_SECTION;
 
     /* Where the time comes from. */
     y = draw_heading(s, x, y, w, "Clock");
@@ -483,6 +523,13 @@ static bool key(const struct input_event *e)
 
 static void activate(int id, int value)
 {
+    if (id >= ID_FORMAT && id < ID_FORMAT + FORMAT_COUNT) {
+        int i = id - ID_FORMAT;
+        settings_set_bool(app.desktop, formats[i].section, formats[i].key, !format_on(i));
+        app_save_desktop();
+        app_redraw();
+        return;
+    }
     switch (id) {
     case ID_SET_TIME:  open_sheet(SHEET_TIME); app_redraw(); return;
     case ID_SET_ZONE:  open_sheet(SHEET_ZONE); app_redraw(); return;
@@ -514,7 +561,9 @@ const struct page page_datetime = {
                 "Uptime=Kovalen has been running for|Running for=Kovalen has been running for|"
                 "Started|Set Date & Time|Change the time=Set Date & Time|"
                 "Set the clock=Set Date & Time|Timezone=Time zone|UTC=Time zone|"
-                "Lined up with the chip",
+                "Lined up with the chip|Clock format|24-hour clock|12-hour=24-hour clock|"
+                "AM/PM=24-hour clock|Show seconds|Seconds=Show seconds|"
+                "Show the date in the panel|Week numbers",
     .icon = ICON_DATETIME,
     .enter = enter,
     .draw = draw,

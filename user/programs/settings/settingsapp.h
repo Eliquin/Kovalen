@@ -132,6 +132,39 @@ void format_link(uint32_t mbps, bool full_duplex, char *out, size_t size);
  * is not a run of ones followed by zeros. */
 int  netmask_bits(uint32_t mask);
 
+/* ---- Wi-Fi (page_wifi.c) ---- */
+
+/* Signal bars, 0-4, from dBm (the same steps as the `wifi` tool). */
+int  wifi_bars(int dbm);
+/* "WPA2-Personal", "Open", "WPA3-Personal (not supported)"... */
+const char *wifi_security_text(uint32_t security);
+/* "2.4 GHz" / "5 GHz" / "6 GHz" from a frequency in MHz ("" if unknown). */
+const char *wifi_band(uint32_t mhz);
+/* Is this a passphrase the kernel takes for WPA2-Personal: 8-63 printable
+ * ASCII characters, or exactly 64 hex digits (the key itself)? */
+bool wifi_passphrase_ok(const char *text, size_t length);
+/* Why not, in words (NULL if it is fine). */
+const char *wifi_passphrase_problem(const char *text, size_t length);
+/* The scan list as the page shows it: one row per network NAME (an access
+ * point heard twice, or two of the same network, is one row: the
+ * strongest, with the CURRENT and SAVED flags of any of them), hidden
+ * networks (no name) left out, the network in use first, then saved
+ * ones, then by signal. Works in place; returns the new count. */
+int  wifi_list_tidy(struct net_wifi_bss *list, int count);
+/* The priority choices the page offers ("Low", "Normal", "High") as
+ * NET_WIFI_KNOWN priorities, and which of them a priority is nearest. */
+#define WIFI_PRIORITY_CHOICES 3
+extern const uint32_t wifi_priority_values[WIFI_PRIORITY_CHOICES];
+int  wifi_priority_choice(uint32_t priority);
+/* A failed attempt's reason (NET_WIFI_FAIL_*), in a few words. */
+const char *wifi_fail_text(uint32_t reason);
+
+/* "1.1.1.1, 9.9.9.9" (commas, semicolons or spaces between): up to `max`
+ * addresses into `out`; returns how many (0 for nothing), or -1 if any
+ * word is not a usable server address (not a dotted IPv4 address, or 0,
+ * loopback, broadcast or multicast) or there are more than `max`. */
+int  dns_list_parse(const char *text, uint32_t *out, int max);
+
 /* What the network is doing, in words, from NET_STATUS: a title
  * ("Connected", "Cable unplugged", ...) and whether it is good news. */
 const char *net_state_title(uint32_t state, uint32_t flags, bool *good);
@@ -389,7 +422,7 @@ void ui_button(struct gfx_surface *s, struct gfx_rect r, int id, int value, cons
 int32_t button_width(const char *label);
 
 /* A text field. */
-#define FIELD_MAX 64
+#define FIELD_MAX 72                    /* a Wi-Fi key: 64 hex digits */
 struct text_field {
     char   text[FIELD_MAX];
     size_t length;
@@ -424,7 +457,7 @@ void draw_status_dot(struct gfx_surface *s, float cx, float cy, uint32_t color);
 enum icon_kind {
     ICON_APPEARANCE, ICON_WALLPAPER, ICON_DISPLAY, ICON_NOTIFICATIONS, ICON_NETWORK,
     ICON_SOUND, ICON_KEYBOARD, ICON_MOUSE, ICON_USERS, ICON_LOCK, ICON_DATETIME,
-    ICON_STORAGE, ICON_ABOUT, ICON_SECURITY,
+    ICON_STORAGE, ICON_ABOUT, ICON_SECURITY, ICON_WIFI,
 };
 void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t size,
                         enum icon_kind kind);
@@ -478,7 +511,7 @@ struct page {
 };
 
 extern const struct page page_appearance, page_wallpaper, page_display, page_notifications,
-                         page_network, page_sound, page_keyboard, page_mouse, page_users,
+                         page_network, page_wifi, page_sound, page_keyboard, page_mouse, page_users,
                          page_lock, page_security, page_datetime, page_storage, page_about;
 
 /* The app's shared state (main.c). */
@@ -503,6 +536,8 @@ void app_toast(bool error, const char *format, ...) PRINTF_FORMAT(2, 3);
 /* Save the "desktop" settings now (the desktop sees it within 2 s);
  * reports a failure as a toast. True if saved. */
 bool app_save_desktop(void);
+/* Show another page (by its key, "wifi"). */
+void app_show_page(const char *key);
 /* Start another program (e.g. "disks") in a window of its own. Reports
  * a failure as a toast; true if started. */
 bool app_launch(const char *program);

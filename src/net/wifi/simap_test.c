@@ -1409,6 +1409,18 @@ KTEST_WITH_NETK(wifi_sim_ap_saved_networks_priority_and_auto_join)
     KCHECK_EQ(wifi_known_set((const uint8_t *)"Kovalen-Test", 12, 1u << 20), -EINVAL);
     KCHECK_EQ(wifi_known_set((const uint8_t *)"Kovalen-Test", 0, 0), -EINVAL);
 
+    /* The Settings app's Wi-Fi page, drawn with this adapter connected and
+     * both networks saved: its self-test checks that the page draws every
+     * setting its search names (and the rest of its model). */
+    const char *settings_argv[] = { "settings", "--selftest" };
+    struct cred root = CRED_ROOT;
+    struct process *app;
+    KCHECK_EQ(process_spawn_as("settings", settings_argv, 2, NULL, "/", 0, &root, &app), 0);
+    int app_code = -1;
+    process_wait(app, &app_code, false, WAIT_FOREVER);
+    process_release(app);
+    KCHECK_EQ(app_code, 0);
+
     /* In the file (still only root's, still no passphrase), and read back. */
     KCHECK(WAIT_UNTIL(store_contains(" noauto prio=12") && store_contains(" noauto prio=3"),
                       8000));

@@ -23,14 +23,17 @@
  * spinner turns, and the page can be left meanwhile. model.c decides
  * when to stop and what to say (ping_test_record, ping_test_summary).
  *
- * WI-FI (NET_WIFI_* of SYS_NET)
- * With a Wi-Fi adapter the page has a Wi-Fi card: what the adapter is
- * doing (or why it can't - firmware missing, the radio key), a switch
- * that turns the radio on and off (NET_WIFI_ENABLE), and the saved
- * networks (NET_WIFI_KNOWN) with a Forget button each. The kernel keeps
- * them in /config, readable only by root, as the key derived from the
- * password - this page never sees a password. Connecting is done from
- * the network icon on the panel (or 'wifi connect' in the Terminal).
+ * WI-FI has a page of its own (page_wifi.c): here a card says what it
+ * is doing, with the radio switch and a button to that page.
+ *
+ * DNS SERVERS (user/include/dns.h)
+ * The name servers in use - DHCP's (NET_DNS), with the domain it named -
+ * or your own: "Custom" and a list like "1.1.1.1, 9.9.9.9", kept as
+ * [dns] mode and servers in the "network" settings, which the resolver
+ * every program uses (user/lib/dns_client.c) reads before each lookup.
+ * They are your settings (/config is each person's), so they change
+ * where YOUR programs ask, nobody else's. model.c's dns_list_parse()
+ * checks the list before it is saved.
  *
  * FIREWALL (NET_FW_* of SYS_NET, src/net/firewall.c)
  * A card with the firewall's two switches - on/off, and whether pings
@@ -48,9 +51,18 @@
  */
 #include "settingsapp.h"
 #include "sockets.h"
+#include "dns.h"
 
-enum { ID_TEST = 1, ID_WIFI, ID_FORGET, ID_FW_ENABLE, ID_FW_PING, ID_FW_REMOVE, ID_FW_ADD,
-       ID_SHEET_PROTO, ID_SHEET_PORT, ID_SHEET_FROM, ID_SHEET_OK, ID_SHEET_CANCEL };
+enum { ID_TEST = 1, ID_WIFI, ID_WIFI_PAGE, ID_FW_ENABLE, ID_FW_PING, ID_FW_REMOVE, ID_FW_ADD,
+       ID_SHEET_PROTO, ID_SHEET_PORT, ID_SHEET_FROM, ID_SHEET_OK, ID_SHEET_CANCEL,
+       ID_DNS_MODE, ID_DNS_FIELD, ID_DNS_SAVE };
+
+/* DNS: what DHCP gave, and your own servers ([dns] of "network"). */
+static struct net_dns_info dns_info;
+static bool have_dns;
+static bool dns_custom;                 /* [dns] mode = "custom"            */
+static struct text_field dns_field;     /* the list being edited           */
+static char dns_error[120];
 
 /* The "Add Port" sheet. */
 static struct {
@@ -68,8 +80,6 @@ static int read_error;
 
 static struct net_wifi_status wifi;
 static bool have_wifi;                  /* a Wi-Fi adapter exists          */
-static struct net_wifi_known known[NET_WIFI_KNOWN_MAX];
-static int known_count;
 static char wifi_error[96];
 
 static struct net_fw_status fw;
@@ -105,12 +115,65 @@ static void read_all(void)
     }
 }
 
-static void read_known(void)
+static void read_dns(void)
 {
-    int n = have_wifi ? wifi_known(known, NET_WIFI_KNOWN_MAX) : 0;
-    known_count = n < 0 ? 0 : n > NET_WIFI_KNOWN_MAX ? NET_WIFI_KNOWN_MAX : n;
-    for (int i = 0; i < known_count; i++)
-        known[i].ssid[sizeof known[i].ssid - 1] = '\0';
+    have_dns = net_dns(&dns_info) == 0;
+    if (have_dns)
+        dns_info.domain[sizeof dns_info.domain - 1] = '\0';
+}
+
+/* Your own servers, from the settings, into the field (as text). */
+static void load_dns_settings(void)
+{
+    struct settings *n = settings_open(DNS_SETTINGS_DOMAIN);
+    dns_custom = strcmp(settings_get_string(n, "dns", "mode", "automatic"), "custom") == 0;
+    const char *items[NET_DNS_SERVERS_MAX];
+    size_t count = settings_get_list(n, "dns", "servers", items, NET_DNS_SERVERS_MAX);
+    field_clear(&dns_field);
+    for (size_t i = 0; i < count; i++) {
+        size_t used = dns_field.length;
+        snprintf(dns_field.text + used, sizeof dns_field.text - used, "%s%s", i ? ", " : "",
+                 items[i]);
+        dns_field.length = strlen(dns_field.text);
+    }
+    settings_close(n);
+}
+
+/* Save the mode and (custom) the list; false with dns_error set if the
+ * list is not usable. */
+static bool save_dns_settings(bool custom)
+{
+    uint32_t servers[NET_DNS_SERVERS_MAX];
+    int count = dns_list_parse(dns_field.text, servers, NET_DNS_SERVERS_MAX);
+    if (custom && count <= 0) {
+        snprintf(dns_error, sizeof dns_error, count == 0
+                 ? "Give at least one server address, like 1.1.1.1."
+                 : "Give up to %d server addresses like 1.1.1.1, with commas between.",
+                 NET_DNS_SERVERS_MAX);
+        return false;
+    }
+    struct settings *n = settings_open(DNS_SETTINGS_DOMAIN);
+    settings_set_string(n, "dns", "mode", custom ? "custom" : "automatic");
+    if (count > 0) {
+        char text[NET_DNS_SERVERS_MAX][16];
+        const char *items[NET_DNS_SERVERS_MAX];
+        for (int i = 0; i < count; i++) {
+            format_ipv4(servers[i], text[i], sizeof text[i]);
+            items[i] = text[i];
+        }
+        settings_set_list(n, "dns", "servers", items, (size_t)count);
+    }
+    int err = settings_save(n);
+    settings_close(n);
+    if (err < 0) {
+        snprintf(dns_error, sizeof dns_error, "The setting could not be saved: %s.",
+                 error_name(err));
+        return false;
+    }
+    dns_custom = custom;
+    dns_error[0] = '\0';
+    load_dns_settings();                /* shown as saved: tidy */
+    return true;
 }
 
 static void read_firewall(void)
@@ -124,8 +187,10 @@ static void read_firewall(void)
 static void enter(void)
 {
     read_all();
-    read_known();
     read_firewall();
+    read_dns();
+    load_dns_settings();
+    dns_error[0] = '\0';
     struct account_entry me;
     fw_root = identity(&me) == 0 && me.uid == 0;
     wifi_error[0] = '\0';
@@ -146,10 +211,12 @@ static bool tick(void)
                     fw.dropped_tcp + fw.dropped_udp + fw.dropped_icmp !=
                         fw_before.dropped_tcp + fw_before.dropped_udp + fw_before.dropped_icmp))
         return true;
-    if (have_wifi && wifi.generation != wifi_before) {
-        read_known();                   /* a connection may have saved one */
+    struct net_dns_info dns_before = dns_info;
+    read_dns();
+    if (memcmp(&dns_before, &dns_info, sizeof dns_info) != 0)
         return true;
-    }
+    if (have_wifi && wifi.generation != wifi_before)
+        return true;
     if (before.generation != status.generation || old_count != adapter_count)
         return true;
     /* Same picture; did traffic move the counters (or the lease tick)? */
@@ -286,7 +353,8 @@ static const char *wifi_state_words(void)
     }
 }
 
-/* The Wi-Fi card: the switch, then the saved networks. */
+/* The Wi-Fi card: what it is doing, the radio switch, and the way to
+ * the Wi-Fi page (networks, passwords, saved networks). */
 static int32_t draw_wifi(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
 {
     y = draw_heading(s, x, y, w, "Wi-Fi");
@@ -298,45 +366,76 @@ static int32_t draw_wifi(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
         snprintf(detail, sizeof detail, "%s: %s", wifi_state_words(), wifi.message);
     else
         strlcpy(detail, wifi_state_words(), sizeof detail);
-    int rows = 2 + (known_count > 0 ? known_count : 1);
-    struct gfx_rect card = gfx_rect_make(x, y, w, 56 + 40 + (rows - 2) * ROW_H);
+    struct gfx_rect card = gfx_rect_make(x, y, w, 56 + ROW_H);
     draw_card(s, card);
     anchor_add("Wi-Fi", card);
     struct gfx_rect r = gfx_rect_make(x, y, w - 60, 56);
     draw_row(s, r, wifi.device[0] ? wifi.device : "Wi-Fi", detail, NULL);
-    ui_switch(s, x + w - CARD_PAD, y + 28, ID_WIFI, wifi.state != NET_WIFI_OFF, true);
+    ui_switch(s, x + w - CARD_PAD, y + 28, ID_WIFI, wifi.state != NET_WIFI_OFF,
+              wifi.state >= NET_WIFI_OFF);
     y += 56;
     draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
-    struct gfx_rect head = gfx_rect_make(x + CARD_PAD, y, w - 2 * CARD_PAD, 40);
-    gfx_draw_text_in(s, fonts.bold, head, "Known networks", GFX_ALIGN_LEFT, COLOR_TEXT);
-    anchor_add("Known networks", gfx_rect_make(x, y, w, 40));
-    y += 40;
-    if (known_count == 0) {
-        draw_row(s, gfx_rect_make(x, y, w, ROW_H), "None saved",
-                 NULL, "Connect from the network icon on the panel");
-        y += ROW_H;
-    }
-    for (int i = 0; i < known_count; i++) {
-        draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
-        int32_t bw = button_width("Forget");
-        bool current = wifi.state >= NET_WIFI_CONNECTING && strcmp(wifi.ssid, known[i].ssid) == 0;
-        const char *what = (known[i].flags & NET_WIFI_KNOWN_OPEN) ? "Open network"
-                                                                  : "WPA2, password saved";
-        char detail2[64];
-        snprintf(detail2, sizeof detail2, "%s%s", what, current ? " \xC2\xB7 in use" : "");
-        draw_row(s, gfx_rect_make(x, y, w - bw - 20, ROW_H), known[i].ssid, detail2, NULL);
-        ui_button(s, gfx_rect_make(x + w - CARD_PAD - bw, y + (ROW_H - LOOK_BUTTON_H) / 2, bw,
-                                   LOOK_BUTTON_H),
-                  ID_FORGET, i, "Forget", BUTTON_NORMAL, true);
-        y += ROW_H;
-    }
+    int32_t bw = button_width("Wi-Fi Settings...") + 8;
+    draw_row(s, gfx_rect_make(x, y, w - bw - 24, ROW_H), "Networks and passwords",
+             "Nearby networks, connecting, saved networks", NULL);
+    anchor_add("Networks and passwords", gfx_rect_make(x, y, w, ROW_H));
+    ui_button(s, gfx_rect_make(x + w - CARD_PAD - bw, y + (ROW_H - LOOK_BUTTON_H) / 2, bw,
+                               LOOK_BUTTON_H), ID_WIFI_PAGE, 0, "Wi-Fi Settings...",
+              BUTTON_NORMAL, true);
     y = card.y + card.h + GAP_AFTER_CARD;
     if (wifi_error[0])
         y = draw_note(s, x, y, w, wifi_error) + 8;
-    if (wifi.flags & NET_WIFI_FLAG_FIRMWARE_MISSING)
-        y = draw_note(s, x, y, w,
-                      "The Wi-Fi firmware is not on the boot medium. On the computer that "
-                      "builds Kovalen, run tools/fetch_firmware.sh and build the ISO again.") + 8;
+    return y + GAP_SECTION - GAP_AFTER_CARD;
+}
+
+/* The DNS card: the servers in use, and your own instead. */
+static int32_t draw_dns(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
+{
+    y = draw_heading(s, x, y, w, "DNS servers");
+    char from_dhcp[96] = "none (no address yet)";
+    if (have_dns && dns_info.count > 0) {
+        size_t used = 0;
+        for (uint32_t i = 0; i < dns_info.count && i < NET_DNS_SERVERS_MAX; i++) {
+            char one[24];
+            format_ipv4(dns_info.servers[i], one, sizeof one);
+            used += (size_t)snprintf(from_dhcp + used, sizeof from_dhcp - used, "%s%s",
+                                     i ? ", " : "", one);
+            if (used >= sizeof from_dhcp)
+                break;
+        }
+    }
+    struct gfx_rect card = gfx_rect_make(x, y, w, ROW_H + 56 + (dns_custom ? 60 : 0));
+    draw_card(s, card);
+    anchor_add("DNS servers", card);
+    char domain[96];
+    snprintf(domain, sizeof domain, "Domain: %s",
+             have_dns && dns_info.domain[0] ? dns_info.domain : "none");
+    draw_row(s, gfx_rect_make(x, y, w, ROW_H), "From DHCP", domain, from_dhcp);
+    y += ROW_H;
+    draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
+    static const char *const modes[] = { "Automatic", "Custom" };
+    int32_t sw = segmented_width(modes, 2);
+    draw_row(s, gfx_rect_make(x, y, w - sw - 24, 56), "Servers your programs ask",
+             dns_custom ? "Your own, below" : "The ones DHCP gave", NULL);
+    anchor_add("Servers your programs ask", gfx_rect_make(x, y, w, 56));
+    ui_segmented(s, x + w - CARD_PAD, y + 28, ID_DNS_MODE, modes, 2, dns_custom ? 1 : 0, true);
+    y += 56;
+    if (dns_custom) {
+        draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
+        int32_t bw = button_width("Save") + 12;
+        ui_field(s, gfx_rect_make(x + CARD_PAD, y + 14, w - 2 * CARD_PAD - bw - 10, 32),
+                 ID_DNS_FIELD, &dns_field, "e.g. 1.1.1.1, 9.9.9.9", true);
+        ui_button(s, gfx_rect_make(x + w - CARD_PAD - bw, y + 15, bw, LOOK_BUTTON_H),
+                  ID_DNS_SAVE, 0, "Save", BUTTON_PRIMARY, true);
+        y += 60;
+    }
+    y = card.y + card.h + GAP_AFTER_CARD;
+    if (dns_error[0])
+        y = draw_note(s, x, y, w, dns_error) + 8;
+    y = draw_note(s, x, y, w,
+                  "Custom servers are used by the programs you run (Fetch, nslookup, ping by "
+                  "name...) from the next name they look up; other accounts keep their own "
+                  "choice. Names in /config/hosts are found before any server is asked.") + 8;
     return y + GAP_SECTION - GAP_AFTER_CARD;
 }
 
@@ -466,7 +565,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
         /* No Wi-Fi adapter: a search for Wi-Fi lands on the card that
          * says what there is. */
         anchor_add("Wi-Fi", hero_card);
-        anchor_add("Known networks", hero_card);
+        anchor_add("Networks and passwords", hero_card);
     }
 
     /* The connection test. */
@@ -502,6 +601,7 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
 
     if (have_wifi)
         y = draw_wifi(s, x, y, w);
+    y = draw_dns(s, x, y, w);
     if (have_fw)
         y = draw_firewall(s, x, y, w);
     else {
@@ -528,8 +628,9 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     y = draw_note(s, x, y, w,
                   "Kovalen drives Intel (e1000, e1000e) and Realtek (RTL8168) wired adapters "
                   "and the Intel Wi-Fi 6 AX201 (open and WPA2-Personal networks), and gets "
-                  "its address by DHCP; it can't be set by hand yet. In the Terminal, 'net' "
-                  "shows the same, 'wifi' scans and connects, and 'ping' asks any address.");
+                  "its address by DHCP: a fixed address can't be set by hand yet. In the "
+                  "Terminal, 'net' shows the same, 'wifi' scans and connects, and 'ping' "
+                  "asks any address.");
     return y - area.y;
 }
 
@@ -642,6 +743,19 @@ static void draw_sheet(struct gfx_surface *s, struct gfx_rect panel)
 
 static bool key(const struct input_event *e)
 {
+    if (!add.open && controls.focus_id == ID_DNS_FIELD && e->action != KEY_ACTION_RELEASE) {
+        if (e->key == KEY_ENTER || e->key == KEY_KP_ENTER) {
+            if (save_dns_settings(true))
+                app_toast(false, "Your DNS servers are saved.");
+            app_redraw();
+            return true;
+        }
+        if (field_key(&dns_field, e)) {
+            dns_error[0] = '\0';
+            return true;
+        }
+        return false;
+    }
     if (!add.open || e->action == KEY_ACTION_RELEASE)
         return false;
     if (e->key == KEY_ENTER || e->key == KEY_KP_ENTER) {
@@ -683,9 +797,22 @@ static void activate(int id, int value)
     case ID_WIFI:
         wifi_result(wifi_enable(wifi.state == NET_WIFI_OFF));
         break;
-    case ID_FORGET:
-        if (value >= 0 && value < known_count)
-            wifi_result(wifi_forget(known[value].ssid, strlen(known[value].ssid)));
+    case ID_WIFI_PAGE:
+        app_show_page("wifi");
+        return;
+    case ID_DNS_MODE:
+        if (value == 1 && !dns_custom) {
+            dns_custom = true;          /* the field appears; saved with Save */
+            dns_error[0] = '\0';
+            control_focus(ID_DNS_FIELD, 0);
+        } else if (value == 0 && dns_custom) {
+            if (save_dns_settings(false))
+                app_toast(false, "DNS: the servers DHCP gives again.");
+        }
+        break;
+    case ID_DNS_SAVE:
+        if (save_dns_settings(true))
+            app_toast(false, "Your DNS servers are saved.");
         break;
     case ID_FW_ENABLE:
         firewall_result(firewall_set(NET_FW_OPT_ENABLED, !(fw.flags & NET_FW_ENABLED)));
@@ -701,7 +828,6 @@ static void activate(int id, int value)
         break;
     }
     read_all();
-    read_known();
     read_firewall();
     app_redraw();
 }
@@ -712,8 +838,9 @@ const struct page page_network = {
     .keywords = "Test Connection|Ping=Test Connection|Internet=Test Connection|"
                 "IPv4 address|IP address=IPv4 address|Router|Gateway=Router|DNS server|"
                 "Hardware address|MAC=Hardware address|Ethernet=Status|Cable=Status|"
-                "Wi-Fi|Wireless=Wi-Fi|Known networks|Saved networks=Known networks|"
-                "Forget=Known networks|SSID=Known networks|Link speed|DHCP=Address from|Subnet mask|Driver|Received|Sent|"
+                "Wi-Fi|Wireless=Wi-Fi|Networks and passwords|Link speed|"
+                "DNS servers|Custom DNS=DNS servers|Name servers=DNS servers|"
+                "Servers your programs ask|DHCP=Address from|Subnet mask|Driver|Received|Sent|"
                 "Firewall|Ports=Allowed ports|Allowed ports|Open port=Allowed ports|"
                 "Answer pings|Security=Firewall|Add Port|Allow a port=Add Port",
     .icon = ICON_NETWORK,

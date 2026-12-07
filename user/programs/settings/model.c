@@ -294,6 +294,183 @@ const char *net_state_title(uint32_t state, uint32_t flags, bool *good)
     }
 }
 
+/* --------------------------------------------------------------- Wi-Fi -- */
+
+int wifi_bars(int dbm)
+{
+    return dbm >= -55 ? 4 : dbm >= -65 ? 3 : dbm >= -75 ? 2 : dbm >= -85 ? 1 : 0;
+}
+
+const char *wifi_security_text(uint32_t security)
+{
+    switch (security) {
+    case NET_WIFI_SEC_OPEN:       return "Open";
+    case NET_WIFI_SEC_WPA2_PSK:   return "WPA2-Personal";
+    case NET_WIFI_SEC_WPA3_SAE:   return "WPA3-Personal (not supported)";
+    case NET_WIFI_SEC_ENTERPRISE: return "Enterprise (not supported)";
+    case NET_WIFI_SEC_WEP:        return "WEP (not supported)";
+    case NET_WIFI_SEC_WPA1:       return "WPA/TKIP (not supported)";
+    default:                      return "Unknown (not supported)";
+    }
+}
+
+const char *wifi_band(uint32_t mhz)
+{
+    if (mhz >= 2400 && mhz < 2500)
+        return "2.4 GHz";
+    if (mhz >= 4900 && mhz < 5925)
+        return "5 GHz";
+    if (mhz >= 5925 && mhz < 7200)
+        return "6 GHz";
+    return "";
+}
+
+static bool is_hex(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+const char *wifi_passphrase_problem(const char *text, size_t length)
+{
+    if (length == 64) {
+        for (size_t i = 0; i < 64; i++)
+            if (!is_hex(text[i]))
+                return "A 64-character key must be hex digits (0-9, a-f) only.";
+        return NULL;
+    }
+    if (length < 8)
+        return "A WPA2 password has at least 8 characters.";
+    if (length > 63)
+        return "A WPA2 password has at most 63 characters (or is a 64-digit hex key).";
+    for (size_t i = 0; i < length; i++)
+        if ((unsigned char)text[i] < 32 || (unsigned char)text[i] > 126)
+            return "A WPA2 password is made of plain characters (letters, digits, "
+                   "punctuation, spaces).";
+    return NULL;
+}
+
+bool wifi_passphrase_ok(const char *text, size_t length)
+{
+    return wifi_passphrase_problem(text, length) == NULL;
+}
+
+/* Which of two rows of the same network to keep, and how rows are
+ * ordered: in use, then saved, then signal. */
+static int wifi_rank(const struct net_wifi_bss *b)
+{
+    return (b->flags & NET_WIFI_BSS_CURRENT) ? 2 : (b->flags & NET_WIFI_BSS_SAVED) ? 1 : 0;
+}
+
+static bool wifi_before(const struct net_wifi_bss *a, const struct net_wifi_bss *b)
+{
+    int ra = wifi_rank(a), rb = wifi_rank(b);
+    if (ra != rb)
+        return ra > rb;
+    return a->signal_dbm > b->signal_dbm;
+}
+
+int wifi_list_tidy(struct net_wifi_bss *list, int count)
+{
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        struct net_wifi_bss b = list[i];
+        if (b.ssid_len == 0 || b.ssid_len > NET_WIFI_SSID_MAX)
+            continue;                           /* hidden: no name to show */
+        b.ssid[b.ssid_len < sizeof b.ssid ? b.ssid_len : sizeof b.ssid - 1] = '\0';
+        int same = -1;
+        for (int j = 0; j < n; j++)
+            if (list[j].ssid_len == b.ssid_len && memcmp(list[j].ssid, b.ssid, b.ssid_len) == 0)
+                same = j;
+        if (same < 0) {
+            list[n++] = b;
+            continue;
+        }
+        struct net_wifi_bss *kept = &list[same];
+        uint8_t flags = (uint8_t)((kept->flags | b.flags) &
+                                  (NET_WIFI_BSS_CURRENT | NET_WIFI_BSS_SAVED));
+        /* The access point in use, else the strongest, speaks for it. */
+        bool take = (b.flags & NET_WIFI_BSS_CURRENT) ||
+                    (!(kept->flags & NET_WIFI_BSS_CURRENT) && b.signal_dbm > kept->signal_dbm);
+        if (take)
+            *kept = b;
+        kept->flags |= flags;
+    }
+    /* Insertion sort: a few dozen rows at most. */
+    for (int i = 1; i < n; i++) {
+        struct net_wifi_bss moving = list[i];
+        int j = i;
+        while (j > 0 && wifi_before(&moving, &list[j - 1])) {
+            list[j] = list[j - 1];
+            j--;
+        }
+        list[j] = moving;
+    }
+    return n;
+}
+
+const uint32_t wifi_priority_values[WIFI_PRIORITY_CHOICES] = { 4, NET_WIFI_PRIORITY_DEFAULT,
+                                                               12 };
+
+int wifi_priority_choice(uint32_t priority)
+{
+    int best = 0;
+    uint32_t best_gap = UINT32_MAX;
+    for (int i = 0; i < WIFI_PRIORITY_CHOICES; i++) {
+        uint32_t v = wifi_priority_values[i];
+        uint32_t gap = v > priority ? v - priority : priority - v;
+        if (gap < best_gap) {           /* a tie goes to the lower one */
+            best_gap = gap;
+            best = i;
+        }
+    }
+    return best;
+}
+
+const char *wifi_fail_text(uint32_t reason)
+{
+    switch (reason) {
+    case NET_WIFI_FAIL_NOT_FOUND:   return "the network is not in range";
+    case NET_WIFI_FAIL_UNSUPPORTED: return "Kovalen can't join this kind of network";
+    case NET_WIFI_FAIL_AUTH:        return "the access point refused the connection";
+    case NET_WIFI_FAIL_ASSOC:       return "the access point refused the connection";
+    case NET_WIFI_FAIL_PASSWORD:    return "the password is wrong";
+    case NET_WIFI_FAIL_TIMEOUT:     return "the access point stopped answering";
+    case NET_WIFI_FAIL_DEVICE:      return "the Wi-Fi adapter failed";
+    case NET_WIFI_FAIL_LOST:        return "the network went out of reach";
+    case NET_WIFI_FAIL_KICKED:      return "the access point disconnected this computer";
+    default:                        return "it did not work";
+    }
+}
+
+/* ------------------------------------------------------- DNS servers -- */
+
+int dns_list_parse(const char *text, uint32_t *out, int max)
+{
+    int count = 0;
+    const char *p = text;
+    for (;;) {
+        while (*p == ' ' || *p == ',' || *p == ';' || *p == '\t')
+            p++;
+        if (*p == '\0')
+            return count;
+        char word[20];
+        size_t n = 0;
+        while (*p != '\0' && *p != ' ' && *p != ',' && *p != ';' && *p != '\t') {
+            if (n + 1 >= sizeof word)
+                return -1;
+            word[n++] = *p++;
+        }
+        word[n] = '\0';
+        uint32_t address;
+        if (!net_parse_ipv4(word, &address) || address == 0 || address == 0xFFFFFFFFu ||
+            (address >> 24) == 127 || (address >> 24) >= 224)
+            return -1;
+        if (count >= max)
+            return -1;
+        out[count++] = address;
+    }
+}
+
 const char *net_error_text(int err)
 {
     switch (err) {
