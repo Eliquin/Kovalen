@@ -15,6 +15,7 @@
 #include "proc/uaccess.h"
 #include "session/session.h"
 #include "fs/storage.h"
+#include "fs/diskservice.h"
 #include "abi/volume.h"
 #include "abi/file.h"
 #include "lib/errno.h"
@@ -36,6 +37,8 @@ int64_t sys_volume(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5
 {
     if (a4 != 0 || a5 != 0)
         return -EINVAL;
+    if (op >= DISK_SVC_ATTACH && op <= DISK_SVC_RULES)
+        return disk_service_op(op, a, b);   /* the disk service only */
     struct cred me = process_cred(process_current());
     switch (op) {
     case VOLUME_LIST: {

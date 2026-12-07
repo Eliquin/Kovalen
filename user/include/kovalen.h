@@ -325,6 +325,16 @@ static inline int volume_eject(const char *path)
 { return (int)syscall3(SYS_VOLUME, VOLUME_EJECT, path, 0); }
 static inline int volume_mount(const char *device, char *path_out)
 { return (int)syscall3(SYS_VOLUME, VOLUME_MOUNT, device, path_out); }
+/* The disk service's own calls (abi/volume.h, DISK_SVC_*): -EPERM for
+ * every other program. */
+static inline int disk_service_attach(void)
+{ return (int)syscall3(SYS_VOLUME, DISK_SVC_ATTACH, 0, 0); }
+static inline int disk_service_wait(uint64_t timeout_ms)
+{ return (int)syscall3(SYS_VOLUME, DISK_SVC_WAIT, timeout_ms, 0); }
+static inline int disk_service_mount(const struct disk_svc_mount *in, char *path_out)
+{ return (int)syscall3(SYS_VOLUME, DISK_SVC_MOUNT, in, path_out); }
+static inline long disk_service_rules(char *out, size_t max)
+{ return syscall3(SYS_VOLUME, DISK_SVC_RULES, out, max); }
 
 /* Disks (abi/disk.h): the description (anyone), jobs (root). */
 static inline int disk_status(struct disk_status *out)

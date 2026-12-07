@@ -137,6 +137,7 @@ static void one_session(struct initk_registry *r)
     one_of_role(r, INITK_ROLE_SESSION, "session service");
     one_of_role(r, INITK_ROLE_NET, "network service");
     one_of_role(r, INITK_ROLE_ACCOUNTS, "account service");
+    one_of_role(r, INITK_ROLE_DISKS, "disk service");
 }
 
 /* An account a service runs as that is not listed yet is fine while an

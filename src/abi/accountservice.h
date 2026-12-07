@@ -156,11 +156,13 @@ struct account_svc_entry {
 #define ACCOUNT_SVC_UID_ACCOUNTK    101u    /* the account service (section 13) */
 #define ACCOUNT_SVC_UID_SECURITYK   102u    /* the security service: owns the
                                              * store, Kovalen/System            */
-#define ACCOUNT_SVC_SERVICE_COUNT   3
+#define ACCOUNT_SVC_UID_DISKK       103u    /* the disk service (section 15)   */
+#define ACCOUNT_SVC_SERVICE_COUNT   4
 #define ACCOUNT_SVC_SERVICE_ACCOUNTS {          \
     { "netk",      ACCOUNT_SVC_UID_NETK },      \
     { "accountk",  ACCOUNT_SVC_UID_ACCOUNTK },  \
     { "securityk", ACCOUNT_SVC_UID_SECURITYK }, \
+    { "diskk",     ACCOUNT_SVC_UID_DISKK },     \
 }
 
 /* account_svc_event.type: the security log's (abi/security.h,

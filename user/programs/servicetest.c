@@ -21,6 +21,7 @@
 #include "abi/netservice.h"
 #include "abi/accountservice.h"
 #include "abi/security.h"
+#include "abi/volume.h"
 
 static int failures;
 
@@ -159,7 +160,7 @@ static void test_spawn_rules(void)
     struct process_spawned out;
     struct process_spawn r;
 
-    r = request_for(argv, 3, 0x40);
+    r = request_for(argv, 3, 0x80);
     CHECK(process_spawn(&r, &out) == -EINVAL, "unknown flag");
     r = request_for(argv, 3, PROCESS_SPAWN_PROTECTED);
     CHECK(process_spawn(&r, &out) == -EPERM, "PROTECTED from an ordinary program");
@@ -198,6 +199,13 @@ static void test_spawn_rules(void)
     CHECK(syscall3(SYS_SECURITY, ACCOUNT_SVC_KEEP, file, 16) == -EPERM, "ACCOUNT_SVC_KEEP");
     CHECK(syscall3(SYS_SECURITY, ACCOUNT_SVC_RECALL, file, sizeof file) == -EPERM,
           "ACCOUNT_SVC_RECALL");
+    r = request_for(argv, 3, PROCESS_SPAWN_DISK_SERVICE);
+    CHECK(process_spawn(&r, &out) == -EPERM, "DISK_SERVICE from an ordinary program");
+    CHECK(syscall1(SYS_VOLUME, DISK_SVC_ATTACH) == -EPERM, "DISK_SVC_ATTACH");
+    CHECK(syscall2(SYS_VOLUME, DISK_SVC_WAIT, 0) == -EPERM, "DISK_SVC_WAIT");
+    struct disk_svc_mount mount = { .device = "usb0", .plug = 1, .place = "" };
+    CHECK(syscall3(SYS_VOLUME, DISK_SVC_MOUNT, &mount, file) == -EPERM, "DISK_SVC_MOUNT");
+    CHECK(syscall3(SYS_VOLUME, DISK_SVC_RULES, file, sizeof file) == -EPERM, "DISK_SVC_RULES");
     r = request_for(argv, 3, 0);
     r.uid = 0;
     CHECK(process_spawn(&r, &out) == -EINVAL, "a uid without a gid");

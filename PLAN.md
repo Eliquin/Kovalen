@@ -139,8 +139,8 @@ programs whose job is to crash.
    layer 2. A service that crashes is restarted; a kernel that crashes
    takes everything with it, and every line in it is a line an attacker
    can aim at. DHCP and the WPA handshake moved out to `netk` in v0.3
-   Foundation 2 item 2; the account store (`accounts.c`) and the disk
-   manager still live in the kernel, and Foundation 2 moves them out. (Owner's decision, December 2026.)
+   Foundation 2 item 2, the account store to `accountk` (item 3) and the
+   mount policy to `diskk` (item 4). (Owner's decision, December 2026.)
 
 ### Where every program belongs today
 
@@ -477,7 +477,7 @@ until the kernel is hardened and fast*). After the Foundation:
      rescue console's fallback, `netk` as its service account, the tests
      (KTESTs with `accountk` running, a host fuzzer for the file, a
      recovery-test stick without `accountk`), the docs.
-4. **The disk manager**: mount policy (which stick to mount where, the
+4. ✅ **The disk manager** (done: `diskk`, started by `initk` from `res/services/diskk.conf` - role `disks`, user `diskk` (uid 103), rules in `/res/defaults/disks.conf` under root's `/home/root/Settings/disks.conf`; the kernel mounts only the system disk itself, and everything when no disk service runs (rescue, selftest); `src/fs/diskservice.c`, `user/programs/diskk/`, KTESTs in `src/fs/diskk_test.c`; docs/SERVICES.md section 15): mount policy (which stick to mount where, the
    "in use" bookkeeping the Files app shows) moves to a service; the
    kernel keeps the mount mechanism and the file systems.
    Owner's choice (December 2026): the move plus **rules per volume**

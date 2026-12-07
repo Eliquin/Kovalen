@@ -742,9 +742,9 @@ too):
 
 | Operation | What the kernel does |
 |---|---|
-| `DISK_SVC_ATTACH` | makes the caller the disk service; queues the state of every volume it can read, mounted or not |
-| `DISK_SVC_WAIT` | the next event, or none within the timeout: a volume's state (device, kind, label, serial, size, removable, read-only, ejected, where it is mounted) when it appears or changes, and "gone" when its stick is pulled |
-| `DISK_SVC_MOUNT` | mounts a volume at the next free `/diskN` or at the folder `diskk` names, read-only if asked. Refused: a volume already mounted, ejected, or being changed by the Disks app; a folder that is not one new name directly under `/` (letters, digits, `-`, `_`; at most 32), that already exists, that is `/disk` or `/diskN`, or that is one of the system's (`/bin`, `/boot`, `/config`, `/dev`, `/home`, `/res`, `/tmp`, ...). The kernel makes the folder as root and removes it when the volume is unmounted. Read-only is a mark on the device: it holds for mounts by hand too, until the stick is plugged in again |
+| `DISK_SVC_ATTACH` | makes the caller the disk service (`-EBUSY` while another one is attached) |
+| `DISK_SVC_WAIT` | 1 as soon as a volume appeared, changed or went since the service last asked, 0 if nothing did within the timeout. There is no queue to overflow: `diskk` then reads the whole list (`VOLUME_LIST`, which gives every volume's kind, label, serial number, read-only and ejected marks, where it is mounted, and its *plug* - a number new at every plug-in, so a stick pulled and put back is a new volume) and looks once at every plug it hasn't seen |
+| `DISK_SVC_MOUNT` | mounts a volume (by device name and plug) at the next free `/diskN` or at the folder `diskk` names, read-only if asked. Refused: a plug that is not the device's now (`-ESTALE`: the stick was swapped), a volume already mounted (`-EBUSY`), ejected (`-EACCES`), or being changed by the Disks app; a folder that is not one new name directly under `/` (letters, digits, `-`, `_`; at most 32), that already exists (`-EEXIST`), that is `/disk` or `/diskN`, or that is one of the system's (`/bin`, `/boot`, `/config`, `/dev`, `/home`, `/res`, `/tmp`, ..., in any case; `-EINVAL`). `diskk` then mounts it at the next `/diskN` instead and logs why. The kernel makes the folder as root and removes it when the volume is unmounted. Read-only is a mark on the device: it holds for mounts by hand too, until the stick is plugged in again |
 | `DISK_SVC_RULES` | the bytes of root's `/home/root/Settings/disks.conf` (at most 8 KiB; `-ENOENT` if there is none). `diskk` can't read root's home itself, and shouldn't be able to |
 
 A volume mounted by a person after it was ejected goes back to the
@@ -756,7 +756,7 @@ place.
 explained) and root's own `disks.conf`, in the settings format;
 `config set disks ...` as root changes it. One section per volume, by
 its serial number as Windows shows it (`vol` in a Command Prompt; the
-Files app's properties and `mount` list show it too):
+Files app's Properties window and the shell's `disks` list show it too):
 
 ```
 [all]
@@ -768,6 +768,10 @@ place = "/backup"           # where; "" = the next /diskN
 access = "read-only"        # or "normal"
 mount = "auto"              # or "never"
 ```
+
+A volume's rule replaces the `[all]` one whole: what it leaves out is
+`mount = "auto"`, `access = "normal"`, `place = ""`. A rule in root's
+file replaces the same volume's rule in the defaults.
 
 A rule only applies when a volume appears (at boot or plugged in): a
 mounted volume isn't moved. `diskk` reads the rules again for every

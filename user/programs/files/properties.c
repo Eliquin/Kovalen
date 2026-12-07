@@ -72,6 +72,7 @@ static struct {
     struct file_info  info;
     struct fs_info    fs;
     bool              have_fs;
+    uint32_t          serial;           /* the volume's, as disks.conf names it */
     bool              is_root, is_volume, is_folder;
     enum icon_id      icon_id;
     struct gfx_surface big_icon;
@@ -266,9 +267,16 @@ static int load(const char *path)
     if (err < 0)
         return err;
     p.have_fs = fs_info(p.path, &p.fs) == 0;
+    p.serial = 0;
     if (p.have_fs) {
         p.fs.type[sizeof p.fs.type - 1] = '\0';
         p.fs.label[sizeof p.fs.label - 1] = '\0';
+        p.fs.device[sizeof p.fs.device - 1] = '\0';
+        struct volume_device volumes[MAX_VOLUMES];
+        long n = volume_list(volumes, MAX_VOLUMES);
+        for (long i = 0; i < n && i < MAX_VOLUMES; i++)
+            if (strcmp(volumes[i].name, p.fs.device) == 0)
+                p.serial = volumes[i].serial;
     }
     p.is_root = path_is_root(p.path);
     p.is_volume = path_is_top_level(p.path) && p.info.type == FILE_TYPE_DIR;
@@ -356,6 +364,11 @@ static int32_t render(struct gfx_surface *s, int32_t width)
         if (p.have_fs && !p.is_root) {
             if (p.fs.device[0] != '\0')
                 ROW("Disk:", p.fs.device);
+            if (p.serial != 0) {            /* what a rule in disks.conf names */
+                snprintf(text, sizeof text, "%04X-%04X", (unsigned)(p.serial >> 16),
+                         (unsigned)(p.serial & 0xffff));
+                ROW("Serial number:", text);
+            }
             snprintf(text, sizeof text, "%s%s", p.fs.type, p.fs.read_only ? ", read-only" : "");
             ROW("File system:", text);
             uint64_t used = p.fs.total_bytes > p.fs.free_bytes

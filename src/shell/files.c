@@ -733,9 +733,13 @@ void cmd_disks(const char *args)
         human_size(d->sectors * SECTOR_SIZE, size, sizeof size);
         if (storage_mount_point(d, where) < 0)
             strlcpy(where, d->parent == NULL ? "" : "-", sizeof where);
-        kprintf("  %s%-*s %10s  %-28s %s%s\n", d->parent ? "  " : "", d->parent ? 8 : 10,
+        char serial[16] = "";
+        uint32_t number = storage_volume_serial(d);
+        if (number != 0)                    /* what a rule in disks.conf names */
+            ksnprintf(serial, sizeof serial, " [%04X-%04X]", number >> 16, number & 0xffff);
+        kprintf("  %s%-*s %10s  %-28s %s%s%s\n", d->parent ? "  " : "", d->parent ? 8 : 10,
                 d->name, size, d->parent ? d->partition_type : d->model, where,
-                d->read_only ? " (read-only)" : "");
+                d->read_only ? " (read-only)" : "", serial);
     }
     block_put_all(list, count);
     storage_unlock();

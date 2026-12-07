@@ -73,7 +73,9 @@
 #define PROCESS_SPAWN_NET_SERVICE     (1u << 4)  /* process 1 only (abi/netservice.h) */
 #define PROCESS_SPAWN_ACCOUNT_SERVICE (1u << 5)  /* process 1, /bin/accountk only
                                                   * (abi/accountservice.h)        */
-#define PROCESS_SPAWN_FLAGS           0x3fu
+#define PROCESS_SPAWN_DISK_SERVICE    (1u << 6)  /* process 1, /bin/diskk only
+                                                    * (abi/volume.h's DISK_SVC_*) */
+#define PROCESS_SPAWN_FLAGS           0x7fu
 
 /* process_spawn.uid / .gid: run as the caller does. Another account is
  * root's choice only. */

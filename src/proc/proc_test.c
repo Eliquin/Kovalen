@@ -250,7 +250,7 @@ KTEST(spawn_can_make_the_foreground_before_the_program_runs)
 {
     static const char *const argv[] = { "spin", "sleep" };
     struct process *p;
-    KCHECK_EQ(process_spawn_flags("spin", argv, 2, NULL, "/", 0x100, &p), -EINVAL);
+    KCHECK_EQ(process_spawn_flags("spin", argv, 2, NULL, "/", 0x200, &p), -EINVAL);
     KCHECK_EQ(process_spawn_flags("spin", argv, 2, NULL, "/", SPAWN_FOREGROUND, &p), 0);
     KCHECK(process_in_foreground(p));
     process_kill(p);

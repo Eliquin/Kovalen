@@ -6,6 +6,7 @@
 #include "fs/fat.h"
 #include "fs/ntfs.h"
 #include "fs/exfat.h"
+#include "fs/diskservice.h"
 #include "session/homes.h"
 #include "block/block.h"
 #include "lib/string.h"
@@ -52,10 +53,86 @@ static int next_free_path(char *out)
     return -ENOSPC;
 }
 
+/* "/disk" or "/disk" and digits: the names the kernel chooses itself. */
+static bool disk_name(const char *path)
+{
+    if (strncmp(path, "/disk", 5) != 0)
+        return false;
+    for (const char *c = path + 5; *c; c++)
+        if (*c < '0' || *c > '9')
+            return false;
+    return true;
+}
+
+/* Folders the disk service's places made (DISK_SVC_MOUNT): removed at
+ * unmount, like the /diskN ones. Under storage_mutex. */
+#define PLACES_MADE 16
+static char places_made[PLACES_MADE][40];
+
+static bool place_made(const char *path)
+{
+    for (size_t i = 0; i < PLACES_MADE; i++)
+        if (places_made[i][0] != '\0' && strcmp(places_made[i], path) == 0)
+            return true;
+    return false;
+}
+
+static void forget_place(const char *path)
+{
+    for (size_t i = 0; i < PLACES_MADE; i++)
+        if (strcmp(places_made[i], path) == 0)
+            places_made[i][0] = '\0';
+}
+
+static bool remember_place(const char *path)
+{
+    for (size_t i = 0; i < PLACES_MADE; i++)
+        if (places_made[i][0] == '\0') {
+            strlcpy(places_made[i], path, sizeof places_made[i]);
+            return true;
+        }
+    return false;
+}
+
 /* Directories we made only to mount something on: removed at unmount. */
 static bool made_by_us(const char *path)
 {
-    return strncmp(path, "/disk", 5) == 0 && strchr(path + 1, '/') == NULL;
+    return disk_name(path) || place_made(path);
+}
+
+/* Folders a disk service's place may never be: the system's own. */
+static const char *const system_folders[] = {
+    "bin", "boot", "config", "dev", "etc", "home", "lib", "media", "mnt", "proc",
+    "res", "root", "run", "sbin", "srv", "sys", "tmp", "usr", "var",
+};
+
+/* A place the disk service may name (abi/volume.h, DISK_SVC_MOUNT): one
+ * new name directly under /, letters, digits, '-' and '_', at most 32,
+ * not /disk or /diskN and not a system folder. */
+bool storage_place_allowed(const char *place)
+{
+    if (place[0] != '/')
+        return false;
+    size_t n = strlen(place + 1);
+    if (n == 0 || n > 32)
+        return false;
+    for (const char *c = place + 1; *c; c++) {
+        bool ok = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
+                  (*c >= '0' && *c <= '9') || *c == '-' || *c == '_';
+        if (!ok)
+            return false;
+    }
+    if (disk_name(place))
+        return false;
+    for (size_t i = 0; i < sizeof system_folders / sizeof system_folders[0]; i++) {
+        /* Compared without case: FAT32's names are. */
+        const char *a = place + 1, *b = system_folders[i];
+        while (*a && *b && (*a | 0x20) == *b)
+            a++, b++;
+        if (*a == '\0' && *b == '\0')
+            return false;
+    }
+    return true;
 }
 
 /* The filesystems we know, in the order we try them. FAT32 is read and
@@ -82,6 +159,32 @@ static const char *kind_of(struct block_device *dev, size_t *index)
     return NULL;
 }
 
+/* The serial number in a volume's boot sector, without mounting it: what
+ * the file system reports once mounted (fs->volume_serial). 0: none. */
+static uint32_t serial_of(struct block_device *dev, size_t kind)
+{
+    uint8_t *boot = kmalloc(512);
+    if (boot == NULL || block_read(dev, 0, 1, boot) < 0) {
+        kfree(boot);
+        return 0;
+    }
+    uint32_t serial = 0;
+    if (kind == 0 && boot[0x42] == 0x29)            /* FAT32, if it says it has one */
+        memcpy(&serial, boot + 0x43, 4);
+    else if (kind == 1)                             /* NTFS: the low half */
+        memcpy(&serial, boot + 0x48, 4);
+    else if (kind == 2)                             /* exFAT */
+        memcpy(&serial, boot + 0x64, 4);
+    kfree(boot);
+    return serial;
+}
+
+uint32_t storage_volume_serial(struct block_device *dev)
+{
+    size_t kind;
+    return kind_of(dev, &kind) != NULL ? serial_of(dev, kind) : 0;
+}
+
 static int mount_any(struct block_device *dev, struct filesystem **out)
 {
     size_t i;
@@ -90,7 +193,11 @@ static int mount_any(struct block_device *dev, struct filesystem **out)
     return kinds[i].mount(dev, out);
 }
 
-static int mount_locked(struct block_device *dev, const char *path, char *path_out)
+/* Mount `dev` at `path` (NULL: the next /diskN). A folder that isn't
+ * there is made: as root for a place the kernel or the disk service chose
+ * (`system_place`), else with the caller's rights. */
+static int mount_at(struct block_device *dev, const char *path, bool system_place,
+                    char *path_out)
 {
     char chosen[FILE_PATH_MAX];
     if (storage_mount_point(dev, chosen) == 0)
@@ -120,11 +227,18 @@ static int mount_locked(struct block_device *dev, const char *path, char *path_o
          * root: a person allowed to mount their USB drive (SYS_VOLUME)
          * needn't be able to write to /, and the folder shouldn't be
          * theirs. A path someone named is made with their own rights. */
-        struct cred saved = path == NULL ? cred_begin_system_work() : cred_current();
+        bool system = path == NULL || system_place;
+        /* A disk service's place is remembered first, so that it is
+         * removed again at unmount (no room: not made at all). */
+        if (path != NULL && system_place && !remember_place(chosen))
+            return -ENOSPC;
+        struct cred saved = system ? cred_begin_system_work() : cred_current();
         err = vfs_mkdir(chosen);
-        if (path == NULL)
+        if (system)
             cred_end_system_work(saved);
         made = err == 0;
+        if (!made && path != NULL && system_place)
+            forget_place(chosen);
     }
     if (err == 0)
         err = vfs_mount(chosen, fs);
@@ -135,10 +249,12 @@ static int mount_locked(struct block_device *dev, const char *path, char *path_o
         mutex_unlock(&fs->lock);
         kfree(fs);
         if (made) {
-            struct cred saved = path == NULL ? cred_begin_system_work() : cred_current();
+            bool system = path == NULL || system_place;
+            struct cred saved = system ? cred_begin_system_work() : cred_current();
             vfs_rmdir(chosen);
-            if (path == NULL)
+            if (system)
                 cred_end_system_work(saved);
+            forget_place(chosen);
         }
         return err;
     }
@@ -146,6 +262,11 @@ static int mount_locked(struct block_device *dev, const char *path, char *path_o
         strlcpy(path_out, chosen, FILE_PATH_MAX);
     homes_attach();                     /* /home goes onto a disk if it can */
     return 0;
+}
+
+static int mount_locked(struct block_device *dev, const char *path, char *path_out)
+{
+    return mount_at(dev, path, false, path_out);
 }
 
 static int unmount_locked(const char *path)
@@ -169,6 +290,7 @@ static int unmount_locked(const char *path)
         struct cred saved = cred_begin_system_work();
         vfs_rmdir(normal);                  /* just the empty mount point */
         cred_end_system_work(saved);
+        forget_place(normal);
     }
     if (err < 0 && fs != NULL)
         homes_attach();                     /* still mounted: /home goes back */
@@ -312,7 +434,13 @@ static int mount_by_name(const char *device, bool removable_only, const char *pa
     } else if (removable_only && !storage_removable(dev)) {
         err = -EPERM;
     } else {
-        err = mount_locked(dev, path, path_out);
+        /* Back where the disk service last put it, if that is free. */
+        struct file_info info;
+        if (path == NULL && dev->last_place[0] != '\0' &&
+            vfs_stat(dev->last_place, &info) == -ENOENT)
+            err = mount_at(dev, dev->last_place, true, path_out);
+        else
+            err = mount_locked(dev, path, path_out);
         if (err == 0)
             dev->ejected = false;
     }
@@ -360,6 +488,8 @@ size_t storage_list(struct volume_device *out, size_t max)
                             ? VOLUME_READ_ONLY : 0) |
                        (dev->ejected ? VOLUME_EJECTED : 0);
             v->bytes = dev->sectors * 512u;
+            v->plug = dev->plug;
+            v->serial = name != NULL ? serial_of(dev, kind) : 0;
         }
         n++;
     }
@@ -368,23 +498,119 @@ size_t storage_list(struct volume_device *out, size_t max)
     return n;
 }
 
-/* Set once boot has mounted the disks (the file system is up by then). */
-static bool booted;
+/*
+ * Who mounts what (docs/SERVICES.md section 15):
+ *   BOOTING   only the system disk is mounted; a stick plugged in waits
+ *             for the boot to decide (it is found then)
+ *   SERVICE   process 1 runs: the disk service mounts what is plugged in
+ *   FALLBACK  no disk service (initk=off, the rescue console, the
+ *             kernel's tests): the kernel mounts everything, as it
+ *             always did
+ */
+static enum { BOOTING, SERVICE, FALLBACK } mode = BOOTING;
+
+void storage_mount_system_disk(void)
+{
+    mutex_lock(&storage_mutex);
+    struct block_device *devices[MAX_DEVICES];
+    size_t count = block_get_all(devices, MAX_DEVICES);
+    for (size_t i = 0; i < count; i++) {
+        struct block_device *dev = devices[i];
+        char path[FILE_PATH_MAX];
+        size_t kind;
+        /* The first writable FAT32 volume: homes.c puts the security
+         * store, /home and /config on it. */
+        if (dev->read_only || dev->ejected || block_claimed(dev) ||
+            storage_mount_point(dev, path) == 0 || kind_of(dev, &kind) == NULL || kind != 0)
+            continue;
+        struct fs_info info;
+        int err = mount_locked(dev, "/disk", path);
+        if (err < 0) {
+            klog_warn("%s: can't mount its FAT32 volume (%s)", dev->name, error_name(err));
+            continue;
+        }
+        if (vfs_statfs(path, &info) == 0)
+            klog_ok("%s: FAT32 \"%s\" mounted at %s, the system disk (%lu MiB free of %lu)",
+                    dev->name, info.label, path, info.free_bytes >> 20, info.total_bytes >> 20);
+        break;
+    }
+    block_put_all(devices, count);
+    mutex_unlock(&storage_mutex);
+}
 
 void storage_automount(void)
 {
     mutex_lock(&storage_mutex);
+    mode = FALLBACK;
     automount_locked();
-    booted = true;
+    mutex_unlock(&storage_mutex);
+}
+
+void storage_service_mode(void)
+{
+    mutex_lock(&storage_mutex);
+    mode = SERVICE;
+    mutex_unlock(&storage_mutex);
+}
+
+void storage_fallback_mode(void)
+{
+    mutex_lock(&storage_mutex);
+    mode = FALLBACK;
     mutex_unlock(&storage_mutex);
 }
 
 void storage_hotplug(void)
 {
     mutex_lock(&storage_mutex);
-    if (booted)                 /* else boot's own automount will find it */
+    if (mode == FALLBACK)
         automount_locked();
     mutex_unlock(&storage_mutex);
+    disk_service_changed();     /* SERVICE: diskk decides; BOOTING: later */
+}
+
+int storage_mount_service(const char *device, uint64_t plug, const char *place, bool read_only,
+                          char *path_out)
+{
+    if (place[0] != '\0' && !storage_place_allowed(place))
+        return -EINVAL;
+    mutex_lock(&storage_mutex);
+    struct block_device *dev = block_get(device);
+    int err = 0;
+    char path[FILE_PATH_MAX];
+    struct file_info info;
+    if (dev == NULL || dev->plug != plug)
+        err = -ESTALE;                  /* pulled out, or another stick now */
+    else if (dev->ejected)
+        err = -EACCES;                  /* only a person mounts it again */
+    else if (storage_mount_point(dev, path) == 0)
+        err = -EBUSY;
+    else if (place[0] != '\0' && vfs_stat(place, &info) != -ENOENT)
+        err = -EEXIST;                  /* never over something that is there */
+    if (err == 0 && read_only && !dev->read_only) {
+        dev->read_only = true;
+        strlcpy(dev->read_only_reason, "a rule for this volume says read-only",
+                sizeof dev->read_only_reason);
+    }
+    if (err == 0)
+        err = mount_at(dev, place[0] != '\0' ? place : NULL, true, path_out);
+    if (err == 0) {
+        strlcpy(dev->last_place, place, sizeof dev->last_place);
+        size_t kind = 0;
+        const char *name = kind_of(dev, &kind);
+        bool ro = dev->read_only || kind != 0;
+        struct fs_info info;
+        if (vfs_statfs(path_out, &info) == 0)
+            klog_ok("%s: %s \"%s\" mounted at %s (%lu MiB free of %lu%s; the disk service)",
+                    dev->name, name ? name : "?", info.label, path_out,
+                    info.free_bytes >> 20, info.total_bytes >> 20, ro ? ", read-only" : "");
+        else
+            klog_ok("%s: %s mounted at %s%s (the disk service)", dev->name, name ? name : "?",
+                    path_out, ro ? ", read-only" : "");
+    }
+    block_put(dev);
+    mutex_unlock(&storage_mutex);
+    return err;
 }
 
 int storage_forget(struct block_device *disk)

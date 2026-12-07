@@ -96,6 +96,12 @@ struct block_device {
                                          * or handed back (disks) at refs 0 */
     uint64_t sectors_read, sectors_written;   /* at the driver level      */
     uint64_t io_errors;
+    uint64_t plug;                      /* new at every block_register: the
+                                         * same name with another number is
+                                         * another stick (SYS_VOLUME)       */
+    char     last_place[40];            /* where the disk service last mounted
+                                         * it ("" = /diskN): a mount by hand
+                                         * after an eject goes back there   */
     uint64_t lost_writes;               /* whole disks: blocks the cache gave
                                          * up on; the disk is read-only from
                                          * the first, and block_sync fails */
@@ -234,6 +240,9 @@ int  block_shutdown_all(void);
  * the block layer itself stays unaware of filesystems.
  */
 void block_set_sync_hook(int (*hook)(void));
+/* Called after every block_changed (the disk service waits on it:
+ * fs/diskservice.c). Must not sleep. */
+void block_set_change_hook(void (*hook)(void));
 
 /* Mark a device as in use (e.g. mounted) / no longer in use. A device in
  * use can't be unregistered, repartitioned or formatted. */

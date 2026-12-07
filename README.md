@@ -227,7 +227,10 @@ understand all of it.
   folders) and **exFAT**: a laptop's Windows partitions and an external
   drive show up as `/disk1`, `/disk2`, ... and nothing on them can be
   changed. (Boot options `nvme=rw` and `usbdisk=rw` allow writing FAT32
-  volumes there.)
+  volumes there.) Which volume is mounted where is up to the disk service
+  `diskk`: root can give a stick, by its serial number, its own folder
+  (`/backup`), make it read-only or keep it from being mounted by itself
+  (`/home/root/Settings/disks.conf`; docs/SERVICES.md section 15).
   Programs use files through system calls; `fsck` checks and repairs a
   volume; `shutdown` writes everything and powers off through ACPI
 - **DMA isolation** with an Intel IOMMU (VT-d) when the machine has one:

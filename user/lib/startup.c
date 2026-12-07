@@ -8,7 +8,7 @@
 /* The session's and the services' own programs: never "an app to start
  * at login" (one would fight the real one for the screen or a port). */
 static const char *const reserved[] = {
-    "desktop", "login", "initk", "sessionk", "securityk", "accountk", "netk",
+    "desktop", "login", "initk", "sessionk", "securityk", "accountk", "netk", "diskk",
 };
 
 static const char *const known_programs[] = {

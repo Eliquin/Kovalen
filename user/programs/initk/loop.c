@@ -188,6 +188,8 @@ static void start_service(size_t i, uint64_t now)
         flags |= PROCESS_SPAWN_NET_SERVICE;
     if (s->role == INITK_ROLE_ACCOUNTS)
         flags |= PROCESS_SPAWN_ACCOUNT_SERVICE;
+    if (s->role == INITK_ROLE_DISKS)
+        flags |= PROCESS_SPAWN_DISK_SERVICE;
     struct process_spawn request = {
         .program = (uint64_t)(uintptr_t)argv[0], .argv = (uint64_t)(uintptr_t)argv,
         .argc = argc, .cwd = (uint64_t)(uintptr_t)"/",

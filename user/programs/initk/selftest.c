@@ -311,7 +311,7 @@ static void test_rules(void)
           svc("t")->role == INITK_ROLE_NET, "role net");
     CHECK(accepted("[service]\nprogram = p\nrole = accounts\n") &&
           svc("t")->role == INITK_ROLE_ACCOUNTS, "role accounts");
-    CHECK(refused("[service]\nprogram = p\nrole = desktop\n", 3, "\"net\" or \"accounts\""),
+    CHECK(refused("[service]\nprogram = p\nrole = desktop\n", 3, "\"accounts\" or \"disks\""),
           "an unknown role");
 
     /* numbers */

@@ -99,6 +99,7 @@
 #include "block/block.h"
 #include "fs/vfs.h"
 #include "fs/storage.h"
+#include "fs/diskservice.h"
 #include "session/homes.h"
 #include "session/secure.h"
 #include "proc/accounts.h"
@@ -664,10 +665,13 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     /* From now on the disk flusher also syncs the filesystems (FAT keeps
      * state of its own in memory; see block_set_sync_hook). */
     block_set_sync_hook(vfs_sync_all);
+    block_set_change_hook(disk_service_changed);
     klog_ok("File system: / and /tmp in RAM, programs in /bin");
     STEP(94, "Mounting the disks");
     size_t mounts_before = count_mounts();
-    storage_automount();
+    /* Only the system disk now: the rest is the disk service's, or -
+     * without one (tests, the rescue console) - mounted below. */
+    storage_mount_system_disk();
     if (count_mounts() == mounts_before)
         klog_info("No FAT32 volume found on the disks (see `disks`, `format`)");
     homes_init();                       /* /home and the accounts: disk or RAM */
@@ -742,6 +746,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
             homes_create("ktuser", uid);
         if (uid != UID_USER)
             klog_warn("Tests: ktuser is uid %u, not %u", uid, UID_USER);
+        storage_automount();            /* no disk service: every volume */
         ktest_run_all();
         kprintf("Test run finished. You can turn off the machine.\n");
         cpu_halt_forever();
@@ -763,6 +768,15 @@ __attribute__((noreturn)) static void kmain_phase2(void)
  * console, without services.
  */
 #define INIT_PROGRAM "initk"
+
+/* Without process 1 there is no disk service: the kernel mounts every
+ * volume itself, as it always did (docs/SERVICES.md section 15). */
+static void rescue_without_services(const char *reason)
+{
+    storage_automount();
+    session_rescue(reason);
+}
+
 static void start_process_one(void)
 {
     char reason[INIT_RESCUE_REASON_MAX];
@@ -773,7 +787,7 @@ static void start_process_one(void)
     if (policy != NULL) {
         klog_fail("Init: not started - the release boot policy was not met");
         ksnprintf(reason, sizeof reason, "release boot policy: %s", policy);
-        session_rescue(reason);
+        rescue_without_services(reason);
         return;
     }
     /* A recoverable boot stage failed (boot/boot_stage.h): the kernel
@@ -781,24 +795,25 @@ static void start_process_one(void)
     const char *stage = boot_stage_rescue_reason();
     if (stage != NULL) {
         klog_fail("Init: not started - a boot stage failed");
-        session_rescue(stage);
+        rescue_without_services(stage);
         return;
     }
     /* The boot menu's rescue entry: no services, the console for repairs
      * (root's password still asked: it weakens nothing). */
     if (boot_cmdline_has("rescue")) {
         klog_info("Init: not started - the boot menu's rescue entry was chosen");
-        session_rescue("chosen from the boot menu (Kovalen - rescue console): no services "
+        rescue_without_services("chosen from the boot menu (Kovalen - rescue console): no services "
                        "were started");
         return;
     }
     if (boot_cmdline_has("initk=off")) {
         klog_warn("Init: initk=off: no services this boot");
-        session_rescue("the boot menu said initk=off: no services were started");
+        rescue_without_services("the boot menu said initk=off: no services were started");
         return;
     }
     const char *argv[] = { INIT_PROGRAM };
     struct cred root = CRED_ROOT;
+    storage_service_mode();             /* diskk mounts the other volumes */
     struct process *p;
     int err = process_spawn_as(INIT_PROGRAM, argv, 1, NULL, "/", SPAWN_INIT | SPAWN_NEW_GROUP,
                                &root, &p);
@@ -806,7 +821,7 @@ static void start_process_one(void)
         klog_fail("Init: can't start /bin/%s: %s", INIT_PROGRAM, error_name(err));
         ksnprintf(reason, sizeof reason, "process 1 (/bin/%s) could not be started: %s",
                   INIT_PROGRAM, error_name(err));
-        session_rescue(reason);
+        rescue_without_services(reason);
         return;
     }
     /* Our reference stays: process 1 never ends (if it does, the kernel

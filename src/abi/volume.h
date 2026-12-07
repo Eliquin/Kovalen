@@ -27,9 +27,41 @@
  *   -ENODEV   no such device       -EBUSY  already mounted (or in use)
  *   -EMEDIUMTYPE-like errors come from the file system (bad volume)
  *
+ * A volume mounted by hand after it was ejected goes back to the folder
+ * it was last mounted at, if that folder is free (until it is unplugged).
+ *
  * WHO MAY: root, any drive. The person logged in (or anyone, while nobody
  * is): REMOVABLE drives only - their USB sticks, not the computer's own
  * disks, which only root unmounts. Listing is open to every program.
+ *
+ * THE DISK SERVICE (diskk, docs/SERVICES.md section 15) has four more
+ * operations, refused (-EPERM) to every other program, root too: only the
+ * process process 1 started with PROCESS_SPAWN_DISK_SERVICE may use them,
+ * and only one attaches at a time.
+ *
+ *   DISK_SVC_ATTACH   0                          0                0
+ *       Become the disk service (-EBUSY while another one is). From now
+ *       on the kernel mounts plugged-in volumes only when diskk asks.
+ *   DISK_SVC_WAIT     uint64_t timeout_ms        0                1 / 0
+ *       1 when the volumes changed since the last WAIT (or the ATTACH): a
+ *       stick plugged in or pulled out, a volume mounted, unmounted or
+ *       ejected - then VOLUME_LIST tells what is there now. 0: nothing
+ *       within the timeout. -EINTR.
+ *   DISK_SVC_MOUNT    const struct disk_svc_mount *in   char *path_out   0
+ *       Mount volume `device` - only while its `plug` number is still the
+ *       one diskk saw (-ESTALE: pulled out, or a new stick under the same
+ *       name) - at the next free /diskN (place "") or at `place`: one new
+ *       name directly under / (letters, digits, '-', '_'; at most 32),
+ *       not /disk or /diskN, not one of the system's folders, and not
+ *       existing yet (-EINVAL otherwise; -EEXIST if it exists). The kernel
+ *       makes the folder and removes it at unmount. DISK_SVC_READ_ONLY
+ *       marks the device read-only until it is unplugged: mounts by hand
+ *       are read-only too. -EBUSY mounted, in use or being changed;
+ *       -EACCES ejected (only a person mounts an ejected volume again).
+ *   DISK_SVC_RULES    char *out                  size_t max       bytes
+ *       Root's rules file, /home/root/Settings/disks.conf, at most
+ *       DISK_SVC_RULES_MAX bytes: how many were copied. -ENOENT none,
+ *       -EFBIG bigger than max or DISK_SVC_RULES_MAX.
  */
 #ifndef ABI_VOLUME_H
 #define ABI_VOLUME_H
@@ -39,6 +71,23 @@
 #define VOLUME_LIST   0u
 #define VOLUME_EJECT  1u
 #define VOLUME_MOUNT  2u
+
+#define DISK_SVC_ATTACH  64u
+#define DISK_SVC_WAIT    65u
+#define DISK_SVC_MOUNT   66u
+#define DISK_SVC_RULES   67u
+
+#define DISK_SVC_RULES_MAX  8192u
+#define DISK_SVC_PLACE_MAX  33u         /* "/" + 32 characters, with the NUL: */
+                                        /* see DISK_SVC_MOUNT                 */
+#define DISK_SVC_READ_ONLY  (1u << 0)
+
+struct disk_svc_mount {
+    char     device[16];                /* volume_device.name                */
+    uint64_t plug;                      /* volume_device.plug                */
+    char     place[DISK_SVC_PLACE_MAX + 1];   /* "" or "/backup"             */
+    uint32_t flags;                     /* DISK_SVC_READ_ONLY                */
+};
 
 /* volume_device.flags */
 #define VOLUME_MOUNTED    (1u << 0)
@@ -52,8 +101,14 @@ struct volume_device {
     char     kind[16];                  /* "FAT32", "NTFS", "exFAT"          */
     char     path[256];                 /* where mounted; "" if not          */
     uint32_t flags;                     /* VOLUME_*                          */
-    uint32_t reserved;                  /* 0                                 */
+    uint32_t serial;                    /* the volume's serial number, as
+                                         * Windows shows it ("1A2B-3C4D" is
+                                         * 0x1A2B3C4D); 0 if it has none     */
     uint64_t bytes;                     /* the device's size                 */
+    uint64_t plug;                      /* a number new at every plug-in (and
+                                         * partition table read): the same
+                                         * name with another number is
+                                         * another stick                     */
 };
 
 #endif

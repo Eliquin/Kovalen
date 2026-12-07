@@ -256,6 +256,8 @@ KTEST(accounts_the_directory_has_root_and_the_service_accounts)
     KCHECK_EQ(e.uid, 101u);
     KCHECK(account_by_name("securityk", &e));
     KCHECK_EQ(e.uid, 102u);
+    KCHECK(account_by_name("diskk", &e));
+    KCHECK_EQ(e.uid, 103u);
     KCHECK_EQ(account_check_password("securityk", "", NULL), -EACCES);
     /* A service account: no password to check, no home of its own. */
     KCHECK_EQ(account_check_password("netk", "", NULL), -EACCES);
@@ -292,19 +294,20 @@ KTEST(accounts_the_service_accounts_are_fixed)
     entry(&list[2], "netk", 100, ACCOUNT_ENTRY_SERVICE);
     entry(&list[3], "accountk", 101, ACCOUNT_ENTRY_SERVICE);
     entry(&list[4], "securityk", 102, ACCOUNT_ENTRY_SERVICE);
-    KCHECK(accounts_directory_acceptable(list, 5));
-    KCHECK(!accounts_directory_acceptable(list, 4));            /* securityk dropped */
-    entry(&list[5], "extra", 103, ACCOUNT_ENTRY_SERVICE);
-    KCHECK(!accounts_directory_acceptable(list, 6));            /* one added */
-    entry(&list[5], "bob", 1001, 0);
+    entry(&list[5], "diskk", 103, ACCOUNT_ENTRY_SERVICE);
     KCHECK(accounts_directory_acceptable(list, 6));
+    KCHECK(!accounts_directory_acceptable(list, 5));            /* diskk dropped */
+    entry(&list[6], "extra", 104, ACCOUNT_ENTRY_SERVICE);
+    KCHECK(!accounts_directory_acceptable(list, 7));            /* one added */
+    entry(&list[6], "bob", 1001, 0);
+    KCHECK(accounts_directory_acceptable(list, 7));
     entry(&list[4], "securityk", 1002, 0);                      /* made a person */
-    KCHECK(!accounts_directory_acceptable(list, 6));
+    KCHECK(!accounts_directory_acceptable(list, 7));
     entry(&list[4], "securityk", 200, ACCOUNT_ENTRY_SERVICE);   /* another number */
-    KCHECK(!accounts_directory_acceptable(list, 6));
+    KCHECK(!accounts_directory_acceptable(list, 7));
     entry(&list[4], "securityk", 102, ACCOUNT_ENTRY_SERVICE);
     entry(&list[1], "alice", 101, 0);                           /* a person as 101 */
-    KCHECK(!accounts_directory_acceptable(list, 6));
+    KCHECK(!accounts_directory_acceptable(list, 7));
 }
 
 static bool wait_attached(bool want, uint64_t ms)

@@ -14,6 +14,7 @@
  */
 #include "proc/syscall_process.h"
 #include "proc/process.h"
+#include "fs/storage.h"
 #include "proc/object.h"
 #include "proc/pipe.h"
 #include "proc/syscall_spawn.h"
@@ -189,6 +190,11 @@ static int64_t spawn_op(uint64_t request_user, uint64_t out_user)
             return -EPERM;
         flags |= SPAWN_ACCOUNT_SERVICE; /* process.c: /bin/accountk only */
     }
+    if (request.flags & PROCESS_SPAWN_DISK_SERVICE) {
+        if (!init)
+            return -EPERM;
+        flags |= SPAWN_DISK_SERVICE;    /* process.c: /bin/diskk only */
+    }
 
     /* The account: the caller's, or (root) any other. Both numbers or
      * neither: half an account is a mistake, not a choice. */
@@ -359,6 +365,7 @@ static int64_t rescue_op(uint64_t text, uint64_t length)
     for (size_t i = 0; i < length && reason[i] != '\0'; i++)
         if ((unsigned char)reason[i] < 0x20 || reason[i] == 0x7f)
             reason[i] = '?';
+    storage_automount();                /* no disk service any more either */
     return session_rescue(reason);
 }
 

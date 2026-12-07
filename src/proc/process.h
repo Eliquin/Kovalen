@@ -258,6 +258,8 @@ struct process {
      * may attach as the account service, and is protected as securityk
      * is (security_process_protected). */
     bool               account_service;
+    /* Started with SPAWN_DISK_SERVICE (docs/SERVICES.md section 15). */
+    bool               disk_service;
     /* A service: started by process 1, or by a service - but not what
      * the session manager starts for the person (the login screen, the
      * desktop). A logout ends everything else (session/session.c). */
@@ -334,6 +336,10 @@ int  process_spawn_in(const char *program, const char *const *argv, size_t argc,
  * /bin/accountk from the boot image only, protected from its first
  * instruction. */
 #define SPAWN_ACCOUNT_SERVICE (1u << 7)
+/* SPAWN_DISK_SERVICE: may attach as the disk service (abi/volume.h's
+ * DISK_SVC_*): /bin/diskk from the boot image only. */
+#define SPAWN_DISK_SERVICE (1u << 8)
+#define DISK_SERVICE_PROGRAM "diskk"
 int  process_spawn_flags(const char *program, const char *const *argv, size_t argc,
                          struct process *parent, const char *cwd, unsigned flags,
                          struct process **out);

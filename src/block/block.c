@@ -812,9 +812,19 @@ uint64_t block_generation(void)
     return __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
 }
 
+static void (*volatile change_hook)(void);
+
+void block_set_change_hook(void (*hook)(void))
+{
+    change_hook = hook;
+}
+
 void block_changed(void)
 {
     __atomic_add_fetch(&generation, 1, __ATOMIC_ACQ_REL);
+    void (*hook)(void) = change_hook;
+    if (hook != NULL)
+        hook();                         /* wakes whoever waits for changes */
 }
 
 int block_claim(struct block_device *disk)
@@ -912,7 +922,10 @@ int block_register(struct block_device *dev)
     if (find_locked(dev->name) != NULL) {
         result = -EEXIST;
     } else {
+        static uint64_t plugs;
         list_node_init(&dev->node);
+        dev->plug = ++plugs;
+        dev->last_place[0] = '\0';
         dev->users = 0;
         dev->refs = 0;
         dev->unregistered = false;

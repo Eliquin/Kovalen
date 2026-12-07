@@ -9,6 +9,7 @@
  * process_memory.c); its handle table has its own lock.
  */
 #include "proc/process.h"
+#include "fs/diskservice.h"
 #include "proc/accounts.h"
 #include "proc/terminal.h"
 #include "proc/uaccess.h"
@@ -379,7 +380,7 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
     struct cred cred = cred_in != NULL ? *cred_in : cred_current();
     if ((flags_in & ~(SPAWN_FOREGROUND | SPAWN_PROTECTED | SPAWN_INIT | SPAWN_NEW_GROUP |
                       SPAWN_SESSION_MANAGER | SPAWN_HOLD | SPAWN_NET_SERVICE |
-                      SPAWN_ACCOUNT_SERVICE)) != 0)
+                      SPAWN_ACCOUNT_SERVICE | SPAWN_DISK_SERVICE)) != 0)
         return -EINVAL;
     /* "hello" means /bin/hello (the boot modules); anything with a '/'
      * must be a full path, e.g. /disk/tools/hello. */
@@ -446,6 +447,10 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
     if (err == 0 && (flags_in & SPAWN_ACCOUNT_SERVICE) &&
         (!p->system_program || strcmp(p->path, "/bin/" ACCOUNTS_SERVICE_PROGRAM) != 0))
         err = -EPERM;
+    /* The disk service likewise: only the boot image's diskk. */
+    if (err == 0 && (flags_in & SPAWN_DISK_SERVICE) &&
+        (!p->system_program || strcmp(p->path, "/bin/" DISK_SERVICE_PROGRAM) != 0))
+        err = -EPERM;
     if (err < 0) {
         process_discard(p);
         return err;
@@ -491,6 +496,7 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
     p->session_manager = (flags_in & SPAWN_SESSION_MANAGER) != 0;
     p->net_service = (flags_in & SPAWN_NET_SERVICE) != 0;
     p->account_service = (flags_in & SPAWN_ACCOUNT_SERVICE) != 0;
+    p->disk_service = (flags_in & SPAWN_DISK_SERVICE) != 0;
     p->service = parent != NULL &&
                  (parent == init_process || (parent->service && !parent->session_manager));
     if (flags_in & SPAWN_INIT)
@@ -756,6 +762,9 @@ void process_exit(int exit_code)
     /* The network service is gone: its events stop (net/service.c). */
     if (p->net_service)
         net_service_process_ended(p);
+    /* The disk service is gone: plugged sticks wait (fs/diskservice.c). */
+    if (p->disk_service)
+        disk_service_process_ended(p);
 
     /* 1. Close every handle: ports it receives on die, objects it was the
      *    last user of are freed. */

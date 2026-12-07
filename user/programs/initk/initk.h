@@ -130,6 +130,7 @@ enum initk_role {
     INITK_ROLE_SESSION,             /* the session service (SERVICES.md 7)   */
     INITK_ROLE_NET,                 /* the network service (SERVICES.md 12)  */
     INITK_ROLE_ACCOUNTS,            /* the account service (SERVICES.md 13)  */
+    INITK_ROLE_DISKS,               /* the disk service (SERVICES.md 15)     */
 };
 
 /* Whether a service takes part in this boot, and if not, why not. The

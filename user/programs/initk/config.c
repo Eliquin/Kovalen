@@ -142,6 +142,7 @@ const char *initk_role_name(enum initk_role role)
     return role == INITK_ROLE_SESSION    ? "session"
          : role == INITK_ROLE_NET        ? "net"
          : role == INITK_ROLE_ACCOUNTS   ? "accounts"
+         : role == INITK_ROLE_DISKS      ? "disks"
                                          : "";
 }
 
@@ -560,9 +561,10 @@ static void read_entry(struct reader *rd, const struct line *l)
         get_bool(rd, l, &s->protect_requested);
         break;
     case FIELD_ROLE: {
-        static const char *const words[] = { "", "session", "net", "accounts" };
+        static const char *const words[] = { "", "session", "net", "accounts", "disks" };
         unsigned w;
-        if (get_choice(rd, l, words, 4, "\"\", \"session\", \"net\" or \"accounts\"", &w))
+        if (get_choice(rd, l, words, 5,
+                       "\"\", \"session\", \"net\", \"accounts\" or \"disks\"", &w))
             s->role = (enum initk_role)w;
         break;
     }

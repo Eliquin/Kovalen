@@ -11,16 +11,38 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 struct block_device;
 
-/* Mount every volume (FAT32, NTFS, exFAT) not mounted yet. Prints what
- * it did. */
+/*
+ * Who mounts what (docs/SERVICES.md section 15). The boot mounts only the
+ * system disk - the first writable FAT32 volume, at /disk - before it
+ * knows whether process 1 will run. Then either:
+ *   storage_service_mode  process 1 runs: the disk service (diskk)
+ *                         mounts the rest, and what is plugged in later
+ *   storage_automount     no disk service (initk=off, the rescue console,
+ *                         the kernel's tests): mount every volume (FAT32,
+ *                         NTFS, exFAT) now and on plug-in, as the kernel
+ *                         always did. Prints what it did.
+ * storage_fallback_mode switches to the second without mounting (tests).
+ */
+void storage_mount_system_disk(void);
+void storage_service_mode(void);
 void storage_automount(void);
+void storage_fallback_mode(void);
 
-/* A disk was plugged in: mount what is on it - unless the system is still
- * booting (the boot's storage_automount will). */
+/* A disk was plugged in: mount what is on it (fallback), or tell the disk
+ * service (service mode), or nothing yet (booting: found later). */
 void storage_hotplug(void);
+
+/* DISK_SVC_MOUNT (abi/volume.h): mount `device` - if its plug number is
+ * still `plug` - at `place` ("" = the next /diskN), read-only if asked,
+ * after checking the volume and the place. */
+int  storage_mount_service(const char *device, uint64_t plug, const char *place, bool read_only,
+                           char *path_out);
+/* May the disk service name this place? (One new name under /, ...) */
+bool storage_place_allowed(const char *place);
 
 /* Mount the volume on `dev` at `path` (made if missing; NULL: the
  * next free /disk, /disk1, ...). The chosen path is copied to path_out
@@ -53,6 +75,9 @@ int  storage_mount_point(const struct block_device *dev, char *path_out);
  * given back: call it holding none, see block_unregister). -EBUSY while
  * files there are still open (try again later). */
 int  storage_forget(struct block_device *disk);
+/* The serial number of the volume on DEV, as Windows shows it in two
+ * halves (1A2B-3C4D); 0 if it has none or isn't a volume we can read. */
+uint32_t storage_volume_serial(struct block_device *dev);
 
 /*
  * For the disk manager (fs/diskman.c), which does several steps that must
