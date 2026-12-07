@@ -1,6 +1,7 @@
 /*
  * chrome.c - everything around the text: the menu bar and its menus, the
- * status bar, and the dialogs (message boxes and the "type a path" box).
+ * find bar, the status bar, and the dialogs (message boxes and the "type
+ * a path" box).
  *
  * The word "chrome" is the usual name for the parts of a window that
  * aren't its content. These pieces draw from the application state
@@ -40,6 +41,7 @@ static const struct menu_item file_fixed[] = {
     { "Open...",        "Ctrl+O",       CMD_OPEN },
     { "Save",           "Ctrl+S",       CMD_SAVE },
     { "Save as...",     "Ctrl+Shift+S", CMD_SAVE_AS },
+    { "Reload from disk", "",           CMD_RELOAD },
 };
 #define FILE_FIXED   (int)(sizeof file_fixed / sizeof file_fixed[0])
 #define FILE_ITEMS   (FILE_FIXED + 1 + RECENT_MAX + 2)
@@ -57,15 +59,49 @@ static const struct menu_item edit_items[] = {
     { "Delete",         "Del",          CMD_DELETE },
     { NULL,             NULL,           CMD_NONE },
     { "Select all",     "Ctrl+A",       CMD_SELECT_ALL },
+    { "Select line",    "Ctrl+L",       CMD_SELECT_LINE },
 };
 
+static const struct menu_item search_items[] = {
+    { "Find...",        "Ctrl+F",       CMD_FIND },
+    { "Find next",      "F3",           CMD_FIND_NEXT },
+    { "Find previous",  "Shift+F3",     CMD_FIND_PREVIOUS },
+    { "Replace...",     "Ctrl+H",       CMD_REPLACE },
+    { NULL,             NULL,           CMD_NONE },
+    { "Go to line...",  "Ctrl+G",       CMD_GO_TO },
+};
+
+static const struct menu_item format_items[] = {
+    { "Unix line endings (LF)",       "", CMD_EOL_LF },
+    { "Windows line endings (CRLF)",  "", CMD_EOL_CRLF },
+    { "Classic Mac line endings (CR)", "", CMD_EOL_CR },
+    { "Byte order mark",              "", CMD_BOM },
+    { NULL,             NULL,           CMD_NONE },
+    { "Indent lines",   "Tab",          CMD_INDENT },
+    { "Unindent lines", "Shift+Tab",    CMD_UNINDENT },
+    { "Keep indentation on Enter", "",  CMD_AUTO_INDENT },
+    { "Tab key types spaces", "",       CMD_SPACES },
+};
+
+static const struct menu_item view_items[] = {
+    { "Word wrap",      "Alt+Z",        CMD_WORD_WRAP },
+    { NULL,             NULL,           CMD_NONE },
+    { "Zoom in",        "Ctrl++",       CMD_ZOOM_IN },
+    { "Zoom out",       "Ctrl+-",       CMD_ZOOM_OUT },
+    { "Reset zoom",     "Ctrl+0",       CMD_ZOOM_RESET },
+};
+
+#define ITEMS(a) (const struct menu_item *)a, (int)(sizeof a / sizeof a[0])
 static struct {
     const char             *title;
     const struct menu_item *items;
     int                     count;
 } menus[MENU_COUNT] = {
     { "File", file_items, 0 },          /* filled by menu_set_recent()    */
-    { "Edit", edit_items, (int)(sizeof edit_items / sizeof edit_items[0]) },
+    { "Edit", ITEMS(edit_items) },
+    { "Search", ITEMS(search_items) },
+    { "Format", ITEMS(format_items) },
+    { "View", ITEMS(view_items) },
 };
 
 void menu_set_recent(const char *const *paths, size_t count)
@@ -105,7 +141,35 @@ bool command_enabled(enum command c)
     case CMD_DELETE: return doc_has_selection(doc) && !doc->read_only;
     case CMD_COPY:   return doc_has_selection(doc);
     case CMD_PASTE:  return clipboard_has(CLIPBOARD_TEXT) && !doc->read_only;
+    case CMD_RELOAD: return doc->path[0] != '\0' && doc->disk.known;
+    case CMD_FIND_NEXT:
+    case CMD_FIND_PREVIOUS: return app.find.find.length > 0;
+    case CMD_REPLACE:
+    case CMD_INDENT:
+    case CMD_UNINDENT:
+    case CMD_EOL_LF:
+    case CMD_EOL_CRLF:
+    case CMD_EOL_CR:
+    case CMD_BOM:    return !doc->read_only;
+    case CMD_ZOOM_IN:  return app.text_size < zoom_sizes[ZOOM_STEPS - 1];
+    case CMD_ZOOM_OUT: return app.text_size > zoom_sizes[0];
     default:         return c != CMD_NONE;
+    }
+}
+
+/* Menu items that show a check mark when on. */
+static bool command_checked(enum command c)
+{
+    const struct document *doc = &app.doc;
+    switch (c) {
+    case CMD_WORD_WRAP:   return app.view.wrap;
+    case CMD_EOL_LF:      return doc->eol == EOL_LF;
+    case CMD_EOL_CRLF:    return doc->eol == EOL_CRLF;
+    case CMD_EOL_CR:      return doc->eol == EOL_CR;
+    case CMD_BOM:         return doc->bom;
+    case CMD_AUTO_INDENT: return app.auto_indent;
+    case CMD_SPACES:      return app.insert_spaces;
+    default:              return false;
     }
 }
 
@@ -336,6 +400,8 @@ void menu_popup_paint(struct gfx_surface *s)
         }
         bool enabled = command_enabled(it->command);
         unsigned flags = !enabled ? LOOK_OFF : i == app.menu_hover ? LOOK_HOT : 0;
+        if (command_checked(it->command))
+            flags |= LOOK_ON;
         look_menu_item(s, gfx_rect_make(r.x, y, r.w, MENU_ROW), it->label, it->shortcut, flags);
     }
 }
@@ -365,23 +431,27 @@ void status_paint(struct gfx_surface *s)
     gfx_fill_rect(s, bar, LOOK_TOOLBAR);
     gfx_draw_hline(s, bar.x, bar.y, bar.w, gfx_rgba(0x00, 0x00, 0x00, 0x60));
 
-    /* Right to left: position, size, line endings, encoding. */
-    char position[64], size[48], bytes[32];
+    /* Right to left: position, zoom, size, line endings, encoding. */
+    char position[96], size[48], bytes[32], zoom[16], line_text[32], col_text[32];
     size_t line = tb_line_of(&doc->text, doc->caret);
-    snprintf(position, sizeof position, "Ln %lu, Col %lu", (unsigned long)line + 1,
-             (unsigned long)doc_column(doc, doc->caret) + 1);
+    group_digits(line + 1, line_text, sizeof line_text);
+    group_digits(doc_column(doc, doc->caret) + 1, col_text, sizeof col_text);
+    snprintf(position, sizeof position, "Ln %s, Col %s", line_text, col_text);
     if (doc_has_selection(doc)) {
-        size_t n = doc_sel_end(doc) - doc_sel_start(doc);
+        char n[32];
+        group_digits(doc_sel_end(doc) - doc_sel_start(doc), n, sizeof n);
         size_t used = strlen(position);
-        snprintf(position + used, sizeof position - used, "  (%lu selected)", (unsigned long)n);
+        snprintf(position + used, sizeof position - used, "  (%s selected)", n);
     }
+    snprintf(zoom, sizeof zoom, "%d%%", (int)(app.text_size * 100 / ZOOM_DEFAULT_SIZE));
     group_digits(doc_file_size(doc), bytes, sizeof bytes);
     snprintf(size, sizeof size, "%s byte%s", bytes, doc_file_size(doc) == 1 ? "" : "s");
     const char *eol = doc->eol == EOL_CRLF ? "Windows (CRLF)"
-                    : doc->eol == EOL_MIXED ? "Mixed (CRLF/LF)" : "Unix (LF)";
+                    : doc->eol == EOL_CR ? "Classic Mac (CR)"
+                    : doc->eol == EOL_MIXED ? "Mixed line endings" : "Unix (LF)";
     const char *encoding = doc->binary ? "Binary" : doc->bom ? "UTF-8 with BOM" : "UTF-8";
-    const char *parts[] = { position, size, eol, encoding };
-    const int32_t minimum[] = { 150, 96, 110, 104 };
+    const char *parts[] = { position, zoom, size, eol, encoding };
+    const int32_t minimum[] = { 150, 56, 96, 110, 104 };
     int32_t right = bar.x + bar.w - 4;
     for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
         int32_t w = gfx_text_width(fonts.ui, parts[i]) + 20;
@@ -400,11 +470,125 @@ void status_paint(struct gfx_surface *s)
     uint32_t color = app.status_is_error ? COLOR_ERROR : LOOK_TEXT;
     if (left[0] == '\0') {
         color = LOOK_TEXT_3;
-        left = doc->read_only ? "Read-only" : doc_modified(doc) ? "Modified" : "";
+        left = doc->read_only ? "Read-only"
+             : doc->file_read_only ? (doc_modified(doc) ? "Modified - the file is read-only"
+                                                        : "The file is read-only")
+             : doc_modified(doc) ? "Modified" : "";
     }
     gfx_draw_text_in(s, fonts.ui,
                      gfx_rect_make(bar.x + 12, bar.y + 1, right - bar.x - 16, bar.h - 1),
                      left, GFX_ALIGN_LEFT, color);
+}
+
+/* ------------------------------------------------------------- find bar -- */
+
+/*
+ *   [ Find:  text to find_________ ] [Aa] [W] [Wrap] [<] [>] [x]
+ *   [ Replace: replacement_________ ] [Replace] [Replace all]
+ *
+ * The toggles are lit when on: match case, whole words, wrap around.
+ */
+#define FIND_PAD     8
+#define FIND_GAP     6
+#define TOGGLE_W     40
+#define ICON_W       32
+#define REPLACE_W    84
+#define REPLACE_ALL_W 100
+
+struct gfx_rect find_part_rect(int part)
+{
+    struct gfx_rect bar = app.view.find;
+    int32_t h = LOOK_FIELD_H, y1 = bar.y + (FIND_ROW_H - h) / 2, y2 = y1 + FIND_ROW_H;
+    int32_t right = bar.x + bar.w - FIND_PAD;
+    /* Row 1, from the right: close, next, previous, wrap, word, case. */
+    int32_t x_close = right - ICON_W;
+    int32_t x_next = x_close - FIND_GAP - ICON_W;
+    int32_t x_prev = x_next - ICON_W;
+    int32_t x_wrap = x_prev - FIND_GAP - TOGGLE_W - 8;
+    int32_t x_word = x_wrap - TOGGLE_W;
+    int32_t x_case = x_word - TOGGLE_W;
+    int32_t field_w = x_case - FIND_GAP - (bar.x + FIND_PAD);
+    if (field_w < 60)
+        field_w = 60;
+    switch (part) {
+    case FIND_FIELD:        return gfx_rect_make(bar.x + FIND_PAD, y1, field_w, h);
+    case FIND_TOGGLE_CASE:  return gfx_rect_make(x_case, y1, TOGGLE_W - 2, h);
+    case FIND_TOGGLE_WORD:  return gfx_rect_make(x_word, y1, TOGGLE_W - 2, h);
+    case FIND_TOGGLE_WRAP:  return gfx_rect_make(x_wrap, y1, TOGGLE_W + 6, h);
+    case FIND_PREV:         return gfx_rect_make(x_prev, y1, ICON_W - 2, h);
+    case FIND_NEXT:         return gfx_rect_make(x_next, y1, ICON_W - 2, h);
+    case FIND_CLOSE:        return gfx_rect_make(x_close, y1, ICON_W, h);
+    case REPLACE_FIELD:
+        if (!app.find.replace)
+            break;
+        return gfx_rect_make(bar.x + FIND_PAD, y2, field_w, h);
+    case FIND_REPLACE_ONE:
+        if (!app.find.replace)
+            break;
+        return gfx_rect_make(x_case, y2, REPLACE_W, h);
+    case FIND_REPLACE_ALL:
+        if (!app.find.replace)
+            break;
+        return gfx_rect_make(x_case + REPLACE_W + FIND_GAP, y2, REPLACE_ALL_W, h);
+    default:
+        break;
+    }
+    return gfx_rect_make(0, 0, 0, 0);
+}
+
+int find_part_at(int32_t x, int32_t y)
+{
+    if (!app.find.open)
+        return FIND_NONE;
+    for (int part = 0; part < FIND_PARTS; part++)
+        if (gfx_rect_contains(find_part_rect(part), x, y))
+            return part;
+    return FIND_NONE;
+}
+
+static unsigned part_flags(int part)
+{
+    const struct find_bar *f = &app.find;
+    return (f->hover == part ? LOOK_HOT : 0) | (f->pressed == part && f->hover == part ? LOOK_DOWN : 0);
+}
+
+void find_bar_paint(struct gfx_surface *s)
+{
+    const struct find_bar *f = &app.find;
+    struct gfx_rect bar = app.view.find;
+    if (!f->open || gfx_rect_empty(gfx_rect_intersect(bar, s->clip)))
+        return;
+    gfx_fill_rect(s, bar, LOOK_TOOLBAR);
+    gfx_draw_hline(s, bar.x, bar.y + bar.h - 1, bar.w, gfx_rgba(0x00, 0x00, 0x00, 0x60));
+
+    struct gfx_rect field = find_part_rect(FIND_FIELD);
+    field_draw(s, field, &f->find, f->focus == FIND_FIELD, "Find");
+    if (f->not_found && f->find.length > 0)
+        gfx_draw_rect(s, field, 1, COLOR_ERROR);
+    static const struct { int part; const char *label; } toggles[] = {
+        { FIND_TOGGLE_CASE, "Aa" }, { FIND_TOGGLE_WORD, "W" }, { FIND_TOGGLE_WRAP, "Wrap" },
+    };
+    const bool on[] = { f->match_case, f->whole_word, f->wrap };
+    for (int i = 0; i < 3; i++)
+        look_button(s, find_part_rect(toggles[i].part), toggles[i].label,
+                    on[i] ? LOOK_BUTTON_PRIMARY : LOOK_BUTTON_FLAT, part_flags(toggles[i].part));
+    struct gfx_rect prev = find_part_rect(FIND_PREV), next = find_part_rect(FIND_NEXT);
+    struct gfx_rect close = find_part_rect(FIND_CLOSE);
+    uint32_t c = look_button(s, prev, NULL, LOOK_BUTTON_FLAT, part_flags(FIND_PREV));
+    look_chevron(s, prev.x + prev.w / 2.0f, prev.y + prev.h / 2.0f, 0, c == 0 ? LOOK_TEXT : c);
+    c = look_button(s, next, NULL, LOOK_BUTTON_FLAT, part_flags(FIND_NEXT));
+    look_chevron(s, next.x + next.w / 2.0f, next.y + next.h / 2.0f, 1, c == 0 ? LOOK_TEXT : c);
+    look_button(s, close, "\xC3\x97", LOOK_BUTTON_FLAT, part_flags(FIND_CLOSE));
+
+    if (f->replace) {
+        field_draw(s, find_part_rect(REPLACE_FIELD), &f->with, f->focus == REPLACE_FIELD,
+                   "Replace with");
+        unsigned off = app.doc.read_only ? LOOK_OFF : 0;
+        look_button(s, find_part_rect(FIND_REPLACE_ONE), "Replace", LOOK_BUTTON_NORMAL,
+                    part_flags(FIND_REPLACE_ONE) | off);
+        look_button(s, find_part_rect(FIND_REPLACE_ALL), "Replace all", LOOK_BUTTON_NORMAL,
+                    part_flags(FIND_REPLACE_ALL) | off);
+    }
 }
 
 /* -------------------------------------------------------------- dialogs -- */
@@ -564,7 +748,7 @@ void dialog_paint(struct gfx_surface *s)
         gfx_draw_text_in(s, fonts.ui, gfx_rect_make(x, y + 12, r.w - 2 * DIALOG_PAD, 20),
                          d->text, GFX_ALIGN_LEFT, LOOK_TEXT_2);
         struct gfx_rect field = field_rect();
-        field_draw(s, field, &d->field, true);
+        field_draw(s, field, &d->field, true, NULL);
         if (d->error[0] != '\0')
             gfx_draw_text_wrapped(s, fonts.ui,
                                   gfx_rect_make(field.x + 2, field.y + field.h + 6, field.w - 4,
