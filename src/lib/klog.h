@@ -67,6 +67,18 @@ void klog_print_history(bool problems_only);
  * length. For saving the log to a file (`log save`, `wifi log save`). */
 size_t klog_history_text(char *out, size_t size);
 
+/*
+ * THE STREAM: every message as the serial port has it, one line each,
+ * in a ring of the newest KLOG_STREAM_SIZE bytes - for the log kept on
+ * the disk across reboots (fs/logkeep.c). A reader keeps its own
+ * position (start at 0: everything still there): klog_stream_read copies
+ * up to `size` bytes from it on and moves it; bytes it was too late for
+ * are added to *lost (may be NULL) and skipped. Any context.
+ */
+#define KLOG_STREAM_SIZE (128u * 1024u)
+size_t   klog_stream_read(uint64_t *position, char *out, size_t size, uint64_t *lost);
+uint64_t klog_stream_position(void);
+
 /* The last `count` messages, with their times, printed with no locks
  * taken: for crash reports (lib/crash_report.c). */
 void klog_print_recent(unsigned count);

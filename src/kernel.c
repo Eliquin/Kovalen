@@ -72,6 +72,7 @@
 #include "boot/boot_stage.h"
 #include "arch/x86_64/cpu_info.h"
 #include "input/keymap.h"
+#include "fs/logkeep.h"
 #include "fs/vfs.h"
 #include "lib/panic.h"
 #include "mm/memory.h"
@@ -495,6 +496,11 @@ static void log_processors(void)
     } else {
         klog_info("Multiprocessing: 1 processor runs threads");
     }
+    {
+        char layout[128];
+        smp_topology_text(layout, sizeof layout);
+        klog_detail("Processor layout: %s", layout);
+    }
     if (problem != NULL)
         boot_stage_fail("%s; %u processor(s) run threads", problem, online); /* optional */
 }
@@ -534,6 +540,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     STEP(22, "Taking over the other processors");
     uint32_t processors = 1;
     bool all_parked = smp_park_others(&processors);
+    smp_identify_topology(this_cpu());  /* the others did on their way in */
     if (processors > 1)
         klog_ok("Processors: %u found, %u waiting to start", processors, cpu_count() - 1);
     if (!all_parked)
@@ -767,6 +774,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     /* Normal mode: process 1 (initk) starts the services - securityk,
      * then sessionk, which brings up the login screen or the console
      * (docs/SERVICES.md). This thread becomes the console thread. */
+    logkeep_start();                    /* the log on the system disk too */
     security_service_init();
     session_secure_start();             /* Ctrl+Alt+Del and the lock */
     start_process_one();

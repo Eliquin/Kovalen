@@ -12,6 +12,7 @@
  * user. Lock order: homes_lock, then the accounts' store lock (through
  * accounts_set_store), then the filesystems' locks.
  */
+#include "fs/logkeep.h"
 #include "security/security.h"
 #include "session/homes.h"
 #include "proc/accounts.h"
@@ -284,6 +285,7 @@ static int use_disk(struct filesystem *fs, const char *mount)
     /* The security store first (security/store.c): the accounts are
      * saved through it. */
     security_store_attach(fs, mount, SYSTEM_DISK_FOLDER);
+    logkeep_attach(mount);              /* the kernel's log too (fs/logkeep.h) */
     err = accounts_set_store(system);
     if (err < 0)
         klog_warn("Homes: the accounts can't be kept on the disk (%s); "
@@ -375,6 +377,7 @@ int homes_detach(struct filesystem *fs)
         if (in_session) {
             err = -EBUSY;
         } else {
+            logkeep_detach();
             security_store_detach();
             err = vfs_unmount(HOME_PATH);       /* the bind only */
             if (err == 0) {
@@ -384,6 +387,7 @@ int homes_detach(struct filesystem *fs)
                 use_ram();
             } else {
                 security_store_attach(disk, disk_mount, SYSTEM_DISK_FOLDER);  /* it stays */
+                logkeep_attach(disk_mount);
             }
         }
     }

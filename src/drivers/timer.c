@@ -138,6 +138,7 @@
  * tried. A rate that CPUID states exactly is preferred if it agrees with
  * the measurement within 0.5%. What was chosen goes to the boot log.
  */
+#include "sched/profile.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include "arch/x86_64/io.h"
@@ -1056,7 +1057,10 @@ static void tick(void)
 /* IRQ 0, from interrupt_handler() in idt.c. */
 static void timer_irq(struct interrupt_frame *frame)
 {
-    (void)frame;        /* unused; this line avoids a compiler warning */
+    /* (Without the local APIC's timer, this is the only tick: the boot
+     * processor's samples for the profiler come from here.) */
+    if (!use_lapic)
+        profile_sample(frame);
     tick();
 }
 

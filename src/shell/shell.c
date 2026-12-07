@@ -5,6 +5,8 @@
  * commands. This is the fun file to experiment in: try adding your own
  * command (see "HOW TO ADD A COMMAND" below).
  */
+#include "sched/profile.h"
+#include "fs/logkeep.h"
 #include <stdint.h>
 #include "shell/shell.h"
 #include "kernel.h"
@@ -22,6 +24,7 @@
 #include "drivers/rtc.h"
 #include "lib/time.h"
 #include "mm/kheap.h"
+#include "lib/errno.h"
 #include "mm/pmm.h"
 #include "sched/thread.h"
 #include "arch/x86_64/percpu.h"
@@ -235,16 +238,59 @@ static void cmd_info(const char *args)
     kprintf("Kernel code is at %p\n", (void *)&cmd_info);
 }
 
-/* The kernel's messages since it started: `log`, or `log problems`. */
+/* The kernel's messages since it started: `log`, or `log problems`;
+ * `log previous`: the boot before's, kept on the system disk (the last
+ * thing it wrote is how far it got - fs/logkeep.h). */
 static void cmd_log(const char *args)
 {
     if (strcmp(args, "problems") == 0) {
         klog_print_history(true);
     } else if (*args == '\0') {
         klog_print_history(false);
+    } else if (strcmp(args, "previous") == 0) {
+        char path[FILE_PATH_MAX];
+        if (!logkeep_previous_path(path, sizeof path)) {
+            kprintf("log: no system disk, so no log of the boot before\n");
+            return;
+        }
+        kprintf("%s:\n", path);
+        cmd_cat(path);
     } else {
-        kprintf("Usage: log [problems]\n");
+        kprintf("Usage: log [problems | previous]\n");
     }
+}
+
+/* Where the processors spend their time: `profile [seconds]` samples
+ * for that long (default 5) and shows the top kernel functions and
+ * programs (sched/profile.h). */
+static void cmd_profile(const char *args)
+{
+    uint64_t seconds = 0;
+    for (const char *p = args; *p; p++) {
+        if (*p < '0' || *p > '9' || seconds > PROFILE_SECONDS_MAX) {
+            seconds = 0;
+            break;
+        }
+        seconds = seconds * 10 + (uint64_t)(*p - '0');
+    }
+    if (*args == '\0')
+        seconds = 5;
+    if (seconds == 0 || seconds > PROFILE_SECONDS_MAX) {
+        kprintf("Usage: profile [seconds]  (1 to %u; 5 if not said)\n", PROFILE_SECONDS_MAX);
+        return;
+    }
+    struct profile_result *r = kmalloc(sizeof *r);
+    if (r == NULL) {
+        kprintf("profile: out of memory\n");
+        return;
+    }
+    kprintf("Sampling for %lu second(s)...\n", (unsigned long)seconds);
+    int err = profile_run(seconds * 1000, r);
+    if (err < 0)
+        kprintf("profile: %s\n", err == -EBUSY ? "another profile is running" : error_name(err));
+    else
+        profile_print(r);
+    kfree(r);
 }
 
 /* Sleep for some seconds (default 3). The shell thread sleeps; the CPU
@@ -377,7 +423,8 @@ static const struct command commands[] = {
     { "clear",    cmd_clear,    "clear the screen", false },
     { "echo",     cmd_echo,     "print text: 'echo hi', or into a file: 'echo hi > a.txt' (>> adds)", false },
     { "info",     cmd_info,     "show system information", false },
-    { "log",      cmd_log,      "the kernel's messages since boot; 'log problems': only warnings", false },
+    { "profile",  cmd_profile,  "where the processors spend their time: 'profile 10'", ROOT },
+    { "log",      cmd_log,      "the kernel's messages since boot; 'log problems': only warnings; 'log previous'", ROOT },
     { "mem",      cmd_mem,      "memory use ('mem map': the memory map, 'mem check': check the allocators)", false },
     { "uptime",   cmd_uptime,   "time since boot", false },
     { "date",     cmd_date,     "show the current date and time", false },

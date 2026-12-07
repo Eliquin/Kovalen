@@ -58,6 +58,23 @@ static inline void smp_service_requests(void)
  * running code there). `found` receives how many CPUs the machine has. */
 bool smp_park_others(uint32_t *found);
 
+/* Processor `c`, which must be the caller, asks CPUID where it sits
+ * (topology.h) and keeps the answer in c->topology. Each starting
+ * processor does it itself; kmain does it for the boot processor. */
+struct cpu;
+void smp_identify_topology(struct cpu *c);
+
+/* The processors running threads, counted by where they sit. */
+struct smp_topology_counts {
+    uint32_t threads, cores, packages;
+    uint32_t performance_cores, efficient_cores;    /* hybrid parts only */
+    uint8_t  source;            /* the weakest topology_source among them */
+};
+void smp_topology_count(struct smp_topology_counts *out);
+
+/* "6 cores in 1 package, 12 threads (CPUID leaf 0x0B)", for the log. */
+void smp_topology_text(char *out, size_t size);
+
 /* Boot step 2. Returns how many CPUs run threads now (1 = only this one).
  * `problem` receives the reason when fewer than found are used. */
 uint32_t smp_start_others(const char **problem);
@@ -98,7 +115,8 @@ bool smp_others_paused(void);
 void smp_stop_others(void);
 
 /* The local timer's interrupt and the IPI handlers (idt.c calls them). */
-void smp_timer_interrupt(void);
+struct interrupt_frame;
+void smp_timer_interrupt(const struct interrupt_frame *frame);
 void smp_reschedule_interrupt(void);
 void smp_tlb_interrupt(void);
 

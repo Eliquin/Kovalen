@@ -12,7 +12,9 @@
 #                    entry, a FAT32 disk attached: the rescue console with
 #                    its reason and the repair commands; root logs in;
 #                    `bootcheck` finds every file matching, at boot and
-#                    now; `fsck /disk` finds no problems; an account is
+#                    now; the kernel's log is on the disk
+#                    (Kovalen/Logs/kernel.log, fs/logkeep.h); `fsck
+#                    /disk` finds no problems; an account is
 #                    made and its password set again with `passwd NAME`;
 #                    initk never started
 #   release-rescue   the release stick's rescue entry, a picture changed
@@ -73,6 +75,8 @@ steps_dev() {
 type bootcheck
 expect At boot (development build, policy development): met: every boot file matched its hash
 expect all match the list.
+type ls /disk/Kovalen/Logs
+expect kernel.log
 type fsck /disk
 expect No problems found.
 type users create alice first1
@@ -154,6 +158,9 @@ run() {
             verdict="FAIL: kernel crash"
         elif [ "$steps" = noaccounts ] && grep -aq "login:\|root@kovalen#" "$log"; then
             verdict="FAIL: the console opened with no account service"
+        elif [ "$steps" = dev ] && { sleep 3; ! mtype -i "$W/$name.img" \
+                ::/Kovalen/Logs/kernel.log 2>/dev/null | grep -aq "Boot complete"; }; then
+            verdict="FAIL: the log was not kept on the disk (Kovalen/Logs/kernel.log)"
         else
             verdict=PASS
         fi

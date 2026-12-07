@@ -28,7 +28,16 @@ understand all of it.
   (`[  OK  ]`, `[ WARN ]`, `[FAILED]`) with details under it - CPU model and
   features, RAM, each PCI device, disks and partitions, ... - and a
   progress bar. `log` shows the messages again later; `log problems` only
-  the warnings
+  the warnings; `log previous` the boot before's (root)
+- Keeps its log across reboots: every message also goes to
+  `Kovalen/Logs/kernel.log` on the system disk (the stick), every two
+  seconds and at shutdown; the two boots before are `kernel.1.log` and
+  `kernel.2.log` - after a crash or a hang, the last lines say how far it
+  got. Only root can read them
+- Measures itself: `profile [seconds]` (root) samples where the processors
+  spend their time - the top kernel functions and programs; the `bench`
+  program times a system call, a thread switch, a page fault and a thread
+  start, and shows when the boot reached each step
 - Draws text on the screen pixel by pixel (its own font renderer)
 - Logs everything to the serial port, each line with the time since boot
   (`[   1.234] [  OK  ] ...`) - great for debugging
@@ -977,6 +986,7 @@ password; write the stick again. From there:
 
 ```
 log problems      only the warnings and errors since boot
+log previous      the boot before's messages (kept on the disk)
 bootcheck         the boot files' hashes: the verdict at boot, and every
                   file in memory hashed again now
 fsck /disk        check a FAT32 disk (fsck /disk repair fixes it)

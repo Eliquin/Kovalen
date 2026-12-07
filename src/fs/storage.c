@@ -1,6 +1,7 @@
 /*
  * storage.c - mounting the disks' filesystems. See storage.h.
  */
+#include "fs/logkeep.h"
 #include "fs/storage.h"
 #include "drivers/driver_list.h"
 #include "fs/vfs.h"
@@ -262,15 +263,17 @@ static int mount_at(struct block_device *dev, const char *path, bool system_plac
         bool system = path == NULL || system_place;
         /* A disk service's place is remembered first, so that it is
          * removed again at unmount (no room: not made at all). */
-        if (path != NULL && system_place && !remember_place(chosen))
-            return -ENOSPC;
-        struct cred saved = system ? cred_begin_system_work() : cred_current();
-        err = vfs_mkdir(chosen);
-        if (system)
-            cred_end_system_work(saved);
-        made = err == 0;
-        if (!made && path != NULL && system_place)
-            forget_place(chosen);
+        if (path != NULL && system_place && !remember_place(chosen)) {
+            err = -ENOSPC;              /* undone below: unmounted (audit 2) */
+        } else {
+            struct cred saved = system ? cred_begin_system_work() : cred_current();
+            err = vfs_mkdir(chosen);
+            if (system)
+                cred_end_system_work(saved);
+            made = err == 0;
+            if (!made && path != NULL && system_place)
+                forget_place(chosen);
+        }
     }
     if (err == 0)
         err = vfs_mount(chosen, fs);
@@ -675,6 +678,7 @@ int storage_forget(struct block_device *disk)
 
 int storage_shutdown(void)
 {
+    logkeep_flush();                    /* the log's last lines, then the rest */
     vfs_sync_all();
     int failures = vfs_unmount_all();
     block_sync(NULL);

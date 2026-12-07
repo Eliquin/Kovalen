@@ -43,6 +43,7 @@
  * interrupts off; an NMI ("non-maskable interrupt") can't. idt.c sees an
  * NMI during a panic and halts the CPU.
  */
+#include "sched/profile.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include "limine.h"
@@ -64,6 +65,7 @@
 #include "mm/memory.h"
 #include "lib/panic.h"
 #include "lib/string.h"
+#include "lib/format.h"
 #include "drivers/sensors/sensors.h"   /* cpu_sensors_tick */
 
 /* "Start the other CPUs for us" - Limine fills in the response. No flags:
@@ -101,6 +103,75 @@ uint64_t smp_online_cpus(void)
 
 /* ------------------------------------------------------------ start-up -- */
 
+void smp_identify_topology(struct cpu *c)
+{
+    topology_identify(&c->topology);
+    if (c->topology.source == TOPOLOGY_ALONE)
+        c->topology.core = c->apic_id;  /* nothing said: a core of its own */
+}
+
+void smp_topology_count(struct smp_topology_counts *out)
+{
+    memset(out, 0, sizeof *out);
+    uint32_t packages[MAX_CPUS], cores_pkg[MAX_CPUS], cores_id[MAX_CPUS];
+    uint8_t cores_type[MAX_CPUS];
+    uint32_t np = 0, nc = 0;
+    for (uint32_t i = 0; i < MAX_CPUS; i++) {
+        struct cpu *c = cpu_at(i);
+        if (c == NULL || (i != 0 && !c->online))
+            continue;
+        const struct cpu_topology *t = &c->topology;
+        out->threads++;
+        if (out->source == TOPOLOGY_UNKNOWN || t->source > out->source)
+            out->source = t->source;    /* the weakest answer any gave */
+        uint32_t k = 0;
+        while (k < np && packages[k] != t->package)
+            k++;
+        if (k == np)
+            packages[np++] = t->package;
+        k = 0;
+        while (k < nc && !(cores_pkg[k] == t->package && cores_id[k] == t->core))
+            k++;
+        if (k == nc) {
+            cores_pkg[nc] = t->package;
+            cores_id[nc] = t->core;
+            cores_type[nc] = t->core_type;
+            nc++;
+        }
+    }
+    out->packages = np;
+    out->cores = nc;
+    for (uint32_t k = 0; k < nc; k++) {
+        if (cores_type[k] == CORE_TYPE_PERFORMANCE)
+            out->performance_cores++;
+        else if (cores_type[k] == CORE_TYPE_EFFICIENT)
+            out->efficient_cores++;
+    }
+}
+
+static const char *source_name(uint8_t source)
+{
+    switch (source) {
+    case TOPOLOGY_LEAF_1F: return "CPUID leaf 0x1F";
+    case TOPOLOGY_LEAF_0B: return "CPUID leaf 0x0B";
+    case TOPOLOGY_LEGACY:  return "CPUID leaves 1 and 4";
+    default:               return "not reported: each processor counted as a core";
+    }
+}
+
+void smp_topology_text(char *out, size_t size)
+{
+    struct smp_topology_counts n;
+    smp_topology_count(&n);
+    char kinds[64] = "";
+    if (n.performance_cores + n.efficient_cores > 0)
+        ksnprintf(kinds, sizeof kinds, " (%u performance, %u efficient)",
+                  n.performance_cores, n.efficient_cores);
+    ksnprintf(out, size, "%u core%s%s in %u package%s, %u thread%s (%s)",
+              n.cores, n.cores == 1 ? "" : "s", kinds, n.packages, n.packages == 1 ? "" : "s",
+              n.threads, n.threads == 1 ? "" : "s", source_name(n.source));
+}
+
 /*
  * The first C code a starting CPU runs: on its own stack and the kernel's
  * page tables, interrupts off. Set up everything that is per CPU, report
@@ -113,6 +184,7 @@ void ap_main(struct cpu *c)
     gdt_init_cpu(c, c->ist_tops);
     idt_load();
     vmm_init_cpu();                 /* PAT, write protection, global pages */
+    smp_identify_topology(c);       /* CPUID on itself (K108)              */
     __atomic_store_n(&c->parked, true, __ATOMIC_RELEASE);
 
     while (!__atomic_load_n(&c->go, __ATOMIC_ACQUIRE))
@@ -298,7 +370,7 @@ void smp_kick(uint32_t index)
     lapic_send_ipi(c->apic_id, VECTOR_RESCHEDULE);
 }
 
-void smp_timer_interrupt(void)
+void smp_timer_interrupt(const struct interrupt_frame *frame)
 {
     lapic_eoi();
     /* In one-shot mode the timer also fires for sleepers' deadlines
@@ -306,6 +378,7 @@ void smp_timer_interrupt(void)
      * an interrupt that is also this CPU's tick goes on. */
     if (!timer_lapic_event())
         return;
+    profile_sample(frame);              /* one per tick, while a profile runs */
     this_cpu()->timer_ticks++;
     /* The boot CPU's timer may also be the clock (timer.c). That tick
      * does the scheduler's local part itself while only one CPU runs. */

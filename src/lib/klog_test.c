@@ -90,3 +90,34 @@ KTEST(klog_counts_and_history)
     KCHECK_EQ(after.warn, before.warn);
     KCHECK_EQ(after.fail, before.fail);
 }
+
+KTEST(klog_stream_gives_every_line_once_and_counts_what_it_missed)
+{
+    /* A reader at the end gets exactly the new lines, in order. */
+    uint64_t pos = klog_stream_position();
+    klog_info("ktest stream line one");
+    klog_info("ktest stream line two");
+    static char text[1024];
+    uint64_t lost = 0;
+    size_t n = klog_stream_read(&pos, text, sizeof text - 1, &lost);
+    text[n] = '\0';
+    KCHECK_EQ(lost, 0);
+    const char *one = strstr(text, "ktest stream line one");
+    const char *two = strstr(text, "ktest stream line two");
+    KCHECK(one != NULL && two != NULL && one < two);
+    KCHECK_EQ(pos, klog_stream_position());
+    KCHECK_EQ(klog_stream_read(&pos, text, sizeof text, &lost), 0);
+
+    /* A reader left far behind is moved to the oldest byte still there,
+     * and told how much it missed. */
+    uint64_t behind = 0;
+    if (klog_stream_position() < KLOG_STREAM_SIZE + 100) {
+        for (int i = 0; klog_stream_position() < KLOG_STREAM_SIZE + 100 && i < 4000; i++)
+            klog_detail("ktest stream filler %d ......................................", i);
+    }
+    lost = 0;
+    n = klog_stream_read(&behind, text, 16, &lost);
+    KCHECK_EQ(n, 16);
+    KCHECK_EQ(lost + 16, behind);
+    KCHECK_EQ(behind, klog_stream_position() - KLOG_STREAM_SIZE + 16);
+}

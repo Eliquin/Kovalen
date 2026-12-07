@@ -587,7 +587,7 @@ void interrupt_handler(struct interrupt_frame *frame)
     if (n == VECTOR_LAPIC_TIMER || n == VECTOR_RESCHEDULE || n == VECTOR_TLB_SHOOTDOWN) {
         this_cpu_irq_enter();
         if (n == VECTOR_LAPIC_TIMER)
-            smp_timer_interrupt();
+            smp_timer_interrupt(frame);
         else if (n == VECTOR_RESCHEDULE)
             smp_reschedule_interrupt();
         else

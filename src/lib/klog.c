@@ -238,6 +238,54 @@ void klog_boot_finished(void)
     spin_unlock_irqrestore(&history_lock, flags);
 }
 
+/* ---------------------------------------------------------- stream -- */
+
+/*
+ * Every message as the serial port gets it ("[   1.234] [  OK  ] ..."),
+ * in one byte ring that keeps the newest KLOG_STREAM_SIZE bytes. Unlike
+ * the history it never stops taking the boot's messages, and its readers
+ * (the log keeper, fs/logkeep.c) follow it by position: they learn what
+ * they missed when it ran over them. Static: works before the heap.
+ */
+static char stream[KLOG_STREAM_SIZE];
+static uint64_t stream_written;         /* bytes ever written              */
+static struct spinlock stream_lock = SPINLOCK_INIT("klog stream");
+
+static void stream_put(const char *text, size_t n)
+{
+    uint64_t flags = spin_lock_irqsave(&stream_lock);
+    for (size_t i = 0; i < n; i++)
+        stream[(stream_written + i) % KLOG_STREAM_SIZE] = text[i];
+    stream_written += n;
+    spin_unlock_irqrestore(&stream_lock, flags);
+}
+
+size_t klog_stream_read(uint64_t *position, char *out, size_t size, uint64_t *lost)
+{
+    uint64_t flags = spin_lock_irqsave(&stream_lock);
+    uint64_t oldest = stream_written > KLOG_STREAM_SIZE ? stream_written - KLOG_STREAM_SIZE : 0;
+    if (*position < oldest) {
+        if (lost != NULL)
+            *lost += oldest - *position;
+        *position = oldest;
+    }
+    if (*position > stream_written)
+        *position = stream_written;
+    size_t n = (size_t)(stream_written - *position);
+    if (n > size)
+        n = size;
+    for (size_t i = 0; i < n; i++)
+        out[i] = stream[(*position + i) % KLOG_STREAM_SIZE];
+    *position += n;
+    spin_unlock_irqrestore(&stream_lock, flags);
+    return n;
+}
+
+uint64_t klog_stream_position(void)
+{
+    return __atomic_load_n(&stream_written, __ATOMIC_ACQUIRE);
+}
+
 /* ---------------------------------------------------------- output -- */
 
 /* Sizes for one message: the text, then its rendered screen version
@@ -282,6 +330,7 @@ void klog(enum klog_level level, const char *format, ...)
         klog_render(level, text, 0, false, serial + stamp, sizeof serial - stamp - 1);
     screen[screen_length++] = '\n';
     serial[serial_length++] = '\n';
+    stream_put(serial, serial_length);
     console_write_line(screen, screen_length, serial, serial_length);
 }
 
