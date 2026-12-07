@@ -404,6 +404,10 @@ KTEST(the_page_cache_is_shared_by_every_open_of_a_file)
 KTEST(clean_cache_pages_are_evicted_under_pressure)
 {
     struct mem_snapshot before, after;
+    /* Programs' files are cached too (K90): start and end with the caches
+     * empty, so the counts compare and only this file's pages are free
+     * to be taken first. */
+    page_cache_reclaim(SIZE_MAX);
     mem_snapshot_now(&before);
     struct vfs_file *f = make_cache_file();
     KCHECK(f != NULL);
@@ -449,6 +453,7 @@ KTEST(clean_cache_pages_are_evicted_under_pressure)
     KCHECK(rereads);
     KCHECK(limited_reads);
     KCHECK(limited <= 8);
+    page_cache_reclaim(SIZE_MAX);
     KCHECK(mem_settle_like(&before, 10000, &after));
     KCHECK_EQ(after.comparable_pages, before.comparable_pages);
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);

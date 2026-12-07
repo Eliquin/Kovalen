@@ -511,7 +511,8 @@ until the kernel is hardened and fast*). After the Foundation:
    measures. **The numbers to beat**, QEMU (TCG, one processor) in the
    test run - the Legion's own are to be taken with `bench` there: system
    call 391 ns, thread switch 6.9 us, page fault 2.8 us, thread start
-   54 us, kernel ready at 523 ms. K90 done after it (December 2026): programs are mapped from their files, not copied): a second full audit of `src/` after the v0.3
+   54 us, kernel ready at 523 ms; K90 done after it, December 2026: programs are
+   mapped from their files, not copied): a second full audit of `src/` after the v0.3
    changes; the kernel debt that is cheap now and expensive later
    (program images mapped instead of copied K90, CPU exceptions as
    signals K95, CPU topology K108, idle waits marked as such K126; the

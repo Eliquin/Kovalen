@@ -763,8 +763,11 @@ int page_cache_sync_range(struct page_cache *pc, struct vm_region *r, uintptr_t 
 
 size_t page_cache_reclaim(size_t want)
 {
+    /* Pages nobody maps first; only then mapped ones (a running program's
+     * code, K90 - taking those means it reads them back at once). */
     size_t freed = 0;
     mutex_lock(&registry_lock);
+    for (int pass = 0; pass < 2 && freed < want; pass++)
     for (int b = 0; b < REGISTRY_BUCKETS && registry_ready && freed < want; b++) {
         list_for_each(link, &registry[b]) {
             if (freed >= want)
@@ -778,6 +781,8 @@ size_t page_cache_reclaim(size_t want)
                 if (freed >= want)
                     break;
                 struct cache_page *cp = list_entry(page_link, struct cache_page, lru_node);
+                if (pass == 0 && cp->mapcount > 0)
+                    continue;
                 if (!cp->dirty && evict(pc, cp, false) == 0)
                     freed++;
             }
