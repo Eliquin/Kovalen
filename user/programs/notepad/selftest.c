@@ -9,21 +9,35 @@
  *
  * What is covered:
  *   - UTF-8 decoding, including every kind of broken sequence;
+ *   - the eight-bytes-at-a-time scans against plain loops;
  *   - the gap buffer and its line index against a plain reference string,
  *     through thousands of random inserts and deletes;
+ *   - the column cache of long lines against a fresh walk, through random
+ *     edits with tabs, multi-byte and broken characters; word wrap rows;
+ *     the widest line counted in slices;
  *   - editing commands: typing, Backspace/Delete across lines, selections,
- *     columns with tabs, Up/Down keeping the column, word movement;
- *   - undo/redo: grouping, the modified flag following undo, redo dropped
- *     by a new edit;
+ *     columns with tabs, Up/Down keeping the column, word movement,
+ *     indent / unindent, Enter keeping the indentation, smart Home;
+ *   - undo/redo: grouping by words and lines, the modified flag following
+ *     undo, redo dropped by a new edit, the memory limit;
+ *   - find (case, whole words, backwards, wrapping, letters beyond ASCII)
+ *     and replace all as one undo step, out of memory and over the limit;
  *   - cut/copy/paste through the document functions;
- *   - files: save and reload, LF / CRLF / mixed line endings and the byte
- *     order mark round-tripping byte for byte, binary files read-only;
+ *   - files: save and reload, LF / CRLF / CR / mixed line endings and the
+ *     byte order mark round-tripping byte for byte, NUL bytes, invalid
+ *     UTF-8, binary files read-only, converting line endings;
  *   - the safe save: a failure at each step leaves the old file intact and
- *     no temporary file behind; real errors (no such folder, a folder);
- *   - limits: files over 4 MB refused, edits that would pass the limit
+ *     no temporary file behind; real errors; the permissions kept;
+ *   - the file changed or deleted by another program;
+ *   - the recovery file: written in slices, cancelled by edits, found
+ *     after a crash, a cut-short one refused;
+ *   - limits: files over the limit refused, edits that would pass it
  *     refused, a 200 000-character line;
  *   - out of memory at every allocation of an edit, an undo and a load:
- *     always an error, never a crash, never a half-changed document.
+ *     always an error, never a crash, never a half-changed document;
+ *   - performance: a 50 MB file of a million lines and a 10 MB line
+ *     loaded, typed in, searched, scrolled and painted, and saved, with
+ *     the times printed and bounded.
  */
 #include "notepad.h"
 
@@ -371,16 +385,58 @@ static bool test_undo(void)
     CHECK(doc_undo(&doc) == 0 && text_is(&doc, "1abcdef"));
     doc_free(&doc);
 
-    /* Many steps: the oldest are forgotten, nothing breaks. */
+    /* Undo has no step limit, only a memory limit: past it the oldest
+     * steps go, the newest stay, and the memory is accounted exactly. */
+    size_t saved_limit = undo_max_bytes;
+    undo_max_bytes = 64 * 1024;
     doc_init(&doc);
-    for (int i = 0; i < UNDO_MAX_RECORDS + 100; i++) {
+    for (int i = 0; i < 20000; i++) {
         doc_seal(&doc);
         CHECK(doc_type(&doc, "x", 1) == 0);
+        CHECK(doc.undo_bytes <= undo_max_bytes || doc.record_count == 1);
     }
-    CHECK(doc.record_count <= UNDO_MAX_RECORDS && doc.record_count > 0);
+    CHECK(doc.record_count > 100 && doc.record_count < 20000);
+    size_t steps = 0;
+    while (doc_can_undo(&doc)) {
+        CHECK(doc_undo(&doc) == 0);
+        steps++;
+    }
+    CHECK(doc_length(&doc) == 20000 - steps && doc_modified(&doc));  /* the oldest are gone */
+    while (doc_can_redo(&doc))
+        CHECK(doc_redo(&doc) == 0);
+    CHECK(doc_length(&doc) == 20000);
+    /* One step bigger than the whole limit still stays (the newest). */
+    static char big[100 * 1024];
+    memset(big, 'b', sizeof big);
+    doc_seal(&doc);
+    CHECK(doc_paste(&doc, big, sizeof big) == 0);
+    CHECK(doc.record_count == 1 && doc_undo(&doc) == 0 && doc_length(&doc) == 20000);
+    undo_max_bytes = saved_limit;
+    doc_free(&doc);
+
+    /* Without limits in the way: 100 000 steps all undo. */
+    doc_init(&doc);
+    for (int i = 0; i < 100000; i++) {
+        doc_seal(&doc);
+        CHECK(doc_type(&doc, i % 10 == 9 ? "\n" : "y", 1) == 0);
+    }
+    CHECK(doc.record_count == 100000);
     while (doc_can_undo(&doc))
         CHECK(doc_undo(&doc) == 0);
-    CHECK(doc_length(&doc) > 0 && doc_modified(&doc));  /* the oldest are gone */
+    CHECK(doc_length(&doc) == 0 && !doc_modified(&doc) && tb_lines(&doc.text) == 1);
+    doc_free(&doc);
+
+    /* Coalescing: a typed word and the blank after it are one step; a
+     * newline, a paste, a move, a deletion all start a new one. */
+    doc_init(&doc);
+    const char *typed = "one two\nthree";
+    for (size_t i = 0; typed[i] != '\0'; i++)
+        CHECK(doc_type(&doc, typed + i, 1) == 0);
+    CHECK(doc.record_count == 3);
+    CHECK(doc_undo(&doc) == 0 && text_is(&doc, "one two\n"));
+    CHECK(doc_undo(&doc) == 0 && text_is(&doc, "one "));
+    CHECK(doc_undo(&doc) == 0 && text_is(&doc, ""));
+    CHECK(doc_undo(&doc) == 1);
     doc_free(&doc);
     return true;
 }
@@ -456,6 +512,8 @@ static bool test_files(void)
     CHECK(round_trip("bom.txt", "\xEF\xBB\xBFhi\r\n", 7, "hi\n", EOL_CRLF, true));
     CHECK(round_trip("empty.txt", "", 0, "", EOL_LF, false));
     CHECK(round_trip("cr-cr-lf.txt", "x\r\r\ny\r\n", 7, "x\r\ny\n", EOL_CRLF, false));
+    CHECK(round_trip("cr.txt", "old\rmac\r\rtext", 13, "old\nmac\n\ntext", EOL_CR, false));
+    CHECK(round_trip("bom-only.txt", "\xEF\xBB\xBF", 3, "", EOL_LF, true));
 
     /* Edit a CRLF file: new lines get CRLF too. */
     struct document doc;
@@ -567,6 +625,11 @@ static bool test_safe_save(void)
 static bool test_limits(void)
 {
     char detail[300];
+    /* The limit, lowered so it can be tested in little memory (the code
+     * reads doc_max_bytes, so this is the same path as 1 GB). */
+    size_t saved_limit = doc_max_bytes;
+    doc_max_bytes = 256 * 1024;
+
     /* A file a little over the limit is refused; the document is kept. */
     const char *big = TEST_DIR "/big.txt";
     static char block[64 * 1024];
@@ -574,7 +637,7 @@ static bool test_limits(void)
     int h = file_open(big, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
     CHECK(h >= 0);
     bool written = true;
-    for (size_t done = 0; done < DOC_MAX_BYTES; done += sizeof block)
+    for (size_t done = 0; done < doc_max_bytes; done += sizeof block)
         written = written && file_write(h, block, sizeof block) == (long)sizeof block;
     written = written && file_write(h, "b", 1) == 1;
     handle_close(h);
@@ -588,23 +651,30 @@ static bool test_limits(void)
 
     /* Edits may not push the document past the limit. */
     doc_init(&doc);
-    size_t size = DOC_MAX_BYTES - 10;
+    size_t size = doc_max_bytes - 10;
     char *data = np_malloc(size + 16);
     CHECK(data != NULL);
     memset(data, 'z', size);
     struct text_buffer text;
     tb_init(&text);
-    CHECK(tb_adopt(&text, data, size, size + 16) == 0);
+    CHECK(tb_adopt(&text, data, size, size + 16, 0) == 0);
     doc_replace_text(&doc, &text);
     doc_move(&doc, 5, false, false);
     char twenty[20];
     memset(twenty, 'q', sizeof twenty);
     CHECK(doc_type(&doc, twenty, 20) == -EFBIG && doc_length(&doc) == size);
-    CHECK(doc_type(&doc, twenty, 10) == 0 && doc_length(&doc) == DOC_MAX_BYTES);
+    CHECK(doc_type(&doc, twenty, 10) == 0 && doc_length(&doc) == doc_max_bytes);
     CHECK(doc_type(&doc, "x", 1) == -EFBIG);
     doc_select(&doc, 0, 4);                         /* replacing is fine */
-    CHECK(doc_type(&doc, twenty, 4) == 0 && doc_length(&doc) == DOC_MAX_BYTES);
+    CHECK(doc_type(&doc, twenty, 4) == 0 && doc_length(&doc) == doc_max_bytes);
+    /* Replace all that would grow past it: refused, nothing changed. */
+    size_t count;
+    CHECK(doc_replace_all(&doc, "z", 1, "zz", 2, FIND_CASE, 0, doc_length(&doc), &count) ==
+          -EFBIG && count == 0 && doc_length(&doc) == doc_max_bytes);
+    CHECK(doc_replace_all(&doc, "zz", 2, "z", 1, FIND_CASE, 0, doc_length(&doc), &count) == 0 &&
+          count > 0 && doc_length(&doc) < doc_max_bytes);
     doc_free(&doc);
+    doc_max_bytes = saved_limit;
 
     /* A very long line. */
     enum { LONG = 200000 };
@@ -614,9 +684,10 @@ static bool test_limits(void)
         data[i] = i % 50 == 49 ? ' ' : 'w';
     data[LONG] = '\n';
     tb_init(&text);
-    CHECK(tb_adopt(&text, data, LONG + 1, LONG + 2) == 0);
+    CHECK(tb_adopt(&text, data, LONG + 1, LONG + 2, SIZE_MAX) == 0);
     doc_init(&doc);
     doc_replace_text(&doc, &text);
+    doc_recount_widest(&doc);
     CHECK(doc.widest == LONG && tb_lines(&doc.text) == 2);
     CHECK(doc_column(&doc, LONG) == LONG);
     CHECK(doc_pos_at_column(&doc, 0, 123456, false) == 123456);
@@ -696,6 +767,1061 @@ static bool test_out_of_memory(void)
     return true;
 }
 
+/* ---------------------------------------------------------- byte scans -- */
+
+static bool test_scans(void)
+{
+    /* The eight-at-a-time scans against plain loops, at every alignment
+     * and length, with bytes that look like the ones searched for. */
+    static char buffer[320];
+    for (int round = 0; round < 3000; round++) {
+        size_t n = random_next() % 270, offset = random_next() % 8;
+        char *p = buffer + offset;
+        for (size_t i = 0; i < n; i++) {
+            uint32_t r = random_next() % 24;
+            p[i] = r == 0   ? '\n'
+                 : r == 1   ? '\t'
+                 : r == 2   ? (char)0xC3
+                 : r == 3   ? (char)0x8A        /* '\n' | 0x80 */
+                 : r == 4   ? '\r'
+                 : r == 5   ? 0
+                 : r == 6   ? (char)0x89        /* '\t' | 0x80 */
+                 : round % 3 == 0 ? 'a'         /* long plain runs too */
+                                  : (char)('a' + r);
+        }
+        size_t count = 0, simple = n;
+        const char *first = NULL, *last = NULL;
+        for (size_t i = 0; i < n; i++)
+            if (p[i] == '\n') {
+                count++;
+                if (first == NULL)
+                    first = p + i;
+                last = p + i;
+            }
+        for (size_t i = 0; i < n; i++)
+            if ((uint8_t)p[i] >= 0x80 || p[i] == '\t' || p[i] == '\n') {
+                simple = i;
+                break;
+            }
+        CHECK(np_count_byte(p, n, '\n') == count);
+        CHECK(np_find_byte(p, n, '\n') == first);
+        CHECK(np_find_byte_back(p, n, '\n') == last);
+        CHECK(np_simple_prefix(p, n) == simple);
+        const char *zero = NULL;
+        for (size_t i = 0; i < n && zero == NULL; i++)
+            if (p[i] == 0)
+                zero = p + i;
+        CHECK(np_find_byte(p, n, 0) == zero);
+    }
+    CHECK(np_count_byte(buffer, 0, 'a') == 0 && np_find_byte(buffer, 0, 'a') == NULL);
+    CHECK(np_find_byte_back(buffer, 0, 'a') == NULL && np_simple_prefix(buffer, 0) == 0);
+    return true;
+}
+
+/* ------------------------------------------------------- column cache -- */
+
+/* The column of text[at] in a line starting at text[0], the slow way. */
+static size_t ref_column(const char *line, size_t at, size_t tab)
+{
+    size_t col = 0, i = 0;
+    while (i < at) {
+        size_t size;
+        uint32_t c = utf8_decode(line + i, at - i, &size);
+        col += c == '\t' ? tab - col % tab : 1;
+        i += size;
+    }
+    return col;
+}
+
+/* Every column question about line `line` (whose text is ref[0..n),
+ * starting at offset `base`) answered right, at sampled positions. */
+static bool columns_agree(const struct document *doc, size_t line, const char *ref, size_t n,
+                          size_t base, size_t samples)
+{
+    size_t tab = doc->tab_width;
+    size_t width = ref_column(ref, n, tab);
+    CHECK(doc_line_columns(doc, line) == width);
+    bool exact;
+    CHECK(doc_line_columns_bound(doc, line, &exact) >= width);
+    for (size_t k = 0; k < samples; k++) {
+        /* A character boundary (where the caret can be). */
+        size_t target = random_next() % (n + 1), at = 0;
+        while (at < target) {
+            size_t size;
+            utf8_decode(ref + at, n - at, &size);
+            if (at + size > target)
+                break;
+            at += size;
+        }
+        size_t col = ref_column(ref, at, tab);
+        CHECK(doc_column(doc, base + at) == col);
+        CHECK(doc_pos_at_column(doc, line, col, false) == base + at);
+    }
+    CHECK(doc_pos_at_column(doc, line, width + 5, false) == base + n);
+    return true;
+}
+
+static bool test_column_cache(void)
+{
+    /* One long line (many checkpoints), edited at random: the cached
+     * answers must always match a fresh walk. Tabs, multi-byte and broken
+     * characters make every column different from its offset. */
+    enum { MAX = 60000 };
+    static char ref[MAX + 64];
+    static const char *const pieces[] = { "a", "bc", "\t", " ", "\xC3\xA9", "\xE2\x82\xAC",
+                                          "\x80", "xyz", "\xF0\x9F\x98\x80", "\xC3",
+                                          "\xE2\x82" };
+    enum { PIECES = sizeof pieces / sizeof pieces[0] };
+    size_t n = 0;
+    while (n < 40000) {
+        const char *piece = pieces[random_next() % PIECES];
+        size_t k = strlen(piece);
+        memcpy(ref + n, piece, k);
+        n += k;
+    }
+    struct document doc;
+    doc_init(&doc);
+    CHECK(doc_type(&doc, "first\n", 6) == 0);
+    CHECK(doc_type(&doc, ref, n) == 0);
+    CHECK(doc_type(&doc, "\nlast", 5) == 0);
+    size_t base = 6;
+    CHECK(columns_agree(&doc, 1, ref, n, base, 40));
+    for (int op = 0; op < 300; op++) {
+        size_t at = random_next() % (n + 1);
+        if (random_next() % 3 != 0 && n < MAX) {
+            const char *piece = pieces[random_next() % PIECES];
+            size_t k = strlen(piece);
+            CHECK(doc_replace(&doc, base + at, base + at, piece, k, UNDO_OTHER) == 0);
+            memmove(ref + at + k, ref + at, n - at);
+            memcpy(ref + at, piece, k);
+            n += k;
+        } else {
+            size_t k = random_next() % 50;
+            if (k > n - at)
+                k = n - at;
+            CHECK(doc_replace(&doc, base + at, base + at + k, "", 0, UNDO_OTHER) == 0);
+            memmove(ref + at, ref + at + k, n - at - k);
+            n -= k;
+        }
+        CHECK(columns_agree(&doc, 1, ref, n, base, 4));
+        if (op % 50 == 0) {
+            /* Lines added and removed above: the cache follows the line. */
+            CHECK(doc_replace(&doc, 0, 0, "x\n", 2, UNDO_OTHER) == 0);
+            CHECK(columns_agree(&doc, 2, ref, n, base + 2, 3));
+            CHECK(doc_replace(&doc, 0, 2, "", 0, UNDO_OTHER) == 0);
+        }
+    }
+    /* A different tab width changes every column. */
+    doc_set_tab_width(&doc, 8);
+    CHECK(columns_agree(&doc, 1, ref, n, base, 20));
+    doc_set_tab_width(&doc, 3);
+    CHECK(columns_agree(&doc, 1, ref, n, base, 20));
+    /* Undo all of it, and the first line comes back the same. */
+    while (doc_can_undo(&doc))
+        CHECK(doc_undo(&doc) == 0);
+    CHECK(doc_length(&doc) == 0);
+    doc_free(&doc);
+
+    /* Many long lines in use at once: more than the cache's slots. */
+    doc_init(&doc);
+    static char line[5000];
+    for (size_t i = 0; i < sizeof line; i++)
+        line[i] = i % 9 == 0 ? '\t' : 'm';
+    for (int i = 0; i < COL_SLOTS * 2; i++) {
+        CHECK(doc_type(&doc, line, sizeof line) == 0);
+        CHECK(doc_type(&doc, "\n", 1) == 0);
+    }
+    size_t width = ref_column(line, sizeof line, doc.tab_width);
+    for (int round = 0; round < 3; round++)
+        for (size_t l = 0; l < (size_t)COL_SLOTS * 2; l++) {
+            size_t at = random_next() % sizeof line, s = tb_line_start(&doc.text, l);
+            CHECK(doc_column(&doc, s + at) == ref_column(line, at, doc.tab_width));
+            CHECK(doc_line_columns(&doc, l) == width);
+        }
+    doc_free(&doc);
+    return true;
+}
+
+/* ------------------------------------------------------------ the widest -- */
+
+static bool test_widest(void)
+{
+    struct document doc;
+    CHECK(doc_with(&doc, "short\n\tx\nthe longest line here\n\xC3\xA9\xC3\xA9"));
+    doc_recount_widest(&doc);
+    CHECK(doc.widest == 21 && !doc.widest_stale);
+    /* Typing widens at once. */
+    doc_move(&doc, 5, false, false);
+    CHECK(doc_type(&doc, "......................", 22) == 0 && doc.widest == 27);
+    /* Deleting may leave it too wide: a recount in small slices fixes it. */
+    CHECK(doc_undo(&doc) == 0);
+    CHECK(doc.widest >= 21);
+    int slices = 0;
+    while (!doc_recount_widest_step(&doc, 4) && slices < 1000)
+        slices++;
+    CHECK(slices > 1 && doc.widest == 21 && !doc.widest_stale);
+    doc_free(&doc);
+
+    /* A loaded text: counted in steps, growing towards the exact value. */
+    doc_init(&doc);
+    static char text[200000];
+    size_t n = 0, longest = 0;
+    for (int line = 0; n + 600 < sizeof text; line++) {
+        size_t len = random_next() % (line % 97 == 0 ? 500 : 60);
+        memset(text + n, line % 5 == 0 ? '\t' : 'w', len);
+        size_t cols = line % 5 == 0 ? len * doc.tab_width : len;
+        if (cols > longest)
+            longest = cols;
+        n += len;
+        text[n++] = '\n';
+    }
+    char *data = np_malloc(n);
+    CHECK(data != NULL);
+    memcpy(data, text, n);
+    struct text_buffer tb;
+    tb_init(&tb);
+    CHECK(tb_adopt(&tb, data, n, n, SIZE_MAX) == 0);
+    doc_replace_text(&doc, &tb);
+    size_t last = 0;
+    while (!doc_recount_widest_step(&doc, 1000)) {
+        CHECK(doc.widest >= last && doc.widest <= longest);
+        last = doc.widest;
+    }
+    CHECK(doc.widest == longest);
+    doc_free(&doc);
+    return true;
+}
+
+/* ----------------------------------------------------------- word wrap -- */
+
+/* Check the rows of `line` for width `w`: they tile the line, each fits
+ * (but for one long word, or a blank or tab hanging over the edge), and
+ * the cached functions agree with walking row by row. */
+static bool rows_agree(const struct document *doc, size_t line, int32_t w)
+{
+    const struct text_buffer *tb = &doc->text;
+    size_t start = tb_line_start(tb, line), end = tb_line_end(tb, line);
+    size_t row = 0, pos = start;
+    for (;;) {
+        CHECK(doc_wrap_row_start(doc, line, row, w) == pos);
+        size_t next = doc_wrap_row_end(doc, pos, end, w);
+        CHECK(next > pos || (next == end && pos == end));
+        size_t cols = doc_columns_between(doc, pos, next, 0);
+        if (cols > (size_t)w) {
+            size_t last = doc_prev_char(doc, next);
+            char c = tb_byte(tb, last);
+            bool hangs = c == ' ' || c == '\t';
+            bool one_word = doc_columns_between(doc, pos, last, 0) <= (size_t)w;
+            CHECK(hangs || one_word);
+        }
+        if ((row & 7) == 0 || next == end) {
+            size_t row_start, probe = pos + (next - pos) / 2;
+            while (probe > pos && (tb_byte(tb, probe) & 0xC0) == 0x80)
+                probe--;
+            CHECK(doc_wrap_locate(doc, probe, w, &row_start) == row && row_start == pos);
+        }
+        row++;
+        if (next >= end)
+            break;
+        pos = next;
+    }
+    CHECK(doc_wrap_rows(doc, line, w) == row);
+    CHECK(doc_wrap_row_start(doc, line, row, w) == SIZE_MAX);
+    return true;
+}
+
+static bool test_wrap(void)
+{
+    struct document doc;
+    CHECK(doc_with(&doc, "aaa bbb ccc\nabcdefghij\naaaa bbbb\n\tx\tyy\tzzz\n"));
+    size_t s;
+    CHECK(doc_wrap_row_end(&doc, 0, 11, 8) == 8);           /* "aaa bbb " | "ccc" */
+    CHECK(doc_wrap_rows(&doc, 0, 8) == 2);
+    CHECK(doc_wrap_rows(&doc, 1, 4) == 3);                  /* "abcd" "efgh" "ij" */
+    CHECK(doc_wrap_row_start(&doc, 1, 2, 4) == 12 + 8);
+    CHECK(doc_wrap_row_end(&doc, 23, 32, 4) == 28);         /* "aaaa " hangs the blank */
+    CHECK(doc_wrap_locate(&doc, 30, 4, &s) == 1 && s == 28);
+    CHECK(doc_wrap_rows(&doc, 4, 8) == 1);                  /* an empty line: one row */
+    for (size_t l = 0; l < tb_lines(&doc.text); l++)
+        for (int32_t w = 1; w < 14; w++)
+            CHECK(rows_agree(&doc, l, w));
+    doc_free(&doc);
+
+    /* A long line of words: many rows, checkpoints in the cache; edits
+     * in the middle keep every answer right. */
+    doc_init(&doc);
+    static char text[50000];
+    size_t n = 0;
+    while (n < 40000) {
+        size_t word = 1 + random_next() % 12;
+        for (size_t i = 0; i < word; i++)
+            text[n++] = random_next() % 17 == 0 ? '\t' : (char)('a' + random_next() % 26);
+        text[n++] = ' ';
+    }
+    memset(text + 20000, 'L', 300);                         /* longer than a row */
+    CHECK(doc_type(&doc, "top\n", 4) == 0 && doc_type(&doc, text, n) == 0);
+    CHECK(doc_type(&doc, "\nend", 4) == 0);
+    CHECK(rows_agree(&doc, 1, 80));
+    CHECK(rows_agree(&doc, 1, 37));
+    for (int op = 0; op < 40; op++) {
+        size_t at = 4 + random_next() % n;
+        while ((tb_byte(&doc.text, at) & 0xC0) == 0x80)
+            at++;
+        if (op % 2 == 0)
+            CHECK(doc_replace(&doc, at, at, "word ", 5, UNDO_OTHER) == 0);
+        else
+            CHECK(doc_replace(&doc, at, at + 3 < 4 + n ? at + 3 : at, "", 0, UNDO_OTHER) == 0);
+        n = tb_line_end(&doc.text, 1) - 4;
+        CHECK(rows_agree(&doc, 1, op % 3 == 0 ? 37 : 80));
+    }
+    doc_free(&doc);
+    return true;
+}
+
+/* -------------------------------------------------------- find, replace -- */
+
+static bool found_at(const struct document *doc, const char *needle, size_t from,
+                     unsigned flags, size_t want_start, bool want_wrapped)
+{
+    size_t s, e;
+    bool wrapped;
+    if (!doc_find(doc, needle, strlen(needle), from, flags, &s, &e, &wrapped))
+        return want_start == SIZE_MAX;
+    return s == want_start && e - s >= 1 && wrapped == want_wrapped;
+}
+
+static bool test_find(void)
+{
+    struct document doc;
+    /*                  0         1         2         3         4 */
+    /*                  0123456789012345678901234567890123456789012 */
+    CHECK(doc_with(&doc, "Cat catalog CAT\nconcat cat_x cat.\nend cat"));
+    CHECK(found_at(&doc, "cat", 0, 0, 0, false));
+    CHECK(found_at(&doc, "cat", 1, 0, 4, false));
+    CHECK(found_at(&doc, "cat", 1, FIND_CASE, 4, false));
+    CHECK(found_at(&doc, "CAT", 0, FIND_CASE, 12, false));
+    CHECK(found_at(&doc, "cat", 1, FIND_WORD, 12, false));      /* not "catalog" */
+    /* Whole words: "concat", "cat_x" are not "cat"; "cat." is. */
+    size_t s, e;
+    bool wrapped;
+    CHECK(doc_find(&doc, "cat", 3, 13, FIND_WORD, &s, &e, &wrapped) && s == 29 && e == 32);
+    CHECK(doc_find(&doc, "cat", 3, 30, FIND_WORD, &s, &e, &wrapped) && s == 38);
+    /* Off the end: not found, or found from the start when wrapping. */
+    CHECK(!doc_find(&doc, "cat", 3, 39, FIND_WORD, &s, &e, &wrapped));
+    CHECK(doc_find(&doc, "cat", 3, 39, FIND_WORD | FIND_WRAP, &s, &e, &wrapped) && s == 0 &&
+          wrapped);
+    /* Backwards: the last match ending at or before `from`. */
+    CHECK(doc_find(&doc, "cat", 3, 15, FIND_BACKWARD, &s, &e, &wrapped) && s == 12);
+    CHECK(doc_find(&doc, "cat", 3, 14, FIND_BACKWARD, &s, &e, &wrapped) && s == 4);
+    CHECK(!doc_find(&doc, "cat", 3, 2, FIND_BACKWARD, &s, &e, &wrapped));
+    CHECK(doc_find(&doc, "cat", 3, 2, FIND_BACKWARD | FIND_WRAP, &s, &e, &wrapped) &&
+          s == 38 && wrapped);
+    /* Across a line break, and a needle longer than the text. */
+    CHECK(doc_find(&doc, "CAT\ncon", 7, 0, FIND_CASE, &s, &e, &wrapped) && s == 12);
+    static char huge[FIND_MAX];
+    memset(huge, 'c', sizeof huge);
+    CHECK(!doc_find(&doc, huge, sizeof huge, 0, FIND_WRAP, &s, &e, &wrapped));
+    CHECK(!doc_find(&doc, "", 0, 0, 0, &s, &e, &wrapped));
+    /* doc_match_at and the range search (for highlighting). */
+    CHECK(doc_match_at(&doc, "cat", 3, 12, 0, &e) && e == 15);
+    CHECK(!doc_match_at(&doc, "cat", 3, 12, FIND_CASE, &e));
+    CHECK(!doc_match_at(&doc, "cat", 3, 4, FIND_WORD, &e));
+    CHECK(doc_find_range(&doc, "cat", 3, 5, 20, 0, &s, &e) && s == 12);
+    CHECK(!doc_find_range(&doc, "cat", 3, 13, 19, 0, &s, &e));
+    doc_free(&doc);
+
+    /* Letters beyond ASCII match in either case; others only as they are. */
+    CHECK(doc_with(&doc, "Ünïcode ÉTÉ été Привет мир ΣΟΦΙΑ σοφια"));
+    CHECK(found_at(&doc, "üNÏCODE", 0, 0, 0, false));
+    CHECK(!doc_find(&doc, "üNÏCODE", strlen("üNÏCODE"), 0, FIND_CASE, &s, &e, &wrapped));
+    CHECK(doc_find(&doc, "été", strlen("été"), 0, 0, &s, &e, &wrapped) &&
+          s == strlen("Ünïcode "));
+    CHECK(doc_find(&doc, "été", strlen("été"), 0, FIND_CASE, &s, &e, &wrapped) &&
+          s == strlen("Ünïcode ÉTÉ "));
+    CHECK(doc_find(&doc, "пРИВЕТ", strlen("пРИВЕТ"), 0, FIND_WORD, &s, &e, &wrapped) &&
+          s == strlen("Ünïcode ÉTÉ été "));
+    CHECK(doc_find(&doc, "σοφια", strlen("σοφια"), 0, 0, &s, &e, &wrapped) &&
+          s == strlen("Ünïcode ÉTÉ été Привет мир "));
+    /* Whole words know letters of every language: "мир" is a word,
+     * "ир" inside it is not. */
+    CHECK(!doc_find(&doc, "ир", strlen("ир"), 0, FIND_WORD, &s, &e, &wrapped));
+    doc_free(&doc);
+
+    /* A broken byte in the text or the needle doesn't confuse anything. */
+    CHECK(doc_with(&doc, "a\xFF" "b \xC3 \xC3\xA9"));
+    CHECK(found_at(&doc, "\xFF" "B", 0, 0, 1, false));
+    CHECK(found_at(&doc, "\xC3\x89", 0, 0, 6, false));      /* É finds é */
+    CHECK(found_at(&doc, "\xC3 ", 0, 0, 4, false));
+    doc_free(&doc);
+
+    /* A search across the buffer's gap, wherever it is. */
+    CHECK(doc_with(&doc, "0123456789needle0123456789"));
+    for (size_t gap = 0; gap <= doc_length(&doc); gap++) {
+        doc_move(&doc, gap, false, false);          /* the gap goes here */
+        CHECK(doc_type(&doc, "#", 1) == 0 && doc_backspace(&doc) == 0);
+        CHECK(found_at(&doc, "NEEDLE", 0, 0, 10, false));
+        CHECK(doc_find(&doc, "needle", 6, 26, FIND_BACKWARD, &s, &e, &wrapped) && s == 10);
+    }
+    doc_free(&doc);
+    return true;
+}
+
+static bool test_replace(void)
+{
+    struct document doc;
+    size_t count;
+    CHECK(doc_with(&doc, "one fish two fish\nred Fish blue fish"));
+    doc_mark_saved(&doc);
+    CHECK(doc_replace_all(&doc, "fish", 4, "cat", 3, 0, 0, doc_length(&doc), &count) == 0);
+    CHECK(count == 4 && text_is(&doc, "one cat two cat\nred cat blue cat"));
+    CHECK(tb_lines(&doc.text) == 2 && doc_modified(&doc));
+    /* All of it is ONE step. */
+    CHECK(doc.record_count == 1);
+    CHECK(doc_undo(&doc) == 0 && text_is(&doc, "one fish two fish\nred Fish blue fish"));
+    CHECK(!doc_modified(&doc));
+    CHECK(doc_redo(&doc) == 0 && text_is(&doc, "one cat two cat\nred cat blue cat"));
+    CHECK(doc_undo(&doc) == 0);
+    /* Match case; a range; growing; nothing found. */
+    CHECK(doc_replace_all(&doc, "fish", 4, "FISHES", 6, FIND_CASE, 0, doc_length(&doc),
+                          &count) == 0 && count == 3);
+    CHECK(text_is(&doc, "one FISHES two FISHES\nred Fish blue FISHES"));
+    CHECK(doc_undo(&doc) == 0);
+    CHECK(doc_replace_all(&doc, "fish", 4, "", 0, 0, 4, 17, &count) == 0 && count == 2);
+    CHECK(text_is(&doc, "one  two \nred Fish blue fish"));
+    CHECK(doc_undo(&doc) == 0);
+    CHECK(doc_replace_all(&doc, "whale", 5, "x", 1, 0, 0, doc_length(&doc), &count) == 0);
+    CHECK(count == 0 && text_is(&doc, "one fish two fish\nred Fish blue fish"));
+    /* Replacing with text holding the needle doesn't loop. */
+    CHECK(doc_replace_all(&doc, "o", 1, "oo", 2, 0, 0, doc_length(&doc), &count) == 0);
+    CHECK(count == 2 && text_is(&doc, "oone fish twoo fish\nred Fish blue fish"));
+    /* Lines joined and split: the line index follows. */
+    CHECK(doc_replace_all(&doc, "\n", 1, " / ", 3, 0, 0, doc_length(&doc), &count) == 0);
+    CHECK(count == 1 && tb_lines(&doc.text) == 1);
+    CHECK(doc_replace_all(&doc, " ", 1, "\n", 1, 0, 0, doc_length(&doc), &count) == 0);
+    CHECK(count == 8 && tb_lines(&doc.text) == 9);
+    /* Whole words only. */
+    doc_free(&doc);
+    CHECK(doc_with(&doc, "id idx id_2 (id) id"));
+    CHECK(doc_replace_all(&doc, "id", 2, "key", 3, FIND_WORD, 0, doc_length(&doc), &count) == 0);
+    CHECK(count == 3 && text_is(&doc, "key idx id_2 (key) key"));
+    /* Read-only documents refuse it. */
+    doc.read_only = true;
+    CHECK(doc_replace_all(&doc, "key", 3, "x", 1, 0, 0, doc_length(&doc), &count) == -EROFS);
+    doc.read_only = false;
+
+    /* Out of memory at each allocation: refused, nothing changed. */
+    const char *before = "key idx id_2 (key) key";
+    bool done = false;
+    for (int k = 0; k < 10 && !done; k++) {
+        size_t records = doc.record_count;
+        np_fail_after = k;
+        int err = doc_replace_all(&doc, "key", 3, "value", 5, 0, 0, doc_length(&doc), &count);
+        np_fail_after = -1;
+        if (err == 0) {
+            done = true;
+            break;
+        }
+        CHECK(err == -ENOMEM && count == 0 && text_is(&doc, before));
+        CHECK(doc.record_count == records);
+    }
+    CHECK(done && text_is(&doc, "value idx id_2 (value) value"));
+    doc_free(&doc);
+    return true;
+}
+
+/* -------------------------------------------- indentation and newlines -- */
+
+static bool test_indent(void)
+{
+    struct document doc;
+    CHECK(doc_with(&doc, "if x:\n    body\n\nend"));
+    /* Enter keeps the indentation of the line (only what's before the
+     * caret), or not at all when auto-indent is off. */
+    doc_move(&doc, 14, false, false);                       /* after "    body" */
+    CHECK(doc_newline(&doc, true) == 0 && doc.caret == 19);
+    CHECK(text_is(&doc, "if x:\n    body\n    \n\nend"));
+    CHECK(doc_undo(&doc) == 0);
+    doc_move(&doc, 8, false, false);                        /* inside the indent */
+    CHECK(doc_newline(&doc, true) == 0 && text_is(&doc, "if x:\n  \n    body\n\nend"));
+    CHECK(doc_undo(&doc) == 0);
+    doc_move(&doc, 14, false, false);
+    CHECK(doc_newline(&doc, false) == 0 && text_is(&doc, "if x:\n    body\n\n\nend"));
+    CHECK(doc_undo(&doc) == 0 && text_is(&doc, "if x:\n    body\n\nend"));
+
+    /* Indent the selected lines (empty ones stay empty), one step. */
+    doc_select(&doc, 2, 19);
+    CHECK(doc_indent(&doc, false) == 0);
+    CHECK(text_is(&doc, "\tif x:\n\t    body\n\n\tend"));
+    CHECK(doc_sel_start(&doc) == 0 && doc_sel_end(&doc) == doc_length(&doc));
+    CHECK(doc_indent(&doc, true) == 0);
+    CHECK(text_is(&doc, "    \tif x:\n    \t    body\n\n    \tend"));
+    CHECK(doc_unindent(&doc) == 0 && text_is(&doc, "\tif x:\n\t    body\n\n\tend"));
+    CHECK(doc_unindent(&doc) == 0 && text_is(&doc, "if x:\n    body\n\nend"));
+    CHECK(doc_unindent(&doc) == 0 && text_is(&doc, "if x:\nbody\n\nend"));
+    size_t records = doc.record_count;
+    CHECK(doc_unindent(&doc) == 0 && doc.record_count == records);  /* nothing: no step */
+    for (int i = 0; i < 5; i++)
+        CHECK(doc_undo(&doc) == 0);
+    CHECK(text_is(&doc, "if x:\n    body\n\nend"));
+
+    /* Smart Home: the first non-blank, then column 0. */
+    doc_move(&doc, 12, false, false);
+    CHECK(doc_smart_home(&doc) == 10);
+    doc_move(&doc, 10, false, false);
+    CHECK(doc_smart_home(&doc) == 6);
+    /* Select line. */
+    size_t from, to;
+    doc_move(&doc, 8, false, false);
+    doc_selected_lines(&doc, &from, &to);
+    CHECK(from == 6 && to == 15);
+    doc_move(&doc, doc_length(&doc), false, false);
+    doc_selected_lines(&doc, &from, &to);
+    CHECK(from == 16 && to == 19);
+    doc_free(&doc);
+    return true;
+}
+
+/* -------------------------------------------- line endings, BOM, files -- */
+
+static bool test_formats(void)
+{
+    char detail[300];
+    struct document doc;
+    doc_init(&doc);
+    /* Mixed endings: normalised to one kind as ONE undo step, the caret
+     * staying on the same character. */
+    CHECK(put_file(TEST_DIR "/mixed2.txt", "a\r\nb\nc\rd\r\n", 10) == 0);
+    CHECK(doc_load(&doc, TEST_DIR "/mixed2.txt", detail, sizeof detail) == 0);
+    CHECK(doc.eol == EOL_MIXED && text_is(&doc, "a\r\nb\nc\rd\r\n"));
+    doc_move(&doc, 7, false, false);                        /* before 'd' */
+    CHECK(doc_set_line_ending(&doc, EOL_CRLF) == 0);
+    CHECK(text_is(&doc, "a\nb\nc\nd\n") && doc.eol == EOL_CRLF && doc.caret == 6);
+    CHECK(doc_modified(&doc) && doc_file_size(&doc) == 12);
+    CHECK(doc_save(&doc, doc.path, detail, sizeof detail) == 0 && !doc_modified(&doc));
+    CHECK(file_is(TEST_DIR "/mixed2.txt", "a\r\nb\r\nc\r\nd\r\n", 12));
+    /* Switching between the clean kinds changes only the saved bytes. */
+    CHECK(doc_set_line_ending(&doc, EOL_CR) == 0 && doc_modified(&doc));
+    CHECK(doc_save(&doc, doc.path, detail, sizeof detail) == 0);
+    CHECK(file_is(TEST_DIR "/mixed2.txt", "a\rb\rc\rd\r", 8));
+    CHECK(doc_set_line_ending(&doc, EOL_LF) == 0);
+    doc_set_bom(&doc, true);
+    CHECK(doc_modified(&doc) && doc_file_size(&doc) == 11);
+    CHECK(doc_save(&doc, doc.path, detail, sizeof detail) == 0);
+    CHECK(file_is(TEST_DIR "/mixed2.txt", "\xEF\xBB\xBF" "a\nb\nc\nd\n", 11));
+    doc_set_bom(&doc, false);
+    CHECK(doc_modified(&doc) && doc_file_size(&doc) == 8);
+    doc_free(&doc);
+
+    /* Bigger than the save's staging buffer, with CRLF: exact bytes. */
+    static char lines[300000];
+    size_t n = 0;
+    while (n + 40 < sizeof lines / 2) {
+        size_t len = random_next() % 30;
+        for (size_t i = 0; i < len; i++)
+            lines[n++] = (char)('a' + random_next() % 26);
+        lines[n++] = '\r';
+        lines[n++] = '\n';
+    }
+    CHECK(put_file(TEST_DIR "/crlf-big.txt", lines, n) == 0);
+    doc_init(&doc);
+    CHECK(doc_load(&doc, TEST_DIR "/crlf-big.txt", detail, sizeof detail) == 0);
+    CHECK(doc.eol == EOL_CRLF && doc_file_size(&doc) == n);
+    CHECK(doc_save(&doc, TEST_DIR "/crlf-big2.txt", detail, sizeof detail) == 0);
+    int h = file_open(TEST_DIR "/crlf-big2.txt", FILE_READ);
+    CHECK(h >= 0);
+    static char back[300000];
+    long got = file_read(h, back, sizeof back);
+    handle_close(h);
+    CHECK(got == (long)n && memcmp(back, lines, n) == 0);
+    doc_free(&doc);
+
+    /* Invalid UTF-8 survives editing and saving byte for byte. */
+    CHECK(put_file(TEST_DIR "/broken.txt", "\xC3(\xFF\xFE\xED\xA0\x80ok\n", 10) == 0);
+    doc_init(&doc);
+    CHECK(doc_load(&doc, TEST_DIR "/broken.txt", detail, sizeof detail) == 0);
+    CHECK(doc.invalid_utf8 > 0 && !doc.read_only);
+    doc_move(&doc, 9, false, false);
+    CHECK(doc_type(&doc, "!", 1) == 0);
+    CHECK(doc_save(&doc, doc.path, detail, sizeof detail) == 0);
+    CHECK(file_is(TEST_DIR "/broken.txt", "\xC3(\xFF\xFE\xED\xA0\x80ok!\n", 11));
+    doc_free(&doc);
+    return true;
+}
+
+/* ---------------------------------------------- the file on the disk -- */
+
+static bool test_disk(void)
+{
+    char detail[300];
+    const char *path = TEST_DIR "/watched.txt";
+    CHECK(put_file(path, "mine", 4) == 0);
+    struct document doc;
+    doc_init(&doc);
+    CHECK(doc_load(&doc, path, detail, sizeof detail) == 0);
+    CHECK(doc.disk.known && doc_disk_check(&doc) == DISK_SAME);
+    /* Another program writes it. */
+    CHECK(put_file(path, "theirs!", 7) == 0);
+    CHECK(doc_disk_check(&doc) == DISK_CHANGED);
+    doc_disk_refresh(&doc);                         /* "keep mine" */
+    CHECK(doc_disk_check(&doc) == DISK_SAME);
+    /* Saving makes ours the known version. */
+    CHECK(doc_type(&doc, "x", 1) == 0);
+    CHECK(doc_save(&doc, path, detail, sizeof detail) == 0);
+    CHECK(doc_disk_check(&doc) == DISK_SAME);
+    /* Deleted while open: noticed; the text is still here and saves. */
+    CHECK(file_delete(path) == 0);
+    CHECK(doc_disk_check(&doc) == DISK_GONE);
+    CHECK(doc_save(&doc, path, detail, sizeof detail) == 0);
+    CHECK(file_is(path, "xmine", 5) && doc_disk_check(&doc) == DISK_SAME);
+    /* Save keeps the file's permissions (where the disk has them). */
+    if (file_chmod(path, 0640) == 0) {
+        CHECK(doc_type(&doc, "y", 1) == 0);
+        CHECK(doc_save(&doc, path, detail, sizeof detail) == 0);
+        struct file_info info;
+        CHECK(file_stat(path, &info) == 0 && (info.mode & 0777) == 0640);
+        file_chmod(path, 0644);
+    }
+    doc_free(&doc);
+    return true;
+}
+
+/* ------------------------------------------------------------ recovery -- */
+
+static bool test_recovery(void)
+{
+    char detail[300];
+    const char *saved_dir = recovery_dir;
+    recovery_dir = TEST_DIR "/recovery";
+    int r = dir_create(recovery_dir);
+    CHECK(r == 0 || r == -EEXIST);
+
+    /* A crashed Notepad's file (its process is gone): found, restored with
+     * the original's name and format, and modified until saved. */
+    struct document doc;
+    CHECK(doc_with(&doc, "unsaved\nwork \xC3\xA9\n"));
+    strlcpy(doc.path, TEST_DIR "/report.txt", sizeof doc.path);
+    doc.eol = EOL_CRLF;
+    doc.bom = true;
+    const char *orphan = TEST_DIR "/recovery/notepad-999999-1.recovery";
+    CHECK(recovery_write(&doc, orphan) == 0);
+    doc_free(&doc);
+    /* Our own file is never offered. */
+    char own[FILE_PATH_MAX];
+    recovery_own_path(own, sizeof own);
+    CHECK(doc_with(&doc, "ours"));
+    CHECK(recovery_write(&doc, own) == 0);
+    doc_free(&doc);
+    struct recovery_info found[RECOVERY_MAX];
+    size_t n = recovery_find(found, RECOVERY_MAX);
+    CHECK(n == 1 && strcmp(found[0].file, orphan) == 0);
+    CHECK(strcmp(found[0].path, TEST_DIR "/report.txt") == 0 && found[0].length == 16);
+    CHECK(doc_with(&doc, "something else"));
+    CHECK(recovery_load(&doc, orphan, detail, sizeof detail) == 0);
+    CHECK(text_is(&doc, "unsaved\nwork \xC3\xA9\n") && doc.eol == EOL_CRLF && doc.bom);
+    CHECK(strcmp(doc.path, TEST_DIR "/report.txt") == 0 && doc_modified(&doc));
+    CHECK(!doc_can_undo(&doc));
+    doc_free(&doc);
+
+    /* Cut short (the crash came while writing): not offered, not loaded. */
+    int h = file_open(orphan, FILE_READ);
+    CHECK(h >= 0);
+    static char bytes[512];
+    long length = file_read(h, bytes, sizeof bytes);
+    handle_close(h);
+    CHECK(length > 20);
+    CHECK(put_file(orphan, bytes, (size_t)length - 3) == 0);
+    CHECK(recovery_find(found, RECOVERY_MAX) == 0);
+    doc_init(&doc);
+    CHECK(recovery_load(&doc, orphan, detail, sizeof detail) < 0 && doc_length(&doc) == 0);
+    /* Garbage is not a recovery file either. */
+    CHECK(put_file(orphan, "KOVALEN-NOTEPAD-RECOVERY 1\npath=x\n", 34) == 0);
+    CHECK(recovery_find(found, RECOVERY_MAX) == 0);
+    recovery_delete(orphan);
+
+    /* A finished ".new" whose rename didn't happen is found; an unfinished
+     * one beside a finished file is not. */
+    CHECK(doc_type(&doc, "new text", 8) == 0);
+    char newer[FILE_PATH_MAX];
+    snprintf(newer, sizeof newer, "%s.new", orphan);
+    CHECK(recovery_write(&doc, newer) == 0);
+    CHECK(recovery_find(found, RECOVERY_MAX) == 1 && found[0].length == 8);
+    CHECK(recovery_write(&doc, orphan) == 0);
+    CHECK(put_file(newer, "half", 4) == 0);
+    n = recovery_find(found, RECOVERY_MAX);
+    CHECK(n == 1 && strcmp(found[0].file, orphan) == 0);
+    recovery_delete(orphan);
+    CHECK(recovery_find(found, RECOVERY_MAX) == 0);       /* .new went too */
+
+    /* The job writes in slices; an edit meanwhile cancels it, and the old
+     * file stays whole until a new one is complete. */
+    static char text[100000];
+    for (size_t i = 0; i < sizeof text; i++)
+        text[i] = i % 50 == 49 ? '\n' : 'j';
+    CHECK(doc_type(&doc, text, sizeof text) == 0);
+    struct recovery_job job;
+    memset(&job, 0, sizeof job);
+    CHECK(recovery_job_start(&job, &doc, orphan) == 0 && job.active);
+    CHECK(recovery_job_step(&job, &doc, 10000) == 0);
+    CHECK(doc_type(&doc, "!", 1) == 0);
+    CHECK(recovery_job_step(&job, &doc, 10000) == -EAGAIN && !job.active);
+    CHECK(recovery_find(found, RECOVERY_MAX) == 0);       /* nothing half-done */
+    CHECK(recovery_job_start(&job, &doc, orphan) == 0);
+    int steps = 0, result;
+    while ((result = recovery_job_step(&job, &doc, 7000)) == 0)
+        steps++;
+    CHECK(result == 1 && steps > 5 && !job.active);
+    CHECK(recovery_find(found, RECOVERY_MAX) == 1 && found[0].length == doc_length(&doc));
+    struct document back;
+    doc_init(&back);
+    CHECK(recovery_load(&back, orphan, detail, sizeof detail) == 0);
+    CHECK(doc_length(&back) == doc_length(&doc) && tb_lines(&back.text) == tb_lines(&doc.text));
+    doc_free(&back);
+    /* Cancelling leaves nothing behind but the last complete file. */
+    CHECK(recovery_job_start(&job, &doc, orphan) == 0);
+    recovery_job_cancel(&job);
+    CHECK(recovery_find(found, RECOVERY_MAX) == 1);
+    recovery_delete(orphan);
+    recovery_delete(own);
+    doc_free(&doc);
+    dir_delete(recovery_dir);
+    recovery_dir = saved_dir;
+    return true;
+}
+
+/* ---------------------------------------------------------- performance -- */
+
+/*
+ * The big-file promises, measured: a ~50 MB file with over a million
+ * lines, and a 10 MB line, must load, scroll, paint, type, search and
+ * save without stalls. The bounds are generous (the tests run in an
+ * emulator without hardware acceleration, many times slower than a real
+ * machine); what they catch is work that grows with the file where it
+ * should not - a key press that walks the whole text would take seconds.
+ */
+static uint64_t ms_since(uint64_t start) { return (uptime_ns() - start) / 1000000; }
+
+static void report(const char *what, uint64_t ms)
+{
+    printf("notepad perf: %s: %lu ms\n", what, (unsigned long)ms);
+}
+
+/* An offscreen view of `doc`, as in the window. */
+static uint32_t *perf_pixels;
+static struct gfx_surface perf_surface;
+
+static bool view_for(struct view *v, const struct document *doc, bool wrap)
+{
+    fonts_set_text_size(ZOOM_DEFAULT_SIZE);
+    if (perf_pixels == NULL) {
+        perf_pixels = malloc(800 * 600 * sizeof(uint32_t));
+        if (perf_pixels == NULL ||
+            !gfx_surface_init(&perf_surface, perf_pixels, 800, 600, 800))
+            return false;
+    }
+    memset(v, 0, sizeof *v);
+    v->doc = doc;
+    v->surface = &perf_surface;
+    v->width = perf_surface.width;
+    v->height = perf_surface.height;
+    v->focused = v->visible = true;
+    v->wrap = wrap;
+    view_layout(v, doc);
+    return v->rows > 10;
+}
+
+static void paint_all(struct view *v, const struct document *doc)
+{
+    view_layout(v, doc);
+    view_paint_text(v, doc, v->text);
+    view_paint_scrollbars(v);
+}
+
+#define PERF_LINE_END_NEEDLE "the needle at the very end"
+
+static bool test_big_file(void)
+{
+    char detail[300];
+    const char *path = TEST_DIR "/big50.txt";
+    enum { CHUNK = 1024 * 1024, CHUNKS = 50 };
+    char *chunk = malloc(CHUNK);
+    CHECK(chunk != NULL);
+    /* Lines of 0 to 90 characters (about 46 on average): words, tabs, a
+     * few non-ASCII letters. Every chunk ends at a line end. */
+    int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(h >= 0);
+    size_t total = 0, lines = 0;
+    for (int c = 0; c < CHUNKS; c++) {
+        size_t n = 0;
+        while (n < CHUNK - 200) {
+            size_t len = random_next() % 91;
+            for (size_t i = 0; i < len; i++) {
+                uint32_t r = random_next() % 64;
+                chunk[n++] = r < 10 ? ' ' : r == 10 ? '\t' : (char)('a' + r % 26);
+            }
+            if (random_next() % 50 == 0) {
+                memcpy(chunk + n, "caf\xC3\xA9 ", 6);
+                n += 6;
+            }
+            chunk[n++] = '\n';
+            lines++;
+        }
+        if (c == CHUNKS - 1) {
+            memcpy(chunk + n, PERF_LINE_END_NEEDLE, sizeof PERF_LINE_END_NEEDLE - 1);
+            n += sizeof PERF_LINE_END_NEEDLE - 1;
+        }
+        CHECK(file_write(h, chunk, n) == (long)n);
+        total += n;
+    }
+    handle_close(h);
+    free(chunk);
+    lines++;
+    printf("notepad perf: the file: %lu bytes, %lu lines\n", (unsigned long)total,
+           (unsigned long)lines);
+    CHECK(total >= 50000000 && lines >= 1000000);
+
+    struct document doc;
+    doc_init(&doc);
+    uint64_t t = uptime_ns(), ms;
+    CHECK(doc_load(&doc, path, detail, sizeof detail) == 0);
+    report("load 50 MB", ms = ms_since(t));
+    CHECK(ms < 5000);
+    CHECK(doc_length(&doc) == total && tb_lines(&doc.text) == lines && !doc.read_only);
+    /* The file is not needed any more (and the memory is): it is deleted
+     * while open, which must be noticed, and the text still saves. */
+    file_delete(path);
+    CHECK(doc_disk_check(&doc) == DISK_GONE);
+
+    t = uptime_ns();
+    while (!doc_recount_widest_step(&doc, 2 * 1024 * 1024))
+        ;
+    report("widest line, all slices", ms = ms_since(t));
+    CHECK(doc.widest >= 90 && ms < 5000);
+
+    /* Line lookups anywhere. */
+    t = uptime_ns();
+    size_t sum = 0;
+    for (int i = 0; i < 100000; i++) {
+        size_t pos = random_next() % total;
+        size_t line = tb_line_of(&doc.text, pos);
+        sum += tb_line_start(&doc.text, line) + doc_column(&doc, pos);
+    }
+    report("100 000 line + column lookups", ms = ms_since(t));
+    CHECK(ms < 2000 && sum > 0);
+
+    /* Typing in the middle: the first key moves the gap there (once). */
+    doc_move(&doc, total / 2, false, false);
+    t = uptime_ns();
+    CHECK(doc_type(&doc, "x", 1) == 0);
+    report("first key in the middle", ms_since(t));
+    t = uptime_ns();
+    for (int i = 0; i < 2000; i++) {
+        CHECK(doc_type(&doc, i % 40 == 39 ? "\n" : "k", 1) == 0);
+        sum += doc_column(&doc, doc.caret);
+    }
+    report("2000 more keys there", ms = ms_since(t));
+    CHECK(ms < 2000);
+    t = uptime_ns();
+    for (int i = 0; i < 500; i++)
+        CHECK(doc_backspace(&doc) == 0);
+    report("500 backspaces", ms = ms_since(t));
+    CHECK(ms < 1000);
+    /* Jumps: each moves the gap, up to the whole text. */
+    t = uptime_ns();
+    for (int i = 0; i < 20; i++) {
+        doc_move(&doc, (size_t)random_next() % doc_length(&doc), false, false);
+        CHECK(doc_type(&doc, "j", 1) == 0);
+    }
+    report("20 keys at random places", ms = ms_since(t));
+    CHECK(ms < 5000);
+
+    /* Searching the whole text. */
+    size_t s, e;
+    bool wrapped;
+    t = uptime_ns();
+    CHECK(doc_find(&doc, PERF_LINE_END_NEEDLE, sizeof PERF_LINE_END_NEEDLE - 1, 0, FIND_CASE,
+                   &s, &e, &wrapped) && e == doc_length(&doc));
+    report("find, match case, to the end", ms = ms_since(t));
+    CHECK(ms < 5000);
+    t = uptime_ns();
+    CHECK(doc_find(&doc, "THE NEEDLE AT", 13, 0, 0, &s, &e, &wrapped));
+    report("find, any case, to the end", ms = ms_since(t));
+    CHECK(ms < 5000);
+    t = uptime_ns();
+    CHECK(doc_find(&doc, "needle", 6, doc_length(&doc), FIND_BACKWARD, &s, &e, &wrapped));
+    CHECK(!doc_find(&doc, "zqzqzq", 6, doc_length(&doc), FIND_BACKWARD | FIND_WORD, &s, &e,
+                    &wrapped));
+    report("find backwards, all of it", ms = ms_since(t));
+    CHECK(ms < 5000);
+
+    /* Scrolling and painting, as the window does. */
+    struct view v;
+    CHECK(view_for(&v, &doc, false));
+    t = uptime_ns();
+    for (int i = 0; i < 100; i++) {
+        view_scroll_rows(&v, &doc, v.rows);
+        paint_all(&v, &doc);
+    }
+    report("100 pages down, painted", ms = ms_since(t));
+    CHECK(ms < 3000);
+    t = uptime_ns();
+    doc_move(&doc, doc_length(&doc), false, false);
+    view_reveal_caret(&v, &doc);
+    paint_all(&v, &doc);
+    doc_move(&doc, 0, false, false);
+    view_reveal_caret(&v, &doc);
+    paint_all(&v, &doc);
+    view_scroll_to(&v, &doc, (int64_t)lines / 2, 0);
+    paint_all(&v, &doc);
+    report("jumps to the end, the start, the middle", ms = ms_since(t));
+    CHECK(ms < 2000);
+    /* With word wrap: the same, and the highlight of a search. */
+    CHECK(view_for(&v, &doc, true));
+    v.highlight = "needle";
+    v.highlight_length = 6;
+    t = uptime_ns();
+    for (int i = 0; i < 100; i++) {
+        view_scroll_rows(&v, &doc, i < 50 ? v.rows : -v.rows);
+        paint_all(&v, &doc);
+    }
+    doc_move(&doc, doc_length(&doc), false, false);
+    view_center_caret(&v, &doc);
+    paint_all(&v, &doc);
+    report("word wrap: 100 pages, then the end", ms = ms_since(t));
+    CHECK(ms < 3000);
+
+    /* Undo all the typing, then save it (the file was deleted). */
+    t = uptime_ns();
+    while (doc_can_undo(&doc))
+        CHECK(doc_undo(&doc) == 0);
+    report("undo everything", ms = ms_since(t));
+    CHECK(ms < 5000);
+    CHECK(doc_length(&doc) == total);
+    t = uptime_ns();
+    CHECK(doc_save(&doc, path, detail, sizeof detail) == 0);
+    report("save 50 MB", ms = ms_since(t));
+    CHECK(ms < 5000);
+    struct file_info info;
+    CHECK(file_stat(path, &info) == 0 && info.size == total && !doc_modified(&doc));
+    file_delete(path);
+    doc_free(&doc);
+    return true;
+}
+
+static bool test_long_line(void)
+{
+    /* One line of 10 MB: words and the odd tab. */
+    enum { SIZE = 10 * 1024 * 1024 };
+    char *data = np_malloc(SIZE + 4096);
+    CHECK(data != NULL);
+    for (size_t i = 0; i < SIZE; i++) {
+        uint32_t r = random_next() % 40;
+        data[i] = r < 6 ? ' ' : r == 6 ? '\t' : (char)('a' + r % 26);
+    }
+    struct text_buffer text;
+    tb_init(&text);
+    CHECK(tb_adopt(&text, data, SIZE, SIZE + 4096, 0) == 0);
+    struct document doc;
+    doc_init(&doc);
+    doc_replace_text(&doc, &text);
+    uint64_t t = uptime_ns(), ms;
+    size_t width = doc_line_columns(&doc, 0);
+    report("columns of a 10 MB line (first time)", ms = ms_since(t));
+    CHECK(width >= SIZE && ms < 1000);
+
+    /* Typing at its end and in its middle, with what the screen asks
+     * after every key: the caret's column, its row with word wrap. */
+    struct view v;
+    CHECK(view_for(&v, &doc, false));
+    doc_move(&doc, SIZE, false, false);
+    view_reveal_caret(&v, &doc);
+    paint_all(&v, &doc);
+    t = uptime_ns();
+    for (int i = 0; i < 200; i++) {
+        CHECK(doc_type(&doc, i % 7 == 6 ? " " : "z", 1) == 0);
+        view_reveal_caret(&v, &doc);
+        paint_all(&v, &doc);
+    }
+    report("200 keys at the end of the line, painted", ms = ms_since(t));
+    CHECK(ms < 2000);
+    doc_move(&doc, SIZE / 2, false, false);
+    view_reveal_caret(&v, &doc);
+    t = uptime_ns();
+    for (int i = 0; i < 200; i++) {
+        CHECK(doc_type(&doc, "m", 1) == 0);
+        view_reveal_caret(&v, &doc);
+        paint_all(&v, &doc);
+    }
+    for (int i = 0; i < 100; i++) {
+        CHECK(doc_backspace(&doc) == 0);
+        view_reveal_caret(&v, &doc);
+        paint_all(&v, &doc);
+    }
+    report("200 keys and 100 backspaces mid-line, painted", ms = ms_since(t));
+    CHECK(ms < 3000);
+
+    CHECK(view_for(&v, &doc, true));
+    t = uptime_ns();
+    view_center_caret(&v, &doc);
+    paint_all(&v, &doc);
+    report("word wrap: the middle of the line, first time", ms = ms_since(t));
+    t = uptime_ns();
+    for (int i = 0; i < 200; i++) {
+        CHECK(doc_type(&doc, i % 5 == 4 ? " " : "w", 1) == 0);
+        view_reveal_caret(&v, &doc);
+        paint_all(&v, &doc);
+        size_t up = view_vertical(&v, &doc, -1);
+        CHECK(up < doc.caret);
+    }
+    report("word wrap: 200 keys mid-line, painted", ms = ms_since(t));
+    CHECK(ms < 5000);
+    t = uptime_ns();
+    for (int i = 0; i < 50; i++) {
+        view_scroll_rows(&v, &doc, v.rows);
+        paint_all(&v, &doc);
+    }
+    doc_move(&doc, doc_length(&doc), false, false);
+    view_reveal_caret(&v, &doc);
+    paint_all(&v, &doc);
+    report("word wrap: 50 pages and the end", ms = ms_since(t));
+    CHECK(ms < 3000);
+    doc_free(&doc);
+    return true;
+}
+
+static bool test_replace_speed(void)
+{
+    /* Replace all over 8 MB with 400 000 matches: one pass to count, one
+     * to build, one undo step. */
+    enum { SIZE = 8 * 1024 * 1024 };
+    char *data = np_malloc(SIZE);
+    CHECK(data != NULL);
+    static const char line[] = "the cat sat on the mat\n";
+    for (size_t i = 0; i < SIZE; i++)
+        data[i] = line[i % (sizeof line - 1)];
+    struct text_buffer text;
+    tb_init(&text);
+    CHECK(tb_adopt(&text, data, SIZE, SIZE, SIZE_MAX) == 0);
+    struct document doc;
+    doc_init(&doc);
+    doc_replace_text(&doc, &text);
+    size_t count;
+    uint64_t t = uptime_ns(), ms;
+    CHECK(doc_replace_all(&doc, "cat", 3, "dog", 3, 0, 0, doc_length(&doc), &count) == 0);
+    report("replace all, 8 MB", ms = ms_since(t));
+    CHECK(count > 300000 && doc.record_count == 1 && ms < 5000);
+    t = uptime_ns();
+    CHECK(doc_undo(&doc) == 0 && doc_redo(&doc) == 0);
+    report("its undo and redo", ms = ms_since(t));
+    CHECK(ms < 3000);
+    size_t s, e;
+    bool wrapped;
+    CHECK(!doc_find(&doc, "cat", 3, 0, 0, &s, &e, &wrapped));
+    doc_free(&doc);
+    free(perf_pixels);
+    perf_pixels = NULL;
+    return true;
+}
+
 /* ---------------------------------------------------------------- main -- */
 
 /* Remove what the tests made (best effort: a failed test may leave more). */
@@ -704,13 +1830,18 @@ static void clean_up(void)
     static const char *const names[] = {
         "lf.txt", "crlf.txt", "mixed.txt", "bom.txt", "empty.txt", "cr-cr-lf.txt",
         "copy.txt", "prog.bin", "prog2.bin", "latin1.txt", "safe.txt", "oom.txt",
+        "cr.txt", "nul.txt", "bom-only.txt", "mixed2.txt", "crlf-big.txt", "crlf-big2.txt",
+        "broken.txt", "watched.txt", "big.txt", "big50.txt",
     };
     char path[FILE_PATH_MAX];
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
         snprintf(path, sizeof path, TEST_DIR "/%s", names[i]);
         file_delete(path);
     }
+    dir_delete(TEST_DIR "/recovery");
     dir_delete(TEST_DIR);
+    free(perf_pixels);
+    perf_pixels = NULL;
 }
 
 int notepad_selftest(void)
@@ -728,6 +1859,19 @@ int notepad_selftest(void)
         { "safe save",              test_safe_save },
         { "limits",                 test_limits },
         { "out of memory",          test_out_of_memory },
+        { "byte scans",             test_scans },
+        { "column cache",           test_column_cache },
+        { "widest line",            test_widest },
+        { "word wrap",              test_wrap },
+        { "find",                   test_find },
+        { "replace",                test_replace },
+        { "indentation",            test_indent },
+        { "line endings and BOM",   test_formats },
+        { "file changed on disk",   test_disk },
+        { "recovery file",          test_recovery },
+        { "50 MB file",             test_big_file },
+        { "10 MB line",             test_long_line },
+        { "replace all speed",      test_replace_speed },
     };
     int failed = 0;
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {

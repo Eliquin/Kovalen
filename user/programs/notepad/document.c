@@ -33,6 +33,11 @@
  * records were trimmed, or thrown away with the redo part), the document
  * stays modified until the next save.
  *
+ * Undo has no limit on the number of steps, only on memory (UNDO_MAX_BYTES,
+ * the steps' text plus their bookkeeping): past it, the oldest steps go.
+ * A big operation - replace all, changing every line ending - is ONE step
+ * holding the replaced span, so it undoes in one go.
+ *
  * OUT OF MEMORY
  * doc_replace reserves the buffer space and builds the undo record BEFORE
  * changing anything; once both succeeded, nothing can fail. So an edit
@@ -40,12 +45,26 @@
  */
 #include "notepad.h"
 
+size_t doc_max_bytes = DOC_MAX_BYTES;
+size_t undo_max_bytes = UNDO_MAX_BYTES;
+
 void doc_init(struct document *doc)
 {
     memset(doc, 0, sizeof *doc);
     tb_init(&doc->text);
     doc->goal_column = -1;
     doc->eol = EOL_LF;
+    doc->tab_width = TAB_WIDTH_DEFAULT;
+}
+
+/* What a record costs besides its text: the array entry and the two
+ * allocations' headers. Counted so a million one-letter steps can't use
+ * unbounded memory either. */
+#define RECORD_OVERHEAD (sizeof(struct undo_record) + 96)
+
+static size_t record_bytes(const struct undo_record *r)
+{
+    return r->removed_capacity + r->inserted_capacity + RECORD_OVERHEAD;
 }
 
 /* ------------------------------------------------------------------ undo -- */
@@ -61,7 +80,7 @@ static void free_record(struct undo_record *r)
 static void drop_redo(struct document *doc, size_t from)
 {
     for (size_t i = from; i < doc->record_count; i++) {
-        doc->undo_bytes -= doc->records[i].removed_length + doc->records[i].inserted_length;
+        doc->undo_bytes -= record_bytes(&doc->records[i]);
         free_record(&doc->records[i]);
     }
     if (doc->save_point > from)
@@ -77,7 +96,7 @@ static void drop_oldest(struct document *doc, size_t n)
     if (n > doc->record_count)
         n = doc->record_count;
     for (size_t i = 0; i < n; i++) {
-        doc->undo_bytes -= doc->records[i].removed_length + doc->records[i].inserted_length;
+        doc->undo_bytes -= record_bytes(&doc->records[i]);
         free_record(&doc->records[i]);
     }
     memmove(doc->records, doc->records + n, (doc->record_count - n) * sizeof *doc->records);
@@ -113,11 +132,12 @@ void doc_mark_saved(struct document *doc)
     doc_seal(doc);                      /* later typing must not join a saved step */
     doc->save_point = doc->undo_position;
     doc->save_point_lost = false;
+    doc->format_changed = false;
 }
 
 bool doc_modified(const struct document *doc)
 {
-    return doc->save_point_lost || doc->save_point != doc->undo_position;
+    return doc->save_point_lost || doc->format_changed || doc->save_point != doc->undo_position;
 }
 
 bool doc_can_undo(const struct document *doc)
@@ -130,8 +150,9 @@ bool doc_can_redo(const struct document *doc)
     return doc->undo_position < doc->record_count;
 }
 
-/* Grow a record's text array to hold `need` bytes. */
-static bool grow_text(char **text, size_t *capacity, size_t need)
+/* Grow a record's text array to hold `need` bytes (the growth counted in
+ * the document's undo memory). */
+static bool grow_text(struct document *doc, char **text, size_t *capacity, size_t need)
 {
     if (need <= *capacity)
         return true;
@@ -141,6 +162,7 @@ static bool grow_text(char **text, size_t *capacity, size_t need)
     char *p = np_realloc(*text, c);
     if (p == NULL)
         return false;
+    doc->undo_bytes += c - *capacity;
     *text = p;
     *capacity = c;
     return true;
@@ -171,11 +193,12 @@ static bool merge_edit(struct document *doc, size_t from, size_t to, const char 
         if (removed != 0 || from != r->pos + r->inserted_length)
             return false;
         /* A new word starts a new step: "hello world" undoes "world"
-         * first, then "hello ". */
+         * first, then "hello "; so does a new line. */
         if (r->inserted_length > 0 && length > 0 && !is_space(text[0]) && text[0] != '\n' &&
-            is_space(r->inserted[r->inserted_length - 1]))
+            (is_space(r->inserted[r->inserted_length - 1]) ||
+             r->inserted[r->inserted_length - 1] == '\n'))
             return false;
-        if (!grow_text(&r->inserted, &r->inserted_capacity, r->inserted_length + length))
+        if (!grow_text(doc, &r->inserted, &r->inserted_capacity, r->inserted_length + length))
             return false;
         memcpy(r->inserted + r->inserted_length, text, length);
         r->inserted_length += length;
@@ -184,7 +207,7 @@ static bool merge_edit(struct document *doc, size_t from, size_t to, const char 
         /* Eating backwards: the removed text goes IN FRONT. */
         if (length != 0 || r->inserted_length != 0 || to != r->pos)
             return false;
-        if (!grow_text(&r->removed, &r->removed_capacity, r->removed_length + removed))
+        if (!grow_text(doc, &r->removed, &r->removed_capacity, r->removed_length + removed))
             return false;
         memmove(r->removed + removed, r->removed, r->removed_length);
         tb_copy(&doc->text, from, removed, r->removed);
@@ -195,7 +218,7 @@ static bool merge_edit(struct document *doc, size_t from, size_t to, const char 
         /* Eating forwards: the caret stays, the text goes AFTER. */
         if (length != 0 || r->inserted_length != 0 || from != r->pos)
             return false;
-        if (!grow_text(&r->removed, &r->removed_capacity, r->removed_length + removed))
+        if (!grow_text(doc, &r->removed, &r->removed_capacity, r->removed_length + removed))
             return false;
         tb_copy(&doc->text, from, removed, r->removed + r->removed_length);
         r->removed_length += removed;
@@ -203,16 +226,35 @@ static bool merge_edit(struct document *doc, size_t from, size_t to, const char 
     default:
         return false;
     }
-    doc->undo_bytes += removed + length;
     r->anchor_after = r->caret_after = from + length;
     return true;
 }
 
-/* Record an edit as a new undo step. 0 or -ENOMEM (nothing recorded). */
-static int record_edit(struct document *doc, size_t from, size_t to, const char *text,
-                       size_t length, enum undo_kind kind)
+/* Keep the undo memory within undo_max_bytes: forget the oldest steps,
+ * at least a quarter of them at once (dropping one at a time would move
+ * the whole array on every edit). The newest step always stays. */
+static void trim_undo(struct document *doc)
 {
-    if (merge_edit(doc, from, to, text, length, kind))
+    if (doc->undo_bytes <= undo_max_bytes || doc->record_count < 2)
+        return;
+    size_t n = 0, freed = 0;
+    while (n < doc->record_count - 1 &&
+           (n < doc->record_count / 4 || doc->undo_bytes - freed > undo_max_bytes)) {
+        freed += record_bytes(&doc->records[n]);
+        n++;
+    }
+    drop_oldest(doc, n);
+}
+
+/*
+ * Record an edit as a new undo step. 0 or -ENOMEM (nothing recorded).
+ * `owned`: the inserted text is a block the record takes over (big
+ * edits built by the caller), instead of a copy of `text`.
+ */
+static int record_edit(struct document *doc, size_t from, size_t to, const char *text,
+                       size_t length, enum undo_kind kind, char *owned)
+{
+    if (owned == NULL && merge_edit(doc, from, to, text, length, kind))
         return 0;
 
     size_t removed = to - from;
@@ -230,7 +272,10 @@ static int record_edit(struct document *doc, size_t from, size_t to, const char 
         tb_copy(&doc->text, from, removed, r.removed);
         r.removed_length = r.removed_capacity = removed;
     }
-    if (length > 0) {
+    if (owned != NULL) {
+        r.inserted = owned;
+        r.inserted_length = r.inserted_capacity = length;
+    } else if (length > 0) {
         /* Typing gets room to grow; other edits are exact. */
         size_t capacity = kind == UNDO_TYPING && length < 32 ? 32 : length;
         r.inserted = np_malloc(capacity);
@@ -249,7 +294,8 @@ static int record_edit(struct document *doc, size_t from, size_t to, const char 
         struct undo_record *grown = np_realloc(doc->records, capacity * sizeof *grown);
         if (grown == NULL) {
             free(r.removed);
-            free(r.inserted);
+            if (owned == NULL)
+                free(r.inserted);
             return -ENOMEM;
         }
         doc->records = grown;
@@ -258,145 +304,126 @@ static int record_edit(struct document *doc, size_t from, size_t to, const char 
     drop_redo(doc, doc->undo_position);
     doc->records[doc->record_count++] = r;
     doc->undo_position = doc->record_count;
-    doc->undo_bytes += removed + length;
-
-    /* Over the limits: forget the oldest quarter at once (dropping one
-     * at a time would move the whole array on every edit). The newest
-     * step always stays, however big. */
-    if (doc->record_count > UNDO_MAX_RECORDS || doc->undo_bytes > UNDO_MAX_BYTES) {
-        size_t n = doc->record_count / 4 ? doc->record_count / 4 : 1;
-        while (n < doc->record_count - 1 && doc->undo_bytes > UNDO_MAX_BYTES) {
-            /* Bytes still too many after a quarter: drop more. */
-            size_t bytes = 0;
-            for (size_t i = 0; i < n; i++)
-                bytes += doc->records[i].removed_length + doc->records[i].inserted_length;
-            if (doc->undo_bytes - bytes <= UNDO_MAX_BYTES)
-                break;
-            n++;
-        }
-        if (n > doc->record_count - 1)
-            n = doc->record_count - 1;
-        drop_oldest(doc, n);
-    }
+    doc->undo_bytes += record_bytes(&r);
+    trim_undo(doc);
     return 0;
-}
-
-/* ---------------------------------------------------------- the widest -- */
-
-/* Columns of the text [start, end) of one line, starting at column col. */
-static size_t columns_between(const struct document *doc, size_t start, size_t end, size_t col)
-{
-    size_t pos = start;
-    while (pos < end) {
-        size_t n;
-        const char *p = tb_chunk(&doc->text, pos, &n);
-        if (n == 0)
-            break;
-        if (n > end - pos)
-            n = end - pos;
-        /* Fast path: ASCII bytes are one character each. */
-        size_t i = 0;
-        while (i < n && (uint8_t)p[i] < 0x80) {
-            col = p[i] == '\t' ? (col / TAB_WIDTH + 1) * TAB_WIDTH : col + 1;
-            i++;
-        }
-        pos += i;
-        if (i < n) {
-            size_t size;
-            tb_char(&doc->text, pos, &size);
-            pos += size ? size : 1;
-            col++;
-        }
-    }
-    return col;
-}
-
-size_t doc_line_columns(const struct document *doc, size_t line)
-{
-    return columns_between(doc, tb_line_start(&doc->text, line), tb_line_end(&doc->text, line), 0);
-}
-
-void doc_recount_widest(struct document *doc)
-{
-    size_t widest = 0, lines = tb_lines(&doc->text);
-    for (size_t line = 0; line < lines; line++) {
-        size_t c = doc_line_columns(doc, line);
-        if (c > widest)
-            widest = c;
-    }
-    doc->widest = widest;
-    doc->widest_stale = false;
 }
 
 /* ------------------------------------------------------------- editing -- */
 
-/* Count '\n' in text. */
-static size_t newlines_in(const char *text, size_t length)
-{
-    size_t n = 0;
-    for (size_t i = 0; i < length; i++)
-        n += text[i] == '\n';
-    return n;
-}
-
 /*
  * Replace [from, to) by text without recording undo (used by doc_replace
  * and by undo/redo themselves). 0 or -ENOMEM with nothing changed.
- * Notes what changed, for the redraw.
+ * Notes what changed, for the redraw, and keeps the column cache and the
+ * widest line up to date.
  */
 static int raw_replace(struct document *doc, size_t from, size_t to, const char *text,
                        size_t length)
 {
-    size_t added_lines = newlines_in(text, length);
+    size_t added_lines = np_count_byte(text, length, '\n');
     int err = tb_reserve(&doc->text, length, added_lines);
     if (err < 0)
         return err;
+    size_t removed_lines = 0;
     doc->change_line = tb_line_of(&doc->text, from);
-    doc->change_multiline = added_lines > 0 ||
-                            (to > from && tb_line_of(&doc->text, to) != doc->change_line);
+    if (to > from)
+        removed_lines = tb_line_of(&doc->text, to) - doc->change_line;
+    doc->change_multiline = added_lines > 0 || removed_lines > 0;
+    columns_edit(doc, from, to - from, text, length, removed_lines, added_lines);
     tb_delete(&doc->text, from, to - from);
     if (tb_insert(&doc->text, from, text, length) < 0)
         return -ENOMEM;                 /* can't happen: reserved above */
+    doc->generation++;
+    /* A running recount of the widest line goes on from the same line. */
+    if (doc->widest_stale && doc->change_line < doc->widest_scan_line) {
+        size_t line = doc->widest_scan_line + added_lines;
+        line = line > removed_lines ? line - removed_lines : 0;
+        doc->widest_scan_line = line > doc->change_line ? line : doc->change_line;
+    }
     /* The widest line: new text can only widen the lines it lands on;
-     * removed text may have narrowed the widest one - recount later. */
+     * removed text may have narrowed the widest one - recount later. A
+     * recount already running keeps the maximum of the lines it has
+     * passed, so a change there that may narrow one starts it over. */
+    bool recount = to > from;
     for (size_t line = doc->change_line; line <= doc->change_line + added_lines; line++) {
-        size_t c = doc_line_columns(doc, line);
+        bool exact;
+        size_t c = doc_line_columns_bound(doc, line, &exact);
         if (c > doc->widest)
             doc->widest = c;
+        if (!exact)
+            recount = true;
+        else if (doc->widest_stale && line < doc->widest_scan_line && c > doc->widest_scan_max)
+            doc->widest_scan_max = c;
     }
-    if (to > from)
+    if (recount) {
+        if (!doc->widest_stale || doc->change_line < doc->widest_scan_line) {
+            doc->widest_scan_line = 0;
+            doc->widest_scan_max = 0;
+        }
         doc->widest_stale = true;
+    }
+    return 0;
+}
+
+/* Clamp and order [from, to); the checks every edit shares. */
+static int check_edit(struct document *doc, size_t *from, size_t *to, size_t length)
+{
+    size_t total = doc_length(doc);
+    if (*from > *to) {
+        size_t t = *from;
+        *from = *to;
+        *to = t;
+    }
+    if (*to > total)
+        *to = total;
+    if (*from > *to)
+        *from = *to;
+    if (doc->read_only)
+        return -EROFS;
+    if (length > doc_max_bytes || total - (*to - *from) > doc_max_bytes - length)
+        return -EFBIG;
     return 0;
 }
 
 int doc_replace(struct document *doc, size_t from, size_t to, const char *text, size_t length,
                 enum undo_kind kind)
 {
-    size_t total = doc_length(doc);
-    if (from > to) {
-        size_t t = from;
-        from = to;
-        to = t;
-    }
-    if (to > total)
-        to = total;
-    if (from > to)
-        from = to;
-    if (doc->read_only)
-        return -EROFS;
+    int err = check_edit(doc, &from, &to, length);
+    if (err < 0)
+        return err;
     if (from == to && length == 0)
         return 0;
-    if (total - (to - from) + length > DOC_MAX_BYTES)
-        return -EFBIG;
     /* Reserve first: once the record exists, the edit must not fail. */
-    int err = tb_reserve(&doc->text, length, newlines_in(text, length));
+    err = tb_reserve(&doc->text, length, np_count_byte(text, length, '\n'));
     if (err == 0)
-        err = record_edit(doc, from, to, text, length, kind);
+        err = record_edit(doc, from, to, text, length, kind, NULL);
     if (err < 0)
         return err;
     raw_replace(doc, from, to, text, length);   /* reserved: can't fail */
     doc->caret = doc->anchor = from + length;
     doc->goal_column = -1;
+    return 0;
+}
+
+int doc_replace_owned(struct document *doc, size_t from, size_t to, char *text, size_t length)
+{
+    int err = check_edit(doc, &from, &to, length);
+    if (err == 0 && from == to && length == 0) {
+        free(text);
+        return 0;
+    }
+    if (err == 0)
+        err = tb_reserve(&doc->text, length, np_count_byte(text, length, '\n'));
+    if (err == 0)
+        err = record_edit(doc, from, to, text, length, UNDO_OTHER, text);
+    if (err < 0) {
+        free(text);
+        return err;
+    }
+    raw_replace(doc, from, to, text, length);
+    doc->caret = doc->anchor = from + length;
+    doc->goal_column = -1;
+    doc_seal(doc);
     return 0;
 }
 
@@ -418,6 +445,185 @@ int doc_delete_selection(struct document *doc)
     if (!doc_has_selection(doc))
         return 0;
     return doc_replace(doc, doc_sel_start(doc), doc_sel_end(doc), "", 0, UNDO_OTHER);
+}
+
+int doc_newline(struct document *doc, bool auto_indent)
+{
+    if (!auto_indent)
+        return doc_type(doc, "\n", 1);
+    /* The blanks the caret's line starts with (only those before the
+     * caret: Enter inside the indentation must not double it). */
+    const struct text_buffer *tb = &doc->text;
+    size_t start = tb_line_start(tb, tb_line_of(tb, doc_sel_start(doc)));
+    size_t limit = doc_sel_start(doc), end = start;
+    while (end < limit && (tb_byte(tb, end) == ' ' || tb_byte(tb, end) == '\t'))
+        end++;
+    if (end - start > 256)
+        end = start + 256;              /* a sane limit for the copy */
+    char text[260];
+    text[0] = '\n';
+    tb_copy(tb, start, end - start, text + 1);
+    return doc_type(doc, text, end - start + 1);
+}
+
+void doc_selected_lines(const struct document *doc, size_t *from, size_t *to)
+{
+    const struct text_buffer *tb = &doc->text;
+    size_t a = doc_sel_start(doc), b = doc_sel_end(doc);
+    size_t first = tb_line_of(tb, a), last = tb_line_of(tb, b);
+    /* A selection ending at the very start of a line does not take it. */
+    if (last > first && b == tb_line_start(tb, last))
+        last--;
+    *from = tb_line_start(tb, first);
+    *to = last + 1 < tb_lines(tb) ? tb_line_start(tb, last + 1) : doc_length(doc);
+}
+
+/*
+ * Rebuild the selected lines with `change` applied to each, as one undo
+ * step, and select them. change(line text, length, out) writes the new
+ * line to out (room for length + TAB_WIDTH_MAX) and returns its length.
+ */
+static int change_lines(struct document *doc, size_t (*change)(const struct document *,
+                        const char *, size_t, char *, bool), bool spaces)
+{
+    if (doc->read_only)
+        return -EROFS;
+    size_t from, to;
+    doc_selected_lines(doc, &from, &to);
+    size_t length = to - from;
+    char *old = np_malloc(length + 1);
+    if (old == NULL)
+        return -ENOMEM;
+    tb_copy(&doc->text, from, length, old);
+    size_t lines = np_count_byte(old, length, '\n') + 1;
+    if (lines > (SIZE_MAX - length) / (TAB_WIDTH_MAX + 1)) {
+        free(old);
+        return -EFBIG;
+    }
+    char *out = np_malloc(length + lines * TAB_WIDTH_MAX + 1);
+    if (out == NULL) {
+        free(old);
+        return -ENOMEM;
+    }
+    size_t w = 0, i = 0;
+    while (i < length) {
+        const char *nl = np_find_byte(old + i, length - i, '\n');
+        size_t n = nl != NULL ? (size_t)(nl - (old + i)) : length - i;
+        w += change(doc, old + i, n, out + w, spaces);
+        i += n;
+        if (nl != NULL) {
+            out[w++] = '\n';
+            i++;
+        }
+    }
+    bool same = w == length && memcmp(out, old, length) == 0;
+    free(old);
+    if (same) {
+        free(out);
+        return 0;                       /* nothing to unindent: no step */
+    }
+    int err = doc_replace_owned(doc, from, to, out, w);
+    if (err == 0)
+        doc_select(doc, from, from + w);
+    return err;
+}
+
+static size_t indent_line(const struct document *doc, const char *line, size_t n, char *out,
+                          bool spaces)
+{
+    size_t w = 0;
+    if (n > 0) {                        /* empty lines stay empty */
+        if (spaces)
+            for (size_t k = 0; k < doc->tab_width; k++)
+                out[w++] = ' ';
+        else
+            out[w++] = '\t';
+    }
+    memcpy(out + w, line, n);
+    return w + n;
+}
+
+static size_t unindent_line(const struct document *doc, const char *line, size_t n, char *out,
+                            bool spaces)
+{
+    (void)spaces;
+    size_t skip = 0;
+    if (n > 0 && line[0] == '\t')
+        skip = 1;
+    else
+        while (skip < n && skip < doc->tab_width && line[skip] == ' ')
+            skip++;
+    memcpy(out, line + skip, n - skip);
+    return n - skip;
+}
+
+int doc_indent(struct document *doc, bool spaces)
+{
+    return change_lines(doc, indent_line, spaces);
+}
+
+int doc_unindent(struct document *doc)
+{
+    return change_lines(doc, unindent_line, false);
+}
+
+int doc_set_line_ending(struct document *doc, enum line_ending eol)
+{
+    if (eol == doc->eol || eol == EOL_MIXED)
+        return 0;
+    if (doc->eol == EOL_MIXED) {
+        /* The '\r's are in the text: every "\r\n" and lone '\r' becomes
+         * '\n', between the first and the last '\r', in one step. The
+         * selection keeps its place in the text. */
+        size_t length = doc_length(doc), first = SIZE_MAX, last = 0;
+        for (size_t pos = 0; pos < length;) {
+            size_t n;
+            const char *p = tb_chunk(&doc->text, pos, &n);
+            const char *cr = np_find_byte(p, n, '\r');
+            if (cr == NULL) {
+                pos += n;
+                continue;
+            }
+            size_t at = pos + (size_t)(cr - p);
+            if (first == SIZE_MAX)
+                first = at;
+            last = at;
+            pos = at + 1;
+        }
+        if (first != SIZE_MAX) {
+            if (doc->read_only)
+                return -EROFS;
+            size_t to = last + 1 + (tb_byte(&doc->text, last + 1) == '\n');
+            char *out = np_malloc(to - first);
+            if (out == NULL)
+                return -ENOMEM;
+            size_t w = 0, caret = doc->caret, anchor = doc->anchor;
+            for (size_t r = first; r < to; r++) {
+                char c = tb_byte(&doc->text, r);
+                if (c == '\r' && r + 1 < to && tb_byte(&doc->text, r + 1) == '\n') {
+                    if (caret > r) caret--;
+                    if (anchor > r) anchor--;
+                    continue;
+                }
+                out[w++] = c == '\r' ? '\n' : c;
+            }
+            int err = doc_replace_owned(doc, first, to, out, w);
+            if (err < 0)
+                return err;
+            doc_select(doc, anchor, caret);
+        }
+    }
+    doc->eol = eol;
+    doc->format_changed = true;
+    return 0;
+}
+
+void doc_set_bom(struct document *doc, bool bom)
+{
+    if (doc->bom != bom) {
+        doc->bom = bom;
+        doc->format_changed = true;
+    }
 }
 
 int doc_backspace(struct document *doc)
@@ -493,6 +699,7 @@ void doc_free(struct document *doc)
 {
     doc_clear_undo(doc);
     tb_free(&doc->text);
+    columns_free(doc);
     doc_init(doc);
 }
 
@@ -506,15 +713,24 @@ void doc_replace_text(struct document *doc, struct text_buffer *text)
     doc->goal_column = -1;
     doc->save_point = 0;
     doc->save_point_lost = false;
+    doc->format_changed = false;
     doc->change_line = 0;
     doc->change_multiline = true;
-    doc_recount_widest(doc);
+    doc->generation++;
+    columns_reset(doc);
+    /* The widest line is counted while the user looks at the text, not
+     * before it is shown: for a big file that is most of the loading. */
+    doc->widest = 0;
+    doc->widest_stale = true;
+    doc->widest_scan_line = 0;
+    doc->widest_scan_max = 0;
+    doc_recount_widest_step(doc, 256 * 1024);
 }
 
 uint64_t doc_file_size(const struct document *doc)
 {
     uint64_t size = doc_length(doc);
-    if (doc->eol == EOL_CRLF)
+    if (doc->eol == EOL_CRLF)         /* (a CR file: one '\r' per '\n') */
         size += tb_lines(&doc->text) - 1;   /* a '\r' before each '\n' */
     if (doc->bom)
         size += 3;
@@ -567,37 +783,15 @@ size_t doc_prev_char(const struct document *doc, size_t pos)
     return pos - 1;
 }
 
-size_t doc_column(const struct document *doc, size_t pos)
-{
-    size_t line = tb_line_of(&doc->text, pos);
-    return columns_between(doc, tb_line_start(&doc->text, line), pos, 0);
-}
-
-size_t doc_pos_at_column(const struct document *doc, size_t line, size_t column, bool nearest)
-{
-    size_t pos = tb_line_start(&doc->text, line), end = tb_line_end(&doc->text, line);
-    size_t col = 0;
-    while (pos < end) {
-        size_t size;
-        uint32_t c = tb_char(&doc->text, pos, &size);
-        if (size == 0)
-            break;
-        size_t next = c == '\t' ? (col / TAB_WIDTH + 1) * TAB_WIDTH : col + 1;
-        if (next > column) {
-            /* `column` falls inside this character: pick an edge. */
-            if (nearest && next - column < column - col)
-                return pos + size;
-            return pos;
-        }
-        col = next;
-        pos += size;
-    }
-    return end;
-}
-
 /* --------------------------------------------------------------- words -- */
 
 enum char_class { CLASS_SPACE, CLASS_NEWLINE, CLASS_WORD, CLASS_PUNCT };
+
+bool doc_is_word_char(uint32_t c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           c == '_' || (c >= 0x80 && c != 0xFFFD && c != 0xA0 && c != 0x3000);
+}
 
 static enum char_class class_of(uint32_t c)
 {
@@ -605,8 +799,7 @@ static enum char_class class_of(uint32_t c)
         return CLASS_NEWLINE;
     if (c == ' ' || c == '\t' || c == '\r' || c == 0xA0 || c == 0x3000)
         return CLASS_SPACE;
-    if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-        c == '_' || (c >= 0x80 && c != 0xFFFD))
+    if (doc_is_word_char(c))
         return CLASS_WORD;                  /* letters of every language */
     return CLASS_PUNCT;
 }
@@ -693,6 +886,16 @@ void doc_select(struct document *doc, size_t anchor, size_t caret)
     doc->caret = caret > length ? length : caret;
     doc->goal_column = -1;
     doc_seal(doc);
+}
+
+size_t doc_smart_home(const struct document *doc)
+{
+    const struct text_buffer *tb = &doc->text;
+    size_t line = tb_line_of(tb, doc->caret);
+    size_t start = tb_line_start(tb, line), end = tb_line_end(tb, line), p = start;
+    while (p < end && (tb_byte(tb, p) == ' ' || tb_byte(tb, p) == '\t'))
+        p++;
+    return doc->caret == p ? start : p;
 }
 
 size_t doc_vertical(struct document *doc, int64_t lines)

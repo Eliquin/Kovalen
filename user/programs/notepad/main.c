@@ -3,6 +3,7 @@
  *
  *   notepad                 a new, empty document ("Untitled")
  *   notepad FILE            edit FILE (created when saved if it doesn't exist)
+ *   notepad FILE:LINE       ...with the caret on that line
  *   notepad --selftest      test the editing core and exit (0 = all passed)
  *
  * On the desktop it is a normal resizable window; from the console (no
@@ -11,22 +12,29 @@
  *   arrows, Home/End, PgUp/PgDn     move (with Shift: select)
  *   Ctrl+Left/Right, Ctrl+Home/End  by word / to the start or end
  *   Ctrl+Up/Down                    scroll without moving the caret
- *   Ctrl+A / X / C / V              select all / cut / copy / paste
+ *   Ctrl+A / L                      select all / the line
+ *   Ctrl+X / C / V                  cut / copy / paste
  *   Ctrl+Z / Ctrl+Y                 undo / redo (also Ctrl+Shift+Z)
  *   Ctrl+Backspace / Ctrl+Delete    delete a word
+ *   Tab / Shift+Tab                 on several lines: indent / unindent
+ *   Ctrl+F, F3, Shift+F3, Ctrl+H    find, next, previous, replace
+ *   Ctrl+G                          go to a line
  *   Ctrl+N / O / S, Ctrl+Shift+S    new / open / save / save as
+ *   Ctrl+Plus / Minus / 0           zoom in / out / back to 100 %
+ *   Alt+Z                           word wrap on / off
  *   Ctrl+Q                          quit (asks about unsaved changes)
- *   Alt+F, Alt+E, F10               the menus
+ *   Alt+F/E/S/O/V, F10              the menus
  *
  * The mouse places the caret, drags a selection (the view scrolls when
  * dragging past an edge), double-click selects a word and triple-click a
- * line; the wheel scrolls (with Shift: sideways); the slim scrollbars'
- * thumbs drag, and a click on the track pages (repeating while held).
+ * line; the wheel scrolls (with Shift: sideways, with Ctrl: zooms); the
+ * slim scrollbars' thumbs drag, and a click on the track pages.
  *
  * THIS FILE is the program around the editing core: it turns input into
  * document commands, runs the File actions and the dialogs they need,
- * and drives painting (see "the frame" below). The core is in
- * buffer.c / document.c / fileio.c, the drawing in view.c / chrome.c.
+ * keeps the settings, and drives painting (see "the frame" below) and the
+ * work done while the user pauses (see "the clock"): counting the widest
+ * line, writing the recovery file, noticing the file changed on the disk.
  */
 #include "notepad.h"
 
@@ -42,15 +50,21 @@ enum purpose {
     PURPOSE_SAVE_AS,        /* the path to save as                            */
     PURPOSE_REPLACE,        /* "X already exists. Replace it?" Yes / No        */
     PURPOSE_NOTICE,         /* information or an error: just OK               */
+    PURPOSE_GO_TO,          /* the line to go to                              */
+    PURPOSE_SAVE_FAILED,    /* can't write there: Save as / Cancel            */
+    PURPOSE_CHANGED,        /* changed on the disk: Reload / Keep mine        */
+    PURPOSE_RECOVER,        /* unsaved text found: Restore / Discard / Later  */
 };
 
 /*
- * What to do once unsaved changes are dealt with. "New", "Open" and
- * "Exit" all first ask about unsaved changes; if the user says "Save" and
- * the document has no name yet, that needs the Save as dialog first - so
- * the action waits here and runs when the save succeeded.
+ * What to do once unsaved changes are dealt with. "New", "Open", "Exit"
+ * and "Reload" all first ask about unsaved changes; if the user says
+ * "Save" and the document has no name yet, that needs the Save as dialog
+ * first - so the action waits here and runs when the save succeeded.
  */
-enum action { ACTION_NONE, ACTION_NEW, ACTION_OPEN, ACTION_OPEN_RECENT, ACTION_EXIT };
+enum action {
+    ACTION_NONE, ACTION_NEW, ACTION_OPEN, ACTION_OPEN_RECENT, ACTION_RELOAD, ACTION_EXIT,
+};
 static enum action pending;
 /* ACTION_OPEN_RECENT: which file. */
 static char recent_pending[FILE_PATH_MAX];
@@ -64,6 +78,7 @@ enum drag {
     DRAG_TEXT,              /* selecting text                                 */
     DRAG_THUMB,             /* moving a scrollbar's thumb                     */
     DRAG_REPEAT,            /* holding a scrollbar's track                    */
+    DRAG_FIELD,             /* selecting in a find bar field                  */
 };
 static struct {
     enum drag        drag;
@@ -88,17 +103,32 @@ static char title_shown[WM_TITLE_MAX];
 #define AUTOSCROLL_MS     40
 #define IDLE_MS           300
 #define WHEEL_LINES       3
+/* Idle work is done in slices this big, so a key pressed meanwhile waits
+ * at most one slice. */
+#define WIDEST_SLICE      (2u * 1024 * 1024)
+#define RECOVERY_SLICE    (4u * 1024 * 1024)
+/* The recovery file: written this long after the last key, and at most
+ * this often. */
+#define RECOVERY_IDLE_MS  1500
+#define RECOVERY_EVERY_MS 15000
+/* How often the file on the disk is checked for changes by others. */
+#define DISK_CHECK_MS     2000
 
 /* ----------------------------------------------------------- settings -- */
 
 /*
  * Notepad's settings (settings.h; the defaults with their explanations are
  * in res/defaults/notepad.conf):
- *   view.font_size      the text's size in pixels
- *   window.width/height the window's size, remembered when Notepad closes
- *   recent.files        the files opened or saved lately, newest first:
- *                       the File menu lists them, and Open / Save as start
- *                       in the folder of the newest
+ *   view.font_size       the text's size in pixels (the zoom)
+ *   view.word_wrap       wrap long lines at the window's edge
+ *   edit.tab_width       columns per tab stop
+ *   edit.auto_indent     Enter keeps the line's indentation
+ *   edit.insert_spaces   the Tab key types spaces
+ *   find.match_case, find.whole_word, find.wrap   the find bar's toggles
+ *   window.width/height  the window's size, remembered when Notepad closes
+ *   recent.files         the files opened or saved lately, newest first:
+ *                        the File menu lists them, and Open / Save as start
+ *                        in the folder of the newest
  * Settings are a convenience: if they can't be read or saved, Notepad
  * works the same, with the defaults.
  */
@@ -108,6 +138,19 @@ static size_t recent_count;
 
 #define WINDOW_W_DEFAULT 760
 #define WINDOW_H_DEFAULT 540
+
+/* Write a changed setting at once (a failure only loses the setting). */
+static void save_bool(const char *section, const char *key, bool value)
+{
+    if (settings_set_bool(prefs, section, key, value) == 0)
+        settings_save(prefs);
+}
+
+static void save_int(const char *section, const char *key, int64_t value)
+{
+    if (settings_set_int(prefs, section, key, value) == 0)
+        settings_save(prefs);
+}
 
 /* recent[] from the settings, and into the File menu. */
 static void load_recent(void)
@@ -156,7 +199,7 @@ static void remember_file(const char *path)
         if (strcmp(recent[i], full) != 0)
             list[n++] = recent[i];
     if (settings_set_list(prefs, "recent", "files", list, n) == 0)
-        settings_save(prefs);           /* a failure only loses the list */
+        settings_save(prefs);
     load_recent();
 }
 
@@ -222,6 +265,57 @@ static void selection_lines(size_t *first, size_t *last)
     *last = tb_line_of(&app.doc.text, doc_sel_end(&app.doc));
 }
 
+/* ------------------------------------------------------- recovery file -- */
+
+/* This Notepad's recovery file, and the job writing it (recovery.c). */
+static char recovery_file[FILE_PATH_MAX];
+static struct recovery_job recovery_job;
+static bool recovery_exists;            /* ours is on the disk              */
+static uint64_t recovery_generation;    /* the text it holds                */
+static uint64_t recovery_last_ms;       /* when the last one was started     */
+
+/* The text is saved or thrown away on purpose: no recovery needed. */
+static void recovery_forget(void)
+{
+    if (recovery_job.active)
+        recovery_job_cancel(&recovery_job);
+    if (recovery_exists || recovery_file[0] != '\0')
+        recovery_delete(recovery_file);
+    recovery_exists = false;
+}
+
+/* Should a recovery file be written now? */
+static bool recovery_due(uint64_t now)
+{
+    if (!doc_modified(&app.doc) || app.doc.read_only || recovery_job.active)
+        return false;
+    if (recovery_exists && recovery_generation == app.doc.generation)
+        return false;
+    return now >= last_input_ms + RECOVERY_IDLE_MS &&
+           (recovery_last_ms == 0 || now >= recovery_last_ms + RECOVERY_EVERY_MS);
+}
+
+static void recovery_tick(uint64_t now)
+{
+    if (!doc_modified(&app.doc)) {
+        if (recovery_exists || recovery_job.active)
+            recovery_forget();          /* undone back to the saved text */
+        return;
+    }
+    if (recovery_due(now)) {
+        recovery_last_ms = now;
+        if (recovery_job_start(&recovery_job, &app.doc, recovery_file) < 0)
+            return;                     /* no room for it: try again later */
+    }
+    if (recovery_job.active) {
+        int r = recovery_job_step(&recovery_job, &app.doc, RECOVERY_SLICE);
+        if (r == 1) {
+            recovery_exists = true;
+            recovery_generation = app.doc.generation;
+        }
+    }
+}
+
 /* ------------------------------------------------------------ the frame -- */
 
 /*
@@ -234,9 +328,10 @@ static void update_layout(void)
     struct gfx_rect text = v->text, vbar = v->vbar.rect, hbar = v->hbar.rect;
     int64_t vt = v->vbar.total, vv = v->vbar.visible, vp = v->vbar.position;
     int64_t ht = v->hbar.total, hv = v->hbar.visible, hp = v->hbar.position;
+    int32_t wrap_width = v->wrap_width;
     view_layout(v, &app.doc);
     if (memcmp(&text, &v->text, sizeof text) != 0 || memcmp(&vbar, &v->vbar.rect, sizeof vbar) != 0 ||
-        memcmp(&hbar, &v->hbar.rect, sizeof hbar) != 0) {
+        memcmp(&hbar, &v->hbar.rect, sizeof hbar) != 0 || wrap_width != v->wrap_width) {
         view_damage_all(v);
         return;
     }
@@ -260,12 +355,33 @@ static void update_title(void)
     view_damage(&app.view, app.view.menu_bar);  /* full screen, the title is there */
 }
 
+/* What the find bar highlights in the text. */
+static void update_highlight(void)
+{
+    struct view *v = &app.view;
+    const char *old = v->highlight;
+    size_t old_length = v->highlight_length;
+    unsigned old_flags = v->highlight_flags;
+    if (app.find.open && app.find.find.length > 0) {
+        v->highlight = app.find.find.text;
+        v->highlight_length = app.find.find.length;
+        v->highlight_flags = (app.find.match_case ? FIND_CASE : 0) |
+                             (app.find.whole_word ? FIND_WORD : 0);
+    } else {
+        v->highlight = NULL;
+        v->highlight_length = 0;
+    }
+    if (old != v->highlight || old_length != v->highlight_length || old_flags != v->highlight_flags)
+        view_damage(v, v->text);
+}
+
 /* Paint one damaged rectangle: every layer, bottom to top, clipped to it. */
 static void paint(struct gfx_rect r)
 {
     struct gfx_surface *s = app.view.surface;
     gfx_set_clip(s, r);
     menu_bar_paint(s);
+    find_bar_paint(s);
     view_paint_text(&app.view, &app.doc, r);
     view_paint_scrollbars(&app.view);
     status_paint(s);
@@ -284,6 +400,7 @@ static int refresh(void)
     struct view *v = &app.view;
     update_layout();
     update_title();
+    update_highlight();
     if (!v->visible) {
         v->damage_count = 0;                /* minimized: repaint when shown */
         return 0;
@@ -306,7 +423,7 @@ static void edit_failed(int err)
     if (err == -EROFS)
         set_status("This file is open read-only (it does not look like text).", true);
     else if (err == -EFBIG)
-        notice(ICON_WARNING, "Notepad", "The document can't grow beyond 4 MB, so this "
+        notice(ICON_WARNING, "Notepad", "The document can't grow beyond 1 GB, so this "
                "change was not made.");
     else if (err == -ENOMEM)
         notice(ICON_ERROR, "Notepad", "There is not enough memory for this change. The "
@@ -330,7 +447,8 @@ static void changed(size_t first, size_t last, int err, bool edited)
     view_damage_lines(&app.view, first, last);
     if (edited)
         view_damage_lines(&app.view, app.doc.change_line,
-                          app.doc.change_multiline ? SIZE_MAX / 2 : app.doc.change_line);
+                          app.doc.change_multiline || app.view.wrap ? SIZE_MAX / 2
+                                                                    : app.doc.change_line);
     selection_lines(&first, &last);
     view_damage_lines(&app.view, first, last);
     update_layout();                        /* the line count may have changed */
@@ -374,6 +492,7 @@ static void type_text(const char *text, size_t length)
 static void reset_view(void)
 {
     app.view.top_line = 0;
+    app.view.top_row = 0;
     app.view.scroll_x = 0;
     app.status[0] = '\0';
     update_layout();
@@ -449,20 +568,34 @@ static int select_all_operation(struct document *doc)
     return 0;
 }
 
+static int select_line_operation(struct document *doc)
+{
+    size_t from, to;
+    doc_selected_lines(doc, &from, &to);
+    doc_select(doc, from, to);
+    return 0;
+}
+
+static int indent_operation(struct document *doc)
+{
+    return doc_indent(doc, app.insert_spaces);
+}
+
 /* --------------------------------------------------------------- files -- */
 
-/* Save to `path`; on failure *detail says why. */
-static bool save_to(const char *path, char *detail, size_t size)
+/* Save to `path`; on failure *detail says why. 0 or the error. */
+static int save_to(const char *path, char *detail, size_t size)
 {
     int err = doc_save(&app.doc, path, detail, size);
     if (err < 0)
-        return false;
+        return err;
+    recovery_forget();
     remember_file(app.doc.path);
     char message[FILE_PATH_MAX + 16];
     snprintf(message, sizeof message, "Saved %s", app.doc.path);
     set_status(message, false);
     view_damage(&app.view, app.view.menu_bar);
-    return true;
+    return 0;
 }
 
 static void perform(enum action action);
@@ -484,6 +617,22 @@ static void open_save_as(const char *value)
                   suggestion);
 }
 
+/* A save failed: say why; when it is the file or the disk that can't be
+ * written, offer Save as at once (the text is still only in Notepad). */
+static void save_failed(int err, const char *detail)
+{
+    if (err == -EPERM || err == -EACCES || err == -EROFS || err == -ENOSPC) {
+        char text[600];
+        snprintf(text, sizeof text, "%s Your text is still here: save it under another name "
+                 "or on another disk.", detail);
+        static const char *const buttons[] = { "Save as...", "Cancel" };
+        dialog_message(PURPOSE_SAVE_FAILED, ICON_ERROR, "Save", text, buttons, 2, 0, 1);
+        return;
+    }
+    pending = ACTION_NONE;
+    notice(ICON_ERROR, "Save", detail);
+}
+
 /* Ctrl+S: save under the current name, or ask for one. True if saved. */
 static bool save_command(void)
 {
@@ -492,10 +641,10 @@ static bool save_command(void)
         return false;                       /* continues in the dialog */
     }
     char detail[400];
-    if (save_to(app.doc.path, detail, sizeof detail))
+    int err = save_to(app.doc.path, detail, sizeof detail);
+    if (err == 0)
         return true;
-    pending = ACTION_NONE;
-    notice(ICON_ERROR, "Save", detail);
+    save_failed(err, detail);
     return false;
 }
 
@@ -504,7 +653,7 @@ static bool save_command(void)
 static void save_as(const char *path)
 {
     char detail[400];
-    if (!save_to(path, detail, sizeof detail)) {
+    if (save_to(path, detail, sizeof detail) < 0) {
         if (app.dialog.kind != DIALOG_PROMPT || app.dialog.purpose != PURPOSE_SAVE_AS)
             open_save_as(path);
         strlcpy(app.dialog.error, detail, sizeof app.dialog.error);
@@ -517,7 +666,7 @@ static void save_as(const char *path)
     perform(next);
 }
 
-/* "New", "Open", "Exit": first deal with unsaved changes. */
+/* "New", "Open", "Exit", "Reload": first deal with unsaved changes. */
 static void request(enum action action)
 {
     if (!doc_modified(&app.doc)) {
@@ -526,17 +675,55 @@ static void request(enum action action)
     }
     pending = action;
     char text[300];
-    snprintf(text, sizeof text, "Do you want to save the changes to %s?", doc_name(&app.doc));
+    if (action == ACTION_RELOAD)
+        snprintf(text, sizeof text, "Reload %s from the disk? Your changes to it will be lost.",
+                 doc_name(&app.doc));
+    else
+        snprintf(text, sizeof text, "Do you want to save the changes to %s?",
+                 doc_name(&app.doc));
+    if (action == ACTION_RELOAD) {
+        static const char *const buttons[] = { "Reload", "Cancel" };
+        dialog_message(PURPOSE_CHANGED, ICON_WARNING, "Reload", text, buttons, 2, 1, 1);
+        return;
+    }
     static const char *const buttons[] = { "Save", "Don't save", "Cancel" };
     dialog_message(PURPOSE_ASK_SAVE, ICON_QUESTION, "Notepad", text, buttons, 3, 0, 2);
+}
+
+/* Load the document's file again, keeping the caret on the same line and
+ * column and the view where it was (another program changed the file). */
+static bool reload(char *detail, size_t size)
+{
+    char path[FILE_PATH_MAX];
+    strlcpy(path, app.doc.path, sizeof path);
+    size_t line = tb_line_of(&app.doc.text, app.doc.caret);
+    size_t column = doc_column(&app.doc, app.doc.caret);
+    size_t top = app.view.top_line;
+    int64_t x = app.view.scroll_x;
+    if (doc_load(&app.doc, path, detail, size) < 0)
+        return false;
+    recovery_forget();
+    size_t lines = tb_lines(&app.doc.text);
+    if (line >= lines)
+        line = lines - 1;
+    doc_move(&app.doc, doc_pos_at_column(&app.doc, line, column, false), false, false);
+    update_layout();
+    view_damage_all(&app.view);
+    view_scroll_to(&app.view, &app.doc, (int64_t)top, x);
+    view_reveal_caret(&app.view, &app.doc);
+    return true;
 }
 
 static void perform(enum action action)
 {
     switch (action) {
     case ACTION_NEW:
+        recovery_forget();
         doc_free(&app.doc);
         doc_init(&app.doc);
+        doc_set_tab_width(&app.doc, (size_t)settings_get_int_in(prefs, "edit", "tab_width",
+                                                                TAB_WIDTH_DEFAULT, 1,
+                                                                TAB_WIDTH_MAX));
         reset_view();
         break;
     case ACTION_OPEN: {
@@ -556,6 +743,14 @@ static void perform(enum action action)
             notice(app.doc.read_only ? ICON_WARNING : ICON_INFO, "Open", detail);
         break;
     }
+    case ACTION_RELOAD: {
+        char detail[400];
+        if (!reload(detail, sizeof detail))
+            notice(ICON_ERROR, "Reload", detail);
+        else
+            set_status("Reloaded from the disk.", false);
+        break;
+    }
     case ACTION_EXIT:
         quit = true;
         break;
@@ -567,18 +762,21 @@ static void perform(enum action action)
 /* Load `path` (from the Open dialog or the command line). */
 static bool open_file(const char *path, char *detail, size_t size)
 {
+    int tab = (int)app.doc.tab_width;
     int err = doc_load(&app.doc, path, detail, size);
     if (err < 0)
         return false;
+    recovery_forget();
+    doc_set_tab_width(&app.doc, (size_t)tab);
     reset_view();
     remember_file(app.doc.path);
     return true;
 }
 
 /* Copy a dialog field's text without spaces around it. */
-static void field_text(char *out, size_t size)
+static void field_text(const struct text_field *f, char *out, size_t size)
 {
-    const char *t = app.dialog.field.text;
+    const char *t = f->text;
     while (*t == ' ')
         t++;
     strlcpy(out, t, size);
@@ -586,6 +784,104 @@ static void field_text(char *out, size_t size)
     while (n > 0 && out[n - 1] == ' ')
         out[--n] = '\0';
 }
+
+/* "123" or "123:45" -> line (and column), both from 1. */
+static bool parse_line(const char *text, size_t *line, size_t *column)
+{
+    size_t values[2] = { 0, 1 };
+    int which = 0;
+    bool any = false;
+    for (const char *p = text; *p != '\0'; p++) {
+        if (*p >= '0' && *p <= '9') {
+            if (values[which] > SIZE_MAX / 10 - 10)
+                return false;
+            values[which] = values[which] * 10 + (size_t)(*p - '0');
+            any = true;
+        } else if ((*p == ':' || *p == ',') && which == 0 && any) {
+            which = 1;
+            values[1] = 0;
+        } else {
+            return false;
+        }
+    }
+    if (!any || values[0] == 0 || values[1] == 0)
+        return false;
+    *line = values[0];
+    *column = values[1];
+    return true;
+}
+
+/* Put the caret on line:column (from 1), clamped, the line centred. */
+static void go_to(size_t line, size_t column)
+{
+    size_t lines = tb_lines(&app.doc.text);
+    if (line > lines)
+        line = lines;
+    size_t first, last;
+    selection_lines(&first, &last);
+    doc_move(&app.doc, doc_pos_at_column(&app.doc, line - 1, column - 1, false), false, false);
+    changed(first, last, 0, false);
+    view_center_caret(&app.view, &app.doc);
+}
+
+/* ---------------------------------------------------- recovery, offered -- */
+
+static struct recovery_info offered;
+
+/* Offer the oldest recovery file another Notepad left behind. */
+static void offer_recovery(void)
+{
+    struct recovery_info found[RECOVERY_MAX];
+    if (recovery_find(found, RECOVERY_MAX) == 0)
+        return;
+    offered = found[0];
+    char when[64] = "", size[32], text[600];
+    if (offered.saved > 0) {
+        struct clock_zone zone;
+        int64_t local = offered.saved;
+        if (clock_zone(&zone) == 0)
+            local += (int64_t)zone.offset_minutes * 60;
+        int64_t days = local / 86400, secs = local % 86400;
+        /* Days since 1970 to a date (the civil-from-days algorithm). */
+        int64_t z = days + 719468, era = z / 146097, doe = z - era * 146097;
+        int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+        int64_t day = doy - (153 * mp + 2) / 5 + 1, month = mp < 10 ? mp + 3 : mp - 9;
+        int64_t year = yoe + era * 400 + (month <= 2);
+        snprintf(when, sizeof when, " on %04ld-%02ld-%02ld at %02ld:%02ld", (long)year,
+                 (long)month, (long)day, (long)(secs / 3600), (long)(secs / 60 % 60));
+    }
+    snprintf(size, sizeof size, "%lu", (unsigned long)offered.length);
+    snprintf(text, sizeof text,
+             "Notepad was closed without saving %s (%s bytes, last kept%s). Do you want to "
+             "restore the unsaved text?",
+             offered.path[0] != '\0' ? path_base_name(offered.path) : "an untitled document",
+             size, when);
+    static const char *const buttons[] = { "Restore", "Discard", "Later" };
+    dialog_message(PURPOSE_RECOVER, ICON_QUESTION, "Recover unsaved text", text, buttons, 3, 0, 2);
+}
+
+static void recover(void)
+{
+    char detail[300];
+    if (recovery_load(&app.doc, offered.file, detail, sizeof detail) < 0) {
+        notice(ICON_ERROR, "Recover unsaved text", detail);
+        return;
+    }
+    doc_set_tab_width(&app.doc, (size_t)settings_get_int_in(prefs, "edit", "tab_width",
+                                                            TAB_WIDTH_DEFAULT, 1,
+                                                            TAB_WIDTH_MAX));
+    reset_view();
+    /* Keep it safe as OUR recovery file before the old one goes. */
+    if (recovery_write(&app.doc, recovery_file) == 0) {
+        recovery_exists = true;
+        recovery_generation = app.doc.generation;
+        recovery_delete(offered.file);
+    }
+    set_status("The unsaved text was restored. Save it to keep it.", false);
+}
+
+/* ----------------------------------------------------- dialog answers -- */
 
 /* A dialog button was chosen. */
 static void dialog_answer(int button)
@@ -605,6 +901,7 @@ static void dialog_answer(int button)
         } else if (button == 1) {
             enum action next = pending;
             pending = ACTION_NONE;
+            recovery_forget();              /* "Don't save" is a decision */
             perform(next);
         } else {
             pending = ACTION_NONE;
@@ -616,7 +913,7 @@ static void dialog_answer(int button)
             pending = ACTION_NONE;
             break;
         }
-        field_text(path, sizeof path);
+        field_text(&app.dialog.field, path, sizeof path);
         if (path[0] == '\0' || path[strlen(path) - 1] == '/') {
             strlcpy(app.dialog.error, "Type a file name.", sizeof app.dialog.error);
             view_damage_all(&app.view);
@@ -633,18 +930,17 @@ static void dialog_answer(int button)
         }
         break;
     case PURPOSE_REPLACE:
-        if (button == 0) {
+        if (button == 0)
             save_as(replace_path);
-        } else {
+        else
             open_save_as(replace_path);     /* back to choosing a name */
-        }
         break;
     case PURPOSE_OPEN:
         if (button != 0) {
             dialog_close();
             break;
         }
-        field_text(path, sizeof path);
+        field_text(&app.dialog.field, path, sizeof path);
         if (path[0] == '\0') {
             strlcpy(app.dialog.error, "Type the path of a file.", sizeof app.dialog.error);
             view_damage_all(&app.view);
@@ -657,10 +953,364 @@ static void dialog_answer(int button)
                 notice(app.doc.read_only ? ICON_WARNING : ICON_INFO, "Open", detail);
         }
         break;
+    case PURPOSE_GO_TO: {
+        if (button != 0) {
+            dialog_close();
+            break;
+        }
+        size_t line, column;
+        field_text(&app.dialog.field, path, sizeof path);
+        if (!parse_line(path, &line, &column)) {
+            snprintf(app.dialog.error, sizeof app.dialog.error,
+                     "Type a line number from 1 to %lu (or line:column).",
+                     (unsigned long)tb_lines(&app.doc.text));
+            view_damage_all(&app.view);
+            break;
+        }
+        dialog_close();
+        go_to(line, column);
+        break;
+    }
+    case PURPOSE_SAVE_FAILED:
+        dialog_close();
+        if (button == 0)
+            open_save_as(NULL);
+        else
+            pending = ACTION_NONE;
+        break;
+    case PURPOSE_CHANGED:
+        /* "Reload" / "Keep mine" (or Cancel, for File > Reload). */
+        dialog_close();
+        if (button == 0) {
+            pending = ACTION_NONE;
+            perform(ACTION_RELOAD);
+        } else {
+            pending = ACTION_NONE;
+            doc_disk_refresh(&app.doc);     /* don't ask again for this change */
+        }
+        break;
+    case PURPOSE_RECOVER:
+        dialog_close();
+        if (button == 0) {
+            recover();
+        } else if (button == 1) {
+            recovery_delete(offered.file);
+            offer_recovery();               /* the next one, if any */
+        }
+        break;
     default:
         dialog_close();
         break;
     }
+}
+
+/* ----------------------------------------------------- the disk's file -- */
+
+static uint64_t next_disk_check;
+
+/* Has another program changed or deleted our file? */
+static void check_disk(void)
+{
+    if (app.dialog.kind != DIALOG_NONE)
+        return;                             /* one question at a time */
+    enum disk_change change = doc_disk_check(&app.doc);
+    if (change == DISK_SAME)
+        return;
+    char text[400];
+    if (change == DISK_GONE) {
+        /* Keep the text, and make sure closing asks to save it. */
+        app.doc.disk.known = false;
+        app.doc.save_point_lost = true;
+        snprintf(text, sizeof text, "%s was deleted or moved by another program. Save to "
+                 "write it again.", doc_name(&app.doc));
+        set_status(text, true);
+        return;
+    }
+    if (!doc_modified(&app.doc)) {
+        char detail[400];
+        if (reload(detail, sizeof detail)) {
+            snprintf(text, sizeof text, "Reloaded: %s was changed by another program.",
+                     doc_name(&app.doc));
+            set_status(text, false);
+        } else {
+            doc_disk_refresh(&app.doc);
+            set_status(detail, true);
+        }
+        return;
+    }
+    snprintf(text, sizeof text, "%s was changed by another program. Reload it from the disk "
+             "(your changes are lost), or keep your version (saving it replaces theirs)?",
+             doc_name(&app.doc));
+    static const char *const buttons[] = { "Reload", "Keep mine" };
+    dialog_message(PURPOSE_CHANGED, ICON_WARNING, "File changed", text, buttons, 2, 1, 1);
+}
+
+/* ------------------------------------------------------------- find bar -- */
+
+static unsigned find_flags(void)
+{
+    return (app.find.match_case ? FIND_CASE : 0) | (app.find.whole_word ? FIND_WORD : 0) |
+           (app.find.wrap ? FIND_WRAP : 0);
+}
+
+static void find_damage(void)
+{
+    view_damage(&app.view, app.view.find);
+    view_damage(&app.view, app.view.text);  /* the highlighted matches */
+}
+
+/* Find from `from` (forwards or backwards) and select the match. */
+static bool find_from(size_t from, bool backward, bool quiet)
+{
+    struct find_bar *f = &app.find;
+    if (f->find.length == 0)
+        return false;
+    size_t s, e;
+    bool wrapped;
+    bool found = doc_find(&app.doc, f->find.text, f->find.length, from,
+                          find_flags() | (backward ? FIND_BACKWARD : 0), &s, &e, &wrapped);
+    bool was = f->not_found;
+    f->not_found = !found;
+    if (was != f->not_found)
+        find_damage();
+    if (!found) {
+        if (!quiet)
+            set_status("Not found.", true);
+        return false;
+    }
+    select_range(s, e);
+    view_center_caret(&app.view, &app.doc);
+    if (wrapped)
+        set_status(backward ? "Passed the start: went on from the end."
+                            : "Passed the end: went on from the start.", false);
+    return true;
+}
+
+static void find_open(bool replace);
+
+static void find_next(bool backward)
+{
+    if (app.find.find.length == 0) {
+        find_open(app.find.replace);        /* nothing to find yet: ask */
+        return;
+    }
+    find_from(backward ? doc_sel_start(&app.doc) : doc_sel_end(&app.doc), backward, false);
+}
+
+/* Open the find bar (with the Replace row when `replace`); a short
+ * selection on one line becomes the text to find. */
+static void find_open(bool replace)
+{
+    struct find_bar *f = &app.find;
+    f->replace = replace;
+    f->open = true;
+    f->focus = FIND_FIELD;
+    f->hover = f->pressed = FIND_NONE;
+    size_t a = doc_sel_start(&app.doc), b = doc_sel_end(&app.doc);
+    if (b > a && b - a < FIND_MAX &&
+        tb_line_of(&app.doc.text, a) == tb_line_of(&app.doc.text, b)) {
+        char text[FIND_MAX + 1];
+        tb_copy(&app.doc.text, a, b - a, text);
+        text[b - a] = '\0';
+        field_set(&f->find, text);
+    }
+    f->find.anchor = 0;
+    f->find.cursor = f->find.length;        /* all selected: typing replaces */
+    f->origin = a;
+    f->not_found = false;
+    app.view.find_h = FIND_ROW_H * (replace ? 2 : 1);
+    update_layout();
+    view_damage_all(&app.view);
+}
+
+static void find_close(void)
+{
+    if (!app.find.open)
+        return;
+    app.find.open = false;
+    app.find.focus = FIND_NONE;
+    app.view.find_h = 0;
+    update_layout();
+    view_damage_all(&app.view);
+}
+
+/* Replace the selection if it is a match, then find the next one. */
+static void replace_one(void)
+{
+    struct find_bar *f = &app.find;
+    if (f->find.length == 0)
+        return;
+    if (app.doc.read_only) {
+        edit_failed(-EROFS);
+        return;
+    }
+    size_t a = doc_sel_start(&app.doc), b = doc_sel_end(&app.doc), e;
+    if (b > a && doc_match_at(&app.doc, f->find.text, f->find.length, a, find_flags(), &e) &&
+        e == b) {
+        size_t first, last;
+        selection_lines(&first, &last);
+        int err = doc_replace(&app.doc, a, b, f->with.text, f->with.length, UNDO_OTHER);
+        doc_seal(&app.doc);
+        changed(first, last, err, true);
+        if (err < 0)
+            return;
+    }
+    find_from(doc_sel_end(&app.doc), false, false);
+}
+
+static void replace_all(void)
+{
+    struct find_bar *f = &app.find;
+    if (f->find.length == 0)
+        return;
+    size_t count, first, last;
+    selection_lines(&first, &last);
+    int err = doc_replace_all(&app.doc, f->find.text, f->find.length, f->with.text,
+                              f->with.length, find_flags(), 0, doc_length(&app.doc), &count);
+    if (err < 0) {
+        edit_failed(err);
+        return;
+    }
+    if (count > 0) {
+        view_damage_all(&app.view);
+        changed(first, last, 0, true);
+    }
+    char text[80];
+    snprintf(text, sizeof text, count == 0 ? "Not found." : "Replaced %lu match%s.",
+             (unsigned long)count, count == 1 ? "" : "es");
+    set_status(text, count == 0);
+}
+
+static void toggle_find_option(int part)
+{
+    struct find_bar *f = &app.find;
+    if (part == FIND_TOGGLE_CASE) {
+        f->match_case = !f->match_case;
+        save_bool("find", "match_case", f->match_case);
+    } else if (part == FIND_TOGGLE_WORD) {
+        f->whole_word = !f->whole_word;
+        save_bool("find", "whole_word", f->whole_word);
+    } else {
+        f->wrap = !f->wrap;
+        save_bool("find", "wrap", f->wrap);
+    }
+    find_damage();
+}
+
+static void find_press(int part, bool shift)
+{
+    switch (part) {
+    case FIND_TOGGLE_CASE:
+    case FIND_TOGGLE_WORD:
+    case FIND_TOGGLE_WRAP: toggle_find_option(part); break;
+    case FIND_PREV:        find_from(doc_sel_start(&app.doc), true, false); break;
+    case FIND_NEXT:        find_from(doc_sel_end(&app.doc), shift, false); break;
+    case FIND_REPLACE_ONE: replace_one(); break;
+    case FIND_REPLACE_ALL: replace_all(); break;
+    case FIND_CLOSE:       find_close(); break;
+    default: break;
+    }
+}
+
+/* A key while the find bar has the keyboard; false if it is not the
+ * bar's (then the editor handles it: shortcuts work as usual). */
+static bool find_key(const struct input_event *e)
+{
+    struct find_bar *f = &app.find;
+    bool shift = e->modifiers & MOD_SHIFT, ctrl = e->modifiers & MOD_CTRL;
+    bool alt = e->modifiers & MOD_LEFT_ALT;
+    switch (e->key) {
+    case KEY_ESCAPE:
+        find_close();
+        return true;
+    case KEY_ENTER:
+    case KEY_KP_ENTER:
+        if (f->focus == REPLACE_FIELD)
+            ctrl ? replace_all() : replace_one();
+        else
+            find_from(shift ? doc_sel_start(&app.doc) : doc_sel_end(&app.doc), shift, false);
+        return true;
+    case KEY_TAB:
+        if (f->replace) {
+            f->focus = f->focus == FIND_FIELD ? REPLACE_FIELD : FIND_FIELD;
+            find_damage();
+        }
+        return true;
+    case KEY_F3:
+    case KEY_UP:
+    case KEY_DOWN:
+    case KEY_PAGE_UP:
+    case KEY_PAGE_DOWN:
+        return false;
+    default:
+        break;
+    }
+    if (alt && !ctrl) {
+        uint32_t c = e->codepoint | 0x20;
+        if (c == 'c' || c == 'w' || c == 'r') {
+            toggle_find_option(c == 'c' ? FIND_TOGGLE_CASE
+                               : c == 'w' ? FIND_TOGGLE_WORD : FIND_TOGGLE_WRAP);
+            return true;
+        }
+        return false;
+    }
+    /* Ctrl shortcuts other than the field's own go to the editor. */
+    if (ctrl) {
+        uint32_t c = e->codepoint | 0x20;
+        if (!(c == 'a' || c == 'c' || c == 'x' || c == 'v' || e->key == KEY_LEFT ||
+              e->key == KEY_RIGHT || e->key == KEY_BACKSPACE || e->key == KEY_DELETE))
+            return false;
+    }
+    struct text_field *field = f->focus == REPLACE_FIELD ? &f->with : &f->find;
+    size_t old_length = field->length;
+    char old[FIND_MAX + 1];
+    memcpy(old, field->text, field->length);
+    if (field_key(field, e)) {
+        find_damage();
+        /* Typing in Find searches as you type, from where it began. */
+        if (field == &f->find && (field->length != old_length ||
+                                  memcmp(old, field->text, old_length) != 0)) {
+            if (field->length == 0) {
+                f->not_found = false;
+                move_to(f->origin, false, false);
+            } else {
+                find_from(f->origin, false, true);
+            }
+        }
+    }
+    return true;
+}
+
+/* ---------------------------------------------------------- view things -- */
+
+static void set_wrap(bool wrap)
+{
+    view_set_wrap(&app.view, &app.doc, wrap);
+    save_bool("view", "word_wrap", wrap);
+    set_status(wrap ? "Word wrap on." : "Word wrap off.", false);
+}
+
+/* Zoom by `step` zoom steps (0: back to 100 %). */
+static void zoom(int step)
+{
+    int i = 0;
+    while (i + 1 < ZOOM_STEPS && zoom_sizes[i] < app.text_size)
+        i++;
+    int32_t size = step == 0 ? ZOOM_DEFAULT_SIZE : zoom_sizes[i];
+    if (step > 0 && i + 1 < ZOOM_STEPS)
+        size = zoom_sizes[i + 1];
+    else if (step < 0 && i > 0)
+        size = zoom_sizes[i - 1];
+    if (size == app.text_size)
+        return;
+    app.text_size = fonts_set_text_size(size);
+    save_int("view", "font_size", app.text_size);
+    update_layout();
+    view_damage_all(&app.view);
+    view_reveal_caret(&app.view, &app.doc);
+    char text[40];
+    snprintf(text, sizeof text, "Zoom %d%%", (int)(app.text_size * 100 / ZOOM_DEFAULT_SIZE));
+    set_status(text, false);
 }
 
 /* ------------------------------------------------------------ commands -- */
@@ -673,15 +1323,19 @@ static void execute(enum command command)
     case CMD_OPEN:       request(ACTION_OPEN); break;
     case CMD_SAVE:       save_command(); break;
     case CMD_SAVE_AS:    open_save_as(NULL); break;
+    case CMD_RELOAD:     request(ACTION_RELOAD); break;
     case CMD_EXIT:       request(ACTION_EXIT); break;
     case CMD_UNDO:
     case CMD_REDO: {
         selection_lines(&first, &last);
         int r = command == CMD_UNDO ? doc_undo(&app.doc) : doc_redo(&app.doc);
-        if (r == 1)
+        if (r == 1) {
             set_status(command == CMD_UNDO ? "Nothing to undo." : "Nothing to redo.", false);
-        else
+        } else {
+            if (r == 0 && app.doc.change_multiline)
+                view_damage_all(&app.view);
             changed(first, last, r, true);
+        }
         break;
     }
     case CMD_CUT:
@@ -708,6 +1362,53 @@ static void execute(enum command command)
     case CMD_SELECT_ALL:
         selection_lines(&first, &last);
         changed(first, last, select_all_operation(&app.doc), false);
+        break;
+    case CMD_SELECT_LINE:
+        selection_lines(&first, &last);
+        changed(first, last, select_line_operation(&app.doc), false);
+        break;
+    case CMD_INDENT:     edit(indent_operation); break;
+    case CMD_UNINDENT:   edit(doc_unindent); break;
+    case CMD_FIND:       find_open(false); break;
+    case CMD_REPLACE:    find_open(true); break;
+    case CMD_FIND_NEXT:  find_next(false); break;
+    case CMD_FIND_PREVIOUS: find_next(true); break;
+    case CMD_GO_TO: {
+        char text[120], value[32];
+        size_t line = tb_line_of(&app.doc.text, app.doc.caret) + 1;
+        snprintf(text, sizeof text, "Go to line (1 to %lu; line:column also works):",
+                 (unsigned long)tb_lines(&app.doc.text));
+        snprintf(value, sizeof value, "%lu", (unsigned long)line);
+        dialog_prompt(PURPOSE_GO_TO, "Go to line", text, value);
+        break;
+    }
+    case CMD_WORD_WRAP:  set_wrap(!app.view.wrap); break;
+    case CMD_ZOOM_IN:    zoom(1); break;
+    case CMD_ZOOM_OUT:   zoom(-1); break;
+    case CMD_ZOOM_RESET: zoom(0); break;
+    case CMD_EOL_LF:
+    case CMD_EOL_CRLF:
+    case CMD_EOL_CR: {
+        enum line_ending eol = command == CMD_EOL_LF ? EOL_LF
+                             : command == CMD_EOL_CRLF ? EOL_CRLF : EOL_CR;
+        selection_lines(&first, &last);
+        int err = doc_set_line_ending(&app.doc, eol);
+        if (err == 0)
+            view_damage_all(&app.view);
+        changed(first, last, err, true);
+        break;
+    }
+    case CMD_BOM:
+        doc_set_bom(&app.doc, !app.doc.bom);
+        view_damage(&app.view, app.view.status);
+        break;
+    case CMD_AUTO_INDENT:
+        app.auto_indent = !app.auto_indent;
+        save_bool("edit", "auto_indent", app.auto_indent);
+        break;
+    case CMD_SPACES:
+        app.insert_spaces = !app.insert_spaces;
+        save_bool("edit", "insert_spaces", app.insert_spaces);
         break;
     case CMD_NONE:
         break;
@@ -739,17 +1440,6 @@ static char shortcut_letter(const struct input_event *e)
     return 0;
 }
 
-/* Home: to the first non-blank character of the line; again: column 0. */
-static size_t smart_home(void)
-{
-    const struct text_buffer *tb = &app.doc.text;
-    size_t line = tb_line_of(tb, app.doc.caret);
-    size_t start = tb_line_start(tb, line), end = tb_line_end(tb, line), p = start;
-    while (p < end && (tb_byte(tb, p) == ' ' || tb_byte(tb, p) == '\t'))
-        p++;
-    return app.doc.caret == p ? start : p;
-}
-
 static int delete_word_left(struct document *doc)
 {
     if (doc_has_selection(doc))
@@ -762,6 +1452,38 @@ static int delete_word_right(struct document *doc)
     if (doc_has_selection(doc))
         return doc_delete_selection(doc);
     return doc_replace(doc, doc->caret, doc_word_right(doc, doc->caret), "", 0, UNDO_OTHER);
+}
+
+static int newline_operation(struct document *doc)
+{
+    return doc_newline(doc, app.auto_indent);
+}
+
+/* Tab: on a selection of several lines, indent them; else a tab (or the
+ * spaces to the next tab stop). */
+static void tab_key(bool shift)
+{
+    struct document *doc = &app.doc;
+    bool lines = doc_has_selection(doc) &&
+                 tb_line_of(&doc->text, doc_sel_start(doc)) !=
+                     tb_line_of(&doc->text, doc_sel_end(doc));
+    if (shift) {
+        edit(doc_unindent);
+        return;
+    }
+    if (lines) {
+        edit(indent_operation);
+        return;
+    }
+    if (!app.insert_spaces) {
+        type_text("\t", 1);
+        return;
+    }
+    char spaces[TAB_WIDTH_MAX];
+    size_t col = doc_column(doc, doc_sel_start(doc));
+    size_t n = doc->tab_width - col % doc->tab_width;
+    memset(spaces, ' ', n);
+    type_text(spaces, n);
 }
 
 static void on_key(const struct input_event *e)
@@ -778,6 +1500,8 @@ static void on_key(const struct input_event *e)
         execute(menu_key(e));
         return;
     }
+    if (app.find.open && app.find.focus != FIND_NONE && e->key != KEY_F3 && find_key(e))
+        return;
 
     struct document *doc = &app.doc;
     bool shift = e->modifiers & MOD_SHIFT;
@@ -785,13 +1509,37 @@ static void on_key(const struct input_event *e)
     bool alt = e->modifiers & MOD_LEFT_ALT;     /* (right Alt is AltGr: typing) */
     char letter = shortcut_letter(e);
 
-    if (alt && !ctrl && (letter == 'f' || letter == 'e')) {
-        menu_open(letter == 'f' ? 0 : 1, true);
-        return;
+    if (alt && !ctrl) {
+        static const char titles[MENU_COUNT] = { 'f', 'e', 's', 'o', 'v' };
+        for (int i = 0; i < MENU_COUNT; i++)
+            if (letter == titles[i]) {
+                menu_open(i, true);
+                return;
+            }
+        if (letter == 'z') {
+            execute(CMD_WORD_WRAP);
+            return;
+        }
+    }
+    if (ctrl && !alt) {
+        switch (e->key) {
+        case KEY_EQUAL:
+        case KEY_KP_PLUS:  execute(CMD_ZOOM_IN); return;
+        case KEY_MINUS:
+        case KEY_KP_MINUS: execute(CMD_ZOOM_OUT); return;
+        case KEY_0:
+        case KEY_KP_0:     execute(CMD_ZOOM_RESET); return;
+        default: break;
+        }
+        if (e->codepoint == '+' || e->codepoint == '=') {
+            execute(CMD_ZOOM_IN);
+            return;
+        }
     }
     if (ctrl && !alt && letter != 0) {
         switch (letter) {
         case 'a': execute(CMD_SELECT_ALL); return;
+        case 'l': execute(CMD_SELECT_LINE); return;
         case 'c': execute(CMD_COPY); return;
         case 'x': execute(CMD_CUT); return;
         case 'v': execute(CMD_PASTE); return;
@@ -800,6 +1548,9 @@ static void on_key(const struct input_event *e)
         case 's': execute(shift ? CMD_SAVE_AS : CMD_SAVE); return;
         case 'o': execute(CMD_OPEN); return;
         case 'n': execute(CMD_NEW); return;
+        case 'f': execute(CMD_FIND); return;
+        case 'h': execute(CMD_REPLACE); return;
+        case 'g': execute(CMD_GO_TO); return;
         case 'q':
         case 'w': execute(CMD_EXIT); return;
         default: break;
@@ -824,10 +1575,10 @@ static void on_key(const struct input_event *e)
     case KEY_DOWN: {
         int64_t step = e->key == KEY_UP ? -1 : 1;
         if (ctrl) {
-            view_scroll_to(&app.view, doc, (int64_t)app.view.top_line + step, app.view.scroll_x);
+            view_scroll_rows(&app.view, doc, step);
             return;
         }
-        move_to(doc_vertical(doc, step), shift, true);
+        move_to(view_vertical(&app.view, doc, step), shift, true);
         return;
     }
     case KEY_PAGE_UP:
@@ -837,12 +1588,13 @@ static void on_key(const struct input_event *e)
             page = -page;
         /* The view moves by a page and the caret with it, staying on the
          * same row of the screen - as in every editor. */
-        view_scroll_to(&app.view, doc, (int64_t)app.view.top_line + page, app.view.scroll_x);
-        move_to(doc_vertical(doc, page), shift, true);
+        size_t target = view_vertical(&app.view, doc, page);
+        view_scroll_rows(&app.view, doc, page);
+        move_to(target, shift, true);
         return;
     }
     case KEY_HOME:
-        move_to(ctrl ? 0 : smart_home(), shift, false);
+        move_to(ctrl ? 0 : doc_smart_home(doc), shift, false);
         return;
     case KEY_END:
         move_to(ctrl ? doc_length(doc)
@@ -865,17 +1617,22 @@ static void on_key(const struct input_event *e)
         return;
     case KEY_ENTER:
     case KEY_KP_ENTER:
-        type_text("\n", 1);
+        edit(newline_operation);
         return;
     case KEY_TAB:
         if (!ctrl && !alt)
-            type_text("\t", 1);
+            tab_key(shift);
+        return;
+    case KEY_F3:
+        execute(shift ? CMD_FIND_PREVIOUS : CMD_FIND_NEXT);
         return;
     case KEY_F10:
         menu_open(0, true);
         return;
     case KEY_ESCAPE:
-        if (doc_has_selection(doc))
+        if (app.find.open)
+            find_close();
+        else if (doc_has_selection(doc))
             move_to(caret, false, false);
         return;
     default:
@@ -900,15 +1657,13 @@ static void on_key(const struct input_event *e)
 static void scroll_step(struct look_scrollbar *bar, enum look_scroll_part part)
 {
     struct view *v = &app.view;
-    int64_t top = (int64_t)v->top_line, x = v->scroll_x;
     int64_t page = bar->vertical ? (v->rows > 1 ? v->rows - 1 : 1) : v->text.w - 2 * fonts.cell;
     int64_t by = part == LOOK_SCROLL_PAGE_BACK ? -page
                : part == LOOK_SCROLL_PAGE_FORWARD ? page : 0;
     if (bar->vertical)
-        top += by;
+        view_scroll_rows(v, &app.doc, by);
     else
-        x += by;
-    view_scroll_to(v, &app.doc, top, x);
+        view_scroll_to(v, &app.doc, (int64_t)v->top_line, v->scroll_x + by);
 }
 
 /* The selection a drag to `pos` makes, in characters, words or lines. */
@@ -943,6 +1698,56 @@ static void set_hot(struct look_scrollbar *bar, enum look_scroll_part part, bool
     }
 }
 
+/* The pointer over the find bar; true if it was the bar's. */
+static bool find_pointer(const struct input_event *e, bool pressed, bool released)
+{
+    struct find_bar *f = &app.find;
+    if (!f->open)
+        return false;
+    int part = find_part_at(e->x, e->y);
+    if (part != f->hover) {
+        f->hover = part;
+        view_damage(&app.view, app.view.find);
+    }
+    if (mouse.drag == DRAG_FIELD) {
+        struct text_field *field = f->focus == REPLACE_FIELD ? &f->with : &f->find;
+        int which = f->focus == REPLACE_FIELD ? REPLACE_FIELD : FIND_FIELD;
+        if (released)
+            mouse.drag = DRAG_NONE;
+        else if (e->buttons & BUTTON_LEFT)
+            field_click(field, find_part_rect(which), e->x, true);
+        view_damage(&app.view, app.view.find);
+        return true;
+    }
+    if (!gfx_rect_contains(app.view.find, e->x, e->y)) {
+        if (released && f->pressed != FIND_NONE) {
+            f->pressed = FIND_NONE;
+            view_damage(&app.view, app.view.find);
+        }
+        return false;
+    }
+    if (pressed) {
+        if (part == FIND_FIELD || part == REPLACE_FIELD) {
+            f->focus = part;
+            struct text_field *field = part == REPLACE_FIELD ? &f->with : &f->find;
+            field_click(field, find_part_rect(part), e->x, (e->modifiers & MOD_SHIFT) != 0);
+            mouse.drag = DRAG_FIELD;
+        } else {
+            f->pressed = part;
+            if (f->focus == FIND_NONE)
+                f->focus = FIND_FIELD;
+        }
+        view_damage(&app.view, app.view.find);
+    } else if (released) {
+        int was = f->pressed;
+        f->pressed = FIND_NONE;
+        view_damage(&app.view, app.view.find);
+        if (was != FIND_NONE && was == part)
+            find_press(part, (e->modifiers & MOD_SHIFT) != 0);
+    }
+    return true;
+}
+
 static void on_pointer(const struct input_event *e)
 {
     struct view *v = &app.view;
@@ -963,6 +1768,9 @@ static void on_pointer(const struct input_event *e)
 
     bool pressed = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
     bool released = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
+    if (mouse.drag == DRAG_NONE || mouse.drag == DRAG_FIELD)
+        if (find_pointer(e, pressed, released))
+            return;
 
     /* Hovering: menu titles, scrollbar parts. */
     int title = menu_title_at(e->x, e->y);
@@ -975,15 +1783,22 @@ static void on_pointer(const struct input_event *e)
         set_hot(&v->hbar, look_scrollbar_hit(&v->hbar, e->x, e->y), false);
     }
 
-    /* The wheel. */
+    /* The wheel: scrolls; with Ctrl it zooms. */
     if (e->wheel != 0 || e->hwheel != 0) {
-        int64_t top = (int64_t)v->top_line, x = v->scroll_x;
-        if (e->modifiers & MOD_SHIFT)
-            x -= (int64_t)e->wheel * 6 * fonts.cell;
-        else
-            top -= (int64_t)e->wheel * WHEEL_LINES;
-        x += (int64_t)e->hwheel * 6 * fonts.cell;
-        view_scroll_to(v, &app.doc, top, x);
+        if (e->modifiers & MOD_CTRL) {
+            if (e->wheel != 0)
+                zoom(e->wheel > 0 ? 1 : -1);
+            return;
+        }
+        if ((e->modifiers & MOD_SHIFT) || e->hwheel != 0) {
+            int64_t x = v->scroll_x;
+            if (e->modifiers & MOD_SHIFT)
+                x -= (int64_t)e->wheel * 6 * fonts.cell;
+            x += (int64_t)e->hwheel * 6 * fonts.cell;
+            view_scroll_to(v, &app.doc, (int64_t)v->top_line, x);
+        } else {
+            view_scroll_rows(v, &app.doc, -(int64_t)e->wheel * WHEEL_LINES);
+        }
         if (mouse.drag == DRAG_TEXT)
             drag_select(view_pos_at(v, &app.doc, e->x, e->y));
     }
@@ -1013,6 +1828,10 @@ static void on_pointer(const struct input_event *e)
             return;
         }
         if (gfx_rect_contains(v->text, e->x, e->y)) {
+            if (app.find.open && app.find.focus != FIND_NONE) {
+                app.find.focus = FIND_NONE;     /* the keyboard back to the text */
+                view_damage(v, v->find);
+            }
             size_t pos = view_pos_at(v, &app.doc, e->x, e->y);
             int32_t dx = e->x - mouse.last_x, dy = e->y - mouse.last_y;
             if (e->time_ms - mouse.last_click < DOUBLE_CLICK_MS && dx * dx + dy * dy <= 16)
@@ -1080,39 +1899,56 @@ static uint64_t next_timeout(void)
 {
     struct view *v = &app.view;
     uint64_t now = uptime_ms();
+    uint64_t wait = TIMEOUT_FOREVER;
+#define SOONER(at) do { uint64_t at_ = (at); uint64_t w_ = at_ > now ? at_ - now : 0; \
+                        if (w_ < wait) wait = w_; } while (0)
     if (mouse.drag == DRAG_TEXT &&
         (mouse.y < v->text.y || mouse.y >= v->text.y + v->text.h ||
          mouse.x < v->text.x || mouse.x >= v->text.x + v->text.w))
-        return mouse.next_scroll > now ? mouse.next_scroll - now : 0;
+        SOONER(mouse.next_scroll);
     if (mouse.drag == DRAG_REPEAT)
-        return mouse.next_repeat > now ? mouse.next_repeat - now : 0;
-    if (app.doc.widest_stale) {
-        uint64_t idle_at = last_input_ms + IDLE_MS;
-        return idle_at > now ? idle_at - now : 0;
-    }
-    return TIMEOUT_FOREVER;
+        SOONER(mouse.next_repeat);
+    if (app.doc.widest_stale)
+        SOONER(last_input_ms + IDLE_MS);
+    if (recovery_job.active)
+        SOONER(now);
+    else if (doc_modified(&app.doc) && !app.doc.read_only &&
+             !(recovery_exists && recovery_generation == app.doc.generation))
+        SOONER(recovery_last_ms == 0 ? last_input_ms + RECOVERY_IDLE_MS
+               : (last_input_ms + RECOVERY_IDLE_MS > recovery_last_ms + RECOVERY_EVERY_MS
+                      ? last_input_ms + RECOVERY_IDLE_MS
+                      : recovery_last_ms + RECOVERY_EVERY_MS));
+    else if (!doc_modified(&app.doc) && recovery_exists)
+        SOONER(now);
+    if (app.doc.disk.known && v->focused)
+        SOONER(next_disk_check);
+#undef SOONER
+    return wait;
 }
 
-/* Timed work: auto-scrolling, repeating scrollbar buttons, and the
- * full widest-line recount once the user pauses. */
+/* Timed work: auto-scrolling, repeating scrollbar buttons, and while the
+ * user pauses: the widest-line count, the recovery file, the disk check. */
 static void tick(void)
 {
     struct view *v = &app.view;
     uint64_t now = uptime_ms();
-    if (mouse.drag == DRAG_TEXT && now >= mouse.next_scroll) {
+    if (mouse.drag == DRAG_TEXT && now >= mouse.next_scroll &&
+        (mouse.y < v->text.y || mouse.y >= v->text.y + v->text.h ||
+         mouse.x < v->text.x || mouse.x >= v->text.x + v->text.w)) {
         /* Dragging past an edge scrolls, faster the farther away. */
         mouse.next_scroll = now + AUTOSCROLL_MS;
-        int64_t top = (int64_t)v->top_line, x = v->scroll_x;
+        int64_t rows = 0, x = v->scroll_x;
         int32_t lh = fonts.line;
         if (mouse.y < v->text.y)
-            top -= 1 + (v->text.y - mouse.y) / lh;
+            rows = -(1 + (v->text.y - mouse.y) / lh);
         else if (mouse.y >= v->text.y + v->text.h)
-            top += 1 + (mouse.y - v->text.y - v->text.h) / lh;
+            rows = 1 + (mouse.y - v->text.y - v->text.h) / lh;
         if (mouse.x < v->text.x)
             x -= 2 * fonts.cell;
         else if (mouse.x >= v->text.x + v->text.w)
             x += 2 * fonts.cell;
-        view_scroll_to(v, &app.doc, top, x);
+        view_scroll_rows(v, &app.doc, rows);
+        view_scroll_to(v, &app.doc, (int64_t)v->top_line, x);
         drag_select(view_pos_at(v, &app.doc, mouse.x, mouse.y));
     } else if (mouse.drag == DRAG_REPEAT && now >= mouse.next_repeat) {
         if (look_scrollbar_hit(mouse.bar, mouse.x, mouse.y) == mouse.part)
@@ -1120,7 +1956,12 @@ static void tick(void)
         mouse.next_repeat = now + REPEAT_EVERY_MS;
     }
     if (app.doc.widest_stale && now >= last_input_ms + IDLE_MS)
-        doc_recount_widest(&app.doc);       /* refresh() fixes the scrollbar */
+        doc_recount_widest_step(&app.doc, WIDEST_SLICE);    /* refresh() fixes the bar */
+    recovery_tick(now);
+    if (app.doc.disk.known && v->focused && now >= next_disk_check) {
+        next_disk_check = now + DISK_CHECK_MS;
+        check_disk();
+    }
 }
 
 /* ---------------------------------------------------------- the events -- */
@@ -1142,6 +1983,8 @@ static void on_event(const struct wm_event *e)
         if (!e->on) {
             menu_close();
             mouse.drag = DRAG_NONE;
+        } else {
+            next_disk_check = 0;            /* back from another program: look */
         }
         view_damage(v, v->text);            /* the caret and selection colour */
         break;
@@ -1176,13 +2019,23 @@ static void on_event(const struct wm_event *e)
 
 /*
  * The desktop (or the screen) is gone and nothing can be asked any more.
- * Unsaved text is not thrown away: it goes into a file in /tmp, and the
- * console - which is what the user sees now - says where.
+ * Unsaved text is not thrown away: it goes into the recovery file - the
+ * next Notepad offers it back - and the console, which is what the user
+ * sees now, says so.
  */
 static void rescue_unsaved(void)
 {
-    if (!doc_modified(&app.doc) || doc_length(&app.doc) == 0)
+    if (!doc_modified(&app.doc) || app.doc.read_only)
         return;
+    if (recovery_job.active)
+        recovery_job_cancel(&recovery_job);
+    int err = recovery_write(&app.doc, recovery_file);
+    if (err == 0) {
+        printf("notepad: the window was closed from outside; your unsaved text was kept in "
+               "%s and will be offered back the next time Notepad starts\n", recovery_file);
+        return;
+    }
+    /* No room there: /tmp, as a plain file. */
     char path[FILE_PATH_MAX], detail[400];
     snprintf(path, sizeof path, "/tmp/notepad-recovered-%ld.txt", (long)getpid());
     if (doc_save(&app.doc, path, detail, sizeof detail) == 0)
@@ -1197,18 +2050,33 @@ static void rescue_unsaved(void)
 
 static int usage(void)
 {
-    printf("usage: notepad [FILE]      edit a text file (a new one if FILE doesn't exist)\n"
-           "       notepad --selftest  test the editor and exit (0 = passed)\n");
+    printf("usage: notepad [FILE[:LINE]]   edit a text file (a new one if FILE doesn't exist)\n"
+           "       notepad --selftest      test the editor and exit (0 = passed)\n");
     return 2;
 }
 
 /* Open the file named on the command line, before the window exists:
- * any problem is shown once it does. */
-static void open_argument(const char *path, char *message, size_t size, enum dialog_icon *icon)
+ * any problem is shown once it does. "FILE:LINE" puts the caret there. */
+static void open_argument(const char *argument, char *message, size_t size,
+                          enum dialog_icon *icon, size_t *line)
 {
     message[0] = '\0';
+    *line = 0;
+    char path[FILE_PATH_MAX];
+    strlcpy(path, argument, sizeof path);
     struct file_info info;
     int err = file_stat(path, &info);
+    const char *colon = strrchr(path, ':');
+    if (err == -ENOENT && colon != NULL && colon[1] != '\0') {
+        size_t l, c;
+        char number[32];
+        strlcpy(number, colon + 1, sizeof number);
+        if (parse_line(number, &l, &c)) {
+            path[colon - path] = '\0';
+            *line = l;
+            err = file_stat(path, &info);
+        }
+    }
     if (err == -ENOENT) {
         /* A new file: start empty, save under that name. */
         strlcpy(app.doc.path, path, sizeof app.doc.path);
@@ -1236,23 +2104,33 @@ int main(int argc, char **argv)
     fonts.ui_bold = gfx_font_get(GFX_FONT_SANS_BOLD, 13);
     prefs = settings_open("notepad");   /* NULL: the defaults below */
     load_recent();
-    fonts.text = gfx_font_get(GFX_FONT_MONO,
-                              (int32_t)settings_get_int_in(prefs, "view", "font_size", 14, 8, 72));
-    /* One cell = the advance of a space (fonts measure in 1/16 pixels),
-     * rounded up so neighbouring letters never touch. */
-    fonts.cell = (gfx_font_glyph(fonts.text, ' ')->advance + 15) / 16;
-    if (fonts.cell < 1)
-        fonts.cell = 1;
-    fonts.line = fonts.text->line_height + LINE_GAP;
+    app.text_size = fonts_set_text_size(
+        (int32_t)settings_get_int_in(prefs, "view", "font_size", ZOOM_DEFAULT_SIZE, 8, 72));
+    app.auto_indent = settings_get_bool(prefs, "edit", "auto_indent", true);
+    app.insert_spaces = settings_get_bool(prefs, "edit", "insert_spaces", false);
+    app.find.match_case = settings_get_bool(prefs, "find", "match_case", false);
+    app.find.whole_word = settings_get_bool(prefs, "find", "whole_word", false);
+    app.find.wrap = settings_get_bool(prefs, "find", "wrap", true);
+    app.find.focus = FIND_NONE;
+    app.find.hover = app.find.pressed = FIND_NONE;
+    app.find.find.limit = FIND_MAX;
+    app.find.with.limit = FIND_MAX;
+    recovery_own_path(recovery_file, sizeof recovery_file);
 
     doc_init(&app.doc);
+    doc_set_tab_width(&app.doc, (size_t)settings_get_int_in(prefs, "edit", "tab_width",
+                                                            TAB_WIDTH_DEFAULT, 1, TAB_WIDTH_MAX));
     app.menu_open = -1;
     app.menu_hover = -1;
     app.menu_bar_hover = -1;
+    struct view *v = &app.view;
+    v->doc = &app.doc;
+    v->wrap = settings_get_bool(prefs, "view", "word_wrap", false);
     char message[400] = "";
     enum dialog_icon icon = ICON_INFO;
+    size_t start_line = 0;
     if (argc == 2)
-        open_argument(argv[1], message, sizeof message, &icon);
+        open_argument(argv[1], message, sizeof message, &icon, &start_line);
 
     int err = 0;
     int32_t width = (int32_t)settings_get_int_in(prefs, "window", "width", WINDOW_W_DEFAULT,
@@ -1269,7 +2147,6 @@ int main(int argc, char **argv)
         doc_free(&app.doc);
         return 1;
     }
-    struct view *v = &app.view;
     v->window = window;
     v->surface = wm_window_surface(window);
     v->width = v->surface->width;
@@ -1278,11 +2155,16 @@ int main(int argc, char **argv)
     v->visible = true;
     update_layout();
     view_damage_all(v);
+    if (start_line > 0)
+        go_to(start_line, 1);
     if (message[0] != '\0')
         notice(icon, "Notepad", message);
+    else
+        offer_recovery();                   /* text a crashed Notepad left */
 
     bool gone = false;
     last_input_ms = uptime_ms();
+    next_disk_check = last_input_ms + DISK_CHECK_MS;
     while (!quit && !gone) {
         if (refresh() < 0) {
             gone = true;
@@ -1322,10 +2204,12 @@ int main(int argc, char **argv)
         tick();
     }
 
-    if (gone)
+    if (gone) {
         rescue_unsaved();
-    else
+    } else {
+        recovery_forget();                  /* closed on purpose */
         remember_window(app.view.width, app.view.height);
+    }
     settings_close(prefs);
     wm_window_close(window);
     doc_free(&app.doc);

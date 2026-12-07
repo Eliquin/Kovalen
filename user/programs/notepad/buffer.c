@@ -19,6 +19,14 @@
  * All allocations go through np_malloc / np_realloc, which the self-test
  * can make fail on purpose. Every function that allocates does so BEFORE
  * changing anything, so a failure leaves the buffer as it was.
+ *
+ * SCANNING EIGHT BYTES AT A TIME
+ * Loading, counting lines, measuring columns and searching all look at
+ * every byte of the text. Done one byte at a time that is the slowest
+ * thing Notepad does with a big file, so the scans below read a whole
+ * 64-bit word and test all eight bytes with a few arithmetic operations
+ * (the classic "has a zero byte" trick): a word with nothing interesting
+ * in it - the common case - is skipped at once.
  */
 #include "notepad.h"
 
@@ -51,6 +59,88 @@ void *np_realloc(void *pointer, size_t size)
     if (injected_failure())
         return NULL;
     return realloc(pointer, size == 0 ? 1 : size);
+}
+
+/* ------------------------------------------------------------ fast scans -- */
+
+#define ONES  0x0101010101010101ull
+#define HIGHS 0x8080808080808080ull
+
+/* Unaligned 64-bit load (the compiler turns the memcpy into one move). */
+static inline uint64_t load64(const char *p)
+{
+    uint64_t w;
+    memcpy(&w, p, 8);
+    return w;
+}
+
+/* A word with the high bit set in each byte of w that is zero. Exact
+ * (no false positives), so it can also be used to count. */
+static inline uint64_t zero_bytes(uint64_t w)
+{
+    return ~(((w & ~HIGHS) + ~HIGHS) | w | ~HIGHS);
+}
+
+size_t np_count_byte(const char *p, size_t n, char byte)
+{
+    uint64_t pattern = ONES * (uint8_t)byte;
+    size_t count = 0, i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t z = zero_bytes(load64(p + i) ^ pattern);
+        /* z has one bit (0x80) per matching byte: shifted down to 1s,
+         * a multiply adds them all up in the top byte. */
+        if (z != 0)
+            count += (size_t)(((z >> 7) * ONES) >> 56);
+    }
+    for (; i < n; i++)
+        count += p[i] == byte;
+    return count;
+}
+
+const char *np_find_byte(const char *p, size_t n, char byte)
+{
+    uint64_t pattern = ONES * (uint8_t)byte;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t z = zero_bytes(load64(p + i) ^ pattern);
+        if (z != 0)
+            return p + i + (size_t)__builtin_ctzll(z) / 8;    /* little-endian */
+    }
+    for (; i < n; i++)
+        if (p[i] == byte)
+            return p + i;
+    return NULL;
+}
+
+const char *np_find_byte_back(const char *p, size_t n, char byte)
+{
+    uint64_t pattern = ONES * (uint8_t)byte;
+    size_t i = n;
+    for (; i >= 8; i -= 8) {
+        uint64_t z = zero_bytes(load64(p + i - 8) ^ pattern);
+        if (z != 0)
+            return p + i - 8 + (63 - (size_t)__builtin_clzll(z)) / 8;
+    }
+    while (i > 0) {
+        i--;
+        if (p[i] == byte)
+            return p + i;
+    }
+    return NULL;
+}
+
+size_t np_simple_prefix(const char *p, size_t n)
+{
+    const uint64_t tabs = ONES * '\t', newlines = ONES * '\n';
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w = load64(p + i);
+        if ((w & HIGHS) != 0 || zero_bytes(w ^ tabs) != 0 || zero_bytes(w ^ newlines) != 0)
+            break;
+    }
+    while (i < n && (uint8_t)p[i] < 0x80 && p[i] != '\t' && p[i] != '\n')
+        i++;
+    return i;
 }
 
 /* ---------------------------------------------------------------- UTF-8 -- */
@@ -135,20 +225,13 @@ static inline size_t newline_count(const struct text_buffer *tb)
     return tb->nl_capacity - (tb->nl_gap_end - tb->nl_gap_start);
 }
 
-/* Count '\n' in a block of memory. */
-static size_t count_newlines(const char *text, size_t length)
-{
-    size_t n = 0;
-    for (size_t i = 0; i < length; i++)
-        n += text[i] == '\n';
-    return n;
-}
-
-/* A bigger capacity: at least `needed`, and grow by half at a time so a
- * long run of small inserts costs O(1) each on average. */
+/* A bigger capacity: at least `needed`, and grow by a fraction at a time
+ * so a long run of small inserts costs O(1) each on average. Big blocks
+ * grow by an eighth, not a half: growing means holding the old and the
+ * new block at once, and for a 100 MB text that difference matters. */
 static size_t grown(size_t current, size_t needed, size_t minimum)
 {
-    size_t c = current + current / 2;
+    size_t c = current + (current > (16u << 20) ? current / 8 : current / 2);
     if (c < minimum)
         c = minimum;
     if (c < needed)
@@ -214,9 +297,10 @@ int tb_reserve(struct text_buffer *tb, size_t bytes, size_t newlines)
     return err;
 }
 
-int tb_adopt(struct text_buffer *tb, char *data, size_t length, size_t capacity)
+int tb_adopt(struct text_buffer *tb, char *data, size_t length, size_t capacity,
+             size_t newlines)
 {
-    size_t lines = count_newlines(data, length);
+    size_t lines = newlines != SIZE_MAX ? newlines : np_count_byte(data, length, '\n');
     uint32_t *index = np_malloc((lines + 64) * sizeof *index);
     if (index == NULL)
         return -ENOMEM;
@@ -229,9 +313,14 @@ int tb_adopt(struct text_buffer *tb, char *data, size_t length, size_t capacity)
     tb->newlines = index;
     tb->nl_capacity = lines + 64;
     size_t k = 0;
-    for (size_t i = 0; i < length; i++)
-        if (data[i] == '\n')
-            index[k++] = (uint32_t)i;
+    const char *p = data, *end = data + length;
+    while (k < lines) {
+        const char *nl = np_find_byte(p, (size_t)(end - p), '\n');
+        if (nl == NULL)
+            break;
+        index[k++] = (uint32_t)(nl - data);
+        p = nl + 1;
+    }
     tb->nl_gap_start = k;
     tb->nl_gap_end = tb->nl_capacity;
     return 0;
@@ -282,7 +371,7 @@ int tb_insert(struct text_buffer *tb, size_t pos, const char *text, size_t lengt
     size_t total = tb_length(tb);
     if (pos > total)
         pos = total;
-    size_t lines = count_newlines(text, length);
+    size_t lines = np_count_byte(text, length, '\n');
     int err = tb_reserve(tb, length, lines);
     if (err < 0)
         return err;
@@ -290,9 +379,11 @@ int tb_insert(struct text_buffer *tb, size_t pos, const char *text, size_t lengt
      * hasn't changed yet; afterwards both offset and length grow by
      * `length`, so those entries stay right without being touched. */
     move_newline_gap(tb, pos);
-    for (size_t i = 0; i < length; i++)
-        if (text[i] == '\n')
-            tb->newlines[tb->nl_gap_start++] = (uint32_t)(pos + i);
+    for (const char *p = text, *end = text + length; lines > 0; lines--) {
+        const char *nl = np_find_byte(p, (size_t)(end - p), '\n');
+        tb->newlines[tb->nl_gap_start++] = (uint32_t)(pos + (size_t)(nl - text));
+        p = nl + 1;
+    }
     move_gap(tb, pos);
     memcpy(tb->data + tb->gap_start, text, length);
     tb->gap_start += length;
@@ -329,6 +420,23 @@ const char *tb_chunk(const struct text_buffer *tb, size_t pos, size_t *length)
     }
     *length = tb->capacity - physical;
     return tb->data + physical;
+}
+
+const char *tb_chunk_before(const struct text_buffer *tb, size_t pos, size_t *length)
+{
+    size_t total = tb_length(tb);
+    if (pos > total)
+        pos = total;
+    if (pos == 0) {
+        *length = 0;
+        return "";
+    }
+    if (pos <= tb->gap_start) {
+        *length = pos;
+        return tb->data;
+    }
+    *length = pos - tb->gap_start;
+    return tb->data + tb->gap_end;
 }
 
 size_t tb_copy(const struct text_buffer *tb, size_t pos, size_t length, char *out)
