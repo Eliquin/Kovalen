@@ -3,6 +3,6 @@ limine/
 kovalen.iso
 kovalen-release.iso
 firmware/
-shim/
+/shim/
 keys/
 __pycache__/
