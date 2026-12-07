@@ -271,7 +271,9 @@ When there is no working service manager the kernel's own console takes
 over, as root's login prompt on the screen and the serial line, with the
 reason above it. It opens when:
 
-- the boot menu said `initk=off` (no services this boot: for repairs);
+- the boot menu's entry *Kovalen (rescue console)* was chosen (`rescue`
+  on its command line), or it said `initk=off` (no services this boot:
+  for repairs);
 - `/bin/initk` is missing or can't start;
 - `initk` sends `INIT_RESCUE`, because a critical service failed for
   good (`sessionk`, for one).
@@ -280,6 +282,15 @@ The kernel takes the screen and the keyboard back from the program that
 had them, so a hung desktop can't hide it. Process 1 keeps running and
 keeps the other services; `service` and `shutdown` work from the rescue
 console as from a terminal.
+
+From it root can read `log problems`, check a disk with `fsck /disk`,
+give any account a new password with `passwd NAME`, and run `bootcheck`:
+the boot's verdict on the boot files (build, policy, counts, the first
+file left out) and then every module in memory hashed again against the
+list - a changed file now means overwritten memory, since the stick is
+not read again. `tests/recovery-test.sh` (`make test-recovery`) boots
+the menu entry on the development and the release stick and types these
+commands through the QEMU monitor.
 
 ## 10. Status
 

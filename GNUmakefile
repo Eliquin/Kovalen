@@ -568,6 +568,14 @@ test-boot-stages: kovalen-release.iso kovalen.iso \
 test: test-boot-stages
 .PHONY: test-boot-stages
 
+# The boot menu's rescue console: bootcheck, fsck and passwd typed at it
+# (tests/recovery-test.sh).
+test-recovery: kovalen-release.iso kovalen.iso \
+               | $(if $(filter test,$(MAKECMDGOALS)),test-boot-stages)
+	tests/recovery-test.sh
+test: test-recovery
+.PHONY: test-recovery
+
 # Host-side fuzzing of the disk, partition, USB and ELF parsers; adds
 # fuzz-check-storage to `make test` and the `make fuzz` target.
 include tools/fuzz/storage/fuzz.mk

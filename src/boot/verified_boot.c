@@ -17,6 +17,8 @@
 #include "lib/klog.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
+#include "lib/blake2b.h"
+#include "sync/mutex.h"
 #include <stdint.h>
 
 static struct verified_boot_status status;
@@ -137,6 +139,85 @@ void verified_boot_check_files(void)
     status.hashes = list.state != BOOT_LIST_VALID                     ? BOOT_HASH_NONE
                   : r->left_out == 0 && r->missing == 0 && !r->fails_closed ? BOOT_HASH_OK
                                                                      : BOOT_HASH_FAILED;
+}
+
+/* The recheck reuses the boot's tables (the boot's check is long over). */
+static struct mutex recheck_lock = MUTEX_INIT(recheck_lock, "boot files recheck");
+
+void verified_boot_recheck(struct verified_boot_recheck *out,
+                           void (*report)(const char *path, enum boot_file_outcome outcome,
+                                          bool critical, void *context),
+                           void *context)
+{
+    memset(out, 0, sizeof *out);
+    mutex_lock(&recheck_lock);
+    const struct boot_info *boot = boot_info();
+    const char *list_text = NULL;
+    size_t list_size = 0;
+    for (size_t i = 0; i < boot->module_count; i++) {
+        const struct boot_module *m = &boot->modules[i];
+        if (strcmp(m->folder, VERIFIED_BOOT_LIST_FOLDER) == 0 &&
+            strcmp(m->name, VERIFIED_BOOT_LIST_NAME) == 0) {
+            list_text = phys_to_virt(m->physical);
+            list_size = m->size;
+            break;
+        }
+    }
+    struct boot_list list;
+    boot_list_read(&list, list_text, list_size, list_table, LIST_CAPACITY);
+    boot_list_bind(&list, boot_policy_built_list());
+    out->list = list.state;
+    if (list.state != BOOT_LIST_VALID) {
+        mutex_unlock(&recheck_lock);
+        return;
+    }
+    char *path = file_paths[0];             /* one at a time: a scratch path */
+    for (size_t i = 0; i < boot->module_count; i++) {
+        const struct boot_module *m = &boot->modules[i];
+        const char *data = phys_to_virt(m->physical);
+        if (data == list_text)
+            continue;                       /* the list itself */
+        if (m->folder[0] != '\0')
+            ksnprintf(path, BOOT_PATH_MAX + 1, "/boot/%s/%s", m->folder, m->name);
+        else
+            ksnprintf(path, BOOT_PATH_MAX + 1, "/boot/%s", m->name);
+        uint8_t hash[BLAKE2B_SIZE];
+        blake2b(data, m->size, hash);
+        bool critical = boot_policy_class(path) == BOOT_FILE_CRITICAL;
+        switch (boot_list_check(&list, path, strlen(path), hash)) {
+        case BOOT_LIST_MATCH:
+            out->checked++;
+            break;
+        case BOOT_LIST_MISMATCH:
+            out->checked++;
+            out->changed++;
+            if (report != NULL)
+                report(path, BOOT_FILE_CHANGED, critical, context);
+            break;
+        case BOOT_LIST_UNLISTED:
+            out->unlisted++;
+            if (report != NULL)
+                report(path, BOOT_FILE_UNLISTED, critical, context);
+            break;
+        }
+    }
+    /* Listed, but not here. The kernel's own file is given back with the
+     * boot loader's memory: it was checked at boot, not now. */
+    for (size_t k = 0; k < list.count; k++) {
+        const struct boot_list_entry *e = &list.entries[k];
+        if (e->seen)
+            continue;
+        memcpy(path, list.text + e->line + 2 * BLAKE2B_SIZE + 2, e->path_length);
+        path[e->path_length] = '\0';
+        if (strcmp(path, "/boot/kernel.elf") == 0)
+            continue;
+        bool critical = boot_policy_class(path) == BOOT_FILE_CRITICAL;
+        out->not_loaded++;
+        out->critical_not_loaded += critical;
+        if (report != NULL)
+            report(path, BOOT_FILE_UNCHECKED, critical, context);
+    }
+    mutex_unlock(&recheck_lock);
 }
 
 const char *verified_boot_rescue_reason(void)

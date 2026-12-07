@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""console-drive.py - type at a Kovalen console in QEMU and wait for answers.
+
+    tests/console-drive.py MONITOR-SOCKET SERIAL-LOG SCRIPT [TIMEOUT]
+
+Kovalen's console reads the keyboard only (the serial line is output), so
+keys go in through QEMU's monitor (`sendkey`) and the answers are read from
+the serial log. SCRIPT has one step per line:
+
+    expect TEXT     wait until TEXT appears in the log after the point the
+                    last `expect` matched (so a prompt seen twice is waited
+                    for twice), then continue after it
+    type TEXT       type TEXT and Enter (TEXT may be empty)
+    # ...           a comment
+
+Exit status 0 when every step is done; 1 and the step that timed out
+otherwise (TIMEOUT seconds per `expect`, default 120).
+"""
+import socket
+import sys
+import time
+
+KEYS = {
+    ' ': 'spc', '/': 'slash', '-': 'minus', '=': 'equal', '.': 'dot', ',': 'comma',
+    ';': 'semicolon', "'": 'apostrophe', '_': 'shift-minus', ':': 'shift-semicolon',
+    '|': 'shift-backslash', '>': 'shift-dot', '<': 'shift-comma', '&': 'shift-7',
+    '*': 'shift-8', '(': 'shift-9', ')': 'shift-0', '"': 'shift-apostrophe',
+    '!': 'shift-1', '@': 'shift-2', '#': 'shift-3', '$': 'shift-4', '%': 'shift-5',
+    '+': 'shift-equal', '~': 'shift-grave_accent',
+}
+
+
+def key_of(c):
+    if c in KEYS:
+        return KEYS[c]
+    if c.isupper():
+        return 'shift-' + c.lower()
+    if c.isalnum():
+        return c
+    raise ValueError('no key for %r' % c)
+
+
+def main():
+    if len(sys.argv) < 4:
+        print(__doc__, file=sys.stderr)
+        return 2
+    sock_path, log_path, script_path = sys.argv[1:4]
+    timeout = float(sys.argv[4]) if len(sys.argv) > 4 else 120.0
+
+    monitor = None
+    deadline = time.time() + 30
+    while monitor is None:
+        try:
+            monitor = socket.socket(socket.AF_UNIX)
+            monitor.connect(sock_path)
+        except OSError:
+            monitor = None
+            if time.time() > deadline:
+                print('console-drive: no QEMU monitor at %s' % sock_path)
+                return 1
+            time.sleep(0.5)
+    monitor.settimeout(0.2)
+
+    def drain():
+        try:
+            while monitor.recv(4096):
+                pass
+        except OSError:
+            pass
+
+    def log_text():
+        try:
+            with open(log_path, 'rb') as f:
+                return f.read().decode('utf-8', 'replace')
+        except OSError:
+            return ''
+
+    position = 0
+    with open(script_path) as f:
+        steps = [line.rstrip('\n') for line in f]
+    for number, step in enumerate(steps, 1):
+        if not step.strip() or step.lstrip().startswith('#'):
+            continue
+        word, _, text = step.partition(' ')
+        if word == 'expect':
+            end = time.time() + timeout
+            while True:
+                found = log_text().find(text, position)
+                if found >= 0:
+                    position = found + len(text)
+                    break
+                if time.time() > end:
+                    print('console-drive: step %d: no "%s" within %ds' % (number, text, timeout))
+                    return 1
+                time.sleep(0.5)
+        elif word == 'type':
+            for c in text:
+                monitor.sendall(('sendkey %s\n' % key_of(c)).encode())
+                time.sleep(0.06)
+                drain()
+            monitor.sendall(b'sendkey ret\n')
+            time.sleep(0.2)
+            drain()
+        else:
+            print('console-drive: step %d: unknown "%s"' % (number, word))
+            return 2
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

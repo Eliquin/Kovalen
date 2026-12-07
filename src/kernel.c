@@ -777,6 +777,14 @@ static void start_process_one(void)
         session_rescue(stage);
         return;
     }
+    /* The boot menu's rescue entry: no services, the console for repairs
+     * (root's password still asked: it weakens nothing). */
+    if (boot_cmdline_has("rescue")) {
+        klog_info("Init: not started - the boot menu's rescue entry was chosen");
+        session_rescue("chosen from the boot menu (Kovalen - rescue console): no services "
+                       "were started");
+        return;
+    }
     if (boot_cmdline_has("initk=off")) {
         klog_warn("Init: initk=off: no services this boot");
         session_rescue("the boot menu said initk=off: no services were started");

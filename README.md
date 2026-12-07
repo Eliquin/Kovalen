@@ -912,11 +912,28 @@ the bootloader at the keyboard can.
 to be edited"* and the machine must be restarted. Limine edits at most
 4096 bytes per entry, and every Kovalen entry is bigger: its module lines
 were already 4.3-4.7 KB, and since verified boot each also carries 128-digit
-hashes. Until that is fixed, these options can't be typed at the menu.
+hashes. Until that is fixed, these options can't be typed at the menu;
+the rescue console entry below covers what needs no weakening.
 
 **Safe mode instead.** The menu has an entry *Kovalen (safe mode)* with
 `msi=off intremap=off timer=periodic`: for a machine that hangs or loses
-a device with the normal entry. The recovery options that weaken security
+a device with the normal entry.
+
+**The rescue console from the menu.** The entry *Kovalen (rescue console)*
+starts no services: only root's login on the screen (and the serial line).
+It weakens nothing - root's password is still asked. From there:
+
+```
+log problems      only the warnings and errors since boot
+bootcheck         the boot files' hashes: the verdict at boot, and every
+                  file in memory hashed again now
+fsck /disk        check a FAT32 disk (fsck /disk repair fixes it)
+passwd NAME       give an account a new password (root can for anyone)
+service list      the services, and service start NAME
+reboot
+```
+
+The recovery options that weaken security
 (`reset-root-password`, `execpolicy=off`, `securityk=off`) are deliberately
 not in the menu, because anyone holding the laptop could choose them; they
 come back with the encryption work (S8).

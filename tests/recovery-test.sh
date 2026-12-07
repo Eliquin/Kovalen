@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# =============================================================================
+# recovery-test.sh - recovery without a desktop (PLAN.md Boot hardening item
+# 8), end to end: the boot menu's rescue entry is booted as it is in the
+# menu, and the repairs are typed at its console (tests/console-drive.py
+# types through QEMU's monitor and reads the answers from the serial log).
+#
+#   tests/recovery-test.sh       (make test-recovery; after `make release`
+#                                 and `make kovalen.iso`)
+#
+#   dev-rescue       the development stick's "Kovalen (rescue console)"
+#                    entry, a FAT32 disk attached: the rescue console with
+#                    its reason and the repair commands; root logs in;
+#                    `bootcheck` finds every file matching, at boot and
+#                    now; `fsck /disk` finds no problems; an account is
+#                    made and its password set again with `passwd NAME`;
+#                    initk never started
+#   release-rescue   the release stick's rescue entry, a picture changed
+#                    on it: the boot left it out, and `bootcheck` says
+#                    so - met without an optional file, naming it
+#
+# Each boots the entry by its place in the menu (default_entry), with one
+# word added to it: test-keep-default-password, so the script can log in
+# as root with the built-in password (no test boot needs a new one).
+# Options: TIMEOUT=s (seconds per step, default 150).
+# =============================================================================
+set -u
+W=build/recovery-test
+. tests/stick-lib.sh
+stick_lib_check
+command -v python3 >/dev/null || { echo "error: python3 is not installed" >&2; exit 2; }
+command -v mkfs.fat >/dev/null || { echo "error: mkfs.fat is not installed" >&2; exit 2; }
+
+ENTRY_NAME="Kovalen (rescue console)"
+
+# pick_rescue STICK: boot the rescue entry by default, with the test word.
+pick_rescue() {
+    local conf="$1/boot/limine/limine.conf" n
+    n=$(grep -n '^/' "$conf" | grep -n "^[0-9]*:/$ENTRY_NAME\$" | cut -d: -f1)
+    [ -n "$n" ] || { echo "pick_rescue: no entry '$ENTRY_NAME' in the menu" >&2; return 1; }
+    grep -q "^    cmdline: rescue\$" "$conf" ||
+        { echo "pick_rescue: the entry's cmdline is not 'rescue'" >&2; return 1; }
+    sed -i "s/^timeout: .*/timeout: 1\ndefault_entry: $n/" "$conf"
+    sed -i "s/^    cmdline: rescue\$/    cmdline: rescue test-keep-default-password/" "$conf"
+}
+
+# The steps typed at the console, per case.
+steps_common() {
+    cat <<'EOF'
+expect RESCUE CONSOLE: chosen from the boot menu (Kovalen - rescue console)
+expect bootcheck         the boot files' hashes
+expect login:
+type root
+expect Password:
+type toor
+expect root@kovalen#
+EOF
+}
+
+steps_dev() {
+    steps_common
+    cat <<'EOF'
+type bootcheck
+expect At boot (development build, policy development): met: every boot file matched its hash
+expect all match the list.
+type fsck /disk
+expect No problems found.
+type users create alice first1
+expect Account 'alice' created
+type passwd alice
+expect New password:
+type second2
+expect The same again:
+type second2
+expect The password of alice was changed
+EOF
+}
+
+steps_release() {
+    steps_common
+    cat <<'EOF'
+type bootcheck
+expect At boot (release build, policy release): met without some optional files (left out)
+expect First file left out: /boot/res/wallpaper.png
+expect all match the list.
+EOF
+}
+
+disk() {
+    rm -f "$1"
+    truncate -s 64M "$1" && mkfs.fat -F 32 -n RECOVERY "$1" >/dev/null
+}
+
+# run NAME STICK: make, boot and drive one case.
+run() {
+    local name="$1" stick="$2" root
+    root=$([ "$stick" = release ] && echo "$RELEASE_ROOT" || echo "$DEV_ROOT")
+    rm -rf "${W:?}/$name"
+    cp -a "$root" "$W/$name" || return 1
+    pick_rescue "$W/$name" || { echo "FAIL $name: the stick could not be made"; return; }
+    [ "$stick" = release ] && { change "$W/$name" /boot/res/wallpaper.png ||
+                                { echo "FAIL $name: no wallpaper to change"; return; }; }
+    if ! pack "$name"; then
+        echo "FAIL $name: the stick could not be packed ($(head -c 300 "$W/$name.pack.txt"))"
+        return
+    fi
+    rm -rf "${W:?}/$name"
+    disk "$W/$name.img"
+    "steps_$stick" > "$W/$name.steps"
+    local log="$W/$name.log" sock="$W/$name.monitor"
+    rm -f "$log" "$sock"
+    qemu-system-x86_64 "${ACCEL[@]}" -m 1G -cdrom "$W/$name.iso" -boot d -display none \
+        -no-reboot -serial "file:$log" -monitor "unix:$sock,server,nowait" -nic none \
+        -drive "file=$W/$name.img,format=raw,if=none,id=d0" -device ahci,id=a0 \
+        -device ide-hd,drive=d0,bus=a0.0 >/dev/null 2>"$W/$name.qemu.txt" &
+    local qemu=$!
+    local verdict
+    if verdict=$(python3 tests/console-drive.py "$sock" "$log" "$W/$name.steps" "$TIMEOUT"); then
+        if grep -aq "initk: process 1\|Session: login screen started" "$log"; then
+            verdict="FAIL: the services started"
+        elif grep -aq "KERNEL CRASH" "$log"; then
+            verdict="FAIL: kernel crash"
+        else
+            verdict=PASS
+        fi
+    else
+        verdict="FAIL: $verdict"
+    fi
+    kill "$qemu" 2>/dev/null
+    wait "$qemu" 2>/dev/null
+    rm -f "$W/$name.iso" "$W/$name.img" "$sock"
+    echo "$verdict $name"
+}
+
+echo "==> Booting the rescue entry of each stick and repairing at its console"
+run dev-rescue dev > "$W/dev-rescue.result" &
+run release-rescue release > "$W/release-rescue.result" &
+wait
+failed=0
+for r in "$W"/*.result; do
+    cat "$r"
+    grep -q '^PASS' "$r" || failed=$((failed + 1))
+done
+echo
+if [ "$failed" = 0 ]; then
+    echo "==> RECOVERY WORKS FROM THE RESCUE CONSOLE (logs in $W/)"
+    exit 0
+fi
+echo "==> $failed CASE(S) FAILED (logs in $W/)"
+exit 1

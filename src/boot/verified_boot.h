@@ -57,6 +57,29 @@ struct verified_boot_status {
  * ever runs or reads them. */
 void verified_boot_check_files(void);
 
+/* The boot files checked again, now (the rescue console's `bootcheck`):
+ * every file the kernel kept, hashed once more against the list it was
+ * given. What changed since the boot can only be the copies in memory -
+ * the stick itself is not read - so a mismatch means memory that was
+ * overwritten (a kernel bug, failing RAM). */
+struct verified_boot_recheck {
+    enum boot_list_state list;  /* the list, as now read                   */
+    uint32_t checked;           /* files hashed                            */
+    uint32_t changed;           /* ... whose hash is not the list's        */
+    uint32_t unlisted;          /* files the list doesn't name             */
+    uint32_t not_loaded;        /* listed files not here (left out at boot,
+                                 * or not on this stick)                   */
+    uint32_t critical_not_loaded;
+};
+/* `report` (may be NULL) hears of each file that is not a match:
+ * its path, and BOOT_FILE_CHANGED / BOOT_FILE_UNLISTED, or
+ * BOOT_FILE_UNCHECKED for a listed file that is not loaded. Sleeps (takes
+ * a mutex): not from the boot thread before the scheduler. */
+void verified_boot_recheck(struct verified_boot_recheck *out,
+                           void (*report)(const char *path, enum boot_file_outcome outcome,
+                                          bool critical, void *context),
+                           void *context);
+
 /* Ask the firmware about Secure Boot (efi_read_secure_boot). */
 void verified_boot_read_secure_boot(void);
 

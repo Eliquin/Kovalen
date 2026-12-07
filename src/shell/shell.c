@@ -28,6 +28,7 @@
 #include "sync/mutex.h"
 #include "shell/jobs.h"
 #include "shell/files.h"
+#include "shell/boot_cmds.h"
 #include "shell/input_cmds.h"
 #include "shell/common.h"
 #include "shell/users.h"
@@ -431,6 +432,7 @@ static const struct command commands[] = {
     { "umount",   cmd_umount,   "unmount a volume: 'umount /disk'", ROOT },
     { "format",   cmd_format,   "erase a disk and make it FAT32: 'format sata1 [LABEL]'", ROOT },
     { "fsck",     cmd_fsck,     "check a FAT32 volume: 'fsck [/disk] [repair]'", ROOT },
+    { "bootcheck", cmd_bootcheck, "the boot files' hashes: as the boot judged them, and again now", ROOT },
     { "keymap",   cmd_keymap,   "keyboard layout: 'keymap' lists them, 'keymap de' switches", false },
     { "input",    cmd_input,    "show the keyboard and mouse: devices, pointer, locks", false },
     { "crash",    cmd_crash,    "crash on purpose: divide|pagefault|stack|overflow|mutex|assert", ROOT },

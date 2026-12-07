@@ -619,8 +619,13 @@ static void rescue_banner(void)
     shell_color(SHELL_RED);
     kprintf("\nRESCUE CONSOLE: %s\n", reason);
     shell_color(SHELL_GRAY);
-    kprintf("The system services can't run this computer normally. Log in to see why\n"
-            "('log problems', 'service list'); 'reboot' when you are done.\n");
+    kprintf("No system services run. Log in as root to look and repair:\n"
+            "  log problems      what went wrong in this boot\n"
+            "  bootcheck         the boot files' hashes, at boot and again now\n"
+            "  fsck /disk        check a FAT32 disk ('fsck /disk repair' to fix it)\n"
+            "  passwd NAME       set any account's password; 'users' lists them\n"
+            "  service list      the services ('service.NAME=off' at the boot menu)\n"
+            "  reboot            when you are done\n");
 }
 
 /* The rescue console: from now on the console is the person's, as long
