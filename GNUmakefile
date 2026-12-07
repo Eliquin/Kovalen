@@ -151,6 +151,11 @@ FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
 RESOURCES    := $(sort $(wildcard res/*.bmp res/*.png))
 # Default settings, shown as /res/defaults (see user/include/settings.h).
 DEFAULTS     := $(sort $(wildcard res/defaults/*.conf))
+# Service files, shown as /res/services: what initk (process 1) starts
+# (docs/SERVICES.md section 4). They come from the boot image, so they are
+# hash checked like every boot file: a service file changed on the stick
+# is not used.
+SERVICES     := $(sort $(wildcard res/services/*.conf))
 # Wi-Fi firmware (Intel AX201), shown as /boot/firmware. It is NOT in git:
 # tools/fetch_firmware.sh downloads it, with checked hashes, into
 # firmware/ (git-ignored). Without it the ISO still builds, and the Wi-Fi
@@ -305,6 +310,9 @@ define make_conf
 	@for defaults in $(notdir $(DEFAULTS)); do \
 	    echo "    module_path: boot():/boot/res/defaults/$$defaults" >> $(2).modules; \
 	done
+	@for service in $(notdir $(SERVICES)); do \
+	    echo "    module_path: boot():/boot/res/services/$$service" >> $(2).modules; \
+	done
 	@for firmware in $(notdir $(FIRMWARE)); do \
 	    echo "    module_path: boot():/boot/firmware/$$firmware" >> $(2).modules; \
 	done
@@ -338,7 +346,7 @@ build/ship/bin/%: build/user/bin/%
 # format). make_conf appends each hash to its line in limine.conf, and the
 # list itself goes onto the stick as /boot/limine/hashes.b2, so the kernel
 # can check every file once more (src/boot/verified_boot.c).
-build/hashes.b2: $(SHIP_KERNEL) $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) \
+build/hashes.b2: $(SHIP_KERNEL) $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(SERVICES) $(FIRMWARE) \
                  build/firmware.list GNUmakefile
 	@mkdir -p build
 	@{ printf '%s  /boot/kernel.elf\n' "$$(b2sum < $(SHIP_KERNEL) | cut -d' ' -f1)"; \
@@ -348,6 +356,8 @@ build/hashes.b2: $(SHIP_KERNEL) $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FIRM
 	       printf '%s  /boot/res/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	   for f in $(DEFAULTS); do \
 	       printf '%s  /boot/res/defaults/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
+	   for f in $(SERVICES); do \
+	       printf '%s  /boot/res/services/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	   for f in $(FIRMWARE); do \
 	       printf '%s  /boot/firmware/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	} > $@.new && mv -f $@.new $@
@@ -412,6 +422,8 @@ define make_iso
 	$(if $(RESOURCES),@cp $(RESOURCES) $(call iso_root_of,$(2))/boot/res/)
 	$(if $(DEFAULTS),@mkdir -p $(call iso_root_of,$(2))/boot/res/defaults && \
 	    cp $(DEFAULTS) $(call iso_root_of,$(2))/boot/res/defaults/)
+	$(if $(SERVICES),@mkdir -p $(call iso_root_of,$(2))/boot/res/services && \
+	    cp $(SERVICES) $(call iso_root_of,$(2))/boot/res/services/)
 	$(if $(FIRMWARE),@mkdir -p $(call iso_root_of,$(2))/boot/firmware && \
 	    cp $(FIRMWARE) $(call iso_root_of,$(2))/boot/firmware/)
 	@cp $(1) $(call iso_root_of,$(2))/boot/limine/limine.conf
@@ -423,7 +435,7 @@ define make_iso
 	    tools/secureboot/pack_iso.sh $(call iso_root_of,$(2)) $(2)
 endef
 
-ISO_INPUTS := $(SHIP_KERNEL) build/hashes.b2 $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(FIRMWARE) \
+ISO_INPUTS := $(SHIP_KERNEL) build/hashes.b2 $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(SERVICES) $(FIRMWARE) \
               build/firmware.list $(SHIM_FILES) build/signing.list tools/secureboot/pack_iso.sh \
               $(KOVALEN_SIGNING_KEY) $(KOVALEN_SIGNING_CERT)
 
