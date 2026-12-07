@@ -418,3 +418,88 @@ access point the fuzzer steers, checking that keys are handed over only
 for frames made with them; `netsvc` sends the kernel the address
 requests a hostile netk could (`net_service_check_address`,
 `src/net/service_check.c`).
+
+## 13. The account service (`accountk`, Foundation 2 item 3)
+
+The account store, password checks and the wait after wrong passwords
+move out of the kernel into `accountk` (`user/programs/accountk/`), a
+protected, critical service with `role = "accounts"`. The kernel keeps
+credentials, private homes, permission checks and the one thing that
+must stay a mechanism: changing a process's identity - which it does
+only on an answer from `accountk` to a question the kernel itself asked.
+
+**The line.**
+
+| `accountk` | the kernel |
+|---|---|
+| the accounts file: reading it strictly, writing it whole | reading and replacing the file's bytes in the security store (as for any store file: `securityk` writes, the kernel if it is down) |
+| PBKDF2 hashes, checking a password, the built-in root password and when it must be changed | asking, and waiting for the answer (a deadline of 10 s) |
+| the wait after wrong passwords (S10: one record per name, never locked out) | - |
+| creating and deleting accounts, setting and changing passwords, the rules for names and passwords | who may ask: root, or the account itself for its own password (as today) |
+| the service accounts (below) | - |
+| security log lines for logins and account changes | the log itself, stamped with who asked (uid, pid) |
+| - | the **directory**: every account's name, uid, gid and flags, without hashes, as `accountk` last published it; names in `ls`, `id`, private homes, `chown`, `SYS_ACCOUNT_LIST` are read from it |
+| - | credentials, the session's account, private homes, the permission checks |
+
+**The channel.** `SYS_SECURITY` operations `ACCOUNT_SVC_*`
+(`src/abi/accountservice.h`), only for the one process started with
+`PROCESS_SPAWN_ACCOUNT_SERVICE` (process 1 gives it; the kernel itself,
+for the rescue console). `-EPERM` for everyone else, root included.
+
+| Operation | What the kernel does |
+|---|---|
+| `ACCOUNT_SVC_ATTACH` | makes the caller the account service; answers with the boot's facts it needs (test mode, `reset-root-password`, the store's state) |
+| `ACCOUNT_SVC_WAIT` | the next request: a number, its kind, who asked (uid, pid), a name, up to two passwords (copied in, wiped from the kernel at once) |
+| `ACCOUNT_SVC_ANSWER` | the result of request N, and for a password check the account's uid and gid; the kernel wakes the thread that asked. An answer to a request no one waits for is dropped |
+| `ACCOUNT_SVC_PUBLISH` | replaces the directory, after checking it as from any program: valid names, no repeats, `root` with uid 0, service accounts 100-999, people 1000-65533, gid = uid |
+| `ACCOUNT_SVC_STORE_READ` / `_REPLACE` | the accounts file's bytes, and a new whole file (through `securityk`, as today) |
+| `ACCOUNT_SVC_EVENT` | a line for the security log (login failed, account created ...), with the asking uid and pid of the request it is about |
+
+Requests: `CHECK` (name, password -> yes with uid and gid, no, or wait),
+`WAIT_MS` (how long a name must still wait), `CHANGE` (name, old, new),
+`SET` (root, or the console's recovery), `CREATE`, `DELETE`, `RELOAD`
+(the store came or went: a system disk was found or removed). The
+kernel functions keep their names (`account_check_password` ...), so
+the console, the session's `SYS_LOGIN` and the shell's `su`, `sudo`,
+`passwd` and `users` do not change: they now wait for `accountk`.
+
+**Identity.** The kernel gives an identity only for a `CHECK` it sent
+itself, matched by number, and only the uid and gid the *directory* has
+for that name: an `accountk` that answered "yes, uid 0" for `alice`
+would be refused. What no kernel check can stop is a compromised
+`accountk` saying yes to a wrong password - which is why it is
+protected (no program, root's included, can end it, read or write its
+memory) and checked by the boot policy as critical.
+
+**Service accounts (debt K141).** `accountk` adds built-in accounts
+that are not in the file and can't log in: no password, no home. The
+first is `netk` (uid 100); `res/services/netk.conf` runs netk as it, so
+a bug in its DHCP or EAPOL parsing no longer hands out root. Their
+numbers are 100-999; the names are reserved for people.
+
+**When `accountk` isn't running.** The directory stays as it was last
+published (at boot, before the first: `root` alone); every check fails
+with "the account service is not running" (`-EHOSTDOWN`). The login
+screen says so. `initk` restarts it (3 times a minute); since it is
+critical, if it keeps failing the rescue console opens.
+
+**The rescue console** (owner's decision, December 2026). If no
+account service is attached, the kernel starts `/bin/accountk` itself
+for the console and checks root's password through it. Only if that
+fails - `accountk` missing, broken, or not attached within 5 s - does
+the console open as root without a password, saying why on the screen,
+in the log and in the security log. On a release build a changed
+`accountk` never gets that far: the boot policy refuses the stick first.
+
+**Tests.** `accountk --selftest`: the file parser against damaged files,
+PBKDF2 test vectors, the wait rules (S10, from `security_test.c`), the
+built-in root password, names and passwords. The kernel tests run with
+`accountk` started for the whole run, as the accounts are needed
+throughout; `src/proc/accounts_test.c` checks the channel (only the
+service may attach, answers to unknown requests dropped, a directory
+that gives `alice` uid 0 refused, a request with no service is
+`-EHOSTDOWN`, killing `accountk` mid-check fails that check and the next
+one works once it is back). `servicetest` checks `-EPERM` for an
+ordinary program. A host fuzzer runs `accountk`'s file parser.
+`tests/recovery-test.sh` adds a stick without `/bin/accountk`: the
+rescue console opens without a password and says why.

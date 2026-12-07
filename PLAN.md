@@ -442,7 +442,26 @@ until the kernel is hardened and fast*). After the Foundation:
 3. **An account service**: the account store, password checks and their
    throttling move to a service; the kernel keeps credentials, private
    homes and permission checks, and only lets a process change identity
-   through that service.
+   through that service. **The design is `docs/SERVICES.md` section 13**
+   (`accountk`, protected and critical; the kernel keeps a directory of
+   names and numbers without hashes, and gives an identity only for a
+   check it asked for itself). Owner's decision, December 2026: the
+   rescue console checks root's password through `accountk` - the kernel
+   starts it for the console if needed - and opens without one only when
+   `accountk` itself can't run, saying why. Service accounts come with it
+   (debt K141: `netk` stops running as root). In phases:
+   - **A. The kernel's end**: `SYS_SECURITY`'s `ACCOUNT_SVC_*` operations,
+     `PROCESS_SPAWN_ACCOUNT_SERVICE`, the request queue with its
+     deadline, the published directory and its checks, the store's bytes
+     and security log lines for the service; `src/proc/accounts.c`
+     becomes a client with the same functions.
+   - **B. `accountk`**: the file, PBKDF2, the wait after wrong passwords
+     (`src/security/throttle.c` moves), the requests, the service
+     accounts, `--selftest`, `res/services/accountk.conf`.
+   - **C. The switch**: the kernel's file and throttle code removed, the
+     rescue console's fallback, `netk` as its service account, the tests
+     (KTESTs with `accountk` running, a host fuzzer for the file, a
+     recovery-test stick without `accountk`), the docs.
 4. **The disk manager**: mount policy (which stick to mount where, the
    "in use" bookkeeping the Files app shows) moves to a service; the
    kernel keeps the mount mechanism and the file systems.
