@@ -250,7 +250,8 @@ understand all of it.
   every device with a driver can copy only to and from the memory its
   driver gave it, and devices without a driver are blocked once the boot
   is over. The boot menu's *DMA isolation off* entry (`iommu=off`) leaves
-  the IOMMU untouched. The IOMMU also **remaps interrupts**: a device's
+  the IOMMU untouched (on a development stick: a release kernel ignores
+  `iommu=off`, `iommu=lax` and `intremap=off` and says so in the log). The IOMMU also **remaps interrupts**: a device's
   interrupt message must name an entry made for that device
 - **Interrupts by message** (MSI/MSI-X) for the NVMe disk (one vector per
   queue), USB, sound and the wired network: each device proves its first
@@ -958,9 +959,12 @@ securityk=off         don't start the security service; the kernel
 
 They are never in the menu by default, and a program can't set them: only
 the bootloader at the keyboard can. A **release** build ignores
-`reset-root-password` and `execpolicy=off` altogether (it says so in the
-log): on a release stick, whoever holds the laptop must not get root or
-switch the execution control off by typing a word. There, a forgotten root
+`reset-root-password`, `execpolicy=off` and `securityk=off` altogether -
+and `iommu=off`, `iommu=lax` and `intremap=off` too (PLAN.md K155) - with
+a line in the log for each (`Boot: 'iommu=off' ignored - a release build
+takes no boot option that weakens security`): on a release stick, whoever
+holds the laptop must not get root or switch a protection off by typing a
+word. The disk gates `nvme=rw` and `usbdisk=rw` work on both builds. There, a forgotten root
 password can only be undone from another computer: deleting
 `Kovalen/System/accounts` on the system disk brings back root with `toor`
 (and no other accounts; the homes stay). That anyone with the disk in
@@ -975,7 +979,9 @@ the rescue console entry below covers what needs no weakening.
 
 **Safe mode instead.** The menu has an entry *Kovalen (safe mode)* with
 `msi=off intremap=off timer=periodic`: for a machine that hangs or loses
-a device with the normal entry.
+a device with the normal entry. On a release stick `intremap=off` is
+ignored like the other options that weaken protection: interrupts are
+still remapped there.
 
 **The rescue console from the menu.** The entry *Kovalen (rescue console)*
 starts no services: only root's login on the screen (and the serial line).

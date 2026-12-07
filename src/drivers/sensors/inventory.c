@@ -298,8 +298,11 @@ void inventory_system(struct hwinfo_system *out)
     out->boot_files_left_out = bp->left_out;
     out->boot_would_rescue = bp->fails_closed;
 
-    /* Version 3: the boot menu entry's options. */
-    strlcpy(out->boot_options, info->cmdline, sizeof out->boot_options);
+    /* Version 3: the boot menu entry's options, as in effect (a release
+     * kernel leaves out the ones it ignored). */
+    char options[BOOT_CMDLINE_MAX];
+    boot_options_in_effect(options, sizeof options);
+    strlcpy(out->boot_options, options, sizeof out->boot_options);
 
     /* Version 4: the boot's steps. */
     boot_steps_get(out->boot_step_ms);

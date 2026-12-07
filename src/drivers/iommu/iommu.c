@@ -66,6 +66,7 @@
 #include "drivers/acpi.h"
 #include "drivers/timer.h"
 #include "boot/boot_info.h"
+#include "boot/verified_boot.h"    /* boot_weakening_option */
 #include "mm/vmm.h"
 #include "mm/pmm.h"
 #include "sched/thread.h"
@@ -1203,7 +1204,7 @@ static void assign_devices(void)
 
 bool iommu_ir_disabled_by_boot_option(void)
 {
-    return boot_cmdline_has("intremap=off");
+    return boot_weakening_option("intremap=off");   /* never on a release kernel */
 }
 
 /*
@@ -1497,7 +1498,7 @@ static void fault_interrupt_setup(void)
 
 void iommu_init(void)
 {
-    if (boot_cmdline_has("iommu=off")) {
+    if (boot_weakening_option("iommu=off")) {      /* never on a release kernel */
         klog_info("DMA isolation: off (iommu=off on the command line)");
         driver_off(DRIVER_IOMMU, "iommu=off on the command line");
         return;
@@ -1592,13 +1593,13 @@ void iommu_init(void)
             driver_attach(DRIVER_IOMMU, units[i].name);
     klog_ok("DMA isolation: on - %zu IOMMU unit(s) translate; each driver's device will "
             "reach only its own memory", on);
-    if (boot_cmdline_has("iommu=lax"))
+    if (boot_weakening_option("iommu=lax"))
         klog_detail("iommu=lax: devices without a driver will keep reaching all memory");
 }
 
 void iommu_lockdown(void)
 {
-    if (!active || boot_cmdline_has("iommu=lax"))
+    if (!active || boot_weakening_option("iommu=lax"))
         return;
     mutex_lock(&lock);
     size_t blocked = 0, kept = 0, failed = 0;

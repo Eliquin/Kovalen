@@ -35,6 +35,71 @@ enum boot_policy boot_policy_choose(enum boot_policy built, const char *cmdline,
                                                                 : BOOT_POLICY_DEVELOPMENT;
 }
 
+/* ----------------------------------------- the options that weaken -- */
+
+const char *const boot_policy_weakening[] = {
+    "iommu=off",                    /* no DMA isolation                       */
+    "iommu=lax",                    /* devices without a driver reach all RAM */
+    "intremap=off",                 /* no interrupt remapping                 */
+    "securityk=off",                /* the security service off ...           */
+    "securityd=off",                /* ... by its old name                    */
+    "service.securityk=off",        /* ... and by initk's name                */
+    "execpolicy=off",               /* no execution control                   */
+    "reset-root-password",          /* root's password reset at the keyboard  */
+    "test-keep-default-password",   /* the default password kept              */
+    NULL,
+};
+
+static bool is_weakening(const char *word, size_t length)
+{
+    for (size_t i = 0; boot_policy_weakening[i] != NULL; i++)
+        if (strlen(boot_policy_weakening[i]) == length &&
+            strncmp(boot_policy_weakening[i], word, length) == 0)
+            return true;
+    return false;
+}
+
+bool boot_policy_takes_weakening(enum boot_policy built, const char *cmdline, const char *word,
+                                 bool *ignored)
+{
+    *ignored = false;
+    if (cmdline == NULL || !boot_cmdline_contains(cmdline, word))
+        return false;
+    if (built == BOOT_POLICY_RELEASE) {
+        *ignored = true;
+        return false;
+    }
+    return true;
+}
+
+size_t boot_policy_options_in_effect(enum boot_policy built, const char *cmdline, char *out,
+                                     size_t size)
+{
+    if (size == 0)
+        return 0;
+    size_t used = 0;
+    const char *p = cmdline != NULL ? cmdline : "";
+    while (*p) {
+        while (*p == ' ')
+            p++;
+        const char *start = p;
+        while (*p && *p != ' ')
+            p++;
+        size_t length = (size_t)(p - start);
+        if (length == 0 || (built == BOOT_POLICY_RELEASE && is_weakening(start, length)))
+            continue;
+        size_t need = length + (used > 0 ? 1 : 0);
+        if (used + need + 1 > size)
+            continue;                           /* never half a word */
+        if (used > 0)
+            out[used++] = ' ';
+        memcpy(out + used, start, length);
+        used += length;
+    }
+    out[used] = '\0';
+    return used;
+}
+
 /* --------------------------------------------------------- the files -- */
 
 const char *const boot_policy_required[] = {

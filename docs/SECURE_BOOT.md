@@ -331,7 +331,14 @@ the policy and the list's hash (the build checks that the release kernel
 really holds them), and the kernel's own hash is in the list and in
 `limine.conf`. The boot option `bootpolicy=release` makes a development
 build judge like a release build (to try it); `bootpolicy=development`
-and `selftest` on a release build are ignored and logged.
+and `selftest` on a release build are ignored and logged. So are the
+boot options that weaken a protection (PLAN.md K155): `iommu=off`,
+`iommu=lax`, `intremap=off`, `securityk=off` (and `securityd=off`,
+`service.securityk=off`), `execpolicy=off`, `reset-root-password` - each
+gives one line, `Boot: '<option>' ignored - a release build takes no boot
+option that weakens security`, and none is shown to initk or the System
+Monitor as in effect. A development kernel takes them all. The disk
+gates `nvme=rw` and `usbdisk=rw` work the same on both builds.
 
 What it can't do: without Secure Boot, someone with the stick can
 replace the kernel itself, and a changed kernel can do anything. The

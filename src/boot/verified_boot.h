@@ -91,14 +91,20 @@ void verified_boot_log(void);
 bool verified_boot_signed_chain(const struct efi_secure_boot *sb);
 
 /*
- * A boot option that weakens security - reset-root-password,
- * test-keep-default-password, execpolicy=off: is it on for this boot?
- * Never on a release kernel (said in the log): typed at the boot menu by
- * whoever sits at the laptop, each would be a way to root or around the
- * execution control without any password. A development kernel takes
- * them as before.
+ * A boot option that weakens security (boot_policy_weakening: iommu=off,
+ * iommu=lax, intremap=off, securityk=off, execpolicy=off,
+ * reset-root-password, ...): is it on for this boot? Never on a release
+ * kernel (said in the log, once per option): typed at the boot menu by
+ * whoever sits at the laptop, each would turn a protection off - or be a
+ * way to root - without any password. A development kernel takes them as
+ * before. The gates nvme=rw and usbdisk=rw are not such options.
  */
 bool boot_weakening_option(const char *word);
+
+/* The boot options in effect, as user space is shown them (initk, the
+ * System Monitor): the command line without the weakening options a
+ * release kernel ignored (boot_policy_options_in_effect). */
+size_t boot_options_in_effect(char *out, size_t size);
 
 const struct verified_boot_status *verified_boot_status(void);
 

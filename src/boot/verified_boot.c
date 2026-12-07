@@ -339,6 +339,13 @@ void verified_boot_log(void)
     /* 4. The boot policy. */
     log_policy();
 
+    /* The boot options that weaken a protection: a release kernel ignores
+     * each one given, and says so here, once, whatever hardware this is
+     * (the code that would have read it may never ask). */
+    if (boot_policy_built() == BOOT_POLICY_RELEASE)
+        for (size_t i = 0; boot_policy_weakening[i] != NULL; i++)
+            (void)boot_weakening_option(boot_policy_weakening[i]);
+
     /* The summary: was the whole chain checked? */
     bool signed_chain = verified_boot_signed_chain(sb);
     if (signed_chain && status.hashes == BOOT_HASH_OK)
@@ -368,12 +375,24 @@ void verified_boot_log(void)
 
 bool boot_weakening_option(const char *word)
 {
-    if (!boot_cmdline_has(word))
-        return false;
-    if (boot_policy_built() == BOOT_POLICY_RELEASE) {
+    bool ignored;
+    bool on = boot_policy_takes_weakening(boot_policy_built(), boot_info()->cmdline, word,
+                                          &ignored);
+    if (!ignored)
+        return on;
+    /* Said once per option (some are asked for more than once). */
+    static uint32_t said;
+    uint32_t bit = 0;
+    for (size_t i = 0; boot_policy_weakening[i] != NULL && i < 32; i++)
+        if (strcmp(boot_policy_weakening[i], word) == 0)
+            bit = 1u << i;
+    if (bit == 0 || !(__atomic_fetch_or(&said, bit, __ATOMIC_RELAXED) & bit))
         klog_warn("Boot: '%s' ignored - a release build takes no boot option that weakens "
                   "security", word);
-        return false;
-    }
-    return true;
+    return false;
+}
+
+size_t boot_options_in_effect(char *out, size_t size)
+{
+    return boot_policy_options_in_effect(boot_policy_built(), boot_info()->cmdline, out, size);
 }

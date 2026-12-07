@@ -41,6 +41,8 @@
  *   reset-root-password   root's password back to the built-in "toor"
  *                         (to be changed at the next login)
  * Each is logged as a warning and as a SECURITY_EVENT_RECOVERY event.
+ * A release kernel ignores all three (boot_weakening_option, said in the
+ * log; PLAN.md K155).
  */
 #ifndef SECURITY_SECURITY_H
 #define SECURITY_SECURITY_H

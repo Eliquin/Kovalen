@@ -48,6 +48,7 @@
 #include "sync/mutex.h"
 #include "drivers/timer.h"
 #include "boot/boot_info.h"
+#include "boot/verified_boot.h"    /* boot_weakening_option */
 #include "fs/vfs.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -449,8 +450,10 @@ void security_service_init(void)
         return;
     /* Not started until initk starts it: the kernel writes meanwhile. */
     __atomic_store_n(&gave_up, true, __ATOMIC_RELEASE);
-    if (boot_cmdline_has("securityk=off") || boot_cmdline_has("securityd=off") ||
-        boot_cmdline_has("service.securityk=off"))
+    /* Never on a release kernel (boot_weakening_option): there initk is
+     * not shown these options either (boot_options_in_effect). */
+    if (boot_weakening_option("securityk=off") || boot_weakening_option("securityd=off") ||
+        boot_weakening_option("service.securityk=off"))
         security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "boot",
                        "the security service is off for this boot");
     struct thread *t = thread_create("security-log", log_writer, NULL);

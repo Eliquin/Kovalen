@@ -24,6 +24,7 @@
 #include "abi/pipe.h"
 #include "abi/signal.h"
 #include "boot/boot_info.h"
+#include "boot/verified_boot.h"     /* boot_options_in_effect */
 #include "shell/power.h"
 #include "session/session.h"
 #include "mm/kheap.h"
@@ -346,8 +347,10 @@ static int64_t log_op(uint64_t level, uint64_t text, uint64_t length)
 
 static int64_t boot_options_op(uint64_t out, uint64_t capacity)
 {
-    const char *cmdline = boot_info()->cmdline;
-    size_t length = strlen(cmdline);
+    /* As in effect: a release kernel leaves out the options it ignored
+     * (initk must not turn the security service off for one). */
+    char cmdline[BOOT_CMDLINE_MAX];
+    size_t length = boot_options_in_effect(cmdline, sizeof cmdline);
     if (capacity < length + 1)
         return -ERANGE;
     if (copy_to_user((void *)out, cmdline, length + 1) < 0)

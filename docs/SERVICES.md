@@ -565,11 +565,17 @@ starts without waits: restarting the machine takes longer than the
 longest wait (30 s).
 
 **Boot options that weaken security.** A release kernel ignores
-`reset-root-password`, `test-keep-default-password` and
-`execpolicy=off` (`boot_weakening_option`, said in the log): typed at
-the boot menu by whoever holds the laptop, each would be root, or a way
-around the execution control, without any password. A development
-kernel takes them as before.
+`reset-root-password`, `test-keep-default-password`,
+`execpolicy=off`, `securityk=off` (`securityd=off`,
+`service.securityk=off`), `iommu=off`, `iommu=lax` and `intremap=off`
+(`boot_weakening_option`, the list `boot_policy_weakening`; said in the
+log, once each): typed at the boot menu by whoever holds the laptop,
+each would be root, a way around the execution control, or a protection
+switched off, without any password. initk and the System Monitor are
+shown the boot options without them (`boot_options_in_effect`), so on a
+release stick initk never turns securityk off. A development kernel
+takes them as before. The disk gates `nvme=rw` and `usbdisk=rw` are not
+on the list.
 
 **Starting order.** `accountk.conf` says `ready = "notify"`: accountk
 tells `initk` once the directory is published. `netk.conf` has

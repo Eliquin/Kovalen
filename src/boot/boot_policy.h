@@ -81,6 +81,37 @@ enum boot_policy boot_policy_choose(enum boot_policy built, const char *cmdline,
 
 const char *boot_policy_name(enum boot_policy policy);   /* "development", "release" */
 
+/* ----------------------------------------- the options that weaken -- */
+
+/*
+ * The boot options that switch a protection off (PLAN.md K155):
+ * iommu=off, iommu=lax, intremap=off, securityk=off (and securityd=off,
+ * service.securityk=off - the same switch by its other names),
+ * execpolicy=off, reset-root-password, test-keep-default-password.
+ * NULL-terminated. A RELEASE kernel ignores each and says so in the log:
+ * typed at the boot menu by whoever sits at the laptop, none should turn
+ * a protection off. A development kernel takes them as before.
+ *
+ * The gates nvme=rw and usbdisk=rw are NOT here: they let the owner write
+ * to a disk on purpose, and work the same on both builds.
+ */
+extern const char *const boot_policy_weakening[];
+
+/* Is the weakening option `word` on `cmdline` (NULL: none) and taken
+ * under `built`? *ignored is set when it is there but `built` is a
+ * release build, which never takes it. */
+bool boot_policy_takes_weakening(enum boot_policy built, const char *cmdline, const char *word,
+                                 bool *ignored);
+
+/* The boot options in effect under `built`: `cmdline` (NULL: none) with
+ * the weakening options a release build ignores left out, the words one
+ * space apart, into `out` (`size` bytes, always ended by a '\0'; a word
+ * that does not fit is left out whole). What user space is shown as the
+ * boot options (initk, the System Monitor), so an option that was
+ * ignored is never read as in effect. Returns the length written. */
+size_t boot_policy_options_in_effect(enum boot_policy built, const char *cmdline, char *out,
+                                     size_t size);
+
 /* --------------------------------------------------------- the files -- */
 
 enum boot_file_class { BOOT_FILE_OPTIONAL, BOOT_FILE_CRITICAL };

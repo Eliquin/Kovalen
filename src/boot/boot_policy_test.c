@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include "boot/boot_policy.h"
 #include "boot/verified_boot.h"
+#include "boot/boot_info.h"
 #include "boot/efi_vars.h"
 #include "mm/kheap.h"
 #include "lib/blake2b.h"
@@ -146,6 +147,68 @@ KTEST(boot_policy_is_chosen_at_build_and_only_tightened_at_boot)
     /* This kernel - the test ISO's - is a development build. */
     KCHECK_EQ(boot_policy_built(), BOOT_POLICY_DEVELOPMENT);
     KCHECK(strcmp(boot_policy_name(BOOT_POLICY_RELEASE), "release") == 0);
+}
+
+/* PLAN.md K155: a release build ignores the boot options that weaken a
+ * protection; a development build takes them; the gates nvme=rw and
+ * usbdisk=rw are taken by both. */
+KTEST(boot_policy_release_ignores_the_options_that_weaken)
+{
+    static const char *const weakening[] = {
+        "iommu=off", "iommu=lax", "intremap=off", "securityk=off", "securityd=off",
+        "service.securityk=off",
+    };
+    char line[96];
+    bool ignored;
+    for (size_t i = 0; i < sizeof weakening / sizeof weakening[0]; i++) {
+        const char *w = weakening[i];
+        bool listed = false;
+        for (size_t j = 0; boot_policy_weakening[j] != NULL; j++)
+            listed |= strcmp(boot_policy_weakening[j], w) == 0;
+        KCHECK(listed);
+        ksnprintf(line, sizeof line, "quiet %s nvme=rw", w);
+        KCHECK(!boot_policy_takes_weakening(BOOT_POLICY_RELEASE, line, w, &ignored));
+        KCHECK(ignored);                        /* said, never done */
+        KCHECK(boot_policy_takes_weakening(BOOT_POLICY_DEVELOPMENT, line, w, &ignored));
+        KCHECK(!ignored);
+        /* Not given: not taken, nothing to say. */
+        KCHECK(!boot_policy_takes_weakening(BOOT_POLICY_RELEASE, "quiet", w, &ignored));
+        KCHECK(!ignored);
+        KCHECK(!boot_policy_takes_weakening(BOOT_POLICY_DEVELOPMENT, NULL, w, &ignored));
+        KCHECK(!ignored);
+    }
+    /* The gates are never in the list: they work on both builds. */
+    for (size_t j = 0; boot_policy_weakening[j] != NULL; j++) {
+        KCHECK(strcmp(boot_policy_weakening[j], "nvme=rw") != 0);
+        KCHECK(strcmp(boot_policy_weakening[j], "usbdisk=rw") != 0);
+    }
+
+    /* What user space is shown: a release build leaves the ignored ones
+     * out, keeps the gates and everything else; development shows all. */
+    const char *given = "quiet  iommu=off nvme=rw intremap=off msi=off usbdisk=rw "
+                        "securityk=off securityd=off service.securityk=off iommu=lax";
+    char out[160];
+    size_t n = boot_policy_options_in_effect(BOOT_POLICY_RELEASE, given, out, sizeof out);
+    KCHECK_STR_EQ(out, "quiet nvme=rw msi=off usbdisk=rw");
+    KCHECK_EQ(n, strlen(out));
+    KCHECK(boot_cmdline_contains(out, "nvme=rw") && boot_cmdline_contains(out, "usbdisk=rw"));
+    boot_policy_options_in_effect(BOOT_POLICY_DEVELOPMENT, given, out, sizeof out);
+    KCHECK_STR_EQ(out, "quiet iommu=off nvme=rw intremap=off msi=off usbdisk=rw "
+                       "securityk=off securityd=off service.securityk=off iommu=lax");
+    /* A whole word only: "iommu=offx" is not iommu=off (and not dropped). */
+    boot_policy_options_in_effect(BOOT_POLICY_RELEASE, "iommu=offx", out, sizeof out);
+    KCHECK_STR_EQ(out, "iommu=offx");
+    /* Too small: words that don't fit are left out whole, never cut. */
+    KCHECK_EQ(boot_policy_options_in_effect(BOOT_POLICY_RELEASE, "nvme=rw usbdisk=rw", out, 12),
+              7u);
+    KCHECK_STR_EQ(out, "nvme=rw");
+    KCHECK_EQ(boot_policy_options_in_effect(BOOT_POLICY_RELEASE, NULL, out, sizeof out), 0u);
+    KCHECK(out[0] == '\0');
+
+    /* This kernel - the test ISO's - is a development build: the real
+     * helper takes what the command line has. */
+    KCHECK_EQ(boot_policy_built(), BOOT_POLICY_DEVELOPMENT);
+    KCHECK_EQ(boot_weakening_option("iommu=off"), boot_cmdline_has("iommu=off"));
 }
 
 KTEST(boot_policy_knows_the_critical_files)

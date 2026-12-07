@@ -42,7 +42,9 @@
  *     still use the address the DMA API returns, never assume it.
  *   - "iommu=off" on the kernel command line: no unit is touched at all.
  *     "iommu=lax": devices nobody claimed keep passthrough (for finding
- *     out whether a problem on real hardware is the lockdown).
+ *     out whether a problem on real hardware is the lockdown). Both, and
+ *     "intremap=off", only on a development kernel: a release kernel
+ *     ignores them (boot_weakening_option, PLAN.md K155).
  *   - INTERRUPT REMAPPING (K60, iommu_ir.h): where a unit can remap
  *     interrupts (and "intremap=off" is not given), iommu_init gives it an
  *     empty remapping table through the invalidation queue, but leaves
