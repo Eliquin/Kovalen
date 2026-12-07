@@ -4,3 +4,4 @@ kovalen.iso
 firmware/
 shim/
 keys/
+__pycache__/
