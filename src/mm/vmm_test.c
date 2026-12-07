@@ -12,6 +12,7 @@
 #include "arch/x86_64/probe.h"
 #include "arch/x86_64/user_mode.h"
 #include "arch/x86_64/paging.h"
+#include "arch/x86_64/cpu.h"
 #include "lib/errno.h"
 #include "lib/string.h"
 #include "test/ktest.h"
@@ -30,6 +31,38 @@ static uint64_t free_pages_now(void)
     struct pmm_stats stats;
     pmm_get_stats(&stats);
     return stats.free_pages;
+}
+
+/*
+ * Touch the user half as the kernel space sees it. A kernel thread keeps
+ * the page tables of whatever program ran last on its processor (lazy TLB,
+ * sched.c), where TEST_LOWER_VA may be that program's memory - so load the
+ * kernel's, and stay on this processor while the access runs.
+ */
+static int kernel_space_write(uint64_t value, bool user_window)
+{
+    uint64_t flags = irq_save();
+    vmm_activate(NULL);
+    if (user_window)
+        user_access_begin();
+    int err = probe_write_u64((void *)TEST_LOWER_VA, value);
+    if (user_window)
+        user_access_end();
+    irq_restore(flags);
+    return err;
+}
+
+static int kernel_space_read(uintptr_t va, uint64_t *value, bool user_window)
+{
+    uint64_t flags = irq_save();
+    vmm_activate(NULL);
+    if (user_window)
+        user_access_begin();
+    int err = probe_read_u64((void *)va, value);
+    if (user_window)
+        user_access_end();
+    irq_restore(flags);
+    return err;
 }
 
 KTEST(vmm_kernel_sections_have_exact_permissions)
@@ -79,7 +112,7 @@ KTEST(vmm_unmapped_memory_faults_safely)
 {
     uint64_t value;
     KCHECK_EQ(probe_read_u64((void *)0x10, &value), -EFAULT);           /* null page */
-    KCHECK_EQ(probe_read_u64((void *)TEST_LOWER_VA, &value), -EFAULT);  /* user half */
+    KCHECK_EQ(kernel_space_read(TEST_LOWER_VA, &value, false), -EFAULT);  /* user half */
     /* A non-canonical address causes a general protection fault rather
      * than a page fault; the probe must handle that too. */
     KCHECK_EQ(probe_read_u64((void *)0x0000900000000000ull, &value), -EFAULT);
@@ -113,10 +146,8 @@ KTEST(vmm_map_and_unmap_page)
     /* It's a USER page: with SMAP the kernel may only touch it inside an
      * explicit user_access_begin/end window. */
     if (cpu_has_smap())     /* outside the window: refused by the CPU */
-        KCHECK_EQ(probe_write_u64((void *)TEST_LOWER_VA, 1), -EFAULT);
-    user_access_begin();
-    int written = probe_write_u64((void *)TEST_LOWER_VA, 0xFEEDFACE);
-    user_access_end();
+        KCHECK_EQ(kernel_space_write(1, false), -EFAULT);
+    int written = kernel_space_write(0xFEEDFACE, true);
     KCHECK_EQ(written, 0);
     KCHECK_EQ(*(uint64_t *)phys_to_virt(page), 0xFEEDFACE);   /* same RAM */
 
@@ -127,9 +158,7 @@ KTEST(vmm_map_and_unmap_page)
     KCHECK_EQ(vmm_unmap_page(k, TEST_LOWER_VA, &old), 0);
     KCHECK_EQ(old, page);
     uint64_t value;
-    user_access_begin();
-    int read = probe_read_u64((void *)TEST_LOWER_VA, &value);
-    user_access_end();
+    int read = kernel_space_read(TEST_LOWER_VA, &value, true);
     KCHECK_EQ(read, -EFAULT);
     KCHECK_EQ(vmm_unmap_page(k, TEST_LOWER_VA, NULL), -ENOENT);
 

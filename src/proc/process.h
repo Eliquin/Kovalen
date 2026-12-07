@@ -94,7 +94,10 @@ struct shm;
  * loop of SYS_SHM_MAP could otherwise eat the kernel's RAM. These caps
  * bound what any one process can make the kernel spend on its behalf.
  */
-#define PROCESS_MAPPED_LIMIT_PAGES (4 * PROCESS_MEMORY_LIMIT_PAGES)  /* 1 GiB */
+/* 2 GiB: room for a 1 GiB file mapped whole beside everything else a
+ * program maps (the Foundation's stress test); at most about 4 MiB of
+ * page tables if every page is touched. */
+#define PROCESS_MAPPED_LIMIT_PAGES (8 * PROCESS_MEMORY_LIMIT_PAGES)
 #define PROCESS_MAX_REGIONS        1024
 /*
  * Process-count limits. Every process - running, or a zombie whose exit
@@ -154,6 +157,9 @@ struct vm_region {
                                        and the file's rights)              */
     enum region_kind   kind;
     bool               shared;      /* REGION_FILE: a shared mapping        */
+    bool               image;       /* REGION_FILE: part of the program's
+                                       own image (K90) - fixed, like
+                                       REGION_IMAGE                        */
     bool               charged;     /* its pages are committed
                                        (mm/user_memory.h)                  */
     uint64_t           mapping_id;  /* the same for every piece of one
@@ -190,6 +196,9 @@ struct process {
     bool               command_line_cut;
 
     struct address_space *space;    /* NULL once the process has exited     */
+    /* The program file its image is mapped from, open with writing denied
+     * (exec_policy_open_image); closed with its memory. NULL if none. */
+    struct vfs_file   *image_file;
     struct thread     *thread;      /* its FIRST thread (we hold its handle) */
 
     /* Its threads (struct thread, process_node) that have not left it
@@ -641,6 +650,13 @@ int  process_map_fixed(struct process *p, uintptr_t start, size_t pages,
 int  process_write_memory(struct process *p, uintptr_t address, const void *data,
                           size_t size);
 void process_free_all_memory(struct process *p);
+/* Part of a program's image mapped from its file's page cache (debt K90,
+ * proc/elf_file.c): `pages` whole pages from page `file_page` of `file`,
+ * at `start`, with vmm_flags' rights (VMM_WRITE: private, copied on the
+ * first write; VMM_EXEC: executable). Fixed like REGION_IMAGE. 0 or an
+ * error, with nothing changed. */
+int process_map_image_file(struct process *p, uintptr_t start, size_t pages,
+                           unsigned vmm_flags, struct vfs_file *file, uint64_t file_page);
 
 /* --- for the scheduler --- */
 struct address_space *process_address_space(struct process *p);

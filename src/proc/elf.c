@@ -49,15 +49,16 @@ struct elf64_program_header {
 #define PF_X         1
 #define PF_W         2
 
-int elf_check(const void *image, size_t size, struct elf_info *info)
+/* The file header: an x86-64 executable whose program header table lies
+ * inside a file of `size` bytes. Its table's place and size on success. */
+static int check_header(const void *header, uint64_t size, uint64_t *table_offset,
+                        uint64_t *table_size)
 {
-    const uint8_t *bytes = image;
     if (size < sizeof(struct elf64_header))
         return -ENOEXEC;
-
     /* Copy the header out: the image might not be suitably aligned. */
     struct elf64_header h;
-    memcpy(&h, bytes, sizeof h);
+    memcpy(&h, header, sizeof h);
     if (memcmp(h.e_ident, "\x7f" "ELF", 4) != 0 || h.e_ident[4] != ELFCLASS64 ||
         h.e_ident[5] != ELFDATA2LSB || h.e_type != ET_EXEC || h.e_machine != EM_X86_64 ||
         h.e_phentsize != sizeof(struct elf64_program_header) ||
@@ -66,17 +67,36 @@ int elf_check(const void *image, size_t size, struct elf_info *info)
 
     /* The program header table must lie inside the file. Written so it
      * can't overflow: e_phnum * 56 is small, e_phoff is checked first. */
-    uint64_t table_size = (uint64_t)h.e_phnum * sizeof(struct elf64_program_header);
-    if (h.e_phoff > size || table_size > size - h.e_phoff)
+    uint64_t length = (uint64_t)h.e_phnum * sizeof(struct elf64_program_header);
+    if (h.e_phoff > size || length > size - h.e_phoff)
         return -ENOEXEC;
+    *table_offset = h.e_phoff;
+    *table_size = length;
+    return 0;
+}
 
+int elf_header_table(const void *header, size_t header_size, uint64_t file_size,
+                     uint64_t *table_offset, uint64_t *table_size)
+{
+    if (header_size < sizeof(struct elf64_header))
+        return -ENOEXEC;
+    return check_header(header, file_size, table_offset, table_size);
+}
+
+/* The segments, from the header and its table (already found inside the
+ * file by check_header). */
+static int check_segments(const void *header, const uint8_t *table, uint64_t size,
+                          struct elf_info *info)
+{
+    struct elf64_header h;
+    memcpy(&h, header, sizeof h);
     info->entry = h.e_entry;
     info->segment_count = 0;
     bool entry_ok = false;
 
     for (uint16_t i = 0; i < h.e_phnum; i++) {
         struct elf64_program_header ph;
-        memcpy(&ph, bytes + h.e_phoff + i * sizeof ph, sizeof ph);
+        memcpy(&ph, table + i * sizeof ph, sizeof ph);
 
         /* Programs that need a "dynamic linker" (shared libraries) are
          * not supported: all our programs are linked statically. */
@@ -129,6 +149,27 @@ int elf_check(const void *image, size_t size, struct elf_info *info)
     if (info->segment_count == 0 || !entry_ok)
         return -ENOEXEC;
     return 0;
+}
+
+int elf_check(const void *image, size_t size, struct elf_info *info)
+{
+    uint64_t table_offset, table_size;
+    int err = check_header(image, size, &table_offset, &table_size);
+    if (err < 0)
+        return err;
+    return check_segments(image, (const uint8_t *)image + table_offset, size, info);
+}
+
+int elf_check_parts(const void *header, size_t header_size, const void *table,
+                    size_t table_size, uint64_t file_size, struct elf_info *info)
+{
+    uint64_t offset, length;
+    int err = elf_header_table(header, header_size, file_size, &offset, &length);
+    if (err < 0)
+        return err;
+    if (table_size != length)
+        return -ENOEXEC;
+    return check_segments(header, table, file_size, info);
 }
 
 int elf_load(struct process *p, const void *image, size_t size, uint64_t *entry_out)

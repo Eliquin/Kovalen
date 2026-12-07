@@ -1866,6 +1866,15 @@ static int fat_open(struct filesystem *fs, const char *path, unsigned flags,
         }
     }
     n->owner = owner;
+    if (emptied) {
+        file->node = n;
+        file->type = n->type;
+        err = vfs_take_write_access(file);
+        if (err < 0) {
+            node_put(n);
+            return err;
+        }
+    }
     if (emptied && (n->de.size > 0 || entry_cluster(&n->de))) {
         err = resize(v, n, 0);
         if (err < 0) {

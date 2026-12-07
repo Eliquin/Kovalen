@@ -110,6 +110,8 @@ struct vfs_file {
     unsigned           flags;           /* FILE_READ / FILE_WRITE / ...      */
     struct mutex       lock;            /* protects position                 */
     uint64_t           position;        /* files: byte offset; dirs: cookie  */
+    bool               write_access;    /* counted in the write-access table
+                                         * (vfs_deny_write): this open writes */
     char              *dir_path;        /* directories: their full path, so
                                          * vfs_readdir can show a mount point
                                          * as what is mounted there (NULL if
@@ -147,6 +149,22 @@ bool vfs_mount_at_index(size_t n, char *path_out, struct filesystem **fs_out);
 /* Files. vfs_open returns a new reference (drop it with vfs_close). */
 int  vfs_open(const char *path, unsigned flags, struct vfs_file **out);
 void vfs_close(struct vfs_file *file);
+
+/*
+ * A running program's file can't be written (debt K90): its pages are
+ * mapped from the file's page cache, so a write would change the code of
+ * a program already checked and running. vfs_deny_write marks `file`'s
+ * file as such - -ETXTBSY if it is open for writing now - and while it is
+ * marked, opening it for writing fails with -ETXTBSY (root included).
+ * Every deny is undone by one vfs_allow_write. Read-only file systems
+ * need nothing (0). -ENOMEM if the table is full.
+ */
+int  vfs_deny_write(struct vfs_file *file);
+void vfs_allow_write(struct vfs_file *file);
+/* For a driver whose open empties the file (FILE_TRUNCATE): call it with
+ * file->node and file->type set, before emptying. -ETXTBSY while the file
+ * runs; vfs_open gives it back if the open fails afterwards. */
+int vfs_take_write_access(struct vfs_file *file);
 long vfs_read(struct vfs_file *file, void *buffer, size_t size);
 long vfs_write(struct vfs_file *file, const void *buffer, size_t size);
 /* At an explicit offset, without moving the position. */
@@ -184,7 +202,8 @@ int  vfs_sync_all(void);
  * block_sync), or the errors of finding it. What a saver that must know
  * its data is safe calls. */
 int  vfs_sync_path(const char *path);
-/* Unmount everything (shutdown). Returns the number that failed. */
+/* Unmount everything (shutdown). Returns how many writable volumes stay
+ * mounted because they are in use (read-only ones in use are normal). */
 int  vfs_unmount_all(void);
 
 /* Run fn(fs, arg) on the filesystem mounted exactly at `mount_path`, with

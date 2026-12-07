@@ -3,12 +3,13 @@
  * S4 and S10 (PLAN.md section 5). Four parts, one file each:
  *
  *   policy.c    EXECUTION CONTROL (S3). Every program start goes through
- *               exec_policy_load(): the program file is opened ONCE, the
- *               file system it is really on decides whether it may run
- *               (the read-only boot image /bin, or a place root allowed
- *               on the disk it allowed it on), and the bytes are read
- *               from that same open file - so nothing can be swapped in
- *               between the check and the load.
+ *               exec_policy_open_image(): the program file is opened
+ *               ONCE, the file system it is really on decides whether it
+ *               may run (the read-only boot image /bin, or a place root
+ *               allowed on the disk it allowed it on), and the bytes are
+ *               mapped from that same open file, which nobody may write
+ *               while the program runs - so nothing can be swapped in
+ *               between the check and the load, or after it.
  *   store.c     THE SECURITY STORE: the folder on the system disk with the
  *               account store, the execution policy and the security log
  *               (Kovalen/System). Only the security service - and the
@@ -62,13 +63,19 @@ struct filesystem;
 /* --------------------------------------------------------- policy.c -- */
 
 /*
- * The program loader's only way to read a program file (proc/process.c).
+ * The program loader's only way to open a program file (proc/process.c).
  * `path` is absolute and normalised. Opens it as the calling thread,
- * checks that it is in a trusted place, and reads it whole into a new
- * kmalloc'd buffer (at most `max_size` bytes). 0, -EUNTRUSTED (logged),
- * -EISDIR, -EFBIG, or the file system's error.
+ * checks that it is in a trusted place, and returns that same open with
+ * writing to the file denied (vfs_deny_write: what was checked is what
+ * gets mapped and runs, debt K90) and its size (at most `max_size`).
+ * 0, -EUNTRUSTED (logged), -EISDIR, -EFBIG, -ETXTBSY (open for writing
+ * now), or the file system's error. exec_policy_close_image undoes it,
+ * when the program's memory is gone.
  */
-int  exec_policy_load(const char *path, size_t max_size, void **image_out, size_t *size_out);
+struct vfs_file;
+int  exec_policy_open_image(const char *path, uint64_t max_size, struct vfs_file **file_out,
+                            uint64_t *size_out);
+void exec_policy_close_image(struct vfs_file *file);
 /* Would a program at `path` (absolute) be allowed to run? 0 or
  * -EUNTRUSTED, or why it can't be found. Logs nothing. */
 int  exec_policy_check(const char *path);

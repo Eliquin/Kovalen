@@ -691,8 +691,11 @@ int page_cache_fault(struct page_cache *pc, struct vm_region *r, uintptr_t va, b
     if (write && !r->shared) {
         err = map_private_copy(pc, r, va, cp);
     } else {
+        /* Executable only for a program's own text (K90): SYS_MEMORY
+         * never maps a file executable (K92). */
         unsigned map_flags = VMM_USER | VMM_SHARED |
-                             (r->shared && (r->prot & MEMORY_WRITE) ? VMM_WRITE : 0);
+                             (r->shared && (r->prot & MEMORY_WRITE) ? VMM_WRITE : 0) |
+                             (r->image && (r->prot & MEMORY_EXEC) ? VMM_EXEC : 0);
         err = vmm_map_page(r->space, va, cp->frame, map_flags);
         if (err == 0) {
             cp->mapcount++;

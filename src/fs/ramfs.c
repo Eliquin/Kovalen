@@ -190,6 +190,11 @@ static int ramfs_open(struct filesystem *fs, const char *path, unsigned flags,
         return -EEXIST;
     }
     if ((flags & FILE_TRUNCATE) && n->type == FILE_TYPE_FILE) {
+        file->node = n;
+        file->type = n->type;
+        int busy = vfs_take_write_access(file);
+        if (busy < 0)
+            return busy;
         free_pages_from(r, n, 0);
         n->size = 0;
         n->modified = now();

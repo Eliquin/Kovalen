@@ -15,9 +15,10 @@
  * becomes a built-in trusted place that only root can write.)
  *
  * WHY THE CHECK IS ON THE OPEN FILE
- * exec_policy_load() opens the program once and asks THAT open file which
- * file system it is on - its type ("bootfs") and its disk ("sata0p1",
- * "usb0"). The bytes are then read from the same open file. Checking a
+ * exec_policy_open_image() opens the program once and asks THAT open file
+ * which file system it is on - its type ("bootfs") and its disk
+ * ("sata0p1", "usb0"). The bytes are then mapped from the same open file,
+ * and nobody may write the file while the program runs (-ETXTBSY). Checking a
  * path and reading it again later would leave a moment in which someone
  * could unmount a trusted disk and mount their own stick at the same
  * place. The text of the path is matched against the allowed places as
@@ -26,7 +27,7 @@
  *
  * WHY THERE IS NO OTHER WAY IN
  * This is the only way a program's code gets into memory: process.c's
- * spawn is the only caller of elf_load(). A program can't make memory
+ * spawn is the only caller of elf_load_file(). A program can't make memory
  * executable itself: SYS_MEMORY_MAP and shared memory are always
  * non-executable (W^X, NX) - the KTESTs check both.
  *
@@ -176,7 +177,8 @@ static void log_refusal(const char *path, const struct filesystem *fs)
                    "trusted place", path, fs->type, device[0] ? " on " : "", device);
 }
 
-int exec_policy_load(const char *path, size_t max_size, void **image_out, size_t *size_out)
+int exec_policy_open_image(const char *path, uint64_t max_size, struct vfs_file **file_out,
+                           uint64_t *size_out)
 {
     struct vfs_file *file;
     int err = vfs_open(path, FILE_READ, &file);
@@ -200,31 +202,31 @@ int exec_policy_load(const char *path, size_t max_size, void **image_out, size_t
         err = -EISDIR;
     if (err == 0 && info.size > max_size)
         err = -EFBIG;
-    uint8_t *data = NULL;
-    size_t size = (size_t)info.size;
+    /* From here until the program ends, nobody writes the file: what was
+     * checked is what runs (debt K90). The size is read again under the
+     * deny - a writer that closed in between may have changed it. */
+    if (err == 0)
+        err = vfs_deny_write(file);
     if (err == 0) {
-        data = kmalloc(size > 0 ? size : 1);
-        if (data == NULL)
-            err = -ENOMEM;
+        err = vfs_fstat(file, &info);
+        if (err == 0 && info.size > max_size)
+            err = -EFBIG;
+        if (err < 0)
+            vfs_allow_write(file);
     }
-    size_t got = 0;
-    while (err == 0 && got < size) {
-        long n = vfs_read(file, data + got, size - got);
-        if (n < 0)
-            err = (int)n;
-        else if (n == 0)
-            break;                      /* it became shorter meanwhile */
-        else
-            got += (size_t)n;
-    }
-    vfs_close(file);
     if (err < 0) {
-        kfree(data);
+        vfs_close(file);
         return err;
     }
-    *image_out = data;
-    *size_out = got;
+    *file_out = file;
+    *size_out = info.size;
     return 0;
+}
+
+void exec_policy_close_image(struct vfs_file *file)
+{
+    vfs_allow_write(file);
+    vfs_close(file);
 }
 
 int exec_policy_check(const char *path)

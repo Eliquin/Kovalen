@@ -41,6 +41,7 @@ static inline const char *error_name(int err)
     case ENOMEM: return "out of memory";
     case EFAULT: return "bad address";
     case EBUSY:  return "busy";
+    case ETXTBSY: return "a running program";
     case EEXIST: return "already exists";
     case EINVAL: return "invalid argument";
     case ENOSPC: return "no space left";

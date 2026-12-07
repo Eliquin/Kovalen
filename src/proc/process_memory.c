@@ -43,6 +43,7 @@
  * cache evicts pages from mappings of any process under its own lock.
  */
 #include "proc/process.h"
+#include "security/security.h"
 #include "proc/shm.h"
 #include "abi/memory.h"
 #include "fs/vfs.h"
@@ -102,10 +103,10 @@ void process_memory_account(struct process *p, int64_t private_delta, int64_t ma
 }
 
 /* Regions SYS_MEMORY may unmap, protect and advise: not the program's own
- * image and main stack. */
-static bool changeable_kind(enum region_kind kind)
+ * image (copied or mapped from its file) and main stack. */
+static bool changeable(const struct vm_region *r)
 {
-    return kind != REGION_IMAGE && kind != REGION_STACK;
+    return r->kind != REGION_IMAGE && r->kind != REGION_STACK && !r->image;
 }
 
 /* Insert keeping the list sorted by start address. */
@@ -151,7 +152,7 @@ static bool touches_fixed_regions(struct process *p, uintptr_t start, uintptr_t 
 {
     list_for_each(node, &p->regions) {
         struct vm_region *r = list_entry(node, struct vm_region, node);
-        if (start < region_end(r) && r->start < end && !changeable_kind(r->kind))
+        if (start < region_end(r) && r->start < end && !changeable(r))
             return true;
     }
     return false;
@@ -420,7 +421,7 @@ static bool mergeable(const struct vm_region *a, const struct vm_region *b)
            a->max_prot == b->max_prot && a->shared == b->shared &&
            a->charged == b->charged && a->mapping_id == b->mapping_id &&
            a->shm == b->shm && a->cache == b->cache && a->offset + a->pages == b->offset &&
-           changeable_kind(a->kind);
+           a->image == b->image && changeable(a);
 }
 
 /* Merge r with the region after it if they are alike. */
@@ -565,6 +566,33 @@ int process_map_fixed(struct process *p, uintptr_t start, size_t pages,
     return err;
 }
 
+int process_map_image_file(struct process *p, uintptr_t start, size_t pages,
+                           unsigned vmm_flags, struct vfs_file *file, uint64_t file_page)
+{
+    uint32_t prot = prot_of_vmm(vmm_flags);
+    struct region_spec spec = {
+        .start = start, .pages = pages, .prot = prot, .max_prot = prot,
+        .kind = REGION_FILE, .shared = false, .offset = file_page,
+        /* Writable data is copied on its first write: those pages are
+         * the program's own, promised like any other. */
+        .charged = (prot & MEMORY_WRITE) != 0,
+    };
+    int err = page_cache_get(file, &spec.cache);
+    if (err < 0)
+        return err;
+    mutex_lock(&p->memory_lock);
+    struct vm_region *region = NULL;
+    err = p->space != NULL ? add_region(p, &spec, 0, &region) : -EINVAL;
+    if (err == 0) {
+        region->image = true;
+        page_cache_attach(spec.cache, region, NULL);
+    }
+    mutex_unlock(&p->memory_lock);
+    if (err < 0)
+        page_cache_put(spec.cache);
+    return err;
+}
+
 /* The largest single request of SYS_MEMORY_MAP, to keep page counts far
  * from overflowing. */
 #define MAP_MAX_BYTES (1ull << 30)
@@ -612,7 +640,7 @@ int process_unmap(struct process *p, uintptr_t address)
     int err = -EINVAL;
     struct vm_region *first = find_region(p, address);
     /* The program's own image and stack can't be unmapped. */
-    if (first != NULL && first->start == address && changeable_kind(first->kind)) {
+    if (first != NULL && first->start == address && changeable(first)) {
         uint64_t id = first->mapping_id;
         list_for_each_safe(node, &p->regions) {
             struct vm_region *r = list_entry(node, struct vm_region, node);
@@ -999,5 +1027,10 @@ void process_free_all_memory(struct process *p)
     __atomic_store_n(&p->private_pages, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&p->mapped_pages, 0, __ATOMIC_RELAXED);
     KASSERT(p->committed_pages == 0 && p->region_count == 0 && p->reserved_pages == 0);
+    struct vfs_file *image = p->image_file;
+    p->image_file = NULL;
     mutex_unlock(&p->memory_lock);
+    /* Nothing maps the program file any more: it may be written again. */
+    if (image != NULL)
+        exec_policy_close_image(image);
 }

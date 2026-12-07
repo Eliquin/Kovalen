@@ -74,6 +74,21 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     image_start = copy;
     image_size = size;
     mapped_count = 0;
+    /* The loader that reads only the header and its table (elf_file.c)
+     * must decide exactly as the whole-file check does. */
+    struct elf_info whole, parts;
+    memset(&whole, 0, sizeof whole);   /* unused entries and padding compare equal */
+    memset(&parts, 0, sizeof parts);
+    int whole_err = elf_check(copy, size, &whole);
+    int parts_err = -ENOEXEC;
+    uint64_t table_offset, table_size;
+    if (elf_header_table(copy, size < ELF_HEADER_SIZE ? size : ELF_HEADER_SIZE, size,
+                         &table_offset, &table_size) == 0)
+        parts_err = elf_check_parts(copy, ELF_HEADER_SIZE, copy + table_offset,
+                                    (size_t)table_size, size, &parts);
+    if (whole_err != parts_err ||
+        (whole_err == 0 && memcmp(&whole, &parts, sizeof whole) != 0))
+        panic("the two ways of checking an ELF file disagree");
     uint64_t entry;
     if (elf_load(NULL, copy, size, &entry) == 0) {
         bool ok = false;

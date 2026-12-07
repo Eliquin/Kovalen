@@ -587,7 +587,7 @@ bool vfs_bind_at_index(size_t n, char *path_out, char *target_out)
 
 int vfs_unmount_all(void)
 {
-    int failures = 0;
+    int failures = 0;                   /* tries that failed */
     /* Deepest first: later mounts can be inside earlier ones. */
     for (;;) {
         char path[FILE_PATH_MAX];
@@ -615,7 +615,108 @@ int vfs_unmount_all(void)
         }
     }
     vfs_sync_all();
-    return failures;
+    /* What stays mounted. A read-only volume in use is no loss - it has
+     * nothing to write - and is normal: the programs still running (at
+     * least process 1, at shutdown) are mapped from their files on the
+     * boot image (debt K90). A writable one is reported. */
+    int busy = 0;
+    mutex_lock(&mount_lock);
+    for (size_t i = 1; i < mount_count; i++) {
+        if (!mounts[i].fs->read_only) {
+            kprintf("vfs: %s is still in use; its data is written, it stays mounted\n",
+                    mounts[i].path);
+            busy++;
+        }
+    }
+    mutex_unlock(&mount_lock);
+    return busy;
+}
+
+/* ------------------------------------------------- write access (K90) -- */
+
+/*
+ * One entry per file that is open for writing or is a running program's
+ * image: count > 0 is the number of opens that write it, count < 0 the
+ * number of programs running from it. Files are told apart like the page
+ * cache does (fs, node: every open of a FAT, ramfs or bootfs file has the
+ * same node; exFAT and NTFS are read-only and never listed).
+ */
+#define WRITE_ACCESS_MAX 256
+
+static struct write_access {
+    struct filesystem *fs;
+    void              *node;
+    int32_t            count;
+} write_access[WRITE_ACCESS_MAX];
+static struct spinlock write_access_lock = SPINLOCK_INIT("write access");
+
+/* The entry for (fs, node), or a free one if `make`; NULL if none. Lock held. */
+static struct write_access *write_access_find(struct filesystem *fs, void *node, bool make)
+{
+    struct write_access *free_entry = NULL;
+    for (size_t i = 0; i < WRITE_ACCESS_MAX; i++) {
+        struct write_access *w = &write_access[i];
+        if (w->count != 0 && w->fs == fs && w->node == node)
+            return w;
+        if (w->count == 0 && free_entry == NULL)
+            free_entry = w;
+    }
+    if (!make || free_entry == NULL)
+        return NULL;
+    free_entry->fs = fs;
+    free_entry->node = node;
+    return free_entry;
+}
+
+/* +1 (an open that writes) or -1 (a running program); -ETXTBSY if the
+ * other kind holds the file, -ENOMEM if the table is full. */
+static int write_access_add(struct vfs_file *file, int delta)
+{
+    if (file->fs->read_only || file->type != FILE_TYPE_FILE)
+        return 0;
+    spin_lock(&write_access_lock);
+    struct write_access *w = write_access_find(file->fs, file->node, true);
+    int err = 0;
+    if (w == NULL)
+        err = -ENOMEM;
+    else if ((delta > 0 && w->count < 0) || (delta < 0 && w->count > 0))
+        err = -ETXTBSY;
+    else
+        w->count += delta;
+    spin_unlock(&write_access_lock);
+    return err;
+}
+
+static void write_access_drop(struct vfs_file *file, int delta)
+{
+    if (file->fs->read_only || file->type != FILE_TYPE_FILE)
+        return;
+    spin_lock(&write_access_lock);
+    struct write_access *w = write_access_find(file->fs, file->node, false);
+    KASSERT(w != NULL && (delta > 0 ? w->count > 0 : w->count < 0));
+    if (w != NULL)
+        w->count -= delta;
+    spin_unlock(&write_access_lock);
+}
+
+int vfs_deny_write(struct vfs_file *file)
+{
+    return write_access_add(file, -1);
+}
+
+void vfs_allow_write(struct vfs_file *file)
+{
+    write_access_drop(file, -1);
+}
+
+int vfs_take_write_access(struct vfs_file *file)
+{
+    if (file->write_access)
+        return 0;
+    int err = write_access_add(file, +1);
+    if (err == 0)
+        file->write_access = true;
+    return err;
 }
 
 /* ----------------------------------------------------------- open files -- */
@@ -624,6 +725,8 @@ static void file_destroy(struct kobject *object)
 {
     struct vfs_file *file = vfs_file_from_object(object);
     struct filesystem *fs = file->fs;
+    if (file->write_access)
+        write_access_drop(file, +1);
     /* The last handle to this open is gone: what shared mappings of the
      * file changed is written now (mm/page_cache.h), before the lock. */
     if (file->type == FILE_TYPE_FILE) {
@@ -696,12 +799,18 @@ int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
             err = -ENOTDIR;
         else if (is_dir && (flags & (FILE_WRITE | FILE_TRUNCATE)))
             err = -EISDIR;
+        /* Not a running program's file (K90). A driver that empties the
+         * file on open takes this itself, before it empties anything. */
+        else if (!is_dir && writes(flags))
+            err = vfs_take_write_access(file);
         if (err < 0) {
             fs->ops->close(file);
             fs->open_files--;
         }
     }
     mutex_unlock(&fs->lock);
+    if (err < 0 && file->write_access)
+        write_access_drop(file, +1);
     if (err < 0) {
         kfree(file);
         release(fs);

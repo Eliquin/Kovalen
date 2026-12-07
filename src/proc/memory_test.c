@@ -220,6 +220,10 @@ KTEST(running_out_of_ram_at_first_touch_ends_only_that_program)
 KTEST(running_out_of_ram_ends_the_biggest_program_instead)
 {
     struct mem_snapshot before, after;
+    /* The test empties the page cache below, and programs' files live in
+     * it (K90): empty it for both counts, or the "after" one has the
+     * pages of whatever ran before this test free. */
+    page_cache_reclaim(SIZE_MAX);
     mem_snapshot_now(&before);
     const char *go = "/tmp/maptest-go";
     vfs_unlink(go);
@@ -255,6 +259,8 @@ KTEST(running_out_of_ram_ends_the_biggest_program_instead)
     KCHECK_EQ(code, 0);                 /* the toucher went on */
     KCHECK_EQ(big_code, EXIT_KILLED);   /* the biggest was ended */
     KCHECK_EQ(s1.out_of_memory, s0.out_of_memory + 1);
+    KCHECK(mem_settle(before.threads, 10000, &after));
+    page_cache_reclaim(SIZE_MAX);       /* maptest's own pages, now unused */
     KCHECK(mem_settle_like(&before, 10000, &after));
     KCHECK_EQ(after.comparable_pages, before.comparable_pages);
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);

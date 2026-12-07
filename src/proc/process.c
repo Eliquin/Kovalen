@@ -400,11 +400,12 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
         err = cred_check(&cred, &info, ACCESS_READ | ACCESS_EXEC);
     if (err < 0)
         return err;
-    void *image;
-    size_t image_size;
-    /* S3: only from a trusted place (security/policy.c), read from the
-     * same open file the check looked at. */
-    err = exec_policy_load(path, PROGRAM_FILE_MAX, &image, &image_size);
+    struct vfs_file *image;
+    uint64_t image_size;
+    /* S3: only from a trusted place (security/policy.c), mapped from the
+     * same open file the check looked at, which nobody may write while
+     * the program runs (K90). */
+    err = exec_policy_open_image(path, PROGRAM_FILE_MAX, &image, &image_size);
     if (err < 0)
         return err == -EISDIR || err == -EFBIG ? -ENOEXEC : err;
 
@@ -412,9 +413,10 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
     const char *name = strrchr(path, '/') + 1;
     struct process *p = process_allocate(name);
     if (p == NULL) {
-        kfree(image);
+        exec_policy_close_image(image);
         return -ENOMEM;
     }
+    p->image_file = image;              /* closed with its memory */
 
     strlcpy(p->cwd, cwd, sizeof p->cwd);
     strlcpy(p->path, path, sizeof p->path);
@@ -434,8 +436,7 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
     random_bytes(random, sizeof random);
     p->stack_top = USER_STACK_TOP - (random[0] % ASLR_STACK_PAGES) * PAGE_SIZE;
     p->map_base = USER_MAP_START + (random[1] % ASLR_MAP_PAGES) * PAGE_SIZE;
-    err = elf_load(p, image, image_size, &p->start_entry);
-    kfree(image);                       /* elf_load copied what it needs */
+    err = elf_load_file(p, image, image_size, &p->start_entry);
     if (err == 0)
         err = process_map_fixed(p, p->stack_top - USER_STACK_PAGES * PAGE_SIZE,
                                 USER_STACK_PAGES, VMM_WRITE, REGION_STACK);
