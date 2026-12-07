@@ -164,6 +164,10 @@ int  program_launch(const char *command_line);
 int  app_of_process(int64_t pid);
 /* Collect programs that have finished; report crashes. */
 void apps_reap(void);
+/* Start the person's startup apps (startup.h); as our children (the
+ * session's desktop) or plainly (`desktop --run-startup`). How many
+ * started. */
+int  startup_apps_run(bool as_children);
 /* Recently started apps, newest first (for the Start menu). */
 int  apps_recent(int *out, int max);
 /* Pictures in /res, for the Start menu's search: name `index`, or NULL

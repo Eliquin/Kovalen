@@ -866,8 +866,13 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--stats") == 0) {
             stats = true;
+        } else if (strcmp(argv[i], "--run-startup") == 0 && argc == 2) {
+            /* The startup apps alone, without a screen (tests; by hand):
+             * the same rules as at login. Exit code: how many started. */
+            return startup_apps_run(false);
         } else {
-            printf("usage: desktop [--stats]   (--stats: show frame times, as Super+F)\n");
+            printf("usage: desktop [--stats]   (--stats: show frame times, as Super+F)\n"
+                   "       desktop --run-startup   start the startup apps now, then exit\n");
             return 2;
         }
     }
@@ -980,7 +985,10 @@ int main(int argc, char **argv)
          * on: tell the session (it tells a broken start from a crash of a
          * working desktop by this). */
         if (!told_ready && frames_shown) {
-            login_ready();
+            /* The first desktop of this login (not one started again
+             * after a crash) starts the person's startup apps. */
+            if (login_ready() == LOGIN_READY_FIRST)
+                startup_apps_run(true);
             told_ready = true;
         }
 
