@@ -126,6 +126,8 @@ static int status(const char *name)
         printf("  Process:     pid %ld\n", (long)st.pid);
     else
         printf("  Process:     none\n");
+    if (st.user[0] != '\0')
+        printf("  Runs as:     %s\n", st.user);
     printf("  Restarts:    %u\n", st.restarts);
     printf("  Last exit:   %s\n", last);
     printf("  Should run:  %s\n", (st.flags & INIT_SERVICE_WANTED) ? "yes" : "no");

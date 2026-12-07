@@ -215,7 +215,12 @@ enum syscall_number {
 #define LOGIN_WAIT    5u                /* (name) -> ms to wait before trying it */
 #define LOGIN_READY   6u                /* the session's desktop: "my first frame is
                                          * on the screen and I read input" (-EPERM
-                                         * from anyone else) */
+                                         * from anyone else). Returns
+                                         * LOGIN_READY_FIRST for the first desktop
+                                         * of this login to say so, 0 for a later
+                                         * one (restarted after a crash): only the
+                                         * first starts the person's startup apps */
+#define LOGIN_READY_FIRST 1
 #define LOGIN_CHANGE_REQUIRED 1         /* LOGIN_TRY: right, but choose a new one first */
 #define LOGIN_NEW_PASSWORD_MIN 4        /* characters, for LOGIN_CHANGE           */
 #define LOGIN_FLAG_DEFAULT_ROOT 1u      /* root's password is still "toor"     */
@@ -351,6 +356,10 @@ struct process_entry {
 #define PROCESS_ENTRY_SYSTEM     (1u << 0)  /* flags: loaded from /bin (the boot image) */
 #define PROCESS_ENTRY_FOREGROUND (1u << 1)  /* flags: owns the keyboard (or its ancestor does) */
 #define PROCESS_ENTRY_SUSPENDED  (1u << 2)  /* flags: stopped by SCHED_SUSPEND */
+#define PROCESS_ENTRY_SERVICE    (1u << 3)  /* flags: a system service: started by process 1,
+                                             * or by a service that is not the session
+                                             * manager (docs/SERVICES.md section 3) */
+#define PROCESS_ENTRY_INIT       (1u << 4)  /* flags: it is process 1 (initk)    */
 /* flags bits 8-9: its priority (PRIORITY_* in abi/thread.h). */
 #define PROCESS_ENTRY_PRIORITY_SHIFT 8
 #define PROCESS_ENTRY_PRIORITY(flags) (((flags) >> PROCESS_ENTRY_PRIORITY_SHIFT) & 3u)

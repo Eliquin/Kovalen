@@ -1361,6 +1361,8 @@ size_t process_list(struct process_entry *out, size_t max, int64_t after_pid)
         e->flags = (p->system_program ? PROCESS_ENTRY_SYSTEM : 0) |
                    (in_foreground_locked(p) ? PROCESS_ENTRY_FOREGROUND : 0) |
                    (alive && p->suspended ? PROCESS_ENTRY_SUSPENDED : 0) |
+                   (p->service ? PROCESS_ENTRY_SERVICE : 0) |
+                   (p == init_process ? PROCESS_ENTRY_INIT : 0) |
                    ((uint32_t)p->priority << PROCESS_ENTRY_PRIORITY_SHIFT);
         e->uid = p->cred.uid;
     }

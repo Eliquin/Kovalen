@@ -485,6 +485,7 @@ static void handle_request(const struct init_request *rq, size_t size,
         st->last_exit = s->run.has_exited ? s->run.last_exit : 0;
         st->state = abi_state(s->run.state);
         st->flags = abi_flags(s);
+        strlcpy(st->user, s->user, sizeof st->user);
         break;
     }
     case INIT_MSG_START:

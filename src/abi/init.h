@@ -18,7 +18,8 @@
  *                       needed (one is sent if a port is attached).
  *   INIT_MSG_LIST       anyone: the services from index `arg` on, as many
  *                       as fit (reply.count of reply.total).
- *   INIT_MSG_STATUS     anyone: service `name` in detail.
+ *   INIT_MSG_STATUS     anyone: service `name` in detail (state, pid,
+ *                       restarts, why, last exit, the account it runs as).
  *   INIT_MSG_START      root: start `name` (a failed one starts afresh).
  *   INIT_MSG_STOP       root: stop `name`; it stays stopped.
  *   INIT_MSG_RESTART    root: stop `name` and start it again.
@@ -96,8 +97,9 @@ struct init_service_status {
     uint8_t  flags;
     uint16_t reserved;
     uint32_t reserved2;
+    char     user[INIT_SERVICE_NAME_SIZE];  /* the account it runs as ("netk") */
 };
-_Static_assert(sizeof(struct init_service_status) == 192, "struct init_service_status is ABI");
+_Static_assert(sizeof(struct init_service_status) == 224, "struct init_service_status is ABI");
 
 #define INIT_LIST_PAGE          6       /* briefs in one LIST answer          */
 
