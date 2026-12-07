@@ -7,6 +7,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "drivers/driver_list.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -161,6 +162,33 @@ void vfs_filesystem_init(struct filesystem *fs, const struct fs_ops *ops,
 }
 
 /* ------------------------------------------------------------- disks -- */
+
+/* The driver list (drivers/driver_list.h) only records; nothing to keep. */
+void driver_attach(enum driver_id driver, const char *device)
+{
+    (void)driver;
+    (void)device;
+}
+
+void driver_detach(enum driver_id driver, const char *device)
+{
+    (void)driver;
+    (void)device;
+}
+
+void driver_fail(enum driver_id driver, const char *device, const char *why)
+{
+    (void)driver;
+    (void)device;
+    (void)why;
+}
+
+/* No program runs here: the file is always free to be emptied (K90). */
+int vfs_take_write_access(struct vfs_file *file)
+{
+    (void)file;
+    return 0;
+}
 
 void fuzz_disk_init(struct fuzz_disk *d, const char *name, uint8_t *data, size_t size,
                     bool read_only)

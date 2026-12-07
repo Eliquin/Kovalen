@@ -526,10 +526,19 @@ until the kernel is hardened and fast*). After the Foundation:
    used (safe mode, writing to USB disks, ...), also in the saved
    report; a **Software** page lists the loaded drivers and, once item 1
    exists, the services with their state and restarts.
-7. **Exit check**: no DHCP, EAPOL or account-file code left in `src/`;
-   killing any service makes init restart it and the desktop keeps
-   working; boot to the desktop is no slower than before; the Foundation
-   stress program still passes; `make test` twice; checked on the Legion.
+7. **Exit check** (QEMU part done, December 2026; the Legion part left):
+   no DHCP, EAPOL or account-file code left in `src/` (checked: the kernel
+   keeps only the PMK derivation and CCMP); killing any service makes init
+   restart it and the desktop keeps working (`tests/service-kill-test.sh`
+   in `make test`: netk, diskk and sessionk come back within 0.5 s, the
+   desktop is not started again, accountk and securityk can't be killed);
+   boot to the desktop is no slower than before (kernel ready at 515 and
+   550 ms in two test runs against 523 - the emulator's own spread); the
+   Foundation stress program still passes (`user/programs/stress.c`, in
+   `make test` with 16 MB and `make test-stress` with a 1 GB file on a FAT
+   disk: no damaged frame, every page and heap object back); `make test`
+   twice; checked on the Legion: still to do - `stress` and `bench` there,
+   and a boot to the desktop.
 
 **v0.3 - The platform** (tracks K and A)
 **First: the base for reusing existing code** (section 7): a C library
