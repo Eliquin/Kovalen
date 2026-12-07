@@ -109,8 +109,12 @@ understand all of it.
   go into its own log, `/config/files.log` (the kernel log is process 1's),
   and when Files itself crashes it adds what it was doing to the kernel's
   crash report and opens the same folder next time),
-  **Notepad** (undo, selection, Unix and Windows line endings kept as they
-  were, a save that can't lose the old file), **Calculator** (memory,
+  **Notepad** (files up to 1 GB - a 50 MB file of a million lines opens,
+  scrolls and types without a stall; find and replace, word wrap, zoom,
+  unlimited undo; Unix, Windows and old Mac line endings and invalid
+  UTF-8 kept byte for byte; a save that can't lose the old file, and
+  unsaved text kept in a recovery file and offered back after a crash),
+  **Calculator** (memory,
   history, exact decimal display), **Paint** (the classic bitmap editor:
   pencil, brushes, airbrush, marker, twelve shapes that stay adjustable
   until you click away, text, fill, colour picker and magnifier; a
@@ -598,7 +602,7 @@ Read the files in the order the computer runs them:
 | 64 | `src/lib/elf_symbols.c`, `src/lib/crash_report.c`, `src/arch/x86_64/idt.c` | Crash reports that explain themselves: function names, addresses in words |
 | 65 | `src/mm/mem_stats.h`, `mem_stats.c`, `src/lib/klog.c` | What "how much RAM" means (five different answers); peaks; a log that survives a crash |
 | 66 | `tests/hw-matrix.sh` | Testing the whole boot on many machines, and the missing-device paths |
-| 67 | `user/programs/notepad/notepad.h`, `buffer.c`, `fileio.c` | **Notepad:** a gap buffer, undo that groups typing, saving without ever losing the old file |
+| 67 | `user/programs/notepad/notepad.h`, `buffer.c`, `columns.c`, `fileio.c`, `recovery.c` | **Notepad:** a gap buffer with a line index that edits never walk, scanning eight bytes at a time, a column cache for 10 MB lines, undo that groups typing, saving without ever losing the old file, a recovery file for crashes |
 | 68 | `user/programs/files/files.h`, `fileops.c`, `view.c`, `volumes.c`, `trash.c` | **Files:** an explorer; copying folders safely, with progress and cancel; naming drives from what `fs_info` says (file system, label, the disk they are on); a Trash that remembers where things came from |
 | 69 | `src/proc/process.c` (`process_list`, `process_end`), `user/programs/taskmgr/model.c` | **Task Manager:** what the kernel tells about its processes and CPUs; turning counters into percentages |
 | 70 | `user/programs/calc/engine.c`, `number.c` | **Calculator:** why 0.1 + 0.2 shows 0.3; printing and reading floating-point numbers exactly |
@@ -816,8 +820,38 @@ Start → Shut down) saves the disks and powers off; the arrow next to it has Re
 and Exit to console (Ctrl+Alt+Backspace also returns to the console);
 at the console, `desktop` starts it again.
 
+**Notepad** edits text files of any size up to 1 GB: opening a 50 MB
+file of a million lines takes half a second (even in the emulator), and
+typing, scrolling and searching cost the
+same in it as in a short one - also in a single 10 MB line. `notepad
+FILE` opens a file (`FILE:LINE` with the caret on that line). Ctrl+F
+opens the find bar (it searches as you type; Enter / Shift+Enter or F3 /
+Shift+F3 for the next / previous match, Alt+C match case, Alt+W whole
+words, Alt+R wrap around; every match on the screen is highlighted),
+Ctrl+H adds Replace (Replace all is one undo step), Ctrl+G goes to a line
+(or `line:column`). Undo has no step limit (Ctrl+Z, Ctrl+Y), typing is
+undone a word at a time. Tab and Shift+Tab indent and unindent the
+selected lines, Enter keeps the indentation, Home goes to the first
+non-blank; Ctrl+L selects the line, double- and triple-click a word and a
+line, and dragging past an edge scrolls. View has word wrap (Alt+Z) and
+zoom (Ctrl+Plus / Minus / 0, or Ctrl+wheel); Format shows and changes the
+line ending (LF, CRLF or CR - a file is saved with the one it had, mixed
+ones are kept as they are) and the byte order mark. Bytes that are not
+valid UTF-8 are shown as boxes and saved back exactly; a file with NUL
+bytes opens read-only. Saving writes a new file next to the old one and
+only then swaps them, keeping the file's permissions, so a full disk or a
+crash never leaves half a file; when the file is read-only or the disk
+full, Notepad offers Save as. A file changed by another program is
+reloaded (or, with unsaved changes, Notepad asks); a deleted one is
+noticed. While there are unsaved changes, Notepad keeps a copy in
+`/config/notepad-recovery` every few seconds of quiet; if it crashes or
+the machine goes off, the next Notepad offers to restore the text. The
+status bar shows the line and column, the size, the line ending,
+encoding and zoom.
+
 **Settings.** Programs remember things: the desktop its wallpaper,
-Notepad its recent files (File menu) and window size, Files the folder
+Notepad its recent files (File menu), window size, zoom, word wrap,
+tab and find options, Files the folder
 and sort order you left, Task Manager its page, columns, sorting and update speed,
 the System Monitor its page, refresh rate and amber margin. Each program
 has a text file of settings; at the console:
