@@ -18,6 +18,10 @@
 #   release-rescue   the release stick's rescue entry, a picture changed
 #                    on it: the boot left it out, and `bootcheck` says
 #                    so - met without an optional file, naming it
+#   dev-no-accountk  the development stick without /bin/accountk: the
+#                    rescue console can't check a password, so it opens
+#                    as root without one and says why (docs/SERVICES.md
+#                    section 13; a release build stays locked instead)
 #
 # Each boots the entry by its place in the menu (default_entry), with one
 # word added to it: test-keep-default-password, so the script can log in
@@ -86,27 +90,41 @@ expect all match the list.
 EOF
 }
 
+steps_noaccounts() {
+    cat <<'EOF'
+expect RESCUE CONSOLE: chosen from the boot menu (Kovalen - rescue console)
+expect THE ACCOUNT SERVICE CAN'T RUN (/bin/accountk is missing)
+expect WITHOUT a password
+expect root@kovalen#
+type whoami
+expect root
+EOF
+}
+
 disk() {
     rm -f "$1"
     truncate -s 64M "$1" && mkfs.fat -F 32 -n RECOVERY "$1" >/dev/null
 }
 
-# run NAME STICK: make, boot and drive one case.
+# run NAME STICK STEPS [UNLOAD]: make, boot and drive one case (UNLOAD:
+# a file the boot loader is no longer told to load).
 run() {
-    local name="$1" stick="$2" root
+    local name="$1" stick="$2" steps="$3" missing="${4:-}" root
     root=$([ "$stick" = release ] && echo "$RELEASE_ROOT" || echo "$DEV_ROOT")
     rm -rf "${W:?}/$name"
     cp -a "$root" "$W/$name" || return 1
     pick_rescue "$W/$name" || { echo "FAIL $name: the stick could not be made"; return; }
     [ "$stick" = release ] && { change "$W/$name" /boot/res/wallpaper.png ||
                                 { echo "FAIL $name: no wallpaper to change"; return; }; }
+    [ -n "$missing" ] && { unload "$W/$name" "$missing" ||
+                           { echo "FAIL $name: $missing still loaded"; return; }; }
     if ! pack "$name"; then
         echo "FAIL $name: the stick could not be packed ($(head -c 300 "$W/$name.pack.txt"))"
         return
     fi
     rm -rf "${W:?}/$name"
     disk "$W/$name.img"
-    "steps_$stick" > "$W/$name.steps"
+    "steps_$steps" > "$W/$name.steps"
     local log="$W/$name.log" sock="$W/$name.monitor"
     rm -f "$log" "$sock"
     qemu-system-x86_64 "${ACCEL[@]}" -m 1G -cdrom "$W/$name.iso" -boot d -display none \
@@ -133,8 +151,9 @@ run() {
 }
 
 echo "==> Booting the rescue entry of each stick and repairing at its console"
-run dev-rescue dev > "$W/dev-rescue.result" &
-run release-rescue release > "$W/release-rescue.result" &
+run dev-rescue dev dev > "$W/dev-rescue.result" &
+run release-rescue release release > "$W/release-rescue.result" &
+run dev-no-accountk dev noaccounts /boot/bin/accountk > "$W/dev-no-accountk.result" &
 wait
 failed=0
 for r in "$W"/*.result; do

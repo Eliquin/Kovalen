@@ -42,6 +42,7 @@
 #define ERANGE   34     /* value out of range                               */
 #define ENAMETOOLONG 36 /* a name is too long                               */
 #define ENOSYS   38     /* function not implemented / unsupported           */
+#define EDEADLK  35     /* waiting would wait for itself                    */
 #define ENOTEMPTY 39    /* directory not empty                              */
 #define ENOTSOCK 88     /* not a socket                                     */
 #define ENODATA  61     /* it exists, but has no data of that kind (DNS)    */
@@ -58,6 +59,7 @@
 #define ENOTCONN 107    /* not connected                                    */
 #define ETIMEDOUT 110   /* waited too long                                  */
 #define ECONNREFUSED 111 /* nobody listens there                            */
+#define EHOSTDOWN 112   /* the service that would answer isn't running      */
 #define EHOSTUNREACH 113 /* nobody answers to that address                  */
 #define EALREADY 114    /* already in progress                              */
 #define EINPROGRESS 115 /* started; it completes later (non-blocking)       */

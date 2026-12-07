@@ -19,6 +19,8 @@
  */
 #include "kovalen.h"
 #include "abi/netservice.h"
+#include "abi/accountservice.h"
+#include "abi/security.h"
 
 static int failures;
 
@@ -157,7 +159,7 @@ static void test_spawn_rules(void)
     struct process_spawned out;
     struct process_spawn r;
 
-    r = request_for(argv, 3, 0x100);
+    r = request_for(argv, 3, 0x40);
     CHECK(process_spawn(&r, &out) == -EINVAL, "unknown flag");
     r = request_for(argv, 3, PROCESS_SPAWN_PROTECTED);
     CHECK(process_spawn(&r, &out) == -EPERM, "PROTECTED from an ordinary program");
@@ -175,6 +177,24 @@ static void test_spawn_rules(void)
     struct net_svc_address address = { 0 };
     CHECK(syscall2(SYS_NET, NET_SVC_ADDRESS, &address) == -EPERM, "NET_SVC_ADDRESS");
     CHECK(syscall4(SYS_NET, NET_SVC_EAPOL_SEND, 1, &event, 100) == -EPERM, "NET_SVC_EAPOL_SEND");
+    r = request_for(argv, 3, PROCESS_SPAWN_ACCOUNT_SERVICE);
+    CHECK(process_spawn(&r, &out) == -EPERM, "ACCOUNT_SERVICE from an ordinary program");
+    /* The account service's operations: only accountk (abi/accountservice.h),
+     * root's programs included - a program that could answer password
+     * checks could log anyone in. */
+    struct account_svc_boot boot;
+    CHECK(syscall2(SYS_SECURITY, ACCOUNT_SVC_ATTACH, &boot) == -EPERM, "ACCOUNT_SVC_ATTACH");
+    struct account_svc_request request;
+    CHECK(syscall3(SYS_SECURITY, ACCOUNT_SVC_WAIT, &request, 0) == -EPERM, "ACCOUNT_SVC_WAIT");
+    struct account_svc_answer answer = { .id = 1 };
+    CHECK(syscall2(SYS_SECURITY, ACCOUNT_SVC_ANSWER, &answer) == -EPERM, "ACCOUNT_SVC_ANSWER");
+    struct account_svc_entry entry = { .name = "root" };
+    CHECK(syscall3(SYS_SECURITY, ACCOUNT_SVC_PUBLISH, &entry, 1) == -EPERM, "ACCOUNT_SVC_PUBLISH");
+    char file[16];
+    CHECK(syscall3(SYS_SECURITY, ACCOUNT_SVC_STORE_READ, file, sizeof file) == -EPERM,
+          "ACCOUNT_SVC_STORE_READ");
+    CHECK(syscall3(SYS_SECURITY, ACCOUNT_SVC_STORE_REPLACE, file, sizeof file) == -EPERM,
+          "ACCOUNT_SVC_STORE_REPLACE");
     r = request_for(argv, 3, 0);
     r.uid = 0;
     CHECK(process_spawn(&r, &out) == -EINVAL, "a uid without a gid");

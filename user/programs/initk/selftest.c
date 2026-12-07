@@ -246,7 +246,21 @@ static void test_rules(void)
     CHECK(refused("[service]\nprogram = p\nuser = \"Root\"\n", 3, "not an account name"),
           "capital letters");
     CHECK(refused("[service]\nprogram = p\nuser = \"nobody\"\n", 3, "no account 'nobody'"),
-          "no such account");
+          "nobody");
+    fresh();
+    CHECK(add("t.conf", "[service]\nprogram = p\nuser = \"ghost\"\n") == 0 &&
+          reg.problem_count == 0 && svc("t")->user_unknown_line == 3,
+          "an account not published yet: noted, not a problem at load");
+    initk_prepare(&reg, "");
+    CHECK(problem("t.conf", 3, "no account 'ghost', and no account service") &&
+          initk_error_count(&reg) == 0, "...a warning when no account service will make it");
+    fresh();
+    CHECK(add("t.conf", "[service]\nprogram = p\nuser = \"ghost\"\n") == 0 &&
+          add("a.conf", "[service]\nprogram = accountk\nrole = \"accounts\"\n") == 0,
+          "an account service is there");
+    initk_prepare(&reg, "");
+    CHECK(!problem(NULL, ANY_LINE, "no account 'ghost'"),
+          "...so a service account not published yet is no problem");
 
     /* needs / after (names; whether they are services is the graph's) */
     CHECK(refused("[service]\nprogram = p\nneeds = \"net\"\n", 3, "must be a list"),
@@ -295,7 +309,9 @@ static void test_rules(void)
           svc("t")->role == INITK_ROLE_SESSION, "role session");
     CHECK(accepted("[service]\nprogram = p\nrole = net\n") &&
           svc("t")->role == INITK_ROLE_NET, "role net");
-    CHECK(refused("[service]\nprogram = p\nrole = desktop\n", 3, "\"session\" or \"net\""),
+    CHECK(accepted("[service]\nprogram = p\nrole = accounts\n") &&
+          svc("t")->role == INITK_ROLE_ACCOUNTS, "role accounts");
+    CHECK(refused("[service]\nprogram = p\nrole = desktop\n", 3, "\"net\" or \"accounts\""),
           "an unknown role");
 
     /* numbers */
@@ -375,6 +391,11 @@ static void test_rules(void)
     CHECK(add("securityk.conf", "[service]\nprogram = notsecurityk\nprotected = true\n") == 0 &&
           !svc("securityk")->protect && problem("securityk.conf", 3, "only honoured"),
           "securityk running another program: not protected");
+    CHECK(add("accountk.conf", "[service]\nprogram = accountk\nprotected = true\n"
+                               "role = accounts\n") == 0 && svc("accountk")->protect,
+          "accountk as the account service: protected");
+    CHECK(add("accountk2.conf", "[service]\nprogram = accountk\nprotected = true\n") == 0 &&
+          !svc("accountk2")->protect, "another name: not protected");
 }
 
 static void test_limit(void)

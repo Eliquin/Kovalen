@@ -629,7 +629,8 @@ static void test_services(void)
     init_flags_text(INIT_SERVICE_NET, text, sizeof text);
     EXPECT_TEXT(text, "network service");
     init_flags_text(0xFF, text, sizeof text);
-    EXPECT_TEXT(text, "critical, protected, session, network service, left out of this boot");
+    EXPECT_TEXT(text, "critical, protected, session, network service, account service, left out of "
+                      "this boot");
     init_flags_text(INIT_SERVICE_CRITICAL | INIT_SERVICE_PROTECTED, text, 12);
     EXPECT_TEXT(text, "critical, p");
     /* Since when. */

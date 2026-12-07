@@ -19,6 +19,11 @@
 #include "lib/string.h"
 #include "abi/signal.h"
 #include "test/ktest.h"
+#include "proc/accounts.h"
+
+/* Processes that stay for the whole test run: the account service
+ * (kernel.c starts it for the tests). */
+#define STAYING ((size_t)(accounts_service_attached() ? 1 : 0))
 
 static volatile int init_exit_code;
 static volatile bool init_ended;
@@ -140,7 +145,7 @@ KTEST(process_handles_groups_and_wait_any_from_user_mode)
     KCHECK_EQ(run_as(&user, argv, 2), 0);
     KCHECK_EQ(process_objects_live(), handles_before);  /* every handle freed */
     struct process_info info[4];
-    KCHECK_EQ(process_snapshot(info, 4), 0);            /* nothing left behind */
+    KCHECK_EQ(process_snapshot(info, 4), STAYING);            /* nothing left behind */
 }
 
 KTEST(process_one_adopts_orphans_and_uses_its_calls)
@@ -164,9 +169,9 @@ KTEST(process_one_adopts_orphans_and_uses_its_calls)
         kobject_put(&port->object);
     uint64_t end = timer_uptime_ms() + 5000;
     struct process_info info[4];
-    while (process_snapshot(info, 4) != 0 && timer_uptime_ms() < end)
+    while (process_snapshot(info, 4) != STAYING && timer_uptime_ms() < end)
         thread_sleep_ms(10);
-    KCHECK_EQ(process_snapshot(info, 4), 0);
+    KCHECK_EQ(process_snapshot(info, 4), STAYING);
 }
 
 KTEST(orphans_without_process_one_are_released_as_before)
@@ -181,9 +186,9 @@ KTEST(orphans_without_process_one_are_released_as_before)
     KCHECK_EQ(run_as(&root, argv, 3), 0);
     uint64_t end = timer_uptime_ms() + 5000;
     struct process_info info[4];
-    while (process_snapshot(info, 4) != 0 && timer_uptime_ms() < end)
+    while (process_snapshot(info, 4) != STAYING && timer_uptime_ms() < end)
         thread_sleep_ms(10);
-    KCHECK_EQ(process_snapshot(info, 4), 0);
+    KCHECK_EQ(process_snapshot(info, 4), STAYING);
 }
 
 KTEST(kernel_spawned_processes_have_their_own_group)

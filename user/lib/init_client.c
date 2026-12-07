@@ -246,6 +246,7 @@ void init_flags_text(uint8_t flags, char *out, size_t size)
         { INIT_SERVICE_PROTECTED, "protected" },
         { INIT_SERVICE_SESSION,   "session" },
         { INIT_SERVICE_NET,       "network service" },
+        { INIT_SERVICE_ACCOUNTS,  "account service" },
         { INIT_SERVICE_LEFT_OUT,  "left out of this boot" },
     };
     if (size == 0)

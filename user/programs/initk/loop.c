@@ -37,6 +37,7 @@
  * SHUTDOWN_LIMIT_MS switches off all the same: the person pressed the
  * button.
  */
+#include "abi/accountservice.h"
 #include "initk.h"
 #include "abi/init.h"
 
@@ -128,8 +129,9 @@ static void apply(size_t i, const struct initk_step *step)
 /* The account a service runs as: its numbers, or false. */
 static bool account_numbers(const char *name, uint32_t *uid, uint32_t *gid)
 {
-    static struct account_entry accounts[ACCOUNT_LIST_MAX];
-    long n = account_list(accounts, ACCOUNT_LIST_MAX);
+    /* People and the service accounts (netk ...): the whole directory. */
+    static struct account_entry accounts[ACCOUNT_SVC_DIRECTORY_MAX];
+    long n = account_list(accounts, ACCOUNT_SVC_DIRECTORY_MAX);
     for (long k = 0; k < n; k++) {
         if (strncmp(accounts[k].name, name, sizeof accounts[k].name) == 0) {
             *uid = accounts[k].uid;
@@ -175,12 +177,17 @@ static void start_service(size_t i, uint64_t now)
         log_line(INIT_LOG_WARN, "initk: %s: no pipe for its output (%s); it writes to the "
                  "console", s->name, error_name(-err));
     uint32_t flags = PROCESS_SPAWN_NEW_GROUP;
-    if (s->protect)
+    /* The kernel's protected flag is securityk's alone; the account
+     * service is protected by its role (the kernel protects whoever holds
+     * the account-service channel), and asking for both is refused. */
+    if (s->protect && s->role != INITK_ROLE_ACCOUNTS)
         flags |= PROCESS_SPAWN_PROTECTED;
     if (s->role == INITK_ROLE_SESSION)
         flags |= PROCESS_SPAWN_SESSION_MANAGER;
     if (s->role == INITK_ROLE_NET)
         flags |= PROCESS_SPAWN_NET_SERVICE;
+    if (s->role == INITK_ROLE_ACCOUNTS)
+        flags |= PROCESS_SPAWN_ACCOUNT_SERVICE;
     struct process_spawn request = {
         .program = (uint64_t)(uintptr_t)argv[0], .argv = (uint64_t)(uintptr_t)argv,
         .argc = argc, .cwd = (uint64_t)(uintptr_t)"/",
@@ -375,6 +382,8 @@ static uint8_t abi_flags(const struct initk_service *s)
         f |= INIT_SERVICE_SESSION;
     if (s->role == INITK_ROLE_NET)
         f |= INIT_SERVICE_NET;
+    if (s->role == INITK_ROLE_ACCOUNTS)
+        f |= INIT_SERVICE_ACCOUNTS;
     if (s->exclusion != INITK_INCLUDED)
         f |= INIT_SERVICE_LEFT_OUT;
     if (s->run.wanted)
@@ -661,10 +670,21 @@ int initk_process_one(const char *dir, bool test)
     for (;;) {
         uint64_t now = uptime_ms();
 
-        /* Start what may start; fail what never can. */
-        for (size_t i = 0; i < registry.count; i++) {
-            if (initk_may_start(&registry, i, now))
-                start_service(i, now);
+        /* Start what may start; fail what never can. A start can make
+         * another service startable in the same turn (a service that is
+         * ready at once, listed after one that waits for it), and nothing
+         * would wake the loop for it: go round until nothing more starts
+         * (at most once per service, so a spawn that fails at once can't
+         * keep the loop here). */
+        bool started = true;
+        for (size_t round = 0; started && round <= registry.count; round++) {
+            started = false;
+            for (size_t i = 0; i < registry.count; i++) {
+                if (initk_may_start(&registry, i, now)) {
+                    start_service(i, now);
+                    started = true;
+                }
+            }
         }
         for (size_t i = 0; i < registry.count; i++) {
             int need = initk_failed_need(&registry, i);

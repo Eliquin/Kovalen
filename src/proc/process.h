@@ -254,6 +254,10 @@ struct process {
     bool               session_manager;
     /* Started with SPAWN_NET_SERVICE (docs/SERVICES.md section 12). */
     bool               net_service;
+    /* Started with SPAWN_ACCOUNT_SERVICE (docs/SERVICES.md section 13):
+     * may attach as the account service, and is protected as securityk
+     * is (security_process_protected). */
+    bool               account_service;
     /* A service: started by process 1, or by a service - but not what
      * the session manager starts for the person (the login screen, the
      * desktop). A logout ends everything else (session/session.c). */
@@ -326,6 +330,10 @@ int  process_spawn_in(const char *program, const char *const *argv, size_t argc,
 #define SPAWN_HOLD        (1u << 5)
 /* SPAWN_NET_SERVICE: may attach as the network service (abi/netservice.h). */
 #define SPAWN_NET_SERVICE (1u << 6)
+/* SPAWN_ACCOUNT_SERVICE: the account service (abi/accountservice.h):
+ * /bin/accountk from the boot image only, protected from its first
+ * instruction. */
+#define SPAWN_ACCOUNT_SERVICE (1u << 7)
 int  process_spawn_flags(const char *program, const char *const *argv, size_t argc,
                          struct process *parent, const char *cwd, unsigned flags,
                          struct process **out);

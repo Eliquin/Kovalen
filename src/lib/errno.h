@@ -58,6 +58,8 @@ static inline const char *error_name(int err)
     case ENETDOWN: return "network is down";
     case ENETUNREACH: return "network unreachable";
     case EHOSTUNREACH: return "host unreachable";
+    case EHOSTDOWN: return "the service is not running";
+    case EDEADLK: return "would wait for itself";
     case EADDRINUSE: return "address already in use";
     case EADDRNOTAVAIL: return "address not available";
     case ECONNABORTED: return "connection aborted";

@@ -22,13 +22,15 @@
 #   ccmp    protected Wi-Fi data frames for the kernel's CCMP (fuzz_ccmp.c)
 #   netsvc  address requests from a hostile netk to the kernel (fuzz_netsvc.c)
 #   fwconf  firewall.conf and rule text (fuzz_fwconf.c)
+#   accounts the accounts file and requests to the account service,
+#           accountk (fuzz_accounts.c)
 
 FUZZ_NET_DIR     := tools/fuzz/net
 FUZZ_NET_OUT     := build/fuzz-net
 FUZZ_NET_CC      ?= gcc
 FUZZ_NET_SECONDS ?= 300
 FUZZ_NET_QUICK   ?= 4
-FUZZ_NET_TARGETS := frames tcp dhcp dns wifi eapol ccmp netsvc fwconf
+FUZZ_NET_TARGETS := frames tcp dhcp dns wifi eapol ccmp netsvc fwconf accounts
 
 # -I shim first: its sync/spinlock.h replaces the kernel's (which needs
 # interrupts and CPUs) and its kovalen.h the user library's (netk's code
@@ -37,7 +39,8 @@ FUZZ_NET_TARGETS := frames tcp dhcp dns wifi eapol ccmp netsvc fwconf
 FUZZ_NET_CFLAGS := -std=gnu11 -g -O1 -fno-omit-frame-pointer \
                    -fsanitize=address,undefined -fno-sanitize-recover=undefined \
                    -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
-                   -I $(FUZZ_NET_DIR)/shim -I src -I $(FUZZ_NET_DIR) -I user/programs/netk
+                   -I $(FUZZ_NET_DIR)/shim -I src -I $(FUZZ_NET_DIR) -I user/programs/netk \
+                   -I user/programs/accountk
 FUZZ_NET_COVER  := -fsanitize-coverage=trace-pc
 
 # The code under test (with coverage, so the driver can see what's new).
@@ -49,6 +52,9 @@ FUZZ_NET_STACK := src/net/net.c src/net/ip.c src/net/udp.c src/net/tcp.c \
                   user/programs/netk/dhcp.c user/programs/netk/wpa.c \
                   user/programs/netk/eapol.c user/programs/netk/wpa_keys.c
 FUZZ_NET_STACK_OBJS := $(patsubst %.c,$(FUZZ_NET_OUT)/%.o,$(FUZZ_NET_STACK))
+# accountk's code: only its own target links it (it needs accountk_io).
+FUZZ_NET_ACCOUNTK   := user/programs/accountk/accounts.c user/programs/accountk/throttle.c
+FUZZ_NET_ACCOUNTK_OBJS := $(patsubst %.c,$(FUZZ_NET_OUT)/%.o,$(FUZZ_NET_ACCOUNTK))
 FUZZ_NET_SHIM_OBJ   := $(FUZZ_NET_OUT)/shim.o
 FUZZ_NET_DRIVER_OBJ := $(FUZZ_NET_OUT)/driver.o
 FUZZ_NET_GLUE_OBJ   := $(FUZZ_NET_OUT)/netk_glue.o
@@ -56,7 +62,8 @@ FUZZ_NET_BINS       := $(patsubst %,$(FUZZ_NET_OUT)/netfuzz-%,$(FUZZ_NET_TARGETS
 FUZZ_NET_HEADERS    := $(wildcard $(FUZZ_NET_DIR)/*.h $(FUZZ_NET_DIR)/shim/*.h $(FUZZ_NET_DIR)/shim/*/*.h \
                          src/net/*.h src/net/wifi/*.h src/abi/net.h src/abi/socket.h \
                          src/lib/dns.h src/drivers/net/netdev.h src/abi/netservice.h \
-                         user/programs/netk/*.h)
+                         user/programs/netk/*.h user/programs/accountk/*.h \
+                         src/abi/accountservice.h)
 
 $(FUZZ_NET_OUT)/src/%.o: src/%.c $(FUZZ_NET_HEADERS)
 	@mkdir -p $(dir $@)
@@ -87,6 +94,8 @@ $(FUZZ_NET_DRIVER_OBJ): $(FUZZ_NET_DIR)/driver.c
 $(FUZZ_NET_OUT)/netfuzz-%: $(FUZZ_NET_OUT)/fuzz_%.o $(FUZZ_NET_STACK_OBJS) $(FUZZ_NET_SHIM_OBJ) \
                            $(FUZZ_NET_DRIVER_OBJ) $(FUZZ_NET_GLUE_OBJ)
 	$(FUZZ_NET_CC) -fsanitize=address,undefined $^ -o $@
+
+$(FUZZ_NET_OUT)/netfuzz-accounts: $(FUZZ_NET_ACCOUNTK_OBJS)
 
 # Each target starts from its seeds and runs for the time given; leak
 # checking is off because the stack is meant to keep its state (ARP,
@@ -119,4 +128,4 @@ fuzz-net: $(FUZZ_NET_BINS) $(FUZZ_NET_OUT)/seeds.stamp
 
 # Keep the objects when this file is used on its own (make -f): the
 # main makefile keeps every intermediate file already.
-.SECONDARY: $(FUZZ_NET_STACK_OBJS) $(patsubst %,$(FUZZ_NET_OUT)/fuzz_%.o,$(FUZZ_NET_TARGETS))
+.SECONDARY: $(FUZZ_NET_STACK_OBJS) $(FUZZ_NET_ACCOUNTK_OBJS) $(patsubst %,$(FUZZ_NET_OUT)/fuzz_%.o,$(FUZZ_NET_TARGETS))

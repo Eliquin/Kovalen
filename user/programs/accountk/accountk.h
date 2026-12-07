@@ -1,0 +1,97 @@
+/*
+ * accountk.h - the account service (docs/SERVICES.md section 13).
+ *
+ * accountk keeps the accounts: the file (accounts.c), the passwords'
+ * PBKDF2 hashes, the wait after wrong passwords (throttle.c) and every
+ * change - creating, deleting, setting and changing passwords. The
+ * kernel asks it (abi/accountservice.h) and keeps only what must be a
+ * mechanism: credentials, and the directory of names and numbers that
+ * accountk publishes, without hashes.
+ *
+ *   accountk              the service: initk starts it
+ *                         (res/services/accountk.conf), or the kernel
+ *                         for the rescue console
+ *   accountk --selftest   the file, the hashes, the waits and the rules,
+ *                         without the kernel (exit 0: all passed)
+ *
+ * Its decisions are lines on its standard output, which initk puts in the
+ * kernel log as "accountk: ..."; what the security log must have
+ * (logins that failed, accounts made and deleted) goes there too.
+ */
+#ifndef ACCOUNTK_H
+#define ACCOUNTK_H
+
+#include "kovalen.h"
+#include "abi/accountservice.h"
+#include "abi/security.h"
+
+/* What accountk does to the world: the kernel (main.c), or the
+ * self-test's stand-in (selftest.c). */
+struct accountk_io {
+    /* The file's bytes: the size, -ENOENT, -ENODEV (no system disk). */
+    int64_t  (*store_read)(void *out, size_t size);
+    int      (*store_replace)(const void *data, size_t size);
+    int      (*publish)(const struct account_svc_entry *list, size_t count);
+    /* A line for the security log, about request `request` (0: none). */
+    void     (*event)(uint64_t request, uint32_t type, const char *who, const char *text);
+    void     (*random)(void *out, size_t size);
+    uint64_t (*now_ms)(void);
+};
+extern const struct accountk_io *accountk_io;
+
+void accountk_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
+extern bool accountk_quiet;             /* the self-test: no lines        */
+
+/* ------------------------------------------------------ accounts.c -- */
+
+/* The boot's facts (abi/accountservice.h ACCOUNT_SVC_BOOT_*). */
+void accounts_start(uint32_t boot_flags);
+/* The store came or went (ACCOUNT_REQ_RELOAD), or read it again. */
+void accounts_reload(bool persistent);
+/* One request, answered into `out` (its id already set). */
+void accounts_handle(const struct account_svc_request *request, struct account_svc_answer *out);
+
+/* The rules, for the self-test too. */
+bool accounts_name_valid(const char *name);
+bool accounts_password_valid(const char *password);
+bool accounts_new_password_acceptable(const char *password);
+
+/* The self-test looks inside. */
+#define ACCOUNTK_SALT       16
+#define ACCOUNTK_HASH       32
+struct accountk_account {
+    bool     used;
+    bool     default_password;          /* root, password still "toor"     */
+    uint32_t uid, gid;
+    char     name[ACCOUNT_NAME_MAX];
+    uint32_t iterations;
+    uint8_t  salt[ACCOUNTK_SALT];
+    uint8_t  hash[ACCOUNTK_HASH];
+};
+int    accounts_parse(const char *text, size_t size, struct accountk_account *out);
+size_t accounts_format(const struct accountk_account *list, char *out, size_t size);
+
+#define ACCOUNTK_DEFAULT_ROOT_PASSWORD  "toor"
+#define ACCOUNTK_ITERATIONS             30000u  /* PBKDF2 rounds for new ones  */
+#define ACCOUNTK_TEST_ITERATIONS        2u      /* the kernel's tests          */
+
+/* ------------------------------------------------------ throttle.c -- */
+
+/* The wait after wrong passwords (S10; throttle.c says why it is built
+ * this way). Times are accountk_io->now_ms(). */
+#define THROTTLE_ENTRIES    128
+#define THROTTLE_BUCKETS    64
+#define THROTTLE_MAX_MS     30000
+#define THROTTLE_FORGET_MS  (15 * 60 * 1000)
+
+uint64_t throttle_wait_ms(const char *name);
+uint64_t throttle_failed(const char *name);     /* the wait it now has */
+void     throttle_succeeded(const char *name);
+void     throttle_enable(bool on);              /* off in the kernel's tests */
+void     throttle_reset(void);
+uint32_t throttle_bucket(const char *name);     /* the self-test */
+bool     throttle_has_entry(const char *name);
+
+int accountk_selftest(void);
+
+#endif

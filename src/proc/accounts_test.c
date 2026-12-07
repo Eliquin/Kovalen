@@ -1,9 +1,11 @@
 /*
  * accounts_test.c - tests for the accounts and passwords (proc/accounts.h).
  *
- * They make accounts named "kt..." and delete them again. The tests run
- * in "test mode": new passwords get 2 PBKDF2 rounds instead of 30000, and
- * wrong passwords cost no delay - the code paths are the same.
+ * They make accounts named "kt..." and delete them again, through the
+ * account service, accountk, which the kernel starts for the whole test
+ * run (kernel.c) in "test mode": new passwords get 2 PBKDF2 rounds
+ * instead of 30000, and wrong passwords cost no delay - the code paths
+ * are the same. accountk's own tests: `accountk --selftest`.
  */
 #include "test/ktest.h"
 #include "proc/accounts.h"
@@ -12,6 +14,10 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "mm/kheap.h"
+#include "proc/process.h"
+#include "sched/thread.h"
+#include "drivers/timer.h"
+#include "security/security.h"
 
 static void remove_test_accounts(void)
 {
@@ -22,6 +28,8 @@ static void remove_test_accounts(void)
 
 KTEST(accounts_names_are_checked)
 {
+    /* The kernel's check: the form of a name (accountk has the full
+     * rules, reserved names too: `accountk --selftest`). */
     KCHECK(account_name_valid("alice"));
     KCHECK(account_name_valid("_svc"));
     KCHECK(account_name_valid("bob-2"));
@@ -36,7 +44,9 @@ KTEST(accounts_names_are_checked)
     KCHECK(!account_name_valid(".."));
     KCHECK(!account_name_valid("root"));
     KCHECK(!account_name_valid("nobody"));
-    KCHECK(!account_name_valid("login"));
+    /* ...and accountk refuses the reserved ones it keeps. */
+    KCHECK_EQ(account_create("login", "x", NULL), -EINVAL);
+    KCHECK_EQ(account_create("netk", "x", NULL), -EINVAL);
 }
 
 KTEST(accounts_root_has_the_built_in_password)
@@ -173,4 +183,130 @@ KTEST(login_is_refused_to_anyone_but_the_login_screen)
     KCHECK_EQ(session_sys_login(99, NULL, NULL, NULL), -EINVAL);
     /* Nor the desktop: no unlocking (no password oracle for others). */
     KCHECK_EQ(session_sys_login(LOGIN_UNLOCK, NULL, "toor", NULL), -EPERM);
+}
+
+/* ------------------------------------------------ the account service -- */
+
+static int run(const char *const *argv, size_t argc, unsigned flags)
+{
+    struct process *p;
+    int err = process_spawn_flags(argv[0], argv, argc, NULL, "/", flags, &p);
+    if (err < 0)
+        return err;
+    int code;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    return code;
+}
+
+KTEST(accountk_passes_its_selftest)
+{
+    const char *selftest[] = { "accountk", "--selftest" };
+    KCHECK_EQ(run(selftest, 2, 0), 0);
+    const char *bad[] = { "accountk", "--no-such-option" };
+    KCHECK_EQ(run(bad, 2, 0), 2);
+}
+
+KTEST(accounts_only_the_account_service_may_attach)
+{
+    KCHECK(accounts_service_attached());
+    /* Started by hand: refused, exit 2. */
+    const char *plain[] = { "accountk" };
+    KCHECK_EQ(run(plain, 1, 0), 2);
+    /* Another program can't be started as the service at all. */
+    struct process *p;
+    const char *spin[] = { "spin" };
+    KCHECK_EQ(process_spawn_flags("spin", spin, 1, NULL, "/", SPAWN_ACCOUNT_SERVICE, &p),
+              -EPERM);
+    /* As the service while one is attached: refused, exit 3. */
+    KCHECK_EQ(run(plain, 1, SPAWN_ACCOUNT_SERVICE), 3);
+    KCHECK(accounts_service_attached());
+    /* The kernel's own threads aren't the service either. */
+    KCHECK_EQ(accounts_service_syscall(ACCOUNT_SVC_WAIT, 0, 0, 0), -EPERM);
+    struct account_svc_answer a = { .id = 1 };
+    KCHECK_EQ(accounts_service_syscall(ACCOUNT_SVC_ANSWER, (uint64_t)&a, 0, 0), -EPERM);
+}
+
+KTEST(accounts_the_service_is_protected)
+{
+    struct process *svc = accounts_service_process();
+    KCHECK(svc != NULL);
+    if (svc == NULL)
+        return;
+    KCHECK(security_process_protected(svc));
+    KCHECK(process_unstoppable(svc));
+    process_put(svc);
+}
+
+KTEST(accounts_the_directory_has_root_and_the_service_accounts)
+{
+    struct account_entry e;
+    KCHECK(account_by_name("root", &e));
+    KCHECK_EQ(e.uid, UID_ROOT);
+    KCHECK(account_by_name("netk", &e));
+    KCHECK_EQ(e.uid, 100u);
+    KCHECK_EQ(e.gid, 100u);
+    /* A service account: no password to check, no home of its own. */
+    KCHECK_EQ(account_check_password("netk", "", NULL), -EACCES);
+    KCHECK_EQ(account_check_password("netk", "netk", NULL), -EACCES);
+    KCHECK_EQ(account_home_owner("netk", 4), UID_ROOT);
+    KCHECK(account_people_count() < account_count());
+    /* The people come first (a list cut at ACCOUNT_LIST_MAX keeps them). */
+    bool service_seen = false, person_after = false;
+    for (size_t i = 0; account_at(i, &e); i++) {
+        bool service = e.uid >= 100 && e.uid <= 999;
+        person_after |= service_seen && !service;
+        service_seen |= service;
+    }
+    KCHECK(service_seen);
+    KCHECK(!person_after);
+}
+
+static bool wait_attached(bool want, uint64_t ms)
+{
+    uint64_t end = timer_uptime_ms() + ms;
+    while (accounts_service_attached() != want && timer_uptime_ms() < end)
+        thread_sleep_ms(10);
+    return accounts_service_attached() == want;
+}
+
+KTEST(accounts_without_the_service_nothing_is_checked_and_a_new_one_takes_over)
+{
+    account_delete("ktkill");
+    KCHECK_EQ(account_create("ktkill", "before", NULL), 0);
+    struct process *svc = accounts_service_process();
+    KCHECK(svc != NULL);
+    if (svc == NULL)
+        return;
+    KCHECK_EQ(process_kill(svc), 0);    /* the kernel may; no program can */
+    process_put(svc);
+    KCHECK(wait_attached(false, 3000));
+
+    /* No service: every check and change fails, and says why; the
+     * directory stays as it was. */
+    struct cred c;
+    KCHECK_EQ(account_check_password("ktkill", "before", &c), -EHOSTDOWN);
+    KCHECK_EQ(account_check_password("root", "toor", &c), -EHOSTDOWN);
+    KCHECK_EQ(account_create("ktother", "x", NULL), -EHOSTDOWN);
+    KCHECK_EQ(account_set_password("ktkill", "x"), -EHOSTDOWN);
+    KCHECK_EQ(account_wait_ms("ktkill"), 0);
+    struct account_entry e;
+    KCHECK(account_by_name("ktkill", &e));
+
+    /* A new one reads the accounts again (from the disk, or - on a
+     * machine without one - starts from root alone). */
+    KCHECK_EQ(accounts_service_start(false, 5000), 0);
+    KCHECK(accounts_service_attached());
+    KCHECK_EQ(account_check_password("root", "toor", &c), 0);
+    if (accounts_persistent()) {
+        KCHECK_EQ(account_check_password("ktkill", "before", &c), 0);
+        KCHECK_EQ(account_delete("ktkill"), 0);
+    } else {
+        /* Memory only: gone with the old accountk. ktuser too: make it
+         * again, the other tests need it. */
+        KCHECK(!account_by_name("ktkill", &e));
+        uint32_t uid;
+        if (!account_by_name("ktuser", &e))
+            KCHECK_EQ(account_create("ktuser", "ktuser", &uid), 0);
+    }
 }

@@ -25,6 +25,11 @@
 #include "fs/vfs.h"
 #include "test/ktest.h"
 #include "arch/x86_64/user_mode.h"
+#include "proc/accounts.h"
+
+/* Processes that stay for the whole test run: the account service
+ * (kernel.c starts it for the tests). */
+#define STAYING ((size_t)(accounts_service_attached() ? 1 : 0))
 
 /* Start a program (from the kernel) and wait for its exit code. Returns
  * the exit code, or the spawn error (which are all > -100). */
@@ -245,7 +250,7 @@ KTEST(spawn_can_make_the_foreground_before_the_program_runs)
 {
     static const char *const argv[] = { "spin", "sleep" };
     struct process *p;
-    KCHECK_EQ(process_spawn_flags("spin", argv, 2, NULL, "/", 0x80, &p), -EINVAL);
+    KCHECK_EQ(process_spawn_flags("spin", argv, 2, NULL, "/", 0x100, &p), -EINVAL);
     KCHECK_EQ(process_spawn_flags("spin", argv, 2, NULL, "/", SPAWN_FOREGROUND, &p), 0);
     KCHECK(process_in_foreground(p));
     process_kill(p);
@@ -503,7 +508,7 @@ KTEST(finished_processes_give_back_all_their_memory)
     KCHECK_EQ(after.comparable_pages, before.comparable_pages);
     KCHECK_EQ(after.empty_kernel_tables, 0);
     struct process_info info[4];
-    KCHECK_EQ(process_snapshot(info, 4), 0);    /* no leftover processes */
+    KCHECK_EQ(process_snapshot(info, 4), STAYING);    /* no leftover processes */
 }
 
 /* ------------------------------------------------- the ELF validator -- */

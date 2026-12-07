@@ -30,7 +30,7 @@ stick_lib_check
 
 # name | stick | expect | one more line the log must hold
 CASES=(
-"stages-clean     |dev    |boot:Boot stage: security - |Boot stage: file systems - "
+"stages-clean     |dev    |boot:Boot stage: security - |Boot stage: file systems -  && in /res/services, 0 problem(s) && initk: accountk: starting -> ready && initk: netk: starting -> ready && accountk: attached: passwords are checked here"
 "fail-network     |dev    |boot:Boot stage: network had a problem - it was made to fail (bootstage.fail). The boot goes on (an optional stage)"
 "fail-filesystems |dev    |rescue:boot stage 'file systems' failed: it was made to fail|Init: not started - a boot stage failed"
 "fail-bootfiles   |dev    |rescue:boot stage 'boot files' failed: it was made to fail|Init: not started - a boot stage failed"

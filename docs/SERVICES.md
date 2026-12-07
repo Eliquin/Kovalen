@@ -388,10 +388,10 @@ service attaches or ends (`net_service_generation`).
 A restarted `netk` attaches, hears every adapter's state and asks for
 addresses again where there are none.
 
-**As whom.** `netk` runs as root today, like every service: there are
-no service accounts yet. It needs nothing of root's - its channel comes
-from the spawn flag - so it moves to a service account with the account
-service (Foundation 2 item 3; debt K141).
+**As whom.** `netk` runs as the service account `netk` (uid 100,
+section 13; debt K141): it needs nothing of root's - its channel comes
+from the spawn flag - so a bug in its DHCP or EAPOL parsing hands out
+no more than netk's own rights.
 
 **Tests.** `netk --selftest` (46 checks, run by the KTEST
 `netk_passes_its_selftest`) feeds its DHCP client and handshake the
@@ -488,8 +488,25 @@ account service is attached, the kernel starts `/bin/accountk` itself
 for the console and checks root's password through it. Only if that
 fails - `accountk` missing, broken, or not attached within 5 s - does
 the console open as root without a password, saying why on the screen,
-in the log and in the security log. On a release build a changed
-`accountk` never gets that far: the boot policy refuses the stick first.
+in the log and in the security log. That is a development build's
+behaviour. A release build does not open without a password: there
+the boot policy leaves a changed `accountk` out (it is a critical boot
+file), so "accountk missing" is exactly what someone who took the
+stick would arrange - the console says why, stays locked and tries
+again every 30 s. The same holds when the release stick's list of
+hashes is missing, damaged or not the kernel's own: then no boot file
+can be trusted, `accountk` with them, and the only repair is writing
+the stick again (`tests/boot-policy-test.sh` checks those three sticks
+stay locked).
+
+**Starting order.** `accountk.conf` says `ready = "notify"`: accountk
+tells `initk` once the directory is published. `netk.conf` has
+`user = "netk"` and `needs`/`after` accountk, so it starts once its
+account exists; `sessionk` starts after it (not `needs`: without
+accountk the login screen still comes up and says the service is not
+running). `initk` takes a `user` it doesn't find when it reads the
+files as a warning, not a refusal, and checks again at the start - a
+service account appears only once accountk runs.
 
 **Tests.** `accountk --selftest`: the file parser against damaged files,
 PBKDF2 test vectors, the wait rules (S10, from `security_test.c`), the

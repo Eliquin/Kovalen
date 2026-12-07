@@ -56,7 +56,12 @@ static void reload(void)
 {
     have_me = identity(&me) == 0;
     long n = account_list(accounts, ACCOUNT_LIST_MAX);
-    account_count = n < 0 ? 0 : (int)n;
+    /* People and root only: service accounts (100-999, netk ...) can't
+     * log in or have a password, so there is nothing to manage. */
+    account_count = 0;
+    for (long i = 0; i < n && i < ACCOUNT_LIST_MAX; i++)
+        if (accounts[i].uid == 0 || accounts[i].uid >= 1000)
+            accounts[account_count++] = accounts[i];
     have_login = login_info(&login) == 0;
 }
 

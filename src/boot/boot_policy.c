@@ -41,6 +41,7 @@ const char *const boot_policy_required[] = {
     "/boot/kernel.elf",
     "/boot/bin/initk",          /* process 1: starts and keeps the services */
     "/boot/bin/securityk",      /* the only writer of the security store    */
+    "/boot/bin/accountk",       /* the password checks (says who logs in)   */
     "/boot/bin/sessionk",       /* the session manager                      */
     "/boot/bin/login",          /* where passwords are typed                */
     "/boot/bin/desktop",        /* the person's session; the lock screen    */

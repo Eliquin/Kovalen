@@ -176,6 +176,8 @@ static const char *const idle_waits[] = {
     "security service work",    /* security/service.c                       */
     "net events",               /* net/net.c                                */
     "port receive",             /* proc/port.c: a service waiting for asks  */
+    "console work",             /* session/session.c: the console thread,
+                                 * while the desktop has the screen        */
     /* Waiting for a person, or for another program to finish - as long
      * as it takes, and not hung for that. */
     "terminal input", "console input", "input client",

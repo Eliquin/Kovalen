@@ -26,9 +26,9 @@
  *               write; when it is not running, the kernel writes them
  *               itself and says so loudly (fail-safe: nobody is locked
  *               out because a service crashed).
- *   throttle.c  THE WAIT AFTER WRONG PASSWORDS (S10): per account, 1, 2,
- *               4, 8, 16, then at most 30 s, enforced here and not in any
- *               login screen.
+ * The wait after wrong passwords (S10) is the account service's
+ * (user/programs/accountk/throttle.c, proc/accounts.h) since Foundation 2
+ * item 3.
  *
  * The one system call is SYS_SECURITY (abi/security.h); syscall.c.
  *
@@ -201,48 +201,5 @@ int64_t security_service_done(uint64_t id, int64_t result);
 
 /* SYS_SECURITY (proc/syscall.c's table). */
 int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
-
-/* -------------------------------------------------------- throttle.c -- */
-
-/*
- * The wait after wrong passwords, per account name (unknown names too,
- * the same way, so it doesn't tell which names exist). Each name has its
- * own record in a table of SECURITY_THROTTLE_ENTRIES; when it is full, no
- * amount of tries on other names resets a name's wait (throttle.c says
- * how: counts of evicted names go to SECURITY_THROTTLE_BUCKETS keyed
- * buckets, never away).
- *
- *   throttle_wait_ms   ms left before `name` may be tried again (0: now)
- *   throttle_failed    a wrong password: the next wait is 1, 2, 4, 8,
- *                      16, 30, 30 ... s; returns it
- *   throttle_succeeded the right one: the count starts again
- *
- * A record with no failure for SECURITY_THROTTLE_FORGET_MS is forgotten.
- * The wait never exceeds SECURITY_THROTTLE_MAX_MS: nobody can be locked
- * out for longer than that by someone else's wrong guesses.
- */
-uint64_t throttle_wait_ms(const char *name);
-/* Before checking a password: like throttle_wait_ms, but when it is 0
- * the name is marked busy until throttle_failed/throttle_succeeded, and
- * a try that comes meanwhile gets THROTTLE_BUSY_MS - one check of a name
- * at a time. Every 0 must be followed by one of the two. */
-uint64_t throttle_begin(const char *name);
-#define THROTTLE_BUSY_MS 1000
-uint64_t throttle_failed(const char *name);
-void     throttle_succeeded(const char *name);
-/* For tests: on/off (off in test mode until a test turns it on), and a
- * clock to use instead of the timer (0: the real one). */
-void     throttle_test_enable(bool on);
-void     throttle_test_clock(uint64_t now_ms);
-void     throttle_test_reset(void);
-/* For tests: the bucket a name falls into when it has no entry of its
- * own, and whether it has one. */
-uint32_t throttle_test_bucket(const char *name);
-bool     throttle_test_has_entry(const char *name);
-
-#define SECURITY_THROTTLE_ENTRIES   128
-#define SECURITY_THROTTLE_BUCKETS   64
-#define SECURITY_THROTTLE_MAX_MS    30000
-#define SECURITY_THROTTLE_FORGET_MS (15 * 60 * 1000)
 
 #endif

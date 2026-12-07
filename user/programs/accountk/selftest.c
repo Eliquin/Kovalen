@@ -1,0 +1,584 @@
+/*
+ * selftest.c - `accountk --selftest`: the file, the passwords, the waits
+ * and the rules, with no kernel in the loop. The kernel is replaced by a
+ * stand-in (struct accountk_io): a store in memory that can be made to
+ * fail, a clock the test moves, and a recorder for every directory and
+ * every security-log line accountk sends.
+ *
+ * The throttle's tests are the kernel's (security_test.c until Foundation
+ * 2 item 3), the accounts' tests are the kernel's accounts_test.c, both
+ * now asked through requests as the kernel asks them.
+ *
+ * Exit 0 when everything passed; each failure is one line.
+ */
+#include "accountk.h"
+#include "lib/sha256.h"
+
+static int failures, checks;
+
+#define CHECK(cond, ...)                                                     \
+    do {                                                                     \
+        checks++;                                                            \
+        if (!(cond)) {                                                       \
+            failures++;                                                      \
+            printf("FAIL %s:%d: ", __FILE__, __LINE__);                      \
+            printf(__VA_ARGS__);                                             \
+            printf("\n");                                                    \
+        }                                                                    \
+    } while (0)
+#define CHECK_EQ(a, b)                                                       \
+    CHECK((int64_t)(a) == (int64_t)(b), "%s = %ld, expected %ld", #a,        \
+          (long)(int64_t)(a), (long)(int64_t)(b))
+
+/* ------------------------------------------------------ the stand-in -- */
+
+static char     store[ACCOUNT_SVC_FILE_MAX];
+static int64_t  store_size = -ENOENT;   /* or -ENODEV: no system disk     */
+static int      store_replace_answer;   /* < 0: the save fails            */
+static size_t   store_writes;
+static struct account_svc_entry directory[ACCOUNT_SVC_DIRECTORY_MAX];
+static size_t   directory_count, publishes;
+static uint64_t last_event_request;
+static uint32_t last_event_type;
+static char     last_event_who[ACCOUNT_NAME_MAX], last_event_text[ACCOUNT_SVC_TEXT_MAX];
+static size_t   events;
+static uint64_t clock_ms = 1000000;
+static uint64_t random_state = 0x9E3779B97F4A7C15ull;
+
+static int64_t t_store_read(void *out, size_t size)
+{
+    if (store_size < 0)
+        return store_size;
+    if ((size_t)store_size > size)
+        return -EFBIG;
+    memcpy(out, store, (size_t)store_size);
+    return store_size;
+}
+
+static int t_store_replace(const void *data, size_t size)
+{
+    if (store_replace_answer < 0)
+        return store_replace_answer;
+    if (store_size == -ENODEV)
+        return -ENODEV;
+    if (size > sizeof store)
+        return -EFBIG;
+    memcpy(store, data, size);
+    store_size = (int64_t)size;
+    store_writes++;
+    return 0;
+}
+
+static int t_publish(const struct account_svc_entry *list, size_t count)
+{
+    if (count > ACCOUNT_SVC_DIRECTORY_MAX)
+        return -EINVAL;
+    memcpy(directory, list, count * sizeof list[0]);
+    directory_count = count;
+    publishes++;
+    return 0;
+}
+
+static void t_event(uint64_t request, uint32_t type, const char *who, const char *text)
+{
+    last_event_request = request;
+    last_event_type = type;
+    strlcpy(last_event_who, who, sizeof last_event_who);
+    strlcpy(last_event_text, text, sizeof last_event_text);
+    events++;
+}
+
+static void t_random(void *out, size_t size)
+{
+    uint8_t *p = out;
+    for (size_t i = 0; i < size; i++) {
+        random_state ^= random_state << 13;
+        random_state ^= random_state >> 7;
+        random_state ^= random_state << 17;
+        p[i] = (uint8_t)random_state;
+    }
+}
+
+static uint64_t t_now_ms(void)
+{
+    return clock_ms;
+}
+
+static const struct accountk_io test_io = {
+    .store_read = t_store_read,
+    .store_replace = t_store_replace,
+    .publish = t_publish,
+    .event = t_event,
+    .random = t_random,
+    .now_ms = t_now_ms,
+};
+
+/* ------------------------------------------------------- the requests -- */
+
+static uint64_t next_id = 1;
+static struct account_svc_answer answer;
+
+static int ask(uint32_t kind, const char *name, const char *secret, const char *secret2)
+{
+    struct account_svc_request r;
+    memset(&r, 0, sizeof r);
+    r.id = next_id++;
+    r.kind = kind;
+    if (name != NULL)
+        strlcpy(r.name, name, sizeof r.name);
+    if (secret != NULL)
+        strlcpy(r.secret, secret, sizeof r.secret);
+    if (secret2 != NULL)
+        strlcpy(r.secret2, secret2, sizeof r.secret2);
+    memset(&answer, 0x5a, sizeof answer);
+    answer.id = r.id;
+    accounts_handle(&r, &answer);
+    return answer.result;
+}
+
+static int check(const char *name, const char *password)
+{
+    return ask(ACCOUNT_REQ_CHECK, name, password, NULL);
+}
+
+static const struct account_svc_entry *listed(const char *name)
+{
+    for (size_t i = 0; i < directory_count; i++)
+        if (strcmp(directory[i].name, name) == 0)
+            return &directory[i];
+    return NULL;
+}
+
+static bool store_has(const char *text)
+{
+    size_t n = strlen(text);
+    for (int64_t i = 0; store_size > 0 && i + (int64_t)n <= store_size; i++)
+        if (memcmp(store + i, text, n) == 0)
+            return true;
+    return false;
+}
+
+/* A fresh accountk: test mode (2 rounds, no waits), a system disk. */
+static void start(uint32_t extra)
+{
+    store_size = -ENOENT;
+    store_replace_answer = 0;
+    store_writes = 0;
+    throttle_reset();
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE | extra);
+}
+
+/* ---------------------------------------------------------- accounts -- */
+
+static void test_names(void)
+{
+    CHECK(accounts_name_valid("alice"), "alice");
+    CHECK(accounts_name_valid("_svc"), "_svc");
+    CHECK(accounts_name_valid("bob-2"), "bob-2");
+    CHECK(accounts_name_valid("a234567890123456789012345678901"), "31 characters");
+    CHECK(!accounts_name_valid("a2345678901234567890123456789012"), "32 characters");
+    CHECK(!accounts_name_valid(""), "empty");
+    CHECK(!accounts_name_valid("Alice"), "upper case");
+    CHECK(!accounts_name_valid("1alice"), "starts with a digit");
+    CHECK(!accounts_name_valid("al ice"), "space");
+    CHECK(!accounts_name_valid("al/ice"), "slash");
+    CHECK(!accounts_name_valid("alice.old"), "how retired homes are named");
+    CHECK(!accounts_name_valid(".."), "..");
+    CHECK(!accounts_name_valid("root"), "root");
+    CHECK(!accounts_name_valid("nobody"), "nobody");
+    CHECK(!accounts_name_valid("login"), "login");
+    CHECK(!accounts_name_valid("netk"), "a service account's name");
+
+    CHECK(accounts_password_valid("x"), "one character");
+    CHECK(!accounts_password_valid(""), "no password");
+    CHECK(!accounts_password_valid("tab\there"), "a control character");
+    CHECK(!accounts_new_password_acceptable("toor"), "the built-in one as a new one");
+    CHECK(!accounts_new_password_acceptable("abc"), "shorter than the minimum");
+    CHECK(accounts_new_password_acceptable("abcd"), "the minimum");
+}
+
+static void test_root_and_the_directory(void)
+{
+    start(0);
+    CHECK_EQ(check("root", "toor"), 0);
+    CHECK_EQ(answer.uid, 0);
+    CHECK_EQ(answer.gid, 0);
+    CHECK_EQ(check("root", "toorx"), -EACCES);
+    CHECK_EQ(check("root", "too"), -EACCES);
+    CHECK_EQ(check("root", ""), -EACCES);
+    CHECK_EQ(check("root", "TOOR"), -EACCES);
+    CHECK(answer.uid == 0 && answer.gid == 0, "no identity with a wrong password");
+
+    /* The directory: root (with the built-in password, which must be
+     * changed) and the service accounts, never able to log in. */
+    const struct account_svc_entry *root = listed("root");
+    CHECK(root != NULL, "root is in the directory");
+    if (root != NULL)
+        CHECK(root->flags == (ACCOUNT_ENTRY_DEFAULT_PASSWORD | ACCOUNT_ENTRY_MUST_CHANGE),
+              "root's flags %#x", root->flags);
+    const struct account_svc_entry *netk = listed("netk");
+    CHECK(netk != NULL && netk->uid == 100 && netk->gid == 100 &&
+          netk->flags == ACCOUNT_ENTRY_SERVICE, "netk is service account 100");
+    CHECK_EQ(check("netk", ""), -EACCES);
+    CHECK_EQ(check("netk", "netk"), -EACCES);
+    CHECK_EQ(check("nobody", ""), -EACCES);
+    CHECK(store_has("root:0:0:default::"), "a new disk gets the accounts in memory");
+
+    /* test-keep-default-password: no change is asked for. */
+    start(ACCOUNT_SVC_BOOT_KEEP_DEFAULT);
+    root = listed("root");
+    CHECK(root != NULL && root->flags == ACCOUNT_ENTRY_DEFAULT_PASSWORD,
+          "keep-default: root need not change it");
+}
+
+static void test_create_check_change_delete(void)
+{
+    start(0);
+    size_t before = directory_count;
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktalice", "wonder land", NULL), 0);
+    uint32_t alice = answer.uid;
+    CHECK_EQ(last_event_type, SECURITY_EVENT_ACCOUNT);
+    CHECK(strcmp(last_event_who, "ktalice") == 0 && strstr(last_event_text, "account created"),
+          "the creation is in the security log: %s", last_event_text);
+    CHECK_EQ(last_event_request, next_id - 1);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktbob", "builder", NULL), 0);
+    uint32_t bob = answer.uid;
+    CHECK(alice >= ACCOUNT_SVC_PEOPLE_FIRST && alice <= ACCOUNT_SVC_PEOPLE_LAST, "alice's uid %u",
+          alice);
+    CHECK(bob != alice, "two numbers");
+    CHECK_EQ(directory_count, before + 2);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktalice", "again", NULL), -EEXIST);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "Bad Name", "x", NULL), -EINVAL);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktcarol", "", NULL), -EINVAL);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktcarol", "tab\there", NULL), -EINVAL);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "netk", "service", NULL), -EINVAL);
+    const struct account_svc_entry *e = listed("ktalice");
+    CHECK(e != NULL && e->uid == alice && e->gid == alice && e->flags == 0,
+          "each its own group, of the same number");
+
+    CHECK_EQ(check("ktalice", "wonder land"), 0);
+    CHECK_EQ(answer.uid, alice);
+    CHECK_EQ(answer.gid, alice);
+    CHECK_EQ(check("ktalice", "wonder lane"), -EACCES);
+    CHECK_EQ(check("ktalice", "builder"), -EACCES);
+    CHECK(strcmp(last_event_who, "ktalice") == 0, "a wrong password is logged");
+    CHECK_EQ(check("nosuchuser", "builder"), -EACCES);
+    CHECK(strcmp(last_event_who, "(unknown name)") == 0,
+          "an unknown name is not written down: %s", last_event_who);
+
+    /* Setting (root's `passwd NAME`): the old one goes. */
+    CHECK_EQ(ask(ACCOUNT_REQ_SET, "ktalice", "rabbit", NULL), 0);
+    CHECK_EQ(last_event_type, SECURITY_EVENT_PASSWORD_CHANGED);
+    CHECK_EQ(check("ktalice", "wonder land"), -EACCES);
+    CHECK_EQ(check("ktalice", "rabbit"), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_SET, "nosuchuser", "x", NULL), -ENOENT);
+
+    /* Changing (one's own `passwd`): the old one first, and a good new one. */
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktalice", "wrong", "hatter"), -EACCES);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktalice", "rabbit", "toor"), -EINVAL);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktalice", "rabbit", "abc"), -EINVAL);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktalice", "rabbit", "hatter"), 0);
+    CHECK(answer.uid == 0 && answer.gid == 0, "a change grants no identity");
+    CHECK_EQ(check("ktalice", "rabbit"), -EACCES);
+    CHECK_EQ(check("ktalice", "hatter"), 0);
+
+    /* Root's own: then it need not be changed any more. */
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "root", "toor", "s3cret"), 0);
+    const struct account_svc_entry *root = listed("root");
+    CHECK(root != NULL && root->flags == 0, "root's flags after the change");
+    CHECK_EQ(check("root", "toor"), -EACCES);
+    CHECK_EQ(check("root", "s3cret"), 0);
+
+    CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "root", NULL, NULL), -EPERM);
+    CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "netk", NULL, NULL), -ENOENT);
+    CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "ktalice", NULL, NULL), 0);
+    CHECK(strstr(last_event_text, "account deleted") != NULL, "%s", last_event_text);
+    CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "ktalice", NULL, NULL), -ENOENT);
+    CHECK(listed("ktalice") == NULL, "gone from the directory");
+    CHECK_EQ(check("ktalice", "hatter"), -EACCES);
+    CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "ktbob", NULL, NULL), 0);
+    CHECK_EQ(directory_count, before);
+
+    /* A new account after a deleted one doesn't get a number in use. */
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktcarol", "x", NULL), 0);
+    CHECK(answer.uid >= ACCOUNT_SVC_PEOPLE_FIRST, "carol's uid");
+}
+
+static void test_the_store(void)
+{
+    start(0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktcarol", "persist me", NULL), 0);
+    uint32_t uid = answer.uid;
+    CHECK(store_has("ktcarol:"), "the account is in the file");
+    CHECK(!store_has("persist me"), "the file holds no password, only its hash");
+
+    /* Read back by a restarted accountk (the file stays). */
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    const struct account_svc_entry *e = listed("ktcarol");
+    CHECK(e != NULL && e->uid == uid, "read back after a restart");
+    CHECK_EQ(check("ktcarol", "persist me"), 0);
+
+    /* A change that can't be saved doesn't happen. */
+    size_t writes = store_writes;
+    store_replace_answer = -EIO;
+    CHECK_EQ(ask(ACCOUNT_REQ_SET, "ktcarol", "other", NULL), -EIO);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x", NULL), -EIO);
+    CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "ktcarol", NULL, NULL), -EIO);
+    store_replace_answer = 0;
+    CHECK_EQ(store_writes, writes);
+    CHECK_EQ(check("ktcarol", "persist me"), 0);
+    CHECK(listed("ktdave") == NULL && listed("ktcarol") != NULL, "nothing changed");
+
+    /* A damaged file: the accounts in memory stay, and the log says so. */
+    char saved[ACCOUNT_SVC_FILE_MAX];
+    int64_t saved_size = store_size;
+    memcpy(saved, store, (size_t)saved_size);
+    strlcpy(store, "root:0:0:default::\nroot:0:0:default::\n", sizeof store);
+    store_size = (int64_t)strlen(store);
+    size_t events_before = events;
+    accounts_reload(true);
+    CHECK(events == events_before + 1 && last_event_type == SECURITY_EVENT_RECOVERY,
+          "a damaged file is in the security log");
+    CHECK_EQ(check("ktcarol", "persist me"), 0);
+    memcpy(store, saved, (size_t)saved_size);
+    store_size = saved_size;
+
+    /* The disk goes: memory only, and changes still work. */
+    store_size = -ENODEV;
+    accounts_reload(true);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x", NULL), 0);
+    CHECK(listed("ktdave") != NULL, "memory only");
+}
+
+static void test_reset_root(void)
+{
+    start(0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "root", "toor", "forgotten"), 0);
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE | ACCOUNT_SVC_BOOT_RESET_ROOT);
+    CHECK_EQ(check("root", "toor"), 0);
+    CHECK_EQ(check("root", "forgotten"), -EACCES);
+    CHECK(store_has("root:0:0:default::"), "the reset is saved");
+    const struct account_svc_entry *root = listed("root");
+    CHECK(root != NULL && (root->flags & ACCOUNT_ENTRY_MUST_CHANGE), "and must be changed");
+}
+
+static const char *const bad_files[] = {
+    "",                                                 /* no root            */
+    "root:0:0:default::\nroot:0:0:default::\n",         /* twice              */
+    "root:1:0:default::\n",                             /* root isn't 0       */
+    "root:0:0:default::\nalice:0:0:default::\n",        /* 0 isn't root       */
+    "root:0:0:default::\nalice:100:100:1:00000000000000000000000000000000:"
+    "0000000000000000000000000000000000000000000000000000000000000000\n",  /* a service uid */
+    "root:0:0:default::\nalice:1000:1001:1:00000000000000000000000000000000:"
+    "0000000000000000000000000000000000000000000000000000000000000000\n",  /* gid != uid */
+    "root:0:0:default::\nalice:1000:1000:default::\n",  /* only root has it  */
+    "root:0:0:default::\nalice:1000:1000:1:0000:00\n",  /* short salt/hash   */
+    "root:0:0:default::\nalice:1000:1000:0:00000000000000000000000000000000:"
+    "0000000000000000000000000000000000000000000000000000000000000000\n",  /* 0 rounds */
+    "root:0:0:default::\nAlice:1000:1000:1:00000000000000000000000000000000:"
+    "0000000000000000000000000000000000000000000000000000000000000000\n",  /* a bad name */
+    "root:0:0:default::\nnetk:1000:1000:1:00000000000000000000000000000000:"
+    "0000000000000000000000000000000000000000000000000000000000000000\n",  /* a service name */
+    "root:0:0:default::x\n",                            /* seven fields       */
+    "root:0:0:default:\n",                              /* five               */
+    "root:0:0:default::\nbob:99999999999:1:1:x:y\n",    /* a number too big   */
+};
+
+static void test_the_file_is_read_strictly(void)
+{
+    static struct accountk_account list[ACCOUNT_LIST_MAX];
+    for (size_t i = 0; i < sizeof bad_files / sizeof bad_files[0]; i++)
+        CHECK_EQ(accounts_parse(bad_files[i], strlen(bad_files[i]), list), -EINVAL);
+    static const char nul[] = "root:0:0:\0default::\n";
+    CHECK_EQ(accounts_parse(nul, sizeof nul - 1, list), -EINVAL);
+
+    /* What accountk writes it reads back, the same. */
+    start(0);
+    ask(ACCOUNT_REQ_CREATE, "ktalice", "one", NULL);
+    ask(ACCOUNT_REQ_CREATE, "ktbob", "two", NULL);
+    CHECK_EQ(accounts_parse(store, (size_t)store_size, list), 0);
+    static char again[ACCOUNT_SVC_FILE_MAX];
+    size_t n = accounts_format(list, again, sizeof again);
+    CHECK(n == (size_t)store_size && memcmp(again, store, n) == 0, "format(parse(file)) = file");
+    static const char crlf[] = "# comment\r\n\r\nroot:0:0:default::\r\n";
+    CHECK_EQ(accounts_parse(crlf, sizeof crlf - 1, list), 0);
+
+    /* A full table: no more. */
+    start(0);
+    int made = 0;
+    for (int i = 0; i < ACCOUNT_LIST_MAX + 2; i++) {
+        char name[16];
+        snprintf(name, sizeof name, "ktfull%d", i);
+        if (ask(ACCOUNT_REQ_CREATE, name, "x", NULL) == 0)
+            made++;
+        else
+            CHECK_EQ(answer.result, -ENOSPC);
+    }
+    CHECK_EQ(made, ACCOUNT_LIST_MAX - 1);
+}
+
+static void test_requests_from_a_broken_kernel(void)
+{
+    start(0);
+    struct account_svc_request r;
+    memset(&r, 'a', sizeof r);          /* no NUL anywhere */
+    r.id = 77;
+    r.kind = ACCOUNT_REQ_CHECK;
+    accounts_handle(&r, &answer);
+    CHECK_EQ(answer.result, -EINVAL);
+    memset(&r, 0, sizeof r);
+    r.kind = 99;
+    accounts_handle(&r, &answer);
+    CHECK_EQ(answer.result, -EINVAL);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHECK, "", "", NULL), -EACCES);
+}
+
+/* ---------------------------------------------------------- throttle -- */
+
+static void throttle_on(uint64_t now)
+{
+    start(0);
+    throttle_enable(true);
+    throttle_reset();
+    clock_ms = now;
+}
+
+static void test_waits_grow_up_to_30_s(void)
+{
+    throttle_on(10000000);
+    const char *name = "ktthrottle";
+    CHECK_EQ(throttle_wait_ms(name), 0);
+    static const uint64_t schedule[] = { 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000 };
+    for (size_t i = 0; i < sizeof schedule / sizeof schedule[0]; i++) {
+        CHECK_EQ(throttle_failed(name), schedule[i]);
+        CHECK_EQ(throttle_wait_ms(name), schedule[i]);
+        clock_ms += schedule[i] / 2;
+        CHECK_EQ(throttle_wait_ms(name), schedule[i] - schedule[i] / 2);
+        clock_ms += schedule[i] - schedule[i] / 2;
+        CHECK_EQ(throttle_wait_ms(name), 0);
+    }
+    CHECK(THROTTLE_MAX_MS <= 30000, "never locked out for longer");
+
+    throttle_succeeded(name);           /* the right password: again from 1 s */
+    CHECK_EQ(throttle_failed(name), 1000);
+
+    clock_ms += 1000;                   /* forgotten after a long quiet time */
+    for (int i = 0; i < 4; i++) {
+        throttle_failed(name);
+        clock_ms += THROTTLE_MAX_MS;
+    }
+    clock_ms += THROTTLE_FORGET_MS;
+    CHECK_EQ(throttle_failed(name), 1000);
+}
+
+/* Through the requests: a try during the wait is not even looked at. */
+static void test_the_check_keeps_the_wait(void)
+{
+    throttle_on(20000000);
+    ask(ACCOUNT_REQ_CREATE, "ktwait", "right", NULL);
+    CHECK_EQ(check("ktwait", "wrong"), -EACCES);
+    CHECK(strstr(last_event_text, "next try in 1 s") != NULL, "%s", last_event_text);
+    CHECK_EQ(check("ktwait", "right"), -EAGAIN);
+    CHECK_EQ(answer.wait_ms, 1000);
+    CHECK(answer.uid == 0, "no identity");
+    CHECK_EQ(ask(ACCOUNT_REQ_WAIT_MS, "ktwait", NULL, NULL), 0);
+    CHECK_EQ(answer.wait_ms, 1000);
+    clock_ms += 1000;
+    CHECK_EQ(check("ktwait", "right"), 0);
+    CHECK_EQ(check("ktwait", "wrong"), -EACCES);
+    CHECK_EQ(answer.wait_ms, 0);
+    clock_ms += 1000;
+    /* An unknown name waits the same: the waits say nothing of who exists. */
+    CHECK_EQ(check("ktnobody", "x"), -EACCES);
+    CHECK_EQ(check("ktnobody", "x"), -EAGAIN);
+    CHECK_EQ(answer.wait_ms, 1000);
+    /* A change asks for the old password: it waits too. */
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktwait", "wrong", "newone"), -EACCES);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktwait", "right", "newone"), -EAGAIN);
+}
+
+static void test_names_in_one_bucket_keep_separate_waits(void)
+{
+    throttle_on(30000000);
+    char a[24] = "", b[24] = "";
+    uint32_t bucket_of[THROTTLE_BUCKETS + 1];
+    for (uint32_t i = 0; i <= THROTTLE_BUCKETS && b[0] == '\0'; i++) {
+        char name[24];
+        snprintf(name, sizeof name, "ktcollide%u", i);
+        bucket_of[i] = throttle_bucket(name);
+        for (uint32_t j = 0; j < i; j++) {
+            if (bucket_of[j] == bucket_of[i]) {
+                snprintf(a, sizeof a, "ktcollide%u", j);
+                snprintf(b, sizeof b, "ktcollide%u", i);
+                break;
+            }
+        }
+    }
+    CHECK(a[0] != '\0' && b[0] != '\0', "two names in one bucket");
+    for (int i = 0; i < 3; i++) {
+        throttle_failed(a);
+        clock_ms += 1000ull << i;
+    }
+    CHECK_EQ(throttle_failed(a), 8000);
+    CHECK_EQ(throttle_failed(b), 1000);
+    CHECK_EQ(throttle_wait_ms(a), 8000);
+    CHECK_EQ(throttle_wait_ms(b), 1000);
+    clock_ms += 1000;
+    throttle_succeeded(b);
+    CHECK_EQ(throttle_wait_ms(b), 0);
+    CHECK_EQ(throttle_wait_ms(a), 7000);
+    clock_ms += 7000;
+    CHECK_EQ(throttle_failed(a), 16000);
+    CHECK_EQ(throttle_failed(b), 1000);
+}
+
+static void fail_on_names(const char *prefix, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "%s%u", prefix, i);
+        if (throttle_wait_ms(name) == 0)
+            throttle_failed(name);
+    }
+}
+
+static void test_a_flood_of_names_does_not_reset_a_wait(void)
+{
+    throttle_on(40000000);
+    const char *victim = "ktvictim";
+    for (int i = 0; i < 4; i++) {
+        throttle_failed(victim);
+        if (i < 3)
+            clock_ms += 1000ull << i;
+    }
+    CHECK_EQ(throttle_wait_ms(victim), 8000);
+    clock_ms += 1;
+    fail_on_names("ktflood", THROTTLE_ENTRIES + 16);
+    CHECK(throttle_has_entry(victim), "a running wait's entry is never taken");
+    CHECK_EQ(throttle_wait_ms(victim), 7999);
+    clock_ms += 60000;
+    fail_on_names("ktdeluge", THROTTLE_ENTRIES);
+    CHECK(!throttle_has_entry(victim), "the oldest entry was taken");
+    clock_ms += throttle_wait_ms(victim);
+    CHECK(throttle_failed(victim) >= 16000, "its count went to its bucket");
+}
+
+int accountk_selftest(void)
+{
+    accountk_io = &test_io;
+    accountk_quiet = true;
+    test_names();
+    test_root_and_the_directory();
+    test_create_check_change_delete();
+    test_the_store();
+    test_reset_root();
+    test_the_file_is_read_strictly();
+    test_requests_from_a_broken_kernel();
+    test_waits_grow_up_to_30_s();
+    test_the_check_keeps_the_wait();
+    test_names_in_one_bucket_keep_separate_waits();
+    test_a_flood_of_names_does_not_reset_a_wait();
+    accountk_quiet = false;
+    printf("accountk self-test: %d checks, %d failed\n", checks, failures);
+    return failures == 0 ? 0 : 1;
+}

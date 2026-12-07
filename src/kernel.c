@@ -728,6 +728,11 @@ __attribute__((noreturn)) static void kmain_phase2(void)
         /* ...and know one more account: "ktuser", uid 1000 (CRED_USER).
          * Test mode: quick password hashes, no delays after a wrong one. */
         accounts_test_mode(true);
+        /* The accounts are accountk's (docs/SERVICES.md section 13): it
+         * runs for the whole test run, started by the kernel. */
+        int started = accounts_service_start(false, 5000);
+        if (started < 0)
+            klog_fail("Tests: the account service did not start (%s)", error_name(started));
         uint32_t uid = 0;
         struct account_entry who;
         if (account_by_name("ktuser", &who))

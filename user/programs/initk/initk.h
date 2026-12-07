@@ -129,6 +129,7 @@ enum initk_role {
     INITK_ROLE_NONE,
     INITK_ROLE_SESSION,             /* the session service (SERVICES.md 7)   */
     INITK_ROLE_NET,                 /* the network service (SERVICES.md 12)  */
+    INITK_ROLE_ACCOUNTS,            /* the account service (SERVICES.md 13)  */
 };
 
 /* Whether a service takes part in this boot, and if not, why not. The
@@ -215,6 +216,7 @@ struct initk_service {
     bool     protect_requested;             /* `protected = true`            */
     bool     protect;                       /* ...and honoured (securityk)   */
     enum initk_role role;
+    unsigned user_unknown_line;             /* user not listed yet (0: is)   */
 
     /* Made by initk_prepare(). */
     uint8_t  need_index[INITK_NEEDS_MAX];

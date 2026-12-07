@@ -184,6 +184,11 @@ static int64_t spawn_op(uint64_t request_user, uint64_t out_user)
             return -EPERM;
         flags |= SPAWN_NET_SERVICE;
     }
+    if (request.flags & PROCESS_SPAWN_ACCOUNT_SERVICE) {
+        if (!init)
+            return -EPERM;
+        flags |= SPAWN_ACCOUNT_SERVICE; /* process.c: /bin/accountk only */
+    }
 
     /* The account: the caller's, or (root) any other. Both numbers or
      * neither: half an account is a mistake, not a choice. */

@@ -122,13 +122,16 @@ void security_unprotect(struct process *p)
 
 bool security_process_protected(const struct process *p)
 {
-    return p != NULL && __atomic_load_n(&protected_process, __ATOMIC_ACQUIRE) == p;
+    /* securityk, and the account service (proc/accounts.h): the same
+     * promises, so the same refusals everywhere. */
+    return p != NULL && (__atomic_load_n(&protected_process, __ATOMIC_ACQUIRE) == p ||
+                         p->account_service);
 }
 
 bool security_service_is_current(void)
 {
     struct process *me = process_current();
-    return me != NULL && security_process_protected(me);
+    return me != NULL && __atomic_load_n(&protected_process, __ATOMIC_ACQUIRE) == me;
 }
 
 bool security_service_running(int64_t *pid_out)
@@ -580,6 +583,8 @@ int64_t security_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64
         return security_service_wait((struct security_request *)a, b);
     case SECURITY_SERVICE_DONE:
         return security_service_done(a, (int64_t)b);
+    case ACCOUNT_SVC_FIRST ... ACCOUNT_SVC_LAST:
+        return accounts_service_syscall(op, a, b, c);
     default:
         return -EINVAL;
     }

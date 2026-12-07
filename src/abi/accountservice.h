@@ -1,0 +1,149 @@
+/*
+ * abi/accountservice.h - the channel between the kernel and the account
+ * service, accountk (docs/SERVICES.md section 13).
+ *
+ * accountk keeps the accounts file, checks passwords, keeps the wait
+ * after wrong ones and makes every change to the accounts. The kernel
+ * keeps credentials and the directory (names and numbers, no hashes),
+ * and asks accountk whenever a password must be checked or an account
+ * changed: the console's login, SYS_LOGIN for the session, the shell's
+ * su, sudo, passwd and users.
+ *
+ * Only the one process started with PROCESS_SPAWN_ACCOUNT_SERVICE
+ * (abi/process.h; process 1 gives it, and the kernel itself for the
+ * rescue console) may use these operations: -EPERM for everyone else,
+ * root included. They are SYS_SECURITY operations:
+ *
+ *   ACCOUNT_SVC_ATTACH (struct account_svc_boot *out)
+ *       Become the account service (-EBUSY if another is attached).
+ *       `out` says what this boot asks for (test mode, the boot option
+ *       reset-root-password ...). Requests already waiting stay queued.
+ *   ACCOUNT_SVC_WAIT (struct account_svc_request *out, timeout_ms)
+ *       The next request: 0, or -ETIMEDOUT. Its passwords are wiped from
+ *       the kernel once copied out; the caller wipes its copy.
+ *   ACCOUNT_SVC_ANSWER (const struct account_svc_answer *answer)
+ *       The result of request `id`. -ENOENT if nobody waits for it any
+ *       more (it timed out): nothing happens then.
+ *   ACCOUNT_SVC_PUBLISH (const struct account_svc_entry *list, count)
+ *       The directory, replaced whole. Checked first (-EINVAL): valid
+ *       names, no name or number twice, "root" with uid 0 and gid 0,
+ *       service accounts 100..999, people 1000..65533, gid = uid.
+ *   ACCOUNT_SVC_STORE_READ (void *out, size)
+ *       The accounts file's bytes (or, after a crash between the two
+ *       steps of a save, accounts.new's): the size, -ENOENT without a
+ *       file, -ENODEV without a system disk (accounts in memory only),
+ *       -EFBIG if it doesn't fit in `size`.
+ *   ACCOUNT_SVC_STORE_REPLACE (const void *data, size)
+ *       Write the whole file (through the security service, as every
+ *       store file). -ENODEV without a system disk.
+ *   ACCOUNT_SVC_EVENT (const struct account_svc_event *event)
+ *       A line for the security log, about request `request_id` (who
+ *       asked is taken from it; 0: accountk itself).
+ */
+#ifndef ABI_ACCOUNTSERVICE_H
+#define ABI_ACCOUNTSERVICE_H
+
+#include <stdint.h>
+#include "abi/syscall.h"                /* ACCOUNT_NAME_MAX, ACCOUNT_LIST_MAX */
+
+#define ACCOUNT_SVC_ATTACH          32u
+#define ACCOUNT_SVC_WAIT            33u
+#define ACCOUNT_SVC_ANSWER          34u
+#define ACCOUNT_SVC_PUBLISH         35u
+#define ACCOUNT_SVC_STORE_READ      36u
+#define ACCOUNT_SVC_STORE_REPLACE   37u
+#define ACCOUNT_SVC_EVENT           38u
+#define ACCOUNT_SVC_FIRST           ACCOUNT_SVC_ATTACH
+#define ACCOUNT_SVC_LAST            ACCOUNT_SVC_EVENT
+
+#define ACCOUNT_SVC_SECRET_MAX      136     /* a password (128) and its '\0' */
+#define ACCOUNT_SVC_FILE_MAX        8192    /* the accounts file             */
+#define ACCOUNT_SVC_TEXT_MAX        96      /* a security log line           */
+/* The directory: the people (ACCOUNT_LIST_MAX) and the service accounts. */
+#define ACCOUNT_SVC_DIRECTORY_MAX   (ACCOUNT_LIST_MAX + 8)
+
+#define ACCOUNT_SVC_SERVICE_FIRST   100u    /* service accounts' numbers   */
+#define ACCOUNT_SVC_SERVICE_LAST    999u
+#define ACCOUNT_SVC_PEOPLE_FIRST    1000u
+#define ACCOUNT_SVC_PEOPLE_LAST     65533u  /* 65534 is nobody             */
+
+/* account_svc_boot.flags */
+#define ACCOUNT_SVC_BOOT_TEST           (1u << 0)   /* the kernel's tests: few
+                                                     * PBKDF2 rounds, no waits */
+#define ACCOUNT_SVC_BOOT_RESET_ROOT     (1u << 1)   /* reset-root-password, not
+                                                     * yet done this boot      */
+#define ACCOUNT_SVC_BOOT_KEEP_DEFAULT   (1u << 2)   /* test-keep-default-password */
+#define ACCOUNT_SVC_BOOT_STORE          (1u << 3)   /* a system disk keeps them */
+#define ACCOUNT_SVC_BOOT_RESCUE         (1u << 4)   /* started by the kernel for
+                                                     * the rescue console      */
+
+struct account_svc_boot {
+    uint32_t flags;
+    uint32_t reserved;
+};
+
+/* account_svc_request.kind */
+#define ACCOUNT_REQ_CHECK       1u      /* name, secret: is it the password?    */
+#define ACCOUNT_REQ_WAIT_MS     2u      /* name: how long must it still wait?   */
+#define ACCOUNT_REQ_CHANGE      3u      /* name, secret (old), secret2 (new)    */
+#define ACCOUNT_REQ_SET         4u      /* name, secret (new): root's say-so    */
+#define ACCOUNT_REQ_CREATE      5u      /* name, secret                         */
+#define ACCOUNT_REQ_DELETE      6u      /* name                                 */
+#define ACCOUNT_REQ_RELOAD      7u      /* the store came or went: read it again */
+
+/* account_svc_request.flags */
+#define ACCOUNT_REQ_STORE       (1u << 0)   /* RELOAD: a system disk keeps them now */
+
+struct account_svc_request {
+    uint64_t id;
+    uint32_t kind;
+    uint32_t flags;
+    uint32_t asker_uid;                 /* who asked (for the log)            */
+    uint32_t reserved;
+    int64_t  asker_pid;                 /* 0: the kernel (the console)        */
+    char     name[ACCOUNT_NAME_MAX];
+    char     secret[ACCOUNT_SVC_SECRET_MAX];
+    char     secret2[ACCOUNT_SVC_SECRET_MAX];
+};
+
+/* What a request's result means: 0 yes / done; -EACCES wrong password;
+ * -EAGAIN wait first (wait_ms); -EINVAL a name or password not allowed;
+ * -EEXIST, -ENOENT, -ENOSPC, -EPERM; a store error from saving. */
+struct account_svc_answer {
+    uint64_t id;
+    int64_t  result;
+    uint32_t uid, gid;                  /* CHECK and CREATE: the account      */
+    uint64_t wait_ms;                   /* WAIT_MS, and CHECK with -EAGAIN    */
+};
+
+/* account_svc_entry.flags */
+#define ACCOUNT_ENTRY_DEFAULT_PASSWORD  (1u << 0)   /* root: still the built-in */
+#define ACCOUNT_ENTRY_MUST_CHANGE       (1u << 1)   /* must choose a new one at
+                                                     * the next login           */
+#define ACCOUNT_ENTRY_SERVICE           (1u << 2)   /* a service account: no
+                                                     * password, no login       */
+
+struct account_svc_entry {
+    char     name[ACCOUNT_NAME_MAX];
+    uint32_t uid, gid;
+    uint32_t flags;
+    uint32_t reserved;
+};
+
+/* account_svc_event.type: the security log's (abi/security.h,
+ * SECURITY_EVENT_LOGIN_FAILED, _ACCOUNT, _PASSWORD_CHANGED, _RECOVERY). */
+struct account_svc_event {
+    uint64_t request_id;
+    uint32_t type;
+    uint32_t reserved;
+    char     who[ACCOUNT_NAME_MAX];     /* the account it is about            */
+    char     text[ACCOUNT_SVC_TEXT_MAX];
+};
+
+_Static_assert(sizeof(struct account_svc_boot) == 8, "ABI");
+_Static_assert(sizeof(struct account_svc_request) == 336, "ABI");
+_Static_assert(sizeof(struct account_svc_answer) == 32, "ABI");
+_Static_assert(sizeof(struct account_svc_entry) == 48, "ABI");
+_Static_assert(sizeof(struct account_svc_event) == 144, "ABI");
+
+#endif

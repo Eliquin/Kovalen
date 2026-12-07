@@ -135,6 +135,9 @@ static bool ask_password(const char *prompt, const char *name)
         wait = account_wait_ms(name);
         kprintf("Too many wrong passwords. Try again in %lu s.\n",
                 wait > 0 ? (wait + 999) / 1000 : 1);
+    } else if (err == -EHOSTDOWN || err == -ETIMEDOUT) {
+        kprintf("No password can be checked: the account service (accountk) is not "
+                "running.\n");
     } else if (err < 0) {
         wait = account_wait_ms(name);
         kprintf("Wrong password.");

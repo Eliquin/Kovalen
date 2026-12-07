@@ -30,6 +30,7 @@ static const struct fake_file stick[] = {
     { "/boot/kernel.elf",                    "the kernel" },
     { "/boot/bin/initk",                     "initk" },
     { "/boot/bin/securityk",                 "securityk" },
+    { "/boot/bin/accountk",                  "accountk" },
     { "/boot/bin/sessionk",                  "sessionk" },
     { "/boot/bin/login",                     "login" },
     { "/boot/bin/desktop",                   "desktop" },
@@ -346,7 +347,7 @@ KTEST(boot_policy_no_empty_or_damaged_list_stops_a_release_boot)
     write_list(NULL, "0123  /boot/bin/x\n");
     judge(BOOT_POLICY_RELEASE, true, &sc, &r);
     KCHECK_EQ(r.verdict, BOOT_VERDICT_RESCUE);
-    KCHECK(strstr(r.reason, "damaged (line 10") != NULL);
+    KCHECK(strstr(r.reason, "damaged (line 11") != NULL);
     KCHECK_EQ(r.checked, 0u);               /* not trusted for any file */
     judge(BOOT_POLICY_DEVELOPMENT, true, &sc, &r);
     KCHECK_EQ(r.verdict, BOOT_VERDICT_UNCHECKED);
@@ -446,8 +447,8 @@ KTEST(boot_policy_a_changed_critical_file_fails_closed)
     struct boot_scene sc;
     struct boot_policy_result r;
     static const char *const critical[] = {
-        "/boot/kernel.elf", "/boot/bin/initk", "/boot/bin/securityk", "/boot/bin/sessionk",
-        "/boot/bin/login", "/boot/bin/desktop", "/boot/res/services/sessionk.conf",
+        "/boot/kernel.elf", "/boot/bin/initk", "/boot/bin/securityk", "/boot/bin/accountk",
+        "/boot/bin/sessionk", "/boot/bin/login", "/boot/bin/desktop", "/boot/res/services/sessionk.conf",
     };
     for (size_t i = 0; i < sizeof critical / sizeof critical[0]; i++) {
         write_list(NULL, NULL);

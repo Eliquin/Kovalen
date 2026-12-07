@@ -12,6 +12,9 @@
 #               rescue:<reason>  the rescue console takes over, with
 #                                "<reason>" in its line (the start of it),
 #                                and initk never starts
+#               locked:<reason>  as rescue, but a release build with no
+#                                account service it may trust: the console
+#                                stays locked and never asks for a login
 #               crash:<text>     a kernel crash report with <text> in it
 #       also    (optional) more lines the log must hold, separated by " && "
 #   prepare NAME STICK-FOLDER    changes the copy for case NAME
@@ -119,6 +122,21 @@ judge() {
             echo "FAIL: the services started"
         elif grep -aq "Rescue: THE RESCUE CONSOLE TAKES OVER" "$log" && grep -aq "login:" "$log"; then
             if grep -a "Rescue: THE RESCUE CONSOLE TAKES OVER" "$log" | grep -aqF ": $text"; then
+                echo PASS
+            else
+                echo "FAIL: wrong reason - $(grep -a -m1 'Rescue: THE RESCUE' "$log")"
+            fi
+        fi ;;
+    locked)
+        # A release rescue with no account service it may trust: the
+        # console says why and stays locked (no password can be checked).
+        if grep -aq "Session: login screen started\|initk: process 1" "$log"; then
+            echo "FAIL: the services started"
+        elif grep -aq "Rescue: THE RESCUE CONSOLE TAKES OVER" "$log" &&
+             grep -aq "console stays locked" "$log"; then
+            if grep -aq "login:" "$log"; then
+                echo "FAIL: the console asked for a login with no account service"
+            elif grep -a "Rescue: THE RESCUE CONSOLE TAKES OVER" "$log" | grep -aqF ": $text"; then
                 echo PASS
             else
                 echo "FAIL: wrong reason - $(grep -a -m1 'Rescue: THE RESCUE' "$log")"

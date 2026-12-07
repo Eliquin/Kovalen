@@ -1,0 +1,580 @@
+/*
+ * accounts.c - the accounts themselves: the file, the passwords, the
+ * rules, and every request the kernel sends (moved out of the kernel's
+ * src/proc/accounts.c in Foundation 2 item 3, same file, same rules).
+ *
+ * THE FILE  (Kovalen/System/accounts on the system disk)
+ *     # comment
+ *     name:uid:gid:iterations:salt:PBKDF2-HMAC-SHA256
+ *     root:0:0:default::             root still has the built-in password
+ * Read strictly: anything wrong at all - a bad line, a name or number
+ * twice, no root - rejects the whole file, and the accounts in memory
+ * stay: half a list of accounts is worse than none. Written whole, only
+ * through the kernel (the security service writes it: NAME.new, then
+ * renamed over NAME), and a change that can't be saved doesn't happen.
+ *
+ * THE DIRECTORY
+ * After every load and change the kernel gets the list of names and
+ * numbers (no hashes): the people from the file and the service accounts
+ * below. It is what `ls`, `id`, private homes and the login screen see.
+ *
+ * SERVICE ACCOUNTS (debt K141)
+ * Built in, not in the file, never able to log in (no password, no home):
+ * services that need nothing of root's run as one. Their names are
+ * reserved for people.
+ */
+#include "accountk.h"
+#include "lib/sha256.h"
+
+#define MIN_ITERATIONS  1
+#define MAX_ITERATIONS  10000000u
+
+static const struct {
+    const char *name;
+    uint32_t    uid;
+} service_accounts[] = {
+    { "netk", 100 },                    /* the network service (section 12) */
+};
+#define SERVICE_ACCOUNTS (sizeof service_accounts / sizeof service_accounts[0])
+
+static const char *const reserved_names[] = {
+    "root", "nobody", "login", "admin", "administrator", "system", "home", "user",
+    "users", "guest", "settings",
+};
+
+static struct accountk_account table[ACCOUNT_LIST_MAX];
+static bool     persistent;             /* a system disk keeps them       */
+static bool     test_mode;
+static bool     keep_default;           /* test-keep-default-password     */
+static uint32_t iterations_for_new = ACCOUNTK_ITERATIONS;
+
+/* ------------------------------------------------------------ the rules -- */
+
+bool accounts_name_valid(const char *name)
+{
+    size_t n = strlen(name);
+    if (n == 0 || n >= ACCOUNT_NAME_MAX)
+        return false;
+    if (!((name[0] >= 'a' && name[0] <= 'z') || name[0] == '_'))
+        return false;
+    for (size_t i = 1; i < n; i++) {
+        char c = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return false;
+    }
+    for (size_t i = 0; i < sizeof reserved_names / sizeof reserved_names[0]; i++)
+        if (strcmp(name, reserved_names[i]) == 0)
+            return false;
+    for (size_t i = 0; i < SERVICE_ACCOUNTS; i++)
+        if (strcmp(name, service_accounts[i].name) == 0)
+            return false;
+    return true;
+}
+
+bool accounts_password_valid(const char *password)
+{
+    size_t n = strlen(password);
+    if (n == 0 || n > ACCOUNT_SVC_SECRET_MAX - 8)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if ((unsigned char)password[i] < 0x20 || password[i] == 0x7f)
+            return false;                   /* no control characters */
+    return true;
+}
+
+bool accounts_new_password_acceptable(const char *password)
+{
+    size_t n = strlen(password);
+    size_t d = sizeof ACCOUNTK_DEFAULT_ROOT_PASSWORD - 1;
+    return accounts_password_valid(password) && n >= LOGIN_NEW_PASSWORD_MIN &&
+           !(n == d && memcmp(password, ACCOUNTK_DEFAULT_ROOT_PASSWORD, d) == 0);
+}
+
+/* ------------------------------------------------------------- the file -- */
+
+static void hex_write(char *out, const uint8_t *bytes, size_t n)
+{
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        out[2 * i] = digits[bytes[i] >> 4];
+        out[2 * i + 1] = digits[bytes[i] & 15];
+    }
+    out[2 * n] = '\0';
+}
+
+static int hex_digit(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool hex_read(const char *text, size_t length, uint8_t *out, size_t n)
+{
+    if (length != 2 * n)
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        int hi = hex_digit(text[2 * i]), lo = hex_digit(text[2 * i + 1]);
+        if (hi < 0 || lo < 0)
+            return false;
+        out[i] = (uint8_t)(hi << 4 | lo);
+    }
+    return true;
+}
+
+static bool number_read(const char *text, size_t length, uint32_t *out)
+{
+    if (length == 0 || length > 10)
+        return false;
+    uint64_t value = 0;
+    for (size_t i = 0; i < length; i++) {
+        if (text[i] < '0' || text[i] > '9')
+            return false;
+        value = value * 10 + (uint64_t)(text[i] - '0');
+    }
+    if (value > 0xffffffffull)
+        return false;
+    *out = (uint32_t)value;
+    return true;
+}
+
+int accounts_parse(const char *text, size_t size, struct accountk_account *out)
+{
+    memset(out, 0, sizeof(struct accountk_account) * ACCOUNT_LIST_MAX);
+    size_t count = 0;
+    bool have_root = false;
+    size_t i = 0;
+    while (i < size) {
+        size_t end = i;
+        while (end < size && text[end] != '\n')
+            end++;
+        const char *line = text + i;
+        size_t length = end - i;
+        i = end + 1;
+        if (length > 0 && line[length - 1] == '\r')
+            length--;
+        if (length == 0 || line[0] == '#')
+            continue;
+        if (memchr(line, '\0', length) != NULL)
+            return -EINVAL;
+        /* Six fields. */
+        const char *field[6];
+        size_t field_length[6];
+        size_t f = 0, start = 0;
+        for (size_t k = 0; k <= length; k++) {
+            if (k == length || line[k] == ':') {
+                if (f == 6)
+                    return -EINVAL;
+                field[f] = line + start;
+                field_length[f] = k - start;
+                f++;
+                start = k + 1;
+            }
+        }
+        if (f != 6 || count == ACCOUNT_LIST_MAX)
+            return -EINVAL;
+        struct accountk_account *a = &out[count];
+        if (field_length[0] == 0 || field_length[0] >= ACCOUNT_NAME_MAX)
+            return -EINVAL;
+        memcpy(a->name, field[0], field_length[0]);
+        a->name[field_length[0]] = '\0';
+        if (!number_read(field[1], field_length[1], &a->uid) ||
+            !number_read(field[2], field_length[2], &a->gid))
+            return -EINVAL;
+        bool is_root = strcmp(a->name, "root") == 0;
+        if (is_root != (a->uid == 0) || (is_root && a->gid != 0))
+            return -EINVAL;
+        if (!is_root && (!accounts_name_valid(a->name) || a->uid < ACCOUNT_SVC_PEOPLE_FIRST ||
+                         a->uid > ACCOUNT_SVC_PEOPLE_LAST || a->gid != a->uid))
+            return -EINVAL;
+        if (is_root && field_length[3] == 7 && memcmp(field[3], "default", 7) == 0) {
+            if (field_length[4] != 0 || field_length[5] != 0)
+                return -EINVAL;
+            a->default_password = true;
+        } else if (!number_read(field[3], field_length[3], &a->iterations) ||
+                   a->iterations < MIN_ITERATIONS || a->iterations > MAX_ITERATIONS ||
+                   !hex_read(field[4], field_length[4], a->salt, ACCOUNTK_SALT) ||
+                   !hex_read(field[5], field_length[5], a->hash, ACCOUNTK_HASH)) {
+            return -EINVAL;
+        }
+        for (size_t k = 0; k < count; k++)
+            if (out[k].uid == a->uid || strcmp(out[k].name, a->name) == 0)
+                return -EINVAL;
+        a->used = true;
+        have_root |= is_root;
+        count++;
+    }
+    return have_root ? 0 : -EINVAL;
+}
+
+size_t accounts_format(const struct accountk_account *list, char *out, size_t size)
+{
+    int w = snprintf(out, size, "# Kovalen accounts - written by accountk (users, passwd).\n"
+                                "# name:uid:gid:iterations:salt:PBKDF2-HMAC-SHA256\n");
+    size_t n = w > 0 ? (size_t)w : 0;
+    for (size_t i = 0; i < ACCOUNT_LIST_MAX && n < size; i++) {
+        const struct accountk_account *a = &list[i];
+        if (!a->used)
+            continue;
+        if (a->default_password) {
+            w = snprintf(out + n, size - n, "%s:%u:%u:default::\n", a->name, a->uid, a->gid);
+        } else {
+            char salt[2 * ACCOUNTK_SALT + 1], hash[2 * ACCOUNTK_HASH + 1];
+            hex_write(salt, a->salt, ACCOUNTK_SALT);
+            hex_write(hash, a->hash, ACCOUNTK_HASH);
+            w = snprintf(out + n, size - n, "%s:%u:%u:%u:%s:%s\n", a->name, a->uid, a->gid,
+                         a->iterations, salt, hash);
+        }
+        n += w > 0 ? (size_t)w : 0;
+    }
+    return n < size ? n : size;
+}
+
+/* ------------------------------------------------------- the table -- */
+
+static void make_root(struct accountk_account *a)
+{
+    memset(a, 0, sizeof *a);
+    a->used = true;
+    a->default_password = true;
+    strlcpy(a->name, "root", sizeof a->name);
+}
+
+static void set_password(struct accountk_account *a, const char *password)
+{
+    a->default_password = false;
+    a->iterations = iterations_for_new;
+    accountk_io->random(a->salt, sizeof a->salt);
+    pbkdf2_sha256(password, strlen(password), a->salt, sizeof a->salt, a->iterations,
+                  a->hash, sizeof a->hash);
+}
+
+static struct accountk_account *find(struct accountk_account *list, const char *name)
+{
+    for (size_t i = 0; i < ACCOUNT_LIST_MAX; i++)
+        if (list[i].used && strcmp(list[i].name, name) == 0)
+            return &list[i];
+    return NULL;
+}
+
+static bool must_change(const struct accountk_account *a)
+{
+    return a->uid == 0 && a->default_password && !keep_default;
+}
+
+/* The directory for the kernel: the people, then the service accounts. */
+static void publish(void)
+{
+    struct account_svc_entry list[ACCOUNT_SVC_DIRECTORY_MAX];
+    memset(list, 0, sizeof list);
+    size_t n = 0;
+    for (size_t i = 0; i < ACCOUNT_LIST_MAX; i++) {
+        const struct accountk_account *a = &table[i];
+        if (!a->used)
+            continue;
+        strlcpy(list[n].name, a->name, sizeof list[n].name);
+        list[n].uid = a->uid;
+        list[n].gid = a->gid;
+        list[n].flags = (a->default_password ? ACCOUNT_ENTRY_DEFAULT_PASSWORD : 0) |
+                        (must_change(a) ? ACCOUNT_ENTRY_MUST_CHANGE : 0);
+        n++;
+    }
+    for (size_t i = 0; i < SERVICE_ACCOUNTS && n < ACCOUNT_SVC_DIRECTORY_MAX; i++) {
+        strlcpy(list[n].name, service_accounts[i].name, sizeof list[n].name);
+        list[n].uid = list[n].gid = service_accounts[i].uid;
+        list[n].flags = ACCOUNT_ENTRY_SERVICE;
+        n++;
+    }
+    int err = accountk_io->publish(list, n);
+    if (err < 0)
+        accountk_log("the kernel refused the directory (%s)", error_name(-err));
+}
+
+/* Save the changed copy, and only then make it the table - a change that
+ * can't be kept doesn't happen. */
+static int commit(struct accountk_account *changed)
+{
+    if (persistent) {
+        static char text[ACCOUNT_SVC_FILE_MAX];
+        size_t length = accounts_format(changed, text, sizeof text);
+        int err = accountk_io->store_replace(text, length);
+        secure_zero(text, sizeof text);
+        if (err == -ENODEV) {
+            persistent = false;         /* the disk went: memory only */
+        } else if (err < 0) {
+            accountk_log("can't save the accounts: %s", error_name(-err));
+            return err;
+        }
+    }
+    memcpy(table, changed, sizeof table);
+    publish();
+    return 0;
+}
+
+static void reset_root(uint64_t request)
+{
+    struct accountk_account copy[ACCOUNT_LIST_MAX];
+    memcpy(copy, table, sizeof copy);
+    struct accountk_account *root = find(copy, "root");
+    int err = 0;
+    if (root != NULL && !root->default_password) {
+        make_root(root);
+        err = commit(copy);
+    }
+    secure_zero(copy, sizeof copy);
+    if (err == 0) {
+        accountk_log("root's password was reset to the built-in one by the boot option "
+                     "reset-root-password; it must be changed at the next login");
+        accountk_io->event(request, SECURITY_EVENT_RECOVERY, "boot",
+                           "reset-root-password: root has the built-in password again");
+    } else {
+        accountk_log("reset-root-password: can't save the change (%s)", error_name(-err));
+    }
+}
+
+void accounts_reload(bool keep)
+{
+    persistent = keep;
+    if (!persistent) {
+        publish();
+        return;
+    }
+    static char text[ACCOUNT_SVC_FILE_MAX];
+    int64_t size = accountk_io->store_read(text, sizeof text);
+    if (size == -ENODEV) {
+        persistent = false;
+        accountk_log("no system disk: the accounts are kept in memory only");
+    } else if (size == -ENOENT) {
+        /* A new system disk: what is in memory goes onto it. */
+        struct accountk_account copy[ACCOUNT_LIST_MAX];
+        memcpy(copy, table, sizeof copy);
+        if (commit(copy) == 0)
+            accountk_log("the accounts are kept on the system disk from now on");
+        secure_zero(copy, sizeof copy);
+    } else if (size < 0) {
+        accountk_log("can't read the accounts file (%s): using the accounts in memory",
+                     error_name((int)-size));
+    } else {
+        static struct accountk_account parsed[ACCOUNT_LIST_MAX];
+        int err = accounts_parse(text, (size_t)size, parsed);
+        if (err == 0) {
+            memcpy(table, parsed, sizeof table);
+            accountk_log("read the accounts from the system disk");
+        } else {
+            accountk_log("the accounts file is damaged: using the accounts in memory");
+            accountk_io->event(0, SECURITY_EVENT_RECOVERY, "accounts",
+                               "the accounts file is damaged: not used");
+        }
+        secure_zero(parsed, sizeof parsed);
+    }
+    secure_zero(text, sizeof text);
+    publish();
+}
+
+void accounts_start(uint32_t boot)
+{
+    test_mode = (boot & ACCOUNT_SVC_BOOT_TEST) != 0;
+    keep_default = (boot & ACCOUNT_SVC_BOOT_KEEP_DEFAULT) != 0;
+    iterations_for_new = test_mode ? ACCOUNTK_TEST_ITERATIONS : ACCOUNTK_ITERATIONS;
+    throttle_enable(!test_mode);
+    memset(table, 0, sizeof table);
+    make_root(&table[0]);
+    accounts_reload((boot & ACCOUNT_SVC_BOOT_STORE) != 0);
+    if (boot & ACCOUNT_SVC_BOOT_RESET_ROOT)
+        reset_root(0);
+}
+
+/* ---------------------------------------------------------- requests -- */
+
+static void event(const struct account_svc_request *r, uint32_t type, const char *who,
+                  const char *format, ...) __attribute__((format(printf, 4, 5)));
+static void event(const struct account_svc_request *r, uint32_t type, const char *who,
+                  const char *format, ...)
+{
+    char text[ACCOUNT_SVC_TEXT_MAX];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    accountk_io->event(r->id, type, who, text);
+}
+
+/* Is it the password? The same work whether the account exists or not, so
+ * the time taken says nothing about which names exist. */
+static int check(const struct account_svc_request *r, struct account_svc_answer *out)
+{
+    uint64_t wait = throttle_wait_ms(r->name);
+    if (wait > 0) {
+        out->wait_ms = wait;
+        return -EAGAIN;                 /* not even looked at */
+    }
+    struct accountk_account a;
+    struct accountk_account *found = find(table, r->name);
+    bool exists = found != NULL;
+    if (exists)
+        a = *found;
+    size_t length = strlen(r->secret);
+    bool ok;
+    if (exists && a.default_password) {
+        uint8_t ignored[ACCOUNTK_HASH];
+        pbkdf2_sha256(r->secret, length, "kovalen-default", 15, iterations_for_new,
+                      ignored, sizeof ignored);
+        size_t n = sizeof ACCOUNTK_DEFAULT_ROOT_PASSWORD - 1;
+        ok = length == n && constant_time_equal(r->secret, ACCOUNTK_DEFAULT_ROOT_PASSWORD, n);
+    } else {
+        if (!exists) {
+            memset(&a, 0, sizeof a);
+            a.iterations = iterations_for_new;
+        }
+        uint8_t hash[ACCOUNTK_HASH];
+        pbkdf2_sha256(r->secret, length, a.salt, sizeof a.salt, a.iterations, hash,
+                      sizeof hash);
+        ok = constant_time_equal(hash, a.hash, sizeof hash) && exists;
+        secure_zero(hash, sizeof hash);
+    }
+    if (ok) {
+        throttle_succeeded(r->name);
+        out->uid = a.uid;
+        out->gid = a.gid;
+    }
+    secure_zero(&a, sizeof a);
+    if (ok)
+        return 0;
+    wait = throttle_failed(r->name);
+    /* An unknown name is not written down: it is often a password typed
+     * into the name field. */
+    const char *who = exists ? r->name : "(unknown name)";
+    if (wait == 0)                      /* the waits are off (test mode) */
+        event(r, SECURITY_EVENT_LOGIN_FAILED, who, "wrong password");
+    else
+        event(r, SECURITY_EVENT_LOGIN_FAILED, who, "wrong password; next try in %lu s%s",
+              (unsigned long)(wait / 1000), wait >= THROTTLE_MAX_MS ? " (the longest wait)" : "");
+    return -EACCES;
+}
+
+static int set(const struct account_svc_request *r, const char *password)
+{
+    if (!accounts_password_valid(password))
+        return -EINVAL;
+    struct accountk_account copy[ACCOUNT_LIST_MAX];
+    memcpy(copy, table, sizeof copy);
+    struct accountk_account *a = find(copy, r->name);
+    int err = -ENOENT;
+    if (a != NULL) {
+        set_password(a, password);
+        err = commit(copy);
+    }
+    secure_zero(copy, sizeof copy);
+    if (err == 0)
+        event(r, SECURITY_EVENT_PASSWORD_CHANGED, r->name, "password changed");
+    return err;
+}
+
+static int change(const struct account_svc_request *r, struct account_svc_answer *out)
+{
+    int err = check(r, out);
+    if (err < 0)
+        return err;
+    if (!accounts_new_password_acceptable(r->secret2))
+        return -EINVAL;
+    return set(r, r->secret2);
+}
+
+static int create(const struct account_svc_request *r, struct account_svc_answer *out)
+{
+    if (!accounts_name_valid(r->name) || !accounts_password_valid(r->secret))
+        return -EINVAL;
+    struct accountk_account copy[ACCOUNT_LIST_MAX];
+    memcpy(copy, table, sizeof copy);
+    struct accountk_account *slot = NULL;
+    uint32_t uid = ACCOUNT_SVC_PEOPLE_FIRST;
+    int err = 0;
+    for (size_t i = 0; i < ACCOUNT_LIST_MAX; i++) {
+        if (!copy[i].used) {
+            if (slot == NULL)
+                slot = &copy[i];
+            continue;
+        }
+        if (strcmp(copy[i].name, r->name) == 0)
+            err = -EEXIST;
+        if (copy[i].uid >= uid)
+            uid = copy[i].uid + 1;
+    }
+    if (err == 0 && (slot == NULL || uid > ACCOUNT_SVC_PEOPLE_LAST))
+        err = -ENOSPC;
+    if (err == 0) {
+        memset(slot, 0, sizeof *slot);
+        slot->used = true;
+        slot->uid = slot->gid = uid;
+        strlcpy(slot->name, r->name, sizeof slot->name);
+        set_password(slot, r->secret);
+        err = commit(copy);
+    }
+    secure_zero(copy, sizeof copy);
+    if (err == 0) {
+        out->uid = out->gid = uid;
+        event(r, SECURITY_EVENT_ACCOUNT, r->name, "account created (uid %u)", uid);
+    }
+    return err;
+}
+
+static int delete(const struct account_svc_request *r)
+{
+    if (strcmp(r->name, "root") == 0)
+        return -EPERM;
+    struct accountk_account copy[ACCOUNT_LIST_MAX];
+    memcpy(copy, table, sizeof copy);
+    struct accountk_account *a = find(copy, r->name);
+    int err = -ENOENT;
+    if (a != NULL) {
+        memset(a, 0, sizeof *a);
+        err = commit(copy);
+    }
+    secure_zero(copy, sizeof copy);
+    if (err == 0)
+        event(r, SECURITY_EVENT_ACCOUNT, r->name, "account deleted");
+    return err;
+}
+
+void accounts_handle(const struct account_svc_request *r, struct account_svc_answer *out)
+{
+    out->result = 0;
+    out->uid = out->gid = 0;
+    out->wait_ms = 0;
+    /* The kernel copies strings in NUL-terminated; a name that isn't one
+     * can't be any account's. */
+    if (memchr(r->name, '\0', sizeof r->name) == NULL ||
+        memchr(r->secret, '\0', sizeof r->secret) == NULL ||
+        memchr(r->secret2, '\0', sizeof r->secret2) == NULL) {
+        out->result = -EINVAL;
+        return;
+    }
+    switch (r->kind) {
+    case ACCOUNT_REQ_CHECK:
+        out->result = check(r, out);
+        break;
+    case ACCOUNT_REQ_WAIT_MS:
+        out->wait_ms = throttle_wait_ms(r->name);
+        break;
+    case ACCOUNT_REQ_CHANGE:
+        out->result = change(r, out);
+        out->uid = out->gid = 0;
+        break;
+    case ACCOUNT_REQ_SET:
+        out->result = set(r, r->secret);
+        break;
+    case ACCOUNT_REQ_CREATE:
+        out->result = create(r, out);
+        break;
+    case ACCOUNT_REQ_DELETE:
+        out->result = delete(r);
+        break;
+    case ACCOUNT_REQ_RELOAD:
+        accounts_reload((r->flags & ACCOUNT_REQ_STORE) != 0);
+        break;
+    default:
+        out->result = -EINVAL;
+        break;
+    }
+}

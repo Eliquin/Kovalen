@@ -183,11 +183,29 @@ def fwconf_seeds():
             "off": b"[firewall]\nenabled = false\nping = true\nallow = []\n"}
 
 
+def accounts_seeds():
+    # Byte 0 even: an accounts file as accountk writes it; odd: a request.
+    salt, digest = "00" * 16, "ab" * 32
+    good = ("# Kovalen accounts - written by accountk (users, passwd).\n"
+            "# name:uid:gid:iterations:salt:PBKDF2-HMAC-SHA256\n"
+            "root:0:0:default::\n"
+            f"alice:1000:1000:2:{salt}:{digest}\n"
+            f"bob:1001:1001:30000:{salt}:{digest}\r\n")
+    changed = f"root:0:0:2:{salt}:{digest}\nkt_x-1:65533:65533:1:{salt}:{digest}\n"
+    request = struct.pack("<QIIIIq", 1, 1, 0, 1000, 0, 7) + b"root".ljust(32, b"\0") + \
+        b"toor".ljust(136, b"\0") + b"".ljust(136, b"\0")
+    create = struct.pack("<QIIIIq", 2, 5, 0, 0, 0, 7) + b"carol".ljust(32, b"\0") + \
+        b"secret".ljust(136, b"\0") + b"".ljust(136, b"\0")
+    return {"file": b"\x00" + good.encode(), "root": b"\x00" + changed.encode(),
+            "damaged": b"\x00root:0:0:default::\nroot:0:0:default::\n",
+            "check": b"\x01" + request, "create": b"\x01" + create}
+
+
 def main():
     out = sys.argv[1]
     targets = {"frames": frames(), "tcp": tcp_seeds(), "dhcp": dhcp_seeds(), "dns": dns_seeds(),
                "wifi": wifi_seeds(), "eapol": eapol_seeds(), "ccmp": ccmp_seeds(), "netsvc": netsvc_seeds(),
-               "fwconf": fwconf_seeds()}
+               "fwconf": fwconf_seeds(), "accounts": accounts_seeds()}
     for target, seeds in targets.items():
         folder = os.path.join(out, target)
         os.makedirs(folder, exist_ok=True)

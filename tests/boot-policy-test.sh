@@ -17,15 +17,17 @@
 #   release-critical   /boot/bin/desktop changed         rescue console
 #   release-service    a service file changed            rescue console
 #   release-missing    the desktop not loaded            rescue console
-#   release-no-list    the list of hashes not loaded     rescue console, and
-#                                                        every file left out
+#   release-no-list    the list of hashes not loaded     rescue console, locked
+#                                                        (every file left out,
+#                                                        accountk with them)
 #   release-rewritten  desktop changed AND its line in
-#                      the list rewritten to match       rescue console (the list
-#                                                        is not the kernel's own)
+#                      the list rewritten to match       rescue console, locked
+#                                                        (the list is not the
+#                                                        kernel's own)
 #   release-alias      the desktop loaded once more as
 #                      /boot/desktop (found as /bin too) rescue console
 #   release-selftest   the boot menu says selftest       ignored, login screen
-#   release-damaged    a line of the list damaged        rescue console
+#   release-damaged    a line of the list damaged        rescue console, locked
 #   release-loosen     desktop changed, and the boot
 #                      menu says bootpolicy=development  rescue console (ignored)
 #   dev-critical       development stick, desktop
@@ -67,9 +69,9 @@ CASES=(
 "release-critical |release|rescue:release boot policy: the critical file /boot/bin/desktop does not match its hash|$NOT_STARTED"
 "release-service  |release|rescue:release boot policy: the critical file /boot/res/services/sessionk.conf does not match|$NOT_STARTED"
 "release-missing  |release|rescue:release boot policy: the critical file /boot/bin/desktop is missing|$NOT_STARTED"
-"release-no-list  |release|rescue:release boot policy: there is no list of hashes on the boot stick|left out - none could be checked && $NOT_STARTED"
-"release-damaged  |release|rescue:release boot policy: the list of hashes is damaged (line 3|$NOT_STARTED"
-"release-rewritten|release|rescue:release boot policy: the list of hashes on the boot stick is not the one this kernel was built with|$NOT_STARTED"
+"release-no-list  |release|locked:release boot policy: there is no list of hashes on the boot stick|left out - none could be checked && $NOT_STARTED"
+"release-damaged  |release|locked:release boot policy: the list of hashes is damaged (line 3|$NOT_STARTED"
+"release-rewritten|release|locked:release boot policy: the list of hashes on the boot stick is not the one this kernel was built with|$NOT_STARTED"
 "release-alias    |release|rescue:release boot policy: the critical file /boot/desktop is not in the list of hashes|$NOT_STARTED"
 "release-selftest |release|boot:Tests: 'selftest' ignored - a release build does not run the kernel tests"
 "release-loosen   |release|rescue:release boot policy: the critical file /boot/bin/desktop does not match its hash|'bootpolicy=development' ignored && $NOT_STARTED"

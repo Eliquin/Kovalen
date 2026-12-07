@@ -35,6 +35,7 @@
  * is allowed but not needed; when it is there it must be the same (so a
  * file copied to a new name and not edited is caught).
  */
+#include "abi/accountservice.h"
 #include "initk.h"
 #include "lib/settings_internal.h"
 
@@ -138,7 +139,10 @@ const char *initk_ready_name(enum initk_ready ready)
 
 const char *initk_role_name(enum initk_role role)
 {
-    return role == INITK_ROLE_SESSION ? "session" : role == INITK_ROLE_NET ? "net" : "";
+    return role == INITK_ROLE_SESSION    ? "session"
+         : role == INITK_ROLE_NET        ? "net"
+         : role == INITK_ROLE_ACCOUNTS   ? "accounts"
+                                         : "";
 }
 
 /* ----------------------------------------------------------- problems -- */
@@ -556,9 +560,9 @@ static void read_entry(struct reader *rd, const struct line *l)
         get_bool(rd, l, &s->protect_requested);
         break;
     case FIELD_ROLE: {
-        static const char *const words[] = { "", "session", "net" };
+        static const char *const words[] = { "", "session", "net", "accounts" };
         unsigned w;
-        if (get_choice(rd, l, words, 3, "\"\", \"session\" or \"net\"", &w))
+        if (get_choice(rd, l, words, 4, "\"\", \"session\", \"net\" or \"accounts\"", &w))
             s->role = (enum initk_role)w;
         break;
     }
@@ -609,21 +613,31 @@ static void check_whole(struct reader *rd)
                          "kernel takes at most %d", bytes, SPAWN_MAX_ARG_BYTES);
     }
 
-    if (r->checks == NULL || r->checks->user_exists == NULL ||
-        !r->checks->user_exists(r->checks->context, s->user))
+    /* An account not in the list yet may be a service account, which the
+     * account service publishes once it runs (SERVICES.md section 13): it
+     * is checked again when the service starts, and initk_prepare() warns
+     * only when no account service is there to make it. "nobody" is never
+     * one a service can run as. */
+    if (strcmp(s->user, "nobody") == 0 || r->checks == NULL || r->checks->user_exists == NULL)
         initk_refuse(r, rd->index, rd->seen[FIELD_USER], "there is no account '%s'", s->user);
+    else if (!r->checks->user_exists(r->checks->context, s->user))
+        s->user_unknown_line = rd->seen[FIELD_USER] != 0 ? rd->seen[FIELD_USER] : 1;
 
-    /* SERVICES.md: `protected` is only honoured for securityk (and the
-     * kernel only protects /bin/securityk). Asking for it elsewhere is
-     * not a reason to refuse the service - it just runs unprotected -
-     * but it is said, because whoever wrote it expected protection. */
+    /* SERVICES.md: `protected` is only honoured for securityk and
+     * accountk (and the kernel only protects /bin/securityk and
+     * /bin/accountk). Asking for it elsewhere is not a reason to refuse
+     * the service - it just runs unprotected - but it is said, because
+     * whoever wrote it expected protection. */
     if (s->protect_requested) {
-        if (strcmp(s->name, "securityk") == 0 && strcmp(s->program, "securityk") == 0)
+        if ((strcmp(s->name, "securityk") == 0 && strcmp(s->program, "securityk") == 0) ||
+            (strcmp(s->name, "accountk") == 0 && strcmp(s->program, "accountk") == 0 &&
+             s->role == INITK_ROLE_ACCOUNTS))
             s->protect = true;
         else
             initk_problem(r, INITK_WARNING, s->file, rd->seen[FIELD_PROTECTED],
-                          "protected = true is only honoured for the service securityk "
-                          "running /bin/securityk: '%s' runs unprotected", s->name);
+                          "protected = true is only honoured for the services securityk "
+                          "and accountk, running their own programs: '%s' runs unprotected",
+                          s->name);
     }
 }
 
@@ -810,8 +824,9 @@ static bool system_program_exists(void *context, const char *program)
 static bool system_user_exists(void *context, const char *user)
 {
     (void)context;
-    static struct account_entry accounts[ACCOUNT_LIST_MAX];
-    long n = account_list(accounts, ACCOUNT_LIST_MAX);
+    /* People and the service accounts (netk ...): the whole directory. */
+    static struct account_entry accounts[ACCOUNT_SVC_DIRECTORY_MAX];
+    long n = account_list(accounts, ACCOUNT_SVC_DIRECTORY_MAX);
     for (long i = 0; i < n; i++)
         if (strncmp(accounts[i].name, user, sizeof accounts[i].name) == 0)
             return true;

@@ -1,87 +1,102 @@
 /*
- * accounts.c - the user accounts and their passwords. See accounts.h.
+ * accounts.c - the kernel's end of the accounts (accounts.h): the
+ * directory accountk publishes, and the channel to accountk
+ * (abi/accountservice.h, docs/SERVICES.md section 13).
+ *
+ * THE REQUESTS
+ * A thread that needs accountk (a login, `su`, `users create`) fills one
+ * of REQUEST_SLOTS slots and sleeps until the answer, accountk's end, or
+ * ACCOUNTS_REQUEST_TIMEOUT_MS. accountk takes the oldest untaken slot
+ * (ACCOUNT_SVC_WAIT): the passwords in it are wiped from the kernel as
+ * soon as they are copied out. ACCOUNT_SVC_ANSWER completes the slot of
+ * that number - only one that is taken and not yet answered; anything
+ * else is -ENOENT and changes nothing.
+ *
+ * WHAT THE KERNEL DOESN'T TAKE ON TRUST
+ *   - an identity: a yes to a CHECK gives only the uid and gid the
+ *     directory has for that name (a person's or root's, never a service
+ *     account's); an answer that says otherwise is refused and logged;
+ *   - the directory: checked whole before it replaces the old one
+ *     (publish_check);
+ *   - security log lines: only the kinds about accounts, stamped with
+ *     who asked the request they are about, not who accountk says.
+ *
+ * A REQUEST THAT TAKES TOO LONG fails with -ETIMEDOUT. If accountk had
+ * taken it, accountk is stuck: it is stopped, and initk starts it again.
+ * When accountk ends, every request in flight fails with -EHOSTDOWN.
  *
  * LOCKS
- *   accounts_lock (spinlock)  the table. Held only to copy in or out -
- *                             never across a hash or a file operation.
- *   store_lock (mutex)        one load or save at a time, and the
- *                             changes that end in a save (so two
- *                             `users create` can't interleave).
- * Order: store_lock, then the filesystem's lock, then accounts_lock (the
- * FAT driver asks account_home_owner() with its own lock held).
+ *   directory_lock (spinlock)  the directory; held only to copy.
+ *   service_lock (spinlock)    who the service is, the slots.
+ *   store_lock (mutex)         the store folder.
+ * Never one inside another (the FAT driver asks account_home_owner()
+ * with its own lock held: the directory lock is the last of any).
  */
 #include "proc/accounts.h"
-#include "fs/vfs.h"
+#include "proc/process.h"
+#include "proc/uaccess.h"
 #include "sched/thread.h"
+#include "sched/wait.h"
 #include "sync/spinlock.h"
 #include "sync/mutex.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
-#include "lib/sha256.h"
-#include "lib/random.h"
+#include "lib/sha256.h"                 /* secure_zero */
 #include "lib/string.h"
 #include "lib/format.h"
 #include "lib/errno.h"
 #include "lib/klog.h"
 #include "security/security.h"
-#include "proc/process.h"
 #include "boot/boot_info.h"
+#include "fs/vfs.h"
 
-#define SALT_SIZE        16
-#define HASH_SIZE        SHA256_SIZE
-#define FILE_MAX         8192
-#define MIN_ITERATIONS   1
-#define MAX_ITERATIONS   10000000u
+#define REQUEST_SLOTS   16
+#define STOP_WAIT_MS    2000
 
-struct account {
-    bool     used;
-    bool     default_password;          /* root, password still "toor"  */
-    uint32_t uid, gid;
-    char     name[ACCOUNT_NAME_MAX];
-    uint32_t iterations;
-    uint8_t  salt[SALT_SIZE];
-    uint8_t  hash[HASH_SIZE];
-};
+/* ---------------------------------------------------------- directory -- */
 
-static struct spinlock accounts_lock = SPINLOCK_INIT("accounts");
-static struct account  table[ACCOUNT_LIST_MAX];
-static uint32_t        session_uid;             /* UID_ROOT: nobody in  */
-static bool            test_mode;
-static bool            reset_done;              /* reset-root-password used */
+static struct spinlock directory_lock = SPINLOCK_INIT("accounts directory");
+static struct account_svc_entry directory[ACCOUNT_SVC_DIRECTORY_MAX];
+static size_t   directory_count;
+static uint32_t session_uid;            /* UID_ROOT: nobody in            */
+static bool     test_mode;
 
-static struct mutex    store_lock = MUTEX_INIT(store_lock, "accounts store");
-static char            store_folder[FILE_PATH_MAX];    /* "": memory only */
+static struct mutex store_lock = MUTEX_INIT(store_lock, "accounts store");
+static char         store_folder[FILE_PATH_MAX];    /* "": memory only */
 
-static const char *const reserved_names[] = {
-    "root", "nobody", "login", "admin", "administrator", "system", "home", "user",
-    "users", "guest", "settings",
-};
-
-/* ------------------------------------------------------------ helpers -- */
-
-static uint32_t iterations_for_new(void)
+static void root_alone(void)
 {
-    return test_mode ? 2 : ACCOUNT_ITERATIONS;
+    memset(directory, 0, sizeof directory);
+    strlcpy(directory[0].name, "root", sizeof directory[0].name);
+    directory_count = 1;
+}
+
+void accounts_init(void)
+{
+    uint64_t flags = spin_lock_irqsave(&directory_lock);
+    root_alone();
+    session_uid = UID_ROOT;
+    spin_unlock_irqrestore(&directory_lock, flags);
 }
 
 /* Lock held. */
-static struct account *find_locked(const char *name)
+static const struct account_svc_entry *find_locked(const char *name)
 {
-    for (size_t i = 0; i < ACCOUNT_LIST_MAX; i++)
-        if (table[i].used && strcmp(table[i].name, name) == 0)
-            return &table[i];
+    for (size_t i = 0; i < directory_count; i++)
+        if (strcmp(directory[i].name, name) == 0)
+            return &directory[i];
     return NULL;
 }
 
-static struct account *find_uid_locked(uint32_t uid)
+static const struct account_svc_entry *find_uid_locked(uint32_t uid)
 {
-    for (size_t i = 0; i < ACCOUNT_LIST_MAX; i++)
-        if (table[i].used && table[i].uid == uid)
-            return &table[i];
+    for (size_t i = 0; i < directory_count; i++)
+        if (directory[i].uid == uid)
+            return &directory[i];
     return NULL;
 }
 
-static void entry_of(const struct account *a, struct account_entry *out)
+static void entry_of(const struct account_svc_entry *a, struct account_entry *out)
 {
     memset(out, 0, sizeof *out);
     out->uid = a->uid;
@@ -89,8 +104,9 @@ static void entry_of(const struct account *a, struct account_entry *out)
     strlcpy(out->name, a->name, sizeof out->name);
     strlcpy(out->group, a->name, sizeof out->group);
     strlcpy(out->description,
-            a->uid == UID_ROOT ? "The administrator: may change anything"
-                               : "A person who uses this computer",
+            a->uid == UID_ROOT                    ? "The administrator: may change anything"
+            : a->flags & ACCOUNT_ENTRY_SERVICE    ? "A system service: can't log in"
+                                                  : "A person who uses this computer",
             sizeof out->description);
 }
 
@@ -104,39 +120,20 @@ static void nobody_entry(struct account_entry *out)
     strlcpy(out->description, "The login screen: may touch nothing", sizeof out->description);
 }
 
-static void set_password(struct account *a, const char *password)
+/* The entry of `name` (a copy); false if there is none. */
+static bool directory_get(const char *name, struct account_svc_entry *out)
 {
-    a->default_password = false;
-    a->iterations = iterations_for_new();
-    random_bytes(a->salt, sizeof a->salt);
-    pbkdf2_sha256(password, strlen(password), a->salt, sizeof a->salt, a->iterations,
-                  a->hash, sizeof a->hash);
-}
-
-static void make_root(struct account *a)
-{
-    memset(a, 0, sizeof *a);
-    a->used = true;
-    a->default_password = true;
-    a->uid = UID_ROOT;
-    a->gid = GID_ROOT;
-    strlcpy(a->name, "root", sizeof a->name);
-}
-
-static bool password_valid(const char *password)
-{
-    size_t n = strlen(password);
-    if (n == 0 || n > ACCOUNT_PASSWORD_MAX)
-        return false;
-    for (size_t i = 0; i < n; i++)
-        if ((unsigned char)password[i] < 0x20 || password[i] == 0x7f)
-            return false;                   /* no control characters */
-    return true;
+    uint64_t flags = spin_lock_irqsave(&directory_lock);
+    const struct account_svc_entry *a = find_locked(name);
+    if (a != NULL)
+        *out = *a;
+    spin_unlock_irqrestore(&directory_lock, flags);
+    return a != NULL;
 }
 
 bool account_name_valid(const char *name)
 {
-    size_t n = strlen(name);
+    size_t n = strnlen(name, ACCOUNT_NAME_MAX);
     if (n == 0 || n >= ACCOUNT_NAME_MAX)
         return false;
     if (!((name[0] >= 'a' && name[0] <= 'z') || name[0] == '_'))
@@ -146,512 +143,18 @@ bool account_name_valid(const char *name)
         if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
             return false;
     }
-    for (size_t i = 0; i < sizeof reserved_names / sizeof reserved_names[0]; i++)
-        if (strcmp(name, reserved_names[i]) == 0)
+    return strcmp(name, "root") != 0 && strcmp(name, "nobody") != 0;
+}
+
+static bool password_valid(const char *password)
+{
+    size_t n = strnlen(password, ACCOUNT_PASSWORD_MAX + 1);
+    if (n == 0 || n > ACCOUNT_PASSWORD_MAX)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if ((unsigned char)password[i] < 0x20 || password[i] == 0x7f)
             return false;
     return true;
-}
-
-/* ------------------------------------------------------- the store -- */
-
-static void hex_write(char *out, const uint8_t *bytes, size_t n)
-{
-    static const char digits[] = "0123456789abcdef";
-    for (size_t i = 0; i < n; i++) {
-        out[2 * i] = digits[bytes[i] >> 4];
-        out[2 * i + 1] = digits[bytes[i] & 15];
-    }
-    out[2 * n] = '\0';
-}
-
-static int hex_digit(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-static bool hex_read(const char *text, size_t length, uint8_t *out, size_t n)
-{
-    if (length != 2 * n)
-        return false;
-    for (size_t i = 0; i < n; i++) {
-        int hi = hex_digit(text[2 * i]), lo = hex_digit(text[2 * i + 1]);
-        if (hi < 0 || lo < 0)
-            return false;
-        out[i] = (uint8_t)(hi << 4 | lo);
-    }
-    return true;
-}
-
-static bool number_read(const char *text, size_t length, uint32_t *out)
-{
-    if (length == 0 || length > 10)
-        return false;
-    uint64_t value = 0;
-    for (size_t i = 0; i < length; i++) {
-        if (text[i] < '0' || text[i] > '9')
-            return false;
-        value = value * 10 + (uint64_t)(text[i] - '0');
-    }
-    if (value > 0xffffffffull)
-        return false;
-    *out = (uint32_t)value;
-    return true;
-}
-
-/*
- * Parse the file into `out` (ACCOUNT_LIST_MAX entries). Anything wrong
- * at all - a bad line, a repeated name or number, no root - rejects the
- * whole file: half a list of accounts is worse than none.
- */
-static int parse_store(const char *text, size_t size, struct account *out)
-{
-    memset(out, 0, sizeof(struct account) * ACCOUNT_LIST_MAX);
-    size_t count = 0;
-    bool have_root = false;
-    size_t i = 0;
-    while (i < size) {
-        size_t end = i;
-        while (end < size && text[end] != '\n')
-            end++;
-        const char *line = text + i;
-        size_t length = end - i;
-        i = end + 1;
-        if (length > 0 && line[length - 1] == '\r')
-            length--;
-        if (length == 0 || line[0] == '#')
-            continue;
-        /* Six fields. */
-        const char *field[6];
-        size_t field_length[6];
-        size_t f = 0, start = 0;
-        for (size_t k = 0; k <= length; k++) {
-            if (k == length || line[k] == ':') {
-                if (f == 6)
-                    return -EINVAL;
-                field[f] = line + start;
-                field_length[f] = k - start;
-                f++;
-                start = k + 1;
-            }
-        }
-        if (f != 6 || count == ACCOUNT_LIST_MAX)
-            return -EINVAL;
-        struct account *a = &out[count];
-        if (field_length[0] == 0 || field_length[0] >= ACCOUNT_NAME_MAX)
-            return -EINVAL;
-        memcpy(a->name, field[0], field_length[0]);
-        a->name[field_length[0]] = '\0';
-        if (!number_read(field[1], field_length[1], &a->uid) ||
-            !number_read(field[2], field_length[2], &a->gid))
-            return -EINVAL;
-        bool is_root = strcmp(a->name, "root") == 0;
-        if (is_root != (a->uid == UID_ROOT) || (is_root && a->gid != GID_ROOT))
-            return -EINVAL;
-        if (!is_root && (!account_name_valid(a->name) || a->uid < ACCOUNT_FIRST_UID ||
-                         a->uid >= UID_NOBODY || a->gid != a->uid))
-            return -EINVAL;
-        if (is_root && field_length[3] == 7 && memcmp(field[3], "default", 7) == 0) {
-            if (field_length[4] != 0 || field_length[5] != 0)
-                return -EINVAL;
-            a->default_password = true;
-        } else if (!number_read(field[3], field_length[3], &a->iterations) ||
-                   a->iterations < MIN_ITERATIONS || a->iterations > MAX_ITERATIONS ||
-                   !hex_read(field[4], field_length[4], a->salt, SALT_SIZE) ||
-                   !hex_read(field[5], field_length[5], a->hash, HASH_SIZE)) {
-            return -EINVAL;
-        }
-        for (size_t k = 0; k < count; k++)
-            if (out[k].uid == a->uid || strcmp(out[k].name, a->name) == 0)
-                return -EINVAL;
-        a->used = true;
-        have_root |= is_root;
-        count++;
-    }
-    return have_root ? 0 : -EINVAL;
-}
-
-/* The table as the file's text. Returns its length. */
-static size_t format_store(const struct account *accounts, char *out, size_t size)
-{
-    size_t n = (size_t)ksnprintf(out, size,
-                                 "# Kovalen accounts - written by the kernel (users, passwd).\n"
-                                 "# name:uid:gid:iterations:salt:PBKDF2-HMAC-SHA256\n");
-    for (size_t i = 0; i < ACCOUNT_LIST_MAX && n < size; i++) {
-        const struct account *a = &accounts[i];
-        if (!a->used)
-            continue;
-        if (a->default_password) {
-            n += (size_t)ksnprintf(out + n, size - n, "%s:%u:%u:default::\n", a->name,
-                                   a->uid, a->gid);
-        } else {
-            char salt[2 * SALT_SIZE + 1], hash[2 * HASH_SIZE + 1];
-            hex_write(salt, a->salt, SALT_SIZE);
-            hex_write(hash, a->hash, HASH_SIZE);
-            n += (size_t)ksnprintf(out + n, size - n, "%s:%u:%u:%u:%s:%s\n", a->name, a->uid,
-                                   a->gid, a->iterations, salt, hash);
-        }
-    }
-    return n < size ? n : size;
-}
-
-/* Run as root (the store is root's), if this thread can switch. */
-static struct cred as_root(bool *switched)
-{
-    *switched = cred_can_switch();
-    return *switched ? cred_set_current(CRED_ROOT) : CRED_ROOT;
-}
-
-/*
- * store_lock held. Write `accounts` to the store. The security service
- * writes it (the whole file to "accounts.new", then renamed over
- * "accounts"); if the service is not running, the kernel does the same
- * itself (security/store.c) - and while Kovalen runs, nobody else may
- * change the file at all, root's programs included.
- */
-static int save_locked(const struct account *accounts)
-{
-    if (store_folder[0] == '\0')
-        return 0;
-    char *text = kmalloc(FILE_MAX);
-    if (text == NULL)
-        return -ENOMEM;
-    size_t length = format_store(accounts, text, FILE_MAX);
-    int err = security_store_replace(ACCOUNTS_FILE, text, length);
-    secure_zero(text, FILE_MAX);
-    kfree(text);
-    if (err < 0)
-        klog_fail("Accounts: can't save them in %s: %s", store_folder, error_name(err));
-    return err;
-}
-
-/* store_lock held. Read the store into the table. -ENOENT: no file. */
-static int load_locked(void)
-{
-    if (store_folder[0] == '\0')
-        return -ENOENT;
-    char path[FILE_PATH_MAX];
-    bool switched;
-    struct cred old = as_root(&switched);
-    void *data = NULL;
-    size_t size = 0;
-    int err = 0;
-    static const char *const names[] = { ACCOUNTS_FILE, ACCOUNTS_FILE ".new" };
-    for (size_t i = 0; i < 2; i++) {
-        if ((size_t)ksnprintf(path, sizeof path, "%s/%s", store_folder, names[i]) >= sizeof path) {
-            err = -ENAMETOOLONG;
-            break;
-        }
-        err = vfs_read_whole(path, FILE_MAX, &data, &size);
-        if (err != -ENOENT)
-            break;
-    }
-    if (switched)
-        cred_set_current(old);
-    if (err < 0)
-        return err;
-
-    struct account *parsed = kmalloc(sizeof(struct account) * ACCOUNT_LIST_MAX);
-    if (parsed == NULL) {
-        kfree(data);
-        return -ENOMEM;
-    }
-    err = parse_store(data, size, parsed);
-    secure_zero(data, size);
-    kfree(data);
-    if (err == 0) {
-        uint64_t flags = spin_lock_irqsave(&accounts_lock);
-        memcpy(table, parsed, sizeof table);
-        spin_unlock_irqrestore(&accounts_lock, flags);
-    } else {
-        klog_fail("Accounts: %s is damaged; using the accounts in memory", path);
-    }
-    secure_zero(parsed, sizeof(struct account) * ACCOUNT_LIST_MAX);
-    kfree(parsed);
-    return err;
-}
-
-/* A copy of the table (store_lock held, for a change and a save). */
-static void snapshot(struct account *out)
-{
-    uint64_t flags = spin_lock_irqsave(&accounts_lock);
-    memcpy(out, table, sizeof table);
-    spin_unlock_irqrestore(&accounts_lock, flags);
-}
-
-static void install(const struct account *accounts)
-{
-    uint64_t flags = spin_lock_irqsave(&accounts_lock);
-    memcpy(table, accounts, sizeof table);
-    spin_unlock_irqrestore(&accounts_lock, flags);
-}
-
-/* store_lock held: save the changed copy, and only then make it the
- * table - a change that can't be kept doesn't happen. */
-static int commit_locked(struct account *changed)
-{
-    int err = save_locked(changed);
-    if (err == 0)
-        install(changed);
-    return err;
-}
-
-void accounts_init(void)
-{
-    uint64_t flags = spin_lock_irqsave(&accounts_lock);
-    memset(table, 0, sizeof table);
-    make_root(&table[0]);
-    session_uid = UID_ROOT;
-    spin_unlock_irqrestore(&accounts_lock, flags);
-}
-
-/*
- * store_lock held. The recovery for a forgotten root password (security.h):
- * the boot option "reset-root-password", which only someone at the
- * keyboard can give (in the boot menu, before the kernel starts), puts
- * root's built-in password back - to be changed at the next login. Once
- * per boot.
- */
-static void reset_root_if_asked_locked(void)
-{
-    if (reset_done || !boot_cmdline_has("reset-root-password"))
-        return;
-    reset_done = true;
-    struct account copy[ACCOUNT_LIST_MAX];
-    snapshot(copy);
-    int err = -ENOENT;
-    for (size_t i = 0; i < ACCOUNT_LIST_MAX; i++)
-        if (copy[i].used && copy[i].uid == UID_ROOT) {
-            if (copy[i].default_password) {
-                err = 0;
-                break;
-            }
-            make_root(&copy[i]);
-            err = commit_locked(copy);
-            break;
-        }
-    secure_zero(copy, sizeof copy);
-    if (err == 0) {
-        klog_warn("Accounts: root's password was reset to the built-in one by the boot "
-                  "option reset-root-password; it must be changed at the next login");
-        security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "boot",
-                       "reset-root-password: root has the built-in password again");
-    } else {
-        klog_fail("Accounts: reset-root-password: can't save the change (%s)", error_name(err));
-    }
-}
-
-int accounts_set_store(const char *folder)
-{
-    mutex_lock(&store_lock);
-    strlcpy(store_folder, folder != NULL ? folder : "", sizeof store_folder);
-    int err = 0;
-    if (folder != NULL) {
-        err = load_locked();
-        if (err == 0) {
-            klog_ok("Accounts: read from %s", folder);
-            reset_root_if_asked_locked();
-        } else if (err == -ENOENT) {
-            struct account copy[ACCOUNT_LIST_MAX];
-            snapshot(copy);
-            err = save_locked(copy);
-            secure_zero(copy, sizeof copy);
-            if (err == 0)
-                klog_ok("Accounts: kept in %s from now on", folder);
-        }
-    }
-    mutex_unlock(&store_lock);
-    return err;
-}
-
-int accounts_reload(void)
-{
-    mutex_lock(&store_lock);
-    int err = load_locked();
-    mutex_unlock(&store_lock);
-    return err;
-}
-
-bool accounts_persistent(void)
-{
-    mutex_lock(&store_lock);
-    bool kept = store_folder[0] != '\0';
-    mutex_unlock(&store_lock);
-    return kept;
-}
-
-/* ---------------------------------------------------------- passwords -- */
-
-/* Who is asking, for the security log. */
-static void caller(uint32_t *uid, int64_t *pid)
-{
-    struct process *me = process_current();
-    struct cred c = me != NULL ? process_cred(me) : cred_current();
-    *uid = c.uid;
-    *pid = me != NULL ? process_pid(me) : 0;
-}
-
-uint64_t account_wait_ms(const char *name)
-{
-    return throttle_wait_ms(name);
-}
-
-int account_check_password(const char *name, const char *password, struct cred *out)
-{
-    /* The wait after wrong passwords (S10, security/throttle.c): a try
-     * that comes too early is not even looked at. */
-    if (throttle_begin(name) > 0)
-        return -EAGAIN;     /* (from here on, every way out reports back) */
-    struct account a;
-    uint64_t flags = spin_lock_irqsave(&accounts_lock);
-    struct account *found = find_locked(name);
-    bool exists = found != NULL;
-    if (exists)
-        a = *found;
-    spin_unlock_irqrestore(&accounts_lock, flags);
-
-    size_t length = strlen(password);
-    bool ok;
-    if (exists && a.default_password) {
-        /* Same work as a real check, then the plain comparison. */
-        uint8_t ignored[HASH_SIZE];
-        pbkdf2_sha256(password, length, "kovalen-default", 15, iterations_for_new(),
-                      ignored, sizeof ignored);
-        size_t n = sizeof ACCOUNT_DEFAULT_ROOT_PASSWORD - 1;
-        ok = length == n && constant_time_equal(password, ACCOUNT_DEFAULT_ROOT_PASSWORD, n);
-    } else {
-        if (!exists) {
-            /* No such account: do the same work against a made-up one. */
-            memset(&a, 0, sizeof a);
-            a.iterations = iterations_for_new();
-        }
-        uint8_t hash[HASH_SIZE];
-        pbkdf2_sha256(password, length, a.salt, sizeof a.salt, a.iterations, hash,
-                      sizeof hash);
-        ok = constant_time_equal(hash, a.hash, sizeof hash) && exists;
-        secure_zero(hash, sizeof hash);
-    }
-    if (ok) {
-        throttle_succeeded(name);
-        if (out != NULL)
-            *out = (struct cred){ a.uid, a.gid };
-    }
-    secure_zero(&a, sizeof a);
-    if (ok)
-        return 0;
-    uint64_t wait = throttle_failed(name);
-    uint32_t uid;
-    int64_t pid;
-    caller(&uid, &pid);
-    /* An unknown name is not written down: it is often a password typed
-     * into the name field. */
-    if (wait == 0)                      /* the waits are off (test mode) */
-        security_event(SECURITY_EVENT_LOGIN_FAILED, uid, pid,
-                       exists ? name : "(unknown name)", "wrong password");
-    else
-        security_event(SECURITY_EVENT_LOGIN_FAILED, uid, pid,
-                       exists ? name : "(unknown name)", "wrong password; next try in %lu s%s",
-                       wait / 1000, wait >= SECURITY_THROTTLE_MAX_MS ? " (the longest wait)" : "");
-    return -EACCES;
-}
-
-int account_create(const char *name, const char *password, uint32_t *uid_out)
-{
-    if (!account_name_valid(name) || !password_valid(password))
-        return -EINVAL;
-    mutex_lock(&store_lock);
-    struct account copy[ACCOUNT_LIST_MAX];
-    snapshot(copy);
-    int err = 0;
-    struct account *slot = NULL;
-    uint32_t uid = ACCOUNT_FIRST_UID;
-    for (size_t i = 0; i < ACCOUNT_LIST_MAX; i++) {
-        if (!copy[i].used) {
-            if (slot == NULL)
-                slot = &copy[i];
-            continue;
-        }
-        if (strcmp(copy[i].name, name) == 0)
-            err = -EEXIST;
-        if (copy[i].uid >= uid)
-            uid = copy[i].uid + 1;
-    }
-    if (err == 0 && slot == NULL)
-        err = -ENOSPC;
-    if (err == 0 && uid >= UID_NOBODY)
-        err = -ENOSPC;
-    if (err == 0) {
-        memset(slot, 0, sizeof *slot);
-        slot->used = true;
-        slot->uid = uid;
-        slot->gid = uid;
-        strlcpy(slot->name, name, sizeof slot->name);
-        set_password(slot, password);
-        err = commit_locked(copy);
-    }
-    secure_zero(copy, sizeof copy);
-    mutex_unlock(&store_lock);
-    if (err == 0) {
-        uint32_t who;
-        int64_t pid;
-        caller(&who, &pid);
-        security_event(SECURITY_EVENT_ACCOUNT, who, pid, name, "account created (uid %u)", uid);
-        if (uid_out != NULL)
-            *uid_out = uid;
-    }
-    return err;
-}
-
-int account_delete(const char *name)
-{
-    if (strcmp(name, "root") == 0)
-        return -EPERM;
-    mutex_lock(&store_lock);
-    struct account copy[ACCOUNT_LIST_MAX];
-    snapshot(copy);
-    int err = -ENOENT;
-    for (size_t i = 0; i < ACCOUNT_LIST_MAX; i++)
-        if (copy[i].used && strcmp(copy[i].name, name) == 0) {
-            memset(&copy[i], 0, sizeof copy[i]);
-            err = commit_locked(copy);
-            break;
-        }
-    secure_zero(copy, sizeof copy);
-    mutex_unlock(&store_lock);
-    if (err == 0) {
-        uint32_t who;
-        int64_t pid;
-        caller(&who, &pid);
-        security_event(SECURITY_EVENT_ACCOUNT, who, pid, name, "account deleted");
-    }
-    return err;
-}
-
-int account_set_password(const char *name, const char *password)
-{
-    if (!password_valid(password))
-        return -EINVAL;
-    mutex_lock(&store_lock);
-    struct account copy[ACCOUNT_LIST_MAX];
-    snapshot(copy);
-    int err = -ENOENT;
-    for (size_t i = 0; i < ACCOUNT_LIST_MAX; i++)
-        if (copy[i].used && strcmp(copy[i].name, name) == 0) {
-            set_password(&copy[i], password);
-            err = commit_locked(copy);
-            break;
-        }
-    secure_zero(copy, sizeof copy);
-    mutex_unlock(&store_lock);
-    if (err == 0) {
-        uint32_t who;
-        int64_t pid;
-        caller(&who, &pid);
-        security_event(SECURITY_EVENT_PASSWORD_CHANGED, who, pid, name, "password changed");
-    }
-    return err;
 }
 
 bool account_new_password_acceptable(const char *password)
@@ -664,42 +167,15 @@ bool account_new_password_acceptable(const char *password)
 
 bool account_must_change_password(const char *name)
 {
-    if (strcmp(name, "root") != 0 || !account_root_password_is_default())
-        return false;
-    /* Scripted tests' boot entries only; never in the ISO people boot.
-     * See accounts.h. */
-    return !boot_cmdline_has("test-keep-default-password");
-}
-
-int account_change_password(const char *name, const char *old_password,
-                            const char *new_password)
-{
-    int err = account_check_password(name, old_password, NULL);
-    if (err < 0)
-        return err;
-    if (!account_new_password_acceptable(new_password))
-        return -EINVAL;
-    return account_set_password(name, new_password);
+    struct account_svc_entry e;
+    return directory_get(name, &e) && (e.flags & ACCOUNT_ENTRY_MUST_CHANGE);
 }
 
 bool account_root_password_is_default(void)
 {
-    uint64_t flags = spin_lock_irqsave(&accounts_lock);
-    struct account *root = find_uid_locked(UID_ROOT);
-    bool result = root != NULL && root->default_password;
-    spin_unlock_irqrestore(&accounts_lock, flags);
-    return result;
+    struct account_svc_entry e;
+    return directory_get("root", &e) && (e.flags & ACCOUNT_ENTRY_DEFAULT_PASSWORD);
 }
-
-void accounts_test_mode(bool on)
-{
-    test_mode = on;
-    throttle_test_enable(!on);
-    if (on)
-        throttle_test_reset();
-}
-
-/* ------------------------------------------------------------- lookup -- */
 
 static char lower(char c)
 {
@@ -714,10 +190,10 @@ uint32_t account_home_owner(const char *name, size_t length)
     for (size_t i = 0; i < length; i++)
         wanted[i] = lower(name[i]);
     wanted[length] = '\0';
-    uint64_t flags = spin_lock_irqsave(&accounts_lock);
-    struct account *a = find_locked(wanted);
-    uint32_t uid = a != NULL ? a->uid : UID_ROOT;
-    spin_unlock_irqrestore(&accounts_lock, flags);
+    uint64_t flags = spin_lock_irqsave(&directory_lock);
+    const struct account_svc_entry *a = find_locked(wanted);
+    uint32_t uid = a != NULL && !(a->flags & ACCOUNT_ENTRY_SERVICE) ? a->uid : UID_ROOT;
+    spin_unlock_irqrestore(&directory_lock, flags);
     return uid;
 }
 
@@ -733,24 +209,33 @@ uint32_t account_session_uid(void)
 
 size_t account_count(void)
 {
-    size_t n = 0;
-    uint64_t flags = spin_lock_irqsave(&accounts_lock);
-    for (size_t i = 0; i < ACCOUNT_LIST_MAX; i++)
-        n += table[i].used;
-    spin_unlock_irqrestore(&accounts_lock, flags);
+    uint64_t flags = spin_lock_irqsave(&directory_lock);
+    size_t n = directory_count;
+    spin_unlock_irqrestore(&directory_lock, flags);
     return n;
 }
 
+size_t account_people_count(void)
+{
+    size_t n = 0;
+    uint64_t flags = spin_lock_irqsave(&directory_lock);
+    for (size_t i = 0; i < directory_count; i++)
+        n += !(directory[i].flags & ACCOUNT_ENTRY_SERVICE);
+    spin_unlock_irqrestore(&directory_lock, flags);
+    return n;
+}
+
+/* The people (and root) first, as accountk publishes them, then the
+ * service accounts: a list cut short at ACCOUNT_LIST_MAX keeps people. */
 bool account_at(size_t n, struct account_entry *out)
 {
     bool found = false;
-    uint64_t flags = spin_lock_irqsave(&accounts_lock);
-    for (size_t i = 0; i < ACCOUNT_LIST_MAX && !found; i++)
-        if (table[i].used && n-- == 0) {
-            entry_of(&table[i], out);
-            found = true;
-        }
-    spin_unlock_irqrestore(&accounts_lock, flags);
+    uint64_t flags = spin_lock_irqsave(&directory_lock);
+    if (n < directory_count) {
+        entry_of(&directory[n], out);
+        found = true;
+    }
+    spin_unlock_irqrestore(&directory_lock, flags);
     return found;
 }
 
@@ -760,11 +245,11 @@ bool account_by_name(const char *name, struct account_entry *out)
         nobody_entry(out);
         return true;
     }
-    uint64_t flags = spin_lock_irqsave(&accounts_lock);
-    struct account *a = find_locked(name);
+    uint64_t flags = spin_lock_irqsave(&directory_lock);
+    const struct account_svc_entry *a = find_locked(name);
     if (a != NULL)
         entry_of(a, out);
-    spin_unlock_irqrestore(&accounts_lock, flags);
+    spin_unlock_irqrestore(&directory_lock, flags);
     return a != NULL;
 }
 
@@ -774,11 +259,11 @@ bool account_by_uid(uint32_t uid, struct account_entry *out)
         nobody_entry(out);
         return true;
     }
-    uint64_t flags = spin_lock_irqsave(&accounts_lock);
-    struct account *a = find_uid_locked(uid);
+    uint64_t flags = spin_lock_irqsave(&directory_lock);
+    const struct account_svc_entry *a = find_uid_locked(uid);
     if (a != NULL)
         entry_of(a, out);
-    spin_unlock_irqrestore(&accounts_lock, flags);
+    spin_unlock_irqrestore(&directory_lock, flags);
     return a != NULL;
 }
 
@@ -807,4 +292,659 @@ bool account_group_exists(uint32_t gid)
 {
     struct account_entry e;
     return account_by_uid(gid, &e) && e.gid == gid;
+}
+
+/* -------------------------------------------------------- the service -- */
+
+struct slot {
+    bool     used, taken, done;
+    uint64_t id;
+    struct account_svc_request *request;    /* kmalloc'd, the asker's      */
+    struct account_svc_answer answer;
+};
+
+static struct spinlock service_lock = SPINLOCK_INIT("account service");
+static struct wait_queue work_queue = WAIT_QUEUE_INIT(work_queue, "account requests");
+static struct wait_queue done_queue = WAIT_QUEUE_INIT(done_queue, "account answers");
+/* --- under service_lock --- */
+static struct process *service;
+static bool rescue_pending;             /* the next to attach: the rescue's */
+static struct slot slots[REQUEST_SLOTS];
+static uint64_t next_id = 1;
+static bool reset_handed_over;          /* reset-root-password: once a boot */
+
+bool accounts_service_attached(void)
+{
+    return __atomic_load_n(&service, __ATOMIC_ACQUIRE) != NULL;
+}
+
+static bool is_service(const struct process *p)
+{
+    return p != NULL && __atomic_load_n(&service, __ATOMIC_ACQUIRE) == p;
+}
+
+struct process *accounts_service_process(void)
+{
+    uint64_t flags = spin_lock_irqsave(&service_lock);
+    struct process *p = service;
+    if (p != NULL)
+        process_get(p);
+    spin_unlock_irqrestore(&service_lock, flags);
+    return p;
+}
+
+/* service_lock held: every request in flight fails with `result`. */
+static void fail_all_locked(int64_t result)
+{
+    for (size_t i = 0; i < REQUEST_SLOTS; i++) {
+        struct slot *s = &slots[i];
+        if (s->used && !s->done) {
+            memset(&s->answer, 0, sizeof s->answer);
+            s->answer.id = s->id;
+            s->answer.result = result;
+            s->done = true;
+        }
+    }
+    wait_queue_wake_all(&done_queue);
+}
+
+void accounts_service_ended(struct process *p)
+{
+    uint64_t flags = spin_lock_irqsave(&service_lock);
+    bool was = service == p;
+    if (was) {
+        __atomic_store_n(&service, NULL, __ATOMIC_RELEASE);
+        fail_all_locked(-EHOSTDOWN);
+        wait_queue_wake_all(&work_queue);
+    }
+    spin_unlock_irqrestore(&service_lock, flags);
+    if (was)
+        klog_warn("Accounts: the account service (pid %ld) ended: no logins or account "
+                  "changes until it is back", p->pid);
+}
+
+/* Who is asking, for the security log. */
+static void caller(uint32_t *uid, int64_t *pid)
+{
+    struct process *me = process_current();
+    struct cred c = me != NULL ? process_cred(me) : cred_current();
+    *uid = c.uid;
+    *pid = me != NULL ? process_pid(me) : 0;
+}
+
+/* The account service didn't answer a request it had taken: it is stuck.
+ * Stop it (initk starts it again) and wait until it is gone. */
+static void stop_stuck_service(int64_t pid)
+{
+    klog_fail("Accounts: the account service did not answer in %d s; stopping it",
+              ACCOUNTS_REQUEST_TIMEOUT_MS / 1000);
+    security_event(SECURITY_EVENT_SERVICE, UID_ROOT, 0, ACCOUNTS_SERVICE_PROGRAM,
+                   "did not answer in %d s: stopped, to be started again",
+                   ACCOUNTS_REQUEST_TIMEOUT_MS / 1000);
+    struct process *p = process_find(pid);
+    if (p == NULL)
+        return;
+    process_kill(p);
+    process_put(p);
+    uint64_t until = timer_deadline_ms(STOP_WAIT_MS);
+    uint64_t flags = spin_lock_irqsave(&service_lock);
+    while (service != NULL && service->pid == pid && timer_ticks() < until)
+        wait_queue_wait(&done_queue, &service_lock, until);
+    spin_unlock_irqrestore(&service_lock, flags);
+}
+
+/*
+ * Ask accountk. `request` (kmalloc'd, filled but for id and asker) is
+ * wiped and freed here. The answer in *out; its result is returned.
+ */
+static int64_t ask(struct account_svc_request *request, struct account_svc_answer *out)
+{
+    memset(out, 0, sizeof *out);
+    caller(&request->asker_uid, &request->asker_pid);
+    struct process *me = process_current();
+    int64_t result;
+    int64_t stuck_pid = 0;
+    if (me != NULL && is_service(me)) {
+        result = -EDEADLK;              /* accountk never waits for itself */
+        goto out;
+    }
+    uint64_t deadline = timer_deadline_ms(ACCOUNTS_REQUEST_TIMEOUT_MS);
+    uint64_t flags = spin_lock_irqsave(&service_lock);
+    struct slot *s = NULL;
+    for (;;) {
+        if (service == NULL) {
+            result = -EHOSTDOWN;
+            break;
+        }
+        for (size_t i = 0; i < REQUEST_SLOTS && s == NULL; i++)
+            if (!slots[i].used)
+                s = &slots[i];
+        if (s != NULL) {
+            result = 0;
+            break;
+        }
+        if (timer_ticks() >= deadline) {
+            result = -ETIMEDOUT;
+            break;
+        }
+        wait_queue_wait(&done_queue, &service_lock, deadline);  /* a slot frees */
+    }
+    if (s != NULL) {
+        request->id = next_id++;
+        s->used = true;
+        s->taken = s->done = false;
+        s->id = request->id;
+        s->request = request;
+        wait_queue_wake_all(&work_queue);
+        while (!s->done && timer_ticks() < deadline)
+            wait_queue_wait(&done_queue, &service_lock, deadline);
+        if (s->done) {
+            *out = s->answer;
+            result = s->answer.result;
+        } else {
+            result = -ETIMEDOUT;
+            if (s->taken && service != NULL)
+                stuck_pid = service->pid;
+        }
+        memset(s, 0, sizeof *s);
+        wait_queue_wake_all(&done_queue);       /* a slot is free */
+    }
+    spin_unlock_irqrestore(&service_lock, flags);
+    if (stuck_pid != 0)
+        stop_stuck_service(stuck_pid);
+out:
+    secure_zero(request, sizeof *request);
+    kfree(request);
+    return result;
+}
+
+/* A request of `kind` about `name`, with up to two passwords. NULL if
+ * there is no memory; *err says why it can't be asked at all. */
+static struct account_svc_request *new_request(uint32_t kind, const char *name,
+                                               const char *secret, const char *secret2,
+                                               int *err)
+{
+    *err = 0;
+    if (name != NULL && strnlen(name, ACCOUNT_NAME_MAX) >= ACCOUNT_NAME_MAX)
+        *err = -ENAMETOOLONG;
+    if ((secret != NULL && strnlen(secret, ACCOUNT_SVC_SECRET_MAX) > ACCOUNT_PASSWORD_MAX) ||
+        (secret2 != NULL && strnlen(secret2, ACCOUNT_SVC_SECRET_MAX) > ACCOUNT_PASSWORD_MAX))
+        *err = -EINVAL;
+    if (*err < 0)
+        return NULL;
+    struct account_svc_request *r = kzalloc(sizeof *r);
+    if (r == NULL) {
+        *err = -ENOMEM;
+        return NULL;
+    }
+    r->kind = kind;
+    if (name != NULL)
+        strlcpy(r->name, name, sizeof r->name);
+    if (secret != NULL)
+        strlcpy(r->secret, secret, sizeof r->secret);
+    if (secret2 != NULL)
+        strlcpy(r->secret2, secret2, sizeof r->secret2);
+    return r;
+}
+
+static int64_t ask_simple(uint32_t kind, const char *name, const char *secret,
+                          const char *secret2, struct account_svc_answer *answer)
+{
+    int err;
+    struct account_svc_request *r = new_request(kind, name, secret, secret2, &err);
+    if (r == NULL) {
+        memset(answer, 0, sizeof *answer);
+        return err;
+    }
+    return ask(r, answer);
+}
+
+/* ------------------------------------------------- the functions -- */
+
+int account_check_password(const char *name, const char *password, struct cred *out)
+{
+    struct account_svc_answer a;
+    int64_t result = ask_simple(ACCOUNT_REQ_CHECK, name, password, NULL, &a);
+    if (result == -ENAMETOOLONG || result == -EINVAL)
+        return -EACCES;                 /* no account has that name or password */
+    if (result < 0)
+        return (int)result;
+    if (result != 0)
+        return -EACCES;
+    /* The yes was to our own question (ask matched it by number); the
+     * identity is the directory's - the answer only has to agree. */
+    struct account_svc_entry e;
+    if (!directory_get(name, &e) || (e.flags & ACCOUNT_ENTRY_SERVICE) || e.uid != a.uid ||
+        e.gid != a.gid) {
+        klog_fail("Accounts: the account service said yes for '%s' as uid %u gid %u, which "
+                  "the directory does not have: refused", name, a.uid, a.gid);
+        security_event(SECURITY_EVENT_SERVICE, UID_ROOT, 0, ACCOUNTS_SERVICE_PROGRAM,
+                       "a yes for '%s' with uid %u refused: not the directory's", name, a.uid);
+        return -EACCES;
+    }
+    if (out != NULL)
+        *out = (struct cred){ e.uid, e.gid };
+    return 0;
+}
+
+uint64_t account_wait_ms(const char *name)
+{
+    struct account_svc_answer a;
+    if (ask_simple(ACCOUNT_REQ_WAIT_MS, name, NULL, NULL, &a) < 0)
+        return 0;
+    return a.wait_ms > 60000 ? 60000 : a.wait_ms;   /* (a broken answer can't hang us) */
+}
+
+int account_change_password(const char *name, const char *old_password,
+                            const char *new_password)
+{
+    if (!account_new_password_acceptable(new_password))
+        return -EINVAL;
+    struct account_svc_answer a;
+    int64_t result = ask_simple(ACCOUNT_REQ_CHANGE, name, old_password, new_password, &a);
+    if (result == -ENAMETOOLONG)
+        return -EACCES;
+    return (int)result;
+}
+
+int account_create(const char *name, const char *password, uint32_t *uid_out)
+{
+    if (!account_name_valid(name) || !password_valid(password))
+        return -EINVAL;
+    struct account_svc_answer a;
+    int64_t result = ask_simple(ACCOUNT_REQ_CREATE, name, password, NULL, &a);
+    if (result == 0 && uid_out != NULL) {
+        struct account_svc_entry e;
+        *uid_out = directory_get(name, &e) ? e.uid : a.uid;
+    }
+    return (int)result;
+}
+
+int account_delete(const char *name)
+{
+    if (strcmp(name, "root") == 0)
+        return -EPERM;
+    struct account_svc_answer a;
+    int64_t result = ask_simple(ACCOUNT_REQ_DELETE, name, NULL, NULL, &a);
+    return result == -ENAMETOOLONG ? -ENOENT : (int)result;
+}
+
+int account_set_password(const char *name, const char *password)
+{
+    if (!password_valid(password))
+        return -EINVAL;
+    struct account_svc_answer a;
+    int64_t result = ask_simple(ACCOUNT_REQ_SET, name, password, NULL, &a);
+    return result == -ENAMETOOLONG ? -ENOENT : (int)result;
+}
+
+static int reload(bool keep)
+{
+    int err;
+    struct account_svc_request *r = new_request(ACCOUNT_REQ_RELOAD, NULL, NULL, NULL, &err);
+    if (r == NULL)
+        return err;
+    r->flags = keep ? ACCOUNT_REQ_STORE : 0;
+    struct account_svc_answer a;
+    return (int)ask(r, &a);
+}
+
+int accounts_set_store(const char *folder)
+{
+    mutex_lock(&store_lock);
+    strlcpy(store_folder, folder != NULL ? folder : "", sizeof store_folder);
+    mutex_unlock(&store_lock);
+    if (!accounts_service_attached())
+        return 0;                       /* it hears at its attach */
+    return reload(folder != NULL);
+}
+
+int accounts_reload(void)
+{
+    return reload(accounts_persistent());
+}
+
+bool accounts_persistent(void)
+{
+    mutex_lock(&store_lock);
+    bool kept = store_folder[0] != '\0';
+    mutex_unlock(&store_lock);
+    return kept;
+}
+
+void accounts_test_mode(bool on)
+{
+    __atomic_store_n(&test_mode, on, __ATOMIC_RELEASE);
+}
+
+/* ------------------------------------------------------ the operations -- */
+
+static int64_t attach(struct process *me, uint64_t user_out)
+{
+    if (!me->account_service)
+        return -EPERM;
+    if (!user_range_ok(user_out, sizeof(struct account_svc_boot)))
+        return -EFAULT;
+    struct account_svc_boot boot;
+    memset(&boot, 0, sizeof boot);
+    if (accounts_persistent())
+        boot.flags |= ACCOUNT_SVC_BOOT_STORE;
+    if (__atomic_load_n(&test_mode, __ATOMIC_ACQUIRE))
+        boot.flags |= ACCOUNT_SVC_BOOT_TEST;
+    if (boot_cmdline_has("test-keep-default-password"))
+        boot.flags |= ACCOUNT_SVC_BOOT_KEEP_DEFAULT;
+    bool reset_wanted = boot_cmdline_has("reset-root-password");
+
+    uint64_t flags = spin_lock_irqsave(&service_lock);
+    int64_t result = 0;
+    if (service == me) {
+        result = -EALREADY;
+    } else if (service != NULL) {
+        result = -EBUSY;
+    } else {
+        __atomic_store_n(&service, me, __ATOMIC_RELEASE);
+        if (reset_wanted && !reset_handed_over) {
+            reset_handed_over = true;
+            boot.flags |= ACCOUNT_SVC_BOOT_RESET_ROOT;
+        }
+        if (rescue_pending)
+            boot.flags |= ACCOUNT_SVC_BOOT_RESCUE;
+        rescue_pending = false;
+    }
+    spin_unlock_irqrestore(&service_lock, flags);
+    if (result < 0)
+        return result;
+    klog_info("Accounts: %s (pid %ld) is the account service", me->name, me->pid);
+    return copy_to_user((void *)user_out, &boot, sizeof boot) < 0 ? -EFAULT : 0;
+}
+
+/* The oldest request not yet taken (service_lock held), or NULL. */
+static struct slot *oldest_untaken_locked(void)
+{
+    struct slot *found = NULL;
+    for (size_t i = 0; i < REQUEST_SLOTS; i++) {
+        struct slot *s = &slots[i];
+        if (s->used && !s->taken && !s->done && (found == NULL || s->id < found->id))
+            found = s;
+    }
+    return found;
+}
+
+static int64_t wait_request(struct process *me, uint64_t user_out, uint64_t timeout_ms)
+{
+    if (!user_range_ok(user_out, sizeof(struct account_svc_request)))
+        return -EFAULT;
+    struct account_svc_request *copy = kmalloc(sizeof *copy);
+    if (copy == NULL)
+        return -ENOMEM;
+    uint64_t deadline = timeout_ms == TIMEOUT_FOREVER ? WAIT_FOREVER
+                                                       : timer_deadline_ms(timeout_ms);
+    int64_t result;
+    uint64_t id = 0;
+    uint64_t flags = spin_lock_irqsave(&service_lock);
+    for (;;) {
+        if (service != me) {
+            result = -EPERM;
+            break;
+        }
+        struct slot *s = oldest_untaken_locked();
+        if (s != NULL) {
+            *copy = *s->request;
+            /* The passwords leave the kernel now: no copy stays here. */
+            secure_zero(s->request->secret, sizeof s->request->secret);
+            secure_zero(s->request->secret2, sizeof s->request->secret2);
+            s->taken = true;
+            id = s->id;
+            result = 0;
+            break;
+        }
+        if (deadline != WAIT_FOREVER && timer_ticks() >= deadline) {
+            result = -ETIMEDOUT;
+            break;
+        }
+        if (wait_queue_wait_interruptible(&work_queue, &service_lock, deadline) == -EINTR) {
+            result = -EINTR;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&service_lock, flags);
+    if (result == 0 && copy_to_user((void *)user_out, copy, sizeof *copy) < 0) {
+        /* (only an unmapped page) The passwords are gone: the request
+         * can't be asked again, so it fails. */
+        flags = spin_lock_irqsave(&service_lock);
+        for (size_t i = 0; i < REQUEST_SLOTS; i++)
+            if (slots[i].used && slots[i].id == id && !slots[i].done) {
+                slots[i].answer.id = id;
+                slots[i].answer.result = -EFAULT;
+                slots[i].done = true;
+                wait_queue_wake_all(&done_queue);
+            }
+        spin_unlock_irqrestore(&service_lock, flags);
+        result = -EFAULT;
+    }
+    secure_zero(copy, sizeof *copy);
+    kfree(copy);
+    return result;
+}
+
+/* The slot of request `id` that waits for its answer (lock held). */
+static struct slot *waiting_slot_locked(uint64_t id)
+{
+    for (size_t i = 0; i < REQUEST_SLOTS; i++)
+        if (slots[i].used && slots[i].taken && !slots[i].done && slots[i].id == id)
+            return &slots[i];
+    return NULL;
+}
+
+static int64_t answer(struct process *me, uint64_t user_in)
+{
+    struct account_svc_answer a;
+    if (copy_from_user(&a, (const void *)user_in, sizeof a) < 0)
+        return -EFAULT;
+    if (a.result > 0 || a.result < -4095)
+        return -EINVAL;
+    uint64_t flags = spin_lock_irqsave(&service_lock);
+    int64_t result = -ENOENT;
+    struct slot *s = service == me ? waiting_slot_locked(a.id) : NULL;
+    if (service != me) {
+        result = -EPERM;
+    } else if (s != NULL) {
+        uint32_t kind = s->request->kind;
+        /* Only what each kind can have: an identity is checked by the
+         * asker against the directory, the rest is cleared. */
+        if (kind != ACCOUNT_REQ_CHECK && kind != ACCOUNT_REQ_CREATE)
+            a.uid = a.gid = 0;
+        if (kind != ACCOUNT_REQ_CHECK && kind != ACCOUNT_REQ_WAIT_MS)
+            a.wait_ms = 0;
+        s->answer = a;
+        s->done = true;
+        wait_queue_wake_all(&done_queue);
+        result = 0;
+    }
+    spin_unlock_irqrestore(&service_lock, flags);
+    return result;
+}
+
+/* Is `list` a directory the kernel can believe? See the ABI's PUBLISH. */
+static bool publish_check(const struct account_svc_entry *list, size_t count)
+{
+    bool have_root = false;
+    for (size_t i = 0; i < count; i++) {
+        const struct account_svc_entry *e = &list[i];
+        if (memchr(e->name, '\0', sizeof e->name) == NULL || e->reserved != 0 ||
+            (e->flags & ~(ACCOUNT_ENTRY_DEFAULT_PASSWORD | ACCOUNT_ENTRY_MUST_CHANGE |
+                          ACCOUNT_ENTRY_SERVICE)) != 0)
+            return false;
+        bool root = strcmp(e->name, "root") == 0;
+        if (root) {
+            if (e->uid != UID_ROOT || e->gid != GID_ROOT || (e->flags & ACCOUNT_ENTRY_SERVICE))
+                return false;
+            have_root = true;
+        } else {
+            if (!account_name_valid(e->name) || e->gid != e->uid ||
+                (e->flags & (ACCOUNT_ENTRY_DEFAULT_PASSWORD | ACCOUNT_ENTRY_MUST_CHANGE)))
+                return false;
+            bool svc = (e->flags & ACCOUNT_ENTRY_SERVICE) != 0;
+            uint32_t first = svc ? ACCOUNT_SVC_SERVICE_FIRST : ACCOUNT_SVC_PEOPLE_FIRST;
+            uint32_t last = svc ? ACCOUNT_SVC_SERVICE_LAST : ACCOUNT_SVC_PEOPLE_LAST;
+            if (e->uid < first || e->uid > last)
+                return false;
+        }
+        for (size_t k = 0; k < i; k++)
+            if (list[k].uid == e->uid || strcmp(list[k].name, e->name) == 0)
+                return false;
+    }
+    return have_root;
+}
+
+static int64_t publish(uint64_t user_list, uint64_t count)
+{
+    if (count == 0 || count > ACCOUNT_SVC_DIRECTORY_MAX)
+        return -EINVAL;
+    struct account_svc_entry *list = kmalloc(sizeof *list * ACCOUNT_SVC_DIRECTORY_MAX);
+    if (list == NULL)
+        return -ENOMEM;
+    int64_t result = -EFAULT;
+    if (copy_from_user(list, (const void *)user_list, sizeof *list * count) == 0) {
+        result = -EINVAL;
+        if (publish_check(list, count)) {
+            /* People and root first, services after (account_at's order). */
+            const struct account_svc_entry *sorted = list;
+            static struct account_svc_entry ordered[ACCOUNT_SVC_DIRECTORY_MAX];
+            uint64_t flags = spin_lock_irqsave(&directory_lock);
+            size_t n = 0;
+            for (int pass = 0; pass < 2; pass++)
+                for (size_t i = 0; i < count; i++)
+                    if (((sorted[i].flags & ACCOUNT_ENTRY_SERVICE) != 0) == (pass == 1))
+                        ordered[n++] = sorted[i];
+            memset(directory, 0, sizeof directory);
+            memcpy(directory, ordered, sizeof *ordered * n);
+            directory_count = n;
+            spin_unlock_irqrestore(&directory_lock, flags);
+            result = 0;
+        }
+    }
+    kfree(list);
+    return result;
+}
+
+static int64_t store_read(uint64_t user_out, uint64_t size)
+{
+    if (!accounts_persistent())
+        return -ENODEV;
+    if (!user_range_ok(user_out, size))
+        return -EFAULT;
+    void *data = NULL;
+    size_t length = 0;
+    int err = security_store_read(ACCOUNTS_FILE, ACCOUNT_SVC_FILE_MAX, &data, &length);
+    if (err < 0)
+        return err == -ENOENT && !accounts_persistent() ? -ENODEV : err;
+    int64_t result = (int64_t)length;
+    if (length > size)
+        result = -EFBIG;
+    else if (copy_to_user((void *)user_out, data, length) < 0)
+        result = -EFAULT;
+    secure_zero(data, length);
+    kfree(data);
+    return result;
+}
+
+static int64_t store_replace(uint64_t user_data, uint64_t size)
+{
+    if (size > ACCOUNT_SVC_FILE_MAX)
+        return -EFBIG;
+    if (!accounts_persistent())
+        return -ENODEV;
+    char *text = kmalloc(size > 0 ? size : 1);
+    if (text == NULL)
+        return -ENOMEM;
+    int64_t result = -EFAULT;
+    if (copy_from_user(text, (const void *)user_data, size) == 0) {
+        result = security_store_replace(ACCOUNTS_FILE, text, size);
+        if (result == -ENOENT)
+            result = -ENODEV;           /* the store went away meanwhile */
+        if (result < 0)
+            klog_fail("Accounts: can't save them in the store: %s", error_name((int)result));
+    }
+    secure_zero(text, size);
+    kfree(text);
+    return result;
+}
+
+static int64_t event(struct process *me, uint64_t user_in)
+{
+    struct account_svc_event e;
+    if (copy_from_user(&e, (const void *)user_in, sizeof e) < 0)
+        return -EFAULT;
+    if (e.type != SECURITY_EVENT_LOGIN_FAILED && e.type != SECURITY_EVENT_PASSWORD_CHANGED &&
+        e.type != SECURITY_EVENT_ACCOUNT && e.type != SECURITY_EVENT_RECOVERY)
+        return -EINVAL;
+    e.who[sizeof e.who - 1] = '\0';
+    e.text[sizeof e.text - 1] = '\0';
+    for (char *c = e.text; *c != '\0'; c++)
+        if ((unsigned char)*c < 0x20 || *c == 0x7f)
+            *c = '?';
+    /* Who did it: whoever asked the request it is about. */
+    uint32_t uid = UID_ROOT;
+    int64_t pid = me->pid;
+    uint64_t flags = spin_lock_irqsave(&service_lock);
+    struct slot *s = e.request_id != 0 ? waiting_slot_locked(e.request_id) : NULL;
+    if (s != NULL) {
+        uid = s->request->asker_uid;
+        pid = s->request->asker_pid;
+    }
+    spin_unlock_irqrestore(&service_lock, flags);
+    security_event(e.type, uid, pid, e.who, "%s", e.text);
+    return 0;
+}
+
+int64_t accounts_service_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+    (void)a3;
+    struct process *me = process_current();
+    if (me == NULL)
+        return -EPERM;
+    if (op == ACCOUNT_SVC_ATTACH)
+        return attach(me, a1);
+    if (!is_service(me))
+        return -EPERM;
+    switch (op) {
+    case ACCOUNT_SVC_WAIT:          return wait_request(me, a1, a2);
+    case ACCOUNT_SVC_ANSWER:        return answer(me, a1);
+    case ACCOUNT_SVC_PUBLISH:       return publish(a1, a2);
+    case ACCOUNT_SVC_STORE_READ:    return store_read(a1, a2);
+    case ACCOUNT_SVC_STORE_REPLACE: return store_replace(a1, a2);
+    case ACCOUNT_SVC_EVENT:         return event(me, a1);
+    default:                        return -EINVAL;
+    }
+}
+
+/* ------------------------------------------- the kernel's own start -- */
+
+int accounts_service_start(bool rescue, uint64_t wait_ms)
+{
+    if (accounts_service_attached())
+        return 0;
+    const char *argv[] = { ACCOUNTS_SERVICE_PROGRAM };
+    struct cred root = CRED_ROOT;
+    struct process *p;
+    uint64_t flags = spin_lock_irqsave(&service_lock);
+    rescue_pending = rescue;
+    spin_unlock_irqrestore(&service_lock, flags);
+    int err = process_spawn_as(ACCOUNTS_SERVICE_PROGRAM, argv, 1, NULL, "/",
+                               SPAWN_ACCOUNT_SERVICE | SPAWN_NEW_GROUP | SPAWN_HOLD, &root, &p);
+    if (err < 0)
+        return err;
+    uint64_t end = timer_uptime_ms() + wait_ms;
+    while (!is_service(p) && !process_has_ended(p) && timer_uptime_ms() < end)
+        thread_sleep_ms(5);
+    bool attached = is_service(p);
+    bool ended = process_has_ended(p);
+    if (!attached && !ended)
+        process_kill(p);                /* too slow: not a service to trust */
+    process_release(p);                 /* nobody collects its exit code */
+    process_put(p);
+    if (attached)
+        return 0;
+    return ended ? -ECHILD : -ETIMEDOUT;
 }

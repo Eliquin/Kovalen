@@ -136,6 +136,26 @@ static void one_session(struct initk_registry *r)
 {
     one_of_role(r, INITK_ROLE_SESSION, "session service");
     one_of_role(r, INITK_ROLE_NET, "network service");
+    one_of_role(r, INITK_ROLE_ACCOUNTS, "account service");
+}
+
+/* An account a service runs as that is not listed yet is fine while an
+ * account service will publish it (a service account such as netk); with
+ * none, it never will: said now, and the start fails if it is still
+ * missing then. */
+static void unknown_users(struct initk_registry *r)
+{
+    for (size_t i = 0; i < r->count; i++)
+        if (r->services[i].exclusion != INITK_REFUSED &&
+            r->services[i].role == INITK_ROLE_ACCOUNTS)
+            return;
+    for (size_t i = 0; i < r->count; i++) {
+        const struct initk_service *s = &r->services[i];
+        if (s->exclusion != INITK_REFUSED && s->user_unknown_line != 0)
+            initk_problem(r, INITK_WARNING, s->file, s->user_unknown_line,
+                          "there is no account '%s', and no account service to make it: "
+                          "'%s' can't start until there is", s->user, s->name);
+    }
 }
 
 /* ------------------------------------------------- 3. boot options -- */
@@ -404,6 +424,7 @@ void initk_prepare(struct initk_registry *r, const char *options)
 {
     resolve(r);
     one_session(r);
+    unknown_users(r);
     boot_options(r, options);
     find_cycles(r);
     spread(r);

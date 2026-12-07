@@ -38,6 +38,7 @@
 #include "sync/mutex.h"
 #include "fs/vfs.h"
 #include "security/security.h"
+#include "boot/boot_policy.h"
 
 #define DESKTOP_PROGRAM "desktop"
 #define LOGIN_PROGRAM   "login"
@@ -74,6 +75,7 @@ static int         console_result;
 static uint64_t    console_done_count;      /* requests finished           */
 static char        console_message[SESSION_MESSAGE_MAX + 1];
 static bool        rescue;
+static int         rescue_accounts_error;   /* why accountk couldn't run  */
 static char        rescue_reason[INIT_RESCUE_REASON_MAX + 1];
 static struct wait_queue console_work = WAIT_QUEUE_INIT(console_work, "console work");
 static struct wait_queue console_done = WAIT_QUEUE_INIT(console_done, "console done");
@@ -156,7 +158,7 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
         out.flags = (account_root_password_is_default() ? LOGIN_FLAG_DEFAULT_ROOT : 0) |
                     (accounts_persistent() ? 0 : LOGIN_FLAG_IN_MEMORY) |
                     (account_must_change_password("root") ? LOGIN_FLAG_MUST_CHANGE : 0);
-        out.accounts = (uint32_t)account_count();
+        out.accounts = (uint32_t)account_people_count();
         uint64_t flags = spin_lock_irqsave(&state_lock);
         strlcpy(out.last_name, last_name, sizeof out.last_name);
         spin_unlock_irqrestore(&state_lock, flags);
@@ -333,7 +335,9 @@ bool session_logout_requested(void)
  */
 static bool unsaved_change(int err)
 {
-    if (err == 0 || err == -EACCES || err == -EINVAL || err == -EAGAIN)
+    /* Only an error from SAVING it: the old password was checked by then.
+     * Anything else (no account service, no answer) means it was not. */
+    if (err != -EIO && err != -ENOSPC && err != -EROFS && err != -EFBIG)
         return false;
     klog_fail("Session: root's new password could not be saved (%s): logged in with the "
               "built-in one this time; change it with 'passwd'", error_name(err));
@@ -393,7 +397,22 @@ static bool console_forced_change(const char *name, const char *old_password)
     return false;
 }
 
-static void login_console(void)
+/* Someone is logged in at the console now (state_lock not held). */
+static void console_logged_in(const char *name, struct cred who)
+{
+    uint64_t flags = spin_lock_irqsave(&state_lock);
+    logged_in = true;
+    logout_requested = false;
+    user_cred = who;
+    strlcpy(user_name, name, sizeof user_name);
+    strlcpy(last_name, name, sizeof last_name);
+    spin_unlock_irqrestore(&state_lock, flags);
+}
+
+/* "login:" until someone gets in (true) - or, in the rescue console,
+ * until it turns out the account service isn't running (false: the
+ * rescue decides what then). */
+static bool login_console(void)
 {
     char name[SHELL_LINE_MAX], secret[ACCOUNT_PASSWORD_MAX + 1];
     kprintf("\n");
@@ -423,16 +442,18 @@ static void login_console(void)
             err = -EACCES;
         secure_zero(secret, sizeof secret);
         if (err == 0) {
-            uint64_t flags = spin_lock_irqsave(&state_lock);
-            logged_in = true;
-            logout_requested = false;
-            user_cred = who;
-            strlcpy(user_name, name, sizeof user_name);
-            strlcpy(last_name, name, sizeof last_name);
-            spin_unlock_irqrestore(&state_lock, flags);
+            console_logged_in(name, who);
             security_event(SECURITY_EVENT_LOGIN_OK, who.uid, 0, name,
                            "logged in at the console");
-            return;
+            return true;
+        }
+        if (err == -EHOSTDOWN || err == -ETIMEDOUT) {
+            kprintf("The account service (accountk) is not running, so no password can be "
+                    "checked.\n");
+            if (session_rescue_active())
+                return false;
+            kprintf("It is started again by itself; try again in a moment.\n\n");
+            continue;
         }
         if (err == -EAGAIN)
             kprintf("Too many wrong passwords; wait and try again.\n\n");
@@ -592,7 +613,8 @@ static int console_shell(void)
 /* "login:" at the console, then that person's session. */
 static int console_login(void)
 {
-    login_console();
+    while (!login_console())
+        ;                               /* (only the rescue returns false) */
     session_begin();
     char name[ACCOUNT_NAME_MAX];
     session_user(name, sizeof name, NULL);
@@ -628,6 +650,65 @@ static void rescue_banner(void)
             "  reboot            when you are done\n");
 }
 
+/*
+ * The rescue console's passwords (docs/SERVICES.md section 13, the
+ * owner's decision): checked by accountk as always - if none is
+ * attached, the kernel starts /bin/accountk itself. True once one runs.
+ */
+static bool rescue_accounts_ready(void)
+{
+    if (accounts_service_attached())
+        return true;
+    kprintf("Starting the account service to check root's password...\n");
+    int err = accounts_service_start(true, 5000);
+    if (err == 0)
+        return true;
+    rescue_accounts_error = err;
+    return false;
+}
+
+/*
+ * accountk is missing, broken, or did not attach in 5 s. On a development
+ * build the console opens as root without a password, saying so on the
+ * screen, in the log and in the security log: the owner must never be
+ * locked out of their computer by a broken service. On a release build
+ * it does not: there a missing accountk is what someone who took the
+ * stick would arrange, and the boot policy's promise is that a changed
+ * stick gives nobody root - the console waits and tries again.
+ */
+static void rescue_without_accounts(void)
+{
+    const char *why = rescue_accounts_error == -ENOENT ? "/bin/accountk is missing"
+                    : rescue_accounts_error == -ETIMEDOUT
+                        ? "it did not attach within 5 s"
+                    : rescue_accounts_error == -ECHILD ? "it ended before it attached"
+                    : rescue_accounts_error != 0 ? error_name(rescue_accounts_error)
+                                                 : "it stopped";
+    shell_color(SHELL_RED);
+    kprintf("\nTHE ACCOUNT SERVICE CAN'T RUN (%s): no password can be checked.\n", why);
+    shell_color(SHELL_GRAY);
+    if (boot_policy_built() == BOOT_POLICY_RELEASE) {
+        klog_fail("Rescue: the account service can't run (%s); a release build does not open "
+                  "the console without a password", why);
+        security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "root",
+                       "rescue: no account service (%s): console stays locked", why);
+        kprintf("A release build does not open the console without a password. Repair the\n"
+                "stick (its boot files) and restart; trying again in 30 s.\n");
+        for (;;) {
+            thread_sleep_ms(30000);
+            if (rescue_accounts_ready() && login_console())
+                return;
+        }
+    }
+    klog_fail("Rescue: the account service can't run (%s): the console opens as root "
+              "WITHOUT a password", why);
+    security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "root",
+                   "rescue: no account service (%s): root without a password", why);
+    kprintf("The rescue console opens as root WITHOUT a password (a development build).\n"
+            "Repair what is wrong ('log problems'), then reboot.\n\n");
+    console_logged_in("root", CRED_ROOT);
+}
+
 /* The rescue console: from now on the console is the person's, as long
  * as the computer runs. Whoever's session there was ends first. */
 __attribute__((noreturn)) static void rescue_forever(void)
@@ -638,7 +719,8 @@ __attribute__((noreturn)) static void rescue_forever(void)
         end_all_programs();
     for (;;) {
         rescue_banner();
-        login_console();
+        if (!rescue_accounts_ready() || !login_console())
+            rescue_without_accounts();
         session_begin();
         console_shell();
     }
