@@ -16,36 +16,6 @@
 #include "lib/kprintf.h"
 #include "test/ktest.h"
 
-KTEST(verified_boot_list_lookup)
-{
-    uint8_t abc[BLAKE2B_SIZE], other[BLAKE2B_SIZE];
-    blake2b("abc", 3, abc);
-    blake2b("abd", 3, other);
-    static char list[600];
-    char hex[2 * BLAKE2B_SIZE + 1];
-    for (int i = 0; i < BLAKE2B_SIZE; i++)
-        ksnprintf(hex + 2 * i, 3, "%02x", abc[i]);
-    ksnprintf(list, sizeof list,
-              "%s  /boot/bin/hello\n"
-              "%s  /boot/bin/hello2\n"
-              "%.127sz  /boot/bin/damaged\n"
-              "%s */boot/res/binary.bmp",          /* b2sum's binary mark, no final \n */
-              hex, hex, hex, hex);
-    size_t n = strlen(list);
-    KCHECK_EQ(verified_boot_lookup(list, n, "/boot/bin/hello", abc), BOOT_LIST_MATCH);
-    KCHECK_EQ(verified_boot_lookup(list, n, "/boot/bin/hello", other), BOOT_LIST_MISMATCH);
-    KCHECK_EQ(verified_boot_lookup(list, n, "/boot/bin/hello2", abc), BOOT_LIST_MATCH);
-    /* A prefix or a longer name is not the same file. */
-    KCHECK_EQ(verified_boot_lookup(list, n, "/boot/bin/hell", abc), BOOT_LIST_UNLISTED);
-    KCHECK_EQ(verified_boot_lookup(list, n, "/boot/bin/hello3", abc), BOOT_LIST_UNLISTED);
-    /* A line that is not hex lists nothing. */
-    KCHECK_EQ(verified_boot_lookup(list, n, "/boot/bin/damaged", abc), BOOT_LIST_UNLISTED);
-    KCHECK_EQ(verified_boot_lookup(list, n, "/boot/res/binary.bmp", abc), BOOT_LIST_MATCH);
-    KCHECK_EQ(verified_boot_lookup(list, 0, "/boot/bin/hello", abc), BOOT_LIST_UNLISTED);
-    /* Cut in the middle of the hash: nothing. */
-    KCHECK_EQ(verified_boot_lookup(list, 60, "/boot/bin/hello", abc), BOOT_LIST_UNLISTED);
-}
-
 KTEST(verified_boot_this_boot)
 {
     const struct verified_boot_status *s = verified_boot_status();

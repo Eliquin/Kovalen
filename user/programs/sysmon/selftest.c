@@ -709,12 +709,15 @@ static void test_boot_security(void)
     sy.h.size = sizeof sy;
     sy.h.version = 2;
     sy.secure_boot = HWINFO_SECURE_BOOT_ON;
-    sy.shim_validation = -1;
+    sy.shim_validation = 1;
     sy.boot_hashes = HWINFO_BOOT_HASH_OK;
     sy.boot_files_checked = 92;
     CHECK(boot_security(&sy, value, sizeof value, detail, sizeof detail) == SEV_OK &&
           strstr(value, "Verified") != NULL && strstr(value, "92") != NULL,
           "signed and checked: %s", value);
+    sy.shim_validation = -1;            /* not known: never counts as checked */
+    CHECK(boot_security(&sy, value, sizeof value, detail, sizeof detail) == SEV_INFO &&
+          strstr(detail, "not known") != NULL, "shim's checks unknown: %s", detail);
     sy.shim_validation = 0;             /* mokutil --disable-validation */
     CHECK(boot_security(&sy, value, sizeof value, detail, sizeof detail) == SEV_INFO &&
           strstr(detail, "shim") != NULL, "shim's checks off: %s", detail);
@@ -733,6 +736,33 @@ static void test_boot_security(void)
     CHECK(boot_security(&sy, value, sizeof value, detail, sizeof detail) == SEV_INFO &&
           strstr(value, "Not verified") != NULL && strstr(value, "BIOS") != NULL,
           "nothing checked: %s", value);
+
+    /* The boot policy (reserved fields of version 2: 0 = not reported). */
+    sy.boot_policy = 0;
+    CHECK(boot_policy_state(&sy, value, sizeof value, detail, sizeof detail) == SEV_UNCHECKED,
+          "no policy reported: %s", value);
+    sy.boot_policy = HWINFO_BOOT_POLICY_DEVELOPMENT;
+    sy.boot_would_rescue = 0;
+    CHECK(boot_policy_state(&sy, value, sizeof value, detail, sizeof detail) == SEV_INFO &&
+          strstr(value, "Development") != NULL, "development: %s", value);
+    sy.boot_would_rescue = 1;
+    CHECK(boot_policy_state(&sy, value, sizeof value, detail, sizeof detail) == SEV_ATTENTION &&
+          strstr(detail, "would have stopped") != NULL, "development, would stop: %s", detail);
+    sy.boot_policy = sy.boot_policy_built = HWINFO_BOOT_POLICY_RELEASE;
+    sy.boot_policy_verdict = HWINFO_BOOT_VERDICT_MET;
+    CHECK(boot_policy_state(&sy, value, sizeof value, detail, sizeof detail) == SEV_OK &&
+          strcmp(value, "Release: met") == 0, "release met: %s", value);
+    sy.boot_policy_verdict = HWINFO_BOOT_VERDICT_DEGRADED;
+    sy.boot_files_left_out = 2;
+    CHECK(boot_policy_state(&sy, value, sizeof value, detail, sizeof detail) == SEV_ATTENTION &&
+          strstr(value, "2 optional") != NULL, "release degraded: %s", value);
+    sy.boot_policy_verdict = HWINFO_BOOT_VERDICT_RESCUE;
+    CHECK(boot_policy_state(&sy, value, sizeof value, detail, sizeof detail) == SEV_PROBLEM &&
+          strstr(value, "NOT met") != NULL && strstr(detail, "/boot/bin/desktop") != NULL,
+          "release not met: %s / %s", value, detail);
+    sy.boot_policy_built = HWINFO_BOOT_POLICY_DEVELOPMENT;
+    CHECK(boot_policy_state(&sy, value, sizeof value, detail, sizeof detail) == SEV_PROBLEM &&
+          strstr(value, "bootpolicy=release") != NULL, "tightened at the menu: %s", value);
 
     /* Version 3: the boot options, in words. */
     char options[HWINFO_BOOT_OPTIONS_MAX + 64];

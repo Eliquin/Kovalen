@@ -632,10 +632,20 @@ struct hwinfo_system {
     uint32_t boot_files_mismatched;         /* ... and different: left out    */
     uint32_t boot_files_unlisted;           /* not in the list: left out      */
     uint32_t boot_kernel_checked;           /* 1: kernel.elf was among them   */
-    uint32_t reserved4;
+    uint32_t boot_policy;                   /* HWINFO_BOOT_POLICY_* (was
+                                             * reserved: 0 from older kernels) */
     char     secure_boot_note[HWINFO_TEXT]; /* why unknown, or a remark       */
     char     boot_first_problem[HWINFO_TEXT]; /* the first file left out      */
-    uint64_t reserved5[4];
+    /* The boot policy's verdict (src/boot/boot_policy.h); these were
+     * reserved, so 0 means "not reported". */
+    uint32_t boot_policy_verdict;           /* HWINFO_BOOT_VERDICT_*          */
+    uint32_t boot_policy_built;             /* HWINFO_BOOT_POLICY_* the kernel
+                                             * was built with                 */
+    uint32_t boot_files_missing;            /* critical files listed, not loaded */
+    uint32_t boot_critical_problems;        /* critical files that failed     */
+    uint32_t boot_files_left_out;
+    uint32_t boot_would_rescue;             /* 1: a release build would stop  */
+    uint64_t reserved5;
     /* Version 3: the options this boot was started with - the boot menu
      * entry's "cmdline:" (safe mode, writing to USB disks, ...); "" for
      * the normal entry. */
@@ -662,6 +672,16 @@ _Static_assert(sizeof(struct hwinfo_system) == HWINFO_SYSTEM_V3_SIZE + 8 * HWINF
 #define HWINFO_SECURE_BOOT_OFF         2u
 #define HWINFO_SECURE_BOOT_ON          3u
 #define HWINFO_SECURE_BOOT_SETUP_MODE  4u   /* off, no platform key enrolled */
+
+/* hwinfo_system.boot_policy and boot_policy_built (0: not reported). */
+#define HWINFO_BOOT_POLICY_DEVELOPMENT 1u
+#define HWINFO_BOOT_POLICY_RELEASE     2u
+
+/* hwinfo_system.boot_policy_verdict (0: not reported). */
+#define HWINFO_BOOT_VERDICT_MET        1u   /* every file matched            */
+#define HWINFO_BOOT_VERDICT_DEGRADED   2u   /* files left out, booted on     */
+#define HWINFO_BOOT_VERDICT_UNCHECKED  3u   /* development, no usable list   */
+#define HWINFO_BOOT_VERDICT_RESCUE     4u   /* release: the rescue console   */
 
 /* hwinfo_system.boot_hashes: the kernel's own check of the boot files. */
 #define HWINFO_BOOT_HASH_NONE          0u   /* no list of hashes on the stick */

@@ -17,6 +17,7 @@
 #include "lib/klog.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
+#include <stdint.h>
 
 static struct verified_boot_status status;
 
@@ -25,47 +26,16 @@ const struct verified_boot_status *verified_boot_status(void)
     return &status;
 }
 
-static int hex_value(char c)
-{
-    if (c >= '0' && c <= '9')
-        return c - '0';
-    if (c >= 'a' && c <= 'f')
-        return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F')
-        return c - 'A' + 10;
-    return -1;
-}
+/* The list's index (boot/boot_policy.h): no heap yet when the files are
+ * checked, so a fixed table - far more lines than a stick has (about 110
+ * today); a longer list is damaged, which stops a release boot. */
+#define LIST_CAPACITY 1024
+static struct boot_list_entry list_table[LIST_CAPACITY];
 
-enum boot_list_answer verified_boot_lookup(const char *list, size_t size, const char *path,
-                                           const uint8_t hash[BLAKE2B_SIZE])
-{
-    size_t path_length = strlen(path);
-    size_t i = 0;
-    while (i < size) {
-        size_t start = i;
-        while (i < size && list[i] != '\n')
-            i++;
-        size_t length = i - start;
-        const char *line = list + start;
-        i++;                                    /* past the '\n' */
-        /* "<128 hex>" then "  " (or " *", b2sum's binary mark) then the path. */
-        if (length != 2 * BLAKE2B_SIZE + 2 + path_length || line[2 * BLAKE2B_SIZE] != ' ' ||
-            (line[2 * BLAKE2B_SIZE + 1] != ' ' && line[2 * BLAKE2B_SIZE + 1] != '*') ||
-            memcmp(line + 2 * BLAKE2B_SIZE + 2, path, path_length) != 0)
-            continue;
-        uint8_t expected[BLAKE2B_SIZE];
-        bool valid = true;
-        for (size_t b = 0; b < BLAKE2B_SIZE && valid; b++) {
-            int hi = hex_value(line[2 * b]), lo = hex_value(line[2 * b + 1]);
-            valid = hi >= 0 && lo >= 0;
-            expected[b] = (uint8_t)(hi << 4 | lo);
-        }
-        if (!valid)
-            continue;                           /* a damaged line lists nothing */
-        return memcmp(expected, hash, BLAKE2B_SIZE) == 0 ? BOOT_LIST_MATCH : BOOT_LIST_MISMATCH;
-    }
-    return BOOT_LIST_UNLISTED;
-}
+/* The files to judge: the kernel's own, then every module but the list. */
+static struct boot_file files[BOOT_MAX_MODULES + 1];
+static char file_paths[BOOT_MAX_MODULES + 1][BOOT_PATH_MAX + 1];
+static size_t file_module[BOOT_MAX_MODULES + 1];   /* its module index; SIZE_MAX: the kernel */
 
 static void note_problem(const char *path)
 {
@@ -73,75 +43,105 @@ static void note_problem(const char *path)
         strlcpy(status.first_problem, path, sizeof status.first_problem);
 }
 
-/* Compare one file; true if it may be used. */
-static bool check(const char *list, size_t list_size, const char *path, const void *data,
-                  size_t size)
-{
-    uint8_t hash[BLAKE2B_SIZE];
-    blake2b(data, size, hash);
-    switch (verified_boot_lookup(list, list_size, path, hash)) {
-    case BOOT_LIST_MATCH:
-        status.checked++;
-        return true;
-    case BOOT_LIST_MISMATCH:
-        status.checked++;
-        status.mismatched++;
-        klog_warn("Boot files: %s does NOT match its hash - left out", path);
-        break;
-    case BOOT_LIST_UNLISTED:
-        status.unlisted++;
-        klog_warn("Boot files: %s is not in the list of hashes - left out", path);
-        break;
-    }
-    note_problem(path);
-    return false;
-}
-
 void verified_boot_check_files(void)
 {
     const struct boot_info *boot = boot_info();
-    const char *list = NULL;
+    enum boot_policy policy = boot_policy_choose(boot_policy_built(), boot->cmdline,
+                                                 &status.loosening_ignored);
+
+    const char *list_text = NULL;
     size_t list_size = 0;
-    size_t list_index = 0;
     for (size_t i = 0; i < boot->module_count; i++) {
         const struct boot_module *m = &boot->modules[i];
         if (strcmp(m->folder, VERIFIED_BOOT_LIST_FOLDER) == 0 &&
             strcmp(m->name, VERIFIED_BOOT_LIST_NAME) == 0) {
-            list = phys_to_virt(m->physical);
+            list_text = phys_to_virt(m->physical);
             list_size = m->size;
-            list_index = i;
             break;
         }
     }
-    if (list == NULL) {
-        status.hashes = BOOT_HASH_NONE;
-        return;
+    struct boot_list list;
+    boot_list_read(&list, list_text, list_size, list_table, LIST_CAPACITY);
+    boot_list_bind(&list, boot_policy_built_list());   /* release kernels only */
+
+    size_t n = 0;
+    strlcpy(file_paths[n], "/boot/kernel.elf", sizeof file_paths[n]);
+    files[n] = (struct boot_file){
+        .path = file_paths[n],
+        .data = boot->kernel_file_size > 0 ? phys_to_virt(boot->kernel_file_physical) : NULL,
+        .size = boot->kernel_file_size,
+    };
+    file_module[n++] = SIZE_MAX;
+    for (size_t i = 0; i < boot->module_count; i++) {
+        const struct boot_module *m = &boot->modules[i];
+        if (list_text != NULL && list_text == phys_to_virt(m->physical) &&
+            strcmp(m->name, VERIFIED_BOOT_LIST_NAME) == 0)
+            continue;                   /* the list: Limine checked it */
+        if (m->folder[0] != '\0')
+            ksnprintf(file_paths[n], sizeof file_paths[n], "/boot/%s/%s", m->folder, m->name);
+        else
+            ksnprintf(file_paths[n], sizeof file_paths[n], "/boot/%s", m->name);
+        files[n] = (struct boot_file){
+            .path = file_paths[n], .data = phys_to_virt(m->physical), .size = m->size,
+        };
+        file_module[n++] = i;
     }
 
-    char path[sizeof boot->modules[0].folder + sizeof boot->modules[0].name + 8];
-    if (boot->kernel_file_size > 0) {
-        status.kernel_checked = true;
-        check(list, list_size, "/boot/kernel.elf", phys_to_virt(boot->kernel_file_physical),
-              boot->kernel_file_size);
-    }
-    /* Back to front, so taking a module out doesn't move the ones still
-     * to be checked. */
-    for (size_t i = boot->module_count; i-- > 0;) {
-        if (i == list_index)
+    struct boot_policy_result *r = &status.policy;
+    boot_policy_judge(policy, &list, files, n, r);
+
+    /* Each file left out, logged; then taken out of the module list, back
+     * to front so the indices still to come stay valid. A release boot
+     * with no usable list leaves out every file: none could be checked. */
+    bool unchecked_out = r->policy == BOOT_POLICY_RELEASE && list.state != BOOT_LIST_VALID;
+    if (unchecked_out && r->left_out > 0)
+        klog_warn("Boot files: all %u left out - none could be checked", r->left_out);
+    for (size_t k = n; k-- > 0;) {
+        struct boot_file *f = &files[k];
+        if (f->outcome == BOOT_FILE_UNCHECKED) {
+            if (!unchecked_out || file_module[k] == SIZE_MAX)
+                continue;
+            boot_info_forget_module(file_module[k]);
             continue;
-        const struct boot_module *m = &boot->modules[i];
-        if (m->folder[0] != '\0')
-            ksnprintf(path, sizeof path, "/boot/%s/%s", m->folder, m->name);
-        else
-            ksnprintf(path, sizeof path, "/boot/%s", m->name);
-        if (!check(list, list_size, path, phys_to_virt(m->physical), m->size)) {
-            if (i < list_index)
-                list_index--;
-            boot_info_forget_module(i);
         }
+        if (f->outcome == BOOT_FILE_CHANGED)
+            klog_warn("Boot files: %s does NOT match its hash - left out%s", f->path,
+                      f->critical ? " (a critical file)" : "");
+        else if (f->outcome == BOOT_FILE_UNLISTED && f->data != NULL)
+            klog_warn("Boot files: %s is not in the list of hashes - left out%s", f->path,
+                      f->critical ? " (a critical file)" : "");
+        else
+            continue;
+        note_problem(f->path);
+        if (file_module[k] != SIZE_MAX)
+            boot_info_forget_module(file_module[k]);
     }
-    status.hashes = status.mismatched == 0 && status.unlisted == 0 ? BOOT_HASH_OK
-                                                                   : BOOT_HASH_FAILED;
+    /* Critical files the list names that the boot loader did not load. */
+    if (list.state == BOOT_LIST_VALID)
+        for (size_t k = 0; k < list.count; k++) {
+            const struct boot_list_entry *e = &list.entries[k];
+            if (e->seen)
+                continue;
+            char path[BOOT_PATH_MAX + 1];
+            memcpy(path, list.text + e->line + 2 * BLAKE2B_SIZE + 2, e->path_length);
+            path[e->path_length] = '\0';
+            if (boot_policy_class(path) == BOOT_FILE_CRITICAL)
+                klog_warn("Boot files: %s is missing - listed, but the boot loader did not "
+                          "load it (a critical file)", path);
+        }
+
+    status.checked = r->checked;
+    status.mismatched = r->changed;
+    status.unlisted = r->unlisted;
+    status.kernel_checked = r->kernel_checked;
+    status.hashes = list.state != BOOT_LIST_VALID                     ? BOOT_HASH_NONE
+                  : r->left_out == 0 && r->missing == 0 && !r->fails_closed ? BOOT_HASH_OK
+                                                                     : BOOT_HASH_FAILED;
+}
+
+const char *verified_boot_rescue_reason(void)
+{
+    return status.policy.verdict == BOOT_VERDICT_RESCUE ? status.policy.reason : NULL;
 }
 
 void verified_boot_read_secure_boot(void)
@@ -156,18 +156,46 @@ bool verified_boot_signed_chain(const struct efi_secure_boot *sb)
     return sb->state == SECURE_BOOT_ON && sb->shim_validation == 1;
 }
 
+/* The policy line, and what a development build would have done. */
+static void log_policy(void)
+{
+    const struct boot_policy_result *r = &status.policy;
+    bool built_release = boot_policy_built() == BOOT_POLICY_RELEASE;
+    if (status.loosening_ignored)
+        klog_warn("Boot policy: 'bootpolicy=development' ignored - a release build is never "
+                  "made looser at the boot menu");
+    if (r->policy == BOOT_POLICY_DEVELOPMENT) {
+        klog_info("Boot policy: DEVELOPMENT BUILD - a boot file that fails its check is left "
+                  "out and the boot goes on (a release build stops at the rescue console when "
+                  "a critical file fails)");
+        if (r->fails_closed)
+            klog_warn("Boot policy: a release build would have stopped at the rescue console "
+                      "here: %s", r->reason);
+        return;
+    }
+    const char *how = built_release ? "release" : "release (bootpolicy=release)";
+    switch (r->verdict) {
+    case BOOT_VERDICT_MET:
+        klog_ok("Boot policy: %s - met: every boot file matched its hash", how);
+        break;
+    case BOOT_VERDICT_DEGRADED:
+        klog_warn("Boot policy: %s - met without %u optional file(s), left out (first: %s)",
+                  how, r->left_out, r->first_problem);
+        break;
+    default:
+        klog_fail("Boot policy: %s - NOT met: %s. No services start: the rescue console "
+                  "opens instead", how, r->reason);
+        break;
+    }
+}
+
 void verified_boot_log(void)
 {
     const struct efi_secure_boot *sb = &status.secure_boot;
+    /* 1. The firmware's Secure Boot. */
     switch (sb->state) {
     case SECURE_BOOT_ON:
         klog_ok("Secure Boot: on - the firmware checked the boot loader's signature");
-        if (sb->shim_validation == 0)
-            klog_warn("Secure Boot: shim's own checks are switched off (MokSBState): "
-                      "the boot loader was NOT checked");
-        else if (sb->shim_validation < 0)
-            klog_warn("Secure Boot: shim's own checks could not be read%s%s - counted as "
-                      "NOT checked", sb->problem[0] ? " - " : "", sb->problem);
         break;
     case SECURE_BOOT_OFF:
         klog_info("Secure Boot: off%s%s", sb->problem[0] ? " - " : "", sb->problem);
@@ -187,20 +215,50 @@ void verified_boot_log(void)
         break;
     }
 
-    switch (status.hashes) {
-    case BOOT_HASH_NONE:
+    /* 2. Shim's own signature checks (only meaningful with Secure Boot on). */
+    if (sb->state == SECURE_BOOT_ON) {
+        if (sb->shim_validation == 1)
+            klog_ok("Shim's checks: on - shim checked Limine's signature with the owner's key");
+        else if (sb->shim_validation == 0)
+            klog_warn("Shim's checks: switched off (MokSBState): the boot loader was NOT "
+                      "checked");
+        else
+            klog_warn("Shim's checks: could not be read%s%s - counted as NOT checked",
+                      sb->problem[0] ? " - " : "", sb->problem);
+    } else {
+        klog_detail("Shim's checks: not in force (Secure Boot is not on)");
+    }
+
+    /* 3. The kernel's own check of the files. */
+    const struct boot_policy_result *r = &status.policy;
+    switch (r->list) {
+    case BOOT_LIST_ABSENT:
         klog_info("Boot files: not hash-checked (no list of hashes on the boot stick)");
         break;
-    case BOOT_HASH_OK:
-        klog_ok("Boot files: %u checked against their BLAKE2B hashes, all match", status.checked);
+    case BOOT_LIST_EMPTY:
+        klog_warn("Boot files: not hash-checked - the list of hashes is empty");
         break;
-    case BOOT_HASH_FAILED:
-        klog_warn("Boot files: %u of %u did not match their hash and %u were not listed; "
-                  "they were left out (first: %s)", status.mismatched, status.checked,
-                  status.unlisted, status.first_problem);
+    case BOOT_LIST_DAMAGED:
+    case BOOT_LIST_FOREIGN:
+        klog_warn("Boot files: not hash-checked - %s", r->reason);
+        break;
+    case BOOT_LIST_VALID:
+        if (status.hashes == BOOT_HASH_OK)
+            klog_ok("Boot files: %u checked against their BLAKE2B hashes, all match",
+                    status.checked);
+        else
+            klog_warn("Boot files: %u checked - %u changed and %u not listed (left out), %u "
+                      "critical one(s) missing%s%s", status.checked, status.mismatched,
+                      status.unlisted, r->missing,
+                      status.first_problem[0] ? "; first left out: " : "",
+                      status.first_problem);
         break;
     }
 
+    /* 4. The boot policy. */
+    log_policy();
+
+    /* The summary: was the whole chain checked? */
     bool signed_chain = verified_boot_signed_chain(sb);
     if (signed_chain && status.hashes == BOOT_HASH_OK)
         klog_ok("Verified boot: yes - signed boot loader, enrolled config, every file's hash "

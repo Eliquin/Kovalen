@@ -393,6 +393,11 @@ static void check_system(const struct diag_input *in, struct snapshot *s)
         char value[96], detail[320];
         enum severity sev = boot_security(sy, value, sizeof value, detail, sizeof detail);
         add(s, sev, "Boot", sev == SEV_OK ? "Verified boot" : value, "%s", detail);
+        char policy[96], policy_detail[320];
+        enum severity psev = boot_policy_state(sy, policy, sizeof policy, policy_detail,
+                                               sizeof policy_detail);
+        if (psev != SEV_UNCHECKED)
+            add(s, psev, "Boot", policy, "%s", policy_detail);
     }
     /* The kernel log. */
     if (in->log != NULL) {

@@ -644,7 +644,9 @@ enum severity boot_security(const struct hwinfo_system *sy, char *value, size_t 
                    : sy->secure_boot == HWINFO_SECURE_BOOT_SETUP_MODE ? "Secure Boot in setup mode"
                    : sy->secure_boot == HWINFO_SECURE_BOOT_NOT_UEFI   ? "BIOS start, no Secure Boot"
                                                                       : "Secure Boot unknown";
-    bool signed_chain = sy->secure_boot == HWINFO_SECURE_BOOT_ON && sy->shim_validation != 0;
+    /* As the kernel counts it (verified_boot_signed_chain): shim's checks
+     * KNOWN to be on - unknown (-1) is not checked. */
+    bool signed_chain = sy->secure_boot == HWINFO_SECURE_BOOT_ON && sy->shim_validation == 1;
     if (sy->boot_hashes == HWINFO_BOOT_HASH_FAILED) {
         snprintf(value, value_size, "CHANGED FILES (%s)", sb);
         snprintf(detail, detail_size,
@@ -668,8 +670,9 @@ enum severity boot_security(const struct hwinfo_system *sy, char *value, size_t 
                  "All %u boot files matched their hashes, but %s%s%s: a changed boot loader "
                  "or boot menu would not be noticed. docs/SECURE_BOOT.md says how to turn it "
                  "on.", sy->boot_files_checked,
-                 sy->secure_boot == HWINFO_SECURE_BOOT_ON ? "shim's checks are switched off"
-                                                          : sb,
+                 sy->secure_boot != HWINFO_SECURE_BOOT_ON ? sb
+                 : sy->shim_validation == 0 ? "shim's checks are switched off"
+                                            : "whether shim checked is not known",
                  sy->secure_boot_note[0] ? " - " : "", sy->secure_boot_note);
         return SEV_INFO;
     }
@@ -678,6 +681,54 @@ enum severity boot_security(const struct hwinfo_system *sy, char *value, size_t 
              "The boot stick has no list of hashes, so nothing checked the kernel and its "
              "files (%s).", sb);
     return SEV_INFO;
+}
+
+enum severity boot_policy_state(const struct hwinfo_system *sy, char *value, size_t value_size,
+                                char *detail, size_t detail_size)
+{
+    if (sy->h.size < sizeof *sy || sy->boot_policy == 0) {
+        snprintf(value, value_size, "not reported by this kernel");
+        snprintf(detail, detail_size, "This kernel is older than the boot policy.");
+        return SEV_UNCHECKED;
+    }
+    if (sy->boot_policy == HWINFO_BOOT_POLICY_DEVELOPMENT) {
+        snprintf(value, value_size, "Development build");
+        if (sy->boot_would_rescue) {
+            snprintf(detail, detail_size,
+                     "A boot file that failed its check was left out and the boot went on. A "
+                     "release build would have stopped at the rescue console (first: %s).",
+                     sy->boot_first_problem[0] ? sy->boot_first_problem : "see the log");
+            return SEV_ATTENTION;
+        }
+        snprintf(detail, detail_size,
+                 "A boot file that fails its check is left out and the boot goes on. A release "
+                 "build (make release) stops at the rescue console when a critical file - the "
+                 "kernel, initk, securityk, sessionk, login, the desktop or a service file - "
+                 "fails.");
+        return SEV_INFO;
+    }
+    const char *how = sy->boot_policy_built == HWINFO_BOOT_POLICY_RELEASE
+                          ? "Release" : "Release (bootpolicy=release)";
+    switch (sy->boot_policy_verdict) {
+    case HWINFO_BOOT_VERDICT_MET:
+        snprintf(value, value_size, "%s: met", how);
+        snprintf(detail, detail_size, "Every boot file matched its hash.");
+        return SEV_OK;
+    case HWINFO_BOOT_VERDICT_DEGRADED:
+        snprintf(value, value_size, "%s: met without %u optional file(s)", how,
+                 sy->boot_files_left_out);
+        snprintf(detail, detail_size,
+                 "Optional boot files that failed their check were left out (first: %s); "
+                 "every critical file matched.", sy->boot_first_problem);
+        return SEV_ATTENTION;
+    default:
+        snprintf(value, value_size, "%s: NOT met", how);
+        snprintf(detail, detail_size,
+                 "A critical boot file was changed or is missing (first: %s): no services "
+                 "were started, only the rescue console. Write the boot stick again from a "
+                 "good copy.", sy->boot_first_problem[0] ? sy->boot_first_problem : "see the log");
+        return SEV_PROBLEM;
+    }
 }
 
 /* ------------------------------------------------------- boot steps -- */

@@ -253,7 +253,8 @@ static uint64_t work(uint64_t now)
 }
 
 /* "This start": how the machine booted (read once per visit). */
-static char boot_secure[96], boot_files[96], boot_options[HWINFO_BOOT_OPTIONS_MAX + 32];
+static char boot_secure[96], boot_files[96], boot_policy[96];
+static char boot_options[HWINFO_BOOT_OPTIONS_MAX + 32];
 
 static void read_boot(void)
 {
@@ -263,6 +264,7 @@ static void read_boot(void)
     if (rc < 0) {
         strlcpy(boot_secure, "Not known", sizeof boot_secure);
         strlcpy(boot_files, "Not known", sizeof boot_files);
+        strlcpy(boot_policy, "Not known", sizeof boot_policy);
         strlcpy(boot_options, "Not known", sizeof boot_options);
         return;
     }
@@ -270,6 +272,7 @@ static void read_boot(void)
     case HWINFO_SECURE_BOOT_ON:
         strlcpy(boot_secure, sys.shim_validation == 0
                 ? "On (but shim's own checks are switched off)"
+                : sys.shim_validation < 0 ? "On (whether shim checked is not known)"
                 : "On: the firmware checked the boot loader", sizeof boot_secure);
         break;
     case HWINFO_SECURE_BOOT_OFF:        strlcpy(boot_secure, "Off", sizeof boot_secure); break;
@@ -296,6 +299,20 @@ static void read_boot(void)
         strlcpy(boot_files, "Not checked (no list of hashes)", sizeof boot_files);
         break;
     }
+    /* The boot policy (src/boot/boot_policy.h; 0: an older kernel). */
+    if (sys.boot_policy == HWINFO_BOOT_POLICY_DEVELOPMENT)
+        strlcpy(boot_policy, sys.boot_would_rescue
+                ? "Development build (a release build would have stopped)"
+                : "Development build: changed files are left out", sizeof boot_policy);
+    else if (sys.boot_policy != HWINFO_BOOT_POLICY_RELEASE)
+        strlcpy(boot_policy, "Not known (an older kernel)", sizeof boot_policy);
+    else if (sys.boot_policy_verdict == HWINFO_BOOT_VERDICT_MET)
+        strlcpy(boot_policy, "Release: met", sizeof boot_policy);
+    else if (sys.boot_policy_verdict == HWINFO_BOOT_VERDICT_DEGRADED)
+        snprintf(boot_policy, sizeof boot_policy, "Release: met without %u optional file(s)",
+                 sys.boot_files_left_out);
+    else
+        strlcpy(boot_policy, "Release: NOT met (rescue console)", sizeof boot_policy);
     sys.boot_options[sizeof sys.boot_options - 1] = '\0';
     if (sys.h.version < 3)
         strlcpy(boot_options, "Not known (an older kernel)", sizeof boot_options);
@@ -407,9 +424,9 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     /* How this start was checked. */
     y = draw_heading(s, x, y, w, "This start");
     anchor_add("Secure Boot", gfx_rect_make(x, y, w, ROW_H));
-    const char *boot_labels[] = { "Secure Boot", "Boot files", "Boot options" };
-    const char *boot_values[] = { boot_secure, boot_files, boot_options };
-    y = draw_table(s, x, y, w, boot_labels, boot_values, 3);
+    const char *boot_labels[] = { "Secure Boot", "Boot files", "Boot policy", "Boot options" };
+    const char *boot_values[] = { boot_secure, boot_files, boot_policy, boot_options };
+    y = draw_table(s, x, y, w, boot_labels, boot_values, 4);
     y = draw_note(s, x, y, w, "Boot options are the boot menu entry's (safe mode, writing "
                   "to USB disks...). Docs: docs/SECURE_BOOT.md.");
     return y - area.y;

@@ -247,13 +247,81 @@ same, in the kernel's own words:
 
 ```
 Secure Boot: on - the firmware checked the boot loader's signature
+Shim's checks: on - shim checked Limine's signature with the owner's key
 Boot files: 95 checked against their BLAKE2B hashes, all match
+Boot policy: release - met: every boot file matched its hash
 Verified boot: yes - signed boot loader, enrolled config, every file's hash checked
 ```
+
+(A development build, `kovalen.iso`, says `Boot policy: DEVELOPMENT
+BUILD - ...` there instead; see the next section.)
 
 With Secure Boot off you would see `Secure Boot: off` and
 `Verified boot: partly - ...`, and Summary would say
 `Files checked (Secure Boot off)`.
+
+## The boot policy: development and release
+
+What happens when a boot file fails the kernel's check depends on how the
+kernel was built (`src/boot/boot_policy.h`):
+
+| | Development (`make`, `kovalen.iso`) | Release (`make release`, `kovalen-release.iso`) |
+|---|---|---|
+| An optional file changed or not listed (a picture, a game, a default setting, firmware) | left out, the boot goes on | left out, the boot goes on, `Boot policy: release - met without 1 optional file(s)` |
+| A critical file changed, not listed or missing | left out, the boot goes on; the log says `a release build would have stopped at the rescue console here: ...` | **no services start**: the rescue console opens with the reason |
+| No list of hashes, an empty one or a damaged one | nothing is checked, the boot goes on (with a warning) | **the rescue console** |
+| The boot screen pauses for | warnings and failures | failures only |
+
+**Critical** are the files without which the system is not the one that
+was built: the kernel, `initk`, `securityk`, `sessionk`, `login`, the
+desktop, and every service file in `/res/services`. Each must be in the
+list, be loaded and match. Leaving an optional file out is always safe -
+a file left out is never read or run - so the classes only decide whether
+the boot goes on.
+
+**The list** (`/boot/limine/hashes.b2`) is read strictly: every line is
+`<128 lowercase hex digits>  <path>`, every path is under `/boot/` with no
+`.` or `..` parts and no odd characters, no path appears twice, and the
+last line ends with a newline. One bad line makes the whole list
+untrusted. A release kernel also carries the hash of the list it was
+built with (all but the kernel's own line), so a list rewritten to match
+a changed file is refused too: `the list of hashes on the boot stick is
+not the one this kernel was built with`. On a release stick, a list that
+can't be used means every file is left out, not just the critical ones.
+A program loaded from `/boot/<name>` is found as `/bin/<name>` too, so
+`/boot/desktop` counts as critical like `/boot/bin/desktop`.
+
+**The policy can't be changed from the stick.** It is a value compiled
+into the kernel: the two kernels are the same code and differ only in
+the policy and the list's hash (the build checks that the release kernel
+really holds them), and the kernel's own hash is in the list and in
+`limine.conf`. The boot option `bootpolicy=release` makes a development
+build judge like a release build (to try it); `bootpolicy=development`
+and `selftest` on a release build are ignored and logged.
+
+What it can't do: without Secure Boot, someone with the stick can
+replace the kernel itself, and a changed kernel can do anything. The
+policy makes every OTHER change visible and refused; the kernel is
+covered only when the firmware checks the boot loader and the boot loader
+checks the kernel (Secure Boot on, the config enrolled).
+
+**Secure Boot is reported, not required.** A release stick also starts
+with Secure Boot off, as on the Legion today. The files are still
+checked by the kernel, but nothing checked the boot loader and its
+settings, so the summary says `Verified boot: partly`.
+
+What the rescue console looks like after a refused release boot:
+
+```
+[FAILED] Boot policy: release - NOT met: the critical file /boot/bin/desktop does not match its hash. No services start: the rescue console opens instead
+[FAILED] Init: not started - the release boot policy was not met
+[FAILED] Rescue: THE RESCUE CONSOLE TAKES OVER: release boot policy: the critical file /boot/bin/desktop does not match its hash
+Kovalen login:
+```
+
+Log in as root to look around (`log problems`, `info`), then write the
+stick again from a build you trust. The System Monitor and Settings →
+About show the policy and its verdict too.
 
 ## What a refused boot looks like
 
@@ -284,7 +352,9 @@ stick).
 - **The kernel leaves a file out**: if a file somehow got past Limine,
   the kernel logs `Boot files: <file> does NOT match its hash - left out`,
   System Monitor's Summary shows **CHANGED FILES** in red, and
-  Diagnostics lists it as a problem.
+  Diagnostics lists it as a problem. On a release build, a critical file
+  that fails opens the rescue console instead of starting the services
+  (the section above).
 - **shim refuses itself** (`SBAT self-check failed` or `Security Policy
   Violation`). This happens if another system, for example a Linux
   update, told the firmware that this version of shim is no longer
@@ -337,6 +407,21 @@ note doesn't affect Windows.
   an unsigned Limine by shim. With Secure Boot off, both sticks boot with
   `Verified boot: partly`. `make test` runs it too, and prints `SKIPPED`
   if `ovmf`, `sbsigntool` or `virt-fw-vars` are missing.
+- `make release` builds `kovalen-release.iso`: the release kernel
+  (`build/release/kernel.elf`: `src/boot/boot_policy_built.c` compiled
+  with `KOVALEN_RELEASE=1`, linked in the same place), its own list of
+  hashes and `limine.conf`, signed like `kovalen.iso` when a key is given.
+- `make test-boot-policy` (`tests/boot-policy-test.sh`, part of `make
+  test`) boots changed copies of both sticks by BIOS, with the changed
+  file's hash also taken out of `limine.conf` so that the kernel's own
+  check is what is tested: a clean stick, a changed optional file, a
+  changed kernel, critical file and service file, a missing critical file,
+  no list, a damaged list, a list rewritten to match a changed file, the
+  desktop loaded once more as `/boot/desktop`, `selftest` and
+  `bootpolicy=development` on a release stick, and a development stick
+  with and without `bootpolicy=release`. The
+  KTESTs in `src/boot/boot_policy_test.c` judge made-up sticks for every
+  case, both policies.
 - `tools/secureboot/pack_iso.sh` makes the image: SBAT section, `limine
   enroll-config`, signing (last), the FAT boot image, xorriso.
 - `tools/secureboot/add_hashes.sh` appends the hashes to `limine.conf`.
@@ -348,5 +433,7 @@ note doesn't affect Windows.
 - The boot option `efivars=off` skips that call.
 - The System Monitor reads it all from `SYS_HWINFO` `HWINFO_SYSTEM`,
   version 2 (`src/abi/hwinfo.h`). A program that asks with version 1's
-  size gets version 1, unchanged.
+  size gets version 1, unchanged. The boot policy uses fields that were
+  reserved in version 2 (`boot_policy`, `boot_policy_verdict`, ...): 0
+  means an older kernel that doesn't report it.
 - Debt: PLAN.md K130-K134.

@@ -13,6 +13,10 @@
  * The kernel can check the files, but not the config or the bootloader
  * itself: that is what Secure Boot is for. So "every file matched" is
  * only proof of an unchanged stick when Secure Boot was on.
+ *
+ * What a boot does when a file fails is the boot policy's to say
+ * (boot/boot_policy.h): development builds leave the file out and go on;
+ * release builds stop at the rescue console when a critical file fails.
  */
 #ifndef BOOT_VERIFIED_BOOT_H
 #define BOOT_VERIFIED_BOOT_H
@@ -22,6 +26,7 @@
 #include <stdbool.h>
 #include "boot/efi_vars.h"
 #include "lib/blake2b.h"
+#include "boot/boot_policy.h"
 
 /* Where the list is on the boot stick, as the bootloader names it. */
 #define VERIFIED_BOOT_LIST_FOLDER "limine"
@@ -41,11 +46,15 @@ struct verified_boot_status {
     uint32_t unlisted;          /* files not in the list (left out)        */
     bool     kernel_checked;    /* kernel.elf itself was among them        */
     char     first_problem[64]; /* the first file that failed, its path    */
+    /* The boot policy's verdict (boot/boot_policy.h). */
+    struct boot_policy_result policy;
+    bool     loosening_ignored; /* bootpolicy=development on a release build */
 };
 
-/* Check every boot file against the list. Before pmm_reclaim(): the
- * kernel's own file is in bootloader memory. Files that fail are taken
- * out of the module list, so nothing ever runs or reads them. */
+/* Check every boot file against the list and judge the boot under its
+ * policy. Before pmm_reclaim(): the kernel's own file is in bootloader
+ * memory. Files that fail are taken out of the module list, so nothing
+ * ever runs or reads them. */
 void verified_boot_check_files(void);
 
 /* Ask the firmware about Secure Boot (efi_read_secure_boot). */
@@ -60,10 +69,9 @@ bool verified_boot_signed_chain(const struct efi_secure_boot *sb);
 
 const struct verified_boot_status *verified_boot_status(void);
 
-/* Look `path` up in a list in b2sum's format ("<128 hex digits>  <path>"
- * per line). For the tests too. */
-enum boot_list_answer { BOOT_LIST_MATCH, BOOT_LIST_MISMATCH, BOOT_LIST_UNLISTED };
-enum boot_list_answer verified_boot_lookup(const char *list, size_t size, const char *path,
-                                           const uint8_t hash[BLAKE2B_SIZE]);
+/* Why this boot must not start the services (the release policy failed
+ * closed), or NULL. The kernel then opens the rescue console with it
+ * instead of starting process 1. */
+const char *verified_boot_rescue_reason(void);
 
 #endif

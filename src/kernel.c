@@ -671,6 +671,12 @@ __attribute__((noreturn)) static void kmain_phase2(void)
     struct klog_counts counts;
     klog_get_counts(&counts);
     bool selftest = boot_cmdline_has("selftest");
+    if (selftest && boot_policy_built() == BOOT_POLICY_RELEASE) {
+        /* The tests run programs as root and make a test account with a
+         * known password: never on a release kernel. */
+        klog_warn("Tests: 'selftest' ignored - a release build does not run the kernel tests");
+        selftest = false;
+    }
     boot_screen_choose_pause();         /* root's setting is readable now */
     boot_screen_finish(!selftest);
 
@@ -721,14 +727,24 @@ __attribute__((noreturn)) static void kmain_phase2(void)
 
 /*
  * Process 1: /bin/initk as root, in a group of its own (docs/SERVICES.md
- * section 2). If it can't start - or the boot menu said initk=off - the
- * rescue console takes over: the computer is still usable at the
+ * section 2). If it can't start - or the boot menu said initk=off, or
+ * the release boot policy was not met - the rescue console takes over: the computer is still usable at the
  * console, without services.
  */
 #define INIT_PROGRAM "initk"
 static void start_process_one(void)
 {
     char reason[INIT_RESCUE_REASON_MAX];
+    /* The release boot policy failed closed (boot/boot_policy.h): a
+     * critical boot file is changed or missing, or the list of hashes is.
+     * Nothing from the stick is trusted enough to run as a service. */
+    const char *policy = verified_boot_rescue_reason();
+    if (policy != NULL) {
+        klog_fail("Init: not started - the release boot policy was not met");
+        ksnprintf(reason, sizeof reason, "release boot policy: %s", policy);
+        session_rescue(reason);
+        return;
+    }
     if (boot_cmdline_has("initk=off")) {
         klog_warn("Init: initk=off: no services this boot");
         session_rescue("the boot menu said initk=off: no services were started");

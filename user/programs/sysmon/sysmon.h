@@ -468,6 +468,10 @@ void desktop_time_text(const struct hwinfo_system *sy, char *out, size_t size);
 void boot_steps_report(const struct hwinfo_system *sy, char *out, size_t size);
 enum severity boot_security(const struct hwinfo_system *sy, char *value, size_t value_size,
                             char *detail, size_t detail_size);
+/* The boot policy (src/boot/boot_policy.h): development or release, and
+ * whether this boot met it. */
+enum severity boot_policy_state(const struct hwinfo_system *sy, char *value, size_t value_size,
+                                char *detail, size_t detail_size);
 const char *verdict_name(enum verdict v);
 const char *severity_name(enum severity s);
 /* Counts in a kernel log text: lines with [ WARN ], [FAILED]/[ERROR],

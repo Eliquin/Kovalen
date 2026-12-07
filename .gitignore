@@ -1,6 +1,7 @@
 build/
 limine/
 kovalen.iso
+kovalen-release.iso
 firmware/
 shim/
 keys/

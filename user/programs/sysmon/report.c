@@ -355,6 +355,8 @@ size_t report_build(const struct snapshot *snap, const struct inventory *inv,
         char boot_value[96], boot_detail[320];
         boot_security(sy, boot_value, sizeof boot_value, boot_detail, sizeof boot_detail);
         put(&w, "Boot check:   %s\n              %s\n", boot_value, boot_detail);
+        boot_policy_state(sy, boot_value, sizeof boot_value, boot_detail, sizeof boot_detail);
+        put(&w, "Boot policy:  %s\n              %s\n", boot_value, boot_detail);
         char options[HWINFO_BOOT_OPTIONS_MAX + 64];
         boot_options_text(sy, options, sizeof options);
         put(&w, "Boot options: %s\n", options);

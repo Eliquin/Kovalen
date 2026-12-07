@@ -534,6 +534,13 @@ KTEST(hwinfo_inventory_of_the_test_machine)
     KCHECK_EQ(sys->boot_hashes, HWINFO_BOOT_HASH_OK);
     KCHECK(sys->boot_files_checked > 0 && sys->boot_kernel_checked == 1);
     KCHECK_EQ(sys->boot_files_mismatched, 0u);
+    /* The boot policy (its fields were reserved in version 2): the test
+     * ISO's kernel is a development build, and every file matched. */
+    KCHECK_EQ(sys->boot_policy, HWINFO_BOOT_POLICY_DEVELOPMENT);
+    KCHECK_EQ(sys->boot_policy_built, HWINFO_BOOT_POLICY_DEVELOPMENT);
+    KCHECK_EQ(sys->boot_policy_verdict, HWINFO_BOOT_VERDICT_MET);
+    KCHECK_EQ(sys->boot_would_rescue, 0u);
+    KCHECK_EQ(sys->boot_files_missing + sys->boot_critical_problems + sys->boot_files_left_out, 0u);
     if (sys->firmware == HWINFO_FIRMWARE_BIOS)
         KCHECK_EQ(sys->secure_boot, HWINFO_SECURE_BOOT_NOT_UEFI);
     KCHECK(sys->secure_boot <= HWINFO_SECURE_BOOT_SETUP_MODE);

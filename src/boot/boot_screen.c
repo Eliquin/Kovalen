@@ -32,6 +32,7 @@
 #include <stddef.h>
 #include "boot/boot_screen.h"
 #include "boot/build_info.h"
+#include "boot/boot_policy.h"
 #include "kernel.h"
 #include "drivers/screen.h"
 #include "drivers/timer.h"
@@ -120,7 +121,10 @@ static bool compute_layout(void)
     layout.margin_cols = layout.cols >= 60 ? 2 : 1;
     layout.margin = (int64_t)layout.margin_cols * layout.cell_w;
 
-    ksnprintf(info_lines[0], sizeof info_lines[0], "%s", KOVALEN_VERSION);
+    /* A development build says so where the version is: its policy lets
+     * changed boot files go (boot/boot_policy.h). */
+    ksnprintf(info_lines[0], sizeof info_lines[0], "%s%s", KOVALEN_VERSION,
+              boot_policy_built() == BOOT_POLICY_RELEASE ? "" : " - DEVELOPMENT BUILD");
     ksnprintf(info_lines[1], sizeof info_lines[1], "x86_64 learning kernel");
     ksnprintf(info_lines[2], sizeof info_lines[2], "Build %s", kovalen_build_date);
     int64_t info_w = 0;
@@ -420,6 +424,10 @@ enum boot_pause boot_pause_parse(const char *text, size_t size, enum boot_pause 
 
 void boot_screen_choose_pause(void)
 {
+    /* Without a choice: a development build pauses for warnings too, a
+     * release build only for failures (PLAN.md Boot hardening item 6). */
+    pause_policy = boot_policy_built() == BOOT_POLICY_RELEASE ? BOOT_PAUSE_FAILURES
+                                                              : BOOT_PAUSE_PROBLEMS;
     static const char *const options[] = { "bootpause=always", "bootpause=problems",
                                            "bootpause=failures", "bootpause=never" };
     for (int i = 0; i < 4; i++)
@@ -437,7 +445,7 @@ void boot_screen_choose_pause(void)
     int err = vfs_read_whole("/home/root/Settings/boot.conf", 4096, &data, &size);
     cred_end_system_work(saved);
     if (err == 0) {
-        pause_policy = boot_pause_parse(data, size, BOOT_PAUSE_PROBLEMS);
+        pause_policy = boot_pause_parse(data, size, pause_policy);
         kfree(data);
     }
 }

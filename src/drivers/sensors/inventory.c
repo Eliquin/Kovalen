@@ -282,6 +282,21 @@ void inventory_system(struct hwinfo_system *out)
     out->boot_kernel_checked = vb->kernel_checked;
     strlcpy(out->secure_boot_note, vb->secure_boot.problem, sizeof out->secure_boot_note);
     strlcpy(out->boot_first_problem, vb->first_problem, sizeof out->boot_first_problem);
+    const struct boot_policy_result *bp = &vb->policy;
+    out->boot_policy = bp->policy == BOOT_POLICY_RELEASE ? HWINFO_BOOT_POLICY_RELEASE
+                                                         : HWINFO_BOOT_POLICY_DEVELOPMENT;
+    out->boot_policy_built = boot_policy_built() == BOOT_POLICY_RELEASE
+                                 ? HWINFO_BOOT_POLICY_RELEASE : HWINFO_BOOT_POLICY_DEVELOPMENT;
+    switch (bp->verdict) {
+    case BOOT_VERDICT_MET:       out->boot_policy_verdict = HWINFO_BOOT_VERDICT_MET;       break;
+    case BOOT_VERDICT_DEGRADED:  out->boot_policy_verdict = HWINFO_BOOT_VERDICT_DEGRADED;  break;
+    case BOOT_VERDICT_UNCHECKED: out->boot_policy_verdict = HWINFO_BOOT_VERDICT_UNCHECKED; break;
+    case BOOT_VERDICT_RESCUE:    out->boot_policy_verdict = HWINFO_BOOT_VERDICT_RESCUE;    break;
+    }
+    out->boot_files_missing = bp->missing;
+    out->boot_critical_problems = bp->critical_problems;
+    out->boot_files_left_out = bp->left_out;
+    out->boot_would_rescue = bp->fails_closed;
 
     /* Version 3: the boot menu entry's options. */
     strlcpy(out->boot_options, info->cmdline, sizeof out->boot_options);

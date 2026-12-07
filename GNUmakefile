@@ -175,7 +175,7 @@ TEST_ONLY_PROGRAMS := audiotest cliptest filetest fputest fuzz gfxtest ipcchild 
                       signaltest sockettest syscalltest termtest threadtest wmtest
 USER_PROGRAMS := $(filter-out $(TEST_ONLY_PROGRAMS),$(PROGRAMS))
 
-.PHONY: all test test-plain test-iommu test-secureboot test-secureboot-if-possible hw-matrix run clean distclean
+.PHONY: all release test test-plain test-iommu test-secureboot test-secureboot-if-possible hw-matrix run clean distclean
 # Keep the intermediate object files (make would delete them otherwise).
 .SECONDARY:
 
@@ -228,6 +228,37 @@ KERNEL_OBJECT_LIST := $(call object_list,build/lists/kernel,$(OBJECTS))
 build/kernel.elf: $(OBJECTS) linker.ld $(KERNEL_OBJECT_LIST)
 	@echo "  LD   $@"
 	@ld $(LDFLAGS) $(OBJECTS) -o $@
+
+# The RELEASE kernel (src/boot/boot_policy.h): the same objects, except
+# that boot_policy_built.c is compiled with KOVALEN_RELEASE=1 - critical
+# boot files that fail their check then stop the boot at the rescue
+# console. Only `make release` builds it.
+RELEASE_POLICY_OBJECT := build/obj-release/boot/boot_policy_built.o
+# In the same place in the link, so the two kernels differ only in that
+# object's data: the policy and the list's hash.
+RELEASE_OBJECTS := $(patsubst build/obj/boot/boot_policy_built.o,$(RELEASE_POLICY_OBJECT),$(OBJECTS))
+
+# It also carries the hash of its list of hashes, without the kernel's own
+# line (build/release/files.b2, below): a list rewritten on the stick is
+# refused (boot_policy_built_list).
+$(RELEASE_POLICY_OBJECT): src/boot/boot_policy_built.c src/boot/boot_policy.h GNUmakefile \
+                          build/release/files.b2
+	@mkdir -p $(dir $@)
+	@echo "  CC   $< (release)"
+	@gcc $(CFLAGS) -DKOVALEN_RELEASE=1 \
+	    -DKOVALEN_RELEASE_LIST='"'"$$(b2sum < build/release/files.b2 | cut -d' ' -f1)"'"' \
+	    -c $< -o $@
+
+# Checked, not assumed: the release kernel must hold the release object's
+# list hash (if the patsubst above ever stopped matching, it wouldn't).
+build/release/kernel.elf: $(RELEASE_OBJECTS) linker.ld $(KERNEL_OBJECT_LIST)
+	@mkdir -p $(dir $@)
+	@echo "  LD   $@ (release)"
+	@ld $(LDFLAGS) $(RELEASE_OBJECTS) -o $@.new
+	@grep -qF "$$(b2sum < build/release/files.b2 | cut -d' ' -f1)" $@.new || \
+	    { echo "error: $@ is not a release kernel (no release policy object)"; \
+	      rm -f $@.new; exit 1; }
+	@mv -f $@.new $@
 
 # --- step 4: user programs -------------------------------------------------
 build/user/lib/%.o: user/lib/%.c GNUmakefile
@@ -301,6 +332,7 @@ build/user/programs/music/testdata.o: $(wildcard user/programs/music/testdata/*)
 define make_conf
 	@mkdir -p build
 	@rm -f $(2).modules
+	@echo "    module_path: boot():/boot/limine/hashes.b2" >> $(2).modules
 	@for program in $(3); do \
 	    echo "    module_path: boot():/boot/bin/$$program" >> $(2).modules; \
 	done
@@ -316,12 +348,13 @@ define make_conf
 	@for firmware in $(notdir $(FIRMWARE)); do \
 	    echo "    module_path: boot():/boot/firmware/$$firmware" >> $(2).modules; \
 	done
-	@echo "    module_path: boot():/boot/limine/hashes.b2" >> $(2).modules
+	@test $$(wc -l < $(2).modules) -le 128 || \
+	    { echo "error: $(2): more than 128 modules (BOOT_MAX_MODULES)"; exit 1; }
 	@awk -v modules=$(2).modules \
 	    '{ print } /^[ \t]*path:[ \t]*boot\(\):\/boot\/kernel\.elf/ \
 	       { while ((getline line < modules) > 0) print line; close(modules) }' \
 	    $(1) > $(2).plain
-	@tools/secureboot/add_hashes.sh $(2).plain build/hashes.b2 > $(2).new
+	@tools/secureboot/add_hashes.sh $(2).plain $(if $(4),$(4),build/hashes.b2) > $(2).new
 	@mv -f $(2).new $(2)
 	@rm -f $(2).modules $(2).plain
 endef
@@ -338,6 +371,11 @@ $(SHIP_KERNEL): build/kernel.elf
 	@mkdir -p $(dir $@)
 	@strip --strip-debug -o $@ $<
 
+SHIP_RELEASE_KERNEL := build/ship-release/kernel.elf
+$(SHIP_RELEASE_KERNEL): build/release/kernel.elf
+	@mkdir -p $(dir $@)
+	@strip --strip-debug -o $@ $<
+
 build/ship/bin/%: build/user/bin/%
 	@mkdir -p $(dir $@)
 	@strip --strip-debug -o $@ $<
@@ -346,11 +384,11 @@ build/ship/bin/%: build/user/bin/%
 # format). make_conf appends each hash to its line in limine.conf, and the
 # list itself goes onto the stick as /boot/limine/hashes.b2, so the kernel
 # can check every file once more (src/boot/verified_boot.c).
-build/hashes.b2: $(SHIP_KERNEL) $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(SERVICES) $(FIRMWARE) \
-                 build/firmware.list GNUmakefile
-	@mkdir -p build
-	@{ printf '%s  /boot/kernel.elf\n' "$$(b2sum < $(SHIP_KERNEL) | cut -d' ' -f1)"; \
-	   for f in $(SHIP_PROGRAMS); do \
+# make_files_list(programs): every file but the kernel; make_hashes(kernel,
+# files list): the kernel's line, then those.
+define make_files_list
+	@mkdir -p $(dir $@)
+	@{ for f in $(1); do \
 	       printf '%s  /boot/bin/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	   for f in $(RESOURCES); do \
 	       printf '%s  /boot/res/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
@@ -361,6 +399,26 @@ build/hashes.b2: $(SHIP_KERNEL) $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(SERV
 	   for f in $(FIRMWARE); do \
 	       printf '%s  /boot/firmware/%s\n' "$$(b2sum < $$f | cut -d' ' -f1)" "$${f##*/}"; done; \
 	} > $@.new && mv -f $@.new $@
+endef
+define make_hashes
+	@{ printf '%s  /boot/kernel.elf\n' "$$(b2sum < $(1) | cut -d' ' -f1)"; cat $(2); } > $@.new
+	@mv -f $@.new $@
+endef
+HASHED_FILES := $(SHIP_PROGRAMS) $(RESOURCES) $(DEFAULTS) $(SERVICES) $(FIRMWARE) \
+                build/firmware.list GNUmakefile
+
+build/files.b2: $(HASHED_FILES)
+	$(call make_files_list,$(SHIP_PROGRAMS))
+
+build/hashes.b2: $(SHIP_KERNEL) build/files.b2
+	$(call make_hashes,$(SHIP_KERNEL),build/files.b2)
+
+# A release stick's list names only what is on it: no test programs.
+build/release/files.b2: $(HASHED_FILES)
+	$(call make_files_list,$(addprefix build/ship/bin/,$(USER_PROGRAMS)))
+
+build/release/hashes.b2: $(SHIP_RELEASE_KERNEL) build/release/files.b2
+	$(call make_hashes,$(SHIP_RELEASE_KERNEL),build/release/files.b2)
 
 # Which firmware files there are: rewritten only when the list changes, so
 # deleting firmware/ also rebuilds the ISOs (without it).
@@ -375,6 +433,9 @@ build/limine.conf: limine.conf GNUmakefile build/hashes.b2 tools/secureboot/add_
 
 build/limine-test.conf: tests/limine-test.conf GNUmakefile build/hashes.b2 tools/secureboot/add_hashes.sh
 	$(call make_conf,tests/limine-test.conf,$@,$(PROGRAMS))
+
+build/release/limine.conf: limine.conf GNUmakefile build/release/hashes.b2 tools/secureboot/add_hashes.sh
+	$(call make_conf,limine.conf,$@,$(USER_PROGRAMS),build/release/hashes.b2)
 
 # --- download Limine (the bootloader) once ----------------------------------
 # We use a prebuilt "binary" release (LIMINE_VERSION), so nothing has to be compiled except
@@ -416,7 +477,7 @@ define make_iso
 	@echo "  ISO  $(2)"
 	@rm -rf $(call iso_root_of,$(2))
 	@mkdir -p $(call iso_root_of,$(2))/boot/limine $(call iso_root_of,$(2))/boot/bin $(call iso_root_of,$(2))/boot/res
-	@cp $(SHIP_KERNEL) $(call iso_root_of,$(2))/boot/kernel.elf
+	@cp $(if $(4),$(4),$(SHIP_KERNEL)) $(call iso_root_of,$(2))/boot/kernel.elf
 	@cp $(if $(3),$(SHIP_PROGRAMS),$(addprefix build/ship/bin/,$(USER_PROGRAMS))) \
 	    $(call iso_root_of,$(2))/boot/bin/
 	$(if $(RESOURCES),@cp $(RESOURCES) $(call iso_root_of,$(2))/boot/res/)
@@ -427,7 +488,7 @@ define make_iso
 	$(if $(FIRMWARE),@mkdir -p $(call iso_root_of,$(2))/boot/firmware && \
 	    cp $(FIRMWARE) $(call iso_root_of,$(2))/boot/firmware/)
 	@cp $(1) $(call iso_root_of,$(2))/boot/limine/limine.conf
-	@cp build/hashes.b2 $(call iso_root_of,$(2))/boot/limine/hashes.b2
+	@cp $(if $(5),$(5),build/hashes.b2) $(call iso_root_of,$(2))/boot/limine/hashes.b2
 	@cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
 	   $(call iso_root_of,$(2))/boot/limine/
 	@LIMINE_DIR=$(LIMINE_DIR) SHIM_DIR=$(SHIM_DIR) PACK_QUIET=$(if $(3),1,0) \
@@ -441,6 +502,14 @@ ISO_INPUTS := $(SHIP_KERNEL) build/hashes.b2 $(SHIP_PROGRAMS) $(RESOURCES) $(DEF
 
 kovalen.iso: build/limine.conf $(ISO_INPUTS) | $(LIMINE_DIR)
 	$(call make_iso,build/limine.conf,$@)
+
+# `make release`: the same stick with the release kernel and its own list
+# of hashes (src/boot/boot_policy.h, docs/SECURE_BOOT.md "The boot
+# policy"). Signed like kovalen.iso when a key is given.
+release: kovalen-release.iso
+kovalen-release.iso: build/release/limine.conf $(SHIP_RELEASE_KERNEL) build/release/hashes.b2 \
+                     $(ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/release/limine.conf,$@,,$(SHIP_RELEASE_KERNEL),build/release/hashes.b2)
 
 build/kovalen-test.iso: build/limine-test.conf $(ISO_INPUTS) | $(LIMINE_DIR)
 	$(call make_iso,build/limine-test.conf,$@,test)
@@ -479,6 +548,18 @@ test-secureboot: kovalen.iso
 test-secureboot-if-possible: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-plain test-iommu)
 	SB_SKIP_MISSING=1 tests/secureboot-test.sh build/iso_root-kovalen
 test: test-secureboot-if-possible
+
+# The boot policy end to end (tests/boot-policy-test.sh): changed copies of
+# the release and the development stick, booted in QEMU - a changed
+# kernel, critical file or service file, a missing critical file, no list
+# or a damaged one each stop a release boot at the rescue console; a
+# changed optional file is left out and the boot goes on; a development
+# build boots on and says a release build would have stopped.
+test-boot-policy: kovalen-release.iso kovalen.iso \
+                  | $(if $(filter test,$(MAKECMDGOALS)),test-plain test-iommu test-secureboot-if-possible)
+	tests/boot-policy-test.sh
+test: test-boot-policy
+.PHONY: test-boot-policy
 
 # Host-side fuzzing of the disk, partition, USB and ELF parsers; adds
 # fuzz-check-storage to `make test` and the `make fuzz` target.
@@ -559,7 +640,7 @@ run: kovalen.iso
 	qemu-system-x86_64 -M pc -m 256M -cdrom kovalen.iso -serial stdio
 
 clean:
-	rm -rf build kovalen.iso
+	rm -rf build kovalen.iso kovalen-release.iso
 
 distclean: clean
 	rm -rf $(LIMINE_DIR) $(SHIM_DIR)
