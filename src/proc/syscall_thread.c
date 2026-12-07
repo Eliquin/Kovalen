@@ -237,7 +237,7 @@ int64_t sys_futex(uint64_t op, uint64_t address, uint64_t a, uint64_t b, uint64_
  * fine. */
 static bool may_control(const struct cred *caller, struct process *target)
 {
-    if (security_process_protected(target))
+    if (process_unstoppable(target))
         return false;
     struct cred cred = process_cred(target);
     return cred_is_root(caller) || caller->uid == cred.uid;

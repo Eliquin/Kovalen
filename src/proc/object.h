@@ -33,6 +33,7 @@ enum kobject_type {
     KOBJECT_THREAD = 8,     /* a thread of the program (proc/syscall_thread.c) */
     KOBJECT_PIPE = 9,       /* one end of a pipe (proc/pipe.h)          */
     KOBJECT_AUDIO_STREAM = 10, /* a sound stream (drivers/audio/audio.c) */
+    KOBJECT_PROCESS = 11,   /* a process handle (proc/syscall_process.c) */
     KOBJECT_ANY  = 0,       /* handle_get only: "whatever type it is" */
 };
 

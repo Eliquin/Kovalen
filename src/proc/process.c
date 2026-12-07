@@ -49,6 +49,12 @@ static int64_t foreground_pid;
 static struct wait_queue foreground_waiters =
     WAIT_QUEUE_INIT(foreground_waiters, "console foreground");
 
+/* Process 1 (SPAWN_INIT; process.h), under process_lock. It is set once
+ * and never cleared - its end stops the kernel - except by the tests'
+ * hook (process_init_test_hook). */
+static struct process *init_process;
+static void (*init_test_hook)(int exit_code);
+
 static void check_process(const struct process *p)
 {
     if (p->magic != PROCESS_MAGIC)
@@ -174,6 +180,7 @@ static struct process *process_allocate(const char *name)
     list_node_init(&p->sibling_node);
     list_node_init(&p->all_node);
     wait_queue_init(&p->exit_waiters, "process exit");
+    wait_queue_init(&p->child_waiters, "process children");
     list_init(&p->threads);
     wait_queue_init(&p->threads_changed, "process threads");
     wait_queue_init(&p->resume_waiters, "process suspended");
@@ -368,7 +375,8 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
                        struct process **out)
 {
     struct cred cred = cred_in != NULL ? *cred_in : cred_current();
-    if ((flags_in & ~(SPAWN_FOREGROUND | SPAWN_PROTECTED)) != 0)
+    if ((flags_in & ~(SPAWN_FOREGROUND | SPAWN_PROTECTED | SPAWN_INIT | SPAWN_NEW_GROUP |
+                      SPAWN_SESSION_MANAGER | SPAWN_HOLD)) != 0)
         return -EINVAL;
     /* "hello" means /bin/hello (the boot modules); anything with a '/'
      * must be a full path, e.g. /disk/tools/hello. */
@@ -455,6 +463,8 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
     uint64_t flags = spin_lock_irqsave(&process_lock);
     if (parent != NULL && (parent->state != PROCESS_ALIVE || parent->exiting))
         err = -ESRCH;
+    else if ((flags_in & SPAWN_INIT) && init_process != NULL)
+        err = -EBUSY;                   /* there is one process 1 */
     else if (total_processes >= PROCESS_MAX_TOTAL || total_threads >= THREADS_MAX_TOTAL ||
              (parent != NULL && parent->child_count >= PROCESS_MAX_CHILDREN))
         err = -EAGAIN;
@@ -470,6 +480,12 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
     p->pid = next_pid++;
     p->start_ms = timer_uptime_ms();
     p->parent = parent;
+    p->group = parent != NULL && !(flags_in & SPAWN_NEW_GROUP) ? parent->group : p->pid;
+    p->session_manager = (flags_in & SPAWN_SESSION_MANAGER) != 0;
+    if (flags_in & SPAWN_INIT)
+        init_process = p;
+    if (flags_in & SPAWN_HOLD)
+        p->references++;                /* the caller's, before anyone sees it */
     if (parent != NULL) {
         list_push_back(&parent->children, &p->sibling_node);
         parent->child_count++;
@@ -564,7 +580,9 @@ int process_kill(struct process *p)
     check_process(p);
     uint64_t flags = spin_lock_irqsave(&process_lock);
     int result = -ESRCH;
-    if (p->state == PROCESS_ALIVE && p->thread_count > 0) {
+    if (p == init_process && p->state == PROCESS_ALIVE) {
+        result = -EPERM;                /* process 1: only the kernel's end */
+    } else if (p->state == PROCESS_ALIVE && p->thread_count > 0) {
         /* Every thread: the first to notice becomes the exiter (process.h). */
         list_for_each(node, &p->threads)
             thread_interrupt(list_entry(node, struct thread, process_node));
@@ -600,8 +618,8 @@ int process_end(struct process *caller, int64_t pid)
         result = -EPERM;                /* another user's program */
     else if (caller != NULL && target->parent != caller && !in_foreground_locked(caller))
         result = -EPERM;
-    else if (caller != NULL && security_process_protected(target))
-        result = -EPERM;                /* S4: the security service, even for root */
+    else if (target == init_process || (caller != NULL && security_process_protected(target)))
+        result = -EPERM;                /* process 1; S4: the security service, even for root */
     else if (target->ended_by == 0)
         target->ended_by = caller != NULL ? caller->pid : -1;   /* the first one counts */
     spin_unlock_irqrestore(&process_lock, flags);
@@ -647,6 +665,38 @@ static void leave_locked(struct process *p, struct thread *t, int exit_code)
         signal_thread_left_locked(p);
 }
 
+/*
+ * Process 1 is ending (process.h): with the tests' hook, the hook hears
+ * of it and process 1 is forgotten; otherwise the kernel stops. A crash
+ * has printed its report already (process_crash, before process_exit);
+ * the panic repeats where it was.
+ */
+static void init_ending(struct process *p, int exit_code)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    bool is_init = p == init_process;
+    void (*hook)(int) = init_test_hook;
+    if (is_init && hook != NULL)
+        init_process = NULL;
+    spin_unlock_irqrestore(&process_lock, flags);
+    if (!is_init)
+        return;
+    if (hook != NULL) {
+        hook(exit_code);
+        return;
+    }
+    char trace[PROCESS_CRASH_TRACE_MAX];
+    if (EXIT_IS_CRASH(exit_code) && process_last_crash(p->pid, trace, sizeof trace))
+        panic("process 1 (%s) crashed (exception %d) at %s\n"
+              "  Nothing supervises the services any more, and nothing can switch the\n"
+              "  computer off cleanly: the kernel stops (docs/SERVICES.md section 2).",
+              p->name, EXIT_CRASH_VECTOR(exit_code), trace);
+    panic("process 1 (%s) ended with exit code %d\n"
+          "  Nothing supervises the services any more, and nothing can switch the\n"
+          "  computer off cleanly: the kernel stops (docs/SERVICES.md section 2).",
+          p->name, exit_code);
+}
+
 void process_exit(int exit_code)
 {
     struct process *p = process_current();
@@ -654,6 +704,7 @@ void process_exit(int exit_code)
     KASSERT(p != NULL);
     check_process(p);
     sched_assert_may_block();
+    init_ending(p, exit_code);          /* process 1: the kernel stops */
 
     /*
      * 0. The exit group (process.h). If another thread is already ending
@@ -696,15 +747,47 @@ void process_exit(int exit_code)
     process_free_all_memory(p);
     vmm_space_destroy(space);
 
-    /* 3. Its children carry on without a parent; nobody will collect
-     *    their exit codes, so they are freed as soon as they finish. */
+    /* 3. Its children. With a process 1 they become its children: it
+     *    collects them (SYS_WAIT, pid -1), and gets SIGCHLD now for those
+     *    that already ended. Without one (or if this IS process 1, ending
+     *    under the tests' hook) they carry on without a parent; nobody
+     *    will collect their exit codes, so they are freed as soon as they
+     *    finish. */
     struct list_node orphans = LIST_INIT(orphans);
+    struct process *adopter = NULL;
+    int64_t ended_child = 0;
+    int ended_code = 0;
     flags = spin_lock_irqsave(&process_lock);
+    struct process *init = init_process;
+    if (init != NULL && init != p && init->state == PROCESS_ALIVE && !init->exiting)
+        adopter = init;
     while (!list_empty(&p->children)) {
         struct list_node *node = list_pop_front(&p->children);
-        list_push_back(&orphans, node);
+        if (adopter == NULL) {
+            list_push_back(&orphans, node);
+            continue;
+        }
+        struct process *child = list_entry(node, struct process, sibling_node);
+        p->child_count--;
+        child->parent = adopter;
+        list_push_back(&adopter->children, node);
+        adopter->child_count++;
+        if (child->state == PROCESS_ZOMBIE) {
+            ended_child = child->pid;
+            ended_code = child->exit_code;
+        }
+    }
+    if (adopter != NULL) {
+        adopter->references++;
+        if (ended_child != 0)
+            wait_queue_wake_all(&adopter->child_waiters);
     }
     spin_unlock_irqrestore(&process_lock, flags);
+    if (adopter != NULL) {
+        if (ended_child != 0)
+            signal_child_ended(adopter, ended_child, ended_code);
+        process_put(adopter);
+    }
     struct list_node *node;
     while ((node = list_pop_front(&orphans)) != NULL)
         process_release(list_entry(node, struct process, sibling_node));
@@ -714,12 +797,16 @@ void process_exit(int exit_code)
     flags = spin_lock_irqsave(&process_lock);
     leave_locked(p, self, exit_code);
     p->exit_code = exit_code;
+    p->end_ms = timer_uptime_ms();
     p->state = PROCESS_ZOMBIE;
     wait_queue_wake_all(&p->exit_waiters);
     struct process *parent = p->parent;
-    if (parent != NULL)
+    if (parent != NULL) {
         parent->references++;
+        wait_queue_wake_all(&parent->child_waiters);
+    }
     spin_unlock_irqrestore(&process_lock, flags);
+    poll_notify(p);                     /* process handles (SYS_PROCESS) */
     if (parent != NULL) {
         signal_child_ended(parent, p->pid, exit_code);
         process_put(parent);
@@ -1332,7 +1419,8 @@ struct process *process_pick_out_of_memory_victim(const struct process *toucher)
     uint64_t flags = spin_lock_irqsave(&process_lock);
     list_for_each(node, &all_processes) {
         struct process *p = list_entry(node, struct process, all_node);
-        if (p->state != PROCESS_ALIVE || p->space == NULL || security_process_protected(p))
+        if (p->state != PROCESS_ALIVE || p->space == NULL || p == init_process ||
+            security_process_protected(p))
             continue;
         if (!root && p->cred.uid != toucher->cred.uid)
             continue;               /* nobody's memory need ends another's */
@@ -1400,4 +1488,167 @@ int process_wait_for_foreground(struct process *p)
     }
     spin_unlock_irqrestore(&process_lock, flags);
     return result;
+}
+
+/* ------------------------------------------------ process 1 and groups -- */
+
+bool process_is_init(const struct process *p)
+{
+    return p != NULL && __atomic_load_n(&init_process, __ATOMIC_ACQUIRE) == p;
+}
+
+struct process *process_init_get(void)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    struct process *p = init_process;
+    if (p != NULL)
+        p->references++;
+    spin_unlock_irqrestore(&process_lock, flags);
+    return p;
+}
+
+bool process_unstoppable(const struct process *p)
+{
+    return process_is_init(p) || security_process_protected(p);
+}
+
+void process_init_test_hook(void (*hook)(int exit_code))
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    init_test_hook = hook;
+    spin_unlock_irqrestore(&process_lock, flags);
+}
+
+void process_init_test_forget(void)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    init_process = NULL;
+    spin_unlock_irqrestore(&process_lock, flags);
+}
+
+int process_wait_any(struct process *me, uint64_t deadline, struct process **child)
+{
+    check_process(me);
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    int result;
+    for (;;) {
+        if (list_empty(&me->children)) {
+            result = -ECHILD;
+            break;
+        }
+        struct process *found = NULL;
+        list_for_each(node, &me->children) {
+            struct process *c = list_entry(node, struct process, sibling_node);
+            if (c->state == PROCESS_ZOMBIE) {
+                found = c;
+                break;
+            }
+        }
+        if (found != NULL) {
+            found->references++;
+            *child = found;
+            result = 0;
+            break;
+        }
+        if (deadline != WAIT_FOREVER && timer_ticks() >= deadline) {
+            result = -ETIMEDOUT;
+            break;
+        }
+        result = wait_queue_wait_interruptible(&me->child_waiters, &process_lock, deadline);
+        if (result == -EINTR)
+            break;
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return result;
+}
+
+int64_t process_group(const struct process *p)
+{
+    return p->group;                    /* set before it is visible, never changed */
+}
+
+size_t process_group_count(int64_t group)
+{
+    size_t count = 0;
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    list_for_each(node, &all_processes) {
+        struct process *p = list_entry(node, struct process, all_node);
+        if (p->group == group && p->state == PROCESS_ALIVE)
+            count++;
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return count;
+}
+
+size_t process_group_signal(int64_t group, int signal, int64_t sender_pid)
+{
+    /*
+     * The members are picked under the lock (a reference each), then
+     * signalled without it (sending takes the lock itself, and SIGKILL
+     * interrupts threads). In pieces, so the stack holds the list: a
+     * group that grows meanwhile gets its new members in the next piece,
+     * and a pid is never signalled twice, because each piece starts after
+     * the last pid of the one before (all_processes is sorted by pid).
+     */
+    enum { PIECE = 16 };
+    size_t signalled = 0;
+    int64_t after = 0;
+    for (;;) {
+        struct process *members[PIECE];
+        size_t n = 0;
+        uint64_t flags = spin_lock_irqsave(&process_lock);
+        list_for_each(node, &all_processes) {
+            struct process *p = list_entry(node, struct process, all_node);
+            if (p->pid <= after || p->group != group || p->state != PROCESS_ALIVE)
+                continue;
+            if (p == init_process || security_process_protected(p))
+                continue;
+            if (p->thread == NULL)
+                continue;               /* process_spawn hasn't finished it */
+            p->references++;
+            members[n++] = p;
+            if (n == PIECE)
+                break;
+        }
+        spin_unlock_irqrestore(&process_lock, flags);
+        for (size_t i = 0; i < n; i++) {
+            struct process *p = members[i];
+            after = p->pid;
+            if (signal != 0 && !signal_default_ignores(signal)) {
+                flags = spin_lock_irqsave(&process_lock);
+                if (p->ended_by == 0)
+                    p->ended_by = sender_pid != 0 ? sender_pid : -1;
+                spin_unlock_irqrestore(&process_lock, flags);
+            }
+            if (signal_send_kernel(p, signal, sender_pid) == 0)
+                signalled++;
+            process_put(p);
+        }
+        if (n < PIECE)
+            break;
+    }
+    return signalled;
+}
+
+void process_status_get(struct process *p, struct process_status *out)
+{
+    check_process(p);
+    memset(out, 0, sizeof *out);
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    out->pid = p->pid;
+    out->group = p->group;
+    out->parent_pid = p->parent != NULL ? p->parent->pid : 0;
+    out->ended_by = p->ended_by;
+    out->start_ms = p->start_ms;
+    out->end_ms = p->state == PROCESS_ZOMBIE ? p->end_ms : 0;
+    out->state = p->state == PROCESS_ZOMBIE ? PROCESS_STATUS_ENDED : PROCESS_STATUS_RUNNING;
+    out->exit_code = p->state == PROCESS_ZOMBIE ? p->exit_code : 0;
+    out->uid = p->cred.uid;
+    out->gid = p->cred.gid;
+    spin_unlock_irqrestore(&process_lock, flags);
+}
+
+bool process_has_ended(struct process *p)
+{
+    return __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROCESS_ZOMBIE;
 }

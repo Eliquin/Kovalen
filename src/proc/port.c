@@ -192,6 +192,7 @@ bool port_name_reserved(const char *name)
 {
     static const char *const reserved[] = {
         "desktop",                      /* the window manager (WM_PORT_NAME) */
+        PORT_NAME_INIT,                 /* process 1 (and only it: SYS_PORT_PUBLISH) */
     };
     for (size_t i = 0; i < sizeof reserved / sizeof reserved[0]; i++)
         if (strcmp(name, reserved[i]) == 0)

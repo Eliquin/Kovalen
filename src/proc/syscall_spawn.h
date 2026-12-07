@@ -17,6 +17,16 @@ struct spawn_std;
 int64_t spawn_from_user(uint64_t program, uint64_t argv, uint64_t argc,
                         const struct spawn_std *std);
 
+/* The same with PROCESS_SPAWN's choices (abi/process.h): `cwd` (a kernel
+ * string; NULL = the caller's), `cred` (NULL = the caller's), SPAWN_*
+ * `flags` (process.h; already checked by the caller) and, with
+ * SPAWN_HOLD, the child in *child (a reference to process_put). */
+struct cred;
+struct process;
+int64_t spawn_from_user_with(uint64_t program, uint64_t argv, uint64_t argc,
+                             const struct spawn_std *std, const char *cwd,
+                             const struct cred *cred, unsigned flags, struct process **child);
+
 int64_t sys_spawn(uint64_t program, uint64_t argv, uint64_t argc, uint64_t a4, uint64_t a5);
 
 #endif

@@ -75,6 +75,13 @@ bool pipe_handle_io(uint64_t handle, uint64_t buffer, size_t size, bool write, i
 bool pipe_console_read(uint64_t buffer, size_t size, uint64_t deadline, int64_t *result);
 
 /* SYS_PIPE (abi/pipe.h). */
+/* PIPE_SPAWN's standard handles (abi/pipe.h: a handle of the caller or
+ * PIPE_SPAWN_INHERIT each), checked, as references in *out; drop them
+ * with pipe_spawn_std_put. 0, -EBADF or -EPERM. PROCESS_SPAWN uses it. */
+struct spawn_std;
+int  pipe_spawn_std_get(const int32_t handles[3], struct spawn_std *out);
+void pipe_spawn_std_put(struct spawn_std *std);
+
 int64_t sys_pipe(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 
 #endif

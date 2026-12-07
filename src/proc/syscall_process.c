@@ -1,0 +1,344 @@
+/*
+ * syscall_process.c - SYS_PROCESS (process handles, service groups,
+ * spawning for services) and SYS_INIT (the calls only process 1 may
+ * make). abi/process.h is the interface; docs/SERVICES.md sections 2 and
+ * 3 the contract.
+ *
+ * PROCESS HANDLES
+ * A KOBJECT_PROCESS holds a reference to the process descriptor, so the
+ * descriptor - and with it the exit code - outlives the process and its
+ * collection by SYS_WAIT, for as long as the handle is open. The handle
+ * is readable once the process has ended: process_exit announces that
+ * under the descriptor's address (poll_notify(p)), which is this object's
+ * poll key.
+ */
+#include "proc/syscall_process.h"
+#include "proc/process.h"
+#include "proc/object.h"
+#include "proc/pipe.h"
+#include "proc/syscall_spawn.h"
+#include "proc/uaccess.h"
+#include "fs/vfs.h"
+#include "abi/process.h"
+#include "abi/pipe.h"
+#include "abi/signal.h"
+#include "boot/boot_info.h"
+#include "shell/power.h"
+#include "mm/kheap.h"
+#include "lib/klog.h"
+#include "lib/errno.h"
+#include "lib/string.h"
+
+/* ----------------------------------------------------- process handles -- */
+
+struct process_object {
+    struct kobject  object;
+    struct process *process;    /* a reference */
+};
+
+static uint64_t objects_live;
+
+uint64_t process_objects_live(void)
+{
+    return __atomic_load_n(&objects_live, __ATOMIC_RELAXED);
+}
+
+static void process_object_destroy(struct kobject *object)
+{
+    struct process_object *o = (struct process_object *)object;
+    process_put(o->process);
+    __atomic_sub_fetch(&objects_live, 1, __ATOMIC_RELAXED);
+    kfree(o);
+}
+
+static uint32_t process_object_poll(struct kobject *object, uint32_t rights)
+{
+    (void)rights;
+    return process_has_ended(((struct process_object *)object)->process) ? HANDLE_READABLE : 0;
+}
+
+static const void *process_object_poll_key(struct kobject *object)
+{
+    return ((struct process_object *)object)->process;
+}
+
+static const struct kobject_ops process_object_ops = {
+    .destroy  = process_object_destroy,
+    .poll     = process_object_poll,
+    .poll_key = process_object_poll_key,
+};
+
+/* A new object for `p`, holding a new reference to it (NULL: no memory). */
+static struct process_object *process_object_new(struct process *p)
+{
+    struct process_object *o = kzalloc(sizeof *o);
+    if (o == NULL)
+        return NULL;
+    kobject_init(&o->object, KOBJECT_PROCESS, &process_object_ops);
+    process_get(p);
+    o->process = p;
+    __atomic_add_fetch(&objects_live, 1, __ATOMIC_RELAXED);
+    return o;
+}
+
+/* Install `o` in the caller's table; the table's reference replaces ours.
+ * The handle, or -EMFILE (then `o` is gone). */
+static int install(struct process_object *o)
+{
+    int handle = handle_install(&process_current()->handles, &o->object, RIGHT_READ);
+    kobject_put(&o->object);
+    return handle;
+}
+
+/* ----------------------------------------------------------- the ops -- */
+
+static int64_t open_op(int64_t pid)
+{
+    struct process *me = process_current();
+    if (pid <= 0)
+        return -ESRCH;
+    struct process *target = process_find(pid);
+    if (target == NULL)
+        return -ESRCH;
+    int64_t result;
+    struct cred cred = process_cred(me);
+    /* Root, or an ancestor of it (itself included: a program may watch
+     * itself, harmlessly). */
+    if (!cred_is_root(&cred) && !process_descends_from(target, process_pid(me))) {
+        result = -EPERM;
+    } else {
+        struct process_object *o = process_object_new(target);
+        result = o != NULL ? install(o) : -ENOMEM;
+    }
+    process_put(target);
+    return result;
+}
+
+static int64_t status_op(uint64_t handle, uint64_t out)
+{
+    struct kobject *object;
+    int err = handle_get(&process_current()->handles, handle_from_user(handle), KOBJECT_PROCESS,
+                         0, &object, NULL);
+    if (err < 0)
+        return err;
+    struct process_status status;
+    process_status_get(((struct process_object *)object)->process, &status);
+    kobject_put(object);
+    return copy_to_user((void *)out, &status, sizeof status) < 0 ? -EFAULT : 0;
+}
+
+static int64_t spawn_op(uint64_t request_user, uint64_t out_user)
+{
+    struct process_spawn request;
+    if (copy_from_user(&request, (const void *)request_user, sizeof request) < 0)
+        return -EFAULT;
+    /* The answer's place is written now, while a bad one can still be
+     * refused without a child: once the child runs, the caller must be
+     * able to learn its handle. */
+    struct process_spawned spawned;
+    memset(&spawned, 0, sizeof spawned);
+    if (copy_to_user((void *)out_user, &spawned, sizeof spawned) < 0)
+        return -EFAULT;
+    if (request.flags & ~PROCESS_SPAWN_FLAGS)
+        return -EINVAL;
+
+    struct process *me = process_current();
+    struct cred my_cred = process_cred(me);
+    bool init = process_is_init(me);
+
+    /* The flags, each with who may ask for it (abi/process.h). */
+    unsigned flags = SPAWN_HOLD;
+    if (request.flags & PROCESS_SPAWN_NEW_GROUP)
+        flags |= SPAWN_NEW_GROUP;
+    if (request.flags & PROCESS_SPAWN_PROTECTED) {
+        if (!init)
+            return -EPERM;
+        flags |= SPAWN_PROTECTED;       /* security_protect: /bin/securityk only */
+    }
+    if (request.flags & PROCESS_SPAWN_FOREGROUND) {
+        if (!init && !me->session_manager)
+            return -EPERM;
+        flags |= SPAWN_FOREGROUND;
+    }
+    if (request.flags & PROCESS_SPAWN_SESSION_MANAGER) {
+        if (!init)
+            return -EPERM;
+        flags |= SPAWN_SESSION_MANAGER;
+    }
+
+    /* The account: the caller's, or (root) any other. Both numbers or
+     * neither: half an account is a mistake, not a choice. */
+    struct cred cred = my_cred;
+    bool same_uid = request.uid == PROCESS_SPAWN_SAME_ACCOUNT;
+    bool same_gid = request.gid == PROCESS_SPAWN_SAME_ACCOUNT;
+    if (same_uid != same_gid)
+        return -EINVAL;
+    if (!same_uid) {
+        if (!cred_is_root(&my_cred) &&
+            (request.uid != my_cred.uid || request.gid != my_cred.gid))
+            return -EPERM;
+        cred.uid = request.uid;
+        cred.gid = request.gid;
+    }
+
+    /* The working folder: copied, and it must be a folder the child may
+     * enter (as SYS_CHDIR would check for it). */
+    char cwd_buffer[FILE_PATH_MAX];
+    const char *cwd = NULL;
+    if (request.cwd != 0) {
+        long length = copy_string_from_user(cwd_buffer, (const char *)request.cwd,
+                                            sizeof cwd_buffer);
+        if (length < 0)
+            return length == -ENAMETOOLONG ? -ENOENT : length;
+        char here[FILE_PATH_MAX], path[FILE_PATH_MAX];
+        process_get_cwd(me, here);
+        if (vfs_join(here, cwd_buffer, path) < 0)
+            return -ENOENT;
+        struct file_info info;
+        int err = vfs_stat(path, &info);
+        if (err == 0 && info.type != FILE_TYPE_DIR)
+            err = -ENOTDIR;
+        if (err == 0)
+            err = cred_check(&cred, &info, ACCESS_EXEC);
+        if (err < 0)
+            return err;
+        strlcpy(cwd_buffer, path, sizeof cwd_buffer);
+        cwd = cwd_buffer;
+    }
+
+    /* The object first: once the child runs, nothing may fail for lack
+     * of memory before it is watched. */
+    struct process_object *o = kzalloc(sizeof *o);
+    if (o == NULL)
+        return -ENOMEM;
+    struct spawn_std std;
+    int64_t result = pipe_spawn_std_get(request.std, &std);
+    if (result < 0) {
+        kfree(o);
+        return result;
+    }
+    struct process *child = NULL;
+    result = spawn_from_user_with(request.program, request.argv, request.argc, &std, cwd,
+                                  &cred, flags, &child);
+    pipe_spawn_std_put(&std);
+    if (result < 0) {
+        kfree(o);
+        return result;
+    }
+
+    kobject_init(&o->object, KOBJECT_PROCESS, &process_object_ops);
+    o->process = child;                 /* SPAWN_HOLD's reference */
+    __atomic_add_fetch(&objects_live, 1, __ATOMIC_RELAXED);
+    spawned.pid = process_pid(child);
+    spawned.group = process_group(child);
+    int handle = handle_install(&me->handles, &o->object, RIGHT_READ);
+    if (handle < 0) {
+        /* No handle: the child must not run unwatched. It is killed (it
+         * may have run a moment) and stays our child to be collected. */
+        process_kill(child);
+        kobject_put(&o->object);
+        return handle;
+    }
+    kobject_put(&o->object);            /* the table holds it now */
+    spawned.handle = handle;
+    if (copy_to_user((void *)out_user, &spawned, sizeof spawned) < 0) {
+        /* Written once above, so only another thread unmapping it
+         * meanwhile gets here. The caller can't learn the handle: as with
+         * no handle at all. */
+        handle_close(&me->handles, handle);
+        process_kill(child);
+        return -EFAULT;
+    }
+    return spawned.pid;
+}
+
+static int64_t group_signal_op(int64_t group, uint64_t sig)
+{
+    struct process *me = process_current();
+    struct cred cred = process_cred(me);
+    if (!cred_is_root(&cred))
+        return -EPERM;
+    if (sig > SIGNAL_MAX || group <= 0)
+        return -EINVAL;
+    return (int64_t)process_group_signal(group, (int)sig, process_pid(me));
+}
+
+static int64_t group_count_op(int64_t group)
+{
+    struct cred cred = process_cred(process_current());
+    if (!cred_is_root(&cred))
+        return -EPERM;
+    if (group <= 0)
+        return -EINVAL;
+    return (int64_t)process_group_count(group);
+}
+
+int64_t sys_process(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    (void)c; (void)d;
+    switch (op) {
+    case PROCESS_OPEN:         return open_op((int64_t)a);
+    case PROCESS_STATUS:       return status_op(a, b);
+    case PROCESS_SPAWN:        return spawn_op(a, b);
+    case PROCESS_GROUP_SIGNAL: return group_signal_op((int64_t)a, b);
+    case PROCESS_GROUP_COUNT:  return group_count_op((int64_t)a);
+    default:                   return -EINVAL;
+    }
+}
+
+/* --------------------------------------------------------------- SYS_INIT -- */
+
+static int64_t log_op(uint64_t level, uint64_t text, uint64_t length)
+{
+    static const enum klog_level levels[] = {
+        [INIT_LOG_INFO] = KLOG_INFO, [INIT_LOG_OK] = KLOG_OK,
+        [INIT_LOG_WARN] = KLOG_WARN, [INIT_LOG_FAIL] = KLOG_FAIL,
+    };
+    if (level >= sizeof levels / sizeof levels[0] || length == 0 || length > INIT_LOG_LINE_MAX)
+        return -EINVAL;
+    char line[INIT_LOG_LINE_MAX + 1];
+    if (copy_from_user(line, (const void *)text, length) < 0)
+        return -EFAULT;
+    line[length] = '\0';
+    /* One line, printable: a service's output can't forge a second log
+     * entry or move the cursor. A '\0' ends it early. */
+    for (size_t i = 0; i < length; i++) {
+        unsigned char ch = (unsigned char)line[i];
+        if (ch == '\0')
+            break;
+        if (ch < 0x20 || ch == 0x7f)
+            line[i] = '?';
+    }
+    klog(levels[level], "%s", line);
+    return 0;
+}
+
+static int64_t boot_options_op(uint64_t out, uint64_t capacity)
+{
+    const char *cmdline = boot_info()->cmdline;
+    size_t length = strlen(cmdline);
+    if (capacity < length + 1)
+        return -ERANGE;
+    if (copy_to_user((void *)out, cmdline, length + 1) < 0)
+        return -EFAULT;
+    return (int64_t)length;
+}
+
+int64_t sys_init(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    (void)d;
+    if (!process_is_init(process_current()))
+        return -EPERM;
+    switch (op) {
+    case INIT_LOG:
+        return log_op(a, b, c);
+    case INIT_POWER:
+        if (a != POWER_OFF && a != POWER_RESTART)
+            return -EINVAL;
+        return power_request((unsigned)a);
+    case INIT_BOOT_OPTIONS:
+        return boot_options_op(a, b);
+    default:
+        return -EINVAL;
+    }
+}

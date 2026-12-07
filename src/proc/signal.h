@@ -61,6 +61,9 @@ void signal_thread_init(struct thread *t, const struct thread *creator);
  * kills it (process_kill). 0, or -ESRCH if it is finishing.
  */
 int  signal_send_kernel(struct process *p, int signal, int64_t sender_pid);
+/* Does `signal` do nothing by default (SIGCHLD)? Every other one ends
+ * the program unless it has a handler. */
+bool signal_default_ignores(int signal);
 /* SIGCHLD to `parent`: its child `child_pid` ended with `status`. */
 void signal_child_ended(struct process *parent, int64_t child_pid, int status);
 /* `signal` to the calling thread itself, from the kernel (SIGPIPE). */

@@ -480,25 +480,20 @@ static int64_t pipe_available_call(uint64_t handle)
 }
 
 /*
- * PIPE_SPAWN: check each standard handle - a pipe end or a file, with the
- * right that use needs - then spawn as SYS_SPAWN does.
+ * PIPE_SPAWN's standard handles (and PROCESS_SPAWN's): check each - a
+ * pipe end or a file, with the right that use needs.
  */
-static int64_t pipe_spawn_call(uint64_t request_user)
+int pipe_spawn_std_get(const int32_t request_std[3], struct spawn_std *out)
 {
-    struct pipe_spawn request;
-    if (copy_from_user(&request, (const void *)request_user, sizeof request) < 0)
-        return -EFAULT;
-    if (request.flags != 0)
-        return -EINVAL;
     struct process *me = process_current();
     struct spawn_std std;
     memset(&std, 0, sizeof std);
-    int64_t result = 0;
+    int result = 0;
     for (int i = 0; i < 3 && result == 0; i++) {
-        if (request.std[i] == PIPE_SPAWN_INHERIT)
+        if (request_std[i] == PIPE_SPAWN_INHERIT)
             continue;
         uint32_t rights;
-        int err = handle_get(&me->handles, request.std[i], KOBJECT_ANY, 0, &std.object[i],
+        int err = handle_get(&me->handles, request_std[i], KOBJECT_ANY, 0, &std.object[i],
                              &rights);
         if (err < 0) {
             result = err;
@@ -522,11 +517,37 @@ static int64_t pipe_spawn_call(uint64_t request_user)
         if (handle_get(&me->handles, i, KOBJECT_ANY, 0, &std.object[i], &std.rights[i]) < 0)
             std.object[i] = NULL;
     }
-    if (result == 0)
-        result = spawn_from_user(request.program, request.argv, request.argc, &std);
-    for (int i = 0; i < 3; i++)
-        if (std.object[i] != NULL)
-            kobject_put(std.object[i]);
+    if (result < 0) {
+        pipe_spawn_std_put(&std);
+        return result;
+    }
+    *out = std;
+    return 0;
+}
+
+void pipe_spawn_std_put(struct spawn_std *std)
+{
+    for (int i = 0; i < 3; i++) {
+        if (std->object[i] != NULL)
+            kobject_put(std->object[i]);
+        std->object[i] = NULL;
+    }
+}
+
+/* PIPE_SPAWN: the standard handles, then spawn as SYS_SPAWN does. */
+static int64_t pipe_spawn_call(uint64_t request_user)
+{
+    struct pipe_spawn request;
+    if (copy_from_user(&request, (const void *)request_user, sizeof request) < 0)
+        return -EFAULT;
+    if (request.flags != 0)
+        return -EINVAL;
+    struct spawn_std std;
+    int64_t result = pipe_spawn_std_get(request.std, &std);
+    if (result < 0)
+        return result;
+    result = spawn_from_user(request.program, request.argv, request.argc, &std);
+    pipe_spawn_std_put(&std);
     return result;
 }
 

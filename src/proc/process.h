@@ -62,6 +62,7 @@
 #include "abi/syscall.h"
 #include "abi/file.h"
 #include "abi/stats.h"
+#include "abi/process.h"
 #include "proc/cred.h"
 #include "proc/signal_state.h"
 
@@ -244,6 +245,16 @@ struct process {
      * Lets the session tell "the user ended the desktop from a task
      * manager" (start it again) from "the user left it" (session.c). */
     int64_t            ended_by;
+    uint64_t           end_ms;          /* uptime when it ended (0: running) */
+    /* Its service group (abi/process.h): its parent's, or its own pid if
+     * it was started by the kernel or with SPAWN_NEW_GROUP. Set at spawn,
+     * never changed. */
+    int64_t            group;
+    /* Started with SPAWN_SESSION_MANAGER (docs/SERVICES.md section 7). */
+    bool               session_manager;
+    /* A child of it ended (SYS_WAIT with pid -1 waits here). Under the
+     * process lock. */
+    struct wait_queue  child_waiters;
     /* K14: bytes through its file and socket calls (PROCESS_IO_*), atomic. */
     uint64_t           io_bytes[4];
     /* Its console when it runs in a terminal window (proc/terminal.h),
@@ -293,6 +304,20 @@ int  process_spawn_in(const char *program, const char *const *argv, size_t argc,
 /* SPAWN_PROTECTED: the protected security service (security/security.h,
  * S4) - only the kernel passes it, only for /bin/securityk. */
 #define SPAWN_PROTECTED   (1u << 1)
+/* SPAWN_INIT: it is process 1, the service manager (docs/SERVICES.md
+ * section 2): nobody may end or signal it, it adopts orphans, and its
+ * end stops the kernel. Only one at a time (-EBUSY); the kernel passes it
+ * once, at the end of the boot (and the tests, see process_init_test_*). */
+#define SPAWN_INIT        (1u << 2)
+/* SPAWN_NEW_GROUP: its service group is its own pid (abi/process.h). */
+#define SPAWN_NEW_GROUP   (1u << 3)
+/* SPAWN_SESSION_MANAGER: the session service (docs/SERVICES.md section 7). */
+#define SPAWN_SESSION_MANAGER (1u << 4)
+/* SPAWN_HOLD: *out comes with one more reference, taken before anyone
+ * else can see the process, which the caller drops with process_put. A
+ * caller whose parent may collect the child at any moment (another thread
+ * calling SYS_WAIT) keeps a valid pointer this way. */
+#define SPAWN_HOLD        (1u << 5)
 int  process_spawn_flags(const char *program, const char *const *argv, size_t argc,
                          struct process *parent, const char *cwd, unsigned flags,
                          struct process **out);
@@ -470,6 +495,57 @@ void process_set_foreground(int64_t pid);
 int  process_wait_for_foreground(struct process *p);
 /* Is `p` (or an ancestor) in the foreground right now? */
 bool process_in_foreground(struct process *p);
+
+/*
+ * PROCESS 1 AND SERVICE GROUPS (docs/SERVICES.md sections 2 and 3)
+ *
+ * Process 1 is the one started with SPAWN_INIT. While it lives:
+ *   - process_kill, process_end, signals that would end a program (from
+ *     programs and from the kernel's own helpers: logout, "stop all
+ *     programs", the out-of-memory killer) refuse it with -EPERM;
+ *   - a process that ends gives its children to it (they are its
+ *     children from then on, and it gets SIGCHLD for them);
+ *   - its end - an exit or a crash, after the crash report - is a kernel
+ *     panic naming its exit code.
+ */
+bool process_is_init(const struct process *p);
+/* Process 1 (a new reference), or NULL if none was started. */
+struct process *process_init_get(void);
+/* May nobody end or signal `p` (process 1, the protected security
+ * service)? The one question every "stop it" path asks. */
+bool process_unstoppable(const struct process *p);
+
+/* SYS_WAIT with pid -1 (abi/syscall.h): wait for any child of `me` to
+ * end. 0 with a NEW reference to it in *child (still a zombie - the
+ * caller collects it with process_release), -ECHILD (it has none),
+ * -ETIMEDOUT (none ended before `deadline`; timer_ticks() = just look) or
+ * -EINTR. */
+int  process_wait_any(struct process *me, uint64_t deadline, struct process **child);
+
+/* PROCESS_STATUS's answer for `p` (running, or ended: also after it was
+ * collected, while the caller holds a reference). */
+void process_status_get(struct process *p, struct process_status *out);
+/* Has `p` ended (a zombie, collected or not)? */
+bool process_has_ended(struct process *p);
+
+/* Its service group. */
+int64_t process_group(const struct process *p);
+/* Running processes in `group`. */
+size_t process_group_count(int64_t group);
+/* `signal` to every running process in `group` (SIGKILL kills), as the
+ * kernel on behalf of `sender_pid`; process 1 and the protected security
+ * service are skipped. Returns how many were signalled. */
+size_t process_group_signal(int64_t group, int signal, int64_t sender_pid);
+
+/*
+ * For the kernel tests only: with a hook set, the end of process 1 calls
+ * hook(exit_code) instead of panicking, and process 1 is forgotten (the
+ * next SPAWN_INIT may start another). NULL restores the panic.
+ */
+void process_init_test_hook(void (*hook)(int exit_code));
+/* For the kernel tests only: forget process 1 (it becomes an ordinary
+ * process the test can end). */
+void process_init_test_forget(void);
 
 /* --- memory (process_memory.c) --- */
 

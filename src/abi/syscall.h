@@ -42,7 +42,7 @@ enum syscall_number {
     SYS_TIME          = 5,  /* (int64_t *unix_seconds)                     -> 0 */
     SYS_GETPID        = 6,  /* ()                                          -> process id */
     SYS_SPAWN         = 7,  /* (const char *program, const char *const *argv, size_t argc) -> child pid */
-    SYS_WAIT          = 8,  /* (int64_t pid, int *exit_code, unsigned flags) -> pid (waits for the child to exit; WAIT_NO_HANG: -EAGAIN if it hasn't) */
+    SYS_WAIT          = 8,  /* (int64_t pid, int *exit_code, unsigned flags) -> pid (waits for the child to exit; pid -1: any child, -ECHILD if there is none; WAIT_NO_HANG: -EAGAIN if it hasn't) */
     SYS_KILL          = 9,  /* (int64_t pid)                               -> 0 (own children only; SIGKILL at once; SYS_PROCESS_END ends others) */
     SYS_YIELD         = 10, /* ()                                          -> 0 */
     SYS_MEMORY_MAP    = 11, /* (size_t bytes)                              -> address of new zeroed read/write memory */
@@ -196,6 +196,11 @@ enum syscall_number {
     /* Hardware inventory and sensors, read-only, for the System Monitor
      * (abi/hwinfo.h). Anyone reads; serials and the kernel log: root. */
     SYS_HWINFO          = 81, /* (uint32_t op = HWINFO_*, void *out, size_t size, uint64_t index) -> see abi/hwinfo.h */
+    /* Process handles, service groups, spawning for services; and the
+     * calls only process 1 (initk) may make (abi/process.h,
+     * docs/SERVICES.md). */
+    SYS_PROCESS         = 82, /* (uint32_t op = PROCESS_*, a, b, c)      -> see abi/process.h */
+    SYS_INIT            = 83, /* (uint32_t op = INIT_*, a, b, c)         -> see abi/process.h */
     SYS_COUNT
 };
 

@@ -93,6 +93,9 @@ void port_shut_down(struct port *port);
  * input and pixels - or simply keep the real desktop from starting.
  */
 bool port_name_reserved(const char *name);
+/* Process 1's port (docs/SERVICES.md section 6): reserved, and only
+ * process 1 may publish it. */
+#define PORT_NAME_INIT "init"
 
 /*
  * The name registry. port_publish: 0, -EINVAL (empty name), -EEXIST (the

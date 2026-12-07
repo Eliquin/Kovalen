@@ -43,6 +43,7 @@
 #include "abi/disk.h"
 #include "abi/stats.h"
 #include "abi/hwinfo.h"
+#include "abi/process.h"
 #include "abi/errno.h"
 #include "abi/exceptions.h"
 #include "lib/errno.h"         /* error_name() */
@@ -789,6 +790,40 @@ static inline int64_t spawn_with(const char *program, const char *const *argv, s
     };
     return syscall2(SYS_PIPE, PIPE_SPAWN, &request);
 }
+
+/* ---------------------------------------------------------------------------
+ * Process handles, service groups, process 1 (abi/process.h)
+ * ------------------------------------------------------------------------- */
+/* A handle to process `pid` (root, or an ancestor of it): readable in
+ * handle_wait once it has ended. */
+static inline int process_open(int64_t pid)
+{ return (int)syscall2(SYS_PROCESS, PROCESS_OPEN, pid); }
+/* What a process handle's process is doing, or how it ended. */
+static inline int process_status(int handle, struct process_status *out)
+{ return (int)syscall3(SYS_PROCESS, PROCESS_STATUS, handle, out); }
+/* Start a program as abi/process.h's PROCESS_SPAWN says; fills *out (its
+ * pid, group and a process handle). The child's pid, or an error. */
+static inline int64_t process_spawn(const struct process_spawn *request,
+                                    struct process_spawned *out)
+{ return syscall3(SYS_PROCESS, PROCESS_SPAWN, request, out); }
+/* `signal` to every running process of `group` (root): how many. */
+static inline long process_group_signal(int64_t group, int signal)
+{ return syscall3(SYS_PROCESS, PROCESS_GROUP_SIGNAL, group, signal); }
+/* Running processes of `group` (root). */
+static inline long process_group_count(int64_t group)
+{ return syscall2(SYS_PROCESS, PROCESS_GROUP_COUNT, group); }
+/* Collect any ended child (pid -1): its pid and *code, -ECHILD (none),
+ * -EAGAIN (WAIT_NO_HANG: none ended yet). */
+static inline int64_t wait_any(int *code, unsigned flags)
+{ return syscall3(SYS_WAIT, -1, code, flags); }
+
+/* Process 1 only (-EPERM for everyone else). */
+static inline int init_log(unsigned level, const char *line)
+{ return (int)syscall4(SYS_INIT, INIT_LOG, level, line, strlen(line)); }
+static inline int init_power(unsigned action)
+{ return (int)syscall2(SYS_INIT, INIT_POWER, action); }
+static inline long init_boot_options(char *out, size_t capacity)
+{ return syscall3(SYS_INIT, INIT_BOOT_OPTIONS, out, capacity); }
 
 /* ---------------------------------------------------------------------------
  * Small helpers (util.c)

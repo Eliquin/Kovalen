@@ -47,6 +47,11 @@ static bool default_ignores(int n)
     return n == SIGCHLD;
 }
 
+bool signal_default_ignores(int n)
+{
+    return default_ignores(n);
+}
+
 static bool ignored(const struct process *p, int n)
 {
     const struct signal_action *a = &p->signals.actions[n];
@@ -129,6 +134,10 @@ static void send_locked(struct process *p, void *context)
 static int send(struct process *p, int sig, const struct signal_info *info)
 {
     KASSERT(sig >= 0 && sig <= SIGNAL_MAX);
+    /* Process 1 (docs/SERVICES.md section 2): no signal whose default
+     * would end it, from anyone - its handlers change nothing. */
+    if (sig != 0 && !default_ignores(sig) && process_is_init(p))
+        return -EPERM;
     if (sig == SIGKILL)
         return process_kill(p);     /* the same as SYS_KILL: no handler, no mask */
     struct send_request r = { .sig = sig, .info = *info, .result = -ESRCH };
@@ -216,6 +225,7 @@ static int send_from_program(struct process *caller, int64_t pid, uint64_t sig)
             result = -EPERM;                    /* another user's program */
         else if (security_process_protected(target))
             result = -EPERM;                    /* S4: not even root */
+        /* Process 1: send() refuses every signal that would end it. */
         else if (sig != 0 && !process_descends_from(target, process_pid(caller)) &&
                  !process_in_foreground(caller))
             result = -EPERM;                    /* process_end's foreground rule */
@@ -312,6 +322,8 @@ void signal_init(void)
 
 int signal_polite_stop(struct process *p, int64_t sender_pid)
 {
+    if (process_is_init(p))
+        return -EPERM;                  /* process 1 (process.h) */
     uint64_t flags = spin_lock_irqsave(&end_lock);
     if (!list_node_linked(&p->signals.end_node)) {
         process_get(p);                 /* the list's reference */

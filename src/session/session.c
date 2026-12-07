@@ -649,9 +649,9 @@ static void end_all_programs(void)
             struct process *p = process_find(list[i].pid);
             if (p == NULL)
                 continue;
-            /* The security service is the system's, not the user's: it
-             * stays (S4). */
-            if (!security_process_protected(p)) {
+            /* Process 1 and the security service are the system's, not
+             * the user's: they stay. */
+            if (!process_unstoppable(p)) {
                 running++;
                 process_kill(p);
             }

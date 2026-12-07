@@ -31,6 +31,7 @@
 #include "proc/syscall_input.h"
 #include "proc/syscall_display.h"
 #include "proc/syscall_wait.h"
+#include "proc/syscall_process.h"
 #include "proc/syscall_audio.h"     /* SYS_AUDIO */
 #include "proc/syscall_volume.h"    /* SYS_VOLUME */
 #include "proc/syscall_disk.h"      /* SYS_DISK */
@@ -246,13 +247,27 @@ static int64_t sys_wait(uint64_t pid, uint64_t exit_code_out, uint64_t flags,
     (void)a4; (void)a5;
     if (flags & ~(uint64_t)WAIT_NO_HANG)
         return -EINVAL;
-    struct process *child = find_child((int64_t)pid);
-    if (child == NULL)
-        return -ECHILD;
-    int code;
     /* WAIT_NO_HANG: just look (a deadline that has already come). */
     uint64_t deadline = (flags & WAIT_NO_HANG) ? timer_ticks() : WAIT_FOREVER;
-    int result = process_wait(child, &code, true, deadline);
+    struct process *child;
+    int result;
+    if ((int64_t)pid == -1) {
+        /* Any child that has ended (process 1's adopted ones included). */
+        result = process_wait_any(self(), deadline, &child);
+        if (result == -ECHILD || result == -EINTR)
+            return result;
+        if (result == -ETIMEDOUT)
+            return -EAGAIN;            /* children, none ended yet */
+        pid = (uint64_t)child->pid;
+    } else {
+        child = find_child((int64_t)pid);
+        if (child == NULL)
+            return -ECHILD;
+        result = 0;
+    }
+    int code;
+    if (result == 0)
+        result = process_wait(child, &code, true, deadline);
     if (result == -ETIMEDOUT) {
         process_put(child);
         return -EAGAIN;            /* still running */
@@ -570,6 +585,10 @@ static int64_t sys_port_publish(uint64_t handle, uint64_t user_name, uint64_t a3
         return length == -ENAMETOOLONG ? -EINVAL : length;
     if (port_name_reserved(name) && !self()->system_program)
         return -EPERM;
+    /* "init" is process 1's alone (docs/SERVICES.md section 2): requests
+     * to stop services or switch the machine off go there. */
+    if (strcmp(name, PORT_NAME_INIT) == 0 && !process_is_init(self()))
+        return -EPERM;
     struct kobject *object;
     int err = handle_get(&self()->handles, handle_from_user(handle), KOBJECT_PORT, RIGHT_RECEIVE,
                          &object, NULL);
@@ -773,6 +792,8 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_CLOCK]           = sys_clock,           /* sched/clock.c */
     [SYS_MEMORY]          = sys_memory,          /* proc/syscall_memory.c */
     [SYS_HWINFO]          = sys_hwinfo,          /* proc/syscall_hwinfo.c */
+    [SYS_PROCESS]         = sys_process,         /* proc/syscall_process.c */
+    [SYS_INIT]            = sys_init,            /* proc/syscall_process.c */
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

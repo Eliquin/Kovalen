@@ -249,6 +249,12 @@ void cmd_kill(const char *args)
         process_put(target);
         return;
     }
+    if (process_is_init(target)) {
+        kprintf("kill: process %ld is process 1, the service manager; it can't be stopped\n",
+                pid);
+        process_put(target);
+        return;
+    }
     /* Our own background jobs, always (as a program may always end its
      * children); anything else only from the console or a window in the
      * foreground (process_end's rule again). */
@@ -307,7 +313,12 @@ void jobs_stop_all(void)
         struct process *p = list[i].state == PROCESS_ALIVE ? process_find(list[i].pid) : NULL;
         if (p == NULL)
             continue;
-        signal_polite_stop(p, 0);
+        /* Process 1 and the security service stay: nobody stops them, and
+         * waiting for them below would only cost the grace period. */
+        if (process_unstoppable(p))
+            list[i].state = PROCESS_ZOMBIE;     /* skipped by the passes below */
+        else
+            signal_polite_stop(p, 0);
         process_put(p);
     }
     uint64_t deadline = timer_deadline_ms(SIGNAL_GRACE_MS);

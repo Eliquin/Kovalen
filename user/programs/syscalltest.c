@@ -959,10 +959,20 @@ static void test_hwinfo(void)
     static char log[256];
     EXPECT(hwinfo(HWINFO_SYSTEM, &system, sizeof system, 0), (long)sizeof system);
     EXPECT(system.h.size, sizeof system);
-    EXPECT(system.h.version, 3);
+    EXPECT(system.h.version, 4);
     EXPECT(strncmp(system.kernel_name, "Helium-", 7), 0);
     /* Version 3 adds the boot options; the test ISO starts "selftest". */
     EXPECT(strncmp(system.boot_options, "selftest", 8), 0);
+    /* Version 4 adds the boot steps: the tests run after "Boot complete",
+     * and the test kernel never shows a login screen. */
+    EXPECT(system.boot_step_ms[HWINFO_BOOT_STEP_KERNEL_READY] > 0, 1);
+    EXPECT(system.boot_step_ms[HWINFO_BOOT_STEP_LOGIN_SHOWN], 0);
+    /* A program built for version 3 gets version 3, and nothing past it. */
+    memset(&system, 0xAB, sizeof system);
+    EXPECT(hwinfo(HWINFO_SYSTEM, &system, HWINFO_SYSTEM_V3_SIZE, 0), (long)HWINFO_SYSTEM_V3_SIZE);
+    EXPECT(system.h.version, 3);
+    EXPECT(strncmp(system.boot_options, "selftest", 8), 0);
+    EXPECT(system.boot_step_ms[HWINFO_BOOT_STEP_KERNEL_READY], 0xABABABABABABABABull);
     /* A program built for version 2 gets version 2, and nothing past it. */
     memset(&system, 0xAB, sizeof system);
     EXPECT(hwinfo(HWINFO_SYSTEM, &system, HWINFO_SYSTEM_V2_SIZE, 0), (long)HWINFO_SYSTEM_V2_SIZE);

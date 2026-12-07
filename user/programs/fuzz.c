@@ -498,6 +498,14 @@ int main(int argc, char **argv)
                 a[3] = below(200000);
             }
             break;
+        case SYS_PROCESS:                            /* looking only, never a start or a signal */
+            if (below(2) == 0)
+                a[0] = below(PROCESS_GROUP_COUNT + 2);  /* mostly real operations */
+            if (a[0] == PROCESS_SPAWN || a[0] == PROCESS_GROUP_SIGNAL)
+                a[0] = PROCESS_GROUP_COUNT;
+            if (a[0] == PROCESS_OPEN && below(2) == 0)
+                a[1] = below(64);                       /* a pid that may exist */
+            break;
         case SYS_PIPE:
             if (below(2) == 0)
                 a[0] = below(5);                    /* mostly real operations */

@@ -18,6 +18,13 @@
 int64_t spawn_from_user(uint64_t program, uint64_t argv, uint64_t argc,
                         const struct spawn_std *std)
 {
+    return spawn_from_user_with(program, argv, argc, std, NULL, NULL, 0, NULL);
+}
+
+int64_t spawn_from_user_with(uint64_t program, uint64_t argv, uint64_t argc,
+                             const struct spawn_std *std, const char *cwd_in,
+                             const struct cred *cred, unsigned flags, struct process **held)
+{
     if (argc > SPAWN_MAX_ARGS)
         return -E2BIG;
 
@@ -59,10 +66,16 @@ int64_t spawn_from_user(uint64_t program, uint64_t argv, uint64_t argc,
         struct process *child;
         struct process *me = process_current();
         char cwd[FILE_PATH_MAX];
-        process_get_cwd(me, cwd);
-        result = process_spawn_with(name, pointers, argc, me, cwd, 0, NULL, std, &child);
-        if (result == 0)
+        if (cwd_in != NULL)
+            strlcpy(cwd, cwd_in, sizeof cwd);
+        else
+            process_get_cwd(me, cwd);
+        result = process_spawn_with(name, pointers, argc, me, cwd, flags, cred, std, &child);
+        if (result == 0) {
             result = child->pid;     /* the reference lives in our child list */
+            if (held != NULL)
+                *held = child;       /* SPAWN_HOLD: and one more, the caller's */
+        }
     }
     pmm_free_page(strings_page);
     return result;

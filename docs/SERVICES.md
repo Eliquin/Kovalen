@@ -94,10 +94,20 @@ when none has ended yet.
 
 **`SYS_INIT`** (process 1 only, `-EPERM` for everyone else):
 `INIT_LOG` (a level and a line for the kernel log), `INIT_POWER` (what
-`SYS_POWER` was), `INIT_RESCUE` (a critical service failed for good: the
-kernel takes the screen and opens the rescue console with the reason,
-while process 1 keeps running), `INIT_BOOT_OPTIONS` (the kernel command
-line, for `service.<name>=off`).
+`SYS_POWER` was), `INIT_BOOT_OPTIONS` (the kernel command line, for
+`service.<name>=off`). Phase C adds `INIT_RESCUE` (a critical service
+failed for good: the kernel takes the screen and opens the rescue console
+with the reason, while process 1 keeps running): it needs the console to
+be free, which it is only once the session no longer runs inside the
+kernel.
+
+**Status (phase A, done).** All of the above except `INIT_RESCUE` is in
+the kernel: `src/proc/syscall_process.c`, the process 1 rules in
+`src/proc/process.c` (`process_is_init`, `process_unstoppable`), checked
+by `src/proc/service_test.c` and `user/programs/servicetest.c`. Two rules
+take effect only when phase B starts `initk`: `SYS_POWER` keeps its old
+rule (the foreground program) until the desktop asks `initk` instead, and
+without a process 1 orphans are released as before.
 
 ## 4. Service files
 
