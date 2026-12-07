@@ -466,6 +466,29 @@ def settings(path):
     finish(img, path)
 
 
+def search(path):
+    """Search: a magnifying glass - a blue lens in a light rim, and a handle."""
+    img = canvas()
+    d = ImageDraw.Draw(img)
+    cx, cy, r = 20, 20, 13
+    # The handle first, so the rim covers its end.
+    a = math.radians(45)
+    x0, y0 = cx + (r + 1) * math.cos(a), cy + (r + 1) * math.sin(a)
+    d.line([(s(x0), s(y0)), (s(42), s(42))], fill=(70, 78, 92, 255), width=s(7))
+    d.line([(s(x0 + 1), s(y0 + 1)), (s(41), s(41))], fill=(120, 130, 146, 255), width=s(3))
+    lens = Image.new("L", img.size, 0)
+    ImageDraw.Draw(lens).ellipse([s(cx - r), s(cy - r), s(cx + r), s(cy + r)], fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (110, 180, 245, 255),
+                                                 (35, 105, 200, 255)), lens))
+    d = ImageDraw.Draw(img)
+    d.ellipse([s(cx - r), s(cy - r), s(cx + r), s(cy + r)], outline=(232, 238, 246, 255),
+              width=s(3))
+    # A glint on the glass.
+    d.arc([s(cx - 8), s(cy - 8), s(cx + 8), s(cy + 8)], 200, 260, fill=(255, 255, 255, 200),
+          width=s(2))
+    finish(img, path)
+
+
 def wallpaper(path, w=960, h=540):
     """Soft glowing shapes on a deep blue-violet gradient."""
     img = Image.new("RGB", (w, h))
@@ -591,6 +614,7 @@ def main():
     terminal(f"{out}/terminal.bmp")
     settings(f"{out}/settings.bmp")
     calendar(f"{out}/calendar.bmp")
+    search(f"{out}/search.bmp")
     wallpaper(f"{out}/wallpaper.png")
     wallpaper_dusk(f"{out}/dusk.png")
     wallpaper_aurora(f"{out}/aurora.png")

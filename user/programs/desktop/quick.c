@@ -38,7 +38,7 @@
 static int brightness = BRIGHT_MAX;     /* per cent */
 
 enum target {
-    T_NONE, T_GEAR, T_SLIDER,
+    T_NONE, T_SEARCH, T_SLIDER,
     T_TILE0, T_TILE1, T_TILE2, T_TILE3,
     T_LOCK, T_LOG_OFF, T_RESTART, T_SHUT_DOWN,
 };
@@ -90,7 +90,7 @@ static int32_t bright_y(void) { return header_y() + HEADER_H; }
 static int32_t tiles_y(void)  { return bright_y() + BRIGHT_H; }
 static int32_t power_y(void)  { return tiles_y() + TILES_H; }
 
-static struct gfx_rect gear_rect(void)
+static struct gfx_rect search_rect(void)
 {
     return gfx_rect_make(popup.rect.x + popup.rect.w - PAD - 32, header_y() + 16, 32, 32);
 }
@@ -122,8 +122,8 @@ static struct gfx_rect power_tile(int i)    /* 0 lock, 1 log off, 2 restart, 3 s
 
 static enum target target_at(int32_t x, int32_t y)
 {
-    if (gfx_rect_contains(gear_rect(), x, y))
-        return T_GEAR;
+    if (gfx_rect_contains(search_rect(), x, y))
+        return T_SEARCH;
     if (gfx_rect_contains(slider_hit(), x, y))
         return T_SLIDER;
     for (int i = 0; i < 4; i++)
@@ -143,15 +143,11 @@ static void separator(struct gfx_surface *s, int32_t y)
                    gfx_rgba(0x80, 0x80, 0x80, 0x50));
 }
 
-static void draw_gear(struct gfx_surface *s, float cx, float cy, uint32_t color)
+/* A magnifying glass: the Search button (it opens the Search app). */
+static void draw_magnifier(struct gfx_surface *s, float cx, float cy, uint32_t color)
 {
-    for (int i = 0; i < 8; i++) {
-        float a = (float)i * 0.7853982f;
-        gfx_draw_line_smooth(s, cx + 5.0f * gfx_cos(a), cy + 5.0f * gfx_sin(a),
-                             cx + 8.0f * gfx_cos(a), cy + 8.0f * gfx_sin(a), 2.6f, color);
-    }
-    gfx_draw_circle(s, cx, cy, 5.5f, 2.0f, color);
-    gfx_draw_circle(s, cx, cy, 1.8f, 1.4f, color);
+    gfx_draw_circle(s, cx - 2.0f, cy - 2.0f, 6.0f, 2.0f, color);
+    gfx_draw_line_smooth(s, cx + 2.4f, cy + 2.4f, cx + 7.5f, cy + 7.5f, 2.6f, color);
 }
 
 static void draw_sun(struct gfx_surface *s, float cx, float cy, uint32_t color)
@@ -259,12 +255,12 @@ static void quick_draw(struct gfx_surface *s)
                  (unsigned long)(minutes % 60));
     gfx_draw_text_in(s, desktop.font_small, gfx_rect_make(tx, header_y() + 34, 180, 16), up,
                      GFX_ALIGN_LEFT, FLAT_TEXT_DIM);
-    struct gfx_rect g = gear_rect();
+    struct gfx_rect g = search_rect();
     float gx = (float)g.x + 16.0f, gy = (float)g.y + 16.0f;
     gfx_fill_circle(s, gx, gy, 16.0f,
-                    gfx_rgba(255, 255, 255, q.hover == T_GEAR ? (q.pressed == T_GEAR ? 0x3A : 0x26)
+                    gfx_rgba(255, 255, 255, q.hover == T_SEARCH ? (q.pressed == T_SEARCH ? 0x3A : 0x26)
                                                               : 0x12));
-    draw_gear(s, gx, gy, FLAT_TEXT);
+    draw_magnifier(s, gx, gy, FLAT_TEXT);
     separator(s, bright_y());
 
     /* Brightness. */
@@ -346,11 +342,11 @@ static void slider_to(int32_t x)
 
 static void act(enum target t)
 {
-    if (t == T_GEAR || (t >= T_TILE0 && t <= T_TILE3) || t >= T_LOCK)
+    if (t == T_SEARCH || (t >= T_TILE0 && t <= T_TILE3) || t >= T_LOCK)
         popup_close();
     switch (t) {
-    case T_GEAR:
-        app_launch(app_by_program("settings"), NULL);
+    case T_SEARCH:
+        app_launch(app_by_program("search"), NULL);
         break;
     case T_TILE0: case T_TILE1: case T_TILE2: case T_TILE3: {
         const char *program = tile_programs[t - T_TILE0];

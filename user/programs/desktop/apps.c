@@ -49,6 +49,8 @@ const struct app apps[] = {
     { NULL, "About Kovalen", "Version, memory and screen", "info", NULL, false, about_open },
     { "settings", "Settings", "Appearance, wallpaper, users, date and time, storage and more",
       "settings", NULL, true, NULL },
+    { "search", "Search", "Find any file or folder by name, as you type",
+      "search", NULL, false, NULL },
 };
 const int app_count = (int)(sizeof apps / sizeof apps[0]);
 
