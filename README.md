@@ -125,8 +125,18 @@ understand all of it.
   notes; drag an event to move it in the week view; search; reminders
   pop up as desktop toasts even when the app is closed), **Task Manager** (laid out like
   Windows 11's: a process table with 13 columns to choose from, search by
-  name, PID or path, a right-click menu - End process, End process tree,
-  Open file location, Properties, Copy; a Performance page with a card and
+  name, PID or path, grouped into your processes, Kovalen's (the kernel,
+  process 1, the services and everything run by root or a service account)
+  and other people's, each group folding away and sorted on its own; a
+  right-click menu - End process, End process tree,
+  Open file location, Properties, Copy; a Services page listing every
+  `initk` service - its state, process, account, restarts, critical and
+  protected marks and why it last failed - with Start, Stop and Restart
+  that go through `initk` and its rules (root only; protected services
+  never stop); a Startup apps page with the programs your desktop starts
+  when you log in - add, remove, switch on and off; they run with your
+  rights only, from trusted places, and one that is missing or fails is
+  logged and skipped; a Performance page with a card and
   60-second graph for the CPU (overall or per core), the memory (what it is
   spent on: programs, shared, kernel heap, file cache, free), every disk
   (read and write speed, each volume's free space), the network adapter

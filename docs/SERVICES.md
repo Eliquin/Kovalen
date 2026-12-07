@@ -195,12 +195,24 @@ knows who asks from the kernel (`sender_pid`), never from the message.
 |---|---|---|
 | `INIT_MSG_READY` | a process of the service's group | "I am ready" |
 | `INIT_MSG_LIST` | anyone | names and states, a page at a time |
-| `INIT_MSG_STATUS` | anyone | one service: state, pid, restarts, since when, last exit |
+| `INIT_MSG_STATUS` | anyone | one service: state, pid, restarts, since when, last exit, the account it runs as |
 | `INIT_MSG_START`, `STOP`, `RESTART` | root | change one service |
 | `INIT_MSG_POWER` | root or the foreground program | shut down or restart |
 
 The `service` command (`service list`, `service status NAME`, `service
-start|stop|restart NAME`) and the System Monitor's Software page use it.
+start|stop|restart NAME`), the System Monitor's Software page and the
+Task Manager's Services page use it. The Task Manager asks from a thread
+of its own every 2 s while the page is shown, so a slow `initk` never
+freezes its window; it greys out the buttons the rules above would refuse
+(and says why), and shows `initk`'s own error if it refuses anyway - the
+check is `initk`'s, never the Task Manager's. `taskmgr --services` and
+`taskmgr --service start|stop|restart NAME` do the same from a shell and
+always ask `initk` (exit 0 done, 1 refused or failed, 2 bad command line).
+
+The process list (`SYS_PROCESS_LIST`) marks process 1
+(`PROCESS_ENTRY_INIT`) and every process started for a service
+(`PROCESS_ENTRY_SERVICE`), so a task manager can tell Kovalen's own
+processes from people's without guessing from names.
 
 ## 7. The session service (`sessionk`, phase C)
 
@@ -236,6 +248,22 @@ login screen is restarted the same way, and if it keeps failing the login
 is at the console from then on. Each decision is one log line
 (`sessionk: the desktop (process N) crashed: ...; restarting it`).
 
+**Startup apps.** `SYS_LOGIN LOGIN_READY` answers `LOGIN_READY_FIRST`
+to the first desktop of a login that says ready (0 to a desktop
+restarted after a crash). On that answer the desktop starts the
+person's startup apps (`user/lib/startup.c`): the `[app.ID]` sections
+of `/config/startup.conf` (`name`, `program`, `arguments`, `enabled`;
+the desktop writes back `last_start`, `last_result`, `last_ok`,
+`last_pid`). They are started by the desktop, so with the person's own
+credentials and never more; never in root's session; only plain
+absolute paths (or a name in `/bin`), never Kovalen's own programs
+(`desktop`, `login`, the services), and only from a trusted place
+(`security_check_exec` first; the kernel checks again at the spawn). A
+program that is missing, untrusted or fails is one line in the log and
+its result in the file - the login goes on. `desktop --run-startup`
+runs the list once (the tests use it). The Task Manager's Startup apps
+page edits the file.
+
 ## 8. Tests
 
 - Phase A: kernel tests for each mechanism (handles, groups, spawn
@@ -264,6 +292,12 @@ is at the console from then on. Each decision is one log line
   whole system on 50-odd virtual machines and fails a case if a service
   fails or the rescue console opens; its `rescue-initk-off` case boots
   with `initk=off` and checks the rescue console and its login prompt.
+- The Task Manager: `task_manager_lists_and_controls_services_only_as_initk_allows`
+  (in `initk_run_test.c`: a person's restart and root's stop of a
+  protected service are refused, root's restart works) and
+  `startup_apps_start_as_the_person_and_skip_what_cannot_run`
+  (`src/proc/startup_apps_test.c`); `taskmgr --selftest` checks the
+  process groups, the service list and the startup file.
 
 ## 9. The rescue console
 
