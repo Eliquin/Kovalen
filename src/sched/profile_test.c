@@ -39,7 +39,9 @@ KTEST(profile_finds_a_busy_program_and_bench_runs)
         KCHECK(r->samples > 0);
         KCHECK(r->cpus >= 1);
         /* One sample per tick (TIMER_HZ, 1 ms) and processor - not one
-         * per timer interrupt, which also come for sleepers' deadlines. */
+         * per timer interrupt, which also come for sleepers' deadlines,
+         * and not two for the boot processor (its clock and its own
+         * timer both interrupt it). */
         KCHECK(r->samples <= (r->ms + 20) * r->cpus);
         KCHECK_EQ(r->idle + r->kernel + r->user, r->samples);
         KCHECK(r->kernel_count > 0);

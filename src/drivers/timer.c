@@ -1057,9 +1057,12 @@ static void tick(void)
 /* IRQ 0, from interrupt_handler() in idt.c. */
 static void timer_irq(struct interrupt_frame *frame)
 {
-    /* (Without the local APIC's timer, this is the only tick: the boot
-     * processor's samples for the profiler come from here.) */
-    if (!use_lapic)
+    /* (Only without the boot processor's local timer is this its only
+     * tick: then its samples for the profiler come from here; otherwise
+     * from that timer, or it would be sampled twice.) */
+    bool local_ticks = events[0].started &&
+                       (events[0].mode == EVENT_PERIODIC || events[0].ticks);
+    if (!use_lapic && !local_ticks)
         profile_sample(frame);
     tick();
 }
