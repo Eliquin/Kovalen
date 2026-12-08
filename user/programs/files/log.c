@@ -3,10 +3,13 @@
  * left behind when Files itself crashes.
  *
  * WHY A FILE
- * Only process 1 may write into the kernel log (INIT_LOG), and a
- * graphical program's console output goes to a screen nobody sees under
- * the desktop. So Files keeps its own log, a plain text file anyone can
- * read with Notepad or `cat`:
+ * A graphical program's console output goes to a screen nobody sees
+ * under the desktop. Every problem goes into the kernel log (SYS_LOG,
+ * K144: a warning tagged "files[12] uid 1000:", in `log problems` and the
+ * System Monitor's counts) - but that log is root's to read, it keeps
+ * only a few hundred lines and they are cut at 200 bytes. So Files also
+ * keeps its own log, a plain text file anyone can read with Notepad or
+ * `cat`:
  *
  *   /config/files.log      (on the disk when there is one: kept across
  *                           restarts; in memory otherwise)
@@ -18,10 +21,10 @@
  *
  * Each line also goes to the console (the serial port on a test machine
  * or a VM), so a problem is visible in a serial log as well. The file is
- * kept small: past LOG_MAX_BYTES it becomes files.log.old (one
+ * kept small: past FILES_LOG_BYTES it becomes files.log.old (one
  * generation) and a new one starts. A burst of the same kind of problem
  * (a copy of 10 000 unreadable files) is limited by the callers, and
- * here at most LOG_BURST lines per LOG_BURST_MS are written; the lines
+ * here at most FILES_BURST lines per FILES_BURST_MS are written; the lines
  * dropped are counted in the next one that is written.
  *
  * WHEN FILES CRASHES
@@ -31,19 +34,20 @@
  * is what Files was doing. So the fault signals (SIGSEGV, SIGBUS, SIGFPE,
  * SIGILL) get a handler which writes one more line here - the signal,
  * the address, the folder shown and the last activity ("copying /a to
- * /b") - and leaves a note, files.recover, with the folder, so the next
+ * /b"), also into the kernel log as a problem - and leaves a note, files.recover, with the folder, so the next
  * Files opens where the last one was and says it crashed. Then it puts
  * the default action back and returns: the instruction faults again and
  * the kernel's crash report follows as before. The handler uses only
- * system calls and snprintf (no malloc, no locks): safe in a handler.
+ * system calls and snprintf (no malloc, no locks; program_log is both):
+ * safe in a handler.
  */
 #include "files.h"
 #include "lib/time.h"
 
-#define LOG_MAX_BYTES  (64 * 1024)
-#define LOG_LINE_MAX   512
-#define LOG_BURST      40
-#define LOG_BURST_MS   5000
+#define FILES_LOG_BYTES  (64 * 1024)
+#define FILES_LINE_MAX   512
+#define FILES_BURST      40
+#define FILES_BURST_MS   5000
 
 static char log_path[FILE_PATH_MAX];       /* "": the default places        */
 static bool log_quiet;                      /* no console copy (self-test)   */
@@ -91,7 +95,7 @@ static void stamp(char *out, size_t size)
 static int append_to(const char *path, const char *text, size_t length)
 {
     struct file_info info;
-    if (file_stat(path, &info) == 0 && info.size + length > LOG_MAX_BYTES) {
+    if (file_stat(path, &info) == 0 && info.size + length > FILES_LOG_BYTES) {
         char old[FILE_PATH_MAX];
         if (snprintf(old, sizeof old, "%s.old", path) < sizeof old) {
             file_delete(old);
@@ -124,15 +128,25 @@ void files_log(const char *format, ...)
 {
     problems_logged++;
     uint64_t now = uptime_ms();
-    if (burst_start == 0 || now - burst_start > LOG_BURST_MS) {
+    if (burst_start == 0 || now - burst_start > FILES_BURST_MS) {
         burst_start = now;
         burst_count = 0;
     }
-    if (++burst_count > LOG_BURST) {
+    if (++burst_count > FILES_BURST) {
         dropped++;
         return;
     }
-    char line[LOG_LINE_MAX], when[32];
+    char line[FILES_LINE_MAX], when[32], what[FILES_LINE_MAX];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(what, sizeof what, format, args);
+    va_end(args);
+    /* The kernel log too (K144), where `log problems` and the System
+     * Monitor count it; the kernel puts "files[pid] uid N:" in front and
+     * cleans the text itself. Not from the self-test. */
+    if (!log_quiet)
+        program_log(LOG_WARNING, "%s%s", what, dropped > 0 ? " (and problems before it "
+                                                             "were not logged)" : "");
     stamp(when, sizeof when);
     size_t n = snprintf(line, sizeof line, "%s files[%ld]: ", when, (long)getpid());
     if (dropped > 0 && n < sizeof line) {
@@ -140,11 +154,8 @@ void files_log(const char *format, ...)
                       dropped);
         dropped = 0;
     }
-    va_list args;
-    va_start(args, format);
     if (n < sizeof line)
-        n += vsnprintf(line + n, sizeof line - n, format, args);
-    va_end(args);
+        n += snprintf(line + n, sizeof line - n, "%s", what);
     if (n > sizeof line - 2)
         n = sizeof line - 2;
     /* One line: control characters (a name with a newline) become '?'. */
@@ -205,7 +216,7 @@ static const char *signal_text(int signal)
 static void on_fault(int signal, struct signal_info *info, struct signal_context *context)
 {
     (void)context;
-    char line[LOG_LINE_MAX], when[32];
+    char line[FILES_LINE_MAX], when[32];
     stamp(when, sizeof when);
     size_t n = snprintf(line, sizeof line,
                         "%s files[%ld]: CRASHED with %s at address %p, showing \"%s\", "
@@ -217,6 +228,11 @@ static void on_fault(int signal, struct signal_info *info, struct signal_context
         n = sizeof line - 1;
     write_line(line, n);
     console_write(line, n);
+    /* And the kernel log, beside the kernel's crash report: one system
+     * call, no locks (K144). */
+    program_log(LOG_PROBLEM, "crashed with %s at %p, showing \"%s\", last doing: %s",
+                signal_text(signal), info != NULL ? (void *)info->fault_address : NULL,
+                shown_folder, activity[0] != '\0' ? activity : "nothing in particular");
     /* Where to start again. */
     if (shown_folder[0] != '\0' && log_path[0] == '\0') {
         int h = file_open(FILES_RECOVER, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);

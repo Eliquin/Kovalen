@@ -13,6 +13,7 @@
  *   abi/errno.h      error numbers, and error_name() to describe one
  *   abi/exceptions.h CPU exception names (why a child crashed)
  *   abi/display.h    the screen, for graphical programs
+ *   abi/log.h        the kernel log: program_log() below
  *   lib/string.h     memcpy, strlen, ... (the kernel's own implementation,
  *                    compiled a second time for user mode)
  *
@@ -44,6 +45,7 @@
 #include "abi/stats.h"
 #include "abi/hwinfo.h"
 #include "abi/process.h"
+#include "abi/log.h"
 #include "abi/session.h"
 #include "abi/errno.h"
 #include "abi/exceptions.h"
@@ -924,6 +926,25 @@ static inline long init_boot_options(char *out, size_t capacity)
 { return syscall3(SYS_INIT, INIT_BOOT_OPTIONS, out, capacity); }
 static inline int init_rescue(const char *reason)
 { return (int)syscall3(SYS_INIT, INIT_RESCUE, reason, strlen(reason)); }
+
+/* ---------------------------------------------------------------------------
+ * The kernel log, for every program (abi/log.h, K144). The kernel puts
+ * the program's name, pid and account in front; at most LOG_BURST lines
+ * at once, then 4 a second (more are dropped, counted and said).
+ *
+ *   program_log(LOG_PROBLEM, "can't read %s: %s", path, error_name(err));
+ *
+ * level LOG_INFO, LOG_WARNING or LOG_PROBLEM (the last two are in `log
+ * problems` and the System Monitor's counts). Returns the bytes kept, or
+ * -EAGAIN (over the limit), -EINVAL, -EFAULT. Formats into a buffer on
+ * the stack and makes one system call: safe in a signal handler.
+ * ------------------------------------------------------------------------- */
+static inline long log_write(unsigned level, const char *text, size_t length)
+{ return syscall4(SYS_LOG, LOG_WRITE, level, text, length); }
+/* Root: the newest program lines from *cursor on (abi/log.h, LOG_READ). */
+static inline long log_read(uint64_t *cursor, struct log_record *out, size_t max)
+{ return syscall4(SYS_LOG, LOG_READ, cursor, out, max); }
+long program_log(unsigned level, const char *format, ...) PRINTF_FORMAT(2, 3);
 
 /* ---------------------------------------------------------------------------
  * Small helpers (util.c)

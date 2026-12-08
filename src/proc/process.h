@@ -65,6 +65,7 @@
 #include "abi/process.h"
 #include "proc/cred.h"
 #include "proc/signal_state.h"
+#include "proc/program_log.h"
 
 struct interrupt_frame;
 struct thread;
@@ -296,6 +297,9 @@ struct process {
      * (abi/pipe.h, PIPE_SPAWN): bit i set = console calls use handle i.
      * Set before the first thread runs, never changed. */
     uint8_t            std_redirected;
+    /* K144: its SYS_LOG rate limit (proc/program_log.c), under that
+     * file's lock. Zeroed: a full bucket. */
+    struct program_log_bucket log_bucket;
 
     /* How to start: filled in by process_spawn for the first jump. */
     uint64_t           start_entry;
