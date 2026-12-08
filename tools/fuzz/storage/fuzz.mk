@@ -44,7 +44,8 @@ FUZZ_TARGETS := fat exfat ntfs ext4 ptable hid usb elf acpi line_edit smbios
 FUZZ_SRCS_fat    := fs/fat.c lib/unicode.c lib/time.c lib/format.c lib/crc32.c
 FUZZ_SRCS_exfat  := fs/exfat.c lib/unicode.c lib/time.c lib/format.c
 FUZZ_SRCS_ntfs   := fs/ntfs.c lib/unicode.c lib/time.c lib/format.c
-FUZZ_SRCS_ext4   := fs/ext4.c lib/crc32.c lib/format.c
+FUZZ_SRCS_ext4   := fs/ext4.c fs/ext4_journal.c fs/ext4_alloc.c fs/ext4_write.c \
+                    fs/ext4_mkfs.c fs/ext4_fsck.c lib/crc32.c lib/format.c
 FUZZ_SRCS_ptable := block/ptable.c block/partition.c block/bootdisk.c lib/unicode.c lib/format.c lib/crc32.c
 FUZZ_SRCS_hid    := drivers/usb/hid.c
 FUZZ_SRCS_usb    := lib/format.c
@@ -140,3 +141,32 @@ fuzz-check-storage:
 endif
 
 test: fuzz-check-storage
+
+# The ext4 driver's writing, checked against Linux's e2fsck on the host
+# (tools/fuzz/storage/ext4_check.c): every operation on new volumes, then
+# a workload cut short by "power cuts" at many places. Needs e2fsck for
+# the full check (without it, only the driver's own checks run).
+EXT4_CUTS ?= 200
+EXT4_CHECK_E2FSCK := $(firstword $(wildcard /sbin/e2fsck /usr/sbin/e2fsck))
+$(FUZZ_DIR)/ext4-check: $(FUZZ_SRC)/ext4_check.c $(addprefix src/,$(FUZZ_SRCS_ext4)) \
+                        $(FUZZ_DIR)/obj/shim.o $(FUZZ_DEPS)
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@"
+	@$(FUZZ_CC) $(FUZZ_BASE) $(FUZZ_SRC)/ext4_check.c $(addprefix src/,$(FUZZ_SRCS_ext4)) \
+	    $(FUZZ_DIR)/obj/shim.o -o $@
+
+.PHONY: ext4-host-check
+ifeq ($(FUZZ_HAVE),yes)
+ext4-host-check: $(FUZZ_DIR)/ext4-check
+	@mkdir -p $(FUZZ_DIR)/ext4-check.out
+	@E2FSCK=$(EXT4_CHECK_E2FSCK) $(FUZZ_DIR)/ext4-check $(FUZZ_DIR)/ext4-check.out $(EXT4_CUTS)
+	@if [ -s build/test-ext4-disk.img ]; then \
+	    E2FSCK=$(EXT4_CHECK_E2FSCK) $(FUZZ_DIR)/ext4-check --linux build/test-ext4-disk.img \
+	        $(FUZZ_DIR)/ext4-check.out; \
+	else \
+	    echo "  (no build/test-ext4-disk.img: Linux-made volumes skipped; make test builds it)"; \
+	fi
+else
+ext4-host-check:
+	@echo "  ext4 host check skipped: $(FUZZ_CC) with AddressSanitizer is not installed"
+endif

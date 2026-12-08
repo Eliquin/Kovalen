@@ -24,8 +24,9 @@
 #   build/test-windows-disk.img  GPT with FAT32, NTFS and exFAT partitions
 #                           full of files the kernel must read back exactly.
 # And a SATA disk with Linux's volumes (tests/make-ext4-disk.sh: ext4, an
-# older ext4, ext2, ext4 with 1 KiB blocks), only read: it must be byte
-# for byte the same after the run.
+# older ext4, ext2, ext4 with 1 KiB blocks), a fresh copy each run: the
+# kernel reads every file, then writes to the ext4 ones; afterwards e2fsck
+# must find all four clean and debugfs must read back what was written.
 # Two USB sticks the kernel writes to (the test boot has "usbdisk=rw"): a
 # FAT32 one, checked after with fsck.fat and mtype, and an exFAT one (5 GiB,
 # sparse, made by mkfs.exfat) checked with fsck.exfat and
@@ -246,9 +247,11 @@ fi
 # A SATA disk with Linux's file systems (ext4 as mkfs.ext4 makes it, an
 # older ext4, ext2, ext4 with 1 KiB blocks), made by Linux's own tools in
 # tests/make-ext4-disk.sh; the kernel must read every file back
-# (src/fs/ext4_test.c). Made once (again when the script changes). The
-# kernel only reads it: its SHA-256 must be the same after the run.
+# (src/fs/ext4_test.c), and then write to the ext4 ones. Made once (again
+# when the script changes) and kept as Linux's tools left it; each run
+# gets a fresh copy (build/test-ext4-run.img), checked after the run.
 EXT4_DISK="build/test-ext4-disk.img"
+EXT4_RUN="build/test-ext4-run.img"
 HAVE_EXT4_DISK=0
 if [ ! -s "${EXT4_DISK}" ] || [ tests/make-ext4-disk.sh -nt "${EXT4_DISK}" ]; then
     rm -f "${EXT4_DISK}" "${EXT4_DISK}.sha256"
@@ -258,9 +261,9 @@ if [ ! -s "${EXT4_DISK}" ] || [ tests/make-ext4-disk.sh -nt "${EXT4_DISK}" ]; th
             mv "${EXT4_DISK}.new" "${EXT4_DISK}" || rm -f "${EXT4_DISK}.new" "${EXT4_DISK}.sha256"
     fi
 fi
-if [ -s "${EXT4_DISK}" ] && [ -s "${EXT4_DISK}.sha256" ]; then
-    # A SATA disk: QEMU's IDE disks can't be read-only, hence the hash.
-    DISK_ARGS+=(-drive "file=${EXT4_DISK},if=none,id=ext4disk,format=raw"
+if [ -s "${EXT4_DISK}" ] && [ -s "${EXT4_DISK}.sha256" ] &&
+   cp --sparse=always "${EXT4_DISK}" "${EXT4_RUN}"; then
+    DISK_ARGS+=(-drive "file=${EXT4_RUN},if=none,id=ext4disk,format=raw"
                 -device ide-hd,drive=ext4disk,bus=ahci.5,serial=EXT4DISK)
     HAVE_EXT4_DISK=1
 else
@@ -312,14 +315,61 @@ STATUS=$?
 cat "${LOG}"
 echo
 
-# The ext4 disk must be exactly as it was: the driver never writes.
+# The ext4 volumes the kernel wrote to: e2fsck must find all four clean
+# (Linux agrees with everything Kovalen wrote, the journal included), and
+# debugfs must read back what the kernel's test made there
+# (src/fs/ext4_test.c) - when that test ran (not every `make test-one`).
+# The disk Linux's tools made stays as it was: only its copy is written.
 if [ "${HAVE_EXT4_DISK}" = 1 ]; then
     if ! sha256sum < "${EXT4_DISK}" | cmp -s - "${EXT4_DISK}.sha256"; then
         rm -f "${EXT4_DISK}" "${EXT4_DISK}.sha256"
-        echo "==> THE ext4 TEST DISK CHANGED: something wrote to a volume only ever read" >&2
+        echo "==> THE ext4 TEST DISK CHANGED: only its copy may be written" >&2
         exit 1
     fi
-    [ "${STATUS}" = 33 ] && echo "==> host check: the ext4 disk is byte for byte as Linux's tools made it"
+fi
+if [ "${HAVE_EXT4_DISK}" = 1 ] && [ "${STATUS}" = 33 ]; then
+    E2_PATH="${PATH}:/sbin:/usr/sbin"
+    EXT4_BAD=0
+    EXT4_WROTE=0
+    dbg() { PATH="${E2_PATH}" debugfs -R "$1" "$2" 2>/dev/null; }
+    for i in 1 2 3 4; do
+        part="${EXT4_RUN}.p${i}"
+        first=$(PATH="${E2_PATH}" sgdisk -i "${i}" "${EXT4_RUN}" | awk '/First sector/ {print $3}')
+        last=$(PATH="${E2_PATH}" sgdisk -i "${i}" "${EXT4_RUN}" | awk '/Last sector/ {print $3}')
+        dd if="${EXT4_RUN}" of="${part}" bs=512 skip="${first}" count=$(( last - first + 1 )) \
+            conv=sparse status=none
+        if ! PATH="${E2_PATH}" e2fsck -fn "${part}" > build/test-e2fsck.log 2>&1; then
+            cat build/test-e2fsck.log
+            echo "==> THE HOST'S e2fsck FOUND ERRORS on ext4 partition ${i} the kernel wrote to" >&2
+            EXT4_BAD=1
+        fi
+        # (debugfs prints an inline file - deep.txt on Ext4Tiny - with the
+        # rest of its 60 bytes as zeros; tr drops them.)
+        if [ "$(dbg 'cat "/Kovalen wrote this/note.txt"' "${part}")" = "written by Kovalen's ext4 driver" ]; then
+            EXT4_WROTE=$(( EXT4_WROTE + 1 ))
+            if ! dbg 'cat "/Kovalen wrote this/pattern.bin"' "${part}" | cmp -s - <(python3 -c "
+import sys
+sys.stdout.buffer.write(bytes((i * 7 + i // 251) & 255 for i in range(65536)))") ||
+               [ "$(dbg 'cat /hello.txt' "${part}")" != "$(printf 'Hello from Linux!\nand from Kovalen')" ] ||
+               [ "$(dbg 'cat "/Kovalen wrote this/a/b/c/deep.txt"' "${part}" | tr -d '\0')" != "deep down" ] ||
+               ! dbg 'ls /big-folder' "${part}" | grep -q 'entry-new.txt' ||
+               dbg 'ls /big-folder' "${part}" | grep -q 'entry-0000.txt' ||
+               ! dbg 'stat /secret.txt' "${part}" | grep -q 'Mode: *0600'; then
+                echo "==> what the kernel wrote to ext4 partition ${i} doesn't read back in Linux's debugfs" >&2
+                EXT4_BAD=1
+            fi
+        fi
+        rm -f "${part}"
+    done
+    [ "${EXT4_BAD}" = 1 ] && exit 1
+    if [ "${EXT4_WROTE}" = 3 ]; then
+        echo "==> host check: e2fsck finds the 4 Linux volumes clean; what the kernel wrote to the 3 ext4 ones reads back in debugfs"
+    elif [ "${EXT4_WROTE}" = 0 ]; then
+        echo "==> host check: e2fsck finds the 4 Linux volumes clean"
+    else
+        echo "==> the kernel wrote to only ${EXT4_WROTE} of the 3 ext4 volumes" >&2
+        exit 1
+    fi
 fi
 
 # `make test-one` runs a few tests only (ONE_TEST=1): the host's checks of

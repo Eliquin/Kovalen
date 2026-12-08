@@ -5,14 +5,15 @@
  * kernel must refuse it or read it - never crash, hang or corrupt memory.
  * So each input is a whole (small) disk image, and we do what the kernel
  * does with a stick: probe it, mount it, list every folder, look names up,
- * read files, ask for the free space, unmount. For FAT32 and exFAT, which
- * Kovalen also writes, a second pass mounts a writable copy and creates,
+ * read files, ask for the free space, unmount. For FAT32, exFAT and ext4,
+ * which Kovalen also writes, a second pass mounts a writable copy and creates,
  * writes, truncates, renames and deletes, runs the checker (FAT: with
  * repair; then resizes and relabels) - on a volume that may be lying
  * about everything.
  *
  * Built four times (FS_KIND): FAT32 (fat.c), exFAT (exfat.c), NTFS
- * (ntfs.c), ext4 (ext4.c, which must never write: checked), each with
+ * (ntfs.c), ext4 (ext4*.c: a writable copy replays its journal and is
+ * changed like the others), each with
  * its own seeds. The input is a plain image or a
  * sparse one (shim.c).
  */
@@ -186,8 +187,8 @@ static void read_volume(struct block_device *dev)
     unmount_it(fs);
 }
 
-#if FS_KIND == FS_FAT || FS_KIND == FS_EXFAT
-/* Kovalen writes FAT32 and exFAT: change the volume the way programs
+#if FS_KIND == FS_FAT || FS_KIND == FS_EXFAT || FS_KIND == FS_EXT4
+/* Kovalen writes FAT32, exFAT and ext4: change the volume the way programs
  * would - a growing file that may have to become a chain, a gap of
  * zeros, a big truncate, renames, deletes. */
 static void change_volume(struct block_device *dev)
@@ -212,7 +213,7 @@ static void change_volume(struct block_device *dev)
         ops->truncate(&f, 100);
         ops->write(&f, 70000, scratch, 10);         /* a gap of zeros */
         ops->read(&f, 0, scratch, sizeof scratch);
-#if FS_KIND == FS_EXFAT
+#if FS_KIND == FS_EXFAT || FS_KIND == FS_EXT4
         ops->truncate(&f, 5ull << 30);              /* past 4 GiB: -ENOSPC here */
         ops->truncate(&f, 300000);                  /* past ValidDataLength */
         ops->write(&f, 299990, scratch, 20);
@@ -262,7 +263,7 @@ static void change_volume(struct block_device *dev)
 #if FS_KIND == FS_FAT
     struct fat_check_report report;
     fat_check(fs, true, &report);
-#else
+#elif FS_KIND == FS_EXFAT
     struct exfat_check_report report;
     exfat_check(fs, &report);
 #endif
@@ -297,14 +298,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     struct fuzz_disk disk;
     fuzz_disk_init(&disk, "fuzz0", image, image_size, true);
     read_volume(&disk.dev);
-#if FS_KIND == FS_EXT4
-    /* On a writable disk too: the driver must never write a byte. */
-    fuzz_disk_init(&disk, "fuzz0", image, image_size, false);
-    read_volume(&disk.dev);
-    if (disk.writes != 0)
-        panic("the ext4 driver wrote %lu sectors", (unsigned long)disk.writes);
-#endif
-#if FS_KIND == FS_FAT || FS_KIND == FS_EXFAT
+#if FS_KIND == FS_FAT || FS_KIND == FS_EXFAT || FS_KIND == FS_EXT4
     /* And writable. */
     fuzz_disk_init(&disk, "fuzz0", image, image_size, false);
     change_volume(&disk.dev);

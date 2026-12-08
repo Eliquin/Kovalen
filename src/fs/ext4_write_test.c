@@ -1,0 +1,658 @@
+/*
+ * ext4_write_test.c - tests for writing ext4: every operation, through
+ * the VFS, on volumes made by ext4_format in a RAM disk; running out of
+ * space and inodes; a file deleted while open; the journal replayed after
+ * a "crash", refused when damaged; and power cut at many places.
+ *
+ * The volumes Linux made (tests/make-ext4-disk.sh) are written too, in
+ * ext4_test.c; run-tests.sh then has e2fsck and debugfs check them on the
+ * host. tools/fuzz/storage/ext4_check.c checks the same code on the host
+ * against e2fsck, with hundreds of power cuts.
+ */
+#include "test/ktest.h"
+#include "fs/vfs.h"
+#include "fs/ext4.h"
+#include "fs/storage.h"
+#include "shell/files.h"
+#include "block/block.h"
+#include "proc/cred.h"
+#include "abi/file.h"
+#include "mm/kheap.h"
+#include "lib/string.h"
+#include "lib/crc32.h"
+#include "lib/errno.h"
+#include "lib/kprintf.h"
+
+#define MOUNT   "/tmp/ktext4w"
+#define MIB     (1024u * 1024u)
+
+static struct block_device *disk;
+
+/* A RAM disk of `bytes`, holding `image` if given (else formatted). */
+static int make_disk(uint64_t bytes, const uint8_t *image)
+{
+    disk = ramdisk_create("ktext4w", bytes / SECTOR_SIZE);
+    if (disk == NULL)
+        return -ENOMEM;
+    disk->ejected = true;               /* mounted by hand only, here */
+    int err = image != NULL ? disk->ops->write(disk, 0, bytes / SECTOR_SIZE, image) : 0;
+    if (err == 0)
+        err = block_register(disk);
+    if (err == 0 && image == NULL)
+        err = ext4_format(disk, "KtWrite");
+    return err;
+}
+
+static const struct block_ops *saved_ops;
+
+static void drop_disk(void)
+{
+    if (disk == NULL)
+        return;
+    block_unregister(disk);
+    if (saved_ops != NULL) {
+        disk->ops = saved_ops;          /* the RAM disk's own, for its destroy */
+        saved_ops = NULL;
+    }
+    ramdisk_destroy(disk);
+    disk = NULL;
+}
+
+static int mount_it(void)
+{
+    return storage_mount(disk, MOUNT, NULL);
+}
+
+static void unmount_it(void)
+{
+    storage_unmount(MOUNT);
+    vfs_rmdir(MOUNT);
+}
+
+static long write_path(const char *path, const void *data, size_t size)
+{
+    struct vfs_file *f;
+    int err = vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f);
+    if (err < 0)
+        return err;
+    long n = vfs_write(f, data, size);
+    vfs_close(f);
+    return n;
+}
+
+static long read_at(const char *path, uint64_t offset, void *out, size_t size)
+{
+    struct vfs_file *f;
+    int err = vfs_open(path, FILE_READ, &f);
+    if (err < 0)
+        return err;
+    long n = vfs_pread(f, offset, out, size);
+    vfs_close(f);
+    return n;
+}
+
+static long write_at(const char *path, uint64_t offset, const void *data, size_t size)
+{
+    struct vfs_file *f;
+    int err = vfs_open(path, FILE_WRITE | FILE_CREATE, &f);
+    if (err < 0)
+        return err;
+    long n = vfs_seek(f, (int64_t)offset, 0) < 0 ? -EIO : vfs_write(f, data, size);
+    vfs_close(f);
+    return n;
+}
+
+static int count_dir(const char *path)
+{
+    struct vfs_file *d;
+    int err = vfs_open(path, FILE_READ | FILE_DIRECTORY, &d);
+    if (err < 0)
+        return err;
+    struct file_entry e;
+    int n = 0, r;
+    while ((r = vfs_readdir(d, &e)) == 1)
+        n++;
+    vfs_close(d);
+    return r < 0 ? r : n;
+}
+
+static uint8_t pattern(uint32_t seed, uint64_t at)
+{
+    return (uint8_t)(((at + 1) * 2654435761u ^ seed * 40503u) >> 13);
+}
+
+static void fill(uint8_t *b, size_t size, uint32_t seed, uint64_t at)
+{
+    for (size_t i = 0; i < size; i++)
+        b[i] = pattern(seed, at + i);
+}
+
+static bool matches(const uint8_t *b, size_t size, uint32_t seed, uint64_t at)
+{
+    for (size_t i = 0; i < size; i++)
+        if (b[i] != pattern(seed, at + i))
+            return false;
+    return true;
+}
+
+/* The driver's own check (ext4_fsck.c), on the mounted volume. */
+static int run_check(struct filesystem *fs, void *arg)
+{
+    return ext4_check(fs, arg);
+}
+
+static uint32_t problems(const char *mount)
+{
+    struct ext4_check_report r;
+    int err = vfs_with_filesystem(mount, run_check, &r);
+    if (err < 0)
+        return 1000 + (uint32_t)-err;
+    return r.problems;
+}
+
+static uint64_t free_bytes(void)
+{
+    struct fs_info info;
+    return vfs_statfs(MOUNT, &info) == 0 ? info.free_bytes : 0;
+}
+
+/* ------------------------------------------------------ operations -- */
+
+static void every_operation(struct ktest_context *ktest_ctx, uint8_t *buf)
+{
+    struct fs_info fsi;
+    KCHECK_EQ(vfs_statfs(MOUNT, &fsi), 0);
+    KCHECK_STR_EQ(fsi.type, "ext4");
+    KCHECK_STR_EQ(fsi.label, "KtWrite");
+    KCHECK_EQ(fsi.read_only, 0);
+    uint64_t free_at_start = fsi.free_bytes;
+
+    /* Files: written, read back, their size and owner. */
+    fill(buf, 70000, 1, 0);
+    KCHECK_EQ(write_path(MOUNT "/a.bin", buf, 70000), 70000);
+    KCHECK(free_bytes() <= free_at_start - 70000);       /* df sees it at once */
+    memset(buf, 0, 70000);
+    KCHECK_EQ(read_at(MOUNT "/a.bin", 0, buf, 80000), 70000);
+    KCHECK(matches(buf, 70000, 1, 0));
+    struct file_info info;
+    KCHECK_EQ(vfs_stat(MOUNT "/a.bin", &info), 0);
+    KCHECK_EQ(info.size, 70000);
+    KCHECK_EQ(info.mode, 0644);
+    KCHECK_EQ(info.uid, 0);
+    KCHECK_EQ(info.links, 1);
+    KCHECK_EQ(write_path(MOUNT "/empty", "", 0), 0);
+    KCHECK_EQ(vfs_stat(MOUNT "/empty", &info), 0);
+    KCHECK_EQ(info.size, 0);
+
+    /* Holes, and a file past 4 GiB. */
+    KCHECK_EQ(write_at(MOUNT "/sparse", (5ull << 30) + 1, "end", 3), 3);
+    KCHECK_EQ(write_at(MOUNT "/sparse", (4ull << 30) - 3, "across", 6), 6);
+    KCHECK_EQ(write_at(MOUNT "/sparse", 5000, "x", 1), 1);
+    KCHECK_EQ(read_at(MOUNT "/sparse", (4ull << 30) - 3, buf, 6), 6);
+    KCHECK_EQ(memcmp(buf, "across", 6), 0);
+    KCHECK_EQ(read_at(MOUNT "/sparse", 4000, buf, 1000), 1000);
+    KCHECK(buf[0] == 0 && buf[999] == 0);
+    KCHECK_EQ(vfs_stat(MOUNT "/sparse", &info), 0);
+    KCHECK_EQ(info.size, (5ull << 30) + 4);
+
+    /* A deep extent tree: every other block written (none merge). */
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open(MOUNT "/frag", FILE_WRITE | FILE_CREATE, &f), 0);
+    for (uint32_t i = 0; i < 1200; i++) {
+        fill(buf, 64, 9, i * 2048ull);
+        vfs_seek(f, (int64_t)i * 2048, 0);
+        if (vfs_write(f, buf, 64) != 64)
+            break;
+    }
+    /* Cut, grown again: the cut part reads as zeros. */
+    KCHECK_EQ(vfs_truncate(f, 600 * 2048 + 10), 0);
+    KCHECK_EQ(vfs_truncate(f, 900 * 2048), 0);
+    vfs_close(f);
+    KCHECK_EQ(read_at(MOUNT "/frag", 599 * 2048, buf, 64), 64);
+    KCHECK(matches(buf, 64, 9, 599 * 2048));
+    KCHECK_EQ(read_at(MOUNT "/frag", 600 * 2048, buf, 64), 64);
+    KCHECK(matches(buf, 10, 9, 600 * 2048) && buf[10] == 0 && buf[63] == 0);
+    KCHECK_EQ(read_at(MOUNT "/frag", 700 * 2048, buf, 64), 64);
+    KCHECK(buf[0] == 0);
+
+    /* Folders and link counts. */
+    KCHECK_EQ(vfs_mkdir(MOUNT "/d"), 0);
+    KCHECK_EQ(vfs_mkdir(MOUNT "/d/e"), 0);
+    KCHECK_EQ(vfs_mkdir(MOUNT "/d/e"), -EEXIST);
+    KCHECK_EQ(vfs_stat(MOUNT "/d", &info), 0);
+    KCHECK_EQ(info.links, 3);
+    KCHECK_EQ(info.mode, 0755);
+    KCHECK_EQ(vfs_stat(MOUNT, &info), 0);
+    KCHECK_EQ(info.links, 4);                       /* ., .., lost+found, d */
+    for (int i = 0; i < 150; i++) {                 /* a folder of several blocks */
+        char p[80];
+        ksnprintf(p, sizeof p, MOUNT "/d/e/a file with a long name, number %03d", i);
+        KCHECK_EQ(write_path(p, p, 10), 10);
+    }
+    KCHECK_EQ(count_dir(MOUNT "/d/e"), 150);
+    KCHECK_EQ(vfs_rmdir(MOUNT "/d/e"), -ENOTEMPTY);
+
+    /* Rename: in place, across folders, over a file, a folder. */
+    KCHECK_EQ(vfs_rename(MOUNT "/a.bin", MOUNT "/b.bin"), 0);
+    KCHECK_EQ(vfs_rename(MOUNT "/b.bin", MOUNT "/d/b.bin"), 0);
+    KCHECK_EQ(write_path(MOUNT "/c.txt", "cee", 3), 3);
+    KCHECK_EQ(vfs_rename(MOUNT "/c.txt", MOUNT "/d/b.bin"), 0);
+    KCHECK_EQ(read_at(MOUNT "/d/b.bin", 0, buf, 10), 3);
+    KCHECK_EQ(vfs_mkdir(MOUNT "/f"), 0);
+    KCHECK_EQ(vfs_rename(MOUNT "/d/e", MOUNT "/f/e"), 0);
+    KCHECK_EQ(vfs_stat(MOUNT "/d", &info), 0);
+    KCHECK_EQ(info.links, 2);
+    KCHECK_EQ(vfs_stat(MOUNT "/f", &info), 0);
+    KCHECK_EQ(info.links, 3);
+    KCHECK_EQ(vfs_stat(MOUNT "/f/e/a file with a long name, number 042", &info), 0);
+    KCHECK_EQ(vfs_rename(MOUNT "/f", MOUNT "/f/e/inside"), -EINVAL);
+    KCHECK_EQ(vfs_mkdir(MOUNT "/g"), 0);
+    KCHECK_EQ(vfs_rename(MOUNT "/d", MOUNT "/g"), 0);     /* over an empty folder */
+    KCHECK_EQ(vfs_stat(MOUNT "/g/b.bin", &info), 0);
+    KCHECK_EQ(vfs_stat(MOUNT, &info), 0);
+    KCHECK_EQ(info.links, 5);                       /* lost+found, f, g */
+
+    /* Hard and symbolic links. */
+    KCHECK_EQ(vfs_link(MOUNT "/g/b.bin", MOUNT "/hard"), 0);
+    KCHECK_EQ(vfs_stat(MOUNT "/hard", &info), 0);
+    KCHECK_EQ(info.links, 2);
+    KCHECK_EQ(vfs_symlink("g/b.bin", MOUNT "/fast"), 0);
+    char target[FILE_PATH_MAX];
+    memset(target, 'y', 150);
+    memcpy(target + 140, "/../g/b.bin", 12);
+    KCHECK_EQ(vfs_symlink(target, MOUNT "/slow"), 0);
+    char got[FILE_PATH_MAX];
+    KCHECK_EQ(vfs_readlink(MOUNT "/slow", got), 151);
+    KCHECK_STR_EQ(got, target);
+    KCHECK_EQ(read_at(MOUNT "/fast", 0, buf, 10), 3);
+    KCHECK_EQ(vfs_lstat(MOUNT "/fast", &info), 0);
+    KCHECK_EQ(info.type, FILE_TYPE_LINK);
+    KCHECK_EQ(vfs_unlink(MOUNT "/g/b.bin"), 0);
+    KCHECK_EQ(vfs_stat(MOUNT "/hard", &info), 0);
+    KCHECK_EQ(info.links, 1);
+
+    /* Permissions: chmod, chown, and what an ordinary user may do. */
+    KCHECK_EQ(vfs_chmod(MOUNT "/hard", 0600), 0);
+    KCHECK_EQ(vfs_chown(MOUNT "/hard", UID_USER, GID_USERS), 0);
+    KCHECK_EQ(vfs_stat(MOUNT "/hard", &info), 0);
+    KCHECK(info.mode == 0600 && info.uid == UID_USER && info.gid == GID_USERS);
+    KCHECK_EQ(vfs_chmod(MOUNT "/f", 0777), 0);
+    struct cred saved = cred_set_current((struct cred){ UID_USER, GID_USERS });
+    long mine = write_path(MOUNT "/f/mine", "mine", 4);
+    long theirs = write_path(MOUNT "/not-mine", "no", 2);
+    int chmod_theirs = vfs_chmod(MOUNT "/empty", 0666);
+    cred_set_current(saved);
+    KCHECK_EQ(mine, 4);
+    KCHECK_EQ(theirs, -EACCES);
+    KCHECK_EQ(chmod_theirs, -EPERM);
+    KCHECK_EQ(vfs_stat(MOUNT "/f/mine", &info), 0);
+    KCHECK(info.uid == UID_USER && info.gid == GID_USERS);
+
+    /* Deleted while open: still readable, freed when closed. */
+    fill(buf, 200000, 4, 0);
+    KCHECK_EQ(write_path(MOUNT "/doomed", buf, 200000), 200000);
+    uint64_t before = free_bytes();
+    KCHECK_EQ(vfs_open(MOUNT "/doomed", FILE_READ, &f), 0);
+    KCHECK_EQ(vfs_unlink(MOUNT "/doomed"), 0);
+    KCHECK_EQ(vfs_stat(MOUNT "/doomed", &info), -ENOENT);
+    long n = vfs_pread(f, 150000, buf, 1000);
+    bool same = matches(buf, 1000, 4, 150000);
+    vfs_close(f);
+    KCHECK_EQ(n, 1000);
+    KCHECK(same);
+    KCHECK(free_bytes() >= before + 200000);
+
+    /* rmdir; then everything checks out. */
+    KCHECK_EQ(write_path(MOUNT "/g/last", "x", 1), 1);
+    KCHECK_EQ(vfs_rmdir(MOUNT "/g"), -ENOTEMPTY);
+    KCHECK_EQ(vfs_unlink(MOUNT "/g/b.bin"), -ENOENT);
+    KCHECK_EQ(vfs_unlink(MOUNT "/g/last"), 0);
+    KCHECK_EQ(vfs_rmdir(MOUNT "/g"), 0);
+    KCHECK_EQ(vfs_stat(MOUNT, &info), 0);
+    KCHECK_EQ(info.links, 4);
+    KCHECK_EQ(problems(MOUNT), 0);
+    cmd_fsck(MOUNT);            /* the shell's fsck on ext4: prints "No problems found." */
+}
+
+KTEST(ext4_formats_and_writes_every_way)
+{
+    uint8_t *buf = kmalloc(200000);
+    KCHECK(buf != NULL);
+    int err = make_disk(24 * MIB, NULL);
+    if (err == 0)
+        err = mount_it();
+    if (err == 0) {
+        every_operation(ktest_ctx, buf);
+        unmount_it();
+    }
+    /* Mounted again: as it was left. */
+    if (err == 0 && !ktest_ctx->failed) {
+        err = mount_it();
+        if (err == 0) {
+            struct file_info info;
+            KCHECK_EQ(vfs_stat(MOUNT "/sparse", &info), 0);
+            KCHECK_EQ(info.size, (5ull << 30) + 4);
+            KCHECK_EQ(count_dir(MOUNT "/f/e"), 150);
+            KCHECK_EQ(read_at(MOUNT "/f/mine", 0, buf, 10), 4);
+            KCHECK_EQ(problems(MOUNT), 0);
+            unmount_it();
+        }
+    }
+    drop_disk();
+    kfree(buf);
+    KCHECK_EQ(err, 0);
+}
+
+/* ----------------------------------------------------- running out -- */
+
+static void run_out(struct ktest_context *ktest_ctx, uint8_t *buf)
+{
+    uint64_t at_start = free_bytes();
+    /* Space: a write stops short (or -ENOSPC), and nothing breaks. */
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open(MOUNT "/filler", FILE_WRITE | FILE_CREATE, &f), 0);
+    memset(buf, 0x5A, 65536);
+    long n;
+    uint64_t total = 0;
+    while ((n = vfs_write(f, buf, 65536)) > 0)
+        total += (uint64_t)n;
+    vfs_close(f);
+    KCHECK_EQ(n, -ENOSPC);
+    KCHECK(total > 5 * MIB);
+    KCHECK_EQ(write_path(MOUNT "/one-more", "x", 1), -ENOSPC);
+    KCHECK_EQ(problems(MOUNT), 0);
+    KCHECK_EQ(vfs_unlink(MOUNT "/filler"), 0);
+    KCHECK_EQ(free_bytes(), at_start);
+    /* Inodes. */
+    KCHECK_EQ(vfs_mkdir(MOUNT "/many"), 0);
+    int made = 0, err = 0;
+    while (made < 10000) {
+        char p[64];
+        ksnprintf(p, sizeof p, MOUNT "/many/%d", made);
+        if ((err = (int)write_path(p, "", 0)) < 0)
+            break;
+        made++;
+    }
+    KCHECK_EQ(err, -ENOSPC);
+    KCHECK(made > 1000);
+    KCHECK_EQ(vfs_mkdir(MOUNT "/no-room"), -ENOSPC);
+    KCHECK_EQ(problems(MOUNT), 0);
+    for (int i = 0; i < made; i++) {
+        char p[64];
+        ksnprintf(p, sizeof p, MOUNT "/many/%d", i);
+        KCHECK_EQ(vfs_unlink(p), 0);
+    }
+    KCHECK_EQ(vfs_rmdir(MOUNT "/many"), 0);
+    KCHECK_EQ(free_bytes(), at_start);
+    KCHECK_EQ(problems(MOUNT), 0);
+}
+
+KTEST(ext4_runs_out_of_space_and_inodes_cleanly)
+{
+    uint8_t *buf = kmalloc(65536);
+    KCHECK(buf != NULL);
+    int err = make_disk(8 * MIB, NULL);
+    if (err == 0)
+        err = mount_it();
+    if (err == 0) {
+        run_out(ktest_ctx, buf);
+        unmount_it();
+    }
+    drop_disk();
+    kfree(buf);
+    KCHECK_EQ(err, 0);
+}
+
+/* ------------------------------------------ the journal after a crash -- */
+
+/* The disk as it is below the cache: what a crash would leave. */
+static uint8_t *snapshot(uint64_t bytes)
+{
+    uint8_t *image = kmalloc(bytes);
+    if (image == NULL)
+        return NULL;
+    block_sync(disk);
+    const struct block_ops *ops = saved_ops != NULL ? saved_ops : disk->ops;
+    if (ops->read(disk, 0, bytes / SECTOR_SIZE, image) < 0) {
+        kfree(image);
+        return NULL;
+    }
+    return image;
+}
+
+/* Where the journal starts (the superblock's copy of its map). */
+static uint64_t journal_block(const uint8_t *image)
+{
+    uint32_t start;
+    memcpy(&start, image + 1024 + 0x10C + 12 + 8, 4);
+    return start;
+}
+
+/* The journal's superblock checksum (jbd2: CRC-32C seeded with ~0 over
+ * its 1024 bytes, the checksum field zero; stored big-endian at 0xFC),
+ * made right again after a change. */
+static void reseal_journal(uint8_t *jsb)
+{
+    memset(jsb + 0xFC, 0, 4);
+    uint32_t c = crc32c_raw(~0u, jsb, 1024);
+    jsb[0xFC] = (uint8_t)(c >> 24);
+    jsb[0xFD] = (uint8_t)(c >> 16);
+    jsb[0xFE] = (uint8_t)(c >> 8);
+    jsb[0xFF] = (uint8_t)c;
+}
+
+static void journal_cases(struct ktest_context *ktest_ctx, uint8_t *crashed, uint64_t bytes)
+{
+    struct fs_info fsi;
+    char why[120];
+    /* As it was: replayed, the file there. */
+    KCHECK_EQ(make_disk(bytes, crashed), 0);
+    KCHECK_EQ(mount_it(), 0);
+    KCHECK_EQ(vfs_statfs(MOUNT, &fsi), 0);
+    KCHECK_EQ(fsi.read_only, 0);
+    uint8_t buf[32];
+    KCHECK_EQ(read_at(MOUNT "/kept.txt", 0, buf, sizeof buf), 17);
+    KCHECK_EQ(memcmp(buf, "committed, synced", 17), 0);
+    KCHECK_EQ(problems(MOUNT), 0);
+    unmount_it();
+    drop_disk();
+
+    /* A journal with a feature we don't know: read-only, and why. */
+    uint64_t j = journal_block(crashed) * 1024;
+    crashed[j + 0x28 + 1] |= 0x80;      /* an unknown incompat bit */
+    reseal_journal(crashed + j);        /* with a right checksum: only the bit is wrong */
+    KCHECK_EQ(make_disk(bytes, crashed), 0);
+    KCHECK_EQ(mount_it(), 0);
+    KCHECK_EQ(vfs_statfs(MOUNT, &fsi), 0);
+    KCHECK_EQ(fsi.read_only, 1);
+    strlcpy(why, ext4_why_read_only(vfs_mounted_at(MOUNT)), sizeof why);
+    unmount_it();
+    drop_disk();
+    crashed[j + 0x28 + 1] &= (uint8_t)~0x80;
+    reseal_journal(crashed + j);
+    KCHECK(strstr(why, "features") != NULL);
+
+    /* A damaged journal (its superblock's checksum wrong): the same. */
+    crashed[j + 0xFC] ^= 1;
+    KCHECK_EQ(make_disk(bytes, crashed), 0);
+    KCHECK_EQ(mount_it(), 0);
+    KCHECK_EQ(vfs_statfs(MOUNT, &fsi), 0);
+    KCHECK_EQ(fsi.read_only, 1);
+    strlcpy(why, ext4_why_read_only(vfs_mounted_at(MOUNT)), sizeof why);
+    unmount_it();
+    drop_disk();
+    KCHECK(strstr(why, "damaged") != NULL);
+}
+
+KTEST(ext4_replays_its_journal_and_refuses_a_damaged_one)
+{
+    const uint64_t bytes = 8 * MIB;
+    uint8_t *crashed = NULL;
+    int err = make_disk(bytes, NULL);
+    if (err == 0)
+        err = mount_it();
+    if (err == 0) {
+        long n = write_path(MOUNT "/kept.txt", "committed, synced", 17);
+        int synced = vfs_sync_path(MOUNT);
+        crashed = snapshot(bytes);      /* the power goes now */
+        unmount_it();
+        KCHECK_EQ(n, 17);
+        KCHECK_EQ(synced, 0);
+    }
+    drop_disk();
+    KCHECK_EQ(err, 0);
+    KCHECK(crashed != NULL);
+    /* It stopped "mounted": needs_recovery is set. */
+    uint32_t incompat;
+    memcpy(&incompat, crashed + 1024 + 0x60, 4);
+    KCHECK(incompat & 0x4);
+    journal_cases(ktest_ctx, crashed, bytes);
+    if (disk != NULL) {
+        unmount_it();
+        drop_disk();
+    }
+    kfree(crashed);
+}
+
+/* --------------------------------------------------------- power cuts -- */
+
+/* The RAM disk's writes stop (silently: the driver can't tell) after a
+ * budget of sectors - the power going at that moment. */
+static uint64_t budget, written;
+static int cut_write(struct block_device *dev, uint64_t lba, size_t count, const void *buffer)
+{
+    if (written + count > budget) {
+        written = budget;
+        return 0;
+    }
+    written += count;
+    return saved_ops->write(dev, lba, count, buffer);
+}
+static struct block_ops cut_ops;
+
+static void wrap_disk(uint64_t limit)
+{
+    saved_ops = disk->ops;
+    cut_ops = *saved_ops;
+    cut_ops.write = cut_write;
+    disk->ops = &cut_ops;
+    budget = limit;
+    written = 0;
+}
+
+/* Some of everything, synced now and then as the flusher would. */
+static void workload(uint8_t *buf)
+{
+    vfs_mkdir(MOUNT "/w");
+    for (int i = 0; i < 30; i++) {
+        char p[64];
+        ksnprintf(p, sizeof p, MOUNT "/w/file %02d", i);
+        fill(buf, 500 + 700 * i, (uint32_t)i, 0);
+        write_path(p, buf, 500 + 700 * i);
+        if (i % 6 == 5)
+            vfs_sync_path(MOUNT);
+    }
+    struct vfs_file *open_deleted = NULL;
+    vfs_open(MOUNT "/w/file 03", FILE_READ, &open_deleted);
+    vfs_unlink(MOUNT "/w/file 03");
+    vfs_mkdir(MOUNT "/w/sub");
+    for (int i = 0; i < 30; i += 3) {
+        char a[64], b[64];
+        ksnprintf(a, sizeof a, MOUNT "/w/file %02d", i);
+        ksnprintf(b, sizeof b, MOUNT "/w/sub/moved %02d", i);
+        vfs_rename(a, b);
+    }
+    vfs_sync_path(MOUNT);
+    struct vfs_file *f;
+    if (vfs_open(MOUNT "/frag", FILE_WRITE | FILE_CREATE, &f) == 0) {
+        for (int i = 0; i < 200; i++) {
+            vfs_seek(f, (int64_t)i * 2048, 0);
+            vfs_write(f, "piece", 5);
+        }
+        vfs_truncate(f, 50 * 2048);
+        vfs_close(f);
+    }
+    vfs_link(MOUNT "/frag", MOUNT "/w/frag-again");
+    vfs_symlink("../frag", MOUNT "/w/link");
+    vfs_sync_path(MOUNT);
+    vfs_unlink(MOUNT "/frag");
+    vfs_unlink(MOUNT "/w/frag-again");
+    for (int i = 1; i < 30; i += 2) {
+        char p[64];
+        ksnprintf(p, sizeof p, MOUNT "/w/file %02d", i);
+        vfs_unlink(p);
+    }
+    vfs_sync_path(MOUNT);
+    if (open_deleted != NULL)
+        vfs_close(open_deleted);
+}
+
+/* Mount what the cut left: replayed, readable, and clean. */
+static void after_cut(struct ktest_context *ktest_ctx, uint8_t *image, uint64_t bytes,
+                      uint8_t *buf)
+{
+    KCHECK_EQ(make_disk(bytes, image), 0);
+    KCHECK_EQ(mount_it(), 0);
+    struct fs_info fsi;
+    KCHECK_EQ(vfs_statfs(MOUNT, &fsi), 0);
+    KCHECK_EQ(fsi.read_only, 0);
+    KCHECK_EQ(problems(MOUNT), 0);
+    /* What is there reads whole. */
+    for (int i = 0; i < 30; i++) {
+        char p[64];
+        ksnprintf(p, sizeof p, MOUNT "/w/file %02d", i);
+        long n = read_at(p, 0, buf, 30000);
+        if (n == -ENOENT)
+            continue;
+        KCHECK(n >= 0);
+    }
+    KCHECK(count_dir(MOUNT "/w") >= 0 || count_dir(MOUNT "/w") == -ENOENT);
+    unmount_it();
+}
+
+KTEST(ext4_survives_power_cuts)
+{
+    const uint64_t bytes = 8 * MIB;
+    uint8_t *buf = kmalloc(30000);
+    uint8_t *base = NULL;
+    KCHECK(buf != NULL);
+    /* A fresh volume, kept as it is. */
+    int err = make_disk(bytes, NULL);
+    if (err == 0)
+        base = snapshot(bytes);
+    /* Its writes counted, whole. */
+    if (err == 0 && base != NULL) {
+        wrap_disk(UINT64_MAX);
+        err = mount_it();
+        if (err == 0) {
+            workload(buf);
+            unmount_it();
+        }
+    }
+    drop_disk();
+    uint64_t total = written;
+    KCHECK_EQ(err, 0);
+    KCHECK(base != NULL && total > 0);
+    const int cuts = 24;
+    for (int c = 1; c <= cuts && !ktest_ctx->failed; c++) {
+        uint64_t cut = total * (uint64_t)c / (cuts + 1);
+        KCHECK_EQ(make_disk(bytes, base), 0);
+        wrap_disk(cut);
+        err = mount_it();
+        if (err == 0) {
+            workload(buf);
+            unmount_it();
+        }
+        uint8_t *left = snapshot(bytes);
+        drop_disk();
+        KCHECK(left != NULL);
+        after_cut(ktest_ctx, left, bytes, buf);
+        if (disk != NULL) {
+            unmount_it();
+            drop_disk();
+        }
+        kfree(left);
+    }
+    kfree(base);
+    kfree(buf);
+}

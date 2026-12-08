@@ -661,6 +661,39 @@ doesn't know, is not mounted. Tested on volumes Linux's own tools made
 (the disk must be unchanged after the run) and on damaged ones built in
 the test; fuzzed. Step 3 is writing, with the journal.
 
+**Writing ext4 (Stage F step 3, December 2026).** ext4 is written, through
+its jbd2 journal, as Linux writes it: `ext4_alloc.c` (bitmaps, group
+descriptors and their checksums, lazy groups, extent trees that grow,
+split and shrink, the orphan list), `ext4_write.c` (create, write with
+holes and past 4 GiB, truncate, unlink, mkdir, rmdir, rename with `..`
+and link counts, hard and symbolic links, chmod, chown), `ext4_journal.c`
+(transactions of metadata blocks kept in memory, committed at safe
+points with descriptor, revoke and commit blocks and checksum v3;
+file data written first, as data=ordered; checkpointing; replay at
+mount in Linux's three passes; freed blocks reused only after their
+commit), `ext4_mkfs.c` (`format --ext4`) and `ext4_fsck.c` (`fsck`,
+a check that only reads). Decisions: an htree folder loses its index at
+its first change (the index blocks become ordinary entry blocks and the
+INDEX flag is cleared; Linux reads it the same and rebuilds an index
+when `e2fsck -D` runs); inline files and folders become extent-mapped at
+their first change; files mapped by ext2/ext3 block maps are not
+written (`-EROFS`). Read-only, with the reason in the log and the
+shell: ext2, ext3, a volume with errors or an orphan_file still holding
+inodes, a damaged journal or one with unknown features, quotas,
+bigalloc, meta_bg, MMP, casefolding, ea_inode, fast_commit. The usual
+device gates stay (USB with `usbdisk=rw`, never the NVMe SSD, never the
+boot stick's partitions). Tested in QEMU (every operation, permissions,
+ENOSPC for space and inodes, deep extent trees, an htree folder, files
+deleted while open, journal replay, 24 power cuts on a RAM disk that
+stops writing), on volumes Linux made (`e2fsck -fn` and `debugfs` after
+the run) and on the host (`make ext4-host-check`: hundreds of power cuts,
+each replayed by Kovalen and by Linux and checked by `e2fsck`). Not yet:
+the htree index kept up to date, the orphan_file feature (the classic
+orphan list is used), access times, `mkfs` with flex_bg and a resize
+inode. Homes stay on FAT32 until step 5 (homes on ext4, inside the S8
+encryption), which can now build on this: it needs `format --ext4` on
+the encrypted device and the security store moved to an ext4 volume.
+
 **After Stage F: a persistent partition, and installing apps (owner's
 decisions, December 2026).** Simple like the Mac, robust, no back doors.
 1. *The partition.* The ISO is built with free partition-table slots

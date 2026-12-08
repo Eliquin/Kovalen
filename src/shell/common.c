@@ -15,6 +15,7 @@
 #include "sched/thread.h"
 #include "drivers/screen.h"
 #include "block/block.h"
+#include "fs/ext4.h"
 
 /* The console's shell. Terminal windows' are made by shell_terminal_main
  * (shell.c). */
@@ -272,6 +273,23 @@ bool shell_volume_of(const char *path, char *out)
     return found;
 }
 
+/* An ext4 volume's own reason for staying read-only (fs/ext4.h). */
+struct ext4_reason {
+    char *out;
+    size_t size;
+};
+
+static int copy_ext4_reason(struct filesystem *fs, void *arg)
+{
+    struct ext4_reason *r = arg;
+    const char *why = fs->type != NULL && strcmp(fs->type, "ext4") == 0
+                          ? ext4_why_read_only(fs) : "";
+    if (why[0] == '\0')
+        return -ENOENT;
+    ksnprintf(r->out, r->size, "Kovalen doesn't write this ext4 volume: %s", why);
+    return 0;
+}
+
 /* Why the volume `path` is on can't be written. */
 static void read_only_why(const char *path, char *out, size_t size)
 {
@@ -303,10 +321,16 @@ static void read_only_why(const char *path, char *out, size_t size)
             return;
         }
     }
-    if (strcmp(info.type, "ntfs") == 0 || strcmp(info.type, "ext4") == 0)
-        ksnprintf(out, size, "Kovalen reads %s volumes but doesn't write them",
-                  strcmp(info.type, "ntfs") == 0 ? "NTFS" : "ext4");
-    else if (strcmp(info.type, "bootfs") == 0)
+    struct ext4_reason ext4 = { out, size };
+    if (strcmp(info.type, "ntfs") == 0)
+        strlcpy(out, "Kovalen reads NTFS volumes but doesn't write them", size);
+    else if (strcmp(info.type, "ext4") == 0) {
+        /* ext4 is written, except what its driver turned down at mount
+         * (ext2, ext3, errors, features it doesn't know): it says why. */
+        if (vfs_with_filesystem(path, copy_ext4_reason, &ext4) < 0)
+            strlcpy(out, "this ext4 volume was mounted read-only ('log problems' says why)",
+                    size);
+    } else if (strcmp(info.type, "bootfs") == 0)
         strlcpy(out, "it holds the files Kovalen started with, which never change", size);
     else if (strcmp(info.type, "exfat") == 0)
         strlcpy(out, "this exFAT volume uses something Kovalen doesn't write, or wasn't "

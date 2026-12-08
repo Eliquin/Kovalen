@@ -30,6 +30,7 @@
 #include "shell/power.h"
 #include "fs/vfs.h"
 #include "fs/fat.h"
+#include "fs/ext4.h"
 #include "fs/storage.h"
 #include "block/block.h"
 #include "drivers/pci.h"
@@ -1271,7 +1272,7 @@ static bool anything_mounted(struct block_device *dev)
     return mounted;
 }
 
-static bool format_claimed(struct block_device *dev, const char *label,
+static bool format_claimed(struct block_device *dev, const char *label, bool ext4,
                            char formatted[BLOCK_NAME_MAX]);
 
 void cmd_format(const char *args)
@@ -1279,11 +1280,23 @@ void cmd_format(const char *args)
     char line[SHELL_LINE_MAX];
     const char *words[MAX_WORDS];
     int count = words_of(args, line, words, "format");
+    /* "--ext4" anywhere: Linux's file system instead of FAT32. */
+    bool ext4 = false;
+    for (int i = 0; i < count; i++)
+        if (strcmp(words[i], "--ext4") == 0) {
+            ext4 = true;
+            for (int j = i; j + 1 < count; j++)
+                words[j] = words[j + 1];
+            count--;
+            i--;
+        }
     if (count < 1 || count > 2) {
         if (count >= 0)
-            kprintf("Usage: format <device> [label]   e.g. 'format sata1 DATA'\n"
+            kprintf("Usage: format [--ext4] <device> [label]   e.g. 'format sata1 DATA'\n"
                     "  A whole disk gets one partition covering it, formatted FAT32\n"
-                    "  (readable by Windows); a partition (sata1p1) is formatted as is.\n");
+                    "  (readable by Windows); a partition (sata1p1) is formatted as is.\n"
+                    "  --ext4 makes Linux's ext4 instead (with a journal; Windows can't\n"
+                    "  read it).\n");
         return;
     }
     /* The checks, and what the question shows, with the storage lock
@@ -1343,7 +1356,7 @@ void cmd_format(const char *args)
         return;
     }
     char formatted[BLOCK_NAME_MAX];
-    bool done = format_claimed(dev, count == 2 ? words[1] : "KOVALEN", formatted);
+    bool done = format_claimed(dev, count == 2 ? words[1] : "KOVALEN", ext4, formatted);
     block_unclaim(disk);
     block_put(dev);
     /* Mounted by name: once unclaimed, a USB stick may be gone. */
@@ -1353,7 +1366,7 @@ void cmd_format(const char *args)
 
 /* cmd_format's work, with the disk claimed. True with the formatted
  * device's name in `formatted`, or false (the reason printed). */
-static bool format_claimed(struct block_device *dev, const char *label,
+static bool format_claimed(struct block_device *dev, const char *label, bool ext4,
                            char formatted[BLOCK_NAME_MAX])
 {
     struct block_device *target = dev;
@@ -1375,11 +1388,11 @@ static bool format_claimed(struct block_device *dev, const char *label,
     } else {
         block_hold(target);
     }
-    kprintf("Formatting %s as FAT32...\n", target->name);
-    int err = fat_format(target, label);
+    kprintf("Formatting %s as %s...\n", target->name, ext4 ? "ext4" : "FAT32");
+    int err = ext4 ? ext4_format(target, label) : fat_format(target, label);
     if (err == -ENOSPC)
-        kprintf("format: %s is too small for FAT32 (it needs at least 33 MiB)\n",
-                target->name);
+        kprintf("format: %s is too small for %s (it needs at least %s)\n", target->name,
+                ext4 ? "ext4" : "FAT32", ext4 ? "4 MiB" : "33 MiB");
     else if (err < 0)
         complain("format", target->name, err);
     else
@@ -1391,16 +1404,57 @@ static bool format_claimed(struct block_device *dev, const char *label,
 /* ---------------------------------------------------------------- fsck -- */
 
 struct fsck_request {
-    bool                    repair;
-    struct fat_check_report report;
+    bool                     repair;
+    bool                     ext4;      /* set by run_check: ext4_report holds it */
+    struct fat_check_report  report;
+    struct ext4_check_report ext4_report;
 };
 
 static int run_check(struct filesystem *fs, void *arg)
 {
     struct fsck_request *request = arg;
+    if (fs->type != NULL && strcmp(fs->type, "ext4") == 0) {
+        /* ext4: a check that only reads (fs/ext4_fsck.c); repairs are
+         * e2fsck's, in Linux. */
+        request->ext4 = true;
+        return ext4_check(fs, &request->ext4_report);
+    }
     if (!fat_is_fat(fs))
         return -ENODEV;
     return fat_check(fs, request->repair, &request->report);
+}
+
+/* What ext4_check found, for people. */
+static void show_ext4_report(const struct ext4_check_report *r, bool repair)
+{
+    kprintf("  %u folders, %u files; %lu blocks used, %lu free; %lu inodes free\n",
+            r->folders, r->inodes - r->folders, r->used_blocks, r->free_blocks,
+            r->free_inodes);
+    if (r->bad_inodes)
+        kprintf("  %u damaged file(s) or folder(s)\n", r->bad_inodes);
+    if (r->bad_blocks)
+        kprintf("  %u block number(s) outside the volume\n", r->bad_blocks);
+    if (r->claimed_twice)
+        kprintf("  %u block(s) owned twice (cross-linked)\n", r->claimed_twice);
+    if (r->used_but_free)
+        kprintf("  %u block(s) in use but marked free\n", r->used_but_free);
+    if (r->lost_blocks)
+        kprintf("  %u block(s) marked used that nothing owns\n", r->lost_blocks);
+    if (r->bad_counts)
+        kprintf("  %u wrong free or block count(s)\n", r->bad_counts);
+    if (r->bad_links)
+        kprintf("  %u wrong link count(s)\n", r->bad_links);
+    if (r->bad_entries)
+        kprintf("  %u bad folder entr(y/ies)\n", r->bad_entries);
+    if (r->has_errors)
+        kprintf("  Linux marked this volume as having errors\n");
+    if (r->problems == 0 && !r->has_errors)
+        kprintf("  No problems found.%s\n",
+                r->was_dirty ? " (It wasn't unmounted cleanly last time.)" : "");
+    else
+        kprintf("  Kovalen only checks ext4; repair it in Linux with 'e2fsck -f'.\n");
+    if (repair)
+        kprintf("  (Nothing was repaired: Kovalen doesn't repair ext4.)\n");
 }
 
 void cmd_fsck(const char *args)
@@ -1428,7 +1482,11 @@ void cmd_fsck(const char *args)
         err = vfs_with_filesystem(path, run_check, &request);
     }
     if (err == -EINVAL || err == -ENODEV) {
-        kprintf("fsck: %s is not a mounted FAT32 or exFAT volume\n", where);
+        kprintf("fsck: %s is not a mounted FAT32, exFAT or ext4 volume\n", where);
+        return;
+    }
+    if (err == -EFBIG && request.ext4) {
+        kprintf("fsck: %s is too big for Kovalen's ext4 check; use e2fsck in Linux\n", where);
         return;
     }
     if (err == -EBUSY) {
@@ -1437,6 +1495,10 @@ void cmd_fsck(const char *args)
     }
     if (err < 0) {
         complain("fsck", where, err);
+        return;
+    }
+    if (request.ext4) {
+        show_ext4_report(&request.ext4_report, request.repair);
         return;
     }
     struct fat_check_report *r = &request.report;
