@@ -874,9 +874,20 @@ KTEST(exfat_fsck_repair_clears_the_dirty_flag)
     disk->bus = BLOCK_BUS_MEMORY;
     KCHECK(mounted_read_only());
     KCHECK(boot_flags() & 2);
+    /* The reason shown is a copy, taken while the device was held: a
+     * stick pulled out right after takes its own text with it. */
     disk->read_only = true;
+    strlcpy(disk->read_only_reason, "started without the boot option usbdisk=rw",
+            sizeof disk->read_only_reason);
+    static char said[512];
+    kprintf_capture(said, sizeof said);
     cmd_fsck("ktexfatw --repair");
+    kprintf_capture(NULL, 0);
     disk->read_only = false;
+    disk->read_only_reason[0] = '\0';
+    KCHECK(strstr(said, "fsck: can't repair ktexfatw: started without the boot option "
+                        "usbdisk=rw\n") != NULL);
+    KCHECK(strstr(said, "Repairing") == NULL);
     KCHECK(mounted_read_only());
     KCHECK(boot_flags() & 2);
 
