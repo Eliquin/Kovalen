@@ -25,6 +25,7 @@
 #include "proc/process.h"
 #include "proc/object.h"
 #include "proc/uaccess.h"
+#include "proc/signal.h"
 #include "sched/thread.h"
 #include "sched/poll.h"
 #include "sync/futex.h"
@@ -217,10 +218,19 @@ int64_t sys_futex(uint64_t op, uint64_t address, uint64_t a, uint64_t b, uint64_
     struct process *p = process_current();
     struct address_space *space = process_address_space(p);
     switch (op) {
-    case FUTEX_WAIT:
+    case FUTEX_WAIT: {
         if (a > UINT32_MAX)
             return -EINVAL;
-        return futex_wait(space, (uintptr_t)address, (uint32_t)a, deadline_from_ms(b));
+        /* Restarted after a handler (SIGNAL_RESTART, K98)? Then until the
+         * deadline the first call computed: only the time that was left. */
+        uint64_t deadline;
+        if (!signal_restart_deadline(&deadline))
+            deadline = deadline_from_ms(b);
+        int64_t result = futex_wait(space, (uintptr_t)address, (uint32_t)a, deadline);
+        if (result == -EINTR)
+            signal_note_restart_deadline(deadline);
+        return result;
+    }
     case FUTEX_WAKE:
         return futex_wake(space, (uintptr_t)address, a > UINT32_MAX ? UINT32_MAX : (uint32_t)a);
     default:

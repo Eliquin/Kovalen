@@ -13,6 +13,10 @@
  *   - makes the thread stop at process_return_to_user_check on its way
  *     back to the program, where signal_deliver runs. A thread running
  *     program code on another CPU is interrupted (an IPI) to get there.
+ * A pending bit is the first delivery of its signal; more of the same
+ * sent before it is taken wait in the process's queue (K98), each with
+ * its own info, in records from a fixed pool capped per process and per
+ * user - full, they merge with the pending one.
  *
  * DELIVERING (signal_deliver)
  * On the way back to the program the kernel holds the program's complete
@@ -31,8 +35,18 @@
  * at all (the signal turned out to be ignored): the frame's instruction
  * pointer is moved back over the 2-byte `syscall` instruction and rax gets
  * the call number again - the arguments are still in their registers.
+ * The handler runs first and makes calls of its own, so the restart is
+ * remembered by that instruction's address and stack pointer, armed by
+ * the SIGNAL_RETURN that goes back there: only then does the call find
+ * the deadline its first try computed (a sleep, a futex wait).
+ *
+ * THE ALTERNATE STACK (K96)
+ * push_frame builds the frame at the top of the thread's alternate stack
+ * for a SIGNAL_ONSTACK handler, unless the interrupted rsp is on that
+ * stack already - then below it, like any nested handler.
  *
  * LOCK ORDER: process lock (process.c) -> a process's signal lock ->
+ * the signal queue's pool lock; a process's signal lock ->
  * the scheduler's lock. Nothing here sleeps under a lock.
  */
 #ifndef PROC_SIGNAL_H
@@ -82,11 +96,21 @@ int  signal_polite_stop(struct process *p, int64_t sender_pid);   /* 0 or -ESRCH
 /* Is a kill after a polite stop still due for `p` (for the tests)? */
 bool signal_stop_pending(struct process *p);
 
-/* Called by process_exit: `p` is ending (forget its polite stop). */
+/* Called by process_exit: `p` is ending (forget its polite stop and its
+ * queued signals). */
 void signal_process_exiting(struct process *p);
-/* Called by the process code with the process lock held when a thread
- * of `p` has left it: the signals it would have taken go to another. */
-void signal_thread_left_locked(struct process *p);
+/* Called as p's descriptor is freed: its queued signals go back to the
+ * pool (K98). Safe with interrupts off. */
+void signal_process_free(struct process *p);
+/* Called by the process code with the process lock held when thread
+ * `gone` of `p` has left it: the signals it would have taken go to
+ * another (unless p is ending), and what was queued for it alone goes. */
+void signal_thread_left_locked(struct process *p, struct thread *gone);
+
+/* K98, for the tests: deliveries queued behind a pending bit, for `p`
+ * and for all the programs of user `uid`. */
+size_t signal_queued_count(struct process *p);
+size_t signal_queued_user_count(uint32_t uid);
 
 /* On the way back to the program (process_return_to_user_check), with
  * interrupts on and nothing locked: deliver what is pending. May end the

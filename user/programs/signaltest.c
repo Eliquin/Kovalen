@@ -15,6 +15,11 @@
  *   - faults (K95): a NULL read, a divide by zero, ud2 and int3 reach
  *     SIGSEGV/SIGFPE/SIGILL/SIGTRAP handlers, which move rip on; a fault
  *     with SIGSEGV ignored, or again inside its own handler, still crashes
+ *   - queuing (K98): two SIGCHLDs with their own children, a thread's
+ *     signal three times, a full queue merging; a restarted futex wait
+ *     times out when the first call would have
+ *   - the alternate stack (K96): refusals, handlers on it (nested ones
+ *     further down), a stack overflow caught there
  *
  * With no argument it runs all of these; exit code = failed checks. The
  * other modes are helpers for the tests above and for the kernel tests
@@ -27,6 +32,12 @@
  *   ctrlc       catch SIGINT twice, then exit 0 (termtest presses Ctrl+C)
  *   segvignored ignore SIGSEGV, then read address 0 (must still crash)
  *   segvtwice   a SIGSEGV handler that itself reads address 0 (crashes)
+ *   stackoverflow  recurse forever; a SIGSEGV handler on the alternate
+ *               stack sends the program on: exit 0
+ *   stacknoalt  the same without an alternate stack (crashes)
+ *   queueorder  SIGUSR1 blocked until a SIGUSR2; then exit with how many
+ *               SIGUSR1s came (-1: not from senders 101, 102... in order)
+ *   blockall    block every signal, handle SIGUSR2 (as "ready"), wait
  */
 #include "kovalen.h"
 
@@ -246,9 +257,9 @@ static void test_mask(void)
     uint64_t pending = 0;
     CHECK(signal_pending(&pending) == 0, "pending");
     CHECK(pending & SIGNAL_BIT(SIGUSR1), "not pending: %lx", (unsigned long)pending);
-    /* Unblocking delivers it as the call returns - once (not queued). */
+    /* Unblocking delivers both as the call returns (queued, K98). */
     CHECK(signal_mask(SIGNAL_UNBLOCK, SIGNAL_BIT(SIGUSR1), NULL) == 0, "unblock");
-    CHECK(handled[SIGUSR1] == 1, "after unblocking it ran %d times", handled[SIGUSR1]);
+    CHECK(handled[SIGUSR1] == 2, "after unblocking it ran %d times", handled[SIGUSR1]);
     CHECK(signal_pending(&pending) == 0 && !(pending & SIGNAL_BIT(SIGUSR1)), "still pending");
 
     /* SIGKILL can't be blocked: the mask just doesn't take it. */
@@ -346,6 +357,23 @@ static void test_eintr_and_restart(void)
     CHECK(word == 1, "the futex returned before it was woken");
     CHECK(handled[SIGUSR1] == 1, "the handler ran %d times", handled[SIGUSR1]);
     poke.futex = NULL;
+
+    /* ... and a restarted futex wait times out when the FIRST call would
+     * have (K98): 300 ms in, a handler; 600 ms after the start, -ETIMEDOUT
+     * - not 600 ms after the restart (900). */
+    word = 0;
+    handled[SIGUSR1] = 0;
+    poke.delay_ms = 300;
+    t = poke_main(&poke);
+    start = uptime_ms();
+    r = futex_wait(&word, 0, 600);
+    took = uptime_ms() - start;
+    thread_join(t, NULL);
+    poke.delay_ms = 50;
+    CHECK(r == -ETIMEDOUT, "restarted futex_wait with a timeout gave %d", r);
+    CHECK(took >= 590 && took < 850, "restarted futex_wait took %lu ms (the remaining time: "
+          "about 600)", (unsigned long)took);
+    CHECK(handled[SIGUSR1] == 1, "the handler ran %d times", handled[SIGUSR1]);
 
     /* pipe read: -EINTR... */
     int ends[2];
@@ -474,7 +502,289 @@ static void test_refusals(void)
     CHECK(syscall2(SYS_SIGNAL, SIGNAL_RETURN, 0) == -EINVAL, "a stray SIGNAL_RETURN");
 }
 
+/* ---- queued signals (K98) ---------------------------------------------- */
+
+#define SEEN_MAX 8
+static volatile int seen_count;
+static volatile int64_t seen_pid[SEEN_MAX];
+static volatile int seen_status[SEEN_MAX], seen_code[SEEN_MAX];
+
+static void recording_handler(int sig, struct signal_info *info, struct signal_context *context)
+{
+    (void)context;
+    handled[sig]++;
+    int i = seen_count;
+    if (i < SEEN_MAX) {
+        seen_pid[i] = sig == SIGCHLD ? info->child_pid : info->sender_pid;
+        seen_status[i] = info->status;
+        seen_code[i] = info->code;
+        seen_count = i + 1;
+    }
+}
+
+static void test_queue(void)
+{
+    /* Two children end while SIGCHLD is blocked: two deliveries, each
+     * with its own child's pid and exit code. */
+    CHECK(signal_handle(SIGCHLD, recording_handler, 0) == 0, "signal_handle");
+    handled[SIGCHLD] = 0;
+    seen_count = 0;
+    uint64_t old;
+    CHECK(signal_mask(SIGNAL_BLOCK, SIGNAL_BIT(SIGCHLD), &old) == 0, "block");
+    const char *exit3[] = { "signaltest", "exit", "3" };
+    const char *exit5[] = { "signaltest", "exit", "5" };
+    int64_t a = spawn("signaltest", exit3, 3), b = spawn("signaltest", exit5, 3);
+    CHECK(a > 0 && b > 0, "spawn: %ld %ld", (long)a, (long)b);
+    int code = 0;
+    wait_child(a, &code);
+    wait_child(b, &code);
+    CHECK(handled[SIGCHLD] == 0, "a blocked SIGCHLD ran");
+    CHECK(signal_mask(SIGNAL_SETMASK, old, NULL) == 0, "unblock");
+    CHECK(handled[SIGCHLD] == 2, "SIGCHLD ran %d times, not 2", handled[SIGCHLD]);
+    if (seen_count == 2) {
+        int a_first = seen_pid[0] == a;
+        CHECK(seen_pid[a_first ? 0 : 1] == a && seen_pid[a_first ? 1 : 0] == b,
+              "children %ld %ld, not %ld %ld", (long)seen_pid[0], (long)seen_pid[1],
+              (long)a, (long)b);
+        CHECK(seen_status[a_first ? 0 : 1] == 3 && seen_status[a_first ? 1 : 0] == 5,
+              "statuses %d %d", seen_status[0], seen_status[1]);
+    }
+    CHECK(signal_default(SIGCHLD) == 0, "back to the default");
+
+    /* Sent to one thread three times: three deliveries. */
+    CHECK(signal_handle(SIGUSR2, recording_handler, 0) == 0, "signal_handle");
+    handled[SIGUSR2] = 0;
+    seen_count = 0;
+    CHECK(signal_mask(SIGNAL_BLOCK, SIGNAL_BIT(SIGUSR2), NULL) == 0, "block");
+    for (int i = 0; i < 3; i++)
+        CHECK(signal_send_thread(thread_self(), SIGUSR2) == 0, "send_thread");
+    CHECK(signal_mask(SIGNAL_UNBLOCK, SIGNAL_BIT(SIGUSR2), NULL) == 0, "unblock");
+    CHECK(handled[SIGUSR2] == 3, "SIGUSR2 to the thread ran %d times", handled[SIGUSR2]);
+    CHECK(seen_count == 3 && seen_code[2] == SIGNAL_FROM_THREAD, "code %d", seen_code[2]);
+    CHECK(signal_default(SIGUSR2) == 0, "back to the default");
+
+    /* The queue is full after SIGNAL_QUEUE_PROCESS: what comes after merges
+     * with the pending one - still delivered, but not again. */
+    CHECK(signal_handle(SIGUSR1, counting_handler, 0) == 0, "signal_handle");
+    handled[SIGUSR1] = 0;
+    CHECK(signal_mask(SIGNAL_BLOCK, SIGNAL_BIT(SIGUSR1), NULL) == 0, "block");
+    for (int i = 0; i < 1 + SIGNAL_QUEUE_PROCESS + 10; i++)
+        CHECK(signal_send(getpid(), SIGUSR1) == 0, "send %d", i);
+    CHECK(signal_mask(SIGNAL_UNBLOCK, SIGNAL_BIT(SIGUSR1), NULL) == 0, "unblock");
+    CHECK(handled[SIGUSR1] == 1 + SIGNAL_QUEUE_PROCESS, "a full queue: ran %d times, not %d",
+          handled[SIGUSR1], 1 + SIGNAL_QUEUE_PROCESS);
+    uint64_t pending = 0;
+    CHECK(signal_pending(&pending) == 0 && !(pending & SIGNAL_BIT(SIGUSR1)), "still pending");
+    /* It queues again once there is room. */
+    handled[SIGUSR1] = 0;
+    CHECK(signal_mask(SIGNAL_BLOCK, SIGNAL_BIT(SIGUSR1), NULL) == 0, "block");
+    signal_send(getpid(), SIGUSR1);
+    signal_send(getpid(), SIGUSR1);
+    CHECK(signal_mask(SIGNAL_UNBLOCK, SIGNAL_BIT(SIGUSR1), NULL) == 0, "unblock");
+    CHECK(handled[SIGUSR1] == 2, "after the full queue: ran %d times", handled[SIGUSR1]);
+
+    /* Ignoring a signal throws away what is queued of it. */
+    handled[SIGUSR1] = 0;
+    CHECK(signal_mask(SIGNAL_BLOCK, SIGNAL_BIT(SIGUSR1), NULL) == 0, "block");
+    for (int i = 0; i < 4; i++)
+        signal_send(getpid(), SIGUSR1);
+    CHECK(signal_ignore(SIGUSR1) == 0, "signal_ignore");
+    CHECK(signal_handle(SIGUSR1, counting_handler, 0) == 0, "signal_handle");
+    CHECK(signal_mask(SIGNAL_UNBLOCK, SIGNAL_BIT(SIGUSR1), NULL) == 0, "unblock");
+    CHECK(handled[SIGUSR1] == 0, "an ignored queue still ran %d times", handled[SIGUSR1]);
+    CHECK(signal_default(SIGUSR1) == 0, "back to the default");
+}
+
+/* ---- the alternate stack (K96) ----------------------------------------- */
+
+static uint8_t alt_stack[SIGNAL_STACK_SIZE] __attribute__((aligned(16)));
+static volatile uint64_t alt_outer_local, alt_inner_local;
+static volatile int alt_flags_inside, alt_change_inside, alt_canary_ok;
+
+static bool in_alt_stack(uint64_t address)
+{
+    return address >= (uint64_t)(uintptr_t)alt_stack &&
+           address < (uint64_t)(uintptr_t)alt_stack + sizeof alt_stack;
+}
+
+static void inner_alt_handler(int sig, struct signal_info *info, struct signal_context *context)
+{
+    (void)info; (void)context;
+    volatile int local = sig;
+    alt_inner_local = (uint64_t)(uintptr_t)&local;
+}
+
+static void outer_alt_handler(int sig, struct signal_info *info, struct signal_context *context)
+{
+    (void)sig; (void)info; (void)context;
+    volatile uint8_t canary[64];
+    for (int i = 0; i < 64; i++)
+        canary[i] = (uint8_t)(i ^ 0x5a);
+    alt_outer_local = (uint64_t)(uintptr_t)canary;
+    struct signal_stack now;
+    alt_flags_inside = signal_altstack(NULL, &now) == 0 ? (int)now.flags : -1;
+    /* Not while running on it. */
+    struct signal_stack off = { .flags = SIGNAL_STACK_DISABLE };
+    alt_change_inside = signal_altstack(&off, NULL);
+    /* A second signal, also SIGNAL_ONSTACK, arrives as this call returns:
+     * its frame must go below this one, not at the top over it. */
+    signal_send(getpid(), SIGUSR2);
+    int ok = 1;
+    for (int i = 0; i < 64; i++)
+        if (canary[i] != (uint8_t)(i ^ 0x5a))
+            ok = 0;
+    alt_canary_ok = ok;
+}
+
+static void plain_handler(int sig, struct signal_info *info, struct signal_context *context)
+{
+    (void)sig; (void)info; (void)context;
+    volatile int local = 0;
+    alt_outer_local = (uint64_t)(uintptr_t)&local;
+}
+
+static void test_alt_stack(void)
+{
+    struct signal_stack s;
+    CHECK(signal_altstack(NULL, &s) == 0 && s.flags == SIGNAL_STACK_DISABLE,
+          "a new thread has an alternate stack: flags %u", s.flags);
+
+    /* Refusals. */
+    struct signal_stack bad = { .base = (uint64_t)(uintptr_t)alt_stack,
+                                .size = sizeof alt_stack, .flags = 4 };
+    CHECK(signal_altstack(&bad, NULL) == -EINVAL, "unknown flags");
+    bad.flags = 0;
+    bad.size = SIGNAL_STACK_MIN - 1;
+    CHECK(signal_altstack(&bad, NULL) == -ENOMEM, "too small");
+    bad.size = sizeof alt_stack;
+    bad.base = 0;
+    CHECK(signal_altstack(&bad, NULL) == -EINVAL, "base 0");
+    bad.base = 0x00007ffffffff000ull;
+    bad.size = 1ull << 20;
+    CHECK(signal_altstack(&bad, NULL) == -EINVAL, "past the end of user space");
+    bad.base = 0xffff800000000000ull;
+    bad.size = sizeof alt_stack;
+    CHECK(signal_altstack(&bad, NULL) == -EINVAL, "a kernel address");
+    CHECK(syscall3(SYS_SIGNAL, SIGNAL_ALTSTACK, 8, 0) == -EFAULT, "an unreadable new");
+    CHECK(syscall3(SYS_SIGNAL, SIGNAL_ALTSTACK, 0, 8) == -EFAULT, "an unwritable old");
+    CHECK(signal_altstack(NULL, &s) == 0 && s.flags == SIGNAL_STACK_DISABLE,
+          "a refused request changed it");
+
+    /* Set and read back. */
+    struct signal_stack good = { .base = (uint64_t)(uintptr_t)alt_stack,
+                                 .size = sizeof alt_stack, .flags = 0 };
+    CHECK(signal_altstack(&good, &s) == 0, "set the alternate stack");
+    CHECK(s.flags == SIGNAL_STACK_DISABLE, "old flags %u", s.flags);
+    CHECK(signal_altstack(NULL, &s) == 0 && s.flags == 0 && s.base == good.base &&
+          s.size == good.size, "read back: %u %lx %lu", s.flags, (unsigned long)s.base,
+          (unsigned long)s.size);
+
+    /* A SIGNAL_ONSTACK handler runs on it, says so, can't change it, and a
+     * nested one goes further down. */
+    CHECK(signal_handle(SIGUSR1, outer_alt_handler, SIGNAL_ONSTACK) == 0, "signal_handle");
+    CHECK(signal_handle(SIGUSR2, inner_alt_handler, SIGNAL_ONSTACK) == 0, "signal_handle");
+    alt_outer_local = alt_inner_local = 0;
+    alt_canary_ok = 0;
+    CHECK(signal_send(getpid(), SIGUSR1) == 0, "send");
+    CHECK(in_alt_stack(alt_outer_local), "the handler ran at %lx",
+          (unsigned long)alt_outer_local);
+    CHECK(in_alt_stack(alt_inner_local) && alt_inner_local < alt_outer_local,
+          "the nested handler ran at %lx (outer %lx)", (unsigned long)alt_inner_local,
+          (unsigned long)alt_outer_local);
+    CHECK(alt_canary_ok, "the nested handler overwrote the running one");
+    CHECK(alt_flags_inside == (int)SIGNAL_STACK_ONSTACK, "flags inside %d", alt_flags_inside);
+    CHECK(alt_change_inside == -EPERM, "changed it while on it: %d", alt_change_inside);
+    CHECK(signal_altstack(NULL, &s) == 0 && s.flags == 0, "still on it after: %u", s.flags);
+
+    /* A handler without SIGNAL_ONSTACK stays on the thread's stack. */
+    CHECK(signal_handle(SIGUSR1, plain_handler, 0) == 0, "signal_handle");
+    alt_outer_local = 0;
+    CHECK(signal_send(getpid(), SIGUSR1) == 0, "send");
+    CHECK(alt_outer_local != 0 && !in_alt_stack(alt_outer_local),
+          "a plain handler ran at %lx", (unsigned long)alt_outer_local);
+
+    /* Disabled: SIGNAL_ONSTACK handlers use the thread's stack again. */
+    struct signal_stack off = { .flags = SIGNAL_STACK_DISABLE };
+    CHECK(signal_altstack(&off, NULL) == 0, "disable");
+    CHECK(signal_altstack(NULL, &s) == 0 && s.flags == SIGNAL_STACK_DISABLE, "disabled: %u",
+          s.flags);
+    CHECK(signal_handle(SIGUSR2, inner_alt_handler, SIGNAL_ONSTACK) == 0, "signal_handle");
+    alt_inner_local = 0;
+    CHECK(signal_send(getpid(), SIGUSR2) == 0, "send");
+    CHECK(alt_inner_local != 0 && !in_alt_stack(alt_inner_local),
+          "a disabled stack was used: %lx", (unsigned long)alt_inner_local);
+    signal_default(SIGUSR1);
+    signal_default(SIGUSR2);
+
+    /* Running out of stack: caught on the alternate stack, and the program
+     * goes on (exit 0); without one, the crash as before. */
+    int code = run_child("stackoverflow", NULL);
+    CHECK(code == 0, "stackoverflow ended with %d", code);
+    code = run_child("stacknoalt", NULL);
+    CHECK(code == EXIT_CRASHED(14), "stacknoalt ended with %d", code);
+}
+
+/* The stack overflow helpers (modes stackoverflow, stacknoalt). */
+static volatile bool keep_recursing = true;
+static volatile uint64_t overflow_resume_sp;
+static volatile int overflow_on_alt, overflow_code, overflow_vector;
+
+static int recurse(int depth)
+{
+    volatile char pad[256];
+    pad[0] = (char)depth;
+    if (!keep_recursing)
+        return 0;
+    return recurse(depth + 1) + pad[0];
+}
+
+/* Where the SIGSEGV handler sends the program: the main stack again, well
+ * above what the recursion used up. */
+static __attribute__((noreturn, used)) void overflow_recovered(void)
+{
+    printf("signaltest: stack overflow caught (on the alternate stack: %d)\n", overflow_on_alt);
+    exit(overflow_on_alt && overflow_code == SIGNAL_FROM_FAULT && overflow_vector == 14 ? 0 : 1);
+}
+
+static void overflow_handler(int sig, struct signal_info *info, struct signal_context *context)
+{
+    (void)sig;
+    volatile int local = 0;
+    overflow_on_alt = in_alt_stack((uint64_t)(uintptr_t)&local);
+    overflow_code = info->code;
+    overflow_vector = info->status;
+    /* Like longjmp: go on in overflow_recovered, on the old stack, as if
+     * it had been called there (rsp + 8 16-byte aligned). */
+    context->rip = (uint64_t)(uintptr_t)overflow_recovered;
+    context->rsp = overflow_resume_sp;
+}
+
+static int stack_overflow(bool with_alt)
+{
+    uint64_t sp;
+    __asm__ volatile ("mov %%rsp, %0" : "=r"(sp));
+    overflow_resume_sp = ((sp - 4096) & ~15ull) - 8;
+    if (with_alt) {
+        struct signal_stack s = { .base = (uint64_t)(uintptr_t)alt_stack,
+                                  .size = sizeof alt_stack, .flags = 0 };
+        if (signal_altstack(&s, NULL) != 0)
+            return 2;
+    }
+    signal_handle(SIGSEGV, overflow_handler, SIGNAL_ONSTACK);
+    return recurse(0);
+}
+
 /* ---- helper modes ------------------------------------------------------ */
+
+/* queueorder: SIGUSR1 blocked until SIGUSR2 comes, then the SIGUSR1s the
+ * kernel test sent must arrive in order, senders 101, 102, ... */
+static volatile int usr2_seen;
+
+static void usr2_flag_handler(int sig, struct signal_info *info, struct signal_context *context)
+{
+    (void)sig; (void)info; (void)context;
+    usr2_seen = 1;
+}
 
 static volatile int term_seen;
 
@@ -545,6 +855,29 @@ static int helper(int argc, char **argv)
         }
         printf("signaltest: caught SIGINT %d, done\n", term_seen);
         return term_seen == 2 ? 0 : 1;
+    }
+    if (strcmp(mode, "stackoverflow") == 0 || strcmp(mode, "stacknoalt") == 0)
+        return stack_overflow(mode[5] == 'o');
+    if (strcmp(mode, "queueorder") == 0) {
+        signal_handle(SIGUSR1, recording_handler, 0);
+        signal_mask(SIGNAL_BLOCK, SIGNAL_BIT(SIGUSR1), NULL);
+        signal_handle(SIGUSR2, usr2_flag_handler, 0);   /* the test waits for this */
+        uint64_t start = uptime_ms();
+        while (usr2_seen == 0 && uptime_ms() - start < 20000)
+            sleep_ms(10);
+        signal_mask(SIGNAL_UNBLOCK, SIGNAL_BIT(SIGUSR1), NULL);
+        int n = seen_count, wrong = 0;
+        for (int i = 0; i < n; i++)
+            if (seen_pid[i] != 101 + i || seen_code[i] != SIGNAL_FROM_KERNEL)
+                wrong++;
+        printf("signaltest queueorder: %d SIGUSR1s, %d out of order\n", n, wrong);
+        return wrong == 0 ? n : -1;
+    }
+    if (strcmp(mode, "blockall") == 0) {
+        signal_mask(SIGNAL_BLOCK, ~0ull, NULL);
+        signal_handle(SIGUSR2, usr2_flag_handler, 0);   /* the test waits for this */
+        for (;;)
+            sleep_ms(1000);
     }
     if (strcmp(mode, "segvignored") == 0 || strcmp(mode, "segvtwice") == 0) {
         if (mode[4] == 'i')
@@ -651,6 +984,8 @@ int main(int argc, char **argv)
     test_children();
     test_refusals();
     test_faults();
+    test_queue();
+    test_alt_stack();
 
     if (failures == 0)
         printf("signaltest: all passed\n");

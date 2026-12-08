@@ -57,7 +57,10 @@
  *       that address (or the timeout). The check and the going to sleep
  *       are one step for FUTEX_WAKE, so a wake-up can't be lost.
  *       -EAGAIN: the word had changed. -ETIMEDOUT, -EINTR (the program is
- *       being ended). -EINVAL: not 4-byte aligned. -EFAULT: not readable.
+ *       being ended, or a signal: abi/signal.h; made again after a
+ *       SIGNAL_RESTART handler, it ends at the first call's deadline, not
+ *       a whole timeout later). -EINVAL: not 4-byte aligned. -EFAULT: not
+ *       readable.
  *   FUTEX_WAKE (address, count) -> how many sleepers were woken
  *       Wake up to `count` threads sleeping on `address`. -EINVAL as
  *       above (the address is not read).

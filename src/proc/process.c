@@ -117,6 +117,7 @@ static void free_process(struct process *p)
     if (p->terminal != NULL)
         terminal_put(p->terminal);
     security_unprotect(p);      /* S4: no stale "protected" pointer */
+    signal_process_free(p);     /* K98: signals still queued for it */
     p->magic = 0;
     kfree(p);
 }
@@ -708,9 +709,9 @@ static void leave_locked(struct process *p, struct thread *t, int exit_code)
     __atomic_store_n(&t->left_process, true, __ATOMIC_RELEASE);
     wait_queue_wake_all(&p->threads_changed);
     poll_notify(t);                     /* the thread handle's poll key */
-    /* A signal for the whole program it would have taken: another may. */
-    if (!p->exiting)
-        signal_thread_left_locked(p);
+    /* A signal for the whole program it would have taken: another may
+     * (unless the program is ending). Its own queued ones go. */
+    signal_thread_left_locked(p, t);
 }
 
 /*

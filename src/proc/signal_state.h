@@ -31,12 +31,23 @@ struct thread_signals {
      * after a handler (SIGNAL_RESTART); -1: none that may be restarted. */
     int64_t  syscall;
     struct interrupt_frame *frame;  /* that call's frame (SIGNAL_RETURN)      */
-    /* SYS_SLEEP interrupted: when it was to end, so a restart sleeps only
-     * the rest. Valid while restart_deadline_set. */
+    /* SYS_SLEEP or a futex wait interrupted: when it was to end, so a
+     * restart waits only the rest. Valid while restart_deadline_set. */
     uint64_t restart_deadline;
     bool     restart_deadline_set;
-    bool     restarting;        /* the next call is a restart (set by delivery) */
+    /* A call to be made again (set by delivery): the `syscall` instruction
+     * at restart_rip with rsp restart_rsp. The handler's own calls come
+     * first; SIGNAL_RETURN back to that place (or no handler at all) ARMS
+     * it, and the next call is the restart if it comes from there (K98). */
+    uint64_t restart_rip, restart_rsp;
+    bool     restart_pending;
+    bool     restart_armed;
     bool     restart_active;    /* the call now running is a restart          */
+    /* SIGNAL_ALTSTACK (K96): [alt_base, alt_base + alt_size) when alt_size
+     * is not 0. Only the thread itself reads or changes these (its own
+     * system call, its own delivery), so they need no lock. */
+    uint64_t alt_base;
+    uint64_t alt_size;
 };
 
 struct process_signals {
@@ -44,6 +55,11 @@ struct process_signals {
     struct signal_action actions[SIGNAL_MAX + 1];   /* [0] unused             */
     uint64_t             pending;   /* sent to the process, not yet taken     */
     struct signal_info   info[SIGNAL_MAX + 1];      /* of each pending one    */
+    /* K98: deliveries waiting behind a pending bit (struct signal_queued,
+     * signal.c), the process's and its threads', oldest first, and how
+     * many (at most SIGNAL_QUEUE_PROCESS). */
+    struct list_node     queue;
+    uint32_t             queued;
     /* A polite stop (process_end) that turns into a kill if the program
      * is still there at `end_deadline` (uptime in ms): in the list of the
      * grace thread (signal.c) while end_node is linked. */
