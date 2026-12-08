@@ -11,6 +11,7 @@
 #include "sched/thread.h"
 #include "drivers/timer.h"
 #include "lib/format.h"
+#include "lib/kprintf.h"
 #include "lib/string.h"
 
 /* `spin` (runs until stopped) as `who`; NULL if it couldn't start. */
@@ -53,9 +54,15 @@ KTEST(shell_kill_stops_politely_or_at_once)
     KCHECK(ends_within(a, 10000, &code));
     KCHECK(process_ended_by(a) == 0 || process_ended_by(a) == -1 || code != 0);
     process_release(a);
-    char line[32];
+    char line[32], said[160], expected[80];
     ksnprintf(line, sizeof line, "-9 %ld", (long)process_pid(b));
+    kprintf_capture(said, sizeof said);
     cmd_kill(line);                                         /* at once */
+    kprintf_capture(NULL, 0);
+    /* It says which program, and what happened to it. */
+    ksnprintf(expected, sizeof expected, "Process %ld (spin) was stopped at once.\n",
+              (long)process_pid(b));
+    KCHECK_STR_EQ(said, expected);
     KCHECK(ends_within(b, 2000, &code));
     process_release(b);
 }

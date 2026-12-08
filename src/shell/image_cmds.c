@@ -650,7 +650,7 @@ void cmd_image(const char *args)
     err = vfs_open(j->file, resume ? FILE_WRITE : FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE,
                    &j->out);
     if (err < 0) {
-        kprintf("image: can't write %s: %s\n", j->file, error_name(err));
+        shell_fail("image", "write", j->file, err);
         goto out;
     }
     struct cred me = cred_current();

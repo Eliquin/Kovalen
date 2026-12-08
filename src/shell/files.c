@@ -61,26 +61,25 @@ static int words_of(const char *args, char *line, const char **words, const char
     return count;
 }
 
+/* For what isn't a path (a device name, a typed word that can't be one). */
 static void complain(const char *command, const char *what, int err)
 {
     kprintf("%s: %s: %s\n", command, what, error_name(err));
 }
 
+/* A path typed by the user: made absolute, or said why not. */
+static bool typed_path(const char *command, const char *typed, char *path)
+{
+    int err = shell_path(typed, path);
+    if (err < 0)
+        complain(command, typed, err);
+    return err == 0;
+}
+
 /* "12 KiB", "3.4 MiB", "1.2 GiB" */
 static void human_size(uint64_t bytes, char *out, size_t size)
 {
-    static const char *units[] = { "B", "KiB", "MiB", "GiB", "TiB" };
-    int unit = 0;
-    uint64_t whole = bytes, tenths = 0;
-    while (whole >= 1024 && unit < 4) {
-        tenths = (whole % 1024) * 10 / 1024;
-        whole /= 1024;
-        unit++;
-    }
-    if (unit == 0 || whole >= 100)
-        ksnprintf(out, size, "%lu %s", whole, units[unit]);
-    else
-        ksnprintf(out, size, "%lu.%lu %s", whole, tenths, units[unit]);
+    shell_size_text(bytes, out, size);
 }
 
 static void format_date(int64_t t, char out[20])
@@ -121,10 +120,14 @@ void cmd_cd(const char *args)
         kprintf("Usage: cd [directory]\n");
         return;
     }
+    /* No message when it works: the prompt shows the folder. */
     const char *where = count == 0 ? "/" : words[0];
-    int err = shell_set_cwd(where);
+    char path[FILE_PATH_MAX];
+    if (!typed_path("cd", where, path))
+        return;
+    int err = shell_set_cwd(path);
     if (err < 0)
-        complain("cd", where, err);
+        shell_fail("cd", "go into", path, err);
 }
 
 /* ------------------------------------------------------------------ ls -- */
@@ -196,7 +199,7 @@ static void list_directory(const char *path, bool long_format)
     struct vfs_file *dir;
     int err = vfs_open(path, FILE_READ | FILE_DIRECTORY, &dir);
     if (err < 0) {
-        complain("ls", path, err);
+        shell_fail("ls", "list", path, err);
         return;
     }
     size_t count = 0, capacity = 64;
@@ -224,9 +227,14 @@ static void list_directory(const char *path, bool long_format)
     }
     vfs_close(dir);
     if (r < 0)
-        complain("ls", path, r);
+        shell_fail("ls", "list", path, r);
     if (list == NULL)
         return;
+    if (count == 0 && r >= 0) {
+        kprintf("  The folder is empty.\n");
+        kfree(list);
+        return;
+    }
     sort_entries(list, count);
     uint64_t mark = shell_break_mark();
     uint64_t total = 0;
@@ -276,9 +284,9 @@ void cmd_ls(const char *args)
     for (int i = first; i < count; i++) {
         char path[FILE_PATH_MAX];
         struct file_info info;
-        int err = shell_path(words[i], path);
-        if (err == 0)
-            err = vfs_lstat(path, &info);
+        if (!typed_path("ls", words[i], path))
+            continue;
+        int err = vfs_lstat(path, &info);
         /* A link to a folder lists the folder (as `ls` does on Unix);
          * any other link is shown as itself, "name -> target". */
         struct file_info followed;
@@ -286,7 +294,7 @@ void cmd_ls(const char *args)
             followed.type == FILE_TYPE_DIR)
             info = followed;
         if (err < 0) {
-            complain("ls", words[i], err);
+            shell_fail("ls", "list", path, err);
             continue;
         }
         if (count - first > 1)
@@ -322,11 +330,15 @@ void cmd_cat(const char *args)
     for (int i = 0; i < count && !shell_break_pressed(mark); i++) {
         char path[FILE_PATH_MAX];
         struct vfs_file *file;
-        int err = shell_path(words[i], path);
-        if (err == 0)
-            err = vfs_open(path, FILE_READ, &file);
+        if (!typed_path("cat", words[i], path))
+            continue;
+        int err = vfs_open(path, FILE_READ, &file);
+        if (err == -EISDIR) {
+            kprintf("cat: %s is a folder ('ls %s' lists it)\n", path, words[i]);
+            continue;
+        }
         if (err < 0) {
-            complain("cat", words[i], err);
+            shell_fail("cat", "read", path, err);
             continue;
         }
         long n;
@@ -336,7 +348,7 @@ void cmd_cat(const char *args)
             last = buffer[n - 1];
         }
         if (n < 0)
-            complain("cat", words[i], (int)n);
+            shell_fail("cat", "read", path, (int)n);
         if (last != '\n')
             kprintf("\n");                  /* keep the prompt on its own line */
         vfs_close(file);
@@ -382,23 +394,11 @@ void cmd_echo(const char *args)
             kprintf("Usage: echo <text> > <file>   (or >> to add to the end)\n");
         return;
     }
-    char path[FILE_PATH_MAX];
-    struct vfs_file *file;
-    int err = shell_path(words[0], path);
-    if (err == 0)
-        err = vfs_open(path, FILE_WRITE | FILE_CREATE | (append ? FILE_APPEND : FILE_TRUNCATE),
-                       &file);
-    if (err == 0) {
-        long n = vfs_write(file, text, length);
-        if (n >= 0 && (size_t)n != length)
-            n = -ENOSPC;
-        err = n < 0 ? (int)n : 0;
-        vfs_close(file);
-    }
-    if (err < 0)
-        complain("echo", words[0], err);
+    shell_write_file("echo", words[0], text, length, append, "");
 }
 
+/* touch: create an empty file. One that exists is left as it is (the
+ * file systems keep no separate "touched" time to set). */
 void cmd_touch(const char *args)
 {
     char line[SHELL_LINE_MAX];
@@ -409,13 +409,21 @@ void cmd_touch(const char *args)
     for (int i = 0; i < count; i++) {
         char path[FILE_PATH_MAX];
         struct vfs_file *file;
-        int err = shell_path(words[i], path);
-        if (err == 0)
-            err = vfs_open(path, FILE_WRITE | FILE_CREATE, &file);
-        if (err == 0)
+        struct file_info info;
+        if (!typed_path("touch", words[i], path))
+            continue;
+        if (vfs_stat(path, &info) == 0) {
+            kprintf("%s already exists%s; it was left as it is\n", path,
+                    info.type == FILE_TYPE_DIR ? " (a folder)" : "");
+            continue;
+        }
+        int err = vfs_open(path, FILE_WRITE | FILE_CREATE, &file);
+        if (err == 0) {
             vfs_close(file);
-        else
-            complain("touch", words[i], err);
+            kprintf("Created %s\n", path);
+        } else {
+            shell_fail("touch", "create", path, err);
+        }
     }
 }
 
@@ -432,13 +440,15 @@ void cmd_touch(const char *args)
  * first would empty the very file we are about to read, and then "copy"
  * nothing over it. Only once we know they differ is it truncated.
  */
-static int copy_file(const char *from, const char *to, uint64_t *copied)
+static int copy_file(const char *from, const char *to, uint64_t *copied, bool *reading)
 {
     struct vfs_file *in, *out;
     *copied = 0;
+    *reading = true;
     int err = vfs_open(from, FILE_READ, &in);
     if (err < 0)
         return err;
+    *reading = false;
     struct file_info existing;
     bool created = vfs_stat(to, &existing) == -ENOENT;
     err = vfs_open(to, FILE_WRITE | FILE_CREATE, &out);
@@ -467,6 +477,7 @@ static int copy_file(const char *from, const char *to, uint64_t *copied)
         long n = vfs_read(in, buffer, COPY_BUFFER);
         if (n <= 0) {
             err = (int)n;
+            *reading = n < 0;
             break;
         }
         long w = vfs_write(out, buffer, (size_t)n);
@@ -500,11 +511,11 @@ static bool two_paths(const char *command, const char *args, char *from, char *t
             kprintf("Usage: %s <from> <to>\n", command);
         return false;
     }
-    int err = shell_path(words[0], from);
-    if (err == 0)
-        err = vfs_lstat(from, from_info);       /* a link: itself */
+    if (!typed_path(command, words[0], from))
+        return false;
+    int err = vfs_lstat(from, from_info);       /* a link: itself */
     if (err < 0) {
-        complain(command, words[0], err);
+        shell_fail(command, strcmp(command, "cp") == 0 ? "copy" : "move", from, err);
         return false;
     }
     err = shell_path(words[1], to);
@@ -530,6 +541,38 @@ static bool two_paths(const char *command, const char *args, char *from, char *t
     return true;
 }
 
+/* A copy that failed for want of room: how much there is, and how much it
+ * needed ("cp: no room on /disk3 (2.1 MiB free, 5 MiB needed)"). */
+static void say_no_room(const char *command, const char *to, uint64_t needed)
+{
+    char volume[FILE_PATH_MAX], free_text[24], needed_text[24];
+    struct fs_info info;
+    if (!shell_volume_of(to, volume) || vfs_statfs(volume, &info) < 0) {
+        shell_fail(command, "write", to, -ENOSPC);
+        return;
+    }
+    shell_size_text(info.free_bytes, free_text, sizeof free_text);
+    shell_size_text(needed, needed_text, sizeof needed_text);
+    kprintf("%s: no room on %s for %s (%s free, %s needed)\n", command, volume, to, free_text,
+            needed_text);
+}
+
+/* Why a copy failed: the source or the destination, and why. */
+static void say_copy_failed(const char *command, const char *from, const char *to, int err,
+                            bool reading, uint64_t size)
+{
+    if (err == -EINVAL)
+        kprintf("%s: '%s' and '%s' are the same file\n", command, from, to);
+    else if (err == -EINTR)
+        kprintf("%s: stopped (Ctrl+C) before %s was copied whole\n", command, from);
+    else if (reading)
+        shell_fail(command, "read", from, err);
+    else if (err == -ENOSPC)
+        say_no_room(command, to, size);
+    else
+        shell_fail(command, "write", to, err);
+}
+
 void cmd_cp(const char *args)
 {
     char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
@@ -542,15 +585,35 @@ void cmd_cp(const char *args)
         return;
     }
     if (info.type == FILE_TYPE_DIR) {
-        kprintf("cp: %s is a directory (copying directories isn't supported)\n", from);
+        kprintf("cp: %s is a folder; cp copies files ('recover' copies whole folders)\n",
+                from);
         return;
     }
     uint64_t copied;
-    int err = copy_file(from, to, &copied);
-    if (err == -EINVAL)
-        kprintf("cp: '%s' and '%s' are the same file\n", from, to);
-    else if (err < 0)
-        complain("cp", to, err);
+    bool reading;
+    int err = copy_file(from, to, &copied, &reading);
+    if (err < 0) {
+        say_copy_failed("cp", from, to, err, reading, info.size);
+        return;
+    }
+    char size[24];
+    shell_size_text(copied, size, sizeof size);
+    kprintf("Copied %s to %s (%s)\n", from, to, size);
+}
+
+/* "Renamed a.txt to b.txt in /disk3" when the folder stays the same,
+ * else "Moved /disk3/a.txt to /disk1/a.txt". */
+static void say_moved(const char *from, const char *to)
+{
+    const char *a = strrchr(from, '/'), *b = strrchr(to, '/');
+    size_t folder = (size_t)(a - from);
+    if (folder == (size_t)(b - to) && strncmp(from, to, folder) == 0) {
+        char where[FILE_PATH_MAX];
+        strlcpy(where, folder == 0 ? "/" : from, folder == 0 ? 2 : folder + 1);
+        kprintf("Renamed %s to %s in %s\n", a + 1, b + 1, where);
+    } else {
+        kprintf("Moved %s to %s\n", from, to);
+    }
 }
 
 void cmd_mv(const char *args)
@@ -574,18 +637,38 @@ void cmd_mv(const char *args)
     } else if (err == -EXDEV && info.type == FILE_TYPE_FILE) {
         /* Another filesystem: copy, then delete the original. */
         uint64_t copied;
-        err = copy_file(from, to, &copied);
-        if (err == 0) {
-            err = vfs_unlink(from);
-            if (err < 0)
-                vfs_unlink(to);             /* don't leave two copies */
+        bool reading;
+        err = copy_file(from, to, &copied, &reading);
+        if (err < 0) {
+            say_copy_failed("mv", from, to, err, reading, info.size);
+            return;
+        }
+        err = vfs_unlink(from);
+        if (err < 0) {
+            vfs_unlink(to);                 /* don't leave two copies */
+            shell_fail("mv", "delete", from, err);
+            kprintf("    (so its copy on the other volume was deleted again: nothing moved)\n");
+            return;
         }
     } else if (err == -EXDEV) {
-        kprintf("mv: can't move a directory to another disk\n");
+        kprintf("mv: %s is a folder, and folders can't move to another volume "
+                "('recover' copies one)\n", from);
         return;
     }
-    if (err < 0)
-        complain("mv", from, err);
+    if (err == 0) {
+        say_moved(from, to);
+        return;
+    }
+    /* Which of the two is in the way. */
+    struct fs_info volume;
+    bool from_read_only = vfs_statfs(from, &volume) == 0 && volume.read_only;
+    if (err == -EINVAL)
+        kprintf("mv: can't move the folder %s into itself\n", from);
+    else if (err == -ENOENT || err == -ENOTDIR || err == -EEXIST || err == -ENOTEMPTY ||
+             err == -EISDIR || (err == -EROFS && !from_read_only))
+        shell_fail("mv", "move to", to, err);
+    else
+        shell_fail("mv", "move", from, err);
 }
 
 /* ---------------------------------------------------- ln, readlink -- */
@@ -621,25 +704,33 @@ void cmd_ln(const char *args)
         complain("ln", words[first + 1], err);
         return;
     }
+    char existing[FILE_PATH_MAX] = "";
     if (symbolic) {
         /* The target is kept as typed: relative to the link's folder. */
         err = vfs_symlink(words[first], name);
     } else {
-        char existing[FILE_PATH_MAX];
-        err = shell_path(words[first], existing);
-        if (err == 0)
-            err = vfs_link(existing, name);
+        if (!typed_path("ln", words[first], existing))
+            return;
+        err = vfs_link(existing, name);
         if (err == -EPERM && vfs_stat(existing, &info) == 0 && info.type == FILE_TYPE_DIR) {
             kprintf("ln: %s is a folder: only files get hard links (ln -s makes a "
-                    "symbolic one)\n", words[first]);
+                    "symbolic one)\n", existing);
+            return;
+        }
+        if (err < 0 && err != -EPERM && vfs_stat(existing, &info) < 0) {
+            shell_fail("ln", "link to", existing, err);
             return;
         }
     }
     if (err == -EPERM)
         kprintf("ln: %s: not allowed (this disk may have no links, or the file isn't yours)\n",
-                words[first + 1]);
+                name);
     else if (err < 0)
-        complain("ln", words[first + 1], err);
+        shell_fail("ln", "make", name, err);
+    else if (symbolic)
+        kprintf("Linked %s -> %s (a symbolic link)\n", name, words[first]);
+    else
+        kprintf("Linked %s to %s: one file, two names now\n", name, existing);
 }
 
 void cmd_readlink(const char *args)
@@ -654,13 +745,13 @@ void cmd_readlink(const char *args)
     }
     for (int i = 0; i < count; i++) {
         char path[FILE_PATH_MAX], target[FILE_PATH_MAX];
-        int err = shell_path(words[i], path);
-        if (err == 0)
-            err = vfs_readlink(path, target);
+        if (!typed_path("readlink", words[i], path))
+            continue;
+        int err = vfs_readlink(path, target);
         if (err == -EINVAL)
-            kprintf("readlink: %s is not a symbolic link\n", words[i]);
+            kprintf("readlink: %s is not a symbolic link\n", path);
         else if (err < 0)
-            complain("readlink", words[i], err);
+            shell_fail("readlink", "read", path, err);
         else
             kprintf("%s\n", target);
     }
@@ -669,8 +760,10 @@ void cmd_readlink(const char *args)
 /* ------------------------------------------------ rm, mkdir, rmdir -- */
 
 /* Delete a directory and everything in it. A symbolic link in it is
- * deleted itself, never followed: `rm -r` never reaches outside the tree. */
-static int remove_tree(const char *path, int depth)
+ * deleted itself, never followed: `rm -r` never reaches outside the tree.
+ * `removed` counts what went (files, links and folders); a part that
+ * can't go is said at once, and `said` set. */
+static int remove_tree(const char *path, int depth, uint64_t *removed, bool *said)
 {
     if (depth > MAX_DEPTH)
         return -ENAMETOOLONG;
@@ -717,13 +810,26 @@ static int remove_tree(const char *path, int depth)
             err = -ENAMETOOLONG;
             break;
         }
-        err = names[at] == 'd' ? remove_tree(child, depth + 1) : vfs_unlink(child);
-        if (err < 0)
-            complain("rm", child, err);
+        if (names[at] == 'd') {
+            err = remove_tree(child, depth + 1, removed, said);
+        } else {
+            err = vfs_unlink(child);
+            if (err == 0)
+                (*removed)++;
+        }
+        if (err < 0 && !*said) {
+            shell_fail("rm", "delete", child, err);
+            *said = true;
+        }
     }
     kfree(child);
     kfree(names);
-    return err < 0 ? err : vfs_rmdir(path);
+    if (err == 0) {
+        err = vfs_rmdir(path);
+        if (err == 0)
+            (*removed)++;
+    }
+    return err;
 }
 
 void cmd_rm(const char *args)
@@ -735,61 +841,114 @@ void cmd_rm(const char *args)
         return;
     bool recursive = count > 0 && strcmp(words[0], "-r") == 0;
     if (count == (recursive ? 1 : 0)) {
-        kprintf("Usage: rm [-r] <path>...   (-r: also directories, with everything in them)\n");
+        kprintf("Usage: rm [-r] <path>...   (-r: also folders, with everything in them)\n");
         return;
     }
     for (int i = recursive ? 1 : 0; i < count; i++) {
         char path[FILE_PATH_MAX];
         struct file_info info;
-        int err = shell_path(words[i], path);
-        if (err == 0)
-            err = vfs_lstat(path, &info);       /* a link goes, not what it names */
-        if (err == 0 && info.type == FILE_TYPE_DIR && !recursive) {
-            kprintf("rm: %s is a directory (use rmdir, or rm -r)\n", words[i]);
+        if (!typed_path("rm", words[i], path))
+            continue;
+        int err = vfs_lstat(path, &info);       /* a link goes, not what it names */
+        if (err < 0) {
+            shell_fail("rm", "delete", path, err);
             continue;
         }
-        if (err == 0 && info.type == FILE_TYPE_DIR) {
-            /* Never pull the working directory out from under the shell. */
-            size_t length = strlen(path);
-            const char *cwd = shell_cwd();
-            if (strncmp(cwd, path, length) == 0 && (cwd[length] == '/' || cwd[length] == '\0')) {
-                shell_set_cwd(path);        /* then up to its parent */
-                shell_set_cwd("..");
-            }
-            err = remove_tree(path, 0);
-        } else if (err == 0) {
-            err = vfs_unlink(path);
+        if (info.type == FILE_TYPE_DIR && !recursive) {
+            kprintf("rm: %s is a folder: use rmdir (an empty one), or rm -r (with "
+                    "everything in it)\n", path);
+            continue;
         }
-        if (err < 0)
-            complain("rm", words[i], err);
-    }
-}
-
-static void each_path(const char *command, const char *args, int (*fn)(const char *))
-{
-    char line[SHELL_LINE_MAX];
-    const char *words[MAX_WORDS];
-    int count = words_of(args, line, words, command);
-    if (count == 0)
-        kprintf("Usage: %s <directory>...\n", command);
-    for (int i = 0; i < count; i++) {
-        char path[FILE_PATH_MAX];
-        int err = shell_path(words[i], path);
-        if (err == 0)
-            err = fn(path);
-        if (err < 0)
-            complain(command, words[i], err);
+        if (info.type != FILE_TYPE_DIR) {
+            err = vfs_unlink(path);
+            if (err < 0)
+                shell_fail("rm", "delete", path, err);
+            else
+                kprintf("Deleted %s\n", path);
+            continue;
+        }
+        /* Never pull the working directory out from under the shell. */
+        size_t length = strlen(path);
+        const char *cwd = shell_cwd();
+        if (strncmp(cwd, path, length) == 0 && (cwd[length] == '/' || cwd[length] == '\0')) {
+            shell_set_cwd(path);            /* then up to its parent */
+            shell_set_cwd("..");
+        }
+        uint64_t removed = 0;
+        bool said = false;
+        err = remove_tree(path, 0, &removed, &said);
+        if (err == 0 && removed <= 1)
+            kprintf("Deleted the folder %s (it was empty)\n", path);
+        else if (err == 0)
+            kprintf("Deleted the folder %s and everything in it (%lu item%s)\n", path,
+                    removed - 1, removed == 2 ? "" : "s");
+        else if (!said)
+            shell_fail("rm", "delete", path, err);
+        else if (removed > 0)
+            kprintf("rm: %s is not deleted whole: %lu item%s in it went before that\n", path,
+                    removed, removed == 1 ? "" : "s");
+        else
+            kprintf("rm: %s is not deleted: nothing in it went\n", path);
     }
 }
 
 void cmd_mkdir(const char *args)
 {
-    each_path("mkdir", args, vfs_mkdir);
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    int count = words_of(args, line, words, "mkdir");
+    if (count == 0)
+        kprintf("Usage: mkdir <folder>...\n");
+    for (int i = 0; i < count; i++) {
+        char path[FILE_PATH_MAX];
+        if (!typed_path("mkdir", words[i], path))
+            continue;
+        int err = vfs_mkdir(path);
+        if (err < 0)
+            shell_fail("mkdir", "create", path, err);
+        else
+            kprintf("Created the folder %s\n", path);
+    }
 }
 
 void cmd_rmdir(const char *args)
 {
-    each_path("rmdir", args, vfs_rmdir);
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    int count = words_of(args, line, words, "rmdir");
+    if (count == 0)
+        kprintf("Usage: rmdir <folder>...   (an empty one; 'rm -r' deletes a full one)\n");
+    for (int i = 0; i < count; i++) {
+        char path[FILE_PATH_MAX];
+        struct file_info info;
+        if (!typed_path("rmdir", words[i], path))
+            continue;
+        if (vfs_lstat(path, &info) == 0 && info.type != FILE_TYPE_DIR) {
+            kprintf("rmdir: %s is a %s, not a folder: use rm\n", path,
+                    info.type == FILE_TYPE_LINK ? "link" : "file");
+            continue;
+        }
+        /* Not left standing in a folder that is gone (as rm -r). */
+        char saved[FILE_PATH_MAX];
+        strlcpy(saved, shell_cwd(), sizeof saved);
+        size_t length = strlen(path);
+        bool inside = strncmp(saved, path, length) == 0 &&
+                      (saved[length] == '/' || saved[length] == '\0');
+        if (inside) {
+            shell_set_cwd(path);
+            shell_set_cwd("..");
+        }
+        int err = vfs_rmdir(path);
+        if (err < 0 && inside)
+            shell_set_cwd(saved);
+        if (err == -ENOTEMPTY)
+            kprintf("rmdir: %s is not empty ('rm -r %s' deletes it with everything in it)\n",
+                    path, words[i]);
+        else if (err < 0)
+            shell_fail("rmdir", "remove", path, err);
+        else
+            kprintf("Removed the folder %s\n", path);
+    }
 }
 
 /* ------------------------------------------------------------ df, sync -- */
@@ -1027,10 +1186,18 @@ void cmd_umount(const char *args)
     if (volume_refused("umount", shell_volume_rights()))
         return;
     char path[FILE_PATH_MAX];
+    struct fs_info info = { .device = "" };
     int err = mount_point_of(words[0], path);
-    if (err == 0)
+    if (err == 0) {
+        if (vfs_mounted_at(path) == NULL || vfs_statfs(path, &info) < 0)
+            info.device[0] = '\0';
         err = unmount_path(path);
-    if (err == -EPERM)
+    }
+    if (err == 0 && info.device[0] != '\0')
+        kprintf("Unmounted %s (%s)\n", path, info.device);
+    else if (err == 0)
+        kprintf("Unmounted %s\n", path);
+    else if (err == -EPERM)
         kprintf("umount: %s isn't a USB drive; only root unmounts the computer's own disks\n",
                 words[0]);
     else if (err == -EBUSY)

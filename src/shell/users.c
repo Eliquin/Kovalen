@@ -544,8 +544,11 @@ void cmd_chmod(const char *args)
         char path[FILE_PATH_MAX];
         struct file_info info;
         int err = shell_path(words[i], path);
-        if (err == 0)
-            err = vfs_stat(path, &info);
+        if (err < 0) {
+            kprintf("chmod: %s: %s\n", words[i], error_name(err));
+            continue;
+        }
+        err = vfs_stat(path, &info);
         unsigned mode = 0;
         if (err == 0) {
             err = chmod_parse(words[0], info.mode, &mode);
@@ -556,12 +559,29 @@ void cmd_chmod(const char *args)
         }
         if (err == 0)
             err = vfs_chmod(path, mode);
-        if (err == -ENOSYS)
-            kprintf("chmod: %s: this file system can't store that mode\n", words[i]);
-        else if (err == -EPERM)
-            kprintf("chmod: %s: only its owner or root may change it\n", words[i]);
-        else if (err < 0)
-            kprintf("chmod: %s: %s\n", words[i], error_name(err));
+        if (err == -ENOSYS) {
+            kprintf("chmod: %s: this file system can't store that mode\n", path);
+        } else if (err == -EPERM) {
+            char owner[16];
+            kprintf("chmod: %s is %s's: only its owner or root may change it%s\n", path,
+                    account_user_name(info.uid, owner, sizeof owner),
+                    shell_is_root() ? "" : " (try 'sudo chmod ...')");
+        } else if (err < 0) {
+            shell_fail("chmod", "change the permissions of", path, err);
+        } else {
+            /* What it has now: a FAT disk keeps only "may be written". */
+            char text[11], asked[11];
+            struct file_info now;
+            if (vfs_stat(path, &now) < 0) {
+                now = info;
+                now.mode = mode;
+            }
+            mode_string(now.type, now.mode, text);
+            mode_string(now.type, mode, asked);
+            kprintf("Changed the permissions of %s to %s%s\n", path, text + 1,
+                    strcmp(text, asked) == 0 ? ""
+                        : " (this disk keeps only whether it may be written)");
+        }
     }
 }
 
@@ -620,8 +640,11 @@ void cmd_chown(const char *args)
         char path[FILE_PATH_MAX];
         struct file_info info;
         int err = shell_path(words[i], path);
-        if (err == 0)
-            err = vfs_stat(path, &info);
+        if (err < 0) {
+            kprintf("chown: %s: %s\n", words[i], error_name(err));
+            continue;
+        }
+        err = vfs_stat(path, &info);
         unsigned uid = 0, gid = 0;
         if (err == 0) {
             uid = info.uid;
@@ -633,13 +656,17 @@ void cmd_chown(const char *args)
             }
             err = vfs_chown(path, uid, gid);
         }
-        if (err == -ENOSYS)
+        if (err == -ENOSYS) {
             kprintf("chown: %s: this file system has no owners to change (on a FAT disk "
-                    "the place decides: a home is its account's)\n", words[i]);
-        else if (err == -EPERM)
-            kprintf("chown: %s: only root may give a file away (try 'sudo chown')\n",
-                    words[i]);
-        else if (err < 0)
-            kprintf("chown: %s: %s\n", words[i], error_name(err));
+                    "the place decides: a home is its account's)\n", path);
+        } else if (err == -EPERM) {
+            kprintf("chown: %s: only root may give a file away (try 'sudo chown')\n", path);
+        } else if (err < 0) {
+            shell_fail("chown", "change the owner of", path, err);
+        } else {
+            char user[16], group[16];
+            kprintf("%s belongs to %s:%s now\n", path, account_user_name(uid, user, sizeof user),
+                    account_group_name(gid, group, sizeof group));
+        }
     }
 }

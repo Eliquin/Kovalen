@@ -62,4 +62,13 @@ void kvprintf(const char *format, va_list args);
  */
 void kprintf_unlocked(const char *format, ...) KPRINTF_FORMAT(1, 2);
 
+/*
+ * For tests that check what a command says: from now on, what the
+ * CALLING thread prints with kprintf or console_write is also kept in
+ * `text` (always NUL-terminated; what doesn't fit is left out). It is
+ * still printed as usual. kprintf_capture(NULL, 0) stops. One capture at
+ * a time.
+ */
+void kprintf_capture(char *text, size_t size);
+
 #endif
