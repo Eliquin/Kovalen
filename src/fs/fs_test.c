@@ -794,10 +794,10 @@ KTEST(an_ejected_drive_stays_unmounted_until_mounted_again)
     KCHECK_EQ(storage_mount_point(disk, where), -ENOENT);
 
     /* The list shows it: FAT32, removable, ejected, not mounted. */
-    struct volume_device list[16];
-    size_t n = storage_list(list, 16);
+    static struct volume_device list[64];       /* the test sticks alone are a dozen */
+    size_t n = storage_list(list, 64);
     bool seen = false;
-    for (size_t i = 0; i < n && i < 16; i++) {
+    for (size_t i = 0; i < n && i < 64; i++) {
         if (strcmp(list[i].name, "usbkt") != 0)
             continue;
         seen = true;

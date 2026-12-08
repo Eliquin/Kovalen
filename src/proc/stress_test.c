@@ -69,9 +69,9 @@ static void stop_desktop(struct process *desktop)
  * Its size in MiB (what fits, at most STRESS_FILE_MB_MAX). */
 static uint64_t stress_place(char *dir, size_t size)
 {
-    static struct volume_device list[16];
-    size_t n = storage_list(list, 16);
-    for (size_t i = 0; i < n && i < 16; i++) {
+    static struct volume_device list[64];
+    size_t n = storage_list(list, 64);
+    for (size_t i = 0; i < n && i < 64; i++) {
         struct fs_info info;
         if (list[i].path[0] == '\0' || vfs_statfs(list[i].path, &info) < 0 ||
             strcmp(info.label, "STRESS") != 0)

@@ -153,7 +153,9 @@ KTEST(many_processes_and_threads_give_back_all_kernel_memory)
     }
     tcp_end_time_wait_for_tests();      /* none of ours, but be sure */
     KCHECK(mem_settle_like(&before, 10000, &after));
-    KCHECK_EQ(after.threads, before.threads);
+    /* No more threads than before: one an earlier test left behind may
+     * end meanwhile (a full run saw 20 after 21), which is not a leak. */
+    KCHECK(after.threads <= before.threads);
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);
     KCHECK_EQ(after.comparable_pages, before.comparable_pages);
     KCHECK_EQ(after.empty_kernel_tables, 0);
