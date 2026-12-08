@@ -190,7 +190,7 @@ if [ -s "${WINDOWS_DISK}" ]; then
     DISK_ARGS+=(-drive "file=${WINDOWS_DISK},if=none,id=windisk,format=raw,readonly=on"
                 -device nvme,drive=windisk,serial=WINDISK
                 -drive "file=${WINDOWS_DISK},if=none,id=usbdisk,format=raw,readonly=on"
-                -device qemu-xhci,id=xhci -device usb-storage,drive=usbdisk,bus=xhci.0)
+                -device qemu-xhci,id=xhci,p2=8,p3=8 -device usb-storage,drive=usbdisk,bus=xhci.0)
 fi
 # A USB stick the kernel writes to (the test boot has "usbdisk=rw"): FAT32
 # without a partition table, like many sticks. Checked by the host after.
@@ -200,7 +200,7 @@ if [ -n "${MKFS}" ] && command -v mtype >/dev/null 2>&1; then
     rm -f "${USB_FAT}"
     truncate -s 48M "${USB_FAT}"
     "${MKFS}" -F 32 -n USBRW "${USB_FAT}" >/dev/null
-    [ -s "${WINDOWS_DISK}" ] || DISK_ARGS+=(-device qemu-xhci,id=xhci)
+    [ -s "${WINDOWS_DISK}" ] || DISK_ARGS+=(-device qemu-xhci,id=xhci,p2=8,p3=8)
     DISK_ARGS+=(-drive "file=${USB_FAT},if=none,id=usbfat,format=raw"
                 -device usb-storage,drive=usbfat,bus=xhci.0)
     HAVE_USB_FAT=1
@@ -218,7 +218,7 @@ if [ -n "${MKFS_EXFAT}" ] && [ -n "${FSCK_EXFAT}" ] && command -v python3 >/dev/
     rm -f "${USB_EXFAT}"
     truncate -s 5G "${USB_EXFAT}"
     "${MKFS_EXFAT}" -L USBEXFAT "${USB_EXFAT}" >/dev/null
-    [[ " ${DISK_ARGS[*]} " == *"qemu-xhci,id=xhci"* ]] || DISK_ARGS+=(-device qemu-xhci,id=xhci)
+    [[ " ${DISK_ARGS[*]} " == *"qemu-xhci,id=xhci"* ]] || DISK_ARGS+=(-device qemu-xhci,id=xhci,p2=8,p3=8)
     DISK_ARGS+=(-drive "file=${USB_EXFAT},if=none,id=usbexfat,format=raw"
                 -device usb-storage,drive=usbexfat,bus=xhci.0)
     HAVE_USB_EXFAT=1
