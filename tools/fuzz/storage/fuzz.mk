@@ -39,11 +39,12 @@ FUZZ_COV     := $(if $(findstring clang,$(shell $(FUZZ_CC) --version 2>/dev/null
 FUZZ_HAVE    := $(shell printf 'int main(void){return 0;}' | \
                   $(FUZZ_CC) $(FUZZ_SAN) -x c - -o /dev/null 2>/dev/null && echo yes)
 
-FUZZ_TARGETS := fat exfat ntfs ptable hid usb elf acpi line_edit smbios
+FUZZ_TARGETS := fat exfat ntfs ext4 ptable hid usb elf acpi line_edit smbios
 
 FUZZ_SRCS_fat    := fs/fat.c lib/unicode.c lib/time.c lib/format.c lib/crc32.c
 FUZZ_SRCS_exfat  := fs/exfat.c lib/unicode.c lib/time.c lib/format.c
 FUZZ_SRCS_ntfs   := fs/ntfs.c lib/unicode.c lib/time.c lib/format.c
+FUZZ_SRCS_ext4   := fs/ext4.c lib/crc32.c lib/format.c
 FUZZ_SRCS_ptable := block/ptable.c block/partition.c lib/unicode.c lib/format.c lib/crc32.c
 FUZZ_SRCS_hid    := drivers/usb/hid.c
 FUZZ_SRCS_usb    := lib/format.c
@@ -54,6 +55,7 @@ FUZZ_SRCS_smbios := drivers/sensors/smbios.c
 FUZZ_HARNESS_fat    := fuzz_fs.c
 FUZZ_HARNESS_exfat  := fuzz_fs.c
 FUZZ_HARNESS_ntfs   := fuzz_fs.c
+FUZZ_HARNESS_ext4   := fuzz_fs.c
 FUZZ_HARNESS_ptable := fuzz_ptable.c
 FUZZ_HARNESS_hid    := fuzz_hid.c
 FUZZ_HARNESS_usb    := fuzz_usb.c
@@ -64,11 +66,13 @@ FUZZ_HARNESS_smbios := fuzz_smbios.c
 FUZZ_DEFS_fat    := -DFS_KIND=0
 FUZZ_DEFS_exfat  := -DFS_KIND=1
 FUZZ_DEFS_ntfs   := -DFS_KIND=2
+FUZZ_DEFS_ext4   := -DFS_KIND=3
 # The largest input each target takes: the sparse images are capped by
 # shim.c, the rest are small by nature.
 FUZZ_MAXLEN_fat    := 262144
 FUZZ_MAXLEN_exfat  := 262144
 FUZZ_MAXLEN_ntfs   := 262144
+FUZZ_MAXLEN_ext4   := 262144
 FUZZ_MAXLEN_ptable := 131072
 FUZZ_MAXLEN_hid    := 4096
 FUZZ_MAXLEN_usb    := 65536

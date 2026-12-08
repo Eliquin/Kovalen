@@ -8,7 +8,7 @@
  *                                              (FILE_PATH_MAX bytes, or 0)
  *
  * VOLUME_LIST describes every disk and partition that holds a file system
- * Kovalen can read (FAT32, NTFS, exFAT), mounted or not: its device name
+ * Kovalen can read (FAT32, NTFS, exFAT, ext4), mounted or not: its device name
  * ("usb0p1"), the disk's model, the kind, where it is mounted ("" if it
  * isn't) and VOLUME_* flags. max = 0 just counts.
  *
@@ -98,7 +98,7 @@ struct disk_svc_mount {
 struct volume_device {
     char     name[16];                  /* "usb0p1", "sata0p2", "nvme0"      */
     char     model[48];                 /* the disk's, "SanDisk Cruzer"      */
-    char     kind[16];                  /* "FAT32", "NTFS", "exFAT"          */
+    char     kind[16];                  /* "FAT32", "NTFS", "exFAT", "ext4"  */
     char     path[256];                 /* where mounted; "" if not          */
     uint32_t flags;                     /* VOLUME_*                          */
     uint32_t serial;                    /* the volume's serial number, as

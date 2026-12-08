@@ -109,6 +109,8 @@ static uint32_t probe_fs(struct block_device *dev, bool *writable)
             return DISK_FS_FAT32;
         if (strcmp(kind, "NTFS") == 0)
             return DISK_FS_NTFS;
+        if (strcmp(kind, "ext4") == 0)
+            return DISK_FS_EXT4;
         return DISK_FS_EXFAT;
     }
     uint8_t *s = kmalloc(SECTOR_SIZE);
@@ -134,6 +136,8 @@ static const char *protect_reason(const struct ptable *t, const struct pt_entry 
 {
     if (fs == DISK_FS_NTFS)
         return "Windows (NTFS)";
+    if (fs == DISK_FS_EXT4)
+        return "Linux (ext4)";
     if (fs == DISK_FS_BITLOCKER)
         return "BitLocker-encrypted (Windows)";
     if (e == NULL)

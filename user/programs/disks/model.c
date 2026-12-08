@@ -63,6 +63,7 @@ const char *fs_name(uint32_t fs)
     case DISK_FS_FAT32:     return "FAT32";
     case DISK_FS_NTFS:      return "NTFS";
     case DISK_FS_EXFAT:     return "exFAT";
+    case DISK_FS_EXT4:      return "ext4";
     case DISK_FS_BITLOCKER: return "BitLocker";
     case DISK_FS_OTHER:     return "Unknown";
     default:                return "-";
@@ -436,7 +437,8 @@ static bool may_do(const struct context *c, enum action a, char *why, size_t siz
     case ACT_MOUNT:
         if (mounted)
             return say(why, size, "Already mounted");
-        if (p->fs != DISK_FS_FAT32 && p->fs != DISK_FS_NTFS && p->fs != DISK_FS_EXFAT)
+        if (p->fs != DISK_FS_FAT32 && p->fs != DISK_FS_NTFS && p->fs != DISK_FS_EXFAT &&
+            p->fs != DISK_FS_EXT4)
             return say(why, size, "No file system Kovalen can read");
         return true;
     case ACT_UNMOUNT:

@@ -11,8 +11,9 @@
  * repair; then resizes and relabels) - on a volume that may be lying
  * about everything.
  *
- * Built three times (FS_KIND): FAT32 (fat.c), exFAT (exfat.c), NTFS
- * (ntfs.c), each with its own seeds. The input is a plain image or a
+ * Built four times (FS_KIND): FAT32 (fat.c), exFAT (exfat.c), NTFS
+ * (ntfs.c), ext4 (ext4.c, which must never write: checked), each with
+ * its own seeds. The input is a plain image or a
  * sparse one (shim.c).
  */
 #include <stdio.h>
@@ -23,11 +24,13 @@
 #include "fs/fat.h"
 #include "fs/exfat.h"
 #include "fs/ntfs.h"
+#include "fs/ext4.h"
 #include "lib/panic.h"
 
 #define FS_FAT   0
 #define FS_EXFAT 1
 #define FS_NTFS  2
+#define FS_EXT4  3
 #ifndef FS_KIND
 #define FS_KIND FS_FAT
 #endif
@@ -46,9 +49,13 @@ static int mount_it(struct block_device *dev, struct filesystem **fs)
 #elif FS_KIND == FS_EXFAT
     exfat_probe(dev);
     return exfat_mount(dev, fs);
-#else
+#elif FS_KIND == FS_NTFS
     ntfs_probe(dev);
     return ntfs_mount(dev, fs);
+#else
+    ext4_probe(dev);
+    ext4_volume_serial(dev);
+    return ext4_mount(dev, fs);
 #endif
 }
 
@@ -132,7 +139,19 @@ static void visit(struct filesystem *fs, const char *path, int depth, int *budge
         char child[FILE_PATH_MAX];
         join(child, path, names[depth][i]);
         struct file_info info;
-        fs->ops->stat(fs, child, &info);
+        /* A link: its text (the VFS would follow it; the driver never). */
+        if (fs->ops->stat(fs, child, &info) == 0 && info.type == FILE_TYPE_LINK &&
+            fs->ops->readlink != NULL) {
+            char target[FILE_PATH_MAX];
+            int n = fs->ops->readlink(fs, child, target, sizeof target);
+            if (n >= 0 && (n >= (int)sizeof target || target[n] != '\0'))
+                panic("readlink returned %d without its terminator", n);
+            /* Walking through a link is the VFS's job: -ENOTDIR here. */
+            char through[FILE_PATH_MAX];
+            join(through, child, "x");
+            if (fs->ops->stat(fs, through, &info) == 0)
+                panic("a path walked through the link %s", child);
+        }
         /* The same name in another case: the lookups compare names
          * without caring about case (FAT, exFAT and NTFS all do). */
         for (char *p = child + strlen(path); *p; p++)
@@ -278,6 +297,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     struct fuzz_disk disk;
     fuzz_disk_init(&disk, "fuzz0", image, image_size, true);
     read_volume(&disk.dev);
+#if FS_KIND == FS_EXT4
+    /* On a writable disk too: the driver must never write a byte. */
+    fuzz_disk_init(&disk, "fuzz0", image, image_size, false);
+    read_volume(&disk.dev);
+    if (disk.writes != 0)
+        panic("the ext4 driver wrote %lu sectors", (unsigned long)disk.writes);
+#endif
 #if FS_KIND == FS_FAT || FS_KIND == FS_EXFAT
     /* And writable. */
     fuzz_disk_init(&disk, "fuzz0", image, image_size, false);

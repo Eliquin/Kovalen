@@ -250,7 +250,15 @@ understand all of it.
   and exFAT volumes there - exFAT with files bigger than 4 GB, so a
   film fits; NTFS is never written. An exFAT volume that uses TexFAT,
   has unknown flags or a bad checksum, or was not unmounted cleanly
-  stays read-only, and the kernel log says why.) Which volume is mounted where is up to the disk service
+  stays read-only, and the kernel log says why.) **Linux disks** too,
+  read-only: **ext4** (and ext2, ext3) as Linux's `mkfs.ext4` makes it
+  today - checksums checked, big folders, files over 4 GB, sparse files,
+  symbolic and hard links - with Linux's owners, groups and permissions
+  shown exactly as stored (Linux's user numbers, which need not match
+  Kovalen's accounts). Nothing on them is ever written, not even the
+  mount count. A Linux disk that was not shut down cleanly (its journal
+  still holds changes) is not mounted: let Linux check it (`e2fsck`)
+  first. Which volume is mounted where is up to the disk service
   `diskk`: root can give a stick, by its serial number, its own folder
   (`/backup`), make it read-only or keep it from being mounted by itself
   (`/home/root/Settings/disks.conf`; docs/SERVICES.md section 15).
@@ -553,7 +561,7 @@ src/
                       and CCMP
   input/              the input hub, keyboard layouts, keys -> console text
   block/              disks: the block cache, partitions, RAM disks
-  fs/                 files: the VFS, FAT32, exFAT, NTFS (read-only),
+  fs/                 files: the VFS, FAT32, exFAT, NTFS and ext4 (read-only),
                       ramfs (/tmp), bootfs (/bin, /res),
   mm/                 memory management
   sync/               locks
@@ -674,6 +682,7 @@ Read the files in the order the computer runs them:
 | 80 | `src/drivers/usb/xhci.c` (bulk, `storage_command`), `msc.c` | **USB disks:** bulk-only transport, SCSI commands, a thread per disk, unplugging while mounted |
 | 81 | `src/fs/ntfs.c` | **NTFS:** the MFT, attributes and run lists, fixups, B-tree folders, LZNT1 compression |
 | 82 | `src/fs/exfat.c` | **exFAT:** FAT's successor - entry sets, checksums, name hashes, "no FAT chain" files and turning them into chains, 64-bit sizes and ValidDataLength, the order of writes and the VolumeDirty flag |
+| 82a | `src/fs/ext4.c` | **ext4 (reading):** superblock, groups and inodes, extent trees and ext2's block maps, folders with an htree read in order, inline data, CRC-32C on every piece of metadata, and what a hostile disk can't make it do |
 | 83 | `user/programs/files/menu.c`, `properties.c` | **Right-click menus and Properties:** one function that measures, draws and hit-tests; counting a huge folder without freezing the window; showing only what the kernel would allow |
 | 84 | `src/proc/terminal.h`, `terminal.c` | **Terminals:** a pseudo-terminal - two rings, a foreground of its own, hanging up when the window closes |
 | 85 | `src/shell/common.h` (`struct shell_session`), `shell.c` (`shell_terminal_main`) | Many shells at once: everything a shell remembers moved into a session; where `kprintf` goes (`src/lib/kprintf.c`) |
@@ -1326,7 +1335,14 @@ makes folders, renames and deletes, and a file of more than 4 GiB that
 turns from one run of clusters into a FAT chain; afterwards `fsck.exfat`
 (exfatprogs) must find it clean and `tests/exfat-read.py` - written from
 the specification, not from Kovalen's driver - must read every file back
-and find the allocation bitmap exactly matching what the files own. Inside Kovalen, `run filetest /disk`
+and find the allocation bitmap exactly matching what the files own. A
+SATA disk holds four Linux volumes made by Linux's own `mke2fs` and
+`debugfs` (`tests/make-ext4-disk.sh`): ext4 as made today, an older ext4,
+ext2 and ext4 with 1 KiB blocks, with a folder of 600 names (an htree), a
+5 GiB sparse file, a file in 300 pieces, space set aside but never
+written, links of every kind, a FIFO and odd owners; every file must read
+back with the SHA-256 its MANIFEST.txt gives, and afterwards the disk must
+be byte for byte as it was (needs `e2fsprogs` and `gdisk`). Inside Kovalen, `run filetest /disk`
 tests the file system calls on the disk from a user program.
 
 The disk manager gets two more SATA disks of its own. Kernel tests make a
