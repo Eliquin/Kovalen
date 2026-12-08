@@ -687,7 +687,25 @@ static int fsinfo_write(struct fat_volume *v)
     return err;
 }
 
-/* Count free clusters by reading the whole FAT. */
+/* FSInfo's free count as the disk itself holds it (past the cache), or
+ * FREE_UNKNOWN when it can't be read or there is no FSInfo. */
+static uint32_t fsinfo_on_disk(struct fat_volume *v)
+{
+    if (v->fsinfo_sector == 0)
+        return FREE_UNKNOWN;
+    struct block_device *disk = v->dev->parent != NULL ? v->dev->parent : v->dev;
+    uint64_t at = (v->dev->parent != NULL ? v->dev->start : 0) + v->fsinfo_sector;
+    const struct fat_fsinfo *info = (const struct fat_fsinfo *)v->io;
+    if (block_read_device(disk, at, 1, v->io) < 0 || info->lead_signature != FSINFO_LEAD ||
+        info->struct_signature != FSINFO_STRUCT)
+        return FREE_UNKNOWN;
+    return info->free_count;
+}
+
+/* Count free clusters by reading the whole FAT: the count in memory only.
+ * Looking (df, statfs) writes nothing; FSInfo gets the count when the
+ * volume is next changed (a read-write mount that doesn't trust FSInfo
+ * has marked it for rewriting already: see fat_mount). */
 static int count_free(struct fat_volume *v)
 {
     uint32_t free = 0;
@@ -699,7 +717,6 @@ static int count_free(struct fat_volume *v)
         free += value == 0;
     }
     v->free_count = free;
-    v->fsinfo_dirty = true;
     return 0;
 }
 
@@ -2423,6 +2440,12 @@ static int mount_internal(struct block_device *dev, bool force_read_only,
     if (v->was_dirty)
         klog_warn("fat: %s was not unmounted cleanly; run \"fsck\" to check it",
                 dev->name);
+    /* A read-write mount that doesn't believe FSInfo's count makes it say
+     * "unknown" (or the true count, once a change counted it) at the next
+     * sync: a clean unmount must never leave behind a stale count that
+     * the next mount would trust. */
+    if (!v->read_only && v->fsinfo_sector != 0 && v->free_count == FREE_UNKNOWN)
+        v->fsinfo_dirty = true;
     /* Mark it in use: if we crash now, the next mount will know. */
     if (!v->read_only && (set_clean(v, false) < 0 || window_flush(v) < 0)) {
         klog_warn("fat: %s: can't write to the volume; mounting read-only", dev->name);
@@ -2937,15 +2960,20 @@ int fat_check_ex(struct filesystem *fs, bool repair, struct fat_check_report *ou
     out->free_clusters = free;
     if (v->free_count != FREE_UNKNOWN && v->free_count != free)
         out->free_count_wrong = true;
+    /* A check only reports: the count in memory and FSInfo stay as they
+     * are, so no later sync writes what a check found. A repair corrects
+     * both, syncs, and reads FSInfo back to say whether it holds it. */
+    if (!repair)
+        return 0;
     if (v->free_count != free) {
-        v->free_count = free;               /* the in-memory value, at least */
+        v->free_count = free;
         v->fsinfo_dirty = true;
     }
-    if (repair) {
-        err = fat_sync(fs);
-        if (err == 0 && !out->bad_chains && !out->cross_links)
-            v->was_dirty = false;           /* it is consistent again */
-    }
+    err = fat_sync(fs);
+    if (err == 0 && !out->bad_chains && !out->cross_links)
+        v->was_dirty = false;               /* it is consistent again */
+    if (err == 0 && out->free_count_wrong)
+        out->free_count_saved = v->fsinfo_sector != 0 && fsinfo_on_disk(v) == free;
     return err;
 }
 

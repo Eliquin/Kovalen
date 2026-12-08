@@ -1247,7 +1247,9 @@ shutdown
 a few seconds after it changes, and `shutdown` writes everything and marks
 the volume as cleanly closed before switching the VM off. If the VM is
 powered off another way, the next boot warns about it; `sudo fsck` checks
-the disk and `sudo fsck /disk repair` fixes what it can. The disk is ordinary FAT32:
+the disk - a check only reads, and changes nothing, not even a wrong
+free-space count - and `sudo fsck /disk repair` fixes what it can and
+says whether the fixes are on the disk. The disk is ordinary FAT32:
 attach the `.vmdk` to a Windows or Linux VM and the files are there.
 
 ## Build it yourself (on Windows, using WSL)

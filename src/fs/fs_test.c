@@ -670,6 +670,67 @@ KTEST(fat_failed_write_leaves_no_cluster_behind)
     fat_teardown();
 }
 
+/* The FSInfo sector of the test volume, as the disk holds it. */
+static bool raw_fsinfo(uint8_t *sector, uint32_t *at)
+{
+    uint8_t boot[512];
+    if (block_read_device(fat_disk, 0, 1, boot) < 0)
+        return false;
+    *at = (uint32_t)boot[48] | (uint32_t)boot[49] << 8;
+    return *at != 0 && block_read_device(fat_disk, *at, 1, sector) == 0;
+}
+
+static uint32_t le32_at(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* A wrong free count in FSInfo: a check (fsck without repair) reports it
+ * and changes nothing - FSInfo's bytes are the same after a sync and an
+ * unmount; a repair corrects it, and FSInfo on the disk says so. */
+KTEST(fat_check_only_leaves_fsinfo_alone_and_repair_saves_it)
+{
+    KCHECK_EQ(fat_setup(), 0);
+    KCHECK_EQ(put_file(MOUNT "/a.txt", "some data", 9), 0);
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+    uint8_t sector[512], again[512];
+    uint32_t at;
+    KCHECK(raw_fsinfo(sector, &at));
+    uint32_t right = le32_at(sector + 488);
+    uint32_t wrong = right - 7;
+    sector[488] = (uint8_t)wrong;
+    sector[489] = (uint8_t)(wrong >> 8);
+    sector[490] = (uint8_t)(wrong >> 16);
+    sector[491] = (uint8_t)(wrong >> 24);
+    KCHECK_EQ(block_write(fat_disk, at, 1, sector), 0);
+    KCHECK_EQ(block_sync(fat_disk), 0);
+    KCHECK_EQ(storage_mount(fat_disk, MOUNT, NULL), 0);    /* clean: FSInfo trusted */
+
+    /* Check only: found, reported, nothing written. */
+    struct fat_check_report report;
+    KCHECK_EQ(fat_problems(false, &report), 0);
+    KCHECK(report.free_count_wrong);
+    KCHECK(!report.free_count_saved);
+    KCHECK_EQ(report.free_clusters, right);
+    KCHECK_EQ(vfs_sync_all(), 0);
+    KCHECK(raw_fsinfo(again, &at));
+    KCHECK_EQ(memcmp(sector, again, 512), 0);
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+    KCHECK(raw_fsinfo(again, &at));
+    KCHECK_EQ(memcmp(sector, again, 512), 0);
+
+    /* Repair: corrected, synced, on the disk. */
+    KCHECK_EQ(storage_mount(fat_disk, MOUNT, NULL), 0);
+    KCHECK_EQ(fat_problems(true, &report), 0);
+    KCHECK(report.free_count_wrong);
+    KCHECK(report.free_count_saved);
+    KCHECK(raw_fsinfo(again, &at));
+    KCHECK_EQ(le32_at(again + 488), right);
+    KCHECK_EQ(fat_problems(false, &report), 0);
+    KCHECK(!report.free_count_wrong);
+    fat_teardown();
+}
+
 /* run-tests.sh attaches a SATA disk prepared on the host with mkfs.fat:
  * a FAT32 partition labelled HOSTFAT, holding HELLO.TXT. If it is there,
  * it must have been mounted at /disk during boot, and be readable. (Run
