@@ -587,11 +587,11 @@ static void test_big_folder(const char *folder, int many)
 }
 
 /* A folder with many entries: listing, sorting and deleting stay correct.
- * (2000: the kernel test runs this twice, and /tmp's folders are lists -
- * reading or filling one costs O(n^2) in the kernel - so 5000 would add
- * seconds to a test run near its time limit. 5000 measured once, under
- * QEMU without KVM: read 400-510 ms, sorted 17-20 ms, filtered 1 ms,
- * sorted again 13-19 ms.) */
+ * (2000: chosen when reading or filling a folder in /tmp cost O(n^2) in
+ * the kernel. 5000 measured then, under QEMU without KVM: read 400-510
+ * ms, sorted 17-20 ms, filtered 1 ms, sorted again 13-19 ms. Since K143
+ * ramfs reads a folder in O(n) and finds a name by a hash: 2000 read in
+ * 30 ms.) */
 static void test_many(void)
 {
     enum { MANY = 2000 };
