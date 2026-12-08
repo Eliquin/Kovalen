@@ -161,6 +161,11 @@ void console_catch_up(void)
     }
 }
 
+bool console_scroll_pending(void)
+{
+    return pending_scroll_set;
+}
+
 void console_pointer_moved(int64_t x, int64_t y)
 {
     uint64_t flags = spin_lock_irqsave(&parked_lock);

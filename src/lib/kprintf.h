@@ -26,6 +26,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include "lib/format.h"
 
 
@@ -66,6 +67,11 @@ void console_scroll(int64_t lines);
  * scroll), if the console is free right now. Safe in interrupt handlers;
  * not with the input lock held. */
 void console_catch_up(void);
+
+/* Is a scroll of the console waiting (console_scroll)? The input path
+ * calls console_catch_up only then: a key press must stay quick, and
+ * leave other waiting output to the next print. */
+bool console_scroll_pending(void);
 void kvprintf(const char *format, va_list args);
 
 /*

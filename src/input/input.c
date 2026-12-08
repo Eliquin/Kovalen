@@ -358,7 +358,8 @@ void input_report_key(uint16_t key, bool pressed)
     if (revoked != NULL)
         kprintf("\n[input] Ctrl+Alt+Backspace: keyboard and mouse taken back from \"%s\"\n",
                 revoked->name);
-    console_catch_up();                 /* a scroll key for the console (tty.c) */
+    if (console_scroll_pending())
+        console_catch_up();             /* a scroll key for the console (tty.c) */
 }
 
 /* Common part of both pointer reports (input_lock held): move, update
@@ -437,7 +438,7 @@ void input_report_motion(int32_t dx, int32_t dy, int32_t wheel, int32_t hwheel,
     spin_unlock_irqrestore(&input_lock, flags);
     if (moved)
         console_pointer_moved(x, y);
-    else if (wheel != 0)
+    else if (wheel != 0 && console_scroll_pending())
         console_catch_up();             /* the console scrolls (tty.c) */
 }
 
@@ -460,7 +461,7 @@ void input_report_position(uint32_t x, uint32_t y, uint32_t range, int32_t wheel
     spin_unlock_irqrestore(&input_lock, flags);
     if (moved)
         console_pointer_moved(px, py);
-    else if (wheel != 0)
+    else if (wheel != 0 && console_scroll_pending())
         console_catch_up();             /* the console scrolls (tty.c) */
 }
 
