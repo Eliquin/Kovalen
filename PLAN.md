@@ -522,7 +522,8 @@ until the kernel is hardened and fast*). After the Foundation:
    the desktop ready 52 ms after the password; memtest on the Legion (Helium-358,
    December 2026): 14088 MiB of free RAM, 5 patterns, no errors in 61 s
    (Helium-351's run had found a kernel bug instead: a 2 MiB run that
-   crossed two touching memory regions could not be freed - fixed); K90 done after it, December 2026: programs are
+   crossed two touching memory regions could not be freed - fixed); `selftest`
+   there: the 12 apps' self-tests, all passed; K90 done after it, December 2026: programs are
    mapped from their files, not copied): a second full audit of `src/` after the v0.3
    changes; the kernel debt that is cheap now and expensive later
    (program images mapped instead of copied K90, CPU exceptions as
