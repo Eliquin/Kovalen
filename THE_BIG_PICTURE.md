@@ -262,7 +262,7 @@ Features:
 - File locking.
   <sub>⬜</sub>
 - Symbolic links.
-  <sub>⬜ FAT has none; with ext4.</sub>
+  <sub>✅ Symbolic and hard links in the RAM file system; the VFS follows them. FAT has none; ext4 later.</sub>
 - Mount and unmount operations.
   <sub>✅ Root-only `mount` / `umount`, the disk manager.</sub>
 - Disk caching.

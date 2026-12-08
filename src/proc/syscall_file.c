@@ -353,8 +353,11 @@ FILE_SYSCALL(sys_fs_info)
 FILE_SYSCALL(sys_chdir)
 {
     UNUSED3(a2, a3, a4); (void)a5;
-    char path[FILE_PATH_MAX];
-    int err = user_path(a1, path);
+    char typed[FILE_PATH_MAX], path[FILE_PATH_MAX];
+    int err = user_path(a1, typed);
+    /* Kept with its links resolved, like `pwd -P` (fs/vfs.h). */
+    if (err == 0)
+        err = vfs_realpath(typed, true, path);
     struct file_info info;
     if (err == 0)
         err = vfs_stat(path, &info);
@@ -401,4 +404,78 @@ FILE_SYSCALL(sys_getcwd)
     if (copy_to_user((void *)a1, cwd, length + 1) < 0)
         return -EFAULT;
     return (int64_t)length;
+}
+
+/*
+ * SYS_LINK (abi/syscall.h, LINK_*): symbolic and hard links. The checks -
+ * w on the folder a new name goes in, following links only where allowed,
+ * hard links only of files one owns or may read and write - are the
+ * VFS's (fs/vfs.c), as for every other file call.
+ */
+FILE_SYSCALL(sys_link)
+{
+    char *paths = kmalloc(2 * FILE_PATH_MAX);
+    if (paths == NULL)
+        return -ENOMEM;
+    char *first = paths, *second = paths + FILE_PATH_MAX;
+    int64_t err;
+    switch (a1) {
+    case LINK_SYMLINK: {
+        if (a4 != 0 || a5 != 0) {
+            err = -EINVAL;
+            break;
+        }
+        /* The target is kept as text, exactly: not made absolute. */
+        long length = copy_string_from_user(first, (const char *)a2, FILE_PATH_MAX);
+        err = length < 0 ? length : length == 0 ? -EINVAL : 0;
+        if (err == 0)
+            err = user_path(a3, second);
+        if (err == 0)
+            err = vfs_symlink(first, second);
+        break;
+    }
+    case LINK_READ: {
+        if (a5 != 0 || a4 == 0) {
+            err = -EINVAL;
+            break;
+        }
+        err = user_path(a2, first);
+        if (err == 0)
+            err = vfs_readlink(first, second);
+        if (err >= 0 && (uint64_t)err + 1 > a4)
+            err = -ERANGE;
+        if (err >= 0 && copy_to_user((void *)a3, second, (size_t)err + 1) < 0)
+            err = -EFAULT;
+        break;
+    }
+    case LINK_HARD:
+        if (a4 != 0 || a5 != 0) {
+            err = -EINVAL;
+            break;
+        }
+        err = user_path(a2, first);
+        if (err == 0)
+            err = user_path(a3, second);
+        if (err == 0)
+            err = vfs_link(first, second);
+        break;
+    case LINK_LSTAT: {
+        if (a4 != 0 || a5 != 0) {
+            err = -EINVAL;
+            break;
+        }
+        struct file_info info;
+        err = user_path(a2, first);
+        if (err == 0)
+            err = vfs_lstat(first, &info);
+        if (err == 0 && copy_to_user((void *)a3, &info, sizeof info) < 0)
+            err = -EFAULT;
+        break;
+    }
+    default:
+        err = -EINVAL;
+        break;
+    }
+    kfree(paths);
+    return err;
 }

@@ -25,6 +25,14 @@
  * it is: a different spelling of an allowed folder (FAT ignores case) is
  * refused, never the other way round - a spelling can only lose trust.
  *
+ * SYMBOLIC LINKS: the path judged is the one the VFS really opened, with
+ * every link resolved (struct vfs_file's path), never the spelling the
+ * caller gave. A link inside an allowed place that points elsewhere runs
+ * nothing from elsewhere; a link elsewhere pointing at an allowed program
+ * runs that program, judged where it really is. An allowed place is kept
+ * by its real path too (exec_policy_allow): a link in its path that is
+ * changed later can't move the place.
+ *
  * WHY THERE IS NO OTHER WAY IN
  * This is the only way a program's code gets into memory: process.c's
  * spawn is the only caller of elf_load_file(). A program can't make memory
@@ -184,17 +192,19 @@ int exec_policy_open_image(const char *path, uint64_t max_size, struct vfs_file 
     int err = vfs_open(path, FILE_READ, &file);
     if (err < 0)
         return err;
+    /* Where the file really is, links resolved (see SYMBOLIC LINKS). */
+    const char *real = file->path;
     bool open = exec_policy_open();
-    enum trust verdict = open ? TRUST_BIN : trusted(path, file->fs);
+    enum trust verdict = open ? TRUST_BIN : trusted(real, file->fs);
     if (verdict == TRUST_NONE) {
-        log_refusal(path, file->fs);
+        log_refusal(real, file->fs);
         vfs_close(file);
         return -EUNTRUSTED;
     }
     struct file_info info;
     err = vfs_fstat(file, &info);
     if (err == 0 && !owner_ok(verdict, &info)) {
-        log_refusal(path, file->fs);
+        log_refusal(real, file->fs);
         vfs_close(file);
         return -EUNTRUSTED;
     }
@@ -240,7 +250,7 @@ int exec_policy_check(const char *path)
     if (err < 0)
         return err;
     if (!exec_policy_open()) {
-        enum trust verdict = trusted(normal, file->fs);
+        enum trust verdict = trusted(file->path, file->fs);
         struct file_info info;
         if (verdict == TRUST_NONE)
             err = -EUNTRUSTED;
@@ -403,7 +413,7 @@ int exec_policy_allow(const char *path, uint32_t flags)
     if (flags & ~SECURITY_ALLOW_FLAGS)
         return -EINVAL;
     char normal[FILE_PATH_MAX];
-    int err = vfs_normalize(path, normal);
+    int err = vfs_realpath(path, true, normal);     /* the place, not a link to it */
     if (err < 0)
         return err;
     if (strcmp(normal, "/") == 0)
@@ -461,16 +471,20 @@ int exec_policy_allow(const char *path, uint32_t flags)
 
 int exec_policy_disallow(const char *path)
 {
-    char normal[FILE_PATH_MAX];
+    /* As written, or as a link in it leads (the places are kept by their
+     * real paths): either removes it. */
+    char normal[FILE_PATH_MAX], real[FILE_PATH_MAX];
     int err = vfs_normalize(path, normal);
     if (err < 0)
         return err;
+    if (vfs_realpath(normal, true, real) < 0)
+        strlcpy(real, normal, sizeof real);
     mutex_lock(&change_mutex);
     struct security_place removed;
     size_t removed_at = SECURITY_PLACES_MAX;
     uint64_t flags = spin_lock_irqsave(&policy_lock);
     for (size_t i = 0; i < place_count; i++)
-        if (strcmp(places[i].path, normal) == 0) {
+        if (strcmp(places[i].path, normal) == 0 || strcmp(places[i].path, real) == 0) {
             removed = places[i];
             removed_at = i;
             memmove(&places[i], &places[i + 1], (place_count - i - 1) * sizeof places[0]);

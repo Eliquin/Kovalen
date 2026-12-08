@@ -630,6 +630,16 @@ permission model doesn't fit Kovalen's. FAT32 stays for the boot stick
 and old drives. A file system designed from scratch for Kovalen is not
 planned while ext4 serves.
 
+**Links (Stage F step 1, December 2026).** The VFS has symbolic and
+hard links, ready for ext4: `SYS_LINK` (make a symbolic link, read
+one, make a hard link, stat without following), `FILE_NOFOLLOW`, and
+a link count in `struct file_info`. The VFS follows links part by
+part, at most 40 per path (`-ELOOP`), and every check (permissions,
+private homes, the security store, which programs may run) judges the
+real path. Protected symbolic and hard links work as on Linux. Only
+the RAM file system has links now; FAT, exFAT, NTFS and the boot file
+system have none (`-EPERM`). ext4 gets them when it comes.
+
 ### Real hardware checkpoints
 
 At the end of every stage the owner boots the ISO on the Legion 5 and

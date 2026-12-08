@@ -408,6 +408,11 @@ int process_spawn_with(const char *program, const char *const *argv, size_t argc
     err = exec_policy_open_image(path, PROGRAM_FILE_MAX, &image, &image_size);
     if (err < 0)
         return err == -EISDIR || err == -EFBIG ? -ENOEXEC : err;
+    /* From here on the program is known by where it really is: the path
+     * the image was opened at, symbolic links resolved (fs/vfs.h). A link
+     * named "accountk" elsewhere is not /bin/accountk, and a link to
+     * /bin/hello is /bin/hello. */
+    strlcpy(path, image->path, sizeof path);
 
     /* The process is called by the last part of the path. */
     const char *name = strrchr(path, '/') + 1;

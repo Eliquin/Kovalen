@@ -1433,7 +1433,7 @@ static bool rename_done(int button, const char *typed)
     const char *old_name = path_name(pending_path);
     bool case_only = strlen(name) == strlen(old_name) &&
                      name_starts_with(name, old_name, strlen(old_name));
-    if (!case_only && file_stat(target, &info) == 0) {
+    if (!case_only && file_lstat(target, &info) == 0) {
         dialog_set_error("There is already a file or folder with that name.");
         return false;
     }
@@ -3623,6 +3623,8 @@ int main(int argc, char **argv)
         return files_selftest();
     if (argc == 3 && strcmp(argv[1], "--selftest-crash") == 0)
         return files_selftest_crash(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "--selftest-links") == 0)
+        return files_selftest_links(argv[2]);
     files_crash_guard();
     if (argc == 3 && strcmp(argv[1], "--properties") == 0) {
         char cwd[FILE_PATH_MAX], target[FILE_PATH_MAX];

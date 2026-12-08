@@ -77,7 +77,7 @@ int cred_check_sticky(const struct cred *c, const struct file_info *dir,
 void mode_string(uint32_t type, uint32_t mode, char *out)
 {
     static const char letters[] = "rwxrwxrwx";
-    out[0] = type == FILE_TYPE_DIR ? 'd' : '-';
+    out[0] = type == FILE_TYPE_DIR ? 'd' : type == FILE_TYPE_LINK ? 'l' : '-';
     for (int i = 0; i < 9; i++)
         out[1 + i] = (mode & (0400u >> i)) ? letters[i] : '-';
     if (mode & FILE_MODE_STICKY)

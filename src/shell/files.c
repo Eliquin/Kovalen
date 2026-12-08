@@ -8,6 +8,8 @@
  *   echo TEXT > FILE, >> FILE        write (or append) a line to a file
  *   touch FILE                       create an empty file
  *   cp FROM TO, mv FROM TO           copy, move or rename
+ *   ln [-s] TARGET NAME              a hard link (-s: a symbolic link)
+ *   readlink PATH                    what a symbolic link points to
  *   rm [-r] PATH..., mkdir, rmdir    delete, make directories
  *   df, sync                         free space; write everything to disk
  *   disks, lspci                     what hardware is there
@@ -131,8 +133,11 @@ void cmd_cd(const char *args)
  *
  *   drwxr-xr-x  user   users        <DIR>  2026-12-04 10:31  docs/
  *   -rw-r--r--  user   users          120  2026-12-04 10:30  notes.txt
+ *   lrwxrwxrwx  user   users            9  2026-12-04 10:32  todo -> notes.txt
+ *
+ * `path` is where the entry is (for a link's target), or NULL.
  */
-static void print_entry(const struct file_entry *e, bool long_format)
+static void print_entry(const struct file_entry *e, const char *path, bool long_format)
 {
     char date[20], size[16];
     format_date(e->modified, date);
@@ -145,6 +150,11 @@ static void print_entry(const struct file_entry *e, bool long_format)
         mode_string(e->type, e->mode, mode);
         kprintf("  %s  %-9s %-9s ", mode, account_user_name(e->uid, user, sizeof user),
                 account_group_name(e->gid, group, sizeof group));
+    }
+    char target[FILE_PATH_MAX];
+    if (e->type == FILE_TYPE_LINK && path != NULL && vfs_readlink(path, target) >= 0) {
+        kprintf("  %12s  %s  %s -> %s\n", size, date, e->name, target);
+        return;
     }
     kprintf("  %12s  %s  %s%s\n", size, date, e->name, e->type == FILE_TYPE_DIR ? "/" : "");
 }
@@ -219,13 +229,18 @@ static void list_directory(const char *path, bool long_format)
     uint64_t mark = shell_break_mark();
     uint64_t total = 0;
     size_t files = 0;
+    char *entry_path = kmalloc(FILE_PATH_MAX);
     for (size_t i = 0; i < count && !shell_break_pressed(mark); i++) {
-        print_entry(&list[i], long_format);
-        if (list[i].type == FILE_TYPE_FILE) {
+        bool named = entry_path != NULL &&
+            (size_t)ksnprintf(entry_path, FILE_PATH_MAX, "%s/%s",
+                              strcmp(path, "/") == 0 ? "" : path, list[i].name) < FILE_PATH_MAX;
+        print_entry(&list[i], named ? entry_path : NULL, long_format);
+        if (list[i].type != FILE_TYPE_DIR) {          /* files and links */
             files++;
-            total += list[i].size;
+            total += list[i].type == FILE_TYPE_FILE ? list[i].size : 0;
         }
     }
+    kfree(entry_path);
     char size[16];
     human_size(total, size, sizeof size);
     kprintf("  %lu file(s), %s; %lu dir(s)%s\n", (uint64_t)files, size,
@@ -261,7 +276,13 @@ void cmd_ls(const char *args)
         struct file_info info;
         int err = shell_path(words[i], path);
         if (err == 0)
-            err = vfs_stat(path, &info);
+            err = vfs_lstat(path, &info);
+        /* A link to a folder lists the folder (as `ls` does on Unix);
+         * any other link is shown as itself, "name -> target". */
+        struct file_info followed;
+        if (err == 0 && info.type == FILE_TYPE_LINK && vfs_stat(path, &followed) == 0 &&
+            followed.type == FILE_TYPE_DIR)
+            info = followed;
         if (err < 0) {
             complain("ls", words[i], err);
             continue;
@@ -275,7 +296,7 @@ void cmd_ls(const char *args)
                                     .modified = info.modified, .mode = info.mode,
                                     .uid = info.uid, .gid = info.gid };
             strlcpy(e.name, base_name(path), sizeof e.name);
-            print_entry(&e, long_format);
+            print_entry(&e, path, long_format);
         }
     }
 }
@@ -479,7 +500,7 @@ static bool two_paths(const char *command, const char *args, char *from, char *t
     }
     int err = shell_path(words[0], from);
     if (err == 0)
-        err = vfs_stat(from, from_info);
+        err = vfs_lstat(from, from_info);       /* a link: itself */
     if (err < 0) {
         complain(command, words[0], err);
         return false;
@@ -513,6 +534,11 @@ void cmd_cp(const char *args)
     struct file_info info;
     if (!two_paths("cp", args, from, to, &info))
         return;
+    /* cp copies what a link points to (as on Unix). */
+    if (info.type == FILE_TYPE_LINK && vfs_stat(from, &info) < 0) {
+        kprintf("cp: %s is a link to nothing\n", from);
+        return;
+    }
     if (info.type == FILE_TYPE_DIR) {
         kprintf("cp: %s is a directory (copying directories isn't supported)\n", from);
         return;
@@ -532,7 +558,18 @@ void cmd_mv(const char *args)
     if (!two_paths("mv", args, from, to, &info))
         return;
     int err = vfs_rename(from, to);
-    if (err == -EXDEV && info.type == FILE_TYPE_FILE) {
+    if (err == -EXDEV && info.type == FILE_TYPE_LINK) {
+        /* Another filesystem: the same link there, then this one goes. */
+        char target[FILE_PATH_MAX];
+        err = vfs_readlink(from, target);
+        if (err >= 0)
+            err = vfs_symlink(target, to);
+        if (err == 0) {
+            err = vfs_unlink(from);
+            if (err < 0)
+                vfs_unlink(to);
+        }
+    } else if (err == -EXDEV && info.type == FILE_TYPE_FILE) {
         /* Another filesystem: copy, then delete the original. */
         uint64_t copied;
         err = copy_file(from, to, &copied);
@@ -549,9 +586,88 @@ void cmd_mv(const char *args)
         complain("mv", from, err);
 }
 
+/* ---------------------------------------------------- ln, readlink -- */
+
+void cmd_ln(const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    int count = words_of(args, line, words, "ln");
+    if (count < 0)
+        return;
+    bool symbolic = count > 0 && strcmp(words[0], "-s") == 0;
+    int first = symbolic ? 1 : 0;
+    if (count - first != 2) {
+        kprintf("Usage: ln TARGET NAME     a second name for a file (a hard link)\n"
+                "       ln -s TARGET NAME  a symbolic link: NAME points to TARGET\n");
+        return;
+    }
+    char name[FILE_PATH_MAX];
+    int err = shell_path(words[first + 1], name);
+    struct file_info info;
+    /* "ln -s a.txt docs" means docs/a.txt, like cp. */
+    if (err == 0 && vfs_stat(name, &info) == 0 && info.type == FILE_TYPE_DIR) {
+        const char *base = base_name(words[first]);
+        size_t length = strlen(name);
+        if (base[0] == '\0' || length + 1 + strlen(base) >= FILE_PATH_MAX)
+            err = -ENAMETOOLONG;
+        else
+            ksnprintf(name + length, FILE_PATH_MAX - length, "%s%s", length > 1 ? "/" : "",
+                      base);
+    }
+    if (err < 0) {
+        complain("ln", words[first + 1], err);
+        return;
+    }
+    if (symbolic) {
+        /* The target is kept as typed: relative to the link's folder. */
+        err = vfs_symlink(words[first], name);
+    } else {
+        char existing[FILE_PATH_MAX];
+        err = shell_path(words[first], existing);
+        if (err == 0)
+            err = vfs_link(existing, name);
+        if (err == -EPERM && vfs_stat(existing, &info) == 0 && info.type == FILE_TYPE_DIR) {
+            kprintf("ln: %s is a folder: only files get hard links (ln -s makes a "
+                    "symbolic one)\n", words[first]);
+            return;
+        }
+    }
+    if (err == -EPERM)
+        kprintf("ln: %s: not allowed (this disk may have no links, or the file isn't yours)\n",
+                words[first + 1]);
+    else if (err < 0)
+        complain("ln", words[first + 1], err);
+}
+
+void cmd_readlink(const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    int count = words_of(args, line, words, "readlink");
+    if (count <= 0) {
+        if (count == 0)
+            kprintf("Usage: readlink PATH...   what a symbolic link points to\n");
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        char path[FILE_PATH_MAX], target[FILE_PATH_MAX];
+        int err = shell_path(words[i], path);
+        if (err == 0)
+            err = vfs_readlink(path, target);
+        if (err == -EINVAL)
+            kprintf("readlink: %s is not a symbolic link\n", words[i]);
+        else if (err < 0)
+            complain("readlink", words[i], err);
+        else
+            kprintf("%s\n", target);
+    }
+}
+
 /* ------------------------------------------------ rm, mkdir, rmdir -- */
 
-/* Delete a directory and everything in it. */
+/* Delete a directory and everything in it. A symbolic link in it is
+ * deleted itself, never followed: `rm -r` never reaches outside the tree. */
 static int remove_tree(const char *path, int depth)
 {
     if (depth > MAX_DEPTH)
@@ -625,7 +741,7 @@ void cmd_rm(const char *args)
         struct file_info info;
         int err = shell_path(words[i], path);
         if (err == 0)
-            err = vfs_stat(path, &info);
+            err = vfs_lstat(path, &info);       /* a link goes, not what it names */
         if (err == 0 && info.type == FILE_TYPE_DIR && !recursive) {
             kprintf("rm: %s is a directory (use rmdir, or rm -r)\n", words[i]);
             continue;

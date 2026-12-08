@@ -26,6 +26,10 @@
  *
  * Files of 4 GiB or more can't be on FAT32: they are listed, not copied.
  * Dates and owners are not kept (FAT32 keeps no owners).
+ *
+ * Symbolic links are never followed inside SOURCE (a link to a folder
+ * above would copy forever): each is made again in DEST, or - where DEST
+ * can't hold links (FAT32, exFAT) - listed in the report, not copied.
  */
 #include "shell/recover_cmds.h"
 #include "shell/common.h"
@@ -55,7 +59,7 @@ struct job {
     uint64_t need_bytes;            /* what still has to be written      */
     /* The copy. */
     uint64_t done_files, done_bytes, same_files, same_bytes;
-    uint64_t failed, too_big;
+    uint64_t failed, too_big, links;
     bool     stopped;
     int      fatal;                 /* DEST went wrong: stop everything  */
     /* DEST. */
@@ -303,6 +307,36 @@ static void file(struct job *j, const char *from, const char *to, uint64_t size)
     }
 }
 
+/* A symbolic link: the same link in DEST, never what it points to. */
+static void link_one(struct job *j, const char *from, const char *to)
+{
+    char *target = kmalloc(FILE_PATH_MAX), *why = kmalloc(FILE_PATH_MAX + 64);
+    if (target == NULL || why == NULL) {
+        kfree(target);
+        kfree(why);
+        j->links++;
+        note(j, from, "a symbolic link: out of memory");
+        return;
+    }
+    int err = vfs_readlink(from, target);
+    if (err >= 0) {
+        struct file_info there;
+        err = vfs_lstat(to, &there) == 0 ? (there.type == FILE_TYPE_LINK ? 0 : -EEXIST)
+                                         : vfs_symlink(target, to);
+    }
+    if (err < 0) {
+        j->links++;
+        if (err == -EPERM)
+            ksnprintf(why, FILE_PATH_MAX + 64, "a symbolic link (to %s): this disk can't "
+                      "hold links", target);
+        else
+            ksnprintf(why, FILE_PATH_MAX + 64, "a symbolic link: %s", error_name(err));
+        note(j, from, why);
+    }
+    kfree(target);
+    kfree(why);
+}
+
 static void tree(struct job *j, const char *from, const char *to, int depth)
 {
     if (depth > DEPTH_MAX) {
@@ -341,6 +375,9 @@ static void tree(struct job *j, const char *from, const char *to, int depth)
         }
         if (e->type == FILE_TYPE_DIR) {
             tree(j, src, dst, depth + 1);
+        } else if (e->type == FILE_TYPE_LINK) {
+            if (!j->planning)
+                link_one(j, src, dst);
         } else if (e->type == FILE_TYPE_FILE) {
             struct file_info info;
             if (vfs_stat(src, &info) == 0)
@@ -507,16 +544,18 @@ void cmd_recover(const char *args)
     kprintf("%s: %lu file%s copied and checked (%s), %lu already there (%s), %lu skipped",
             j->fatal ? "Stopped" : j->stopped ? "Stopped by Ctrl+C" : "Done",
             (unsigned long)j->done_files, s_if(j->done_files), done, (unsigned long)j->same_files, same,
-            (unsigned long)(j->failed + j->too_big));
+            (unsigned long)(j->failed + j->too_big + j->links));
     if (j->too_big > 0)
         kprintf(" (%lu too big for FAT32)", (unsigned long)j->too_big);
+    if (j->links > 0)
+        kprintf(" (%lu symbolic link%s)", (unsigned long)j->links, s_if(j->links));
     kprintf(".\n");
     if (j->fatal)
         kprintf("The disk being written to failed: %s. Free some room or use another disk, "
                 "then run the same command again.\n", error_name(j->fatal));
     else if (j->stopped)
         kprintf("Run the same command again to continue.\n");
-    if (j->failed + j->too_big > 0) {
+    if (j->failed + j->too_big + j->links > 0) {
         save_report(j, into);
         kprintf("The list of skipped files: %s/recover-report.txt\n",
                 strcmp(into, "/") == 0 ? "" : into);
@@ -524,7 +563,7 @@ void cmd_recover(const char *args)
     security_event(SECURITY_EVENT_RECOVERY, me.uid, 0, from,
                    "recover %s -> %s: %lu copied, %lu already there, %lu skipped%s", from, into,
                    (unsigned long)j->done_files, (unsigned long)j->same_files,
-                   (unsigned long)(j->failed + j->too_big),
+                   (unsigned long)(j->failed + j->too_big + j->links),
                    j->fatal || j->stopped ? " (stopped)" : "");
 out:
     if (j != NULL) {
@@ -540,7 +579,9 @@ out:
 
 /* ------------------------------------------------------------------ du -- */
 
-/* Bytes in the tree under `path` (what may be read of it). */
+/* Bytes in the tree under `path` (what may be read of it). Symbolic links
+ * are not followed (nor counted): a link to a folder above would count it
+ * forever, and what a link points to is counted where it is. */
 static uint64_t tree_bytes(const char *path, int depth, uint64_t mark, uint64_t *files,
                            bool *stopped)
 {
@@ -564,9 +605,9 @@ static uint64_t tree_bytes(const char *path, int depth, uint64_t mark, uint64_t 
             continue;
         if (e->type == FILE_TYPE_DIR) {
             total += tree_bytes(child, depth + 1, mark, files, stopped);
-        } else {
+        } else if (e->type == FILE_TYPE_FILE) {
             struct file_info info;
-            if (vfs_stat(child, &info) == 0) {
+            if (vfs_lstat(child, &info) == 0 && info.type == FILE_TYPE_FILE) {
                 total += info.size;
                 (*files)++;
             }
@@ -616,9 +657,9 @@ void cmd_du(const char *args)
             kprintf("%10s  %6lu files  %s/\n", text, (unsigned long)n, e->name);
             total += bytes;
             files += n;
-        } else {
+        } else if (e->type == FILE_TYPE_FILE) {
             struct file_info info;
-            if (vfs_stat(child, &info) == 0) {
+            if (vfs_lstat(child, &info) == 0 && info.type == FILE_TYPE_FILE) {
                 loose += info.size;
                 files++;
             }

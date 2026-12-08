@@ -10,6 +10,8 @@ void cmd_echo(const char *args);
 void cmd_touch(const char *args);
 void cmd_cp(const char *args);
 void cmd_mv(const char *args);
+void cmd_ln(const char *args);
+void cmd_readlink(const char *args);
 void cmd_rm(const char *args);
 void cmd_mkdir(const char *args);
 void cmd_rmdir(const char *args);

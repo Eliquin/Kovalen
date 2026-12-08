@@ -26,6 +26,13 @@
  * The recursion depth is bounded: every level adds at least two
  * characters to a path of at most FILE_PATH_MAX bytes, and MAX_DEPTH is
  * checked anyway. Each level uses well under 1 KiB of stack.
+ *
+ * SYMBOLIC LINKS are never followed inside a tree: a link to a folder
+ * above would copy or count forever, and deleting through one would
+ * empty a folder that isn't in the tree at all. Deleting removes the link
+ * itself; copying makes the same link at the destination - or, where the
+ * destination can't hold links (FAT, exFAT), skips it and says so in the
+ * report (a move then keeps the original).
  */
 #include "files.h"
 
@@ -138,7 +145,7 @@ int tree_count(const char *path, struct tree_count *out, struct op_context *ctx)
     if (err < 0)
         return err;
     struct file_info info;
-    err = file_stat(p, &info);
+    err = file_lstat(p, &info);                 /* a link: itself */
     if (err < 0)
         return err;
     if (info.type != FILE_TYPE_DIR) {
@@ -225,6 +232,30 @@ static int copy_file(const char *from, const char *to, struct op_report *r,
     return 0;
 }
 
+/* The link `from` made again at `to` (never what it points to). */
+static int copy_link(const char *from, const char *to, struct op_report *r)
+{
+    char target[FILE_PATH_MAX];
+    long n = file_readlink(from, target, sizeof target);
+    int err = n < 0 ? (int)n : file_symlink(target, to);
+    if (err == -EPERM) {
+        char line[REPORT_LINE_MAX];
+        snprintf(line, sizeof line, "Skipped the link %s (to %s): the destination can't "
+                 "hold links.", from, target);
+        r->failures++;
+        report_note(r, line);
+        if (report_hook != NULL)
+            report_hook(line);
+        return err;
+    }
+    if (err < 0) {
+        report_failure(r, "copy the link", from, err);
+        return err;
+    }
+    r->files++;
+    return 0;
+}
+
 static int copy_level(const char *from, const char *to, struct op_report *r,
                       struct op_context *ctx, int depth)
 {
@@ -235,11 +266,13 @@ static int copy_level(const char *from, const char *to, struct op_report *r,
         return -ENAMETOOLONG;
     }
     struct file_info info;
-    int err = file_stat(from, &info);
+    int err = file_lstat(from, &info);
     if (err < 0) {
         report_failure(r, "find", from, err);
         return err;
     }
+    if (info.type == FILE_TYPE_LINK)
+        return copy_link(from, to, r);
     if (info.type != FILE_TYPE_DIR)
         return copy_file(from, to, r, ctx);
 
@@ -307,7 +340,7 @@ static int delete_level(const char *path, struct op_report *r, struct op_context
         return -ENAMETOOLONG;
     }
     struct file_info info;
-    int err = file_stat(path, &info);
+    int err = file_lstat(path, &info);         /* a link goes, not what it names */
     if (err < 0) {
         report_failure(r, "find", path, err);
         return err;
@@ -395,7 +428,7 @@ int move_tree(const char *from, const char *to, struct op_report *r, struct op_c
     }
     progress(ctx, r, "Moving", a, true);
     struct file_info info;
-    int err = file_stat(a, &info);
+    int err = file_lstat(a, &info);
     if (err < 0) {
         report_failure(r, "find", a, err);
         return err;
@@ -490,7 +523,7 @@ const char *paste_problem(const char *source, const char *dir, bool cut, char *b
                           size_t size)
 {
     struct file_info info;
-    int err = file_stat(source, &info);
+    int err = file_lstat(source, &info);
     if (err < 0) {
         snprintf(buffer, size, "%s can't be pasted: %s.", source, error_name(err));
         return buffer;
@@ -556,7 +589,7 @@ int free_destination(const char *dir, const char *name, bool is_folder, bool sam
         if (err < 0)
             return err;
         struct file_info info;
-        err = file_stat(out, &info);
+        err = file_lstat(out, &info);
         if (err == -ENOENT)
             return 0;
         if (err < 0)

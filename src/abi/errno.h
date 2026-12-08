@@ -39,12 +39,15 @@
 #define ENOSPC   28     /* no space left (e.g. disk full)                   */
 #define ESPIPE   29     /* can't seek on this                               */
 #define EROFS    30     /* read-only filesystem or device                   */
+#define EMLINK   31     /* a file has as many names as it may have          */
 #define EPIPE    32     /* the other side is gone                           */
 #define ERANGE   34     /* value out of range                               */
 #define ENAMETOOLONG 36 /* a name is too long                               */
 #define ENOSYS   38     /* function not implemented / unsupported           */
 #define EDEADLK  35     /* waiting would wait for itself                    */
 #define ENOTEMPTY 39    /* directory not empty                              */
+#define ELOOP    40     /* too many symbolic links in a path (a loop?), or
+                         * a link where none may be (FILE_NOFOLLOW)         */
 #define ENOTSOCK 88     /* not a socket                                     */
 #define ENODATA  61     /* it exists, but has no data of that kind (DNS)    */
 #define EPROTO   71     /* the other side broke the rules of a protocol    */

@@ -1089,6 +1089,89 @@ int files_selftest_crash(const char *log)
     return *(volatile int *)nowhere;
 }
 
+/* ------------------------------------------------------------ links -- */
+
+static bool link_there(const char *path)
+{
+    struct file_info info;
+    return file_lstat(path, &info) == 0 && info.type == FILE_TYPE_LINK;
+}
+
+/*
+ * Symbolic links in a tree are never followed: "up" points at the folder
+ * above (followed, a copy would never end), "out" at a folder outside the
+ * tree (followed, a delete would empty it). With `fat` (a FAT volume's
+ * folder), copying there skips the links and says so, and a move keeps
+ * the original; without, copying makes the same links.
+ */
+static void test_links(const char *fat)
+{
+    CHECK(dir_create(at("links")) == 0 && dir_create(at("links/inner")) == 0 &&
+          dir_create(at("keep")) == 0, "link tree folders");
+    CHECK(write_file(at("links/inner/f.txt"), "f", 1) == 0 &&
+          write_file(at("keep/k.txt"), "k", 1) == 0, "link tree files");
+    CHECK(file_symlink("..", at("links/inner/up")) == 0, "symlink up");
+    CHECK(file_symlink(at("keep"), at("links/out")) == 0, "symlink out");
+    struct tree_count c;
+    CHECK(tree_count(at("links"), &c, NULL) == 0 && c.folders == 2 && c.files == 3,
+          "counting doesn't follow links: %u folders, %u files", (unsigned)c.folders,
+          (unsigned)c.files);
+    struct op_report r;
+    report_init(&r);
+    char target[FILE_PATH_MAX];
+    if (fat == NULL) {
+        int err = copy_tree(at("links"), at("links-copy"), &r, NULL);
+        CHECK(err == 0 && r.failures == 0, "copy a tree with links: %s", r.lines[0]);
+        CHECK(link_there(at("links-copy/inner/up")) &&
+              file_readlink(at("links-copy/inner/up"), target, sizeof target) == 2 &&
+              strcmp(target, "..") == 0, "the link is copied as a link");
+        CHECK(same_contents(at("links/inner/f.txt"), at("links-copy/inner/f.txt")),
+              "the file next to it is copied");
+        report_init(&r);
+        CHECK(delete_tree(at("links-copy"), &r, NULL) == 0, "delete the copy: %s", r.lines[0]);
+    } else {
+        char dest[FILE_PATH_MAX], path[FILE_PATH_MAX];
+        snprintf(dest, sizeof dest, "%s/links", fat);
+        int err = copy_tree(at("links"), dest, &r, NULL);
+        CHECK(err < 0 && report_mentions(&r, "can't hold links"),
+              "copying onto FAT skips the links and says so: %d %s", err, r.lines[0]);
+        snprintf(path, sizeof path, "%s/links/inner/f.txt", fat);
+        CHECK(exists(path), "the files are copied all the same");
+        snprintf(path, sizeof path, "%s/links/inner/up", fat);
+        CHECK(!link_there(path) && !exists(path), "no link on FAT");
+        report_init(&r);
+        delete_tree(dest, &r, NULL);
+        report_init(&r);
+        err = move_tree(at("links"), dest, &r, NULL);
+        CHECK(err < 0 && link_there(at("links/inner/up")) && exists(at("links/inner/f.txt")),
+              "a move onto FAT keeps the original when its links can't go: %d", err);
+        report_init(&r);
+        delete_tree(dest, &r, NULL);
+    }
+    /* Deleting removes the links, never what they point to. */
+    report_init(&r);
+    CHECK(delete_tree(at("links"), &r, NULL) == 0 && !exists(at("links")),
+          "delete a tree with links: %s", r.lines[0]);
+    CHECK(exists(at("keep/k.txt")), "what a link pointed to is still there");
+    report_init(&r);
+    delete_tree(at("keep"), &r, NULL);
+}
+
+/* `files --selftest-links FOLDER`: test_links onto a FAT volume's folder
+ * (the kernel's link tests mount one). */
+int files_selftest_links(const char *fat)
+{
+    snprintf(root, sizeof root, "/tmp/files-selftest-%ld", (long)getpid());
+    CHECK(dir_create(root) == 0, "create %s", root);
+    test_links(fat);
+    struct op_report r;
+    report_init(&r);
+    delete_tree(root, &r, NULL);
+    CHECK(!exists(root), "clean-up: %s", r.lines[0]);
+    printf("files selftest (links): %d of %d checks failed\n", failures, checks);
+    return failures > 100 ? 100 : failures;
+}
+
 static void test_fit(void)
 {
     static char long_path[FILE_PATH_MAX];
@@ -1123,6 +1206,7 @@ int files_selftest(void)
         test_virtual();
         test_trash();
         test_log();
+        test_links(NULL);
     }
     test_fit();
     test_volumes();

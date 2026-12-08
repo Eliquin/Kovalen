@@ -29,6 +29,18 @@
  * A file that is open can't be deleted or renamed (-EBUSY) - like on
  * Windows. A filesystem with open files can't be unmounted.
  *
+ * LINKS (abi/file.h): the VFS follows symbolic links, never a driver. A
+ * path is first RESOLVED (vfs_realpath): each part, left to right, is
+ * looked at; a link is replaced by its target and the walk starts again,
+ * at most LINK_FOLLOW_MAX times. ".." is taken on the text, before that,
+ * as it always was ("/a/link/.." is "/a"). The operation then gets the
+ * resolved path, so every permission check, the execution policy and the
+ * security store's guard see the real place, never the link's spelling.
+ * Drivers treat a link as a leaf that is neither file nor folder: walking
+ * through one is -ENOTDIR, opening one -ELOOP - so if a link appears
+ * between resolving and the operation, the operation fails; it never
+ * follows it.
+ *
  * PERMISSIONS (abi/file.h): every operation is checked against the
  * calling thread's credentials (proc/cred.h) - opening for reading needs
  * r, for writing w, creating/deleting/renaming w on the directory, with
@@ -78,6 +90,19 @@ struct fs_ops {
      * credentials (cred_current()) as owner, if the driver keeps owners. */
     int  (*chmod)(struct filesystem *fs, const char *path, uint32_t mode);
     int  (*chown)(struct filesystem *fs, const char *path, uint32_t uid, uint32_t gid);
+    /* Links (optional: NULL means the file system has none, and the VFS
+     * answers -EPERM). stat reports a link as FILE_TYPE_LINK, its size the
+     * target's length, and never follows it. symlink makes a link at path
+     * holding `target` (owned by cred_current(), mode 0777; -EEXIST if
+     * the name is taken). readlink copies the target with a '\0' into
+     * out (`size` bytes, FILE_PATH_MAX is always enough) and returns its
+     * length; -EINVAL if path is not a link. link gives the FILE at
+     * `existing` the second name `path` (the VFS checked it is a file);
+     * both names are the same node from then on (struct vfs_file's node:
+     * the write-access table and the page cache tell files apart by it). */
+    int  (*symlink)(struct filesystem *fs, const char *path, const char *target);
+    int  (*readlink)(struct filesystem *fs, const char *path, char *out, size_t size);
+    int  (*link)(struct filesystem *fs, const char *existing, const char *path);
     int  (*sync)(struct filesystem *fs);
     int  (*statfs)(struct filesystem *fs, struct fs_info *out);
     /* Last step of unmounting: write everything, free the driver data. */
@@ -112,10 +137,12 @@ struct vfs_file {
     uint64_t           position;        /* files: byte offset; dirs: cookie  */
     bool               write_access;    /* counted in the write-access table
                                          * (vfs_deny_write): this open writes */
-    char              *dir_path;        /* directories: their full path, so
-                                         * vfs_readdir can show a mount point
-                                         * as what is mounted there (NULL if
-                                         * out of memory: then it doesn't)   */
+    char              *path;            /* the absolute path it was opened at,
+                                         * links resolved (vfs_realpath): what
+                                         * the execution policy judges, and
+                                         * for directories, what vfs_readdir
+                                         * needs to show a mount point as
+                                         * what is mounted there            */
 };
 
 /* Set up the root, /bin, /res, /tmp. Needs the heap and boot modules. */
@@ -147,6 +174,7 @@ struct filesystem *vfs_mounted_at(const char *path);
 bool vfs_mount_at_index(size_t n, char *path_out, struct filesystem **fs_out);
 
 /* Files. vfs_open returns a new reference (drop it with vfs_close). */
+/* With FILE_NOFOLLOW, a link as the last part of `path` is -ELOOP. */
 int  vfs_open(const char *path, unsigned flags, struct vfs_file **out);
 void vfs_close(struct vfs_file *file);
 
@@ -182,6 +210,25 @@ int  vfs_fstat(struct vfs_file *file, struct file_info *out);
 
 /* Names. */
 int  vfs_stat(const char *path, struct file_info *out);
+/* Like vfs_stat, but a symbolic link is described itself (FILE_TYPE_LINK),
+ * not followed. */
+int  vfs_lstat(const char *path, struct file_info *out);
+/* Links (abi/file.h, LINKS). vfs_symlink makes a link at `path` holding
+ * `target` (any text of 1 to FILE_PATH_MAX - 1 bytes: -EINVAL otherwise).
+ * vfs_readlink copies the target of the link at `path` into `out`
+ * (FILE_PATH_MAX bytes) and returns its length. vfs_link gives the file
+ * at `existing` (followed if a link) the second name `path`. All need w on
+ * the folder the new name goes in, like creating a file; -EPERM where the
+ * file system has no links. */
+int  vfs_symlink(const char *target, const char *path);
+int  vfs_readlink(const char *path, char *out);
+int  vfs_link(const char *existing, const char *path);
+/* The absolute path `path` really names: normalised, every symbolic link
+ * in it replaced by its target (the last part too if `follow_last`). The
+ * parts need not exist (resolving stops at the first one that doesn't).
+ * `out` must hold FILE_PATH_MAX bytes. 0, -ELOOP, -EACCES (a link the
+ * caller may not follow), -EINVAL, -ENAMETOOLONG. */
+int  vfs_realpath(const char *path, bool follow_last, char *out);
 int  vfs_mkdir(const char *path);
 int  vfs_unlink(const char *path);
 int  vfs_rmdir(const char *path);

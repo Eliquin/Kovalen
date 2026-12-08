@@ -226,6 +226,23 @@ static inline int dir_delete(const char *path)
 { return (int)syscall1(SYS_DIR_DELETE, path); }
 static inline int file_rename(const char *from, const char *to)
 { return (int)syscall2(SYS_RENAME, from, to); }
+/* Links (abi/file.h, LINKS). A symbolic link at `path` holding the text
+ * `target` (absolute, or relative to the link's folder); -EPERM on a file
+ * system without links (FAT, exFAT). */
+static inline int file_symlink(const char *target, const char *path)
+{ return (int)syscall3(SYS_LINK, LINK_SYMLINK, target, path); }
+/* The target of the link at `path`, with a '\0'; returns its length.
+ * -EINVAL: not a link; -ERANGE: `capacity` too small (FILE_PATH_MAX is
+ * always enough). */
+static inline long file_readlink(const char *path, char *buffer, size_t capacity)
+{ return syscall4(SYS_LINK, LINK_READ, path, buffer, capacity); }
+/* A second name `path` for the file `existing` (a hard link): files only,
+ * on the same file system (-EXDEV), one you own or may read and write. */
+static inline int file_link(const char *existing, const char *path)
+{ return (int)syscall3(SYS_LINK, LINK_HARD, existing, path); }
+/* Like file_stat, but a link is described itself (FILE_TYPE_LINK). */
+static inline int file_lstat(const char *path, struct file_info *out)
+{ return (int)syscall3(SYS_LINK, LINK_LSTAT, path, out); }
 /* Write everything still cached to the disks. */
 static inline int fs_sync(void)
 { return (int)syscall1(SYS_FS_SYNC, 0); }
