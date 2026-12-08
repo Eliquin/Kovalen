@@ -128,6 +128,7 @@ KTEST(shell_help_groups_commands_and_hides_roots_from_others)
     KCHECK(root != NULL && user != NULL && one != NULL);
     if (root == NULL || user == NULL || one == NULL)
         goto out;
+    shell_test_rescue(0);                               /* (as at the desktop) */
     KCHECK_EQ(shell_help_text(root, SIZE, true, ""), 0);
     KCHECK_EQ(shell_help_text(user, SIZE, false, NULL), 0);
     KCHECK(strlen(root) + 1 < SIZE);                    /* not cut off */
@@ -196,6 +197,7 @@ KTEST(shell_help_groups_commands_and_hides_roots_from_others)
     KCHECK(strstr(one, "fsck /rescued repair") != NULL);
     KCHECK(strstr(one, "service ") == NULL && strstr(one, "'service") == NULL);
 out:
+    shell_test_rescue(-1);
     kfree(root);
     kfree(user);
     kfree(one);
@@ -239,4 +241,42 @@ KTEST(shell_eject_and_umount_leave_the_computers_disks_to_root)
     KCHECK(vfs_mounted_at("/") != NULL);
     cmd_bootcheck("");                              /* read-only: for everyone now */
     cred_set_current(before);
+}
+
+/* The rescue console: no service runs there, so `help` and Tab leave out
+ * what needs them (`service`); `help service` says why; the rest is as
+ * ever. */
+KTEST(shell_help_and_tab_in_the_rescue_console_leave_out_service)
+{
+    enum { SIZE = 16384 };
+    char *text = kzalloc(SIZE);
+    struct line_completion *c = kzalloc(sizeof *c);
+    KCHECK(text != NULL && c != NULL);
+    if (text == NULL || c == NULL)
+        goto out;
+    shell_test_rescue(1);
+    KCHECK_EQ(shell_help_text(text, SIZE, true, ""), 0);
+    KCHECK(!has_line(text, "service"));
+    KCHECK(has_line(text, "recover") && has_line(text, "fsck") && has_line(text, "log"));
+    KCHECK(strstr(text, "no service runs") != NULL);
+    KCHECK_EQ(shell_help_text(text, SIZE, true, "system"), 0);
+    KCHECK(!has_line(text, "service") && has_line(text, "uptime"));
+    KCHECK_EQ(shell_help_text(text, SIZE, true, "service"), 0);
+    KCHECK(strstr(text, "not in the rescue console") != NULL);
+    complete_line(c, "servic");
+    KCHECK_EQ(c->count, 0);
+    complete_line(c, "sudo servic");
+    KCHECK_EQ(c->count, 0);
+
+    /* Not the rescue console: there again. */
+    shell_test_rescue(0);
+    KCHECK_EQ(shell_help_text(text, SIZE, true, ""), 0);
+    KCHECK(has_line(text, "service"));
+    KCHECK(strstr(text, "not in the rescue console") == NULL);
+    complete_line(c, "servic");
+    KCHECK_EQ(c->count, 1);
+out:
+    shell_test_rescue(-1);
+    kfree(text);
+    kfree(c);
 }
