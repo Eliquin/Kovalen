@@ -616,9 +616,17 @@ test-boot-menu: kovalen-release.iso kovalen.iso \
 test: test-boot-menu
 .PHONY: test-boot-menu
 
+# A stick written from the ISO (dd) gets a partition after its boot
+# partitions, which stay untouched, and still starts by UEFI and by a BIOS
+# (tests/gpt-stick-test.sh; PLAN.md "After Stage F", item 1).
+test-gpt-stick: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-boot-menu)
+	tests/gpt-stick-test.sh
+test: test-gpt-stick
+.PHONY: test-gpt-stick
+
 # The secure screen and the lock, end to end (tests/secure-screen-test.sh,
 # boot hardening item 9): log in, Ctrl+Alt+Del, lock, unlock, sign out.
-test-secure-screen: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-boot-menu)
+test-secure-screen: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-gpt-stick)
 	tests/secure-screen-test.sh
 test: test-secure-screen
 .PHONY: test-secure-screen

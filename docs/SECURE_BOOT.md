@@ -197,7 +197,11 @@ anything you need first.
 - Or with **balenaEtcher**, which always writes the image as it is.
 
 Do not change, add or remove anything on the stick afterwards. A changed
-file is exactly what the checks refuse.
+file is exactly what the checks refuse. (The image carries a GPT with
+free entries; a partition Kovalen itself adds AFTER the boot partitions,
+in the stick's free space, changes nothing the checks look at - README,
+"The stick's layout". Signing is the same as before: the signed Limine
+is in the EFI system partition and in the ISO's file tree.)
 
 ### 4. Turn on Secure Boot in the firmware settings (F2)
 

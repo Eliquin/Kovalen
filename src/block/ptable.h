@@ -95,6 +95,11 @@ struct ptable {
     uint64_t      first_usable, last_usable;
     uint32_t      entry_count, entry_size;
     uint8_t      *gpt_entries;      /* entry_count * entry_size bytes       */
+    bool          backup_moved;     /* both copies good, but the backup is
+                                     * before the disk's end (an image on a
+                                     * bigger disk): still editable, and
+                                     * last_usable already reaches the end;
+                                     * ptable_write moves the backup there */
 
     /* MBR logical partitions (read from the EBR chain, never changed). */
     struct pt_entry logicals[24];
@@ -121,7 +126,8 @@ struct pt_entry *ptable_find(struct ptable *t, uint32_t number);
  * end or 2 TiB; GPT: the header's usable area. */
 void ptable_usable(const struct ptable *t, uint64_t *first, uint64_t *end);
 
-/* May the table be changed (a healthy MBR or GPT)? */
+/* May the table be changed (a healthy MBR or GPT, or a GPT whose only
+ * fault is a good backup before the disk's end: backup_moved)? */
 bool ptable_editable(const struct ptable *t);
 
 /* Is [start, start + sectors) inside the usable area and clear of every
