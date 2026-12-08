@@ -10,6 +10,7 @@
  */
 #include "initk.h"
 #include "settings.h"           /* SETTINGS_FILE_MAX */
+#include "abi/init.h"           /* INIT_BOOT_LIST_* */
 
 static int checks, failed;
 
@@ -1213,6 +1214,35 @@ static void test_overrides(void)
           reg.problem_count == 0, "no list");
     CHECK(initk_load_overrides(&reg, "/tmp") < 0 && reg.overrides == NULL &&
           problem("/tmp", 0, "ignored"), "a folder is not a list: %zu", reg.problem_count);
+
+    /* The list comes into reach after the boot (the encrypted homes
+     * opened): read again, what it turns off - and what needs that - is
+     * marked left out; what the system needs never is. */
+    boot_system(NULL);
+    static const char later[] = "[boot]\nnet = false\ncrit = false\nbase = false\nghost = false\n";
+    initk_set_overrides(&reg, "services.conf", later, sizeof later - 1);
+    initk_reread_overrides(&reg);
+    CHECK(svc("net")->exclusion == INITK_DISABLED && svc("net")->boot_off, "net is now off");
+    CHECK(svc("web")->exclusion == INITK_NEEDS_DISABLED, "web needs it: off too");
+    CHECK(svc("crit")->exclusion == INITK_INCLUDED && svc("base")->exclusion == INITK_INCLUDED &&
+          svc("acct")->exclusion == INITK_INCLUDED, "what the system needs stays");
+    CHECK(svc("extra")->exclusion == INITK_INCLUDED, "the rest stays");
+    CHECK(problem("services.conf", 3, "crit can't be turned off") &&
+          problem("services.conf", 4, "acct needs it") &&
+          problem("services.conf", 5, "no service 'ghost'"), "the same warnings as at boot");
+    /* And nothing is turned back on by a later read. */
+    initk_set_overrides(&reg, "services.conf", "", 0);
+    initk_reread_overrides(&reg);
+    CHECK(svc("net")->exclusion == INITK_DISABLED, "never back on by a read");
+
+    /* Where the list is kept, so whether a change lasts. */
+    CHECK(initk_boot_list_kind(true, "sata0p1", false) == INIT_BOOT_LIST_DISK, "a disk");
+    CHECK(initk_boot_list_kind(true, "crypt0", false) == INIT_BOOT_LIST_ENCRYPTED,
+          "the encrypted homes");
+    CHECK(initk_boot_list_kind(true, "", true) == INIT_BOOT_LIST_MEMORY, "homes in memory");
+    CHECK(initk_boot_list_kind(true, "", false) == INIT_BOOT_LIST_LOCKED,
+          "in memory until the encrypted homes open");
+    CHECK(initk_boot_list_kind(false, "", true) == INIT_BOOT_LIST_MEMORY, "nothing to ask");
 }
 
 int initk_selftest(void)

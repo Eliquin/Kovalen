@@ -822,6 +822,7 @@ size_t services_build(const struct init_service_brief *briefs, size_t brief_coun
         r->state = st->state;
         r->flags = st->flags;
         r->boot = st->boot;
+        r->boot_list = st->boot_list;
         r->restarts = st->restarts;
         r->last_exit = st->last_exit;
         r->detailed = true;
@@ -910,6 +911,9 @@ void service_error_text(enum service_action a, const char *name, uint8_t flags, 
                      "one the system needs.", verb);
         else if (err == -ETIMEDOUT)
             snprintf(out, size, "initk did not answer in time; it may still %s %s.", verb, name);
+        else if (err == -EBUSY)
+            snprintf(out, size, "Root's list of services at boot is being saved by another "
+                     "program; nothing changed. Try again.");
         else
             snprintf(out, size, "%s could not be %sd at boot: %s.", name, verb,
                      error_name(err));

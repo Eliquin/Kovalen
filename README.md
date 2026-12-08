@@ -171,7 +171,9 @@ understand all of it.
   (root only; protected services never stop), Enable and Disable at boot
   (root only, from the next boot on; what the system needs - critical,
   protected, the account and session services and what they need - can
-  never be disabled; `service enable|disable NAME` does it too), and for
+  never be disabled; `service enable|disable NAME` does it too; with
+  encrypted homes it takes effect at each boot's first login, when they
+  open, and with homes in memory it lasts this boot only - both say so), and for
   root the selected service's last lines: what
   `initk` logged about it and what its processes logged (`service log
   NAME` shows them too); a Startup apps page with the programs your desktop starts

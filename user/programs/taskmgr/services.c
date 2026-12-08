@@ -221,9 +221,20 @@ bool services_poll(void)
     if (changed && view.result_serial != seen_result) {
         seen_result = view.result_serial;
         sending = false;
-        char text[200];
+        char text[400];
         service_error_text(view.result_action, view.result_name, view.result_flags,
                            view.result, text, sizeof text);
+        /* Enabled or disabled at boot: whether it lasts, said plainly. */
+        if (view.result == 0 && (view.result_action == SERVICE_ENABLE ||
+                                 view.result_action == SERVICE_DISABLE)) {
+            for (size_t i = 0; i < view.count; i++) {
+                const char *note = init_boot_list_text(view.rows[i].boot_list);
+                if (strcmp(view.rows[i].name, view.result_name) == 0 && note != NULL) {
+                    size_t n = strlen(text);
+                    snprintf(text + n, sizeof text - n, " %s", note);
+                }
+            }
+        }
         app_message(view.result != 0 && view.result != -EALREADY, "%s", text);
     }
     return changed;
@@ -435,8 +446,14 @@ static void draw_details(struct gfx_surface *s, struct gfx_rect r)
              notes[0] ? " - " : "", notes, (row->flags & INIT_SERVICE_WANTED) ? ", should run"
                                                                             : ", should not run",
              row->boot == INIT_BOOT_REQUIRED ? "starts at every boot (the system needs it)"
-             : row->boot == INIT_BOOT_DISABLED ? "disabled at boot by root"
-                                               : "starts at boot",
+             : row->boot == INIT_BOOT_DISABLED
+                 ? (row->boot_list == INIT_BOOT_LIST_ENCRYPTED
+                        ? "disabled at boot by root (stopped at a boot's first login: "
+                          "encrypted homes)"
+                        : row->boot_list == INIT_BOOT_LIST_MEMORY
+                              ? "disabled by root for this boot only (homes in memory)"
+                              : "disabled at boot by root")
+                 : "starts at boot",
              !(app.our_uid_known && app.our_uid == 0)
                  ? "Only root may start, stop, restart, enable or disable services." : "");
     gfx_draw_text_in(s, fonts.normal, gfx_rect_make(r.x + 14, y, r.w - 28, 20), text,
@@ -789,5 +806,10 @@ int services_cli(int argc, char **argv)
     int err = init_client_control(service_action_op(a), argv[3]);
     service_error_text(a, argv[3], c.flags, err, text, sizeof text);
     printf("taskmgr: %s\n", text);
+    if (err == 0 && (a == SERVICE_ENABLE || a == SERVICE_DISABLE)) {
+        struct init_service_status st;
+        if (init_client_status(argv[3], &st) == 0 && init_boot_list_text(st.boot_list) != NULL)
+            printf("taskmgr: %s\n", init_boot_list_text(st.boot_list));
+    }
     return err == 0 || err == -EALREADY ? 0 : 1;
 }

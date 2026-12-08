@@ -275,6 +275,23 @@ const char *init_boot_text(uint8_t boot)
     }
 }
 
+const char *init_boot_list_text(uint8_t boot_list)
+{
+    switch (boot_list) {
+    case INIT_BOOT_LIST_ENCRYPTED:
+        return "With encrypted homes, root's list is read once they open at a boot's first "
+               "login: until then the service starts, and is stopped then.";
+    case INIT_BOOT_LIST_MEMORY:
+        return "This won't last past this boot: there is no disk for the homes, so root's "
+               "list is in memory and forgotten at shutdown.";
+    case INIT_BOOT_LIST_LOCKED:
+        return "This won't be kept: root's home is not open yet (the encrypted homes are "
+               "locked), and the change is lost when they open.";
+    default:
+        return NULL;
+    }
+}
+
 bool init_service_name_valid(const char *name)
 {
     if (name == NULL)

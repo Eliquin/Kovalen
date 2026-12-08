@@ -1206,6 +1206,13 @@ static void test_services(void)
     CHECK_STR(text, "netk will not start at the next boot.");
     service_error_text(SERVICE_ENABLE, "netk", 0, -EPERM, text, sizeof text);
     CHECK(strstr(text, "only root may enable") != NULL);
+    service_error_text(SERVICE_DISABLE, "netk", 0, -EBUSY, text, sizeof text);
+    CHECK(strstr(text, "being saved by another program") != NULL);
+    /* Whether a change lasts, said plainly (init_client). */
+    CHECK(init_boot_list_text(INIT_BOOT_LIST_DISK) == NULL);
+    CHECK(strstr(init_boot_list_text(INIT_BOOT_LIST_MEMORY), "won't last past this boot") != NULL);
+    CHECK(strstr(init_boot_list_text(INIT_BOOT_LIST_ENCRYPTED), "first login") != NULL);
+    CHECK(strstr(init_boot_list_text(INIT_BOOT_LIST_LOCKED), "won't be kept") != NULL);
 }
 
 /* -------------------------------------------------------- startup apps -- */

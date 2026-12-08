@@ -366,6 +366,8 @@ struct service_row {
     uint8_t  state;                          /* INIT_STATE_*                  */
     uint8_t  flags;                          /* INIT_SERVICE_*                */
     uint8_t  boot;                           /* INIT_BOOT_* (K148)            */
+    uint8_t  boot_list;                      /* INIT_BOOT_LIST_*: will a change
+                                              * at boot last? (STATUS only)   */
     bool     detailed;                       /* the STATUS answer is in       */
 };
 size_t services_build(const struct init_service_brief *briefs, size_t brief_count,

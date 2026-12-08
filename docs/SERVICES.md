@@ -180,9 +180,36 @@ service wins); a file that is not text at all is ignored with a warning.
 `initk --check` shows which services can't be turned off and why. Root
 changes the list with `INIT_MSG_ENABLE`/`DISABLE` (section 6), which
 write it with the settings library (atomic, merged with a hand edit) and
-count from the next boot on; by hand works too. With encrypted homes
-root's home is not open at boot, so the list is not there and every
-service starts; with homes in RAM it is forgotten at shutdown.
+count from the next boot on; by hand works too. `initk` waits at most
+0.2 s for another program's lock on the list, then answers `-EBUSY`
+("being saved by another program; try again") rather than stall every
+service.
+
+**Where the list is, and when it counts.** It lives where root's home
+does, and that decides when it is read:
+
+- *a FAT32 system disk*: there from the start of the boot - a service
+  turned off never starts;
+- *encrypted homes*: locked until a boot's first login opens them (the
+  security store `Kovalen/System` is inside them too, so no other place
+  would be readable earlier). So with encrypted homes **"disabled at boot"
+  takes effect at the first login, not before**: the service starts with
+  the boot and is stopped when the homes open;
+- *homes in memory* (no disk): forgotten at shutdown - a change lasts
+  this boot only.
+
+`initk` looks once a second whether the list came into reach (the volume
+of root's home changed, or the file appeared; its own writes don't
+count). Then it reads the list again, with the same rules and warnings,
+and stops each service it turns off now - and whatever needs one -
+logging `initk: NAME: stopped: disabled at boot in services.conf`. A
+service the system needs, or anything one needs, is never stopped this
+way, and nothing is started again. STATUS's `boot_list`
+(`INIT_BOOT_LIST_DISK`, `ENCRYPTED`, `MEMORY`, or `LOCKED` when root's
+home is not open yet and a change would be lost) says which case holds;
+`service enable|disable` and `service status`, and the Task Manager,
+say it plainly when a change won't last past this boot or only counts
+once the encrypted homes open.
 
 ## 5. States and policy
 

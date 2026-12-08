@@ -143,6 +143,8 @@ static int status(const char *name)
     printf("  At boot:     %s\n", st.boot == INIT_BOOT_REQUIRED ? "required (the system needs it)"
                                 : st.boot == INIT_BOOT_DISABLED ? "disabled (by root)"
                                 : init_boot_text(st.boot));
+    if (init_boot_list_text(st.boot_list) != NULL)
+        printf("               %s\n", init_boot_list_text(st.boot_list));
     if (notes[0] != '\0')
         printf("  Notes:       %s\n", notes);
     return EXIT_OK;
@@ -224,7 +226,14 @@ static int boot_control(bool on, const char *name)
         else if (init_client_status(name, &st) == 0 && on && (st.flags & INIT_SERVICE_LEFT_OUT))
             printf(" (it is left out of this boot)");
         printf("\n");
+        /* Whether it lasts: said plainly, never left to be found out. */
+        if (init_client_status(name, &st) == 0 && init_boot_list_text(st.boot_list) != NULL)
+            printf("service: %s\n", init_boot_list_text(st.boot_list));
         return EXIT_OK;
+    case -EBUSY:
+        printf("service: root's list of services turned off at boot is being saved by another "
+               "program; nothing was changed - try again\n");
+        return EXIT_FAILED;
     case -EPERM:
         if (!on && init_client_status(name, &st) == 0 && st.boot == INIT_BOOT_REQUIRED)
             printf("service: %s can't be disabled: the system needs it (a critical, protected "

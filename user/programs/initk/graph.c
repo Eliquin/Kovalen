@@ -40,6 +40,7 @@
  */
 #include "initk.h"
 #include "lib/settings_internal.h"
+#include "abi/init.h"
 
 #define N INITK_SERVICES_MAX
 
@@ -334,6 +335,16 @@ static void overrides(struct initk_registry *r)
     }
 }
 
+uint8_t initk_boot_list_kind(bool known, const char *device, bool homes_in_memory)
+{
+    if (known && device != NULL && device[0] != '\0')
+        return strncmp(device, "crypt", 5) == 0 ? INIT_BOOT_LIST_ENCRYPTED
+                                                 : INIT_BOOT_LIST_DISK;
+    /* In memory: for good (no disk, no encrypted homes), or until the
+     * encrypted homes (or a disk) take /home's place. */
+    return homes_in_memory ? INIT_BOOT_LIST_MEMORY : INIT_BOOT_LIST_LOCKED;
+}
+
 /* ---------------------------------------------------------- 4. cycles -- */
 
 /*
@@ -549,6 +560,12 @@ static void spread(struct initk_registry *r)
 }
 
 /* ------------------------------------------------------------ prepare -- */
+
+void initk_reread_overrides(struct initk_registry *r)
+{
+    overrides(r);
+    spread(r);
+}
 
 void initk_prepare(struct initk_registry *r, const char *options)
 {

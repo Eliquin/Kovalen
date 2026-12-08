@@ -48,7 +48,13 @@
  *                       protected, the account or the session service,
  *                       or one they need) can't be turned off: -EPERM.
  *                       An error writing the list is returned as it is
- *                       (-EROFS, -EIO, -ENOSPC...).
+ *                       (-EROFS, -EIO, -ENOSPC...); -EBUSY if another
+ *                       program held the list's lock for more than
+ *                       0.2 s (initk does not wait longer: try again).
+ *                       Whether the change will last: STATUS's
+ *                       boot_list. With encrypted homes, root's list is
+ *                       read when they open (a boot's first login): then
+ *                       initk reads it again and stops what it turns off.
  *
  * reply.result is 0 or a negative error: -EPERM (not allowed), -ENOENT (no
  * such service), -EINVAL (a bad request), -EBUSY (shutting down already),
@@ -106,6 +112,18 @@ _Static_assert(sizeof(struct init_request) == 40, "struct init_request is ABI");
 #define INIT_BOOT_DISABLED      1u      /* root turned it off at boot         */
 #define INIT_BOOT_REQUIRED      2u      /* the system needs it: can't be off  */
 
+/* init_service_status.boot_list (K148): where root's list of services
+ * turned off at boot is kept now, so whether a change to it will last. */
+#define INIT_BOOT_LIST_DISK      0u     /* on a disk: from the next boot on   */
+#define INIT_BOOT_LIST_ENCRYPTED 1u     /* in the encrypted homes: from the
+                                         * next boot's first login on (they
+                                         * open then; until then it starts) */
+#define INIT_BOOT_LIST_MEMORY    2u     /* homes in memory: forgotten at
+                                         * shutdown - this boot only        */
+#define INIT_BOOT_LIST_LOCKED    3u     /* root's home is not open yet (the
+                                         * encrypted homes are locked): a
+                                         * change now is lost when it opens */
+
 /* One line of a LIST answer. */
 struct init_service_brief {
     char     name[INIT_SERVICE_NAME_SIZE];
@@ -129,7 +147,7 @@ struct init_service_status {
     uint8_t  state;
     uint8_t  flags;
     uint8_t  boot;                      /* INIT_BOOT_*                        */
-    uint8_t  reserved;
+    uint8_t  boot_list;                 /* INIT_BOOT_LIST_*                   */
     uint32_t reserved2;
     char     user[INIT_SERVICE_NAME_SIZE];  /* the account it runs as ("netk") */
 };

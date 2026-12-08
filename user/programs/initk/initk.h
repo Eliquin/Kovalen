@@ -360,6 +360,27 @@ const char *initk_role_name(enum initk_role role);            /* "" "session" "n
  */
 void initk_prepare(struct initk_registry *r, const char *boot_options);
 
+/*
+ * Root's list came into reach after the boot (K148: the encrypted homes
+ * opened at the first login, or a disk with the homes came): the list
+ * set with initk_set_overrides is applied again, as initk_prepare did -
+ * problems added as warnings - and what it turns off now, and whatever
+ * needs that, is marked left out (INITK_DISABLED, INITK_NEEDS_DISABLED).
+ * Only marked: the caller stops those that run. A service the system
+ * needs is never marked (s->required: its needs are required too), and
+ * nothing is ever turned back on.
+ */
+void initk_reread_overrides(struct initk_registry *r);
+
+/*
+ * Where root's list is kept now, as INIT_BOOT_LIST_* (abi/init.h): from
+ * the volume its folder (or the nearest folder above it) is on - `known`
+ * false if none could be asked, `device` as fs_info says ("" in memory,
+ * "crypt0" the encrypted homes) - and whether the system keeps homes in
+ * memory only (LOGIN_FLAG_IN_MEMORY).
+ */
+uint8_t initk_boot_list_kind(bool known, const char *device, bool homes_in_memory);
+
 /* May service i be spawned now? (included, not shutting down; stopped
  * and wanted, or waiting to restart with its pause over; every `needs`
  * service ready; no `after` service still starting or about to.) */

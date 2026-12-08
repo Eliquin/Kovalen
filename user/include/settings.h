@@ -153,6 +153,11 @@ int settings_remove_all(struct settings *s);
  * -EROFS, -EFBIG (the file there is too big or damaged to be merged with:
  * it is left alone), ... The changes stay in memory after a failure. */
 int  settings_save(struct settings *s);
+/* How long settings_save (and a read that finds a save half done) waits
+ * for another program holding the domain's lock before it gives up with
+ * -EBUSY: `ms`, or the usual 3 s for 0. For a program that must not
+ * stall, such as process 1. */
+void settings_set_lock_wait(struct settings *s, uint32_t ms);
 /* Unsaved changes? */
 bool settings_dirty(const struct settings *s);
 /* Reload if the file changed since it was read (unsaved changes are kept

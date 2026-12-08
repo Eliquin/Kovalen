@@ -81,6 +81,12 @@ const char *init_state_text(uint8_t state);
  * "required" (the system needs it: it can't be disabled); "unknown". */
 const char *init_boot_text(uint8_t boot);
 
+/* Whether a change at boot will last (INIT_BOOT_LIST_*, STATUS's
+ * boot_list), said plainly: NULL when it simply counts from the next boot
+ * on; else "With encrypted homes, root's list is read once they open at
+ * a boot's first login: until then the service starts." and the like. */
+const char *init_boot_list_text(uint8_t boot_list);
+
 /* A service name initk could have: 1 to 31 letters, digits, '-' and '_'
  * (docs/SERVICES.md section 4). */
 bool init_service_name_valid(const char *name);

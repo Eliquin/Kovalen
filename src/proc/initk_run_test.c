@@ -825,3 +825,74 @@ KTEST(initk_leaves_out_services_root_turned_off_at_boot_and_never_core_ones)
     KCHECK(warned_binary);
     KCHECK_EQ(code3, 0);
 }
+
+/*
+ * K148, after the boot: root's list comes into reach while initk runs
+ * (as when the encrypted homes open at the first login: here it appears
+ * in the test's folder). initk reads it again and stops what it turns off
+ * and what needs that - never a critical service nor what one needs. And
+ * a list someone else holds locked: initk gives up within a fraction of a
+ * second with a clear error, instead of stalling every service.
+ */
+KTEST(initk_reads_roots_list_again_when_it_comes_into_reach)
+{
+    const struct cred root = CRED_ROOT;
+    remove_boot_folder();
+    fresh_dir();
+    service("ktsvc", "program = \"spin\"\narguments = [\"sleep\"]\nrestart = \"always\"\n");
+    service("ktdep", "program = \"spin\"\narguments = [\"sleep\"]\nneeds = [\"ktsvc\"]\n");
+    service("ktbase", "program = \"spin\"\narguments = [\"sleep\"]\n");
+    service("ktcrit", "program = \"spin\"\narguments = [\"sleep\"]\ncritical = true\n"
+                      "needs = [\"ktbase\"]\n");
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool ready = wait_seen("initk: ktdep: starting -> ready", 5000) &&
+                 wait_seen("initk: ktcrit: starting -> ready", 5000);
+
+    /* The list appears whole (written aside, then renamed in). */
+    vfs_mkdir(BOOT_FOLDER);
+    put_file("settings/list.tmp", "[boot]\nktsvc = false\nktcrit = false\nktbase = false\n");
+    vfs_rename(BOOT_FOLDER "/list.tmp", BOOT_LIST);
+    bool reread = wait_seen("came into reach", 4000);
+    bool svc_stopped = wait_seen("initk: ktsvc: stopped: disabled at boot in services.conf", 3000);
+    bool dep_stopped = wait_seen("initk: ktdep: stopped: needs 'ktsvc'", 3000);
+    bool warned_crit = seen("ktcrit can't be turned off at boot");
+    bool warned_base = seen("ktbase can't be turned off at boot");
+    thread_sleep_ms(1500);              /* time for a wrong restart or stop */
+    bool core_kept = !seen("initk: ktcrit: ready -> stopping") &&
+                     !seen("initk: ktbase: ready -> stopping");
+    const char *after_stop = strstr(log_since(), "initk: ktsvc: stopped: disabled at boot");
+    bool no_restart = after_stop != NULL &&
+                      strstr(after_stop, "initk: ktsvc: stopped -> starting") == NULL;
+
+    /* Someone holds the list's lock: a clear -EBUSY, quickly. */
+    struct vfs_file *lock = NULL;
+    vfs_open(BOOT_LIST ".lock", FILE_WRITE | FILE_CREATE, &lock);
+    const char *enable[] = { "service", "enable", "ktsvc" };
+    uint64_t t0 = timer_uptime_ms();
+    int busy_code = run_as(root, enable, 3);
+    uint64_t busy_took = timer_uptime_ms() - t0;
+    bool busy_said = wait_seen("could not be written", 1000);
+    if (lock != NULL)
+        vfs_close(lock);
+    vfs_unlink(BOOT_LIST ".lock");
+    int code = stop_initk(init, 20000);
+    remove_boot_folder();
+    remove_dir();
+
+    KCHECK(ready);
+    KCHECK(reread);
+    KCHECK(svc_stopped);
+    KCHECK(dep_stopped);                /* it needs a service turned off */
+    KCHECK(warned_crit);
+    KCHECK(warned_base);                /* the critical one needs it */
+    KCHECK(core_kept);
+    KCHECK(no_restart);
+    KCHECK(lock != NULL);
+    KCHECK_EQ(busy_code, 1);
+    KCHECK(busy_took < 2000);           /* initk waited 0.2 s, not 3 */
+    KCHECK(busy_said);
+    KCHECK_EQ(code, 0);
+}
