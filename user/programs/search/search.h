@@ -23,6 +23,8 @@
  *
  * Case never matters. An empty search shows everything.
  *
+ * At the console, `search --print WORDS` (print.c) prints the matches.
+ *
  * The window (main.c): the search box, the results in columns (Name,
  * Path, Size, Date modified) that sort with a click on their header and
  * resize by dragging its edge, and a status bar (how many objects, how
@@ -144,5 +146,14 @@ void sort_entries(const struct index *ix, uint32_t *idx, size_t count, enum colu
                   bool descending);
 
 int search_selftest(void);
+
+/* "12 KB", "1.5 GB"; "2026-12-08 14:30" (empty for no date). */
+void search_format_size(uint64_t bytes, char *out, size_t size);
+void search_format_date(int64_t seconds, char *out, size_t size);
+
+/* `search --print [--in DIR] [--sort name|size|date|path] WORDS...`: the
+ * same index and query, walked to the end and printed (print.c) - the
+ * console's `search`. */
+int search_print(int argc, char **argv);
 
 #endif

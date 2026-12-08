@@ -177,7 +177,7 @@ static void text_changed(void)
 
 /* --------------------------------------------------------- drawing -- */
 
-static void format_size(uint64_t bytes, char *out, size_t size)
+void search_format_size(uint64_t bytes, char *out, size_t size)
 {
     if (bytes < 1024)
         snprintf(out, size, "%lu B", (unsigned long)bytes);
@@ -191,7 +191,7 @@ static void format_size(uint64_t bytes, char *out, size_t size)
                  (unsigned long)((bytes & 0x3FFFFFFF) * 10 >> 30));
 }
 
-static void format_date(int64_t seconds, char *out, size_t size)
+void search_format_date(int64_t seconds, char *out, size_t size)
 {
     if (seconds <= 0) {
         out[0] = '\0';
@@ -276,12 +276,12 @@ static void draw_row(struct gfx_surface *s, long row, int32_t y)
         gfx_draw_text_fit(s, font, x + 8, text_y, text, app.widths[COL_PATH] - 16, dim);
     x = column_x(COL_SIZE);
     if (!e->is_dir) {
-        format_size(e->size, text, sizeof text);
+        search_format_size(e->size, text, sizeof text);
         gfx_draw_text_in(s, font, gfx_rect_make(x + 8, y, app.widths[COL_SIZE] - 24, ROW_H),
                          text, GFX_ALIGN_RIGHT, dim);
     }
     x = column_x(COL_DATE);
-    format_date(e->modified, text, sizeof text);
+    search_format_date(e->modified, text, sizeof text);
     gfx_draw_text_fit(s, font, x + 8, text_y, text, app.widths[COL_DATE] - 16, dim);
 }
 
@@ -298,7 +298,7 @@ static void draw_status(struct gfx_surface *s)
         const struct entry *e = &app.index.entries[app.results[app.selected]];
         if (!e->is_dir) {
             char size[32];
-            format_size(e->size, size, sizeof size);
+            search_format_size(e->size, size, sizeof size);
             size_t n = strlen(left);
             snprintf(left + n, sizeof left - n, "  -  1 selected, %s", size);
         }
@@ -822,8 +822,12 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
         return search_selftest();
+    if (argc >= 2 && strcmp(argv[1], "--print") == 0)
+        return search_print(argc, argv);
     if (argc > 2 || (argc == 2 && argv[1][0] == '-')) {
         printf("usage: search [WORDS]    find files and folders by name\n"
+               "       search --print [--in DIR] [--sort name|size|date|path] WORDS...\n"
+               "                         print them (the console's 'search')\n"
                "       search --selftest check the search rules\n");
         return 2;
     }

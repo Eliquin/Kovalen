@@ -425,6 +425,11 @@ understand all of it.
     music 40` sets one program's volume, as Settings > Sound does;
     `startup` lists and edits your startup apps (`startup add notepad`,
     `startup disable ID`, `startup remove ID`), as the Task Manager does
+  - `search WORDS` finds files by name with the Search app's own index
+    and rules (`search --in /disk1 *.jpg|*.png`, `ext:mp3;flac`,
+    `--sort size`); `du [FOLDER]` shows how big each folder is; `recover
+    SOURCE DEST` (root) copies a file or a whole folder onto another disk,
+    checked and resumable (see "Recovering files")
 - **Graphics** (in user mode, `user/gfx/`): a program can take over the
   screen; it draws a whole frame in its own memory and the kernel copies
   only the parts that changed ("dirty rectangles") - no flicker, little
@@ -1095,8 +1100,17 @@ choose *Kovalen (rescue console, writing to USB disks)*: the rescue
 console (root's password, no services), with FAT32 on USB sticks
 writable. Every disk is mounted by itself - Windows' NTFS and exFAT
 read-only, the NVMe never written - and `disks` shows where. Copy onto a
-stick: `mount nvme0p2 /windows`, `mount usb0 /rescued`, `cp FILE
-/rescued`, `sync`, `eject usb0`. The rescue console sets up no new
+stick: `mount nvme0p2 /windows`, `mount usb0 /rescued`, then
+`recover /windows/Users/Ana/Pictures /rescued` copies the whole folder:
+it first checks the stick has room (nothing is copied otherwise), copies
+each file into NAME.part, reads it back from the disk and compares SHA-256
+hashes before naming it NAME, skips a file that can't be read (a bad
+sector: tried twice) and goes on, and lists the skipped ones in
+`/rescued/recover-report.txt`. Ctrl+C stops it; the same command again
+continues, skipping what is already there and identical. It never writes
+to the disk it reads from. `search --in /windows *.jpg|*.png` finds files
+(the Search app's rules), `du /windows/Users` shows how big folders are.
+Then `sync` and `eject usb0`. The rescue console sets up no new
 system disk, so a stick's own files stay where they are (in the other
 entries the first writable FAT32 disk becomes the system disk). All of
 this is root's: another account mounts only USB sticks and reads only

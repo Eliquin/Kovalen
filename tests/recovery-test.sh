@@ -134,6 +134,12 @@ type cat /windows/Users/Test/Documents/hello.txt
 expect Hello from NTFS
 type cp /windows/Users/Test/Documents/hello.txt /rescued
 expect root@kovalen#
+type recover /windows/Users /rescued
+expect files copied and checked
+type search --in /rescued hello
+expect /rescued/Users/Test/Documents/hello.txt
+type du /rescued
+expect in all
 type sync
 expect root@kovalen#
 EOF2
@@ -216,6 +222,10 @@ run() {
         elif [ "$steps" = recover ] && { sleep 3; ! mtype -i "$W/$name.usb" ::/hello.txt \
                 2>/dev/null | grep -q "Hello from NTFS"; }; then
             verdict="FAIL: the file from Windows is not on the USB stick"
+        elif [ "$steps" = recover ] && ! { mtype -i "$W/$name.usb" ::/Users/Test/big.bin \
+                2>/dev/null | cmp -s - <(python3 -c "import sys; sys.stdout.buffer.write(b''.join(
+                i.to_bytes(4,'little') for i in range(3*1024*1024//4)))"); }; then
+            verdict="FAIL: recover's copy of Users/Test/big.bin differs from Windows' file"
         elif [ "$steps" = recover ] && ! mtype -i "$W/$name.usb" ::/mine.txt 2>/dev/null |
                 grep -q "already here"; then
             verdict="FAIL: the stick's own file was moved or lost"

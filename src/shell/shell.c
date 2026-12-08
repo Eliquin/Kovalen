@@ -32,6 +32,7 @@
 #include "arch/x86_64/percpu.h"
 #include "sync/mutex.h"
 #include "shell/jobs.h"
+#include "shell/recover_cmds.h"
 #include "shell/files.h"
 #include "shell/disk_cmds.h"
 #include "shell/boot_cmds.h"
@@ -479,6 +480,10 @@ static const struct command commands[] = {
     { "chown",    cmd_chown,    CAT_FILES,    ROOT,
       "change a file's owner: 'chown alice:alice a.txt'", NULL },
     /* CAT_PROGRAMS */
+    { "search",   cmd_search,   CAT_FILES,    0,
+      "find files by name: 'search report 2026', 'search --in /disk1 *.jpg|*.png'", NULL },
+    { "du",       cmd_du,       CAT_FILES,    0,
+      "how big each folder is: 'du', 'du /disk1/Photos'", NULL },
     { "programs", cmd_programs, CAT_PROGRAMS, 0,
       "list the programs you can run", NULL },
     { "run",      cmd_run,      CAT_PROGRAMS, 0,
@@ -560,6 +565,9 @@ static const struct command commands[] = {
       "unmount a volume: 'umount /disk1' (a USB drive: the same as eject)", NULL },
     { "eject",    cmd_eject,    CAT_DISKS,    0,
       "make a USB drive safe to remove: 'eject /disk1', 'eject usb1p1'", NULL },
+    { "recover",  cmd_recover,  CAT_DISKS,    ROOT,
+      "copy files or a whole folder onto another disk, checked; again continues: "
+      "'recover /windows/Users/Ana/Pictures /rescued'", NULL },
     { "fsck",     cmd_fsck,     CAT_DISKS,    ROOT,
       "check a FAT32 volume: 'fsck [/disk] [repair]'", NULL },
     { "format",   cmd_format,   CAT_DISKS,    ROOT,

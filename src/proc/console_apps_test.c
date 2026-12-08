@@ -106,3 +106,18 @@ KTEST(firewall_and_security_changes_are_for_root)
     KCHECK(RUN_AS(CRED_USER, "security", "allow", "/tmp") != 0);
     KCHECK(RUN_AS(CRED_USER, "security", "log") != 0);
 }
+
+KTEST(the_search_command_prints_what_the_search_app_finds)
+{
+    /* The Search app's own index and rules, walked to the end: found (0),
+     * nothing found (1), a wrong argument (2). */
+    KCHECK_EQ(RUN_AS(CRED_ROOT, "search", "--print", "--in", "/res", "*.bmp"), 0);
+    KCHECK_EQ(RUN_AS(CRED_ROOT, "search", "--print", "--in", "/res", "--sort", "size",
+                     "ext:bmp;png", "file:"), 0);
+    KCHECK_EQ(RUN_AS(CRED_ROOT, "search", "--print", "--in", "/res", "nosuchname12345"), 1);
+    KCHECK_EQ(RUN_AS(CRED_ROOT, "search", "--print", "--in", "/nosuchfolder", "x"), 2);
+    KCHECK_EQ(RUN_AS(CRED_ROOT, "search", "--print", "--sort", "colour", "x"), 2);
+    /* Another account finds only what it may read: no error for the
+     * folders it can't open. */
+    KCHECK(RUN_AS(CRED_USER, "search", "--print", "--in", "/res", "wallpaper") == 0);
+}

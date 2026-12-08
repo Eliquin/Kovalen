@@ -228,6 +228,17 @@ void cmd_security(const char *args) { run_named("security", args); }
 void cmd_volume(const char *args)   { run_named("volume", args); }
 void cmd_startup(const char *args)  { run_named("startup", args); }
 
+/* `search WORDS`: the Search app's own index and rules, printed. */
+void cmd_search(const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    if ((size_t)ksnprintf(line, sizeof line, "--print %s", args != NULL ? args : "") >= sizeof line) {
+        kprintf("search: the line is too long\n");
+        return;
+    }
+    run_named("search", line);
+}
+
 void cmd_jobs(const char *args)
 {
     (void)args;
