@@ -583,13 +583,14 @@ void page_cache_hold(struct page_cache *pc)
     mutex_unlock(&registry_lock);
 }
 
-/* May a cache nobody uses any more be kept? Only one with its own read-
+/* May a cache nobody uses any more be kept? Only one of a file on a disk
+ * (a RAM file system's files are in memory already), with its own read-
  * only open, nothing to write back and something to keep. (registry_lock
  * held and no references: only reclaiming, under that lock, touches it.) */
 static bool may_idle(const struct page_cache *pc)
 {
-    return pc->own_reader && pc->writer == NULL && pc->dirty_pages == 0 && pc->pages > 0 &&
-           list_empty(&pc->mappings);
+    return pc->own_reader && pc->fs->device != NULL && pc->writer == NULL &&
+           pc->dirty_pages == 0 && pc->pages > 0 && list_empty(&pc->mappings);
 }
 
 void page_cache_put(struct page_cache *pc)

@@ -42,7 +42,8 @@
  * open read or write in progress) becomes IDLE instead of going away.
  * Idle caches are kept on a list, least recently used first, within a
  * budget (PAGE_CACHE_IDLE_FILES files, an eighth of RAM in pages); past
- * it the oldest go. Only a cache with its own reader, no writer and no
+ * it the oldest go. Only a cache of a file on a disk (not ramfs or
+ * bootfs: in memory already) with its own reader, no writer and no
  * changed pages is kept. While a cache exists - idle or not - every
  * write() and truncate of the file through any open goes through it too
  * (fs/vfs.c finds it under the file system's lock, so a write can't miss
