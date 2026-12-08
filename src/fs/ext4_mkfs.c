@@ -4,29 +4,30 @@
  * A small mkfs: it makes the kind of volume this driver writes, the way
  * mke2fs 1.47 would with a few options turned off:
  *
- *   features   has_journal ext_attr dir_index | filetype extents 64bit |
- *              sparse_super large_file huge_file dir_nlink extra_isize
- *              metadata_csum
+ *   features   has_journal ext_attr dir_index resize_inode | filetype
+ *              extents 64bit flex_bg | sparse_super large_file huge_file
+ *              dir_nlink extra_isize metadata_csum
  *   blocks     1 KiB below 512 MiB (one group per 8 MiB), else 4 KiB
  *              (one group per 128 MiB), like mke2fs's "small" and default
  *   inodes     256 bytes each; one per 4 KiB (small) or 16 KiB of space
  *   journal    1024 to 16384 blocks, in one extent, all zeros
  *
- * Not made (each is optional, and e2fsck is happy without): flex_bg
- * (every group keeps its own bitmaps and inode table, as in ext3),
- * resize_inode (the volume can't be grown in place), orphan_file (the
+ * Not made (optional, and e2fsck is happy without): orphan_file (the
  * classic orphan list is used). With dir_index a folder gets a hashed
  * index when it outgrows its first block (ext4_htree.c).
  *
  * THE LAYOUT. The volume is cut into GROUPS of 8 * block_size blocks.
  * Groups 0, 1 and the powers of 3, 5 and 7 ("sparse_super") start with a
- * copy of the superblock and the table of group descriptors. Then each
- * group has its block bitmap, inode bitmap and inode table; the rest is
- * for data. Group 0's data starts with the root folder, lost+found and
- * the journal. Only group 0's and the last group's bitmaps are written:
- * the others are flagged BLOCK_UNINIT / INODE_UNINIT ("never used; work
- * them out"), and their inode tables are left as they are - nothing in
- * them is an inode until it is used.
+ * copy of the superblock, the table of group descriptors and the blocks
+ * set aside for more descriptors when the volume grows (resize_inode,
+ * see ext4_grow.c). With flex_bg the bitmaps and inode tables of up to
+ * 16 groups sit together in the first of them, so the others are all
+ * data. Group 0's data starts with the root folder, lost+found, the
+ * journal and the resize inode's list. Only the bitmaps of group 0, of
+ * the last group and of groups holding others' tables are written: the
+ * others are flagged BLOCK_UNINIT / INODE_UNINIT ("never used; work them
+ * out"), and their inode tables are left as they are - nothing in them
+ * is an inode until it is used.
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -139,6 +140,35 @@ static void set_bits(uint8_t *b, uint64_t from, uint64_t count)
     for (uint64_t i = from; i < from + count; i++)
         b[i / 8] |= (uint8_t)(1u << (i % 8));
 }
+/* Blocks of group descriptors to set aside for growing the volume, as
+ * mke2fs does: room for 1024 times the size, or 2^32 blocks, whichever is
+ * less (the resize inode can only name 32-bit blocks), at most a block of
+ * block numbers' worth. */
+static uint32_t reserved_gdt_for(const struct volume *v)
+{
+    uint64_t max = 0xFFFFFFFFull;
+    if (v->blocks_count < max / 1024)
+        max = v->blocks_count * 1024;
+    uint64_t groups = (max - v->first_data_block + v->blocks_per_group - 1) / v->blocks_per_group;
+    uint32_t per_block = v->block_size / v->desc_size;
+    uint64_t want = (groups + per_block - 1) / per_block;
+    uint64_t rsv = want > v->gdt_blocks ? want - v->gdt_blocks : 0;
+    if (rsv > v->block_size / 4)
+        rsv = v->block_size / 4;
+    return (uint32_t)rsv;
+}
+
+/* The blocks the superblock copy, descriptors and reserved descriptors
+ * take at the start of group g. */
+static uint64_t super_area(const struct volume *v, uint32_t g)
+{
+    return ext4_has_super(v, g) ? 1 + (uint64_t)v->gdt_blocks + v->reserved_gdt : 0;
+}
+
+static uint32_t group_of(const struct volume *v, uint64_t block)
+{
+    return (uint32_t)((block - v->first_data_block) / v->blocks_per_group);
+}
 
 int ext4_format(struct block_device *dev, const char *label)
 {
@@ -156,10 +186,10 @@ int ext4_format(struct block_device *dev, const char *label)
     v->blocks_per_group = 8 * bs;
     v->inode_size = INODE_SIZE;
     v->desc_size = 64;
-    v->incompat = INCOMPAT_FILETYPE | INCOMPAT_EXTENTS | INCOMPAT_64BIT;
+    v->incompat = INCOMPAT_FILETYPE | INCOMPAT_EXTENTS | INCOMPAT_64BIT | INCOMPAT_FLEX_BG;
     v->ro_compat = RO_COMPAT_SPARSE_SUPER | RO_COMPAT_LARGE_FILE | RO_COMPAT_HUGE_FILE |
                    RO_COMPAT_DIR_NLINK | RO_COMPAT_EXTRA_ISIZE | RO_COMPAT_METADATA_CSUM;
-    v->compat = COMPAT_HAS_JOURNAL | COMPAT_EXT_ATTR | COMPAT_DIR_INDEX;
+    v->compat = COMPAT_HAS_JOURNAL | COMPAT_EXT_ATTR | COMPAT_DIR_INDEX | COMPAT_RESIZE_INODE;
     v->csum = true;
     v->cluster_size = bs;
     v->first_ino = FIRST_INO;
@@ -180,59 +210,123 @@ int ext4_format(struct block_device *dev, const char *label)
     v->blocks_count = bytes / bs;
     if (v->blocks_count > (1ull << 32) * 8)
         v->blocks_count = (1ull << 32) * 8;     /* inodes count in 32 bits too */
+    if (v->blocks_count >= (1ull << 32))
+        v->compat &= ~(uint32_t)COMPAT_RESIZE_INODE;    /* it names 32-bit blocks only */
     uint64_t data_blocks = v->blocks_count - v->first_data_block;
     v->groups = (uint32_t)((data_blocks + v->blocks_per_group - 1) / v->blocks_per_group);
     v->gdt_blocks = (v->groups * v->desc_size + bs - 1) / bs;
+    if (v->compat & COMPAT_RESIZE_INODE)
+        v->reserved_gdt = reserved_gdt_for(v);
     /* A last group too small for its own bookkeeping is left out. */
     uint64_t last = data_blocks - (uint64_t)(v->groups - 1) * v->blocks_per_group;
-    if (v->groups > 1 && last < 2 + table + 1 + v->gdt_blocks + 64) {
+    if (v->groups > 1 && last < 2 + table + 1 + v->gdt_blocks + v->reserved_gdt + 64) {
         v->groups--;
         v->blocks_count = v->first_data_block + (uint64_t)v->groups * v->blocks_per_group;
         v->gdt_blocks = (v->groups * v->desc_size + bs - 1) / bs;
     }
     uint32_t journal = journal_blocks_for(v->blocks_count);
+    /* The journal lies in group 0, which with 1 KiB blocks has only 8192
+     * blocks: 4 MiB of journal at most there (mke2fs would give volumes
+     * of 256 to 512 MiB 8 MiB, spilling into group 1). */
+    if (bs == 1024 && journal > 4096)
+        journal = 4096;
     uint64_t group0 = ext4_group_blocks(v, 0);
-    if (v->blocks_count < 4096 || group0 < 1 + v->gdt_blocks + 2 + table + 2 + journal + 16) {
+    bool resize = (v->compat & COMPAT_RESIZE_INODE) != 0;
+    uint64_t extras = 2 + journal + (resize ? 1 : 0);  /* root, lost+found, journal, list */
+    if (v->blocks_count < 4096 || group0 < super_area(v, 0) + 2 + table + extras + 16) {
         kfree(v);
         return -ENOSPC;                 /* too small (ext4 wants 4 MiB at least) */
     }
     v->inodes_count = v->groups * ipg;
+    /* FLEX_BG: the bitmaps and inode tables of up to 16 groups together in
+     * the first of them - fewer if they wouldn't fit there (with group 0's
+     * folders and journal). */
+    uint32_t flex = 16;
+    while (flex > 1 && super_area(v, 0) + (uint64_t)(flex < v->groups ? flex : v->groups) *
+                                              (2 + table) + extras + 16 > group0)
+        flex /= 2;
+    uint32_t log_flex = 0;
+    while ((1u << log_flex) < flex)
+        log_flex++;
+
     v->group = kzalloc(v->groups * sizeof *v->group);
+    uint64_t *used = kzalloc(v->groups * sizeof *used);
+    bool *foreign = kzalloc(v->groups * sizeof *foreign);
     uint8_t *sb = kzalloc(SUPERBLOCK_SIZE);
     uint8_t *gdt = kzalloc((size_t)v->gdt_blocks * bs);
     uint8_t *b = kzalloc(bs);
     const uint32_t chunk = 64;
     uint8_t *zeros = kzalloc((size_t)chunk * bs);
-    int err = v->group && sb && gdt && b && zeros ? 0 : -ENOMEM;
+    int err = v->group && used && foreign && sb && gdt && b && zeros ? 0 : -ENOMEM;
 
-    /* Where everything goes. */
+    /* Where everything goes: each flex group's bitmaps and tables in its
+     * first group, after the superblock area; in each group itself where
+     * that first group is too small (the volume's last). */
+    uint64_t data0 = 0;
+    for (uint32_t f = 0; err == 0 && f < v->groups; f += flex) {
+        uint32_t n = v->groups - f < flex ? v->groups - f : flex;
+        uint64_t at = ext4_group_first(v, f) + super_area(v, f);
+        uint64_t need = (uint64_t)n * (2 + table) + (f == 0 ? extras : 0) + 1;
+        bool together = at + need <= ext4_group_first(v, f) + ext4_group_blocks(v, f);
+        for (uint32_t i = 0; i < n; i++) {
+            struct group *grp = &v->group[f + i];
+            if (together) {
+                grp->block_bitmap = at + i;
+                grp->inode_bitmap = at + n + i;
+                grp->inode_table = at + 2 * n + (uint64_t)i * table;
+            } else {
+                uint64_t own = ext4_group_first(v, f + i) + super_area(v, f + i);
+                grp->block_bitmap = own;
+                grp->inode_bitmap = own + 1;
+                grp->inode_table = own + 2;
+                if (own + 2 + table + 1 > ext4_group_first(v, f + i) + ext4_group_blocks(v, f + i))
+                    err = -ENOSPC;
+            }
+        }
+        if (f == 0)
+            data0 = together ? at + (uint64_t)n * (2 + table) : v->group[0].inode_table + table;
+    }
+    uint64_t root_block = data0, lpf_block = data0 + 1, journal_start = data0 + 2;
+    uint64_t dind_block = journal_start + journal;
+    if (err == 0 && dind_block + 1 > ext4_group_first(v, 0) + group0)
+        err = -ENOSPC;
+
+    /* What each group's blocks are used for. */
+    for (uint32_t g = 0; err == 0 && g < v->groups; g++) {
+        const struct group *grp = &v->group[g];
+        used[g] += super_area(v, g);
+        uint32_t gb = group_of(v, grp->block_bitmap), gi = group_of(v, grp->inode_bitmap);
+        uint32_t gt = group_of(v, grp->inode_table);
+        used[gb]++;
+        used[gi]++;
+        used[gt] += table;
+        foreign[gb] |= gb != g;
+        foreign[gi] |= gi != g;
+        foreign[gt] |= gt != g;
+    }
+    if (err == 0)
+        used[0] += extras;
     uint64_t free_total = 0;
     for (uint32_t g = 0; err == 0 && g < v->groups; g++) {
         struct group *grp = &v->group[g];
-        uint64_t first = ext4_group_first(v, g), n = ext4_group_blocks(v, g);
-        uint64_t at = first + (ext4_has_super(v, g) ? 1 + v->gdt_blocks : 0);
-        grp->block_bitmap = at;
-        grp->inode_bitmap = at + 1;
-        grp->inode_table = at + 2;
-        uint64_t used = at + 2 + table - first;
-        if (g == 0)
-            used += 2 + journal;        /* root, lost+found, the journal */
-        if (used + 1 > n) {
+        uint64_t n = ext4_group_blocks(v, g);
+        if (used[g] + 1 > n) {
             err = -ENOSPC;
             break;
         }
-        grp->free_blocks = (uint32_t)(n - used);
+        grp->free_blocks = (uint32_t)(n - used[g]);
         grp->free_inodes = g == 0 ? ipg - (FIRST_INO) : ipg;
         grp->used_dirs = g == 0 ? 2 : 0;
         grp->itable_unused = g == 0 ? ipg - FIRST_INO : ipg;
+        /* A group holding other groups' bitmaps or tables has its block
+         * bitmap written: "work it out" would see only its own. */
         if (g == 0)
             grp->flags = BG_INODE_ZEROED;
         else
-            grp->flags = BG_INODE_UNINIT | (g + 1 < v->groups ? BG_BLOCK_UNINIT : 0);
+            grp->flags = BG_INODE_UNINIT |
+                         (g + 1 < v->groups && !foreign[g] ? BG_BLOCK_UNINIT : 0);
         free_total += grp->free_blocks;
     }
-    uint64_t data0 = v->group[0].inode_table + table;
-    uint64_t root_block = data0, lpf_block = data0 + 1, journal_start = data0 + 2;
 
     int64_t now = 0;
     if (!time_now(&now))
@@ -270,6 +364,7 @@ int ext4_format(struct block_device *dev, const char *label)
         memcpy(sb + SB_UUID, v->uuid, 16);
         if (label != NULL)
             memcpy(sb + SB_VOLUME_NAME, label, strlen(label) < 16 ? strlen(label) : 16);
+        put16(sb + SB_RESERVED_GDT, (uint16_t)v->reserved_gdt);
         put32(sb + SB_JOURNAL_INUM, JOURNAL_INODE);
         random_bytes(sb + SB_HASH_SEED, 16);
         sb[SB_DEF_HASH_VERSION] = 1;    /* half MD4, as mke2fs */
@@ -280,6 +375,7 @@ int ext4_format(struct block_device *dev, const char *label)
         put16(sb + SB_MIN_EXTRA_ISIZE, EXTRA_ISIZE_NEW);
         put16(sb + SB_WANT_EXTRA_ISIZE, EXTRA_ISIZE_NEW);
         put32(sb + SB_FLAGS, 0x0001);   /* signed directory hash (x86) */
+        sb[SB_LOG_GROUPS_PER_FLEX] = (uint8_t)log_flex;
         sb[SB_CHECKSUM_TYPE] = 1;       /* CRC-32C */
         sb[SB_WTIME_HI] = (uint8_t)(now >> 32);
         sb[SB_MKFS_TIME_HI] = (uint8_t)(now >> 32);
@@ -298,7 +394,7 @@ int ext4_format(struct block_device *dev, const char *label)
         put32(sb + SB_JNL_BLOCKS + 64, get32(raw + I_SIZE_LO));
     }
 
-    /* The group descriptors. */
+    /* The group descriptors, and the bitmaps that are written. */
     for (uint32_t g = 0; err == 0 && g < v->groups; g++) {
         struct group *grp = &v->group[g];
         uint8_t *d = gdt + (size_t)g * v->desc_size;
@@ -317,12 +413,22 @@ int ext4_format(struct block_device *dev, const char *label)
         put16(d + GD_ITABLE_UNUSED_LO, (uint16_t)grp->itable_unused);
         put16(d + GD_ITABLE_UNUSED_HI, (uint16_t)(grp->itable_unused >> 16));
 
-        /* Its block bitmap (written for group 0 and the last group). */
+        /* Its block bitmap: its superblock area, every group's bitmaps and
+         * table that lie in it, group 0's folders and journal. */
         uint64_t first = ext4_group_first(v, g), n = ext4_group_blocks(v, g);
         memset(b, 0, bs);
-        set_bits(b, 0, grp->block_bitmap + 2 + table - first);
+        set_bits(b, 0, super_area(v, g));
+        for (uint32_t h = 0; h < v->groups; h++) {
+            const struct group *o = &v->group[h];
+            if (group_of(v, o->block_bitmap) == g)
+                set_bits(b, o->block_bitmap - first, 1);
+            if (group_of(v, o->inode_bitmap) == g)
+                set_bits(b, o->inode_bitmap - first, 1);
+            if (group_of(v, o->inode_table) == g)
+                set_bits(b, o->inode_table - first, table);
+        }
         if (g == 0)
-            set_bits(b, data0 - first, 2 + journal);
+            set_bits(b, data0 - first, extras);
         set_bits(b, n, 8ull * bs - n);
         uint32_t c = crc32c_raw(v->csum_seed, b, v->blocks_per_group / 8);
         put16(d + GD_BLOCK_CSUM_LO, (uint16_t)c);
@@ -343,9 +449,12 @@ int ext4_format(struct block_device *dev, const char *label)
     }
 
     /* The superblock and descriptors, in group 0 and every backup group. */
+    uint32_t backups = 0;
     for (uint32_t g = 0; err == 0 && g < v->groups; g++) {
         if (!ext4_has_super(v, g))
             continue;
+        if (g > 0)
+            backups++;
         uint64_t first = ext4_group_first(v, g);
         memset(b, 0, bs);
         put16(sb + SB_BLOCK_GROUP_NR, (uint16_t)g);
@@ -369,14 +478,53 @@ int ext4_format(struct block_device *dev, const char *label)
     }
     put16(sb + SB_BLOCK_GROUP_NR, 0);
 
+    /*
+     * THE RESIZE INODE (7) keeps the reserved descriptor blocks, so that
+     * nothing else takes them, in Linux's odd way: a block-mapped file
+     * whose "double indirect" block lists group 0's reserved blocks, each
+     * of which lists its copies in the backup groups. Growing the volume
+     * (ext4_grow.c) turns them into descriptor blocks one by one.
+     */
+    uint8_t *resize_raw = NULL;
+    if (err == 0 && resize) {
+        resize_raw = kzalloc(INODE_SIZE);
+        if (resize_raw == NULL)
+            err = -ENOMEM;
+    }
+    if (err == 0 && resize) {
+        uint32_t apb = bs / 4;
+        uint8_t *dind = kzalloc(bs);
+        err = dind == NULL ? -ENOMEM : 0;
+        for (uint32_t r = 0; err == 0 && r < v->reserved_gdt; r++) {
+            uint64_t primary = v->first_data_block + 1 + v->gdt_blocks + r;
+            put32(dind + 4 * ((v->gdt_blocks + r) % apb), (uint32_t)primary);
+            memset(b, 0, bs);
+            uint32_t k = 0;
+            for (uint32_t g = 1; g < v->groups && k < apb; g++)
+                if (ext4_has_super(v, g))
+                    put32(b + 4 * k++, (uint32_t)(primary + (uint64_t)g * v->blocks_per_group));
+            err = write_blocks(v, primary, 1, b);
+        }
+        if (err == 0)
+            err = write_blocks(v, dind_block, 1, dind);
+        kfree(dind);
+        uint64_t blocks = 1 + (uint64_t)v->reserved_gdt * (1 + backups);
+        uint64_t size = ((uint64_t)apb * apb + apb + 12) * bs;
+        make_inode(v, resize_raw, S_IFREG | 0600, 1, size, blocks, now);
+        put32(resize_raw + I_FLAGS, 0);
+        memset(resize_raw + I_BLOCK, 0, I_BLOCK_SIZE);
+        put32(resize_raw + I_BLOCK + 4 * 13, (uint32_t)dind_block);
+    }
+
     /* Group 0's inode table: zeros, then the inodes we make. */
     if (err == 0)
         err = zero_blocks(v, v->group[0].inode_table, table, zeros, chunk);
     uint8_t *itable = err == 0 ? kzalloc(bs) : NULL;
     if (err == 0 && itable == NULL)
         err = -ENOMEM;
-    /* The root (2), the journal (8), lost+found (11): with 1 KiB blocks
-     * four inodes a block, so blocks 0, 1 and 2 of the table. */
+    /* The root (2), the resize inode (7), the journal (8), lost+found
+     * (11): with 1 KiB blocks four inodes a block, so blocks 0, 1 and 2
+     * of the table. */
     for (uint32_t ino = 1; err == 0 && ino <= FIRST_INO; ino++) {
         uint32_t index = ino - 1;
         uint64_t block = v->group[0].inode_table + index / per_block;
@@ -388,6 +536,8 @@ int ext4_format(struct block_device *dev, const char *label)
             inode_extent(slot, 1, root_block);
         } else if (ino == JOURNAL_INODE) {
             memcpy(slot, raw, INODE_SIZE);
+        } else if (ino == RESIZE_INODE && resize_raw != NULL) {
+            memcpy(slot, resize_raw, INODE_SIZE);
         } else if (ino == LOST_FOUND_INO) {
             make_inode(v, slot, S_IFDIR | 0700, 2, bs, 1, now);
             inode_extent(slot, 1, lpf_block);
@@ -402,6 +552,7 @@ int ext4_format(struct block_device *dev, const char *label)
             err = write_blocks(v, block, 1, itable);
     }
     kfree(itable);
+    kfree(resize_raw);
 
     /* The two folders. */
     if (err == 0) {
@@ -445,6 +596,8 @@ int ext4_format(struct block_device *dev, const char *label)
     kfree(b);
     kfree(gdt);
     kfree(sb);
+    kfree(used);
+    kfree(foreign);
     kfree(v->group);
     kfree(v);
     return err;

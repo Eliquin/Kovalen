@@ -270,6 +270,75 @@ static uint8_t *new_volume(size_t size, const char *label)
     return image;
 }
 
+/* A tool of Linux's e2fsprogs, next to e2fsck. */
+static void tool_path(char *out, size_t size, const char *tool)
+{
+    snprintf(out, size, "%s", e2fsck);
+    char *slash = strrchr(out, '/');
+    snprintf(slash ? slash + 1 : out, 32, "%s", tool);
+}
+
+/* Does dumpe2fs list `feature` for the image? */
+static bool has_feature(const char *image, const char *feature)
+{
+    char command[1400], dumpe2fs[600];
+    tool_path(dumpe2fs, sizeof dumpe2fs, "dumpe2fs");
+    snprintf(command, sizeof command,
+             "%s -h '%s' 2>/dev/null | grep '^Filesystem features:' | grep -qw '%s'",
+             dumpe2fs, image, feature);
+    return system(command) == 0;
+}
+
+/* ------------------------------------------------------------- format -- */
+
+/* New volumes of many sizes (odd ones too): each e2fsck-clean, with
+ * flex_bg, resize_inode and dir_index, and still clean once written to. */
+static void format_sizes(void)
+{
+    static const uint64_t kib[] = {
+        4096, 4097, 5000, 8193, 8200, 9000, 16384, 33000, 66000, 131073, 270000,
+        524287, 524288, 600000, 2100000, 4300000,
+    };
+    printf("  new volumes of %zu sizes\n", sizeof kib / sizeof *kib);
+    for (size_t i = 0; i < sizeof kib / sizeof *kib; i++) {
+        size_t size = (size_t)kib[i] << 10;
+        char what[64], name[64], path[512];
+        snprintf(what, sizeof what, "a new %llu KiB volume", (unsigned long long)kib[i]);
+        snprintf(name, sizeof name, "format-%llu.img", (unsigned long long)kib[i]);
+        uint8_t *image = new_volume(size, "Sizes");
+        if (image == NULL)
+            continue;
+        save(name, image, size, path);
+        e2fsck_clean(what, path);
+        if (e2fsck != NULL) {
+            CHECK(has_feature(path, "flex_bg"), "%s: no flex_bg", what);
+            CHECK(has_feature(path, "resize_inode"), "%s: no resize_inode", what);
+            CHECK(has_feature(path, "dir_index"), "%s: no dir_index", what);
+        }
+        struct fuzz_disk d;
+        fuzz_disk_init(&d, "vol0", image, size, false);
+        struct filesystem *fs = mount(&d);
+        if (fs != NULL) {
+            CHECK(!fs->read_only, "%s mounts read-only", what);
+            /* Enough to reach past group 0 on the small ones. */
+            static uint8_t data[1 << 20];
+            fill(data, sizeof data, (uint32_t)i, 0);
+            int files = size < (64u << 20) ? 2 : 6;
+            for (int f = 0; f < files; f++) {
+                char p[64];
+                snprintf(p, sizeof p, "file-%d", f);
+                CHECK_EQ(write_file(fs, p, data, sizeof data), 0);
+            }
+            CHECK_EQ(fs->ops->mkdir(fs, "folder"), 0);
+            own_check(fs, what);
+            unmount(fs);
+            save(name, image, size, path);
+            e2fsck_clean(what, path);
+        }
+        free(image);
+    }
+}
+
 /* --------------------------------------------------------- operations -- */
 
 static uint8_t big[1 << 22];
@@ -1300,8 +1369,10 @@ int main(int argc, char **argv)
     out_dir = argv[1];
     e2fsck = getenv("E2FSCK");
     int cuts = argc > 2 ? atoi(argv[2]) : 200;
-    /* EXT4_ONLY=ops,big,cuts runs only those parts (for working on one). */
+    /* EXT4_ONLY=mkfs,ops,big,cuts runs only those parts (for working on one). */
     const char *only = getenv("EXT4_ONLY");
+    if (only == NULL || strstr(only, "mkfs"))
+        format_sizes();
     if (only == NULL || strstr(only, "ops")) {
         operations(32u << 20, "operations-1k.img", true);
         operations(600u << 20, "operations-4k.img", false);
