@@ -540,3 +540,120 @@ KTEST(task_manager_lists_and_controls_services_only_as_initk_allows)
     KCHECK_EQ(bad_code, 2);
     KCHECK_EQ(code, 0);
 }
+
+/* INIT_MSG_LOG `name` line `number`, asked as the kernel (pid 0: root to
+ * initk). initk's answer in *reply; its result, or an error of asking. */
+static int ask_log(const char *name, uint32_t number, struct init_reply *reply)
+{
+    memset(reply, 0, sizeof *reply);
+    struct port *init = port_lookup(INIT_PORT_NAME);
+    if (init == NULL)
+        return -ENOENT;
+    struct port *answers = port_create();
+    if (answers == NULL) {
+        kobject_put(&init->object);
+        return -ENOMEM;
+    }
+    struct init_request rq;
+    memset(&rq, 0, sizeof rq);
+    rq.op = INIT_MSG_LOG;
+    rq.arg = number;
+    strlcpy(rq.name, name, sizeof rq.name);
+    kobject_get(&answers->object);              /* the message takes this one */
+    int err = port_send(init, &rq, sizeof rq, 0, &answers->object, RIGHT_SEND | RIGHT_TRANSFER);
+    kobject_put(&init->object);
+    if (err < 0) {
+        kobject_put(&answers->object);
+        kobject_put(&answers->object);
+        return err;
+    }
+    struct port_message *m = NULL;
+    err = port_receive(answers, &m, timer_deadline_ms(5000));
+    if (err == 0) {
+        memcpy(reply, m->data, m->size < sizeof *reply ? m->size : sizeof *reply);
+        err = m->size == sizeof *reply ? reply->result : -EPROTO;
+        port_message_free(m);
+    }
+    kobject_put(&answers->object);
+    return err;
+}
+
+/* Every line initk keeps for `name`, as `service log` reads them, into
+ * text (one per line, "from|text"). The number of lines, or an error. */
+static int service_lines(const char *name, char *text, size_t size)
+{
+    struct init_reply reply;
+    uint32_t number = 0;
+    int count = 0;
+    size_t used = 0;
+    text[0] = '\0';
+    for (int k = 0; k < 4 * INIT_LOG_KEPT; k++) {
+        int err = ask_log(name, number, &reply);
+        if (err < 0)
+            return err;
+        if (reply.count == 0)
+            break;
+        reply.log.text[sizeof reply.log.text - 1] = '\0';
+        used += ksnprintf(text + used, size - used, "%u|%s\n", reply.log.from, reply.log.text);
+        if (used >= size)
+            break;
+        count++;
+        number = reply.log.number + 1;
+    }
+    return count;
+}
+
+/*
+ * K148: initk keeps each service's last lines - its own about the
+ * service, the service's output, and what the service's processes wrote
+ * with SYS_LOG (its first process and a child in the same group) - and
+ * gives them to root only.
+ */
+KTEST(initk_keeps_each_services_last_lines_for_root)
+{
+    fresh_dir();
+    service("ktlog", "program = \"spin\"\narguments = [\"log\"]\n");
+    service("ktquiet", "program = \"spin\"\narguments = [\"sleep\"]\n");
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool ready = wait_seen("initk: ktlog: starting -> ready", 5000) &&
+                 wait_seen("ktlog: spin: a printed line", 5000) &&
+                 wait_seen("spin: a logged line from the child", 5000);
+    static char lines[8192], quiet[4096];
+    int n = service_lines("ktlog", lines, sizeof lines);
+    int quiet_n = service_lines("ktquiet", quiet, sizeof quiet);
+    struct init_reply reply;
+    int nosuch = ask_log("ktnosuch", 0, &reply);
+    const struct cred root = CRED_ROOT, user = CRED_USER;
+    const char *show[] = { "service", "log", "ktlog" };
+    int root_code = -1, user_code = -1;
+    struct process *p;
+    if (process_spawn_as("service", show, 3, NULL, "/", 0, &root, &p) == 0) {
+        process_wait(p, &root_code, false, WAIT_FOREVER);
+        process_release(p);
+    }
+    if (process_spawn_as("service", show, 3, NULL, "/", 0, &user, &p) == 0) {
+        process_wait(p, &user_code, false, WAIT_FOREVER);
+        process_release(p);
+    }
+    int code = stop_initk(init, 20000);
+    remove_dir();
+
+    KCHECK(ready);
+    KCHECK(n >= 4);
+    KCHECK(strstr(lines, "0|initk: ktlog: stopped -> starting") != NULL);
+    KCHECK(strstr(lines, "0|ktlog: spin: a printed line\n") != NULL);
+    KCHECK(strstr(lines, "]: spin: a logged line from ") != NULL);
+    KCHECK(strstr(lines, "1|spin[") != NULL);
+    KCHECK(strstr(lines, "]: spin: a logged line from the child\n") != NULL);
+    /* Only its own: nothing of the other service's. */
+    KCHECK(strstr(lines, "ktquiet") == NULL);
+    KCHECK(quiet_n >= 1);
+    KCHECK(strstr(quiet, "spin: a logged line") == NULL);
+    KCHECK_EQ(nosuch, -ENOENT);
+    KCHECK_EQ(root_code, 0);
+    KCHECK_EQ(user_code, 1);            /* root's only */
+    KCHECK_EQ(code, 0);
+}

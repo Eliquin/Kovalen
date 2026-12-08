@@ -779,6 +779,8 @@ void process_exit(int exit_code)
     spin_unlock_irqrestore(&process_lock, flags);
     /* A polite stop waiting to become a kill: not needed any more. */
     signal_process_exiting(p);
+    /* Lines it logged over its rate limit, not reported yet (K144). */
+    program_log_process_ended(p);
     /* S4: the security service is gone - requests waiting for it fail
      * now, not when its memory is freed. */
     if (security_process_protected(p) && !p->account_service)

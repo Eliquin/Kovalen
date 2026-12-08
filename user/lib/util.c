@@ -53,3 +53,17 @@ void describe_exit_code(int code, char *buffer, size_t size)
     else
         snprintf(buffer, size, "exit code %d", code);
 }
+
+long program_log(unsigned level, const char *format, ...)
+{
+    char line[LOG_LINE_MAX + 1];
+    va_list args;
+    va_start(args, format);
+    size_t n = vsnprintf(line, sizeof line, format, args);
+    va_end(args);
+    if (n > LOG_LINE_MAX)
+        n = LOG_LINE_MAX;               /* cut, as the kernel would */
+    if (n == 0)
+        return -EINVAL;
+    return log_write(level, line, n);
+}

@@ -1,7 +1,7 @@
 /*
  * abi/init.h - the "init" port: how programs talk to initk, process 1
  * (docs/SERVICES.md section 6). Shared by initk, the `service` command,
- * the desktop's power menu and the System Monitor.
+ * the desktop's power menu, the Task Manager and the System Monitor.
  *
  * A request is one struct init_request message to the port named "init"
  * (only process 1 may publish it: SYS_PORT_PUBLISH refuses everyone else,
@@ -27,6 +27,17 @@
  *                       at the machine): `arg` = POWER_OFF or
  *                       POWER_RESTART. initk answers 0 at once, then stops
  *                       every service in order and switches off.
+ *   INIT_MSG_LOG        root: service `name`'s last lines (K148), one per
+ *                       answer, in `log`: what initk logged about it (its
+ *                       state changes, what it printed) and the lines its
+ *                       processes wrote with SYS_LOG (abi/log.h). initk
+ *                       keeps the last INIT_LOG_KEPT of each service,
+ *                       numbered from 0 at boot. `arg` = the number
+ *                       wanted; an older one that is gone gives the
+ *                       oldest kept. count 1 = log holds it (log.number
+ *                       says which), count 0 = there is none so far;
+ *                       total = how many the service has had. Ask for 0,
+ *                       then log.number + 1, until count is 0.
  *
  * reply.result is 0 or a negative error: -EPERM (not allowed), -ENOENT (no
  * such service), -EINVAL (a bad request), -EBUSY (shutting down already),
@@ -46,12 +57,14 @@
 #define INIT_MSG_STOP           5u
 #define INIT_MSG_RESTART        6u
 #define INIT_MSG_POWER          7u
+#define INIT_MSG_LOG            8u
 
 #define INIT_SERVICE_NAME_SIZE  32      /* 31 characters and the '\0'          */
 
 struct init_request {
     uint32_t op;                        /* INIT_MSG_*                         */
-    uint32_t arg;                       /* LIST: first index; POWER: POWER_*  */
+    uint32_t arg;                       /* LIST: first index; POWER: POWER_*;
+                                           LOG: the line's number             */
     char     name[INIT_SERVICE_NAME_SIZE];
 };
 _Static_assert(sizeof(struct init_request) == 40, "struct init_request is ABI");
@@ -103,14 +116,30 @@ _Static_assert(sizeof(struct init_service_status) == 224, "struct init_service_s
 
 #define INIT_LIST_PAGE          6       /* briefs in one LIST answer          */
 
+/* One line of a LOG answer. */
+#define INIT_LOG_KEPT           16      /* lines kept per service             */
+#define INIT_LOG_TEXT_SIZE      224
+#define INIT_LOG_FROM_INITK     0u      /* initk's line about the service      */
+#define INIT_LOG_FROM_SERVICE   1u      /* one of its processes wrote it (SYS_LOG) */
+struct init_log_line {
+    uint64_t time_ms;                   /* uptime when it was logged          */
+    uint32_t number;                    /* the service's lines, from 0        */
+    uint8_t  level;                     /* INIT_LOG_* (abi/process.h)         */
+    uint8_t  from;                      /* INIT_LOG_FROM_*                    */
+    uint16_t reserved;
+    char     text[INIT_LOG_TEXT_SIZE];  /* '\0'-terminated, cut to fit        */
+};
+_Static_assert(sizeof(struct init_log_line) == 240, "struct init_log_line is ABI");
+
 struct init_reply {
     int32_t  result;                    /* 0 or a negative error              */
     uint32_t op;                        /* the request's                      */
-    uint32_t count;                     /* LIST: briefs in this answer        */
-    uint32_t total;                     /* LIST: services in all              */
+    uint32_t count;                     /* LIST: briefs in this answer; LOG: 0/1 */
+    uint32_t total;                     /* LIST: services in all; LOG: lines in all */
     union {
         struct init_service_brief  list[INIT_LIST_PAGE];
         struct init_service_status status;
+        struct init_log_line       log;
     };
 };
 _Static_assert(sizeof(struct init_reply) <= 256, "an init_reply fits one port message");

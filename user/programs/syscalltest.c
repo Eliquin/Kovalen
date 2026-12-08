@@ -1318,6 +1318,96 @@ static void test_links(void)
     EXPECT(dir_delete("/tmp/scdir"), 0);
 }
 
+/* SYS_LOG's bad arguments (the full run): none of these logs anything. */
+static void test_log_errors(void)
+{
+    EXPECT(log_write(3, "x", 1), -EINVAL);                  /* no such level */
+    EXPECT(log_write(LOG_INFO, "x", 0), -EINVAL);
+    EXPECT(log_write(LOG_INFO, "\0x", 2), -EINVAL);          /* nothing before the '\0' */
+    EXPECT(log_write(LOG_INFO, (const char *)KERNEL_ADDRESS, 8), -EFAULT);
+    EXPECT(log_write(LOG_INFO, (const char *)UNMAPPED, 8), -EFAULT);
+    EXPECT(log_write(LOG_INFO, (const char *)NONCANONICAL, 8), -EFAULT);
+    EXPECT(syscall4(SYS_LOG, 99, LOG_INFO, "x", 1), -EINVAL);
+    uint64_t cursor = 0;
+    struct log_record record;
+    EXPECT(log_read((uint64_t *)KERNEL_ADDRESS, &record, 1), -EFAULT);
+    EXPECT(log_read((uint64_t *)UNMAPPED, &record, 1), -EFAULT);
+    EXPECT(log_read(&cursor, &record, 0), 0);
+}
+
+/* `syscalltest log`: the kernel's program-log test (src/proc/program_log_test.c)
+ * runs this and reads the kernel log after it. Every line starts with
+ * "ktest-log " so the test finds them. */
+static void test_log(void)
+{
+    test_log_errors();
+    static const char plain[] = "ktest-log plain line";
+    EXPECT(log_write(LOG_INFO, plain, sizeof plain - 1), (long)sizeof plain - 1);
+    /* A new line, a forged tag and an escape sequence stay on one line;
+     * so do DEL, a C1 control (U+0085) and a stray continuation byte. */
+    static const char forged[] = "ktest-log forged\ninitk[1] uid 0: fake\x1b[2J\x7f\xc2\x85\x80!";
+    EXPECT(log_write(LOG_WARNING, forged, sizeof forged - 1), (long)sizeof forged - 1);
+    /* Longer than LOG_LINE_MAX: cut there. */
+    static char longer[LOG_LINE_MAX + 100];
+    memset(longer, 'L', sizeof longer);
+    memcpy(longer, "ktest-log long ", 15);
+    EXPECT(log_write(LOG_INFO, longer, sizeof longer), LOG_LINE_MAX);
+    /* A '\0' ends it. */
+    EXPECT(log_write(LOG_INFO, "ktest-log nul\0hidden", 20), 13);
+    /* A problem: counted with the kernel's failures. */
+    EXPECT(program_log(LOG_PROBLEM, "ktest-log problem %d", 42), 20);
+
+    /* Root reads them back with who wrote them. */
+    static struct log_record records[LOG_RECORDS_KEPT];
+    uint64_t cursor = 0;
+    long n = log_read(&cursor, records, LOG_RECORDS_KEPT);
+    EXPECT(n >= 5, 1);
+    bool found = false;
+    for (long i = 0; i < n; i++) {
+        if (strcmp(records[i].text, "ktest-log plain line") == 0 && records[i].pid == getpid()) {
+            found = true;
+            EXPECT(records[i].group > 0, 1);
+            EXPECT(records[i].uid, 0);
+            EXPECT(records[i].level, LOG_INFO);
+            EXPECT(strcmp(records[i].name, "syscalltest"), 0);
+        }
+    }
+    EXPECT(found, 1);
+    EXPECT(n > 0 && cursor == records[n - 1].sequence + 1, 1);
+    EXPECT(log_read(&cursor, records, LOG_RECORDS_KEPT), 0);    /* nothing new */
+
+    /* The rate limit: 5 lines are spent, so LOG_BURST - 5 more go out at
+     * once (more if a slow console lets a refill in); the rest are
+     * dropped. */
+    int sent = 0, dropped = 0;
+    for (int i = 0; i < 40; i++) {
+        long r = program_log(LOG_INFO, "ktest-log flood %d", i);
+        if (r > 0)
+            sent++;
+        else if (r == -EAGAIN)
+            dropped++;
+    }
+    EXPECT(sent + dropped, 40);
+    EXPECT(sent >= (int)LOG_BURST - 5 && sent < 40, 1);
+    /* After a refill the next line goes out, "N lines dropped" before it. */
+    sleep_ms(LOG_REFILL_MS + 50);
+    EXPECT(program_log(LOG_INFO, "ktest-log after the flood") > 0, 1);
+    /* Over the limit again just before the end: said when it ends. */
+    for (int i = 0; i < 30; i++)
+        program_log(LOG_INFO, "ktest-log second flood %d", i);
+}
+
+/* `syscalltest log-user`, run as an ordinary account: tagged with its
+ * uid; reading the records is root's. */
+static void test_log_user(void)
+{
+    static const char line[] = "ktest-log user line";
+    EXPECT(log_write(LOG_INFO, line, sizeof line - 1), (long)sizeof line - 1);
+    uint64_t cursor = 0;
+    struct log_record record;
+    EXPECT(log_read(&cursor, &record, 1), -EPERM);
+}
+
 int main(int argc, char **argv)
 {
     /* `syscalltest end PID`: end that program with SYS_PROCESS_END and
@@ -1357,6 +1447,15 @@ int main(int argc, char **argv)
         int result = signal_send(pid, (int)sig);
         return result < 0 ? -result : 0;
     }
+    if (argc == 2 && (strcmp(argv[1], "log") == 0 || strcmp(argv[1], "log-user") == 0)) {
+        if (strcmp(argv[1], "log") == 0)
+            test_log();
+        else
+            test_log_user();
+        printf("syscalltest %s: %s (%d failures)\n", argv[1], failures ? "FAILED" : "passed",
+               failures);
+        return failures;
+    }
     /* `syscalltest taskman`: only the task manager's calls (the kernel's
      * task manager tests run this; the full run covers everything). */
     if (argc == 2 && strcmp(argv[1], "taskman") == 0) {
@@ -1382,6 +1481,7 @@ int main(int argc, char **argv)
     test_audio_streams();
     test_file_locks();
     test_links();
+    test_log_errors();
     printf("syscalltest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures;
 }

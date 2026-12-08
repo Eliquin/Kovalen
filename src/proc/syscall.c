@@ -43,6 +43,7 @@
 #include "proc/syscall_memory.h"    /* SYS_MEMORY */
 #include "proc/syscall_hwinfo.h"    /* SYS_HWINFO */
 #include "proc/syscall_lock.h"      /* SYS_LOCK */
+#include "proc/program_log.h"       /* SYS_LOG */
 #include "proc/clipboard.h"
 #include "net/net.h"                 /* SYS_NET [net] */
 #include "net/inet.h"                /* SYS_SOCKET */
@@ -823,6 +824,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_LOCK]            = sys_lock,            /* proc/syscall_lock.c */
     [SYS_INIT]            = sys_init,            /* proc/syscall_process.c */
     [SYS_LINK]            = sys_link,            /* proc/syscall_file.c */
+    [SYS_LOG]             = sys_log,             /* proc/program_log.c */
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

@@ -207,6 +207,9 @@ enum syscall_number {
     SYS_LINK            = 85, /* (uint32_t op = LINK_*, a, b, c)         -> see below */
     /* Advisory file locks, held by an open file (abi/file.h, FILE LOCKS). */
     SYS_LOCK            = 86, /* (uint32_t op = FILE_LOCK_*, handle, struct file_lock *, timeout_ms) */
+    /* Any program's lines in the kernel log, tagged and rate-limited by
+     * the kernel; the last ones with who wrote them, for initk (abi/log.h). */
+    SYS_LOG             = 87, /* (uint32_t op = LOG_*, a, b, c)          -> see abi/log.h */
     SYS_COUNT
 };
 
