@@ -17,4 +17,10 @@ void shell_service_log(const char *args);
 unsigned diag_count_crash_lines(const char *text);
 unsigned diag_count_service_lines(const char *text, const char *name);
 
+/* `selftest [APP...]` (root): each app's own self-test (APP --selftest),
+ * one after another, then a line each: passed, FAILED or not installed.
+ * Returns how many failed or were missing (for the tests). */
+void cmd_selftest(const char *args);
+int  diag_selftest(const char *args);
+
 #endif

@@ -546,6 +546,8 @@ static const struct command commands[] = {
       "the kernel's messages since boot; 'log problems': only warnings; 'log previous'", NULL },
     { "crashes",  cmd_crashes,  CAT_SYSTEM,   ROOT,
       "what crashed - programs, services, the kernel: 'crashes', 'crashes previous'", NULL },
+    { "selftest", cmd_selftest, CAT_SYSTEM,   ROOT,
+      "each app checks itself: 'selftest' (all), 'selftest notepad paint'", NULL },
     { "profile",  cmd_profile,  CAT_SYSTEM,   ROOT,
       "where the processors spend their time: 'profile 10'", NULL },
     { "security", cmd_security, CAT_SYSTEM,   0,

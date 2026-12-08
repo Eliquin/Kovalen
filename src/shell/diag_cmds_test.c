@@ -47,3 +47,14 @@ KTEST(shell_crashes_and_service_log_pick_their_lines)
     shell_service_log("netk");
     cred_set_current(before);
 }
+
+/* `selftest`: root only; unknown names refused; the chosen apps' own
+ * self-tests run and pass. */
+KTEST(shell_selftest_runs_the_apps_self_tests)
+{
+    KCHECK_EQ(diag_selftest("calc search"), 0);
+    KCHECK_EQ(diag_selftest("nosuchapp"), -1);
+    struct cred before = cred_set_current(CRED_USER);
+    KCHECK_EQ(diag_selftest("calc"), -1);
+    cred_set_current(before);
+}

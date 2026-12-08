@@ -17,6 +17,8 @@
 #include "shell/diag_cmds.h"
 #include "shell/common.h"
 #include "shell/users.h"
+#include "shell/jobs.h"
+#include "proc/process.h"
 #include "fs/logkeep.h"
 #include "fs/vfs.h"
 #include "mm/kheap.h"
@@ -177,4 +179,115 @@ void shell_service_log(const char *args)
         kprintf("Nothing from %s in %s ('service list' names the services).\n", words[0],
                 previous ? "the boot before's log" : "this boot's log");
     kfree(text);
+}
+
+/* ----------------------------------------------------------- selftest -- */
+
+/* The apps whose --selftest checks their own logic and cleans up after
+ * itself (scratch files under /tmp, a throwaway settings domain). Disks
+ * is not here: its self-test wants a scratch disk. The services' are run
+ * by the kernel's tests, not on a running system. */
+static const struct {
+    const char *name;
+    const char *extra;    /* a second argument, or NULL */
+} selftest_apps[] = {
+    { "calc", NULL },    { "calendar", NULL }, { "files", NULL },    { "imgview", NULL },
+    { "music", "fast" }, { "notepad", NULL },  { "paint", NULL },    { "search", NULL },
+    { "settings", NULL },{ "sysmon", NULL },   { "taskmgr", NULL },  { "terminal", NULL },
+};
+#define SELFTEST_APPS (sizeof selftest_apps / sizeof selftest_apps[0])
+
+static int selftest_index(const char *name)
+{
+    for (unsigned i = 0; i < SELFTEST_APPS; i++)
+        if (strcmp(selftest_apps[i].name, name) == 0)
+            return (int)i;
+    return -1;
+}
+
+int diag_selftest(const char *args)
+{
+    if (!shell_is_root()) {
+        kprintf("selftest: only root runs the apps' self-tests ('sudo selftest')\n");
+        return -1;
+    }
+    char line[SHELL_LINE_MAX];
+    strlcpy(line, args != NULL ? args : "", sizeof line);
+    const char *words[SELFTEST_APPS + 1];
+    int count = shell_split(line, words, SELFTEST_APPS + 1);
+    if (count < 0 || count > (int)SELFTEST_APPS) {
+        kprintf("selftest: too many apps\n");
+        return -1;
+    }
+    bool chosen[SELFTEST_APPS] = { false };
+    if (count == 0) {
+        for (unsigned i = 0; i < SELFTEST_APPS; i++)
+            chosen[i] = true;
+    }
+    for (int w = 0; w < count; w++) {
+        int i = selftest_index(words[w]);
+        if (i < 0) {
+            kprintf("selftest: '%s' has no self-test here. These do:", words[w]);
+            for (unsigned j = 0; j < SELFTEST_APPS; j++)
+                kprintf(" %s", selftest_apps[j].name);
+            kprintf("\n");
+            return -1;
+        }
+        chosen[i] = true;
+    }
+
+    int result[SELFTEST_APPS];     /* exit code; INT32_MIN-ish: not run */
+    enum { NOT_RUN = -100000, MISSING = -100001 };
+    for (unsigned i = 0; i < SELFTEST_APPS; i++)
+        result[i] = NOT_RUN;
+    uint64_t mark = shell_break_mark();
+    bool stopped = false;
+    for (unsigned i = 0; i < SELFTEST_APPS && !stopped; i++) {
+        if (!chosen[i])
+            continue;
+        kprintf("--- %s --selftest\n", selftest_apps[i].name);
+        const char *argv[3] = { selftest_apps[i].name, "--selftest", selftest_apps[i].extra };
+        struct process *p;
+        int err = process_spawn_flags(argv[0], argv, argv[2] != NULL ? 3 : 2, NULL, "/",
+                                      shell_session()->terminal == NULL ? SPAWN_FOREGROUND : 0,
+                                      &p);
+        if (err < 0) {
+            kprintf("selftest: can't start %s: %s\n", argv[0], error_name(err));
+            result[i] = MISSING;
+            continue;
+        }
+        result[i] = jobs_wait_foreground(p);
+        stopped = shell_break_pressed(mark);
+    }
+
+    int bad = 0, passed = 0;
+    kprintf("\nSelf-tests:\n");
+    for (unsigned i = 0; i < SELFTEST_APPS; i++) {
+        if (!chosen[i])
+            continue;
+        const char *what;
+        if (result[i] == NOT_RUN) {
+            what = "not run (stopped)";
+        } else if (result[i] == MISSING) {
+            what = "not installed";
+            bad++;
+        } else if (result[i] == 0) {
+            what = "passed";
+            passed++;
+        } else {
+            what = "FAILED";
+            bad++;
+        }
+        kprintf("  %-10s %s", selftest_apps[i].name, what);
+        if (result[i] != NOT_RUN && result[i] != MISSING && result[i] != 0)
+            kprintf(" (exit code %d)", result[i]);
+        kprintf("\n");
+    }
+    kprintf("%d passed, %d failed%s\n", passed, bad, stopped ? "; stopped with Ctrl+C" : "");
+    return bad;
+}
+
+void cmd_selftest(const char *args)
+{
+    (void)diag_selftest(args);
 }
