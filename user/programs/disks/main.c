@@ -108,6 +108,8 @@ struct dialog {
     /* What it applies to, as seen when it opened. */
     struct disk_request req;
     uint64_t min_sectors, max_sectors;
+    bool   same_size_ok;            /* RESIZE: an ext4 volume smaller than its
+                                       partition grows to fill it          */
 };
 
 static struct {
@@ -650,14 +652,23 @@ static void open_dialog(enum action a)
         if (max < p->sectors)
             max = p->sectors;
         d->max_sectors = max;
-        d->min_sectors = FAT32_MIN_SECTORS;
+        d->min_sectors = resize_min_sectors(p);
+        d->same_size_ok = ext4_smaller_than_partition(p);
         char now[24], top[24];
         format_size(p->sectors * DISK_SECTOR, now, sizeof now);
         format_size(max * DISK_SECTOR, top, sizeof top);
-        snprintf(d->title, sizeof d->title, "Resize %s", p->device);
-        snprintf(d->hint, sizeof d->hint, "Now %s; at most %s%s. Smaller only where "
-                 "nothing is stored.", now, top,
-                 room == 0 ? " (no free space follows it)" : "");
+        bool ext4 = p->fs == DISK_FS_EXT4;
+        snprintf(d->title, sizeof d->title, ext4 ? "Grow %s" : "Resize %s", p->device);
+        if (ext4 && d->same_size_ok && room == 0)
+            snprintf(d->hint, sizeof d->hint, "Its ext4 volume is smaller than the partition "
+                     "(%s): keep the size to make it fill it.", now);
+        else if (ext4)
+            snprintf(d->hint, sizeof d->hint, "Now %s; at most %s. ext4 only grows here: "
+                     "Kovalen never shrinks it.", now, top);
+        else
+            snprintf(d->hint, sizeof d->hint, "Now %s; at most %s%s. Smaller only where "
+                     "nothing is stored.", now, top,
+                     room == 0 ? " (no free space follows it)" : "");
         char mib[24];
         snprintf(mib, sizeof mib, "%lu", (unsigned long)(max / MIB_SECTORS));
         dlg_field(d, "New size (MiB)", mib, 20);
@@ -812,7 +823,7 @@ static void dlg_accept(void)
             app_dirty(DIRTY_ALL);
             return;
         }
-        if (sectors == r.expect_sectors) {
+        if (sectors == r.expect_sectors && !d->same_size_ok) {
             dlg_close();
             message(false, "That is its size already; nothing to do.");
             return;

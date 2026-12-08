@@ -105,6 +105,13 @@ const struct disk_part *merge_partner(const struct disk_layout *l, const struct 
  * grow. */
 uint64_t room_after(const struct disk_layout *l, const struct item *item);
 
+/* An unmounted ext4 volume smaller than its partition (another tool made
+ * the partition bigger): it can grow to fill it, at the same size. */
+bool ext4_smaller_than_partition(const struct disk_part *p);
+/* The smallest size RESIZE may ask for: FAT32's minimum; for ext4, which
+ * only grows, a MiB more than now (or the same, to fill its partition). */
+uint64_t resize_min_sectors(const struct disk_part *p);
+
 /*
  * What a confirmation must say will be lost, in one sentence, e.g.
  * "Everything on sata1p2 (300 MiB, FAT32 "PHOTOS", 120 MiB used) will be

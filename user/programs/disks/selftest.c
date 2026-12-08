@@ -281,7 +281,7 @@ static void test_rules(void)
     /* Not FAT32: no resize, no merge, no check. */
     layout.parts[0].fs = DISK_FS_NTFS;
     CHECK(!can(&c, ACT_RESIZE, why));
-    CHECK_STR(why, "Only FAT32 volumes can be resized");
+    CHECK_STR(why, "Only FAT32 and ext4 volumes can be resized");
     CHECK(!can(&c, ACT_MERGE, why));
     CHECK(!can(&c, ACT_CHECK, why));
     make_layout();
@@ -554,6 +554,60 @@ static void test_session(const char *disk)
     CHECK_EQ(l.info.partition_count, 0);
 }
 
+/* ext4: grow and merge (as `disk resize/merge/grow`), never shrink. */
+static void test_ext4(void)
+{
+    make_layout();
+    struct item items[ITEM_MAX];
+    layout_items(&layout, false, items, ITEM_MAX);
+    char why[160], text[400];
+    struct context c = { &layout, &items[0], true, false };
+    struct disk_part *p = &layout.parts[0];
+    p->fs = DISK_FS_EXT4;
+    p->fs_max_sectors = 1000 * MIB_SECTORS;
+    p->fs_bytes = (uint64_t)p->sectors * DISK_SECTOR;
+    CHECK(can(&c, ACT_RESIZE, why));
+    CHECK(can(&c, ACT_MERGE, why));
+    CHECK(!can(&c, ACT_CHECK, why));
+    /* Only grows: a MiB more than now at least. */
+    CHECK_EQ(resize_min_sectors(p), p->sectors + MIB_SECTORS);
+    CHECK(!ext4_smaller_than_partition(p));
+    loss_text(&c, ACT_RESIZE, NULL, text, sizeof text);
+    CHECK(strstr(text, "only grow") != NULL && strstr(text, "never shrinks") != NULL);
+    /* FAT32 may shrink. */
+    p->fs = DISK_FS_FAT32;
+    CHECK_EQ(resize_min_sectors(p), FAT32_MIN_SECTORS);
+    p->fs = DISK_FS_EXT4;
+    /* Nothing free after it: no resize (it would have to shrink). */
+    layout.gaps[0].sectors = 0;
+    layout.gaps[0].start = 0;
+    CHECK(!can(&c, ACT_RESIZE, why));
+    CHECK_STR(why, "ext4 only grows, and no free space follows it");
+    /* ...unless its volume is smaller than the partition (unmounted). */
+    p->fs_bytes = 100ull << 20;
+    CHECK(ext4_smaller_than_partition(p));
+    CHECK(can(&c, ACT_RESIZE, why));
+    CHECK_EQ(resize_min_sectors(p), p->sectors);
+    p->flags |= DPART_MOUNTED;              /* mounted: statfs's size, not known */
+    CHECK(!ext4_smaller_than_partition(p));
+    make_layout();
+    layout_items(&layout, false, items, ITEM_MAX);
+    p->fs = DISK_FS_EXT4;
+    /* At its largest already. */
+    p->fs_max_sectors = p->sectors;
+    CHECK(!can(&c, ACT_RESIZE, why));
+    CHECK_STR(why, "This ext4 volume can't grow any further");
+    /* Merge beyond what it can grow to. */
+    p->fs_max_sectors = 400 * MIB_SECTORS;
+    CHECK(!can(&c, ACT_MERGE, why));
+    CHECK(strstr(why, "Its ext4 can only grow to 400 MiB") != NULL);
+    /* NTFS stays as it is. */
+    p->fs = DISK_FS_NTFS;
+    CHECK(!can(&c, ACT_MERGE, why));
+    CHECK_STR(why, "Only into a FAT32 or ext4 volume");
+    make_layout();
+}
+
 int selftest_run(const char *disk)
 {
     test_words();
@@ -561,6 +615,7 @@ int selftest_run(const char *disk)
     test_items();
     test_rules();
     test_confirmations();
+    test_ext4();
     test_syscall();
     if (disk != NULL)
         test_session(disk);
