@@ -1301,11 +1301,16 @@ continues and tries the bad sectors once more. The map's comments say
 which disk it is of (size, model, the partition's place, the disk's id
 and the volume's serial number): `--resume` refuses another disk -
 changing nothing - and when it can't tell (a disk with no id, or a map
-from ddrescue) it asks for `image --resume --force-source ...`. Each
+from ddrescue) it asks for `image --resume --force-source ...` - give
+that only when you are certain it is the same disk: resuming onto an
+image of another disk mixes the two. Each
 range read in one go without a bad sector is hashed (SHA-256) and read
 back from the image, listed in `nvme0.img.sums`; `--resume` checks them
 again, and copies again what no longer matches, and what the map calls
-copied but a shortened image no longer holds. The last line says how it
+copied but a shortened image no longer holds. The sums catch accidental
+damage (a bad stick, a copy cut short), not deliberate changes: they
+are plain SHA-256 with no key, so whoever can change the image can
+change `nvme0.img.sums` to match. The last line says how it
 ended: *Complete and verified*, *Complete*, *Complete with unreadable
 sectors* (never "verified": those are zeros), *Interrupted* (with the
 command that continues), *Source disappeared*, *Destination failure* or

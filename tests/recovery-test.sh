@@ -16,7 +16,7 @@
 #                    (Kovalen/Logs/kernel.log, fs/logkeep.h); `fsck
 #                    /disk` finds no problems; an account is
 #                    made and its password set again with `passwd NAME`;
-#                    initk never started
+#                    initk never started; `help` doesn't list `service`
 #   release-rescue   the release stick's rescue entry, a picture changed
 #                    on it: the boot left it out, and `bootcheck` says
 #                    so - met without an optional file, naming it
@@ -80,6 +80,9 @@ steps_common() {
 steps_dev() {
     steps_common
     cat <<'EOF'
+type help
+expect The rescue console: no service runs
+expect Longer than the screen?
 type bootcheck
 expect At boot (development build, policy development): met: every boot file matched its hash
 expect all match the list.
@@ -280,6 +283,8 @@ run() {
             verdict="FAIL: kernel crash"
         elif grep -aq "service list " "$log"; then
             verdict="FAIL: the rescue console offers 'service list', but no service runs there"
+        elif grep -aq "  service    the system services" "$log"; then
+            verdict="FAIL: 'help' in the rescue console lists 'service', but no service runs there"
         elif [ "$steps" = noaccounts ] && grep -aq "login:\|root@kovalen:/" "$log"; then
             verdict="FAIL: the console opened with no account service"
         elif [ "$steps" = dev ] && { sleep 3; ! mtype -i "$W/$name.img" \

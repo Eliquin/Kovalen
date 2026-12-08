@@ -261,6 +261,11 @@ int  vfs_statfs(const char *path, struct fs_info *out);
 /* The serial number of the volume `path` is on (struct filesystem's
  * volume_serial; 0 = none). 0 or the errors of finding it. */
 int  vfs_volume_serial(const char *path, uint32_t *out);
+/* The plug number of the device the volume `path` is on (struct
+ * block_device's plug: new at every block_register, so another stick
+ * under the same name has another); 0 for a volume in memory. 0 or the
+ * errors of finding it. */
+int  vfs_volume_plug(const char *path, uint64_t *out);
 /* Write all cached data of every filesystem to its disk. */
 int  vfs_sync_all(void);
 /* Write the cached data of the one filesystem `path` is on: 0, or -EIO

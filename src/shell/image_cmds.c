@@ -559,12 +559,16 @@ static int map_save(struct image_job *j)
                             "# Mapfile. Created by Kovalen's image command\n"
                             "# Device: %s, %lu sectors of 512 bytes\n",
                             j->device, (unsigned long)j->sectors);
-    used += id_line(&j->id, text + used, room - used);
-    used += ksnprintf(text + used, room - used,
-                      "# current_pos  current_status  current_pass\n"
-                      "0x%08lX     %c               1\n"
-                      "#      pos        size  status\n",
-                      (unsigned long)(pos * SECTOR_SIZE), finished ? '+' : '?');
+    /* Each part only while there is room (a cut-off text is never
+     * saved): room - used never wraps around. */
+    if (used < room)
+        used += id_line(&j->id, text + used, room - used);
+    if (used < room)
+        used += ksnprintf(text + used, room - used,
+                          "# current_pos  current_status  current_pass\n"
+                          "0x%08lX     %c               1\n"
+                          "#      pos        size  status\n",
+                          (unsigned long)(pos * SECTOR_SIZE), finished ? '+' : '?');
     for (size_t i = 0; i < j->count && used < room; i++)
         used += ksnprintf(text + used, room - used, "0x%08lX  0x%08lX  %c\n",
                           (unsigned long)(j->ranges[i].start * SECTOR_SIZE),

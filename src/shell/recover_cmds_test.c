@@ -506,3 +506,216 @@ KTEST(shell_recover_says_when_the_source_or_the_destination_goes)
     remove_source();
     drop_disk(disk);
 }
+
+/* More skipped than the report can hold: a few hundred symbolic links
+ * with long targets, which a FAT32 disk can't hold (each a long line).
+ * The report never grows past its buffer, ends with the line saying it
+ * is full, and the copy goes on: the file after them is copied, every
+ * link is counted. */
+#define FILL     "/tmp/ktrecfill"
+#define FILL_N   500
+
+KTEST(shell_recover_a_full_report_stays_in_its_buffer)
+{
+    struct block_device *disk = make_fat_disk("ktrc7", 40 * 2048);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    static char target[FILE_PATH_MAX], name[FILE_PATH_MAX];
+    KCHECK_EQ(vfs_mkdir(FILL), 0);
+    for (int i = 0; i < FILL_N; i++) {
+        size_t length = 1 + (size_t)(i * 37) % 240;    /* lines of many lengths */
+        for (size_t k = 0; k < length; k++)
+            target[k] = (char)('a' + (i + k) % 26);
+        target[length] = '\0';
+        ksnprintf(name, sizeof name, FILL "/l%03d", i);
+        KCHECK_EQ(vfs_symlink(target, name), 0);
+    }
+    put(FILL "/zz.txt", 5000, 9);
+
+    recover_test_faults(NULL);
+    capture();
+    cmd_recover(FILL " " DST);
+    KCHECK(said("Complete, with files skipped: 1 file copied"));
+    KCHECK(strstr(said_text, "(500 symbolic links)") != NULL);
+    KCHECK(strstr(said_text, "(the first part of it: the list was too long)") != NULL);
+    KCHECK(same(FILL "/zz.txt", DST "/ktrecfill/zz.txt"));
+    size_t most = recover_test_report_used();
+    KCHECK(most > 60 * 1024);                   /* it did fill up ... */
+    KCHECK(most < 64 * 1024);                   /* ... and stayed in its buffer */
+
+    /* The saved report: whole lines, then the last line. */
+    void *data;
+    size_t size;
+    KCHECK_EQ(vfs_read_whole(DST "/recover-report.txt", 128 * 1024, &data, &size), 0);
+    if (data != NULL) {
+        const char *last = "... and more, not listed: the report is full\n";
+        size_t n = strlen(last);
+        KCHECK(size == most && size > n);
+        KCHECK(size > n && memcmp((char *)data + size - n, last, n) == 0);
+        KCHECK(size > n && ((char *)data)[size - n - 1] == '\n');
+        bool text = true;
+        for (size_t i = 0; i < size; i++)
+            text &= ((char *)data)[i] != '\0';
+        KCHECK(text);
+        kfree(data);
+    }
+    char problem[128];
+    KCHECK(kheap_check_consistency(problem, sizeof problem));
+
+    for (int i = 0; i < FILL_N; i++) {
+        ksnprintf(name, sizeof name, FILL "/l%03d", i);
+        vfs_unlink(name);
+    }
+    vfs_unlink(FILL "/zz.txt");
+    vfs_rmdir(FILL);
+    drop_disk(disk);
+}
+
+/* Links already in DEST: the same one is left; one pointing elsewhere is
+ * replaced (and said so); a file with a link's name is never touched; a
+ * replacement that fails keeps the older link. */
+#define LN "/tmp/ktrecln"
+
+static bool link_is(const char *path, const char *want)
+{
+    char target[FILE_PATH_MAX];
+    return vfs_readlink(path, target) >= 0 && strcmp(target, want) == 0;
+}
+
+KTEST(shell_recover_replaces_a_link_that_points_elsewhere)
+{
+    KCHECK_EQ(vfs_mkdir(LN), 0);
+    KCHECK_EQ(vfs_mkdir(LN "/src"), 0);
+    KCHECK_EQ(vfs_mkdir(LN "/dst"), 0);
+    KCHECK_EQ(vfs_mkdir(LN "/dst/src"), 0);
+    KCHECK_EQ(vfs_symlink("one", LN "/src/a"), 0);
+    KCHECK_EQ(vfs_symlink("same", LN "/src/b"), 0);
+    KCHECK_EQ(vfs_symlink("x", LN "/src/c"), 0);
+    KCHECK_EQ(vfs_symlink("two", LN "/dst/src/a"), 0);
+    KCHECK_EQ(vfs_symlink("same", LN "/dst/src/b"), 0);
+    put(LN "/dst/src/c", 10, 1);
+
+    /* Making it again fails: the older link stays, nothing left over. */
+    struct recover_faults f = { .relink_error = -EIO };
+    recover_test_faults(&f);
+    capture();
+    cmd_recover(LN "/src " LN "/dst");
+    recover_test_faults(NULL);
+    KCHECK(said("skipped " LN "/src/a: a symbolic link (to one): "));
+    KCHECK(link_is(LN "/dst/src/a", "two"));
+    struct file_info info;
+    KCHECK(vfs_lstat(LN "/dst/src/a.part", &info) < 0);
+    KCHECK(vfs_lstat(LN "/dst/src/a.old", &info) < 0);
+
+    capture();
+    cmd_recover(LN "/src " LN "/dst");
+    KCHECK(said("replaced the link " LN "/dst/src/a: pointed to two, now to one"));
+    KCHECK(strstr(said_text, "1 symbolic link replaced") != NULL);
+    KCHECK(strstr(said_text, "replaced the link " LN "/dst/src/b") == NULL);
+    KCHECK(strstr(said_text, LN "/src/c: a symbolic link (to x): something that isn't a "
+                             "link") != NULL);
+    KCHECK(strstr(said_text, "skipped or replaced: " LN "/dst/recover-report.txt") != NULL);
+    KCHECK(in_file(LN "/dst/recover-report.txt", "replaced the link " LN "/dst/src/a"));
+    KCHECK(link_is(LN "/dst/src/a", "one"));
+    KCHECK(link_is(LN "/dst/src/b", "same"));
+    KCHECK(vfs_lstat(LN "/dst/src/c", &info) == 0 && info.type == FILE_TYPE_FILE);
+    KCHECK(vfs_lstat(LN "/dst/src/a.part", &info) < 0);
+    KCHECK(vfs_lstat(LN "/dst/src/a.old", &info) < 0);
+
+    /* Again: nothing to replace. */
+    capture();
+    cmd_recover(LN "/src " LN "/dst");
+    KCHECK(said("0 already there"));
+    KCHECK(strstr(said_text, "replaced") == NULL);
+
+    const char *gone[] = { LN "/src/a", LN "/src/b", LN "/src/c", LN "/dst/src/a",
+                           LN "/dst/src/b", LN "/dst/src/c", LN "/dst/recover-report.txt" };
+    for (size_t i = 0; i < sizeof gone / sizeof gone[0]; i++)
+        vfs_unlink(gone[i]);
+    vfs_rmdir(LN "/dst/src");
+    vfs_rmdir(LN "/dst");
+    vfs_rmdir(LN "/src");
+    vfs_rmdir(LN);
+}
+
+/* Another disk of the same name and size put in place of SOURCE or DEST
+ * between two files (unmounted, the stick swapped, mounted again at the
+ * same place): never taken for the one the copy started with. */
+static struct block_device *swapped;    /* the disk swapped; then its successor */
+static const char *swap_at;             /* where it is mounted                  */
+static const char *swap_when;           /* before the file whose name holds this */
+
+static void swap_disk(const char *from)
+{
+    if (strstr(from, swap_when) == NULL || swapped == NULL)
+        return;
+    char name[16], where[FILE_PATH_MAX];
+    strlcpy(name, swapped->name, sizeof name);
+    uint64_t sectors = swapped->sectors;
+    if (storage_unmount(swap_at) < 0)
+        return;
+    block_unregister(swapped);
+    ramdisk_destroy(swapped);
+    swapped = ramdisk_create(name, sectors);
+    if (swapped == NULL)
+        return;
+    swapped->ejected = true;
+    if (block_register(swapped) < 0 || fat_format(swapped, "KTSWAP") < 0 ||
+        storage_mount_named_at(name, swap_at, where) < 0)
+        return;
+    put(SRCVOL "/a.txt", 5000, 77);         /* (only lands on a swapped source) */
+}
+
+KTEST(shell_recover_another_disk_of_the_same_name_and_size_is_not_the_same)
+{
+    /* DEST swapped: "Destination failure", nothing written to the new disk. */
+    swapped = make_fat_disk("ktrc8", 40 * 2048);
+    KCHECK(swapped != NULL);
+    if (swapped == NULL)
+        return;
+    make_source();
+    swap_at = DST;
+    swap_when = "beach";
+    struct recover_faults f = { .before_file = swap_disk };
+    recover_test_faults(&f);
+    capture();
+    cmd_recover(SRC " " DST);
+    recover_test_faults(NULL);
+    KCHECK(said("Destination failure"));
+    KCHECK(strstr(said_text, "The disk being written to is gone") != NULL);
+    KCHECK(swapped != NULL && !exists(DST "/ktrec"));
+    remove_source();
+    drop_disk(swapped);
+
+    /* SOURCE swapped (a file on its own): "Source disappeared", and the
+     * other disk's file of the same name is not copied. */
+    struct block_device *disk = make_fat_disk("ktrc9", 40 * 2048);
+    swapped = ramdisk_create("ktrcq", 40 * 2048);
+    KCHECK(disk != NULL && swapped != NULL);
+    if (disk == NULL || swapped == NULL)
+        return;
+    swapped->ejected = true;
+    char where[FILE_PATH_MAX];
+    KCHECK_EQ(block_register(swapped), 0);
+    KCHECK_EQ(fat_format(swapped, "KTSWAP"), 0);
+    KCHECK_EQ(storage_mount_named_at("ktrcq", SRCVOL, where), 0);
+    put(SRCVOL "/a.txt", 5000, 1);
+    swap_at = SRCVOL;
+    swap_when = "a.txt";
+    recover_test_faults(&f);
+    capture();
+    cmd_recover(SRCVOL "/a.txt " DST);
+    recover_test_faults(NULL);
+    KCHECK(said("Source disappeared"));
+    KCHECK(!exists(DST "/a.txt"));
+
+    storage_unmount(SRCVOL);
+    vfs_rmdir(SRCVOL);
+    if (swapped != NULL) {
+        block_unregister(swapped);
+        ramdisk_destroy(swapped);
+        swapped = NULL;
+    }
+    drop_disk(disk);
+}

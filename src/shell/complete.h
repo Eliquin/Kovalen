@@ -31,8 +31,12 @@ void shell_complete(struct line_completion *c, const char *line, size_t word_sta
 size_t      shell_command_count(void);
 const char *shell_command_name(size_t index);
 /* Is it shown to this account? Root-only commands are hidden from others
- * (in `help` and Tab); the kernel refuses them to others regardless. */
+ * (in `help` and Tab); the kernel refuses them to others regardless. In
+ * the rescue console, commands that need the services are hidden too. */
 bool        shell_command_shown(size_t index, bool root);
+/* Tests only: as if the rescue console were open (1) or not (0); -1: as
+ * it is (session_rescue_active). */
+void        shell_test_rescue(int rescue);
 
 /* The `help` text for `topic` ("" or NULL: everything by category; a
  * category key; a command name) as root or not, into `text`. 0, or

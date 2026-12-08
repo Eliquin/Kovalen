@@ -437,14 +437,18 @@ struct command {
      * service behind it refuses others too: the shell's check is for a
      * clear message, not the protection.)
      * ALIAS: another name for the command before it with the same
-     * function; `help` shows it on that command's line. */
+     * function; `help` shows it on that command's line.
+     * SERVICES: it needs the services (initk, process 1), which never
+     * run in the rescue console: there `help` and Tab leave it out, and
+     * `help NAME` says so (typed, it still runs, and says why it can't). */
     uint8_t flags;
     const char *description;
     /* What only root may do with it, shown to root only (NULL: nothing). */
     const char *root_part;
 };
-#define ROOT  1u
-#define ALIAS 2u
+#define ROOT     1u
+#define ALIAS    2u
+#define SERVICES 4u
 
 static const struct command commands[] = {
     /* CAT_CONSOLE */
@@ -545,7 +549,7 @@ static const struct command commands[] = {
       "list the processors: what each runs, how busy it is", NULL },
     { "mem",      cmd_mem,      CAT_SYSTEM,   0,
       "memory use ('mem map': the memory map, 'mem check': check the allocators)", NULL },
-    { "service",  cmd_service,  CAT_SYSTEM,   0,
+    { "service",  cmd_service,  CAT_SYSTEM,   SERVICES,
       "the system services: 'service list', 'service status NAME'",
       "; 'service start|stop|restart NAME', 'service log NAME [previous]'" },
     { "config",   cmd_config,   CAT_SYSTEM,   0,
@@ -661,9 +665,28 @@ const char *shell_command_name(size_t index)
     return index < COMMAND_COUNT ? commands[index].name : "";
 }
 
-bool shell_command_shown(size_t index, bool root)
+static int rescue_override = -1;
+
+void shell_test_rescue(int rescue)
+{
+    rescue_override = rescue;
+}
+
+static bool in_rescue(void)
+{
+    return rescue_override >= 0 ? rescue_override != 0 : session_rescue_active();
+}
+
+/* May this account use it at all? (Root-only commands: root.) */
+static bool command_allowed(size_t index, bool root)
 {
     return index < COMMAND_COUNT && (root || !(commands[index].flags & ROOT));
+}
+
+bool shell_command_shown(size_t index, bool root)
+{
+    return command_allowed(index, root) &&
+           !((commands[index].flags & SERVICES) && in_rescue());
 }
 
 /* ---------------------------------------------------------------- help */
@@ -696,7 +719,9 @@ static void help_command(struct help_out *o, size_t i, bool root)
         help_add(o, "%s%s", j == i + 1 ? " (also: " : ", ", commands[j].name);
     if (i + 1 < COMMAND_COUNT && (commands[i + 1].flags & ALIAS))
         help_add(o, ")");
-    help_add(o, "%s\n", root && (c->flags & ROOT) ? " [root]" : "");
+    help_add(o, "%s", root && (c->flags & ROOT) ? " [root]" : "");
+    help_add(o, "%s\n", (c->flags & SERVICES) && in_rescue()
+                         ? " (not in the rescue console: no service runs here)" : "");
 }
 
 /* One category: its header, then its commands; nothing if none is shown. */
@@ -775,7 +800,7 @@ int shell_help_text(char *text, size_t size, bool root, const char *topic)
             if (strcmp(topic, categories[k].key) == 0)
                 return help_category(&o, k, root, false) ? 0 : -ENOENT;
         for (size_t i = 0; i < COMMAND_COUNT; i++) {
-            if (strcmp(topic, commands[i].name) != 0 || !shell_command_shown(i, root))
+            if (strcmp(topic, commands[i].name) != 0 || !command_allowed(i, root))
                 continue;
             size_t main = i;                    /* an alias: its command's line */
             while (main > 0 && (commands[main].flags & ALIAS))
@@ -799,6 +824,9 @@ int shell_help_text(char *text, size_t size, bool root, const char *topic)
             help_add(&o, " %s", categories[k].key);
     }
     help_add(&o, "\n'help recovery': getting files off a disk that won't start, step by step.\n");
+    if (in_rescue())
+        help_add(&o, "The rescue console: no service runs, so the commands that need them "
+                     "('service') are\nnot listed.\n");
     if (root)
         help_add(&o, "[root]: only root may; another account types 'sudo COMMAND'.\n");
     else

@@ -1391,6 +1391,17 @@ int vfs_volume_serial(const char *path, uint32_t *out)
     return NAME_OP(path, FOLLOW, false, serial_of(fs, out));
 }
 
+static int plug_of(struct filesystem *fs, uint64_t *out)
+{
+    *out = fs->device != NULL ? fs->device->plug : 0;
+    return 0;
+}
+
+int vfs_volume_plug(const char *path, uint64_t *out)
+{
+    return NAME_OP(path, FOLLOW, false, plug_of(fs, out));
+}
+
 int vfs_rename(const char *from, const char *to)
 {
     char a[FILE_PATH_MAX], b[FILE_PATH_MAX];
