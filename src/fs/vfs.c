@@ -633,6 +633,19 @@ int vfs_unmount(const char *path)
     if (strcmp(normal, "/") == 0)
         return -EBUSY;
 
+    /* Its idle page caches (mm/page_cache.h) each keep a file open there:
+     * they go first, their pages cleared - an encrypted volume being
+     * locked, a USB stick pulled out leave nothing of their files in RAM,
+     * and a volume mounted again later starts with no pages. */
+    mutex_lock(&mount_lock);
+    struct filesystem *cached = NULL;
+    for (size_t i = 0; i < mount_count; i++)
+        if (!mounts[i].bind && strcmp(mounts[i].path, normal) == 0)
+            cached = mounts[i].fs;
+    mutex_unlock(&mount_lock);
+    if (cached != NULL)
+        page_cache_drop_idle(cached, NULL, NULL);      /* (only compared) */
+
     /*
      * A filesystem in use can't be unmounted (-EBUSY) - but a reference
      * held only by the background flusher's vfs_sync_all is not "in use":
@@ -1036,6 +1049,83 @@ void vfs_close(struct vfs_file *file)
     kobject_put(&file->object);
 }
 
+int vfs_open_for_cache(struct vfs_file *file, struct vfs_file **out, char **relative_out)
+{
+    if (file->type != FILE_TYPE_FILE || file->path == NULL)
+        return -EINVAL;
+    char normal[FILE_PATH_MAX];
+    if (strlcpy(normal, file->path, sizeof normal) >= sizeof normal)
+        return -ENAMETOOLONG;
+    size_t path_size = strlen(normal) + 1;
+    struct vfs_file *reader = kzalloc(sizeof *reader);
+    char *real = kmalloc(path_size);
+    if (reader == NULL || real == NULL) {
+        kfree(reader);
+        kfree(real);
+        return -ENOMEM;
+    }
+    memcpy(real, normal, path_size);
+    struct filesystem *fs;
+    const char *relative;
+    int err = resolve(normal, &fs, &relative);
+    if (err < 0) {
+        kfree(reader);
+        kfree(real);
+        return err;
+    }
+    char *inside = NULL;
+    if (fs != file->fs) {
+        err = -ESTALE;                  /* (mounted over since) */
+    } else {
+        size_t n = strlen(relative) + 1;
+        inside = kmalloc(n);
+        if (inside == NULL)
+            err = -ENOMEM;
+        else
+            memcpy(inside, relative, n);
+    }
+    reader->path = real;
+    kobject_init(&reader->object, KOBJECT_FILE, &file_ops);
+    reader->fs = fs;
+    reader->flags = FILE_READ;
+    mutex_init(&reader->lock, "open file");
+    if (err == 0) {
+        /* The kernel's own open: no permission check (the caller's open
+         * passed it), never for writing. It must be the same file -
+         * where a driver lets an open file be renamed or deleted, the
+         * name may say another one now. */
+        mutex_lock(&fs->lock);
+        err = fs->ops->open(fs, inside, FILE_READ, reader);
+        if (err == 0) {
+            fs->open_files++;
+            if (reader->type != FILE_TYPE_FILE ||
+                vfs_file_identity(reader) != vfs_file_identity(file)) {
+                fs->ops->close(reader);
+                fs->open_files--;
+                err = -ESTALE;
+            }
+        }
+        mutex_unlock(&fs->lock);
+    }
+    if (err < 0) {
+        kfree(inside);
+        kfree(real);
+        kfree(reader);
+        release(fs);
+        return err;
+    }
+    *out = reader;
+    *relative_out = inside;
+    return 0;
+}
+
+static uint64_t file_system_reads;
+
+uint64_t vfs_file_system_reads(void)
+{
+    return __atomic_load_n(&file_system_reads, __ATOMIC_RELAXED);
+}
+
 long vfs_pread_direct(struct vfs_file *file, uint64_t offset, void *buffer, size_t size)
 {
     if (!(file->flags & FILE_READ))
@@ -1044,6 +1134,7 @@ long vfs_pread_direct(struct vfs_file *file, uint64_t offset, void *buffer, size
         return -EISDIR;
     if (size == 0)
         return 0;
+    __atomic_add_fetch(&file_system_reads, 1, __ATOMIC_RELAXED);
     mutex_lock(&file->fs->lock);
     long n = file->fs->ops->read(file, offset, buffer, size);
     mutex_unlock(&file->fs->lock);
@@ -1075,13 +1166,21 @@ long vfs_pread(struct vfs_file *file, uint64_t offset, void *buffer, size_t size
         return -EISDIR;
     if (size == 0)
         return 0;
-    /* A file someone has mapped is read through its page cache, so a read
-     * sees what the mappings wrote (mm/page_cache.h). */
+    /* Through the file's page cache (mm/page_cache.h): a read sees what
+     * mappings wrote, and a file on a disk gets one at its first read, kept
+     * after the last close, so reading it again needs no file system (debt
+     * K91). Files in RAM (ramfs, bootfs) are in memory already. */
     struct page_cache *pc = page_cache_find(file);
+    if (pc == NULL && file->fs->device != NULL && page_cache_get(file, &pc) < 0)
+        pc = NULL;
     if (pc != NULL) {
         long n = page_cache_read(pc, offset, buffer, size);
         page_cache_put(pc);
-        return n;
+        /* At the end (or a file whose data a driver can't give - NTFS's
+         * compressed system files say -ENOSYS, at any size): the driver
+         * says so itself, as before. */
+        if (n != 0)
+            return n;
     }
     return vfs_pread_direct(file, offset, buffer, size);
 }
@@ -1096,6 +1195,30 @@ long vfs_read(struct vfs_file *file, void *buffer, size_t size)
     return n;
 }
 
+/*
+ * Before a write or truncate: lock the file's page cache, if it has one,
+ * then the file system - and be sure there is no cache if none is
+ * returned. A cache made while this waited for the lock is found under
+ * the file system's lock, and any made after that reads the file only
+ * once the change is done (its fills need the same lock), so it can't
+ * keep the old bytes. Returns the cache (a reference, locked) or NULL.
+ */
+static struct page_cache *lock_cache_and_fs(struct vfs_file *file)
+{
+    struct page_cache *pc = page_cache_find(file);
+    for (;;) {
+        if (pc != NULL)
+            page_cache_lock(pc);
+        mutex_lock(&file->fs->lock);
+        if (pc != NULL)
+            return pc;
+        pc = page_cache_find(file);
+        if (pc == NULL)
+            return NULL;
+        mutex_unlock(&file->fs->lock);  /* made meanwhile: its lock first */
+    }
+}
+
 long vfs_write(struct vfs_file *file, const void *buffer, size_t size)
 {
     if (!(file->flags & FILE_WRITE))
@@ -1104,12 +1227,9 @@ long vfs_write(struct vfs_file *file, const void *buffer, size_t size)
         return -EISDIR;
     mutex_lock(&file->lock);
     struct filesystem *fs = file->fs;
-    /* If the file is mapped, its page cache must get the same bytes, with
-     * no fill of the old ones slipping in between (mm/page_cache.h). */
-    struct page_cache *pc = page_cache_find(file);
-    if (pc != NULL)
-        page_cache_lock(pc);
-    mutex_lock(&fs->lock);
+    /* If the file has a page cache, it must get the same bytes, with no
+     * fill of the old ones slipping in between (mm/page_cache.h). */
+    struct page_cache *pc = lock_cache_and_fs(file);
     long n = 0;
     if (file->flags & FILE_APPEND) {
         struct file_info info;
@@ -1172,10 +1292,7 @@ int vfs_truncate(struct vfs_file *file, uint64_t size)
         return -EBADF;
     if (file->type == FILE_TYPE_DIR)
         return -EISDIR;
-    struct page_cache *pc = page_cache_find(file);
-    if (pc != NULL)
-        page_cache_lock(pc);
-    mutex_lock(&file->fs->lock);
+    struct page_cache *pc = lock_cache_and_fs(file);
     int err = file->fs->ops->truncate(file, size);
     mutex_unlock(&file->fs->lock);
     if (pc != NULL) {
@@ -1313,7 +1430,55 @@ int vfs_mkdir(const char *path)
                    : fs->ops->mkdir(fs, relative));
 }
 
-int vfs_unlink(const char *path)
+/*
+ * Page caches kept after use (mm/page_cache.h, debt K91) each keep their
+ * file open. Before a file is deleted or renamed, the idle ones of it go
+ * (of everything inside it, for a folder): their pages must not outlive
+ * the name, and an open file is busy for FAT, exFAT and the RAM file
+ * system. Should the driver still find something busy - the same file by
+ * another name, a name spelled in another case - every idle cache of the
+ * volume goes, and the operation is tried once more.
+ */
+struct cached_place {
+    struct filesystem *fs;
+    const char        *relative;
+    bool               tree;
+};
+
+static bool in_cached_place(const char *relative, void *arg)
+{
+    const struct cached_place *place = arg;
+    size_t n = strlen(place->relative);
+    return strlen(relative) >= n && same_names(place->fs, relative, place->relative, n) &&
+           (relative[n] == '\0' || (place->tree && relative[n] == '/'));
+}
+
+static void drop_cached(const char *path, bool tree)
+{
+    char normal[FILE_PATH_MAX];
+    struct filesystem *fs;
+    const char *relative;
+    if (lookup(path, NOFOLLOW, normal, &fs, &relative) < 0)
+        return;                         /* (the operation will say why) */
+    struct cached_place place = { fs, relative, tree };
+    page_cache_drop_idle(fs, in_cached_place, &place);
+    release(fs);
+}
+
+/* True if any went (then try again). */
+static bool drop_cached_volume(const char *path)
+{
+    char normal[FILE_PATH_MAX];
+    struct filesystem *fs;
+    const char *relative;
+    if (lookup(path, NOFOLLOW, normal, &fs, &relative) < 0)
+        return false;
+    size_t dropped = page_cache_drop_idle(fs, NULL, NULL);
+    release(fs);
+    return dropped > 0;
+}
+
+static int unlink_once(const char *path)
 {
     struct cred cred = cred_current();
     int err;
@@ -1323,7 +1488,16 @@ int vfs_unlink(const char *path)
                    : fs->ops->unlink(fs, relative));
 }
 
-int vfs_rmdir(const char *path)
+int vfs_unlink(const char *path)
+{
+    drop_cached(path, false);
+    int err = unlink_once(path);
+    if (err == -EBUSY && drop_cached_volume(path))
+        err = unlink_once(path);
+    return err;
+}
+
+static int rmdir_once(const char *path)
 {
     /* A mount point (or a filesystem's root) can't be removed. */
     struct cred cred = cred_current();
@@ -1332,6 +1506,15 @@ int vfs_rmdir(const char *path)
                    *relative == '\0' || holds_bind_root(fs, relative)      ? -EBUSY
                    : (err = CALLER_MAY(check_remove(fs, relative, &cred))) < 0 ? err
                    : fs->ops->rmdir(fs, relative));
+}
+
+int vfs_rmdir(const char *path)
+{
+    drop_cached(path, true);
+    int err = rmdir_once(path);
+    if (err == -EBUSY && drop_cached_volume(path))
+        err = rmdir_once(path);
+    return err;
 }
 
 /* Lock held: chmod's checks and the driver call. */
@@ -1425,7 +1608,21 @@ int vfs_volume_plug(const char *path, uint64_t *out)
     return NAME_OP(path, FOLLOW, false, plug_of(fs, out));
 }
 
+static int rename_once(const char *from, const char *to);
+
 int vfs_rename(const char *from, const char *to)
+{
+    /* The file's (or folder's) cached pages go, and those of a file it
+     * replaces. */
+    drop_cached(from, true);
+    drop_cached(to, true);
+    int err = rename_once(from, to);
+    if (err == -EBUSY && drop_cached_volume(from))
+        err = rename_once(from, to);
+    return err;
+}
+
+static int rename_once(const char *from, const char *to)
 {
     char a[FILE_PATH_MAX], b[FILE_PATH_MAX];
     int err = vfs_realpath(from, false, a);
@@ -1655,6 +1852,9 @@ int vfs_with_filesystem(const char *mount_path, int (*fn)(struct filesystem *fs,
     mutex_unlock(&mount_lock);
     if (fs == NULL)
         return -EINVAL;
+    /* A check or repair must not find files open that nobody uses: the
+     * idle page caches' (mm/page_cache.h) go first. */
+    page_cache_drop_idle(fs, NULL, NULL);
     mutex_lock(&fs->lock);
     err = fn(fs, arg);
     mutex_unlock(&fs->lock);

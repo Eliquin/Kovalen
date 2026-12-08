@@ -1,0 +1,436 @@
+/*
+ * page_cache_test.c - files keep their page cache after use (debt K91,
+ * mm/page_cache.h), on a FAT32 RAM disk: a second read needs no file
+ * system, and nothing cached ever shows what the file no longer says.
+ *
+ * page_cache_keeps_a_read_file_after_close
+ *     A file read once is read again from RAM: no file system read at all
+ *     (counted), the same bytes. The time of repeated reads both ways is
+ *     logged.
+ * page_cache_kept_pages_follow_writes_and_truncates
+ *     write(), appending, truncating shorter and longer, opening with
+ *     FILE_TRUNCATE: the next read shows the file as it is, never a kept
+ *     page of before.
+ * page_cache_kept_pages_go_with_delete_and_rename
+ *     Deleting, renaming, renaming over, deleting by another spelling of
+ *     the name: the kept caches go, a new file by the old name reads new.
+ * page_cache_forgets_a_stick_pulled_out
+ *     A USB stick (a RAM disk named so) pulled out and another put in,
+ *     the same file name, size and place: the new one's bytes show.
+ * page_cache_kept_files_stay_within_their_budget
+ *     A small budget: the least recently used go first. And when the page
+ *     allocator runs dry, the kept pages are given to it.
+ */
+#include "test/ktest.h"
+#include "fs/vfs.h"
+#include "fs/fat.h"
+#include "fs/storage.h"
+#include "block/block.h"
+#include "mm/page_cache.h"
+#include "mm/pmm.h"
+#include "mm/memory.h"
+#include "drivers/timer.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+#include "lib/format.h"
+#include "lib/kprintf.h"
+#include "mm/kheap.h"
+
+#define DISK_SECTORS (40u * 2048)                   /* 40 MiB */
+#define PC_MOUNT     "/tmp/ktpc"
+
+static struct block_device *pc_disk;
+static struct filesystem *pc_fs;        /* (only compared: counts of it) */
+
+static int pc_setup(void)
+{
+    /* (Start from no kept caches: the counts below are then exact.) */
+    page_cache_drop_idle(NULL, NULL, NULL);
+    pc_disk = ramdisk_create("ktpc", DISK_SECTORS);
+    if (pc_disk == NULL)
+        return -ENOMEM;
+    int err = block_register(pc_disk);
+    if (err == 0)
+        err = fat_format(pc_disk, "KTPC");
+    if (err == 0)
+        err = storage_mount(pc_disk, PC_MOUNT, NULL);
+    pc_fs = vfs_mounted_at(PC_MOUNT);
+    return err;
+}
+
+static void pc_teardown(void)
+{
+    storage_unmount(PC_MOUNT);
+    vfs_rmdir(PC_MOUNT);
+    block_unregister(pc_disk);
+    ramdisk_destroy(pc_disk);
+    pc_disk = NULL;
+}
+
+static uint8_t pattern(uint32_t seed, uint64_t i)
+{
+    return (uint8_t)(i * 31 + seed + (i >> 12));
+}
+
+/* Write `size` bytes of pattern `seed` as the whole file. */
+static int put_pattern(const char *path, uint32_t seed, size_t size)
+{
+    struct vfs_file *f;
+    int err = vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f);
+    if (err < 0)
+        return err;
+    uint8_t chunk[512];
+    for (size_t done = 0; done < size && err == 0;) {
+        size_t n = size - done < sizeof chunk ? size - done : sizeof chunk;
+        for (size_t i = 0; i < n; i++)
+            chunk[i] = pattern(seed, done + i);
+        if (vfs_write(f, chunk, n) != (long)n)
+            err = -EIO;
+        done += n;
+    }
+    vfs_close(f);
+    return err;
+}
+
+/* Read the whole file (open, read, close) into a new buffer. */
+static long read_all(const char *path, uint8_t **out)
+{
+    struct vfs_file *f;
+    *out = NULL;
+    int err = vfs_open(path, FILE_READ, &f);
+    if (err < 0)
+        return err;
+    struct file_info info;
+    err = vfs_fstat(f, &info);
+    uint8_t *buffer = err == 0 ? kmalloc(info.size + 1) : NULL;
+    long n = err < 0 ? err : buffer == NULL ? -ENOMEM : vfs_read(f, buffer, info.size);
+    vfs_close(f);
+    if (n < 0) {
+        kfree(buffer);
+        return n;
+    }
+    *out = buffer;
+    return n;
+}
+
+/* Is the file exactly `size` bytes of pattern `seed`? */
+static bool reads_pattern(const char *path, uint32_t seed, size_t size)
+{
+    uint8_t *data;
+    long n = read_all(path, &data);
+    bool same = n == (long)size;
+    for (size_t i = 0; same && i < size; i++)
+        same = data[i] == pattern(seed, i);
+    kfree(data);
+    return same;
+}
+
+static bool reads_text(const char *path, const char *text)
+{
+    uint8_t *data;
+    long n = read_all(path, &data);
+    bool same = n == (long)strlen(text) && memcmp(data, text, (size_t)n) == 0;
+    kfree(data);
+    return same;
+}
+
+static int put_text(const char *path, const char *text)
+{
+    struct vfs_file *f;
+    int err = vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f);
+    if (err < 0)
+        return err;
+    long n = vfs_write(f, text, strlen(text));
+    vfs_close(f);
+    return n == (long)strlen(text) ? 0 : -EIO;
+}
+
+/* ------------------------------------------------------------ reading -- */
+
+#define BIG_SIZE (1024u * 1024 + 1234)
+
+KTEST(page_cache_keeps_a_read_file_after_close)
+{
+    KCHECK_EQ(pc_setup(), 0);
+    const char *path = PC_MOUNT "/big.bin";
+    KCHECK_EQ(put_pattern(path, 7, BIG_SIZE), 0);
+    size_t idle = page_cache_idle_count(pc_fs);
+
+    uint64_t reads0 = vfs_file_system_reads();
+    bool first = reads_pattern(path, 7, BIG_SIZE);
+    uint64_t reads1 = vfs_file_system_reads();
+    bool kept = page_cache_idle_count(pc_fs) == idle + 1;
+    bool second = reads_pattern(path, 7, BIG_SIZE);
+    uint64_t reads2 = vfs_file_system_reads();
+    /* Read a part at an odd place: also all from RAM. */
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open(path, FILE_READ, &f), 0);
+    uint8_t part[5000];
+    long n = vfs_pread(f, 300000, part, sizeof part);
+    bool part_right = n == (long)sizeof part;
+    for (size_t i = 0; part_right && i < sizeof part; i++)
+        part_right = part[i] == pattern(7, 300000 + i);
+    uint64_t reads3 = vfs_file_system_reads();
+
+    /* The time of reading it again, 20 times: straight from the file
+     * system (as every read was before) and through the kept cache. */
+    uint8_t *buffer = kmalloc(BIG_SIZE);
+    KCHECK(buffer != NULL);
+    uint64_t t0 = timer_uptime_ns();
+    for (int i = 0; i < 20; i++)
+        vfs_pread_direct(f, 0, buffer, BIG_SIZE);
+    uint64_t t1 = timer_uptime_ns();
+    for (int i = 0; i < 20; i++)
+        vfs_pread(f, 0, buffer, BIG_SIZE);
+    uint64_t t2 = timer_uptime_ns();
+    kprintf("page cache: 20 reads of 1 MiB on FAT32: %lu us from the file system, "
+            "%lu us from kept pages\n", (unsigned long)((t1 - t0) / 1000),
+            (unsigned long)((t2 - t1) / 1000));
+    kfree(buffer);
+    vfs_close(f);
+
+    KCHECK(first);
+    KCHECK(reads1 > reads0);
+    KCHECK(kept);
+    KCHECK(second);
+    KCHECK_EQ(reads2, reads1);          /* not one file system read */
+    KCHECK(part_right);
+    KCHECK_EQ(reads3, reads2);
+    /* Few, large reads to fill it, not one per page. */
+    KCHECK(reads1 - reads0 <= BIG_SIZE / PAGE_SIZE / 8 + 4);
+    KCHECK_EQ(vfs_unlink(path), 0);
+    KCHECK_EQ(page_cache_idle_count(pc_fs), idle);
+    pc_teardown();
+}
+
+/* ------------------------------------------------------------ writing -- */
+
+KTEST(page_cache_kept_pages_follow_writes_and_truncates)
+{
+    KCHECK_EQ(pc_setup(), 0);
+    const char *path = PC_MOUNT "/w.bin";
+    const size_t size = 5 * PAGE_SIZE + 100;
+    KCHECK_EQ(put_pattern(path, 1, size), 0);
+    KCHECK(reads_pattern(path, 1, size));               /* kept now */
+
+    /* write() in the middle and past the end, through another open. */
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open(path, FILE_READ | FILE_WRITE, &f), 0);
+    KCHECK_EQ(vfs_seek(f, 2 * PAGE_SIZE + 10, SEEK_SET), (int64_t)(2 * PAGE_SIZE + 10));
+    KCHECK_EQ(vfs_write(f, "MIDDLE", 6), 6);
+    KCHECK_EQ(vfs_seek(f, 0, SEEK_END), (int64_t)size);
+    KCHECK_EQ(vfs_write(f, "TAIL", 4), 4);
+    vfs_close(f);
+    uint8_t *data;
+    long n = read_all(path, &data);
+    KCHECK_EQ(n, (long)(size + 4));
+    bool right = memcmp(data + 2 * PAGE_SIZE + 10, "MIDDLE", 6) == 0 &&
+                 memcmp(data + size, "TAIL", 4) == 0 && data[0] == pattern(1, 0) &&
+                 data[size - 1] == pattern(1, size - 1);
+    kfree(data);
+    KCHECK(right);
+
+    /* Shorter, then longer again: what was cut off reads as zeroes, not
+     * as the kept bytes. */
+    KCHECK_EQ(vfs_open(path, FILE_READ | FILE_WRITE, &f), 0);
+    KCHECK_EQ(vfs_truncate(f, PAGE_SIZE + 3), 0);
+    vfs_close(f);
+    KCHECK_EQ(read_all(path, &data), (long)(PAGE_SIZE + 3));
+    right = data[PAGE_SIZE + 2] == pattern(1, PAGE_SIZE + 2);
+    kfree(data);
+    KCHECK(right);
+    KCHECK_EQ(vfs_open(path, FILE_READ | FILE_WRITE, &f), 0);
+    KCHECK_EQ(vfs_truncate(f, 3 * PAGE_SIZE), 0);
+    vfs_close(f);
+    KCHECK_EQ(read_all(path, &data), (long)(3 * PAGE_SIZE));
+    bool zeroes = true;
+    for (size_t i = PAGE_SIZE + 3; i < 3 * PAGE_SIZE && zeroes; i++)
+        zeroes = data[i] == 0;
+    kfree(data);
+    KCHECK(zeroes);
+
+    /* Emptied by its open and written anew. */
+    KCHECK_EQ(put_text(path, "short and new"), 0);
+    KCHECK(reads_text(path, "short and new"));
+    /* Appending (FILE_APPEND) shows too. */
+    KCHECK_EQ(vfs_open(path, FILE_WRITE | FILE_APPEND, &f), 0);
+    KCHECK_EQ(vfs_write(f, "!", 1), 1);
+    vfs_close(f);
+    KCHECK(reads_text(path, "short and new!"));
+
+    KCHECK_EQ(vfs_unlink(path), 0);
+    pc_teardown();
+}
+
+/* ------------------------------------------------------------- names -- */
+
+KTEST(page_cache_kept_pages_go_with_delete_and_rename)
+{
+    KCHECK_EQ(pc_setup(), 0);
+    size_t idle = page_cache_idle_count(pc_fs);
+
+    /* Deleted: its cache goes, and a new file by that name is new. */
+    KCHECK_EQ(put_text(PC_MOUNT "/a.txt", "the first a"), 0);
+    KCHECK(reads_text(PC_MOUNT "/a.txt", "the first a"));
+    KCHECK_EQ(page_cache_idle_count(pc_fs), idle + 1);
+    KCHECK_EQ(vfs_unlink(PC_MOUNT "/a.txt"), 0);
+    KCHECK_EQ(page_cache_idle_count(pc_fs), idle);
+    KCHECK_EQ(put_text(PC_MOUNT "/a.txt", "the other a"), 0);
+    KCHECK(reads_text(PC_MOUNT "/a.txt", "the other a"));
+
+    /* Deleted by another spelling of its name (FAT ignores case): busy
+     * for the driver at first, then every kept cache of the volume goes. */
+    KCHECK_EQ(vfs_unlink(PC_MOUNT "/A.TXT"), 0);
+    KCHECK_EQ(page_cache_idle_count(pc_fs), idle);
+    KCHECK_EQ(vfs_stat(PC_MOUNT "/a.txt", &(struct file_info){0}), -ENOENT);
+
+    /* Renamed: the cache goes; the name it had is free for a new file. */
+    KCHECK_EQ(put_text(PC_MOUNT "/b.txt", "bbbb one"), 0);
+    KCHECK(reads_text(PC_MOUNT "/b.txt", "bbbb one"));
+    KCHECK_EQ(vfs_rename(PC_MOUNT "/b.txt", PC_MOUNT "/c.txt"), 0);
+    KCHECK_EQ(page_cache_idle_count(pc_fs), idle);
+    KCHECK_EQ(put_text(PC_MOUNT "/b.txt", "bbbb two"), 0);
+    KCHECK(reads_text(PC_MOUNT "/b.txt", "bbbb two"));
+    KCHECK(reads_text(PC_MOUNT "/c.txt", "bbbb one"));
+
+    /* Renamed over a kept file: the name shows the file moved there. */
+    KCHECK_EQ(vfs_unlink(PC_MOUNT "/c.txt"), 0);
+    KCHECK(reads_text(PC_MOUNT "/b.txt", "bbbb two"));  /* both kept */
+    KCHECK_EQ(put_text(PC_MOUNT "/d.txt", "dddd new"), 0);
+    KCHECK(reads_text(PC_MOUNT "/d.txt", "dddd new"));
+    int moved = vfs_rename(PC_MOUNT "/d.txt", PC_MOUNT "/b.txt");
+    if (moved == 0)
+        KCHECK(reads_text(PC_MOUNT "/b.txt", "dddd new"));
+    else
+        KCHECK_EQ(moved, -EEXIST);      /* (FAT doesn't replace) */
+
+    /* A folder renamed: the files inside lose their kept pages too. */
+    KCHECK_EQ(vfs_mkdir(PC_MOUNT "/dir"), 0);
+    KCHECK_EQ(put_text(PC_MOUNT "/dir/in.txt", "inside"), 0);
+    KCHECK(reads_text(PC_MOUNT "/dir/in.txt", "inside"));
+    size_t before = page_cache_idle_count(pc_fs);
+    KCHECK_EQ(vfs_rename(PC_MOUNT "/dir", PC_MOUNT "/dir2"), 0);
+    KCHECK_EQ(page_cache_idle_count(pc_fs), before - 1);
+    KCHECK(reads_text(PC_MOUNT "/dir2/in.txt", "inside"));
+    pc_teardown();
+    KCHECK_EQ(page_cache_idle_count(pc_fs), idle);           /* unmounted: none */
+}
+
+/* --------------------------------------------------- pulled out, back -- */
+
+/* A FAT32 "USB stick" holding /x.txt = text; mounted at *path. */
+static struct block_device *stick(const char *text, char *path)
+{
+    struct block_device *disk = ramdisk_create("usbpc", DISK_SECTORS);
+    if (disk == NULL)
+        return NULL;
+    char file[FILE_PATH_MAX];
+    if (block_register(disk) < 0 || fat_format(disk, "STICK") < 0 ||
+        storage_mount(disk, NULL, path) < 0 ||
+        (size_t)ksnprintf(file, sizeof file, "%s/x.txt", path) >= sizeof file ||
+        put_text(file, text) < 0) {
+        storage_forget(disk);
+        ramdisk_destroy(disk);
+        return NULL;
+    }
+    return disk;
+}
+
+KTEST(page_cache_forgets_a_stick_pulled_out)
+{
+    char path[FILE_PATH_MAX], file[FILE_PATH_MAX];
+    struct block_device *disk = stick("the first stick", path);
+    KCHECK(disk != NULL);
+    const struct filesystem *fs = vfs_mounted_at(path);
+    ksnprintf(file, sizeof file, "%s/x.txt", path);
+    KCHECK(reads_text(file, "the first stick"));
+    KCHECK_EQ(page_cache_idle_count(fs), 1);
+
+    /* Pulled out (what the USB driver does): unmounted, kept pages gone. */
+    disk->detached = true;
+    KCHECK_EQ(storage_forget(disk), 0);
+    ramdisk_destroy(disk);
+    KCHECK_EQ(page_cache_idle_count(fs), 0);
+
+    /* Another stick, the same file name and size, at the same place. */
+    char again[FILE_PATH_MAX];
+    disk = stick("the other stick", again);
+    KCHECK(disk != NULL);
+    fs = vfs_mounted_at(again);
+    ksnprintf(file, sizeof file, "%s/x.txt", again);
+    KCHECK(reads_text(file, "the other stick"));
+    KCHECK_EQ(page_cache_idle_count(fs), 1);
+    /* And once more: ejected by the person. */
+    KCHECK_EQ(storage_eject(again, true), 0);
+    KCHECK_EQ(page_cache_idle_count(fs), 0);
+    disk->detached = true;
+    KCHECK_EQ(storage_forget(disk), 0);
+    ramdisk_destroy(disk);
+}
+
+/* ------------------------------------------------------------ budget -- */
+
+KTEST(page_cache_kept_files_stay_within_their_budget)
+{
+    KCHECK_EQ(pc_setup(), 0);
+    static const char *const names[] = {
+        PC_MOUNT "/1.bin", PC_MOUNT "/2.bin", PC_MOUNT "/3.bin",
+    };
+    for (int i = 0; i < 3; i++)
+        KCHECK_EQ(put_pattern(names[i], (uint32_t)i, 8 * PAGE_SIZE), 0);
+
+    /* Room for two files' pages: reading a third lets the oldest go. */
+    page_cache_set_idle_budget_for_tests(17);
+    for (int i = 0; i < 3; i++)
+        KCHECK(reads_pattern(names[i], (uint32_t)i, 8 * PAGE_SIZE));
+    size_t pages = page_cache_idle_pages(pc_fs);
+    uint64_t r0 = vfs_file_system_reads();
+    bool newest = reads_pattern(names[2], 2, 8 * PAGE_SIZE);
+    uint64_t r1 = vfs_file_system_reads();
+    bool oldest = reads_pattern(names[0], 0, 8 * PAGE_SIZE);
+    uint64_t r2 = vfs_file_system_reads();
+    size_t files = page_cache_idle_count(pc_fs);
+    /* A smaller budget trims at once. */
+    page_cache_set_idle_budget_for_tests(1);
+    size_t trimmed = page_cache_idle_pages(pc_fs);
+    page_cache_set_idle_budget_for_tests(0);
+    KCHECK(pages <= 17);
+    KCHECK(newest);
+    KCHECK_EQ(r1, r0);                  /* kept */
+    KCHECK(oldest);
+    KCHECK(r2 > r1);                    /* had gone: read again */
+    KCHECK_EQ(files, 2);
+    KCHECK_EQ(trimmed, 0);
+
+    /*
+     * The page allocator runs dry: the kept pages are given to it before
+     * it says no. Every free page is taken (as pmm_test does), then the
+     * cache must have given its pages too.
+     */
+    KCHECK(reads_pattern(names[1], 1, 8 * PAGE_SIZE));
+    size_t kept = page_cache_idle_pages(pc_fs);
+    struct pmm_stats stats;
+    pmm_get_stats(&stats);
+    uint64_t free_before = stats.free_pages;
+    phys_addr_t list = PHYS_NULL;
+    uint64_t taken = 0;
+    for (;;) {
+        phys_addr_t page = pmm_alloc_page();
+        if (page == PHYS_NULL)
+            break;
+        *(phys_addr_t *)phys_to_virt(page) = list;
+        list = page;
+        taken++;
+    }
+    size_t left = page_cache_idle_pages(pc_fs);
+    while (list != PHYS_NULL) {
+        phys_addr_t next = *(phys_addr_t *)phys_to_virt(list);
+        pmm_free_page(list);
+        list = next;
+    }
+    KCHECK_EQ(kept, 8);
+    KCHECK_EQ(left, 0);
+    KCHECK(taken >= free_before + kept - 2);   /* (others may take a few) */
+    KCHECK(reads_pattern(names[1], 1, 8 * PAGE_SIZE));
+    pc_teardown();
+}

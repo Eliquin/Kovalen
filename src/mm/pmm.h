@@ -132,6 +132,18 @@ phys_addr_t pmm_alloc_page_zeroed(void);
 phys_addr_t pmm_alloc_pages(size_t count);
 
 /*
+ * When memory is full, before an allocation fails, ask `handler` to give
+ * back up to `pages` pages it keeps only as a cache (the page cache, debt
+ * K91), then try once more. The handler is called with no lock of ours
+ * held, from whatever context allocated: it must give up at once (return
+ * 0) where it can't take its own locks (interrupts off, a spinlock held).
+ * Returns how many pages it freed.
+ */
+typedef size_t (*pmm_shortage_handler)(size_t pages);
+/* Returns the handler set before (tests put it back). */
+pmm_shortage_handler pmm_set_shortage_handler(pmm_shortage_handler handler);
+
+/*
  * Give pages back. Freeing a page that isn't allocated (a "double free"),
  * isn't page aligned, or was never managed by the PMM is a kernel bug and
  * causes a panic - better than silently corrupting memory.

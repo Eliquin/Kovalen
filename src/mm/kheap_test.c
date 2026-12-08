@@ -222,8 +222,13 @@ static uint64_t free_pages_now(void)
 }
 
 /* Take pages until only `keep` are free; a list threaded through them. */
+static pmm_shortage_handler drained_handler;
+
 static phys_addr_t drain_until(uint64_t keep)
 {
+    /* While drained, the page cache gives the allocator nothing back
+     * (pmm_set_shortage_handler): the counts here must stay exact. */
+    drained_handler = pmm_set_shortage_handler(NULL);
     phys_addr_t list = PHYS_NULL;
     while (free_pages_now() > keep) {
         phys_addr_t page = pmm_alloc_page();
@@ -242,6 +247,7 @@ static void give_back(phys_addr_t list)
         pmm_free_page(list);
         list = next;
     }
+    pmm_set_shortage_handler(drained_handler);
 }
 
 static bool heap_consistent(void)

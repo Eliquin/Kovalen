@@ -25,17 +25,37 @@
  *
  * WHICH FILE
  * A cache belongs to a FILE, not to one open of it: it is found by
- * (file system, the driver's node) - FAT, exFAT, ramfs and bootfs give
- * every open of one file the same node. (NTFS gives each open its own
- * node; it is read-only, so separate caches there can never disagree,
- * they only share less.) A cache exists while something uses it: a mapping
- * (each holds a reference), a read or write in progress, a futex key. It
- * keeps one open of the file to fill pages from (the "reader") and, once a
+ * (file system, vfs_file_identity) - the driver's node, which FAT, exFAT,
+ * ext4, ramfs and bootfs give every open of one file, or NTFS's record
+ * number (fs/lock.h). It keeps its OWN open of the file to fill pages
+ * from (the "reader": read-only, opened by the kernel at the path the
+ * file was opened at, and checked to be the same file) and, once a
  * writable shared mapping exists, one to write back through (the
- * "writer"); open files can't be renamed or deleted (fs/vfs.h), so the
- * identity stays valid. While a cache exists, read() and write() of the
- * file go through it, so mapped and read data always agree; without one
- * they go straight to the file system as before (debt K91).
+ * "writer"). An open keeps the driver's node and the file system alive,
+ * so the identity can't be reused by another file while a cache carries
+ * it, and a volume is never unmounted under one.
+ *
+ * KEPT AFTER USE (debt K91)
+ * Every read() of a file on a disk goes through its cache, made at the
+ * first read, so a second read of the same bytes comes from RAM - also
+ * after the last open is closed: a cache nobody uses (no mapping, no
+ * open read or write in progress) becomes IDLE instead of going away.
+ * Idle caches are kept on a list, least recently used first, within a
+ * budget (PAGE_CACHE_IDLE_FILES files, an eighth of RAM in pages); past
+ * it the oldest go. Only a cache of a file on a disk (not ramfs or
+ * bootfs: in memory already) with its own reader, no writer and no
+ * changed pages is kept. While a cache exists - idle or not - every
+ * write() and truncate of the file through any open goes through it too
+ * (fs/vfs.c finds it under the file system's lock, so a write can't miss
+ * a cache made at that moment), so its pages always say what the file
+ * says. What would make them wrong drops them: vfs.c drops the idle caches
+ * of a file before deleting or renaming it (and, should the driver still
+ * find the file busy, every idle cache of the volume), and all idle caches
+ * of a volume before unmounting it - an eject, a USB stick pulled out, the
+ * encrypted homes locked - or checking it. A volume that comes back is
+ * another struct filesystem, so nothing cached from the old one can ever
+ * show. A cache that goes away clears its pages (secure_zero): an
+ * encrypted volume's files leave no plain text in free memory.
  *
  * BOUNDED
  * One file keeps at most PAGE_CACHE_FILE_MAX_PAGES pages (a 1 GiB mapping
@@ -43,7 +63,10 @@
  * if dirty - and simply read again if touched again), and all caches
  * together at most a quarter of RAM. When RAM runs short, clean pages
  * (mapped or not: their mappings are removed first and fault them in
- * again) are given back (page_cache_reclaim, called by user_page_alloc).
+ * again) are given back (page_cache_reclaim, called by user_page_alloc),
+ * idle caches' pages first, then pages nobody maps, then mapped ones. And
+ * before the page allocator itself says "no more" to the kernel, it asks
+ * the cache for idle and unmapped clean pages (pmm_set_shortage_handler).
  *
  * LOCKING
  * Each cache has a mutex. Order: a process's memory_lock, then a cache's
@@ -51,8 +74,10 @@
  * a cache page is made and removed with the cache's lock held, so the
  * cache always knows how many there are (`mapcount`) and can find them
  * through its list of mapping regions. The global list of caches has its
- * own mutex, taken after a cache lock at most; reclaiming from other
- * caches only TRIES their locks, so it can run inside any cache's fill.
+ * own mutex, taken after a cache lock or a file system's lock at most
+ * (vfs.c looks a cache up under the file system's lock); reclaiming from
+ * other caches only TRIES their locks, so it can run inside any cache's
+ * fill. Caches are destroyed (their opens closed) with no lock held.
  */
 #ifndef MM_PAGE_CACHE_H
 #define MM_PAGE_CACHE_H
@@ -62,11 +87,14 @@
 #include <stdint.h>
 
 struct page_cache;
+struct filesystem;
 struct vfs_file;
 struct vm_region;
 
 /* At most this many pages of one file (16 MiB). */
 #define PAGE_CACHE_FILE_MAX_PAGES 4096
+/* At most this many idle caches (each keeps an open of its file). */
+#define PAGE_CACHE_IDLE_FILES 128
 
 /* The cache of the file `file` is an open of, made if there is none yet,
  * with a new reference: 0 or -ENOMEM (or a file system error). */
@@ -77,6 +105,13 @@ void page_cache_hold(struct page_cache *pc);
 void page_cache_put(struct page_cache *pc);
 
 /* --- for the VFS (fs/vfs.c): read() and write() while a cache exists --- */
+
+/* Drop the idle caches of file system `fs` (NULL: of every one) whose
+ * reader was opened at a path inside fs for which match(path, arg) is
+ * true (match NULL: all of them). A cache in use is left alone. Returns
+ * how many went. Call it with no lock held. */
+size_t page_cache_drop_idle(struct filesystem *fs,
+                            bool (*match)(const char *relative, void *arg), void *arg);
 
 /* Read through the cache: bytes read (0 at the end), or an error. */
 long page_cache_read(struct page_cache *pc, uint64_t offset, void *buffer, size_t size);
@@ -133,8 +168,17 @@ size_t page_cache_clean_pages(void);
 
 /* --- for tests --- */
 size_t page_cache_resident(struct page_cache *pc);
-size_t page_cache_count(void);          /* caches that exist */
+size_t page_cache_count(void);          /* caches in use (not idle) */
+/* Idle caches of files on fs (NULL: on any), and the pages they hold. */
+size_t page_cache_idle_count(const struct filesystem *fs);
+size_t page_cache_idle_pages(const struct filesystem *fs);
 /* Set the per-file limit (0: back to PAGE_CACHE_FILE_MAX_PAGES). */
 void page_cache_set_file_limit_for_tests(size_t pages);
+/* Set the idle caches' budget in pages (0: back to the default; trimmed
+ * at once). */
+void page_cache_set_idle_budget_for_tests(size_t pages);
+/* The frame holding page `index` of the file `file` is an open of, if
+ * its cache holds it. */
+bool page_cache_frame_for_tests(struct vfs_file *file, uint64_t index, uint64_t *frame);
 
 #endif
