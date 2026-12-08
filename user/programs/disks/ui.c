@@ -27,6 +27,7 @@ uint32_t part_color(const struct disk_part *p)
     switch (p->fs) {
     case DISK_FS_FAT32: return gfx_rgb(0x2D, 0x7D, 0xD2);    /* the accent blue */
     case DISK_FS_NTFS:
+    case DISK_FS_EXT4:
     case DISK_FS_EXFAT: return gfx_rgb(0x1C, 0xA3, 0x8C);    /* teal            */
     case DISK_FS_NONE:  return gfx_rgb(0x5A, 0x5F, 0x66);    /* empty: grey     */
     default:            return gfx_rgb(0x9A, 0x6B, 0x3A);    /* unknown: brown  */

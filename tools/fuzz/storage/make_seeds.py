@@ -5,7 +5,7 @@ time (nothing binary is kept in git).
 
     make_seeds.py OUTPUT_DIR
 
-writes OUTPUT_DIR/{fat,exfat,ntfs,ptable,hid,usb,elf,acpi,line_edit,smbios}/seed-*.
+writes OUTPUT_DIR/{fat,exfat,ntfs,ext4,ptable,hid,usb,elf,acpi,line_edit,smbios}/seed-*.
 
 A fuzzer starts from these and mutates them, so each seed should be a
 small but complete example of what the parser reads: FAT32 and exFAT
@@ -15,8 +15,9 @@ mouse and combined HID descriptors; configuration descriptors of
 keyboards, mice and disks, with the SCSI replies of a real stick.
 
 FAT32, exFAT, the tables, HID, USB and ELF seeds are written here byte by
-byte. NTFS needs mkntfs and ntfscp (package ntfs-3g); without them that
-fuzzer starts from a hand-made boot sector only.
+byte. NTFS needs mkntfs and ntfscp (package ntfs-3g), ext4 mke2fs and
+e2fsck (e2fsprogs); without them those fuzzers start from a hand-made
+boot sector or superblock only.
 
 Disk images are written in the fuzzers' SPARSE format (shim.c): only the
 non-zero sectors, so mutations land on metadata.
@@ -458,6 +459,92 @@ def ntfs_seeds(out):
         write(out, "seed-boot", sparse(bytes(img)))
 
 
+# ---------------------------------------------------------------- ext4 --
+
+def tool(name):
+    path = shutil.which(name)
+    if path is None:
+        for d in ("/usr/sbin", "/sbin"):
+            if os.path.exists(os.path.join(d, name)):
+                return os.path.join(d, name)
+    return path
+
+
+def ext4_tree(root, entries):
+    """A folder for mke2fs -d: nested folders, links of both kinds, a hard
+    link, a FIFO, a sparse file and one in many pieces (an extent tree
+    deeper than the inode), and a folder big enough for an htree."""
+    os.makedirs(os.path.join(root, "a", "b", "c"))
+    with open(os.path.join(root, "hello.txt"), "wb") as f:
+        f.write(b"Hello from ext4!\n")
+    with open(os.path.join(root, "a", "b", "c", "deep.txt"), "wb") as f:
+        f.write(b"deep\n" * 300)
+    os.link(os.path.join(root, "hello.txt"), os.path.join(root, "again.txt"))
+    os.symlink("hello.txt", os.path.join(root, "fast-link"))
+    os.symlink("./" * 40 + "a/b/c/deep.txt", os.path.join(root, "slow-link"))
+    os.mkfifo(os.path.join(root, "fifo"))
+    with open(os.path.join(root, "sparse.bin"), "wb") as f:
+        f.write(b"start")
+        f.seek(300000)
+        f.write(b"end")
+    with open(os.path.join(root, "pieces.bin"), "wb") as f:
+        for i in range(24):                 # data, hole, data, hole, ...
+            f.seek(i * 8192)
+            f.write(bytes([i + 1]) * 16)
+    os.makedirs(os.path.join(root, "many"))
+    for i in range(entries):
+        with open(os.path.join(root, "many", "a file named %03d" % i), "wb") as f:
+            f.write(b"%d" % i)
+
+
+def ext4_seeds(out):
+    mke2fs, e2fsck = tool("mke2fs"), tool("e2fsck")
+    made = 0
+    if mke2fs:
+        variants = [
+            # name, size, mke2fs options
+            ("seed-ext4-1k", 3 << 20, ["-t", "ext4", "-b", "1024", "-O", "orphan_file"]),
+            ("seed-ext4-4k", 8 << 20, ["-t", "ext4", "-b", "4096",
+                                       "-O", "^has_journal"]),
+            ("seed-ext4-2k-inline", 3 << 20, ["-t", "ext4", "-b", "2048",
+                                              "-O", "inline_data,^has_journal"]),
+            ("seed-ext4-old", 3 << 20, ["-t", "ext4", "-b", "1024",
+                                        "-O", "^metadata_csum,^64bit,uninit_bg,^has_journal"]),
+            ("seed-ext4-metabg", 3 << 20, ["-t", "ext4", "-b", "1024", "-g", "1024",
+                                           "-O", "meta_bg,^resize_inode,^has_journal"]),
+            ("seed-ext2", 2 << 20, ["-t", "ext2", "-b", "1024"]),
+        ]
+        for name, size, options in variants:
+            with tempfile.TemporaryDirectory() as tmp:
+                tree = os.path.join(tmp, "tree")
+                ext4_tree(tree, 150)
+                img = os.path.join(tmp, "ext4.img")
+                with open(img, "wb") as f:
+                    f.truncate(size)
+                r = subprocess.run([mke2fs, "-F", "-q", "-N", "256", "-L", "FUZZEXT4",
+                                    "-U", "4b6f7661-6c65-6e00-0000-000000000004",
+                                    "-E", "root_owner=0:0,hash_seed=4b6f7661-6c65-6e00-0000-0000000000aa",
+                                    "-d", tree] + options + [img],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if r.returncode != 0:
+                    continue
+                if e2fsck:              # -D: the big folder gets its htree
+                    subprocess.run([e2fsck, "-fyD", img], stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+                write(out, name, sparse(open(img, "rb").read()))
+                made += 1
+    if made == 0:
+        print("note: no mke2fs; the ext4 fuzzer starts from a bare superblock", file=sys.stderr)
+        img = bytearray(2048 * SECTOR)
+        sb = 1024
+        struct.pack_into("<IIIIIIIIII", img, sb, 128, 1024, 0, 900, 117, 1, 0, 0, 8192, 8192)
+        struct.pack_into("<I", img, sb + 0x28, 128)
+        struct.pack_into("<HH", img, sb + 0x38, 0xEF53, 1)
+        struct.pack_into("<I", img, sb + 0x4C, 1)
+        struct.pack_into("<IH", img, sb + 0x54, 11, 128)
+        write(out, "seed-superblock", sparse(bytes(img)))
+
+
 # --------------------------------------------------- partition tables --
 
 def mbr_entry(boot, kind, start, size):
@@ -831,6 +918,7 @@ def main():
     fat_seeds(os.path.join(out, "fat"))
     exfat_seeds(os.path.join(out, "exfat"))
     ntfs_seeds(os.path.join(out, "ntfs"))
+    ext4_seeds(os.path.join(out, "ext4"))
     ptable_seeds(os.path.join(out, "ptable"))
     hid_seeds(os.path.join(out, "hid"))
     usb_seeds(os.path.join(out, "usb"))

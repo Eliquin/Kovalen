@@ -133,6 +133,7 @@
 #define DISK_FS_EXFAT     3u
 #define DISK_FS_BITLOCKER 4u
 #define DISK_FS_OTHER     5u        /* some data we can't read               */
+#define DISK_FS_EXT4      6u        /* Linux's ext2/3/4 (read-only)          */
 
 /* disk_part.flags */
 #define DPART_PROTECTED   (1u << 0) /* another system's: why_protected       */

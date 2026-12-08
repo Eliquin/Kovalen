@@ -23,6 +23,9 @@
 # an NVMe SSD and again as a USB disk:
 #   build/test-windows-disk.img  GPT with FAT32, NTFS and exFAT partitions
 #                           full of files the kernel must read back exactly.
+# And a SATA disk with Linux's volumes (tests/make-ext4-disk.sh: ext4, an
+# older ext4, ext2, ext4 with 1 KiB blocks), only read: it must be byte
+# for byte the same after the run.
 # Two USB sticks the kernel writes to (the test boot has "usbdisk=rw"): a
 # FAT32 one, checked after with fsck.fat and mtype, and an exFAT one (5 GiB,
 # sparse, made by mkfs.exfat) checked with fsck.exfat and
@@ -240,6 +243,29 @@ fi
 if [ ! -s "${WINDOWS_DISK}" ]; then
     echo "note: no NTFS/exFAT test disk (needs mkntfs, ntfs-3g, mkfs.exfat); skipping it" >&2
 fi
+# A SATA disk with Linux's file systems (ext4 as mkfs.ext4 makes it, an
+# older ext4, ext2, ext4 with 1 KiB blocks), made by Linux's own tools in
+# tests/make-ext4-disk.sh; the kernel must read every file back
+# (src/fs/ext4_test.c). Made once (again when the script changes). The
+# kernel only reads it: its SHA-256 must be the same after the run.
+EXT4_DISK="build/test-ext4-disk.img"
+HAVE_EXT4_DISK=0
+if [ ! -s "${EXT4_DISK}" ] || [ tests/make-ext4-disk.sh -nt "${EXT4_DISK}" ]; then
+    rm -f "${EXT4_DISK}" "${EXT4_DISK}.sha256"
+    if command -v mke2fs >/dev/null 2>&1 || [ -x /sbin/mke2fs ] || [ -x /usr/sbin/mke2fs ]; then
+        PATH="${PATH}:/sbin:/usr/sbin" tests/make-ext4-disk.sh "${EXT4_DISK}.new" >/dev/null 2>&1 && \
+            sha256sum < "${EXT4_DISK}.new" > "${EXT4_DISK}.sha256" && \
+            mv "${EXT4_DISK}.new" "${EXT4_DISK}" || rm -f "${EXT4_DISK}.new" "${EXT4_DISK}.sha256"
+    fi
+fi
+if [ -s "${EXT4_DISK}" ] && [ -s "${EXT4_DISK}.sha256" ]; then
+    # A SATA disk: QEMU's IDE disks can't be read-only, hence the hash.
+    DISK_ARGS+=(-drive "file=${EXT4_DISK},if=none,id=ext4disk,format=raw"
+                -device ide-hd,drive=ext4disk,bus=ahci.5,serial=EXT4DISK)
+    HAVE_EXT4_DISK=1
+else
+    echo "note: no ext4 test disk (needs mke2fs, debugfs, e2fsck, sgdisk); skipping it" >&2
+fi
 
 # A sound card: an HD Audio controller with a line-out/line-in codec, its
 # sound going nowhere (-audiodev none). The audio tests check the driver
@@ -285,6 +311,16 @@ STATUS=$?
 # Show the kernel's test output.
 cat "${LOG}"
 echo
+
+# The ext4 disk must be exactly as it was: the driver never writes.
+if [ "${HAVE_EXT4_DISK}" = 1 ]; then
+    if ! sha256sum < "${EXT4_DISK}" | cmp -s - "${EXT4_DISK}.sha256"; then
+        rm -f "${EXT4_DISK}" "${EXT4_DISK}.sha256"
+        echo "==> THE ext4 TEST DISK CHANGED: something wrote to a volume only ever read" >&2
+        exit 1
+    fi
+    [ "${STATUS}" = 33 ] && echo "==> host check: the ext4 disk is byte for byte as Linux's tools made it"
+fi
 
 # `make test-one` runs a few tests only (ONE_TEST=1): the host's checks of
 # what the whole run does (the network, the disks) don't apply.

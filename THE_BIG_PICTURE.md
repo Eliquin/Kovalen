@@ -245,8 +245,8 @@ The four layers:
 | FAT32 | High | ✅ Read and write, format, fsck, grow and shrink; checked against Linux's `mkfs.fat` / `fsck.fat` |
 | FAT16 | Medium | ✅ With the FAT driver |
 | ISO 9660 | Medium | ➖ Limine reads the ISO; Kovalen itself doesn't need to |
-| ext2 | High | ➖ Skipped: ext4 instead |
-| ext4 | High | ⬜ **Kovalen's home file system** (owner's decision): inside the S8 encryption, with Unix permissions, a journal, no 4 GB limit; checked against Linux's `e2fsck` |
+| ext2 | High | 🟡 Read by the ext4 driver (block-mapped files) |
+| ext4 | High | 🟡 Read-only (step 2): ext4 as `mkfs.ext4` makes it, older ext4, ext2/ext3; checksums, htree folders, files over 4 GB, sparse files, links, Unix owners and modes as stored. ⬜ Writing with the journal (step 3): **Kovalen's home file system** (owner's decision), inside the S8 encryption, with Unix permissions, a journal, no 4 GB limit; checked against Linux's `e2fsck` |
 | NTFS | Later | 🟡 Read-only (compression, sparse files). ➖ Writing is not planned (owner's decision): risky, and its permission model doesn't fit |
 | exFAT | Medium | 🟡 Read-only; writing is planned, for swapping files with Windows |
 | Kovalen's own native file system *(added)* | ➖ | Not planned while ext4 serves |
@@ -262,7 +262,7 @@ Features:
 - File locking.
   <sub>✅ Advisory locks (`SYS_LOCK`): shared and exclusive, whole files or byte ranges, held by an open file as Linux's OFD locks and flock() are (not classic POSIX locks); try, wait with a timeout (Ctrl+C ends it), ask who holds one; deadlocks found; capped per program and in all. On every file system, read-only ones included (shared locks). What musl's `fcntl` locks and SQLite need.</sub>
 - Symbolic links.
-  <sub>✅ Symbolic and hard links in the RAM file system; the VFS follows them. FAT has none; ext4 later.</sub>
+  <sub>✅ Symbolic and hard links in the RAM file system; the VFS follows them. Read on ext4 (fast and slow links, hard links). FAT has none.</sub>
 - Mount and unmount operations.
   <sub>✅ Root-only `mount` / `umount`, the disk manager.</sub>
 - Disk caching.

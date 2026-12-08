@@ -943,8 +943,8 @@ static void mount_one(const char *name, const char *path)
         return;
     }
     if (err == -EINVAL) {
-        kprintf("mount: %s holds no file system Kovalen can read (FAT32, NTFS, exFAT); "
-                "'format %s' makes it FAT32\n", name, name);
+        kprintf("mount: %s holds no file system Kovalen can read (FAT32, NTFS, exFAT, "
+                "ext4); 'format %s' makes it FAT32\n", name, name);
         return;
     }
     if (err < 0) {

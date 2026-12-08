@@ -640,6 +640,16 @@ real path. Protected symbolic and hard links work as on Linux. Only
 the RAM file system has links now; FAT, exFAT, NTFS and the boot file
 system have none (`-EPERM`). ext4 gets them when it comes.
 
+**Reading ext4 (Stage F step 2, December 2026).** `src/fs/ext4.c` reads
+ext4 as `mkfs.ext4` 1.47 makes it (extents, 64bit, flex_bg, htree
+folders read in order, metadata_csum checked on every piece of metadata,
+inline data, orphan_file), older ext4 and ext2/ext3 (block maps), with
+links, owners and modes as stored. It never writes a byte; a volume
+whose journal needs recovery, or that uses encryption or features it
+doesn't know, is not mounted. Tested on volumes Linux's own tools made
+(the disk must be unchanged after the run) and on damaged ones built in
+the test; fuzzed. Step 3 is writing, with the journal.
+
 ### Real hardware checkpoints
 
 At the end of every stage the owner boots the ISO on the Legion 5 and

@@ -35,6 +35,7 @@ enum driver_id {
     DRIVER_FAT32,
     DRIVER_NTFS,
     DRIVER_EXFAT,
+    DRIVER_EXT4,
     DRIVER_COUNT
 };
 

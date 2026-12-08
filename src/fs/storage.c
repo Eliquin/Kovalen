@@ -8,6 +8,7 @@
 #include "fs/fat.h"
 #include "fs/ntfs.h"
 #include "fs/exfat.h"
+#include "fs/ext4.h"
 #include "fs/diskservice.h"
 #include "session/homes.h"
 #include "block/block.h"
@@ -137,19 +138,50 @@ bool storage_place_allowed(const char *place)
     return true;
 }
 
-/* The filesystems we know, in the order we try them. FAT32 and exFAT
+/* The volume serial numbers in the boot sectors (struct filesystem's
+ * volume_serial), read without mounting. 0: none. */
+static uint32_t boot_serial(struct block_device *dev, size_t offset, int fat_signature)
+{
+    uint8_t *boot = kmalloc(512);
+    uint32_t serial = 0;
+    if (boot != NULL && block_read(dev, 0, 1, boot) == 0 &&
+        (fat_signature < 0 || boot[fat_signature] == 0x29))
+        memcpy(&serial, boot + offset, 4);
+    kfree(boot);
+    return serial;
+}
+
+static uint32_t fat_serial(struct block_device *dev)   { return boot_serial(dev, 0x43, 0x42); }
+static uint32_t ntfs_serial(struct block_device *dev)  { return boot_serial(dev, 0x48, -1); }
+static uint32_t exfat_serial(struct block_device *dev) { return boot_serial(dev, 0x64, -1); }
+
+/*
+ * The filesystems we know, in the order we try them. FAT32 and exFAT
  * (USB drives, SD cards) are read and written - on devices that allow
  * writing at all, and exFAT only when the volume is one its driver fully
- * understands (fs/exfat.h); NTFS (Windows' disks) is read-only, so
- * nothing here can damage Windows' data. */
+ * understands (fs/exfat.h); NTFS (Windows' disks) and ext4 (Linux's, for
+ * now) are read-only, so nothing here can damage their data.
+ *
+ * ext4 comes last: the others are recognised by a signature in the first
+ * sector, which formatting always writes, while ext4's is two bytes at
+ * byte 1080 - a place that formatting a disk with something else may
+ * leave as it was. So a stale ext4 superblock never hides a newer FAT32,
+ * NTFS or exFAT volume (and mkfs.ext4 clears the first sector, so an old
+ * boot sector never hides ext4).
+ */
+enum { KIND_FAT32, KIND_NTFS, KIND_EXFAT, KIND_EXT4 };
 static const struct {
-    const char *name;
+    const char *name;                   /* for people: "FAT32"               */
+    const char *type;                   /* the file system's own name        */
+    bool writable;                      /* does Kovalen write it?            */
     bool (*probe)(struct block_device *dev);
     int (*mount)(struct block_device *dev, struct filesystem **out);
+    uint32_t (*serial)(struct block_device *dev);
 } kinds[] = {
-    { "FAT32", fat_probe, fat_mount },
-    { "NTFS", ntfs_probe, ntfs_mount },
-    { "exFAT", exfat_probe, exfat_mount },
+    [KIND_FAT32] = { "FAT32", "fat32", true, fat_probe, fat_mount, fat_serial },
+    [KIND_NTFS] = { "NTFS", "ntfs", false, ntfs_probe, ntfs_mount, ntfs_serial },
+    [KIND_EXFAT] = { "exFAT", "exfat", true, exfat_probe, exfat_mount, exfat_serial },
+    [KIND_EXT4] = { "ext4", "ext4", false, ext4_probe, ext4_mount, ext4_volume_serial },
 };
 
 /* Which kind the device holds, or NULL. */
@@ -163,31 +195,17 @@ static const char *kind_of(struct block_device *dev, size_t *index)
     return NULL;
 }
 
-/* The serial number in a volume's boot sector, without mounting it: what
- * the file system reports once mounted (fs->volume_serial). 0: none. */
+/* The serial number of a volume, without mounting it: what the file
+ * system reports once mounted (fs->volume_serial). 0: none. */
 static uint32_t serial_of(struct block_device *dev, size_t kind)
 {
-    uint8_t *boot = kmalloc(512);
-    if (boot == NULL || block_read(dev, 0, 1, boot) < 0) {
-        kfree(boot);
-        return 0;
-    }
-    uint32_t serial = 0;
-    if (kind == 0 && boot[0x42] == 0x29)            /* FAT32, if it says it has one */
-        memcpy(&serial, boot + 0x43, 4);
-    else if (kind == 1)                             /* NTFS: the low half */
-        memcpy(&serial, boot + 0x48, 4);
-    else if (kind == 2)                             /* exFAT */
-        memcpy(&serial, boot + 0x64, 4);
-    kfree(boot);
-    return serial;
+    return kinds[kind].serial(dev);
 }
 
 void storage_driver_report(struct hwinfo_drivers *out)
 {
     /* fs_info.type is the file system's own name, as the driver list
      * names its driver. */
-    static const char *const names[] = { "fat32", "ntfs", "exfat" };
     mutex_lock(&storage_mutex);
     struct block_device *devices[MAX_DEVICES];
     size_t count = block_get_all(devices, MAX_DEVICES);
@@ -196,12 +214,12 @@ void storage_driver_report(struct hwinfo_drivers *out)
         struct fs_info info;
         if (storage_mount_point(devices[i], path) < 0 || vfs_statfs(path, &info) < 0)
             continue;
-        for (size_t k = 0; k < sizeof names / sizeof names[0]; k++) {
-            if (strcmp(info.type, names[k]) != 0)
+        for (size_t k = 0; k < sizeof kinds / sizeof kinds[0]; k++) {
+            if (strcmp(info.type, kinds[k].type) != 0)
                 continue;
             for (uint32_t d = 0; d < out->count; d++) {
                 struct hwinfo_driver *e = &out->drivers[d];
-                if (strcmp(e->name, names[k]) != 0)
+                if (strcmp(e->name, kinds[k].type) != 0)
                     continue;
                 if (e->devices < HWINFO_DRIVER_DEVICES_MAX)
                     strlcpy(e->device[e->devices], path, sizeof e->device[0]);
@@ -381,8 +399,9 @@ static void automount_locked(void)
         }
         struct fs_info info;
         bool have_info = vfs_statfs(path, &info) == 0;
-        /* NTFS never writes; exFAT may have stayed read-only (it logs why). */
-        bool ro = dev->read_only || kind == 1 || (have_info && info.read_only);
+        /* NTFS and ext4 never write; exFAT may have stayed read-only (it
+         * logs why). */
+        bool ro = dev->read_only || !kinds[kind].writable || (have_info && info.read_only);
         const char *access = ro ? ", read-only" : "";
         if (have_info)
             klog_ok("%s: %s \"%s\" mounted at %s (%lu MiB free of %lu%s)",
@@ -448,7 +467,7 @@ const char *storage_kind(struct block_device *dev, bool *writable)
     size_t index = 0;
     const char *name = kind_of(dev, &index);
     if (writable != NULL)
-        *writable = name != NULL && index != 1;     /* FAT32, exFAT: not NTFS */
+        *writable = name != NULL && kinds[index].writable;  /* FAT32, exFAT */
     return name;
 }
 
@@ -551,7 +570,8 @@ size_t storage_list(struct volume_device *out, size_t max)
                 strlcpy(v->path, path, sizeof v->path);
             strlcpy(v->kind, name != NULL ? name : "", sizeof v->kind);
             v->flags = (mounted ? VOLUME_MOUNTED : 0) | (storage_removable(dev) ? VOLUME_REMOVABLE : 0) |
-                       (dev->read_only || (fs != NULL && fs->read_only) || (name != NULL && kind == 1)
+                       (dev->read_only || (fs != NULL && fs->read_only) ||
+                        (name != NULL && !kinds[kind].writable)
                             ? VOLUME_READ_ONLY : 0) |
                        (dev->ejected ? VOLUME_EJECTED : 0);
             v->bytes = dev->sectors * 512u;
@@ -588,7 +608,8 @@ void storage_mount_system_disk(void)
         /* The first writable FAT32 volume: homes.c puts the security
          * store, /home and /config on it. */
         if (dev->read_only || dev->ejected || block_claimed(dev) ||
-            storage_mount_point(dev, path) == 0 || kind_of(dev, &kind) == NULL || kind != 0)
+            storage_mount_point(dev, path) == 0 || kind_of(dev, &kind) == NULL ||
+            kind != KIND_FAT32)
             continue;
         struct fs_info info;
         int err = mount_locked(dev, "/disk", path);
@@ -667,7 +688,8 @@ int storage_mount_service(const char *device, uint64_t plug, const char *place, 
         const char *name = kind_of(dev, &kind);
         struct fs_info info;
         bool have_info = vfs_statfs(path_out, &info) == 0;
-        bool ro = dev->read_only || kind == 1 || (have_info && info.read_only);
+        bool ro = dev->read_only || name == NULL || !kinds[kind].writable ||
+                  (have_info && info.read_only);
         if (have_info)
             klog_ok("%s: %s \"%s\" mounted at %s (%lu MiB free of %lu%s; the disk service)",
                     dev->name, name ? name : "?", info.label, path_out,

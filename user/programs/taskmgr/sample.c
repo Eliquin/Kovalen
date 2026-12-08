@@ -432,6 +432,7 @@ static const char *fs_name(uint32_t fs)
     case DISK_FS_FAT32:     return "FAT32";
     case DISK_FS_NTFS:      return "NTFS";
     case DISK_FS_EXFAT:     return "exFAT";
+    case DISK_FS_EXT4:      return "ext4";
     case DISK_FS_BITLOCKER: return "BitLocker";
     case DISK_FS_OTHER:     return "Unknown";
     default:                return "";

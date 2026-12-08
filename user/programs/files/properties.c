@@ -214,7 +214,9 @@ static void decide_editing(void)
         snprintf(p.note, sizeof p.note, "This volume is read-only%s, so its files can't be "
                  "changed - their permissions neither.",
                  p.have_fs && (strcmp(p.fs.type, "ntfs") == 0 || strcmp(p.fs.type, "exfat") == 0)
-                     ? " (Kovalen only reads Windows disks)" : "");
+                     ? " (Kovalen only reads Windows disks)"
+                 : p.have_fs && strcmp(p.fs.type, "ext4") == 0
+                     ? " (Kovalen only reads Linux disks for now)" : "");
     } else if (!stores_modes) {
         snprintf(p.note, sizeof p.note, "The %s file system can't store permissions.",
                  p.fs.type);
