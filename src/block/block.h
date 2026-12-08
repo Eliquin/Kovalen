@@ -94,6 +94,13 @@ struct block_device {
                                          * partition's also count on its disk */
     bool     unregistered;              /* off the list; freed (partitions)
                                          * or handed back (disks) at refs 0 */
+    bool     detached;                  /* whole disks: the hardware is gone
+                                         * (a USB stick pulled out) - set
+                                         * before it is unmounted, which may
+                                         * wait for open files: its reads
+                                         * fail meanwhile. For `recover` and
+                                         * `image`, to tell a gone disk from
+                                         * bad sectors.                    */
     uint64_t sectors_read, sectors_written;   /* at the driver level      */
     uint64_t io_errors;
     uint64_t plug;                      /* new at every block_register: the

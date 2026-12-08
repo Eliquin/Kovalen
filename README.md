@@ -448,7 +448,7 @@ understand all of it.
     `startup disable ID`, `startup remove ID`), as the Task Manager does
   - `search WORDS` finds files by name with the Search app's own index
     and rules (`search --in /disk1 *.jpg|*.png`, `ext:mp3;flac`,
-    `--sort size`); `du [FOLDER]` shows how big each folder is; `recover
+    `--sort size`); `du [FOLDER]` shows how big each folder is; `recover [--partial]
     SOURCE DEST` (root) copies a file or a whole folder onto another disk,
     checked and resumable (see "Recovering files")
   - `ln -s TARGET NAME` makes a symbolic link, `ln FILE NAME` a hard
@@ -1162,13 +1162,24 @@ which FAT32 can't hold. Every disk is mounted by itself - Windows' NTFS
 read-only, the NVMe never written - and `disks` shows where. Copy onto a
 stick: `mount nvme0p2 /windows`, `mount usb0 /rescued`, then
 `recover /windows/Users/Ana/Pictures /rescued` copies the whole folder:
-it first checks the stick has room (nothing is copied otherwise), copies
-each file into NAME.part, reads it back from the disk and compares SHA-256
-hashes before naming it NAME, skips a file that can't be read (a bad
-sector: tried twice) and goes on, and lists the skipped ones in
-`/rescued/recover-report.txt`. Ctrl+C stops it; the same command again
-continues, skipping what is already there and identical. It never writes
-to the disk it reads from. `search --in /windows *.jpg|*.png` finds files
+it first lists the whole folder and checks the stick has room (nothing
+is copied otherwise; the room counts one file already there being made
+again, since a changed copy is replaced only after the new one is
+checked), copies each file into NAME.part, reads it back from the disk
+and compares SHA-256 hashes before naming it NAME (an older NAME is kept
+until then, and put back if that fails), skips a file that can't be read
+(a bad sector: tried twice) and goes on, and lists the skipped ones in
+`/rescued/recover-report.txt` - said only once the report is on the
+stick. If part of the folder can't be listed (a folder with a bad
+sector, a path too long for the stick, too little memory), nothing is
+copied and it says what was missed; `recover --partial SOURCE DEST`
+copies what can be seen anyway. The last line says how it ended:
+*Complete*, *Complete, with unreadable files*, *Partial*, *Interrupted*,
+*Source disappeared* or *Destination failure* (a stick pulled out or
+unmounted stops it - nothing is written into the empty folder it was
+mounted on). Ctrl+C stops it; the same command again continues,
+skipping what is already there and identical. It never writes to the
+disk it reads from. `search --in /windows *.jpg|*.png` finds files
 (the Search app's rules), `du /windows/Users` shows how big folders are.
 Then `sync` and `eject usb0`. The rescue console sets up no new
 system disk, so a stick's own files stay where they are (in the other
