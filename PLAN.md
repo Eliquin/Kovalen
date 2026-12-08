@@ -773,7 +773,11 @@ folders go at the next login. Private homes: the VFS hides other
 people's entries in the volume's `Kovalen/Home` (`private_dir`), as
 FAT32 and the RAM homes do; root sees all. The FAT32 system disk and the
 RAM homes stay for computers without a volume; the persistent partition
-(below) is the partition `homes setup` is meant for.
+(below) is the partition `homes setup` is meant for. **On the Legion**
+(Helium-441, December 2026): `homes setup usb0p4` on a 1 GiB partition
+of the boot stick, then a reboot; the desktop shows about 1.5 s after
+the password (the 600 000 PBKDF2 rounds, by design; about 50 ms without
+encryption).
 
 **After Stage F: a persistent partition, and installing apps (owner's
 decisions, December 2026).** Simple like the Mac, robust, no back doors.
