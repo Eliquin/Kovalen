@@ -1176,7 +1176,11 @@ long vfs_pread(struct vfs_file *file, uint64_t offset, void *buffer, size_t size
     if (pc != NULL) {
         long n = page_cache_read(pc, offset, buffer, size);
         page_cache_put(pc);
-        return n;
+        /* At the end (or a file whose data a driver can't give - NTFS's
+         * compressed system files say -ENOSYS, at any size): the driver
+         * says so itself, as before. */
+        if (n != 0)
+            return n;
     }
     return vfs_pread_direct(file, offset, buffer, size);
 }

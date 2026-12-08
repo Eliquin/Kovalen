@@ -222,6 +222,8 @@ KTEST(vmm_alloc_rolls_back_when_memory_runs_out)
      * It must fail AND give back the pages it had already taken. */
     struct vmm_stats vbefore, vafter;
     vmm_get_stats(&vbefore);
+    /* (The page cache gives nothing back meanwhile: the counts are exact.) */
+    pmm_shortage_handler saved = pmm_set_shortage_handler(NULL);
     uint64_t free_before = free_pages_now();
 
     phys_addr_t list = PHYS_NULL;
@@ -243,6 +245,7 @@ KTEST(vmm_alloc_rolls_back_when_memory_runs_out)
         pmm_free_page(list);
         list = next;
     }
+    pmm_set_shortage_handler(saved);
 
     KCHECK(mem == NULL);
     /* Allowed difference: page tables created on the way stay allocated
@@ -261,8 +264,13 @@ KTEST(vmm_alloc_rolls_back_when_memory_runs_out)
 
 /* Take pages from the allocator until only `keep` are free. Returns the
  * taken pages as a list threaded through the pages themselves. */
+static pmm_shortage_handler drained_handler;
+
 static phys_addr_t drain_until(uint64_t keep)
 {
+    /* While drained, the page cache gives the allocator nothing back
+     * (pmm_set_shortage_handler): the counts here must stay exact. */
+    drained_handler = pmm_set_shortage_handler(NULL);
     phys_addr_t list = PHYS_NULL;
     while (free_pages_now() > keep) {
         phys_addr_t page = pmm_alloc_page();
@@ -281,6 +289,7 @@ static void give_back(phys_addr_t list)
         pmm_free_page(list);
         list = next;
     }
+    pmm_set_shortage_handler(drained_handler);
 }
 
 KTEST(vmm_refuses_writable_executable_and_unknown_flags)

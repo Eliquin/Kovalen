@@ -320,7 +320,7 @@ static phys_addr_t take_frame(struct page_cache *pc)
  * Add page `index` of the file (not here yet): its bytes are `data`
  * (`length` of them, the rest of the page zero) when the caller read them
  * already, else they are read from the file system now. NULL with *error
- * set (-ENOMEM, -EIO, a file system error).
+ * set (-ENOMEM, or the file system's error).
  */
 static struct cache_page *page_add(struct page_cache *pc, uint64_t index, const void *data,
                                    size_t length, int *error)
@@ -358,7 +358,7 @@ static struct cache_page *page_add(struct page_cache *pc, uint64_t index, const 
         if (n < 0) {
             pmm_free_page(frame);
             kfree(cp);
-            *error = n == -ENOMEM ? -ENOMEM : -EIO;
+            *error = (int)n;            /* (a fault makes it -EIO) */
             return NULL;
         }
     }
@@ -393,22 +393,24 @@ static struct cache_page *page_get(struct page_cache *pc, uint64_t index, int *e
  * A read() needs page `index`, not here: read it - and the pages after it
  * the read also needs (up to `last`), as long as none of them is here
  * either - with ONE read of the file system, then add them. A page that
- * can't be added is simply not cached now (page_get tries it again).
+ * can't be added is simply not cached now (page_get tries it again). 0,
+ * or the file system's error: the read fails as a read of the file
+ * system would have.
  */
-static void fill_run(struct page_cache *pc, uint64_t index, uint64_t last)
+static int fill_run(struct page_cache *pc, uint64_t index, uint64_t last)
 {
     size_t count = 1;
     while (count < FILL_RUN_PAGES && index + count <= last && page_find(pc, index + count) == NULL)
         count++;
     uint64_t at = index * PAGE_SIZE;
     if (count == 1 || at >= pc->size)
-        return;                         /* page_get reads the one page */
+        return 0;                       /* page_get reads the one page */
     size_t bytes = count * PAGE_SIZE;
     if (bytes > pc->size - at)
         bytes = (size_t)(pc->size - at);
     uint8_t *buffer = kmalloc(bytes);
     if (buffer == NULL)
-        return;
+        return 0;                       /* (then page by page) */
     long n = vfs_pread_direct(pc->reader, at, buffer, bytes);
     int err = 0;
     for (size_t i = 0; n > 0 && i < count; i++) {
@@ -420,6 +422,7 @@ static void fill_run(struct page_cache *pc, uint64_t index, uint64_t last)
             break;
     }
     kfree(buffer);
+    return n < 0 ? (int)n : 0;
 }
 
 /* ---------------------------------------------------------- lifetime -- */
@@ -644,7 +647,9 @@ long page_cache_read(struct page_cache *pc, uint64_t offset, void *buffer, size_
         uint64_t index = at / PAGE_SIZE;
         if (page_find(pc, index) == NULL) {
             uint64_t end = size < pc->size - offset ? offset + size : pc->size;
-            fill_run(pc, index, (end - 1) / PAGE_SIZE);
+            err = fill_run(pc, index, (end - 1) / PAGE_SIZE);
+            if (err < 0)
+                break;
         }
         struct cache_page *cp = page_get(pc, index, &err);
         if (cp == NULL)
@@ -894,7 +899,7 @@ int page_cache_fault(struct page_cache *pc, struct vm_region *r, uintptr_t va, b
     struct cache_page *cp = page_get(pc, index, &err);
     if (cp == NULL) {
         mutex_unlock(&pc->lock);
-        return err;
+        return err == -ENOMEM ? -ENOMEM : -EIO;
     }
     if (write && !r->shared) {
         err = map_private_copy(pc, r, va, cp);

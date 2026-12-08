@@ -237,6 +237,8 @@ KTEST(wait_queue_timeout_and_early_wakeup)
 
 KTEST(thread_create_fails_cleanly_without_memory)
 {
+    /* (The page cache gives nothing back meanwhile: the counts are exact.) */
+    pmm_shortage_handler saved = pmm_set_shortage_handler(NULL);
     uint64_t allocations_before = live_allocations();
     uint64_t pages_before = free_pages();
 
@@ -255,6 +257,7 @@ KTEST(thread_create_fails_cleanly_without_memory)
         pmm_free_page(list);
         list = next;
     }
+    pmm_set_shortage_handler(saved);
     if (t != NULL)
         thread_join(t);
 
