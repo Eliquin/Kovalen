@@ -97,6 +97,7 @@ KTEST(the_sysmon_app_prints_single_parts)
     KCHECK_EQ(RUN("sysmon", "--print", "boot"), 0);
     KCHECK_EQ(RUN("sysmon", "--print", "board,drivers,usb"), 0);
     KCHECK_EQ(RUN("sysmon", "--print", "watchdog,interrupts,devices"), 0);
+    KCHECK_EQ(RUN("sysmon", "--print", "disks"), 0);
     KCHECK_EQ(RUN("sysmon", "--print", "nonsense"), 2);
     KCHECK_EQ(RUN("sysmon", "--print", "boot,"), 0);
 }

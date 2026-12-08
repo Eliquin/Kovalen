@@ -1125,6 +1125,10 @@ what is its own.
 A Windows partition encrypted with BitLocker can't be read: `disks`
 shows it as *BitLocker-protected* and `mount` says so (Kovalen never
 writes to it).
+Before copying from a disk that misbehaves, `hw disks` shows an NVMe
+disk's own health report (SMART): a verdict, wear, spare blocks,
+temperature, media errors and unsafe shutdowns. *FAILING* means copy
+what matters off it now. `sysmon --print disks` prints the same.
 
 **The console instead.** The boot menu (3 seconds) has a second entry,
 *Kovalen (console only)*: the same system, but it stays at the text

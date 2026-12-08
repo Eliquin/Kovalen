@@ -512,7 +512,8 @@ enum {
     REPORT_BOARD      = 1u << 8,    /* computer, firmware, processor, memory */
     REPORT_BOOT       = 1u << 9,    /* boot check, policy, options, steps    */
     REPORT_DEVICES    = 1u << 10,   /* PCI, USB, NVMe, ... and ACPI tables   */
-    REPORT_ALL        = (1u << 11) - 1,
+    REPORT_DISKS      = 1u << 11,   /* each NVMe disk's health (SMART)       */
+    REPORT_ALL        = (1u << 12) - 1,
 };
 /* Those parts as text; returns its length (cut to size - 1). */
 size_t report_build_parts(const struct snapshot *snap, const struct inventory *inv,

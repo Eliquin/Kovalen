@@ -608,7 +608,7 @@ static const struct command commands[] = {
       "; 'firewall allow tcp 80', 'firewall on|off', 'firewall ping on|off'" },
     /* CAT_DEVICES */
     { "hw",       cmd_hw,       CAT_DEVICES,  0,
-      "the hardware: 'hw' (the computer), 'hw drivers', 'hw usb', 'hw sensors', 'hw all'",
+      "the hardware: 'hw' (the computer), 'hw drivers', 'hw usb', 'hw disks' (health), 'hw all'",
       NULL },
     { "volume",   cmd_volume,   CAT_DEVICES,  0,
       "sound: 'volume 70', 'volume mute'; per program: 'volume apps', 'volume app music 40'",

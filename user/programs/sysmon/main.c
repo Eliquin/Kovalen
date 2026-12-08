@@ -538,6 +538,7 @@ static const struct { const char *name; unsigned parts; const char *devices; } p
     { "boot",       REPORT_BOOT, NULL },
     { "devices",    REPORT_DEVICES, NULL },
     { "usb",        REPORT_DEVICES, "USB" },
+    { "disks",      REPORT_DISKS, NULL },
     { "all",        REPORT_ALL, NULL },
 };
 
@@ -577,7 +578,7 @@ static int print_mode(const char *list)
         sleep_ms(1000);
         sampler_run_once();             /* rates need two samples */
     }
-    if (parts & (REPORT_BOARD | REPORT_BOOT | REPORT_DEVICES | REPORT_HEADER))
+    if (parts & (REPORT_BOARD | REPORT_BOOT | REPORT_DEVICES | REPORT_DISKS | REPORT_HEADER))
         sampler_read_inventory_now();
     app.snap = snapshot_acquire();
     app.inv = inventory_acquire();

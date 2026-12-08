@@ -531,6 +531,62 @@ static void part_header(struct writer *w, const struct snapshot *snap,
                                              : "a user (serial numbers left out: root only)");
 }
 
+/* Each NVMe disk's own health report (SMART / Health log page): the
+ * first thing to look at before copying files off a disk that may be
+ * failing. USB sticks and SATA disks give none here. */
+static void part_disks(struct writer *w, const struct snapshot *snap,
+                       const struct inventory *inv)
+{
+    (void)snap;
+    heading(w, "Disk health");
+    if (inv == NULL || inv->generation == 0) {
+        put(w, "Not read.\n");
+        return;
+    }
+    if (inv->nvme_count == 0) {
+        put(w, "No NVMe disk. (USB sticks and SATA disks report no health here.)\n");
+        return;
+    }
+    for (uint32_t i = 0; i < inv->nvme_count; i++) {
+        const struct hwinfo_nvme *n = &inv->nvme[i];
+        put(w, "%s: %s, firmware %s, %lu GB\n", n->name, n->model, n->firmware,
+            (unsigned long)(n->size_bytes / 1000000000ull));
+        if (!(n->flags & HWINFO_NVME_HEALTH)) {
+            put(w, "  Its health report could not be read (%s).\n",
+                n->health_status < 0 ? error_name(n->health_status) : "the disk said no");
+            continue;
+        }
+        char warnings[160];
+        nvme_warning_names(n->critical_warning, warnings, sizeof warnings);
+        bool worn = n->percentage_used >= 90;
+        bool spare_low = n->available_spare <= n->spare_threshold;
+        const char *verdict = n->critical_warning ? "FAILING - copy what matters off it now"
+                              : n->media_errors > 0 || worn || spare_low
+                                  ? "worn or with errors - keep a copy of what matters"
+                                  : "healthy";
+        put(w, "  Verdict:           %s\n", verdict);
+        put(w, "  Warnings:          %s\n", warnings);
+        put(w, "  Wear:              %u%% of its rated life used\n", n->percentage_used);
+        put(w, "  Spare blocks:      %u%% left (it warns below %u%%)\n", n->available_spare,
+            n->spare_threshold);
+        if (n->composite_temp_k > 0)
+            put(w, "  Temperature:       %d C%s\n", (int)n->composite_temp_k - 273,
+                n->warning_temp_k > 0 && n->composite_temp_k >= n->warning_temp_k ? " (hot)" : "");
+        put(w, "  Media errors:      %lu (data it could not read back correctly)\n",
+            (unsigned long)n->media_errors);
+        put(w, "  Errors logged:     %lu\n", (unsigned long)n->error_log_entries);
+        put(w, "  Powered on:        %lu hours, %lu times; %lu unsafe shutdowns\n",
+            (unsigned long)n->power_on_hours, (unsigned long)n->power_cycles,
+            (unsigned long)n->unsafe_shutdowns);
+        put(w, "  Written in all:    %lu GB; read %lu GB\n",
+            (unsigned long)(n->data_units_written * 512 / 1000000ull),
+            (unsigned long)(n->data_units_read * 512 / 1000000ull));
+        if (n->warning_temp_minutes > 0 || n->critical_temp_minutes > 0)
+            put(w, "  Too hot:           %u minutes above warning, %u above critical\n",
+                n->warning_temp_minutes, n->critical_temp_minutes);
+    }
+}
+
 size_t report_build_parts(const struct snapshot *snap, const struct inventory *inv,
                           const char *program_version, unsigned parts, char *out, size_t size)
 {
@@ -548,7 +604,7 @@ size_t report_build_parts(const struct snapshot *snap, const struct inventory *i
     static void (*const fns[])(struct writer *, const struct snapshot *,
                                const struct inventory *) = {
         part_verdict, part_sensors, part_events, part_watchdog, part_interrupts,
-        part_drivers, part_services, part_board, part_boot, part_devices,
+        part_drivers, part_services, part_board, part_boot, part_devices, part_disks,
     };
     for (unsigned i = 0; i < sizeof fns / sizeof fns[0]; i++)
         if (parts & (REPORT_VERDICT << i))

@@ -400,6 +400,37 @@ static void test_report(void)
     n = report_build_parts(&hand, NULL, "test", REPORT_BOOT | REPORT_DRIVERS, text, sizeof text);
     CHECK(strstr(text, "\nBoot\n") != NULL && strstr(text, "\nDrivers\n") != NULL &&
           strstr(text, "Sensors") == NULL, "boot and drivers parts");
+    /* Disk health: a disk with a critical warning is "FAILING"; one
+     * without a health report says so; none at all says so. */
+    {
+        static struct inventory inv;
+        memset(&inv, 0, sizeof inv);
+        inv.generation = 1;
+        n = report_build_parts(&hand, &inv, "test", REPORT_DISKS, text, sizeof text);
+        CHECK(strstr(text, "\nDisk health\n") != NULL && strstr(text, "No NVMe disk") != NULL,
+              "disk health: no disk");
+        inv.nvme_count = 2;
+        strlcpy(inv.nvme[0].name, "nvme0", sizeof inv.nvme[0].name);
+        strlcpy(inv.nvme[0].model, "TEST SSD", sizeof inv.nvme[0].model);
+        inv.nvme[0].flags = HWINFO_NVME_HEALTH;
+        inv.nvme[0].critical_warning = (1u << 2);
+        inv.nvme[0].available_spare = 100;
+        inv.nvme[0].spare_threshold = 10;
+        inv.nvme[0].media_errors = 12;
+        inv.nvme[0].composite_temp_k = 318;
+        strlcpy(inv.nvme[1].name, "nvme1", sizeof inv.nvme[1].name);
+        inv.nvme[1].health_status = -EIO;
+        n = report_build_parts(&hand, &inv, "test", REPORT_DISKS, text, sizeof text);
+        CHECK(strstr(text, "FAILING") != NULL && strstr(text, "reliability degraded") != NULL &&
+              strstr(text, "Media errors:      12") != NULL && strstr(text, "45 C") != NULL,
+              "disk health: a failing disk");
+        CHECK(strstr(text, "nvme1") != NULL && strstr(text, "could not be read") != NULL,
+              "disk health: no report");
+        inv.nvme[0].critical_warning = 0;
+        inv.nvme[0].media_errors = 0;
+        n = report_build_parts(&hand, &inv, "test", REPORT_DISKS, text, sizeof text);
+        CHECK(strstr(text, "Verdict:           healthy") != NULL, "disk health: healthy");
+    }
     /* A red sensor makes it a problem. */
     hand.sensors[0].value = 104000;
     hand.sensors[0].status = (uint8_t)classify(&hand.sensors[0].range, UNIT_CELSIUS, true,

@@ -9,7 +9,7 @@
 #include "lib/string.h"
 
 static const char *const parts[] = {
-    "board", "drivers", "usb", "devices", "sensors", "watchdog", "interrupts", "all",
+    "board", "drivers", "usb", "devices", "disks", "sensors", "watchdog", "interrupts", "all",
 };
 
 bool shell_hw_part_known(const char *part)
