@@ -364,7 +364,8 @@ understand all of it.
   scaling, round-trip timing and back-off (RFC 6298), fast retransmit and
   NewReno recovery, slow start, Nagle, delayed ACKs, zero-window probes,
   keepalive, RFC 5961 challenge ACKs, bounded buffers and a SYN-flood-proof
-  backlog; **UDP**; a loopback interface (127.0.0.1). Programs get
+  backlog (SYN cookies when it is full, a share per remote address, small
+  buffers until a connection is accepted); **UDP**; a loopback interface (127.0.0.1). Programs get
   **sockets** - handles that work with `handle_wait` - through
   `SYS_SOCKET` (`src/abi/socket.h`), a BSD-style layer (`sockets.h`:
   `tcp_connect("example.org", 80, 5000)`) and a **DNS resolver** in the
@@ -778,7 +779,7 @@ Read the files in the order the computer runs them:
 | 152 | `src/mm/leakcheck.c`, `src/mm/vmm.c` (`unlink_empty_tables`) | **Proving nothing leaks:** waiting for asynchronous clean-up, caches that look like leaks, freeing kernel page tables safely |
 | 153 | `src/lib/string.c`, `tests/host/string_test.c` | **A fast memcpy:** why `rep movsb` is slow under emulation, overlapping moves for short sizes, memmove in both directions, testing against a reference on the build machine |
 | 154 | `src/net/firewall.h`, `firewall.c`, `src/abi/net.h` (THE FIREWALL), `user/programs/firewall.c` | **A firewall:** default deny, and why replies still get in; a leaf lock any layer may take; rules kept in a file written atomically and read back safely; silent drops; root-only changes checked before a pointer is touched |
-| 155 | `src/net/udp.c`, `tcp.c` (half-open eviction, out-of-window ACKs), `tcp_out.c` (reset limit), `socket.c` (per-account limit) | **Limits against strangers:** every queue counted in bytes and in entries, rate limits that keep us from flooding others, evicting the oldest half-open connection instead of refusing everyone |
+| 155 | `src/net/udp.c`, `tcp.c` (SYN cookies, per-address shares, out-of-window ACKs), `tcp_out.c` (reset limit), `socket.c` (per-account limit, buffers grown at accept) | **Limits against strangers:** every queue counted in bytes and in entries, rate limits that keep us from flooding others, SYN cookies instead of refusing everyone when the queue is full, and nothing big kept for a stranger until a program accepts it |
 | 156 | `tools/fuzz/net/driver.c`, `shim.c`, `fuzz_tcp.c`, `fuzz.mk` | **Fuzzing the kernel on the host:** a coverage-guided mutation fuzzer in under 400 lines; the kernel's network code compiled unchanged with the sanitizers around a small fake kernel; following sequence numbers so random input gets past a TCP handshake |
 | 157 | `src/drivers/timer.c`, `timer_test.c`, `src/lib/time_test.c` (the RTC test) | **A clock that can't lose time:** reading a counter instead of counting interrupts; widening narrow counters; a seqlock so other CPUs never see half a change; never going backwards on any CPU; measuring a rate under emulation's noise with bracketed readings and a median; a test that holds interrupts off on every CPU and compares with the RTC |
 | 158 | `src/arch/x86_64/tsc.h`, `tsc.c` | **The time-stamp counter:** what "invariant" promises, where CPUID and hypervisors state its rate, and a two-CPU hand-shake that measures how far apart two cores' counters are |
@@ -1578,8 +1579,10 @@ pulls the cable out.
 TCP is tested segment by segment: a test tap catches what the stack
 sends to two documentation networks, and the test answers like a peer
 would - handshakes (also simultaneous), resets that must hit the exact
-sequence number, a SYN flood against a small backlog, zero windows,
-full buffers, retransmission with back-off, fast retransmit - and over a
+sequence number, a SYN flood against a small backlog (SYN cookies, and a
+real client still getting in), zero windows, full buffers, retransmission
+with back-off, fast retransmit, timers minutes long run in an instant on
+a test clock - and over a
 "lossy link" between two sockets that drops, doubles and reorders
 packets while 300 KB must still arrive intact. Fragment reassembly,
 DNS answers built to hurt (pointer loops, forged records) and garbage

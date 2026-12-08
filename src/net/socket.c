@@ -27,7 +27,10 @@
  * SOCKETS_MAX, and an account's sockets against SOCKETS_PER_USER (root's
  * only against SOCKETS_MAX): a program can't use up the kernel's memory
  * by opening connections, nor one account all the sockets (-ENOBUFS).
- * A connection a listener accepts counts for the listener's account.
+ * A connection a listener accepts counts for the listener's account -
+ * from the accept on: before that the network made it, not the account,
+ * and TCP keeps it small (4 KiB buffers each way, grown here at accept;
+ * tcp.c, WHAT A CHILD COSTS).
  */
 #include "net/inet.h"
 #include "net/net.h"
@@ -111,7 +114,8 @@ static void sock_destroy(struct kobject *object)
     KASSERT(!s->in_table);
     udp_release(s);
     sock_free_buffers(s);
-    user_uncharge(s->uid);
+    if (s->uid_charged)
+        user_uncharge(s->uid);
     kfree(s);
     __atomic_fetch_sub(&sockets_alive, 1, __ATOMIC_RELAXED);
 }
@@ -289,16 +293,16 @@ void sock_uncharge(uint32_t bytes)
     __atomic_fetch_sub(&memory_used, bytes, __ATOMIC_RELAXED);
 }
 
-int sock_alloc_buffers(struct sock *s)
+int sock_alloc_buffers_sized(struct sock *s, uint32_t send, uint32_t receive)
 {
     struct tcp_conn *c = &s->tcp;
     if (c->sbuf != NULL)
         return 0;
-    uint32_t bytes = s->sndbuf_size + s->rcvbuf_size;
+    uint32_t bytes = send + receive;
     if (!sock_charge(bytes))
         return -ENOBUFS;
-    c->sbuf = kmalloc(s->sndbuf_size);
-    c->rbuf = kmalloc(s->rcvbuf_size);
+    c->sbuf = kmalloc(send);
+    c->rbuf = kmalloc(receive);
     if (c->sbuf == NULL || c->rbuf == NULL) {
         kfree(c->sbuf);
         kfree(c->rbuf);
@@ -307,9 +311,66 @@ int sock_alloc_buffers(struct sock *s)
         return -ENOBUFS;
     }
     s->charged = bytes;
-    c->sbuf_size = s->sndbuf_size;
-    c->rbuf_size = s->rcvbuf_size;
+    c->sbuf_size = send;
+    c->rbuf_size = receive;
     return 0;
+}
+
+int sock_alloc_buffers(struct sock *s)
+{
+    return sock_alloc_buffers_sized(s, s->sndbuf_size, s->rcvbuf_size);
+}
+
+/* `length` bytes of a ring of `size` from `head`, to the start of `to`. */
+static void unwrap(uint8_t *to, const uint8_t *ring, uint32_t size, uint32_t head,
+                   uint32_t length)
+{
+    uint32_t first = size - head < length ? size - head : length;
+    memcpy(to, ring + head, first);
+    memcpy(to + first, ring, length - first);
+}
+
+/* At accept (inet_lock held): the small buffers of a connection nobody
+ * had accepted (K154) become the socket's own sizes. Both rings are
+ * copied unwrapped - the whole receive ring, so the pieces that came out
+ * of order keep their places after the in-order data. */
+int sock_grow_buffers(struct sock *s)
+{
+    struct tcp_conn *c = &s->tcp;
+    if (c->sbuf == NULL)
+        return 0;
+    uint32_t send = s->sndbuf_size > c->sbuf_size ? s->sndbuf_size : c->sbuf_size;
+    uint32_t receive = s->rcvbuf_size > c->rbuf_size ? s->rcvbuf_size : c->rbuf_size;
+    if (send == c->sbuf_size && receive == c->rbuf_size)
+        return 0;
+    uint32_t more = (send - c->sbuf_size) + (receive - c->rbuf_size);
+    uint8_t *sbuf = NULL, *rbuf = NULL;
+    if (!sock_charge(more))
+        goto stay_small;
+    sbuf = kmalloc(send);
+    rbuf = kmalloc(receive);
+    if (sbuf == NULL || rbuf == NULL) {
+        kfree(sbuf);
+        kfree(rbuf);
+        sock_uncharge(more);
+        goto stay_small;
+    }
+    unwrap(sbuf, c->sbuf, c->sbuf_size, c->sbuf_head, c->sbuf_len);
+    unwrap(rbuf, c->rbuf, c->rbuf_size, c->rbuf_head, c->rbuf_size);
+    kfree(c->sbuf);
+    kfree(c->rbuf);
+    c->sbuf = sbuf;
+    c->rbuf = rbuf;
+    c->sbuf_head = c->rbuf_head = 0;
+    c->sbuf_size = send;
+    c->rbuf_size = receive;
+    s->charged += more;
+    return 0;
+stay_small:
+    /* It works with what it has; the options say so. */
+    s->sndbuf_size = c->sbuf_size;
+    s->rcvbuf_size = c->rbuf_size;
+    return -ENOBUFS;
 }
 
 void sock_free_buffers(struct sock *s)
@@ -328,20 +389,21 @@ void sock_free_buffers(struct sock *s)
 /* --------------------------------------------------------- creating -- */
 
 /* A new socket for account `uid`: NULL when there is no memory, or the
- * system or the account has as many sockets as it may. */
-static struct sock *sock_alloc(uint32_t type, uint32_t uid)
+ * system or (if `charge`) the account has as many sockets as it may. */
+static struct sock *sock_alloc(uint32_t type, uint32_t uid, bool charge)
 {
     if (__atomic_add_fetch(&sockets_alive, 1, __ATOMIC_RELAXED) > SOCKETS_MAX) {
         __atomic_fetch_sub(&sockets_alive, 1, __ATOMIC_RELAXED);
         return NULL;
     }
-    if (!user_charge(uid)) {
+    if (charge && !user_charge(uid)) {
         __atomic_fetch_sub(&sockets_alive, 1, __ATOMIC_RELAXED);
         return NULL;
     }
     struct sock *s = kzalloc(sizeof *s);
     if (s == NULL) {
-        user_uncharge(uid);
+        if (charge)
+            user_uncharge(uid);
         __atomic_fetch_sub(&sockets_alive, 1, __ATOMIC_RELAXED);
         return NULL;
     }
@@ -354,6 +416,7 @@ static struct sock *sock_alloc(uint32_t type, uint32_t uid)
     s->rcvbuf_size = type == SOCKET_STREAM ? SOCKET_BUFFER_DEFAULT : UDP_QUEUE_DEFAULT;
     s->sndbuf_size = SOCKET_BUFFER_DEFAULT;
     s->uid = uid;
+    s->uid_charged = charge;
     struct process *p = process_current();
     s->pid = p != NULL ? p->pid : 0;
     tcp_init_conn(s);
@@ -365,7 +428,7 @@ int sock_create(uint32_t type, struct sock **out)
     if (type != SOCKET_STREAM && type != SOCKET_DATAGRAM)
         return -EINVAL;
     struct cred me = cred_current();
-    struct sock *s = sock_alloc(type, me.uid);
+    struct sock *s = sock_alloc(type, me.uid, true);
     if (s == NULL)
         return -ENOBUFS;
     *out = s;
@@ -373,10 +436,12 @@ int sock_create(uint32_t type, struct sock **out)
 }
 
 /* A connection a listener received: like its parent, not in a program's
- * hands yet (inet_lock held). */
+ * hands yet (inet_lock held). It counts against the listener's account
+ * only once accepted (sock_accept): until then the network makes them,
+ * not the account, and TCP bounds how many (K154). */
 struct sock *sock_new_child(struct sock *listener)
 {
-    struct sock *s = sock_alloc(SOCKET_STREAM, listener->uid);
+    struct sock *s = sock_alloc(SOCKET_STREAM, listener->uid, false);
     if (s == NULL)
         return NULL;
     s->pid = 0;
@@ -516,6 +581,16 @@ int sock_accept(struct sock *s, struct sock **out)
             struct sock *child = list_entry(node, struct sock, tcp.child_node);
             c->ready_count--;
             child->tcp.parent = NULL;
+            child->tcp.t_accept = 0;
+            /* Now it is the account's, and gets its full buffers. */
+            if (!user_charge(child->uid)) {
+                tcp_abort(child, 0);
+                err = -ENOBUFS;
+                break;
+            }
+            child->uid_charged = true;
+            sock_grow_buffers(child);
+            tcp_send_window_update(child);
             struct process *p = process_current();
             child->pid = p != NULL ? p->pid : 0;
             kobject_get(&child->object);        /* the caller's */

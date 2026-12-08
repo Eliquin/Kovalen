@@ -33,20 +33,34 @@
  * TIMERS (about every 10 ms, on the inet thread): retransmission (RFC
  * 6298: RTO from the smoothed RTT, doubling on every expiry; Karn: no
  * RTT samples from retransmitted segments), delayed ACK (40 ms; every
- * second full segment is ACKed at once), persist (zero window), keepalive
- * and TIME_WAIT.
+ * second full segment is ACKed at once), persist (zero window), keepalive,
+ * TIME_WAIT and a child idle with nobody to accept it. Their clock is
+ * tcp_now(): uptime, or a kernel test's clock (inet.h, K36).
  *
- * SYN FLOODS. A listener keeps at most its backlog of children, and the
- * system TCP_HALF_OPEN_MAX half-open ones; when a listener's queue is
- * full of half-open connections the oldest gives way, so a flood of fake
- * SYNs slows real clients down but doesn't lock them out. Half-open
- * children have no buffers yet: they cost a few hundred bytes each.
+ * SYN FLOODS. A listener keeps at most its backlog of children, the
+ * system TCP_HALF_OPEN_MAX half-open ones, and one remote address at most
+ * TCP_PER_REMOTE_MAX children of a listener. A SYN that finds no room
+ * gets a SYN COOKIE (below): a SYN-ACK whose sequence number proves, when
+ * the client's ACK comes back, that we sent it. So a flood of fake SYNs,
+ * which never answer, costs nothing and pushes nobody out, and a real
+ * client gets in however many there are. A proven client that then
+ * finds the queue full makes the oldest half-open connection give way
+ * (its listener's, or any listener's when the system is out of sockets).
+ *
+ * WHAT A CHILD COSTS (K154). Half-open: no buffers, a few hundred bytes,
+ * and nothing against the listener's account - SOCKETS_PER_USER counts
+ * it only once accepted, so a flood can't use up the account's sockets.
+ * Established but not accepted yet: TCP_UNACCEPTED_BUFFER each way (8
+ * KiB, not the socket's 256 KiB), grown at accept (socket.c); left idle
+ * and unaccepted for TCP_UNACCEPTED_IDLE_MS, it is reset.
  */
 #include "net/inet.h"
 #include "net/net.h"
 #include "net/firewall.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
+#include "lib/sha256.h"
+#include "lib/random.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 
@@ -158,7 +172,7 @@ void tcp_enter_closed(struct sock *s, int error)
     struct tcp_conn *c = &s->tcp;
     unlink_child(s);                            /* (before the state changes) */
     c->state = SOCKET_STATE_CLOSED;
-    c->t_rexmt = c->t_delack = c->t_persist = c->t_keep = c->t_2msl = 0;
+    c->t_rexmt = c->t_delack = c->t_persist = c->t_keep = c->t_2msl = c->t_accept = 0;
     if (error != 0)
         s->error = error;
     if (s->user_closed)
@@ -171,7 +185,7 @@ void tcp_enter_time_wait(struct sock *s)
 {
     struct tcp_conn *c = &s->tcp;
     c->state = SOCKET_STATE_TIME_WAIT;
-    c->t_rexmt = c->t_persist = c->t_keep = c->t_delack = 0;
+    c->t_rexmt = c->t_persist = c->t_keep = c->t_delack = c->t_accept = 0;
     tcp_set_timer(s, &c->t_2msl, 2ull * tcp_msl_ms);
     if (s->user_closed)
         sock_free_buffers(s);
@@ -281,14 +295,215 @@ static struct sock *oldest_half_open(void)
     return oldest;
 }
 
-/* A SYN to a listener: a half-open child, answered with SYN-ACK. */
+/* How many of a listener's children come from `remote`: half-open, and
+ * established (proven: the address is real) but not accepted yet. This
+ * machine's own programs (loopback) are not strangers: never counted. */
+static void count_from(struct sock *l, uint32_t remote, uint32_t *half, uint32_t *proven)
+{
+    *half = *proven = 0;
+    if (ip_is_local(remote))
+        return;
+    list_for_each(node, &l->tcp.half_open)
+        if (list_entry(node, struct sock, tcp.child_node)->remote_address == remote)
+            (*half)++;
+    list_for_each(node, &l->tcp.ready)
+        if (list_entry(node, struct sock, tcp.child_node)->remote_address == remote)
+            (*proven)++;
+}
+
+/* -------------------------------------------------------- SYN cookies --
+ *
+ * When there is no room for a half-open connection, the SYN-ACK's
+ * sequence number carries what we would have kept (Bernstein's SYN
+ * cookies, much as Linux makes them), and nothing is kept:
+ *
+ *   bits 31-27  the period (TCP_COOKIE_PERIOD_MS) it was made in, mod 32
+ *   bits 26-24  the client's MSS, as an index into cookie_mss[]
+ *   bits 23-0   HMAC-SHA256(the period's key; our address and port, the
+ *               client's address, port and initial sequence number, the
+ *               period), cut to 24 bits
+ *
+ * The client's ACK acknowledges cookie + 1 and carries its ISN + 1, so
+ * both come back: the hash proves we made the cookie, the period that it
+ * is fresh. A cookie is good in the period it was made and the next (64
+ * to 128 s). Each period has its own key from the kernel's random source,
+ * and only the last two are kept, so an older cookie fails for want of
+ * its key. Cookies are looked at only while we have sent some lately;
+ * otherwise an ACK to a listener gets its reset as before. A blind
+ * attacker must guess 24 bits per try, and a wrong guess earns a reset
+ * at most (rate limited).
+ *
+ * WHAT IS LOST. Of the SYN's options only the MSS is kept, rounded down
+ * to one of eight sizes. No window scaling for such a connection (its
+ * windows stay below 64 KiB each way), so the SYN-ACK doesn't offer it.
+ * The stack does neither SACK nor timestamps, so nothing else is lost.
+ * And cookies are used only when there is no room: normally a half-open
+ * child is made and every option honoured. */
+static const uint16_t cookie_mss[8] = { 536, 1200, 1360, 1400, 1440, 1460, 8960, 16344 };
+
+static struct cookie_key {
+    uint64_t period;
+    bool     set;
+    uint8_t  key[32];
+} cookie_keys[2];                               /* by period & 1; inet_lock */
+static uint64_t cookie_sent_ms;                 /* the last one; 0: never */
+
+/* The key of `period`: NULL if it is gone or was never made (made now
+ * if `make`). */
+static const uint8_t *cookie_key(uint64_t period, bool make)
+{
+    struct cookie_key *k = &cookie_keys[period & 1];
+    if (k->set && k->period == period)
+        return k->key;
+    if (!make)
+        return NULL;
+    random_bytes(k->key, sizeof k->key);
+    k->period = period;
+    k->set = true;
+    return k->key;
+}
+
+static uint32_t cookie_hash(const uint8_t *key, const struct segment *seg, uint32_t irs,
+                            uint64_t period)
+{
+    uint8_t message[20], hash[SHA256_SIZE];
+    put_be32(message, seg->destination);
+    put_be16(message + 4, seg->destination_port);
+    put_be32(message + 6, seg->source);
+    put_be16(message + 10, seg->source_port);
+    put_be32(message + 12, irs);
+    put_be32(message + 16, (uint32_t)period);
+    hmac_sha256(key, 32, message, sizeof message, hash);
+    return be32(hash) & 0xFFFFFF;
+}
+
+/* Answer the SYN `seg` with a cookie (`mtu`: the route's). */
+static void send_cookie(struct sock *l, const struct segment *seg, uint32_t mtu)
+{
+    uint64_t now = tcp_now();
+    uint64_t period = now / TCP_COOKIE_PERIOD_MS;
+    uint16_t mss = seg->mss != 0 ? seg->mss : TCP_DEFAULT_MSS;
+    uint32_t index = 0;
+    while (index < 7 && cookie_mss[index + 1] <= mss)
+        index++;
+    uint32_t cookie = (uint32_t)(period & 31) << 27 | index << 24 |
+                      cookie_hash(cookie_key(period, true), seg, seg->seq, period);
+    tcp_send_syn_cookie(seg->destination, seg->destination_port, seg->source,
+                        seg->source_port, cookie, seg->seq + 1,
+                        (uint16_t)min32(l->rcvbuf_size, TCP_UNACCEPTED_BUFFER),
+                        (uint16_t)min32(mtu - IP_HEADER - TCP_HEADER, 65535));
+    cookie_sent_ms = now != 0 ? now : 1;
+    tcp_stats.cookies_sent++;
+}
+
+/* Does the ACK `seg` answer a cookie of ours? Its MSS in *mss. */
+static bool cookie_valid(const struct segment *seg, uint16_t *mss)
+{
+    uint64_t now = tcp_now();
+    if (cookie_sent_ms == 0 || now - cookie_sent_ms >= 2ull * TCP_COOKIE_PERIOD_MS)
+        return false;
+    uint32_t cookie = seg->ack - 1;
+    uint64_t period = now / TCP_COOKIE_PERIOD_MS;
+    if ((cookie >> 27) != (period & 31)) {
+        if (period == 0 || (cookie >> 27) != ((period - 1) & 31))
+            return false;
+        period--;
+    }
+    const uint8_t *key = cookie_key(period, false);
+    if (key == NULL || (cookie & 0xFFFFFF) != cookie_hash(key, seg, seg->seq - 1, period))
+        return false;
+    *mss = cookie_mss[(cookie >> 24) & 7];
+    return true;
+}
+
+static void synchronized_input(struct sock *s, const struct segment *seg);
+
+/* A cookie came back: the connection its SYN would have made is made
+ * now and handed the ACK (which may carry data). False: not a cookie. */
+static bool cookie_ack(struct sock *l, const struct segment *seg)
+{
+    struct tcp_conn *lc = &l->tcp;
+    uint16_t mss;
+    if (!cookie_valid(seg, &mss)) {
+        if (cookie_sent_ms != 0)
+            tcp_stats.cookies_refused++;
+        return false;
+    }
+    tcp_stats.cookies_accepted++;
+    uint32_t half, proven;
+    count_from(l, seg->source, &half, &proven);
+    if (lc->ready_count >= lc->backlog || proven >= TCP_PER_REMOTE_MAX) {
+        /* No room for it even now: dropped, as its SYN would have been.
+         * The client sends this ACK (or its first data, with the same
+         * sequence number) again, and may find room then. */
+        tcp_stats.syn_dropped++;
+        if (proven >= TCP_PER_REMOTE_MAX)
+            tcp_stats.remote_limited++;
+        return true;
+    }
+    /* A proven client before the unproven: the oldest half-open one gives
+     * way - of this listener when its queue is full... */
+    if (lc->half_open_count + lc->ready_count >= lc->backlog && lc->half_open_count > 0)
+        tcp_enter_closed(list_entry(lc->half_open.next, struct sock, tcp.child_node), 0);
+    uint32_t source, mtu;
+    if (ip_route(seg->source, &source, &mtu) < 0)
+        return true;
+    struct sock *child = sock_new_child(l);
+    if (child == NULL) {
+        /* ...or of any listener, when the system is out of sockets. */
+        struct sock *oldest = oldest_half_open();
+        if (oldest != NULL) {
+            tcp_enter_closed(oldest, 0);
+            child = sock_new_child(l);
+        }
+    }
+    if (child == NULL) {
+        tcp_stats.syn_dropped++;
+        return true;
+    }
+    struct tcp_conn *c = &child->tcp;
+    uint32_t cookie = seg->ack - 1;
+    child->local_address = seg->destination;
+    child->remote_address = seg->source;
+    child->remote_port = seg->source_port;
+    child->mtu = mtu;
+    tcp_prepare(child);
+    /* As if its SYN had made it and our SYN-ACK had just gone out. */
+    c->iss = c->snd_una = c->recover = cookie;
+    c->snd_nxt = c->snd_max = c->sbuf_seq = cookie + 1;
+    c->irs = seg->seq - 1;
+    c->rcv_nxt = seg->seq;
+    c->rcv_adv = c->rcv_nxt + min32(l->rcvbuf_size, TCP_UNACCEPTED_BUFFER);
+    c->peer_mss = mss;
+    c->ws_ok = c->syn_ws = false;               /* not in the cookie: see above */
+    c->snd_wscale = c->rcv_wscale = 0;
+    c->snd_wnd = c->max_snd_wnd = seg->window;
+    c->snd_wl1 = seg->seq - 1;
+    c->snd_wl2 = cookie;
+    c->state = SOCKET_STATE_SYN_RECEIVED;
+    c->parent = l;
+    c->last_receive_ms = tcp_now();
+    list_push_back(&lc->half_open, &c->child_node);
+    lc->half_open_count++;
+    half_open_total++;
+    sock_table_add(child);
+    tcp_stats.passive_opens++;
+    synchronized_input(child, seg);             /* completes the handshake */
+    kobject_put(&child->object);                /* the table holds it */
+    return true;
+}
+
+/* A segment to a listener. A SYN makes a half-open child, answered with
+ * SYN-ACK - or, with no room for one, gets a SYN cookie; an ACK may be a
+ * cookie coming back. */
 static void listen_input(struct sock *l, const struct segment *seg)
 {
     struct tcp_conn *lc = &l->tcp;
     if (seg->flags & TCP_RST)
         return;
     if (seg->flags & TCP_ACK) {
-        tcp_send_reset(seg->source, seg->destination, seg->raw, seg->raw_length);
+        if ((seg->flags & TCP_SYN) || !cookie_ack(l, seg))
+            tcp_send_reset(seg->source, seg->destination, seg->raw, seg->raw_length);
         return;
     }
     if (!(seg->flags & TCP_SYN))
@@ -297,30 +512,26 @@ static void listen_input(struct sock *l, const struct segment *seg)
         tcp_stats.syn_dropped++;                /* nobody accepts: no room */
         return;
     }
-    if (lc->half_open_count + lc->ready_count >= lc->backlog) {
-        if (lc->half_open_count == 0) {
-            tcp_stats.syn_dropped++;
-            return;
-        }
-        /* Full of half-open ones (a flood?): the oldest gives way. */
-        tcp_stats.syn_dropped++;
-        tcp_enter_closed(list_entry(lc->half_open.next, struct sock, tcp.child_node), 0);
-    } else if (half_open_total >= TCP_HALF_OPEN_MAX) {
-        /* The whole system is full of half-open connections: the oldest
-         * one of ANY listener gives way - so a flood against one port
-         * can't lock every other listener out. */
-        struct sock *oldest = oldest_half_open();
-        tcp_stats.syn_dropped++;
-        if (oldest == NULL)
-            return;
-        tcp_enter_closed(oldest, 0);
+    uint32_t half, proven;
+    count_from(l, seg->source, &half, &proven);
+    if (proven >= TCP_PER_REMOTE_MAX) {
+        tcp_stats.syn_dropped++;                /* it has enough waiting already */
+        tcp_stats.remote_limited++;
+        return;
     }
     uint32_t source, mtu;
     if (ip_route(seg->source, &source, &mtu) < 0)
         return;
-    struct sock *child = sock_new_child(l);
+    /* No room for another half-open one - the listener's queue, the
+     * system's, or this address's share is full (a flood?), or no socket
+     * can be had: a cookie. A flood of those costs nothing and pushes
+     * nobody out; the SYN's sender can't take what is ours to keep from
+     * the listener's account either, as no socket is made. */
+    bool full = lc->half_open_count + lc->ready_count >= lc->backlog ||
+                half_open_total >= TCP_HALF_OPEN_MAX || half + proven >= TCP_PER_REMOTE_MAX;
+    struct sock *child = full ? NULL : sock_new_child(l);
     if (child == NULL) {
-        tcp_stats.syn_dropped++;
+        send_cookie(l, seg, mtu);
         return;
     }
     struct tcp_conn *c = &child->tcp;
@@ -342,7 +553,7 @@ static void listen_input(struct sock *l, const struct segment *seg)
     c->snd_wl2 = c->iss;
     c->state = SOCKET_STATE_SYN_RECEIVED;
     c->parent = l;
-    c->last_receive_ms = timer_uptime_ms();     /* its age, for oldest_half_open */
+    c->last_receive_ms = tcp_now();             /* its age, for oldest_half_open */
     list_push_back(&lc->half_open, &c->child_node);
     lc->half_open_count++;
     half_open_total++;
@@ -382,7 +593,7 @@ static void syn_sent_input(struct sock *s, const struct segment *seg)
     if (ack) {
         c->snd_una = seg->ack;
         if (c->timing && SEQ_GT(seg->ack, c->timed_seq)) {
-            uint32_t r = (uint32_t)(timer_uptime_ms() - c->timed_at);
+            uint32_t r = (uint32_t)(tcp_now() - c->timed_at);
             c->srtt8 = max32(r, 1) << 3;
             c->rttvar4 = max32(r, 1) << 1;
             c->rto = max32(c->srtt8 / 8 + c->rttvar4, TCP_RTO_MIN);
@@ -425,7 +636,7 @@ static void rtt_sample(struct tcp_conn *c, uint32_t r)
 
 static bool challenge_allowed(struct tcp_conn *c)
 {
-    uint64_t now = timer_uptime_ms();
+    uint64_t now = tcp_now();
     if (now - c->challenge_start >= 1000) {
         c->challenge_start = now;
         c->challenges = 0;
@@ -447,7 +658,7 @@ static void challenge_ack(struct sock *s)
 static void out_of_window_ack(struct sock *s)
 {
     struct tcp_conn *c = &s->tcp;
-    uint64_t now = timer_uptime_ms();
+    uint64_t now = tcp_now();
     if (c->oow_start == 0 || now - c->oow_start >= 1000) {
         c->oow_start = now;
         c->oow_acks = 0;
@@ -529,7 +740,7 @@ static bool process_ack(struct sock *s, const struct segment *seg)
     if (SEQ_GT(ack, c->snd_una)) {
         uint32_t acked = ack - c->snd_una;
         if (c->timing && SEQ_GT(ack, c->timed_seq)) {
-            rtt_sample(c, (uint32_t)(timer_uptime_ms() - c->timed_at));
+            rtt_sample(c, (uint32_t)(tcp_now() - c->timed_at));
             c->timing = false;
         }
         if (SEQ_GT(ack, c->sbuf_seq)) {
@@ -756,12 +967,17 @@ static bool complete_handshake(struct sock *s, const struct segment *seg)
         tcp_send_reset(seg->source, seg->destination, seg->raw, seg->raw_length);
         return false;
     }
-    if (sock_alloc_buffers(s) < 0) {
+    /* A listener's child: small buffers until a program accepts it. */
+    int err = c->parent != NULL
+            ? sock_alloc_buffers_sized(s, min32(s->sndbuf_size, TCP_UNACCEPTED_BUFFER),
+                                       min32(s->rcvbuf_size, TCP_UNACCEPTED_BUFFER))
+            : sock_alloc_buffers(s);
+    if (err < 0) {
         tcp_abort(s, -ENOBUFS);                 /* no memory: refuse politely */
         return false;
     }
     if (c->timing && SEQ_GT(seg->ack, c->timed_seq))
-        rtt_sample(c, (uint32_t)(timer_uptime_ms() - c->timed_at));
+        rtt_sample(c, (uint32_t)(tcp_now() - c->timed_at));
     c->timing = false;
     c->snd_una = seg->ack;
     c->snd_wnd = (uint32_t)seg->window << (c->ws_ok ? c->snd_wscale : 0);
@@ -776,6 +992,7 @@ static bool complete_handshake(struct sock *s, const struct segment *seg)
         half_open_total--;
         list_push_back(&parent->tcp.ready, &c->child_node);
         parent->tcp.ready_count++;
+        tcp_set_timer(s, &c->t_accept, TCP_UNACCEPTED_IDLE_MS);
         sock_wake(parent);
     }
     sock_wake(s);
@@ -828,8 +1045,10 @@ static void synchronized_input(struct sock *s, const struct segment *seg)
     }
     if (!(seg->flags & TCP_ACK))
         return;
-    c->last_receive_ms = timer_uptime_ms();
+    c->last_receive_ms = tcp_now();
     c->keep_probes = 0;
+    if (c->t_accept != 0)                       /* not accepted yet, but not idle */
+        tcp_set_timer(s, &c->t_accept, TCP_UNACCEPTED_IDLE_MS);
     if (s->keepalive && c->state == SOCKET_STATE_ESTABLISHED)
         tcp_set_timer(s, &c->t_keep, tcp_keepalive_idle_ms);
     if (c->state == SOCKET_STATE_SYN_RECEIVED && !complete_handshake(s, seg))
@@ -982,6 +1201,11 @@ static void run_timers(struct sock *s, uint64_t now)
         tcp_enter_closed(s, 0);                 /* TIME_WAIT over, or FIN_WAIT_2 gave up */
         return;
     }
+    if (due(&c->t_accept, now) && c->parent != NULL) {
+        tcp_stats.unaccepted_timeouts++;        /* nobody wants it (K154) */
+        tcp_abort(s, -ETIMEDOUT);
+        return;
+    }
     if (due(&c->t_rexmt, now)) {
         retransmit_timeout(s);
         if (c->state == SOCKET_STATE_CLOSED)
@@ -1011,17 +1235,34 @@ static void run_timers(struct sock *s, uint64_t now)
 
 static uint64_t earliest(const struct tcp_conn *c, uint64_t next)
 {
-    const uint64_t timers[] = { c->t_rexmt, c->t_delack, c->t_persist, c->t_keep, c->t_2msl };
+    const uint64_t timers[] = { c->t_rexmt, c->t_delack, c->t_persist, c->t_keep, c->t_2msl,
+                                c->t_accept };
     for (size_t i = 0; i < sizeof timers / sizeof timers[0]; i++)
         if (timers[i] != 0 && timers[i] < next)
             next = timers[i];
     return next;
 }
 
+/* ---------------------------------------------------------- the clock -- */
+
+/* The test clock (inet.h, K36): 0 = TCP runs on uptime. */
+static uint64_t test_now;
+
+uint64_t tcp_now(void)
+{
+    uint64_t t = __atomic_load_n(&test_now, __ATOMIC_ACQUIRE);
+    return t != 0 ? t : timer_uptime_ms();
+}
+
 uint64_t tcp_timers(uint64_t now_ms)
 {
     uint64_t next = UINT64_MAX;
     uint64_t flags = spin_lock_irqsave(&inet_lock);
+    /* Under a test clock the inet thread's uptime means nothing: TCP's
+     * time is where the test has put it. */
+    uint64_t frozen = __atomic_load_n(&test_now, __ATOMIC_ACQUIRE);
+    if (frozen != 0)
+        now_ms = frozen;
     /* Each socket is held while its timers run: running them may take
      * it (and only it) out of the table. */
     list_for_each_safe(node, &sock_table) {
@@ -1036,4 +1277,51 @@ uint64_t tcp_timers(uint64_t now_ms)
     }
     spin_unlock_irqrestore(&inet_lock, flags);
     return next;
+}
+
+void tcp_test_clock_start(void)
+{
+    uint64_t now = timer_uptime_ms();
+    __atomic_store_n(&test_now, now != 0 ? now : 1, __ATOMIC_RELEASE);
+}
+
+/* Steps to each timer that comes due on the way, so the timer a running
+ * one sets (the next probe, with its back-off) runs in its turn. */
+void tcp_test_clock_advance(uint64_t ms)
+{
+    uint64_t target = __atomic_load_n(&test_now, __ATOMIC_ACQUIRE) + ms;
+    for (;;) {
+        uint64_t now = __atomic_load_n(&test_now, __ATOMIC_ACQUIRE);
+        uint64_t next = tcp_timers(now);
+        if (next > target)
+            break;
+        __atomic_store_n(&test_now, next > now ? next : now + 1, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&test_now, target, __ATOMIC_RELEASE);
+    tcp_timers(target);
+}
+
+void tcp_test_clock_stop(void)
+{
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    uint64_t was = __atomic_load_n(&test_now, __ATOMIC_ACQUIRE);
+    uint64_t now = timer_uptime_ms();
+    if (was == 0) {
+        spin_unlock_irqrestore(&inet_lock, flags);
+        return;                                 /* (it wasn't running) */
+    }
+    list_for_each(node, &sock_table) {
+        struct sock *s = list_entry(node, struct sock, node);
+        if (s->type != SOCKET_STREAM)
+            continue;
+        struct tcp_conn *c = &s->tcp;
+        uint64_t *timers[] = { &c->t_rexmt, &c->t_delack, &c->t_persist, &c->t_keep,
+                               &c->t_2msl, &c->t_accept };
+        for (size_t i = 0; i < sizeof timers / sizeof timers[0]; i++)
+            if (*timers[i] != 0)
+                *timers[i] = now + (*timers[i] > was ? *timers[i] - was : 1);
+    }
+    __atomic_store_n(&test_now, 0, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&inet_lock, flags);
+    ip_kick();
 }
