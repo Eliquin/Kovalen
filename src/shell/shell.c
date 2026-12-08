@@ -751,6 +751,9 @@ int shell_help_text(char *text, size_t size, bool root, const char *topic)
     else
         help_add(&o, "Commands that need root are not listed; root sees them, or "
                      "'sudo COMMAND' with root's password.\n");
+    /* The last line, the one still on the screen when the list is long. */
+    help_add(&o, "Longer than the screen? Shift+Page Up / Shift+Page Down scroll back "
+                 "and forth.\n");
     return 0;
 }
 

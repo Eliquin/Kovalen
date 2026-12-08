@@ -323,7 +323,9 @@ understand all of it.
   Home/End, Delete, a command history (Up/Down), **Tab
   completion** (commands, programs after `run`, files and folders; a
   second Tab lists the choices), **Ctrl+R** to search the history
-  backwards, Ctrl+L to clear the screen, and Ctrl+A / E / K / U / W
+  backwards, Ctrl+L to clear the screen, and Ctrl+A / E / K / U / W;
+  **Shift+Page Up/Down** (and the mouse wheel) scroll the console back
+  through the last 2000 lines that went off the screen
 - Drivers: a clock read from a counter that can't miss anything (the
   CPU's invariant TSC, calibrated against the HPET, the ACPI PM timer or
   the PIT and kept in step across CPUs, or the HPET or PM timer itself),
@@ -777,6 +779,7 @@ Read the files in the order the computer runs them:
 | 174 | `src/drivers/iommu/iommu_ir.h`, `iommu_ir.c`, `iommu.c` (interrupt remapping, the fault interrupt) | **Interrupt remapping:** why a device could otherwise interrupt any processor, the remapping table and its entries, the invalidation queue, switching it on only after a test interrupt came through |
 | 175 | `src/drivers/sensors/watchdog.h`, `watchdog.c`, `watchdog_test.c`, `src/sched/sched.c` (`thread_wait_snapshot`) | **A kernel watchdog that only watches:** edges of the throttle flags without clearing their sticky bits, corrected machine-check errors remembered instead of cleared, a soft lockup seen by the stuck CPU's own tick (counted in samples, not seconds), hung threads and the waits that only look hung, interrupt storms from per-vector counts; an interrupt-safe ring of events for the log, crash reports and the System Monitor |
 | 175a | `src/abi/file.h` (FILE LOCKS), `src/fs/lock.h`, `lock.c`, `src/fs/lock_test.c` | **File locks:** advisory locks held by an open file, not a program (why closing one handle must not drop another's locks); byte ranges split and merged so an open never conflicts with itself; every new record allocated before the spinlock; a cap per program and for the system; waits a signal or a kill ends without leaving anything behind; finding a deadlock by following who waits for whom |
+| 175b | `src/drivers/scrollback.h`, `scrollback.c`, `scrollback_test.c`, `src/drivers/screen.c` (scrollback), `src/input/tty.c` (the scroll keys) | **Scrollback:** remembering text instead of pixels - a grid of cells kept by every drawing path, a ring of lines that scrolled away, the history drawn on the screen only while the back buffer keeps the live picture, so going back (and a panic) never needs the history |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -818,7 +821,14 @@ different, type `keymap` to see the choices and e.g. `keymap de` (also `uk`,
 
 In the shell, **Up/Down** bring back earlier commands, **Left/Right**,
 **Home/End**, **Backspace/Delete** edit the line, and **Ctrl+C** stops the
-program running in the foreground. If a program that took over the keyboard
+program running in the foreground. Output longer than the screen (`help`,
+`log`) can be read back: **Shift+Page Up** / **Shift+Page Down** scroll the
+console by half a screen through the last 2000 lines that went off the top
+(the boot messages too, and what `clear` cleared), **Shift+Home** jumps to
+the oldest, **Shift+End** back to the bottom; the mouse wheel scrolls
+three lines a step. A bar at the bottom says how far back you are; new
+output or any other key brings the screen back to the bottom (the key is
+typed as usual). If a program that took over the keyboard
 ever hangs, **Ctrl+Alt+Backspace** takes the keyboard back (then Ctrl+C).
 
 **The desktop** starts by itself after the boot. Double-click an icon or use

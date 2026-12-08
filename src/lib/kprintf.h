@@ -54,6 +54,18 @@ void console_write_line(const char *screen_text, size_t screen_length,
 /* The mouse pointer moved to pixel (x, y): draw it there as soon as the
  * console is free. Safe in interrupt handlers. */
 void console_pointer_moved(int64_t x, int64_t y);
+
+/* Scroll the screen's text `lines` back (> 0) or forward (< 0) through
+ * the scrollback (screen_scroll_view: INT64_MAX = the oldest line,
+ * INT64_MIN = the live screen). For the console's keys (input/tty.c),
+ * which run under the input lock: this only notes it down; it is drawn
+ * by console_catch_up, or by whoever next lets go of the console. Safe
+ * in interrupt handlers. */
+void console_scroll(int64_t lines);
+/* Draw what interrupt handlers noted down (messages, the pointer, a
+ * scroll), if the console is free right now. Safe in interrupt handlers;
+ * not with the input lock held. */
+void console_catch_up(void);
 void kvprintf(const char *format, va_list args);
 
 /*

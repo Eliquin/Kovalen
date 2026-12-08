@@ -461,6 +461,34 @@ static void attach_back_buffer_locked(void *context)
     r->attached = screen_attach_back_buffer(r->memory, r->size);
 }
 
+static void attach_scrollback_locked(void *context)
+{
+    struct back_buffer_request *r = context;
+    r->attached = screen_attach_scrollback(r->memory, r->size);
+}
+
+/* The text of lines that scroll off the screen, for Shift+Page Up
+ * (drivers/screen.c). Without it the console just has no scrollback. */
+static void attach_scrollback(void)
+{
+    size_t size = screen_scrollback_size();
+    if (size == 0)
+        return;
+    struct back_buffer_request r = { NULL, size, false };
+    size_t pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
+    r.memory = vmm_alloc(pages, VMM_WRITE);
+    if (r.memory != NULL)
+        console_draw(attach_scrollback_locked, &r);
+    if (r.attached) {
+        klog_ok("Console scrollback: %lu KiB of RAM for the last lines that scrolled away "
+                "(Shift+Page Up)", (uint64_t)KIB(size));
+    } else {
+        if (r.memory != NULL)
+            vmm_free(r.memory, pages);
+        klog_warn("No memory for the console's scrollback: Shift+Page Up does nothing");
+    }
+}
+
 static void attach_back_buffer(void)
 {
     size_t size = screen_back_buffer_size();
@@ -477,7 +505,9 @@ static void attach_back_buffer(void)
         if (r.memory != NULL)
             vmm_free(r.memory, pages);
         klog_warn("No memory for the screen's back buffer: scrolling will be slower");
+        return;                         /* (scrollback needs it) */
     }
+    attach_scrollback();
 }
 
 /* Start the parked processors and report how it went. */
