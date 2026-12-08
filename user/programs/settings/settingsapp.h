@@ -238,7 +238,7 @@ size_t transcript_clean(char *text, size_t length, size_t *pending);
 /* What the shell is waiting for, judged by how its output ENDS. */
 enum prompt {
     PROMPT_NONE,            /* still working (or printing)                */
-    PROMPT_SHELL,           /* "name@kovalen> " - ready for a command     */
+    PROMPT_SHELL,           /* "name@kovalen:/dir> " - ready for a command */
     PROMPT_CURRENT,         /* "Current password: " (passwd)              */
     PROMPT_ADMIN,           /* "root's password: " (sudo)                 */
     PROMPT_NEW,             /* "New password: "                           */

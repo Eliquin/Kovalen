@@ -986,7 +986,8 @@ programs and empties the clipboard and `/tmp`.
 
 **Accounts.** The system's files (`/`, `/bin`, `/res`) are root's and can
 be read but not changed; your home is yours. At the console the prompt
-shows who you are: `alice@kovalen>`, and a red `root@kovalen#` for root.
+shows who you are and the folder you are in: `alice@kovalen:/home/alice>`,
+and a red `root@kovalen:/#` for root.
 
 ```
 whoami, id                    who am I (uid=1000(alice) gid=1000(alice))

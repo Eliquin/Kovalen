@@ -113,13 +113,18 @@ static void from_file(const char *typed)
     void *data;
     size_t size;
     int err = shell_path(typed, path);
-    if (err == 0)
-        err = vfs_read_whole(path, CLIPBOARD_ITEM_MAX, &data, &size);
     if (err < 0) {
-        kprintf("clip: %s: %s\n", typed, err == -EFBIG ? "too big for the clipboard"
-                                                       : error_name(err));
+        kprintf("clip: %s: %s\n", typed, error_name(err));
         return;
     }
+    err = vfs_read_whole(path, CLIPBOARD_ITEM_MAX, &data, &size);
+    if (err == -EFBIG)
+        kprintf("clip: %s is too big for the clipboard (at most %u MiB of text)\n", path,
+                CLIPBOARD_ITEM_MAX >> 20);
+    else if (err < 0)
+        shell_fail("clip", "read", path, err);
+    if (err < 0)
+        return;
     put(data, size);
     kfree(data);
 }
@@ -135,19 +140,7 @@ static void to_file(const char *typed, bool append)
                                              : error_name(err));
         return;
     }
-    char path[FILE_PATH_MAX];
-    struct vfs_file *f = NULL;
-    err = shell_path(typed, path);
-    if (err == 0)
-        err = vfs_open(path, FILE_WRITE | FILE_CREATE | (append ? FILE_APPEND : FILE_TRUNCATE),
-                       &f);
-    if (err == 0) {
-        long n = vfs_write(f, text, length);
-        err = n < 0 ? (int)n : (size_t)n == length ? 0 : -ENOSPC;
-        vfs_close(f);
-    }
-    if (err < 0)
-        kprintf("clip: %s: %s\n", typed, error_name(err));
+    shell_write_file("clip", typed, text, length, append, " from the clipboard");
     kfree(text);
 }
 

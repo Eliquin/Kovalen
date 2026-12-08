@@ -434,8 +434,11 @@ static int cmd_set(int argc, char **argv)
         settings_close(s);
         return 1;
     }
-    if (!settings_persistent())
-        printf("(saved in memory only: no FAT32 disk - see 'config where')\n");
+    if (settings_persistent())
+        printf("%s: %s = %s (saved in %s)\n", domain, name, value, settings_path(s));
+    else
+        printf("%s: %s = %s (saved in memory only: no FAT32 disk - see 'config where')\n",
+               domain, name, value);
     settings_close(s);
     return 0;
 }

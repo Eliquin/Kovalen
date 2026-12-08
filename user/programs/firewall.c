@@ -200,7 +200,10 @@ int main(int argc, char **argv)
         return check(argc, argv);
     if (strcmp(cmd, "clear") == 0) {
         int err = firewall_clear();
-        return err < 0 ? complain(err, "clear") : 0;
+        if (err < 0)
+            return complain(err, "clear");
+        printf("The counters are zero and the list of dropped packets is empty now.\n");
+        return 0;
     }
     int on;
     if (strcmp(cmd, "ping") == 0) {

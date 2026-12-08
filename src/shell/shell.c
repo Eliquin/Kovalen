@@ -835,9 +835,10 @@ static void tell_terminal_where(const char *cwd)
     kprintf("\x1b]7;file://kovalen%s\x07\x1b]0;%s\x07", url, title);
 }
 
-/* "alice@kovalen>" - '>' for an ordinary account, '#' for root: the
- * Unix sign that care is needed. Also the line editor's prompt callback
- * (Ctrl+L, a list of completions). */
+/* "alice@kovalen:/disk3>" - the account, the working directory (so `cd`
+ * needs no message of its own), and '>' for an ordinary account, '#' for
+ * root: the Unix sign that care is needed. Also the line editor's prompt
+ * callback (Ctrl+L, a list of completions). */
 void shell_prompt(void)
 {
     struct shell_session *session = shell_session();
@@ -848,7 +849,7 @@ void shell_prompt(void)
     account_user_name(me.uid, name, sizeof name);
     bool root = cred_is_root(&me);
     shell_color(root ? SHELL_RED : SHELL_GREEN);
-    kprintf("%s@kovalen%s ", name, root ? "#" : ">");
+    kprintf("%s@kovalen:%s%s ", name, session->cwd, root ? "#" : ">");
     shell_color(SHELL_WHITE);
 }
 

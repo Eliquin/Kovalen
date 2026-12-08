@@ -163,6 +163,10 @@ void cmd_run(const char *args)
     bool console = shell_session()->terminal == NULL;
     int err = process_spawn_flags(words[0], words, (size_t)count, NULL, shell_cwd(),
                                   background || !console ? 0 : SPAWN_FOREGROUND, &p);
+    if (err == -ENOENT && strchr(words[0], '/') == NULL) {
+        kprintf("run: there is no program '%s' ('programs' lists them)\n", words[0]);
+        return;
+    }
     if (err < 0) {
         kprintf("run: can't start '%s': %s\n", words[0], error_name(err));
         return;
@@ -364,12 +368,17 @@ void cmd_kill(const char *args)
         process_put(target);
         return;
     }
+    char name[PROGRAM_NAME_MAX];
+    strlcpy(name, target->name, sizeof name);
     int err = force ? process_kill(target) : signal_polite_stop(target, 0);
     process_put(target);
     if (err < 0)
-        kprintf("kill: process %ld has already finished\n", pid);
-    else if (!force)
-        kprintf("Asked process %ld to stop ('kill -9 %ld' if it doesn't).\n", pid, pid);
+        kprintf("kill: process %ld (%s) has already finished\n", pid, name);
+    else if (force)
+        kprintf("Process %ld (%s) was stopped at once.\n", pid, name);
+    else
+        kprintf("Asked process %ld (%s) to stop ('kill -9 %ld' if it doesn't).\n", pid, name,
+                pid);
     /* A background job reports its end at the next prompt. */
 }
 
@@ -414,7 +423,7 @@ void cmd_nice(const char *args)
         if (p == NULL)
             return;
         uint8_t now = process_priority(p);
-        kprintf("Process %ld runs at %s priority.\n", pid,
+        kprintf("Process %ld (%s) runs at %s priority.\n", pid, p->name,
                 now < 4 ? priority_names[now] : "an unknown");
         process_put(p);
         return;
@@ -426,13 +435,16 @@ void cmd_nice(const char *args)
     int err = want > (int)SCHED_PRIORITY_NORMAL && !cred_is_root(&me)
                   ? -EPERM : process_set_priority(target, (uint8_t)want);
     int64_t pid = process_pid(target);
+    char name[PROGRAM_NAME_MAX];
+    strlcpy(name, target->name, sizeof name);
     process_put(target);
     if (err == -EPERM)
-        kprintf("nice: only root may raise a program above normal\n");
+        kprintf("nice: only root may raise a program above normal (try 'sudo nice %s high')\n",
+                word);
     else if (err < 0)
-        kprintf("nice: %s\n", error_name(err));
+        kprintf("nice: process %ld (%s): %s\n", pid, name, error_name(err));
     else
-        kprintf("Process %ld runs at %s priority now.\n", pid, priority_names[want]);
+        kprintf("Process %ld (%s) runs at %s priority now.\n", pid, name, priority_names[want]);
 }
 
 static void suspend_or_resume(const char *command, const char *args, bool suspend)
@@ -447,15 +459,17 @@ static void suspend_or_resume(const char *command, const char *args, bool suspen
     if (target == NULL)
         return;
     int64_t pid = process_pid(target);
+    char name[PROGRAM_NAME_MAX];
+    strlcpy(name, target->name, sizeof name);
     int err = process_set_suspended(target, suspend);
     process_put(target);
     if (err < 0)
-        kprintf("%s: %s\n", command, error_name(err));
+        kprintf("%s: process %ld (%s): %s\n", command, pid, name, error_name(err));
     else if (suspend)
-        kprintf("Process %ld is suspended: it uses no processor time until 'resume %ld'.\n",
-                pid, pid);
+        kprintf("Process %ld (%s) is suspended: it uses no processor time until "
+                "'resume %ld'.\n", pid, name, pid);
     else
-        kprintf("Process %ld runs again.\n", pid);
+        kprintf("Process %ld (%s) runs again.\n", pid, name);
 }
 
 void cmd_suspend(const char *args)

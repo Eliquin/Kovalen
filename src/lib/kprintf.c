@@ -14,6 +14,7 @@
 #include "arch/x86_64/idt.h"
 #include "arch/x86_64/cpu.h"
 #include "proc/terminal.h"
+#include "sched/thread.h"
 
 /* ================================== output to the screen + serial port === */
 
@@ -183,8 +184,49 @@ static struct terminal *redirected(void)
     return terminal_current();
 }
 
+/* ---------------------------------------- capture (kprintf_capture) -- */
+
+static struct {
+    struct thread *thread;      /* whose text is kept; NULL: nobody's */
+    char          *text;
+    size_t         size, used;
+} capture;
+
+void kprintf_capture(char *text, size_t size)
+{
+    capture.thread = NULL;
+    capture.text = text;
+    capture.size = size;
+    capture.used = 0;
+    if (text != NULL && size > 0) {
+        text[0] = '\0';
+        capture.thread = thread_current();
+    }
+}
+
+static bool capturing(void)
+{
+    return capture.thread != NULL && !in_interrupt() && !panic_in_progress() &&
+           capture.thread == thread_current();
+}
+
+static void emit_to_capture(char c, void *context)
+{
+    (void)context;
+    if (capture.used + 1 < capture.size) {
+        capture.text[capture.used++] = c;
+        capture.text[capture.used] = '\0';
+    }
+}
+
 void kvprintf(const char *format, va_list args)
 {
+    if (capturing()) {
+        va_list copy;
+        va_copy(copy, args);
+        kvformat(emit_to_capture, NULL, format, copy);
+        va_end(copy);
+    }
     struct terminal *t = redirected();
     if (t != NULL) {
         terminal_vprintf(t, format, args);
@@ -281,6 +323,9 @@ void console_write_line(const char *screen_text, size_t screen_length,
 void console_write(const char *text, size_t length)
 {
     KASSERT(!in_interrupt());
+    if (capturing())
+        for (size_t i = 0; i < length; i++)
+            emit_to_capture(text[i], NULL);
     struct terminal *t = redirected();
     if (t != NULL) {
         terminal_write(t, text, length, false);

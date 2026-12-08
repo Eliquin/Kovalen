@@ -14,6 +14,7 @@
 #include "proc/process.h"
 #include "sched/thread.h"
 #include "drivers/screen.h"
+#include "block/block.h"
 
 /* The console's shell. Terminal windows' are made by shell_terminal_main
  * (shell.c). */
@@ -219,4 +220,309 @@ void shell_color(enum shell_color color)
         [SHELL_WHITE] = COLOR_WHITE, [SHELL_GRAY] = COLOR_GRAY,
     };
     screen_set_color(colors[color]);
+}
+
+/* ------------------------------------------------- saying what happened -- */
+
+void shell_size_text(uint64_t bytes, char *out, size_t size)
+{
+    static const char *const units[] = { "B", "KiB", "MiB", "GiB", "TiB" };
+    int unit = 0;
+    uint64_t whole = bytes, tenths = 0;
+    while (whole >= 1024 && unit < 4) {
+        tenths = (whole % 1024) * 10 / 1024;
+        whole /= 1024;
+        unit++;
+    }
+    if (unit == 0 || whole >= 100)
+        ksnprintf(out, size, "%lu %s", whole, units[unit]);
+    else
+        ksnprintf(out, size, "%lu.%lu %s", whole, tenths, units[unit]);
+}
+
+/* Is `path` the folder `folder` or inside it? */
+static bool is_within(const char *path, const char *folder)
+{
+    size_t n = strlen(folder);
+    if (n == 1 && folder[0] == '/')
+        return path[0] == '/';
+    return strncmp(path, folder, n) == 0 && (path[n] == '/' || path[n] == '\0');
+}
+
+bool shell_volume_of(const char *path, char *out)
+{
+    char where[FILE_PATH_MAX], target[FILE_PATH_MAX];
+    struct filesystem *fs;
+    size_t best = 0;
+    bool found = false;
+    for (size_t i = 0; vfs_mount_at_index(i, where, &fs); i++) {
+        if (is_within(path, where) && (!found || strlen(where) > best)) {
+            best = strlen(where);
+            strlcpy(out, where, FILE_PATH_MAX);
+            found = true;
+        }
+    }
+    for (size_t i = 0; vfs_bind_at_index(i, where, target); i++) {
+        if (is_within(path, where) && (!found || strlen(where) > best)) {
+            best = strlen(where);
+            strlcpy(out, where, FILE_PATH_MAX);
+            found = true;
+        }
+    }
+    return found;
+}
+
+/* Why the volume `path` is on can't be written. */
+static void read_only_why(const char *path, char *out, size_t size)
+{
+    struct fs_info info;
+    if (vfs_statfs(path, &info) < 0) {
+        strlcpy(out, "it is mounted read-only", size);
+        return;
+    }
+    if (info.device[0] != '\0') {
+        char reason[sizeof ((struct block_device *)0)->read_only_reason] = "";
+        struct block_device *dev = block_get(info.device);
+        bool device_read_only = dev != NULL && dev->read_only;
+        if (device_read_only)
+            strlcpy(reason, dev->read_only_reason, sizeof reason);
+        block_put(dev);
+        if (device_read_only) {
+            /* The boot's write gates (drivers/usb/msc.c, drivers/nvme.c):
+             * only a boot menu entry chosen at the keyboard opens them. */
+            if (strstr(reason, "usbdisk=rw") != NULL)
+                strlcpy(out, "USB disks are read-only in this boot; to write to them, start "
+                             "Kovalen with a boot menu entry that writes to USB disks", size);
+            else if (strstr(reason, "nvme=rw") != NULL)
+                strlcpy(out, "the NVMe SSD is read-only: Kovalen leaves the computer's own "
+                             "disk (Windows') as it is", size);
+            else if (reason[0] != '\0')
+                ksnprintf(out, size, "the disk is read-only (%s)", reason);
+            else
+                strlcpy(out, "the disk is read-only (write-protected?)", size);
+            return;
+        }
+    }
+    if (strcmp(info.type, "ntfs") == 0 || strcmp(info.type, "ext4") == 0)
+        ksnprintf(out, size, "Kovalen reads %s volumes but doesn't write them",
+                  strcmp(info.type, "ntfs") == 0 ? "NTFS" : "ext4");
+    else if (strcmp(info.type, "bootfs") == 0)
+        strlcpy(out, "it holds the files Kovalen started with, which never change", size);
+    else if (strcmp(info.type, "exfat") == 0)
+        strlcpy(out, "this exFAT volume uses something Kovalen doesn't write, or wasn't "
+                     "unmounted cleanly ('log problems' says which)", size);
+    else if (strcmp(info.type, "fat32") == 0)
+        strlcpy(out, "the disk refused writes when it was mounted ('log problems' says more)",
+                size);
+    else
+        strlcpy(out, "it is mounted read-only", size);
+}
+
+/* `out` = the folder `path` is in ("/" for "/disk"). */
+static void parent_of(const char *path, char *out)
+{
+    strlcpy(out, path, FILE_PATH_MAX);
+    char *slash = strrchr(out, '/');
+    if (slash == NULL || slash == out)
+        strlcpy(out, "/", FILE_PATH_MAX);
+    else
+        *slash = '\0';
+}
+
+/*
+ * The missing (or wrong) part of `path`, walking down from /. True with
+ * a sentence in `out` when it found one; `whole` says the sentence is
+ * about `path` itself.
+ */
+static bool missing_part(const char *path, char *out, size_t size, bool *whole)
+{
+    char part[FILE_PATH_MAX];
+    size_t length = strlen(path);
+    for (size_t i = 1; i <= length; i++) {
+        if (path[i] != '/' && path[i] != '\0')
+            continue;
+        memcpy(part, path, i);
+        part[i] = '\0';
+        bool last = path[i] == '\0';
+        struct file_info info;
+        int err = vfs_stat(part, &info);
+        if (err == -ENOENT) {
+            *whole = last;
+            if (vfs_lstat(part, &info) == 0 && info.type == FILE_TYPE_LINK)
+                ksnprintf(out, size, "%s is a link to nothing", part);
+            else
+                ksnprintf(out, size, "there is no %s", part);
+            return true;
+        }
+        if (err == 0 && !last && info.type != FILE_TYPE_DIR) {
+            *whole = false;
+            ksnprintf(out, size, "%s is a file, not a folder", part);
+            return true;
+        }
+        if (err < 0)
+            return false;               /* can't look further: say no more */
+    }
+    return false;
+}
+
+/* Permission denied: whose the place in the way is. */
+static void denied_why(const char *path, char *out, size_t size)
+{
+    struct cred me = cred_current();
+    char part[FILE_PATH_MAX], user[16], mode[11];
+    struct file_info info;
+    /* A folder on the way that may not be entered. */
+    size_t length = strlen(path);
+    for (size_t i = 1; i < length; i++) {
+        if (path[i] != '/')
+            continue;
+        memcpy(part, path, i);
+        part[i] = '\0';
+        if (vfs_stat(part, &info) == 0 && info.type == FILE_TYPE_DIR &&
+            cred_check(&me, &info, ACCESS_EXEC) < 0) {
+            mode_string(info.type, info.mode, mode);
+            ksnprintf(out, size, "permission denied: the folder %s is %s's (%s)", part,
+                      account_user_name(info.uid, user, sizeof user), mode);
+            return;
+        }
+    }
+    /* Else the thing itself, or the folder it would be in. */
+    const char *what = path;
+    if (vfs_stat(path, &info) < 0) {
+        parent_of(path, part);
+        what = part;
+        if (vfs_stat(part, &info) < 0) {
+            strlcpy(out, "permission denied", size);
+            return;
+        }
+    }
+    mode_string(info.type, info.mode, mode);
+    ksnprintf(out, size, "permission denied: %s%s is %s's (%s)",
+              info.type == FILE_TYPE_DIR ? "the folder " : "", what,
+              account_user_name(info.uid, user, sizeof user), mode);
+}
+
+/* The reason; `it`: call `path` "it" (the line names it already).
+ * `whole`: the reason says everything, the path included. */
+static void explain(const char *path, int err, char *out, size_t size, bool it, bool *whole)
+{
+    const char *name = it ? "it" : path;
+    char volume[FILE_PATH_MAX];
+    *whole = false;
+    switch (err) {
+    case -ENOENT:
+    case -ENOTDIR:
+        if (missing_part(path, out, size, whole))
+            return;
+        if (err == -ENOTDIR)
+            ksnprintf(out, size, "%s is not a folder", name);
+        else
+            strlcpy(out, "not found", size);
+        return;
+    case -EROFS: {
+        char why[160];
+        read_only_why(path, why, sizeof why);
+        if (shell_volume_of(path, volume))
+            ksnprintf(out, size, "%s is read-only: %s", volume, why);
+        else
+            ksnprintf(out, size, "read-only: %s", why);
+        return;
+    }
+    case -EACCES:
+        denied_why(path, out, size);
+        return;
+    case -ENOSPC: {
+        struct fs_info info;
+        char free_text[24];
+        if (shell_volume_of(path, volume) && vfs_statfs(volume, &info) == 0) {
+            shell_size_text(info.free_bytes, free_text, sizeof free_text);
+            ksnprintf(out, size, "no room left on %s (%s free)", volume, free_text);
+        } else {
+            strlcpy(out, "no room left on the disk", size);
+        }
+        return;
+    }
+    case -EEXIST:
+        *whole = true;
+        ksnprintf(out, size, "%s already exists", path);
+        return;
+    case -EISDIR:
+        ksnprintf(out, size, "%s is a folder", name);
+        return;
+    case -ENOTEMPTY:
+        ksnprintf(out, size, "%s is not empty", name);
+        return;
+    case -EBUSY:
+        if (vfs_mounted_at(path) != NULL)
+            ksnprintf(out, size, "a volume is mounted at %s", path);
+        else
+            ksnprintf(out, size, "%s is in use (a program has it open)", name);
+        return;
+    case -ETXTBSY:
+        ksnprintf(out, size, "%s is a program that is running", name);
+        return;
+    case -ENAMETOOLONG:
+        strlcpy(out, "the name or the path is too long", size);
+        return;
+    case -EIO:
+        strlcpy(out, "the disk could not read or write it (an I/O error)", size);
+        return;
+    case -EXDEV:
+        strlcpy(out, "that is on another volume", size);
+        return;
+    default:
+        strlcpy(out, error_name(err), size);
+        return;
+    }
+}
+
+void shell_explain(const char *path, int err, char *out, size_t size)
+{
+    bool whole;
+    explain(path, err, out, size, false, &whole);
+}
+
+void shell_fail(const char *command, const char *action, const char *path, int err)
+{
+    char why[FILE_PATH_MAX + 200];
+    bool whole;
+    explain(path, err, why, sizeof why, true, &whole);
+    if (whole)
+        kprintf("%s: %s", command, why);
+    else
+        kprintf("%s: can't %s %s: %s", command, action, path, why);
+    if (err == -EACCES) {
+        struct cred me = cred_current();
+        if (!cred_is_root(&me))
+            kprintf(" (try 'sudo %s ...')", command);
+    }
+    kprintf("\n");
+}
+
+int shell_write_file(const char *command, const char *typed, const char *text, size_t length,
+                     bool append, const char *what)
+{
+    char path[FILE_PATH_MAX];
+    struct vfs_file *file;
+    int err = shell_path(typed, path);
+    if (err < 0) {
+        kprintf("%s: %s: %s\n", command, typed, error_name(err));
+        return err;
+    }
+    err = vfs_open(path, FILE_WRITE | FILE_CREATE | (append ? FILE_APPEND : FILE_TRUNCATE),
+                   &file);
+    if (err == 0) {
+        long n = vfs_write(file, text, length);
+        if (n >= 0 && (size_t)n != length)
+            n = -ENOSPC;
+        err = n < 0 ? (int)n : 0;
+        vfs_close(file);
+    }
+    if (err < 0) {
+        shell_fail(command, append ? "add to" : "write", path, err);
+        return err;
+    }
+    kprintf("%s %lu byte%s%s to %s\n", append ? "Added" : "Wrote", (uint64_t)length,
+            length == 1 ? "" : "s", what, path);
+    return 0;
 }

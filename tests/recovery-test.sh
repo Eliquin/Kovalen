@@ -68,7 +68,7 @@ EOF
 
 steps_common() {
     steps_login
-    echo "expect root@kovalen#"
+    echo "expect root@kovalen:"
 }
 
 steps_dev() {
@@ -101,7 +101,7 @@ type rescue1
 expect The same again:
 type rescue1
 expect Password changed
-expect root@kovalen#
+expect root@kovalen:
 type bootcheck
 expect At boot (release build, policy release): met without some optional files (left out)
 expect First file left out: /boot/res/wallpaper.png
@@ -123,17 +123,22 @@ expect nvme0p2
 type mount nvme0p2
 expect nvme0p2 is already mounted at
 type umount nvme0p2
-expect root@kovalen#
+expect (nvme0p2)
+expect root@kovalen:
 type mount nvme0p2 /windows
 expect nvme0p2 mounted at /windows
 type umount usb0
-expect root@kovalen#
+expect (usb0)
+expect root@kovalen:
 type mount usb0 /rescued
 expect usb0 mounted at /rescued
 type cat /windows/Users/Test/Documents/hello.txt
 expect Hello from NTFS
+type echo hi > /windows/a.txt
+expect echo: can't write /windows/a.txt: /windows is read-only: the NVMe SSD is read-only
 type cp /windows/Users/Test/Documents/hello.txt /rescued
-expect root@kovalen#
+expect Copied /windows/Users/Test/Documents/hello.txt to /rescued/hello.txt
+expect root@kovalen:
 type recover /windows/Users /rescued
 expect files copied and checked
 type search --in /rescued hello
@@ -141,7 +146,8 @@ expect /rescued/Users/Test/Documents/hello.txt
 type du /rescued
 expect in all
 type sync
-expect root@kovalen#
+expect All data written to the disks.
+expect root@kovalen:
 EOF2
 }
 
@@ -214,7 +220,7 @@ run() {
             verdict="FAIL: the services started"
         elif grep -aq "KERNEL CRASH" "$log"; then
             verdict="FAIL: kernel crash"
-        elif [ "$steps" = noaccounts ] && grep -aq "login:\|root@kovalen#" "$log"; then
+        elif [ "$steps" = noaccounts ] && grep -aq "login:\|root@kovalen:/" "$log"; then
             verdict="FAIL: the console opened with no account service"
         elif [ "$steps" = dev ] && { sleep 3; ! mtype -i "$W/$name.img" \
                 ::/Kovalen/Logs/kernel.log 2>/dev/null | grep -aq "Boot complete"; }; then

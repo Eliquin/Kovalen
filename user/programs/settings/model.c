@@ -727,6 +727,35 @@ static bool ends_with(const char *text, size_t length, const char *suffix)
     return length >= n && memcmp(text + length - n, suffix, n) == 0;
 }
 
+/* A name is a-z 0-9 _ - only. */
+static bool name_char(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
+/* How long the shell's prompt is at the start of `line` - "alice@kovalen>
+ * ", "root@kovalen:/disk/docs# " - or 0 if it doesn't start with one. A
+ * name before "@kovalen" and nothing else: a line that only ends the same
+ * way is not a prompt. */
+static size_t prompt_length(const char *line, size_t n)
+{
+    size_t i = 0;
+    while (i < n && name_char(line[i]))
+        i++;
+    if (i == 0 || n - i < 8 || memcmp(line + i, "@kovalen", 8) != 0)
+        return 0;
+    i += 8;
+    if (i < n && line[i] == ':') {          /* the working directory */
+        if (i + 1 >= n || line[i + 1] != '/')
+            return 0;
+        while (i + 1 < n && !((line[i] == '>' || line[i] == '#') && line[i + 1] == ' '))
+            i++;
+    }
+    if (i + 1 < n && (line[i] == '>' || line[i] == '#') && line[i + 1] == ' ')
+        return i + 2;
+    return 0;
+}
+
 enum prompt prompt_at_end(const char *text, size_t length)
 {
     if (ends_with(text, length, "Current password: "))
@@ -739,32 +768,30 @@ enum prompt prompt_at_end(const char *text, size_t length)
         return PROMPT_AGAIN;
     if (ends_with(text, length, "password: "))
         return PROMPT_OTHER;
-    /* The command prompt: "alice@kovalen> " or, for root, "root@kovalen# "
-     * - on a line of its own. */
-    if (ends_with(text, length, "@kovalen> ") || ends_with(text, length, "@kovalen# ")) {
+    /* The command prompt: "alice@kovalen:/home/alice> " or, for root,
+     * "root@kovalen:/# " - on a line of its own. */
+    if (ends_with(text, length, "> ") || ends_with(text, length, "# ")) {
         size_t start = length;
         while (start > 0 && text[start - 1] != '\n')
             start--;
-        const char *line = text + start;
         size_t n = length - start;
-        /* A name is a-z 0-9 _ - only: anything else means this was not
-         * a prompt but a line that happens to end the same way. */
-        for (size_t i = 0; i + 10 < n; i++) {
-            char c = line[i];
-            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
-                return PROMPT_NONE;
-        }
-        return n > 10 ? PROMPT_SHELL : PROMPT_NONE;
+        return n > 0 && prompt_length(text + start, n) == n ? PROMPT_SHELL : PROMPT_NONE;
     }
     return PROMPT_NONE;
 }
 
-/* "alice@kovalen> passwd": a prompt with the command typed after it. */
+/* "alice@kovalen:/disk> passwd": a prompt with the command typed after it. */
 static bool is_command_line(const char *line, size_t n)
 {
-    for (size_t i = 0; i + 10 <= n; i++)
-        if (memcmp(line + i, "@kovalen> ", 10) == 0 || memcmp(line + i, "@kovalen# ", 10) == 0)
+    for (size_t i = 0; i + 8 <= n; i++) {
+        if (memcmp(line + i, "@kovalen", 8) != 0)
+            continue;
+        size_t start = i;               /* back over the name */
+        while (start > 0 && name_char(line[start - 1]))
+            start--;
+        if (prompt_length(line + start, n - start) > 0)
             return true;
+    }
     return false;
 }
 

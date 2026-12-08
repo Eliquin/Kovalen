@@ -63,7 +63,7 @@ static const char *error_text(int err)
     case -EBUSY:     return "busy (connecting); try again in a moment";
     case -EINVAL:    return "invalid name or password (8-63 characters, or 64 hex digits)";
     case -ENETDOWN:  return "Wi-Fi is switched off (wifi on)";
-    default:         return "failed";
+    default:         return error_name(err);
     }
 }
 
@@ -289,8 +289,9 @@ static int do_log(int argc, char **argv)
     const char *path = argv[3];
     int f = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
     if (f < 0) {
-        printf("wifi: can't write %s (%d)%s\n", path, f,
-               f == -EROFS ? ": read-only (USB sticks need usbdisk=rw)" : "");
+        printf("wifi: can't write %s: %s\n", path,
+               f == -EROFS ? "read-only (USB disks are written only in a boot that writes to "
+                             "USB disks: a boot menu entry)" : error_name(f));
         free(text);
         return 1;
     }
@@ -354,7 +355,11 @@ static int do_known_set(const char *what, const char *name, const char *value)
             printf("wifi: %s\n", error_text(err));
             return 1;
         }
-        printf("Done.\n");
+        if (strcmp(what, "auto") == 0)
+            printf("%s is joined %s now.\n", name,
+                   (k.flags & NET_WIFI_KNOWN_NO_AUTO) ? "only when asked" : "by itself");
+        else
+            printf("%s has priority %u now.\n", name, NET_WIFI_KNOWN_PRIORITY(k.flags));
         return 0;
     }
     printf("wifi: %s is not a saved network ('wifi known' lists them)\n", name);
@@ -395,6 +400,11 @@ int main(int argc, char **argv)
         printf("wifi: %s\n", error_text(err));
         return 1;
     }
-    printf("Done.\n");
+    if (strcmp(what, "disconnect") == 0)
+        printf("Disconnected from Wi-Fi.\n");
+    else if (strcmp(what, "forget") == 0)
+        printf("%s is forgotten: it is no longer joined by itself.\n", argv[2]);
+    else
+        printf("Wi-Fi is %s.\n", what);
     return 0;
 }

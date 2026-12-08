@@ -347,7 +347,7 @@ static void tree(struct job *j, const char *from, const char *to, int depth)
         int err = vfs_mkdir(to);
         if (err < 0 && err != -EEXIST) {
             j->fatal = err;
-            kprintf("recover: can't make %s: %s\n", to, error_name(err));
+            shell_fail("recover", "make", to, err);
             return;
         }
     } else {
@@ -450,8 +450,12 @@ void cmd_recover(const char *args)
         goto out;
     struct file_info src_info, dst_info;
     int err;
-    if ((err = shell_path(words[0], from)) < 0 || (err = vfs_stat(from, &src_info)) < 0) {
+    if ((err = shell_path(words[0], from)) < 0) {
         kprintf("recover: %s: %s\n", words[0], error_name(err));
+        goto out;
+    }
+    if ((err = vfs_stat(from, &src_info)) < 0) {
+        shell_fail("recover", "read", from, err);
         goto out;
     }
     if ((err = shell_path(words[1], into)) < 0 || (err = vfs_stat(into, &dst_info)) < 0 ||
@@ -635,17 +639,21 @@ void cmd_du(const char *args)
     if (path == NULL || child == NULL || e == NULL)
         goto out;
     int err = shell_path(count == 1 ? words[0] : ".", path);
-    if (err == 0)
-        err = vfs_open(path, FILE_READ | FILE_DIRECTORY, &dir);
     if (err < 0) {
         kprintf("du: %s: %s\n", count == 1 ? words[0] : ".", error_name(err));
         goto out;
     }
-    uint64_t mark = shell_break_mark(), total = 0, files = 0, loose = 0;
+    err = vfs_open(path, FILE_READ | FILE_DIRECTORY, &dir);
+    if (err < 0) {
+        shell_fail("du", "measure", path, err);
+        goto out;
+    }
+    uint64_t mark = shell_break_mark(), total = 0, files = 0, loose = 0, entries = 0;
     bool stopped = false;
     while (!stopped && vfs_readdir(dir, e) == 1) {
         if (strcmp(e->name, ".") == 0 || strcmp(e->name, "..") == 0)
             continue;
+        entries++;
         if ((size_t)ksnprintf(child, FILE_PATH_MAX, "%s/%s", strcmp(path, "/") == 0 ? "" : path,
                               e->name) >= FILE_PATH_MAX)
             continue;
@@ -667,6 +675,10 @@ void cmd_du(const char *args)
     }
     total += loose;
     char text[24];
+    if (entries == 0) {
+        kprintf("The folder %s is empty.\n", path);
+        goto out;
+    }
     if (loose > 0) {
         size_text(loose, text, sizeof text);
         kprintf("%10s  (the files directly in %s)\n", text, path);
