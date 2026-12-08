@@ -661,6 +661,48 @@ doesn't know, is not mounted. Tested on volumes Linux's own tools made
 (the disk must be unchanged after the run) and on damaged ones built in
 the test; fuzzed. Step 3 is writing, with the journal.
 
+**After Stage F: a persistent partition, and installing apps (owner's
+decisions, December 2026).** Simple like the Mac, robust, no back doors.
+1. *The partition.* The ISO is built with free partition-table slots
+   (a GPT: dropping the Mac HFS+ part makes xorriso write one; checked
+   by the boot-menu, Secure Boot and release tests and a boot on the
+   Legion). Kovalen itself makes the partition in the stick's free space
+   (`disk`; `block/bootdisk.c` already allows a partition after the boot
+   partitions and nothing else): ext4 inside the S8 encryption, holding
+   `/home`, `/config`, `/InstalledApps` and the logs and crash reports
+   that should outlive a restart.
+2. *An app is one self-contained folder*: `/InstalledApps/NAME/` with
+   `app.conf` (name, version, program, icon, description), its program
+   and its files; it travels as one file, `NAME.kapp` (that folder
+   packed). Apps never depend on other apps.
+3. *Only root installs* (`install FILE.kapp`): the package is checked
+   first (names, sizes, nothing outside its folder, a valid `app.conf`),
+   its name, version and size are shown and must be confirmed; it is
+   unpacked into a hidden folder on the same volume, **a hash of every
+   file is recorded** in the list of installed apps (root's, kept like
+   the boot hashes), and the folder is renamed into place in one step -
+   a power cut leaves the old app or the new one, never half. The same
+   app again is an update, done the same way.
+4. *Running*: a program in `/InstalledApps` runs only if its hash
+   matches the list (as boot files are checked); app files are root's
+   and read-only to everyone else; a changed or added file means it
+   does not run ("install it again"). Programs still don't run from
+   anywhere else (homes, USB sticks). Not signed with the owner's key
+   for now (maybe later).
+5. *Data* lives in the user's home (`~/AppData/NAME`), never in the
+   app's folder; `uninstall NAME` removes the app and its list entry
+   and keeps people's data unless asked.
+6. *Found* by `run NAME`, the Start menu, and *Install* on a `.kapp` in
+   Files.
+7. *Libraries, codecs, drivers*: an app carries its own code; Kovalen
+   provides the platform - the C library, windows and graphics, sound,
+   network, later video/audio codecs and fonts - with the system and
+   its Verified Boot, updated with it. Drivers only ever come with the
+   system, never with apps.
+Order: the partition, then programs run from disk with the hash rule
+(K13), then `install`/`uninstall` and the format; the owner's first own
+app is the first one installed this way.
+
 ### Real hardware checkpoints
 
 At the end of every stage the owner boots the ISO on the Legion 5 and

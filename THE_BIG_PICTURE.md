@@ -587,6 +587,8 @@ Desktop:
   <sub>✅ The Windows NVMe is read-only unless `nvme=rw` is given.</sub>
 - Installing to a disk.
   <sub>⬜ Needs ext4.</sub>
+- Installing apps.
+  <sub>⬜ Planned after Stage F (PLAN.md): one self-contained folder per app in `/InstalledApps`, installed by root only, every file hashed and checked before it runs; a persistent ext4 partition on the boot stick.</sub>
 - Updating the system.
   <sub>⬜ Today: write a new ISO to the stick.</sub>
 - Signed updates.
