@@ -245,6 +245,29 @@ KTEST(pmm_layout_sorts_merges_and_keeps_kinds_apart)
     KCHECK(test_layout.conflict);
 }
 
+KTEST(pmm_free_accepts_runs_that_cross_touching_regions)
+{
+    /* A usable region touching a reclaimed one: memtest's 2 MiB run
+     * crossed such a border on a real machine and freeing it panicked. */
+    struct pmm_region map[] = {
+        { 0x100000, 0x100000, false },
+        { 0x200000, 0x100000, true },
+        { 0x400000, 0x100000, false },       /* a gap before this one */
+    };
+    KCHECK(pmm_layout_build(map, 3, &test_layout));
+    KCHECK_EQ(test_layout.count, 3);
+    KCHECK(pmm_layout_covers(&test_layout, 0x100000, 0x200000));
+    /* Still waiting: the crossing run is not ours yet. */
+    KCHECK(!pmm_layout_covers(&test_layout, 0x1F0000, 0x210000));
+    test_layout.regions[1].waiting = false;          /* as pmm_reclaim does */
+    KCHECK(pmm_layout_covers(&test_layout, 0x1F0000, 0x210000));
+    KCHECK(pmm_layout_covers(&test_layout, 0x100000, 0x300000));
+    /* Across the gap, or past the end: never. */
+    KCHECK(!pmm_layout_covers(&test_layout, 0x2F0000, 0x410000));
+    KCHECK(!pmm_layout_covers(&test_layout, 0x4F0000, 0x510000));
+    KCHECK(!pmm_layout_covers(&test_layout, 0x0F0000, 0x110000));
+}
+
 KTEST(pmm_layout_merges_even_when_the_table_is_full)
 {
     /* PMM_MAX_REGIONS separate regions of 2 pages, 1 MiB apart. */

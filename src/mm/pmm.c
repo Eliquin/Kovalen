@@ -469,6 +469,22 @@ uint64_t pmm_largest_free_run(void)
 
 /* ------------------------------------------------------------- freeing -- */
 
+bool pmm_layout_covers(const struct pmm_layout *l, phys_addr_t first, phys_addr_t end)
+{
+    /* The range may span several regions that touch: once the "reclaim
+     * later" memory is reclaimed, a run pmm_alloc_pages finds can cross
+     * from one region into the next (the layout keeps the kinds apart). */
+    phys_addr_t covered = first;
+    for (size_t i = 0; i < l->count && covered < end; i++) {
+        if (l->regions[i].end <= covered)
+            continue;
+        if (l->regions[i].base > covered || l->regions[i].waiting)
+            return false;
+        covered = l->regions[i].end;
+    }
+    return covered >= end;
+}
+
 /* The real check. The caller must hold pmm_lock. */
 static enum pmm_free_status check_free_locked(phys_addr_t first, size_t count)
 {
@@ -479,16 +495,8 @@ static enum pmm_free_status check_free_locked(phys_addr_t first, size_t count)
 
     phys_addr_t end = first + count * PAGE_SIZE;
 
-    /* The whole range must lie inside ONE region that has already been
-     * handed over to us (not one still waiting to be reclaimed). */
-    bool inside = false;
-    for (size_t i = 0; i < layout.count; i++) {
-        if (first >= layout.regions[i].base && end <= layout.regions[i].end) {
-            inside = !layout.regions[i].waiting;
-            break;
-        }
-    }
-    if (!inside || first == 0)
+    /* The whole range must lie in regions already handed over to us. */
+    if (first == 0 || !pmm_layout_covers(&layout, first, end))
         return PMM_FREE_NOT_MANAGED;
 
     /* ...and must not touch the bitmap itself. */

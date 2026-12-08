@@ -93,6 +93,11 @@ struct pmm_layout {
 bool pmm_layout_build(const struct pmm_region *input, size_t input_count,
                       struct pmm_layout *out);
 
+/* True when [first, end) lies wholly in regions of `l` that are not
+ * waiting to be reclaimed; it may cross from one region into the next
+ * where they touch. */
+bool pmm_layout_covers(const struct pmm_layout *l, phys_addr_t first, phys_addr_t end);
+
 /*
  * Walk the whole bitmap and compare it with the counters: the number of
  * free bits must equal free_pages, page 0, the bitmap's own pages and the
