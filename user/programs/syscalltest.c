@@ -825,6 +825,35 @@ static void test_pipes_and_signals(void)
     EXPECT(syscall4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_BLOCK, &set, 0x401000), -EFAULT);
     EXPECT(syscall4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_BLOCK, 0, &set), 0);  /* just looking */
     EXPECT(set, 0);
+    /* SIGNAL_ALTSTACK (const struct signal_stack *new, struct signal_stack *old) */
+    static uint8_t alt[SIGNAL_STACK_MIN] __attribute__((aligned(16)));
+    struct signal_stack ss = { .base = (uint64_t)(uintptr_t)alt, .size = sizeof alt };
+    EXPECT(syscall3(SYS_SIGNAL, SIGNAL_ALTSTACK, KERNEL_ADDRESS, 0), -EFAULT);
+    EXPECT(syscall3(SYS_SIGNAL, SIGNAL_ALTSTACK, UNMAPPED, 0), -EFAULT);
+    EXPECT(syscall3(SYS_SIGNAL, SIGNAL_ALTSTACK, 0, KERNEL_ADDRESS), -EFAULT);
+    EXPECT(syscall3(SYS_SIGNAL, SIGNAL_ALTSTACK, 0, NONCANONICAL), -EFAULT);
+    EXPECT(syscall3(SYS_SIGNAL, SIGNAL_ALTSTACK, 0, 0x401000), -EFAULT);   /* read-only */
+    ss.flags = SIGNAL_STACK_ONSTACK | SIGNAL_STACK_DISABLE;
+    EXPECT(signal_altstack(&ss, NULL), -EINVAL);                       /* both */
+    ss.flags = 0x100;
+    EXPECT(signal_altstack(&ss, NULL), -EINVAL);                       /* unknown flag */
+    ss.flags = 0;
+    ss.size = SIGNAL_STACK_MIN - 1;
+    EXPECT(signal_altstack(&ss, NULL), -ENOMEM);                       /* too small */
+    ss.size = sizeof alt;
+    ss.base = KERNEL_ADDRESS;
+    EXPECT(signal_altstack(&ss, NULL), -EINVAL);                       /* not the program's */
+    ss.base = NONCANONICAL;
+    EXPECT(signal_altstack(&ss, NULL), -EINVAL);
+    ss.base = (uint64_t)(uintptr_t)alt;
+    ss.size = UINT64_MAX;
+    EXPECT(signal_altstack(&ss, NULL), -EINVAL);                       /* wraps around */
+    EXPECT(signal_altstack(NULL, &ss), 0);                             /* nothing was taken */
+    EXPECT(ss.flags, SIGNAL_STACK_DISABLE);
+    ss = (struct signal_stack){ .base = (uint64_t)(uintptr_t)alt, .size = sizeof alt };
+    EXPECT(signal_altstack(&ss, NULL), 0);                             /* the minimum is fine */
+    ss.flags = SIGNAL_STACK_DISABLE;
+    EXPECT(signal_altstack(&ss, NULL), 0);
     /* SIGNAL_SEND (pid, signal) / SIGNAL_SEND_THREAD (thread, signal) */
     EXPECT(signal_send(getpid(), SIGNAL_MAX + 1), -EINVAL);
     EXPECT(signal_send(getpid(), -1), -EINVAL);

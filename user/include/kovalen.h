@@ -821,12 +821,13 @@ static inline int process_resume(int64_t pid)
 /* ---------------------------------------------------------------------------
  * Signals (abi/signal.h explains them; signal.c). 0 or a negative error.
  *
- * A handler runs on the thread's own stack between two instructions of
- * the program (or as a system call returns), so it may only call what is
- * safe there: printf, puts and putchar never deadlock in a handler
- * (stdio.c); malloc, free, the mutexes, getchar and readline are NOT
- * safe. Set a flag (volatile sig_atomic-style: an int written once) and
- * act on it in the main code when in doubt.
+ * A handler runs on the thread's own stack (or its alternate stack:
+ * signal_altstack) between two instructions of the program (or as a
+ * system call returns), so it may only call what is safe there: printf,
+ * puts and putchar never deadlock in a handler (stdio.c); malloc, free,
+ * the mutexes, getchar and readline are NOT safe. Set a flag (volatile
+ * sig_atomic-style: an int written once) and act on it in the main code
+ * when in doubt.
  * ------------------------------------------------------------------------- */
 typedef void (*signal_handler_t)(int signal, struct signal_info *info,
                                  struct signal_context *context);
@@ -836,7 +837,8 @@ static inline int signal_action(int signal, const struct signal_action *new_acti
                                 struct signal_action *old_action)
 { return (int)syscall4(SYS_SIGNAL, SIGNAL_ACTION, signal, new_action, old_action); }
 /* Run `handler` for `signal` (flags: SIGNAL_RESTART, SIGNAL_NODEFER,
- * SIGNAL_RESETHAND); signal_ignore / signal_default set the other two. */
+ * SIGNAL_RESETHAND, SIGNAL_ONSTACK); signal_ignore / signal_default set
+ * the other two. */
 int signal_handle(int signal, signal_handler_t handler, uint32_t flags);
 int signal_ignore(int signal);
 int signal_default(int signal);
@@ -853,6 +855,12 @@ static inline int signal_pending(uint64_t *out)
 /* Sleep with `mask` until a handler has run: -EINTR. */
 static inline int signal_suspend(uint64_t mask)
 { return (int)syscall2(SYS_SIGNAL, SIGNAL_SUSPEND, &mask); }
+/* The calling thread's alternate signal stack (K96): set (new_stack) and/or
+ * read (old) it; either may be NULL. Handlers installed with SIGNAL_ONSTACK
+ * run on it - how a program catches running out of stack. */
+static inline int signal_altstack(const struct signal_stack *new_stack,
+                                  struct signal_stack *old)
+{ return (int)syscall3(SYS_SIGNAL, SIGNAL_ALTSTACK, new_stack, old); }
 
 /* ---------------------------------------------------------------------------
  * Pipes (abi/pipe.h). Read and write the ends with file_read and

@@ -29,10 +29,21 @@
  * (SIGNAL_SEND_THREAD; the kernel also sends SIGPIPE to the thread that
  * wrote to a pipe nobody reads). Each thread has a BLOCKED mask
  * (SIGNAL_MASK): a blocked signal stays pending until it is unblocked,
- * then it is delivered. A signal pending twice is delivered once (like
- * Linux's standard signals: they are not queued). A new thread starts
- * with its creator's mask; a new program with nothing blocked and every
+ * then it is delivered. A new thread starts with its creator's mask (and
+ * no alternate stack); a new program with nothing blocked and every
  * action at its default.
+ *
+ * QUEUING (K98)
+ * Every signal but SIGKILL is QUEUED, like POSIX's realtime signals: sent
+ * three times before it is delivered, it is delivered three times, each
+ * with its own signal_info (two children ending: two SIGCHLDs, each with
+ * its pid and exit code), oldest first. The queue is bounded so that a
+ * sender can't fill the kernel's memory: at most SIGNAL_QUEUE_PROCESS
+ * waiting deliveries per program and SIGNAL_QUEUE_USER for all the
+ * programs of one user (the receiver's), beyond the first of each number.
+ * When a queue is full the signal is NOT lost: it merges with the one
+ * already pending, as standard Unix signals do (that one keeps its info).
+ * Making a signal ignored throws away what is queued of it.
  *
  * INTERRUPTED WAITS
  * A thread waiting in a system call that can wait indefinitely - sleep,
@@ -41,9 +52,9 @@
  * returns -EINTR, the handler runs, and the program sees -EINTR - unless
  * the handler was installed with SIGNAL_RESTART: then the call is made
  * again with the same arguments, as if nothing had happened (a sleep
- * sleeps only the time that was left). SYS_HANDLE_WAIT and
- * SIGNAL_SUSPEND are never restarted (their timeouts would start over);
- * a futex wait with a timeout restarts with the whole timeout. A call
+ * sleeps only the time that was left, and so does a futex wait with a
+ * timeout: both wait until the deadline the first call computed).
+ * SYS_HANDLE_WAIT and SIGNAL_SUSPEND are never restarted. A call
  * that had already done part of its work (a pipe write of 100 KiB, half
  * written) returns what it did instead of -EINTR.
  *
@@ -82,6 +93,16 @@
  *   SIGNAL_SUSPEND (const uint64_t *mask) -> -EINTR
  *       Replace the thread's mask with *mask and sleep until a signal is
  *       delivered; when its handler returns, the old mask is back.
+ *   SIGNAL_ALTSTACK (const struct signal_stack *new, struct signal_stack *old) -> 0
+ *       (K96) Set (new != NULL) and/or read (old != NULL) the calling
+ *       thread's ALTERNATE SIGNAL STACK (below). new->flags: 0 (or
+ *       SIGNAL_STACK_ONSTACK, the same) to use [base, base + size),
+ *       SIGNAL_STACK_DISABLE to stop using one (base and size are then not
+ *       looked at). old->flags: SIGNAL_STACK_DISABLE when there is none,
+ *       SIGNAL_STACK_ONSTACK when the thread is running on it now.
+ *       -EFAULT: a pointer the kernel can't read or write. -EINVAL: other
+ *       flags, or a range not inside user space. -ENOMEM: size below
+ *       SIGNAL_STACK_MIN. -EPERM: changing it from a handler running on it.
  *   SIGNAL_RETURN () -> does not return to the caller
  *       Only for the restorer (below): end a handler, putting back the
  *       registers, FPU state and mask saved in the signal frame. A frame
@@ -92,7 +113,8 @@
  * HOW A HANDLER IS CALLED
  * The kernel builds a `struct signal_frame` below the interrupted stack
  * pointer (after the 128-byte red zone the x86-64 ABI gives every leaf
- * function), 16-byte aligned so the handler sees a normal call:
+ * function) - or from the top of the alternate stack (SIGNAL_ONSTACK,
+ * below) - 16-byte aligned so the handler sees a normal call:
  *
  *     handler(int signal, struct signal_info *info, struct signal_context *context)
  *
@@ -103,6 +125,19 @@
  *   never writes code into a program. `context` may be read and changed:
  *   what SIGNAL_RETURN finds there is what the program continues with
  *   (rflags only in its arithmetic and direction bits).
+ *
+ * THE ALTERNATE STACK (K96)
+ * A handler installed with SIGNAL_ONSTACK runs on the thread's alternate
+ * stack (SIGNAL_ALTSTACK), if it has one and is not on it already: the
+ * frame is built from its top. This is how a program catches running out
+ * of stack (SIGSEGV with no room left on the stack that overflowed).
+ * A signal arriving while a handler runs on the alternate stack is
+ * handled further down the same stack (below the running handler's frame
+ * and red zone), never from its top again; a frame that doesn't fit above
+ * its base ends the program as "no room" does. SIGNAL_RETURN puts the
+ * interrupted rsp back, so leaving the last handler leaves the stack. The
+ * memory is the program's own (any writable mapping), SIGNAL_STACK_SIZE
+ * bytes is a comfortable size; a new thread starts without one.
  *
  * FAULTS (K95)
  * When the program's own instruction faults - a bad pointer (SIGSEGV), a
@@ -158,6 +193,7 @@
 #define SIGNAL_PENDING      4u
 #define SIGNAL_SUSPEND      5u
 #define SIGNAL_RETURN       6u
+#define SIGNAL_ALTSTACK     7u
 
 /* SIGNAL_MASK's `how`. */
 #define SIGNAL_BLOCK        0u
@@ -172,7 +208,28 @@
 #define SIGNAL_RESTART      (1u << 0)   /* restart an interrupted system call  */
 #define SIGNAL_NODEFER      (1u << 1)   /* don't block the signal in its own handler */
 #define SIGNAL_RESETHAND    (1u << 2)   /* back to DEFAULT once delivered      */
-#define SIGNAL_FLAGS        (SIGNAL_RESTART | SIGNAL_NODEFER | SIGNAL_RESETHAND)
+#define SIGNAL_ONSTACK      (1u << 3)   /* run on the alternate stack (K96)    */
+#define SIGNAL_FLAGS        (SIGNAL_RESTART | SIGNAL_NODEFER | SIGNAL_RESETHAND | \
+                             SIGNAL_ONSTACK)
+
+/* Queuing (K98): deliveries that may wait beyond the first of each number,
+ * per program and per user (of the receiving programs). */
+#define SIGNAL_QUEUE_PROCESS  32
+#define SIGNAL_QUEUE_USER     128
+
+/* SIGNAL_ALTSTACK (K96): the same layout and flag values as Linux's
+ * stack_t (ss_sp, ss_flags, ss_size). */
+#define SIGNAL_STACK_ONSTACK  1u    /* old: running on it now; new: = 0       */
+#define SIGNAL_STACK_DISABLE  2u    /* no alternate stack                     */
+#define SIGNAL_STACK_MIN      2048u /* smaller: -ENOMEM (a frame is 712 bytes) */
+#define SIGNAL_STACK_SIZE     16384u    /* a good size for one                */
+struct signal_stack {
+    uint64_t base;          /* lowest address                                 */
+    uint32_t flags;         /* SIGNAL_STACK_*                                 */
+    uint32_t reserved;      /* not looked at                                  */
+    uint64_t size;          /* bytes                                          */
+};
+_Static_assert(sizeof(struct signal_stack) == 24, "struct signal_stack is ABI");
 
 struct signal_action {
     uint64_t handler;       /* SIGNAL_DEFAULT, SIGNAL_IGNORE or a function    */
@@ -233,6 +290,7 @@ _Static_assert(__builtin_offsetof(struct signal_frame, context) +
                __builtin_offsetof(struct signal_context, fpu) == 200,
                "signal frame layout");
 _Static_assert((200 + 8) % 16 == 0, "the FPU area is 16-byte aligned");
+_Static_assert(sizeof(struct signal_frame) == 712, "SIGNAL_STACK_MIN's comment");
 
 /* Exit codes of programs ended by a signal (see EXIT CODES above). */
 #define EXIT_SIGNALED(signal)    (-1200 - (int)(signal))

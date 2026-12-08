@@ -79,17 +79,170 @@ static void recompute_locked(struct process *p, struct thread *t)
         t->signal_pending = false;
 }
 
+/* ------------------------------------------------------------- queuing -- */
+/*
+ * K98. A pending bit stands for the first delivery of its signal; any
+ * more sent before it is taken wait in the process's queue, each with its
+ * own info, oldest first - the process's and its threads' in one list
+ * (`thread`: NULL for the process). The records come from a fixed pool:
+ * nothing is allocated under the signal lock, and the whole system's
+ * queued signals can never take more than the pool. Each record is
+ * charged to the receiving process (SIGNAL_QUEUE_PROCESS) and its user
+ * (SIGNAL_QUEUE_USER, counted in a small table); when any of the three
+ * is full, the signal merges with the pending one instead.
+ *
+ * LOCK ORDER: a process's signal lock -> queue_lock (nothing else).
+ */
+#define QUEUE_POOL   512                /* records for the whole system      */
+#define QUEUE_USERS  64                 /* users with records at one time    */
+
+struct signal_queued {
+    struct list_node   node;            /* process_signals.queue, or free    */
+    struct thread     *thread;          /* NULL: sent to the process         */
+    uint32_t           uid;             /* charged to                        */
+    struct signal_info info;
+};
+
+static struct spinlock queue_lock = SPINLOCK_INIT("signal queue");
+static struct signal_queued queue_pool[QUEUE_POOL];
+static struct list_node queue_free = LIST_INIT(queue_free);
+static bool queue_ready;
+static struct { uint32_t uid; uint32_t count; } queue_users[QUEUE_USERS];  /* count 0: free */
+
+/* queue_lock held: the user's count (a slot made if `make`), or NULL. */
+static uint32_t *queue_user_count_locked(uint32_t uid, bool make)
+{
+    int free_slot = -1;
+    for (int i = 0; i < QUEUE_USERS; i++) {
+        if (queue_users[i].count != 0 && queue_users[i].uid == uid)
+            return &queue_users[i].count;
+        if (queue_users[i].count == 0 && free_slot < 0)
+            free_slot = i;
+    }
+    if (!make || free_slot < 0)
+        return NULL;
+    queue_users[free_slot].uid = uid;
+    return &queue_users[free_slot].count;
+}
+
+/* A record charged to p and its user, or NULL (a cap reached). p's lock held. */
+static struct signal_queued *queue_alloc_locked(struct process *p)
+{
+    if (p->signals.queued >= SIGNAL_QUEUE_PROCESS)
+        return NULL;
+    uint32_t uid = process_cred(p).uid;
+    struct signal_queued *q = NULL;
+    uint64_t flags = spin_lock_irqsave(&queue_lock);
+    if (!queue_ready) {
+        for (int i = 0; i < QUEUE_POOL; i++)
+            list_push_back(&queue_free, &queue_pool[i].node);
+        queue_ready = true;
+    }
+    uint32_t *count = queue_user_count_locked(uid, true);
+    if (count != NULL && *count < SIGNAL_QUEUE_USER && !list_empty(&queue_free)) {
+        q = list_entry(list_pop_front(&queue_free), struct signal_queued, node);
+        (*count)++;
+        q->uid = uid;
+    }
+    spin_unlock_irqrestore(&queue_lock, flags);
+    if (q != NULL)
+        p->signals.queued++;
+    return q;
+}
+
+/* Take q off p's queue and give it back. p's lock held. */
+static void queue_release_locked(struct process *p, struct signal_queued *q)
+{
+    list_remove(&q->node);
+    KASSERT(p->signals.queued > 0);
+    p->signals.queued--;
+    uint64_t flags = spin_lock_irqsave(&queue_lock);
+    uint32_t *count = queue_user_count_locked(q->uid, false);
+    KASSERT(count != NULL && *count > 0);
+    (*count)--;
+    list_push_back(&queue_free, &q->node);
+    spin_unlock_irqrestore(&queue_lock, flags);
+}
+
+/* Queue another delivery of info->signal behind the pending one, for
+ * thread t (NULL: the process). False if a cap is reached (then it
+ * merges). p's lock held. */
+static bool queue_add_locked(struct process *p, struct thread *t, const struct signal_info *info)
+{
+    struct signal_queued *q = queue_alloc_locked(p);
+    if (q == NULL)
+        return false;
+    q->thread = t;
+    q->info = *info;
+    list_push_back(&p->signals.queue, &q->node);
+    return true;
+}
+
+/* The oldest delivery of `sig` queued for thread t (NULL: the process),
+ * taken off the queue into *info; false if there is none. p's lock held. */
+static bool queue_take_locked(struct process *p, struct thread *t, int sig,
+                              struct signal_info *info)
+{
+    list_for_each(node, &p->signals.queue) {
+        struct signal_queued *q = list_entry(node, struct signal_queued, node);
+        if (q->thread == t && q->info.signal == sig) {
+            *info = q->info;
+            queue_release_locked(p, q);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Throw away what is queued for thread t (`all`: for anyone), of `sig`
+ * (0: of every signal). p's lock held. */
+static void queue_drop_locked(struct process *p, struct thread *t, bool all, int sig)
+{
+    list_for_each_safe(node, &p->signals.queue) {
+        struct signal_queued *q = list_entry(node, struct signal_queued, node);
+        if ((all || q->thread == t) && (sig == 0 || q->info.signal == sig))
+            queue_release_locked(p, q);
+    }
+}
+
+size_t signal_queued_count(struct process *p)
+{
+    uint64_t flags = spin_lock_irqsave(&p->signals.lock);
+    size_t n = p->signals.queued;
+    spin_unlock_irqrestore(&p->signals.lock, flags);
+    return n;
+}
+
+size_t signal_queued_user_count(uint32_t uid)
+{
+    uint64_t flags = spin_lock_irqsave(&queue_lock);
+    uint32_t *count = queue_user_count_locked(uid, false);
+    size_t n = count != NULL ? *count : 0;
+    spin_unlock_irqrestore(&queue_lock, flags);
+    return n;
+}
+
 void signal_process_init(struct process *p)
 {
     p->signals.lock = (struct spinlock)SPINLOCK_INIT("process signals");
     list_node_init(&p->signals.end_node);
+    list_init(&p->signals.queue);
     /* actions, pending, info: zero (kzalloc) = every action DEFAULT. */
+}
+
+void signal_process_free(struct process *p)
+{
+    uint64_t flags = spin_lock_irqsave(&p->signals.lock);
+    queue_drop_locked(p, NULL, true, 0);
+    spin_unlock_irqrestore(&p->signals.lock, flags);
 }
 
 void signal_thread_init(struct thread *t, const struct thread *creator)
 {
     t->signals.blocked = creator != NULL ? creator->signals.blocked : 0;
     t->signals.syscall = -1;
+    t->signals.alt_base = 0;            /* no alternate stack (K96) */
+    t->signals.alt_size = 0;
 }
 
 /* ------------------------------------------------------------- sending -- */
@@ -115,8 +268,13 @@ static void send_locked(struct process *p, void *context)
     uint64_t flags = spin_lock_irqsave(&p->signals.lock);
     if (!ignored(p, r->sig)) {
         uint64_t bit = SIGNAL_BIT(r->sig);
+        /* Already pending: queued behind it (K98), or - a cap reached -
+         * merged with it, which keeps the first one's info. */
+        if ((p->signals.pending & bit) == 0)
+            p->signals.info[r->sig] = r->info;
+        else
+            queue_add_locked(p, NULL, &r->info);
         p->signals.pending |= bit;
-        p->signals.info[r->sig] = r->info;
         /* The first thread that does not block it (the main thread
          * first). If all block it, it stays pending until one unblocks
          * it (SIGNAL_MASK re-targets). */
@@ -162,16 +320,35 @@ void signal_child_ended(struct process *parent, int64_t child_pid, int status)
     send(parent, SIGCHLD, &info);   /* -ESRCH: the parent is ending too */
 }
 
+/* The info of a signal sent to one thread: by the kernel, or by a thread
+ * of its own process. */
+static void thread_signal_info(struct process *p, int sig, bool from_kernel,
+                               struct signal_info *info)
+{
+    memset(info, 0, sizeof *info);
+    info->signal = sig;
+    info->code = from_kernel ? SIGNAL_FROM_KERNEL : SIGNAL_FROM_THREAD;
+    info->sender_pid = from_kernel ? 0 : process_pid(p);
+    info->sender_uid = from_kernel ? 0 : process_cred(p).uid;
+}
+
 /* Queue `sig` on thread t of p (p's lock held by the caller's caller). */
 static void send_thread_signal_locked(struct process *p, struct thread *t, int sig,
                                       bool from_kernel)
 {
     uint64_t bit = SIGNAL_BIT(sig);
-    t->signals.pending |= bit;
-    if (from_kernel)
-        t->signals.pending_from_kernel |= bit;
-    else
-        t->signals.pending_from_kernel &= ~bit;
+    if (t->signals.pending & bit) {
+        /* Behind the pending one (K98); merged with it if a cap is reached. */
+        struct signal_info info;
+        thread_signal_info(p, sig, from_kernel, &info);
+        queue_add_locked(p, t, &info);
+    } else {
+        t->signals.pending |= bit;
+        if (from_kernel)
+            t->signals.pending_from_kernel |= bit;
+        else
+            t->signals.pending_from_kernel &= ~bit;
+    }
     recompute_locked(p, t);
 }
 
@@ -347,6 +524,7 @@ bool signal_stop_pending(struct process *p)
 
 void signal_process_exiting(struct process *p)
 {
+    signal_process_free(p);             /* nothing will be delivered any more */
     uint64_t flags = spin_lock_irqsave(&end_lock);
     bool linked = list_node_linked(&p->signals.end_node);
     if (linked)
@@ -356,10 +534,12 @@ void signal_process_exiting(struct process *p)
         process_put(p);                 /* never the last: our thread holds one */
 }
 
-void signal_thread_left_locked(struct process *p)
+void signal_thread_left_locked(struct process *p, struct thread *gone)
 {
     uint64_t flags = spin_lock_irqsave(&p->signals.lock);
-    if (p->signals.pending != 0) {
+    if (gone != NULL)
+        queue_drop_locked(p, gone, false, 0);   /* only it would have taken them */
+    if (p->signals.pending != 0 && !p->exiting) {
         list_for_each(node, &p->threads)
             recompute_locked(p, list_entry(node, struct thread, process_node));
     }
@@ -371,7 +551,7 @@ void signal_thread_left_locked(struct process *p)
 static void retarget_locked(struct process *p, void *context)
 {
     (void)context;
-    signal_thread_left_locked(p);
+    signal_thread_left_locked(p, NULL);
 }
 
 /* ---------------------------------------------------------- restarting -- */
@@ -381,9 +561,20 @@ void signal_syscall_enter(struct interrupt_frame *frame)
     struct thread *t = thread_current();
     t->signals.syscall = (int64_t)frame->rax;
     t->signals.frame = frame;
-    t->signals.restart_active = t->signals.restarting;
-    t->signals.restarting = false;
-    if (!t->signals.restart_active)
+    /* The restart is an armed one's call, from the very `syscall`
+     * instruction and stack it was cut short at. A handler's own calls
+     * (before its SIGNAL_RETURN arms it, or in another handler that comes
+     * first) leave a pending restart alone (K98: before, the handler's
+     * first call took it, and a restarted sleep or futex wait started its
+     * whole timeout again). */
+    t->signals.restart_active = t->signals.restart_armed &&
+        frame->rip - SYSCALL_INSTRUCTION_SIZE == t->signals.restart_rip &&
+        frame->rsp == t->signals.restart_rsp;
+    if (t->signals.restart_active) {
+        t->signals.restart_armed = false;
+        t->signals.restart_pending = false;
+    }
+    if (!t->signals.restart_active && !t->signals.restart_pending)
         t->signals.restart_deadline_set = false;
 }
 
@@ -418,7 +609,10 @@ static void restart(struct thread *t, struct interrupt_frame *frame)
 {
     frame->rip -= SYSCALL_INSTRUCTION_SIZE;
     frame->rax = (uint64_t)t->signals.syscall;
-    t->signals.restarting = true;
+    t->signals.restart_rip = frame->rip;
+    t->signals.restart_rsp = frame->rsp;
+    t->signals.restart_pending = true;
+    t->signals.restart_armed = false;   /* by SIGNAL_RETURN, or the caller */
 }
 
 /* ---------------------------------------------------------- delivering -- */
@@ -442,30 +636,57 @@ static int take_locked(struct process *p, struct thread *t, struct signal_info *
     int sig = __builtin_ctzll(mine | shared) + 1;
     uint64_t bit = SIGNAL_BIT(sig);
     memset(info, 0, sizeof *info);
+    /* The next one queued behind it (K98) becomes the pending one. */
+    struct signal_info next;
     if (mine & bit) {
         bool kernel = (t->signals.pending_from_kernel & bit) != 0;
+        thread_signal_info(p, sig, kernel, info);
         t->signals.pending &= ~bit;
         t->signals.pending_from_kernel &= ~bit;
-        info->signal = sig;
-        info->code = kernel ? SIGNAL_FROM_KERNEL : SIGNAL_FROM_THREAD;
-        info->sender_pid = kernel ? 0 : process_pid(p);
-        info->sender_uid = kernel ? 0 : process_cred(p).uid;
+        if (queue_take_locked(p, t, sig, &next)) {
+            t->signals.pending |= bit;
+            if (next.code == SIGNAL_FROM_KERNEL)
+                t->signals.pending_from_kernel |= bit;
+        }
     } else {
         p->signals.pending &= ~bit;
         *info = p->signals.info[sig];
+        if (queue_take_locked(p, NULL, sig, &next)) {
+            p->signals.pending |= bit;
+            p->signals.info[sig] = next;
+        }
     }
     return sig;
 }
 
-/* Build the handler's frame on the program's stack and point `frame` at
+/* Is `sp` on the calling thread's alternate stack (K96)? */
+static bool on_alt_stack(const struct thread *t, uint64_t sp)
+{
+    return t->signals.alt_size != 0 && sp - t->signals.alt_base < t->signals.alt_size;
+}
+
+/* Build the handler's frame on the program's stack - or at the top of the
+ * thread's alternate stack (SIGNAL_ONSTACK, K96) - and point `frame` at
  * the handler. False if the stack can't take it. */
 static bool push_frame(struct interrupt_frame *frame, int sig, const struct signal_info *info,
                        const struct signal_action *action, uint64_t old_blocked)
 {
+    struct thread *t = thread_current();
     uint64_t sp = frame->rsp;
-    if (sp < PAGE_SIZE + RED_ZONE + sizeof(struct signal_frame) || sp > USER_SPACE_END)
-        return false;
-    sp -= RED_ZONE + sizeof(struct signal_frame);
+    uint64_t floor = PAGE_SIZE;         /* the lowest byte the frame may use */
+    uint64_t skip = RED_ZONE;           /* the interrupted code's red zone   */
+    if (on_alt_stack(t, sp)) {
+        /* A handler is running on it: further down, never from its top
+         * again (that would overwrite the running handler). */
+        floor = t->signals.alt_base;
+    } else if ((action->flags & SIGNAL_ONSTACK) && t->signals.alt_size != 0) {
+        floor = t->signals.alt_base;
+        sp = t->signals.alt_base + t->signals.alt_size;
+        skip = 0;                       /* nobody's red zone up there */
+    }
+    if (sp < floor + skip + sizeof(struct signal_frame) + 24 || sp > USER_SPACE_END)
+        return false;                   /* (24: room for the alignment below) */
+    sp -= skip + sizeof(struct signal_frame);
     sp = (sp & ~15ull) - 8;             /* as after a call: rsp + 8 aligned */
 
     struct signal_frame f;
@@ -533,8 +754,10 @@ void signal_deliver(struct interrupt_frame *frame)
             /* The wait was cut short by a signal that then needed nothing
              * (ignored meanwhile, or taken by another thread): make the
              * call again, unnoticed. */
-            if (interrupted && t->signals.syscall != SYS_EXIT)
+            if (interrupted && t->signals.syscall != SYS_EXIT) {
                 restart(t, frame);
+                t->signals.restart_armed = true;    /* no handler: next call */
+            }
             return;
         }
         struct signal_action action = p->signals.actions[sig];
@@ -684,6 +907,10 @@ static int64_t signal_return(void)
         process_with_lock(p, retarget_locked, NULL);
     /* Not a system call returning any more: never "restart" this. */
     t->signals.syscall = -1;
+    /* Back at a call cut short with SIGNAL_RESTART: it is the next one. */
+    if (t->signals.restart_pending && frame->rip == t->signals.restart_rip &&
+        frame->rsp == t->signals.restart_rsp)
+        t->signals.restart_armed = true;
     return rax;
 }
 
@@ -714,8 +941,10 @@ static int64_t signal_action(uint64_t sig, uint64_t new_user, uint64_t old_user)
         p->signals.actions[sig] = new_action;
         /* Ignored from now on: what is pending of it goes (POSIX). Thread
          * flags are corrected at their next delivery. */
-        if (ignored(p, (int)sig))
+        if (ignored(p, (int)sig)) {
             p->signals.pending &= ~SIGNAL_BIT(sig);
+            queue_drop_locked(p, NULL, true, (int)sig);     /* the threads' too */
+        }
     }
     spin_unlock_irqrestore(&p->signals.lock, flags);
     if (old_user != 0 && copy_to_user((void *)old_user, &old_action, sizeof old_action) < 0)
@@ -788,6 +1017,49 @@ static int64_t signal_suspend(uint64_t mask_user)
     return -EINTR;
 }
 
+/* SIGNAL_ALTSTACK (K96). Only the calling thread uses these fields. */
+static int64_t signal_altstack(uint64_t new_user, uint64_t old_user)
+{
+    struct thread *t = thread_current();
+    bool on_it = t->signals.frame != NULL && on_alt_stack(t, t->signals.frame->rsp);
+    struct signal_stack old = {
+        .base = t->signals.alt_base, .size = t->signals.alt_size,
+        .flags = t->signals.alt_size == 0 ? SIGNAL_STACK_DISABLE
+               : on_it                    ? SIGNAL_STACK_ONSTACK : 0,
+    };
+    struct signal_stack new_stack;
+    if (new_user != 0 &&
+        copy_from_user(&new_stack, (const void *)new_user, sizeof new_stack) < 0)
+        return -EFAULT;
+    if (old_user != 0 && !user_range_ok(old_user, sizeof old))
+        return -EFAULT;
+    if (new_user != 0) {
+        /* Not from under a handler running on it (POSIX). */
+        if (on_it)
+            return -EPERM;
+        if (new_stack.flags != 0 && new_stack.flags != SIGNAL_STACK_ONSTACK &&
+            new_stack.flags != SIGNAL_STACK_DISABLE)
+            return -EINVAL;
+        if (new_stack.flags == SIGNAL_STACK_DISABLE) {
+            new_stack.base = 0;
+            new_stack.size = 0;
+        } else {
+            if (new_stack.size < SIGNAL_STACK_MIN)
+                return -ENOMEM;
+            if (new_stack.base == 0 || new_stack.base >= USER_SPACE_END ||
+                new_stack.size > USER_SPACE_END - new_stack.base)
+                return -EINVAL;
+        }
+    }
+    if (old_user != 0 && copy_to_user((void *)old_user, &old, sizeof old) < 0)
+        return -EFAULT;
+    if (new_user != 0) {
+        t->signals.alt_base = new_stack.base;
+        t->signals.alt_size = new_stack.size;
+    }
+    return 0;
+}
+
 int64_t sys_signal(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
 {
     (void)d;
@@ -819,6 +1091,8 @@ int64_t sys_signal(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
         return signal_suspend(a);
     case SIGNAL_RETURN:
         return signal_return();
+    case SIGNAL_ALTSTACK:
+        return signal_altstack(a, b);
     default:
         return -EINVAL;
     }

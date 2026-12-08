@@ -24,6 +24,7 @@
 #include "lib/kprintf.h"
 #include "lib/string.h"
 #include "security/security.h"
+#include "abi/exceptions.h"
 
 static struct process *start(const char *const *argv, size_t argc)
 {
@@ -162,6 +163,75 @@ KTEST(a_signal_to_a_job_reaches_its_children)
     KCHECK(wait_for_handler(p, SIGTERM));
     signal_send_tree(p, SIGTERM);
     KCHECK_EQ(finish(p, 4000), 42);
+}
+
+/* K98: the same signal sent five times while blocked comes five times,
+ * each with its own sender, oldest first. */
+KTEST(queued_signals_keep_each_senders_info_in_order)
+{
+    const char *argv[] = { "signaltest", "queueorder" };
+    struct process *p = start(argv, 2);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    KCHECK(wait_for_handler(p, SIGUSR2));   /* SIGUSR1 is blocked by now */
+    for (int i = 0; i < 5; i++)
+        KCHECK_EQ(signal_send_kernel(p, SIGUSR1, 101 + i), 0);
+    KCHECK_EQ(signal_queued_count(p), 4);   /* one pending, four behind it */
+    KCHECK_EQ(signal_send_kernel(p, SIGUSR2, 0), 0);
+    KCHECK_EQ(finish(p, 10000), 5);
+}
+
+/* K98: a program's queue stops at SIGNAL_QUEUE_PROCESS and a user's at
+ * SIGNAL_QUEUE_USER (then signals merge); all of it goes back when the
+ * programs end. */
+KTEST(signal_queues_are_capped_per_program_and_per_user)
+{
+    enum { PROGRAMS = SIGNAL_QUEUE_USER / SIGNAL_QUEUE_PROCESS + 1 };
+    struct cred user = CRED_USER;
+    size_t before = signal_queued_user_count(user.uid);
+    KCHECK_EQ(before, 0);
+    const char *argv[] = { "signaltest", "blockall" };
+    struct process *p[PROGRAMS];
+    for (int i = 0; i < PROGRAMS; i++) {
+        p[i] = start(argv, 2);
+        KCHECK(p[i] != NULL);
+        if (p[i] != NULL)
+            KCHECK(wait_for_handler(p[i], SIGUSR2));
+    }
+    size_t total = 0;
+    for (int i = 0; i < PROGRAMS; i++) {
+        if (p[i] == NULL)
+            continue;
+        for (int n = 0; n < SIGNAL_QUEUE_PROCESS + 10; n++)
+            KCHECK_EQ(signal_send_kernel(p[i], SIGUSR1, 0), 0);
+        size_t queued = signal_queued_count(p[i]);
+        KCHECK(queued <= SIGNAL_QUEUE_PROCESS);
+        if (i < PROGRAMS - 1)
+            KCHECK_EQ(queued, SIGNAL_QUEUE_PROCESS);
+        else
+            KCHECK_EQ(queued, 0);           /* the user's allowance is used up */
+        total += queued;
+    }
+    KCHECK_EQ(total, SIGNAL_QUEUE_USER);
+    KCHECK_EQ(signal_queued_user_count(user.uid), SIGNAL_QUEUE_USER);
+    for (int i = 0; i < PROGRAMS; i++) {
+        if (p[i] == NULL)
+            continue;
+        process_kill(p[i]);
+        KCHECK_EQ(finish(p[i], 4000), EXIT_KILLED);
+    }
+    KCHECK_EQ(signal_queued_user_count(user.uid), 0);
+}
+
+/* K96: a SIGSEGV handler on the alternate stack catches a real stack
+ * overflow, and the program finishes normally; without one, the crash. */
+KTEST(a_handler_on_the_alternate_stack_catches_a_stack_overflow)
+{
+    const char *with[] = { "signaltest", "stackoverflow" };
+    KCHECK_EQ(run(with, 2), 0);
+    const char *without[] = { "signaltest", "stacknoalt" };
+    KCHECK_EQ(run(without, 2), EXIT_CRASHED(EXCEPTION_PAGE_FAULT));
 }
 
 KTEST(signals_give_back_all_kernel_memory)
