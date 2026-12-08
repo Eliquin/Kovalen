@@ -33,6 +33,7 @@
 #include "sync/mutex.h"
 #include "shell/jobs.h"
 #include "shell/recover_cmds.h"
+#include "shell/image_cmds.h"
 #include "shell/diag_cmds.h"
 #include "shell/memtest_cmds.h"
 #include "shell/files.h"
@@ -581,8 +582,11 @@ static const struct command commands[] = {
     { "recover",  cmd_recover,  CAT_DISKS,    ROOT,
       "copy files or a whole folder onto another disk, checked; again continues: "
       "'recover /windows/Users/Ana/Pictures /rescued'", NULL },
+    { "image",    cmd_image,    CAT_DISKS,    ROOT,
+      "copy a whole (dying) disk into a file, with a map of bad sectors: "
+      "'image usb0 /disk1/usb0.img'; 'image --resume ...' continues", NULL },
     { "fsck",     cmd_fsck,     CAT_DISKS,    ROOT,
-      "check a FAT32 volume: 'fsck [/disk] [repair]'", NULL },
+      "check a FAT32 or exFAT volume: 'fsck [/disk|usb0p1] [repair]'", NULL },
     { "format",   cmd_format,   CAT_DISKS,    ROOT,
       "erase a disk and make it FAT32: 'format sata1 [LABEL]'", NULL },
     { "disk",     cmd_disk,     CAT_DISKS,    ROOT,

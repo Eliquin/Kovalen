@@ -1139,6 +1139,23 @@ Before copying from a disk that misbehaves, `hw disks` shows an NVMe
 disk's own health report (SMART): a verdict, wear, spare blocks,
 temperature, media errors and unsafe shutdowns. *FAILING* means copy
 what matters off it now. `sysmon --print disks` prints the same.
+For such a disk, `sudo image nvme0 /rescued/nvme0.img` first copies the
+whole disk (or one partition) into a file, 1 MiB at a time; a part that
+can't be read is tried again sector by sector, and sectors that still
+fail become zeros, listed in `nvme0.img.map` (GNU ddrescue's map
+format). It shows MB/s, the time left and the bad sectors; Ctrl+C stops
+it with the map saved, and `image --resume nvme0 /rescued/nvme0.img`
+continues and tries the bad sectors once more. It never writes to the
+disk it reads, and refuses a file on that same disk, a stick without
+room, or FAT32 for an image of 4 GiB or more (use exFAT). An image of a
+BitLocker partition stays encrypted.
+An exFAT stick that Windows or a camera didn't unmount cleanly is mounted
+read-only. `fsck usb0` checks it and says what is wrong (lost space,
+files sharing space, damaged entries); `sudo fsck usb0 repair` unmounts
+it, frees lost space, cuts a damaged file down to its readable part
+(and says which), fixes checksums, clears the "dirty" mark and mounts it
+again writable. It refuses what it doesn't fully understand (changing
+nothing), and never repairs the NVMe.
 `sudo selftest` runs each app's own self-test (all, or the ones named:
 `selftest notepad paint`) and ends with a line each: passed or FAILED.
 `sudo memtest` writes patterns into the RAM that is free and reads them

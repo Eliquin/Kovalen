@@ -172,6 +172,18 @@ bool block_claimed(const struct block_device *dev);
 int  block_read_device(struct block_device *disk, uint64_t lba, size_t count, void *buffer);
 
 /*
+ * Read sectors of a disk OR A PARTITION straight from the driver, around
+ * the cache and exactly the sectors asked - for imaging a failing disk
+ * (`image`), where one bad sector must not fail the 4 KiB block around
+ * it, and a whole disk read must not push everything else out of the
+ * cache. Never writes. Single sectors may fail on disks whose own sectors
+ * are 4 KiB (-EIO, as a bad sector does): read in multiples of 8 sectors
+ * from a multiple of 8 on the whole disk where that matters. 0, -EINVAL
+ * (outside the device), -EIO. Thread context.
+ */
+int  block_read_uncached(struct block_device *dev, uint64_t lba, size_t count, void *buffer);
+
+/*
  * For a task manager (SYS_DISK's DISK_IO): every WHOLE disk's traffic
  * counters, copied while the device list is locked - so a disk that is
  * unplugged meanwhile is either fully in the copy or not at all, never a
