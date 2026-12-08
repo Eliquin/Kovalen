@@ -1385,7 +1385,10 @@ shows what it would run. A release ISO still needs the full `make test`.
 and on a q35 machine with an Intel IOMMU and QEMU's `edu` test device
 (`make test-iommu`). The second run proves that every driver still works
 when each device may reach only its own memory, and a test makes the
-`edu` device write outside its memory to see the IOMMU stop it.
+`edu` device write outside its memory to see the IOMMU stop it. The
+IOMMU run has only the tests of the code that reaches devices (drivers,
+disks, file systems, the network: `IOMMU_TEST_DIRS` in the GNUmakefile,
+the kernel's `ktest.dirs=` option); the plain run has them all.
 
 **The Secure Boot chain** is tested end to end:
 

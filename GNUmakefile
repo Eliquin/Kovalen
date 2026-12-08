@@ -549,9 +549,19 @@ test: test-plain test-iommu host-tests
 test-plain: build/kovalen-test.iso
 	tests/run-tests.sh build/kovalen-test.iso
 
+# Behind the IOMMU only the tests of the code that reaches devices run
+# (ktest.dirs: drivers, disks, file systems on real disks, the network):
+# the others - processes, sessions, the shell, memory, the libraries - do
+# nothing a device could see, and the plain run already has them.
+IOMMU_TEST_DIRS := src/drivers/,src/block/,src/fs/,src/net/
+build/limine-iommu.conf: build/limine-test.conf GNUmakefile
+	@sed 's#^\( *cmdline: selftest\)#\1 ktest.dirs=$(IOMMU_TEST_DIRS)#' $< > $@
+build/kovalen-iommu.iso: build/limine-iommu.conf $(ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-iommu.conf,$@,test)
+
 # (After test-plain when both run: they share the disk images in build/.)
-test-iommu: build/kovalen-test.iso | $(if $(filter test,$(MAKECMDGOALS)),test-plain)
-	TEST_IOMMU=1 tests/run-tests.sh build/kovalen-test.iso
+test-iommu: build/kovalen-iommu.iso | $(if $(filter test,$(MAKECMDGOALS)),test-plain)
+	TEST_IOMMU=1 tests/run-tests.sh build/kovalen-iommu.iso
 
 # The Secure Boot chain, end to end (tests/secureboot-test.sh): kovalen.iso's
 # files signed with a throwaway key, booted in QEMU on OVMF with Secure

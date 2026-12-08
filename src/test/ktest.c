@@ -86,6 +86,9 @@ static void check_left_clean(struct ktest_context *ctx)
  * Boot options for chasing a rare failure: "ktest=WORD" runs only the
  * tests whose name contains WORD, and "ktest.repeat=N" (1-1000) runs them
  * N times over (make test-one KTEST=WORD REPEAT=N). Each pass counts.
+ * "ktest.dirs=src/drivers/,src/net/" runs only the tests whose source
+ * file starts with one of those (comma-separated) paths: `make test-iommu`
+ * runs the tests of the code that reaches devices this way.
  */
 static bool option_value(const char *cmdline, const char *key, char *out, size_t size)
 {
@@ -128,6 +131,21 @@ static void wait_for_disks(void)
     }
 }
 
+/* Is `file` under one of the comma-separated paths in `dirs` ("" = all)? */
+static bool in_dirs(const char *file, const char *dirs)
+{
+    if (dirs[0] == '\0')
+        return true;
+    for (const char *p = dirs; *p != '\0';) {
+        const char *end = strchr(p, ',');
+        size_t n = end != NULL ? (size_t)(end - p) : strlen(p);
+        if (n > 0 && strncmp(file, p, n) == 0)
+            return true;
+        p += n + (end != NULL);
+    }
+    return false;
+}
+
 bool ktest_run_all(void)
 {
     /* The linker symbols are separate objects to C: compute the count from
@@ -138,26 +156,30 @@ bool ktest_run_all(void)
     size_t count = total;
 
     const char *cmdline = boot_info()->cmdline;
-    char only[64] = "", repeat_text[8];
+    char only[64] = "", dirs[160] = "", repeat_text[8];
     unsigned repeat = 1;
     option_value(cmdline, "ktest", only, sizeof only);
+    option_value(cmdline, "ktest.dirs", dirs, sizeof dirs);
     if (option_value(cmdline, "ktest.repeat", repeat_text, sizeof repeat_text)) {
         unsigned n = 0;
         for (const char *c = repeat_text; *c >= '0' && *c <= '9' && n < 100000; c++)
             n = n * 10 + (unsigned)(*c - '0');
         repeat = n < 1 ? 1 : n > 1000 ? 1000 : n;
     }
-    if (only[0] != '\0') {
+    if (only[0] != '\0' || dirs[0] != '\0') {
         count = 0;
         for (size_t i = 0; i < total; i++)
-            if (strstr(__kernel_tests_start[i]->name, only) != NULL)
+            if (strstr(__kernel_tests_start[i]->name, only) != NULL &&
+                in_dirs(__kernel_tests_start[i]->file, dirs))
                 count++;
     }
     total = count * repeat;
 
     wait_for_disks();
     tests_running = true;
-    if (only[0] != '\0' || repeat > 1)
+    if (dirs[0] != '\0')
+        kprintf("Running %zu kernel tests (those in %s)...\n", total, dirs);
+    else if (only[0] != '\0' || repeat > 1)
         kprintf("Running %zu kernel tests (those with '%s' in their name, %u time%s)...\n",
                 total, only[0] ? only : "", repeat, repeat == 1 ? "" : "s");
     else
@@ -169,7 +191,8 @@ bool ktest_run_all(void)
     for (size_t round = 0; round < repeat; round++)
     for (size_t i = 0; i < all; i++) {
         const struct ktest *test = __kernel_tests_start[i];
-        if (only[0] != '\0' && strstr(test->name, only) == NULL)
+        if ((only[0] != '\0' && strstr(test->name, only) == NULL) ||
+            !in_dirs(test->file, dirs))
             continue;
         struct ktest_context ctx = { .failed = false };
 
