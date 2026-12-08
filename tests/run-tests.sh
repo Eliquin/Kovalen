@@ -139,18 +139,19 @@ PY
     printf 'hello from the host\n' > build/hello.txt
     MTOOLS_SKIP_CHECK=1 mcopy -i "${HOST_DISK}@@$(( PART_START * 512 ))" build/hello.txt ::/HELLO.TXT
     # Kondensar's test archives (tests/make-kondensar-archives.py, made by
-    # the GNUmakefile before this runs) in a folder "kz", which boot moves
-    # into root's home with the disk's other loose files
-    # (src/proc/kondensar_test.c).
+    # the GNUmakefile before this runs) in Kovalen/kz. Boot never moves
+    # the Kovalen folder; loose on the disk, the archives would go into
+    # root's home, too big for the encrypted homes tests' 16 MiB disk
+    # (src/proc/kondensar_test.c, src/session/vault_test.c).
     if [ -f build/kondensar-archives/.made ]; then
-        MTOOLS_SKIP_CHECK=1 mmd -i "${HOST_DISK}@@$(( PART_START * 512 ))" ::/kz
+        MTOOLS_SKIP_CHECK=1 mmd -i "${HOST_DISK}@@$(( PART_START * 512 ))" ::/Kovalen ::/Kovalen/kz
         MTOOLS_SKIP_CHECK=1 mcopy -s -i "${HOST_DISK}@@$(( PART_START * 512 ))" \
-            build/kondensar-archives/src ::/kz/
+            build/kondensar-archives/src ::/Kovalen/kz/
         for f in build/kondensar-archives/*.zip build/kondensar-archives/*.tar \
                  build/kondensar-archives/*.gz build/kondensar-archives/*.tgz \
                  build/kondensar-archives/names.txt; do
             MTOOLS_SKIP_CHECK=1 mcopy -i "${HOST_DISK}@@$(( PART_START * 512 ))" "$f" \
-                "::/kz/$(basename "$f")"
+                "::/Kovalen/kz/$(basename "$f")"
         done
     fi
     DISK_ARGS+=(-drive "file=${HOST_DISK},if=none,id=hostdisk,format=raw"
