@@ -110,6 +110,11 @@ const char *const boot_policy_required[] = {
     "/boot/bin/sessionk",       /* the session manager                      */
     "/boot/bin/login",          /* where passwords are typed                */
     "/boot/bin/desktop",        /* the person's session; the lock screen    */
+    /* Their service files too: without them initk never starts them, and
+     * a release built from a tree that lost one would otherwise not notice
+     * (the list is made from the files that are there). */
+    "/boot/res/services/accountk.conf",
+    "/boot/res/services/sessionk.conf",
     NULL,
 };
 

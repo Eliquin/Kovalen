@@ -421,6 +421,16 @@ uint64_t initk_next_deadline(const struct initk_registry *r);
 /* RESCUE if a critical service is failed, DEGRADED if an optional one
  * is, NONE otherwise. */
 enum initk_outcome initk_outcome(const struct initk_registry *r);
+/*
+ * At boot (not `initk --test`): is something missing that no boot can do
+ * without? The service folder read and not empty, and an account service
+ * and a session service that will start (not refused, in a cycle or
+ * turned off): without them nobody can log in, and initk would just sit
+ * there. true with the reason in `why`: the caller opens the rescue
+ * console. `loaded` is what initk_load_dir returned.
+ */
+bool initk_core_missing(const struct initk_registry *r, int loaded, const char *dir,
+                        char *why, size_t size);
 /* "1.5 s" */
 void initk_format_ms(uint64_t ms, char *out, size_t size);
 

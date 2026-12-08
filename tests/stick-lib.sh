@@ -15,12 +15,15 @@
 #               locked:<reason>  as rescue, but a release build with no
 #                                account service it may trust: the console
 #                                stays locked and never asks for a login
+#               initrescue:<reason>  initk starts, then hands over to the
+#                                rescue console with "<reason>" in its
+#                                line; the login screen never starts
 #               crash:<text>     a kernel crash report with <text> in it
 #       also    (optional) more lines the log must hold, separated by " && "
 #   prepare NAME STICK-FOLDER    changes the copy for case NAME
 #
-# then call run_all. Options: JOBS=n (machines at once, default CPU
-# count, max 4), TIMEOUT=s (seconds per machine, default 150). A script
+# then call run_all. Options: ONLY=name,name (just those cases), JOBS=n
+# (machines at once, default CPU count, max 4), TIMEOUT=s (seconds per machine, default 150). A script
 # may set QEMU_SMP (processors per machine, default 1) before run_all.
 # =============================================================================
 
@@ -127,6 +130,18 @@ judge() {
                 echo "FAIL: wrong reason - $(grep -a -m1 'Rescue: THE RESCUE' "$log")"
             fi
         fi ;;
+    initrescue)
+        if grep -aq "Session: login screen started" "$log"; then
+            echo "FAIL: the login screen started"
+        elif grep -aq "Rescue: THE RESCUE CONSOLE TAKES OVER" "$log" && grep -aq "login:" "$log"; then
+            if ! grep -aq "initk: process [0-9]*, the service manager" "$log"; then
+                echo "FAIL: initk never started"
+            elif grep -a "Rescue: THE RESCUE CONSOLE TAKES OVER" "$log" | grep -aqF "$text"; then
+                echo PASS
+            else
+                echo "FAIL: wrong reason - $(grep -a -m1 'Rescue: THE RESCUE' "$log")"
+            fi
+        fi ;;
     locked)
         # A release rescue with no account service it may trust: the
         # console says why and stays locked (no password can be checked).
@@ -208,6 +223,13 @@ run_case() {
 
 # run_all: every case in CASES, JOBS at a time; exit status 0 if all passed.
 run_all() {
+    if [ -n "${ONLY:-}" ]; then         # ONLY=name,name: just those cases
+        local kept=() c
+        for c in "${CASES[@]}"; do
+            [[ ",$ONLY," == *",$(trim "${c%%|*}"),"* ]] && kept+=("$c")
+        done
+        CASES=("${kept[@]}")
+    fi
     echo "==> Booting ${#CASES[@]} changed sticks, $JOBS at a time$([ ${#ACCEL[@]} = 0 ] && echo ' (no KVM: slow)')"
     local running=0 c
     for c in "${CASES[@]}"; do

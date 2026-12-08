@@ -659,6 +659,14 @@ int initk_process_one(const char *dir, bool test)
             }
         }
     }
+    char missing[INIT_LOG_LINE_MAX];
+    if (!test && start_outcome != INITK_OUTCOME_RESCUE &&
+        initk_core_missing(&registry, loaded, dir, missing, sizeof missing)) {
+        /* No way to log in would follow: say so, and hand over to the
+         * rescue console instead of running on with nothing to show. */
+        log_line(INIT_LOG_FAIL, "initk: %s; nobody could log in", missing);
+        init_rescue(missing);
+    }
 
     port = port_create();
     int err = port < 0 ? port : port_publish(port, INIT_PORT_NAME);

@@ -454,3 +454,44 @@ enum initk_outcome initk_outcome(const struct initk_registry *r)
     }
     return outcome;
 }
+
+/* One role the boot can't do without: someone included has it. If not,
+ * say why - turned off, can't start, or no service has it at all. */
+static bool core_role(const struct initk_registry *r, enum initk_role role, const char *what,
+                      char *why, size_t size)
+{
+    const struct initk_service *other = NULL;
+    for (size_t i = 0; i < r->count; i++) {
+        const struct initk_service *s = &r->services[i];
+        if (s->role != role)
+            continue;
+        if (s->exclusion == INITK_INCLUDED)
+            return true;
+        if (other == NULL || s->exclusion == INITK_DISABLED)
+            other = s;
+    }
+    if (other == NULL)
+        snprintf(why, size, "there is no %s: no service file says role = \"%s\"", what,
+                 initk_role_name(role));
+    else if (other->exclusion == INITK_DISABLED)
+        snprintf(why, size, "the %s %s is %s", what, other->name, other->excluded_why);
+    else
+        snprintf(why, size, "the %s %s can't start: %s", what, other->name, other->excluded_why);
+    return false;
+}
+
+bool initk_core_missing(const struct initk_registry *r, int loaded, const char *dir,
+                        char *why, size_t size)
+{
+    if (loaded < 0) {
+        snprintf(why, size, "the service folder %s can't be read (%s)", dir,
+                 error_name(-loaded));
+        return true;
+    }
+    if (r->count == 0) {
+        snprintf(why, size, "the service folder %s has no service files", dir);
+        return true;
+    }
+    return !core_role(r, INITK_ROLE_ACCOUNTS, "account service", why, size) ||
+           !core_role(r, INITK_ROLE_SESSION, "session service", why, size);
+}

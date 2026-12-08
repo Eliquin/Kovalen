@@ -30,6 +30,13 @@
 #   release-damaged    a line of the list damaged        rescue console, locked
 #   release-loosen     desktop changed, and the boot
 #                      menu says bootpolicy=development  rescue console (ignored)
+#   release-no-session sessionk.conf not loaded          rescue console
+#   dev-no-session     development stick, sessionk.conf
+#                      not loaded                        initk opens the
+#                                                        rescue console
+#   dev-session-off    development stick, the boot menu
+#                      says service.sessionk=off         initk opens the
+#                                                        rescue console
 #   dev-critical       development stick, desktop
 #                      changed                           boots on; "a release
 #                                                        build would have stopped"
@@ -75,6 +82,9 @@ CASES=(
 "release-alias    |release|rescue:release boot policy: the critical file /boot/desktop is not in the list of hashes|$NOT_STARTED"
 "release-selftest |release|boot:Tests: 'selftest' ignored - a release build does not run the kernel tests"
 "release-loosen   |release|rescue:release boot policy: the critical file /boot/bin/desktop does not match its hash|'bootpolicy=development' ignored && $NOT_STARTED"
+"release-no-session|release|rescue:release boot policy: the critical file /boot/res/services/sessionk.conf is missing|$NOT_STARTED"
+"dev-no-session   |dev    |initrescue:there is no session service: no service file says role = \"session\""
+"dev-session-off  |dev    |initrescue:the session service sessionk is off for this boot (service.sessionk=off)"
 "dev-critical     |dev    |boot:a release build would have stopped at the rescue console here: the critical file /boot/bin/desktop"
 "dev-tightened    |dev    |rescue:release boot policy: the critical file /boot/bin/desktop does not match its hash|$NOT_STARTED"
 )
@@ -95,6 +105,9 @@ prepare() {
     release-alias)    alias_module "$s" /boot/bin/desktop /boot/desktop ;;
     release-selftest) option "$s" selftest ;;
     release-loosen)   change "$s" /boot/bin/desktop && option "$s" bootpolicy=development ;;
+    release-no-session) unload "$s" /boot/res/services/sessionk.conf ;;
+    dev-no-session)   unload "$s" /boot/res/services/sessionk.conf ;;
+    dev-session-off)  option "$s" service.sessionk=off ;;
     dev-critical)     change "$s" /boot/bin/desktop ;;
     dev-tightened)    change "$s" /boot/bin/desktop && option "$s" bootpolicy=release ;;
     *) echo "unknown case $name" >&2; return 1 ;;

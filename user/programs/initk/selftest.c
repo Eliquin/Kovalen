@@ -536,6 +536,49 @@ static void test_graph(void)
     CHECK(svc("s1")->exclusion == INITK_REFUSED && svc("s2")->exclusion == INITK_REFUSED &&
           problem("s1.conf", 0, "only one may be the session") &&
           svc("s3")->exclusion == INITK_INCLUDED, "both refused");
+    char why[256];
+    CHECK(initk_core_missing(&reg, 3, "/res/services", why, sizeof why) &&
+          strstr(why, "account service") != NULL, "no account service: %s", why);
+
+    /* What a boot can't do without (review fix 1). */
+    fresh();
+    add_with("acc", "role = accounts\n");
+    add_with("ses", "role = session\nneeds = [\"acc\"]\n");
+    add_with("net", "");
+    initk_prepare(&reg, "");
+    CHECK(!initk_core_missing(&reg, 3, "/res/services", why, sizeof why), "both there: boots");
+    initk_prepare(&reg, "service.net=off");
+    CHECK(!initk_core_missing(&reg, 3, "/res/services", why, sizeof why),
+          "an optional one off: still boots");
+    CHECK(initk_core_missing(&reg, -2, "/res/services", why, sizeof why) &&
+          strstr(why, "can't be read") != NULL, "folder unreadable: %s", why);
+
+    fresh();
+    add_with("acc", "role = accounts\n");
+    add_with("ses", "role = session\nneeds = [\"acc\"]\n");
+    initk_prepare(&reg, "service.ses=off");
+    CHECK(initk_core_missing(&reg, 2, "/res/services", why, sizeof why) &&
+          strstr(why, "session service ses is off for this boot (service.ses=off)") != NULL,
+          "session turned off: %s", why);
+
+    fresh();
+    add_with("acc", "role = accounts\n");
+    add_with("ses", "role = session\nneeds = [\"acc\"]\n");
+    initk_prepare(&reg, "service.acc=off");
+    CHECK(initk_core_missing(&reg, 2, "/res/services", why, sizeof why) &&
+          strstr(why, "account service acc is off") != NULL, "accounts turned off: %s", why);
+
+    fresh();
+    add_with("acc", "role = accounts\n");
+    add_with("other", "");
+    initk_prepare(&reg, "");
+    CHECK(initk_core_missing(&reg, 2, "/res/services", why, sizeof why) &&
+          strstr(why, "no session service") != NULL, "no session file: %s", why);
+
+    fresh();
+    initk_prepare(&reg, "");
+    CHECK(initk_core_missing(&reg, 0, "/res/services", why, sizeof why) &&
+          strstr(why, "has no service files") != NULL, "empty folder: %s", why);
 }
 
 /* A start order over a sequence of events, with the real functions. */
