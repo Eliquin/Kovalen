@@ -330,7 +330,7 @@ KTEST(iwl_scan_request_layout)
     KCHECK_EQ(iwl_channels[50], 181);
     const uint8_t mac[6] = { 0x02, 1, 2, 3, 4, 5 };
     unsigned channels;
-    size_t n = iwl_build_scan(c, mac, flags, NULL, 0, false, &channels);
+    size_t n = iwl_build_scan(c, mac, flags, NULL, 0, false, false, &channels);
     KCHECK_EQ(n, 1940);
     KCHECK_EQ(channels, 13 + 8);
     KCHECK_EQ(c[44 + 1], 21);                      /* channel count */
@@ -345,17 +345,17 @@ KTEST(iwl_scan_request_layout)
     KCHECK_EQ(c[596 + 20 + 26], WLAN_EID_RATES);   /* 2.4 GHz rates */
     KCHECK_EQ(c[1132], 0);                         /* no SSID asked for */
 
-    n = iwl_build_scan(c, mac, flags, (const uint8_t *)"Home", 4, false, &channels);
+    n = iwl_build_scan(c, mac, flags, (const uint8_t *)"Home", 4, false, false, &channels);
     KCHECK_EQ(c[1132], WLAN_EID_SSID);
     KCHECK_EQ(c[1133], 4);
     KCHECK(memcmp(c + 1134, "Home", 4) == 0);
     KCHECK_EQ(le32_get(c + 44 + 4), 1);            /* channel asks for SSID 0 */
     KCHECK(le16_get(c + 8) & (1u << 6));
 
-    n = iwl_build_scan(c, mac, flags, NULL, 0, true, &channels);
+    n = iwl_build_scan(c, mac, flags, NULL, 0, true, false, &channels);
     KCHECK(le16_get(c + 8) & (1u << 11));          /* forced passive */
     memset(flags, 0, sizeof flags);
-    iwl_build_scan(c, mac, flags, NULL, 0, false, &channels);
+    iwl_build_scan(c, mac, flags, NULL, 0, false, false, &channels);
     KCHECK_EQ(channels, 0);
 }
 
@@ -593,4 +593,195 @@ KTEST(iwl_firmware_restart_stops_cleanly_and_forgets_state)
     KCHECK_EQ(comparable_pages_now(&pages), pages.comparable_pages);
     kfree(d);
     kfree(regs);
+}
+
+/* ------------------------------------------------------- leaving (K170) -- */
+
+/* The commands a leave sends, recorded by the test's stand-in firmware. */
+#define LEAVE_LOG 16
+static struct {
+    unsigned count;
+    uint8_t group[LEAVE_LOG], id[LEAVE_LOG];
+    uint8_t data[LEAVE_LOG][16];
+    size_t length[LEAVE_LOG];
+    int flush_mode;             /* 0 report the queue flushed, 1 report nothing, 2 die */
+} leave_log;
+
+static int leave_fw(struct iwl *d, uint8_t group, uint8_t id, const void *data, size_t length)
+{
+    unsigned n = leave_log.count;
+    if (n < LEAVE_LOG) {
+        leave_log.group[n] = group;
+        leave_log.id[n] = id;
+        leave_log.length[n] = length;
+        memcpy(leave_log.data[n], data, length < 16 ? length : 16);
+        leave_log.count++;
+    }
+    d->answer_len = 0;
+    if (group == 0x1 && id == 0x1e) {                   /* TXPATH_FLUSH */
+        if (leave_log.flush_mode == 2) {
+            d->dead = d->fw_error = true;               /* as iwl_trans_fw_error */
+            return -EIO;
+        }
+        uint8_t *a = d->answer;
+        memset(a, 0, 4 + 8 * 16);
+        le16_put(a, 0);                                 /* station 0 */
+        if (leave_log.flush_mode == 0) {
+            le16_put(a + 2, 1);
+            le16_put(a + 4, 15);                        /* TID 15 */
+            le16_put(a + 6, (uint16_t)d->mgmtq.id);
+            le16_put(a + 8, (uint16_t)d->mgmtq.read);
+            le16_put(a + 10, (uint16_t)d->mgmtq.write); /* all done with */
+        }
+        d->answer_len = 4 + 8 * 16;
+    }
+    return 0;
+}
+
+static bool leave_setup(struct iwl *d, uint8_t *regs, unsigned pending)
+{
+    memset(regs, 0, FAKE_SIZE);
+    memset(d, 0, sizeof *d);
+    memset(&leave_log, 0, sizeof leave_log);
+    d->regs = regs;
+    d->regs_size = FAKE_SIZE;
+    d->test = true;
+    d->test_cmd = leave_fw;
+    d->hw.priv = d;
+    d->hw.ops = &iwl_wifi_ops;
+    if (iwl_txq_alloc(d, &d->mgmtq, IWL_DATA_SLOTS, "test TX queue") < 0)
+        return false;
+    d->mgmtq.id = 3;
+    d->mgmtq.read = 60;
+    d->mgmtq.write = (60 + pending) & (IWL_TFD_QUEUE_MAX - 1);     /* wraps too */
+    d->alive = true;
+    d->mac_added = d->link_added = d->phy_added = d->sta_added = d->link_active = true;
+    d->phy_channel = 6;
+    d->bss.channel = 6;
+    return true;
+}
+
+static int find_cmd(uint8_t group, uint8_t id)
+{
+    for (unsigned i = 0; i < leave_log.count; i++)
+        if (leave_log.group[i] == group && leave_log.id[i] == id)
+            return (int)i;
+    return -1;
+}
+
+/*
+ * The leave order Linux uses (mld-sta.c): the station's frames flushed
+ * (TXPATH_FLUSH, all TIDs) and the queue empty before SCD_QUEUE_CONFIG
+ * removes it, the station after its queue, then MAC, link, PHY. A queue
+ * that won't empty is never removed (the command the AX201 asserted on,
+ * seen on the Legion): the firmware is restarted instead. A firmware that
+ * dies during the flush gets nothing more, and keeps its ring.
+ */
+KTEST(iwl_leave_flushes_then_removes_queue_then_station)
+{
+    uint8_t c[16];
+    KCHECK_EQ(iwl_build_flush(c, 0, 0xFFFF), 8);
+    KCHECK_EQ(le32_get(c), 0);
+    KCHECK_EQ(le16_get(c + 4), 0xFFFF);
+    KCHECK_EQ(le16_get(c + 6), 0);
+    KCHECK_EQ(iwl_build_queue_remove(c, 0, 15), 12);
+    KCHECK_EQ(le32_get(c), 1);                  /* IWL_SCD_QUEUE_REMOVE */
+    KCHECK_EQ(le32_get(c + 4), 1);              /* station mask: station 0 */
+    KCHECK_EQ(le32_get(c + 8), 15);             /* the management TID */
+
+    uint8_t *regs = kmalloc(FAKE_SIZE);
+    struct iwl *d = kzalloc(sizeof *d);
+    KCHECK(regs != NULL && d != NULL);
+    if (regs == NULL || d == NULL) {
+        kfree(regs);
+        kfree(d);
+        return;
+    }
+    struct mem_snapshot pages;
+    mem_snapshot_now(&pages);
+
+    /* 1. Frames in the queue (a deauthentication and data nobody acked). */
+    KCHECK(leave_setup(d, regs, 6));
+    iwl_wifi_ops.leave(&d->hw);
+    int session = find_cmd(0x3, 0x05), flush = find_cmd(0x1, 0x1e), remove = find_cmd(0x5, 0x17);
+    int sta = find_cmd(0x3, 0x0c), mac = find_cmd(0x3, 0x08), link = find_cmd(0x3, 0x09);
+    int phy = find_cmd(0x1, 0x08);
+    KCHECK(session >= 0 && flush > session && remove > flush && sta > remove && mac > sta &&
+           link > mac && phy > link);
+    KCHECK_EQ(leave_log.length[flush], 8);
+    KCHECK_EQ(le16_get(leave_log.data[flush] + 4), 0xFFFF);
+    KCHECK_EQ(leave_log.length[remove], 12);
+    KCHECK_EQ(le32_get(leave_log.data[remove]), 1);
+    KCHECK_EQ(le32_get(leave_log.data[remove] + 8), 15);
+    KCHECK(!d->mgmtq.used && !d->sta_added && !d->dead);
+    KCHECK_EQ(d->dma_pages, 0);
+
+    /* 2. An empty queue: no flush, the rest as before. */
+    KCHECK(leave_setup(d, regs, 0));
+    iwl_wifi_ops.leave(&d->hw);
+    KCHECK(find_cmd(0x1, 0x1e) < 0);
+    KCHECK(find_cmd(0x5, 0x17) >= 0 && find_cmd(0x3, 0x0c) > find_cmd(0x5, 0x17));
+    KCHECK_EQ(d->dma_pages, 0);
+
+    /* 3. The queue won't empty: no remove, no STA_REMOVE - a restart. */
+    KCHECK(leave_setup(d, regs, 6));
+    leave_log.flush_mode = 1;
+    uint64_t start = timer_uptime_ms();
+    iwl_wifi_ops.leave(&d->hw);
+    KCHECK(timer_uptime_ms() - start < 2000);       /* bounded */
+    KCHECK(find_cmd(0x1, 0x1e) >= 0);
+    KCHECK(find_cmd(0x5, 0x17) < 0);
+    KCHECK(find_cmd(0x3, 0x0c) < 0);
+    KCHECK(d->dead && d->fw_error);
+    KCHECK(d->mgmtq.used);                          /* the card may still use it */
+    KCHECK(!d->sta_added && !d->phy_added && !d->link_active);
+    iwl_txq_free(d, &d->mgmtq);                     /* as the restart's stop would */
+
+    /* 4. The firmware dies on the flush: nothing more is sent. */
+    KCHECK(leave_setup(d, regs, 6));
+    leave_log.flush_mode = 2;
+    iwl_wifi_ops.leave(&d->hw);
+    KCHECK_EQ(leave_log.count, (unsigned)find_cmd(0x1, 0x1e) + 1);
+    KCHECK(d->mgmtq.used);
+    iwl_txq_free(d, &d->mgmtq);
+
+    KCHECK_EQ(d->dma_pages, 0);
+    KCHECK_EQ(comparable_pages_now(&pages), pages.comparable_pages);
+    kfree(d);
+    kfree(regs);
+}
+
+/* Missed beacons judged as Linux does (mvm/mac-ctxt.c): lost only after
+ * 19 in a row with 4 of them with nothing heard from the AP. */
+KTEST(iwl_missed_beacons_thresholds_match_linux)
+{
+    KCHECK_EQ(iwl_missed_beacons_verdict(0, 0), IWL_BEACONS_FINE);
+    KCHECK_EQ(iwl_missed_beacons_verdict(16, 2), IWL_BEACONS_FINE);    /* left here before */
+    KCHECK_EQ(iwl_missed_beacons_verdict(16, 16), IWL_BEACONS_WARN);
+    KCHECK_EQ(iwl_missed_beacons_verdict(8, 8), IWL_BEACONS_FINE);
+    KCHECK_EQ(iwl_missed_beacons_verdict(9, 9), IWL_BEACONS_WARN);
+    KCHECK_EQ(iwl_missed_beacons_verdict(18, 18), IWL_BEACONS_WARN);
+    KCHECK_EQ(iwl_missed_beacons_verdict(19, 3), IWL_BEACONS_STILL_HEARD);
+    KCHECK_EQ(iwl_missed_beacons_verdict(19, 4), IWL_BEACONS_LOST);
+    KCHECK_EQ(iwl_missed_beacons_verdict(40, 40), IWL_BEACONS_LOST);
+}
+
+/* A scan while connected comes back to the AP's channel (Linux's "wild"
+ * timing: 120 TU away at most, 30 TU home); unconnected it need not. */
+KTEST(iwl_scan_while_connected_returns_to_the_channel)
+{
+    static uint8_t c[2048];
+    static uint32_t flags[64];
+    for (unsigned i = 0; i < iwl_channel_count; i++)
+        flags[i] = 1u | (1u << 3);
+    const uint8_t mac[6] = { 0x02, 1, 2, 3, 4, 5 };
+    unsigned channels;
+    iwl_build_scan(c, mac, flags, NULL, 0, false, false, &channels);
+    KCHECK_EQ(le32_get(c + 8 + 12), 0);
+    KCHECK_EQ(le32_get(c + 8 + 20), 0);
+    iwl_build_scan(c, mac, flags, NULL, 0, false, true, &channels);
+    KCHECK_EQ(le32_get(c + 8 + 12), 120);           /* max out of channel, LMAC 0 */
+    KCHECK_EQ(le32_get(c + 8 + 20), 30);            /* suspend time, LMAC 0 */
+    KCHECK_EQ(le32_get(c + 8 + 16), 0);             /* LMAC 1: none (no CDB) */
+    KCHECK_EQ(le32_get(c + 8 + 28), 6);             /* priority still where it was */
 }

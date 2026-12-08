@@ -100,6 +100,12 @@ static struct sim {
     unsigned ignore_eapol_count;        /* ... and the AP doesn't hear the answer to it */
     unsigned forged_msg1_sent;
     bool lose_now;                      /* the driver says "network lost" (firmware restart) */
+    /* Load (K170): frames handed to the station at every poll, ahead of
+     * the beacon - `flood` prepared ones (CCMP, 1500 bytes), then `junk`
+     * cheap ones (unprotected data, refused once the keys are in). */
+    uint8_t (*flood)[1600];
+    size_t flood_length, flood_count, flood_next, flood_per_poll;
+    unsigned junk_per_poll;
     uint16_t sequence;
     uint64_t next_beacon_ms, scan_done_at;
     bool scanning;
@@ -673,9 +679,23 @@ static int sim_tx(struct wifi_hw *hw, const uint8_t *f, size_t length)
     return 0;
 }
 
+static void sim_flood(struct wifi_hw *hw)
+{
+    for (size_t n = 0; n < sim.flood_per_poll && sim.flood_next < sim.flood_count; n++)
+        wifi_hw_rx(hw, sim.flood[sim.flood_next++], sim.flood_length, -40, ap_channel[0]);
+    if (sim.junk_per_poll > 0) {
+        uint8_t f[WLAN_HDR_LEN + 8 + 64];
+        header(f, WLAN_DATA, WLAN_FC1_FROM_DS, sim.sta_mac, ap_bssid[0], router_mac);
+        memset(f + WLAN_HDR_LEN, 0, sizeof f - WLAN_HDR_LEN);
+        for (unsigned n = 0; n < sim.junk_per_poll; n++)
+            wifi_hw_rx(hw, f, sizeof f, -40, ap_channel[0]);
+    }
+}
+
 static void sim_poll(struct wifi_hw *hw)
 {
     uint64_t now = timer_uptime_ms();
+    sim_flood(hw);
     uint64_t flags = spin_lock_irqsave(&sim.lock);
     if (sim.associated && !sim.beacons_off && now >= sim.next_beacon_ms) {
         uint8_t f[300];
@@ -744,6 +764,8 @@ static bool sim_attach(bool fail_start)
     sim.fail_start = fail_start;
     sim.beacons_off = false;
     sim.associated = sim.keys_ready = false;
+    sim.flood_count = sim.flood_next = sim.flood_per_poll = 0;
+    sim.junk_per_poll = 0;
     memset(&sim.hw, 0, sizeof sim.hw);
     strlcpy(sim.hw.name, "Simulated Wi-Fi (tests)", sizeof sim.hw.name);
     strlcpy(sim.hw.driver, "simap", sizeof sim.hw.driver);
@@ -1447,6 +1469,100 @@ KTEST_WITH_NETK(wifi_sim_ap_saved_networks_priority_and_auto_join)
     KCHECK_EQ(wifi_forget((const uint8_t *)"Kovalen-Open", 12), 0);
     wifi_detach(&sim.hw);
     KCHECK(!wifi_present());
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(WIFI_STORE_PATH);
+    cred_set_current(old);
+}
+
+/*
+ * Under load (K170: the Legion lost its AP while httpd served a phone):
+ * a burst of CCMP frames bigger than the station's ring, at every poll.
+ * One round of the Wi-Fi thread must stay short - at most
+ * FRAMES_PER_ROUND (16) decryptions, then the driver's poll again - and
+ * the frames past the ring are dropped, not queued without end. Then a
+ * flood of data at every poll for longer than the station's 10 s beacon
+ * limit: the beacons behind it still get in (the ring keeps its last
+ * slots for frames that are not data), so the connection stays.
+ */
+KTEST_WITH_NETK(wifi_sim_ap_load_keeps_rounds_short_and_beacons_in)
+{
+    if (wifi_present()) {
+        kprintf("      (skipped: a real Wi-Fi adapter is attached)\n");
+        return;
+    }
+    enum { FLOOD = 96, PAYLOAD = 1500 - 8 };
+    uint8_t (*flood)[1600] = kcalloc(FLOOD, 1600);
+    uint8_t *plain = kmalloc(1600);
+    KCHECK(flood != NULL && plain != NULL);
+    if (flood == NULL || plain == NULL) {
+        kfree(flood);
+        kfree(plain);
+        return;
+    }
+    struct cred old = cred_set_current(CRED_ROOT);
+    vfs_unlink(SIM_STORE);
+    wifi_set_store_path(SIM_STORE);
+    KCHECK(sim_attach(false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    KCHECK(connect_by_name("Kovalen-Test", SIM_PASSPHRASE, false));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED && sim.keys_ready, 8000));
+
+    /* The burst: 1500-byte frames to us, CCMP with the pairwise key, an
+     * EtherType nobody reads. Made before it starts (the AP's work isn't
+     * the station's round). */
+    static const uint8_t snap[8] = { 0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0xB5 };
+    memcpy(plain, snap, 8);
+    for (size_t i = 8; i < PAYLOAD + 8; i++)
+        plain[i] = (uint8_t)i;
+    uint64_t one = 0;
+    for (int i = 0; i < FLOOD; i++) {
+        uint8_t *f = flood[i];
+        header(f, WLAN_DATA, WLAN_FC1_FROM_DS | WLAN_FC1_PROTECTED, sim.sta_mac, ap_bssid[0],
+               router_mac);
+        ccmp_encrypt(sim.ptk.tk, ++sim.tx_pn, 0, f, WLAN_HDR_LEN, plain, PAYLOAD + 8,
+                     f + WLAN_HDR_LEN);
+    }
+    /* What one decryption costs here (an emulated processor is slow). */
+    uint64_t t = timer_uptime_ns();
+    KCHECK(ccmp_decrypt(sim.ptk.tk, flood[0], WLAN_HDR_LEN, flood[0] + WLAN_HDR_LEN,
+                        PAYLOAD + 8 + 16, plain, NULL));
+    one = timer_uptime_ns() - t;
+    uint64_t dropped = wifi_test_rx_dropped();
+    wifi_test_round_max_ns(true);
+    sim.flood = flood;
+    sim.flood_length = WLAN_HDR_LEN + PAYLOAD + 8 + 16;
+    sim.flood_per_poll = 80;               /* more than the 64 slots */
+    sim.flood_next = 0;
+    sim.flood_count = FLOOD;
+    KCHECK(WAIT_UNTIL(sim.flood_next == FLOOD, 10000));
+    thread_sleep_ms(300);                   /* the last rounds */
+    uint64_t round = wifi_test_round_max_ns(true);
+    uint64_t lost = wifi_test_rx_dropped() - dropped;
+    kprintf("      longest round under the burst: %lu us (one frame's decryption %lu us); %lu of "
+            "%u frames dropped for room\n", round / 1000, one / 1000, lost, (unsigned)FLOOD);
+    /* 16 decryptions and the rest of a round; never the whole ring's 64. */
+    KCHECK(round < 20 * one + 50000000ull);
+    KCHECK(lost > 0);                       /* bounded: the ring did not grow */
+    KCHECK_EQ(status_now().state, NET_WIFI_CONNECTED);
+
+    /* Data at every poll for 12 s, beacons behind it: still connected. */
+    sim.flood_count = sim.flood_next = 0;
+    sim.junk_per_poll = 80;
+    uint64_t end = timer_uptime_ms() + 12000;
+    bool stayed = true;
+    while (timer_uptime_ms() < end && stayed) {
+        stayed = status_now().state == NET_WIFI_CONNECTED;
+        thread_sleep_ms(100);
+    }
+    sim.junk_per_poll = 0;
+    KCHECK(stayed);
+
+    KCHECK_EQ(wifi_disconnect(), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 3000));
+    wifi_detach(&sim.hw);
+    sim.flood = NULL;
+    kfree(flood);
+    kfree(plain);
     vfs_unlink(SIM_STORE);
     wifi_set_store_path(WIFI_STORE_PATH);
     cred_set_current(old);

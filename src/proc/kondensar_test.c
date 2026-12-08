@@ -1,8 +1,8 @@
 /*
  * kondensar_test.c - /bin/kondensar (user/programs/kondensar, on the
  * library in user/lib/kondensar) run as the shell would run it, on the
- * archives tests/run-tests.sh put on the host-made FAT32 disk ("kz",
- * moved into root's home at boot; tests/make-kondensar-archives.py made
+ * archives tests/run-tests.sh put on the host-made FAT32 disk (Kovalen/kz,
+ * which boot leaves where it is; tests/make-kondensar-archives.py made
  * them with the host's zip, tar and gzip, and byte by byte for the
  * hostile ones):
  *
@@ -52,7 +52,7 @@ static char *output;                    /* the last run's console output */
 /* The archives' folder, if the disk has them. */
 static bool find_archives(void)
 {
-    static const char *const places[] = { "/disk/Kovalen/Home/root/kz", "/disk/kz" };
+    static const char *const places[] = { "/disk/Kovalen/kz", "/disk/kz" };
     struct file_info info;
     for (size_t i = 0; i < 2; i++) {
         char probe[FILE_PATH_MAX];
