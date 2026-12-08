@@ -466,6 +466,9 @@ static bool login_console(void)
         }
         if (err == -EAGAIN)
             kprintf("Too many wrong passwords; wait and try again.\n\n");
+        else if (err == -ENOKEY)
+            kprintf("Your account has no key to the encrypted homes yet. Ask root to set "
+                    "your password\nagain ('passwd %s').\n\n", name);
         else
             kprintf("Wrong name or password.\n\n");
     }

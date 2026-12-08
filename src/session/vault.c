@@ -398,6 +398,20 @@ void vault_account_deleted(const char *name)
         klog_warn("Homes: %s's key to the encrypted homes stays (%s)", name, error_name(err));
 }
 
+bool vault_locked_without_key(const char *name)
+{
+    mutex_lock(&state_lock);
+    struct block_device *dev = volume == NULL && !hidden ? found : NULL;
+    if (dev != NULL)
+        block_hold(dev);
+    mutex_unlock(&state_lock);
+    if (dev == NULL)
+        return false;
+    bool none = crypt_probe_slot(dev, name) == 0;
+    block_put(dev);
+    return none;
+}
+
 bool vault_has_slot(const char *name)
 {
     mutex_lock(&work_lock);

@@ -1065,10 +1065,13 @@ homes attach                  ...and back onto their disk now
 
 From then on the volume opens at the first login of each boot: until
 then `/home` is in memory and only the built-in accounts exist. Root's
-password opens it, and so does every other account's from that
-account's first login after the setup (its key is made then); `passwd`
-changes the key with the password, and new or deleted accounts get or
-lose theirs. If every password is forgotten, log in as `root` with the
+password opens it, and so does every other account's that has a key:
+accounts made after the setup get one at once; accounts that existed
+before get theirs when root sets their password (`passwd alice`; they
+can change it after logging in) - `homes setup` and `homes` list who
+still has none, and such an account trying to log in is told "Your
+account has no key to the encrypted homes yet". `passwd` changes the key
+with the password, and deleted accounts lose theirs. If every password is forgotten, log in as `root` with the
 recovery key as the password: it opens the volume and becomes root's
 password. Change it with `passwd` at once: until you do, every root
 login reminds you (under the console's welcome, in each root shell, as

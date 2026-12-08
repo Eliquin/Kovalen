@@ -70,6 +70,7 @@
 #define EINPROGRESS 115 /* started; it completes later (non-blocking)       */
 #define ESTALE   116    /* what was asked about changed meanwhile (look again) */
 #define ECANCELED 125   /* stopped because someone asked                    */
+#define ENOKEY   126    /* no key: the account can't open the encrypted homes yet */
 /* Kovalen's own (no Linux equivalent): execution control (abi/security.h)
  * refused to start a program kept in a place not trusted to hold programs. */
 #define EUNTRUSTED 140  /* programs may not run from this place             */

@@ -35,6 +35,41 @@ static void size_text(uint64_t bytes, char *out, size_t size)
     shell_size_text(bytes, out, size);
 }
 
+/*
+ * The people without a key to the open volume (accounts made before
+ * `homes setup` that haven't been given one: K157). With the volume
+ * locked at every logout they can't open it themselves; a password set
+ * by root makes their key.
+ */
+static void say_missing_keys(void)
+{
+    struct account_entry a;
+    char names[200];
+    size_t used = 0, count = 0;
+    names[0] = '\0';
+    const char *first = NULL;
+    char first_name[ACCOUNT_NAME_MAX];
+    for (size_t i = 0; account_at(i, &a); i++) {
+        if (a.uid == UID_ROOT || a.uid < ACCOUNT_FIRST_UID || a.uid == UID_NOBODY ||
+            vault_has_slot(a.name))
+            continue;
+        if (first == NULL) {
+            strlcpy(first_name, a.name, sizeof first_name);
+            first = first_name;
+        }
+        if (used < sizeof names) {
+            int n = ksnprintf(names + used, sizeof names - used, "%s%s", count > 0 ? ", " : "",
+                              a.name);
+            used += n > 0 ? (size_t)n : 0;
+        }
+        count++;
+    }
+    if (count == 0)
+        return;
+    kprintf("These accounts can't open the encrypted homes yet: %s. Set a new password for "
+            "each\nwith 'passwd %s' (they can change it after logging in).\n", names, first);
+}
+
 static void status(void)
 {
     if (homes_released()) {
@@ -60,17 +95,14 @@ static void status(void)
                 v.recovery ? ", one of them the recovery key" : "; NO recovery key");
         kprintf("  Who opens it with their password:");
         struct account_entry a;
-        bool any_missing = false;
         for (size_t i = 0; account_at(i, &a); i++) {
             if (a.uid != UID_ROOT && (a.uid < ACCOUNT_FIRST_UID || a.uid == UID_NOBODY))
                 continue;
-            bool has = vault_has_slot(a.name);
-            any_missing |= !has;
-            kprintf(" %s%s", a.name, has ? "" : " (not yet)");
+            if (vault_has_slot(a.name))
+                kprintf(" %s", a.name);
         }
         kprintf("\n");
-        if (any_missing)
-            kprintf("  (\"not yet\": their key is made the next time they log in.)\n");
+        say_missing_keys();
         return;
     }
     if (v.present) {
@@ -100,8 +132,9 @@ static void help(void)
             "                         or repartitioned (encrypted homes are locked too)\n"
             "homes attach             put them back on the disk now\n"
             "\n"
-            "Once encrypted, a login opens the homes: every account's password is a key\n"
-            "(root's first; the others' the first time they log in afterwards). Someone\n"
+            "Once encrypted, a login opens the homes and the logout locks them again:\n"
+            "every account's password is a key. Accounts made before the setup get theirs\n"
+            "when root sets their password ('passwd NAME'; 'homes' lists them). Someone\n"
             "with the disk in another computer sees random bytes. If every password is\n"
             "forgotten, only the recovery key opens it: log in as root with it as the\n"
             "password. Without either, the files are lost for good.\n");
@@ -190,6 +223,7 @@ static void setup(const char *device)
     if (err == 0) {
         show_recovery_key(key);
         secure_zero(key, sizeof key);
+        say_missing_keys();
         return;
     }
     switch (err) {

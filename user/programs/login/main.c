@@ -425,6 +425,9 @@ static void try_login(void)
     learn_wait();
     if (err == -EACCES)
         say("The user name or password is not right.", true);
+    else if (err == -ENOKEY)
+        say("Your account has no key to the encrypted homes yet. Ask root to set your "
+            "password again ('passwd NAME').", true);
     else if (err == -EAGAIN)
         say("", true);                  /* the wait says it all */
     else

@@ -146,6 +146,9 @@ struct vault_status {
     uint32_t failures;                  /* wrong passwords since the last right one */
 };
 void vault_get_status(struct vault_status *out);
+/* Locked, and `name` has no slot in its header (K157: an account that
+ * existed before `homes setup` and hasn't been given one). */
+bool vault_locked_without_key(const char *name);
 /* Has `name` a key slot? (Open volume only.) */
 bool vault_has_slot(const char *name);
 
