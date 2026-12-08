@@ -73,7 +73,8 @@ int  homes_retire(const char *name, bool delete_files, char *kept_as, size_t siz
 /* Someone logs in: make sure their home exists, show its Settings as
  * /config. The home's path goes to `home_out` (FILE_PATH_MAX). */
 int  homes_session_begin(const char *name, uint32_t uid, char *home_out);
-/* They logged out: no /config any more. */
+/* They logged out: no /config any more; encrypted homes are locked
+ * (vault_lock) and a `homes release` ends. */
 void homes_session_end(void);
 
 /* Where the homes are: "/disk/Kovalen/Home", or "" in RAM. Returns
@@ -83,6 +84,28 @@ bool homes_where(char *out, size_t size);
 /* Delete a folder and everything in it (as the caller). 0 or the first
  * error. */
 int  homes_delete_tree(const char *path);
+
+/*
+ * `homes release` (root, during a session): /home and /config leave the
+ * disk they are on (a FAT32 system disk, or the encrypted homes, which
+ * are locked and forgotten - vault_lock) for memory, so that disk can be
+ * unmounted and repartitioned. Everything is written first (the
+ * accounts, the security store, the logs). Until the session ends (or
+ * homes_reattach) they stay in memory: what is saved in /home meanwhile
+ * is in memory only. The next login picks the disk again.
+ * 0; -ENOENT (they are in memory already); -EBUSY: programs have files
+ * open there - named in `busy` ("notepad (12), files (14)"; may be empty
+ * when it is the kernel's own).
+ */
+int  homes_release(char *busy, size_t size);
+bool homes_released(void);
+/* `homes attach`: back onto the disk during the session. A FAT32 disk at
+ * once; encrypted homes only become findable again (root's password then
+ * opens them, as at a login). 0, -EALREADY (not released), -ENOENT (no
+ * disk for them now), -EBUSY. */
+int  homes_reattach(void);
+/* vault.c: /home and /config into memory now (session or not). */
+int  homes_to_memory(void);
 
 /* `homes setup` is done: /home and /config move onto the encrypted homes
  * (session/vault.h) now, even during a session. 0, or -EBUSY when files

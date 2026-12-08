@@ -22,6 +22,8 @@ static struct mutex keeper_lock = MUTEX_INIT(keeper_lock, "log keeper");
 /* Under keeper_lock. */
 static char     mount_path[FILE_PATH_MAX];  /* "" : no system disk        */
 static bool     fresh;                  /* attached, not yet moved along  */
+static char     moved_path[FILE_PATH_MAX];  /* where this boot's log went
+                                         * (moved along there already)    */
 static uint64_t position;               /* in klog's stream               */
 static uint64_t file_size;              /* of this boot's file            */
 static bool     full, failed;
@@ -80,6 +82,7 @@ static void flush_locked(void)
     if (fresh) {
         fresh = false;
         move_along();
+        strlcpy(moved_path, mount_path, sizeof moved_path);
     }
     if (full || failed)
         return;
@@ -165,7 +168,11 @@ void logkeep_attach(const char *mount)
     mutex_lock(&keeper_lock);
     if (strcmp(mount_path, mount) != 0) {
         strlcpy(mount_path, mount, sizeof mount_path);
-        fresh = true;
+        /* Back after a detach in this boot (the encrypted homes, locked
+         * at a logout, open again): this boot's file goes on - not moved
+         * along once more, which would push the boot before out. */
+        fresh = strcmp(moved_path, mount) != 0;
+        failed = false;
     }
     mutex_unlock(&keeper_lock);
     semaphore_up(&wake);
