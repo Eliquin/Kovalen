@@ -23,6 +23,10 @@ bool session_locked(void);
 /* LOGIN_LOCK: the session's desktop or the secure screen. 0, -EPERM,
  * -ENOENT (nobody logged in), -ENODEV (no thread to keep the lock). */
 int session_lock(int64_t caller_pid);
+/* The shell's `lock`: the person logged in (or root) locks their session,
+ * as the desktop would. 0, -EPERM, -ENOENT, -ENODEV, -EBUSY. */
+struct cred;
+int session_lock_for(const struct cred *who);
 
 /* LOGIN_UNLOCK: the secure screen only; a right password unlocks.
  * 0, -EACCES, -EAGAIN (the wait after wrong passwords), -EPERM, -ENOENT. */

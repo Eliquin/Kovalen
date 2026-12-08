@@ -37,6 +37,7 @@
 #include "shell/input_cmds.h"
 #include "shell/common.h"
 #include "shell/users.h"
+#include "shell/time_cmds.h"
 #include "shell/complete.h"
 #include "shell/clip.h"
 #include "shell/net_cmds.h"           /* [net] */
@@ -65,21 +66,6 @@ static void cmd_uptime(const char *args)
     uint64_t seconds = ms / 1000;
     kprintf("Up for %luh %02lum %02lus (%lu timer ticks)\n",
             seconds / 3600, seconds / 60 % 60, seconds % 60, timer_ticks());
-}
-
-static void cmd_date(const char *args)
-{
-    (void)args;
-    int64_t now;
-    if (!time_now(&now)) {
-        kprintf("The date is unknown (the real-time clock could not be read).\n");
-        return;
-    }
-    struct date_time dt;
-    time_from_unix(now, &dt);
-    char text[TIME_STRING_SIZE];
-    time_format(&dt, text);
-    kprintf("%s\n", text);
 }
 
 /* List every thread: what it's doing, how much CPU time it used, and how
@@ -514,6 +500,8 @@ static const struct command commands[] = {
       "run one command as root (asks root's password): 'sudo COMMAND'", NULL },
     { "passwd",   cmd_passwd,   CAT_ACCOUNTS, 0,
       "change your password", "; 'passwd alice' changes anyone's" },
+    { "lock",     cmd_lock,     CAT_ACCOUNTS, 0,
+      "lock the screen: your password unlocks it", NULL },
     { "logout",   cmd_logout,   CAT_ACCOUNTS, 0,
       "log out: everything you started ends, the login screen comes back", NULL },
     { "users",    cmd_users,    CAT_ACCOUNTS, ROOT,
@@ -524,7 +512,9 @@ static const struct command commands[] = {
     { "uptime",   cmd_uptime,   CAT_SYSTEM,   0,
       "time since boot", NULL },
     { "date",     cmd_date,     CAT_SYSTEM,   0,
-      "show the current date and time", NULL },
+      "the date, the time and the time zone", "; 'date set 2026-12-08 14:30' sets the clock" },
+    { "timezone", cmd_timezone, CAT_SYSTEM,   0,
+      "the time zone the clock is in", "; 'timezone set +01:00 Berlin' chooses one" },
     { "cpus",     cmd_cpus,     CAT_SYSTEM,   0,
       "list the processors: what each runs, how busy it is", NULL },
     { "mem",      cmd_mem,      CAT_SYSTEM,   0,

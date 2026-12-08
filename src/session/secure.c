@@ -294,11 +294,28 @@ bool session_locked(void)
     return __atomic_load_n(&locked, __ATOMIC_ACQUIRE);
 }
 
+static int lock_now(void);
+
 int session_lock(int64_t caller_pid)
 {
     if (caller_pid == 0 || (caller_pid != session_desktop_pid() &&
                             !session_is_secure_screen(caller_pid)))
         return -EPERM;
+    return lock_now();
+}
+
+int session_lock_for(const struct cred *who)
+{
+    struct cred session;
+    if (!session_user(NULL, 0, &session))
+        return -ENOENT;
+    if (!cred_is_root(who) && who->uid != session.uid)
+        return -EPERM;
+    return lock_now();
+}
+
+static int lock_now(void)
+{
     char name[ACCOUNT_NAME_MAX];
     if (!session_user(name, sizeof name, NULL))
         return -ENOENT;

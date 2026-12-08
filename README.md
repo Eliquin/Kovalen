@@ -403,6 +403,9 @@ understand all of it.
     `mount`, `umount` and `eject` their USB drives (root: any disk, and
     a directory of its choice), the same rule the kernel applies to the
     Files app
+  - `date set 2026-12-08 14:30` and `timezone set +01:00 Berlin` (root)
+    set the clock and the time zone; `lock` locks the screen as the
+    desktop's Lock does
 - **Graphics** (in user mode, `user/gfx/`): a program can take over the
   screen; it draws a whole frame in its own memory and the kernel copies
   only the parts that changed ("dirty rectangles") - no flicker, little
