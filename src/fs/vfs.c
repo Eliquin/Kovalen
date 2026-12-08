@@ -21,7 +21,10 @@
 #include "lib/kprintf.h"
 #include "lib/panic.h"
 
-#define MAX_MOUNTS 16
+/* Mounts and binds together. A laptop's disk with three partitions, the
+ * same disk again over USB and two sticks already take ten /diskN, next
+ * to /, /bin, /res, /tmp, /disk and the binds (/config, /home). */
+#define MAX_MOUNTS 32
 
 /*
  * A mount: `path` shows the filesystem `fs` - its root, or with a BIND

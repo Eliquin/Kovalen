@@ -191,6 +191,9 @@ static int setup(uint64_t sectors, uint32_t cluster_shift)
     if (disk == NULL)
         return -ENOMEM;
     int err = make_exfat(disk, cluster_shift, "KTEXFAT", &geometry);
+    /* "Ejected": a USB stick plugged in meanwhile makes the kernel mount
+     * every volume it finds; this one only by hand, here. */
+    disk->ejected = true;
     if (err == 0)
         err = block_register(disk);
     if (err == 0)
@@ -686,6 +689,7 @@ KTEST(exfat_refuses_to_write_volumes_it_does_not_understand)
         KCHECK_EQ(disk->ops->write(disk, 0, 12, region), 0);
         if (cases[i].offset == 0)
             disk->read_only = true;
+        disk->ejected = true;                           /* see setup() */
         KCHECK_EQ(block_register(disk), 0);
         KCHECK_EQ(storage_mount(disk, MOUNT, NULL), 0);
         struct fs_info info;
@@ -717,6 +721,7 @@ KTEST(exfat_refuses_to_write_volumes_it_does_not_understand)
     KCHECK_EQ(sector[64], 0x82);
     le32(sector + 64 + 4, rd32(sector + 64 + 4) ^ 1);
     KCHECK_EQ(disk->ops->write(disk, root, 1, sector), 0);
+    disk->ejected = true;
     KCHECK_EQ(block_register(disk), 0);
     KCHECK_EQ(storage_mount(disk, MOUNT, NULL), 0);
     struct fs_info info;

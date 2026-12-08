@@ -131,6 +131,16 @@
 #define EXFAT_EPOCH     315532800       /* 1980-01-01 00:00:00            */
 #define EXFAT_MODE      0755u           /* as FAT: the logged-in person's */
 
+/* The host fuzzer (tools/fuzz/storage) changes images at random: hardly
+ * any would keep a right boot or upcase checksum, and the writing code -
+ * which must survive a lying volume too - would never be reached. There,
+ * and only there, a wrong checksum doesn't keep a volume read-only. */
+#ifdef KOVALEN_HOST_FUZZ
+#define CHECKSUMS_REQUIRED false
+#else
+#define CHECKSUMS_REQUIRED true
+#endif
+
 /* Where a file's (or directory's) clusters are. */
 struct extent {
     uint32_t first;                     /* first cluster, 0 = none          */
@@ -692,10 +702,13 @@ static int extent_release(struct volume *v, struct extent *e, uint64_t clusters,
             return err;
     }
     extent_forget(e);
-    /* At most the clusters it had: a damaged chain can't make us free
-     * the whole volume. Consecutive clusters are freed together. */
+    /* At most the clusters it had, and never more than the volume has: a
+     * damaged chain (a loop under a size of exabytes) can't keep us
+     * walking. Consecutive clusters are freed together. */
     uint32_t run_start = 0;
     uint64_t run = 0;
+    if (clusters - keep > v->cluster_count)
+        clusters = keep + v->cluster_count;
     for (uint64_t i = keep; i < clusters && valid_cluster(v, c); i++) {
         uint32_t next;
         err = fat_next(v, c, &next);
@@ -2108,7 +2121,8 @@ static bool load_upcase(struct volume *v, uint32_t cluster, uint64_t size, uint3
     if (raw != NULL && table != NULL && check_chain_length(v, &n) == 0 &&
         node_read(v, &n, 0, raw, (size_t)size) == (long)size &&
         exfat_expand_upcase(raw, (size_t)size / 2, table) == 0) {
-        ok = table_checksum((const uint8_t *)raw, (size_t)size) == checksum;
+        ok = table_checksum((const uint8_t *)raw, (size_t)size) == checksum ||
+             !CHECKSUMS_REQUIRED;
         v->upcase = table;
         table = NULL;
     }
@@ -2210,7 +2224,7 @@ static const char *why_read_only(struct volume *v, const uint8_t *region)
         sum = ((sum & 1) ? 0x80000000u : 0) + (sum >> 1) + region[i];
     }
     for (size_t i = 0; i < SECTOR_SIZE; i += 4)
-        if (get32(region + 11 * SECTOR_SIZE + i) != sum)
+        if (get32(region + 11 * SECTOR_SIZE + i) != sum && CHECKSUMS_REQUIRED)
             return "the boot region's checksum is wrong";
     if (v->fat_length == 0 || v->fat_sector + v->fat_length > v->heap_sector ||
         (uint64_t)v->fat_length * (SECTOR_SIZE / 4) < (uint64_t)v->cluster_count + 2)

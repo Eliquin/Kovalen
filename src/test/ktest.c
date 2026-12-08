@@ -18,6 +18,8 @@
 #include "arch/x86_64/io.h"
 #include "boot/boot_info.h"
 #include "lib/string.h"
+#include "block/block.h"
+#include "sched/thread.h"
 
 /* The list of test pointers, collected by the linker (see linker.ld). */
 extern const struct ktest *const __kernel_tests_start[];
@@ -107,6 +109,25 @@ static bool option_value(const char *cmdline, const char *key, char *out, size_t
     return false;
 }
 
+/*
+ * USB sticks are found a little after boot, one after another, and each
+ * one that arrives automounts every disk nobody has mounted yet - a test's
+ * RAM disk too, in the middle of the test. So wait until the disks stop
+ * changing (no new one for 300 ms; at most 3 s) before the first test.
+ */
+static void wait_for_disks(void)
+{
+    struct block_device *devices[64];
+    size_t seen = block_get_all(devices, 64);
+    uint64_t quiet = 0;
+    for (uint64_t waited = 0; quiet < 300 && waited < 3000; waited += 20) {
+        thread_sleep_ms(20);
+        size_t now = block_get_all(devices, 64);
+        quiet = now == seen ? quiet + 20 : 0;
+        seen = now;
+    }
+}
+
 bool ktest_run_all(void)
 {
     /* The linker symbols are separate objects to C: compute the count from
@@ -134,6 +155,7 @@ bool ktest_run_all(void)
     }
     total = count * repeat;
 
+    wait_for_disks();
     tests_running = true;
     if (only[0] != '\0' || repeat > 1)
         kprintf("Running %zu kernel tests (those with '%s' in their name, %u time%s)...\n",

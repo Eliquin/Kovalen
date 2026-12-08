@@ -1280,7 +1280,13 @@ laptop's (`tests/make-test-disk.sh`, made with Linux's `mkntfs`, `ntfs-3g`
 and `mkfs.exfat`): FAT32, NTFS and exFAT partitions full of compressed,
 sparse and fragmented files and folders of thousands of names. It is
 attached twice, as an NVMe SSD and as a USB disk, and every file must read
-back exactly as Linux wrote it. Inside Kovalen, `run filetest /disk`
+back exactly as Linux wrote it. Two USB sticks are written to: a FAT32 one,
+and an exFAT one made by `mkfs.exfat` (5 GiB, sparse) on which the kernel
+makes folders, renames and deletes, and a file of more than 4 GiB that
+turns from one run of clusters into a FAT chain; afterwards `fsck.exfat`
+(exfatprogs) must find it clean and `tests/exfat-read.py` - written from
+the specification, not from Kovalen's driver - must read every file back
+and find the allocation bitmap exactly matching what the files own. Inside Kovalen, `run filetest /disk`
 tests the file system calls on the disk from a user program.
 
 The disk manager gets two more SATA disks of its own. Kernel tests make a

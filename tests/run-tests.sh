@@ -23,6 +23,10 @@
 # an NVMe SSD and again as a USB disk:
 #   build/test-windows-disk.img  GPT with FAT32, NTFS and exFAT partitions
 #                           full of files the kernel must read back exactly.
+# Two USB sticks the kernel writes to (the test boot has "usbdisk=rw"): a
+# FAT32 one, checked after with fsck.fat and mtype, and an exFAT one (5 GiB,
+# sparse, made by mkfs.exfat) checked with fsck.exfat and
+# tests/exfat-read.py - including a file of more than 4 GiB.
 # Without mkfs.fat/mcopy (package dosfstools, mtools) the first disk is
 # left out and those checks are skipped.
 #
@@ -201,6 +205,26 @@ if [ -n "${MKFS}" ] && command -v mtype >/dev/null 2>&1; then
                 -device usb-storage,drive=usbfat,bus=xhci.0)
     HAVE_USB_FAT=1
 fi
+# An exFAT stick the kernel writes to as well (usbdisk=rw), made by Linux's
+# mkfs.exfat: 5 GiB but sparse, so that a film of more than 4 GiB fits -
+# the kernel makes one by truncate (DataLength past 32 bits, only a few
+# sectors written). Checked by the host after: fsck.exfat (exfatprogs),
+# and tests/exfat-read.py reads the files back.
+USB_EXFAT="build/test-usb-exfat.img"
+HAVE_USB_EXFAT=0
+MKFS_EXFAT="$(command -v mkfs.exfat || command -v /sbin/mkfs.exfat || command -v /usr/sbin/mkfs.exfat || true)"
+FSCK_EXFAT="$(command -v fsck.exfat || command -v /sbin/fsck.exfat || command -v /usr/sbin/fsck.exfat || true)"
+if [ -n "${MKFS_EXFAT}" ] && [ -n "${FSCK_EXFAT}" ] && command -v python3 >/dev/null 2>&1; then
+    rm -f "${USB_EXFAT}"
+    truncate -s 5G "${USB_EXFAT}"
+    "${MKFS_EXFAT}" -L USBEXFAT "${USB_EXFAT}" >/dev/null
+    [[ " ${DISK_ARGS[*]} " == *"qemu-xhci,id=xhci"* ]] || DISK_ARGS+=(-device qemu-xhci,id=xhci)
+    DISK_ARGS+=(-drive "file=${USB_EXFAT},if=none,id=usbexfat,format=raw"
+                -device usb-storage,drive=usbexfat,bus=xhci.0)
+    HAVE_USB_EXFAT=1
+else
+    echo "note: mkfs.exfat or fsck.exfat (exfatprogs) not found; skipping the exFAT stick" >&2
+fi
 # Behind the IOMMU, a USB mouse too: its reports arrive by DMA through
 # an interrupt endpoint's ring, another kind of transfer that must work.
 HAVE_USB_MOUSE=0
@@ -312,6 +336,46 @@ sys.stdout.buffer.write(bytes((i * 7 + i // 251) & 255 for i in range(300000)))"
         exit 1
     fi
     echo "==> host check: the USB stick is clean and the kernel's 300 KB file reads back"
+fi
+
+# The host's verdict on the exFAT stick the kernel wrote to: fsck.exfat must
+# find it clean (and not marked dirty: the kernel unmounted it), and every
+# file must read back - the film with its 64-bit size and its chain.
+if [ "${STATUS}" = 33 ] && [ "${HAVE_USB_EXFAT}" = 1 ]; then
+    if ! "${FSCK_EXFAT}" -n "${USB_EXFAT}" >build/test-fsck.log 2>&1; then
+        cat build/test-fsck.log
+        echo "==> THE HOST'S fsck.exfat FOUND ERRORS on the exFAT stick the kernel wrote to" >&2
+        exit 1
+    fi
+    FLAGS="$(od -An -tu2 -j106 -N2 "${USB_EXFAT}" | tr -d ' ')"
+    if [ $(( FLAGS & 2 )) != 0 ]; then
+        echo "==> the exFAT stick is still marked dirty (VolumeFlags ${FLAGS})" >&2
+        exit 1
+    fi
+    EXFAT_READ=(python3 -I tests/exfat-read.py)
+    if ! "${EXFAT_READ[@]}" --bitmap "${USB_EXFAT}" >/dev/null; then
+        echo "==> the exFAT stick's allocation bitmap disagrees with its files" >&2
+        exit 1
+    fi
+    if ! "${EXFAT_READ[@]}" "${USB_EXFAT}" "From Kovalen/usb.bin" | cmp -s - <(python3 -c "
+import sys
+sys.stdout.buffer.write(bytes((i * 7 + i // 251) & 255 for i in range(300000)))"); then
+        echo "==> the file the kernel wrote to the exFAT stick is missing or wrong" >&2
+        exit 1
+    fi
+    # size, valid length, NoFatChain (0: a chain now), the first bytes
+    FILM="$("${EXFAT_READ[@]}" --info "${USB_EXFAT}" "From Kovalen/film.mkv")"
+    if [ "${FILM}" != "4295267296 14 0 48454144206f6620612066696c6d" ]; then
+        echo "==> the 4 GiB film on the exFAT stick is not what the kernel made: ${FILM}" >&2
+        exit 1
+    fi
+    if [ "$("${EXFAT_READ[@]}" "${USB_EXFAT}" "From Kovalen/after.txt")" != "written after the film" ] ||
+       [ "$("${EXFAT_READ[@]}" "${USB_EXFAT}" "From Kovalen/Renamed été.txt")" != "renamed" ] ||
+       "${EXFAT_READ[@]}" "${USB_EXFAT}" "doomed.bin" >/dev/null 2>&1; then
+        echo "==> the renamed, added or deleted files on the exFAT stick are not as the kernel left them" >&2
+        exit 1
+    fi
+    echo "==> host check: fsck.exfat finds the exFAT stick clean; the kernel's files (one of 4 GiB) read back"
 fi
 
 # The host's verdict on the disks the Disks manager partitioned.
