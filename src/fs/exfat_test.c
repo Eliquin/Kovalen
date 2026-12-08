@@ -20,6 +20,8 @@
 #include "fs/exfat.h"
 #include "fs/storage.h"
 #include "block/block.h"
+#include "shell/files.h"
+#include "proc/cred.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -727,5 +729,313 @@ KTEST(exfat_refuses_to_write_volumes_it_does_not_understand)
     struct fs_info info;
     KCHECK_EQ(vfs_statfs(MOUNT, &info), 0);
     KCHECK(info.read_only);
+    teardown();
+}
+
+/* ------------------------------------------------- fsck and repair -- */
+
+/* exFAT's fsck on the test disk, unmounted (or a second look at a
+ * mounted one), quietly. */
+static int fsck_device(bool repair, struct exfat_fsck_report *r)
+{
+    return exfat_fsck_device(disk, repair, r, NULL, NULL);
+}
+
+static uint16_t set_sum(const uint8_t *set, size_t entries)
+{
+    uint16_t sum = 0;
+    for (size_t i = 0; i < entries * 32; i++)
+        if (i != 2 && i != 3)
+            sum = (uint16_t)(((sum & 1) ? 0x8000 : 0) + (sum >> 1) + set[i]);
+    return sum;
+}
+
+/* The entry set of root file `name` (ASCII), in the raw root cluster. */
+struct raw_set {
+    uint32_t offset;                    /* in the root cluster */
+    uint8_t  entries;
+    uint8_t  set[19 * 32];
+};
+
+static bool raw_find(const char *name, struct raw_set *out)
+{
+    uint32_t size = 1u << geometry.cluster_shift;
+    uint8_t *root = kmalloc(size);
+    bool found = false;
+    if (root != NULL &&
+        block_read(disk, cluster_lba(&geometry, geometry.root_cluster), size / 512, root) == 0) {
+        for (uint32_t at = 0; at + 96 <= size && root[at] != 0 && !found; at += 32) {
+            if (root[at] != 0x85 || root[at + 32 + 3] != strlen(name))
+                continue;
+            bool same = true;
+            for (size_t i = 0; same && name[i] != '\0'; i++)
+                same = root[at + 64 + 2 + i * 2] == (uint8_t)name[i];
+            if (same) {
+                out->offset = at;
+                out->entries = (uint8_t)(1 + root[at + 1]);
+                memcpy(out->set, root + at, out->entries * 32u);
+                found = true;
+            }
+        }
+    }
+    kfree(root);
+    return found;
+}
+
+/* Write a (changed) set back where it was; `checksum`: with a right one. */
+static void raw_store(struct raw_set *s, bool checksum)
+{
+    if (checksum)
+        le16(s->set + 2, set_sum(s->set, s->entries));
+    uint32_t size = 1u << geometry.cluster_shift;
+    uint64_t lba = cluster_lba(&geometry, geometry.root_cluster);
+    uint8_t *root = kmalloc(size);
+    if (root != NULL && block_read(disk, lba, size / 512, root) == 0) {
+        memcpy(root + s->offset, s->set, s->entries * 32u);
+        block_write(disk, lba, size / 512, root);
+        block_sync(disk);
+    }
+    kfree(root);
+}
+
+static void raw_fat_set(uint32_t cluster, uint32_t value)
+{
+    uint8_t sector[512];
+    uint64_t lba = geometry.fat_sector + cluster / 128;
+    if (block_read(disk, lba, 1, sector) == 0) {
+        le32(sector + (cluster % 128) * 4, value);
+        block_write(disk, lba, 1, sector);
+        block_sync(disk);
+    }
+}
+
+/* Mark clusters used in the raw bitmap (no file gets them: lost). */
+static void raw_leak(uint32_t first, uint32_t count)
+{
+    uint8_t sector[512];
+    for (uint32_t c = first; c < first + count; c++) {
+        uint64_t lba = cluster_lba(&geometry, geometry.bitmap_cluster) + (c - 2) / 8 / 512;
+        if (block_read(disk, lba, 1, sector) == 0) {
+            sector[((c - 2) / 8) % 512] |= (uint8_t)(1u << ((c - 2) % 8));
+            block_write(disk, lba, 1, sector);
+        }
+    }
+    block_sync(disk);
+}
+
+/* A byte of the boot sector: `bits` added (value < 0), or set to value. */
+static void raw_boot_byte(uint32_t offset, uint8_t bits, int value)
+{
+    uint8_t sector[512];
+    if (block_read(disk, 0, 1, sector) == 0) {
+        sector[offset] = value >= 0 ? (uint8_t)value : (uint8_t)(sector[offset] | bits);
+        block_write(disk, 0, 1, sector);
+        block_sync(disk);
+    }
+}
+
+static bool mounted_read_only(void)
+{
+    struct fs_info info;
+    return vfs_statfs(MOUNT, &info) == 0 && info.read_only;
+}
+
+/* A volume left dirty, but otherwise fine: `fsck` sees the mark; a repair
+ * through the shell clears it - refused first for another account, on a
+ * read-only device and on an NVMe SSD - unmounting and mounting the
+ * volume again, read-write, its files intact. */
+KTEST(exfat_fsck_repair_clears_the_dirty_flag)
+{
+    KCHECK_EQ(setup(16 * 2048, 12), 0);
+    uint8_t data[6000];
+    for (size_t i = 0; i < sizeof data; i++)
+        data[i] = pattern(i);
+    KCHECK_EQ(put_file(MOUNT "/kept.bin", data, sizeof data), 0);
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+    raw_boot_byte(0x6A, 2, -1);                         /* as after a crash */
+    KCHECK_EQ(storage_mount(disk, MOUNT, NULL), 0);
+    KCHECK(mounted_read_only());
+
+    struct exfat_fsck_report r;
+    KCHECK_EQ(fsck_device(false, &r), 0);
+    KCHECK(r.marked_dirty);
+    KCHECK_EQ(exfat_fsck_problems(&r), 0);
+    cmd_fsck(MOUNT);                                    /* check only: says so */
+    KCHECK(mounted_read_only());
+
+    /* Refused: not root; the NVMe SSD; a read-only device. */
+    struct cred before = cred_set_current(CRED_USER);
+    cmd_fsck(MOUNT " repair");
+    cred_set_current(before);
+    KCHECK(mounted_read_only());
+    KCHECK(boot_flags() & 2);
+    disk->bus = BLOCK_BUS_NVME;
+    cmd_fsck("ktexfatw repair");
+    disk->bus = BLOCK_BUS_MEMORY;
+    KCHECK(mounted_read_only());
+    KCHECK(boot_flags() & 2);
+    disk->read_only = true;
+    cmd_fsck("ktexfatw --repair");
+    disk->read_only = false;
+    KCHECK(mounted_read_only());
+    KCHECK(boot_flags() & 2);
+
+    /* Repaired: unmounted, clean, mounted again read-write. */
+    cmd_fsck(MOUNT " repair");
+    KCHECK_EQ(boot_flags() & 2, 0);
+    KCHECK(vfs_mounted_at(MOUNT) != NULL);
+    KCHECK(!mounted_read_only());
+    KCHECK(reads_pattern(MOUNT "/kept.bin", sizeof data, 0));
+    KCHECK_EQ(put_file(MOUNT "/new.bin", data, 100), 0);   /* writable again */
+    KCHECK_CLEAN();
+    teardown();
+}
+
+/* Lost clusters and a wrong PercentInUse: found, freed, written. */
+KTEST(exfat_fsck_repair_frees_lost_clusters)
+{
+    KCHECK_EQ(setup(16 * 2048, 12), 0);
+    uint8_t data[9000];
+    for (size_t i = 0; i < sizeof data; i++)
+        data[i] = pattern(i + 7);
+    KCHECK_EQ(put_file(MOUNT "/a.bin", data, sizeof data), 0);
+    struct fs_info before;
+    KCHECK_EQ(vfs_statfs(MOUNT, &before), 0);
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+    raw_leak(geometry.cluster_count - 40, 25);
+    raw_boot_byte(0x70, 0, 90);                         /* "90% used" */
+    raw_boot_byte(0x6A, 2, -1);
+
+    struct exfat_fsck_report r;
+    KCHECK_EQ(fsck_device(false, &r), 0);
+    KCHECK_EQ(r.lost_clusters, 25);
+    KCHECK(r.percent_wrong);
+    KCHECK_EQ(r.not_understood, 0);
+    KCHECK_EQ(fsck_device(true, &r), 0);
+    KCHECK_STR_EQ(r.refused, "");
+    KCHECK(r.dirty_cleared);
+    KCHECK(r.repaired > 0);
+    KCHECK_EQ(fsck_device(false, &r), 0);
+    KCHECK_EQ(exfat_fsck_problems(&r), 0);
+    KCHECK(!r.marked_dirty);
+
+    KCHECK_EQ(storage_mount(disk, MOUNT, NULL), 0);
+    struct fs_info after;
+    KCHECK_EQ(vfs_statfs(MOUNT, &after), 0);
+    KCHECK(!after.read_only);
+    KCHECK_EQ(after.free_bytes, before.free_bytes);
+    KCHECK(reads_pattern(MOUNT "/a.bin", sizeof data, 7));
+    KCHECK_CLEAN();
+    teardown();
+}
+
+/* Two files sharing clusters: the one met later is cut to the part
+ * before them; the other keeps all its data; no file is deleted. And a
+ * chain that runs past its file's size is ended there. */
+KTEST(exfat_fsck_repair_cuts_a_cross_linked_file)
+{
+    KCHECK_EQ(setup(16 * 2048, 12), 0);
+    enum { SIZE = 3 * 4096 };
+    uint8_t *data = kmalloc(SIZE);
+    KCHECK(data != NULL);
+    if (data == NULL)
+        return;
+    for (size_t i = 0; i < SIZE; i++)
+        data[i] = pattern(i);
+    KCHECK_EQ(put_file(MOUNT "/first.bin", data, SIZE), 0);
+    for (size_t i = 0; i < SIZE; i++)
+        data[i] = pattern(i + 1000);
+    KCHECK_EQ(put_file(MOUNT "/second.bin", data, SIZE), 0);
+    KCHECK_EQ(put_file(MOUNT "/third.bin", data, 100), 0);
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+
+    /* second: B0 -> B1 -> A1 (first's second cluster), as a FAT chain. */
+    struct raw_set a, b, c;
+    KCHECK(raw_find("first.bin", &a));
+    KCHECK(raw_find("second.bin", &b));
+    KCHECK(raw_find("third.bin", &c));
+    uint32_t a0 = rd32(a.set + 32 + 20), b0 = rd32(b.set + 32 + 20);
+    uint32_t c0 = rd32(c.set + 32 + 20);
+    raw_fat_set(b0, b0 + 1);
+    raw_fat_set(b0 + 1, a0 + 1);
+    raw_fat_set(a0 + 1, 0xFFFFFFFF);
+    b.set[32 + 1] &= (uint8_t)~0x02;                    /* NoFatChain off */
+    raw_store(&b, true);
+    /* third: one cluster, but a chain that goes on into a free one. */
+    raw_fat_set(c0, c0 + 1);
+    raw_fat_set(c0 + 1, 0xFFFFFFFF);
+    c.set[32 + 1] &= (uint8_t)~0x02;
+    raw_store(&c, true);
+
+    struct exfat_fsck_report r;
+    KCHECK_EQ(fsck_device(false, &r), 0);
+    KCHECK_EQ(r.cross_links, 1);
+    KCHECK_EQ(r.bad_chains, 1);
+    KCHECK_EQ(r.lost_clusters, 1);                      /* second's old third cluster */
+    KCHECK_EQ(fsck_device(true, &r), 0);
+    KCHECK(r.dirty_cleared);
+    KCHECK_EQ(fsck_device(false, &r), 0);
+    KCHECK_EQ(exfat_fsck_problems(&r), 0);
+
+    KCHECK_EQ(storage_mount(disk, MOUNT, NULL), 0);
+    KCHECK(!mounted_read_only());
+    KCHECK(reads_pattern(MOUNT "/first.bin", SIZE, 0));            /* whole */
+    KCHECK(reads_pattern(MOUNT "/second.bin", 2 * 4096, 1000));    /* its good part */
+    KCHECK(reads_pattern(MOUNT "/third.bin", 100, 1000));
+    KCHECK_CLEAN();
+    kfree(data);
+    teardown();
+}
+
+/* A wrong checksum on a sane set is written again (the file shows up
+ * again); a set that makes no sense, or a volume the driver doesn't
+ * understand, stops the repair before anything is written. */
+KTEST(exfat_fsck_repair_fixes_checksums_and_refuses_what_it_does_not_understand)
+{
+    KCHECK_EQ(setup(16 * 2048, 12), 0);
+    KCHECK_EQ(put_file(MOUNT "/sum.txt", "checksum", 8), 0);
+    KCHECK_EQ(put_file(MOUNT "/odd.txt", "odd", 3), 0);
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+    struct raw_set s;
+    KCHECK(raw_find("sum.txt", &s));
+    s.set[2] ^= 0x5A;                                   /* the checksum only */
+    raw_store(&s, false);
+    struct exfat_fsck_report r;
+    KCHECK_EQ(fsck_device(false, &r), 0);
+    KCHECK_EQ(r.bad_checksums, 1);
+    KCHECK_EQ(fsck_device(true, &r), 0);
+    KCHECK(r.dirty_cleared);
+    KCHECK_EQ(storage_mount(disk, MOUNT, NULL), 0);
+    void *back;
+    size_t size;
+    KCHECK_EQ(vfs_read_whole(MOUNT "/sum.txt", 64, &back, &size), 0);
+    KCHECK(size == 8 && memcmp(back, "checksum", 8) == 0);
+    kfree(back);
+    KCHECK_CLEAN();
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+
+    /* A name entry that isn't one: the set makes no sense. Nothing is
+     * written - not even the dirty mark cleared. */
+    KCHECK(raw_find("odd.txt", &s));
+    s.set[64] = 0xC5;
+    raw_store(&s, true);
+    raw_boot_byte(0x6A, 2, -1);
+    raw_leak(geometry.cluster_count - 10, 3);
+    KCHECK_EQ(fsck_device(true, &r), 0);
+    KCHECK(r.not_understood > 0);
+    KCHECK(r.refused[0] != '\0');
+    KCHECK(!r.dirty_cleared);
+    KCHECK(boot_flags() & 2);
+    KCHECK_EQ(fsck_device(false, &r), 0);
+    KCHECK_EQ(r.lost_clusters, 3 + 1);                  /* odd.txt's cluster too */
+
+    /* TexFAT (two FATs): refused at once; and a read-only device. */
+    raw_boot_byte(0x6E, 0, 2);
+    KCHECK_EQ(fsck_device(true, &r), 0);
+    KCHECK(r.refused[0] != '\0');
+    KCHECK(boot_flags() & 2);
+    disk->read_only = true;
+    KCHECK_EQ(fsck_device(true, &r), -EROFS);
+    disk->read_only = false;
     teardown();
 }

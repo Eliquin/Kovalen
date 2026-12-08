@@ -21,6 +21,11 @@
 #                                      -n reports a file on free clusters,
 #                                      but not clusters marked used that no
 #                                      file owns)
+#   exfat-read.py --damage IMAGE       leave the volume as a power cut in the
+#                                      middle of a change would: VolumeDirty
+#                                      set, and 7 free clusters near the end
+#                                      marked used ("lost"), for the kernel's
+#                                      fsck to repair
 # Exit status 0, or 1 with a message on stderr.
 # =============================================================================
 import struct
@@ -245,7 +250,46 @@ class Volume:
         return flags, valid, first, size
 
 
+def damage(path, leaked=7):
+    """VolumeDirty set, `leaked` free clusters near the end marked used."""
+    v = Volume(path)
+    root = v.read_extent(v.root, False, None)
+    bitmap = None
+    for at in range(0, len(root), 32):
+        if root[at] == 0:
+            break
+        if root[at] == 0x81:
+            bitmap = struct.unpack_from('<IQ', root, at + 20)
+            break
+    if bitmap is None:
+        raise Bad('no allocation bitmap')
+    clusters = v.clusters(bitmap[0], False, bitmap[1])
+    with open(path, 'r+b') as f:
+        first = v.count + 2 - 20
+        for c in range(first, first + leaked):
+            byte = (c - 2) // 8
+            where = ((v.heap + (clusters[byte // v.cluster] - 2) * (v.cluster // 512)) * 512 +
+                     byte % v.cluster)
+            f.seek(where)
+            value = f.read(1)[0]
+            if value & (1 << ((c - 2) % 8)):
+                raise Bad('cluster %d is not free' % c)
+            f.seek(where)
+            f.write(bytes([value | (1 << ((c - 2) % 8))]))
+        f.seek(0x6A)
+        flags = struct.unpack('<H', f.read(2))[0]
+        f.seek(0x6A)
+        f.write(struct.pack('<H', flags | 2))
+
+
 def main(argv):
+    if argv[1:2] == ['--damage'] and len(argv) == 3:
+        try:
+            damage(argv[2])
+            return 0
+        except (Bad, OSError, struct.error) as e:
+            print('exfat-read.py: %s' % e, file=sys.stderr)
+            return 1
     if argv[1:2] == ['--bitmap'] and len(argv) == 3:
         try:
             files, clusters = Volume(argv[2]).check_bitmap()

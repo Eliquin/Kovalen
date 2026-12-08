@@ -15,7 +15,8 @@
  *   disks, lspci                     what hardware is there
  *   mount DEV [DIR], umount DIR      attach / detach a FAT32 volume
  *   format DEV [LABEL]               erase a disk and make it FAT32
- *   fsck [DIR] [repair]              check (and fix) a FAT32 volume
+ *   fsck [DIR|DEV] [repair]          check (and fix) a FAT32 or exFAT volume
+ *                                    (exFAT: fsck_cmds.c)
  *   shutdown                         save everything and power off
  *
  * Paths can be relative to the working directory: with cwd /disk,
@@ -23,6 +24,7 @@
  * cat "my notes.txt".
  */
 #include "shell/files.h"
+#include "shell/fsck_cmds.h"
 #include "shell/common.h"
 #include "shell/jobs.h"
 #include "shell/power.h"
@@ -1244,11 +1246,14 @@ void cmd_fsck(const char *args)
     struct fsck_request request = { .repair = false };
     const char *where = "/disk";
     for (int i = 0; i < count; i++) {
-        if (strcmp(words[i], "repair") == 0)
+        if (strcmp(words[i], "repair") == 0 || strcmp(words[i], "--repair") == 0)
             request.repair = true;
         else
             where = words[i];
     }
+    /* exFAT volumes, and devices named (usb0p1), are fsck_cmds.c's. */
+    if (fsck_exfat(where, request.repair))
+        return;
     char path[FILE_PATH_MAX];
     int err = shell_path(where, path);
     if (err == 0) {
@@ -1256,7 +1261,7 @@ void cmd_fsck(const char *args)
         err = vfs_with_filesystem(path, run_check, &request);
     }
     if (err == -EINVAL || err == -ENODEV) {
-        kprintf("fsck: %s is not a mounted FAT32 volume\n", where);
+        kprintf("fsck: %s is not a mounted FAT32 or exFAT volume\n", where);
         return;
     }
     if (err == -EBUSY) {

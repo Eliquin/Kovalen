@@ -15,6 +15,7 @@
 #include "fs/exfat.h"
 #include "fs/storage.h"
 #include "block/block.h"
+#include "shell/files.h"
 #include "abi/file.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -487,6 +488,11 @@ static int exfat_check_fn(struct filesystem *fs, void *arg)
     return exfat_check(fs, arg);
 }
 
+static int exfat_fsck_fn(struct filesystem *fs, void *arg)
+{
+    return exfat_fsck(fs, arg, NULL, NULL);
+}
+
 /*
  * run-tests.sh also plugs in an exFAT stick it made with mkfs.exfat (5 GiB,
  * sparse; label USBEXFAT). Write to it what a rescue would - a folder, a
@@ -509,8 +515,26 @@ KTEST(exfat_usb_stick_can_be_written_when_allowed)
     }
     struct fs_info info;
     KCHECK_EQ(vfs_statfs(base, &info), 0);
-    KCHECK(!info.read_only);
     char path[FILE_PATH_MAX], other[FILE_PATH_MAX];
+    /* run-tests.sh leaves it as a power cut would (exfat-read.py --damage):
+     * marked dirty, so mounted read-only, with 7 lost clusters. fsck must
+     * see that, repair it, and mount it again where it was, writable. */
+    struct exfat_fsck_report *found = kzalloc(sizeof *found);
+    KCHECK(found != NULL);
+    if (found != NULL && info.read_only) {
+        KCHECK_EQ(vfs_with_filesystem(base, exfat_fsck_fn, found), 0);
+        KCHECK(found->marked_dirty);
+        KCHECK_EQ(found->lost_clusters, 7);
+        KCHECK_EQ(exfat_fsck_problems(found) - found->lost_clusters, 0);
+        ksnprintf(path, sizeof path, "%s repair", base);
+        cmd_fsck(path);
+        KCHECK_EQ(vfs_statfs(base, &info), 0);
+        KCHECK_EQ(vfs_with_filesystem(base, exfat_fsck_fn, found), 0);
+        KCHECK_EQ(exfat_fsck_problems(found), 0);
+        KCHECK(!found->marked_dirty);
+    }
+    kfree(found);
+    KCHECK(!info.read_only);
     ksnprintf(path, sizeof path, "%s/From Kovalen", base);
     KCHECK_EQ(vfs_mkdir(path), 0);
 
