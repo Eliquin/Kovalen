@@ -974,6 +974,58 @@ the machine goes off, the next Notepad offers to restore the text. The
 status bar shows the line and column, the size, the line ending,
 encoding and zoom.
 
+**Kondensar - archives.** `kondensar` opens, tests, unpacks and makes
+archives, at the console and in the rescue console (from the kernel
+shell: `run kondensar ...`; in a Terminal window too). A window for it
+and "Extract here" / "Compress" in Files come next (PLAN.md).
+
+```
+kondensar list photos.zip                  what is inside
+kondensar test backup.tar.gz               read it all, check every CRC
+kondensar extract photos.zip -C /home/ana/Photos
+kondensar extract site.tgz docs/index.html one entry (or a folder)
+kondensar create notes.zip notes/ todo.txt a folder goes in under its name
+kondensar create backup.tar.gz notes/.     notes/. puts what is in it
+kondensar add notes.zip more.txt           same name: replaced
+kondensar help extract                     every option
+```
+
+*Formats* (told apart by their content, not their name; the name chooses
+the format only when creating): **zip** - stored and deflate, ZIP64
+(files over 4 GiB, more than 65535 entries) read and written, data
+descriptors, UTF-8 and old CP437 names, every CRC-32 checked; encrypted
+entries and other methods (bzip2, LZMA, ...) are refused with a message.
+**tar** - ustar and pax read and written, GNU long names read; links,
+devices and FIFOs are skipped with a warning, never made. **tar.gz /
+.tgz** and **gzip** (.gz, one file; several members are one file).
+
+*Safety: everything is checked before the first byte is written.* A name
+that is absolute, has a drive letter (`C:`), a `..` part, or hides one
+behind a backslash is refused, and by default nothing at all is
+extracted then (`--skip-bad` extracts the rest). No link is followed or
+made: a link already in the target where the archive puts a folder stops
+the extraction. Zip bombs: at most 16 GiB in all, 100 000 entries, and
+an expansion of 1000:1 per entry (a lying size is caught as it unpacks);
+`--max-size`, `--max-entries`, `--max-ratio`, `--no-limits` change them.
+An archive inside the archive is only a file. The free space is checked
+first, and on FAT32 every file of 4 GiB or more is named before anything
+starts. Names the disk can't hold (FAT's `? * : < > | "`, `CON`, a
+trailing dot) are renamed with a note (`--strict-names` refuses them).
+Existing files: `--ask` (the default), `--skip`, `--overwrite`,
+`--rename` ("name (2).txt"). Each file is written under a temporary name
+and renamed into place only when whole and its CRC agrees; Esc or
+Ctrl+C cancels, and the half-written file is deleted. Extracted files
+belong to whoever extracts them, mode 0644 (folders 0755): never set-id,
+never executable. Creating writes to `ARCHIVE.kz-part`, tests the new
+archive (`--no-verify` skips that) and only then names it. The exit code
+is 0 done, 1 done with entries skipped, 2 a wrong command line, else the
+error's number (`user/include/kondensar.h`, the library's documented C
+API, which the window app will use too).
+
+DEFLATE is miniz's (`user/lib/kondensar/miniz`, release 3.0.2, MIT
+licence, kept unchanged with its SHA-256s; `tools/fetch_miniz.sh
+--check` verifies them).
+
 **Settings.** Programs remember things: the desktop its wallpaper,
 Notepad its recent files (File menu), window size, zoom, word wrap,
 tab and find options, Files the folder
@@ -1474,6 +1526,19 @@ IOMMU run has only the tests of the code that reaches devices (drivers,
 disks, file systems, the network: `IOMMU_TEST_DIRS` in the GNUmakefile,
 the kernel's `ktest.dirs=` option); the plain run has them all.
 
+**Kondensar** is tested three ways, all on archives made at test time
+(`tests/make-kondensar-archives.py`: the host's own zip, tar and gzip,
+and hostile ones built byte by byte - zip slip, absolute names, a bomb, a
+4 GiB file, an encrypted entry). `make kondensar-host-test` runs the
+library on the build machine under the sanitizers and has `unzip -t`,
+`tar` and `gzip -t` judge what it made (`KZ_BIG=1` adds a 4 GiB file
+through zip and tar). `make test-one KTEST=kondensar` runs
+`/bin/kondensar` in QEMU on the same archives (copied to the host-made
+FAT32 disk) - list, test, extract, every refusal, cancel, round trips -
+and afterwards the host checks the archives Kovalen made. `make
+fuzz-archive-quick` (in `make test`) and `make fuzz-archive` fuzz the zip,
+tar, gzip and inflate readers.
+
 **The Secure Boot chain** is tested end to end:
 
 ```bash
@@ -1758,11 +1823,14 @@ The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
   [Inter](https://github.com/rsms/inter) (SIL Open Font License 1.1) and
   [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) (Apache License 2.0);
   see `fonts/`.
+- DEFLATE in Kondensar: [miniz](https://github.com/richgel999/miniz) 3.0.2
+  by Rich Geldreich and others (MIT license), its inflate and deflate
+  engines in `user/lib/kondensar/miniz/` with their `LICENSE`.
 
 ## License
 
 Kovalen is released under the [MIT License](LICENSE). The parts listed
 under Credits keep their own licenses: the Limine bootloader (BSD), the
-fonts (public domain, SIL OFL 1.1, Apache 2.0). Intel's Wi-Fi firmware is
+fonts (public domain, SIL OFL 1.1, Apache 2.0), miniz (MIT). Intel's Wi-Fi firmware is
 not part of this repository: `tools/fetch_firmware.sh` downloads it, with
 Intel's own redistribution licence, when you build.
