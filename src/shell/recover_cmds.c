@@ -277,7 +277,7 @@ static void file(struct job *j, const char *from, const char *to, uint64_t size)
     }
     if (j->dest_fat32 && size > FAT32_FILE_MAX) {
         j->too_big++;
-        note(j, from, "4 GiB or more: a FAT32 disk can't hold it");
+        note(j, from, "4 GiB or more: a FAT32 disk can't hold it (an exFAT one can)");
         return;
     }
     struct file_info there;
