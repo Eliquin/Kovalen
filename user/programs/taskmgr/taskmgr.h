@@ -365,6 +365,7 @@ struct service_row {
     int32_t  last_exit;
     uint8_t  state;                          /* INIT_STATE_*                  */
     uint8_t  flags;                          /* INIT_SERVICE_*                */
+    uint8_t  boot;                           /* INIT_BOOT_* (K148)            */
     bool     detailed;                       /* the STATUS answer is in       */
 };
 size_t services_build(const struct init_service_brief *briefs, size_t brief_count,
@@ -374,14 +375,18 @@ size_t services_build(const struct init_service_brief *briefs, size_t brief_coun
 /* The Services page's buttons, and whether each may be offered. The rule
  * is initk's (docs/SERVICES.md section 6): only root may start, stop or
  * restart; nobody stops or restarts a protected one (root included); a
- * service left out of this boot can't be changed. initk checks again and
- * has the last word - this only says beforehand what it would answer. */
-enum service_action { SERVICE_START, SERVICE_STOP, SERVICE_RESTART, SERVICE_ACTION_COUNT };
+ * service left out of this boot can't be changed. Enable and disable
+ * (K148: whether it starts at the next boot) are root's too, a service
+ * left out of this boot included; a service the system needs can't be
+ * disabled. initk checks again and has the last word - this only says
+ * beforehand what it would answer. */
+enum service_action { SERVICE_START, SERVICE_STOP, SERVICE_RESTART, SERVICE_ENABLE,
+                      SERVICE_DISABLE, SERVICE_ACTION_COUNT };
 struct service_context {
     bool init_up;                   /* initk answers                        */
     bool we_are_root;
     bool has_row;
-    uint8_t state, flags;
+    uint8_t state, flags, boot;
 };
 bool service_action_allowed(enum service_action a, const struct service_context *c, char *why,
                             size_t size);

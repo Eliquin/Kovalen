@@ -8,6 +8,9 @@
  *   service start NAME         start it (a failed one starts afresh)
  *   service stop NAME          stop it; it stays stopped
  *   service restart NAME       stop it and start it again
+ *   service enable NAME        start it at boot again (root)
+ *   service disable NAME       do not start it at boot (root; never a service
+ *                              the system needs), from the next boot on
  *   service log NAME           its last lines (root): what initk logged
  *                              about it and what its processes logged
  *   service help               this text
@@ -32,6 +35,8 @@ static void usage(void)
            "       service start NAME          start it (root)\n"
            "       service stop NAME           stop it (root)\n"
            "       service restart NAME        stop it and start it again (root)\n"
+           "       service enable NAME         start it at boot (root)\n"
+           "       service disable NAME        do not start it at boot (root)\n"
            "       service log NAME            its last lines (root)\n"
            "       service help                this text\n");
 }
@@ -83,14 +88,15 @@ static int list(void)
         if (w > state_w)
             state_w = w;
     }
-    printf("%-*s  %-*s  %8s  %s\n", name_w, "NAME", state_w, "STATE", "RESTARTS", "NOTES");
+    printf("%-*s  %-*s  %8s  %-8s  %s\n", name_w, "NAME", state_w, "STATE", "RESTARTS", "AT BOOT",
+           "NOTES");
     unsigned ready = 0, failed = 0;
     for (int i = 0; i < n; i++) {
         const struct init_service_brief *s = &services[i];
         char notes[96];
         init_flags_text(s->flags, notes, sizeof notes);
-        printf("%-*s  %-*s  %8u  %s\n", name_w, s->name, state_w, init_state_text(s->state),
-               s->restarts, notes);
+        printf("%-*s  %-*s  %8u  %-8s  %s\n", name_w, s->name, state_w,
+               init_state_text(s->state), s->restarts, init_boot_text(s->boot), notes);
         ready += s->state == INIT_STATE_READY;
         failed += s->state == INIT_STATE_FAILED;
     }
@@ -134,6 +140,9 @@ static int status(const char *name)
     printf("  Restarts:    %u\n", st.restarts);
     printf("  Last exit:   %s\n", last);
     printf("  Should run:  %s\n", (st.flags & INIT_SERVICE_WANTED) ? "yes" : "no");
+    printf("  At boot:     %s\n", st.boot == INIT_BOOT_REQUIRED ? "required (the system needs it)"
+                                : st.boot == INIT_BOOT_DISABLED ? "disabled (by root)"
+                                : init_boot_text(st.boot));
     if (notes[0] != '\0')
         printf("  Notes:       %s\n", notes);
     return EXIT_OK;
@@ -197,6 +206,51 @@ static int control(uint32_t op, const char *verb, const char *name)
     }
 }
 
+/* ---------------------------------------------------- enable, disable -- */
+
+/* Whether it starts at boot (K148): root's list, from the next boot on. */
+static int boot_control(bool on, const char *name)
+{
+    const char *verb = on ? "enable" : "disable";
+    int err = init_client_control(on ? INIT_MSG_ENABLE : INIT_MSG_DISABLE, name);
+    struct init_service_status st;
+    switch (err) {
+    case 0:
+        printf("service: %s %s at boot from the next boot on", name,
+               on ? "starts" : "does not start");
+        if (init_client_status(name, &st) == 0 && !on &&
+            (st.state == INIT_STATE_READY || st.state == INIT_STATE_STARTING))
+            printf(" (it keeps running now: 'service stop %s' stops it)", name);
+        else if (init_client_status(name, &st) == 0 && on && (st.flags & INIT_SERVICE_LEFT_OUT))
+            printf(" (it is left out of this boot)");
+        printf("\n");
+        return EXIT_OK;
+    case -EPERM:
+        if (!on && init_client_status(name, &st) == 0 && st.boot == INIT_BOOT_REQUIRED)
+            printf("service: %s can't be disabled: the system needs it (a critical, protected "
+                   "or login service, or one of those needs it)\n", name);
+        else
+            printf("service: only root may %s a service (try 'sudo service %s %s')\n", verb,
+                   verb, name);
+        return EXIT_FAILED;
+    case -ENOENT:
+        if (!init_client_up())
+            return cannot_ask(err);
+        if (init_client_status(name, &st) == 0)
+            break;                      /* it is there: the list's folder is not */
+        printf("service: no service called %s\n", name);
+        return EXIT_FAILED;
+    case -ETIMEDOUT:
+    case -EPROTO:
+        return cannot_ask(err);
+    default:
+        break;
+    }
+    printf("service: root's list of services turned off at boot could not be written: %s\n",
+           error_name(err));
+    return EXIT_FAILED;
+}
+
 /* ----------------------------------------------------------------- log -- */
 
 static int show_log(const char *name)
@@ -256,6 +310,8 @@ int main(int argc, char **argv)
     };
     if (argc == 3 && strcmp(command, "status") == 0)
         return name_ok(argv[2]) ? status(argv[2]) : EXIT_USAGE;
+    if (argc == 3 && (strcmp(command, "enable") == 0 || strcmp(command, "disable") == 0))
+        return name_ok(argv[2]) ? boot_control(command[0] == 'e', argv[2]) : EXIT_USAGE;
     if (argc == 3 && strcmp(command, "log") == 0)
         return name_ok(argv[2]) ? show_log(argv[2]) : EXIT_USAGE;
     for (size_t i = 0; argc == 3 && i < sizeof controls / sizeof controls[0]; i++)

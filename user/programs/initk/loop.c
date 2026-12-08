@@ -37,6 +37,13 @@
  * group is the service's until its next start. INIT_MSG_LOG gives them
  * to root - the Task Manager's Services page, `service log NAME`.
  *
+ * STARTING AT BOOT (K148)
+ * The service files are on the read-only /res; root's choice of which
+ * of them start at boot is a list in root's own Settings
+ * (INITK_OVERRIDES_FOLDER/services.conf, initk.h), read once here before
+ * initk_prepare and changed by INIT_MSG_ENABLE / DISABLE - root only,
+ * never for a service the system needs, and only from the next boot on.
+ *
  * SHUTDOWN
  * INIT_MSG_POWER (from root, the foreground program or the kernel's own
  * console): nothing starts any more, the services stop in the reverse
@@ -49,6 +56,7 @@
 #include "abi/accountservice.h"
 #include "initk.h"
 #include "abi/init.h"
+#include "settings.h"
 
 #define OUTPUT_BURST        50          /* log lines per service...       */
 #define OUTPUT_WINDOW_MS    10000       /* ...in this long                */
@@ -75,6 +83,8 @@ struct live {
 
 static struct initk_registry registry;   /* big: not on the stack */
 static struct live live[INITK_SERVICES_MAX];
+/* Where root's list of services turned off at boot is (K148). */
+static char overrides_folder[FILE_PATH_MAX];
 static int port = -1;
 static bool shutting_down;
 static unsigned shutdown_action;
@@ -496,6 +506,34 @@ static uint8_t abi_flags(const struct initk_service *s)
     return f;
 }
 
+static uint8_t abi_boot(const struct initk_service *s)
+{
+    return s->required ? INIT_BOOT_REQUIRED : s->boot_off ? INIT_BOOT_DISABLED
+                                                          : INIT_BOOT_ENABLED;
+}
+
+/*
+ * Root's list (K148): `name` starts at boot (`on`) or not, written with
+ * the settings library (atomic, merged with what is there: root may have
+ * edited the file by hand meanwhile). On: its line goes, so the default -
+ * it starts - counts again. The folder is made when it is missing.
+ */
+static int write_boot_choice(const char *name, bool on)
+{
+    struct settings *st = settings_open_in(overrides_folder, INITK_OVERRIDES_DOMAIN);
+    if (st == NULL)
+        return -ENOMEM;
+    int err = on ? settings_remove(st, INITK_OVERRIDES_SECTION, name)
+                 : settings_set_bool(st, INITK_OVERRIDES_SECTION, name, false);
+    if (err == 0) {
+        err = settings_save(st);
+        if (err == -ENOENT && dir_create(overrides_folder) == 0)
+            err = settings_save(st);
+    }
+    settings_close(st);
+    return err;
+}
+
 /* "process 12", or `kernel` for pid 0 (a request the kernel sent). */
 static void asker_text(int64_t pid, const char *kernel, char *out, size_t size)
 {
@@ -571,6 +609,7 @@ static void handle_request(const struct init_request *rq, size_t size,
             strlcpy(b->name, s->name, sizeof b->name);
             b->state = abi_state(s->run.state);
             b->flags = abi_flags(s);
+            b->boot = abi_boot(s);
             b->restarts = s->run.restarts;
         }
         break;
@@ -588,7 +627,32 @@ static void handle_request(const struct init_request *rq, size_t size,
         st->last_exit = s->run.has_exited ? s->run.last_exit : 0;
         st->state = abi_state(s->run.state);
         st->flags = abi_flags(s);
+        st->boot = abi_boot(s);
         strlcpy(st->user, s->user, sizeof st->user);
+        break;
+    }
+    case INIT_MSG_ENABLE:
+    case INIT_MSG_DISABLE: {
+        /* Root's list of services turned off at boot (K148): root's alone,
+         * and never a service the system needs. From the next boot on. */
+        struct initk_service *s = &registry.services[i];
+        bool on = rq->op == INIT_MSG_ENABLE;
+        if (!root || (!on && s->required)) {
+            result = -EPERM;
+            break;
+        }
+        result = write_boot_choice(s->name, on);
+        char who[48];
+        asker_text(info->sender_pid, "the kernel", who, sizeof who);
+        if (result < 0) {
+            log_about((size_t)i, INIT_LOG_WARN, "initk: %s: root's list of services turned "
+                      "off at boot could not be written (%s)", s->name, error_name(-result));
+            break;
+        }
+        if (s->boot_off != !on)
+            log_about((size_t)i, INIT_LOG_INFO, "initk: %s: %s at boot from the next boot on "
+                      "(asked for by %s)", s->name, on ? "starts" : "does not start", who);
+        s->boot_off = !on;
         break;
     }
     case INIT_MSG_START:
@@ -758,6 +822,16 @@ int initk_process_one(const char *dir, bool test)
     boot_options(options, sizeof options);
     initk_registry_init(&registry, &initk_system_checks);
     int loaded = initk_load_dir(&registry, dir);
+    /* Root's list of services turned off at boot (K148): none, or a
+     * broken one, starts everything - it can only leave things out. */
+    if (test)
+        snprintf(overrides_folder, sizeof overrides_folder, "%s/settings", dir);
+    else
+        strlcpy(overrides_folder, INITK_OVERRIDES_FOLDER, sizeof overrides_folder);
+    char overrides_path[FILE_PATH_MAX];
+    snprintf(overrides_path, sizeof overrides_path, "%s/%s.conf", overrides_folder,
+             INITK_OVERRIDES_DOMAIN);
+    initk_load_overrides(&registry, overrides_path);
     initk_prepare(&registry, options);
     log_problems();
     log_line(loaded >= 0 ? INIT_LOG_OK : INIT_LOG_FAIL, "initk: %zu service file(s) in %s, "

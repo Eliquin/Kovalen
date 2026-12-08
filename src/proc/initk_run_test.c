@@ -657,3 +657,171 @@ KTEST(initk_keeps_each_services_last_lines_for_root)
     KCHECK_EQ(user_code, 1);            /* root's only */
     KCHECK_EQ(code, 0);
 }
+
+/* ------------------------------------------------- starting at boot -- */
+
+#define BOOT_FOLDER DIR "/settings"
+#define BOOT_LIST   BOOT_FOLDER "/services.conf"
+
+/* `argv` as `who`; its exit code (-1: it did not run). */
+static int run_as(struct cred who, const char *const *argv, size_t argc)
+{
+    struct process *p;
+    if (process_spawn_as(argv[0], argv, argc, NULL, "/", 0, &who, &p) < 0)
+        return -1;
+    int code = -1;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    return code;
+}
+
+/* `path`'s first `size` - 1 bytes, as text ("" if it can't be read). */
+static void read_text(const char *path, char *out, size_t size)
+{
+    out[0] = '\0';
+    struct vfs_file *f;
+    if (vfs_open(path, FILE_READ, &f) < 0)
+        return;
+    long n = vfs_read(f, out, size - 1);
+    vfs_close(f);
+    out[n > 0 ? n : 0] = '\0';
+}
+
+static void write_bytes(const char *path, const char *bytes, size_t size)
+{
+    struct vfs_file *f;
+    if (vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f) == 0) {
+        vfs_write(f, bytes, size);
+        vfs_close(f);
+    }
+}
+
+/* initk's settings folder in the test's, files and all. */
+static void remove_boot_folder(void)
+{
+    struct vfs_file *dir;
+    struct file_entry entry;
+    char path[FILE_PATH_MAX];
+    while (vfs_open(BOOT_FOLDER, FILE_READ | FILE_DIRECTORY, &dir) == 0) {
+        int r = vfs_readdir(dir, &entry);
+        vfs_close(dir);
+        if (r <= 0)
+            break;
+        ksnprintf(path, sizeof path, "%s/%s", BOOT_FOLDER, entry.name);
+        if (vfs_unlink(path) < 0)
+            break;
+    }
+    vfs_rmdir(BOOT_FOLDER);
+}
+
+/*
+ * K148, end to end: root turns an ordinary service off at boot with
+ * `service disable` (initk writes its list, making the folder); an
+ * ordinary account may not, and nobody may turn off a critical one. On
+ * the next start of initk the service is not started and the critical
+ * one is - with a list full of broken lines, each logged and skipped.
+ * `service enable` turns it on again. A list that is not text at all is
+ * ignored: every service starts.
+ */
+KTEST(initk_leaves_out_services_root_turned_off_at_boot_and_never_core_ones)
+{
+    const struct cred root = CRED_ROOT, user = CRED_USER;
+    static char list[2048], broken[3072], after[2048];
+    struct file_info info;
+    remove_boot_folder();
+    fresh_dir();
+    service("ktsvc", "program = \"spin\"\narguments = [\"sleep\"]\nrestart = \"always\"\n");
+    service("ktcrit", "program = \"spin\"\narguments = [\"sleep\"]\ncritical = true\n"
+                      "restart = \"always\"\n");
+
+    /* Run 1: the choices. */
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool ready1 = wait_seen("initk: ktsvc: starting -> ready", 5000) &&
+                  wait_seen("initk: ktcrit: starting -> ready", 5000);
+    const char *disable[] = { "service", "disable", "ktsvc" };
+    const char *disable_crit[] = { "service", "disable", "ktcrit" };
+    const char *tm_disable_crit[] = { "taskmgr", "--service", "disable", "ktcrit" };
+    int user_disable = run_as(user, disable, 3);
+    bool user_nothing = vfs_stat(BOOT_LIST, &info) < 0;
+    int crit_disable = run_as(root, disable_crit, 3);
+    int tm_crit_disable = run_as(root, tm_disable_crit, 4);
+    int root_disable = run_as(root, disable, 3);
+    bool said = wait_seen("initk: ktsvc: does not start at boot from the next boot on", 2000);
+    bool running = !seen("initk: ktsvc: ready -> stopping");      /* this boot: as it was */
+    int code1 = stop_initk(init, 20000);
+    read_text(BOOT_LIST, list, sizeof list);
+
+    /* Run 2: started again on that list, broken lines around it. */
+    ksnprintf(broken, sizeof broken, "this is not a setting\n%s"
+              "ktcrit = false\nktnosuch = false\nktsvc = 12\n[other]\nktsvc = true\n", list);
+    put_file("settings/services.conf", broken);
+    init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool crit_up = wait_seen("initk: ktcrit: starting -> ready", 5000);
+    bool left_out = wait_seen("initk: ktsvc is not started: turned off at boot by root", 2000);
+    bool not_run = !seen("initk: ktsvc: stopped -> starting");
+    bool warned_line = seen("services.conf, line 1: warning:");
+    bool warned_crit = seen("ktcrit can't be turned off at boot");
+    bool warned_nosuch = seen("there is no service 'ktnosuch'");
+    bool warned_value = seen("ktsvc: true (it starts at boot) or false");
+    bool warned_section = seen("[other] is not a section");
+    const char *enable[] = { "service", "enable", "ktsvc" };
+    const char *tm_enable[] = { "taskmgr", "--service", "enable", "ktsvc" };
+    int user_enable = run_as(user, enable, 3);
+    int tm_user_enable = run_as(user, tm_enable, 4);
+    int root_enable = run_as(root, enable, 3);
+    bool said_on = wait_seen("initk: ktsvc: starts at boot from the next boot on", 2000);
+    int code2 = stop_initk(init, 20000);
+    read_text(BOOT_LIST, after, sizeof after);
+
+    /* Run 3: not a text file - ignored, everything starts. */
+    static const char binary[] = "[boot]\nktsvc = false\n\0\x01\x02garbage";
+    write_bytes(BOOT_LIST, binary, sizeof binary - 1);
+    init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool all_up = wait_seen("initk: ktsvc: starting -> ready", 5000) &&
+                  wait_seen("initk: ktcrit: starting -> ready", 5000);
+    bool warned_binary = seen("not a text file");
+    int code3 = stop_initk(init, 20000);
+    remove_boot_folder();
+    remove_dir();
+
+    KCHECK(ready1);
+    KCHECK_EQ(user_disable, 1);         /* root's alone */
+    KCHECK(user_nothing);
+    KCHECK_EQ(crit_disable, 1);         /* the system needs it, root included */
+    KCHECK_EQ(tm_crit_disable, 1);
+    KCHECK_EQ(root_disable, 0);
+    KCHECK(said);
+    KCHECK(running);
+    KCHECK_EQ(code1, 0);
+    KCHECK(strstr(list, "[boot]") != NULL);
+    KCHECK(strstr(list, "ktsvc = false") != NULL);
+    KCHECK(strstr(list, "ktcrit") == NULL);
+
+    KCHECK(crit_up);
+    KCHECK(left_out);
+    KCHECK(not_run);
+    KCHECK(warned_line);
+    KCHECK(warned_crit);
+    KCHECK(warned_nosuch);
+    KCHECK(warned_value);
+    KCHECK(warned_section);
+    KCHECK_EQ(user_enable, 1);
+    KCHECK_EQ(tm_user_enable, 1);
+    KCHECK_EQ(root_enable, 0);
+    KCHECK(said_on);
+    KCHECK_EQ(code2, 0);
+    KCHECK(strstr(after, "ktsvc = false") == NULL);
+
+    KCHECK(all_up);
+    KCHECK(warned_binary);
+    KCHECK_EQ(code3, 0);
+}

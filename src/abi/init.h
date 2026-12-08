@@ -38,6 +38,17 @@
  *                       says which), count 0 = there is none so far;
  *                       total = how many the service has had. Ask for 0,
  *                       then log.number + 1, until count is 0.
+ *   INIT_MSG_ENABLE     root: service `name` starts at boot again (K148):
+ *   INIT_MSG_DISABLE    root: service `name` is not started at boot any
+ *                       more. Both change root's list of services turned
+ *                       off at boot (/home/root/Settings/services.conf,
+ *                       docs/SERVICES.md section 4), from the next boot
+ *                       on: nothing starts or stops now. A service the
+ *                       system needs (INIT_BOOT_REQUIRED: critical,
+ *                       protected, the account or the session service,
+ *                       or one they need) can't be turned off: -EPERM.
+ *                       An error writing the list is returned as it is
+ *                       (-EROFS, -EIO, -ENOSPC...).
  *
  * reply.result is 0 or a negative error: -EPERM (not allowed), -ENOENT (no
  * such service), -EINVAL (a bad request), -EBUSY (shutting down already),
@@ -58,6 +69,8 @@
 #define INIT_MSG_RESTART        6u
 #define INIT_MSG_POWER          7u
 #define INIT_MSG_LOG            8u
+#define INIT_MSG_ENABLE         9u
+#define INIT_MSG_DISABLE        10u
 
 #define INIT_SERVICE_NAME_SIZE  32      /* 31 characters and the '\0'          */
 
@@ -87,12 +100,19 @@ _Static_assert(sizeof(struct init_request) == 40, "struct init_request is ABI");
 #define INIT_SERVICE_NET        (1u << 6)   /* role = "net"                   */
 #define INIT_SERVICE_ACCOUNTS   (1u << 7)   /* role = "accounts"              */
 
+/* init_service_brief.boot and init_service_status.boot (K148): whether it
+ * starts at the next boot. (0 from an initk before K148: "enabled".) */
+#define INIT_BOOT_ENABLED       0u      /* it starts at boot                  */
+#define INIT_BOOT_DISABLED      1u      /* root turned it off at boot         */
+#define INIT_BOOT_REQUIRED      2u      /* the system needs it: can't be off  */
+
 /* One line of a LIST answer. */
 struct init_service_brief {
     char     name[INIT_SERVICE_NAME_SIZE];
     uint8_t  state;                     /* INIT_STATE_*                       */
     uint8_t  flags;                     /* INIT_SERVICE_*                     */
-    uint16_t reserved;
+    uint8_t  boot;                      /* INIT_BOOT_*                        */
+    uint8_t  reserved;
     uint32_t restarts;
 };
 _Static_assert(sizeof(struct init_service_brief) == 40, "struct init_service_brief is ABI");
@@ -108,7 +128,8 @@ struct init_service_status {
     int32_t  last_exit;                 /* INIT_SERVICE_EXITED: as SYS_WAIT gives it */
     uint8_t  state;
     uint8_t  flags;
-    uint16_t reserved;
+    uint8_t  boot;                      /* INIT_BOOT_*                        */
+    uint8_t  reserved;
     uint32_t reserved2;
     char     user[INIT_SERVICE_NAME_SIZE];  /* the account it runs as ("netk") */
 };

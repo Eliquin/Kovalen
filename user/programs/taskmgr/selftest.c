@@ -1180,6 +1180,32 @@ static void test_services(void)
     CHECK_STR(text, "netk is already running; nothing to do.");
     service_error_text(SERVICE_RESTART, "netk", 0, 0, text, sizeof text);
     CHECK_STR(text, "Asked initk to restart netk.");
+
+    /* Starting at boot (K148). */
+    c = (struct service_context){ .init_up = true, .we_are_root = true, .has_row = true,
+                                  .state = INIT_STATE_READY, .boot = INIT_BOOT_ENABLED };
+    CHECK(service_action_allowed(SERVICE_DISABLE, &c, why, sizeof why));
+    CHECK(!service_action_allowed(SERVICE_ENABLE, &c, why, sizeof why));
+    CHECK_STR(why, "It starts at boot already");
+    c.boot = INIT_BOOT_DISABLED;
+    CHECK(service_action_allowed(SERVICE_ENABLE, &c, why, sizeof why));
+    CHECK(!service_action_allowed(SERVICE_DISABLE, &c, why, sizeof why));
+    c.flags = INIT_SERVICE_LEFT_OUT;           /* left out of this boot: still yes */
+    CHECK(service_action_allowed(SERVICE_ENABLE, &c, why, sizeof why));
+    c.flags = 0;
+    c.boot = INIT_BOOT_REQUIRED;               /* root included: no */
+    CHECK(!service_action_allowed(SERVICE_DISABLE, &c, why, sizeof why));
+    CHECK_STR(why, "The system needs it: it can't be disabled");
+    c.boot = INIT_BOOT_DISABLED;
+    c.we_are_root = false;
+    CHECK(!service_action_allowed(SERVICE_ENABLE, &c, why, sizeof why));
+    CHECK_STR(why, "Only root may change what starts at boot");
+    CHECK_EQ(service_action_op(SERVICE_DISABLE), INIT_MSG_DISABLE);
+    CHECK_STR(service_action_verb(SERVICE_ENABLE), "enable");
+    service_error_text(SERVICE_DISABLE, "netk", 0, 0, text, sizeof text);
+    CHECK_STR(text, "netk will not start at the next boot.");
+    service_error_text(SERVICE_ENABLE, "netk", 0, -EPERM, text, sizeof text);
+    CHECK(strstr(text, "only root may enable") != NULL);
 }
 
 /* -------------------------------------------------------- startup apps -- */

@@ -805,6 +805,7 @@ size_t services_build(const struct init_service_brief *briefs, size_t brief_coun
         strlcpy(r->name, b->name, sizeof r->name);
         r->state = b->state;
         r->flags = b->flags;
+        r->boot = b->boot;
         r->restarts = b->restarts;
         if (statuses == NULL || (status_errors != NULL && status_errors[i] != 0))
             continue;
@@ -820,6 +821,7 @@ size_t services_build(const struct init_service_brief *briefs, size_t brief_coun
         /* The STATUS is newer than the LIST line: its state wins. */
         r->state = st->state;
         r->flags = st->flags;
+        r->boot = st->boot;
         r->restarts = st->restarts;
         r->last_exit = st->last_exit;
         r->detailed = true;
@@ -833,6 +835,8 @@ uint32_t service_action_op(enum service_action a)
     case SERVICE_START:   return INIT_MSG_START;
     case SERVICE_STOP:    return INIT_MSG_STOP;
     case SERVICE_RESTART: return INIT_MSG_RESTART;
+    case SERVICE_ENABLE:  return INIT_MSG_ENABLE;
+    case SERVICE_DISABLE: return INIT_MSG_DISABLE;
     default:              return 0;
     }
 }
@@ -843,6 +847,8 @@ const char *service_action_verb(enum service_action a)
     case SERVICE_START:   return "start";
     case SERVICE_STOP:    return "stop";
     case SERVICE_RESTART: return "restart";
+    case SERVICE_ENABLE:  return "enable";
+    case SERVICE_DISABLE: return "disable";
     default:              return "?";
     }
 }
@@ -863,6 +869,18 @@ bool service_action_allowed(enum service_action a, const struct service_context 
         return refuse(why, size, "Select a service first");
     if (a >= SERVICE_ACTION_COUNT)
         return refuse(why, size, "Not available");
+    if (a == SERVICE_ENABLE || a == SERVICE_DISABLE) {
+        /* At the next boot: a service left out of this one included. */
+        if (!c->we_are_root)
+            return refuse(why, size, "Only root may change what starts at boot");
+        if (a == SERVICE_DISABLE && c->boot == INIT_BOOT_REQUIRED)
+            return refuse(why, size, "The system needs it: it can't be disabled");
+        if (a == SERVICE_DISABLE && c->boot == INIT_BOOT_DISABLED)
+            return refuse(why, size, "It is disabled at boot already");
+        if (a == SERVICE_ENABLE && c->boot != INIT_BOOT_DISABLED)
+            return refuse(why, size, "It starts at boot already");
+        return true;
+    }
     if (c->flags & INIT_SERVICE_LEFT_OUT)
         return refuse(why, size, "It is left out of this boot");
     if (!c->we_are_root)
@@ -882,6 +900,21 @@ void service_error_text(enum service_action a, const char *name, uint8_t flags, 
                         char *out, size_t size)
 {
     const char *verb = service_action_verb(a);
+    if (a == SERVICE_ENABLE || a == SERVICE_DISABLE) {
+        bool on = a == SERVICE_ENABLE;
+        if (err == 0)
+            snprintf(out, size, "%s %s at the next boot.", name, on ? "will start"
+                                                                   : "will not start");
+        else if (err == -EPERM)
+            snprintf(out, size, "initk refused: only root may %s a service at boot, and never "
+                     "one the system needs.", verb);
+        else if (err == -ETIMEDOUT)
+            snprintf(out, size, "initk did not answer in time; it may still %s %s.", verb, name);
+        else
+            snprintf(out, size, "%s could not be %sd at boot: %s.", name, verb,
+                     error_name(err));
+        return;
+    }
     switch (err) {
     case 0:
         snprintf(out, size, "Asked initk to %s %s.", verb, name);

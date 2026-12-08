@@ -78,6 +78,13 @@
 
 #define INITK_SERVICES_DIR      "/res/services"
 #define INITK_FILE_SUFFIX       ".conf"
+/* Root's list of services turned off at boot (K148): the settings file
+ * <folder>/<domain>.conf, section [boot], `NAME = false`. In root's own
+ * Settings, which nobody else can see or write (session/homes.h), beside
+ * root's disks.conf. `initk --test DIR` uses DIR/settings instead. */
+#define INITK_OVERRIDES_FOLDER  "/home/root/Settings"
+#define INITK_OVERRIDES_DOMAIN  "services"
+#define INITK_OVERRIDES_SECTION "boot"
 
 /* SERVICES.md section 4's limits. */
 #define INITK_SERVICES_MAX      64      /* service files, refused ones included */
@@ -142,7 +149,7 @@ enum initk_exclusion {
     INITK_REFUSED,                  /* its file broke a rule                 */
     INITK_IN_CYCLE,                 /* a member of a needs/after cycle       */
     INITK_NEEDS_BROKEN,             /* needs a service of the three above    */
-    INITK_DISABLED,                 /* service.<name>=off                     */
+    INITK_DISABLED,                 /* service.<name>=off, or root's list    */
     INITK_NEEDS_DISABLED,           /* needs a disabled one (or one that does) */
 };
 
@@ -224,6 +231,13 @@ struct initk_service {
     uint8_t  after_index[INITK_AFTER_MAX];
     enum initk_exclusion exclusion;
     char     excluded_why[INITK_REASON_SIZE];
+    /* Starting at boot (K148). `required`: the system can't do without
+     * it, so root's list can't turn it off (required_why says why);
+     * `boot_off`: root's list turns it off (from initk_prepare, then
+     * kept up to date by INIT_MSG_ENABLE / DISABLE). */
+    bool     required;
+    char     required_why[INITK_REASON_SIZE];
+    bool     boot_off;
 
     /* While it runs (policy.c). */
     struct initk_run run;
@@ -261,6 +275,11 @@ struct initk_registry {
     size_t   problem_count;
     size_t   problems_dropped;      /* beyond INITK_PROBLEMS_MAX             */
     const struct initk_checks *checks;
+    /* Root's list of services turned off at boot (K148), if there is one:
+     * its text (not owned) and the name to report problems under. */
+    const char *overrides;
+    size_t   overrides_size;
+    char     overrides_file[INITK_FILE_SIZE];
     bool     prepared;              /* initk_prepare() ran                   */
     bool     shutting_down;
 };
@@ -286,6 +305,19 @@ int  initk_add_service_text(struct initk_registry *r, const char *file_name,
  * services were accepted, or an error if the folder can't be read (also
  * kept as a problem). */
 int  initk_load_dir(struct initk_registry *r, const char *dir);
+
+/*
+ * Root's list of services turned off at boot (K148), applied by the next
+ * initk_prepare(). initk_set_overrides gives its text (kept by pointer:
+ * it must live until initk_prepare; NULL for none), `file` naming it in
+ * problems. initk_load_overrides reads the file at `path` into a buffer
+ * of its own and sets it: the file's size, -ENOENT when there is none
+ * (no problem: every service starts), or another error, which is kept as
+ * a warning - the list is then ignored, never the boot stopped.
+ */
+void initk_set_overrides(struct initk_registry *r, const char *file, const char *text,
+                         size_t size);
+long initk_load_overrides(struct initk_registry *r, const char *path);
 
 /* Add a problem ("" file for none, line 0 for none). Used by graph.c too. */
 void initk_problem(struct initk_registry *r, enum initk_severity severity, const char *file,
@@ -318,6 +350,13 @@ const char *initk_role_name(enum initk_role role);            /* "" "session" "n
  * that needs one that can't start. Then every service gets its first
  * run state: stopped and wanted if included, stopped and not wanted if
  * left out by choice, failed if left out by a mistake. Call once.
+ *
+ * Root's list of services turned off at boot (initk_set_overrides) is
+ * applied right after the boot options, the same way: `NAME = false` in
+ * [boot] leaves NAME out (stopped, not failed). It is forgiving, unlike a
+ * service file: a line it can't read, another section, a name that is no
+ * service, a value that is not true or false, and a service the system
+ * needs (s->required) are each a warning and skipped - the rest counts.
  */
 void initk_prepare(struct initk_registry *r, const char *boot_options);
 

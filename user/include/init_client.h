@@ -57,7 +57,8 @@ int init_client_list(struct init_service_brief *out, size_t max, size_t *total);
 int init_client_status(const char *name, struct init_service_status *out);
 
 /* INIT_MSG_START, INIT_MSG_STOP or INIT_MSG_RESTART for service `name`
- * (root only). 0 or a negative error. */
+ * (root only); INIT_MSG_ENABLE or INIT_MSG_DISABLE (root only: whether it
+ * starts at the next boot, K148). 0 or a negative error. */
 int init_client_control(uint32_t op, const char *name);
 
 /* Service `name`'s last lines (INIT_MSG_LOG, root only): at most `max`,
@@ -75,6 +76,10 @@ int init_client_power(unsigned action);
 /* "stopped", "starting", "ready", "stopping", "waiting to restart",
  * "failed"; "unknown" for a number this program doesn't know. */
 const char *init_state_text(uint8_t state);
+
+/* Whether it starts at boot (INIT_BOOT_*): "enabled", "disabled",
+ * "required" (the system needs it: it can't be disabled); "unknown". */
+const char *init_boot_text(uint8_t boot);
 
 /* A service name initk could have: 1 to 31 letters, digits, '-' and '_'
  * (docs/SERVICES.md section 4). */

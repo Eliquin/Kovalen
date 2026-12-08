@@ -74,6 +74,8 @@ static void print_service(const struct initk_service *s)
            s->protect_requested ? "asked for, not honoured" : "no");
     printf("    role            %s\n", s->role == INITK_ROLE_NONE ? "(none)"
                                                                  : initk_role_name(s->role));
+    if (s->required)
+        printf("    turned off      never: %s\n", s->required_why);
     if (s->exclusion == INITK_INCLUDED)
         printf("    starts          yes\n");
     else

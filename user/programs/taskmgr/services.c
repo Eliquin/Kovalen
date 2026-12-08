@@ -255,6 +255,7 @@ void services_context(struct service_context *c)
         c->has_row = true;
         c->state = r->state;
         c->flags = r->flags;
+        c->boot = r->boot;
     }
 }
 
@@ -286,7 +287,7 @@ void services_do(enum service_action a)
         return;
     /* Stopping (or restarting) what the session or the boot rests on
      * asks first: sessionk ends everyone's session with it. */
-    if (a != SERVICE_START &&
+    if ((a == SERVICE_STOP || a == SERVICE_RESTART) &&
         (r->flags & (INIT_SERVICE_CRITICAL | INIT_SERVICE_SESSION | INIT_SERVICE_ACCOUNTS))) {
         dialog_confirm_service(a, r);
         return;
@@ -296,21 +297,43 @@ void services_do(enum service_action a)
 
 /* ------------------------------------------------------------- layout -- */
 
+/* The toolbar: Start, Stop, Restart, and one button for the selected
+ * service's start at boot (K148): "Disable at boot", or "Enable at boot"
+ * when it is disabled. */
+#define SERVICE_BUTTONS 4
+#define BUTTON_BOOT     3
+
+static enum service_action button_action(int button)
+{
+    if (button < BUTTON_BOOT)
+        return (enum service_action)button;
+    const struct service_row *r = services_selected();
+    return r != NULL && r->boot == INIT_BOOT_DISABLED ? SERVICE_ENABLE : SERVICE_DISABLE;
+}
+
+static const char *button_label(int button)
+{
+    static const char *const labels[BUTTON_BOOT] = { "Start", "Stop", "Restart" };
+    if (button < BUTTON_BOOT)
+        return labels[button];
+    return button_action(button) == SERVICE_ENABLE ? "Enable at boot" : "Disable at boot";
+}
+
 struct services_layout {
-    struct gfx_rect toolbar, buttons[SERVICE_ACTION_COUNT], summary;
+    struct gfx_rect toolbar, buttons[SERVICE_BUTTONS], summary;
     struct gfx_rect table, head, rows, details;
     size_t visible;
-    int32_t x_name, x_desc, x_state, x_pid, x_user, x_restarts, x_notes, right;
+    int32_t x_name, x_desc, x_state, x_pid, x_user, x_boot, x_restarts, x_notes, right;
 };
 
 static void compute(const struct layout *l, struct services_layout *d)
 {
     struct gfx_rect b = l->body;
     d->toolbar = gfx_rect_make(b.x, b.y, b.w, TOOLBAR_H);
-    static const char *const labels[SERVICE_ACTION_COUNT] = { "Start", "Stop", "Restart" };
     int32_t x = b.x + 8;
-    for (int i = 0; i < SERVICE_ACTION_COUNT; i++) {
-        int32_t w = look_button_width(labels[i]) + 8;
+    for (int i = 0; i < SERVICE_BUTTONS; i++) {
+        /* The boot button as wide as its longer label: it does not move. */
+        int32_t w = look_button_width(i == BUTTON_BOOT ? "Disable at boot" : button_label(i)) + 8;
         d->buttons[i] = gfx_rect_make(x, b.y + 6, w, 32);
         x += w + 8;
     }
@@ -331,7 +354,8 @@ static void compute(const struct layout *l, struct services_layout *d)
     d->x_name = b.x + 30;
     d->right = b.x + w - 8;
     d->x_restarts = d->right - 70;
-    d->x_user = d->x_restarts - 100;
+    d->x_boot = d->x_restarts - 90;
+    d->x_user = d->x_boot - 100;
     d->x_pid = d->x_user - 60;
     d->x_state = d->x_pid - 150;
     d->x_desc = d->x_name + 120;
@@ -407,11 +431,14 @@ static void draw_details(struct gfx_surface *s, struct gfx_rect r)
     gfx_draw_text_in(s, fonts.normal, gfx_rect_make(r.x + 14, y, r.w - 28, 20), text,
                      GFX_ALIGN_LEFT, row->state == INIT_STATE_FAILED ? LOOK_DANGER : COLOR_TEXT_2);
     y += 22;
-    snprintf(text, sizeof text, "Runs as %s%s%s%s.  %s", row->user[0] ? row->user : "?",
+    snprintf(text, sizeof text, "Runs as %s%s%s%s; %s.  %s", row->user[0] ? row->user : "?",
              notes[0] ? " - " : "", notes, (row->flags & INIT_SERVICE_WANTED) ? ", should run"
                                                                             : ", should not run",
+             row->boot == INIT_BOOT_REQUIRED ? "starts at every boot (the system needs it)"
+             : row->boot == INIT_BOOT_DISABLED ? "disabled at boot by root"
+                                               : "starts at boot",
              !(app.our_uid_known && app.our_uid == 0)
-                 ? "Only root may start, stop or restart services." : "");
+                 ? "Only root may start, stop, restart, enable or disable services." : "");
     gfx_draw_text_in(s, fonts.normal, gfx_rect_make(r.x + 14, y, r.w - 28, 20), text,
                      GFX_ALIGN_LEFT, COLOR_TEXT_3);
     y += 22;
@@ -457,17 +484,16 @@ void services_draw(struct gfx_surface *s, const struct layout *l)
     gfx_fill_rect(s, l->body, COLOR_PANEL);
 
     /* The buttons: greyed out with the reason as initk would answer. */
-    static const char *const labels[SERVICE_ACTION_COUNT] = { "Start", "Stop", "Restart" };
     struct service_context c;
     services_context(&c);
     char why[96] = "";
-    for (int i = 0; i < SERVICE_ACTION_COUNT; i++) {
+    for (int i = 0; i < SERVICE_BUTTONS; i++) {
         char reason[96];
-        bool ok = !sending && service_action_allowed((enum service_action)i, &c, reason,
+        bool ok = !sending && service_action_allowed(button_action(i), &c, reason,
                                                      sizeof reason);
         if (!ok && why[0] == '\0' && c.has_row)
             strlcpy(why, sending ? "Waiting for initk's answer" : reason, sizeof why);
-        look_button(s, d.buttons[i], labels[i], LOOK_BUTTON_NORMAL,
+        look_button(s, d.buttons[i], button_label(i), LOOK_BUTTON_NORMAL,
                     (app.hover_service_button == i ? LOOK_HOT : 0) | (ok ? 0 : LOOK_OFF));
     }
     char text[256];
@@ -504,6 +530,8 @@ void services_draw(struct gfx_surface *s, const struct layout *l)
     gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_pid, hy, 50, HEAD_H), "PID",
                      GFX_ALIGN_RIGHT, COLOR_TEXT_2);
     gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_user + 12, hy, 88, HEAD_H), "Account",
+                     GFX_ALIGN_LEFT, COLOR_TEXT_2);
+    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_boot + 12, hy, 78, HEAD_H), "At boot",
                      GFX_ALIGN_LEFT, COLOR_TEXT_2);
     gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_restarts, hy, 62, HEAD_H), "Restarts",
                      GFX_ALIGN_RIGHT, COLOR_TEXT_2);
@@ -564,6 +592,12 @@ void services_draw(struct gfx_surface *s, const struct layout *l)
         snprintf(text, sizeof text, "%s", r->user[0] ? r->user : "?");
         gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_user + 12, y, 88, ROW_H), text,
                          GFX_ALIGN_LEFT, COLOR_TEXT_2);
+        /* At boot (K148): "Required" quietly, "Disabled" so it is seen. */
+        const char *boot = r->boot == INIT_BOOT_REQUIRED ? "Required"
+                         : r->boot == INIT_BOOT_DISABLED ? "Disabled" : "Enabled";
+        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_boot + 12, y, 78, ROW_H), boot,
+                         GFX_ALIGN_LEFT, r->boot == INIT_BOOT_DISABLED ? LOOK_WARNING
+                                                                       : COLOR_TEXT_3);
         snprintf(text, sizeof text, "%u", r->restarts);
         gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_restarts, y, 62, ROW_H), text,
                          GFX_ALIGN_RIGHT, r->restarts > 0 ? COLOR_TEXT : COLOR_TEXT_3);
@@ -588,14 +622,54 @@ static void select_row(size_t i, const struct services_layout *d)
         app.service_scroll = i - d->visible + 1;
 }
 
+static void row_menu_chosen(int action)
+{
+    if (action >= 0 && action < SERVICE_ACTION_COUNT)
+        services_do((enum service_action)action);
+}
+
+/* The row's menu: the buttons' actions, each greyed out with the reason
+ * the buttons give (service_action_allowed), boot choice last. */
+static void open_row_menu(int32_t x, int32_t y)
+{
+    static const char *const labels[SERVICE_ACTION_COUNT] = {
+        [SERVICE_START] = "Start", [SERVICE_STOP] = "Stop", [SERVICE_RESTART] = "Restart",
+        [SERVICE_ENABLE] = "Enable at boot", [SERVICE_DISABLE] = "Disable at boot",
+    };
+    static const enum service_action order[] = { SERVICE_START, SERVICE_STOP, SERVICE_RESTART,
+                                                 SERVICE_ACTION_COUNT, SERVICE_ENABLE,
+                                                 SERVICE_DISABLE };
+    struct service_context c;
+    services_context(&c);
+    struct menu_item items[6];
+    int n = 0;
+    for (size_t k = 0; k < sizeof order / sizeof order[0]; k++) {
+        if (order[k] == SERVICE_ACTION_COUNT) {
+            items[n++] = (struct menu_item){ .label = NULL };
+            continue;
+        }
+        char why[96];
+        bool ok = !sending && service_action_allowed(order[k], &c, why, sizeof why);
+        items[n] = (struct menu_item){ .label = labels[order[k]], .action = (int)order[k],
+                                       .enabled = ok,
+                                       .danger = order[k] == SERVICE_STOP };
+        if (!ok)
+            strlcpy(items[n].why, sending ? "Wait for the last action" : why,
+                    sizeof items[n].why);
+        n++;
+    }
+    menu_show(x, y, items, n, row_menu_chosen);
+}
+
 bool services_pointer(const struct layout *l, const struct input_event *e)
 {
     struct services_layout d;
     compute(l, &d);
     bool pressed = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
+    bool right = (e->changed & BUTTON_RIGHT) && (e->buttons & BUTTON_RIGHT);
     bool changed = false;
     int button = -1;
-    for (int i = 0; i < SERVICE_ACTION_COUNT; i++)
+    for (int i = 0; i < SERVICE_BUTTONS; i++)
         if (gfx_rect_contains(d.buttons[i], e->x, e->y))
             button = i;
     int row = -1;
@@ -619,13 +693,18 @@ bool services_pointer(const struct layout *l, const struct input_event *e)
     }
     if (pressed) {
         if (button >= 0) {
-            services_do((enum service_action)button);
+            services_do(button_action(button));
             return true;
         }
         if (row >= 0) {
             select_row((size_t)row, &d);
             return true;
         }
+    }
+    if (right && row >= 0) {
+        select_row((size_t)row, &d);
+        open_row_menu(e->x, e->y);
+        return true;
     }
     return changed;
 }
@@ -700,6 +779,7 @@ int services_cli(int argc, char **argv)
             c.has_row = true;
             c.state = fresh.rows[i].state;
             c.flags = fresh.rows[i].flags;
+            c.boot = fresh.rows[i].boot;
         }
     /* What the page would say beforehand - and then initk is asked all
      * the same: the test checks that initk refuses too, not only us. */

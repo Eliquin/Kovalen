@@ -174,7 +174,8 @@ int init_client_status(const char *name, struct init_service_status *out)
 
 int init_client_control(uint32_t op, const char *name)
 {
-    if (op != INIT_MSG_START && op != INIT_MSG_STOP && op != INIT_MSG_RESTART)
+    if (op != INIT_MSG_START && op != INIT_MSG_STOP && op != INIT_MSG_RESTART &&
+        op != INIT_MSG_ENABLE && op != INIT_MSG_DISABLE)
         return -EINVAL;
     struct init_request rq;
     int err = named_request(op, name, &rq);
@@ -261,6 +262,16 @@ const char *init_state_text(uint8_t state)
     case INIT_STATE_WAITING:  return "waiting to restart";
     case INIT_STATE_FAILED:   return "failed";
     default:                  return "unknown";
+    }
+}
+
+const char *init_boot_text(uint8_t boot)
+{
+    switch (boot) {
+    case INIT_BOOT_ENABLED:  return "enabled";
+    case INIT_BOOT_DISABLED: return "disabled";
+    case INIT_BOOT_REQUIRED: return "required";
+    default:                 return "unknown";
     }
 }
 

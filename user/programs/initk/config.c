@@ -811,6 +811,57 @@ int initk_load_dir(struct initk_registry *r, const char *dir)
     return accepted;
 }
 
+/* ---------------------------------------- root's list of boot choices -- */
+
+void initk_set_overrides(struct initk_registry *r, const char *file, const char *text,
+                         size_t size)
+{
+    r->overrides = text;
+    r->overrides_size = text != NULL ? size : 0;
+    copy_file_name(r->overrides_file, file != NULL ? file : "");
+}
+
+/* Its own buffer: the service files' one is reused for each of them. */
+static char overrides_buffer[SETTINGS_FILE_MAX + 1];
+
+long initk_load_overrides(struct initk_registry *r, const char *path)
+{
+    initk_set_overrides(r, path, NULL, 0);
+    int h = file_open(path, FILE_READ);
+    if (h == -ENOENT)
+        return h;                       /* none: every service starts */
+    long result = h;
+    size_t used = 0;
+    if (h >= 0) {
+        result = 0;
+        for (;;) {
+            long n = file_read(h, overrides_buffer + used, sizeof overrides_buffer - used);
+            if (n <= 0) {
+                result = n;
+                break;
+            }
+            used += (size_t)n;
+            if (used == sizeof overrides_buffer) {
+                result = -EFBIG;
+                break;
+            }
+        }
+        handle_close(h);
+    }
+    if (result == -EFBIG) {
+        initk_problem(r, INITK_WARNING, path, 0, "the file is bigger than 64 KiB: ignored, "
+                      "every service starts");
+        return result;
+    }
+    if (result < 0) {
+        initk_problem(r, INITK_WARNING, path, 0, "can't read the file (%s): ignored, every "
+                      "service starts", error_name((int)result));
+        return result;
+    }
+    initk_set_overrides(r, path, overrides_buffer, used);
+    return (long)used;
+}
+
 /* ------------------------------------------------------- real checks -- */
 
 static bool system_program_exists(void *context, const char *program)
