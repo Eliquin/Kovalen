@@ -203,6 +203,8 @@ enum syscall_number {
     SYS_INIT            = 83, /* (uint32_t op = INIT_*, a, b, c)         -> see abi/process.h */
     /* What the session manager (sessionk) asks the kernel (abi/session.h). */
     SYS_SESSION         = 84, /* (uint32_t op = SESSION_*, a, b)         -> see abi/session.h */
+    /* Advisory file locks, held by an open file (abi/file.h, FILE LOCKS). */
+    SYS_LOCK            = 86, /* (uint32_t op = FILE_LOCK_*, handle, struct file_lock *, timeout_ms) */
     SYS_COUNT
 };
 

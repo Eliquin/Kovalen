@@ -24,7 +24,8 @@
  * vfs_open() returns a struct vfs_file: an open file or directory, with a
  * position. It is a kernel object (proc/object.h), so a user program can
  * hold it as a handle. Read/write/seek use the position; when the last
- * reference goes, the file is closed.
+ * reference goes, the file is closed - and the advisory locks that open
+ * held go with it (fs/lock.h, SYS_LOCK).
  *
  * A file that is open can't be deleted or renamed (-EBUSY) - like on
  * Windows. A filesystem with open files can't be unmounted.
@@ -116,6 +117,13 @@ struct vfs_file {
                                          * vfs_readdir can show a mount point
                                          * as what is mounted there (NULL if
                                          * out of memory: then it doesn't)   */
+    uint64_t           file_id;         /* which file this is, for a driver
+                                         * whose opens of one file get
+                                         * different nodes (NTFS: its record
+                                         * number + 1); 0 = `node` says it.
+                                         * See vfs_file_identity (fs/lock.h) */
+    uint32_t           locks;           /* file locks this open holds
+                                         * (fs/lock.c, under its lock)       */
 };
 
 /* Set up the root, /bin, /res, /tmp. Needs the heap and boot modules. */

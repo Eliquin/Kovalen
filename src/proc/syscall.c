@@ -42,6 +42,7 @@
 #include "proc/signal.h"            /* SYS_SIGNAL */
 #include "proc/syscall_memory.h"    /* SYS_MEMORY */
 #include "proc/syscall_hwinfo.h"    /* SYS_HWINFO */
+#include "proc/syscall_lock.h"      /* SYS_LOCK */
 #include "proc/clipboard.h"
 #include "net/net.h"                 /* SYS_NET [net] */
 #include "net/inet.h"                /* SYS_SOCKET */
@@ -819,6 +820,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_HWINFO]          = sys_hwinfo,          /* proc/syscall_hwinfo.c */
     [SYS_PROCESS]         = sys_process,         /* proc/syscall_process.c */
     [SYS_SESSION]         = session_syscall,     /* session/session.c */
+    [SYS_LOCK]            = sys_lock,            /* proc/syscall_lock.c */
     [SYS_INIT]            = sys_init,            /* proc/syscall_process.c */
 };
 

@@ -1141,6 +1141,71 @@ static void test_audio_streams(void)
     EXPECT(syscall3(SYS_AUDIO, AUDIO_OP_COUNT, 0, 0), -EINVAL);
 }
 
+/* SYS_LOCK (op, handle, struct file_lock *, timeout_ms): every bad argument. */
+static void test_file_locks(void)
+{
+    static const char path[] = "/tmp/syscalltest-lock";
+    int h = file_open(path, FILE_READ | FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    int ro = file_open(path, FILE_READ);
+    int dir = file_open("/tmp", FILE_READ | FILE_DIRECTORY);
+    EXPECT(h >= 0 && ro >= 0 && dir >= 0, 1);
+    struct file_lock l = { FILE_LOCK_SHARED, 0, 0, 0, 0 };
+    EXPECT(syscall3(SYS_LOCK, 3, h, &l), -EINVAL);                     /* no such operation */
+    EXPECT(syscall3(SYS_LOCK, 1ull << 32, h, &l), -EINVAL);
+    EXPECT(syscall4(SYS_LOCK, FILE_LOCK_TRY, h, &l, 5), -EINVAL);      /* a timeout: waits only */
+    EXPECT(syscall4(SYS_LOCK, FILE_LOCK_QUERY, h, &l, 5), -EINVAL);
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_TRY, h, KERNEL_ADDRESS), -EFAULT);
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_TRY, h, NONCANONICAL), -EFAULT);
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_TRY, h, UNMAPPED), -EFAULT);
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_QUERY, h, KERNEL_ADDRESS), -EFAULT);
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_TRY, h, 0), -EFAULT);
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_TRY, 99, &l), -EBADF);         /* no such handle */
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_TRY, -1, &l), -EBADF);
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_QUERY, 0x100000000ull, &l), -EBADF);
+    int shm = shm_create(4096);
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_TRY, shm, &l), -EBADF);        /* not a file */
+    int ends[2];
+    EXPECT(pipe_create(ends, 0), 0);
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_TRY, ends[0], &l), -EBADF);    /* nor is a pipe */
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_TRY, dir, &l), -EISDIR);
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_QUERY, dir, &l), -EISDIR);
+    l.type = FILE_LOCK_EXCLUSIVE;
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_TRY, ro, &l), -EBADF);         /* not open for writing */
+    l.type = 3;
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_TRY, h, &l), -EINVAL);         /* no such type */
+    l.type = 0xffffffffu;
+    EXPECT(syscall4(SYS_LOCK, FILE_LOCK_WAIT, h, &l, 1), -EINVAL);
+    l.type = FILE_LOCK_UNLOCK;
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_QUERY, h, &l), -EINVAL);       /* ask about a lock */
+    l.type = FILE_LOCK_SHARED;
+    l.reserved = 1;
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_TRY, h, &l), -EINVAL);
+    l.reserved = 0;
+    l.start = FILE_LOCK_OFFSET_MAX + 1;
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_TRY, h, &l), -EINVAL);         /* past the last byte */
+    l.start = 1;
+    l.length = UINT64_MAX;
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_TRY, h, &l), -EINVAL);
+    l.start = FILE_LOCK_OFFSET_MAX;
+    l.length = 2;
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_QUERY, h, &l), -EINVAL);
+    /* And the right ones work. */
+    l.length = 1;
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_TRY, h, &l), 0);
+    l = (struct file_lock){ FILE_LOCK_EXCLUSIVE, 0, 0, 0, 0 };
+    EXPECT(syscall3(SYS_LOCK, FILE_LOCK_QUERY, ro, &l), 0);
+    EXPECT(l.type == FILE_LOCK_SHARED && l.start == FILE_LOCK_OFFSET_MAX && l.length == 1 &&
+           l.pid == getpid(), 1);
+    EXPECT(file_unlock(h, 0, 0), 0);
+    handle_close(ends[0]);
+    handle_close(ends[1]);
+    handle_close(shm);
+    handle_close(dir);
+    handle_close(ro);
+    handle_close(h);
+    file_delete(path);
+}
+
 int main(int argc, char **argv)
 {
     /* `syscalltest end PID`: end that program with SYS_PROCESS_END and
@@ -1203,6 +1268,7 @@ int main(int argc, char **argv)
     test_memory();
     test_hwinfo();
     test_audio_streams();
+    test_file_locks();
     printf("syscalltest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures;
 }

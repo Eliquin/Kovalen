@@ -107,4 +107,68 @@ struct fs_info {
                                      * calls a "usb..." one a USB drive)    */
 };
 
+/*
+ * FILE LOCKS (SYS_LOCK) - advisory: they never stop a read or a write,
+ * only another lock. A lock is held by an OPEN FILE (one file_open, and
+ * every handle copied from it), not by a program: it goes when that open
+ * is closed - its last handle, or the program's end - or when unlocked.
+ * Like Linux's "open file description" locks (F_OFD_SETLK) and flock(),
+ * not classic POSIX locks (there, closing ANY descriptor of a file drops
+ * all the program's locks on it, which breaks libraries).
+ *
+ * A lock covers the bytes [start, start + length) of a regular file;
+ * length 0 means "to the end of the file and beyond", so start 0,
+ * length 0 is the whole file (what flock() locks). SHARED locks (readers)
+ * may overlap each other; an EXCLUSIVE one (a writer) overlaps no lock of
+ * another open. Two opens of the same file see each other's locks, also
+ * from different programs. One open's own locks never conflict: locking
+ * part of its range again changes that part, splitting and merging as
+ * needed. A shared lock needs the file open for reading, an exclusive one
+ * for writing (-EBADF otherwise). Directories: -EISDIR.
+ *
+ *   SYS_LOCK(FILE_LOCK_TRY, handle, struct file_lock *lock)
+ *       Lock (or FILE_LOCK_UNLOCK) at once, or -EAGAIN if another open
+ *       holds a lock in the way.
+ *   SYS_LOCK(FILE_LOCK_WAIT, handle, struct file_lock *lock, timeout_ms)
+ *       The same, but wait for the way to clear; timeout_ms 0 waits as
+ *       long as it takes. -ETIMEDOUT, -EINTR (a signal, Ctrl+C, a kill),
+ *       -EDEADLK (the holder is itself waiting, through a chain of waits,
+ *       for a lock this open holds).
+ *   SYS_LOCK(FILE_LOCK_QUERY, handle, struct file_lock *lock)
+ *       Who would stop this lock? Fills in the first lock in the way
+ *       (type, start, length, the pid of the program that took it), or
+ *       sets type to FILE_LOCK_UNLOCK if nothing would. Any open will do.
+ *
+ * A C library's fcntl(F_SETLK / F_SETLKW / F_GETLK, and the F_OFD_
+ * ones) and flock() map onto this: l_whence is turned into an absolute
+ * start first (SEEK_CUR, SEEK_END), and a negative l_len into the range
+ * before l_start. l_pid of F_GETLK is our pid.
+ *
+ * -ENOLCK: too many locks (FILE_LOCKS_PER_PROCESS for one program,
+ * FILE_LOCKS_MAX in all; a lock in the middle of another of a different
+ * type costs two more). -EINVAL: an unknown operation or type, a
+ * non-zero reserved field, a range past FILE_LOCK_OFFSET_MAX.
+ */
+#define FILE_LOCK_TRY           0u
+#define FILE_LOCK_WAIT          1u
+#define FILE_LOCK_QUERY         2u
+
+#define FILE_LOCK_UNLOCK        0u
+#define FILE_LOCK_SHARED        1u
+#define FILE_LOCK_EXCLUSIVE     2u
+
+#define FILE_LOCK_OFFSET_MAX    0x7fffffffffffffffull  /* the last byte a lock may cover */
+#define FILE_LOCKS_PER_PROCESS  256     /* lock records one program may own  */
+#define FILE_LOCKS_MAX          4096    /* lock records in the whole system  */
+
+struct file_lock {
+    uint32_t type;                  /* FILE_LOCK_UNLOCK / SHARED / EXCLUSIVE */
+    uint32_t reserved;              /* 0                                     */
+    uint64_t start;                 /* first byte                            */
+    uint64_t length;                /* bytes; 0 = to the end and beyond      */
+    int64_t  pid;                   /* QUERY: the holder's program (0: the
+                                     * kernel); ignored otherwise           */
+};
+_Static_assert(sizeof(struct file_lock) == 32, "struct file_lock is ABI");
+
 #endif

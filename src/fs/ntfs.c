@@ -1009,6 +1009,9 @@ static int ntfs_open(struct filesystem *fs, const char *path, unsigned flags,
     if (err < 0)
         return err;
     file->node = n;
+    /* Every open loads its own node: the record number says which file
+     * it is, so two opens of one file share their locks (fs/lock.h). */
+    file->file_id = n->record + 1;
     file->type = n->dir ? FILE_TYPE_DIR : FILE_TYPE_FILE;
     return 0;
 }
