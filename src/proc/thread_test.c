@@ -122,11 +122,34 @@ KTEST(killing_a_program_ends_every_thread_even_blocked_ones)
  * page and every heap object - kernel stacks, page tables of the kernel
  * area they used, FPU areas, thread handle objects, descriptors.
  */
+/* The work of the test below: threadtest's 300 threads, then forty
+ * programs alive at the same time - three times. 0 if it all went as it
+ * should (KCHECK works only in the test itself). */
+static int many_rounds(const struct cred *user)
+{
+    const char *many[] = { "threadtest", "many", "300" };
+    const char *quick[] = { "spin", "1" };
+    int bad = 0;
+    for (int round = 0; round < 3; round++) {
+        if (run_as(many, 3, user) != 0)
+            bad++;
+        struct process *ps[40];
+        for (int i = 0; i < 40; i++) {
+            ps[i] = start_as(quick, 2, user);
+            if (ps[i] == NULL)
+                bad++;
+        }
+        for (int i = 0; i < 40; i++)
+            if (ps[i] != NULL && finish(ps[i], 30000) != 0)
+                bad++;
+    }
+    return bad;
+}
+
 KTEST(many_processes_and_threads_give_back_all_kernel_memory)
 {
     struct cred user = CRED_USER;
     const char *many[] = { "threadtest", "many", "300" };
-    const char *quick[] = { "spin", "1" };
     struct mem_snapshot idle, before, after;
     /* Earlier tests leave TCP connections in TIME_WAIT (60 s): ended
      * now, so none is freed in the middle of this measurement (K84). */
@@ -136,26 +159,24 @@ KTEST(many_processes_and_threads_give_back_all_kernel_memory)
     KCHECK_EQ(run_as(many, 3, &user), 0);
     KCHECK(mem_settle(idle.threads, 10000, &before));
 
-    for (int round = 0; round < 3; round++) {
-        KCHECK_EQ(run_as(many, 3, &user), 0);
-        /* Forty programs alive at the same time. */
-        struct process *ps[40];
-        int started = 0;
-        for (int i = 0; i < 40; i++) {
-            ps[i] = start_as(quick, 2, &user);
-            if (ps[i] != NULL)
-                started++;
+    /* A thread an earlier test left behind can end in the middle (two
+     * full runs saw one fewer thread and 3 fewer heap objects after):
+     * that is no leak but spoils the comparison, so measure once more
+     * from where things stand then. A real leak shows up both times. */
+    bool settled = false;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        KCHECK_EQ(many_rounds(&user), 0);
+        tcp_end_time_wait_for_tests();      /* none of ours, but be sure */
+        settled = mem_settle_like(&before, 10000, &after);
+        if (attempt == 0 && after.threads < before.threads) {
+            kprintf("(an earlier test's thread ended meanwhile: measuring again) ");
+            KCHECK(mem_settle(after.threads, 10000, &before));
+            continue;
         }
-        KCHECK_EQ(started, 40);
-        for (int i = 0; i < 40; i++)
-            if (ps[i] != NULL)
-                KCHECK_EQ(finish(ps[i], 30000), 0);
+        break;
     }
-    tcp_end_time_wait_for_tests();      /* none of ours, but be sure */
-    KCHECK(mem_settle_like(&before, 10000, &after));
-    /* No more threads than before: one an earlier test left behind may
-     * end meanwhile (a full run saw 20 after 21), which is not a leak. */
-    KCHECK(after.threads <= before.threads);
+    KCHECK(settled);
+    KCHECK_EQ(after.threads, before.threads);
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);
     KCHECK_EQ(after.comparable_pages, before.comparable_pages);
     KCHECK_EQ(after.empty_kernel_tables, 0);
