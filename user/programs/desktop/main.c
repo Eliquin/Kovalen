@@ -32,6 +32,7 @@
  */
 #include "desktop.h"
 #include "desktop_prefs.h"
+#include "startup.h"
 
 struct desktop desktop;
 
@@ -878,13 +879,26 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--stats") == 0) {
             stats = true;
-        } else if (strcmp(argv[i], "--run-startup") == 0 && argc == 2) {
+        } else if (strcmp(argv[i], "--run-startup") == 0 && i == 1 &&
+                   (argc == 2 || (argc == 4 && strcmp(argv[2], "--measure") == 0))) {
             /* The startup apps alone, without a screen (tests; by hand):
-             * the same rules as at login. Exit code: how many started. */
-            return startup_apps_run(false);
+             * the same rules as at login; with --measure, their impact
+             * over MS milliseconds too. Exit code: how many started. */
+            uint64_t measure = 0;
+            if (argc == 4) {
+                int64_t ms;
+                if (!parse_int(argv[3], &ms) || ms <= 0 || ms > 600000) {
+                    printf("desktop: --measure takes milliseconds, 1 to 600000\n");
+                    return 2;
+                }
+                measure = (uint64_t)ms;
+            }
+            return startup_apps_run(false, measure);
         } else {
             printf("usage: desktop [--stats]   (--stats: show frame times, as Super+F)\n"
-                   "       desktop --run-startup   start the startup apps now, then exit\n");
+                   "       desktop --run-startup [--measure MS]\n"
+                   "                         start the startup apps now (and measure their\n"
+                   "                         impact over MS milliseconds), then exit\n");
             return 2;
         }
     }
@@ -997,7 +1011,7 @@ int main(int argc, char **argv)
             /* The first desktop of this login (not one started again
              * after a crash) starts the person's startup apps. */
             if (login_ready() == LOGIN_READY_FIRST)
-                startup_apps_run(true);
+                startup_apps_run(true, STARTUP_IMPACT_WINDOW_MS);
             told_ready = true;
             boot_warning_once();
         }

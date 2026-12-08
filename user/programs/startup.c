@@ -56,6 +56,11 @@ static int list(void)
         printf("%-20s %-4s %s\n", entries[i].id, entries[i].enabled ? "yes" : "no", command);
         if (entries[i].last_start != 0)
             printf("%-25s last login: %s\n", "", entries[i].last_result);
+        if (entries[i].impact != STARTUP_IMPACT_NONE)
+            printf("%-25s startup impact: %s (%lu ms of CPU, %lu KB read)\n", "",
+                   startup_impact_text(entries[i].impact),
+                   (unsigned long)entries[i].impact_cpu_ms,
+                   (unsigned long)(entries[i].impact_read_bytes / 1024));
     }
     return 0;
 }

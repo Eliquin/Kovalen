@@ -53,17 +53,24 @@ static bool list_says(const char *part)
     return found;
 }
 
-/* `desktop --run-startup` as `who`; its exit code (how many started). */
-static int run_startup(struct cred who)
+/* `desktop --run-startup [--measure MS]` as `who`; its exit code (how
+ * many started). */
+static int run_startup_measured(struct cred who, const char *measure_ms)
 {
-    const char *argv[] = { "desktop", "--run-startup" };
+    const char *argv[] = { "desktop", "--run-startup", "--measure", measure_ms };
     struct process *p;
-    if (process_spawn_as("desktop", argv, 2, NULL, "/", 0, &who, &p) < 0)
+    if (process_spawn_as("desktop", argv, measure_ms != NULL ? 4 : 2, NULL, "/", 0, &who,
+                         &p) < 0)
         return -1;
     int code = -1;
-    process_wait(p, &code, false, timer_deadline_ms(10000));
+    process_wait(p, &code, false, timer_deadline_ms(20000));
     process_release(p);
     return code;
+}
+
+static int run_startup(struct cred who)
+{
+    return run_startup_measured(who, NULL);
 }
 
 /* End every `spin` started since `since` (uptime ms); how many there
@@ -138,4 +145,81 @@ KTEST(startup_apps_start_as_the_person_and_skip_what_cannot_run)
     KCHECK(off_left);                   /* a disabled entry is not touched */
     KCHECK_EQ(root_started, 0);
     KCHECK_EQ(root_spins, 0);
+}
+
+/* Does section [app.`id`] of the list contain `part`? */
+static bool section_says(const char *id, const char *part)
+{
+    void *data;
+    size_t size;
+    if (vfs_read_whole(LIST, 64 * 1024, &data, &size) < 0)
+        return false;
+    char *text = kmalloc(size + 1);
+    bool found = false;
+    if (text != NULL) {
+        memcpy(text, data, size);
+        text[size] = '\0';
+        char header[48];
+        ksnprintf(header, sizeof header, "[app.%s]\n", id);
+        char *at = strstr(text, header);
+        if (at != NULL) {
+            char *end = strstr(at + 1, "\n[");
+            if (end != NULL)
+                end[1] = '\0';
+            found = strstr(at, part) != NULL;
+        }
+        kfree(text);
+    }
+    kfree(data);
+    return found;
+}
+
+/*
+ * K146: the desktop measures each startup app's first seconds (`desktop
+ * --run-startup --measure MS`, the code the session's desktop runs on a
+ * thread for 10 s) and writes CPU time, bytes read and the rating into
+ * the list: a program busy the whole time is High, one asleep is Low. An
+ * enabled entry that did not start loses its old reading; a disabled
+ * one keeps it.
+ */
+KTEST(startup_apps_get_an_impact_rating_from_their_first_seconds)
+{
+    char home[FILE_PATH_MAX];
+    KCHECK_EQ(homes_session_begin("ktuser", UID_USER, home), 0);
+    put(LIST,
+        "[app.busy]\nprogram = \"spin\"\narguments = [\"busy\"]\n"
+        "[app.idle]\nprogram = \"spin\"\narguments = [\"sleep\"]\n"
+        "[app.gone]\nprogram = \"ktnosuchprogram\"\nimpact_cpu_ms = 4000\n"
+        "impact_read_bytes = 0\nimpact = \"high\"\n"
+        "[app.off]\nprogram = \"spin\"\nenabled = false\nimpact_cpu_ms = 350\n"
+        "impact_read_bytes = 0\nimpact = \"medium\"\n");
+    vfs_chown(LIST, UID_USER, UID_USER);
+
+    uint64_t t0 = timer_uptime_ms();
+    int started = run_startup_measured(CRED_USER, "3000");
+    uint64_t took = timer_uptime_ms() - t0;
+    bool as_user;
+    size_t spins = end_spins(t0, UID_USER, &as_user);
+    bool busy_high = section_says("busy", "impact = \"high\"");
+    bool busy_cpu = section_says("busy", "impact_cpu_ms = ");
+    bool idle_low = section_says("idle", "impact = \"low\"");
+    bool idle_read = section_says("idle", "impact_read_bytes = ");
+    bool gone_cleared = !section_says("gone", "impact");
+    bool off_kept = section_says("off", "impact = \"medium\"") &&
+                    section_says("off", "impact_cpu_ms = 350");
+
+    vfs_unlink(LIST);
+    homes_session_begin("root", UID_ROOT, home);    /* the tests' own session again */
+
+    KCHECK_EQ(started, 2);
+    KCHECK_EQ(spins, 2);
+    KCHECK(as_user);
+    KCHECK(took >= 3000);               /* it waited out the window */
+    KCHECK(took < 15000);
+    KCHECK(busy_high);                  /* 3 s of work: more than 1 s of CPU */
+    KCHECK(busy_cpu);
+    KCHECK(idle_low);
+    KCHECK(idle_read);
+    KCHECK(gone_cleared);
+    KCHECK(off_kept);
 }

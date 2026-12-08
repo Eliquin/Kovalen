@@ -1210,6 +1210,56 @@ static void test_services(void)
 
 /* -------------------------------------------------------- startup apps -- */
 
+/* Startup impact (K146): made-up readings against startup.h's thresholds,
+ * and a list as the desktop writes it, read back as the page reads it. */
+static void test_startup_impact(void)
+{
+    CHECK_EQ(startup_impact_rate(0, 0), STARTUP_IMPACT_LOW);
+    CHECK_EQ(startup_impact_rate(299, 300 * 1024 - 1), STARTUP_IMPACT_LOW);
+    CHECK_EQ(startup_impact_rate(300, 0), STARTUP_IMPACT_MEDIUM);       /* at least */
+    CHECK_EQ(startup_impact_rate(0, 300 * 1024), STARTUP_IMPACT_MEDIUM);
+    CHECK_EQ(startup_impact_rate(1000, 3 * 1024 * 1024), STARTUP_IMPACT_MEDIUM);
+    CHECK_EQ(startup_impact_rate(1001, 0), STARTUP_IMPACT_HIGH);        /* more than */
+    CHECK_EQ(startup_impact_rate(0, 3 * 1024 * 1024 + 1), STARTUP_IMPACT_HIGH);
+    CHECK_EQ(startup_impact_rate(5, 50u * 1024 * 1024), STARTUP_IMPACT_HIGH);  /* either one */
+    CHECK_STR(startup_impact_text(STARTUP_IMPACT_HIGH), "High");
+    CHECK_STR(startup_impact_text(STARTUP_IMPACT_NONE), "Not measured");
+
+    /* In memory only, in a domain of its own: nobody's list is touched. */
+    struct settings *s = settings_open("taskmgr-selftest");
+    CHECK(s != NULL);
+    if (s == NULL)
+        return;
+    settings_remove_all(s);
+    static const char *const lines[][3] = {
+        { "app.busy", "program", "\"spin\"" },
+        { "app.busy", "impact_cpu_ms", "2400" },
+        { "app.busy", "impact_read_bytes", "0" },
+        { "app.busy", "impact", "\"low\"" },        /* the word doesn't count: the numbers do */
+        { "app.reader", "program", "\"files\"" },
+        { "app.reader", "impact_cpu_ms", "40" },
+        { "app.reader", "impact_read_bytes", "400000" },
+        { "app.new", "program", "\"notepad\"" },
+        { "app.odd", "program", "\"calc\"" },
+        { "app.odd", "impact_cpu_ms", "\"lots\"" },
+    };
+    char why[96];
+    for (size_t i = 0; i < sizeof lines / sizeof lines[0]; i++)
+        CHECK_EQ(settings_set_text(s, lines[i][0], lines[i][1], lines[i][2], why, sizeof why),
+                 0);
+    struct startup_entry list[4];
+    CHECK_EQ(startup_load(s, list, 4), 4);
+    CHECK_EQ(list[0].impact, STARTUP_IMPACT_HIGH);
+    CHECK_EQ(list[0].impact_cpu_ms, 2400);
+    CHECK_EQ(list[1].impact, STARTUP_IMPACT_MEDIUM);
+    CHECK_EQ(list[1].impact_read_bytes, 400000);
+    CHECK_EQ(list[2].impact, STARTUP_IMPACT_NONE);         /* never measured */
+    CHECK_EQ(list[3].impact, STARTUP_IMPACT_NONE);         /* not a number */
+    CHECK_EQ(startup_remove(s, "busy"), 0);
+    CHECK_EQ(settings_type_of(s, "app.busy", "impact_cpu_ms", NULL), SETTINGS_NONE);
+    settings_close(s);
+}
+
 static void test_startup(void)
 {
     struct startup_entry e;
@@ -1359,6 +1409,7 @@ int selftest_run(void)
     test_kernel_threads();
     test_services();
     test_startup();
+    test_startup_impact();
     printf("taskmgr selftest: %s (%d checks, %d failed)\n", failures ? "FAILED" : "passed",
            checks, failures);
     return failures;

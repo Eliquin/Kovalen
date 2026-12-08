@@ -166,8 +166,10 @@ int  app_of_process(int64_t pid);
 void apps_reap(void);
 /* Start the person's startup apps (startup.h); as our children (the
  * session's desktop) or plainly (`desktop --run-startup`). How many
- * started. */
-int  startup_apps_run(bool as_children);
+ * started. With `measure_ms`, their startup impact over that long too
+ * (startup_measure): on a thread for the session's desktop, waited for
+ * plainly. */
+int  startup_apps_run(bool as_children, uint64_t measure_ms);
 /* Recently started apps, newest first (for the Start menu). */
 int  apps_recent(int *out, int max);
 /* Pictures in /res, for the Start menu's search: name `index`, or NULL

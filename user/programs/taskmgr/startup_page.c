@@ -228,7 +228,7 @@ enum { BUTTON_ADD, BUTTON_REMOVE, BUTTON_TOGGLE, BUTTON_COUNT };
 struct startup_layout {
     struct gfx_rect buttons[BUTTON_COUNT], note, head, rows;
     size_t visible;
-    int32_t x_switch, x_name, x_command, x_status, x_last, x_result, right;
+    int32_t x_switch, x_name, x_command, x_status, x_impact, x_last, x_result, right;
 };
 
 static bool is_root(void)
@@ -258,7 +258,8 @@ static void compute(const struct layout *l, struct startup_layout *d)
     d->x_name = b.x + 60;
     d->x_result = d->right - 210;
     d->x_last = d->x_result - 90;
-    d->x_status = d->x_last - 90;
+    d->x_impact = d->x_last - 110;
+    d->x_status = d->x_impact - 90;
     d->x_command = d->x_name + 150;
     if (d->x_status - d->x_command < 100)
         d->x_command = d->x_status;     /* narrow: no command column */
@@ -320,6 +321,8 @@ void startup_draw(struct gfx_surface *s, const struct layout *l)
                          "Program", GFX_ALIGN_LEFT, COLOR_TEXT_2);
     gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_status, hy, 90, HEAD_H), "Status",
                      GFX_ALIGN_LEFT, COLOR_TEXT_2);
+    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_impact, hy, 108, HEAD_H),
+                     "Startup impact", GFX_ALIGN_LEFT, COLOR_TEXT_2);
     gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_last, hy, 90, HEAD_H), "Last start",
                      GFX_ALIGN_LEFT, COLOR_TEXT_2);
     gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_result, hy, 200, HEAD_H),
@@ -355,6 +358,11 @@ void startup_draw(struct gfx_surface *s, const struct layout *l)
         gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_status, y, 88, ROW_H),
                          running ? "Running" : e->enabled ? "Enabled" : "Disabled",
                          GFX_ALIGN_LEFT, running ? LOOK_GOOD : color);
+        /* Startup impact (K146): the rating, thresholds in startup.h. */
+        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_impact, y, 106, ROW_H),
+                         startup_impact_text(e->impact), GFX_ALIGN_LEFT,
+                         e->impact == STARTUP_IMPACT_HIGH   ? LOOK_WARNING
+                         : e->impact == STARTUP_IMPACT_NONE ? COLOR_TEXT_3 : COLOR_TEXT_2);
         if (e->last_start > 0)
             format_clock(e->last_start, text, sizeof text);
         else
