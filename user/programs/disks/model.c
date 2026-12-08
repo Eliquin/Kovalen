@@ -305,6 +305,22 @@ uint64_t room_after(const struct disk_layout *l, const struct item *item)
     return 0;
 }
 
+bool ext4_smaller_than_partition(const struct disk_part *p)
+{
+    /* Known only unmounted: then fs_bytes is the volume's own size (a
+     * mounted one's is what statfs counts). */
+    return p->fs == DISK_FS_EXT4 && !(p->flags & DPART_MOUNTED) && p->fs_bytes != 0 &&
+           p->fs_bytes / DISK_SECTOR < p->sectors;
+}
+
+uint64_t resize_min_sectors(const struct disk_part *p)
+{
+    if (p->fs == DISK_FS_EXT4)
+        return ext4_smaller_than_partition(p) ? p->sectors
+                                              : p->sectors + MIB_SECTORS;  /* only grows */
+    return FAT32_MIN_SECTORS;
+}
+
 bool action_destroys(enum action a)
 {
     return a == ACT_DELETE || a == ACT_FORMAT || a == ACT_MERGE || a == ACT_NEW_TABLE;
@@ -373,6 +389,7 @@ static bool may_do(const struct context *c, enum action a, char *why, size_t siz
         return say(why, size, "An extended partition only holds others");
     bool whole = (p->flags & DPART_WHOLE_DISK) != 0;
     bool fat = p->fs == DISK_FS_FAT32;
+    bool ext4 = p->fs == DISK_FS_EXT4;
     bool mounted = (p->flags & DPART_MOUNTED) != 0;
     bool system = (p->flags & DPART_SYSTEM) != 0;
 
@@ -392,14 +409,21 @@ static bool may_do(const struct context *c, enum action a, char *why, size_t siz
             return say(why, size, "Too small for FAT32 (33 MiB at least)");
         return true;
     case ACT_RESIZE:
-        if (!fat)
-            return say(why, size, "Only FAT32 volumes can be resized");
+        if (!fat && !ext4)
+            return say(why, size, "Only FAT32 and ext4 volumes can be resized");
         if (p->flags & DPART_FS_DIRTY)
             return say(why, size, "Not unmounted cleanly: check and repair it first");
+        if (ext4 && !ext4_smaller_than_partition(p)) {
+            /* ext4 only grows here: into free space right after it. */
+            if (p->fs_max_sectors != 0 && p->fs_max_sectors <= p->sectors)
+                return say(why, size, "This ext4 volume can't grow any further");
+            if (room_after(l, c->item) < MIB_SECTORS)
+                return say(why, size, "ext4 only grows, and no free space follows it");
+        }
         return true;
     case ACT_MERGE: {
-        if (!fat)
-            return say(why, size, "Only into a FAT32 volume");
+        if (!fat && !ext4)
+            return say(why, size, "Only into a FAT32 or ext4 volume");
         if (p->flags & DPART_FS_DIRTY)
             return say(why, size, "Not unmounted cleanly: check and repair it first");
         const struct disk_part *next = merge_partner(l, c->item);
@@ -415,7 +439,7 @@ static bool may_do(const struct context *c, enum action a, char *why, size_t siz
             next->start + next->sectors - p->start > p->fs_max_sectors) {
             char max[24], text[96];
             format_size(p->fs_max_sectors * DISK_SECTOR, max, sizeof max);
-            snprintf(text, sizeof text, "Its FAT32 can only grow to %s", max);
+            snprintf(text, sizeof text, "Its %s can only grow to %s", fs_name(p->fs), max);
             return say(why, size, text);
         }
         return true;
@@ -545,9 +569,14 @@ void loss_text(const struct context *c, enum action a, const struct disk_part *o
     case ACT_RESIZE:
         if (p == NULL)
             return;
-        snprintf(out, size, "%s keeps its files. Nothing is ever moved: it can only grow "
-                 "into free space right after it, or shrink where nothing is stored.",
-                 p->device);
+        if (p->fs == DISK_FS_EXT4)
+            snprintf(out, size, "%s keeps its files. ext4 volumes only grow here, into free "
+                     "space right after it; Kovalen never shrinks them (Linux's resize2fs "
+                     "can).", p->device);
+        else
+            snprintf(out, size, "%s keeps its files. Nothing is ever moved: it can only grow "
+                     "into free space right after it, or shrink where nothing is stored.",
+                     p->device);
         break;
     case ACT_REPAIR:
         if (p == NULL)

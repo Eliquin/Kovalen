@@ -394,13 +394,19 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     anchor_add("Log Out", gfx_rect_make(x + bw + 10, y, lw, 32));
     y += 32 + 24;
 
-    if (have_login && (login.flags & LOGIN_FLAG_DEFAULT_ROOT)) {
+    if (have_login && (login.flags & (LOGIN_FLAG_DEFAULT_ROOT | LOGIN_FLAG_RECOVERY_KEY))) {
         struct gfx_rect warn = gfx_rect_make(x, y, w, 0);
-        const char *msg = is_root()
-            ? "root still has its built-in password (\"toor\"). Anyone who reads the "
-              "Kovalen guide knows it: change it with Change Password."
-            : "root still has its built-in password (\"toor\"); whoever looks after this "
-              "computer should change it.";
+        const char *msg = (login.flags & LOGIN_FLAG_DEFAULT_ROOT)
+            ? (is_root()
+               ? "root still has its built-in password (\"toor\"). Anyone who reads the "
+                 "Kovalen guide knows it: change it with Change Password."
+               : "root still has its built-in password (\"toor\"); whoever looks after this "
+                 "computer should change it.")
+            : (is_root()
+               ? "root's password is still the recovery key of the encrypted homes (a login "
+                 "used it). Choose a new one now with Change Password."
+               : "root's password is still the recovery key of the encrypted homes; whoever "
+                 "looks after this computer should change it.");
         int32_t h = gfx_text_wrapped_height(fonts.normal, msg, w - 50) + 22;
         warn.h = h;
         gfx_fill_round_rect(s, warn, 8, gfx_rgba(0xF0, 0xB4, 0x3C, 0x26));

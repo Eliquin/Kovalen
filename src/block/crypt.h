@@ -112,6 +112,9 @@ int  crypt_slot_set(struct crypt_volume *v, const char *name, const char *passwo
 /* Remove it: 0, or -ENOENT if it has none. The last slot can't go
  * (-EBUSY): the volume would be lost. */
 int  crypt_slot_remove(struct crypt_volume *v, const char *name);
+/* The same on a volume that isn't open: 1 (a slot), 0 (none), or an
+ * error. Reads the header. */
+int  crypt_probe_slot(struct block_device *dev, const char *name);
 /* Has `name` a slot? (Computes tags only: fast.) */
 bool crypt_slot_has(struct crypt_volume *v, const char *name);
 

@@ -966,6 +966,8 @@ void shell_terminal_main(struct terminal *t, const char *cwd)
     self->shell_session = session;
 
     kprintf("Kovalen shell. Type 'help' to see what you can do, 'exit' to close.\n\n");
+    if (shell_is_root())
+        shell_recovery_key_reminder();
     shell_loop(session);
 
     jobs_release_all();

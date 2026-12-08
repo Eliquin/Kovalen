@@ -270,6 +270,10 @@ static void draw(void)
     } else if (text[0] == '\0' && mode == MODE_LOGIN && (info.flags & LOGIN_FLAG_DEFAULT_ROOT)) {
         strlcpy(hint, "root still has its built-in password (test boot).", sizeof hint);
         text = hint;
+    } else if (text[0] == '\0' && mode == MODE_LOGIN && (info.flags & LOGIN_FLAG_RECOVERY_KEY)) {
+        strlcpy(hint, "root's password is still the recovery key: after logging in, choose "
+                      "a new one (passwd, or Settings > Users).", sizeof hint);
+        text = hint;
     }
     if (text[0] == '\0' && left > 0) {
         snprintf(hint, sizeof hint, "Too many wrong passwords. Try again in %lu s.",
@@ -421,6 +425,9 @@ static void try_login(void)
     learn_wait();
     if (err == -EACCES)
         say("The user name or password is not right.", true);
+    else if (err == -ENOKEY)
+        say("Your account has no key to the encrypted homes yet. Ask root to set your "
+            "password again ('passwd NAME').", true);
     else if (err == -EAGAIN)
         say("", true);                  /* the wait says it all */
     else

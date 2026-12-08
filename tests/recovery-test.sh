@@ -20,6 +20,11 @@
 #   release-rescue   the release stick's rescue entry, a picture changed
 #                    on it: the boot left it out, and `bootcheck` says
 #                    so - met without an optional file, naming it
+#   dev-homes-release  the development stick's rescue entry, the FAT32
+#                    system disk on a GPT disk with free space: no new
+#                    partition while it holds root's home; after `homes
+#                    release` there is one, and `homes attach` brings the
+#                    homes back with their files
 #   dev-no-accountk  the development stick without /bin/accountk: the
 #                    rescue console can't check a password, so it stays
 #                    locked, says why and tries again every 30 s - it
@@ -156,6 +161,40 @@ expect root@kovalen:
 EOF2
 }
 
+# `homes release` (session/homes.h): the disk holding the homes (a FAT32
+# system disk, the first partition of a GPT disk) can't get a new
+# partition while root is logged in; released, it can, nothing on it is
+# lost, and `homes attach` brings the homes back.
+steps_homes() {
+    steps_common
+    cat <<'EOF'
+type homes
+expect The homes are on a FAT32 disk, NOT encrypted: /home is /disk/Kovalen/Home.
+type echo kept on the stick > /home/root/kept.txt
+expect root@kovalen:
+type disk create sata0 8M raw
+expect Type the disk's name (sata0) to continue
+type sata0
+expect holds the home folders of the person logged in
+type homes release
+expect Your homes are now in memory; nothing is lost on the disk; they come back at the
+expect next login (or 'homes attach').
+type homes
+expect The homes are RELEASED
+type disk create sata0 8M raw
+expect Type the disk's name (sata0) to continue
+type sata0
+expect was created. It is not formatted yet.
+expect root@kovalen:
+type mount sata0p1 /disk
+expect root@kovalen:
+type homes attach
+expect The homes are back: /home is /disk/Kovalen/Home.
+type cat /home/root/kept.txt
+expect kept on the stick
+EOF
+}
+
 steps_noaccounts() {
     cat <<'EOF'
 expect RESCUE CONSOLE: chosen from the boot menu (Kovalen - rescue console)
@@ -173,6 +212,16 @@ disk() {
     truncate -s 64M "$1" && mkfs.fat -F 32 -n RECOVERY "$1" >/dev/null &&
         mmd -i "$1" ::/Kovalen ::/Kovalen/Home   # a system disk already (the rescue
                                                  # console sets up no new one)
+}
+
+# A GPT disk: a 32 MiB FAT32 system disk first, 31 MiB free after it.
+gpt_disk() {
+    rm -f "$1"
+    truncate -s 64M "$1" &&
+        printf 'label: gpt\nstart=2048, size=65536, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7\n' |
+        sfdisk --quiet "$1" >/dev/null &&
+        mkfs.fat -F 32 -n RECOVERY --offset 2048 "$1" 32768 >/dev/null 2>&1 &&
+        MTOOLS_SKIP_CHECK=1 mmd -i "$1@@1048576" ::/Kovalen ::/Kovalen/Home
 }
 
 # run NAME STICK STEPS [UNLOAD]: make, boot and drive one case (UNLOAD:
@@ -198,7 +247,11 @@ run() {
         return
     fi
     rm -rf "${W:?}/$name"
-    disk "$W/$name.img"
+    if [ "$steps" = homes ]; then
+        gpt_disk "$W/$name.img" || { echo "FAIL $name: no GPT disk"; return; }
+    else
+        disk "$W/$name.img"
+    fi
     "steps_$steps" > "$W/$name.steps"
     local log="$W/$name.log" sock="$W/$name.monitor"
     rm -f "$log" "$sock"
@@ -258,6 +311,7 @@ echo "==> Booting the rescue entry of each stick and repairing at its console"
 run dev-rescue dev dev > "$W/dev-rescue.result" &
 run release-rescue release release > "$W/release-rescue.result" &
 run dev-no-accountk dev noaccounts /boot/bin/accountk > "$W/dev-no-accountk.result" &
+run dev-homes-release dev homes > "$W/dev-homes-release.result" &
 if [ -s "$WINDOWS_DISK" ]; then
     run dev-recover dev recover > "$W/dev-recover.result" &
 else

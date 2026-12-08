@@ -293,9 +293,10 @@ understand all of it.
   launcher): every disk with a map of its partitions and free space, and a
   table of volumes (label, type, file system, size, use, mount point).
   Root can make a new **GPT or MBR** partition table, **create**,
-  **delete**, **format** (FAT32), **grow and shrink** a FAT32 volume
-  (and, from the `disk` command, grow an ext4 one),
-  **merge** it with the free space after it, **check and repair** it,
+  **delete**, **format** (FAT32), **grow and shrink** a FAT32 volume,
+  **grow** an ext4 one (only bigger, as `disk resize`/`disk grow` do:
+  Kovalen never shrinks ext4), **merge** either with the partition
+  after it, **check and repair** a FAT32 one,
   rename it, change a partition's type, mount and unmount, and repair a
   GPT whose first copy is damaged from its backup. Every change runs as a
   kernel job with progress and **Cancel**; the window never waits for the
@@ -1058,24 +1059,49 @@ it down.
 homes                         where the homes are kept, encrypted or not, and who has a key
 homes setup sata1p2           encrypt them on sata1p2 (erases sata1p2)
 homes recovery-key            a new recovery key (the old one stops working)
+homes release                 move /home and /config into memory until the next login
+homes attach                  ...and back onto their disk now
 ```
 
 From then on the volume opens at the first login of each boot: until
 then `/home` is in memory and only the built-in accounts exist. Root's
-password opens it, and so does every other account's from that
-account's first login after the setup (its key is made then); `passwd`
-changes the key with the password, and new or deleted accounts get or
-lose theirs. If every password is forgotten, log in as `root` with the
+password opens it, and so does every other account's that has a key:
+accounts made after the setup get one at once; accounts that existed
+before get theirs when root sets their password (`passwd alice`; they
+can change it after logging in) - `homes setup` and `homes` list who
+still has none, and such an account trying to log in is told "Your
+account has no key to the encrypted homes yet". `passwd` changes the key
+with the password, and deleted accounts lose theirs. If every password is forgotten, log in as `root` with the
 recovery key as the password: it opens the volume and becomes root's
-password (change it with `passwd`). Someone with the stick in another
+password. Change it with `passwd` at once: until you do, every root
+login reminds you (under the console's welcome, in each root shell, as
+a notification on the desktop, on the login screen and in Settings >
+Users). Someone with the stick in another
 computer sees the volume's header (salts, wrapped keys, the number of
 PBKDF2 rounds) and random bytes; the boot partition (Limine, the kernel,
 the programs) and a note `Kovalen/ENCRYPTED` on the FAT32 disk stay
-readable. The key lives only in the kernel's memory and is wiped at
-shutdown; logging out doesn't close the volume. Without the recovery
+readable. The key lives only in the kernel's memory, and only while
+someone is logged in: **logging out locks the volume** - its files are
+written, it is unmounted and closed and its key wiped - so the next
+login needs a password again (a program of a service still holding a
+file there keeps it open until the next logout; the log says so). It
+is wiped at shutdown too. Without the recovery
 key and every password, the files are gone for good. Computers without
 an encrypted volume keep using the FAT32 disk or memory as before.
-Design and limits: PLAN.md, Stage F step 5 and K157-K162.
+Design and limits: PLAN.md, Stage F step 5 and K157-K163.
+
+**Changing the disk that holds the homes.** While anyone is logged in,
+the disk holding `/home` (the FAT32 system disk or the encrypted volume)
+can't be unmounted, resized or repartitioned. `homes release` (root)
+writes everything (accounts, security log, kernel log) and moves `/home`
+and `/config` into memory until the next login: "Your homes are now in
+memory; nothing is lost on the disk; they come back at the next login
+(or `homes attach`)". An encrypted volume is locked as well. Then `disk
+resize`, `disk create` or the Disks app may change that disk. It is
+refused, naming the programs, while some have files open there. What
+you save in `/home` or `/config` meanwhile is in memory only and is gone
+at the next login; `homes attach` puts the homes back during the
+session (root's password reopens an encrypted volume).
 
 **Where programs may come from.** A program starts only from `/bin` (the
 boot image, which nothing can change while Kovalen runs) or from a place

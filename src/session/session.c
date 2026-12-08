@@ -37,6 +37,7 @@
 #include "session/homes.h"
 #include "session/vault.h"
 #include "shell/common.h"
+#include "shell/homes_cmds.h"
 #include "sync/spinlock.h"
 #include "sync/mutex.h"
 #include "fs/vfs.h"
@@ -166,8 +167,9 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
         struct login_info out;
         memset(&out, 0, sizeof out);
         out.flags = (account_root_password_is_default() ? LOGIN_FLAG_DEFAULT_ROOT : 0) |
-                    (accounts_persistent() ? 0 : LOGIN_FLAG_IN_MEMORY) |
-                    (account_must_change_password("root") ? LOGIN_FLAG_MUST_CHANGE : 0);
+                    (accounts_persistent() || vault_present() ? 0 : LOGIN_FLAG_IN_MEMORY) |
+                    (account_must_change_password("root") ? LOGIN_FLAG_MUST_CHANGE : 0) |
+                    (vault_root_password_is_recovery_key() ? LOGIN_FLAG_RECOVERY_KEY : 0);
         out.accounts = (uint32_t)account_people_count();
         uint64_t flags = spin_lock_irqsave(&state_lock);
         strlcpy(out.last_name, last_name, sizeof out.last_name);
@@ -464,6 +466,9 @@ static bool login_console(void)
         }
         if (err == -EAGAIN)
             kprintf("Too many wrong passwords; wait and try again.\n\n");
+        else if (err == -ENOKEY)
+            kprintf("Your account has no key to the encrypted homes yet. Ask root to set "
+                    "your password\nagain ('passwd %s').\n\n", name);
         else
             kprintf("Wrong name or password.\n\n");
     }
@@ -637,6 +642,8 @@ static int console_login(void)
     session_user(name, sizeof name, NULL);
     kprintf("Welcome, %s. Type 'help' to see what you can do; 'logout' when you are done.\n\n",
             name);
+    if (strcmp(name, "root") == 0)
+        shell_recovery_key_reminder();
     return console_shell();
 }
 

@@ -29,6 +29,7 @@
 #include "sync/mutex.h"
 #include "mm/kheap.h"
 #include "drivers/timer.h"
+#include "sched/thread.h"
 #include "lib/sha256.h"
 #include "lib/string.h"
 #include "lib/format.h"
@@ -47,7 +48,11 @@ static uint8_t found_id[16];
 static struct crypt_volume *volume;
 static uint32_t failures;
 static uint64_t next_try_ms;
-static bool hidden;                     /* vault_test_forget: not looked for */
+static bool hidden;                     /* vault_test_forget, vault_lock(forget):
+                                         * not looked for */
+static bool closing;                    /* vault_lock: not /home's place now */
+static bool root_has_recovery_key;      /* root's password is the recovery key
+                                         * (as of root's last right password) */
 
 /* ------------------------------------------------------------ helpers -- */
 
@@ -170,7 +175,7 @@ bool vault_is_open(void)
 bool vault_ready_open(void)
 {
     mutex_lock(&state_lock);
-    struct crypt_volume *v = volume;
+    struct crypt_volume *v = closing ? NULL : volume;
     mutex_unlock(&state_lock);
     if (v == NULL)
         return false;
@@ -287,6 +292,11 @@ int vault_before_password_check(const char *name, const char *password)
         struct cred saved = cred_begin_system_work();
         int set = account_set_password("root", password);
         cred_end_system_work(saved);
+        if (set == 0) {
+            mutex_lock(&state_lock);
+            root_has_recovery_key = true;
+            mutex_unlock(&state_lock);
+        }
         security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "root",
                        "the encrypted homes were opened with the recovery key; root's "
                        "password is now that key%s", set == 0 ? "" : " (could not be set)");
@@ -307,10 +317,47 @@ static int set_slot(const char *name, const char *password)
     return err;
 }
 
+/*
+ * Is `password` (root's, just found right) the recovery key? Only one
+ * shaped like a recovery key is checked against the recovery slot (one
+ * PBKDF2), so an ordinary password costs nothing.
+ */
+static void note_root_password(const char *password)
+{
+    char key[40];
+    bool shaped = crypt_recovery_normalize(password, key, sizeof key);
+    mutex_lock(&state_lock);
+    bool known = root_has_recovery_key;
+    mutex_unlock(&state_lock);
+    bool is_key = false;
+    if (shaped && known) {
+        is_key = true;                  /* (passwd resets it; a recovery login sets it) */
+    } else if (shaped) {
+        mutex_lock(&work_lock);
+        struct crypt_volume *v = volume;
+        is_key = v != NULL && crypt_check(crypt_under(v), CRYPT_RECOVERY, key) == 0;
+        mutex_unlock(&work_lock);
+    }
+    secure_zero(key, sizeof key);
+    mutex_lock(&state_lock);
+    root_has_recovery_key = is_key;
+    mutex_unlock(&state_lock);
+}
+
+bool vault_root_password_is_recovery_key(void)
+{
+    mutex_lock(&state_lock);
+    bool is_key = root_has_recovery_key;
+    mutex_unlock(&state_lock);
+    return is_key;
+}
+
 void vault_password_known(const char *name, const char *password)
 {
     if (!vault_is_open() || !is_person(name))
         return;
+    if (strcmp(name, "root") == 0)
+        note_root_password(password);
     mutex_lock(&work_lock);
     bool has = volume == NULL || crypt_slot_has(volume, name);
     mutex_unlock(&work_lock);
@@ -326,6 +373,11 @@ void vault_password_known(const char *name, const char *password)
 
 int vault_password_changed(const char *name, const char *password)
 {
+    if (strcmp(name, "root") == 0) {
+        mutex_lock(&state_lock);
+        root_has_recovery_key = false;  /* a new one (vault_password_known looks again) */
+        mutex_unlock(&state_lock);
+    }
     if (!vault_is_open() || strcmp(name, CRYPT_RECOVERY) == 0)
         return 0;
     int err = set_slot(name, password);
@@ -344,6 +396,20 @@ void vault_account_deleted(const char *name)
     mutex_unlock(&work_lock);
     if (err < 0 && err != -ENOENT)
         klog_warn("Homes: %s's key to the encrypted homes stays (%s)", name, error_name(err));
+}
+
+bool vault_locked_without_key(const char *name)
+{
+    mutex_lock(&state_lock);
+    struct block_device *dev = volume == NULL && !hidden ? found : NULL;
+    if (dev != NULL)
+        block_hold(dev);
+    mutex_unlock(&state_lock);
+    if (dev == NULL)
+        return false;
+    bool none = crypt_probe_slot(dev, name) == 0;
+    block_put(dev);
+    return none;
 }
 
 bool vault_has_slot(const char *name)
@@ -984,6 +1050,76 @@ void vault_shutdown(void)
     crypt_wipe_all();
 }
 
+/*
+ * Unmount /vault: synced first; tried for a moment if something has a
+ * file open there only briefly (the security service appending a line).
+ */
+static int unmount_volume(void)
+{
+    struct cred saved = cred_begin_system_work();
+    vfs_sync_path(VAULT_PATH);
+    int err = -EBUSY;
+    for (int tries = 0; tries < 50 && err == -EBUSY; tries++) {
+        if (tries > 0)
+            thread_sleep_ms(20);
+        err = storage_unmount(VAULT_PATH);
+    }
+    if (err == -EINVAL)
+        err = 0;                        /* (wasn't mounted) */
+    cred_end_system_work(saved);
+    return err;
+}
+
+int vault_lock(bool forget)
+{
+    mutex_lock(&work_lock);
+    mutex_lock(&state_lock);
+    struct crypt_volume *v = volume;
+    closing = true;                     /* (homes.c doesn't choose it now) */
+    mutex_unlock(&state_lock);
+    int err = 0, moved = 0;
+    if (v != NULL) {
+        moved = homes_to_memory();
+        err = moved;
+        if (err == 0)
+            err = unmount_volume();
+        if (err == 0)
+            err = crypt_close(v);       /* the key schedules wiped */
+    }
+    struct block_device *dev = NULL;
+    mutex_lock(&state_lock);
+    closing = false;
+    if (err == 0) {
+        volume = NULL;
+        if (forget) {
+            dev = found;
+            found = NULL;
+            memset(found_id, 0, sizeof found_id);
+            hidden = true;              /* until vault_look_again */
+        }
+    }
+    mutex_unlock(&state_lock);
+    mutex_unlock(&work_lock);
+    if (dev != NULL)
+        block_put(dev);
+    if (err == 0 && v != NULL) {
+        klog_ok("Homes: the encrypted homes are locked: the next login opens them with a "
+                "password");
+    } else if (err < 0) {
+        klog_warn("Homes: the encrypted homes stay open (%s)", error_name(err));
+        if (moved == 0)
+            homes_use_vault_now();      /* /home goes back onto it */
+    }
+    return err;
+}
+
+void vault_look_again(void)
+{
+    mutex_lock(&state_lock);
+    hidden = false;
+    mutex_unlock(&state_lock);
+}
+
 int vault_test_forget(void)
 {
     mutex_lock(&work_lock);
@@ -1009,6 +1145,7 @@ int vault_test_forget(void)
         found = NULL;
         failures = 0;
         next_try_ms = 0;
+        root_has_recovery_key = false;  /* (not known after a restart) */
         memset(found_id, 0, sizeof found_id);
         mutex_unlock(&state_lock);
         if (dev != NULL)

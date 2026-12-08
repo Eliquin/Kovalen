@@ -530,6 +530,19 @@ int account_check_password(const char *name, const char *password, struct cred *
     /* Encrypted homes not open yet: this password opens them first (the
      * accounts are inside; session/vault.h). */
     int locked = vault_before_password_check(name, password);
+    if (locked == -EACCES) {
+        /* Not opened. An account made before `homes setup` that never
+         * got a key (K157) is told so - but only when its password is
+         * right by the accounts in memory, so a guesser learns nothing
+         * about which names exist. (Asked for every refusal alike.) */
+        struct account_svc_answer a;
+        bool right = ask_simple(ACCOUNT_REQ_CHECK, name, password, NULL, &a) == 0;
+        struct account_svc_entry e;
+        if (right && directory_get(name, &e) && !(e.flags & ACCOUNT_ENTRY_SERVICE) &&
+            e.uid == a.uid && vault_locked_without_key(name))
+            return -ENOKEY;
+        return -EACCES;
+    }
     if (locked < 0)
         return locked == -EAGAIN ? -EAGAIN : -EACCES;
     struct account_svc_answer a;

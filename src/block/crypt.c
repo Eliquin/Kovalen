@@ -620,6 +620,18 @@ int crypt_slot_remove(struct crypt_volume *v, const char *name)
     return change_header(v, remove_slot, (void *)name);
 }
 
+int crypt_probe_slot(struct block_device *dev, const char *name)
+{
+    struct header *h = kmalloc(sizeof *h);
+    int err = h == NULL ? -ENOMEM : read_header(dev, h, NULL, NULL);
+    if (err == 0)
+        err = find_slot(h, name) >= 0 ? 1 : 0;
+    if (h != NULL)
+        secure_zero(h, sizeof *h);
+    kfree(h);
+    return err;
+}
+
 bool crypt_slot_has(struct crypt_volume *v, const char *name)
 {
     mutex_lock(&v->lock);

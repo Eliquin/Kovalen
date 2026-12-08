@@ -27,6 +27,7 @@
 #include "mm/kheap.h"
 #include "mm/memory.h"
 #include "lib/string.h"
+#include "lib/sha256.h"             /* secure_zero */
 #include "lib/errno.h"
 #include "lib/kprintf.h"
 #include "lib/klog.h"
@@ -806,6 +807,9 @@ static void discard_disk_blocks(struct block_device *disk)
                 list_remove(&b->dirty_node);
                 dirty_count--;
             }
+            /* The disk is gone: what it held leaves no copy in free
+             * memory (an encrypted volume's cache is its plain text). */
+            secure_zero(b->data, BLOCK_BYTES);
             free_block(b);
         }
         mutex_unlock(&cache_lock);

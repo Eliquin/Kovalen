@@ -9,6 +9,9 @@
  *                             ext4 inside and move everything there
  *   homes recovery-key        a new recovery key (the old one stops
  *                             working)
+ *   homes release             /home and /config into memory until the
+ *                             next login, so their disk can be changed
+ *   homes attach              back onto the disk now
  */
 #include "shell/homes_cmds.h"
 #include "shell/common.h"
@@ -32,8 +35,49 @@ static void size_text(uint64_t bytes, char *out, size_t size)
     shell_size_text(bytes, out, size);
 }
 
+/*
+ * The people without a key to the open volume (accounts made before
+ * `homes setup` that haven't been given one: K157). With the volume
+ * locked at every logout they can't open it themselves; a password set
+ * by root makes their key.
+ */
+static void say_missing_keys(void)
+{
+    struct account_entry a;
+    char names[200];
+    size_t used = 0, count = 0;
+    names[0] = '\0';
+    const char *first = NULL;
+    char first_name[ACCOUNT_NAME_MAX];
+    for (size_t i = 0; account_at(i, &a); i++) {
+        if (a.uid == UID_ROOT || a.uid < ACCOUNT_FIRST_UID || a.uid == UID_NOBODY ||
+            vault_has_slot(a.name))
+            continue;
+        if (first == NULL) {
+            strlcpy(first_name, a.name, sizeof first_name);
+            first = first_name;
+        }
+        if (used < sizeof names) {
+            int n = ksnprintf(names + used, sizeof names - used, "%s%s", count > 0 ? ", " : "",
+                              a.name);
+            used += n > 0 ? (size_t)n : 0;
+        }
+        count++;
+    }
+    if (count == 0)
+        return;
+    kprintf("These accounts can't open the encrypted homes yet: %s. Set a new password for "
+            "each\nwith 'passwd %s' (they can change it after logging in).\n", names, first);
+}
+
 static void status(void)
 {
+    if (homes_released()) {
+        kprintf("The homes are RELEASED ('homes release'): /home and /config are in memory "
+                "until\nthe next login; their disk is untouched. 'homes attach' puts them "
+                "back now.\n");
+        return;
+    }
     struct vault_status v;
     vault_get_status(&v);
     char where[FILE_PATH_MAX];
@@ -51,17 +95,14 @@ static void status(void)
                 v.recovery ? ", one of them the recovery key" : "; NO recovery key");
         kprintf("  Who opens it with their password:");
         struct account_entry a;
-        bool any_missing = false;
         for (size_t i = 0; account_at(i, &a); i++) {
             if (a.uid != UID_ROOT && (a.uid < ACCOUNT_FIRST_UID || a.uid == UID_NOBODY))
                 continue;
-            bool has = vault_has_slot(a.name);
-            any_missing |= !has;
-            kprintf(" %s%s", a.name, has ? "" : " (not yet)");
+            if (vault_has_slot(a.name))
+                kprintf(" %s", a.name);
         }
         kprintf("\n");
-        if (any_missing)
-            kprintf("  (\"not yet\": their key is made the next time they log in.)\n");
+        say_missing_keys();
         return;
     }
     if (v.present) {
@@ -86,9 +127,14 @@ static void help(void)
             "                         (AES-256-XTS) with ext4 inside, and the homes, the\n"
             "                         accounts, the settings and the logs move into it\n"
             "homes recovery-key       make a new recovery key (the old one stops working)\n"
+            "homes release            move /home and /config off their disk into memory until\n"
+            "                         the next login, so that disk can be unmounted, resized\n"
+            "                         or repartitioned (encrypted homes are locked too)\n"
+            "homes attach             put them back on the disk now\n"
             "\n"
-            "Once encrypted, a login opens the homes: every account's password is a key\n"
-            "(root's first; the others' the first time they log in afterwards). Someone\n"
+            "Once encrypted, a login opens the homes and the logout locks them again:\n"
+            "every account's password is a key. Accounts made before the setup get theirs\n"
+            "when root sets their password ('passwd NAME'; 'homes' lists them). Someone\n"
             "with the disk in another computer sees random bytes. If every password is\n"
             "forgotten, only the recovery key opens it: log in as root with it as the\n"
             "password. Without either, the files are lost for good.\n");
@@ -177,6 +223,7 @@ static void setup(const char *device)
     if (err == 0) {
         show_recovery_key(key);
         secure_zero(key, sizeof key);
+        say_missing_keys();
         return;
     }
     switch (err) {
@@ -233,6 +280,88 @@ static void new_recovery_key(void)
     secure_zero(key, sizeof key);
 }
 
+static void release(void)
+{
+    char where[FILE_PATH_MAX], busy[200];
+    if (!homes_where(where, sizeof where)) {
+        kprintf("homes: the homes are in memory already; no disk holds them.\n");
+        return;
+    }
+    bool encrypted = vault_is_open();
+    int err = homes_release(busy, sizeof busy);
+    if (err == -EBUSY) {
+        if (busy[0] != '\0')
+            kprintf("homes: these programs have files open in the homes: %s.\n"
+                    "Close them (or 'kill' them) and try again. Nothing was changed.\n", busy);
+        else
+            kprintf("homes: the disk holding the homes is still in use. Nothing was "
+                    "changed.\n");
+        return;
+    }
+    if (err < 0) {
+        kprintf("homes: can't release the homes (%s). Nothing was changed.\n",
+                error_name(err));
+        return;
+    }
+    kprintf("Your homes are now in memory; nothing is lost on the disk; they come back at "
+            "the\nnext login (or 'homes attach').\n");
+    if (encrypted)
+        kprintf("The encrypted volume is locked: opening it again needs a password.\n");
+    kprintf("The disk (%s) can be unmounted, resized or repartitioned now.\n"
+            "Until then, what you save in /home or /config stays in memory only and is "
+            "gone\nat the next login.\n", where);
+}
+
+static void attach(void)
+{
+    int err = homes_reattach();
+    if (err == -EALREADY) {
+        kprintf("homes: the homes were not released ('homes' shows where they are).\n");
+        return;
+    }
+    if (err == -ENOENT) {
+        kprintf("homes: the disk with the homes isn't here (mounted?). They stay in memory;\n"
+                "the next login looks again.\n");
+        return;
+    }
+    if (err < 0) {
+        kprintf("homes: can't put the homes back now (%s); the next login does.\n",
+                error_name(err));
+        return;
+    }
+    if (vault_present() && !vault_is_open()) {
+        kprintf("The homes are encrypted: root's password opens them.\n");
+        char password[ACCOUNT_PASSWORD_MAX + 1];
+        if (!read_root_password(password, sizeof password)) {
+            kprintf("They open at the next login.\n");
+            return;
+        }
+        err = account_check_password("root", password, NULL);
+        secure_zero(password, sizeof password);
+        if (err != 0 || !vault_is_open()) {
+            kprintf("homes: that didn't open them; they open at the next login.\n");
+            return;
+        }
+    }
+    char where[FILE_PATH_MAX];
+    if (homes_where(where, sizeof where))
+        kprintf("The homes are back: /home is %s.\n", where);
+    else
+        kprintf("homes: the homes are still in memory; the next login looks again.\n");
+}
+
+void shell_recovery_key_reminder(void)
+{
+    if (!vault_root_password_is_recovery_key())
+        return;
+    shell_color(SHELL_RED);
+    kprintf("root's password is still the RECOVERY KEY (a login used it to open the "
+            "homes).\n");
+    shell_color(SHELL_GRAY);
+    kprintf("Choose a new one now with 'passwd'. Until you do, this reminder comes at every "
+            "login.\n\n");
+}
+
 void cmd_homes(const char *args)
 {
     if (!shell_is_root()) {
@@ -256,6 +385,11 @@ void cmd_homes(const char *args)
         setup(words[1]);
     else if (strcmp(words[0], "recovery-key") == 0 && count == 1)
         new_recovery_key();
+    else if (strcmp(words[0], "release") == 0 && count == 1)
+        release();
+    else if (strcmp(words[0], "attach") == 0 && count == 1)
+        attach();
     else
-        kprintf("Usage: homes | homes setup PARTITION | homes recovery-key | homes help\n");
+        kprintf("Usage: homes | homes setup PARTITION | homes recovery-key | homes release |\n"
+                "       homes attach | homes help\n");
 }

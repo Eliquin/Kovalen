@@ -40,7 +40,9 @@
  * come and go under the tests). */
 void logkeep_start(void);
 
-/* The system disk is mounted at `mount` ("/disk") / is leaving. */
+/* The system disk is mounted at `mount` ("/disk") / is leaving. Back at
+ * the same place later in the boot (the encrypted homes after a logout),
+ * this boot's file goes on where it stopped. */
 void logkeep_attach(const char *mount);
 void logkeep_detach(void);
 

@@ -37,6 +37,7 @@
 #include "lib/sha256.h"
 #include "lib/kprintf.h"
 #include "shell/homes_cmds.h"
+#include "fs/diskman.h"
 #include "drivers/timer.h"
 
 #define VAULT_SECTORS  (16u * 2048)        /* 16 MiB */
@@ -302,11 +303,11 @@ KTEST(vault_setup_moves_the_homes_and_logins_open_them)
     KCHECK(vault_has_slot("ktvcarol"));
 
     /* Restart: locked. Alice has no slot yet (made at her next login with
-     * the volume open); a wrong password opens nothing. */
+     * the volume open): told so (K157); a wrong password opens nothing. */
     KCHECK_EQ(restart(), 0);
     KCHECK(vault_scan() && !vault_is_open());
     KCHECK(!homes_where(where, sizeof where) || strcmp(where, VAULT_PATH "/Kovalen/Home") != 0);
-    KCHECK_EQ(account_check_password("ktvalice", "alice pw", NULL), -EACCES);
+    KCHECK_EQ(account_check_password("ktvalice", "alice pw", NULL), -ENOKEY);
     KCHECK_EQ(account_check_password("root", "not it", NULL), -EACCES);
     KCHECK(!vault_is_open());
     struct cred c;
@@ -340,7 +341,10 @@ KTEST(vault_setup_moves_the_homes_and_logins_open_them)
     KCHECK_EQ(account_delete("ktvbob"), 0);
     KCHECK(!vault_has_slot("ktvbob"));
     KCHECK_EQ(restart(), 0);
-    KCHECK_EQ(account_check_password("ktvbob", "bob pw", NULL), -EACCES);
+    /* (-ENOKEY when the "restart" put /home back on a FAT32 disk whose
+     * accounts file still has him: no key, and his password - true.) */
+    int bob_err = account_check_password("ktvbob", "bob pw", NULL);
+    KCHECK(bob_err == -EACCES || bob_err == -ENOKEY);
     KCHECK(!vault_is_open());
 
     /* Wrong passwords: three free, then a wait. */
@@ -645,4 +649,319 @@ KTEST(vault_homes_command_refuses_what_it_must)
     KCHECK(!vault_scan());
     KCHECK(says("recovery-key", "no open encrypted homes"));
     drop_disk(&disk);
+}
+
+/* ------------------------------------------- locking, release, reminder -- */
+
+/* Set up the encrypted homes on the whole of `name` (made here). */
+static struct block_device *vault_on(const char *name, char *recovery)
+{
+    accounts_test_mode(true);
+    if (vault_scan())
+        return NULL;
+    struct block_device *disk = new_disk(name, VAULT_SECTORS);
+    if (disk != NULL && vault_test_setup(name, ROOT_PW, NULL, recovery, NULL, NULL) != 0)
+        drop_disk(&disk);
+    return disk;
+}
+
+/* The test run's own session for root again (kernel.c starts one). */
+static void session_again(void)
+{
+    char home[FILE_PATH_MAX];
+    homes_session_begin("root", UID_ROOT, home);
+}
+
+static bool crypt_device_gone(void)
+{
+    struct block_device *dev = block_get(VAULT_DEVICE);
+    if (dev != NULL)
+        block_put(dev);
+    return dev == NULL;
+}
+
+KTEST(vault_logout_locks_the_volume)
+{
+    char recovery[CRYPT_RECOVERY_TEXT], where[FILE_PATH_MAX];
+    struct block_device *disk = vault_on("ktvault", recovery);
+    secure_zero(recovery, sizeof recovery);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    const struct block_ops *raw = disk->ops;
+    KCHECK_EQ(put(HOME_PATH "/root/locked.txt", "the secret behind the lock"), 0);
+
+    /* The logout locks it: nothing of it is mounted or registered, its
+     * files aren't anywhere, and the disk shows only the header. */
+    homes_session_end();
+    KCHECK(!vault_is_open());
+    KCHECK(vault_present());
+    KCHECK(crypt_device_gone());
+    KCHECK(vfs_mounted_at(VAULT_PATH) == NULL);
+    KCHECK(!homes_where(where, sizeof where));
+    KCHECK_EQ(stat_of(HOME_PATH "/root/locked.txt"), -ENOENT);
+    KCHECK_EQ(stat_of(VAULT_PATH "/Kovalen"), -ENOENT);
+    KCHECK(!disk_shows(disk, raw, "the secret behind the lock"));
+    struct vault_status st;
+    vault_get_status(&st);
+    KCHECK(st.present && !st.open);
+
+    /* The next login needs the password: a wrong one opens nothing. */
+    KCHECK_EQ(account_check_password("root", "not it", NULL), -EACCES);
+    KCHECK(!vault_is_open());
+    KCHECK_EQ(account_check_password("root", ROOT_PW, NULL), 0);
+    KCHECK(vault_is_open());
+    session_again();
+    KCHECK(homes_where(where, sizeof where));
+    KCHECK_STR_EQ(where, VAULT_PATH "/" HOMES_DISK_FOLDER);
+    KCHECK(has(HOME_PATH "/root/locked.txt", "the secret behind the lock"));
+
+    /* A file still open there: it stays open (and /home on it). */
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open(HOME_PATH "/root/locked.txt", FILE_READ, &f), 0);
+    homes_session_end();
+    KCHECK(vault_is_open());
+    KCHECK(homes_where(where, sizeof where));
+    vfs_close(f);
+    session_again();
+    KCHECK(has(HOME_PATH "/root/locked.txt", "the secret behind the lock"));
+    /* ...and the next logout locks it. */
+    homes_session_end();
+    KCHECK(!vault_is_open());
+    KCHECK(crypt_device_gone());
+    KCHECK_EQ(account_check_password("root", ROOT_PW, NULL), 0);
+    session_again();
+    KCHECK(vault_is_open());
+
+    KCHECK_EQ(restart(), 0);
+    drop_disk(&disk);
+    KCHECK(!vault_scan());
+    homes_refresh();
+}
+
+/* A GPT on `name` with one partition: 1 MiB in, `mib` MiB long. */
+static int one_partition(const char *name, uint64_t mib)
+{
+    struct disk_job job;
+    struct disk_request r;
+    memset(&r, 0, sizeof r);
+    r.op = DISK_OP_NEW_TABLE;
+    r.table = DISK_TABLE_GPT;
+    strlcpy(r.disk, name, sizeof r.disk);
+    strlcpy(r.confirm, name, sizeof r.confirm);
+    int err = diskman_run(&r, &job);
+    if (err < 0)
+        return err;
+    memset(&r, 0, sizeof r);
+    r.op = DISK_OP_CREATE;
+    strlcpy(r.disk, name, sizeof r.disk);
+    r.start = 2048;
+    r.sectors = mib * 2048;
+    return diskman_run(&r, &job);
+}
+
+/* A second partition after the first (the repartitioning). */
+static int second_partition(const char *name, uint64_t start_mib, uint64_t mib)
+{
+    struct disk_job job;
+    struct disk_request r;
+    memset(&r, 0, sizeof r);
+    r.op = DISK_OP_CREATE;
+    r.flags = DISK_REQ_UNMOUNT_FIRST;
+    strlcpy(r.disk, name, sizeof r.disk);
+    r.start = start_mib * 2048;
+    r.sectors = mib * 2048;
+    int err = diskman_run(&r, &job);
+    if (err < 0)
+        kprintf("  [disk] %s\n", job.message);
+    return err;
+}
+
+KTEST(homes_release_lets_the_encrypted_disk_be_repartitioned)
+{
+    accounts_test_mode(true);
+    KCHECK(!vault_scan());
+    struct block_device *disk = new_disk("ktvrel", 2 * VAULT_SECTORS);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    char recovery[CRYPT_RECOVERY_TEXT], where[FILE_PATH_MAX], busy[200];
+    KCHECK_EQ(one_partition("ktvrel", 18), 0);
+    int err = vault_test_setup("ktvrelp1", ROOT_PW, NULL, recovery, NULL, NULL);
+    secure_zero(recovery, sizeof recovery);
+    KCHECK_EQ(err, 0);
+    if (err != 0) {
+        block_remove_partitions(disk);
+        drop_disk(&disk);
+        return;
+    }
+    KCHECK_EQ(put(HOME_PATH "/root/kept.txt", "kept through the release"), 0);
+
+    /* In use: its disk can't be repartitioned. */
+    KCHECK_EQ(second_partition("ktvrel", 20, 8), -EBUSY);
+
+    /* Released: in memory, the volume locked and forgotten. */
+    KCHECK(says("release", "Your homes are now in memory; nothing is lost on the disk"));
+    KCHECK(!vault_is_open());
+    KCHECK(!vault_present());
+    KCHECK(crypt_device_gone());
+    KCHECK(homes_released());
+    KCHECK(!homes_where(where, sizeof where));
+    KCHECK_EQ(stat_of(HOME_PATH "/root"), 0);       /* root's home, in memory */
+    KCHECK_EQ(stat_of(HOME_PATH "/root/kept.txt"), -ENOENT);
+    KCHECK(says("", "RELEASED"));
+    KCHECK(says("release", "in memory already"));
+    /* A password check (sudo) works and doesn't open it again. */
+    KCHECK_EQ(account_check_password("root", ROOT_PW, NULL), 0);
+    KCHECK(!vault_is_open());
+
+    /* Now the disk can change. */
+    KCHECK_EQ(second_partition("ktvrel", 20, 8), 0);
+
+    /* `homes attach`: findable again; root's password opens it. */
+    KCHECK_EQ(homes_reattach(), 0);
+    KCHECK(!homes_released());
+    KCHECK(vault_scan());
+    KCHECK_EQ(account_check_password("root", ROOT_PW, NULL), 0);
+    KCHECK(vault_is_open());
+    KCHECK(homes_where(where, sizeof where));
+    KCHECK_STR_EQ(where, VAULT_PATH "/" HOMES_DISK_FOLDER);
+    KCHECK(has(HOME_PATH "/root/kept.txt", "kept through the release"));
+    KCHECK_EQ(homes_reattach(), -EALREADY);
+
+    /* A file open there: refused, nothing changed. */
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open(HOME_PATH "/root/kept.txt", FILE_READ, &f), 0);
+    KCHECK_EQ(homes_release(busy, sizeof busy), -EBUSY);
+    KCHECK(vault_is_open());
+    KCHECK(!homes_released());
+    KCHECK(homes_where(where, sizeof where));
+    vfs_close(f);
+
+    /* Released again; the next login brings it back. */
+    KCHECK_EQ(homes_release(busy, sizeof busy), 0);
+    homes_session_end();
+    KCHECK(!homes_released());
+    KCHECK_EQ(account_check_password("root", ROOT_PW, NULL), 0);
+    KCHECK(vault_is_open());
+    session_again();
+    KCHECK(has(HOME_PATH "/root/kept.txt", "kept through the release"));
+
+    KCHECK_EQ(restart(), 0);
+    block_remove_partitions(disk);
+    drop_disk(&disk);
+    KCHECK(!vault_scan());
+    homes_refresh();
+}
+
+static bool reminded(void)
+{
+    kprintf_capture(said_text, sizeof said_text);
+    shell_recovery_key_reminder();
+    kprintf_capture(NULL, 0);
+    return contains(said_text, "RECOVERY KEY") && contains(said_text, "passwd");
+}
+
+KTEST(vault_recovery_key_login_reminds_root_until_changed)
+{
+    char recovery[CRYPT_RECOVERY_TEXT];
+    struct block_device *disk = vault_on("ktvault", recovery);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    KCHECK(!vault_root_password_is_recovery_key());
+    KCHECK(!reminded());
+
+    /* Root's password forgotten: the recovery key opens it, and is root's
+     * password now - reminded. */
+    KCHECK_EQ(restart(), 0);
+    KCHECK_EQ(account_check_password("root", recovery, NULL), 0);
+    KCHECK(vault_is_open());
+    KCHECK(vault_root_password_is_recovery_key());
+    KCHECK(reminded());
+    /* Every login until it changes, also after a restart (found again by
+     * the recovery slot). */
+    homes_session_end();
+    KCHECK_EQ(account_check_password("root", recovery, NULL), 0);
+    session_again();
+    KCHECK(reminded());
+    KCHECK_EQ(restart(), 0);
+    KCHECK(!vault_root_password_is_recovery_key());
+    KCHECK_EQ(account_check_password("root", recovery, NULL), 0);
+    KCHECK(vault_root_password_is_recovery_key());
+
+    /* Changed: no more reminders. */
+    KCHECK_EQ(account_set_password("root", ROOT_PW), 0);
+    KCHECK(!vault_root_password_is_recovery_key());
+    KCHECK(!reminded());
+    KCHECK_EQ(restart(), 0);
+    KCHECK_EQ(account_check_password("root", ROOT_PW, NULL), 0);
+    KCHECK(!vault_root_password_is_recovery_key());
+    secure_zero(recovery, sizeof recovery);
+
+    KCHECK_EQ(restart(), 0);
+    drop_disk(&disk);
+    KCHECK(!vault_scan());
+    homes_refresh();
+}
+
+/*
+ * K157: an account made before `homes setup` has no key. Locked at every
+ * logout, it couldn't ever open the volume; it is told so (only with its
+ * right password), root's `passwd NAME` makes its key, and from then on
+ * its own login opens the volume.
+ */
+KTEST(vault_account_without_a_key_gets_one_from_root)
+{
+    accounts_test_mode(true);
+    account_delete("ktvdave");
+    uint32_t dave = 0;
+    KCHECK_EQ(account_create("ktvdave", "dave pw", &dave), 0);
+    KCHECK_EQ(homes_create("ktvdave", dave), 0);
+    char recovery[CRYPT_RECOVERY_TEXT];
+    struct block_device *disk = vault_on("ktvault", recovery);
+    secure_zero(recovery, sizeof recovery);
+    KCHECK(disk != NULL);
+    if (disk == NULL) {
+        account_delete("ktvdave");
+        return;
+    }
+    KCHECK(!vault_has_slot("ktvdave"));
+    /* `homes` names him, and says what to do. */
+    KCHECK(says("", "These accounts can't open the encrypted homes yet: "));
+    KCHECK(says("", "ktvdave"));
+    KCHECK(says("", "Set a new password for each\nwith 'passwd "));
+
+    /* Locked: told he has no key - with his password only. */
+    homes_session_end();
+    KCHECK(!vault_is_open());
+    KCHECK_EQ(account_check_password("ktvdave", "dave pw", NULL), -ENOKEY);
+    KCHECK_EQ(account_check_password("ktvdave", "a guess", NULL), -EACCES);
+    KCHECK_EQ(account_check_password("ktvnobody", "dave pw", NULL), -EACCES);
+    KCHECK(!vault_is_open());
+
+    /* Root logs in and sets his password: his key is made. */
+    KCHECK_EQ(restart(), 0);                  /* (the waits forgotten) */
+    KCHECK_EQ(account_check_password("root", ROOT_PW, NULL), 0);
+    session_again();
+    KCHECK(vault_is_open());
+    KCHECK_EQ(account_set_password("ktvdave", "dave new"), 0);
+    KCHECK(vault_has_slot("ktvdave"));
+    const char *text = said("");
+    KCHECK(contains(text, "Who opens it with their password: root ktvdave"));
+    KCHECK(!contains(text, "ktvdave.") && !contains(text, "ktvdave,"));
+
+    /* Root logs out; Dave's login opens the volume. */
+    homes_session_end();
+    KCHECK(!vault_is_open());
+    KCHECK_EQ(account_check_password("ktvdave", "dave new", NULL), 0);
+    KCHECK(vault_is_open());
+    session_again();
+
+    KCHECK_EQ(account_delete("ktvdave"), 0);
+    KCHECK_EQ(restart(), 0);
+    drop_disk(&disk);
+    KCHECK(!vault_scan());
+    homes_refresh();
+    homes_delete_tree(HOME_PATH "/ktvdave");
 }

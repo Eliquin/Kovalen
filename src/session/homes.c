@@ -5,6 +5,7 @@
  *   ram        the RAM filesystem mounted at /home, or NULL
  *   disk       the filesystem /home is bound to, or NULL
  *   in_session someone is logged in: /home stays where it is
+ *   released   `homes release`: /home is in RAM until the session ends
  * After homes_init() exactly one of ram/disk is set (unless memory ran
  * out: then there is no /home, and logging in says so).
  *
@@ -19,6 +20,7 @@
 #include "session/vault.h"
 #include "boot/boot_info.h"
 #include "proc/accounts.h"
+#include "proc/process.h"
 #include "fs/vfs.h"
 #include "sync/mutex.h"
 #include "mm/kheap.h"
@@ -41,6 +43,7 @@ static bool owned;                      /* `disk` keeps owners (ext4: the
                                          * encrypted homes): homes are
                                          * given to their accounts     */
 static char session_name[64];           /* who is logged in            */
+static bool released;                   /* homes_release: RAM until logout */
 
 /* ------------------------------------------------------------ helpers -- */
 
@@ -460,7 +463,167 @@ static void rebind_config_locked(void)
         config_bound = true;
 }
 
+/* homes_lock held: /home (and /config) leave the disk for RAM, whatever
+ * disks there are; the logged-in person's home is made there. */
+static int to_memory_locked(void)
+{
+    int err = disk != NULL ? leave_locked() : 0;
+    if (err < 0)
+        return err;
+    err = use_ram();
+    if (err == 0 && session_name[0] != '\0')
+        homes_create_locked_name(session_name);
+    rebind_config_locked();
+    return err;
+}
+
+/*
+ * The programs with a file open on `fs` (or started from a file there):
+ * "notepad (12), files (14)" into out. How many.
+ */
+static size_t holders(struct filesystem *fs, char *out, size_t size)
+{
+    struct process_entry *list = kmalloc(sizeof *list * 64);
+    size_t found = 0, used = 0;
+    if (size > 0)
+        out[0] = '\0';
+    if (list == NULL)
+        return 0;
+    int64_t after = 0;
+    for (;;) {
+        size_t count = process_list(list, 64, after);
+        for (size_t i = 0; i < count; i++) {
+            after = list[i].pid;
+            struct process *p = process_find(list[i].pid);
+            if (p == NULL)
+                continue;
+            bool holds = false;
+            uint64_t flags = spin_lock_irqsave(&p->handles.lock);
+            for (size_t h = 0; h < HANDLE_TABLE_SIZE && !holds; h++) {
+                struct kobject *o = p->handles.slots[h].object;
+                holds = o != NULL && o->type == KOBJECT_FILE &&
+                        ((struct vfs_file *)o)->fs == fs;
+            }
+            spin_unlock_irqrestore(&p->handles.lock, flags);
+            if (!holds) {
+                mutex_lock(&p->memory_lock);
+                holds = p->image_file != NULL && p->image_file->fs == fs;
+                mutex_unlock(&p->memory_lock);
+            }
+            process_put(p);
+            if (!holds)
+                continue;
+            found++;
+            if (used < size) {
+                int n = ksnprintf(out + used, size - used, "%s%s (%ld)", found > 1 ? ", " : "",
+                                  list[i].name, list[i].pid);
+                used += n > 0 ? (size_t)n : 0;
+            }
+        }
+        if (count < 64)
+            break;
+    }
+    kfree(list);
+    return found;
+}
+
 /* -------------------------------------------------------------- API -- */
+
+int homes_to_memory(void)
+{
+    bool switched;
+    struct cred old = become_root(&switched);
+    mutex_lock(&homes_lock);
+    int err = to_memory_locked();
+    mutex_unlock(&homes_lock);
+    restore(switched, old);
+    return err;
+}
+
+int homes_release(char *busy, size_t size)
+{
+    if (size > 0)
+        busy[0] = '\0';
+    bool switched;
+    struct cred old = become_root(&switched);
+    mutex_lock(&homes_lock);
+    struct filesystem *fs = disk;
+    bool encrypted = owned;
+    int err = fs == NULL ? -ENOENT : 0;
+    if (err == 0 && holders(fs, busy, size) > 0)
+        err = -EBUSY;
+    if (err == 0) {
+        /* Everything onto the disk first. */
+        vfs_sync_all();
+        if (!encrypted)
+            err = to_memory_locked();
+    }
+    if (err == 0)
+        released = true;
+    mutex_unlock(&homes_lock);
+    if (err == 0 && encrypted) {
+        err = vault_lock(true);         /* (it calls homes_to_memory) */
+        if (err < 0) {
+            holders(fs, busy, size);    /* (may be empty: a kernel's file) */
+            mutex_lock(&homes_lock);
+            released = false;
+            mutex_unlock(&homes_lock);
+        }
+    }
+    if (err == 0)
+        klog_info("Homes: released: /home and /config are in memory until the next login");
+    vfs_sync_all();
+    restore(switched, old);
+    return err;
+}
+
+bool homes_released(void)
+{
+    mutex_lock(&homes_lock);
+    bool r = released;
+    mutex_unlock(&homes_lock);
+    return r;
+}
+
+int homes_reattach(void)
+{
+    vault_look_again();
+    bool switched;
+    struct cred old = become_root(&switched);
+    mutex_lock(&homes_lock);
+    int err = 0;
+    if (!released) {
+        err = -EALREADY;
+    } else if (vault_scan()) {
+        /* Encrypted: the password opens it (vault_before_password_check
+         * moves /home onto it, even in a session). */
+        released = false;
+    } else {
+        struct filesystem *fs = NULL;
+        char mount[FILE_PATH_MAX];
+        fs = find_disk(mount);
+        if (fs == NULL) {
+            err = -ENOENT;
+        } else {
+            err = ram != NULL ? leave_locked() : 0;
+            if (err == 0)
+                err = use_disk(fs, mount);
+            if (err < 0 && disk == NULL)
+                use_ram();
+            if (session_name[0] != '\0')
+                homes_create_locked_name(session_name);
+            rebind_config_locked();
+            if (err == 0)
+                released = false;
+        }
+    }
+    bool on_disk = disk != NULL;
+    mutex_unlock(&homes_lock);
+    if (on_disk)
+        accounts_reload();
+    restore(switched, old);
+    return err;
+}
 
 int homes_use_vault_now(void)
 {
@@ -668,7 +831,23 @@ void homes_session_end(void)
     }
     in_session = false;
     session_name[0] = '\0';
+    bool was_released = released;
+    released = false;
+    bool encrypted = disk != NULL && owned;
     mutex_unlock(&homes_lock);
+    if (was_released)
+        vault_look_again();             /* the next login finds it again */
+    /* Encrypted homes: locked until the next login (vault.h). */
+    if (encrypted && vault_lock(false) < 0) {
+        char busy[160];
+        mutex_lock(&homes_lock);
+        struct filesystem *fs = disk;
+        size_t n = fs != NULL ? holders(fs, busy, sizeof busy) : 0;
+        mutex_unlock(&homes_lock);
+        klog_warn("Homes: the encrypted homes stay open after the logout: %s%s", n > 0 ?
+                  "files are open there - " : "something still uses them",
+                  n > 0 ? busy : "");
+    }
     restore(switched, old);
 }
 

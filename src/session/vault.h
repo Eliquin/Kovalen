@@ -39,11 +39,25 @@
  * recovery key as the password; root's password becomes that key (change
  * it with passwd).
  *
- * THE KEY IN MEMORY
- * Open, the volume's key schedule is in the kernel's memory (block/crypt.c)
- * until the power goes: storage_shutdown wipes it after the last write.
- * Logging out does not close it (the files stay protected by their
- * owners and the private homes while Kovalen runs).
+ * The recovery key stays root's password until root chooses another:
+ * vault_root_password_is_recovery_key says so (the console's login, the
+ * shell and the login screen remind root at every login until then).
+ *
+ * THE KEY IN MEMORY: LOCKED AT LOGOUT
+ * Open, the volume's key schedule is in the kernel's memory
+ * (block/crypt.c). When the session ends (homes_session_end), the volume
+ * is LOCKED (vault_lock): /home and /config go into memory, the security
+ * store and the kernel's log are written and detached (as at shutdown:
+ * events wait in memory until the next login), the ext4 inside is synced
+ * and unmounted, the volume closed - its key schedules overwritten, its
+ * cached sectors zeroed - so the next login needs a password again. If a
+ * program still has a file open there, it stays open (logged) and is
+ * locked at the next logout. At power-off storage_shutdown wipes the key
+ * after the last write. `homes release` locks it too, and forgets where
+ * it is until the next login (its disk may be repartitioned meanwhile).
+ * What is not wiped: memory the ext4 driver freed at the unmount (heap
+ * blocks are not cleared), and the account service's table (names and
+ * salted hashes, as at boot).
  *
  * WHAT IS NOT ENCRYPTED
  * The volume's header (salts, wrapped keys, iterations; a salted hash per
@@ -132,8 +146,25 @@ struct vault_status {
     uint32_t failures;                  /* wrong passwords since the last right one */
 };
 void vault_get_status(struct vault_status *out);
+/* Locked, and `name` has no slot in its header (K157: an account that
+ * existed before `homes setup` and hasn't been given one). */
+bool vault_locked_without_key(const char *name);
 /* Has `name` a key slot? (Open volume only.) */
 bool vault_has_slot(const char *name);
+
+/*
+ * Lock the volume (see THE KEY IN MEMORY): /home into memory, /vault
+ * unmounted, the volume closed and its keys wiped. `forget`: and don't
+ * look for it again until vault_look_again (homes release). 0 (also when
+ * it wasn't open), or -EBUSY: files are open there; it stays open and
+ * /home stays on it.
+ */
+int  vault_lock(bool forget);
+void vault_look_again(void);
+
+/* Is root's password the recovery key (a login used it, and root has not
+ * chosen a new one since)? Known once root has logged in this boot. */
+bool vault_root_password_is_recovery_key(void);
 
 /* At power-off (storage_shutdown), after everything is written. */
 void vault_shutdown(void);
