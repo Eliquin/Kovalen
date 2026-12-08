@@ -25,10 +25,10 @@
  *
  * WHICH FILE
  * A cache belongs to a FILE, not to one open of it: it is found by
- * (file system, the driver's node) - FAT, ramfs and bootfs give every open
- * of one file the same node. (exFAT and NTFS give each open its own node;
- * they are read-only, so separate caches there can never disagree, they
- * only share less.) A cache exists while something uses it: a mapping
+ * (file system, the driver's node) - FAT, exFAT, ramfs and bootfs give
+ * every open of one file the same node. (NTFS gives each open its own
+ * node; it is read-only, so separate caches there can never disagree,
+ * they only share less.) A cache exists while something uses it: a mapping
  * (each holds a reference), a read or write in progress, a futex key. It
  * keeps one open of the file to fill pages from (the "reader") and, once a
  * writable shared mapping exists, one to write back through (the

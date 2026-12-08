@@ -638,8 +638,8 @@ int vfs_unmount_all(void)
  * One entry per file that is open for writing or is a running program's
  * image: count > 0 is the number of opens that write it, count < 0 the
  * number of programs running from it. Files are told apart like the page
- * cache does (fs, node: every open of a FAT, ramfs or bootfs file has the
- * same node; exFAT and NTFS are read-only and never listed).
+ * cache does (fs, node: every open of a FAT, exFAT, ramfs or bootfs file
+ * has the same node; NTFS is read-only and never listed).
  */
 #define WRITE_ACCESS_MAX 256
 
