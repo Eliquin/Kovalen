@@ -100,9 +100,10 @@ void storage_lock(void);
 void storage_unlock(void);
 int  storage_mount_locked(struct block_device *dev, char *path_out);
 int  storage_unmount_locked(const char *path);
-/* The file system on `dev`: "FAT32", "NTFS", "exFAT" or NULL. *writable
- * (may be NULL): Kovalen can write that kind (FAT32, exFAT; an exFAT
- * volume may still mount read-only - fs/exfat.h). Reads the disk. */
+/* The file system on `dev`: "FAT32", "NTFS", "exFAT", "ext4" or NULL. *writable
+ * (may be NULL): Kovalen can write that kind (FAT32, exFAT, ext4; an exFAT
+ * or ext4 volume may still mount read-only - fs/exfat.h, fs/ext4.h).
+ * Reads the disk. */
 const char *storage_kind(struct block_device *dev, bool *writable);
 /* A USB drive or one of its partitions? */
 bool storage_removable(const struct block_device *dev);

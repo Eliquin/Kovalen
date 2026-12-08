@@ -159,8 +159,12 @@ static uint32_t exfat_serial(struct block_device *dev) { return boot_serial(dev,
  * The filesystems we know, in the order we try them. FAT32 and exFAT
  * (USB drives, SD cards) are read and written - on devices that allow
  * writing at all, and exFAT only when the volume is one its driver fully
- * understands (fs/exfat.h); NTFS (Windows' disks) and ext4 (Linux's, for
- * now) are read-only, so nothing here can damage their data.
+ * understands (fs/exfat.h). ext4 (Linux's) is read and written the same
+ * way: only on devices that allow writing, and only when its driver fully
+ * understands the volume - ext2, ext3, a volume with errors or a journal
+ * it can't use, or a feature it doesn't know stays read-only, and the
+ * driver says why (fs/ext4.h). NTFS (Windows' disks) is read-only, so
+ * nothing here can damage its data.
  *
  * ext4 comes last: the others are recognised by a signature in the first
  * sector, which formatting always writes, while ext4's is two bytes at
@@ -181,7 +185,7 @@ static const struct {
     [KIND_FAT32] = { "FAT32", "fat32", true, fat_probe, fat_mount, fat_serial },
     [KIND_NTFS] = { "NTFS", "ntfs", false, ntfs_probe, ntfs_mount, ntfs_serial },
     [KIND_EXFAT] = { "exFAT", "exfat", true, exfat_probe, exfat_mount, exfat_serial },
-    [KIND_EXT4] = { "ext4", "ext4", false, ext4_probe, ext4_mount, ext4_volume_serial },
+    [KIND_EXT4] = { "ext4", "ext4", true, ext4_probe, ext4_mount, ext4_volume_serial },
 };
 
 /* Which kind the device holds, or NULL. */
@@ -399,8 +403,8 @@ static void automount_locked(void)
         }
         struct fs_info info;
         bool have_info = vfs_statfs(path, &info) == 0;
-        /* NTFS and ext4 never write; exFAT may have stayed read-only (it
-         * logs why). */
+        /* NTFS never writes; exFAT and ext4 may have stayed read-only (they
+         * log why). */
         bool ro = dev->read_only || !kinds[kind].writable || (have_info && info.read_only);
         const char *access = ro ? ", read-only" : "";
         if (have_info)
@@ -467,7 +471,7 @@ const char *storage_kind(struct block_device *dev, bool *writable)
     size_t index = 0;
     const char *name = kind_of(dev, &index);
     if (writable != NULL)
-        *writable = name != NULL && kinds[index].writable;  /* FAT32, exFAT */
+        *writable = name != NULL && kinds[index].writable;  /* FAT32, exFAT, ext4 */
     return name;
 }
 

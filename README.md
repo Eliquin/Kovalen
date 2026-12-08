@@ -250,15 +250,23 @@ understand all of it.
   and exFAT volumes there - exFAT with files bigger than 4 GB, so a
   film fits; NTFS is never written. An exFAT volume that uses TexFAT,
   has unknown flags or a bad checksum, or was not unmounted cleanly
-  stays read-only, and the kernel log says why.) **Linux disks** too,
-  read-only: **ext4** (and ext2, ext3) as Linux's `mkfs.ext4` makes it
-  today - checksums checked, big folders, files over 4 GB, sparse files,
-  symbolic and hard links - with Linux's owners, groups and permissions
-  shown exactly as stored (Linux's user numbers, which need not match
-  Kovalen's accounts). Nothing on them is ever written, not even the
-  mount count. A Linux disk that was not shut down cleanly (its journal
-  still holds changes) is not mounted: let Linux check it (`e2fsck`)
-  first. Which volume is mounted where is up to the disk service
+  stays read-only, and the kernel log says why.) **Linux disks** too:
+  **ext4** as Linux's `mkfs.ext4` makes it today is read and **written**
+  (on devices that may be written, as above) - checksums checked and
+  kept, big folders, files over 4 GB, sparse files, symbolic and hard
+  links, Linux's owners, groups and permissions exactly as stored
+  (Linux's user numbers, which need not match Kovalen's accounts). Every
+  change goes through ext4's **journal** first (jbd2, as Linux writes
+  it; file data before the metadata that points at it, like Linux's
+  data=ordered), so a power cut leaves the volume as it was before or
+  after a change, never half-way: the next mount, by Kovalen or Linux,
+  replays the journal, and Linux's `e2fsck` finds it clean. ext2, ext3,
+  a volume Linux marked as having errors, a damaged journal or one with
+  features Kovalen doesn't know, and a few rare features (quotas,
+  bigalloc, ...) stay read-only, and the kernel log and the shell say
+  why. `format --ext4 sata1` makes a new ext4 volume, and `fsck` checks
+  one (it only looks; repairs are Linux's `e2fsck`). Which volume is
+  mounted where is up to the disk service
   `diskk`: root can give a stick, by its serial number, its own folder
   (`/backup`), make it read-only or keep it from being mounted by itself
   (`/home/root/Settings/disks.conf`; docs/SERVICES.md section 15).
@@ -561,7 +569,7 @@ src/
                       and CCMP
   input/              the input hub, keyboard layouts, keys -> console text
   block/              disks: the block cache, partitions, RAM disks
-  fs/                 files: the VFS, FAT32, exFAT, NTFS and ext4 (read-only),
+  fs/                 files: the VFS, FAT32, exFAT, ext4, NTFS (read-only),
                       ramfs (/tmp), bootfs (/bin, /res),
   mm/                 memory management
   sync/               locks
@@ -683,6 +691,9 @@ Read the files in the order the computer runs them:
 | 81 | `src/fs/ntfs.c` | **NTFS:** the MFT, attributes and run lists, fixups, B-tree folders, LZNT1 compression |
 | 82 | `src/fs/exfat.c` | **exFAT:** FAT's successor - entry sets, checksums, name hashes, "no FAT chain" files and turning them into chains, 64-bit sizes and ValidDataLength, the order of writes and the VolumeDirty flag |
 | 82a | `src/fs/ext4.c` | **ext4 (reading):** superblock, groups and inodes, extent trees and ext2's block maps, folders with an htree read in order, inline data, CRC-32C on every piece of metadata, and what a hostile disk can't make it do |
+| 82b | `src/fs/ext4_journal.c` | **A journal (jbd2):** transactions, descriptor, revoke and commit blocks, replaying after a crash in three passes, checkpointing, and why data is written before the metadata that points at it |
+| 82c | `src/fs/ext4_alloc.c`, `ext4_write.c` | **ext4 (writing):** bitmaps and free counts, growing and splitting an extent tree, folders and their checksum tails, renames and link counts, the orphan list for files deleted while open |
+| 82d | `src/fs/ext4_mkfs.c`, `ext4_fsck.c` | **Making and checking ext4:** the layout of a new volume (groups, backups, the journal), and checking that every block is owned once |
 | 83 | `user/programs/files/menu.c`, `properties.c` | **Right-click menus and Properties:** one function that measures, draws and hit-tests; counting a huge folder without freezing the window; showing only what the kernel would allow |
 | 84 | `src/proc/terminal.h`, `terminal.c` | **Terminals:** a pseudo-terminal - two rings, a foreground of its own, hanging up when the window closes |
 | 85 | `src/shell/common.h` (`struct shell_session`), `shell.c` (`shell_terminal_main`) | Many shells at once: everything a shell remembers moved into a session; where `kprintf` goes (`src/lib/kprintf.c`) |
@@ -1371,8 +1382,16 @@ SATA disk holds four Linux volumes made by Linux's own `mke2fs` and
 ext2 and ext4 with 1 KiB blocks, with a folder of 600 names (an htree), a
 5 GiB sparse file, a file in 300 pieces, space set aside but never
 written, links of every kind, a FIFO and odd owners; every file must read
-back with the SHA-256 its MANIFEST.txt gives, and afterwards the disk must
-be byte for byte as it was (needs `e2fsprogs` and `gdisk`). Inside Kovalen, `run filetest /disk`
+back with the SHA-256 its MANIFEST.txt gives. Then the kernel writes to
+the three ext4 ones (a copy of the disk: the one Linux made stays as it
+was) - folders, files, a file grown past 4 GiB, the htree folder, an
+extent tree cut, a rename, a symbolic link, chmod - and afterwards Linux's
+`e2fsck -fn` must find every volume clean and `debugfs` must read what
+Kovalen wrote (needs `e2fsprogs` and `gdisk`). `make ext4-host-check`
+runs the ext4 driver on the host against `e2fsck`: every operation on
+new volumes, the same changes to Linux-made volumes, and a workload cut
+off by a "power cut" at many places, after which both Kovalen's and
+Linux's journal replay must leave a clean volume. Inside Kovalen, `run filetest /disk`
 tests the file system calls on the disk from a user program.
 
 The disk manager gets two more SATA disks of its own. Kernel tests make a

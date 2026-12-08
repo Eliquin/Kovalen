@@ -586,9 +586,9 @@ static const struct command commands[] = {
       "copy a whole (dying) disk into a file, with a map of bad sectors: "
       "'image usb0 /disk1/usb0.img'; 'image --resume ...' continues", NULL },
     { "fsck",     cmd_fsck,     CAT_DISKS,    ROOT,
-      "check a FAT32 or exFAT volume: 'fsck [/disk|usb0p1] [repair]'", NULL },
+      "check a FAT32, exFAT or ext4 volume: 'fsck [/disk|usb0p1] [repair]'", NULL },
     { "format",   cmd_format,   CAT_DISKS,    ROOT,
-      "erase a disk and make it FAT32: 'format sata1 [LABEL]'", NULL },
+      "erase a disk and make it FAT32 (or ext4): 'format [--ext4] sata1 [LABEL]'", NULL },
     { "disk",     cmd_disk,     CAT_DISKS,    ROOT,
       "partitions: 'disk show usb0', 'disk create usb0 2G', 'disk delete usb0p2', 'disk help'",
       NULL },
