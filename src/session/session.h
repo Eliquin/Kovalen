@@ -141,6 +141,10 @@ void session_test_forget(void);
 /* Tests only: SESSION_DESKTOP starts argv[0] with these arguments instead
  * of the desktop (NULL: the desktop again). `argv` must outlive its use. */
 void session_test_desktop(const char *const *argv, size_t argc);
+/* ...and for the login screen (NULL: the real one again). */
+void session_test_login_program(const char *const *argv, size_t argc);
+/* The login screen's pid once it drew its first frame, else 0. */
+int64_t session_test_login_shown(void);
 
 /* SYS_LOGIN (abi/syscall.h). */
 int64_t session_sys_login(uint32_t op, const char *name, const char *password,

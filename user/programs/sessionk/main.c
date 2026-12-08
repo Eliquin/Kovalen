@@ -73,6 +73,34 @@ static void wait_ended(int handle)
         reap();
 }
 
+/*
+ * Wait for the login screen behind `handle` (process `pid`, started at
+ * `started`) to end. It must draw its first frame within the deadline,
+ * like the desktop must say "ready": a login screen that hangs before it
+ * shows anything would leave a blank screen nobody can log in from. Then
+ * it is ended, and true is returned (a broken start). Once it has shown
+ * itself it may wait for a person as long as it takes.
+ */
+static bool wait_login(int handle, int64_t pid, uint64_t started)
+{
+    for (;;) {
+        if (ended_within(handle, 250))
+            return false;
+        reap();
+        if (get_info() == 0 && (info.flags & SESSION_LOGIN_SHOWN) && info.login_pid == pid)
+            break;
+        if (uptime_ms() - started >= ready_deadline_ms) {
+            printf("the login screen (process %ld) showed nothing within %lu ms; ending it\n",
+                   (long)pid, (unsigned long)ready_deadline_ms);
+            process_end(pid);
+            wait_ended(handle);
+            return true;
+        }
+    }
+    wait_ended(handle);
+    return false;
+}
+
 /* The console, and wait for it (again after a signal). */
 static long console(unsigned mode, const char *message)
 {
@@ -234,9 +262,14 @@ static void recover(void)
     }
     if (info.flags & SESSION_LOGIN_RUNNING) {
         printf("picking up: the login screen (process %ld)\n", (long)info.login_pid);
-        int h = process_open(info.login_pid);
+        int64_t pid = info.login_pid;
+        int h = process_open(pid);
+        struct process_status st;
         if (h >= 0) {
-            wait_ended(h);
+            uint64_t started = uptime_ms();
+            if (process_status(h, &st) == 0)
+                started = st.start_ms;
+            wait_login(h, pid, started);
             handle_close(h);
         }
         reap();
@@ -282,8 +315,11 @@ __attribute__((noreturn)) static void run(void)
             if (h < 0) {
                 printf("can't start the login screen: %s\n", error_name((int)h));
             } else {
-                wait_ended((int)h);
                 struct process_status st;
+                memset(&st, 0, sizeof st);
+                process_status((int)h, &st);
+                uint64_t started = uptime_ms();
+                bool hung = wait_login((int)h, st.pid, started);
                 memset(&st, 0, sizeof st);
                 process_status((int)h, &st);
                 handle_close((int)h);
@@ -293,7 +329,7 @@ __attribute__((noreturn)) static void run(void)
                     continue;           /* their session: above */
                 char how[64];
                 describe_exit_code(st.exit_code, how, sizeof how);
-                broken = EXIT_IS_CRASH(st.exit_code);
+                broken = hung || EXIT_IS_CRASH(st.exit_code);
                 printf("the login screen ended without a login (%s)\n", how);
             }
             switch (sessionk_login_ended(&login, broken, uptime_ms())) {

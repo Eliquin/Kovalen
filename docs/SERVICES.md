@@ -257,7 +257,11 @@ manager, at most 3 times in 60 s, then the session goes on at the console
 with the reason on the screen; a desktop that has not said ready within
 its start deadline (30 s) is stopped and counted as a failed start; the
 login screen is restarted the same way, and if it keeps failing the login
-is at the console from then on. Each decision is one log line
+is at the console from then on. The login screen has the same 30 s
+deadline for its first frame (the kernel sees it and reports
+`SESSION_LOGIN_SHOWN` in `SESSION_INFO`): one that hangs before it shows
+anything is ended and counted as broken, so a blank screen can't last.
+Once shown it may wait for a person as long as it takes. Each decision is one log line
 (`sessionk: the desktop (process N) crashed: ...; restarting it`).
 
 **Startup apps.** `SYS_LOGIN LOGIN_READY` answers `LOGIN_READY_FIRST`

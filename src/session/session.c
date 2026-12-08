@@ -58,6 +58,7 @@ static char        user_name[ACCOUNT_NAME_MAX];
 static char        user_home[FILE_PATH_MAX];
 static char        last_name[ACCOUNT_NAME_MAX];
 static int64_t     login_pid;               /* the login screen; 0: none   */
+static bool        login_shown;             /* ...and it drew a frame       */
 static bool        pending;                 /* it logged someone in        */
 static struct cred pending_cred;
 static bool        pending_unsaved;         /* ...after a change not saved */
@@ -296,8 +297,10 @@ void session_frame_shown(int64_t pid)
 {
     if (pid == 0)
         return;
-    if (pid == __atomic_load_n(&login_pid, __ATOMIC_ACQUIRE))
+    if (pid == __atomic_load_n(&login_pid, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&login_shown, true, __ATOMIC_RELEASE);
         boot_step_reached(BOOT_STEP_LOGIN_SHOWN);
+    }
     else if (pid == __atomic_load_n(&desktop_pid, __ATOMIC_ACQUIRE))
         boot_step_reached(BOOT_STEP_DESKTOP_FRAME);
 }
@@ -903,6 +906,8 @@ static int64_t info_op(uint64_t out)
     if (login_pid != 0) {
         info.flags |= SESSION_LOGIN_RUNNING;
         info.login_pid = login_pid;
+        if (__atomic_load_n(&login_shown, __ATOMIC_ACQUIRE))
+            info.flags |= SESSION_LOGIN_SHOWN;
     }
     if (desktop_pid != 0) {
         info.flags |= SESSION_DESKTOP_RUNNING;
@@ -944,6 +949,23 @@ void session_test_desktop(const char *const *argv, size_t argc)
     test_desktop_argc = argc;
 }
 
+static const char *const *test_login_argv;
+static size_t test_login_argc;
+
+void session_test_login_program(const char *const *argv, size_t argc)
+{
+    test_login_argv = argv;
+    test_login_argc = argc;
+}
+
+int64_t session_test_login_shown(void)
+{
+    uint64_t flags = spin_lock_irqsave(&state_lock);
+    int64_t pid = __atomic_load_n(&login_shown, __ATOMIC_ACQUIRE) ? login_pid : 0;
+    spin_unlock_irqrestore(&state_lock, flags);
+    return pid;
+}
+
 /* In a group of its own: initk ending or restarting sessionk's group
  * must not end the person's desktop with it. */
 static int64_t spawn_for_manager(struct process *me, const char *program, const char *cwd,
@@ -955,6 +977,10 @@ static int64_t spawn_for_manager(struct process *me, const char *program, const 
     if (strcmp(program, DESKTOP_PROGRAM) == 0 && test_desktop_argv != NULL) {
         argv = test_desktop_argv;
         argc = test_desktop_argc;
+        program = argv[0];
+    } else if (strcmp(program, LOGIN_PROGRAM) == 0 && test_login_argv != NULL) {
+        argv = test_login_argv;
+        argc = test_login_argc;
         program = argv[0];
     }
     struct process *p;
@@ -977,8 +1003,10 @@ static int64_t login_screen_op(struct process *me)
 {
     uint64_t flags = spin_lock_irqsave(&state_lock);
     int64_t err = rescue ? -EBUSY : logged_in || busy_locked() ? -EBUSY : 0;
-    if (err == 0)
+    if (err == 0) {
         pending = pending_unsaved = false;
+        __atomic_store_n(&login_shown, false, __ATOMIC_RELEASE);
+    }
     spin_unlock_irqrestore(&state_lock, flags);
     if (err < 0)
         return err;
@@ -1198,6 +1226,7 @@ void session_test_forget(void)
     memset(&user_cred, 0, sizeof user_cred);
     user_name[0] = user_home[0] = '\0';
     login_pid = desktop_pid = 0;
+    login_shown = false;
     manager_pid = 0;
     desktop_ready_ms = 0;
     rescue = false;

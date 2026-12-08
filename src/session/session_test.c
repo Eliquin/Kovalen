@@ -78,16 +78,19 @@ struct run {
 /* sessionk as the session manager, with ktuser logged in and `desktop`
  * standing in for the desktop, until it hands the person to the console
  * (or `limit_ms`). `poke`, if not NULL, runs meanwhile in this thread. */
-static struct run run_sessionk(const char *const *desktop, size_t desktop_argc,
-                               const char *deadline, void (*poke)(struct run *))
+static struct run run_manager(bool logged_in, const char *const *desktop, size_t desktop_argc,
+                              const char *const *login, size_t login_argc,
+                              const char *deadline, void (*poke)(struct run *))
 {
     struct run r = { -1, 0, 0 };
     console_mode = 0;
     console_text[0] = '\0';
     console_calls = 0;
     session_test_forget();
-    session_test_login("ktuser", (struct cred){ UID_USER, UID_USER });
+    if (logged_in)
+        session_test_login("ktuser", (struct cred){ UID_USER, UID_USER });
     session_test_desktop(desktop, desktop_argc);
+    session_test_login_program(login, login_argc);
     session_test_console_runner(record_console);
 
     const char *argv[] = { "sessionk", "--once", "--ready-deadline", deadline };
@@ -109,9 +112,66 @@ static struct run run_sessionk(const char *const *desktop, size_t desktop_argc,
 
     session_test_console_runner(NULL);
     session_test_desktop(NULL, 0);
+    session_test_login_program(NULL, 0);
     session_test_forget();
     process_set_foreground(0);
     return r;
+}
+
+static struct run run_sessionk(const char *const *desktop, size_t desktop_argc,
+                               const char *deadline, void (*poke)(struct run *))
+{
+    return run_manager(true, desktop, desktop_argc, NULL, 0, deadline, poke);
+}
+
+KTEST(sessionk_ends_a_login_screen_that_never_shows_itself)
+{
+    /* spin never draws: a login screen hung before its first frame
+     * leaves a blank screen. Ended at the deadline, tried again, and
+     * after the third the login is at the console. */
+    static const char *const hang[] = { "spin" };
+    struct run r = run_manager(false, NULL, 0, hang, 1, "300", NULL);
+    KCHECK_EQ(r.exit_code, 0);
+    KCHECK_EQ(console_calls, 1);
+    KCHECK_EQ(console_mode, SESSION_CONSOLE_LOGIN);
+    KCHECK(r.took_ms >= 300 * 3);
+    KCHECK(r.took_ms < 15000);
+}
+
+static bool running(int64_t pid)
+{
+    static struct process_entry list[64];
+    size_t count = process_list(list, 64, 0);
+    for (size_t i = 0; i < count; i++)
+        if (list[i].pid == pid)
+            return list[i].state == PROCESS_ENTRY_RUNNING;
+    return false;
+}
+
+static int64_t shown_pid;
+static bool shown_kept;
+
+/* The real login screen: once shown it may wait past the deadline. */
+static void watch_the_login(struct run *r)
+{
+    uint64_t start = timer_uptime_ms();
+    for (int i = 0; i < 1000 && (shown_pid = session_test_login_shown()) == 0; i++)
+        thread_sleep_ms(10);
+    while (timer_uptime_ms() - start < 3000)
+        thread_sleep_ms(50);
+    shown_kept = shown_pid != 0 && running(shown_pid) && session_test_login_shown() == shown_pid;
+    process_end(NULL, r->pid);          /* sessionk; then the login screen */
+    if (shown_pid != 0)
+        process_end(NULL, shown_pid);
+}
+
+KTEST(sessionk_lets_a_shown_login_screen_wait)
+{
+    shown_pid = 0;
+    shown_kept = false;
+    run_manager(false, NULL, 0, NULL, 0, "1500", watch_the_login);
+    KCHECK(shown_pid > 0);
+    KCHECK(shown_kept);
 }
 
 KTEST(sessionk_gives_up_on_a_desktop_that_keeps_crashing)

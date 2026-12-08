@@ -84,6 +84,7 @@
 #define SESSION_LOGOUT_REQUESTED (1u << 4)  /* `logout`, Start > Log out        */
 #define SESSION_CONSOLE_RUNNING  (1u << 5)  /* the console thread runs a session */
 #define SESSION_RESCUE           (1u << 6)  /* the rescue console has the screen */
+#define SESSION_LOGIN_SHOWN      (1u << 7)  /* the login screen drew its first frame */
 
 #define SESSION_TEXT_MAX        128
 
