@@ -6,6 +6,7 @@
  */
 #include "test/ktest.h"
 #include "shell/jobs.h"
+#include "shell/complete.h"
 #include "proc/process.h"
 #include "proc/cred.h"
 #include "sched/thread.h"
@@ -128,4 +129,21 @@ KTEST(shell_run_says_it_started_and_how_it_ended)
     cmd_run("nosuchprogram");
     kprintf_capture(NULL, 0);
     KCHECK_STR_EQ(said, "run: there is no program 'nosuchprogram' ('programs' lists them)\n");
+}
+
+/* K167: `kondensar ...` is a command of its own, run as `run kondensar
+ * ...` would (the program prints its help and ends with exit code 0). */
+KTEST(shell_kondensar_runs_the_program)
+{
+    bool listed = false;
+    for (size_t i = 0; i < shell_command_count(); i++)
+        listed |= strcmp(shell_command_name(i), "kondensar") == 0;
+    KCHECK(listed);
+    static char said[512];
+    kprintf_capture(said, sizeof said);
+    cmd_kondensar("help");
+    kprintf_capture(NULL, 0);
+    KCHECK(strncmp(said, "Started kondensar (process ", 27) == 0);
+    const char *end = strstr(said, "\nkondensar (process ");
+    KCHECK(end != NULL && strstr(end, ") finished\n") != NULL);
 }

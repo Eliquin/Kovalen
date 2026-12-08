@@ -594,14 +594,28 @@ December 2026):
    kondensar-host-test` (sanitizers; unzip, tar, gzip judge the output),
    KTESTs `src/proc/kondensar_test.c`, the `fuzz-archive-*` fuzzers. Left
    out: K165-K169.
-2. **The window app and Files' menu** (open): a Kondensar window (the
-   list as a tree, extract all or the selection, drag and drop, a dry run
-   shown before "Extract?", progress with Cancel - `kz_extract` on a
-   worker thread whose progress callback posts to the window, the ask
-   callback as a dialog), and in Files "Extract here", "Extract to...",
-   "Compress..." on a right-click (start the window, or the library
-   directly). Its app list entry (`apps.c`) and icon; double-clicking an
-   archive in Files opens it.
+2. ✅ **The window app and Files' menu** (December 2026):
+   `user/programs/kondensar-app` ("Kondensar" in the app list, icon
+   `res/archive.bmp`): the contents as a tree (folders open and close,
+   sizes and packed sizes added up), Open, Extract (all or the
+   selection) to a folder after a dry run shown as "Extract?" (what will
+   be written, already there, skipped, refused), Test, Create (files and
+   folders, zip / tar / tar.gz / gz, level 0-9). Every job runs on a
+   worker thread whose progress callback wakes the window through a
+   pipe: a bar with Cancel, and `ask_existing` as a question (Overwrite,
+   Rename, Skip, "the same for every file"); errors show kz_result's
+   message. Files: double-clicking an archive opens it; the right-click
+   menu has "Extract here" (`--extract-here`: into a new folder named
+   after the archive unless it holds one thing, no question when the dry
+   run is clean, then a notification), "Extract to..." and "Compress..."
+   (`--compress PATHS`, or `--compress-list FILE` past the command line's
+   limits). The kernel shell's `kondensar` (K167). Tests: `kondensar-app
+   --selftest` (command line, tree, summary, the jobs for real in /tmp)
+   from `src/proc/kondensar_app_test.c`; Files' self-test checks which
+   menu items which selections get. Left out: drag and drop (no drag
+   and drop between windows yet), a file chooser (paths are typed, as in
+   Notepad's Open), and K169's helper process (the window runs the
+   library in its own worker thread).
 
 **v0.4 - The laptop** (track H)
 Wi-Fi verified on the real card; the touchpad (I2C-HID); USB hubs;
@@ -1034,9 +1048,9 @@ confirming.
 | K164 | Files (left from K144): copy / move / delete still run on the window's thread in steps (progress, Esc cancels, 64 KiB at a time) - on a thread, browsing could go on during a long copy; and there are no change notifications from the kernel, so Files looks at the folder's modification time every 2 s | Files review, December 2026 | open |
 | K165 | Kondensar reads and writes only zip, tar, tar.gz and gzip: no 7z, xz / tar.xz, zstd / tar.zst, bzip2 / tar.bz2, rar (read), cpio, ISO images; in zip no bzip2, LZMA, Deflate64 or zstd methods (refused with a message) and no split or spanned archives. Each new format needs a reused decoder (section 7) and its own fuzz target | Kondensar step 1, December 2026 | when asked for |
 | K166 | Kondensar never encrypts or decrypts: encrypted zip entries (ZipCrypto, WinZip AES) are refused with a message, and there is no password prompt. Doing it right needs AES-CTR and HMAC-SHA1 with PBKDF2 for WinZip AES (ZipCrypto is too weak to offer for writing) | Kondensar step 1 | with step 2 or later |
-| K167 | Kondensar is a program for the console run as `run kondensar ...` from the kernel shell: a bare `kondensar` needs an entry in the kernel shell's table (kept out of step 1: no kernel change). The user-space shell (K12) will find programs in /bin by itself | Kondensar step 1 | with K12 |
+| K167 | ~~Kondensar is a program for the console run as `run kondensar ...` from the kernel shell: a bare `kondensar` needs an entry in the kernel shell's table (kept out of step 1: no kernel change). The user-space shell (K12) will find programs in /bin by itself~~ **Done (Kondensar step 2):** one line in the kernel shell's table and a three-line `cmd_kondensar` (`src/shell/jobs.c`) that hands the line to `run`, like `firewall` and `startup`; KTEST `shell_kondensar_runs_the_program` | Kondensar step 1 | step 2 |
 | K168 | Kondensar keeps no times or permissions: extracted files get the time of extraction and 0644 / 0755 (no executable bit even where the archive has one - safe, but a script must be made executable by hand); created archives record times and 0644 / 0755, not the owner or the real mode. tar's sparse files are skipped, hard links are skipped rather than copied; `kz_add` rewrites a whole tar or tar.gz (zip entries are copied raw) | Kondensar step 1 | when asked for |
-| K169 | Kondensar's library parses outside data inside the program that asked (the command, later the window), not a separate helper as section 7 rule 3 asks. The parsers are bounded and fuzzed, and the program runs as the person extracting, so a bug costs that program only; the window app (step 2) should run extraction in a helper process | Kondensar step 1 | step 2 |
+| K169 | Kondensar's library parses outside data inside the program that asked (the command, later the window), not a separate helper as section 7 rule 3 asks. The parsers are bounded and fuzzed, and the program runs as the person extracting, so a bug costs that program only; the window app (step 2) should run extraction in a helper process. Step 2 still runs the library in the window's own worker thread (a crash there ends the window, nothing more: it runs as the person extracting); the helper process, as Photos' decoder has, is left for later | Kondensar step 1 | later |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than

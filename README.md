@@ -976,8 +976,21 @@ encoding and zoom.
 
 **Kondensar - archives.** `kondensar` opens, tests, unpacks and makes
 archives, at the console and in the rescue console (from the kernel
-shell: `run kondensar ...`; in a Terminal window too). A window for it
-and "Extract here" / "Compress" in Files come next (PLAN.md).
+shell, `kondensar ...`; in a Terminal window too).
+
+*The Kondensar window* (Start menu: Kondensar; `kondensar-app
+[ARCHIVE]`) shows an archive as a tree with sizes and packed sizes.
+Extract (everything, or the selection) asks for a folder, then shows a
+dry run - what will be written, what is already there, what is skipped
+or refused - and writes only after "Extract"; a progress bar with Cancel
+follows, and a file already there is a question (Overwrite, Rename,
+Skip; "the same for every file"). Test reads it all and says whether
+every checksum agrees. Create packs files and folders into a zip, tar,
+tar.gz or gz at a level from 0 to 9. The work runs on a thread of its
+own, so the window never freezes. In Files, double-clicking a .zip,
+.tar, .tar.gz, .tgz or .gz opens it there, and the right-click menu has
+"Extract here" (into a new folder named after the archive, unless it
+holds a single thing), "Extract to..." and "Compress...".
 
 ```
 kondensar list photos.zip                  what is inside
@@ -1020,7 +1033,7 @@ never executable. Creating writes to `ARCHIVE.kz-part`, tests the new
 archive (`--no-verify` skips that) and only then names it. The exit code
 is 0 done, 1 done with entries skipped, 2 a wrong command line, else the
 error's number (`user/include/kondensar.h`, the library's documented C
-API, which the window app will use too).
+API, which the window uses too).
 
 DEFLATE is miniz's (`user/lib/kondensar/miniz`, release 3.0.2, MIT
 licence, kept unchanged with its SHA-256s; `tools/fetch_miniz.sh
@@ -1535,7 +1548,10 @@ library on the build machine under the sanitizers and has `unzip -t`,
 through zip and tar). `make test-one KTEST=kondensar` runs
 `/bin/kondensar` in QEMU on the same archives (copied to the host-made
 FAT32 disk) - list, test, extract, every refusal, cancel, round trips -
-and afterwards the host checks the archives Kovalen made. `make
+and afterwards the host checks the archives Kovalen made; the same run
+has `kondensar-app --selftest` check the window's logic (its command
+line, the tree, the dry run's summary, and its jobs on the worker
+thread in /tmp) and the `kondensar` shell command. `make
 fuzz-archive-quick` (in `make test`) and `make fuzz-archive` fuzz the zip,
 tar, gzip and inflate readers.
 
