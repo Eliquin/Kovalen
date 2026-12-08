@@ -93,6 +93,7 @@ struct settings {
     size_t       problem_count;     /* kept (<= PROBLEMS_MAX)                */
     size_t       problems_more;     /* not kept                              */
     size_t       default_problems;  /* the first ones are the defaults'      */
+    uint32_t     lock_wait_ms;      /* 0: LOCK_WAIT_MS                       */
 };
 
 /* ------------------------------------------------------------- names -- */
@@ -309,10 +310,16 @@ static int lock_domain(const struct settings *s)
             continue;
         if (err != -EBUSY)
             return err;
-        if (uptime_ms() - start >= LOCK_WAIT_MS)
+        if (uptime_ms() - start >= (s->lock_wait_ms != 0 ? s->lock_wait_ms : LOCK_WAIT_MS))
             return -EBUSY;
         sleep_ms(LOCK_STEP_MS);
     }
+}
+
+void settings_set_lock_wait(struct settings *s, uint32_t ms)
+{
+    if (s != NULL)
+        s->lock_wait_ms = ms;
 }
 
 static void unlock_domain(const struct settings *s, int handle)

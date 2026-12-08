@@ -399,7 +399,19 @@ static int64_t startup_start(void *context, const char *program, const char *con
     return start_pid(program, argv, argc, app, name);
 }
 
-int startup_apps_run(bool as_children)
+/* Their startup impact (K146): measured over their first seconds on a
+ * thread of its own, so the desktop goes on drawing meanwhile. */
+static uint64_t measure_window_ms;
+
+static int startup_measurer(void *unused)
+{
+    (void)unused;
+    struct startup_runner runner = { .log = startup_log };
+    startup_measure(measure_window_ms, 250, &runner);
+    return 0;
+}
+
+int startup_apps_run(bool as_children, uint64_t measure_ms)
 {
     struct settings *s = settings_open(STARTUP_DOMAIN);
     struct startup_runner runner = {
@@ -409,5 +421,15 @@ int startup_apps_run(bool as_children)
     };
     int started = startup_run(s, &runner);
     settings_close(s);
+    if (started > 0 && measure_ms > 0) {
+        measure_window_ms = measure_ms;
+        thread_t t;
+        if (!as_children)
+            startup_measurer(NULL);     /* `desktop --run-startup`: wait for it */
+        else if (thread_create(&t, startup_measurer, NULL) < 0)
+            printf("desktop: startup: their impact can't be measured (no thread)\n");
+        else
+            thread_detach(t);
+    }
     return started;
 }

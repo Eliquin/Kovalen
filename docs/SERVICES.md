@@ -156,6 +156,61 @@ starts); limits: 64 services, 16 needs per service, timeouts 1-600 s.
 Boot option `service.<name>=off` leaves a service out for this boot,
 logged; a service that `needs` it is left out too, logged.
 
+**Turned off at boot (K148).** The files are read-only, so root's
+choices live in a list of their own: `/home/root/Settings/services.conf`
+(root's private home, like `disks.conf`; `DIR/settings/services.conf`
+under `initk --test DIR`):
+
+    [boot]
+    netk = false          # not started at boot; true (or no line): it is
+
+`initk` reads it after the files and the boot options. A service turned
+off there is left out as a boot option leaves it out - stopped, not
+failed, with every service that `needs` it - and the log says why
+("turned off at boot by root ('service enable NAME' turns it on
+again)"). What the system needs can never be turned off: a critical or
+protected service, the account and session services (`role`), and
+everything those need, over and over. Such a line is a warning, and the
+service starts all the same, so logging in and the rescue console keep
+working. The list must never stop a boot: a missing one is no problem;
+every bad line - not a setting, above `[boot]`, another section, no such
+service, a value other than `true`/`false` - is a warning with its line
+number and is skipped (the good lines still count; the last line about a
+service wins); a file that is not text at all is ignored with a warning.
+`initk --check` shows which services can't be turned off and why. Root
+changes the list with `INIT_MSG_ENABLE`/`DISABLE` (section 6), which
+write it with the settings library (atomic, merged with a hand edit) and
+count from the next boot on; by hand works too. `initk` waits at most
+0.2 s for another program's lock on the list, then answers `-EBUSY`
+("being saved by another program; try again") rather than stall every
+service.
+
+**Where the list is, and when it counts.** It lives where root's home
+does, and that decides when it is read:
+
+- *a FAT32 system disk*: there from the start of the boot - a service
+  turned off never starts;
+- *encrypted homes*: locked until a boot's first login opens them (the
+  security store `Kovalen/System` is inside them too, so no other place
+  would be readable earlier). So with encrypted homes **"disabled at boot"
+  takes effect at the first login, not before**: the service starts with
+  the boot and is stopped when the homes open;
+- *homes in memory* (no disk): forgotten at shutdown - a change lasts
+  this boot only.
+
+`initk` looks once a second whether the list came into reach (the volume
+of root's home changed, or the file appeared; its own writes don't
+count). Then it reads the list again, with the same rules and warnings,
+and stops each service it turns off now - and whatever needs one -
+logging `initk: NAME: stopped: disabled at boot in services.conf`. A
+service the system needs, or anything one needs, is never stopped this
+way, and nothing is started again. STATUS's `boot_list`
+(`INIT_BOOT_LIST_DISK`, `ENCRYPTED`, `MEMORY`, or `LOCKED` when root's
+home is not open yet and a change would be lost) says which case holds;
+`service enable|disable` and `service status`, and the Task Manager,
+say it plainly when a change won't last past this boot or only counts
+once the encrypted homes open.
+
 ## 5. States and policy
 
     stopped --start--> starting --ready--> ready --stop--> stopping --> stopped
@@ -198,21 +253,26 @@ knows who asks from the kernel (`sender_pid`), never from the message.
 | Operation | Who may | What |
 |---|---|---|
 | `INIT_MSG_READY` | a process of the service's group | "I am ready" |
-| `INIT_MSG_LIST` | anyone | names and states, a page at a time |
-| `INIT_MSG_STATUS` | anyone | one service: state, pid, restarts, since when, last exit, the account it runs as |
+| `INIT_MSG_LIST` | anyone | names and states, a page at a time, and whether each starts at boot |
+| `INIT_MSG_STATUS` | anyone | one service: state, pid, restarts, since when, last exit, the account it runs as, whether it starts at boot (`INIT_BOOT_ENABLED`, `DISABLED` or `REQUIRED`: it can't be disabled) |
 | `INIT_MSG_START`, `STOP`, `RESTART` | root | change one service |
+| `INIT_MSG_ENABLE`, `DISABLE` | root | start it at boot or not, from the next boot on (section 4); `DISABLE` of a service the system needs is refused, root included (`-EPERM`) |
 | `INIT_MSG_POWER` | root or the foreground program | shut down or restart |
 | `INIT_MSG_LOG` | root | one service's last 16 lines, one per answer: `initk`'s lines about it and what its group's processes wrote with `SYS_LOG` |
 
 The `service` command (`service list`, `service status NAME`, `service
-start|stop|restart NAME`, `service log NAME`), the System Monitor's Software page and the
+start|stop|restart NAME`, `service enable|disable NAME`, `service log
+NAME`), the System Monitor's Software page and the
 Task Manager's Services page use it. The Task Manager asks from a thread
 of its own every 2 s while the page is shown, so a slow `initk` never
-freezes its window; it greys out the buttons the rules above would refuse
-(and says why), and shows `initk`'s own error if it refuses anyway - the
-check is `initk`'s, never the Task Manager's. `taskmgr --services` and
-`taskmgr --service start|stop|restart NAME` do the same from a shell and
-always ask `initk` (exit 0 done, 1 refused or failed, 2 bad command line).
+freezes its window; it has an "At boot" column (Enabled, Disabled,
+Required), an "Enable/Disable at boot" button and the same actions on a
+row's right-click menu; it greys out the ones the rules above would
+refuse (and says why), and shows `initk`'s own error if it refuses
+anyway - the check is `initk`'s, never the Task Manager's. `taskmgr
+--services` and `taskmgr --service start|stop|restart|enable|disable
+NAME` do the same from a shell and always ask `initk` (exit 0 done, 1
+refused or failed, 2 bad command line).
 
 **Floods.** Every service can reach this port, so a broken one must not
 be able to bury it. The kernel lets one process fill at most half of
@@ -229,7 +289,11 @@ can't starve the rest (KTEST `initk_keeps_up_while_services_flood_it`).
 The process list (`SYS_PROCESS_LIST`) marks process 1
 (`PROCESS_ENTRY_INIT`) and every process started for a service
 (`PROCESS_ENTRY_SERVICE`), so a task manager can tell Kovalen's own
-processes from people's without guessing from names.
+processes from people's without guessing from names. The kernel's own
+threads have no process; `SYS_STATS` `STATS_THREADS` (K145,
+`abi/stats.h`) lists them - name, state, CPU and CPU time, to anyone but
+root rounded down to 100 ms - and the Task Manager shows one row each
+under its Kernel line.
 
 ## 7. The session service (`sessionk`, phase C)
 
@@ -315,10 +379,22 @@ page edits the file.
   with `initk=off` and checks the rescue console and its login prompt.
 - The Task Manager: `task_manager_lists_and_controls_services_only_as_initk_allows`
   (in `initk_run_test.c`: a person's restart and root's stop of a
-  protected service are refused, root's restart works) and
-  `startup_apps_start_as_the_person_and_skip_what_cannot_run`
-  (`src/proc/startup_apps_test.c`); `taskmgr --selftest` checks the
-  process groups, the service list and the startup file.
+  protected service are refused, root's restart works),
+  `startup_apps_start_as_the_person_and_skip_what_cannot_run` and
+  `startup_apps_get_an_impact_rating_from_their_first_seconds`
+  (`src/proc/startup_apps_test.c`), and
+  `kernel_threads_are_listed_one_row_each_with_names`
+  (`src/proc/taskman_test.c`); `taskmgr --selftest` checks the
+  process groups, the kernel's thread rows, the service list, what the
+  buttons offer, the startup file and the impact thresholds.
+- Turned off at boot (K148):
+  `initk_leaves_out_services_root_turned_off_at_boot_and_never_core_ones`
+  runs `initk` three times on the same test folder - root disables a
+  service (a person, and a disable of a critical one, are refused);
+  the next start leaves it out and starts the critical one, with broken
+  lines around the good one, each logged; root enables it again; a list
+  that is not text is ignored and everything starts. `initk --selftest`
+  checks the required set, each refusal and broken line by number.
 
 ## 9. The rescue console
 

@@ -6,6 +6,9 @@
  *                        screen from the console)
  *   taskmgr --selftest   check its arithmetic without a window; exit code
  *                        = number of failed checks (the kernel tests run it)
+ *   taskmgr --kernel-threads
+ *                        the kernel's threads as the Processes page shows
+ *                        them under its "Kernel" line, as text (K145)
  *   taskmgr --services   the Services page's list, as text
  *   taskmgr --service start|stop|restart NAME
  *                        what the page's buttons do, without a window
@@ -1196,6 +1199,8 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
         return selftest_run();
+    if (argc == 2 && strcmp(argv[1], "--kernel-threads") == 0)
+        return processes_kernel_threads_cli();
     if ((argc == 2 && strcmp(argv[1], "--services") == 0) ||
         (argc == 4 && strcmp(argv[1], "--service") == 0)) {
         int code = services_cli(argc, argv);
@@ -1205,6 +1210,8 @@ int main(int argc, char **argv)
     if (argc > 1) {
         printf("usage: taskmgr              open the Task Manager\n"
                "       taskmgr --selftest   check its calculations\n"
+               "       taskmgr --kernel-threads   the kernel's threads (as on the "
+               "Processes page)\n"
                "       taskmgr --services   list the services (as the Services page)\n"
                "       taskmgr --service start|stop|restart NAME\n");
         return 2;

@@ -462,6 +462,29 @@ static void test_task_manager(void)
     EXPECT(stats_sched((struct sched_summary *)UNMAPPED), -EFAULT);
     EXPECT((int)syscall3(SYS_STATS, STATS_SCHED, &sched, 5), -EINVAL);
 
+    /* STATS_THREADS (K145): the kernel's threads, named; never ours. */
+    static struct kernel_thread_entry kthreads[KERNEL_THREADS_MAX];
+    long kthread_count = kernel_threads(NULL, 0);   /* max 0: just count */
+    EXPECT(kthread_count >= 1, 1);
+    long kthread_n = kernel_threads(kthreads, KERNEL_THREADS_MAX);
+    EXPECT(kthread_n >= 1, 1);
+    bool names_ok = true, ours = false;
+    for (long i = 0; i < kthread_n && i < KERNEL_THREADS_MAX; i++) {
+        const struct kernel_thread_entry *k = &kthreads[i];
+        if (strnlen(k->name, sizeof k->name) >= sizeof k->name || k->name[0] == '\0' ||
+            k->state > KERNEL_THREAD_WAITING || k->reserved != 0 || k->id == 0)
+            names_ok = false;
+        if (strcmp(k->name, "syscalltest") == 0)
+            ours = true;
+    }
+    EXPECT(names_ok, 1);
+    EXPECT(ours, 0);                                /* a program's thread is not listed */
+    EXPECT(kernel_threads(kthreads, 1) >= 1, 1);    /* a small buffer: the count all the same */
+    EXPECT(kernel_threads((struct kernel_thread_entry *)UNMAPPED, 4), -EFAULT);
+    EXPECT(kernel_threads((struct kernel_thread_entry *)KERNEL_ADDRESS, 4), -EFAULT);
+    EXPECT(kernel_threads((struct kernel_thread_entry *)0x400000, 4), -EFAULT);
+    EXPECT((int)syscall5(SYS_STATS, STATS_THREADS, (uint64_t)kthreads, 4, 1, 0), -EINVAL);
+
     static struct process_details details;
     EXPECT(process_details(getpid(), &details), 0);
     EXPECT(details.pid, getpid());

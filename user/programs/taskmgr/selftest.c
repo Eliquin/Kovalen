@@ -894,7 +894,8 @@ static void test_groups(void)
     rows[6] = group_row(11, "files", 1000, 0, 20);
     static uint16_t view[VIEW_MAX];
     size_t counts[GROUP_COUNT];
-    size_t n = build_grouped_view(rows, 7, "", COLUMN_CPU, true, 1000, 0, true, view, counts);
+    size_t n = build_grouped_view(rows, 7, "", COLUMN_CPU, true, 1000, 0, true, NULL, 0, view,
+                                  counts);
     /* Yours: header, spin (300), notepad (20), files (20: pid order kept);
      * Kovalen: header, kernel, netk, login, initk; others: header, paint. */
     CHECK_EQ(n, 11);
@@ -916,7 +917,8 @@ static void test_groups(void)
     CHECK(VIEW_IS_HEADER(view[4]) && !VIEW_IS_HEADER(view[5]) && !VIEW_IS_HEADER(view[1]));
     CHECK_EQ(VIEW_GROUP(view[9]), GROUP_OTHER);
     /* Ascending by name within the groups. */
-    n = build_grouped_view(rows, 7, "", COLUMN_NAME, false, 1000, 0, false, view, NULL);
+    n = build_grouped_view(rows, 7, "", COLUMN_NAME, false, 1000, 0, false, NULL, 0, view,
+                           NULL);
     CHECK_EQ(n, 10);
     CHECK_EQ(view[1], 6);                       /* files, notepad, spin */
     CHECK_EQ(view[2], 3);
@@ -925,6 +927,7 @@ static void test_groups(void)
     CHECK_EQ(view[5], 0);                       /* initk, login, netk: no kernel line */
     /* Folding Kovalen keeps its header only; the others are untouched. */
     n = build_grouped_view(rows, 7, "", COLUMN_PID, false, 1000, 1u << GROUP_SYSTEM, true,
+                           NULL, 0,
                            view, counts);
     CHECK_EQ(n, 7);
     CHECK_EQ(view[4], VIEW_HEADER(GROUP_SYSTEM));
@@ -932,17 +935,21 @@ static void test_groups(void)
     CHECK_EQ(counts[GROUP_SYSTEM], 4);         /* still counted while folded */
     /* A filter: groups without a match get no header; "kern" finds the
      * kernel's line. */
-    n = build_grouped_view(rows, 7, "pai", COLUMN_PID, false, 1000, 0, true, view, NULL);
+    n = build_grouped_view(rows, 7, "pai", COLUMN_PID, false, 1000, 0, true, NULL, 0, view,
+                           NULL);
     CHECK_EQ(n, 2);
     CHECK_EQ(view[0], VIEW_HEADER(GROUP_OTHER));
     CHECK_EQ(view[1], 4);
-    n = build_grouped_view(rows, 7, "KERN", COLUMN_PID, false, 1000, 0, true, view, NULL);
+    n = build_grouped_view(rows, 7, "KERN", COLUMN_PID, false, 1000, 0, true, NULL, 0, view,
+                           NULL);
     CHECK_EQ(n, 2);
     CHECK_EQ(view[1], VIEW_KERNEL);
-    CHECK_EQ(build_grouped_view(rows, 7, "zzz", COLUMN_PID, false, 1000, 0, true, view, NULL),
+    CHECK_EQ(build_grouped_view(rows, 7, "zzz", COLUMN_PID, false, 1000, 0, true, NULL, 0,
+                                view, NULL),
              0);
     /* Only one person: no "others" header at all. */
-    n = build_grouped_view(rows, 4, "", COLUMN_PID, false, 1000, 0, false, view, counts);
+    n = build_grouped_view(rows, 4, "", COLUMN_PID, false, 1000, 0, false, NULL, 0, view,
+                           counts);
     CHECK_EQ(counts[GROUP_OTHER], 0);
     for (size_t i = 0; i < n; i++)
         CHECK(view[i] != VIEW_HEADER(GROUP_OTHER));
@@ -953,14 +960,111 @@ static void test_groups(void)
     memset(&mem, 0, sizeof mem);
     mem.kernel_heap = 4u << 20;
     mem.page_tables = 1u << 20;
-    kernel_line_compute(rows, 7, 500, 20, &mem, &k);
+    kernel_line_compute(rows, 7, 500, 20, -1, &mem, &k);
     CHECK_EQ(k.cpu_permille, 500 - 400);
     CHECK_EQ(k.threads, 20 - 7);
     CHECK_EQ(k.memory_bytes, 5u << 20);
-    kernel_line_compute(rows, 7, 100, 3, NULL, &k);
+    kernel_line_compute(rows, 7, 100, 3, -1, NULL, &k);
     CHECK_EQ(k.cpu_permille, 0);                /* the programs' share was more */
     CHECK_EQ(k.threads, 0);
     CHECK_EQ(k.memory_bytes, 0);
+    /* With the kernel's threads listed (K145): as many as its rows. */
+    kernel_line_compute(rows, 7, 500, 20, 9, &mem, &k);
+    CHECK_EQ(k.threads, 9);
+    CHECK_EQ(k.cpu_permille, 500 - 400);
+}
+
+/* ------------------------------------------------- the kernel's threads -- */
+
+static void test_kernel_threads(void)
+{
+    /* What the kernel sends, checked as any input. */
+    static struct kernel_thread_entry in[5];
+    memset(in, 0, sizeof in);
+    in[0] = (struct kernel_thread_entry){ .id = 1, .name = "main", .cpu_ns = 2000000000ull,
+                                          .cpu = 0, .state = KERNEL_THREAD_RUNNING };
+    in[1] = (struct kernel_thread_entry){ .id = 4, .name = "blkflush", .cpu_ns = 50000000ull,
+                                          .cpu = 3, .state = KERNEL_THREAD_WAITING,
+                                          .flags = KERNEL_THREAD_IDLE_WAIT };
+    in[2] = (struct kernel_thread_entry){ .id = 6, .name = "", .state = KERNEL_THREAD_READY };
+    memset(in[3].name, 'x', sizeof in[3].name);         /* no end: left out */
+    in[3].id = 7;
+    in[4] = (struct kernel_thread_entry){ .id = 9, .name = "net\x1b[2J", .cpu_ns = 0,
+                                          .state = KERNEL_THREAD_READY };
+    static struct kthread_row now[8], before[8];
+    size_t n = kthreads_build(in, 5, now, 8);
+    CHECK_EQ(n, 3);
+    CHECK_STR(now[0].name, "main");
+    CHECK_STR(now[1].name, "blkflush");
+    CHECK_EQ(now[1].cpu, -1);                   /* only a running one has a CPU */
+    CHECK_STR(now[2].name, "net?[2J");          /* no escape reaches the screen */
+    CHECK_STR(kthread_state_text(&now[0]), "Running");
+    CHECK_STR(kthread_state_text(&now[1]), "Idle");
+    CHECK_STR(kthread_state_text(&now[2]), "Ready");
+    CHECK_EQ(kthreads_build(in, 5, now, 1), 1);     /* never more than max */
+
+    /* CPU: matched by id over 1 s on 2 processors. main used 500 ms more
+     * (25%); blkflush is new, so all its 50 ms count (2.5%). */
+    kthreads_build(in, 5, now, 8);
+    before[0] = now[0];
+    before[0].cpu_ns -= 500000000ull;
+    before[1] = now[2];                         /* another id: no match for blkflush */
+    kthreads_compute_cpu(now, 3, before, 2, 1000, 2);
+    CHECK_EQ(now[0].cpu_permille, 250);
+    CHECK_EQ(now[1].cpu_permille, 25);
+    CHECK_EQ(now[2].cpu_permille, 0);
+    kthreads_compute_cpu(now, 3, NULL, 0, 0, 2);    /* no previous sample */
+    CHECK_EQ(now[0].cpu_permille, 0);
+
+    /* In the view: under the kernel's line, sorted by CPU (descending),
+     * then found by their own names in a search. */
+    kthreads_build(in, 5, now, 8);
+    now[0].cpu_permille = 10;
+    now[1].cpu_permille = 300;
+    now[2].cpu_permille = 20;
+    static struct proc_row rows[2];
+    memset(rows, 0, sizeof rows);
+    rows[0] = group_row(1, "initk", 0, PROCESS_ENTRY_INIT, 0);
+    rows[1] = group_row(7, "notepad", 1000, 0, 20);
+    static uint16_t view[VIEW_MAX];
+    size_t counts[GROUP_COUNT];
+    size_t v = build_grouped_view(rows, 2, "", COLUMN_CPU, true, 1000, 0, true, now, 3, view,
+                                  counts);
+    /* Yours: header, notepad; Kovalen: header, kernel, blkflush, net, main, initk. */
+    CHECK_EQ(v, 8);
+    CHECK_EQ(view[2], VIEW_HEADER(GROUP_SYSTEM));
+    CHECK_EQ(view[3], VIEW_KERNEL);
+    CHECK_EQ(view[4], VIEW_KTHREAD(1));
+    CHECK_EQ(view[5], VIEW_KTHREAD(2));
+    CHECK_EQ(view[6], VIEW_KTHREAD(0));
+    CHECK_EQ(view[7], 0);
+    CHECK(VIEW_IS_KTHREAD(view[4]) && !VIEW_IS_KTHREAD(view[3]) && !VIEW_IS_ROW(view[4]) &&
+          !VIEW_IS_HEADER(view[4]) && !VIEW_IS_KTHREAD(view[2]) && !VIEW_IS_KTHREAD(view[7]));
+    CHECK_EQ(VIEW_KTHREAD_INDEX(view[5]), 2);
+    CHECK_EQ(counts[GROUP_SYSTEM], 2);         /* the threads are the kernel's line's */
+    /* By name, ascending. */
+    v = build_grouped_view(rows, 2, "", COLUMN_NAME, false, 1000, 0, true, now, 3, view, NULL);
+    CHECK_EQ(view[4], VIEW_KTHREAD(1));         /* blkflush, main, net */
+    CHECK_EQ(view[5], VIEW_KTHREAD(0));
+    CHECK_EQ(view[6], VIEW_KTHREAD(2));
+    /* A search for one thread: the kernel's line with only that thread. */
+    v = build_grouped_view(rows, 2, "flush", COLUMN_PID, false, 1000, 0, true, now, 3, view,
+                           NULL);
+    CHECK_EQ(v, 3);
+    CHECK_EQ(view[0], VIEW_HEADER(GROUP_SYSTEM));
+    CHECK_EQ(view[1], VIEW_KERNEL);
+    CHECK_EQ(view[2], VIEW_KTHREAD(1));
+    /* "kernel" finds them all; folded, none shows. */
+    v = build_grouped_view(rows, 2, "kernel", COLUMN_PID, false, 1000, 0, true, now, 3, view,
+                           NULL);
+    CHECK_EQ(v, 5);
+    v = build_grouped_view(rows, 2, "", COLUMN_PID, false, 1000, 1u << GROUP_SYSTEM, true, now,
+                           3, view, NULL);
+    CHECK_EQ(v, 3);
+    /* Without the kernel's line (an older kernel): no thread rows either. */
+    v = build_grouped_view(rows, 2, "", COLUMN_PID, false, 1000, 0, false, now, 3, view, NULL);
+    for (size_t i = 0; i < v; i++)
+        CHECK(!VIEW_IS_KTHREAD(view[i]) && view[i] != VIEW_KERNEL);
 }
 
 /* ----------------------------------------------------------- services -- */
@@ -1076,9 +1180,92 @@ static void test_services(void)
     CHECK_STR(text, "netk is already running; nothing to do.");
     service_error_text(SERVICE_RESTART, "netk", 0, 0, text, sizeof text);
     CHECK_STR(text, "Asked initk to restart netk.");
+
+    /* Starting at boot (K148). */
+    c = (struct service_context){ .init_up = true, .we_are_root = true, .has_row = true,
+                                  .state = INIT_STATE_READY, .boot = INIT_BOOT_ENABLED };
+    CHECK(service_action_allowed(SERVICE_DISABLE, &c, why, sizeof why));
+    CHECK(!service_action_allowed(SERVICE_ENABLE, &c, why, sizeof why));
+    CHECK_STR(why, "It starts at boot already");
+    c.boot = INIT_BOOT_DISABLED;
+    CHECK(service_action_allowed(SERVICE_ENABLE, &c, why, sizeof why));
+    CHECK(!service_action_allowed(SERVICE_DISABLE, &c, why, sizeof why));
+    c.flags = INIT_SERVICE_LEFT_OUT;           /* left out of this boot: still yes */
+    CHECK(service_action_allowed(SERVICE_ENABLE, &c, why, sizeof why));
+    c.flags = 0;
+    c.boot = INIT_BOOT_REQUIRED;               /* root included: no */
+    CHECK(!service_action_allowed(SERVICE_DISABLE, &c, why, sizeof why));
+    CHECK_STR(why, "The system needs it: it can't be disabled");
+    c.boot = INIT_BOOT_DISABLED;
+    c.we_are_root = false;
+    CHECK(!service_action_allowed(SERVICE_ENABLE, &c, why, sizeof why));
+    CHECK_STR(why, "Only root may change what starts at boot");
+    CHECK_EQ(service_action_op(SERVICE_DISABLE), INIT_MSG_DISABLE);
+    CHECK_STR(service_action_verb(SERVICE_ENABLE), "enable");
+    service_error_text(SERVICE_DISABLE, "netk", 0, 0, text, sizeof text);
+    CHECK_STR(text, "netk will not start at the next boot.");
+    service_error_text(SERVICE_ENABLE, "netk", 0, -EPERM, text, sizeof text);
+    CHECK(strstr(text, "only root may enable") != NULL);
+    service_error_text(SERVICE_DISABLE, "netk", 0, -EBUSY, text, sizeof text);
+    CHECK(strstr(text, "being saved by another program") != NULL);
+    /* Whether a change lasts, said plainly (init_client). */
+    CHECK(init_boot_list_text(INIT_BOOT_LIST_DISK) == NULL);
+    CHECK(strstr(init_boot_list_text(INIT_BOOT_LIST_MEMORY), "won't last past this boot") != NULL);
+    CHECK(strstr(init_boot_list_text(INIT_BOOT_LIST_ENCRYPTED), "first login") != NULL);
+    CHECK(strstr(init_boot_list_text(INIT_BOOT_LIST_LOCKED), "won't be kept") != NULL);
 }
 
 /* -------------------------------------------------------- startup apps -- */
+
+/* Startup impact (K146): made-up readings against startup.h's thresholds,
+ * and a list as the desktop writes it, read back as the page reads it. */
+static void test_startup_impact(void)
+{
+    CHECK_EQ(startup_impact_rate(0, 0), STARTUP_IMPACT_LOW);
+    CHECK_EQ(startup_impact_rate(299, 300 * 1024 - 1), STARTUP_IMPACT_LOW);
+    CHECK_EQ(startup_impact_rate(300, 0), STARTUP_IMPACT_MEDIUM);       /* at least */
+    CHECK_EQ(startup_impact_rate(0, 300 * 1024), STARTUP_IMPACT_MEDIUM);
+    CHECK_EQ(startup_impact_rate(1000, 3 * 1024 * 1024), STARTUP_IMPACT_MEDIUM);
+    CHECK_EQ(startup_impact_rate(1001, 0), STARTUP_IMPACT_HIGH);        /* more than */
+    CHECK_EQ(startup_impact_rate(0, 3 * 1024 * 1024 + 1), STARTUP_IMPACT_HIGH);
+    CHECK_EQ(startup_impact_rate(5, 50u * 1024 * 1024), STARTUP_IMPACT_HIGH);  /* either one */
+    CHECK_STR(startup_impact_text(STARTUP_IMPACT_HIGH), "High");
+    CHECK_STR(startup_impact_text(STARTUP_IMPACT_NONE), "Not measured");
+
+    /* In memory only, in a domain of its own: nobody's list is touched. */
+    struct settings *s = settings_open("taskmgr-selftest");
+    CHECK(s != NULL);
+    if (s == NULL)
+        return;
+    settings_remove_all(s);
+    static const char *const lines[][3] = {
+        { "app.busy", "program", "\"spin\"" },
+        { "app.busy", "impact_cpu_ms", "2400" },
+        { "app.busy", "impact_read_bytes", "0" },
+        { "app.busy", "impact", "\"low\"" },        /* the word doesn't count: the numbers do */
+        { "app.reader", "program", "\"files\"" },
+        { "app.reader", "impact_cpu_ms", "40" },
+        { "app.reader", "impact_read_bytes", "400000" },
+        { "app.new", "program", "\"notepad\"" },
+        { "app.odd", "program", "\"calc\"" },
+        { "app.odd", "impact_cpu_ms", "\"lots\"" },
+    };
+    char why[96];
+    for (size_t i = 0; i < sizeof lines / sizeof lines[0]; i++)
+        CHECK_EQ(settings_set_text(s, lines[i][0], lines[i][1], lines[i][2], why, sizeof why),
+                 0);
+    struct startup_entry list[4];
+    CHECK_EQ(startup_load(s, list, 4), 4);
+    CHECK_EQ(list[0].impact, STARTUP_IMPACT_HIGH);
+    CHECK_EQ(list[0].impact_cpu_ms, 2400);
+    CHECK_EQ(list[1].impact, STARTUP_IMPACT_MEDIUM);
+    CHECK_EQ(list[1].impact_read_bytes, 400000);
+    CHECK_EQ(list[2].impact, STARTUP_IMPACT_NONE);         /* never measured */
+    CHECK_EQ(list[3].impact, STARTUP_IMPACT_NONE);         /* not a number */
+    CHECK_EQ(startup_remove(s, "busy"), 0);
+    CHECK_EQ(settings_type_of(s, "app.busy", "impact_cpu_ms", NULL), SETTINGS_NONE);
+    settings_close(s);
+}
 
 static void test_startup(void)
 {
@@ -1226,8 +1413,10 @@ int selftest_run(void)
     test_memory_composition();
     test_formatting();
     test_groups();
+    test_kernel_threads();
     test_services();
     test_startup();
+    test_startup_impact();
     printf("taskmgr selftest: %s (%d checks, %d failed)\n", failures ? "FAILED" : "passed",
            checks, failures);
     return failures;

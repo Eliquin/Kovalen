@@ -21,6 +21,11 @@
  *      problems are still reported) - except the account or the session
  *      service: without either nobody can log in, and the boot goes to
  *      the rescue console instead (initk_core_missing, policy.c).
+ *   3b. Root's list of services turned off at boot (K148, initk.h): the
+ *      same as a boot option, from a file, so it lasts - except for a
+ *      service the system needs (find_required), which the list can't
+ *      turn off. A broken list never stops the boot: every mistake in it
+ *      is a warning and that line is skipped.
  *   4. Cycles, among the services still in, over needs and after: in a
  *      cycle every member waits for itself, so none of them starts, and
  *      the cycle is reported with its members and edges. Done after the
@@ -34,6 +39,8 @@
  * simulated boot and shutdown that `initk --check` prints.
  */
 #include "initk.h"
+#include "lib/settings_internal.h"
+#include "abi/init.h"
 
 #define N INITK_SERVICES_MAX
 
@@ -205,6 +212,137 @@ static void boot_options(struct initk_registry *r, const char *options)
         snprintf(s->excluded_why, sizeof s->excluded_why,
                  "off for this boot (service.%s=off)", s->name);
     }
+}
+
+/* ---------------------------------------- 3b. root's list (K148) -- */
+
+/*
+ * The services the system can't do without, which root's list may never
+ * turn off: a critical one (or one whose `critical` line is broken: a
+ * guess would be a gamble), a protected one (securityk, accountk), the
+ * account and the session service (without them nobody logs in, and the
+ * rescue console would follow), and - over and over - every service one
+ * of those needs. Worked out by name, so a file refused for another
+ * reason still counts.
+ */
+static void find_required(struct initk_registry *r)
+{
+    for (size_t i = 0; i < r->count; i++) {
+        struct initk_service *s = &r->services[i];
+        s->required = true;
+        if (!s->critical_known)
+            strlcpy(s->required_why, "its file is broken where it says whether it is critical",
+                    sizeof s->required_why);
+        else if (s->critical)
+            strlcpy(s->required_why, "it is critical: the system can't work without it",
+                    sizeof s->required_why);
+        else if (s->protect_requested)
+            strlcpy(s->required_why, "it is protected", sizeof s->required_why);
+        else if (s->role == INITK_ROLE_ACCOUNTS || s->role == INITK_ROLE_SESSION)
+            snprintf(s->required_why, sizeof s->required_why, "it is the %s service: nobody "
+                     "could log in without it",
+                     s->role == INITK_ROLE_ACCOUNTS ? "account" : "session");
+        else
+            s->required = false;
+    }
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t i = 0; i < r->count; i++) {
+            const struct initk_service *s = &r->services[i];
+            if (!s->required)
+                continue;
+            for (uint32_t k = 0; k < s->need_count; k++) {
+                int j = initk_find(r, s->needs[k]);
+                if (j < 0 || r->services[j].required)
+                    continue;
+                r->services[j].required = true;
+                snprintf(r->services[j].required_why, sizeof r->services[j].required_why,
+                         "%s needs it, and the system can't do without %s", s->name, s->name);
+                changed = true;
+            }
+        }
+    }
+}
+
+/* A line the parser could not read: a warning, and the line is skipped. */
+static void override_problem(void *context, unsigned line, const char *message)
+{
+    struct initk_registry *r = context;
+    initk_problem(r, INITK_WARNING, r->overrides_file, line, "%s: skipped", message);
+}
+
+static void overrides(struct initk_registry *r)
+{
+    for (size_t i = 0; i < r->count; i++)
+        r->services[i].boot_off = false;
+    if (r->overrides == NULL)
+        return;
+    const char *file = r->overrides_file;
+    struct doc d;
+    int err = settings_doc_parse(&d, r->overrides, r->overrides_size, override_problem, r);
+    if (err < 0) {
+        initk_problem(r, INITK_WARNING, file, 0, "%s: ignored, every service starts",
+                      err == -ENOMEM ? "out of memory while reading it"
+                                     : "not a text file (it has a 0 byte)");
+        return;
+    }
+    for (size_t k = 0; k < d.count; k++) {
+        const struct line *l = &d.lines[k];
+        if (l->kind == LINE_OTHER)
+            continue;                   /* blank, a comment, or reported */
+        if (l->kind == LINE_SECTION) {
+            if (strcmp(l->section, INITK_OVERRIDES_SECTION) != 0)
+                initk_problem(r, INITK_WARNING, file, l->number, "[%.40s] is not a section of "
+                              "this file (only [" INITK_OVERRIDES_SECTION "] is): its lines "
+                              "are skipped", l->section);
+            continue;
+        }
+        if (strcmp(l->section, INITK_OVERRIDES_SECTION) != 0) {
+            if (l->section[0] == '\0')
+                initk_problem(r, INITK_WARNING, file, l->number, "%.40s is above ["
+                              INITK_OVERRIDES_SECTION "]: skipped", l->key);
+            continue;                   /* another section: said at its header */
+        }
+        int i = initk_find(r, l->key);
+        if (i < 0) {
+            initk_problem(r, INITK_WARNING, file, l->number, "there is no service '%.40s': "
+                          "skipped", l->key);
+            continue;
+        }
+        struct initk_service *s = &r->services[i];
+        if (l->value.type != SETTINGS_BOOL) {
+            initk_problem(r, INITK_WARNING, file, l->number, "%s: true (it starts at boot) or "
+                          "false (it does not) was expected: skipped", s->name);
+            continue;
+        }
+        bool on = l->value.number != 0;
+        if (!on && s->required) {
+            initk_problem(r, INITK_WARNING, file, l->number, "%s can't be turned off at boot "
+                          "(%s): it starts all the same", s->name, s->required_why);
+            continue;
+        }
+        s->boot_off = !on;              /* the last line about it counts */
+    }
+    settings_doc_free(&d);
+    for (size_t i = 0; i < r->count; i++) {
+        struct initk_service *s = &r->services[i];
+        if (!s->boot_off || s->exclusion == INITK_DISABLED)
+            continue;                   /* a boot option said so already */
+        s->exclusion = INITK_DISABLED;
+        snprintf(s->excluded_why, sizeof s->excluded_why, "turned off at boot by root "
+                 "('service enable %s' turns it on again)", s->name);
+    }
+}
+
+uint8_t initk_boot_list_kind(bool known, const char *device, bool homes_in_memory)
+{
+    if (known && device != NULL && device[0] != '\0')
+        return strncmp(device, "crypt", 5) == 0 ? INIT_BOOT_LIST_ENCRYPTED
+                                                 : INIT_BOOT_LIST_DISK;
+    /* In memory: for good (no disk, no encrypted homes), or until the
+     * encrypted homes (or a disk) take /home's place. */
+    return homes_in_memory ? INIT_BOOT_LIST_MEMORY : INIT_BOOT_LIST_LOCKED;
 }
 
 /* ---------------------------------------------------------- 4. cycles -- */
@@ -423,12 +561,20 @@ static void spread(struct initk_registry *r)
 
 /* ------------------------------------------------------------ prepare -- */
 
+void initk_reread_overrides(struct initk_registry *r)
+{
+    overrides(r);
+    spread(r);
+}
+
 void initk_prepare(struct initk_registry *r, const char *options)
 {
     resolve(r);
     one_session(r);
     unknown_users(r);
     boot_options(r, options);
+    find_required(r);
+    overrides(r);
     find_cycles(r);
     spread(r);
 

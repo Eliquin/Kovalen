@@ -110,6 +110,13 @@ size_t startup_load(struct settings *s, struct startup_entry *out, size_t max)
                 sizeof e->last_result);
         e->last_ok = settings_get_bool(s, section, "last_ok", false);
         e->last_pid = settings_get_int(s, section, "last_pid", 0);
+        if (settings_type_of(s, section, "impact_cpu_ms", NULL) == SETTINGS_INT) {
+            int64_t cpu = settings_get_int(s, section, "impact_cpu_ms", 0);
+            int64_t read = settings_get_int(s, section, "impact_read_bytes", 0);
+            e->impact_cpu_ms = cpu > 0 ? (uint64_t)cpu : 0;
+            e->impact_read_bytes = read > 0 ? (uint64_t)read : 0;
+            e->impact = startup_impact_rate(e->impact_cpu_ms, e->impact_read_bytes);
+        }
         n++;
     }
     return n;
@@ -335,7 +342,7 @@ int startup_remove(struct settings *s, const char *id)
         return -ENOENT;
     static const char *const keys[] = {
         "name", "program", "arguments", "enabled", "last_start", "last_result", "last_ok",
-        "last_pid",
+        "last_pid", "impact_cpu_ms", "impact_read_bytes", "impact",
     };
     for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++)
         settings_remove(s, section, keys[i]);
@@ -426,4 +433,130 @@ int startup_run(struct settings *s, const struct startup_runner *runner)
                 error_name(err));
     }
     return started;
+}
+
+/* -------------------------------------------------------------- impact -- */
+
+enum startup_impact startup_impact_rate(uint64_t cpu_ms, uint64_t read_bytes)
+{
+    if (cpu_ms > STARTUP_IMPACT_HIGH_CPU_MS || read_bytes > STARTUP_IMPACT_HIGH_READ)
+        return STARTUP_IMPACT_HIGH;
+    if (cpu_ms >= STARTUP_IMPACT_MEDIUM_CPU_MS || read_bytes >= STARTUP_IMPACT_MEDIUM_READ)
+        return STARTUP_IMPACT_MEDIUM;
+    return STARTUP_IMPACT_LOW;
+}
+
+const char *startup_impact_text(enum startup_impact impact)
+{
+    switch (impact) {
+    case STARTUP_IMPACT_LOW:    return "Low";
+    case STARTUP_IMPACT_MEDIUM: return "Medium";
+    case STARTUP_IMPACT_HIGH:   return "High";
+    default:                    return "Not measured";
+    }
+}
+
+/* One app being measured: its latest reading inside its window. */
+struct reading {
+    size_t   entry;
+    int64_t  pid;
+    uint64_t start_ms;                       /* when it started (uptime)      */
+    uint64_t cpu_ms, read_bytes;
+    bool     seen, done;
+};
+
+static struct process_entry measure_list[PROCESS_LIST_MAX];
+
+/* A reading of every app still inside its window; true while one is. */
+static bool take_readings(struct reading *r, size_t count, uint64_t window_ms)
+{
+    long n = process_list(measure_list, PROCESS_LIST_MAX);
+    uint64_t now = uptime_ms();
+    bool more = false;
+    for (size_t i = 0; i < count; i++) {
+        if (r[i].done)
+            continue;
+        const struct process_entry *p = NULL;
+        for (long k = 0; k < n; k++)
+            if (measure_list[k].pid == r[i].pid)
+                p = &measure_list[k];
+        /* Gone (collected): what we have counts. */
+        if (p == NULL || (r[i].seen && p->start_ms != r[i].start_ms)) {
+            r[i].done = true;
+            continue;
+        }
+        if (now - p->start_ms > window_ms) {
+            r[i].done = true;
+            if (r[i].seen)
+                continue;               /* the last reading was inside it */
+        }
+        r[i].seen = true;
+        r[i].start_ms = p->start_ms;
+        r[i].cpu_ms = p->cpu_time_ms;
+        struct process_details d;
+        if (process_details(r[i].pid, &d) == 0 && !(d.flags & PROCESS_DETAIL_IO_HIDDEN))
+            r[i].read_bytes = d.file_read_bytes;
+        if (p->state != PROCESS_ENTRY_RUNNING)
+            r[i].done = true;           /* ended: it uses no more */
+        more |= !r[i].done;
+    }
+    return more;
+}
+
+int startup_measure(uint64_t window_ms, uint64_t step_ms, const struct startup_runner *runner)
+{
+    struct settings *s = settings_open(STARTUP_DOMAIN);
+    if (s == NULL)
+        return 0;
+    static struct startup_entry entries[STARTUP_MAX];
+    static struct reading readings[STARTUP_MAX];
+    size_t count = startup_load(s, entries, STARTUP_MAX), tracked = 0;
+    for (size_t i = 0; i < count; i++)
+        if (entries[i].enabled && entries[i].last_ok && entries[i].last_pid > 0)
+            readings[tracked++] = (struct reading){ .entry = i, .pid = entries[i].last_pid };
+    if (step_ms == 0)
+        step_ms = 250;
+    while (take_readings(readings, tracked, window_ms))
+        sleep_ms(step_ms);
+
+    static const char *const words[] = { "", "low", "medium", "high" };
+    bool changed = false;
+    int measured = 0;
+    for (size_t i = 0; i < count; i++) {
+        const struct startup_entry *e = &entries[i];
+        if (!e->enabled)
+            continue;                   /* not started: its reading stays */
+        char section[SETTINGS_NAME_MAX];
+        section_of(e->id, section, sizeof section);
+        const struct reading *r = NULL;
+        for (size_t k = 0; k < tracked; k++)
+            if (readings[k].entry == i && readings[k].seen)
+                r = &readings[k];
+        if (r == NULL) {
+            if (e->impact != STARTUP_IMPACT_NONE) {
+                settings_remove(s, section, "impact_cpu_ms");
+                settings_remove(s, section, "impact_read_bytes");
+                settings_remove(s, section, "impact");
+                changed = true;
+            }
+            continue;
+        }
+        enum startup_impact impact = startup_impact_rate(r->cpu_ms, r->read_bytes);
+        if (settings_set_int(s, section, "impact_cpu_ms", (int64_t)r->cpu_ms) == 0 &&
+            settings_set_int(s, section, "impact_read_bytes", (int64_t)r->read_bytes) == 0 &&
+            settings_set_string(s, section, "impact", words[impact]) == 0)
+            changed = true;
+        measured++;
+        say(runner, "%s (%s): %s impact: %lu ms of CPU, %lu KB read in its first %lu s", e->id,
+            e->program, words[impact], (unsigned long)r->cpu_ms,
+            (unsigned long)(r->read_bytes / 1024), (unsigned long)(window_ms / 1000));
+    }
+    if (changed) {
+        int err = settings_save(s);
+        if (err < 0)
+            say(runner, "the impact could not be saved in %s: %s", settings_path(s),
+                error_name(err));
+    }
+    settings_close(s);
+    return measured;
 }

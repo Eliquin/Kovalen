@@ -1846,6 +1846,37 @@ size_t thread_snapshot(struct thread_info *out, size_t max)
     return count;
 }
 
+size_t thread_kernel_snapshot(struct kernel_thread_info *out, size_t max, size_t *total)
+{
+    size_t count = 0, all = 0;
+    uint64_t flags = irq_save();
+    raw_spin_lock(&threads_lock);
+    list_for_each(node, &all_threads) {
+        const struct thread *t = list_entry(node, struct thread, all_node);
+        /* Programs' threads are in the process list; the idle threads
+         * (id 0, one per processor) are the processors' idle time. */
+        if (t->process != NULL || t->id == 0 || t->state == THREAD_DEAD)
+            continue;
+        all++;
+        if (count == max)
+            continue;
+        struct kernel_thread_info *info = &out[count++];
+        memset(info, 0, sizeof *info);
+        info->id = t->id;
+        memcpy(info->name, t->name, THREAD_NAME_MAX);
+        info->name[THREAD_NAME_MAX - 1] = '\0';
+        info->state = t->state;
+        info->cpu = t->state == THREAD_RUNNING ? t->cpu : -1;
+        info->cpu_ns = thread_cpu_time_ns(t);
+        info->idle_wait = t->idle_wait;
+    }
+    raw_spin_unlock(&threads_lock);
+    irq_restore(flags);
+    if (total != NULL)
+        *total = all;
+    return count;
+}
+
 size_t thread_wait_snapshot(struct thread_wait_info *out, size_t max)
 {
     size_t count = 0;

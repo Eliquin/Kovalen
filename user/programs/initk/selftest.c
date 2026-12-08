@@ -10,6 +10,7 @@
  */
 #include "initk.h"
 #include "settings.h"           /* SETTINGS_FILE_MAX */
+#include "abi/init.h"           /* INIT_BOOT_LIST_* */
 
 static int checks, failed;
 
@@ -1103,6 +1104,147 @@ static void test_folder(void)
     dir_delete("/tmp/initktest");
 }
 
+/* ------------------------------------- root's list of boot choices -- */
+
+/* A system like the real one: the account and the session service, a
+ * critical one, the protected one, one the account service needs, and
+ * two ordinary ones - one of which another needs. */
+static void boot_system(const char *list)
+{
+    fresh();
+    add_with("acct", "role = \"accounts\"\nneeds = [\"base\"]\n");
+    add_with("base", "");
+    add_with("sess", "role = \"session\"\n");
+    add_with("crit", "critical = true\n");
+    add("securityk.conf", "[service]\nprogram = \"securityk\"\nprotected = true\n");
+    add_with("net", "");
+    add_with("web", "needs = [\"net\"]\n");
+    add_with("extra", "");
+    initk_set_overrides(&reg, "services.conf", list, list != NULL ? strlen(list) : 0);
+    initk_prepare(&reg, "");
+}
+
+static void test_overrides(void)
+{
+    /* No list: everything starts; what the system needs is marked. */
+    boot_system(NULL);
+    CHECK(reg.problem_count == 0, "no list, no problem");
+    CHECK(svc("net")->exclusion == INITK_INCLUDED && !svc("net")->boot_off, "net starts");
+    CHECK(svc("acct")->required && svc("sess")->required && svc("crit")->required &&
+          svc("securityk")->required, "the core services are required");
+    CHECK(svc("base")->required && strstr(svc("base")->required_why, "acct") != NULL,
+          "what a required service needs is required: %s", svc("base")->required_why);
+    CHECK(!svc("net")->required && !svc("web")->required && !svc("extra")->required,
+          "the others are not");
+
+    /* Turned off: left out (stopped, not failed), and whoever needs it
+     * too; `true` changes nothing. */
+    boot_system("# root's list\n[boot]\nnet = false\nextra = true\n");
+    CHECK(reg.problem_count == 0, "a good list, no problem");
+    if (reg.problem_count != 0)
+        show_problems();
+    CHECK(svc("net")->exclusion == INITK_DISABLED && svc("net")->boot_off &&
+          svc("net")->run.state == INITK_STOPPED && !svc("net")->run.wanted,
+          "net is turned off at boot");
+    CHECK(strstr(svc("net")->excluded_why, "turned off at boot by root") != NULL,
+          "with the reason: %s", svc("net")->excluded_why);
+    CHECK(svc("web")->exclusion == INITK_NEEDS_DISABLED && svc("web")->run.state == INITK_STOPPED,
+          "web needs it: left out too");
+    CHECK(svc("extra")->exclusion == INITK_INCLUDED && !svc("extra")->boot_off,
+          "extra = true: it starts");
+    CHECK(initk_outcome(&reg) == INITK_OUTCOME_NONE, "nothing failed");
+
+    /* What the system needs can't be turned off, by name or by needing:
+     * a warning, and it starts. */
+    boot_system("[boot]\nacct = false\nsess = no\ncrit = false\nsecurityk = false\nbase = false\n");
+    CHECK(svc("acct")->exclusion == INITK_INCLUDED && svc("sess")->exclusion == INITK_INCLUDED &&
+          svc("crit")->exclusion == INITK_INCLUDED && svc("securityk")->exclusion == INITK_INCLUDED &&
+          svc("base")->exclusion == INITK_INCLUDED, "the required ones start all the same");
+    CHECK(problem("services.conf", 2, "acct can't be turned off at boot") &&
+          problem("services.conf", 3, "nobody could log in") &&
+          problem("services.conf", 4, "critical") && problem("services.conf", 5, "protected") &&
+          problem("services.conf", 6, "acct needs it"), "each refusal is a warning");
+    CHECK(initk_error_count(&reg) == 0, "warnings, not errors");
+    char why[INIT_LOG_LINE_MAX];
+    CHECK(!initk_core_missing(&reg, (int)reg.count, "/res/services", why, sizeof why),
+          "the system can still be logged in to");
+
+    /* A broken list: every bad line a warning, skipped; the good ones count. */
+    boot_system("netk\n"                         /* 1: not a line */
+                "nosection = false\n"            /* 2: above [boot] */
+                "[boot]\n"
+                "ghost = false\n"                /* 4: no such service */
+                "net = \"off\"\n"                /* 5: a string, not true/false */
+                "web = 3\n"                      /* 6: a number */
+                "extra = false\n"                /* 7: fine */
+                "[other]\n"                      /* 8: not a section of this file */
+                "net = false\n"                  /* 9: in [other]: skipped */
+                "[boot\n");                      /* 10: broken */
+    CHECK(problem("services.conf", 1, "skipped") && problem("services.conf", 2, "above [boot]") &&
+          problem("services.conf", 4, "no service 'ghost'") &&
+          problem("services.conf", 5, "true (it starts at boot) or false") &&
+          problem("services.conf", 6, "true (it starts at boot) or false") &&
+          problem("services.conf", 8, "[other] is not a section") &&
+          problem("services.conf", 10, "skipped"), "each mistake is reported with its line");
+    if (initk_error_count(&reg) != 0)
+        show_problems();
+    CHECK(initk_error_count(&reg) == 0, "and only as a warning");
+    CHECK(svc("net")->exclusion == INITK_INCLUDED && svc("web")->exclusion == INITK_INCLUDED,
+          "the bad lines change nothing");
+    CHECK(svc("extra")->exclusion == INITK_DISABLED, "the good line counts");
+
+    /* Not text at all, or empty: ignored, everything starts. */
+    static const char binary[] = "[boot]\nnet = false\n\0garbage";
+    fresh();
+    add_with("net", "");
+    initk_set_overrides(&reg, "services.conf", binary, sizeof binary);
+    initk_prepare(&reg, "");
+    CHECK(svc("net")->exclusion == INITK_INCLUDED && problem("services.conf", 0, "0 byte"),
+          "a binary list is ignored with a warning");
+    boot_system("");
+    CHECK(reg.problem_count == 0 && svc("net")->exclusion == INITK_INCLUDED, "an empty list");
+    /* The last line about a service counts; a boot option stays the reason. */
+    boot_system("[boot]\nnet = false\nnet = true\nextra = false\n");
+    CHECK(svc("net")->exclusion == INITK_INCLUDED && svc("extra")->boot_off, "the last line");
+
+    /* Read from a file: a missing one is no problem; a folder is a warning. */
+    fresh();
+    add_with("net", "");
+    CHECK(initk_load_overrides(&reg, "/tmp/initk-no-such-list.conf") == -ENOENT &&
+          reg.problem_count == 0, "no list");
+    CHECK(initk_load_overrides(&reg, "/tmp") < 0 && reg.overrides == NULL &&
+          problem("/tmp", 0, "ignored"), "a folder is not a list: %zu", reg.problem_count);
+
+    /* The list comes into reach after the boot (the encrypted homes
+     * opened): read again, what it turns off - and what needs that - is
+     * marked left out; what the system needs never is. */
+    boot_system(NULL);
+    static const char later[] = "[boot]\nnet = false\ncrit = false\nbase = false\nghost = false\n";
+    initk_set_overrides(&reg, "services.conf", later, sizeof later - 1);
+    initk_reread_overrides(&reg);
+    CHECK(svc("net")->exclusion == INITK_DISABLED && svc("net")->boot_off, "net is now off");
+    CHECK(svc("web")->exclusion == INITK_NEEDS_DISABLED, "web needs it: off too");
+    CHECK(svc("crit")->exclusion == INITK_INCLUDED && svc("base")->exclusion == INITK_INCLUDED &&
+          svc("acct")->exclusion == INITK_INCLUDED, "what the system needs stays");
+    CHECK(svc("extra")->exclusion == INITK_INCLUDED, "the rest stays");
+    CHECK(problem("services.conf", 3, "crit can't be turned off") &&
+          problem("services.conf", 4, "acct needs it") &&
+          problem("services.conf", 5, "no service 'ghost'"), "the same warnings as at boot");
+    /* And nothing is turned back on by a later read. */
+    initk_set_overrides(&reg, "services.conf", "", 0);
+    initk_reread_overrides(&reg);
+    CHECK(svc("net")->exclusion == INITK_DISABLED, "never back on by a read");
+
+    /* Where the list is kept, so whether a change lasts. */
+    CHECK(initk_boot_list_kind(true, "sata0p1", false) == INIT_BOOT_LIST_DISK, "a disk");
+    CHECK(initk_boot_list_kind(true, "crypt0", false) == INIT_BOOT_LIST_ENCRYPTED,
+          "the encrypted homes");
+    CHECK(initk_boot_list_kind(true, "", true) == INIT_BOOT_LIST_MEMORY, "homes in memory");
+    CHECK(initk_boot_list_kind(true, "", false) == INIT_BOOT_LIST_LOCKED,
+          "in memory until the encrypted homes open");
+    CHECK(initk_boot_list_kind(false, "", true) == INIT_BOOT_LIST_MEMORY, "nothing to ask");
+}
+
 int initk_selftest(void)
 {
     printf("initk self-test\n");
@@ -1119,6 +1261,7 @@ int initk_selftest(void)
     test_backoff();
     test_requests();
     test_folder();
+    test_overrides();
     printf("  %d checks, %d failed\n", checks, failed);
     return failed == 0 ? 0 : 1;
 }

@@ -7,6 +7,7 @@
  *   STATS_MEMORY    struct memory_stats *out   0                        0
  *   STATS_SCHED     struct sched_summary *out  0                        0
  *   STATS_PROCESS   int64_t pid                struct process_details * 0
+ *   STATS_THREADS   struct kernel_thread_entry *out   size_t max        how many there are
  *
  * WHY A SEPARATE CALL
  * SYS_SYSTEM_INFO (abi/syscall.h) answers "how much memory is free"; a
@@ -30,7 +31,12 @@
  * which only its own account (or root) is told: it can reveal the names of
  * another person's folders; the same for its file and network byte counts
  * (they tell what another person is doing, as /proc/PID/io on Linux). Paths of programs and command lines are
- * public, as `ps` shows them on every Unix.
+ * public, as `ps` shows them on every Unix. The kernel's threads
+ * (STATS_THREADS): their names and states are public too; their CPU time
+ * is exact for root only and rounded down to 100 ms for everyone else
+ * (KERNEL_THREAD_COARSE), so that a thread which works for one device -
+ * the keyboard's, the network's - can't be watched to time what someone
+ * types.
  *
  * Errors: -EINVAL an unknown op or a non-zero unused argument, -EFAULT a
  * bad pointer, -ESRCH (STATS_PROCESS) no program with that pid.
@@ -43,6 +49,7 @@
 #define STATS_MEMORY    0u
 #define STATS_SCHED     1u
 #define STATS_PROCESS   2u
+#define STATS_THREADS   3u
 
 /*
  * STATS_MEMORY: where the RAM is (all in bytes). How the parts relate:
@@ -132,5 +139,37 @@ struct process_details {
     uint64_t net_sent_bytes;
 };
 _Static_assert(sizeof(struct process_details) == 864, "struct process_details is ABI");
+
+/*
+ * STATS_THREADS (K145): the kernel's own threads, one entry each - the
+ * work no program's line in SYS_PROCESS_LIST accounts for (drivers, the
+ * file system's writer, the network's...). Not the processors' idle
+ * threads, not programs' threads. Up to `max` entries are copied, in the
+ * order the threads were made; the return value is how many there are
+ * (more than max: call again with a bigger buffer; max 0 just counts).
+ * CPU time only grows, so a rate needs two samples, as for programs; an
+ * id is never reused while the machine runs.
+ */
+#define KERNEL_THREAD_NAME_MAX  32          /* with its '\0'                  */
+#define KERNEL_THREADS_MAX      512         /* the most one call copies       */
+
+#define KERNEL_THREAD_READY     0u          /* waits for its turn on a CPU    */
+#define KERNEL_THREAD_RUNNING   1u          /* on a CPU right now             */
+#define KERNEL_THREAD_WAITING   2u          /* waits for an event or a time   */
+
+#define KERNEL_THREAD_IDLE_WAIT (1u << 0)   /* waits for work (not hung)      */
+#define KERNEL_THREAD_COARSE    (1u << 1)   /* cpu_ns rounded down to 100 ms:
+                                             * the caller is not root         */
+
+struct kernel_thread_entry {
+    uint64_t id;                            /* the thread's number            */
+    char     name[KERNEL_THREAD_NAME_MAX];  /* "blkflush", '\0'-terminated    */
+    uint64_t cpu_ns;                        /* CPU time used since it started */
+    int32_t  cpu;                           /* RUNNING: on which; else -1     */
+    uint8_t  state;                         /* KERNEL_THREAD_READY ...        */
+    uint8_t  flags;                         /* KERNEL_THREAD_*                */
+    uint16_t reserved;                      /* 0                              */
+};
+_Static_assert(sizeof(struct kernel_thread_entry) == 56, "struct kernel_thread_entry is ABI");
 
 #endif

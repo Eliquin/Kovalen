@@ -37,6 +37,18 @@
  * group is the service's until its next start. INIT_MSG_LOG gives them
  * to root - the Task Manager's Services page, `service log NAME`.
  *
+ * STARTING AT BOOT (K148)
+ * The service files are on the read-only /res; root's choice of which
+ * of them start at boot is a list in root's own Settings
+ * (INITK_OVERRIDES_FOLDER/services.conf, initk.h), read once here before
+ * initk_prepare and changed by INIT_MSG_ENABLE / DISABLE - root only,
+ * never for a service the system needs, and only from the next boot on
+ * (a save waits at most LIST_LOCK_WAIT_MS for another's lock: -EBUSY).
+ * With encrypted homes root's home is not there at boot; every
+ * LIST_LOOK_MS the loop looks whether it came into reach (watch_list)
+ * and then reads the list again and stops what it turns off
+ * (reread_list) - never a service the system needs.
+ *
  * SHUTDOWN
  * INIT_MSG_POWER (from root, the foreground program or the kernel's own
  * console): nothing starts any more, the services stop in the reverse
@@ -49,6 +61,7 @@
 #include "abi/accountservice.h"
 #include "initk.h"
 #include "abi/init.h"
+#include "settings.h"
 
 #define OUTPUT_BURST        50          /* log lines per service...       */
 #define OUTPUT_WINDOW_MS    10000       /* ...in this long                */
@@ -56,6 +69,8 @@
 #define SHUTDOWN_LIMIT_MS   60000
 #define REAP_FALLBACK_MS    1000        /* drain checks while a group lingers */
 #define BOOT_OPTIONS_MAX    1024
+#define LIST_LOCK_WAIT_MS   200         /* root's list: never stall longer */
+#define LIST_LOOK_MS        1000        /* has root's list come into reach? */
 
 /* What the loop keeps per service beside the policy's run state. */
 struct live {
@@ -75,6 +90,21 @@ struct live {
 
 static struct initk_registry registry;   /* big: not on the stack */
 static struct live live[INITK_SERVICES_MAX];
+/* Where root's list of services turned off at boot is (K148). */
+static char overrides_folder[FILE_PATH_MAX];
+static char overrides_path[FILE_PATH_MAX];
+static bool test_mode;
+
+/* Where the list is now: the volume of its folder (or of the nearest
+ * folder above it) and whether the folder and the file are there. A
+ * change, with a file there, means it came into reach: read again. */
+struct list_place {
+    bool known;                         /* a volume could be asked          */
+    char device[16];                    /* fs_info's: "" in memory          */
+    bool folder, file;
+};
+static struct list_place list_place;
+static uint64_t list_looked_ms;
 static int port = -1;
 static bool shutting_down;
 static unsigned shutdown_action;
@@ -496,6 +526,92 @@ static uint8_t abi_flags(const struct initk_service *s)
     return f;
 }
 
+/* ------------------------------------------- root's list's place -- */
+
+static void look_at_list(struct list_place *p)
+{
+    memset(p, 0, sizeof *p);
+    struct file_info info;
+    p->folder = file_stat(overrides_folder, &info) == 0 && info.type == FILE_TYPE_DIR;
+    p->file = file_stat(overrides_path, &info) == 0;
+    /* The folder, else /home/root, else /home: the volume root's home is
+     * on even before root saved anything. */
+    char where[FILE_PATH_MAX];
+    strlcpy(where, overrides_folder, sizeof where);
+    for (int up = 0; up < 3; up++) {
+        struct fs_info fs;
+        if (fs_info(where, &fs) == 0) {
+            p->known = true;
+            strlcpy(p->device, fs.device, sizeof p->device);
+            return;
+        }
+        char *slash = strrchr(where, '/');
+        if (slash == NULL || slash == where)
+            return;
+        *slash = '\0';
+    }
+}
+
+/* INIT_BOOT_LIST_*: whether a change to the list will last. */
+static uint8_t boot_list_kind(void)
+{
+    if (test_mode)
+        return INIT_BOOT_LIST_DISK;     /* the test's folder stands for a disk */
+    struct list_place p;
+    look_at_list(&p);
+    struct login_info info;
+    bool in_memory = login_info(&info) == 0 && (info.flags & LOGIN_FLAG_IN_MEMORY);
+    return initk_boot_list_kind(p.known, p.device, in_memory);
+}
+
+/* The same, for the log line of a change ("" when it simply lasts). */
+static const char *boot_list_note(void)
+{
+    switch (boot_list_kind()) {
+    case INIT_BOOT_LIST_ENCRYPTED:
+        return "; with encrypted homes it counts once they open, at each boot's first login";
+    case INIT_BOOT_LIST_MEMORY:
+        return "; but root's home is in memory and forgotten at shutdown: it won't last "
+               "past this boot";
+    case INIT_BOOT_LIST_LOCKED:
+        return "; but root's home is not open yet: the change is lost when the encrypted "
+               "homes open";
+    default:
+        return "";
+    }
+}
+
+static uint8_t abi_boot(const struct initk_service *s)
+{
+    return s->required ? INIT_BOOT_REQUIRED : s->boot_off ? INIT_BOOT_DISABLED
+                                                          : INIT_BOOT_ENABLED;
+}
+
+/*
+ * Root's list (K148): `name` starts at boot (`on`) or not, written with
+ * the settings library (atomic, merged with what is there: root may have
+ * edited the file by hand meanwhile). On: its line goes, so the default -
+ * it starts - counts again. The folder is made when it is missing.
+ */
+static int write_boot_choice(const char *name, bool on)
+{
+    struct settings *st = settings_open_in(overrides_folder, INITK_OVERRIDES_DOMAIN);
+    if (st == NULL)
+        return -ENOMEM;
+    /* Someone else saving it (root's editor): don't stall every service
+     * for seconds - say -EBUSY and let root try again. */
+    settings_set_lock_wait(st, LIST_LOCK_WAIT_MS);
+    int err = on ? settings_remove(st, INITK_OVERRIDES_SECTION, name)
+                 : settings_set_bool(st, INITK_OVERRIDES_SECTION, name, false);
+    if (err == 0) {
+        err = settings_save(st);
+        if (err == -ENOENT && dir_create(overrides_folder) == 0)
+            err = settings_save(st);
+    }
+    settings_close(st);
+    return err;
+}
+
 /* "process 12", or `kernel` for pid 0 (a request the kernel sent). */
 static void asker_text(int64_t pid, const char *kernel, char *out, size_t size)
 {
@@ -571,6 +687,7 @@ static void handle_request(const struct init_request *rq, size_t size,
             strlcpy(b->name, s->name, sizeof b->name);
             b->state = abi_state(s->run.state);
             b->flags = abi_flags(s);
+            b->boot = abi_boot(s);
             b->restarts = s->run.restarts;
         }
         break;
@@ -588,7 +705,35 @@ static void handle_request(const struct init_request *rq, size_t size,
         st->last_exit = s->run.has_exited ? s->run.last_exit : 0;
         st->state = abi_state(s->run.state);
         st->flags = abi_flags(s);
+        st->boot = abi_boot(s);
+        st->boot_list = boot_list_kind();
         strlcpy(st->user, s->user, sizeof st->user);
+        break;
+    }
+    case INIT_MSG_ENABLE:
+    case INIT_MSG_DISABLE: {
+        /* Root's list of services turned off at boot (K148): root's alone,
+         * and never a service the system needs. From the next boot on. */
+        struct initk_service *s = &registry.services[i];
+        bool on = rq->op == INIT_MSG_ENABLE;
+        if (!root || (!on && s->required)) {
+            result = -EPERM;
+            break;
+        }
+        result = write_boot_choice(s->name, on);
+        char who[48];
+        asker_text(info->sender_pid, "the kernel", who, sizeof who);
+        if (result < 0) {
+            log_about((size_t)i, INIT_LOG_WARN, "initk: %s: root's list of services turned "
+                      "off at boot could not be written (%s)", s->name, error_name(-result));
+            break;
+        }
+        if (s->boot_off != !on)
+            log_about((size_t)i, INIT_LOG_INFO, "initk: %s: %s at boot from the next boot on "
+                      "(asked for by %s)%s", s->name, on ? "starts" : "does not start", who,
+                      boot_list_note());
+        s->boot_off = !on;
+        look_at_list(&list_place);      /* our own write: not "came into reach" */
         break;
     }
     case INIT_MSG_START:
@@ -692,9 +837,9 @@ static void drain_port(uint64_t now)
 
 /* ------------------------------------------------------------- setup -- */
 
-static void log_problems(void)
+static void log_problems_from(size_t first)
 {
-    for (size_t k = 0; k < registry.problem_count; k++) {
+    for (size_t k = first; k < registry.problem_count; k++) {
         const struct initk_problem *p = &registry.problems[k];
         unsigned level = p->severity == INITK_ERROR ? INIT_LOG_FAIL : INIT_LOG_WARN;
         const char *kind = p->severity == INITK_ERROR ? "error" : "warning";
@@ -705,6 +850,11 @@ static void log_problems(void)
         else
             log_line(level, "initk: %s, line %u: %s: %s", p->file, p->line, kind, p->message);
     }
+}
+
+static void log_problems(void)
+{
+    log_problems_from(0);
     if (registry.problems_dropped > 0)
         log_line(INIT_LOG_FAIL, "initk: ... and %zu more problems", registry.problems_dropped);
     for (size_t k = 0; k < registry.count; k++) {
@@ -740,6 +890,63 @@ static void boot_options(char *out, size_t size)
     }
 }
 
+/*
+ * Root's list came into reach after the boot (K148): the encrypted homes
+ * opened at the first login, or a disk with the homes came. Read it
+ * again and stop what it turns off now - and what needs that - as if
+ * root had stopped them; never a service the system needs (initk_reread_
+ * overrides marks none). Looked at every LIST_LOOK_MS; our own writes
+ * don't count (look_at_list after them).
+ */
+static void reread_list(uint64_t now)
+{
+    static enum initk_exclusion before[INITK_SERVICES_MAX];
+    for (size_t i = 0; i < registry.count; i++)
+        before[i] = registry.services[i].exclusion;
+    size_t problems = registry.problem_count;
+    initk_load_overrides(&registry, overrides_path);
+    log_line(INIT_LOG_INFO, "initk: root's list of services turned off at boot came into "
+             "reach (%s): reading it again", overrides_path);
+    initk_reread_overrides(&registry);
+    log_problems_from(problems);
+    for (size_t i = 0; i < registry.count; i++) {
+        struct initk_service *s = &registry.services[i];
+        if (before[i] != INITK_INCLUDED || s->exclusion == INITK_INCLUDED)
+            continue;
+        if (s->required) {              /* (can't happen: never marked) */
+            s->exclusion = before[i];
+            continue;
+        }
+        char why[INITK_REASON_SIZE];
+        if (s->exclusion == INITK_DISABLED)
+            snprintf(why, sizeof why, "disabled at boot in %s.conf", INITK_OVERRIDES_DOMAIN);
+        else
+            strlcpy(why, s->excluded_why, sizeof why);
+        enum initk_state state = s->run.state;
+        struct initk_step step;
+        bool runs = state == INITK_STARTING || state == INITK_READY ||
+                    state == INITK_STOPPING || state == INITK_WAITING;
+        if (initk_on_stop_request(s, why, now, &step))
+            apply(i, &step);
+        if (runs)
+            log_about(i, INIT_LOG_INFO, "initk: %s: stopped: %s", s->name, why);
+    }
+}
+
+static void watch_list(uint64_t now)
+{
+    if (shutting_down || now - list_looked_ms < LIST_LOOK_MS)
+        return;
+    list_looked_ms = now;
+    struct list_place p;
+    look_at_list(&p);
+    bool changed = p.known != list_place.known || p.folder != list_place.folder ||
+                   p.file != list_place.file || strcmp(p.device, list_place.device) != 0;
+    list_place = p;
+    if (changed && p.file)
+        reread_list(now);
+}
+
 /* --------------------------------------------------------- the loop -- */
 
 int initk_process_one(const char *dir, bool test)
@@ -758,6 +965,18 @@ int initk_process_one(const char *dir, bool test)
     boot_options(options, sizeof options);
     initk_registry_init(&registry, &initk_system_checks);
     int loaded = initk_load_dir(&registry, dir);
+    /* Root's list of services turned off at boot (K148): none, or a
+     * broken one, starts everything - it can only leave things out. */
+    test_mode = test;
+    if (test)
+        snprintf(overrides_folder, sizeof overrides_folder, "%s/settings", dir);
+    else
+        strlcpy(overrides_folder, INITK_OVERRIDES_FOLDER, sizeof overrides_folder);
+    snprintf(overrides_path, sizeof overrides_path, "%s/%s.conf", overrides_folder,
+             INITK_OVERRIDES_DOMAIN);
+    look_at_list(&list_place);          /* a change later: it came into reach */
+    list_looked_ms = uptime_ms();
+    initk_load_overrides(&registry, overrides_path);
     initk_prepare(&registry, options);
     log_problems();
     log_line(loaded >= 0 ? INIT_LOG_OK : INIT_LOG_FAIL, "initk: %zu service file(s) in %s, "
@@ -800,6 +1019,7 @@ int initk_process_one(const char *dir, bool test)
     for (;;) {
         uint64_t now = uptime_ms();
         collect_service_lines();
+        watch_list(now);
 
         /* Start what may start; fail what never can. A start can make
          * another service startable in the same turn (a service that is
@@ -887,6 +1107,8 @@ int initk_process_one(const char *dir, bool test)
                          : deadline <= now ? 0 : deadline - now;
         if (draining && (timeout == TIMEOUT_FOREVER || timeout > REAP_FALLBACK_MS / 10))
             timeout = REAP_FALLBACK_MS / 10;    /* a group's count has no event */
+        if (!shutting_down && (timeout == TIMEOUT_FOREVER || timeout > LIST_LOOK_MS))
+            timeout = LIST_LOOK_MS;             /* root's list: no event either */
         if (count == 0) {
             sleep_ms(timeout == TIMEOUT_FOREVER ? 1000 : timeout);
         } else {

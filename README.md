@@ -159,16 +159,27 @@ understand all of it.
   Windows 11's: a process table with 13 columns to choose from, search by
   name, PID or path, grouped into your processes, Kovalen's (the kernel,
   process 1, the services and everything run by root or a service account)
-  and other people's, each group folding away and sorted on its own; a
+  and other people's, each group folding away and sorted on its own; the
+  kernel's own threads one row each under the Kernel line - name, CPU and
+  state (`taskmgr --kernel-threads`; to anyone but root their CPU time
+  only in tenths of a second); a
   right-click menu - End process, End process tree,
   Open file location, Properties, Copy; a Services page listing every
   `initk` service - its state, process, account, restarts, critical and
-  protected marks and why it last failed - with Start, Stop and Restart
-  that go through `initk` and its rules (root only; protected services
-  never stop), and for root the selected service's last lines: what
+  protected marks, whether it starts at boot, and why it last failed -
+  with Start, Stop and Restart that go through `initk` and its rules
+  (root only; protected services never stop), Enable and Disable at boot
+  (root only, from the next boot on; what the system needs - critical,
+  protected, the account and session services and what they need - can
+  never be disabled; `service enable|disable NAME` does it too; with
+  encrypted homes it takes effect at each boot's first login, when they
+  open, and with homes in memory it lasts this boot only - both say so), and for
+  root the selected service's last lines: what
   `initk` logged about it and what its processes logged (`service log
   NAME` shows them too); a Startup apps page with the programs your desktop starts
-  when you log in - add, remove, switch on and off; they run with your
+  when you log in - add, remove, switch on and off, and each one's
+  startup impact (Low, Medium or High, from the CPU time it used and what
+  it read in its first 10 seconds); they run with your
   rights only, from trusted places, and one that is missing or fails is
   logged and skipped; a Performance page with a card and
   60-second graph for the CPU (overall or per core), the memory (what it is
@@ -470,7 +481,8 @@ understand all of it.
     (no `run`); `volume apps` lists the programs playing and `volume app
     music 40` sets one program's volume, as Settings > Sound does;
     `startup` lists and edits your startup apps (`startup add notepad`,
-    `startup disable ID`, `startup remove ID`), as the Task Manager does
+    `startup disable ID`, `startup remove ID`) and each one's startup
+    impact, as the Task Manager does
   - `search WORDS` finds files by name with the Search app's own index
     and rules (`search --in /disk1 *.jpg|*.png`, `ext:mp3;flac`,
     `--sort size`); `du [FOLDER]` shows how big each folder is; `recover [--partial]

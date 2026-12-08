@@ -18,6 +18,10 @@
  *   last_result = "started (process 41)"
  *   last_ok     = true
  *   last_pid    = 41
+ *   # Measured by the desktop after it (startup_measure, below):
+ *   impact_cpu_ms     = 140              # CPU time in its first 10 s
+ *   impact_read_bytes = 52000            # bytes it read from files then
+ *   impact            = "low"            # for people; the numbers count
  *
  * The Task Manager's Startup apps page edits it (enable, disable, add,
  * remove); `config` or Notepad can too.
@@ -61,6 +65,46 @@
 #define STARTUP_RESULT_MAX   96
 #define STARTUP_COMMAND_MAX  256             /* "program arg arg" typed in    */
 
+/*
+ * STARTUP IMPACT (K146) - how much an app weighs on the login, as
+ * Windows' "Startup impact". THE THRESHOLDS ARE HERE AND NOWHERE ELSE:
+ * startup_impact_rate() is the only code that compares against them,
+ * and the Task Manager, `startup` and the tests all ask it.
+ *
+ * What is measured: over the app's first STARTUP_IMPACT_WINDOW_MS after
+ * it started, the CPU time it used (SYS_PROCESS_LIST cpu_time_ms) and
+ * the bytes it read from files (SYS_PROCESS_DETAILS file_read_bytes).
+ * The latest reading inside the window counts; an app that ends early
+ * keeps what it had used by then. Its threads' work is in its CPU time;
+ * programs it starts itself are not.
+ *
+ *   High    more than 1 s of CPU, or more than 3 MB read
+ *   Medium  at least 300 ms of CPU, or at least 300 KB read
+ *   Low     less than both
+ *   (none)  not measured yet: never started, not started at the last
+ *           login, or the desktop could not see it
+ *
+ * The figures are Windows' own (its documentation of startup impact);
+ * a reading is one login's, so it can change from one login to the next.
+ */
+#define STARTUP_IMPACT_WINDOW_MS       10000u
+#define STARTUP_IMPACT_HIGH_CPU_MS     1000u                /* more than     */
+#define STARTUP_IMPACT_HIGH_READ       (3u * 1024 * 1024)   /* more than     */
+#define STARTUP_IMPACT_MEDIUM_CPU_MS   300u                 /* at least      */
+#define STARTUP_IMPACT_MEDIUM_READ     (300u * 1024)        /* at least      */
+
+enum startup_impact {
+    STARTUP_IMPACT_NONE,                     /* not measured                  */
+    STARTUP_IMPACT_LOW,
+    STARTUP_IMPACT_MEDIUM,
+    STARTUP_IMPACT_HIGH,
+};
+
+/* The rating of one reading (see above). Never NONE. */
+enum startup_impact startup_impact_rate(uint64_t cpu_ms, uint64_t read_bytes);
+/* "Low", "Medium", "High"; "Not measured" for NONE. */
+const char *startup_impact_text(enum startup_impact impact);
+
 struct startup_entry {
     char     id[STARTUP_ID_MAX];             /* "notepad", "notepad-2"        */
     char     name[STARTUP_NAME_MAX];
@@ -73,6 +117,11 @@ struct startup_entry {
     char     last_result[STARTUP_RESULT_MAX];
     bool     last_ok;
     int64_t  last_pid;                       /* 0 none                        */
+    /* Its impact at the last measured login (startup_measure): rated from
+     * the numbers when read, so a change of threshold counts at once. */
+    enum startup_impact impact;              /* NONE: not measured            */
+    uint64_t impact_cpu_ms;
+    uint64_t impact_read_bytes;
 };
 
 /* Every entry of the list in `s` (file order), at most `max`. Sections
@@ -134,5 +183,17 @@ struct startup_runner {
     void     *context;
 };
 int  startup_run(struct settings *s, const struct startup_runner *runner);
+
+/*
+ * Measure the apps the last startup_run started (their last_pid, in the
+ * person's list) for `window_ms` - STARTUP_IMPACT_WINDOW_MS at login -
+ * sampling every `step_ms`, and write each one's impact_* into the list
+ * (saved: merged with what changed meanwhile). An enabled entry that
+ * did not start at this login loses its old reading (it would be
+ * another login's); a disabled one keeps it. Blocks for the window: the desktop runs it on a thread of
+ * its own. `log` hears one line per app ("spin: high impact: 2010 ms of
+ * CPU, 0 KB read"). Returns how many were measured.
+ */
+int  startup_measure(uint64_t window_ms, uint64_t step_ms, const struct startup_runner *runner);
 
 #endif
