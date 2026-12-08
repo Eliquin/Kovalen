@@ -192,7 +192,7 @@ never reused, even if its call is removed.
 | 83 | `SYS_INIT` - the calls only process 1 (initk) may make (`src/abi/process.h`) | in use |
 | 84 | `SYS_SESSION` - what the session manager (sessionk) asks the kernel (`src/abi/session.h`) | in use |
 | 85 | `SYS_LINK` - symbolic and hard links: create a symbolic link, read one, create a hard link, stat without following (`src/abi/file.h`; Stage F step 1, December 2026) | reserved |
-| 86 | `SYS_LOCK` - advisory file locks: whole-file shared/exclusive and byte ranges, held by an open file, waiting with a timeout (`src/abi/file.h`; Stage F step 1, December 2026) | reserved |
+| 86 | `SYS_LOCK` - advisory file locks: whole-file shared/exclusive and byte ranges, held by an open file, waiting with a timeout (`src/abi/file.h`, `src/fs/lock.c`; Stage F step 1, December 2026) | in use |
 | 87+ | free - reserve here first | |
 
 v0.2 also reserves: `SYS_NET` operations 48-63 for the firewall (S6).
