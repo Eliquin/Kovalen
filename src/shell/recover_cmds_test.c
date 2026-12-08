@@ -638,3 +638,84 @@ KTEST(shell_recover_replaces_a_link_that_points_elsewhere)
     vfs_rmdir(LN "/src");
     vfs_rmdir(LN);
 }
+
+/* Another disk of the same name and size put in place of SOURCE or DEST
+ * between two files (unmounted, the stick swapped, mounted again at the
+ * same place): never taken for the one the copy started with. */
+static struct block_device *swapped;    /* the disk swapped; then its successor */
+static const char *swap_at;             /* where it is mounted                  */
+static const char *swap_when;           /* before the file whose name holds this */
+
+static void swap_disk(const char *from)
+{
+    if (strstr(from, swap_when) == NULL || swapped == NULL)
+        return;
+    char name[16], where[FILE_PATH_MAX];
+    strlcpy(name, swapped->name, sizeof name);
+    uint64_t sectors = swapped->sectors;
+    if (storage_unmount(swap_at) < 0)
+        return;
+    block_unregister(swapped);
+    ramdisk_destroy(swapped);
+    swapped = ramdisk_create(name, sectors);
+    if (swapped == NULL)
+        return;
+    swapped->ejected = true;
+    if (block_register(swapped) < 0 || fat_format(swapped, "KTSWAP") < 0 ||
+        storage_mount_named_at(name, swap_at, where) < 0)
+        return;
+    put(SRCVOL "/a.txt", 5000, 77);         /* (only lands on a swapped source) */
+}
+
+KTEST(shell_recover_another_disk_of_the_same_name_and_size_is_not_the_same)
+{
+    /* DEST swapped: "Destination failure", nothing written to the new disk. */
+    swapped = make_fat_disk("ktrc8", 40 * 2048);
+    KCHECK(swapped != NULL);
+    if (swapped == NULL)
+        return;
+    make_source();
+    swap_at = DST;
+    swap_when = "beach";
+    struct recover_faults f = { .before_file = swap_disk };
+    recover_test_faults(&f);
+    capture();
+    cmd_recover(SRC " " DST);
+    recover_test_faults(NULL);
+    KCHECK(said("Destination failure"));
+    KCHECK(strstr(said_text, "The disk being written to is gone") != NULL);
+    KCHECK(swapped != NULL && !exists(DST "/ktrec"));
+    remove_source();
+    drop_disk(swapped);
+
+    /* SOURCE swapped (a file on its own): "Source disappeared", and the
+     * other disk's file of the same name is not copied. */
+    struct block_device *disk = make_fat_disk("ktrc9", 40 * 2048);
+    swapped = ramdisk_create("ktrcq", 40 * 2048);
+    KCHECK(disk != NULL && swapped != NULL);
+    if (disk == NULL || swapped == NULL)
+        return;
+    swapped->ejected = true;
+    char where[FILE_PATH_MAX];
+    KCHECK_EQ(block_register(swapped), 0);
+    KCHECK_EQ(fat_format(swapped, "KTSWAP"), 0);
+    KCHECK_EQ(storage_mount_named_at("ktrcq", SRCVOL, where), 0);
+    put(SRCVOL "/a.txt", 5000, 1);
+    swap_at = SRCVOL;
+    swap_when = "a.txt";
+    recover_test_faults(&f);
+    capture();
+    cmd_recover(SRCVOL "/a.txt " DST);
+    recover_test_faults(NULL);
+    KCHECK(said("Source disappeared"));
+    KCHECK(!exists(DST "/a.txt"));
+
+    storage_unmount(SRCVOL);
+    vfs_rmdir(SRCVOL);
+    if (swapped != NULL) {
+        block_unregister(swapped);
+        ramdisk_destroy(swapped);
+        swapped = NULL;
+    }
+    drop_disk(disk);
+}

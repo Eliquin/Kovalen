@@ -20,7 +20,8 @@ struct recover_faults {
     int      report_error;              /* saving the report fails with this */
     int      relink_error;              /* making a link again (one in DEST
                                          * pointed elsewhere) fails with this */
-    void   (*before_file)(const char *from);   /* before each file is copied */
+    void   (*before_file)(const char *from);   /* before each file is looked
+                                                 * at (and copied)          */
 };
 void recover_test_faults(const struct recover_faults *faults);
 /* Tests only: the most bytes a report held since recover_test_faults()

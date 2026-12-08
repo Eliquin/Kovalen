@@ -85,10 +85,14 @@ static uint64_t unseen_total(const struct unseen *u)
     return u->unopened + u->cut_short + u->too_long + u->too_deep + u->no_memory + u->unknown;
 }
 
-/* A volume, as statfs describes it: is it still the same one? */
+/* A volume: is it still the same one? The device's plug number tells
+ * another stick under the same name (and of the same size) apart; the
+ * volume serial another volume put on the same stick. */
 struct volume_id {
     char     type[16], device[16];
     uint64_t total;
+    uint64_t plug;                  /* 0: a volume in memory             */
+    uint32_t serial;                /* 0: none (FAT, exFAT, NTFS have one) */
 };
 
 struct job {
@@ -220,6 +224,7 @@ static void note(struct job *j, const char *path, const char *why)
 static bool same_volume(const struct volume_id *a, const struct volume_id *b)
 {
     return strcmp(a->type, b->type) == 0 && strcmp(a->device, b->device) == 0 &&
+           a->plug == b->plug && a->serial == b->serial &&
            (a->device[0] == '\0' || a->total == b->total);
 }
 
@@ -227,6 +232,8 @@ static bool identify(const char *path, struct volume_id *out)
 {
     struct fs_info info;
     if (vfs_statfs(path, &info) < 0)
+        return false;
+    if (vfs_volume_plug(path, &out->plug) < 0 || vfs_volume_serial(path, &out->serial) < 0)
         return false;
     strlcpy(out->type, info.type, sizeof out->type);
     strlcpy(out->device, info.device, sizeof out->device);
@@ -250,13 +257,14 @@ static bool interrupted(struct job *j)
 }
 
 /* Was the disk of a volume pulled out? (It stays mounted, its reads
- * failing, until no file is open there.) */
+ * failing, until no file is open there.) A device of that name with
+ * another plug number is another stick put in its place. */
 static bool disk_gone(const struct volume_id *v)
 {
     if (v->device[0] == '\0')
         return false;
     struct block_device *dev = block_get(v->device);
-    bool gone = dev == NULL || dev->unregistered ||
+    bool gone = dev == NULL || dev->unregistered || dev->plug != v->plug ||
                 (dev->parent != NULL ? dev->parent : dev)->detached;
     block_put(dev);
     return gone;
@@ -488,11 +496,11 @@ static void file(struct job *j, const char *from, const char *to, uint64_t size)
         note(j, from, "4 GiB or more: a FAT32 disk can't hold it (an exFAT one can)");
         return;
     }
+    if (faults.before_file != NULL)
+        faults.before_file(from);
     /* Both sides still the ones the copy started with? */
     if (sides_gone(j))
         return;
-    if (faults.before_file != NULL)
-        faults.before_file(from);
     struct file_info there;
     if (vfs_stat(to, &there) == 0 && there.type == FILE_TYPE_FILE && there.size == size &&
         same_contents(j, from, to, size)) {
