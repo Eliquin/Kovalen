@@ -736,6 +736,21 @@ Order: the partition, then programs run from disk with the hash rule
 (K13), then `install`/`uninstall` and the format; the owner's first own
 app is the first one installed this way.
 
+**Recovery hardened after an outside review (December 2026).** An
+outside review of the console and recovery code found real gaps, all
+fixed with failure-injection tests: `image --resume` checks that the map
+belongs to the disk (`# source:` line; `--force-source` only when no id
+exists or the owner is certain) and that the image really holds what the
+map calls copied (short parts are copied again, never padded; FILE.sums
+checks copied chunks); `recover` counts what it could not list and copies
+an incomplete plan only with `--partial`; a FAT `fsck` without repair
+writes nothing; `fsck` no longer reads a released device; the final lines
+say exactly what happened ("verified" never with unreadable sectors); the
+rescue banner offers only what works there, and `help recovery` guides.
+Later, not now: moving `recover` and `image` out of the kernel into
+programs (the kernel keeping device access and policy), so a bug in them
+can't take the system down.
+
 ### Real hardware checkpoints
 
 At the end of every stage the owner boots the ISO on the Legion 5 and
