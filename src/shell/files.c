@@ -734,7 +734,8 @@ void cmd_disks(const char *args)
         char size[16], where[FILE_PATH_MAX];
         human_size(d->sectors * SECTOR_SIZE, size, sizeof size);
         if (storage_mount_point(d, where) < 0)
-            strlcpy(where, d->parent == NULL ? "" : "-", sizeof where);
+            strlcpy(where, storage_is_bitlocker(d) ? "BitLocker-protected"
+                           : d->parent == NULL ? "" : "-", sizeof where);
         char serial[16] = "";
         uint32_t number = storage_volume_serial(d);
         if (number != 0)                    /* what a rule in disks.conf names */
@@ -812,6 +813,11 @@ static void mount_one(const char *name, const char *path)
     }
     if (err == -ENODEV) {
         kprintf("mount: no device '%s' ('disks' lists them)\n", name);
+        return;
+    }
+    if (err < 0 && storage_is_bitlocker_named(name)) {
+        kprintf("mount: %s is BitLocker-protected (Windows' encryption): Kovalen can't "
+                "read it\n", name);
         return;
     }
     if (err == -EBUSY && mount_point_of(name, where) == 0) {

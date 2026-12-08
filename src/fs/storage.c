@@ -212,6 +212,26 @@ void storage_driver_report(struct hwinfo_drivers *out)
     mutex_unlock(&storage_mutex);
 }
 
+/* Windows' BitLocker: the volume's first sector says "-FVE-FS-" where
+ * NTFS says "NTFS    ". Kovalen can't read it (that needs the recovery
+ * key and the whole BitLocker format); it only says so. */
+bool storage_is_bitlocker(struct block_device *dev)
+{
+    uint8_t *boot = kmalloc(512);
+    bool locked = boot != NULL && block_read(dev, 0, 1, boot) == 0 &&
+                  memcmp(boot + 3, "-FVE-FS-", 8) == 0;
+    kfree(boot);
+    return locked;
+}
+
+bool storage_is_bitlocker_named(const char *name)
+{
+    struct block_device *dev = block_get(name);
+    bool locked = dev != NULL && storage_is_bitlocker(dev);
+    block_put(dev);
+    return locked;
+}
+
 uint32_t storage_volume_serial(struct block_device *dev)
 {
     size_t kind;
@@ -341,9 +361,16 @@ static void automount_locked(void)
         char path[FILE_PATH_MAX];
         size_t kind;
         const char *name;
-        if (dev->ejected || block_claimed(dev) || storage_mount_point(dev, path) == 0 ||
-            (name = kind_of(dev, &kind)) == NULL)
+        if (dev->ejected || block_claimed(dev) || storage_mount_point(dev, path) == 0)
             continue;
+        if ((name = kind_of(dev, &kind)) == NULL) {
+            if (!dev->said_bitlocker && storage_is_bitlocker(dev)) {
+                dev->said_bitlocker = true;
+                klog_info("%s: BitLocker-protected (Windows' encryption): not mounted, Kovalen "
+                          "can't read it", dev->name);
+            }
+            continue;
+        }
         int err = mount_locked(dev, NULL, path);
         if (err < 0) {
             klog_warn("%s: can't mount its %s volume (%s)", dev->name, name,

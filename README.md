@@ -1122,6 +1122,9 @@ system disk, so a stick's own files stay where they are (in the other
 entries the first writable FAT32 disk becomes the system disk). All of
 this is root's: another account mounts only USB sticks and reads only
 what is its own.
+A Windows partition encrypted with BitLocker can't be read: `disks`
+shows it as *BitLocker-protected* and `mount` says so (Kovalen never
+writes to it).
 
 **The console instead.** The boot menu (3 seconds) has a second entry,
 *Kovalen (console only)*: the same system, but it stays at the text

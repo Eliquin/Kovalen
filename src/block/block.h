@@ -109,6 +109,7 @@ struct block_device {
                                          * last read (sequential hint)     */
     bool     unflushed;                 /* whole disks: written since the
                                          * last cache flush (cache_lock)   */
+    bool     said_bitlocker;            /* storage logged it once (storage.c) */
     bool     ejected;                   /* unmounted by the person: not
                                          * mounted again by itself (storage.c) */
     bool     claimed;                   /* whole disks: being changed by the
