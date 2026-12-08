@@ -516,7 +516,10 @@ until the kernel is hardened and fast*). After the Foundation:
    measures. **The numbers to beat**, QEMU (TCG, one processor) in the
    test run - the Legion's own are to be taken with `bench` there: system
    call 391 ns, thread switch 6.9 us, page fault 2.8 us, thread start
-   54 us, kernel ready at 523 ms; K90 done after it, December 2026: programs are
+   54 us, kernel ready at 523 ms. **The Legion's** (Helium-351, December
+   2026): system call 195 ns, thread switch 1.3 us, page fault 1.26 us,
+   thread start 19.8 us, kernel ready at 744 ms, login shown at 807 ms,
+   the desktop ready 52 ms after the password; K90 done after it, December 2026: programs are
    mapped from their files, not copied): a second full audit of `src/` after the v0.3
    changes; the kernel debt that is cheap now and expensive later
    (program images mapped instead of copied K90, CPU exceptions as
@@ -542,8 +545,8 @@ until the kernel is hardened and fast*). After the Foundation:
    Foundation stress program still passes (`user/programs/stress.c`, in
    `make test` with 16 MB and `make test-stress` with a 1 GB file on a FAT
    disk: no damaged frame, every page and heap object back); `make test`
-   twice; checked on the Legion: still to do - `stress` and `bench` there,
-   and a boot to the desktop.
+   twice; checked on the Legion: `bench` and a boot to the desktop done
+   (Helium-351); `stress` there still to do.
 
 **v0.3 - The platform** (tracks K and A)
 **First: the base for reusing existing code** (section 7): a C library
