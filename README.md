@@ -86,7 +86,10 @@ understand all of it.
   the function returns. Each program's stack and memory are placed at
   random addresses (ASLR), and `fuzz` throws thousands of random system
   calls at the kernel as an ordinary user, in every test run (on the
-  test ISO)
+  test ISO). What the whole system has only so many of - pipes, shared
+  memory, terminals, audio streams - each account other than root gets
+  a share of, so one account's programs can't take it all
+  (`src/proc/account_limits.h`)
 - A small C library for programs (`user/`), and programs to try:
   `hello`, `greet`, `crashme` (18 ways to crash), `spin`, `inputtest` (shows
   every keyboard and mouse event), `gfxdemo` (graphical, in a window),
@@ -393,7 +396,8 @@ understand all of it.
   QEMU against a simulated access point, parses beacons, does open
   authentication and association, the **WPA2-Personal** 4-way handshake
   with CCMP (PBKDF2, the PRF, AES key wrap and CCMP checked against the
-  standards' test vectors) and open networks. It converts 802.11 to and
+  standards' test vectors; AES in constant time: AES-NI, or a bitsliced
+  S-box without it) and open networks. It converts 802.11 to and
   from Ethernet, so DHCP, TCP and the rest work unchanged, and it
   reconnects after a loss. WPA3 and enterprise networks are listed as
   not supported. Saved networks keep the key derived from the password,

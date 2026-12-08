@@ -130,7 +130,9 @@ enum syscall_number {
      * translated as the console does - Ctrl+C stops the running program)
      * or TERMINAL_INPUT_TEXT (UTF-8, e.g. pasted). Returns how much was
      * taken (events or bytes; less when the input is full). Closing the
-     * handle ends the session and stops its programs. */
+     * handle ends the session and stops its programs. -EAGAIN: 16
+     * terminals are open, or 8 of this account's (root: none of its own;
+     * the others leave root one; K153, proc/account_limits.h). */
     SYS_TERMINAL_OPEN   = 57, /* (const char *cwd)                         -> handle */
     SYS_TERMINAL_READ   = 58, /* (int handle, char *buffer, size_t capacity) -> bytes (0 = none now) */
     SYS_TERMINAL_WRITE  = 59, /* (int handle, const void *data, size_t size, unsigned kind) -> taken */

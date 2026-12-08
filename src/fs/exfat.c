@@ -2838,6 +2838,7 @@ int exfat_mount(struct block_device *dev, struct filesystem **out)
     fs->device = dev;
     fs->volume_serial = v->serial;
     fs->read_only = v->read_only;
+    fs->ignore_case = true;
     /* Mounted means "in use", as for FAT: while it is, the device can't
      * be unregistered, repartitioned or formatted - a rescan of the disk
      * would otherwise free the partition device under this volume. */

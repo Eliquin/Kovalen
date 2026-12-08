@@ -96,6 +96,7 @@
 #include "drivers/timer.h"
 #include "proc/object.h"
 #include "proc/process.h"
+#include "proc/account_limits.h"
 #include "proc/uaccess.h"
 #include "sched/thread.h"
 #include "sched/wait.h"
@@ -153,6 +154,8 @@ struct audio_stream {
     struct sound_program *program;      /* NULL once closed / let go        */
     struct mutex         write_lock;
     bool                 own;           /* a program's AUDIO_PLAY stream    */
+    uint32_t             uid;           /* the account it is counted against
+                                         * from attach to free (K153)       */
     bool                 writable;      /* as last told to SYS_HANDLE_WAIT  */
 };
 
@@ -511,6 +514,7 @@ static void stream_free(struct audio_stream *s)
 {
     mixer_remove(&s->ms);
     mixer_stream_free(&s->ms);
+    account_release(s->uid, ACCOUNT_AUDIO_STREAMS, 1);
     kfree(s);
     audio.streams--;
 }
@@ -710,10 +714,12 @@ static void stream_discard(struct audio_stream *s)
     kfree(s);
 }
 
-/* Attach a new stream to program `a` and the mixer. Lock held. */
+/* Attach a new stream to program `a` and the mixer, already counted
+ * against a's account (account_charge). Lock held. */
 static void stream_attach(struct audio_stream *s, struct sound_program *a)
 {
     s->program = a;
+    s->uid = a->uid;
     s->ms.extra_gain = program_gain(a);
     mixer_add(&audio.mixer, &s->ms);
     audio.streams++;
@@ -828,6 +834,8 @@ int audio_stream_open(const struct audio_stream_config *c, struct kobject **out)
         err = -ENFILE;
     else if (a->streams >= AUDIO_STREAMS_PER_PROGRAM)
         err = -EMFILE;
+    else if (!account_charge(a->uid, ACCOUNT_AUDIO_STREAMS, 1))
+        err = -ENFILE;                      /* the account's share (K153) */
     if (err == 0) {
         a->streams++;
         stream_attach(s, a);
@@ -1017,7 +1025,8 @@ static int own_stream(bool create, struct audio_stream **out)
     s->ms.count_underruns = false;      /* (no DRAIN: running dry is the end) */
     mutex_lock(&audio.lock);
     a = caller_program(true);
-    if (a == NULL || (a->own == NULL && audio.streams >= AUDIO_STREAMS_MAX)) {
+    if (a == NULL || (a->own == NULL && (audio.streams >= AUDIO_STREAMS_MAX ||
+                                         !account_charge(a->uid, ACCOUNT_AUDIO_STREAMS, 1)))) {
         err = -ENFILE;
     } else if (a->own == NULL) {
         stream_attach(s, a);

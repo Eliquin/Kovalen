@@ -118,4 +118,13 @@ _Static_assert(sizeof(struct clock_zone) == 64, "struct clock_zone is ABI");
 
 #define CLOCK_NS_PER_SECOND   1000000000ull
 
+/* CLOCK_OP_SET's range: 2000-01-01 00:00:00 to 2099-12-31 23:59:59 (what
+ * the clock chip's two year digits hold). */
+#define CLOCK_SET_MIN_SECONDS 946684800ll
+#define CLOCK_SET_MAX_SECONDS 4102444799ll
+/* The last whole second REALTIME can count in nanoseconds in 63 bits:
+ * 2262-04-11 23:47:15. A wall clock said to be later (not by the chip:
+ * see above) reads as this second (K156). */
+#define CLOCK_REALTIME_MAX_SECONDS 9223372035ll
+
 #endif

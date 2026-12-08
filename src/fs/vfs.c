@@ -173,6 +173,28 @@ static int resolve(char *path, struct filesystem **fs_out, const char **relative
  * that holds it? Then it can't be removed or renamed: the bind would point
  * at nothing - like a mount point (holds_mount_point).
  */
+static char fold_ascii(char c)
+{
+    return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c;
+}
+
+/* Do the first n bytes of a and b name the same thing in `fs`? Exactly,
+ * or ignoring ASCII case where the file system does (fs->ignore_case:
+ * FAT; on FAT "kovalen/config" IS Kovalen/Config, so the check must not
+ * let it be removed - K156). */
+static bool same_names(const struct filesystem *fs, const char *a, const char *b, size_t n)
+{
+    if (!fs->ignore_case)
+        return strncmp(a, b, n) == 0;
+    for (size_t i = 0; i < n; i++) {
+        if (fold_ascii(a[i]) != fold_ascii(b[i]))
+            return false;
+        if (a[i] == '\0')
+            return true;
+    }
+    return true;
+}
+
 static bool holds_bind_root(const struct filesystem *fs, const char *relative)
 {
     mutex_lock(&mount_lock);
@@ -182,7 +204,7 @@ static bool holds_bind_root(const struct filesystem *fs, const char *relative)
             continue;
         const char *root = mounts[i].root;
         size_t n = strlen(relative);
-        found = strncmp(root, relative, n) == 0 && (root[n] == '\0' || root[n] == '/');
+        found = same_names(fs, root, relative, n) && (root[n] == '\0' || root[n] == '/');
     }
     mutex_unlock(&mount_lock);
     return found;
@@ -495,6 +517,7 @@ void vfs_filesystem_init(struct filesystem *fs, const struct fs_ops *ops,
     fs->data = data;
     fs->device = NULL;
     fs->read_only = false;
+    fs->ignore_case = false;
     fs->volume_serial = 0;
     fs->open_files = 0;
     fs->users = 0;

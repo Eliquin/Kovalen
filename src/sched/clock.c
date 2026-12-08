@@ -52,6 +52,16 @@ static struct spinlock realtime_lock = SPINLOCK_INIT("realtime");
 static bool realtime_anchored;          /* under realtime_lock */
 static int64_t realtime_offset_ns;      /* realtime = monotonic + offset */
 
+int64_t clock_realtime_second_ns(int64_t seconds)
+{
+    /* Past CLOCK_REALTIME_MAX_SECONDS (2262) the nanoseconds of the
+     * second's end would not fit: it stays there (K156). The chip can't
+     * get there (rtc_set takes 2000-2099), but nothing here relies on it. */
+    if (seconds > CLOCK_REALTIME_MAX_SECONDS)
+        seconds = CLOCK_REALTIME_MAX_SECONDS;
+    return seconds * (int64_t)CLOCK_NS_PER_SECOND;
+}
+
 bool clock_realtime_ns(uint64_t *now)
 {
     int64_t seconds;
@@ -59,7 +69,7 @@ bool clock_realtime_ns(uint64_t *now)
         return false;
     uint64_t flags = spin_lock_irqsave(&realtime_lock);
     int64_t monotonic = (int64_t)timer_uptime_ns();
-    int64_t low = seconds * (int64_t)CLOCK_NS_PER_SECOND;
+    int64_t low = clock_realtime_second_ns(seconds);
     int64_t high = low + (int64_t)CLOCK_NS_PER_SECOND - 1;
     if (!realtime_anchored) {
         realtime_offset_ns = low - monotonic;
@@ -349,7 +359,8 @@ int64_t sys_clock(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
         return result;
     }
     case CLOCK_OP_SET: {
-        if (a != CLOCK_ID_REALTIME || c != 0 || d != 0 || b > (uint64_t)INT64_MAX)
+        if (a != CLOCK_ID_REALTIME || c != 0 || d != 0 ||
+            b < (uint64_t)CLOCK_SET_MIN_SECONDS || b > (uint64_t)CLOCK_SET_MAX_SECONDS)
             return -EINVAL;
         struct cred me = process_cred(process_current());
         if (!cred_is_root(&me))

@@ -1,10 +1,13 @@
 /*
  * sha1_test.c - tests for lib/sha1.c and lib/aes.c against published
  * vectors: FIPS 180-4 (SHA-1), RFC 2202 (HMAC-SHA-1), RFC 6070
- * (PBKDF2-HMAC-SHA-1), FIPS 197 (AES-128) and RFC 3394 (key wrap).
+ * (PBKDF2-HMAC-SHA-1), FIPS 197 and SP 800-38A (AES-128) and RFC 3394
+ * (key wrap).
  */
 #include <stdint.h>
 #include "lib/aes.h"
+#include "lib/aes_xts.h"                /* aes_hardware_test_use */
+#include "lib/klog.h"
 #include "lib/sha1.h"
 #include "lib/string.h"
 #include "test/ktest.h"
@@ -122,39 +125,48 @@ KTEST(pbkdf2_sha1_rfc6070)
     KCHECK_STR_EQ(h, "3d2eec4fe41c849b80c8d83662c0e44a8b291a964cf2f07038");
 }
 
-KTEST(aes128_fips197)
+/* FIPS 197 appendices B and C.1, SP 800-38A F.1.1 (ECB): encrypt, and
+ * decrypt back. */
+static void aes128_known_answers(struct ktest_context *ktest_ctx)
 {
+    static const char *const vectors[][3] = {       /* key, plain, cipher */
+        { "000102030405060708090a0b0c0d0e0f", "00112233445566778899aabbccddeeff",
+          "69c4e0d86a7b0430d8cdb78070b4c55a" },
+        { "2b7e151628aed2a6abf7158809cf4f3c", "3243f6a8885a308d313198a2e0370734",
+          "3925841d02dc09fbdc118597196a0b32" },
+        { "2b7e151628aed2a6abf7158809cf4f3c", "6bc1bee22e409f96e93d7e117393172a",
+          "3ad77bb40d7a3660a89ecaf32466ef97" },
+        { "2b7e151628aed2a6abf7158809cf4f3c", "ae2d8a571e03ac9c9eb76fac45af8e51",
+          "f5d3d58503b9699de785895a96fdbaaf" },
+        { "2b7e151628aed2a6abf7158809cf4f3c", "30c81c46a35ce411e5fbc1191a0a52ef",
+          "43b1cd7f598ece23881b00e3ed030688" },
+        { "2b7e151628aed2a6abf7158809cf4f3c", "f69f2445df4f9b17ad2b417be66c3710",
+          "7b0c785e27e8ad3f8223207104725dd4" },
+    };
     uint8_t key[16], in[16], out[16], back[16];
     char h[33];
     struct aes128 aes;
-
-    /* FIPS 197 appendix C.1. */
-    unhex("000102030405060708090a0b0c0d0e0f", key);
-    unhex("00112233445566778899aabbccddeeff", in);
-    aes128_init(&aes, key);
-    aes128_encrypt(&aes, in, out);
-    hex(out, 16, h);
-    KCHECK_STR_EQ(h, "69c4e0d86a7b0430d8cdb78070b4c55a");
-    aes128_decrypt(&aes, out, back);
-    KCHECK(memcmp(back, in, 16) == 0);
-
-    /* FIPS 197 appendix B. */
-    unhex("2b7e151628aed2a6abf7158809cf4f3c", key);
-    unhex("3243f6a8885a308d313198a2e0370734", in);
-    aes128_init(&aes, key);
-    aes128_encrypt(&aes, in, out);
-    hex(out, 16, h);
-    KCHECK_STR_EQ(h, "3925841d02dc09fbdc118597196a0b32");
-    aes128_decrypt(&aes, out, back);
-    KCHECK(memcmp(back, in, 16) == 0);
+    for (size_t v = 0; v < sizeof vectors / sizeof vectors[0]; v++) {
+        unhex(vectors[v][0], key);
+        unhex(vectors[v][1], in);
+        aes128_init(&aes, key);
+        aes128_encrypt(&aes, in, out);
+        hex(out, 16, h);
+        KCHECK_STR_EQ(h, vectors[v][2]);
+        aes128_decrypt(&aes, out, back);
+        KCHECK(memcmp(back, in, 16) == 0);
+    }
+    /* In place, as CCMP and the key wrap use it. */
+    aes128_encrypt(&aes, in, in);
+    KCHECK(memcmp(in, out, 16) == 0);
 }
 
-KTEST(aes_key_wrap_rfc3394)
+static void key_wrap_known_answers(struct ktest_context *ktest_ctx)
 {
     uint8_t kek[16], plain[32], wrapped[40], back[32];
     char h[81];
 
-    /* RFC 3394 section 4.1. */
+    /* RFC 3394 section 4.1 (its one vector with a 128-bit KEK). */
     unhex("000102030405060708090a0b0c0d0e0f", kek);
     unhex("00112233445566778899aabbccddeeff", plain);
     aes_key_wrap(kek, plain, 16, wrapped);
@@ -163,8 +175,16 @@ KTEST(aes_key_wrap_rfc3394)
     KCHECK(aes_key_unwrap(kek, wrapped, 24, back));
     KCHECK(memcmp(back, plain, 16) == 0);
 
-    /* 256 bits of key data under a 128-bit KEK (the size of a WPA2 GTK
-     * plus padding); answer computed with an independent implementation. */
+    /* The key data of RFC 3394 4.4 (192 bits) and 4.6 (256 bits, the size
+     * of a WPA2 GTK plus padding) under the 128-bit KEK of 4.1; answers
+     * computed with an independent implementation. */
+    unhex("00112233445566778899aabbccddeeff0001020304050607", plain);
+    aes_key_wrap(kek, plain, 24, wrapped);
+    hex(wrapped, 32, h);
+    KCHECK_STR_EQ(h, "889671106535a9f86d9f9a262f674569efa38d7535aac77527cab92855bddd6e");
+    KCHECK(aes_key_unwrap(kek, wrapped, 32, back));
+    KCHECK(memcmp(back, plain, 24) == 0);
+
     unhex("00112233445566778899aabbccddeeff000102030405060708090a0b0c0d0e0f", plain);
     aes_key_wrap(kek, plain, 32, wrapped);
     hex(wrapped, 40, h);
@@ -182,4 +202,67 @@ KTEST(aes_key_wrap_rfc3394)
     kek[0] ^= 0x80;
     KCHECK(!aes_key_unwrap(kek, wrapped, 40, back));
     KCHECK(!aes_key_unwrap(kek, wrapped, 20, back));
+}
+
+/* Each in software (the bitsliced S-box), then with AES-NI if the
+ * processor has it (K156). */
+KTEST(aes128_fips197)
+{
+    bool was = aes_hardware_test_use(false);
+    aes128_known_answers(ktest_ctx);
+    aes_hardware_test_use(true);
+    if (aes_hardware())
+        aes128_known_answers(ktest_ctx);
+    else
+        klog_info("aes128 test: this processor has no AES-NI; software only");
+    aes_hardware_test_use(was);
+}
+
+KTEST(aes_key_wrap_rfc3394)
+{
+    bool was = aes_hardware_test_use(false);
+    key_wrap_known_answers(ktest_ctx);
+    aes_hardware_test_use(true);
+    if (aes_hardware())
+        key_wrap_known_answers(ktest_ctx);
+    aes_hardware_test_use(was);
+}
+
+/* Keys and blocks of many kinds give the same bytes in software and with
+ * AES-NI, both ways, from one key schedule (aes128_init makes AES-NI's
+ * decryption keys whichever is in use). */
+KTEST(aes128_software_and_aes_ni_agree)
+{
+    bool was = aes_hardware_test_use(false);
+    uint8_t key[16], block[16], sw[16], hw[16], back[16];
+    struct aes128 aes;
+    bool same = true, returns = true;
+    uint32_t x = 0x12345678;
+    for (int round = 0; round < 64; round++) {
+        for (int i = 0; i < 16; i++) {
+            x = x * 1103515245u + 12345u;
+            key[i] = (uint8_t)(x >> 16);
+            x = x * 1103515245u + 12345u;
+            block[i] = (uint8_t)(x >> 16);
+        }
+        if (round == 0)
+            memset(key, 0, sizeof key);
+        if (round == 1)
+            memset(block, 0xff, sizeof block);
+        aes_hardware_test_use(false);
+        aes128_init(&aes, key);
+        aes128_encrypt(&aes, block, sw);
+        aes128_decrypt(&aes, sw, back);
+        returns = returns && memcmp(back, block, 16) == 0;
+        aes_hardware_test_use(true);
+        if (!aes_hardware())
+            continue;
+        aes128_encrypt(&aes, block, hw);
+        aes128_decrypt(&aes, hw, back);
+        same = same && memcmp(sw, hw, 16) == 0;
+        returns = returns && memcmp(back, block, 16) == 0;
+    }
+    aes_hardware_test_use(was);
+    KCHECK(same);
+    KCHECK(returns);
 }

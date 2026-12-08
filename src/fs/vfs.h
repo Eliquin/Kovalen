@@ -116,6 +116,10 @@ struct filesystem {
     const char          *type;          /* "fat32", "ramfs", "bootfs"       */
     struct block_device *device;        /* NULL for RAM filesystems         */
     bool                 read_only;
+    bool                 ignore_case;   /* names match whatever their ASCII
+                                           case ("README" is "readme"): FAT,
+                                           exFAT, NTFS. The VFS's own name
+                                           checks follow it (bind roots)   */
     uint32_t             volume_serial; /* the boot sector's serial number
                                            (FAT, exFAT, NTFS); 0 = none.
                                            Tells volumes on the same slot
