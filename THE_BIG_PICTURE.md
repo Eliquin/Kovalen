@@ -15,7 +15,7 @@ Update this file whenever a feature lands. The details live in
 [PLAN.md](PLAN.md) (order, debt K-numbers) and [ROADMAP.md](ROADMAP.md)
 (what was built in each stage).
 
-<sub>Last updated: v0.3 Foundation, waves 1 and 2, the kernel watchdog and verified boot merged; encryption of the homes on the stick (S8) is done in QEMU, then Foundation 2 (services out of the kernel, kernel gardening). Big apps such as the video player wait until both are done.</sub>
+<sub>Last updated: December 2026. Foundation 2 is done (services out of the kernel, checked on the Legion); Stage F (storage) is done: ext4 read and written through its journal, folder indexes kept, volumes grown, and the homes on ext4 inside the S8 encryption (checked in QEMU; the Legion check is next). Next: a persistent partition on the boot stick and installing apps (PLAN.md, "After Stage F").</sub>
 
 ---
 
@@ -39,7 +39,7 @@ C library · File API · Process API · Graphics API · Networking API
 **Layer 3: System services and user applications**
 Login · Service manager · Network manager · Audio · Printing
 
-<sub>🟡 Login, the session manager, the security service (`securityk`), Wi-Fi/network setup and the sound mixer exist. There is no general service manager, and no printing.</sub>
+<sub>🟡 Login, the session manager (`sessionk`), the service manager (`initk`, process 1), the security, account, network and disk services (`securityk`, `accountk`, `netk`, `diskk`) and the sound mixer exist. No printing.</sub>
 
 **Layer 4: Desktop environment / User interface**
 Window manager · Desktop · Terminal · Settings
@@ -72,7 +72,7 @@ available.
 - Storage controller discovery.
   <sub>✅ AHCI (SATA), NVMe, USB mass storage.</sub>
 - Device identification and resource allocation.
-  <sub>🟡 Each driver claims its own PCI device; MSI vectors come from a shared pool. There is no general driver registry yet (see E).</sub>
+  <sub>✅ A driver registry: every driver and the devices it claims, shown by `hw drivers` and the System Monitor; MSI vectors come from a shared pool.</sub>
 
 > Discovering a device is not the same as supporting it. Kovalen lists
 > every PCI and USB device in the System Monitor and says which have a
@@ -85,7 +85,7 @@ available.
 - SMP support (multiple logical processors).
   <sub>✅ All 12 threads of the Legion's i7-10750H; `TEST_SMP=4` in the tests.</sub>
 - CPU topology detection.
-  <sub>🟡 Logical processors only; which threads share a core is not worked out (debt K108).</sub>
+  <sub>✅ Cores, hyper-threads and hybrid (P/E) cores are told apart (K108).</sub>
 - Per-CPU data structures.
   <sub>✅ Through the GS register (`swapgs`), per-CPU GDT/TSS.</sub>
 - Per-CPU scheduling.
@@ -134,7 +134,7 @@ available.
 - Memory reclamation.
   <sub>🟡 Clean file pages can be dropped; there is no swap, so anonymous memory stays.</sub>
 - Memory-mapped files.
-  <sub>✅ v0.3, through a page cache. 🟡 Program images are still copied, not mapped (debt K90).</sub>
+  <sub>✅ v0.3, through a page cache; program images are mapped from it too (K90).</sub>
 - Swap/pagefile support.
   <sub>⬜ Not planned before v1.</sub>
 - Memory pressure management.
@@ -210,7 +210,7 @@ A good driver architecture should provide:
 - Device identification.
   <sub>✅ With names for known vendors and classes.</sub>
 - Driver matching.
-  <sub>🟡 Each driver scans for its devices at boot; there is no common table or device tree.</sub>
+  <sub>🟡 Each driver scans for its devices at boot and registers what it claims (the driver registry); there is no device tree.</sub>
 - Resource allocation.
   <sub>🟡 BARs as the firmware set them; vectors from the pool.</sub>
 - Interrupt registration.
@@ -234,7 +234,7 @@ The four layers:
 1. Block-device layer.
    <sub>✅ `src/block/` with a block cache.</sub>
 2. Partition manager (GPT and MBR).
-   <sub>✅ Reads, creates, resizes FAT32 partitions (Disks app).</sub>
+   <sub>✅ Reads, creates, deletes and resizes partitions (the `disk` command and the Disks app); FAT32 grows and shrinks, ext4 grows. The boot stick's boot partitions are never changed.</sub>
 3. VFS.
    <sub>✅ `src/fs/vfs.c`, with mounts and permissions.</sub>
 4. Filesystem implementations.
@@ -246,15 +246,15 @@ The four layers:
 | FAT16 | Medium | ✅ With the FAT driver |
 | ISO 9660 | Medium | ➖ Limine reads the ISO; Kovalen itself doesn't need to |
 | ext2 | High | 🟡 Read by the ext4 driver (block-mapped files) |
-| ext4 | High | 🟡 Read-only (step 2): ext4 as `mkfs.ext4` makes it, older ext4, ext2/ext3; checksums, htree folders, files over 4 GB, sparse files, links, Unix owners and modes as stored. ⬜ Writing with the journal (step 3): **Kovalen's home file system** (owner's decision), inside the S8 encryption, with Unix permissions, a journal, no 4 GB limit; checked against Linux's `e2fsck`. ✅ Step 5: `homes setup` puts the homes, accounts and logs on ext4 inside the S8 encryption, private homes enforced by the kernel |
+| ext4 | High | ✅ **Kovalen's home file system** (owner's decision). Read: ext4 as `mkfs.ext4` makes it, older ext4, ext2/ext3. Written through its jbd2 journal (crash-safe; replayed at mount), folder indexes (htree) kept, `format --ext4`, `disk grow`, `fsck` (checks only); checked against Linux's `e2fsck` and hundreds of simulated power cuts. `homes setup` puts the homes, accounts and logs on ext4 inside the S8 encryption. ext2/ext3 and rare features stay read-only, with the reason shown |
 | NTFS | Later | 🟡 Read-only (compression, sparse files). ➖ Writing is not planned (owner's decision): risky, and its permission model doesn't fit |
-| exFAT | Medium | 🟡 Read-only; writing is planned, for swapping files with Windows |
+| exFAT | Medium | ✅ Read and written (files over 4 GB), repaired by `fsck`; for swapping files with Windows |
 | Kovalen's own native file system *(added)* | ➖ | Not planned while ext4 serves |
 
 Features:
 
 - File and directory creation, reading and writing, deletion and renaming.
-  <sub>✅ On FAT and the RAM file system.</sub>
+  <sub>✅ On FAT32, exFAT, ext4 and the RAM file system.</sub>
 - Directory traversal.
   <sub>✅</sub>
 - File metadata.
@@ -262,15 +262,15 @@ Features:
 - File locking.
   <sub>✅ Advisory locks (`SYS_LOCK`): shared and exclusive, whole files or byte ranges, held by an open file as Linux's OFD locks and flock() are (not classic POSIX locks); try, wait with a timeout (Ctrl+C ends it), ask who holds one; deadlocks found; capped per program and in all. On every file system, read-only ones included (shared locks). What musl's `fcntl` locks and SQLite need.</sub>
 - Symbolic links.
-  <sub>✅ Symbolic and hard links in the RAM file system; the VFS follows them. Read on ext4 (fast and slow links, hard links). FAT has none.</sub>
+  <sub>✅ Symbolic and hard links in the RAM file system and on ext4 (read and written); the VFS follows them. FAT has none.</sub>
 - Mount and unmount operations.
   <sub>✅ Root-only `mount` / `umount`, the disk manager.</sub>
 - Disk caching.
   <sub>✅ Block cache and page cache.</sub>
 - Filesystem consistency checking.
-  <sub>✅ `fsck` for FAT.</sub>
+  <sub>✅ `fsck` for FAT32 (check, or repair), exFAT (repair) and ext4 (check only; repairs are Linux's `e2fsck`).</sub>
 - Crash recovery or journaling for the native writable filesystem.
-  <sub>⬜ ext4's journal. 🟡 FAT writes are ordered so a crash loses as little as possible.</sub>
+  <sub>✅ ext4's journal: every change is a transaction, replayed after a crash. FAT writes are ordered so a crash loses as little as possible.</sub>
 
 ## G. Security, users and permissions
 
@@ -287,7 +287,7 @@ User management:
 - Group IDs (GID).
   <sub>🟡 Credentials carry a group; group management is minimal.</sub>
 - Authentication.
-  <sub>✅ PBKDF2-SHA-256 password hashes, throttled guessing. The checks move from the kernel to an account service in Foundation 2.</sub>
+  <sub>✅ PBKDF2-SHA-256 password hashes, throttled guessing, checked by the account service (`accountk`).</sub>
 - Password management.
   <sub>✅ Forced change on first login; `reset-root-password` recovery option.</sub>
 - Login and logout.
@@ -338,8 +338,8 @@ Kernel hardening and platform security *(added)*:
 
 > Login and sessions live in user space (`login`, the session manager);
 > the kernel enforces identities, permissions and private homes. The
-> account store itself (`src/proc/accounts.c`) is still in the kernel;
-> Foundation 2 moves it to an account service.
+> account store is kept by the account service (`accountk`), which the
+> kernel asks through its account channel.
 
 ## H. Networking
 
@@ -354,7 +354,7 @@ Kernel hardening and platform security *(added)*:
 5. ICMP.
    <sub>✅ `ping`.</sub>
 6. DHCP.
-   <sub>✅ Works, but in the kernel; it moves to the network service in Foundation 2.</sub>
+   <sub>✅ In the network service (`netk`), with the WPA handshake.</sub>
 7. UDP.
    <sub>✅</sub>
 8. TCP.
@@ -388,23 +388,22 @@ Eventually:
 | Init / service manager | Starts and supervises services | ✅ `initk`, process 1: service files, dependency order, restart limits, start deadlines, critical services to the rescue console, the `service` command, ordered shutdown (`docs/SERVICES.md`) |
 | Login manager | Authentication and sessions | ✅ `login` and `sessionk`, a service; the kernel keeps the password check, S10 and private homes |
 | Device manager | Device discovery and events | 🟡 The disk manager (`diskman`) for disks; nothing general |
-| Network manager | Configures connections | 🟡 DHCP and the WPA handshake still run in the kernel; ⬜ a network service is Foundation 2, item 2 |
+| Network manager | Configures connections | ✅ The network service `netk`: DHCP, the WPA handshake, saved networks |
 | Time service | System time | 🟡 RTC and a precise clock; no network time (NTP) |
 | Logging service | Collects system logs | 🟡 Kernel log, serial log, security events; no log kept on disk across boots |
 | Watchdog service | Monitors health | 🟡 Kernel watchdog done (v0.3 item 7); `initk` supervises every service (crashes, restarts, start deadlines) and `sessionk` the desktop; no health checks of a running service yet |
 | Power manager | Sleep, shutdown, power policy | 🟡 Shutdown and restart through `initk` (services stopped in order); ⬜ sleep and policy |
-| Filesystem manager | Mounts and monitors file systems | 🟡 The disk manager, still inside the kernel; ⬜ moves to a service in Foundation 2, item 4 |
+| Filesystem manager | Mounts and monitors file systems | ✅ The disk service `diskk` decides what is mounted where; the kernel's disk manager does the work |
 
 > A kernel watchdog and a user-space watchdog service are not the same
 > thing. Kovalen's v0.3 watchdog is the kernel kind: it detects and logs
 > (throttling, machine-check errors, stuck CPUs or threads, interrupt
-> storms, SSD warnings). A user-space supervisor that restarts services
-> comes with the service manager.
+> storms, SSD warnings). `initk` supervises and restarts the services.
 
 - A proper init system / service manager.
-  <sub>⬜ Foundation 2, right after the Foundation stage, before more services are added.</sub>
+  <sub>✅ `initk`, process 1 (Foundation 2; `docs/SERVICES.md`).</sub>
 - The kernel provides mechanisms; services provide policy.
-  <sub>✅ A rule in PLAN.md (layer rule 7). 🟡 Not yet true everywhere: DHCP, the WPA handshake, the account store and the disk manager move out in Foundation 2.</sub>
+  <sub>✅ A rule in PLAN.md (layer rule 7). DHCP and the WPA handshake (`netk`), the account store (`accountk`) and the disk rules (`diskk`) moved out in Foundation 2. 🟡 The shell, `recover` and `image` still run in the kernel (a later move, after the outside review).</sub>
 
 ## J. Graphics, input and desktop environment
 
@@ -502,7 +501,7 @@ Desktop:
 - Crash dumps.
   <sub>🟡 Crash reports (registers, call stack with names, the thread) on screen and in the log; no full memory dump.</sub>
 - Persistent logging.
-  <sub>⬜ The log is lost at power-off unless saved; a log kept on the stick is in Foundation 2.</sub>
+  <sub>✅ The log is kept on the system disk (inside the encrypted volume with `homes setup`); `log previous` shows the last boot's.</sub>
 - System event logs.
   <sub>✅ Security events (`securityk`) and the watchdog's events (System Monitor, crash reports); not kept across reboots.</sub>
 - Hardware health reporting.
@@ -514,7 +513,7 @@ Desktop:
 - Process monitoring.
   <sub>✅ The Task Manager.</sub>
 - System information like Windows' msinfo32 *(added)*.
-  <sub>🟡 The System Monitor's Summary and Devices cover most of it; the boot options in use and a Software page (drivers, services) come in Foundation 2.</sub>
+  <sub>✅ The System Monitor: Summary, Devices, Drivers, the services, the boot options explained, and a report to save.</sub>
 - Resource usage reporting.
   <sub>✅ Task Manager and System Monitor; saved text reports.</sub>
 - Service supervision.
