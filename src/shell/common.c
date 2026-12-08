@@ -335,7 +335,7 @@ static void read_only_why(const char *path, char *out, size_t size)
     else if (strcmp(info.type, "exfat") == 0)
         strlcpy(out, "this exFAT volume uses something Kovalen doesn't write, or wasn't "
                      "unmounted cleanly ('log problems' says which)", size);
-    else if (strcmp(info.type, "fat32") == 0)
+    else if (strncmp(info.type, "fat", 3) == 0)     /* fat32, fat16, fat12 */
         strlcpy(out, "the disk refused writes when it was mounted ('log problems' says more)",
                 size);
     else

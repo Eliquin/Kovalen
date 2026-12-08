@@ -170,7 +170,7 @@ static const char *describe(const struct volume *v)
         return "Programs";
     if (strcmp(p, "/res") == 0)
         return "Pictures and default settings";
-    if (strcmp(type, "fat32") == 0)
+    if (strncmp(type, "fat", 3) == 0)              /* fat32, fat16, fat12 */
         return strcmp(p, "/disk") == 0 ? "The disk" : "A disk";
     if (strcmp(p, "/home") == 0)
         return "Home folders";

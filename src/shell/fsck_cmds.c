@@ -319,8 +319,9 @@ bool fsck_exfat(const char *where, bool want_repair)
             return true;
         }
         if (strcmp(info.type, "exfat") != 0) {
-            if (strcmp(info.type, "fat32") == 0 || strcmp(info.type, "ext4") == 0) {
-                /* FAT32 or ext4, mounted: files.c checks it by its folder. */
+            if (strcmp(info.type, "fat32") == 0 || strcmp(info.type, "fat16") == 0 ||
+                strcmp(info.type, "fat12") == 0 || strcmp(info.type, "ext4") == 0) {
+                /* FAT or ext4, mounted: files.c checks it by its folder. */
                 char line[FILE_PATH_MAX + 16];
                 ksnprintf(line, sizeof line, "\"%s\"%s", path, want_repair ? " repair" : "");
                 kfree(path);
@@ -335,7 +336,7 @@ bool fsck_exfat(const char *where, bool want_repair)
         kind = "exFAT";
     }
     if (kind == NULL || strcmp(kind, "exFAT") != 0) {
-        if (kind != NULL && (strcmp(kind, "FAT32") == 0 || strcmp(kind, "ext4") == 0))
+        if (kind != NULL && (strncmp(kind, "FAT", 3) == 0 || strcmp(kind, "ext4") == 0))
             kprintf("fsck: %s is %s and not mounted: 'mount %s' first, then 'fsck %s'\n",
                     name, kind, name, name);
         else if (kind != NULL)
@@ -345,7 +346,7 @@ bool fsck_exfat(const char *where, bool want_repair)
             kprintf("fsck: %s is BitLocker-protected (Windows' encryption): check it on "
                     "Windows\n", name);
         else
-            kprintf("fsck: %s holds no FAT32, exFAT or ext4 volume\n", name);
+            kprintf("fsck: %s holds no FAT, exFAT or ext4 volume\n", name);
         kfree(path);
         return true;
     }

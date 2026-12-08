@@ -1033,8 +1033,8 @@ static bool checks_pass(struct image_job *j, bool resume, uint64_t *existing)
             goto out;
         }
     }
-    if (strcmp(dst.type, "fat32") == 0 && bytes >= FAT32_LIMIT) {
-        kprintf("image: %s is %s, and %s is FAT32, which can't hold a file of 4 GiB or more.\n"
+    if (strncmp(dst.type, "fat", 3) == 0 && bytes >= FAT32_LIMIT) {
+        kprintf("image: %s is %s, and %s is FAT, which can't hold a file of 4 GiB or more.\n"
                 "Copy onto an exFAT volume instead.\n", j->device, size, parent);
         goto out;
     }

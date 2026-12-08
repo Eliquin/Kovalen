@@ -242,6 +242,8 @@ static const char *fs_words(uint32_t fs)
 {
     switch (fs) {
     case DISK_FS_FAT32:     return "FAT32";
+    case DISK_FS_FAT16:     return "FAT16";
+    case DISK_FS_FAT12:     return "FAT12";
     case DISK_FS_NTFS:      return "NTFS";
     case DISK_FS_EXFAT:     return "exFAT";
     case DISK_FS_EXT4:      return "ext4";

@@ -25,6 +25,8 @@ uint32_t part_color(const struct disk_part *p)
     if (p->flags & DPART_PROTECTED)
         return gfx_rgb(0x8E, 0x5B, 0xC8);           /* another system's: violet */
     switch (p->fs) {
+    case DISK_FS_FAT16:
+    case DISK_FS_FAT12:
     case DISK_FS_FAT32: return gfx_rgb(0x2D, 0x7D, 0xD2);    /* the accent blue */
     case DISK_FS_NTFS:
     case DISK_FS_EXT4:

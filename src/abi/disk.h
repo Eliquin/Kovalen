@@ -134,6 +134,8 @@
 #define DISK_FS_BITLOCKER 4u
 #define DISK_FS_OTHER     5u        /* some data we can't read               */
 #define DISK_FS_EXT4      6u        /* Linux's ext2/3/4 (read-only)          */
+#define DISK_FS_FAT16     7u        /* FAT32's older forms (small sticks,     */
+#define DISK_FS_FAT12     8u        /* camera cards): read and written       */
 
 /* disk_part.flags */
 #define DPART_PROTECTED   (1u << 0) /* another system's: why_protected       */

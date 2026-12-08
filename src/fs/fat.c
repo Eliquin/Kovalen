@@ -1,5 +1,6 @@
 /*
- * fat.c - the FAT32 filesystem driver. See fat.h for the on-disk layout.
+ * fat.c - the FAT filesystem driver: FAT32, and the older FAT16 and FAT12
+ * of small sticks and camera cards. See fat.h for the on-disk layout.
  *
  * All operations of one volume are serialised by the VFS (the filesystem
  * lock), so nothing in here needs its own locking. Disk access goes through
@@ -62,6 +63,23 @@
 #define FAT_MAX_CLUSTERS 0x0FFFFFF5u
 #define FAT1_CLEAN      0x08000000u     /* in FAT[1]: "unmounted cleanly"    */
 #define FAT1_NO_ERRORS  0x04000000u     /* in FAT[1]: "no disk errors"       */
+#define FAT16_CLEAN     0x8000u         /* the same two bits on FAT16; FAT12 */
+#define FAT16_NO_ERRORS 0x4000u         /* has none                          */
+
+/*
+ * Which FAT it is follows from the number of clusters alone (Microsoft's
+ * rule; the "FAT12   " text in the boot sector means nothing): fewer than
+ * 4085 is FAT12, fewer than 65525 FAT16, more FAT32. The FAT entries are
+ * then 12, 16 or 32 bits wide. fat_get and fat_set translate FAT12/16's
+ * end-of-chain (>= 0xFF8 / 0xFFF8) and bad-cluster (0xFF7 / 0xFFF7)
+ * values to FAT32's, so everything above them works with one set.
+ */
+#define FAT12_MAX_CLUSTERS 4084u
+#define FAT16_MAX_CLUSTERS 65524u
+/* FAT12/16 keep the root directory in a fixed region between the FATs and
+ * cluster 2, not in a cluster chain. It is called "cluster 1" here (a
+ * number no real cluster has): v->root_cluster on such a volume. */
+#define FIXED_ROOT      1u
 
 #define ATTR_READ_ONLY  0x01
 #define ATTR_HIDDEN     0x02
@@ -126,6 +144,20 @@ struct fat_bpb {
     char     fs_type[8];                /* "FAT32   " (informational only)    */
 } __attribute__((packed));
 _Static_assert(sizeof(struct fat_bpb) == 90, "BPB layout");
+
+/* The end of the BPB: on FAT32 at byte 64 (the fields above from
+ * drive_number), on FAT12/16 at byte 36, where FAT32 has its own fields. */
+struct fat_ebpb {
+    uint8_t  drive_number;
+    uint8_t  reserved1;
+    uint8_t  boot_signature;            /* 0x29: the next three are valid     */
+    uint32_t volume_id;
+    char     volume_label[11];
+    char     fs_type[8];                /* informational only                 */
+} __attribute__((packed));
+_Static_assert(sizeof(struct fat_ebpb) == 26, "extended BPB layout");
+#define EBPB_FAT32      64
+#define EBPB_FAT16      36
 
 /* The FSInfo sector: a hint of how many clusters are free. */
 struct fat_fsinfo {
@@ -224,6 +256,9 @@ struct fat_volume {
     uint32_t max_cluster;
     uint32_t root_cluster;
     uint32_t fsinfo_sector;             /* 0 = none                           */
+    uint32_t fat_bits;                  /* 12, 16 or 32                       */
+    uint32_t root_start;                /* FAT12/16: the fixed root's sector  */
+    uint32_t root_slots;                /* FAT12/16: its entries; 0 on FAT32  */
     bool     mirror;                    /* write every FAT copy               */
     uint32_t active_fat;                /* without mirroring: the one in use  */
     char     label[12];
@@ -429,57 +464,169 @@ static int window_load(struct fat_volume *v, uint32_t sector)
     return -EIO;
 }
 
-/* Raw FAT entry `index` (no checks: also used for entries 0 and 1). */
+/* One byte of the FAT, `byte` bytes from its start (FAT12's entries are
+ * read and written a byte at a time: 1.5 bytes each, so an entry can
+ * begin in one sector and end in the next). */
+static int fat_byte_get(struct fat_volume *v, uint32_t byte, uint8_t *value)
+{
+    int err = window_load(v, byte / SECTOR);
+    if (err == 0)
+        *value = v->window[byte % SECTOR];
+    return err;
+}
+
+static int fat_byte_set(struct fat_volume *v, uint32_t byte, uint8_t value)
+{
+    int err = window_load(v, byte / SECTOR);
+    if (err == 0) {
+        v->window[byte % SECTOR] = value;
+        v->window_dirty = true;
+    }
+    return err;
+}
+
+/* Raw FAT entry `index` (no checks: also used for entries 0 and 1), as
+ * wide as the volume's entries: 32 (of which 28 are used), 16 or 12 bits.
+ * FAT12 packs two entries into three bytes: an even entry is the low 12
+ * bits of its two bytes, an odd one the high 12. */
 static int fat_raw_get(struct fat_volume *v, uint32_t index, uint32_t *value)
 {
-    uint64_t byte = (uint64_t)index * 4;
-    int err = window_load(v, (uint32_t)(byte / SECTOR));
+    if (v->fat_bits == 32) {
+        uint64_t byte = (uint64_t)index * 4;
+        int err = window_load(v, (uint32_t)(byte / SECTOR));
+        if (err < 0)
+            return err;
+        memcpy(value, v->window + byte % SECTOR, 4);
+        return 0;
+    }
+    uint32_t byte = v->fat_bits == 16 ? index * 2 : index + index / 2;
+    uint8_t low = 0, high = 0;
+    int err = fat_byte_get(v, byte, &low);
+    if (err == 0)
+        err = fat_byte_get(v, byte + 1, &high);
     if (err < 0)
         return err;
-    memcpy(value, v->window + byte % SECTOR, 4);
+    uint32_t pair = (uint32_t)low | (uint32_t)high << 8;
+    if (v->fat_bits == 12)
+        pair = (index & 1) ? pair >> 4 : pair & 0xFFF;
+    *value = pair;
     return 0;
 }
 
 static int fat_raw_set(struct fat_volume *v, uint32_t index, uint32_t value)
 {
-    uint64_t byte = (uint64_t)index * 4;
-    int err = window_load(v, (uint32_t)(byte / SECTOR));
+    if (v->fat_bits == 32) {
+        uint64_t byte = (uint64_t)index * 4;
+        int err = window_load(v, (uint32_t)(byte / SECTOR));
+        if (err < 0)
+            return err;
+        memcpy(v->window + byte % SECTOR, &value, 4);
+        v->window_dirty = true;
+        return 0;
+    }
+    if (v->fat_bits == 16) {
+        int err = fat_byte_set(v, index * 2, (uint8_t)value);
+        return err < 0 ? err : fat_byte_set(v, index * 2 + 1, (uint8_t)(value >> 8));
+    }
+    /* FAT12: keep the neighbouring entry's half of the shared byte. */
+    uint32_t byte = index + index / 2;
+    uint8_t low = 0, high = 0;
+    int err = fat_byte_get(v, byte, &low);
+    if (err == 0)
+        err = fat_byte_get(v, byte + 1, &high);
     if (err < 0)
         return err;
-    memcpy(v->window + byte % SECTOR, &value, 4);
-    v->window_dirty = true;
-    return 0;
+    value &= 0xFFF;
+    if (index & 1) {
+        low = (uint8_t)((low & 0x0F) | (value << 4));
+        high = (uint8_t)(value >> 4);
+    } else {
+        low = (uint8_t)value;
+        high = (uint8_t)((high & 0xF0) | (value >> 8));
+    }
+    err = fat_byte_set(v, byte, low);
+    return err < 0 ? err : fat_byte_set(v, byte + 1, high);
+}
+
+/* The bits of an entry that hold the cluster number. */
+static uint32_t fat_mask(const struct fat_volume *v)
+{
+    return v->fat_bits == 32 ? FAT_MASK : v->fat_bits == 16 ? 0xFFFFu : 0xFFFu;
 }
 
 /* The FAT entry of cluster c: 0 (free), the next cluster, FAT_BAD, or
- * >= FAT_EOC_MIN. */
+ * >= FAT_EOC_MIN - FAT12/16's own values are translated to these. */
 static int fat_get(struct fat_volume *v, uint32_t cluster, uint32_t *next)
 {
     if (!valid_cluster(v, cluster))
         return -EIO;
     uint32_t raw;
     int err = fat_raw_get(v, cluster, &raw);
-    if (err == 0)
-        *next = raw & FAT_MASK;
-    return err;
+    if (err < 0)
+        return err;
+    uint32_t mask = fat_mask(v);
+    raw &= mask;
+    if (v->fat_bits != 32 && raw >= mask - 7)
+        raw = FAT_EOC;                      /* 0xFF8..0xFFF, 0xFFF8..0xFFFF */
+    else if (v->fat_bits != 32 && raw == mask - 8)
+        raw = FAT_BAD;                      /* 0xFF7, 0xFFF7 */
+    *next = raw;
+    return 0;
 }
 
-/* Set the FAT entry of cluster c. The top 4 bits are reserved: keep them. */
+/* Set the FAT entry of cluster c (0, a cluster, FAT_EOC or FAT_BAD). On
+ * FAT32 the top 4 bits are reserved: keep them. */
 static int fat_set(struct fat_volume *v, uint32_t cluster, uint32_t value)
 {
     if (!valid_cluster(v, cluster))
         return -EIO;
-    uint32_t raw;
-    int err = fat_raw_get(v, cluster, &raw);
-    if (err == 0) {
-        /* A cluster freed, or an existing link changed (a chain cut or
-         * relinked): a remembered chain position may now be stale. Plain
-         * appends (end-of-chain -> link) and allocations keep it valid. */
-        uint32_t old = raw & FAT_MASK;
-        if ((value & FAT_MASK) == 0 || valid_cluster(v, old))
-            v->slot_dir = 0;
-        err = fat_raw_set(v, cluster, (raw & ~FAT_MASK) | (value & FAT_MASK));
+    uint32_t old;
+    int err = fat_get(v, cluster, &old);
+    if (err < 0)
+        return err;
+    /* A cluster freed, or an existing link changed (a chain cut or
+     * relinked): a remembered chain position may now be stale. Plain
+     * appends (end-of-chain -> link) and allocations keep it valid. */
+    value &= FAT_MASK;
+    if (value == 0 || valid_cluster(v, old))
+        v->slot_dir = 0;
+    uint32_t mask = fat_mask(v);
+    if (v->fat_bits == 32) {
+        uint32_t raw;
+        err = fat_raw_get(v, cluster, &raw);
+        return err < 0 ? err : fat_raw_set(v, cluster, (raw & ~FAT_MASK) | value);
     }
+    if (value >= FAT_EOC_MIN)
+        value = mask;                       /* end of chain: 0xFFF / 0xFFFF */
+    else if (value == FAT_BAD)
+        value = mask - 8;
+    else if (value > mask)
+        return -EIO;                        /* can't be: valid clusters fit */
+    return fat_raw_set(v, cluster, value);
+}
+
+/* The "unmounted cleanly" and "no disk errors" bits of FAT[1]; 0 on FAT12,
+ * which has none. */
+static uint32_t fat1_clean_bit(const struct fat_volume *v)
+{
+    return v->fat_bits == 32 ? FAT1_CLEAN : v->fat_bits == 16 ? FAT16_CLEAN : 0;
+}
+
+static uint32_t fat1_no_errors_bit(const struct fat_volume *v)
+{
+    return v->fat_bits == 32 ? FAT1_NO_ERRORS : v->fat_bits == 16 ? FAT16_NO_ERRORS : 0;
+}
+
+/* Was the volume unmounted cleanly? FAT12 can't say: it always was. */
+static int volume_clean(struct fat_volume *v, bool *clean)
+{
+    *clean = true;
+    if (fat1_clean_bit(v) == 0)
+        return 0;
+    uint32_t fat1;
+    int err = fat_raw_get(v, 1, &fat1);
+    if (err == 0)
+        *clean = fat1 & fat1_clean_bit(v);
     return err;
 }
 
@@ -722,11 +869,25 @@ static int count_free(struct fat_volume *v)
 
 /* ------------------------------------------------------ directory slots -- */
 
-/* Where is `slot` of directory `dir` on disk? */
+/* Is `dir` FAT12/16's fixed root directory? */
+static bool is_fixed_root(const struct fat_volume *v, uint32_t dir)
+{
+    return v->root_slots != 0 && dir == FIXED_ROOT;
+}
+
+/* Where is `slot` of directory `dir` on disk? -EIO past the end of its
+ * chain or of a fixed root directory. */
 static int slot_locate(struct fat_volume *v, uint32_t dir, struct chain_pos *pos,
                        uint32_t slot, uint64_t *sector, uint32_t *offset)
 {
     uint64_t byte = (uint64_t)slot * 32;
+    if (is_fixed_root(v, dir)) {
+        if (slot >= v->root_slots)
+            return -EIO;
+        *sector = v->root_start + byte / SECTOR;
+        *offset = (uint32_t)(byte % SECTOR);
+        return 0;
+    }
     uint32_t c;
     int r = chain_get(v, dir, pos, (uint32_t)(byte / v->cluster_size), &c);
     if (r != 0)
@@ -812,7 +973,7 @@ static void scan_start(struct dir_scan *s, struct fat_volume *v, uint32_t dir, u
  * the directory's chain, or an error. */
 static int scan_raw(struct dir_scan *s, struct fat_dirent **d, uint32_t *slot_out)
 {
-    if (s->slot >= MAX_DIR_SLOTS)
+    if (s->slot >= MAX_DIR_SLOTS || (is_fixed_root(s->v, s->dir) && s->slot >= s->v->root_slots))
         return 0;
     uint64_t sector;
     uint32_t offset;
@@ -1419,10 +1580,11 @@ static int find_free_slots(struct fat_volume *v, uint32_t dir, uint32_t count, u
             run = 0;
         }
     }
-    /* Not enough room: add zeroed clusters at the end. */
+    /* Not enough room: add zeroed clusters at the end. FAT12/16's root
+     * directory can't grow: full is full. */
     if (run == 0)
         start = s.slot;
-    if ((uint64_t)start + count > MAX_DIR_SLOTS)
+    if ((uint64_t)start + count > MAX_DIR_SLOTS || is_fixed_root(v, dir))
         return -ENOSPC;
     uint32_t last;
     int err = dir_chain_last(v, dir, &last);
@@ -1956,7 +2118,7 @@ static int fat_readdir(struct vfs_file *file, uint64_t *cookie, struct file_entr
         return 0;
     struct dir_scan s;
     struct fat_entry e;
-    uint32_t dir = dir_cluster(v, &n->de);
+    uint32_t dir = n->slot == NO_SLOT ? v->root_cluster : dir_cluster(v, &n->de);
     if (dir == 0)
         return -EIO;
     scan_start(&s, v, dir, (uint32_t)*cookie);
@@ -2216,6 +2378,12 @@ static int fat_sync(struct filesystem *fs)
     return err < 0 ? err : err2 < 0 ? err2 : err3;
 }
 
+/* The file system's own name (fs_info.type). */
+static const char *fat_type_name(const struct fat_volume *v)
+{
+    return v->fat_bits == 12 ? "fat12" : v->fat_bits == 16 ? "fat16" : "fat32";
+}
+
 static int fat_statfs(struct filesystem *fs, struct fs_info *out)
 {
     struct fat_volume *v = volume_of(fs);
@@ -2225,7 +2393,7 @@ static int fat_statfs(struct filesystem *fs, struct fs_info *out)
             return err;
     }
     memset(out, 0, sizeof *out);
-    strlcpy(out->type, "fat32", sizeof out->type);
+    strlcpy(out->type, fat_type_name(v), sizeof out->type);
     strlcpy(out->label, v->label, sizeof out->label);
     out->block_size = v->cluster_size;
     out->total_bytes = (uint64_t)v->cluster_count * v->cluster_size;
@@ -2234,13 +2402,15 @@ static int fat_statfs(struct filesystem *fs, struct fs_info *out)
     return 0;
 }
 
-/* Set or clear the "unmounted cleanly" bit in FAT[1]. */
+/* Set or clear the "unmounted cleanly" bit in FAT[1] (FAT12 has none). */
 static int set_clean(struct fat_volume *v, bool clean)
 {
-    uint32_t raw;
+    uint32_t bit = fat1_clean_bit(v), raw;
+    if (bit == 0)
+        return 0;
     int err = fat_raw_get(v, 1, &raw);
     if (err == 0) {
-        uint32_t updated = clean ? raw | FAT1_CLEAN : raw & ~FAT1_CLEAN;
+        uint32_t updated = clean ? raw | bit : raw & ~bit;
         if (updated != raw)
             err = fat_raw_set(v, 1, updated);
     }
@@ -2302,36 +2472,75 @@ static int parse_boot_sector(const uint8_t *sector, uint64_t device_sectors,
     if (sector[510] != 0x55 || sector[511] != 0xAA)
         return -EINVAL;
     uint32_t spc = b->sectors_per_cluster;
-    /* FAT32 the way Linux recognises it: no fixed root directory and no
-     * 16-bit FAT size. */
     if (b->bytes_per_sector != SECTOR || spc == 0 || spc > 128 || (spc & (spc - 1)) ||
-        b->reserved_sectors == 0 || b->fat_count == 0 || b->fat_count > 4 ||
-        b->root_entries != 0 || b->fat_size16 != 0 || b->fat_size32 == 0 || b->version != 0)
+        b->reserved_sectors == 0 || b->fat_count == 0 || b->fat_count > 4)
         return -EINVAL;
     uint64_t total = b->total_sectors16 ? b->total_sectors16 : b->total_sectors32;
     if (total == 0)
         return -EINVAL;
     if (total > device_sectors)
         return -EIO;                        /* the volume says it's bigger than the device */
-    uint64_t data_start = b->reserved_sectors + (uint64_t)b->fat_count * b->fat_size32;
+
+    /*
+     * FAT32 the way Linux recognises it: no fixed root directory and no
+     * 16-bit FAT size. Such a volume is FAT32 whatever its cluster count
+     * (Linux's mkfs.fat makes small ones, and Kovalen always read them):
+     * its FAT has 32-bit entries, which no rule about counts changes.
+     */
+    bool fat32 = b->root_entries == 0 && b->fat_size16 == 0;
+    if (fat32 && (b->fat_size32 == 0 || b->version != 0))
+        return -EINVAL;
+    /* FAT12/16 have both, and a jump instruction and a media byte, as
+     * every formatter writes them (the checks keep other data from being
+     * taken for a FAT12 volume: its BPB has few other fields to check). */
+    if (!fat32 && (b->root_entries == 0 || b->fat_size16 == 0 ||
+                   !(sector[0] == 0xE9 || (sector[0] == 0xEB && sector[2] == 0x90)) ||
+                   !(b->media == 0xF0 || b->media >= 0xF8)))
+        return -EINVAL;
+    uint32_t fat_size = fat32 ? b->fat_size32 : b->fat_size16;
+    uint32_t root_sectors = ((uint32_t)b->root_entries * 32 + SECTOR - 1) / SECTOR;
+    uint64_t root_start = b->reserved_sectors + (uint64_t)b->fat_count * fat_size;
+    uint64_t data_start = root_start + root_sectors;
     if (data_start >= total)
         return -EINVAL;
+    /* Microsoft's rule: the count of clusters decides the FAT's type. */
     uint64_t clusters = (total - data_start) / spc;
-    uint64_t fat_capacity = (uint64_t)b->fat_size32 * (SECTOR / 4);
+    uint32_t bits = fat32 ? 32 : clusters <= FAT12_MAX_CLUSTERS ? 12
+                  : clusters <= FAT16_MAX_CLUSTERS ? 16 : 0;
+    if (bits == 0)
+        return -EINVAL;                     /* FAT32's count without FAT32's fields */
+    uint64_t fat_capacity = bits == 32 ? (uint64_t)fat_size * (SECTOR / 4)
+                          : bits == 16 ? (uint64_t)fat_size * (SECTOR / 2)
+                          : (uint64_t)fat_size * SECTOR * 2 / 3;
+    if (fat_capacity < 3)
+        return -EINVAL;
     if (clusters + 2 > fat_capacity)
         clusters = fat_capacity - 2;        /* the FAT can't describe more */
     if (clusters == 0 || clusters > FAT_MAX_CLUSTERS)
         return -EINVAL;
 
+    v->fat_bits = bits;
     v->sectors_per_cluster = spc;
     v->cluster_size = spc * SECTOR;
     v->reserved_sectors = b->reserved_sectors;
     v->fat_count = b->fat_count;
-    v->fat_size = b->fat_size32;
+    v->fat_size = fat_size;
     v->data_start = (uint32_t)data_start;
     v->cluster_count = (uint32_t)clusters;
     v->max_cluster = (uint32_t)clusters + 1;
+    if (!fat32) {
+        /* No FSInfo, no backup boot sector, every FAT copy in use. */
+        v->root_cluster = FIXED_ROOT;
+        v->root_start = (uint32_t)root_start;
+        v->root_slots = b->root_entries;
+        v->fsinfo_sector = 0;
+        v->mirror = true;
+        v->active_fat = 0;
+        return 0;
+    }
     v->root_cluster = b->root_cluster;
+    v->root_start = 0;
+    v->root_slots = 0;
     v->fsinfo_sector = b->fsinfo_sector > 0 && b->fsinfo_sector < b->reserved_sectors
                        ? b->fsinfo_sector : 0;
     v->mirror = !(b->ext_flags & 0x80);
@@ -2341,15 +2550,27 @@ static int parse_boot_sector(const uint8_t *sector, uint64_t device_sectors,
     return 0;
 }
 
-bool fat_probe(struct block_device *dev)
+/* The end of the BPB (label, serial number) of a parsed volume. */
+static const struct fat_ebpb *boot_extension(const struct fat_volume *v, const uint8_t *boot)
+{
+    return (const struct fat_ebpb *)(boot + (v->fat_bits == 32 ? EBPB_FAT32 : EBPB_FAT16));
+}
+
+uint32_t fat_probe_bits(struct block_device *dev)
 {
     uint8_t *sector = kmalloc(SECTOR);
     struct fat_volume *v = kzalloc(sizeof *v);
     bool ok = sector && v && block_read(dev, 0, 1, sector) == 0 &&
               parse_boot_sector(sector, dev->sectors, v) == 0;
+    uint32_t bits = ok ? v->fat_bits : 0;
     kfree(sector);
     kfree(v);
-    return ok;
+    return bits;
+}
+
+bool fat_probe(struct block_device *dev)
+{
+    return fat_probe_bits(dev) != 0;
 }
 
 static void trim_label(const char *raw, char out[12])
@@ -2367,7 +2588,7 @@ static void trim_label(const char *raw, char out[12])
 
 /* The label is in the root directory (where Windows writes it), or else in
  * the boot sector. */
-static void read_label(struct fat_volume *v, const struct fat_bpb *b)
+static void read_label(struct fat_volume *v, const struct fat_ebpb *b)
 {
     struct dir_scan s;
     scan_start(&s, v, v->root_cluster, 0);
@@ -2414,11 +2635,11 @@ static int mount_internal(struct block_device *dev, bool force_read_only,
     v->free_count = FREE_UNKNOWN;
     v->next_free = 2;
 
-    /* Was it unmounted cleanly? */
+    /* Was it unmounted cleanly? (FAT12 doesn't say: it is taken as clean.) */
     uint32_t fat1 = 0;
-    err = fat_raw_get(v, 1, &fat1);
-    v->was_dirty = err == 0 && !(fat1 & FAT1_CLEAN);
-    if (!(fat1 & FAT1_NO_ERRORS) && err == 0)
+    err = fat1_clean_bit(v) ? fat_raw_get(v, 1, &fat1) : -ENOSYS;
+    v->was_dirty = err == 0 && !(fat1 & fat1_clean_bit(v));
+    if (err == 0 && !(fat1 & fat1_no_errors_bit(v)))
         klog_warn("fat: %s: the volume has recorded disk errors", dev->name);
 
     /* FSInfo is only a hint, and only believable after a clean unmount. */
@@ -2431,9 +2652,10 @@ static int mount_internal(struct block_device *dev, bool force_read_only,
                 v->next_free = info->next_free;
         }
     }
-    read_label(v, (const struct fat_bpb *)boot);
-    if (((const struct fat_bpb *)boot)->boot_signature == 0x29)     /* else not valid */
-        v->serial = ((const struct fat_bpb *)boot)->volume_id;
+    const struct fat_ebpb *ext = boot_extension(v, boot);
+    read_label(v, ext);
+    if (ext->boot_signature == 0x29)    /* else not valid */
+        v->serial = ext->volume_id;
     kfree(boot);
     detect_layout(v);
 
@@ -2453,7 +2675,7 @@ static int mount_internal(struct block_device *dev, bool force_read_only,
         v->read_only = true;
     }
 
-    vfs_filesystem_init(fs, &fat_ops, "fat32", v);
+    vfs_filesystem_init(fs, &fat_ops, fat_type_name(v), v);
     fs->device = dev;
     fs->volume_serial = v->serial;
     fs->read_only = v->read_only;
@@ -2824,10 +3046,13 @@ static int check_directory_tree(struct check_state *c)
     if (stack == NULL)
         return -ENOMEM;
 
-    /* The root directory's own chain. */
-    enum chain_problem problem;
+    /* The root directory's own chain (FAT12/16's has none: it is a fixed
+     * region of the volume). */
+    enum chain_problem problem = CHAIN_OK;
     uint32_t kept, last;
-    int err = check_chain(c, v->root_cluster, true, 0, &problem, &kept, &last);
+    int err = 0;
+    if (!is_fixed_root(v, v->root_cluster))
+        err = check_chain(c, v->root_cluster, true, 0, &problem, &kept, &last);
     if (err == 0 && problem != CHAIN_OK) {
         c->report->bad_chains++;
         if (kept == 0) {
@@ -3007,7 +3232,7 @@ static int open_raw(struct block_device *dev, uint8_t *boot, struct fat_volume *
     return 0;
 }
 
-/* The most clusters the volume's FAT can describe. */
+/* The most clusters the (FAT32) volume's FAT can describe. */
 static uint64_t fat_capacity_clusters(const struct fat_volume *v)
 {
     uint64_t entries = (uint64_t)v->fat_size * (SECTOR / 4);
@@ -3035,12 +3260,17 @@ int fat_peek(struct block_device *dev, struct fat_peek *out)
     }
     out->total_sectors = volume_total(boot);
     out->cluster_size = v->cluster_size;
-    uint64_t max = v->data_start + fat_capacity_clusters(v) * v->sectors_per_cluster;
-    out->max_sectors = max > 0xFFFFFFFFu ? 0xFFFFFFFFu : max;
-    out->min_sectors = v->data_start + 65525ull * v->sectors_per_cluster;
-    uint32_t fat1 = 0;
-    out->clean = fat_raw_get(v, 1, &fat1) == 0 && (fat1 & FAT1_CLEAN);
-    read_label(v, (const struct fat_bpb *)boot);
+    out->fat_bits = v->fat_bits;
+    if (v->fat_bits == 32) {
+        uint64_t max = v->data_start + fat_capacity_clusters(v) * v->sectors_per_cluster;
+        out->max_sectors = max > 0xFFFFFFFFu ? 0xFFFFFFFFu : max;
+        out->min_sectors = v->data_start + 65525ull * v->sectors_per_cluster;
+    } else {
+        out->max_sectors = out->min_sectors = out->total_sectors;  /* not resized */
+    }
+    bool clean;
+    out->clean = volume_clean(v, &clean) == 0 && clean;
+    read_label(v, boot_extension(v, boot));
     strlcpy(out->label, v->label, sizeof out->label);
     free_volume(v);
     kfree(boot);
@@ -3054,12 +3284,13 @@ static void say_why(char *why, size_t size, const char *text)
 }
 
 /* Write boot sector `boot` at 0 and over its backup copy (if the volume
- * has one where it says), then sync. */
+ * has one where it says: only FAT32 has one), then sync. */
 static int write_boot_copies(struct fat_volume *v, const uint8_t *boot)
 {
     const struct fat_bpb *b = (const struct fat_bpb *)boot;
     int err = block_write(v->dev, 0, 1, boot);
-    if (err == 0 && b->backup_boot_sector > 0 && b->backup_boot_sector < v->reserved_sectors &&
+    if (err == 0 && v->fat_bits == 32 && b->backup_boot_sector > 0 &&
+        b->backup_boot_sector < v->reserved_sectors &&
         b->backup_boot_sector != v->fsinfo_sector)
         err = block_write(v->dev, b->backup_boot_sector, 1, boot);
     if (err == 0)
@@ -3084,6 +3315,12 @@ int fat_resize(struct block_device *dev, uint64_t sectors, char *why, size_t siz
         kfree(boot);
         say_why(why, size, "No FAT32 volume Kovalen can use was found there.");
         return err;
+    }
+    if (v->fat_bits != 32) {
+        say_why(why, size, "Kovalen resizes only FAT32 volumes; this one is FAT12 or FAT16.");
+        free_volume(v);
+        kfree(boot);
+        return -EINVAL;
     }
     v->read_only = false;
     uint32_t spc = v->sectors_per_cluster;
@@ -3275,7 +3512,7 @@ int fat_set_label(struct block_device *dev, const char *label)
     if (err == 0)
         err = block_read(dev, 0, 1, boot);
     if (err == 0) {
-        struct fat_bpb *b = (struct fat_bpb *)boot;
+        struct fat_ebpb *b = (struct fat_ebpb *)boot_extension(v, boot);
         if (b->boot_signature == 0x29) {
             memcpy(b->volume_label, remove ? "NO NAME    " : raw, 11);
             err = write_boot_copies(v, boot);

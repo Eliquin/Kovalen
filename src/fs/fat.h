@@ -1,6 +1,8 @@
 /*
  * fat.h - the FAT32 filesystem: what USB sticks, SD cards and many disks
- * use, readable and writable by Windows, Linux and macOS alike.
+ * use, readable and writable by Windows, Linux and macOS alike. Its older
+ * forms, FAT16 and FAT12 (small sticks, camera cards, floppy images), are
+ * read and written too; see "FAT12 AND FAT16" below.
  *
  * A FAT32 VOLUME (a partition, or a whole disk without partitions) is:
  *
@@ -28,6 +30,17 @@
  *  - formats a device as FAT32 (fat_format) the way Windows would;
  *  - checks and repairs a volume (fat_check).
  * Sectors must be 512 bytes (true for practically every SATA disk).
+ *
+ * FAT12 AND FAT16 differ in three ways: the FAT's entries are 16 bits, or
+ * 12 (two entries packed into three bytes, so one can straddle two
+ * sectors); the root directory is a fixed region between the FATs and
+ * cluster 2, so it holds a set number of entries and never grows; and
+ * there is no FSInfo (the free space is counted from the FAT). Which of
+ * the three a volume is follows from its number of clusters (Microsoft's
+ * rule: under 4085 FAT12, under 65525 FAT16), never from the "FAT16"
+ * text in the boot sector. Files, folders, long names, the clean bit
+ * (FAT16 has one, FAT12 not) and fat_check work as on FAT32. Formatting
+ * and resizing are FAT32 only.
  */
 #ifndef FS_FAT_H
 #define FS_FAT_H
@@ -38,8 +51,10 @@
 
 struct block_device;
 
-/* Does `dev` start with a FAT32 boot sector we can use? */
+/* Does `dev` start with a FAT12, FAT16 or FAT32 boot sector we can use? */
 bool fat_probe(struct block_device *dev);
+/* The same, saying which: 12, 16 or 32; 0 for none. */
+uint32_t fat_probe_bits(struct block_device *dev);
 
 /* Read the volume on `dev` and make a filesystem for vfs_mount(). The
  * device is marked "in use" until the filesystem is unmounted. */
@@ -79,16 +94,18 @@ int  fat_format_ex(struct block_device *dev, const char *label, uint64_t grow_li
 /* Would fat_format fit on `sectors`? 0 or -ENOSPC (too small/too big). */
 int  fat_format_fits(uint64_t sectors);
 
-/* What is known about the FAT32 volume on `dev` without mounting it. */
+/* What is known about the FAT volume on `dev` without mounting it. */
 struct fat_peek {
     char     label[12];
+    uint32_t fat_bits;                  /* 12, 16 or 32                     */
     uint32_t cluster_size;              /* bytes                            */
     uint64_t total_sectors;             /* the volume's size                */
     uint64_t min_sectors;               /* smallest it can be (65525 clusters) */
     uint64_t max_sectors;               /* largest its FAT can describe     */
+                                        /* (FAT12/16: both its own size)    */
     bool     clean;                     /* unmounted cleanly last time      */
 };
-/* 0, or -EINVAL if `dev` holds no FAT32 volume we can use. Only reads. */
+/* 0, or -EINVAL if `dev` holds no FAT volume we can use. Only reads. */
 int  fat_peek(struct block_device *dev, struct fat_peek *out);
 
 /*
@@ -102,12 +119,13 @@ int  fat_peek(struct block_device *dev, struct fat_peek *out);
  *        shrinks the partition afterwards.
  * At every moment the volume on disk is valid: before the boot sector
  * changes it is the old volume (with spare room after it), after, the new
- * one. Also refused: a volume not unmounted cleanly (check it first).
+ * one. Also refused: a volume not unmounted cleanly (check it first), and
+ * FAT12/16 ones.
  * 0 or an error, with `why` (may be NULL) saying it in words.
  */
 int  fat_resize(struct block_device *dev, uint64_t sectors, char *why, size_t size);
 
-/* Give the unmounted FAT32 volume on `dev` a new label (up to 11
+/* Give the unmounted FAT volume on `dev` a new label (up to 11
  * characters; "" removes it): in the root directory, where Windows reads
  * it, and in the boot sector and its backup. */
 int  fat_set_label(struct block_device *dev, const char *label);

@@ -154,12 +154,19 @@ static uint32_t boot_serial(struct block_device *dev, size_t offset, int fat_sig
 }
 
 static uint32_t fat_serial(struct block_device *dev)   { return boot_serial(dev, 0x43, 0x42); }
+static uint32_t fat16_serial(struct block_device *dev) { return boot_serial(dev, 0x27, 0x26); }
+
+/* One FAT driver, three kinds: FAT32 alone is the system disk's. */
+static bool fat32_probe(struct block_device *dev) { return fat_probe_bits(dev) == 32; }
+static bool fat16_probe(struct block_device *dev) { return fat_probe_bits(dev) == 16; }
+static bool fat12_probe(struct block_device *dev) { return fat_probe_bits(dev) == 12; }
 static uint32_t ntfs_serial(struct block_device *dev)  { return boot_serial(dev, 0x48, -1); }
 static uint32_t exfat_serial(struct block_device *dev) { return boot_serial(dev, 0x64, -1); }
 
 /*
  * The filesystems we know, in the order we try them. FAT32 and exFAT
- * (USB drives, SD cards) are read and written - on devices that allow
+ * (USB drives, SD cards) are read and written, and so are FAT16 and
+ * FAT12 (small sticks and camera cards; the same driver, fs/fat.h) - on devices that allow
  * writing at all, and exFAT only when the volume is one its driver fully
  * understands (fs/exfat.h). ext4 (Linux's) is read and written the same
  * way: only on devices that allow writing, and only when its driver fully
@@ -175,7 +182,7 @@ static uint32_t exfat_serial(struct block_device *dev) { return boot_serial(dev,
  * NTFS or exFAT volume (and mkfs.ext4 clears the first sector, so an old
  * boot sector never hides ext4).
  */
-enum { KIND_FAT32, KIND_NTFS, KIND_EXFAT, KIND_EXT4 };
+enum { KIND_FAT32, KIND_FAT16, KIND_FAT12, KIND_NTFS, KIND_EXFAT, KIND_EXT4 };
 static const struct {
     const char *name;                   /* for people: "FAT32"               */
     const char *type;                   /* the file system's own name        */
@@ -184,7 +191,9 @@ static const struct {
     int (*mount)(struct block_device *dev, struct filesystem **out);
     uint32_t (*serial)(struct block_device *dev);
 } kinds[] = {
-    [KIND_FAT32] = { "FAT32", "fat32", true, fat_probe, fat_mount, fat_serial },
+    [KIND_FAT32] = { "FAT32", "fat32", true, fat32_probe, fat_mount, fat_serial },
+    [KIND_FAT16] = { "FAT16", "fat16", true, fat16_probe, fat_mount, fat16_serial },
+    [KIND_FAT12] = { "FAT12", "fat12", true, fat12_probe, fat_mount, fat16_serial },
     [KIND_NTFS] = { "NTFS", "ntfs", false, ntfs_probe, ntfs_mount, ntfs_serial },
     [KIND_EXFAT] = { "exFAT", "exfat", true, exfat_probe, exfat_mount, exfat_serial },
     [KIND_EXT4] = { "ext4", "ext4", true, ext4_probe, ext4_mount, ext4_volume_serial },
@@ -223,9 +232,11 @@ void storage_driver_report(struct hwinfo_drivers *out)
         for (size_t k = 0; k < sizeof kinds / sizeof kinds[0]; k++) {
             if (strcmp(info.type, kinds[k].type) != 0)
                 continue;
+            /* FAT12 and FAT16 volumes are the FAT32 driver's too. */
+            const char *driver = k == KIND_FAT16 || k == KIND_FAT12 ? "fat32" : kinds[k].type;
             for (uint32_t d = 0; d < out->count; d++) {
                 struct hwinfo_driver *e = &out->drivers[d];
-                if (strcmp(e->name, kinds[k].type) != 0)
+                if (strcmp(e->name, driver) != 0)
                     continue;
                 if (e->devices < HWINFO_DRIVER_DEVICES_MAX)
                     strlcpy(e->device[e->devices], path, sizeof e->device[0]);
@@ -477,7 +488,7 @@ const char *storage_kind(struct block_device *dev, bool *writable)
     size_t index = 0;
     const char *name = kind_of(dev, &index);
     if (writable != NULL)
-        *writable = name != NULL && kinds[index].writable;  /* FAT32, exFAT, ext4 */
+        *writable = name != NULL && kinds[index].writable;  /* FAT, exFAT, ext4 */
     return name;
 }
 
