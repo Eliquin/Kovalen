@@ -141,7 +141,8 @@ USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/l
                     build/user/lib/string.o build/user/lib/format.o \
                     build/user/lib/line_edit.o build/user/lib/key_names.o \
                     build/user/lib/time.o build/user/lib/dns.o build/user/lib/sha256.o \
-                    build/user/lib/sha1.o build/user/lib/aes.o \
+                    build/user/lib/sha1.o build/user/lib/aes.o build/user/lib/crc32.o \
+                    $(patsubst user/%.c,build/user/%.o,$(wildcard user/lib/kondensar/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/wm/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/look/*.c))
@@ -272,6 +273,11 @@ build/user/lib/%.o: user/lib/%.c GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $< (user)"
 	@gcc $(USER_CFLAGS) -c $< -o $@
+
+# Kondensar's archive library: miniz (vendored, user/lib/kondensar/miniz)
+# is compiled inside kz_miniz.c, against small stand-ins for the C
+# headers it includes.
+build/user/lib/kondensar/%.o: USER_CFLAGS += -Iuser/lib/kondensar -Iuser/lib/kondensar/miniz/compat
 
 build/user/lib/%.o: src/lib/%.c GNUmakefile
 	@mkdir -p $(dir $@)
@@ -660,6 +666,9 @@ test: test-scrollback
 # Host-side fuzzing of the disk, partition, USB and ELF parsers; adds
 # fuzz-check-storage to `make test` and the `make fuzz` target.
 include tools/fuzz/storage/fuzz.mk
+# ... and of Kondensar's zip, tar, gzip and inflate readers; adds
+# fuzz-archive-quick to `make test`.
+include tools/fuzz/archive/fuzz.mk
 
 # --- host tests: kernel library code checked on the build machine ---------
 # tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)
@@ -680,6 +689,41 @@ build/host/string_test-%: tests/host/string_test.c build/host/string-%.o
 host-tests: $(addprefix build/host/string_test-,$(HOST_STRING_VARIANTS))
 	@for v in $(HOST_STRING_VARIANTS); do \
 	    printf '==> host check (%s): ' $$v; build/host/string_test-$$v || exit 1; done
+
+# Kondensar (user/lib/kondensar) on the build machine, with the sanitizers:
+# tests/host/kondensar_test.c over the archives tests/make-kondensar-archives.py
+# makes (the host's zip, tar and gzip, and hostile ones made byte by byte),
+# then tests/host/kondensar-check.sh has unzip, tar and gzip judge the
+# archives Kondensar made. `make kondensar-host-test KZ_BIG=1` adds a file
+# of 4 GiB + 1 MiB through zip and tar (about three minutes; 4 GiB of disk
+# for a moment).
+KZ_LIB_SOURCES := $(filter-out %/kz_platform.c,$(wildcard user/lib/kondensar/*.c))
+KZ_LIB_HEADERS := $(wildcard user/lib/kondensar/*.h user/lib/kondensar/miniz/*.h \
+                    user/lib/kondensar/miniz/*.c) user/include/kondensar.h
+KZ_HOST_CFLAGS := -std=gnu11 -O1 -g -DKZ_HOST -Isrc -Iuser/include -Iuser/lib/kondensar \
+                  -Wall -Wextra -Werror -Wno-format-truncation \
+                  -fsanitize=address,undefined -fno-sanitize-recover=undefined
+build/kondensar-archives/.made: tests/make-kondensar-archives.py
+	@mkdir -p $(dir $@)
+	@echo "  GEN  $(dir $@) (the host's zip, tar, gzip; hostile archives)"
+	@python3 tests/make-kondensar-archives.py $(dir $@)
+	@touch $@
+build/host/kondensar_test: tests/host/kondensar_test.c tests/host/kondensar_platform.c \
+                           $(KZ_LIB_SOURCES) src/lib/crc32.c $(KZ_LIB_HEADERS) GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc $(KZ_HOST_CFLAGS) $(filter %.c,$(filter-out user/lib/kondensar/miniz/%,$^)) -o $@
+
+.PHONY: kondensar-host-test
+kondensar-host-test: build/host/kondensar_test build/kondensar-archives/.made
+	@ASAN_OPTIONS=detect_leaks=1 build/host/kondensar_test build/kondensar-archives \
+	    build/host/kondensar-work $(if $(KZ_BIG),big)
+	@tests/host/kondensar-check.sh build/host/kondensar-work build/kondensar-archives/src
+	@rm -f build/host/kondensar-work/big.zip build/host/kondensar-work/big.tar
+host-tests: kondensar-host-test
+# The QEMU runs put the same archives on their host-made disk
+# (tests/run-tests.sh; src/proc/kondensar_test.c).
+test-plain test-iommu test-one: build/kondensar-archives/.made
 
 # --- host fuzzers for the network stack --------------------------------------
 # tools/fuzz/net/fuzz.mk: the kernel's network code built for this machine

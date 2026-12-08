@@ -138,6 +138,21 @@ PY
         $(( PART_SECTORS / 2 )) >/dev/null
     printf 'hello from the host\n' > build/hello.txt
     MTOOLS_SKIP_CHECK=1 mcopy -i "${HOST_DISK}@@$(( PART_START * 512 ))" build/hello.txt ::/HELLO.TXT
+    # Kondensar's test archives (tests/make-kondensar-archives.py, made by
+    # the GNUmakefile before this runs) in a folder "kz", which boot moves
+    # into root's home with the disk's other loose files
+    # (src/proc/kondensar_test.c).
+    if [ -f build/kondensar-archives/.made ]; then
+        MTOOLS_SKIP_CHECK=1 mmd -i "${HOST_DISK}@@$(( PART_START * 512 ))" ::/kz
+        MTOOLS_SKIP_CHECK=1 mcopy -s -i "${HOST_DISK}@@$(( PART_START * 512 ))" \
+            build/kondensar-archives/src ::/kz/
+        for f in build/kondensar-archives/*.zip build/kondensar-archives/*.tar \
+                 build/kondensar-archives/*.gz build/kondensar-archives/*.tgz \
+                 build/kondensar-archives/names.txt; do
+            MTOOLS_SKIP_CHECK=1 mcopy -i "${HOST_DISK}@@$(( PART_START * 512 ))" "$f" \
+                "::/kz/$(basename "$f")"
+        done
+    fi
     DISK_ARGS+=(-drive "file=${HOST_DISK},if=none,id=hostdisk,format=raw"
                 -device ide-hd,drive=hostdisk,bus=ahci.0,serial=HOSTDISK)
     HAVE_HOST_DISK=1
@@ -452,6 +467,23 @@ sys.stdout.buffer.write(bytes((i * 7 + i // 509) & 255 for i in range(1 << 20)))
         echo "==> host check: fsck.fat finds the FAT${bits} volume clean; the kernel's 1 MiB file reads back"
     done
     rm -f "${USB_FAT1216}.part" build/fat1216-expected.bin build/fat1216-written.bin
+fi
+
+# The host's verdict on the archives Kovalen's kondensar made
+# (src/proc/kondensar_test.c leaves them in "Kondensar Out" on the host
+# disk; also in `make test-one KTEST=kondensar`): unzip -t, tar -tzf,
+# gzip -t, and what they unpack must be the source tree again.
+if [ "${STATUS}" = 33 ] && [ "${HAVE_HOST_DISK}" = 1 ] && [ -f build/kondensar-archives/.made ] &&
+   MTOOLS_SKIP_CHECK=1 mdir -i "${HOST_DISK}@@$(( PART_START * 512 ))" "::/Kondensar Out" \
+       >/dev/null 2>&1; then
+    KZ_OUT=$(mktemp -d build/kondensar-out.XXXXXX)
+    MTOOLS_SKIP_CHECK=1 mcopy -s -n -i "${HOST_DISK}@@$(( PART_START * 512 ))" \
+        "::/Kondensar Out/*" "${KZ_OUT}/"
+    if ! tests/host/kondensar-check.sh "${KZ_OUT}" build/kondensar-archives/src; then
+        echo "==> THE HOST'S TOOLS REFUSE AN ARCHIVE KOVALEN'S kondensar MADE" >&2
+        exit 1
+    fi
+    rm -r "${KZ_OUT}"
 fi
 
 # `make test-one` runs a few tests only (ONE_TEST=1): the host's checks of

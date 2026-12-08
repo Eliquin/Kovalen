@@ -573,6 +573,36 @@ home), the desktop's app list is built from the manifests instead of the
 fixed list in `apps.c`, and apps can be installed and removed; developer
 tools move to `/system/tests`.
 
+**Kondensar - archives, like KDE's Ark** (track A; owner's request,
+December 2026):
+1. ✅ **The library and the command** (December 2026): `user/lib/kondensar`
+   with its C API in `user/include/kondensar.h` (open from a file or
+   memory, list, test, read one entry, extract all or some, create,
+   add; a progress and cancel callback, a report callback for what is
+   skipped or renamed, an ask callback for existing files; every result
+   a status and a message). zip (stored, deflate, ZIP64 read and written,
+   data descriptors, UTF-8 and CP437 names), tar (ustar and pax read and
+   written, GNU long names read), tar.gz and gzip, told apart by content;
+   DEFLATE is miniz 3.0.2's, vendored unchanged with its SHA-256s
+   (`tools/fetch_miniz.sh --check`; vendored rather than fetched, as
+   section 7 rule 2 would have it, at the owner's request). Extraction is
+   planned whole before anything is written: unsafe names, links, bombs,
+   free space, FAT32's 4 GiB, names the disk can't hold, existing files;
+   each file goes through a temporary name; files are the extracting
+   account's, 0644/0755. `/bin/kondensar list|test|extract|create|add|help`
+   with percentage lines, Esc and Ctrl+C cancel. Tests: `make
+   kondensar-host-test` (sanitizers; unzip, tar, gzip judge the output),
+   KTESTs `src/proc/kondensar_test.c`, the `fuzz-archive-*` fuzzers. Left
+   out: K165-K169.
+2. **The window app and Files' menu** (open): a Kondensar window (the
+   list as a tree, extract all or the selection, drag and drop, a dry run
+   shown before "Extract?", progress with Cancel - `kz_extract` on a
+   worker thread whose progress callback posts to the window, the ask
+   callback as a dialog), and in Files "Extract here", "Extract to...",
+   "Compress..." on a right-click (start the window, or the library
+   directly). Its app list entry (`apps.c`) and icon; double-clicking an
+   archive in Files opens it.
+
 **v0.4 - The laptop** (track H)
 Wi-Fi verified on the real card; the touchpad (I2C-HID); USB hubs;
 power - battery, the lid, sleep (ACPI's AML interpreter); remembering the
@@ -1002,6 +1032,11 @@ confirming.
 | K162 | Encrypted homes: one volume per system, no resize, no change of cipher or of the iteration count of existing slots (a password change uses the current count); `reset-root-password` can't open a locked volume (it needs the recovery key). (Done, December 2026: after a recovery-key login root is reminded at every login until `passwd` - console, root shells, the desktop, the login screen, Settings > Users; KTEST `vault_recovery_key_login_reminds_root_until_changed`. And the disk around the volume can be repartitioned while root is logged in, after `homes release`.) | S8 | later |
 | K163 | `homes release` keeps whatever is saved in /home or /config afterwards in memory only (gone at the next login or `homes attach`; it says so). The FAT32 path is tested end to end only (`make test-recovery`, case dev-homes-release: the test kernel's FAT32 disks belong to other tests). Programs holding files there are named by their open handles and mapped images; a file the kernel holds is refused without a name | Small fixes, December 2026 | when touched |
 | K164 | Files (left from K144): copy / move / delete still run on the window's thread in steps (progress, Esc cancels, 64 KiB at a time) - on a thread, browsing could go on during a long copy; and there are no change notifications from the kernel, so Files looks at the folder's modification time every 2 s | Files review, December 2026 | open |
+| K165 | Kondensar reads and writes only zip, tar, tar.gz and gzip: no 7z, xz / tar.xz, zstd / tar.zst, bzip2 / tar.bz2, rar (read), cpio, ISO images; in zip no bzip2, LZMA, Deflate64 or zstd methods (refused with a message) and no split or spanned archives. Each new format needs a reused decoder (section 7) and its own fuzz target | Kondensar step 1, December 2026 | when asked for |
+| K166 | Kondensar never encrypts or decrypts: encrypted zip entries (ZipCrypto, WinZip AES) are refused with a message, and there is no password prompt. Doing it right needs AES-CTR and HMAC-SHA1 with PBKDF2 for WinZip AES (ZipCrypto is too weak to offer for writing) | Kondensar step 1 | with step 2 or later |
+| K167 | Kondensar is a program for the console run as `run kondensar ...` from the kernel shell: a bare `kondensar` needs an entry in the kernel shell's table (kept out of step 1: no kernel change). The user-space shell (K12) will find programs in /bin by itself | Kondensar step 1 | with K12 |
+| K168 | Kondensar keeps no times or permissions: extracted files get the time of extraction and 0644 / 0755 (no executable bit even where the archive has one - safe, but a script must be made executable by hand); created archives record times and 0644 / 0755, not the owner or the real mode. tar's sparse files are skipped, hard links are skipped rather than copied; `kz_add` rewrites a whole tar or tar.gz (zip entries are copied raw) | Kondensar step 1 | when asked for |
+| K169 | Kondensar's library parses outside data inside the program that asked (the command, later the window), not a separate helper as section 7 rule 3 asks. The parsers are bounded and fuzzed, and the program runs as the person extracting, so a bug costs that program only; the window app (step 2) should run extraction in a helper process | Kondensar step 1 | step 2 |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than
