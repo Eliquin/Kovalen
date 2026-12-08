@@ -44,6 +44,7 @@ KTEST(the_service_cli_says_initk_is_not_running)
     KCHECK_EQ(RUN("service", "start", "securityk"), 1);
     KCHECK_EQ(RUN("service", "stop", "securityk"), 1);
     KCHECK_EQ(RUN("service", "restart", "securityk"), 1);
+    KCHECK_EQ(RUN("service", "log", "securityk"), 1);
     KCHECK_EQ(RUN("service", "help"), 0);
 }
 
@@ -59,4 +60,6 @@ KTEST(the_service_cli_refuses_wrong_command_lines)
     KCHECK_EQ(RUN("service", "restart", "abcdefghijklmnopqrstuvwxyz012345"), 2);
     KCHECK_EQ(RUN("service", "start", "../securityk"), 2);
     KCHECK_EQ(RUN("service", "stop", ""), 2);
+    KCHECK_EQ(RUN("service", "log"), 2);
+    KCHECK_EQ(RUN("service", "log", "../securityk"), 2);
 }

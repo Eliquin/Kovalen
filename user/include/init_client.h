@@ -60,6 +60,10 @@ int init_client_status(const char *name, struct init_service_status *out);
  * (root only). 0 or a negative error. */
 int init_client_control(uint32_t op, const char *name);
 
+/* Service `name`'s last lines (INIT_MSG_LOG, root only): at most `max`,
+ * the newest, oldest first. Returns how many, or a negative error. */
+int init_client_log(const char *name, struct init_log_line *out, size_t max);
+
 /* Ask initk to switch off (POWER_OFF) or restart (POWER_RESTART). 0 means
  * initk has begun stopping the services; this program is stopped with the
  * rest a moment later. power() (kovalen.h) is this with a fallback for a

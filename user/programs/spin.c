@@ -10,6 +10,9 @@
  *   spin flood    write to its output without end and without a newline
  *                 (initk must still keep up with everything else)
  *   spin flood-init  send initk requests without end (the same)
+ *   spin log      print a line and write one to the kernel log (SYS_LOG),
+ *                 from itself and from a child, then sleep forever: what
+ *                 initk keeps of a service (INIT_MSG_LOG)
  *   spin tree N   start N copies of `spin sleep`, then sleep forever: a
  *                 big process table and a tree of programs (for the Task
  *                 Manager's End process tree, and to see that it stays
@@ -54,6 +57,16 @@ int main(int argc, char **argv)
                 port_send(init, &rq, sizeof rq, NO_HANDLE, 0);
             handle_close(init);
         }
+    } else if (strcmp(mode, "log") == 0) {
+        printf("spin: a printed line\n");
+        program_log(LOG_WARNING, "spin: a logged line from %ld", (long)getpid());
+        const char *child[2] = { "spin", "log-child" };
+        spawn("spin", child, 2);        /* same group: the service's too */
+        for (;;)
+            sleep_ms(1000000);
+    } else if (strcmp(mode, "log-child") == 0) {
+        program_log(LOG_INFO, "spin: a logged line from the child");
+        return 0;
     } else if (strcmp(mode, "tree") == 0) {
         int64_t count = 0;
         if (argc < 3 || !parse_int(argv[2], &count) || count < 0) {

@@ -8,11 +8,13 @@
  *   service start NAME         start it (a failed one starts afresh)
  *   service stop NAME          stop it; it stays stopped
  *   service restart NAME       stop it and start it again
+ *   service log NAME           its last lines (root): what initk logged
+ *                              about it and what its processes logged
  *   service help               this text
  *
  * It asks initk, process 1, over its port "init" (docs/SERVICES.md
  * section 6, init_client.h); initk decides who may do what: anyone may
- * look, only root may change a service. Exit code 0 when done (also when
+ * look, only root may change a service or read its lines. Exit code 0 when done (also when
  * there was nothing to do: starting a running service), 1 when initk
  * refused or could not be asked, 2 for a command line that is wrong.
  */
@@ -30,6 +32,7 @@ static void usage(void)
            "       service start NAME          start it (root)\n"
            "       service stop NAME           stop it (root)\n"
            "       service restart NAME        stop it and start it again (root)\n"
+           "       service log NAME            its last lines (root)\n"
            "       service help                this text\n");
 }
 
@@ -194,6 +197,37 @@ static int control(uint32_t op, const char *verb, const char *name)
     }
 }
 
+/* ----------------------------------------------------------------- log -- */
+
+static int show_log(const char *name)
+{
+    static struct init_log_line lines[INIT_LOG_KEPT];
+    int n = init_client_log(name, lines, INIT_LOG_KEPT);
+    if (n == -EPERM) {
+        printf("service: only root may read a service's lines (try 'sudo service log %s')\n",
+               name);
+        return EXIT_FAILED;
+    }
+    if (n == -ENOENT && init_client_up()) {
+        printf("service: no service called %s\n", name);
+        return EXIT_FAILED;
+    }
+    if (n < 0)
+        return cannot_ask(n);
+    if (n == 0) {
+        printf("%s has no lines yet.\n", name);
+        return EXIT_OK;
+    }
+    static const char *const tags[] = { "  INFO", "    OK", "  WARN", "FAILED" };
+    for (int i = 0; i < n; i++) {
+        const struct init_log_line *l = &lines[i];
+        printf("[%5lu.%03lu] %s %s\n", (unsigned long)(l->time_ms / 1000),
+               (unsigned long)(l->time_ms % 1000), l->level < 4 ? tags[l->level] : "     ?",
+               l->text);
+    }
+    return EXIT_OK;
+}
+
 /* ---------------------------------------------------------------- main -- */
 
 /* The NAME argument: checked here, so a wrong one is a usage error even
@@ -222,6 +256,8 @@ int main(int argc, char **argv)
     };
     if (argc == 3 && strcmp(command, "status") == 0)
         return name_ok(argv[2]) ? status(argv[2]) : EXIT_USAGE;
+    if (argc == 3 && strcmp(command, "log") == 0)
+        return name_ok(argv[2]) ? show_log(argv[2]) : EXIT_USAGE;
     for (size_t i = 0; argc == 3 && i < sizeof controls / sizeof controls[0]; i++)
         if (strcmp(command, controls[i].word) == 0)
             return name_ok(argv[2]) ? control(controls[i].op, controls[i].word, argv[2])

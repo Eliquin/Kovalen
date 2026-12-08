@@ -8,7 +8,8 @@
  *
  * with Start, Stop and Restart for the selected one, and below the table
  * what initk says about it: why it is in its state (why it failed), since
- * when, how its last run ended.
+ * when, how its last run ended - and, for root, its last lines (K148,
+ * INIT_MSG_LOG: initk's lines about it and what its processes logged).
  *
  * EVERYTHING GOES THROUGH initk's PORT (docs/SERVICES.md section 6), with
  * initk's own rules: only root may start, stop or restart; nobody stops
@@ -21,8 +22,8 @@
  * initk answers from its event loop, normally at once; when it is busy
  * (stopping a service that takes its time) an answer can take seconds.
  * So a thread of its own asks: the list and a STATUS of each service
- * every 2 s while the page is shown (nothing while it is not), and the
- * actions. It publishes each answer under a lock; the window's loop
+ * every 2 s while the page is shown (nothing while it is not), the
+ * selected service's last lines, and the actions. It publishes each answer under a lock; the window's loop
  * takes it (services_poll) and redraws. Stopping a service is never
  * waited for either: initk answers "asked" and the next lists show it
  * stopping, then stopped.
@@ -34,6 +35,8 @@
 #define HEAD_H          30
 #define TOOLBAR_H       44
 #define DETAILS_H       96
+#define LOG_SHOWN       4               /* the selected service's last lines (root) */
+#define LOG_LINE_H      20
 #define CELL_PAD        10
 
 /* ----------------------------------------------------- the asker thread -- */
@@ -52,6 +55,10 @@ struct answer {
     char     result_name[INIT_SERVICE_NAME_SIZE];
     uint8_t  result_flags;
     int      result;
+    /* The selected service's last lines (root only). */
+    char     log_name[INIT_SERVICE_NAME_SIZE];
+    int      log_count;                 /* or a negative error              */
+    struct init_log_line log[LOG_SHOWN];
 };
 
 static mutex_t lock = MUTEX_INIT;
@@ -63,6 +70,7 @@ static bool request_pending;
 static enum service_action request_action;
 static char request_name[INIT_SERVICE_NAME_SIZE];
 static uint8_t request_flags;
+static char log_wanted[INIT_SERVICE_NAME_SIZE];    /* the selected one     */
 static struct answer shared;        /* under the lock                       */
 
 /* The thread's own buffers (static: too big for its stack). */
@@ -119,6 +127,14 @@ static int asker(void *unused)
         fresh.error = ask_all(&fresh);
         fresh.read = true;
         fresh.at_ms = uptime_ms();
+        /* The selected service's lines: root's to read (initk says so
+         * too), so nothing is asked for anyone else. */
+        mutex_lock(&lock);
+        memcpy(fresh.log_name, log_wanted, sizeof fresh.log_name);
+        mutex_unlock(&lock);
+        fresh.log_count = 0;
+        if (fresh.log_name[0] != '\0' && app.our_uid_known && app.our_uid == 0)
+            fresh.log_count = init_client_log(fresh.log_name, fresh.log, LOG_SHOWN);
 
         mutex_lock(&lock);
         uint64_t serial = shared.serial, result_serial = shared.result_serial;
@@ -128,6 +144,10 @@ static int asker(void *unused)
         shared.total = fresh.total;
         memcpy(shared.rows, fresh.rows, fresh.count * sizeof fresh.rows[0]);
         shared.at_ms = fresh.at_ms;
+        memcpy(shared.log_name, fresh.log_name, sizeof shared.log_name);
+        shared.log_count = fresh.log_count;
+        if (fresh.log_count > 0)
+            memcpy(shared.log, fresh.log, (size_t)fresh.log_count * sizeof fresh.log[0]);
         shared.serial = serial + 1;
         shared.result_serial = result_serial;
         if (act) {
@@ -187,6 +207,12 @@ bool services_poll(void)
         return false;
     bool changed = false;
     mutex_lock(&lock);
+    if (strcmp(log_wanted, app.service_selected) != 0) {
+        /* Another one selected: its lines now, not in 2 s. */
+        strlcpy(log_wanted, app.service_selected, sizeof log_wanted);
+        refresh_asked = true;
+        cond_signal(&wake);
+    }
     if (shared.serial != view.serial) {
         view = shared;
         changed = true;
@@ -290,6 +316,8 @@ static void compute(const struct layout *l, struct services_layout *d)
     }
     d->summary = gfx_rect_make(x + 8, b.y, b.x + b.w - x - 16, TOOLBAR_H);
     int32_t details_h = b.h > 300 ? DETAILS_H : 0;
+    if (b.h > 520 && app.our_uid_known && app.our_uid == 0)
+        details_h += LOG_SHOWN * LOG_LINE_H + 8;       /* its last lines */
     int32_t table_h = b.h - TOOLBAR_H - details_h - (details_h > 0 ? 8 : 0);
     if (table_h < 0) table_h = 0;
     d->table = gfx_rect_make(b.x, b.y + TOOLBAR_H, b.w, table_h);
@@ -386,6 +414,38 @@ static void draw_details(struct gfx_surface *s, struct gfx_rect r)
                  ? "Only root may start, stop or restart services." : "");
     gfx_draw_text_in(s, fonts.normal, gfx_rect_make(r.x + 14, y, r.w - 28, 20), text,
                      GFX_ALIGN_LEFT, COLOR_TEXT_3);
+    y += 22;
+    if (r.y + r.h - y < LOG_SHOWN * LOG_LINE_H)
+        return;                         /* no room (or not root): no lines */
+    /* Its last lines, newest at the bottom, as `service log` shows them. */
+    y += 8;
+    if (strcmp(view.log_name, row->name) != 0) {
+        gfx_draw_text_in(s, fonts.small, gfx_rect_make(r.x + 14, y, r.w - 28, LOG_LINE_H),
+                         "Asking initk for its last lines...", GFX_ALIGN_LEFT, COLOR_TEXT_3);
+        return;
+    }
+    if (view.log_count <= 0) {
+        if (view.log_count < 0)
+            snprintf(text, sizeof text, "Its last lines can't be read: %s.",
+                     error_name(view.log_count));
+        else
+            snprintf(text, sizeof text, "initk has no lines about it yet.");
+        gfx_draw_text_in(s, fonts.small, gfx_rect_make(r.x + 14, y, r.w - 28, LOG_LINE_H), text,
+                         GFX_ALIGN_LEFT, COLOR_TEXT_3);
+        return;
+    }
+    for (int k = 0; k < view.log_count && k < LOG_SHOWN; k++) {
+        const struct init_log_line *e = &view.log[k];
+        char when[24];
+        snprintf(when, sizeof when, "%lu.%03lu s", (unsigned long)(e->time_ms / 1000),
+                 (unsigned long)(e->time_ms % 1000));
+        snprintf(text, sizeof text, "%-11s %s", when, e->text);
+        uint32_t color = e->level == INIT_LOG_FAIL ? LOOK_DANGER
+                       : e->level == INIT_LOG_WARN ? LOOK_WARNING : COLOR_TEXT_2;
+        gfx_draw_text_in(s, fonts.small,
+                         gfx_rect_make(r.x + 14, y + k * LOG_LINE_H, r.w - 28, LOG_LINE_H), text,
+                         GFX_ALIGN_LEFT, color);
+    }
 }
 
 void services_draw(struct gfx_surface *s, const struct layout *l)

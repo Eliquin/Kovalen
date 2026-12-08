@@ -85,6 +85,14 @@ static int call(const struct init_request *rq, struct init_reply *reply, uint64_
         reply->status.why[sizeof reply->status.why - 1] = '\0';
         reply->status.user[sizeof reply->status.user - 1] = '\0';
     }
+    if (reply->result == 0 && rq->op == INIT_MSG_LOG) {
+        if (reply->count > 1 || (reply->count == 1 && reply->log.number < rq->arg) ||
+            (reply->count == 1 && reply->log.number >= reply->total)) {
+            memset(reply, 0, sizeof *reply);
+            return -EPROTO;
+        }
+        reply->log.text[sizeof reply->log.text - 1] = '\0';
+    }
     return reply->result;
 }
 
@@ -174,6 +182,37 @@ int init_client_control(uint32_t op, const char *name)
         return err;
     struct init_reply reply;
     return init_client_call(&rq, &reply, INIT_CLIENT_TIMEOUT_MS);
+}
+
+int init_client_log(const char *name, struct init_log_line *out, size_t max)
+{
+    if (out == NULL && max > 0)
+        return -EINVAL;
+    struct init_request rq;
+    int err = named_request(INIT_MSG_LOG, name, &rq);
+    if (err < 0)
+        return err;
+    /* From the oldest initk still has on; each answer says its number,
+     * so lines logged meanwhile are neither skipped nor doubled. Keep the
+     * last `max`. */
+    size_t stored = 0;
+    for (unsigned asked = 0; asked < 4 * INIT_LOG_KEPT; asked++) {
+        struct init_reply reply;
+        err = init_client_call(&rq, &reply, INIT_CLIENT_TIMEOUT_MS);
+        if (err < 0)
+            return err;
+        if (reply.count == 0)
+            break;
+        if (max > 0) {
+            if (stored == max) {
+                memmove(out, out + 1, (max - 1) * sizeof *out);
+                stored--;
+            }
+            out[stored++] = reply.log;
+        }
+        rq.arg = reply.log.number + 1;
+    }
+    return (int)stored;
 }
 
 static int power_request(unsigned action, bool *no_port)

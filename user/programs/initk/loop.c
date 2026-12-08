@@ -28,6 +28,15 @@
  * OUTPUT_BURST lines per OUTPUT_WINDOW_MS per service (a service printing
  * in a loop must not bury the log); what is dropped is counted and said.
  *
+ * EACH SERVICE'S LAST LINES (K148)
+ * Every line initk logs about a service (its state changes, its output,
+ * the signals it was sent) is also kept for that service, the last
+ * INIT_LOG_KEPT of them, and so are the lines its processes wrote with
+ * SYS_LOG (abi/log.h): the kernel keeps those with the writer's group,
+ * and the loop reads them (LOG_READ) on every pass and when asked. A
+ * group is the service's until its next start. INIT_MSG_LOG gives them
+ * to root - the Task Manager's Services page, `service log NAME`.
+ *
  * SHUTDOWN
  * INIT_MSG_POWER (from root, the foreground program or the kernel's own
  * console): nothing starts any more, the services stop in the reverse
@@ -73,19 +82,97 @@ static uint64_t shutdown_deadline_ms;
 
 /* ---------------------------------------------------------- logging -- */
 
-static void log_line(unsigned level, const char *format, ...) PRINTF_FORMAT(2, 3);
+/* A service's last lines (INIT_MSG_LOG): made at its first line. */
+struct service_log {
+    struct init_log_line lines[INIT_LOG_KEPT];  /* line n at n % INIT_LOG_KEPT */
+    uint32_t total;
+};
+static struct service_log *service_logs[INITK_SERVICES_MAX];
+static int64_t last_group[INITK_SERVICES_MAX];  /* kept after it ended; 0 none */
+static uint64_t record_cursor;                  /* LOG_READ's */
 
-static void log_line(unsigned level, const char *format, ...)
+static void keep_line(size_t i, unsigned level, unsigned from, const char *text, uint64_t ms)
+{
+    if (i >= INITK_SERVICES_MAX)
+        return;
+    struct service_log *l = service_logs[i];
+    if (l == NULL) {
+        l = malloc(sizeof *l);
+        if (l == NULL)
+            return;                     /* the kernel log still has it */
+        memset(l, 0, sizeof *l);
+        service_logs[i] = l;
+    }
+    struct init_log_line *e = &l->lines[l->total % INIT_LOG_KEPT];
+    memset(e, 0, sizeof *e);
+    e->time_ms = ms;
+    e->number = l->total++;
+    e->level = (uint8_t)level;
+    e->from = (uint8_t)from;
+    strlcpy(e->text, text, sizeof e->text);
+    /* As the kernel log has it: a service's output can't put an escape
+     * sequence on the screen of whoever reads its lines. */
+    for (char *c = e->text; *c != '\0'; c++)
+        if ((unsigned char)*c < 0x20 || *c == 0x7f)
+            *c = '?';
+}
+
+/* Into the kernel log; kept for service `service` too (-1: none). */
+static void log_text(int service, unsigned level, const char *format, va_list args)
 {
     char text[INIT_LOG_LINE_MAX + 1];
-    va_list args;
-    va_start(args, format);
     size_t n = vsnprintf(text, sizeof text, format, args);
-    va_end(args);
     if (n == 0)
         return;
     if (init_log(level, text) < 0)
         printf("%s\n", text);           /* not process 1 (impossible): the console */
+    if (service >= 0)
+        keep_line((size_t)service, level, INIT_LOG_FROM_INITK, text, uptime_ms());
+}
+
+static void log_line(unsigned level, const char *format, ...) PRINTF_FORMAT(2, 3);
+static void log_about(size_t i, unsigned level, const char *format, ...) PRINTF_FORMAT(3, 4);
+
+static void log_line(unsigned level, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    log_text(-1, level, format, args);
+    va_end(args);
+}
+
+static void log_about(size_t i, unsigned level, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    log_text((int)i, level, format, args);
+    va_end(args);
+}
+
+/* The lines the services' processes wrote with SYS_LOG since the last
+ * look, each to the service whose group wrote it. */
+static void collect_service_lines(void)
+{
+    static struct log_record records[16];
+    for (unsigned pass = 0; pass < LOG_RECORDS_KEPT / 16; pass++) {
+        long n = log_read(&record_cursor, records, 16);
+        for (long k = 0; k < n; k++) {
+            const struct log_record *r = &records[k];
+            for (size_t i = 0; r->group > 0 && i < registry.count; i++) {
+                if (last_group[i] != r->group)
+                    continue;
+                char text[INIT_LOG_TEXT_SIZE];
+                snprintf(text, sizeof text, "%.*s[%ld]: %.*s", (int)sizeof r->name, r->name,
+                         (long)r->pid, (int)sizeof r->text, r->text);
+                unsigned level = r->level == LOG_PROBLEM ? INIT_LOG_FAIL
+                               : r->level == LOG_WARNING ? INIT_LOG_WARN : INIT_LOG_INFO;
+                keep_line(i, level, INIT_LOG_FROM_SERVICE, text, r->time_ms);
+                break;
+            }
+        }
+        if (n < 16)
+            return;
+    }
 }
 
 /* Carry out what one policy event asked for. */
@@ -100,26 +187,26 @@ static void apply(size_t i, const struct initk_step *step)
             level = INIT_LOG_OK;
         else if (step->changed && step->to == INITK_WAITING)
             level = INIT_LOG_WARN;
-        log_line(level, "initk: %s", step->line[k]);
+        log_about(i, level, "initk: %s", step->line[k]);
     }
     if (step->action != INITK_ACTION_NONE && live[i].group > 0) {
         int sig = step->action == INITK_ACTION_KILL ? SIGKILL : SIGTERM;
         long n = process_group_signal(live[i].group, sig);
         if (n < 0)
-            log_line(INIT_LOG_WARN, "initk: %s: %s to its processes: %s", s->name,
+            log_about(i, INIT_LOG_WARN, "initk: %s: %s to its processes: %s", s->name,
                      sig == SIGKILL ? "SIGKILL" : "SIGTERM", error_name((int)-n));
     }
     if (step->outcome == INITK_OUTCOME_RESCUE) {
         char reason[INIT_LOG_LINE_MAX];
         snprintf(reason, sizeof reason, "the critical service %s failed: %s", s->name,
                  s->run.why);
-        log_line(INIT_LOG_FAIL, "initk: %s; the system can't work without it", reason);
+        log_about(i, INIT_LOG_FAIL, "initk: %s; the system can't work without it", reason);
         int err = init_rescue(reason);
         if (err < 0)
             log_line(INIT_LOG_FAIL, "initk: the rescue console could not be opened: %s",
                      error_name(-err));
     } else if (step->outcome == INITK_OUTCOME_DEGRADED) {
-        log_line(INIT_LOG_WARN, "initk: the optional service %s failed; the system goes on "
+        log_about(i, INIT_LOG_WARN, "initk: the optional service %s failed; the system goes on "
                  "without it", s->name);
     }
 }
@@ -164,7 +251,7 @@ static void start_service(size_t i, uint64_t now)
     if (!account_numbers(s->user, &uid, &gid)) {
         if (initk_on_spawn_failed(s, -ENOENT, now, &step))
             apply(i, &step);
-        log_line(INIT_LOG_FAIL, "initk: %s: there is no account '%s'", s->name, s->user);
+        log_about(i, INIT_LOG_FAIL, "initk: %s: there is no account '%s'", s->name, s->user);
         return;
     }
     const char *argv[SPAWN_MAX_ARGS];
@@ -174,7 +261,7 @@ static void start_service(size_t i, uint64_t now)
     int ends[2] = { -1, -1 };
     int err = pipe_create(ends, 0);
     if (err < 0)
-        log_line(INIT_LOG_WARN, "initk: %s: no pipe for its output (%s); it writes to the "
+        log_about(i, INIT_LOG_WARN, "initk: %s: no pipe for its output (%s); it writes to the "
                  "console", s->name, error_name(-err));
     uint32_t flags = PROCESS_SPAWN_NEW_GROUP;
     /* The kernel's protected flag is securityk's alone; the account
@@ -211,6 +298,7 @@ static void start_service(size_t i, uint64_t now)
     struct live *l = &live[i];
     l->handle = spawned.handle;
     l->group = spawned.group;
+    last_group[i] = spawned.group;
     l->output = ends[0];
     if (l->output >= 0)
         pipe_set_flags(l->output, PIPE_NONBLOCK);
@@ -224,7 +312,7 @@ static void emit_output_line(size_t i, uint64_t now)
     struct live *l = &live[i];
     if (now - l->window_start_ms >= OUTPUT_WINDOW_MS) {
         if (l->dropped_lines > 0)
-            log_line(INIT_LOG_WARN, "%s: (%u more lines not logged: it printed too much)",
+            log_about(i, INIT_LOG_WARN, "%s: (%u more lines not logged: it printed too much)",
                      registry.services[i].name, l->dropped_lines);
         l->window_start_ms = now;
         l->window_lines = 0;
@@ -233,7 +321,7 @@ static void emit_output_line(size_t i, uint64_t now)
     if (l->window_lines < OUTPUT_BURST) {
         l->window_lines++;
         l->line[l->line_length] = '\0';
-        log_line(INIT_LOG_INFO, "%s: %s%s", registry.services[i].name, l->line,
+        log_about(i, INIT_LOG_INFO, "%s: %s%s", registry.services[i].name, l->line,
                  l->line_cut ? "..." : "");
     } else {
         l->dropped_lines++;
@@ -313,7 +401,7 @@ static bool check_drained(size_t i, uint64_t now)
     long left = l->group > 0 ? process_group_count(l->group) : 0;
     if (left > 0) {
         if (l->drain_kill_ms != 0 && now >= l->drain_kill_ms) {
-            log_line(INIT_LOG_WARN, "initk: %s: %ld process(es) still running %u s after its "
+            log_about(i, INIT_LOG_WARN, "initk: %s: %ld process(es) still running %u s after its "
                      "first one ended: SIGKILL", registry.services[i].name, left,
                      registry.services[i].stop_timeout_s);
             process_group_signal(l->group, SIGKILL);
@@ -543,6 +631,24 @@ static void handle_request(const struct init_request *rq, size_t size,
             result = -EALREADY;
         break;
     }
+    case INIT_MSG_LOG: {
+        /* The kernel log is root's; so is a service's share of it. */
+        if (!root) {
+            result = -EPERM;
+            break;
+        }
+        collect_service_lines();
+        const struct service_log *l = service_logs[i];
+        uint32_t total = l != NULL ? l->total : 0;
+        uint32_t oldest = total > INIT_LOG_KEPT ? total - INIT_LOG_KEPT : 0;
+        uint32_t want = rq->arg < oldest ? oldest : rq->arg;
+        reply.total = total;
+        if (want < total) {
+            reply.count = 1;
+            reply.log = l->lines[want % INIT_LOG_KEPT];
+        }
+        break;
+    }
     case INIT_MSG_POWER: {
         if (rq->arg != POWER_OFF && rq->arg != POWER_RESTART) {
             result = -EINVAL;
@@ -604,8 +710,8 @@ static void log_problems(void)
     for (size_t k = 0; k < registry.count; k++) {
         const struct initk_service *s = &registry.services[k];
         if (s->exclusion != INITK_INCLUDED)
-            log_line(s->run.state == INITK_FAILED ? INIT_LOG_FAIL : INIT_LOG_WARN,
-                     "initk: %s is not started: %s", s->name, s->excluded_why);
+            log_about(k, s->run.state == INITK_FAILED ? INIT_LOG_FAIL : INIT_LOG_WARN,
+                      "initk: %s is not started: %s", s->name, s->excluded_why);
     }
 }
 
@@ -693,6 +799,7 @@ int initk_process_one(const char *dir, bool test)
     bool powered = false;
     for (;;) {
         uint64_t now = uptime_ms();
+        collect_service_lines();
 
         /* Start what may start; fail what never can. A start can make
          * another service startable in the same turn (a service that is
