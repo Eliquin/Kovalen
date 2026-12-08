@@ -51,6 +51,7 @@
  *   ESC [ row ; col H       cursor to row, col (counted from 1)
  *   ESC [ K / 1 K / 2 K     erase to the end / start / all of the line
  *   ESC [ J / 2 J           erase to the end of the screen / all of it
+ *   ESC [ 3 J               erase all of it, and forget the scrollback
  *   ESC [ s / u             save / restore the cursor position
  *   ESC [ n ; ... m         colours: 0 reset, 30-37 and 90-97 text,
  *                           40-47 and 100-107 background, 39/49 default
@@ -86,11 +87,38 @@
  * points at the framebuffer; detached, it points at the back buffer too.
  * When the program lets go, the console is ATTACHED again: the back
  * buffer, with everything printed meanwhile, is copied to the screen.
+ *
+ * SCROLLBACK: TEXT, NOT PIXELS
+ * Pixels that scroll off the top are gone. To let Shift+Page Up show them
+ * again, we also keep the TEXT: a grid of cells (character, foreground,
+ * background; struct sb_cell, 8 bytes) for every character box of the
+ * screen, written by every drawing path - draw_char, clear_cells, the
+ * erase sequences, scroll(), clearing - so it always says what the text
+ * window shows. When scroll() pushes the window's top line away, its
+ * cells go into the HISTORY, a ring of lines (drivers/scrollback.c).
+ * Both get their memory once, after the back buffer
+ * (screen_attach_scrollback, from kernel.c); before that, or without the
+ * memory, there is simply no scrollback. Nothing is allocated later.
+ *
+ * Scrolling back (screen_scroll_view, for Shift+Page Up/Down - the keys
+ * are caught in input/tty.c) draws the window from the cells: history
+ * lines at the top, the window's own lines below, a one-line bar at the
+ * bottom saying how far back we are. That picture goes to the
+ * framebuffer ONLY: the back buffer keeps the live screen, so going back
+ * to it (any output, any other key, a picture drawn, lending the screen,
+ * a panic) is just copying the back buffer to the screen - it never
+ * needs the history. Scrolling therefore needs the back buffer too.
+ *
+ * `\f` (the shell's `clear`) and screen_reset keep what was on the
+ * window: its lines go into the history first, the way a terminal keeps
+ * a cleared screen in its scrollback. ESC [ 3 J forgets the history.
  */
 #include <stdint.h>
 #include <stddef.h>
 #include "drivers/screen.h"
+#include "drivers/scrollback.h"
 #include "lib/font.h"
+#include "lib/format.h"
 #include "lib/string.h"
 
 #define SCALE       2                 /* draw each font pixel as 2x2        */
@@ -106,6 +134,7 @@ static uint32_t *back;        /* the back buffer (width x height), or NULL  */
 static uint8_t  *front;       /* where drawing goes: fb, or `back` while a  */
 static uint64_t  front_pitch; /* program owns the screen (see the top)      */
 static bool      detached;    /* a program owns the screen                  */
+static bool      quiet;       /* screen_set_quiet: text is not drawn        */
 
 static uint64_t  columns, rows;       /* size of the text grid              */
 static uint64_t  cursor_col, cursor_row;
@@ -118,6 +147,16 @@ static uint32_t  bg_color = COLOR_BLUE;
 /* The text window: rows [win_top, win_bottom) and columns [win_left,
  * win_right). The cursor always stays inside it. */
 static uint64_t  win_top, win_bottom, win_left, win_right;
+
+/* Scrollback (see the top): the cells of the whole text grid (rows x
+ * columns, or NULL), the lines that scrolled off, and how many lines
+ * back the screen shows now (0 = the live screen). */
+static struct sb_cell   *grid;
+static struct scrollback history;
+static uint64_t          view_offset;
+
+#define SCROLLBACK_LINES     2000                   /* we aim for this ...   */
+#define SCROLLBACK_MAX_BYTES (4ull * 1024 * 1024)   /* ... but no more RAM   */
 
 /* The byte-stream decoder: escape sequences and UTF-8. */
 enum parse_state { TEXT, ESCAPE, CSI };
@@ -210,9 +249,13 @@ static const uint8_t *glyph_for(uint32_t c)
     return font8x8['?'];
 }
 
-/* Draw one character into text cell (col, row): every pixel of the cell
- * is written exactly once, foreground or background. */
-static void draw_char(uint32_t c, uint64_t col, uint64_t row)
+/*
+ * Paint one character into text cell (col, row) of a picture that starts
+ * at `target` with `pitch` bytes a row: every pixel of the cell is written
+ * exactly once, foreground or background.
+ */
+static void paint_cell(uint8_t *target, uint64_t pitch, uint32_t c, uint64_t col,
+                       uint64_t row, uint32_t fg, uint32_t bg)
 {
     const uint8_t *glyph = glyph_for(c);
     uint64_t px = col * CHAR_W;
@@ -225,22 +268,49 @@ static void draw_char(uint32_t c, uint64_t col, uint64_t row)
         uint8_t bits = glyph[gy];
         uint32_t *p = line;
         for (int gx = 0; gx < 8; gx++) {
-            uint32_t color = (bits >> gx) & 1 ? fg_color : bg_color;
+            uint32_t color = (bits >> gx) & 1 ? fg : bg;
             for (int sx = 0; sx < SCALE; sx++)
                 *p++ = color;
         }
         for (int sy = 0; sy < SCALE; sy++)
-            put_pixels(px, py + (uint64_t)(gy * SCALE + sy), line, CHAR_W);
+            memcpy(target + (py + (uint64_t)(gy * SCALE + sy)) * pitch + px * 4, line,
+                   sizeof line);
     }
     /* The line spacing below the glyph. */
-    fill_rect(px, py + 8 * SCALE, CHAR_W, CHAR_H - 8 * SCALE, bg_color);
+    for (int i = 0; i < CHAR_W; i++)
+        line[i] = bg;
+    for (uint64_t y = py + 8 * SCALE; y < py + CHAR_H; y++)
+        memcpy(target + y * pitch + px * 4, line, sizeof line);
+}
+
+/* The cell (col, row) of the grid, or NULL without scrollback. */
+static inline struct sb_cell *grid_at(uint64_t col, uint64_t row)
+{
+    return grid != NULL ? grid + row * columns + col : NULL;
+}
+
+/* Draw one character into text cell (col, row), in the current colours:
+ * on the screen, in the back buffer, and in the grid. */
+static void draw_char(uint32_t c, uint64_t col, uint64_t row)
+{
+    struct sb_cell *cell = grid_at(col, row);
+    if (cell != NULL)
+        *cell = sb_cell_make(c, fg_color, bg_color);
+    paint_cell(front, front_pitch, c, col, row, fg_color, bg_color);
+    if (back != NULL && !detached)          /* (detached: front IS back) */
+        paint_cell((uint8_t *)back, fb_width * 4, c, col, row, fg_color, bg_color);
 }
 
 /* Blank text cells [from, to) of one row. */
 static void clear_cells(uint64_t row, uint64_t from, uint64_t to)
 {
-    if (from < to)
-        fill_rect(from * CHAR_W, row * CHAR_H, (to - from) * CHAR_W, CHAR_H, bg_color);
+    if (from >= to)
+        return;
+    struct sb_cell *cell = grid_at(from, row);
+    if (cell != NULL)
+        for (uint64_t i = 0; i < to - from; i++)
+            cell[i] = sb_cell_make(' ', fg_color, bg_color);
+    fill_rect(from * CHAR_W, row * CHAR_H, (to - from) * CHAR_W, CHAR_H, bg_color);
 }
 
 /*
@@ -284,8 +354,26 @@ static void flush_stale(void)
  * there is only background, so copying it too changes nothing), then
  * clear the window's last line.
  */
+/* What a never-written part of a history line holds. */
+static struct sb_cell blank_cell(void)
+{
+    return sb_cell_make(' ', default_fg, default_bg);
+}
+
+/* Keep the window's line `row` in the history. */
+static void remember_line(uint64_t row)
+{
+    if (grid != NULL)
+        scrollback_push(&history, grid_at(win_left, row), (uint32_t)(win_right - win_left),
+                        blank_cell());
+}
+
 static void scroll(void)
 {
+    remember_line(win_top);
+    if (grid != NULL)                       /* the cells move up with the pixels */
+        memmove(grid_at(0, win_top), grid_at(0, win_top + 1),
+                (win_bottom - win_top - 1) * columns * sizeof *grid);
     uint64_t first = win_top * CHAR_H;                     /* pixel rows */
     uint64_t count = (win_bottom - win_top - 1) * CHAR_H;
     if (back != NULL) {
@@ -306,9 +394,16 @@ static void scroll(void)
     cursor_row = win_bottom - 1;
 }
 
-/* Draw a thin bar under the cell where the next character will go. */
-static void draw_cursor(uint32_t color)
+/* Draw (or erase) a thin bar under the cell where the next character
+ * will go. */
+static void draw_cursor(bool shown)
 {
+    uint32_t color = shown ? fg_color : bg_color;
+    /* Erasing: the cell's own background, as a redraw from the grid
+     * would paint it (the current colour may have changed since). */
+    struct sb_cell *cell = grid_at(cursor_col, cursor_row);
+    if (!shown && cell != NULL)
+        color = sb_cell_bg(*cell);
     /* In the 2-pixel line spacing under the glyph (rows 8*SCALE ..
      * CHAR_H-1), which no glyph pixel uses: erasing the bar can then never
      * wipe part of a character (it used to cover the glyph's last pixel
@@ -318,6 +413,14 @@ static void draw_cursor(uint32_t color)
 }
 
 /* ----------------------------------------------------------- pointer -- */
+
+/* Does the back buffer hold what is under the arrow? Not while the
+ * screen shows the history: the back buffer has the live screen. (The
+ * arrow is always hidden while that changes: see show_live.) */
+static bool back_under_pointer(void)
+{
+    return back != NULL && view_offset == 0;
+}
 
 static void pointer_restore(void)
 {
@@ -331,7 +434,8 @@ static void pointer_restore(void)
             int64_t sx = pointer_x + x;
             if (sx >= 0 && (uint64_t)sx < fb_width && pointer_shape[y][x] != '.')
                 *pixel_at((uint64_t)sx, (uint64_t)sy) =
-                    back != NULL ? *back_at((uint64_t)sx, (uint64_t)sy) : under_pointer[y][x];
+                    back_under_pointer() ? *back_at((uint64_t)sx, (uint64_t)sy)
+                                         : under_pointer[y][x];
         }
     }
     pointer_drawn = false;
@@ -352,7 +456,7 @@ static void pointer_draw(void)
             if (sx < 0 || (uint64_t)sx >= fb_width || shape == '.')
                 continue;
             uint32_t *p = pixel_at((uint64_t)sx, (uint64_t)sy);
-            if (back == NULL)
+            if (!back_under_pointer())
                 under_pointer[y][x] = *p;   /* (else the back buffer has it) */
             *p = shape == 'X' ? 0x000000 : 0xFFFFFF;
         }
@@ -383,6 +487,172 @@ void screen_update_end(void)
         flush_stale();
         pointer_draw();
     }
+}
+
+void screen_flush(void)
+{
+    if (fb != NULL && view_offset == 0)
+        flush_stale();
+}
+
+/* --------------------------------------------------------- scrollback -- */
+
+/* Back to the live screen, if the history is shown: the back buffer has
+ * the live picture (see the top), so this never reads the history. */
+static void show_live(void)
+{
+    if (view_offset == 0)
+        return;
+    bool had_pointer = pointer_drawn;
+    pointer_restore();                  /* (the arrow is over the history) */
+    view_offset = 0;
+    if (!detached && back != NULL)
+        for (uint64_t y = win_top * CHAR_H; y < win_bottom * CHAR_H; y++)
+            memcpy(pixel_at(0, y), back_at(0, y), fb_width * 4);
+    if (had_pointer)
+        pointer_draw();
+}
+
+/* Does a row of the window have any text (not only spaces)? */
+static bool row_has_text(uint64_t row)
+{
+    const struct sb_cell *cell = grid_at(win_left, row);
+    for (uint64_t i = 0; i < win_right - win_left; i++)
+        if (sb_cell_char(cell[i]) != ' ')
+            return true;
+    return false;
+}
+
+/* The window is about to be cleared: keep its lines (down to the last one
+ * with text) in the history, as a terminal keeps a cleared screen. */
+static void remember_window(void)
+{
+    if (grid == NULL)
+        return;
+    uint64_t end = win_top;             /* one past the last row with text */
+    for (uint64_t r = win_top; r < win_bottom; r++)
+        if (row_has_text(r))
+            end = r + 1;
+    for (uint64_t r = win_top; r < end; r++)
+        remember_line(r);
+}
+
+/* The bar on the window's last line while scrolled back: inverted colours. */
+static void draw_view_bar(uint64_t row, uint64_t width)
+{
+    char text[96];
+    ksnprintf(text, sizeof text,
+              "-- scrolled back %lu lines: Shift+Page Down, or type to return --", view_offset);
+    if (strlen(text) > width)
+        ksnprintf(text, sizeof text, "-- %lu lines back --", view_offset);
+    size_t length = strlen(text);
+    for (uint64_t i = 0; i < width; i++)
+        paint_cell(front, front_pitch, i < length ? (uint8_t)text[i] : ' ', win_left + i, row,
+                   default_bg, default_fg);
+}
+
+/*
+ * Draw the window as it looked `view_offset` lines ago - from the cells:
+ * history lines at the top, then the window's own lines - on the
+ * framebuffer only, with the bar on the last line. The pointer must be
+ * hidden.
+ */
+static void draw_view(void)
+{
+    flush_stale();                      /* nothing may overwrite it later */
+    uint64_t height = win_bottom - win_top, width = win_right - win_left;
+    for (uint64_t i = 0; i + 1 < height; i++) {
+        const struct sb_cell *line = i >= view_offset
+            ? grid_at(win_left, win_top + i - view_offset)
+            : scrollback_line(&history, (uint32_t)(view_offset - i));
+        for (uint64_t c = 0; c < width; c++) {
+            struct sb_cell cell = line != NULL ? line[c] : blank_cell();
+            paint_cell(front, front_pitch, sb_cell_char(cell), win_left + c, win_top + i,
+                       sb_cell_fg(cell), sb_cell_bg(cell));
+        }
+    }
+    draw_view_bar(win_bottom - 1, width);
+}
+
+bool screen_scrollback_ready(void)
+{
+    return fb != NULL && back != NULL && grid != NULL && !detached && !quiet;
+}
+
+void screen_scroll_view(int64_t lines)
+{
+    if (!screen_scrollback_ready())
+        return;
+    uint64_t target = view_offset;
+    if (lines >= 0) {
+        target += (uint64_t)lines < history.count ? (uint64_t)lines : history.count;
+        if (target > history.count)
+            target = history.count;
+    } else {
+        uint64_t down = (uint64_t)(-(lines + 1)) + 1;   /* (also INT64_MIN) */
+        target = down < target ? target - down : 0;
+    }
+    if (target == view_offset)
+        return;
+    if (target == 0) {
+        show_live();
+        return;
+    }
+    bool had_pointer = pointer_drawn;
+    pointer_restore();                  /* from where it is now ... */
+    view_offset = target;
+    draw_view();
+    if (had_pointer)
+        pointer_draw();                 /* ... to over the history */
+}
+
+uint64_t screen_scrollback_offset(void) { return view_offset; }
+uint64_t screen_scrollback_count(void)  { return grid != NULL ? history.count : 0; }
+uint64_t screen_window_rows(void)       { return fb == NULL ? 0 : win_bottom - win_top; }
+
+const struct sb_cell *screen_scrollback_line(uint64_t back_lines)
+{
+    if (grid == NULL || back_lines > UINT32_MAX)
+        return NULL;
+    return scrollback_line(&history, (uint32_t)back_lines);
+}
+
+void screen_scrollback_stop(void)
+{
+    show_live();
+    grid = NULL;                        /* nothing is recorded or shown now */
+}
+
+/* How many lines the history gets: SCROLLBACK_LINES, unless that is more
+ * than SCROLLBACK_MAX_BYTES (a very wide screen). */
+static uint32_t history_capacity(void)
+{
+    size_t line = columns * sizeof(struct sb_cell);
+    size_t lines = SCROLLBACK_MAX_BYTES / line;
+    return lines < SCROLLBACK_LINES ? (uint32_t)lines : SCROLLBACK_LINES;
+}
+
+size_t screen_scrollback_size(void)
+{
+    if (fb == NULL)
+        return 0;
+    return rows * columns * sizeof(struct sb_cell) +
+           scrollback_bytes((uint32_t)columns, history_capacity());
+}
+
+bool screen_attach_scrollback(void *memory, size_t size)
+{
+    if (fb == NULL || back == NULL || grid != NULL || memory == NULL ||
+        size < screen_scrollback_size())
+        return false;
+    /* What is on the screen now was never recorded: the cells start
+     * blank, and only text drawn from now on is kept. */
+    struct sb_cell *cells = memory;
+    for (uint64_t i = 0; i < rows * columns; i++)
+        cells[i] = blank_cell();
+    scrollback_init(&history, cells + rows * columns, (uint32_t)columns, history_capacity());
+    grid = cells;
+    return true;
 }
 
 /* -------------------------------------------------------------- setup -- */
@@ -420,6 +690,9 @@ static void clear_everything(void)
     bool had_pointer = pointer_drawn;
     pointer_drawn = false;      /* the pixels under it are gone anyway */
     fill_rect(0, 0, fb_width, fb_height, bg_color);
+    if (grid != NULL)
+        for (uint64_t i = 0; i < rows * columns; i++)
+            grid[i] = sb_cell_make(' ', fg_color, bg_color);
     if (had_pointer)
         pointer_draw();
 }
@@ -428,6 +701,8 @@ void screen_clear(void)
 {
     if (fb == NULL)
         return;
+    show_live();
+    remember_window();
     if (win_top == 0 && win_bottom == rows && win_left == 0 && win_right == columns) {
         clear_everything();
     } else {
@@ -454,6 +729,7 @@ bool screen_set_text_window(uint64_t top, uint64_t bottom, uint64_t left, uint64
 {
     if (fb == NULL || top >= bottom || bottom > rows || left >= right || right > columns)
         return false;
+    show_live();
     win_top = top;
     win_bottom = bottom;
     win_left = left;
@@ -469,6 +745,7 @@ void screen_use_whole_screen(void)
 {
     if (fb == NULL)
         return;
+    show_live();
     win_top = 0;
     win_bottom = rows;
     win_left = 0;
@@ -481,6 +758,8 @@ void screen_reset(void)
 {
     if (fb == NULL)
         return;
+    show_live();
+    remember_window();                  /* (e.g. the boot screen's log) */
     win_top = 0;
     win_bottom = rows;
     win_left = 0;
@@ -527,6 +806,7 @@ bool screen_console_detach(void)
     if (detached)
         return true;
     pointer_restore();          /* the program draws its own pointer */
+    view_offset = 0;            /* (the screen is the program's now) */
     detached = true;
     front = (uint8_t *)back;
     front_pitch = fb_width * 4;
@@ -590,6 +870,7 @@ void screen_fill_rect(int64_t x, int64_t y, int64_t w, int64_t h, uint32_t color
 {
     if (fb == NULL || !clip(&x, &y, &w, &h))
         return;
+    show_live();
     fill_rect((uint64_t)x, (uint64_t)y, (uint64_t)w, (uint64_t)h, color);
 }
 
@@ -655,6 +936,7 @@ int64_t screen_draw_text(int64_t x, int64_t y, const char *text,
     int64_t height = 8 * s;
     unsigned gap = style->gap < style->scale ? style->gap : 0;
     uint32_t bottom = style->color_bottom != 0 ? style->color_bottom : style->color;
+    show_live();
 
     while (*text != '\0') {
         const uint8_t *glyph = glyph_for(next_utf8(&text));
@@ -783,6 +1065,8 @@ static void run_csi(char final)
         } else if (mode == 2 || mode == 3) {
             for (uint64_t r = win_top; r < win_bottom; r++)
                 clear_cells(r, win_left, win_right);
+            if (mode == 3)
+                scrollback_clear(&history);     /* as xterm: forget it too */
         }
         break;
     }
@@ -919,8 +1203,6 @@ static void feed_byte(uint8_t byte)
     }
 }
 
-static bool quiet;
-
 void screen_set_quiet(bool on)
 {
     quiet = on;
@@ -936,9 +1218,10 @@ void screen_putc(char c)
     bool own_update = hide_depth == 0;
     if (own_update)
         screen_update_begin();
-    draw_cursor(bg_color);          /* erase cursor at the old position */
+    show_live();                    /* scrolled back: new text, back down */
+    draw_cursor(false);             /* erase cursor at the old position */
     feed_byte((uint8_t)c);
-    draw_cursor(fg_color);          /* draw cursor at the new position */
+    draw_cursor(true);              /* draw cursor at the new position */
     if (own_update)
         screen_update_end();
 }

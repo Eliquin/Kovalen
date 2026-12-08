@@ -626,6 +626,17 @@ test-service-kill: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-hw-fau
 	tests/service-kill-test.sh
 test: test-service-kill
 .PHONY: test-service-kill
+
+# The console's scrollback at the keyboard (tests/scrollback-test.sh): the
+# boot menu's console only entry (build/limine-matrix-console.conf), root
+# types `help`, then Shift+Page Up/Down; the screendumps are read back
+# with the console's font.
+build/kovalen-console.iso: build/limine-matrix-console.conf $(ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-matrix-console.conf,$@,test)
+test-scrollback: build/kovalen-console.iso | $(if $(filter test,$(MAKECMDGOALS)),test-service-kill)
+	tests/scrollback-test.sh build/kovalen-console.iso
+test: test-scrollback
+.PHONY: test-scrollback
 .PHONY: test-hw-faults
 
 # Host-side fuzzing of the disk, partition, USB and ELF parsers; adds

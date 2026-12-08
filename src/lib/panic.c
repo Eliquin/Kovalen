@@ -44,6 +44,10 @@ bool panic_begin(void)
      * must be seen. If the boot screen narrowed the text to its middle
      * part, use the whole screen again: it needs every line it can get. */
     screen_console_attach();
+    /* Scrolled back? Show the live screen (from the back buffer), and
+     * leave the scrollback alone from now on: the report must not depend
+     * on it, and nobody can scroll a halted machine anyway. */
+    screen_scrollback_stop();
     screen_use_whole_screen();
     screen_set_color(COLOR_RED);
     return true;

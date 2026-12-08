@@ -21,8 +21,23 @@
  *   Ctrl+C                     no byte: it counts as an "interrupt", and
  *                              the shell stops the foreground program
  *
- * Key releases and mouse events mean nothing to a text console and are
- * dropped. The bytes wait in a ring buffer until someone reads them; a
+ * SCROLLBACK: a few keys are the screen's, not the reader's. While the
+ * console shows text on the screen (not lent to a program), they scroll
+ * through the lines that went off the top (drivers/screen.c), and never
+ * reach the reader:
+ *
+ *   Shift+Page Up / Down       half a screen back / forward (as Linux)
+ *   Shift+Home                 to the oldest line kept
+ *   Shift+End                  back to the bottom (only while scrolled
+ *                              back; else it is End, as before)
+ *   the mouse wheel            three lines a step
+ *
+ * Plain Page Up/Down keep their sequences. While scrolled back, any other
+ * key that types something brings the screen back to the bottom AND goes
+ * to the reader as usual.
+ *
+ * Key releases and other mouse events mean nothing to a text console and
+ * are dropped. The bytes wait in a ring buffer until someone reads them; a
  * whole sequence is dropped if it doesn't fit, so a reader never sees half
  * an escape sequence.
  */
@@ -31,6 +46,8 @@
 #include "sched/wait.h"
 #include "sched/thread.h"
 #include "lib/errno.h"
+#include "lib/kprintf.h"
+#include "drivers/screen.h"
 
 #define TTY_BUFFER_SIZE 256
 
@@ -181,6 +198,58 @@ size_t tty_translate(const struct input_event *event, char *out, bool *interrupt
     return n;
 }
 
+/* ------------------------------------------------------- scrollback -- */
+
+#define WHEEL_LINES 3
+
+/* Is this event one of the scrolling keys (see the top)? Then scroll and
+ * say true: it is not for the reader. */
+static bool scroll_key(const struct input_event *event)
+{
+    if (!screen_scrollback_ready())
+        return false;                   /* no history, or a program's screen */
+    if (event->type == INPUT_EVENT_POINTER) {
+        if (event->wheel != 0)
+            console_scroll((int64_t)event->wheel * WHEEL_LINES);
+        return true;
+    }
+    if (event->type != INPUT_EVENT_KEY || event->action == KEY_ACTION_RELEASE)
+        return false;
+    if ((event->modifiers & MOD_SHIFT) == 0 ||
+        (event->modifiers & (MOD_CTRL | MOD_ALT | MOD_SUPER)) != 0)
+        return false;
+    /* The keypad's 9 / 3 / 7 / 1 are Page Up / Down / Home / End when
+     * they type no digit. */
+    uint16_t key = event->key;
+    if (event->codepoint == 0) {
+        if (key == KEY_KP_9) key = KEY_PAGE_UP;
+        if (key == KEY_KP_3) key = KEY_PAGE_DOWN;
+        if (key == KEY_KP_7) key = KEY_HOME;
+        if (key == KEY_KP_1) key = KEY_END;
+    }
+    uint64_t half = screen_window_rows() / 2;
+    if (half == 0)
+        half = 1;
+    switch (key) {
+    case KEY_PAGE_UP:
+        console_scroll((int64_t)half);
+        return true;
+    case KEY_PAGE_DOWN:
+        console_scroll(-(int64_t)half);
+        return true;
+    case KEY_HOME:
+        console_scroll(INT64_MAX);
+        return true;
+    case KEY_END:
+        if (screen_scrollback_offset() == 0)
+            return false;               /* at the bottom: it is End */
+        console_scroll(INT64_MIN);
+        return true;
+    default:
+        return false;
+    }
+}
+
 /* ------------------------------------------------------- the buffer -- */
 
 static unsigned used(void)
@@ -190,9 +259,15 @@ static unsigned used(void)
 
 void tty_deliver(const struct input_event *event)
 {
+    if (scroll_key(event))
+        return;
     char bytes[TTY_SEQUENCE_MAX];
     bool interrupt;
     size_t n = tty_translate(event, bytes, &interrupt);
+    /* Scrolled back and a key that means something: back to the bottom
+     * (the key still goes on). Shift on its own etc. types nothing. */
+    if ((n > 0 || interrupt) && screen_scrollback_offset() > 0)
+        console_scroll(INT64_MIN);
     if (interrupt) {
         interrupt_presses++;
         return;

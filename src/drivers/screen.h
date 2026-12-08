@@ -83,6 +83,9 @@ void screen_pointer_set(int64_t x, int64_t y);
  * never draws over it and scrolling never moves it. May be nested. */
 void screen_update_begin(void);
 void screen_update_end(void);
+/* Bring the screen up to date now, in the middle of an update (which
+ * otherwise does it at its end): for tests that read the screen. */
+void screen_flush(void);
 
 /*
  * The back buffer (see screen.c): a copy of the screen in normal RAM that
@@ -91,6 +94,33 @@ void screen_update_end(void);
  */
 size_t screen_back_buffer_size(void);
 bool   screen_attach_back_buffer(void *memory, size_t size);
+
+/*
+ * Scrollback (see screen.c): the text of lines that scrolled off the top.
+ * Like the back buffer, it gets `screen_scrollback_size()` bytes once,
+ * after the back buffer, holding the console lock. False if not used.
+ */
+size_t screen_scrollback_size(void);
+bool   screen_attach_scrollback(void *memory, size_t size);
+/* Can the console scroll back now (memory attached, not lent to a
+ * program, not quiet)? Read without the lock by input/tty.c: a hint. */
+bool   screen_scrollback_ready(void);
+/* Show the history: `lines` further back (> 0) or forward (< 0), within
+ * what there is; INT64_MAX = the oldest line, INT64_MIN = back to the
+ * live screen. Console lock held. */
+void   screen_scroll_view(int64_t lines);
+/* How many lines back the screen shows (0 = the live screen). */
+uint64_t screen_scrollback_offset(void);
+/* The text window's height in lines (0 without a screen). */
+uint64_t screen_window_rows(void);
+/* For tests: the number of lines kept, and line `back` (1 = the newest),
+ * screen_columns() cells long; NULL if there is none. */
+struct sb_cell;
+uint64_t screen_scrollback_count(void);
+const struct sb_cell *screen_scrollback_line(uint64_t back);
+/* For a panic: the live screen, and no scrollback from now on (nothing
+ * more is recorded, the history is never read again). */
+void   screen_scrollback_stop(void);
 
 /*
  * Lending the screen to a program (proc/syscall_display.c; see screen.c).

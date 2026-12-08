@@ -161,6 +161,7 @@ KTEST(shell_help_groups_commands_and_hides_roots_from_others)
     KCHECK(strstr(user, "[root]") == NULL);
     KCHECK(has_line(user, "ls") && has_line(user, "sudo") && has_line(user, "df"));
     KCHECK(strstr(user, "need root are not listed") != NULL);
+    KCHECK(strstr(root, "Shift+Page Up") != NULL);      /* how to read it all */
     for (size_t i = 0; i < shell_command_count(); i++)
         KCHECK(shell_command_shown(i, true));
 

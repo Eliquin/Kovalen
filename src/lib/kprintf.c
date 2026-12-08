@@ -127,11 +127,14 @@ static void print_parked_locked(void)
  */
 static volatile int64_t pending_x, pending_y;
 static volatile bool    pending_pointer;
+/* Scrolling the console back (console_scroll): the same way. */
+static volatile int64_t pending_scroll;
+static volatile bool    pending_scroll_set;
 
 /* Do what interrupt handlers left for us, if the console is free. */
-static void console_catch_up(void)
+void console_catch_up(void)
 {
-    while (pending_pointer || parked_length > 0) {
+    while (pending_pointer || pending_scroll_set || parked_length > 0) {
         if (!spin_trylock(&console_lock))
             return;                     /* the holder will do it */
         screen_update_begin();
@@ -142,7 +145,16 @@ static void console_catch_up(void)
         int64_t x = pending_x, y = pending_y;
         bool move = pending_pointer;
         pending_pointer = false;
+        int64_t scroll = pending_scroll;
+        bool scroll_set = pending_scroll_set;
+        pending_scroll = 0;
+        pending_scroll_set = false;
         spin_unlock_irqrestore(&parked_lock, flags);
+        if (scroll_set) {
+            screen_update_begin();
+            screen_scroll_view(scroll);
+            screen_update_end();
+        }
         if (move)
             screen_pointer_set(x, y);
         spin_unlock(&console_lock);
@@ -157,6 +169,18 @@ void console_pointer_moved(int64_t x, int64_t y)
     pending_pointer = true;
     spin_unlock_irqrestore(&parked_lock, flags);
     console_catch_up();
+}
+
+void console_scroll(int64_t lines)
+{
+    uint64_t flags = spin_lock_irqsave(&parked_lock);
+    /* Add it to what is still waiting, without overflowing. */
+    int64_t total;
+    if (__builtin_add_overflow(pending_scroll, lines, &total))
+        total = lines > 0 ? INT64_MAX : INT64_MIN;
+    pending_scroll = total;
+    pending_scroll_set = true;
+    spin_unlock_irqrestore(&parked_lock, flags);
 }
 
 /* Take the console for a batch of output: hide the pointer. */
