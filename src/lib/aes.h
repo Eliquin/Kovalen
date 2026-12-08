@@ -8,11 +8,11 @@
  * Only the forward cipher is needed for CCMP; key unwrap needs the
  * inverse cipher too, so both are here.
  *
- * This is a plain byte-oriented implementation: slow-ish (a few MB/s),
- * easy to read, and its only tables (the S-box and its inverse, 512
- * bytes) are computed from their definition on first use.
- * Every function is tested against FIPS 197 and RFC 3394 vectors
- * (aes_test.c).
+ * Constant-time (K156): with AES-NI the processor's own instructions,
+ * without it a bitsliced S-box computed from its definition (no table
+ * indexed by secret bytes, no branch on them) - aes.c explains both.
+ * Every function is tested against FIPS 197 and RFC 3394 vectors, with
+ * and without AES-NI (sha1_test.c).
  */
 #ifndef LIB_AES_H
 #define LIB_AES_H
@@ -26,6 +26,7 @@
 
 struct aes128 {
     uint8_t round_keys[11][AES_BLOCK];
+    uint8_t dec_keys[11][AES_BLOCK];    /* AES-NI's decryption keys       */
 };
 
 void aes128_init(struct aes128 *aes, const uint8_t key[AES128_KEY]);

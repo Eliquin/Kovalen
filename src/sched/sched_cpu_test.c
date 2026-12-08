@@ -228,6 +228,32 @@ KTEST(absolute_deadline_sleeps_wake_at_the_moment)
     KCHECK_EQ(clock_sleep(CLOCK_ID_MONOTONIC, 2, 1000, NULL), -EINVAL);
 }
 
+/* K156: the wall clock in nanoseconds would overflow in 2262. It is held
+ * at its last whole second there, and the clock can't be set anywhere
+ * near it: rtc_set checks the seconds before turning them into a date
+ * (whose 32-bit year once made a date 4 billion years away look like
+ * 2026). None of these reaches the chip. */
+KTEST(wall_clock_stops_at_2262_and_far_dates_are_refused)
+{
+    const int64_t last = CLOCK_REALTIME_MAX_SECONDS * (int64_t)CLOCK_NS_PER_SECOND;
+    KCHECK_EQ(clock_realtime_second_ns(0), 0);
+    KCHECK_EQ(clock_realtime_second_ns(1700000000), 1700000000ll * 1000000000ll);
+    KCHECK_EQ(clock_realtime_second_ns(CLOCK_REALTIME_MAX_SECONDS), last);
+    KCHECK_EQ(clock_realtime_second_ns(CLOCK_REALTIME_MAX_SECONDS + 1), last);
+    KCHECK_EQ(clock_realtime_second_ns(INT64_MAX), last);
+    KCHECK(last <= INT64_MAX - (int64_t)(CLOCK_NS_PER_SECOND - 1));  /* its end fits */
+
+    KCHECK_EQ(rtc_set(CLOCK_SET_MIN_SECONDS - 1), -EINVAL);
+    KCHECK_EQ(rtc_set(CLOCK_SET_MAX_SECONDS + 1), -EINVAL);
+    KCHECK_EQ(rtc_set(CLOCK_REALTIME_MAX_SECONDS + 1), -EINVAL);
+    KCHECK_EQ(rtc_set(135536078581689600ll), -EINVAL);  /* year 2^32 + 2026 */
+    KCHECK_EQ(rtc_set(INT64_MAX), -EINVAL);
+    KCHECK_EQ(rtc_set(-1), -EINVAL);
+    uint64_t now;
+    if (clock_realtime_ns(&now))
+        KCHECK(now <= (uint64_t)(CLOCK_SET_MAX_SECONDS + 1) * CLOCK_NS_PER_SECOND);
+}
+
 static volatile int sleeper_result;
 static volatile uint64_t sleeper_left;
 

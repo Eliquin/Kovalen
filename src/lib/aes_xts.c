@@ -106,19 +106,18 @@ bool aes_hardware_test_use(bool use)
 /*
  * The kernel doesn't use the SSE registers, so they hold some program's
  * values: saved before, put back after, with no switch in between (no
- * interrupt handler touches them).
+ * interrupt handler touches them; lib/aes.c's callers, Wi-Fi's CCMP and
+ * the tests, run on threads too).
  */
-struct fpu_section {
-    uint8_t state[FPU_STATE_SIZE] __attribute__((aligned(16)));
-};
+_Static_assert(sizeof(struct aes_ni_section) == FPU_STATE_SIZE, "aes_ni_section");
 
-static void fpu_begin(struct fpu_section *s)
+void aes_ni_begin(struct aes_ni_section *s)
 {
     preempt_disable();
     fpu_save(s->state);
 }
 
-static void fpu_end(struct fpu_section *s)
+void aes_ni_end(struct aes_ni_section *s)
 {
     /* The xmm registers held key material: cleared, then the owner's back. */
     __asm__ volatile ("pxor %%xmm0, %%xmm0\n\tpxor %%xmm1, %%xmm1\n\tpxor %%xmm2, %%xmm2" ::
@@ -180,14 +179,14 @@ static void ni_decryption_keys(struct aes256 *aes)
 {
     memcpy(aes->dec[0], aes->enc[AES256_ROUNDS], 16);
     memcpy(aes->dec[AES256_ROUNDS], aes->enc[0], 16);
-    struct fpu_section s;
-    fpu_begin(&s);
+    struct aes_ni_section s;
+    aes_ni_begin(&s);
     for (int i = 1; i < AES256_ROUNDS; i++)
         __asm__ volatile("movdqu (%0), %%xmm0\n\t"
                          "aesimc %%xmm0, %%xmm1\n\t"
                          "movdqu %%xmm1, (%1)\n\t"
                          : : "r"(aes->enc[AES256_ROUNDS - i]), "r"(aes->dec[i]) : "memory");
-    fpu_end(&s);
+    aes_ni_end(&s);
 }
 
 /* ---------------------------------------------------------- software -- */
@@ -316,10 +315,10 @@ void aes256_encrypt(const struct aes256 *aes, const uint8_t in[16], uint8_t out[
     uint8_t s[16];
     memcpy(s, in, 16);
     if (aes_hardware()) {
-        struct fpu_section f;
-        fpu_begin(&f);
+        struct aes_ni_section f;
+        aes_ni_begin(&f);
         ni_encrypt(aes->enc, s);
-        fpu_end(&f);
+        aes_ni_end(&f);
     } else {
         sw_encrypt(aes, s);
     }
@@ -341,10 +340,10 @@ void aes256_decrypt(const struct aes256 *aes, const uint8_t in[16], uint8_t out[
             ni_decryption_keys(&copy);
             k = &copy;
         }
-        struct fpu_section f;
-        fpu_begin(&f);
+        struct aes_ni_section f;
+        aes_ni_begin(&f);
         ni_decrypt(k->dec, s);
-        fpu_end(&f);
+        aes_ni_end(&f);
         if (k == &copy)
             secure_zero(&copy, sizeof copy);
     } else {
@@ -400,9 +399,9 @@ static void xts(const struct aes_xts *x, uint64_t first, size_t unit_size, size_
         ni_decryption_keys(&dec_copy);
         data = &dec_copy;
     }
-    struct fpu_section f;
+    struct aes_ni_section f;
     if (hw)
-        fpu_begin(&f);
+        aes_ni_begin(&f);
     uint8_t t[16], b[16];
     for (size_t u = 0; u < count; u++) {
         uint64_t number = first + u;
@@ -428,7 +427,7 @@ static void xts(const struct aes_xts *x, uint64_t first, size_t unit_size, size_
         }
     }
     if (hw)
-        fpu_end(&f);
+        aes_ni_end(&f);
     secure_zero(t, sizeof t);
     secure_zero(b, sizeof b);
     if (data == &dec_copy)

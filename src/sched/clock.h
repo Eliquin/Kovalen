@@ -15,6 +15,9 @@ int clock_read(uint64_t id, uint64_t *now);
 
 /* The wall clock in ns since 1970 (false: the date is unknown). */
 bool clock_realtime_ns(uint64_t *now);
+/* The first nanosecond of Unix second `seconds` (>= 0), held at
+ * CLOCK_REALTIME_MAX_SECONDS (2262) so that it never overflows. */
+int64_t clock_realtime_second_ns(int64_t seconds);
 
 /*
  * Sleep on clock `id` (REALTIME or MONOTONIC) for `ns`, or until the moment

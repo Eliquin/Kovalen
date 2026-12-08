@@ -74,6 +74,18 @@ void aes_xts_encrypt(const struct aes_xts *x, uint64_t first, size_t unit_size, 
 void aes_xts_decrypt(const struct aes_xts *x, uint64_t first, size_t unit_size, size_t count,
                      const uint8_t *in, uint8_t *out);
 
+/*
+ * The kernel doesn't use the SSE registers, so they hold some program's
+ * values: code using AES-NI saves them first and puts them back after
+ * (with the xmm registers it used cleared), preemption off in between.
+ * lib/aes.c (AES-128 for Wi-Fi) uses these too.
+ */
+struct aes_ni_section {
+    uint8_t state[512] __attribute__((aligned(16)));     /* FPU_STATE_SIZE */
+};
+void aes_ni_begin(struct aes_ni_section *s);
+void aes_ni_end(struct aes_ni_section *s);
+
 /* Does this processor have AES-NI (and is it used)? */
 bool aes_hardware(void);
 /* For tests: use AES-NI (if the processor has it) or not. Returns what

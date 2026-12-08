@@ -57,6 +57,7 @@
 #include "lib/errno.h"
 #include "lib/kprintf.h"
 #include "lib/klog.h"
+#include "abi/clock.h"                 /* CLOCK_SET_MIN/MAX_SECONDS */
 
 #define CMOS_INDEX 0x70
 #define CMOS_DATA  0x71
@@ -354,6 +355,12 @@ static uint8_t binary_to_bcd(uint8_t value)
 
 int rtc_set(int64_t unix_seconds)
 {
+    /* The range in seconds first: time_from_unix's year is 32 bits, and a
+     * time some 4 billion years away came out as a year this century -
+     * taken, kept until the next re-read, and beyond 2262 too much for
+     * the wall clock's nanoseconds (K156). */
+    if (unix_seconds < CLOCK_SET_MIN_SECONDS || unix_seconds > CLOCK_SET_MAX_SECONDS)
+        return -EINVAL;
     struct date_time dt;
     time_from_unix(unix_seconds, &dt);
     if (dt.year < 2000 || dt.year > 2099)

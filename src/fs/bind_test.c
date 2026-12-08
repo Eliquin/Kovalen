@@ -8,6 +8,7 @@
 #include "fs/vfs.h"
 #include "proc/cred.h"
 #include "fs/storage.h"
+#include "fs/fat.h"
 #include "block/block.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -210,4 +211,45 @@ KTEST(private_ramfs_does_not_create_a_second_entry_of_a_hidden_name)
     KCHECK_EQ(vfs_unlink("/tmp/ktpriv2/mine"), 0);
     KCHECK_EQ(vfs_unmount("/tmp/ktpriv2"), 0);
     KCHECK_EQ(vfs_rmdir("/tmp/ktpriv2"), 0);
+}
+
+/* K156: on FAT, names match whatever their case - "kovalen/config" is the
+ * folder Kovalen/Config. What a bind shows (and what holds it) can't be
+ * removed or renamed under any spelling; on a case-sensitive filesystem
+ * (above) another spelling is another name. */
+KTEST(vfs_bind_root_on_fat_is_protected_in_any_case)
+{
+    struct block_device *disk = ramdisk_create("ktbindfat", 40u * 2048);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    KCHECK_EQ(block_register(disk), 0);
+    KCHECK_EQ(fat_format(disk, "KTBIND"), 0);
+    KCHECK_EQ(storage_mount(disk, "/tmp/ktbf", NULL), 0);
+    KCHECK_EQ(vfs_mkdir("/tmp/ktbf/Kovalen"), 0);
+    KCHECK_EQ(vfs_mkdir("/tmp/ktbf/Kovalen/Config"), 0);
+    KCHECK_EQ(vfs_mkdir("/tmp/ktbv"), 0);
+    KCHECK_EQ(vfs_bind("/tmp/ktbv", "/tmp/ktbf/Kovalen/Config"), 0);
+
+    KCHECK_EQ(vfs_rmdir("/tmp/ktbf/Kovalen/Config"), -EBUSY);
+    KCHECK_EQ(vfs_rmdir("/tmp/ktbf/kovalen/config"), -EBUSY);
+    KCHECK_EQ(vfs_rmdir("/tmp/ktbf/KOVALEN/CONFIG"), -EBUSY);
+    KCHECK_EQ(vfs_rename("/tmp/ktbf/kovalen/CONFIG", "/tmp/ktbf/Kovalen/Other"), -EBUSY);
+    KCHECK_EQ(vfs_rename("/tmp/ktbf/KOVALEN", "/tmp/ktbf/Moved"), -EBUSY);
+    KCHECK_EQ(vfs_rename("/tmp/ktbf/kovalen", "/tmp/ktbf/Moved"), -EBUSY);
+    /* A neighbour whose name only starts the same is free to go. */
+    KCHECK_EQ(vfs_mkdir("/tmp/ktbf/Kovalen/Configs"), 0);
+    KCHECK_EQ(vfs_rmdir("/tmp/ktbf/kovalen/configs"), 0);
+    /* Still there, through either path. */
+    KCHECK_EQ(put("/tmp/ktbv/a.conf", "kept"), 0);
+    KCHECK(holds("/tmp/ktbf/Kovalen/Config/a.conf", "kept"));
+
+    KCHECK_EQ(vfs_unmount("/tmp/ktbv"), 0);
+    KCHECK_EQ(vfs_rmdir("/tmp/ktbv"), 0);
+    KCHECK_EQ(vfs_unlink("/tmp/ktbf/kovalen/config/a.conf"), 0);
+    KCHECK_EQ(vfs_rmdir("/tmp/ktbf/kovalen/config"), 0);     /* free now */
+    KCHECK_EQ(storage_unmount("/tmp/ktbf"), 0);
+    vfs_rmdir("/tmp/ktbf");
+    block_unregister(disk);
+    ramdisk_destroy(disk);
 }

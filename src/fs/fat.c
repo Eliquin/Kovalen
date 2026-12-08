@@ -2457,6 +2457,7 @@ static int mount_internal(struct block_device *dev, bool force_read_only,
     fs->device = dev;
     fs->volume_serial = v->serial;
     fs->read_only = v->read_only;
+    fs->ignore_case = true;
     block_get_user(dev);
     *out = fs;
     return 0;
