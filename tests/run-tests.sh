@@ -205,7 +205,7 @@ if [ -n "${MKFS}" ] && command -v mtype >/dev/null 2>&1; then
                 -device usb-storage,drive=usbfat,bus=xhci.0)
     HAVE_USB_FAT=1
 fi
-# An exFAT stick the kernel writes to as well (usbdisk=rw), made by Linux's
+# An exFAT stick the kernel repairs, then writes to (usbdisk=rw), made by Linux's
 # mkfs.exfat: 5 GiB but sparse, so that a film of more than 4 GiB fits -
 # the kernel makes one by truncate (DataLength past 32 bits, only a few
 # sectors written). Checked by the host after: fsck.exfat (exfatprogs),
@@ -218,6 +218,11 @@ if [ -n "${MKFS_EXFAT}" ] && [ -n "${FSCK_EXFAT}" ] && command -v python3 >/dev/
     rm -f "${USB_EXFAT}"
     truncate -s 5G "${USB_EXFAT}"
     "${MKFS_EXFAT}" -L USBEXFAT "${USB_EXFAT}" >/dev/null
+    # Left as a power cut in the middle of a change would: marked dirty,
+    # with clusters marked used that no file owns. It mounts read-only; the
+    # kernel's `fsck ... repair` must make it clean and writable first
+    # (foreign_fs_test.c), and the checks below see the result.
+    python3 -I tests/exfat-read.py --damage "${USB_EXFAT}"
     [[ " ${DISK_ARGS[*]} " == *"qemu-xhci,id=xhci"* ]] || DISK_ARGS+=(-device qemu-xhci,id=xhci,p2=8,p3=8)
     DISK_ARGS+=(-drive "file=${USB_EXFAT},if=none,id=usbexfat,format=raw"
                 -device usb-storage,drive=usbexfat,bus=xhci.0)
@@ -375,7 +380,7 @@ sys.stdout.buffer.write(bytes((i * 7 + i // 251) & 255 for i in range(300000)))"
         echo "==> the renamed, added or deleted files on the exFAT stick are not as the kernel left them" >&2
         exit 1
     fi
-    echo "==> host check: fsck.exfat finds the exFAT stick clean; the kernel's files (one of 4 GiB) read back"
+    echo "==> host check: the kernel repaired the exFAT stick (dirty, lost clusters); fsck.exfat finds it clean; the kernel's files (one of 4 GiB) read back"
 fi
 
 # The host's verdict on the disks the Disks manager partitioned.

@@ -9,6 +9,10 @@
  * (TexFAT, unknown flags or entries), when its boot region checksum, its
  * bitmap or its upcase table is wrong, or when it was not unmounted
  * cleanly. Files can be bigger than 4 GiB (sizes are 64-bit).
+ *
+ * exfat_fsck/exfat_fsck_device check a volume (the shell's fsck), and
+ * exfat_fsck_device can repair an unmounted one on a writable device:
+ * lost clusters, PercentInUse, cut chains, checksums and the dirty flag.
  */
 #ifndef FS_EXFAT_H
 #define FS_EXFAT_H
@@ -52,5 +56,57 @@ struct exfat_check_report {
  * every entry set, chain and bitmap bit. Only reads. -EINVAL if `fs` is
  * not exFAT. */
 int exfat_check(struct filesystem *fs, struct exfat_check_report *out);
+
+/*
+ * `fsck` for exFAT: a fuller check than exfat_check that says what it
+ * found in plain words (one line at a time through `say`, which may be
+ * NULL), and a repair. What a problem count means:
+ */
+struct exfat_fsck_report {
+    uint32_t directories, files;
+    uint32_t used_clusters, free_clusters;  /* by what the files own        */
+    uint32_t bad_checksums;     /* a set's checksum is wrong (the set is sane) */
+    uint32_t bad_sizes;         /* ValidDataLength past DataLength          */
+    uint32_t bad_chains;        /* a chain broken, shorter or longer than its size */
+    uint32_t cross_links;       /* a file using clusters another already uses */
+    uint32_t lost_clusters;     /* marked used, owned by nothing            */
+    uint32_t used_but_free;     /* owned by a file, marked free             */
+    uint32_t stray_entries;     /* in-use entries outside any set           */
+    uint32_t not_understood;    /* what the repair won't touch (any: no repair) */
+    uint8_t  percent_on_disk;   /* the boot sector's PercentInUse (0xFF: unknown) */
+    uint8_t  percent_real;
+    bool     percent_wrong;     /* off by more than rounding                */
+    bool     marked_dirty;      /* VolumeDirty set: not unmounted cleanly   */
+    bool     media_failure;     /* the MediaFailure flag is set             */
+    /* A repair: */
+    uint32_t repaired;          /* fixes made                               */
+    bool     dirty_cleared;     /* the volume is clean and marked clean now */
+    char     refused[112];      /* why no repair was made ("": it was, or none needed) */
+};
+typedef void (*exfat_say_fn)(void *context, const char *line);
+
+/* Every problem in the report (0: a consistent volume). */
+uint32_t exfat_fsck_problems(const struct exfat_fsck_report *r);
+
+/* Check a MOUNTED exFAT volume (its lock held: vfs_with_filesystem).
+ * Only reads. -EINVAL if `fs` is not exFAT. */
+int exfat_fsck(struct filesystem *fs, struct exfat_fsck_report *out, exfat_say_fn say,
+               void *context);
+
+/*
+ * Check, and with `repair` repair, the exFAT volume on an UNMOUNTED device
+ * (the caller keeps it so: unmounted, its disk claimed). A repair needs a
+ * writable device (-EROFS) and a volume this driver fully understands
+ * (one FAT, known flags, a right boot checksum, bitmap and upcase table;
+ * no TexFAT, no media failure, no entry set that makes no sense): else
+ * out->refused says why and nothing is written. It frees lost clusters,
+ * marks used ones used, cuts a file that runs into another's clusters (or
+ * whose chain breaks) to its good part - never deletes one - ends chains
+ * that run past their size, writes wrong set checksums again when the set
+ * is otherwise sane, then syncs, writes PercentInUse and clears VolumeDirty
+ * last. A volume found clean after it mounts read-write again.
+ */
+int exfat_fsck_device(struct block_device *dev, bool repair, struct exfat_fsck_report *out,
+                      exfat_say_fn say, void *context);
 
 #endif

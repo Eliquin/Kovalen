@@ -72,6 +72,7 @@
  */
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdarg.h>
 #include "fs/exfat.h"
 #include "fs/vfs.h"
 #include "block/block.h"
@@ -85,6 +86,7 @@
 #include "lib/bits.h"
 #include "lib/time.h"
 #include "lib/klog.h"
+#include "lib/format.h"
 #include "lib/list.h"
 #include "lib/panic.h"
 
@@ -1818,9 +1820,8 @@ static int exfat_chmod(struct filesystem *fs, const char *path, uint32_t mode)
     return err;
 }
 
-static int exfat_sync(struct filesystem *fs)
+static int exfat_sync_volume(struct volume *v)
 {
-    struct volume *v = volume_of(fs);
     if (v->read_only)
         return 0;
     if (!v->dirty)
@@ -1835,6 +1836,11 @@ static int exfat_sync(struct filesystem *fs)
     if (err == 0)
         v->dirty = false;
     return err;
+}
+
+static int exfat_sync(struct filesystem *fs)
+{
+    return exfat_sync_volume(volume_of(fs));
 }
 
 /* Free space: count the used bits of the allocation bitmap, once. */
@@ -2077,6 +2083,490 @@ int exfat_check(struct filesystem *fs, struct exfat_check_report *out)
     return err;
 }
 
+/* ------------------------------------------------- fsck and repair -- */
+
+/*
+ * The fuller check behind `fsck` (exfat.h: exfat_fsck), and its repair.
+ * One walk does both: the volume's own tables first (bitmap, upcase
+ * table, root), then every folder in order, each file's clusters marked
+ * as they are reached. So when two files share clusters, the file met
+ * LATER is the one cut back to the part before the shared clusters: the
+ * first keeps its data whole. A repair is made in passes:
+ *
+ *   1. Check only, writing nothing. If anything is found that the repair
+ *      doesn't understand - an entry set that makes no sense, a folder
+ *      whose data is unreadable from its first cluster, vendor entries
+ *      that may own clusters, damage in the bitmap, upcase table or root -
+ *      nothing is written at all: freeing "lost" clusters would then be
+ *      a guess, and a wrong guess destroys a file.
+ *   2. The same walk again, fixing: a wrong checksum of a set that is
+ *      otherwise sane is written again; ValidDataLength past DataLength
+ *      is cut to it; a file whose chain breaks off, ends early or runs
+ *      into another file's clusters is cut to the clusters before that (a
+ *      line says which and to what size: no file is deleted); a chain
+ *      longer than its size is ended there; stray entries outside any set
+ *      are marked unused. Then the bitmap is made to agree with what the
+ *      files own: lost clusters freed, used ones marked used.
+ *   3. A sync, then VolumeDirty cleared and PercentInUse written (the
+ *      flag last, as set_volume_dirty does), and the check once more:
+ *      if anything is still wrong the volume is marked dirty again, so it
+ *      keeps mounting read-only.
+ */
+struct fsck {
+    struct volume *v;
+    bool repair;                        /* this pass writes                */
+    uint8_t *seen;                      /* one bit per cluster: owned      */
+    struct exfat_fsck_report *r;
+    exfat_say_fn say;
+    void *context;
+    char path[FILE_PATH_MAX];           /* of the folder being walked      */
+};
+
+enum chain_end { CHAIN_OK, CHAIN_CROSS, CHAIN_BROKEN, CHAIN_SHORT, CHAIN_LONG };
+
+static void fsck_say(struct fsck *f, const char *format, ...) KPRINTF_FORMAT(2, 3);
+static void fsck_say(struct fsck *f, const char *format, ...)
+{
+    if (f->say == NULL)
+        return;
+    char line[FILE_PATH_MAX + 128];
+    va_list args;
+    va_start(args, format);
+    kvsnprintf(line, sizeof line, format, args);
+    va_end(args);
+    f->say(f->context, line);
+}
+
+static bool fsck_seen(const struct fsck *f, uint32_t cluster)
+{
+    return f->seen[(cluster - 2) / 8] & (1u << ((cluster - 2) % 8));
+}
+
+static void fsck_mark(struct fsck *f, uint32_t cluster)
+{
+    f->seen[(cluster - 2) / 8] |= (uint8_t)(1u << ((cluster - 2) % 8));
+    f->r->used_clusters++;
+}
+
+/*
+ * Walk the clusters an extent of `bytes` should have, marking the good
+ * ones. *kept: how many good ones before a problem; *last: the last of
+ * them (0: none). Bounded: every step marks a new cluster or stops.
+ */
+static int fsck_walk(struct fsck *f, const struct extent *e, uint64_t bytes,
+                     enum chain_end *end, uint64_t *kept, uint32_t *last)
+{
+    struct volume *v = f->v;
+    uint64_t want = clusters_for(v, bytes);
+    *end = CHAIN_OK;
+    *kept = 0;
+    *last = 0;
+    if (e->first == 0) {
+        if (want > 0)
+            *end = CHAIN_BROKEN;            /* a size, but no clusters */
+        return 0;
+    }
+    if (want == 0) {
+        *end = CHAIN_LONG;                  /* clusters, but no size */
+        return 0;
+    }
+    if (e->contiguous) {
+        for (uint64_t i = 0; i < want; i++) {
+            uint64_t c = (uint64_t)e->first + i;
+            if (c > UINT32_MAX || !valid_cluster(v, (uint32_t)c)) {
+                *end = CHAIN_BROKEN;
+                break;
+            }
+            if (fsck_seen(f, (uint32_t)c)) {
+                *end = CHAIN_CROSS;
+                break;
+            }
+            fsck_mark(f, (uint32_t)c);
+            *kept = i + 1;
+            *last = (uint32_t)c;
+        }
+        return 0;
+    }
+    uint32_t c = e->first;
+    for (uint64_t i = 0; i < want; i++) {
+        if (!valid_cluster(v, c)) {
+            *end = i > 0 && c >= CLUSTER_END ? CHAIN_SHORT : CHAIN_BROKEN;
+            return 0;
+        }
+        if (fsck_seen(f, c)) {
+            *end = CHAIN_CROSS;
+            return 0;
+        }
+        fsck_mark(f, c);
+        *kept = i + 1;
+        *last = c;
+        int err = fat_next(v, c, &c);
+        if (err < 0)
+            return err;
+    }
+    if (c < CLUSTER_END)
+        *end = CHAIN_LONG;                  /* goes on past its size */
+    return 0;
+}
+
+static const char *chain_problem(enum chain_end end)
+{
+    switch (end) {
+    case CHAIN_CROSS:  return "uses clusters another file already uses (or its chain loops)";
+    case CHAIN_BROKEN: return "its cluster chain is broken";
+    case CHAIN_SHORT:  return "its cluster chain is shorter than its size";
+    case CHAIN_LONG:   return "its cluster chain goes on past its size";
+    default:           return "is fine";
+    }
+}
+
+/* Fix a node whose chain walk ended with `end` (repair pass). */
+static int fsck_fix_chain(struct fsck *f, struct node *n, enum chain_end end, uint64_t kept,
+                          uint32_t last)
+{
+    struct volume *v = f->v;
+    if (end == CHAIN_LONG && kept > 0) {
+        /* The size is right; the chain just doesn't end there. */
+        return n->data.contiguous ? 0 : fat_set(v, last, FAT_END);
+    }
+    /* Cut to the good part: the entry first, then the chain's end - the
+     * clusters after it belong to another file, or to nobody. */
+    uint64_t room = kept << v->cluster_shift;
+    if (kept == 0) {
+        n->data = (struct extent){ 0 };
+        n->size = n->valid = 0;
+    } else {
+        if (n->dir || n->size > room)
+            n->size = room;
+        if (n->valid > n->size)
+            n->valid = n->size;
+    }
+    n->clusters = kept;
+    extent_forget(&n->data);
+    int err = node_store(v, n);
+    if (err == 0 && kept > 0 && !n->data.contiguous && end != CHAIN_SHORT)
+        err = fat_set(v, last, FAT_END);
+    return err;
+}
+
+/* An entry set read at `at` of a folder: is it one we understand? Fills
+ * name[] and *units. Returns NULL if so, else what is wrong with it. */
+static const char *set_trouble(struct volume *v, const uint8_t *set, uint8_t secondary,
+                               uint16_t *name, size_t *units)
+{
+    const uint8_t *stream = set + ENTRY_SIZE;
+    if (stream[0] != ENTRY_STREAM)
+        return "its stream entry is missing";
+    *units = stream[3];
+    size_t name_entries = (*units + NAME_ENTRY_UNITS - 1) / NAME_ENTRY_UNITS;
+    if (*units == 0 || name_entries > secondary - 1u)
+        return "its name is missing";
+    for (size_t i = 0; i < *units; i++) {
+        const uint8_t *entry = set + (2 + i / NAME_ENTRY_UNITS) * ENTRY_SIZE;
+        if (entry[0] != ENTRY_NAME)
+            return "a part of its name is missing";
+        name[i] = get16(entry + 2 + (i % NAME_ENTRY_UNITS) * 2);
+    }
+    if (secondary != 1 + name_entries)
+        return "it has vendor entries this check doesn't know (they may own clusters)";
+    if (name_hash(v, name, *units) != get16(stream + 4))
+        return "its name hash is wrong";
+    if ((get16(set + 4) & ATTR_DIRECTORY) && get32(stream + 20) != 0) {
+        uint64_t size = get64(stream + 24);
+        if (size == 0 || size % v->cluster_size != 0 || size > DIR_SIZE_MAX)
+            return "it is a folder with an impossible size";
+    }
+    return NULL;
+}
+
+static void fsck_child_path(struct fsck *f, size_t base, const uint16_t *name, size_t units)
+{
+    char utf8[NAME_UNITS_MAX * 3 + 1];
+    if (!utf16_to_utf8(name, units, utf8, sizeof utf8))
+        strlcpy(utf8, "?", sizeof utf8);
+    f->path[base] = '\0';
+    size_t room = sizeof f->path - base;
+    if (ksnprintf(f->path + base, room, "/%s", utf8) >= room)
+        strlcpy(f->path + sizeof f->path - 4, "...", 4);
+}
+
+static int fsck_dir(struct fsck *f, struct node *dir, int depth)
+{
+    struct volume *v = f->v;
+    struct exfat_fsck_report *r = f->r;
+    if (depth > 64) {
+        r->not_understood++;
+        fsck_say(f, "%s: folders are nested too deep", f->path[0] ? f->path : "/");
+        return 0;
+    }
+    uint8_t *set = kmalloc(SET_MAX * ENTRY_SIZE);
+    struct node *child = kmalloc(sizeof *child);
+    uint16_t *name = kmalloc(NAME_UNITS_MAX * sizeof *name);
+    int err = set && child && name ? 0 : -ENOMEM;
+    size_t base = strlen(f->path);
+    for (uint64_t at = 0; err == 0 && at < dir->size; at += ENTRY_SIZE) {
+        f->path[base] = '\0';
+        const char *where = base ? f->path : "/";
+        long got = node_read(v, dir, at, set, ENTRY_SIZE);
+        if (got != ENTRY_SIZE) {
+            err = got < 0 ? (int)got : -EIO;
+            break;
+        }
+        uint8_t type = set[0];
+        if (type == ENTRY_END)
+            break;
+        if (!(type & ENTRY_IN_USE))
+            continue;                               /* deleted */
+        if (dir->is_root && (type == ENTRY_BITMAP || type == ENTRY_UPCASE ||
+                             type == ENTRY_LABEL || type == ENTRY_GUID))
+            continue;
+        if (type & ENTRY_SECONDARY) {
+            /* Part of a set whose first entry is gone: belongs to nothing. */
+            r->stray_entries++;
+            if (f->repair) {
+                set[0] &= (uint8_t)~ENTRY_IN_USE;
+                err = extent_write(v, &dir->data, at, set, ENTRY_SIZE);
+                if (err == 0)
+                    r->repaired++;
+            } else {
+                fsck_say(f, "%s: a stray entry that belongs to no file", where);
+            }
+            continue;
+        }
+        if (type != ENTRY_FILE) {
+            r->not_understood++;
+            fsck_say(f, "%s: an entry of a kind this check doesn't know (0x%02x)", where, type);
+            continue;
+        }
+        uint8_t secondary = set[1];
+        if (secondary < 2 || secondary > SET_MAX - 1 ||
+            node_read(v, dir, at + ENTRY_SIZE, set + ENTRY_SIZE,
+                      secondary * ENTRY_SIZE) != secondary * ENTRY_SIZE) {
+            r->not_understood++;
+            fsck_say(f, "%s: an entry set that makes no sense", where);
+            continue;
+        }
+        size_t units = 0;
+        const char *trouble = set_trouble(v, set, secondary, name, &units);
+        if (trouble != NULL) {
+            r->not_understood++;
+            fsck_say(f, "%s: an entry set Kovalen won't repair: %s", where, trouble);
+            at += (uint64_t)secondary * ENTRY_SIZE;
+            continue;
+        }
+        fsck_child_path(f, base, name, units);
+        const uint8_t *stream = set + ENTRY_SIZE;
+        bool bad_sum = set_checksum(set, 1u + secondary) != get16(set + 2);
+        bool bad_size = get64(stream + 8) > get64(stream + 24);
+        uint64_t raw_size = get64(stream + 24);
+        node_from_set(v, child, &dir->data, at / ENTRY_SIZE, set, (uint8_t)(1 + secondary));
+        bool store = false;
+        if (bad_sum) {
+            r->bad_checksums++;
+            store = true;
+            if (!f->repair)
+                fsck_say(f, "%s: its entry set's checksum is wrong", f->path);
+        }
+        if (bad_size) {
+            r->bad_sizes++;
+            store = true;                           /* node_from_set clamped it */
+            if (!f->repair)
+                fsck_say(f, "%s: its valid length is past its size", f->path);
+        }
+        if (child->dir)
+            r->directories++;
+        else
+            r->files++;
+        enum chain_end end;
+        uint64_t kept;
+        uint32_t last;
+        /* No first cluster but a size: node_from_set made it 0, the walk
+         * must see the size ("broken"). */
+        err = fsck_walk(f, &child->data, child->data.first == 0 ? raw_size : child->size, &end,
+                        &kept, &last);
+        if (err < 0)
+            break;
+        if (end != CHAIN_OK) {
+            if (end == CHAIN_CROSS)
+                r->cross_links++;
+            else
+                r->bad_chains++;
+            if (child->dir && kept == 0 && end != CHAIN_LONG) {
+                r->not_understood++;
+                fsck_say(f, "%s: a folder whose data can't be found (%s)", f->path,
+                         chain_problem(end));
+            } else if (f->repair) {
+                uint64_t before = child->size;
+                err = fsck_fix_chain(f, child, end, kept, last);
+                if (err < 0)
+                    break;
+                r->repaired++;
+                store = false;                      /* written with it */
+                if (child->size != before)
+                    fsck_say(f, "%s: cut from %lu to %lu bytes (%s)", f->path,
+                             (unsigned long)before, (unsigned long)child->size,
+                             chain_problem(end));
+                else
+                    fsck_say(f, "%s: %s; ended it there (no data lost)", f->path,
+                             chain_problem(end));
+            } else {
+                fsck_say(f, "%s: %s", f->path, chain_problem(end));
+            }
+        }
+        if (store && f->repair) {
+            err = node_store(v, child);
+            if (err < 0)
+                break;
+            r->repaired++;
+            fsck_say(f, "%s: its entry set was written again (%s)", f->path,
+                     bad_sum ? "checksum" : "valid length");
+        }
+        if (child->dir && child->data.first != 0 && kept > 0) {
+            /* Only the good part of a damaged folder is walked. */
+            if (end != CHAIN_OK && end != CHAIN_LONG)
+                child->size = child->valid = kept << v->cluster_shift;
+            err = fsck_dir(f, child, depth + 1);
+        }
+        at += (uint64_t)secondary * ENTRY_SIZE;
+    }
+    f->path[base] = '\0';
+    kfree(name);
+    kfree(child);
+    kfree(set);
+    return err;
+}
+
+/* One pass over the whole volume (see above). */
+static int fsck_pass(struct volume *v, bool repair, struct exfat_fsck_report *r,
+                     exfat_say_fn say, void *context)
+{
+    memset(r, 0, sizeof *r);
+    struct fsck *f = kzalloc(sizeof *f);
+    struct node *root = kmalloc(sizeof *root);
+    uint8_t *boot = kmalloc(SECTOR_SIZE);
+    if (f != NULL)
+        f->seen = kzalloc(((size_t)v->cluster_count + 7) / 8);
+    int err = f && f->seen && root && boot ? 0 : -ENOMEM;
+    if (err == 0) {
+        f->v = v;
+        f->repair = repair;
+        f->r = r;
+        f->say = say;
+        f->context = context;
+        err = block_read(v->dev, 0, 1, boot);
+    }
+    if (err == 0) {
+        uint16_t flags = get16(boot + BOOT_FLAGS);
+        r->marked_dirty = flags & FLAG_DIRTY;
+        r->media_failure = flags & FLAG_MEDIA_FAILURE;
+        r->percent_on_disk = boot[BOOT_PERCENT];
+    }
+    /* The volume's own tables: any problem there and the repair stops. */
+    struct { const char *what; struct extent e; uint64_t size; } tables[] = {
+        { "the allocation bitmap", { .first = v->bitmap_cluster }, v->bitmap_size },
+        { "the upcase table", { .first = v->upcase_cluster }, v->upcase_size },
+        { "the root folder", { .first = v->root_cluster }, v->root_size },
+    };
+    bool bitmap_ok = v->bitmap_size * 8 >= v->cluster_count;
+    if (err == 0 && !bitmap_ok) {
+        r->not_understood++;
+        fsck_say(f, "the allocation bitmap is missing or too small");
+    }
+    for (size_t i = 0; err == 0 && i < 3; i++) {
+        enum chain_end end;
+        uint64_t kept;
+        uint32_t last;
+        if (tables[i].e.first == 0 && i == 1)
+            continue;                               /* no upcase table: ASCII */
+        err = fsck_walk(f, &tables[i].e, tables[i].size, &end, &kept, &last);
+        if (err == 0 && end != CHAIN_OK) {
+            r->not_understood++;
+            fsck_say(f, "%s: %s", tables[i].what, chain_problem(end));
+            bitmap_ok = bitmap_ok && i != 0;
+        }
+    }
+    if (err == 0) {
+        root_node(v, root);
+        r->directories = 1;
+        err = fsck_dir(f, root, 0);
+    }
+    /* The bitmap against what is owned (if there is a bitmap to read). */
+    uint32_t run_start = 0, run = 0;
+    bool run_used = false;
+    for (uint32_t i = 0; err == 0 && bitmap_ok && i <= v->cluster_count; i++) {
+        bool fix = false, used = false;
+        if (i < v->cluster_count) {
+            bool is_free;
+            uint8_t whole;
+            err = bitmap_is_free(v, i + 2, &is_free, &whole);
+            if (err < 0)
+                break;
+            used = fsck_seen(f, i + 2);
+            if (used && is_free) {
+                r->used_but_free++;
+                fix = true;
+            } else if (!used && !is_free) {
+                r->lost_clusters++;
+                fix = true;
+            }
+        }
+        /* Fixes go in runs: one bitmap write per sector, not per cluster. */
+        if (repair && run > 0 && (!fix || used != run_used || i != run_start - 2 + run)) {
+            if (r->not_understood == 0)
+                err = bitmap_mark(v, run_start, run, run_used);
+            run = 0;
+        }
+        if (fix && run == 0) {
+            run_start = i + 2;
+            run_used = used;
+        }
+        if (fix)
+            run++;
+    }
+    if (err == 0) {
+        r->free_clusters = v->cluster_count - r->used_clusters;
+        r->percent_real = (uint8_t)((uint64_t)r->used_clusters * 100 / v->cluster_count);
+        int diff = (int)r->percent_on_disk - (int)r->percent_real;
+        r->percent_wrong = r->percent_on_disk != 0xFF && (diff > 1 || diff < -1);
+        if (!repair && r->lost_clusters)
+            fsck_say(f, "%u cluster%s marked used, but no file owns them (lost space)",
+                     r->lost_clusters, r->lost_clusters == 1 ? " is" : "s are");
+        if (!repair && r->used_but_free)
+            fsck_say(f, "%u cluster%s that files use marked free (they could be given "
+                     "to another file)", r->used_but_free, r->used_but_free == 1 ? " is" : "s are");
+        if (repair && r->lost_clusters + r->used_but_free > 0) {
+            r->repaired++;
+            fsck_say(f, "the allocation bitmap: %u lost cluster%s freed, %u marked used",
+                     r->lost_clusters, r->lost_clusters == 1 ? "" : "s", r->used_but_free);
+        }
+        if (!repair && r->percent_wrong)
+            fsck_say(f, "the boot sector says %u%% is used; it is %u%%", r->percent_on_disk,
+                     r->percent_real);
+    }
+    if (f != NULL)
+        kfree(f->seen);
+    kfree(f);
+    kfree(root);
+    kfree(boot);
+    return err;
+}
+
+uint32_t exfat_fsck_problems(const struct exfat_fsck_report *r)
+{
+    return r->bad_checksums + r->bad_sizes + r->bad_chains + r->cross_links +
+           r->lost_clusters + r->used_but_free + r->stray_entries + r->not_understood +
+           (r->percent_wrong ? 1 : 0);
+}
+
+int exfat_fsck(struct filesystem *fs, struct exfat_fsck_report *out, exfat_say_fn say,
+               void *context)
+{
+    memset(out, 0, sizeof *out);
+    if (fs->ops != &exfat_ops)
+        return -EINVAL;
+    return fsck_pass(volume_of(fs), false, out, say, context);
+}
+
 /* ------------------------------------------------------------ mount -- */
 
 /*
@@ -2199,7 +2689,7 @@ bool exfat_probe(struct block_device *dev)
  * asked when the device itself is writable. `region` is the boot region:
  * sectors 0-11.
  */
-static const char *why_read_only(struct volume *v, const uint8_t *region)
+static const char *why_read_only(struct volume *v, const uint8_t *region, bool repairing)
 {
     const uint8_t *boot = region;
     uint16_t flags = get16(boot + BOOT_FLAGS);
@@ -2213,8 +2703,9 @@ static const char *why_read_only(struct volume *v, const uint8_t *region)
         return "it says to use a second FAT (TexFAT)";
     if (flags & FLAG_MEDIA_FAILURE)
         return "the disk has reported media failures";
-    if (flags & FLAG_DIRTY)
-        return "it was not unmounted cleanly (check it with chkdsk or fsck.exfat)";
+    if ((flags & FLAG_DIRTY) && !repairing)
+        return "it was not unmounted cleanly (repair it with 'fsck ... repair', chkdsk "
+               "or fsck.exfat)";
     /* The checksum over sectors 0-10, leaving out VolumeFlags and
      * PercentInUse, repeated through sector 11. */
     uint32_t sum = 0;
@@ -2232,7 +2723,14 @@ static const char *why_read_only(struct volume *v, const uint8_t *region)
     return NULL;
 }
 
-int exfat_mount(struct block_device *dev, struct filesystem **out)
+/*
+ * Read the volume on `dev` into a new struct volume: its geometry, the
+ * root's special entries, the bitmap and the upcase table. *why_out: NULL
+ * if it may be written, else why not (for the log). `repairing`: the
+ * VolumeDirty flag is no reason (the repair is what clears it).
+ */
+static int volume_load(struct block_device *dev, bool repairing, struct volume **out,
+                       const char **why_out)
 {
     struct volume *v = kzalloc(sizeof *v);
     uint8_t *region = kmalloc(BOOT_REGION_SECTORS * SECTOR_SIZE);
@@ -2244,7 +2742,7 @@ int exfat_mount(struct block_device *dev, struct filesystem **out)
         if (block_read(dev, 0, BOOT_REGION_SECTORS, region) < 0)
             why = "the boot region can't be read";
         else
-            why = why_read_only(v, region);
+            why = why_read_only(v, region, repairing);
     }
     kfree(region);
     if (err < 0) {
@@ -2317,6 +2815,18 @@ int exfat_mount(struct block_device *dev, struct filesystem **out)
             why = "its root directory has entries this driver doesn't know";
     }
     v->read_only = dev->read_only || why != NULL;
+    *why_out = why;
+    *out = v;
+    return 0;
+}
+
+int exfat_mount(struct block_device *dev, struct filesystem **out)
+{
+    struct volume *v;
+    const char *why;
+    int err = volume_load(dev, false, &v, &why);
+    if (err < 0)
+        return err;
     if (why != NULL)
         klog_warn("exfat: %s: mounted read-only: %s", dev->name, why);
     struct filesystem *fs = kzalloc(sizeof *fs);
@@ -2334,4 +2844,79 @@ int exfat_mount(struct block_device *dev, struct filesystem **out)
     block_get_user(dev);
     *out = fs;
     return 0;
+}
+
+/* The repair's passes 1 to 3 (see "fsck and repair" above). */
+static int repair_volume(struct volume *v, struct exfat_fsck_report *out, exfat_say_fn say,
+                         void *context)
+{
+    if (out->media_failure) {
+        strlcpy(out->refused, "the disk has reported media failures: copy it with 'image' "
+                "first", sizeof out->refused);
+        return 0;
+    }
+    if (out->not_understood > 0) {
+        strlcpy(out->refused, "parts of it are damaged in ways Kovalen doesn't repair "
+                "(listed above): nothing was changed", sizeof out->refused);
+        return 0;
+    }
+    if (exfat_fsck_problems(out) == 0 && !out->marked_dirty)
+        return 0;                               /* nothing to do: nothing written */
+    v->dirty = out->marked_dirty;               /* already on the disk */
+    int err = begin_change(v);
+    struct exfat_fsck_report *fixing = kzalloc(sizeof *fixing);
+    if (fixing == NULL)
+        err = -ENOMEM;
+    if (err == 0)
+        err = fsck_pass(v, true, fixing, say, context);
+    if (err == 0 && v->write_failed)
+        err = -EIO;
+    if (err < 0) {
+        kfree(fixing);
+        return err;                             /* stays marked dirty */
+    }
+    out->repaired = fixing->repaired;
+    /* Everything on the disk, then the flag and PercentInUse, from a
+     * fresh count of the bitmap. */
+    v->free_clusters = -1;
+    count_free(v);
+    err = exfat_sync_volume(v);
+    /* And the check once more: anything left keeps it marked dirty. */
+    if (err == 0) {
+        err = fsck_pass(v, false, fixing, NULL, NULL);
+        if (err == 0 && exfat_fsck_problems(fixing) == 0) {
+            out->dirty_cleared = true;
+        } else if (err == 0) {
+            strlcpy(out->refused, "problems are left after the repair; the volume stays "
+                    "marked dirty", sizeof out->refused);
+            err = set_volume_dirty(v, true);
+        }
+    }
+    kfree(fixing);
+    return err;
+}
+
+int exfat_fsck_device(struct block_device *dev, bool repair, struct exfat_fsck_report *out,
+                      exfat_say_fn say, void *context)
+{
+    memset(out, 0, sizeof *out);
+    if (repair && dev->read_only)
+        return -EROFS;
+    struct volume *v;
+    const char *why;
+    int err = volume_load(dev, repair, &v, &why);
+    if (err < 0)
+        return err;
+    block_get_user(dev);
+    if (repair && why != NULL) {
+        /* Not even its tables are understood: nothing is read further. */
+        strlcpy(out->refused, why, sizeof out->refused);
+    } else {
+        err = fsck_pass(v, false, out, say, context);
+        if (err == 0 && repair)
+            err = repair_volume(v, out, say, context);
+    }
+    block_put_user(dev);
+    volume_free(v);
+    return err;
 }

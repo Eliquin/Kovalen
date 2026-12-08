@@ -921,6 +921,23 @@ int block_read_device(struct block_device *disk, uint64_t lba, size_t count, voi
     return err;
 }
 
+int block_read_uncached(struct block_device *dev, uint64_t lba, size_t count, void *buffer)
+{
+    sched_assert_may_block();
+    int err = check_range(dev, lba, count);
+    if (err < 0 || count == 0)
+        return err;
+    struct block_device *disk = disk_of(dev);
+    uint64_t sector = lba + (dev->parent ? dev->start : 0);
+    err = disk->ops->read(disk, sector, count, buffer);
+    if (err < 0) {
+        disk->io_errors++;
+        return -EIO;
+    }
+    disk->sectors_read += count;
+    return 0;
+}
+
 static struct block_device *find_locked(const char *name)
 {
     list_for_each(node, &devices) {
