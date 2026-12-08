@@ -24,6 +24,19 @@
 /* Set once: a second request while the first is running is refused. */
 static bool shutting_down;
 
+/* How long "Shutting down..." or "Restarting..." stays on the screen at
+ * least, so people see what the machine is doing. The saving happens
+ * inside this time and counts towards it: the wait only adds what is
+ * left, after every file is written. */
+#define POWER_SCREEN_MS 3000
+static uint64_t power_screen_until;
+
+static void hold_power_screen(void)
+{
+    while (timer_ticks() < power_screen_until)
+        thread_sleep_ms(10);
+}
+
 /* Say goodbye to the access point (a deauthentication), so the router
  * frees our place at once instead of timing us out minutes later. */
 static void wifi_goodbye(void)
@@ -76,6 +89,7 @@ static void draw_power_screen(void *context)
 static void save_everything(const char *text)
 {
     console_draw(draw_power_screen, (void *)text);
+    power_screen_until = timer_deadline_ms(POWER_SCREEN_MS);
     kprintf("Stopping programs...\n");
     jobs_stop_all();
     audio_silence();
@@ -87,6 +101,7 @@ static void save_everything(const char *text)
     if (clean > 0)
         kprintf("%d disk(s) told the power is going.\n", clean);
     wifi_goodbye();
+    hold_power_screen();
 }
 
 _Noreturn void power_off_now(void)
