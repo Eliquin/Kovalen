@@ -18,6 +18,8 @@ struct recover_faults {
     int      replace_error;             /* putting a new copy in place of an
                                          * older one fails with this        */
     int      report_error;              /* saving the report fails with this */
+    int      relink_error;              /* making a link again (one in DEST
+                                         * pointed elsewhere) fails with this */
     void   (*before_file)(const char *from);   /* before each file is copied */
 };
 void recover_test_faults(const struct recover_faults *faults);

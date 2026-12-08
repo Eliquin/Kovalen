@@ -43,7 +43,10 @@
  *
  * Symbolic links are never followed inside SOURCE (a link to a folder
  * above would copy forever): each is made again in DEST, or - where DEST
- * can't hold links (FAT32, exFAT) - listed in the report, not copied.
+ * can't hold links (FAT32, exFAT) - listed in the report, not copied. A
+ * link already in DEST that points elsewhere is replaced, the same way as
+ * a file (NAME.part, then put in place; the older one kept if that
+ * fails), and listed; anything else with its name is left alone.
  */
 #include "shell/recover_cmds.h"
 #include "shell/common.h"
@@ -100,6 +103,7 @@ struct job {
     /* The copy. */
     uint64_t done_files, done_bytes, same_files, same_bytes;
     uint64_t failed, too_big, links;
+    uint64_t relinked;              /* links in DEST that pointed elsewhere */
     struct unseen unseen;
     bool     stopped;
     bool     source_gone;
@@ -334,13 +338,15 @@ static bool dest_error(int err)
 
 /* NAME.part (checked) in place of NAME: an older NAME is moved to
  * NAME.old first, deleted only once NAME is the new copy, and put back
- * if that fails - so a failed replacement never loses the older copy. */
-static int put_in_place(const char *part, const char *to)
+ * if that fails - so a failed replacement never loses the older copy.
+ * `kind`: what an older NAME may be (a file for a file, a link for a
+ * link); anything else there is never touched (-EEXIST). */
+static int put_in_place(const char *part, const char *to, uint32_t kind)
 {
     struct file_info old;
     if (vfs_lstat(to, &old) < 0)
         return vfs_rename(part, to);
-    if (old.type != FILE_TYPE_FILE)
+    if (old.type != kind)
         return -EEXIST;
     char *aside = kmalloc(FILE_PATH_MAX);
     if (aside == NULL)
@@ -348,7 +354,7 @@ static int put_in_place(const char *part, const char *to)
     int err = (size_t)ksnprintf(aside, FILE_PATH_MAX, "%s.old", to) >= FILE_PATH_MAX
               ? -ENAMETOOLONG : 0;
     struct file_info stale;
-    if (err == 0 && vfs_lstat(aside, &stale) == 0 && stale.type == FILE_TYPE_FILE)
+    if (err == 0 && vfs_lstat(aside, &stale) == 0 && stale.type == kind)
         vfs_unlink(aside);                  /* left by a run stopped right here */
     if (err == 0)
         err = vfs_rename(to, aside);
@@ -436,7 +442,7 @@ static int copy_one(struct job *j, const char *from, const char *to, uint64_t si
         if (err == 0 && memcmp(read_hash, disk_hash, SHA256_SIZE) != 0)
             err = -EPROTO;
     }
-    if (err == 0 && (err = put_in_place(part, to)) < 0 && dest_error(err))
+    if (err == 0 && (err = put_in_place(part, to, FILE_TYPE_FILE)) < 0 && dest_error(err))
         j->fatal = err;
     if (err < 0)
         vfs_unlink(part);
@@ -512,33 +518,80 @@ static void file(struct job *j, const char *from, const char *to, uint64_t size)
     note(j, from, why_text(err));
 }
 
-/* A symbolic link: the same link in DEST, never what it points to. */
+/* A link in DEST that points elsewhere: the new one is made as NAME.part,
+ * then put in its place (the older one kept if that fails). */
+static int relink(const char *target, const char *to, char *part)
+{
+    if ((size_t)ksnprintf(part, FILE_PATH_MAX, "%s.part", to) >= FILE_PATH_MAX)
+        return -ENAMETOOLONG;
+    struct file_info stale;
+    if (vfs_lstat(part, &stale) == 0) {
+        if (stale.type != FILE_TYPE_LINK)
+            return -EEXIST;
+        vfs_unlink(part);                   /* left by a run stopped right here */
+    }
+    int err = faults.relink_error != 0 ? faults.relink_error : vfs_symlink(target, part);
+    if (err == 0 && (err = put_in_place(part, to, FILE_TYPE_LINK)) < 0)
+        vfs_unlink(part);
+    return err;
+}
+
+/* A symbolic link: the same link in DEST, never what it points to. One
+ * there already pointing elsewhere is replaced (and listed). */
 static void link_one(struct job *j, const char *from, const char *to)
 {
-    char *target = kmalloc(FILE_PATH_MAX), *why = kmalloc(FILE_PATH_MAX + 64);
-    if (target == NULL || why == NULL) {
+    char *target = kmalloc(FILE_PATH_MAX), *old = kmalloc(FILE_PATH_MAX),
+         *why = kmalloc(FILE_PATH_MAX * 2 + 64);
+    if (target == NULL || old == NULL || why == NULL) {
         kfree(target);
+        kfree(old);
         kfree(why);
         j->links++;
         note(j, from, "a symbolic link: out of memory");
         return;
     }
+    bool replaced = false;
     int err = vfs_readlink(from, target);
     if (err >= 0) {
+        err = 0;
         struct file_info there;
-        err = vfs_lstat(to, &there) == 0 ? (there.type == FILE_TYPE_LINK ? 0 : -EEXIST)
-                                         : vfs_symlink(target, to);
+        if (vfs_lstat(to, &there) < 0) {
+            err = vfs_symlink(target, to);
+        } else if (there.type != FILE_TYPE_LINK) {
+            err = -EEXIST;
+        } else {
+            if (vfs_readlink(to, old) < 0)
+                strlcpy(old, "(a target that can't be read)", FILE_PATH_MAX);
+            else if (strcmp(old, target) == 0)
+                goto out;                   /* the same link: already there */
+            if ((err = relink(target, to, why)) == 0)
+                replaced = true;
+        }
     }
-    if (err < 0) {
+    if (replaced) {
+        j->relinked++;
+        ksnprintf(why, FILE_PATH_MAX * 2 + 64, "pointed to %s, now to %s (as in the source)",
+                  old, target);
+        if (j->shown < SHOWN_FAILURES)
+            kprintf("  replaced the link %s: %s\n", to, why);
+        j->shown++;
+        report_line(j, "replaced the link %s: %s\n", to, why);
+    } else if (err < 0) {
         j->links++;
         if (err == -EPERM)
-            ksnprintf(why, FILE_PATH_MAX + 64, "a symbolic link (to %s): this disk can't "
+            ksnprintf(why, FILE_PATH_MAX * 2 + 64, "a symbolic link (to %s): this disk can't "
                       "hold links", target);
+        else if (err == -EEXIST)
+            ksnprintf(why, FILE_PATH_MAX * 2 + 64, "a symbolic link (to %s): something that "
+                      "isn't a link has its name in the destination (left as it is)", target);
         else
-            ksnprintf(why, FILE_PATH_MAX + 64, "a symbolic link: %s", error_name(err));
+            ksnprintf(why, FILE_PATH_MAX * 2 + 64, "a symbolic link (to %s): %s", target,
+                      error_name(err));
         note(j, from, why);
     }
+out:
     kfree(target);
+    kfree(old);
     kfree(why);
 }
 
@@ -885,6 +938,9 @@ void cmd_recover(const char *args)
         kprintf(" (%lu too big for FAT32)", (unsigned long)j->too_big);
     if (j->links > 0)
         kprintf(" (%lu symbolic link%s)", (unsigned long)j->links, s_if(j->links));
+    if (j->relinked > 0)
+        kprintf(", %lu symbolic link%s replaced (%s pointed elsewhere)",
+                (unsigned long)j->relinked, s_if(j->relinked), j->relinked == 1 ? "it" : "they");
     kprintf(".\n");
     if (whole)
         kprintf("All of %s was listed and looked at.\n", from);
@@ -903,11 +959,11 @@ void cmd_recover(const char *args)
     else if (j->stopped)
         kprintf("Interrupted by Ctrl+C. 'recover %s%s %s' continues.\n",
                 partial ? "--partial " : "", typed_from, typed_into);
-    if (skipped + missed > 0) {
+    if (skipped + missed + j->relinked > 0) {
         int saved = j->fatal == -ENODEV ? -ENODEV : save_report(j, into);
         if (saved == 0)
-            kprintf("The list of what was skipped: %s/recover-report.txt%s\n",
-                    strcmp(into, "/") == 0 ? "" : into,
+            kprintf("The list of what was skipped%s: %s/recover-report.txt%s\n",
+                    j->relinked > 0 ? " or replaced" : "", strcmp(into, "/") == 0 ? "" : into,
                     j->report_full ? " (the first part of it: the list was too long)" : "");
         else
             kprintf("Report could not be saved (%s): recover-report.txt was not written; "
@@ -916,9 +972,9 @@ void cmd_recover(const char *args)
     }
     security_event(SECURITY_EVENT_RECOVERY, me.uid, 0, from,
                    "recover %s -> %s: %s, %lu copied, %lu already there, %lu skipped, "
-                   "%lu not listed", from, into, how, (unsigned long)j->done_files,
-                   (unsigned long)j->same_files, (unsigned long)skipped,
-                   (unsigned long)missed);
+                   "%lu not listed, %lu links replaced", from, into, how,
+                   (unsigned long)j->done_files, (unsigned long)j->same_files,
+                   (unsigned long)skipped, (unsigned long)missed, (unsigned long)j->relinked);
 out:
     if (j != NULL) {
         kfree(j->a);

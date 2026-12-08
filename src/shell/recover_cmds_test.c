@@ -571,3 +571,70 @@ KTEST(shell_recover_a_full_report_stays_in_its_buffer)
     vfs_rmdir(FILL);
     drop_disk(disk);
 }
+
+/* Links already in DEST: the same one is left; one pointing elsewhere is
+ * replaced (and said so); a file with a link's name is never touched; a
+ * replacement that fails keeps the older link. */
+#define LN "/tmp/ktrecln"
+
+static bool link_is(const char *path, const char *want)
+{
+    char target[FILE_PATH_MAX];
+    return vfs_readlink(path, target) >= 0 && strcmp(target, want) == 0;
+}
+
+KTEST(shell_recover_replaces_a_link_that_points_elsewhere)
+{
+    KCHECK_EQ(vfs_mkdir(LN), 0);
+    KCHECK_EQ(vfs_mkdir(LN "/src"), 0);
+    KCHECK_EQ(vfs_mkdir(LN "/dst"), 0);
+    KCHECK_EQ(vfs_mkdir(LN "/dst/src"), 0);
+    KCHECK_EQ(vfs_symlink("one", LN "/src/a"), 0);
+    KCHECK_EQ(vfs_symlink("same", LN "/src/b"), 0);
+    KCHECK_EQ(vfs_symlink("x", LN "/src/c"), 0);
+    KCHECK_EQ(vfs_symlink("two", LN "/dst/src/a"), 0);
+    KCHECK_EQ(vfs_symlink("same", LN "/dst/src/b"), 0);
+    put(LN "/dst/src/c", 10, 1);
+
+    /* Making it again fails: the older link stays, nothing left over. */
+    struct recover_faults f = { .relink_error = -EIO };
+    recover_test_faults(&f);
+    capture();
+    cmd_recover(LN "/src " LN "/dst");
+    recover_test_faults(NULL);
+    KCHECK(said("skipped " LN "/src/a: a symbolic link (to one): "));
+    KCHECK(link_is(LN "/dst/src/a", "two"));
+    struct file_info info;
+    KCHECK(vfs_lstat(LN "/dst/src/a.part", &info) < 0);
+    KCHECK(vfs_lstat(LN "/dst/src/a.old", &info) < 0);
+
+    capture();
+    cmd_recover(LN "/src " LN "/dst");
+    KCHECK(said("replaced the link " LN "/dst/src/a: pointed to two, now to one"));
+    KCHECK(strstr(said_text, "1 symbolic link replaced") != NULL);
+    KCHECK(strstr(said_text, "replaced the link " LN "/dst/src/b") == NULL);
+    KCHECK(strstr(said_text, LN "/src/c: a symbolic link (to x): something that isn't a "
+                             "link") != NULL);
+    KCHECK(strstr(said_text, "skipped or replaced: " LN "/dst/recover-report.txt") != NULL);
+    KCHECK(in_file(LN "/dst/recover-report.txt", "replaced the link " LN "/dst/src/a"));
+    KCHECK(link_is(LN "/dst/src/a", "one"));
+    KCHECK(link_is(LN "/dst/src/b", "same"));
+    KCHECK(vfs_lstat(LN "/dst/src/c", &info) == 0 && info.type == FILE_TYPE_FILE);
+    KCHECK(vfs_lstat(LN "/dst/src/a.part", &info) < 0);
+    KCHECK(vfs_lstat(LN "/dst/src/a.old", &info) < 0);
+
+    /* Again: nothing to replace. */
+    capture();
+    cmd_recover(LN "/src " LN "/dst");
+    KCHECK(said("0 already there"));
+    KCHECK(strstr(said_text, "replaced") == NULL);
+
+    const char *gone[] = { LN "/src/a", LN "/src/b", LN "/src/c", LN "/dst/src/a",
+                           LN "/dst/src/b", LN "/dst/src/c", LN "/dst/recover-report.txt" };
+    for (size_t i = 0; i < sizeof gone / sizeof gone[0]; i++)
+        vfs_unlink(gone[i]);
+    vfs_rmdir(LN "/dst/src");
+    vfs_rmdir(LN "/dst");
+    vfs_rmdir(LN "/src");
+    vfs_rmdir(LN);
+}
