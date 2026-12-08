@@ -9,6 +9,7 @@
  */
 #include "test/ktest.h"
 #include "proc/accounts.h"
+#include "proc/cred.h"
 #include "session/session.h"
 #include "fs/vfs.h"
 #include "lib/string.h"
@@ -101,6 +102,18 @@ KTEST(accounts_create_check_change_delete)
     KCHECK_EQ(account_check_password("ktalice", "wonder land", NULL), -EACCES);
     KCHECK_EQ(account_check_password("ktalice", "rabbit", NULL), 0);
     KCHECK_EQ(account_set_password("nosuchuser", "x"), -ENOENT);
+
+    /* The calls check who asks, not only the shell: another account
+     * makes and deletes nothing, and sets only its own password. */
+    struct cred before_cred = cred_set_current((struct cred){ alice, alice });
+    KCHECK_EQ(account_create("ktmallory", "x", NULL), -EPERM);
+    KCHECK_EQ(account_delete("ktbob"), -EPERM);
+    KCHECK_EQ(account_set_password("ktbob", "stolen"), -EPERM);
+    KCHECK_EQ(account_set_password("root", "stolen"), -EPERM);
+    KCHECK_EQ(account_set_password("ktalice", "rabbit"), 0);         /* her own */
+    cred_set_current(before_cred);
+    KCHECK_EQ(account_check_password("ktbob", "builder", NULL), 0);
+    KCHECK(!account_by_name("ktmallory", &e));
 
     /* Homes on FAT are owned by name, in any case. */
     KCHECK_EQ(account_home_owner("ktalice", 7), alice);

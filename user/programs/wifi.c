@@ -270,6 +270,12 @@ static int do_log(int argc, char **argv)
         return 1;
     }
     long n = save ? wifi_log_with_kernel(text, size) : wifi_log(text, size);
+    if (save && n == -EPERM) {
+        /* The kernel log is root's: the Wi-Fi log alone, then. */
+        printf("wifi: the kernel log is root's ('sudo wifi log save %s' adds it); "
+               "saving the Wi-Fi log only\n", argv[3]);
+        n = wifi_log(text, size);
+    }
     if (n < 0) {
         printf("wifi: %s\n", error_text((int)n));
         free(text);

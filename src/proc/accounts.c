@@ -570,8 +570,19 @@ int account_change_password(const char *name, const char *old_password,
     return (int)result;
 }
 
+/* The kernel's account calls check who asks themselves, not only the
+ * shell before them: only root makes and deletes accounts, and sets a
+ * password other than its own. */
+static bool caller_is_root(void)
+{
+    struct cred me = cred_current();
+    return cred_is_root(&me);
+}
+
 int account_create(const char *name, const char *password, uint32_t *uid_out)
 {
+    if (!caller_is_root())
+        return -EPERM;
     if (!account_name_valid(name) || !password_valid(password))
         return -EINVAL;
     struct account_svc_answer a;
@@ -585,6 +596,8 @@ int account_create(const char *name, const char *password, uint32_t *uid_out)
 
 int account_delete(const char *name)
 {
+    if (!caller_is_root())
+        return -EPERM;
     if (strcmp(name, "root") == 0)
         return -EPERM;
     struct account_svc_answer a;
@@ -596,6 +609,12 @@ int account_set_password(const char *name, const char *password)
 {
     if (!password_valid(password))
         return -EINVAL;
+    if (!caller_is_root()) {
+        struct account_svc_entry e;
+        struct cred me = cred_current();
+        if (!directory_get(name, &e) || e.uid != me.uid)
+            return -EPERM;
+    }
     struct account_svc_answer a;
     int64_t result = ask_simple(ACCOUNT_REQ_SET, name, password, NULL, &a);
     return result == -ENAMETOOLONG ? -ENOENT : (int)result;

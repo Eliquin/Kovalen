@@ -797,8 +797,9 @@ static int64_t wifi_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
         if (a3 & ~(uint64_t)NET_WIFI_LOG_WITH_KERNEL)
             return -EINVAL;
         /* The whole kernel log tells a lot about the machine (accounts,
-         * disks, addresses): only for whoever may change the Wi-Fi. */
-        if (a3 && !may_change_wifi())
+         * disks, addresses): root only, as HWINFO_LOG and `log`. */
+        struct cred me = cred_current();
+        if (a3 && !cred_is_root(&me))
             return -EPERM;
         /* The Wi-Fi log alone names this machine's MAC address and the
          * networks it joined and saw, which NET_INFO hides from others
