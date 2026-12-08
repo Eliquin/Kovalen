@@ -188,9 +188,12 @@ never reused, even if its call is removed.
 | 79 | was held for frame pacing and the window list, not needed (they are window protocol messages, and `display_info.refresh_mhz` in `SYS_DISPLAY_INFO`): released, never used | free |
 | 80 | was held for the second foundation wave's sound mixer, not needed (the mixer is operations 6-14 of `SYS_AUDIO`): released, never used | free |
 | 81 | `SYS_HWINFO` - read-only hardware inventory and sensors for the System Monitor: processor temperatures, clocks, voltage, power, throttling; SMBIOS; PCI and USB devices; disk health; every interrupt source (`HWINFO_INTERRUPTS` version 2: name, kind, vector, CPU, count); the kernel watchdog's counts and events (`HWINFO_WATCHDOG`); every driver built in with its state, devices and failures (`HWINFO_DRIVERS`, Foundation 2 item 6) (owner's request, December 2026). Versioned answers (header with size and version; a program asking with an older, shorter structure gets the older version number), only reads; serials, UUIDs and the kernel log for root only (`src/abi/hwinfo.h`, `src/proc/syscall_hwinfo.c`) | in use |
-| 82 | `SYS_LINK` - symbolic and hard links: create a symbolic link, read one, create a hard link, stat without following (`src/abi/file.h`; Stage F step 1, December 2026) | reserved |
-| 83 | `SYS_LOCK` - advisory file locks: whole-file shared/exclusive and byte ranges, held by an open file, waiting with a timeout (`src/abi/file.h`; Stage F step 1, December 2026) | reserved |
-| 84+ | free - reserve here first | |
+| 82 | `SYS_PROCESS` - process handles, service groups, spawning for services (`src/abi/process.h`, docs/SERVICES.md) | in use |
+| 83 | `SYS_INIT` - the calls only process 1 (initk) may make (`src/abi/process.h`) | in use |
+| 84 | `SYS_SESSION` - what the session manager (sessionk) asks the kernel (`src/abi/session.h`) | in use |
+| 85 | `SYS_LINK` - symbolic and hard links: create a symbolic link, read one, create a hard link, stat without following (`src/abi/file.h`; Stage F step 1, December 2026) | reserved |
+| 86 | `SYS_LOCK` - advisory file locks: whole-file shared/exclusive and byte ranges, held by an open file, waiting with a timeout (`src/abi/file.h`; Stage F step 1, December 2026) | reserved |
+| 87+ | free - reserve here first | |
 
 v0.2 also reserves: `SYS_NET` operations 48-63 for the firewall (S6).
 Kernel object type 8 is threads (K1, in use: `KOBJECT_THREAD`). (Type 9 was reserved for the
