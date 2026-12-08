@@ -1372,6 +1372,15 @@ model with SMEP/SMAP/UMIP (when KVM isn't available), or `TEST_SMP=4` to give
 the machine 4 processors (they really run at the same time: QEMU uses one
 host thread per processor).
 
+`make test` runs every part below and takes about 23 minutes without
+KVM. While working, `make test-quick` runs only the parts that cover what
+changed since the last full `make test` that passed (it records that
+commit in `build/last-full-test`): the kernel tests always, and an
+end-to-end script only when a path it covers changed (`tests/quick-test.sh`
+lists the rules; a change to the kernel's core or to the test scripts runs
+everything, documents alone run nothing). `QUICK_LIST=1 make test-quick`
+shows what it would run. A release ISO still needs the full `make test`.
+
 `make test` boots the test ISO twice: on a plain PC (`make test-plain`),
 and on a q35 machine with an Intel IOMMU and QEMU's `edu` test device
 (`make test-iommu`). The second run proves that every driver still works

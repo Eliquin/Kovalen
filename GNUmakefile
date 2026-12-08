@@ -681,6 +681,18 @@ test-early-fault: build/kovalen-early-fault.iso
 	tests/early-fault-test.sh build/kovalen-early-fault.iso
 test: test-early-fault
 
+# The parts of `make test` that cover what changed since the last full
+# test that passed (tests/quick-test.sh): for work in progress and merges.
+# A release ISO still needs the full `make test`, which records the commit
+# it passed on in build/last-full-test (the recipe runs only after every
+# part passed). QUICK_LIST=1 only shows what would run.
+test-quick:
+	tests/quick-test.sh
+.PHONY: test-quick
+test:
+	@mkdir -p build && git rev-parse HEAD > build/last-full-test && \
+	  echo "==> make test passed on $$(git rev-parse --short HEAD); recorded for make test-quick"
+
 # The Foundation's exit check with a file bigger than RAM: the stress
 # test (src/proc/stress_test.c) with a 1200 MiB disk labelled STRESS for
 # its 1 GB file. Slow on an emulated processor; not part of `make test`,
