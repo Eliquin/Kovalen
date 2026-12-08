@@ -44,6 +44,7 @@
 #define ENAMETOOLONG 36 /* a name is too long                               */
 #define ENOSYS   38     /* function not implemented / unsupported           */
 #define EDEADLK  35     /* waiting would wait for itself                    */
+#define ENOLCK   37     /* too many file locks (abi/file.h, FILE LOCKS)     */
 #define ENOTEMPTY 39    /* directory not empty                              */
 #define ENOTSOCK 88     /* not a socket                                     */
 #define ENODATA  61     /* it exists, but has no data of that kind (DNS)    */

@@ -281,6 +281,9 @@ struct process {
     struct wait_queue  child_waiters;
     /* K14: bytes through its file and socket calls (PROCESS_IO_*), atomic. */
     uint64_t           io_bytes[4];
+    /* File lock records charged to it (fs/lock.c, under that file's lock
+     * table lock; each record holds a reference to the process). */
+    uint32_t           file_locks;
     /* Its console when it runs in a terminal window (proc/terminal.h),
      * else NULL (the real console). Inherited at spawn - from the parent,
      * or from the kernel thread that starts it (a terminal's shell) - and

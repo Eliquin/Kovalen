@@ -61,6 +61,7 @@ static inline const char *error_name(int err)
     case EHOSTUNREACH: return "host unreachable";
     case EHOSTDOWN: return "the service is not running";
     case EDEADLK: return "would wait for itself";
+    case ENOLCK: return "too many file locks";
     case EADDRINUSE: return "address already in use";
     case EADDRNOTAVAIL: return "address not available";
     case ECONNABORTED: return "connection aborted";

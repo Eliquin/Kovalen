@@ -37,7 +37,9 @@
  * whose reader is gone sends it), SIGNAL_ACTION never touches SIGPIPE
  * or SIGCHLD, SIGNAL_SEND / SEND_THREAD send only signal 0 or go to an
  * id that does not exist, and SIGNAL_SUSPEND (waits) and SIGNAL_RETURN
- * (no handler is running) are left out.
+ * (no handler is running) are left out. File locks (SYS_LOCK) wait at
+ * most 2 ms: a timeout of 0 would wait for ever behind a lock the
+ * fuzzer itself took through another handle.
  * suspending itself is refused). SYS_MEMORY (shape_memory) may only
  * change a scratch mapping made at the start, or name addresses that
  * are bad anyway (the kernel's, non-canonical, the program's own code,
@@ -505,6 +507,14 @@ int main(int argc, char **argv)
                 a[0] = PROCESS_GROUP_COUNT;
             if (a[0] == PROCESS_OPEN && below(2) == 0)
                 a[1] = below(64);                       /* a pid that may exist */
+            break;
+        case SYS_LOCK:                               /* file locks: a wait never lasts */
+            if (below(2) == 0)
+                a[0] = below(4);                    /* mostly real operations */
+            if (below(2) == 0)
+                a[1] = below(16);                   /* a handle that may be a file */
+            if (a[0] == FILE_LOCK_WAIT)
+                a[3] = 1 + below(2);                /* 1-2 ms, never 0 (no limit) */
             break;
         case SYS_PIPE:
             if (below(2) == 0)

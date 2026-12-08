@@ -260,7 +260,7 @@ Features:
 - File metadata.
   <sub>✅ Owner, permissions, sizes, times (owner and permissions kept in a side store on FAT).</sub>
 - File locking.
-  <sub>⬜</sub>
+  <sub>✅ Advisory locks (`SYS_LOCK`): shared and exclusive, whole files or byte ranges, held by an open file as Linux's OFD locks and flock() are (not classic POSIX locks); try, wait with a timeout (Ctrl+C ends it), ask who holds one; deadlocks found; capped per program and in all. On every file system, read-only ones included (shared locks). What musl's `fcntl` locks and SQLite need.</sub>
 - Symbolic links.
   <sub>⬜ FAT has none; with ext4.</sub>
 - Mount and unmount operations.

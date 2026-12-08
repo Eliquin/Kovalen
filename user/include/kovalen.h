@@ -241,6 +241,38 @@ static inline int chdir(const char *path)
 static inline long getcwd(char *buffer, size_t capacity)
 { return syscall2(SYS_GETCWD, buffer, capacity); }
 
+/* File locks (abi/file.h, FILE LOCKS): advisory, held by the OPEN (this
+ * handle and its copies) until unlocked or closed. type FILE_LOCK_SHARED
+ * (needs FILE_READ) or FILE_LOCK_EXCLUSIVE (needs FILE_WRITE); bytes
+ * [start, start + length), length 0 = to the end and beyond, so (0, 0) is
+ * the whole file, as flock() locks it. */
+static inline int file_lock_call(uint32_t op, int handle, struct file_lock *lock,
+                                 uint64_t timeout_ms)
+{ return (int)syscall4(SYS_LOCK, op, (uint64_t)handle, lock, timeout_ms); }
+/* At once, or -EAGAIN if another open holds a lock in the way. */
+static inline int file_lock_try(int handle, uint32_t type, uint64_t start, uint64_t length)
+{
+    struct file_lock lock = { type, 0, start, length, 0 };
+    return file_lock_call(FILE_LOCK_TRY, handle, &lock, 0);
+}
+/* Wait for it, at most timeout_ms (0: as long as it takes): -ETIMEDOUT,
+ * -EINTR (a signal, Ctrl+C), -EDEADLK. */
+static inline int file_lock_wait(int handle, uint32_t type, uint64_t start, uint64_t length,
+                                 uint64_t timeout_ms)
+{
+    struct file_lock lock = { type, 0, start, length, 0 };
+    return file_lock_call(FILE_LOCK_WAIT, handle, &lock, timeout_ms);
+}
+static inline int file_unlock(int handle, uint64_t start, uint64_t length)
+{
+    struct file_lock lock = { FILE_LOCK_UNLOCK, 0, start, length, 0 };
+    return file_lock_call(FILE_LOCK_TRY, handle, &lock, 0);
+}
+/* Who would stop *lock (type, start, length set)? Fills in that lock and
+ * its holder's pid, or sets type to FILE_LOCK_UNLOCK. */
+static inline int file_lock_query(int handle, struct file_lock *lock)
+{ return file_lock_call(FILE_LOCK_QUERY, handle, lock, 0); }
+
 /* ---------------------------------------------------------------------------
  * Permissions and accounts (abi/file.h has the mode bits)
  * Every file has an owner (uid), a group (gid) and a mode: rwx for the

@@ -9,6 +9,7 @@
  * freed under its feet.
  */
 #include "fs/vfs.h"
+#include "fs/lock.h"
 #include "mm/page_cache.h"
 #include "block/block.h"
 #include "proc/cred.h"
@@ -521,6 +522,8 @@ int vfs_unmount(const char *path)
     if (fs == NULL)
         return err;
 
+    /* No open files, so no file locks: each is held by an open. */
+    KASSERT(vfs_lock_count(fs) == 0);
     mutex_lock(&fs->lock);
     fs->ops->unmount(fs);
     mutex_unlock(&fs->lock);
@@ -728,6 +731,8 @@ static void file_destroy(struct kobject *object)
 {
     struct vfs_file *file = vfs_file_from_object(object);
     struct filesystem *fs = file->fs;
+    /* Its file locks go with the open (fs/lock.h), waking their waiters. */
+    vfs_lock_release_file(file);
     if (file->write_access)
         write_access_drop(file, +1);
     /* The last handle to this open is gone: what shared mappings of the
