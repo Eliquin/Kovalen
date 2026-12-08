@@ -616,6 +616,12 @@ static void test_shell_text(void)
     CHECK_EQ(PROMPT("alice@kovalen> "), PROMPT_SHELL);
     CHECK_EQ(PROMPT("say x y@kovalen> "), PROMPT_NONE);     /* not a name before it */
     CHECK_EQ(PROMPT("@kovalen> "), PROMPT_NONE);            /* no name at all */
+    /* With the working directory, as the shell shows it now. */
+    CHECK_EQ(PROMPT("Welcome\nroot@kovalen:/# "), PROMPT_SHELL);
+    CHECK_EQ(PROMPT("alice@kovalen:/home/alice> "), PROMPT_SHELL);
+    CHECK_EQ(PROMPT("alice@kovalen:/my docs> "), PROMPT_SHELL);
+    CHECK_EQ(PROMPT("alice@kovalen:home> "), PROMPT_NONE);  /* not a path */
+    CHECK_EQ(PROMPT("x alice@kovalen:/> "), PROMPT_NONE);
     CHECK_EQ(PROMPT("Current password: "), PROMPT_CURRENT);
     CHECK_EQ(PROMPT("root's password: "), PROMPT_ADMIN);
     CHECK_EQ(PROMPT("alice's password: "), PROMPT_OTHER);
@@ -639,6 +645,13 @@ static void test_shell_text(void)
     t = "root@kovalen# keymap de\nKeyboard layout: de (German (QWERTZ))\nroot@kovalen# ";
     transcript_answer(t, strlen(t), answer, 12);    /* cut to the buffer */
     CHECK_STR(answer, "Keyboard la");
+    t = "alice@kovalen:/home/alice> passwd\nCurrent password: \nWrong password.\n\n"
+        "alice@kovalen:/home/alice> ";
+    transcript_answer(t, strlen(t), answer, sizeof answer);
+    CHECK_STR(answer, "Wrong password.");
+    t = "root@kovalen:/# true\nroot@kovalen:/# ";
+    transcript_answer(t, strlen(t), answer, sizeof answer);
+    CHECK_STR(answer, "");
 }
 
 /* `info`'s output, as the hidden shell gets it. */

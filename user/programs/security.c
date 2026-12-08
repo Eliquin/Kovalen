@@ -201,6 +201,7 @@ int main(int argc, char **argv)
             printf("security report: %s\n", error_name(err));
             return 1;
         }
+        printf("Added to the security log.\n");
         return 0;
     }
     return usage();

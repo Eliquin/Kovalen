@@ -164,7 +164,8 @@ static int control(uint32_t op, const char *verb, const char *name)
                 printf(" (or boot with %s=off)", name);
             printf("\n");
         } else {
-            printf("service: only root may %s a service\n", verb);
+            printf("service: only root may %s a service (try 'sudo service %s %s')\n", verb,
+                   verb, name);
         }
         return EXIT_FAILED;
     case -ENOENT:
