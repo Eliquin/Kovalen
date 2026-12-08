@@ -607,10 +607,90 @@ static bool kernel_matches(const char *filter)
     return contains(name, sizeof name - 1, filter, flen);
 }
 
+/* ------------------------------------------------- the kernel's threads -- */
+
+size_t kthreads_build(const struct kernel_thread_entry *in, size_t n, struct kthread_row *out,
+                      size_t max)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < n && count < max; i++) {
+        const struct kernel_thread_entry *e = &in[i];
+        size_t length = strnlen(e->name, sizeof e->name);
+        if (length == 0 || length >= sizeof e->name)
+            continue;                   /* no name, or one without its end */
+        struct kthread_row *r = &out[count++];
+        memset(r, 0, sizeof *r);
+        r->id = e->id;
+        memcpy(r->name, e->name, length);
+        for (size_t k = 0; k < length; k++)     /* nothing that moves the cursor */
+            if ((unsigned char)r->name[k] < 0x20 || r->name[k] == 0x7f)
+                r->name[k] = '?';
+        r->cpu_ns = e->cpu_ns;
+        r->cpu = e->state == KERNEL_THREAD_RUNNING ? e->cpu : -1;
+        r->state = e->state;
+        r->flags = e->flags;
+    }
+    return count;
+}
+
+void kthreads_compute_cpu(struct kthread_row *rows, size_t count, const struct kthread_row *old,
+                          size_t old_count, uint64_t elapsed_ms, uint32_t cpus)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (old == NULL) {
+            rows[i].cpu_permille = 0;   /* no interval to measure over */
+            continue;
+        }
+        uint64_t before = 0;            /* not there before: made since */
+        for (size_t j = 0; j < old_count; j++)
+            if (old[j].id == rows[i].id) {
+                before = old[j].cpu_ns;
+                break;
+            }
+        uint64_t used_ns = rows[i].cpu_ns >= before ? rows[i].cpu_ns - before : 0;
+        rows[i].cpu_permille = process_cpu_permille(used_ns / 1000000, elapsed_ms, cpus);
+    }
+}
+
+const char *kthread_state_text(const struct kthread_row *row)
+{
+    switch (row->state) {
+    case KERNEL_THREAD_RUNNING: return "Running";
+    case KERNEL_THREAD_READY:   return "Ready";
+    case KERNEL_THREAD_WAITING:
+        return (row->flags & KERNEL_THREAD_IDLE_WAIT) ? "Idle" : "Waiting";
+    default:                    return "?";
+    }
+}
+
+static bool kthread_matches(const struct kthread_row *k, const char *filter)
+{
+    size_t flen = filter != NULL ? strnlen(filter, FILTER_MAX) : 0;
+    return flen == 0 || contains(k->name, strnlen(k->name, sizeof k->name), filter, flen);
+}
+
+/* Is a before b in the view? (The sort's key where it means something for
+ * a kernel thread; the order they were made otherwise, and on a tie.) */
+static bool kthread_before(const struct kthread_row *a, const struct kthread_row *b,
+                           enum column key, bool descending)
+{
+    int c = 0;
+    if (key == COLUMN_CPU)
+        c = a->cpu_permille < b->cpu_permille ? -1 : a->cpu_permille > b->cpu_permille;
+    else if (key == COLUMN_CPU_TIME)
+        c = a->cpu_ns < b->cpu_ns ? -1 : a->cpu_ns > b->cpu_ns;
+    else if (key == COLUMN_NAME)
+        c = strcmp(a->name, b->name);
+    if (c != 0)
+        return descending ? c > 0 : c < 0;
+    return a->id < b->id;
+}
+
 size_t build_grouped_view(const struct proc_row *rows, size_t count, const char *filter,
                           enum column key, bool descending, uint32_t our_uid,
-                          unsigned collapsed, bool kernel_line, uint16_t *view,
-                          size_t counts[GROUP_COUNT])
+                          unsigned collapsed, bool kernel_line,
+                          const struct kthread_row *kthreads, size_t kthread_count,
+                          uint16_t *view, size_t counts[GROUP_COUNT])
 {
     /* The sorted rows once; then each group takes its own in that order,
      * so sorting is the same within every group as without groups. */
@@ -619,7 +699,26 @@ size_t build_grouped_view(const struct proc_row *rows, size_t count, const char 
     size_t in[GROUP_COUNT] = { 0 };
     for (size_t i = 0; i < n; i++)
         in[process_group(&rows[sorted[i]], our_uid)]++;
-    bool kernel = kernel_line && kernel_matches(filter);
+
+    /* The kernel's threads that show, sorted (insertion: a few dozen). */
+    static uint16_t threads[KTHREAD_ROWS_MAX];
+    size_t shown = 0;
+    bool kernel_named = kernel_line && kernel_matches(filter);
+    if (kthreads == NULL || kthread_count > KTHREAD_ROWS_MAX)
+        kthread_count = kthreads == NULL ? 0 : KTHREAD_ROWS_MAX;
+    for (size_t k = 0; kernel_line && k < kthread_count; k++) {
+        if (!kernel_named && !kthread_matches(&kthreads[k], filter))
+            continue;
+        size_t at = shown++;
+        while (at > 0 && kthread_before(&kthreads[k], &kthreads[threads[at - 1]], key,
+                                        descending)) {
+            threads[at] = threads[at - 1];
+            at--;
+        }
+        threads[at] = (uint16_t)k;
+    }
+    bool kernel = kernel_named || shown > 0;
+
     size_t out = 0;
     for (int g = 0; g < GROUP_COUNT; g++) {
         size_t members = in[g] + (g == GROUP_SYSTEM && kernel ? 1 : 0);
@@ -630,8 +729,11 @@ size_t build_grouped_view(const struct proc_row *rows, size_t count, const char 
         view[out++] = VIEW_HEADER(g);
         if (collapsed & (1u << g))
             continue;
-        if (g == GROUP_SYSTEM && kernel)
+        if (g == GROUP_SYSTEM && kernel) {
             view[out++] = VIEW_KERNEL;
+            for (size_t k = 0; k < shown; k++)
+                view[out++] = VIEW_KTHREAD(threads[k]);
+        }
         for (size_t i = 0; i < n; i++)
             if (process_group(&rows[sorted[i]], our_uid) == (enum proc_group)g)
                 view[out++] = sorted[i];
@@ -640,8 +742,8 @@ size_t build_grouped_view(const struct proc_row *rows, size_t count, const char 
 }
 
 void kernel_line_compute(const struct proc_row *rows, size_t count, uint32_t total_permille,
-                         uint64_t all_threads, const struct memory_stats *memory,
-                         struct kernel_line *out)
+                         uint64_t all_threads, long kernel_threads,
+                         const struct memory_stats *memory, struct kernel_line *out)
 {
     uint32_t programs = 0;
     uint64_t threads = 0;
@@ -654,7 +756,10 @@ void kernel_line_compute(const struct proc_row *rows, size_t count, uint32_t tot
     out->cpu_permille = total_permille > programs ? total_permille - programs : 0;
     if (out->cpu_permille > PERMILLE_MAX)
         out->cpu_permille = PERMILLE_MAX;
-    out->threads = all_threads > threads ? (uint32_t)(all_threads - threads) : 0;
+    if (kernel_threads >= 0)
+        out->threads = (uint32_t)kernel_threads;    /* as many as its rows */
+    else
+        out->threads = all_threads > threads ? (uint32_t)(all_threads - threads) : 0;
     out->memory_bytes = memory != NULL ? memory->kernel_heap + memory->page_tables : 0;
 }
 

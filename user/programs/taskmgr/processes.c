@@ -150,11 +150,14 @@ void processes_refresh_view(void)
 {
     const struct monitor *m = &app.monitor;
     kernel_line_compute(m->rows, m->row_count, m->total_permille, m->sched.threads,
+                        m->kthreads_known ? (long)m->kthread_count : -1,
                         m->have_memory_stats ? &m->memory : NULL, &app.kernel);
     if (app.grouped)
         app.view_count = build_grouped_view(m->rows, m->row_count, app.filter, app.sort_key,
                                             app.sort_descending, app.our_uid, app.collapsed,
-                                            m->sched.threads > 0, app.view, NULL);
+                                            m->sched.threads > 0,
+                                            m->kthreads_known ? m->kthreads : NULL,
+                                            m->kthread_count, app.view, NULL);
     else
         app.view_count = build_view(m->rows, m->row_count, app.filter, app.sort_key,
                                     app.sort_descending, app.view);
@@ -382,12 +385,56 @@ static void draw_kernel_line(struct gfx_surface *s, const struct table *t, int32
     }
 }
 
+/* One of the kernel's threads (K145), indented under the kernel's line:
+ * its name, state and CPU; nothing to end or select. */
+static void draw_kthread_row(struct gfx_surface *s, const struct table *t,
+                             const struct kthread_row *k, int32_t y)
+{
+    if (k->state == KERNEL_THREAD_RUNNING || k->cpu_permille > 0)
+        heat_chip(s, t, COLUMN_CPU, y, k->cpu_permille * 3 / 2);
+    char text[64];
+    for (int c = 0; c < COLUMN_COUNT; c++) {
+        if (t->col_w[c] == 0)
+            continue;
+        struct gfx_rect cell = gfx_rect_make(t->col_x[c] + CELL_PAD, y,
+                                             t->col_w[c] - 2 * CELL_PAD, ROW_HEIGHT);
+        text[0] = '\0';
+        switch ((enum column)c) {
+        case COLUMN_NAME:
+            cell.x += 66;               /* under the kernel's name */
+            cell.w -= 66;
+            strlcpy(text, k->name, sizeof text);
+            break;
+        case COLUMN_STATUS:   strlcpy(text, kthread_state_text(k), sizeof text); break;
+        case COLUMN_USER:     strlcpy(text, "root", sizeof text); break;
+        case COLUMN_CPU:      format_permille(k->cpu_permille, text, sizeof text); break;
+        case COLUMN_CPU_TIME: format_cpu_time(k->cpu_ns / 1000000, text, sizeof text); break;
+        case COLUMN_THREADS:  strlcpy(text, "1", sizeof text); break;
+        case COLUMN_PID:      strlcpy(text, "-", sizeof text); break;
+        default: break;
+        }
+        bool quiet = c != COLUMN_NAME && c != COLUMN_CPU;
+        gfx_draw_text_in(s, fonts.normal, cell, text,
+                         column_info[c].numeric ? GFX_ALIGN_RIGHT : GFX_ALIGN_LEFT,
+                         quiet ? COLOR_TEXT_3 : COLOR_TEXT_2);
+    }
+}
+
 static void draw_row(struct gfx_surface *s, const struct table *t, size_t view_index,
                      int32_t y, const struct clock_now *now)
 {
     const struct monitor *m = &app.monitor;
     if (VIEW_IS_HEADER(app.view[view_index])) {
         draw_group_header(s, t, view_index, y);
+        return;
+    }
+    if (VIEW_IS_KTHREAD(app.view[view_index])) {
+        size_t k = VIEW_KTHREAD_INDEX(app.view[view_index]);
+        if ((int)view_index == app.hover_row)
+            gfx_fill_round_rect(s, gfx_rect_make(t->rows.x + 2, y + 1, t->right - t->rows.x - 4,
+                                                 ROW_HEIGHT - 2), 6, COLOR_HOVER);
+        if (k < m->kthread_count)
+            draw_kthread_row(s, t, &m->kthreads[k], y);
         return;
     }
     if (app.view[view_index] == VIEW_KERNEL) {
@@ -544,19 +591,33 @@ void processes_menu_anchor(const struct layout *l, int32_t *x, int32_t *y)
 /* --------------------------------------------------------------- input -- */
 
 /* Put the keyboard on item i: a program (selected) or a group header
- * (focused, nothing selected). The kernel's line can't be: it is passed
- * over in the direction of travel. */
+ * (focused, nothing selected). The kernel's line and its threads can't
+ * be: they are passed over in the direction of travel (or the other way,
+ * when nothing selectable is left that way). */
+static bool selectable(size_t i)
+{
+    return VIEW_IS_ROW(app.view[i]) || VIEW_IS_HEADER(app.view[i]);
+}
+
 static void select_index_toward(size_t i, int direction)
 {
     if (app.view_count == 0)
         return;
     if (i >= app.view_count)
         i = app.view_count - 1;
-    if (app.view[i] == VIEW_KERNEL) {
-        if (direction >= 0 && i + 1 < app.view_count)
+    size_t start = i;
+    if (direction >= 0) {
+        while (!selectable(i) && i + 1 < app.view_count)
             i++;
-        else if (i > 0)
+        while (!selectable(i) && i > 0)
             i--;
+    } else {
+        while (!selectable(i) && i > 0)
+            i--;
+        if (!selectable(i))
+            i = start;
+        while (!selectable(i) && i + 1 < app.view_count)
+            i++;
     }
     const struct proc_row *r = row_at(i);
     if (r != NULL) {
@@ -803,4 +864,63 @@ bool processes_key(const struct layout *l, const struct input_event *e)
     default:
         return false;
     }
+}
+
+/* ----------------------------------------------------- without a window -- */
+
+/*
+ * `taskmgr --kernel-threads` (K145): the rows the Processes page shows
+ * under the kernel's line, as text - two samples half a second apart, so
+ * the CPU column means what it does on the page. Exit 0 when there is at
+ * least one named row and the kernel's line counts as many threads as
+ * there are rows; 1 otherwise (or when the kernel can't list them).
+ */
+int processes_kernel_threads_cli(void)
+{
+    static struct kernel_thread_entry raw[KTHREAD_ROWS_MAX];
+    static struct kthread_row before[KTHREAD_ROWS_MAX], rows[KTHREAD_ROWS_MAX];
+    static uint16_t view[VIEW_MAX];
+    long n = kernel_threads(raw, KTHREAD_ROWS_MAX);
+    if (n < 0) {
+        printf("taskmgr: the kernel can't list its threads: %s\n", error_name((int)n));
+        return 1;
+    }
+    size_t old = kthreads_build(raw, (size_t)n > KTHREAD_ROWS_MAX ? KTHREAD_ROWS_MAX : (size_t)n,
+                                before, KTHREAD_ROWS_MAX);
+    uint64_t t0 = uptime_ms();
+    sleep_ms(500);
+    n = kernel_threads(raw, KTHREAD_ROWS_MAX);
+    if (n < 0) {
+        printf("taskmgr: the kernel can't list its threads: %s\n", error_name((int)n));
+        return 1;
+    }
+    size_t count = kthreads_build(raw, (size_t)n > KTHREAD_ROWS_MAX ? KTHREAD_ROWS_MAX
+                                                                    : (size_t)n,
+                                  rows, KTHREAD_ROWS_MAX);
+    struct sched_summary sched;
+    memset(&sched, 0, sizeof sched);
+    stats_sched(&sched);
+    uint32_t cpus = sched.cpus > 0 ? sched.cpus : 1;
+    kthreads_compute_cpu(rows, count, before, old, uptime_ms() - t0, cpus);
+    struct kernel_line line;
+    kernel_line_compute(NULL, 0, 0, sched.threads, (long)count, NULL, &line);
+    size_t v = build_grouped_view(NULL, 0, "", COLUMN_CPU, true, UINT32_MAX, 0, true, rows,
+                                  count, view, NULL);
+    printf("Kernel: %u threads\n", line.threads);
+    size_t shown = 0;
+    bool coarse = false;
+    for (size_t i = 0; i < v; i++) {
+        if (!VIEW_IS_KTHREAD(view[i]) || VIEW_KTHREAD_INDEX(view[i]) >= count)
+            continue;
+        const struct kthread_row *k = &rows[VIEW_KTHREAD_INDEX(view[i])];
+        char cpu[16], time[32];
+        format_permille(k->cpu_permille, cpu, sizeof cpu);
+        format_cpu_time(k->cpu_ns / 1000000, time, sizeof time);
+        printf("    %-24s %-8s %6s %12s\n", k->name, kthread_state_text(k), cpu, time);
+        coarse = coarse || (k->flags & KERNEL_THREAD_COARSE);
+        shown++;
+    }
+    if (coarse)
+        printf("(not root: CPU time in 100 ms steps)\n");
+    return shown > 0 && shown == count && line.threads == count ? 0 : 1;
 }

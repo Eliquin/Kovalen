@@ -894,7 +894,8 @@ static void test_groups(void)
     rows[6] = group_row(11, "files", 1000, 0, 20);
     static uint16_t view[VIEW_MAX];
     size_t counts[GROUP_COUNT];
-    size_t n = build_grouped_view(rows, 7, "", COLUMN_CPU, true, 1000, 0, true, view, counts);
+    size_t n = build_grouped_view(rows, 7, "", COLUMN_CPU, true, 1000, 0, true, NULL, 0, view,
+                                  counts);
     /* Yours: header, spin (300), notepad (20), files (20: pid order kept);
      * Kovalen: header, kernel, netk, login, initk; others: header, paint. */
     CHECK_EQ(n, 11);
@@ -916,7 +917,8 @@ static void test_groups(void)
     CHECK(VIEW_IS_HEADER(view[4]) && !VIEW_IS_HEADER(view[5]) && !VIEW_IS_HEADER(view[1]));
     CHECK_EQ(VIEW_GROUP(view[9]), GROUP_OTHER);
     /* Ascending by name within the groups. */
-    n = build_grouped_view(rows, 7, "", COLUMN_NAME, false, 1000, 0, false, view, NULL);
+    n = build_grouped_view(rows, 7, "", COLUMN_NAME, false, 1000, 0, false, NULL, 0, view,
+                           NULL);
     CHECK_EQ(n, 10);
     CHECK_EQ(view[1], 6);                       /* files, notepad, spin */
     CHECK_EQ(view[2], 3);
@@ -925,6 +927,7 @@ static void test_groups(void)
     CHECK_EQ(view[5], 0);                       /* initk, login, netk: no kernel line */
     /* Folding Kovalen keeps its header only; the others are untouched. */
     n = build_grouped_view(rows, 7, "", COLUMN_PID, false, 1000, 1u << GROUP_SYSTEM, true,
+                           NULL, 0,
                            view, counts);
     CHECK_EQ(n, 7);
     CHECK_EQ(view[4], VIEW_HEADER(GROUP_SYSTEM));
@@ -932,17 +935,21 @@ static void test_groups(void)
     CHECK_EQ(counts[GROUP_SYSTEM], 4);         /* still counted while folded */
     /* A filter: groups without a match get no header; "kern" finds the
      * kernel's line. */
-    n = build_grouped_view(rows, 7, "pai", COLUMN_PID, false, 1000, 0, true, view, NULL);
+    n = build_grouped_view(rows, 7, "pai", COLUMN_PID, false, 1000, 0, true, NULL, 0, view,
+                           NULL);
     CHECK_EQ(n, 2);
     CHECK_EQ(view[0], VIEW_HEADER(GROUP_OTHER));
     CHECK_EQ(view[1], 4);
-    n = build_grouped_view(rows, 7, "KERN", COLUMN_PID, false, 1000, 0, true, view, NULL);
+    n = build_grouped_view(rows, 7, "KERN", COLUMN_PID, false, 1000, 0, true, NULL, 0, view,
+                           NULL);
     CHECK_EQ(n, 2);
     CHECK_EQ(view[1], VIEW_KERNEL);
-    CHECK_EQ(build_grouped_view(rows, 7, "zzz", COLUMN_PID, false, 1000, 0, true, view, NULL),
+    CHECK_EQ(build_grouped_view(rows, 7, "zzz", COLUMN_PID, false, 1000, 0, true, NULL, 0,
+                                view, NULL),
              0);
     /* Only one person: no "others" header at all. */
-    n = build_grouped_view(rows, 4, "", COLUMN_PID, false, 1000, 0, false, view, counts);
+    n = build_grouped_view(rows, 4, "", COLUMN_PID, false, 1000, 0, false, NULL, 0, view,
+                           counts);
     CHECK_EQ(counts[GROUP_OTHER], 0);
     for (size_t i = 0; i < n; i++)
         CHECK(view[i] != VIEW_HEADER(GROUP_OTHER));
@@ -953,14 +960,111 @@ static void test_groups(void)
     memset(&mem, 0, sizeof mem);
     mem.kernel_heap = 4u << 20;
     mem.page_tables = 1u << 20;
-    kernel_line_compute(rows, 7, 500, 20, &mem, &k);
+    kernel_line_compute(rows, 7, 500, 20, -1, &mem, &k);
     CHECK_EQ(k.cpu_permille, 500 - 400);
     CHECK_EQ(k.threads, 20 - 7);
     CHECK_EQ(k.memory_bytes, 5u << 20);
-    kernel_line_compute(rows, 7, 100, 3, NULL, &k);
+    kernel_line_compute(rows, 7, 100, 3, -1, NULL, &k);
     CHECK_EQ(k.cpu_permille, 0);                /* the programs' share was more */
     CHECK_EQ(k.threads, 0);
     CHECK_EQ(k.memory_bytes, 0);
+    /* With the kernel's threads listed (K145): as many as its rows. */
+    kernel_line_compute(rows, 7, 500, 20, 9, &mem, &k);
+    CHECK_EQ(k.threads, 9);
+    CHECK_EQ(k.cpu_permille, 500 - 400);
+}
+
+/* ------------------------------------------------- the kernel's threads -- */
+
+static void test_kernel_threads(void)
+{
+    /* What the kernel sends, checked as any input. */
+    static struct kernel_thread_entry in[5];
+    memset(in, 0, sizeof in);
+    in[0] = (struct kernel_thread_entry){ .id = 1, .name = "main", .cpu_ns = 2000000000ull,
+                                          .cpu = 0, .state = KERNEL_THREAD_RUNNING };
+    in[1] = (struct kernel_thread_entry){ .id = 4, .name = "blkflush", .cpu_ns = 50000000ull,
+                                          .cpu = 3, .state = KERNEL_THREAD_WAITING,
+                                          .flags = KERNEL_THREAD_IDLE_WAIT };
+    in[2] = (struct kernel_thread_entry){ .id = 6, .name = "", .state = KERNEL_THREAD_READY };
+    memset(in[3].name, 'x', sizeof in[3].name);         /* no end: left out */
+    in[3].id = 7;
+    in[4] = (struct kernel_thread_entry){ .id = 9, .name = "net\x1b[2J", .cpu_ns = 0,
+                                          .state = KERNEL_THREAD_READY };
+    static struct kthread_row now[8], before[8];
+    size_t n = kthreads_build(in, 5, now, 8);
+    CHECK_EQ(n, 3);
+    CHECK_STR(now[0].name, "main");
+    CHECK_STR(now[1].name, "blkflush");
+    CHECK_EQ(now[1].cpu, -1);                   /* only a running one has a CPU */
+    CHECK_STR(now[2].name, "net?[2J");          /* no escape reaches the screen */
+    CHECK_STR(kthread_state_text(&now[0]), "Running");
+    CHECK_STR(kthread_state_text(&now[1]), "Idle");
+    CHECK_STR(kthread_state_text(&now[2]), "Ready");
+    CHECK_EQ(kthreads_build(in, 5, now, 1), 1);     /* never more than max */
+
+    /* CPU: matched by id over 1 s on 2 processors. main used 500 ms more
+     * (25%); blkflush is new, so all its 50 ms count (2.5%). */
+    kthreads_build(in, 5, now, 8);
+    before[0] = now[0];
+    before[0].cpu_ns -= 500000000ull;
+    before[1] = now[2];                         /* another id: no match for blkflush */
+    kthreads_compute_cpu(now, 3, before, 2, 1000, 2);
+    CHECK_EQ(now[0].cpu_permille, 250);
+    CHECK_EQ(now[1].cpu_permille, 25);
+    CHECK_EQ(now[2].cpu_permille, 0);
+    kthreads_compute_cpu(now, 3, NULL, 0, 0, 2);    /* no previous sample */
+    CHECK_EQ(now[0].cpu_permille, 0);
+
+    /* In the view: under the kernel's line, sorted by CPU (descending),
+     * then found by their own names in a search. */
+    kthreads_build(in, 5, now, 8);
+    now[0].cpu_permille = 10;
+    now[1].cpu_permille = 300;
+    now[2].cpu_permille = 20;
+    static struct proc_row rows[2];
+    memset(rows, 0, sizeof rows);
+    rows[0] = group_row(1, "initk", 0, PROCESS_ENTRY_INIT, 0);
+    rows[1] = group_row(7, "notepad", 1000, 0, 20);
+    static uint16_t view[VIEW_MAX];
+    size_t counts[GROUP_COUNT];
+    size_t v = build_grouped_view(rows, 2, "", COLUMN_CPU, true, 1000, 0, true, now, 3, view,
+                                  counts);
+    /* Yours: header, notepad; Kovalen: header, kernel, blkflush, net, main, initk. */
+    CHECK_EQ(v, 8);
+    CHECK_EQ(view[2], VIEW_HEADER(GROUP_SYSTEM));
+    CHECK_EQ(view[3], VIEW_KERNEL);
+    CHECK_EQ(view[4], VIEW_KTHREAD(1));
+    CHECK_EQ(view[5], VIEW_KTHREAD(2));
+    CHECK_EQ(view[6], VIEW_KTHREAD(0));
+    CHECK_EQ(view[7], 0);
+    CHECK(VIEW_IS_KTHREAD(view[4]) && !VIEW_IS_KTHREAD(view[3]) && !VIEW_IS_ROW(view[4]) &&
+          !VIEW_IS_HEADER(view[4]) && !VIEW_IS_KTHREAD(view[2]) && !VIEW_IS_KTHREAD(view[7]));
+    CHECK_EQ(VIEW_KTHREAD_INDEX(view[5]), 2);
+    CHECK_EQ(counts[GROUP_SYSTEM], 2);         /* the threads are the kernel's line's */
+    /* By name, ascending. */
+    v = build_grouped_view(rows, 2, "", COLUMN_NAME, false, 1000, 0, true, now, 3, view, NULL);
+    CHECK_EQ(view[4], VIEW_KTHREAD(1));         /* blkflush, main, net */
+    CHECK_EQ(view[5], VIEW_KTHREAD(0));
+    CHECK_EQ(view[6], VIEW_KTHREAD(2));
+    /* A search for one thread: the kernel's line with only that thread. */
+    v = build_grouped_view(rows, 2, "flush", COLUMN_PID, false, 1000, 0, true, now, 3, view,
+                           NULL);
+    CHECK_EQ(v, 3);
+    CHECK_EQ(view[0], VIEW_HEADER(GROUP_SYSTEM));
+    CHECK_EQ(view[1], VIEW_KERNEL);
+    CHECK_EQ(view[2], VIEW_KTHREAD(1));
+    /* "kernel" finds them all; folded, none shows. */
+    v = build_grouped_view(rows, 2, "kernel", COLUMN_PID, false, 1000, 0, true, now, 3, view,
+                           NULL);
+    CHECK_EQ(v, 5);
+    v = build_grouped_view(rows, 2, "", COLUMN_PID, false, 1000, 1u << GROUP_SYSTEM, true, now,
+                           3, view, NULL);
+    CHECK_EQ(v, 3);
+    /* Without the kernel's line (an older kernel): no thread rows either. */
+    v = build_grouped_view(rows, 2, "", COLUMN_PID, false, 1000, 0, false, now, 3, view, NULL);
+    for (size_t i = 0; i < v; i++)
+        CHECK(!VIEW_IS_KTHREAD(view[i]) && view[i] != VIEW_KERNEL);
 }
 
 /* ----------------------------------------------------------- services -- */
@@ -1226,6 +1330,7 @@ int selftest_run(void)
     test_memory_composition();
     test_formatting();
     test_groups();
+    test_kernel_threads();
     test_services();
     test_startup();
     printf("taskmgr selftest: %s (%d checks, %d failed)\n", failures ? "FAILED" : "passed",

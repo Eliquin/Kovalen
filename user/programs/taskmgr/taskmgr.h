@@ -272,26 +272,67 @@ const char *group_key(enum proc_group group);
  * groups in the order above, each after a header item VIEW_HEADER(g);
  * a collapsed group (bit 1 << g of `collapsed`) keeps its header only.
  * Empty groups get no header. `kernel_line` adds VIEW_KERNEL first in the
- * Kovalen group (when it matches the filter: "kernel"). Sorting works
- * within each group. Returns how many items; `counts[g]` (may be NULL)
- * gets how many rows each group has, collapsed or not.
+ * Kovalen group, followed by one VIEW_KTHREAD(k) per kernel thread
+ * (kthreads[k], K145), in the sort's order where the key is the name, CPU
+ * or CPU time, else in the order they were made. The kernel's line shows
+ * when "Kernel" or one of its threads matches the filter; a thread shows
+ * when it or "Kernel" does. Sorting works within each group. Returns how
+ * many items; `counts[g]` (may be NULL) gets how many rows each group
+ * has, collapsed or not (the kernel's threads not counted).
  */
 #define VIEW_HEADER(g)     ((uint16_t)(0x8000u | (unsigned)(g)))
 #define VIEW_KERNEL        ((uint16_t)0x4000u)
+#define VIEW_KTHREAD(k)    ((uint16_t)(0x4001u + (unsigned)(k)))
 #define VIEW_IS_ROW(v)     ((v) < 0x4000u)
 #define VIEW_IS_HEADER(v)  (((v) & 0x8000u) != 0)
+#define VIEW_IS_KTHREAD(v) ((v) > 0x4000u && (v) < 0x8000u)
+#define VIEW_KTHREAD_INDEX(v) ((size_t)((v) - 0x4001u))
 #define VIEW_GROUP(v)      ((enum proc_group)((v) & 0xFFu))
-#define VIEW_MAX           (PROCESS_LIST_MAX + GROUP_COUNT + 1)
+
+/*
+ * K145: the kernel's own threads, one row each (SYS_STATS STATS_THREADS,
+ * abi/stats.h), under the kernel's line. A kernel thread is not a
+ * program: no pid, nothing to end, nothing to select. Its CPU share is
+ * from two samples, as a program's (kthreads_compute_cpu); for anyone
+ * but root the kernel gives CPU time in 100 ms steps, so a quiet thread
+ * shows 0 most of the time and a busy one about right.
+ */
+#define KTHREAD_ROWS_MAX   256
+struct kthread_row {
+    uint64_t id;
+    char     name[KERNEL_THREAD_NAME_MAX];
+    uint64_t cpu_ns;                /* all its life                          */
+    uint32_t cpu_permille;          /* share of the machine, last interval   */
+    int32_t  cpu;                   /* running on, -1                        */
+    uint8_t  state;                 /* KERNEL_THREAD_*                       */
+    uint8_t  flags;                 /* KERNEL_THREAD_IDLE_WAIT, _COARSE      */
+};
+/* The kernel's answer as rows: names checked (ending inside their field,
+ * nothing that moves the cursor), an unknown state kept as a number.
+ * Returns how many (at most max). */
+size_t kthreads_build(const struct kernel_thread_entry *in, size_t n, struct kthread_row *out,
+                      size_t max);
+/* cpu_permille of each row from the previous sample, matched by id (a
+ * thread missing before started since: all its time is new). */
+void kthreads_compute_cpu(struct kthread_row *rows, size_t count, const struct kthread_row *old,
+                          size_t old_count, uint64_t elapsed_ms, uint32_t cpus);
+/* "Running", "Ready", "Waiting", "Idle" (waits for work). */
+const char *kthread_state_text(const struct kthread_row *row);
+
+#define VIEW_MAX           (PROCESS_LIST_MAX + GROUP_COUNT + 1 + KTHREAD_ROWS_MAX)
 size_t build_grouped_view(const struct proc_row *rows, size_t count, const char *filter,
                           enum column key, bool descending, uint32_t our_uid,
-                          unsigned collapsed, bool kernel_line, uint16_t *view,
-                          size_t counts[GROUP_COUNT]);
+                          unsigned collapsed, bool kernel_line,
+                          const struct kthread_row *kthreads, size_t kthread_count,
+                          uint16_t *view, size_t counts[GROUP_COUNT]);
 
 /*
  * The kernel's own line: what the processor did that no program's time
  * accounts for (busy minus the programs' share, never below 0), the
- * kernel's threads (all threads minus the programs'), its heap and page
- * tables.
+ * kernel's threads, its heap and page tables. The threads: as many as
+ * the rows under it (`kernel_threads`, K145) when the kernel listed them;
+ * else (kernel_threads < 0: an older kernel) all threads minus the
+ * programs', the processors' idle threads included as before.
  */
 struct kernel_line {
     uint32_t cpu_permille;
@@ -299,8 +340,8 @@ struct kernel_line {
     uint64_t memory_bytes;
 };
 void kernel_line_compute(const struct proc_row *rows, size_t count, uint32_t total_permille,
-                         uint64_t all_threads, const struct memory_stats *memory,
-                         struct kernel_line *out);
+                         uint64_t all_threads, long kernel_threads,
+                         const struct memory_stats *memory, struct kernel_line *out);
 
 /*
  * THE SERVICES PAGE's model: one row per service initk has, from its
@@ -523,6 +564,12 @@ struct monitor {
     uint32_t         cpu_base_mhz;  /* CPUID leaf 0x16 (0: not told)        */
     uint32_t         cpu_mhz;       /* measured with the time-stamp counter */
     struct sched_summary sched;     /* SYS_STATS: context switches...       */
+    /* The kernel's threads (K145): this sample and the previous one. */
+    struct kthread_row kthreads[KTHREAD_ROWS_MAX];
+    size_t           kthread_count;
+    struct kthread_row old_kthreads[KTHREAD_ROWS_MAX];
+    size_t           old_kthread_count;
+    bool             kthreads_known;    /* the kernel answered STATS_THREADS */
     uint64_t         switch_rate;   /* context switches per second          */
     uint64_t         ipi_rate;
 
@@ -829,6 +876,8 @@ void processes_menu_anchor(const struct layout *l, int32_t *x, int32_t *y);
 void processes_header_totals(char *cpu, size_t cpu_size, char *memory, size_t memory_size);
 /* One cell's text (also used to copy a row). */
 void processes_cell_text(const struct proc_row *row, enum column c, char *out, size_t size);
+/* `taskmgr --kernel-threads`: the kernel's rows as text (K145). Exit 0/1. */
+int processes_kernel_threads_cli(void);
 
 /* ---------------------------------------------------------- services.c -- */
 

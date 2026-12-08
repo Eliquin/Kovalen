@@ -337,6 +337,22 @@ struct thread_info {
 /* Copy information about up to `max` threads; returns how many. */
 size_t thread_snapshot(struct thread_info *out, size_t max);
 
+/* The kernel's own threads, for a task manager (K145, SYS_STATS
+ * STATS_THREADS): every live thread that runs no program, without the
+ * processors' idle threads (their time is idle time, not the kernel's
+ * work). Cheap: no stack scan. */
+struct kernel_thread_info {
+    uint64_t          id;
+    char              name[THREAD_NAME_MAX];
+    enum thread_state state;
+    int32_t           cpu;              /* where it runs now, -1 if not running */
+    uint64_t          cpu_ns;           /* CPU time charged so far              */
+    bool              idle_wait;        /* waits for work (K126)                */
+};
+/* Copy up to `max` of them (in the order they were made); returns how
+ * many were copied. *total (may be NULL) gets how many there are. */
+size_t thread_kernel_snapshot(struct kernel_thread_info *out, size_t max, size_t *total);
+
 /* The threads that wait right now, for the kernel watchdog
  * (drivers/sensors/watchdog.c): which wait, of which kind. Cheap enough
  * for once a second - no stack scan. */

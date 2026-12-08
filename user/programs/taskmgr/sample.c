@@ -8,7 +8,8 @@
  *   SYS_CPU_STATS     every processor's tick counters (total and idle)
  *   SYS_SYSTEM_INFO   memory totals and the uptime
  *   SYS_STATS         where the memory is (programs, cache, kernel...),
- *                     the scheduler's counters, a new program's path and
+ *                     the scheduler's counters, the kernel's own threads
+ *                     (K145), a new program's path and
  *                     command line (asked ONCE per program: they never
  *                     change, and a hundred programs must not mean a
  *                     hundred extra calls every second)
@@ -371,8 +372,35 @@ static void sample_processors(struct monitor *m, uint64_t now)
     cpus_ms = now;
 }
 
+/* The kernel's own threads (K145): each one's CPU share, from two samples
+ * matched by thread id. An older kernel says -EINVAL: the kernel's line
+ * stays one line, as before. */
+static struct kernel_thread_entry raw_kthreads[KTHREAD_ROWS_MAX];
+static uint64_t kthreads_ms;
+
+static void sample_kernel_threads(struct monitor *m, uint64_t now)
+{
+    long n = kernel_threads(raw_kthreads, KTHREAD_ROWS_MAX);
+    if (n < 0) {
+        if (n == -EINVAL)
+            m->kthreads_known = false;
+        return;                         /* else keep the last rows */
+    }
+    size_t got = (size_t)n > KTHREAD_ROWS_MAX ? KTHREAD_ROWS_MAX : (size_t)n;
+    bool have_old = kthreads_ms != 0 && m->kthreads_known;
+    memcpy(m->old_kthreads, m->kthreads, m->kthread_count * sizeof m->kthreads[0]);
+    m->old_kthread_count = m->kthread_count;
+    m->kthread_count = kthreads_build(raw_kthreads, got, m->kthreads, KTHREAD_ROWS_MAX);
+    uint32_t cpus = m->cpu_count > 0 ? (uint32_t)m->cpu_count : 1;
+    kthreads_compute_cpu(m->kthreads, m->kthread_count, have_old ? m->old_kthreads : NULL,
+                         m->old_kthread_count, have_old ? now - kthreads_ms : 0, cpus);
+    m->kthreads_known = true;
+    kthreads_ms = now;
+}
+
 static void sample_scheduler(struct monitor *m, uint64_t now)
 {
+    sample_kernel_threads(m, now);
     struct sched_summary s;
     if (stats_sched(&s) < 0)
         return;                         /* keep the last rates */

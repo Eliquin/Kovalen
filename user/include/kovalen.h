@@ -419,6 +419,10 @@ static inline int stats_sched(struct sched_summary *out)
 /* -ESRCH: no such program (any more). */
 static inline int process_details(int64_t pid, struct process_details *out)
 { return (int)syscall3(SYS_STATS, STATS_PROCESS, pid, out); }
+/* The kernel's own threads (K145): up to `max` into out; returns how
+ * many there are (may be more than max), or a negative error. */
+static inline long kernel_threads(struct kernel_thread_entry *out, size_t max)
+{ return syscall3(SYS_STATS, STATS_THREADS, out, max); }
 
 /* Hardware inventory and sensors (abi/hwinfo.h), read-only: answer `op`
  * into out[size] (index: the NVMe disk, else 0). Bytes written, or a

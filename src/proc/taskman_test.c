@@ -26,6 +26,7 @@
 #include "drivers/timer.h"
 #include "arch/x86_64/percpu.h"
 #include "arch/x86_64/smp.h"
+#include "arch/x86_64/cpu.h"
 #include "mm/memory.h"
 #include "lib/errno.h"
 #include "mm/kheap.h"
@@ -437,6 +438,98 @@ KTEST(task_manager_system_calls_reject_bad_arguments)
     /* Bad pointers, zero and huge sizes, impossible pids, own children,
      * finished programs - from user mode (user/programs/syscalltest.c). */
     KCHECK_EQ(RUN("syscalltest", "taskman"), 0);
+}
+
+/* ------------------------------------------------ the kernel's threads -- */
+
+static volatile bool row_thread_stop;
+
+/* Busy for a while (so it has CPU time to show), then waits to be told. */
+static int row_thread(void *unused)
+{
+    (void)unused;
+    uint64_t end = timer_uptime_ms() + 250;
+    while (timer_uptime_ms() < end)
+        cpu_relax();
+    while (!__atomic_load_n(&row_thread_stop, __ATOMIC_ACQUIRE))
+        thread_sleep_ms(200);
+    return 0;
+}
+
+static struct kernel_thread_entry kthreads[KERNEL_THREADS_MAX];
+
+static const struct kernel_thread_entry *kthread_named(size_t n, const char *name)
+{
+    for (size_t i = 0; i < n && i < KERNEL_THREADS_MAX; i++)
+        if (strcmp(kthreads[i].name, name) == 0)
+            return &kthreads[i];
+    return NULL;
+}
+
+/*
+ * K145: the Task Manager shows each kernel thread as a row of its own
+ * under Kovalen's group - from STATS_THREADS: every kernel thread with
+ * its name, state and CPU time; never a program's thread, never the
+ * processors' idle threads; exact CPU time for root, 100 ms steps for
+ * anyone else.
+ */
+KTEST(kernel_threads_are_listed_one_row_each_with_names)
+{
+    row_thread_stop = false;
+    struct thread *t = thread_create("kt-taskrow", row_thread, NULL);
+    KCHECK(t != NULL);
+    if (t == NULL)
+        return;
+    struct process *spin = spawn_spin("sleep");
+    thread_sleep_ms(400);               /* its busy part is over */
+
+    size_t total = stats_kernel_threads(kthreads, KERNEL_THREADS_MAX, true);
+    const struct kernel_thread_entry *e = kthread_named(total, "kt-taskrow");
+    bool found = e != NULL;
+    uint64_t root_ns = found ? e->cpu_ns : 0;
+    bool root_exact = found && !(e->flags & KERNEL_THREAD_COARSE);
+    bool waiting = found && e->state == KERNEL_THREAD_WAITING && e->cpu == -1;
+    bool idle_listed = false, spin_listed = kthread_named(total, "spin") != NULL;
+    for (size_t i = 0; i < total && i < KERNEL_THREADS_MAX; i++)
+        if (kthreads[i].id == 0 || strcmp(kthreads[i].name, "idle") == 0)
+            idle_listed = true;
+    size_t counted = stats_kernel_threads(NULL, 0, true);
+
+    size_t user_total = stats_kernel_threads(kthreads, KERNEL_THREADS_MAX, false);
+    e = kthread_named(user_total, "kt-taskrow");
+    bool user_found = e != NULL;
+    bool coarse = user_found && (e->flags & KERNEL_THREAD_COARSE) &&
+                  e->cpu_ns % (100ull * 1000 * 1000) == 0 && e->cpu_ns <= root_ns;
+
+    /* The Task Manager's own rows, from user mode, as root and as a person. */
+    const char *argv[] = { "taskmgr", "--kernel-threads" };
+    int root_code = run_flags(argv, 2, 0);
+    const struct cred user = CRED_USER;
+    struct process *p;
+    int user_code = -1;
+    if (process_spawn_as("taskmgr", argv, 2, NULL, "/", 0, &user, &p) == 0) {
+        process_wait(p, &user_code, false, WAIT_FOREVER);
+        process_release(p);
+    }
+
+    __atomic_store_n(&row_thread_stop, true, __ATOMIC_RELEASE);
+    thread_join(t);
+    finish(spin);
+    size_t after = stats_kernel_threads(kthreads, KERNEL_THREADS_MAX, true);
+    bool gone = kthread_named(after, "kt-taskrow") == NULL;
+
+    KCHECK(found);
+    KCHECK(root_exact);
+    KCHECK(root_ns >= 100ull * 1000 * 1000);    /* its busy quarter second */
+    KCHECK(waiting);
+    KCHECK(!idle_listed);
+    KCHECK(!spin_listed);
+    KCHECK(counted >= total - 1 && counted <= total + 1);   /* max 0: the count */
+    KCHECK(user_found);
+    KCHECK(coarse);
+    KCHECK_EQ(root_code, 0);
+    KCHECK_EQ(user_code, 0);
+    KCHECK(gone);
 }
 
 /* --------------------------------------------- the program's own maths -- */
