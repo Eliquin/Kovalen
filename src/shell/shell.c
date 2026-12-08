@@ -581,10 +581,12 @@ static const struct command commands[] = {
       "make a USB drive safe to remove: 'eject /disk1', 'eject usb1p1'", NULL },
     { "recover",  cmd_recover,  CAT_DISKS,    ROOT,
       "copy files or a whole folder onto another disk, checked; again continues: "
-      "'recover /windows/Users/Ana/Pictures /rescued'", NULL },
+      "'recover /windows/Users/Ana/Pictures /rescued'; '--partial' when not all can be listed",
+      NULL },
     { "image",    cmd_image,    CAT_DISKS,    ROOT,
       "copy a whole (dying) disk into a file, with a map of bad sectors: "
-      "'image usb0 /disk1/usb0.img'; 'image --resume ...' continues", NULL },
+      "'image usb0 /disk1/usb0.img'; 'image --resume ...' continues (checks it is the same "
+      "disk; '--resume --force-source' when it can't tell)", NULL },
     { "fsck",     cmd_fsck,     CAT_DISKS,    ROOT,
       "check a FAT32, exFAT or ext4 volume: 'fsck [/disk|usb0p1] [repair]'", NULL },
     { "format",   cmd_format,   CAT_DISKS,    ROOT,
@@ -710,6 +712,50 @@ static bool help_category(struct help_out *o, unsigned category, bool root, bool
     return any;
 }
 
+/* `help recovery`: the ways through a recovery, with the commands as they
+ * are typed - only commands that work in the rescue console (no service
+ * runs there). */
+static const char recovery_guide[] =
+    "Recovery: getting files off a computer that doesn't start. As root, in the\n"
+    "rescue console - the boot menu's \"Kovalen (rescue console, writing to USB\n"
+    "disks)\": no services, USB sticks writable, the NVMe SSD never written.\n"
+    "\n"
+    "1. Find the disks\n"
+    "  disks                  every disk and partition, and where it is mounted\n"
+    "  hw disks               the disks' own health; FAILING: copy what matters first\n"
+    "  df                     what is mounted, and the free space\n"
+    "2. Mount\n"
+    "  mount nvme0p2 /windows a volume, at a folder you choose (NTFS: read-only)\n"
+    "  mount usb0 /rescued    the stick to copy onto\n"
+    "3. Look\n"
+    "  ls /windows/Users      ('cd', 'cat', 'cp' work as usual)\n"
+    "  search --in /windows *.jpg|*.png    files by name\n"
+    "  du /windows/Users      how big each folder is\n"
+    "4. Copy: recover or image?\n"
+    "  recover /windows/Users/Ana /rescued\n"
+    "      copies every file it can read, checks each copy, lists what it\n"
+    "      skipped in /rescued/recover-report.txt; the same command continues.\n"
+    "      'recover --partial ...' when part of the folder can't be listed.\n"
+    "  image nvme0p2 /rescued/nvme0p2.img\n"
+    "      keeps a whole disk or partition, unreadable sectors too (zeros, listed\n"
+    "      in nvme0p2.img.map): for a dying disk, before anything else reads it\n"
+    "      hard. 'image --resume nvme0p2 /rescued/nvme0p2.img' continues.\n"
+    "  Copy onto ANOTHER disk with room (an image is as big as the whole disk or\n"
+    "  partition), never onto the disk being rescued: both refuse that.\n"
+    "5. Check a volume\n"
+    "  fsck /rescued          only looks: changes nothing\n"
+    "  fsck /rescued repair   repairs it (writes!); never the NVMe SSD. Image a\n"
+    "                         dying disk before repairing anything on it.\n"
+    "6. Why did it fail?\n"
+    "  log problems           this boot's warnings ('log previous': the last boot)\n"
+    "  crashes previous       what crashed in the last boot\n"
+    "  boot, bootcheck        the boot's steps and options; the boot files' hashes\n"
+    "7. Finish\n"
+    "  sync                   everything onto the disks now\n"
+    "  eject usb0             the stick is safe to remove\n"
+    "  reboot                 (or 'shutdown')\n"
+    "Never 'format' or 'disk delete' anything on a disk you are rescuing: they erase.\n";
+
 int shell_help_text(char *text, size_t size, bool root, const char *topic)
 {
     struct help_out o = { text, size, 0 };
@@ -718,6 +764,10 @@ int shell_help_text(char *text, size_t size, bool root, const char *topic)
     while (topic != NULL && *topic == ' ')
         topic++;
     if (topic != NULL && *topic != '\0') {
+        if (strcmp(topic, "recovery") == 0) {
+            help_add(&o, "%s", recovery_guide);
+            return 0;
+        }
         for (unsigned k = 0; k < CAT_COUNT; k++)
             if (strcmp(topic, categories[k].key) == 0)
                 return help_category(&o, k, root, false) ? 0 : -ENOENT;
@@ -745,7 +795,7 @@ int shell_help_text(char *text, size_t size, bool root, const char *topic)
         if (any)
             help_add(&o, " %s", categories[k].key);
     }
-    help_add(&o, "\n");
+    help_add(&o, "\n'help recovery': getting files off a disk that won't start, step by step.\n");
     if (root)
         help_add(&o, "[root]: only root may; another account types 'sudo COMMAND'.\n");
     else

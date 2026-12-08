@@ -389,6 +389,7 @@ void msc_run(const struct msc_transport *t)
     /* Unmount and forget it. Programs may still have files open there:
      * then wait (their reads fail meanwhile) and try again. */
     klog_info("USB disk %s unplugged", d->dev.name);
+    d->dev.detached = true;
     bool told = false;
     while (storage_forget(&d->dev) < 0) {
         if (!told)

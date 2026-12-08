@@ -135,19 +135,27 @@ static void repair(const char *name, const char *path, bool mounted)
     /* What may be written at all. */
     storage_lock();
     struct block_device *dev = block_get(name);
+    /* The reason is copied: once the reference is given back, a USB stick
+     * pulled out meanwhile takes its device (and the text) with it. */
+    char reason[sizeof dev->read_only_reason] = "";
     const char *refusal = NULL;
-    if (dev == NULL)
+    bool found = dev != NULL;
+    if (dev == NULL) {
         refusal = "no such device";
-    else if ((dev->parent ? dev->parent : dev)->bus == BLOCK_BUS_NVME)
+    } else if ((dev->parent ? dev->parent : dev)->bus == BLOCK_BUS_NVME) {
         refusal = "it is on the NVMe SSD, which Kovalen never repairs (Windows' disk: use "
                   "chkdsk there)";
-    else if (dev->read_only)
-        refusal = dev->read_only_reason[0] ? dev->read_only_reason : "the device is read-only";
+    } else if (dev->read_only) {
+        strlcpy(reason, dev->read_only_reason[0] ? dev->read_only_reason
+                                                 : "the device is read-only", sizeof reason);
+        refusal = reason;
+    }
     block_put(dev);
+    dev = NULL;
     storage_unlock();
     if (refusal != NULL) {
         kprintf("fsck: can't repair %s: %s\n", name, refusal);
-        if (dev != NULL && strncmp(name, "usb", 3) == 0)
+        if (found && strncmp(name, "usb", 3) == 0)
             kprintf("  (USB drives are written only with the boot option usbdisk=rw: the boot "
                     "menu entry \"rescue console, writing to USB disks\")\n");
         return;

@@ -1514,8 +1514,14 @@ void cmd_fsck(const char *args)
         kprintf("  %u cross-linked file(s) (sharing data with another)\n", r->cross_links);
     if (r->size_mismatches)
         kprintf("  %u file(s) whose size doesn't match their data\n", r->size_mismatches);
-    if (r->free_count_wrong)
-        kprintf("  the free-space count was wrong (corrected)\n");
+    if (r->free_count_wrong && !request.repair)
+        kprintf("  the free-space count is wrong (really %u free clusters; a check changes "
+                "nothing)\n", r->free_clusters);
+    else if (r->free_count_wrong && r->free_count_saved)
+        kprintf("  the free-space count was wrong: corrected, and saved on the disk\n");
+    else if (r->free_count_wrong)
+        kprintf("  the free-space count was wrong: corrected for now, but it could not be "
+                "saved on the disk\n");
     if (problems == 0)
         kprintf("  No problems found.%s\n",
                 r->was_dirty ? " (It wasn't unmounted cleanly last time, but it's fine.)" : "");

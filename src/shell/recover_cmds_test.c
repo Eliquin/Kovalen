@@ -16,6 +16,7 @@
 #include "lib/string.h"
 #include "lib/format.h"
 #include "lib/errno.h"
+#include "lib/kprintf.h"
 
 #define SRC "/tmp/ktrec"
 #define DST "/ktrecdst"
@@ -188,6 +189,320 @@ KTEST(shell_recover_refuses_the_same_disk_too_little_room_and_other_accounts)
     cmd_recover("/nosuch " DST);
     cmd_recover(SRC " " DST "/from/a.txt");
     cmd_recover("");
+    remove_source();
+    drop_disk(disk);
+}
+
+/* ------------------------------------------------ when things go wrong -- */
+
+static char said_text[16384];
+
+static void capture(void)
+{
+    said_text[0] = '\0';
+    kprintf_capture(said_text, sizeof said_text);
+}
+
+static bool said(const char *part)
+{
+    kprintf_capture(NULL, 0);
+    if (strstr(said_text, part) != NULL)
+        return true;
+    kprintf("  [said] \"%s\"\n  [want] \"%s\"\n", said_text, part);
+    return false;
+}
+
+static bool in_file(const char *path, const char *part)
+{
+    void *data;
+    size_t size;
+    if (vfs_read_whole(path, 64 * 1024, &data, &size) < 0)
+        return false;
+    char *text = krealloc(data, size + 1);
+    if (text == NULL) {
+        kfree(data);
+        return false;
+    }
+    text[size] = '\0';
+    bool found = strstr(text, part) != NULL;
+    kfree(text);
+    return found;
+}
+
+/* A source volume of its own (FAT32 on a RAM disk) whose driver can be
+ * made to fail one sector. */
+#define SRCVOL "/ktrecsrc"
+static const struct block_ops *src_real_ops;
+static struct block_ops src_faulty_ops;
+static uint64_t src_bad_sector = ~0ull;
+static bool src_all_bad;
+
+static int src_faulty_read(struct block_device *dev, uint64_t lba, size_t count, void *buffer)
+{
+    if (src_all_bad || (src_bad_sector >= lba && src_bad_sector < lba + count))
+        return -EIO;
+    return src_real_ops->read(dev, lba, count, buffer);
+}
+
+/* The first sector of `dev` with a directory entry starting `bytes`. */
+static uint64_t find_sector(struct block_device *dev, const char *bytes, size_t length)
+{
+    uint8_t *sector = kmalloc(512);
+    uint64_t found = ~0ull;
+    for (uint64_t s = 0; sector != NULL && s < dev->sectors && found == ~0ull; s++) {
+        if (block_read_device(dev, s, 1, sector) < 0)
+            break;
+        for (size_t i = 0; i + length <= 512; i += 32)
+            if (memcmp(sector + i, bytes, length) == 0)
+                found = s;
+    }
+    kfree(sector);
+    return found;
+}
+
+/* A folder whose listing fails halfway (a bad sector in its directory):
+ * the plan says so and copies nothing; --partial copies what can be seen,
+ * says the result is partial, and the report names the folder. */
+KTEST(shell_recover_stops_on_a_folder_that_cant_be_read_to_its_end)
+{
+    struct block_device *disk = make_fat_disk("ktrc3", 40 * 2048);
+    struct block_device *src = ramdisk_create("ktrcs", 40 * 2048);
+    KCHECK(disk != NULL && src != NULL);
+    src->ejected = true;
+    KCHECK_EQ(block_register(src), 0);
+    KCHECK_EQ(fat_format(src, "KTRSRC"), 0);
+    char where[FILE_PATH_MAX];
+    KCHECK_EQ(storage_mount_named_at("ktrcs", SRCVOL, where), 0);
+    put(SRCVOL "/keep.txt", 9000, 11);
+    put(SRCVOL "/spacer.bin", 9000, 12);    /* keep.txt is not in Bad's 4 KiB block */
+    vfs_mkdir(SRCVOL "/Bad");
+    char name[64];
+    for (int i = 0; i < 40; i++) {
+        ksnprintf(name, sizeof name, SRCVOL "/Bad/f%02d.txt", i);
+        put(name, 0, 0);
+    }
+    KCHECK_EQ(storage_unmount(SRCVOL), 0);
+    src_bad_sector = find_sector(src, "F25     TXT", 11);
+    KCHECK(src_bad_sector != ~0ull);
+    block_cache_drop_clean();
+    src_real_ops = src->ops;
+    src_faulty_ops = *src_real_ops;
+    src_faulty_ops.read = src_faulty_read;
+    src->ops = &src_faulty_ops;
+    KCHECK_EQ(storage_mount_named_at("ktrcs", SRCVOL, where), 0);
+
+    capture();
+    cmd_recover(SRCVOL " " DST);
+    KCHECK(said("Not all of " SRCVOL " could be listed"));
+    KCHECK(strstr(said_text, "could not be read to their end") != NULL);
+    KCHECK(strstr(said_text, "'recover --partial") != NULL);
+    KCHECK(!exists(DST "/ktrecsrc"));                       /* nothing copied */
+
+    capture();
+    cmd_recover("--partial " SRCVOL " " DST);
+    KCHECK(said("Partial: not all of the source could be listed"));
+    KCHECK(strstr(said_text, "Done") == NULL);
+    KCHECK(strstr(said_text, "All of") == NULL);
+    KCHECK(same(SRCVOL "/keep.txt", DST "/ktrecsrc/keep.txt"));
+    KCHECK(in_file(DST "/recover-report.txt", SRCVOL "/Bad"));
+
+    storage_unmount(SRCVOL);
+    vfs_rmdir(SRCVOL);
+    src->ops = src_real_ops;
+    src_bad_sector = ~0ull;
+    block_unregister(src);
+    ramdisk_destroy(src);
+    vfs_unlink(DST "/recover-report.txt");
+    drop_disk(disk);
+}
+
+/* Out of memory while walking, and a path too long for DEST: the plan is
+ * not the whole source, so nothing is copied without --partial; with it,
+ * the rest is copied and the summary says what was not seen. A report that
+ * can't be saved is never claimed. */
+KTEST(shell_recover_out_of_memory_and_long_paths_are_never_silent)
+{
+    struct block_device *disk = make_fat_disk("ktrc4", 40 * 2048);
+    KCHECK(disk != NULL);
+    make_source();
+
+    struct recover_faults f = { .fail_allocation = 2 };
+    recover_test_faults(&f);
+    capture();
+    cmd_recover(SRC " " DST);
+    recover_test_faults(NULL);
+    KCHECK(said("not looked into: out of memory"));
+    KCHECK(!exists(DST "/ktrec"));
+
+    /* A name that fits in SOURCE but not in DEST (DEST's path is longer). */
+    static char longname[FILE_PATH_MAX];
+    size_t prefix = strlen(SRC "/");
+    strlcpy(longname, SRC "/", sizeof longname);
+    for (size_t i = prefix; i < FILE_PATH_MAX - 3; i++)
+        longname[i] = 'n';
+    longname[FILE_PATH_MAX - 3] = '\0';
+    put(longname, 10, 3);
+    KCHECK(exists(longname));
+    capture();
+    cmd_recover(SRC " " DST);
+    KCHECK(said("name(s) make a path too long"));
+    KCHECK(!exists(DST "/ktrec"));
+
+    /* --partial, and the report can't be saved: said so. */
+    f = (struct recover_faults){ .report_error = -EIO };
+    recover_test_faults(&f);
+    capture();
+    cmd_recover("--partial " SRC " " DST);
+    recover_test_faults(NULL);
+    KCHECK(said("Partial: not all of the source could be listed"));
+    KCHECK(strstr(said_text, "Report could not be saved") != NULL);
+    KCHECK(strstr(said_text, "recover-report.txt was not written") != NULL);
+    KCHECK(!exists(DST "/recover-report.txt"));
+    KCHECK(same(SRC "/Pictures/beach.jpg", DST "/ktrec/Pictures/beach.jpg"));
+
+    /* Saved this time: and then said so. */
+    capture();
+    cmd_recover("--partial " SRC " " DST);
+    KCHECK(said("The list of what was skipped: " DST "/recover-report.txt"));
+    KCHECK(in_file(DST "/recover-report.txt", "too long"));
+
+    vfs_unlink(longname);
+    vfs_unlink(DST "/recover-report.txt");
+    remove_source();
+    drop_disk(disk);
+}
+
+/* The source's stick is pulled out in the middle of the copy: it stays
+ * mounted (files are open there), every read fails. */
+static struct block_device *pulled;
+
+static void source_goes(const char *from)
+{
+    if (strstr(from, "b.txt") == NULL)
+        return;
+    pulled->detached = true;
+    src_bad_sector = 0;
+    src_all_bad = true;
+}
+
+KTEST(shell_recover_says_when_the_source_disappears)
+{
+    struct block_device *disk = make_fat_disk("ktrc6", 40 * 2048);
+    struct block_device *src = ramdisk_create("ktrcp", 40 * 2048);
+    KCHECK(disk != NULL && src != NULL);
+    src->ejected = true;
+    KCHECK_EQ(block_register(src), 0);
+    KCHECK_EQ(fat_format(src, "KTRSRC"), 0);
+    char where[FILE_PATH_MAX];
+    KCHECK_EQ(storage_mount_named_at("ktrcp", SRCVOL, where), 0);
+    put(SRCVOL "/a.txt", 5000, 1);
+    put(SRCVOL "/b.txt", 5000, 2);
+    put(SRCVOL "/c.txt", 5000, 3);
+    src_real_ops = src->ops;
+    src_faulty_ops = *src_real_ops;
+    src_faulty_ops.read = src_faulty_read;
+    src->ops = &src_faulty_ops;
+    pulled = src;
+
+    struct recover_faults f = { .before_file = source_goes };
+    recover_test_faults(&f);
+    capture();
+    cmd_recover(SRCVOL " " DST);
+    recover_test_faults(NULL);
+    src_all_bad = false;
+    src_bad_sector = ~0ull;
+    src->detached = false;
+    KCHECK(said("Source disappeared"));
+    KCHECK(strstr(said_text, "Complete") == NULL);
+    KCHECK(strstr(said_text, "unreadable") == NULL);    /* not "bad files" */
+    KCHECK(strstr(said_text, "'recover " SRCVOL " " DST "' continues") != NULL);
+    KCHECK(!exists(DST "/ktrecsrc/b.txt.part"));
+
+    /* Plugged in again: the same command finishes it. */
+    capture();
+    cmd_recover(SRCVOL " " DST);
+    KCHECK(said("Complete: "));
+    KCHECK(same(SRCVOL "/b.txt", DST "/ktrecsrc/b.txt"));
+    KCHECK(same(SRCVOL "/c.txt", DST "/ktrecsrc/c.txt"));
+
+    storage_unmount(SRCVOL);
+    vfs_rmdir(SRCVOL);
+    src->ops = src_real_ops;
+    block_unregister(src);
+    ramdisk_destroy(src);
+    drop_disk(disk);
+}
+
+/* The destination goes: unmounted, leaving its empty mount point. */
+static void dest_goes(const char *from)
+{
+    if (strstr(from, "beach") != NULL)
+        storage_unmount(DST);
+}
+
+/* The destination fills up. */
+static void dest_fills(const char *from)
+{
+    struct fs_info info;
+    struct vfs_file *f;
+    if (strstr(from, "beach") == NULL || vfs_statfs(DST, &info) < 0 ||
+        vfs_open(DST "/filler", FILE_WRITE | FILE_CREATE, &f) < 0)
+        return;
+    vfs_truncate(f, info.free_bytes);
+    vfs_close(f);
+}
+
+KTEST(shell_recover_says_when_the_source_or_the_destination_goes)
+{
+    struct block_device *disk = make_fat_disk("ktrc5", 40 * 2048);
+    KCHECK(disk != NULL);
+    make_source();
+
+    /* The destination fills up: "Destination failure", no NAME.part. */
+    struct recover_faults f = { .before_file = dest_fills };
+    recover_test_faults(&f);
+    capture();
+    cmd_recover(SRC " " DST);
+    recover_test_faults(NULL);
+    KCHECK(said("Destination failure"));
+    KCHECK(!exists(DST "/ktrec/Pictures/beach.jpg.part"));
+    vfs_unlink(DST "/filler");
+
+    /* A copy there already, different: the replacement fails - the older
+     * copy is kept, as it was. */
+    cmd_recover(SRC " " DST);
+    KCHECK(same(SRC "/Pictures/beach.jpg", DST "/ktrec/Pictures/beach.jpg"));
+    put(DST "/ktrec/Pictures/beach.jpg", 300 * 1024 + 17, 99);
+    put(DST "/ktrec/older.bin", 300 * 1024 + 17, 99);
+    f = (struct recover_faults){ .replace_error = -EIO };
+    recover_test_faults(&f);
+    capture();
+    cmd_recover(SRC " " DST);
+    recover_test_faults(NULL);
+    KCHECK(said("Destination failure"));
+    KCHECK(same(DST "/ktrec/older.bin", DST "/ktrec/Pictures/beach.jpg"));
+    KCHECK(!exists(DST "/ktrec/Pictures/beach.jpg.part"));
+    KCHECK(!exists(DST "/ktrec/Pictures/beach.jpg.old"));
+    vfs_unlink(DST "/ktrec/older.bin");
+
+    /* The destination goes: nothing written into the folder it leaves. */
+    f = (struct recover_faults){ .before_file = dest_goes };
+    recover_test_faults(&f);
+    capture();
+    cmd_recover(SRC " " DST);
+    recover_test_faults(NULL);
+    KCHECK(said("Destination failure"));
+    KCHECK(strstr(said_text, "is gone (unplugged or unmounted?)") != NULL);
+    KCHECK(!exists(DST "/ktrec"));                  /* the bare mount point */
+    char where[FILE_PATH_MAX];
+    KCHECK_EQ(storage_mount_named_at("ktrc5", DST, where), 0);
+
+    /* All well: "Complete", and the whole source was listed. */
+    capture();
+    cmd_recover(SRC " " DST);
+    KCHECK(said("Complete: "));
+    KCHECK(strstr(said_text, "All of " SRC " was listed") != NULL);
+    KCHECK(same(SRC "/Pictures/beach.jpg", DST "/ktrec/Pictures/beach.jpg"));
     remove_source();
     drop_disk(disk);
 }

@@ -448,7 +448,7 @@ understand all of it.
     `startup disable ID`, `startup remove ID`), as the Task Manager does
   - `search WORDS` finds files by name with the Search app's own index
     and rules (`search --in /disk1 *.jpg|*.png`, `ext:mp3;flac`,
-    `--sort size`); `du [FOLDER]` shows how big each folder is; `recover
+    `--sort size`); `du [FOLDER]` shows how big each folder is; `recover [--partial]
     SOURCE DEST` (root) copies a file or a whole folder onto another disk,
     checked and resumable (see "Recovering files")
   - `ln -s TARGET NAME` makes a symbolic link, `ln FILE NAME` a hard
@@ -1159,16 +1159,30 @@ choose *Kovalen (rescue console, writing to USB disks)*: the rescue
 console (root's password, no services), with FAT32 and exFAT on USB
 sticks writable - an exFAT stick takes films and other files over 4 GB,
 which FAT32 can't hold. Every disk is mounted by itself - Windows' NTFS
-read-only, the NVMe never written - and `disks` shows where. Copy onto a
+read-only, the NVMe never written - and `disks` shows where. The console
+lists only what works there (no service runs: `log problems`, `boot`,
+`bootcheck`, `disks`, `df`, `hw disks`, `fsck`, `passwd`), and `help
+recovery` walks through it all, step by step. Copy onto a
 stick: `mount nvme0p2 /windows`, `mount usb0 /rescued`, then
 `recover /windows/Users/Ana/Pictures /rescued` copies the whole folder:
-it first checks the stick has room (nothing is copied otherwise), copies
-each file into NAME.part, reads it back from the disk and compares SHA-256
-hashes before naming it NAME, skips a file that can't be read (a bad
-sector: tried twice) and goes on, and lists the skipped ones in
-`/rescued/recover-report.txt`. Ctrl+C stops it; the same command again
-continues, skipping what is already there and identical. It never writes
-to the disk it reads from. `search --in /windows *.jpg|*.png` finds files
+it first lists the whole folder and checks the stick has room (nothing
+is copied otherwise; the room counts one file already there being made
+again, since a changed copy is replaced only after the new one is
+checked), copies each file into NAME.part, reads it back from the disk
+and compares SHA-256 hashes before naming it NAME (an older NAME is kept
+until then, and put back if that fails), skips a file that can't be read
+(a bad sector: tried twice) and goes on, and lists the skipped ones in
+`/rescued/recover-report.txt` - said only once the report is on the
+stick. If part of the folder can't be listed (a folder with a bad
+sector, a path too long for the stick, too little memory), nothing is
+copied and it says what was missed; `recover --partial SOURCE DEST`
+copies what can be seen anyway. The last line says how it ended:
+*Complete*, *Complete, with unreadable files*, *Partial*, *Interrupted*,
+*Source disappeared* or *Destination failure* (a stick pulled out or
+unmounted stops it - nothing is written into the empty folder it was
+mounted on). Ctrl+C stops it; the same command again continues,
+skipping what is already there and identical. It never writes to the
+disk it reads from. `search --in /windows *.jpg|*.png` finds files
 (the Search app's rules), `du /windows/Users` shows how big folders are.
 Then `sync` and `eject usb0`. The rescue console sets up no new
 system disk, so a stick's own files stay where they are (in the other
@@ -1188,7 +1202,19 @@ can't be read is tried again sector by sector, and sectors that still
 fail become zeros, listed in `nvme0.img.map` (GNU ddrescue's map
 format). It shows MB/s, the time left and the bad sectors; Ctrl+C stops
 it with the map saved, and `image --resume nvme0 /rescued/nvme0.img`
-continues and tries the bad sectors once more. It never writes to the
+continues and tries the bad sectors once more. The map's comments say
+which disk it is of (size, model, the partition's place, the disk's id
+and the volume's serial number): `--resume` refuses another disk -
+changing nothing - and when it can't tell (a disk with no id, or a map
+from ddrescue) it asks for `image --resume --force-source ...`. Each
+range read in one go without a bad sector is hashed (SHA-256) and read
+back from the image, listed in `nvme0.img.sums`; `--resume` checks them
+again, and copies again what no longer matches, and what the map calls
+copied but a shortened image no longer holds. The last line says how it
+ended: *Complete and verified*, *Complete*, *Complete with unreadable
+sectors* (never "verified": those are zeros), *Interrupted* (with the
+command that continues), *Source disappeared*, *Destination failure* or
+*Verification failed*. It never writes to the
 disk it reads, and refuses a file on that same disk, a stick without
 room, or FAT32 for an image of 4 GiB or more (use exFAT). An image of a
 BitLocker partition stays encrypted.
@@ -1247,7 +1273,9 @@ shutdown
 a few seconds after it changes, and `shutdown` writes everything and marks
 the volume as cleanly closed before switching the VM off. If the VM is
 powered off another way, the next boot warns about it; `sudo fsck` checks
-the disk and `sudo fsck /disk repair` fixes what it can. The disk is ordinary FAT32:
+the disk - a check only reads, and changes nothing, not even a wrong
+free-space count - and `sudo fsck /disk repair` fixes what it can and
+says whether the fixes are on the disk. The disk is ordinary FAT32:
 attach the `.vmdk` to a Windows or Linux VM and the files are there.
 
 ## Build it yourself (on Windows, using WSL)

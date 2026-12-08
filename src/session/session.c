@@ -654,12 +654,15 @@ static void rescue_banner(void)
     shell_color(SHELL_RED);
     kprintf("\nRESCUE CONSOLE: %s\n", reason);
     shell_color(SHELL_GRAY);
+    /* Only what works here: no services run (no 'service ...'). */
     kprintf("No system services run. Log in as root to look and repair:\n"
-            "  log problems      what went wrong in this boot\n"
-            "  bootcheck         the boot files' hashes, at boot and again now\n"
-            "  fsck /disk        check a FAT32 disk ('fsck /disk repair' to fix it)\n"
+            "  log problems      what went wrong in this boot ('log previous': the last one)\n"
+            "  boot, bootcheck   how this boot went; the boot files' hashes, at boot and now\n"
+            "  disks, df         the disks and partitions; what is mounted, and free space\n"
+            "  hw disks          the disks' own health reports\n"
+            "  fsck /disk        check a volume (only looks); 'fsck /disk repair' fixes it\n"
             "  passwd NAME       set any account's password; 'users' lists them\n"
-            "  service list      the services ('service.NAME=off' at the boot menu)\n"
+            "  help recovery     getting files off a disk, step by step\n"
             "  reboot            when you are done\n");
 }
 

@@ -18,6 +18,7 @@
 #include "lib/string.h"
 #include "lib/format.h"
 #include "lib/errno.h"
+#include "lib/kprintf.h"
 
 #define DST     "/ktimgdst"
 #define SOURCE_SECTORS 16384u                   /* 8 MiB */
@@ -28,8 +29,14 @@ static const struct block_ops *real_ops;
 static struct block_ops faulty_ops;
 static bool healed;
 
+static uint64_t pull_at = ~0ull;            /* reading this pulls the disk out */
+
 static int faulty_read(struct block_device *dev, uint64_t lba, size_t count, void *buffer)
 {
+    if (pull_at >= lba && pull_at < lba + count)
+        dev->detached = true;
+    if (dev->detached)
+        return -EIO;
     for (size_t i = 0; !healed && i < sizeof bad_sectors / sizeof bad_sectors[0]; i++)
         if (bad_sectors[i] >= lba && bad_sectors[i] < lba + count)
             return -EIO;
@@ -147,6 +154,39 @@ static int map_lines(const char *path, char status, const char *const *expect)
     return found;
 }
 
+static char said_text[16384];
+
+static void capture(void)
+{
+    said_text[0] = '\0';
+    kprintf_capture(said_text, sizeof said_text);
+}
+
+static bool said(const char *part)
+{
+    kprintf_capture(NULL, 0);
+    if (strstr(said_text, part) != NULL)
+        return true;
+    kprintf("  [said] \"%s\"\n  [want] \"%s\"\n", said_text, part);
+    return false;
+}
+
+/* A whole (small) file, as a string; NULL if it can't be read. */
+static char *text_of(const char *path)
+{
+    void *data;
+    size_t size;
+    if (vfs_read_whole(path, 256 * 1024, &data, &size) < 0)
+        return NULL;
+    char *text = krealloc(data, size + 1);
+    if (text == NULL) {
+        kfree(data);
+        return NULL;
+    }
+    text[size] = '\0';
+    return text;
+}
+
 KTEST(shell_image_copies_a_failing_disk_and_resume_completes_it)
 {
     struct block_device *dst = fat_disk("ktimgd", 48 * 2048, DST);
@@ -168,7 +208,11 @@ KTEST(shell_image_copies_a_failing_disk_and_resume_completes_it)
     src->ejected = true;
     KCHECK_EQ(block_register(src), 0);
 
+    capture();
     cmd_image("ktimgsrc " DST "/src.img");
+    /* Unreadable sectors: never called verified. */
+    KCHECK(said("Complete with unreadable sectors"));
+    KCHECK(strstr(said_text, "verified") == NULL);
     KCHECK(image_right(DST "/src.img", false));
     /* Exactly the bad ranges: 100-102, 1027, 5000 and the last sector. */
     static const char *const bad_ranges[] = {
@@ -184,9 +228,24 @@ KTEST(shell_image_copies_a_failing_disk_and_resume_completes_it)
     cmd_image("ktimgsrc " DST "/src.img");
     KCHECK(image_right(DST "/src.img", false));
 
-    /* The sectors read again: --resume fills them in. */
+    /* The sectors read again. A RAM disk has no disk id or volume serial:
+     * plain --resume can't tell it is the same disk, and changes nothing. */
     healed = true;
+    char *map_before = text_of(DST "/src.img.map");
+    KCHECK(map_before != NULL);
+    capture();
     cmd_image("--resume ktimgsrc " DST "/src.img");
+    KCHECK(said("can't tell whether ktimgsrc is the disk"));
+    KCHECK(strstr(said_text, "--force-source") != NULL);
+    char *map_after = text_of(DST "/src.img.map");
+    KCHECK(map_after != NULL && strcmp(map_before, map_after) == 0);
+    kfree(map_before);
+    kfree(map_after);
+    KCHECK(image_right(DST "/src.img", false));
+    /* --force-source fills them in. */
+    capture();
+    cmd_image("--resume --force-source ktimgsrc " DST "/src.img");
+    KCHECK(said("Complete"));
     KCHECK(image_right(DST "/src.img", true));
     static const char *const whole[] = { "0x00000000  0x00800000  +\n", NULL };
     KCHECK_EQ(map_lines(DST "/src.img.map", '+', whole), 1);
@@ -194,6 +253,7 @@ KTEST(shell_image_copies_a_failing_disk_and_resume_completes_it)
 
     vfs_unlink(DST "/src.img");
     vfs_unlink(DST "/src.img.map");
+    vfs_unlink(DST "/src.img.sums");
     vfs_unlink(DST "/src.img.sha256");
     src->ops = real_ops;
     drop(src);
@@ -252,6 +312,7 @@ KTEST(shell_image_refuses_the_same_disk_too_little_room_fat32_and_other_accounts
     KCHECK(exists("/ktimgq/small.img.sha256"));
     vfs_unlink("/ktimgq/small.img");
     vfs_unlink("/ktimgq/small.img.map");
+    vfs_unlink("/ktimgq/small.img.sums");
     vfs_unlink("/ktimgq/small.img.sha256");
 
     drop(small);
@@ -260,4 +321,258 @@ KTEST(shell_image_refuses_the_same_disk_too_little_room_fat32_and_other_accounts
     storage_unmount("/ktimgq");
     vfs_rmdir("/ktimgq");
     drop(disk);
+}
+
+/* ------------------------------------------- resuming the right thing -- */
+
+/* A source of SOURCE_SECTORS with an MBR disk signature (its id), read
+ * through faulty_read (no bad sectors unless asked). */
+static struct block_device *id_source(const char *name, uint32_t signature)
+{
+    struct block_device *src = ramdisk_create(name, SOURCE_SECTORS);
+    if (src == NULL)
+        return NULL;
+    uint8_t sector[512];
+    for (uint64_t s = 0; s < SOURCE_SECTORS; s++) {
+        for (size_t i = 0; i < 512; i++)
+            sector[i] = content(s, i);
+        if (s == 0) {
+            memcpy(sector + 440, &signature, 4);
+            sector[450] = 0x0C;
+            sector[510] = 0x55;
+            sector[511] = 0xAA;
+        }
+        src->ops->write(src, s, 1, sector);
+    }
+    real_ops = src->ops;
+    faulty_ops = *real_ops;
+    faulty_ops.read = faulty_read;
+    src->ops = &faulty_ops;
+    src->ejected = true;
+    if (block_register(src) < 0) {
+        ramdisk_destroy(src);
+        return NULL;
+    }
+    return src;
+}
+
+static void drop_source(struct block_device *src)
+{
+    if (src == NULL)
+        return;
+    src->ops = real_ops;
+    block_unregister(src);
+    ramdisk_destroy(src);
+}
+
+/* Is the image exactly what `src` holds? */
+static bool image_is(const char *path, struct block_device *src)
+{
+    void *data;
+    size_t size;
+    if (vfs_read_whole(path, SOURCE_SECTORS * 512 + 1, &data, &size) < 0)
+        return false;
+    bool ok = size == SOURCE_SECTORS * 512;
+    uint8_t *sector = kmalloc(512);
+    for (uint64_t s = 0; ok && sector != NULL && s < SOURCE_SECTORS; s++)
+        ok = real_ops->read(src, s, 1, sector) == 0 &&
+             memcmp(sector, (uint8_t *)data + s * 512, 512) == 0;
+    kfree(sector);
+    kfree(data);
+    return ok;
+}
+
+static bool same_text(const char *path, const char *before)
+{
+    char *now = text_of(path);
+    bool same = now != NULL && before != NULL && strcmp(now, before) == 0;
+    kfree(now);
+    return same;
+}
+
+static void put_text(const char *path, const char *text)
+{
+    struct vfs_file *f;
+    if (vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f) == 0) {
+        vfs_write(f, text, strlen(text));
+        vfs_close(f);
+    }
+}
+
+/* Replace the first `from` in the file by `to` (as long). */
+static bool edit_text(const char *path, const char *from, const char *to)
+{
+    char *text = text_of(path);
+    char *at = text != NULL ? strstr(text, from) : NULL;
+    if (at != NULL) {
+        memcpy(at, to, strlen(to));
+        put_text(path, text);
+    }
+    kfree(text);
+    return at != NULL;
+}
+
+#define IMG DST "/id.img"
+
+/* The map knows its disk: another disk of the same size and model is
+ * refused (the map and the image untouched), so is a map counting other
+ * sectors, and a damaged one; the right disk continues, and is verified. */
+KTEST(shell_image_resume_refuses_another_source_and_a_damaged_map)
+{
+    struct block_device *dst = fat_disk("ktimgd", 48 * 2048, DST);
+    struct block_device *one = id_source("ktimgone", 0x11111111);
+    struct block_device *two = id_source("ktimgtwo", 0x22222222);
+    KCHECK(dst != NULL && one != NULL && two != NULL);
+    healed = true;
+
+    capture();
+    cmd_image("ktimgone " IMG);
+    KCHECK(said("Complete and verified"));
+    KCHECK(image_is(IMG, one));
+    char *map = text_of(IMG ".map");
+    KCHECK(map != NULL && strstr(map, "# source: sectors=16384 sector_size=512 start=0 "
+                                      "disk_sectors=16384 disk_id=mbr:11111111") != NULL);
+    char *sums = text_of(IMG ".sums");
+    KCHECK(sums != NULL && strstr(sums, "0x00700000  0x00100000  ") != NULL);
+    kfree(sums);
+
+    /* Another disk, the same size and model: refused, nothing changed -
+     * --force-source is offered, as the disk ids differ. */
+    capture();
+    cmd_image("--resume ktimgtwo " IMG);
+    KCHECK(said("is a map of another disk"));
+    KCHECK(strstr(said_text, "mbr:11111111") != NULL);
+    KCHECK(strstr(said_text, "mbr:22222222") != NULL);
+    KCHECK(same_text(IMG ".map", map));
+    KCHECK(image_is(IMG, one));
+
+    /* Sectors of another size: refused even with --force-source. */
+    KCHECK(edit_text(IMG ".map", "sector_size=512 ", "sector_size=4096"));
+    capture();
+    cmd_image("--resume --force-source ktimgone " IMG);
+    KCHECK(said("counts sectors of 4096 bytes"));
+    KCHECK(image_is(IMG, one));
+    put_text(IMG ".map", map);
+
+    /* A damaged map: refused, kept. */
+    KCHECK(edit_text(IMG ".map", "0x00000000  0x00800000  +", "0x00000000  0x0080zz00  +"));
+    char *damaged = text_of(IMG ".map");
+    capture();
+    cmd_image("--resume ktimgone " IMG);
+    KCHECK(said("it is damaged"));
+    KCHECK(same_text(IMG ".map", damaged));
+    kfree(damaged);
+    KCHECK(image_is(IMG, one));
+    put_text(IMG ".map", map);
+
+    /* The right disk: the image is checked against its sums, all fine. */
+    capture();
+    cmd_image("--resume ktimgone " IMG);
+    KCHECK(said("Complete and verified"));
+    KCHECK(image_is(IMG, one));
+    kfree(map);
+
+    vfs_unlink(IMG);
+    vfs_unlink(IMG ".map");
+    vfs_unlink(IMG ".sums");
+    vfs_unlink(IMG ".sha256");
+    drop_source(two);
+    drop_source(one);
+    drop(dst);
+    vfs_rmdir(DST);
+}
+
+/* What the map calls copied must be in the image: a truncated image, a
+ * corrupted one (found by its sums), a map saved only as FILE.map.new (a
+ * power cut between the two steps of saving it): each is put right by
+ * copying again what is missing, never called complete before. */
+KTEST(shell_image_resume_recopies_a_short_or_corrupted_image)
+{
+    struct block_device *dst = fat_disk("ktimgd", 48 * 2048, DST);
+    struct block_device *one = id_source("ktimgone", 0x11111111);
+    KCHECK(dst != NULL && one != NULL);
+    healed = true;
+    cmd_image("ktimgone " IMG);
+    KCHECK(image_is(IMG, one));
+
+    /* Cut to 3 MiB: the 5 MiB the map called copied are copied again. */
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open(IMG, FILE_WRITE, &f), 0);
+    KCHECK_EQ(vfs_truncate(f, 3 << 20), 0);
+    vfs_close(f);
+    capture();
+    cmd_image("--resume ktimgone " IMG);
+    KCHECK(said("is shorter than its map says: 5.0 MB"));
+    KCHECK(strstr(said_text, "Complete and verified") != NULL);
+    KCHECK(image_is(IMG, one));
+
+    /* Bytes changed in the middle (the disk holding it went bad): the
+     * chunk no longer matches FILE.sums and is copied again. */
+    KCHECK_EQ(vfs_open(IMG, FILE_WRITE, &f), 0);
+    static const char junk[] = "this was not on the source disk";
+    KCHECK_EQ(vfs_seek(f, (5 << 20) + 1000, SEEK_SET), (5 << 20) + 1000);
+    KCHECK_EQ(vfs_write(f, junk, sizeof junk), (long)sizeof junk);
+    vfs_close(f);
+    vfs_sync_path(IMG);
+    KCHECK(!image_is(IMG, one));
+    capture();
+    cmd_image("--resume ktimgone " IMG);
+    KCHECK(said("1.0 MB of the image no longer matches"));
+    KCHECK(strstr(said_text, "Complete and verified") != NULL);
+    KCHECK(image_is(IMG, one));
+
+    /* A power cut after FILE.map was removed, before FILE.map.new took its
+     * name: the .new one is used. And a half-written .new next to a good
+     * map is not. */
+    KCHECK_EQ(vfs_rename(IMG ".map", IMG ".map.new"), 0);
+    capture();
+    cmd_image("--resume ktimgone " IMG);
+    KCHECK(said("Complete and verified"));
+    KCHECK(image_is(IMG, one));
+    put_text(IMG ".map.new", "# Mapfile. Created by Kovalen's image command\n0x000");
+    capture();
+    cmd_image("--resume ktimgone " IMG);
+    KCHECK(said("Complete and verified"));
+
+    vfs_unlink(IMG);
+    vfs_unlink(IMG ".map");
+    vfs_unlink(IMG ".map.new");
+    vfs_unlink(IMG ".sums");
+    vfs_unlink(IMG ".sha256");
+    drop_source(one);
+    drop(dst);
+    vfs_rmdir(DST);
+}
+
+/* The source is pulled out halfway: "Source disappeared", what is left is
+ * "not copied yet" - never bad sectors - and plugged in again, --resume
+ * finishes it. */
+KTEST(shell_image_says_when_the_source_disappears)
+{
+    struct block_device *dst = fat_disk("ktimgd", 48 * 2048, DST);
+    struct block_device *one = id_source("ktimgone", 0x11111111);
+    KCHECK(dst != NULL && one != NULL);
+    healed = true;
+    pull_at = 6000;
+    capture();
+    cmd_image("ktimgone " IMG);
+    pull_at = ~0ull;
+    one->detached = false;
+    KCHECK(said("Source disappeared"));
+    KCHECK(strstr(said_text, "0 unreadable sectors") != NULL);
+    KCHECK(strstr(said_text, "'image --resume ktimgone " IMG "' continues") != NULL);
+    KCHECK_EQ(map_lines(IMG ".map", '-', NULL), 0);
+    KCHECK_EQ(map_lines(IMG ".map", '?', NULL), 1);
+
+    capture();
+    cmd_image("--resume ktimgone " IMG);
+    KCHECK(said("Complete"));
+    KCHECK(image_is(IMG, one));
+
+    vfs_unlink(IMG);
+    vfs_unlink(IMG ".map");
+    vfs_unlink(IMG ".sums");
+    drop_source(one);
+    drop(dst);
+    vfs_rmdir(DST);
 }

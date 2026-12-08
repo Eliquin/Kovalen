@@ -129,14 +129,19 @@ struct fat_check_report {
     uint32_t cross_links;       /* two files sharing a cluster              */
     uint32_t size_mismatches;   /* file size doesn't match its chain        */
     uint32_t repaired;          /* problems fixed (with repair)             */
-    bool     free_count_wrong;  /* FSInfo's free-cluster count was wrong    */
+    bool     free_count_wrong;  /* the free-cluster count was wrong: a check
+                                 * only reports it, a repair corrects it   */
+    bool     free_count_saved;  /* repair: FSInfo on the disk holds the
+                                 * corrected count now (read back)         */
     bool     was_dirty;         /* not unmounted cleanly last time          */
 };
 
 /* Check the whole volume (fs must be a mounted FAT filesystem and its lock
- * held; see vfs_with_filesystem). With `repair`, fix what can be fixed
- * safely: free lost clusters, cut broken chains, correct sizes and the free
- * count. Repairing needs no files open on the volume (-EBUSY). */
+ * held; see vfs_with_filesystem). Without `repair` nothing is changed -
+ * not even the free count in memory, so no later sync writes what a check
+ * found. With `repair`, fix what can be fixed safely: free lost clusters,
+ * cut broken chains, correct sizes and the free count, then sync.
+ * Repairing needs no files open on the volume (-EBUSY). */
 int  fat_check(struct filesystem *fs, bool repair, struct fat_check_report *out);
 /* The same, reporting progress; a check without repair can be cancelled
  * (-ECANCELED; nothing was changed). */
