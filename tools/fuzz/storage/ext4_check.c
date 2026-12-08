@@ -40,6 +40,7 @@
 #include "shim.h"
 #include "fs/vfs.h"
 #include "fs/ext4.h"
+#include "fs/ext4_internal.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
 #include "proc/cred.h"
@@ -47,6 +48,7 @@
 static const char *out_dir;
 static const char *e2fsck;
 static int failures;
+static int err_ignored;
 
 static void fail(const char *format, ...)
 {
@@ -488,6 +490,305 @@ done:
     free(image);
 }
 
+/* -------------------------------------------------------- big folders -- */
+
+/* Does the folder at `path` have an index, and how deep (-1: none)? */
+static int index_depth(struct filesystem *fs, const char *path)
+{
+    struct volume *v = fs->data;
+    struct node *n;
+    if (ext4_walk(v, path, &n) < 0)
+        return -2;
+    int depth = -1;
+    if (n->flags & FL_INDEX) {
+        struct mapping m;
+        uint8_t *b = malloc(v->block_size);
+        if (ext4_map_block(v, n, 0, &m) == 0 && !m.zero && ext4_meta_read(v, m.physical, b) == 0)
+            depth = b[0x1E];
+        free(b);
+    }
+    ext4_node_put(v, n);
+    return depth;
+}
+
+/* Linux's debugfs, next to e2fsck. */
+static void debugfs_path(char *out, size_t size)
+{
+    snprintf(out, size, "%s", e2fsck);
+    char *slash = strrchr(out, '/');
+    snprintf(slash ? slash + 1 : out, 32, "debugfs");
+}
+
+/* The index's entries with the "continued" bit (a hash split over two
+ * leaves), as Linux's debugfs lists them. */
+static int continued_entries(const char *image, const char *folder)
+{
+    if (e2fsck == NULL)
+        return -1;
+    char command[1200], debugfs[600];
+    debugfs_path(debugfs, sizeof debugfs);
+    snprintf(command, sizeof command, "%s -R 'htree %s' '%s' 2>/dev/null", debugfs, folder, image);
+    FILE *p = popen(command, "r");
+    if (p == NULL)
+        return -1;
+    char line[512];
+    int odd = 0;
+    while (fgets(line, sizeof line, p) != NULL) {
+        unsigned hash, block;
+        int entry;
+        if (sscanf(line, "Entry #%d: Hash 0x%x, block %u", &entry, &hash, &block) == 3 &&
+            (hash & 1))
+            odd++;
+    }
+    pclose(p);
+    return odd;
+}
+
+static void big_name(char *out, size_t size, const char *folder, int i)
+{
+    /* Names of many lengths. */
+    snprintf(out, size, "%s/file %05d %.*s", folder, i, i % 47,
+             "with some padding to make the names longer.....");
+}
+
+static void big_folders(size_t size, const char *name)
+{
+    printf("  big folders on a new %zu MiB volume\n", size >> 20);
+    uint8_t *image = new_volume(size, "Big");
+    if (image == NULL)
+        return;
+    struct fuzz_disk d;
+    fuzz_disk_init(&d, "vol0", image, size, false);
+    struct filesystem *fs = mount(&d);
+    if (fs == NULL)
+        return;
+    const struct fs_ops *ops = fs->ops;
+    const int count = 5000;
+    char p[300], q[300];
+    CHECK_EQ(ops->mkdir(fs, "big"), 0);
+    CHECK_EQ(ops->mkdir(fs, "other"), 0);
+    for (int i = 0; i < count; i++) {
+        big_name(p, sizeof p, "big", i);
+        CHECK_EQ(write_file(fs, p, p, strlen(p)), 0);
+        if (i == 10)
+            CHECK_EQ(index_depth(fs, "big"), -1);     /* one block: no index yet */
+    }
+    CHECK_EQ(index_depth(fs, "big"), size < (64u << 20) ? 1 : 0);
+    CHECK_EQ(count_entries(fs, "big"), count);
+    struct file_info info;
+    for (int i = 0; i < count; i++) {
+        big_name(p, sizeof p, "big", i);
+        CHECK_EQ(ops->stat(fs, p, &info), 0);
+        CHECK_EQ(info.size, strlen(p));
+    }
+    CHECK_EQ(ops->stat(fs, "big/not there", &info), -ENOENT);
+    /* Every third goes; every fifth moves to the other folder; every
+     * seventh is renamed in place; then new names come. */
+    for (int i = 0; i < count; i += 3) {
+        big_name(p, sizeof p, "big", i);
+        CHECK_EQ(ops->unlink(fs, p), 0);
+    }
+    int moved = 0;
+    for (int i = 1; i < count; i++) {
+        if (i % 3 == 0)
+            continue;
+        big_name(p, sizeof p, "big", i);
+        if (i % 5 == 0) {
+            big_name(q, sizeof q, "other", i);
+            CHECK_EQ(ops->rename(fs, p, q), 0);
+            moved++;
+        } else if (i % 7 == 0) {
+            snprintf(q, sizeof q, "big/renamed %d", i);
+            CHECK_EQ(ops->rename(fs, p, q), 0);
+        }
+    }
+    for (int i = 0; i < count / 2; i++) {
+        snprintf(p, sizeof p, "big/again %d", i);
+        CHECK_EQ(ops->mkdir(fs, p), 0);
+    }
+    /* A file over another (rename replaces it), across the folders. */
+    big_name(p, sizeof p, "other", 10);
+    big_name(q, sizeof q, "big", 1);
+    CHECK_EQ(ops->rename(fs, p, q), 0);
+    int left = count - (count + 2) / 3 - moved + count / 2;
+    moved--;
+    CHECK_EQ(ops->rename(fs, q, "big/again 3"), -EISDIR);
+    CHECK_EQ(count_entries(fs, "big"), left);
+    CHECK_EQ(count_entries(fs, "other"), moved);
+    /* A folder with an index moves, and its ".." follows. */
+    CHECK_EQ(ops->rename(fs, "other", "big/again 7/other"), 0);
+    CHECK_EQ(ops->stat(fs, "big/again 7/other", &info), 0);
+    CHECK_EQ(index_depth(fs, "big/again 7/other"), 0);
+    CHECK_EQ(info.links, 2);
+    info = info_of(fs, "big/again 7", &err_ignored);
+    CHECK_EQ(info.links, 3);
+    for (int i = 1; i < count; i++) {
+        big_name(p, sizeof p, "big", i);
+        int want = i % 3 == 0 || i % 5 == 0 || i % 7 == 0 ? -ENOENT : 0;
+        CHECK_EQ(ops->stat(fs, p, &info), want);
+    }
+    read_tree(fs, "", 0);
+    own_check(fs, name);
+    unmount(fs);
+    fs = mount(&d);
+    if (fs != NULL) {
+        CHECK_EQ(count_entries(fs, "big"), left);
+        snprintf(p, sizeof p, "big/renamed %d", 7 * 11);
+        CHECK_EQ(fs->ops->stat(fs, p, &info), 0);
+        own_check(fs, name);
+        unmount(fs);
+    }
+    char path[512];
+    save(name, image, size, path);
+    e2fsck_clean(name, path);
+    free(image);
+}
+
+/* Names whose hashes are equal, in pairs: many, so that leaves are split
+ * between two names of one hash and the index needs its "continued" bit. */
+struct named_hash {
+    uint32_t hash, index;
+};
+
+static int by_hash(const void *a, const void *b)
+{
+    const struct named_hash *x = a, *y = b;
+    return x->hash < y->hash ? -1 : x->hash > y->hash ? 1 : (int)x->index - (int)y->index;
+}
+
+static void collisions(size_t size, const char *name)
+{
+    printf("  hash collisions on a new %zu MiB volume\n", size >> 20);
+    uint8_t *image = new_volume(size, "Same");
+    if (image == NULL)
+        return;
+    struct fuzz_disk d;
+    fuzz_disk_init(&d, "vol0", image, size, false);
+    struct filesystem *fs = mount(&d);
+    if (fs == NULL)
+        return;
+    struct volume *v = fs->data;
+    uint32_t version = v->def_hash_version + (v->hash_unsigned ? 3 : 0);
+    const uint32_t tries = 3u << 20;
+    struct named_hash *all = malloc(tries * sizeof *all);
+    for (uint32_t i = 0; i < tries; i++) {
+        char n[32];
+        snprintf(n, sizeof n, "c%07u", i);
+        all[i] = (struct named_hash){ ext4_dx_hash(v, version, n, strlen(n)), i };
+    }
+    qsort(all, tries, sizeof *all, by_hash);
+    uint32_t *pairs = malloc(tries * sizeof *pairs);
+    uint32_t found = 0;
+    for (uint32_t i = 0; i + 1 < tries; i++)
+        if (all[i].hash == all[i + 1].hash) {
+            pairs[found++] = all[i].index;
+            pairs[found++] = all[i + 1].index;
+            i++;
+        }
+    free(all);
+    printf("    %u names in pairs of one hash\n", found);
+    CHECK(found >= 1000, "too few colliding names: %u", found);
+    const struct fs_ops *ops = fs->ops;
+    char p[64];
+    CHECK_EQ(ops->mkdir(fs, "same"), 0);
+    for (uint32_t i = 0; i < found; i++) {
+        snprintf(p, sizeof p, "same/c%07u", pairs[i]);
+        CHECK_EQ(write_file(fs, p, p, 3), 0);
+    }
+    struct file_info info;
+    for (uint32_t i = 0; i < found; i++) {
+        snprintf(p, sizeof p, "same/c%07u", pairs[i]);
+        CHECK_EQ(ops->stat(fs, p, &info), 0);
+    }
+    /* One name of every fourth pair goes; its twin must still be found. */
+    for (uint32_t i = 0; i + 1 < found; i += 8) {
+        snprintf(p, sizeof p, "same/c%07u", pairs[i + 1]);
+        CHECK_EQ(ops->unlink(fs, p), 0);
+        snprintf(p, sizeof p, "same/c%07u", pairs[i]);
+        CHECK_EQ(ops->stat(fs, p, &info), 0);
+    }
+    CHECK_EQ(count_entries(fs, "same"), (int)(found - (found + 7) / 8));
+    own_check(fs, name);
+    unmount(fs);
+    char path[512];
+    save(name, image, size, path);
+    e2fsck_clean(name, path);
+    int odd = continued_entries(path, "same");
+    if (odd >= 0) {
+        printf("    %d index entries marked \"continued\"\n", odd);
+        CHECK(odd > 0, "no leaf was split between two names of one hash");
+    }
+    free(pairs);
+    free(image);
+}
+
+/* An index as deep as it may go: without largedir (two levels), the
+ * folder is full - a clean -ENOSPC; with it, a third level. Long names
+ * and 1 KiB blocks: three names a leaf, so it fills soon. */
+static void index_limits(bool largedir)
+{
+    const size_t size = 96u << 20;
+    printf("  a folder index to its limit (%s)\n", largedir ? "largedir: 3 levels" : "2 levels");
+    uint8_t *image = new_volume(size, "Deep");
+    if (image == NULL)
+        return;
+    if (largedir) {
+        uint8_t *sb = image + 1024;
+        uint32_t incompat;
+        memcpy(&incompat, sb + SB_INCOMPAT, 4);
+        incompat |= INCOMPAT_LARGEDIR;
+        memcpy(sb + SB_INCOMPAT, &incompat, 4);
+        uint32_t c = ext4_sb_csum(sb);
+        memcpy(sb + SB_CHECKSUM, &c, 4);
+    }
+    struct fuzz_disk d;
+    fuzz_disk_init(&d, "vol0", image, size, false);
+    struct filesystem *fs = mount(&d);
+    if (fs == NULL)
+        return;
+    const struct fs_ops *ops = fs->ops;
+    CHECK_EQ(ops->mkdir(fs, "deep"), 0);
+    char p[300];
+    int made = 0, err = 0, files = 0, limit = largedir ? 80000 : 200000;
+    while (made < limit) {
+        if (made % 60000 == 0) {
+            snprintf(p, sizeof p, "target-%d", files++);
+            CHECK_EQ(write_file(fs, p, "x", 1), 0);
+        }
+        char q[300];
+        snprintf(q, sizeof q, "deep/%06d%0244d", made, 0);
+        err = ops->link(fs, p, q);
+        if (err < 0)
+            break;
+        made++;
+        if (largedir && made % 1000 == 0 && index_depth(fs, "deep") == 2)
+            break;                      /* three levels, and some names in them */
+    }
+    printf("    %d names, then %d; index depth %d\n", made, err, index_depth(fs, "deep"));
+    struct fs_info info;
+    ops->statfs(fs, &info);
+    if (largedir) {
+        CHECK_EQ(err, 0);
+        CHECK_EQ(index_depth(fs, "deep"), 2);
+    } else {
+        CHECK_EQ(err, -ENOSPC);
+        CHECK(info.free_bytes > (8u << 20), "the volume, not the index, ran out");
+        CHECK_EQ(index_depth(fs, "deep"), 1);
+        CHECK(!fs->read_only, "a full index made the volume read-only");
+        /* A name out, a name in. */
+        snprintf(p, sizeof p, "deep/%06d%0244d", 77, 0);
+        CHECK_EQ(ops->unlink(fs, p), 0);
+        CHECK_EQ(ops->link(fs, "target-0", p), 0);
+    }
+    CHECK_EQ(count_entries(fs, "deep"), made);
+    own_check(fs, "deep index");
+    unmount(fs);
+    char path[512];
+    save(largedir ? "index-largedir.img" : "index-full.img", image, size, path);
+    e2fsck_clean(largedir ? "a 3-level index" : "a full 2-level index", path);
+    free(image);
+}
+
 /* ----------------------------------------------------- power cuts -- */
 
 /* The "disk": what it holds for good is `durable`; the driver reads its
@@ -639,6 +940,19 @@ static void workload(struct filesystem *fs)
         snprintf(p, sizeof p, "wrap/%04d", i);
         write_file(fs, p, p, 9);
         if (i % 20 == 19)
+            ops->sync(fs);
+    }
+    ops->sync(fs);
+    /* "wrap" has an index now: names out of it, and across to "docs". */
+    for (int i = 0; i < 1500; i += 2) {
+        char a[64], b[64];
+        snprintf(a, sizeof a, "wrap/%04d", i);
+        snprintf(b, sizeof b, "docs/w%04d", i);
+        if (i % 4 == 0)
+            ops->rename(fs, a, b);
+        else
+            ops->unlink(fs, a);
+        if (i % 100 == 98)
             ops->sync(fs);
     }
     ops->sync(fs);
@@ -834,6 +1148,33 @@ static void linux_volume(const char *disk_path, uint64_t start, uint64_t size, c
     STEP("sticky removed");
     CHECK_EQ(ops->chmod(fs, "secret.txt", 0600), 0);
     STEP("chmod");
+    /* Thousands of names through the htree Linux made: in, out, across. */
+    char a[300], b[300];
+    for (int i = 0; i < 3000; i++) {
+        snprintf(a, sizeof a, "big-folder/kovalen %04d with a longer name.txt", i);
+        CHECK_EQ(write_file(fs, a, a, 10), 0);
+    }
+    STEP("3000 names into the htree folder");
+    for (int i = 1; i < 600; i += 2) {
+        snprintf(a, sizeof a, "big-folder/entry-%04d.txt", i);
+        CHECK_EQ(ops->unlink(fs, a), 0);
+    }
+    for (int i = 0; i < 3000; i += 3) {
+        snprintf(a, sizeof a, "big-folder/kovalen %04d with a longer name.txt", i);
+        snprintf(b, sizeof b, "docs/moved %04d", i);
+        CHECK_EQ(ops->rename(fs, a, b), 0);
+    }
+    STEP("names out of the htree folder, and across");
+    struct file_info info;
+    for (int i = 0; i < 3000; i++) {
+        snprintf(a, sizeof a, "big-folder/kovalen %04d with a longer name.txt", i);
+        CHECK_EQ(ops->stat(fs, a, &info), i % 3 == 0 ? -ENOENT : 0);
+    }
+    for (int i = 0; i < 600; i++) {
+        snprintf(a, sizeof a, "big-folder/entry-%04d.txt", i);
+        CHECK_EQ(ops->stat(fs, a, &info), i % 2 == 1 || i == 0 ? -ENOENT : 0);
+    }
+    CHECK_EQ(count_entries(fs, "big-folder"), 299 + 1 + 2000);
 #undef STEP
     unmount(fs);
     fs = mount(&d);
@@ -846,6 +1187,88 @@ static void linux_volume(const char *disk_path, uint64_t start, uint64_t size, c
     snprintf(what, sizeof what, "linux-%s.img", name);
     save(what, image, size, path);
     e2fsck_clean(name, path);
+    free(image);
+}
+
+/* A volume Linux made whose folder hashes take chars as UNSIGNED (the
+ * superblock's flag; what Linux on ARM makes), with an htree of names
+ * past ASCII - where signed and unsigned hashes differ. */
+static void linux_unsigned_volume(void)
+{
+    if (e2fsck == NULL)
+        return;
+    printf("  writing a volume with unsigned name hashes, made by Linux\n");
+    char tools[400], tree[400], img[400], command[8192];
+    snprintf(tools, sizeof tools, "%s", e2fsck);
+    char *slash = strrchr(tools, '/');
+    if (slash != NULL)
+        *slash = '\0';
+    snprintf(tree, sizeof tree, "%s/unsigned-tree", out_dir);
+    snprintf(img, sizeof img, "%s/linux-unsigned.img", out_dir);
+    snprintf(command, sizeof command, "mkdir -p '%s/u' && find '%s' -mindepth 2 -delete", tree,
+             tree);
+    if (system(command) != 0) {
+        fail("unsigned: can't make %s", tree);
+        return;
+    }
+    for (int i = 0; i < 700; i++) {
+        char path[700];
+        snprintf(path, sizeof path, "%s/u/\xc3\xa9t\xc3\xa9 %04d \xe6\x97\xa5\xe6\x9c\xac", tree, i);
+        FILE *f = fopen(path, "w");
+        if (f != NULL)
+            fclose(f);
+    }
+    snprintf(command, sizeof command,
+             "(rm -f '%s' && truncate -s 32M '%s' && %s/mke2fs -q -F -t ext4 -b 1024 -d '%s' '%s' "
+             "&& %s/debugfs -w -R 'ssv flags 2' '%s' && %s/e2fsck -fyD '%s'; %s/e2fsck -fn '%s') "
+             ">/dev/null 2>&1",
+             img, img, tools, tree, img, tools, img, tools, img, tools, img);
+    if (system(command) != 0) {
+        printf("    (mke2fs, debugfs or e2fsck didn't make it: skipped)\n");
+        return;
+    }
+    const size_t size = 32u << 20;
+    uint8_t *image = calloc(1, size);
+    FILE *in = fopen(img, "rb");
+    if (in == NULL || fread(image, 1, size, in) != size) {
+        fail("unsigned: can't read %s", img);
+        if (in != NULL)
+            fclose(in);
+        free(image);
+        return;
+    }
+    fclose(in);
+    struct fuzz_disk d;
+    fuzz_disk_init(&d, "vol0", image, size, false);
+    struct filesystem *fs = mount(&d);
+    if (fs == NULL) {
+        free(image);
+        return;
+    }
+    struct volume *v = fs->data;
+    CHECK(v->hash_unsigned, "the unsigned flag isn't seen");
+    CHECK_EQ(index_depth(fs, "u"), 0);
+    const struct fs_ops *ops = fs->ops;
+    struct file_info info;
+    char a[300];
+    for (int i = 0; i < 700; i++) {
+        snprintf(a, sizeof a, "u/\xc3\xa9t\xc3\xa9 %04d \xe6\x97\xa5\xe6\x9c\xac", i);
+        CHECK_EQ(ops->stat(fs, a, &info), 0);
+    }
+    for (int i = 0; i < 1500; i++) {
+        snprintf(a, sizeof a, "u/\xc3\xbc\xc3\xb1\xc3\xae %04d \xf0\x9f\x8c\x8d", i);
+        CHECK_EQ(write_file(fs, a, a, 4), 0);
+    }
+    for (int i = 0; i < 700; i += 2) {
+        snprintf(a, sizeof a, "u/\xc3\xa9t\xc3\xa9 %04d \xe6\x97\xa5\xe6\x9c\xac", i);
+        CHECK_EQ(ops->unlink(fs, a), 0);
+    }
+    CHECK_EQ(count_entries(fs, "u"), 350 + 1500);
+    own_check(fs, "unsigned hashes");
+    unmount(fs);
+    char path[512];
+    save("linux-unsigned-written.img", image, size, path);
+    e2fsck_clean("a volume with unsigned hashes", path);
     free(image);
 }
 
@@ -866,6 +1289,7 @@ int main(int argc, char **argv)
         out_dir = argc > 3 ? argv[3] : ".";
         e2fsck = getenv("E2FSCK");
         linux_volumes(argv[2]);
+        linux_unsigned_volume();
         printf("ext4 host check (Linux volumes): %s\n", failures ? "FAILED" : "all good");
         return failures ? 1 : 0;
     }
@@ -876,9 +1300,21 @@ int main(int argc, char **argv)
     out_dir = argv[1];
     e2fsck = getenv("E2FSCK");
     int cuts = argc > 2 ? atoi(argv[2]) : 200;
-    operations(32u << 20, "operations-1k.img", true);
-    operations(600u << 20, "operations-4k.img", false);
-    power_cuts(cuts);
+    /* EXT4_ONLY=ops,big,cuts runs only those parts (for working on one). */
+    const char *only = getenv("EXT4_ONLY");
+    if (only == NULL || strstr(only, "ops")) {
+        operations(32u << 20, "operations-1k.img", true);
+        operations(600u << 20, "operations-4k.img", false);
+    }
+    if (only == NULL || strstr(only, "big")) {
+        big_folders(32u << 20, "big-1k.img");
+        big_folders(600u << 20, "big-4k.img");
+        collisions(32u << 20, "collisions-1k.img");
+        index_limits(false);
+        index_limits(true);
+    }
+    if (only == NULL || strstr(only, "cuts"))
+        power_cuts(cuts);
     if (failures > 0) {
         printf("ext4 host check: %d failure(s)\n", failures);
         return 1;

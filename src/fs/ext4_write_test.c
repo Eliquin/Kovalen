@@ -12,6 +12,7 @@
 #include "test/ktest.h"
 #include "fs/vfs.h"
 #include "fs/ext4.h"
+#include "fs/ext4_internal.h"
 #include "fs/storage.h"
 #include "shell/files.h"
 #include "block/block.h"
@@ -400,6 +401,113 @@ KTEST(ext4_runs_out_of_space_and_inodes_cleanly)
     }
     drop_disk();
     kfree(buf);
+    KCHECK_EQ(err, 0);
+}
+
+/* ------------------------------------------------- folder indexes -- */
+
+/* How deep a folder's htree index is (-1: it has none). */
+struct depth_query {
+    const char *path;
+    int depth;
+};
+
+static int index_depth_in(struct filesystem *fs, void *arg)
+{
+    struct depth_query *q = arg;
+    struct volume *v = fs->data;
+    struct node *n;
+    q->depth = -2;
+    int err = ext4_walk(v, q->path, &n);
+    if (err < 0)
+        return err;
+    q->depth = -1;
+    if (n->flags & FL_INDEX) {
+        struct mapping m;
+        uint8_t *b = kmalloc(v->block_size);
+        if (b != NULL && ext4_map_block(v, n, 0, &m) == 0 && !m.zero &&
+            ext4_meta_read(v, m.physical, b) == 0)
+            q->depth = b[0x1E];
+        kfree(b);
+    }
+    ext4_node_put(v, n);
+    return 0;
+}
+
+static int index_depth(const char *path)
+{
+    struct depth_query q = { path, -2 };
+    vfs_with_filesystem(MOUNT, index_depth_in, &q);
+    return q.depth;
+}
+
+static void big_folder(struct ktest_context *ktest_ctx)
+{
+    char p[96], q[96];
+    struct file_info info;
+    KCHECK_EQ(vfs_mkdir(MOUNT "/big"), 0);
+    KCHECK_EQ(vfs_mkdir(MOUNT "/other"), 0);
+    for (int i = 0; i < 2500; i++) {
+        ksnprintf(p, sizeof p, MOUNT "/big/name number %04d of the big folder", i);
+        KCHECK_EQ(write_path(p, "x", 1), 1);
+        if (i == 5)
+            KCHECK_EQ(index_depth("big"), -1);      /* one block: no index yet */
+        if (ktest_ctx->failed)
+            return;
+    }
+    KCHECK_EQ(index_depth("big"), 1);               /* 1 KiB blocks: two levels */
+    KCHECK_EQ(count_dir(MOUNT "/big"), 2500);
+    for (int i = 0; i < 2500; i += 7) {
+        ksnprintf(p, sizeof p, MOUNT "/big/name number %04d of the big folder", i);
+        KCHECK_EQ(vfs_stat(p, &info), 0);
+    }
+    KCHECK_EQ(vfs_stat(MOUNT "/big/name number 2500 of the big folder", &info), -ENOENT);
+    /* Out, across, in place. */
+    for (int i = 0; i < 2500; i += 2) {
+        ksnprintf(p, sizeof p, MOUNT "/big/name number %04d of the big folder", i);
+        if (i % 4 == 0) {
+            KCHECK_EQ(vfs_unlink(p), 0);
+        } else {
+            ksnprintf(q, sizeof q, MOUNT "/other/moved %04d", i);
+            KCHECK_EQ(vfs_rename(p, q), 0);
+        }
+    }
+    for (int i = 0; i < 600; i++) {
+        ksnprintf(p, sizeof p, MOUNT "/big/sub %d", i);
+        KCHECK_EQ(vfs_mkdir(p), 0);
+    }
+    KCHECK_EQ(count_dir(MOUNT "/big"), 1250 + 600);
+    KCHECK_EQ(count_dir(MOUNT "/other"), 625);
+    KCHECK_EQ(index_depth("other"), 0);
+    /* An indexed folder moves: its ".." (in the index root) follows. */
+    KCHECK_EQ(vfs_rename(MOUNT "/other", MOUNT "/big/sub 9/other"), 0);
+    KCHECK_EQ(vfs_stat(MOUNT "/big/sub 9", &info), 0);
+    KCHECK_EQ(info.links, 3);
+    KCHECK_EQ(vfs_stat(MOUNT "/big/sub 9/other/moved 0002", &info), 0);
+    KCHECK_EQ(vfs_stat(MOUNT "/big/name number 0001 of the big folder", &info), 0);
+    KCHECK_EQ(vfs_stat(MOUNT "/big/name number 0002 of the big folder", &info), -ENOENT);
+    KCHECK_EQ(problems(MOUNT), 0);      /* every index walked whole */
+}
+
+KTEST(ext4_keeps_folder_indexes)
+{
+    int err = make_disk(16 * MIB, NULL);
+    if (err == 0)
+        err = mount_it();
+    if (err == 0) {
+        big_folder(ktest_ctx);
+        unmount_it();
+    }
+    if (err == 0 && !ktest_ctx->failed) {
+        err = mount_it();
+        if (err == 0) {
+            KCHECK_EQ(count_dir(MOUNT "/big"), 1850);
+            KCHECK_EQ(count_dir(MOUNT "/big/sub 9/other"), 625);
+            KCHECK_EQ(problems(MOUNT), 0);
+            unmount_it();
+        }
+    }
+    drop_disk();
     KCHECK_EQ(err, 0);
 }
 

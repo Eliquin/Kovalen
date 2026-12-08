@@ -881,15 +881,29 @@ static void write_linux_volume(struct ktest_context *ktest_ctx, const char *base
     KCHECK_EQ(vfs_stat(path, &info), 0);
     KCHECK_EQ(info.links, 1);
 
-    /* The htree folder: a name in, a name out (its index is dropped). */
+    /* The htree folder: names in, out and across, through its index
+     * (kept: the host's debugfs checks it is still there). */
     ksnprintf(path, sizeof path, "%s/big-folder/entry-new.txt", base);
     KCHECK_EQ(put_file(path, "new\n", 4), 4);
     ksnprintf(path, sizeof path, "%s/big-folder/entry-0000.txt", base);
     KCHECK_EQ(vfs_unlink(path), 0);
+    for (int i = 0; i < 1200; i++) {
+        ksnprintf(path, sizeof path, "%s/big-folder/kovalen-%04d.txt", base, i);
+        KCHECK_EQ(put_file(path, "k", 1), 1);
+    }
+    for (int i = 0; i < 1200; i += 3) {
+        ksnprintf(path, sizeof path, "%s/big-folder/kovalen-%04d.txt", base, i);
+        ksnprintf(other, sizeof other, "%s/docs/moved-%04d.txt", base, i);
+        KCHECK_EQ(vfs_rename(path, other), 0);
+    }
     ksnprintf(path, sizeof path, "%s/big-folder", base);
-    KCHECK_EQ(count_dir(path), 600);
+    KCHECK_EQ(count_dir(path), 600 + 800);
     ksnprintf(path, sizeof path, "%s/big-folder/entry-0599.txt", base);
     KCHECK_EQ(vfs_stat(path, &info), 0);
+    ksnprintf(path, sizeof path, "%s/big-folder/kovalen-1199.txt", base);
+    KCHECK_EQ(vfs_stat(path, &info), 0);
+    ksnprintf(path, sizeof path, "%s/big-folder/kovalen-1197.txt", base);
+    KCHECK_EQ(vfs_stat(path, &info), -ENOENT);
 
     /* An extent tree cut, a file past 4 GiB written, space set aside
      * (uninitialised) written into. */

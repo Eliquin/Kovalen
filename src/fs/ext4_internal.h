@@ -2,10 +2,12 @@
  * ext4_internal.h - what the parts of the ext4 driver share. Not for the
  * rest of the kernel: fs/ext4.h is the driver's face.
  *
- * The driver is five files:
+ * The driver is these files:
  *   ext4.c          mounting, and reading: inodes, extent trees, block
  *                   maps, folders, inline data (see the long comment there
  *                   for ext4 in a few minutes)
+ *   ext4_htree.c    hashed folder indexes (dir_index): lookups through
+ *                   them, and keeping them right as names come and go
  *   ext4_journal.c  the journal (jbd2): every change to the volume's
  *                   bookkeeping goes through a TRANSACTION written there
  *                   first; replaying it after a crash
@@ -14,7 +16,9 @@
  *                   orphan list
  *   ext4_write.c    the file operations that change things: create, write,
  *                   truncate, delete, folders, rename, links, chmod, chown
- *   ext4_fsck.c     checking a volume, and making a new one (mkfs)
+ *   ext4_fsck.c     checking a volume
+ *   ext4_mkfs.c     making a new volume (format --ext4)
+ *   ext4_grow.c     growing a volume to fill its (enlarged) partition
  *
  * Every on-disk number is little-endian, except in the journal (jbd2
  * came from a big-endian world, and its blocks are big-endian).
@@ -358,6 +362,9 @@ struct volume {
     uint32_t csum_seed;
     uint8_t  uuid[16];
     char     label[17];
+    uint32_t hash_seed[4];              /* for folder index hashes        */
+    bool     hash_unsigned;             /* names hashed as unsigned chars */
+    uint8_t  def_hash_version;          /* the hash new indexes use       */
     uint64_t free_clusters;
     struct group *group;
     uint8_t *block;                     /* scratch: one block */
@@ -430,6 +437,25 @@ struct dirent {
     uint8_t  name_length;
     char     name[256];
 };
+
+/* A place in a folder block being changed (in the transaction): the
+ * entry at `at`, the one before it in the block (UINT32_MAX: none). */
+struct dir_place {
+    uint8_t *b;
+    uint64_t lblk;
+    uint32_t at, before;
+};
+
+/* An htree index that can't be used (ext4_htree.c): readers read the
+ * folder in order instead; writers drop the index. Never leaves the
+ * driver. */
+#define EXT4_BAD_INDEX      (-4095)
+
+/* The bytes an entry with a name of `length` needs (rounded to 4). */
+static inline uint32_t ext4_dirent_size(uint32_t length)
+{
+    return (DIRENT_HEADER + length + 3) & ~3u;
+}
 
 static inline struct volume *volume_of(struct filesystem *fs)
 {
@@ -554,7 +580,46 @@ int  ext4_evict(struct volume *v, struct node *n);
 /* Cut the node's blocks to what `size` needs (crash-safe, in steps). */
 int  ext4_cut_blocks(struct volume *v, struct node *n, uint64_t size);
 
+/* ------------------------------------------------------ ext4_htree.c -- */
+/* The hash of a name, as folder indexes use it (version: the root's hash
+ * kind, unsigned ones included). */
+uint32_t ext4_dx_hash(const struct volume *v, uint32_t version, const char *name, size_t length);
+bool ext4_dx_csum_ok(const struct volume *v, const struct node *n, const uint8_t *b, uint32_t at);
+/* May a lookup go through the folder's index? */
+bool ext4_dx_usable(const struct volume *v, const struct node *dir);
+/* Through the index: 0, -ENOENT, an error, or EXT4_BAD_INDEX. */
+int  ext4_dx_lookup(struct volume *v, struct node *dir, const char *name, size_t length,
+                    uint32_t *ino);
+/* Can an indexed folder be changed through its index? 0, EXT4_BAD_INDEX
+ * (drop it first), or an error. */
+int  ext4_dx_check(struct volume *v, struct node *dir);
+/* Would one more name fit (-ENOSPC: the index is as deep as it may be,
+ * and the leaf is full)? Changes nothing. */
+int  ext4_dx_room(struct volume *v, struct node *dir, const char *name, size_t length);
+int  ext4_dx_find(struct volume *v, struct node *dir, const char *name, size_t length,
+                  struct dir_place *out);
+int  ext4_dx_add(struct volume *v, struct node *dir, const char *name, size_t length,
+                 uint32_t ino, uint8_t type);
+/* A folder of one full block becomes indexed (block 0 the root, its
+ * entries in a new block 1). */
+int  ext4_dx_make_index(struct volume *v, struct node *dir);
+/* Check a folder's whole index: the problems found (ext4_check). */
+uint32_t ext4_dx_verify(struct volume *v, struct node *dir);
+/* Point an indexed folder's ".." elsewhere. */
+int  ext4_dx_set_parent(struct volume *v, struct node *dir, uint32_t parent);
+
 /* ------------------------------------------------------ ext4_write.c -- */
+/* Folder blocks, for ext4_htree.c. */
+uint32_t ext4_dir_end(const struct volume *v);
+void ext4_dir_seal(struct volume *v, struct node *dir, uint8_t *b);
+void ext4_dir_put_entry(struct volume *v, uint8_t *e, uint32_t ino, uint32_t length,
+                        const char *name, size_t name_length, uint8_t type);
+bool ext4_dir_entry_ok(const struct volume *v, const uint8_t *e, uint32_t at, uint32_t end);
+/* Folder block `lblk` with entries, in the transaction, checked (*b NULL
+ * for a hole). */
+int  ext4_dir_leaf_write(struct volume *v, struct node *dir, uint64_t lblk, uint8_t **b);
+/* One more (zeroed) block at the folder's end, in the transaction. */
+int  ext4_dir_append(struct volume *v, struct node *dir, uint64_t *lblk, uint8_t **b);
 int  ext4_w_open(struct filesystem *fs, const char *path, unsigned flags,
                  struct vfs_file *file);
 long ext4_w_write(struct vfs_file *file, uint64_t offset, const void *buffer, size_t size);

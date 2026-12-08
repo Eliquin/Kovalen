@@ -38,7 +38,8 @@
  * Big folders get an HTREE (dir_index): their first block and some others
  * hold a hash index instead of entries. Those blocks are made to look like
  * entries nobody uses, so reading every block in order still sees every
- * name exactly once - which is what we do (no hashing).
+ * name exactly once - which is how a folder is listed. Looking a name up
+ * goes through the index (ext4_htree.c): a few blocks instead of all.
  *
  * METADATA_CSUM: the superblock, group descriptors, bitmaps, inodes,
  * extent blocks and folder blocks each carry a CRC-32C (seeded with the
@@ -862,25 +863,6 @@ void ext4_set_record_length(const struct volume *v, uint8_t *e, uint32_t length)
         put16(e + 4, (uint16_t)((length & 65532) | ((length >> 16) & 3)));
 }
 
-/* Check an htree index block's checksum: the counted entries, then the
- * tail with its checksum field as zeros. `at` is where the count/limit
- * pair is. */
-static bool dx_csum_ok(const struct volume *v, const struct node *n, const uint8_t *b,
-                       uint32_t at)
-{
-    static const uint8_t zeros[4];
-    if (at + 4 > v->block_size)
-        return false;
-    uint32_t limit = get16(b + at), count = get16(b + at + 2);
-    uint32_t tail = at + limit * 8;
-    if (count > limit || tail + 8 > v->block_size)
-        return false;
-    uint32_t c = crc32c_raw(n->csum_seed, b, at + count * 8);
-    c = crc32c_raw(c, b + tail, 4);
-    c = crc32c_raw(c, zeros, 4);
-    return c == get32(b + tail + 4);
-}
-
 /*
  * Load folder block `lblk` into n->data, checked. Sets *entries_end to
  * where its entries end (before the checksum tail), 0 for a block without
@@ -918,7 +900,7 @@ static int dir_block(struct volume *v, struct node *n, uint64_t lblk, uint32_t *
         uint32_t at = root ? 0x18u + b[0x1D] : 8u;
         if (root && b[0x1D] != 8)
             return -EIO;
-        if (v->csum && n->data_block != lblk && csum_wrong(dx_csum_ok(v, n, b, at))) {
+        if (v->csum && n->data_block != lblk && csum_wrong(ext4_dx_csum_ok(v, n, b, at))) {
             klog_warn("ext4: %s: folder inode %u: an index block has a wrong checksum",
                       v->dev->name, n->ino);
             return -EIO;
@@ -1064,15 +1046,24 @@ static bool ascii_same(const char *a, const char *b, size_t length)
     return true;
 }
 
-/* Find `name` (`length` bytes) in folder `dir`, reading it in order. In a
- * case-insensitive ("casefold") folder a name differing only in ASCII
- * case is found too. */
+/* Find `name` (`length` bytes) in folder `dir`: through its index if it
+ * has one we can use, else reading it in order. In a case-insensitive
+ * ("casefold") folder a name differing only in ASCII case is found too
+ * (in order: such folders hash names differently). */
 int ext4_dir_lookup(struct volume *v, struct node *dir, const char *name, size_t length,
                     uint32_t *ino)
 {
     if (length == 0 || length > 255)
         return -ENOENT;
     bool fold = (dir->flags & FL_CASEFOLD) != 0;
+    if (!fold && ext4_dx_usable(v, dir) &&
+        !(length <= 2 && name[0] == '.' && (length == 1 || name[1] == '.'))) {
+        int r = ext4_dx_lookup(v, dir, name, length, ino);
+        if (r != EXT4_BAD_INDEX)
+            return r;
+        klog_warn("ext4: %s: folder inode %u: its index can't be used; read in order",
+                  v->dev->name, dir->ino);
+    }
     uint32_t folded = 0;
     uint64_t position = 0;
     struct dirent *e = kmalloc(sizeof *e);
@@ -1694,6 +1685,10 @@ static int take_superblock(struct volume *v, const uint8_t *sb)
     v->backup_bgs[0] = get32(sb + SB_BACKUP_BGS);
     v->backup_bgs[1] = get32(sb + SB_BACKUP_BGS + 4);
     v->reserved_gdt = (v->compat & COMPAT_RESIZE_INODE) ? get16(sb + SB_RESERVED_GDT) : 0;
+    for (int i = 0; i < 4; i++)
+        v->hash_seed[i] = get32(sb + SB_HASH_SEED + 4 * i);
+    v->hash_unsigned = (get32(sb + SB_FLAGS) & 0x0002) != 0;
+    v->def_hash_version = sb[SB_DEF_HASH_VERSION];
     v->cluster_size = v->block_size;
     if (v->ro_compat & RO_COMPAT_BIGALLOC) {
         uint32_t clog = get32(sb + SB_LOG_CLUSTER_SIZE);

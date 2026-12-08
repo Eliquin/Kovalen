@@ -4,7 +4,7 @@
  * A small mkfs: it makes the kind of volume this driver writes, the way
  * mke2fs 1.47 would with a few options turned off:
  *
- *   features   has_journal ext_attr | filetype extents 64bit |
+ *   features   has_journal ext_attr dir_index | filetype extents 64bit |
  *              sparse_super large_file huge_file dir_nlink extra_isize
  *              metadata_csum
  *   blocks     1 KiB below 512 MiB (one group per 8 MiB), else 4 KiB
@@ -14,8 +14,9 @@
  *
  * Not made (each is optional, and e2fsck is happy without): flex_bg
  * (every group keeps its own bitmaps and inode table, as in ext3),
- * resize_inode (the volume can't be grown in place), dir_index (folders
- * are read in order), orphan_file (the classic orphan list is used).
+ * resize_inode (the volume can't be grown in place), orphan_file (the
+ * classic orphan list is used). With dir_index a folder gets a hashed
+ * index when it outgrows its first block (ext4_htree.c).
  *
  * THE LAYOUT. The volume is cut into GROUPS of 8 * block_size blocks.
  * Groups 0, 1 and the powers of 3, 5 and 7 ("sparse_super") start with a
@@ -158,7 +159,7 @@ int ext4_format(struct block_device *dev, const char *label)
     v->incompat = INCOMPAT_FILETYPE | INCOMPAT_EXTENTS | INCOMPAT_64BIT;
     v->ro_compat = RO_COMPAT_SPARSE_SUPER | RO_COMPAT_LARGE_FILE | RO_COMPAT_HUGE_FILE |
                    RO_COMPAT_DIR_NLINK | RO_COMPAT_EXTRA_ISIZE | RO_COMPAT_METADATA_CSUM;
-    v->compat = COMPAT_HAS_JOURNAL | COMPAT_EXT_ATTR;
+    v->compat = COMPAT_HAS_JOURNAL | COMPAT_EXT_ATTR | COMPAT_DIR_INDEX;
     v->csum = true;
     v->cluster_size = bs;
     v->first_ino = FIRST_INO;
