@@ -529,6 +529,13 @@ void ext4_meta_freed(struct volume *v, uint64_t block);
  * transaction: commit first if it would grow too big. A SAFE POINT:
  * pointers from ext4_meta_write are void after it. */
 int  ext4_tx_room(struct volume *v, uint32_t blocks);
+/* The most blocks one transaction may hold on this volume (its log must
+ * take them, with their descriptors). */
+uint32_t ext4_tx_max(const struct volume *v);
+
+/* ------------------------------------------------------- ext4_grow.c -- */
+/* Tests only: a smaller cap on each grow step's transaction (0: none). */
+extern uint32_t ext4_grow_step_limit;
 /* Write the running transaction to the journal, then in place. */
 int  ext4_commit(struct volume *v);
 /* Make the journal empty: everything committed is in place on the disk. */

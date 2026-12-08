@@ -511,6 +511,74 @@ KTEST(ext4_keeps_folder_indexes)
     KCHECK_EQ(err, 0);
 }
 
+/* ---------------------------------------------------------- growing -- */
+
+/* A 12 MiB volume at the start of a 72 MiB disk, grown to fill it: its
+ * files kept, the new room usable, the driver's check clean. */
+KTEST(ext4_grows_a_volume)
+{
+    int err = make_disk(72 * MIB, NULL);    /* formatted at 72 MiB: done again */
+    uint64_t sectors = disk != NULL ? disk->sectors : 0;
+    if (err == 0) {
+        disk->sectors = 12 * MIB / SECTOR_SIZE;
+        err = ext4_format(disk, "KtGrow");
+        disk->sectors = sectors;
+    }
+    static uint8_t data[64 * 1024];
+    if (err == 0)
+        err = mount_it();
+    if (err == 0) {
+        for (uint32_t i = 0; i < 8; i++) {
+            char path[64];
+            ksnprintf(path, sizeof path, MOUNT "/before-%u", i);
+            fill(data, sizeof data, i, 0);
+            KCHECK_EQ(write_path(path, data, sizeof data), (long)sizeof data);
+        }
+        unmount_it();
+    }
+    char why[200] = "";
+    if (err == 0) {
+        /* Never smaller. */
+        KCHECK(ext4_grow(disk, 8 * MIB / SECTOR_SIZE, why, sizeof why) < 0);
+        KCHECK(strstr(why, "smaller") != NULL);
+        struct ext4_grow_info info;
+        KCHECK_EQ(ext4_grow_peek(disk, &info), 0);
+        KCHECK_EQ(info.sectors, 12 * MIB / SECTOR_SIZE);
+        KCHECK(info.max_sectors >= sectors);
+        err = ext4_grow(disk, sectors, why, sizeof why);
+        if (err != 0)
+            kprintf("grow: %s\n", why);
+    }
+    if (err == 0)
+        err = mount_it();
+    if (err == 0) {
+        struct fs_info fsi;
+        KCHECK_EQ(vfs_statfs(MOUNT, &fsi), 0);
+        KCHECK(fsi.total_bytes > 70ull * MIB && fsi.total_bytes <= 72ull * MIB);
+        KCHECK_EQ(fsi.read_only, 0);
+        for (uint32_t i = 0; i < 8; i++) {
+            char path[64];
+            ksnprintf(path, sizeof path, MOUNT "/before-%u", i);
+            KCHECK_EQ(read_at(path, 0, data, sizeof data), (long)sizeof data);
+            KCHECK(matches(data, sizeof data, i, 0));
+        }
+        /* 40 MiB: more than the old volume held. */
+        for (uint32_t i = 0; i < 640; i++) {
+            char path[64];
+            ksnprintf(path, sizeof path, MOUNT "/after-%u", i);
+            fill(data, sizeof data, i + 100, 0);
+            if (write_path(path, data, sizeof data) != (long)sizeof data) {
+                KCHECK(false);
+                break;
+            }
+        }
+        KCHECK_EQ(problems(MOUNT), 0);
+        unmount_it();
+    }
+    drop_disk();
+    KCHECK_EQ(err, 0);
+}
+
 /* ------------------------------------------ the journal after a crash -- */
 
 /* The disk as it is below the cache: what a crash would leave. */

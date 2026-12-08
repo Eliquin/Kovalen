@@ -672,10 +672,18 @@ points with descriptor, revoke and commit blocks and checksum v3;
 file data written first, as data=ordered; checkpointing; replay at
 mount in Linux's three passes; freed blocks reused only after their
 commit), `ext4_mkfs.c` (`format --ext4`) and `ext4_fsck.c` (`fsck`,
-a check that only reads). Decisions: an htree folder loses its index at
-its first change (the index blocks become ordinary entry blocks and the
-INDEX flag is cleared; Linux reads it the same and rebuilds an index
-when `e2fsck -D` runs); inline files and folders become extent-mapped at
+a check that only reads). Decisions: ~~an htree folder loses its index at
+its first change~~ **done (owner's decision, December 2026): the htree
+index is kept up to date** (`ext4_htree.c`: names go into and out of the
+right leaf by Linux's hash - legacy, half MD4 or TEA, signed or unsigned,
+with the volume's seed; a full leaf splits, with the "continued" bit
+when a hash spans two leaves; the index grows from one level to two, and
+to three with largedir; past that a new name is refused with -ENOSPC
+before anything changes, and the log says why; a folder outgrowing its
+first block gets an index on dir_index volumes; lookups go through the
+index; every index block's checksum tail kept and journaled; `fsck`
+checks every index; an index Kovalen can't use is still dropped, as
+before); inline files and folders become extent-mapped at
 their first change; files mapped by ext2/ext3 block maps are not
 written (`-EROFS`). Read-only, with the reason in the log and the
 shell: ext2, ext3, a volume with errors or an orphan_file still holding
@@ -687,10 +695,26 @@ ENOSPC for space and inodes, deep extent trees, an htree folder, files
 deleted while open, journal replay, 24 power cuts on a RAM disk that
 stops writing), on volumes Linux made (`e2fsck -fn` and `debugfs` after
 the run) and on the host (`make ext4-host-check`: hundreds of power cuts,
-each replayed by Kovalen and by Linux and checked by `e2fsck`). Not yet:
-the htree index kept up to date, the orphan_file feature (the classic
-orphan list is used), access times, `mkfs` with flex_bg and a resize
-inode. Homes stay on FAT32 until step 5 (homes on ext4, inside the S8
+each replayed by Kovalen and by Linux and checked by `e2fsck`).
+**Done (owner's decision, December 2026): volumes can grow.** `format
+--ext4` makes flex_bg (bitmaps and inode tables of up to 16 groups
+together), a resize inode with reserved descriptor blocks (room to grow
+1024 times, as mke2fs) and dir_index, `e2fsck -fn` clean at 16 sizes.
+`ext4_grow.c` grows an unmounted volume to fill its partition (`disk
+resize PART SIZE`, `disk merge`, and `disk grow PART` when the partition
+is already bigger): new groups added in steps, each one journal
+transaction (superblock, descriptors, the resize inode and its lists,
+the old last group's bitmap), the one block past the old end written and
+synced first; backups rewritten at the end. Refused with a plain reason:
+shrinking, meta_bg, bigalloc, sparse_super2, past 2^32 blocks (that needs
+meta_bg) or 2^32 inodes, past the reserved descriptor blocks (and with
+no resize inode, past the last descriptor block). Tested: power cuts at 200 places
+during a grow in many steps (50 in `make ext4-host-check`), each clean after Kovalen's and Linux's
+replay; volumes Linux made grown by Kovalen; volumes grown by
+`resize2fs` mounted and written. Not yet: the orphan_file feature (the
+classic orphan list is used), access times, shrinking ext4, growing
+online (mounted), the Disks app offering ext4 resizing (the kernel and
+the `disk` command do). Homes stay on FAT32 until step 5 (homes on ext4, inside the S8
 encryption), which can now build on this: it needs `format --ext4` on
 the encrypted device and the security store moved to an ext4 volume.
 

@@ -23,7 +23,8 @@
  *   create + format   wipe the start of the free space, write the table,
  *                     then format the new partition
  *   grow              partition first (bigger than its file system is
- *                     fine), then the file system (fat_resize)
+ *                     fine), then the file system (fat_resize; ext4_grow,
+ *                     which only grows)
  *   shrink            file system first, then the partition
  *   merge             one table write (the second partition gone, the
  *                     first one bigger), then the file system grows
@@ -31,6 +32,7 @@
 #include "fs/diskman.h"
 #include "fs/storage.h"
 #include "fs/fat.h"
+#include "fs/ext4.h"
 #include "fs/vfs.h"
 #include "block/block.h"
 #include "block/ptable.h"
@@ -214,6 +216,13 @@ static void describe_volume(struct block_device *dev, struct disk_part *p)
                 if (!peek.clean)
                     p->flags |= DPART_FS_DIRTY;
             }
+        }
+    } else if (p->fs == DISK_FS_EXT4) {
+        struct ext4_grow_info grow;
+        if (ext4_grow_peek(dev, &grow) == 0) {
+            p->fs_max_sectors = grow.max_sectors;
+            if (!(p->flags & DPART_MOUNTED))
+                p->fs_bytes = grow.sectors * SECTOR_SIZE;
         }
     }
 }
@@ -1351,22 +1360,68 @@ static int op_set(struct run *r)
     return err;
 }
 
-/* Is `e` a FAT32 volume that can be resized: unmounted, clean? *peek
- * filled. Storage lock held. */
-static int resizable(struct run *r, struct block_device *dev, struct fat_peek *peek)
+/* What a resizable volume allows: FAT32 grows and shrinks; ext4 only
+ * grows (its journal makes that safe; an unclean one is replayed first). */
+struct resize_limits {
+    bool     ext4;
+    uint64_t size;                      /* the file system's, in sectors   */
+    uint64_t min_sectors, max_sectors;
+    char     why_max[200];              /* ext4: why not bigger            */
+};
+
+/* Is `dev` a volume that can be resized: FAT32 (unmounted cleanly) or
+ * ext4? *lim filled. Storage lock held. */
+static int resizable(struct run *r, struct block_device *dev, struct resize_limits *lim)
 {
     bool writable;
     uint32_t fs = probe_fs(dev, &writable);
-    if (fs != DISK_FS_FAT32 || fat_peek(dev, peek) < 0) {
-        say(r, "%s holds no FAT32 volume. Kovalen only resizes FAT32: making the partition "
-            "bigger would give the file system inside no more room.", dev->name);
+    memset(lim, 0, sizeof *lim);
+    struct ext4_grow_info info;
+    if (fs == DISK_FS_EXT4 && ext4_grow_peek(dev, &info) == 0) {
+        lim->ext4 = true;
+        lim->size = info.sectors;
+        lim->min_sectors = info.sectors;
+        lim->max_sectors = info.max_sectors;
+        strlcpy(lim->why_max, info.why_not, sizeof lim->why_max);
+        return 0;
+    }
+    struct fat_peek peek;
+    if (fs != DISK_FS_FAT32 || fat_peek(dev, &peek) < 0) {
+        say(r, "%s holds no FAT32 or ext4 volume. Kovalen resizes only those: making the "
+            "partition bigger would give the file system inside no more room.", dev->name);
         return -EINVAL;
     }
-    if (!peek->clean && storage_mount_point(dev, (char[FILE_PATH_MAX]){ 0 }) < 0) {
+    if (!peek.clean && storage_mount_point(dev, (char[FILE_PATH_MAX]){ 0 }) < 0) {
         say(r, "%s was not unmounted cleanly. Check and repair it first.", dev->name);
         return -EINVAL;
     }
+    lim->size = peek.total_sectors;
+    lim->min_sectors = peek.min_sectors;
+    lim->max_sectors = peek.max_sectors;
     return 0;
+}
+
+/* "can grow to 2 GiB at most: ..." for the volume on `name`. */
+static void say_too_big(struct run *r, const char *name, const struct resize_limits *lim,
+                        const char *ending)
+{
+    char max[24];
+    size_text(lim->max_sectors * SECTOR_SIZE, max, sizeof max);
+    if (lim->ext4 && lim->max_sectors <= lim->size)
+        say(r, "The ext4 volume on %s can't grow: %s.%s", name, lim->why_max, ending);
+    else if (lim->ext4)
+        say(r, "The ext4 volume on %s can grow to %s at most: %s.%s", name, max,
+            lim->why_max, ending);
+    else
+        say(r, "The FAT32 volume on %s can grow to %s at most: its allocation table was "
+            "made for that size (it was formatted without more room to grow).%s", name, max,
+            ending);
+}
+
+static int grow_fs(const struct resize_limits *lim, struct block_device *dev, uint64_t sectors,
+                   char *why, size_t size)
+{
+    return lim->ext4 ? ext4_grow(dev, sectors, why, size) : fat_resize(dev, sectors, why, size);
 }
 
 static int op_resize(struct run *r)
@@ -1374,7 +1429,7 @@ static int op_resize(struct run *r)
     struct disk_request *rq = r->rq;
     struct pt_entry *e;
     struct block_device *dev;
-    struct fat_peek peek;
+    struct resize_limits lim;
     int err = table_editable(r);
     if (err == 0)
         err = find_target(r, rq->number, &e, &dev);
@@ -1389,28 +1444,39 @@ static int op_resize(struct run *r)
         err = -EINVAL;
     }
     if (err == 0)
-        err = resizable(r, dev, &peek);
+        err = resizable(r, dev, &lim);
     uint64_t old_sectors = err == 0 ? e->sectors : 0;
     bool grow = rq->sectors > old_sectors;
+    /* The same size, with an ext4 volume smaller than its partition (the
+     * partition was made bigger by another tool, or growing the file
+     * system failed last time): only the file system grows. */
+    bool fs_only = err == 0 && rq->sectors == old_sectors && lim.ext4 &&
+                   lim.size < old_sectors;
     char size[24];
     size_text(rq->sectors * SECTOR_SIZE, size, sizeof size);
-    if (err == 0 && rq->sectors == old_sectors) {
-        say(r, "%s already has that size.", dev->name);
+    if (err == 0 && rq->sectors == old_sectors && !fs_only) {
+        say(r, "%s already has that size%s.", dev->name,
+            lim.ext4 ? ", and its volume fills it" : "");
         err = -EINVAL;
+    } else if (err == 0 && lim.ext4 && rq->sectors < old_sectors) {
+        say(r, "Kovalen can only make ext4 volumes bigger, not smaller (Linux's resize2fs "
+            "can shrink them).");
+        err = -EINVAL;
+    } else if (err == 0 && fs_only && rq->sectors > lim.max_sectors) {
+        say_too_big(r, dev->name, &lim, "");
+        err = -ENOSPC;
+    } else if (err == 0 && fs_only) {
+        /* Nothing to check about the table. */
     } else if (err == 0 && (e->start + rq->sectors) % PT_ALIGN != 0) {
         say(r, "The new end must be on a 1 MiB boundary.");
         err = -EINVAL;
     } else if (err == 0 && grow && !ptable_region_free(r->t, e->start, rq->sectors, rq->number)) {
         say(r, "There is not enough free space right after %s for %s.", dev->name, size);
         err = -EINVAL;
-    } else if (err == 0 && rq->sectors > peek.max_sectors) {
-        char max[24];
-        size_text(peek.max_sectors * SECTOR_SIZE, max, sizeof max);
-        say(r, "The FAT32 volume on %s can grow to %s at most: its allocation table was "
-            "made for that size (it was formatted without more room to grow).", dev->name,
-            max);
+    } else if (err == 0 && rq->sectors > lim.max_sectors) {
+        say_too_big(r, dev->name, &lim, "");
         err = -ENOSPC;
-    } else if (err == 0 && rq->sectors < peek.min_sectors) {
+    } else if (err == 0 && rq->sectors < lim.min_sectors) {
         say(r, "%s would be too small for FAT32.", size);
         err = -ENOSPC;
     }
@@ -1428,7 +1494,22 @@ static int op_resize(struct run *r)
     if (err < 0)
         return err;
 
-    char why[160];
+    char why[200];
+    if (fs_only) {
+        set_phase(r, 100, "Growing the file system");
+        err = ext4_grow(dev, rq->sectors, why, sizeof why);
+        if (err < 0) {
+            say(r, "The volume on %s could not grow: %s Nothing was changed.", name, why);
+            return err;
+        }
+        struct ext4_grow_info now;
+        if (ext4_grow_peek(dev, &now) == 0 && now.sectors == lim.size)
+            say(r, "The volume on %s already uses all of its partition it can: the rest is "
+                "too small for another block group.", name);
+        else
+            say(r, "The volume on %s now fills its partition (%s).", name, size);
+        return 0;
+    }
     if (grow) {
         /* 1. The partition (its file system keeps its old size: valid). */
         err = ptable_set_size(r->t, rq->number, rq->sectors);
@@ -1443,11 +1524,12 @@ static int op_resize(struct run *r)
         storage_lock();
         dev = run_hold(r, block_get(name));
         storage_unlock();
-        err = dev != NULL ? fat_resize(dev, rq->sectors, why, sizeof why) : -ENODEV;
+        err = dev != NULL ? grow_fs(&lim, dev, rq->sectors, why, sizeof why) : -ENODEV;
         if (err < 0) {
             say(r, "The partition %s was made bigger, but its file system could not grow: "
-                "%s The volume still works at its old size.", name,
-                dev != NULL ? why : "the device disappeared.");
+                "%s The volume still works at its old size.%s", name,
+                dev != NULL ? why : "the device disappeared.",
+                lim.ext4 ? " 'disk grow' tries again." : "");
             return err;
         }
         say(r, "%s now has %s.", name, size);
@@ -1483,7 +1565,7 @@ static int op_merge(struct run *r)
     struct disk_request *rq = r->rq;
     struct pt_entry *a, *b;
     struct block_device *keep, *lose;
-    struct fat_peek peek;
+    struct resize_limits lim;
     int err = table_editable(r);
     if (err == 0)
         err = find_target(r, rq->number, &a, &keep);
@@ -1513,13 +1595,10 @@ static int op_merge(struct run *r)
         }
     }
     if (err == 0)
-        err = resizable(r, keep, &peek);
-    if (err == 0 && merged > peek.max_sectors) {
-        char max[24];
-        size_text(peek.max_sectors * SECTOR_SIZE, max, sizeof max);
-        say(r, "%s's FAT32 volume can grow to %s at most (its allocation table was made "
-            "for that), less than the two partitions together. They can't be merged.",
-            keep->name, max);
+        err = resizable(r, keep, &lim);
+    if (err == 0 && merged > lim.max_sectors) {
+        say_too_big(r, keep->name, &lim, " That is less than the two partitions together, "
+                    "so they can't be merged.");
         err = -ENOSPC;
     }
     if (err == 0)
@@ -1552,8 +1631,8 @@ static int op_merge(struct run *r)
     storage_lock();
     keep = run_hold(r, block_get(name));
     storage_unlock();
-    char why[160];
-    err = keep != NULL ? fat_resize(keep, merged, why, sizeof why) : -ENODEV;
+    char why[200];
+    err = keep != NULL ? grow_fs(&lim, keep, merged, why, sizeof why) : -ENODEV;
     char size[24];
     size_text(merged * SECTOR_SIZE, size, sizeof size);
     if (err < 0) {

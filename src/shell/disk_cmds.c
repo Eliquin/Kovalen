@@ -48,6 +48,7 @@ static const struct {
     { "name", DISK_SUB_NAME },         { "type", DISK_SUB_TYPE },
     { "check", DISK_SUB_CHECK },       { "repair", DISK_SUB_REPAIR },
     { "jobs", DISK_SUB_JOBS },         { "cancel", DISK_SUB_CANCEL },
+    { "grow", DISK_SUB_GROW },
 };
 
 enum disk_subcommand disk_parse_subcommand(const char *word)
@@ -919,6 +920,42 @@ static void do_resize(const char *word, const char *size_word)
     kfree(l);
 }
 
+/* `disk grow PART`: the ext4 volume on it grows to fill the partition
+ * (after the partition was made bigger elsewhere, or growing it failed). */
+static void do_grow(const char *word)
+{
+    struct disk_layout *l;
+    const struct disk_part *p = find_part(word, &l);
+    if (p == NULL || !writable(l)) {
+        kfree(l);
+        return;
+    }
+    char part[24], now[24];
+    size_words(p->sectors * DISK_SECTOR, part, sizeof part);
+    size_words(p->fs_bytes, now, sizeof now);
+    if (p->fs != DISK_FS_EXT4) {
+        kprintf("disk: 'disk grow' is for ext4 volumes; %s holds %s. To make a FAT32 "
+                "partition bigger, use 'disk resize %s SIZE'.\n", p->device,
+                p->fs == DISK_FS_FAT32 ? "FAT32" : "no ext4", p->device);
+    } else if (p->fs_bytes != 0 && p->fs_bytes / DISK_SECTOR >= p->sectors) {
+        kprintf("The ext4 volume on %s already fills its partition (%s); nothing to do.\n",
+                p->device, part);
+    } else {
+        if (p->fs_bytes != 0)
+            kprintf("The ext4 volume on %s (%s) grows to fill its partition (%s) and keeps "
+                    "its files.\n", p->device, now, part);
+        else
+            kprintf("The ext4 volume on %s grows to fill its partition (%s) and keeps its "
+                    "files.\n", p->device, part);
+        struct disk_request r = request_for(DISK_OP_RESIZE, l, p);
+        r.sectors = p->sectors;
+        unmount_first(l, NULL, &r);
+        if (protected_ok(p, &r))
+            start(&r);
+    }
+    kfree(l);
+}
+
 /* label / name / type: one property of a partition. */
 static void do_set(enum disk_subcommand sub, const char *word, const char *value)
 {
@@ -1018,7 +1055,8 @@ static void usage(void)
             "       disk new-table DISK gpt|mbr     disk create DISK SIZE|all [fat32|raw] "
             "[LABEL]\n"
             "       disk delete PART    disk format PART [LABEL]    disk merge PART NEXT\n"
-            "       disk resize PART SIZE    disk label|name|type PART TEXT\n"
+            "       disk resize PART SIZE    disk grow PART (ext4: fill the partition)\n"
+            "       disk label|name|type PART TEXT\n"
             "       disk check PART [repair]    disk repair DISK (a GPT with one bad copy)\n"
             "  DISK is like usb0, PART like usb0p1; SIZE like 512M or 2G. Types: basic, "
             "linux, efi, ntfs, 0xNN.\n");
@@ -1059,6 +1097,7 @@ void cmd_disk(const char *args)
     case DISK_SUB_FORMAT:    fits = n == 1 || n == 2; break;
     case DISK_SUB_MERGE:     fits = n == 2; break;
     case DISK_SUB_RESIZE:    fits = n == 2; break;
+    case DISK_SUB_GROW:      fits = n == 1; break;
     case DISK_SUB_CHECK:     fits = n == 1 || (n == 2 && strcmp(w[2], "repair") == 0); break;
     case DISK_SUB_REPAIR:    fits = n == 1; break;
     default:                 fits = n == 2; break;      /* label, name, type */
@@ -1091,6 +1130,7 @@ void cmd_disk(const char *args)
     case DISK_SUB_FORMAT:    do_format(w[1], n == 2 ? w[2] : NULL); break;
     case DISK_SUB_MERGE:     do_merge(w[1], w[2]); break;
     case DISK_SUB_RESIZE:    do_resize(w[1], w[2]); break;
+    case DISK_SUB_GROW:      do_grow(w[1]); break;
     case DISK_SUB_CHECK:     do_check(w[1], n == 2); break;
     case DISK_SUB_REPAIR:    do_repair_table(w[1]); break;
     default:                 do_set(sub, w[1], w[2]); break;

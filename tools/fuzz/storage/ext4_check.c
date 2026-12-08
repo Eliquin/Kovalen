@@ -1146,6 +1146,428 @@ static void power_cuts(int cuts)
     free(base);
 }
 
+/* -------------------------------------------------------------- grow -- */
+
+static uint64_t blocks_of(const uint8_t *image)
+{
+    uint32_t lo, hi, incompat;
+    memcpy(&lo, image + 1024 + 0x04, 4);
+    memcpy(&hi, image + 1024 + 0x150, 4);
+    memcpy(&incompat, image + 1024 + 0x60, 4);
+    return lo | ((incompat & 0x80) ? (uint64_t)hi << 32 : 0);
+}
+
+/* An image file into memory, `size` bytes (zeros past the file's end). */
+static uint8_t *load_image(const char *path, size_t size)
+{
+    uint8_t *image = calloc(1, size);
+    FILE *in = fopen(path, "rb");
+    if (in == NULL) {
+        fail("can't read %s", path);
+        free(image);
+        return NULL;
+    }
+    size_t got = fread(image, 1, size, in);
+    (void)got;
+    fclose(in);
+    return image;
+}
+
+/* Files "keep-N" of 300 KiB each, a folder of names; checked by keep_check. */
+static void keep_write(struct filesystem *fs, int count)
+{
+    static uint8_t data[300 << 10];
+    fs->ops->mkdir(fs, "names");
+    for (int i = 0; i < count; i++) {
+        char p[64];
+        snprintf(p, sizeof p, "keep-%d", i);
+        fill(data, sizeof data, (uint32_t)i + 7, 0);
+        CHECK_EQ(write_file(fs, p, data, sizeof data), 0);
+    }
+    for (int i = 0; i < 400; i++) {
+        char p[64];
+        snprintf(p, sizeof p, "names/a file named %04d", i);
+        CHECK_EQ(write_file(fs, p, p, 8), 0);
+    }
+}
+
+static void keep_check(struct filesystem *fs, int count, const char *what)
+{
+    static uint8_t data[300 << 10];
+    for (int i = 0; i < count; i++) {
+        char p[64];
+        snprintf(p, sizeof p, "keep-%d", i);
+        long got = read_file(fs, p, 0, data, sizeof data);
+        CHECK(got == (long)sizeof data && matches(data, sizeof data, (uint32_t)i + 7, 0),
+              "%s: %s is not as written", what, p);
+    }
+    CHECK_EQ(count_entries(fs, "names"), 400);
+}
+
+/* Use the new room: files filling about half of what is free. */
+static void use_room(struct filesystem *fs, const char *what)
+{
+    struct fs_info st;
+    if (fs->ops->statfs(fs, &st) != 0) {
+        fail("%s: statfs", what);
+        return;
+    }
+    static uint8_t data[1 << 20];
+    uint64_t want = st.free_bytes / 2 / sizeof data;
+    if (want > 1200)
+        want = 1200;
+    for (uint64_t i = 0; i < want; i++) {
+        char p[64];
+        snprintf(p, sizeof p, "room-%llu", (unsigned long long)i);
+        fill(data, sizeof data, (uint32_t)i, 0);
+        int err = write_file(fs, p, data, sizeof data);
+        if (err != 0) {
+            fail("%s: writing %s into the new room: %d", what, p, err);
+            break;
+        }
+    }
+}
+
+/* Grow the volume in `image` (on a device of `size` bytes) to fill it:
+ * clean for e2fsck, the old files intact, the new room usable. */
+static void grow_and_check(uint8_t *image, size_t size, const char *name, const char *what,
+                           int keep)
+{
+    uint64_t before = blocks_of(image);
+    struct fuzz_disk d;
+    fuzz_disk_init(&d, "vol0", image, size, false);
+    char why[200] = "";
+    int err = ext4_grow(&d.dev, size / 512, why, sizeof why);
+    fuzz_block_users = 0;
+    if (err != 0) {
+        fail("%s: grow: %d (%s)", what, err, why);
+        return;
+    }
+    CHECK(blocks_of(image) > before, "%s: no bigger (%llu blocks)", what,
+          (unsigned long long)before);
+    char path[512];
+    save(name, image, size, path);
+    e2fsck_clean(what, path);
+    struct filesystem *fs = mount(&d);
+    if (fs == NULL)
+        return;
+    CHECK(!fs->read_only, "%s: read-only after growing: %s", what, ext4_why_read_only(fs));
+    if (keep >= 0)
+        keep_check(fs, keep, what);
+    use_room(fs, what);
+    own_check(fs, what);
+    unmount(fs);
+    fuzz_block_users = 0;
+    save(name, image, size, path);
+    char again[160];
+    snprintf(again, sizeof again, "%s, then written", what);
+    e2fsck_clean(again, path);
+}
+
+/* Kovalen's volumes: from `from` MiB to each size in turn. */
+static void grow_kovalen(size_t from, const size_t *to, int count, uint32_t step_limit)
+{
+    size_t size = to[count - 1] << 20;
+    printf("  growing a new %zu MiB volume to %zu MiB in %d go(es)%s\n", from, to[count - 1],
+           count, step_limit ? ", in small steps" : "");
+    uint8_t *image = calloc(1, size);
+    struct fuzz_disk d;
+    fuzz_disk_init(&d, "vol0", image, from << 20, false);
+    if (ext4_format(&d.dev, "Grow") != 0) {
+        fail("format %zu MiB", from);
+        free(image);
+        return;
+    }
+    struct filesystem *fs = mount(&d);
+    if (fs == NULL) {
+        free(image);
+        return;
+    }
+    keep_write(fs, 6);
+    unmount(fs);
+    fuzz_block_users = 0;
+    ext4_grow_step_limit = step_limit;
+    for (int i = 0; i < count; i++) {
+        char what[96];
+        snprintf(what, sizeof what, "%zu MiB grown to %zu MiB", from, to[i]);
+        grow_and_check(image, to[i] << 20, "grown.img", what, 6);
+    }
+    ext4_grow_step_limit = 0;
+    free(image);
+}
+
+/* What can't be done is refused, with words, and changes nothing. */
+static void grow_refusals(void)
+{
+    printf("  growing: what is refused\n");
+    const size_t size = 64u << 20;
+    uint8_t *image = calloc(1, size);
+    struct fuzz_disk d;
+    fuzz_disk_init(&d, "vol0", image, 16u << 20, false);
+    if (ext4_format(&d.dev, "No") != 0) {
+        fail("format 16 MiB");
+        free(image);
+        return;
+    }
+    uint8_t *copy = malloc(size);
+    memcpy(copy, image, size);
+    char why[200];
+    /* Smaller. */
+    fuzz_disk_init(&d, "vol0", image, 16u << 20, false);
+    CHECK(ext4_grow(&d.dev, (8u << 20) / 512, why, sizeof why) < 0 && strstr(why, "smaller"),
+          "shrinking isn't refused: %s", why);
+    /* Bigger than the device. */
+    CHECK(ext4_grow(&d.dev, (64u << 20) / 512, why, sizeof why) < 0, "past the device: %s",
+          why);
+    /* No reserved blocks: only as far as the last descriptor block goes. */
+    image[1024 + 0xCE] = 0;
+    image[1024 + 0xCF] = 0;
+    struct ext4_grow_info info;
+    fuzz_disk_init(&d, "vol0", image, size, false);
+    CHECK_EQ(ext4_grow_peek(&d.dev, &info), 0);
+    CHECK(info.max_sectors <= (128u << 20) / 512 + 2 && strstr(info.why_not, "resize_inode"),
+          "no reserved blocks: %llu sectors, %s", (unsigned long long)info.max_sectors,
+          info.why_not);
+    memcpy(image, copy, size);
+    /* meta_bg. */
+    image[1024 + 0x60] |= 0x10;
+    CHECK(ext4_grow(&d.dev, size / 512, why, sizeof why) < 0 && strstr(why, "meta_bg"),
+          "meta_bg isn't refused: %s", why);
+    CHECK(memcmp(image + 2048, copy + 2048, size - 2048) == 0, "a refusal changed the disk");
+    memcpy(image, copy, size);
+    /* A volume with errors (Kovalen won't write it). */
+    image[1024 + 0x3A] |= 0x2;
+    CHECK(ext4_grow(&d.dev, size / 512, why, sizeof why) < 0 && strstr(why, "e2fsck"),
+          "a volume with errors isn't refused: %s", why);
+    fuzz_block_users = 0;
+    free(copy);
+    free(image);
+}
+
+/* Power cuts while growing (in small steps): after each, the volume is
+ * clean - the old size or the new - for Linux's replay and for ours. */
+static void grow_cuts(int cuts)
+{
+    const size_t from = 24u << 20, size = 400u << 20;
+    uint8_t *base = calloc(1, size);
+    struct fuzz_disk d;
+    fuzz_disk_init(&d, "vol0", base, from, false);
+    if (ext4_format(&d.dev, "Cut") != 0) {
+        fail("format");
+        free(base);
+        return;
+    }
+    struct filesystem *fs = mount(&d);
+    if (fs == NULL)
+        return;
+    keep_write(fs, 4);
+    unmount(fs);
+    fuzz_block_users = 0;
+    uint64_t old_blocks = blocks_of(base);
+
+    uint8_t *image = malloc(size);
+    free(durable);                  /* power_cuts' */
+    durable = malloc(size);
+    ext4_grow_step_limit = 200;
+    /* Count the writes. */
+    memcpy(image, base, size);
+    fuzz_disk_init(&d, "cut0", image, size, false);
+    fuzz_write_hook = cut_write;
+    fuzz_sync_hook = cut_sync;
+    budget = UINT64_MAX;
+    written = 0;
+    power_off = false;
+    waiting_count = 0;
+    char why[200];
+    int err = ext4_grow(&d.dev, size / 512, why, sizeof why);
+    cut_sync(&d.dev);
+    fuzz_write_hook = NULL;
+    fuzz_sync_hook = NULL;
+    fuzz_block_users = 0;
+    if (err != 0) {
+        fail("grow (counting): %d %s", err, why);
+        return;
+    }
+    uint64_t new_blocks = blocks_of(image), total = written;
+    printf("  power cuts while growing %zu to %zu MiB: %d places in %llu sectors\n",
+           from >> 20, size >> 20, cuts, (unsigned long long)total);
+    int bad = 0, at_old = 0, at_new = 0, between = 0;
+    for (int c = 0; c <= cuts; c++) {
+        uint64_t cut = total * (uint64_t)c / (uint64_t)cuts;
+        memcpy(image, base, size);
+        memcpy(durable, base, size);
+        fuzz_disk_init(&d, "cut0", image, size, false);
+        waiting_count = 0;
+        budget = cut;
+        written = 0;
+        power_off = false;
+        chance = (uint32_t)c * 2654435761u + 3;
+        fuzz_write_hook = cut_write;
+        fuzz_sync_hook = cut_sync;
+        ext4_grow(&d.dev, size / 512, why, sizeof why);
+        if (!power_off)
+            land(true);
+        fuzz_write_hook = NULL;
+        fuzz_sync_hook = NULL;
+        fuzz_block_users = 0;
+        memcpy(image, durable, size);
+        int before = failures;
+        char crashed[512], path[512];
+        save("grow-crashed.img", image, size, crashed);
+        if (e2fsck != NULL) {
+            int code = run_e2fsck("-fy -E journal_only", crashed, true);
+            if (code > 1) {
+                fail("grow cut %d: e2fsck can't replay the journal (%d)", c, code);
+            } else if (run_e2fsck("-fn", crashed, true) != 0) {
+                fail("grow cut %d (sector %llu): not clean after Linux's replay", c,
+                     (unsigned long long)cut);
+                run_e2fsck("-fn", crashed, false);
+            }
+        }
+        fs = mount(&d);
+        if (fs == NULL) {
+            bad++;
+            continue;
+        }
+        uint64_t blocks = volume_of(fs)->blocks_count;
+        if (blocks == old_blocks)
+            at_old++;
+        else if (blocks == new_blocks)
+            at_new++;
+        else
+            between++;
+        keep_check(fs, 4, "after a power cut while growing");
+        own_check(fs, "after a power cut while growing");
+        unmount(fs);
+        fuzz_block_users = 0;
+        save("grow-replayed.img", image, size, path);
+        char what[96];
+        snprintf(what, sizeof what, "grow cut %d, replayed by Kovalen", c);
+        e2fsck_clean(what, path);
+        /* And growing again finishes the job. */
+        err = ext4_grow(&d.dev, size / 512, why, sizeof why);
+        fuzz_block_users = 0;
+        CHECK(err == 0 && blocks_of(image) == new_blocks, "grow cut %d: growing again: %d %s",
+              c, err, why);
+        save("grow-finished.img", image, size, path);
+        snprintf(what, sizeof what, "grow cut %d, grown again", c);
+        e2fsck_clean(what, path);
+        if (failures != before)
+            bad++;
+    }
+    ext4_grow_step_limit = 0;
+    printf("  power cuts while growing: %d at the old size, %d part way, %d at the new; %d "
+           "bad\n", at_old, between, at_new, bad);
+    free(durable);
+    durable = NULL;
+    free(image);
+    free(base);
+}
+
+/* Linux's volumes: grown by Kovalen; grown by resize2fs and written by
+ * Kovalen; without a resize inode. */
+static void grow_linux(void)
+{
+    if (e2fsck == NULL)
+        return;
+    char tools[400], img[400], command[8192];
+    snprintf(tools, sizeof tools, "%s", e2fsck);
+    char *slash = strrchr(tools, '/');
+    if (slash != NULL)
+        *slash = '\0';
+    snprintf(img, sizeof img, "%s/linux-grow.img", out_dir);
+    static const struct {
+        const char *what, *mkfs;
+        size_t from, to;
+        bool resize2fs;     /* Linux grows it, Kovalen writes it */
+    } cases[] = {
+        { "Linux's 1 KiB-block volume grown by Kovalen", "-b 1024", 48, 700, false },
+        { "Linux's 4 KiB-block volume grown by Kovalen", "-b 4096", 300, 9000, false },
+        { "Linux's 32-bit volume grown by Kovalen", "-b 4096 -O ^64bit", 200, 4200, false },
+        { "Linux's volume grown by resize2fs", "-b 1024", 40, 500, true },
+        { "Linux's 4 KiB volume grown by resize2fs", "-b 4096", 200, 3000, true },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        printf("  %s (%zu to %zu MiB)\n", cases[i].what, cases[i].from, cases[i].to);
+        snprintf(command, sizeof command,
+                 "(rm -f '%s' && truncate -s %zuM '%s' && %s/mke2fs -q -F -t ext4 %s '%s' && "
+                 "%s/debugfs -w -R 'mkdir names' '%s' && truncate -s %zuM '%s'%s%s%s%s) "
+                 ">/dev/null 2>&1",
+                 img, cases[i].from, img, tools, cases[i].mkfs, img, tools, img, cases[i].to,
+                 img, cases[i].resize2fs ? " && " : "", cases[i].resize2fs ? tools : "",
+                 cases[i].resize2fs ? "/resize2fs " : "", cases[i].resize2fs ? img : "");
+        if (system(command) != 0) {
+            printf("    (mke2fs or resize2fs didn't make it: skipped)\n");
+            continue;
+        }
+        size_t size = cases[i].to << 20;
+        uint8_t *image = load_image(img, size);
+        if (image == NULL)
+            continue;
+        if (cases[i].resize2fs) {
+            struct fuzz_disk d;
+            fuzz_disk_init(&d, "vol0", image, size, false);
+            struct filesystem *fs = mount(&d);
+            if (fs != NULL) {
+                CHECK(!fs->read_only, "%s: read-only: %s", cases[i].what,
+                      ext4_why_read_only(fs));
+                CHECK(volume_of(fs)->blocks_count * volume_of(fs)->block_size == size,
+                      "%s: not grown by resize2fs", cases[i].what);
+                use_room(fs, cases[i].what);
+                own_check(fs, cases[i].what);
+                unmount(fs);
+                fuzz_block_users = 0;
+                char path[512];
+                save("linux-grown-written.img", image, size, path);
+                e2fsck_clean(cases[i].what, path);
+            }
+        } else {
+            grow_and_check(image, size, "linux-grown.img", cases[i].what, -1);
+        }
+        free(image);
+    }
+    /* No resize inode: grows only as far as its last descriptor block
+     * reaches, and says so. */
+    printf("  Linux's volume without a resize inode\n");
+    snprintf(command, sizeof command,
+             "(rm -f '%s' && truncate -s 20M '%s' && %s/mke2fs -q -F -t ext4 -b 1024 "
+             "-O ^resize_inode '%s') >/dev/null 2>&1", img, img, tools, img);
+    if (system(command) != 0)
+        return;
+    size_t size = 400u << 20;
+    uint8_t *image = load_image(img, size);
+    if (image == NULL)
+        return;
+    struct fuzz_disk d;
+    fuzz_disk_init(&d, "vol0", image, size, false);
+    struct ext4_grow_info info;
+    char why[200];
+    CHECK_EQ(ext4_grow_peek(&d.dev, &info), 0);
+    CHECK(info.max_sectors > info.sectors && info.max_sectors < size / 512,
+          "no resize inode: %llu..%llu sectors", (unsigned long long)info.sectors,
+          (unsigned long long)info.max_sectors);
+    CHECK(ext4_grow(&d.dev, size / 512, why, sizeof why) == -ENOSPC && strstr(why, "at most"),
+          "past the descriptors' room isn't refused: %s", why);
+    fuzz_block_users = 0;
+    grow_and_check(image, (size_t)info.max_sectors * 512, "linux-grown.img",
+                   "Linux's volume without a resize inode, grown as far as it goes", -1);
+    free(image);
+}
+
+static void grow_tests(int cuts)
+{
+    static const size_t small[] = { 300 };
+    static const size_t steps[] = { 9, 10, 17, 33, 70, 200 };
+    static const size_t big[] = { 9000 };
+    grow_kovalen(24, small, 1, 0);
+    grow_kovalen(8, steps, 6, 0);
+    grow_kovalen(24, small, 1, 200);
+    grow_kovalen(600, big, 1, 0);
+    grow_refusals();
+    grow_linux();
+    grow_cuts(cuts / 4 > 10 ? cuts / 4 : 10);
+}
+
 /* ------------------------------------------------- volumes Linux made -- */
 
 /* Write to one partition of the test disk run-tests.sh builds with Linux's
@@ -1369,7 +1791,7 @@ int main(int argc, char **argv)
     out_dir = argv[1];
     e2fsck = getenv("E2FSCK");
     int cuts = argc > 2 ? atoi(argv[2]) : 200;
-    /* EXT4_ONLY=mkfs,ops,big,cuts runs only those parts (for working on one). */
+    /* EXT4_ONLY=mkfs,ops,big,cuts,grow runs only those parts (for working on one). */
     const char *only = getenv("EXT4_ONLY");
     if (only == NULL || strstr(only, "mkfs"))
         format_sizes();
@@ -1386,6 +1808,8 @@ int main(int argc, char **argv)
     }
     if (only == NULL || strstr(only, "cuts"))
         power_cuts(cuts);
+    if (only == NULL || strstr(only, "grow"))
+        grow_tests(cuts);
     if (failures > 0) {
         printf("ext4 host check: %d failure(s)\n", failures);
         return 1;
