@@ -498,6 +498,28 @@ void log_scan(const char *log, struct log_counts *out);
 
 /* ------------------------------------------------------------ report.c -- */
 
+/* The report's parts, in this order; `sysmon --print NAME,...` prints
+ * them on the console (the shell's `hw` and `boot`). */
+enum {
+    REPORT_HEADER     = 1u << 0,
+    REPORT_VERDICT    = 1u << 1,    /* the order of report.c's parts from here */
+    REPORT_SENSORS    = 1u << 2,
+    REPORT_EVENTS     = 1u << 3,
+    REPORT_WATCHDOG   = 1u << 4,
+    REPORT_INTERRUPTS = 1u << 5,
+    REPORT_DRIVERS    = 1u << 6,
+    REPORT_SERVICES   = 1u << 7,
+    REPORT_BOARD      = 1u << 8,    /* computer, firmware, processor, memory */
+    REPORT_BOOT       = 1u << 9,    /* boot check, policy, options, steps    */
+    REPORT_DEVICES    = 1u << 10,   /* PCI, USB, NVMe, ... and ACPI tables   */
+    REPORT_ALL        = (1u << 11) - 1,
+};
+/* Those parts as text; returns its length (cut to size - 1). */
+size_t report_build_parts(const struct snapshot *snap, const struct inventory *inv,
+                          const char *program_version, unsigned parts, char *out, size_t size);
+/* REPORT_DEVICES lists only this category ("USB"); NULL: all, with the
+ * ACPI tables. */
+void report_only_devices(const char *category);
 /* The whole report as text; returns its length (cut to size - 1). */
 size_t report_build(const struct snapshot *snap, const struct inventory *inv,
                     const char *program_version, char *out, size_t size);

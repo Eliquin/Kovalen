@@ -406,6 +406,10 @@ understand all of it.
   - `date set 2026-12-08 14:30` and `timezone set +01:00 Berlin` (root)
     set the clock and the time zone; `lock` locks the screen as the
     desktop's Lock does
+  - `hw` shows the hardware as the System Monitor sees it (`hw drivers`,
+    `hw usb`, `hw sensors`, `hw watchdog`, `hw interrupts`, `hw all`) and
+    `boot` the boot check, Secure Boot, the policy, the boot options and
+    each boot step's time; both print `sysmon --print PART`
 - **Graphics** (in user mode, `user/gfx/`): a program can take over the
   screen; it draws a whole frame in its own memory and the kernel copies
   only the parts that changed ("dirty rectangles") - no flicker, little

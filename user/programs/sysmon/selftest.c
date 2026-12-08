@@ -390,6 +390,16 @@ static void test_report(void)
     CHECK(n <= 63 && small[n] == '\0' && small[64] == 'Z', "a short buffer: %zu", n);
     n = report_build(NULL, NULL, "test", text, sizeof text);
     CHECK(strstr(text, "No sample was taken") != NULL, "no snapshot");
+    /* One part at a time (sysmon --print, the shell's hw and boot): only
+     * its heading, nothing of the others. */
+    n = report_build_parts(&hand, NULL, "test", REPORT_SENSORS, text, sizeof text);
+    CHECK(strstr(text, "\nSensors\n") != NULL && strstr(text, "Package temperature") != NULL,
+          "sensors part");
+    CHECK(strstr(text, "Kovalen System Monitor report") == NULL &&
+          strstr(text, "Verdict") == NULL && strstr(text, "Drivers") == NULL, "sensors alone");
+    n = report_build_parts(&hand, NULL, "test", REPORT_BOOT | REPORT_DRIVERS, text, sizeof text);
+    CHECK(strstr(text, "\nBoot\n") != NULL && strstr(text, "\nDrivers\n") != NULL &&
+          strstr(text, "Sensors") == NULL, "boot and drivers parts");
     /* A red sensor makes it a problem. */
     hand.sensors[0].value = 104000;
     hand.sensors[0].status = (uint8_t)classify(&hand.sensors[0].range, UNIT_CELSIUS, true,

@@ -89,3 +89,14 @@ KTEST(the_sysmon_app_writes_a_report)
     kfree(text);
     vfs_unlink(path);
 }
+
+/* `sysmon --print PARTS` (the shell's hw and boot): each part the shell
+ * offers prints and ends with 0; an unknown part is a usage error. */
+KTEST(the_sysmon_app_prints_single_parts)
+{
+    KCHECK_EQ(RUN("sysmon", "--print", "boot"), 0);
+    KCHECK_EQ(RUN("sysmon", "--print", "board,drivers,usb"), 0);
+    KCHECK_EQ(RUN("sysmon", "--print", "watchdog,interrupts,devices"), 0);
+    KCHECK_EQ(RUN("sysmon", "--print", "nonsense"), 2);
+    KCHECK_EQ(RUN("sysmon", "--print", "boot,"), 0);
+}

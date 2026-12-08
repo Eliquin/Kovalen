@@ -38,6 +38,7 @@
 #include "shell/common.h"
 #include "shell/users.h"
 #include "shell/time_cmds.h"
+#include "shell/hw_cmds.h"
 #include "shell/complete.h"
 #include "shell/clip.h"
 #include "shell/net_cmds.h"           /* [net] */
@@ -530,6 +531,8 @@ static const struct command commands[] = {
       "the kernel's messages since boot; 'log problems': only warnings; 'log previous'", NULL },
     { "profile",  cmd_profile,  CAT_SYSTEM,   ROOT,
       "where the processors spend their time: 'profile 10'", NULL },
+    { "boot",     cmd_boot,     CAT_SYSTEM,   0,
+      "Secure Boot, the boot check and policy, the boot options and steps' times", NULL },
     { "bootcheck",cmd_bootcheck,CAT_SYSTEM,   0,
       "the boot files' hashes: as the boot judged them, and again now", NULL },
     /* CAT_DISKS */
@@ -575,6 +578,9 @@ static const struct command commands[] = {
     { "wifi",     cmd_wifi,     CAT_NETWORK,  0,
       "Wi-Fi: 'wifi scan', 'wifi connect NAME', 'wifi log save FILE'", NULL },
     /* CAT_DEVICES */
+    { "hw",       cmd_hw,       CAT_DEVICES,  0,
+      "the hardware: 'hw' (the computer), 'hw drivers', 'hw usb', 'hw sensors', 'hw all'",
+      NULL },
     { "lspci",    cmd_lspci,    CAT_DEVICES,  0,
       "list PCI devices", NULL },
     { "input",    cmd_input,    CAT_DEVICES,  0,

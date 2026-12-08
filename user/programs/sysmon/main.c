@@ -523,15 +523,86 @@ static int report_mode(const char *path)
     return 0;
 }
 
+/* `sysmon --print PART[,PART...]`: those parts of the report on the
+ * console, no window (the shell's `hw` and `boot`). One sample, or two a
+ * second apart when a part shows rates. */
+static const struct { const char *name; unsigned parts; const char *devices; } print_parts[] = {
+    { "summary",    REPORT_HEADER | REPORT_VERDICT, NULL },
+    { "verdict",    REPORT_VERDICT, NULL },
+    { "sensors",    REPORT_SENSORS | REPORT_EVENTS, NULL },
+    { "watchdog",   REPORT_WATCHDOG, NULL },
+    { "interrupts", REPORT_INTERRUPTS, NULL },
+    { "drivers",    REPORT_DRIVERS, NULL },
+    { "services",   REPORT_SERVICES, NULL },
+    { "board",      REPORT_BOARD, NULL },
+    { "boot",       REPORT_BOOT, NULL },
+    { "devices",    REPORT_DEVICES, NULL },
+    { "usb",        REPORT_DEVICES, "USB" },
+    { "all",        REPORT_ALL, NULL },
+};
+
+static int print_mode(const char *list)
+{
+    unsigned parts = 0;
+    const char *p = list;
+    while (*p != '\0') {
+        size_t n = 0;
+        while (p[n] != '\0' && p[n] != ',')
+            n++;
+        bool known = false;
+        for (size_t i = 0; i < sizeof print_parts / sizeof print_parts[0]; i++) {
+            if (strlen(print_parts[i].name) == n && strncmp(p, print_parts[i].name, n) == 0) {
+                parts |= print_parts[i].parts;
+                if (print_parts[i].devices != NULL)
+                    report_only_devices(print_parts[i].devices);
+                known = true;
+            }
+        }
+        if (!known) {
+            printf("sysmon: no part '%.*s'; parts:", (int)n, p);
+            for (size_t i = 0; i < sizeof print_parts / sizeof print_parts[0]; i++)
+                printf(" %s", print_parts[i].name);
+            printf("\n");
+            return 2;
+        }
+        p += n;
+        if (*p == ',')
+            p++;
+    }
+    if (parts == 0)
+        return 2;
+    sampler_set_interval(1000);
+    sampler_run_once();
+    if (parts & (REPORT_SENSORS | REPORT_INTERRUPTS | REPORT_VERDICT)) {
+        sleep_ms(1000);
+        sampler_run_once();             /* rates need two samples */
+    }
+    if (parts & (REPORT_BOARD | REPORT_BOOT | REPORT_DEVICES | REPORT_HEADER))
+        sampler_read_inventory_now();
+    app.snap = snapshot_acquire();
+    app.inv = inventory_acquire();
+    size_t n = report_build_parts(app.snap, app.inv, VERSION, parts, report_text,
+                                  sizeof report_text);
+    const char *text = report_text;
+    while (*text == '\n')                /* no blank line before the first heading */
+        text++;
+    console_write(text, n - (size_t)(text - report_text));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
         return selftest_run();
     if (argc == 3 && strcmp(argv[1], "--report") == 0)
         return report_mode(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "--print") == 0)
+        return print_mode(argv[2]);
     if (argc > 1) {
         printf("usage: sysmon                 open the System Monitor\n"
                "       sysmon --report PATH   write a report (no window)\n"
+               "       sysmon --print PARTS   print parts of it (summary, sensors, drivers,\n"
+               "                              usb, board, boot, ... all), comma-separated\n"
                "       sysmon --selftest      check its calculations\n");
         return 2;
     }
