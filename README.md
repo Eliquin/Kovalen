@@ -410,6 +410,10 @@ understand all of it.
     `hw usb`, `hw sensors`, `hw watchdog`, `hw interrupts`, `hw all`) and
     `boot` the boot check, Secure Boot, the policy, the boot options and
     each boot step's time; both print `sysmon --print PART`
+  - `kill` now stops a program politely (SIGTERM, then a kill after
+    the grace period; `kill -9` at once); `nice PID low` changes its
+    priority (above normal: root), `suspend` and `resume` pause it - for
+    its owner or root, never process 1 or the security service
 - **Graphics** (in user mode, `user/gfx/`): a program can take over the
   screen; it draws a whole frame in its own memory and the kernel copies
   only the parts that changed ("dirty rectangles") - no flicker, little

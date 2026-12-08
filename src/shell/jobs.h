@@ -4,6 +4,9 @@
 #include <stdbool.h>
 
 void cmd_run(const char *args);
+void cmd_nice(const char *args);
+void cmd_suspend(const char *args);
+void cmd_resume(const char *args);
 void cmd_service(const char *args);
 void cmd_desktop(const char *args);
 void cmd_config(const char *args);

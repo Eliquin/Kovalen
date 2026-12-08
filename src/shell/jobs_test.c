@@ -1,0 +1,100 @@
+/*
+ * jobs_test.c - the shell's process commands (jobs.c): kill stops a
+ * program politely or with -9 at once, nice changes its priority, suspend
+ * and resume pause it - each only for its owner or root, never process 1
+ * or the security service, as the kernel's own rules for programs.
+ */
+#include "test/ktest.h"
+#include "shell/jobs.h"
+#include "proc/process.h"
+#include "proc/cred.h"
+#include "sched/thread.h"
+#include "drivers/timer.h"
+#include "lib/format.h"
+#include "lib/string.h"
+
+/* `spin` (runs until stopped) as `who`; NULL if it couldn't start. */
+static struct process *start_spin(struct cred who)
+{
+    const char *argv[] = { "spin" };
+    struct process *p;
+    if (process_spawn_as("spin", argv, 1, NULL, "/", 0, &who, &p) != 0)
+        return NULL;
+    return p;
+}
+
+static bool ends_within(struct process *p, uint64_t ms, int *code)
+{
+    return process_wait(p, code, false, timer_deadline_ms(ms)) == 0;
+}
+
+static void stop(struct process *p)
+{
+    process_kill(p);
+    process_wait(p, NULL, false, WAIT_FOREVER);
+    process_release(p);
+}
+
+static void command(void (*fn)(const char *), int64_t pid, const char *extra)
+{
+    char line[64];
+    ksnprintf(line, sizeof line, "%ld%s", (long)pid, extra);
+    fn(line);
+}
+
+KTEST(shell_kill_stops_politely_or_at_once)
+{
+    struct process *a = start_spin(CRED_ROOT), *b = start_spin(CRED_ROOT);
+    KCHECK(a != NULL && b != NULL);
+    if (a == NULL || b == NULL)
+        return;
+    int code;
+    command(cmd_kill, process_pid(a), "");                  /* SIGTERM */
+    KCHECK(ends_within(a, 10000, &code));
+    KCHECK(process_ended_by(a) == 0 || process_ended_by(a) == -1 || code != 0);
+    process_release(a);
+    char line[32];
+    ksnprintf(line, sizeof line, "-9 %ld", (long)process_pid(b));
+    cmd_kill(line);                                         /* at once */
+    KCHECK(ends_within(b, 2000, &code));
+    process_release(b);
+}
+
+KTEST(shell_process_commands_are_for_the_owner_or_root)
+{
+    struct process *roots = start_spin(CRED_ROOT), *mine = start_spin(CRED_USER);
+    KCHECK(roots != NULL && mine != NULL);
+    if (roots == NULL || mine == NULL)
+        goto out;
+    struct cred before = cred_set_current(CRED_USER);
+    /* Root's program: untouched. */
+    command(cmd_nice, process_pid(roots), " idle");
+    KCHECK_EQ(process_priority(roots), SCHED_PRIORITY_NORMAL);
+    command(cmd_suspend, process_pid(roots), "");
+    KCHECK(!process_is_suspended(roots));
+    command(cmd_kill, process_pid(roots), "");
+    int code;
+    KCHECK(!ends_within(roots, 300, &code));
+    /* Their own: lower, not above normal; pause and run again. */
+    command(cmd_nice, process_pid(mine), " low");
+    KCHECK_EQ(process_priority(mine), SCHED_PRIORITY_LOW);
+    command(cmd_nice, process_pid(mine), " high");
+    KCHECK_EQ(process_priority(mine), SCHED_PRIORITY_LOW);
+    command(cmd_suspend, process_pid(mine), "");
+    KCHECK(process_is_suspended(mine));
+    command(cmd_resume, process_pid(mine), "");
+    KCHECK(!process_is_suspended(mine));
+    /* Process 1 and nonsense: refused, nothing breaks. */
+    cmd_kill("1");
+    cmd_nice("nosuchprogram low");
+    cmd_suspend("");
+    cred_set_current(before);
+    /* Root may raise it. */
+    command(cmd_nice, process_pid(mine), " high");
+    KCHECK_EQ(process_priority(mine), SCHED_PRIORITY_HIGH);
+out:
+    if (roots != NULL)
+        stop(roots);
+    if (mine != NULL)
+        stop(mine);
+}

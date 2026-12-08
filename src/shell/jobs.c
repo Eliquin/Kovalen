@@ -223,71 +223,101 @@ void cmd_jobs(const char *args)
         kprintf("No background jobs.\n");
 }
 
-void cmd_kill(const char *args)
+/* The process `word` names: a process id, or the running program of that
+ * name with the lowest id (`kill netk`). 0 (and said why) if none. */
+static int64_t target_pid(const char *command, const char *word)
 {
     int64_t pid = 0;
-    const char *p = args;
+    const char *p = word;
     for (; *p >= '0' && *p <= '9' && pid < 1000000000; p++)
         pid = pid * 10 + (*p - '0');
-    if (p == args && *args != '\0' && *args != ' ') {
-        /* A name: the running program of that name with the lowest
-         * process id (`kill netk`). */
-        enum { PIECE = 16 };
-        struct process_entry *list = kmalloc(PIECE * sizeof *list);
-        if (list == NULL) {
-            kprintf("kill: out of memory\n");
-            return;
-        }
-        int64_t after = 0;
-        size_t n;
-        while (pid == 0 && (n = process_list(list, PIECE, after)) > 0) {
-            for (size_t i = 0; i < n && pid == 0; i++)
-                if (strcmp(list[i].name, args) == 0 &&
-                    list[i].state == PROCESS_ENTRY_RUNNING)
-                    pid = list[i].pid;
-            after = list[n - 1].pid;
-        }
-        kfree(list);
-        if (pid == 0) {
-            kprintf("kill: no running program called %s\n", args);
-            return;
-        }
-        p = args + strlen(args);
+    if (p != word && *p == '\0')
+        return pid;
+    if (p != word) {
+        kprintf("%s: '%s' is neither a process id nor a name\n", command, word);
+        return 0;
     }
-    if (p == args || *p != '\0') {
-        kprintf("Usage: kill <process id> or kill <name>   ('ps' shows them)\n");
-        return;
+    enum { PIECE = 16 };
+    struct process_entry *list = kmalloc(PIECE * sizeof *list);
+    if (list == NULL) {
+        kprintf("%s: out of memory\n", command);
+        return 0;
     }
+    int64_t after = 0;
+    size_t n;
+    while (pid == 0 && (n = process_list(list, PIECE, after)) > 0) {
+        for (size_t i = 0; i < n && pid == 0; i++)
+            if (strcmp(list[i].name, word) == 0 && list[i].state == PROCESS_ENTRY_RUNNING)
+                pid = list[i].pid;
+        after = list[n - 1].pid;
+    }
+    kfree(list);
+    if (pid == 0)
+        kprintf("%s: no running program called %s\n", command, word);
+    return pid;
+}
+
+/* The process to act on, with a reference; NULL (and said why) if there
+ * is none or this account may not touch it: its owner or root only,
+ * never process 1 or the security service (S4) - the kernel's rules for
+ * programs (process_end, SYS_SCHED), which the shell must not get around. */
+static struct process *controllable(const char *command, const char *word)
+{
+    int64_t pid = target_pid(command, word);
+    if (pid == 0)
+        return NULL;
     struct process *target = process_find(pid);
     if (target == NULL) {
-        kprintf("kill: no process %ld\n", pid);
-        return;
+        kprintf("%s: no process %ld\n", command, pid);
+        return NULL;
     }
-    /* A user may stop only their own programs; root, any (process_end
-     * has the same rule for programs that end others). */
     struct cred me = cred_current(), owner = process_cred(target);
     if (!cred_is_root(&me) && me.uid != owner.uid) {
         char name[16];
-        kprintf("kill: process %ld belongs to %s; only they or root may stop it "
-                "(try 'sudo kill %ld')\n", pid, account_user_name(owner.uid, name, sizeof name),
-                pid);
+        kprintf("%s: process %ld belongs to %s; only they or root may (try 'sudo %s %s')\n",
+                command, pid, account_user_name(owner.uid, name, sizeof name), command, word);
         process_put(target);
-        return;
+        return NULL;
     }
-    /* The security service: nobody stops it, root included (S4) - the
-     * rule process_end applies to programs, which this command must not
-     * get around. */
-    if (security_process_protected(target)) {
-        kprintf("kill: process %ld is the security service; it can't be stopped\n", pid);
+    if (security_process_protected(target) || process_unstoppable(target)) {
+        kprintf("%s: process %ld is the security service; nobody may stop or slow it\n",
+                command, pid);
         process_put(target);
-        return;
+        return NULL;
     }
     if (process_is_init(target)) {
-        kprintf("kill: process %ld is process 1, the service manager; it can't be stopped\n",
-                pid);
+        kprintf("%s: process %ld is process 1, the service manager; it can't be touched\n",
+                command, pid);
         process_put(target);
+        return NULL;
+    }
+    return target;
+}
+
+/* `kill [-9] PID|NAME`: a polite stop (SIGTERM; killed if it hasn't
+ * ended after the grace period), or with -9 at once. */
+void cmd_kill(const char *args)
+{
+    while (*args == ' ')
+        args++;
+    bool force = false;
+    if (strncmp(args, "-9 ", 3) == 0 || strncmp(args, "-KILL ", 6) == 0) {
+        force = true;
+        args += args[1] == '9' ? 3 : 6;
+    } else if (strncmp(args, "-TERM ", 6) == 0) {
+        args += 6;
+    }
+    while (*args == ' ')
+        args++;
+    if (*args == '\0' || strchr(args, ' ') != NULL) {
+        kprintf("Usage: kill [-9] <process id or name>   ('ps' shows them; -9: at once, "
+                "without letting it finish)\n");
         return;
     }
+    struct process *target = controllable("kill", args);
+    if (target == NULL)
+        return;
+    int64_t pid = process_pid(target);
     /* Our own background jobs, always (as a program may always end its
      * children); anything else only from the console or a window in the
      * foreground (process_end's rule again). */
@@ -298,11 +328,108 @@ void cmd_kill(const char *args)
         process_put(target);
         return;
     }
-    int err = process_kill(target);
+    int err = force ? process_kill(target) : signal_polite_stop(target, 0);
     process_put(target);
     if (err < 0)
         kprintf("kill: process %ld has already finished\n", pid);
+    else if (!force)
+        kprintf("Asked process %ld to stop ('kill -9 %ld' if it doesn't).\n", pid, pid);
     /* A background job reports its end at the next prompt. */
+}
+
+static const char *const priority_names[] = { "idle", "low", "normal", "high" };
+
+/* `nice PID|NAME [idle|low|normal|high]`: show or change its priority.
+ * Raising one above normal is root's (SYS_SCHED's rule). */
+void cmd_nice(const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    strlcpy(line, args, sizeof line);
+    char *word = line;
+    while (*word == ' ')
+        word++;
+    char *level = word;
+    while (*level != '\0' && *level != ' ')
+        level++;
+    if (*level == ' ') {
+        *level++ = '\0';
+        while (*level == ' ')
+            level++;
+    }
+    if (*word == '\0') {
+        kprintf("Usage: nice <process id or name> [idle|low|normal|high]   (high: root only)\n");
+        return;
+    }
+    int want = -1;
+    if (*level != '\0') {
+        for (int i = 0; i < 4; i++)
+            if (strcmp(level, priority_names[i]) == 0)
+                want = i;
+        if (want < 0) {
+            kprintf("nice: the levels are idle, low, normal and high\n");
+            return;
+        }
+    }
+    if (want < 0) {                     /* show it: anyone may look */
+        int64_t pid = target_pid("nice", word);
+        struct process *p = pid != 0 ? process_find(pid) : NULL;
+        if (pid != 0 && p == NULL)
+            kprintf("nice: no process %ld\n", pid);
+        if (p == NULL)
+            return;
+        uint8_t now = process_priority(p);
+        kprintf("Process %ld runs at %s priority.\n", pid,
+                now < 4 ? priority_names[now] : "an unknown");
+        process_put(p);
+        return;
+    }
+    struct process *target = controllable("nice", word);
+    if (target == NULL)
+        return;
+    struct cred me = cred_current();
+    int err = want > (int)SCHED_PRIORITY_NORMAL && !cred_is_root(&me)
+                  ? -EPERM : process_set_priority(target, (uint8_t)want);
+    int64_t pid = process_pid(target);
+    process_put(target);
+    if (err == -EPERM)
+        kprintf("nice: only root may raise a program above normal\n");
+    else if (err < 0)
+        kprintf("nice: %s\n", error_name(err));
+    else
+        kprintf("Process %ld runs at %s priority now.\n", pid, priority_names[want]);
+}
+
+static void suspend_or_resume(const char *command, const char *args, bool suspend)
+{
+    while (*args == ' ')
+        args++;
+    if (*args == '\0' || strchr(args, ' ') != NULL) {
+        kprintf("Usage: %s <process id or name>\n", command);
+        return;
+    }
+    struct process *target = controllable(command, args);
+    if (target == NULL)
+        return;
+    int64_t pid = process_pid(target);
+    int err = process_set_suspended(target, suspend);
+    process_put(target);
+    if (err < 0)
+        kprintf("%s: %s\n", command, error_name(err));
+    else if (suspend)
+        kprintf("Process %ld is suspended: it uses no processor time until 'resume %ld'.\n",
+                pid, pid);
+    else
+        kprintf("Process %ld runs again.\n", pid);
+}
+
+void cmd_suspend(const char *args)
+{
+    suspend_or_resume("suspend", args, true);
+}
+
+void cmd_resume(const char *args)
+{
+    suspend_or_resume("resume", args, false);
 }
 
 void cmd_programs(const char *args)
