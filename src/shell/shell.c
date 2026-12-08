@@ -581,10 +581,12 @@ static const struct command commands[] = {
       "make a USB drive safe to remove: 'eject /disk1', 'eject usb1p1'", NULL },
     { "recover",  cmd_recover,  CAT_DISKS,    ROOT,
       "copy files or a whole folder onto another disk, checked; again continues: "
-      "'recover /windows/Users/Ana/Pictures /rescued'", NULL },
+      "'recover /windows/Users/Ana/Pictures /rescued'; '--partial' when not all can be listed",
+      NULL },
     { "image",    cmd_image,    CAT_DISKS,    ROOT,
       "copy a whole (dying) disk into a file, with a map of bad sectors: "
-      "'image usb0 /disk1/usb0.img'; 'image --resume ...' continues", NULL },
+      "'image usb0 /disk1/usb0.img'; 'image --resume ...' continues (checks it is the same "
+      "disk; '--resume --force-source' when it can't tell)", NULL },
     { "fsck",     cmd_fsck,     CAT_DISKS,    ROOT,
       "check a FAT32, exFAT or ext4 volume: 'fsck [/disk|usb0p1] [repair]'", NULL },
     { "format",   cmd_format,   CAT_DISKS,    ROOT,

@@ -1199,7 +1199,19 @@ can't be read is tried again sector by sector, and sectors that still
 fail become zeros, listed in `nvme0.img.map` (GNU ddrescue's map
 format). It shows MB/s, the time left and the bad sectors; Ctrl+C stops
 it with the map saved, and `image --resume nvme0 /rescued/nvme0.img`
-continues and tries the bad sectors once more. It never writes to the
+continues and tries the bad sectors once more. The map's comments say
+which disk it is of (size, model, the partition's place, the disk's id
+and the volume's serial number): `--resume` refuses another disk -
+changing nothing - and when it can't tell (a disk with no id, or a map
+from ddrescue) it asks for `image --resume --force-source ...`. Each
+range read in one go without a bad sector is hashed (SHA-256) and read
+back from the image, listed in `nvme0.img.sums`; `--resume` checks them
+again, and copies again what no longer matches, and what the map calls
+copied but a shortened image no longer holds. The last line says how it
+ended: *Complete and verified*, *Complete*, *Complete with unreadable
+sectors* (never "verified": those are zeros), *Interrupted* (with the
+command that continues), *Source disappeared*, *Destination failure* or
+*Verification failed*. It never writes to the
 disk it reads, and refuses a file on that same disk, a stick without
 room, or FAT32 for an image of 4 GiB or more (use exFAT). An image of a
 BitLocker partition stays encrypted.
