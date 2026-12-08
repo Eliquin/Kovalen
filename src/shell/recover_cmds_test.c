@@ -506,3 +506,68 @@ KTEST(shell_recover_says_when_the_source_or_the_destination_goes)
     remove_source();
     drop_disk(disk);
 }
+
+/* More skipped than the report can hold: a few hundred symbolic links
+ * with long targets, which a FAT32 disk can't hold (each a long line).
+ * The report never grows past its buffer, ends with the line saying it
+ * is full, and the copy goes on: the file after them is copied, every
+ * link is counted. */
+#define FILL     "/tmp/ktrecfill"
+#define FILL_N   500
+
+KTEST(shell_recover_a_full_report_stays_in_its_buffer)
+{
+    struct block_device *disk = make_fat_disk("ktrc7", 40 * 2048);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    static char target[FILE_PATH_MAX], name[FILE_PATH_MAX];
+    KCHECK_EQ(vfs_mkdir(FILL), 0);
+    for (int i = 0; i < FILL_N; i++) {
+        size_t length = 1 + (size_t)(i * 37) % 240;    /* lines of many lengths */
+        for (size_t k = 0; k < length; k++)
+            target[k] = (char)('a' + (i + k) % 26);
+        target[length] = '\0';
+        ksnprintf(name, sizeof name, FILL "/l%03d", i);
+        KCHECK_EQ(vfs_symlink(target, name), 0);
+    }
+    put(FILL "/zz.txt", 5000, 9);
+
+    recover_test_faults(NULL);
+    capture();
+    cmd_recover(FILL " " DST);
+    KCHECK(said("Complete, with files skipped: 1 file copied"));
+    KCHECK(strstr(said_text, "(500 symbolic links)") != NULL);
+    KCHECK(strstr(said_text, "(the first part of it: the list was too long)") != NULL);
+    KCHECK(same(FILL "/zz.txt", DST "/ktrecfill/zz.txt"));
+    size_t most = recover_test_report_used();
+    KCHECK(most > 60 * 1024);                   /* it did fill up ... */
+    KCHECK(most < 64 * 1024);                   /* ... and stayed in its buffer */
+
+    /* The saved report: whole lines, then the last line. */
+    void *data;
+    size_t size;
+    KCHECK_EQ(vfs_read_whole(DST "/recover-report.txt", 128 * 1024, &data, &size), 0);
+    if (data != NULL) {
+        const char *last = "... and more, not listed: the report is full\n";
+        size_t n = strlen(last);
+        KCHECK(size == most && size > n);
+        KCHECK(size > n && memcmp((char *)data + size - n, last, n) == 0);
+        KCHECK(size > n && ((char *)data)[size - n - 1] == '\n');
+        bool text = true;
+        for (size_t i = 0; i < size; i++)
+            text &= ((char *)data)[i] != '\0';
+        KCHECK(text);
+        kfree(data);
+    }
+    char problem[128];
+    KCHECK(kheap_check_consistency(problem, sizeof problem));
+
+    for (int i = 0; i < FILL_N; i++) {
+        ksnprintf(name, sizeof name, FILL "/l%03d", i);
+        vfs_unlink(name);
+    }
+    vfs_unlink(FILL "/zz.txt");
+    vfs_rmdir(FILL);
+    drop_disk(disk);
+}

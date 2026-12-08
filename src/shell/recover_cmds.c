@@ -121,6 +121,7 @@ struct job {
 /* Tests only (recover_test_faults). */
 static struct recover_faults faults;
 static unsigned allocations;
+static size_t report_used_most;         /* the most a report ever held      */
 
 void recover_test_faults(const struct recover_faults *f)
 {
@@ -129,6 +130,12 @@ void recover_test_faults(const struct recover_faults *f)
     else
         memset(&faults, 0, sizeof faults);
     allocations = 0;
+    report_used_most = 0;
+}
+
+size_t recover_test_report_used(void)
+{
+    return report_used_most;
 }
 
 /* The walk's allocations, which a test can make fail. */
@@ -159,16 +166,34 @@ static void size_text(uint64_t bytes, char *out, size_t size)
                   (unsigned long)((bytes & 0x3FFFFFFF) * 10 >> 30));
 }
 
+/* What a line may never take: room for the report's last line (and its
+ * '\0'), "the report is full". */
+#define REPORT_LAST 80
+
+static void report_used_seen(const struct job *j)
+{
+    if (j->report_used > report_used_most)
+        report_used_most = j->report_used;
+}
+
 static void report_line(struct job *j, const char *format, const char *a, const char *b)
 {
     if (j->report == NULL || j->report_full)
         return;
-    size_t room = REPORT_MAX - j->report_used;
-    int n = ksnprintf(j->report + j->report_used, room, format, a, b);
-    if (n > 0 && (size_t)n < room - 80)        /* room kept for the last line */
-        j->report_used += (size_t)n;
+    size_t room = j->report_used < REPORT_MAX ? REPORT_MAX - j->report_used : 0;
+    if (room <= REPORT_LAST) {
+        j->report_full = true;
+        return;
+    }
+    /* Never written past what a line may take: a line that doesn't fit
+     * is cut there, left out (report_used not moved), and the last line
+     * takes its place. */
+    size_t n = ksnprintf(j->report + j->report_used, room - REPORT_LAST, format, a, b);
+    if (n > 0 && n < room - REPORT_LAST)
+        j->report_used += n;
     else
         j->report_full = true;
+    report_used_seen(j);
 }
 
 /* A line for the report (and the first few on the screen). While
@@ -630,11 +655,13 @@ static const char *last_name(const char *path)
 /* DEST/recover-report.txt, whole and on the disk: 0, or why not. */
 static int save_report(struct job *j, const char *dest_root)
 {
-    if (j->report_full) {
-        int n = ksnprintf(j->report + j->report_used, REPORT_MAX - j->report_used,
-                          "... and more, not listed: the report is full\n");
-        if (n > 0 && j->report_used + (size_t)n < REPORT_MAX)
-            j->report_used += (size_t)n;
+    if (j->report_full && j->report_used < REPORT_MAX) {
+        /* report_line kept REPORT_LAST bytes for this. */
+        size_t n = ksnprintf(j->report + j->report_used, REPORT_MAX - j->report_used,
+                             "... and more, not listed: the report is full\n");
+        if (j->report_used + n < REPORT_MAX)
+            j->report_used += n;
+        report_used_seen(j);
     }
     char *path = kmalloc(FILE_PATH_MAX);
     if (path == NULL)

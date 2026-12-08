@@ -5,6 +5,8 @@
 #ifndef SHELL_RECOVER_CMDS_H
 #define SHELL_RECOVER_CMDS_H
 
+#include <stddef.h>
+
 void cmd_recover(const char *args);
 void cmd_du(const char *args);
 
@@ -19,5 +21,8 @@ struct recover_faults {
     void   (*before_file)(const char *from);   /* before each file is copied */
 };
 void recover_test_faults(const struct recover_faults *faults);
+/* Tests only: the most bytes a report held since recover_test_faults()
+ * (never more than its buffer). */
+size_t recover_test_report_used(void);
 
 #endif
