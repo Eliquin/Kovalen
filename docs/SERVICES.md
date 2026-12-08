@@ -54,9 +54,13 @@ activation, timers, cgroup resource limits).
    if `initk` has not done so within 75 s.
 6. **Its port.** The port name `init` is reserved: only process 1 may
    publish it.
-7. **Its log.** Only process 1 may write lines into the kernel log
-   (`INIT_LOG`). It does so for its own decisions and for every line its
-   services write.
+7. **Its log.** `INIT_LOG` puts process 1's lines into the kernel log: its
+   own decisions and every line its services print. Every program,
+   services included, can also log for itself with `SYS_LOG`
+   (`abi/log.h`, K144: tagged with its name, pid and account by the
+   kernel, rate-limited per process); `LOG_READ` gives root the last of
+   those lines with the writer's group, which is how `initk` knows which
+   service wrote one.
 
 ## 3. Kernel mechanisms (phase A)
 
@@ -198,9 +202,10 @@ knows who asks from the kernel (`sender_pid`), never from the message.
 | `INIT_MSG_STATUS` | anyone | one service: state, pid, restarts, since when, last exit, the account it runs as |
 | `INIT_MSG_START`, `STOP`, `RESTART` | root | change one service |
 | `INIT_MSG_POWER` | root or the foreground program | shut down or restart |
+| `INIT_MSG_LOG` | root | one service's last 16 lines, one per answer: `initk`'s lines about it and what its group's processes wrote with `SYS_LOG` |
 
 The `service` command (`service list`, `service status NAME`, `service
-start|stop|restart NAME`), the System Monitor's Software page and the
+start|stop|restart NAME`, `service log NAME`), the System Monitor's Software page and the
 Task Manager's Services page use it. The Task Manager asks from a thread
 of its own every 2 s while the page is shown, so a slow `initk` never
 freezes its window; it greys out the buttons the rules above would refuse

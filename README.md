@@ -28,7 +28,13 @@ understand all of it.
   (`[  OK  ]`, `[ WARN ]`, `[FAILED]`) with details under it - CPU model and
   features, RAM, each PCI device, disks and partitions, ... - and a
   progress bar. `log` shows the messages again later; `log problems` only
-  the warnings; `log previous` the boot before's (root)
+  the warnings; `log previous` the boot before's (root). Every program can
+  write to it too (`program_log`, one system call): the kernel puts the
+  program's name, pid and account in front (`files[12] uid 1000: ...`),
+  keeps the line on one line, and lets each program write 20 lines at
+  once, then 4 a second - the rest are counted and said ("37 lines
+  dropped"); its problems are in `log problems` and the System Monitor's
+  counts
 - Keeps its log across reboots: every message also goes to
   `Kovalen/Logs/kernel.log` on the system disk (the stick), every two
   seconds and at shutdown; the two boots before are `kernel.1.log` and
@@ -106,9 +112,10 @@ understand all of it.
   got (Esc stops it), and filtering and sorting work in memory - with
   5000 entries a search keystroke costs about 1 ms instead of reading the
   folder again; the folder shown follows changes made elsewhere. Problems
-  go into its own log, `/config/files.log` (the kernel log is process 1's),
-  and when Files itself crashes it adds what it was doing to the kernel's
-  crash report and opens the same folder next time),
+  go into the kernel log (`log problems`) and into its own,
+  `/config/files.log`, which anyone can read, and when Files itself
+  crashes it adds what it was doing to both and opens the same folder
+  next time),
   **Notepad** (files up to 1 GB - a 50 MB file of a million lines opens,
   scrolls and types without a stall; find and replace, word wrap, zoom,
   unlimited undo; Unix, Windows and old Mac line endings and invalid
@@ -155,7 +162,9 @@ understand all of it.
   `initk` service - its state, process, account, restarts, critical and
   protected marks and why it last failed - with Start, Stop and Restart
   that go through `initk` and its rules (root only; protected services
-  never stop); a Startup apps page with the programs your desktop starts
+  never stop), and for root the selected service's last lines: what
+  `initk` logged about it and what its processes logged (`service log
+  NAME` shows them too); a Startup apps page with the programs your desktop starts
   when you log in - add, remove, switch on and off; they run with your
   rights only, from trusted places, and one that is missing or fails is
   logged and skipped; a Performance page with a card and
@@ -801,6 +810,7 @@ Read the files in the order the computer runs them:
 | 175 | `src/drivers/sensors/watchdog.h`, `watchdog.c`, `watchdog_test.c`, `src/sched/sched.c` (`thread_wait_snapshot`) | **A kernel watchdog that only watches:** edges of the throttle flags without clearing their sticky bits, corrected machine-check errors remembered instead of cleared, a soft lockup seen by the stuck CPU's own tick (counted in samples, not seconds), hung threads and the waits that only look hung, interrupt storms from per-vector counts; an interrupt-safe ring of events for the log, crash reports and the System Monitor |
 | 175a | `src/abi/file.h` (FILE LOCKS), `src/fs/lock.h`, `lock.c`, `src/fs/lock_test.c` | **File locks:** advisory locks held by an open file, not a program (why closing one handle must not drop another's locks); byte ranges split and merged so an open never conflicts with itself; every new record allocated before the spinlock; a cap per program and for the system; waits a signal or a kill ends without leaving anything behind; finding a deadlock by following who waits for whom |
 | 175b | `src/drivers/scrollback.h`, `scrollback.c`, `scrollback_test.c`, `src/drivers/screen.c` (scrollback), `src/input/tty.c` (the scroll keys) | **Scrollback:** remembering text instead of pixels - a grid of cells kept by every drawing path, a ring of lines that scrolled away, the history drawn on the screen only while the back buffer keeps the live picture, so going back (and a panic) never needs the history |
+| 175c | `src/abi/log.h`, `src/proc/program_log.c`, `program_log_test.c`, `user/programs/initk/loop.c` (`collect_service_lines`, `INIT_MSG_LOG`) | **A log for every program:** a tag only the kernel writes, a line cleaned so it can't start another one or forge a tag (control characters, C1 controls, bidirectional overrides, broken UTF-8), a token bucket per process and "N lines dropped" said exactly once; the service manager giving each service its own last lines by the writer's process group |
 
 ## Run it in VMware Workstation (Windows)
 
@@ -1189,6 +1199,7 @@ bootcheck         the boot files' hashes: the verdict at boot, and every
 fsck /disk        check a FAT32 disk (fsck /disk repair fixes it)
 passwd NAME       give an account a new password (root can for anyone)
 service list      the services, and service start NAME
+service log NAME  a service's last lines
 reboot
 ```
 
