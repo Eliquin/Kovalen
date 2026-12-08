@@ -29,6 +29,19 @@
  * chown change them. The VFS does the checking (vfs.c); here they are
  * only kept. The VFS also does all link FOLLOWING: here a link is a leaf,
  * walking through it is -ENOTDIR and opening it -ELOOP.
+ *
+ * BIG FOLDERS (K143). A folder's names are a list, in the order they
+ * were added, and each name has its PLACE: a number that only grows along
+ * the list (the folder counts them out, `next_place`). A readdir cookie is
+ * "the place after the last entry read", not an index, so removing an
+ * entry never moves the others: nothing is skipped or read twice, a name
+ * added while someone reads comes once at the end (a renamed one is a new
+ * name, at the end). The folder remembers the entry read last (`cursor`;
+ * when that entry goes, the one before it), so the next read starts right
+ * there: reading a folder of n names takes O(n) steps, not O(n^2). Names
+ * are found by a hash table once a folder has HASH_FROM of them (a small
+ * folder - most of / and /tmp - keeps none and walks its short list); the
+ * table doubles with the folder and shrinks with it.
  */
 #include "fs/vfs.h"
 #include "proc/cred.h"
@@ -43,6 +56,8 @@
 #define RESERVE_PAGES  1024          /* never use the last 4 MiB of RAM */
 #define MAX_FILE_SIZE  (1ull << 32)  /* like FAT32: up to 4 GiB        */
 #define MAX_LINKS      65000         /* names one file may have        */
+#define HASH_FROM      16            /* a folder this big gets a table */
+#define HASH_FIRST     32            /* its first size (buckets)       */
 
 struct ram_node;
 
@@ -67,6 +82,15 @@ struct ram_node {
     struct list_node  children;          /* folders                     */
     struct list_node  sibling;           /* in parent->children         */
     struct ram_inode *inode;
+    uint64_t          place;             /* in parent: grows along the list */
+    uint32_t          hash;              /* of the name (name_hash)     */
+    struct ram_node  *hash_next;         /* in parent's table's bucket  */
+    /* Folders: */
+    struct ram_node **table;             /* names by hash, or NULL      */
+    uint32_t          buckets;           /* table's size (a power of 2) */
+    uint32_t          count;             /* names in `children`         */
+    uint64_t          next_place;        /* for the next name added     */
+    struct ram_node  *cursor;            /* the entry readdir read last */
 };
 
 struct ramfs {
@@ -75,6 +99,9 @@ struct ramfs {
     /* Private folders (ramfs_make_private): the root's entries are seen
      * only by their owner and root - /home without a disk. */
     bool             private_root;
+    /* Work counted for the tests (ramfs_steps): entries readdir stepped
+     * over, names a lookup compared. */
+    uint64_t         readdir_steps, lookup_steps;
 };
 
 /* Is the root's entry `c` hidden from the calling thread? */
@@ -92,6 +119,101 @@ static int64_t now(void)
     return time_now(&t) ? t : 0;
 }
 
+/* ------------------------------------------------------ a folder's names -- */
+
+static uint32_t name_hash(const char *name, size_t length)
+{
+    uint32_t h = 2166136261u;               /* FNV-1a */
+    for (size_t i = 0; i < length; i++) {
+        h ^= (uint8_t)name[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static struct ram_node *entry_of(struct list_node *node)
+{
+    return list_entry(node, struct ram_node, sibling);
+}
+
+static void table_put(struct ram_node *dir, struct ram_node *c)
+{
+    struct ram_node **bucket = &dir->table[c->hash & (dir->buckets - 1)];
+    c->hash_next = *bucket;
+    *bucket = c;
+}
+
+/* The table size for a folder of `count` names that has `buckets` now:
+ * none below HASH_FROM (with some slack, so a folder at the edge doesn't
+ * build and free it all the time), at most one name per bucket on
+ * average, and half the size when three quarters of it are empty. */
+static uint32_t table_size_for(uint32_t count, uint32_t buckets)
+{
+    if (buckets == 0)
+        return count >= HASH_FROM ? HASH_FIRST : 0;
+    if (count > buckets)
+        return buckets * 2;
+    if (count < HASH_FROM / 2)
+        return 0;
+    if (buckets > HASH_FIRST && count < buckets / 4)
+        return buckets / 2;
+    return buckets;
+}
+
+/* Make the folder's table `buckets` big (0: none) and put every name in
+ * it. False if there was no memory: the old table stays as it was. */
+static bool resize_table(struct ram_node *dir, uint32_t buckets)
+{
+    struct ram_node **table = NULL;
+    if (buckets > 0) {
+        table = kzalloc(buckets * sizeof *table);
+        if (table == NULL)
+            return false;           /* lookups still work, just slower */
+    }
+    kfree(dir->table);
+    dir->table = table;
+    dir->buckets = buckets;
+    if (table != NULL)
+        list_for_each(node, &dir->children)
+            table_put(dir, entry_of(node));
+    return true;
+}
+
+/* Put the name `c` into the folder `dir`, at the end. */
+static void attach(struct ram_node *dir, struct ram_node *c)
+{
+    c->parent = dir;
+    c->place = dir->next_place++;
+    c->hash = name_hash(c->name, strlen(c->name));
+    list_push_back(&dir->children, &c->sibling);
+    dir->count++;
+    uint32_t want = table_size_for(dir->count, dir->buckets);
+    if ((want == dir->buckets || !resize_table(dir, want)) && dir->table != NULL)
+        table_put(dir, c);
+}
+
+/* Take the name `c` out of its folder. A readdir cursor on it moves back
+ * to the entry before it, which a reader has already read. */
+static void detach(struct ram_node *c)
+{
+    struct ram_node *dir = c->parent;
+    if (dir->cursor == c)
+        dir->cursor = c->sibling.prev == &dir->children ? NULL : entry_of(c->sibling.prev);
+    if (dir->table != NULL) {
+        struct ram_node **link = &dir->table[c->hash & (dir->buckets - 1)];
+        while (*link != c)
+            link = &(*link)->hash_next;
+        *link = c->hash_next;
+    }
+    c->hash_next = NULL;
+    list_remove(&c->sibling);
+    KASSERT(dir->count > 0);
+    dir->count--;
+    uint32_t want = table_size_for(dir->count, dir->buckets);
+    if (want != dir->buckets)
+        resize_table(dir, want);    /* the old one is still right if not */
+}
+
 /* A new name in `parent` (NULL: the root) for `inode`. */
 static struct ram_node *new_name(const char *name, struct ram_inode *inode,
                                  struct ram_node *parent)
@@ -100,7 +222,6 @@ static struct ram_node *new_name(const char *name, struct ram_inode *inode,
     if (n == NULL)
         return NULL;
     strlcpy(n->name, name, sizeof n->name);
-    n->parent = parent;
     n->inode = inode;
     list_init(&n->children);
     list_node_init(&n->sibling);
@@ -108,7 +229,7 @@ static struct ram_node *new_name(const char *name, struct ram_inode *inode,
     if (inode->type == FILE_TYPE_DIR)
         inode->dir = n;
     if (parent != NULL) {
-        list_push_back(&parent->children, &n->sibling);
+        attach(parent, n);
         parent->inode->modified = now();
     }
     return n;
@@ -159,21 +280,39 @@ static void inode_maybe_free(struct ramfs *r, struct ram_inode *inode)
 static void free_node(struct ramfs *r, struct ram_node *n)
 {
     struct ram_inode *inode = n->inode;
-    if (list_node_linked(&n->sibling))
-        list_remove(&n->sibling);
+    if (n->parent != NULL && list_node_linked(&n->sibling))
+        detach(n);
     KASSERT(inode->links > 0);
     inode->links--;
     if (inode->dir == n)
         inode->dir = NULL;
+    kfree(n->table);
     kfree(n);
     inode_maybe_free(r, inode);
 }
 
-static struct ram_node *child(struct ram_node *dir, const char *name, size_t length)
+static bool is_named(const struct ram_node *c, const char *name, size_t length)
 {
+    return strlen(c->name) == length && strncmp(c->name, name, length) == 0;
+}
+
+/* The name `name` (`length` bytes) in the folder `dir`, or NULL. */
+static struct ram_node *child(struct ramfs *r, struct ram_node *dir, const char *name,
+                              size_t length)
+{
+    if (dir->table != NULL) {
+        uint32_t h = name_hash(name, length);
+        for (struct ram_node *c = dir->table[h & (dir->buckets - 1)]; c; c = c->hash_next) {
+            r->lookup_steps++;
+            if (c->hash == h && is_named(c, name, length))
+                return c;
+        }
+        return NULL;
+    }
     list_for_each(node, &dir->children) {
-        struct ram_node *c = list_entry(node, struct ram_node, sibling);
-        if (strlen(c->name) == length && strncmp(c->name, name, length) == 0)
+        struct ram_node *c = entry_of(node);
+        r->lookup_steps++;
+        if (is_named(c, name, length))
             return c;
     }
     return NULL;
@@ -203,7 +342,7 @@ static struct ram_node *walk(struct ramfs *r, const char *path, struct ram_node 
             *name_out = p;
             return n;
         }
-        struct ram_node *c = child(n, p, (size_t)(end - p));
+        struct ram_node *c = child(r, n, p, (size_t)(end - p));
         if (c == NULL || hidden(r, n, c)) {
             *error = -ENOENT;
             return NULL;
@@ -234,7 +373,7 @@ static int place_for(struct ramfs *r, const char *path, struct ram_node **parent
         return err;
     if (strlen(*name_out) >= FILE_NAME_MAX)
         return -ENAMETOOLONG;
-    struct ram_node *there = child(*parent_out, *name_out, strlen(*name_out));
+    struct ram_node *there = child(r, *parent_out, *name_out, strlen(*name_out));
     if (there != NULL)
         return hidden(r, *parent_out, there) ? -EACCES : -EEXIST;
     return 0;
@@ -406,17 +545,34 @@ static void fill_info(const struct ram_inode *n, struct file_info *out)
 
 static int ramfs_readdir(struct vfs_file *file, uint64_t *cookie, struct file_entry *out)
 {
+    struct ramfs *r = ramfs_of(file->fs);
     struct ram_inode *inode = file->node;
     struct ram_node *dir = inode->dir;
     if (dir == NULL)
         return 0;                   /* (deleted while open: can't happen, -EBUSY) */
-    uint64_t index = 0;
-    list_for_each(node, &dir->children) {
-        if (index++ < *cookie)
-            continue;
-        struct ram_node *c = list_entry(node, struct ram_node, sibling);
-        (*cookie)++;
-        if (hidden(ramfs_of(file->fs), dir, c))
+    /* The entry wanted is the first whose place is *cookie or more. Start
+     * from the one read last (the cursor): reading on, it is the next. */
+    struct list_node *head = &dir->children, *at = head->next;
+    struct ram_node *cursor = dir->cursor;
+    if (*cookie > 0 && cursor != NULL) {
+        if (cursor->place < *cookie) {
+            at = cursor->sibling.next;
+        } else {                    /* another reader, behind this one */
+            at = &cursor->sibling;
+            while (at->prev != head && entry_of(at->prev)->place >= *cookie) {
+                at = at->prev;
+                r->readdir_steps++;
+            }
+        }
+    }
+    for (; at != head; at = at->next) {
+        struct ram_node *c = entry_of(at);
+        r->readdir_steps++;
+        if (c->place < *cookie)
+            continue;               /* (only without a cursor) */
+        *cookie = c->place + 1;
+        dir->cursor = c;
+        if (hidden(r, dir, c))
             continue;
         strlcpy(out->name, c->name, sizeof out->name);
         struct file_info info;
@@ -506,11 +662,10 @@ static int ramfs_rename(struct filesystem *fs, const char *from, const char *to)
     err = place_for(r, to, &parent, &name);
     if (err < 0)
         return err;
-    list_remove(&n->sibling);
+    detach(n);
     n->parent->inode->modified = now();
     strlcpy(n->name, name, sizeof n->name);
-    n->parent = parent;
-    list_push_back(&parent->children, &n->sibling);
+    attach(parent, n);              /* a new place: at the end */
     parent->inode->modified = now();
     return 0;
 }
@@ -664,4 +819,12 @@ struct filesystem *ramfs_create(uint32_t uid, uint32_t gid, uint32_t mode)
 void ramfs_make_private(struct filesystem *fs)
 {
     ramfs_of(fs)->private_root = true;
+}
+
+void ramfs_steps(struct filesystem *fs, uint64_t *readdir_steps, uint64_t *lookup_steps)
+{
+    mutex_lock(&fs->lock);
+    *readdir_steps = ramfs_of(fs)->readdir_steps;
+    *lookup_steps = ramfs_of(fs)->lookup_steps;
+    mutex_unlock(&fs->lock);
 }
