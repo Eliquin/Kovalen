@@ -52,6 +52,8 @@ const struct app apps[] = {
       "settings", NULL, true, NULL },
     { "search", "Search", "Find any file or folder by name, as you type",
       "search", NULL, false, NULL },
+    { "kondensar-app", "Kondensar", "Open, extract, test and create zip, tar, tar.gz and gz "
+      "archives", "archive", NULL, false, NULL },
 };
 const int app_count = (int)(sizeof apps / sizeof apps[0]);
 

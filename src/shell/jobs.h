@@ -12,6 +12,7 @@ void cmd_firewall(const char *args);
 void cmd_security(const char *args);
 void cmd_volume(const char *args);
 void cmd_startup(const char *args);
+void cmd_kondensar(const char *args);
 void cmd_search(const char *args);
 void cmd_desktop(const char *args);
 void cmd_config(const char *args);

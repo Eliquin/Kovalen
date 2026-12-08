@@ -147,6 +147,40 @@ const char *name_extension(const char *name)
     return dot + 1;
 }
 
+/* Does `name` end in `suffix`, ignoring ASCII case (and is it longer)? */
+static bool ends_with_nocase(const char *name, const char *suffix)
+{
+    size_t n = strlen(name), k = strlen(suffix);
+    if (n <= k)
+        return false;
+    for (size_t i = 0; i < k; i++) {
+        char a = name[n - k + i], b = suffix[i];
+        if (a >= 'A' && a <= 'Z')
+            a = (char)(a + 32);
+        if (a != b)
+            return false;
+    }
+    return true;
+}
+
+bool name_is_archive(const char *name)
+{
+    /* ".tar.gz" ends in ".gz" too. */
+    return ends_with_nocase(name, ".zip") || ends_with_nocase(name, ".tar") ||
+           ends_with_nocase(name, ".tgz") || ends_with_nocase(name, ".gz");
+}
+
+unsigned archive_actions(const char *const *names, const bool *folders, size_t count,
+                         bool in_trash)
+{
+    if (count == 0 || in_trash)
+        return 0;
+    unsigned actions = ARCHIVE_COMPRESS;
+    if (count == 1 && !folders[0] && name_is_archive(names[0]))
+        actions |= ARCHIVE_EXTRACT;
+    return actions;
+}
+
 const char *name_problem(const char *name)
 {
     size_t n = strlen(name);

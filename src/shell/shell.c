@@ -497,6 +497,8 @@ static const struct command commands[] = {
       "find files by name: 'search report 2026', 'search --in /disk1 *.jpg|*.png'", NULL },
     { "du",       cmd_du,       CAT_FILES,    0,
       "how big each folder is: 'du', 'du /disk1/Photos'", NULL },
+    { "kondensar", cmd_kondensar, CAT_FILES,  0,
+      "zip, tar, tar.gz and gz archives: 'kondensar list a.zip', 'kondensar help'", NULL },
     { "programs", cmd_programs, CAT_PROGRAMS, 0,
       "list the programs you can run", NULL },
     { "run",      cmd_run,      CAT_PROGRAMS, 0,
