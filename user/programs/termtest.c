@@ -186,7 +186,7 @@ int main(int argc, char **argv)
         type(h, line);
         sleep_ms(300);
         type(h, "jobs\n");
-        if (!expect(h, "spin: killed"))
+        if (!expect(h, "spin was stopped (killed)"))
             fail("the shell's own background job could not be ended");
     }
 

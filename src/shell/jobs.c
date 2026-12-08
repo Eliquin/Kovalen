@@ -43,21 +43,26 @@
 /* "exit code 0", "killed", "crashed: Page fault" */
 static void describe_exit(int code, char *text, size_t size)
 {
-    if (code == EXIT_KILLED)
-        ksnprintf(text, size, "killed");
+    if (code == 0)
+        ksnprintf(text, size, "finished");
+    else if (code == EXIT_KILLED)
+        ksnprintf(text, size, "was stopped (killed)");
     else if (EXIT_IS_CRASH(code))
         ksnprintf(text, size, "crashed: %s", exception_name_of(EXIT_CRASH_VECTOR(code)));
+    else if (EXIT_IS_SIGNAL(code) && EXIT_SIGNAL_NUMBER(code) == SIGINT)
+        ksnprintf(text, size, "was stopped (Ctrl+C)");
     else if (EXIT_IS_SIGNAL(code))
-        ksnprintf(text, size, "ended by signal %d", EXIT_SIGNAL_NUMBER(code));
+        ksnprintf(text, size, "was ended by signal %d", EXIT_SIGNAL_NUMBER(code));
     else
-        ksnprintf(text, size, "exit code %d", code);
+        ksnprintf(text, size, "ended with exit code %d (it reports a problem)", code);
 }
 
+/* "[12] hello finished" - a background job, when it ends. */
 static void report_exit(struct process *p, int code)
 {
     char text[64];
     describe_exit(code, text, sizeof text);
-    kprintf("[%ld] %s: %s\n", process_pid(p), p->name, text);
+    kprintf("[%ld] %s %s\n", process_pid(p), p->name, text);
 }
 
 void jobs_reap(void)
@@ -77,7 +82,8 @@ int jobs_wait_foreground(struct process *p)
     return jobs_wait_foreground_watched(p, NULL, NULL);
 }
 
-int jobs_wait_foreground_watched(struct process *p, bool (*still_ok)(void *), void *argument)
+/* Give `p` the keyboard and wait for it; its exit code (`p` is kept). */
+static int wait_foreground(struct process *p, bool (*still_ok)(void *), void *argument)
 {
     struct terminal *terminal = shell_session()->terminal;
     uint64_t interrupts = shell_break_mark();
@@ -121,6 +127,12 @@ int jobs_wait_foreground_watched(struct process *p, bool (*still_ok)(void *), vo
         terminal_set_foreground(terminal, 0);
     else
         process_set_foreground(0);
+    return code;
+}
+
+int jobs_wait_foreground_watched(struct process *p, bool (*still_ok)(void *), void *argument)
+{
+    int code = wait_foreground(p, still_ok, argument);
     if (code != 0)
         report_exit(p, code);
     process_release(p);
@@ -173,10 +185,18 @@ void cmd_run(const char *args)
     }
     if (background) {
         jobs[slot] = p;
-        kprintf("[%ld] %s started in the background\n", process_pid(p), p->name);
-    } else {
-        jobs_wait_foreground(p);
+        kprintf("[%ld] %s started in the background (process %ld; 'jobs' lists it)\n",
+                (long)process_pid(p), p->name, (long)process_pid(p));
+        return;
     }
+    /* Say it started, then how it ended: a program that prints nothing
+     * (or opens a window) still tells whether it worked. */
+    kprintf("Started %s (process %ld)\n", p->name, (long)process_pid(p));
+    int code = wait_foreground(p, NULL, NULL);
+    char text[64];
+    describe_exit(code, text, sizeof text);
+    kprintf("%s (process %ld) %s\n", p->name, (long)process_pid(p), text);
+    process_release(p);
 }
 
 /*

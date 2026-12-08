@@ -550,7 +550,11 @@ until the kernel is hardened and fast*). After the Foundation:
    `make test` with 16 MB and `make test-stress` with a 1 GB file on a FAT
    disk: no damaged frame, every page and heap object back); `make test`
    twice; checked on the Legion: `bench` and a boot to the desktop done
-   (Helium-351); `stress` there still to do.
+   (Helium-351); `stress` there too (Helium-358, December 2026: a 256 MB
+   file in /tmp mapped, checked, changed and read back, 6000 frames
+   through the ring with none damaged, 8 MB through a pipe, two sound
+   streams, 229 window frames - passed in 1921 ms), with `memtest` and
+   `selftest`. **The exit check is complete.**
 
 **v0.3 - The platform** (tracks K and A)
 **First: the base for reusing existing code** (section 7): a C library

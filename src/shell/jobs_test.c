@@ -105,3 +105,27 @@ out:
     if (mine != NULL)
         stop(mine);
 }
+
+KTEST(shell_run_says_it_started_and_how_it_ended)
+{
+    static char said[512];
+    kprintf_capture(said, sizeof said);
+    cmd_run("hello");
+    kprintf_capture(NULL, 0);
+    KCHECK(strncmp(said, "Started hello (process ", 23) == 0);
+    const char *end = strstr(said, "\nhello (process ");
+    KCHECK(end != NULL && strstr(end, ") finished\n") != NULL);
+
+    /* A usage error: the exit code, said in words. */
+    kprintf_capture(said, sizeof said);
+    cmd_run("taskmgr --no-such-option");
+    kprintf_capture(NULL, 0);
+    KCHECK(strncmp(said, "Started taskmgr (process ", 25) == 0);
+    KCHECK(strstr(said, ") ended with exit code 2 (it reports a problem)\n") != NULL);
+
+    /* No such program: nothing started. */
+    kprintf_capture(said, sizeof said);
+    cmd_run("nosuchprogram");
+    kprintf_capture(NULL, 0);
+    KCHECK_STR_EQ(said, "run: there is no program 'nosuchprogram' ('programs' lists them)\n");
+}
