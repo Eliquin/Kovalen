@@ -13,6 +13,7 @@
 #include "drivers/timer.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
+#include "lib/kprintf.h"
 #include "test/ktest.h"
 
 #define LIST "/config/startup.conf"
@@ -120,4 +121,53 @@ KTEST(the_search_command_prints_what_the_search_app_finds)
     /* Another account finds only what it may read: no error for the
      * folders it can't open. */
     KCHECK(RUN_AS(CRED_USER, "search", "--print", "--in", "/res", "wallpaper") == 0);
+}
+
+static bool list_says_in(const void *data, size_t size, const char *part)
+{
+    size_t n = strlen(part);
+    for (size_t i = 0; i + n <= size; i++)
+        if (memcmp((const char *)data + i, part, n) == 0)
+            return true;
+    return false;
+}
+
+/* `config --user NAME`: root repairs someone's settings; a reset keeps the
+ * old file as NAME.conf.before-reset; another account can't look in that home. */
+KTEST(config_resets_someones_settings_and_keeps_the_old_file)
+{
+    vfs_mkdir("/home/ktcfg");
+    vfs_mkdir("/home/ktcfg/Settings");
+    struct vfs_file *f;
+    const char *text = "[wallpaper]\nfile = \"/res/broken.png\"\n";
+    if (vfs_open("/home/ktcfg/Settings/desktop.conf", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE,
+                 &f) == 0) {
+        vfs_write(f, text, strlen(text));
+        vfs_close(f);
+    }
+    KCHECK_EQ(RUN_AS(CRED_ROOT, "config", "--user", "ktcfg", "check"), 0);
+    KCHECK_EQ(RUN_AS(CRED_ROOT, "config", "--user", "ktcfg", "reset", "desktop"), 0);
+    void *data;
+    size_t size;
+    size = 0;
+    int err = vfs_read_whole("/home/ktcfg/Settings/desktop.conf.before-reset", 4096, &data, &size);
+    if (err < 0)
+        kprintf("ktcfg: read .old: %d\n", err);
+    KCHECK_EQ(err, 0);
+    if (err == 0) {
+        KCHECK(size == strlen(text) && memcmp(data, text, size) == 0);
+        kfree(data);
+    }
+    if (vfs_read_whole("/home/ktcfg/Settings/desktop.conf", 4096, &data, &size) == 0) {
+        KCHECK(!list_says_in(data, size, "broken.png"));
+        kfree(data);
+    }
+    /* Bad names and missing homes. */
+    KCHECK_EQ(RUN_AS(CRED_ROOT, "config", "--user", "../etc", "list"), 2);
+    KCHECK_EQ(RUN_AS(CRED_ROOT, "config", "--user", "nosuchperson", "list"), 1);
+    vfs_unlink("/home/ktcfg/Settings/desktop.conf.before-reset");
+    vfs_unlink("/home/ktcfg/Settings/desktop.conf");
+    vfs_unlink("/home/ktcfg/Settings/desktop.conf.lock");
+    vfs_rmdir("/home/ktcfg/Settings");
+    vfs_rmdir("/home/ktcfg");
 }

@@ -33,6 +33,7 @@
 #include "sync/mutex.h"
 #include "shell/jobs.h"
 #include "shell/recover_cmds.h"
+#include "shell/diag_cmds.h"
 #include "shell/files.h"
 #include "shell/disk_cmds.h"
 #include "shell/boot_cmds.h"
@@ -536,13 +537,15 @@ static const struct command commands[] = {
       "memory use ('mem map': the memory map, 'mem check': check the allocators)", NULL },
     { "service",  cmd_service,  CAT_SYSTEM,   0,
       "the system services: 'service list', 'service status NAME'",
-      "; 'service start|stop|restart NAME'" },
+      "; 'service start|stop|restart NAME', 'service log NAME [previous]'" },
     { "config",   cmd_config,   CAT_SYSTEM,   0,
       "settings: 'config list', 'config show desktop', 'config help'", NULL },
     { "desktop",  cmd_desktop,  CAT_SYSTEM,   0,
       "start the graphical desktop (restarted if it crashes)", NULL },
     { "log",      cmd_log,      CAT_SYSTEM,   ROOT,
       "the kernel's messages since boot; 'log problems': only warnings; 'log previous'", NULL },
+    { "crashes",  cmd_crashes,  CAT_SYSTEM,   ROOT,
+      "what crashed - programs, services, the kernel: 'crashes', 'crashes previous'", NULL },
     { "profile",  cmd_profile,  CAT_SYSTEM,   ROOT,
       "where the processors spend their time: 'profile 10'", NULL },
     { "security", cmd_security, CAT_SYSTEM,   0,

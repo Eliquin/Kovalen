@@ -430,6 +430,13 @@ understand all of it.
     `--sort size`); `du [FOLDER]` shows how big each folder is; `recover
     SOURCE DEST` (root) copies a file or a whole folder onto another disk,
     checked and resumable (see "Recovering files")
+  - When something keeps failing (root): `crashes` lists what crashed in
+    this boot - programs, services, the kernel - and `crashes previous`
+    in the boot before (its log is kept on the system disk); `service
+    log NAME [previous]` shows what one service said and did; `config
+    --user ana check` / `config --user ana reset desktop` repairs one
+    person's settings (a reset keeps the file as
+    `desktop.conf.before-reset`)
 - **Graphics** (in user mode, `user/gfx/`): a program can take over the
   screen; it draws a whole frame in its own memory and the kernel copies
   only the parts that changed ("dirty rectangles") - no flicker, little

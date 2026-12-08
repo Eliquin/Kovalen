@@ -68,6 +68,7 @@
 #define SETTINGS_FOLDER        "/config"
 #define SETTINGS_DEFAULTS      "/res/defaults"
 #define SETTINGS_DOMAIN_MAX    32           /* characters in a domain name  */
+#define SETTINGS_PATH_MAX      160          /* a domain's file, whole path  */
 #define SETTINGS_NAME_MAX      64           /* in a section or key name     */
 #define SETTINGS_FILE_MAX      (64 * 1024)
 #define SETTINGS_LINE_MAX      1024
@@ -99,6 +100,10 @@ bool settings_domain_valid(const char *domain);
  * name or no memory - and every function below accepts NULL: getters
  * then return the fallback, setters and save fail with an error. */
 struct settings *settings_open(const char *domain);
+/* The same for the settings kept in another folder - root repairing
+ * someone's, `config --user NAME` (/home/NAME/Settings). NULL also for a
+ * folder that isn't a full path or makes the path too long. */
+struct settings *settings_open_in(const char *folder, const char *domain);
 void             settings_close(struct settings *s);
 
 /* --- reading ------------------------------------------------------------ */

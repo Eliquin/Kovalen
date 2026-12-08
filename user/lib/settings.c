@@ -78,7 +78,7 @@ struct op {
 
 struct settings {
     char         domain[SETTINGS_DOMAIN_MAX + 1];
-    char         path[64];          /* /config/<domain>.conf                 */
+    char         path[SETTINGS_PATH_MAX]; /* /config/<domain>.conf           */
     struct doc   defaults;
     struct doc   user;
     bool         user_broken;       /* the file is too big or not text       */
@@ -294,7 +294,7 @@ static int delete_patiently(const char *path)
  * (someone holds it for too long), -EROFS, -ENOENT (no /config), ... */
 static int lock_domain(const struct settings *s)
 {
-    char path[80];
+    char path[SETTINGS_PATH_MAX + 8];
     path_with(s, ".lock", path, sizeof path);
     uint64_t start = uptime_ms();
     for (;;) {
@@ -317,7 +317,7 @@ static int lock_domain(const struct settings *s)
 
 static void unlock_domain(const struct settings *s, int handle)
 {
-    char path[80];
+    char path[SETTINGS_PATH_MAX + 8];
     path_with(s, ".lock", path, sizeof path);
     handle_close(handle);
     file_delete(path);              /* if this fails the next one cleans up */
@@ -327,7 +327,7 @@ static void unlock_domain(const struct settings *s, int handle)
  * of this file). */
 static void recover_locked(const struct settings *s)
 {
-    char new_path[80], old_path[80];
+    char new_path[SETTINGS_PATH_MAX + 8], old_path[SETTINGS_PATH_MAX + 8];
     path_with(s, ".new", new_path, sizeof new_path);
     path_with(s, ".old", old_path, sizeof old_path);
     if (!exists(s->path) && exists(old_path)) {
@@ -381,7 +381,7 @@ static int load_user(struct settings *s, bool *changed)
     int err = read_file(s->path, &text, &size);
     if (err == -ENOENT) {
         /* Missing in the middle of someone's save? Then look later. */
-        char old_path[80];
+        char old_path[SETTINGS_PATH_MAX + 8];
         path_with(s, ".old", old_path, sizeof old_path);
         if (exists(old_path)) {
             /* A save is in progress - or crashed. If nobody holds the
@@ -449,13 +449,19 @@ static int load_user(struct settings *s, bool *changed)
 
 struct settings *settings_open(const char *domain)
 {
-    if (!settings_domain_valid(domain))
+    return settings_open_in(SETTINGS_FOLDER, domain);
+}
+
+struct settings *settings_open_in(const char *folder, const char *domain)
+{
+    if (!settings_domain_valid(domain) || folder == NULL || folder[0] != '/' ||
+        strlen(folder) + strlen(domain) + sizeof "/.conf" > SETTINGS_PATH_MAX)
         return NULL;
     struct settings *s = calloc(1, sizeof *s);
     if (s == NULL)
         return NULL;
     memcpy(s->domain, domain, strlen(domain) + 1);
-    snprintf(s->path, sizeof s->path, SETTINGS_FOLDER "/%s.conf", domain);
+    snprintf(s->path, sizeof s->path, "%s/%s.conf", folder, domain);
 
     char defaults_path[80];
     snprintf(defaults_path, sizeof defaults_path, SETTINGS_DEFAULTS "/%s.conf", domain);
@@ -820,7 +826,7 @@ bool settings_dirty(const struct settings *s)
  * of this file); text == NULL deletes the file instead. */
 static int replace_locked(const struct settings *s, const char *text, size_t size)
 {
-    char new_path[80], old_path[80];
+    char new_path[SETTINGS_PATH_MAX + 8], old_path[SETTINGS_PATH_MAX + 8];
     path_with(s, ".new", new_path, sizeof new_path);
     path_with(s, ".old", old_path, sizeof old_path);
     if (text == NULL) {

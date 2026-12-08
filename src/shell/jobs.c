@@ -17,6 +17,7 @@
  */
 #include <stdint.h>
 #include "shell/jobs.h"
+#include "shell/diag_cmds.h"
 #include "proc/cred.h"
 #include "shell/common.h"
 #include "proc/process.h"
@@ -203,6 +204,10 @@ void cmd_desktop(const char *args)
  * would start it. */
 void cmd_service(const char *args)
 {
+    if (args != NULL && strncmp(args, "log", 3) == 0 && (args[3] == ' ' || args[3] == '\0')) {
+        shell_service_log(args + 3 + (args[3] == ' '));
+        return;
+    }
     char line[SHELL_LINE_MAX];
     ksnprintf(line, sizeof line, "service %s", args != NULL ? args : "");
     cmd_run(line);

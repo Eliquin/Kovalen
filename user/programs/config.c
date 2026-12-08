@@ -49,6 +49,9 @@ static void usage(void)
            "                                       integer, boolean, list)\n"
            "  config reset <domain> [section.key]  back to the default (all, or one)\n"
            "  config check [domain]                find lines that can't be used\n"
+           "  config --user NAME ...               another person's (root: repairing\n"
+           "                                       someone's desktop, e.g. 'config --user\n"
+           "                                       ana reset desktop')\n"
            "Example: config set desktop wallpaper.file /res/wallpaper.png\n");
 }
 
@@ -112,6 +115,13 @@ static const char *type_name(enum settings_type type)
     }
 }
 
+/* Whose settings: the caller's own (/config), or with `--user NAME` the
+ * ones in /home/NAME/Settings - for root repairing someone's desktop from
+ * the console. The homes are private: the kernel lets only root (and the
+ * person) in, so this asks no more of anyone. */
+static const char *folder = SETTINGS_FOLDER;
+static char user_folder[96];
+
 static struct settings *open_domain(const char *domain)
 {
     if (!settings_domain_valid(domain)) {
@@ -119,7 +129,7 @@ static struct settings *open_domain(const char *domain)
                domain);
         return NULL;
     }
-    struct settings *s = settings_open(domain);
+    struct settings *s = settings_open_in(folder, domain);
     if (s == NULL)
         printf("config: can't open the settings of %s: out of memory\n", domain);
     return s;
@@ -190,11 +200,12 @@ static void add_domains(struct domain_list *list, const char *folder, bool user)
 
 static struct domain_list domains;      /* static: 4 KiB is a lot of stack */
 
+
 static void find_domains(void)
 {
     domains.count = 0;
     add_domains(&domains, SETTINGS_DEFAULTS, false);
-    add_domains(&domains, SETTINGS_FOLDER, true);
+    add_domains(&domains, folder, true);
 }
 
 /* ------------------------------------------------------------- commands -- */
@@ -429,6 +440,43 @@ static int cmd_set(int argc, char **argv)
     return 0;
 }
 
+/* Copy `path` to `path`.before-reset (0, or said why; no file: nothing to keep). */
+static int keep_old(const char *path)
+{
+    char old[SETTINGS_PATH_MAX + 8];
+    snprintf(old, sizeof old, "%s.before-reset", path);
+    int in = file_open(path, FILE_READ);
+    if (in == -ENOENT)
+        return 0;
+    if (in < 0) {
+        printf("config: can't read %s to keep it: %s\n", path, error_name(in));
+        return in;
+    }
+    int out = file_open(old, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    if (out < 0) {
+        handle_close(in);
+        printf("config: can't keep %s as %s: %s\n", path, old, error_name(out));
+        return out;
+    }
+    static char buffer[4096];
+    long n;
+    int err = 0;
+    while ((n = file_read(in, buffer, sizeof buffer)) > 0)
+        if (file_write(out, buffer, (size_t)n) != n) {
+            err = -EIO;
+            break;
+        }
+    if (n < 0)
+        err = (int)n;
+    handle_close(in);
+    handle_close(out);
+    if (err < 0)
+        printf("config: can't keep %s as %s: %s\n", path, old, error_name(err));
+    else
+        printf("The old settings are kept in %s\n", old);
+    return err;
+}
+
 static int cmd_reset(const char *domain, const char *key_arg)
 {
     struct key k;
@@ -437,6 +485,13 @@ static int cmd_reset(const char *domain, const char *key_arg)
     struct settings *s = open_domain(domain);
     if (s == NULL)
         return 1;
+    /* The whole file back to the defaults: keep it as <domain>.conf.before-reset
+     * first (not .old: the library's save uses that name), so a reset is
+     * never the end of someone's settings. */
+    if (key_arg == NULL && keep_old(settings_path(s)) < 0) {
+        settings_close(s);
+        return 1;
+    }
     int err = key_arg ? settings_remove(s, k.section, k.key) : settings_remove_all(s);
     if (err == 0)
         err = settings_save(s);
@@ -483,6 +538,28 @@ int main(int argc, char **argv)
         strcmp(argv[1], "--help") == 0) {
         usage();
         return argc < 2 ? 2 : 0;
+    }
+    if (strcmp(argv[1], "--user") == 0) {
+        const char *name = argc >= 3 ? argv[2] : "";
+        bool ok = name[0] != '\0';
+        for (const char *c = name; *c; c++)
+            ok &= (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-' || *c == '_';
+        if (!ok || argc < 4) {
+            printf("usage: config --user NAME <command> ...\n");
+            return 2;
+        }
+        snprintf(user_folder, sizeof user_folder, "/home/%s/Settings", name);
+        struct file_info info;
+        int err = file_stat(user_folder, &info);
+        if (err < 0) {
+            printf("config: %s: %s\n", user_folder,
+                   err == -EACCES || err == -EPERM ? "only root (or that person) may look there"
+                                                   : error_name(err));
+            return 1;
+        }
+        folder = user_folder;
+        argv += 2;
+        argc -= 2;
     }
     const char *command = argv[1];
     if (strcmp(command, "where") == 0 && argc == 2)
