@@ -397,8 +397,11 @@ KTEST(file_locks_give_back_their_memory)
         }
     }
     done(a, b, PATH);
+    /* A leak here would grow by one or more objects per round (50 rounds);
+     * during the full run the rest of the kernel may free an object of its
+     * own while this test runs, so "not more than before" is the check. */
     KCHECK(mem_settle_like(&before, 10000, &after));
-    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+    KCHECK(after.heap_allocations <= before.heap_allocations);
     KCHECK_EQ(vfs_lock_count(NULL), 0);
 }
 
