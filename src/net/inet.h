@@ -174,8 +174,9 @@ struct tcp_conn {
     bool     fin_early;                 /* seen beyond a hole, at fin_seq    */
     uint32_t fin_seq;
 
-    /* Timers: uptime in ms when they go off, 0 = not running. */
-    uint64_t t_rexmt, t_delack, t_persist, t_keep, t_2msl;
+    /* Timers: TCP's clock (tcp_now) in ms when they go off, 0 = not
+     * running. t_accept: a child nobody accepted, idle for too long. */
+    uint64_t t_rexmt, t_delack, t_persist, t_keep, t_2msl, t_accept;
     /* Round-trip time (RFC 6298), in ms: srtt and rttvar scaled by 8, 4. */
     uint32_t srtt8, rttvar4, rto;
     bool     have_rtt, timing;
@@ -226,6 +227,9 @@ struct sock {
     uint64_t bytes_received, bytes_sent;
     uint32_t charged;                   /* bytes of buffers counted against
                                          * the system's socket memory        */
+    bool     uid_charged;               /* counted against its account's
+                                         * SOCKETS_PER_USER (a listener's
+                                         * child: only once accepted)        */
     struct wait_queue waiters;          /* threads blocked in a call         */
     /* UDP: datagrams received, not yet read. */
     struct list_node udp_queue;
@@ -274,8 +278,14 @@ struct sock *sock_lookup_tcp(uint32_t local, uint16_t local_port, uint32_t remot
                              uint16_t remote_port);
 struct sock *sock_new_child(struct sock *listener);    /* NULL: no memory */
 uint16_t sock_ephemeral_port(uint32_t type);           /* 0: none free  */
-/* Buffers for a connection, counted against the system's socket memory. */
+/* Buffers for a connection, counted against the system's socket memory:
+ * the socket's sizes, or (a child nobody accepted yet) `send` and
+ * `receive` bytes; sock_grow_buffers brings them up to the socket's sizes
+ * at accept, keeping what they hold (-ENOBUFS: they stay small, and the
+ * socket's sizes say so). */
 int  sock_alloc_buffers(struct sock *s);
+int  sock_alloc_buffers_sized(struct sock *s, uint32_t send, uint32_t receive);
+int  sock_grow_buffers(struct sock *s);
 void sock_free_buffers(struct sock *s);
 size_t sock_count(void);
 /* Charge / give back `bytes` of the system's socket memory (UDP queues;
@@ -313,6 +323,20 @@ void tcp_icmp_error(uint32_t source, uint32_t destination, uint16_t source_port,
 /* The timers, about every 10 ms (the inet thread); returns when the next
  * one is due (uptime ms; UINT64_MAX: none). */
 uint64_t tcp_timers(uint64_t now_ms);
+
+/* TCP's clock: uptime in ms - or, while a kernel test holds it, a test
+ * clock that stands still until the test moves it (K36). TCP reads time
+ * only through tcp_now, so a test can run its timers through minutes in
+ * an instant; the host fuzzer does the same by faking timer_uptime_ms.
+ * Start freezes it at the current uptime; advance moves it by `ms`,
+ * running every timer that comes due on the way, in order; stop gives
+ * TCP the real clock back, moving the timers still set to the same
+ * distance from it. Only the tests call these: nothing else stops TCP's
+ * time. */
+uint64_t tcp_now(void);
+void tcp_test_clock_start(void);
+void tcp_test_clock_advance(uint64_t ms);
+void tcp_test_clock_stop(void);
 void tcp_init_conn(struct sock *s);
 int  tcp_connect(struct sock *s);               /* sends the SYN          */
 void tcp_user_close(struct sock *s);            /* the handle was closed  */
@@ -329,6 +353,11 @@ void tcp_send_rst_for(struct sock *s);
 void tcp_prepare(struct sock *s);               /* ISN, MSS, scale: both opens */
 void tcp_established(struct sock *s);           /* the handshake completed */
 void tcp_send_syn(struct sock *s);
+/* A SYN-ACK for a listener with no connection behind it (a SYN cookie:
+ * `seq` is the cookie): only an MSS option, `window` unscaled. */
+void tcp_send_syn_cookie(uint32_t local, uint16_t local_port, uint32_t remote,
+                         uint16_t remote_port, uint32_t seq, uint32_t ack, uint16_t window,
+                         uint16_t mss);
 void tcp_retransmit_first(struct sock *s);
 void tcp_set_timer(struct sock *s, uint64_t *timer, uint64_t delay_ms);
 uint32_t tcp_receive_window(struct sock *s);
@@ -349,9 +378,19 @@ extern uint32_t tcp_keepalive_idle_ms;
 #define TCP_SYN_RETRIES     5
 #define TCP_DATA_RETRIES    12
 #define TCP_FIN_WAIT2_MS    60000       /* an orphan waiting for the peer's FIN */
-#define TCP_HALF_OPEN_MAX   256         /* in the whole system; when full, the
-                                         * oldest half-open connection of any
-                                         * listener gives way              */
+#define TCP_HALF_OPEN_MAX   256         /* in the whole system; when full (or a
+                                         * listener's backlog is), SYNs are
+                                         * answered with SYN cookies        */
+#define TCP_PER_REMOTE_MAX  16          /* a listener's children from one
+                                         * address (not loopback): more
+                                         * half-open ones get cookies, more
+                                         * established ones nothing         */
+#define TCP_UNACCEPTED_BUFFER 4096      /* each way, for a connection nobody
+                                         * accepted yet; the socket's own
+                                         * sizes once it is                 */
+#define TCP_UNACCEPTED_IDLE_MS 60000    /* nobody accepted it and nothing came
+                                         * for this long: reset             */
+#define TCP_COOKIE_PERIOD_MS 64000      /* a SYN cookie's key lives two of these */
 #define TCP_DEFAULT_MSS     536         /* RFC 9293, without an MSS option   */
 #define TCP_RESETS_PER_S    100         /* resets to the network, all together */
 #define TCP_ACKS_PER_S      20          /* per connection: ACKs that answer
@@ -365,7 +404,8 @@ struct tcp_stats {
     uint64_t segments_in, segments_out, retransmits, fast_retransmits, timeouts,
              resets_in, resets_out, challenge_acks, bad_checksum, dropped,
              syn_dropped, active_opens, passive_opens, ooo_segments,
-             resets_limited, acks_limited, orphans_given_up;
+             resets_limited, acks_limited, orphans_given_up, cookies_sent,
+             cookies_accepted, cookies_refused, remote_limited, unaccepted_timeouts;
 };
 void tcp_get_stats(struct tcp_stats *out);
 extern struct tcp_stats tcp_stats;

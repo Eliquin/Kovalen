@@ -60,7 +60,7 @@ static uint32_t min32(uint32_t a, uint32_t b) { return a < b ? a : b; }
 void tcp_set_timer(struct sock *s, uint64_t *timer, uint64_t delay_ms)
 {
     (void)s;
-    *timer = timer_uptime_ms() + (delay_ms > 0 ? delay_ms : 1);
+    *timer = tcp_now() + (delay_ms > 0 ? delay_ms : 1);
     tcp_timer_hint(*timer);
 }
 
@@ -88,7 +88,7 @@ uint32_t tcp_isn(uint32_t local, uint16_t local_port, uint32_t remote, uint16_t 
     put_be32(tuple + 6, remote);
     put_be16(tuple + 10, remote_port);
     hmac_sha256(secret, sizeof secret, tuple, sizeof tuple, hash);
-    return (uint32_t)(timer_uptime_ms() * 250) + be32(hash);
+    return (uint32_t)(tcp_now() * 250) + be32(hash);
 }
 
 /* ------------------------------------------------------------ windows -- */
@@ -99,9 +99,15 @@ uint32_t tcp_isn(uint32_t local, uint16_t local_port, uint32_t remote, uint16_t 
 uint32_t tcp_receive_window(struct sock *s)
 {
     struct tcp_conn *c = &s->tcp;
-    if (c->rbuf == NULL)
-        return c->state == SOCKET_STATE_SYN_RECEIVED || c->state == SOCKET_STATE_SYN_SENT
-             ? min32(s->rcvbuf_size, 65535u << c->rcv_wscale) : 0;
+    if (c->rbuf == NULL) {
+        if (c->state != SOCKET_STATE_SYN_RECEIVED && c->state != SOCKET_STATE_SYN_SENT)
+            return 0;
+        /* A listener's child gets small buffers until it is accepted
+         * (K154): offer only what they will hold. */
+        if (c->parent != NULL)
+            return min32(s->rcvbuf_size, TCP_UNACCEPTED_BUFFER);
+        return min32(s->rcvbuf_size, 65535u << c->rcv_wscale);
+    }
     uint32_t free = c->rbuf_size - c->rbuf_len;
     uint32_t offered = SEQ_GT(c->rcv_adv, c->rcv_nxt) ? c->rcv_adv - c->rcv_nxt : 0;
     if (free <= offered)
@@ -174,7 +180,7 @@ static void send_segment(struct sock *s, uint32_t seq, uint8_t flags, uint32_t l
                                    header + length));
     ip_send(s->local_address, s->remote_address, IP_PROTO_TCP, t, header + length);
     tcp_stats.segments_out++;
-    c->last_send_ms = timer_uptime_ms();
+    c->last_send_ms = tcp_now();
     if (flags & TCP_ACK) {
         c->t_delack = 0;
         c->delack_segments = 0;
@@ -195,7 +201,7 @@ void tcp_send_syn(struct sock *s)
     if (c->backoff == 0) {                      /* Karn: time first sends only */
         c->timing = true;
         c->timed_seq = c->iss;
-        c->timed_at = timer_uptime_ms();
+        c->timed_at = tcp_now();
     } else {
         c->timing = false;
         c->retransmits++;
@@ -206,6 +212,30 @@ void tcp_send_syn(struct sock *s)
     if (SEQ_GT(c->snd_nxt, c->snd_max))
         c->snd_max = c->snd_nxt;
     tcp_set_timer(s, &c->t_rexmt, current_rto(c));
+}
+
+/* A SYN cookie's SYN-ACK (tcp.c, SYN COOKIES): no connection is kept,
+ * so everything comes from the SYN. Only an MSS option: the window scale
+ * the client asked for can't be remembered, so it is not offered. */
+void tcp_send_syn_cookie(uint32_t local, uint16_t local_port, uint32_t remote,
+                         uint16_t remote_port, uint32_t seq, uint32_t ack, uint16_t window,
+                         uint16_t mss)
+{
+    uint8_t *t = segment;
+    memset(t, 0, TCP_HEADER + 4);
+    put_be16(t, local_port);
+    put_be16(t + 2, remote_port);
+    put_be32(t + 4, seq);
+    put_be32(t + 8, ack);
+    t[12] = (uint8_t)(((TCP_HEADER + 4) / 4) << 4);
+    t[13] = TCP_SYN | TCP_ACK;
+    put_be16(t + 14, window);
+    t[20] = 2;                                  /* MSS */
+    t[21] = 4;
+    put_be16(t + 22, mss);
+    put_be16(t + 16, inet_checksum(local, remote, IP_PROTO_TCP, t, TCP_HEADER + 4));
+    ip_send(local, remote, IP_PROTO_TCP, t, TCP_HEADER + 4);
+    tcp_stats.segments_out++;
 }
 
 bool tcp_has_unsent_fin(struct sock *s)
@@ -273,7 +303,7 @@ void tcp_output(struct sock *s)
             tcp_send_ack(s);
         return;
     }
-    uint64_t now = timer_uptime_ms();
+    uint64_t now = tcp_now();
     if (c->snd_una == c->snd_max && c->last_send_ms != 0 && now - c->last_send_ms > c->rto)
         c->cwnd = min32(c->cwnd, initial_window(c));    /* RFC 5681 4.1: idle restart */
 
@@ -360,7 +390,7 @@ static bool reset_allowed(uint32_t to)
 {
     if (ip_is_local(to))
         return true;
-    uint64_t now = timer_uptime_ms();
+    uint64_t now = timer_uptime_ms();           /* real seconds, even under a test clock */
     uint64_t start = __atomic_load_n(&reset_window_start, __ATOMIC_RELAXED);
     if (start == 0 || now - start >= 1000) {
         __atomic_store_n(&reset_window_start, now, __ATOMIC_RELAXED);
@@ -472,7 +502,7 @@ void tcp_established(struct sock *s)
     c->cwnd = initial_window(c);
     c->t_rexmt = 0;
     c->backoff = 0;
-    c->last_receive_ms = timer_uptime_ms();
+    c->last_receive_ms = tcp_now();
     if (!c->ws_ok)
         c->rcv_wscale = c->snd_wscale = 0;
     if (s->keepalive)

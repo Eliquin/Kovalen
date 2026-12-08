@@ -80,7 +80,8 @@ static void abort_leftovers(void)
     uint64_t flags = spin_lock_irqsave(&inet_lock);
     list_for_each_safe(node, &sock_table) {
         struct sock *s = list_entry(node, struct sock, node);
-        bool ours = s->remote_address == PEER || s->remote_address == ME;
+        uint32_t net = s->remote_address & 0xFFFFFF00u;
+        bool ours = net == (PEER & 0xFFFFFF00u) || net == (ME & 0xFFFFFF00u);
         if (s->type != SOCKET_STREAM || !ours || s->tcp.state == SOCKET_STATE_CLOSED)
             continue;
         kobject_get(&s->object);
@@ -97,6 +98,7 @@ static const uint16_t open_ports[] = { 9, 7070, 18080 };
 
 static void harness_start(uint32_t mtu)
 {
+    tcp_test_clock_stop();                      /* (a failed test may have left it) */
     abort_leftovers();
     tap_clear();
     tcp_reset_rate_limits();
@@ -196,10 +198,12 @@ static bool quiet(uint64_t ms)
     return !take(&s, ms);
 }
 
-/* The peer sends a segment. `options` (a multiple of 4 bytes) may be NULL. */
-static void inject(uint16_t source_port, uint16_t destination_port, uint32_t seq, uint32_t ack,
-                   uint8_t flags, uint16_t window, const uint8_t *options, size_t options_length,
-                   const void *data, size_t length)
+/* A pretend machine at `from` (in 192.0.2.0/24) sends a segment.
+ * `options` (a multiple of 4 bytes) may be NULL. */
+static void inject_from(uint32_t from, uint16_t source_port, uint16_t destination_port,
+                        uint32_t seq, uint32_t ack, uint8_t flags, uint16_t window,
+                        const uint8_t *options, size_t options_length, const void *data,
+                        size_t length)
 {
     size_t header = 20 + options_length;
     size_t total = 20 + header + length;
@@ -210,7 +214,7 @@ static void inject(uint16_t source_port, uint16_t destination_port, uint32_t seq
     put_be16(p + 2, (uint16_t)total);
     p[8] = 64;
     p[9] = IP_PROTO_TCP;
-    put_be32(p + 12, PEER);
+    put_be32(p + 12, from);
     put_be32(p + 16, ME);
     put_be16(p + 10, net_checksum(p, 20));
     uint8_t *t = p + 20;
@@ -225,9 +229,18 @@ static void inject(uint16_t source_port, uint16_t destination_port, uint32_t seq
         memcpy(t + 20, options, options_length);
     if (length)
         memcpy(t + header, data, length);
-    put_be16(t + 16, inet_checksum(PEER, ME, IP_PROTO_TCP, t, header + length));
+    put_be16(t + 16, inet_checksum(from, ME, IP_PROTO_TCP, t, header + length));
     ip_input_packet(p, total);
     kfree(p);
+}
+
+/* The peer (192.0.2.2) sends a segment. */
+static void inject(uint16_t source_port, uint16_t destination_port, uint32_t seq, uint32_t ack,
+                   uint8_t flags, uint16_t window, const uint8_t *options, size_t options_length,
+                   const void *data, size_t length)
+{
+    inject_from(PEER, source_port, destination_port, seq, ack, flags, window, options,
+                options_length, data, length);
 }
 
 #define PEER_PORT   4000
@@ -1279,18 +1292,32 @@ KTEST(tcp_half_open_flood_on_one_port_does_not_lock_out_another)
         KCHECK_EQ(sock_bind(l[i], 0, (uint16_t)(7300 + i)), 0);
         KCHECK_EQ(sock_listen(l[i], backlogs[i]), 0);
     }
-    /* Fill the whole system's half-open pool from two ports... */
+    /* Fill the whole system's half-open pool on two ports, from 128
+     * addresses (one SYN each per port: under TCP_PER_REMOTE_MAX)... */
     for (uint32_t i = 0; i < TCP_HALF_OPEN_MAX; i++)
-        inject((uint16_t)(10000 + i), (uint16_t)(7300 + i % 2), i * 1000u, 0, F_SYN, 8192,
-               NULL, 0, NULL, 0);
+        inject_from(NET_IPV4(192, 0, 2, 10 + (i / 2) % 128), (uint16_t)(10000 + i),
+                    (uint16_t)(7300 + i % 2), i * 1000u, 0, F_SYN, 8192, NULL, 0, NULL, 0);
     tap_clear();
-    KCHECK(l[0]->tcp.half_open_count + l[1]->tcp.half_open_count <= TCP_HALF_OPEN_MAX);
-    /* ...and a real client of the third still gets its SYN-ACK. */
+    KCHECK_EQ(l[0]->tcp.half_open_count + l[1]->tcp.half_open_count, TCP_HALF_OPEN_MAX);
+    /* ...a real client of the third still gets its SYN-ACK: a cookie,
+     * as there is no room to remember it (K33)... */
+    struct tcp_stats before, after;
+    tcp_get_stats(&before);
     inject(40000, 7302, 77, 0, F_SYN, 8192, NULL, 0, NULL, 0);
     struct seen synack;
     KCHECK(take(&synack, WAIT_MS));
     KCHECK_EQ(synack.flags, F_SYN | F_ACK);
     KCHECK_EQ(synack.source_port, 7302);
+    tcp_get_stats(&after);
+    KCHECK_EQ(after.cookies_sent, before.cookies_sent + 1);
+    KCHECK_EQ(l[0]->tcp.half_open_count + l[1]->tcp.half_open_count, TCP_HALF_OPEN_MAX);
+    /* ...and its ACK makes the connection, flood or not. */
+    inject(40000, 7302, 78, synack.seq + 1, F_ACK, 8192, NULL, 0, NULL, 0);
+    struct sock *child;
+    KCHECK_EQ(sock_accept(l[2], &child), 0);
+    KCHECK_EQ(state_of(child), SOCKET_STATE_ESTABLISHED);
+    KCHECK_EQ(child->remote_port, 40000);
+    conn_drop(&(struct conn){ .s = child });
     for (int i = 0; i < 3; i++)
         sock_close(l[i]);
     firewall_remove_temporary(FIREWALL_TCP, 7300, 7302);
@@ -1307,4 +1334,361 @@ KTEST(saving_a_firewall_rule_wakes_the_writer_safely)
     KCHECK_EQ(firewall_add(&rule, true), 0);
     KCHECK_EQ(firewall_remove(&rule), 0);
     KCHECK_EQ(firewall_set(NET_FW_OPT_PING, false, true), 0);
+}
+
+/* ------------------------------------- K154, K33, K36: listeners, clock -- */
+
+/* The next segment the stack sends to `to`:`port`, others skipped. */
+static bool take_to(uint32_t to, uint16_t port, struct seen *out, uint64_t ms)
+{
+    uint64_t end = timer_uptime_ms() + ms;
+    for (;;) {
+        uint64_t now = timer_uptime_ms();
+        if (!take(out, end > now ? end - now : 0))
+            return false;
+        if (out->destination == to && out->destination_port == port)
+            return true;
+    }
+}
+
+/* A listener on 18080 with `backlog`, non-blocking. */
+static struct sock *listener(uint32_t backlog)
+{
+    struct sock *l;
+    if (sock_create(SOCKET_STREAM, &l) < 0)
+        return NULL;
+    sock_setopt(l, SOCKET_OPT_NONBLOCK, 1);
+    if (sock_bind(l, 0, 18080) < 0 || sock_listen(l, backlog) < 0) {
+        sock_close(l);
+        return NULL;
+    }
+    return l;
+}
+
+/* `from`:`port` connects to 18080 (MSS 1460, window scale 7 offered):
+ * the SYN-ACK in *synack, then the last ACK, with `data`. */
+static bool connect_from(uint32_t from, uint16_t port, uint32_t isn, struct seen *synack,
+                         const void *data, size_t length)
+{
+    static const uint8_t options[8] = { 2, 4, 0x05, 0xB4, 1, 3, 3, 7 };
+    inject_from(from, port, 18080, isn, 0, F_SYN, 8192, options, 8, NULL, 0);
+    if (!take_to(from, port, synack, WAIT_MS) || synack->flags != (F_SYN | F_ACK) ||
+        synack->ack != isn + 1)
+        return false;
+    inject_from(from, port, 18080, isn + 1, synack->seq + 1, F_ACK, 8192, NULL, 0, data,
+                length);
+    return true;
+}
+
+/* The first child waiting on `l` (not accepted yet), or NULL. */
+static struct sock *first_ready(struct sock *l)
+{
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    struct sock *child = list_empty(&l->tcp.ready) ? NULL
+                       : list_entry(l->tcp.ready.next, struct sock, tcp.child_node);
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return child;
+}
+
+/* SYNs from new addresses until `l`'s queue is full (of half-open ones). */
+static void fill_half_open(struct sock *l)
+{
+    static uint32_t n;
+    for (int i = 0; i < 8 && l->tcp.half_open_count + l->tcp.ready_count < l->tcp.backlog; i++) {
+        inject_from(NET_IPV4(192, 0, 2, 100 + n % 100), (uint16_t)(25000 + n), 18080, n, 0,
+                    F_SYN, 8192, NULL, 0, NULL, 0);
+        n++;
+    }
+}
+
+/* The tests on the test clock put their checks in a function of their
+ * own, so a failed check still gives TCP its real clock back. */
+static void cookies_body(struct ktest_context *ktest_ctx, struct sock *l)
+{
+    struct tcp_stats before, after;
+    tcp_get_stats(&before);
+    /* Four half-open children fill the backlog; 40 more SYNs, from other
+     * addresses, find no room: cookies, and nothing is kept. */
+    for (uint32_t i = 0; i < 44; i++)
+        inject_from(NET_IPV4(192, 0, 2, 10 + i), 20000, 18080, 1000u * i, 0, F_SYN, 8192,
+                    NULL, 0, NULL, 0);
+    KCHECK_EQ(l->tcp.half_open_count, 4);
+    tcp_get_stats(&after);
+    KCHECK_EQ(after.cookies_sent, before.cookies_sent + 40);
+    unsigned synacks = 0;
+    struct seen s;
+    while (take(&s, 20))
+        synacks += s.flags == (F_SYN | F_ACK);
+    KCHECK_EQ(synacks, 44);
+
+    /* A real client: its SYN-ACK is a cookie - the MSS kept, no window
+     * scale (it can't be remembered), the small window of a connection
+     * nobody accepted yet. Its ACK, with data, makes the connection. */
+    struct seen synack;
+    KCHECK(connect_from(NET_IPV4(192, 0, 2, 77), 31000, 5000, &synack, "hello", 5));
+    KCHECK_EQ(synack.wscale, -1);
+    KCHECK_EQ(synack.mss, 1460);
+    KCHECK_EQ(synack.window, TCP_UNACCEPTED_BUFFER);
+    KCHECK_EQ(l->tcp.half_open_count, 3);       /* the oldest gave way to it */
+    struct sock *child;
+    KCHECK_EQ(sock_accept(l, &child), 0);
+    struct conn k = { .s = child };
+    KCHECK_EQ(child->remote_address, NET_IPV4(192, 0, 2, 77));
+    KCHECK_EQ(state_of(child), SOCKET_STATE_ESTABLISHED);
+    KCHECK_EQ(child->tcp.mss, 1460);
+    KCHECK(!child->tcp.ws_ok);
+    char b[8];
+    KCHECK_EQ(sock_recv(child, b, sizeof b), 5);
+    KCHECK_EQ(memcmp(b, "hello", 5), 0);
+    conn_drop(&k);
+
+    /* A forged ACK (a guessed cookie) gets a reset, and no connection. */
+    tap_clear();
+    tcp_get_stats(&before);
+    inject_from(NET_IPV4(192, 0, 2, 78), 31001, 18080, 7001, synack.seq + 1, F_ACK, 8192,
+                NULL, 0, NULL, 0);
+    KCHECK(take_to(NET_IPV4(192, 0, 2, 78), 31001, &s, WAIT_MS));
+    KCHECK_EQ(s.flags, F_RST);
+    tcp_get_stats(&after);
+    KCHECK_EQ(after.cookies_refused, before.cookies_refused + 1);
+    KCHECK_EQ(sock_accept(l, &child), -EAGAIN);
+
+    /* A cookie is good in the period it was made in and the next... (The
+     * half-open children die while the clock runs: the queue is filled
+     * again each time, so the SYNs get cookies.) */
+    uint32_t a = NET_IPV4(192, 0, 2, 80), late = NET_IPV4(192, 0, 2, 81);
+    fill_half_open(l);
+    inject_from(a, 32000, 18080, 900, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    KCHECK(take_to(a, 32000, &synack, WAIT_MS));
+    KCHECK_EQ(synack.wscale, -1);               /* (a cookie) */
+    tcp_test_clock_advance(TCP_COOKIE_PERIOD_MS - tcp_now() % TCP_COOKIE_PERIOD_MS + 1000);
+    inject_from(a, 32000, 18080, 901, synack.seq + 1, F_ACK, 8192, NULL, 0, NULL, 0);
+    KCHECK_EQ(sock_accept(l, &child), 0);
+    k.s = child;
+    conn_drop(&k);
+    /* ...not later: its key is gone, even while cookies are being sent. */
+    fill_half_open(l);
+    inject_from(late, 32001, 18080, 950, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    KCHECK(take_to(late, 32001, &synack, WAIT_MS));
+    KCHECK_EQ(synack.wscale, -1);
+    tcp_test_clock_advance(2 * TCP_COOKIE_PERIOD_MS + 1000);
+    fill_half_open(l);
+    inject_from(a, 32002, 18080, 990, 0, F_SYN, 8192, NULL, 0, NULL, 0);    /* (a fresh one) */
+    tap_clear();
+    inject_from(late, 32001, 18080, 951, synack.seq + 1, F_ACK, 8192, NULL, 0, NULL, 0);
+    KCHECK(take_to(late, 32001, &s, WAIT_MS));
+    KCHECK_EQ(s.flags, F_RST);
+    KCHECK_EQ(sock_accept(l, &child), -EAGAIN);
+}
+
+KTEST(tcp_syn_cookies_when_the_queue_is_full_and_a_real_client_still_connects)
+{
+    harness_start(1500);
+    struct sock *l = listener(4);
+    KCHECK(l != NULL);
+    tcp_test_clock_start();
+    cookies_body(ktest_ctx, l);
+    tcp_test_clock_stop();
+    sock_close(l);
+    abort_leftovers();
+    harness_stop();
+}
+
+static void per_remote_body(struct ktest_context *ktest_ctx, struct sock *l)
+{
+    /* One address completes TCP_PER_REMOTE_MAX handshakes nobody
+     * accepts; its next SYN gets nothing at all. */
+    struct seen synack, s;
+    for (uint16_t i = 0; i < TCP_PER_REMOTE_MAX; i++)
+        KCHECK(connect_from(PEER, (uint16_t)(21000 + i), 100u * i, &synack, NULL, 0));
+    KCHECK_EQ(l->tcp.ready_count, TCP_PER_REMOTE_MAX);
+    struct tcp_stats before, after;
+    tcp_get_stats(&before);
+    tap_clear();
+    inject(21100, 18080, 5, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    KCHECK(quiet(100));
+    tcp_get_stats(&after);
+    KCHECK_EQ(after.remote_limited, before.remote_limited + 1);
+    /* Another address is not held back. */
+    uint32_t other = NET_IPV4(192, 0, 2, 3);
+    KCHECK(connect_from(other, 21200, 7, &synack, NULL, 0));
+    KCHECK_EQ(synack.wscale, 2);                /* a half-open child: options kept */
+    KCHECK_EQ(l->tcp.ready_count, TCP_PER_REMOTE_MAX + 1);
+
+    /* Half-open ones from one address: past its share, cookies instead -
+     * so SYNs forged "from" a real client can't lock it out. */
+    abort_leftovers();
+    tap_clear();
+    for (uint16_t i = 0; i < TCP_PER_REMOTE_MAX; i++)
+        inject((uint16_t)(22000 + i), 18080, 1000u * i, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    KCHECK_EQ(l->tcp.half_open_count, TCP_PER_REMOTE_MAX);
+    tcp_get_stats(&before);
+    inject(22100, 18080, 77, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    KCHECK(take_to(PEER, 22100, &s, WAIT_MS));
+    KCHECK_EQ(s.flags, F_SYN | F_ACK);
+    tcp_get_stats(&after);
+    KCHECK_EQ(after.cookies_sent, before.cookies_sent + 1);
+    KCHECK_EQ(l->tcp.half_open_count, TCP_PER_REMOTE_MAX);
+}
+
+KTEST(tcp_one_address_gets_only_its_share_of_a_listener)
+{
+    harness_start(1500);
+    struct sock *l = listener(SOCKET_BACKLOG_MAX);
+    KCHECK(l != NULL);
+    per_remote_body(ktest_ctx, l);
+    sock_close(l);
+    abort_leftovers();
+    harness_stop();
+}
+
+static void unaccepted_body(struct ktest_context *ktest_ctx, struct sock *l)
+{
+    struct seen synack, s;
+    KCHECK(connect_from(PEER, 23000, 400, &synack, NULL, 0));
+    KCHECK_EQ(l->tcp.ready_count, 1);
+    /* Still there just before its time is up; a segment from the peer
+     * starts the count again. */
+    tcp_test_clock_advance(TCP_UNACCEPTED_IDLE_MS - 1000);
+    KCHECK_EQ(l->tcp.ready_count, 1);
+    inject(23000, 18080, 401, synack.seq + 1, F_ACK, 8192, NULL, 0, "x", 1);
+    tcp_test_clock_advance(TCP_UNACCEPTED_IDLE_MS - 1000);
+    KCHECK_EQ(l->tcp.ready_count, 1);
+    /* Idle for the whole time: reset and forgotten. */
+    struct tcp_stats before, after;
+    tcp_get_stats(&before);
+    tap_clear();
+    tcp_test_clock_advance(2000);
+    KCHECK_EQ(l->tcp.ready_count, 0);
+    tcp_get_stats(&after);
+    KCHECK_EQ(after.unaccepted_timeouts, before.unaccepted_timeouts + 1);
+    bool reset = false;
+    while (take_to(PEER, 23000, &s, 50))
+        reset |= (s.flags & F_RST) != 0;
+    KCHECK(reset);
+    struct sock *child;
+    KCHECK_EQ(sock_accept(l, &child), -EAGAIN);
+    /* One accepted in time has no such timer. */
+    KCHECK(connect_from(PEER, 23001, 500, &synack, NULL, 0));
+    KCHECK_EQ(sock_accept(l, &child), 0);
+    struct conn k = { .s = child };
+    KCHECK_EQ(child->tcp.t_accept, 0);
+    tcp_test_clock_advance(2 * TCP_UNACCEPTED_IDLE_MS);
+    KCHECK_EQ(state_of(child), SOCKET_STATE_ESTABLISHED);
+    conn_drop(&k);
+}
+
+KTEST(tcp_connection_nobody_accepts_is_reset_when_idle)
+{
+    harness_start(1500);
+    struct sock *l = listener(8);
+    KCHECK(l != NULL);
+    tcp_test_clock_start();
+    unaccepted_body(ktest_ctx, l);
+    tcp_test_clock_stop();
+    sock_close(l);
+    abort_leftovers();
+    harness_stop();
+}
+
+static void orphan_body(struct ktest_context *ktest_ctx)
+{
+    struct conn k = { 0 };
+    KCHECK(open_active(&k, 65535, 0, 1460));
+    /* The peer's window shuts; more data waits; the program closes. */
+    KCHECK_EQ(sock_send(k.s, "0123456789", 10), 10);
+    struct seen d;
+    KCHECK(take(&d, WAIT_MS));
+    inject(80, k.port, k.peer_seq, k.our_seq + 10, F_ACK, 0, NULL, 0, NULL, 0);
+    k.our_seq += 10;
+    KCHECK_EQ(sock_send(k.s, "more", 4), 4);
+    struct tcp_stats before, after;
+    tcp_get_stats(&before);
+    sock_close(k.s);
+    k.s = NULL;
+    /* It is probed TCP_ORPHAN_PROBES times - the peer answers each, its
+     * window still shut - and then given up with a reset: minutes of
+     * back-off, run in an instant on the test clock. */
+    unsigned probes = 0;
+    bool reset = false;
+    for (int round = 0; round < 40 && !reset; round++) {
+        tcp_test_clock_advance(TCP_RTO_MAX);
+        while (take(&d, 20)) {
+            if (d.flags & F_RST) {
+                reset = true;
+            } else if (d.length == 0 && d.seq == k.our_seq - 1) {
+                probes++;
+                inject(80, k.port, k.peer_seq, k.our_seq, F_ACK, 0, NULL, 0, NULL, 0);
+            }
+        }
+    }
+    KCHECK(reset);
+    KCHECK_EQ(probes, TCP_ORPHAN_PROBES);
+    tcp_get_stats(&after);
+    KCHECK_EQ(after.orphans_given_up, before.orphans_given_up + 1);
+}
+
+KTEST(tcp_orphan_with_a_shut_window_is_given_up_on_the_test_clock)
+{
+    harness_start(1500);
+    tcp_test_clock_start();
+    orphan_body(ktest_ctx);
+    tcp_test_clock_stop();
+    abort_leftovers();
+    harness_stop();
+}
+
+static void small_buffers_body(struct ktest_context *ktest_ctx, struct sock *l)
+{
+    static uint8_t data[3000];
+    for (size_t i = 0; i < sizeof data; i++)
+        data[i] = (uint8_t)(i * 7);
+    /* The SYN-ACK offers only the small buffer (scaled as the full one
+     * will be), and the connection gets 4 KiB each way... */
+    struct seen synack;
+    KCHECK(connect_from(PEER, 24000, 1000, &synack, data, 1000));
+    KCHECK_EQ(synack.window, TCP_UNACCEPTED_BUFFER);
+    KCHECK_EQ(synack.wscale, 2);
+    /* (a piece beyond a hole waits at its place) */
+    inject(24000, 18080, 1001 + 2000, synack.seq + 1, F_ACK, 8192, NULL, 0, data + 2000, 1000);
+    struct sock *waiting = first_ready(l);
+    KCHECK(waiting != NULL);
+    KCHECK_EQ(waiting->tcp.rbuf_size, TCP_UNACCEPTED_BUFFER);
+    KCHECK_EQ(waiting->tcp.sbuf_size, TCP_UNACCEPTED_BUFFER);
+    KCHECK_EQ(waiting->charged, 2 * TCP_UNACCEPTED_BUFFER);
+    KCHECK(!waiting->uid_charged);              /* not the account's yet */
+    KCHECK_EQ(waiting->tcp.rbuf_len, 1000);
+    KCHECK_EQ(waiting->tcp.ooo_count, 1);
+    /* ...until it is accepted: the socket's sizes, what came is kept,
+     * and the peer is told of the room. */
+    tap_clear();
+    struct sock *child;
+    KCHECK_EQ(sock_accept(l, &child), 0);
+    struct conn k = { .s = child };
+    KCHECK(child == waiting);
+    KCHECK_EQ(child->tcp.rbuf_size, SOCKET_BUFFER_DEFAULT);
+    KCHECK_EQ(child->tcp.sbuf_size, SOCKET_BUFFER_DEFAULT);
+    KCHECK_EQ(child->charged, 2 * SOCKET_BUFFER_DEFAULT);
+    KCHECK(child->uid_charged);
+    struct seen update;
+    KCHECK(take_to(PEER, 24000, &update, WAIT_MS));
+    KCHECK_EQ(update.flags, F_ACK);
+    KCHECK(((uint32_t)update.window << 2) > TCP_UNACCEPTED_BUFFER);
+    /* The hole fills: all 3000 bytes, in order. */
+    inject(24000, 18080, 1001 + 1000, synack.seq + 1, F_ACK, 8192, NULL, 0, data + 1000, 1000);
+    static uint8_t got[4000];
+    KCHECK_EQ(sock_recv(child, got, sizeof got), 3000);
+    KCHECK_EQ(memcmp(got, data, 3000), 0);
+    conn_drop(&k);
+}
+
+KTEST(tcp_child_buffers_are_small_until_accepted)
+{
+    harness_start(1500);
+    struct sock *l = listener(4);
+    KCHECK(l != NULL);
+    small_buffers_body(ktest_ctx, l);
+    sock_close(l);
+    abort_leftovers();
+    harness_stop();
 }

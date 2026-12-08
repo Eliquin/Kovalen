@@ -97,8 +97,10 @@ static void set_up(void)
         return;
     fuzz_stack_up();
     fuzz_on_transmit = on_transmit;
+    /* A backlog of 3 for 4 peer ports: the fourth SYN finds no room and
+     * gets a SYN cookie, whose ACK the fuzzer can then send (K33). */
     if (sock_create(SOCKET_STREAM, &listener) != 0 ||
-        sock_bind(listener, 0, FUZZ_TCP_PORT) != 0 || sock_listen(listener, 4) != 0)
+        sock_bind(listener, 0, FUZZ_TCP_PORT) != 0 || sock_listen(listener, 3) != 0)
         __builtin_trap();
     listener->nonblock = true;
 }
