@@ -61,6 +61,8 @@ const char *fs_name(uint32_t fs)
 {
     switch (fs) {
     case DISK_FS_FAT32:     return "FAT32";
+    case DISK_FS_FAT16:     return "FAT16";
+    case DISK_FS_FAT12:     return "FAT12";
     case DISK_FS_NTFS:      return "NTFS";
     case DISK_FS_EXFAT:     return "exFAT";
     case DISK_FS_EXT4:      return "ext4";
@@ -389,6 +391,7 @@ static bool may_do(const struct context *c, enum action a, char *why, size_t siz
         return say(why, size, "An extended partition only holds others");
     bool whole = (p->flags & DPART_WHOLE_DISK) != 0;
     bool fat = p->fs == DISK_FS_FAT32;
+    bool any_fat = fat || p->fs == DISK_FS_FAT16 || p->fs == DISK_FS_FAT12;
     bool ext4 = p->fs == DISK_FS_EXT4;
     bool mounted = (p->flags & DPART_MOUNTED) != 0;
     bool system = (p->flags & DPART_SYSTEM) != 0;
@@ -445,12 +448,12 @@ static bool may_do(const struct context *c, enum action a, char *why, size_t siz
         return true;
     }
     case ACT_CHECK:
-        if (!fat)
-            return say(why, size, "Only FAT32 volumes can be checked");
+        if (!any_fat)
+            return say(why, size, "Only FAT volumes can be checked");
         return true;
     case ACT_REPAIR:
-        if (!fat)
-            return say(why, size, "Only FAT32 volumes can be repaired");
+        if (!any_fat)
+            return say(why, size, "Only FAT volumes can be repaired");
         return true;
     case ACT_EDIT:
         if (d->flags & DISK_READ_ONLY)
@@ -461,7 +464,7 @@ static bool may_do(const struct context *c, enum action a, char *why, size_t siz
     case ACT_MOUNT:
         if (mounted)
             return say(why, size, "Already mounted");
-        if (p->fs != DISK_FS_FAT32 && p->fs != DISK_FS_NTFS && p->fs != DISK_FS_EXFAT &&
+        if (!any_fat && p->fs != DISK_FS_NTFS && p->fs != DISK_FS_EXFAT &&
             p->fs != DISK_FS_EXT4)
             return say(why, size, "No file system Kovalen can read");
         return true;

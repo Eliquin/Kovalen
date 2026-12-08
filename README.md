@@ -250,7 +250,10 @@ understand all of it.
   writes is made read-only with a loud warning, and saves on it report
   the failure instead of "saved"), MBR/GPT partitions, and a
   **FAT32** filesystem with long names - the disk can be read by Windows
-  and Linux, and `format` makes one the way Windows would. A VFS puts it
+  and Linux, and `format` makes one the way Windows would. Its older
+  forms, **FAT16 and FAT12** (small sticks, camera cards), are read and
+  written the same way; which one a volume is follows from its number of
+  clusters, as on Windows (formatting and resizing stay FAT32). A VFS puts it
   all in one tree: `/disk` (FAT32), `/tmp` (in RAM), `/bin` (the programs),
   `/res` (pictures).
   **Other systems' disks, read-only**: NVMe SSDs and USB disks (external
@@ -259,7 +262,7 @@ understand all of it.
   folders) and **exFAT**: a laptop's Windows partitions and an external
   drive show up as `/disk1`, `/disk2`, ... and nothing on them can be
   changed. (Boot options `nvme=rw` and `usbdisk=rw` allow writing FAT32
-  and exFAT volumes there - exFAT with files bigger than 4 GB, so a
+  (FAT16, FAT12) and exFAT volumes there - exFAT with files bigger than 4 GB, so a
   film fits; NTFS is never written. An exFAT volume that uses TexFAT,
   has unknown flags or a bad checksum, or was not unmounted cleanly
   stays read-only, and the kernel log says why.) **Linux disks** too:
@@ -308,7 +311,7 @@ understand all of it.
   **delete**, **format** (FAT32), **grow and shrink** a FAT32 volume,
   **grow** an ext4 one (only bigger, as `disk resize`/`disk grow` do:
   Kovalen never shrinks ext4), **merge** either with the partition
-  after it, **check and repair** a FAT32 one,
+  after it, **check and repair** a FAT32 (or FAT16, FAT12) one,
   rename it, change a partition's type, mount and unmount, and repair a
   GPT whose first copy is damaged from its backup. Every change runs as a
   kernel job with progress and **Cancel**; the window never waits for the
@@ -667,7 +670,7 @@ Read the files in the order the computer runs them:
 | 35 | `src/block/partition.c` | MBR and GPT partition tables (and their checksums) |
 | 36 | `src/fs/vfs.h`, `vfs.c` | **The VFS:** paths, mount points, open files as handles |
 | 37 | `src/fs/ramfs.c`, `bootfs.c` | Two simple filesystems: one in RAM, one for the boot programs |
-| 38 | `src/fs/fat.h`, `fat.c` | **FAT32:** clusters, the FAT, long names, formatting, checking |
+| 38 | `src/fs/fat.h`, `fat.c` | **FAT32:** clusters, the FAT, long names, formatting, checking; FAT16 and FAT12 (12-bit entries, the fixed root directory) |
 | 39 | `src/fs/storage.c`, `src/proc/syscall_file.c` | Mounting disks; file system calls from programs |
 | 40 | `src/drivers/acpi.c`, `src/shell/files.c` | Powering off; the file commands of the shell |
 | 41 | `src/drivers/ps2.c` | The PS/2 controller: two devices on one chip, and never hanging on a dead one |

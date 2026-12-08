@@ -207,7 +207,7 @@ static void decide_editing(void)
 {
     struct account_entry me;
     bool known = identity(&me) == 0;
-    p.fat = p.have_fs && strcmp(p.fs.type, "fat32") == 0;
+    p.fat = p.have_fs && strncmp(p.fs.type, "fat", 3) == 0;     /* fat32, fat16, fat12 */
     bool stores_modes = p.have_fs && (p.fat || strcmp(p.fs.type, "ramfs") == 0);
     p.can_edit = false;
     if (!p.have_fs || p.fs.read_only) {
@@ -221,7 +221,7 @@ static void decide_editing(void)
         snprintf(p.note, sizeof p.note, "The %s file system can't store permissions.",
                  p.fs.type);
     } else if (p.fat && p.is_volume) {
-        strlcpy(p.note, "The top folder of a FAT32 disk can't be made read-only.",
+        strlcpy(p.note, "The top folder of a FAT disk can't be made read-only.",
                 sizeof p.note);
     } else if (!known || (me.uid != 0 && me.uid != p.info.uid)) {
         snprintf(p.note, sizeof p.note, "Only %s (the owner)%s can change these%s%s.",

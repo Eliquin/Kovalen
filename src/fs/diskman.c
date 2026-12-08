@@ -101,7 +101,7 @@ static struct semaphore    watch_wake = SEMAPHORE_INIT(watch_wake, 0, "disk watc
 
 /* -------------------------------------------------------- describing -- */
 
-/* What is on `dev`: DISK_FS_*. *writable: Kovalen writes it (FAT32, exFAT). */
+/* What is on `dev`: DISK_FS_*. *writable: Kovalen writes it (FAT, exFAT, ext4). */
 static uint32_t probe_fs(struct block_device *dev, bool *writable)
 {
     *writable = false;
@@ -109,6 +109,10 @@ static uint32_t probe_fs(struct block_device *dev, bool *writable)
     if (kind != NULL) {
         if (strcmp(kind, "FAT32") == 0)
             return DISK_FS_FAT32;
+        if (strcmp(kind, "FAT16") == 0)
+            return DISK_FS_FAT16;
+        if (strcmp(kind, "FAT12") == 0)
+            return DISK_FS_FAT12;
         if (strcmp(kind, "NTFS") == 0)
             return DISK_FS_NTFS;
         if (strcmp(kind, "ext4") == 0)
@@ -130,6 +134,12 @@ static uint32_t probe_fs(struct block_device *dev, bool *writable)
     }
     kfree(s);
     return fs;
+}
+
+/* FAT32, FAT16 or FAT12: one driver (fs/fat.h) checks and labels them. */
+static bool is_fat(uint32_t fs)
+{
+    return fs == DISK_FS_FAT32 || fs == DISK_FS_FAT16 || fs == DISK_FS_FAT12;
 }
 
 /* Why may this partition not be changed without typing its name? NULL if
@@ -205,7 +215,7 @@ static void describe_volume(struct block_device *dev, struct disk_part *p)
     } else if (block_in_use(dev)) {
         p->flags |= DPART_IN_USE;
     }
-    if (p->fs == DISK_FS_FAT32) {
+    if (is_fat(p->fs)) {
         struct fat_peek peek;
         if (fat_peek(dev, &peek) == 0) {
             p->cluster_size = peek.cluster_size;
@@ -1310,8 +1320,8 @@ static int op_set(struct run *r)
         err = -EINVAL;
     }
     bool writable = false;
-    if (err == 0 && label && (probe_fs(dev, &writable) != DISK_FS_FAT32 || !label_ok(rq->label))) {
-        say(r, "Only FAT32 volumes get labels here, of up to 11 letters, digits, spaces or "
+    if (err == 0 && label && (!is_fat(probe_fs(dev, &writable)) || !label_ok(rq->label))) {
+        say(r, "Only FAT volumes get labels here, of up to 11 letters, digits, spaces or "
             "$%%'-_@~`!(){}^#&.");
         err = -EINVAL;
     }
@@ -1668,8 +1678,9 @@ static int op_check(struct run *r)
     bool writable;
     if (err == 0)
         err = check_expected(r, e, dev);
-    if (err == 0 && probe_fs(dev, &writable) != DISK_FS_FAT32) {
-        say(r, "%s holds no FAT32 volume; only FAT32 can be checked here.", dev->name);
+    if (err == 0 && !is_fat(probe_fs(dev, &writable))) {
+        say(r, "%s holds no FAT volume; only FAT32, FAT16 and FAT12 can be checked here.",
+            dev->name);
         err = -EINVAL;
     }
     if (err == 0 && repair && dev->read_only) {

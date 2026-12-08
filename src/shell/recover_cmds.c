@@ -837,7 +837,7 @@ void cmd_recover(const char *args)
         kprintf("recover: the path is too long\n");
         goto out;
     }
-    j->dest_fat32 = strcmp(dst_fs.type, "fat32") == 0;
+    j->dest_fat32 = strncmp(dst_fs.type, "fat", 3) == 0;     /* FAT32, 16 or 12 */
     j->block = dst_fs.block_size;
     j->a = kmalloc(CHUNK);
     j->b = kmalloc(CHUNK);

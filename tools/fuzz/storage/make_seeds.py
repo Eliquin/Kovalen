@@ -8,13 +8,13 @@ time (nothing binary is kept in git).
 writes OUTPUT_DIR/{fat,exfat,ntfs,ext4,ptable,hid,usb,elf,acpi,line_edit,smbios}/seed-*.
 
 A fuzzer starts from these and mutates them, so each seed should be a
-small but complete example of what the parser reads: FAT32 and exFAT
-volumes with long names, folders, fragmented and contiguous files; MBR
+small but complete example of what the parser reads: FAT32, FAT16, FAT12
+and exFAT volumes with long names, folders, fragmented and contiguous files; MBR
 tables with an extended chain and GPT tables with both copies; keyboard,
 mouse and combined HID descriptors; configuration descriptors of
 keyboards, mice and disks, with the SCSI replies of a real stick.
 
-FAT32, exFAT, the tables, HID, USB and ELF seeds are written here byte by
+FAT, exFAT, the tables, HID, USB and ELF seeds are written here byte by
 byte. NTFS needs mkntfs and ntfscp (package ntfs-3g), ext4 mke2fs and
 e2fsck (e2fsprogs); without them those fuzzers start from a hand-made
 boot sector or superblock only.
@@ -196,6 +196,105 @@ class Fat32:
         return bytes(self.img)
 
 
+class Fat1216(Fat32):
+    """A tiny FAT12 or FAT16 volume: 12- or 16-bit FAT entries, and the root
+    directory in a fixed region (root_entries of them) after the FATs. The
+    driver tells them apart by the cluster count alone: under 4085 is FAT12,
+    so `bits` must agree with `sectors`."""
+
+    def __init__(self, bits, sectors, root_entries=64, spc=1):
+        self.bits, self.sectors, self.spc, self.fats = bits, sectors, spc, 2
+        self.reserved = 1
+        self.root_entries = root_entries
+        root_sectors = (root_entries * 32 + SECTOR - 1) // SECTOR
+        clusters = (sectors - self.reserved - root_sectors) // spc
+        self.fat_size = ((clusters + 2) * bits // 8 + 2 + SECTOR - 1) // SECTOR
+        self.root_start = self.reserved + 2 * self.fat_size
+        self.data_start = self.root_start + root_sectors
+        self.clusters = (sectors - self.data_start) // spc
+        assert (self.clusters < 4085) == (bits == 12) and self.clusters < 65525
+        self.csize = spc * SECTOR
+        self.img = bytearray(sectors * SECTOR)
+        self.eoc = (1 << bits) - 1
+        self.fat = [0] * (self.clusters + 2)
+        self.fat[0] = self.eoc & ~0xFF | 0xF8
+        self.fat[1] = self.eoc if bits == 12 else 0xFFFF
+        self.next = 2
+        self.root = 1                   # what the driver calls the fixed root
+        self.dirs = {self.root: bytearray()}
+        self.mirror = True
+
+    def alloc(self, n, gap=0):
+        got = super().alloc(n, gap)
+        self.fat[got[-1]] = self.eoc
+        return got
+
+    def mkdir(self, parent, short, long_name=None):
+        c = self.alloc(1)[0]
+        self.dirs[c] = bytearray()
+        self.entry(c, b".          ", 0x10, c, 0)
+        self.entry(c, b"..         ", 0x10, 0 if parent == self.root else parent, 0)
+        self.entry(parent, short, 0x10, c, 0, long_name)
+        return c
+
+    def finish(self, label=b"FUZZVOL    "):
+        root = self.dirs.pop(self.root)
+        o = self.root_start * SECTOR
+        self.img[o:o + len(root)] = root[:self.root_entries * 32]
+        for c, raw in self.dirs.items():
+            need = max(1, (len(raw) + self.csize - 1) // self.csize)
+            chain = [c]
+            while len(chain) < need:
+                extra = self.alloc(1)[0]
+                self.fat[chain[-1]] = extra
+                chain.append(extra)
+            self.put_data(chain, bytes(raw))
+        b = bytearray(SECTOR)
+        b[0:3] = b"\xEB\x3C\x90"
+        b[3:11] = b"MSWIN4.1"
+        struct.pack_into("<HBHBHHBHHHI", b, 11, SECTOR, self.spc, self.reserved, self.fats,
+                         self.root_entries, self.sectors if self.sectors < 65536 else 0,
+                         0xF8, self.fat_size, 32, 64, 0)
+        if self.sectors >= 65536:
+            struct.pack_into("<I", b, 32, self.sectors)
+        b[36] = 0x80
+        b[38] = 0x29
+        struct.pack_into("<I", b, 39, 0x12161216)
+        b[43:54] = label
+        b[54:62] = b"FAT12   " if self.bits == 12 else b"FAT16   "
+        b[510:512] = b"\x55\xAA"
+        self.img[0:SECTOR] = b
+        fat = bytearray()
+        if self.bits == 16:
+            fat = b"".join(struct.pack("<H", v) for v in self.fat)
+        else:
+            entries = self.fat + [0]
+            for i in range(0, len(self.fat), 2):
+                pair = entries[i] | entries[i + 1] << 12
+                fat += pair.to_bytes(3, "little")
+        for i in range(self.fats):
+            o = (self.reserved + i * self.fat_size) * SECTOR
+            self.img[o:o + len(fat)] = fat[:self.fat_size * SECTOR]
+        return bytes(self.img)
+
+
+def fat1216_volume(bits, sectors, root_entries):
+    v = Fat1216(bits, sectors, root_entries)
+    v.entry(v.root, b"FUZZVOL    ", 0x08, 0, 0)
+    v.file(v.root, b"HELLO   TXT", b"hello from a fuzzed FAT%d disk\n" % bits)
+    # Long enough that a FAT12 chain crosses cluster 341, whose entry
+    # starts in the FAT's first sector and ends in its second (zeros after
+    # the first sector, which the sparse seed leaves out).
+    v.file(v.root, b"SPAN    BIN", b"span" * 128 + bytes(399 * SECTOR),
+           "A file across the boundary.bin")
+    v.file(v.root, b"FRAG    BIN", bytes((i * 7) & 255 for i in range(3000)), gap=1)
+    v.entry(v.root, b"GONE    TXT", 0x20, 0, 0, deleted=True)
+    sub = v.mkdir(v.root, b"SUBDIR~1   ", "Sub directory")
+    for i in range(20):
+        v.file(sub, ("F%07d" % i).encode() + b"DAT", b"y" * (i * 29), "file number %d" % i)
+    return v.finish()
+
+
 def fat_seeds(out):
     v = Fat32()
     v.entry(v.root, b"FUZZVOL    ", 0x08, 0, 0)
@@ -220,6 +319,11 @@ def fat_seeds(out):
     d = w.mkdir(w.root, b"DIR        ", "Folder")
     w.file(d, b"A       TXT", b"a")
     write(out, "seed-4k", sparse(w.finish()))
+
+    # FAT12 (2 MiB, a 32-entry root) and FAT16 (5 MiB: just past FAT12's
+    # 4084 clusters).
+    write(out, "seed-fat12", sparse(fat1216_volume(12, 4096, 32)))
+    write(out, "seed-fat16", sparse(fat1216_volume(16, 10240, 64)))
 
 
 # --------------------------------------------------------------- exFAT --

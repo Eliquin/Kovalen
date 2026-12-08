@@ -234,6 +234,53 @@ if [ -n "${MKFS_EXFAT}" ] && [ -n "${FSCK_EXFAT}" ] && command -v python3 >/dev/
 else
     echo "note: mkfs.exfat or fsck.exfat (exfatprogs) not found; skipping the exFAT stick" >&2
 fi
+# A small stick with the older FATs (src/fs/fat1216_test.c), made by
+# mkfs.fat: an MBR with a FAT12 partition (2 MiB, 512-byte clusters, a root
+# directory of only 32 entries, label KT12) and a FAT16 one (9 MiB, 64 root
+# entries, label KT16), each holding a few files from mtools - among them
+# BIG.BIN, the 32-bit numbers 0, 1, 2... in 300 KiB, whose FAT12 chain
+# runs through cluster 341, the entry that starts in one FAT sector and
+# ends in the next. The kernel reads them, writes (usbdisk=rw), fills the
+# root directory, checks, and unmounts; afterwards fsck.fat and mtype here
+# must agree with what it wrote.
+USB_FAT1216="build/test-usb-fat1216.img"
+FAT12_START=2048; FAT12_SECTORS=4096
+FAT16_START=6144; FAT16_SECTORS=18432
+HAVE_USB_FAT1216=0
+if [ -n "${MKFS}" ] && command -v mcopy >/dev/null 2>&1 && command -v mmd >/dev/null 2>&1 &&
+   command -v sfdisk >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    rm -f "${USB_FAT1216}"
+    truncate -s 12M "${USB_FAT1216}"
+    printf 'label: dos\nstart=%d, size=%d, type=1\nstart=%d, size=%d, type=e\n' \
+        "${FAT12_START}" "${FAT12_SECTORS}" "${FAT16_START}" "${FAT16_SECTORS}" |
+        sfdisk --quiet "${USB_FAT1216}" >/dev/null 2>&1
+    # (Quietly: it notes that the image is bigger than the partition.)
+    "${MKFS}" -F 12 -S 512 -s 1 -r 32 -n KT12 --offset "${FAT12_START}" "${USB_FAT1216}" \
+        $(( FAT12_SECTORS / 2 )) >/dev/null 2>&1
+    "${MKFS}" -F 16 -S 512 -s 1 -r 64 -n KT16 --offset "${FAT16_START}" "${USB_FAT1216}" \
+        $(( FAT16_SECTORS / 2 )) >/dev/null 2>&1
+    python3 -c "
+import sys
+sys.stdout.buffer.write(b''.join(i.to_bytes(4, 'little') for i in range(300 * 1024 // 4)))" \
+        > build/fat1216-big.bin
+    for part in "12:${FAT12_START}" "16:${FAT16_START}"; do
+        img="${USB_FAT1216}@@$(( ${part#*:} * 512 ))"
+        printf 'hello from FAT%s\n' "${part%%:*}" > build/fat1216-hello.txt
+        printf 'a long name on FAT%s\n' "${part%%:*}" > build/fat1216-long.txt
+        MTOOLS_SKIP_CHECK=1 mcopy -i "${img}" build/fat1216-hello.txt ::/HELLO.TXT
+        MTOOLS_SKIP_CHECK=1 mcopy -i "${img}" build/fat1216-big.bin ::/BIG.BIN
+        MTOOLS_SKIP_CHECK=1 mmd -i "${img}" "::/Sub Folder"
+        MTOOLS_SKIP_CHECK=1 mcopy -i "${img}" build/fat1216-long.txt \
+            "::/Sub Folder/A long file name.txt"
+    done
+    rm -f build/fat1216-hello.txt build/fat1216-long.txt build/fat1216-big.bin
+    [[ " ${DISK_ARGS[*]} " == *"qemu-xhci,id=xhci"* ]] || DISK_ARGS+=(-device qemu-xhci,id=xhci,p2=8,p3=8)
+    DISK_ARGS+=(-drive "file=${USB_FAT1216},if=none,id=usbfat1216,format=raw"
+                -device usb-storage,drive=usbfat1216,bus=xhci.0)
+    HAVE_USB_FAT1216=1
+else
+    echo "note: mkfs.fat, mtools or sfdisk not found; skipping the FAT12/FAT16 stick" >&2
+fi
 # Behind the IOMMU, a USB mouse too: its reports arrive by DMA through
 # an interrupt endpoint's ring, another kind of transfer that must work.
 HAVE_USB_MOUSE=0
@@ -372,6 +419,37 @@ sys.stdout.buffer.write(bytes((i * 7 + i // 251) & 255 for i in range(65536)))")
         echo "==> the kernel wrote to only ${EXT4_WROTE} of the 3 ext4 volumes" >&2
         exit 1
     fi
+fi
+
+# The host's verdict on the FAT12/FAT16 stick, when the kernel's test of
+# it ran (it leaves "From Kovalen/big.bin" on both and unmounts them; also
+# in `make test-one KTEST=fat1216`): fsck.fat must find both volumes clean,
+# their two FATs alike, and the kernel's 1 MiB file must read back.
+if [ "${STATUS}" = 33 ] && [ "${HAVE_USB_FAT1216}" = 1 ]; then
+    python3 -c "
+import sys
+sys.stdout.buffer.write(bytes((i * 7 + i // 509) & 255 for i in range(1 << 20)))" \
+        > build/fat1216-expected.bin
+    for part in "12:${FAT12_START}:${FAT12_SECTORS}" "16:${FAT16_START}:${FAT16_SECTORS}"; do
+        bits=${part%%:*}; rest=${part#*:}
+        dd if="${USB_FAT1216}" of="${USB_FAT1216}.part" bs=512 skip="${rest%%:*}" \
+            count="${rest#*:}" status=none
+        if ! MTOOLS_SKIP_CHECK=1 mtype -i "${USB_FAT1216}.part" "::/From Kovalen/big.bin" \
+                > build/fat1216-written.bin 2>/dev/null; then
+            continue                    # the test didn't run: nothing to check
+        fi
+        if [ -n "${FSCK}" ] && ! "${FSCK}" -n "${USB_FAT1216}.part" >build/test-fsck.log 2>&1; then
+            cat build/test-fsck.log
+            echo "==> THE HOST'S fsck.fat FOUND ERRORS on the FAT${bits} volume the kernel wrote to" >&2
+            exit 1
+        fi
+        if ! cmp -s build/fat1216-written.bin build/fat1216-expected.bin; then
+            echo "==> the file the kernel wrote to the FAT${bits} volume is wrong on the host side" >&2
+            exit 1
+        fi
+        echo "==> host check: fsck.fat finds the FAT${bits} volume clean; the kernel's 1 MiB file reads back"
+    done
+    rm -f "${USB_FAT1216}.part" build/fat1216-expected.bin build/fat1216-written.bin
 fi
 
 # `make test-one` runs a few tests only (ONE_TEST=1): the host's checks of

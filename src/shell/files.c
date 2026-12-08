@@ -15,7 +15,7 @@
  *   disks, lspci                     what hardware is there
  *   mount DEV [DIR], umount DIR      attach / detach a FAT32 volume
  *   format DEV [LABEL]               erase a disk and make it FAT32
- *   fsck [DIR|DEV] [repair]          check (and fix) a FAT32 or exFAT volume
+ *   fsck [DIR|DEV] [repair]          check (and fix) a FAT or exFAT volume
  *                                    (exFAT: fsck_cmds.c)
  *   shutdown                         save everything and power off
  *
@@ -1103,7 +1103,7 @@ static void mount_one(const char *name, const char *path)
         return;
     }
     if (err == -EINVAL) {
-        kprintf("mount: %s holds no file system Kovalen can read (FAT32, NTFS, exFAT, "
+        kprintf("mount: %s holds no file system Kovalen can read (FAT, NTFS, exFAT, "
                 "ext4); 'format %s' makes it FAT32\n", name, name);
         return;
     }
@@ -1482,7 +1482,7 @@ void cmd_fsck(const char *args)
         err = vfs_with_filesystem(path, run_check, &request);
     }
     if (err == -EINVAL || err == -ENODEV) {
-        kprintf("fsck: %s is not a mounted FAT32, exFAT or ext4 volume\n", where);
+        kprintf("fsck: %s is not a mounted FAT, exFAT or ext4 volume\n", where);
         return;
     }
     if (err == -EFBIG && request.ext4) {

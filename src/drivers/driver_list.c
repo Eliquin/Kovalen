@@ -43,7 +43,7 @@ static struct driver_entry list[DRIVER_COUNT] = {
     ENTRY(DRIVER_E1000,        "e1000",    "Intel Ethernet (e1000, e1000e)",         NETWORK),
     ENTRY(DRIVER_RTL8168,      "rtl8168",  "Realtek Ethernet (RTL8168)",             NETWORK),
     ENTRY(DRIVER_IWLWIFI,      "iwlwifi",  "Intel Wi-Fi",                            NETWORK),
-    ENTRY(DRIVER_FAT32,        "fat32",    "FAT32 volumes (read and write)",         FILE_SYSTEM),
+    ENTRY(DRIVER_FAT32,        "fat32",    "FAT32/16/12 volumes (read and write)",   FILE_SYSTEM),
     ENTRY(DRIVER_NTFS,         "ntfs",     "Windows NTFS volumes (read-only)",       FILE_SYSTEM),
     ENTRY(DRIVER_EXFAT,        "exfat",    "exFAT volumes (read and write)",         FILE_SYSTEM),
     ENTRY(DRIVER_EXT4,         "ext4",     "ext4 volumes (read-only)",               FILE_SYSTEM),
