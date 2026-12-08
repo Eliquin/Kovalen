@@ -414,6 +414,11 @@ understand all of it.
     the grace period; `kill -9` at once); `nice PID low` changes its
     priority (above normal: root), `suspend` and `resume` pause it - for
     its owner or root, never process 1 or the security service
+  - `firewall`, `security` and `volume` are commands of their own now
+    (no `run`); `volume apps` lists the programs playing and `volume app
+    music 40` sets one program's volume, as Settings > Sound does;
+    `startup` lists and edits your startup apps (`startup add notepad`,
+    `startup disable ID`, `startup remove ID`), as the Task Manager does
 - **Graphics** (in user mode, `user/gfx/`): a program can take over the
   screen; it draws a whole frame in its own memory and the kernel copies
   only the parts that changed ("dirty rectangles") - no flicker, little
@@ -981,12 +986,12 @@ program writes into its own memory never runs either (W^X). Root
 decides:
 
 ```
-run security                  the service, the store, the allowed places
-run security check /disk/tools/x       would a program there run?
-sudo run security allow /disk/tools    let programs in that folder (on that disk) run
-sudo run security allow /disk1/apps --removable    ...a USB stick only when said so
-sudo run security disallow /disk/tools no longer
-sudo run security log 20      the last 20 security events
+security                  the service, the store, the allowed places
+security check /disk/tools/x       would a program there run?
+sudo security allow /disk/tools    let programs in that folder (on that disk) run
+sudo security allow /disk1/apps --removable    ...a USB stick only when said so
+sudo security disallow /disk/tools no longer
+sudo security log 20      the last 20 security events
 ```
 
 An allowed place is tied to the disk it was on: a stick mounted at the

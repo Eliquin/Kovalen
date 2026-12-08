@@ -12,7 +12,7 @@
  *
  * Programs run only from /bin (the boot image) and the places root
  * allowed; the kernel refuses everything else (src/security/policy.c).
- * Run it as root with `sudo run security allow /disk/tools`.
+ * Run it as root with `sudo security allow /disk/tools`.
  */
 #include "kovalen.h"
 #include "security.h"
@@ -86,7 +86,7 @@ static int show_log(long count)
     uint64_t after = s.last_event > (uint64_t)count ? s.last_event - (uint64_t)count : 0;
     long n = security_events(events, 128, after);
     if (n == -EPERM) {
-        printf("security log: only root may read it ('sudo run security log')\n");
+        printf("security log: only root may read it ('sudo security log')\n");
         return 1;
     }
     if (n < 0) {
@@ -114,7 +114,7 @@ static int show_log(long count)
 static void explain(const char *what, int err)
 {
     if (err == -EPERM)
-        printf("%s: only root may change what may run ('sudo run security ...'); a USB "
+        printf("%s: only root may change what may run ('sudo security ...'); a USB "
                "stick needs --removable\n", what);
     else if (err == -EEXIST)
         printf("%s: that place is allowed already\n", what);
