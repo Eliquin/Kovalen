@@ -30,7 +30,7 @@
 # as root with the built-in password without choosing a new one. A
 # release kernel ignores that word (it weakens security), so the release
 # case chooses a new password as an owner would.
-# Options: TIMEOUT=s (seconds per step, default 150).
+# Options: TIMEOUT=s (seconds per step, default 150); ONLY=CASE runs one.
 # =============================================================================
 set -u
 W=build/recovery-test
@@ -40,16 +40,18 @@ command -v python3 >/dev/null || { echo "error: python3 is not installed" >&2; e
 command -v mkfs.fat >/dev/null || { echo "error: mkfs.fat is not installed" >&2; exit 2; }
 
 ENTRY_NAME="Kovalen (rescue console)"
+WINDOWS_DISK=build/test-windows-disk.img
 
-# pick_rescue STICK: boot the rescue entry by default, with the test word.
+# pick_rescue STICK [ENTRY CMDLINE]: boot the rescue entry (or ENTRY,
+# whose cmdline must be CMDLINE) by default, with the test word.
 pick_rescue() {
-    local conf="$1/boot/limine/limine.conf" n
-    n=$(grep -n '^/' "$conf" | grep -n "^[0-9]*:/$ENTRY_NAME\$" | cut -d: -f1)
-    [ -n "$n" ] || { echo "pick_rescue: no entry '$ENTRY_NAME' in the menu" >&2; return 1; }
-    grep -q "^    cmdline: rescue\$" "$conf" ||
-        { echo "pick_rescue: the entry's cmdline is not 'rescue'" >&2; return 1; }
+    local conf="$1/boot/limine/limine.conf" entry="${2:-$ENTRY_NAME}" line="${3:-rescue}" n
+    n=$(grep '^/' "$conf" | grep -nxF "/$entry" | cut -d: -f1)
+    [ -n "$n" ] || { echo "pick_rescue: no entry '$entry' in the menu" >&2; return 1; }
+    grep -qxF "    cmdline: $line" "$conf" ||
+        { echo "pick_rescue: no entry with cmdline '$line'" >&2; return 1; }
     sed -i "s/^timeout: .*/timeout: 1\ndefault_entry: $n/" "$conf"
-    sed -i "s/^    cmdline: rescue\$/    cmdline: rescue test-keep-default-password/" "$conf"
+    sed -i "s/^    cmdline: $line\$/    cmdline: $line test-keep-default-password/" "$conf"
 }
 
 # The steps typed at the console, per case.
@@ -107,6 +109,36 @@ expect all match the list.
 EOF
 }
 
+# Recovering files in the rescue console: a Windows laptop's NVMe disk
+# (GPT, NTFS, exFAT; attached read-only) and a USB stick are mounted by
+# hand - no disk service runs here - and a file is read from Windows and
+# copied onto the stick - the only FAT32 disk, as on a laptop, so it must
+# not become a system disk (its own files stay where they are). The NVMe disk is never written (nvme=rw is not
+# given, and QEMU holds it read-only too).
+steps_recover() {
+    steps_common
+    cat <<'EOF2'
+type disks
+expect nvme0p2
+type mount nvme0p2
+expect nvme0p2 is already mounted at
+type umount nvme0p2
+expect root@kovalen#
+type mount nvme0p2 /windows
+expect nvme0p2 mounted at /windows
+type umount usb0
+expect root@kovalen#
+type mount usb0 /rescued
+expect usb0 mounted at /rescued
+type cat /windows/Users/Test/Documents/hello.txt
+expect Hello from NTFS
+type cp /windows/Users/Test/Documents/hello.txt /rescued
+expect root@kovalen#
+type sync
+expect root@kovalen#
+EOF2
+}
+
 steps_noaccounts() {
     cat <<'EOF'
 expect RESCUE CONSOLE: chosen from the boot menu (Kovalen - rescue console)
@@ -121,17 +153,25 @@ EOF
 
 disk() {
     rm -f "$1"
-    truncate -s 64M "$1" && mkfs.fat -F 32 -n RECOVERY "$1" >/dev/null
+    truncate -s 64M "$1" && mkfs.fat -F 32 -n RECOVERY "$1" >/dev/null &&
+        mmd -i "$1" ::/Kovalen ::/Kovalen/Home   # a system disk already (the rescue
+                                                 # console sets up no new one)
 }
 
 # run NAME STICK STEPS [UNLOAD]: make, boot and drive one case (UNLOAD:
 # a file the boot loader is no longer told to load).
 run() {
+    [ -n "${ONLY:-}" ] && [ "$1" != "$ONLY" ] && { echo "SKIP $1: ONLY=$ONLY"; return; }
     local name="$1" stick="$2" steps="$3" missing="${4:-}" root
     root=$([ "$stick" = release ] && echo "$RELEASE_ROOT" || echo "$DEV_ROOT")
     rm -rf "${W:?}/$name"
     cp -a "$root" "$W/$name" || return 1
-    pick_rescue "$W/$name" || { echo "FAIL $name: the stick could not be made"; return; }
+    if [ "$steps" = recover ]; then
+        pick_rescue "$W/$name" "Kovalen (rescue console, writing to USB disks)" \
+            "rescue usbdisk=rw" || { echo "FAIL $name: the stick could not be made"; return; }
+    else
+        pick_rescue "$W/$name" || { echo "FAIL $name: the stick could not be made"; return; }
+    fi
     [ "$stick" = release ] && { change "$W/$name" /boot/res/wallpaper.png ||
                                 { echo "FAIL $name: no wallpaper to change"; return; }; }
     [ -n "$missing" ] && { unload "$W/$name" "$missing" ||
@@ -145,10 +185,22 @@ run() {
     "steps_$steps" > "$W/$name.steps"
     local log="$W/$name.log" sock="$W/$name.monitor"
     rm -f "$log" "$sock"
+    local extra=() disks=(-drive "file=$W/$name.img,format=raw,if=none,id=d0"
+                          -device ahci,id=a0 -device ide-hd,drive=d0,bus=a0.0)
+    if [ "$steps" = recover ]; then
+        disks=()    # as on a laptop: the stick to copy onto is the only FAT32 disk
+        extra=(-drive "file=$WINDOWS_DISK,if=none,id=win,format=raw,readonly=on"
+               -device nvme,drive=win,serial=WINDISK
+               -drive "file=$W/$name.usb,if=none,id=usb,format=raw"
+               -device qemu-xhci,id=xhci -device usb-storage,drive=usb,bus=xhci.0)
+        rm -f "$W/$name.usb"; truncate -s 48M "$W/$name.usb"
+        mkfs.fat -F 32 -n RESCUED "$W/$name.usb" >/dev/null
+        echo "already here" > "$W/$name.mine.txt"
+        mcopy -i "$W/$name.usb" "$W/$name.mine.txt" ::/mine.txt
+    fi
     qemu-system-x86_64 "${ACCEL[@]}" -m 1G -cdrom "$W/$name.iso" -boot d -display none \
         -no-reboot -serial "file:$log" -monitor "unix:$sock,server,nowait" -nic none \
-        -drive "file=$W/$name.img,format=raw,if=none,id=d0" -device ahci,id=a0 \
-        -device ide-hd,drive=d0,bus=a0.0 >/dev/null 2>"$W/$name.qemu.txt" &
+        "${disks[@]}" "${extra[@]}" >/dev/null 2>"$W/$name.qemu.txt" &
     local qemu=$!
     local verdict
     if verdict=$(python3 tests/console-drive.py "$sock" "$log" "$W/$name.steps" "$TIMEOUT"); then
@@ -161,6 +213,12 @@ run() {
         elif [ "$steps" = dev ] && { sleep 3; ! mtype -i "$W/$name.img" \
                 ::/Kovalen/Logs/kernel.log 2>/dev/null | grep -aq "Boot complete"; }; then
             verdict="FAIL: the log was not kept on the disk (Kovalen/Logs/kernel.log)"
+        elif [ "$steps" = recover ] && { sleep 3; ! mtype -i "$W/$name.usb" ::/hello.txt \
+                2>/dev/null | grep -q "Hello from NTFS"; }; then
+            verdict="FAIL: the file from Windows is not on the USB stick"
+        elif [ "$steps" = recover ] && ! mtype -i "$W/$name.usb" ::/mine.txt 2>/dev/null |
+                grep -q "already here"; then
+            verdict="FAIL: the stick's own file was moved or lost"
         else
             verdict=PASS
         fi
@@ -169,7 +227,7 @@ run() {
     fi
     kill "$qemu" 2>/dev/null
     wait "$qemu" 2>/dev/null
-    rm -f "$W/$name.iso" "$W/$name.img" "$sock"
+    rm -f "$W/$name.iso" "$W/$name.img" "$W/$name.usb" "$W/$name.mine.txt" "$sock"
     echo "$verdict $name"
 }
 
@@ -177,11 +235,16 @@ echo "==> Booting the rescue entry of each stick and repairing at its console"
 run dev-rescue dev dev > "$W/dev-rescue.result" &
 run release-rescue release release > "$W/release-rescue.result" &
 run dev-no-accountk dev noaccounts /boot/bin/accountk > "$W/dev-no-accountk.result" &
+if [ -s "$WINDOWS_DISK" ]; then
+    run dev-recover dev recover > "$W/dev-recover.result" &
+else
+    echo "SKIP dev-recover: no $WINDOWS_DISK (make test makes it)" > "$W/dev-recover.result"
+fi
 wait
 failed=0
 for r in "$W"/*.result; do
     cat "$r"
-    grep -q '^PASS' "$r" || failed=$((failed + 1))
+    grep -q '^PASS\|^SKIP' "$r" || failed=$((failed + 1))
 done
 echo
 if [ "$failed" = 0 ]; then

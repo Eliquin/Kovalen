@@ -1090,6 +1090,18 @@ disk (`session/homes.h`): on a second stick, its loose files are moved
 into root's home, so use an empty stick or the Kovalen stick's own FAT32
 partition.
 
+**Recovering files.** When the desktop or the system no longer starts,
+choose *Kovalen (rescue console, writing to USB disks)*: the rescue
+console (root's password, no services), with FAT32 on USB sticks
+writable. Every disk is mounted by itself - Windows' NTFS and exFAT
+read-only, the NVMe never written - and `disks` shows where. Copy onto a
+stick: `mount nvme0p2 /windows`, `mount usb0 /rescued`, `cp FILE
+/rescued`, `sync`, `eject usb0`. The rescue console sets up no new
+system disk, so a stick's own files stay where they are (in the other
+entries the first writable FAT32 disk becomes the system disk). All of
+this is root's: another account mounts only USB sticks and reads only
+what is its own.
+
 **The console instead.** The boot menu (3 seconds) has a second entry,
 *Kovalen (console only)*: the same system, but it stays at the text
 console with the shell. Kovalen also falls back to the console by itself

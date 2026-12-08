@@ -790,6 +790,8 @@ static bool volume_refused(const char *command, int rights)
     return true;
 }
 
+static int mount_point_of(const char *word, char *path);
+
 static void mount_one(const char *name, const char *path)
 {
     char where[FILE_PATH_MAX];
@@ -812,9 +814,13 @@ static void mount_one(const char *name, const char *path)
         kprintf("mount: no device '%s' ('disks' lists them)\n", name);
         return;
     }
+    if (err == -EBUSY && mount_point_of(name, where) == 0) {
+        kprintf("%s is already mounted at %s\n", name, where);
+        return;
+    }
     if (err == -EINVAL) {
-        kprintf("mount: %s doesn't hold a FAT32 volume (use 'format %s' to make one)\n",
-                name, name);
+        kprintf("mount: %s holds no file system Kovalen can read (FAT32, NTFS, exFAT); "
+                "'format %s' makes it FAT32\n", name, name);
         return;
     }
     if (err < 0) {

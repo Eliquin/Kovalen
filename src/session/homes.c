@@ -15,6 +15,8 @@
 #include "fs/logkeep.h"
 #include "security/security.h"
 #include "session/homes.h"
+#include "session/session.h"
+#include "boot/boot_info.h"
 #include "proc/accounts.h"
 #include "fs/vfs.h"
 #include "sync/mutex.h"
@@ -68,12 +70,27 @@ static bool exists(const char *path)
 }
 
 /* The first FAT32 volume at /disk, /disk1, ... that can be written. */
+/*
+ * The rescue console makes no new system disk: a stick plugged in to
+ * copy files onto must stay as it is (setting one up moves its loose
+ * files into root's home). Only a disk that already is one is used.
+ */
+static bool rescue(void)
+{
+    return boot_cmdline_has("rescue") || session_rescue_active();
+}
+
 static struct filesystem *find_disk(char *path_out)
 {
-    char path[FILE_PATH_MAX];
+    char path[FILE_PATH_MAX], home[FILE_PATH_MAX];
     struct filesystem *fs;
     for (size_t i = 0; vfs_mount_at_index(i, path, &fs); i++) {
         bool disk_path = strncmp(path, "/disk", 5) == 0 && strchr(path + 1, '/') == NULL;
+        if (disk_path && rescue()) {
+            ksnprintf(home, sizeof home, "%s/" HOMES_DISK_FOLDER, path);
+            if (!exists(home))
+                continue;
+        }
         if (disk_path && !fs->read_only && strcmp(fs->type, "fat32") == 0) {
             strlcpy(path_out, path, FILE_PATH_MAX);
             return fs;
