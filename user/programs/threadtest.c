@@ -348,7 +348,11 @@ static void check_thread_limit(void)
         filled++;
     thread_t extra;
     CHECK(thread_create(&extra, quick_worker, NULL) == -EMFILE);
+    /* The gated threads said they were done just before they returned:
+     * give them a moment to be gone. */
     struct process_entry e;
+    for (int tries = 0; tries < 100 && !(find_entry(getpid(), &e) && e.threads == 1); tries++)
+        sleep_ms(10);
     CHECK(find_entry(getpid(), &e) && e.threads == 1);
     for (int i = 0; i < filled; i++)
         handle_close(shm[i]);
