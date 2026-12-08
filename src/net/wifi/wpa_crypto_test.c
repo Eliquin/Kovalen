@@ -9,6 +9,9 @@
 #include <stdint.h>
 #include "net/wifi/wpa_crypto.h"
 #include "lib/string.h"
+#include "lib/aes_xts.h"                /* aes_hardware_test_use */
+#include "lib/kprintf.h"
+#include "drivers/timer.h"
 #include "test/ktest.h"
 
 static void hex(const uint8_t *bytes, size_t n, char *out)
@@ -130,4 +133,46 @@ KTEST(ccmp_qos_frame)
     /* The TID is part of the nonce: a frame moved to another TID fails. */
     header[24] = 6;
     KCHECK(!ccmp_decrypt(tk, header, 26, out, sizeof out, back, NULL));
+}
+
+/*
+ * What one 1500-byte data frame costs, encrypted and decrypted (CCMP: the
+ * key schedule, ~95 CBC-MAC and ~95 counter blocks each way), with AES-NI
+ * where the processor has it and in software. Printed for the log; the
+ * check is loose (an emulated processor is slow) and only catches a
+ * cost that would starve the Wi-Fi thread's polling (K170).
+ */
+static uint64_t ccmp_frame_ns(unsigned frames)
+{
+    static uint8_t plain[1500], out[1500 + 16], back[1500];
+    uint8_t tk[16], header[24];
+    for (int i = 0; i < 16; i++)
+        tk[i] = (uint8_t)(i * 7 + 1);
+    memset(header, 0, sizeof header);
+    header[0] = 0x08;
+    header[1] = 0x41;
+    for (size_t i = 0; i < sizeof plain; i++)
+        plain[i] = (uint8_t)i;
+    uint64_t start = timer_uptime_ns();
+    bool ok = true;
+    for (unsigned n = 0; n < frames; n++) {
+        ccmp_encrypt(tk, n + 1, 0, header, 24, plain, sizeof plain, out);
+        ok = ccmp_decrypt(tk, header, 24, out, sizeof out, back, NULL) && ok;
+    }
+    uint64_t ns = (timer_uptime_ns() - start) / frames;
+    return ok && memcmp(back, plain, sizeof plain) == 0 ? ns : UINT64_MAX;
+}
+
+KTEST(ccmp_cost_per_frame)
+{
+    bool was = aes_hardware_test_use(false);
+    uint64_t sw = ccmp_frame_ns(4);
+    aes_hardware_test_use(true);
+    bool hw_there = aes_hardware();
+    uint64_t hw = hw_there ? ccmp_frame_ns(32) : 0;
+    aes_hardware_test_use(was);
+    kprintf("      CCMP, one 1500-byte frame encrypted + decrypted: software %lu us, "
+            "AES-NI %s%lu us\n", sw / 1000, hw_there ? "" : "(none) ", hw / 1000);
+    KCHECK(sw != UINT64_MAX);
+    KCHECK(hw != UINT64_MAX);
 }

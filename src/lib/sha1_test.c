@@ -266,3 +266,37 @@ KTEST(aes128_software_and_aes_ni_agree)
     KCHECK(same);
     KCHECK(returns);
 }
+
+/* A run (CCMP's frame at a time) makes the same key schedule and blocks
+ * as the plain functions: AES-NI's aeskeygenassist/aesimc schedule
+ * against the bitsliced one, for many keys. */
+KTEST(aes128_run_matches_the_plain_functions)
+{
+    bool was = aes_hardware_test_use(true);
+    uint8_t key[16], block[16], plain_out[16], run_out[16];
+    struct aes128 plain, ran;
+    bool keys_same = true, blocks_same = true;
+    uint32_t x = 0x9e3779b9;
+    for (int round = 0; round < 64; round++) {
+        for (int i = 0; i < 16; i++) {
+            x = x * 1103515245u + 12345u;
+            key[i] = (uint8_t)(x >> 16);
+            x = x * 1103515245u + 12345u;
+            block[i] = (uint8_t)(x >> 16);
+        }
+        if (round == 0)
+            memset(key, 0xff, sizeof key);
+        aes128_init(&plain, key);
+        aes128_encrypt(&plain, block, plain_out);
+        struct aes128_run run;
+        aes128_run_begin(&run);
+        aes128_run_init(&run, &ran, key);
+        aes128_run_encrypt(&run, &ran, block, run_out);
+        aes128_run_end(&run);
+        keys_same = keys_same && memcmp(&plain, &ran, sizeof plain) == 0;
+        blocks_same = blocks_same && memcmp(plain_out, run_out, 16) == 0;
+    }
+    aes_hardware_test_use(was);
+    KCHECK(keys_same);
+    KCHECK(blocks_same);
+}

@@ -64,6 +64,7 @@ void iwl_forget_contexts(struct iwl *d)
     d->phy_channel = 0;
     d->scanning = false;
     d->missed_beacons = 0;
+    d->beacon_warned = false;
     memset(&d->bss, 0, sizeof d->bss);
     d->waiting = d->got_answer = false;
     d->wait_notif = 0;

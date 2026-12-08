@@ -35,9 +35,13 @@
  * aes_ni_end, and aes_hardware() says whether it is used. */
 #include "lib/aes_xts.h"
 #define XMM_CLOBBERS
+#define XMM23_CLOBBERS
+#define XMM3_CLOBBER
 #else
 /* A program: the registers are its own; tell the compiler they change. */
 #define XMM_CLOBBERS , "xmm0", "xmm1"
+#define XMM23_CLOBBERS , "xmm2", "xmm3"
+#define XMM3_CLOBBER , "xmm3"
 #endif
 
 /* ------------------------------------------------ the bitsliced S-box -- */
@@ -363,6 +367,94 @@ void aes128_decrypt(const struct aes128 *aes, const uint8_t in[AES_BLOCK],
         sw_decrypt(aes, s);
     memcpy(out, s, 16);
     secure_zero(s, sizeof s);
+}
+
+/* ------------------------------------------------------------- runs -- */
+
+/*
+ * A run: many blocks under one key in one go (CCMP: a frame's key
+ * schedule, CBC-MAC and counter blocks). In the kernel AES-NI's SSE
+ * registers are saved once for the whole run instead of once per block -
+ * 190 saves of 512 bytes for a 1500-byte frame before (K170) - and the
+ * key schedule is AES-NI's too (aeskeygenassist, aesimc) instead of the
+ * bitsliced SubWord. Software runs are the plain functions.
+ */
+void aes128_run_begin(struct aes128_run *run)
+{
+    run->hardware = use_hardware();
+#ifndef __SSE2__
+    if (run->hardware)
+        aes_ni_begin((struct aes_ni_section *)run->fpu);
+#endif
+}
+
+void aes128_run_end(struct aes128_run *run)
+{
+    if (!run->hardware)
+        return;
+    /* aes_ni_end clears xmm0-2; the key schedule used xmm3 too. */
+    __asm__ volatile("pxor %%xmm3, %%xmm3" ::: "memory" XMM3_CLOBBER);
+#ifndef __SSE2__
+    aes_ni_end((struct aes_ni_section *)run->fpu);
+#else
+    __asm__ volatile("pxor %%xmm0, %%xmm0\n\tpxor %%xmm1, %%xmm1\n\tpxor %%xmm2, %%xmm2" :::
+                     "memory" XMM_CLOBBERS, "xmm2");
+#endif
+}
+
+/* One step of the key schedule: xmm1 holds round key i-1, becomes key i. */
+#define KEY_STEP(rcon, i)                                                     \
+    "aeskeygenassist $" #rcon ", %%xmm1, %%xmm2\n\t"                          \
+    "pshufd $0xff, %%xmm2, %%xmm2\n\t"                                        \
+    "movdqa %%xmm1, %%xmm3\n\t"                                               \
+    "pslldq $4, %%xmm3\n\t" "pxor %%xmm3, %%xmm1\n\t"                         \
+    "pslldq $4, %%xmm3\n\t" "pxor %%xmm3, %%xmm1\n\t"                         \
+    "pslldq $4, %%xmm3\n\t" "pxor %%xmm3, %%xmm1\n\t"                         \
+    "pxor %%xmm2, %%xmm1\n\t"                                                 \
+    "movdqu %%xmm1, " #i "*16(%[k])\n\t"
+
+static void ni_key_schedule(struct aes128 *aes, const uint8_t key[AES128_KEY])
+{
+    __asm__ volatile(
+        "movdqu (%[key]), %%xmm1\n\t"
+        "movdqu %%xmm1, (%[k])\n\t"
+        KEY_STEP(0x01, 1) KEY_STEP(0x02, 2) KEY_STEP(0x04, 3) KEY_STEP(0x08, 4)
+        KEY_STEP(0x10, 5) KEY_STEP(0x20, 6) KEY_STEP(0x40, 7) KEY_STEP(0x80, 8)
+        KEY_STEP(0x1b, 9) KEY_STEP(0x36, 10)
+        : : [key] "r"(key), [k] "r"(aes->round_keys) : "memory" XMM_CLOBBERS XMM23_CLOBBERS);
+    /* The decryption keys: backwards, the middle ones through aesimc. */
+    __asm__ volatile("movdqu (%0), %%xmm1\n\tmovdqu %%xmm1, (%1)"
+                     : : "r"(aes->round_keys[10]), "r"(aes->dec_keys[0]) : "memory" XMM_CLOBBERS);
+    __asm__ volatile("movdqu (%0), %%xmm1\n\tmovdqu %%xmm1, (%1)"
+                     : : "r"(aes->round_keys[0]), "r"(aes->dec_keys[10]) : "memory" XMM_CLOBBERS);
+    for (int i = 1; i < 10; i++)
+        __asm__ volatile("movdqu (%0), %%xmm0\n\taesimc %%xmm0, %%xmm1\n\tmovdqu %%xmm1, (%1)"
+                         : : "r"(aes->round_keys[10 - i]), "r"(aes->dec_keys[i])
+                         : "memory" XMM_CLOBBERS);
+}
+
+void aes128_run_init(struct aes128_run *run, struct aes128 *aes, const uint8_t key[AES128_KEY])
+{
+    if (run->hardware)
+        ni_key_schedule(aes, key);
+    else
+        aes128_init(aes, key);
+}
+
+void aes128_run_encrypt(const struct aes128_run *run, const struct aes128 *aes,
+                        const uint8_t in[AES_BLOCK], uint8_t out[AES_BLOCK])
+{
+    if (!run->hardware) {
+        uint8_t s[16];
+        memcpy(s, in, 16);
+        sw_encrypt(aes, s);
+        memcpy(out, s, 16);
+        secure_zero(s, sizeof s);
+        return;
+    }
+    if (out != in)
+        memcpy(out, in, 16);
+    ni_encrypt(aes->round_keys, out);
 }
 
 /*

@@ -91,7 +91,8 @@ static size_t build_aad_nonce(const uint8_t *h, size_t header_size, const uint8_
 }
 
 /* CBC-MAC (the CCM "T") over B0, the AAD and the plaintext. */
-static void ccm_mac(const struct aes128 *aes, const uint8_t nonce[13], const uint8_t *aad,
+static void ccm_mac(const struct aes128_run *run, const struct aes128 *aes,
+                    const uint8_t nonce[13], const uint8_t *aad,
                     size_t aad_size, const uint8_t *plain, size_t size,
                     uint8_t mac[AES_BLOCK])
 {
@@ -100,7 +101,7 @@ static void ccm_mac(const struct aes128 *aes, const uint8_t nonce[13], const uin
     memcpy(x + 1, nonce, 13);
     x[14] = (uint8_t)(size >> 8);
     x[15] = (uint8_t)size;
-    aes128_encrypt(aes, x, x);
+    aes128_run_encrypt(run, aes, x, x);
 
     uint8_t block[AES_BLOCK + 32];
     size_t used = 0;
@@ -111,19 +112,20 @@ static void ccm_mac(const struct aes128 *aes, const uint8_t nonce[13], const uin
     for (size_t off = 0; off < used; off += AES_BLOCK) {
         for (int i = 0; i < AES_BLOCK; i++)
             x[i] ^= off + (size_t)i < used ? block[off + (size_t)i] : 0;
-        aes128_encrypt(aes, x, x);
+        aes128_run_encrypt(run, aes, x, x);
     }
     for (size_t off = 0; off < size; off += AES_BLOCK) {
         for (int i = 0; i < AES_BLOCK; i++)
             x[i] ^= off + (size_t)i < size ? plain[off + (size_t)i] : 0;
-        aes128_encrypt(aes, x, x);
+        aes128_run_encrypt(run, aes, x, x);
     }
     memcpy(mac, x, AES_BLOCK);
     secure_zero(x, sizeof x);
 }
 
 /* Counter mode: block i of the key stream is AES(01 || nonce || i). */
-static void ccm_ctr(const struct aes128 *aes, const uint8_t nonce[13], uint16_t counter,
+static void ccm_ctr(const struct aes128_run *run, const struct aes128 *aes,
+                    const uint8_t nonce[13], uint16_t counter,
                     uint8_t out[AES_BLOCK])
 {
     uint8_t a[AES_BLOCK];
@@ -131,16 +133,17 @@ static void ccm_ctr(const struct aes128 *aes, const uint8_t nonce[13], uint16_t 
     memcpy(a + 1, nonce, 13);
     a[14] = (uint8_t)(counter >> 8);
     a[15] = (uint8_t)counter;
-    aes128_encrypt(aes, a, out);
+    aes128_run_encrypt(run, aes, a, out);
 }
 
-static void ccm_crypt(const struct aes128 *aes, const uint8_t nonce[13], const uint8_t *in,
+static void ccm_crypt(const struct aes128_run *run, const struct aes128 *aes,
+                      const uint8_t nonce[13], const uint8_t *in,
                       size_t size, uint8_t *out)
 {
     uint8_t s[AES_BLOCK];
     uint16_t counter = 1;
     for (size_t off = 0; off < size; off += AES_BLOCK, counter++) {
-        ccm_ctr(aes, nonce, counter, s);
+        ccm_ctr(run, aes, nonce, counter, s);
         size_t n = size - off < AES_BLOCK ? size - off : AES_BLOCK;
         for (size_t i = 0; i < n; i++)
             out[off + i] = in[off + i] ^ s[i];
@@ -171,13 +174,18 @@ void ccmp_encrypt(const uint8_t tk[WPA_TK_LEN], uint64_t pn, unsigned key_id,
     out[6] = p[4];
     out[7] = p[5];
 
+    /* One run for the whole frame (K170): the key schedule, then the
+     * blocks, with the SSE registers saved once. */
+    struct aes128_run run;
     struct aes128 aes;
-    aes128_init(&aes, tk);
+    aes128_run_begin(&run);
+    aes128_run_init(&run, &aes, tk);
     uint8_t aad[32], nonce[13], mac[AES_BLOCK], s0[AES_BLOCK];
     size_t aad_size = build_aad_nonce(header, header_size, p, aad, nonce);
-    ccm_mac(&aes, nonce, aad, aad_size, plain, plain_size, mac);
-    ccm_crypt(&aes, nonce, plain, plain_size, out + CCMP_HDR_LEN);
-    ccm_ctr(&aes, nonce, 0, s0);
+    ccm_mac(&run, &aes, nonce, aad, aad_size, plain, plain_size, mac);
+    ccm_crypt(&run, &aes, nonce, plain, plain_size, out + CCMP_HDR_LEN);
+    ccm_ctr(&run, &aes, nonce, 0, s0);
+    aes128_run_end(&run);
     for (int i = 0; i < CCMP_MIC_LEN; i++)
         out[CCMP_HDR_LEN + plain_size + (size_t)i] = mac[i] ^ s0[i];
     secure_zero(&aes, sizeof aes);
@@ -196,13 +204,18 @@ bool ccmp_decrypt(const uint8_t tk[WPA_TK_LEN], const uint8_t *header, size_t he
     for (int i = 0; i < 6; i++)
         p[i] = (uint8_t)(number >> (8 * i));
 
+    /* One run for the whole frame (K170): the key schedule, then the
+     * blocks, with the SSE registers saved once. */
+    struct aes128_run run;
     struct aes128 aes;
-    aes128_init(&aes, tk);
+    aes128_run_begin(&run);
+    aes128_run_init(&run, &aes, tk);
     uint8_t aad[32], nonce[13], mac[AES_BLOCK], s0[AES_BLOCK], mic[CCMP_MIC_LEN];
     size_t aad_size = build_aad_nonce(header, header_size, p, aad, nonce);
-    ccm_crypt(&aes, nonce, data + CCMP_HDR_LEN, plain_size, plain);
-    ccm_mac(&aes, nonce, aad, aad_size, plain, plain_size, mac);
-    ccm_ctr(&aes, nonce, 0, s0);
+    ccm_crypt(&run, &aes, nonce, data + CCMP_HDR_LEN, plain_size, plain);
+    ccm_mac(&run, &aes, nonce, aad, aad_size, plain, plain_size, mac);
+    ccm_ctr(&run, &aes, nonce, 0, s0);
+    aes128_run_end(&run);
     for (int i = 0; i < CCMP_MIC_LEN; i++)
         mic[i] = mac[i] ^ s0[i];
     bool ok = constant_time_equal(mic, data + CCMP_HDR_LEN + plain_size, CCMP_MIC_LEN);

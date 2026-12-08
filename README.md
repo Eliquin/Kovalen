@@ -414,7 +414,11 @@ understand all of it.
   standards' test vectors; AES in constant time: AES-NI, or a bitsliced
   S-box without it) and open networks. It converts 802.11 to and
   from Ethernet, so DHCP, TCP and the rest work unchanged, and it
-  reconnects after a loss. WPA3 and enterprise networks are listed as
+  reconnects after a loss (a connection counts as lost, as in Linux,
+  after 19 beacons missed in a row with nothing heard from the AP for
+  4 of them; leaving flushes the card's TX queue before removing it).
+  Under load the Wi-Fi thread handles at most 16 frames each way per
+  round before polling the card again. WPA3 and enterprise networks are listed as
   not supported. Saved networks keep the key derived from the password,
   never the password, in a root-only file in `/config`, and connect at
   boot. The firmware comes from linux-firmware and is never committed:

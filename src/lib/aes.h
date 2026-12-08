@@ -36,6 +36,24 @@ void aes128_decrypt(const struct aes128 *aes, const uint8_t in[AES_BLOCK],
                     uint8_t out[AES_BLOCK]);
 
 /*
+ * A run: many blocks under one key, in one go (CCMP does a frame per
+ * run). With AES-NI in the kernel the SSE registers are saved once at
+ * begin and given back at end - no preemption in between, so a run is
+ * short work (a frame: a few microseconds) - and run_init makes the key
+ * schedule with AES-NI too. Without AES-NI these are the plain
+ * functions. Between begin and end, only the run_ functions.
+ */
+struct aes128_run {
+    uint8_t fpu[512] __attribute__((aligned(16)));  /* the kernel's saved SSE state */
+    bool    hardware;
+};
+void aes128_run_begin(struct aes128_run *run);
+void aes128_run_end(struct aes128_run *run);
+void aes128_run_init(struct aes128_run *run, struct aes128 *aes, const uint8_t key[AES128_KEY]);
+void aes128_run_encrypt(const struct aes128_run *run, const struct aes128 *aes,
+                        const uint8_t in[AES_BLOCK], uint8_t out[AES_BLOCK]);
+
+/*
  * RFC 3394 key wrap with a 128-bit key-encryption key. `plain_size` is a
  * multiple of 8 and at least 16; the wrapped form is 8 bytes longer.
  * unwrap returns false (and zeroes `plain`) when the integrity check
