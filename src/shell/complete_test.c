@@ -174,6 +174,27 @@ KTEST(shell_help_groups_commands_and_hides_roots_from_others)
     KCHECK_EQ(shell_help_text(one, SIZE, false, "format"), -ENOENT);
     KCHECK_EQ(shell_help_text(one, SIZE, false, "debug"), -ENOENT);
     KCHECK_EQ(shell_help_text(one, SIZE, false, "nonsense"), -ENOENT);
+
+    /* The recovery guide: named in the list, and every command it shows is
+     * a real one that works in the rescue console - no service runs there. */
+    KCHECK(strstr(root, "'help recovery'") != NULL);
+    KCHECK_EQ(shell_help_text(one, SIZE, true, "recovery"), 0);
+    static const char *const shown[] = {
+        "disks", "hw", "df", "mount", "ls", "search", "du", "recover", "image", "fsck",
+        "log", "crashes", "bootcheck", "sync", "eject", "reboot",
+    };
+    for (size_t k = 0; k < sizeof shown / sizeof shown[0]; k++) {
+        bool known = false;
+        for (size_t i = 0; i < shell_command_count(); i++)
+            known |= strcmp(shell_command_name(i), shown[k]) == 0;
+        char typed[24];
+        ksnprintf(typed, sizeof typed, "%s ", shown[k]);
+        KCHECK(known && strstr(one, typed) != NULL);
+    }
+    KCHECK(strstr(one, "recover --partial") != NULL);
+    KCHECK(strstr(one, "image --resume nvme0p2 /rescued/nvme0p2.img") != NULL);
+    KCHECK(strstr(one, "fsck /rescued repair") != NULL);
+    KCHECK(strstr(one, "service ") == NULL && strstr(one, "'service") == NULL);
 out:
     kfree(root);
     kfree(user);

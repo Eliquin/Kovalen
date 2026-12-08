@@ -1159,7 +1159,10 @@ choose *Kovalen (rescue console, writing to USB disks)*: the rescue
 console (root's password, no services), with FAT32 and exFAT on USB
 sticks writable - an exFAT stick takes films and other files over 4 GB,
 which FAT32 can't hold. Every disk is mounted by itself - Windows' NTFS
-read-only, the NVMe never written - and `disks` shows where. Copy onto a
+read-only, the NVMe never written - and `disks` shows where. The console
+lists only what works there (no service runs: `log problems`, `boot`,
+`bootcheck`, `disks`, `df`, `hw disks`, `fsck`, `passwd`), and `help
+recovery` walks through it all, step by step. Copy onto a
 stick: `mount nvme0p2 /windows`, `mount usb0 /rescued`, then
 `recover /windows/Users/Ana/Pictures /rescued` copies the whole folder:
 it first lists the whole folder and checks the stick has room (nothing

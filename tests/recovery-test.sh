@@ -58,7 +58,8 @@ pick_rescue() {
 steps_login() {
     cat <<'EOF'
 expect RESCUE CONSOLE: chosen from the boot menu (Kovalen - rescue console)
-expect bootcheck         the boot files' hashes
+expect boot, bootcheck   how this boot went
+expect help recovery     getting files off a disk, step by step
 expect login:
 type root
 expect Password:
@@ -139,8 +140,12 @@ expect echo: can't write /windows/a.txt: /windows is read-only: the NVMe SSD is 
 type cp /windows/Users/Test/Documents/hello.txt /rescued
 expect Copied /windows/Users/Test/Documents/hello.txt to /rescued/hello.txt
 expect root@kovalen:
+type help recovery
+expect 4. Copy: recover or image?
+expect Never 'format' or 'disk delete'
 type recover /windows/Users /rescued
 expect files copied and checked
+expect All of /windows/Users was listed and looked at.
 type search --in /rescued hello
 expect /rescued/Users/Test/Documents/hello.txt
 type du /rescued
@@ -220,6 +225,8 @@ run() {
             verdict="FAIL: the services started"
         elif grep -aq "KERNEL CRASH" "$log"; then
             verdict="FAIL: kernel crash"
+        elif grep -aq "service list " "$log"; then
+            verdict="FAIL: the rescue console offers 'service list', but no service runs there"
         elif [ "$steps" = noaccounts ] && grep -aq "login:\|root@kovalen:/" "$log"; then
             verdict="FAIL: the console opened with no account service"
         elif [ "$steps" = dev ] && { sleep 3; ! mtype -i "$W/$name.img" \
