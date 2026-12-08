@@ -1,14 +1,20 @@
 /*
- * ext4_test.c - tests for the ext4 driver (read-only).
+ * ext4_test.c - tests for the ext4 driver: reading, and writing the
+ * volumes Linux made (writing on volumes we make: ext4_write_test.c).
  *
  * Two kinds:
  *  - A small ext4 volume built here, byte by byte, in a RAM disk (with
  *    and without metadata_csum), then damaged in one place at a time:
  *    the driver must refuse what it should, fail only the damaged object
- *    (-EIO) and read the rest, and never write a single byte.
+ *    (-EIO) and read the rest. It has no journal, so it is mounted
+ *    read-only, and not one byte may be written.
  *  - The volumes Linux's own tools made (tests/make-ext4-disk.sh), on a
- *    SATA disk run-tests.sh attaches: every file in their MANIFEST.txt
- *    must read back exactly. Without that disk (no e2fsprogs on the host)
+ *    SATA disk run-tests.sh attaches (a fresh copy each run): every file
+ *    in their MANIFEST.txt must read back exactly. Then the ext4 ones are
+ *    changed in every way the driver knows - an htree folder, inline
+ *    data, uninitialised extents, a file past 4 GiB - and the ext2 one
+ *    must stay read-only. After the run, e2fsck and debugfs on the host
+ *    check what was written. Without that disk (no e2fsprogs on the host)
  *    those tests have nothing to check.
  */
 #include "test/ktest.h"
@@ -407,9 +413,9 @@ static void check_small_volume(struct ktest_context *ktest_ctx, bool csum)
     KCHECK_EQ(vfs_volume_serial(MOUNT, &serial), 0);
     KCHECK_EQ(serial, UUID_FIRST);
     KCHECK_EQ(storage_volume_serial(disk), UUID_FIRST);
-    bool writable = true;
+    bool writable = false;
     KCHECK_STR_EQ(storage_kind(disk, &writable), "ext4");
-    KCHECK(!writable);
+    KCHECK(writable);   /* the kind is; this volume (no journal) stays read-only */
 
     /* Not one byte written: the disk as the driver below the cache sees
      * it is still the image. */
@@ -459,9 +465,9 @@ KTEST(ext4_refuses_volumes_it_must_not_mount)
     KCHECK_EQ(try_mount(img), -ENOSYS);
 
     build(img, true);
-    le32(sb + 0x60, rd32(sb + 0x60) | 0x0004);  /* the journal needs recovery */
+    le32(sb + 0x60, rd32(sb + 0x60) | 0x0004);  /* "needs recovery", no journal */
     seal(img);
-    KCHECK_EQ(try_mount(img), -ENOSYS);
+    KCHECK_EQ(try_mount(img), 0);               /* read-only: what was before */
 
     build(img, true);
     le32(sb + 0x60, rd32(sb + 0x60) | 0x10000); /* encrypted */
@@ -745,7 +751,7 @@ static int check_manifest(const char *base, uint8_t *chunk)
 }
 
 /* What every one of those volumes must show beyond its manifest. */
-static void check_linux_volume(struct ktest_context *ktest_ctx, const char *base)
+static void check_linux_volume(struct ktest_context *ktest_ctx, const char *base, bool ext2)
 {
     char path[FILE_PATH_MAX];
     struct file_info info;
@@ -796,22 +802,154 @@ static void check_linux_volume(struct ktest_context *ktest_ctx, const char *base
     KCHECK(same);
     KCHECK_EQ(locked, 0);
 
-    /* Read-only, all of it. */
-    ksnprintf(path, sizeof path, "%s/new.txt", base);
-    KCHECK_EQ(vfs_open(path, FILE_WRITE | FILE_CREATE, &a), -EROFS);
+    /* Writable, except ext2 (Kovalen writes only ext4 with a journal). */
     struct fs_info fsi;
     KCHECK_EQ(vfs_statfs(base, &fsi), 0);
-    KCHECK_EQ(fsi.read_only, 1);
+    KCHECK_EQ(fsi.read_only, ext2 ? 1 : 0);
+    if (ext2) {
+        ksnprintf(path, sizeof path, "%s/new.txt", base);
+        KCHECK_EQ(vfs_open(path, FILE_WRITE | FILE_CREATE, &a), -EROFS);
+        KCHECK(strstr(ext4_why_read_only(vfs_mounted_at(base)), "ext2") != NULL);
+    }
     KCHECK(fsi.free_bytes > 0 && fsi.free_bytes < fsi.total_bytes);
     uint32_t serial;
     KCHECK_EQ(vfs_volume_serial(base, &serial), 0);
     KCHECK_EQ(serial, UUID_FIRST);
 }
 
-KTEST(ext4_reads_volumes_linux_made)
+/* ------------------------------------ writing what Linux's tools made -- */
+
+#define NOTE        "written by Kovalen's ext4 driver\n"
+#define HELLO_MORE  "and from Kovalen\n"
+
+static int run_check(struct filesystem *fs, void *arg)
+{
+    return ext4_check(fs, arg);
+}
+
+static uint32_t problems(const char *mount)
+{
+    struct ext4_check_report r;
+    int err = vfs_with_filesystem(mount, run_check, &r);
+    return err < 0 ? 1000 + (uint32_t)-err : r.problems;
+}
+
+static long put_file(const char *path, const void *data, size_t size)
+{
+    struct vfs_file *f;
+    int err = vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f);
+    if (err < 0)
+        return err;
+    long n = vfs_write(f, data, size);
+    vfs_close(f);
+    return n;
+}
+
+static long put_at(const char *path, uint64_t offset, const void *data, size_t size)
+{
+    struct vfs_file *f;
+    int err = vfs_open(path, FILE_WRITE, &f);
+    if (err < 0)
+        return err;
+    long n = vfs_seek(f, (int64_t)offset, 0) < 0 ? -EIO : vfs_write(f, data, size);
+    vfs_close(f);
+    return n;
+}
+
+/* Change the volume at `base` the ways the host then checks (run-tests.sh:
+ * e2fsck -fn, and debugfs for the contents). */
+static void write_linux_volume(struct ktest_context *ktest_ctx, const char *base, uint8_t *buf)
+{
+    char path[FILE_PATH_MAX], other[FILE_PATH_MAX];
+    struct file_info info;
+    ksnprintf(path, sizeof path, "%s/Kovalen wrote this", base);
+    KCHECK_EQ(vfs_mkdir(path), 0);
+    ksnprintf(path, sizeof path, "%s/Kovalen wrote this/note.txt", base);
+    KCHECK_EQ(put_file(path, NOTE, sizeof NOTE - 1), (long)sizeof NOTE - 1);
+    for (uint32_t i = 0; i < 65536; i++)
+        buf[i] = (uint8_t)((i * 7 + i / 251) & 255);
+    ksnprintf(path, sizeof path, "%s/Kovalen wrote this/pattern.bin", base);
+    KCHECK_EQ(put_file(path, buf, 65536), 65536);
+
+    /* hello.txt grows (inline data on Ext4Tiny: moved to a block). */
+    ksnprintf(path, sizeof path, "%s/hello.txt", base);
+    KCHECK_EQ(put_at(path, 18, HELLO_MORE, sizeof HELLO_MORE - 1), (long)sizeof HELLO_MORE - 1);
+    ksnprintf(other, sizeof other, "%s/hello-again.txt", base);
+    KCHECK_EQ(vfs_stat(other, &info), 0);
+    KCHECK_EQ(info.size, 18 + sizeof HELLO_MORE - 1);   /* one file, two names */
+    KCHECK_EQ(vfs_unlink(other), 0);
+    KCHECK_EQ(vfs_stat(path, &info), 0);
+    KCHECK_EQ(info.links, 1);
+
+    /* The htree folder: a name in, a name out (its index is dropped). */
+    ksnprintf(path, sizeof path, "%s/big-folder/entry-new.txt", base);
+    KCHECK_EQ(put_file(path, "new\n", 4), 4);
+    ksnprintf(path, sizeof path, "%s/big-folder/entry-0000.txt", base);
+    KCHECK_EQ(vfs_unlink(path), 0);
+    ksnprintf(path, sizeof path, "%s/big-folder", base);
+    KCHECK_EQ(count_dir(path), 600);
+    ksnprintf(path, sizeof path, "%s/big-folder/entry-0599.txt", base);
+    KCHECK_EQ(vfs_stat(path, &info), 0);
+
+    /* An extent tree cut, a file past 4 GiB written, space set aside
+     * (uninitialised) written into. */
+    struct vfs_file *f;
+    ksnprintf(path, sizeof path, "%s/many-extents.bin", base);
+    KCHECK_EQ(vfs_open(path, FILE_WRITE, &f), 0);
+    int cut = vfs_truncate(f, 150 * 8192);
+    vfs_close(f);
+    KCHECK_EQ(cut, 0);
+    ksnprintf(path, sizeof path, "%s/huge-sparse.bin", base);
+    KCHECK_EQ(put_at(path, (9ull << 29), "kovalen", 7), 7);
+    ksnprintf(path, sizeof path, "%s/prealloc.bin", base);
+    KCHECK_EQ(put_at(path, 20 * 4096, "MIDDLE", 6), 6);
+    KCHECK_EQ(read_path(path, buf, 53 * 4096), 53 * 4096);
+    KCHECK(buf[4096] == 0 && memcmp(buf + 20 * 4096, "MIDDLE", 6) == 0 &&
+           buf[20 * 4096 + 6] == 0 && buf[52 * 4096] == 'Q');
+
+    /* Moved, linked, removed, chmod. */
+    ksnprintf(path, sizeof path, "%s/docs/a", base);
+    ksnprintf(other, sizeof other, "%s/Kovalen wrote this/a", base);
+    KCHECK_EQ(vfs_rename(path, other), 0);
+    ksnprintf(path, sizeof path, "%s/Kovalen wrote this/a/b/c/deep.txt", base);
+    KCHECK_EQ(read_path(path, buf, 100), 10);
+    ksnprintf(path, sizeof path, "%s/Kovalen wrote this/link", base);
+    KCHECK_EQ(vfs_symlink("../hello.txt", path), 0);
+    KCHECK_EQ(read_path(path, buf, 100), (long)(18 + sizeof HELLO_MORE - 1));
+    ksnprintf(path, sizeof path, "%s/sticky/inside.txt", base);
+    KCHECK_EQ(vfs_unlink(path), 0);
+    ksnprintf(path, sizeof path, "%s/sticky", base);
+    KCHECK_EQ(vfs_rmdir(path), 0);
+    ksnprintf(path, sizeof path, "%s/secret.txt", base);
+    KCHECK_EQ(vfs_chmod(path, 0600), 0);
+    KCHECK_EQ(problems(base), 0);
+}
+
+/* Unmounted and mounted again: what was written is there. Left unmounted
+ * (cleanly) for the host's checks. */
+static void remount_linux_volume(struct ktest_context *ktest_ctx, const char *base,
+                                 uint8_t *buf)
+{
+    struct filesystem *fs = vfs_mounted_at(base);
+    KCHECK(fs != NULL);
+    struct block_device *dev = fs->device;
+    KCHECK_EQ(storage_unmount(base), 0);
+    KCHECK_EQ(storage_mount(dev, base, NULL), 0);
+    char path[FILE_PATH_MAX];
+    ksnprintf(path, sizeof path, "%s/Kovalen wrote this/note.txt", base);
+    KCHECK_EQ(read_path(path, buf, 100), (long)sizeof NOTE - 1);
+    KCHECK_EQ(memcmp(buf, NOTE, sizeof NOTE - 1), 0);
+    ksnprintf(path, sizeof path, "%s/hello.txt", base);
+    KCHECK_EQ(read_path(path, buf, 100), (long)(18 + sizeof HELLO_MORE - 1));
+    KCHECK_EQ(memcmp(buf + 18, HELLO_MORE, sizeof HELLO_MORE - 1), 0);
+    KCHECK_EQ(problems(base), 0);
+    KCHECK_EQ(storage_unmount(base), 0);
+}
+
+KTEST(ext4_reads_and_writes_volumes_linux_made)
 {
     static const char *const labels[] = { "Ext4Home", "Ext4Old", "Ext2Disk", "Ext4Tiny" };
-    uint8_t *chunk = kmalloc(65536);
+    uint8_t *chunk = kmalloc(53 * 4096);
     KCHECK(chunk != NULL);
     int found = 0;
     for (size_t i = 0; i < sizeof labels / sizeof labels[0]; i++) {
@@ -819,8 +957,14 @@ KTEST(ext4_reads_volumes_linux_made)
         if (!find_ext4(labels[i], base))
             continue;
         found++;
+        bool ext2 = strcmp(labels[i], "Ext2Disk") == 0;
         KCHECK_EQ(check_manifest(base, chunk), 0);
-        check_linux_volume(ktest_ctx, base);
+        check_linux_volume(ktest_ctx, base, ext2);
+        if (!ktest_ctx->failed && !ext2) {
+            write_linux_volume(ktest_ctx, base, chunk);
+            if (!ktest_ctx->failed)
+                remount_linux_volume(ktest_ctx, base, chunk);
+        }
         if (ktest_ctx->failed)
             break;
     }

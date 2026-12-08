@@ -40,4 +40,12 @@ bool fuzz_expand_image(const uint8_t *input, size_t size, uint8_t **image, size_
  * block_put_user (or takes none) shows up here. */
 extern int fuzz_block_users;
 
+/* For crash tests (tools/fuzz/storage/ext4_check.c): when set, every
+ * block_write (after its checks) and block_sync goes to these instead -
+ * which may hold writes back until the "disk" is synced, and drop them
+ * when the "power" goes. */
+extern int (*fuzz_write_hook)(struct fuzz_disk *d, uint64_t lba, size_t count,
+                              const void *buffer);
+extern int (*fuzz_sync_hook)(struct block_device *dev);
+
 #endif

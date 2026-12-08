@@ -253,10 +253,15 @@ int block_write(struct block_device *dev, uint64_t lba, size_t count, const void
     }
     if (check_range(&d->dev, lba, count) < 0)
         return -EIO;
-    memcpy(d->data + lba * SECTOR_SIZE, buffer, count * SECTOR_SIZE);
     d->writes += count;
+    if (fuzz_write_hook != NULL)
+        return fuzz_write_hook(d, lba, count, buffer);
+    memcpy(d->data + lba * SECTOR_SIZE, buffer, count * SECTOR_SIZE);
     return 0;
 }
+
+int (*fuzz_write_hook)(struct fuzz_disk *d, uint64_t lba, size_t count, const void *buffer);
+int (*fuzz_sync_hook)(struct block_device *dev);
 
 int block_read_device(struct block_device *disk, uint64_t lba, size_t count, void *buffer)
 {
@@ -265,7 +270,8 @@ int block_read_device(struct block_device *disk, uint64_t lba, size_t count, voi
 
 int block_sync(struct block_device *dev)
 {
-    (void)dev;
+    if (fuzz_sync_hook != NULL)
+        return fuzz_sync_hook(dev);
     return 0;
 }
 
