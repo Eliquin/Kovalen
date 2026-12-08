@@ -247,7 +247,10 @@ understand all of it.
   folders) and **exFAT**: a laptop's Windows partitions and an external
   drive show up as `/disk1`, `/disk2`, ... and nothing on them can be
   changed. (Boot options `nvme=rw` and `usbdisk=rw` allow writing FAT32
-  volumes there.) Which volume is mounted where is up to the disk service
+  and exFAT volumes there - exFAT with files bigger than 4 GB, so a
+  film fits; NTFS is never written. An exFAT volume that uses TexFAT,
+  has unknown flags or a bad checksum, or was not unmounted cleanly
+  stays read-only, and the kernel log says why.) Which volume is mounted where is up to the disk service
   `diskk`: root can give a stick, by its serial number, its own folder
   (`/backup`), make it read-only or keep it from being mounted by itself
   (`/home/root/Settings/disks.conf`; docs/SERVICES.md section 15).
@@ -545,7 +548,7 @@ src/
                       and CCMP
   input/              the input hub, keyboard layouts, keys -> console text
   block/              disks: the block cache, partitions, RAM disks
-  fs/                 files: the VFS, FAT32, NTFS and exFAT (read-only),
+  fs/                 files: the VFS, FAT32, exFAT, NTFS (read-only),
                       ramfs (/tmp), bootfs (/bin, /res),
   mm/                 memory management
   sync/               locks
@@ -665,7 +668,7 @@ Read the files in the order the computer runs them:
 | 79 | `src/drivers/nvme.c` | **NVMe SSDs:** submission and completion queues, phase bits, PRP lists |
 | 80 | `src/drivers/usb/xhci.c` (bulk, `storage_command`), `msc.c` | **USB disks:** bulk-only transport, SCSI commands, a thread per disk, unplugging while mounted |
 | 81 | `src/fs/ntfs.c` | **NTFS:** the MFT, attributes and run lists, fixups, B-tree folders, LZNT1 compression |
-| 82 | `src/fs/exfat.c` | **exFAT:** FAT's successor - entry sets, checksums, "no FAT chain" files |
+| 82 | `src/fs/exfat.c` | **exFAT:** FAT's successor - entry sets, checksums, name hashes, "no FAT chain" files and turning them into chains, 64-bit sizes and ValidDataLength, the order of writes and the VolumeDirty flag |
 | 83 | `user/programs/files/menu.c`, `properties.c` | **Right-click menus and Properties:** one function that measures, draws and hit-tests; counting a huge folder without freezing the window; showing only what the kernel would allow |
 | 84 | `src/proc/terminal.h`, `terminal.c` | **Terminals:** a pseudo-terminal - two rings, a foreground of its own, hanging up when the window closes |
 | 85 | `src/shell/common.h` (`struct shell_session`), `shell.c` (`shell_terminal_main`) | Many shells at once: everything a shell remembers moved into a session; where `kprintf` goes (`src/lib/kprintf.c`) |
@@ -1095,17 +1098,18 @@ without Secure Boot says so on the desktop after login.
 **Writing to USB disks.** Every USB disk is read-only unless Kovalen was
 started with `usbdisk=rw`. Since that can't be typed, the menu has an entry
 *Kovalen (allow writing to USB disks)*: FAT32 volumes on USB disks become
-writable (homes and settings kept across restarts, saved reports), NTFS
-and exFAT stay read-only, and the internal NVMe is never written - there
-is no `nvme=rw` entry. The first writable FAT32 disk becomes the system
+writable (homes and settings kept across restarts, saved reports), so
+do exFAT volumes on them (files over 4 GB too), NTFS stays read-only,
+and the internal NVMe is never written - there is no `nvme=rw` entry. The first writable FAT32 disk becomes the system
 disk (`session/homes.h`): on a second stick, its loose files are moved
 into root's home, so use an empty stick or the Kovalen stick's own FAT32
 partition.
 
 **Recovering files.** When the desktop or the system no longer starts,
 choose *Kovalen (rescue console, writing to USB disks)*: the rescue
-console (root's password, no services), with FAT32 on USB sticks
-writable. Every disk is mounted by itself - Windows' NTFS and exFAT
+console (root's password, no services), with FAT32 and exFAT on USB
+sticks writable - an exFAT stick takes films and other files over 4 GB,
+which FAT32 can't hold. Every disk is mounted by itself - Windows' NTFS
 read-only, the NVMe never written - and `disks` shows where. Copy onto a
 stick: `mount nvme0p2 /windows`, `mount usb0 /rescued`, then
 `recover /windows/Users/Ana/Pictures /rescued` copies the whole folder:
@@ -1310,7 +1314,13 @@ laptop's (`tests/make-test-disk.sh`, made with Linux's `mkntfs`, `ntfs-3g`
 and `mkfs.exfat`): FAT32, NTFS and exFAT partitions full of compressed,
 sparse and fragmented files and folders of thousands of names. It is
 attached twice, as an NVMe SSD and as a USB disk, and every file must read
-back exactly as Linux wrote it. Inside Kovalen, `run filetest /disk`
+back exactly as Linux wrote it. Two USB sticks are written to: a FAT32 one,
+and an exFAT one made by `mkfs.exfat` (5 GiB, sparse) on which the kernel
+makes folders, renames and deletes, and a file of more than 4 GiB that
+turns from one run of clusters into a FAT chain; afterwards `fsck.exfat`
+(exfatprogs) must find it clean and `tests/exfat-read.py` - written from
+the specification, not from Kovalen's driver - must read every file back
+and find the allocation bitmap exactly matching what the files own. Inside Kovalen, `run filetest /disk`
 tests the file system calls on the disk from a user program.
 
 The disk manager gets two more SATA disks of its own. Kernel tests make a
@@ -1443,7 +1453,7 @@ PS/2, only USB input, NVMe and USB disks).
 
 **What it never got** - each a big project of its own, and the reason
 Kovalen stays a learning system rather than one to use every day:
-IPv6, TLS (so no https), Wi-Fi beyond one card (and WPA3), USB hubs, writing to NTFS and exFAT, recording sound (and
+IPv6, TLS (so no https), Wi-Fi beyond one card (and WPA3), USB hubs, writing to NTFS, recording sound (and
 HDMI audio), real-hardware graphics drivers, POSIX
 compatibility (so no existing Linux or Unix programs run on it), a
 shared widget toolkit and a terminal window on the desktop. (Demand

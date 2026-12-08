@@ -45,7 +45,7 @@ static struct driver_entry list[DRIVER_COUNT] = {
     ENTRY(DRIVER_IWLWIFI,      "iwlwifi",  "Intel Wi-Fi",                            NETWORK),
     ENTRY(DRIVER_FAT32,        "fat32",    "FAT32 volumes (read and write)",         FILE_SYSTEM),
     ENTRY(DRIVER_NTFS,         "ntfs",     "Windows NTFS volumes (read-only)",       FILE_SYSTEM),
-    ENTRY(DRIVER_EXFAT,        "exfat",    "exFAT volumes (read-only)",              FILE_SYSTEM),
+    ENTRY(DRIVER_EXFAT,        "exfat",    "exFAT volumes (read and write)",         FILE_SYSTEM),
 };
 #undef ENTRY
 

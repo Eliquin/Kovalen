@@ -308,7 +308,11 @@ def exfat_image(looping):
     r += e
     e = bytearray(32)
     e[0] = 0x82
-    struct.pack_into("<IIQ", e, 4, 0, upcase, len(up_bytes))
+    up_sum = 0
+    for byte in up_bytes:
+        up_sum = (((up_sum >> 1) | ((up_sum & 1) << 31)) + byte) & 0xFFFFFFFF
+    struct.pack_into("<I", e, 4, up_sum)
+    struct.pack_into("<IQ", e, 20, upcase, len(up_bytes))
     r += e
     r += entry_set("contiguous file.bin", 0x20, file1, len(data1), True)
     r += entry_set("Chained File é.txt", 0x20, file2,
@@ -333,6 +337,14 @@ def exfat_image(looping):
     b[0x6C], b[0x6D], b[0x6E] = 9, shift, 1
     b[510:512] = b"\x55\xAA"
     img[0:SECTOR] = b
+    # The boot region's checksum (sectors 0-10, without VolumeFlags and
+    # PercentInUse) fills sector 11: a volume Kovalen would write to.
+    boot_sum = 0
+    for i, byte in enumerate(img[:11 * SECTOR]):
+        if i in (0x6A, 0x6B, 0x70):
+            continue
+        boot_sum = (((boot_sum >> 1) | ((boot_sum & 1) << 31)) + byte) & 0xFFFFFFFF
+    img[11 * SECTOR:12 * SECTOR] = struct.pack("<I", boot_sum) * (SECTOR // 4)
     fat_bytes = b"".join(struct.pack("<I", v) for v in fat)
     img[fat_sector * SECTOR:fat_sector * SECTOR + len(fat_bytes)] = fat_bytes
     return sparse(bytes(img))

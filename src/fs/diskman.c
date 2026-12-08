@@ -99,7 +99,7 @@ static struct semaphore    watch_wake = SEMAPHORE_INIT(watch_wake, 0, "disk watc
 
 /* -------------------------------------------------------- describing -- */
 
-/* What is on `dev`: DISK_FS_*. *writable: Kovalen writes it (FAT32). */
+/* What is on `dev`: DISK_FS_*. *writable: Kovalen writes it (FAT32, exFAT). */
 static uint32_t probe_fs(struct block_device *dev, bool *writable)
 {
     *writable = false;

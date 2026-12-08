@@ -137,9 +137,11 @@ bool storage_place_allowed(const char *place)
     return true;
 }
 
-/* The filesystems we know, in the order we try them. FAT32 is read and
- * written; NTFS (Windows' disks) and exFAT (USB drives, SD cards) are
- * read-only, so nothing here can damage another system's data. */
+/* The filesystems we know, in the order we try them. FAT32 and exFAT
+ * (USB drives, SD cards) are read and written - on devices that allow
+ * writing at all, and exFAT only when the volume is one its driver fully
+ * understands (fs/exfat.h); NTFS (Windows' disks) is read-only, so
+ * nothing here can damage Windows' data. */
 static const struct {
     const char *name;
     bool (*probe)(struct block_device *dev);
@@ -378,8 +380,11 @@ static void automount_locked(void)
             continue;
         }
         struct fs_info info;
-        const char *access = dev->read_only || kind != 0 ? ", read-only" : "";
-        if (vfs_statfs(path, &info) == 0)
+        bool have_info = vfs_statfs(path, &info) == 0;
+        /* NTFS never writes; exFAT may have stayed read-only (it logs why). */
+        bool ro = dev->read_only || kind == 1 || (have_info && info.read_only);
+        const char *access = ro ? ", read-only" : "";
+        if (have_info)
             klog_ok("%s: %s \"%s\" mounted at %s (%lu MiB free of %lu%s)",
                     dev->name, name, info.label, path, info.free_bytes >> 20,
                     info.total_bytes >> 20, access);
@@ -443,7 +448,7 @@ const char *storage_kind(struct block_device *dev, bool *writable)
     size_t index = 0;
     const char *name = kind_of(dev, &index);
     if (writable != NULL)
-        *writable = name != NULL && index == 0;     /* FAT32 only */
+        *writable = name != NULL && index != 1;     /* FAT32, exFAT: not NTFS */
     return name;
 }
 
@@ -546,7 +551,7 @@ size_t storage_list(struct volume_device *out, size_t max)
                 strlcpy(v->path, path, sizeof v->path);
             strlcpy(v->kind, name != NULL ? name : "", sizeof v->kind);
             v->flags = (mounted ? VOLUME_MOUNTED : 0) | (storage_removable(dev) ? VOLUME_REMOVABLE : 0) |
-                       (dev->read_only || (fs != NULL && fs->read_only) || (name != NULL && kind != 0)
+                       (dev->read_only || (fs != NULL && fs->read_only) || (name != NULL && kind == 1)
                             ? VOLUME_READ_ONLY : 0) |
                        (dev->ejected ? VOLUME_EJECTED : 0);
             v->bytes = dev->sectors * 512u;
@@ -660,9 +665,10 @@ int storage_mount_service(const char *device, uint64_t plug, const char *place, 
         strlcpy(dev->last_place, place, sizeof dev->last_place);
         size_t kind = 0;
         const char *name = kind_of(dev, &kind);
-        bool ro = dev->read_only || kind != 0;
         struct fs_info info;
-        if (vfs_statfs(path_out, &info) == 0)
+        bool have_info = vfs_statfs(path_out, &info) == 0;
+        bool ro = dev->read_only || kind == 1 || (have_info && info.read_only);
+        if (have_info)
             klog_ok("%s: %s \"%s\" mounted at %s (%lu MiB free of %lu%s; the disk service)",
                     dev->name, name ? name : "?", info.label, path_out,
                     info.free_bytes >> 20, info.total_bytes >> 20, ro ? ", read-only" : "");

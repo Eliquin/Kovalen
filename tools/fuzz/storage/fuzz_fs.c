@@ -5,10 +5,11 @@
  * kernel must refuse it or read it - never crash, hang or corrupt memory.
  * So each input is a whole (small) disk image, and we do what the kernel
  * does with a stick: probe it, mount it, list every folder, look names up,
- * read files, ask for the free space, unmount. For FAT32, which Kovalen
- * also writes, a second pass mounts a writable copy and creates, writes,
- * truncates, renames and deletes, runs the checker with repair, resizes
- * and relabels - on a volume that may be lying about everything.
+ * read files, ask for the free space, unmount. For FAT32 and exFAT, which
+ * Kovalen also writes, a second pass mounts a writable copy and creates,
+ * writes, truncates, renames and deletes, runs the checker (FAT: with
+ * repair; then resizes and relabels) - on a volume that may be lying
+ * about everything.
  *
  * Built three times (FS_KIND): FAT32 (fat.c), exFAT (exfat.c), NTFS
  * (ntfs.c), each with its own seeds. The input is a plain image or a
@@ -166,13 +167,19 @@ static void read_volume(struct block_device *dev)
     unmount_it(fs);
 }
 
-#if FS_KIND == FS_FAT
-/* Kovalen writes FAT32: change the volume the way programs would. */
+#if FS_KIND == FS_FAT || FS_KIND == FS_EXFAT
+/* Kovalen writes FAT32 and exFAT: change the volume the way programs
+ * would - a growing file that may have to become a chain, a gap of
+ * zeros, a big truncate, renames, deletes. */
 static void change_volume(struct block_device *dev)
 {
     struct filesystem *fs;
-    if (fat_mount(dev, &fs) < 0)
+    if (mount_it(dev, &fs) < 0)
         return;
+    if (fs->read_only) {
+        unmount_it(fs);
+        return;
+    }
     const struct fs_ops *ops = fs->ops;
     struct vfs_file f;
 
@@ -186,6 +193,11 @@ static void change_volume(struct block_device *dev)
         ops->truncate(&f, 100);
         ops->write(&f, 70000, scratch, 10);         /* a gap of zeros */
         ops->read(&f, 0, scratch, sizeof scratch);
+#if FS_KIND == FS_EXFAT
+        ops->truncate(&f, 5ull << 30);              /* past 4 GiB: -ENOSPC here */
+        ops->truncate(&f, 300000);                  /* past ValidDataLength */
+        ops->write(&f, 299990, scratch, 20);
+#endif
         ops->close(&f);
     }
     /* Whatever is in the root: grow it, rename it, delete it. */
@@ -228,17 +240,24 @@ static void change_volume(struct block_device *dev)
     ops->unlink(fs, "fuzz/A new file.txt");
     ops->rmdir(fs, "fuzz/A folder with a long name");
 
+#if FS_KIND == FS_FAT
     struct fat_check_report report;
     fat_check(fs, true, &report);
+#else
+    struct exfat_check_report report;
+    exfat_check(fs, &report);
+#endif
     ops->sync(fs);
     unmount_it(fs);
 
+#if FS_KIND == FS_FAT
     struct fat_peek peek;
     if (fat_peek(dev, &peek) == 0) {
         char why[160];
         fat_resize(dev, dev->sectors, why, sizeof why);
         fat_set_label(dev, "FUZZED");
     }
+#endif
     read_volume(dev);
 }
 #endif
@@ -259,7 +278,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     struct fuzz_disk disk;
     fuzz_disk_init(&disk, "fuzz0", image, image_size, true);
     read_volume(&disk.dev);
-#if FS_KIND == FS_FAT
+#if FS_KIND == FS_FAT || FS_KIND == FS_EXFAT
     /* And writable. */
     fuzz_disk_init(&disk, "fuzz0", image, image_size, false);
     change_volume(&disk.dev);

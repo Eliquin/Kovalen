@@ -21,7 +21,10 @@
 #include "lib/kprintf.h"
 #include "lib/panic.h"
 
-#define MAX_MOUNTS 16
+/* Mounts and binds together. A laptop's disk with three partitions, the
+ * same disk again over USB and two sticks already take ten /diskN, next
+ * to /, /bin, /res, /tmp, /disk and the binds (/config, /home). */
+#define MAX_MOUNTS 32
 
 /*
  * A mount: `path` shows the filesystem `fs` - its root, or with a BIND
@@ -638,8 +641,8 @@ int vfs_unmount_all(void)
  * One entry per file that is open for writing or is a running program's
  * image: count > 0 is the number of opens that write it, count < 0 the
  * number of programs running from it. Files are told apart like the page
- * cache does (fs, node: every open of a FAT, ramfs or bootfs file has the
- * same node; exFAT and NTFS are read-only and never listed).
+ * cache does (fs, node: every open of a FAT, exFAT, ramfs or bootfs file
+ * has the same node; NTFS is read-only and never listed).
  */
 #define WRITE_ACCESS_MAX 256
 

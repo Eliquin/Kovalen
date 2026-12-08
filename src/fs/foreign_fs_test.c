@@ -1,5 +1,6 @@
 /*
- * foreign_fs_test.c - tests for the read-only NTFS and exFAT readers.
+ * foreign_fs_test.c - tests for the NTFS and exFAT drivers on disks the
+ * host made (NTFS read-only; exFAT read, and written on a USB stick).
  *
  * The unit tests (LZNT1, the exFAT upcase table) always run. The others
  * need the disk tests/make-test-disk.sh makes, which run-tests.sh attaches
@@ -19,6 +20,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
+#include "sched/thread.h"
 
 KTEST(lznt1_decompresses_literals_and_back_references)
 {
@@ -158,6 +160,9 @@ KTEST(exfat_refuses_looping_and_overlong_chains_at_open)
     if (err == 0)
         err = dev->ops->write(dev, 34, 1, s);
     KCHECK_EQ(err, 0);
+    /* "Ejected": not mounted by the kernel when a USB disk turns up
+     * meanwhile and every volume is mounted - only by hand, below. */
+    dev->ejected = true;
     KCHECK_EQ(block_register(dev), 0);
     KCHECK(exfat_probe(dev));
     KCHECK_EQ(storage_mount(dev, "/tmp/ktexfat", NULL), 0);
@@ -474,6 +479,108 @@ KTEST(usb_stick_can_be_written_when_allowed)
     kfree(data);
     /* Unplugged, as it were: the tests after this one expect one
      * writable disk (where /config goes). */
+    KCHECK_EQ(storage_unmount(base), 0);
+}
+
+static int exfat_check_fn(struct filesystem *fs, void *arg)
+{
+    return exfat_check(fs, arg);
+}
+
+/*
+ * run-tests.sh also plugs in an exFAT stick it made with mkfs.exfat (5 GiB,
+ * sparse; label USBEXFAT). Write to it what a rescue would - a folder, a
+ * file in pieces, a film of more than 4 GiB (by truncate: its DataLength
+ * is past 32 bits, and it becomes a FAT chain when a file takes the
+ * cluster after it), a rename, a deletion - check it, and unmount it. The
+ * host then runs fsck.exfat and reads the files back with its own reader
+ * (tests/exfat-read.py).
+ */
+KTEST(exfat_usb_stick_can_be_written_when_allowed)
+{
+    char base[FILE_PATH_MAX];
+    /* USB disks are set up by their own threads, while the tests run:
+     * give the stick a moment (none if run-tests.sh didn't plug one in -
+     * then the host check has nothing to look at either). */
+    for (int tries = 0; !find_volume("exfat", "USBEXFAT", 0, base); tries++) {
+        if (tries == 30)
+            return;
+        thread_sleep_ms(100);
+    }
+    struct fs_info info;
+    KCHECK_EQ(vfs_statfs(base, &info), 0);
+    KCHECK(!info.read_only);
+    char path[FILE_PATH_MAX], other[FILE_PATH_MAX];
+    ksnprintf(path, sizeof path, "%s/From Kovalen", base);
+    KCHECK_EQ(vfs_mkdir(path), 0);
+
+    enum { SIZE = 300000 };
+    uint8_t *data = kmalloc(SIZE);
+    KCHECK(data != NULL);
+    if (data == NULL)
+        return;
+    for (size_t i = 0; i < SIZE; i++)
+        data[i] = (uint8_t)(i * 7 + i / 251);
+    struct vfs_file *f;
+    ksnprintf(path, sizeof path, "%s/From Kovalen/usb.bin", base);
+    KCHECK_EQ(vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f), 0);
+    for (size_t done = 0; done < SIZE;) {
+        size_t piece = SIZE - done < 12345 ? SIZE - done : 12345;
+        KCHECK_EQ(vfs_write(f, data + done, piece), piece);
+        done += piece;
+    }
+    vfs_close(f);
+
+    /* The film: 4 GiB + 100000 bytes, then 200000 more after another
+     * file took the cluster that followed it. */
+    const uint64_t film = (4ull << 30) + 100000;
+    ksnprintf(path, sizeof path, "%s/From Kovalen/film.mkv", base);
+    KCHECK_EQ(vfs_open(path, FILE_WRITE | FILE_CREATE, &f), 0);
+    KCHECK_EQ(vfs_write(f, "HEAD of a film", 14), 14);
+    KCHECK_EQ(vfs_truncate(f, film), 0);
+    vfs_close(f);
+    ksnprintf(other, sizeof other, "%s/From Kovalen/after.txt", base);
+    KCHECK_EQ(vfs_open(other, FILE_WRITE | FILE_CREATE, &f), 0);
+    KCHECK_EQ(vfs_write(f, "written after the film\n", 23), 23);
+    vfs_close(f);
+    KCHECK_EQ(vfs_open(path, FILE_WRITE, &f), 0);
+    KCHECK_EQ(vfs_truncate(f, film + 200000), 0);
+    vfs_close(f);
+    struct file_info fi;
+    KCHECK_EQ(vfs_stat(path, &fi), 0);
+    KCHECK_EQ(fi.size, film + 200000);
+
+    /* Rename (to a non-ASCII name), a folder made and removed, a file
+     * deleted. */
+    ksnprintf(path, sizeof path, "%s/From Kovalen/temp.txt", base);
+    KCHECK_EQ(vfs_open(path, FILE_WRITE | FILE_CREATE, &f), 0);
+    KCHECK_EQ(vfs_write(f, "renamed\n", 8), 8);
+    vfs_close(f);
+    ksnprintf(other, sizeof other, "%s/From Kovalen/Renamed \xc3\xa9t\xc3\xa9.txt", base);
+    KCHECK_EQ(vfs_rename(path, other), 0);
+    ksnprintf(path, sizeof path, "%s/From Kovalen/Empty", base);
+    KCHECK_EQ(vfs_mkdir(path), 0);
+    KCHECK_EQ(vfs_rmdir(path), 0);
+    ksnprintf(path, sizeof path, "%s/doomed.bin", base);
+    KCHECK_EQ(vfs_open(path, FILE_WRITE | FILE_CREATE, &f), 0);
+    KCHECK_EQ(vfs_write(f, data, SIZE), SIZE);
+    vfs_close(f);
+    KCHECK_EQ(vfs_unlink(path), 0);
+
+    struct exfat_check_report report;
+    KCHECK_EQ(vfs_with_filesystem(base, exfat_check_fn, &report), 0);
+    KCHECK_EQ(report.bad_sets + report.bad_chains + report.cross_links +
+              report.lost_clusters + report.used_but_free, 0);
+    KCHECK(!report.free_count_wrong);
+    KCHECK_EQ(vfs_sync_all(), 0);
+    void *back;
+    size_t size;
+    ksnprintf(path, sizeof path, "%s/From Kovalen/usb.bin", base);
+    KCHECK_EQ(vfs_read_whole(path, SIZE * 2, &back, &size), 0);
+    KCHECK(size == SIZE && memcmp(back, data, SIZE) == 0);
+    kfree(back);
+    kfree(data);
+    /* Unplugged, as it were: clean (VolumeDirty cleared) for the host. */
     KCHECK_EQ(storage_unmount(base), 0);
 }
 
