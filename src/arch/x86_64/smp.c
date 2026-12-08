@@ -309,7 +309,12 @@ uint32_t smp_start_others(const char **problem)
     smp_running = true;
     irq_restore(flags);
 
-    uint32_t online = 1;
+    /* Release them one at a time: each starts with the TSC hand-shake
+     * (ap_main), and that must be one CPU at a time. Our side runs with
+     * interrupts off, so neither of us is held up half-way, and it ends
+     * within TSC_SYNC_MASTER_MS even if the CPU never answers. The rest
+     * of their start runs while we hand-shake with the next one. */
+    bool released[MAX_CPUS] = { false };
     for (uint32_t i = 1; i < MAX_CPUS; i++) {
         struct cpu *c = cpu_at(i);
         if (c == NULL || !c->parked)
@@ -319,23 +324,36 @@ uint32_t smp_start_others(const char **problem)
             continue;
         }
         __atomic_store_n(&c->go, true, __ATOMIC_RELEASE);
-        /* The new CPU starts with the TSC hand-shake (ap_main); our side
-         * runs with interrupts off, so neither of us is held up half-way.
-         * It ends within TSC_SYNC_MASTER_MS even if the CPU never answers. */
         uint64_t sync_flags = irq_save();
         enum tsc_sync_state sync = tsc_sync_master(c);
         irq_restore(sync_flags);
         timer_cpu_clock_checked(c->index, sync, c->tsc_offset, c->tsc_sync_error, c->tsc_adjusted,
                                 (int)c->tsc_adjust_choice);
-        uint64_t deadline = timer_uptime_ms() + ONLINE_TIMEOUT_MS;
-        while (!__atomic_load_n(&c->online, __ATOMIC_ACQUIRE) && timer_uptime_ms() < deadline)
-            thread_sleep_ms(1);
-        if (c->online) {
+        released[i] = true;
+    }
+
+    /* Then one deadline for all of them: a machine with many processors
+     * that don't come online waits ONLINE_TIMEOUT_MS once, not per CPU. */
+    uint64_t deadline = timer_uptime_ms() + ONLINE_TIMEOUT_MS;
+    for (;;) {
+        bool waiting = false;
+        for (uint32_t i = 1; i < MAX_CPUS && !waiting; i++)
+            waiting = released[i] && !__atomic_load_n(&cpu_at(i)->online, __ATOMIC_ACQUIRE);
+        if (!waiting || timer_uptime_ms() >= deadline)
+            break;
+        thread_sleep_ms(1);
+    }
+    uint32_t online = 1;
+    for (uint32_t i = 1; i < MAX_CPUS; i++) {
+        if (!released[i])
+            continue;
+        struct cpu *c = cpu_at(i);
+        if (__atomic_load_n(&c->online, __ATOMIC_ACQUIRE)) {
             online++;
             timer_cpu_events_log(c->index);
-        }
-        else
+        } else {
             *problem = "a processor did not come online in time";
+        }
     }
     return online;
 }
