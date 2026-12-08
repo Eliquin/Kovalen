@@ -26,8 +26,9 @@
 #        grubx64.efi   Limine, under the name shim starts
 #        mmx64.efi     MokManager, for enrolling the owner's key
 #        /KOVALEN.CER  the owner's certificate, for MokManager (if signed)
-#   5. xorriso makes the hybrid ISO (BIOS and UEFI, CD and stick) and
-#      `limine bios-install` makes it bootable by a BIOS from a stick.
+#   5. xorriso makes the hybrid ISO (BIOS and UEFI, CD and stick, with a
+#      GPT that leaves room for more partitions) and `limine bios-install`
+#      makes it bootable by a BIOS from a stick.
 #
 # Environment: LIMINE_DIR (default limine), SHIM_DIR (default shim),
 #   KOVALEN_SIGNING_KEY, KOVALEN_SIGNING_CERT (optional, together),
@@ -180,11 +181,25 @@ if [ -f "$ROOT/KOVALEN.CER" ]; then mcopy -i "$IMG" "$ROOT/KOVALEN.CER" ::/KOVAL
 fi
 
 # --- 5. the ISO --------------------------------------------------------------------
+# The image carries a GPT, so that Kovalen can add a partition for its own
+# data after the boot partitions on a stick written from it (PLAN.md,
+# "After Stage F", item 1). xorriso writes one when the EFI image is also
+# a partition (-efi-boot-part --efi-boot-image) and there is no Mac HFS+
+# part: three entries - "Gap0" (the El Torito boot image area), the EFI
+# system partition (efiboot.img, which UEFI firmware boots from on a
+# stick) and "Gap1" (the rest of the ISO) - behind a protective MBR.
+# A CD/DVD drive reads the same image through El Torito, as before.
 xorriso -as mkisofs -R -r -J \
     -b boot/limine/limine-bios-cd.bin \
-    -no-emul-boot -boot-load-size 4 -boot-info-table -hfsplus \
-    -apm-block-size 2048 --efi-boot boot/limine/efiboot.img \
+    -no-emul-boot -boot-load-size 4 -boot-info-table \
+    --efi-boot boot/limine/efiboot.img \
     -efi-boot-part --efi-boot-image --protective-msdos-label \
     "$ROOT" -o "$OUT" 2>"$WORK/xorriso.log" || { cat "$WORK/xorriso.log" >&2; fail "xorriso failed"; }
-"$LIMINE_DIR/limine" bios-install "$OUT" >/dev/null 2>&1 || fail "limine bios-install failed"
+# BIOS boot from a stick: Limine's first stage goes into the protective
+# MBR's boot code, its second into the room it makes by shrinking the
+# GPT's entry arrays (to 52 entries - plenty). Without
+# --no-gpt-to-mbr-isohybrid-conversion Limine would turn the GPT back
+# into an MBR "for compatibility", with no free slot left after it.
+"$LIMINE_DIR/limine" bios-install --no-gpt-to-mbr-isohybrid-conversion "$OUT" \
+    >"$WORK/bios-install.log" 2>&1 || { cat "$WORK/bios-install.log" >&2; fail "limine bios-install failed"; }
 rm -rf "$WORK"

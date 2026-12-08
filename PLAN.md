@@ -779,7 +779,17 @@ decisions, December 2026).** Simple like the Mac, robust, no back doors.
 1. *The partition.* The ISO is built with free partition-table slots
    (a GPT: dropping the Mac HFS+ part makes xorriso write one; checked
    by the boot-menu, Secure Boot and release tests and a boot on the
-   Legion). Kovalen itself makes the partition in the stick's free space
+   Legion). **Step 1 done (December 2026):** `pack_iso.sh` makes a GPT
+   (Gap0, the EFI system partition, Gap1; 52 entries, `limine
+   bios-install --no-gpt-to-mbr-isohybrid-conversion`), 44 KiB smaller
+   than before; `bootdisk.c` finds the stick by its GPT disk GUID, and
+   `ptable.c` edits a GPT whose backup sits at the image's end, moving it
+   to the stick's end on the first change (`sgdisk -e`). Checked in QEMU
+   (UEFI and BIOS, pc and q35, as a stick and as a CD: `disk create usb0
+   1G raw` after the boot partitions, the boot partitions refused,
+   booting again afterwards: `make test-gpt-stick`) and by the KTESTs `bootdisk`, `ptable`,
+   `disk`; still to check: a boot on the Legion with Secure Boot on.
+   Kovalen itself makes the partition in the stick's free space
    (`disk`; `block/bootdisk.c` already allows a partition after the boot
    partitions and nothing else): ext4 inside the S8 encryption, holding
    `/home`, `/config`, `/InstalledApps` and the logs and crash reports

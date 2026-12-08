@@ -209,7 +209,8 @@ void ptable_usable(const struct ptable *t, uint64_t *first, uint64_t *end)
 
 bool ptable_editable(const struct ptable *t)
 {
-    return (t->kind == PT_MBR || t->kind == PT_GPT) && t->state == PT_OK;
+    return (t->kind == PT_MBR || t->kind == PT_GPT) &&
+           (t->state == PT_OK || (t->state == PT_BACKUP_BAD && t->backup_moved));
 }
 
 bool ptable_region_free(const struct ptable *t, uint64_t start, uint64_t sectors,
@@ -561,9 +562,6 @@ static void read_gpt(struct block_device *disk, struct ptable *t)
         set_state(t, PT_PRIMARY_BAD, "the main copy of the GPT is damaged; the backup is used");
     } else if (!backup_ok) {
         set_state(t, PT_BACKUP_BAD, "the backup copy of the GPT is missing or damaged");
-    } else if (backup_lba != disk->sectors - 1) {
-        set_state(t, PT_BACKUP_BAD, "the GPT's backup is not at the end of the disk "
-                                    "(was the disk made bigger?)");
     } else if (backup_h.entry_count != main_h.entry_count ||
                backup_h.entry_size != main_h.entry_size ||
                backup_h.first_usable != main_h.first_usable ||
@@ -571,6 +569,22 @@ static void read_gpt(struct block_device *disk, struct ptable *t)
                memcmp(backup_h.disk_guid, main_h.disk_guid, 16) != 0 ||
                backup_h.entries_crc != main_h.entries_crc) {
         set_state(t, PT_BACKUP_BAD, "the two copies of the GPT differ");
+    } else if (backup_lba != disk->sectors - 1) {
+        set_state(t, PT_BACKUP_BAD, "the GPT's backup is not at the end of the disk (an "
+                                    "image on a bigger disk?); a change moves it there");
+        /* Both copies are good and alike, only the backup sits before
+         * the end - as on a stick written from Kovalen's ISO, whose
+         * backup is at the end of the image. Like `sgdisk -e`, the table
+         * may then be changed: the space up to the disk's end becomes
+         * usable, and ptable_write puts the backup at the end (the old
+         * one is left where it is, no longer pointed at). */
+        if (backup_lba < disk->sectors - 1 && main_h.last_usable < backup_lba) {
+            uint64_t bytes = (uint64_t)t->entry_count * t->entry_size;
+            uint64_t last = disk->sectors - 2 - (bytes + SECTOR_SIZE - 1) / SECTOR_SIZE;
+            t->backup_moved = true;
+            if (last > t->last_usable)
+                t->last_usable = last;
+        }
     }
     /* A hybrid MBR (more entries next to the 0xEE one) describes some
      * partitions twice; rewriting it would break the other system's

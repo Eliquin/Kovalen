@@ -16,6 +16,7 @@
 #include "fs/vfs.h"
 #include "block/block.h"
 #include "block/ptable.h"
+#include "block/bootdisk.h"
 #include "abi/file.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -521,6 +522,73 @@ KTEST(diskman_never_writes_a_read_only_disk)
     disk->read_only = false;
     kfree(before);
     kfree(after);
+    kfree(l);
+    drop_disk(disk);
+}
+
+/* bootdisk_test.c: a stick written from Kovalen's ISO (its GPT, the
+ * backup at the image's end), `image` sectors long. */
+int bootdisk_test_write_iso_stick(struct block_device *disk, uint64_t image, uint8_t guid[16]);
+
+KTEST(diskman_adds_a_partition_after_the_boot_partitions_of_a_gpt_stick)
+{
+    const uint64_t image = 4 * MIB;
+    struct block_device *disk = make_disk("ktdmboot", 256 * MIB);
+    KCHECK(disk != NULL);
+    struct bootdisk_media m = { 0 };
+    KCHECK_EQ(bootdisk_test_write_iso_stick(disk, image, m.gpt_disk_uuid), 0);
+    bootdisk_pretend(&m);
+    KCHECK_EQ(block_scan_partitions(disk), 3);
+    KCHECK_EQ(disk->boot_end, image);
+
+    struct disk_layout *l = describe("ktdmboot");
+    KCHECK(l != NULL);
+    KCHECK_EQ(l->info.table, DISK_TABLE_GPT);
+    KCHECK_EQ(l->info.state, DISK_STATE_BACKUP_BAD);    /* at the image's end */
+    KCHECK(l->info.flags & DISK_EDITABLE);
+    KCHECK_EQ(l->info.partition_count, 3);
+    for (uint32_t i = 1; i <= 3; i++)
+        KCHECK(part_of(l, i)->flags & DPART_PROTECTED);
+    KCHECK_EQ(l->info.gap_count, 1);
+    KCHECK_EQ(l->gaps[0].start, image);
+
+    /* Among the boot partitions, or changing them: refused. */
+    struct disk_request r = request(DISK_OP_CREATE, "ktdmboot");
+    r.start = MIB;
+    r.sectors = 2 * MIB;
+    RUN_EQ(r, -EROFS);
+    r = request(DISK_OP_DELETE, "ktdmboot");
+    r.number = 2;
+    strlcpy(r.confirm, "ktdmbootp2", sizeof r.confirm);
+    RUN_EQ(r, -EROFS);
+    r = request(DISK_OP_FORMAT, "ktdmboot");
+    r.number = 3;
+    strlcpy(r.confirm, "ktdmbootp3", sizeof r.confirm);
+    RUN_EQ(r, -EROFS);
+    r = request(DISK_OP_NEW_TABLE, "ktdmboot");
+    r.table = DISK_TABLE_GPT;
+    strlcpy(r.confirm, "ktdmboot", sizeof r.confirm);
+    RUN_EQ(r, -EROFS);
+
+    /* After them: made and formatted; the GPT's backup now at the end. */
+    r = request(DISK_OP_CREATE, "ktdmboot");
+    r.start = image;
+    r.sectors = 100 * MIB;
+    r.flags = DISK_REQ_FORMAT;
+    strlcpy(r.label, "KOVALEN", sizeof r.label);
+    RUN_EQ(r, 0);
+    KCHECK_EQ(diskman_describe("ktdmboot", l), 0);
+    KCHECK_EQ(l->info.state, DISK_STATE_OK);
+    KCHECK_EQ(l->info.partition_count, 4);
+    KCHECK(!(part_of(l, 4)->flags & DPART_PROTECTED));
+    KCHECK_EQ(part_of(l, 4)->fs, DISK_FS_FAT32);
+    KCHECK_EQ(disk->boot_end, image);
+    uint8_t *s = kmalloc(512);
+    KCHECK(s != NULL);
+    KCHECK_EQ(block_read(disk, 256 * MIB - 1, 1, s), 0);
+    KCHECK_EQ(memcmp(s, "EFI PART", 8), 0);
+    kfree(s);
+    bootdisk_pretend(NULL);
     kfree(l);
     drop_disk(disk);
 }

@@ -1197,9 +1197,31 @@ starting among them), is never written, even with `usbdisk=rw`: those
 partitions are read-only ("it holds the system Kovalen started from"),
 and the `disk` command and the Disks app refuse a new partition table
 or deleting, changing or formatting one of them. A partition after them
-can be made and used like any other (`block/bootdisk.c`). A stick
-written from the ISO has all four MBR entries taken, though, so there
-is no room for one yet.
+can be made and used like any other (`block/bootdisk.c`).
+
+**The stick's layout.** Write the ISO to the stick as it is: with
+`dd if=kovalen-release.iso of=/dev/sdX bs=4M conv=fsync` on Linux, with
+Rufus in **DD Image mode**, or with balenaEtcher (docs/SECURE_BOOT.md,
+"Write the stick"). The image carries a GPT (`tools/secureboot/pack_iso.sh`)
+with three partitions, and room for 49 more:
+
+```
+  sector 0       protective MBR, Limine's BIOS boot code
+  1-14           the GPT (52 entries); Limine's second stage after it
+  64-195         usb0p1 "Gap0"                ISO 9660 (the start of the image)
+  196-8387       usb0p2 "EFI boot partition"  FAT, 4 MiB: shim, Limine, MokManager
+  8388-...       usb0p3 "Gap1"                ISO 9660 (the rest: kernel, programs)
+  ... image end  the GPT's backup (at the end of the IMAGE, not of the stick)
+  after it       free: about 28 MiB in, to the stick's end
+```
+
+So `disk create usb0 1G raw` (with `usbdisk=rw`) makes a partition in the
+free space after the boot partitions; the first change to the table also
+moves the GPT's backup to the stick's real end, as `sgdisk -e` would
+(only sectors 0-14 and the stick's last sectors are written; the boot
+partitions, the boot code and Limine's stages stay as they were). As a
+CD/DVD image (VMware, a burned disc) the same file boots through El Torito
+as before.
 
 **Recovering files.** When the desktop or the system no longer starts,
 choose *Kovalen (rescue console, writing to USB disks)*: the rescue

@@ -50,6 +50,7 @@ RULES=(
   "test-boot-stages:^(src/(boot|security)/|src/kernel|tests/boot-stage)"
   "test-recovery:^(src/(shell|session|fs|block|boot|security)/|user/programs/(login|accountk|securityk)|tests/recovery)"
   "test-boot-menu:^(src/boot/|tools/|tests/boot-menu)"
+  "test-gpt-stick:^(src/(boot|block)/|src/fs/diskman|src/shell/disk_cmds|tools/secureboot/|tests/gpt-stick)"
   "test-secure-screen:^(src/(session|input|security)/|src/drivers/(screen|keyboard|mouse|ps2|vmmouse)|user/programs/(login|desktop|sessionk)|tests/secure-screen)"
   "test-hw-faults:^(src/(block|fs)/|src/drivers/|tests/hw-fault)"
   "test-service-kill:^(src/(proc|session)/|user/programs/(initk|sessionk|accountk|securityk|netk|diskk|desktop|terminal|service)|tests/service-kill)"
