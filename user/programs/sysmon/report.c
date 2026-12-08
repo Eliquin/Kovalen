@@ -574,7 +574,11 @@ static void part_disks(struct writer *w, const struct snapshot *snap,
                 n->warning_temp_k > 0 && n->composite_temp_k >= n->warning_temp_k ? " (hot)" : "");
         put(w, "  Media errors:      %lu (data it could not read back correctly)\n",
             (unsigned long)n->media_errors);
-        put(w, "  Errors logged:     %lu\n", (unsigned long)n->error_log_entries);
+        /* The controller's error log counts every command it turned down
+         * (often a system asking for something the disk doesn't have):
+         * not damage. Media errors above are the ones that matter. */
+        put(w, "  Commands refused:  %lu (the disk's error log, not damaged data)\n",
+            (unsigned long)n->error_log_entries);
         put(w, "  Powered on:        %lu hours, %lu times; %lu unsafe shutdowns\n",
             (unsigned long)n->power_on_hours, (unsigned long)n->power_cycles,
             (unsigned long)n->unsafe_shutdowns);
