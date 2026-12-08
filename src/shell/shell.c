@@ -34,6 +34,7 @@
 #include "shell/jobs.h"
 #include "shell/recover_cmds.h"
 #include "shell/diag_cmds.h"
+#include "shell/memtest_cmds.h"
 #include "shell/files.h"
 #include "shell/disk_cmds.h"
 #include "shell/boot_cmds.h"
@@ -546,6 +547,8 @@ static const struct command commands[] = {
       "the kernel's messages since boot; 'log problems': only warnings; 'log previous'", NULL },
     { "crashes",  cmd_crashes,  CAT_SYSTEM,   ROOT,
       "what crashed - programs, services, the kernel: 'crashes', 'crashes previous'", NULL },
+    { "memtest",  cmd_memtest,  CAT_SYSTEM,   ROOT,
+      "test the free RAM for bad bits: 'memtest', 'memtest 512 3' (MB, passes)", NULL },
     { "selftest", cmd_selftest, CAT_SYSTEM,   ROOT,
       "each app checks itself: 'selftest' (all), 'selftest notepad paint'", NULL },
     { "profile",  cmd_profile,  CAT_SYSTEM,   ROOT,

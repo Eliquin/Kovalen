@@ -1131,6 +1131,10 @@ temperature, media errors and unsafe shutdowns. *FAILING* means copy
 what matters off it now. `sysmon --print disks` prints the same.
 `sudo selftest` runs each app's own self-test (all, or the ones named:
 `selftest notepad paint`) and ends with a line each: passed or FAILED.
+`sudo memtest` writes patterns into the RAM that is free and reads them
+back (`memtest 512 3`: 512 MB, three passes); a wrong word is a bad bit,
+shown with its address. It can't test the memory the system itself is
+using - a memory tester booted from a stick does that.
 
 **The console instead.** The boot menu (3 seconds) has a second entry,
 *Kovalen (console only)*: the same system, but it stays at the text
