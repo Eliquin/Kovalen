@@ -1,0 +1,30 @@
+miniz - vendored DEFLATE engines for Kondensar (user/lib/kondensar)
+
+Project:  miniz by Rich Geldreich and contributors, MIT licence (LICENSE)
+Release:  3.0.2 (tag "3.0.2"; MZ_VERSION "11.0.2")
+Source:   the repository at that tag, file by file (the split sources,
+          not the release zip's amalgamated miniz.c)
+
+Taken unchanged (SHA-256 of each file as fetched; tools/fetch_miniz.sh
+--check verifies the tree, and without --check fetches them again):
+
+0115478d567121238cf6cc1c0c361926cf07a49d9e4c9e66da97fac6a01646b3  LICENSE
+8b60e76e726dfcf41a338c3a4c54c70038041a21e6314aa54fd3b7f729ea3412  miniz_common.h
+69a1d22a01e698286a7d2a8df90884aa33b4f073e080749e1fce76c5117a5a29  miniz_tdef.c
+12b09b189c27aa7d0b0ebe0be2f3021a3bab26fe7b19e9b3b6f5c4df7c21e9df  miniz_tdef.h
+9b7edc1fab708166e10f5e90a618a91c95a91496c4692e38160fdae810c1149a  miniz_tinfl.c
+040aad2d9ca23c487652c150277d950be12e72c5453ae1f7c6713ed2efd16b4e  miniz_tinfl.h
+
+Left out: miniz.c (the zlib-style API), miniz_zip.[ch] (its ZIP archive
+code - Kondensar reads and writes zip itself, with its own safety rules),
+the tests, examples and build files.
+
+Kovalen's own files here: miniz.h (a short top header: configuration,
+level and strategy numbers, the two checksums), miniz_export.h (upstream
+generates it with CMake), compat/ (<assert.h>, <stdlib.h>, <string.h>
+from the user library), this file. The checksums mz_crc32 and mz_adler32
+are in ../kz_miniz.c.
+
+Configuration (miniz.h): little-endian, 64-bit registers, and unaligned
+loads OFF - with them on, miniz reads words through casts, undefined
+behaviour that the host tests' sanitizers stop at.
