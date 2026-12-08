@@ -1806,7 +1806,7 @@ static void fill_info(const struct fat_volume *v, const struct fat_dirent *d, bo
     out->mode = (!is_root && (d->attr & ATTR_READ_ONLY)) ? o.mode & ~FILE_MODE_ALL_W : o.mode;
     out->uid = o.uid;
     out->gid = o.uid;
-    out->reserved = 0;
+    out->links = 1;
     out->attributes = is_root ? 0 : file_attributes(d);
     out->size = dir ? 0 : d->size;
     out->modified = is_root ? 0 : fat_to_unix(d->modified_date, d->modified_time);

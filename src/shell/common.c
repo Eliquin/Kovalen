@@ -81,8 +81,12 @@ const char *shell_cwd(void)
 
 int shell_set_cwd(const char *path)
 {
-    char normal[FILE_PATH_MAX];
-    int err = shell_path(path, normal);
+    char typed[FILE_PATH_MAX], normal[FILE_PATH_MAX];
+    int err = shell_path(path, typed);
+    /* The folder's real path (links resolved): `pwd` shows where it is,
+     * and a link changed later can't move the shell somewhere else. */
+    if (err == 0)
+        err = vfs_realpath(typed, true, normal);
     struct file_info info;
     if (err == 0)
         err = vfs_stat(normal, &info);

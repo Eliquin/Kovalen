@@ -262,7 +262,7 @@ Features:
 - File locking.
   <sub>✅ Advisory locks (`SYS_LOCK`): shared and exclusive, whole files or byte ranges, held by an open file as Linux's OFD locks and flock() are (not classic POSIX locks); try, wait with a timeout (Ctrl+C ends it), ask who holds one; deadlocks found; capped per program and in all. On every file system, read-only ones included (shared locks). What musl's `fcntl` locks and SQLite need.</sub>
 - Symbolic links.
-  <sub>⬜ FAT has none; with ext4.</sub>
+  <sub>✅ Symbolic and hard links in the RAM file system; the VFS follows them. FAT has none; ext4 later.</sub>
 - Mount and unmount operations.
   <sub>✅ Root-only `mount` / `umount`, the disk manager.</sub>
 - Disk caching.

@@ -219,11 +219,12 @@ static bool relative_within(const char *path, const char *dir, bool *same)
     return *same || (strncmp(path, dir, n) == 0 && path[n] == '/');
 }
 
-/* Normalise, then resolve. On success the caller must release(*fs). */
-static int lookup(const char *path, char *normal, struct filesystem **fs,
+/* Normalise and resolve links (the last part only if `follow`), then
+ * find the filesystem. On success the caller must release(*fs). */
+static int lookup(const char *path, bool follow, char *normal, struct filesystem **fs,
                   const char **relative)
 {
-    int err = vfs_normalize(path, normal);
+    int err = vfs_realpath(path, follow, normal);
     if (err < 0)
         return err;
     return resolve(normal, fs, relative);
@@ -342,6 +343,120 @@ static int check_open(struct filesystem *fs, const char *relative, unsigned flag
     return want ? cred_check(c, &info, want) : 0;
 }
 
+/* --------------------------------------------------------------- links -- */
+
+/*
+ * Linux's "protected symlinks": in a sticky folder anyone may write (like
+ * /tmp), a link is followed only by its owner, or if it is the folder
+ * owner's. Otherwise anyone could leave a link there under a name another
+ * account - root above all - is about to use, and send it anywhere. Root
+ * is held to it too: that is the point.
+ */
+static bool may_follow(const struct cred *c, const struct file_info *dir,
+                       const struct file_info *link)
+{
+    if (!(dir->mode & FILE_MODE_STICKY) || !(dir->mode & FILE_MODE_OTHER_W))
+        return true;
+    return link->uid == c->uid || link->uid == dir->uid;
+}
+
+/*
+ * Is the normalised `path` (no link in it but maybe its last part) a
+ * symbolic link? Then its target goes into `target` (FILE_PATH_MAX) and
+ * the answer is 1. 0: not a link - or nothing there, or nothing that can
+ * be looked at: the operation itself will say so. -EACCES: the caller may
+ * not get to it (x on the folders above, as for any file) or not follow
+ * it (may_follow).
+ */
+static int link_at(const char *path, const struct cred *c, char *target)
+{
+    char normal[FILE_PATH_MAX];
+    strlcpy(normal, path, sizeof normal);
+    struct filesystem *fs;
+    const char *relative;
+    if (resolve(normal, &fs, &relative) < 0)
+        return 0;
+    int result = 0;
+    /* A file system without links has none to look for: nothing to ask
+     * it (so FAT paths cost no extra disk reads). A filesystem's root
+     * (a mount point) is never a link. */
+    if (fs->ops->readlink != NULL && *relative != '\0') {
+        mutex_lock(&fs->lock);
+        struct file_info info, dir;
+        if (fs->ops->stat(fs, relative, &info) == 0 && info.type == FILE_TYPE_LINK) {
+            char parent[FILE_PATH_MAX];
+            parent_of(relative, parent);
+            result = cred_is_root(c) ? 0 : check_traverse(fs, relative, c);
+            if (result == 0)
+                result = fs->ops->stat(fs, parent, &dir);
+            if (result == 0 && !may_follow(c, &dir, &info))
+                result = -EACCES;
+            if (result == 0) {
+                int n = fs->ops->readlink(fs, relative, target, FILE_PATH_MAX);
+                result = n < 0 ? n : n == 0 ? -ENOENT : 1;
+            }
+        }
+        mutex_unlock(&fs->lock);
+    }
+    release(fs);
+    return result;
+}
+
+int vfs_realpath(const char *path, bool follow_last, char *out)
+{
+    int err = vfs_normalize(path, out);
+    if (err < 0)
+        return err;
+    char *work = kmalloc(4 * FILE_PATH_MAX);
+    if (work == NULL)
+        return -ENOMEM;
+    char *prefix = work, *target = work + FILE_PATH_MAX, *joined = work + 2 * FILE_PATH_MAX;
+    struct cred cred = cred_current();
+    unsigned followed = 0;
+    /* out[0..end) is known to hold no link; out[end] is '/' or the end. */
+    size_t end = 0;
+    while (out[end] != '\0' && out[end + 1] != '\0') {
+        size_t next = end + 1;
+        while (out[next] != '\0' && out[next] != '/')
+            next++;
+        if (out[next] == '\0' && !follow_last)
+            break;
+        memcpy(prefix, out, next);
+        prefix[next] = '\0';
+        int found = link_at(prefix, &cred, target);
+        if (found < 0) {
+            err = found;
+            break;
+        }
+        if (found == 0) {
+            end = next;
+            continue;
+        }
+        if (++followed > LINK_FOLLOW_MAX) {
+            err = -ELOOP;
+            break;
+        }
+        /* The target in place of the link: absolute from "/", relative
+         * from the link's folder (out[0..end)), then the rest. Its ".."
+         * parts are taken on the text - right, since that folder holds no
+         * link. Then the new path is walked again from the start. */
+        size_t n;
+        if (target[0] == '/') {
+            n = (size_t)ksnprintf(joined, 2 * FILE_PATH_MAX, "%s%s", target, out + next);
+        } else {
+            out[end] = '\0';
+            n = (size_t)ksnprintf(joined, 2 * FILE_PATH_MAX, "%s/%s%s", out, target,
+                                  out + next);
+        }
+        err = n >= 2 * FILE_PATH_MAX ? -ENAMETOOLONG : vfs_normalize(joined, out);
+        if (err < 0)
+            break;
+        end = 0;
+    }
+    kfree(work);
+    return err;
+}
+
 /* ------------------------------------------------------------ mounting -- */
 
 void vfs_filesystem_init(struct filesystem *fs, const struct fs_ops *ops,
@@ -362,7 +477,7 @@ void vfs_filesystem_init(struct filesystem *fs, const struct fs_ops *ops,
 int vfs_mount(const char *path, struct filesystem *fs)
 {
     char normal[FILE_PATH_MAX];
-    int err = vfs_normalize(path, normal);
+    int err = vfs_realpath(path, true, normal);
     if (err < 0)
         return err;
 
@@ -401,9 +516,9 @@ int vfs_mount(const char *path, struct filesystem *fs)
 int vfs_bind(const char *path, const char *target)
 {
     char normal[FILE_PATH_MAX], inside[FILE_PATH_MAX];
-    int err = vfs_normalize(path, normal);
+    int err = vfs_realpath(path, true, normal);
     if (err == 0)
-        err = vfs_normalize(target, inside);
+        err = vfs_realpath(target, true, inside);
     if (err < 0)
         return err;
     if (strcmp(normal, "/") == 0 || below(inside, normal) != NULL)
@@ -460,7 +575,7 @@ static struct filesystem *remove_mount(size_t i)
 int vfs_unmount(const char *path)
 {
     char normal[FILE_PATH_MAX];
-    int err = vfs_normalize(path, normal);
+    int err = vfs_realpath(path, true, normal);
     if (err < 0)
         return err;
     if (strcmp(normal, "/") == 0)
@@ -535,7 +650,7 @@ int vfs_unmount(const char *path)
 struct filesystem *vfs_mounted_at(const char *path)
 {
     char normal[FILE_PATH_MAX];
-    if (vfs_normalize(path, normal) < 0)
+    if (vfs_realpath(path, true, normal) < 0)
         return NULL;
     mutex_lock(&mount_lock);
     struct filesystem *fs = NULL;
@@ -749,7 +864,7 @@ static void file_destroy(struct kobject *object)
     fs->open_files--;
     mutex_unlock(&fs->lock);
     release(fs);
-    kfree(file->dir_path);
+    kfree(file->path);
     kfree(file);
 }
 
@@ -775,19 +890,39 @@ int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
     char normal[FILE_PATH_MAX];
     struct filesystem *fs;
     const char *relative;
-    int err = lookup(path, normal, &fs, &relative);
+    /* The last part is followed, but not with FILE_NOFOLLOW (then the
+     * driver says -ELOOP for a link) nor when creating a new file only
+     * (then a link there is a name already taken: -EEXIST). */
+    bool follow = !(flags & FILE_NOFOLLOW) &&
+                  !((flags & FILE_CREATE) && (flags & FILE_EXCLUSIVE));
+    int err = vfs_realpath(path, follow, normal);
     if (err < 0)
         return err;
+    /* The real path, kept: the execution policy judges it, and vfs_readdir
+     * needs it (resolve() rewrites `normal` for a bind mount). */
+    size_t path_size = strlen(normal) + 1;
+    char *real = kmalloc(path_size);
+    if (real == NULL)
+        return -ENOMEM;
+    memcpy(real, normal, path_size);
+    err = resolve(normal, &fs, &relative);
+    if (err < 0) {
+        kfree(real);
+        return err;
+    }
     if (fs->read_only && writes(flags)) {
         release(fs);
+        kfree(real);
         return -EROFS;
     }
 
     struct vfs_file *file = kzalloc(sizeof *file);
     if (file == NULL) {
         release(fs);
+        kfree(real);
         return -ENOMEM;
     }
+    file->path = real;
     kobject_init(&file->object, KOBJECT_FILE, &file_ops);
     file->fs = fs;
     file->flags = flags;
@@ -820,6 +955,7 @@ int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
     if (err < 0 && file->write_access)
         write_access_drop(file, +1);
     if (err < 0) {
+        kfree(file->path);
         kfree(file);
         release(fs);
         return err;
@@ -837,14 +973,6 @@ int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
             page_cache_unlock(pc);
             page_cache_put(pc);
         }
-    }
-    if (file->type == FILE_TYPE_DIR) {
-        /* For vfs_readdir's mount points. Without the memory the listing
-         * just shows the bare folder under a mount - not worth failing. */
-        size_t n = strlen(normal) + 1;
-        file->dir_path = kmalloc(n);
-        if (file->dir_path != NULL)
-            memcpy(file->dir_path, normal, n);
     }
     *out = file;            /* the user reference now belongs to the file */
     return 0;
@@ -1043,8 +1171,8 @@ int vfs_readdir(struct vfs_file *file, struct file_entry *out)
     int result = file->fs->ops->readdir(file, &file->position, out);
     mutex_unlock(&file->fs->lock);
     mutex_unlock(&file->lock);
-    if (result == 1 && file->dir_path != NULL)
-        show_mounted(file->dir_path, out);
+    if (result == 1)
+        show_mounted(file->path, out);
     return result;
 }
 
@@ -1053,19 +1181,24 @@ int vfs_fstat(struct vfs_file *file, struct file_info *out)
     mutex_lock(&file->fs->lock);
     int err = file->fs->ops->fstat(file, out);
     mutex_unlock(&file->fs->lock);
+    if (err == 0 && out->links == 0)
+        out->links = 1;
     return err;
 }
 
 /* --------------------------------------------------------------- names -- */
 
-/* Run one name operation: resolve, refuse writes to read-only
- * filesystems, call the driver under its lock. */
-#define NAME_OP(path, is_write, call)                                        \
+/* Run one name operation: resolve (following a link as the last part
+ * only with FOLLOW), refuse writes to read-only filesystems, call the
+ * driver under its lock. */
+#define FOLLOW   true
+#define NOFOLLOW false
+#define NAME_OP(path, follow, is_write, call)                                \
     ({                                                                       \
         char normal_[FILE_PATH_MAX];                                         \
         struct filesystem *fs;                                               \
         const char *relative;                                                \
-        int err_ = lookup((path), normal_, &fs, &relative);                  \
+        int err_ = lookup((path), (follow), normal_, &fs, &relative);        \
         if (err_ == 0) {                                                     \
             if ((is_write) && fs->read_only) {                               \
                 err_ = -EROFS;                                               \
@@ -1086,20 +1219,36 @@ int vfs_fstat(struct vfs_file *file, struct file_info *out)
 /* The caller's credentials, for the checks in NAME_OP calls. */
 #define CALLER_MAY(check) (cred_is_root(&cred) ? 0 : (check))
 
+/* Lock held: stat's check and the driver call. A file system without
+ * hard links says nothing of them: one name. */
+static int stat_locked(struct filesystem *fs, const char *relative, const struct cred *c,
+                       struct file_info *out)
+{
+    int err = cred_is_root(c) ? 0 : check_traverse(fs, relative, c);
+    if (err == 0)
+        err = fs->ops->stat(fs, relative, out);
+    if (err == 0 && out->links == 0)
+        out->links = 1;
+    return err;
+}
+
 int vfs_stat(const char *path, struct file_info *out)
 {
     struct cred cred = cred_current();
-    int err;
-    return NAME_OP(path, false,
-                   (err = CALLER_MAY(check_traverse(fs, relative, &cred))) < 0 ? err
-                   : fs->ops->stat(fs, relative, out));
+    return NAME_OP(path, FOLLOW, false, stat_locked(fs, relative, &cred, out));
+}
+
+int vfs_lstat(const char *path, struct file_info *out)
+{
+    struct cred cred = cred_current();
+    return NAME_OP(path, NOFOLLOW, false, stat_locked(fs, relative, &cred, out));
 }
 
 int vfs_mkdir(const char *path)
 {
     struct cred cred = cred_current();
     int err;
-    return NAME_OP(path, true,
+    return NAME_OP(path, NOFOLLOW, true,
                    *relative == '\0'                                      ? -EEXIST
                    : (err = CALLER_MAY(check_create(fs, relative, &cred))) < 0 ? err
                    : fs->ops->mkdir(fs, relative));
@@ -1109,7 +1258,7 @@ int vfs_unlink(const char *path)
 {
     struct cred cred = cred_current();
     int err;
-    return NAME_OP(path, true,
+    return NAME_OP(path, NOFOLLOW, true,
                    *relative == '\0'                                      ? -EISDIR
                    : (err = CALLER_MAY(check_remove(fs, relative, &cred))) < 0 ? err
                    : fs->ops->unlink(fs, relative));
@@ -1120,7 +1269,7 @@ int vfs_rmdir(const char *path)
     /* A mount point (or a filesystem's root) can't be removed. */
     struct cred cred = cred_current();
     int err;
-    return NAME_OP(path, true,
+    return NAME_OP(path, NOFOLLOW, true,
                    *relative == '\0' || holds_bind_root(fs, relative)      ? -EBUSY
                    : (err = CALLER_MAY(check_remove(fs, relative, &cred))) < 0 ? err
                    : fs->ops->rmdir(fs, relative));
@@ -1136,6 +1285,8 @@ static int chmod_locked(struct filesystem *fs, const char *relative, uint32_t mo
         err = fs->ops->stat(fs, relative, &info);
     if (err < 0)
         return err;
+    if (info.type == FILE_TYPE_LINK)
+        return -ELOOP;      /* a link put there since it was resolved */
     if (!cred_is_root(c) && c->uid != info.uid)
         return -EPERM;                  /* only the owner (or root) */
     if (fs->ops->chmod == NULL)
@@ -1148,7 +1299,21 @@ int vfs_chmod(const char *path, uint32_t mode)
     if (mode & ~FILE_MODE_BITS)
         return -EINVAL;
     struct cred cred = cred_current();
-    return NAME_OP(path, true, chmod_locked(fs, relative, mode, &cred));
+    return NAME_OP(path, FOLLOW, true, chmod_locked(fs, relative, mode, &cred));
+}
+
+/* Lock held: the driver call, never on a link (abi/file.h: a link's own
+ * owner is whoever made it). */
+static int chown_locked(struct filesystem *fs, const char *relative, uint32_t uid,
+                        uint32_t gid)
+{
+    struct file_info info;
+    int err = fs->ops->stat(fs, relative, &info);
+    if (err == 0 && info.type == FILE_TYPE_LINK)
+        err = -ELOOP;
+    if (err == 0)
+        err = fs->ops->chown == NULL ? -ENOSYS : fs->ops->chown(fs, relative, uid, gid);
+    return err;
 }
 
 int vfs_chown(const char *path, uint32_t uid, uint32_t gid)
@@ -1159,8 +1324,7 @@ int vfs_chown(const char *path, uint32_t uid, uint32_t gid)
     struct account_entry account;
     if (!account_by_uid(uid, &account) || !account_group_exists(gid))
         return -EINVAL;
-    return NAME_OP(path, true, fs->ops->chown == NULL ? -ENOSYS
-                                                       : fs->ops->chown(fs, relative, uid, gid));
+    return NAME_OP(path, FOLLOW, true, chown_locked(fs, relative, uid, gid));
 }
 
 /* The driver's answer, plus the name of the disk the volume is on. */
@@ -1177,7 +1341,7 @@ static int statfs_with_device(struct filesystem *fs, struct fs_info *out)
 
 int vfs_statfs(const char *path, struct fs_info *out)
 {
-    return NAME_OP(path, false, statfs_with_device(fs, out));
+    return NAME_OP(path, FOLLOW, false, statfs_with_device(fs, out));
 }
 
 static int serial_of(struct filesystem *fs, uint32_t *out)
@@ -1188,15 +1352,15 @@ static int serial_of(struct filesystem *fs, uint32_t *out)
 
 int vfs_volume_serial(const char *path, uint32_t *out)
 {
-    return NAME_OP(path, false, serial_of(fs, out));
+    return NAME_OP(path, FOLLOW, false, serial_of(fs, out));
 }
 
 int vfs_rename(const char *from, const char *to)
 {
     char a[FILE_PATH_MAX], b[FILE_PATH_MAX];
-    int err = vfs_normalize(from, a);
+    int err = vfs_realpath(from, false, a);
     if (err == 0)
-        err = vfs_normalize(to, b);
+        err = vfs_realpath(to, false, b);
     if (err < 0)
         return err;
     if (strcmp(a, b) == 0)
@@ -1252,6 +1416,115 @@ int vfs_rename(const char *from, const char *to)
     return err;
 }
 
+/* ---------------------------------------------------------- making links -- */
+
+int vfs_symlink(const char *target, const char *path)
+{
+    if (target == NULL || target[0] == '\0' || strnlen(target, FILE_PATH_MAX) >= FILE_PATH_MAX)
+        return -EINVAL;
+    struct cred cred = cred_current();
+    int err;
+    /* The new name is not followed: a link already there is -EEXIST. */
+    return NAME_OP(path, NOFOLLOW, true,
+                   *relative == '\0'                                      ? -EEXIST
+                   : fs->ops->symlink == NULL                             ? -EPERM
+                   : (err = CALLER_MAY(check_create(fs, relative, &cred))) < 0 ? err
+                   : fs->ops->symlink(fs, relative, target));
+}
+
+/* Lock held: readlink's checks and the driver call. */
+static int readlink_locked(struct filesystem *fs, const char *relative, const struct cred *c,
+                           char *out)
+{
+    struct file_info info;
+    int err = cred_is_root(c) ? 0 : check_traverse(fs, relative, c);
+    if (err == 0)
+        err = fs->ops->stat(fs, relative, &info);
+    if (err < 0)
+        return err;
+    if (info.type != FILE_TYPE_LINK || fs->ops->readlink == NULL)
+        return -EINVAL;                 /* there, but not a link */
+    return fs->ops->readlink(fs, relative, out, FILE_PATH_MAX);
+}
+
+int vfs_readlink(const char *path, char *out)
+{
+    struct cred cred = cred_current();
+    return NAME_OP(path, NOFOLLOW, false, readlink_locked(fs, relative, &cred, out));
+}
+
+/*
+ * Lock held. May `c` give the file at `existing` another name? It must be
+ * a file (not a folder: a folder with two parents would make loops in the
+ * tree) and - Linux's "protected hardlinks" - the caller's own, or one it
+ * may read and write. Otherwise anyone could pin someone else's file in a
+ * place of their choosing: a name in /tmp for a file root later removes
+ * or replaces, kept alive and maybe used as the old one.
+ */
+static int check_link(struct filesystem *fs, const char *existing, const char *path,
+                      const struct cred *c)
+{
+    struct file_info info;
+    int err = cred_is_root(c) ? 0 : check_traverse(fs, existing, c);
+    if (err == 0)
+        err = fs->ops->stat(fs, existing, &info);
+    if (err < 0)
+        return err;
+    if (info.type != FILE_TYPE_FILE)
+        return -EPERM;                  /* a folder, or a link put there since */
+    if (!cred_is_root(c) && info.uid != c->uid &&
+        cred_check(c, &info, ACCESS_READ | ACCESS_WRITE) < 0)
+        return -EPERM;
+    return cred_is_root(c) ? 0 : check_create(fs, path, c);
+}
+
+int vfs_link(const char *existing, const char *path)
+{
+    char a[FILE_PATH_MAX], b[FILE_PATH_MAX];
+    int err = vfs_realpath(existing, true, a);  /* a link: its file gets the name */
+    if (err == 0)
+        err = vfs_realpath(path, false, b);
+    if (err < 0)
+        return err;
+    const char *rel_a, *rel_b;
+    struct filesystem *fa, *fb;
+    err = resolve(a, &fa, &rel_a);
+    if (err < 0)
+        return err;
+    err = resolve(b, &fb, &rel_b);
+    if (err < 0) {
+        release(fa);
+        return err;
+    }
+    if (fa != fb)
+        err = -EXDEV;                   /* one file system's file, its names */
+    else if (fa->read_only)
+        err = -EROFS;
+    else if (fa->ops->link == NULL)
+        err = -EPERM;
+    else if (*rel_a == '\0')
+        err = -EPERM;                   /* a file system's root folder */
+    else if (*rel_b == '\0')
+        err = -EEXIST;
+    else {
+        struct cred cred = cred_current();
+        mutex_lock(&fa->lock);
+        err = check_link(fa, rel_a, rel_b, &cred);
+        /* Neither name in the security store (S4): a second name outside
+         * it would let anyone with w there change the store's files. */
+        if (err == 0)
+            err = security_store_guard(fa, rel_a);
+        if (err == 0)
+            err = security_store_guard(fa, rel_b);
+        if (err == 0)
+            err = fa->ops->link(fa, rel_a, rel_b);
+        mutex_unlock(&fa->lock);
+    }
+    release(fb);
+    release(fa);
+    return err;
+}
+
 int vfs_sync_all(void)
 {
     /* First what mapped files changed in their page caches: those pages
@@ -1291,7 +1564,7 @@ static int sync_one(struct filesystem *fs)
 int vfs_sync_path(const char *path)
 {
     int result = page_cache_sync_all();
-    int err = NAME_OP(path, false, sync_one(fs));
+    int err = NAME_OP(path, FOLLOW, false, sync_one(fs));
     return err < 0 ? err : result;
 }
 

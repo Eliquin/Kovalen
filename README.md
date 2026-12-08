@@ -433,6 +433,11 @@ understand all of it.
     `--sort size`); `du [FOLDER]` shows how big each folder is; `recover
     SOURCE DEST` (root) copies a file or a whole folder onto another disk,
     checked and resumable (see "Recovering files")
+  - `ln -s TARGET NAME` makes a symbolic link, `ln FILE NAME` a hard
+    link (a second name for the same file), and `readlink NAME` shows
+    where a link points; `ls` shows a link as `name -> target`. Only the
+    RAM file system (`/tmp`) has links now; FAT disks have none, so
+    `recover` and the Files app skip links there and list them
   - When something keeps failing (root): `crashes` lists what crashed in
     this boot - programs, services, the kernel - and `crashes previous`
     in the boot before (its log is kept on the system disk); `service

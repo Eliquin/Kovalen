@@ -306,9 +306,16 @@ static void shape_audio(uint64_t *a)
     }
 }
 
-/* Delete `path` and, if it is a folder, everything in it. */
+/* Delete `path` and, if it is a folder, everything in it. A symbolic link
+ * is deleted itself: never followed, never chmod'ed (its target could be
+ * anything the run's random bytes named). */
 static void remove_tree(const char *path, int depth)
 {
+    struct file_info info;
+    if (file_lstat(path, &info) == 0 && info.type == FILE_TYPE_LINK) {
+        file_delete(path);
+        return;
+    }
     file_chmod(path, 0700);
     if (file_delete(path) == 0 || depth > 16)
         return;
@@ -538,6 +545,20 @@ int main(int argc, char **argv)
                     a[1] = (1ull << 40) + below(1000);  /* nobody has this id */
             }
             break;
+        case SYS_LINK:                               /* links only in /tmp */
+            /* Mostly real operations; a new name (symlink, hard link)
+             * either one of the run's own in /tmp or random bytes - in
+             * the working folder at worst, like any other create, and
+             * removed at the end with what else the run left there. */
+            if (below(2) == 0)
+                a[0] = below(LINK_OP_COUNT + 1);
+            if ((a[0] == LINK_SYMLINK || a[0] == LINK_HARD) && below(2) == 0) {
+                static const char *const own[] = { "/tmp/fzl", "/tmp/fz1", "/tmp/fz" };
+                a[2] = (uint64_t)own[below(3)];
+            }
+            if (a[0] == LINK_HARD && below(2) == 0)
+                a[1] = (uint64_t)"/tmp/fz";
+            break;
         case SYS_MEMORY:         shape_memory(a); break;
         case SYS_AUDIO:          shape_audio(a); break;
         case SYS_MEMORY_UNMAP:                       /* the old call: same rule */
@@ -578,7 +599,7 @@ int main(int argc, char **argv)
     /* Files or folders, perhaps chmod'ed to nothing, perhaps nested (a
      * relative mkdir after a chdir into one of them): whole trees. */
     static const char *const made[] = {
-        "/tmp/fzdir", "/tmp/fz", "/tmp/fz1", "/tmp/fz_relative",
+        "/tmp/fzdir", "/tmp/fz", "/tmp/fz1", "/tmp/fz_relative", "/tmp/fzl",
     };
     for (size_t i = 0; i < sizeof made / sizeof made[0]; i++)
         remove_tree(made[i], 0);

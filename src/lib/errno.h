@@ -52,6 +52,8 @@ static inline const char *error_name(int err)
     case ESPIPE: return "can't seek";
     case EROFS:  return "read-only";
     case ENOTEMPTY: return "directory not empty";
+    case ELOOP:  return "too many symbolic links (a loop?)";
+    case EMLINK: return "too many names (links)";
     case ENODEV: return "no such device";
     case ERANGE: return "out of range";
     case ENOSYS: return "not supported";

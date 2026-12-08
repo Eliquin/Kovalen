@@ -18,10 +18,13 @@
 #define FILE_APPEND     (1u << 4)   /* every write goes to the end           */
 #define FILE_EXCLUSIVE  (1u << 5)   /* with FILE_CREATE: fail if it exists   */
 #define FILE_DIRECTORY  (1u << 6)   /* it must be a directory (to list it)   */
-#define FILE_OPEN_FLAGS 0x7Fu
+#define FILE_NOFOLLOW   (1u << 7)   /* fail with -ELOOP if the last part of
+                                     * the path is a symbolic link           */
+#define FILE_OPEN_FLAGS 0xFFu
 
 #define FILE_TYPE_FILE  1
 #define FILE_TYPE_DIR   2
+#define FILE_TYPE_LINK  3           /* a symbolic link (see LINKS below)     */
 
 #define FILE_ATTR_READ_ONLY (1u << 0)
 #define FILE_ATTR_HIDDEN    (1u << 1)
@@ -66,6 +69,33 @@
 #define FILE_MODE_ALL_W     0222u
 #define FILE_MODE_BITS      01777u      /* everything chmod may set       */
 
+/*
+ * LINKS (SYS_LINK, abi/syscall.h). A SYMBOLIC LINK is a small entry that
+ * holds the text of another path, its TARGET. Using the link uses what
+ * the target names: a relative target ("../a") counts from the folder the
+ * link is in, an absolute one from "/". At most LINK_FOLLOW_MAX links are
+ * followed in one path (-ELOOP after that: a loop). The last part of a
+ * path is followed, except by FILE_NOFOLLOW, LINK_LSTAT, LINK_READ,
+ * deleting and renaming - those act on the link itself. A link's own
+ * mode is always 0777: what counts is the target's. chmod and chown
+ * follow the link.
+ *
+ * In a sticky folder anyone can write (like /tmp), a link is followed
+ * only if it belongs to whoever follows it or to the folder's owner -
+ * someone else's link there can't send you (or root) somewhere you did
+ * not mean to go (-EACCES; Linux's "protected symlinks").
+ *
+ * A HARD LINK is a second name for the same file: same contents, same
+ * owner and mode, kept until its last name is deleted. Only for files,
+ * never folders (-EPERM), on the same file system (-EXDEV), and only of a
+ * file you own or may both read and write (-EPERM; Linux's "protected
+ * hardlinks"). struct file_info's `links` counts the names.
+ *
+ * A file system that can't store links (FAT32, exFAT, NTFS, the boot
+ * image) refuses to make them: -EPERM.
+ */
+#define LINK_FOLLOW_MAX 40
+
 #define SEEK_SET 0                  /* from the start                        */
 #define SEEK_CUR 1                  /* from the current position             */
 #define SEEK_END 2                  /* from the end                          */
@@ -79,7 +109,8 @@ struct file_info {
     uint32_t mode;                  /* FILE_MODE_* bits                      */
     uint32_t uid;                   /* owner                                 */
     uint32_t gid;                   /* group                                 */
-    uint32_t reserved;
+    uint32_t links;                 /* how many names it has (hard links);
+                                     * 1 on file systems without them     */
 };
 
 struct file_entry {                 /* one directory entry                   */

@@ -1206,6 +1206,118 @@ static void test_file_locks(void)
     file_delete(path);
 }
 
+/* SYS_LINK (abi/syscall.h, abi/file.h's LINKS): every argument of every
+ * operation, in /tmp. */
+static void test_links(void)
+{
+    static const char *const names[] = { "/tmp/sclink", "/tmp/schard", "/tmp/scloop",
+                                         "/tmp/scfile" };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        file_delete(names[i]);
+    dir_delete("/tmp/scdir");
+    int h = file_open("/tmp/scfile", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    EXPECT(h >= 0, 1);
+    if (h >= 0)
+        handle_close(h);
+    EXPECT(dir_create("/tmp/scdir"), 0);
+    char buffer[FILE_PATH_MAX];
+    static char long_text[FILE_PATH_MAX + 40];
+    memset(long_text, 'l', sizeof long_text - 1);
+    struct file_info info;
+
+    /* Operations that don't exist. */
+    EXPECT(syscall5(SYS_LINK, LINK_OP_COUNT, 0, 0, 0, 0), -EINVAL);
+    EXPECT(syscall5(SYS_LINK, (uint64_t)-1, 0, 0, 0, 0), -EINVAL);
+    EXPECT(syscall5(SYS_LINK, 1ull << 32, 0, 0, 0, 0), -EINVAL);
+
+    /* LINK_SYMLINK (target, path). */
+    EXPECT(file_symlink(NULL, "/tmp/sclink"), -EFAULT);
+    EXPECT(file_symlink((const char *)KERNEL_ADDRESS, "/tmp/sclink"), -EFAULT);
+    EXPECT(file_symlink((const char *)NONCANONICAL, "/tmp/sclink"), -EFAULT);
+    EXPECT(file_symlink("", "/tmp/sclink"), -EINVAL);
+    EXPECT(file_symlink(long_text, "/tmp/sclink"), -ENAMETOOLONG);
+    EXPECT(file_symlink("scfile", NULL), -EFAULT);
+    EXPECT(file_symlink("scfile", (const char *)UNMAPPED), -EFAULT);
+    EXPECT(file_symlink("scfile", ""), -EINVAL);
+    EXPECT(file_symlink("scfile", long_text), -ENAMETOOLONG);
+    EXPECT(syscall5(SYS_LINK, LINK_SYMLINK, (uint64_t)"scfile", (uint64_t)"/tmp/sclink", 1, 0),
+           -EINVAL);
+    EXPECT(syscall5(SYS_LINK, LINK_SYMLINK, (uint64_t)"scfile", (uint64_t)"/tmp/sclink", 0, 1),
+           -EINVAL);
+    EXPECT(file_symlink("x", "/bin/sclink"), -EROFS);
+    EXPECT(file_symlink("x", "/tmp/nosuchdir/sclink"), -ENOENT);
+    EXPECT(file_symlink("x", "/tmp/scfile"), -EEXIST);
+    EXPECT(file_symlink("x", "/tmp"), -EEXIST);
+    EXPECT(file_symlink("scfile", "/tmp/sclink"), 0);
+    EXPECT(file_symlink("scfile", "/tmp/sclink"), -EEXIST);
+
+    /* LINK_READ (path, buffer, capacity). */
+    EXPECT(file_readlink("/tmp/sclink", buffer, sizeof buffer), 6);
+    EXPECT(strcmp(buffer, "scfile"), 0);
+    EXPECT(file_readlink("/tmp/sclink", buffer, 7), 6);
+    EXPECT(file_readlink("/tmp/sclink", buffer, 6), -ERANGE);
+    EXPECT(file_readlink("/tmp/sclink", buffer, 0), -EINVAL);
+    EXPECT(file_readlink("/tmp/sclink", NULL, 64), -EFAULT);
+    EXPECT(file_readlink("/tmp/sclink", (char *)KERNEL_ADDRESS, 64), -EFAULT);
+    EXPECT(file_readlink("/tmp/sclink", (char *)0x400000, 64), -EFAULT);  /* read-only */
+    EXPECT(file_readlink((const char *)KERNEL_ADDRESS, buffer, 64), -EFAULT);
+    EXPECT(file_readlink(long_text, buffer, 64), -ENAMETOOLONG);
+    EXPECT(file_readlink("/tmp/scfile", buffer, 64), -EINVAL);           /* not a link */
+    EXPECT(file_readlink("/bin/hello", buffer, 64), -EINVAL);
+    EXPECT(file_readlink("/tmp/nothing", buffer, 64), -ENOENT);
+    EXPECT(syscall5(SYS_LINK, LINK_READ, (uint64_t)"/tmp/sclink", (uint64_t)buffer, 64, 1),
+           -EINVAL);
+
+    /* LINK_LSTAT (path, out). */
+    EXPECT(file_lstat("/tmp/sclink", &info), 0);
+    EXPECT(info.type, FILE_TYPE_LINK);
+    EXPECT(info.size, 6);
+    EXPECT(info.mode, 0777);
+    EXPECT(file_stat("/tmp/sclink", &info), 0);
+    EXPECT(info.type, FILE_TYPE_FILE);
+    EXPECT(file_lstat("/tmp/sclink", NULL), -EFAULT);
+    EXPECT(file_lstat("/tmp/sclink", (struct file_info *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(file_lstat("/tmp/sclink", (struct file_info *)0x400000), -EFAULT);
+    EXPECT(file_lstat(NULL, &info), -EFAULT);
+    EXPECT(file_lstat("/tmp/nothing", &info), -ENOENT);
+    EXPECT(syscall5(SYS_LINK, LINK_LSTAT, (uint64_t)"/tmp/sclink", (uint64_t)&info, 1, 0),
+           -EINVAL);
+    EXPECT(syscall5(SYS_LINK, LINK_LSTAT, (uint64_t)"/tmp/sclink", (uint64_t)&info, 0, 1),
+           -EINVAL);
+
+    /* LINK_HARD (existing, path). */
+    EXPECT(file_link(NULL, "/tmp/schard"), -EFAULT);
+    EXPECT(file_link((const char *)KERNEL_ADDRESS, "/tmp/schard"), -EFAULT);
+    EXPECT(file_link("/tmp/scfile", NULL), -EFAULT);
+    EXPECT(file_link("/tmp/scfile", (const char *)UNMAPPED), -EFAULT);
+    EXPECT(file_link("/tmp/scfile", ""), -EINVAL);
+    EXPECT(file_link("/tmp/nothing", "/tmp/schard"), -ENOENT);
+    EXPECT(file_link("/tmp/scdir", "/tmp/schard"), -EPERM);              /* a folder */
+    EXPECT(file_link("/tmp", "/tmp/schard"), -EPERM);
+    EXPECT(file_link("/bin/hello", "/tmp/schard"), -EXDEV);
+    EXPECT(file_link("/tmp/scfile", "/tmp/sclink"), -EEXIST);
+    EXPECT(file_link("/tmp/scfile", "/tmp/nosuchdir/schard"), -ENOENT);
+    EXPECT(syscall5(SYS_LINK, LINK_HARD, (uint64_t)"/tmp/scfile", (uint64_t)"/tmp/schard", 1, 0),
+           -EINVAL);
+    EXPECT(syscall5(SYS_LINK, LINK_HARD, (uint64_t)"/tmp/scfile", (uint64_t)"/tmp/schard", 0, 1),
+           -EINVAL);
+    EXPECT(file_link("/tmp/sclink", "/tmp/schard"), 0);     /* the link's file */
+    EXPECT(file_stat("/tmp/schard", &info), 0);
+    EXPECT(info.type, FILE_TYPE_FILE);
+    EXPECT(info.links, 2);
+
+    /* Opening: FILE_NOFOLLOW, and a loop. */
+    EXPECT(file_open("/tmp/sclink", FILE_READ | FILE_NOFOLLOW), -ELOOP);
+    EXPECT(file_symlink("scloop", "/tmp/scloop"), 0);
+    EXPECT(file_open("/tmp/scloop", FILE_READ), -ELOOP);
+    EXPECT(file_stat("/tmp/scloop", &info), -ELOOP);
+    EXPECT(file_open("/tmp/scloop", FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE), -EEXIST);
+
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        EXPECT(file_delete(names[i]), 0);
+    EXPECT(dir_delete("/tmp/scdir"), 0);
+}
+
 int main(int argc, char **argv)
 {
     /* `syscalltest end PID`: end that program with SYS_PROCESS_END and
@@ -1269,6 +1381,7 @@ int main(int argc, char **argv)
     test_hwinfo();
     test_audio_streams();
     test_file_locks();
+    test_links();
     printf("syscalltest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures;
 }

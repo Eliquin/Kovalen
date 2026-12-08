@@ -191,7 +191,7 @@ never reused, even if its call is removed.
 | 82 | `SYS_PROCESS` - process handles, service groups, spawning for services (`src/abi/process.h`, docs/SERVICES.md) | in use |
 | 83 | `SYS_INIT` - the calls only process 1 (initk) may make (`src/abi/process.h`) | in use |
 | 84 | `SYS_SESSION` - what the session manager (sessionk) asks the kernel (`src/abi/session.h`) | in use |
-| 85 | `SYS_LINK` - symbolic and hard links: create a symbolic link, read one, create a hard link, stat without following (`src/abi/file.h`; Stage F step 1, December 2026) | reserved |
+| 85 | `SYS_LINK` - symbolic and hard links: create a symbolic link, read one, create a hard link, stat without following (`src/abi/file.h`, `src/fs/vfs.c`; Stage F step 1, December 2026) | in use |
 | 86 | `SYS_LOCK` - advisory file locks: whole-file shared/exclusive and byte ranges, held by an open file, waiting with a timeout (`src/abi/file.h`, `src/fs/lock.c`; Stage F step 1, December 2026) | in use |
 | 87+ | free - reserve here first | |
 
@@ -629,6 +629,16 @@ read-only for good**: writing it safely is the riskiest work there is
 permission model doesn't fit Kovalen's. FAT32 stays for the boot stick
 and old drives. A file system designed from scratch for Kovalen is not
 planned while ext4 serves.
+
+**Links (Stage F step 1, December 2026).** The VFS has symbolic and
+hard links, ready for ext4: `SYS_LINK` (make a symbolic link, read
+one, make a hard link, stat without following), `FILE_NOFOLLOW`, and
+a link count in `struct file_info`. The VFS follows links part by
+part, at most 40 per path (`-ELOOP`), and every check (permissions,
+private homes, the security store, which programs may run) judges the
+real path. Protected symbolic and hard links work as on Linux. Only
+the RAM file system has links now; FAT, exFAT, NTFS and the boot file
+system have none (`-EPERM`). ext4 gets them when it comes.
 
 ### Real hardware checkpoints
 

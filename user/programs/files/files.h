@@ -547,6 +547,9 @@ int  properties_main(const char *path);
 /* ============================================================ selftest.c */
 
 int  files_selftest(void);
+/* `files --selftest-links FOLDER`: copying a tree with symbolic links onto
+ * a FAT volume's folder skips them (kernel test src/fs/link_test.c). */
+int  files_selftest_links(const char *fat);
 /* `files --selftest-crash LOG`: crashes on purpose (the self-test checks
  * the crash guard's line). */
 int  files_selftest_crash(const char *log);

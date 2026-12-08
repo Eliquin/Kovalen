@@ -822,6 +822,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_SESSION]         = session_syscall,     /* session/session.c */
     [SYS_LOCK]            = sys_lock,            /* proc/syscall_lock.c */
     [SYS_INIT]            = sys_init,            /* proc/syscall_process.c */
+    [SYS_LINK]            = sys_link,            /* proc/syscall_file.c */
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

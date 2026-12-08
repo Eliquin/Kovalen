@@ -4,18 +4,31 @@
  * Used for "/" (which only holds the mount points) and "/tmp" (scratch
  * space for programs). Everything is gone after a reboot.
  *
- * Each file or directory is a ram_node in a tree. A file's contents are
- * kept in whole pages of RAM: page n holds bytes n*4096 .. n*4096+4095.
- * A page is only allocated when written to; a "hole" (never written) reads
- * as zeros. The page array grows as the file does.
+ * NAMES AND FILES. A ram_node is a NAME in a folder (its place in the
+ * tree); a ram_inode is the FILE itself: its contents, size, times,
+ * owner and mode. A file may have several names (hard links, vfs_link):
+ * several ram_nodes pointing to one ram_inode, which counts them
+ * (`links`). A folder and a symbolic link always have exactly one. An open
+ * file holds the inode (struct vfs_file's node), so every name of a file
+ * is the same file to the VFS: the same entry in the write-access table,
+ * the same page cache, and "open, so it can't be deleted" (-EBUSY) through
+ * any name. The inode is freed when its last name and its last open are
+ * gone.
+ *
+ * A file's contents are kept in whole pages of RAM: page n holds bytes
+ * n*4096 .. n*4096+4095. A page is only allocated when written to; a
+ * "hole" (never written) reads as zeros. The page array grows as the file
+ * does. A symbolic link keeps its target text instead (abi/file.h).
  *
  * Memory is RAM, so the filesystem is "full" when RAM runs low: it never
  * takes the last few MiB, which the kernel needs to keep running.
  *
- * Every node has an owner, a group and a mode, like on any Unix
+ * Every file has an owner, a group and a mode, like on any Unix
  * filesystem: a new one belongs to whoever created it (cred_current()),
- * with mode 0644 (files) or 0755 (directories); chmod and chown change
- * them. The VFS does the checking (vfs.c); here they are only kept.
+ * with mode 0644 (files), 0755 (directories) or 0777 (links); chmod and
+ * chown change them. The VFS does the checking (vfs.c); here they are
+ * only kept. The VFS also does all link FOLLOWING: here a link is a leaf,
+ * walking through it is -ENOTDIR and opening it -ELOOP.
  */
 #include "fs/vfs.h"
 #include "proc/cred.h"
@@ -29,21 +42,31 @@
 
 #define RESERVE_PAGES  1024          /* never use the last 4 MiB of RAM */
 #define MAX_FILE_SIZE  (1ull << 32)  /* like FAT32: up to 4 GiB        */
+#define MAX_LINKS      65000         /* names one file may have        */
 
-struct ram_node {
-    char              name[FILE_NAME_MAX];
+struct ram_node;
+
+struct ram_inode {
     uint32_t          type;
-    struct ram_node  *parent;
-    struct list_node  children;          /* directories                 */
-    struct list_node  sibling;           /* in parent->children         */
     phys_addr_t      *pages;             /* files: page array           */
     size_t            page_slots;
-    uint64_t          size;
+    uint64_t          size;              /* files: bytes; links: target */
+    char             *target;            /* links: the target text      */
+    struct ram_node  *dir;               /* folders: their (one) name   */
     int64_t           created, modified;
     uint32_t          open_count;
+    uint32_t          links;             /* names (ram_nodes) it has    */
     /* Permissions (abi/file.h): kept exactly, as Unix filesystems do. */
     uint32_t          mode;
     uint32_t          uid, gid;
+};
+
+struct ram_node {
+    char              name[FILE_NAME_MAX];
+    struct ram_node  *parent;
+    struct list_node  children;          /* folders                     */
+    struct list_node  sibling;           /* in parent->children         */
+    struct ram_inode *inode;
 };
 
 struct ramfs {
@@ -60,7 +83,7 @@ static bool hidden(const struct ramfs *r, const struct ram_node *dir, const stru
     if (!r->private_root || dir != r->root)
         return false;
     struct cred me = cred_current();
-    return !cred_is_root(&me) && me.uid != c->uid;
+    return !cred_is_root(&me) && me.uid != c->inode->uid;
 }
 
 static int64_t now(void)
@@ -69,29 +92,47 @@ static int64_t now(void)
     return time_now(&t) ? t : 0;
 }
 
-static struct ram_node *new_node(const char *name, uint32_t type, struct ram_node *parent)
+/* A new name in `parent` (NULL: the root) for `inode`. */
+static struct ram_node *new_name(const char *name, struct ram_inode *inode,
+                                 struct ram_node *parent)
 {
     struct ram_node *n = kzalloc(sizeof *n);
     if (n == NULL)
         return NULL;
     strlcpy(n->name, name, sizeof n->name);
-    n->type = type;
     n->parent = parent;
+    n->inode = inode;
     list_init(&n->children);
     list_node_init(&n->sibling);
-    n->created = n->modified = now();
-    struct cred c = cred_current();
-    n->uid = c.uid;
-    n->gid = c.gid;
-    n->mode = type == FILE_TYPE_DIR ? 0755u : 0644u;
+    inode->links++;
+    if (inode->type == FILE_TYPE_DIR)
+        inode->dir = n;
     if (parent != NULL) {
         list_push_back(&parent->children, &n->sibling);
-        parent->modified = n->modified;
+        parent->inode->modified = now();
     }
     return n;
 }
 
-static void free_pages_from(struct ramfs *r, struct ram_node *n, size_t first_page)
+/* A new file, folder or link, owned by the caller, under the name `name`. */
+static struct ram_node *new_node(const char *name, uint32_t type, struct ram_node *parent)
+{
+    struct ram_inode *inode = kzalloc(sizeof *inode);
+    if (inode == NULL)
+        return NULL;
+    inode->type = type;
+    inode->created = inode->modified = now();
+    struct cred c = cred_current();
+    inode->uid = c.uid;
+    inode->gid = c.gid;
+    inode->mode = type == FILE_TYPE_DIR ? 0755u : type == FILE_TYPE_LINK ? 0777u : 0644u;
+    struct ram_node *n = new_name(name, inode, parent);
+    if (n == NULL)
+        kfree(inode);
+    return n;
+}
+
+static void free_pages_from(struct ramfs *r, struct ram_inode *n, size_t first_page)
 {
     for (size_t i = first_page; i < n->page_slots; i++) {
         if (n->pages[i] != PHYS_NULL) {
@@ -102,13 +143,30 @@ static void free_pages_from(struct ramfs *r, struct ram_node *n, size_t first_pa
     }
 }
 
+/* Free the inode if nothing holds it any more: no name, no open. */
+static void inode_maybe_free(struct ramfs *r, struct ram_inode *inode)
+{
+    if (inode->links > 0 || inode->open_count > 0)
+        return;
+    free_pages_from(r, inode, 0);
+    kfree(inode->pages);
+    kfree(inode->target);
+    kfree(inode);
+}
+
+/* Remove the name `n` (out of its folder) and free it; its inode goes
+ * when that was its last name and nobody has it open. */
 static void free_node(struct ramfs *r, struct ram_node *n)
 {
-    free_pages_from(r, n, 0);
-    kfree(n->pages);
+    struct ram_inode *inode = n->inode;
     if (list_node_linked(&n->sibling))
         list_remove(&n->sibling);
+    KASSERT(inode->links > 0);
+    inode->links--;
+    if (inode->dir == n)
+        inode->dir = NULL;
     kfree(n);
+    inode_maybe_free(r, inode);
 }
 
 static struct ram_node *child(struct ram_node *dir, const char *name, size_t length)
@@ -124,7 +182,8 @@ static struct ram_node *child(struct ram_node *dir, const char *name, size_t len
 /*
  * Walk a relative path. Returns the node, or NULL with *error. With
  * `parent_out`, the last component is not looked up: *parent_out gets its
- * directory and *name_out points to it in `path`.
+ * directory and *name_out points to it in `path`. A link on the way is
+ * not a folder (-ENOTDIR): following it is the VFS's job.
  */
 static struct ram_node *walk(struct ramfs *r, const char *path, struct ram_node **parent_out,
                              const char **name_out, int *error)
@@ -135,7 +194,7 @@ static struct ram_node *walk(struct ramfs *r, const char *path, struct ram_node 
         const char *end = p;
         while (*end && *end != '/')
             end++;
-        if (n->type != FILE_TYPE_DIR) {
+        if (n->inode->type != FILE_TYPE_DIR) {
             *error = -ENOTDIR;
             return NULL;
         }
@@ -161,6 +220,26 @@ static struct ram_node *walk(struct ramfs *r, const char *path, struct ram_node 
 
 static struct ramfs *ramfs_of(struct filesystem *fs) { return fs->data; }
 
+/*
+ * The folder and the (new) name for creating `path`: -EEXIST if the name
+ * is taken - or -EACCES if it is taken but hidden from the caller (a
+ * private root): creating it again would put two entries of one name side
+ * by side, and saying "exists" would tell what is hidden.
+ */
+static int place_for(struct ramfs *r, const char *path, struct ram_node **parent_out,
+                     const char **name_out)
+{
+    int err;
+    if (walk(r, path, parent_out, name_out, &err) == NULL)
+        return err;
+    if (strlen(*name_out) >= FILE_NAME_MAX)
+        return -ENAMETOOLONG;
+    struct ram_node *there = child(*parent_out, *name_out, strlen(*name_out));
+    if (there != NULL)
+        return hidden(r, *parent_out, there) ? -EACCES : -EEXIST;
+    return 0;
+}
+
 /* ------------------------------------------------------------ open files -- */
 
 static int ramfs_open(struct filesystem *fs, const char *path, unsigned flags,
@@ -172,15 +251,9 @@ static int ramfs_open(struct filesystem *fs, const char *path, unsigned flags,
     if (n == NULL && err == -ENOENT && (flags & FILE_CREATE)) {
         struct ram_node *parent;
         const char *name;
-        if (walk(r, path, &parent, &name, &err) == NULL)
-            return err;
-        if (strlen(name) >= FILE_NAME_MAX)
-            return -ENAMETOOLONG;
-        /* "Not found" may only mean "hidden from you" (a private root):
-         * creating it again would put two entries of one name side by
-         * side. Refused like any other place that isn't yours. */
-        if (child(parent, name, strlen(name)) != NULL)
-            return -EACCES;
+        err = place_for(r, path, &parent, &name);
+        if (err < 0)
+            return err == -EEXIST ? -EACCES : err;   /* there: only hidden */
         n = new_node(name, FILE_TYPE_FILE, parent);
         if (n == NULL)
             return -ENOMEM;
@@ -189,32 +262,36 @@ static int ramfs_open(struct filesystem *fs, const char *path, unsigned flags,
     } else if ((flags & FILE_EXCLUSIVE) && (flags & FILE_CREATE)) {
         return -EEXIST;
     }
-    if ((flags & FILE_TRUNCATE) && n->type == FILE_TYPE_FILE) {
-        file->node = n;
-        file->type = n->type;
+    struct ram_inode *inode = n->inode;
+    if (inode->type == FILE_TYPE_LINK)
+        return -ELOOP;                      /* the VFS follows links, not us */
+    if ((flags & FILE_TRUNCATE) && inode->type == FILE_TYPE_FILE) {
+        file->node = inode;
+        file->type = inode->type;
         int busy = vfs_take_write_access(file);
         if (busy < 0)
             return busy;
-        free_pages_from(r, n, 0);
-        n->size = 0;
-        n->modified = now();
+        free_pages_from(r, inode, 0);
+        inode->size = 0;
+        inode->modified = now();
     }
-    n->open_count++;
-    file->node = n;
-    file->type = n->type;
+    inode->open_count++;
+    file->node = inode;
+    file->type = inode->type;
     return 0;
 }
 
 static void ramfs_close(struct vfs_file *file)
 {
-    struct ram_node *n = file->node;
+    struct ram_inode *n = file->node;
     KASSERT(n->open_count > 0);
     n->open_count--;
+    inode_maybe_free(ramfs_of(file->fs), n);
 }
 
 static long ramfs_read(struct vfs_file *file, uint64_t offset, void *buffer, size_t size)
 {
-    struct ram_node *n = file->node;
+    struct ram_inode *n = file->node;
     if (offset >= n->size)
         return 0;
     if (size > n->size - offset)
@@ -247,7 +324,7 @@ static long ramfs_write(struct vfs_file *file, uint64_t offset, const void *buff
                         size_t size)
 {
     struct ramfs *r = ramfs_of(file->fs);
-    struct ram_node *n = file->node;
+    struct ram_inode *n = file->node;
     if (offset >= MAX_FILE_SIZE)
         return -EFBIG;
     if (size > MAX_FILE_SIZE - offset)
@@ -296,7 +373,7 @@ static long ramfs_write(struct vfs_file *file, uint64_t offset, const void *buff
 static int ramfs_truncate(struct vfs_file *file, uint64_t size)
 {
     struct ramfs *r = ramfs_of(file->fs);
-    struct ram_node *n = file->node;
+    struct ram_inode *n = file->node;
     if (size > MAX_FILE_SIZE)
         return -EFBIG;
     if (size < n->size) {
@@ -314,22 +391,25 @@ static int ramfs_truncate(struct vfs_file *file, uint64_t size)
     return 0;
 }
 
-static void fill_info(const struct ram_node *n, struct file_info *out)
+static void fill_info(const struct ram_inode *n, struct file_info *out)
 {
     out->type = n->type;
     out->attributes = 0;
-    out->size = n->type == FILE_TYPE_FILE ? n->size : 0;
+    out->size = n->type == FILE_TYPE_DIR ? 0 : n->size;
     out->modified = n->modified;
     out->created = n->created;
     out->mode = n->mode;
     out->uid = n->uid;
     out->gid = n->gid;
-    out->reserved = 0;
+    out->links = n->links;
 }
 
 static int ramfs_readdir(struct vfs_file *file, uint64_t *cookie, struct file_entry *out)
 {
-    struct ram_node *dir = file->node;
+    struct ram_inode *inode = file->node;
+    struct ram_node *dir = inode->dir;
+    if (dir == NULL)
+        return 0;                   /* (deleted while open: can't happen, -EBUSY) */
     uint64_t index = 0;
     list_for_each(node, &dir->children) {
         if (index++ < *cookie)
@@ -340,7 +420,7 @@ static int ramfs_readdir(struct vfs_file *file, uint64_t *cookie, struct file_en
             continue;
         strlcpy(out->name, c->name, sizeof out->name);
         struct file_info info;
-        fill_info(c, &info);
+        fill_info(c->inode, &info);
         out->type = info.type;
         out->attributes = 0;
         out->size = info.size;
@@ -368,7 +448,7 @@ static int ramfs_stat(struct filesystem *fs, const char *path, struct file_info 
     struct ram_node *n = walk(ramfs_of(fs), path, NULL, NULL, &err);
     if (n == NULL)
         return err;
-    fill_info(n, out);
+    fill_info(n->inode, out);
     return 0;
 }
 
@@ -376,39 +456,40 @@ static int ramfs_mkdir(struct filesystem *fs, const char *path)
 {
     struct ram_node *parent;
     const char *name;
-    int err;
-    if (walk(ramfs_of(fs), path, &parent, &name, &err) == NULL)
+    int err = place_for(ramfs_of(fs), path, &parent, &name);
+    if (err < 0)
         return err;
-    if (child(parent, name, strlen(name)) != NULL)
-        return -EEXIST;
     return new_node(name, FILE_TYPE_DIR, parent) ? 0 : -ENOMEM;
 }
 
-static int remove_node(struct filesystem *fs, const char *path, uint32_t type)
+/* Delete a name: a file's or a link's (unlink), or an empty folder's. */
+static int remove_node(struct filesystem *fs, const char *path, bool folder)
 {
     int err;
     struct ram_node *n = walk(ramfs_of(fs), path, NULL, NULL, &err);
     if (n == NULL)
         return err;
-    if (n->type != type)
-        return type == FILE_TYPE_DIR ? -ENOTDIR : -EISDIR;
-    if (n->open_count > 0)
+    struct ram_inode *inode = n->inode;
+    if (folder != (inode->type == FILE_TYPE_DIR))
+        return folder ? -ENOTDIR : -EISDIR;
+    /* Open through this name or any other (one inode): busy. */
+    if (inode->open_count > 0)
         return -EBUSY;
-    if (type == FILE_TYPE_DIR && !list_empty(&n->children))
+    if (folder && !list_empty(&n->children))
         return -ENOTEMPTY;
-    n->parent->modified = now();
+    n->parent->inode->modified = now();
     free_node(ramfs_of(fs), n);
     return 0;
 }
 
 static int ramfs_unlink(struct filesystem *fs, const char *path)
 {
-    return remove_node(fs, path, FILE_TYPE_FILE);
+    return remove_node(fs, path, false);
 }
 
 static int ramfs_rmdir(struct filesystem *fs, const char *path)
 {
-    return remove_node(fs, path, FILE_TYPE_DIR);
+    return remove_node(fs, path, true);
 }
 
 static int ramfs_rename(struct filesystem *fs, const char *from, const char *to)
@@ -418,21 +499,78 @@ static int ramfs_rename(struct filesystem *fs, const char *from, const char *to)
     struct ram_node *n = walk(r, from, NULL, NULL, &err);
     if (n == NULL)
         return err;
-    if (n->open_count > 0)
+    if (n->inode->open_count > 0)
         return -EBUSY;
     struct ram_node *parent;
     const char *name;
-    if (walk(r, to, &parent, &name, &err) == NULL)
+    err = place_for(r, to, &parent, &name);
+    if (err < 0)
         return err;
-    if (child(parent, name, strlen(name)) != NULL)
-        return -EEXIST;
     list_remove(&n->sibling);
-    n->parent->modified = now();
+    n->parent->inode->modified = now();
     strlcpy(n->name, name, sizeof n->name);
     n->parent = parent;
     list_push_back(&parent->children, &n->sibling);
-    parent->modified = now();
+    parent->inode->modified = now();
     return 0;
+}
+
+static int ramfs_symlink(struct filesystem *fs, const char *path, const char *target)
+{
+    struct ram_node *parent;
+    const char *name;
+    int err = place_for(ramfs_of(fs), path, &parent, &name);
+    if (err < 0)
+        return err;
+    size_t length = strnlen(target, FILE_PATH_MAX);
+    if (length == 0 || length >= FILE_PATH_MAX)
+        return -EINVAL;
+    char *copy = kmalloc(length + 1);
+    if (copy == NULL)
+        return -ENOMEM;
+    memcpy(copy, target, length + 1);
+    struct ram_node *n = new_node(name, FILE_TYPE_LINK, parent);
+    if (n == NULL) {
+        kfree(copy);
+        return -ENOMEM;
+    }
+    n->inode->target = copy;
+    n->inode->size = length;
+    return 0;
+}
+
+static int ramfs_readlink(struct filesystem *fs, const char *path, char *out, size_t size)
+{
+    int err;
+    struct ram_node *n = walk(ramfs_of(fs), path, NULL, NULL, &err);
+    if (n == NULL)
+        return err;
+    if (n->inode->type != FILE_TYPE_LINK)
+        return -EINVAL;
+    size_t length = (size_t)n->inode->size;
+    if (length + 1 > size)
+        return -ERANGE;
+    memcpy(out, n->inode->target, length + 1);
+    return (int)length;
+}
+
+static int ramfs_link(struct filesystem *fs, const char *existing, const char *path)
+{
+    struct ramfs *r = ramfs_of(fs);
+    int err;
+    struct ram_node *n = walk(r, existing, NULL, NULL, &err);
+    if (n == NULL)
+        return err;
+    if (n->inode->type != FILE_TYPE_FILE)
+        return -EPERM;                      /* never a folder (nor a link) */
+    if (n->inode->links >= MAX_LINKS)
+        return -EMLINK;
+    struct ram_node *parent;
+    const char *name;
+    err = place_for(r, path, &parent, &name);
+    if (err < 0)
+        return err;
+    return new_name(name, n->inode, parent) ? 0 : -ENOMEM;
 }
 
 static int ramfs_sync(struct filesystem *fs)
@@ -474,7 +612,9 @@ static int ramfs_chmod(struct filesystem *fs, const char *path, uint32_t mode)
     struct ram_node *n = walk(ramfs_of(fs), path, NULL, NULL, &err);
     if (n == NULL)
         return err;
-    n->mode = mode;
+    if (n->inode->type == FILE_TYPE_LINK)
+        return -ELOOP;                      /* a link's mode is always 0777 */
+    n->inode->mode = mode;
     return 0;
 }
 
@@ -484,8 +624,8 @@ static int ramfs_chown(struct filesystem *fs, const char *path, uint32_t uid, ui
     struct ram_node *n = walk(ramfs_of(fs), path, NULL, NULL, &err);
     if (n == NULL)
         return err;
-    n->uid = uid;
-    n->gid = gid;
+    n->inode->uid = uid;
+    n->inode->gid = gid;
     return 0;
 }
 
@@ -496,6 +636,7 @@ static const struct fs_ops ramfs_ops = {
     .rmdir = ramfs_rmdir, .rename = ramfs_rename, .sync = ramfs_sync,
     .statfs = ramfs_statfs, .unmount = ramfs_unmount,
     .chmod = ramfs_chmod, .chown = ramfs_chown,
+    .symlink = ramfs_symlink, .readlink = ramfs_readlink, .link = ramfs_link,
 };
 
 struct filesystem *ramfs_create(uint32_t uid, uint32_t gid, uint32_t mode)
@@ -506,12 +647,15 @@ struct filesystem *ramfs_create(uint32_t uid, uint32_t gid, uint32_t mode)
     if (fs == NULL || r == NULL || root == NULL) {
         kfree(fs);
         kfree(r);
-        kfree(root);
+        if (root != NULL) {
+            kfree(root->inode);
+            kfree(root);
+        }
         return NULL;
     }
-    root->uid = uid;
-    root->gid = gid;
-    root->mode = mode & FILE_MODE_BITS;
+    root->inode->uid = uid;
+    root->inode->gid = gid;
+    root->inode->mode = mode & FILE_MODE_BITS;
     r->root = root;
     vfs_filesystem_init(fs, &ramfs_ops, "ramfs", r);
     return fs;

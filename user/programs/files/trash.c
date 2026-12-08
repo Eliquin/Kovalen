@@ -127,7 +127,7 @@ int trash_put(const char *trash, const char *path, char *trashed_name, size_t na
         return -EINVAL;
     }
     struct file_info info;
-    err = file_stat(path, &info);
+    err = file_lstat(path, &info);
     if (err < 0) {
         report_failure(r, "find", path, err);
         return err;
@@ -173,7 +173,7 @@ int trash_put(const char *trash, const char *path, char *trashed_name, size_t na
          * a partial copy is in the Trash, it can stay there - its note
          * says where it belongs - but a note without anything to restore
          * would only confuse. */
-        if (file_stat(target, &info) < 0)
+        if (file_lstat(target, &info) < 0)
             file_delete(info_path);
         return err;
     }
@@ -249,7 +249,7 @@ int trash_restore(const char *trash, const char *name, char *restored,
         return -ENOENT;
     }
     struct file_info info;
-    err = file_stat(from, &info);
+    err = file_lstat(from, &info);
     if (err < 0) {
         report_failure(r, "find", from, err);
         return err;
@@ -288,7 +288,7 @@ int trash_erase(const char *trash, const char *name, struct op_report *r,
     }
     err = delete_tree(path, r, ctx);
     struct file_info info;
-    if (file_stat(path, &info) < 0)
+    if (file_lstat(path, &info) < 0)
         file_delete(info_path);         /* gone: its note goes too */
     return err;
 }
@@ -318,7 +318,7 @@ int trash_empty(const char *trash, struct op_report *r, struct op_context *ctx)
                 continue;
             snprintf(name, sizeof name, "%.*s", (int)(n - suffix), info_name);
             struct file_info info;
-            if (path_join(files, name, target) == 0 && file_stat(target, &info) < 0 &&
+            if (path_join(files, name, target) == 0 && file_lstat(target, &info) < 0 &&
                 path_join(infos, info_name, path) == 0)
                 file_delete(path);
         }

@@ -203,10 +203,28 @@ enum syscall_number {
     SYS_INIT            = 83, /* (uint32_t op = INIT_*, a, b, c)         -> see abi/process.h */
     /* What the session manager (sessionk) asks the kernel (abi/session.h). */
     SYS_SESSION         = 84, /* (uint32_t op = SESSION_*, a, b)         -> see abi/session.h */
+    /* Symbolic and hard links (abi/file.h, LINKS). */
+    SYS_LINK            = 85, /* (uint32_t op = LINK_*, a, b, c)         -> see below */
     /* Advisory file locks, held by an open file (abi/file.h, FILE LOCKS). */
     SYS_LOCK            = 86, /* (uint32_t op = FILE_LOCK_*, handle, struct file_lock *, timeout_ms) */
     SYS_COUNT
 };
+
+/* SYS_LINK operations. Paths are absolute or relative to the working
+ * folder; arguments a call does not use must be 0 (-EINVAL). */
+#define LINK_SYMLINK  0u    /* (target, path): make a symbolic link at path
+                             * holding the text `target` (not checked: it
+                             * may name nothing yet) -> 0                 */
+#define LINK_READ     1u    /* (path, char *buffer, size_t capacity): the
+                             * target text of the link at path, with a '\0'
+                             * -> its length; -EINVAL if path is not a
+                             * link, -ERANGE if capacity is too small     */
+#define LINK_HARD     2u    /* (existing, path): a second name for a file
+                             * (existing is followed if it is a link) -> 0 */
+#define LINK_LSTAT    3u    /* (path, struct file_info *out): like
+                             * SYS_FILE_STAT, but a link is described
+                             * itself, not followed                       */
+#define LINK_OP_COUNT 4u
 
 /* SYS_LOGIN. */
 #define LOGIN_INFO    0u
