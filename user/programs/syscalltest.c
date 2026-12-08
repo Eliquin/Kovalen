@@ -1318,6 +1318,49 @@ static void test_links(void)
     EXPECT(dir_delete("/tmp/scdir"), 0);
 }
 
+static volatile uintptr_t zero_address;     /* 0, hidden from the compiler */
+
+/* `syscalltest hold`: see main. */
+static int hold(const char *kind, const char *max_text, const char *how)
+{
+    int64_t max;
+    if (!parse_int(max_text, &max) || max < 0 || max > 64)
+        return 255;
+    /* The refusal must be the system-wide cap's error (K153). */
+    int expected = strcmp(kind, "shm") == 0 ? -ENOMEM :
+                   strcmp(kind, "terminal") == 0 ? -EAGAIN : -ENFILE;
+    int handles[64], got = 0, last = 0;
+    while (got < max) {
+        if (strcmp(kind, "shm") == 0)
+            last = shm_create(1024 * 1024);
+        else if (strcmp(kind, "terminal") == 0)
+            last = terminal_open(NULL);
+        else if (strcmp(kind, "audio") == 0)
+            last = audio_stream_open_simple(2, 48000);
+        else
+            return 255;
+        if (last < 0)
+            break;
+        handles[got++] = last;
+    }
+    printf("syscalltest hold: %d %s (%s%d)\n", got, kind, last < 0 ? "then " : "last ",
+           last);
+    if (last < 0 && last != expected)
+        return 254;
+    if (strcmp(how, "close") == 0) {
+        for (int i = 0; i < got; i++)
+            handle_close(handles[i]);
+    } else if (strcmp(how, "crash") == 0) {
+        return *(volatile int *)(uintptr_t)zero_address;
+    } else if (strcmp(how, "wait") == 0) {
+        for (;;)
+            sleep_ms(1000);
+    } else if (strcmp(how, "exit") != 0) {
+        return 255;
+    }
+    return got;
+}
+
 int main(int argc, char **argv)
 {
     /* `syscalltest end PID`: end that program with SYS_PROCESS_END and
@@ -1357,6 +1400,14 @@ int main(int argc, char **argv)
         int result = signal_send(pid, (int)sig);
         return result < 0 ? -result : 0;
     }
+    /* `syscalltest hold KIND MAX HOW`: open up to MAX shared memory
+     * objects of 1 MiB, terminals or audio streams (KIND shm, terminal,
+     * audio), stopping at the first refusal, then HOW: "close" them and
+     * exit, "exit" holding them, "crash" holding them, or "wait" until
+     * ended. The exit code is how many it got (255: bad arguments). The
+     * kernel's per-account limit tests (K153) run it as several accounts. */
+    if (argc == 5 && strcmp(argv[1], "hold") == 0)
+        return hold(argv[2], argv[3], argv[4]);
     /* `syscalltest taskman`: only the task manager's calls (the kernel's
      * task manager tests run this; the full run covers everything). */
     if (argc == 2 && strcmp(argv[1], "taskman") == 0) {

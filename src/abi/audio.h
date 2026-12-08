@@ -88,7 +88,9 @@
  * buffer_ms (0: AUDIO_STREAM_BUFFER_MS_DEFAULT; at most
  * AUDIO_STREAM_BUFFER_BYTES_MAX bytes, less if that is more), a volume and
  * flags. -EMFILE: the program has its streams or its handle table is
- * full; -ENFILE: AUDIO_STREAMS_MAX streams exist; -ENOMEM.
+ * full; -ENFILE: AUDIO_STREAMS_MAX streams exist, or this account
+ * (not root) has 16 (K153, proc/account_limits.h; its programs' AUDIO_PLAY
+ * streams count too); -ENOMEM.
  *   WRITE takes whole frames, as many as fit, and returns the bytes taken
  *       (0: the buffer is full). With AUDIO_WRITE_WAIT it waits until all
  *       are in (-EINTR if the program is being ended or a signal came,

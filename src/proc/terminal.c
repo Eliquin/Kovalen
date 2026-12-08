@@ -14,6 +14,7 @@
  */
 #include "proc/terminal.h"
 #include "proc/object.h"
+#include "proc/account_limits.h"
 #include "proc/process.h"
 #include "proc/uaccess.h"
 #include "abi/syscall.h"
@@ -31,10 +32,11 @@
 #include "shell/shell.h"
 #include "arch/x86_64/idt.h"
 
-/* At most this many terminal windows at once: each has a kernel thread
- * and 65 KiB of buffers, and a program must not be able to open them
- * without end. */
-#define TERMINALS_MAX 16
+/* At most TERMINALS_MAX terminal windows at once: each has a kernel
+ * thread and 65 KiB of buffers, and a program must not be able to open
+ * them without end. One account other than root may have
+ * ACCOUNT_TERMINALS_MAX of them, and all such accounts together leave
+ * TERMINALS_ROOT_RESERVE for root (K153, proc/account_limits.h). */
 
 /* Bytes of input taken per SYS_TERMINAL_WRITE (on the kernel stack). */
 #define WRITE_CHUNK 1024
@@ -60,10 +62,50 @@ struct terminal {
     int64_t           owner;            /* the window's program           */
     bool              hung_up;          /* the window let go              */
     bool              shell_done;       /* the shell ended                */
+    uint32_t          uid;              /* the account it is counted against */
 };
 
 static struct spinlock count_lock = SPINLOCK_INIT("terminal count");
-static unsigned terminal_count;
+static unsigned terminal_count;         /* all terminals                  */
+static unsigned others_count;           /* of them, accounts' but root's  */
+
+/* Count a new terminal for `uid`: false if the system has TERMINALS_MAX,
+ * or (not root) the others have all but the root reserve, or this account
+ * its share. */
+static bool count_take(uint32_t uid)
+{
+    bool root = uid == UID_ROOT;
+    uint64_t flags = spin_lock_irqsave(&count_lock);
+    bool ok = terminal_count < TERMINALS_MAX &&
+              (root || others_count < TERMINALS_MAX - TERMINALS_ROOT_RESERVE);
+    if (ok && !root)
+        ok = account_charge(uid, ACCOUNT_TERMINALS, 1);
+    if (ok) {
+        terminal_count++;
+        if (!root)
+            others_count++;
+    }
+    spin_unlock_irqrestore(&count_lock, flags);
+    return ok;
+}
+
+void terminal_counts(unsigned *all, unsigned *others)
+{
+    uint64_t flags = spin_lock_irqsave(&count_lock);
+    *all = terminal_count;
+    *others = others_count;
+    spin_unlock_irqrestore(&count_lock, flags);
+}
+
+static void count_give(uint32_t uid)
+{
+    uint64_t flags = spin_lock_irqsave(&count_lock);
+    terminal_count--;
+    if (uid != UID_ROOT)
+        others_count--;
+    account_release(uid, ACCOUNT_TERMINALS, 1);
+    spin_unlock_irqrestore(&count_lock, flags);
+}
 
 /* ------------------------------------------------------------- rings -- */
 
@@ -92,11 +134,10 @@ static size_t in_room(const struct terminal *t)
 static void terminal_destroy(struct kobject *object)
 {
     struct terminal *t = (struct terminal *)object;
+    uint32_t uid = t->uid;
     kfree(t->output);
     kfree(t);
-    uint64_t flags = spin_lock_irqsave(&count_lock);
-    terminal_count--;
-    spin_unlock_irqrestore(&count_lock, flags);
+    count_give(uid);
 }
 
 /* The window closed its handle (or ended): hang up. Everyone waiting
@@ -388,12 +429,10 @@ int64_t sys_terminal_open(uint64_t cwd_address, uint64_t a2, uint64_t a3, uint64
             strlcpy(start->cwd, "/", sizeof start->cwd);
     }
 
-    uint64_t flags = spin_lock_irqsave(&count_lock);
-    bool full = terminal_count >= TERMINALS_MAX;
-    if (!full)
-        terminal_count++;
-    spin_unlock_irqrestore(&count_lock, flags);
-    if (full) {
+    /* Counted against the account it runs as (the shell takes the
+     * caller's credentials). */
+    uint32_t uid = process_cred(self).uid;
+    if (!count_take(uid)) {
         kfree(start);
         return -EAGAIN;
     }
@@ -404,9 +443,7 @@ int64_t sys_terminal_open(uint64_t cwd_address, uint64_t a2, uint64_t a3, uint64
         kfree(t);
         kfree(output);
         kfree(start);
-        flags = spin_lock_irqsave(&count_lock);
-        terminal_count--;
-        spin_unlock_irqrestore(&count_lock, flags);
+        count_give(uid);
         return -ENOMEM;
     }
     kobject_init(&t->object, KOBJECT_TERMINAL, &terminal_ops);   /* our reference */
@@ -416,6 +453,7 @@ int64_t sys_terminal_open(uint64_t cwd_address, uint64_t a2, uint64_t a3, uint64
     wait_queue_init(&t->writers, "terminal output");
     wait_queue_init(&t->foreground_waiters, "terminal foreground");
     t->owner = process_pid(self);
+    t->uid = uid;
 
     int handle = handle_install(&self->handles, &t->object, RIGHT_READ | RIGHT_WRITE);
     if (handle < 0) {

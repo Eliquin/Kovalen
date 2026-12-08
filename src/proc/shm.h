@@ -33,10 +33,13 @@ struct shm {
     struct kobject object;      /* must be first */
     size_t         pages;
     phys_addr_t   *frames;      /* the physical pages, `pages` of them */
+    uint32_t       owner;       /* the account it is counted against   */
 };
 
 /* A new zero-filled object of at least `bytes` (rounded up to pages), with
- * one reference. Returns NULL with *error set (-EINVAL, -ENOMEM). */
+ * one reference, counted against the calling thread's account (K153).
+ * Returns NULL with *error set (-EINVAL, -ENOMEM: no memory, all shared
+ * memory has half of RAM, or this account has its share). */
 struct shm *shm_create(size_t bytes, int *error);
 
 /* Pages held by all shared memory objects together right now (for a task

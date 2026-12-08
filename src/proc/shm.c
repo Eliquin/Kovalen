@@ -3,6 +3,8 @@
  */
 #include "proc/shm.h"
 #include "proc/process.h"     /* USER_MEMORY_RESERVE_PAGES */
+#include "proc/account_limits.h"
+#include "proc/cred.h"
 #include "mm/pmm.h"
 #include "mm/user_memory.h"
 #include "mm/kheap.h"
@@ -15,7 +17,9 @@
  * they are not charged to a process; instead their total is capped, so
  * that programs creating shared memory in a loop cannot take all of RAM
  * from everyone else. Half of RAM leaves room for every window of a busy
- * desktop (a full-HD window is 8 MiB).
+ * desktop (a full-HD window is 8 MiB). Each object is also counted
+ * against the account that made it (K153, proc/account_limits.h: a
+ * quarter of RAM for an account other than root), until it is freed.
  */
 static size_t total_shm_pages;
 
@@ -31,6 +35,7 @@ static void shm_destroy(struct kobject *object)
 {
     struct shm *shm = shm_from_object(object);
     __atomic_fetch_sub(&total_shm_pages, shm->pages, __ATOMIC_RELAXED);
+    account_release(shm->owner, ACCOUNT_SHM_PAGES, shm->pages);
     for (size_t i = 0; i < shm->pages; i++)
         pmm_free_page(shm->frames[i]);
     kfree(shm->frames);
@@ -67,6 +72,13 @@ struct shm *shm_create(size_t bytes, int *error)
         *error = -ENOMEM;
         return NULL;
     }
+    /* And the maker's share of it (K153), the same error. */
+    uint32_t owner = cred_current().uid;
+    if (!account_charge(owner, ACCOUNT_SHM_PAGES, pages)) {
+        __atomic_fetch_sub(&total_shm_pages, pages, __ATOMIC_RELAXED);
+        *error = -ENOMEM;
+        return NULL;
+    }
 
     struct shm *shm = kzalloc(sizeof *shm);
     phys_addr_t *frames = kcalloc(pages, sizeof *frames);
@@ -74,6 +86,7 @@ struct shm *shm_create(size_t bytes, int *error)
         kfree(shm);
         kfree(frames);
         __atomic_fetch_sub(&total_shm_pages, pages, __ATOMIC_RELAXED);
+        account_release(owner, ACCOUNT_SHM_PAGES, pages);
         *error = -ENOMEM;
         return NULL;
     }
@@ -86,6 +99,7 @@ struct shm *shm_create(size_t bytes, int *error)
             kfree(frames);
             kfree(shm);
             __atomic_fetch_sub(&total_shm_pages, pages, __ATOMIC_RELAXED);
+            account_release(owner, ACCOUNT_SHM_PAGES, pages);
             *error = -ENOMEM;
             return NULL;
         }
@@ -93,5 +107,6 @@ struct shm *shm_create(size_t bytes, int *error)
     kobject_init(&shm->object, KOBJECT_SHM, &shm_ops);
     shm->pages = pages;
     shm->frames = frames;
+    shm->owner = owner;
     return shm;
 }

@@ -87,6 +87,10 @@ int64_t terminal_owner(const struct terminal *t);
 /* The shell of `t` has ended: the window's handle reports HUNG_UP. */
 void terminal_shell_ended(struct terminal *t);
 
+/* Terminals that exist now, and of them those of accounts other than
+ * root (K153; for tests). */
+void terminal_counts(unsigned *all, unsigned *others);
+
 /* System calls (abi/syscall.h). */
 int64_t sys_terminal_open(uint64_t cwd, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
 int64_t sys_terminal_read(uint64_t handle, uint64_t buffer, uint64_t capacity, uint64_t a4,
