@@ -1112,17 +1112,11 @@ static bool reopen_window(void)
     return true;
 }
 
-/* Run `program` [option] [argument] for `target` (a name, for messages).
- * True if it was started. */
-static bool launch_with(const char *program, const char *option, const char *argument,
+/* Run `program` with `argv` (argv[0]: its name) for `target` (a name,
+ * for messages). True if it was started. */
+static bool launch_argv(const char *program, const char *const *argv, size_t argc,
                         const char *target)
 {
-    const char *argv[3] = { path_name(program), NULL, NULL };
-    size_t argc = 1;
-    if (option != NULL)
-        argv[argc++] = option;
-    if (argument != NULL)
-        argv[argc++] = argument;
     char message[DIALOG_TEXT_MAX];
 
     if (wm_standalone()) {
@@ -1169,6 +1163,20 @@ static bool launch_with(const char *program, const char *option, const char *arg
     return true;
 }
 
+/* Run `program` [option] [argument] for `target` (a name, for messages).
+ * True if it was started. */
+static bool launch_with(const char *program, const char *option, const char *argument,
+                        const char *target)
+{
+    const char *argv[3] = { path_name(program), NULL, NULL };
+    size_t argc = 1;
+    if (option != NULL)
+        argv[argc++] = option;
+    if (argument != NULL)
+        argv[argc++] = argument;
+    return launch_argv(program, argv, argc, target);
+}
+
 static void launch(const char *program, const char *argument, const char *target)
 {
     launch_with(program, NULL, argument, target);
@@ -1212,7 +1220,104 @@ static void open_file(const char *path, enum item_kind kind)
         return;
     }
     remember_recent(path);
+    if (kind != KIND_IMAGE && kind != KIND_AUDIO && name_is_archive(name)) {
+        launch(KONDENSAR_APP, path, name);
+        return;
+    }
     launch(kind == KIND_IMAGE ? "imgview" : kind == KIND_AUDIO ? "music" : "notepad", path, name);
+}
+
+/* ------------------------------------------------- Kondensar: archives -- */
+
+/* What the Kondensar items of the menu can do for the selection now
+ * (ARCHIVE_* bits; archive_actions in path.c decides by the names). */
+static unsigned selection_archive_actions(void)
+{
+    if (ui.selected == 0 || ui.in_trash || ui.mode == MODE_COMPUTER)
+        return 0;
+    const char *names[2];
+    bool folders[2];
+    size_t n = 0;
+    for (size_t k = 0; k < ui.list.count && n < 2; k++) {
+        const struct item *it = &ui.list.items[k];
+        if (!it->selected)
+            continue;
+        names[n] = item_name(&ui.list, it);
+        folders[n++] = it->kind == KIND_FOLDER;
+    }
+    /* Only "one" or "several" matters to archive_actions. */
+    return archive_actions(names, folders, ui.selected == 1 ? 1 : n, ui.in_trash);
+}
+
+/* "Extract here": into the archive's own folder, if things can be made
+ * there. */
+static bool extract_here_possible(void)
+{
+    char path[FILE_PATH_MAX], parent[FILE_PATH_MAX];
+    if (!(selection_archive_actions() & ARCHIVE_EXTRACT) || !primary_path(path))
+        return false;
+    path_parent(path, parent);
+    return folder_write_problem(parent) == NULL;
+}
+
+/* "Extract here" / "Extract to...": the Kondensar window does it. */
+static void kondensar_extract(bool here)
+{
+    char path[FILE_PATH_MAX];
+    if (primary_path(path))
+        launch_with(KONDENSAR_APP, here ? "--extract-here" : "--extract-to", path,
+                    path_name(path));
+}
+
+/* "Compress...": the Kondensar window, its Create page filled in with
+ * the selection. More than fits on a command line goes in a list file
+ * (`--compress-list FILE`, which the window reads and deletes). */
+static void kondensar_compress(void)
+{
+    size_t count = 0;
+    char (*paths)[FILE_PATH_MAX] = selected_paths(&count);
+    if (paths == NULL)
+        return;
+    const char *argv[SPAWN_MAX_ARGS];
+    size_t argc = 0, bytes = 0;
+    argv[argc++] = KONDENSAR_APP;
+    argv[argc++] = "--compress";
+    bool fits = count + argc <= SPAWN_MAX_ARGS;
+    for (size_t k = 0; k < count && fits; k++) {
+        bytes += strlen(paths[k]) + 1;
+        argv[argc++] = paths[k];
+    }
+    fits = fits && bytes + 64 < SPAWN_MAX_ARG_BYTES;
+    char list[FILE_PATH_MAX];
+    if (!fits) {
+        snprintf(list, sizeof list, "/tmp/kondensar-list-%ld-%lu.txt", (long)getpid(),
+                 (unsigned long)uptime_ms());
+        int h = file_open(list, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+        bool ok = h >= 0;
+        for (size_t k = 0; k < count && ok; k++)
+            ok = file_write(h, paths[k], strlen(paths[k])) >= 0 && file_write(h, "\n", 1) == 1;
+        if (h >= 0)
+            ok = handle_close(h) == 0 && ok;
+        if (!ok) {
+            file_delete(list);
+            free(paths);
+            dialog_message("Can't compress", "The list of what to compress couldn't be "
+                           "written to /tmp.");
+            return;
+        }
+        argc = 0;
+        argv[argc++] = KONDENSAR_APP;
+        argv[argc++] = "--compress-list";
+        argv[argc++] = list;
+    }
+    char target[FILE_NAME_MAX];
+    if (count == 1)
+        strlcpy(target, path_name(paths[0]), sizeof target);
+    else
+        snprintf(target, sizeof target, "%lu items", (unsigned long)count);
+    if (!launch_argv(KONDENSAR_APP, argv, argc, target) && !fits)
+        file_delete(list);
+    free(paths);
 }
 
 static void open_item(long index)
@@ -2214,6 +2319,9 @@ bool command_enabled(enum command c)
     case CMD_COPY_PATH:     return ui.selected > 0 || folder_view;
     case CMD_SELECT_ALL:
     case CMD_INVERT_SELECTION: return ui.list.count > 0;
+    case CMD_EXTRACT_HERE:  return extract_here_possible();
+    case CMD_EXTRACT_TO:    return (selection_archive_actions() & ARCHIVE_EXTRACT) != 0;
+    case CMD_COMPRESS:      return (selection_archive_actions() & ARCHIVE_COMPRESS) != 0;
     case CMD_REFRESH:       return true;
     case CMD_PROPERTIES:    return ui.selected > 0 || folder_view;
     case CMD_TERMINAL:      terminal_folder(path); return terminal_possible(path);
@@ -2300,6 +2408,9 @@ bool command_run(enum command c)
         for (size_t k = 0; k < ui.list.count; k++)
             set_selected((long)k, !ui.list.items[k].selected);
         break;
+    case CMD_EXTRACT_HERE:  kondensar_extract(true); break;
+    case CMD_EXTRACT_TO:    kondensar_extract(false); break;
+    case CMD_COMPRESS:      kondensar_compress(); break;
     case CMD_COUNT:         return false;
     }
     return true;
@@ -2620,6 +2731,16 @@ static void open_context_menu(int32_t x, int32_t y)
         }
         if (ui.list.virtual_view)
             items[n++] = command_item(CMD_OPEN_LOCATION, NULL);
+        /* Kondensar: extract an archive, compress anything. */
+        unsigned archive = selection_archive_actions();
+        if (archive != 0)
+            items[n++] = separator;
+        if (archive & ARCHIVE_EXTRACT) {
+            items[n++] = command_item(CMD_EXTRACT_HERE, NULL);
+            items[n++] = command_item(CMD_EXTRACT_TO, NULL);
+        }
+        if (archive & ARCHIVE_COMPRESS)
+            items[n++] = command_item(CMD_COMPRESS, NULL);
         items[n++] = separator;
         items[n++] = command_item(CMD_CUT, "Ctrl+X");
         items[n++] = command_item(CMD_COPY, "Ctrl+C");

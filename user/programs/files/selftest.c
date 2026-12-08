@@ -164,6 +164,31 @@ static void test_paths(void)
     CHECK(strcmp(name_extension("noext"), "") == 0, "no extension");
     CHECK(strcmp(name_extension("trailing."), "") == 0, "trailing dot");
 
+    /* Kondensar's menu items: archives by name, any case. */
+    static const char *const archives[] = { "a.zip", "B.ZIP", "c.tar", "d.tar.gz", "e.TGZ",
+                                            "f.gz" };
+    static const char *const not_archives[] = { "zip", ".zip", "a.zipx", "a.tar.bz2", "a.7z",
+                                                "a.txt", "gz", "a.tar.xz" };
+    for (size_t i = 0; i < sizeof archives / sizeof archives[0]; i++)
+        CHECK(name_is_archive(archives[i]), "%s is an archive", archives[i]);
+    for (size_t i = 0; i < sizeof not_archives / sizeof not_archives[0]; i++)
+        CHECK(!name_is_archive(not_archives[i]), "%s is not an archive", not_archives[i]);
+    const char *one[1] = { "photos.zip" }, *two[2] = { "photos.zip", "notes.txt" };
+    const bool file[2] = { false, false }, folder[1] = { true };
+    /* One archive: Extract here, Extract to... and Compress... */
+    CHECK(archive_actions(one, file, 1, false) == (ARCHIVE_EXTRACT | ARCHIVE_COMPRESS),
+          "one archive: extract and compress");
+    /* A folder called "x.zip" is no archive; two items: compress only. */
+    CHECK(archive_actions(one, folder, 1, false) == ARCHIVE_COMPRESS, "a folder named .zip");
+    CHECK(archive_actions(two, file, 2, false) == ARCHIVE_COMPRESS, "two items: compress");
+    const char *text[1] = { "notes.txt" };
+    CHECK(archive_actions(text, file, 1, false) == ARCHIVE_COMPRESS, "a text file: compress");
+    const char *dir[1] = { "Trip" };
+    CHECK(archive_actions(dir, folder, 1, false) == ARCHIVE_COMPRESS, "a folder: compress");
+    /* In the Trash, or nothing selected: none of them. */
+    CHECK(archive_actions(one, file, 1, true) == 0, "nothing in the Trash");
+    CHECK(archive_actions(one, file, 0, false) == 0, "nothing for no selection");
+
     CHECK(name_problem("report.txt") == NULL, "a good name");
     CHECK(name_problem("") != NULL, "empty name");
     CHECK(name_problem(".") != NULL && name_problem("..") != NULL, "dot names");

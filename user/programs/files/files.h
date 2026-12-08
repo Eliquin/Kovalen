@@ -38,7 +38,10 @@
  * a row of buttons, one per folder ("breadcrumbs"); clicking beside them
  * (or Ctrl+L) lets you type a path. The search field filters the folder.
  * Double-click or Enter opens: a folder is entered, a picture goes to
- * Photos, a program is run, anything else goes to Notepad.
+ * Photos, a program is run, an archive (.zip, .tar, .tar.gz, .tgz, .gz)
+ * goes to Kondensar, anything else goes to Notepad. The right-click menu
+ * of an archive has "Extract here" and "Extract to...", that of any
+ * files and folders "Compress..." (the Kondensar window does the work).
  * Files and folders can be created, renamed, starred, copied and moved
  * (Ctrl+C / Ctrl+X / Ctrl+V), moved to the Trash (Delete) and restored
  * from it, or deleted for good (Shift+Delete). A right-click (or the
@@ -148,6 +151,22 @@ bool path_is_top_level(const char *path);
 /* The extension of a name, without the dot ("photo.BMP" -> "BMP"), or ""
  * for none. A leading dot (".profile") is not an extension. */
 const char *name_extension(const char *name);
+
+/* Is `name` an archive Kondensar opens: .zip, .tar, .tar.gz, .tgz or .gz
+ * (any case)? By the name only: double-clicking it opens Kondensar. */
+bool name_is_archive(const char *name);
+
+/* The Kondensar items the right-click menu offers for the selected
+ * `names` (folders[i]: names[i] is a folder): "Extract here" and
+ * "Extract to..." for one archive file, "Compress..." for any files and
+ * folders; nothing in the Trash. The menu starts the Kondensar window
+ * (`kondensar-app --extract-here PATH`, `--extract-to PATH`,
+ * `--compress PATH...`) to do it. */
+#define KONDENSAR_APP     "kondensar-app"
+#define ARCHIVE_EXTRACT   1u
+#define ARCHIVE_COMPRESS  2u
+unsigned archive_actions(const char *const *names, const bool *folders, size_t count,
+                         bool in_trash);
 
 /* Is `name` acceptable as a new file or folder name? NULL if so, else a
  * sentence saying why not (for a message box). Refused: empty, "." and
@@ -756,6 +775,7 @@ enum command {
     CMD_REFRESH, CMD_PROPERTIES, CMD_TERMINAL, CMD_VIEW_LIST, CMD_VIEW_ICONS,
     CMD_SORT_NAME, CMD_SORT_DATE, CMD_SORT_TYPE, CMD_SORT_SIZE, CMD_SORT_DESCENDING,
     CMD_INVERT_SELECTION,
+    CMD_EXTRACT_HERE, CMD_EXTRACT_TO, CMD_COMPRESS,     /* Kondensar */
     CMD_COUNT
 };
 

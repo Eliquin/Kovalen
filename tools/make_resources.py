@@ -489,6 +489,31 @@ def search(path):
     finish(img, path)
 
 
+def archive(path):
+    """Kondensar: a cardboard box with a lid, closed by a zipper down the middle."""
+    img = canvas()
+    body = Image.new("L", img.size, 0)
+    ImageDraw.Draw(body).rounded_rectangle([s(7), s(14), s(41), s(43)], radius=s(3), fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (214, 162, 98, 255),
+                                                 (172, 116, 60, 255)), body))
+    lid = Image.new("L", img.size, 0)
+    ImageDraw.Draw(lid).rounded_rectangle([s(5), s(7), s(43), s(17)], radius=s(3), fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (236, 190, 128, 255),
+                                                 (206, 152, 88, 255)), lid))
+    d = ImageDraw.Draw(img)
+    d.line([s(7), s(17), s(41), s(17)], fill=(150, 98, 48, 255), width=SS)   # under the lid
+    # The zipper: a dark tape with teeth on both sides, and its pull.
+    d.rectangle([s(22), s(7), s(26), s(43)], fill=(70, 74, 86, 255))
+    for i in range(9):
+        y = 8.5 + i * 3.8
+        x = 20.5 if i % 2 == 0 else 25
+        d.rectangle([s(x), s(y), s(x + 2.5), s(y + 1.8)], fill=(206, 210, 220, 255))
+    d.rounded_rectangle([s(20.5), s(24), s(27.5), s(33)], radius=s(1.5),
+                        fill=(45, 125, 210, 255), outline=(230, 236, 246, 255), width=SS)
+    d.ellipse([s(22.8), s(29), s(25.2), s(31.4)], fill=(230, 236, 246, 255))
+    finish(img, path)
+
+
 def wallpaper(path, w=960, h=540):
     """Soft glowing shapes on a deep blue-violet gradient."""
     img = Image.new("RGB", (w, h))
@@ -615,6 +640,7 @@ def main():
     settings(f"{out}/settings.bmp")
     calendar(f"{out}/calendar.bmp")
     search(f"{out}/search.bmp")
+    archive(f"{out}/archive.bmp")
     wallpaper(f"{out}/wallpaper.png")
     wallpaper_dusk(f"{out}/dusk.png")
     wallpaper_aurora(f"{out}/aurora.png")
