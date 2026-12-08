@@ -10,6 +10,9 @@
  * warning ("Verified boot: this release stick ..."); this puts it where
  * the owner sees it. A development stick says nothing: it runs with
  * Secure Boot off by design (only release sticks are signed).
+ *
+ * Also once per login: root's password is still the recovery key of the
+ * encrypted homes (session/vault.h) - change it.
  */
 #include "desktop.h"
 
@@ -50,4 +53,12 @@ void boot_warning_once(void)
     char title[WM_NOTIFY_TITLE_MAX], body[WM_NOTIFY_BODY_MAX];
     if (boot_warning(&sy, title, sizeof title, body, sizeof body))
         notify(title, body, "info");
+    /* Root logged in with the encrypted homes' recovery key (it became
+     * root's password): at every login until root chooses another. */
+    struct login_info login;
+    struct account_entry me;
+    if (login_info(&login) == 0 && (login.flags & LOGIN_FLAG_RECOVERY_KEY) &&
+        identity(&me) == 0 && me.uid == 0)
+        notify("Change root's password", "It is still the recovery key. Settings > Users > "
+               "Change Password, or passwd.", "info");
 }

@@ -270,6 +270,10 @@ static void draw(void)
     } else if (text[0] == '\0' && mode == MODE_LOGIN && (info.flags & LOGIN_FLAG_DEFAULT_ROOT)) {
         strlcpy(hint, "root still has its built-in password (test boot).", sizeof hint);
         text = hint;
+    } else if (text[0] == '\0' && mode == MODE_LOGIN && (info.flags & LOGIN_FLAG_RECOVERY_KEY)) {
+        strlcpy(hint, "root's password is still the recovery key: after logging in, choose "
+                      "a new one (passwd, or Settings > Users).", sizeof hint);
+        text = hint;
     }
     if (text[0] == '\0' && left > 0) {
         snprintf(hint, sizeof hint, "Too many wrong passwords. Try again in %lu s.",

@@ -256,6 +256,9 @@ enum syscall_number {
                                          * forgotten at shutdown              */
 #define LOGIN_FLAG_MUST_CHANGE  4u      /* root/toor must choose a new password
                                          * at its first login (S10)          */
+#define LOGIN_FLAG_RECOVERY_KEY 8u      /* root's password is still the
+                                         * encrypted homes' recovery key (a
+                                         * login used it): change it      */
 struct login_info {
     uint32_t flags;
     uint32_t accounts;                  /* how many there are                  */
