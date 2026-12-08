@@ -180,4 +180,9 @@ void     wifi_set_store_path(const char *path);
  * netdev stays (netdevs can't be removed), with its link down. */
 void     wifi_detach(struct wifi_hw *hw);
 
+/* Tests: the longest round of the Wi-Fi thread so far (ns; reset to 0
+ * when asked), and the frames from the driver dropped for want of room. */
+uint64_t wifi_test_round_max_ns(bool reset);
+uint64_t wifi_test_rx_dropped(void);
+
 #endif

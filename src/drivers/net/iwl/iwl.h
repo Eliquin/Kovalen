@@ -260,6 +260,12 @@ struct iwl {
     bool        scanning;
     struct wifi_bss bss;            /* the network joined               */
     uint32_t    missed_beacons;
+    bool        beacon_warned;  /* said once per bad spell              */
+
+    /* Tests only (d->test): answers the commands of iwl_mvm.c instead of
+     * the card - fills d->answer / answer_len, returns 0 or an error. */
+    int       (*test_cmd)(struct iwl *d, uint8_t group, uint8_t id, const void *data,
+                          size_t length);
 
     /* counters for the log */
     uint64_t    rx_frames, tx_frames, tx_failed;
@@ -336,7 +342,26 @@ unsigned iwl_rx_walk(const uint8_t *buffer, size_t size,
 /* The UMAC scan request (version 15, 1940 bytes): ssid NULL/empty for
  * any network; passive = listen only. Returns its length. */
 size_t   iwl_build_scan(uint8_t *out, const uint8_t mac[6], const uint32_t *channel_flags,
-                        const uint8_t *ssid, size_t ssid_len, bool passive, unsigned *channels);
+                        const uint8_t *ssid, size_t ssid_len, bool passive, bool associated,
+                        unsigned *channels);
+/* While connected the scan leaves the AP's channel at most this long at
+ * a time and comes back for this long (time units of 1.024 ms). */
+#define IWL_SCAN_MAX_OUT_TU       120
+#define IWL_SCAN_SUSPEND_TU       30
+/* Leaving (iwl_mvm.c, K165): TXPATH_FLUSH (version 2) and the
+ * SCD_QUEUE_CONFIG "remove" (version 3), as sent. */
+#define IWL_FLUSH_SIZE            8
+#define IWL_QUEUE_REMOVE_SIZE     12
+size_t   iwl_build_flush(uint8_t *out, unsigned sta_id, uint16_t tid_mask);
+size_t   iwl_build_queue_remove(uint8_t *out, unsigned sta_id, unsigned tid);
+/* A MISSED_BEACONS_NOTIFICATION's two counts, judged as Linux does. */
+enum iwl_beacon_verdict {
+    IWL_BEACONS_FINE,
+    IWL_BEACONS_WARN,           /* more than 8 with nothing heard: said in the log   */
+    IWL_BEACONS_STILL_HEARD,    /* 19 in a row, but the AP's frames still come: stay */
+    IWL_BEACONS_LOST,           /* 19 in a row and 4 with nothing heard: lost        */
+};
+enum iwl_beacon_verdict iwl_missed_beacons_verdict(uint32_t in_row, uint32_t since_rx);
 /* LINK_CONFIG (version 1): the modify-mask bits, the builder (bss NULL:
  * ids and address only) and the steps a join takes (iwl_mvm.c). */
 #define IWL_LINK_CONFIG_SIZE      208

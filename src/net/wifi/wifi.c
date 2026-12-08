@@ -55,6 +55,7 @@
 #include "sched/wait.h"
 #include "sync/spinlock.h"
 #include "lib/aes.h"
+#include "lib/aes_xts.h"               /* aes_hardware */
 #include "lib/format.h"
 #include "lib/random.h"
 #include "lib/sha256.h"                 /* secure_zero, constant_time_equal */
@@ -62,6 +63,9 @@
 #include "lib/errno.h"
 
 #define RX_SLOTS            64          /* frames from the driver        */
+#define RX_MGMT_RESERVE     8           /* ... the last ones not for data */
+#define ROUND_SLOW_MS       50          /* a round this long is logged    */
+#define FRAMES_PER_ROUND    16          /* each way, then the card again  */
 #define RX_SLOT_SIZE        WLAN_FRAME_MAX
 #define ETH_SLOTS           32          /* Ethernet frames each way      */
 
@@ -151,6 +155,9 @@ static struct {
     struct ring rx, to_air, to_stack;
     bool link_wanted;
     uint64_t rx_dropped;
+    /* The thread's rounds (poll, frames each way, timers): the longest
+     * since asked (tests), and when one was last said to be slow. */
+    uint64_t round_max_ns, round_slow_logged_ms;
     /* netk's commands, and the handshake they may be for (the thread's
      * `handshake`, copied here so a command can be refused at once). */
     struct service_command service[SERVICE_SLOTS];
@@ -987,9 +994,10 @@ static void connected(void)
         remember_network();
         sta.save_on_success = false;
     }
-    wifi_log(KLOG_OK, "connected to %s (" MAC_FMT ", channel %u, %d dBm, %s)", target_name(),
+    wifi_log(KLOG_OK, "connected to %s (" MAC_FMT ", channel %u, %d dBm, %s%s)", target_name(),
              MAC_ARGS(sta.ap.bssid), sta.ap.channel, sta.ap.signal_dbm,
-             wifi_security_name(sta.ap.security));
+             wifi_security_name(sta.ap.security),
+             !sta.secure ? "" : aes_hardware() ? ", CCMP with AES-NI" : ", CCMP in software");
     set_link(true);
     publish();
 }
@@ -1604,11 +1612,30 @@ void wifi_hw_rx(struct wifi_hw *hw, const uint8_t *frame, size_t length, int sig
 {
     if (hw != sta.hw)
         return;
+    /* Under load data frames may fill the ring between two rounds; the
+     * last RX_MGMT_RESERVE slots are kept for the rest - beacons (the
+     * connection's sign of life), deauthentications, EAPOL's carriers
+     * are management or must not wait behind a burst of data (K165). */
+    bool data = length >= 2 && (frame[0] & WLAN_FC_TYPE_MASK) == WLAN_FC_TYPE_DATA;
     uint64_t flags = spin_lock_irqsave(&sta.lock);
-    bool ok = ring_put(&sta.rx, frame, length, signal_dbm, channel);
+    bool ok = !(data && sta.rx.count >= sta.rx.slots - RX_MGMT_RESERVE) &&
+              ring_put(&sta.rx, frame, length, signal_dbm, channel);
     spin_unlock_irqrestore(&sta.lock, flags);
     if (!ok)
         __atomic_fetch_add(&sta.rx_dropped, 1, __ATOMIC_RELAXED);
+}
+
+uint64_t wifi_test_round_max_ns(bool reset)
+{
+    uint64_t max = __atomic_load_n(&sta.round_max_ns, __ATOMIC_RELAXED);
+    if (reset)
+        __atomic_store_n(&sta.round_max_ns, 0, __ATOMIC_RELAXED);
+    return max;
+}
+
+uint64_t wifi_test_rx_dropped(void)
+{
+    return __atomic_load_n(&sta.rx_dropped, __ATOMIC_RELAXED);
 }
 
 /* Scan ends and losses are flags the thread looks at after the poll. */
@@ -1819,6 +1846,22 @@ static void handle_requests(void)
         start_scan(NULL, 0);
 }
 
+/* How long the round took (K165): kept for the tests, said in the log
+ * when it is long enough to matter to the card (its RX ring of 256
+ * buffers lasts some 50 ms at full speed). */
+static void round_done(uint64_t start_ns, unsigned rx, unsigned tx)
+{
+    uint64_t ns = timer_uptime_ns() - start_ns;
+    if (ns > __atomic_load_n(&sta.round_max_ns, __ATOMIC_RELAXED))
+        __atomic_store_n(&sta.round_max_ns, ns, __ATOMIC_RELAXED);
+    uint64_t now = timer_uptime_ms();
+    if (ns >= (uint64_t)ROUND_SLOW_MS * 1000000 && now - sta.round_slow_logged_ms >= 10000) {
+        sta.round_slow_logged_ms = now;
+        wifi_log(KLOG_WARN, "one round of the Wi-Fi thread took %lu ms (%u frames in, %u out)",
+                 ns / 1000000, rx, tx);
+    }
+}
+
 static void handle_timers(uint64_t now)
 {
     if (sta.scanning && now >= sta.scan_deadline) {
@@ -1922,6 +1965,7 @@ static int wifi_thread(void *unused)
 {
     (void)unused;
     static uint8_t frame[RX_SLOT_SIZE];
+    bool more = false;          /* frames left over from the last round */
     for (;;) {
         /* A device going away (tests). */
         uint64_t flags = spin_lock_irqsave(&sta.lock);
@@ -1953,8 +1997,16 @@ static int wifi_thread(void *unused)
         handle_requests();
         handle_service();
         if (sta.hw != NULL && sta.device_ok && sta.radio_on) {
+            /* At most FRAMES_PER_ROUND frames each way, then round again
+             * at once (K165): the driver's poll - which gives the card
+             * back its RX buffers and reads command answers, beacon
+             * reports, TX status - comes between, never after a whole
+             * ring of CCMP work (64 frames: 85 ms on a processor without
+             * AES-NI, more than the card's 256 buffers last). */
+            uint64_t round_start = timer_uptime_ns();
+            unsigned round_rx = 0, round_tx = 0;
             sta.hw->ops->poll(sta.hw);
-            for (;;) {
+            while (round_rx < FRAMES_PER_ROUND) {
                 int signal;
                 unsigned channel;
                 flags = spin_lock_irqsave(&sta.lock);
@@ -1963,6 +2015,7 @@ static int wifi_thread(void *unused)
                 if (length == 0)
                     break;
                 handle_frame(frame, length, signal, channel);
+                round_rx++;
             }
             if (scan_done_flag) {
                 scan_done_flag = false;
@@ -1970,7 +2023,7 @@ static int wifi_thread(void *unused)
                     scan_finished(scan_aborted_flag);
             }
             /* Ethernet frames from the stack. */
-            for (;;) {
+            while (round_tx < FRAMES_PER_ROUND) {
                 flags = spin_lock_irqsave(&sta.lock);
                 size_t length = ring_get(&sta.to_air, frame, NULL, NULL);
                 spin_unlock_irqrestore(&sta.lock, flags);
@@ -1983,8 +2036,11 @@ static int wifi_thread(void *unused)
                 }
                 send_data(frame, (uint16_t)(frame[12] << 8 | frame[13]), frame + ETH_HEADER,
                           length - ETH_HEADER);
+                round_tx++;
             }
             handle_timers(timer_uptime_ms());
+            round_done(round_start, round_rx, round_tx);
+            more = round_rx == FRAMES_PER_ROUND || round_tx == FRAMES_PER_ROUND;
         }
 
         uint64_t now = timer_uptime_ms();
@@ -1996,6 +2052,12 @@ static int wifi_thread(void *unused)
                 interval = now - sta.last_traffic_ms < 1000 ? POLL_BUSY_MS : POLL_CONNECTED_MS;
             else if (sta.scanning)
                 interval = POLL_CONNECTED_MS;
+        }
+        if (more) {
+            /* Frames left: the next round now, after letting others run. */
+            more = false;
+            thread_yield();
+            continue;
         }
         flags = spin_lock_irqsave(&sta.lock);
         if (!sta.kicked && sta.requests == 0)

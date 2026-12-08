@@ -68,6 +68,7 @@
 #define CMD_SCAN_ABORT_UMAC     0x0e
 #define CMD_SCAN_COMPLETE_UMAC  0x0f
 #define CMD_TX                  0x1c
+#define CMD_TXPATH_FLUSH        0x1e
 #define CMD_POWER_TABLE         0x77
 #define CMD_TX_ANT_CONFIG       0x98
 #define CMD_BT_CONFIG           0x9b
@@ -111,7 +112,17 @@
 #define TX_FLAG_ENCRYPT_DIS (1u << 1)
 #define TX_FLAG_HIGH_PRI    (1u << 2)
 
-#define MISSED_BEACONS_LOST 16
+/*
+ * Missed beacons (MISSED_BEACONS_NOTIFICATION): the firmware counts the
+ * beacons missed in a row, and those missed since it last received
+ * anything from the AP. As Linux (mvm, 6.12, for this "new TX API"
+ * firmware): the connection is lost only after 19 in a row AND 4 with
+ * nothing at all heard from the AP; 19 in a row while frames still come
+ * is not a loss. Kovalen first left at 16 in a row (K165).
+ */
+#define MISSED_BEACONS_LOST         19
+#define MISSED_BEACONS_SINCE_RX     4
+#define MISSED_BEACONS_WARN         8
 
 const uint8_t iwl_channels[] = {
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
@@ -188,6 +199,49 @@ static void tx_response(struct iwl *d, const uint8_t *p, size_t n)
         iwl_txq_reclaim(q, ssn);
 }
 
+/* What a MISSED_BEACONS_NOTIFICATION means (iwl.h). */
+enum iwl_beacon_verdict iwl_missed_beacons_verdict(uint32_t in_row, uint32_t since_rx)
+{
+    if (in_row >= MISSED_BEACONS_LOST)
+        return since_rx >= MISSED_BEACONS_SINCE_RX ? IWL_BEACONS_LOST : IWL_BEACONS_STILL_HEARD;
+    if (since_rx > MISSED_BEACONS_WARN)
+        return IWL_BEACONS_WARN;
+    return IWL_BEACONS_FINE;
+}
+
+static void missed_beacons(struct iwl *d, uint32_t in_row, uint32_t since_rx)
+{
+    if (in_row > d->missed_beacons + 4 || in_row == 0)
+        wifi_trace("iwl: missed beacons: %u in a row, %u since anything was heard", in_row,
+                   since_rx);
+    d->missed_beacons = in_row;
+    if (!d->sta_added)
+        return;
+    switch (iwl_missed_beacons_verdict(in_row, since_rx)) {
+    case IWL_BEACONS_LOST:
+        wifi_log(KLOG_WARN, "iwl: %u beacons missed, nothing heard for %u: the network is out "
+                 "of reach", in_row, since_rx);
+        wifi_hw_lost(&d->hw);
+        break;
+    case IWL_BEACONS_STILL_HEARD:
+        if (!d->beacon_warned)
+            wifi_log(KLOG_WARN, "iwl: %u beacons missed but the AP's frames still come (%u "
+                     "since the last): staying", in_row, since_rx);
+        d->beacon_warned = true;
+        break;
+    case IWL_BEACONS_WARN:
+        if (!d->beacon_warned)
+            wifi_log(KLOG_WARN, "iwl: %u beacons missed in a row, %u since anything was heard",
+                     in_row, since_rx);
+        d->beacon_warned = true;
+        break;
+    case IWL_BEACONS_FINE:
+        if (in_row == 0)
+            d->beacon_warned = false;
+        break;
+    }
+}
+
 static bool init_complete;
 
 void iwl_rx_packet(struct iwl *d, const uint8_t *pkt, size_t length)
@@ -209,14 +263,8 @@ void iwl_rx_packet(struct iwl *d, const uint8_t *pkt, size_t length)
             wifi_hw_scan_done(&d->hw, status == 2);
         }
     } else if (is_cmd(pkt, GRP_LONG, CMD_MISSED_BEACONS)) {
-        uint32_t missed = n >= 12 ? le32_get(p + 8) : 0;
-        if (missed > d->missed_beacons + 4 || missed == 0)
-            wifi_trace("iwl: missed beacons: %u in a row", missed);
-        d->missed_beacons = missed;
-        if (missed >= MISSED_BEACONS_LOST && d->sta_added) {
-            wifi_log(KLOG_WARN, "iwl: %u beacons missed: the network is out of reach", missed);
-            wifi_hw_lost(&d->hw);
-        }
+        if (n >= 12)
+            missed_beacons(d, le32_get(p + 8), le32_get(p + 4));
     } else if (is_cmd(pkt, GRP_MAC_CONF, CMD_SESSION_PROT_NOTIF)) {
         if (n >= 16)
             wifi_trace("iwl: session protection %s (status %u)",
@@ -239,7 +287,8 @@ void iwl_rx_packet(struct iwl *d, const uint8_t *pkt, size_t length)
 static int cmd(struct iwl *d, uint8_t group, uint8_t id, uint8_t version, const void *data,
                size_t length, const char *what)
 {
-    int err = iwl_send_cmd(d, group, id, version, data, length, true, CMD_TIMEOUT_MS);
+    int err = d->test && d->test_cmd != NULL ? d->test_cmd(d, group, id, data, length)
+            : iwl_send_cmd(d, group, id, version, data, length, true, CMD_TIMEOUT_MS);
     if (err < 0)
         wifi_log(KLOG_FAIL, "iwl: %s failed (%d)", what, err);
     return err;
@@ -572,10 +621,16 @@ static int add_mac_and_link(struct iwl *d)
 /*
  * Build the scan request. `ssid` (may be empty) is asked for by name in
  * the probe requests; ssid == NULL means a passive scan (listen only).
+ * `associated`: we are connected, so the firmware must come back to the
+ * AP's channel between pieces of the scan - at most 120 TU away, then 30
+ * TU at home, Linux's "wild" scan for a lightly loaded connection. With
+ * zeros (an unassociated scan) it stays away for the whole scan, seconds
+ * long, and misses every beacon meanwhile (K165).
  * Returns its length.
  */
 size_t iwl_build_scan(uint8_t *c, const uint8_t mac[6], const uint32_t *channel_flags,
-                      const uint8_t *ssid, size_t ssid_len, bool passive, unsigned *channels_out)
+                      const uint8_t *ssid, size_t ssid_len, bool passive, bool associated,
+                      unsigned *channels_out)
 {
     memset(c, 0, SC_SIZE);
     le32_put(c + 0, 0);                         /* uid */
@@ -593,6 +648,10 @@ size_t iwl_build_scan(uint8_t *c, const uint8_t mac[6], const uint32_t *channel_
     g[7] = 8;                                   /* ... 5 GHz */
     g[8] = 10;                                  /* ... social channels */
     le16_put(g + 10, ssid_len ? 100 : 300);     /* adaptive dwell budget */
+    if (associated) {
+        le32_put(g + 12, IWL_SCAN_MAX_OUT_TU);  /* max out of channel, LMAC 0 */
+        le32_put(g + 20, IWL_SCAN_SUSPEND_TU);  /* suspend (at home), LMAC 0 */
+    }
     le32_put(g + 28, 6);                        /* scan priority */
     g[32] = g[33] = 110;                        /* passive dwell, ms */
 
@@ -673,7 +732,8 @@ static int op_scan(struct wifi_hw *hw, const uint8_t *ssid, size_t ssid_len)
     if (d->scanning)
         return -EBUSY;
     unsigned channels;
-    size_t n = iwl_build_scan(c, d->mac, d->channel_flags, ssid, ssid_len, false, &channels);
+    size_t n = iwl_build_scan(c, d->mac, d->channel_flags, ssid, ssid_len, false,
+                              d->sta_added && d->link_active, &channels);
     if (channels == 0) {
         wifi_log(KLOG_FAIL, "iwl: no channel may be used here; nothing to scan");
         return -ENODEV;
@@ -781,22 +841,137 @@ static int add_queue(struct iwl *d, struct iwl_txq *q, unsigned tid)
     return 0;
 }
 
+/*
+ * LEAVING (K165). The firmware asserts (seen on the Legion: UMAC error
+ * 0x201002FD, LMAC 0x71 "NMI_INTERRUPT_UMAC_FATAL" in Linux's names,
+ * during SCD_QUEUE_CONFIG) when a station's TX queue is removed while
+ * frames are still in it - and after a lost connection there are: the
+ * deauthentication just queued, and data frames retried to an AP that no
+ * longer answers. Linux (mvm/mld-sta.c, iwl_mvm_mld_rm_sta) never does
+ * that: mac80211 first waits for the queues to drain, then the driver
+ * sends TXPATH_FLUSH for every TID of the station, waits until the
+ * queues are empty, removes them (SCD_QUEUE_CONFIG "remove"), and only
+ * then the station (STA_REMOVE), then the MAC's association, the link
+ * and the PHY. Kovalen now does the same, each wait bounded.
+ */
+#define LEAVE_DRAIN_MS  200     /* frames already queued (the deauth) may go */
+#define LEAVE_FLUSH_MS  500     /* after TXPATH_FLUSH                        */
+#define FLUSH_ALL_TIDS  0xFFFF
+
+static void check_errors(struct iwl *d);
+
+/* TXPATH_FLUSH version 2 (8 bytes): station, TID mask, reserved. */
+size_t iwl_build_flush(uint8_t *c, unsigned sta_id, uint16_t tid_mask)
+{
+    memset(c, 0, IWL_FLUSH_SIZE);
+    le32_put(c + 0, sta_id);
+    le16_put(c + 4, tid_mask);
+    return IWL_FLUSH_SIZE;
+}
+
+/* SCD_QUEUE_CONFIG version 3, "remove" (12 bytes): operation 1, the
+ * station mask, the TID (the management queue's is 15, Linux's
+ * IWL_MGMT_TID). */
+size_t iwl_build_queue_remove(uint8_t *c, unsigned sta_id, unsigned tid)
+{
+    memset(c, 0, IWL_QUEUE_REMOVE_SIZE);
+    le32_put(c + 0, 1);
+    le32_put(c + 4, 1u << sta_id);
+    le32_put(c + 8, tid);
+    return IWL_QUEUE_REMOVE_SIZE;
+}
+
+static unsigned queued(const struct iwl_txq *q)
+{
+    return q->used ? (q->write - q->read) & (IWL_TFD_QUEUE_MAX - 1) : 0;
+}
+
+/* Poll for TX responses until `q` is empty, the firmware died, or the
+ * time is up. */
+static bool txq_wait_empty(struct iwl *d, struct iwl_txq *q, uint32_t ms)
+{
+    uint64_t deadline = timer_uptime_ms() + ms;
+    for (;;) {
+        if (queued(q) == 0)
+            return true;
+        if (d->dead)
+            return false;
+        iwl_rx_poll(d);
+        check_errors(d);
+        if (queued(q) == 0)
+            return true;
+        if (d->dead || timer_uptime_ms() >= deadline)
+            return false;
+        thread_sleep_ms(1);
+    }
+}
+
+/*
+ * The flush's answer (TX_PATH_FLUSH_CMD_RSP version 1; the AX201's
+ * firmware 77 lists it): le16 station, le16 count, then per queue le16
+ * TID, queue, read pointer before and after the flush. The frames before
+ * "after" are done with (the firmware need not send TX responses).
+ */
+static void flush_answer(struct iwl *d)
+{
+    const uint8_t *a = d->answer;
+    if (d->answer_len < 4 || le16_get(a) != STA_ID)
+        return;
+    unsigned count = le16_get(a + 2);
+    for (unsigned i = 0; i < count && i < 16 && 4 + 8 * (size_t)(i + 1) <= d->answer_len; i++) {
+        const uint8_t *e = a + 4 + 8 * i;
+        unsigned queue = le16_get(e + 2), after = le16_get(e + 6);
+        struct iwl_txq *q = d->mgmtq.used && d->mgmtq.id == queue ? &d->mgmtq
+                          : d->dataq.used && d->dataq.id == queue ? &d->dataq : NULL;
+        wifi_trace("iwl: flushed queue %u (TID %u): read %u -> %u", queue, le16_get(e),
+                   le16_get(e + 4), after);
+        if (q != NULL)
+            iwl_txq_reclaim(q, after);
+    }
+}
+
+/*
+ * Empty the station's TX queue before it is removed: let what is queued
+ * go (bounded), then TXPATH_FLUSH and wait for the rest. True when it is
+ * empty; false when the firmware died or the queue would not empty.
+ */
+static bool drain_station(struct iwl *d)
+{
+    struct iwl_txq *q = &d->mgmtq;
+    if (queued(q) == 0)
+        return true;
+    if (txq_wait_empty(d, q, LEAVE_DRAIN_MS))
+        return true;
+    if (d->dead)
+        return false;
+    uint8_t c[IWL_FLUSH_SIZE];
+    iwl_build_flush(c, STA_ID, FLUSH_ALL_TIDS);
+    unsigned before = queued(q);
+    if (cmd(d, GRP_LONG, CMD_TXPATH_FLUSH, 0, c, sizeof c, "TXPATH_FLUSH") < 0)
+        return false;
+    flush_answer(d);
+    if (txq_wait_empty(d, q, LEAVE_FLUSH_MS)) {
+        wifi_trace("iwl: %u frame(s) flushed before leaving", before);
+        return true;
+    }
+    if (!d->dead)
+        wifi_log(KLOG_WARN, "iwl: %u frame(s) still queued after TXPATH_FLUSH", queued(q));
+    return false;
+}
+
 static void remove_queue(struct iwl *d, struct iwl_txq *q, unsigned tid)
 {
-    if (!q->used)
-        return;
-    uint8_t c[12];
-    memset(c, 0, sizeof c);
-    le32_put(c + 0, 1);                         /* remove */
-    le32_put(c + 4, 1u << STA_ID);
-    le32_put(c + 8, tid);
-    if (d->dead) {
+    if (!q->used || d->dead) {
         /* The firmware stopped: its DMA engines were not told to let go of
          * this ring. It stays until the card is stopped (iwl_trans_stop
          * frees it, or keeps it if the card's DMA won't confirm stopping). */
         return;
     }
+    uint8_t c[IWL_QUEUE_REMOVE_SIZE];
+    iwl_build_queue_remove(c, STA_ID, tid);
     (void)cmd(d, GRP_DATA_PATH, CMD_SCD_QUEUE_CONFIG, 0, c, sizeof c, "SCD_QUEUE_CONFIG");
+    if (d->dead)
+        return;                         /* it died on the command: as above */
     iwl_txq_free(d, q);
 }
 
@@ -871,6 +1046,16 @@ static void op_leave(struct wifi_hw *hw)
         return;
     if (!d->dead && (d->sta_added || d->phy_added))
         (void)session_protection(d, ACTION_REMOVE, 0);
+    /* The queue empty first (LEAVING above). If it won't empty, the
+     * firmware is not asked to remove it or the station - the command it
+     * died on: it is restarted instead (on the next poll), which forgets
+     * both, and the station layer reconnects as after any restart. */
+    if (d->sta_added && !d->dead && !drain_station(d) && !d->dead) {
+        wifi_log(KLOG_WARN, "iwl: the TX queue would not empty; restarting the firmware "
+                 "rather than removing it");
+        d->dead = true;
+        d->fw_error = true;
+    }
     remove_queue(d, &d->mgmtq, MGMT_TID);
     if (d->sta_added && !d->dead) {
         uint8_t c[4];
@@ -888,6 +1073,7 @@ static void op_leave(struct wifi_hw *hw)
     if (d->phy_added && !d->dead)
         (void)send_phy_context(d, ACTION_REMOVE, d->phy_channel);
     d->phy_added = false;
+    d->beacon_warned = false;
     memset(&d->bss, 0, sizeof d->bss);
 }
 
