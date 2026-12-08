@@ -12,6 +12,7 @@
 #include "proc/process.h"
 #include "proc/programs.h"
 #include "proc/elf.h"
+#include "proc/port.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
 #include "mm/pmm.h"
@@ -448,6 +449,50 @@ KTEST(desktop_serves_windows_and_survives_bad_programs)
 KTEST(two_processes_talk_through_ports_and_shared_memory)
 {
     KCHECK_EQ(RUN("ipctest"), 0);
+}
+
+/* One sender may fill half a port's queue, never all of it; the kernel's
+ * own messages get in even when it is full (review fix 2). */
+KTEST(one_sender_cannot_fill_a_port_for_everyone)
+{
+    struct port *port = port_create();
+    KCHECK(port != NULL);
+    if (port == NULL)
+        return;
+    char byte = 'x';
+    int plain = 0;                      /* an ordinary port: no share */
+    while (plain < PORT_QUEUE_MAX + 10 && port_send(port, &byte, 1, 5, NULL, 0) == 0)
+        plain++;
+    KCHECK_EQ(plain, PORT_QUEUE_MAX);
+    kobject_put(&port->object);         /* frees the waiting messages */
+    port = port_create();
+    KCHECK(port != NULL);
+    if (port == NULL)
+        return;
+    port->shared = true;                /* as process 1's published port */
+    int sent = 0;
+    while (sent < PORT_QUEUE_MAX + 10 && port_send(port, &byte, 1, 5, NULL, 0) == 0)
+        sent++;
+    KCHECK_EQ(sent, PORT_SENDER_SHARE);
+    int others = 0;
+    for (int64_t pid = 6; pid < 6 + PORT_QUEUE_MAX; pid++)
+        if (port_send(port, &byte, 1, pid, NULL, 0) == 0)
+            others++;
+    KCHECK_EQ(others, PORT_QUEUE_MAX - PORT_SENDER_SHARE);   /* full now */
+    KCHECK_EQ(port_send(port, &byte, 1, 200, NULL, 0), -EAGAIN);
+    int kernel = 0;
+    while (kernel < PORT_KERNEL_EXTRA + 4 && port_send(port, &byte, 1, 0, NULL, 0) == 0)
+        kernel++;
+    KCHECK_EQ(kernel, PORT_KERNEL_EXTRA);
+    struct port_message *m;
+    int received = 0;
+    while (port_receive(port, &m, timer_ticks()) == 0) {
+        port_message_free(m);
+        received++;
+    }
+    KCHECK_EQ(received, PORT_QUEUE_MAX + PORT_KERNEL_EXTRA);
+    KCHECK_EQ(port_send(port, &byte, 1, 5, NULL, 0), 0);     /* room again */
+    kobject_put(&port->object);
 }
 
 KTEST(each_process_has_its_own_fpu_registers)

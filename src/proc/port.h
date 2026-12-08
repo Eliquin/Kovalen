@@ -47,6 +47,9 @@ struct port {
     struct list_node  queue;            /* waiting messages, oldest first */
     uint32_t          queued;
     bool              dead;
+    bool              shared;           /* one sender may fill only
+                                         * PORT_SENDER_SHARE of it (the
+                                         * init port; see port_send) */
     struct wait_queue receivers;
     char              name[PORT_NAME_MAX];
     struct list_node  registry_node;    /* in the name registry if published */

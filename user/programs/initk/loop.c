@@ -242,11 +242,25 @@ static void emit_output_line(size_t i, uint64_t now)
     l->line_cut = false;
 }
 
-static void read_output(size_t i, uint64_t now, bool hung_up)
+/*
+ * One pass reads at most this much of one service's output, and takes at
+ * most this many requests from the port: a service that never stops
+ * writing, or a client that keeps sending, must not keep process 1 from
+ * everything else (exits, deadlines, shutdown, the other services). What
+ * is left waits in the pipe or the port, which stay ready (syscall.h,
+ * struct handle_wait), so the next pass goes on with it - nothing is
+ * dropped. The log's own limit (OUTPUT_BURST) is separate.
+ */
+#define OUTPUT_PASS_CHUNKS   16         /* 16 x 512 bytes = 8 KiB a pass */
+#define PORT_PASS_MESSAGES   16
+
+/* `all`: to the end (its last words: nobody writes any more, and a pipe
+ * holds at most PIPE_BUFFER_SIZE), else one pass's worth. */
+static void read_output(size_t i, uint64_t now, bool all)
 {
     struct live *l = &live[i];
     char chunk[512];
-    for (;;) {
+    for (unsigned pass = 0; all || pass < OUTPUT_PASS_CHUNKS; pass++) {
         long n = file_read(l->output, chunk, sizeof chunk);
         if (n <= 0) {
             if (n == 0 || (n < 0 && n != -EAGAIN)) {
@@ -270,7 +284,6 @@ static void read_output(size_t i, uint64_t now, bool hung_up)
             }
         }
     }
-    (void)hung_up;
 }
 
 /* Its first process ended: drain the rest of its group. */
@@ -561,7 +574,7 @@ answer:
 
 static void drain_port(uint64_t now)
 {
-    for (;;) {
+    for (unsigned k = 0; k < PORT_PASS_MESSAGES; k++) {
         struct init_request rq;
         struct port_message_info info;
         long n = port_receive(port, &rq, sizeof rq, &info, 0);
@@ -787,7 +800,7 @@ int initk_process_one(const char *dir, bool test)
                 drain_port(now);
             } else if (item_is_output[k]) {
                 if (live[i].output == items[k].handle)
-                    read_output((size_t)i, now, (items[k].ready & HANDLE_HUNG_UP) != 0);
+                    read_output((size_t)i, now, false);
             } else if (live[i].handle == items[k].handle &&
                        (items[k].ready & HANDLE_READABLE)) {
                 first_process_ended((size_t)i, now);

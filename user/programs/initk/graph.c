@@ -18,7 +18,9 @@
  *   3. Boot options. `service.<name>=off` wins over everything, a broken
  *      file included: it is how the owner gets past a broken service at
  *      the boot menu, so a service turned off never fails the boot (its
- *      problems are still reported).
+ *      problems are still reported) - except the account or the session
+ *      service: without either nobody can log in, and the boot goes to
+ *      the rescue console instead (initk_core_missing, policy.c).
  *   4. Cycles, among the services still in, over needs and after: in a
  *      cycle every member waits for itself, so none of them starts, and
  *      the cycle is reported with its members and edges. Done after the

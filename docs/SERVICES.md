@@ -209,6 +209,18 @@ check is `initk`'s, never the Task Manager's. `taskmgr --services` and
 `taskmgr --service start|stop|restart NAME` do the same from a shell and
 always ask `initk` (exit 0 done, 1 refused or failed, 2 bad command line).
 
+**Floods.** Every service can reach this port, so a broken one must not
+be able to bury it. The kernel lets one process fill at most half of
+process 1's port (`PORT_SENDER_SHARE`, 32 of `PORT_QUEUE_MAX` 64): past
+that its sends fail with `-EAGAIN` while everyone else still gets in, and
+the kernel's own messages (the console's power request, sender 0) have
+`PORT_KERNEL_EXTRA` (8) places beyond a full queue. Other ports keep the
+plain limit, since a desktop client may send a burst. `initk` itself does
+a bounded amount per pass: at most 16 chunks of one service's output and
+16 messages from its port before it looks at deadlines, exits and the
+other services again, so a service that writes or sends without pause
+can't starve the rest (KTEST `initk_keeps_up_while_services_flood_it`).
+
 The process list (`SYS_PROCESS_LIST`) marks process 1
 (`PROCESS_ENTRY_INIT`) and every process started for a service
 (`PROCESS_ENTRY_SERVICE`), so a task manager can tell Kovalen's own

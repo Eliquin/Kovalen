@@ -7,12 +7,16 @@
  *   spin read     wait for keyboard input forever
  *   spin port     wait for a message on a port forever
  *   spin N        burn CPU for N milliseconds, then exit with code 0
+ *   spin flood    write to its output without end and without a newline
+ *                 (initk must still keep up with everything else)
+ *   spin flood-init  send initk requests without end (the same)
  *   spin tree N   start N copies of `spin sleep`, then sleep forever: a
  *                 big process table and a tree of programs (for the Task
  *                 Manager's End process tree, and to see that it stays
  *                 smooth with a hundred programs)
  */
 #include "kovalen.h"
+#include "abi/init.h"
 
 int main(int argc, char **argv)
 {
@@ -31,6 +35,25 @@ int main(int argc, char **argv)
         struct port_message_info info;
         for (;;)
             port_receive(port, buffer, sizeof buffer, &info, TIMEOUT_FOREVER);
+    } else if (strcmp(mode, "flood") == 0) {
+        static char text[4096];
+        memset(text, 'x', sizeof text);
+        for (;;)
+            file_write(1, text, sizeof text);
+    } else if (strcmp(mode, "flood-init") == 0) {
+        struct init_request rq;
+        memset(&rq, 0, sizeof rq);
+        rq.op = INIT_MSG_LIST;          /* no answer port: nothing comes back */
+        for (;;) {
+            int init = port_lookup(INIT_PORT_NAME);
+            if (init < 0) {
+                sleep_ms(10);
+                continue;
+            }
+            for (int k = 0; k < 100000; k++)
+                port_send(init, &rq, sizeof rq, NO_HANDLE, 0);
+            handle_close(init);
+        }
     } else if (strcmp(mode, "tree") == 0) {
         int64_t count = 0;
         if (argc < 3 || !parse_int(argv[2], &count) || count < 0) {

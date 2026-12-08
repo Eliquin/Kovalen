@@ -260,6 +260,45 @@ KTEST(initk_fails_a_service_that_never_says_it_is_ready)
     KCHECK_EQ(code, 0);
 }
 
+/*
+ * Review fix 2: two services that write without end (no newline, ever)
+ * and one that keeps sending initk requests must not keep process 1 from
+ * its other work: another service's start deadline is still kept on
+ * time, a crash is still noticed, and the shutdown still happens.
+ */
+KTEST(initk_keeps_up_while_services_flood_it)
+{
+    fresh_dir();
+    service("ktflood1", "program = \"spin\"\narguments = [\"flood\"]\n");
+    service("ktflood2", "program = \"spin\"\narguments = [\"flood\"]\n");
+    service("ktflooder", "program = \"spin\"\narguments = [\"flood-init\"]\n");
+    service("ktlate", "program = \"spin\"\narguments = [\"sleep\"]\nready = \"notify\"\n"
+                      "start_timeout = 1\nrestart = \"never\"\nafter = [\"ktflood1\", "
+                      "\"ktflood2\", \"ktflooder\"]\n");
+    service("ktdies", "program = \"crashme\"\narguments = [\"null\"]\nrestart = \"never\"\n"
+                      "after = [\"ktflood1\", \"ktflood2\", \"ktflooder\"]\n");
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool flooding = wait_seen("initk: ktflooder: starting -> ready", 5000);
+    uint64_t t0 = timer_uptime_ms();
+    bool late_failed = wait_seen("initk: ktlate: stopping -> failed", 8000);
+    uint64_t took = timer_uptime_ms() - t0;
+    bool crash_seen = wait_seen("initk: ktdies: ready -> ", 5000);
+    uint64_t t1 = timer_uptime_ms();
+    int code = stop_initk(init, 20000);
+    uint64_t stopping = timer_uptime_ms() - t1;
+    remove_dir();
+
+    KCHECK(flooding);
+    KCHECK(late_failed);
+    KCHECK(took < 4000);                /* its 1 s deadline, kept */
+    KCHECK(crash_seen);
+    KCHECK_EQ(code, 0);                 /* every service stopped */
+    KCHECK(stopping < 10000);
+}
+
 KTEST(initk_reports_broken_files_and_cycles_and_starts_the_rest)
 {
     fresh_dir();

@@ -605,7 +605,13 @@ static int64_t sys_port_publish(uint64_t handle, uint64_t user_name, uint64_t a3
                          &object, NULL);
     if (err < 0)
         return err;
-    err = port_publish(port_from_object(object), name);
+    struct port *port = port_from_object(object);
+    /* Every service talks to process 1's port, so one that floods it must
+     * not keep the others (or the console's power request) out. Other
+     * ports keep the plain limit: a desktop client may send bursts. */
+    if (process_is_init(self()))
+        port->shared = true;
+    err = port_publish(port, name);
     kobject_put(object);
     return err;
 }

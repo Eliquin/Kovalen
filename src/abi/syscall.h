@@ -266,6 +266,11 @@ struct login_info {
 /* Messages. */
 #define PORT_MESSAGE_MAX   256      /* bytes of data per message              */
 #define PORT_QUEUE_MAX     64       /* messages waiting before send says EAGAIN */
+#define PORT_SENDER_SHARE  32       /* ...and from one process: it may fill
+                                     * half, so one that keeps sending can't
+                                     * keep everyone else out             */
+#define PORT_KERNEL_EXTRA  8        /* places only the kernel's own messages
+                                     * may take beyond PORT_QUEUE_MAX     */
 #define PORT_NAME_MAX      32       /* including the terminating '\0'         */
 #define NO_HANDLE          (-1)     /* "no handle attached"                   */
 #define TIMEOUT_FOREVER    UINT64_MAX

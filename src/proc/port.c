@@ -114,6 +114,18 @@ struct port *port_create(void)
     return port;
 }
 
+/* Messages of one sender waiting, port->lock held (at most
+ * PORT_QUEUE_MAX + PORT_KERNEL_EXTRA to count, and only once the queue is
+ * half full). */
+static uint32_t queued_from(struct port *port, int64_t sender_pid)
+{
+    uint32_t count = 0;
+    list_for_each(node, &port->queue)
+        if (list_entry(node, struct port_message, node)->sender_pid == sender_pid)
+            count++;
+    return count;
+}
+
 int port_send(struct port *port, const void *data, size_t size, int64_t sender_pid,
               struct kobject *attached, uint32_t attached_rights)
 {
@@ -133,10 +145,16 @@ int port_send(struct port *port, const void *data, size_t size, int64_t sender_p
 
     uint64_t flags = spin_lock_irqsave(&port->lock);
     int result = 0;
+    /* The kernel's own messages (sender 0: the console's power request)
+     * get a few places more, so a full queue can't keep them out. */
+    uint32_t limit = sender_pid > 0 ? PORT_QUEUE_MAX : PORT_QUEUE_MAX + PORT_KERNEL_EXTRA;
     if (port->dead)
         result = -EPIPE;
-    else if (port->queued >= PORT_QUEUE_MAX)
+    else if (port->queued >= limit)
         result = -EAGAIN;       /* a slow receiver must not eat all memory */
+    else if (port->shared && sender_pid > 0 && port->queued >= PORT_SENDER_SHARE &&
+             queued_from(port, sender_pid) >= PORT_SENDER_SHARE)
+        result = -EAGAIN;       /* one sender may fill half, never all */
     if (result == 0) {
         message->attached = attached;          /* the port owns it now */
         list_push_back(&port->queue, &message->node);
