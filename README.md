@@ -403,6 +403,12 @@ understand all of it.
     `mount`, `umount` and `eject` their USB drives (root: any disk, and
     a directory of its choice), the same rule the kernel applies to the
     Files app
+  - `disk` (root) edits partitions as the Disks app does: `disk show usb0`,
+    `disk new-table usb0 gpt`, `disk create usb0 2G [fat32|raw] [LABEL]`,
+    `disk delete|format|merge|resize|label|name|type|check ...`, `disk
+    jobs`, `disk cancel`. Anything that destroys data says what is lost
+    and asks for the disk's name typed back; Ctrl+C stops a job that can
+    be stopped safely
   - `date set 2026-12-08 14:30` and `timezone set +01:00 Berlin` (root)
     set the clock and the time zone; `lock` locks the screen as the
     desktop's Lock does
