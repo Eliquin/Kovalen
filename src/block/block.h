@@ -112,6 +112,14 @@ struct block_device {
     bool     said_bitlocker;            /* storage logged it once (storage.c) */
     bool     ejected;                   /* unmounted by the person: not
                                          * mounted again by itself (storage.c) */
+    uint64_t boot_end;                  /* whole disks: the stick Kovalen
+                                         * started from - sectors below this
+                                         * hold its boot partitions and are
+                                         * never written (bootdisk.c); 0 =
+                                         * another disk                    */
+    bool     table_write_open;          /* whole disks: ptable_write is
+                                         * writing a table it checked keeps
+                                         * the boot partitions (bootdisk.c) */
     bool     claimed;                   /* whole disks: being changed by the
                                          * disk manager (block_claim)       */
 };

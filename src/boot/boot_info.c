@@ -422,6 +422,11 @@ const char *boot_info_collect(void)
         struct limine_file *file = kernel_file_request.response->kernel_file;
         info.kernel_file_physical = (uint64_t)file->address - info.hhdm_offset;
         info.kernel_file_size = file->size;
+        info.boot_media_type = file->media_type;
+        info.boot_partition_index = file->partition_index;
+        info.boot_mbr_disk_id = file->mbr_disk_id;
+        memcpy(info.boot_gpt_disk_uuid, &file->gpt_disk_uuid, 16);
+        memcpy(info.boot_gpt_part_uuid, &file->gpt_part_uuid, 16);
     }
 
     /* --- optional: modules (user programs) --- */

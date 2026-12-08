@@ -19,6 +19,7 @@
  * little-endian, which is why the constants below look scrambled.
  */
 #include "block/ptable.h"
+#include "block/bootdisk.h"
 #include "block/block.h"
 #include "abi/disk.h"
 #include "mm/kheap.h"
@@ -1071,7 +1072,10 @@ int ptable_write(struct block_device *disk, struct ptable *t, char *what, size_t
         say(what, size, "The disk changed size; nothing written.");
         return -ESTALE;
     }
-    int err;
+    int err = bootdisk_check_table(disk, t, what, size);
+    if (err < 0)
+        return err;
+    disk->table_write_open = true;
     if (t->kind == PT_MBR) {
         struct written w[3];
         size_t n;
@@ -1079,6 +1083,7 @@ int ptable_write(struct block_device *disk, struct ptable *t, char *what, size_t
     } else {
         err = write_gpt_table(disk, t, what, size);
     }
+    disk->table_write_open = false;
     if (err < 0)
         return err;
 

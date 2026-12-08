@@ -100,6 +100,14 @@ struct boot_info {
     uint64_t kernel_file_physical;
     uint64_t kernel_file_size;
 
+    /* The disk the kernel file was read from, as the bootloader saw it:
+     * which stick Kovalen started from (block/bootdisk.c). 0s if unknown. */
+    uint32_t boot_media_type;            /* 0 disk, 1 optical, 2 network    */
+    uint32_t boot_partition_index;       /* 1-based; 0 = the whole disk     */
+    uint32_t boot_mbr_disk_id;
+    uint8_t  boot_gpt_disk_uuid[16];
+    uint8_t  boot_gpt_part_uuid[16];
+
     /* The memory map. */
     struct boot_memory_region memory[BOOT_MAX_MEMORY_REGIONS];
     size_t   memory_count;

@@ -395,6 +395,10 @@ static int transfer(struct block_device *dev, uint64_t lba, size_t count,
         return -EROFS;
 
     uint64_t sector = lba + (dev->parent ? dev->start : 0);
+    /* The boot partitions of the stick Kovalen started from: only a
+     * partition table checked to keep them may be written there. */
+    if (write_buffer != NULL && sector < disk->boot_end && !disk->table_write_open)
+        return -EROFS;
     size_t done = 0;
 
     /* Reading where the previous read of this disk ended: a file being

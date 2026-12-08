@@ -32,6 +32,7 @@
  */
 #include "block/block.h"
 #include "block/ptable.h"
+#include "block/bootdisk.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -54,6 +55,8 @@ int block_scan_partitions(struct block_device *disk)
     err = ptable_read(disk, t);
     if (err == 0 && t->state != PT_OK)
         klog_warn("%s: %s", disk->name, t->note);
+    if (err == 0)
+        bootdisk_mark(disk, t);
 
     int registered = 0;
     for (size_t i = 0; err == 0 && i < t->count; i++) {
@@ -77,6 +80,10 @@ int block_scan_partitions(struct block_device *disk)
         p->partition_number = (int)e->number;
         p->read_only = disk->read_only;
         strlcpy(p->read_only_reason, disk->read_only_reason, sizeof p->read_only_reason);
+        if (!p->read_only && p->start < disk->boot_end) {
+            p->read_only = true;
+            strlcpy(p->read_only_reason, BOOTDISK_REASON, sizeof p->read_only_reason);
+        }
         p->bus = disk->bus;
         ptable_type_name(t, e, p->partition_type, sizeof p->partition_type);
         if (block_register(p) < 0) {
@@ -94,7 +101,7 @@ int block_create_single_partition(struct block_device *disk)
 {
     if (disk->parent != NULL)
         return -EINVAL;
-    if (disk->read_only)
+    if (disk->read_only || disk->boot_end != 0)
         return -EROFS;
     if (block_in_use(disk))
         return -EBUSY;

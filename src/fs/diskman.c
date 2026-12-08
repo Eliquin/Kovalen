@@ -339,6 +339,8 @@ static void describe_locked(struct block_device *disk, struct disk_layout *l,
                 block_put(dev);
             }
             const char *why = e->extended ? NULL : protect_reason(t, e, p->fs);
+            if (!e->extended && e->start < disk->boot_end)
+                why = "boot partition of this stick (kept)";
             if (why != NULL) {
                 p->flags |= DPART_PROTECTED;
                 strlcpy(p->why_protected, why, sizeof p->why_protected);
@@ -1741,6 +1743,29 @@ static bool op_writes(uint32_t op, uint32_t flags)
     return true;
 }
 
+/* Would this job write on the boot partitions of the stick Kovalen
+ * started from? Why, or NULL. (ptable_write and the block layer refuse
+ * it too; this says so before anything is begun.) */
+static const char *touches_boot(const struct disk_request *rq, struct ptable *t,
+                                uint64_t boot_end)
+{
+    if (rq->op == DISK_OP_NEW_TABLE || rq->op == DISK_OP_REPAIR_TABLE)
+        return "a new partition table would remove them";
+    if (rq->op == DISK_OP_CREATE)
+        return rq->start < boot_end ? "the new partition would start among them" : NULL;
+    if (rq->number == 0)
+        return "this would change the whole disk";
+    const struct pt_entry *e = ptable_find(t, rq->number);
+    if (e != NULL && e->start < boot_end)
+        return "this partition is one of them";
+    if (rq->op == DISK_OP_MERGE) {
+        e = ptable_find(t, rq->number2);
+        if (e != NULL && e->start < boot_end)
+            return "the other partition is one of them";
+    }
+    return NULL;
+}
+
 /* One job, start to end. Returns 0 or the error; the message is set. */
 static int run_job(struct run *r)
 {
@@ -1767,6 +1792,14 @@ static int run_job(struct run *r)
     } else if (ptable_read(r->disk, r->t) < 0) {
         say(r, "Out of memory. Nothing was done.");
         err = -ENOMEM;
+    } else if (op_writes(rq->op, rq->flags) && r->disk->boot_end != 0) {
+        const char *why = touches_boot(rq, r->t, r->disk->boot_end);
+        if (why != NULL) {
+            say(r, "%s holds the system Kovalen started from, so its boot partitions (the "
+                "first %lu MiB) never change - %s. Nothing was done.", r->disk->name,
+                (unsigned long)((r->disk->boot_end + 2047) / 2048), why);
+            err = -EROFS;
+        }
     }
     if (err < 0) {
         storage_unlock();

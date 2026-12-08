@@ -1,0 +1,46 @@
+/*
+ * bootdisk.h - which disk is the stick Kovalen started from, and how much
+ * of its start holds the boot partitions (never written).
+ */
+#ifndef KOVALEN_BLOCK_BOOTDISK_H
+#define KOVALEN_BLOCK_BOOTDISK_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include "block/block.h"
+#include "block/ptable.h"
+
+/* What the bootloader said about the disk it read the kernel from. */
+struct bootdisk_media {
+    uint32_t media_type;            /* 0 disk, 1 optical, 2 network          */
+    uint32_t partition_index;       /* 1-based; 0 = the whole disk           */
+    uint32_t mbr_disk_id;           /* 0 = not given                         */
+    uint8_t  gpt_disk_uuid[16];     /* all zero = not given                  */
+};
+
+/* Why the boot partitions can't be written, for people. */
+#define BOOTDISK_REASON "it holds the system Kovalen started from"
+
+/* The sectors [0, end) of the disk to keep: 0 when the disk isn't the one
+ * described by `m`. `sector0` is the disk's first sector, `gpt_header` its
+ * second (may be NULL), `pvd` the 2048 bytes at byte 32768 (an ISO 9660
+ * volume descriptor on a stick written from an ISO; may be NULL), `t` its
+ * table. A pure function, for tests. */
+uint64_t bootdisk_end(const struct bootdisk_media *m, const uint8_t *sector0,
+                      const uint8_t *gpt_header, const uint8_t *pvd,
+                      const struct ptable *t, uint64_t disk_sectors);
+
+/* Set disk->boot_end from the real disk and the bootloader's answer
+ * (called when its partitions are scanned; `t` read from it). */
+void bootdisk_mark(struct block_device *disk, const struct ptable *t);
+
+/* May table `t` be written on `disk`? It must keep the boot partitions
+ * and the boot code exactly as they are. 0, or -EROFS with the reason in
+ * `what` (may be NULL). */
+int bootdisk_check_table(struct block_device *disk, const struct ptable *t,
+                         char *what, size_t size);
+
+/* Tests: take `m` as the bootloader's answer (NULL: the real one again). */
+void bootdisk_pretend(const struct bootdisk_media *m);
+
+#endif
