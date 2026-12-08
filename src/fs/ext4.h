@@ -32,6 +32,23 @@ int ext4_mount(struct block_device *dev, struct filesystem **out);
  * -ENOSPC if it is too small (under 4 MiB), -EROFS, or an I/O error. */
 int ext4_format(struct block_device *dev, const char *label);
 
+/* How far the (unmounted) ext4 volume on `dev` can grow, from its
+ * superblock alone (see ext4_grow.c). */
+struct ext4_grow_info {
+    uint64_t sectors;                   /* its size now                     */
+    uint64_t max_sectors;               /* the most it can grow to          */
+    char     why_not[200];              /* why not further, for people      */
+};
+/* 0, or -EINVAL if `dev` holds no ext4 volume. Only reads. */
+int ext4_grow_peek(struct block_device *dev, struct ext4_grow_info *out);
+
+/* Grow the unmounted ext4 volume on `dev` to `sectors` (the device must
+ * be that big: grow the partition first), crash-safe through its journal.
+ * Rounded down to whole blocks; a last block group too small to be worth
+ * having is left out. 0 (also when there was too little new room to use
+ * any), or an error with `why` saying why in plain words. */
+int ext4_grow(struct block_device *dev, uint64_t sectors, char *why, size_t why_size);
+
 /* Why a mounted ext4 volume is read-only, for people ("" if it isn't). */
 const char *ext4_why_read_only(struct filesystem *fs);
 

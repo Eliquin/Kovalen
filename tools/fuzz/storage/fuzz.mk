@@ -44,7 +44,7 @@ FUZZ_TARGETS := fat exfat ntfs ext4 ptable hid usb elf acpi line_edit smbios
 FUZZ_SRCS_fat    := fs/fat.c lib/unicode.c lib/time.c lib/format.c lib/crc32.c
 FUZZ_SRCS_exfat  := fs/exfat.c lib/unicode.c lib/time.c lib/format.c
 FUZZ_SRCS_ntfs   := fs/ntfs.c lib/unicode.c lib/time.c lib/format.c
-FUZZ_SRCS_ext4   := fs/ext4.c fs/ext4_journal.c fs/ext4_alloc.c fs/ext4_write.c \
+FUZZ_SRCS_ext4   := fs/ext4.c fs/ext4_journal.c fs/ext4_alloc.c fs/ext4_write.c fs/ext4_htree.c fs/ext4_grow.c \
                     fs/ext4_mkfs.c fs/ext4_fsck.c lib/crc32.c lib/format.c
 FUZZ_SRCS_ptable := block/ptable.c block/partition.c block/bootdisk.c lib/unicode.c lib/format.c lib/crc32.c
 FUZZ_SRCS_hid    := drivers/usb/hid.c

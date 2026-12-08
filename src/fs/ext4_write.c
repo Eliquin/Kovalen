@@ -31,12 +31,14 @@
  *     a block-mapped folder can still get entries, but not grow;
  *   - encrypted, verity or "immutable" / "append only" inodes.
  *
+ * Folders with an HTREE (a hashed index over their entries) are changed
+ * through the index, which is kept right (ext4_htree.c); a folder that
+ * outgrows its first block gets one, as on Linux, when the volume has
+ * dir_index. Only an index this driver can't use (an unknown hash, damage)
+ * is dropped instead: INDEX_FL is cleared and the index blocks become
+ * empty blocks of entries, which Linux and e2fsck accept.
+ *
  * What is changed to keep things simple:
- *   - an HTREE folder (a hashed index over its entries) loses the index
- *     the first time it is changed: INDEX_FL is cleared and the index
- *     blocks become empty blocks of entries. The folder is then read in
- *     order, which Linux and e2fsck accept; "e2fsck -D" builds the index
- *     again if anyone wants it.
  *   - an INLINE DATA file or folder (contents inside the inode) is moved
  *     into a block of its own the first time it is changed.
  */
@@ -72,11 +74,13 @@ static uint8_t file_type(uint16_t mode)
     return FT_UNKNOWN;
 }
 
-/* The bytes an entry with a name of `length` needs (rounded to 4). */
-static uint32_t entry_size(uint32_t length)
-{
-    return (DIRENT_HEADER + length + 3) & ~3u;
-}
+#define entry_size ext4_dirent_size
+
+/* What adding one name to a folder may take at most: blocks of the
+ * transaction (a split leaf, index blocks split or grown a level, their
+ * extent tree), and new blocks. */
+#define DIR_ADD_TX          (16 + 4 * EXTENT_MAX_DEPTH)
+#define DIR_ADD_BLOCKS      (4 + 2 * EXTENT_MAX_DEPTH)
 
 /* Data blocks go straight to the device (through its cache). */
 static int data_write(struct volume *v, uint64_t block, uint64_t count, const void *buffer)
@@ -290,7 +294,7 @@ static void set_flags(struct node *n, uint32_t flags)
 }
 
 /* Seal a folder block: its checksum tail (metadata_csum only). */
-static void dir_seal(struct volume *v, struct node *dir, uint8_t *b)
+void ext4_dir_seal(struct volume *v, struct node *dir, uint8_t *b)
 {
     if (!v->csum)
         return;
@@ -301,13 +305,13 @@ static void dir_seal(struct volume *v, struct node *dir, uint8_t *b)
     put32(t + 8, crc32c_raw(dir->csum_seed, b, v->block_size - DIRENT_TAIL_SIZE));
 }
 
-static uint32_t dir_end(const struct volume *v)
+uint32_t ext4_dir_end(const struct volume *v)
 {
     return v->block_size - (v->csum ? DIRENT_TAIL_SIZE : 0);
 }
 
-static void put_entry(struct volume *v, uint8_t *e, uint32_t ino, uint32_t length,
-                      const char *name, size_t name_length, uint8_t type)
+void ext4_dir_put_entry(struct volume *v, uint8_t *e, uint32_t ino, uint32_t length,
+                        const char *name, size_t name_length, uint8_t type)
 {
     put32(e, ino);
     ext4_set_record_length(v, e, length);
@@ -376,13 +380,13 @@ static int inline_file_to_extents(struct volume *v, struct node *n)
  * entry of the two areas (in the inode, then system.data). */
 static int inline_dir_to_extents(struct volume *v, struct node *n)
 {
-    uint32_t bs = v->block_size, end = dir_end(v);
+    uint32_t bs = v->block_size, end = ext4_dir_end(v);
     uint8_t *b = kzalloc(bs);
     if (b == NULL)
         return -ENOMEM;
     uint32_t parent = get32(n->iblock);
-    put_entry(v, b, n->ino, 12, ".", 1, FT_DIR);
-    put_entry(v, b + 12, parent, end - 12, "..", 2, FT_DIR);
+    ext4_dir_put_entry(v, b, n->ino, 12, ".", 1, FT_DIR);
+    ext4_dir_put_entry(v, b + 12, parent, end - 12, "..", 2, FT_DIR);
     uint8_t *last = b + 12;
     uint32_t at = 24;
     int err = 0;
@@ -408,7 +412,7 @@ static int inline_dir_to_extents(struct volume *v, struct node *n)
                     break;
                 }
                 ext4_set_record_length(v, last, (uint32_t)(b + at - last));
-                put_entry(v, b + at, get32(e), end - at, (const char *)e + DIRENT_HEADER, e[6],
+                ext4_dir_put_entry(v, b + at, get32(e), end - at, (const char *)e + DIRENT_HEADER, e[6],
                           e[7]);
                 last = b + at;
                 at += need;
@@ -428,7 +432,7 @@ static int inline_dir_to_extents(struct volume *v, struct node *n)
         err = ext4_meta_fresh(v, block, &dst);
         if (err == 0) {
             memcpy(dst, b, bs);
-            dir_seal(v, n, dst);
+            ext4_dir_seal(v, n, dst);
         }
     }
     kfree(b);
@@ -462,7 +466,7 @@ static int inline_dir_to_extents(struct volume *v, struct node *n)
  */
 static int drop_htree(struct volume *v, struct node *dir)
 {
-    uint32_t bs = v->block_size, end = dir_end(v);
+    uint32_t bs = v->block_size, end = ext4_dir_end(v);
     uint64_t blocks = dir->size / bs;
     uint8_t *scratch = kmalloc(bs);
     if (scratch == NULL)
@@ -508,7 +512,7 @@ static int drop_htree(struct volume *v, struct node *dir)
                 memset(b, 0, bs);
                 ext4_set_record_length(v, b, end);
             }
-            dir_seal(v, dir, b);
+            ext4_dir_seal(v, dir, b);
         }
     }
     kfree(scratch);
@@ -522,19 +526,26 @@ static int drop_htree(struct volume *v, struct node *dir)
     return err;
 }
 
-/* Make a folder ready to be changed: no inline data, no htree. */
+/* Make a folder ready to be changed: no inline data, and an htree only
+ * if we can keep it (else it goes). */
 static int dir_prepare(struct volume *v, struct node *dir)
 {
     int err = may_change(dir);
     if (err == 0 && dir->inline_data != NULL)
         err = inline_dir_to_extents(v, dir);
-    if (err == 0 && (dir->flags & FL_INDEX))
-        err = drop_htree(v, dir);
+    if (err == 0 && (dir->flags & FL_INDEX)) {
+        err = ext4_dx_check(v, dir);
+        if (err == EXT4_BAD_INDEX) {
+            klog_info("ext4: %s: folder inode %u: an index Kovalen can't keep; dropped",
+                      v->dev->name, dir->ino);
+            err = drop_htree(v, dir);
+        }
+    }
     return err;
 }
 
 /* Folder block `lblk` in the transaction, checked; *b = NULL for a hole. */
-static int dir_block_rw(struct volume *v, struct node *dir, uint64_t lblk, uint8_t **b)
+int ext4_dir_leaf_write(struct volume *v, struct node *dir, uint64_t lblk, uint8_t **b)
 {
     struct mapping m;
     *b = NULL;
@@ -555,7 +566,7 @@ static int dir_block_rw(struct volume *v, struct node *dir, uint64_t lblk, uint8
 }
 
 /* Check one entry of a block (as the reader does). */
-static bool entry_ok(const struct volume *v, const uint8_t *e, uint32_t at, uint32_t end)
+bool ext4_dir_entry_ok(const struct volume *v, const uint8_t *e, uint32_t at, uint32_t end)
 {
     if (end - at < DIRENT_HEADER)
         return false;
@@ -564,25 +575,47 @@ static bool entry_ok(const struct volume *v, const uint8_t *e, uint32_t at, uint
            length >= entry_size(e[6]) && get32(e) <= v->inodes_count;
 }
 
+/* One more block at the folder's end (zeroed, in the transaction). The
+ * space was checked by the operation (need_space). */
+int ext4_dir_append(struct volume *v, struct node *dir, uint64_t *lblk, uint8_t **b)
+{
+    uint64_t blocks = dir->size / v->block_size;
+    if (!(dir->flags & FL_EXTENTS))
+        return -EROFS;                  /* growing a block-mapped folder: not done */
+    if (blocks >= MAX_LBLK)
+        return -ENOSPC;
+    uint64_t block, got;
+    int err = block_near(v, dir, blocks, 1, &block, &got);
+    if (err < 0)
+        return err;
+    err = ext4_meta_fresh(v, block, b);
+    if (err == 0)
+        err = ext4_extent_insert(v, dir, (uint32_t)blocks, block, 1, false);
+    if (err == 0) {
+        ext4_inode_add_blocks(v, dir, 1);
+        ext4_inode_set_size(v, dir, (blocks + 1) * v->block_size);
+        err = ext4_inode_store(v, dir);
+    }
+    ext4_node_uncache(dir);
+    *lblk = blocks;
+    return err;
+}
+
 /*
  * Find `name` in a (prepared) folder: the block, the entry's place and
  * the one before it in the block (UINT32_MAX: it is the first). "." and
- * ".." are found too.
+ * ".." are found too (but not in an indexed folder: see dir_set).
  */
-struct place {
-    uint8_t *b;
-    uint64_t lblk;
-    uint32_t at, before;
-};
-
 static int dir_find(struct volume *v, struct node *dir, const char *name, size_t length,
-                    struct place *out)
+                    struct dir_place *out)
 {
+    if (dir->flags & FL_INDEX)
+        return ext4_dx_find(v, dir, name, length, out);
     uint64_t blocks = dir->size / v->block_size;
-    uint32_t end = dir_end(v);
+    uint32_t end = ext4_dir_end(v);
     for (uint64_t lblk = 0; lblk < blocks; lblk++) {
         uint8_t *b;
-        int err = dir_block_rw(v, dir, lblk, &b);
+        int err = ext4_dir_leaf_write(v, dir, lblk, &b);
         if (err < 0)
             return err;
         if (b == NULL)
@@ -590,10 +623,10 @@ static int dir_find(struct volume *v, struct node *dir, const char *name, size_t
         uint32_t before = UINT32_MAX;
         for (uint32_t at = 0; at < end;) {
             uint8_t *e = b + at;
-            if (!entry_ok(v, e, at, end))
+            if (!ext4_dir_entry_ok(v, e, at, end))
                 return -EIO;
             if (get32(e) != 0 && e[6] == length && memcmp(e + DIRENT_HEADER, name, length) == 0) {
-                *out = (struct place){ b, lblk, at, before };
+                *out = (struct dir_place){ b, lblk, at, before };
                 return 0;
             }
             before = at;
@@ -603,22 +636,33 @@ static int dir_find(struct volume *v, struct node *dir, const char *name, size_t
     return -ENOENT;
 }
 
+/* Before a change that adds `name` to a (prepared) folder: will it fit?
+ * Only an index as deep as Linux allows, with the leaf full, says no. */
+static int dir_room(struct volume *v, struct node *dir, const char *name, size_t length)
+{
+    if (dir->flags & FL_INDEX)
+        return ext4_dx_room(v, dir, name, length);
+    return 0;
+}
+
 /* Add the entry `name` -> ino. The name must not be there already. */
 static int dir_add(struct volume *v, struct node *dir, const char *name, size_t length,
                    uint32_t ino, uint8_t type)
 {
-    uint32_t bs = v->block_size, end = dir_end(v), need = entry_size((uint32_t)length);
+    if (dir->flags & FL_INDEX)
+        return ext4_dx_add(v, dir, name, length, ino, type);
+    uint32_t bs = v->block_size, end = ext4_dir_end(v), need = entry_size((uint32_t)length);
     uint64_t blocks = dir->size / bs;
     for (uint64_t lblk = 0; lblk < blocks; lblk++) {
         uint8_t *b;
-        int err = dir_block_rw(v, dir, lblk, &b);
+        int err = ext4_dir_leaf_write(v, dir, lblk, &b);
         if (err < 0)
             return err;
         if (b == NULL)
             continue;
         for (uint32_t at = 0; at < end;) {
             uint8_t *e = b + at;
-            if (!entry_ok(v, e, at, end))
+            if (!ext4_dir_entry_ok(v, e, at, end))
                 return -EIO;
             uint32_t record = ext4_record_length(v, e);
             uint32_t used = get32(e) != 0 ? entry_size(e[6]) : 0;
@@ -628,36 +672,30 @@ static int dir_add(struct volume *v, struct node *dir, const char *name, size_t 
                     e += used;
                 }
                 memset(e, 0, record - used);
-                put_entry(v, e, ino, record - used, name, length, type);
-                dir_seal(v, dir, b);
+                ext4_dir_put_entry(v, e, ino, record - used, name, length, type);
+                ext4_dir_seal(v, dir, b);
                 ext4_node_uncache(dir);
                 return 0;
             }
             at += record;
         }
     }
-    /* No room: one more block. */
-    if (!(dir->flags & FL_EXTENTS))
-        return -EROFS;                  /* growing a block-mapped folder: not done */
-    if (blocks >= MAX_LBLK)
-        return -ENOSPC;
-    int err = need_space(v, 1 + EXTENT_MAX_DEPTH, 0);
-    uint64_t block, got;
-    if (err == 0)
-        err = block_near(v, dir, blocks, 1, &block, &got);
-    if (err < 0)
+    /* No room. A folder of one block gets an index, as on Linux (when
+     * the volume has dir_index); then the name goes in through it. */
+    if (blocks == 1 && (v->compat & COMPAT_DIR_INDEX) && (dir->flags & FL_EXTENTS) &&
+        !(dir->flags & FL_CASEFOLD)) {
+        int err = ext4_dx_make_index(v, dir);
+        if (err == 0)
+            err = ext4_dx_add(v, dir, name, length, ino, type);
         return err;
-    uint8_t *b;
-    err = ext4_meta_fresh(v, block, &b);
-    if (err == 0) {
-        put_entry(v, b, ino, end, name, length, type);
-        dir_seal(v, dir, b);
-        err = ext4_extent_insert(v, dir, (uint32_t)blocks, block, 1, false);
     }
+    /* Else one more block. */
+    uint64_t lblk;
+    uint8_t *b;
+    int err = ext4_dir_append(v, dir, &lblk, &b);
     if (err == 0) {
-        ext4_inode_add_blocks(v, dir, 1);
-        ext4_inode_set_size(v, dir, (blocks + 1) * bs);
-        err = ext4_inode_store(v, dir);
+        ext4_dir_put_entry(v, b, ino, end, name, length, type);
+        ext4_dir_seal(v, dir, b);
     }
     ext4_node_uncache(dir);
     return err;
@@ -666,7 +704,7 @@ static int dir_add(struct volume *v, struct node *dir, const char *name, size_t 
 /* Remove the entry `name`; its inode number in *ino. */
 static int dir_remove(struct volume *v, struct node *dir, const char *name, size_t length)
 {
-    struct place p;
+    struct dir_place p;
     int err = dir_find(v, dir, name, length, &p);
     if (err < 0)
         return err;
@@ -679,7 +717,7 @@ static int dir_remove(struct volume *v, struct node *dir, const char *name, size
     } else {
         put32(e, 0);                    /* the first of a block: just unused */
     }
-    dir_seal(v, dir, p.b);
+    ext4_dir_seal(v, dir, p.b);
     ext4_node_uncache(dir);
     return 0;
 }
@@ -688,13 +726,15 @@ static int dir_remove(struct volume *v, struct node *dir, const char *name, size
 static int dir_set(struct volume *v, struct node *dir, const char *name, size_t length,
                    uint32_t ino, uint8_t type)
 {
-    struct place p;
+    if ((dir->flags & FL_INDEX) && length == 2 && memcmp(name, "..", 2) == 0)
+        return ext4_dx_set_parent(v, dir, ino);     /* in the index root */
+    struct dir_place p;
     int err = dir_find(v, dir, name, length, &p);
     if (err < 0)
         return err;
     put32(p.b + p.at, ino);
     p.b[p.at + 7] = type;
-    dir_seal(v, dir, p.b);
+    ext4_dir_seal(v, dir, p.b);
     ext4_node_uncache(dir);
     return 0;
 }
@@ -994,9 +1034,11 @@ static int create_file(struct volume *v, struct node *dir, const char *name, siz
 {
     int err = dir_prepare(v, dir);
     if (err == 0)
-        err = ext4_tx_room(v, 24 + 2 * EXTENT_MAX_DEPTH);
+        err = ext4_tx_room(v, 24 + 2 * EXTENT_MAX_DEPTH + DIR_ADD_TX);
     if (err == 0)
-        err = need_space(v, 2 + EXTENT_MAX_DEPTH, 1);
+        err = need_space(v, 1 + DIR_ADD_BLOCKS, 1);
+    if (err == 0)
+        err = dir_room(v, dir, name, length);
     if (err < 0)
         return err;
     struct node *n = NULL;
@@ -1085,14 +1127,16 @@ int ext4_w_mkdir(struct filesystem *fs, const char *path)
     if (err == -ENOENT)
         err = dir_prepare(v, dir);
     if (err == 0)
-        err = ext4_tx_room(v, 32 + 2 * EXTENT_MAX_DEPTH);
+        err = ext4_tx_room(v, 32 + 2 * EXTENT_MAX_DEPTH + DIR_ADD_TX);
     if (err == 0)
-        err = need_space(v, 3 + 2 * EXTENT_MAX_DEPTH, 1);
+        err = need_space(v, 2 + EXTENT_MAX_DEPTH + DIR_ADD_BLOCKS, 1);
+    if (err == 0)
+        err = dir_room(v, dir, name, length);
     if (err < 0) {
         ext4_node_put(v, dir);
         return err;
     }
-    uint32_t bs = v->block_size, end = dir_end(v);
+    uint32_t bs = v->block_size, end = ext4_dir_end(v);
     err = new_inode(v, dir, S_IFDIR | 0755, &n);
     uint64_t block = 0, got;
     if (err == 0)
@@ -1101,9 +1145,9 @@ int ext4_w_mkdir(struct filesystem *fs, const char *path)
     if (err == 0)
         err = ext4_meta_fresh(v, block, &b);
     if (err == 0) {
-        put_entry(v, b, n->ino, 12, ".", 1, FT_DIR);
-        put_entry(v, b + 12, dir->ino, end - 12, "..", 2, FT_DIR);
-        dir_seal(v, n, b);
+        ext4_dir_put_entry(v, b, n->ino, 12, ".", 1, FT_DIR);
+        ext4_dir_put_entry(v, b + 12, dir->ino, end - 12, "..", 2, FT_DIR);
+        ext4_dir_seal(v, n, b);
         err = ext4_extent_insert(v, n, 0, block, 1, false);
     }
     if (err == 0) {
@@ -1289,9 +1333,11 @@ int ext4_w_rename(struct filesystem *fs, const char *from, const char *to)
     if (err == 0 && moving_dir)
         err = dir_prepare(v, n);
     if (err == 0)
-        err = ext4_tx_room(v, 48 + 2 * EXTENT_MAX_DEPTH);
+        err = ext4_tx_room(v, 48 + 2 * EXTENT_MAX_DEPTH + DIR_ADD_TX);
     if (err == 0 && old == NULL)
-        err = need_space(v, 1 + EXTENT_MAX_DEPTH, 0);
+        err = need_space(v, DIR_ADD_BLOCKS, 0);
+    if (err == 0 && old == NULL)
+        err = dir_room(v, ddir, dname, dlength);
     if (err < 0)
         goto done;
 
@@ -1365,9 +1411,11 @@ int ext4_w_link(struct filesystem *fs, const char *existing, const char *path)
     if (err == 0)
         err = dir_prepare(v, dir);
     if (err == 0)
-        err = ext4_tx_room(v, 24 + 2 * EXTENT_MAX_DEPTH);
+        err = ext4_tx_room(v, 24 + 2 * EXTENT_MAX_DEPTH + DIR_ADD_TX);
     if (err == 0)
-        err = need_space(v, 1 + EXTENT_MAX_DEPTH, 0);
+        err = need_space(v, DIR_ADD_BLOCKS, 0);
+    if (err == 0)
+        err = dir_room(v, dir, name, length);
     if (err == 0) {
         err = dir_add(v, dir, name, length, n->ino, FT_REG);
         if (err == 0)
@@ -1410,9 +1458,11 @@ int ext4_w_symlink(struct filesystem *fs, const char *path, const char *target)
     if (err == -ENOENT)
         err = dir_prepare(v, dir);
     if (err == 0)
-        err = ext4_tx_room(v, 32 + 2 * EXTENT_MAX_DEPTH);
+        err = ext4_tx_room(v, 32 + 2 * EXTENT_MAX_DEPTH + DIR_ADD_TX);
     if (err == 0)
-        err = need_space(v, 3 + 2 * EXTENT_MAX_DEPTH, 1);
+        err = need_space(v, 2 + EXTENT_MAX_DEPTH + DIR_ADD_BLOCKS, 1);
+    if (err == 0)
+        err = dir_room(v, dir, name, length);
     if (err < 0) {
         ext4_node_put(v, dir);
         return err;

@@ -353,7 +353,9 @@ sys.stdout.buffer.write(bytes((i * 7 + i // 251) & 255 for i in range(65536)))")
                [ "$(dbg 'cat /hello.txt' "${part}")" != "$(printf 'Hello from Linux!\nand from Kovalen')" ] ||
                [ "$(dbg 'cat "/Kovalen wrote this/a/b/c/deep.txt"' "${part}" | tr -d '\0')" != "deep down" ] ||
                ! dbg 'ls /big-folder' "${part}" | grep -q 'entry-new.txt' ||
+               ! dbg 'ls /big-folder' "${part}" | grep -q 'kovalen-1199.txt' ||
                dbg 'ls /big-folder' "${part}" | grep -q 'entry-0000.txt' ||
+               ! dbg 'htree /big-folder' "${part}" | grep -q 'Root node dump' ||
                ! dbg 'stat /secret.txt' "${part}" | grep -q 'Mode: *0600'; then
                 echo "==> what the kernel wrote to ext4 partition ${i} doesn't read back in Linux's debugfs" >&2
                 EXT4_BAD=1

@@ -112,7 +112,7 @@
 #define REVOKE_HEADER       16
 
 #define RUNS_MAX            4096        /* a journal in more pieces: refused */
-#define TX_BUFFERS_MAX      1024        /* the most blocks one transaction holds */
+#define TX_BUFFERS_MAX      2048        /* the most blocks one transaction holds */
 
 /* ------------------------------------------------------ the log itself -- */
 
@@ -614,8 +614,8 @@ int ext4_journal_start(struct volume *v)
     struct transaction *tx = &v->tx;
     uint32_t log = j->maxlen - j->first;
     tx->limit = log / 4;
-    if (tx->limit > TX_BUFFERS_MAX / 2)
-        tx->limit = TX_BUFFERS_MAX / 2;
+    if (tx->limit > TX_BUFFERS_MAX / 4)
+        tx->limit = TX_BUFFERS_MAX / 4;
     return write_journal_superblock(v);
 }
 
@@ -854,6 +854,17 @@ static uint32_t log_free(const struct journal *j)
         return size;
     uint32_t used = j->head >= j->start ? j->head - j->start : size - (j->start - j->head);
     return size - used - 1;
+}
+
+uint32_t ext4_tx_max(const struct volume *v)
+{
+    const struct journal *j = &v->journal;
+    uint32_t size = j->maxlen - j->first, most = TX_BUFFERS_MAX;
+    /* With room for its descriptor blocks and the commit (an empty log
+     * after a checkpoint). */
+    while (most > 0 && log_blocks_needed(v, most) + 1 > size)
+        most -= most > 64 ? 64 : most;
+    return most;
 }
 
 int ext4_checkpoint(struct volume *v)

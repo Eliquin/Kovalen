@@ -264,8 +264,13 @@ understand all of it.
   a volume Linux marked as having errors, a damaged journal or one with
   features Kovalen doesn't know, and a few rare features (quotas,
   bigalloc, ...) stay read-only, and the kernel log and the shell say
-  why. `format --ext4 sata1` makes a new ext4 volume, and `fsck` checks
-  one (it only looks; repairs are Linux's `e2fsck`). Which volume is
+  why. Big folders keep their hashed index (htree) up to date, as Linux
+  does, so a name is found among tens of thousands without reading them
+  all. `format --ext4 sata1` makes a new ext4 volume (flex_bg, folder
+  indexes, and room set aside to grow it, as `mkfs.ext4` does); `disk
+  resize` and `disk grow` make an ext4 volume bigger, crash-safe through
+  its journal (never smaller), and `fsck` checks one (it only looks;
+  repairs are Linux's `e2fsck`). Which volume is
   mounted where is up to the disk service
   `diskk`: root can give a stick, by its serial number, its own folder
   (`/backup`), make it read-only or keep it from being mounted by itself
@@ -288,7 +293,8 @@ understand all of it.
   launcher): every disk with a map of its partitions and free space, and a
   table of volumes (label, type, file system, size, use, mount point).
   Root can make a new **GPT or MBR** partition table, **create**,
-  **delete**, **format** (FAT32), **grow and shrink** a FAT32 volume,
+  **delete**, **format** (FAT32), **grow and shrink** a FAT32 volume
+  (and, from the `disk` command, grow an ext4 one),
   **merge** it with the free space after it, **check and repair** it,
   rename it, change a partition's type, mount and unmount, and repair a
   GPT whose first copy is damaged from its backup. Every change runs as a
@@ -427,7 +433,8 @@ understand all of it.
   - `disk` (root) edits partitions as the Disks app does: `disk show usb0`,
     `disk new-table usb0 gpt`, `disk create usb0 2G [fat32|raw] [LABEL]`,
     `disk delete|format|merge|resize|label|name|type|check ...`, `disk
-    jobs`, `disk cancel`. Anything that destroys data says what is lost
+    grow usb0p2` (an ext4 volume fills its partition), `disk jobs`, `disk
+    cancel`. Anything that destroys data says what is lost
     and asks for the disk's name typed back; Ctrl+C stops a job that can
     be stopped safely
   - `date set 2026-12-08 14:30` and `timezone set +01:00 Berlin` (root)
@@ -695,7 +702,9 @@ Read the files in the order the computer runs them:
 | 82a | `src/fs/ext4.c` | **ext4 (reading):** superblock, groups and inodes, extent trees and ext2's block maps, folders with an htree read in order, inline data, CRC-32C on every piece of metadata, and what a hostile disk can't make it do |
 | 82b | `src/fs/ext4_journal.c` | **A journal (jbd2):** transactions, descriptor, revoke and commit blocks, replaying after a crash in three passes, checkpointing, and why data is written before the metadata that points at it |
 | 82c | `src/fs/ext4_alloc.c`, `ext4_write.c` | **ext4 (writing):** bitmaps and free counts, growing and splitting an extent tree, folders and their checksum tails, renames and link counts, the orphan list for files deleted while open |
-| 82d | `src/fs/ext4_mkfs.c`, `ext4_fsck.c` | **Making and checking ext4:** the layout of a new volume (groups, backups, the journal), and checking that every block is owned once |
+| 82d | `src/fs/ext4_mkfs.c`, `ext4_fsck.c` | **Making and checking ext4:** the layout of a new volume (groups, flex groups, backups, the reserved descriptor blocks, the journal), and checking that every block is owned once |
+| 82e | `src/fs/ext4_htree.c` | **Folder indexes (htree):** Linux's name hashes, a B-tree of hash ranges two or three levels deep, splitting a full leaf, and what "continued" means when two names share a hash |
+| 82f | `src/fs/ext4_grow.c` | **Growing a volume:** new block groups, the resize inode's odd lists, and growing in steps that each commit whole through the journal |
 | 83 | `user/programs/files/menu.c`, `properties.c` | **Right-click menus and Properties:** one function that measures, draws and hit-tests; counting a huge folder without freezing the window; showing only what the kernel would allow |
 | 84 | `src/proc/terminal.h`, `terminal.c` | **Terminals:** a pseudo-terminal - two rings, a foreground of its own, hanging up when the window closes |
 | 85 | `src/shell/common.h` (`struct shell_session`), `shell.c` (`shell_terminal_main`) | Many shells at once: everything a shell remembers moved into a session; where `kprintf` goes (`src/lib/kprintf.c`) |
@@ -1465,9 +1474,12 @@ extent tree cut, a rename, a symbolic link, chmod - and afterwards Linux's
 `e2fsck -fn` must find every volume clean and `debugfs` must read what
 Kovalen wrote (needs `e2fsprogs` and `gdisk`). `make ext4-host-check`
 runs the ext4 driver on the host against `e2fsck`: every operation on
-new volumes, the same changes to Linux-made volumes, and a workload cut
-off by a "power cut" at many places, after which both Kovalen's and
-Linux's journal replay must leave a clean volume. Inside Kovalen, `run filetest /disk`
+new volumes of 16 sizes, the same changes to Linux-made volumes, folders
+of tens of thousands of names (hash collisions, an index full to its last
+level), volumes grown by Kovalen and by Linux's `resize2fs`, and a
+workload - and a grow - cut off by a "power cut" at many places, after
+which both Kovalen's and Linux's journal replay must leave a clean
+volume. Inside Kovalen, `run filetest /disk`
 tests the file system calls on the disk from a user program.
 
 The disk manager gets two more SATA disks of its own. Kernel tests make a

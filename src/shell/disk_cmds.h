@@ -11,7 +11,9 @@
  *   disk delete PART                 delete a partition ("usb0p2")
  *   disk format PART [LABEL]         erase it, a new FAT32 volume
  *   disk merge PART NEXT             NEXT is deleted, PART grows into it
- *   disk resize PART SIZE            grow or shrink a FAT32 partition
+ *   disk resize PART SIZE            grow or shrink a FAT32 partition, grow an
+ *                                    ext4 one
+ *   disk grow PART                   an ext4 volume grows to fill its partition
  *   disk label PART TEXT             the FAT32 label
  *   disk name PART TEXT              the GPT partition name
  *   disk type PART TYPE              basic, linux, efi, ntfs or 0xNN (MBR)
@@ -41,7 +43,7 @@ enum disk_subcommand {
     DISK_SUB_UNKNOWN, DISK_SUB_HELP, DISK_SUB_LIST, DISK_SUB_SHOW, DISK_SUB_NEW_TABLE,
     DISK_SUB_CREATE, DISK_SUB_DELETE, DISK_SUB_FORMAT, DISK_SUB_MERGE, DISK_SUB_RESIZE,
     DISK_SUB_LABEL, DISK_SUB_NAME, DISK_SUB_TYPE, DISK_SUB_CHECK, DISK_SUB_REPAIR,
-    DISK_SUB_JOBS, DISK_SUB_CANCEL,
+    DISK_SUB_JOBS, DISK_SUB_CANCEL, DISK_SUB_GROW,
 };
 enum disk_subcommand disk_parse_subcommand(const char *word);
 /* Does it change a disk (root only)? */

@@ -186,7 +186,7 @@ struct disk_part {
     char     why_protected[48];     /* "Windows (NTFS)", "EFI system", ...   */
     uint64_t fs_bytes;              /* the file system's size (0: unknown)   */
     uint64_t fs_free;               /* free bytes (DPART_FREE_KNOWN)         */
-    uint64_t fs_max_sectors;        /* FAT32: largest size it can grow to (its FAT); 0 */
+    uint64_t fs_max_sectors;        /* FAT32, ext4: largest size it can grow to; 0 */
     uint32_t cluster_size;          /* FAT32: bytes per cluster              */
     uint32_t reserved;
 };

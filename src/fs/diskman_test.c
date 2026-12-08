@@ -12,6 +12,7 @@
 #include "fs/diskman.h"
 #include "fs/storage.h"
 #include "fs/fat.h"
+#include "fs/ext4.h"
 #include "fs/vfs.h"
 #include "block/block.h"
 #include "block/ptable.h"
@@ -778,6 +779,84 @@ KTEST(diskman_merges_two_partitions)
     KCHECK_EQ(mount_part("ktdma", 1, path), 0);
     KCHECK(file_intact(path, "keep.bin"));
     KCHECK_EQ(unmount_part("ktdma", 1), 0);
+    kfree(l);
+    drop_disk(disk);
+}
+
+static int ext4_check_call(struct filesystem *fs, void *report)
+{
+    return ext4_check(fs, report);
+}
+
+/* An ext4 volume: grows (with its partition, or alone to fill it), never
+ * shrinks; merged into, it grows too. */
+KTEST(diskman_grows_an_ext4_volume)
+{
+    struct block_device *disk = make_disk("ktdmg", DISK_GIB);
+    KCHECK(disk != NULL);
+    KCHECK_EQ(gpt_with_partition("ktdmg", MIB, 64 * MIB, false), 0);
+    /* ext4 on the first half of the partition only. */
+    struct block_device *part = block_get("ktdmgp1");
+    KCHECK(part != NULL);
+    if (part != NULL) {
+        uint64_t sectors = part->sectors;
+        part->sectors = 32 * MIB;
+        KCHECK_EQ(ext4_format(part, "KTEXT"), 0);
+        part->sectors = sectors;
+        block_put(part);
+    }
+    char path[FILE_PATH_MAX];
+    KCHECK_EQ(mount_part("ktdmg", 1, path), 0);
+    KCHECK_EQ(write_file(path, "keep.bin"), 0);
+    KCHECK_EQ(unmount_part("ktdmg", 1), 0);
+    struct disk_layout *l = describe("ktdmg");
+    KCHECK(l != NULL);
+    KCHECK_EQ(part_of(l, 1)->fs, DISK_FS_EXT4);
+    KCHECK_EQ(part_of(l, 1)->fs_bytes, 32 * MIB * 512);
+
+    /* Protected (Linux's): only with its name typed. */
+    struct disk_request r = request(DISK_OP_RESIZE, "ktdmg");
+    r.number = 1;
+    r.sectors = 64 * MIB;
+    RUN_EQ(r, -EACCES);
+    /* The same size: the volume alone grows to fill the partition. */
+    strlcpy(r.confirm, "ktdmgp1", sizeof r.confirm);
+    RUN_EQ(r, 0);
+    KCHECK(strstr(last.message, "fills its partition") != NULL);
+    KCHECK_EQ(diskman_describe("ktdmg", l), 0);
+    KCHECK_EQ(part_of(l, 1)->fs_bytes, 64 * MIB * 512);
+    /* Again: nothing to do. */
+    RUN_EQ(r, -EINVAL);
+    KCHECK(strstr(last.message, "fills it") != NULL);
+    /* Bigger: the partition, then the volume. */
+    r.sectors = 300 * MIB;
+    RUN_EQ(r, 0);
+    KCHECK_EQ(diskman_describe("ktdmg", l), 0);
+    KCHECK_EQ(part_of(l, 1)->sectors, 300 * MIB);
+    KCHECK_EQ(part_of(l, 1)->fs_bytes, 300 * MIB * 512);
+    /* Never smaller. */
+    r.sectors = 200 * MIB;
+    RUN_EQ(r, -EINVAL);
+    KCHECK(strstr(last.message, "only make ext4 volumes bigger") != NULL);
+    /* Merged into: grows over the next partition. */
+    struct disk_request c = request(DISK_OP_CREATE, "ktdmg");
+    c.start = 301 * MIB;
+    c.sectors = 100 * MIB;
+    RUN_EQ(c, 0);
+    struct disk_request m = request(DISK_OP_MERGE, "ktdmg");
+    m.number = 1;
+    m.number2 = 2;
+    strlcpy(m.confirm, "ktdmgp1", sizeof m.confirm);
+    RUN_EQ(m, 0);
+    KCHECK_EQ(diskman_describe("ktdmg", l), 0);
+    KCHECK_EQ(part_of(l, 1)->fs_bytes, 400 * MIB * 512);
+    KCHECK_EQ(mount_part("ktdmg", 1, path), 0);
+    KCHECK(file_intact(path, "keep.bin"));
+    KCHECK_EQ(write_file(path, "new.bin"), 0);
+    struct ext4_check_report report;
+    KCHECK_EQ(vfs_with_filesystem(path, ext4_check_call, &report), 0);
+    KCHECK_EQ(report.problems, 0);
+    KCHECK_EQ(unmount_part("ktdmg", 1), 0);
     kfree(l);
     drop_disk(disk);
 }

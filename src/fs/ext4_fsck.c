@@ -13,7 +13,9 @@
  *      number of blocks counted must be what the inode says it has.
  *   3. Every folder is read: each entry adds one to its inode's count of
  *      names (and a subfolder one to its parent's, for its ".."). Each
- *      inode's link count must be that number.
+ *      inode's link count must be that number. A folder's htree index is
+ *      walked whole: every block reached once, every name where its hash
+ *      says (ext4_dx_verify).
  *   4. The map is compared with the block bitmaps, and every free count
  *      (each group's, the superblock's) with what was counted.
  *
@@ -287,6 +289,12 @@ static void count_names(struct checker *c, uint32_t ino)
     if (r < 0)
         problem(c, &c->r->bad_entries, "a folder can't be read (folder, error)", ino,
                 (uint64_t)-r);
+    if (r == 0 && ext4_dx_usable(v, n) && !(n->flags & FL_CASEFOLD)) {
+        uint32_t wrong = ext4_dx_verify(v, n);
+        if (wrong > 0)
+            problem(c, &c->r->bad_entries, "a folder's index is wrong (folder, problems)", ino,
+                    wrong);
+    }
     kfree(e);
     ext4_node_put(v, n);
 }
