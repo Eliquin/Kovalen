@@ -227,6 +227,8 @@ KTEST(terminals_one_account_takes_only_its_share_and_root_keeps_one)
 
 KTEST(audio_streams_one_account_takes_only_its_share)
 {
+    unsigned streams = audio_stream_count();
+    size_t programs = audio_list_programs(NULL, 0);
     char per_program[8];
     ksnprintf(per_program, sizeof per_program, "%u", AUDIO_STREAMS_PER_PROGRAM);
     /* Two programs of A hold 16 streams: A's share. */
@@ -247,4 +249,12 @@ KTEST(audio_streams_one_account_takes_only_its_share)
     KCHECK(usage_becomes(A, ACCOUNT_AUDIO_STREAMS, 0));
     run_as(A, "audio", "3", "crash");
     KCHECK(usage_becomes(A, ACCOUNT_AUDIO_STREAMS, 0));
+    /* The mixer lets go of the ended programs' records and faded streams
+     * a little later: wait, so the next test starts from the same place. */
+    uint64_t deadline = timer_deadline_ms(10000);
+    while ((audio_stream_count() != streams || audio_list_programs(NULL, 0) != programs) &&
+           timer_ticks() < deadline)
+        thread_sleep_ms(10);
+    KCHECK_EQ(audio_stream_count(), streams);
+    KCHECK_EQ(audio_list_programs(NULL, 0), programs);
 }
