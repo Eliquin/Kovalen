@@ -8,10 +8,12 @@
 #include "sched/profile.h"
 #include "fs/logkeep.h"
 #include <stdint.h>
+#include <stdarg.h>
 #include "shell/shell.h"
 #include "kernel.h"
 #include "lib/panic.h"
 #include "lib/kprintf.h"
+#include "lib/format.h"
 #include "lib/klog.h"
 #include "arch/x86_64/cpu_info.h"
 #include "boot/boot_info.h"
@@ -35,6 +37,7 @@
 #include "shell/input_cmds.h"
 #include "shell/common.h"
 #include "shell/users.h"
+#include "shell/complete.h"
 #include "shell/clip.h"
 #include "shell/net_cmds.h"           /* [net] */
 #include "proc/process.h"
@@ -407,84 +410,190 @@ static void cmd_crash(const char *args)
  *   2. add a line for it in this table
  * `args` is the text typed after the command name (or "" if none).
  */
+/* The categories `help` shows, in this order (the table is sorted by
+ * them). `key` is what 'help KEY' takes. */
+enum command_category {
+    CAT_CONSOLE, CAT_FILES, CAT_PROGRAMS, CAT_ACCOUNTS, CAT_SYSTEM, CAT_DISKS,
+    CAT_NETWORK, CAT_DEVICES, CAT_POWER, CAT_DEBUG, CAT_COUNT
+};
+
+static const struct {
+    const char *key;
+    const char *title;
+} categories[CAT_COUNT] = {
+    [CAT_CONSOLE]  = { "console",  "Console" },
+    [CAT_FILES]    = { "files",    "Files and folders" },
+    [CAT_PROGRAMS] = { "programs", "Programs" },
+    [CAT_ACCOUNTS] = { "accounts", "Accounts and sign-in" },
+    [CAT_SYSTEM]   = { "system",   "System" },
+    [CAT_DISKS]    = { "disks",    "Disks and volumes" },
+    [CAT_NETWORK]  = { "network",  "Network" },
+    [CAT_DEVICES]  = { "devices",  "Devices" },
+    [CAT_POWER]    = { "power",    "Power" },
+    [CAT_DEBUG]    = { "debug",    "Debugging" },
+};
+
 struct command {
     const char *name;
     void (*function)(const char *args);
+    uint8_t category;               /* enum command_category */
+    /* ROOT: only root may run it - it reaches past the file permissions
+     * (raw disks, the kernel itself). As `user` the shell says so and
+     * points at sudo, instead of failing half-way with a puzzling error;
+     * `help` and Tab don't show it to anyone else. (The kernel or the
+     * service behind it refuses others too: the shell's check is for a
+     * clear message, not the protection.)
+     * ALIAS: another name for the command before it with the same
+     * function; `help` shows it on that command's line. */
+    uint8_t flags;
     const char *description;
-    /* Only root may run it: it reaches past the file permissions (raw
-     * disks, the kernel itself). As `user` the shell says so and points at
-     * sudo, instead of failing half-way with a puzzling error. */
-    bool root_only;
 };
-#define ROOT true                   /* the table's last column */
+#define ROOT  1u
+#define ALIAS 2u
 
 static const struct command commands[] = {
-    { "help",     cmd_help,     "show this list", false },
-    { "clear",    cmd_clear,    "clear the screen", false },
-    { "echo",     cmd_echo,     "print text: 'echo hi', or into a file: 'echo hi > a.txt' (>> adds)", false },
-    { "info",     cmd_info,     "show system information", false },
-    { "profile",  cmd_profile,  "where the processors spend their time: 'profile 10'", ROOT },
-    { "log",      cmd_log,      "the kernel's messages since boot; 'log problems': only warnings; 'log previous'", ROOT },
-    { "mem",      cmd_mem,      "memory use ('mem map': the memory map, 'mem check': check the allocators)", false },
-    { "uptime",   cmd_uptime,   "time since boot", false },
-    { "date",     cmd_date,     "show the current date and time", false },
-    { "ps",       cmd_ps,       "list the running threads and programs", false },
-    { "cpus",     cmd_cpus,     "list the processors: what each runs, how busy it is", false },
-    { "programs", cmd_programs, "list the programs you can run", false },
-    { "run",      cmd_run,      "run a program: 'run hello', 'run spin &' (Ctrl+C stops it)", false },
-    { "service",  cmd_service,  "the system services: 'service list', 'service status NAME'", false },
-    { "config",   cmd_config,   "settings: 'config list', 'config show desktop', 'config help'", false },
-    { "desktop",  cmd_desktop,  "start the graphical desktop (restarted if it crashes)", false },
-    { "clip",     cmd_clip,     "the clipboard: 'clip' shows it, 'clip hi', 'clip < a.txt', 'clip > b.txt'", false },
-    { "jobs",     cmd_jobs,     "list programs running in the background", false },
-    { "whoami",   cmd_whoami,   "show which account the shell acts as", false },
-    { "id",       cmd_id,       "the account's numbers: 'id', 'id root'", false },
-    { "su",       cmd_su,       "act as another account: 'su' (root), 'su alice'; 'exit' goes back", false },
-    { "exit",     cmd_exit,     "go back to the account you had before 'su' (or log out)", false },
-    { "sudo",     cmd_sudo,     "run one command as root (asks root's password): 'sudo format sata1'", false },
-    { "logout",   cmd_logout,   "log out: everything you started ends, the login screen comes back", false },
-    { "passwd",   cmd_passwd,   "change your password; root: 'passwd alice' changes anyone's", false },
-    { "users",    cmd_users,    "accounts: 'users', 'users create alice', 'users delete alice'", ROOT },
-    { "chmod",    cmd_chmod,    "change permissions: 'chmod 644 a.txt', 'chmod u+x', 'chmod go-w'", false },
-    { "chown",    cmd_chown,    "change a file's owner (root): 'chown alice:alice a.txt'", false },
-    { "kill",     cmd_kill,     "stop a program by its process id or name: 'kill 3', 'kill netk'", false },
-    { "sleep",    cmd_sleep,    "sleep for some seconds, e.g. 'sleep 5'", false },
-    { "pwd",      cmd_pwd,      "show the current directory", false },
-    { "cd",       cmd_cd,       "change directory: 'cd /disk', 'cd ..'", false },
-    { "ls",       cmd_ls,       "list a directory: 'ls', 'ls /disk'", false },
-    { "cat",      cmd_cat,      "show a file: 'cat notes.txt'", false },
-    { "touch",    cmd_touch,    "create an empty file", false },
-    { "cp",       cmd_cp,       "copy a file: 'cp a.txt b.txt', 'cp a.txt /tmp'", false },
-    { "mv",       cmd_mv,       "move or rename: 'mv a.txt docs/'", false },
-    { "rm",       cmd_rm,       "delete files: 'rm a.txt'; 'rm -r dir' deletes a directory tree", false },
-    { "mkdir",    cmd_mkdir,    "make a directory", false },
-    { "rmdir",    cmd_rmdir,    "remove an empty directory", false },
-    { "df",       cmd_df,       "show mounted volumes and free space", false },
-    { "sync",     cmd_sync,     "write all cached data to the disks now", false },
-    { "disks",    cmd_disks,    "list disks and partitions", false },
-    { "lspci",    cmd_lspci,    "list PCI devices", false },
-    { "ifconfig", cmd_ifconfig, "network adapters: link, MAC, IPv4 address, counters", false },
-    { "net",      cmd_ifconfig, "the same as ifconfig", false },
-    { "ping",     cmd_ping,     "is a machine there? 'ping 10.0.2.2', 'ping example.org 10'", false },
-    { "nslookup", cmd_nslookup, "a name's address (DNS): 'nslookup example.org'", false },
-    { "host",     cmd_nslookup, "the same as nslookup", false },
-    { "nc",       cmd_nc,       "talk TCP: 'nc example.org 80', 'nc -l 9000'", false },
-    { "netcat",   cmd_nc,       "the same as nc", false },
-    { "fetch",    cmd_fetch,    "download over plain HTTP (no TLS): 'fetch http://10.0.2.2:8000/a'", false },
-    { "wget",     cmd_fetch,    "the same as fetch", false },
-    { "netstat",  cmd_netstat,  "every socket: connections and servers ('netstat -l', '-v')", false },
-    { "httpd",    cmd_httpd,    "serve a folder over HTTP: 'httpd 8080 /home/root'", false },
-    { "wifi",     cmd_wifi,     "Wi-Fi: 'wifi scan', 'wifi connect NAME', 'wifi log save FILE'", false },
-    { "mount",    cmd_mount,    "mount a FAT32 volume: 'mount sata1p1 [/data]'", ROOT },
-    { "umount",   cmd_umount,   "unmount a volume: 'umount /disk'", ROOT },
-    { "format",   cmd_format,   "erase a disk and make it FAT32: 'format sata1 [LABEL]'", ROOT },
-    { "fsck",     cmd_fsck,     "check a FAT32 volume: 'fsck [/disk] [repair]'", ROOT },
-    { "bootcheck", cmd_bootcheck, "the boot files' hashes: as the boot judged them, and again now", ROOT },
-    { "keymap",   cmd_keymap,   "keyboard layout: 'keymap' lists them, 'keymap de' switches", false },
-    { "input",    cmd_input,    "show the keyboard and mouse: devices, pointer, locks", false },
-    { "crash",    cmd_crash,    "crash on purpose: divide|pagefault|stack|overflow|mutex|assert", ROOT },
-    { "reboot",   cmd_reboot,   "save everything and restart the computer", false },
-    { "shutdown", cmd_shutdown, "save everything and switch the computer off", false },
+    /* CAT_CONSOLE */
+    { "help",     cmd_help,     CAT_CONSOLE,  0,
+      "show this list" },
+    { "clear",    cmd_clear,    CAT_CONSOLE,  0,
+      "clear the screen" },
+    { "echo",     cmd_echo,     CAT_CONSOLE,  0,
+      "print text: 'echo hi', or into a file: 'echo hi > a.txt' (>> adds)" },
+    { "sleep",    cmd_sleep,    CAT_CONSOLE,  0,
+      "sleep for some seconds, e.g. 'sleep 5'" },
+    { "clip",     cmd_clip,     CAT_CONSOLE,  0,
+      "the clipboard: 'clip' shows it, 'clip hi', 'clip < a.txt', 'clip > b.txt'" },
+    /* CAT_FILES */
+    { "pwd",      cmd_pwd,      CAT_FILES,    0,
+      "show the current directory" },
+    { "cd",       cmd_cd,       CAT_FILES,    0,
+      "change directory: 'cd /disk', 'cd ..'" },
+    { "ls",       cmd_ls,       CAT_FILES,    0,
+      "list a directory: 'ls', 'ls /disk'" },
+    { "cat",      cmd_cat,      CAT_FILES,    0,
+      "show a file: 'cat notes.txt'" },
+    { "touch",    cmd_touch,    CAT_FILES,    0,
+      "create an empty file" },
+    { "cp",       cmd_cp,       CAT_FILES,    0,
+      "copy a file: 'cp a.txt b.txt', 'cp a.txt /tmp'" },
+    { "mv",       cmd_mv,       CAT_FILES,    0,
+      "move or rename: 'mv a.txt docs/'" },
+    { "rm",       cmd_rm,       CAT_FILES,    0,
+      "delete files: 'rm a.txt'; 'rm -r dir' deletes a directory tree" },
+    { "mkdir",    cmd_mkdir,    CAT_FILES,    0,
+      "make a directory" },
+    { "rmdir",    cmd_rmdir,    CAT_FILES,    0,
+      "remove an empty directory" },
+    { "chmod",    cmd_chmod,    CAT_FILES,    0,
+      "change permissions: 'chmod 644 a.txt', 'chmod u+x', 'chmod go-w'" },
+    { "chown",    cmd_chown,    CAT_FILES,    0,
+      "change a file's owner (root): 'chown alice:alice a.txt'" },
+    /* CAT_PROGRAMS */
+    { "programs", cmd_programs, CAT_PROGRAMS, 0,
+      "list the programs you can run" },
+    { "run",      cmd_run,      CAT_PROGRAMS, 0,
+      "run a program: 'run hello', 'run spin &' (Ctrl+C stops it)" },
+    { "jobs",     cmd_jobs,     CAT_PROGRAMS, 0,
+      "list programs running in the background" },
+    { "ps",       cmd_ps,       CAT_PROGRAMS, 0,
+      "list the running threads and programs" },
+    { "kill",     cmd_kill,     CAT_PROGRAMS, 0,
+      "stop a program by its process id or name: 'kill 3', 'kill netk'" },
+    /* CAT_ACCOUNTS */
+    { "whoami",   cmd_whoami,   CAT_ACCOUNTS, 0,
+      "show which account the shell acts as" },
+    { "id",       cmd_id,       CAT_ACCOUNTS, 0,
+      "the account's numbers: 'id', 'id root'" },
+    { "su",       cmd_su,       CAT_ACCOUNTS, 0,
+      "act as another account: 'su' (root), 'su alice'; 'exit' goes back" },
+    { "exit",     cmd_exit,     CAT_ACCOUNTS, 0,
+      "go back to the account you had before 'su' (or log out)" },
+    { "sudo",     cmd_sudo,     CAT_ACCOUNTS, 0,
+      "run one command as root (asks root's password): 'sudo COMMAND'" },
+    { "passwd",   cmd_passwd,   CAT_ACCOUNTS, 0,
+      "change your password; root: 'passwd alice' changes anyone's" },
+    { "logout",   cmd_logout,   CAT_ACCOUNTS, 0,
+      "log out: everything you started ends, the login screen comes back" },
+    { "users",    cmd_users,    CAT_ACCOUNTS, ROOT,
+      "accounts: 'users', 'users create alice', 'users delete alice'" },
+    /* CAT_SYSTEM */
+    { "info",     cmd_info,     CAT_SYSTEM,   0,
+      "show system information" },
+    { "uptime",   cmd_uptime,   CAT_SYSTEM,   0,
+      "time since boot" },
+    { "date",     cmd_date,     CAT_SYSTEM,   0,
+      "show the current date and time" },
+    { "cpus",     cmd_cpus,     CAT_SYSTEM,   0,
+      "list the processors: what each runs, how busy it is" },
+    { "mem",      cmd_mem,      CAT_SYSTEM,   0,
+      "memory use ('mem map': the memory map, 'mem check': check the allocators)" },
+    { "service",  cmd_service,  CAT_SYSTEM,   0,
+      "the system services: 'service list', 'service status NAME'" },
+    { "config",   cmd_config,   CAT_SYSTEM,   0,
+      "settings: 'config list', 'config show desktop', 'config help'" },
+    { "desktop",  cmd_desktop,  CAT_SYSTEM,   0,
+      "start the graphical desktop (restarted if it crashes)" },
+    { "log",      cmd_log,      CAT_SYSTEM,   ROOT,
+      "the kernel's messages since boot; 'log problems': only warnings; 'log previous'" },
+    { "profile",  cmd_profile,  CAT_SYSTEM,   ROOT,
+      "where the processors spend their time: 'profile 10'" },
+    { "bootcheck",cmd_bootcheck,CAT_SYSTEM,   ROOT,
+      "the boot files' hashes: as the boot judged them, and again now" },
+    /* CAT_DISKS */
+    { "disks",    cmd_disks,    CAT_DISKS,    0,
+      "list disks and partitions" },
+    { "df",       cmd_df,       CAT_DISKS,    0,
+      "show mounted volumes and free space" },
+    { "sync",     cmd_sync,     CAT_DISKS,    0,
+      "write all cached data to the disks now" },
+    { "mount",    cmd_mount,    CAT_DISKS,    ROOT,
+      "mount a FAT32 volume: 'mount sata1p1 [/data]'" },
+    { "umount",   cmd_umount,   CAT_DISKS,    ROOT,
+      "unmount a volume: 'umount /disk'" },
+    { "fsck",     cmd_fsck,     CAT_DISKS,    ROOT,
+      "check a FAT32 volume: 'fsck [/disk] [repair]'" },
+    { "format",   cmd_format,   CAT_DISKS,    ROOT,
+      "erase a disk and make it FAT32: 'format sata1 [LABEL]'" },
+    /* CAT_NETWORK */
+    { "ifconfig", cmd_ifconfig, CAT_NETWORK,  0,
+      "network adapters: link, MAC, IPv4 address, counters" },
+    { "net",      cmd_ifconfig, CAT_NETWORK,  ALIAS,
+      "the same as ifconfig" },
+    { "ping",     cmd_ping,     CAT_NETWORK,  0,
+      "is a machine there? 'ping 10.0.2.2', 'ping example.org 10'" },
+    { "nslookup", cmd_nslookup, CAT_NETWORK,  0,
+      "a name's address (DNS): 'nslookup example.org'" },
+    { "host",     cmd_nslookup, CAT_NETWORK,  ALIAS,
+      "the same as nslookup" },
+    { "nc",       cmd_nc,       CAT_NETWORK,  0,
+      "talk TCP: 'nc example.org 80', 'nc -l 9000'" },
+    { "netcat",   cmd_nc,       CAT_NETWORK,  ALIAS,
+      "the same as nc" },
+    { "fetch",    cmd_fetch,    CAT_NETWORK,  0,
+      "download over plain HTTP (no TLS): 'fetch http://10.0.2.2:8000/a'" },
+    { "wget",     cmd_fetch,    CAT_NETWORK,  ALIAS,
+      "the same as fetch" },
+    { "netstat",  cmd_netstat,  CAT_NETWORK,  0,
+      "every socket: connections and servers ('netstat -l', '-v')" },
+    { "httpd",    cmd_httpd,    CAT_NETWORK,  0,
+      "serve a folder over HTTP: 'httpd 8080 /home/root'" },
+    { "wifi",     cmd_wifi,     CAT_NETWORK,  0,
+      "Wi-Fi: 'wifi scan', 'wifi connect NAME', 'wifi log save FILE'" },
+    /* CAT_DEVICES */
+    { "lspci",    cmd_lspci,    CAT_DEVICES,  0,
+      "list PCI devices" },
+    { "input",    cmd_input,    CAT_DEVICES,  0,
+      "show the keyboard and mouse: devices, pointer, locks" },
+    { "keymap",   cmd_keymap,   CAT_DEVICES,  0,
+      "keyboard layout: 'keymap' lists them, 'keymap de' switches" },
+    /* CAT_POWER */
+    { "reboot",   cmd_reboot,   CAT_POWER,    0,
+      "save everything and restart the computer" },
+    { "shutdown", cmd_shutdown, CAT_POWER,    0,
+      "save everything and switch the computer off" },
+    /* CAT_DEBUG */
+    { "crash",    cmd_crash,    CAT_DEBUG,    ROOT,
+      "crash on purpose: divide|pagefault|stack|overflow|mutex|assert" },
 };
 
 #define COMMAND_COUNT (sizeof(commands) / sizeof(commands[0]))
@@ -500,14 +609,115 @@ const char *shell_command_name(size_t index)
     return index < COMMAND_COUNT ? commands[index].name : "";
 }
 
+bool shell_command_shown(size_t index, bool root)
+{
+    return index < COMMAND_COUNT && (root || !(commands[index].flags & ROOT));
+}
+
+/* ---------------------------------------------------------------- help */
+
+struct help_out {
+    char  *text;
+    size_t size, length;
+};
+
+__attribute__((format(printf, 2, 3)))
+static void help_add(struct help_out *o, const char *format, ...)
+{
+    if (o->length + 1 >= o->size)
+        return;
+    va_list ap;
+    va_start(ap, format);
+    size_t n = kvsnprintf(o->text + o->length, o->size - o->length, format, ap);
+    va_end(ap);
+    o->length = o->length + n < o->size ? o->length + n : o->size - 1;    /* cut off */
+}
+
+/* One command's line, with its other names ("ifconfig ... (also: net)"). */
+static void help_command(struct help_out *o, size_t i, bool root)
+{
+    const struct command *c = &commands[i];
+    help_add(o, "  %-10s %s", c->name, c->description);
+    for (size_t j = i + 1; j < COMMAND_COUNT && (commands[j].flags & ALIAS); j++)
+        help_add(o, "%s%s", j == i + 1 ? " (also: " : ", ", commands[j].name);
+    if (i + 1 < COMMAND_COUNT && (commands[i + 1].flags & ALIAS))
+        help_add(o, ")");
+    help_add(o, "%s\n", root && (c->flags & ROOT) ? " [root]" : "");
+}
+
+/* One category: its header, then its commands; nothing if none is shown. */
+static bool help_category(struct help_out *o, unsigned category, bool root, bool blank_before)
+{
+    bool any = false;
+    for (size_t i = 0; i < COMMAND_COUNT; i++) {
+        const struct command *c = &commands[i];
+        if (c->category != category || (c->flags & ALIAS) || !shell_command_shown(i, root))
+            continue;
+        if (!any)
+            help_add(o, "%s%s\n", blank_before ? "\n" : "", categories[category].title);
+        any = true;
+        help_command(o, i, root);
+    }
+    return any;
+}
+
+int shell_help_text(char *text, size_t size, bool root, const char *topic)
+{
+    struct help_out o = { text, size, 0 };
+    if (size > 0)
+        text[0] = '\0';
+    while (topic != NULL && *topic == ' ')
+        topic++;
+    if (topic != NULL && *topic != '\0') {
+        for (unsigned k = 0; k < CAT_COUNT; k++)
+            if (strcmp(topic, categories[k].key) == 0)
+                return help_category(&o, k, root, false) ? 0 : -ENOENT;
+        for (size_t i = 0; i < COMMAND_COUNT; i++) {
+            if (strcmp(topic, commands[i].name) != 0 || !shell_command_shown(i, root))
+                continue;
+            size_t main = i;                    /* an alias: its command's line */
+            while (main > 0 && (commands[main].flags & ALIAS))
+                main--;
+            help_command(&o, main, root);
+            return 0;
+        }
+        return -ENOENT;
+    }
+    help_add(&o, "Commands by category. 'help CATEGORY' shows one category, "
+                 "'help COMMAND' one command;\nprograms start with 'run NAME' "
+                 "('programs' lists them).\n");
+    for (unsigned k = 0; k < CAT_COUNT; k++)
+        help_category(&o, k, root, true);
+    help_add(&o, "\nCategories:");
+    for (unsigned k = 0; k < CAT_COUNT; k++) {
+        bool any = false;
+        for (size_t i = 0; i < COMMAND_COUNT && !any; i++)
+            any = commands[i].category == k && shell_command_shown(i, root);
+        if (any)
+            help_add(&o, " %s", categories[k].key);
+    }
+    help_add(&o, "\n");
+    if (root)
+        help_add(&o, "[root]: only root may; another account types 'sudo COMMAND'.\n");
+    else
+        help_add(&o, "Commands that need root are not listed; root sees them, or "
+                     "'sudo COMMAND' with root's password.\n");
+    return 0;
+}
+
 static void cmd_help(const char *args)
 {
-    (void)args;
-    kprintf("Commands:\n");
-    for (unsigned i = 0; i < COMMAND_COUNT; i++)
-        kprintf("  %s - %s%s\n", commands[i].name, commands[i].description,
-                commands[i].root_only ? " [root]" : "");
-    kprintf("[root]: only root may; as 'user' type 'sudo <command>'.\n");
+    enum { HELP_TEXT_MAX = 16384 };
+    char *text = kmalloc(HELP_TEXT_MAX);
+    if (text == NULL) {
+        kprintf("help: out of memory\n");
+        return;
+    }
+    if (shell_help_text(text, HELP_TEXT_MAX, shell_is_root(), args) < 0)
+        kprintf("help: no command or category '%s'. Type 'help' for the list.\n", args);
+    else
+        kprintf("%s", text);
+    kfree(text);
 }
 
 /* ----------------------------------------------------------------- the shell */
@@ -532,7 +742,7 @@ void shell_execute(char *line)
 
     for (unsigned i = 0; i < COMMAND_COUNT; i++) {
         if (strcmp(line, commands[i].name) == 0) {
-            if (commands[i].root_only && !shell_is_root()) {
+            if ((commands[i].flags & ROOT) && !shell_is_root()) {
                 kprintf("%s: only root may do this. Try 'sudo %s%s%s'.\n", line, line,
                         *args ? " " : "", args);
                 return;

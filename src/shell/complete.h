@@ -20,6 +20,7 @@
 #define SHELL_COMPLETE_H
 
 #include <stddef.h>
+#include <stdbool.h>
 #include "lib/line_edit.h"
 
 /* The line_edit_io.complete callback (context unused). */
@@ -29,5 +30,13 @@ void shell_complete(struct line_completion *c, const char *line, size_t word_sta
 /* The command table, for completion (shell.c). */
 size_t      shell_command_count(void);
 const char *shell_command_name(size_t index);
+/* Is it shown to this account? Root-only commands are hidden from others
+ * (in `help` and Tab); the kernel refuses them to others regardless. */
+bool        shell_command_shown(size_t index, bool root);
+
+/* The `help` text for `topic` ("" or NULL: everything by category; a
+ * category key; a command name) as root or not, into `text`. 0, or
+ * -ENOENT: no such category or command (or not shown to this account). */
+int         shell_help_text(char *text, size_t size, bool root, const char *topic);
 
 #endif

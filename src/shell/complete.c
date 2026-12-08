@@ -9,6 +9,7 @@
  */
 #include "shell/complete.h"
 #include "shell/common.h"
+#include "shell/users.h"
 #include "proc/programs.h"
 #include "fs/vfs.h"
 #include "lib/string.h"
@@ -19,8 +20,10 @@
 
 static void offer_commands(struct line_completion *c)
 {
+    bool root = shell_is_root();
     for (size_t i = 0; i < shell_command_count(); i++)
-        line_completion_offer(c, shell_command_name(i), 0, false);
+        if (shell_command_shown(i, root))
+            line_completion_offer(c, shell_command_name(i), 0, false);
 }
 
 static void offer_programs(struct line_completion *c)

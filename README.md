@@ -391,6 +391,11 @@ understand all of it.
   `su`, `exit`, `sudo`, `chmod`, `chown`, `ls -l`; `clip` for the
   clipboard; `ifconfig` (or `net`), `ping`, `nslookup` (or `host`), `nc`
   (or `netcat`), `fetch` (or `wget`), `netstat`, `httpd`, `wifi` and `firewall` for the network
+  - `help` lists them by category (console, files, programs, accounts,
+    system, disks, network, devices, power, debug) with a header and a
+    blank line between groups; `help network` shows one category, `help
+    ls` one command. Commands only root may run are marked `[root]` for
+    root and not listed at all for other accounts (nor offered by Tab)
 - **Graphics** (in user mode, `user/gfx/`): a program can take over the
   screen; it draws a whole frame in its own memory and the kernel copies
   only the parts that changed ("dirty rectangles") - no flicker, little

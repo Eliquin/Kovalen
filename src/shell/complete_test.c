@@ -8,6 +8,8 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "mm/kheap.h"
+#include "proc/cred.h"
+#include "lib/format.h"
 
 /* What the shell offers for the word at the end of `line`. */
 static void complete_line(struct line_completion *c, const char *line)
@@ -105,5 +107,87 @@ KTEST(shell_completion_offers_files_and_folders)
     vfs_unlink("/tmp/ctest/.hidden");
     vfs_rmdir("/tmp/ctest/docs");
     vfs_rmdir("/tmp/ctest");
+    kfree(c);
+}
+
+/* ------------------------------------------------------------- help -- */
+
+static bool has_line(const char *text, const char *name)
+{
+    char line[48];
+    ksnprintf(line, sizeof line, "\n  %s ", name);
+    return strstr(text, line) != NULL;
+}
+
+KTEST(shell_help_groups_commands_and_hides_roots_from_others)
+{
+    enum { SIZE = 16384 };
+    char *root = kzalloc(SIZE), *user = kzalloc(SIZE), *one = kzalloc(SIZE);
+    KCHECK(root != NULL && user != NULL && one != NULL);
+    if (root == NULL || user == NULL || one == NULL)
+        goto out;
+    KCHECK_EQ(shell_help_text(root, SIZE, true, ""), 0);
+    KCHECK_EQ(shell_help_text(user, SIZE, false, NULL), 0);
+    KCHECK(strlen(root) + 1 < SIZE);                    /* not cut off */
+
+    /* Root sees every command: on its own line, or as another name. */
+    for (size_t i = 0; i < shell_command_count(); i++) {
+        const char *name = shell_command_name(i);
+        char alias[40];
+        ksnprintf(alias, sizeof alias, ", %s", name);
+        char alias_first[40];
+        ksnprintf(alias_first, sizeof alias_first, "(also: %s", name);
+        KCHECK(has_line(root, name) || strstr(root, alias) || strstr(root, alias_first));
+    }
+    /* Categories: a header after a blank line each. */
+    KCHECK(strstr(root, "\n\nFiles and folders\n  pwd ") != NULL);
+    KCHECK(strstr(root, "\n\nNetwork\n") != NULL);
+    KCHECK(strstr(root, "\n\nDebugging\n  crash ") != NULL);
+    KCHECK(strstr(root, "(also: net)") != NULL);
+    KCHECK(!has_line(root, "net"));
+    KCHECK(strstr(root, "[root]") != NULL);
+
+    /* Another account: no root-only command, nor a category of only those. */
+    KCHECK(!has_line(user, "format") && !has_line(user, "crash") && !has_line(user, "users"));
+    KCHECK(!has_line(user, "mount") && !has_line(user, "log") && !has_line(user, "bootcheck"));
+    KCHECK(strstr(user, "Debugging") == NULL);
+    KCHECK(strstr(user, "[root]") == NULL);
+    KCHECK(has_line(user, "ls") && has_line(user, "sudo") && has_line(user, "df"));
+    KCHECK(strstr(user, "need root are not listed") != NULL);
+    for (size_t i = 0; i < shell_command_count(); i++)
+        KCHECK(shell_command_shown(i, true));
+
+    /* One category, one command. */
+    KCHECK_EQ(shell_help_text(one, SIZE, false, "network"), 0);
+    KCHECK(strncmp(one, "Network\n", 8) == 0 && has_line(one, "ping") && !has_line(one, "ls"));
+    KCHECK_EQ(shell_help_text(one, SIZE, false, "wget"), 0);
+    KCHECK(strstr(one, "  fetch ") == one && strstr(one, "(also: wget)") != NULL);
+    KCHECK_EQ(shell_help_text(one, SIZE, true, "format"), 0);
+    KCHECK_EQ(shell_help_text(one, SIZE, false, "format"), -ENOENT);
+    KCHECK_EQ(shell_help_text(one, SIZE, false, "debug"), -ENOENT);
+    KCHECK_EQ(shell_help_text(one, SIZE, false, "nonsense"), -ENOENT);
+out:
+    kfree(root);
+    kfree(user);
+    kfree(one);
+}
+
+KTEST(shell_completion_offers_root_commands_to_root_only)
+{
+    struct line_completion *c = kzalloc(sizeof *c);
+    KCHECK(c != NULL);
+    if (c == NULL)
+        return;
+    struct cred before = cred_set_current(CRED_USER);
+    complete_line(c, "forma");
+    KCHECK_EQ(c->count, 0);
+    complete_line(c, "sudo cras");
+    KCHECK_EQ(c->count, 0);
+    complete_line(c, "ls");
+    KCHECK(c->count >= 1);
+    cred_set_current(CRED_ROOT);
+    complete_line(c, "forma");
+    KCHECK_EQ(c->count, 1);
+    cred_set_current(before);
     kfree(c);
 }
