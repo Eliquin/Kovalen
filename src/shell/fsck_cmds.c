@@ -128,6 +128,42 @@ static void check_only(const char *name, const char *path, bool mounted)
     kfree(r);
 }
 
+/* Tests only: called between unmounting and claiming the device. */
+static void (*after_unmount)(const char *name);
+
+void fsck_test_after_unmount(void (*hook)(const char *name))
+{
+    after_unmount = hook;
+}
+
+/* May `dev` (held) be written by a repair? NULL, or why not. The reason
+ * is copied into reason[size]: once the reference is given back, a USB
+ * stick pulled out meanwhile takes its device (and the text) with it.
+ * The NVMe SSD never; a read-only device (a USB drive without usbdisk=rw,
+ * the boot stick's own partitions, a failing disk) never. */
+static const char *refusal_of(struct block_device *dev, char *reason, size_t size)
+{
+    if (dev == NULL)
+        return "no such device";
+    if ((dev->parent ? dev->parent : dev)->bus == BLOCK_BUS_NVME)
+        return "it is on the NVMe SSD, which Kovalen never repairs (Windows' disk: use "
+               "chkdsk there)";
+    if (dev->read_only) {
+        strlcpy(reason, dev->read_only_reason[0] ? dev->read_only_reason
+                                                 : "the device is read-only", size);
+        return reason;
+    }
+    return NULL;
+}
+
+static void say_refusal(const char *name, const char *refusal, bool found)
+{
+    kprintf("fsck: can't repair %s: %s\n", name, refusal);
+    if (found && strncmp(name, "usb", 3) == 0)
+        kprintf("  (USB drives are written only with the boot option usbdisk=rw: the boot "
+                "menu entry \"rescue console, writing to USB disks\")\n");
+}
+
 /* Unmount, claim, repair, give back, mount again. */
 static void repair(const char *name, const char *path, bool mounted)
 {
@@ -135,29 +171,15 @@ static void repair(const char *name, const char *path, bool mounted)
     /* What may be written at all. */
     storage_lock();
     struct block_device *dev = block_get(name);
-    /* The reason is copied: once the reference is given back, a USB stick
-     * pulled out meanwhile takes its device (and the text) with it. */
     char reason[sizeof dev->read_only_reason] = "";
-    const char *refusal = NULL;
+    const char *refusal = refusal_of(dev, reason, sizeof reason);
     bool found = dev != NULL;
-    if (dev == NULL) {
-        refusal = "no such device";
-    } else if ((dev->parent ? dev->parent : dev)->bus == BLOCK_BUS_NVME) {
-        refusal = "it is on the NVMe SSD, which Kovalen never repairs (Windows' disk: use "
-                  "chkdsk there)";
-    } else if (dev->read_only) {
-        strlcpy(reason, dev->read_only_reason[0] ? dev->read_only_reason
-                                                 : "the device is read-only", sizeof reason);
-        refusal = reason;
-    }
+    uint64_t plug = dev != NULL ? dev->plug : 0;    /* which device this is */
     block_put(dev);
     dev = NULL;
     storage_unlock();
     if (refusal != NULL) {
-        kprintf("fsck: can't repair %s: %s\n", name, refusal);
-        if (found && strncmp(name, "usb", 3) == 0)
-            kprintf("  (USB drives are written only with the boot option usbdisk=rw: the boot "
-                    "menu entry \"rescue console, writing to USB disks\")\n");
+        say_refusal(name, refusal, found);
         return;
     }
 
@@ -183,17 +205,30 @@ static void repair(const char *name, const char *path, bool mounted)
         }
         kprintf("Unmounted %s to repair it.\n", path);
     }
+    if (after_unmount != NULL)
+        after_unmount(name);
 
-    /* Claimed: nothing mounts it, formats it or changes its partitions
-     * while it is repaired. */
+    /* Looked up again by its name: it must be the same device (a stick
+     * swapped meanwhile has another plug number), and may still be
+     * written - the same checks as above, again. Claimed: nothing mounts
+     * it, formats it or changes its partitions while it is repaired. */
     struct exfat_fsck_report *r = kzalloc(sizeof *r);
     struct listing listing = { 0 };
     storage_lock();
     dev = block_get(name);
+    bool other = dev != NULL && dev->plug != plug;
+    refusal = other || dev == NULL ? NULL : refusal_of(dev, reason, sizeof reason);
     struct block_device *disk = dev == NULL ? NULL : dev->parent ? dev->parent : dev;
-    int err = r == NULL ? -ENOMEM : dev == NULL ? -ENODEV :
-              block_in_use(dev) ? -EBUSY : block_claim(disk);
+    int err = other ? -ESTALE : refusal != NULL ? -EROFS : r == NULL ? -ENOMEM :
+              dev == NULL ? -ENODEV : block_in_use(dev) ? -EBUSY : block_claim(disk);
     storage_unlock();
+    if (other) {
+        kprintf("fsck: %s is not the device that was unmounted (another one was plugged in "
+                "under its name meanwhile): not repaired, and not mounted again\n", name);
+        mounted = false;
+    } else if (refusal != NULL) {
+        say_refusal(name, refusal, true);
+    }
     if (err == 0) {
         kprintf("Repairing %s (exFAT)...\n", name);
         security_event(SECURITY_EVENT_RECOVERY, me.uid, 0, name, "fsck repair %s: started",
@@ -216,7 +251,7 @@ static void repair(const char *name, const char *path, bool mounted)
                     r->repaired == 1 ? "" : "es");
         else
             kprintf("  No problems found; nothing was written.\n");
-    } else if (err < 0 && err != -EBUSY) {
+    } else if (err < 0 && err != -EBUSY && err != -ESTALE && err != -EROFS) {
         kprintf("fsck: repairing %s failed: %s (it stays marked as not unmounted cleanly)\n",
                 name, error_name(err));
     }

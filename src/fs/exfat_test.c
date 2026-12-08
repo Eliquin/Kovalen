@@ -21,6 +21,7 @@
 #include "fs/storage.h"
 #include "block/block.h"
 #include "shell/files.h"
+#include "shell/fsck_cmds.h"
 #include "proc/cred.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -899,6 +900,69 @@ KTEST(exfat_fsck_repair_clears_the_dirty_flag)
     KCHECK(reads_pattern(MOUNT "/kept.bin", sizeof data, 0));
     KCHECK_EQ(put_file(MOUNT "/new.bin", data, 100), 0);   /* writable again */
     KCHECK_CLEAN();
+    teardown();
+}
+
+/* Between unmounting and repairing, the device is looked up again by its
+ * name: another stick of that name put in meanwhile is never repaired
+ * (nor mounted in its place); the same one gone read-only is refused. */
+static void swap_stick(const char *name)
+{
+    (void)name;
+    uint64_t sectors = disk->sectors;
+    block_unregister(disk);
+    ramdisk_destroy(disk);
+    disk = ramdisk_create("ktexfatw", sectors);
+    if (disk == NULL || make_exfat(disk, 12, "OTHER", &geometry) < 0)
+        return;
+    disk->ejected = true;
+    if (block_register(disk) == 0)
+        raw_boot_byte(0x6A, 2, -1);                     /* dirty: to be "repaired" */
+}
+
+static void goes_read_only(const char *name)
+{
+    (void)name;
+    disk->read_only = true;
+    strlcpy(disk->read_only_reason, "started without the boot option usbdisk=rw",
+            sizeof disk->read_only_reason);
+}
+
+KTEST(exfat_fsck_repair_looks_again_at_the_device_after_unmounting)
+{
+    static char said[2048];
+    KCHECK_EQ(setup(16 * 2048, 12), 0);
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+    raw_boot_byte(0x6A, 2, -1);
+    KCHECK_EQ(storage_mount(disk, MOUNT, NULL), 0);
+
+    /* The same device, now read-only: refused, mounted again as it was. */
+    fsck_test_after_unmount(goes_read_only);
+    kprintf_capture(said, sizeof said);
+    cmd_fsck(MOUNT " repair");
+    kprintf_capture(NULL, 0);
+    fsck_test_after_unmount(NULL);
+    KCHECK(strstr(said, "fsck: can't repair ktexfatw: started without the boot option "
+                        "usbdisk=rw\n") != NULL);
+    KCHECK(strstr(said, "Repairing") == NULL);
+    KCHECK(boot_flags() & 2);
+    KCHECK(vfs_mounted_at(MOUNT) != NULL);
+    disk->read_only = false;
+    disk->read_only_reason[0] = '\0';
+
+    /* Another stick under the same name: not repaired, not mounted. */
+    fsck_test_after_unmount(swap_stick);
+    kprintf_capture(said, sizeof said);
+    cmd_fsck(MOUNT " repair");
+    kprintf_capture(NULL, 0);
+    fsck_test_after_unmount(NULL);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    KCHECK(strstr(said, "fsck: ktexfatw is not the device that was unmounted") != NULL);
+    KCHECK(strstr(said, "Repairing") == NULL);
+    KCHECK(boot_flags() & 2);                           /* the other stick: untouched */
+    KCHECK(vfs_mounted_at(MOUNT) == NULL);
     teardown();
 }
 
