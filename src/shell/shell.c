@@ -33,6 +33,7 @@
 #include "sync/mutex.h"
 #include "shell/jobs.h"
 #include "shell/files.h"
+#include "shell/disk_cmds.h"
 #include "shell/boot_cmds.h"
 #include "shell/input_cmds.h"
 #include "shell/common.h"
@@ -563,6 +564,9 @@ static const struct command commands[] = {
       "check a FAT32 volume: 'fsck [/disk] [repair]'", NULL },
     { "format",   cmd_format,   CAT_DISKS,    ROOT,
       "erase a disk and make it FAT32: 'format sata1 [LABEL]'", NULL },
+    { "disk",     cmd_disk,     CAT_DISKS,    ROOT,
+      "partitions: 'disk show usb0', 'disk create usb0 2G', 'disk delete usb0p2', 'disk help'",
+      NULL },
     /* CAT_NETWORK */
     { "ifconfig", cmd_ifconfig, CAT_NETWORK,  0,
       "network adapters: link, MAC, IPv4 address, counters", NULL },
