@@ -459,6 +459,8 @@ static int64_t sys_clipboard_set(uint64_t items, uint64_t count, uint64_t flags,
     (void)a4; (void)a5;
     if (count > CLIPBOARD_FORMATS || flags > UINT32_MAX)
         return -EINVAL;
+    if (!clipboard_may_use(process_cred(self()).uid))
+        return -EPERM;
     struct clipboard_item in[CLIPBOARD_FORMATS];
     if (count > 0 && copy_from_user(in, (const void *)items, count * sizeof in[0]) < 0)
         return -EFAULT;
@@ -481,6 +483,8 @@ static int64_t sys_clipboard_get(uint64_t format, uint64_t buffer, uint64_t capa
     (void)a5;
     if (format > UINT32_MAX)
         return -EINVAL;
+    if (!clipboard_may_use(process_cred(self()).uid))
+        return -EPERM;
     if (capacity > 0 && !user_range_ok(buffer, capacity))
         return -EFAULT;
     if (sequence_out != 0 && !user_range_ok(sequence_out, sizeof(uint64_t)))
@@ -497,6 +501,8 @@ static int64_t sys_clipboard_info(uint64_t out, uint64_t a2, uint64_t a3, uint64
                                   uint64_t a5)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
+    if (!clipboard_may_use(process_cred(self()).uid))
+        return -EPERM;
     struct clipboard_info info;
     clipboard_info(&info);
     return copy_to_user((void *)out, &info, sizeof info) < 0 ? -EFAULT : 0;
@@ -506,6 +512,8 @@ static int64_t sys_clipboard_clear(uint64_t expected, uint64_t a2, uint64_t a3, 
                                    uint64_t a5)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
+    if (!clipboard_may_use(process_cred(self()).uid))
+        return -EPERM;
     return clipboard_clear(expected);
 }
 

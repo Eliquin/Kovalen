@@ -219,6 +219,17 @@ int main(int argc, char **argv)
         return clipboard_put_text(argv[2], strlen(argv[2])) == 0 ? 0 : 1;
     if (argc == 3 && strcmp(argv[1], "hammer") == 0)
         return hammer(argv[2]);
+    if (argc == 2 && strcmp(argv[1], "refused") == 0) {
+        /* Not the logged-in account: every clipboard call says so. */
+        struct clipboard_info info;
+        char buffer[16];
+        struct clipboard_item item = { CLIPBOARD_TEXT, 0, (uintptr_t)"x", 1 };
+        EXPECT(clipboard_info(&info), -EPERM);
+        EXPECT(clipboard_get_raw(CLIPBOARD_TEXT, buffer, sizeof buffer, NULL), -EPERM);
+        EXPECT(clipboard_set_raw(&item, 1, 0), -EPERM);
+        EXPECT(clipboard_clear_raw(0), -EPERM);
+        return failures;
+    }
 
     test_raw();
     test_library();

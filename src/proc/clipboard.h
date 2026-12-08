@@ -55,6 +55,13 @@ struct clipboard_part {
     size_t      size;
 };
 
+/* May account `uid` use the clipboard? Only the person logged in: the
+ * clip is theirs (it is emptied when they log out), and no program of
+ * another account - a service, another user's background program, an
+ * account reached with `su` - may read or replace it. With nobody logged
+ * in, root only. The syscalls and the shell's `clip` ask this first. */
+bool clipboard_may_use(uint32_t uid);
+
 /*
  * Replace the clip with `count` parts (each format at most once; count 0
  * empties the clipboard) and `flags`. `pid` and `uid` say who did it

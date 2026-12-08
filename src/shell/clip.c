@@ -163,6 +163,11 @@ void cmd_clip(const char *args)
 {
     while (*args == ' ')
         args++;
+    struct cred me = cred_current();
+    if (!clipboard_may_use(me.uid)) {
+        kprintf("clip: the clipboard is the logged-in person's; this account can't use it\n");
+        return;
+    }
     if (*args == '\0') {
         show();
     } else if (strcmp(args, "clear") == 0) {

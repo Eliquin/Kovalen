@@ -9,6 +9,8 @@
 #include "lib/errno.h"
 #include "mm/kheap.h"
 #include "proc/cred.h"
+#include "shell/files.h"
+#include "shell/boot_cmds.h"
 #include "lib/format.h"
 
 /* What the shell offers for the word at the end of `line`. */
@@ -149,7 +151,12 @@ KTEST(shell_help_groups_commands_and_hides_roots_from_others)
 
     /* Another account: no root-only command, nor a category of only those. */
     KCHECK(!has_line(user, "format") && !has_line(user, "crash") && !has_line(user, "users"));
-    KCHECK(!has_line(user, "mount") && !has_line(user, "log") && !has_line(user, "bootcheck"));
+    KCHECK(!has_line(user, "chown") && !has_line(user, "log") && !has_line(user, "profile"));
+    /* ...but what the logged-in person may do: USB drives, the boot check. */
+    KCHECK(has_line(user, "mount") && has_line(user, "eject") && has_line(user, "bootcheck"));
+    /* Root's part of a command only for root. */
+    KCHECK(strstr(user, "service start") == NULL && strstr(root, "service start") != NULL);
+    KCHECK(strstr(user, "passwd alice") == NULL && strstr(root, "passwd alice") != NULL);
     KCHECK(strstr(user, "Debugging") == NULL);
     KCHECK(strstr(user, "[root]") == NULL);
     KCHECK(has_line(user, "ls") && has_line(user, "sudo") && has_line(user, "df"));
@@ -190,4 +197,24 @@ KTEST(shell_completion_offers_root_commands_to_root_only)
     KCHECK_EQ(c->count, 1);
     cred_set_current(before);
     kfree(c);
+}
+
+/* Another account (not root) may eject USB drives only: the test disk at
+ * /disk, the computer's own, stays mounted. (The kernel's rule,
+ * volume_rights; the shell asks it rather than deciding itself.) */
+KTEST(shell_eject_and_umount_leave_the_computers_disks_to_root)
+{
+    if (vfs_mounted_at("/disk") == NULL)
+        return;                                     /* no test disk here */
+    struct cred before = cred_set_current(CRED_USER);
+    cmd_eject("/disk");
+    KCHECK(vfs_mounted_at("/disk") != NULL);
+    cmd_umount("/disk");
+    KCHECK(vfs_mounted_at("/disk") != NULL);
+    cmd_mount("sata1p1 /elsewhere");                /* no directory of their choosing */
+    KCHECK(vfs_mounted_at("/elsewhere") == NULL);
+    cmd_eject("/");                                 /* not a drive at all */
+    KCHECK(vfs_mounted_at("/") != NULL);
+    cmd_bootcheck("");                              /* read-only: for everyone now */
+    cred_set_current(before);
 }

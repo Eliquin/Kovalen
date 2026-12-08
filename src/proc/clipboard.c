@@ -23,6 +23,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
+#include "proc/accounts.h"
 
 struct blob {
     uint32_t references;            /* atomic */
@@ -41,6 +42,11 @@ static void blob_put(struct blob *b)
 {
     if (b != NULL && __atomic_sub_fetch(&b->references, 1, __ATOMIC_ACQ_REL) == 0)
         kfree(b);
+}
+
+bool clipboard_may_use(uint32_t uid)
+{
+    return uid == account_session_uid();
 }
 
 /* ---------------------------------------------------------- checking -- */

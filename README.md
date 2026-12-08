@@ -207,7 +207,10 @@ understand all of it.
   in Calculator, the Run box or at the console (`clip`); copy files in
   Files and paste them in another Files window - or their paths into
   Notepad. It is kept by the kernel, so it survives the program that
-  copied quitting and the desktop restarting
+  copied quitting and the desktop restarting. It belongs to the person
+  logged in: programs of any other account (services, another user's
+  background programs, an account reached with `su`) can't read or
+  change it, and it is emptied at logout
 - **A login screen, accounts and private homes**: you log in with a name
   and a password (root / toor the very first time - and then Kovalen
   makes you choose your own before going on); root makes more accounts
@@ -396,6 +399,10 @@ understand all of it.
     blank line between groups; `help network` shows one category, `help
     ls` one command. Commands only root may run are marked `[root]` for
     root and not listed at all for other accounts (nor offered by Tab)
+  - `eject` makes a USB drive safe to remove. The person logged in may
+    `mount`, `umount` and `eject` their USB drives (root: any disk, and
+    a directory of its choice), the same rule the kernel applies to the
+    Files app
 - **Graphics** (in user mode, `user/gfx/`): a program can take over the
   screen; it draws a whole frame in its own memory and the kernel copies
   only the parts that changed ("dirty rectangles") - no flicker, little

@@ -19,6 +19,7 @@ void cmd_disks(const char *args);
 void cmd_lspci(const char *args);
 void cmd_mount(const char *args);
 void cmd_umount(const char *args);
+void cmd_eject(const char *args);
 void cmd_format(const char *args);
 void cmd_fsck(const char *args);
 void cmd_shutdown(const char *args);

@@ -6,6 +6,8 @@
 #include "test/ktest.h"
 #include "proc/clipboard.h"
 #include "proc/process.h"
+#include "proc/accounts.h"
+#include "proc/cred.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -199,4 +201,35 @@ KTEST(clipboard_holds_a_picture_next_to_text)
               (int64_t)sizeof bmp);
     KCHECK(memcmp(buffer, bmp, sizeof bmp) == 0);
     KCHECK_EQ(clipboard_clear(0), 0);
+}
+
+static int run_cliptest_as(struct cred who, const char *mode)
+{
+    const char *argv[] = { "cliptest", mode };
+    struct process *p;
+    int code = -1;
+    if (process_spawn_as("cliptest", argv, mode != NULL ? 2 : 1, NULL, "/", 0, &who, &p) != 0)
+        return -1;
+    if (process_wait(p, &code, false, timer_deadline_ms(30000)) < 0)
+        code = -1;
+    process_release(p);
+    return code;
+}
+
+/* The clipboard is the logged-in person's: another account's program
+ * (a service, someone's background program) neither reads nor changes it. */
+KTEST(clipboard_belongs_to_the_person_logged_in)
+{
+    KCHECK(put_text("secret") > 0);
+    account_session_set(UID_USER);
+    KCHECK(clipboard_may_use(UID_USER));
+    KCHECK(!clipboard_may_use(UID_ROOT));
+    KCHECK_EQ(run_cliptest_as(CRED_ROOT, "refused"), 0);
+    KCHECK_EQ(run_cliptest_as((struct cred){ 1001, 1001 }, "refused"), 0);
+    KCHECK_EQ(run_cliptest_as(CRED_USER, NULL), 0);     /* theirs: all of it works */
+    account_session_set(UID_ROOT);                      /* nobody logged in */
+    KCHECK(clipboard_may_use(UID_ROOT));
+    KCHECK(!clipboard_may_use(UID_USER));
+    KCHECK_EQ(run_cliptest_as(CRED_USER, "refused"), 0);
+    clipboard_clear(0);
 }

@@ -38,6 +38,8 @@
 #include "lib/errno.h"
 #include "lib/time.h"
 #include "proc/cred.h"
+#include "proc/syscall_volume.h"
+#include "abi/volume.h"
 
 #define MAX_WORDS     16
 #define COPY_BUFFER   (64u * 1024)
@@ -771,10 +773,41 @@ void cmd_lspci(const char *args)
 
 /* Mount a device given by NAME: storage.c finds it under its lock, so a
  * stick pulled out at that moment is "no device", never a freed one. */
+/* What this account may mount and eject: the kernel's own rule
+ * (syscall_volume.c): root any drive, the person logged in their USB
+ * drives, other accounts none. */
+static int shell_volume_rights(void)
+{
+    struct cred me = cred_current();
+    return volume_rights(&me);
+}
+
+static bool volume_refused(const char *command, int rights)
+{
+    if (rights != VOLUME_RIGHTS_NONE)
+        return false;
+    kprintf("%s: only root or the person logged in may (this account is neither)\n", command);
+    return true;
+}
+
 static void mount_one(const char *name, const char *path)
 {
     char where[FILE_PATH_MAX];
-    int err = storage_mount_named_at(name, path, where);
+    int rights = shell_volume_rights();
+    if (volume_refused("mount", rights))
+        return;
+    if (rights != VOLUME_RIGHTS_ALL && path != NULL) {
+        kprintf("mount: only root picks the directory; 'mount %s' mounts it at the next "
+                "free /diskN\n", name);
+        return;
+    }
+    int err = rights == VOLUME_RIGHTS_ALL ? storage_mount_named_at(name, path, where)
+                                          : storage_mount_named(name, true, where);
+    if (err == -EPERM) {
+        kprintf("mount: %s isn't a USB drive; only root mounts the computer's own disks\n",
+                name);
+        return;
+    }
     if (err == -ENODEV) {
         kprintf("mount: no device '%s' ('disks' lists them)\n", name);
         return;
@@ -829,10 +862,26 @@ static int unmount_path(const char *path)
     bool inside = strncmp(cwd, path, length) == 0 && (cwd[length] == '/' || cwd[length] == '\0');
     if (inside)
         shell_set_cwd("/");
-    int err = storage_unmount(path);
+    /* Root unmounts anything; the person logged in ejects their USB drives
+     * (the kernel's rule, storage_eject refuses the rest). */
+    int rights = shell_volume_rights();
+    int err = rights == VOLUME_RIGHTS_ALL ? storage_unmount(path) : storage_eject(path, true);
     if (err < 0 && inside)
         shell_set_cwd(saved);
     return err;
+}
+
+/* A device name ("usb1p1": where it is mounted) or a directory, as an
+ * absolute path. */
+static int mount_point_of(const char *word, char *path)
+{
+    storage_lock();
+    struct block_device *dev = block_get(word);
+    bool is_device = dev != NULL;
+    int err = dev ? storage_mount_point(dev, path) : 0;
+    block_put(dev);
+    storage_unlock();
+    return is_device ? err : shell_path(word, path);
 }
 
 void cmd_umount(const char *args)
@@ -845,24 +894,61 @@ void cmd_umount(const char *args)
             kprintf("Usage: umount <directory or device>\n");
         return;
     }
+    if (volume_refused("umount", shell_volume_rights()))
+        return;
     char path[FILE_PATH_MAX];
-    /* A device name: where is it mounted? */
-    storage_lock();
-    struct block_device *dev = block_get(words[0]);
-    bool is_device = dev != NULL;
-    int err = dev ? storage_mount_point(dev, path) : 0;
-    block_put(dev);
-    storage_unlock();
-    if (!is_device)
-        err = shell_path(words[0], path);
+    int err = mount_point_of(words[0], path);
     if (err == 0)
         err = unmount_path(path);
-    if (err == -EBUSY)
+    if (err == -EPERM)
+        kprintf("umount: %s isn't a USB drive; only root unmounts the computer's own disks\n",
+                words[0]);
+    else if (err == -EBUSY)
         kprintf("umount: %s is in use (a program has files open there)\n", words[0]);
     else if (err == -EINVAL)
         kprintf("umount: nothing is mounted at %s\n", words[0]);
     else if (err < 0)
         complain("umount", words[0], err);
+}
+
+/* Eject: everything written, unmounted, and left unmounted (automount
+ * skips it) until it is plugged in again - then the stick may be pulled
+ * out. Root may eject any drive's volume, the person logged in their USB
+ * drives (the kernel's rule, as the Files app's Eject). */
+void cmd_eject(const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    const char *words[MAX_WORDS];
+    int count = words_of(args, line, words, "eject");
+    if (count != 1) {
+        if (count >= 0)
+            kprintf("Usage: eject <directory or device>   e.g. 'eject /disk1', 'eject usb1p1'"
+                    " ('df' shows what is mounted)\n");
+        return;
+    }
+    int rights = shell_volume_rights();
+    if (volume_refused("eject", rights))
+        return;
+    char path[FILE_PATH_MAX];
+    int err = mount_point_of(words[0], path);
+    if (err == 0) {
+        size_t length = strlen(path);
+        const char *cwd = shell_cwd();
+        if (strncmp(cwd, path, length) == 0 && (cwd[length] == '/' || cwd[length] == '\0'))
+            shell_set_cwd("/");             /* not left standing in it */
+        err = storage_eject(path, rights != VOLUME_RIGHTS_ALL);
+    }
+    if (err == 0)
+        kprintf("%s is ejected: it is safe to remove now.\n", words[0]);
+    else if (err == -EPERM)
+        kprintf("eject: %s isn't a USB drive; only root ejects the computer's own disks\n",
+                words[0]);
+    else if (err == -EBUSY)
+        kprintf("eject: %s is in use (a program has files open there)\n", words[0]);
+    else if (err == -EINVAL)
+        kprintf("eject: no drive is mounted at %s ('df' shows what is)\n", words[0]);
+    else
+        complain("eject", words[0], err);
 }
 
 /* -------------------------------------------------------------- format -- */
