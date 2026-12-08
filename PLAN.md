@@ -329,7 +329,10 @@ work, the kernel gets:
    Debian's Microsoft-signed shim, then Limine signed with the owner's
    key, with its config's hash enrolled and every file's BLAKE2B hash,
    then the kernel checking each file again and logging Secure Boot (read
-   only) - `docs/SECURE_BOOT.md`, debt K130-K134. S8 is still open.
+   only) - `docs/SECURE_BOOT.md`, debt K130-K134. S8 ✅ in QEMU
+   (Stage F step 5, below): `homes setup PARTITION` puts the homes, the
+   accounts and the logs on ext4 inside AES-256-XTS, opened by the
+   login; debt K157-K162.
 
 Parts 1-3 are the first wave, 4-6 the second, 8 the third, 7 runs beside
 them; each is its own branch
@@ -694,6 +697,59 @@ inode. Homes stay on FAT32 until step 5 (homes on ext4, inside the S8
 encryption), which can now build on this: it needs `format --ext4` on
 the encrypted device and the security store moved to an ext4 volume.
 
+**Encrypted homes on ext4 (Stage F step 5, S8, December 2026).** Root
+runs `homes setup PARTITION` (a partition, never a whole disk, never the
+NVMe SSD or the boot stick's boot partitions; the name typed again and
+root's password asked). The partition becomes an *encrypted volume*
+(`src/block/crypt.c`): AES-256-XTS on 512-byte sectors
+(`src/lib/aes_xts.c`, AES-NI when the processor has it, a table-based
+software AES otherwise, checked against IEEE 1619 and FIPS-197 vectors
+both ways), with ext4 inside (`ext4_format`, label `Kovalen`), mounted
+at `/vault`; the homes, the security store (accounts, policy, the
+security log) and the kernel's logs are copied in, each file read back
+and compared by SHA-256, and `/home` and `/config` move onto it
+(`src/session/vault.c`, `homes.c`). The old FAT32 folders are
+overwritten with zeros and deleted, and a note `Kovalen/ENCRYPTED`
+(the volume's id) is left on the FAT32 disk. *The header* (4 KiB, in
+two copies at sectors 0 and 8, data from sector 2048): magic
+`KOVCRYPT`, version, cipher name, sector size, data offset and size, a
+volume id, a sequence number, a READY flag, a check of the volume key
+(HMAC-SHA-256), 16 key slots and a SHA-256 of it all. *A key slot*:
+kind (password or recovery), PBKDF2-SHA-256 iterations (600 000; the
+count is in the slot), a 32-byte salt, a tag (SHA-256 of salt and
+account name, so a login finds its slot without trying all), the
+64-byte volume key XORed with a pad from the password's key, and an
+HMAC over all of it. *Changing a slot* writes the copy that isn't the
+newest first, syncs, then the other: a power cut leaves the old slot or
+the new one, never neither (tested at every sector, torn writes
+included). *Unlocking*: the volume key exists only in the kernel's
+memory - as the cipher's key schedules - from the first login of a boot
+until `storage_shutdown` wipes it; nothing is written in the clear.
+While locked, `/home` is in memory and the accounts are only the
+built-in ones, so the first login (desktop, console or the rescue
+console) goes to the volume first: the name's slot and the password
+open it, then the accounts are read from it and the login goes on as
+always; a wrong password gets the same answer as before and, after the
+third, a growing wait. Root's password (its slot is made by `homes
+setup`) or any account's opens it; the other accounts get their slot at
+their first login after the setup; `passwd` and root setting a password
+re-wrap the slot, creating an account makes one, deleting removes it.
+The *recovery key* (32 characters, shown once by `homes setup` and by
+`homes recovery-key`) opens it as root's password when every password
+is forgotten, and becomes root's password. *Outside the encryption*:
+the boot stick's FAT32 partition (Limine, the kernel, the programs,
+their hashes), the volume's header (salts, iterations, wrapped keys, a
+salted hash per slot that lets a guessed account name be confirmed),
+the volume's size, and the note. *A setup cut by a power cut* (tested
+at 35 points, from the first sector to the wiping of the old folders):
+before READY, the FAT32 disk's homes are used as before and the note
+is taken back; after it, the volume holds everything and the old
+folders go at the next login. Private homes: the VFS hides other
+people's entries in the volume's `Kovalen/Home` (`private_dir`), as
+FAT32 and the RAM homes do; root sees all. The FAT32 system disk and the
+RAM homes stay for computers without a volume; the persistent partition
+(below) is the partition `homes setup` is meant for.
+
 **After Stage F: a persistent partition, and installing apps (owner's
 decisions, December 2026).** Simple like the Mac, robust, no back doors.
 1. *The partition.* The ISO is built with free partition-table slots
@@ -859,7 +915,7 @@ confirming.
 | K130 | Revocation and updates of the boot chain: shim, MokManager and their SBAT generation are pinned to Debian's shim 16.1 packages by hash (`tools/fetch_shim.sh`) and only change when someone updates the pins. When Microsoft or a Linux update revokes this shim (raising the firmware's `SbatLevel`, or a dbx update), the stick stops booting with Secure Boot on until a build with a newer shim. Limine's own SBAT generation is written by `pack_iso.sh` as 1 and never raised. Nothing tells the owner a newer shim exists. A leaked owner key can only be revoked by deleting it from MokList (mokutil from Linux), and old signed sticks stay bootable until then | S9 | when shim or Limine has a security fix |
 | K131 | What Secure Boot doesn't stop at the keyboard. **Eased (December 2026):** (1) a release stick's menu has no editor - the build writes `editor_enabled: no` into its copy of `limine.conf`, so `e` (edit an entry, e.g. delete a `#hash`) and `b` (a blank entry) do nothing; (2) only release sticks are signed with the owner's key (GNUmakefile `signs_iso`; `SIGN_DEVELOPMENT=1` overrides): with Secure Boot on, shim refuses every development stick, whose editor and recovery options would weaken the boot; (3) a release kernel that started without a confirmed signature check (Secure Boot off, a BIOS, shim's checks not confirmed) logs a warning and the desktop shows it as a notification after login (`desktop/bootwarn.c`), so Secure Boot switched off in F2 doesn't go unnoticed; (4) docs/SECURE_BOOT.md has the owner set a firmware administrator password, so F2 itself is locked. `tests/boot-menu-test.sh` (`make test-boot-menu`) checks (1) and (3) by BIOS and UEFI. Still open: Limine 9 checks hashes only when present (Limine 12 makes them mandatory under Secure Boot); the warning comes from the kernel it warns about, so a changed kernel would stay quiet - only tamper evidence against Secure Boot switched off, not against a changed chain; the firmware password stops F2, not someone who opens the laptop (CMOS/flash) | S9 | with the move to Limine 12 |
 | K132 | Limine's editor can't open any Kovalen entry: it stops with "Entry is too big to be edited" (4096-byte limit; the entries were 4.3-4.7 KB before S9 and about 17 KB with hashes), so README's recovery options (`reset-root-password`, `execpolicy=off`, `securityk=off`) and the gates can't be typed at the menu. Fix: fewer modules per entry (one archive of the programs, checked by its hash), or fixed menu entries for the recovery options - the second is a choice for the owner. Eased: the menu has a fixed rescue console entry (Boot hardening item 8); the weakening options stay out by the owner's decision | S9 (found by its tests) | with the move to Limine 12 or S8 |
-| K133 | No measured boot: nothing is recorded in the TPM (no PCR extends by Limine or the kernel, no event log read), so neither the owner nor a future disk encryption (S8) can tie a key to "this exact boot chain ran" | S9 | with S8 |
+| K133 | No measured boot: nothing is recorded in the TPM (no PCR extends by Limine or the kernel, no event log read), so neither the owner nor a future disk encryption (S8) can tie a key to "this exact boot chain ran". S8 is done without it: the volume key is wrapped by passwords only, not sealed to the TPM, so a changed boot chain (with Secure Boot off) can still ask for a password and keep it | S9 | later (TPM sealing as an extra slot kind) |
 | K134 | The kernel trusts what Limine handed it: it re-checks every file against `hashes.b2`, but that list is only as trustworthy as Limine's check of it (the kernel can't verify the config or the list itself). Programs installed later onto the stick (outside the boot image) are not signed or checked - only S3's trusted places guard them. Secure Boot state is read through the firmware's runtime services: if they fault, the kernel says "unknown" (boot option `efivars=off` and a menu entry skip the call); a lying firmware is not detected | S9 | with app packages / S7 |
 | K139 | ~~Early-boot faults are invisible~~ **Done:** on the Legion, reading the UEFI memory map faulted before the IDT existed (a black screen right after Limine). The map is now read after `vmm_init`, through fault-safe probes and, when the direct map leaves it out (the Legion), a mapping of its own. And kmain's first act is an early interrupt table (`idt_init_early`): a fault before `idt_init` prints its name, rip, error code, faulting address and registers on the serial port and on the screen (set up straight from Limine's answer if the kernel hadn't yet), then stops. `make test-early-fault` faults on purpose at the Legion's spot (boot option `selftest early_fault_test`) under BIOS and UEFI and checks the report | Legion black screen | done |
 | K140 | ~~Shutdown is abrupt~~ **Done:** power-off and restart now go: the desktop fades the screen to black with "Shutting down..." (about 0.3 s), and the kernel keeps the same picture up (`draw_power_screen`, then `screen_set_quiet`: later messages go to the serial log only; a panic speaks again); every program gets SIGTERM at once and they share one 5 s grace before the stubborn are killed (`jobs_stop_all`; Music saves its place and fades its sound on it); the sound is faded and muted; the volumes are written and unmounted; each disk is told the power is going through the new `block_ops.shutdown` (`block_shutdown_all`): NVMe gets CC.SHN normal and waits for CSTS.SHST complete, USB disks get SYNCHRONIZE CACHE and START STOP UNIT (stop) - controller/SCSI commands, never media writes, so the `nvme=rw`/`usbdisk=rw` gates are untouched; Wi-Fi sends a deauthentication (up to 0.5 s). Checked in QEMU with its NVMe and SCSI traces. Left for later: apps with unsaved documents asking to save (needs a reply protocol, with the session) | Owner's report, December 2026 | done |
@@ -879,6 +935,12 @@ confirming.
 | K154 | TCP keeps a full 256 KiB of buffers from the handshake on, with no limit per remote address and no idle timeout for connections nobody accepted: 128 half-open connections fill the 32 MiB pool. A SYN flood is charged to the listening account's quota, and when the quota is full the "oldest gives way" rule fails. Fix: small buffers until accepted, a per-remote cap, a timeout for unaccepted connections, SYN cookies | Audit 2, network | v0.3 |
 | K155 | ~~The boot options that weaken protection (`iommu=off`/`lax`, `intremap=off`, `securityk=off`, and the gates `nvme=rw`, `usbdisk=rw`) are honoured on a release stick too. The boot menu is behind Secure Boot and the stick's signature, so whoever can choose them can already choose a different stick; still, a release build could ignore all but the gates (which the owner uses on purpose). To decide with the owner~~ **Done (December 2026, decided with the owner):** a release kernel ignores `iommu=off`, `iommu=lax`, `intremap=off`, `securityk=off` (`securityd=off`, `service.securityk=off`) like `execpolicy=off` and `reset-root-password`, with one log line each (`Boot: 'iommu=off' ignored - a release build takes no boot option that weakens security`); the list is `boot_policy_weakening` (boot/boot_policy.c), checked through `boot_weakening_option`. initk and the System Monitor are shown the boot options without the ignored ones (`boot_options_in_effect`), so initk never turns securityk off on a release stick and nothing is reported as in effect that is not. A development kernel takes them all. The gates `nvme=rw` and `usbdisk=rw` are untouched and work on both builds. KTEST `boot_policy_release_ignores_the_options_that_weaken` | Audit 2, boot | v0.3 |
 | K156 | Small things the second audit left: AES uses table lookups (a cache-timing channel; only Wi-Fi's key unwrapping uses it, with keys that change per connection); a bind mount's "is it the root" check is case-sensitive while FAT is not (root only); `clock_realtime_ns` overflows in 2262 (root sets the clock). Each is noted where it is | Audit 2 | when touched |
+| K157 | Encrypted homes: an account gets its key slot at its first login after `homes setup` (its password isn't known before), so until then only root's password and the recovery key open the volume after a restart | S8 | later |
+| K158 | Encrypted homes: logging out doesn't close the volume (the key stays in memory until shutdown; the files stay protected by the private homes and permissions while Kovalen runs). Suspend doesn't close it either | S8 | later |
+| K159 | Encrypted homes: the header's slot tags (SHA-256 of salt and name) let someone with the stick confirm a guessed account name; the volume's size and the FAT32 note show that there is one | S8 | accepted |
+| K160 | Encrypted homes: the old FAT32 folders are overwritten before they are deleted, but a USB stick's flash may keep old copies of sectors (wear levelling) that only a lab reads; a setup on a fresh stick avoids it | S8 | accepted |
+| K161 | The software AES (no AES-NI) uses a 256-byte S-box, read whole before each block so the cache shows little, but it is not strictly constant-time; every machine Kovalen targets has AES-NI | S8 | accepted |
+| K162 | Encrypted homes: one volume per system, no resize, no change of cipher or of the iteration count of existing slots (a password change uses the current count); `reset-root-password` can't open a locked volume (it needs the recovery key) | S8 | later |
 
 **K12: the decision.** The shell and the session manager will move to
 user space, in v0.3, the shell first. The reason is threat 3 more than
@@ -923,7 +985,8 @@ In order of importance for one person's laptop:
 4. **Someone with the laptop in their hands.** Today they win: the disk is
    not encrypted. Answering this needs disk encryption and a verified boot
    chain (S8, S9: v0.3 Foundation, wave 3). S9 is done: with Secure Boot
-   on, a changed boot stick is refused (`docs/SECURE_BOOT.md`).
+   on, a changed boot stick is refused (`docs/SECURE_BOOT.md`). S8 is
+   done in QEMU: after `homes setup`, the homes are encrypted.
 5. **A malicious or broken device, or a driver bug that points a device
    at the wrong memory.** A device copies memory by itself (DMA) without
    asking the CPU, so before v0.2 one bad pointer handed to a disk or a
@@ -951,9 +1014,9 @@ answer to every item; "accepted" means the risk is known and written down):
 | 1. Same network | Default-deny firewall for incoming connections; every network table and queue bounded; every packet parser fuzzed on the host in `make test` (S6, K30-K38) | Wi-Fi management-frame protection (K32); the parsers still run in the kernel |
 | 2. Malicious file | Every file system and partition table, the HID and USB descriptor parsers and the ELF loader fuzzed on the host (S6); programs from a stick can't run (S3) | The xHCI transport (K18); FAT12/16 not read (K17); file *contents* are read by apps, with no sandbox until S7 |
 | 3. Malicious program | Kernel-checked homes and permissions; only trusted places run programs (S3); W^X, SMEP/SMAP, ASLR (S1, S2); the security service can't be ended, even by root, and is the only writer of the account store (S4); the system call fuzzer | App rights from the manifest (S7, after v0.3); K51-K53, K59 |
-| 4. Laptop in someone's hands | Accepted for v0.2: password guessing is slowed by the kernel for every way in and root's well-known password must be changed (S10). Since v0.3 with Secure Boot on, a changed Kovalen stick is refused (S9) | No disk encryption (S8): someone who boots another system reads the disk. Someone at the keyboard can turn Secure Boot off (then a changed boot loader goes unnoticed, K131) |
+| 4. Laptop in someone's hands | Accepted for v0.2: password guessing is slowed by the kernel for every way in and root's well-known password must be changed (S10). Since v0.3 with Secure Boot on, a changed Kovalen stick is refused (S9). With `homes setup` (S8), the homes, accounts, settings and logs are AES-256-XTS encrypted; each password opens the volume through 600 000 PBKDF2 rounds | Without `homes setup`, the homes are readable as before. The key is not sealed to the TPM (K133), so with Secure Boot off a changed boot loader could ask for a password; weak passwords can be guessed offline (slowed by PBKDF2 only); K157-K162 |
 | 5. Device / DMA | IOMMU: each device reaches only its driver's buffers, devices without a driver nothing (S5); a port or controller that won't stop keeps its memory (K67, K19) | Graphics not isolated (K64), old-format interrupts on some machines (K110), machines without an IOMMU; the Legion check (S5) |
-| 6. The other system on the laptop | v0.3 (S9): with Secure Boot on, a kernel, program, boot loader or boot menu changed on the stick from Windows is refused at boot; with it off, the files are still hash-checked but a changed boot loader with a matching config is not noticed. Still accepted until S8: malware there can read the homes on the stick (passwords are only stored as salted PBKDF2 hashes) | Encryption (S8) so the homes and settings can't be read; programs installed later on the stick are not signed (K134); the Legion check of S9 |
+| 6. The other system on the laptop | v0.3 (S9): with Secure Boot on, a kernel, program, boot loader or boot menu changed on the stick from Windows is refused at boot; with it off, the files are still hash-checked but a changed boot loader with a matching config is not noticed. With `homes setup` (S8) the homes, accounts, settings and logs on the stick are encrypted, so malware there reads only the volume's header and random bytes | Without `homes setup`, malware there can still read the homes; the boot partition stays readable (it holds nothing private); malware that waits for the owner to type a password into a changed boot chain (Secure Boot off) - K133; programs installed later on the stick are not signed (K134); the Legion check of S9 |
 
 ### Principles
 
@@ -986,7 +1049,7 @@ answer to every item; "accepted" means the risk is known and written down):
 | S5 | IOMMU (VT-d): each device reaches only its own memory | ✅ in QEMU (q35 + intel-iommu, `make test`) and on the Legion (v0.2 boot: 1 unit translates; USB, both audio controllers, NVMe, Ethernet and Wi-Fi isolated, 16 devices without a driver blocked; the screen keeps reaching memory, K64). Debt K60-K65 |
 | S6 | Network: default-deny firewall, bounded tables, host-side fuzzing of every parser of outside data (packets, file systems, USB descriptors) | ✅ v0.2. Network part: the default-deny firewall, limits on every table, `tools/fuzz/net` (K30-K38). Files and USB part: `tools/fuzz/storage` fuzzes FAT32 (and the FAT12/16 refusal), exFAT, NTFS, MBR/GPT, the HID descriptor parser, USB configuration descriptors with SCSI replies, and the ELF loader. It runs for a few seconds per target in `make test` and longer with `make fuzz`. Open: the xHCI transport (K18) |
 | S7 | App rights from the manifest (network, sound, files outside home) enforced by the kernel - a sandbox | after v0.3 |
-| S8 | Encryption of the system disk's homes and settings (`/home`, `/config` on the stick), keyed by the users' passwords, so the stick read in another computer shows nothing useful. Block-level (AES-XTS, AES-NI), with a random volume key wrapped by each password; the file system inside is **ext4** (owner's decision, December 2026: Unix owners and permissions, a journal, no 4 GB file limit, openly documented and checked against Linux's `e2fsck` in the tests) | v0.3 Foundation, wave 3 (moved earlier by the owner: the stick also goes into Windows) |
+| S8 | Encryption of the system disk's homes and settings (`/home`, `/config` on the stick), keyed by the users' passwords, so the stick read in another computer shows nothing useful. Block-level (AES-XTS, AES-NI), with a random volume key wrapped by each password; the file system inside is **ext4** (owner's decision, December 2026: Unix owners and permissions, a journal, no 4 GB file limit, openly documented and checked against Linux's `e2fsck` in the tests) | ✅ in QEMU (Stage F step 5): `homes setup PARTITION`, AES-256-XTS with AES-NI or software, a two-copy header with 16 password slots and a recovery key, PBKDF2-SHA-256 600 000 rounds, opened by the login, the key wiped at shutdown; tested with known-answer vectors, power cuts in slot changes and in the setup, and private homes on ext4. No TPM sealing (K133). Debt K157-K162; not yet tried on the Legion |
 | S9 | A verified boot chain: UEFI Secure Boot with the owner's own enrolled key signing the boot loader, the loader checking the kernel's and its files' hashes (Limine's enrolled config with BLAKE2B hashes), the kernel checking the programs it loads from the boot image; a changed file means no boot, with a clear message | ✅ v0.3 in QEMU: Debian's shim 16.1 (Microsoft-signed, fetched and hash-checked at build time) starts Limine 9.6.7 with an added SBAT section, signed with the owner's MOK (`tools/secureboot/`). Limine's enrolled config lists every file's BLAKE2B hash, and the kernel checks each file again against `/boot/limine/hashes.b2` and leaves out any that doesn't match (`src/boot/verified_boot.c`). Secure Boot state is read only, through UEFI GetVariable (`src/boot/efi_vars.c`), and shown in the log and System Monitor (`HWINFO_SYSTEM` v2). `make test-secureboot`: signed boots, a changed kernel/program/config and an unsigned Limine are refused. Not yet checked on the Legion. Owner guide: `docs/SECURE_BOOT.md`; debt K130-K134 |
 | S10 | A forced change of root's default password, and a delay after wrong passwords | ✅ v0.2: enforced in the kernel (src/security/throttle.c, src/session/session.c), the login and lock screens count the wait down (K57); debts K55, K56 |
 

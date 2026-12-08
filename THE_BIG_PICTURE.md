@@ -15,7 +15,7 @@ Update this file whenever a feature lands. The details live in
 [PLAN.md](PLAN.md) (order, debt K-numbers) and [ROADMAP.md](ROADMAP.md)
 (what was built in each stage).
 
-<sub>Last updated: v0.3 Foundation, waves 1 and 2, the kernel watchdog and verified boot merged; encryption of the stick (S8) is next, then Foundation 2 (services out of the kernel, kernel gardening). Big apps such as the video player wait until both are done.</sub>
+<sub>Last updated: v0.3 Foundation, waves 1 and 2, the kernel watchdog and verified boot merged; encryption of the homes on the stick (S8) is done in QEMU, then Foundation 2 (services out of the kernel, kernel gardening). Big apps such as the video player wait until both are done.</sub>
 
 ---
 
@@ -246,7 +246,7 @@ The four layers:
 | FAT16 | Medium | ✅ With the FAT driver |
 | ISO 9660 | Medium | ➖ Limine reads the ISO; Kovalen itself doesn't need to |
 | ext2 | High | 🟡 Read by the ext4 driver (block-mapped files) |
-| ext4 | High | 🟡 Read-only (step 2): ext4 as `mkfs.ext4` makes it, older ext4, ext2/ext3; checksums, htree folders, files over 4 GB, sparse files, links, Unix owners and modes as stored. ⬜ Writing with the journal (step 3): **Kovalen's home file system** (owner's decision), inside the S8 encryption, with Unix permissions, a journal, no 4 GB limit; checked against Linux's `e2fsck` |
+| ext4 | High | 🟡 Read-only (step 2): ext4 as `mkfs.ext4` makes it, older ext4, ext2/ext3; checksums, htree folders, files over 4 GB, sparse files, links, Unix owners and modes as stored. ⬜ Writing with the journal (step 3): **Kovalen's home file system** (owner's decision), inside the S8 encryption, with Unix permissions, a journal, no 4 GB limit; checked against Linux's `e2fsck`. ✅ Step 5: `homes setup` puts the homes, accounts and logs on ext4 inside the S8 encryption, private homes enforced by the kernel |
 | NTFS | Later | 🟡 Read-only (compression, sparse files). ➖ Writing is not planned (owner's decision): risky, and its permission model doesn't fit |
 | exFAT | Medium | 🟡 Read-only; writing is planned, for swapping files with Windows |
 | Kovalen's own native file system *(added)* | ➖ | Not planned while ext4 serves |
@@ -313,7 +313,7 @@ Eventually:
 - Process credentials.
   <sub>✅ `src/proc/cred.c`.</sub>
 - Secure credential storage.
-  <sub>🟡 The account store is root-only and hashed; ⬜ encryption on the stick (S8, wave 3).</sub>
+  <sub>✅ The account store is root-only and hashed, and with `homes setup` inside the encrypted volume (S8).</sub>
 - Sandboxing.
   <sub>⬜</sub>
 - Resource limits.
@@ -332,7 +332,7 @@ Kernel hardening and platform security *(added)*:
 - Verified boot (Secure Boot with the owner's own key, hash-checked boot files).
   <sub>✅ S9 (v0.3): Microsoft-signed shim → Limine signed with the owner's key → every file checked by its BLAKE2B hash, and again by the kernel; tested in QEMU with tampering cases. 🟡 Not yet tried on the Legion; debt K130-K134.</sub>
 - Encryption of homes and settings on the stick.
-  <sub>⬜ S8, wave 3.</sub>
+  <sub>✅ S8 in QEMU: `homes setup PARTITION` - AES-256-XTS (AES-NI or software), ext4 inside, a random volume key wrapped by each account's password (PBKDF2-SHA-256, 600 000 rounds) and a recovery key, opened by the login, wiped at shutdown. 🟡 Not yet on the Legion; no TPM sealing (K133); debt K157-K162.</sub>
 - Never run foreign (Windows, Linux) programs as they are.
   <sub>✅ A principle in PLAN.md: Linux programs only ever get rebuilt from source.</sub>
 
