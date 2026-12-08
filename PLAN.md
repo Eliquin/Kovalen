@@ -791,8 +791,8 @@ decisions, December 2026).** Simple like the Mac, robust, no back doors.
    booting again afterwards: `make test-gpt-stick`) and by the KTESTs `bootdisk`, `ptable`,
    `disk`. **Booted on the Legion with Secure Boot on** (Helium-441,
    written with Rufus in DD image mode, December 2026): the 52-entry
-   GPT is accepted, so the MBR fallback is not needed. Still to check
-   there: `disk create usb0 1G raw` on the boot stick and booting again.
+   GPT is accepted, so the MBR fallback is not needed; `disk create usb0
+   1G raw` on the boot stick, then a reboot: it boots to the desktop again.
    Kovalen itself makes the partition in the stick's free space
    (`disk`; `block/bootdisk.c` already allows a partition after the boot
    partitions and nothing else): ext4 inside the S8 encryption, holding
