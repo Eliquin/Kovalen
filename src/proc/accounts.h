@@ -139,6 +139,7 @@ uint32_t account_session_uid(void);
 /* The kernel's tests: accountk is told at attach to use few PBKDF2
  * rounds and no waits (ACCOUNT_SVC_BOOT_TEST). */
 void accounts_test_mode(bool on);
+bool accounts_in_test_mode(void);
 
 /* ------------------------------------------------ the account service -- */
 

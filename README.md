@@ -1032,7 +1032,41 @@ owner comes from where a file is (in `Kovalen/Home/alice`: alice's), on any
 other FAT32 disk - a USB stick - everything belongs to whoever is logged
 in. `chmod` there sets or clears the read-only attribute, which Windows
 sees too. What this does not protect against: someone who takes the disk
-to another computer - the files are not encrypted.
+to another computer - on FAT32 the files are not encrypted (see below).
+
+**Encrypted homes.** `homes setup PARTITION` (root only) turns a
+partition - on the boot stick after its boot partitions, or on another
+USB or SATA disk; never the laptop's NVMe SSD, never a whole disk -
+into an encrypted volume: AES-256-XTS (with the processor's AES-NI)
+with ext4 inside. It asks you to type the partition's name and root's
+password, shows its progress, copies the homes, the accounts, the
+settings and the logs in (each file read back and compared), moves
+`/home` and `/config` onto it, and overwrites and deletes the old
+copies on the FAT32 disk. Then it shows a **recovery key** once: write
+it down.
+
+```
+homes                         where the homes are kept, encrypted or not, and who has a key
+homes setup sata1p2           encrypt them on sata1p2 (erases sata1p2)
+homes recovery-key            a new recovery key (the old one stops working)
+```
+
+From then on the volume opens at the first login of each boot: until
+then `/home` is in memory and only the built-in accounts exist. Root's
+password opens it, and so does every other account's from that
+account's first login after the setup (its key is made then); `passwd`
+changes the key with the password, and new or deleted accounts get or
+lose theirs. If every password is forgotten, log in as `root` with the
+recovery key as the password: it opens the volume and becomes root's
+password (change it with `passwd`). Someone with the stick in another
+computer sees the volume's header (salts, wrapped keys, the number of
+PBKDF2 rounds) and random bytes; the boot partition (Limine, the kernel,
+the programs) and a note `Kovalen/ENCRYPTED` on the FAT32 disk stay
+readable. The key lives only in the kernel's memory and is wiped at
+shutdown; logging out doesn't close the volume. Without the recovery
+key and every password, the files are gone for good. Computers without
+an encrypted volume keep using the FAT32 disk or memory as before.
+Design and limits: PLAN.md, Stage F step 5 and K157-K162.
 
 **Where programs may come from.** A program starts only from `/bin` (the
 boot image, which nothing can change while Kovalen runs) or from a place
@@ -1088,7 +1122,9 @@ word. The disk gates `nvme=rw` and `usbdisk=rw` work on both builds. There, a fo
 password can only be undone from another computer: deleting
 `Kovalen/System/accounts` on the system disk brings back root with `toor`
 (and no other accounts; the homes stay). That anyone with the disk in
-hand can do the same is why the encryption work (S8) matters.
+hand can do the same is why the encryption work (S8) matters: with
+encrypted homes (`homes setup`) the accounts file is inside the volume,
+and a forgotten root password is undone with the recovery key instead.
 
 **Known problem (PLAN.md K132):** today `e` stops with *"Entry is too big
 to be edited"* and the machine must be restarted. Limine edits at most
@@ -1124,7 +1160,9 @@ reboot
 The recovery options that weaken security
 (`reset-root-password`, `execpolicy=off`, `securityk=off`) are deliberately
 not in the menu, because anyone holding the laptop could choose them; they
-come back with the encryption work (S8). A release stick
+were to come back with the encryption work (S8), which is done: whether
+they do is the owner's decision (with encrypted homes, `reset-root-password`
+can't open the volume anyway - the recovery key does). A release stick
 (`make release`, `kovalen-release.iso`) goes further: its menu can't be
 edited at all (no `e`, no blank entry), and its kernel ignores those
 options even if they were typed - boot release builds on a real machine.

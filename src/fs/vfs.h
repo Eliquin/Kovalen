@@ -126,6 +126,15 @@ struct filesystem {
                                            protected by the VFS mount lock  */
     uint32_t             sync_users;    /* of `users`, those held only by
                                          * vfs_sync_all (mount_lock)      */
+    /* PRIVATE FOLDERS: a folder ("Kovalen/Home", relative to the root;
+     * NULL: none) whose entries are each seen only by their owner and
+     * root - for anyone else, an entry there and everything in it is not
+     * there at all ("no such file"), and is left out of the listing. The
+     * VFS enforces it for any file system with real owners (ext4: the
+     * homes on the encrypted volume, session/homes.c); FAT and the RAM
+     * file system do the same in their drivers. Set before anyone else
+     * can reach the file system. */
+    const char          *private_dir;
 };
 
 struct vfs_file {
@@ -149,6 +158,8 @@ struct vfs_file {
                                          * different nodes (NTFS: its record
                                          * number + 1); 0 = `node` says it.
                                          * See vfs_file_identity (fs/lock.h) */
+    bool               private_listing; /* a listing of fs->private_dir:
+                                         * others' entries are skipped    */
     uint32_t           locks;           /* file locks this open holds
                                          * (fs/lock.c, under its lock)       */
 };

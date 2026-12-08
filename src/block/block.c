@@ -59,6 +59,8 @@ static struct list_node hash_table[HASH_BUCKETS];
 static struct list_node lru = LIST_INIT(lru);        /* head = most recent */
 static struct list_node dirty_blocks = LIST_INIT(dirty_blocks);
 static uint64_t block_count, max_blocks, dirty_count;
+#define FLUSH_BATCH 32                  /* disks flushed by one block_sync */
+static void hold_locked(struct block_device *dev);
 static uint64_t hits, misses, writebacks;
 
 /*
@@ -668,7 +670,13 @@ int block_sync(struct block_device *dev)
     /* Then make the disks' own caches permanent - only where something
      * was written since the last flush: a cache flush is a full round trip
      * to the drive (and on real disks can take tens of milliseconds), and
-     * the flusher runs every few seconds even on an idle system. */
+     * the flusher runs every few seconds even on an idle system. The
+     * flushes run without the device list's lock, each disk held by a
+     * reference: a disk made of another one (an encrypted volume,
+     * block/crypt.c) flushes by syncing the disk under it, which takes
+     * this lock again. */
+    struct block_device *to_flush[FLUSH_BATCH];
+    size_t flushes = 0;
     mutex_lock(&devices_lock);
     list_for_each(node, &devices) {
         struct block_device *d = list_entry(node, struct block_device, node);
@@ -676,20 +684,28 @@ int block_sync(struct block_device *dev)
             continue;
         if (d->lost_writes > 0)
             result = -EIO;              /* see write_to_disk */
-        if (d->ops->flush == NULL)
-            continue;
+        if (d->ops->flush == NULL || flushes == FLUSH_BATCH)
+            continue;                   /* (a full batch: the next sync) */
         mutex_lock(&cache_lock);
         bool needed = d->unflushed;
         d->unflushed = false;           /* writes from now on need another */
         mutex_unlock(&cache_lock);
-        if (needed && d->ops->flush(d) < 0) {
+        if (needed) {
+            hold_locked(d);
+            to_flush[flushes++] = d;
+        }
+    }
+    mutex_unlock(&devices_lock);
+    for (size_t i = 0; i < flushes; i++) {
+        struct block_device *d = to_flush[i];
+        if (d->ops->flush(d) < 0) {
             result = -EIO;
             mutex_lock(&cache_lock);
             d->unflushed = true;        /* try again next time */
             mutex_unlock(&cache_lock);
         }
+        block_put(d);
     }
-    mutex_unlock(&devices_lock);
     return result;
 }
 

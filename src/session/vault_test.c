@@ -1,0 +1,648 @@
+/*
+ * vault_test.c - the encrypted homes (session/vault.h) on RAM disks.
+ *
+ * vault_setup_moves_the_homes_and_logins_open_them
+ *     `homes setup` on a blank RAM disk: the homes are copied in, /home
+ *     moves onto the volume, nothing of them is readable on the disk, and
+ *     each home is its owner's only (ext4 with private_dir). Then the
+ *     "restarts" (the volume closed and forgotten): a wrong password and
+ *     an account without a slot open nothing, root's password does, every
+ *     account gets its slot at its next login, passwd re-wraps it,
+ *     deleting an account removes it, the recovery key opens the volume
+ *     (and becomes root's password), and wrong passwords make one wait.
+ *
+ * vault_setup_survives_power_cuts
+ *     The move from a FAT32 system disk, with the power cut at points all
+ *     through it (sectors not written, or written only in part): after
+ *     each, either the volume is ready, holds everything and the FAT32
+ *     disk's old folders go at the next login, or it isn't, and the FAT32
+ *     disk is used as before, with all its files.
+ */
+#include "test/ktest.h"
+#include "session/vault.h"
+#include "session/homes.h"
+#include "block/crypt.h"
+#include "block/block.h"
+#include "proc/accounts.h"
+#include "proc/cred.h"
+#include "fs/vfs.h"
+#include "fs/fat.h"
+#include "fs/storage.h"
+#include "abi/file.h"
+#include "mm/kheap.h"
+#include "lib/string.h"
+#include "lib/format.h"
+#include "lib/errno.h"
+#include "lib/klog.h"
+#include "lib/sha256.h"
+#include "lib/kprintf.h"
+#include "shell/homes_cmds.h"
+#include "drivers/timer.h"
+
+#define VAULT_SECTORS  (16u * 2048)        /* 16 MiB */
+#define FAT_SECTORS    (40u * 2048)
+#define FATM           "/tmp/ktvfat"
+#define ROOT_PW        "toor"
+
+#define AS(as, part) do {                                                    \
+        struct cred as_old_ = cred_set_current(as);                          \
+        part(ktest_ctx);                                                     \
+        cred_set_current(as_old_);                                           \
+    } while (0)
+
+/* ------------------------------------------------------------ helpers -- */
+
+static int put(const char *path, const char *text)
+{
+    struct vfs_file *f;
+    int err = vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f);
+    if (err < 0)
+        return err;
+    size_t size = strlen(text);
+    long n = vfs_write(f, text, size);
+    vfs_close(f);
+    return n < 0 ? (int)n : (size_t)n == size ? 0 : -EIO;
+}
+
+/* The file's text (NUL-terminated), or an error. */
+static int get(const char *path, char *out, size_t size)
+{
+    struct vfs_file *f;
+    out[0] = '\0';
+    int err = vfs_open(path, FILE_READ, &f);
+    if (err < 0)
+        return err;
+    long n = vfs_read(f, out, size - 1);
+    vfs_close(f);
+    if (n < 0)
+        return (int)n;
+    out[n] = '\0';
+    return 0;
+}
+
+static bool has(const char *path, const char *text)
+{
+    char got[128];
+    return get(path, got, sizeof got) == 0 && strcmp(got, text) == 0;
+}
+
+static int stat_of(const char *path)
+{
+    struct file_info info;
+    return vfs_stat(path, &info);
+}
+
+static int list(const char *dir, char *out, size_t size)
+{
+    out[0] = '\0';
+    struct vfs_file *d;
+    int err = vfs_open(dir, FILE_READ | FILE_DIRECTORY, &d);
+    if (err < 0)
+        return err;
+    struct file_entry e;
+    int n;
+    while ((n = vfs_readdir(d, &e)) == 1) {
+        if (strcmp(e.name, ".") == 0 || strcmp(e.name, "..") == 0)
+            continue;
+        size_t used = strlen(out);
+        ksnprintf(out + used, size - used, "%s/", e.name);
+    }
+    vfs_close(d);
+    return n < 0 ? n : 0;
+}
+
+/* Does the disk itself (under its cache) hold `text` anywhere? */
+static bool disk_shows(struct block_device *dev, const struct block_ops *ops, const char *text)
+{
+    const size_t chunk = 128;               /* sectors */
+    size_t n = strlen(text);
+    uint8_t *buffer = kmalloc(chunk * SECTOR_SIZE + 64);
+    if (buffer == NULL)
+        return true;
+    bool seen = false;
+    for (uint64_t at = 0; at < dev->sectors && !seen; at += chunk) {
+        size_t count = dev->sectors - at < chunk ? (size_t)(dev->sectors - at) : chunk;
+        if (ops->read(dev, at, count, buffer) < 0) {
+            seen = true;
+            break;
+        }
+        for (size_t i = 0; i + n <= count * SECTOR_SIZE && !seen; i++)
+            seen = memcmp(buffer + i, text, n) == 0;
+    }
+    kfree(buffer);
+    return seen;
+}
+
+static bool contains(const char *text, const char *part)
+{
+    size_t n = strlen(part);
+    for (; *text != '\0'; text++)
+        if (strncmp(text, part, n) == 0)
+            return true;
+    return false;
+}
+
+static struct block_device *new_disk(const char *name, uint64_t sectors)
+{
+    struct block_device *dev = ramdisk_create(name, sectors);
+    if (dev == NULL)
+        return NULL;
+    dev->ejected = true;                    /* (nobody mounts it by itself) */
+    if (block_register(dev) < 0) {
+        ramdisk_destroy(dev);
+        return NULL;
+    }
+    return dev;
+}
+
+static void drop_disk(struct block_device **dev)
+{
+    if (*dev == NULL)
+        return;
+    block_unregister(*dev);
+    ramdisk_destroy(*dev);
+    *dev = NULL;
+}
+
+struct heard {
+    int lines;
+    bool switched;
+};
+
+static void hear(const char *line, void *arg)
+{
+    struct heard *h = arg;
+    h->lines++;
+    if (strncmp(line, "Done.", 5) == 0)
+        h->switched = true;
+}
+
+/* -------------------------------------------- setup, logins, the slots -- */
+
+static struct cred as_alice, as_bob;
+
+static void alice_in_the_vault(struct ktest_context *ktest_ctx)
+{
+    char text[512];
+    KCHECK_EQ(list(HOME_PATH, text, sizeof text), 0);
+    KCHECK_STR_EQ(text, "ktvalice/");
+    KCHECK(has(HOME_PATH "/ktvalice/note.txt", "Alice's vault secret"));
+    KCHECK(has(VAULT_PATH "/Kovalen/Home/ktvalice/note.txt", "Alice's vault secret"));
+    KCHECK_EQ(put(HOME_PATH "/ktvalice/new.txt", "new"), 0);
+    /* Bob's home isn't there for her, however she asks. */
+    static const char *const bobs[] = {
+        HOME_PATH "/ktvbob", HOME_PATH "/ktvbob/b.txt", HOME_PATH "/ktvalice/../ktvbob/b.txt",
+        VAULT_PATH "/Kovalen/Home/ktvbob", VAULT_PATH "/Kovalen/Home/ktvbob/b.txt",
+        HOME_PATH "/root",
+    };
+    for (size_t i = 0; i < sizeof bobs / sizeof bobs[0]; i++) {
+        int got = stat_of(bobs[i]);
+        if (got != -ENOENT)
+            ktest_fail(ktest_ctx, __FILE__, __LINE__, "%s: got %d", bobs[i], got);
+    }
+    KCHECK_EQ(put(HOME_PATH "/ktvbob/planted.txt", "x"), -ENOENT);
+    KCHECK_EQ(vfs_mkdir(HOME_PATH "/ktvbob/new"), -ENOENT);
+    KCHECK_EQ(vfs_unlink(HOME_PATH "/ktvbob/b.txt"), -ENOENT);
+    KCHECK_EQ(vfs_rename(HOME_PATH "/ktvalice/new.txt", HOME_PATH "/ktvbob/new.txt"),
+              -ENOENT);
+    KCHECK_EQ(list(HOME_PATH "/ktvbob", text, sizeof text), -ENOENT);
+    /* The volume's own folders. */
+    KCHECK_EQ(list(VAULT_PATH, text, sizeof text), -EACCES);
+    KCHECK_EQ(list(VAULT_PATH "/Kovalen/System", text, sizeof text), -EACCES);
+    KCHECK_EQ(list(VAULT_PATH "/Kovalen/Logs", text, sizeof text), -EACCES);
+    /* Her home wide open: still hers only. */
+    KCHECK_EQ(vfs_chmod(HOME_PATH "/ktvalice", 0777), 0);
+}
+
+static void bob_in_the_vault(struct ktest_context *ktest_ctx)
+{
+    char text[512];
+    KCHECK_EQ(list(HOME_PATH, text, sizeof text), 0);
+    KCHECK_STR_EQ(text, "ktvbob/");
+    KCHECK_EQ(stat_of(HOME_PATH "/ktvalice"), -ENOENT);       /* even 0777 */
+    KCHECK_EQ(stat_of(HOME_PATH "/ktvalice/note.txt"), -ENOENT);
+    KCHECK_EQ(put(HOME_PATH "/ktvalice/x.txt", "x"), -ENOENT);
+    KCHECK(has(HOME_PATH "/ktvbob/b.txt", "bob's"));
+}
+
+/* A restart, as far as the volume goes: closed, its key gone. */
+static int restart(void)
+{
+    return vault_test_forget();
+}
+
+KTEST(vault_setup_moves_the_homes_and_logins_open_them)
+{
+    uint32_t alice = 0, bob = 0, carol = 0;
+    accounts_test_mode(true);
+    account_delete("ktvalice");
+    account_delete("ktvbob");
+    account_delete("ktvcarol");
+    KCHECK(!vault_scan());
+    KCHECK_EQ(account_create("ktvalice", "alice pw", &alice), 0);
+    KCHECK_EQ(account_create("ktvbob", "bob pw", &bob), 0);
+    as_alice = (struct cred){ alice, alice };
+    as_bob = (struct cred){ bob, bob };
+    KCHECK_EQ(homes_create("ktvalice", alice), 0);
+    KCHECK_EQ(homes_create("ktvbob", bob), 0);
+    KCHECK_EQ(put(HOME_PATH "/ktvalice/note.txt", "Alice's vault secret"), 0);
+    vfs_chown(HOME_PATH "/ktvalice/note.txt", alice, alice);    /* (FAT32: by position) */
+    KCHECK_EQ(put(HOME_PATH "/ktvbob/b.txt", "bob's"), 0);
+    vfs_chown(HOME_PATH "/ktvbob/b.txt", bob, bob);
+
+    struct block_device *disk = new_disk("ktvault", VAULT_SECTORS);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    const struct block_ops *raw = disk->ops;
+    char recovery[CRYPT_RECOVERY_TEXT];
+    struct heard heard = { 0 };
+
+    /* Not root's password; then the real thing. */
+    KCHECK_EQ(vault_test_setup("ktvault", "wrong", NULL, recovery, hear, &heard), -EACCES);
+    uint64_t start = timer_uptime_ms();
+    int err = vault_test_setup("ktvault", ROOT_PW, NULL, recovery, hear, &heard);
+    KCHECK_EQ(err, 0);
+    klog_info("vault test: set up in %lu ms, %d lines of progress", timer_uptime_ms() - start,
+              heard.lines);
+    if (err != 0) {
+        drop_disk(&disk);
+        return;
+    }
+    KCHECK(heard.switched && heard.lines >= 5);
+    KCHECK_EQ(strlen(recovery), 39u);
+    KCHECK_EQ(vault_test_setup("ktvault", ROOT_PW, NULL, recovery, NULL, NULL), -EEXIST);
+
+    char where[FILE_PATH_MAX];
+    KCHECK(homes_where(where, sizeof where));
+    KCHECK_STR_EQ(where, VAULT_PATH "/" HOMES_DISK_FOLDER);
+    KCHECK(vault_is_open() && vault_ready_open());
+    KCHECK(vault_has_slot("root"));
+    KCHECK(!vault_has_slot("ktvalice"));
+    KCHECK(has(HOME_PATH "/ktvalice/note.txt", "Alice's vault secret"));
+    struct vault_status st;
+    vault_get_status(&st);
+    KCHECK(st.present && st.open && st.ready && st.recovery);
+    KCHECK_EQ(st.slots_used, 2u);                  /* root and the recovery key */
+    KCHECK_STR_EQ(st.device, "ktvault");
+
+    /* Nothing readable underneath (after a sync, so it is all there). */
+    KCHECK_EQ(vfs_sync_path(VAULT_PATH), 0);
+    KCHECK_EQ(block_sync(disk), 0);
+    KCHECK(!disk_shows(disk, raw, "Alice's vault secret"));
+    KCHECK(!disk_shows(disk, raw, "ktvalice"));
+    KCHECK(disk_shows(disk, raw, "KOVCRYPT"));
+
+    /* Private homes, on ext4. */
+    AS(as_alice, alice_in_the_vault);
+    AS(as_bob, bob_in_the_vault);
+
+    /* A new account while it is open: its slot at once. */
+    KCHECK_EQ(account_create("ktvcarol", "carol pw", &carol), 0);
+    KCHECK(vault_has_slot("ktvcarol"));
+
+    /* Restart: locked. Alice has no slot yet (made at her next login with
+     * the volume open); a wrong password opens nothing. */
+    KCHECK_EQ(restart(), 0);
+    KCHECK(vault_scan() && !vault_is_open());
+    KCHECK(!homes_where(where, sizeof where) || strcmp(where, VAULT_PATH "/Kovalen/Home") != 0);
+    KCHECK_EQ(account_check_password("ktvalice", "alice pw", NULL), -EACCES);
+    KCHECK_EQ(account_check_password("root", "not it", NULL), -EACCES);
+    KCHECK(!vault_is_open());
+    struct cred c;
+    KCHECK_EQ(account_check_password("root", ROOT_PW, &c), 0);
+    KCHECK(vault_is_open());
+    KCHECK(homes_where(where, sizeof where));
+    KCHECK_STR_EQ(where, VAULT_PATH "/" HOMES_DISK_FOLDER);
+    KCHECK(has(HOME_PATH "/ktvalice/note.txt", "Alice's vault secret"));
+    KCHECK(has(HOME_PATH "/ktvalice/new.txt", "new"));
+    vault_get_status(&st);
+    KCHECK_EQ(st.failures, 0u);
+
+    /* Her login now gives her a slot; after a restart it opens it. */
+    KCHECK_EQ(account_check_password("ktvalice", "alice pw", NULL), 0);
+    KCHECK(vault_has_slot("ktvalice"));
+    KCHECK_EQ(account_check_password("ktvbob", "bob pw", NULL), 0);
+    KCHECK(vault_has_slot("ktvbob"));
+    KCHECK_EQ(restart(), 0);
+    KCHECK_EQ(account_check_password("ktvalice", "alice pw", NULL), 0);
+    KCHECK(vault_is_open());
+
+    /* passwd re-wraps her slot: the new password opens it, the old not. */
+    KCHECK_EQ(account_change_password("ktvalice", "alice pw", "alice pw 2"), 0);
+    KCHECK_EQ(restart(), 0);
+    KCHECK_EQ(account_check_password("ktvalice", "alice pw", NULL), -EACCES);
+    KCHECK(!vault_is_open());
+    KCHECK_EQ(account_check_password("ktvalice", "alice pw 2", NULL), 0);
+    KCHECK(vault_is_open());
+
+    /* Bob deleted: his slot goes. */
+    KCHECK_EQ(account_delete("ktvbob"), 0);
+    KCHECK(!vault_has_slot("ktvbob"));
+    KCHECK_EQ(restart(), 0);
+    KCHECK_EQ(account_check_password("ktvbob", "bob pw", NULL), -EACCES);
+    KCHECK(!vault_is_open());
+
+    /* Wrong passwords: three free, then a wait. */
+    KCHECK_EQ(restart(), 0);                  /* (bob's try forgotten) */
+    for (int i = 0; i < 3; i++)
+        account_check_password("ktvalice", "guess", NULL);
+    KCHECK_EQ(vault_wait_ms(), 0u);
+    for (int i = 0; i < 1; i++)
+        account_check_password("ktvalice", "guess", NULL);
+    KCHECK(vault_wait_ms() > 0);
+    KCHECK_EQ(account_check_password("ktvalice", "alice pw 2", NULL), -EAGAIN);
+    KCHECK(!vault_is_open());
+    vault_get_status(&st);
+    KCHECK_EQ(st.failures, 4u);
+    KCHECK_EQ(restart(), 0);                  /* (the wait forgotten) */
+
+    /* Root's password forgotten: the recovery key (spelled loosely) opens
+     * it and is root's password from then on. */
+    char loose[CRYPT_RECOVERY_TEXT];
+    size_t j = 0;
+    for (size_t i = 0; recovery[i] != '\0'; i++)
+        if (recovery[i] != '-')
+            loose[j++] = (char)(recovery[i] >= 'A' && recovery[i] <= 'Z' ? recovery[i] + 32
+                                                                          : recovery[i]);
+    loose[j] = '\0';
+    KCHECK_EQ(account_check_password("ktvalice", recovery, NULL), -EACCES);  /* root's only */
+    KCHECK(!vault_is_open());
+    KCHECK_EQ(account_check_password("root", loose, NULL), 0);
+    KCHECK(vault_is_open());
+    KCHECK_EQ(account_check_password("root", loose, NULL), 0);
+    KCHECK_EQ(account_set_password("root", ROOT_PW), 0);
+    KCHECK_EQ(restart(), 0);
+    KCHECK_EQ(account_check_password("root", loose, NULL), 0);     /* still the key */
+    KCHECK_EQ(account_set_password("root", ROOT_PW), 0);
+    KCHECK_EQ(account_check_password("root", ROOT_PW, NULL), 0);
+
+    /* A new recovery key: the old one stops working. */
+    char fresh[CRYPT_RECOVERY_TEXT];
+    KCHECK_EQ(vault_new_recovery_key(fresh), 0);
+    KCHECK(strcmp(fresh, recovery) != 0);
+    KCHECK_EQ(restart(), 0);
+    KCHECK_EQ(account_check_password("root", recovery, NULL), -EACCES);
+    KCHECK_EQ(account_check_password("root", fresh, NULL), 0);
+    KCHECK_EQ(account_set_password("root", ROOT_PW), 0);
+    secure_zero(recovery, sizeof recovery);
+    secure_zero(fresh, sizeof fresh);
+    secure_zero(loose, sizeof loose);
+
+    /* The accounts were kept on the volume, encrypted. */
+    KCHECK_EQ(stat_of(VAULT_PATH "/" SYSTEM_DISK_FOLDER "/accounts"), 0);
+    KCHECK_EQ(account_delete("ktvcarol"), 0);
+    KCHECK_EQ(account_delete("ktvalice"), 0);
+
+    /* Back as it was. */
+    KCHECK_EQ(restart(), 0);
+    drop_disk(&disk);
+    KCHECK(!vault_scan());
+    homes_refresh();
+    account_delete("ktvalice");
+    account_delete("ktvbob");
+    account_delete("ktvcarol");
+    homes_delete_tree(HOME_PATH "/ktvalice");
+    homes_delete_tree(HOME_PATH "/ktvbob");
+    homes_delete_tree(HOME_PATH "/ktvcarol");
+}
+
+/* --------------------------------------------------------- power cuts -- */
+
+static const struct block_ops *real_ops;
+static struct block_ops cut_ops;
+static uint64_t budget, written;
+
+static int cut_write(struct block_device *dev, uint64_t lba, size_t count, const void *buffer)
+{
+    if (written >= budget)
+        return 0;                       /* the power is gone: nothing lands */
+    size_t n = count;
+    if (written + n > budget)
+        n = (size_t)(budget - written);  /* torn: only the first sectors */
+    written += n;
+    return real_ops->write(dev, lba, n, buffer);
+}
+
+/* A FAT32 system disk with homes, the security store and logs. */
+static struct block_device *make_fat(void)
+{
+    struct block_device *dev = new_disk("ktvfat", FAT_SECTORS);
+    if (dev == NULL)
+        return NULL;
+    int err = fat_format(dev, "KTVFAT");
+    if (err == 0)
+        err = storage_mount(dev, FATM, NULL);
+    static const char *const dirs[] = {
+        FATM "/Kovalen", FATM "/Kovalen/Home", FATM "/Kovalen/Home/ktvalice",
+        FATM "/Kovalen/System", FATM "/Kovalen/Logs",
+    };
+    for (size_t i = 0; err == 0 && i < sizeof dirs / sizeof dirs[0]; i++)
+        err = vfs_mkdir(dirs[i]);
+    if (err == 0)
+        err = put(FATM "/Kovalen/Home/ktvalice/a.txt", "alice's file on the FAT disk");
+    if (err == 0)
+        err = put(FATM "/Kovalen/System/policy", "the policy");
+    if (err == 0)
+        err = put(FATM "/Kovalen/Logs/kernel.log", "the log");
+    if (err == 0)
+        err = vfs_sync_path(FATM);
+    if (err < 0) {
+        storage_unmount(FATM);
+        drop_disk(&dev);
+    }
+    return dev;
+}
+
+struct cut_marks {
+    uint64_t copied, switched;
+};
+
+static void mark(const char *line, void *arg)
+{
+    struct cut_marks *m = arg;
+    if (strncmp(line, "Copied and checked", 18) == 0)
+        m->copied = written;
+    if (strncmp(line, "Switching", 9) == 0)
+        m->switched = written;
+}
+
+/*
+ * One setup with the power cut after `cut` sectors, then a "restart"
+ * (the caches dropped, the disks as they are) and the checks. *result:
+ * 1 if the volume was ready after it, 0 if not, -1 on a failed check.
+ */
+static void one_cut(struct ktest_context *ktest_ctx, uint64_t cut, struct cut_marks *marks,
+                    int *result)
+{
+    *result = -1;
+    struct block_device *fat = make_fat(), *disk = new_disk("ktvault", VAULT_SECTORS);
+    KCHECK(fat != NULL && disk != NULL);
+    if (fat == NULL || disk == NULL) {
+        if (fat != NULL)
+            storage_unmount(FATM);
+        drop_disk(&fat);
+        drop_disk(&disk);
+        return;
+    }
+    real_ops = disk->ops;
+    cut_ops = *real_ops;
+    cut_ops.write = cut_write;
+    budget = cut;
+    written = 0;
+    fat->ops = &cut_ops;
+    disk->ops = &cut_ops;
+    char recovery[CRYPT_RECOVERY_TEXT];
+    int err = vault_test_setup("ktvault", ROOT_PW, FATM, recovery, mark, marks);
+    secure_zero(recovery, sizeof recovery);
+    if (cut == UINT64_MAX)
+        KCHECK_EQ(err, 0);
+
+    /* The power is gone: all that was in memory with it. */
+    int failed = 0, why = 0;
+    if (vault_test_forget() != 0)
+        failed = -1, why = 493;
+    storage_unmount(FATM);
+    block_unregister(fat);
+    block_unregister(disk);
+    fat->ops = real_ops;
+    disk->ops = real_ops;
+    uint64_t total = written;
+    if (cut == UINT64_MAX)
+        marks->switched = marks->switched != 0 ? marks->switched : total;
+
+    /* And back on. */
+    fat->ejected = disk->ejected = true;
+    KCHECK_EQ(block_register(fat), 0);
+    KCHECK_EQ(block_register(disk), 0);
+    KCHECK_EQ(storage_mount(fat, FATM, NULL), 0);
+    bool ready = vault_scan();
+    char where[FILE_PATH_MAX];
+    if (ready) {
+        /* Ready: everything is in it, and the FAT32 disk isn't used. */
+        if (vault_fat_usable(FATM))
+            failed = -1, why = 513;
+        if (account_check_password("root", ROOT_PW, NULL) != 0 || !vault_is_open())
+            failed = -1, why = 515;
+        if (!has(VAULT_PATH "/Kovalen/Home/ktvalice/a.txt", "alice's file on the FAT disk") ||
+            !has(VAULT_PATH "/Kovalen/System/policy", "the policy") ||
+            !has(VAULT_PATH "/Kovalen/Logs/kernel.log", "the log"))
+            failed = -1, why = 519;
+        /* The login moved /home onto it; the old folders are gone. */
+        if (!homes_where(where, sizeof where) || strncmp(where, VAULT_PATH, 6) != 0)
+            failed = -1, why = 522;
+        if (stat_of(FATM "/Kovalen/Home") != -ENOENT || stat_of(FATM "/Kovalen/System") != -ENOENT
+            || stat_of(FATM "/Kovalen/Logs") != -ENOENT || stat_of(FATM "/" VAULT_FAT_NOTE) != 0)
+            failed = -1, why = 525;
+        if (vault_test_forget() != 0)
+            failed = -1, why = 527;
+    } else {
+        /* Not ready: the FAT32 disk as before, its note taken back. */
+        if (!vault_fat_usable(FATM))
+            failed = -1, why = 531;
+        if (stat_of(FATM "/" VAULT_FAT_NOTE) != -ENOENT)
+            failed = -1, why = 533;
+        if (!has(FATM "/Kovalen/Home/ktvalice/a.txt", "alice's file on the FAT disk") ||
+            !has(FATM "/Kovalen/System/policy", "the policy") ||
+            !has(FATM "/Kovalen/Logs/kernel.log", "the log"))
+            failed = -1, why = 537;
+        if (account_check_password("root", ROOT_PW, NULL) != 0 || vault_is_open())
+            failed = -1, why = 539;
+    }
+    if (failed < 0)
+        ktest_fail(ktest_ctx, __FILE__, __LINE__, "power cut after %lu of %lu sectors: %s, check %d "
+                   "failed", cut, total, ready ? "ready" : "not ready", why);
+    storage_unmount(FATM);
+    drop_disk(&fat);
+    drop_disk(&disk);
+    vfs_rmdir(FATM);
+    homes_refresh();
+    *result = failed < 0 ? -1 : ready ? 1 : 0;
+}
+
+KTEST(vault_setup_survives_power_cuts)
+{
+    accounts_test_mode(true);
+    KCHECK(!vault_scan());
+    /* The whole of it, to know where its parts are. */
+    struct cut_marks marks = { 0 };
+    uint64_t start = timer_uptime_ms();
+    int whole;
+    one_cut(ktest_ctx, UINT64_MAX, &marks, &whole);
+    KCHECK_EQ(whole, 1);
+    uint64_t ms = timer_uptime_ms() - start;
+    uint64_t copied = marks.copied, end = marks.switched;
+    klog_info("vault test: a setup from FAT32 writes %lu sectors (%lu by the end of the copy, "
+              "%lu when ready) in %lu ms", written, copied, end, ms);
+    KCHECK(copied > 0 && end > copied);
+    if (ktest_ctx->failed)
+        return;
+
+    /* Cuts all through it, more of them near the end (the recovery slot,
+     * the note, READY), and a few in the wiping of the old folders. */
+    uint64_t cuts[48];
+    size_t count = 0;
+    for (int i = 0; i < 8; i++)
+        cuts[count++] = copied * (uint64_t)i / 8;
+    uint64_t tail = end - copied;
+    for (int i = 0; i <= 16; i++)
+        cuts[count++] = copied + tail * (uint64_t)i / 16;
+    for (int i = 0; i < 6 && end > 1; i++)
+        cuts[count++] = end - 1 - (uint64_t)i * 2;
+    for (int i = 1; i <= 4; i++)
+        cuts[count++] = end + (uint64_t)i * 8;
+    int ready = 0, not_ready = 0;
+    for (size_t i = 0; i < count && !ktest_ctx->failed; i++) {
+        struct cut_marks ignored = { 0 };
+        int r;
+        one_cut(ktest_ctx, cuts[i], &ignored, &r);
+        ready += r == 1;
+        not_ready += r == 0;
+    }
+    klog_info("vault test: %lu power cuts during the setup: %d left the encrypted homes ready, "
+              "%d the FAT32 disk as it was", count, ready, not_ready);
+    KCHECK(ready > 0 && not_ready > 0);
+    KCHECK(!vault_scan());
+}
+
+/* ------------------------------------------------------ `homes` itself -- */
+
+static char said_text[1024];
+
+static const char *said(const char *args)
+{
+    kprintf_capture(said_text, sizeof said_text);
+    cmd_homes(args);
+    kprintf_capture(NULL, 0);
+    return said_text;
+}
+
+static bool says(const char *args, const char *part)
+{
+    const char *text = said(args);
+    if (contains(text, part))
+        return true;
+    kprintf("  [homes %s] \"%s\"\n", args, text);
+    return false;
+}
+
+static void homes_as_a_user(struct ktest_context *ktest_ctx)
+{
+    KCHECK(says("", "only root"));
+    KCHECK(says("setup ktvault", "only root"));
+}
+
+KTEST(vault_homes_command_refuses_what_it_must)
+{
+    AS(CRED_USER, homes_as_a_user);
+    const char *text = said("");
+    KCHECK(contains(text, "NOT encrypted") || contains(text, "in memory only"));
+    KCHECK(says("setup ktnosuch", "there is no disk"));
+    struct block_device *disk = new_disk("ktvault", VAULT_SECTORS);
+    KCHECK(disk != NULL);
+    /* A whole disk: refused before anything is asked or written. */
+    KCHECK(says("setup ktvault", "is a whole disk"));
+    KCHECK(!vault_scan());
+    KCHECK(says("recovery-key", "no open encrypted homes"));
+    drop_disk(&disk);
+}
