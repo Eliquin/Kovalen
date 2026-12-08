@@ -20,6 +20,7 @@
 #include "lib/panic.h"
 #include "proc/cred.h"
 #include "fs/vfs.h"
+#include "boot/boot_info.h"
 
 int fuzz_block_users;
 
@@ -109,6 +110,10 @@ void panic(const char *format, ...)
     va_end(args);
     abort();
 }
+
+/* No bootloader here: no disk is the stick Kovalen started from (weak:
+ * fuzz_acpi.c has its own). */
+__attribute__((weak)) const struct boot_info *boot_info(void) { return NULL; }
 
 /* ---------------------------------------------------- who, and when -- */
 
