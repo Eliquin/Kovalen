@@ -777,7 +777,8 @@ RAM homes stay for computers without a volume; the persistent partition
 (Helium-441, December 2026): `homes setup usb0p4` on a 1 GiB partition
 of the boot stick, then a reboot; the desktop shows about 1.5 s after
 the password (the 600 000 PBKDF2 rounds, by design; about 50 ms without
-encryption).
+encryption); a text file written there is back, contents intact, after
+a reboot.
 
 **After Stage F: a persistent partition, and installing apps (owner's
 decisions, December 2026).** Simple like the Mac, robust, no back doors.
