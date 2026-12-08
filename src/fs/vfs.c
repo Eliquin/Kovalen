@@ -262,8 +262,36 @@ static void parent_of(const char *relative, char *out)
  * the files in it are, and whichever way the path is spelled. (A missing
  * directory is not an error here: the operation itself reports it.)
  */
+/*
+ * Lock held. Is `relative` an entry of fs's private folder (or inside
+ * one) that isn't c's? Then for c it isn't there (struct filesystem,
+ * private_dir). Root sees everything.
+ */
+static bool hidden_private(struct filesystem *fs, const char *relative, const struct cred *c)
+{
+    const char *dir = fs->private_dir;
+    if (dir == NULL || cred_is_root(c))
+        return false;
+    size_t n = strlen(dir);
+    if (strncmp(relative, dir, n) != 0 || relative[n] != '/' || relative[n + 1] == '\0')
+        return false;
+    const char *end = strchr(relative + n + 1, '/');
+    size_t length = end != NULL ? (size_t)(end - relative) : strlen(relative);
+    char entry[FILE_PATH_MAX];
+    if (length >= sizeof entry)
+        return true;
+    memcpy(entry, relative, length);
+    entry[length] = '\0';
+    struct file_info info;
+    if (fs->ops->stat(fs, entry, &info) < 0)
+        return false;                   /* not there: the operation says so */
+    return info.uid != c->uid;
+}
+
 static int check_traverse(struct filesystem *fs, const char *relative, const struct cred *c)
 {
+    if (hidden_private(fs, relative, c))
+        return -ENOENT;
     char prefix[FILE_PATH_MAX];
     size_t n = 0;                       /* the directory: relative[0..n) */
     for (;;) {
@@ -471,6 +499,7 @@ void vfs_filesystem_init(struct filesystem *fs, const struct fs_ops *ops,
     fs->open_files = 0;
     fs->users = 0;
     fs->sync_users = 0;
+    fs->private_dir = NULL;
     mutex_init(&fs->lock, "filesystem");
 }
 
@@ -930,6 +959,7 @@ int vfs_open(const char *path, unsigned flags, struct vfs_file **out)
 
     struct cred cred = cred_current();
     mutex_lock(&fs->lock);
+    file->private_listing = fs->private_dir != NULL && strcmp(relative, fs->private_dir) == 0;
     err = cred_is_root(&cred) ? 0 : check_open(fs, relative, flags, &cred);
     if (err == 0 && (flags & (FILE_WRITE | FILE_CREATE | FILE_TRUNCATE)))
         err = security_store_guard(fs, relative);   /* root included (S4) */
@@ -1169,6 +1199,12 @@ int vfs_readdir(struct vfs_file *file, struct file_entry *out)
     mutex_lock(&file->lock);
     mutex_lock(&file->fs->lock);
     int result = file->fs->ops->readdir(file, &file->position, out);
+    if (file->private_listing) {
+        /* Someone else's entry in a private folder: not shown. */
+        struct cred me = cred_current();
+        while (result == 1 && !cred_is_root(&me) && out->uid != me.uid)
+            result = file->fs->ops->readdir(file, &file->position, out);
+    }
     mutex_unlock(&file->fs->lock);
     mutex_unlock(&file->lock);
     if (result == 1)
