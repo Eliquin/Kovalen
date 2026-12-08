@@ -30,6 +30,8 @@
 #include "fs/storage.h"
 #include "abi/file.h"
 #include "mm/kheap.h"
+#include "mm/page_cache.h"
+#include "mm/memory.h"
 #include "lib/string.h"
 #include "lib/format.h"
 #include "lib/errno.h"
@@ -737,6 +739,55 @@ KTEST(vault_logout_locks_the_volume)
     drop_disk(&disk);
     KCHECK(!vault_scan());
     homes_refresh();
+}
+
+/* A file of the volume read once is kept in RAM (debt K91, mm/
+ * page_cache.h): locking the volume drops it, its page cleared - no plain
+ * text of the homes is left in memory. */
+KTEST(vault_lock_drops_the_volume_page_cache)
+{
+    char recovery[CRYPT_RECOVERY_TEXT];
+    struct block_device *disk = vault_on("ktvault", recovery);
+    secure_zero(recovery, sizeof recovery);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    static const char secret[] = "K91: plain text that must not stay in RAM";
+    KCHECK_EQ(put(HOME_PATH "/root/kept.txt", secret), 0);
+    KCHECK(has(HOME_PATH "/root/kept.txt", secret));      /* read: kept */
+    uint64_t frame = 0;
+    bool cached = false;
+    struct vfs_file *f;
+    if (vfs_open(HOME_PATH "/root/kept.txt", FILE_READ, &f) == 0) {
+        cached = page_cache_frame_for_tests(f, 0, &frame);
+        vfs_close(f);
+    }
+    const struct filesystem *fs = vfs_mounted_at(VAULT_PATH);
+    size_t idle = page_cache_idle_count(fs);
+
+    homes_session_end();
+    bool locked = !vault_is_open() && crypt_device_gone();
+    bool dropped = idle > 0 && page_cache_idle_count(fs) == 0;
+    bool shows = false;
+    if (cached) {
+        const uint8_t *page = phys_to_virt(frame);
+        size_t n = sizeof secret - 1;
+        for (size_t i = 0; i + n <= PAGE_SIZE && !shows; i++)
+            shows = memcmp(page + i, secret, n) == 0;
+    }
+
+    KCHECK_EQ(account_check_password("root", ROOT_PW, NULL), 0);
+    session_again();
+    bool back = has(HOME_PATH "/root/kept.txt", secret);
+    KCHECK_EQ(restart(), 0);
+    drop_disk(&disk);
+    KCHECK(!vault_scan());
+    homes_refresh();
+    KCHECK(cached);
+    KCHECK(locked);
+    KCHECK(dropped);
+    KCHECK(!shows);
+    KCHECK(back);
 }
 
 /* A GPT on `name` with one partition: 1 MiB in, `mib` MiB long. */

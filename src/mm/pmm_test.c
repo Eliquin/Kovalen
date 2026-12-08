@@ -106,13 +106,20 @@ KTEST(pmm_contiguous_allocation)
 
 KTEST(pmm_rejects_impossible_requests)
 {
+    /* (The page cache would give pages back when memory runs out: not
+     * here, where the count must stay exact.) */
+    pmm_shortage_handler saved = pmm_set_shortage_handler(NULL);
     uint64_t before = free_pages_now();
 
-    KCHECK_EQ(pmm_alloc_pages(0), PHYS_NULL);
+    phys_addr_t none = pmm_alloc_pages(0);
     /* More pages than exist: must fail cleanly, not crash or partially
      * allocate. */
-    KCHECK_EQ(pmm_alloc_pages(before + 1), PHYS_NULL);
-    KCHECK_EQ(free_pages_now(), before);
+    phys_addr_t too_many = pmm_alloc_pages(before + 1);
+    uint64_t after = free_pages_now();
+    pmm_set_shortage_handler(saved);
+    KCHECK_EQ(none, PHYS_NULL);
+    KCHECK_EQ(too_many, PHYS_NULL);
+    KCHECK_EQ(after, before);
 }
 
 KTEST(pmm_free_validation)
@@ -140,6 +147,7 @@ KTEST(pmm_survives_running_out_of_memory)
      * all back. The pages themselves store the list (each page holds the
      * address of the previous one), so the test needs no extra memory.
      */
+    pmm_shortage_handler saved = pmm_set_shortage_handler(NULL);    /* (as above) */
     uint64_t before = free_pages_now();
     phys_addr_t list = PHYS_NULL;
     uint64_t allocated = 0;
@@ -169,6 +177,7 @@ KTEST(pmm_survives_running_out_of_memory)
     phys_addr_t page = pmm_alloc_page();
     KCHECK(page != PHYS_NULL);
     pmm_free_page(page);
+    pmm_set_shortage_handler(saved);
 }
 
 /* ===================================================================

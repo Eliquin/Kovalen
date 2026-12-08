@@ -226,6 +226,15 @@ long vfs_pread(struct vfs_file *file, uint64_t offset, void *buffer, size_t size
  * -EROFS): the file system's own checks apply as for any write. */
 long vfs_pread_direct(struct vfs_file *file, uint64_t offset, void *buffer, size_t size);
 long vfs_pwrite_direct(struct vfs_file *file, uint64_t offset, const void *buffer, size_t size);
+/* For the page cache: the cache's own open of the file `file` is an open
+ * of - read-only, by the kernel (no permission checks), at the path
+ * `file` was opened at - and that path inside the file system (a new
+ * kmalloc'd string). -ESTALE if that path now names another file (one
+ * renamed or deleted while open, where the driver allows it). */
+int  vfs_open_for_cache(struct vfs_file *file, struct vfs_file **out, char **relative_out);
+/* How many reads went to a file system driver (not served by a page
+ * cache) since boot - for the tests (debt K91). */
+uint64_t vfs_file_system_reads(void);
 int64_t vfs_seek(struct vfs_file *file, int64_t offset, int whence);
 int  vfs_truncate(struct vfs_file *file, uint64_t size);
 int  vfs_readdir(struct vfs_file *file, struct file_entry *out);    /* 1, 0, error */

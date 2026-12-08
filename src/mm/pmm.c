@@ -334,7 +334,25 @@ uint64_t pmm_reclaim(void)
 
 /* ---------------------------------------------------------- allocation -- */
 
-phys_addr_t pmm_alloc_page(void)
+/* Pages to ask the shortage handler for beyond what a request needs, so
+ * the next allocations don't each come back to it. */
+#define SHORTAGE_BATCH 32
+
+static pmm_shortage_handler shortage_handler;
+
+pmm_shortage_handler pmm_set_shortage_handler(pmm_shortage_handler handler)
+{
+    return __atomic_exchange_n(&shortage_handler, handler, __ATOMIC_ACQ_REL);
+}
+
+/* Memory is full: could the handler give some back? */
+static bool relieve_shortage(size_t pages)
+{
+    pmm_shortage_handler handler = __atomic_load_n(&shortage_handler, __ATOMIC_ACQUIRE);
+    return handler != NULL && handler(pages + SHORTAGE_BATCH) > 0;
+}
+
+static phys_addr_t alloc_page_once(void)
 {
     KASSERT(initialized);
     uint64_t flags = spin_lock_irqsave(&pmm_lock);
@@ -373,6 +391,14 @@ phys_addr_t pmm_alloc_page(void)
     panic("pmm: free page counter (%lu) disagrees with the bitmap", free_pages);
 }
 
+phys_addr_t pmm_alloc_page(void)
+{
+    phys_addr_t page = alloc_page_once();
+    if (page == PHYS_NULL && relieve_shortage(1))
+        page = alloc_page_once();
+    return page;
+}
+
 phys_addr_t pmm_alloc_page_zeroed(void)
 {
     phys_addr_t page = pmm_alloc_page();
@@ -381,6 +407,8 @@ phys_addr_t pmm_alloc_page_zeroed(void)
     return page;
 }
 
+static phys_addr_t alloc_pages_once(size_t count);
+
 phys_addr_t pmm_alloc_pages(size_t count)
 {
     KASSERT(initialized);
@@ -388,7 +416,14 @@ phys_addr_t pmm_alloc_pages(size_t count)
         return PHYS_NULL;
     if (count == 1)
         return pmm_alloc_page();
+    phys_addr_t first = alloc_pages_once(count);
+    if (first == PHYS_NULL && relieve_shortage(count))
+        first = alloc_pages_once(count);
+    return first;
+}
 
+static phys_addr_t alloc_pages_once(size_t count)
+{
     uint64_t flags = spin_lock_irqsave(&pmm_lock);
 
     if (count > free_pages) {

@@ -3,7 +3,7 @@
  *
  * A leak test does some work (start programs, open files, run the system
  * call fuzzer) and then checks that the kernel got every page back. That
- * only works if "every page back" is a stable number. Four things used to
+ * only works if "every page back" is a stable number. Five things used to
  * make it wobble even when nothing leaked (debt K11):
  *
  *   1. Clean-up that happens LATER. A finished thread's stack and
@@ -35,6 +35,10 @@
  *      at a quieter moment makes it smaller again. Its pages are counted
  *      like the kernel tables. The blocks themselves are still counted
  *      one by one (`heap_allocations`), so a lost large block still shows.
+ *   5. Page caches nobody uses (mm/page_cache.h, debt K91): a file read
+ *      once keeps its pages, an open and a few heap blocks, for the next
+ *      read. Which files are kept depends on what ran before; they are
+ *      all dropped before each measurement.
  *
  * What remains is exact: the same work, done again, must give back the
  * same number of comparable pages - not "about the same". A page that a

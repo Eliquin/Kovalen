@@ -5,6 +5,7 @@
 #include "mm/pmm.h"
 #include "mm/kheap.h"
 #include "mm/vmm.h"
+#include "mm/page_cache.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
 
@@ -36,6 +37,7 @@ void mem_snapshot_now(struct mem_snapshot *out)
      * then shows up as "one thread more than its memory says", which a
      * later mem_settle on this count waits out, never the other way. */
     out->threads = sched_thread_descriptors();
+    page_cache_drop_idle(NULL, NULL, NULL);
     kheap_trim();
     struct pmm_stats pages;
     pmm_get_stats(&pages);
