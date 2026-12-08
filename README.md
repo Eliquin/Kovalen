@@ -1121,6 +1121,18 @@ disk (`session/homes.h`): on a second stick, its loose files are moved
 into root's home, so use an empty stick or the Kovalen stick's own FAT32
 partition.
 
+**The stick Kovalen started from keeps its boot partitions.** The boot
+loader tells which disk it read the kernel from (by its partition
+table's disk id). On that disk the start, up to the end of the boot
+partitions (the ISO image, the EFI system partition and every partition
+starting among them), is never written, even with `usbdisk=rw`: those
+partitions are read-only ("it holds the system Kovalen started from"),
+and the `disk` command and the Disks app refuse a new partition table
+or deleting, changing or formatting one of them. A partition after them
+can be made and used like any other (`block/bootdisk.c`). A stick
+written from the ISO has all four MBR entries taken, though, so there
+is no room for one yet.
+
 **Recovering files.** When the desktop or the system no longer starts,
 choose *Kovalen (rescue console, writing to USB disks)*: the rescue
 console (root's password, no services), with FAT32 and exFAT on USB
